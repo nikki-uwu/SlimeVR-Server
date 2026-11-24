@@ -133,8 +133,8 @@ export function SmartTrackingBar() {
     strapSelfId.enabled &&
     !strapSelfId.allGreen &&
     !strapSelfId.warmStarted &&
-    strapSelfId.tAccumS < 0.5 &&
-    strapSelfId.warmupRemainingS > 0;
+    (strapSelfId.waitingForReset ??
+      (strapSelfId.tAccumS < 0.5 && strapSelfId.warmupRemainingS > 0));
   const strapLearning =
     strapSelfId.enabled &&
     !strapSelfId.allGreen &&
@@ -189,13 +189,6 @@ export function SmartTrackingBar() {
     };
   })();
 
-  const spineIkMode = (
-    rigidSpineIk.mode ??
-    config.spineIkMode ??
-    'ANALYTICAL'
-  ).toUpperCase();
-  const isNeuralV3 = spineIkMode === 'NEURAL_V3';
-
   const rigidSpineStatus = (() => {
     if (!config.rigidSpineIkEnabled) {
       return {
@@ -212,11 +205,7 @@ export function SmartTrackingBar() {
     if (rigidSpineIk.active) {
       return {
         dot: 'bg-status-success',
-        text: l10n.getString(
-          isNeuralV3
-            ? 'home-smart_tracking-status-active_neural_v3'
-            : 'home-smart_tracking-status-active_analytical'
-        ),
+        text: l10n.getString('home-smart_tracking-status-active'),
       };
     }
     return {
@@ -226,7 +215,10 @@ export function SmartTrackingBar() {
   })();
 
   const handleToggle = async (
-    key: 'autoHeadingEnabled' | 'strapAdaptationEnabled' | 'rigidSpineIkEnabled',
+    key:
+      | 'autoHeadingEnabled'
+      | 'strapAdaptationEnabled'
+      | 'rigidSpineIkEnabled',
     next: boolean
   ) => {
     setBusyKey(key);
@@ -297,7 +289,10 @@ export function SmartTrackingBar() {
   const strapTooltipText =
     strapSelfId.edges && strapSelfId.edges.length > 0
       ? strapSelfId.edges
-          .map((e) => `${e.name}: ${e.green ? 'OK' : `${Math.min(99, Math.round((e.minEig / 40) * 100))}%`}`)
+          .map(
+            (e) =>
+              `${e.name}: ${e.green ? 'OK' : `${Math.min(99, Math.round((e.minEig / 40) * 100))}%`}`
+          )
           .join(' · ')
       : l10n.getString('home-smart_tracking-strap-tooltip');
 
@@ -356,7 +351,9 @@ export function SmartTrackingBar() {
                 )}
                 <span>
                   {mountingActive
-                    ? l10n.getString('home-smart_tracking-auto_mount-stop_apply')
+                    ? l10n.getString(
+                        'home-smart_tracking-auto_mount-stop_apply'
+                      )
                     : l10n.getString('home-smart_tracking-auto_mount')}
                 </span>
               </button>
@@ -459,7 +456,9 @@ export function SmartTrackingBar() {
                   ? l10n.getString('home-smart_tracking-auto_mount-settling')
                   : mounting.state === 'STANDING'
                     ? l10n.getString('home-smart_tracking-auto_mount-standing')
-                    : l10n.getString('home-smart_tracking-auto_mount-capturing')}
+                    : l10n.getString(
+                        'home-smart_tracking-auto_mount-capturing'
+                      )}
               </Typography>
             </div>
             {mounting.state === 'CAPTURING' && (
@@ -471,10 +470,13 @@ export function SmartTrackingBar() {
                 </Typography>
                 <Typography color="secondary">·</Typography>
                 <Typography color="secondary" bold>
-                  {l10n.getString('home-smart_tracking-auto_mount-ready_count', {
-                    ready: mounting.confidentCount,
-                    total: mounting.totalConnected,
-                  })}
+                  {l10n.getString(
+                    'home-smart_tracking-auto_mount-ready_count',
+                    {
+                      ready: mounting.confidentCount,
+                      total: mounting.totalConnected,
+                    }
+                  )}
                 </Typography>
                 {mounting.walkFwdSamples >= 150 && (
                   <span className="inline-flex items-center gap-1 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5">
@@ -523,10 +525,13 @@ export function SmartTrackingBar() {
               <Typography truncate>
                 {mounting.lastResult.skippedParts.length === 0 &&
                 mounting.lastResult.appliedCount > 0
-                  ? `${l10n.getString('home-smart_tracking-auto_mount-applied', {
-                      applied: mounting.lastResult.appliedCount,
-                      total: mounting.lastResult.totalCount,
-                    })}${
+                  ? `${l10n.getString(
+                      'home-smart_tracking-auto_mount-applied',
+                      {
+                        applied: mounting.lastResult.appliedCount,
+                        total: mounting.lastResult.totalCount,
+                      }
+                    )}${
                       mounting.lastResult.mermaidRefined
                         ? ` ${l10n.getString('home-smart_tracking-auto_mount-mermaid_polish')}`
                         : ''
@@ -560,7 +565,10 @@ export function SmartTrackingBar() {
       {/* 3-card native control strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 px-5">
         {/* Card 1: Auto Heading */}
-        <Tooltip preferedDirection="bottom" content={<Typography>{headingTooltipText}</Typography>}>
+        <Tooltip
+          preferedDirection="bottom"
+          content={<Typography>{headingTooltipText}</Typography>}
+        >
           <div className="bg-background-60 rounded-lg px-3.5 py-2 flex flex-col justify-between min-h-[66px]">
             <div className="flex items-center justify-between gap-2">
               <Typography variant="standard" bold truncate>
@@ -593,7 +601,10 @@ export function SmartTrackingBar() {
         </Tooltip>
 
         {/* Card 2: Strap Placement Adaptation (r_i) */}
-        <Tooltip preferedDirection="bottom" content={<Typography>{strapTooltipText}</Typography>}>
+        <Tooltip
+          preferedDirection="bottom"
+          content={<Typography>{strapTooltipText}</Typography>}
+        >
           <div className="bg-background-60 rounded-lg px-3.5 py-2 flex flex-col justify-between min-h-[66px] relative overflow-hidden">
             <div className="flex items-center justify-between gap-2">
               <Typography variant="standard" bold truncate>
@@ -606,7 +617,10 @@ export function SmartTrackingBar() {
                   checked={config.strapAdaptationEnabled}
                   loading={busyKey === 'strapAdaptationEnabled'}
                   onChange={(e) =>
-                    handleToggle('strapAdaptationEnabled', e.currentTarget.checked)
+                    handleToggle(
+                      'strapAdaptationEnabled',
+                      e.currentTarget.checked
+                    )
                   }
                 />
               </div>
@@ -693,9 +707,7 @@ export function SmartTrackingBar() {
           preferedDirection="bottom"
           content={
             <Typography>
-              {isNeuralV3
-                ? `RigidPIP v3 (${Math.round(rigidSpineIk.fsHz || 50)} Hz neural + SLERP - ${rigidSpineIk.lastStepMs.toFixed(2)} ms)`
-                : `AnalyticalSmoothSpine (${Math.round(rigidSpineIk.fsHz || 200)} Hz 0-weight - ${rigidSpineIk.lastStepMs.toFixed(2)} ms)`}
+              {`AnalyticalSmoothSpine curved-beam IK (0-weight, ${Math.round(rigidSpineIk.fsHz || 200)} Hz - ${rigidSpineIk.lastStepMs.toFixed(2)} ms)`}
             </Typography>
           }
         >

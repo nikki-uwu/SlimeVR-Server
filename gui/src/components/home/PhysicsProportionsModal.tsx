@@ -69,20 +69,28 @@ export function PhysicsProportionsModal({
             <Typography id="home-smart_tracking-proportions-modal-desc" />
             <div className="bg-background-70 rounded-md p-3 flex flex-col gap-1.5">
               <Typography bold>
-                {l10n.getString('home-smart_tracking-proportions-modal-steps_title')}
+                {l10n.getString(
+                  'home-smart_tracking-proportions-modal-steps_title'
+                )}
               </Typography>
               <Typography color="secondary">
                 1. Turn your head left/right and nod gently a few times.
               </Typography>
               <Typography color="secondary">
-                2. Do 2-3 slow squats and bend forward/sideways with feet planted.
+                2. Do 2-3 slow squats and bend forward/sideways with feet
+                planted.
               </Typography>
               <Typography color="secondary">
-                3. Stop after ~20-30s to review the proposed bone lengths before applying.
+                3. Stop after ~20-30s to review the proposed bone lengths before
+                applying.
               </Typography>
             </div>
             <div className="flex justify-end gap-2">
-              <Button variant="tertiary" onClick={handleClose} id="home-settings-close" />
+              <Button
+                variant="tertiary"
+                onClick={handleClose}
+                id="home-settings-close"
+              />
               <Button
                 variant="primary"
                 disabled={busy}
@@ -105,7 +113,9 @@ export function PhysicsProportionsModal({
               progress={captureProgress}
               height={3}
               colorClass={
-                proportions.readyToSolve ? 'bg-status-success' : 'bg-accent-background-20'
+                proportions.readyToSolve
+                  ? 'bg-status-success'
+                  : 'bg-accent-background-20'
               }
             />
             <div className="grid grid-cols-2 gap-2 bg-background-70 rounded-md p-3">
@@ -145,7 +155,10 @@ export function PhysicsProportionsModal({
             </div>
             <div className="bg-background-70 rounded-md p-3 flex flex-col gap-1.5 max-h-60 overflow-y-auto">
               {proposal.diffs.map((d) => (
-                <div key={d.key} className="flex items-center justify-between gap-2">
+                <div
+                  key={d.key}
+                  className="flex items-center justify-between gap-2"
+                >
                   <Typography>{d.key}</Typography>
                   <Typography bold>
                     {`${d.oldCm.toFixed(1)} -> ${d.proposedCm.toFixed(1)} cm (${
@@ -181,7 +194,8 @@ export function PhysicsProportionsModal({
         {captureState === 'ERROR' && (
           <div className="flex flex-col gap-3">
             <Typography color="text-status-critical">
-              {proportions.errorMessage || 'Calibration failed - please try again.'}
+              {proportions.errorMessage ||
+                'Calibration failed - please try again.'}
             </Typography>
             <div className="flex justify-end gap-2">
               <Button

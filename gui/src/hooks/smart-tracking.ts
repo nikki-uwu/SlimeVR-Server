@@ -3,15 +3,14 @@ import { useCallback, useEffect } from 'react';
 
 export const IK_SIDEBAND_BASE_URL = 'http://127.0.0.1:21111';
 
-export type SpineIkMode = 'ANALYTICAL' | 'NEURAL_V3';
-
 export interface IkConfigView {
   autoHeadingEnabled: boolean;
   strapAdaptationEnabled: boolean;
   rigidSpineIkEnabled: boolean;
-  spineIkMode?: SpineIkMode | string;
+  spineIkMode?: string;
   warmStartStraps: boolean;
   proportionsPromptDismissed: boolean;
+  lowImpactScheduling: boolean;
 }
 
 export interface AutoHeadingSnapshot {
@@ -50,6 +49,7 @@ export interface StrapEdgeSnapshot {
 export interface StrapSelfIdSnapshot {
   enabled: boolean;
   warmStarted: boolean;
+  waitingForReset?: boolean;
   allGreen: boolean;
   nGreen: number;
   tAccumS: number;
@@ -60,7 +60,7 @@ export interface StrapSelfIdSnapshot {
 export interface RigidSpineView {
   enabled: boolean;
   active: boolean;
-  mode?: SpineIkMode | string;
+  mode?: string;
   pausedForAutoBone: boolean;
   lastStepMs: number;
   fsHz: number;
@@ -376,18 +376,9 @@ export function useSmartTracking() {
     return postSideband('/api/ik/mounting', { action });
   }, []);
 
-  const startAutoMount = useCallback(
-    () => mountingAction('start'),
-    [mountingAction]
-  );
-  const stopAutoMount = useCallback(
-    () => mountingAction('stop'),
-    [mountingAction]
-  );
-  const cancelAutoMount = useCallback(
-    () => mountingAction('cancel'),
-    [mountingAction]
-  );
+  const startAutoMount = useCallback(() => mountingAction('start'), [mountingAction]);
+  const stopAutoMount = useCallback(() => mountingAction('stop'), [mountingAction]);
+  const cancelAutoMount = useCallback(() => mountingAction('cancel'), [mountingAction]);
 
   return {
     available,

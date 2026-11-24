@@ -1,11 +1,10 @@
 import { useState } from 'react';
-import classNames from 'classnames';
 import { useLocalization } from '@fluent/react';
 import { BaseModal } from '@/components/commons/BaseModal';
 import { Typography } from '@/components/commons/Typography';
 import { Button } from '@/components/commons/Button';
 import { CheckboxInternal } from '@/components/commons/Checkbox';
-import { SpineIkMode, useSmartTracking } from '@/hooks/smart-tracking';
+import { useSmartTracking } from '@/hooks/smart-tracking';
 
 export function SmartTrackingSettingsModal({
   isOpen,
@@ -22,23 +21,8 @@ export function SmartTrackingSettingsModal({
 
   if (!status) return null;
 
-  const { config, rigidSpineIk, strapSelfId, proportions } = status;
+  const { config, strapSelfId, proportions } = status;
   const isCalibrated = proportions.status === 'CALIBRATED';
-  const activeSpineMode: SpineIkMode =
-    (config.spineIkMode ?? rigidSpineIk.mode ?? 'ANALYTICAL').toUpperCase() ===
-    'NEURAL_V3'
-      ? 'NEURAL_V3'
-      : 'ANALYTICAL';
-
-  const handleSelectSpineMode = async (mode: SpineIkMode) => {
-    if (busy || activeSpineMode === mode) return;
-    setBusy(true);
-    try {
-      await updateConfig({ spineIkMode: mode });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <BaseModal
@@ -48,61 +32,10 @@ export function SmartTrackingSettingsModal({
       onRequestClose={onClose}
     >
       <div className="flex flex-col gap-4">
-        <Typography variant="main-title" id="home-smart_tracking-settings-title" />
-
-        {/* Spine IK Solver selector */}
-        <div className="flex flex-col gap-2">
-          <Typography
-            variant="section-title"
-            id="home-smart_tracking-settings-spine_solver"
-          />
-          <div
-            role="radiogroup"
-            aria-label={l10n.getString(
-              'home-smart_tracking-settings-spine_solver'
-            )}
-            className="grid grid-cols-2 gap-1 bg-background-70 rounded-md p-1"
-          >
-            {(
-              [
-                {
-                  mode: 'ANALYTICAL' as SpineIkMode,
-                  labelId:
-                    'home-smart_tracking-settings-spine_solver-analytical',
-                },
-                {
-                  mode: 'NEURAL_V3' as SpineIkMode,
-                  labelId:
-                    'home-smart_tracking-settings-spine_solver-neural_v3',
-                },
-              ] as const
-            ).map(({ mode, labelId }) => {
-              const selected = activeSpineMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={busy}
-                  onClick={() => handleSelectSpineMode(mode)}
-                  className={classNames(
-                    'px-3 py-1.5 rounded text-standard-bold transition-colors cursor-pointer text-center',
-                    selected
-                      ? 'bg-accent-background-30 text-background-10'
-                      : 'bg-background-60 hover:bg-background-50 text-background-20'
-                  )}
-                >
-                  {l10n.getString(labelId)}
-                </button>
-              );
-            })}
-          </div>
-          <Typography
-            color="secondary"
-            id="home-smart_tracking-settings-spine_solver-note"
-          />
-        </div>
+        <Typography
+          variant="main-title"
+          id="home-smart_tracking-settings-title"
+        />
 
         {/* Strap warm-start & reset */}
         <div className="flex flex-col gap-2">
@@ -121,7 +54,9 @@ export function SmartTrackingSettingsModal({
             onChange={async (e) => {
               setBusy(true);
               try {
-                await updateConfig({ warmStartStraps: e.currentTarget.checked });
+                await updateConfig({
+                  warmStartStraps: e.currentTarget.checked,
+                });
               } finally {
                 setBusy(false);
               }
@@ -187,6 +122,33 @@ export function SmartTrackingSettingsModal({
           </div>
         </div>
 
+        {/* Low-impact background scheduling */}
+        <div className="flex flex-col gap-2">
+          <Typography
+            variant="section-title"
+            id="home-smart_tracking-settings-performance"
+          />
+          <CheckboxInternal
+            name="smartTracking.lowImpactScheduling"
+            variant="toggle"
+            outlined
+            color="secondary"
+            checked={config.lowImpactScheduling ?? true}
+            disabled={busy}
+            label={l10n.getString('home-smart_tracking-settings-low_impact')}
+            onChange={async (e) => {
+              setBusy(true);
+              try {
+                await updateConfig({
+                  lowImpactScheduling: e.currentTarget.checked,
+                });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+        </div>
+
         {/* Stay Aligned coexistence info */}
         <div className="bg-background-70 rounded-md px-3 py-2">
           <Typography
@@ -196,7 +158,11 @@ export function SmartTrackingSettingsModal({
         </div>
 
         <div className="flex justify-end">
-          <Button variant="tertiary" onClick={onClose} id="home-settings-close" />
+          <Button
+            variant="tertiary"
+            onClick={onClose}
+            id="home-settings-close"
+          />
         </div>
       </div>
     </BaseModal>
