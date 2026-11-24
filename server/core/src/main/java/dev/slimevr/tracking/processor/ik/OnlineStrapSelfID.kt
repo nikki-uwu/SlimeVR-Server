@@ -1,0 +1,1090 @@
+package dev.slimevr.tracking.processor.ik
+
+import com.fasterxml.jackson.annotation.JsonProperty
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import io.eiren.util.logging.LogManager
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.apache.commons.math3.linear.Array2DRowRealMatrix
+import org.apache.commons.math3.linear.EigenDecomposition
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Pure-math causal online 3D strap placement self-identification (Phase 4 Track 1).
+ *
+ * Uses exact variable-dt 4-pole critically-damped State-Variable Filtering (fc = 3.0 Hz)
+ * on world-frame linear acceleration `a_world` and bone-aligned rotation matrices `R_adj`,
+ * yielding phase-matched `a_f = H[a_world]` and `K_f = (s^2 H)[R_adj]`, plus `ah_f = (s^2 H)[p_hmd]`.
+ *
+ * Accumulates rate-invariant `dt`-weighted 6x6 Gram systems across 8 kinematic edges
+ * (zero per-tick heap allocations) and solves at 1 Hz via 6x6 Cholesky + Jacobi min-eigenvalue
+ * GREEN/READY gating (`minEig >= 40.0` AND 10s stability `< 0.8 cm`).
+ */
+class OnlineStrapSelfID(
+	private var onAllGreenPersist: ((Map<String, List<Double>>) -> Unit)? = null,
+) {
+	data class EdgeDef(val index: Int, val parent: Int, val child: Int, val name: String)
+
+	data class EdgeStatusSnapshot(
+		val name: String,
+		val green: Boolean,
+		val minEig: Double,
+		val stabCm: Double,
+		val up: DoubleArray,
+		val uc: DoubleArray,
+	)
+
+	data class StrapSnapshot(
+		val enabled: Boolean,
+		val warmStarted: Boolean,
+		val waitingForReset: Boolean,
+		val allGreen: Boolean,
+		@get:JsonProperty("nGreen")
+		val nGreen: Int,
+		@get:JsonProperty("tAccumS")
+		val tAccumS: Double,
+		val warmupRemainingS: Double,
+		val edges: List<EdgeStatusSnapshot>,
+	)
+
+	companion object {
+		const val NUM_TRACKERS = 9
+		const val NUM_EDGES = 8
+		const val CHANNELS_PER_TRACKER = 12 // 3 accel + 9 rot matrix
+		const val FC_HZ = 3.0
+		const val WC = 2.0 * PI * FC_HZ
+		const val WC2 = WC * WC
+		const val RESET_WARMUP_S = 1.5
+		const val MAX_DT_S = 0.15
+		const val MAX_ACC_MPS2 = 35.0
+		const val MAX_K_FROB = 250.0
+		const val MAX_AGE_MS = 50.0
+		const val MAX_LEVER_M = 0.45
+		const val COLD_LAMBDA = 20.0
+		const val WARM_LAMBDA = 150.0
+		const val SIGMA_MIN_THRESH = 40.0
+		const val STAB_THRESH_M = 0.008
+		const val STAB_WINDOW_S = 10.0
+		const val HIST_CAP = 16
+		private const val RAD_TO_DEG = 180.0 / PI
+
+		val ROLE_NAMES = arrayOf(
+			"HIP",
+			"WAIST",
+			"CHEST",
+			"L_THIGH",
+			"R_THIGH",
+			"L_SHIN",
+			"R_SHIN",
+			"L_UA",
+			"R_UA",
+		)
+
+		val EDGES = arrayOf(
+			EdgeDef(0, 0, 1, "HIP->WAIST"),
+			EdgeDef(1, 1, 2, "WAIST->CHEST"),
+			EdgeDef(2, 0, 3, "HIP->L_TH"),
+			EdgeDef(3, 0, 4, "HIP->R_TH"),
+			EdgeDef(4, 3, 5, "L_TH->L_SH"),
+			EdgeDef(5, 4, 6, "R_TH->R_SH"),
+			EdgeDef(6, 2, 7, "CH->L_UA"),
+			EdgeDef(7, 2, 8, "CH->R_UA"),
+		)
+
+		val EDGE_HIP_CHEST = EdgeDef(IkDefaults.EDGE_HIP_CHEST_DIRECT, 0, 2, "HIP->CHEST")
+		val ALL_EDGES = EDGES + EDGE_HIP_CHEST
+
+		fun quatToRowMajor3x3(q: Quaternion, out: DoubleArray, offset: Int) = IkMath.quatToMat3(q, out, offset)
+	}
+
+	@Volatile
+	var enabled: Boolean = true
+
+	@Volatile
+	var warmStarted: Boolean = false
+		private set
+
+	@Volatile
+	var hasCleanReset: Boolean = false
+		private set
+
+	private var lambdaPrior: Double = COLD_LAMBDA
+	private var persistedAllGreen: Boolean = false
+	private var loggedPersistReject: Boolean = false
+
+	// Upright + live-HMD Gram accumulation guard state (live & guarded replay)
+	private var yStandRef: Double = 0.0
+	private var yStandRefSamples: Int = 0
+	private var hasHmdVelAnchor: Boolean = false
+	private val hmdVelAnchorPos = DoubleArray(3)
+	private val hmdVelAnchorQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+	private var hmdVelAnchorClockS: Double = 0.0
+	private var hmdSpdLatest: Double = 0.0
+	private var hmdRotDegSLatest: Double = 0.0
+
+	// SVF4 state for 9 trackers x 12 channels (108 doubles each, zero per-tick alloc)
+	private val totalCh = NUM_TRACKERS * CHANNELS_PER_TRACKER
+	private val xNow = DoubleArray(totalCh)
+	private val xPrev = DoubleArray(totalCh)
+	private val y1 = DoubleArray(totalCh)
+	private val y2 = DoubleArray(totalCh)
+	private val y3 = DoubleArray(totalCh)
+	private val y4 = DoubleArray(totalCh)
+
+	// SVF4 state for HMD position (3 channels -> ah_f = (s^2 H)[p_hmd])
+	private val phPrev = DoubleArray(3)
+	private val py1 = DoubleArray(3)
+	private val py2 = DoubleArray(3)
+	private val py3 = DoubleArray(3)
+	private val py4 = DoubleArray(3)
+
+	// Latest filtered outputs (reused by AutoHeadingRecovery)
+	val aF = DoubleArray(NUM_TRACKERS * 3)
+	val kF = DoubleArray(NUM_TRACKERS * 9)
+	val rAdjLatest = DoubleArray(NUM_TRACKERS * 9)
+	val ahF = DoubleArray(3)
+	val pHmdLatest = DoubleArray(3)
+
+	@Volatile
+	var svfValid: Boolean = false
+		private set
+
+	private var svfInitialized: Boolean = false
+	private var warmupRemainingS: Double = RESET_WARMUP_S
+	private var lastTickNs: Long = 0L
+	private var elapsedS: Double = 0.0
+	private var nextSolveAtS: Double = 1.0
+
+	var tAccumS: Double = 0.0
+		private set
+	var nUpdates: Long = 0L
+		private set
+
+	// Per-edge 6x6 Gram matrices, rhs, prior, solved u_hat (0..7 standard + 8 direct HIP->CHEST when WAIST absent)
+	private val totalEdges = IkDefaults.TOTAL_EDGE_SLOTS
+	private val gram = Array(totalEdges) { DoubleArray(36) }
+	private val rhs = Array(totalEdges) { DoubleArray(6) }
+	private val uPrior = Array(totalEdges) { DoubleArray(6) }
+	private val uHat = Array(totalEdges) { DoubleArray(6) }
+	private val edgeGreen = BooleanArray(totalEdges)
+	private val edgeMinEig = DoubleArray(totalEdges)
+	private val edgeStabCm = DoubleArray(totalEdges) { 999.0 }
+
+	@Volatile
+	var hasWaist: Boolean = true
+		private set
+
+	@Volatile
+	var hasLeftArm: Boolean = true
+		private set
+
+	@Volatile
+	var hasRightArm: Boolean = true
+		private set
+
+	// CHEST->HEAD 3x3 Gram for AutoHeadingRecovery room anchor
+	private val gramCh = DoubleArray(9)
+	private val rhsCh = DoubleArray(3)
+	private val uChPrior = doubleArrayOf(0.0, 0.329, 0.0)
+	val uChHat = doubleArrayOf(0.0, 0.329, 0.0)
+
+	// 1 Hz stability ring buffer (16 snapshots x 9*6 doubles)
+	private val histTime = DoubleArray(HIST_CAP) { -1e9 }
+	private val histU = Array(HIST_CAP) { DoubleArray(totalEdges * 6) }
+	private var histWrite = 0
+	private var histCount = 0
+
+	// Scratch arrays (zero per-tick heap allocations)
+	private val aEdge = DoubleArray(18) // 3x6 row-major
+	private val yEdge = DoubleArray(3)
+	private val solveMat6 = Array(6) { DoubleArray(6) }
+	private val solveRhs6 = DoubleArray(6)
+	private val eigMat6 = Array(6) { DoubleArray(6) }
+	private val solveMat3 = Array(3) { DoubleArray(3) }
+	private val solveRhs3 = DoubleArray(3)
+	private val ageScratch = DoubleArray(NUM_TRACKERS)
+
+	@Volatile
+	var lastSnapshot: StrapSnapshot = buildSnapshot()
+		private set
+
+	init {
+		setNominalPriors(
+			upperChestLen = 0.16,
+			chestLen = 0.16,
+			waistLen = 0.20,
+			hipLen = 0.04,
+			upperLegLen = 0.42,
+			lowerLegLen = 0.50,
+			upperArmLen = 0.26,
+			hipsWidth = 0.26,
+			shouldersWidth = 0.35,
+		)
+	}
+
+	fun setPersistCallback(cb: ((Map<String, List<Double>>) -> Unit)?) {
+		onAllGreenPersist = cb
+	}
+
+	fun setNominalPriorsFromSkeleton(skeleton: HumanSkeleton) {
+		val hpm = skeleton.humanPoseManager
+		setNominalPriors(
+			upperChestLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble(),
+			chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble(),
+			waistLen = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble(),
+			hipLen = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble(),
+			upperLegLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble(),
+			lowerLegLen = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble(),
+			upperArmLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble(),
+			hipsWidth = hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble(),
+			shouldersWidth = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble(),
+		)
+	}
+
+	fun setNominalPriors(
+		upperChestLen: Double,
+		chestLen: Double,
+		waistLen: Double,
+		hipLen: Double,
+		upperLegLen: Double,
+		lowerLegLen: Double,
+		upperArmLen: Double,
+		hipsWidth: Double,
+		shouldersWidth: Double,
+	) {
+		val lCh = upperChestLen + chestLen
+		val wh = 0.5 * hipsWidth
+		val ws = 0.5 * shouldersWidth
+		setEdgePrior(0, 0.0, +0.5 * hipLen, 0.0, 0.0, -0.5 * waistLen, 0.0)
+		setEdgePrior(1, 0.0, +0.5 * waistLen, 0.0, 0.0, -0.5 * lCh, 0.0)
+		setEdgePrior(2, -wh, -0.5 * hipLen, 0.0, 0.0, +0.5 * upperLegLen, 0.0)
+		setEdgePrior(3, +wh, -0.5 * hipLen, 0.0, 0.0, +0.5 * upperLegLen, 0.0)
+		setEdgePrior(4, 0.0, -0.5 * upperLegLen, 0.0, 0.0, +0.5 * lowerLegLen, 0.0)
+		setEdgePrior(5, 0.0, -0.5 * upperLegLen, 0.0, 0.0, +0.5 * lowerLegLen, 0.0)
+		setEdgePrior(6, -ws, +0.25 * lCh, 0.0, 0.0, +0.5 * upperArmLen, 0.0)
+		setEdgePrior(7, +ws, +0.25 * lCh, 0.0, 0.0, +0.5 * upperArmLen, 0.0)
+		setEdgePrior(
+			IkDefaults.EDGE_HIP_CHEST_DIRECT,
+			0.0,
+			min(0.40, 0.5 * (hipLen + waistLen)),
+			0.0,
+			0.0,
+			-min(0.40, 0.5 * (waistLen + lCh)),
+			0.0,
+		)
+		uChPrior[0] = 0.0
+		uChPrior[1] = max(0.20, lCh * 0.85)
+		uChPrior[2] = 0.0
+		if (!warmStarted) {
+			for (e in 0 until totalEdges) {
+				System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
+			}
+			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+			lastSnapshot = buildSnapshot()
+		}
+	}
+
+	private fun setEdgePrior(e: Int, upx: Double, upy: Double, upz: Double, ucx: Double, ucy: Double, ucz: Double) {
+		val dst = uPrior[e]
+		dst[0] = upx
+		dst[1] = upy
+		dst[2] = upz
+		dst[3] = ucx
+		dst[4] = ucy
+		dst[5] = ucz
+	}
+
+	fun loadWarmStart(savedOffsets: Map<String, List<Double>>): Boolean {
+		if (!IkHeadingConfigManager.isValidSavedStrapOffsets(savedOffsets)) {
+			return false
+		}
+		// Reject corrupted pre-reset warm-start offsets that deviate > 16 cm on any 3D lever arm from nominal uPrior
+		for (ed in EDGES) {
+			val vals = savedOffsets[ed.name] ?: return false
+			val nom = uPrior[ed.index]
+			val dp = sqrt(
+				(vals[0] - nom[0]) *
+					(vals[0] - nom[0]) +
+					(vals[1] - nom[1]) *
+					(vals[1] - nom[1]) +
+					(vals[2] - nom[2]) *
+					(vals[2] - nom[2]),
+			)
+			val dc = sqrt(
+				(vals[3] - nom[3]) *
+					(vals[3] - nom[3]) +
+					(vals[4] - nom[4]) *
+					(vals[4] - nom[4]) +
+					(vals[5] - nom[5]) *
+					(vals[5] - nom[5]),
+			)
+			if (dp > 0.16 || dc > 0.16) {
+				return false
+			}
+		}
+		for (ed in EDGES) {
+			val vals = savedOffsets[ed.name]!!
+			for (i in 0 until 6) {
+				uPrior[ed.index][i] = vals[i]
+				uHat[ed.index][i] = vals[i]
+			}
+		}
+		warmStarted = true
+		lambdaPrior = WARM_LAMBDA
+		lastSnapshot = buildSnapshot()
+		return true
+	}
+
+	fun exportOffsetsMap(): Map<String, List<Double>> {
+		val out = LinkedHashMap<String, List<Double>>(NUM_EDGES)
+		for (ed in EDGES) {
+			out[ed.name] = uHat[ed.index].toList()
+		}
+		return out
+	}
+
+	fun copyEdgeU(edgeIndex: Int, dst6: DoubleArray) {
+		System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
+	}
+
+	fun copyEdgePrior(edgeIndex: Int, dst6: DoubleArray) {
+		System.arraycopy(uPrior[edgeIndex], 0, dst6, 0, 6)
+	}
+
+	fun isEdgeGreen(edgeIndex: Int): Boolean = edgeGreen[edgeIndex]
+
+	fun isEdgeActive(e: Int): Boolean = when (e) {
+		0, 1 -> hasWaist
+		2, 3, 4, 5 -> true
+		6 -> hasLeftArm
+		7 -> hasRightArm
+		IkDefaults.EDGE_HIP_CHEST_DIRECT -> !hasWaist
+		else -> false
+	}
+
+	fun setActiveTopology(waist: Boolean, leftArm: Boolean, rightArm: Boolean) {
+		hasWaist = waist
+		hasLeftArm = leftArm
+		hasRightArm = rightArm
+	}
+
+	fun activeEdgeCount(): Int {
+		var c = 0
+		for (e in 0 until totalEdges) if (isEdgeActive(e)) c++
+		return c
+	}
+
+	fun nGreenEdges(): Int {
+		var c = 0
+		for (e in 0 until totalEdges) if (isEdgeActive(e) && edgeGreen[e]) c++
+		return c
+	}
+
+	fun isAllGreen(): Boolean = nGreenEdges() == activeEdgeCount()
+
+	fun isLockedGreen(): Boolean = persistedAllGreen && isAllGreen()
+
+	/**
+	 * Called on Yaw reset: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
+	 */
+	fun onYawReset() {
+		svfInitialized = false
+		svfValid = false
+		warmupRemainingS = RESET_WARMUP_S
+		hasHmdVelAnchor = false
+		hmdSpdLatest = 0.0
+		hmdRotDegSLatest = 0.0
+	}
+
+	/**
+	 * Called on Mounting or Full reset: enables session ingestion (`hasCleanReset = true`),
+	 * resets SVF4 warmup, and cleanly resets Gram if previous state was never cleanly mounted/GREEN
+	 * (only preserving warm-start / decayed Gram from validated post-reset GREEN estimates).
+	 */
+	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
+		val hadValidatedState = hasCleanReset && (isAllGreen() || warmStarted)
+		hasCleanReset = true
+		svfInitialized = false
+		svfValid = false
+		warmupRemainingS = RESET_WARMUP_S
+		hasHmdVelAnchor = false
+		hmdSpdLatest = 0.0
+		hmdRotDegSLatest = 0.0
+		histCount = 0
+		histWrite = 0
+		persistedAllGreen = false
+		loggedPersistReject = false
+		if (hadValidatedState) {
+			for (e in 0 until totalEdges) {
+				val g = gram[e]
+				val r = rhs[e]
+				for (i in 0 until 36) g[i] *= 0.25
+				for (i in 0 until 6) r[i] *= 0.25
+				edgeGreen[e] = false
+			}
+			for (i in 0 until 9) gramCh[i] *= 0.25
+			for (i in 0 until 3) rhsCh[i] *= 0.25
+		} else {
+			tAccumS = 0.0
+			nUpdates = 0L
+			elapsedS = 0.0
+			nextSolveAtS = 1.0
+			for (e in 0 until totalEdges) {
+				gram[e].fill(0.0)
+				rhs[e].fill(0.0)
+				edgeGreen[e] = false
+				edgeMinEig[e] = 0.0
+				edgeStabCm[e] = 999.0
+			}
+			gramCh.fill(0.0)
+			rhsCh.fill(0.0)
+			if (!warmStarted) {
+				lambdaPrior = COLD_LAMBDA
+				if (skeleton != null) {
+					setNominalPriorsFromSkeleton(skeleton)
+				} else {
+					for (e in 0 until totalEdges) {
+						System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
+					}
+					System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+				}
+			}
+		}
+		lastSnapshot = buildSnapshot()
+	}
+
+	/** Full cold reset ("I moved my straps" button). */
+	fun resetCold(skeleton: HumanSkeleton? = null) {
+		svfInitialized = false
+		svfValid = false
+		warmupRemainingS = RESET_WARMUP_S
+		hasHmdVelAnchor = false
+		hmdSpdLatest = 0.0
+		hmdRotDegSLatest = 0.0
+		yStandRef = 0.0
+		yStandRefSamples = 0
+		warmStarted = false
+		lambdaPrior = COLD_LAMBDA
+		tAccumS = 0.0
+		nUpdates = 0L
+		elapsedS = 0.0
+		nextSolveAtS = 1.0
+		histCount = 0
+		histWrite = 0
+		persistedAllGreen = false
+		loggedPersistReject = false
+		for (e in 0 until totalEdges) {
+			gram[e].fill(0.0)
+			rhs[e].fill(0.0)
+			edgeGreen[e] = false
+			edgeMinEig[e] = 0.0
+			edgeStabCm[e] = 999.0
+		}
+		gramCh.fill(0.0)
+		rhsCh.fill(0.0)
+		if (skeleton != null) {
+			setNominalPriorsFromSkeleton(skeleton)
+		} else {
+			for (e in 0 until totalEdges) {
+				System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
+			}
+			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+		lastSnapshot = buildSnapshot()
+	}
+
+	/** Live tick called from `HumanSkeleton.updatePose()` (supports 6, 7, or 9 physical IMUs). */
+	fun updateFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()): Boolean {
+		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return false
+		val waist = skeleton.waistTracker
+		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return false
+		val lTh = skeleton.leftUpperLegTracker ?: return false
+		val rTh = skeleton.rightUpperLegTracker ?: return false
+		val lSh = skeleton.leftLowerLegTracker ?: return false
+		val rSh = skeleton.rightLowerLegTracker ?: return false
+		val lUa = skeleton.leftUpperArmTracker
+		val rUa = skeleton.rightUpperArmTracker
+		val head = skeleton.headTracker
+
+		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
+		hasWaist = hasSeparateWaist
+		hasLeftArm = (lUa != null)
+		hasRightArm = (rUa != null)
+
+		// Never ingest unmounted/unreset connected trackers into OnlineStrapSelfID
+		if (!hasCleanReset ||
+			pelvis.needReset ||
+			(hasSeparateWaist && waist.needReset) ||
+			chest.needReset ||
+			lTh.needReset ||
+			rTh.needReset ||
+			lSh.needReset ||
+			rSh.needReset ||
+			(lUa != null && lUa.needReset) ||
+			(rUa != null && rUa.needReset)
+		) {
+			return false
+		}
+
+		val dt = if (lastTickNs == 0L) {
+			lastTickNs = nowNs
+			0.0
+		} else {
+			val d = (nowNs - lastTickNs) * 1e-9
+			lastTickNs = nowNs
+			d
+		}
+
+		// Pack connected trackers (when WAIST absent, mirror pelvis into slot 1; absent arms get identity/0)
+		packTracker(0, pelvis, nowNs)
+		packTracker(1, if (hasSeparateWaist) waist else pelvis, nowNs)
+		packTracker(2, chest, nowNs)
+		packTracker(3, lTh, nowNs)
+		packTracker(4, rTh, nowNs)
+		packTracker(5, lSh, nowNs)
+		packTracker(6, rSh, nowNs)
+		if (lUa != null) packTracker(7, lUa, nowNs) else packAbsentTracker(7)
+		if (rUa != null) packTracker(8, rUa, nowNs) else packAbsentTracker(8)
+
+		val ph = head?.position ?: Vector3.NULL
+		pHmdLatest[0] = ph.x.toDouble()
+		pHmdLatest[1] = ph.y.toDouble()
+		pHmdLatest[2] = ph.z.toDouble()
+		val hmdAgeMs = if (head != null && head.hasPosition && head.hasRotation) {
+			val ldt = head.lastDataTickNs
+			if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
+		} else {
+			1e9
+		}
+
+		return stepPacked(
+			dt = dt,
+			agesMs = ageScratch,
+			enforceLiveGuard = true,
+			qHmd = head?.getRotation(),
+			hmdAgeMs = hmdAgeMs,
+		)
+	}
+
+	private fun packAbsentTracker(idx: Int) {
+		val base = idx * CHANNELS_PER_TRACKER
+		xNow[base + 0] = 0.0
+		xNow[base + 1] = 0.0
+		xNow[base + 2] = 0.0
+		for (i in 0 until 9) {
+			val v = if (i == 0 || i == 4 || i == 8) 1.0 else 0.0
+			xNow[base + 3 + i] = v
+			rAdjLatest[idx * 9 + i] = v
+		}
+		ageScratch[idx] = 0.0
+	}
+
+	private fun packTracker(idx: Int, tracker: dev.slimevr.tracking.trackers.Tracker, nowNs: Long) {
+		val q = tracker.getRotation()
+		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
+		val base = idx * CHANNELS_PER_TRACKER
+		xNow[base + 0] = aW.x.toDouble()
+		xNow[base + 1] = aW.y.toDouble()
+		xNow[base + 2] = aW.z.toDouble()
+		quatToRowMajor3x3(q, xNow, base + 3)
+		System.arraycopy(xNow, base + 3, rAdjLatest, idx * 9, 9)
+		val ldt = tracker.lastDataTickNs
+		ageScratch[idx] = if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
+	}
+
+	/**
+	 * Deterministic offline/test tick taking world-frame linear accelerations `aWorld9x3` (27),
+	 * bone-aligned rotation matrices `rAdj9x9` (81), HMD position `pHmd3` (3), and optional packet ages `ageMs9` (9).
+	 */
+	fun stepDirect(
+		dt: Double,
+		aWorld9x3: DoubleArray,
+		rAdj9x9: DoubleArray,
+		pHmd3: DoubleArray? = null,
+		ageMs9: DoubleArray? = null,
+	): Boolean {
+		for (i in 0 until NUM_TRACKERS) {
+			val base = i * CHANNELS_PER_TRACKER
+			val aOff = i * 3
+			val rOff = i * 9
+			xNow[base + 0] = aWorld9x3[aOff + 0]
+			xNow[base + 1] = aWorld9x3[aOff + 1]
+			xNow[base + 2] = aWorld9x3[aOff + 2]
+			System.arraycopy(rAdj9x9, rOff, xNow, base + 3, 9)
+			System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
+			ageScratch[i] = ageMs9?.get(i) ?: 0.0
+		}
+		if (pHmd3 != null) {
+			pHmdLatest[0] = pHmd3[0]
+			pHmdLatest[1] = pHmd3[1]
+			pHmdLatest[2] = pHmd3[2]
+		} else {
+			pHmdLatest[0] = 0.0
+			pHmdLatest[1] = 0.0
+			pHmdLatest[2] = 0.0
+		}
+		return stepPacked(dt, ageScratch, enforceLiveGuard = false, qHmd = null, hmdAgeMs = 0.0)
+	}
+
+	/**
+	 * Deterministic offline/test tick with the full live upright + active-HMD Gram guard enabled.
+	 */
+	fun stepDirectGuarded(
+		dt: Double,
+		aWorld9x3: DoubleArray,
+		rAdj9x9: DoubleArray,
+		pHmd3: DoubleArray,
+		qHmd: Quaternion,
+		hmdAgeMs: Double = 0.0,
+		ageMs9: DoubleArray? = null,
+	): Boolean {
+		for (i in 0 until NUM_TRACKERS) {
+			val base = i * CHANNELS_PER_TRACKER
+			val aOff = i * 3
+			val rOff = i * 9
+			xNow[base + 0] = aWorld9x3[aOff + 0]
+			xNow[base + 1] = aWorld9x3[aOff + 1]
+			xNow[base + 2] = aWorld9x3[aOff + 2]
+			System.arraycopy(rAdj9x9, rOff, xNow, base + 3, 9)
+			System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
+			ageScratch[i] = ageMs9?.get(i) ?: 0.0
+		}
+		pHmdLatest[0] = pHmd3[0]
+		pHmdLatest[1] = pHmd3[1]
+		pHmdLatest[2] = pHmd3[2]
+		return stepPacked(dt, ageScratch, enforceLiveGuard = true, qHmd = qHmd, hmdAgeMs = hmdAgeMs)
+	}
+
+	private fun quatAngleDegToAnchor(q: Quaternion): Double {
+		val x0 = q.x.toDouble()
+		val y0 = q.y.toDouble()
+		val z0 = q.z.toDouble()
+		val w0 = q.w.toDouble()
+		val n0 = sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+		val inv0 = if (n0 > 1e-8) 1.0 / n0 else 1.0
+		val dot = abs(
+			(x0 * inv0) *
+				hmdVelAnchorQ[0] +
+				(y0 * inv0) *
+				hmdVelAnchorQ[1] +
+				(z0 * inv0) *
+				hmdVelAnchorQ[2] +
+				(w0 * inv0) *
+				hmdVelAnchorQ[3],
+		).coerceIn(0.0, 1.0)
+		return 2.0 * acos(dot) * RAD_TO_DEG
+	}
+
+	private fun setHmdVelAnchor(q: Quaternion?) {
+		hmdVelAnchorPos[0] = pHmdLatest[0]
+		hmdVelAnchorPos[1] = pHmdLatest[1]
+		hmdVelAnchorPos[2] = pHmdLatest[2]
+		if (q != null) {
+			val x = q.x.toDouble()
+			val y = q.y.toDouble()
+			val z = q.z.toDouble()
+			val w = q.w.toDouble()
+			val n = sqrt(x * x + y * y + z * z + w * w)
+			val inv = if (n > 1e-8) 1.0 / n else 1.0
+			hmdVelAnchorQ[0] = x * inv
+			hmdVelAnchorQ[1] = y * inv
+			hmdVelAnchorQ[2] = z * inv
+			hmdVelAnchorQ[3] = w * inv
+		} else {
+			hmdVelAnchorQ[0] = 0.0
+			hmdVelAnchorQ[1] = 0.0
+			hmdVelAnchorQ[2] = 0.0
+			hmdVelAnchorQ[3] = 1.0
+		}
+		hmdVelAnchorClockS = elapsedS
+		hasHmdVelAnchor = true
+	}
+
+	private fun stepPacked(
+		dt: Double,
+		agesMs: DoubleArray,
+		enforceLiveGuard: Boolean,
+		qHmd: Quaternion?,
+		hmdAgeMs: Double,
+	): Boolean {
+		if (!svfInitialized || dt <= 0.0 || dt > MAX_DT_S) {
+			System.arraycopy(xNow, 0, xPrev, 0, totalCh)
+			System.arraycopy(xNow, 0, y1, 0, totalCh)
+			System.arraycopy(xNow, 0, y2, 0, totalCh)
+			System.arraycopy(xNow, 0, y3, 0, totalCh)
+			System.arraycopy(xNow, 0, y4, 0, totalCh)
+			for (i in 0 until 3) {
+				val v = pHmdLatest[i]
+				phPrev[i] = v
+				py1[i] = v
+				py2[i] = v
+				py3[i] = v
+				py4[i] = v
+				ahF[i] = 0.0
+			}
+			svfInitialized = true
+			svfValid = false
+			warmupRemainingS = RESET_WARMUP_S
+			return false
+		}
+
+		// Exact 4-pole critically-damped SVF step (zero allocations)
+		val a = WC * dt
+		val e = exp(-a)
+		val a2 = 0.5 * a * a
+		val a3 = a2 * a / 3.0
+
+		for (i in 0 until totalCh) {
+			val xn = xNow[i]
+			val u = 0.5 * (xPrev[i] + xn)
+			xPrev[i] = xn
+			val e1 = y1[i] - u
+			val e2 = y2[i] - u
+			val e3 = y3[i] - u
+			val e4 = y4[i] - u
+			y1[i] = u + e * e1
+			y2[i] = u + e * (e2 + a * e1)
+			y3[i] = u + e * (e3 + a * e2 + a2 * e1)
+			y4[i] = u + e * (e4 + a * e3 + a2 * e2 + a3 * e1)
+		}
+
+		for (i in 0 until 3) {
+			val pn = pHmdLatest[i]
+			val pu = 0.5 * (phPrev[i] + pn)
+			phPrev[i] = pn
+			val pe1 = py1[i] - pu
+			val pe2 = py2[i] - pu
+			val pe3 = py3[i] - pu
+			val pe4 = py4[i] - pu
+			py1[i] = pu + e * pe1
+			py2[i] = pu + e * (pe2 + a * pe1)
+			py3[i] = pu + e * (pe3 + a * pe2 + a2 * pe1)
+			py4[i] = pu + e * (pe4 + a * pe3 + a2 * pe2 + a3 * pe1)
+			ahF[i] = WC2 * (py2[i] - 2.0 * py3[i] + py4[i])
+		}
+
+		// Extract a_f and K_f
+		for (t in 0 until NUM_TRACKERS) {
+			val base = t * CHANNELS_PER_TRACKER
+			val aOff = t * 3
+			aF[aOff + 0] = y4[base + 0]
+			aF[aOff + 1] = y4[base + 1]
+			aF[aOff + 2] = y4[base + 2]
+			val kOff = t * 9
+			for (m in 0 until 9) {
+				val c = base + 3 + m
+				kF[kOff + m] = WC2 * (y2[c] - 2.0 * y3[c] + y4[c])
+			}
+		}
+
+		elapsedS += dt
+		if (warmupRemainingS > 0.0) {
+			warmupRemainingS = max(0.0, warmupRemainingS - dt)
+			if (warmupRemainingS > 0.0) {
+				svfValid = false
+				return false
+			}
+		}
+		svfValid = true
+
+		// Once disabled OR all 8 edges are GREEN & locked, skip Gram outer-products & 1 Hz Cholesky/Jacobi solves!
+		if (!enabled || isLockedGreen()) return true
+
+		// Upright + live-HMD guard for Gram accumulation (keeps SVF4 filter above always warm for AutoHeading!)
+		if (enforceLiveGuard) {
+			if (!hasHmdVelAnchor) {
+				setHmdVelAnchor(qHmd)
+				hmdSpdLatest = 0.0
+				hmdRotDegSLatest = 0.0
+			} else {
+				val dWin = elapsedS - hmdVelAnchorClockS
+				if (dWin >= 0.20) {
+					val dx = pHmdLatest[0] - hmdVelAnchorPos[0]
+					val dy = pHmdLatest[1] - hmdVelAnchorPos[1]
+					val dz = pHmdLatest[2] - hmdVelAnchorPos[2]
+					hmdSpdLatest = sqrt(dx * dx + dy * dy + dz * dz) / dWin
+					hmdRotDegSLatest = if (qHmd != null) quatAngleDegToAnchor(qHmd) / dWin else 0.0
+					setHmdVelAnchor(qHmd)
+				}
+			}
+
+			val rHipY = rAdjLatest[0 * 9 + 4]
+			val rChY = rAdjLatest[2 * 9 + 4]
+			val rLthY = rAdjLatest[3 * 9 + 4]
+			val rRthY = rAdjLatest[4 * 9 + 4]
+			val rLshY = rAdjLatest[5 * 9 + 4]
+			val rRshY = rAdjLatest[6 * 9 + 4]
+			val hmdLive = (hmdAgeMs <= MAX_AGE_MS) && (hmdRotDegSLatest > 0.8 || hmdSpdLatest > 0.015)
+
+			// Protected standing height reference (rate-invariant tau=15s EMA, immune to HMD-on-table collapse)
+			if (hmdLive &&
+				pHmdLatest[1] > 0.8 &&
+				rHipY > 0.92 &&
+				rChY > 0.92 &&
+				rLthY > 0.92 &&
+				rRthY > 0.92 &&
+				rLshY > 0.85 &&
+				rRshY > 0.85
+			) {
+				if (yStandRefSamples < 50) {
+					yStandRef = if (yStandRefSamples == 0) pHmdLatest[1] else 0.9 * yStandRef + 0.1 * pHmdLatest[1]
+					yStandRefSamples++
+				} else if (pHmdLatest[1] >= 0.88 * yStandRef) {
+					val alpha = (1.0 - exp(-dt / 15.0)).coerceIn(0.0, 0.05)
+					yStandRef += alpha * (pHmdLatest[1] - yStandRef)
+				}
+			}
+
+			val heightOk = (yStandRefSamples < 5) || (pHmdLatest[1] >= 0.84 * yStandRef)
+			val minUpperUp = min(min(rHipY, rChY), min(rLthY, rRthY))
+			val maxShinUp = max(rLshY, rRshY)
+			if (!hmdLive || !heightOk || minUpperUp < 0.65 || maxShinUp < 0.45) {
+				return true
+			}
+		}
+
+		// Outlier & packet-age gates
+		for (t in 0 until NUM_TRACKERS) {
+			if (agesMs[t] > MAX_AGE_MS) return true
+			val aOff = t * 3
+			val aSq = aF[aOff] * aF[aOff] + aF[aOff + 1] * aF[aOff + 1] + aF[aOff + 2] * aF[aOff + 2]
+			if (!aSq.isFinite() || aSq > MAX_ACC_MPS2 * MAX_ACC_MPS2) return true
+			val kOff = t * 9
+			var kSq = 0.0
+			for (m in 0 until 9) {
+				val v = kF[kOff + m]
+				kSq += v * v
+			}
+			if (!kSq.isFinite() || kSq > MAX_K_FROB * MAX_K_FROB) return true
+		}
+
+		// Rate-invariant dt-weighted Gram updates across active edges
+		for (ed in ALL_EDGES) {
+			if (!isEdgeActive(ed.index)) continue
+			val pOff = ed.parent * 9
+			val cOff = ed.child * 9
+			val apOff = ed.parent * 3
+			val acOff = ed.child * 3
+			for (row in 0 until 3) {
+				val aRow = row * 6
+				val pRow = pOff + row * 3
+				val cRow = cOff + row * 3
+				aEdge[aRow + 0] = kF[pRow + 0]
+				aEdge[aRow + 1] = kF[pRow + 1]
+				aEdge[aRow + 2] = kF[pRow + 2]
+				aEdge[aRow + 3] = -kF[cRow + 0]
+				aEdge[aRow + 4] = -kF[cRow + 1]
+				aEdge[aRow + 5] = -kF[cRow + 2]
+				yEdge[row] = aF[acOff + row] - aF[apOff + row]
+			}
+			val g = gram[ed.index]
+			val r = rhs[ed.index]
+			for (i in 0 until 6) {
+				val a0i = aEdge[i]
+				val a1i = aEdge[6 + i]
+				val a2i = aEdge[12 + i]
+				r[i] += dt * (a0i * yEdge[0] + a1i * yEdge[1] + a2i * yEdge[2])
+				for (j in i until 6) {
+					val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+					g[i * 6 + j] += v
+					if (j != i) g[j * 6 + i] += v
+				}
+			}
+		}
+
+		// Also accumulate CHEST(2)->HEAD 3x3 Gram
+		val chKOff = 2 * 9
+		val chAOff = 2 * 3
+		val yh0 = ahF[0] - aF[chAOff + 0]
+		val yh1 = ahF[1] - aF[chAOff + 1]
+		val yh2 = ahF[2] - aF[chAOff + 2]
+		if (yh0.isFinite() && yh1.isFinite() && yh2.isFinite() && (yh0 * yh0 + yh1 * yh1 + yh2 * yh2) < MAX_ACC_MPS2 * MAX_ACC_MPS2) {
+			for (i in 0 until 3) {
+				val k0i = kF[chKOff + i]
+				val k1i = kF[chKOff + 3 + i]
+				val k2i = kF[chKOff + 6 + i]
+				rhsCh[i] += dt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
+				for (j in i until 3) {
+					val v = dt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
+					gramCh[i * 3 + j] += v
+					if (j != i) gramCh[j * 3 + i] += v
+				}
+			}
+		}
+
+		tAccumS += dt
+		nUpdates++
+
+		if (elapsedS >= nextSolveAtS) {
+			solveAndCheckGreen(elapsedS)
+			nextSolveAtS = elapsedS + 1.0
+		}
+		return true
+	}
+
+	/** Solves active edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
+	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			if (!isEdgeActive(e)) continue
+			val g = gram[e]
+			val r = rhs[e]
+			val pr = uPrior[e]
+			for (i in 0 until 6) {
+				solveRhs6[i] = r[i] + lambdaPrior * pr[i]
+				for (j in 0 until 6) {
+					solveMat6[i][j] = g[i * 6 + j] + if (i == j) lambdaPrior else 0.0
+				}
+			}
+			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
+			val dst = uHat[e]
+			System.arraycopy(sol, 0, dst, 0, 6)
+			clampVec3(dst, 0, MAX_LEVER_M)
+			clampVec3(dst, 3, MAX_LEVER_M)
+		}
+
+		// Solve CHEST->HEAD 3x3
+		for (i in 0 until 3) {
+			solveRhs3[i] = rhsCh[i] + lambdaPrior * uChPrior[i]
+			for (j in 0 until 3) {
+				solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) lambdaPrior else 0.0
+			}
+		}
+		val solCh = IkMath.solveLinearSystem(solveMat3, solveRhs3, uChPrior)
+		System.arraycopy(solCh, 0, uChHat, 0, 3)
+		clampVec3(uChHat, 0, 0.55)
+
+		// Store snapshot in ring buffer
+		val slot = histWrite % HIST_CAP
+		histTime[slot] = tNowS
+		val hBuf = histU[slot]
+		for (e in 0 until totalEdges) {
+			System.arraycopy(uHat[e], 0, hBuf, e * 6, 6)
+		}
+		histWrite++
+		if (histCount < HIST_CAP) histCount++
+
+		// Find most recent snapshot at least (STAB_WINDOW_S - 0.5) ago
+		var prevSlot = -1
+		for (back in 1 until histCount) {
+			val idx = (histWrite - 1 - back + HIST_CAP * 16) % HIST_CAP
+			if (tNowS - histTime[idx] >= STAB_WINDOW_S - 0.5) {
+				prevSlot = idx
+				break
+			}
+		}
+
+		var allG = true
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			if (!isEdgeActive(e)) continue
+			val minEig = max(0.0, symmetricMinEigenvalue6(gram[e]))
+			edgeMinEig[e] = minEig
+			val dMaxM = if (prevSlot >= 0) {
+				val prev = histU[prevSlot]
+				val cur = uHat[e]
+				val off = e * 6
+				val dp = normDiff3(cur, 0, prev, off)
+				val dc = normDiff3(cur, 3, prev, off + 3)
+				max(dp, dc)
+			} else {
+				9.99
+			}
+			edgeStabCm[e] = dMaxM * 100.0
+			if (!edgeGreen[e] && minEig >= SIGMA_MIN_THRESH && dMaxM < STAB_THRESH_M) {
+				edgeGreen[e] = true
+			}
+			if (!edgeGreen[e]) allG = false
+		}
+
+		if (allG && !persistedAllGreen && hasWaist && hasLeftArm && hasRightArm) {
+			val exported = exportOffsetsMap()
+			if (IkHeadingConfigManager.isValidSavedStrapOffsets(exported)) {
+				persistedAllGreen = true
+				loggedPersistReject = false
+				onAllGreenPersist?.invoke(exported)
+			} else if (!loggedPersistReject) {
+				loggedPersistReject = true
+				LogManager.warning(
+					"[OnlineStrapSelfID] All edges GREEN, but saved strap offset validation rejected persistence",
+				)
+			}
+		} else if (allG && !persistedAllGreen) {
+			persistedAllGreen = true
+		}
+
+		val snap = buildSnapshot()
+		lastSnapshot = snap
+		return snap
+	}
+
+	private fun buildSnapshot(): StrapSnapshot {
+		val list = ArrayList<EdgeStatusSnapshot>(totalEdges)
+		var ng = 0
+		var nActive = 0
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			if (!isEdgeActive(e)) continue
+			nActive++
+			if (edgeGreen[e]) ng++
+			list.add(
+				EdgeStatusSnapshot(
+					name = ed.name,
+					green = edgeGreen[e],
+					minEig = edgeMinEig[e],
+					stabCm = edgeStabCm[e],
+					up = doubleArrayOf(uHat[e][0], uHat[e][1], uHat[e][2]),
+					uc = doubleArrayOf(uHat[e][3], uHat[e][4], uHat[e][5]),
+				),
+			)
+		}
+		return StrapSnapshot(
+			enabled = enabled,
+			warmStarted = warmStarted,
+			waitingForReset = !hasCleanReset,
+			allGreen = (nActive > 0 && ng == nActive),
+			nGreen = ng,
+			tAccumS = tAccumS,
+			warmupRemainingS = warmupRemainingS,
+			edges = list,
+		)
+	}
+
+	private fun clampVec3(v: DoubleArray, off: Int, maxNorm: Double) {
+		val n = sqrt(v[off] * v[off] + v[off + 1] * v[off + 1] + v[off + 2] * v[off + 2])
+		if (n > maxNorm && n > 1e-12) {
+			val s = maxNorm / n
+			v[off] *= s
+			v[off + 1] *= s
+			v[off + 2] *= s
+		}
+	}
+
+	private fun normDiff3(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int): Double {
+		val dx = a[aOff] - b[bOff]
+		val dy = a[aOff + 1] - b[bOff + 1]
+		val dz = a[aOff + 2] - b[bOff + 2]
+		return sqrt(dx * dx + dy * dy + dz * dz)
+	}
+
+	private fun symmetricMinEigenvalue6(sym: DoubleArray): Double {
+		for (i in 0 until 6) {
+			for (j in 0 until 6) {
+				eigMat6[i][j] = sym[i * 6 + j]
+			}
+		}
+		val eigs = EigenDecomposition(Array2DRowRealMatrix(eigMat6, false)).realEigenvalues
+		var mn = eigs[0]
+		for (i in 1 until eigs.size) {
+			if (eigs[i] < mn) mn = eigs[i]
+		}
+		return mn
+	}
+}

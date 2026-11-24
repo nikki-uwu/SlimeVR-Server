@@ -10,6 +10,8 @@ import dev.slimevr.tracking.processor.Constraint.Companion.ConstraintType
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.config.SkeletonConfigValues
+import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.stayaligned.StayAligned
 import dev.slimevr.tracking.processor.stayaligned.trackers.TrackerSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -212,6 +214,10 @@ class HumanSkeleton(
 
 	// Modules
 	var legTweaks = LegTweaks(this)
+	val highRateRecorder = HighRateRecorder(this)
+	val ikHeadingManager = IkHeadingManager(this)
+	val analyticalSpine: AnalyticalSmoothSpine
+		get() = ikHeadingManager.analyticalSpine
 	var tapDetectionManager: TapDetectionManager? = null
 	var localizer = Localizer(this)
 	var ikSolver = IKSolver(headBone)
@@ -543,22 +549,46 @@ class HumanSkeleton(
 		tapDetectionManager?.update()
 		userHeightCalibration?.tick()
 
-		StayAligned.adjustNextTracker(trackerSkeleton, stayAlignedConfig)
+		if (ikHeadingManager.shouldPauseStockStayAligned()) {
+			for (t in trackerSkeleton.allTrackers) {
+				t.stayAligned.hideCorrection = true
+			}
+		} else {
+			StayAligned.adjustNextTracker(trackerSkeleton, stayAlignedConfig)
+		}
+
+		ikHeadingManager.preUpdatePose()
 
 		updateTransforms()
+		if (!pauseTracking) {
+			ikHeadingManager.applyAutoHeadingDownstream()
+		}
 		updateBones()
 		if (enforceConstraints) {
 			// TODO re-enable toggling correctConstraints once
 			// https://github.com/SlimeVR/SlimeVR-Server/issues/1297 is solved
 			headBone.updateWithConstraints(false)
 		}
+		highRateRecorder.capturePrePip()
+		if (!pauseTracking) {
+			ikHeadingManager.applySpineIk()
+			if (enforceConstraints && ikHeadingManager.isSpineIkActive()) {
+				headBone.updateWithConstraints(false)
+			}
+		}
 		updateComputedTrackers()
 
 		// Don't run post-processing if the tracking is paused
-		if (pauseTracking) return
+		if (pauseTracking) {
+			highRateRecorder.capturePostPose()
+			ikHeadingManager.postUpdatePose()
+			return
+		}
 
 		legTweaks.tweakLegs()
 		localizer.update()
+		highRateRecorder.capturePostPose()
+		ikHeadingManager.postUpdatePose()
 	}
 
 	/**
@@ -1573,6 +1603,8 @@ class HumanSkeleton(
 		if (!localizer.getEnabled()) {
 			legTweaks.resetFloorLevel()
 		}
+		ikHeadingManager.onFullReset()
+		highRateRecorder.onResetEvent("full", resetSourceName)
 		legTweaks.resetBuffer()
 		localizer.reset()
 		ikSolver.resetOffsets()
@@ -1599,6 +1631,8 @@ class HumanSkeleton(
 				tracker.resetsHandler.resetYaw(referenceRotation)
 			}
 		}
+		ikHeadingManager.onYawReset()
+		highRateRecorder.onResetEvent("yaw", resetSourceName)
 		legTweaks.resetBuffer()
 		LogManager.info("[HumanSkeleton] Reset: yaw ($resetSourceName)")
 	}
@@ -1640,6 +1674,8 @@ class HumanSkeleton(
 				tracker.resetsHandler.resetMounting(referenceRotation)
 			}
 		}
+		ikHeadingManager.onMountingReset()
+		highRateRecorder.onResetEvent("mounting", resetSourceName)
 		legTweaks.resetBuffer()
 		localizer.reset()
 
@@ -1751,6 +1787,7 @@ class HumanSkeleton(
 	@VRServerThread
 	fun setLegTweaksEnabled(value: Boolean) {
 		legTweaks.enabled = value
+		ikHeadingManager.setPausedForAutoBone(!value)
 	}
 
 	/**

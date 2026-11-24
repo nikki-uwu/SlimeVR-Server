@@ -1,0 +1,600 @@
+package dev.slimevr.unit
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
+import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.IkHeadingConfig
+import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.EulerAngles
+import io.github.axisangles.ktmath.EulerOrder
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Path
+import java.util.zip.GZIPInputStream
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.max
+
+class AutoHeadingRecoveryTest {
+
+	@Test
+	fun testKotlinVsPythonParityUnder0p01DegAndCpuLatencyUnder50Ms() {
+		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
+			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
+
+		val mapper = ObjectMapper()
+		var expOriObs9t = DoubleArray(9)
+		var expOriZfirm9t = DoubleArray(9)
+		var expOriZfirm6t = DoubleArray(9)
+		val qRows = ArrayList<FloatArray>()
+		val vRows = ArrayList<FloatArray>()
+
+		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
+			var line = br.readLine()
+			while (line != null) {
+				if (line.startsWith("#")) {
+					when {
+						line.startsWith("# expected_ori_obs_9t_deg = ") -> {
+							expOriObs9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+						}
+
+						line.startsWith("# expected_ori_zfirm_9t_deg = ") -> {
+							expOriZfirm9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+						}
+
+						line.startsWith("# expected_ori_zfirm_6t_deg = ") -> {
+							expOriZfirm6t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+						}
+					}
+				} else if (line.isNotBlank()) {
+					val parts = line.split('\t')
+					val q = FloatArray(36) { i -> parts[2 + i].toFloat() }
+					val v = FloatArray(21) { i -> parts[38 + i].toFloat() }
+					qRows.add(q)
+					vRows.add(v)
+				}
+				line = br.readLine()
+			}
+		}
+
+		val tLen = qRows.size
+		assertTrue(tLen >= 100, "Expected >=100 fixture frames, got $tLen")
+		val qFlat = FloatArray(tLen * 36)
+		val vFlat = FloatArray(tLen * 21)
+		for (i in 0 until tLen) {
+			System.arraycopy(qRows[i], 0, qFlat, i * 36, 36)
+			System.arraycopy(vRows[i], 0, vFlat, i * 21, 21)
+		}
+
+		val res9t = net.infer(qFlat, vFlat, tLen, maskHmd = false)
+		val drop6t = booleanArrayOf(false, false, false, false, false, false, false, true, true)
+		val res6t = net.infer(qFlat, vFlat, tLen, maskHmd = false, imuDropMask = drop6t, dropWaist = true)
+
+		var maxObs9tErr = 0.0
+		var maxZfirm9tErr = 0.0
+		var maxZfirm6tErr = 0.0
+		for (i in 0 until 9) {
+			maxObs9tErr = max(maxObs9tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res9t.corObsDeg[i] - expOriObs9t[i])))
+			maxZfirm9tErr = max(maxZfirm9tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res9t.corZfirmDeg[i] - expOriZfirm9t[i])))
+			maxZfirm6tErr = max(maxZfirm6tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res6t.corZfirmDeg[i] - expOriZfirm6t[i])))
+		}
+
+		// Benchmark single-thread JVM latency on full 120s window (T=599 @ 5Hz)
+		val tBench = 599
+		val qBench = FloatArray(tBench * 36)
+		val vBench = FloatArray(tBench * 21)
+		for (i in 0 until tBench) {
+			val src = i % tLen
+			System.arraycopy(qRows[src], 0, qBench, i * 36, 36)
+			System.arraycopy(vRows[src], 0, vBench, i * 21, 21)
+		}
+		// JIT warmup + median of 11 runs (robust against occasional OS preemption spikes)
+		repeat(8) { net.infer(qBench, vBench, tBench, maskHmd = false) }
+		val nRuns = 11
+		val runMs = DoubleArray(nRuns)
+		for (r in 0 until nRuns) {
+			val t0 = System.nanoTime()
+			net.infer(qBench, vBench, tBench, maskHmd = false)
+			runMs[r] = (System.nanoTime() - t0) * 1e-6
+		}
+		runMs.sort()
+		val meanMs = runMs[nRuns / 2]
+
+		println(
+			"[AutoHeadingRecoveryTest] CMU 9t+6t Parity PASSED: max_obs_9t=${"%.6f".format(maxObs9tErr)} deg, " +
+				"max_zfirm_9t=${"%.6f".format(maxZfirm9tErr)} deg, max_zfirm_6t=${"%.6f".format(maxZfirm6tErr)} deg | " +
+				"JVM 1-thread latency (T=599 @ 5Hz) = ${"%.2f".format(meanMs)} ms",
+		)
+
+		assertTrue(maxObs9tErr < 0.01, "9t ori_obs parity error $maxObs9tErr deg >= 0.01 deg")
+		assertTrue(maxZfirm9tErr < 0.01, "9t ori_zfirm parity error $maxZfirm9tErr deg >= 0.01 deg")
+		assertTrue(maxZfirm6tErr < 0.01, "6t ori_zfirm parity error $maxZfirm6tErr deg >= 0.01 deg")
+		assertTrue(meanMs < 50.0, "JVM 1-thread latency $meanMs ms >= 50 ms budget")
+	}
+
+	@Test
+	fun testNonUprightSafetyGateOutputsExactZero() {
+		val dummySvf = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = DoubleArray(9) { 25.0 },
+			maskObs = BooleanArray(9) { true },
+			nodeInfo = DoubleArray(9) { 500.0 },
+			chInfo = 500.0,
+			uprightFrac = 0.30,
+			meanEdgeR = 0.95,
+			tstAcRms = 0.60,
+		)
+		val dummyOri = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 25.0 },
+			corZfirmDeg = DoubleArray(9) { 25.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 2.0 },
+			roomSigDeg = 2.0,
+		)
+		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = dummySvf,
+			ori = dummyOri,
+			upFrac = 0.30,
+			calAcRms = 0.60,
+			tstAcRms = 0.60,
+		)
+		for (i in 0 until 9) {
+			assertEquals(0.0, fused.fusSafeDeg[i], 0.0, "Non-upright safety gate MUST output exact 0.00 deg!")
+			assertEquals(0.0, fused.fusObsDeg[i], 0.0)
+		}
+
+		// Quiet standing (acRms < 0.20) must NOT trust SVF4 accel band
+		val quietFused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = dummySvf.copy(uprightFrac = 0.95, tstAcRms = 0.05),
+			ori = dummyOri.copy(corZfirmDeg = DoubleArray(9) { 0.0 }, maskZfirm = BooleanArray(9) { false }),
+			upFrac = 0.95,
+			calAcRms = 0.05,
+			tstAcRms = 0.05,
+		)
+		assertTrue(!quietFused.svfBandOk)
+		for (i in 0 until 9) {
+			assertEquals(0.0, quietFused.fusSafeDeg[i], 0.0)
+		}
+
+		// Toggle OFF zeroes applied yaw immediately
+		val ah = AutoHeadingRecovery(OnlineStrapSelfID())
+		ah.setEnabledState(false)
+		assertTrue(!ah.isApplyingLive())
+		for (i in 0 until 9) {
+			assertEquals(0f, ah.getAppliedYawRad(i), 0f)
+		}
+	}
+
+	@Test
+	fun testFusSafeV2SidewaysHeadLookProducesZeroFalseRoomDrift() {
+		// 1. Direct adversarial test: TinyOri outputs spurious +19 deg (45 deg look) and +56 deg (90 deg look)
+		//    while SVF4 is either quiet (!svfBandOk) OR active with tiny +0.4 deg noise (v1 bug!).
+		for (spuriousRoomDeg in doubleArrayOf(19.08, -19.08, 56.07, -56.07)) {
+			val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { spuriousRoomDeg },
+				corZfirmDeg = DoubleArray(9) { spuriousRoomDeg },
+				maskZfirm = BooleanArray(9) { true },
+				relSigDeg = DoubleArray(8) { 4.0 },
+				roomSigDeg = 4.0,
+			)
+			val svfQuiet = AutoHeadingRecovery.Svf4HeadingResult(
+				corObsDeg = DoubleArray(9) { 0.35 },
+				maskObs = BooleanArray(9) { true },
+				nodeInfo = DoubleArray(9) { 120.0 },
+				chInfo = 60.0,
+				uprightFrac = 0.95,
+				meanEdgeR = 0.70,
+				tstAcRms = 0.12,
+			)
+			val resQuiet = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuiet, oriSideways, 0.95, 0.55, 0.12)
+			for (k in 0 until 9) {
+				assertEquals(0.0, resQuiet.fusSafeDeg[k], 0.0, "Quiet SVF4 must reject sideways head-look room drift ($spuriousRoomDeg deg)")
+			}
+
+			val svfActiveNoisy = AutoHeadingRecovery.Svf4HeadingResult(
+				corObsDeg = DoubleArray(9) { if (spuriousRoomDeg > 0) 0.40 else -0.40 },
+				maskObs = BooleanArray(9) { true },
+				nodeInfo = DoubleArray(9) { 600.0 },
+				chInfo = 600.0,
+				uprightFrac = 0.95,
+				meanEdgeR = 0.94,
+				tstAcRms = 0.55,
+			)
+			val resActive = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfActiveNoisy, oriSideways, 0.95, 0.55, 0.55)
+			for (k in 0 until 9) {
+				assertEquals(0.0, resActive.fusSafeDeg[k], 0.0, "Active SVF4 with 0.4 deg noise must NOT sign-confirm sideways look ($spuriousRoomDeg deg)")
+			}
+		}
+
+		// 2. Real TinyOri weights + clean unscrambled walking fixture with synthetic +-45 deg & +-90 deg HMD yaw
+		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
+			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
+		val injectDeg = doubleArrayOf(15.0, -25.0, 10.0, -35.0, 40.0, -20.0, 30.0, -45.0, 25.0)
+		val qRows = ArrayList<FloatArray>()
+		val vRows = ArrayList<FloatArray>()
+		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
+			var line = br.readLine()
+			while (line != null) {
+				if (!line.startsWith("#") && line.isNotBlank()) {
+					val parts = line.split('\t')
+					qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
+					vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
+				}
+				line = br.readLine()
+			}
+		}
+		val tLen = qRows.size
+		val qClean = FloatArray(tLen * 36)
+		val vBase = FloatArray(tLen * 21)
+		for (t in 0 until tLen) {
+			System.arraycopy(qRows[t], 0, qClean, t * 36, 36)
+			System.arraycopy(vRows[t], 0, vBase, t * 21, 21)
+			// Undo fixture's synthetic scramble Ry(+injectDeg) -> Ry(-injectDeg) * q_i so all 9 IMUs have 0.0 deg error
+			for (i in 0 until 9) {
+				val half = Math.toRadians(-injectDeg[i]) * 0.5
+				val rw = kotlin.math.cos(half).toFloat()
+				val ry = kotlin.math.sin(half).toFloat()
+				val off = t * 36 + i * 4
+				val qx = qClean[off + 0]
+				val qy = qClean[off + 1]
+				val qz = qClean[off + 2]
+				val qw = qClean[off + 3]
+				qClean[off + 0] = rw * qx + ry * qz
+				qClean[off + 1] = rw * qy + ry * qw
+				qClean[off + 2] = rw * qz - ry * qx
+				qClean[off + 3] = rw * qw - ry * qy
+			}
+		}
+
+		val svfZeroNoise = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = DoubleArray(9) { 0.35 },
+			maskObs = BooleanArray(9) { true },
+			nodeInfo = DoubleArray(9) { 500.0 },
+			chInfo = 500.0,
+			uprightFrac = 0.95,
+			meanEdgeR = 0.95,
+			tstAcRms = 0.55,
+		)
+		for (lookDeg in doubleArrayOf(45.0, -45.0, 90.0, -90.0)) {
+			val vRot = vBase.copyOf()
+			val half = Math.toRadians(lookDeg) * 0.5
+			val rw = kotlin.math.cos(half).toFloat()
+			val ry = kotlin.math.sin(half).toFloat()
+			for (t in 0 until tLen) {
+				val off = t * 21 + 3 // HMD qx, qy, qz, qw
+				val qx = vRot[off + 0]
+				val qy = vRot[off + 1]
+				val qz = vRot[off + 2]
+				val qw = vRot[off + 3]
+				// q_new = q_y(lookDeg) * q_hmd
+				vRot[off + 0] = rw * qx + ry * qz
+				vRot[off + 1] = rw * qy + ry * qw
+				vRot[off + 2] = rw * qz - ry * qx
+				vRot[off + 3] = rw * qw - ry * qy
+			}
+			val ori = net.infer(qClean, vRot, tLen, maskHmd = false)
+			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfZeroNoise, ori, 0.95, 0.55, 0.55)
+			var maxSafe = 0.0
+			for (k in 0 until 9) maxSafe = max(maxSafe, abs(fused.fusSafeDeg[k]))
+			assertEquals(
+				0.0,
+				maxSafe,
+				0.01,
+				"Sideways head-look ($lookDeg deg) leaked false room drift: maxSafe=$maxSafe deg (oriObs[0]=${ori.corObsDeg[0]})",
+			)
+		}
+	}
+
+	@Test
+	fun testApplyDownstreamPreservesRotationOffsetZeroFootFlipAndHeightJump() {
+		// Regression test for P0 #1 (double rotationOffset bug in rotateBoneYaw):
+		// Applying non-zero yaw on HIP, L/R_LOWER_LEG (and L/R_FOOT with NO foot IMUs!)
+		// MUST preserve pitch/roll (< 0.01 deg) and foot/hip Y height (0.0000 mm jump)!
+		val nikkiOffsets = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.14266f,
+			SkeletonConfigOffsets.NECK to 0.07949f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.19991f,
+			SkeletonConfigOffsets.CHEST to 0.19991f,
+			SkeletonConfigOffsets.WAIST to 0.18464f,
+			SkeletonConfigOffsets.HIP to 0.041122817f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.41781f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.50828f,
+			SkeletonConfigOffsets.FOOT_LENGTH to 0.05f,
+			SkeletonConfigOffsets.FOOT_SHIFT to -0.05f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+		)
+
+		fun makeT(id: Int, pos: TrackerPosition, isHmd: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = pos.name,
+			trackerPosition = pos,
+			hasPosition = isHmd,
+			hasRotation = true,
+			hasAcceleration = !isHmd,
+			isHmd = isHmd,
+			allowReset = !isHmd,
+			allowMounting = !isHmd,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			if (isHmd) position = Vector3(0f, 1.65f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		// Strictly 9 IMUs + HEAD (NO foot trackers -> leftFootBone/rightFootBone inherit shin rotation!)
+		val trackers = listOf(
+			makeT(0, TrackerPosition.HEAD, isHmd = true),
+			makeT(1, TrackerPosition.HIP),
+			makeT(2, TrackerPosition.WAIST),
+			makeT(3, TrackerPosition.CHEST),
+			makeT(4, TrackerPosition.LEFT_UPPER_LEG),
+			makeT(5, TrackerPosition.RIGHT_UPPER_LEG),
+			makeT(6, TrackerPosition.LEFT_LOWER_LEG),
+			makeT(7, TrackerPosition.RIGHT_LOWER_LEG),
+			makeT(8, TrackerPosition.LEFT_UPPER_ARM),
+			makeT(9, TrackerPosition.RIGHT_UPPER_ARM),
+		)
+
+		val hpm = HumanPoseManager(trackers, nikkiOffsets)
+		val skel = hpm.skeleton
+		skel.analyticalSpine.enabled = false
+		skel.legTweaks.enabled = false
+		assertTrue(skel.leftLowerLegBone.length > 0.50f, "Expected configured lowerLeg length")
+		assertTrue(skel.leftFootBone.length > 0.04f, "Expected configured foot length with +90 deg rotationOffset")
+
+		// 1. Baseline frame with 0.0 deg AutoHeading yaw
+		skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9))
+		skel.updatePose()
+		val baseLFootY = skel.leftFootBone.getTailPosition().y
+		val baseRFootY = skel.rightFootBone.getTailPosition().y
+		val baseLKneeY = skel.leftLowerLegBone.getPosition().y
+		val baseRKneeY = skel.rightLowerLegBone.getPosition().y
+		val baseHipY = skel.hipBone.getTailPosition().y
+		val baseBones = arrayOf(
+			skel.leftFootBone,
+			skel.rightFootBone,
+			skel.leftLowerLegBone,
+			skel.rightLowerLegBone,
+			skel.leftHipBone,
+			skel.rightHipBone,
+		)
+		val baseLocalRots = Array(baseBones.size) { baseBones[it].getGlobalRotation() }
+
+		// 2. Apply non-zero yaw on HIP (+5 deg), L_SHIN (+8 deg), R_SHIN (-6 deg)
+		val yawDeg = doubleArrayOf(5.0, 0.0, 0.0, 0.0, 0.0, 8.0, -6.0, 0.0, 0.0)
+		val expectedBoneYaw = doubleArrayOf(8.0, -6.0, 8.0, -6.0, 5.0, 5.0)
+		skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
+		skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+		skel.updatePose()
+
+		// Height jump MUST be 0.0000 mm (under 0.01 mm) on feet, knees, and hip!
+		assertTrue(abs(skel.leftFootBone.getTailPosition().y - baseLFootY) * 1000f < 0.01f, "Left foot height jumped!")
+		assertTrue(abs(skel.rightFootBone.getTailPosition().y - baseRFootY) * 1000f < 0.01f, "Right foot height jumped!")
+		assertTrue(abs(skel.leftLowerLegBone.getPosition().y - baseLKneeY) * 1000f < 0.01f, "Left knee height jumped!")
+		assertTrue(abs(skel.rightLowerLegBone.getPosition().y - baseRKneeY) * 1000f < 0.01f, "Right knee height jumped!")
+		assertTrue(abs(skel.hipBone.getTailPosition().y - baseHipY) * 1000f < 0.01f, "Hip height jumped!")
+
+		// Shin-to-foot vertical length must stay exact 0.50828 m (never collapsed to 0.4657 m!)
+		val lShinToFoot = (skel.leftFootBone.getTailPosition() - skel.leftLowerLegBone.getPosition()).len()
+		val rShinToFoot = (skel.rightFootBone.getTailPosition() - skel.rightLowerLegBone.getPosition()).len()
+		assertEquals(0.50828f, lShinToFoot, 0.0001f)
+		assertEquals(0.50828f, rShinToFoot, 0.0001f)
+
+		// Each bone's rotation MUST differ from baseline ONLY by exact world Y yaw (< 0.01 deg pitch/roll distortion)!
+		for (i in baseBones.indices) {
+			val qExp = (
+				EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(expectedBoneYaw[i]).toFloat(), 0f).toQuaternion() *
+					baseLocalRots[i]
+				).unit()
+			val qAct = baseBones[i].getGlobalRotation().unit()
+			// Compute relative angle in Double via atan2 to avoid float32 acos(1 - 1 ULP) = 0.0396 deg singularity!
+			val ex = qExp.x.toDouble()
+			val ey = qExp.y.toDouble()
+			val ez = qExp.z.toDouble()
+			val ew = qExp.w.toDouble()
+			val ax = qAct.x.toDouble()
+			val ay = qAct.y.toDouble()
+			val az = qAct.z.toDouble()
+			val aw = qAct.w.toDouble()
+			val rw = abs(ew * aw + ex * ax + ey * ay + ez * az)
+			val rx = ew * ax - ex * aw - ey * az + ez * ay
+			val ry = ew * ay + ex * az - ey * aw - ez * ax
+			val rz = ew * az - ex * ay + ey * ax - ez * aw
+			val errDeg = 2.0 * kotlin.math.atan2(kotlin.math.sqrt(rx * rx + ry * ry + rz * rz), rw) * (180.0 / PI)
+			assertTrue(
+				errDeg < 0.01,
+				"Bone ${baseBones[i].boneType} suffered $errDeg deg non-yaw distortion (double rotationOffset regression!)",
+			)
+		}
+	}
+
+	@Test
+	fun testSidewaysHeadGuardBlocksSvfRoomMedLeakAndMheSnapsToZero() {
+		// Regression test for P0 #2 (t=269.74 s +8.03 deg false multi-bone jump & 45 s MHE tail)
+		val svfNoisyRoom = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = doubleArrayOf(8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03),
+			maskObs = BooleanArray(9) { true },
+			nodeInfo = DoubleArray(9) { 120.0 }, // weak on body nodes (wAcc < 0.18)
+			chInfo = 110.0, // just above 90 -> hasSvfRoom = true
+			uprightFrac = 0.95,
+			meanEdgeR = 0.90,
+			tstAcRms = 0.50,
+		)
+		val oriCleanZero = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 0.1 },
+			corZfirmDeg = DoubleArray(9) { 0.0 },
+			maskZfirm = BooleanArray(9) { false },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = 3.0,
+		)
+		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfNoisyRoom, oriCleanZero, 0.95, 0.50, 0.50)
+		for (k in 0 until 9) {
+			assertEquals(0.0, fused.fusSafeDeg[k], 0.0, "Uncorroborated svfRoomMed=+8.03 leaked to IMU $k!")
+		}
+
+		// Verify MHE snap-to-zero deadband (< 0.05 deg snaps immediately to 0.0f when target == 0)
+		val ah = AutoHeadingRecovery(OnlineStrapSelfID())
+		ah.setAppliedYawDegForTest(DoubleArray(9) { 0.04 })
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 0.0 })
+		ah.stepMheDtForTest(0.02)
+		for (k in 0 until 9) {
+			assertEquals(0f, ah.getAppliedYawRad(k), 0f, "MHE failed to snap < 0.05 deg tail to exact 0.0f!")
+		}
+
+		// Replay real rec_2026-11-23_214714.slimebin (t=240..273 s covering exact 269.74 s jump window!)
+		val rec214714 = File(
+			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_214714.slimebin",
+		)
+		org.junit.jupiter.api.Assumptions.assumeTrue(rec214714.exists(), "Local recording not present: ${rec214714.path}")
+		run {
+			val bytes = rec214714.readBytes()
+			val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+			val recBytes = 776
+			val nTotal = (bytes.size - 32) / recBytes
+			val t0Ns = bb.getLong(32)
+			val strap = OnlineStrapSelfID()
+			val ahReplay = AutoHeadingRecovery(strap)
+			val qImu = Array(9) { Quaternion.IDENTITY }
+			val aW = DoubleArray(27)
+			val rA = DoubleArray(81)
+			val pH = DoubleArray(3)
+			var last5T = -1.0
+			var last25T = -1.0
+			var lastInfT = -1.0
+			var prevT = -1.0
+			var maxJump269 = 0.0
+
+			for (f in 0 until nTotal step 3) {
+				val base = 32 + f * recBytes
+				val tSec = (bb.getLong(base) - t0Ns) * 1e-9
+				if (tSec < 186.0) continue
+				if (tSec > 272.5) break
+				val dt = if (prevT < 0.0) 0.018 else (tSec - prevT).coerceIn(0.001, 0.1)
+				prevT = tSec
+				val ph = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
+				val qh = Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit()
+				pH[0] = ph.x.toDouble()
+				pH[1] = ph.y.toDouble()
+				pH[2] = ph.z.toDouble()
+				for (j in 0 until 9) {
+					val o = base + 120 + j * 48
+					val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24)).unit()
+					qImu[j] = qa
+					OnlineStrapSelfID.quatToRowMajor3x3(qa, rA, j * 9)
+					aW[j * 3 + 0] = bb.getFloat(o + 32).toDouble()
+					aW[j * 3 + 1] = bb.getFloat(o + 36).toDouble()
+					aW[j * 3 + 2] = bb.getFloat(o + 40).toDouble()
+				}
+				strap.stepDirect(dt, aW, rA, pH)
+				val p5 = last5T < 0.0 || (tSec - last5T) >= 0.195
+				val p25 = last25T < 0.0 || (tSec - last25T) >= 0.039
+				if (p5) last5T = tSec
+				if (p25) last25T = tSec
+				ahReplay.ingestDirect5HzAnd25Hz(qImu, ph, qh, ph, Quaternion.IDENTITY, ph, Quaternion.IDENTITY, p5, p25, dt)
+				if (tSec >= 245.0 && (lastInfT < 0.0 || (tSec - lastInfT) >= 3.5)) {
+					lastInfT = tSec
+					val snap = ahReplay.runInferenceCycleOnce()
+					if (tSec in 265.0..272.5) {
+						for (k in 0 until 9) maxJump269 = max(maxJump269, abs(snap.targetSafeDeg[k]))
+					}
+				}
+			}
+			println("[AutoHeadingRecoveryTest] 214714 replay (265..272.5 s) max targetSafeDeg = ${"%.2f".format(maxJump269)} deg")
+			assertTrue(maxJump269 < 4.0, "214714 t~269.74s leaked false jump: maxJump269=$maxJump269 deg")
+		}
+	}
+
+	@Test
+	fun testUnmountedStrapSelfIdGuardAndCorruptedConfigSanitization(@TempDir tmpDir: Path) {
+		// 1. IkHeadingConfigManager.load() must reject NaN, ||u|| > 0.45 m, and radial > 0.22 m
+		val cfgPath = tmpDir.resolve("ik_heading_config.yml")
+		val cfgMgr = IkHeadingConfigManager(cfgPath)
+		val badRadial = LinkedHashMap<String, List<Double>>()
+		for (ed in OnlineStrapSelfID.EDGES) {
+			badRadial[ed.name] = listOf(0.25, 0.0, 0.25, 0.0, 0.10, 0.0) // radial = 0.35 m > 0.22 m!
+		}
+		cfgMgr.save(IkHeadingConfig(savedStrapOffsets = badRadial, savedStrapTimestampMs = 12345L))
+		val reloaded = cfgMgr.load()
+		assertTrue(reloaded.savedStrapOffsets.isEmpty(), "Out-of-bounds radial strap offsets must be discarded on load!")
+		assertEquals(0L, reloaded.savedStrapTimestampMs)
+
+		// 2. Corrupted 21:43:12 pre-reset offsets (within 0.22 m radial, but 12-29 cm off nominal!) must be rejected by loadWarmStart & cleared by IkHeadingManager
+		val poisoned214312 = linkedMapOf(
+			"HIP->WAIST" to listOf(0.0179, 0.0023, 0.0569, 0.0158, -0.0084, 0.0589),
+			"WAIST->CHEST" to listOf(0.0196, 0.0219, 0.0599, 0.0170, -0.0326, 0.0522),
+			"HIP->L_TH" to listOf(-0.0112, -0.0011, 0.0539, -0.0009, 0.0652, 0.0366),
+			"HIP->R_TH" to listOf(0.0509, 0.0053, 0.0569, 0.0330, 0.0708, 0.0215),
+			"L_TH->L_SH" to listOf(0.0115, -0.0528, 0.0367, 0.0529, 0.1840, -0.0005),
+			"R_TH->R_SH" to listOf(0.0218, 0.0626, 0.0268, -0.0415, 0.1621, 0.0235),
+			"CH->L_UA" to listOf(-0.0322, 0.0022, 0.0422, 0.0576, 0.0988, 0.0078),
+			"CH->R_UA" to listOf(0.0533, 0.0015, 0.0375, -0.0266, 0.0865, 0.0457),
+		)
+		cfgMgr.save(IkHeadingConfig(savedStrapOffsets = poisoned214312, savedStrapTimestampMs = 99999L))
+
+		val trackers = listOf(
+			Tracker(device = null, id = 0, name = "H", trackerPosition = TrackerPosition.HEAD, hasPosition = true, hasRotation = true, isHmd = true, trackRotDirection = false),
+			Tracker(device = null, id = 1, name = "HIP", trackerPosition = TrackerPosition.HIP, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 2, name = "W", trackerPosition = TrackerPosition.WAIST, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 3, name = "C", trackerPosition = TrackerPosition.CHEST, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 4, name = "LT", trackerPosition = TrackerPosition.LEFT_UPPER_LEG, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 5, name = "RT", trackerPosition = TrackerPosition.RIGHT_UPPER_LEG, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 6, name = "LS", trackerPosition = TrackerPosition.LEFT_LOWER_LEG, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 7, name = "RS", trackerPosition = TrackerPosition.RIGHT_LOWER_LEG, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 8, name = "LA", trackerPosition = TrackerPosition.LEFT_UPPER_ARM, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+			Tracker(device = null, id = 9, name = "RA", trackerPosition = TrackerPosition.RIGHT_UPPER_ARM, hasRotation = true, hasAcceleration = true, allowReset = true, allowMounting = true, needReset = true, trackRotDirection = false),
+		).onEach { it.status = TrackerStatus.OK }
+
+		val hpm = HumanPoseManager(trackers)
+		val skel = HumanSkeleton(hpm, trackers)
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+		try {
+			assertFalse(mgr.strapSelfId.warmStarted, "Poisoned 21:43:12 warm-start must be rejected!")
+			assertTrue(mgr.configManager.config.savedStrapOffsets.isEmpty(), "Rejected warm-start must be auto-cleared on disk!")
+			assertTrue(mgr.strapSelfId.lastSnapshot.waitingForReset, "Fresh session must start in waitingForReset=true")
+
+			// Feeding live frames BEFORE any reset must NOT ingest or accumulate Gram!
+			var tNs = 1_000_000_000L
+			repeat(200) {
+				assertFalse(mgr.strapSelfId.updateFromSkeleton(skel, tNs))
+				tNs += 20_000_000L
+			}
+			assertEquals(0L, mgr.strapSelfId.nUpdates)
+			assertEquals(0, mgr.strapSelfId.nGreenEdges())
+
+			// Even after onMountingReset(), if any tracker still has needReset=true, ingestion stays blocked!
+			mgr.onMountingReset()
+			assertFalse(mgr.strapSelfId.lastSnapshot.waitingForReset)
+			assertFalse(mgr.strapSelfId.updateFromSkeleton(skel, tNs))
+			assertEquals(0L, mgr.strapSelfId.nUpdates)
+
+			// Once needReset is cleared on all trackers, ingestion activates cleanly!
+			trackers.forEach { it.needReset = false }
+			tNs += 20_000_000L
+			mgr.strapSelfId.updateFromSkeleton(skel, tNs) // initializes SVF4
+			assertFalse(mgr.strapSelfId.lastSnapshot.waitingForReset)
+		} finally {
+			mgr.shutdown()
+		}
+	}
+}

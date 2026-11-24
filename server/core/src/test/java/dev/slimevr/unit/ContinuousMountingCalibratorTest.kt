@@ -1,0 +1,771 @@
+package dev.slimevr.unit
+
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.EulerAngles
+import io.github.axisangles.ktmath.EulerOrder
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+
+class ContinuousMountingCalibratorTest {
+
+	companion object {
+		val REAL_SLIMEBIN_105837 = File(
+			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_105837.slimebin",
+		)
+		val REAL_SLIMEBIN_095834 = File(
+			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_095834.slimebin",
+		)
+
+		private const val RAD_TO_DEG = 180.0 / PI
+		private const val DEG_TO_RAD = PI / 180.0
+
+		private val NIKKI_OFFSETS = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.14266f,
+			SkeletonConfigOffsets.NECK to 0.07949f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.19991f,
+			SkeletonConfigOffsets.CHEST to 0.19991f,
+			SkeletonConfigOffsets.WAIST to 0.18464f,
+			SkeletonConfigOffsets.HIP to 0.041122817f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.41781f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.50828f,
+			SkeletonConfigOffsets.UPPER_ARM to 0.31701f,
+			SkeletonConfigOffsets.LOWER_ARM to 0.29422f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+			SkeletonConfigOffsets.SHOULDERS_WIDTH to 0.35f,
+		)
+	}
+
+	private class Slimebin50Hz(
+		val t: DoubleArray,
+		val rc: IntArray,
+		val qRaw: Array<FloatArray>, // [n][9*4]
+		val qAdj: Array<FloatArray>, // [n][9*4]
+		val aRaw: Array<FloatArray>, // [n][9*3]
+		val hmdPos: Array<FloatArray>, // [n][3]
+		val hmdRot: Array<FloatArray>, // [n][4]
+	)
+
+	private fun loadSlimebin50Hz(file: File): Slimebin50Hz {
+		val bytes = file.readBytes()
+		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+		val recBytes = 776
+		val nTotal = (bytes.size - 32) / recBytes
+		val t0Ns = bb.getLong(32)
+
+		val keepIdx = ArrayList<Int>(nTotal / 3)
+		var nextTargetSec = -1e9
+		for (f in 0 until nTotal) {
+			val base = 32 + f * recBytes
+			val tSec = (bb.getLong(base) - t0Ns) * 1e-9
+			if (tSec >= nextTargetSec) {
+				keepIdx.add(f)
+				nextTargetSec = tSec + 0.0195 // ~50 Hz uniform decimation
+			}
+		}
+
+		val n = keepIdx.size
+		val t = DoubleArray(n)
+		val rc = IntArray(n)
+		val qRaw = Array(n) { FloatArray(36) }
+		val qAdj = Array(n) { FloatArray(36) }
+		val aRaw = Array(n) { FloatArray(27) }
+		val hmdPos = Array(n) { FloatArray(3) }
+		val hmdRot = Array(n) { FloatArray(4) }
+
+		for (i in 0 until n) {
+			val base = 32 + keepIdx[i] * recBytes
+			t[i] = (bb.getLong(base) - t0Ns) * 1e-9
+			rc[i] = bb.getInt(base + 20)
+			hmdPos[i][0] = bb.getFloat(base + 24)
+			hmdPos[i][1] = bb.getFloat(base + 28)
+			hmdPos[i][2] = bb.getFloat(base + 32)
+			hmdRot[i][0] = bb.getFloat(base + 36)
+			hmdRot[i][1] = bb.getFloat(base + 40)
+			hmdRot[i][2] = bb.getFloat(base + 44)
+			hmdRot[i][3] = bb.getFloat(base + 48)
+			for (j in 0 until 9) {
+				val o = base + 120 + j * 48
+				qRaw[i][j * 4 + 0] = bb.getFloat(o + 0)
+				qRaw[i][j * 4 + 1] = bb.getFloat(o + 4)
+				qRaw[i][j * 4 + 2] = bb.getFloat(o + 8)
+				qRaw[i][j * 4 + 3] = bb.getFloat(o + 12)
+				qAdj[i][j * 4 + 0] = bb.getFloat(o + 16)
+				qAdj[i][j * 4 + 1] = bb.getFloat(o + 20)
+				qAdj[i][j * 4 + 2] = bb.getFloat(o + 24)
+				qAdj[i][j * 4 + 3] = bb.getFloat(o + 28)
+				aRaw[i][j * 3 + 0] = bb.getFloat(o + 32)
+				aRaw[i][j * 3 + 1] = bb.getFloat(o + 36)
+				aRaw[i][j * 3 + 2] = bb.getFloat(o + 40)
+			}
+		}
+		return Slimebin50Hz(t, rc, qRaw, qAdj, aRaw, hmdPos, hmdRot)
+	}
+
+	private fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+		val out = DoubleArray(9)
+		for (r in 0 until 3) {
+			for (c in 0 until 3) {
+				out[r * 3 + c] =
+					a[r * 3 + 0] *
+					b[0 * 3 + c] +
+					a[r * 3 + 1] *
+					b[1 * 3 + c] +
+					a[r * 3 + 2] *
+					b[2 * 3 + c]
+			}
+		}
+		return out
+	}
+
+	private fun transpose3(a: DoubleArray): DoubleArray = doubleArrayOf(
+		a[0], a[3], a[6],
+		a[1], a[4], a[7],
+		a[2], a[5], a[8],
+	)
+
+	private fun rotYMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, 0.0, s,
+			0.0, 1.0, 0.0,
+			-s, 0.0, c,
+		)
+	}
+
+	private fun extractGroundTruthRMount(
+		sess: Slimebin50Hz,
+		tMnt: Double,
+		rcPost: Int,
+		winS: Double = 5.0,
+	): Array<DoubleArray> {
+		val idx = sess.t.indices.filter { i ->
+			sess.rc[i] == rcPost && sess.t[i] >= tMnt + 0.08 && sess.t[i] <= tMnt + winS
+		}
+		assertTrue(idx.size >= 25, "Expected >= 25 post-mounting frames for ground-truth R_mount, got ${idx.size}")
+
+		val rRawMats = Array(idx.size) { m ->
+			Array(9) { j ->
+				DoubleArray(9).also {
+					val o = j * 4
+					val q = sess.qRaw[idx[m]]
+					ContinuousMountingCalibrator.quatToMat3(
+						q[o].toDouble(),
+						q[o + 1].toDouble(),
+						q[o + 2].toDouble(),
+						q[o + 3].toDouble(),
+						it,
+					)
+				}
+			}
+		}
+		val rAdjMats = Array(idx.size) { m ->
+			Array(9) { j ->
+				DoubleArray(9).also {
+					val o = j * 4
+					val q = sess.qAdj[idx[m]]
+					ContinuousMountingCalibrator.quatToMat3(
+						q[o].toDouble(),
+						q[o + 1].toDouble(),
+						q[o + 2].toDouble(),
+						q[o + 3].toDouble(),
+						it,
+					)
+				}
+			}
+		}
+
+		// Fit exact world yaw psi_i mapping raw world -> SteamVR world via incremental angular velocity
+		val rmGt = Array(9) { DoubleArray(9) }
+		for (j in 0 until 9) {
+			var cNum = 0.0
+			var sNum = 0.0
+			for (m in 1 until idx.size) {
+				val rr0 = rRawMats[m - 1][j]
+				val rr1 = rRawMats[m][j]
+				val ra0 = rAdjMats[m - 1][j]
+				val ra1 = rAdjMats[m][j]
+				val wrx = 0.5 * ((rr1[6] * rr0[3] + rr1[7] * rr0[4] + rr1[8] * rr0[5]) - (rr1[3] * rr0[6] + rr1[4] * rr0[7] + rr1[5] * rr0[8]))
+				val wrz = 0.5 * ((rr1[3] * rr0[0] + rr1[4] * rr0[1] + rr1[5] * rr0[2]) - (rr1[0] * rr0[3] + rr1[1] * rr0[4] + rr1[2] * rr0[5]))
+				val wax = 0.5 * ((ra1[6] * ra0[3] + ra1[7] * ra0[4] + ra1[8] * ra0[5]) - (ra1[3] * ra0[6] + ra1[4] * ra0[7] + ra1[5] * ra0[8]))
+				val waz = 0.5 * ((ra1[3] * ra0[0] + ra1[4] * ra0[1] + ra1[5] * ra0[2]) - (ra1[0] * ra0[3] + ra1[1] * ra0[4] + ra1[2] * ra0[5]))
+				cNum += wrx * wax + wrz * waz
+				sNum += wrz * wax - wrx * waz
+			}
+			val psi = atan2(sNum, cNum)
+			val yInv = rotYMat(-psi)
+			val rmList = ArrayList<DoubleArray>(idx.size)
+			for (m in idx.indices) {
+				// Rm = R_raw^T * Ry(-psi) * R_adj
+				val rm = mul3(mul3(transpose3(rRawMats[m][j]), yInv), rAdjMats[m][j])
+				rmList.add(rm)
+			}
+			rmGt[j] = ContinuousMountingCalibrator.meanRotationSo3(rmList)
+		}
+		return rmGt
+	}
+
+	private fun evalYawErrDeg(
+		phiRad: DoubleArray,
+		qRawStand: Array<Quaternion>,
+		rmGt: Array<DoubleArray>,
+	): DoubleArray {
+		val errs = DoubleArray(9)
+		for (k in 0 until 9) {
+			val rStand = DoubleArray(9)
+			ContinuousMountingCalibrator.quatToMat3(
+				qRawStand[k].x.toDouble(),
+				qRawStand[k].y.toDouble(),
+				qRawStand[k].z.toDouble(),
+				qRawStand[k].w.toDouble(),
+				rStand,
+			)
+			val rmEst = mul3(transpose3(rStand), rotYMat(-phiRad[k]))
+			val d = mul3(transpose3(rmGt[k]), rmEst)
+			errs[k] = ContinuousMountingCalibrator.wrapDeg(atan2(d[2] - d[6], d[0] + d[8]) * RAD_TO_DEG)
+		}
+		return errs
+	}
+
+	private fun makeNineImuSkeleton(): Pair<HumanSkeleton, Pair<Tracker, Array<Tracker>>> {
+		val head = Tracker(
+			device = null, id = 0, name = "HEAD",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true, hasRotation = true, isHmd = true,
+			allowReset = false, allowMounting = false, trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		val positions = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+		val imus = Array(9) { k ->
+			Tracker(
+				device = null, id = k + 1, name = positions[k].name,
+				trackerPosition = positions[k],
+				hasRotation = true, hasAcceleration = true,
+				allowReset = true, allowMounting = true, trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val all = listOf(head) + imus.toList()
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		return skel to (head to imus)
+	}
+
+	private fun quatAngleDeg(a: Quaternion, b: Quaternion): Double {
+		val d = abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).toDouble().coerceIn(0.0, 1.0)
+		return 2.0 * acos(d) * RAD_TO_DEG
+	}
+
+	@Test
+	fun testAlgebraicExactnessOfApplyContinuousMountingFromStand() {
+		val qRawStand = EulerAngles(EulerOrder.YZX, 0.31f, -1.17f, 0.44f).toQuaternion().unit()
+		val qRawTest = EulerAngles(EulerOrder.YZX, -0.52f, 0.83f, -0.29f).toQuaternion().unit()
+		val hmdYawStand = 0.73f
+		val mountPhi = -1.24f
+
+		// Test with BOTH identity and arbitrary non-identity manual mountingOrientation presets!
+		val presets = listOf(
+			Quaternion.IDENTITY,
+			EulerAngles(EulerOrder.YZX, 0f, (PI / 2.0).toFloat(), 0f).toQuaternion().unit(),
+			EulerAngles(EulerOrder.YZX, 0.4f, -2.1f, 0.3f).toQuaternion().unit(),
+		)
+
+		val expectedStand = EulerAngles(EulerOrder.YZX, 0f, hmdYawStand, 0f).toQuaternion().unit()
+		val expectedTest = (
+			EulerAngles(EulerOrder.YZX, 0f, hmdYawStand + mountPhi, 0f).toQuaternion() *
+				qRawTest *
+				qRawStand.inv() *
+				EulerAngles(EulerOrder.YZX, 0f, -mountPhi, 0f).toQuaternion()
+			).unit()
+		val expectedWorldFix = EulerAngles(EulerOrder.YZX, 0f, hmdYawStand + mountPhi, 0f).toQuaternion().unit()
+
+		for (preset in presets) {
+			val tr = Tracker(
+				device = null, id = 4, name = "lthigh",
+				trackerPosition = TrackerPosition.LEFT_UPPER_LEG,
+				hasRotation = true, hasAcceleration = true,
+				allowReset = true, allowMounting = true, trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				resetsHandler.mountingOrientation = preset
+				setRotation(qRawStand)
+			}
+
+			tr.resetsHandler.applyContinuousMountingFromStand(qRawStand, hmdYawStand, mountPhi)
+			assertFalse(tr.needReset, "Continuous mounting reset must clear needReset")
+
+			// Verify standing pose maps exactly to Ry(hmdYawStand)
+			assertTrue(
+				quatAngleDeg(expectedStand, tr.getRotation()) < 0.02,
+				"Standing pose mismatch for preset $preset: ${quatAngleDeg(expectedStand, tr.getRotation())} deg",
+			)
+
+			// Verify arbitrary subsequent pose matches exact SlimeVR conjugation formula
+			tr.setRotation(qRawTest)
+			assertTrue(
+				quatAngleDeg(expectedTest, tr.getRotation()) < 0.02,
+				"Subsequent pose mismatch for preset $preset: ${quatAngleDeg(expectedTest, tr.getRotation())} deg",
+			)
+
+			// Verify getWorldHeadingFix matches Ry(hmdYawStand + mountPhi)
+			val wf = tr.resetsHandler.getWorldHeadingFix()
+			assertTrue(
+				quatAngleDeg(expectedWorldFix, wf) < 0.02,
+				"WorldHeadingFix mismatch for preset $preset: ${quatAngleDeg(expectedWorldFix, wf)} deg",
+			)
+		}
+	}
+
+	@Test
+	fun testReal105837And095834BlindContinuousTiltSvdParityAndLiveApply() {
+		val specs = listOf(
+			Triple(REAL_SLIMEBIN_105837, Triple(138.13, 143.12, 3), 137.4..145.6),
+			Triple(REAL_SLIMEBIN_095834, Triple(115.33, 119.80, 7), 114.6..121.4),
+		)
+
+		for ((file, meta, range) in specs) {
+			org.junit.jupiter.api.Assumptions.assumeTrue(file.exists(), "Local recording not present: ${file.path}")
+			val (_, tMnt, rcPost) = meta
+			val sess = loadSlimebin50Hz(file)
+			val rmGt = extractGroundTruthRMount(sess, tMnt, rcPost)
+
+			val (skel, pair) = makeNineImuSkeleton()
+			val (head, imus) = pair
+			val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+			val cal = ContinuousMountingCalibrator()
+
+			// Run through full live state machine: SETTLING (1.0 s) -> STANDING (auto-lock) -> CAPTURING
+			val tStartSec = range.start - 1.05
+			val tStartNs = (tStartSec * 1e9).toLong()
+			cal.start(tStartNs)
+			assertEquals(ContinuousMountingCalibrator.State.SETTLING, cal.state)
+
+			for (i in sess.t.indices) {
+				val ts = sess.t[i]
+				if (ts < tStartSec || ts > range.endInclusive) continue
+				head.position = Vector3(sess.hmdPos[i][0], sess.hmdPos[i][1], sess.hmdPos[i][2])
+				head.setRotation(
+					Quaternion(sess.hmdRot[i][3], sess.hmdRot[i][0], sess.hmdRot[i][1], sess.hmdRot[i][2]).unit(),
+				)
+				for (k in 0 until 9) {
+					val qo = k * 4
+					imus[k].setRotation(
+						Quaternion(
+							sess.qRaw[i][qo + 3],
+							sess.qRaw[i][qo + 0],
+							sess.qRaw[i][qo + 1],
+							sess.qRaw[i][qo + 2],
+						).unit(),
+					)
+					val ao = k * 3
+					imus[k].setAcceleration(
+						Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2]),
+					)
+				}
+				cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
+			}
+
+			val snapBeforeStop = cal.snapshot()
+			assertEquals("CAPTURING", snapBeforeStop.state, "Should have auto-locked standing and entered CAPTURING on ${file.name}")
+			assertTrue(snapBeforeStop.standLocked)
+			assertEquals(9, snapBeforeStop.confidentCount, "All 9 trackers must reach confident state on ${file.name}")
+			assertTrue(snapBeforeStop.squatPeakDeg > 45.0, "Expected squatPeakDeg > 45, got ${snapBeforeStop.squatPeakDeg}")
+
+			val outcome = cal.stopAndApply(skel, strap)
+			assertTrue(outcome.valid)
+			assertEquals(9, outcome.result.appliedCount)
+			assertTrue(outcome.result.skippedParts.isEmpty())
+			assertEquals(ContinuousMountingCalibrator.State.IDLE, cal.state)
+			assertEquals(0, cal.bufferedFrameCount, "Buffers must be cleared immediately after stopAndApply")
+
+			val yawErrs = evalYawErrDeg(outcome.phiRad, outcome.qRawStand, rmGt)
+			val all9Mae = yawErrs.map { abs(it) }.average()
+			println("[ContinuousMount Parity] ${file.name}: All-9 MAE=${"%.2f".format(all9Mae)} deg, per-IMU=${yawErrs.joinToString { "%.2f".format(it) }}")
+			assertTrue(
+				all9Mae < 1.5,
+				"All-9 Continuous_TiltSVD MAE on ${file.name} must be < 1.5 deg vs R_mount_slime, got $all9Mae deg (${yawErrs.toList()})",
+			)
+
+			// Verify live Tracker.getRotation() on a post-mounting frame matches real SlimeVR qAdj closely!
+			val checkIdx = sess.t.indices.first { sess.rc[it] == rcPost && sess.t[it] >= tMnt + 1.0 }
+			var liveGeoSum = 0.0
+			for (k in 0 until 9) {
+				val qo = k * 4
+				imus[k].setRotation(
+					Quaternion(
+						sess.qRaw[checkIdx][qo + 3],
+						sess.qRaw[checkIdx][qo + 0],
+						sess.qRaw[checkIdx][qo + 1],
+						sess.qRaw[checkIdx][qo + 2],
+					).unit(),
+				)
+				val qPred = imus[k].getRotation()
+				val qGt = Quaternion(
+					sess.qAdj[checkIdx][qo + 3],
+					sess.qAdj[checkIdx][qo + 0],
+					sess.qAdj[checkIdx][qo + 1],
+					sess.qAdj[checkIdx][qo + 2],
+				).unit()
+				liveGeoSum += quatAngleDeg(qPred, qGt)
+			}
+			val liveMeanGeo = liveGeoSum / 9.0
+			println("[ContinuousMount LiveApply] ${file.name}: mean live qAdj diff = ${"%.2f".format(liveMeanGeo)} deg")
+			assertTrue(liveMeanGeo < 3.0, "Live Tracker.getRotation() should closely match post-mounting qAdj, got $liveMeanGeo deg")
+		}
+	}
+
+	@Test
+	fun testShallowSquatSkipsUnconfidentTrackersNo180Flip() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
+		val sess = loadSlimebin50Hz(REAL_SLIMEBIN_105837)
+		val rmGt = extractGroundTruthRMount(sess, 143.12, 3)
+
+		val (skel, pair) = makeNineImuSkeleton()
+		val (head, imus) = pair
+		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+
+		// Pre-populate sentinel mountRotFix on every tracker to verify unconfident trackers are NOT mutated
+		val sentinelMount = Array(9) { k ->
+			imus[k].resetsHandler.applyContinuousMountingFromStand(Quaternion.IDENTITY, 0f, 0.11f * (k + 1))
+			imus[k].resetsHandler.mountRotFix
+		}
+
+		// Find exact standing R_stand to compute true thigh tilt so we feed ONLY shallow frames (th_tilt <= 25 deg)!
+		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
+		val rStand = Array(9) { k ->
+			ContinuousMountingCalibrator.meanRotationSo3(
+				standIdx.map { idx ->
+					DoubleArray(9).also {
+						val o = k * 4
+						val q = sess.qRaw[idx]
+						ContinuousMountingCalibrator.quatToMat3(
+							q[o].toDouble(),
+							q[o + 1].toDouble(),
+							q[o + 2].toDouble(),
+							q[o + 3].toDouble(),
+							it,
+						)
+					}
+				},
+			)
+		}
+
+		val cal = ContinuousMountingCalibrator()
+		cal.start(0L)
+		var simT = 0.0
+		val matTmp = DoubleArray(9)
+
+		// 1. Feed settling (1.0 s) + standing (1.4 s) from real stand window
+		for (idx in standIdx) {
+			val mask = 511
+			cal.ingestDirectSample(simT, mask, sess.qRaw[idx], sess.aRaw[idx], sess.hmdPos[idx], sess.hmdRot[idx])
+			simT += 0.02
+			if (cal.state == ContinuousMountingCalibrator.State.CAPTURING) break
+		}
+		// Pad standing smoothly holding last stand sample until CAPTURING (no artificial wrap discontinuity)
+		var pad = 0
+		val lastStandIdx = standIdx.last()
+		while (cal.state != ContinuousMountingCalibrator.State.CAPTURING && pad < 150) {
+			cal.ingestDirectSample(simT, 511, sess.qRaw[lastStandIdx], sess.aRaw[lastStandIdx], sess.hmdPos[lastStandIdx], sess.hmdRot[lastStandIdx])
+			simT += 0.02
+			pad++
+		}
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+
+		// 2. Feed ONLY shallow squat frames (th_tilt in [5..25] deg) from real 105837 squat
+		for (idx in sess.t.indices) {
+			if (sess.t[idx] !in 139.0..145.6) continue
+			var lTilt = 0.0
+			var rTilt = 0.0
+			for (k in intArrayOf(3, 4)) {
+				val o = k * 4
+				val q = sess.qRaw[idx]
+				ContinuousMountingCalibrator.quatToMat3(
+					q[o].toDouble(),
+					q[o + 1].toDouble(),
+					q[o + 2].toDouble(),
+					q[o + 3].toDouble(),
+					matTmp,
+				)
+				val rs = rStand[k]
+				val vyy = matTmp[3] * rs[3] + matTmp[4] * rs[4] + matTmp[5] * rs[5]
+				val deg = acos(vyy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+				if (k == 3) lTilt = deg else rTilt = deg
+			}
+			val thTilt = 0.5 * (lTilt + rTilt)
+			if (thTilt in 5.0..25.0) {
+				cal.ingestDirectSample(simT, 511, sess.qRaw[idx], sess.aRaw[idx], sess.hmdPos[idx], sess.hmdRot[idx])
+				simT += 0.02
+			}
+		}
+
+		val outcome = cal.stopAndApply(skel, strap)
+		val yawErrs = evalYawErrDeg(outcome.phiRad, outcome.qRawStand, rmGt)
+		println(
+			"[ContinuousMount Shallow25] applied=${outcome.result.appliedCount}/9, skipped=${outcome.result.skippedParts}, " +
+				"peaks=${outcome.peakTiltDeg.joinToString { "%.1f".format(it) }}, errs=${yawErrs.joinToString { "%.1f".format(it) }}",
+		)
+
+		// Verify strict confidence gate: every tracker with peak_tilt < 15 deg is skipped and untouched!
+		var sawSkipped = false
+		for (k in 0 until 9) {
+			if (outcome.peakTiltDeg[k] < 15.0 || outcome.planarity[k] < 3.0) {
+				assertFalse(outcome.confident[k], "${ContinuousMountingCalibrator.BODY_PARTS[k]} must NOT be confident")
+				assertTrue(outcome.result.skippedParts.contains(ContinuousMountingCalibrator.BODY_PARTS[k]))
+				assertTrue(
+					quatAngleDeg(sentinelMount[k], imus[k].resetsHandler.mountRotFix) < 1e-4,
+					"Unconfident ${ContinuousMountingCalibrator.BODY_PARTS[k]} mountRotFix must remain untouched!",
+				)
+				sawSkipped = true
+			} else {
+				assertTrue(outcome.confident[k])
+				// Confident trackers must NEVER flip 180 deg!
+				assertTrue(
+					abs(yawErrs[k]) < 20.0,
+					"Confident ${ContinuousMountingCalibrator.BODY_PARTS[k]} had excessive error ${yawErrs[k]} deg",
+				)
+			}
+		}
+		assertTrue(sawSkipped, "Expected shallow <=25 deg squat to skip at least one low-tilt tracker (shins)")
+		assertEquals(0, cal.bufferedFrameCount)
+	}
+
+	@Test
+	fun testBowLeggedSquatPlusWalkMermaidRefinementAndCleanWalkZeroHarm() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
+		val sess = loadSlimebin50Hz(REAL_SLIMEBIN_105837)
+		val rmGt = extractGroundTruthRMount(sess, 143.12, 3)
+
+		val (skel, _) = makeNineImuSkeleton()
+		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { strap.copyEdgePrior(e, it) } }
+
+		// Real 105837 Ski #1 (stand [137.4..138.8] -> squat [139.0..145.6]) + real 30 s walk [225.0..255.0]
+		// (ZERO yaw reset between squat and walk; mean_leg_r ~ 0.876 >= 0.85 -> svf_band_ok = true)
+		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
+		val rStandGt = Array(9) { k ->
+			ContinuousMountingCalibrator.meanRotationSo3(
+				standIdx.map { idx ->
+					DoubleArray(9).also {
+						val o = k * 4
+						val q = sess.qRaw[idx]
+						ContinuousMountingCalibrator.quatToMat3(
+							q[o].toDouble(),
+							q[o + 1].toDouble(),
+							q[o + 2].toDouble(),
+							q[o + 3].toDouble(),
+							it,
+						)
+					}
+				},
+			)
+		}
+
+		fun runCase(bowDeg: DoubleArray): ContinuousMountingCalibrator.SolveOutcome {
+			val cal = ContinuousMountingCalibrator()
+			cal.start(0L)
+			var simT = 0.0
+
+			// 1. Settling (1.0 s) + Standing (~1.2 s) without wrap discontinuity
+			var kPad = 0
+			while (cal.state != ContinuousMountingCalibrator.State.CAPTURING && kPad < 200) {
+				val idx = if (kPad < standIdx.size) standIdx[kPad] else standIdx.last()
+				cal.ingestDirectSample(simT, 511, sess.qRaw[idx], sess.aRaw[idx], sess.hmdPos[idx], sess.hmdRot[idx])
+				simT += 0.02
+				kPad++
+			}
+			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+
+			// 2. Squat [139.0..145.6] with optional physical bow-legged conjugation during squat ONLY
+			val rTmp = DoubleArray(9)
+			for (idx in sess.t.indices) {
+				if (sess.t[idx] !in 139.0..145.6) continue
+				val qMod = sess.qRaw[idx].copyOf()
+				for (k in 0 until 9) {
+					if (bowDeg[k] != 0.0) {
+						val o = k * 4
+						ContinuousMountingCalibrator.quatToMat3(
+							qMod[o].toDouble(),
+							qMod[o + 1].toDouble(),
+							qMod[o + 2].toDouble(),
+							qMod[o + 3].toDouble(),
+							rTmp,
+						)
+						// Physical bow-legged squat conjugation: R_bow = Ry(+bow) * R_raw * R_stand^T * Ry(-bow) * R_stand
+						val bRad = bowDeg[k] * DEG_TO_RAD
+						val dRw = mul3(rTmp, transpose3(rStandGt[k]))
+						val dRwBow = mul3(mul3(rotYMat(bRad), dRw), rotYMat(-bRad))
+						val rBow = mul3(dRwBow, rStandGt[k])
+						val qb = ContinuousMountingCalibrator.mat3ToQuat(rBow)
+						qMod[o + 0] = qb.x
+						qMod[o + 1] = qb.y
+						qMod[o + 2] = qb.z
+						qMod[o + 3] = qb.w
+					}
+				}
+				cal.ingestDirectSample(simT, 511, qMod, sess.aRaw[idx], sess.hmdPos[idx], sess.hmdRot[idx])
+				simT += 0.02
+			}
+
+			// 3. Real 30 s walk [225.0..255.0] (with 2.5 s pre-roll [222.5..225.0] for clean SVF4 continuity)
+			for (idx in sess.t.indices) {
+				if (sess.t[idx] !in 222.5..255.0) continue
+				cal.ingestDirectSample(simT, 511, sess.qRaw[idx], sess.aRaw[idx], sess.hmdPos[idx], sess.hmdRot[idx])
+				simT += 0.02
+			}
+			return cal.stopAndSolve(uNom)
+		}
+
+		// Case A: Clean 0 deg squat + 30 s walk -> MUST have 0.00 deg thigh change & zero harm!
+		val cleanOut = runCase(DoubleArray(9))
+		val cleanErrs = evalYawErrDeg(cleanOut.phiRad, cleanOut.qRawStand, rmGt)
+		val cleanThighDelta = abs(cleanOut.mermaidDeltaDeg[3]) + abs(cleanOut.mermaidDeltaDeg[4])
+		val cleanLegsMae = intArrayOf(3, 4, 5, 6).map { abs(cleanErrs[it]) }.average()
+		val cleanThighMae = 0.5 * (abs(cleanErrs[3]) + abs(cleanErrs[4]))
+		println(
+			"[ContinuousMount WalkClean] walkFwd=${cleanOut.walkFwdSamples}, mermaid=${cleanOut.mermaidRefined}, " +
+				"thighDelta=${"%.2f".format(cleanThighDelta)} deg, thighsMAE=${"%.2f".format(cleanThighMae)} deg, " +
+				"legsMAE=${"%.2f".format(cleanLegsMae)} deg, deltaLegs=${intArrayOf(3, 4, 5, 6).joinToString { "%.2f".format(cleanOut.mermaidDeltaDeg[it]) }}",
+		)
+		assertTrue(cleanOut.walkFwdSamples >= 150, "Expected >= 150 forward walk samples")
+		assertEquals(0.0, cleanThighDelta, 1e-6, "Clean 0 deg walk must apply 0.00 deg thigh Mermaid-Legs correction (zero harm!)")
+		assertTrue(cleanLegsMae < 1.5, "Clean 0 deg walk legs MAE must stay < 1.5 deg, got $cleanLegsMae")
+
+		// Case B: Bow-legged +-25 deg squat + 30 s walk -> MUST trigger Mermaid-Legs and cut thigh error >= 80%!
+		val bow25 = doubleArrayOf(0.0, 0.0, 0.0, +25.0, -25.0, +25.0, -25.0, 0.0, 0.0)
+		val bowOut = runCase(bow25)
+		val bowPhiPre = DoubleArray(9) { k ->
+			ContinuousMountingCalibrator.wrapRad(bowOut.phiRad[k] - bowOut.mermaidDeltaDeg[k] * DEG_TO_RAD)
+		}
+		val preErrs = evalYawErrDeg(bowPhiPre, bowOut.qRawStand, rmGt)
+		val postErrs = evalYawErrDeg(bowOut.phiRad, bowOut.qRawStand, rmGt)
+		val preThighMae = 0.5 * (abs(preErrs[3]) + abs(preErrs[4]))
+		val postThighMae = 0.5 * (abs(postErrs[3]) + abs(postErrs[4]))
+		val redPct = (1.0 - postThighMae / preThighMae) * 100.0
+		println(
+			"[ContinuousMount WalkBow25] walkFwd=${bowOut.walkFwdSamples}, mermaid=${bowOut.mermaidRefined}, " +
+				"thighMAE: ${"%.2f".format(preThighMae)} -> ${"%.2f".format(postThighMae)} deg (${"%.1f".format(redPct)}% reduction), " +
+				"deltaLegs=${intArrayOf(3, 4, 5, 6).joinToString { "%.2f".format(bowOut.mermaidDeltaDeg[it]) }}",
+		)
+		assertTrue(bowOut.mermaidRefined, "Bow-legged +-25 deg squat + 30 s walk must trigger Mermaid-Legs walk polish")
+		assertTrue(
+			redPct >= 80.0,
+			"Expected >= 80% thigh error reduction on bow_25deg + 30s walk, got ${"%.1f".format(redPct)}% ($preThighMae -> $postThighMae deg)",
+		)
+	}
+
+	@Test
+	fun testCancelAndStopLeaveZeroRetainedBuffersAndIdleState() {
+		val (skel, pair) = makeNineImuSkeleton()
+		val (_, imus) = pair
+		val cal = ContinuousMountingCalibrator()
+		imus[0].resetsHandler.applyContinuousMountingFromStand(Quaternion.IDENTITY, 0f, 0.42f)
+		val sentinel = imus[0].resetsHandler.mountRotFix
+
+		cal.start(0L)
+		val q = FloatArray(36).apply { for (k in 0 until 9) this[k * 4 + 3] = 1f }
+		val a = FloatArray(27)
+		val hp = floatArrayOf(0f, 1.6f, 0f)
+		val hr = floatArrayOf(0f, 0f, 0f, 1f)
+		for (i in 0 until 200) {
+			cal.ingestDirectSample(i * 0.02, 511, q, a, hp, hr)
+		}
+		assertTrue(cal.bufferedFrameCount > 0)
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+
+		cal.cancel()
+		assertEquals(ContinuousMountingCalibrator.State.IDLE, cal.state)
+		assertEquals(0, cal.bufferedFrameCount, "cancel() must clear all capture buffers immediately")
+		assertTrue(quatAngleDeg(sentinel, imus[0].resetsHandler.mountRotFix) < 1e-5, "cancel() must never mutate trackers")
+
+		// Stop during SETTLING (before stand lock) -> clean IDLE, zero mutations, valid summary
+		cal.start(0L)
+		cal.ingestDirectSample(0.2, 511, q, a, hp, hr)
+		val out = cal.stopAndApply(skel)
+		assertFalse(out.valid)
+		assertEquals(ContinuousMountingCalibrator.State.IDLE, cal.state)
+		assertEquals(0, cal.bufferedFrameCount)
+		assertNotNull(cal.lastResult)
+	}
+
+	@Test
+	fun testHmdOmegaBlocksPrematureStandLockAndIPoseArmResetSafety() {
+		val (skel, pair) = makeNineImuSkeleton()
+		val (_, imus) = pair
+		val cal = ContinuousMountingCalibrator()
+		cal.start(0L)
+
+		val q = FloatArray(36).apply { for (k in 0 until 9) this[k * 4 + 3] = 1f }
+		val a = FloatArray(27)
+		val hp = floatArrayOf(0f, 1.6f, 0f)
+
+		// 1. Feed 1.0 s settling + 7.0 s where IMUs are 100% still BUT HMD rotates rapidly (30 deg/s)!
+		//    Must NOT lock at 2.5 s OR 6.0 s because HMD omegaMax >= 12 deg/s!
+		var simT = 0.0
+		for (i in 0 until 400) {
+			val hmdYaw = Math.toRadians(30.0 * simT).toFloat()
+			val qh = EulerAngles(EulerOrder.YZX, 0f, hmdYaw, 0f).toQuaternion().unit()
+			val hr = floatArrayOf(qh.x, qh.y, qh.z, qh.w)
+			cal.ingestDirectSample(simT, 511, q, a, hp, hr)
+			simT += 0.02
+		}
+		assertEquals(
+			ContinuousMountingCalibrator.State.STANDING,
+			cal.state,
+			"Moving HMD (> 12 deg/s) must prevent premature stand lock even after 6.0 s!",
+		)
+
+		// 2. Now hold HMD + IMUs still for 1.2 s -> locks cleanly into CAPTURING!
+		val hrStill = floatArrayOf(0f, 0f, 0f, 1f)
+		for (i in 0 until 65) {
+			cal.ingestDirectSample(simT, 511, q, a, hp, hrStill)
+			simT += 0.02
+		}
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+		cal.cancel()
+
+		// 3. Verify applyContinuousMountingFromStand treats upper arms strictly as I-pose (tposeDownFix = IDENTITY)
+		val arm = imus[7] // LEFT_UPPER_ARM
+		val qRawStand = EulerAngles(EulerOrder.YZX, 0.2f, -0.5f, 0.3f).toQuaternion().unit()
+		arm.setRotation(qRawStand)
+		arm.resetsHandler.applyContinuousMountingFromStand(qRawStand, 0.4f, -0.8f)
+		val expectedStand = EulerAngles(EulerOrder.YZX, 0f, 0.4f, 0f).toQuaternion().unit()
+		assertTrue(
+			quatAngleDeg(expectedStand, arm.getRotation()) < 0.02,
+			"Continuous mounting on arm must map I-pose stand directly to Ry(hmdYawStand), got ${quatAngleDeg(expectedStand, arm.getRotation())} deg",
+		)
+	}
+}

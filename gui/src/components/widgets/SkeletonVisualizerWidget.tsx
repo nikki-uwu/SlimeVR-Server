@@ -7,9 +7,20 @@ import {
   BasedSkeletonHelper,
 } from '@/utils/skeletonHelper';
 import {
+  AmbientLight,
   Bone,
+  BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
+  DirectionalLight,
+  EdgesGeometry,
   GridHelper,
   Group,
+  LineBasicMaterial,
+  LineSegments,
+  Mesh,
+  MeshBasicMaterial,
+  MeshLambertMaterial,
   PerspectiveCamera,
   Quaternion,
   Scene,
@@ -26,10 +37,30 @@ import { Typography } from '@/components/commons/Typography';
 import { useAtomValue } from 'jotai';
 import { bonesAtom } from '@/store/app-store';
 import { useConfig } from '@/hooks/config';
+import {
+  showLearnedTrackersAtom,
+  smartTrackingStatusAtom,
+  TrackerVisualView,
+  useSmartTrackingSubscription,
+} from '@/hooks/smart-tracking';
 import { Tween } from '@tweenjs/tween.js';
 import { EyeIcon } from '@/components/commons/icon/EyeIcon';
 
 const GROUND_COLOR = '#2c2c6b';
+
+const MAX_TRACKER_SLOTS = 12;
+const TRACKER_BODY_PART_MAP: Record<string, BodyPart> = {
+  HIP: BodyPart.HIP,
+  WAIST: BodyPart.WAIST,
+  CHEST: BodyPart.CHEST,
+  UPPER_CHEST: BodyPart.UPPER_CHEST,
+  LEFT_UPPER_LEG: BodyPart.LEFT_UPPER_LEG,
+  RIGHT_UPPER_LEG: BodyPart.RIGHT_UPPER_LEG,
+  LEFT_LOWER_LEG: BodyPart.LEFT_LOWER_LEG,
+  RIGHT_LOWER_LEG: BodyPart.RIGHT_LOWER_LEG,
+  LEFT_UPPER_ARM: BodyPart.LEFT_UPPER_ARM,
+  RIGHT_UPPER_ARM: BodyPart.RIGHT_UPPER_ARM,
+};
 
 // Just need to know the length of the total body, so don't need right legs
 const Y_PARTS = [
@@ -76,10 +107,177 @@ function initializePreview(
   grid.position.set(0, 0, 0);
   scene.add(grid);
 
+  // Subtle lighting for 3D tracker box depth readability (does not affect unlit LineMaterial)
+  const ambientLight = new AmbientLight(0xffffff, 0.78);
+  scene.add(ambientLight);
+  const dirLight = new DirectionalLight(0xffffff, 0.65);
+  dirLight.position.set(2.5, 4.0, 3.0);
+  scene.add(dirLight);
+
   const skeletonGroup = new Group();
   let skeletonHelper = new BasedSkeletonHelper(skeleton[0]);
   skeletonHelper.resolution.copy(resolution);
   skeletonGroup.add(skeletonHelper);
+
+  // Shared geometries & materials for oriented 3D learned tracker boxes (zero per-frame alloc)
+  // Slab shape: tallest vertically (+Y = 5.2 cm), medium width (+X = 3.6 cm), thin depth (+Z = 1.6 cm)
+  const trackerOverlayGroup = new Group();
+  const trackerBodyGeo = new BoxGeometry(0.036, 0.052, 0.016);
+  const trackerFrontGeo = new BoxGeometry(0.024, 0.036, 0.003);
+  const trackerEdgesGeo = new EdgesGeometry(trackerBodyGeo);
+
+  const learnedBodyMat = new MeshLambertMaterial({ color: 0x183446 });
+  const unlearnedBodyMat = new MeshLambertMaterial({ color: 0x334155 });
+  const learnedFrontMat = new MeshBasicMaterial({ color: 0x50e897 });
+  const unlearnedFrontMat = new MeshBasicMaterial({ color: 0x94a3b8 });
+  const learnedEdgeMat = new LineBasicMaterial({ color: 0x50e897 });
+  const unlearnedEdgeMat = new LineBasicMaterial({ color: 0x64748b });
+
+  type TrackerSlot = {
+    group: Group;
+    bodyMesh: Mesh;
+    frontMesh: Mesh;
+    edges: LineSegments;
+  };
+
+  const trackerSlots: TrackerSlot[] = [];
+  for (let i = 0; i < MAX_TRACKER_SLOTS; i++) {
+    const group = new Group();
+    group.visible = false;
+    const bodyMesh = new Mesh(trackerBodyGeo, unlearnedBodyMat);
+    const frontMesh = new Mesh(trackerFrontGeo, unlearnedFrontMat);
+    frontMesh.position.set(0, 0, 0.0086); // +Z front-face orientation strip
+    const edges = new LineSegments(trackerEdgesGeo, unlearnedEdgeMat);
+    group.add(bodyMesh);
+    group.add(frontMesh);
+    group.add(edges);
+    trackerOverlayGroup.add(group);
+    trackerSlots.push({ group, bodyMesh, frontMesh, edges });
+  }
+
+  // Subtle tether lines from bone stick to each tracker box on skin
+  const tetherPositions = new Float32Array(MAX_TRACKER_SLOTS * 2 * 3);
+  const tetherGeo = new BufferGeometry();
+  const tetherAttr = new BufferAttribute(tetherPositions, 3);
+  tetherGeo.setAttribute('position', tetherAttr);
+  tetherGeo.setDrawRange(0, 0);
+  const tetherMat = new LineBasicMaterial({
+    color: 0x50e897,
+    transparent: true,
+    opacity: 0.55,
+  });
+  const tetherLines = new LineSegments(tetherGeo, tetherMat);
+  tetherLines.frustumCulled = false;
+  trackerOverlayGroup.add(tetherLines);
+  skeletonGroup.add(trackerOverlayGroup);
+
+  // Reusable scratch math objects for 60 fps updates
+  const _jointPos = new Vector3();
+  const _offsetWorld = new Vector3();
+  const _trackerPos = new Vector3();
+  const _boneAnchor = new Vector3();
+  const _boneQuat = new Quaternion();
+  const _pcbQuat = new Quaternion();
+
+  let latestBones: Map<BodyPart, BoneT> = new Map();
+  let latestTrackerVisuals: TrackerVisualView[] = [];
+  let showTrackersEnabled = true;
+
+  const syncTrackerOverlays = () => {
+    if (
+      !showTrackersEnabled ||
+      latestTrackerVisuals.length === 0 ||
+      latestBones.size === 0
+    ) {
+      trackerOverlayGroup.visible = false;
+      return;
+    }
+    trackerOverlayGroup.visible = true;
+
+    const rootBone = latestBones.get(BoneKind.root);
+    const rootX = rootBone?.headPositionG?.x ?? 0;
+    const rootZ = rootBone?.headPositionG?.z ?? 0;
+
+    let tetherVerts = 0;
+    const count = Math.min(MAX_TRACKER_SLOTS, latestTrackerVisuals.length);
+    for (let i = 0; i < MAX_TRACKER_SLOTS; i++) {
+      const slot = trackerSlots[i];
+      if (i >= count) {
+        slot.group.visible = false;
+        continue;
+      }
+      const tv = latestTrackerVisuals[i];
+      const bp = TRACKER_BODY_PART_MAP[tv.bodyPart];
+      const boneT = bp !== undefined ? latestBones.get(bp) : undefined;
+      if (!tv.connected || !boneT || !boneT.headPositionG || !boneT.rotationG) {
+        slot.group.visible = false;
+        continue;
+      }
+
+      _jointPos.set(
+        boneT.headPositionG.x - rootX,
+        boneT.headPositionG.y,
+        boneT.headPositionG.z - rootZ
+      );
+      _boneQuat
+        .set(
+          boneT.rotationG.x,
+          boneT.rotationG.y,
+          boneT.rotationG.z,
+          boneT.rotationG.w
+        )
+        .normalize();
+
+      const loc = tv.localOffsetMeters;
+      _offsetWorld
+        .set(loc[0] ?? 0, loc[1] ?? 0, loc[2] ?? 0)
+        .applyQuaternion(_boneQuat);
+      _trackerPos.copy(_jointPos).add(_offsetWorld);
+
+      slot.group.position.copy(_trackerPos);
+      if (tv.pcbLocalRot && tv.pcbLocalRot.length === 4) {
+        _pcbQuat
+          .set(
+            tv.pcbLocalRot[0],
+            tv.pcbLocalRot[1],
+            tv.pcbLocalRot[2],
+            tv.pcbLocalRot[3]
+          )
+          .normalize();
+        slot.group.quaternion.copy(_boneQuat).multiply(_pcbQuat);
+      } else {
+        slot.group.quaternion.copy(_boneQuat);
+      }
+      slot.bodyMesh.material = tv.learned ? learnedBodyMat : unlearnedBodyMat;
+      slot.frontMesh.material = tv.learned
+        ? learnedFrontMat
+        : unlearnedFrontMat;
+      slot.edges.material = tv.learned ? learnedEdgeMat : unlearnedEdgeMat;
+      slot.group.visible = true;
+
+      // Perpendicular anchor point along the bone segment for crisp tether
+      const tAlongBone = Math.max(
+        0,
+        Math.min(boneT.boneLength, -(loc[1] ?? 0))
+      );
+      _boneAnchor
+        .set(0, -tAlongBone, 0)
+        .applyQuaternion(_boneQuat)
+        .add(_jointPos);
+
+      const base = tetherVerts * 3;
+      tetherPositions[base] = _boneAnchor.x;
+      tetherPositions[base + 1] = _boneAnchor.y;
+      tetherPositions[base + 2] = _boneAnchor.z;
+      tetherPositions[base + 3] = _trackerPos.x;
+      tetherPositions[base + 4] = _trackerPos.y;
+      tetherPositions[base + 5] = _trackerPos.z;
+      tetherVerts += 2;
+    }
+
+    tetherGeo.setDrawRange(0, tetherVerts);
+    tetherAttr.needsUpdate = true;
+  };
 
   scene.add(skeletonGroup);
   scene.add(skeleton[0]);
@@ -170,6 +368,7 @@ function initializePreview(
   const animate = (currentTime: number) => {
     animationFrameId = requestAnimationFrame(animate);
 
+    if (document.hidden || resolution.x < 2 || resolution.y < 2) return;
     const now = performance.now();
     const elapsed = now - lastRenderTimeRef;
     if (elapsed < frameInterval) return;
@@ -180,7 +379,7 @@ function initializePreview(
   animationFrameId = requestAnimationFrame(animate);
 
   // Make sure orbit controls works only on the current view
-  canvas.addEventListener('pointermove', (event) => {
+  const onPointerMove = (event: PointerEvent) => {
     const x = event.offsetX / resolution.x;
     const y = 1 - event.offsetY / resolution.y;
     views.forEach((v) => {
@@ -195,7 +394,8 @@ function initializePreview(
         v.controls.enabled = false;
       }
     });
-  });
+  };
+  canvas.addEventListener('pointermove', onPointerMove);
 
   return {
     resize: (width: number, height: number) => {
@@ -209,6 +409,7 @@ function initializePreview(
     },
     rebuildSkeleton,
     updatesBones: (bones: Map<BodyPart, BoneT>) => {
+      latestBones = bones;
       skeleton.forEach(
         (bone) => bone instanceof BoneKind && bone.updateData(bones)
       );
@@ -225,10 +426,33 @@ function initializePreview(
         skeletonOffset = newSkeletinOffset;
         skeletonGroup.position.set(0, skeletonOffset, 0);
       }
+
+      syncTrackerOverlays();
+    },
+    updateTrackerVisuals: (
+      visuals: TrackerVisualView[],
+      showTrackers: boolean
+    ) => {
+      latestTrackerVisuals = visuals;
+      showTrackersEnabled = showTrackers;
+      syncTrackerOverlays();
     },
     destroy: () => {
       cancelAnimationFrame(animationFrameId);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      views.forEach((v) => v.controls.dispose());
       skeletonHelper.dispose();
+      trackerBodyGeo.dispose();
+      trackerFrontGeo.dispose();
+      trackerEdgesGeo.dispose();
+      tetherGeo.dispose();
+      learnedBodyMat.dispose();
+      unlearnedBodyMat.dispose();
+      learnedFrontMat.dispose();
+      unlearnedFrontMat.dispose();
+      learnedEdgeMat.dispose();
+      unlearnedEdgeMat.dispose();
+      tetherMat.dispose();
       if (!renderer) return;
       renderer.dispose();
       renderer = null; // Very important for js to free the WebGL context. dispose does not to it alone
@@ -311,6 +535,9 @@ function SkeletonVisualizer({
   const containerRef = useRef<HTMLDivElement>(null);
   const resizeObserver = useRef(new ResizeObserver(([e]) => onResize(e)));
   const _bones = useAtomValue(bonesAtom);
+  useSmartTrackingSubscription();
+  const smartStatus = useAtomValue(smartTrackingStatusAtom);
+  const showLearnedTrackers = useAtomValue(showLearnedTrackersAtom);
 
   const bones = useMemo(() => {
     return new Map(_bones.map((b) => [b.bodyPart, b]));
@@ -328,6 +555,15 @@ function SkeletonVisualizer({
     if (!context || disabled) return;
     context.updatesBones(bones);
   }, [bones, disabled]);
+
+  useEffect(() => {
+    const context = previewContext.current;
+    if (!context || disabled) return;
+    context.updateTrackerVisuals(
+      smartStatus?.trackerVisuals ?? [],
+      showLearnedTrackers
+    );
+  }, [smartStatus?.trackerVisuals, showLearnedTrackers, disabled]);
 
   const onResize = (e: ResizeObserverEntry) => {
     const context = previewContext.current;

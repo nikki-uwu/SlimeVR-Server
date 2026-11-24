@@ -33,6 +33,9 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 	private val lastDataByHID: MutableMap<HidDevice, Int> = HashMap()
 	private val hidServicesSpecification = HidServicesSpecification()
 	private var hidServices: HidServices? = null
+	private val qScratch = IntArray(4)
+	private val aScratch = IntArray(3)
+	private val mScratch = IntArray(3)
 
 	init {
 		hidServicesSpecification.setAutoStart(false)
@@ -162,9 +165,12 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 		synchronized(devicesByHID) {
 			var devicesPresent = false
 			var devicesDataReceived = false
-			val q = intArrayOf(0, 0, 0, 0)
-			val a = intArrayOf(0, 0, 0)
-			val m = intArrayOf(0, 0, 0)
+			val q = qScratch
+			val a = aScratch
+			val m = mScratch
+			q.fill(0)
+			a.fill(0)
+			m.fill(0)
 			for ((hidDevice, deviceList) in devicesByHID) {
 				val dataReceived: ByteArray = try {
 					hidDevice.readAll(0) // multiples 64 bytes

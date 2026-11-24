@@ -114,6 +114,10 @@ class Tracker @JvmOverloads constructor(
 ) {
 	private val timer = BufferedTimer(1f)
 	private var timeAtLastUpdate: Long = System.currentTimeMillis()
+
+	@Volatile
+	var lastDataTickNs: Long = 0L
+		private set
 	private var timeScheduledSleep: Long = Long.MAX_VALUE
 	private var _rotation = Quaternion.IDENTITY
 
@@ -284,21 +288,20 @@ class Tracker @JvmOverloads constructor(
 	 * Synchronized with the VRServer's 1000hz while loop
 	 */
 	fun tick(deltaTime: Float) {
-		if (usesTimeout) {
-			if (System.currentTimeMillis() - timeAtLastUpdate > DISCONNECT_MS) {
-				status = TrackerStatus.DISCONNECTED
-			} else if (System.currentTimeMillis() - timeAtLastUpdate > TIMEOUT_MS) {
-				status = TrackerStatus.TIMED_OUT
+		if (usesTimeout || usesSleep) {
+			val nowMs = System.currentTimeMillis()
+			if (usesTimeout) {
+				if (nowMs - timeAtLastUpdate > DISCONNECT_MS) {
+					status = TrackerStatus.DISCONNECTED
+				} else if (nowMs - timeAtLastUpdate > TIMEOUT_MS) {
+					status = TrackerStatus.TIMED_OUT
+				}
 			}
-		}
 
-		if (usesSleep && status != TrackerStatus.DISCONNECTED) {
-			if (System.currentTimeMillis() > timeScheduledSleep) {
-				status = TrackerStatus.TIMED_OUT
-			}
-			// Want to also use timeout but without following disconnect
-			if (System.currentTimeMillis() - timeAtLastUpdate > TIMEOUT_MS) {
-				status = TrackerStatus.TIMED_OUT
+			if (usesSleep && status != TrackerStatus.DISCONNECTED) {
+				if (nowMs > timeScheduledSleep || nowMs - timeAtLastUpdate > TIMEOUT_MS) {
+					status = TrackerStatus.TIMED_OUT
+				}
 			}
 		}
 
@@ -314,6 +317,7 @@ class Tracker @JvmOverloads constructor(
 	fun dataTick() {
 		timer.update()
 		timeAtLastUpdate = System.currentTimeMillis()
+		lastDataTickNs = System.nanoTime()
 		if (trackRotDirection) {
 			filteringHandler.dataTick(getAdjustedRotation())
 		}

@@ -58,6 +58,7 @@ dependencies {
 	implementation(project(":solarxr-protocol"))
 
 	implementation("commons-cli:commons-cli:1.11.0")
+	implementation("com.fasterxml.jackson.core:jackson-databind:2.21.0")
 	implementation("org.apache.commons:commons-lang3:3.20.0")
 	implementation("com.google.protobuf:protobuf-java:4.31.1")
 	implementation("net.java.dev.jna:jna:5.+")
@@ -66,6 +67,15 @@ dependencies {
 		exclude(group = "com.fazecast", module = "android")
 	}
 	implementation("org.hid4java:hid4java:0.8.0")
+
+	testImplementation(kotlin("test"))
+	testImplementation(platform("org.junit:junit-bom:6.0.2"))
+	testImplementation("org.junit.jupiter:junit-jupiter")
+	testImplementation("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+	useJUnitPlatform()
 }
 
 tasks.shadowJar {

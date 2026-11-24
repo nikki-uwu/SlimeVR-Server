@@ -1,0 +1,301 @@
+package dev.slimevr.unit
+
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
+import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.nio.file.Path
+import java.util.zip.GZIPInputStream
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+
+class PerformanceAndLeakSoakTest {
+
+	private fun makeTracker(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+		device = null,
+		id = id,
+		name = "perf-${pos.name}",
+		trackerPosition = pos,
+		hasPosition = hasPos,
+		hasRotation = true,
+		hasAcceleration = !hasPos,
+		isHmd = pos == TrackerPosition.HEAD,
+		allowReset = false,
+		allowMounting = false,
+	).apply {
+		status = TrackerStatus.OK
+		if (hasPos) position = Vector3(0f, 1.60f, 0f)
+		setRotation(Quaternion.IDENTITY)
+	}
+
+	private fun usedHeapMb(): Double {
+		System.gc()
+		Thread.sleep(30)
+		System.gc()
+		val rt = Runtime.getRuntime()
+		return (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
+	}
+
+	@Test
+	fun test50kTickEndToEndSoakZeroMemoryLeakAndTierBudgets(@TempDir tmpDir: Path) {
+		val offsets = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.142f,
+			SkeletonConfigOffsets.NECK to 0.080f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.200f,
+			SkeletonConfigOffsets.CHEST to 0.200f,
+			SkeletonConfigOffsets.WAIST to 0.185f,
+			SkeletonConfigOffsets.HIP to 0.041f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.418f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.508f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+		)
+		val tHead = makeTracker(0, TrackerPosition.HEAD, hasPos = true)
+		val tLHand = makeTracker(10, TrackerPosition.LEFT_HAND, hasPos = true)
+		val tRHand = makeTracker(11, TrackerPosition.RIGHT_HAND, hasPos = true)
+		val tImus = arrayOf(
+			makeTracker(1, TrackerPosition.HIP),
+			makeTracker(2, TrackerPosition.WAIST),
+			makeTracker(3, TrackerPosition.CHEST),
+			makeTracker(4, TrackerPosition.LEFT_UPPER_LEG),
+			makeTracker(5, TrackerPosition.RIGHT_UPPER_LEG),
+			makeTracker(6, TrackerPosition.LEFT_LOWER_LEG),
+			makeTracker(7, TrackerPosition.RIGHT_LOWER_LEG),
+			makeTracker(8, TrackerPosition.LEFT_UPPER_ARM),
+			makeTracker(9, TrackerPosition.RIGHT_UPPER_ARM),
+		)
+		val allTrackers = listOf(tHead, tLHand, tRHand) + tImus.toList()
+		val hpm = HumanPoseManager(allTrackers, offsets)
+		val skel = HumanSkeleton(hpm, allTrackers)
+		val mgr = IkHeadingManager(
+			skel,
+			configPath = tmpDir.resolve("ik_heading_config.yml"),
+			startBackgroundWorker = false,
+		)
+
+		val bones = arrayOf(
+			skel.headBone, skel.neckBone, skel.upperChestBone, skel.chestBone,
+			skel.waistBone, skel.hipBone, skel.leftUpperLegBone, skel.rightUpperLegBone,
+			skel.leftLowerLegBone, skel.rightLowerLegBone,
+		)
+		val expectedLens = FloatArray(bones.size) { bones[it].length }
+
+		var tNs = 1_000_000_000L
+		val dtNs = 5_000_000L // 200 Hz synthetic stream
+
+		// Warmup 5,000 ticks for HotSpot C2 JIT
+		for (step in 0 until 5000) {
+			val phase = step * 0.02f
+			tHead.position = Vector3(0.01f * sin(phase), 1.60f + 0.01f * cos(phase), 0f)
+			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.1f * sin(phase), 0f, 0f)))
+			mgr.preUpdatePose(tNs)
+			skel.updatePose()
+			mgr.applyAutoHeadingDownstream()
+			skel.updateBones()
+			mgr.analyticalSpine.update(tNs)
+			mgr.postUpdatePose(tNs)
+			tNs += dtNs
+		}
+
+		val heapBeforeMb = usedHeapMb()
+
+		// 50,000-tick soak loop
+		var maxBoneErrMm = 0.0
+		val tSoak0 = System.nanoTime()
+		for (step in 0 until 50_000) {
+			val phase = step * 0.015f
+			tHead.position = Vector3(0.02f * sin(phase), 1.60f + 0.015f * cos(phase), 0f)
+			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.15f * sin(phase), 0.05f * cos(phase), 0f)))
+			tImus[1].setRotation(Quaternion.fromRotationVector(Vector3(-0.08f * sin(phase), 0f, 0f)))
+			mgr.preUpdatePose(tNs)
+			skel.updatePose()
+			mgr.applyAutoHeadingDownstream()
+			skel.updateBones()
+			mgr.analyticalSpine.update(tNs)
+			mgr.postUpdatePose(tNs)
+			if (step % 500 == 0) {
+				for (b in bones.indices) {
+					val errMm = abs((bones[b].getTailPosition() - bones[b].getPosition()).len() - expectedLens[b]).toDouble() * 1000.0
+					maxBoneErrMm = max(maxBoneErrMm, errMm)
+				}
+			}
+			tNs += dtNs
+		}
+		val soakTotalMs = (System.nanoTime() - tSoak0) * 1e-6
+		val heapAfterMb = usedHeapMb()
+		val heapGrowthMb = heapAfterMb - heapBeforeMb
+
+		// Measure Tier B: OnlineStrapSelfID active vs locked-GREEN vs disabled short-circuit
+		val aDummy = DoubleArray(27)
+		val rIdent = DoubleArray(81)
+		for (i in 0 until 9) {
+			rIdent[i * 9 + 0] = 1.0
+			rIdent[i * 9 + 4] = 1.0
+			rIdent[i * 9 + 8] = 1.0
+		}
+		val strapBench = OnlineStrapSelfID()
+		repeat(2000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
+		val tActive0 = System.nanoTime()
+		repeat(10_000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
+		val activeUsPerTick = (System.nanoTime() - tActive0) * 1e-3 / 10_000.0
+
+		// Drive synthetic 3-axis rotations so all 8 edges converge GREEN & lock (persistedAllGreen = true)
+		val strapLock = OnlineStrapSelfID()
+		val rSynth = DoubleArray(81)
+		val aSynth = DoubleArray(27)
+		for (step in 0 until 2800) { // 28 s @ 100 Hz
+			val tS = step * 0.01
+			for (i in 0 until 9) {
+				val rx = 0.6 * sin(2.7 * tS + i * 0.3)
+				val ry = 0.6 * cos(3.1 * tS + i * 0.5)
+				val rz = 0.6 * sin(3.7 * tS + i * 0.7)
+				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
+				OnlineStrapSelfID.quatToRowMajor3x3(q, rSynth, i * 9)
+			}
+			strapLock.stepDirect(0.01, aSynth, rSynth)
+		}
+		assertTrue(strapLock.isLockedGreen(), "Synthetic 3-axis excitation should converge all 8/8 GREEN & lock")
+		repeat(2000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
+		val tLockedSvf0 = System.nanoTime()
+		repeat(10_000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
+		val lockedSvfUsPerTick = (System.nanoTime() - tLockedSvf0) * 1e-3 / 10_000.0
+
+		// Short-circuit both OFF inside IkHeadingManager.preUpdatePose()
+		mgr.updateConfigPatch(autoHeadingEnabled = false, strapAdaptationEnabled = false)
+		repeat(2000) {
+			mgr.preUpdatePose(tNs)
+			tNs += dtNs
+		}
+		val tOff0 = System.nanoTime()
+		repeat(50_000) {
+			mgr.preUpdatePose(tNs)
+			tNs += dtNs
+		}
+		val offUsPerTick = (System.nanoTime() - tOff0) * 1e-3 / 50_000.0
+
+		mgr.shutdown()
+
+		println(
+			"[PerformanceAndLeakSoakTest] 50k-tick soak PASSED in ${"%.1f".format(soakTotalMs)} ms " +
+				"(${"%.3f".format(soakTotalMs / 50.0)} us/tick full pipeline) | " +
+				"heap ${"%.2f".format(heapBeforeMb)} -> ${"%.2f".format(heapAfterMb)} MB (delta=${"%.2f".format(heapGrowthMb)} MB) | " +
+				"maxBoneErr=${"%.6f".format(maxBoneErrMm)} mm | " +
+				"StrapActive=${"%.3f".format(activeUsPerTick)} us/tick | " +
+				"StrapLockedSVF=${"%.3f".format(lockedSvfUsPerTick)} us/tick | " +
+				"DisabledShortCircuit=${"%.3f".format(offUsPerTick)} us/tick",
+		)
+
+		assertTrue(maxBoneErrMm < 0.001, "Bone stretch violation during 50k soak: $maxBoneErrMm mm")
+		assertTrue(heapGrowthMb < 4.0, "Retained heap grew too much during 50k soak: $heapGrowthMb MB")
+		assertTrue(offUsPerTick < 0.25, "Disabled short-circuit should be near zero CPU, got $offUsPerTick us/tick")
+	}
+
+	@Test
+	fun testAutoHeadingInstantZeroMsSkipAndCooperativePacing(@TempDir tmpDir: Path) {
+		val hpm = HumanPoseManager(emptyList())
+		val skel = HumanSkeleton(hpm, emptyList())
+		val strap = OnlineStrapSelfID()
+		val ah = AutoHeadingRecovery(strap)
+
+		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
+			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
+		val qRows = ArrayList<FloatArray>()
+		val vRows = ArrayList<FloatArray>()
+		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
+			var line = br.readLine()
+			while (line != null) {
+				if (!line.startsWith("#") && line.isNotBlank()) {
+					val parts = line.split('\t')
+					qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
+					vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
+				}
+				line = br.readLine()
+			}
+		}
+
+		// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip neural net in ~0.0 ms!
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		for (step in 0 until 150) {
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = Vector3(0f, 0.50f, 0f),
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3(-0.2f, 0.45f, 0f),
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3(0.2f, 0.45f, 0f),
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = true,
+				push25Hz = false,
+				dtS = 0.2,
+			)
+		}
+		val tSkip0 = System.nanoTime()
+		val nonUprightSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
+		val skipMs = (System.nanoTime() - tSkip0) * 1e-6
+		assertEquals(0.0, nonUprightSnap.lastInferMs, 0.0, "Non-upright posture must skip inference cleanly")
+		assertTrue(skipMs < 5.0, "Non-upright skip took $skipMs ms (expected < 5 ms)")
+
+		// 2. Stationary standing: first pass evaluates, subsequent stationary pass skips in 0.0 ms!
+		ah.onUserReset()
+		for (step in 0 until 150) {
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = Vector3(0f, 1.60f, 0f),
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3(-0.2f, 1.10f, 0f),
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3(0.2f, 1.10f, 0f),
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = true,
+				push25Hz = false,
+				dtS = 0.2,
+			)
+		}
+		val firstStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = true)
+		assertTrue(firstStatSnap.lastInferMs > 0.0, "First stationary standing cycle should run once")
+		val tStatSkip0 = System.nanoTime()
+		val secondStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
+		val statSkipMs = (System.nanoTime() - tStatSkip0) * 1e-6
+		assertEquals(0.0, secondStatSnap.lastInferMs, 0.0, "Unchanged stationary cycle must skip in 0.0 ms")
+		assertTrue(statSkipMs < 5.0, "Stationary skip took $statSkipMs ms (expected < 5 ms)")
+
+		// 3. Cooperative pacing spreads T=599 inference smoothly over ~140-260 ms instead of a single CPU spike
+		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val tBench = 599
+		val qBench = FloatArray(tBench * 36)
+		val vBench = FloatArray(tBench * 21)
+		for (i in 0 until tBench) {
+			val src = i % qRows.size
+			System.arraycopy(qRows[src], 0, qBench, i * 36, 36)
+			System.arraycopy(vRows[src], 0, vBench, i * 21, 21)
+		}
+		val unpaced = net.infer(qBench, vBench, tBench, maskHmd = false, paceSliceNs = 0L)
+		val tPace0 = System.nanoTime()
+		val paced = net.infer(qBench, vBench, tBench, maskHmd = false, paceSliceNs = 15_000_000L)
+		val pacedWallMs = (System.nanoTime() - tPace0) * 1e-6
+		for (k in 0 until 9) {
+			assertEquals(unpaced.corObsDeg[k], paced.corObsDeg[k], 1e-9, "Pacing must preserve bit-exact output")
+		}
+		println(
+			"[PerformanceAndLeakSoakTest] Non-upright skip=${"%.3f".format(skipMs)} ms | " +
+				"Stationary skip=${"%.3f".format(statSkipMs)} ms | " +
+				"Paced T=599 spread=${"%.1f".format(pacedWallMs)} ms (8 slices x 15ms)",
+		)
+		assertTrue(pacedWallMs in 110.0..450.0, "Expected cooperative paced spread ~150-250 ms, got $pacedWallMs ms")
+	}
+}

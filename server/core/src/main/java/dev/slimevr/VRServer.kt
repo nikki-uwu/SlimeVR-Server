@@ -29,6 +29,7 @@ import dev.slimevr.setup.HandshakeHandler
 import dev.slimevr.setup.TapSetupHandler
 import dev.slimevr.status.StatusSystem
 import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.*
 import dev.slimevr.tracking.trackers.udp.TrackersUDPServer
@@ -186,6 +187,17 @@ class VRServer @JvmOverloads constructor(
 			registerTracker(tracker)
 		}
 
+		try {
+			Runtime.getRuntime().addShutdownHook(
+				Thread({
+					if (humanPoseManager.isSkeletonPresent) {
+						humanPoseManager.skeleton.ikHeadingManager.shutdown()
+					}
+				}, "IkHeading-Shutdown"),
+			)
+		} catch (_: IllegalStateException) {
+		}
+
 		instance = this
 	}
 
@@ -244,35 +256,47 @@ class VRServer @JvmOverloads constructor(
 
 	@VRServerThread
 	override fun run() {
+		var seenSchedGen = -1
 		trackersServer.start()
-		while (true) {
-			// final long start = System.currentTimeMillis();
-			fpsTimer.update()
-			do {
-				val task = tasks.poll() ?: break
-				task.run()
-			} while (true)
-			for (task in onTick) {
-				task.run()
+		try {
+			while (true) {
+				val curSchedGen = IkThreadSchedulerHook.configGeneration.get()
+				if (curSchedGen != seenSchedGen) {
+					seenSchedGen = curSchedGen
+					IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER)
+				}
+				// final long start = System.currentTimeMillis();
+				fpsTimer.update()
+				do {
+					val task = tasks.poll() ?: break
+					task.run()
+				} while (true)
+				for (task in onTick) {
+					task.run()
+				}
+				for (bridge in bridges) {
+					bridge.dataRead()
+				}
+				for (tracker in trackers) {
+					tracker.tick(fpsTimer.timePerFrame)
+				}
+				humanPoseManager.update()
+				for (bridge in bridges) {
+					bridge.dataWrite()
+				}
+				vrcOSCHandler.update()
+				vMCHandler.update()
+				// final long time = System.currentTimeMillis() - start;
+				try {
+					sleep(1) // 1000Hz
+				} catch (error: InterruptedException) {
+					LogManager.info("VRServer thread interrupted")
+					break
+				}
 			}
-			for (bridge in bridges) {
-				bridge.dataRead()
-			}
-			for (tracker in trackers) {
-				tracker.tick(fpsTimer.timePerFrame)
-			}
-			humanPoseManager.update()
-			for (bridge in bridges) {
-				bridge.dataWrite()
-			}
-			vrcOSCHandler.update()
-			vMCHandler.update()
-			// final long time = System.currentTimeMillis() - start;
-			try {
-				sleep(1) // 1000Hz
-			} catch (error: InterruptedException) {
-				LogManager.info("VRServer thread interrupted")
-				break
+		} finally {
+			if (humanPoseManager.isSkeletonPresent) {
+				humanPoseManager.skeleton.ikHeadingManager.shutdown()
 			}
 		}
 	}

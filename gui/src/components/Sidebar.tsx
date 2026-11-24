@@ -21,6 +21,13 @@ import { useConfig } from '@/hooks/config';
 import { useBHV } from '@/hooks/bvh';
 import { usePauseTracking } from '@/hooks/pause-tracking';
 import { PlayIcon } from './commons/icon/PlayIcon';
+import { useAtom, useAtomValue } from 'jotai';
+import {
+  showLearnedTrackersAtom,
+  smartTrackingAvailableAtom,
+  useSmartTrackingSubscription,
+} from '@/hooks/smart-tracking';
+import { CHECKBOX_CLASSES } from './commons/Checkbox';
 
 export function PreviewControls({ open }: { open: boolean }) {
   const [userHeight, setUserHeight] = useState('');
@@ -146,6 +153,11 @@ export function PreviewControls({ open }: { open: boolean }) {
 function PreviewSection({ open }: { open: boolean }) {
   const { config, setConfig } = useConfig();
   const [disabledRender, setDisabledRender] = useState(config?.skeletonPreview);
+  useSmartTrackingSubscription();
+  const smartAvailable = useAtomValue(smartTrackingAvailableAtom);
+  const [showLearnedTrackers, setShowLearnedTrackers] = useAtom(
+    showLearnedTrackersAtom
+  );
 
   const toggleRender = () => {
     setConfig({ skeletonPreview: disabledRender });
@@ -195,6 +207,29 @@ function PreviewSection({ open }: { open: boolean }) {
           <EyeIcon width={18} closed={!disabledRender} />
         </div>
       </Tooltip>
+      {smartAvailable && !disabledRender && (
+        <label
+          className={classNames(
+            'absolute left-2 top-14 bg-background-60 bg-opacity-85 hover:bg-background-50 rounded-lg px-2.5 py-1.5 flex items-center gap-2 cursor-pointer select-none transition-opacity',
+            {
+              'opacity-0 pointer-events-none': !open,
+              'opacity-100': open,
+            }
+          )}
+        >
+          <input
+            type="checkbox"
+            checked={showLearnedTrackers}
+            onChange={(e) => setShowLearnedTrackers(e.currentTarget.checked)}
+            className={classNames(CHECKBOX_CLASSES, 'w-4 h-4')}
+          />
+          <Typography
+            variant="standard"
+            id="preview-show_learned_trackers"
+            whitespace="whitespace-nowrap"
+          />
+        </label>
+      )}
       <PreviewControls open={open} />
     </div>
   );

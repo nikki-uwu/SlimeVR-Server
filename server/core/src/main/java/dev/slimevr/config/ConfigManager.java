@@ -173,4 +173,8 @@ public class ConfigManager {
 	public VRConfig getVrConfig() {
 		return vrConfig;
 	}
+
+	public String getConfigPath() {
+		return configPath;
+	}
 }

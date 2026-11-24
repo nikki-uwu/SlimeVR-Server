@@ -1,0 +1,707 @@
+package dev.slimevr.tracking.processor.ik
+
+import dev.slimevr.VRServer
+import dev.slimevr.tracking.processor.Bone
+import dev.slimevr.tracking.processor.BoneType
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import io.eiren.util.logging.LogManager
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import java.nio.ByteBuffer
+import java.nio.file.Path
+import kotlin.math.PI
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Unified coordinator for all Phase 4 Pure-Kotlin IK & Heading Recovery modules:
+ *  - [IkHeadingConfigManager] (atomic sibling `ik_heading_config.yml`)
+ *  - [OnlineStrapSelfID] (Track 1 SVF4 + 8-edge Cholesky + GREEN/READY)
+ *  - [AutoHeadingRecovery] (Track 2b `FusSafe_Kotlin` on `Thread.MIN_PRIORITY` daemon)
+ *  - [RigidPip9ImuV3] (Track 3 50 Hz native + 1000 Hz SLERP)
+ *  - [PhysicsProportionsCalibrator] (detector + Better AutoBone Gauss-Newton solver)
+ *
+ * Publishes an immutable 4 Hz `@Volatile` [IkStatusSnapshot] for [IkSidebandServer]
+ * with ZERO locks and ZERO allocations on the 200+ Hz `VRServer` hot loop.
+ */
+class IkHeadingManager(
+	val skeleton: HumanSkeleton,
+	configPath: Path = defaultConfigPath(skeleton),
+	startBackgroundWorker: Boolean = (skeleton.humanPoseManager.server != null),
+) {
+	data class ConfigView(
+		val autoHeadingEnabled: Boolean,
+		val strapAdaptationEnabled: Boolean,
+		val rigidSpineIkEnabled: Boolean,
+		val spineIkMode: String,
+		val warmStartStraps: Boolean,
+		val proportionsPromptDismissed: Boolean,
+		val lowImpactScheduling: Boolean,
+	)
+
+	data class RigidSpineView(
+		val enabled: Boolean,
+		val active: Boolean,
+		val mode: String,
+		val pausedForAutoBone: Boolean,
+		val lastStepMs: Double,
+		val fsHz: Double,
+		val latestDeltasDeg: DoubleArray,
+	)
+
+	data class RecorderView(
+		val recording: Boolean,
+		val elapsedSec: Double,
+		val framesWritten: Long,
+		val lastFileName: String?,
+	)
+
+	data class ProportionsView(
+		val status: String,
+		val shouldPrompt: Boolean,
+		val captureState: String,
+		val maxDiffRawCm: Double,
+		val maxDiffScaledCm: Double,
+		val currentHeightCm: Double,
+		val elapsedSec: Double,
+		val frameCount: Int,
+		val headTurnFrames: Int,
+		val squatBendFrames: Int,
+		val readyToSolve: Boolean,
+		val proposal: PhysicsProportionsCalibrator.CalibrationProposal?,
+		val errorMessage: String?,
+	)
+
+	data class TrackerVisualView(
+		val bodyPart: String,
+		val boneType: String,
+		val connected: Boolean,
+		val learned: Boolean,
+		val localOffsetMeters: DoubleArray,
+		val worldPos: DoubleArray,
+		val worldRot: DoubleArray,
+		val pcbLocalRot: DoubleArray,
+		val appliedYawDeg: Double,
+	)
+
+	data class IkStatusSnapshot(
+		val schemaVersion: Int,
+		val serverVersion: String,
+		val timestampMs: Long,
+		val config: ConfigView,
+		val autoHeading: AutoHeadingRecovery.HeadingSnapshot,
+		val strapSelfId: OnlineStrapSelfID.StrapSnapshot,
+		val rigidSpineIk: RigidSpineView,
+		val proportions: ProportionsView,
+		val recorder: RecorderView,
+		val mounting: ContinuousMountingCalibrator.MountingSnapshot,
+		val trackerVisuals: List<TrackerVisualView>,
+	)
+
+	companion object {
+		private const val SNAPSHOT_INTERVAL_NS = 250_000_000L // 4 Hz
+		private const val RAD_TO_DEG = 180.0 / PI
+
+		private fun defaultConfigPath(skeleton: HumanSkeleton): Path {
+			val srv = skeleton.humanPoseManager.server
+			return if (srv != null) {
+				IkHeadingConfigManager.resolveSiblingPath(srv.configManager.configPath)
+			} else {
+				java.nio.file.Paths.get(
+					System.getProperty("java.io.tmpdir"),
+					"slimevr_headless_ik_heading_${System.nanoTime()}.yml",
+				)
+			}
+		}
+	}
+
+	val configManager = IkHeadingConfigManager(configPath)
+	val strapSelfId = OnlineStrapSelfID()
+	val autoHeading = AutoHeadingRecovery(strapSelfId)
+	val analyticalSpine = AnalyticalSmoothSpine(skeleton, autoHeadingProvider = { autoHeading })
+	val proportions = PhysicsProportionsCalibrator()
+	val mounting = ContinuousMountingCalibrator()
+
+	@Volatile
+	var spineIkMode: String = IkDefaults.SPINE_MODE_ANALYTICAL
+		private set
+
+	private var pausedByAutoBone: Boolean = false
+	private var pausedByMounting: Boolean = false
+	private var lastSnapshotNs: Long = 0L
+	private val deltasScratch = FloatArray(IkDefaults.SPINE_OUT_DIM)
+	private val u6Scratch = DoubleArray(6)
+
+	@Volatile
+	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
+		private set
+
+	init {
+		val cfg = configManager.load()
+		strapSelfId.setNominalPriorsFromSkeleton(skeleton)
+		strapSelfId.setPersistCallback { offsetsMap ->
+			configManager.update {
+				it.savedStrapOffsets = LinkedHashMap(offsetsMap)
+				it.savedStrapTimestampMs = System.currentTimeMillis()
+			}
+			LogManager.info("[OnlineStrapSelfID] All 8 edges GREEN - persisted warm-start offsets to ik_heading_config.yml")
+		}
+		if (cfg.warmStartStraps && cfg.savedStrapOffsets.isNotEmpty()) {
+			val ok = strapSelfId.loadWarmStart(cfg.savedStrapOffsets)
+			if (ok) {
+				LogManager.info("[OnlineStrapSelfID] Loaded warm-start strap offsets from ik_heading_config.yml")
+			} else {
+				LogManager.warning("[OnlineStrapSelfID] Discarding corrupted warm-start strap offsets from ik_heading_config.yml")
+				configManager.update {
+					it.savedStrapOffsets.clear()
+					it.savedStrapTimestampMs = 0L
+				}
+			}
+		}
+		applyConfigToModules(cfg)
+		if (startBackgroundWorker) {
+			autoHeading.startWorker()
+		}
+		latestSnapshot = buildSnapshot()
+	}
+
+	fun applyConfigToModules(cfg: IkHeadingConfig) {
+		IkThreadSchedulerHook.setLowImpactEnabled(cfg.lowImpactScheduling)
+		autoHeading.setEnabledState(cfg.autoHeadingEnabled)
+		strapSelfId.enabled = cfg.strapAdaptationEnabled
+		spineIkMode = IkHeadingConfig.sanitizeSpineMode(cfg.spineIkMode)
+		analyticalSpine.enabled = cfg.rigidSpineIkEnabled
+	}
+
+	/**
+	 * Suppress stock StayAligned ONLY when AutoHeading is truly operational (enabled, not paused,
+	 * weights loaded, and all required 9 IMUs + 6-DoF HEAD tracker present).
+	 */
+	fun shouldPauseStockStayAligned(): Boolean = autoHeading.isOperational(skeleton)
+
+	/**
+	 * Pre-pose update called on the 200+ Hz `VRServer` loop BEFORE `updateTransforms()`:
+	 * feeds pure pre-autoheading tracker state into Track 1 SVF4, Track 2b rolling buffers,
+	 * and Better AutoBone capture if active.
+	 */
+	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
+		if (mounting.isActive) {
+			mounting.tickFromSkeleton(skeleton, nowNs)
+		} else {
+			val needSvf = autoHeading.enabled || (strapSelfId.enabled && !strapSelfId.isLockedGreen())
+			if (needSvf) {
+				strapSelfId.updateFromSkeleton(skeleton, nowNs)
+			}
+			if (autoHeading.enabled) {
+				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
+			}
+		}
+		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+			proportions.captureTickFromSkeleton(skeleton, nowNs)
+		}
+	}
+
+	/**
+	 * Strictly downstream AutoHeading yaw application called right AFTER `updateTransforms()`
+	 * and BEFORE `updateBones()` and `applySpineIk()`.
+	 */
+	fun applyAutoHeadingDownstream() {
+		if (skeleton.getPauseTracking()) return
+		autoHeading.applyDownstreamToSkeleton(skeleton)
+	}
+
+	fun applySpineIk(nowNs: Long = System.nanoTime()) {
+		if (skeleton.getPauseTracking()) return
+		analyticalSpine.update(nowNs)
+	}
+
+	fun isSpineIkActive(): Boolean = analyticalSpine.isActive
+
+	fun writeActiveSpineDeltasTo(buf: ByteBuffer) {
+		analyticalSpine.writeSolvedDeltasTo(buf)
+	}
+
+	/**
+	 * Post-pose 4 Hz immutable snapshot refresh (called at end of `HumanSkeleton.updatePose()`).
+	 */
+	fun postUpdatePose(nowNs: Long = System.nanoTime()) {
+		if (lastSnapshotNs == 0L || (nowNs - lastSnapshotNs) >= SNAPSHOT_INTERVAL_NS) {
+			lastSnapshotNs = nowNs
+			latestSnapshot = buildSnapshot()
+		}
+	}
+
+	fun forceRefreshSnapshot(): IkStatusSnapshot {
+		val snap = buildSnapshot()
+		latestSnapshot = snap
+		return snap
+	}
+
+	fun onFullReset() {
+		strapSelfId.onMountingOrFullReset(skeleton)
+		autoHeading.onUserReset()
+		analyticalSpine.reset()
+		latestSnapshot = buildSnapshot()
+	}
+
+	fun onMountingReset() {
+		strapSelfId.onMountingOrFullReset(skeleton)
+		autoHeading.onUserReset()
+		analyticalSpine.reset()
+		latestSnapshot = buildSnapshot()
+	}
+
+	fun onYawReset() {
+		strapSelfId.onYawReset()
+		autoHeading.onUserReset()
+		latestSnapshot = buildSnapshot()
+	}
+
+	fun setPausedForAutoBone(paused: Boolean) {
+		pausedByAutoBone = paused
+		syncCalibrationPause()
+	}
+
+	private fun syncCalibrationPause() {
+		val paused = pausedByAutoBone || pausedByMounting
+		analyticalSpine.pausedForAutoBone = paused
+		autoHeading.setPausedForCalibrationState(paused)
+	}
+
+	fun updateConfigPatch(
+		autoHeadingEnabled: Boolean? = null,
+		strapAdaptationEnabled: Boolean? = null,
+		rigidSpineIkEnabled: Boolean? = null,
+		warmStartStraps: Boolean? = null,
+		proportionsPromptDismissed: Boolean? = null,
+		lowImpactScheduling: Boolean? = null,
+		spineIkMode: String? = null,
+	): IkStatusSnapshot {
+		val updated = configManager.update { cfg ->
+			if (autoHeadingEnabled != null) cfg.autoHeadingEnabled = autoHeadingEnabled
+			if (strapAdaptationEnabled != null) cfg.strapAdaptationEnabled = strapAdaptationEnabled
+			if (rigidSpineIkEnabled != null) cfg.rigidSpineIkEnabled = rigidSpineIkEnabled
+			if (warmStartStraps != null) cfg.warmStartStraps = warmStartStraps
+			if (proportionsPromptDismissed != null) cfg.proportionsPromptDismissed = proportionsPromptDismissed
+			if (lowImpactScheduling != null) cfg.lowImpactScheduling = lowImpactScheduling
+			if (spineIkMode != null) cfg.spineIkMode = IkHeadingConfig.sanitizeSpineMode(spineIkMode)
+		}
+		applyConfigToModules(updated)
+		return forceRefreshSnapshot()
+	}
+
+	fun resetStrapsCold(): IkStatusSnapshot {
+		strapSelfId.resetCold(skeleton)
+		configManager.update { cfg ->
+			cfg.savedStrapOffsets.clear()
+			cfg.savedStrapTimestampMs = 0L
+		}
+		return forceRefreshSnapshot()
+	}
+
+	fun handleProportionsAction(action: String): IkStatusSnapshot {
+		when (action.lowercase()) {
+			"start" -> {
+				setPausedForAutoBone(true)
+				proportions.startCapture()
+			}
+
+			"stop" -> {
+				val floorY = skeleton.legTweaks.floorLevel.toDouble()
+				proportions.stopAndSolve(skeleton.humanPoseManager, floorY)
+				setPausedForAutoBone(false)
+			}
+
+			"cancel" -> {
+				proportions.cancelCapture()
+				setPausedForAutoBone(false)
+			}
+
+			"apply" -> {
+				if (proportions.applyLastProposal(skeleton.humanPoseManager)) {
+					strapSelfId.setNominalPriorsFromSkeleton(skeleton)
+				}
+			}
+
+			"dismiss" -> {
+				configManager.update { it.proportionsPromptDismissed = true }
+			}
+		}
+		return forceRefreshSnapshot()
+	}
+
+	fun handleRecorderAction(action: String): IkStatusSnapshot {
+		when (action.lowercase()) {
+			"start" -> skeleton.highRateRecorder.startRecording()
+			"stop" -> skeleton.highRateRecorder.stopRecording()
+		}
+		return forceRefreshSnapshot()
+	}
+
+	fun handleMountingAction(action: String): IkStatusSnapshot {
+		when (action.lowercase()) {
+			"start" -> {
+				pausedByMounting = true
+				syncCalibrationPause()
+				mounting.start()
+			}
+
+			"stop" -> {
+				val outcome = mounting.stopAndApply(skeleton, strapSelfId)
+				pausedByMounting = false
+				syncCalibrationPause()
+				if (outcome.valid) {
+					onMountingReset()
+				}
+			}
+
+			"cancel" -> {
+				mounting.cancel()
+				pausedByMounting = false
+				syncCalibrationPause()
+			}
+		}
+		return forceRefreshSnapshot()
+	}
+
+	fun shutdown() {
+		mounting.cancel()
+		autoHeading.stopWorker()
+		skeleton.highRateRecorder.shutdown()
+	}
+
+	private fun buildSnapshot(): IkStatusSnapshot {
+		val cfg = configManager.config
+		val ahSnap = autoHeading.refreshSnapshot()
+		val stSnap = strapSelfId.lastSnapshot
+		val propSnap = proportions.snapshot(skeleton.humanPoseManager)
+		val shouldPrompt = !cfg.proportionsPromptDismissed &&
+			propSnap.status != PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED.name
+
+		analyticalSpine.copyLatestDeltas(deltasScratch)
+		val deltasDeg = DoubleArray(IkDefaults.SPINE_OUT_DIM) { i -> deltasScratch[i].toDouble() * RAD_TO_DEG }
+
+		val rec = skeleton.highRateRecorder
+		return IkStatusSnapshot(
+			schemaVersion = 1,
+			serverVersion = HighRateRecorder.serverVersion,
+			timestampMs = System.currentTimeMillis(),
+			config = ConfigView(
+				autoHeadingEnabled = cfg.autoHeadingEnabled,
+				strapAdaptationEnabled = cfg.strapAdaptationEnabled,
+				rigidSpineIkEnabled = cfg.rigidSpineIkEnabled,
+				spineIkMode = spineIkMode,
+				warmStartStraps = cfg.warmStartStraps,
+				proportionsPromptDismissed = cfg.proportionsPromptDismissed,
+				lowImpactScheduling = cfg.lowImpactScheduling,
+			),
+			autoHeading = ahSnap,
+			strapSelfId = stSnap,
+			rigidSpineIk = RigidSpineView(
+				enabled = analyticalSpine.enabled,
+				active = analyticalSpine.isActive,
+				mode = spineIkMode,
+				pausedForAutoBone = analyticalSpine.pausedForAutoBone,
+				lastStepMs = analyticalSpine.lastStepMs,
+				fsHz = 200.0,
+				latestDeltasDeg = deltasDeg,
+			),
+			proportions = ProportionsView(
+				status = propSnap.status,
+				shouldPrompt = shouldPrompt,
+				captureState = propSnap.captureState,
+				maxDiffRawCm = propSnap.maxDiffRawCm,
+				maxDiffScaledCm = propSnap.maxDiffScaledCm,
+				currentHeightCm = propSnap.currentHeightCm,
+				elapsedSec = propSnap.elapsedSec,
+				frameCount = propSnap.frameCount,
+				headTurnFrames = propSnap.headTurnFrames,
+				squatBendFrames = propSnap.squatBendFrames,
+				readyToSolve = propSnap.readyToSolve,
+				proposal = propSnap.proposal,
+				errorMessage = propSnap.errorMessage,
+			),
+			recorder = RecorderView(
+				recording = rec.isRecording,
+				elapsedSec = rec.getElapsedSec(),
+				framesWritten = rec.getFramesWritten(),
+				lastFileName = rec.getLastFileName(),
+			),
+			mounting = mounting.snapshot(),
+			trackerVisuals = buildTrackerVisuals(ahSnap),
+		)
+	}
+
+	/**
+	 * Computes bone-local 3D learned strap offsets (relative to each bone's head joint),
+	 * exact physical PCB orientation (`pcbLocalRot` / `worldRot`), and current world pose for all 9
+	 * physical IMUs so Wave 2B's Three.js SkeletonVisualizer renders each tracker box directly on
+	 * Nikki's exact physical height, skin side, and PCB tilt/rotation at native 60 fps.
+	 *
+	 * Keeps [OnlineStrapSelfID]'s underlying raw `u_hat` 100% untouched for physics & heading!
+	 */
+	private fun buildTrackerVisuals(ahSnap: AutoHeadingRecovery.HeadingSnapshot): List<TrackerVisualView> {
+		val hpm = skeleton.humanPoseManager
+		val lCh = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble() +
+			hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
+		val lWa = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()
+		val lHi = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble()
+		val lTh = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
+		val lSn = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
+		val lUa = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
+		val wh = 0.5 * hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
+		val warm = strapSelfId.warmStarted
+
+		val out = ArrayList<TrackerVisualView>(9)
+
+		// 0: HIP (anchored directly from edge 0 HIP->WAIST -> +5.5 cm back sacrum instead of hip sockets)
+		run {
+			val gW = strapSelfId.isEdgeGreen(0)
+			val gL = strapSelfId.isEdgeGreen(2)
+			val gR = strapSelfId.isEdgeGreen(3)
+			val learned = gW || gL || gR || warm
+			val rawLoc = if (gW || warm) {
+				strapSelfId.copyEdgeU(0, u6Scratch)
+				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
+			} else if (gL || gR) {
+				var sx = 0.0
+				var sy = 0.0
+				var sz = 0.0
+				var c = 0
+				if (gL) {
+					strapSelfId.copyEdgeU(2, u6Scratch)
+					sx += -wh - u6Scratch[0]
+					sy += -lHi - u6Scratch[1]
+					sz += -u6Scratch[2]
+					c++
+				}
+				if (gR) {
+					strapSelfId.copyEdgeU(3, u6Scratch)
+					sx += +wh - u6Scratch[0]
+					sy += -lHi - u6Scratch[1]
+					sz += -u6Scratch[2]
+					c++
+				}
+				doubleArrayOf(sx / c, sy / c, sz / c)
+			} else {
+				doubleArrayOf(0.0, -0.5 * lHi, +0.055)
+			}
+			out.add(
+				makeVisual(
+					"HIP", BoneType.HIP, skeleton.hipBone, skeleton.hipTracker,
+					learned, rawLoc, rMin = 0.035, rDefault = 0.055, rMax = 0.090,
+					nomZ = +0.055, ahSnap.appliedYawDeg[0],
+				),
+			)
+		}
+
+		// 1: WAIST (bone head = WAIST->CHEST joint -> localOffset = -u_p(edge 1))
+		run {
+			val learned = strapSelfId.isEdgeGreen(1) || warm
+			val rawLoc = if (learned) {
+				strapSelfId.copyEdgeU(1, u6Scratch)
+				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
+			} else {
+				doubleArrayOf(0.0, -0.5 * lWa, +0.060)
+			}
+			out.add(
+				makeVisual(
+					"WAIST", BoneType.WAIST, skeleton.waistBone, skeleton.waistTracker,
+					learned, rawLoc, rMin = 0.040, rDefault = 0.060, rMax = 0.110,
+					nomZ = +0.060, ahSnap.appliedYawDeg[1],
+				),
+			)
+		}
+
+		// 2: CHEST (bone head = top of chest, tail = WAIST->CHEST at [0,-lCh,0] -> localOffset = [0,-lCh,0] - u_c(edge 1))
+		run {
+			val learned = strapSelfId.isEdgeGreen(1) || warm
+			val rawLoc = if (learned) {
+				strapSelfId.copyEdgeU(1, u6Scratch)
+				doubleArrayOf(-u6Scratch[3], -lCh - u6Scratch[4], -u6Scratch[5])
+			} else {
+				doubleArrayOf(0.0, -0.5 * lCh, -0.100)
+			}
+			val chTracker = skeleton.chestTracker ?: skeleton.upperChestTracker
+			out.add(
+				makeVisual(
+					"CHEST", BoneType.CHEST, skeleton.chestBone, chTracker,
+					learned, rawLoc, rMin = 0.060, rDefault = 0.100, rMax = 0.150,
+					nomZ = -0.100, ahSnap.appliedYawDeg[2],
+				),
+			)
+		}
+
+		// 3: LEFT_UPPER_LEG (bone head = L hip -> localOffset = -u_c(edge 2))
+		out.add(
+			makeChildEdgeVisual(
+				"LEFT_UPPER_LEG", BoneType.LEFT_UPPER_LEG, skeleton.leftUpperLegBone,
+				skeleton.leftUpperLegTracker, 2, warm,
+				doubleArrayOf(0.0, -0.5 * lTh, -0.055),
+				rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
+				ahSnap.appliedYawDeg[3],
+			),
+		)
+
+		// 4: RIGHT_UPPER_LEG (bone head = R hip -> localOffset = -u_c(edge 3))
+		out.add(
+			makeChildEdgeVisual(
+				"RIGHT_UPPER_LEG", BoneType.RIGHT_UPPER_LEG, skeleton.rightUpperLegBone,
+				skeleton.rightUpperLegTracker, 3, warm,
+				doubleArrayOf(0.0, -0.5 * lTh, -0.055),
+				rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
+				ahSnap.appliedYawDeg[4],
+			),
+		)
+
+		// 5: LEFT_LOWER_LEG (bone head = L knee -> localOffset = -u_c(edge 4))
+		out.add(
+			makeChildEdgeVisual(
+				"LEFT_LOWER_LEG", BoneType.LEFT_LOWER_LEG, skeleton.leftLowerLegBone,
+				skeleton.leftLowerLegTracker, 4, warm,
+				doubleArrayOf(0.0, -0.5 * lSn, -0.035),
+				rMin = 0.025, rDefault = 0.035, rMax = 0.065, nomZ = -0.035,
+				ahSnap.appliedYawDeg[5],
+			),
+		)
+
+		// 6: RIGHT_LOWER_LEG (bone head = R knee -> localOffset = -u_c(edge 5))
+		out.add(
+			makeChildEdgeVisual(
+				"RIGHT_LOWER_LEG", BoneType.RIGHT_LOWER_LEG, skeleton.rightLowerLegBone,
+				skeleton.rightLowerLegTracker, 5, warm,
+				doubleArrayOf(0.0, -0.5 * lSn, -0.035),
+				rMin = 0.025, rDefault = 0.035, rMax = 0.065, nomZ = -0.035,
+				ahSnap.appliedYawDeg[6],
+			),
+		)
+
+		// 7: LEFT_UPPER_ARM (bone head = L shoulder -> localOffset = -u_c(edge 6))
+		out.add(
+			makeChildEdgeVisual(
+				"LEFT_UPPER_ARM", BoneType.LEFT_UPPER_ARM, skeleton.leftUpperArmBone,
+				skeleton.leftUpperArmTracker, 6, warm,
+				doubleArrayOf(-0.065, -0.45 * lUa, 0.0),
+				rMin = 0.035, rDefault = 0.065, rMax = 0.095, nomZ = +0.065,
+				ahSnap.appliedYawDeg[7],
+			),
+		)
+
+		// 8: RIGHT_UPPER_ARM (bone head = R shoulder -> localOffset = -u_c(edge 7))
+		out.add(
+			makeChildEdgeVisual(
+				"RIGHT_UPPER_ARM", BoneType.RIGHT_UPPER_ARM, skeleton.rightUpperArmBone,
+				skeleton.rightUpperArmTracker, 7, warm,
+				doubleArrayOf(+0.065, -0.45 * lUa, 0.0),
+				rMin = 0.035, rDefault = 0.065, rMax = 0.095, nomZ = +0.065,
+				ahSnap.appliedYawDeg[8],
+			),
+		)
+
+		return out
+	}
+
+	private fun makeChildEdgeVisual(
+		bodyPart: String,
+		boneType: BoneType,
+		bone: Bone,
+		tracker: dev.slimevr.tracking.trackers.Tracker?,
+		edgeIndex: Int,
+		warm: Boolean,
+		nominal: DoubleArray,
+		rMin: Double,
+		rDefault: Double,
+		rMax: Double,
+		nomZ: Double,
+		appliedYawDeg: Double,
+	): TrackerVisualView {
+		val learned = strapSelfId.isEdgeGreen(edgeIndex) || warm
+		val rawLoc = if (learned) {
+			strapSelfId.copyEdgeU(edgeIndex, u6Scratch)
+			doubleArrayOf(-u6Scratch[3], -u6Scratch[4], -u6Scratch[5])
+		} else {
+			nominal
+		}
+		return makeVisual(bodyPart, boneType, bone, tracker, learned, rawLoc, rMin, rDefault, rMax, nomZ, appliedYawDeg)
+	}
+
+	private fun makeVisual(
+		bodyPart: String,
+		boneType: BoneType,
+		bone: Bone,
+		tracker: dev.slimevr.tracking.trackers.Tracker?,
+		learned: Boolean,
+		rawLocalOffset: DoubleArray,
+		rMin: Double,
+		rDefault: Double,
+		rMax: Double,
+		nomZ: Double,
+		appliedYawDeg: Double,
+	): TrackerVisualView {
+		val headPos = bone.getPosition()
+		val boneRot = bone.getGlobalRotation()
+		val connected = tracker != null
+		val pcbWorldRot: Quaternion
+		val pcbLocalRot: Quaternion
+		if (tracker != null) {
+			pcbWorldRot = (tracker.resetsHandler.getWorldHeadingFix() * tracker.getRawRotation()).unit()
+			pcbLocalRot = (boneRot.inv() * pcbWorldRot).unit()
+		} else {
+			pcbWorldRot = boneRot
+			pcbLocalRot = Quaternion.IDENTITY
+		}
+
+		// Keep exact SelfID axial height y, and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz
+		val visOffset = if (tracker != null) {
+			val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
+			var nx = pcbNormal.x.toDouble()
+			var nz = pcbNormal.z.toDouble()
+			val nLen = sqrt(nx * nx + nz * nz)
+			if (nLen > 1e-4) {
+				nx /= nLen
+				nz /= nLen
+			} else {
+				nx = 0.0
+				nz = if (nomZ >= 0.0) 1.0 else -1.0
+			}
+			val dot = rawLocalOffset[0] * nx + rawLocalOffset[2] * nz
+			val rVis = if (learned && dot > 0.0) {
+				max(rMin, min(rMax, dot))
+			} else {
+				rDefault
+			}
+			doubleArrayOf(rVis * nx, rawLocalOffset[1], rVis * nz)
+		} else {
+			rawLocalOffset
+		}
+
+		val worldOffset = boneRot.sandwich(
+			Vector3(visOffset[0].toFloat(), visOffset[1].toFloat(), visOffset[2].toFloat()),
+		)
+		val wp = headPos + worldOffset
+		return TrackerVisualView(
+			bodyPart = bodyPart,
+			boneType = boneType.name,
+			connected = connected,
+			learned = learned,
+			localOffsetMeters = visOffset,
+			worldPos = doubleArrayOf(wp.x.toDouble(), wp.y.toDouble(), wp.z.toDouble()),
+			worldRot = doubleArrayOf(
+				pcbWorldRot.x.toDouble(),
+				pcbWorldRot.y.toDouble(),
+				pcbWorldRot.z.toDouble(),
+				pcbWorldRot.w.toDouble(),
+			),
+			pcbLocalRot = doubleArrayOf(
+				pcbLocalRot.x.toDouble(),
+				pcbLocalRot.y.toDouble(),
+				pcbLocalRot.z.toDouble(),
+				pcbLocalRot.w.toDouble(),
+			),
+			appliedYawDeg = appliedYawDeg,
+		)
+	}
+}

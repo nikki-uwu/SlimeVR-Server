@@ -115,6 +115,9 @@ fun main(args: Array<String>) {
 	}
 	LogManager.info("Using log folder: $dir")
 	LogManager.info("Running version $VERSION")
+	dev.slimevr.tracking.processor.skeleton.HighRateRecorder.serverVersion = VERSION
+	dev.slimevr.desktop.platform.windows.WindowsHighResTimer.enable()
+	dev.slimevr.desktop.platform.windows.WindowsThreadScheduler.install()
 	if (!SystemUtils.isJavaVersionAtLeast(org.apache.commons.lang3.JavaVersion.JAVA_17)) {
 		LogManager.severe("SlimeVR start-up error! A minimum of Java 17 is required.")
 		JOptionPane
@@ -170,6 +173,15 @@ fun main(args: Array<String>) {
 			::tryOpenUri,
 			configManager = configManager,
 		)
+		val ikSideband = dev.slimevr.desktop.ik.IkSidebandServer(
+			managerProvider = { vrServer.humanPoseManager.skeleton.ikHeadingManager },
+			taskDispatcher = { r -> vrServer.queueTask(r) },
+		)
+		ikSideband.start()
+		try {
+			Runtime.getRuntime().addShutdownHook(Thread({ ikSideband.stop() }, "IkSideband-Shutdown"))
+		} catch (_: IllegalStateException) {
+		}
 		vrServer.start()
 		// Start service for USB HID trackers
 		DesktopHIDManager(
@@ -187,6 +199,7 @@ fun main(args: Array<String>) {
 		}
 
 		vrServer.join()
+		ikSideband.stop()
 		scanner.join()
 		LogManager.closeLogger()
 		exitProcess(0)

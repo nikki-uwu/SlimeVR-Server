@@ -15,6 +15,7 @@ import { useTrackingChecklist } from '@/hooks/tracking-checklist';
 import { Checklist } from '@/components/commons/icon/ChecklistIcon';
 import { useState } from 'react';
 import { HomeSettingsModal } from './HomeSettingsModal';
+import { SmartTrackingBar } from './SmartTrackingBar';
 import { LayoutIcon } from '@/components/commons/icon/LayoutIcon';
 
 export function Home() {
@@ -50,6 +51,7 @@ export function Home() {
         <Checklist />
       </NavLink>
       <div className="overflow-y-auto flex flex-col gap-3">
+        <SmartTrackingBar />
         <div className="flex w-full gap-2 items-center px-4 h-5">
           <Typography
             color="secondary"

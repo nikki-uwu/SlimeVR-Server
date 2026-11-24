@@ -84,10 +84,23 @@ object TrackerUtils {
 
 	/**
 	 * Returns the first tracker that isn't null out of the n trackers passed as
-	 * arguments.
+	 * arguments. Zero-allocation fixed-arity overloads avoid vararg array creation on the
+	 * 1000 Hz [dev.slimevr.tracking.processor.skeleton.HumanSkeleton.updateTransforms] hot loop.
 	 *
 	 * @return The first non-null tracker or null
 	 */
+	@JvmStatic
+	fun getFirstAvailableTracker(t1: Tracker?, t2: Tracker?): Tracker? = t1 ?: t2
+
+	@JvmStatic
+	fun getFirstAvailableTracker(t1: Tracker?, t2: Tracker?, t3: Tracker?): Tracker? = t1 ?: t2 ?: t3
+
+	@JvmStatic
+	fun getFirstAvailableTracker(t1: Tracker?, t2: Tracker?, t3: Tracker?, t4: Tracker?): Tracker? = t1 ?: t2 ?: t3 ?: t4
+
+	@JvmStatic
+	fun getFirstAvailableTracker(t1: Tracker?, t2: Tracker?, t3: Tracker?, t4: Tracker?, t5: Tracker?): Tracker? = t1 ?: t2 ?: t3 ?: t4 ?: t5
+
 	@JvmStatic
 	fun getFirstAvailableTracker(
 		vararg trackers: Tracker?,

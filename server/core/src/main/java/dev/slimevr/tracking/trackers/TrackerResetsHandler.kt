@@ -35,7 +35,8 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	private var compensateDrift = false
 	private var driftPrediction = false
 	private var driftCompensationEnabled = false
-	private var armsResetMode = ArmsResetModes.BACK
+	var armsResetMode = ArmsResetModes.BACK
+		private set
 	private var yawResetSmoothTime = 0.0f
 	var saveMountingReset = false
 	var resetHmdPitch = false
@@ -194,6 +195,18 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	//  output of this will be world space, but with an unknown offset to heading (yaw).
 	//  - Butterscotch
 	fun getReferenceAdjustedAccel(rawRot: Quaternion, accel: Vector3): Vector3 = rawRot.sandwich(accel)
+
+	/**
+	 * Exact left-multiplied world heading transform mapping raw IMU world-frame vectors
+	 * (such as [Tracker.getAcceleration] = rawRot.sandwich(localAccel)) into SteamVR
+	 * world coordinates matching [getReferenceAdjustedDriftRotationFrom].
+	 */
+	fun getWorldHeadingFix(): Quaternion = adjustToDrift(constraintFix * yawFix * mountRotFix.inv() * gyroFix)
+
+	/**
+	 * Returns linear acceleration rotated into SteamVR world coordinates.
+	 */
+	fun getWorldAdjustedAccel(accel: Vector3): Vector3 = getWorldHeadingFix().sandwich(accel)
 
 	/**
 	 * Converts raw or filtered rotation into reference- and
@@ -454,6 +467,76 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		if (saveMountingReset) tracker.saveMountingResetOrientation(mountRotFix)
 
 		tracker.resetFilteringQuats(reference)
+	}
+
+	/**
+	 * Applies an exact 1-click continuous mounting + upright stand reset computed by
+	 * [dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator] directly from the
+	 * locked standing raw orientation [qRawStand], standing HMD yaw [hmdYawStandRad],
+	 * and solved mounting azimuth [mountPhiRad] (radians).
+	 *
+	 * Algebraically satisfies (for standard trackers where `tposeDownFix == IDENTITY`):
+	 *   `adjustToReference(qRaw) == Ry(hmdYawStandRad + mountPhiRad) * qRaw * qRawStand.inv() * Ry(-mountPhiRad)`
+	 *   `getWorldHeadingFix()    == Ry(hmdYawStandRad + mountPhiRad)`
+	 * regardless of the user's static [mountingOrientation] preset.
+	 */
+	fun applyContinuousMountingFromStand(
+		qRawStand: Quaternion,
+		hmdYawStandRad: Float,
+		mountPhiRad: Float,
+	) {
+		if (tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE ||
+			tracker.trackerDataType == TrackerDataType.FLEX_ANGLE
+		) {
+			return
+		}
+
+		constraintFix = Quaternion.IDENTITY
+
+		// Continuous mounting always locks an upright I-pose stand reference (never T-pose down)
+		tposeDownFix = Quaternion.IDENTITY
+
+		val qStandUnit = qRawStand.unit()
+		val mountingAdjustedStand = qStandUnit * mountingOrientation
+
+		if (tracker.allowMounting || (tracker.trackerPosition == TrackerPosition.HEAD && !tracker.isHmd)) {
+			gyroFix = if (tracker.isComputed) {
+				fixGyroscope(qStandUnit)
+			} else {
+				fixGyroscope(mountingAdjustedStand)
+			}
+		}
+
+		attachmentFix = fixAttachment(mountingAdjustedStand)
+
+		// Set mountRotFix = gyroFix * Ry(-mountPhiRad) so gyroFix cancels identically in
+		// mountRotFix.inv() * (gyroFix * R_m * attachmentFix * mountRotFix).
+		mountRotFix = (gyroFix * EulerAngles(EulerOrder.YZX, 0f, -mountPhiRad, 0f).toQuaternion()).unit()
+
+		// Identity-adjustment quats anchored at the standing pose
+		gyroFixNoMounting = fixGyroscope(qStandUnit)
+		attachmentFixNoMounting = (gyroFixNoMounting * qStandUnit).inv()
+		yawFixZeroReference = Quaternion.IDENTITY
+
+		val refStand = EulerAngles(EulerOrder.YZX, 0f, hmdYawStandRad, 0f).toQuaternion()
+		if (tracker.trackerPosition != TrackerPosition.HEAD || !tracker.isComputed) {
+			yawFix = fixYaw(mountingAdjustedStand, refStand)
+			tracker.yawResetSmoothing.reset()
+		}
+
+		val nowMs = System.currentTimeMillis()
+		timeAtLastReset = nowMs
+		driftSince = nowMs
+		lastResetQuaternion = adjustToReference(tracker.getRawRotation())
+
+		tracker.stayAligned.reset()
+		if (saveMountingReset) {
+			tracker.saveMountingResetOrientation(mountRotFix)
+		}
+		if (tracker.needReset) {
+			tracker.needReset = false
+		}
+		tracker.resetFilteringQuats(refStand)
 	}
 
 	/**

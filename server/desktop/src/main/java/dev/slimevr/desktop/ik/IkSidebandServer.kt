@@ -1,0 +1,421 @@
+package dev.slimevr.desktop.ik
+
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
+import io.eiren.util.logging.LogManager
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Localhost-only HTTP + SSE Sideband API (`127.0.0.1:21111`) powered by built-in JDK 17
+ * `com.sun.net.httpserver.HttpServer` (zero new external Gradle dependencies, zero SolarXR edits).
+ *
+ * Endpoints:
+ *   - `GET  /`                           Minimal standalone HTML status & controls fallback page
+ *   - `GET  /api/ik/status`              Current immutable 4 Hz [IkHeadingManager.IkStatusSnapshot] JSON
+ *   - `GET  /api/ik/events`              Server-Sent Events (`text/event-stream`) at 4 Hz
+ *   - `POST /api/ik/config`              Partial config toggle update -> atomic `ik_heading_config.yml`
+ *   - `POST /api/ik/strap/reset`         Cold-reset strap self-ID ("I moved my straps")
+ *   - `POST /api/ik/proportions/calibrate` `{"action":"start"|"stop"|"cancel"|"apply"|"dismiss"}`
+ *   - `POST /api/ik/recorder`            `{"action":"start"|"stop"}`
+ *   - `POST /api/ik/mounting`            `{"action":"start"|"stop"|"cancel"}`
+ */
+class IkSidebandServer(
+	private val managerProvider: () -> IkHeadingManager,
+	private val taskDispatcher: ((Runnable) -> Unit)? = null,
+	private val port: Int = DEFAULT_PORT,
+) {
+	companion object {
+		const val DEFAULT_PORT = 21111
+		private const val SSE_INTERVAL_MS = 250L
+		private const val DISPATCH_TIMEOUT_MS = 5000L
+		private const val MAX_REQUEST_BYTES = 65536
+		private const val MAX_SSE_CLIENTS = 16
+	}
+
+	private val mapper = ObjectMapper()
+	private val running = AtomicBoolean(false)
+	private val activeSseCount = AtomicInteger(0)
+	private var server: HttpServer? = null
+	private var executor: ExecutorService? = null
+
+	private val sseCacheLock = Any()
+	private var cachedSnapRef: IkHeadingManager.IkStatusSnapshot? = null
+	private var cachedSseBytes: ByteArray = ByteArray(0)
+
+	val boundPort: Int
+		get() = server?.address?.port ?: -1
+
+	val activeSseClients: Int
+		get() = activeSseCount.get()
+
+	private fun createExecutor(): ExecutorService = Executors.newCachedThreadPool { r ->
+		Thread(
+			{
+				IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO)
+				r.run()
+			},
+			"IkSideband-HTTP",
+		).apply {
+			isDaemon = true
+			priority = Thread.MIN_PRIORITY + 1
+		}
+	}
+
+	fun start(): Boolean {
+		if (!running.compareAndSet(false, true)) return true
+		return try {
+			val exec = createExecutor()
+			executor = exec
+			val loopback = InetAddress.getByName("127.0.0.1")
+			val srv = HttpServer.create(InetSocketAddress(loopback, port), 16)
+			srv.executor = exec
+			srv.createContext("/") { ex -> handleRoot(ex) }
+			srv.createContext("/api/ik/status") { ex -> handleStatus(ex) }
+			srv.createContext("/api/ik/events") { ex -> handleSse(ex) }
+			srv.createContext("/api/ik/config") { ex -> handleConfigPost(ex) }
+			srv.createContext("/api/ik/strap/reset") { ex -> handleStrapReset(ex) }
+			srv.createContext("/api/ik/proportions/calibrate") { ex -> handleProportions(ex) }
+			srv.createContext("/api/ik/recorder") { ex -> handleRecorder(ex) }
+			srv.createContext("/api/ik/mounting") { ex -> handleMounting(ex) }
+			srv.start()
+			server = srv
+			LogManager.info("[IkSideband] Listening strictly on http://127.0.0.1:${srv.address.port}")
+			true
+		} catch (e: Exception) {
+			running.set(false)
+			try {
+				executor?.shutdownNow()
+			} catch (_: Exception) {
+			}
+			executor = null
+			LogManager.warning("[IkSideband] Failed to bind 127.0.0.1:$port (${e.message})")
+			false
+		}
+	}
+
+	fun stop() {
+		if (!running.compareAndSet(true, false)) return
+		try {
+			server?.stop(0)
+		} catch (_: Exception) {
+		}
+		server = null
+		try {
+			executor?.shutdownNow()
+		} catch (_: Exception) {
+		}
+		executor = null
+		synchronized(sseCacheLock) {
+			cachedSnapRef = null
+			cachedSseBytes = ByteArray(0)
+		}
+		LogManager.info("[IkSideband] Stopped")
+	}
+
+	private fun addCors(ex: HttpExchange) {
+		val h = ex.responseHeaders
+		h.set("Access-Control-Allow-Origin", "*")
+		h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		h.set("Access-Control-Allow-Headers", "Content-Type")
+		h.set("Cache-Control", "no-store")
+	}
+
+	private fun handlePreflight(ex: HttpExchange): Boolean {
+		addCors(ex)
+		if (ex.requestMethod.equals("OPTIONS", ignoreCase = true)) {
+			ex.sendResponseHeaders(204, -1)
+			ex.close()
+			return true
+		}
+		return false
+	}
+
+	private fun sendJson(ex: HttpExchange, status: Int, payload: Any) {
+		val bytes = mapper.writeValueAsBytes(payload)
+		ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
+		ex.sendResponseHeaders(status, bytes.size.toLong())
+		ex.responseBody.use { it.write(bytes) }
+	}
+
+	private fun sendError(ex: HttpExchange, status: Int, msg: String) {
+		sendJson(ex, status, mapOf("error" to msg))
+	}
+
+	private fun <T> runOnServerThread(block: () -> T): T {
+		val disp = taskDispatcher
+		if (disp == null) {
+			return block()
+		}
+		val fut = CompletableFuture<T>()
+		disp.invoke(
+			Runnable {
+				try {
+					fut.complete(block())
+				} catch (t: Throwable) {
+					fut.completeExceptionally(t)
+				}
+			},
+		)
+		return fut.get(DISPATCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+	}
+
+	private fun handleStatus(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			sendJson(ex, 200, managerProvider().latestSnapshot)
+		} catch (e: Exception) {
+			sendError(ex, 500, e.message ?: "Internal error")
+		}
+	}
+
+	private fun getOrEncodeSseFrame(snap: IkHeadingManager.IkStatusSnapshot): ByteArray {
+		synchronized(sseCacheLock) {
+			if (cachedSnapRef === snap && cachedSseBytes.isNotEmpty()) {
+				return cachedSseBytes
+			}
+			val json = mapper.writeValueAsString(snap)
+			val frame = "data: $json\n\n".toByteArray(StandardCharsets.UTF_8)
+			cachedSnapRef = snap
+			cachedSseBytes = frame
+			return frame
+		}
+	}
+
+	private fun handleSse(ex: HttpExchange) {
+		var registered = false
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			if (activeSseCount.incrementAndGet() > MAX_SSE_CLIENTS) {
+				activeSseCount.decrementAndGet()
+				sendError(ex, 503, "Too many SSE clients")
+				return
+			}
+			registered = true
+			var seenSchedGen = -1
+			val h = ex.responseHeaders
+			h.set("Content-Type", "text/event-stream; charset=utf-8")
+			h.set("Connection", "keep-alive")
+			h.set("Cache-Control", "no-cache")
+			ex.sendResponseHeaders(200, 0)
+			val out = ex.responseBody
+			while (running.get()) {
+				val curGen = IkThreadSchedulerHook.configGeneration.get()
+				if (curGen != seenSchedGen) {
+					seenSchedGen = curGen
+					IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO)
+				}
+				val frame = getOrEncodeSseFrame(managerProvider().latestSnapshot)
+				out.write(frame)
+				out.flush()
+				Thread.sleep(SSE_INTERVAL_MS)
+			}
+		} catch (_: Exception) {
+			// Client disconnected or server shutting down
+		} finally {
+			if (registered) {
+				activeSseCount.decrementAndGet()
+			}
+			try {
+				ex.close()
+			} catch (_: Exception) {
+			}
+		}
+	}
+
+	private fun readBodyJson(ex: HttpExchange): JsonNode {
+		val buf = ByteArray(MAX_REQUEST_BYTES + 1)
+		var total = 0
+		val inp = ex.requestBody
+		while (total < buf.size) {
+			val r = inp.read(buf, total, buf.size - total)
+			if (r < 0) break
+			total += r
+		}
+		if (total > MAX_REQUEST_BYTES) {
+			throw IllegalArgumentException("Request body too large")
+		}
+		if (total == 0) return mapper.createObjectNode()
+		return mapper.readTree(buf, 0, total)
+	}
+
+	private fun handleConfigPost(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val ah = if (body.has("autoHeadingEnabled")) body.get("autoHeadingEnabled").asBoolean() else null
+			val st = if (body.has("strapAdaptationEnabled")) body.get("strapAdaptationEnabled").asBoolean() else null
+			val sp = if (body.has("rigidSpineIkEnabled")) body.get("rigidSpineIkEnabled").asBoolean() else null
+			val ws = if (body.has("warmStartStraps")) body.get("warmStartStraps").asBoolean() else null
+			val dp = if (body.has("proportionsPromptDismissed")) body.get("proportionsPromptDismissed").asBoolean() else null
+			val li = if (body.has("lowImpactScheduling")) body.get("lowImpactScheduling").asBoolean() else null
+			val sm = if (body.has("spineIkMode")) body.get("spineIkMode").asText() else null
+			val snap = runOnServerThread {
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm)
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleStrapReset(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val snap = runOnServerThread {
+				managerProvider().resetStrapsCold()
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 500, e.message ?: "Internal error")
+		}
+	}
+
+	private fun handleProportions(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val action = body.get("action")?.asText() ?: ""
+			if (action.isBlank()) {
+				sendError(ex, 400, "Missing action")
+				return
+			}
+			val snap = runOnServerThread {
+				managerProvider().handleProportionsAction(action)
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleRecorder(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val action = body.get("action")?.asText() ?: ""
+			if (action.isBlank()) {
+				sendError(ex, 400, "Missing action")
+				return
+			}
+			val snap = runOnServerThread {
+				managerProvider().handleRecorderAction(action)
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleMounting(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val action = body.get("action")?.asText()?.lowercase() ?: ""
+			if (action != "start" && action != "stop" && action != "cancel") {
+				sendError(ex, 400, "Invalid action (expected start|stop|cancel)")
+				return
+			}
+			val snap = runOnServerThread {
+				managerProvider().handleMountingAction(action)
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleRoot(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (ex.requestURI.path != "/") {
+				sendError(ex, 404, "Not Found")
+				return
+			}
+			val html = FALLBACK_HTML.toByteArray(StandardCharsets.UTF_8)
+			ex.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+			ex.sendResponseHeaders(200, html.size.toLong())
+			ex.responseBody.use { it.write(html) }
+		} catch (e: Exception) {
+			sendError(ex, 500, e.message ?: "Internal error")
+		}
+	}
+}
+
+private val FALLBACK_HTML = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>SlimeVR Unified IK &amp; Heading Status</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #14161a; color: #e6e9ef; max-width: 780px; margin: 24px auto; padding: 0 16px; }
+  .card { background: #1e222a; border: 1px solid #2e3440; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  button { background: #4c7bf4; color: #fff; border: 0; border-radius: 6px; padding: 8px 12px; margin-right: 8px; cursor: pointer; }
+  button.sec { background: #3b4252; }
+  pre { background: #111317; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<h2>SlimeVR Unified IK &amp; Heading Recovery (Localhost Sideband)</h2>
+<div class="card">
+  <button onclick="toggle('autoHeadingEnabled')">Toggle Auto-Heading</button>
+  <button onclick="toggle('strapAdaptationEnabled')">Toggle Strap Self-ID</button>
+  <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
+  <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>
+</div>
+<div class="card"><pre id="out">Connecting...</pre></div>
+<script>
+let last = null;
+async function post(u, b) {
+  const r = await fetch(u, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(b) });
+  last = await r.json();
+  render(last);
+}
+function toggle(k) { if (!last) return; const p = {}; p[k] = !last.config[k]; post('/api/ik/config', p); }
+function render(d) { document.getElementById('out').textContent = JSON.stringify(d, null, 2); }
+const es = new EventSource('/api/ik/events');
+es.onmessage = (e) => { last = JSON.parse(e.data); render(last); };
+</script>
+</body>
+</html>
+""".trimIndent()
