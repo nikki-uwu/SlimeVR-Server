@@ -76,13 +76,32 @@ class IkHeadingConfigManager(private val configFile: Path) {
 		const val MAX_SAVED_RADIAL_M = 0.30
 
 		/**
-		 * Validates persisted 8-edge strap lever-arm offsets: rejects NaN/Inf, wrong length,
-		 * `||u|| > 0.45 m`, or radial `sqrt(x^2 + z^2) > 0.30 m`.
+		 * Validates persisted active-topology strap lever-arm offsets (5-edge 6-tracker,
+		 * 6-edge 7-tracker, 7-edge 8-tracker, or 8-edge 9-tracker): rejects NaN/Inf, wrong length,
+		 * unknown keys, missing required leg/spine edges, `||u|| > 0.45 m`, or radial `sqrt(x^2 + z^2) > 0.30 m`.
 		 */
 		fun isValidSavedStrapOffsets(offsets: Map<String, List<Double>>?): Boolean {
 			if (offsets == null || offsets.isEmpty()) return false
-			for (ed in OnlineStrapSelfID.EDGES) {
-				val vals = offsets[ed.name] ?: return false
+			val knownByName = HashMap<String, OnlineStrapSelfID.EdgeDef>(OnlineStrapSelfID.ALL_EDGES.size)
+			for (ed in OnlineStrapSelfID.ALL_EDGES) {
+				knownByName[ed.name] = ed
+			}
+			for (k in offsets.keys) {
+				if (!knownByName.containsKey(k)) return false
+			}
+			// Require the 4 leg edges (2..5) plus either waist spine (0 & 1) or direct HIP->CHEST (8)
+			val hasLegs = offsets.containsKey(OnlineStrapSelfID.EDGES[2].name) &&
+				offsets.containsKey(OnlineStrapSelfID.EDGES[3].name) &&
+				offsets.containsKey(OnlineStrapSelfID.EDGES[4].name) &&
+				offsets.containsKey(OnlineStrapSelfID.EDGES[5].name)
+			if (!hasLegs) return false
+			val hasWaistSpine = offsets.containsKey(OnlineStrapSelfID.EDGES[0].name) &&
+				offsets.containsKey(OnlineStrapSelfID.EDGES[1].name)
+			val hasDirectSpine = offsets.containsKey(OnlineStrapSelfID.EDGE_HIP_CHEST.name)
+			if (!hasWaistSpine && !hasDirectSpine) return false
+
+			for ((name, vals) in offsets) {
+				val ed = knownByName[name] ?: return false
 				if (vals.size != 6) return false
 				for (v in vals) {
 					if (!v.isFinite()) return false
@@ -95,9 +114,9 @@ class IkHeadingConfigManager(private val configFile: Path) {
 				if (radP > MAX_SAVED_RADIAL_M || radC > MAX_SAVED_RADIAL_M) return false
 				// Enforce anatomical axial sign invariants (sensor never inverted inside parent joint)
 				when (ed.index) {
-					1 -> if (vals[4] >= 0.0) return false
+					1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> if (vals[4] >= 0.0) return false
 
-					// WAIST->CHEST: chest sits above waist-chest joint
+					// WAIST->CHEST or HIP->CHEST: chest sits above waist/hip joint
 					2, 3 -> if (vals[4] <= 0.0) return false
 
 					// HIP->L/R_TH: thigh sits below hip joint

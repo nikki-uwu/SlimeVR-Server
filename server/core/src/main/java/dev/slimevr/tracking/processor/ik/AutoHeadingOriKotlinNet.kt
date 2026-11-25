@@ -154,6 +154,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		val maskZfirm: BooleanArray,
 		val relSigDeg: DoubleArray,
 		val roomSigDeg: Double,
+		val activeMask: BooleanArray = BooleanArray(9) { true },
 	)
 
 	private class BlockOffsets(
@@ -557,17 +558,22 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		for (j in 0 until 8) {
 			corZfirmDeg[j + 1] = wrapDeg(relShr[j] + roomShr)
 		}
+		val activeMask = BooleanArray(9) { true }
 		if (hasDrops) {
 			for (i in 0 until 9) {
-				if (imuDropMask[i]) corZfirmDeg[i] = 0.0
+				if (imuDropMask[i]) {
+					corZfirmDeg[i] = 0.0
+					activeMask[i] = false
+				}
 			}
 		}
 		if (dropWaist) {
 			corZfirmDeg[1] = corZfirmDeg[0]
 			corObsDeg[1] = corObsDeg[0]
+			activeMask[1] = false
 		}
 		for (i in 0 until 9) {
-			maskZfirm[i] = abs(corZfirmDeg[i]) > 0.25
+			maskZfirm[i] = activeMask[i] && abs(corZfirmDeg[i]) > 0.25
 		}
 
 		return InferenceResult(
@@ -576,6 +582,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 			maskZfirm = maskZfirm,
 			relSigDeg = relSigDeg,
 			roomSigDeg = roomSigDeg,
+			activeMask = activeMask,
 		)
 	}
 

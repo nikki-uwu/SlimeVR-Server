@@ -248,7 +248,7 @@ class AlphaFinalPolishTest {
 		val endApp = ah.getAppliedYawDegCopy()
 		val trueDrift7 = doubleArrayOf(29.2, -47.7, -2.0, 22.5, 8.9, 17.5, 15.4)
 		var mae7 = 0.0
-		for (k in 0 until 7) mae7 += abs(endApp[k] - trueDrift7[k])
+		for (k in 0 until 7) mae7 += abs(AutoHeadingRecovery.wrapDeg(endApp[k] - trueDrift7[k]))
 		mae7 /= 7.0
 		println(
 			"[Fix1 031027 v6_clean_final] maxSeatedPull=${"%.3f".format(maxSeatedPull)} deg (leaks=$seatedLeaks), " +
@@ -575,7 +575,7 @@ class AlphaFinalPolishTest {
 		val trueR3 = doubleArrayOf(-6.6, -3.4, -12.1, 10.0, -18.7, -21.1, 2.7, -30.0, 15.5)
 		val endApp = ah.getAppliedYawDegCopy()
 		var endMae9 = 0.0
-		for (k in 0 until 9) endMae9 += abs(endApp[k] - trueR3[k])
+		for (k in 0 until 9) endMae9 += abs(AutoHeadingRecovery.wrapDeg(endApp[k] - trueR3[k]))
 		endMae9 /= 9.0
 
 		println(

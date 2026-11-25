@@ -360,6 +360,9 @@ class AutoHeadingRecovery(
 			recentSvfVeto: BooleanArray? = null,
 			timeSinceUprightS: Double = 999.0,
 			edgeLocalOppose: BooleanArray? = null,
+			dropWaist: Boolean = false,
+			dropLeftArm: Boolean = false,
+			dropRightArm: Boolean = false,
 		): FusedHeadingResult {
 			if (upFrac < UPRIGHT_FRAC_MIN) {
 				return FusedHeadingResult(
@@ -376,15 +379,27 @@ class AutoHeadingRecovery(
 			val oriObs = ori.corObsDeg
 			val oriZf = ori.corZfirmDeg
 			val oriMzf = ori.maskZfirm
+			val oriActive = ori.activeMask
 			val oriSig = DoubleArray(NUM_IMUS) { idx -> if (idx == 0) ori.roomSigDeg else ori.relSigDeg[idx - 1] }
 
 			val svfBandOk = (calAcRms in 0.20..1.25) && (tstAcRms in 0.20..1.25) && (svf.meanEdgeR >= 0.85)
 			val oriRoomZf = oriZf[0]
 
-			// Identify active SVF4 nodes & room consensus (100% invariant to HMD look yaw!)
+			fun isSlotActive(j: Int): Boolean {
+				if (j == IkDefaults.IMU_WAIST && dropWaist) return false
+				if (j == IkDefaults.IMU_L_UA && dropLeftArm) return false
+				if (j == IkDefaults.IMU_R_UA && dropRightArm) return false
+				return j >= oriActive.size || oriActive[j]
+			}
+
+			// Identify active physical SVF4 nodes & room consensus (never double-count mirrored HIP or dropped arms!)
 			val activeSvfVals = DoubleArray(NUM_IMUS)
 			var activeCount = 0
+			val activeOriZfVals = DoubleArray(NUM_IMUS)
+			var activeOriCount = 0
 			for (j in 0 until NUM_IMUS) {
+				if (!isSlotActive(j)) continue
+				activeOriZfVals[activeOriCount++] = oriZf[j]
 				val infJ = if (j == 0) svf.chInfo else kInf[j]
 				val wJ = if (kOk[j] && svfBandOk && infJ >= MIN_EDGE_INFO) {
 					0.50 * min(1.0, max(0.0, (infJ - MIN_EDGE_INFO) / 500.0))
@@ -397,7 +412,7 @@ class AutoHeadingRecovery(
 			}
 			val hasSvfRoom = (activeCount >= 2) || (kOk[0] && svfBandOk && svf.chInfo >= 90.0)
 			val svfRoomMed = if (activeCount > 0) medianSmall(activeSvfVals, activeCount) else ka[0]
-			val oriMedZf = medianSmall(oriZf, NUM_IMUS)
+			val oriMedZf = if (activeOriCount > 0) medianSmall(activeOriZfVals, activeOriCount) else 0.0
 
 			val fusObs = DoubleArray(NUM_IMUS)
 			val fusSafe = DoubleArray(NUM_IMUS)
@@ -513,14 +528,21 @@ class AutoHeadingRecovery(
 	private val recentSvfVetoBuf = BooleanArray(NUM_IMUS)
 	private val edgeLocalOpposeBuf = BooleanArray(NUM_IMUS)
 
-	// Post-sit stand-up transition state for BUG-A6 fast rescue & bounded 1.5 deg/s burst slew
+	// Post-sit stand-up transition state for BUG-A6 fast rescue & bounded 1.5 deg/s per-tracker burst slew
 	private var nonUprightAccumS: Double = 0.0
 	private var lastNonUpDurS: Double = 0.0
 	private var hadNonUprightStretch: Boolean = false
 	private var standSeenClockS: Double = Double.NaN
 
+	private class ControlTarget(
+		val targetSafeDeg: DoubleArray,
+		val postSitBurst: BooleanArray,
+	)
+
+	private val zeroBurstFlags = BooleanArray(NUM_IMUS)
+
 	@Volatile
-	private var postSitBurstAllowed: Boolean = false
+	private var liveControl: ControlTarget = ControlTarget(DoubleArray(NUM_IMUS), zeroBurstFlags)
 
 	// 5 Hz rolling ring buffer (synchronized by ringLock, touched only at 5 Hz!)
 	private val ringLock = Any()
@@ -529,6 +551,7 @@ class AutoHeadingRecovery(
 	private var ring5Write = 0
 	private var ring5Count = 0
 	private var ring5Gen = 0
+	private var monotonic5HzTicks: Long = 0L
 
 	// 25 Hz SVF4 rolling ring buffer (30 s) for online SVF4 yaw alignment & baseline lock
 	private val ringAf = DoubleArray(RING_25HZ_CAP * NUM_IMUS * 3)
@@ -634,9 +657,11 @@ class AutoHeadingRecovery(
 	fun isOperational(skeleton: HumanSkeleton): Boolean = isApplyingLive() && hasRequiredTrackers(skeleton)
 
 	internal fun setActiveTopologyForTest(waist: Boolean, leftArm: Boolean, rightArm: Boolean) {
-		hasWaist = waist
-		hasLeftArm = leftArm
-		hasRightArm = rightArm
+		synchronized(ringLock) {
+			hasWaist = waist
+			hasLeftArm = leftArm
+			hasRightArm = rightArm
+		}
 		strapId.setActiveTopology(waist, leftArm, rightArm)
 	}
 
@@ -685,6 +710,10 @@ class AutoHeadingRecovery(
 		}
 	}
 
+	private fun publishControlLocked(burst: BooleanArray = zeroBurstFlags) {
+		liveControl = ControlTarget(targetSafeDeg.copyOf(), burst)
+	}
+
 	/**
 	 * Called on any user reset (Full / Yaw / Mounting):
 	 * Immediately zeroes applied yaw offset and clears rolling windows + SVF4 baseline lock.
@@ -694,6 +723,7 @@ class AutoHeadingRecovery(
 			ring5Write = 0
 			ring5Count = 0
 			ring5Gen++
+			monotonic5HzTicks = 0L
 			ring25Write = 0
 			ring25Count = 0
 			calLocked = false
@@ -722,7 +752,7 @@ class AutoHeadingRecovery(
 			lastNonUpDurS = 0.0
 			hadNonUprightStretch = false
 			standSeenClockS = Double.NaN
-			postSitBurstAllowed = false
+			publishControlLocked()
 		}
 		last5HzNs = 0L
 		last25HzNs = 0L
@@ -734,7 +764,8 @@ class AutoHeadingRecovery(
 	/**
 	 * Called when [HmdRecenterGuard] applies a playspace world-Y yaw shift to all IMUs:
 	 * flushes the rolling 5 Hz / 25 Hz step discontinuity cleanly so neither SVF4 nor TinyOri
-	 * sees a fake teleport impulse, while preserving live [appliedYawDeg] and [calLocked].
+	 * sees a fake teleport impulse, holds [targetSafeDeg] at current [appliedYawDeg] during refill,
+	 * and keeps [monotonic5HzTicks] monotonic so veto / stand-up timers never rewind.
 	 */
 	fun onPlayspaceYawShift() {
 		synchronized(ringLock) {
@@ -746,6 +777,8 @@ class AutoHeadingRecovery(
 			hasPrev5HzMotionSample = false
 			hasHmdStandAnchor = false
 			motionSinceLastInfer = true
+			System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+			publishControlLocked()
 		}
 		last5HzNs = 0L
 		last25HzNs = 0L
@@ -764,6 +797,7 @@ class AutoHeadingRecovery(
 				ring5Write = 0
 				ring5Count = 0
 				ring5Gen++
+				monotonic5HzTicks = 0L
 				ring25Write = 0
 				ring25Count = 0
 				calLocked = false
@@ -792,7 +826,7 @@ class AutoHeadingRecovery(
 				lastNonUpDurS = 0.0
 				hadNonUprightStretch = false
 				standSeenClockS = Double.NaN
-				postSitBurstAllowed = false
+				publishControlLocked()
 			}
 			last5HzNs = 0L
 			last25HzNs = 0L
@@ -819,7 +853,7 @@ class AutoHeadingRecovery(
 				targetSafeDeg.fill(0.0)
 				appliedYawDeg.fill(0.0)
 				appliedYawRad.fill(0f)
-				postSitBurstAllowed = false
+				publishControlLocked()
 			}
 		}
 		lastSnapshot = buildSnapshot()
@@ -843,17 +877,20 @@ class AutoHeadingRecovery(
 		val head = skeleton.headTracker ?: return
 
 		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
-		hasWaist = hasSeparateWaist
-		hasLeftArm = (lUa != null)
-		hasRightArm = (rUa != null)
+		val hasL = (lUa != null)
+		val hasR = (rUa != null)
+		if (hasWaist != hasSeparateWaist || hasLeftArm != hasL || hasRightArm != hasR) {
+			synchronized(ringLock) {
+				hasWaist = hasSeparateWaist
+				hasLeftArm = hasL
+				hasRightArm = hasR
+			}
+		}
 
 		val lHand = skeleton.leftHandTracker
 		val rHand = skeleton.rightHandTracker
 
-		// Advance smooth <= 0.5 deg/s MHE state even between background solves
-		stepMhe(nowNs)
-
-		// Skip stale/frozen Wi-Fi dropout frames (> 50 ms packet age on connected trackers)
+		// Skip stale/frozen Wi-Fi dropout frames (> 50 ms packet age on connected trackers) BEFORE slewing MHE
 		if (!isFreshPacket(head, nowNs) ||
 			!isFreshPacket(pelvis, nowNs) ||
 			(hasSeparateWaist && !isFreshPacket(waist, nowNs)) ||
@@ -865,8 +902,12 @@ class AutoHeadingRecovery(
 			(lUa != null && !isFreshPacket(lUa, nowNs)) ||
 			(rUa != null && !isFreshPacket(rUa, nowNs))
 		) {
+			lastMheNs = 0L
 			return
 		}
+
+		// Advance smooth <= 0.5 deg/s MHE state even between background solves
+		stepMhe(nowNs)
 
 		// Update standing height estimate on upright active-HMD standing frames
 		val dtStand = if (lastStandTickNs == 0L) {
@@ -1160,6 +1201,7 @@ class AutoHeadingRecovery(
 			}
 
 			ring5Write++
+			monotonic5HzTicks++
 			if (ring5Count < RING_5HZ_CAP) ring5Count++
 		}
 	}
@@ -1195,12 +1237,12 @@ class AutoHeadingRecovery(
 						hadNonUprightStretch = true
 						lastNonUpDurS = nonUprightAccumS
 						standSeenClockS = Double.NaN
-						postSitBurstAllowed = false
+						publishControlLocked()
 					}
 				} else if (frac3s >= 0.80) {
 					nonUprightAccumS = 0.0
 					if (hadNonUprightStretch && standSeenClockS.isNaN()) {
-						standSeenClockS = ring5Write * SAMPLE_DT_5
+						standSeenClockS = monotonic5HzTicks * SAMPLE_DT_5
 					}
 				}
 			}
@@ -1241,6 +1283,9 @@ class AutoHeadingRecovery(
 		val nowRingSnapS: Double
 		val standSeenSnapS: Double
 		val lastNonUpSnapS: Double
+		val dropWaistSnap: Boolean
+		val dropLeftArmSnap: Boolean
+		val dropRightArmSnap: Boolean
 
 		synchronized(ringLock) {
 			if (!enabled || pausedForCalibration) {
@@ -1271,9 +1316,12 @@ class AutoHeadingRecovery(
 				wsWh[i] = ringWh[s]
 			}
 			hadMotion = motionSinceLastInfer
-			nowRingSnapS = ring5Write * SAMPLE_DT_5
+			nowRingSnapS = monotonic5HzTicks * SAMPLE_DT_5
 			standSeenSnapS = standSeenClockS
 			lastNonUpSnapS = lastNonUpDurS
+			dropWaistSnap = !hasWaist
+			dropLeftArmSnap = !hasLeftArm
+			dropRightArmSnap = !hasRightArm
 		}
 
 		val timeSinceUprightS = if (!standSeenSnapS.isNaN()) max(0.0, nowRingSnapS - standSeenSnapS) else 999.0
@@ -1317,7 +1365,7 @@ class AutoHeadingRecovery(
 				lastUprightFrac = upFrac
 				lastSvfBandOk = false
 				lastWorkerInferMs = 0.0
-				postSitBurstAllowed = false
+				publishControlLocked()
 			}
 			lastSnapshot = buildSnapshot()
 			return lastSnapshot
@@ -1332,7 +1380,7 @@ class AutoHeadingRecovery(
 				lastUprightFrac = 0.0
 				lastSvfBandOk = false
 				lastWorkerInferMs = 0.0
-				postSitBurstAllowed = false
+				publishControlLocked()
 			}
 			lastSnapshot = buildSnapshot()
 			return lastSnapshot
@@ -1343,7 +1391,7 @@ class AutoHeadingRecovery(
 				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
 				// CleanTarget_V4: freeze target at current applied yaw so motionless MHE has 0.00 deg creep!
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
-				postSitBurstAllowed = false
+				publishControlLocked()
 				lastUprightFrac = upFrac
 				lastWorkerInferMs = 0.0
 			}
@@ -1364,9 +1412,6 @@ class AutoHeadingRecovery(
 			}
 		}
 
-		val dropWaistSnap = !hasWaist
-		val dropLeftArmSnap = !hasLeftArm
-		val dropRightArmSnap = !hasRightArm
 		val imuDropMask = if (dropLeftArmSnap || dropRightArmSnap) {
 			BooleanArray(NUM_IMUS).apply {
 				this[IkDefaults.IMU_L_UA] = dropLeftArmSnap
@@ -1406,7 +1451,7 @@ class AutoHeadingRecovery(
 		synchronized(ringLock) {
 			if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
 
-			val nowRingS = ring5Write * SAMPLE_DT_5
+			val nowRingS = monotonic5HzTicks * SAMPLE_DT_5
 			val inCalWindow = (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
 			if (inCalWindow && rawEdge != null && tstAcRms in 0.20..1.25) {
 				if (!calLocked) {
@@ -1546,29 +1591,35 @@ class AutoHeadingRecovery(
 				recentSvfVeto = recentSvfVetoBuf,
 				timeSinceUprightS = timeSinceUprightS,
 				edgeLocalOppose = edgeLocalOpposeBuf,
+				dropWaist = dropWaistSnap,
+				dropLeftArm = dropLeftArmSnap,
+				dropRightArm = dropRightArmSnap,
 			)
 			if (dropLeftArmSnap) fused.fusSafeDeg[IkDefaults.IMU_L_UA] = 0.0
 			if (dropRightArmSnap) fused.fusSafeDeg[IkDefaults.IMU_R_UA] = 0.0
 			if (dropWaistSnap) fused.fusSafeDeg[IkDefaults.IMU_WAIST] = fused.fusSafeDeg[IkDefaults.IMU_HIP]
 
-			// Bounded 1.5 deg/s post-sit burst slew gate: ONLY while calLocked && svfBandOk &&
-			// timeSinceUpright <= 45 s && at least one edge has high-confidence SVF4 (calInf >= 360, tstInf >= 450, |ka| >= 15 deg)
-			var allowBurst = false
+			// Bounded 1.5 deg/s per-tracker post-sit burst slew gate: ONLY trackers with their OWN
+			// high-confidence SVF4 (calInf >= 360, tstInf >= 450, |ka| >= 15 deg) within 45 s of stand-up
+			// may burst-slew; low-confidence trackers (e.g. arms) remain strictly capped at 0.5 deg/s!
+			val burstFlags = BooleanArray(NUM_IMUS)
 			if (calLocked && fused.svfBandOk && timeSinceUprightS <= POST_SIT_BURST_WINDOW_S) {
 				for (k in 0 until NUM_IMUS) {
 					val infK = if (k == 0) svf.chInfo else svf.nodeInfo[k]
 					val tstInfK = if (k == 0) svf.chInfo else svf.testNodeInfo[k]
 					if (svf.maskObs[k] && infK >= 360.0 && tstInfK >= POST_SIT_MIN_INFO && abs(svf.corObsDeg[k]) >= POST_SIT_MIN_DRIFT_DEG) {
-						allowBurst = true
-						break
+						burstFlags[k] = true
 					}
 				}
+				if (dropWaistSnap) burstFlags[IkDefaults.IMU_WAIST] = burstFlags[IkDefaults.IMU_HIP]
+				if (dropLeftArmSnap) burstFlags[IkDefaults.IMU_L_UA] = false
+				if (dropRightArmSnap) burstFlags[IkDefaults.IMU_R_UA] = false
 			}
-			postSitBurstAllowed = allowBurst
 
 			System.arraycopy(ori.corObsDeg, 0, lastOriObsDeg, 0, NUM_IMUS)
 			System.arraycopy(svf.corObsDeg, 0, lastSvfObsDeg, 0, NUM_IMUS)
 			System.arraycopy(fused.fusSafeDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+			publishControlLocked(burstFlags)
 			lastUprightFrac = upFrac
 			lastSvfBandOk = fused.svfBandOk
 			lastWorkerInferMs = inferMs
@@ -1814,27 +1865,51 @@ class AutoHeadingRecovery(
 			rE[ed.index] = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
 		}
 
-		// CHEST(2) -> HEAD (prefer frames with HMD head-turn rate <= 180 deg/s to avoid soft neck flexion contamination)
+		// CHEST(2) -> HEAD: strictly require >= 25 calm upright frames (wHmd <= 180 deg/s) when wh is supplied;
+		// never silently fall back to violent > 180 deg/s head spins!
 		val uch = strapId.uChHat
-		var nCalm = 0
+		val dCh: Double
+		val infCh: Double
 		if (wh != null) {
+			var nCalm = 0
 			for (i in 0 until n25) {
 				if (up[i] && wh[i] <= 180.0) nCalm++
 			}
+			if (nCalm < 25) {
+				dCh = 0.0
+				infCh = 0.0
+			} else {
+				var k = 0
+				for (i in 0 until n25) {
+					if (!up[i] || wh[i] > 180.0) continue
+					val pA = i * 27 + 2 * 3
+					val pK = i * 81 + 2 * 9
+					acX[k] = af[pA + 0] + kf[pK + 0] * uch[0] + kf[pK + 1] * uch[1] + kf[pK + 2] * uch[2]
+					acZ[k] = af[pA + 2] + kf[pK + 6] * uch[0] + kf[pK + 7] * uch[1] + kf[pK + 8] * uch[2]
+					apX[k] = ahf[i * 3 + 0]
+					apZ[k] = ahf[i * 3 + 2]
+					k++
+				}
+				val res = huber2dYawAlignInto(apX, apZ, acX, acZ, k, wsActIdx, wsHubW, deltaHub = 0.5)
+				dCh = res.first
+				infCh = res.second
+			}
+		} else {
+			var k = 0
+			for (i in 0 until n25) {
+				if (!up[i]) continue
+				val pA = i * 27 + 2 * 3
+				val pK = i * 81 + 2 * 9
+				acX[k] = af[pA + 0] + kf[pK + 0] * uch[0] + kf[pK + 1] * uch[1] + kf[pK + 2] * uch[2]
+				acZ[k] = af[pA + 2] + kf[pK + 6] * uch[0] + kf[pK + 7] * uch[1] + kf[pK + 8] * uch[2]
+				apX[k] = ahf[i * 3 + 0]
+				apZ[k] = ahf[i * 3 + 2]
+				k++
+			}
+			val res = huber2dYawAlignInto(apX, apZ, acX, acZ, k, wsActIdx, wsHubW, deltaHub = 0.5)
+			dCh = res.first
+			infCh = res.second
 		}
-		val whCalm = if (wh != null && nCalm >= 25) wh else null
-		var k = 0
-		for (i in 0 until n25) {
-			if (!up[i] || (whCalm != null && whCalm[i] > 180.0)) continue
-			val pA = i * 27 + 2 * 3
-			val pK = i * 81 + 2 * 9
-			acX[k] = af[pA + 0] + kf[pK + 0] * uch[0] + kf[pK + 1] * uch[1] + kf[pK + 2] * uch[2]
-			acZ[k] = af[pA + 2] + kf[pK + 6] * uch[0] + kf[pK + 7] * uch[1] + kf[pK + 8] * uch[2]
-			apX[k] = ahf[i * 3 + 0]
-			apZ[k] = ahf[i * 3 + 2]
-			k++
-		}
-		val (dCh, infCh) = huber2dYawAlignInto(apX, apZ, acX, acZ, k, wsActIdx, wsHubW, deltaHub = 0.5)
 		return RawEdgeYaws(dE, infE, rE, dCh, infCh)
 	}
 
@@ -1858,8 +1933,18 @@ class AutoHeadingRecovery(
 	}
 
 	internal fun setTargetSafeDegForTest(deg9: DoubleArray) {
-		for (i in 0 until min(NUM_IMUS, deg9.size)) {
-			targetSafeDeg[i] = deg9[i]
+		synchronized(ringLock) {
+			for (i in 0 until min(NUM_IMUS, deg9.size)) {
+				targetSafeDeg[i] = deg9[i]
+			}
+			publishControlLocked(liveControl.postSitBurst)
+		}
+	}
+
+	internal fun setPostSitBurstForTest(burst9: BooleanArray) {
+		synchronized(ringLock) {
+			val copy = BooleanArray(NUM_IMUS) { idx -> idx < burst9.size && burst9[idx] }
+			publishControlLocked(copy)
 		}
 	}
 
@@ -1872,10 +1957,19 @@ class AutoHeadingRecovery(
 	internal fun isCalChLockedForTest(): Boolean = calChLocked
 	internal fun getCalChYawForTest(): Double = calChYaw
 	internal fun getRing5CountForTest(): Int = synchronized(ringLock) { ring5Count }
-	internal fun getTargetSafeDegForTest(): DoubleArray = synchronized(ringLock) { targetSafeDeg.copyOf() }
+	internal fun getTargetSafeDegForTest(): DoubleArray = liveControl.targetSafeDeg.copyOf()
+	internal fun getMonotonicClockSForTest(): Double = synchronized(ringLock) { monotonic5HzTicks * SAMPLE_DT_5 }
+	internal fun getLastSvfVetoClockSForTest(): DoubleArray = synchronized(ringLock) { lastSvfVetoClockS.copyOf() }
+	internal fun setLastSvfVetoClockSForTest(idx: Int, clockS: Double) {
+		synchronized(ringLock) {
+			lastSvfVetoClockS[idx] = clockS
+		}
+	}
 	internal fun getTimeSinceUprightForTest(): Double {
-		val nowS = ring5Write * SAMPLE_DT_5
-		return if (!standSeenClockS.isNaN()) max(0.0, nowS - standSeenClockS) else 999.0
+		synchronized(ringLock) {
+			val nowS = monotonic5HzTicks * SAMPLE_DT_5
+			return if (!standSeenClockS.isNaN()) max(0.0, nowS - standSeenClockS) else 999.0
+		}
 	}
 
 	private fun stepMheDt(dtS: Double) {
@@ -1886,26 +1980,22 @@ class AutoHeadingRecovery(
 			}
 			return
 		}
-		var maxDiff = 0.0
-		var maxTgt = 0.0
-		if (postSitBurstAllowed) {
-			for (i in 0 until NUM_IMUS) {
-				maxDiff = max(maxDiff, abs(wrapDeg(targetSafeDeg[i] - appliedYawDeg[i])))
-				maxTgt = max(maxTgt, abs(targetSafeDeg[i]))
-			}
-		}
-		val rateLim = if (postSitBurstAllowed && maxDiff >= 6.0 && maxTgt >= 12.0) {
-			POST_SIT_BURST_SLEW_DEG_PER_S
-		} else {
-			MAX_SLEW_DEG_PER_S
-		}
-		val maxStep = rateLim * dtS
+		// Single atomic volatile read of immutable worker output (zero torn reads between target & per-tracker burst!)
+		val ctrl = liveControl
+		val tgt = ctrl.targetSafeDeg
+		val burst = ctrl.postSitBurst
 		for (i in 0 until NUM_IMUS) {
-			val diff = wrapDeg(targetSafeDeg[i] - appliedYawDeg[i])
+			val diff = wrapDeg(tgt[i] - appliedYawDeg[i])
+			val rateLim = if (burst[i] && abs(diff) >= 6.0 && abs(tgt[i]) >= 12.0) {
+				POST_SIT_BURST_SLEW_DEG_PER_S
+			} else {
+				MAX_SLEW_DEG_PER_S
+			}
+			val maxStep = rateLim * dtS
 			val rawStep = MHE_GAIN * diff * dtS
 			val step = rawStep.coerceIn(-maxStep, maxStep)
 			val next = wrapDeg(appliedYawDeg[i] + step)
-			if (abs(targetSafeDeg[i]) <= 1e-6 && abs(next) < 0.05) {
+			if (abs(tgt[i]) <= 1e-6 && abs(next) < 0.05) {
 				appliedYawDeg[i] = 0.0
 				appliedYawRad[i] = 0f
 			} else {

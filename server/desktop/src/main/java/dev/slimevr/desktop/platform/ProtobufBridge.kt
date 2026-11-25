@@ -183,7 +183,7 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 					),
 
 				)
-			if (positionMessage.hasVx()) {
+			if (positionMessage.hasVx() && positionMessage.hasVy() && positionMessage.hasVz()) {
 				tracker
 					.setVelocity(
 						Vector3(
@@ -192,6 +192,8 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 							positionMessage.vz,
 						),
 					)
+			} else {
+				tracker.setVelocity(Vector3.NULL)
 			}
 			tracker.dataTick()
 		}

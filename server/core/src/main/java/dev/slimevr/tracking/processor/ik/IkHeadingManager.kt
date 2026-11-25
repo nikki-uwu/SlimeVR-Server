@@ -192,20 +192,29 @@ class IkHeadingManager(
 	 * and Better AutoBone capture if active.
 	 */
 	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
-		val wasStabilizing = hmdRecenterGuard.isStabilizing
-		val bodyTrackers = skeleton.humanPoseManager.server?.allTrackers ?: fillBodyTrackersScratch()
-		val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
-		if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
-			strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
-			autoHeading.onPlayspaceYawShift()
-		} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
-			strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+		if (skeleton.getPauseTracking()) {
+			hmdRecenterGuard.reset()
+			return
+		}
+		val anyCustomEnabled = autoHeading.enabled || strapSelfId.enabled || analyticalSpine.enabled
+		if (anyCustomEnabled) {
+			val wasStabilizing = hmdRecenterGuard.isStabilizing
+			val bodyTrackers = skeleton.humanPoseManager.server?.allTrackers ?: fillBodyTrackersScratch()
+			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
+			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+				autoHeading.onPlayspaceYawShift()
+			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
+				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+			}
+		} else {
+			hmdRecenterGuard.reset()
 		}
 
 		if (mounting.isActive) {
 			mounting.tickFromSkeleton(skeleton, nowNs)
 		} else if (!hmdRecenterGuard.isStabilizing) {
-			val needSvf = autoHeading.enabled || (strapSelfId.enabled && !strapSelfId.isLockedGreen())
+			val needSvf = autoHeading.enabled || strapSelfId.enabled
 			if (needSvf) {
 				strapSelfId.updateFromSkeleton(skeleton, nowNs)
 			}

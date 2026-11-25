@@ -67,7 +67,27 @@ class HmdRecenterGuard {
 			val r02 = 2.0 * (x * z + y * w)
 			val r20 = 2.0 * (x * z - y * w)
 			val r22 = 1.0 - 2.0 * (x * x + y * y)
-			return atan2(r02 - r20, r00 + r22).toFloat()
+			val s = r02 - r20
+			val c = r00 + r22
+			if (s * s + c * c < 1e-12) return 0f
+			return atan2(s, c).toFloat()
+		}
+
+		private fun canonicalizeQuat(q: Quaternion): Quaternion {
+			val w = q.w
+			val x = q.x
+			val y = q.y
+			val z = q.z
+			return if (w < 0f || (w == 0f && (x < 0f || (x == 0f && (y < 0f || (y == 0f && z < 0f)))))) {
+				Quaternion(-w, -x, -y, -z)
+			} else {
+				q
+			}
+		}
+
+		private fun isFreshImu(t: Tracker, nowNs: Long): Boolean {
+			val ldt = t.lastDataTickNs
+			return ldt <= 0L || (nowNs - ldt) * 1e-6 <= MAX_HMD_AGE_MS
 		}
 
 		private fun isFiniteVec(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
@@ -165,10 +185,11 @@ class HmdRecenterGuard {
 			return enterLost(dtS)
 		}
 		val pNow = headTracker.position
-		val qNow = headTracker.getRotation()
-		if (!isFiniteVec(pNow) || !isValidQuat(qNow)) {
+		val qRawNow = headTracker.getRotation()
+		if (!isFiniteVec(pNow) || !isValidQuat(qRawNow)) {
 			return enterLost(dtS)
 		}
+		val qNow = canonicalizeQuat(qRawNow)
 		val ldt = headTracker.lastDataTickNs
 		if (ldt > 0L && (nowNs - ldt) * 1e-6 > MAX_HMD_AGE_MS) {
 			return enterLost(dtS)
@@ -206,7 +227,7 @@ class HmdRecenterGuard {
 
 		// 3. First valid frame initialization
 		if (!hasPrev) {
-			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 			hasPrev = true
 			lastMovedNs = nowNs
 			frozenAccumS = 0.0
@@ -223,7 +244,7 @@ class HmdRecenterGuard {
 			holdRemainingS = RETURN_DEBOUNCE_S
 			lastMovedNs = nowNs
 			hasPrevStepVel = false
-			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 			isHmdLost = false
 			isStabilizing = true
 			lastEvent = Event.GLITCH_HOLD
@@ -244,7 +265,7 @@ class HmdRecenterGuard {
 			frozenAccumS = 0.0
 			lastMovedNs = nowNs
 			hasPrevStepVel = false
-			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 			isHmdLost = false
 			isStabilizing = true
 			lastEvent = Event.STALL_HOLD
@@ -291,7 +312,7 @@ class HmdRecenterGuard {
 			hasPrevStepVel = true
 		}
 
-		val maxImuRotDeg = computeMaxImuRotDeg(bodyTrackers)
+		val maxImuRotDeg = computeMaxImuRotDeg(bodyTrackers, nowNs)
 		val isJump = (dp > JUMP_POS_M) || (dRotDeg > JUMP_ROT_DEG) || accelJump
 
 		if (isJump) {
@@ -300,15 +321,15 @@ class HmdRecenterGuard {
 			hasPrevStepVel = false
 			if (preCutFrozenS >= PRECUT_FROZEN_S) {
 				// Re-don / wake after frozen HMD pose -> never compose stale yaw!
-				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 				isHmdLost = false
 				isStabilizing = true
 				lastEvent = Event.GLITCH_HOLD
 				return Event.GLITCH_HOLD
 			}
-			if (maxImuRotDeg >= IMU_STILL_MAX_ROT_DEG) {
-				// Physical body moved simultaneously -> not a virtual playspace shift
-				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+			if (!maxImuRotDeg.isFinite() || maxImuRotDeg >= IMU_STILL_MAX_ROT_DEG) {
+				// Physical body moved simultaneously OR 0 fresh matched body IMUs -> not a verified playspace shift
+				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 				isHmdLost = false
 				isStabilizing = true
 				lastEvent = Event.STALL_HOLD
@@ -328,7 +349,7 @@ class HmdRecenterGuard {
 			lastDeltaYawRad = deltaYawRad
 			recenterCount++
 			totalShiftDeg += deltaYawRad * RAD_TO_DEG
-			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 			isHmdLost = false
 			isStabilizing = true
 			lastEvent = Event.RECENTER_SHIFT
@@ -349,7 +370,7 @@ class HmdRecenterGuard {
 		if (holdRemainingS > 0.0) {
 			holdRemainingS = max(0.0, holdRemainingS - dtS.coerceIn(0.0, HOST_STALL_DT_S))
 		}
-		snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers)
+		snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
 		isHmdLost = false
 		isStabilizing = holdRemainingS > 0.0
 		lastEvent = Event.NONE
@@ -367,22 +388,24 @@ class HmdRecenterGuard {
 		return Event.HMD_LOST
 	}
 
-	private fun computeMaxImuRotDeg(bodyTrackers: List<Tracker>): Double {
+	private fun computeMaxImuRotDeg(bodyTrackers: List<Tracker>, nowNs: Long): Double {
 		var maxDeg = 0.0
+		var matchedFresh = 0
 		for (i in bodyTrackers.indices) {
 			val t = bodyTrackers[i]
-			if (!isPhysicalBodyImu(t)) continue
+			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
 			val qCur = t.getRawRotation()
 			if (!isValidQuat(qCur)) continue
 			for (j in 0 until snapCount) {
 				if (snapIds[j] == t.id) {
 					val ang = IkMath.quatAngleDeg(qCur, snapQ[j])
 					if (ang > maxDeg) maxDeg = ang
+					matchedFresh++
 					break
 				}
 			}
 		}
-		return maxDeg
+		return if (matchedFresh > 0) maxDeg else Double.POSITIVE_INFINITY
 	}
 
 	private fun snapshotState(
@@ -391,6 +414,7 @@ class HmdRecenterGuard {
 		hasVel: Boolean,
 		vNow: Vector3,
 		bodyTrackers: List<Tracker>,
+		nowNs: Long,
 	) {
 		prevPos = pNow
 		prevRot = qNow
@@ -403,7 +427,7 @@ class HmdRecenterGuard {
 		var n = 0
 		for (i in bodyTrackers.indices) {
 			val t = bodyTrackers[i]
-			if (!isPhysicalBodyImu(t)) continue
+			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
 			if (n >= IMU_SNAP_CAP) break
 			snapIds[n] = t.id
 			snapQ[n] = t.getRawRotation()

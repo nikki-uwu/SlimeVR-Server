@@ -159,7 +159,8 @@ class AnalyticalSmoothSpine(
 	private var lastUpdateNs: Long = 0L
 	private var standingHmdY: Float = 0f
 	private var standingHmdYSamples: Int = 0
-	private var floorTransitionGain: Float = 1.0f
+	var floorTransitionGain: Float = 1.0f
+		private set
 	private var hasHmdMotionAnchor: Boolean = false
 	private val hmdAnchorPos = FloatArray(3)
 	private val hmdAnchorR = DoubleArray(9)
@@ -321,18 +322,22 @@ class AnalyticalSmoothSpine(
 		}
 
 		// Apply PURE SO(3) unit-quaternion local X-axis pitch rotations ONLY (0.000000 mm bone stretch!)
+		// Preserve each bone's own base rotation so dedicated physical UPPER_CHEST trackers are never overwritten.
+		val qUpperChestBase = skel.upperChestBone.getLocalRotation()
 		val qChestBase = skel.chestBone.getLocalRotation()
+		val qChestTrackerBase = skel.chestTrackerBone.getLocalRotation()
 		val qWaistBase = skel.waistBone.getLocalRotation()
 
 		val qNeck = (qHead * xAxisQuat(smoothPitchRad[0])).unit()
-		val qUch = (qChestBase * xAxisQuat(smoothPitchRad[1])).unit()
+		val qUch = (qUpperChestBase * xAxisQuat(smoothPitchRad[1])).unit()
 		val qCh = (qChestBase * xAxisQuat(smoothPitchRad[2])).unit()
+		val qChTr = (qChestTrackerBase * xAxisQuat(smoothPitchRad[2])).unit()
 		val qWai = (qWaistBase * xAxisQuat(smoothPitchRad[3])).unit()
 
 		skel.neckBone.setRotation(qNeck)
 		skel.upperChestBone.setRotation(qUch)
 		skel.chestBone.setRotation(qCh)
-		skel.chestTrackerBone.setRotation(qCh)
+		skel.chestTrackerBone.setRotation(qChTr)
 		skel.waistBone.setRotation(qWai)
 
 		// Re-propagate exact rigid FK from headBone root
@@ -419,7 +424,8 @@ class AnalyticalSmoothSpine(
 		}
 
 		val refStandY = if (standingHmdYSamples >= 5) standingHmdY else fallbackStandY
-		val deepFloorPose = refStandY > 0.8f && (refStandY - phy) > 0.55f && meanCosKnee < 0.72f
+		val floorDropThresh = (0.33f * refStandY).coerceIn(0.42f, 0.60f)
+		val deepFloorPose = refStandY > 0.8f && (refStandY - phy) > floorDropThresh && meanCosKnee < 0.72f
 		val targetGain = if (deepFloorPose) 0.25f else 1.0f
 		val tau = if (targetGain < floorTransitionGain) 0.15 else 0.55
 		val gAlpha = (1.0 - exp(-(dtS / tau))).toFloat().coerceIn(0.005f, 1.0f)

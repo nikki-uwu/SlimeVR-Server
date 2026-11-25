@@ -52,6 +52,7 @@ class OnlineStrapSelfID(
 		val tAccumS: Double,
 		val warmupRemainingS: Double,
 		val edges: List<EdgeStatusSnapshot>,
+		val suspectedSlipEdges: List<String> = emptyList(),
 	)
 
 	companion object {
@@ -81,8 +82,17 @@ class OnlineStrapSelfID(
 		const val VERIFY_MIN_EXC_S = 3.0
 		const val VERIFY_MIN_Y2 = 1.5
 		const val VERIFY_MIN_Y_MPS2 = 0.20
-		const val VERIFY_MAX_REL_RMS = 0.55
-		const val VERIFY_MAX_DU_M = 0.045
+		const val VERIFY_MIN_EIG = 12.0
+		const val VERIFY_MAX_REL_RMS = 0.95
+		const val VERIFY_MAX_DU_M = 0.065
+		const val VERIFY_REL_DU_GATE_M = 0.055
+		const val SLIP_BOUT_EXC_S = 3.0
+		const val SLIP_BOUT_MIN_Y2 = 1.5
+		const val SLIP_BOUT_SEP_S = 10.0
+		const val SLIP_MAX_REL_RMS = 0.65
+		const val SLIP_MIN_REL_RMS_FOR_DU = 0.30
+		const val SLIP_MAX_DU_M = 0.090
+		const val SLIP_CONSECUTIVE_BOUTS = 2
 		private const val RAD_TO_DEG = 180.0 / PI
 
 		val ROLE_NAMES = arrayOf(
@@ -126,6 +136,7 @@ class OnlineStrapSelfID(
 		private set
 
 	private var lambdaPrior: Double = COLD_LAMBDA
+	private var sessionLockedGreen: Boolean = false
 	private var persistedAllGreen: Boolean = false
 	private var loggedPersistReject: Boolean = false
 
@@ -196,11 +207,22 @@ class OnlineStrapSelfID(
 	private val edgeStabCm = DoubleArray(totalEdges) { 999.0 }
 	private val edgeVerifying = BooleanArray(totalEdges)
 	private val edgeVerifiedLock = BooleanArray(totalEdges)
+	private val edgeWarmTrusted = BooleanArray(totalEdges)
 	private val verSumY2 = DoubleArray(totalEdges)
 	private val verSumR2 = DoubleArray(totalEdges)
 	private val verExcS = DoubleArray(totalEdges)
+	private val verNextEigCheckS = DoubleArray(totalEdges)
 	private val lastVerifyRelRms = DoubleArray(totalEdges) { Double.NaN }
 	private val lastVerifyDuM = DoubleArray(totalEdges) { Double.NaN }
+	private val lastVerifyMinEig = DoubleArray(totalEdges) { Double.NaN }
+
+	// Lightweight post-GREEN multi-bout slip monitor state (zero per-tick heap allocations)
+	private val slipSumY2 = DoubleArray(totalEdges)
+	private val slipSumR2 = DoubleArray(totalEdges)
+	private val slipExcS = DoubleArray(totalEdges)
+	private val slipBadBouts = IntArray(totalEdges)
+	private val slipLastBoutClockS = DoubleArray(totalEdges) { -1e9 }
+	private val edgeSuspectedSlip = BooleanArray(totalEdges)
 
 	@Volatile
 	var hasWaist: Boolean = true
@@ -394,9 +416,10 @@ class OnlineStrapSelfID(
 			return false
 		}
 		// Reject corrupted pre-reset warm-start offsets that deviate beyond anatomical prior bounds
-		// (CH->L/R_UA parent endpoint spans front-chest strap to shoulder joint, so allow MAX_SAVED_RADIAL_M = 0.30 m).
-		for (ed in EDGES) {
-			val vals = savedOffsets[ed.name] ?: return false
+		// (CH->L/R_UA parent endpoint spans front-chest strap to shoulder joint, so allow MAX_SAVED_RADIAL_M = 0.30 m;
+		// WAIST->CHEST and direct HIP->CHEST child endpoints span front sternum, so allow 0.24 m).
+		for (ed in ALL_EDGES) {
+			val vals = savedOffsets[ed.name] ?: continue
 			val nom = uNominal[ed.index]
 			val dp = sqrt(
 				(vals[0] - nom[0]) *
@@ -415,25 +438,37 @@ class OnlineStrapSelfID(
 					(vals[5] - nom[5]),
 			)
 			val maxDevP = if (ed.index == 6 || ed.index == 7) IkHeadingConfigManager.MAX_SAVED_RADIAL_M else 0.16
-			val maxDevC = if (ed.index == 1) 0.24 else 0.16
+			val maxDevC = if (ed.index == 1 || ed.index == IkDefaults.EDGE_HIP_CHEST_DIRECT) 0.24 else 0.16
 			if (dp > maxDevP || dc > maxDevC) {
 				return false
 			}
 		}
-		for (ed in EDGES) {
-			val vals = savedOffsets[ed.name]!!
-			for (i in 0 until 6) {
-				uPrior[ed.index][i] = vals[i]
-				uHat[ed.index][i] = vals[i]
+		edgeWarmTrusted.fill(false)
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			val vals = savedOffsets[ed.name]
+			if (vals != null) {
+				for (i in 0 until 6) {
+					uPrior[e][i] = vals[i]
+					uHat[e][i] = vals[i]
+				}
+				edgeLambda[e] = WARM_LAMBDA
+				edgeWarmTrusted[e] = true
+			} else {
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				edgeLambda[e] = COLD_LAMBDA
 			}
-			edgeLambda[ed.index] = WARM_LAMBDA
-			edgeVerifying[ed.index] = false
-			edgeVerifiedLock[ed.index] = false
-			verSumY2[ed.index] = 0.0
-			verSumR2[ed.index] = 0.0
-			verExcS[ed.index] = 0.0
-			lastVerifyRelRms[ed.index] = Double.NaN
-			lastVerifyDuM[ed.index] = Double.NaN
+			edgeVerifying[e] = false
+			edgeVerifiedLock[e] = false
+			verSumY2[e] = 0.0
+			verSumR2[e] = 0.0
+			verExcS[e] = 0.0
+			verNextEigCheckS[e] = 0.0
+			lastVerifyRelRms[e] = Double.NaN
+			lastVerifyDuM[e] = Double.NaN
+			lastVerifyMinEig[e] = Double.NaN
+			resetSlipStateForEdge(e)
 		}
 		warmStarted = true
 		lambdaPrior = WARM_LAMBDA
@@ -442,11 +477,22 @@ class OnlineStrapSelfID(
 	}
 
 	fun exportOffsetsMap(): Map<String, List<Double>> {
-		val out = LinkedHashMap<String, List<Double>>(NUM_EDGES)
-		for (ed in EDGES) {
-			out[ed.name] = uHat[ed.index].toList()
+		val out = LinkedHashMap<String, List<Double>>(activeEdgeCount())
+		for (ed in ALL_EDGES) {
+			if (isEdgeActive(ed.index)) {
+				out[ed.name] = uHat[ed.index].toList()
+			}
 		}
 		return out
+	}
+
+	private fun resetSlipStateForEdge(e: Int) {
+		slipSumY2[e] = 0.0
+		slipSumR2[e] = 0.0
+		slipExcS[e] = 0.0
+		slipBadBouts[e] = 0
+		slipLastBoutClockS[e] = -1e9
+		edgeSuspectedSlip[e] = false
 	}
 
 	fun copyEdgeU(edgeIndex: Int, dst6: DoubleArray) {
@@ -464,6 +510,10 @@ class OnlineStrapSelfID(
 	fun getLastVerifyRelRms(edgeIndex: Int): Double = lastVerifyRelRms[edgeIndex]
 
 	fun getLastVerifyDuM(edgeIndex: Int): Double = lastVerifyDuM[edgeIndex]
+
+	fun getLastVerifyMinEig(edgeIndex: Int): Double = lastVerifyMinEig[edgeIndex]
+
+	fun isEdgeSuspectedSlip(edgeIndex: Int): Boolean = edgeSuspectedSlip[edgeIndex]
 
 	fun anyActiveEdgeVerifying(): Boolean {
 		for (e in 0 until totalEdges) {
@@ -501,7 +551,7 @@ class OnlineStrapSelfID(
 
 	fun isAllGreen(): Boolean = nGreenEdges() == activeEdgeCount()
 
-	fun isLockedGreen(): Boolean = persistedAllGreen && isAllGreen() && !anyActiveEdgeVerifying()
+	fun isLockedGreen(): Boolean = sessionLockedGreen && isAllGreen() && !anyActiveEdgeVerifying()
 
 	/**
 	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
@@ -519,7 +569,7 @@ class OnlineStrapSelfID(
 
 	/**
 	 * Called on Mounting or Full reset: enables session ingestion (`hasCleanReset = true`),
-	 * resets SVF4 warmup, and puts previously trusted edges (warm-started or post-reset GREEN)
+	 * resets SVF4 warmup, and puts previously trusted edges (per-edge warm-start or post-reset GREEN)
 	 * into non-destructive residual verification instead of wiping them back to nominal.
 	 * Untrusted edges start cleanly from nominal at `COLD_LAMBDA`.
 	 */
@@ -536,6 +586,7 @@ class OnlineStrapSelfID(
 		hmdInstOmegaDegS = 0.0
 		histCount = 0
 		histWrite = 0
+		sessionLockedGreen = false
 		persistedAllGreen = false
 		loggedPersistReject = false
 
@@ -545,15 +596,18 @@ class OnlineStrapSelfID(
 
 		var anyTrusted = false
 		for (e in 0 until totalEdges) {
-			val trusted = (warmStarted && e < NUM_EDGES) || (hadCleanReset && edgeGreen[e])
+			val trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e])
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
 			verSumY2[e] = 0.0
 			verSumR2[e] = 0.0
 			verExcS[e] = 0.0
+			verNextEigCheckS[e] = 0.0
 			lastVerifyRelRms[e] = Double.NaN
 			lastVerifyDuM[e] = Double.NaN
+			lastVerifyMinEig[e] = Double.NaN
 			edgeVerifiedLock[e] = false
+			resetSlipStateForEdge(e)
 			if (trusted) {
 				anyTrusted = true
 				System.arraycopy(uHat[e], 0, uPrior[e], 0, 6)
@@ -610,6 +664,7 @@ class OnlineStrapSelfID(
 		nextSolveAtS = 1.0
 		histCount = 0
 		histWrite = 0
+		sessionLockedGreen = false
 		persistedAllGreen = false
 		loggedPersistReject = false
 		for (e in 0 until totalEdges) {
@@ -619,13 +674,17 @@ class OnlineStrapSelfID(
 			edgeGreen[e] = false
 			edgeVerifying[e] = false
 			edgeVerifiedLock[e] = false
+			edgeWarmTrusted[e] = false
 			verSumY2[e] = 0.0
 			verSumR2[e] = 0.0
 			verExcS[e] = 0.0
+			verNextEigCheckS[e] = 0.0
 			lastVerifyRelRms[e] = Double.NaN
 			lastVerifyDuM[e] = Double.NaN
+			lastVerifyMinEig[e] = Double.NaN
 			edgeMinEig[e] = 0.0
 			edgeStabCm[e] = 999.0
+			resetSlipStateForEdge(e)
 		}
 		gramCh.fill(0.0)
 		rhsCh.fill(0.0)
@@ -959,8 +1018,8 @@ class OnlineStrapSelfID(
 		}
 		svfValid = true
 
-		// Once disabled OR all 8 edges are GREEN & locked, skip Gram outer-products & 1 Hz Cholesky/Jacobi solves!
-		if (!enabled || isLockedGreen()) return true
+		if (!enabled) return true
+		val allLockedNow = isLockedGreen()
 
 		// Upright + live-HMD guard for Gram accumulation (keeps SVF4 filter above always warm for AutoHeading!)
 		if (enforceLiveGuard) {
@@ -1035,7 +1094,7 @@ class OnlineStrapSelfID(
 		for (ed in ALL_EDGES) {
 			val edgeIdx = ed.index
 			if (!isEdgeActive(edgeIdx)) continue
-			if (edgeGreen[edgeIdx] && edgeVerifiedLock[edgeIdx]) continue
+			val lockedEdge = edgeGreen[edgeIdx] && (edgeVerifiedLock[edgeIdx] || allLockedNow)
 			val kp = kFrob[ed.parent]
 			val kc = kFrob[ed.child]
 			if (max(kp, kc) < MIN_EDGE_K_FROB) continue
@@ -1058,8 +1117,6 @@ class OnlineStrapSelfID(
 				aEdge[aRow + 5] = -kF[cRow + 2]
 				yEdge[row] = aF[acOff + row] - aF[apOff + row]
 			}
-			// Continuous Cauchy-4 physics-residual weight (V1_c4_m30L85_a25):
-			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
 			val uCur = uHat[edgeIdx]
 			var rSq = 0.0
 			var ySq = 0.0
@@ -1082,11 +1139,90 @@ class OnlineStrapSelfID(
 				rSq += dr * dr
 				ySq += yEdge[row] * yEdge[row]
 			}
-			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
-			val ratioSq = rSq / (dScale * dScale)
-			val dtW = dt / (1.0 + ratioSq * ratioSq)
+
+			// Lightweight post-GREEN multi-bout slip monitor (reuses idle gram/rhs during separated 3s bouts; zero per-tick allocs)
+			if (lockedEdge) {
+				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 && (elapsedS - slipLastBoutClockS[edgeIdx]) >= SLIP_BOUT_SEP_S) {
+					val g = gram[edgeIdx]
+					val r = rhs[edgeIdx]
+					// Clear stale cold-solved Gram on first sample of a new bout
+					if (slipExcS[edgeIdx] == 0.0) {
+						g.fill(0.0)
+						r.fill(0.0)
+					}
+					for (i in 0 until 6) {
+						val a0i = aEdge[i]
+						val a1i = aEdge[6 + i]
+						val a2i = aEdge[12 + i]
+						r[i] += dt * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
+						for (j in i until 6) {
+							val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+							g[i * 6 + j] += v
+							if (j != i) g[j * 6 + i] += v
+						}
+					}
+					slipSumY2[edgeIdx] += dt * ySq
+					slipSumR2[edgeIdx] += dt * rSq
+					slipExcS[edgeIdx] += dt
+					if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
+						slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
+						elapsedS >= verNextEigCheckS[edgeIdx]
+					) {
+						verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+						val boutMinEig = max(0.0, symmetricMinEigenvalue6(g))
+						if (boutMinEig >= VERIFY_MIN_EIG) {
+							val boutRelRms = sqrt(slipSumR2[edgeIdx] / slipSumY2[edgeIdx])
+							for (i in 0 until 6) {
+								for (j in 0 until 6) {
+									solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+								}
+							}
+							val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
+							val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
+							val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
+							val boutDuM = max(duP, duC)
+							g.fill(0.0)
+							r.fill(0.0)
+							slipSumY2[edgeIdx] = 0.0
+							slipSumR2[edgeIdx] = 0.0
+							slipExcS[edgeIdx] = 0.0
+							slipLastBoutClockS[edgeIdx] = elapsedS
+							val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
+								(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
+							if (slipBoutBad) {
+								slipBadBouts[edgeIdx]++
+								if (slipBadBouts[edgeIdx] >= SLIP_CONSECUTIVE_BOUTS) {
+									edgeVerifiedLock[edgeIdx] = false
+									edgeGreen[edgeIdx] = false
+									edgeWarmTrusted[edgeIdx] = false
+									edgeSuspectedSlip[edgeIdx] = true
+									sessionLockedGreen = false
+									persistedAllGreen = false
+									edgeMinEig[edgeIdx] = 0.0
+									edgeStabCm[edgeIdx] = 999.0
+									edgeLambda[edgeIdx] = COLD_LAMBDA
+									System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
+									System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
+									slipBadBouts[edgeIdx] = 0
+									nextSolveAtS = elapsedS + 1.0
+									LogManager.warning(
+										"[OnlineStrapSelfID] Strap slip suspected on ${ed.name} " +
+											"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
+									)
+									lastSnapshot = buildSnapshot()
+								}
+							} else {
+								slipBadBouts[edgeIdx] = 0
+							}
+						}
+					}
+				}
+				continue
+			}
 
 			if (edgeVerifying[edgeIdx]) {
+				// Unweighted residual + 6-DOF Gram innovation with min-eigenvalue conditioning gate (>= 12.0)
+				// so real strap slips are never masked by Cauchy-4 down-weighting or 1-axis motion.
 				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2) {
 					val g = gram[edgeIdx]
 					val r = rhs[edgeIdx]
@@ -1094,60 +1230,79 @@ class OnlineStrapSelfID(
 						val a0i = aEdge[i]
 						val a1i = aEdge[6 + i]
 						val a2i = aEdge[12 + i]
-						r[i] += dtW * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
+						r[i] += dt * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
 						for (j in i until 6) {
-							val v = dtW * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+							val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
 							g[i * 6 + j] += v
 							if (j != i) g[j * 6 + i] += v
 						}
 					}
-					verSumY2[edgeIdx] += dtW * ySq
-					verSumR2[edgeIdx] += dtW * rSq
-					verExcS[edgeIdx] += dtW
-					if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S && verSumY2[edgeIdx] >= VERIFY_MIN_Y2) {
-						val relRms = sqrt(verSumR2[edgeIdx] / verSumY2[edgeIdx])
-						for (i in 0 until 6) {
-							for (j in 0 until 6) {
-								solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+					verSumY2[edgeIdx] += dt * ySq
+					verSumR2[edgeIdx] += dt * rSq
+					verExcS[edgeIdx] += dt
+					if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
+						verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
+						elapsedS >= verNextEigCheckS[edgeIdx]
+					) {
+						verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+						val verMinEig = max(0.0, symmetricMinEigenvalue6(g))
+						if (verMinEig >= VERIFY_MIN_EIG) {
+							val relRms = sqrt(verSumR2[edgeIdx] / verSumY2[edgeIdx])
+							for (i in 0 until 6) {
+								for (j in 0 until 6) {
+									solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+								}
 							}
+							val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
+							val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
+							val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
+							val duMaxM = max(duP, duC)
+							lastVerifyRelRms[edgeIdx] = relRms
+							lastVerifyDuM[edgeIdx] = duMaxM
+							lastVerifyMinEig[edgeIdx] = verMinEig
+							g.fill(0.0)
+							r.fill(0.0)
+							val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
+								(relRms <= VERIFY_MAX_REL_RMS) &&
+								!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
+							if (verifyPassed) {
+								edgeVerifying[edgeIdx] = false
+								edgeVerifiedLock[edgeIdx] = true
+								edgeGreen[edgeIdx] = true
+								edgeSuspectedSlip[edgeIdx] = false
+								if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
+								edgeStabCm[edgeIdx] = 0.0
+								LogManager.info(
+									"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
+										"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
+								)
+							} else {
+								edgeVerifying[edgeIdx] = false
+								edgeVerifiedLock[edgeIdx] = false
+								edgeGreen[edgeIdx] = false
+								edgeWarmTrusted[edgeIdx] = false
+								edgeMinEig[edgeIdx] = 0.0
+								edgeStabCm[edgeIdx] = 999.0
+								edgeLambda[edgeIdx] = COLD_LAMBDA
+								System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
+								System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
+								LogManager.info(
+									"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
+										"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
+								)
+							}
+							lastSnapshot = buildSnapshot()
 						}
-						val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
-						val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
-						val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
-						val duMaxM = max(duP, duC)
-						lastVerifyRelRms[edgeIdx] = relRms
-						lastVerifyDuM[edgeIdx] = duMaxM
-						g.fill(0.0)
-						r.fill(0.0)
-						if (relRms <= VERIFY_MAX_REL_RMS && duMaxM <= VERIFY_MAX_DU_M) {
-							edgeVerifying[edgeIdx] = false
-							edgeVerifiedLock[edgeIdx] = true
-							edgeGreen[edgeIdx] = true
-							if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
-							edgeStabCm[edgeIdx] = 0.0
-							LogManager.info(
-								"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
-									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm)",
-							)
-						} else {
-							edgeVerifying[edgeIdx] = false
-							edgeVerifiedLock[edgeIdx] = false
-							edgeGreen[edgeIdx] = false
-							edgeMinEig[edgeIdx] = 0.0
-							edgeStabCm[edgeIdx] = 999.0
-							edgeLambda[edgeIdx] = COLD_LAMBDA
-							System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
-							System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
-							LogManager.info(
-								"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
-									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm); re-learning from nominal",
-							)
-						}
-						lastSnapshot = buildSnapshot()
 					}
 				}
 				continue
 			}
+
+			// Continuous Cauchy-4 physics-residual weight (V1_c4_m30L85_a25):
+			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
+			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
+			val ratioSq = rSq / (dScale * dScale)
+			val dtW = dt / (1.0 + ratioSq * ratioSq)
 
 			val g = gram[edgeIdx]
 			val r = rhs[edgeIdx]
@@ -1163,6 +1318,9 @@ class OnlineStrapSelfID(
 				}
 			}
 		}
+
+		// When all active edges are locked GREEN, skip CHEST->HEAD Gram & 1 Hz Cholesky/Jacobi solves!
+		if (allLockedNow) return true
 
 		// Also accumulate CHEST(2)->HEAD 3x3 Gram
 		val chKOff = 2 * 9
@@ -1276,24 +1434,26 @@ class OnlineStrapSelfID(
 			edgeStabCm[e] = dMaxM * 100.0
 			if (!edgeGreen[e] && minEig >= SIGMA_MIN_THRESH && dMaxM < STAB_THRESH_M) {
 				edgeGreen[e] = true
+				edgeSuspectedSlip[e] = false
 			}
 			if (!edgeGreen[e]) allG = false
 		}
 
-		if (allG && !anyVerifying && !persistedAllGreen && hasWaist && hasLeftArm && hasRightArm) {
-			val exported = exportOffsetsMap()
-			if (IkHeadingConfigManager.isValidSavedStrapOffsets(exported)) {
-				persistedAllGreen = true
-				loggedPersistReject = false
-				onAllGreenPersist?.invoke(exported)
-			} else if (!loggedPersistReject) {
-				loggedPersistReject = true
-				LogManager.warning(
-					"[OnlineStrapSelfID] All edges GREEN, but saved strap offset validation rejected persistence",
-				)
+		if (allG && !anyVerifying) {
+			sessionLockedGreen = true
+			if (!persistedAllGreen) {
+				val exported = exportOffsetsMap()
+				if (IkHeadingConfigManager.isValidSavedStrapOffsets(exported)) {
+					persistedAllGreen = true
+					loggedPersistReject = false
+					onAllGreenPersist?.invoke(exported)
+				} else if (!loggedPersistReject) {
+					loggedPersistReject = true
+					LogManager.warning(
+						"[OnlineStrapSelfID] All edges GREEN, but saved strap offset validation rejected persistence",
+					)
+				}
 			}
-		} else if (allG && !anyVerifying && !persistedAllGreen) {
-			persistedAllGreen = true
 		}
 
 		val snap = buildSnapshot()
@@ -1303,6 +1463,7 @@ class OnlineStrapSelfID(
 
 	private fun buildSnapshot(): StrapSnapshot {
 		val list = ArrayList<EdgeStatusSnapshot>(totalEdges)
+		val slipList = ArrayList<String>(2)
 		var ng = 0
 		var nActive = 0
 		for (ed in ALL_EDGES) {
@@ -1310,6 +1471,7 @@ class OnlineStrapSelfID(
 			if (!isEdgeActive(e)) continue
 			nActive++
 			if (edgeGreen[e]) ng++
+			if (edgeSuspectedSlip[e]) slipList.add(ed.name)
 			list.add(
 				EdgeStatusSnapshot(
 					name = ed.name,
@@ -1330,6 +1492,7 @@ class OnlineStrapSelfID(
 			tAccumS = tAccumS,
 			warmupRemainingS = warmupRemainingS,
 			edges = list,
+			suspectedSlipEdges = slipList,
 		)
 	}
 
