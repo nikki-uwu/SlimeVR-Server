@@ -238,6 +238,7 @@ abstract class SteamVRBridge(
 			userEditable = true,
 			isComputed = true,
 			allowReset = true,
+			allowVelocity = isHmd,
 			isHmd = isHmd,
 		)
 

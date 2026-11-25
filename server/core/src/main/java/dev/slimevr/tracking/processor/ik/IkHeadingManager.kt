@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.BoneType
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
@@ -21,7 +22,8 @@ import kotlin.math.sqrt
  *  - [IkHeadingConfigManager] (atomic sibling `ik_heading_config.yml`)
  *  - [OnlineStrapSelfID] (Track 1 SVF4 + 8-edge Cholesky + GREEN/READY)
  *  - [AutoHeadingRecovery] (Track 2b `FusSafe_Kotlin` on `Thread.MIN_PRIORITY` daemon)
- *  - [RigidPip9ImuV3] (Track 3 50 Hz native + 1000 Hz SLERP)
+ *  - [AnalyticalSmoothSpine] (closed-form zero-weight smooth-spine IK)
+ *  - [HmdRecenterGuard] (playspace recenter auto-yaw-shift & HMD tracking-loss guard)
  *  - [PhysicsProportionsCalibrator] (detector + Better AutoBone Gauss-Newton solver)
  *
  * Publishes an immutable 4 Hz `@Volatile` [IkStatusSnapshot] for [IkSidebandServer]
@@ -122,6 +124,7 @@ class IkHeadingManager(
 	val strapSelfId = OnlineStrapSelfID()
 	val autoHeading = AutoHeadingRecovery(strapSelfId)
 	val analyticalSpine = AnalyticalSmoothSpine(skeleton, autoHeadingProvider = { autoHeading })
+	val hmdRecenterGuard = HmdRecenterGuard()
 	val proportions = PhysicsProportionsCalibrator()
 	val mounting = ContinuousMountingCalibrator()
 
@@ -134,6 +137,7 @@ class IkHeadingManager(
 	private var lastSnapshotNs: Long = 0L
 	private val deltasScratch = FloatArray(IkDefaults.SPINE_OUT_DIM)
 	private val u6Scratch = DoubleArray(6)
+	private val bodyTrackersScratch = ArrayList<Tracker>(16)
 
 	@Volatile
 	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
@@ -188,9 +192,19 @@ class IkHeadingManager(
 	 * and Better AutoBone capture if active.
 	 */
 	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
+		val wasStabilizing = hmdRecenterGuard.isStabilizing
+		val bodyTrackers = skeleton.humanPoseManager.server?.allTrackers ?: fillBodyTrackersScratch()
+		val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
+		if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+			strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+			autoHeading.onPlayspaceYawShift()
+		} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
+			strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+		}
+
 		if (mounting.isActive) {
 			mounting.tickFromSkeleton(skeleton, nowNs)
-		} else {
+		} else if (!hmdRecenterGuard.isStabilizing) {
 			val needSvf = autoHeading.enabled || (strapSelfId.enabled && !strapSelfId.isLockedGreen())
 			if (needSvf) {
 				strapSelfId.updateFromSkeleton(skeleton, nowNs)
@@ -199,9 +213,28 @@ class IkHeadingManager(
 				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
 			}
 		}
-		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING && !hmdRecenterGuard.isStabilizing) {
 			proportions.captureTickFromSkeleton(skeleton, nowNs)
 		}
+	}
+
+	private fun fillBodyTrackersScratch(): List<Tracker> {
+		bodyTrackersScratch.clear()
+		skeleton.hipTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.waistTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.chestTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.upperChestTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.leftUpperLegTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.rightUpperLegTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.leftLowerLegTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.rightLowerLegTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.leftFootTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.rightFootTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.leftUpperArmTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.rightUpperArmTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.leftLowerArmTracker?.let { bodyTrackersScratch.add(it) }
+		skeleton.rightLowerArmTracker?.let { bodyTrackersScratch.add(it) }
+		return bodyTrackersScratch
 	}
 
 	/**

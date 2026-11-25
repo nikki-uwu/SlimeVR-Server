@@ -21,8 +21,7 @@ import kotlin.math.tanh
 /**
  * Pure-Kotlin, zero-weight, closed-form Analytical Smooth-Spine IK (`Analytical_SmoothSpine_Sig28_Damper`).
  *
- * Replaces neural spine inference as the default spine IK solver while preserving `RigidPip9ImuV3`
- * as the `"NEURAL_V3"` backup mode:
+ * Closed-form smooth-spine IK solver:
  *  - Zero neural weights, zero per-tick heap allocations, `< 0.01 ms` per tick at native frame rate.
  *  - Pure `SO(3)` unit-quaternion local pitch rotations ONLY (`Bone.kt` untouched -> `0.000000 mm` bone stretch!).
  *  - Exact `0.000 cm` interference on upright standing, walking, and chair sitting (smooth forward-lean gate).

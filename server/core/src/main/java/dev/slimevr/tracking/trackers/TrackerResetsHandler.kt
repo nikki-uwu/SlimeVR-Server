@@ -209,6 +209,23 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	fun getWorldAdjustedAccel(accel: Vector3): Vector3 = getWorldHeadingFix().sandwich(accel)
 
 	/**
+	 * Applies a pure world-Y playspace recenter yaw shift on the left of [yawFix],
+	 * rotating both adjusted tracker rotation and world-adjusted acceleration by exact
+	 * [deltaYawRad] around +Y while preserving pitch, roll, and mounting calibration.
+	 */
+	fun applyPlayspaceYawShift(deltaYawRad: Float, reference: Quaternion = Quaternion.IDENTITY) {
+		if (!deltaYawRad.isFinite() || abs(deltaYawRad) < 1e-6f) return
+		if (tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE ||
+			tracker.trackerDataType == TrackerDataType.FLEX_ANGLE
+		) {
+			return
+		}
+		val qShift = Quaternion.rotationAroundYAxis(deltaYawRad)
+		yawFix = (qShift * yawFix).unit()
+		tracker.resetFilteringQuats(reference)
+	}
+
+	/**
 	 * Converts raw or filtered rotation into reference- and
 	 * mounting-reset-adjusted by applying quaternions produced after
 	 * full reset, yaw rest and mounting reset

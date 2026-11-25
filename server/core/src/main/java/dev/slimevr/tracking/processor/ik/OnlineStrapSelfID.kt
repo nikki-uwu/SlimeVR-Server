@@ -392,12 +392,12 @@ class OnlineStrapSelfID(
 	fun isLockedGreen(): Boolean = persistedAllGreen && isAllGreen()
 
 	/**
-	 * Called on Yaw reset: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
+	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
 	 */
-	fun onYawReset() {
+	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
 		svfInitialized = false
 		svfValid = false
-		warmupRemainingS = RESET_WARMUP_S
+		warmupRemainingS = warmupS
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0

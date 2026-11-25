@@ -715,6 +715,26 @@ class AutoHeadingRecovery(
 	}
 
 	/**
+	 * Called when [HmdRecenterGuard] applies a playspace world-Y yaw shift to all IMUs:
+	 * flushes the rolling 5 Hz / 25 Hz step discontinuity cleanly so neither SVF4 nor TinyOri
+	 * sees a fake teleport impulse, while preserving live [appliedYawDeg] and [calLocked].
+	 */
+	fun onPlayspaceYawShift() {
+		synchronized(ringLock) {
+			ring5Write = 0
+			ring5Count = 0
+			ring5Gen++
+			ring25Write = 0
+			ring25Count = 0
+			hasPrev5HzMotionSample = false
+			hasHmdStandAnchor = false
+			motionSinceLastInfer = true
+		}
+		last5HzNs = 0L
+		last25HzNs = 0L
+	}
+
+	/**
 	 * Called when user toggles AutoHeading OFF/ON.
 	 * Disabling bumps `ring5Gen` and resets rolling windows, baseline lock, veto memory, and targets
 	 * so any in-flight background inference cannot publish and re-enabling starts 100% fresh.

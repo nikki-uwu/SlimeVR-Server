@@ -9,7 +9,7 @@ import io.eiren.util.logging.LogManager
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Unlocks true high-resolution (<= 1 ms) sleep timing on Windows 10/11 — including when
+ * Unlocks true high-resolution (<= 1 ms) sleep timing on Windows 10/11 - including when
  * `java.exe` runs as a windowless background child of Electron (`slimevr.exe`):
  *   1. Opts out of Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (0x4) and
  *      `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (0x1) via `kernel32.SetProcessInformation`,
