@@ -478,8 +478,7 @@ class IkHeadingManager(
 	 */
 	private fun buildTrackerVisuals(ahSnap: AutoHeadingRecovery.HeadingSnapshot): List<TrackerVisualView> {
 		val hpm = skeleton.humanPoseManager
-		val lCh = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble() +
-			hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
+		val chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
 		val lWa = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()
 		val lHi = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble()
 		val lTh = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
@@ -549,14 +548,14 @@ class IkHeadingManager(
 			)
 		}
 
-		// 2: CHEST (bone head = top of chest, tail = WAIST->CHEST at [0,-lCh,0] -> localOffset = [0,-lCh,0] - u_c(edge 1))
+		// 2: CHEST (chestBone head is chestLen above WAIST->CHEST joint -> localOffset = [0,-chestLen,0] - u_c(edge 1))
 		run {
 			val learned = strapSelfId.isEdgeGreen(1) || warm
 			val rawLoc = if (learned) {
 				strapSelfId.copyEdgeU(1, u6Scratch)
-				doubleArrayOf(-u6Scratch[3], -lCh - u6Scratch[4], -u6Scratch[5])
+				doubleArrayOf(-u6Scratch[3], -chestLen - u6Scratch[4], -u6Scratch[5])
 			} else {
-				doubleArrayOf(0.0, -0.5 * lCh, -0.100)
+				doubleArrayOf(0.0, -0.5 * chestLen, -0.100)
 			}
 			val chTracker = skeleton.chestTracker ?: skeleton.upperChestTracker
 			out.add(

@@ -65,6 +65,8 @@ class OnlineStrapSelfID(
 		const val MAX_DT_S = 0.15
 		const val MAX_ACC_MPS2 = 35.0
 		const val MAX_K_FROB = 250.0
+		const val MIN_EDGE_K_FROB = 4.0
+		const val ANAT_AXIAL_FRAC = 0.15
 		const val MAX_AGE_MS = 50.0
 		const val MAX_LEVER_M = 0.45
 		const val COLD_LAMBDA = 20.0
@@ -210,6 +212,14 @@ class OnlineStrapSelfID(
 	private val solveMat3 = Array(3) { DoubleArray(3) }
 	private val solveRhs3 = DoubleArray(3)
 	private val ageScratch = DoubleArray(NUM_TRACKERS)
+	private val kFrob = DoubleArray(NUM_TRACKERS)
+
+	// Bone lengths for anatomical axial bounds (updated by setNominalPriors)
+	private var boneChestLen: Double = 0.20
+	private var boneWaistLen: Double = 0.18
+	private var boneUpperLegLen: Double = 0.42
+	private var boneLowerLegLen: Double = 0.50
+	private var boneUpperArmLen: Double = 0.30
 
 	@Volatile
 	var lastSnapshot: StrapSnapshot = buildSnapshot()
@@ -259,6 +269,11 @@ class OnlineStrapSelfID(
 		hipsWidth: Double,
 		shouldersWidth: Double,
 	) {
+		boneChestLen = max(0.05, chestLen)
+		boneWaistLen = max(0.05, waistLen)
+		boneUpperLegLen = max(0.10, upperLegLen)
+		boneLowerLegLen = max(0.10, lowerLegLen)
+		boneUpperArmLen = max(0.10, upperArmLen)
 		val lCh = upperChestLen + chestLen
 		val wh = 0.5 * hipsWidth
 		val ws = 0.5 * shouldersWidth
@@ -863,11 +878,18 @@ class OnlineStrapSelfID(
 				kSq += v * v
 			}
 			if (!kSq.isFinite() || kSq > MAX_K_FROB * MAX_K_FROB) return true
+			kFrob[t] = sqrt(kSq)
 		}
 
-		// Rate-invariant dt-weighted Gram updates across active edges
+		// Rate-invariant dt-weighted Gram updates across active edges (with per-edge EIV excitation gate)
 		for (ed in ALL_EDGES) {
 			if (!isEdgeActive(ed.index)) continue
+			val kp = kFrob[ed.parent]
+			val kc = kFrob[ed.child]
+			if (max(kp, kc) < MIN_EDGE_K_FROB) continue
+			// Require child rotational excitation on thigh/shin edges so quiet planted-foot squats
+			// do not EIV-shrink lower-leg lever arms toward the knee/hip joint.
+			if ((ed.index == 2 || ed.index == 3 || ed.index == 4 || ed.index == 5) && kc < MIN_EDGE_K_FROB) continue
 			val pOff = ed.parent * 9
 			val cOff = ed.child * 9
 			val apOff = ed.parent * 3
@@ -946,6 +968,7 @@ class OnlineStrapSelfID(
 			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
 			val dst = uHat[e]
 			System.arraycopy(sol, 0, dst, 0, 6)
+			clampEdgeAnatomical(e, dst)
 			clampVec3(dst, 0, MAX_LEVER_M)
 			clampVec3(dst, 3, MAX_LEVER_M)
 		}
@@ -1055,6 +1078,44 @@ class OnlineStrapSelfID(
 			warmupRemainingS = warmupRemainingS,
 			edges = list,
 		)
+	}
+
+	private fun clampEdgeAnatomical(e: Int, u: DoubleArray) {
+		when (e) {
+			0 -> {
+				// HIP->WAIST: hip sits below/near hip-waist joint, waist sits above/near it
+				u[1] = max(u[1], -0.02)
+				u[4] = min(u[4], 0.02)
+			}
+
+			1 -> {
+				// WAIST->CHEST: waist sits below/near waist-chest joint, chest strap sits above it
+				u[1] = max(u[1], -0.02)
+				u[4] = min(u[4], -ANAT_AXIAL_FRAC * boneChestLen)
+			}
+
+			2, 3 -> {
+				// HIP->L/R_TH: thigh strap sits on limb below hip joint
+				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneUpperLegLen)
+			}
+
+			4, 5 -> {
+				// L/R_TH->L/R_SH: thigh strap sits above knee joint, shin strap sits below knee joint
+				u[1] = min(u[1], -ANAT_AXIAL_FRAC * boneUpperLegLen)
+				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneLowerLegLen)
+			}
+
+			6, 7 -> {
+				// CH->L/R_UA: upper-arm strap sits on limb below shoulder joint
+				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneUpperArmLen)
+			}
+
+			IkDefaults.EDGE_HIP_CHEST_DIRECT -> {
+				// Direct HIP->CHEST shortcut when WAIST absent
+				u[1] = max(u[1], -0.02)
+				u[4] = min(u[4], -ANAT_AXIAL_FRAC * boneChestLen)
+			}
+		}
 	}
 
 	private fun clampVec3(v: DoubleArray, off: Int, maxNorm: Double) {

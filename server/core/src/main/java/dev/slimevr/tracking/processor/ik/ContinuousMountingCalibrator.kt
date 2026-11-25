@@ -261,15 +261,25 @@ class ContinuousMountingCalibrator {
 	// Capture frame buffer (cleared immediately on stop / cancel -> zero leak!)
 	private val frames = ArrayList<CaptureFrame>()
 
-	// Live O(1) incremental squat & walk telemetry during CAPTURING
+	// Live O(1) incremental bout-isolated squat & walk telemetry during CAPTURING
 	private var squatPeakDeg: Double = 0.0
 	private var liveWalkFwdSamples: Int = 0
 	private val livePeakTiltDeg = DoubleArray(NUM_TRACKERS)
-	private val liveSxx = DoubleArray(NUM_TRACKERS)
-	private val liveSxz = DoubleArray(NUM_TRACKERS)
-	private val liveSzz = DoubleArray(NUM_TRACKERS)
 	private val livePlanarity = DoubleArray(NUM_TRACKERS)
 	private val liveConfident = BooleanArray(NUM_TRACKERS)
+	private val latchedConfident = BooleanArray(NUM_TRACKERS)
+	private val latchedPlanarity = DoubleArray(NUM_TRACKERS)
+	private val boutSxx = DoubleArray(NUM_TRACKERS)
+	private val boutSxz = DoubleArray(NUM_TRACKERS)
+	private val boutSzz = DoubleArray(NUM_TRACKERS)
+	private val boutSignX = DoubleArray(NUM_TRACKERS)
+	private val boutSignZ = DoubleArray(NUM_TRACKERS)
+	private val boutPeakDeg = DoubleArray(NUM_TRACKERS)
+	private val boutActCnt = IntArray(NUM_TRACKERS)
+	private val boutSignCnt = IntArray(NUM_TRACKERS)
+	private val liveTiltScratch = DoubleArray(NUM_TRACKERS)
+	private val liveVxScratch = DoubleArray(NUM_TRACKERS)
+	private val liveVzScratch = DoubleArray(NUM_TRACKERS)
 	private val liveMatScratch = DoubleArray(9)
 	private val livePosHist = FloatArray(10 * 3) // 0.2 s rolling HMD pos @ 50 Hz for smooth live speed
 	private val liveTimeHist = DoubleArray(10)
@@ -324,11 +334,18 @@ class ContinuousMountingCalibrator {
 		squatPeakDeg = 0.0
 		liveWalkFwdSamples = 0
 		livePeakTiltDeg.fill(0.0)
-		liveSxx.fill(0.0)
-		liveSxz.fill(0.0)
-		liveSzz.fill(0.0)
 		livePlanarity.fill(0.0)
 		liveConfident.fill(false)
+		latchedConfident.fill(false)
+		latchedPlanarity.fill(0.0)
+		boutSxx.fill(0.0)
+		boutSxz.fill(0.0)
+		boutSzz.fill(0.0)
+		boutSignX.fill(0.0)
+		boutSignZ.fill(0.0)
+		boutPeakDeg.fill(0.0)
+		boutActCnt.fill(0)
+		boutSignCnt.fill(0)
 		liveHistCount = 0
 		liveHistWrite = 0
 	}
@@ -623,12 +640,40 @@ class ContinuousMountingCalibrator {
 		val c = cos(-dhy)
 		val s = sin(-dhy)
 
+		// Live HMD XZ speed (0.2 s finite difference) for walk-vs-squat separation & forward walk count
+		val slot = liveHistWrite % 10
+		livePosHist[slot * 3 + 0] = frame.hmdPos[0]
+		livePosHist[slot * 3 + 1] = frame.hmdPos[1]
+		livePosHist[slot * 3 + 2] = frame.hmdPos[2]
+		liveTimeHist[slot] = frame.tSec
+		liveHistWrite++
+		if (liveHistCount < 10) liveHistCount++
+		var liveHmdSpd = 0.0
+		if (liveHistCount >= 6) {
+			val prevIdx = (liveHistWrite - 6 + 100) % 10
+			val dt = frame.tSec - liveTimeHist[prevIdx]
+			if (dt > 0.04) {
+				val vx = (frame.hmdPos[0] - livePosHist[prevIdx * 3 + 0]) / dt
+				val vz = (frame.hmdPos[2] - livePosHist[prevIdx * 3 + 2]) / dt
+				liveHmdSpd = hypot(vx, vz)
+				if (liveHmdSpd > 0.25 && frame.hmdPos[1].toDouble() >= 0.78 * yStandM) {
+					val psiVel = atan2(-vx, -vz)
+					if (cos(psiVel - hy) > 0.5) {
+						liveWalkFwdSamples++
+					}
+				}
+			}
+		}
+
 		var lThTilt = -1.0
 		var rThTilt = -1.0
 		var maxAnyTilt = 0.0
 
 		for (k in 0 until NUM_TRACKERS) {
-			if ((frame.connectedMask and (1 shl k)) == 0) continue
+			if ((frame.connectedMask and (1 shl k)) == 0) {
+				liveTiltScratch[k] = -1.0
+				continue
+			}
 			val o = k * 4
 			quatToMat3(
 				frame.qRaw[o].toDouble(),
@@ -637,7 +682,7 @@ class ContinuousMountingCalibrator {
 				frame.qRaw[o + 3].toDouble(),
 				liveMatScratch,
 			)
-			// col1(dR_W) = R_raw * row1(R_stand)^T  (since dR_W = R_raw * R_stand^T, col 1 is R_raw * col1(R_stand^T) = R_raw * row1(R_stand))
+			// col1(dR_W) = R_raw * row1(R_stand)^T
 			val rs = rStandMats[k]
 			val s10 = rs[3]
 			val s11 = rs[4]
@@ -647,21 +692,13 @@ class ContinuousMountingCalibrator {
 			val vyz = liveMatScratch[6] * s10 + liveMatScratch[7] * s11 + liveMatScratch[8] * s12
 
 			val tiltDeg = acos(vyy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+			liveTiltScratch[k] = tiltDeg
+			liveVxScratch[k] = c * vyx + s * vyz
+			liveVzScratch[k] = -s * vyx + c * vyz
 			if (tiltDeg > livePeakTiltDeg[k]) livePeakTiltDeg[k] = tiltDeg
 			if (tiltDeg > maxAnyTilt) maxAnyTilt = tiltDeg
 			if (k == 3) lThTilt = tiltDeg
 			if (k == 4) rThTilt = tiltDeg
-
-			if (tiltDeg >= ACTIVE_TILT_DEG) {
-				val vx = c * vyx + s * vyz
-				val vz = -s * vyx + c * vyz
-				liveSxx[k] += vx * vx
-				liveSxz[k] += vx * vz
-				liveSzz[k] += vz * vz
-				val svd = svd2x2Scatter(liveSxx[k], liveSxz[k], liveSzz[k])
-				livePlanarity[k] = svd[2]
-				liveConfident[k] = (livePeakTiltDeg[k] >= MIN_PEAK_TILT_DEG) && (livePlanarity[k] >= MIN_PLANARITY)
-			}
 		}
 
 		val thTilt = when {
@@ -672,27 +709,62 @@ class ContinuousMountingCalibrator {
 		}
 		if (thTilt > squatPeakDeg) squatPeakDeg = thTilt
 
-		// Live forward walking sample counter (0.2 s finite difference on HMD XZ)
-		val slot = liveHistWrite % 10
-		livePosHist[slot * 3 + 0] = frame.hmdPos[0]
-		livePosHist[slot * 3 + 1] = frame.hmdPos[1]
-		livePosHist[slot * 3 + 2] = frame.hmdPos[2]
-		liveTimeHist[slot] = frame.tSec
-		liveHistWrite++
-		if (liveHistCount < 10) liveHistCount++
-		if (liveHistCount >= 6) {
-			val prevIdx = (liveHistWrite - 6 + 100) % 10
-			val dt = frame.tSec - liveTimeHist[prevIdx]
-			if (dt > 0.04 && frame.hmdPos[1].toDouble() >= 0.78 * yStandM) {
-				val vx = (frame.hmdPos[0] - livePosHist[prevIdx * 3 + 0]) / dt
-				val vz = (frame.hmdPos[2] - livePosHist[prevIdx * 3 + 2]) / dt
-				val spd = hypot(vx, vz)
-				if (spd > 0.25) {
-					val psiVel = atan2(-vx, -vz)
-					if (cos(psiVel - hy) > 0.5) {
-						liveWalkFwdSamples++
+		val isUprightWalk = (liveHmdSpd > 0.35 && frame.hmdPos[1].toDouble() >= 0.85 * yStandM && thTilt < 25.0)
+		for (k in 0 until NUM_TRACKERS) {
+			val tiltDeg = liveTiltScratch[k]
+			if (tiltDeg < 0.0) continue
+			if (!isUprightWalk && tiltDeg >= 5.0) {
+				if (tiltDeg > boutPeakDeg[k]) boutPeakDeg[k] = tiltDeg
+				if (tiltDeg >= ACTIVE_TILT_DEG) {
+					val vx = liveVxScratch[k]
+					val vz = liveVzScratch[k]
+					boutSxx[k] += vx * vx
+					boutSxz[k] += vx * vz
+					boutSzz[k] += vz * vz
+					boutActCnt[k]++
+					if (tiltDeg >= 0.70 * max(boutPeakDeg[k], ACTIVE_TILT_DEG)) {
+						boutSignX[k] += vx
+						boutSignZ[k] += vz
+						boutSignCnt[k]++
 					}
 				}
+				var activeBoutOk = false
+				var activePlan = 0.0
+				if (boutPeakDeg[k] >= MIN_PEAK_TILT_DEG && boutActCnt[k] >= 5) {
+					val svd = svd2x2Scatter(boutSxx[k], boutSxz[k], boutSzz[k])
+					activePlan = svd[2]
+					val sCnt = boutSignCnt[k]
+					val signNorm = if (sCnt > 0) hypot(boutSignX[k] / sCnt, boutSignZ[k] / sCnt) else 0.0
+					val rmsTilt = sqrt(max(0.0, (boutSxx[k] + boutSzz[k]) / boutActCnt[k]))
+					val signClear = sCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
+					activeBoutOk = (activePlan >= MIN_PLANARITY) && signClear
+				}
+				livePlanarity[k] = max(latchedPlanarity[k], activePlan)
+				liveConfident[k] = latchedConfident[k] || activeBoutOk
+			} else {
+				// Bout ended (returned upright or started walking): latch clean planar bout so later
+				// 3D arm circles or walking cannot overwrite already-achieved planar readiness.
+				if (boutPeakDeg[k] >= MIN_PEAK_TILT_DEG && boutActCnt[k] >= 5) {
+					val svd = svd2x2Scatter(boutSxx[k], boutSxz[k], boutSzz[k])
+					val sCnt = boutSignCnt[k]
+					val signNorm = if (sCnt > 0) hypot(boutSignX[k] / sCnt, boutSignZ[k] / sCnt) else 0.0
+					val rmsTilt = sqrt(max(0.0, (boutSxx[k] + boutSzz[k]) / boutActCnt[k]))
+					val signClear = sCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
+					if (svd[2] >= MIN_PLANARITY && signClear) {
+						latchedConfident[k] = true
+						if (svd[2] > latchedPlanarity[k]) latchedPlanarity[k] = svd[2]
+					}
+				}
+				boutSxx[k] = 0.0
+				boutSxz[k] = 0.0
+				boutSzz[k] = 0.0
+				boutSignX[k] = 0.0
+				boutSignZ[k] = 0.0
+				boutPeakDeg[k] = 0.0
+				boutActCnt[k] = 0
+				boutSignCnt[k] = 0
+				livePlanarity[k] = latchedPlanarity[k]
+				liveConfident[k] = latchedConfident[k]
 			}
 		}
 	}
@@ -878,9 +950,12 @@ class ContinuousMountingCalibrator {
 		val actVz = DoubleArray(n)
 		val perpScratch = DoubleArray(n)
 
-		for (k in 0 until NUM_TRACKERS) {
-			if (!connCopy[k]) continue
-
+		fun solveTrackerOnMask(
+			k: Int,
+			mask: BooleanArray,
+			refDeepMask: BooleanArray,
+			out: DoubleArray,
+		): Boolean {
 			var pk = 0.0
 			var signRx = 0.0
 			var signRz = 0.0
@@ -888,10 +963,10 @@ class ContinuousMountingCalibrator {
 			var nAct = 0
 
 			for (i in 0 until n) {
-				if (!squatMask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
+				if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
 				val tk = tiltAll[k][i]
 				if (tk > pk) pk = tk
-				if (deepMask[i]) {
+				if (refDeepMask[i]) {
 					signRx += vxAll[k][i]
 					signRz += vzAll[k][i]
 					signCnt++
@@ -902,17 +977,21 @@ class ContinuousMountingCalibrator {
 					nAct++
 				}
 			}
-			peakTilt[k] = pk
 			if (nAct < 3) {
 				nAct = 0
 				for (i in 0 until n) {
-					if (!squatMask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
+					if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
 					actVx[nAct] = vxAll[k][i]
 					actVz[nAct] = vzAll[k][i]
 					nAct++
 				}
 			}
-			if (nAct < 2) continue
+			if (nAct < 2) {
+				out[0] = 0.0
+				out[1] = pk
+				out[2] = 0.0
+				return false
+			}
 			if (signCnt > 0) {
 				signRx /= signCnt
 				signRz /= signCnt
@@ -932,7 +1011,7 @@ class ContinuousMountingCalibrator {
 			val svd0 = svd2x2Scatter(sxx, sxz, szz)
 			var ux = svd0[0]
 			var uz = svd0[1]
-			planarity[k] = svd0[2]
+			val plan = svd0[2]
 			if (signRx * ux + signRz * uz < 0.0) {
 				ux = -ux
 				uz = -uz
@@ -965,11 +1044,77 @@ class ContinuousMountingCalibrator {
 				}
 			}
 
-			phi[k] = phiFromTiltVec(ux, uz, k, armsCopy[k])
+			val phiK = phiFromTiltVec(ux, uz, k, armsCopy[k])
 			val signNorm = hypot(signRx, signRz)
 			val rmsTilt = sqrt(max(0.0, (sxx + szz) / nAct))
 			val signClear = signCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
-			confident[k] = (peakTilt[k] >= MIN_PEAK_TILT_DEG) && (planarity[k] >= MIN_PLANARITY) && signClear
+			val ok = (pk >= MIN_PEAK_TILT_DEG) && (plan >= MIN_PLANARITY) && signClear
+			out[0] = phiK
+			out[1] = pk
+			out[2] = plan
+			return ok
+		}
+
+		val solveOut = DoubleArray(3)
+		for (k in 0 until NUM_TRACKERS) {
+			if (!connCopy[k]) continue
+			val ok = solveTrackerOnMask(k, squatMask, deepMask, solveOut)
+			phi[k] = solveOut[0]
+			peakTilt[k] = solveOut[1]
+			planarity[k] = solveOut[2]
+			confident[k] = ok
+
+			// Standing planar arm-raise fallback for L/R_UPPER_ARM (7, 8): if arms did not achieve
+			// clean planar excitation inside squatMask, search independent non-walk arm tilt bouts
+			// (still rejecting 3D circles with planarity < 3.0 and P5 opposing-tilt cancellation).
+			if (!ok && (k == 7 || k == 8)) {
+				val armEpMask = BooleanArray(n)
+				val armDeepMask = BooleanArray(n)
+				var bestScore = -1.0
+				var bestPhi = phi[k]
+				var bestPk = peakTilt[k]
+				var bestPlan = planarity[k]
+				var idxA = 0
+				while (idxA < n) {
+					if (nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
+						val sIdx = idxA
+						var epPk = 0.0
+						while (idxA < n && nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
+							if (tiltAll[k][idxA] > epPk) epPk = tiltAll[k][idxA]
+							idxA++
+						}
+						val eIdx = idxA
+						if (epPk >= MIN_PEAK_TILT_DEG && (eIdx - sIdx) >= 5) {
+							armEpMask.fill(false)
+							armDeepMask.fill(false)
+							val padL = max(0, sIdx - 10)
+							val padR = min(n, eIdx + 10)
+							val deepA = 0.70 * epPk
+							for (j in padL until padR) {
+								armEpMask[j] = true
+								if (tiltAll[k][j] >= deepA) armDeepMask[j] = true
+							}
+							if (solveTrackerOnMask(k, armEpMask, armDeepMask, solveOut)) {
+								val score = solveOut[2] * solveOut[1]
+								if (score > bestScore) {
+									bestScore = score
+									bestPhi = solveOut[0]
+									bestPk = solveOut[1]
+									bestPlan = solveOut[2]
+								}
+							}
+						}
+					} else {
+						idxA++
+					}
+				}
+				if (bestScore > 0.0) {
+					phi[k] = bestPhi
+					peakTilt[k] = bestPk
+					planarity[k] = bestPlan
+					confident[k] = true
+				}
+			}
 		}
 
 		// Step 2: Optional Mermaid-Legs Walk Polish (`Fused_SVF4_WalkSwing`) on legs ONLY

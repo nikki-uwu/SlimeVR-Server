@@ -93,6 +93,19 @@ class IkHeadingConfigManager(private val configFile: Path) {
 				val radC = hypot(vals[3], vals[5])
 				if (normP > MAX_SAVED_LEVER_NORM_M || normC > MAX_SAVED_LEVER_NORM_M) return false
 				if (radP > MAX_SAVED_RADIAL_M || radC > MAX_SAVED_RADIAL_M) return false
+				// Enforce anatomical axial sign invariants (sensor never inverted inside parent joint)
+				when (ed.index) {
+					1 -> if (vals[4] >= 0.0) return false
+
+					// WAIST->CHEST: chest sits above waist-chest joint
+					2, 3 -> if (vals[4] <= 0.0) return false
+
+					// HIP->L/R_TH: thigh sits below hip joint
+					4, 5 -> if (vals[1] >= 0.0 || vals[4] <= 0.0) return false
+
+					// L/R_TH->L/R_SH: thigh above knee, shin below knee
+					6, 7 -> if (vals[4] <= 0.0) return false // CH->L/R_UA: upper arm sits below shoulder joint
+				}
 			}
 			return true
 		}
