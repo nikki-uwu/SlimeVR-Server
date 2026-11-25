@@ -285,7 +285,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		}
 
 		fun loadFromStream(input: InputStream): AutoHeadingOriKotlinNet {
-			val bytes = input.readAllBytes()
+			val bytes = input.readBytes()
 			require(bytes.size == EXPECTED_FLOATS * 4) {
 				"Invalid AutoHeadingOriKotlinNet weights size: ${bytes.size} bytes (expected ${EXPECTED_FLOATS * 4})"
 			}

@@ -20,15 +20,15 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Pure-Kotlin, zero-DLL, strictly non-feedback Fused Auto-Heading Recovery (`FusSafe_Kotlin`).
+ * Pure-Kotlin, zero-DLL, strictly non-feedback Fused Auto-Heading Recovery.
  *
  * Combines:
- *  - Track 1's causal SVF4 (`OnlineStrapSelfID`: `a_f`, `K_f`, `ah_f`, `u_hat`)
- *  - Track 2b's stateless 5 Hz `AutoHeadingOriKotlinNet` on a single `Thread.MIN_PRIORITY`
+ *  - Kinematic causal SVF4 (`OnlineStrapSelfID`: filtered bone accelerations, strap moments, and head-relative closure)
+ *  - Stateless 5 Hz orientation-only neural estimator (`AutoHeadingOriKotlinNet`) on a single `Thread.MIN_PRIORITY`
  *    background daemon worker (`AutoHeading-Worker`) at 0.5 Hz (every 2 seconds)
- *  - Pure physical Upright + Non-Impact Gate (`0.00 deg` on kneeling, sitting, bends, cat-cow, crouch!)
+ *  - Pure physical Upright + Non-Impact Gate (`0.00 deg` on kneeling, sitting, bends, cat-cow, crouch)
  *  - Walking-band + yaw-invariant closure `r >= 0.85` + excitation-gated baseline debiasing
- *  - Rate-limited `<= 0.5 deg/s` non-feedback MHE yaw state applied ONLY downstream of raw/adjusted inputs!
+ *  - Rate-limited `<= 0.5 deg/s` non-feedback yaw state applied only downstream of raw/adjusted inputs
  */
 class AutoHeadingRecovery(
 	private val strapId: OnlineStrapSelfID,
@@ -110,8 +110,6 @@ class AutoHeadingRecovery(
 
 		fun wrapDeg(deg: Double): Double = IkMath.wrapDeg(deg)
 
-		private fun medianSmall(vals: DoubleArray, count: Int): Double = IkMath.medianSmall(vals, count)
-
 		fun huber2dYawAlign(
 			tx: DoubleArray,
 			tz: DoubleArray,
@@ -186,7 +184,7 @@ class AutoHeadingRecovery(
 		}
 
 		/**
-		 * Exact `FusSafe_v4` (`PathProp`) tree propagation rooted strictly at `HMD -> CHEST(2)`.
+		 * Kinematic tree-path yaw propagation rooted strictly at `HMD -> CHEST(2)`.
 		 * Supports 9-tracker, 7-tracker (no arms), and 6-tracker (direct `HIP->CHEST` edge 8, no arms).
 		 */
 		internal fun buildPathPropSvf4Result(
@@ -346,9 +344,9 @@ class AutoHeadingRecovery(
 		}
 
 		/**
-		 * Exact `FusSafe_v4` fusion rule matching `verify_audit_heading_alts.py`
-		 * (PathProp + Sideways-Head Guard + strict `|ka[k]| >= 3.2 deg` SVF4 confirmation +
-		 * BUG-A2b duck-foot SVF4 veto + EdgeLocalVeto + BUG-A6 post-sit high-info SVF4 rescue).
+		 * Fuses physical SVF4 yaw estimates with the 5 Hz orientation model (`AutoHeadingOriKotlinNet`).
+		 * Enforces sideways-head protection, SVF4 disagreement vetoes during quiet standing or duck-foot stance,
+		 * local edge-relative vetoes behind broken ancestor edges, and high-confidence post-sit SVF4 rescue.
 		 */
 		fun fuseSvf4AndTinyOri(
 			svf: Svf4HeadingResult,
@@ -372,18 +370,18 @@ class AutoHeadingRecovery(
 					svfBandOk = false,
 				)
 			}
-			val ka = svf.corObsDeg
-			val kOk = svf.maskObs
-			val kInf = svf.nodeInfo
-			val kTstInf = svf.testNodeInfo
-			val oriObs = ori.corObsDeg
-			val oriZf = ori.corZfirmDeg
-			val oriMzf = ori.maskZfirm
+			val svfYawDeg = svf.corObsDeg
+			val svfValid = svf.maskObs
+			val svfNodeInfo = svf.nodeInfo
+			val svfTestNodeInfo = svf.testNodeInfo
+			val oriYawDeg = ori.corObsDeg
+			val oriZeroFirmDeg = ori.corZfirmDeg
+			val oriZeroFirmMask = ori.maskZfirm
 			val oriActive = ori.activeMask
-			val oriSig = DoubleArray(NUM_IMUS) { idx -> if (idx == 0) ori.roomSigDeg else ori.relSigDeg[idx - 1] }
+			val oriSigmaDeg = DoubleArray(NUM_IMUS) { idx -> if (idx == 0) ori.roomSigDeg else ori.relSigDeg[idx - 1] }
 
 			val svfBandOk = (calAcRms in 0.20..1.25) && (tstAcRms in 0.20..1.25) && (svf.meanEdgeR >= 0.85)
-			val oriRoomZf = oriZf[0]
+			val oriRoomZeroFirmDeg = oriZeroFirmDeg[0]
 
 			fun isSlotActive(j: Int): Boolean {
 				if (j == IkDefaults.IMU_WAIST && dropWaist) return false
@@ -392,95 +390,90 @@ class AutoHeadingRecovery(
 				return j >= oriActive.size || oriActive[j]
 			}
 
-			// Identify active physical SVF4 nodes & room consensus (never double-count mirrored HIP or dropped arms!)
+			// Compute room-yaw consensus strictly across active physical trackers (skipping mirrored hip and dropped arms).
 			val activeSvfVals = DoubleArray(NUM_IMUS)
 			var activeCount = 0
-			val activeOriZfVals = DoubleArray(NUM_IMUS)
+			val activeOriZeroFirmVals = DoubleArray(NUM_IMUS)
 			var activeOriCount = 0
 			for (j in 0 until NUM_IMUS) {
 				if (!isSlotActive(j)) continue
-				activeOriZfVals[activeOriCount++] = oriZf[j]
-				val infJ = if (j == 0) svf.chInfo else kInf[j]
-				val wJ = if (kOk[j] && svfBandOk && infJ >= MIN_EDGE_INFO) {
-					0.50 * min(1.0, max(0.0, (infJ - MIN_EDGE_INFO) / 500.0))
+				activeOriZeroFirmVals[activeOriCount++] = oriZeroFirmDeg[j]
+				val nodeInfo = if (j == 0) svf.chInfo else svfNodeInfo[j]
+				val nodeWeight = if (svfValid[j] && svfBandOk && nodeInfo >= MIN_EDGE_INFO) {
+					0.50 * min(1.0, max(0.0, (nodeInfo - MIN_EDGE_INFO) / 500.0))
 				} else {
 					0.0
 				}
-				if (wJ >= 0.18) {
-					activeSvfVals[activeCount++] = ka[j]
+				if (nodeWeight >= 0.18) {
+					activeSvfVals[activeCount++] = svfYawDeg[j]
 				}
 			}
-			val hasSvfRoom = (activeCount >= 2) || (kOk[0] && svfBandOk && svf.chInfo >= 90.0)
-			val svfRoomMed = if (activeCount > 0) medianSmall(activeSvfVals, activeCount) else ka[0]
-			val oriMedZf = if (activeOriCount > 0) medianSmall(activeOriZfVals, activeOriCount) else 0.0
+			val hasSvfRoom = (activeCount >= 2) || (svfValid[0] && svfBandOk && svf.chInfo >= 90.0)
+			val svfRoomMed = if (activeCount > 0) IkMath.medianInPlace(activeSvfVals, activeCount) else svfYawDeg[0]
+			val oriMedianZeroFirmDeg = if (activeOriCount > 0) IkMath.medianInPlace(activeOriZeroFirmVals, activeOriCount) else 0.0
 
 			val fusObs = DoubleArray(NUM_IMUS)
 			val fusSafe = DoubleArray(NUM_IMUS)
 			val maskSafe = BooleanArray(NUM_IMUS)
 
 			for (k in 0 until NUM_IMUS) {
-				val infK = if (k == 0) svf.chInfo else kInf[k]
-				val tstInfK = if (k == 0) svf.chInfo else kTstInf[k]
-				val accValidK = kOk[k] && svfBandOk && (infK >= MIN_EDGE_INFO)
-				val effInfK = if (k == 0 || k == 2) infK * 1.45 else infK
-				val wAcc = if (accValidK) 0.80 * min(1.0, max(0.0, (effInfK - MIN_EDGE_INFO) / 450.0)) else 0.0
+				val edgeInfo = if (k == 0) svf.chInfo else svfNodeInfo[k]
+				val testEdgeInfo = if (k == 0) svf.chInfo else svfTestNodeInfo[k]
+				val svfEdgeValid = svfValid[k] && svfBandOk && (edgeInfo >= MIN_EDGE_INFO)
+				val effectiveEdgeInfo = if (k == 0 || k == 2) edgeInfo * 1.45 else edgeInfo
+				val svfWeight = if (svfEdgeValid) 0.80 * min(1.0, max(0.0, (effectiveEdgeInfo - MIN_EDGE_INFO) / 450.0)) else 0.0
 
-				val agree = abs(wrapDeg(ka[k] - oriObs[k]))
-				val sameSign = (ka[k] * oriObs[k]) > 0.0
-				val vBlend = if (accValidK && abs(ka[k]) >= 18.0 && oriSig[k] > 14.0) {
-					ka[k]
+				val agreeDeg = abs(wrapDeg(svfYawDeg[k] - oriYawDeg[k]))
+				val sameSign = (svfYawDeg[k] * oriYawDeg[k]) > 0.0
+				val blendedYawDeg = if (svfEdgeValid && abs(svfYawDeg[k]) >= 18.0 && oriSigmaDeg[k] > 14.0) {
+					svfYawDeg[k]
 				} else {
-					wrapDeg(oriObs[k] + wAcc * wrapDeg(ka[k] - oriObs[k]))
+					wrapDeg(oriYawDeg[k] + svfWeight * wrapDeg(svfYawDeg[k] - oriYawDeg[k]))
 				}
-				// Never let an uncorroborated sideways-look TinyOri overshoot pull past SVF4's physical heading!
-				val v = if (accValidK && wAcc >= 0.18 && agree > 8.0 && sameSign && abs(oriObs[k]) > abs(ka[k])) {
-					ka[k]
+				// Prevent uncorroborated orientation-model overshoots from pulling past physical SVF4 heading.
+				val fusedYawDeg = if (svfEdgeValid && svfWeight >= 0.18 && agreeDeg > 8.0 && sameSign && abs(oriYawDeg[k]) > abs(svfYawDeg[k])) {
+					svfYawDeg[k]
 				} else {
-					vBlend
+					blendedYawDeg
 				}
-				fusObs[k] = v
+				fusObs[k] = fusedYawDeg
 
-				if (accValidK && wAcc >= 0.18) {
-					// Require either zfirm confirmation or |ka| >= 3.2 deg so unshrunk oriObs noise cannot pull sideways-look!
-					if ((agree <= 8.0 && (oriMzf[k] || abs(ka[k]) >= 3.2)) || (sameSign && min(abs(ka[k]), abs(oriObs[k])) >= 4.0)) {
-						val mag = abs(v)
+				if (svfEdgeValid && svfWeight >= 0.18) {
+					// Require either shrunk-model confirmation or >= 3.2 deg physical SVF4 drift before pulling.
+					if ((agreeDeg <= 8.0 && (oriZeroFirmMask[k] || abs(svfYawDeg[k]) >= 3.2)) || (sameSign && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 4.0)) {
+						val mag = abs(fusedYawDeg)
 						if (mag > 3.2) {
-							val s = min(1.0, (mag - 3.2) / 4.5)
-							fusSafe[k] = sign(v) * (mag - 2.4 * (1.0 - 0.5 * s)) * s
+							val ramp = min(1.0, (mag - 3.2) / 4.5)
+							fusSafe[k] = sign(fusedYawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
 						}
-					} else if (abs(ka[k]) >= 18.0 && (oriSig[k] > 12.0 || abs(oriObs[k]) > 12.0)) {
-						fusSafe[k] = ka[k]
+					} else if (abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
+						fusSafe[k] = svfYawDeg[k]
 					} else if (calLocked &&
 						timeSinceUprightS <= POST_SIT_RESCUE_WINDOW_S &&
-						tstInfK >= POST_SIT_MIN_INFO &&
-						abs(ka[k]) >= POST_SIT_MIN_DRIFT_DEG
+						testEdgeInfo >= POST_SIT_MIN_INFO &&
+						abs(svfYawDeg[k]) >= POST_SIT_MIN_DRIFT_DEG
 					) {
-						// BUG-A6 post-sit fast rescue: high-info test SVF4 (>= 450, with baseline wAcc >= 0.18 -> calInf >= 360)
-						// proving >= 15 deg drift right after standing up bypasses TinyOri's stale sitting ring buffer!
-						fusSafe[k] = ka[k]
-					} else if (oriMzf[k] && (ka[k] * oriZf[k] > 0.0) && abs(ka[k]) >= 3.2) {
-						fusSafe[k] = oriZf[k]
+						// Right after standing up, trust high-information physical SVF4 (>= 15 deg) over stale seated orientation history.
+						fusSafe[k] = svfYawDeg[k]
+					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
+						fusSafe[k] = oriZeroFirmDeg[k]
 					}
 				} else {
-					// Sideways-Head Guard & BUG-A2b Duck-Foot Guard:
-					// Block uncorroborated TinyOri room_zf if SVF4 is quiet or disagrees by > 8 deg,
-					// NEVER leak raw uncorroborated svfRoomMed onto weak-SVF4 trackers when TinyOri sees ~0 room drift,
-					// and block uncorroborated relative pulls during quiet standing once calLocked OR whenever SVF4
-					// recently/directly contradicts TinyOri by > 8 deg (even while svfBandOk is true!).
+					// Block uncorroborated room/relative yaw pulls during sideways looks, quiet standing, or SVF4 disagreement.
 					val quietStanding = !svfBandOk && tstAcRms < 0.20
 					val vetoedK = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
 					val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
-					val directSvfOppose = (accValidK && abs(wrapDeg(oriObs[k] - ka[k])) > 8.0) || edgeOppK
-					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZf - svfRoomMed)) > 8.0) {
+					val directSvfOppose = (svfEdgeValid && abs(wrapDeg(oriYawDeg[k] - svfYawDeg[k])) > 8.0) || edgeOppK
+					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0) {
 						if ((quietStanding && calLocked) || vetoedK || directSvfOppose) {
 							fusSafe[k] = 0.0
 						} else {
 							val svfStrongCorroborated = svfBandOk &&
 								activeCount >= 2 &&
 								abs(svfRoomMed) >= 12.0 &&
-								(svfRoomMed * oriRoomZf > 0.0)
+								(svfRoomMed * oriRoomZeroFirmDeg > 0.0)
 							val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
-							val relOnly = wrapDeg(oriZf[k] - oriMedZf)
+							val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
 							var cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
 							if (abs(cand) > 0.25 && (abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2)) {
 								if (baseRoom == 0.0 && abs(relOnly) <= 2.5) {
@@ -489,8 +482,8 @@ class AutoHeadingRecovery(
 								fusSafe[k] = cand
 							}
 						}
-					} else if (oriMzf[k] && !vetoedK && !directSvfOppose) {
-						fusSafe[k] = oriZf[k]
+					} else if (oriZeroFirmMask[k] && !vetoedK && !directSvfOppose) {
+						fusSafe[k] = oriZeroFirmDeg[k]
 					}
 				}
 				maskSafe[k] = abs(fusSafe[k]) > 0.25
@@ -528,7 +521,7 @@ class AutoHeadingRecovery(
 	private val recentSvfVetoBuf = BooleanArray(NUM_IMUS)
 	private val edgeLocalOpposeBuf = BooleanArray(NUM_IMUS)
 
-	// Post-sit stand-up transition state for BUG-A6 fast rescue & bounded 1.5 deg/s per-tracker burst slew
+	// Post-sit stand-up transition state for fast upright recovery and bounded 1.5 deg/s per-tracker burst slew
 	private var nonUprightAccumS: Double = 0.0
 	private var lastNonUpDurS: Double = 0.0
 	private var hadNonUprightStretch: Boolean = false
@@ -952,7 +945,7 @@ class AutoHeadingRecovery(
 			)
 		}
 
-		// 25 Hz SVF4 buffer capture (reusing Track 1's already-filtered a_f, K_f, ah_f!)
+		// 25 Hz SVF4 buffer capture (reusing OnlineStrapSelfID's filtered a_f, K_f, ah_f)
 		if (strapId.svfValid && (last25HzNs == 0L || (nowNs - last25HzNs) >= 39_000_000L)) {
 			last25HzNs = nowNs
 			val acx = strapId.aF[2 * 3 + 0]
@@ -1389,7 +1382,7 @@ class AutoHeadingRecovery(
 		if (allowStationarySkip && hasEvaluatedSinceReset && !hadMotion) {
 			synchronized(ringLock) {
 				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
-				// CleanTarget_V4: freeze target at current applied yaw so motionless MHE has 0.00 deg creep!
+				// Freeze target at current applied yaw when stationary so motionless periods have zero drift creep.
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 				publishControlLocked()
 				lastUprightFrac = upFrac
@@ -1562,7 +1555,7 @@ class AutoHeadingRecovery(
 						}
 					}
 				}
-				// EdgeLocalVeto (`FusSafe_v4`): preserve local relative SVF4 veto behind broken ancestor edges
+				// Preserve local edge-relative SVF4 veto even behind a weakly-excited ancestor edge.
 				for (ed in OnlineStrapSelfID.ALL_EDGES) {
 					if (!isEdgeActiveForTopology(ed.index, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap)) continue
 					if (ed.index < svf.edgeOk.size && svf.edgeOk[ed.index]) {

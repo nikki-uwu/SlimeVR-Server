@@ -12,6 +12,9 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import java.nio.ByteBuffer
 import java.nio.file.Path
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
@@ -138,6 +141,12 @@ class IkHeadingManager(
 	private val deltasScratch = FloatArray(IkDefaults.SPINE_OUT_DIM)
 	private val u6Scratch = DoubleArray(6)
 	private val bodyTrackersScratch = ArrayList<Tracker>(16)
+	private val persistExecutor = Executors.newSingleThreadExecutor { r ->
+		Thread(r, "IkConfigPersist").apply {
+			isDaemon = true
+			priority = Thread.MIN_PRIORITY
+		}
+	}
 
 	@Volatile
 	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
@@ -147,11 +156,22 @@ class IkHeadingManager(
 		val cfg = configManager.load()
 		strapSelfId.setNominalPriorsFromSkeleton(skeleton)
 		strapSelfId.setPersistCallback { offsetsMap ->
-			configManager.update {
-				it.savedStrapOffsets = LinkedHashMap(offsetsMap)
-				it.savedStrapTimestampMs = System.currentTimeMillis()
+			val snapshotCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
+			for ((k, v) in offsetsMap) {
+				snapshotCopy[k] = v.toList()
 			}
-			LogManager.info("[OnlineStrapSelfID] All 8 edges GREEN - persisted warm-start offsets to ik_heading_config.yml")
+			val savedAtMs = System.currentTimeMillis()
+			try {
+				persistExecutor.execute {
+					configManager.update {
+						it.savedStrapOffsets = snapshotCopy
+						it.savedStrapTimestampMs = savedAtMs
+					}
+					LogManager.info("[OnlineStrapSelfID] All active edges GREEN - persisted warm-start offsets to ik_heading_config.yml")
+				}
+			} catch (_: RejectedExecutionException) {
+				// Shutdown already in progress; ignore late persistence request cleanly.
+			}
 		}
 		if (cfg.warmStartStraps && cfg.savedStrapOffsets.isNotEmpty()) {
 			val ok = strapSelfId.loadWarmStart(cfg.savedStrapOffsets)
@@ -413,6 +433,12 @@ class IkHeadingManager(
 		mounting.cancel()
 		autoHeading.stopWorker()
 		skeleton.highRateRecorder.shutdown()
+		persistExecutor.shutdown()
+		try {
+			persistExecutor.awaitTermination(2L, TimeUnit.SECONDS)
+		} catch (_: InterruptedException) {
+			Thread.currentThread().interrupt()
+		}
 	}
 
 	private fun buildSnapshot(): IkStatusSnapshot {

@@ -17,13 +17,13 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Pure-math causal online 3D strap placement self-identification (Phase 4 Track 1).
+ * Pure-math causal online 3D strap placement self-identification.
  *
  * Uses exact variable-dt 4-pole critically-damped State-Variable Filtering (fc = 3.0 Hz)
  * on world-frame linear acceleration `a_world` and bone-aligned rotation matrices `R_adj`,
  * yielding phase-matched `a_f = H[a_world]` and `K_f = (s^2 H)[R_adj]`, plus `ah_f = (s^2 H)[p_hmd]`.
  *
- * Accumulates rate-invariant `dt`-weighted 6x6 Gram systems across 8 kinematic edges
+ * Accumulates rate-invariant `dt`-weighted 6x6 Gram systems across active kinematic edges
  * (zero per-tick heap allocations) and solves at 1 Hz via 6x6 Cholesky + Jacobi min-eigenvalue
  * GREEN/READY gating (`minEig >= 40.0` AND 10s stability `< 0.8 cm`).
  */
@@ -1298,7 +1298,7 @@ class OnlineStrapSelfID(
 				continue
 			}
 
-			// Continuous Cauchy-4 physics-residual weight (V1_c4_m30L85_a25):
+			// Continuous Cauchy-4 residual down-weighting (rejects in-place pokes/impacts without losing rigid motion):
 			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
 			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
 			val ratioSq = rSq / (dScale * dScale)

@@ -133,13 +133,27 @@ object IkMath {
 		return doubleArrayOf(cos(theta), sin(theta), planarity)
 	}
 
+	/** Zero-allocation in-place median (insertion sort; ideal for small hot-path scratch buffers). */
+	fun medianInPlace(buf: DoubleArray, count: Int): Double {
+		if (count <= 0) return 0.0
+		if (count == 1) return buf[0]
+		for (i in 1 until count) {
+			val key = buf[i]
+			var j = i - 1
+			while (j >= 0 && buf[j] > key) {
+				buf[j + 1] = buf[j]
+				j--
+			}
+			buf[j + 1] = key
+		}
+		val mid = count ushr 1
+		return if ((count and 1) == 1) buf[mid] else 0.5 * (buf[mid - 1] + buf[mid])
+	}
+
 	fun medianSmall(vals: DoubleArray, count: Int): Double {
 		if (count <= 0) return 0.0
 		if (count == 1) return vals[0]
-		val tmp = vals.copyOf(count)
-		tmp.sort()
-		val mid = count ushr 1
-		return if ((count and 1) == 1) tmp[mid] else 0.5 * (tmp[mid - 1] + tmp[mid])
+		return medianInPlace(vals.copyOf(count), count)
 	}
 
 	/** Closest proper rotation matrix in SO(3) via stock `commons-math3` SVD (Procrustes). */

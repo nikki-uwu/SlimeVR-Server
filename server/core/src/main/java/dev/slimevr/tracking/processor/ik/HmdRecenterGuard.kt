@@ -254,7 +254,7 @@ class HmdRecenterGuard {
 		// 5. Host timing stall guard (dt > 0.10 s or > 10x running median dt)
 		val dtMed = if (dtHistCount >= 5) {
 			System.arraycopy(dtHist, 0, dtScratch, 0, dtHistCount)
-			IkMath.medianSmall(dtScratch, dtHistCount)
+			IkMath.medianInPlace(dtScratch, dtHistCount)
 		} else {
 			0.0
 		}
