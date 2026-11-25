@@ -92,8 +92,10 @@ class AutoHeadingRecovery(
 		const val POST_SIT_BURST_WINDOW_S = 45.0
 		const val POST_SIT_MIN_INFO = 450.0
 		const val POST_SIT_MIN_DRIFT_DEG = 15.0
-		const val SUSTAINED_NON_UPRIGHT_MIN_S = 30.0
+		const val SUSTAINED_NON_UPRIGHT_MIN_S = 15.0
 		const val SUSTAINED_5HZ_SIT_MIN_S = 75.0
+		const val RECENT_POSTURE_25HZ_FRAMES = 50 // 2.0 s @ 25 Hz
+		const val RECENT_POSTURE_UPRIGHT_MIN = 0.30
 		const val MHE_GAIN = 0.12
 		const val MIN_EDGE_INFO = 180.0
 		const val UPRIGHT_FRAC_MIN = 0.45
@@ -456,7 +458,13 @@ class AutoHeadingRecovery(
 						// Right after standing up, trust high-information physical SVF4 (>= 15 deg) over stale seated orientation history.
 						fusSafe[k] = svfYawDeg[k]
 					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
-						fusSafe[k] = oriZeroFirmDeg[k]
+						// Cap orientation-model pull to physical SVF4 magnitude and apply the same 3.2 deg soft ramp.
+						val cappedYawDeg = if (abs(oriZeroFirmDeg[k]) > abs(svfYawDeg[k])) svfYawDeg[k] else oriZeroFirmDeg[k]
+						val mag = abs(cappedYawDeg)
+						if (mag > 3.2) {
+							val ramp = min(1.0, (mag - 3.2) / 4.5)
+							fusSafe[k] = sign(cappedYawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
+						}
 					}
 				} else {
 					// Block uncorroborated room/relative yaw pulls during sideways looks, quiet standing, or SVF4 disagreement.
@@ -465,7 +473,7 @@ class AutoHeadingRecovery(
 					val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
 					val directSvfOppose = (svfEdgeValid && abs(wrapDeg(oriYawDeg[k] - svfYawDeg[k])) > 8.0) || edgeOppK
 					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0) {
-						if ((quietStanding && calLocked) || vetoedK || directSvfOppose) {
+						if (quietStanding || vetoedK || directSvfOppose) {
 							fusSafe[k] = 0.0
 						} else {
 							val svfStrongCorroborated = svfBandOk &&
@@ -587,6 +595,7 @@ class AutoHeadingRecovery(
 	private var lastWorkerInferMs: Double = 0.0
 	private var lastUprightFrac: Double = 0.0
 	private var lastSvfBandOk: Boolean = false
+	private var recentPostureHold: Boolean = false
 	private val workerRunning = AtomicBoolean(false)
 	private var workerThread: Thread? = null
 
@@ -744,6 +753,7 @@ class AutoHeadingRecovery(
 			nonUprightAccumS = 0.0
 			lastNonUpDurS = 0.0
 			hadNonUprightStretch = false
+			recentPostureHold = false
 			standSeenClockS = Double.NaN
 			publishControlLocked()
 		}
@@ -769,6 +779,7 @@ class AutoHeadingRecovery(
 			ring25Count = 0
 			hasPrev5HzMotionSample = false
 			hasHmdStandAnchor = false
+			recentPostureHold = false
 			motionSinceLastInfer = true
 			System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 			publishControlLocked()
@@ -818,6 +829,7 @@ class AutoHeadingRecovery(
 				nonUprightAccumS = 0.0
 				lastNonUpDurS = 0.0
 				hadNonUprightStretch = false
+				recentPostureHold = false
 				standSeenClockS = Double.NaN
 				publishControlLocked()
 			}
@@ -843,6 +855,7 @@ class AutoHeadingRecovery(
 		if (paused) {
 			synchronized(ringLock) {
 				ring5Gen++
+				recentPostureHold = false
 				targetSafeDeg.fill(0.0)
 				appliedYawDeg.fill(0.0)
 				appliedYawRad.fill(0f)
@@ -882,6 +895,22 @@ class AutoHeadingRecovery(
 
 		val lHand = skeleton.leftHandTracker
 		val rHand = skeleton.rightHandTracker
+
+		// Never ingest or slew AutoHeading before a clean Mounting/Full reset or while active IMUs await reset
+		if (!strapId.hasCleanReset ||
+			pelvis.needReset ||
+			(hasSeparateWaist && waist.needReset) ||
+			chest.needReset ||
+			lTh.needReset ||
+			rTh.needReset ||
+			lSh.needReset ||
+			rSh.needReset ||
+			(lUa != null && lUa.needReset) ||
+			(rUa != null && rUa.needReset)
+		) {
+			lastMheNs = 0L
+			return
+		}
 
 		// Skip stale/frozen Wi-Fi dropout frames (> 50 ms packet age on connected trackers) BEFORE slewing MHE
 		if (!isFreshPacket(head, nowNs) ||
@@ -1206,6 +1235,7 @@ class AutoHeadingRecovery(
 		upright: Boolean,
 		hmdOmegaDegS: Double = 0.0,
 	) {
+		var enteredRecentHold = false
 		synchronized(ringLock) {
 			val slot = ring25Write % RING_25HZ_CAP
 			System.arraycopy(af, 0, ringAf, slot * 27, 27)
@@ -1216,7 +1246,31 @@ class AutoHeadingRecovery(
 			ring25Write++
 			if (ring25Count < RING_25HZ_CAP) ring25Count++
 
-			// Track sustained non-upright (>= 30 s sitting/lying) -> upright transitions (~2 Hz, < 0.2 us/s)
+			// Fast 2 s posture-entry HOLD (~2 Hz): immediately freeze targetSafeDeg == appliedYawDeg
+			// when sitting/kneeling/lying/crouching instead of waiting for the 30 s ring or next 3.5 s worker tick.
+			if (ring25Count >= RECENT_POSTURE_25HZ_FRAMES && (ring25Write % 12 == 0)) {
+				var nUp50 = 0
+				val base50 = ring25Write - RECENT_POSTURE_25HZ_FRAMES + RING_25HZ_CAP * 16
+				for (i in 0 until RECENT_POSTURE_25HZ_FRAMES) {
+					if (ringUp[(base50 + i) % RING_25HZ_CAP]) nUp50++
+				}
+				val recent2sFrac = nUp50.toDouble() / RECENT_POSTURE_25HZ_FRAMES
+				if (recent2sFrac < RECENT_POSTURE_UPRIGHT_MIN) {
+					if (!recentPostureHold && !pausedForCalibration) {
+						recentPostureHold = true
+						System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+						lastUprightFrac = min(lastUprightFrac, recent2sFrac)
+						lastSvfBandOk = false
+						lastWorkerInferMs = 0.0
+						publishControlLocked()
+						enteredRecentHold = true
+					}
+				} else {
+					recentPostureHold = false
+				}
+			}
+
+			// Track sustained non-upright (>= 15 s crouch/sit/lie) -> upright transitions (~2 Hz, < 0.2 us/s)
 			if (ring25Count >= 75 && (ring25Write % 12 == 0)) {
 				var nUp75 = 0
 				val base25 = ring25Write - 75 + RING_25HZ_CAP * 16
@@ -1239,6 +1293,9 @@ class AutoHeadingRecovery(
 					}
 				}
 			}
+		}
+		if (enteredRecentHold) {
+			lastSnapshot = buildSnapshot()
 		}
 	}
 
@@ -1351,11 +1408,21 @@ class AutoHeadingRecovery(
 			}
 		}
 
-		if (upFrac < UPRIGHT_FRAC_MIN) {
+		val recent2sUpFrac = if (effN25 >= RECENT_POSTURE_25HZ_FRAMES) {
+			var nUpRecent = 0
+			val offRecent = effN25 - RECENT_POSTURE_25HZ_FRAMES
+			for (i in offRecent until effN25) if (wsUp[i]) nUpRecent++
+			nUpRecent.toDouble() / RECENT_POSTURE_25HZ_FRAMES
+		} else {
+			upFrac
+		}
+
+		if (upFrac < UPRIGHT_FRAC_MIN || recent2sUpFrac < RECENT_POSTURE_UPRIGHT_MIN) {
+			val effUpFrac = min(upFrac, recent2sUpFrac)
 			synchronized(ringLock) {
 				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
-				lastUprightFrac = upFrac
+				lastUprightFrac = effUpFrac
 				lastSvfBandOk = false
 				lastWorkerInferMs = 0.0
 				publishControlLocked()
@@ -1442,7 +1509,7 @@ class AutoHeadingRecovery(
 		// Lock/refine per-edge SVF4 baseline ONLY in initial [0..CAL_WINDOW_MAX_S] post-reset window,
 		// defaulting uncalibrated slots to 0.0 deg thereafter (never baking late gyro drift!).
 		synchronized(ringLock) {
-			if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
+			if (genStart != ring5Gen || !enabled || pausedForCalibration || recentPostureHold) return lastSnapshot
 
 			val nowRingS = monotonic5HzTicks * SAMPLE_DT_5
 			val inCalWindow = (elapsedSinceResetS <= CAL_WINDOW_MAX_S)

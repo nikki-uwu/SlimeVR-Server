@@ -256,6 +256,8 @@ class Round2AuditFixesTest {
 		// 1. Stale tracker packet (> 50 ms) must return BEFORE stepMhe (zero slew!)
 		val (skel, headT, tMap) = makeFull9Skeleton()
 		val strap = OnlineStrapSelfID()
+		strap.onMountingOrFullReset(skel)
+		for (t in tMap.values) t.needReset = false
 		val ah = AutoHeadingRecovery(strap)
 		ah.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
 		ah.setTargetSafeDegForTest(DoubleArray(9) { 20.0 })

@@ -657,6 +657,8 @@ class AnalyticalSmoothSpineTest {
 		}
 		// Verify stale-packet Wi-Fi dropout guard (ageMs > 50 ms skips 5 Hz / 25 Hz ingestion cleanly)
 		val (skelWifi, tWifi) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
+		skelWifi.ikHeadingManager.strapSelfId.onMountingOrFullReset(skelWifi)
+		for (tr in tWifi.values) tr.needReset = false
 		val ahWifi = skelWifi.ikHeadingManager.autoHeading
 		// Stamp LEFT_UPPER_ARM, wait 65 ms (> 50 ms MAX_PACKET_AGE_MS), then stamp all other 9 trackers
 		tWifi[TrackerPosition.LEFT_UPPER_ARM]!!.dataTick()

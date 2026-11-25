@@ -44,10 +44,14 @@ class HmdRecenterGuard {
 		const val MAX_HMD_AGE_MS = 50.0
 		const val VEL_SILENCE_S = 0.10
 		const val PRECUT_FROZEN_S = 0.25
+		const val BIT_FREEZE_STALL_S = 0.05
 		const val RETURN_DEBOUNCE_S = 0.25
 		const val HOST_STALL_DT_S = 0.10
 		const val STALL_MEDIAN_MULT = 10.0
 		const val STALL_MIN_DT_S = 0.04
+		const val MICRO_DRIFT_POS_M = 0.0005
+		const val MICRO_DRIFT_ROT_DEG = 0.06
+		const val MICRO_DRIFT_ANCHOR_STEP_S = 0.15
 
 		private const val DT_HIST_CAP = 15
 		private const val IMU_SNAP_CAP = 24
@@ -144,10 +148,16 @@ class HmdRecenterGuard {
 	private var dtHistWrite: Int = 0
 	private var dtHistCount: Int = 0
 
-	// Fixed-capacity IMU raw-rotation snapshot table (zero per-tick allocation)
+	// Fixed-capacity IMU raw-rotation snapshot tables (zero per-tick allocation)
 	private val snapIds = IntArray(IMU_SNAP_CAP) { -1 }
 	private val snapQ = Array(IMU_SNAP_CAP) { Quaternion.IDENTITY }
 	private var snapCount: Int = 0
+	private var snapAnchorNs: Long = 0L
+
+	// Older rolling anchor during omitted-velocity micro-drift streaks (0.15..0.30 s span)
+	private val prevSnapIds = IntArray(IMU_SNAP_CAP) { -1 }
+	private val prevSnapQ = Array(IMU_SNAP_CAP) { Quaternion.IDENTITY }
+	private var prevSnapCount: Int = 0
 
 	fun reset() {
 		lastEvent = Event.NONE
@@ -167,6 +177,8 @@ class HmdRecenterGuard {
 		dtHistWrite = 0
 		dtHistCount = 0
 		snapCount = 0
+		snapAnchorNs = 0L
+		prevSnapCount = 0
 	}
 
 	fun update(headTracker: Tracker?, bodyTrackers: List<Tracker>, nowNs: Long): Event {
@@ -327,6 +339,14 @@ class HmdRecenterGuard {
 				lastEvent = Event.GLITCH_HOLD
 				return Event.GLITCH_HOLD
 			}
+			if (preCutFrozenS >= BIT_FREEZE_STALL_S) {
+				// Bit-identical HMD stream freeze >= 50 ms (e.g. SteamVR/Link re-sending stale pose) -> STALL_HOLD
+				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
+				isHmdLost = false
+				isStabilizing = true
+				lastEvent = Event.STALL_HOLD
+				return Event.STALL_HOLD
+			}
 			if (!maxImuRotDeg.isFinite() || maxImuRotDeg >= IMU_STILL_MAX_ROT_DEG) {
 				// Physical body moved simultaneously OR 0 fresh matched body IMUs -> not a verified playspace shift
 				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
@@ -370,7 +390,25 @@ class HmdRecenterGuard {
 		if (holdRemainingS > 0.0) {
 			holdRemainingS = max(0.0, holdRemainingS - dtS.coerceIn(0.0, HOST_STALL_DT_S))
 		}
-		snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
+		// When velocity is omitted and HMD exhibits only micro-drift (< 0.5 mm, < 0.06 deg/frame),
+		// keep a bounded 0.15..0.30 s rolling IMU anchor without freezing lastMovedNs:
+		// stationary playspace recenters still pass (< 10 deg body rotation), while turning stalls
+		// (HMD stalled while body rotates >= 10 deg) are caught cleanly as STALL_HOLD.
+		val isMicroDrift = !hasVel && (dp < MICRO_DRIFT_POS_M) && (dRotDeg < MICRO_DRIFT_ROT_DEG)
+		if (isMicroDrift && snapCount > 0) {
+			prevPos = pNow
+			prevRot = qNow
+			hasPrevVelSample = false
+			val anchorAgeS = if (snapAnchorNs > 0L && nowNs > snapAnchorNs) (nowNs - snapAnchorNs) * 1e-9 else 0.0
+			if (anchorAgeS >= MICRO_DRIFT_ANCHOR_STEP_S) {
+				System.arraycopy(snapIds, 0, prevSnapIds, 0, snapCount)
+				System.arraycopy(snapQ, 0, prevSnapQ, 0, snapCount)
+				prevSnapCount = snapCount
+				captureImuSnapshot(bodyTrackers, nowNs)
+			}
+		} else {
+			snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
+		}
 		isHmdLost = false
 		isStabilizing = holdRemainingS > 0.0
 		lastEvent = Event.NONE
@@ -396,16 +434,40 @@ class HmdRecenterGuard {
 			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
 			val qCur = t.getRawRotation()
 			if (!isValidQuat(qCur)) continue
+			var matchedThis = false
 			for (j in 0 until snapCount) {
 				if (snapIds[j] == t.id) {
 					val ang = IkMath.quatAngleDeg(qCur, snapQ[j])
 					if (ang > maxDeg) maxDeg = ang
-					matchedFresh++
+					matchedThis = true
 					break
 				}
 			}
+			for (j in 0 until prevSnapCount) {
+				if (prevSnapIds[j] == t.id) {
+					val ang = IkMath.quatAngleDeg(qCur, prevSnapQ[j])
+					if (ang > maxDeg) maxDeg = ang
+					matchedThis = true
+					break
+				}
+			}
+			if (matchedThis) matchedFresh++
 		}
 		return if (matchedFresh > 0) maxDeg else Double.POSITIVE_INFINITY
+	}
+
+	private fun captureImuSnapshot(bodyTrackers: List<Tracker>, nowNs: Long) {
+		var n = 0
+		for (i in bodyTrackers.indices) {
+			val t = bodyTrackers[i]
+			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
+			if (n >= IMU_SNAP_CAP) break
+			snapIds[n] = t.id
+			snapQ[n] = t.getRawRotation()
+			n++
+		}
+		snapCount = n
+		snapAnchorNs = nowNs
 	}
 
 	private fun snapshotState(
@@ -424,15 +486,7 @@ class HmdRecenterGuard {
 		} else {
 			hasPrevVelSample = false
 		}
-		var n = 0
-		for (i in bodyTrackers.indices) {
-			val t = bodyTrackers[i]
-			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
-			if (n >= IMU_SNAP_CAP) break
-			snapIds[n] = t.id
-			snapQ[n] = t.getRawRotation()
-			n++
-		}
-		snapCount = n
+		prevSnapCount = 0
+		captureImuSnapshot(bodyTrackers, nowNs)
 	}
 }
