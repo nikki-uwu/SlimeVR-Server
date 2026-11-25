@@ -207,4 +207,85 @@ object IkMath {
 			fallback.copyOf()
 		}
 	}
+
+	/**
+	 * Zero-allocation in-place Cholesky (`A = L L^T`) solver for small dense SPD systems (`n <= 9`).
+	 * Symmetrizes upper-lower triangle internally; leaves `aFlat` untouched and writes lower factor into `lFlat`.
+	 */
+	fun solveSpdCholeskyInPlace(
+		n: Int,
+		aFlat: DoubleArray,
+		b: DoubleArray,
+		xOut: DoubleArray,
+		lFlat: DoubleArray,
+		regEps: Double = 1e-12,
+	): Boolean {
+		if (n <= 0) return false
+		for (i in 0 until n * n) lFlat[i] = 0.0
+		for (i in 0 until n) {
+			val iOff = i * n
+			var diagSum = 0.0
+			for (k in 0 until i) {
+				val lIk = lFlat[iOff + k]
+				diagSum += lIk * lIk
+			}
+			val d = aFlat[iOff + i] - diagSum
+			val lIi = if (d > regEps) sqrt(d) else sqrt(regEps)
+			lFlat[iOff + i] = lIi
+			val invL = 1.0 / lIi
+			for (j in (i + 1) until n) {
+				val jOff = j * n
+				var s = 0.0
+				for (k in 0 until i) {
+					s += lFlat[jOff + k] * lFlat[iOff + k]
+				}
+				val aJi = 0.5 * (aFlat[jOff + i] + aFlat[iOff + j])
+				lFlat[jOff + i] = (aJi - s) * invL
+			}
+		}
+		// Forward substitution: L * y = b (store y in xOut temporarily)
+		for (i in 0 until n) {
+			val iOff = i * n
+			var s = b[i]
+			for (k in 0 until i) {
+				s -= lFlat[iOff + k] * xOut[k]
+			}
+			xOut[i] = s / lFlat[iOff + i]
+		}
+		// Backward substitution: L^T * x = y
+		for (i in (n - 1) downTo 0) {
+			var s = xOut[i]
+			for (k in (i + 1) until n) {
+				s -= lFlat[k * n + i] * xOut[k]
+			}
+			xOut[i] = s / lFlat[i * n + i]
+		}
+		return true
+	}
+
+	/**
+	 * Extracts exact inverse diagonal `diagInv[k] = (A^{-1})_{kk}` from a factored Cholesky matrix `L`
+	 * (`L * z = e_k => diagInv[k] = ||z||^2`), zero allocations.
+	 */
+	fun invertSpdDiagFromCholesky(
+		n: Int,
+		lFlat: DoubleArray,
+		outDiagInv: DoubleArray,
+		scratchZ: DoubleArray,
+	) {
+		for (k in 0 until n) {
+			var norm2 = 0.0
+			for (i in k until n) {
+				val iOff = i * n
+				var rhs = if (i == k) 1.0 else 0.0
+				for (m in k until i) {
+					rhs -= lFlat[iOff + m] * scratchZ[m]
+				}
+				val zI = rhs / lFlat[iOff + i]
+				scratchZ[i] = zI
+				norm2 += zI * zI
+			}
+			outDiagInv[k] = norm2
+		}
+	}
 }

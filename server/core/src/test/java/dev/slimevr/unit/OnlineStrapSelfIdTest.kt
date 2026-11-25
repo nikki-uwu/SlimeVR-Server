@@ -575,4 +575,45 @@ class OnlineStrapSelfIdTest {
 		val nom = OnlineStrapSelfID().also { applyNikkiPriors(it) }.exportOffsetsMap()
 		assertEquals(nom["L_TH->L_SH"], cold.exportOffsetsMap()["L_TH->L_SH"], "resetCold() must restore nominal priors")
 	}
+
+	@Test
+	fun testSimultaneousE8LearnsIn9TWithoutBreaking8KeyContract() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+			REAL_SLIMEBIN_105837.exists(),
+			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
+		)
+		val sl1058 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
+		val postIdx = sl1058.t.indices.filter { sl1058.rc[it] >= 2 }
+		val strap = OnlineStrapSelfID()
+		strap.setNominalPriors(
+			upperChestLen = 0.19991,
+			chestLen = 0.19991,
+			waistLen = 0.18464,
+			hipLen = 0.041122817,
+			upperLegLen = 0.41781,
+			lowerLegLen = 0.50828,
+			upperArmLen = 0.31701,
+			hipsWidth = 0.26,
+			shouldersWidth = 0.35,
+		)
+		strap.onMountingOrFullReset()
+		val p3 = DoubleArray(3)
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) strap.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			strap.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+		}
+		val snap = strap.solveAndCheckGreen(sl1058.t[postIdx.last()] - sl1058.t[postIdx.first()])
+		assertEquals(8, strap.activeEdgeCount(), "9T activeEdgeCount must stay 8")
+		assertEquals(8, strap.nGreenEdges(), "9T nGreenEdges must reach 8/8")
+		assertEquals(8, snap.edges.size, "9T snapshot must report 8 active edges")
+		assertEquals(8, strap.exportOffsetsMap().size, "9T YAML map must stay 8-key backward-compatible")
+		assertTrue(strap.isEdgeSolved(8), "Direct HIP->CHEST (E8) must be solved simultaneously in 9T")
+		assertTrue(strap.isEdgeGreen(8), "Direct HIP->CHEST (E8) should converge GREEN concurrently in 9T")
+	}
 }

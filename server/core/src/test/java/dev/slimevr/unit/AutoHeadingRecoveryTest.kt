@@ -598,4 +598,172 @@ class AutoHeadingRecoveryTest {
 			mgr.shutdown()
 		}
 	}
+
+	@Test
+	fun testFactorGraphBridgesBrokenWaistReconcilesCycleAndPreservesSidewaysSafety() {
+		val d2r = PI / 180.0
+		// 1. Broken WAIST->CHEST (E1 inf=55 < 180) in 9T is bridged automatically via simultaneous E8 (HIP->CHEST)
+		val dBrokenE1 = doubleArrayOf(
+			1.0 * d2r, // E0: HIP->WAIST
+			99.0 * d2r, // E1: broken
+			4.0 * d2r, // E2: HIP->L_TH
+			-2.0 * d2r, // E3: HIP->R_TH
+			1.0 * d2r, // E4: L_TH->L_SH
+			-1.0 * d2r, // E5: R_TH->R_SH
+			2.0 * d2r, // E6: CHEST->L_UA
+			-3.0 * d2r, // E7: CHEST->R_UA
+			5.0 * d2r, // E8: HIP->CHEST (+5 -> HIP = CHEST - 5)
+		)
+		val infBrokenE1 = doubleArrayOf(500.0, 55.0, 600.0, 600.0, 600.0, 600.0, 500.0, 500.0, 650.0)
+		val svfBridge = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dBrokenE1,
+			infTst = infBrokenE1,
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 15.0 * d2r,
+			infChTst = 500.0,
+			calLocked = false,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9) { 500.0 },
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.98,
+			tstAcRms = 0.55,
+		)
+		assertTrue(svfBridge.graphSolved)
+		assertTrue(svfBridge.maskObs[0] && svfBridge.maskObs[1] && svfBridge.maskObs[3] && svfBridge.maskObs[5])
+		assertEquals(15.0, svfBridge.corObsDeg[2], 1e-6) // CHEST
+		assertEquals(10.0, svfBridge.corObsDeg[0], 1e-6) // HIP bridged via E8 = 15 - 5 = 10
+		assertEquals(11.0, svfBridge.corObsDeg[1], 1e-6) // WAIST bridged via HIP + E0 = 10 + 1 = 11
+		assertEquals(14.0, svfBridge.corObsDeg[3], 1e-6) // L_TH = 10 + 4 = 14
+		assertEquals(15.0, svfBridge.corObsDeg[5], 1e-6) // L_SH = 14 + 1 = 15
+
+		// 2. Closed (HIP-WAIST-CHEST) cycle outlier reconciliation on S^1
+		val dCycle = dBrokenE1.copyOf().apply {
+			this[0] = 14.0 * d2r
+			this[1] = 3.0 * d2r
+			this[8] = 5.0 * d2r
+		}
+		val infCycle = doubleArrayOf(195.0, 650.0, 600.0, 600.0, 600.0, 600.0, 500.0, 500.0, 700.0)
+		val rCycle = DoubleArray(9) { 0.96 }.apply { this[0] = 0.78 }
+		val svfCycle = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dCycle,
+			infTst = infCycle,
+			rTst = rCycle,
+			dChTst = 15.0 * d2r,
+			infChTst = 500.0,
+			calLocked = false,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9) { 500.0 },
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.98,
+			tstAcRms = 0.55,
+		)
+		assertTrue(abs(svfCycle.corObsDeg[0] - 10.0) < 1.2, "Strong E8 + E1 should resist weak E0 cycle outlier (got ${svfCycle.corObsDeg[0]})")
+
+		// 3. Sideways head-look immunity preserved 100% under Unified 9x9 Factor Graph
+		val svfQuietWalk = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9) { 500.0 },
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.35 * d2r,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9) { 500.0 },
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.96,
+			tstAcRms = 0.55,
+		)
+		val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 56.0 },
+			corZfirmDeg = DoubleArray(9) { 56.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 4.0 },
+			roomSigDeg = 4.0,
+		)
+		val fusedSideways = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuietWalk, oriSideways, 0.96, 0.55, 0.55, calLocked = true)
+		for (k in 0 until 9) {
+			assertEquals(0.0, fusedSideways.fusSafeDeg[k], 0.0, "Graph-solved sideways head-look must stay exact 0.000 deg on IMU $k")
+		}
+	}
+
+	@Test
+	fun testTrackBChestComWarmupResetAndCoherenceGuards() {
+		// 1. CoM [0.25, 0.90] Hz filter obeys 2.0 s warmup and resets cleanly on onYawReset / resetCold
+		val strap = OnlineStrapSelfID()
+		val aW = DoubleArray(27)
+		val rA = DoubleArray(81) { idx -> if (idx % 9 in setOf(0, 4, 8)) 1.0 else 0.0 }
+		val pH = DoubleArray(3)
+		for (i in 0 until 45) { // 45 * 0.04 = 1.80 s (> 1.5s SVF warmup, < 2.0s CoM warmup)
+			strap.stepDirect(0.04, aW, rA, pH)
+		}
+		assertTrue(strap.svfValid, "SVF4 should be valid after 1.8 s")
+		assertFalse(strap.comValid, "CoM [0.25, 0.90] Hz filter must remain invalid before 2.0 s warmup")
+		for (i in 0 until 10) {
+			strap.stepDirect(0.04, aW, rA, pH)
+		}
+		assertTrue(strap.comValid, "CoM filter should become valid after > 2.0 s warmup")
+		strap.onYawReset()
+		assertFalse(strap.comValid, "onYawReset must clear comValid and restart 2.0 s warmup")
+
+		// 2. Dual-band CHEST fusion rejects low-correlation / low-info / large-disagreement CoM cues
+		val zerosE = DoubleArray(9)
+		val infE = DoubleArray(9)
+		val rE = DoubleArray(9)
+		val resGood = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = zerosE,
+			infTst = infE,
+			rTst = rE,
+			dChTst = Math.toRadians(-14.0),
+			infChTst = 300.0,
+			calLocked = false,
+			calEdgeLocked = BooleanArray(9),
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9),
+			calChLocked = false,
+			calChYaw = 0.0,
+			calChInfo = 0.0,
+			upFrac = 0.95,
+			tstAcRms = 0.50,
+			dChComRad = Math.toRadians(-12.0),
+			infChCom = 150.0,
+			rChCom = 0.98,
+			chComOk = true,
+		)
+		// Weighted average: (-14*300 + -12*300) / 600 = -13.0 deg; nodeInfo[2] = 600.0
+		assertEquals(-13.0, resGood.corObsDeg[2], 0.05)
+		assertEquals(600.0, resGood.nodeInfo[2], 0.1)
+
+		// Large disagreement (> 10 deg) must NOT alter CHEST 3 Hz anchor or inflate nodeInfo
+		val resDisagree = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = zerosE,
+			infTst = infE,
+			rTst = rE,
+			dChTst = Math.toRadians(-14.0),
+			infChTst = 300.0,
+			calLocked = false,
+			calEdgeLocked = BooleanArray(9),
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9),
+			calChLocked = false,
+			calChYaw = 0.0,
+			calChInfo = 0.0,
+			upFrac = 0.95,
+			tstAcRms = 0.50,
+			dChComRad = Math.toRadians(25.0),
+			infChCom = 200.0,
+			rChCom = 0.98,
+			chComOk = true,
+		)
+		assertEquals(-14.0, resDisagree.corObsDeg[2], 0.01)
+		assertEquals(300.0, resDisagree.nodeInfo[2], 0.1)
+	}
 }

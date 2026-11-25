@@ -46,6 +46,15 @@ class AutoHeadingRecovery(
 		val testNodeInfo: DoubleArray = nodeInfo,
 		val edgeOk: BooleanArray = BooleanArray(NUM_EDGES),
 		val dNetRad: DoubleArray = DoubleArray(NUM_EDGES),
+		val edgeCalInfo: DoubleArray = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		val edgeTstInfo: DoubleArray = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		val edgeR: DoubleArray = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		val calChInfo: Double = chInfo,
+		val graphSolved: Boolean = false,
+		val chComOk: Boolean = false,
+		val chComYawDeg: Double = 0.0,
+		val chComInfo: Double = 0.0,
+		val chComR: Double = 0.0,
 	)
 
 	data class FusedHeadingResult(
@@ -90,7 +99,7 @@ class AutoHeadingRecovery(
 		const val POST_SIT_BURST_SLEW_DEG_PER_S = 1.5
 		const val POST_SIT_RESCUE_WINDOW_S = 60.0
 		const val POST_SIT_BURST_WINDOW_S = 45.0
-		const val POST_SIT_MIN_INFO = 450.0
+		const val POST_SIT_MIN_INFO = 340.0
 		const val POST_SIT_MIN_DRIFT_DEG = 15.0
 		const val SUSTAINED_NON_UPRIGHT_MIN_S = 15.0
 		const val SUSTAINED_5HZ_SIT_MIN_S = 75.0
@@ -100,6 +109,17 @@ class AutoHeadingRecovery(
 		const val MIN_EDGE_INFO = 180.0
 		const val UPRIGHT_FRAC_MIN = 0.45
 		const val MAX_PACKET_AGE_MS = OnlineStrapSelfID.MAX_AGE_MS
+		const val COM_DELTA_HUB = 0.15
+		const val COM_MAG_THRESH = 0.10
+		const val COM_MIN_FRAMES = 75
+		const val COM_MIN_AH_RMS = 0.15
+		const val COM_MIN_BODY_RMS = 0.12
+		const val COM_CH_MIN_R = 0.92
+		const val COM_CH_MIN_INFO = 80.0
+		const val COM_CH_INFO_WEIGHT = 2.0
+		const val COM_CH_MAX_AGREE_DEG = 10.0
+		const val COM_CH_SOLO_MIN_R = 0.95
+		const val COM_CH_SOLO_MIN_INFO = 120.0
 		private const val DEG_TO_RAD = PI / 180.0
 		private const val RAD_TO_DEG = 180.0 / PI
 
@@ -136,11 +156,13 @@ class AutoHeadingRecovery(
 			w: DoubleArray,
 			deltaHub: Double = 0.5,
 			nIter: Int = 6,
+			magThresh: Double = 0.25,
 		): Pair<Double, Double> {
+			val magThreshSq = magThresh * magThresh
 			var nAct = 0
 			for (i in 0 until count) {
 				val m2 = tx[i] * tx[i] + tz[i] * tz[i] + sx[i] * sx[i] + sz[i] * sz[i]
-				if (m2 > 0.25 * 0.25) {
+				if (m2 > magThreshSq) {
 					actIdx[nAct++] = i
 				}
 			}
@@ -181,13 +203,33 @@ class AutoHeadingRecovery(
 			2, 3, 4, 5 -> true
 			6 -> !dropLeftArm
 			7 -> !dropRightArm
+			IkDefaults.EDGE_HIP_CHEST_DIRECT -> true
+			else -> false
+		}
+
+		private fun isReportedMeanEdge(e: Int, dropWaist: Boolean, dropLeftArm: Boolean, dropRightArm: Boolean): Boolean = when (e) {
+			0, 1 -> !dropWaist
+			2, 3, 4, 5 -> true
+			6 -> !dropLeftArm
+			7 -> !dropRightArm
 			IkDefaults.EDGE_HIP_CHEST_DIRECT -> dropWaist
 			else -> false
 		}
 
+		private fun vec2dPearsonR(ax: DoubleArray, az: DoubleArray, bx: DoubleArray, bz: DoubleArray, n: Int): Double {
+			var num = 0.0
+			var na2 = 0.0
+			var nb2 = 0.0
+			for (i in 0 until n) {
+				num += ax[i] * bx[i] + az[i] * bz[i]
+				na2 += ax[i] * ax[i] + az[i] * az[i]
+				nb2 += bx[i] * bx[i] + bz[i] * bz[i]
+			}
+			return num / (sqrt(na2) * sqrt(nb2) + 1e-12)
+		}
+
 		/**
-		 * Kinematic tree-path yaw propagation rooted strictly at `HMD -> CHEST(2)`.
-		 * Supports 9-tracker, 7-tracker (no arms), and 6-tracker (direct `HIP->CHEST` edge 8, no arms).
+		 * Compatibility alias delegating directly to [buildFactorGraphSvf4Result].
 		 */
 		internal fun buildPathPropSvf4Result(
 			dTst: DoubleArray,
@@ -207,30 +249,115 @@ class AutoHeadingRecovery(
 			dropWaist: Boolean = false,
 			dropLeftArm: Boolean = false,
 			dropRightArm: Boolean = false,
+			dChComRad: Double = 0.0,
+			infChCom: Double = 0.0,
+			rChCom: Double = 0.0,
+			chComOk: Boolean = false,
+		): Svf4HeadingResult = buildFactorGraphSvf4Result(
+			dTst = dTst,
+			infTst = infTst,
+			rTst = rTst,
+			dChTst = dChTst,
+			infChTst = infChTst,
+			calLocked = calLocked,
+			calEdgeLocked = calEdgeLocked,
+			calEdgeYaw = calEdgeYaw,
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = calChLocked,
+			calChYaw = calChYaw,
+			calChInfo = calChInfo,
+			upFrac = upFrac,
+			tstAcRms = tstAcRms,
+			dropWaist = dropWaist,
+			dropLeftArm = dropLeftArm,
+			dropRightArm = dropRightArm,
+			dChComRad = dChComRad,
+			infChCom = infChCom,
+			rChCom = rChCom,
+			chComOk = chComOk,
+		)
+
+		/**
+		 * Circular Weighted Least-Squares / Cauchy-IRLS Gauss-Newton SVF4 Solver on S^1.
+		 * Combines dual-band `[0.25, 0.90] Hz` `CHEST` CoM + `3.0 Hz` `HMD -> CHEST(2)` room anchoring
+		 * with simultaneous `HIP <-> WAIST` (`E0`), `WAIST <-> CHEST` (`E1`), and `HIP <-> CHEST` (`E8`) cycle closure.
+		 */
+		internal fun buildFactorGraphSvf4Result(
+			dTst: DoubleArray,
+			infTst: DoubleArray,
+			rTst: DoubleArray,
+			dChTst: Double,
+			infChTst: Double,
+			calLocked: Boolean,
+			calEdgeLocked: BooleanArray,
+			calEdgeYaw: DoubleArray,
+			calEdgeInfo: DoubleArray,
+			calChLocked: Boolean,
+			calChYaw: Double,
+			calChInfo: Double,
+			upFrac: Double,
+			tstAcRms: Double,
+			dropWaist: Boolean = false,
+			dropLeftArm: Boolean = false,
+			dropRightArm: Boolean = false,
+			dChComRad: Double = 0.0,
+			infChCom: Double = 0.0,
+			rChCom: Double = 0.0,
+			chComOk: Boolean = false,
 		): Svf4HeadingResult {
 			val nEdgeSlots = dTst.size
 			val dNet = DoubleArray(nEdgeSlots)
 			val edgeOk = BooleanArray(nEdgeSlots)
+			val edgeCalCopy = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+			val edgeTstCopy = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+			val edgeRCopy = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+			val infHarm = DoubleArray(nEdgeSlots)
+			val wBase = DoubleArray(nEdgeSlots)
+
 			for (e in 0 until nEdgeSlots) {
+				if (e < IkDefaults.TOTAL_EDGE_SLOTS) {
+					edgeTstCopy[e] = infTst[e]
+					edgeRCopy[e] = rTst[e]
+					if (e < calEdgeInfo.size) edgeCalCopy[e] = calEdgeInfo[e]
+				}
 				if (!isEdgeActiveForTopology(e, dropWaist, dropLeftArm, dropRightArm)) continue
-				if (calLocked) {
-					if (calEdgeLocked[e] && infTst[e] >= MIN_EDGE_INFO && calEdgeInfo[e] >= MIN_EDGE_INFO) {
-						dNet[e] = wrapDeg((dTst[e] - calEdgeYaw[e]) * RAD_TO_DEG) * DEG_TO_RAD
-						edgeOk[e] = true
-					}
-				} else if (infTst[e] >= MIN_EDGE_INFO) {
-					dNet[e] = dTst[e]
+				val calOkE = !calLocked || (e < calEdgeLocked.size && calEdgeLocked[e] && e < calEdgeInfo.size && calEdgeInfo[e] >= MIN_EDGE_INFO)
+				if (calOkE && infTst[e] >= MIN_EDGE_INFO) {
+					dNet[e] = if (calLocked) IkMath.wrapRad(dTst[e] - calEdgeYaw[e]) else IkMath.wrapRad(dTst[e])
 					edgeOk[e] = true
+					val infC = if (calLocked && e < calEdgeInfo.size) calEdgeInfo[e] else infTst[e]
+					val ih = 2.0 * infTst[e] * infC / max(1.0, infTst[e] + infC)
+					infHarm[e] = ih
+					val rC = rTst[e].coerceIn(0.5, 0.999)
+					val qR = max(0.10, (rC - 0.50) / 0.50)
+					wBase[e] = (ih / 500.0).coerceIn(0.10, 3.0) * (qR * qR)
+				}
+			}
+
+			var effDChTst = dChTst
+			var effInfChTst = infChTst
+			val chComDeg = wrapDeg(dChComRad * RAD_TO_DEG)
+			if (chComOk && infChCom >= COM_CH_MIN_INFO && rChCom >= COM_CH_MIN_R) {
+				val wL = infChCom * COM_CH_INFO_WEIGHT
+				if (infChTst >= MIN_EDGE_INFO * 0.5) {
+					val diffDeg = wrapDeg((dChComRad - dChTst) * RAD_TO_DEG)
+					if (abs(diffDeg) <= COM_CH_MAX_AGREE_DEG) {
+						effDChTst = IkMath.wrapRad(dChTst + (wL / (infChTst + wL)) * (diffDeg * DEG_TO_RAD))
+						effInfChTst = infChTst + wL
+					}
+				} else if (rChCom >= COM_CH_SOLO_MIN_R && infChCom >= COM_CH_SOLO_MIN_INFO) {
+					effDChTst = dChComRad
+					effInfChTst = wL
 				}
 			}
 
 			val chOk = if (calLocked) {
-				calChLocked && (infChTst >= MIN_EDGE_INFO * 0.5) && (calChInfo >= MIN_EDGE_INFO * 0.5)
+				calChLocked && (effInfChTst >= MIN_EDGE_INFO * 0.5) && (calChInfo >= MIN_EDGE_INFO * 0.5)
 			} else {
-				infChTst >= MIN_EDGE_INFO * 0.5
+				effInfChTst >= MIN_EDGE_INFO * 0.5
 			}
 			val dChNet = if (chOk) {
-				if (calLocked) wrapDeg((dChTst - calChYaw) * RAD_TO_DEG) * DEG_TO_RAD else dChTst
+				if (calLocked) IkMath.wrapRad(effDChTst - calChYaw) else IkMath.wrapRad(effDChTst)
 			} else {
 				0.0
 			}
@@ -241,77 +368,168 @@ class AutoHeadingRecovery(
 			val testNodeInfo = DoubleArray(NUM_IMUS)
 
 			if (chOk) {
-				// CHEST(2) anchored directly to HMD
-				roomOk[2] = true
-				roomRad[2] = dChNet
-				nodeInfo[2] = infChTst
-				testNodeInfo[2] = infChTst
+				// 1. Widest-path Dijkstra spanning-tree initialization on S^1 rooted at CHEST(2)
+				val bestBot = DoubleArray(NUM_IMUS)
+				val visited = BooleanArray(NUM_IMUS)
+				roomOk[IkDefaults.IMU_CHEST] = true
+				roomRad[IkDefaults.IMU_CHEST] = dChNet
+				bestBot[IkDefaults.IMU_CHEST] = effInfChTst
 
-				if (dropWaist) {
-					// 6-tracker direct HIP(0) -> CHEST(2) edge 8
-					val eDir = IkDefaults.EDGE_HIP_CHEST_DIRECT
-					if (eDir < nEdgeSlots && edgeOk[eDir]) {
-						roomOk[0] = true
-						roomRad[0] = roomRad[2] - dNet[eDir]
-						nodeInfo[0] = infTst[eDir]
-						testNodeInfo[0] = infTst[eDir]
-						roomOk[1] = true
-						roomRad[1] = roomRad[0]
-						nodeInfo[1] = nodeInfo[0]
-						testNodeInfo[1] = testNodeInfo[0]
-					}
-				} else if (edgeOk[1]) {
-					// Reverse spine: CHEST(2) -> WAIST(1) via edge 1 -> HIP(0) via edge 0
-					roomOk[1] = true
-					roomRad[1] = roomRad[2] - dNet[1]
-					nodeInfo[1] = infTst[1]
-					testNodeInfo[1] = infTst[1]
-					if (edgeOk[0]) {
-						roomOk[0] = true
-						roomRad[0] = roomRad[1] - dNet[0]
-						nodeInfo[0] = infTst[0]
-						testNodeInfo[0] = infTst[0]
-					}
-				}
-
-				// Arms from CHEST(2): edge 6 (CHEST->L_UA=7), edge 7 (CHEST->R_UA=8)
-				if (!dropLeftArm && edgeOk[6]) {
-					roomOk[7] = true
-					roomRad[7] = roomRad[2] + dNet[6]
-					nodeInfo[7] = infTst[6]
-					testNodeInfo[7] = infTst[6]
-				}
-				if (!dropRightArm && edgeOk[7]) {
-					roomOk[8] = true
-					roomRad[8] = roomRad[2] + dNet[7]
-					nodeInfo[8] = infTst[7]
-					testNodeInfo[8] = infTst[7]
-				}
-
-				// Legs ONLY if unbroken path reaches HIP(0)!
-				if (roomOk[0]) {
-					if (edgeOk[2]) {
-						roomOk[3] = true
-						roomRad[3] = roomRad[0] + dNet[2]
-						nodeInfo[3] = infTst[2]
-						testNodeInfo[3] = infTst[2]
-						if (edgeOk[4]) {
-							roomOk[5] = true
-							roomRad[5] = roomRad[3] + dNet[4]
-							nodeInfo[5] = infTst[4]
-							testNodeInfo[5] = infTst[4]
+				for (step in 0 until NUM_IMUS) {
+					var bestU = -1
+					var bestVal = 0.0
+					for (k in 0 until NUM_IMUS) {
+						if (dropWaist && k == IkDefaults.IMU_WAIST) continue
+						if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
+						if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
+						if (!visited[k] && bestBot[k] > bestVal) {
+							bestVal = bestBot[k]
+							bestU = k
 						}
 					}
-					if (edgeOk[3]) {
-						roomOk[4] = true
-						roomRad[4] = roomRad[0] + dNet[3]
-						nodeInfo[4] = infTst[3]
-						testNodeInfo[4] = infTst[3]
-						if (edgeOk[5]) {
-							roomOk[6] = true
-							roomRad[6] = roomRad[4] + dNet[5]
-							nodeInfo[6] = infTst[5]
-							testNodeInfo[6] = infTst[5]
+					if (bestU < 0) break
+					visited[bestU] = true
+
+					for (ed in OnlineStrapSelfID.ALL_EDGES) {
+						val e = ed.index
+						if (e >= nEdgeSlots || !edgeOk[e]) continue
+						val p = ed.parent
+						val c = ed.child
+						if (dropWaist && (p == IkDefaults.IMU_WAIST || c == IkDefaults.IMU_WAIST)) continue
+						if (dropLeftArm && (p == IkDefaults.IMU_L_UA || c == IkDefaults.IMU_L_UA)) continue
+						if (dropRightArm && (p == IkDefaults.IMU_R_UA || c == IkDefaults.IMU_R_UA)) continue
+						val candBot = min(bestVal, infHarm[e])
+						if (bestU == p && !visited[c] && candBot > bestBot[c]) {
+							bestBot[c] = candBot
+							roomRad[c] = IkMath.wrapRad(roomRad[p] + dNet[e])
+							roomOk[c] = true
+						} else if (bestU == c && !visited[p] && candBot > bestBot[p]) {
+							bestBot[p] = candBot
+							roomRad[p] = IkMath.wrapRad(roomRad[c] - dNet[e])
+							roomOk[p] = true
+						}
+					}
+				}
+
+				// 2. 8 iterations of Cauchy-IRLS Circular Gauss-Newton on (S^1)^9 (CHEST(2) gauge anchored to dChNet)
+				val hMat = DoubleArray(NUM_IMUS * NUM_IMUS)
+				val lMat = DoubleArray(NUM_IMUS * NUM_IMUS)
+				val rhsVec = DoubleArray(NUM_IMUS)
+				val dxVec = DoubleArray(NUM_IMUS)
+				val isFree = BooleanArray(NUM_IMUS) { k ->
+					k != IkDefaults.IMU_CHEST &&
+						roomOk[k] &&
+						!(dropWaist && k == IkDefaults.IMU_WAIST) &&
+						!(dropLeftArm && k == IkDefaults.IMU_L_UA) &&
+						!(dropRightArm && k == IkDefaults.IMU_R_UA)
+				}
+				val deltaCauchyRad = 6.0 * DEG_TO_RAD
+
+				for (it in 0 until 8) {
+					hMat.fill(0.0)
+					rhsVec.fill(0.0)
+					for (k in 0 until NUM_IMUS) {
+						if (!isFree[k]) hMat[k * NUM_IMUS + k] = 1.0
+					}
+					for (ed in OnlineStrapSelfID.ALL_EDGES) {
+						val e = ed.index
+						if (e >= nEdgeSlots || !edgeOk[e]) continue
+						val p = ed.parent
+						val c = ed.child
+						if (!roomOk[p] || !roomOk[c]) continue
+						if (dropWaist && (p == IkDefaults.IMU_WAIST || c == IkDefaults.IMU_WAIST)) continue
+						if (dropLeftArm && (p == IkDefaults.IMU_L_UA || c == IkDefaults.IMU_L_UA)) continue
+						if (dropRightArm && (p == IkDefaults.IMU_R_UA || c == IkDefaults.IMU_R_UA)) continue
+						val res = IkMath.wrapRad(roomRad[c] - roomRad[p] - dNet[e])
+						val rRat = res / deltaCauchyRad
+						val w = wBase[e] / (1.0 + rRat * rRat)
+						if (isFree[c]) {
+							rhsVec[c] -= w * res
+							hMat[c * NUM_IMUS + c] += w
+						}
+						if (isFree[p]) {
+							rhsVec[p] += w * res
+							hMat[p * NUM_IMUS + p] += w
+						}
+						if (isFree[p] && isFree[c]) {
+							hMat[p * NUM_IMUS + c] -= w
+							hMat[c * NUM_IMUS + p] -= w
+						}
+					}
+					if (!IkMath.solveSpdCholeskyInPlace(NUM_IMUS, hMat, rhsVec, dxVec, lMat, regEps = 1e-9)) break
+					var maxStep = 0.0
+					for (k in 0 until NUM_IMUS) {
+						if (isFree[k]) {
+							val d = dxVec[k].coerceIn(-0.35, 0.35)
+							roomRad[k] = IkMath.wrapRad(roomRad[k] + d)
+							maxStep = max(maxStep, abs(d))
+						}
+					}
+					if (maxStep < 1e-7) break
+				}
+
+				// 3. Monotonic cycle-aware node precision (`E8 // (E0 + E1)` boost on torso cycle)
+				nodeInfo[IkDefaults.IMU_CHEST] = effInfChTst
+				testNodeInfo[IkDefaults.IMU_CHEST] = effInfChTst
+
+				val eDir = IkDefaults.EDGE_HIP_CHEST_DIRECT
+				val hasDir = eDir < nEdgeSlots && edgeOk[eDir]
+				if (dropWaist) {
+					if (roomOk[IkDefaults.IMU_HIP] && hasDir) {
+						nodeInfo[IkDefaults.IMU_HIP] = infTst[eDir]
+						testNodeInfo[IkDefaults.IMU_HIP] = infTst[eDir]
+						roomOk[IkDefaults.IMU_WAIST] = true
+						roomRad[IkDefaults.IMU_WAIST] = roomRad[IkDefaults.IMU_HIP]
+						nodeInfo[IkDefaults.IMU_WAIST] = nodeInfo[IkDefaults.IMU_HIP]
+						testNodeInfo[IkDefaults.IMU_WAIST] = testNodeInfo[IkDefaults.IMU_HIP]
+					}
+				} else {
+					val has01 = (nEdgeSlots >= 2) && edgeOk[0] && edgeOk[1]
+					val twoHopHip = if (has01) min(infTst[0], infTst[1]) else 0.0
+					val dirHip = if (hasDir) infTst[eDir] else 0.0
+					if (roomOk[IkDefaults.IMU_HIP]) {
+						val hipInf = if (dirHip > 0.0 && twoHopHip > 0.0) {
+							max(dirHip, twoHopHip) + 0.5 * min(dirHip, twoHopHip)
+						} else {
+							max(dirHip, twoHopHip)
+						}
+						nodeInfo[IkDefaults.IMU_HIP] = hipInf
+						testNodeInfo[IkDefaults.IMU_HIP] = hipInf
+					}
+					if (roomOk[IkDefaults.IMU_WAIST]) {
+						val dirWaist = if (nEdgeSlots > 1 && edgeOk[1]) infTst[1] else 0.0
+						val viaHipWaist = if (nEdgeSlots > 0 && edgeOk[0] && hasDir) min(infTst[0], infTst[eDir]) else 0.0
+						val waistInf = if (dirWaist > 0.0) dirWaist else viaHipWaist
+						nodeInfo[IkDefaults.IMU_WAIST] = waistInf
+						testNodeInfo[IkDefaults.IMU_WAIST] = waistInf
+					}
+				}
+
+				if (!dropLeftArm && roomOk[IkDefaults.IMU_L_UA] && nEdgeSlots > 6 && edgeOk[6]) {
+					val uaInf = min(infTst[6], nodeInfo[IkDefaults.IMU_CHEST])
+					nodeInfo[IkDefaults.IMU_L_UA] = uaInf
+					testNodeInfo[IkDefaults.IMU_L_UA] = uaInf
+				}
+				if (!dropRightArm && roomOk[IkDefaults.IMU_R_UA] && nEdgeSlots > 7 && edgeOk[7]) {
+					val uaInf = min(infTst[7], nodeInfo[IkDefaults.IMU_CHEST])
+					nodeInfo[IkDefaults.IMU_R_UA] = uaInf
+					testNodeInfo[IkDefaults.IMU_R_UA] = uaInf
+				}
+				if (roomOk[IkDefaults.IMU_HIP]) {
+					if (roomOk[IkDefaults.IMU_L_THIGH] && nEdgeSlots > 2 && edgeOk[2]) {
+						nodeInfo[IkDefaults.IMU_L_THIGH] = infTst[2]
+						testNodeInfo[IkDefaults.IMU_L_THIGH] = infTst[2]
+						if (roomOk[IkDefaults.IMU_L_SHIN] && nEdgeSlots > 4 && edgeOk[4]) {
+							nodeInfo[IkDefaults.IMU_L_SHIN] = infTst[4]
+							testNodeInfo[IkDefaults.IMU_L_SHIN] = infTst[4]
+						}
+					}
+					if (roomOk[IkDefaults.IMU_R_THIGH] && nEdgeSlots > 3 && edgeOk[3]) {
+						nodeInfo[IkDefaults.IMU_R_THIGH] = infTst[3]
+						testNodeInfo[IkDefaults.IMU_R_THIGH] = infTst[3]
+						if (roomOk[IkDefaults.IMU_R_SHIN] && nEdgeSlots > 5 && edgeOk[5]) {
+							nodeInfo[IkDefaults.IMU_R_SHIN] = infTst[5]
+							testNodeInfo[IkDefaults.IMU_R_SHIN] = infTst[5]
 						}
 					}
 				}
@@ -323,13 +541,13 @@ class AutoHeadingRecovery(
 			var meanR = 0.0
 			var activeCount = 0
 			for (e in 0 until nEdgeSlots) {
-				if (isEdgeActiveForTopology(e, dropWaist, dropLeftArm, dropRightArm)) {
+				if (isReportedMeanEdge(e, dropWaist, dropLeftArm, dropRightArm)) {
 					meanR += rTst[e]
 					activeCount++
 				}
 			}
 			if (activeCount > 0) meanR /= activeCount
-			val chInfoOut = if (roomOk[0]) infChTst else 0.0
+			val chInfoOut = if (roomOk[0]) effInfChTst else 0.0
 
 			return Svf4HeadingResult(
 				corObsDeg = corObsDeg,
@@ -342,13 +560,23 @@ class AutoHeadingRecovery(
 				testNodeInfo = testNodeInfo,
 				edgeOk = edgeOk,
 				dNetRad = dNet,
+				edgeCalInfo = edgeCalCopy,
+				edgeTstInfo = edgeTstCopy,
+				edgeR = edgeRCopy,
+				calChInfo = if (calLocked) calChInfo else effInfChTst,
+				graphSolved = true,
+				chComOk = chComOk,
+				chComYawDeg = if (chComOk) chComDeg else 0.0,
+				chComInfo = infChCom,
+				chComR = rChCom,
 			)
 		}
 
 		/**
 		 * Fuses physical SVF4 yaw estimates with the 5 Hz orientation model (`AutoHeadingOriKotlinNet`).
-		 * Enforces sideways-head protection, SVF4 disagreement vetoes during quiet standing or duck-foot stance,
-		 * local edge-relative vetoes behind broken ancestor edges, and high-confidence post-sit SVF4 rescue.
+		 * When `svf.graphSolved == true`, jointly solves the Unified 9-Variable Circular Factor Graph
+		 * on S^1 across dual-band `HMD->CHEST`, all 9 kinematic edges (including `E8` `HIP<->CHEST`),
+		 * and safety-gated `TinyOri` room + relative factors, followed by C1-continuous safety gating.
 		 */
 		fun fuseSvf4AndTinyOri(
 			svf: Svf4HeadingResult,
@@ -414,6 +642,37 @@ class AutoHeadingRecovery(
 			val svfRoomMed = if (activeCount > 0) IkMath.medianInPlace(activeSvfVals, activeCount) else svfYawDeg[0]
 			val oriMedianZeroFirmDeg = if (activeOriCount > 0) IkMath.medianInPlace(activeOriZeroFirmVals, activeOriCount) else 0.0
 
+			if (svf.graphSolved) {
+				return fuseUnifiedFactorGraph(
+					svf = svf,
+					ori = ori,
+					svfYawDeg = svfYawDeg,
+					svfValid = svfValid,
+					svfNodeInfo = svfNodeInfo,
+					svfTestNodeInfo = svfTestNodeInfo,
+					oriYawDeg = oriYawDeg,
+					oriZeroFirmDeg = oriZeroFirmDeg,
+					oriZeroFirmMask = oriZeroFirmMask,
+					oriSigmaDeg = oriSigmaDeg,
+					oriRoomZeroFirmDeg = oriRoomZeroFirmDeg,
+					oriMedianZeroFirmDeg = oriMedianZeroFirmDeg,
+					svfBandOk = svfBandOk,
+					hasSvfRoom = hasSvfRoom,
+					activeCount = activeCount,
+					svfRoomMed = svfRoomMed,
+					tstAcRms = tstAcRms,
+					calLocked = calLocked,
+					recentSvfVeto = recentSvfVeto,
+					timeSinceUprightS = timeSinceUprightS,
+					edgeLocalOppose = edgeLocalOppose,
+					dropWaist = dropWaist,
+					dropLeftArm = dropLeftArm,
+					dropRightArm = dropRightArm,
+					isSlotActive = ::isSlotActive,
+				)
+			}
+
+			// Fallback scalar fusion when invoked from unit tests with hand-constructed Svf4HeadingResult (graphSolved = false).
 			val fusObs = DoubleArray(NUM_IMUS)
 			val fusSafe = DoubleArray(NUM_IMUS)
 			val maskSafe = BooleanArray(NUM_IMUS)
@@ -498,6 +757,424 @@ class AutoHeadingRecovery(
 			}
 			return FusedHeadingResult(fusObs, fusSafe, maskSafe, svfBandOk)
 		}
+
+		private fun softRampDeg(yawDeg: Double): Double {
+			val mag = abs(yawDeg)
+			if (mag <= 3.2) return 0.0
+			val ramp = min(1.0, (mag - 3.2) / 4.5)
+			return sign(yawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
+		}
+
+		private fun fuseUnifiedFactorGraph(
+			svf: Svf4HeadingResult,
+			ori: AutoHeadingOriKotlinNet.InferenceResult,
+			svfYawDeg: DoubleArray,
+			svfValid: BooleanArray,
+			svfNodeInfo: DoubleArray,
+			svfTestNodeInfo: DoubleArray,
+			oriYawDeg: DoubleArray,
+			oriZeroFirmDeg: DoubleArray,
+			oriZeroFirmMask: BooleanArray,
+			oriSigmaDeg: DoubleArray,
+			oriRoomZeroFirmDeg: Double,
+			oriMedianZeroFirmDeg: Double,
+			svfBandOk: Boolean,
+			hasSvfRoom: Boolean,
+			activeCount: Int,
+			svfRoomMed: Double,
+			tstAcRms: Double,
+			calLocked: Boolean,
+			recentSvfVeto: BooleanArray?,
+			timeSinceUprightS: Double,
+			edgeLocalOppose: BooleanArray?,
+			dropWaist: Boolean,
+			dropLeftArm: Boolean,
+			dropRightArm: Boolean,
+			isSlotActive: (Int) -> Boolean,
+		): FusedHeadingResult {
+			val quietStanding = !svfBandOk && tstAcRms < 0.20
+			val svfStrongCorroborated = svfBandOk &&
+				activeCount >= 2 &&
+				abs(svfRoomMed) >= 12.0 &&
+				(svfRoomMed * oriRoomZeroFirmDeg > 0.0)
+			val roomUncorr = !svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0
+
+			val nodeEdgeInfo = DoubleArray(NUM_IMUS)
+			val nodeTestInfo = DoubleArray(NUM_IMUS)
+			val svfEdgeValid = BooleanArray(NUM_IMUS)
+			val vetoed = BooleanArray(NUM_IMUS)
+			val edgeOpp = BooleanArray(NUM_IMUS)
+			val agreeDeg = DoubleArray(NUM_IMUS)
+			val sameSign = BooleanArray(NUM_IMUS)
+			val agreeOk = BooleanArray(NUM_IMUS)
+			val sameSignMin4 = BooleanArray(NUM_IMUS)
+			val oriAgrees = BooleanArray(NUM_IMUS)
+			val isPostSitRescue = BooleanArray(NUM_IMUS)
+			val oriRoomW = DoubleArray(NUM_IMUS)
+			val oriRoomTarget = DoubleArray(NUM_IMUS)
+			val zeroPriorW = DoubleArray(NUM_IMUS) { 1e-4 }
+
+			var nOriRoomSvfNodes = 0
+			for (k in 0 until NUM_IMUS) {
+				val eInfo = if (k == 0) svf.chInfo else svfNodeInfo[k]
+				val tInfo = if (k == 0) svf.chInfo else svfTestNodeInfo[k]
+				nodeEdgeInfo[k] = eInfo
+				nodeTestInfo[k] = tInfo
+				svfEdgeValid[k] = svfValid[k] && svfBandOk && (eInfo >= MIN_EDGE_INFO) && (k != 0 || svfNodeInfo[0] >= MIN_EDGE_INFO * 0.5)
+				vetoed[k] = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
+				edgeOpp[k] = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
+				agreeDeg[k] = abs(wrapDeg(svfYawDeg[k] - oriYawDeg[k]))
+				sameSign[k] = (svfYawDeg[k] * oriYawDeg[k]) > 0.0
+				agreeOk[k] = agreeDeg[k] <= 8.0 && (oriZeroFirmMask[k] || abs(svfYawDeg[k]) >= 3.2)
+				sameSignMin4[k] = sameSign[k] && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 4.0
+				oriAgrees[k] = agreeOk[k] || sameSignMin4[k]
+				// Post-sit SVF4 rescue activates ONLY when TinyOri is still stale or disagreeing
+				isPostSitRescue[k] = !oriAgrees[k] &&
+					calLocked &&
+					svfEdgeValid[k] &&
+					timeSinceUprightS <= POST_SIT_RESCUE_WINDOW_S &&
+					tInfo >= POST_SIT_MIN_INFO &&
+					abs(svfYawDeg[k]) >= POST_SIT_MIN_DRIFT_DEG
+
+				if (!isSlotActive(k)) {
+					zeroPriorW[k] = 1.0
+					continue
+				}
+				if (svfEdgeValid[k]) {
+					val temperingTowardZero = oriAgrees[k] && abs(oriYawDeg[k]) < abs(svfYawDeg[k])
+					val vetoBlockOri = (vetoed[k] || edgeOpp[k]) && !temperingTowardZero
+					val allowOri = !vetoBlockOri &&
+						!isPostSitRescue[k] &&
+						!(abs(svfYawDeg[k]) >= 18.0 && oriSigmaDeg[k] > 14.0) &&
+						(
+							oriAgrees[k] ||
+								(sameSign[k] && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 3.0 && abs(oriYawDeg[k]) <= abs(svfYawDeg[k]) + 2.0)
+							)
+					if (allowOri) {
+						val sigEff = max(oriSigmaDeg[k], 2.5)
+						val aRat = agreeDeg[k] / 8.0
+						val baseGain = if (k >= 7) 7.5 else 5.5
+						val atten = if (k >= 7 && sameSignMin4[k]) 0.15 else 0.50
+						val edgeFade = if (!sameSignMin4[k] && agreeDeg[k] > 6.0) {
+							((8.0 - agreeDeg[k]) / 2.0).coerceIn(0.0, 1.0)
+						} else {
+							1.0
+						}
+						oriRoomW[k] = (baseGain / (sigEff * sigEff)).coerceIn(0.10, 0.95) * edgeFade / (1.0 + atten * aRat * aRat)
+						oriRoomTarget[k] = oriYawDeg[k]
+						nOriRoomSvfNodes++
+					}
+				} else if (!quietStanding && !vetoed[k] && !edgeOpp[k]) {
+					val directOpp = (svfEdgeValid[k] && agreeDeg[k] > 8.0) || edgeOpp[k]
+					if (!directOpp) {
+						if (!roomUncorr && oriZeroFirmMask[k]) {
+							val sigEff = max(oriSigmaDeg[k], 2.5)
+							oriRoomW[k] = (4.5 / (sigEff * sigEff)).coerceIn(0.15, 0.70)
+							oriRoomTarget[k] = oriZeroFirmDeg[k]
+						} else if (svfStrongCorroborated) {
+							oriRoomW[k] = 0.70
+							oriRoomTarget[k] = svfRoomMed
+						} else if (!svfBandOk && tstAcRms > 1.25 && oriZeroFirmMask[k]) {
+							oriRoomW[k] = 1.0
+							oriRoomTarget[k] = oriZeroFirmDeg[k]
+						} else {
+							zeroPriorW[k] = 0.80
+						}
+					} else {
+						zeroPriorW[k] = 1.0
+					}
+				} else {
+					zeroPriorW[k] = 1.0
+				}
+			}
+
+			val roomSigEff = max(ori.roomSigDeg, 2.5)
+			// Precompute SVF4 anchor & edge precision weights inside the joint graph
+			val chNodeInfo = svfNodeInfo[IkDefaults.IMU_CHEST]
+			val svfChActive = svfBandOk && svf.maskObs[IkDefaults.IMU_CHEST] && chNodeInfo >= MIN_EDGE_INFO * 0.5
+			val svfChW = if (svfChActive) {
+				val chInfEff = if (calLocked && svf.calChInfo > 0.0) {
+					2.0 * chNodeInfo * svf.calChInfo / max(1.0, chNodeInfo + svf.calChInfo)
+				} else {
+					chNodeInfo
+				}
+				(chInfEff / 240.0).coerceIn(0.35, 3.0)
+			} else {
+				0.0
+			}
+			val nEdges = min(svf.edgeOk.size, IkDefaults.TOTAL_EDGE_SLOTS)
+			val svfEdgeW = DoubleArray(nEdges)
+			val svfEdgeDeg = DoubleArray(nEdges)
+			if (svfBandOk) {
+				for (e in 0 until nEdges) {
+					if (!svf.edgeOk[e]) continue
+					if (!isEdgeActiveForTopology(e, dropWaist, dropLeftArm, dropRightArm)) continue
+					val tInf = svf.edgeTstInfo.getOrNull(e)?.takeIf { it > 0.0 } ?: 500.0
+					val cInf = svf.edgeCalInfo.getOrNull(e)?.takeIf { it > 0.0 } ?: tInf
+					val ih = if (calLocked) 2.0 * tInf * cInf / max(1.0, tInf + cInf) else tInf
+					val rE = (svf.edgeR.getOrNull(e)?.takeIf { it > 0.0 } ?: 0.90).coerceIn(0.5, 0.999)
+					val qR = ((rE - 0.50) / 0.45).coerceIn(0.35, 1.0)
+					svfEdgeW[e] = when (e) {
+						6, 7 -> (ih / 620.0).coerceIn(0.20, 0.90) * qR
+						4, 5 -> (ih / 220.0).coerceIn(0.45, 3.2) * qR
+						else -> (ih / 220.0).coerceIn(0.45, 3.8) * qR
+					}
+					svfEdgeDeg[e] = wrapDeg(svf.dNetRad[e] * RAD_TO_DEG)
+				}
+			}
+
+			// Normalize correlated TinyOri unary room weights separately on torso+legs (0..6) vs arms (7..8)
+			// so torso nodes cannot outvote 1 HMD->CHEST anchor while CHEST & arms keep proportional TinyOri damping.
+			if (nOriRoomSvfNodes > 0) {
+				var sumTorsoLegW = 0.0
+				for (k in 0..6) {
+					if (svfEdgeValid[k] && oriRoomW[k] > 0.0) {
+						sumTorsoLegW += oriRoomW[k]
+					}
+				}
+				val maxTorsoLegRoomW = (3.6 / (roomSigEff * roomSigEff)).coerceIn(0.10, 0.55)
+				if (sumTorsoLegW > maxTorsoLegRoomW && sumTorsoLegW > 1e-9) {
+					val scale = maxTorsoLegRoomW / sumTorsoLegW
+					for (k in 0..6) {
+						if (svfEdgeValid[k] && oriRoomW[k] > 0.0) oriRoomW[k] *= scale
+					}
+				}
+				if (svfChActive && svfEdgeValid[IkDefaults.IMU_CHEST] && oriRoomW[IkDefaults.IMU_CHEST] > 0.0 && oriAgrees[IkDefaults.IMU_CHEST]) {
+					val chTargetRatioW = (0.19 * svfChW).coerceIn(0.12, 0.55)
+					if (oriRoomW[IkDefaults.IMU_CHEST] < chTargetRatioW) {
+						oriRoomW[IkDefaults.IMU_CHEST] = chTargetRatioW
+					}
+				}
+				var sumArmAdjusted = 0.0
+				for (k in 7..8) {
+					if (svfEdgeValid[k] && oriRoomW[k] > 0.0) {
+						if (sameSignMin4[k]) {
+							val eArm = k - 1
+							val wEdgeArm = if (eArm < nEdges) svfEdgeW[eArm] else 0.0
+							val svfFrac = 0.80 * ((nodeEdgeInfo[k] - MIN_EDGE_INFO) / 450.0).coerceIn(0.0, 1.0)
+							if (wEdgeArm > 0.0 && svfFrac > 1e-3) {
+								val ratio = ((1.0 - svfFrac) / svfFrac).coerceIn(0.25, 1.25)
+								val armWant = (wEdgeArm * ratio).coerceIn(0.15, 1.15)
+								if (oriRoomW[k] < armWant) oriRoomW[k] = armWant
+							}
+						}
+						sumArmAdjusted += oriRoomW[k]
+					}
+				}
+				val maxArmRoomW = max(1.10, 7.0 / (roomSigEff * roomSigEff)).coerceIn(1.10, 1.80)
+				if (sumArmAdjusted > maxArmRoomW && sumArmAdjusted > 1e-9) {
+					val armScale = maxArmRoomW / sumArmAdjusted
+					for (k in 7..8) {
+						if (svfEdgeValid[k] && oriRoomW[k] > 0.0) oriRoomW[k] *= armScale
+					}
+				}
+			}
+
+			// Safety-gated & correlation-normalized TinyOri relative-to-HIP factors (j in 1..8)
+			val oriRelW = DoubleArray(NUM_IMUS)
+			val oriRelTarget = DoubleArray(NUM_IMUS)
+			if (!quietStanding) {
+				var sumRelW = 0.0
+				for (j in 1 until NUM_IMUS) {
+					if (!isSlotActive(j) || vetoed[j] || vetoed[0] || edgeOpp[j] || isPostSitRescue[j] || isPostSitRescue[0]) continue
+					val relOri = wrapDeg(oriYawDeg[j] - oriYawDeg[0])
+					if (svfBandOk) {
+						if (svf.maskObs[j] && svf.maskObs[0] && nodeEdgeInfo[j] >= MIN_EDGE_INFO) {
+							val relSvf = wrapDeg(svfYawDeg[j] - svfYawDeg[0])
+							val relDiff = abs(wrapDeg(relOri - relSvf))
+							if (relDiff <= 8.0 && (oriZeroFirmMask[j] || abs(svfYawDeg[j]) >= 3.2)) {
+								val sigRel = max(ori.relSigDeg[j - 1], 2.5)
+								val rRat = relDiff / 8.0
+								val wRel = (2.0 / (sigRel * sigRel)).coerceIn(0.03, 0.25) / (1.0 + 0.5 * rRat * rRat)
+								oriRelW[j] = wRel
+								oriRelTarget[j] = relOri
+								sumRelW += wRel
+							}
+						}
+					} else if (tstAcRms > 1.25 && (oriZeroFirmMask[j] || oriZeroFirmMask[0])) {
+						val relZf = wrapDeg(oriZeroFirmDeg[j] - oriZeroFirmDeg[0])
+						val sigRel = max(ori.relSigDeg[j - 1], 2.5)
+						oriRelW[j] = (3.5 / (sigRel * sigRel)).coerceIn(0.06, 0.55)
+						oriRelTarget[j] = relZf
+					}
+				}
+				if (svfBandOk && sumRelW > 1e-9) {
+					val maxTotalRelW = (3.0 / (roomSigEff * roomSigEff)).coerceIn(0.08, 0.45)
+					if (sumRelW > maxTotalRelW) {
+						val relScale = maxTotalRelW / sumRelW
+						for (j in 1 until NUM_IMUS) oriRelW[j] *= relScale
+					}
+				}
+			}
+
+			// Solve Unified 9-Variable Circular Factor Graph on S^1 (6 Cauchy-IRLS Gauss-Newton steps)
+			val theta = DoubleArray(NUM_IMUS) { k ->
+				when {
+					!isSlotActive(k) -> 0.0
+					svfBandOk && svf.maskObs[k] -> svfYawDeg[k]
+					oriRoomW[k] > 0.0 -> oriRoomTarget[k]
+					else -> 0.0
+				}
+			}
+			val hMat = DoubleArray(NUM_IMUS * NUM_IMUS)
+			val lMat = DoubleArray(NUM_IMUS * NUM_IMUS)
+			val rhsVec = DoubleArray(NUM_IMUS)
+			val dxVec = DoubleArray(NUM_IMUS)
+
+			for (it in 0 until 6) {
+				hMat.fill(0.0)
+				rhsVec.fill(0.0)
+
+				// Weak gauge & dropped-slot constraints
+				for (k in 0 until NUM_IMUS) {
+					if (!isSlotActive(k)) {
+						hMat[k * NUM_IMUS + k] = 1.0
+					} else {
+						val wz = zeroPriorW[k]
+						val rz = wrapDeg(theta[k])
+						hMat[k * NUM_IMUS + k] += wz
+						rhsVec[k] -= wz * rz
+					}
+				}
+
+				// 1. SVF4 dual-band CHEST(2) -> HMD anchor factor
+				if (svfChActive) {
+					val r = wrapDeg(theta[IkDefaults.IMU_CHEST] - svfYawDeg[IkDefaults.IMU_CHEST])
+					val w = svfChW / (1.0 + (r / 8.0) * (r / 8.0))
+					hMat[IkDefaults.IMU_CHEST * NUM_IMUS + IkDefaults.IMU_CHEST] += w
+					rhsVec[IkDefaults.IMU_CHEST] -= w * r
+				}
+
+				// 2. SVF4 kinematic edges connecting anchored components (including simultaneous E8 HIP<->CHEST)
+				for (ed in OnlineStrapSelfID.ALL_EDGES) {
+					val e = ed.index
+					if (e >= nEdges || svfEdgeW[e] <= 0.0) continue
+					val p = ed.parent
+					val c = ed.child
+					if (!isSlotActive(p) || !isSlotActive(c) || !svfValid[p] || !svfValid[c]) continue
+					val r = wrapDeg(theta[c] - theta[p] - svfEdgeDeg[e])
+					val w = svfEdgeW[e] / (1.0 + (r / 6.0) * (r / 6.0))
+					hMat[c * NUM_IMUS + c] += w
+					hMat[p * NUM_IMUS + p] += w
+					hMat[p * NUM_IMUS + c] -= w
+					hMat[c * NUM_IMUS + p] -= w
+					rhsVec[c] -= w * r
+					rhsVec[p] += w * r
+				}
+
+				// 3. Safety-gated TinyOri unary room factors (wider Cauchy window on corroborated CHEST/arms for linear blending)
+				for (k in 0 until NUM_IMUS) {
+					val baseW = oriRoomW[k]
+					if (baseW <= 0.0 || !isSlotActive(k)) continue
+					val r = wrapDeg(theta[k] - oriRoomTarget[k])
+					val oriScale = if ((k == IkDefaults.IMU_CHEST || k >= 7) && oriAgrees[k]) 16.0 else 8.0
+					val w = baseW / (1.0 + (r / oriScale) * (r / oriScale))
+					hMat[k * NUM_IMUS + k] += w
+					rhsVec[k] -= w * r
+				}
+
+				// 4. Safety-gated TinyOri relative-to-HIP factors
+				for (j in 1 until NUM_IMUS) {
+					val baseW = oriRelW[j]
+					if (baseW <= 0.0 || !isSlotActive(j) || !isSlotActive(0)) continue
+					val r = wrapDeg(theta[j] - theta[0] - oriRelTarget[j])
+					val w = baseW / (1.0 + (r / 6.0) * (r / 6.0))
+					hMat[j * NUM_IMUS + j] += w
+					hMat[0] += w
+					hMat[0 * NUM_IMUS + j] -= w
+					hMat[j * NUM_IMUS + 0] -= w
+					rhsVec[j] -= w * r
+					rhsVec[0] += w * r
+				}
+
+				if (!IkMath.solveSpdCholeskyInPlace(NUM_IMUS, hMat, rhsVec, dxVec, lMat, regEps = 1e-9)) break
+				var maxStep = 0.0
+				for (k in 0 until NUM_IMUS) {
+					if (isSlotActive(k)) {
+						val d = dxVec[k].coerceIn(-20.0, 20.0)
+						theta[k] = wrapDeg(theta[k] + d)
+						maxStep = max(maxStep, abs(d))
+					}
+				}
+				if (maxStep < 1e-4) break
+			}
+
+			if (dropWaist) {
+				theta[IkDefaults.IMU_WAIST] = theta[IkDefaults.IMU_HIP]
+			}
+
+			val fusObs = DoubleArray(NUM_IMUS) { k -> theta[k] }
+			val fusSafe = DoubleArray(NUM_IMUS)
+			val maskSafe = BooleanArray(NUM_IMUS)
+
+			// Post-graph C1-continuous safety & deadband envelope
+			for (k in 0 until NUM_IMUS) {
+				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
+				if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
+				if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
+
+				val directSvfOppose = (svfEdgeValid[k] && agreeDeg[k] > 8.0) || edgeOpp[k]
+				val oriFallbackSafe = if (roomUncorr) {
+					if (!quietStanding && !vetoed[k] && !directSvfOppose) {
+						val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
+						val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
+						var cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
+						if (abs(cand) > 0.25 && (abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2)) {
+							if (baseRoom == 0.0 && abs(relOnly) <= 2.5) 0.0 else cand
+						} else {
+							0.0
+						}
+					} else {
+						0.0
+					}
+				} else if (oriZeroFirmMask[k] && !vetoed[k] && !directSvfOppose) {
+					oriZeroFirmDeg[k]
+				} else {
+					0.0
+				}
+
+				if (svfEdgeValid[k]) {
+					val eInfo = nodeEdgeInfo[k]
+					val effInfo = if (k == 0 || k == 2) eInfo * 1.45 else eInfo
+					val svfConf = if (k <= 2) {
+						((effInfo - MIN_EDGE_INFO) / 101.25).coerceIn(0.0, 1.0)
+					} else {
+						((effInfo - 250.0) / 31.25).coerceIn(0.0, 1.0)
+					}
+					var cand = fusObs[k]
+					if (agreeDeg[k] > 8.0 && sameSign[k] && abs(cand) > abs(svfYawDeg[k])) {
+						cand = svfYawDeg[k]
+					}
+					val svfSafeK = if (oriAgrees[k]) {
+						softRampDeg(cand)
+					} else if (isPostSitRescue[k] && svfConf >= 0.99) {
+						cand
+					} else if (abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
+						svfYawDeg[k]
+					} else if (sameSign[k] && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 3.0) {
+						val baseMin = ((min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) - 3.0) / 1.0).coerceIn(0.0, 1.0)
+						baseMin * softRampDeg(cand)
+					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
+						val cappedYawDeg = if (abs(oriZeroFirmDeg[k]) > abs(svfYawDeg[k])) svfYawDeg[k] else oriZeroFirmDeg[k]
+						softRampDeg(cappedYawDeg)
+					} else {
+						0.0
+					}
+					fusSafe[k] = (1.0 - svfConf) * oriFallbackSafe + svfConf * svfSafeK
+				} else {
+					fusSafe[k] = oriFallbackSafe
+				}
+			}
+
+			if (dropWaist) {
+				fusObs[IkDefaults.IMU_WAIST] = fusObs[IkDefaults.IMU_HIP]
+				fusSafe[IkDefaults.IMU_WAIST] = fusSafe[IkDefaults.IMU_HIP]
+			}
+			for (k in 0 until NUM_IMUS) {
+				maskSafe[k] = abs(fusSafe[k]) > 0.25
+			}
+			return FusedHeadingResult(fusObs, fusSafe, maskSafe, svfBandOk)
+		}
 	}
 
 	@Volatile
@@ -558,8 +1235,12 @@ class AutoHeadingRecovery(
 	private val ringAf = DoubleArray(RING_25HZ_CAP * NUM_IMUS * 3)
 	private val ringKf = DoubleArray(RING_25HZ_CAP * NUM_IMUS * 9)
 	private val ringAhf = DoubleArray(RING_25HZ_CAP * 3)
+	private val ringAComCh = DoubleArray(RING_25HZ_CAP * 3)
+	private val ringKComCh = DoubleArray(RING_25HZ_CAP * 9)
+	private val ringAhCom = DoubleArray(RING_25HZ_CAP * 3)
 	private val ringUp = BooleanArray(RING_25HZ_CAP)
 	private val ringWh = DoubleArray(RING_25HZ_CAP)
+	private val ringComOk = BooleanArray(RING_25HZ_CAP)
 	private var ring25Write = 0
 	private var ring25Count = 0
 
@@ -610,8 +1291,12 @@ class AutoHeadingRecovery(
 	private val wsAf = DoubleArray(RING_25HZ_CAP * 27)
 	private val wsKf = DoubleArray(RING_25HZ_CAP * 81)
 	private val wsAhf = DoubleArray(RING_25HZ_CAP * 3)
+	private val wsAComCh = DoubleArray(RING_25HZ_CAP * 3)
+	private val wsKComCh = DoubleArray(RING_25HZ_CAP * 9)
+	private val wsAhCom = DoubleArray(RING_25HZ_CAP * 3)
 	private val wsUp = BooleanArray(RING_25HZ_CAP)
 	private val wsWh = DoubleArray(RING_25HZ_CAP)
+	private val wsComOk = BooleanArray(RING_25HZ_CAP)
 	private val wsMb = BooleanArray(RING_25HZ_CAP)
 	private val wsAcXz2 = DoubleArray(RING_25HZ_CAP)
 	private val wsApX = DoubleArray(RING_25HZ_CAP)
@@ -974,7 +1659,7 @@ class AutoHeadingRecovery(
 			)
 		}
 
-		// 25 Hz SVF4 buffer capture (reusing OnlineStrapSelfID's filtered a_f, K_f, ah_f)
+		// 25 Hz SVF4 buffer capture (reusing OnlineStrapSelfID's filtered a_f, K_f, ah_f and < 1 Hz CoM signals)
 		if (strapId.svfValid && (last25HzNs == 0L || (nowNs - last25HzNs) >= 39_000_000L)) {
 			last25HzNs = nowNs
 			val acx = strapId.aF[2 * 3 + 0]
@@ -1241,8 +1926,12 @@ class AutoHeadingRecovery(
 			System.arraycopy(af, 0, ringAf, slot * 27, 27)
 			System.arraycopy(kf, 0, ringKf, slot * 81, 81)
 			System.arraycopy(ahf, 0, ringAhf, slot * 3, 3)
+			System.arraycopy(strapId.aComCh, 0, ringAComCh, slot * 3, 3)
+			System.arraycopy(strapId.kComCh, 0, ringKComCh, slot * 9, 9)
+			System.arraycopy(strapId.ahCom, 0, ringAhCom, slot * 3, 3)
 			ringUp[slot] = upright
 			ringWh[slot] = hmdOmegaDegS
+			ringComOk[slot] = strapId.comValid
 			ring25Write++
 			if (ring25Count < RING_25HZ_CAP) ring25Count++
 
@@ -1362,8 +2051,12 @@ class AutoHeadingRecovery(
 				System.arraycopy(ringAf, s * 27, wsAf, i * 27, 27)
 				System.arraycopy(ringKf, s * 81, wsKf, i * 81, 81)
 				System.arraycopy(ringAhf, s * 3, wsAhf, i * 3, 3)
+				System.arraycopy(ringAComCh, s * 3, wsAComCh, i * 3, 3)
+				System.arraycopy(ringKComCh, s * 9, wsKComCh, i * 9, 9)
+				System.arraycopy(ringAhCom, s * 3, wsAhCom, i * 3, 3)
 				wsUp[i] = ringUp[s]
 				wsWh[i] = ringWh[s]
+				wsComOk[i] = ringComOk[s]
 			}
 			hadMotion = motionSinceLastInfer
 			nowRingSnapS = monotonic5HzTicks * SAMPLE_DT_5
@@ -1400,8 +2093,12 @@ class AutoHeadingRecovery(
 					System.arraycopy(wsAf, off25 * 27, wsAf, 0, postLen25 * 27)
 					System.arraycopy(wsKf, off25 * 81, wsKf, 0, postLen25 * 81)
 					System.arraycopy(wsAhf, off25 * 3, wsAhf, 0, postLen25 * 3)
+					System.arraycopy(wsAComCh, off25 * 3, wsAComCh, 0, postLen25 * 3)
+					System.arraycopy(wsKComCh, off25 * 9, wsKComCh, 0, postLen25 * 9)
+					System.arraycopy(wsAhCom, off25 * 3, wsAhCom, 0, postLen25 * 3)
 					System.arraycopy(wsUp, off25, wsUp, 0, postLen25)
 					System.arraycopy(wsWh, off25, wsWh, 0, postLen25)
+					System.arraycopy(wsComOk, off25, wsComOk, 0, postLen25)
 					effN25 = postLen25
 					upFrac = tailUpFrac
 				}
@@ -1496,13 +2193,16 @@ class AutoHeadingRecovery(
 
 		val tstAcRms: Double
 		val rawEdge: RawEdgeYaws?
+		val rawCom: ComAlignResult?
 		if (effN25 >= 25) {
 			val (effMask, acRms) = burstTrimmedMaskAndAcRms(effN25, wsAf, wsUp)
 			tstAcRms = acRms
 			rawEdge = computeRawEdgeYaws(effN25, wsAf, wsKf, wsAhf, effMask, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap, wsWh)
+			rawCom = computeRawChestCoMYaw(effN25, effMask)
 		} else {
 			tstAcRms = 0.0
 			rawEdge = null
+			rawCom = null
 		}
 		val inferMs = (System.nanoTime() - t0) * 1e-6
 
@@ -1584,7 +2284,7 @@ class AutoHeadingRecovery(
 			}
 
 			val svf = if (rawEdge != null) {
-				buildPathPropSvf4Result(
+				buildFactorGraphSvf4Result(
 					dTst = rawEdge.dE,
 					infTst = rawEdge.infE,
 					rTst = rawEdge.rE,
@@ -1602,6 +2302,10 @@ class AutoHeadingRecovery(
 					dropWaist = dropWaistSnap,
 					dropLeftArm = dropLeftArmSnap,
 					dropRightArm = dropRightArmSnap,
+					dChComRad = rawCom?.dRad ?: 0.0,
+					infChCom = rawCom?.inf ?: 0.0,
+					rChCom = rawCom?.r ?: 0.0,
+					chComOk = rawCom?.ok ?: false,
 				)
 			} else {
 				Svf4HeadingResult(DoubleArray(NUM_IMUS), BooleanArray(NUM_IMUS), DoubleArray(NUM_IMUS), 0.0, 0.0, 0.0, 0.0)
@@ -1622,17 +2326,23 @@ class AutoHeadingRecovery(
 						}
 					}
 				}
-				// Preserve local edge-relative SVF4 veto even behind a weakly-excited ancestor edge.
+				// Preserve local edge-relative SVF4 veto even behind a weakly-excited or masked node without blaming CHEST on torso chords.
 				for (ed in OnlineStrapSelfID.ALL_EDGES) {
 					if (!isEdgeActiveForTopology(ed.index, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap)) continue
+					if (ed.index == IkDefaults.EDGE_HIP_CHEST_DIRECT && !dropWaistSnap && svf.edgeOk[0]) continue
 					if (ed.index < svf.edgeOk.size && svf.edgeOk[ed.index]) {
+						val oppNode = when (ed.index) {
+							IkDefaults.EDGE_HIP_CHEST_DIRECT -> IkDefaults.IMU_HIP
+							1 -> IkDefaults.IMU_WAIST
+							else -> ed.child
+						}
 						val relOri = wrapDeg(ori.corObsDeg[ed.child] - ori.corObsDeg[ed.parent])
 						val relSvf = wrapDeg(svf.dNetRad[ed.index] * RAD_TO_DEG)
 						if (abs(wrapDeg(relOri - relSvf)) > 8.0) {
-							edgeLocalOpposeBuf[ed.child] = true
-							lastSvfVetoClockS[ed.child] = nowRingS
-						} else if (!svf.maskObs[ed.child]) {
-							lastSvfVetoClockS[ed.child] = -1e9
+							edgeLocalOpposeBuf[oppNode] = true
+							lastSvfVetoClockS[oppNode] = nowRingS
+						} else if (!svf.maskObs[oppNode]) {
+							lastSvfVetoClockS[oppNode] = -1e9
 						}
 					}
 				}
@@ -1854,6 +2564,63 @@ class AutoHeadingRecovery(
 		val dCh: Double,
 		val infCh: Double,
 	)
+
+	private data class ComAlignResult(
+		val ok: Boolean,
+		val dRad: Double,
+		val inf: Double,
+		val r: Double,
+	)
+
+	private fun computeRawChestCoMYaw(
+		n25: Int,
+		up: BooleanArray,
+	): ComAlignResult {
+		if (n25 < COM_MIN_FRAMES) return ComAlignResult(false, 0.0, 0.0, 0.0)
+		val uch = strapId.uChHat
+		var k = 0
+		for (i in 0 until n25) {
+			if (!up[i] || !wsComOk[i] || wsWh[i] > 180.0) continue
+			val aOff = i * 3
+			val kOff = i * 9
+			wsApX[k] = wsAhCom[aOff + 0]
+			wsApZ[k] = wsAhCom[aOff + 2]
+			wsAcX[k] = wsAComCh[aOff + 0] + wsKComCh[kOff + 0] * uch[0] + wsKComCh[kOff + 1] * uch[1] + wsKComCh[kOff + 2] * uch[2]
+			wsAcZ[k] = wsAComCh[aOff + 2] + wsKComCh[kOff + 6] * uch[0] + wsKComCh[kOff + 7] * uch[1] + wsKComCh[kOff + 8] * uch[2]
+			k++
+		}
+		if (k < COM_MIN_FRAMES) return ComAlignResult(false, 0.0, 0.0, 0.0)
+		var ahSum = 0.0
+		var bodySum = 0.0
+		for (i in 0 until k) {
+			ahSum += wsApX[i] * wsApX[i] + wsApZ[i] * wsApZ[i]
+			bodySum += wsAcX[i] * wsAcX[i] + wsAcZ[i] * wsAcZ[i]
+		}
+		if (sqrt(ahSum / k) < COM_MIN_AH_RMS || sqrt(bodySum / k) < COM_MIN_BODY_RMS) {
+			return ComAlignResult(false, 0.0, 0.0, 0.0)
+		}
+		val (th, inf) = huber2dYawAlignInto(
+			wsApX,
+			wsApZ,
+			wsAcX,
+			wsAcZ,
+			k,
+			wsActIdx,
+			wsHubW,
+			deltaHub = COM_DELTA_HUB,
+			magThresh = COM_MAG_THRESH,
+		)
+		val ct = cos(th)
+		val st = sin(th)
+		for (m in 0 until k) {
+			val bx = wsAcX[m]
+			val bz = wsAcZ[m]
+			wsAcX[m] = ct * bx + st * bz
+			wsAcZ[m] = -st * bx + ct * bz
+		}
+		val r = vec2dPearsonR(wsApX, wsApZ, wsAcX, wsAcZ, k)
+		return ComAlignResult(inf >= COM_CH_MIN_INFO && r >= COM_CH_MIN_R, th, inf, r)
+	}
 
 	private fun computeRawEdgeYaws(
 		n25: Int,

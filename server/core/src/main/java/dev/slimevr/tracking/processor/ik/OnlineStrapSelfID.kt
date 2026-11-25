@@ -62,6 +62,13 @@ class OnlineStrapSelfID(
 		const val FC_HZ = 3.0
 		const val WC = 2.0 * PI * FC_HZ
 		const val WC2 = WC * WC
+		const val COM_LP_FC_HZ = 0.90
+		const val COM_LP_WC = 2.0 * PI * COM_LP_FC_HZ
+		const val COM_LP_WC2 = COM_LP_WC * COM_LP_WC
+		const val COM_HP_FC_HZ = 0.25
+		const val COM_HP_WC = 2.0 * PI * COM_HP_FC_HZ
+		const val COM_WARMUP_S = 2.0
+		const val AUX_E8_POST_LOCK_GRACE_S = 5.0
 		const val RESET_WARMUP_S = 1.5
 		const val MAX_DT_S = 0.15
 		const val MAX_ACC_MPS2 = 35.0
@@ -172,19 +179,39 @@ class OnlineStrapSelfID(
 	private val py3 = DoubleArray(3)
 	private val py4 = DoubleArray(3)
 
+	// Low-pass common-mode CoM band [0.25, 0.90] Hz state (15 channels: aCh(3), pNeck(3), rCh(9))
+	private val comChCount = 15
+	private val comXNow = DoubleArray(comChCount)
+	private val comXPrev = DoubleArray(comChCount)
+	private val comY1 = DoubleArray(comChCount)
+	private val comY2 = DoubleArray(comChCount)
+	private val comY3 = DoubleArray(comChCount)
+	private val comY4 = DoubleArray(comChCount)
+	private val comHp1 = DoubleArray(comChCount)
+	private val comHp2 = DoubleArray(comChCount)
+
 	// Latest filtered outputs (reused by AutoHeadingRecovery)
 	val aF = DoubleArray(NUM_TRACKERS * 3)
 	val kF = DoubleArray(NUM_TRACKERS * 9)
 	val rAdjLatest = DoubleArray(NUM_TRACKERS * 9)
 	val ahF = DoubleArray(3)
 	val pHmdLatest = DoubleArray(3)
+	val aComCh = DoubleArray(3)
+	val ahCom = DoubleArray(3)
+	val kComCh = DoubleArray(9)
 
 	@Volatile
 	var svfValid: Boolean = false
 		private set
 
+	@Volatile
+	var comValid: Boolean = false
+		private set
+
 	private var svfInitialized: Boolean = false
 	private var warmupRemainingS: Double = RESET_WARMUP_S
+	private var comWarmupRemainingS: Double = COM_WARMUP_S
+	private var auxE8PostLockRemainingS: Double = AUX_E8_POST_LOCK_GRACE_S
 	private var lastTickNs: Long = 0L
 	private var elapsedS: Double = 0.0
 	private var nextSolveAtS: Double = 1.0
@@ -531,6 +558,15 @@ class OnlineStrapSelfID(
 		else -> false
 	}
 
+	/**
+	 * All kinematic edges solved online: activates direct `HIP->CHEST` (`E8`) as an auxiliary loop chord
+	 * even when `WAIST` is connected (`7T`/`9T`), without altering [isEdgeActive] `8/8` / YAML / reporting parity.
+	 */
+	fun isEdgeSolved(e: Int): Boolean = when (e) {
+		IkDefaults.EDGE_HIP_CHEST_DIRECT -> true
+		else -> isEdgeActive(e)
+	}
+
 	fun setActiveTopology(waist: Boolean, leftArm: Boolean, rightArm: Boolean) {
 		hasWaist = waist
 		hasLeftArm = leftArm
@@ -553,18 +589,27 @@ class OnlineStrapSelfID(
 
 	fun isLockedGreen(): Boolean = sessionLockedGreen && isAllGreen() && !anyActiveEdgeVerifying()
 
-	/**
-	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
-	 */
-	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
+	private fun resetFilterState(warmupS: Double) {
 		svfInitialized = false
 		svfValid = false
 		warmupRemainingS = warmupS
+		comValid = false
+		comWarmupRemainingS = COM_WARMUP_S
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
 		hasPrevHmdOmegaQ = false
 		hmdInstOmegaDegS = 0.0
+		aComCh.fill(0.0)
+		ahCom.fill(0.0)
+		kComCh.fill(0.0)
+	}
+
+	/**
+	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
+	 */
+	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
+		resetFilterState(warmupS)
 	}
 
 	/**
@@ -576,14 +621,8 @@ class OnlineStrapSelfID(
 	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
 		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
-		svfInitialized = false
-		svfValid = false
-		warmupRemainingS = RESET_WARMUP_S
-		hasHmdVelAnchor = false
-		hmdSpdLatest = 0.0
-		hmdRotDegSLatest = 0.0
-		hasPrevHmdOmegaQ = false
-		hmdInstOmegaDegS = 0.0
+		resetFilterState(RESET_WARMUP_S)
+		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
 		histCount = 0
 		histWrite = 0
 		sessionLockedGreen = false
@@ -646,14 +685,8 @@ class OnlineStrapSelfID(
 
 	/** Full cold reset ("I moved my straps" button). */
 	fun resetCold(skeleton: HumanSkeleton? = null) {
-		svfInitialized = false
-		svfValid = false
-		warmupRemainingS = RESET_WARMUP_S
-		hasHmdVelAnchor = false
-		hmdSpdLatest = 0.0
-		hmdRotDegSLatest = 0.0
-		hasPrevHmdOmegaQ = false
-		hmdInstOmegaDegS = 0.0
+		resetFilterState(RESET_WARMUP_S)
+		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
 		yStandRef = 0.0
 		yStandRefSamples = 0
 		warmStarted = false
@@ -914,13 +947,15 @@ class OnlineStrapSelfID(
 		qHmd: Quaternion?,
 		hmdAgeMs: Double,
 	): Boolean {
+		val resetFilter = !svfInitialized || dt <= 0.0 || dt > MAX_DT_S
+
 		// Shift HMD position to cervical neck base when qHmd is available so pure head rotation does not create fake linear acceleration
 		if (qHmd != null) {
 			quatToRowMajor3x3(qHmd, rHmdScratch, 0)
 			pHmdSvf[0] = pHmdLatest[0] + headShiftM * rHmdScratch[2] - neckLengthM * rHmdScratch[1]
 			pHmdSvf[1] = pHmdLatest[1] + headShiftM * rHmdScratch[5] - neckLengthM * rHmdScratch[4]
 			pHmdSvf[2] = pHmdLatest[2] + headShiftM * rHmdScratch[8] - neckLengthM * rHmdScratch[7]
-			if (!svfInitialized || dt <= 0.0 || dt > MAX_DT_S || !hasPrevHmdOmegaQ) {
+			if (resetFilter || !hasPrevHmdOmegaQ) {
 				prevHmdOmegaQ = qHmd
 				hasPrevHmdOmegaQ = true
 				hmdInstOmegaDegS = 0.0
@@ -938,7 +973,16 @@ class OnlineStrapSelfID(
 			hmdInstOmegaDegS = 0.0
 		}
 
-		if (!svfInitialized || dt <= 0.0 || dt > MAX_DT_S) {
+		// Pack 15 CoM bandpass inputs: world CHEST(2) accel, cervical p_neck(HMD), and CHEST R_adj
+		val chBase = 2 * CHANNELS_PER_TRACKER
+		for (i in 0 until 3) {
+			val av = xNow[chBase + i]
+			comXNow[i] = if (av.isFinite()) av else 0.0
+			comXNow[3 + i] = pHmdSvf[i]
+		}
+		System.arraycopy(xNow, chBase + 3, comXNow, 6, 9)
+
+		if (resetFilter) {
 			System.arraycopy(xNow, 0, xPrev, 0, totalCh)
 			System.arraycopy(xNow, 0, y1, 0, totalCh)
 			System.arraycopy(xNow, 0, y2, 0, totalCh)
@@ -953,9 +997,27 @@ class OnlineStrapSelfID(
 				py4[i] = v
 				ahF[i] = 0.0
 			}
+			System.arraycopy(comXNow, 0, comXPrev, 0, comChCount)
+			System.arraycopy(comXNow, 0, comY1, 0, comChCount)
+			System.arraycopy(comXNow, 0, comY2, 0, comChCount)
+			System.arraycopy(comXNow, 0, comY3, 0, comChCount)
+			System.arraycopy(comXNow, 0, comY4, 0, comChCount)
+			for (i in 0 until 3) {
+				comHp1[i] = comXNow[i]
+				comHp2[i] = 0.0
+			}
+			for (i in 3 until comChCount) {
+				comHp1[i] = 0.0
+				comHp2[i] = 0.0
+			}
+			aComCh.fill(0.0)
+			ahCom.fill(0.0)
+			kComCh.fill(0.0)
 			svfInitialized = true
 			svfValid = false
+			comValid = false
 			warmupRemainingS = RESET_WARMUP_S
+			comWarmupRemainingS = COM_WARMUP_S
 			return false
 		}
 
@@ -994,6 +1056,44 @@ class OnlineStrapSelfID(
 			ahF[i] = WC2 * (py2[i] - 2.0 * py3[i] + py4[i])
 		}
 
+		// Exact [0.25, 0.90] Hz CoM bandpass step (LP4 @ 0.90 Hz + HP2 @ 0.25 Hz, zero allocations)
+		val ac = COM_LP_WC * dt
+		val ec = exp(-ac)
+		val ac2 = 0.5 * ac * ac
+		val ac3 = ac2 * ac / 3.0
+		val eh = exp(-COM_HP_WC * dt)
+		val oneMinusEh = 1.0 - eh
+		for (i in 0 until comChCount) {
+			val xn = comXNow[i]
+			val u = 0.5 * (comXPrev[i] + xn)
+			comXPrev[i] = xn
+			val e1 = comY1[i] - u
+			val e2 = comY2[i] - u
+			val e3 = comY3[i] - u
+			val e4 = comY4[i] - u
+			val ny1 = u + ec * e1
+			val ny2 = u + ec * (e2 + ac * e1)
+			val ny3 = u + ec * (e3 + ac * e2 + ac2 * e1)
+			val ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
+			comY1[i] = ny1
+			comY2[i] = ny2
+			comY3[i] = ny3
+			comY4[i] = ny4
+
+			val hpIn = if (i < 3) ny4 else COM_LP_WC2 * (ny2 - 2.0 * ny3 + ny4)
+			val hp1 = eh * comHp1[i] + oneMinusEh * hpIn
+			val h1 = hpIn - hp1
+			val hp2 = eh * comHp2[i] + oneMinusEh * h1
+			comHp1[i] = hp1
+			comHp2[i] = hp2
+			val bp = h1 - hp2
+			when {
+				i < 3 -> aComCh[i] = bp
+				i < 6 -> ahCom[i - 3] = bp
+				else -> kComCh[i - 6] = bp
+			}
+		}
+
 		// Extract a_f and K_f
 		for (t in 0 until NUM_TRACKERS) {
 			val base = t * CHANNELS_PER_TRACKER
@@ -1009,6 +1109,10 @@ class OnlineStrapSelfID(
 		}
 
 		elapsedS += dt
+		if (comWarmupRemainingS > 0.0) {
+			comWarmupRemainingS = max(0.0, comWarmupRemainingS - dt)
+		}
+		comValid = (comWarmupRemainingS <= 0.0)
 		if (warmupRemainingS > 0.0) {
 			warmupRemainingS = max(0.0, warmupRemainingS - dt)
 			if (warmupRemainingS > 0.0) {
@@ -1090,10 +1194,12 @@ class OnlineStrapSelfID(
 			kFrob[t] = sqrt(kSq)
 		}
 
-		// Rate-invariant dt-weighted Gram updates across active edges (with per-edge EIV excitation gate)
+		// Rate-invariant dt-weighted Gram updates across solved edges (including auxiliary HIP->CHEST chord)
 		for (ed in ALL_EDGES) {
 			val edgeIdx = ed.index
-			if (!isEdgeActive(edgeIdx)) continue
+			if (!isEdgeSolved(edgeIdx)) continue
+			val isReportedEdge = isEdgeActive(edgeIdx)
+			if (!isReportedEdge && allLockedNow && auxE8PostLockRemainingS <= 0.0) continue
 			val lockedEdge = edgeGreen[edgeIdx] && (edgeVerifiedLock[edgeIdx] || allLockedNow)
 			val kp = kFrob[ed.parent]
 			val kc = kFrob[ed.child]
@@ -1142,6 +1248,7 @@ class OnlineStrapSelfID(
 
 			// Lightweight post-GREEN multi-bout slip monitor (reuses idle gram/rhs during separated 3s bouts; zero per-tick allocs)
 			if (lockedEdge) {
+				if (!isReportedEdge) continue
 				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 && (elapsedS - slipLastBoutClockS[edgeIdx]) >= SLIP_BOUT_SEP_S) {
 					val g = gram[edgeIdx]
 					val r = rhs[edgeIdx]
@@ -1272,10 +1379,12 @@ class OnlineStrapSelfID(
 								edgeSuspectedSlip[edgeIdx] = false
 								if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
 								edgeStabCm[edgeIdx] = 0.0
-								LogManager.info(
-									"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
-										"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
-								)
+								if (isReportedEdge) {
+									LogManager.info(
+										"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
+											"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
+									)
+								}
 							} else {
 								edgeVerifying[edgeIdx] = false
 								edgeVerifiedLock[edgeIdx] = false
@@ -1286,12 +1395,16 @@ class OnlineStrapSelfID(
 								edgeLambda[edgeIdx] = COLD_LAMBDA
 								System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
 								System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
-								LogManager.info(
-									"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
-										"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
-								)
+								if (isReportedEdge) {
+									LogManager.info(
+										"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
+											"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
+									)
+								}
 							}
-							lastSnapshot = buildSnapshot()
+							if (isReportedEdge) {
+								lastSnapshot = buildSnapshot()
+							}
 						}
 					}
 				}
@@ -1319,31 +1432,41 @@ class OnlineStrapSelfID(
 			}
 		}
 
-		// When all active edges are locked GREEN, skip CHEST->HEAD Gram & 1 Hz Cholesky/Jacobi solves!
-		if (allLockedNow) return true
+		// When all active edges are locked GREEN, bound auxiliary E8 solves to a short grace window, then short-circuit!
+		if (allLockedNow && auxE8PostLockRemainingS > 0.0) {
+			auxE8PostLockRemainingS = max(0.0, auxE8PostLockRemainingS - dt)
+		}
+		val dirEdgeIdx = IkDefaults.EDGE_HIP_CHEST_DIRECT
+		val auxE8NeedsSolve = !isEdgeActive(dirEdgeIdx) &&
+			isEdgeSolved(dirEdgeIdx) &&
+			(!edgeGreen[dirEdgeIdx] || edgeVerifying[dirEdgeIdx]) &&
+			(auxE8PostLockRemainingS > 0.0)
+		if (allLockedNow && !auxE8NeedsSolve) return true
 
-		// Also accumulate CHEST(2)->HEAD 3x3 Gram
-		val chKOff = 2 * 9
-		val chAOff = 2 * 3
-		val yh0 = ahF[0] - aF[chAOff + 0]
-		val yh1 = ahF[1] - aF[chAOff + 1]
-		val yh2 = ahF[2] - aF[chAOff + 2]
-		if (hmdInstOmegaDegS <= 180.0 && yh0.isFinite() && yh1.isFinite() && yh2.isFinite() && (yh0 * yh0 + yh1 * yh1 + yh2 * yh2) < MAX_ACC_MPS2 * MAX_ACC_MPS2) {
-			for (i in 0 until 3) {
-				val k0i = kF[chKOff + i]
-				val k1i = kF[chKOff + 3 + i]
-				val k2i = kF[chKOff + 6 + i]
-				rhsCh[i] += dt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
-				for (j in i until 3) {
-					val v = dt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
-					gramCh[i * 3 + j] += v
-					if (j != i) gramCh[j * 3 + i] += v
+		// Also accumulate CHEST(2)->HEAD 3x3 Gram while active edges are still learning
+		if (!allLockedNow) {
+			val chKOff = 2 * 9
+			val chAOff = 2 * 3
+			val yh0 = ahF[0] - aF[chAOff + 0]
+			val yh1 = ahF[1] - aF[chAOff + 1]
+			val yh2 = ahF[2] - aF[chAOff + 2]
+			if (hmdInstOmegaDegS <= 180.0 && yh0.isFinite() && yh1.isFinite() && yh2.isFinite() && (yh0 * yh0 + yh1 * yh1 + yh2 * yh2) < MAX_ACC_MPS2 * MAX_ACC_MPS2) {
+				for (i in 0 until 3) {
+					val k0i = kF[chKOff + i]
+					val k1i = kF[chKOff + 3 + i]
+					val k2i = kF[chKOff + 6 + i]
+					rhsCh[i] += dt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
+					for (j in i until 3) {
+						val v = dt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
+						gramCh[i * 3 + j] += v
+						if (j != i) gramCh[j * 3 + i] += v
+					}
 				}
 			}
-		}
 
-		tAccumS += dt
-		nUpdates++
+			tAccumS += dt
+			nUpdates++
+		}
 
 		if (elapsedS >= nextSolveAtS) {
 			solveAndCheckGreen(elapsedS)
@@ -1352,12 +1475,13 @@ class OnlineStrapSelfID(
 		return true
 	}
 
-	/** Solves active edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
+	/** Solves active and auxiliary edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
+		val allLockedNow = isLockedGreen()
 		for (ed in ALL_EDGES) {
 			val e = ed.index
-			if (!isEdgeActive(e)) continue
-			if (edgeVerifying[e] || (edgeGreen[e] && edgeVerifiedLock[e])) continue
+			if (!isEdgeSolved(e)) continue
+			if (edgeVerifying[e] || (edgeGreen[e] && (edgeVerifiedLock[e] || allLockedNow))) continue
 			val g = gram[e]
 			val r = rhs[e]
 			val pr = uPrior[e]
@@ -1377,15 +1501,17 @@ class OnlineStrapSelfID(
 		}
 
 		// Solve CHEST->HEAD 3x3 (uChHat is unpersisted so always use COLD_LAMBDA even on warmStart)
-		for (i in 0 until 3) {
-			solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
-			for (j in 0 until 3) {
-				solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) COLD_LAMBDA else 0.0
+		if (!allLockedNow) {
+			for (i in 0 until 3) {
+				solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
+				for (j in 0 until 3) {
+					solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) COLD_LAMBDA else 0.0
+				}
 			}
+			val solCh = IkMath.solveLinearSystem(solveMat3, solveRhs3, uChPrior)
+			System.arraycopy(solCh, 0, uChHat, 0, 3)
+			clampVec3(uChHat, 0, 0.55)
 		}
-		val solCh = IkMath.solveLinearSystem(solveMat3, solveRhs3, uChPrior)
-		System.arraycopy(solCh, 0, uChHat, 0, 3)
-		clampVec3(uChHat, 0, 0.55)
 
 		// Store snapshot in ring buffer
 		val slot = histWrite % HIST_CAP
@@ -1411,12 +1537,13 @@ class OnlineStrapSelfID(
 		var anyVerifying = false
 		for (ed in ALL_EDGES) {
 			val e = ed.index
-			if (!isEdgeActive(e)) continue
+			if (!isEdgeSolved(e)) continue
+			val isRep = isEdgeActive(e)
 			if (edgeVerifying[e]) {
-				anyVerifying = true
+				if (isRep) anyVerifying = true
 				continue
 			}
-			if (edgeGreen[e] && edgeVerifiedLock[e]) {
+			if (edgeGreen[e] && (edgeVerifiedLock[e] || allLockedNow)) {
 				continue
 			}
 			val minEig = max(0.0, symmetricMinEigenvalue6(gram[e]))
@@ -1436,7 +1563,7 @@ class OnlineStrapSelfID(
 				edgeGreen[e] = true
 				edgeSuspectedSlip[e] = false
 			}
-			if (!edgeGreen[e]) allG = false
+			if (isRep && !edgeGreen[e]) allG = false
 		}
 
 		if (allG && !anyVerifying) {
