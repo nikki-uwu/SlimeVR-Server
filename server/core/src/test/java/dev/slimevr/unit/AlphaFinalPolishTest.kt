@@ -37,6 +37,9 @@ class AlphaFinalPolishTest {
 		private val REC_025130 = File(
 			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_025130.slimebin",
 		)
+		private val REC_072652 = File(
+			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_072652.slimebin",
+		)
 
 		private val NIKKI_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.14266f,
@@ -186,8 +189,9 @@ class AlphaFinalPolishTest {
 		var next25 = calSlice.t[0]
 		var nextInfer = calSlice.t[0] + 3.5
 
-		fun feedSlice(sl: Session10HardeningTest.Companion.SlimebinSlice, recordSeatedMax: Boolean, standUpStartS: Double): Pair<Double, Double> {
-			var maxSeatTgt = 0.0
+		fun feedSlice(sl: Session10HardeningTest.Companion.SlimebinSlice, recordSeatedMax: Boolean, standUpStartS: Double): Triple<Double, Int, Double> {
+			var maxSeatedPull = 0.0
+			var seatedLeaks = 0
 			var wakeDt = Double.NaN
 			val q9 = Array(9) { Quaternion.IDENTITY }
 			for (i in 1 until sl.t.size) {
@@ -216,14 +220,19 @@ class AlphaFinalPolishTest {
 					nextInfer = t + 3.5
 					val sn = ah.runInferenceCycleOnce(allowStationarySkip = true)
 					if (recordSeatedMax && t in (sl.t[0] + 32.0)..(standUpStartS - 2.0)) {
-						for (k in 0 until 9) maxSeatTgt = kotlin.math.max(maxSeatTgt, abs(sn.targetSafeDeg[k]))
+						var cyclePull = 0.0
+						for (k in 0 until 9) {
+							cyclePull = kotlin.math.max(cyclePull, abs(sn.targetSafeDeg[k] - sn.appliedYawDeg[k]))
+						}
+						maxSeatedPull = kotlin.math.max(maxSeatedPull, cyclePull)
+						if (cyclePull > 0.05) seatedLeaks++
 					}
 					if (!standUpStartS.isNaN() && t >= standUpStartS && wakeDt.isNaN() && sn.targetSafeDeg.any { abs(it) > 1.0 }) {
 						wakeDt = t - standUpStartS
 					}
 				}
 			}
-			return maxSeatTgt to wakeDt
+			return Triple(maxSeatedPull, seatedLeaks, wakeDt)
 		}
 
 		// Phase 1: initial 0..75 s -> cal locks cleanly by 63 s (never baking late 206..266 s drift!)
@@ -235,17 +244,18 @@ class AlphaFinalPolishTest {
 		next5 = endSlice.t[0]
 		next25 = endSlice.t[0]
 		nextInfer = endSlice.t[0] + 3.5
-		val (maxSeatTgt, wakeDt) = feedSlice(endSlice, recordSeatedMax = true, standUpStartS = 2833.4)
+		val (maxSeatedPull, seatedLeaks, wakeDt) = feedSlice(endSlice, recordSeatedMax = true, standUpStartS = 2833.4)
 		val endApp = ah.getAppliedYawDegCopy()
 		val trueDrift7 = doubleArrayOf(29.2, -47.7, -2.0, 22.5, 8.9, 17.5, 15.4)
 		var mae7 = 0.0
 		for (k in 0 until 7) mae7 += abs(endApp[k] - trueDrift7[k])
 		mae7 /= 7.0
 		println(
-			"[Fix1 031027 v5_optB_w45] seatedMaxTgt=${"%.2f".format(maxSeatTgt)} deg, wakeDt=${"%.2f".format(wakeDt)} s, " +
-				"finalMAE7=${"%.2f".format(mae7)} deg, endApp7=${(0 until 7).map { "%.1f".format(endApp[it]) }}",
+			"[Fix1 031027 v6_clean_final] maxSeatedPull=${"%.3f".format(maxSeatedPull)} deg (leaks=$seatedLeaks), " +
+				"wakeDt=${"%.2f".format(wakeDt)} s, finalMAE7=${"%.2f".format(mae7)} deg, endApp7=${(0 until 7).map { "%.1f".format(endApp[it]) }}",
 		)
-		assertEquals(0.0, maxSeatTgt, 1e-6, "Seated targetSafeDeg must remain exact 0.00 deg")
+		assertTrue(maxSeatedPull <= 0.05, "Seated HOLD must have <= 0.05 deg pull/slew, got $maxSeatedPull deg")
+		assertEquals(0, seatedLeaks, "Expected 0 seated pull leaks under PAUSED_POSTURE HOLD")
 		assertTrue(!wakeDt.isNaN() && wakeDt <= 12.0, "Post-sit wakeDt should be <= 12 s, got $wakeDt s")
 		assertTrue(mae7 < 5.0, "Final stand-up MAE7 across all 7 body/leg trackers should be < 5.0 deg, got $mae7 deg")
 	}
@@ -433,5 +443,155 @@ class AlphaFinalPolishTest {
 		assertEquals(0.38f, bb.getFloat(32 + 88), 1e-5f)
 		assertEquals(1.15f, bb.getFloat(32 + 92), 1e-5f)
 		assertEquals(-0.28f, bb.getFloat(32 + 96), 1e-5f)
+	}
+
+	@Test
+	fun testFix5_62Min072652NeckPivotHoldAndPostCrouchSafety() {
+		assumeTrue(REC_072652.exists(), "Local recording not present: ${REC_072652.path}")
+		// Full 62-min session (0..3732 s, R0->R1->R2) at stride=3 (~54 Hz) matching live SlimeVR warm-start
+		val sl = Session10HardeningTest.loadSlimebinSlice(REC_072652, 0.0, 3732.0, stride = 3)
+		assertTrue(sl.t.size > 20000)
+
+		val strap = OnlineStrapSelfID()
+		strap.setHeadNeckOffsets(
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble(),
+		)
+		strap.setNominalPriors(
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble(),
+		)
+		val saved072652 = mapOf(
+			"HIP->WAIST" to listOf(-0.008571528791477965, 0.026807178086042275, -0.02375954263430756, -0.01825111791673625, -0.048007256703875296, -0.02068226356082011),
+			"WAIST->CHEST" to listOf(-0.003206640290549842, 0.10505409588198927, -0.06036845169149435, 0.005944288903863135, -0.160779411095687, 0.14010941605235),
+			"HIP->L_TH" to listOf(-0.11772924582082814, -0.08071124334416094, -0.1448829713417372, -0.010689354917263043, 0.30999678788853025, 0.04810338986829102),
+			"HIP->R_TH" to listOf(0.10016159072132493, -0.07087725096073609, -0.12880685875178263, 0.02007385110938693, 0.3109630971242605, 0.05408073464531541),
+			"L_TH->L_SH" to listOf(-0.016091858797203522, -0.0841645770329856, 0.08739040577941382, 2.6666666883866364E-4, 0.36558895318304047, -0.06861894216278729),
+			"R_TH->R_SH" to listOf(0.027812912016645517, -0.09966079836136775, 0.0809415132780599, 0.02158375712157048, 0.3538722896186257, -0.049307340409346895),
+			"CH->L_UA" to listOf(-0.1708210234161171, 0.05033648023877622, 0.17555847921505074, 0.051512237233407566, 0.14989479513749357, -0.0357229264164045),
+			"CH->R_UA" to listOf(0.1633428308347858, 0.07210274828035551, 0.20207429705459212, -0.07076055538349822, 0.13378790477614566, -0.00786917278829771),
+		)
+		assertTrue(strap.loadWarmStart(saved072652))
+		strap.onMountingOrFullReset()
+		val ah = AutoHeadingRecovery(strap)
+		val pHmd3 = DoubleArray(3)
+		val q9 = Array(9) { Quaternion.IDENTITY }
+
+		var next5 = sl.t[0]
+		var next25 = sl.t[0]
+		var nextInfer = sl.t[0] + 3.5
+
+		val chSvfSamples = ArrayList<Double>(512)
+		var c1HoldPullMax = 0.0
+		var c1EnterLSh = Double.NaN
+		var c1EndLSh = Double.NaN
+		var c2HoldPullMax = 0.0
+		var c2EnterLT = Double.NaN
+		var c2EndLT = Double.NaN
+		var spike51MinOri0 = 0.0
+
+		for (i in 1 until sl.t.size) {
+			val t = sl.t[i]
+			val rc = sl.rc[i]
+			if (rc != sl.rc[i - 1]) {
+				if (rc >= 3) break // stop cleanly right before Reset 3
+				strap.onYawReset()
+				ah.onUserReset()
+				next5 = t
+				next25 = t
+				nextInfer = t + 3.5
+				continue
+			}
+			val dt = (t - sl.t[i - 1]).coerceIn(1e-4, 0.10)
+			val ph = sl.pHmd[i]
+			pHmd3[0] = ph.x.toDouble()
+			pHmd3[1] = ph.y.toDouble()
+			pHmd3[2] = ph.z.toDouble()
+			strap.stepDirectGuarded(dt, sl.aWorldAll[i], sl.rAdjAll[i], pHmd3, sl.qHmd[i])
+
+			val qf = sl.qAdjFlat[i]
+			for (j in 0 until 9) {
+				val o = j * 4
+				q9[j] = Quaternion(qf[o + 3], qf[o + 0], qf[o + 1], qf[o + 2]).unit()
+			}
+			val do5 = t >= next5
+			val do25 = strap.svfValid && (t >= next25)
+			if (do5) next5 = t + 0.2
+			if (do25) next25 = t + 0.04
+			// Match live SlimeVR (unassigned SteamVR controllers are not passed as hand trackers to AutoHeadingRecovery)
+			ah.ingestDirect5HzAnd25Hz(
+				q9, ph, sl.qHmd[i], ph, Quaternion.IDENTITY, ph, Quaternion.IDENTITY,
+				push5Hz = do5, push25Hz = do25, dtS = dt,
+			)
+			if (t >= nextInfer) {
+				nextInfer = t + 3.5
+				val sn = ah.runInferenceCycleOnce(allowStationarySkip = true)
+				if (rc == 2) {
+					val isLiveActive = (sn.state == "CORRECTING" || sn.state == "MONITORING")
+					if (t >= 1800.0 && sn.svfBandOk && abs(sn.svfObsDeg[2]) > 0.001) {
+						chSvfSamples.add(sn.svfObsDeg[2])
+					}
+					// Crouch #1 (50.25..51.31 min = 3015..3079 s)
+					if (t in 3015.0..3079.0) {
+						if (c1EnterLSh.isNaN()) c1EnterLSh = sn.appliedYawDeg[5]
+						c1EndLSh = sn.appliedYawDeg[5]
+						if (sn.state == "PAUSED_POSTURE") {
+							for (k in 0 until 9) {
+								c1HoldPullMax = kotlin.math.max(c1HoldPullMax, abs(sn.targetSafeDeg[k] - sn.appliedYawDeg[k]))
+							}
+						}
+					}
+					// Post-crouch 51 m spike window (3078..3120 s)
+					if (t in 3078.0..3120.0 && isLiveActive) {
+						spike51MinOri0 = kotlin.math.min(spike51MinOri0, sn.oriObsDeg[0])
+					}
+					// Crouch #2 (59.60..60.06 min = 3576..3604 s)
+					if (t in 3576.0..3604.0) {
+						if (c2EnterLT.isNaN()) c2EnterLT = sn.appliedYawDeg[3]
+						c2EndLT = sn.appliedYawDeg[3]
+						if (sn.state == "PAUSED_POSTURE") {
+							for (k in 0 until 9) {
+								c2HoldPullMax = kotlin.math.max(c2HoldPullMax, abs(sn.targetSafeDeg[k] - sn.appliedYawDeg[k]))
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Compute neck-pivot dCh noise std over 30..62 min
+		assertTrue(chSvfSamples.size >= 50, "Expected >= 50 active CHEST SVF4 samples, got ${chSvfSamples.size}")
+		val chMean = chSvfSamples.average()
+		val chStd = kotlin.math.sqrt(chSvfSamples.sumOf { (it - chMean) * (it - chMean) } / chSvfSamples.size)
+
+		// Compare final applied yaw against ground-truth Reset-3 drift (zeroMAE9 = 13.34 deg)
+		val trueR3 = doubleArrayOf(-6.6, -3.4, -12.1, 10.0, -18.7, -21.1, 2.7, -30.0, 15.5)
+		val endApp = ah.getAppliedYawDegCopy()
+		var endMae9 = 0.0
+		for (k in 0 until 9) endMae9 += abs(endApp[k] - trueR3[k])
+		endMae9 /= 9.0
+
+		println(
+			"[Fix5 072652 62m v6_clean_final] calChYaw=${"%.2f".format(ah.getCalChYawForTest())}, " +
+				"dChStd=${"%.2f".format(chStd)} deg (n=${chSvfSamples.size}), " +
+				"c1LSh=${"%.1f".format(c1EnterLSh)}->${"%.1f".format(c1EndLSh)} (holdPull=${"%.3f".format(c1HoldPullMax)}), " +
+				"c2LT=${"%.1f".format(c2EnterLT)}->${"%.1f".format(c2EndLT)} (holdPull=${"%.3f".format(c2HoldPullMax)}), " +
+				"spike51MinOri0=${"%.1f".format(spike51MinOri0)} deg, endMAE9=${"%.2f".format(endMae9)} deg",
+		)
+		assertEquals(0.0, ah.getCalChYawForTest(), 1e-9, "calChYaw must remain exact 0.00 deg")
+		assertTrue(chStd < 3.5, "Neck-pivot CHEST SVF4 std must drop < 3.5 deg (was 8.01 deg), got $chStd deg")
+		assertTrue(c1HoldPullMax <= 0.05, "Crouch #1 PAUSED_POSTURE HOLD pull must be <= 0.05 deg, got $c1HoldPullMax")
+		assertTrue(c2HoldPullMax <= 0.05, "Crouch #2 PAUSED_POSTURE HOLD pull must be <= 0.05 deg, got $c2HoldPullMax")
+		assertTrue(abs(c1EndLSh) >= 5.0, "Crouch #1 must HOLD L_SH yaw instead of bleeding to 0 deg (got $c1EndLSh)")
+		assertTrue(abs(c2EndLT) >= 5.0, "Crouch #2 must HOLD L_TH yaw instead of bleeding to 0 deg (got $c2EndLT)")
+		assertTrue(spike51MinOri0 > -8.0, "51m post-crouch TinyOri spike must be eliminated (was -23.3 deg), got $spike51MinOri0 deg")
+		assertTrue(endMae9 <= 5.8, "Final 61-62 min MAE9 must be <= 5.8 deg (was 9.25-12.30 deg), got $endMae9 deg")
 	}
 }

@@ -138,6 +138,12 @@ class OnlineStrapSelfID(
 	private var hmdVelAnchorClockS: Double = 0.0
 	private var hmdSpdLatest: Double = 0.0
 	private var hmdRotDegSLatest: Double = 0.0
+	private var hasPrevHmdOmegaQ: Boolean = false
+	private var prevHmdOmegaQ: Quaternion = Quaternion.IDENTITY
+
+	@Volatile
+	var hmdInstOmegaDegS: Double = 0.0
+		private set
 
 	// SVF4 state for 9 trackers x 12 channels (108 doubles each, zero per-tick alloc)
 	private val totalCh = NUM_TRACKERS * CHANNELS_PER_TRACKER
@@ -241,6 +247,10 @@ class OnlineStrapSelfID(
 	private var boneUpperLegLen: Double = 0.42
 	private var boneLowerLegLen: Double = 0.50
 	private var boneUpperArmLen: Double = 0.30
+	private var headShiftM: Double = 0.10
+	private var neckLengthM: Double = 0.10
+	private val pHmdSvf = DoubleArray(3)
+	private val rHmdScratch = DoubleArray(9)
 	private val edgeCharLen = doubleArrayOf(
 		0.5 * (0.04 + 0.18),
 		0.5 * (0.18 + 0.40),
@@ -275,8 +285,18 @@ class OnlineStrapSelfID(
 		onAllGreenPersist = cb
 	}
 
+	/** Sets HMD-to-head (`HEAD`) and neck (`NECK`) bone offsets so SVF4 tracks the cervical neck base. */
+	fun setHeadNeckOffsets(headShift: Double, neckLength: Double) {
+		headShiftM = max(0.0, headShift)
+		neckLengthM = max(0.0, neckLength)
+	}
+
 	fun setNominalPriorsFromSkeleton(skeleton: HumanSkeleton) {
 		val hpm = skeleton.humanPoseManager
+		setHeadNeckOffsets(
+			headShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble(),
+			neckLength = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble(),
+		)
 		setNominalPriors(
 			upperChestLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble(),
 			chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble(),
@@ -338,7 +358,7 @@ class OnlineStrapSelfID(
 			0.0,
 		)
 		uChPrior[0] = 0.0
-		uChPrior[1] = max(0.20, lCh * 0.85)
+		uChPrior[1] = max(0.14, lCh * 0.45)
 		uChPrior[2] = 0.0
 		var updatedAny = false
 		for (e in 0 until totalEdges) {
@@ -493,6 +513,8 @@ class OnlineStrapSelfID(
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
+		hasPrevHmdOmegaQ = false
+		hmdInstOmegaDegS = 0.0
 	}
 
 	/**
@@ -510,6 +532,8 @@ class OnlineStrapSelfID(
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
+		hasPrevHmdOmegaQ = false
+		hmdInstOmegaDegS = 0.0
 		histCount = 0
 		histWrite = 0
 		persistedAllGreen = false
@@ -574,6 +598,8 @@ class OnlineStrapSelfID(
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
+		hasPrevHmdOmegaQ = false
+		hmdInstOmegaDegS = 0.0
 		yStandRef = 0.0
 		yStandRefSamples = 0
 		warmStarted = false
@@ -829,6 +855,30 @@ class OnlineStrapSelfID(
 		qHmd: Quaternion?,
 		hmdAgeMs: Double,
 	): Boolean {
+		// Shift HMD position to cervical neck base when qHmd is available so pure head rotation does not create fake linear acceleration
+		if (qHmd != null) {
+			quatToRowMajor3x3(qHmd, rHmdScratch, 0)
+			pHmdSvf[0] = pHmdLatest[0] + headShiftM * rHmdScratch[2] - neckLengthM * rHmdScratch[1]
+			pHmdSvf[1] = pHmdLatest[1] + headShiftM * rHmdScratch[5] - neckLengthM * rHmdScratch[4]
+			pHmdSvf[2] = pHmdLatest[2] + headShiftM * rHmdScratch[8] - neckLengthM * rHmdScratch[7]
+			if (!svfInitialized || dt <= 0.0 || dt > MAX_DT_S || !hasPrevHmdOmegaQ) {
+				prevHmdOmegaQ = qHmd
+				hasPrevHmdOmegaQ = true
+				hmdInstOmegaDegS = 0.0
+			} else if (dt > 1e-4) {
+				val instDegS = min(2000.0, IkMath.quatAngleDeg(qHmd, prevHmdOmegaQ) / dt)
+				prevHmdOmegaQ = qHmd
+				val alpha = dt / (0.04 + dt)
+				hmdInstOmegaDegS += alpha * (instDegS - hmdInstOmegaDegS)
+			}
+		} else {
+			pHmdSvf[0] = pHmdLatest[0]
+			pHmdSvf[1] = pHmdLatest[1]
+			pHmdSvf[2] = pHmdLatest[2]
+			hasPrevHmdOmegaQ = false
+			hmdInstOmegaDegS = 0.0
+		}
+
 		if (!svfInitialized || dt <= 0.0 || dt > MAX_DT_S) {
 			System.arraycopy(xNow, 0, xPrev, 0, totalCh)
 			System.arraycopy(xNow, 0, y1, 0, totalCh)
@@ -836,7 +886,7 @@ class OnlineStrapSelfID(
 			System.arraycopy(xNow, 0, y3, 0, totalCh)
 			System.arraycopy(xNow, 0, y4, 0, totalCh)
 			for (i in 0 until 3) {
-				val v = pHmdLatest[i]
+				val v = pHmdSvf[i]
 				phPrev[i] = v
 				py1[i] = v
 				py2[i] = v
@@ -871,7 +921,7 @@ class OnlineStrapSelfID(
 		}
 
 		for (i in 0 until 3) {
-			val pn = pHmdLatest[i]
+			val pn = pHmdSvf[i]
 			val pu = 0.5 * (phPrev[i] + pn)
 			phPrev[i] = pn
 			val pe1 = py1[i] - pu
@@ -1120,7 +1170,7 @@ class OnlineStrapSelfID(
 		val yh0 = ahF[0] - aF[chAOff + 0]
 		val yh1 = ahF[1] - aF[chAOff + 1]
 		val yh2 = ahF[2] - aF[chAOff + 2]
-		if (yh0.isFinite() && yh1.isFinite() && yh2.isFinite() && (yh0 * yh0 + yh1 * yh1 + yh2 * yh2) < MAX_ACC_MPS2 * MAX_ACC_MPS2) {
+		if (hmdInstOmegaDegS <= 180.0 && yh0.isFinite() && yh1.isFinite() && yh2.isFinite() && (yh0 * yh0 + yh1 * yh1 + yh2 * yh2) < MAX_ACC_MPS2 * MAX_ACC_MPS2) {
 			for (i in 0 until 3) {
 				val k0i = kF[chKOff + i]
 				val k1i = kF[chKOff + 3 + i]
@@ -1168,11 +1218,11 @@ class OnlineStrapSelfID(
 			clampVec3(dst, 3, MAX_LEVER_M)
 		}
 
-		// Solve CHEST->HEAD 3x3
+		// Solve CHEST->HEAD 3x3 (uChHat is unpersisted so always use COLD_LAMBDA even on warmStart)
 		for (i in 0 until 3) {
-			solveRhs3[i] = rhsCh[i] + lambdaPrior * uChPrior[i]
+			solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
 			for (j in 0 until 3) {
-				solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) lambdaPrior else 0.0
+				solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) COLD_LAMBDA else 0.0
 			}
 		}
 		val solCh = IkMath.solveLinearSystem(solveMat3, solveRhs3, uChPrior)

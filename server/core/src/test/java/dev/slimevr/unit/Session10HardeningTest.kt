@@ -629,7 +629,7 @@ class Session10HardeningTest {
 		var walkUpFrac = -1.0
 		var kneelUpFrac = -1.0
 		var kneelState = ""
-		var kneelMaxTarget = 0.0
+		var maxAbsDeltaDuringKneel = 0.0
 
 		for (k in 1 until sl.t.size) {
 			val dt = (sl.t[k] - sl.t[k - 1]).coerceIn(0.002, 0.10)
@@ -653,18 +653,23 @@ class Session10HardeningTest {
 				val snap = ah.runInferenceCycleOnce()
 				kneelUpFrac = snap.uprightFrac
 				kneelState = snap.state
-				for (v in snap.targetSafeDeg) kneelMaxTarget = max(kneelMaxTarget, abs(v))
+				for (i in 0 until 9) {
+					maxAbsDeltaDuringKneel = max(maxAbsDeltaDuringKneel, abs(snap.targetSafeDeg[i] - snap.appliedYawDeg[i]))
+				}
 			}
 		}
 
 		println(
 			"[Session10 P1#5 KneelingGate] walkUpFrac=${"%.3f".format(walkUpFrac)}, " +
-				"kneelUpFrac=${"%.3f".format(kneelUpFrac)} (state=$kneelState, maxTarget=${"%.2f".format(kneelMaxTarget)} deg)",
+				"kneelUpFrac=${"%.3f".format(kneelUpFrac)} (state=$kneelState, maxHoldDelta=${"%.3f".format(maxAbsDeltaDuringKneel)} deg)",
 		)
 		assertTrue(walkUpFrac >= 0.85, "Walking upright recall dropped: $walkUpFrac")
 		assertTrue(kneelUpFrac < 0.05, "Kneeling false-pass must be ~0.0% (got $kneelUpFrac)")
 		assertEquals("PAUSED_POSTURE", kneelState)
-		assertEquals(0.0, kneelMaxTarget, 0.0)
+		assertTrue(
+			maxAbsDeltaDuringKneel <= 0.05,
+			"PAUSED_POSTURE HOLD must freeze applied yaw with zero pull/slew during kneeling (got $maxAbsDeltaDuringKneel deg)",
+		)
 	}
 
 	@Test
