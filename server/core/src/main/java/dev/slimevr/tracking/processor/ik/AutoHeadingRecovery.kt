@@ -78,9 +78,12 @@ class AutoHeadingRecovery(
 		const val SAMPLE_DT_5 = 0.2
 		const val RING_5HZ_CAP = 600 // 120 s @ 5 Hz
 		const val MIN_5HZ_FRAMES = 100 // 20 s @ 5 Hz minimum
+		const val POST_SIT_MIN_5HZ_FRAMES = 30 // 6 s @ 5 Hz clean upright post-sit minimum
 		const val SAMPLE_HZ_25 = 25.0
 		const val SAMPLE_DT_25 = 0.04
 		const val RING_25HZ_CAP = 750 // 30 s @ 25 Hz
+		const val POST_SIT_MIN_25HZ_FRAMES = 150 // 6 s @ 25 Hz clean upright tail minimum
+		const val CAL_WINDOW_MAX_S = 60.0 // Max post-reset window to capture static baseline before 0.0 fallback
 		const val WORKER_INTERVAL_MS = 3500L
 		const val WORKER_PACE_SLICE_NS = 15_000_000L
 		const val MAX_SLEW_DEG_PER_S = 0.5
@@ -240,7 +243,7 @@ class AutoHeadingRecovery(
 				// CHEST(2) anchored directly to HMD
 				roomOk[2] = true
 				roomRad[2] = dChNet
-				nodeInfo[2] = if (calLocked) min(infChTst, calChInfo) else infChTst
+				nodeInfo[2] = infChTst
 				testNodeInfo[2] = infChTst
 
 				if (dropWaist) {
@@ -249,7 +252,7 @@ class AutoHeadingRecovery(
 					if (eDir < nEdgeSlots && edgeOk[eDir]) {
 						roomOk[0] = true
 						roomRad[0] = roomRad[2] - dNet[eDir]
-						nodeInfo[0] = if (calLocked) min(infTst[eDir], calEdgeInfo[eDir]) else infTst[eDir]
+						nodeInfo[0] = infTst[eDir]
 						testNodeInfo[0] = infTst[eDir]
 						roomOk[1] = true
 						roomRad[1] = roomRad[0]
@@ -260,12 +263,12 @@ class AutoHeadingRecovery(
 					// Reverse spine: CHEST(2) -> WAIST(1) via edge 1 -> HIP(0) via edge 0
 					roomOk[1] = true
 					roomRad[1] = roomRad[2] - dNet[1]
-					nodeInfo[1] = if (calLocked) min(infTst[1], calEdgeInfo[1]) else infTst[1]
+					nodeInfo[1] = infTst[1]
 					testNodeInfo[1] = infTst[1]
 					if (edgeOk[0]) {
 						roomOk[0] = true
 						roomRad[0] = roomRad[1] - dNet[0]
-						nodeInfo[0] = if (calLocked) min(infTst[0], calEdgeInfo[0]) else infTst[0]
+						nodeInfo[0] = infTst[0]
 						testNodeInfo[0] = infTst[0]
 					}
 				}
@@ -274,13 +277,13 @@ class AutoHeadingRecovery(
 				if (!dropLeftArm && edgeOk[6]) {
 					roomOk[7] = true
 					roomRad[7] = roomRad[2] + dNet[6]
-					nodeInfo[7] = if (calLocked) min(infTst[6], calEdgeInfo[6]) else infTst[6]
+					nodeInfo[7] = infTst[6]
 					testNodeInfo[7] = infTst[6]
 				}
 				if (!dropRightArm && edgeOk[7]) {
 					roomOk[8] = true
 					roomRad[8] = roomRad[2] + dNet[7]
-					nodeInfo[8] = if (calLocked) min(infTst[7], calEdgeInfo[7]) else infTst[7]
+					nodeInfo[8] = infTst[7]
 					testNodeInfo[8] = infTst[7]
 				}
 
@@ -289,24 +292,24 @@ class AutoHeadingRecovery(
 					if (edgeOk[2]) {
 						roomOk[3] = true
 						roomRad[3] = roomRad[0] + dNet[2]
-						nodeInfo[3] = if (calLocked) min(infTst[2], calEdgeInfo[2]) else infTst[2]
+						nodeInfo[3] = infTst[2]
 						testNodeInfo[3] = infTst[2]
 						if (edgeOk[4]) {
 							roomOk[5] = true
 							roomRad[5] = roomRad[3] + dNet[4]
-							nodeInfo[5] = if (calLocked) min(infTst[4], calEdgeInfo[4]) else infTst[4]
+							nodeInfo[5] = infTst[4]
 							testNodeInfo[5] = infTst[4]
 						}
 					}
 					if (edgeOk[3]) {
 						roomOk[4] = true
 						roomRad[4] = roomRad[0] + dNet[3]
-						nodeInfo[4] = if (calLocked) min(infTst[3], calEdgeInfo[3]) else infTst[3]
+						nodeInfo[4] = infTst[3]
 						testNodeInfo[4] = infTst[3]
 						if (edgeOk[5]) {
 							roomOk[6] = true
 							roomRad[6] = roomRad[4] + dNet[5]
-							nodeInfo[6] = if (calLocked) min(infTst[5], calEdgeInfo[5]) else infTst[5]
+							nodeInfo[6] = infTst[5]
 							testNodeInfo[6] = infTst[5]
 						}
 					}
@@ -444,7 +447,7 @@ class AutoHeadingRecovery(
 					val quietStanding = !svfBandOk && tstAcRms < 0.20
 					val vetoedK = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
 					val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
-					val directSvfOppose = (accValidK && abs(wrapDeg(oriZf[k] - ka[k])) > 8.0) || edgeOppK
+					val directSvfOppose = (accValidK && abs(wrapDeg(oriObs[k] - ka[k])) > 8.0) || edgeOppK
 					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZf - svfRoomMed)) > 8.0) {
 						if ((quietStanding && calLocked) || vetoedK || directSvfOppose) {
 							fusSafe[k] = 0.0
@@ -537,6 +540,7 @@ class AutoHeadingRecovery(
 	private var calAcRms = 0.0
 	private var calLocked = false
 	private var calN25Locked = 0
+	private var elapsedSinceResetS = 0.0
 
 	@Volatile
 	var hasWaist: Boolean = true
@@ -690,6 +694,7 @@ class AutoHeadingRecovery(
 			calChYaw = 0.0
 			calChInfo = 0.0
 			calAcRms = 0.0
+			elapsedSinceResetS = 0.0
 			targetSafeDeg.fill(0.0)
 			appliedYawDeg.fill(0.0)
 			appliedYawRad.fill(0f)
@@ -758,6 +763,7 @@ class AutoHeadingRecovery(
 				calChYaw = 0.0
 				calChInfo = 0.0
 				calAcRms = 0.0
+				elapsedSinceResetS = 0.0
 				targetSafeDeg.fill(0.0)
 				appliedYawDeg.fill(0.0)
 				appliedYawRad.fill(0f)
@@ -858,6 +864,7 @@ class AutoHeadingRecovery(
 			lastStandTickNs = nowNs
 			d.coerceIn(0.0, 0.25)
 		}
+		if (!pausedForCalibration) elapsedSinceResetS += dtStand
 		val ph = head.position
 		val qh = head.getRotation()
 		val rChY = strapId.rAdjLatest[2 * 9 + 4]
@@ -898,11 +905,7 @@ class AutoHeadingRecovery(
 			val acy = strapId.aF[2 * 3 + 1]
 			val acz = strapId.aF[2 * 3 + 2]
 			val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-			val upright = (ph.y.toDouble() >= 0.78 * yStandM) &&
-				(rChY >= 0.78) &&
-				(rHipY >= 0.78) &&
-				(min(rLthY, rRthY) >= 0.65) &&
-				(max(rLshY, rRshY) >= 0.45) &&
+			val upright = isUprightPosture(ph.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
 				(acMag <= 3.2) &&
 				(abs(acy) <= 2.8)
 			push25HzSvfFrame(strapId.aF, strapId.kF, strapId.ahF, upright)
@@ -930,6 +933,7 @@ class AutoHeadingRecovery(
 		val rRthY = strapId.rAdjLatest[4 * 9 + 4]
 		val rLshY = strapId.rAdjLatest[5 * 9 + 4]
 		val rRshY = strapId.rAdjLatest[6 * 9 + 4]
+		if (!pausedForCalibration) elapsedSinceResetS += dtS.coerceIn(0.0, 0.25)
 		updateStandingHmdY(pHmd, qHmd, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtS)
 		if (push5Hz) {
 			push5HzFrame(
@@ -942,16 +946,28 @@ class AutoHeadingRecovery(
 			val acy = strapId.aF[2 * 3 + 1]
 			val acz = strapId.aF[2 * 3 + 2]
 			val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-			val upright = (pHmd.y.toDouble() >= 0.78 * yStandM) &&
-				(rChY >= 0.78) &&
-				(rHipY >= 0.78) &&
-				(min(rLthY, rRthY) >= 0.65) &&
-				(max(rLshY, rRshY) >= 0.45) &&
+			val upright = isUprightPosture(pHmd.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
 				(acMag <= 3.2) &&
 				(abs(acy) <= 2.8)
 			push25HzSvfFrame(strapId.aF, strapId.kF, strapId.ahF, upright)
 		}
 		stepMheDt(dtS)
+	}
+
+	private fun isUprightPosture(
+		phY: Double,
+		rChY: Double,
+		rHipY: Double,
+		rLthY: Double,
+		rRthY: Double,
+		rLshY: Double,
+		rRshY: Double,
+	): Boolean {
+		if (phY < 0.78 * yStandM || rChY < 0.78 || rHipY < 0.78) return false
+		val bothLegs = (min(rLthY, rRthY) >= 0.65) && (max(rLshY, rRshY) >= 0.45)
+		val oneLegStance = (phY >= 0.88 * yStandM) &&
+			((rLthY >= 0.80 && rLshY >= 0.65) || (rRthY >= 0.80 && rRshY >= 0.65))
+		return bothLegs || oneLegStance
 	}
 
 	private fun isFreshPacket(tracker: Tracker, nowNs: Long): Boolean {
@@ -1248,23 +1264,21 @@ class AutoHeadingRecovery(
 			estimateUprightFrom5Hz(wsQ, wsV, tLen)
 		}
 
-		// Post-sit fast SVF4 tail mode: right after standing up (<= 45 s), once >= 12 s of upright
-		// frames exist, evaluate SVF4 on the clean upright tail rather than waiting for 16.5 s of sitting
-		// frames to drain out of the 30 s ring buffer!
-		if (!standSeenSnapS.isNaN() && timeSinceUprightS <= POST_SIT_BURST_WINDOW_S && upFrac < UPRIGHT_FRAC_MIN && n25 >= 300) {
+		// Post-sit fast SVF4 tail mode: right after standing up (<= 30 s while sitting frames remain in ring),
+		// once >= 6 s of upright frames exist, crop sitting frames out of the 25 Hz ring unconditionally so
+		// sitting dilution never suppresses SVF4!
+		if (!standSeenSnapS.isNaN() && timeSinceUprightS <= 30.0 && n25 >= POST_SIT_MIN_25HZ_FRAMES) {
 			val postLen25 = min(n25, ((timeSinceUprightS + 2.0) * SAMPLE_HZ_25).toInt())
-			if (postLen25 >= 300) {
+			if (postLen25 in POST_SIT_MIN_25HZ_FRAMES until n25) {
 				val off25 = n25 - postLen25
 				var nUpTail = 0
 				for (i in off25 until n25) if (wsUp[i]) nUpTail++
 				val tailUpFrac = nUpTail.toDouble() / postLen25
 				if (tailUpFrac >= 0.70) {
-					if (off25 > 0) {
-						System.arraycopy(wsAf, off25 * 27, wsAf, 0, postLen25 * 27)
-						System.arraycopy(wsKf, off25 * 81, wsKf, 0, postLen25 * 81)
-						System.arraycopy(wsAhf, off25 * 3, wsAhf, 0, postLen25 * 3)
-						System.arraycopy(wsUp, off25, wsUp, 0, postLen25)
-					}
+					System.arraycopy(wsAf, off25 * 27, wsAf, 0, postLen25 * 27)
+					System.arraycopy(wsKf, off25 * 81, wsKf, 0, postLen25 * 81)
+					System.arraycopy(wsAhf, off25 * 3, wsAhf, 0, postLen25 * 3)
+					System.arraycopy(wsUp, off25, wsUp, 0, postLen25)
 					effN25 = postLen25
 					upFrac = tailUpFrac
 				}
@@ -1312,12 +1326,12 @@ class AutoHeadingRecovery(
 			return lastSnapshot
 		}
 
-		// Post-sit clean TinyOri tail crop: once >= 20 s of post-sit upright frames exist (< 120 s full ring),
+		// Post-sit clean TinyOri tail crop: once >= 6 s of post-sit upright frames exist (< 120 s full ring),
 		// exclude older pre-stand sitting frames from TinyOri so stale sitting poses cannot veto recovery!
 		var effTLen = tLen
 		if (!standSeenSnapS.isNaN() && timeSinceUprightS < (RING_5HZ_CAP * SAMPLE_DT_5)) {
 			val postLen5 = min(tLen, ((timeSinceUprightS + 2.0) * SAMPLE_HZ_5).toInt())
-			if (postLen5 >= MIN_5HZ_FRAMES && postLen5 < tLen) {
+			if (postLen5 >= POST_SIT_MIN_5HZ_FRAMES && postLen5 < tLen) {
 				val off5 = tLen - postLen5
 				System.arraycopy(wsQ, off5 * 36, wsQ, 0, postLen5 * 36)
 				System.arraycopy(wsV, off5 * 21, wsV, 0, postLen5 * 21)
@@ -1362,12 +1376,14 @@ class AutoHeadingRecovery(
 		}
 		val inferMs = (System.nanoTime() - t0) * 1e-6
 
-		// Lock/refine per-edge SVF4 baseline (`LateEdgeCal`), evaluate `PathProp` + `EdgeLocalVeto`, and publish atomically
+		// Lock/refine per-edge SVF4 baseline ONLY in initial [0..CAL_WINDOW_MAX_S] post-reset window,
+		// defaulting uncalibrated slots to 0.0 deg thereafter (never baking late gyro drift!).
 		synchronized(ringLock) {
 			if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
 
 			val nowRingS = ring5Write * SAMPLE_DT_5
-			if (rawEdge != null && tstAcRms in 0.20..1.25) {
+			val inCalWindow = (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
+			if (inCalWindow && rawEdge != null && tstAcRms in 0.20..1.25) {
 				if (!calLocked) {
 					if (effN25 >= 250 && upFrac >= UPRIGHT_FRAC_MIN) {
 						for (e in 0 until totalEdges) {
@@ -1388,7 +1404,7 @@ class AutoHeadingRecovery(
 						calN25Locked = effN25
 					}
 				} else {
-					val canRefineEarly = (nowRingS <= 45.0 && calN25Locked < 650 && effN25 >= calN25Locked + 100)
+					val canRefineEarly = (inCalWindow && calN25Locked < 650 && effN25 >= calN25Locked + 100)
 					var anyUnlocked = !calChLocked
 					if (!anyUnlocked) {
 						for (e in 0 until totalEdges) {
@@ -1417,6 +1433,23 @@ class AutoHeadingRecovery(
 							calN25Locked = effN25
 						}
 					}
+				}
+			} else if (!inCalWindow) {
+				for (e in 0 until totalEdges) {
+					if (!calEdgeLocked[e]) {
+						calEdgeYaw[e] = 0.0
+						calEdgeInfo[e] = 1000.0
+						calEdgeLocked[e] = true
+					}
+				}
+				if (!calChLocked) {
+					calChYaw = 0.0
+					calChInfo = 1000.0
+					calChLocked = true
+				}
+				if (!calLocked) {
+					calAcRms = 0.50
+					calLocked = true
 				}
 			}
 
@@ -1452,7 +1485,7 @@ class AutoHeadingRecovery(
 					val infK = if (k == 0) svf.chInfo else svf.nodeInfo[k]
 					val accValidK = svf.maskObs[k] && (infK >= MIN_EDGE_INFO)
 					if (accValidK) {
-						if (abs(wrapDeg(ori.corZfirmDeg[k] - svf.corObsDeg[k])) > 8.0) {
+						if (abs(wrapDeg(ori.corObsDeg[k] - svf.corObsDeg[k])) > 8.0) {
 							lastSvfVetoClockS[k] = nowRingS
 						} else {
 							lastSvfVetoClockS[k] = -1e9
@@ -1463,7 +1496,7 @@ class AutoHeadingRecovery(
 				for (ed in OnlineStrapSelfID.ALL_EDGES) {
 					if (!isEdgeActiveForTopology(ed.index, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap)) continue
 					if (ed.index < svf.edgeOk.size && svf.edgeOk[ed.index]) {
-						val relOri = wrapDeg(ori.corZfirmDeg[ed.child] - ori.corZfirmDeg[ed.parent])
+						val relOri = wrapDeg(ori.corObsDeg[ed.child] - ori.corObsDeg[ed.parent])
 						val relSvf = wrapDeg(svf.dNetRad[ed.index] * RAD_TO_DEG)
 						if (abs(wrapDeg(relOri - relSvf)) > 8.0) {
 							edgeLocalOpposeBuf[ed.child] = true
@@ -1613,12 +1646,7 @@ class AutoHeadingRecovery(
 			val rRthY = quatR11(qCopy, (t * 9 + 4) * 4)
 			val rLshY = quatR11(qCopy, (t * 9 + 5) * 4)
 			val rRshY = quatR11(qCopy, (t * 9 + 6) * 4)
-			if (yh >= 0.78 * yStandM &&
-				rChY >= 0.78 &&
-				rHipY >= 0.78 &&
-				min(rLthY, rRthY) >= 0.65 &&
-				max(rLshY, rRshY) >= 0.45
-			) {
+			if (isUprightPosture(yh, rChY, rHipY, rLthY, rRthY, rLshY, rRshY)) {
 				upCount++
 			}
 		}

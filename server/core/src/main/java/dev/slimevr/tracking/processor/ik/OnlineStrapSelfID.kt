@@ -66,6 +66,9 @@ class OnlineStrapSelfID(
 		const val MAX_ACC_MPS2 = 35.0
 		const val MAX_K_FROB = 250.0
 		const val MIN_EDGE_K_FROB = 4.0
+		const val CAUCHY_FLOOR_MPS2 = 0.30
+		const val CAUCHY_EDGE_LEN_COEFF = 0.85
+		const val CAUCHY_Y_ALPHA = 0.25
 		const val ANAT_AXIAL_FRAC = 0.15
 		const val MAX_AGE_MS = 50.0
 		const val MAX_LEVER_M = 0.45
@@ -214,12 +217,25 @@ class OnlineStrapSelfID(
 	private val ageScratch = DoubleArray(NUM_TRACKERS)
 	private val kFrob = DoubleArray(NUM_TRACKERS)
 
-	// Bone lengths for anatomical axial bounds (updated by setNominalPriors)
+	// Bone lengths for anatomical axial bounds & Cauchy-4 edge scale (updated by setNominalPriors)
+	private var boneHipLen: Double = 0.04
 	private var boneChestLen: Double = 0.20
+	private var boneLCh: Double = 0.40
 	private var boneWaistLen: Double = 0.18
 	private var boneUpperLegLen: Double = 0.42
 	private var boneLowerLegLen: Double = 0.50
 	private var boneUpperArmLen: Double = 0.30
+	private val edgeCharLen = doubleArrayOf(
+		0.5 * (0.04 + 0.18),
+		0.5 * (0.18 + 0.40),
+		0.42,
+		0.42,
+		0.5 * (0.42 + 0.50),
+		0.5 * (0.42 + 0.50),
+		0.30,
+		0.30,
+		0.5 * (0.04 + 0.18 + 0.40),
+	)
 
 	@Volatile
 	var lastSnapshot: StrapSnapshot = buildSnapshot()
@@ -269,12 +285,23 @@ class OnlineStrapSelfID(
 		hipsWidth: Double,
 		shouldersWidth: Double,
 	) {
+		boneHipLen = max(0.02, hipLen)
 		boneChestLen = max(0.05, chestLen)
 		boneWaistLen = max(0.05, waistLen)
 		boneUpperLegLen = max(0.10, upperLegLen)
 		boneLowerLegLen = max(0.10, lowerLegLen)
 		boneUpperArmLen = max(0.10, upperArmLen)
 		val lCh = upperChestLen + chestLen
+		boneLCh = max(0.10, lCh)
+		edgeCharLen[0] = 0.5 * (boneHipLen + boneWaistLen)
+		edgeCharLen[1] = 0.5 * (boneWaistLen + boneLCh)
+		edgeCharLen[2] = boneUpperLegLen
+		edgeCharLen[3] = boneUpperLegLen
+		edgeCharLen[4] = 0.5 * (boneUpperLegLen + boneLowerLegLen)
+		edgeCharLen[5] = 0.5 * (boneUpperLegLen + boneLowerLegLen)
+		edgeCharLen[6] = boneUpperArmLen
+		edgeCharLen[7] = boneUpperArmLen
+		edgeCharLen[IkDefaults.EDGE_HIP_CHEST_DIRECT] = 0.5 * (boneHipLen + boneWaistLen + boneLCh)
 		val wh = 0.5 * hipsWidth
 		val ws = 0.5 * shouldersWidth
 		setEdgePrior(0, 0.0, +0.5 * hipLen, 0.0, 0.0, -0.5 * waistLen, 0.0)
@@ -320,7 +347,8 @@ class OnlineStrapSelfID(
 		if (!IkHeadingConfigManager.isValidSavedStrapOffsets(savedOffsets)) {
 			return false
 		}
-		// Reject corrupted pre-reset warm-start offsets that deviate > 16 cm on any 3D lever arm from nominal uPrior
+		// Reject corrupted pre-reset warm-start offsets that deviate beyond anatomical prior bounds
+		// (CH->L/R_UA parent endpoint spans front-chest strap to shoulder joint, so allow MAX_SAVED_RADIAL_M = 0.30 m).
 		for (ed in EDGES) {
 			val vals = savedOffsets[ed.name] ?: return false
 			val nom = uPrior[ed.index]
@@ -340,7 +368,8 @@ class OnlineStrapSelfID(
 					(vals[5] - nom[5]) *
 					(vals[5] - nom[5]),
 			)
-			if (dp > 0.16 || dc > 0.16) {
+			val maxDevP = if (ed.index == 6 || ed.index == 7) IkHeadingConfigManager.MAX_SAVED_RADIAL_M else 0.16
+			if (dp > maxDevP || dc > 0.16) {
 				return false
 			}
 		}
@@ -906,15 +935,42 @@ class OnlineStrapSelfID(
 				aEdge[aRow + 5] = -kF[cRow + 2]
 				yEdge[row] = aF[acOff + row] - aF[apOff + row]
 			}
+			// Continuous Cauchy-4 physics-residual weight (V1_c4_m30L85_a25):
+			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
+			val uCur = uHat[ed.index]
+			var rSq = 0.0
+			var ySq = 0.0
+			for (row in 0 until 3) {
+				val aRow = row * 6
+				val yPred = aEdge[aRow + 0] *
+					uCur[0] +
+					aEdge[aRow + 1] *
+					uCur[1] +
+					aEdge[aRow + 2] *
+					uCur[2] +
+					aEdge[aRow + 3] *
+					uCur[3] +
+					aEdge[aRow + 4] *
+					uCur[4] +
+					aEdge[aRow + 5] *
+					uCur[5]
+				val dr = yEdge[row] - yPred
+				rSq += dr * dr
+				ySq += yEdge[row] * yEdge[row]
+			}
+			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[ed.index]) + CAUCHY_Y_ALPHA * sqrt(ySq)
+			val ratioSq = rSq / (dScale * dScale)
+			val dtW = dt / (1.0 + ratioSq * ratioSq)
+
 			val g = gram[ed.index]
 			val r = rhs[ed.index]
 			for (i in 0 until 6) {
 				val a0i = aEdge[i]
 				val a1i = aEdge[6 + i]
 				val a2i = aEdge[12 + i]
-				r[i] += dt * (a0i * yEdge[0] + a1i * yEdge[1] + a2i * yEdge[2])
+				r[i] += dtW * (a0i * yEdge[0] + a1i * yEdge[1] + a2i * yEdge[2])
 				for (j in i until 6) {
-					val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+					val v = dtW * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
 					g[i * 6 + j] += v
 					if (j != i) g[j * 6 + i] += v
 				}
@@ -1083,8 +1139,8 @@ class OnlineStrapSelfID(
 	private fun clampEdgeAnatomical(e: Int, u: DoubleArray) {
 		when (e) {
 			0 -> {
-				// HIP->WAIST: hip sits below/near hip-waist joint, waist sits above/near it
-				u[1] = max(u[1], -0.02)
+				// HIP->WAIST: hip sits below/near hip-waist joint (capped at hipLength so E0 never slides below hip sockets)
+				u[1] = u[1].coerceIn(-0.02, boneHipLen)
 				u[4] = min(u[4], 0.02)
 			}
 

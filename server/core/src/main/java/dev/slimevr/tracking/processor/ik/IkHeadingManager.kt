@@ -489,28 +489,27 @@ class IkHeadingManager(
 
 		val out = ArrayList<TrackerVisualView>(9)
 
-		// 0: HIP (anchored directly from edge 0 HIP->WAIST -> +5.5 cm back sacrum instead of hip sockets)
+		// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST; fallback to E0 only if neither thigh edge is learned)
 		run {
 			val gW = strapSelfId.isEdgeGreen(0)
 			val gL = strapSelfId.isEdgeGreen(2)
 			val gR = strapSelfId.isEdgeGreen(3)
-			val learned = gW || gL || gR || warm
-			val rawLoc = if (gW || warm) {
-				strapSelfId.copyEdgeU(0, u6Scratch)
-				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
-			} else if (gL || gR) {
+			val useL = gL || warm
+			val useR = gR || warm
+			val learned = useL || useR || gW
+			val rawLoc = if (useL || useR) {
 				var sx = 0.0
 				var sy = 0.0
 				var sz = 0.0
 				var c = 0
-				if (gL) {
+				if (useL) {
 					strapSelfId.copyEdgeU(2, u6Scratch)
 					sx += -wh - u6Scratch[0]
 					sy += -lHi - u6Scratch[1]
 					sz += -u6Scratch[2]
 					c++
 				}
-				if (gR) {
+				if (useR) {
 					strapSelfId.copyEdgeU(3, u6Scratch)
 					sx += +wh - u6Scratch[0]
 					sy += -lHi - u6Scratch[1]
@@ -518,6 +517,9 @@ class IkHeadingManager(
 					c++
 				}
 				doubleArrayOf(sx / c, sy / c, sz / c)
+			} else if (gW) {
+				strapSelfId.copyEdgeU(0, u6Scratch)
+				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
 			} else {
 				doubleArrayOf(0.0, -0.5 * lHi, +0.055)
 			}

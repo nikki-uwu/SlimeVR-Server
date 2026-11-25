@@ -154,22 +154,51 @@ class PerformanceAndLeakSoakTest {
 		repeat(10_000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
 		val activeUsPerTick = (System.nanoTime() - tActive0) * 1e-3 / 10_000.0
 
-		// Drive synthetic 3-axis rotations so all 8 edges converge GREEN & lock (persistedAllGreen = true)
+		// Drive physically consistent rigid-body 3-axis rotations so all 8 edges converge GREEN & lock (persistedAllGreen = true)
 		val strapLock = OnlineStrapSelfID()
+		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { strapLock.copyEdgePrior(e, it) } }
 		val rSynth = DoubleArray(81)
 		val aSynth = DoubleArray(27)
-		for (step in 0 until 2800) { // 28 s @ 100 Hz
-			val tS = step * 0.01
+		val dtSynth = 0.01
+		fun fillPosAt(tS: Double, rOut: DoubleArray, pOut: DoubleArray) {
 			for (i in 0 until 9) {
 				val rx = 0.6 * sin(2.7 * tS + i * 0.3)
 				val ry = 0.6 * cos(3.1 * tS + i * 0.5)
 				val rz = 0.6 * sin(3.7 * tS + i * 0.7)
 				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
-				OnlineStrapSelfID.quatToRowMajor3x3(q, rSynth, i * 9)
+				OnlineStrapSelfID.quatToRowMajor3x3(q, rOut, i * 9)
 			}
-			strapLock.stepDirect(0.01, aSynth, rSynth)
+			pOut.fill(0.0)
+			for (ed in OnlineStrapSelfID.EDGES) {
+				val u = uNom[ed.index]
+				val pOff = ed.parent * 9
+				val cOff = ed.child * 9
+				val ppOff = ed.parent * 3
+				val pcOff = ed.child * 3
+				for (row in 0 until 3) {
+					val rP = pOff + row * 3
+					val rC = cOff + row * 3
+					val dp = rOut[rP] * u[0] + rOut[rP + 1] * u[1] + rOut[rP + 2] * u[2]
+					val dc = rOut[rC] * u[3] + rOut[rC + 1] * u[4] + rOut[rC + 2] * u[5]
+					pOut[pcOff + row] = pOut[ppOff + row] + dp - dc
+				}
+			}
 		}
-		assertTrue(strapLock.isLockedGreen(), "Synthetic 3-axis excitation should converge all 8/8 GREEN & lock")
+		val rTmpM = DoubleArray(81)
+		val rTmpP = DoubleArray(81)
+		val pPrev = DoubleArray(27)
+		val pCur = DoubleArray(27)
+		val pNext = DoubleArray(27)
+		val invDt2 = 1.0 / (dtSynth * dtSynth)
+		for (step in 0 until 2800) { // 28 s @ 100 Hz
+			val tS = step * dtSynth
+			fillPosAt(tS - dtSynth, rTmpM, pPrev)
+			fillPosAt(tS + dtSynth, rTmpP, pNext)
+			fillPosAt(tS, rSynth, pCur)
+			for (k in 0 until 27) aSynth[k] = (pNext[k] - 2.0 * pCur[k] + pPrev[k]) * invDt2
+			strapLock.stepDirect(dtSynth, aSynth, rSynth)
+		}
+		assertTrue(strapLock.isLockedGreen(), "Synthetic rigid-body 3-axis excitation should converge all 8/8 GREEN & lock")
 		repeat(2000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
 		val tLockedSvf0 = System.nanoTime()
 		repeat(10_000) { strapLock.stepDirect(0.005, aSynth, rSynth) }

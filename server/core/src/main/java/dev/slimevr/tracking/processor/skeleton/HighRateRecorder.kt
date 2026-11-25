@@ -3,7 +3,9 @@ package dev.slimevr.tracking.processor.skeleton
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
+import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
@@ -622,8 +624,9 @@ class HighRateRecorder(
 
 		// Check which of the 3 native + 9 IMU devices received a NEW packet since last emit
 		val tH = skeleton.headTracker
-		val tLh = skeleton.leftHandTracker
-		val tRh = skeleton.rightHandTracker
+		val fallbackList = fallbackTrackersOverride ?: skeleton.humanPoseManager.server?.allTrackers
+		val tLh = skeleton.leftHandTracker ?: resolveFallbackController(wantLeft = true, allTrackers = fallbackList)
+		val tRh = skeleton.rightHandTracker ?: resolveFallbackController(wantLeft = false, allTrackers = fallbackList, exclude = tLh)
 
 		val tHip = skeleton.hipTracker
 		val tWai = skeleton.waistTracker
@@ -761,6 +764,49 @@ class HighRateRecorder(
 			}
 		}
 		return true
+	}
+
+	/** Optional tracker pool override for deterministic unit testing without a full VRServer. */
+	@Volatile
+	var fallbackTrackersOverride: List<Tracker>? = null
+
+	private fun resolveFallbackController(
+		wantLeft: Boolean,
+		allTrackers: List<Tracker>?,
+		exclude: Tracker? = null,
+	): Tracker? {
+		if (allTrackers == null) return null
+		val targetPos = if (wantLeft) TrackerPosition.LEFT_HAND else TrackerPosition.RIGHT_HAND
+		val sideToken = if (wantLeft) "left" else "right"
+		val shortToken = if (wantLeft) "handl" else "handr"
+		val otherToken = if (wantLeft) "right" else "left"
+		val otherShort = if (wantLeft) "handr" else "handl"
+		var firstNamedNonSteam: Tracker? = null
+		var firstUnnamedSteam: Tracker? = null
+		for (i in 0 until allTrackers.size) {
+			val t = allTrackers[i]
+			if (t === exclude || t.isInternal || t.isHmd || !t.hasPosition || !t.status.sendData) continue
+			val pos = t.trackerPosition
+			if (pos != null && pos != targetPos) continue
+			val isSteam = (t.device?.origin == DeviceOrigin.STEAMVR)
+			val n = t.name
+			val d = t.displayName
+			val matchesSide = n.contains(sideToken, ignoreCase = true) ||
+				d.contains(sideToken, ignoreCase = true) ||
+				n.contains(shortToken, ignoreCase = true) ||
+				d.contains(shortToken, ignoreCase = true)
+			if (matchesSide) {
+				if (isSteam) return t
+				if (firstNamedNonSteam == null) firstNamedNonSteam = t
+			} else if (isSteam && firstUnnamedSteam == null) {
+				val matchesOther = n.contains(otherToken, ignoreCase = true) ||
+					d.contains(otherToken, ignoreCase = true) ||
+					n.contains(otherShort, ignoreCase = true) ||
+					d.contains(otherShort, ignoreCase = true)
+				if (!matchesOther) firstUnnamedSteam = t
+			}
+		}
+		return firstNamedNonSteam ?: firstUnnamedSteam
 	}
 
 	private fun hasNewTick(slot: Int, t: Tracker?): Boolean {
