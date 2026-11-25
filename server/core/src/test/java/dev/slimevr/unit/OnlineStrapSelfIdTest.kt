@@ -31,6 +31,12 @@ class OnlineStrapSelfIdTest {
 		val REAL_SLIMEBIN_105837 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_105837.slimebin",
 		)
+		val REAL_SLIMEBIN_025130 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-25_025130.slimebin",
+		)
+		val REAL_SLIMEBIN_031027 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-25_031027.slimebin",
+		)
 	}
 
 	@Test
@@ -322,5 +328,251 @@ class OnlineStrapSelfIdTest {
 		strap.onYawReset()
 		assertEquals(8, strap.nGreenEdges(), "Yaw reset MUST preserve GREEN edges")
 		assertEquals(uBefore["HIP->L_TH"], strap.exportOffsetsMap()["HIP->L_TH"])
+	}
+
+	@Test
+	fun testVerifyInsteadOfWipeAcrossMountingResetsOnRealCaptures() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+			REAL_SLIMEBIN_105837.exists(),
+			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
+		)
+
+		fun applyNikkiPriors(id: OnlineStrapSelfID) {
+			id.setNominalPriors(
+				upperChestLen = 0.19991,
+				chestLen = 0.19991,
+				waistLen = 0.18464,
+				hipLen = 0.041122817,
+				upperLegLen = 0.41781,
+				lowerLegLen = 0.50828,
+				upperArmLen = 0.31701,
+				hipsWidth = 0.26,
+				shouldersWidth = 0.35,
+			)
+		}
+
+		// Load full 105837 post-reset frames (stride=2 for speed, ~100 Hz)
+		val sl1058 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
+		val postIdx = sl1058.t.indices.filter { sl1058.rc[it] >= 2 }
+		assertTrue(postIdx.size > 5000)
+
+		// 1. Cold learn on 105837 to obtain converged true offsets
+		val cold = OnlineStrapSelfID()
+		applyNikkiPriors(cold)
+		cold.onMountingOrFullReset()
+		val p3 = DoubleArray(3)
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) cold.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			cold.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+		}
+		assertEquals(8, cold.nGreenEdges(), "Baseline cold learn on 105837 must converge 8/8 GREEN")
+		val trueOffsets = cold.exportOffsetsMap()
+
+		// 2. Unchanged straps across mounting reset (cold-converged -> mounting reset -> zero nominal jump!)
+		cold.onMountingOrFullReset()
+		assertEquals(8, cold.nGreenEdges(), "Mounting reset on converged edges must keep 8/8 GREEN immediately (no nominal flash)")
+		assertTrue(cold.anyActiveEdgeVerifying(), "Trusted edges must enter verification mode after mounting reset")
+		assertFalse(cold.isLockedGreen(), "Must not short-circuit isLockedGreen while edges are verifying")
+
+		var droppedDuringUnchanged = false
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) cold.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			cold.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+			if (cold.nGreenEdges() < 8) droppedDuringUnchanged = true
+		}
+		val unchangedRms = (0 until 8).map { cold.getLastVerifyRelRms(it) }
+		val unchangedDuCm = (0 until 8).map { cold.getLastVerifyDuM(it) * 100.0 }
+		println(
+			"[VerifyTest 105837 UNCHANGED] relRms=${unchangedRms.map { "%.3f".format(it) }}, " +
+				"duCm=${unchangedDuCm.map { "%.1f".format(it) }}, " +
+				"nGreen=${cold.nGreenEdges()}/8, anyVerifying=${cold.anyActiveEdgeVerifying()}, locked=${cold.isLockedGreen()}",
+		)
+		assertFalse(droppedDuringUnchanged, "No edge may drop GREEN during unchanged replay")
+		assertEquals(8, cold.nGreenEdges())
+		assertFalse(cold.anyActiveEdgeVerifying(), "All 8 edges should finish verifying on 105837")
+		assertTrue(cold.isLockedGreen(), "All 8 verified unchanged edges must lock GREEN")
+		assertEquals(trueOffsets["L_TH->L_SH"], cold.exportOffsetsMap()["L_TH->L_SH"], "Verified u_hat must stay identical")
+
+		// 3. One strap moved (15 cm along shin Y on E4 L_TH->L_SH) -> ONLY E4 drops & re-learns!
+		val movedY = OnlineStrapSelfID()
+		applyNikkiPriors(movedY)
+		val nomMap = movedY.exportOffsetsMap()
+		val shiftedOffsets = LinkedHashMap(trueOffsets)
+		val origE4 = trueOffsets["L_TH->L_SH"]!!
+		val nomE4 = nomMap["L_TH->L_SH"]!!
+		val ySign = if (origE4[4] >= nomE4[4]) -1.0 else 1.0
+		shiftedOffsets["L_TH->L_SH"] = listOf(origE4[0], origE4[1], origE4[2], origE4[3], origE4[4] + ySign * 0.15, origE4[5])
+		assertTrue(movedY.loadWarmStart(shiftedOffsets), "loadWarmStart(shiftedOffsets) must succeed")
+		movedY.onMountingOrFullReset()
+		assertEquals(8, movedY.nGreenEdges(), "Warm-start mounting reset starts at 8/8 GREEN pending verification")
+		var e4Dropped = false
+		var otherDropped = false
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) movedY.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			movedY.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+			if (!movedY.isEdgeGreen(4)) e4Dropped = true
+			for (e in 0 until 8) {
+				if (e != 4 && !movedY.isEdgeGreen(e)) otherDropped = true
+			}
+		}
+		val movedYRms = (0 until 8).map { movedY.getLastVerifyRelRms(it) }
+		val movedYDuCm = (0 until 8).map { movedY.getLastVerifyDuM(it) * 100.0 }
+		val relearnedE4 = movedY.exportOffsetsMap()["L_TH->L_SH"]!!
+		val errAfterCm = sqrt(
+			(relearnedE4[3] - origE4[3]) *
+				(relearnedE4[3] - origE4[3]) +
+				(relearnedE4[4] - origE4[4]) *
+				(relearnedE4[4] - origE4[4]) +
+				(relearnedE4[5] - origE4[5]) *
+				(relearnedE4[5] - origE4[5]),
+		) *
+			100.0
+		println(
+			"[VerifyTest 105837 MOVED_E4_15cmY] relRms=${movedYRms.map { "%.3f".format(it) }}, " +
+				"duCm=${movedYDuCm.map { "%.1f".format(it) }}, " +
+				"e4Dropped=$e4Dropped, otherDropped=$otherDropped, relearnErrCm=${"%.2f".format(errAfterCm)} cm, nGreen=${movedY.nGreenEdges()}/8",
+		)
+		assertTrue(e4Dropped, "Moved E4 (15 cm Y) MUST fail verification and drop out of GREEN")
+		assertFalse(otherDropped, "Unchanged 7 edges MUST stay GREEN while E4 re-learns")
+		assertTrue(errAfterCm < 3.0, "Re-learned E4 shin offset should converge within 3 cm of true offset, got $errAfterCm cm")
+
+		// 4. One strap flipped Z (12 cm Z shift on E4 L_TH->L_SH) -> ONLY E4 drops & re-learns!
+		val movedZ = OnlineStrapSelfID()
+		applyNikkiPriors(movedZ)
+		val flippedZOffsets = LinkedHashMap(trueOffsets)
+		val zSign = if (origE4[5] >= 0.0) -1.0 else 1.0
+		flippedZOffsets["L_TH->L_SH"] = listOf(origE4[0], origE4[1], origE4[2], origE4[3], origE4[4], origE4[5] + zSign * 0.12)
+		assertTrue(movedZ.loadWarmStart(flippedZOffsets))
+		movedZ.onMountingOrFullReset()
+		var e4DroppedZ = false
+		var otherDroppedZ = false
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) movedZ.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			movedZ.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+			if (!movedZ.isEdgeGreen(4)) e4DroppedZ = true
+			for (e in 0 until 8) {
+				if (e != 4 && !movedZ.isEdgeGreen(e)) otherDroppedZ = true
+			}
+		}
+		val movedZRms = (0 until 8).map { movedZ.getLastVerifyRelRms(it) }
+		val movedZDuCm = (0 until 8).map { movedZ.getLastVerifyDuM(it) * 100.0 }
+		println(
+			"[VerifyTest 105837 MOVED_E4_12cmZ] relRms=${movedZRms.map { "%.3f".format(it) }}, " +
+				"duCm=${movedZDuCm.map { "%.1f".format(it) }}, " +
+				"e4Dropped=$e4DroppedZ, otherDropped=$otherDroppedZ, nGreen=${movedZ.nGreenEdges()}/8",
+		)
+		assertTrue(e4DroppedZ, "Moved E4 (flipped Z) MUST fail verification and drop out of GREEN")
+		assertFalse(otherDroppedZ, "Unchanged 7 edges MUST stay GREEN on flipped-Z E4")
+
+		// 5. Real 025130 Seg 1+2 (with chest hand-pokes & thigh wiggles!) -> Cauchy-4 protects verification!
+		if (REAL_SLIMEBIN_025130.exists()) {
+			val slPoke = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_025130, 0.0, 780.0, stride = 3)
+			// Learn clean Seg 0 offsets (rc == 0)
+			val seg0 = OnlineStrapSelfID()
+			applyNikkiPriors(seg0)
+			seg0.onMountingOrFullReset()
+			for (i in 1 until slPoke.t.size) {
+				if (slPoke.rc[i] != 0) break
+				val dt = (slPoke.t[i] - slPoke.t[i - 1]).coerceIn(1e-4, 0.10)
+				p3[0] = slPoke.pHmd[i].x.toDouble()
+				p3[1] = slPoke.pHmd[i].y.toDouble()
+				p3[2] = slPoke.pHmd[i].z.toDouble()
+				seg0.stepDirectGuarded(dt, slPoke.aWorldAll[i], slPoke.rAdjAll[i], p3, slPoke.qHmd[i])
+			}
+			val clean0251 = seg0.exportOffsetsMap()
+
+			val pokeVerify = OnlineStrapSelfID()
+			applyNikkiPriors(pokeVerify)
+			assertTrue(pokeVerify.loadWarmStart(clean0251))
+			pokeVerify.onMountingOrFullReset()
+			var prevRc = -1
+			for (i in 1 until slPoke.t.size) {
+				val rc = slPoke.rc[i]
+				if (rc !in 1..2) continue
+				if (prevRc >= 0 && rc != prevRc) pokeVerify.onYawReset()
+				prevRc = rc
+				val dt = (slPoke.t[i] - slPoke.t[i - 1]).coerceIn(1e-4, 0.10)
+				p3[0] = slPoke.pHmd[i].x.toDouble()
+				p3[1] = slPoke.pHmd[i].y.toDouble()
+				p3[2] = slPoke.pHmd[i].z.toDouble()
+				pokeVerify.stepDirectGuarded(dt, slPoke.aWorldAll[i], slPoke.rAdjAll[i], p3, slPoke.qHmd[i])
+			}
+			val pokeRms = (0 until 8).map { pokeVerify.getLastVerifyRelRms(it) }
+			val pokeDuCm = (0 until 8).map { pokeVerify.getLastVerifyDuM(it) * 100.0 }
+			println(
+				"[VerifyTest 025130 POKES] relRms=${pokeRms.map { if (it.isNaN()) "NaN" else "%.3f".format(it) }}, " +
+					"duCm=${pokeDuCm.map { if (it.isNaN()) "NaN" else "%.1f".format(it) }}, " +
+					"nGreen=${pokeVerify.nGreenEdges()}/8, verifying=${(0 until 8).map { pokeVerify.isEdgeVerifying(it) }}",
+			)
+			assertEquals(8, pokeVerify.nGreenEdges(), "Hand-pokes during 025130 Seg 1+2 must NOT falsely drop any unchanged edge!")
+		}
+
+		// 6. Real 031027 unchanged check (converged Seg 0 -> mounting reset -> Seg 0 replay stays 8/8 GREEN)
+		if (REAL_SLIMEBIN_031027.exists()) {
+			val sl0310 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_031027, 0.0, 260.0, stride = 3)
+			val id0310 = OnlineStrapSelfID()
+			applyNikkiPriors(id0310)
+			id0310.onMountingOrFullReset()
+			for (i in 1 until sl0310.t.size) {
+				if (sl0310.rc[i] != sl0310.rc[i - 1]) id0310.onYawReset()
+				val dt = (sl0310.t[i] - sl0310.t[i - 1]).coerceIn(1e-4, 0.10)
+				p3[0] = sl0310.pHmd[i].x.toDouble()
+				p3[1] = sl0310.pHmd[i].y.toDouble()
+				p3[2] = sl0310.pHmd[i].z.toDouble()
+				id0310.stepDirectGuarded(dt, sl0310.aWorldAll[i], sl0310.rAdjAll[i], p3, sl0310.qHmd[i])
+			}
+			val greenBefore = id0310.nGreenEdges()
+			id0310.onMountingOrFullReset()
+			assertEquals(greenBefore, id0310.nGreenEdges(), "Mounting reset on 031027 must preserve all previously GREEN edges")
+			for (i in 1 until sl0310.t.size) {
+				if (sl0310.rc[i] != sl0310.rc[i - 1]) id0310.onYawReset()
+				val dt = (sl0310.t[i] - sl0310.t[i - 1]).coerceIn(1e-4, 0.10)
+				p3[0] = sl0310.pHmd[i].x.toDouble()
+				p3[1] = sl0310.pHmd[i].y.toDouble()
+				p3[2] = sl0310.pHmd[i].z.toDouble()
+				id0310.stepDirectGuarded(dt, sl0310.aWorldAll[i], sl0310.rAdjAll[i], p3, sl0310.qHmd[i])
+			}
+			val r0310 = (0 until 8).map { id0310.getLastVerifyRelRms(it) }
+			val d0310 = (0 until 8).map { id0310.getLastVerifyDuM(it) * 100.0 }
+			println(
+				"[VerifyTest 031027 UNCHANGED] greenBefore=$greenBefore, greenAfter=${id0310.nGreenEdges()}/8, " +
+					"relRms=${r0310.map { if (it.isNaN()) "NaN" else "%.3f".format(it) }}, " +
+					"duCm=${d0310.map { if (it.isNaN()) "NaN" else "%.1f".format(it) }}",
+			)
+			assertTrue(id0310.nGreenEdges() >= greenBefore, "Unchanged 031027 must not lose GREEN edges on verification")
+		}
+
+		// 6. resetCold() clears all verification & GREEN state and restores nominal priors
+		cold.resetCold()
+		assertFalse(cold.warmStarted)
+		assertEquals(0, cold.nGreenEdges())
+		assertFalse(cold.anyActiveEdgeVerifying())
+		assertFalse(cold.isLockedGreen())
+		val nom = OnlineStrapSelfID().also { applyNikkiPriors(it) }.exportOffsetsMap()
+		assertEquals(nom["L_TH->L_SH"], cold.exportOffsetsMap()["L_TH->L_SH"], "resetCold() must restore nominal priors")
 	}
 }

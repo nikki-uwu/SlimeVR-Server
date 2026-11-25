@@ -78,6 +78,11 @@ class OnlineStrapSelfID(
 		const val STAB_THRESH_M = 0.008
 		const val STAB_WINDOW_S = 10.0
 		const val HIST_CAP = 16
+		const val VERIFY_MIN_EXC_S = 3.0
+		const val VERIFY_MIN_Y2 = 1.5
+		const val VERIFY_MIN_Y_MPS2 = 0.20
+		const val VERIFY_MAX_REL_RMS = 0.55
+		const val VERIFY_MAX_DU_M = 0.045
 		private const val RAD_TO_DEG = 180.0 / PI
 
 		val ROLE_NAMES = arrayOf(
@@ -172,15 +177,24 @@ class OnlineStrapSelfID(
 	var nUpdates: Long = 0L
 		private set
 
-	// Per-edge 6x6 Gram matrices, rhs, prior, solved u_hat (0..7 standard + 8 direct HIP->CHEST when WAIST absent)
+	// Per-edge 6x6 Gram matrices, rhs, nominal/active prior, solved u_hat (0..7 standard + 8 direct HIP->CHEST when WAIST absent)
 	private val totalEdges = IkDefaults.TOTAL_EDGE_SLOTS
 	private val gram = Array(totalEdges) { DoubleArray(36) }
 	private val rhs = Array(totalEdges) { DoubleArray(6) }
+	private val uNominal = Array(totalEdges) { DoubleArray(6) }
 	private val uPrior = Array(totalEdges) { DoubleArray(6) }
 	private val uHat = Array(totalEdges) { DoubleArray(6) }
+	private val edgeLambda = DoubleArray(totalEdges) { COLD_LAMBDA }
 	private val edgeGreen = BooleanArray(totalEdges)
 	private val edgeMinEig = DoubleArray(totalEdges)
 	private val edgeStabCm = DoubleArray(totalEdges) { 999.0 }
+	private val edgeVerifying = BooleanArray(totalEdges)
+	private val edgeVerifiedLock = BooleanArray(totalEdges)
+	private val verSumY2 = DoubleArray(totalEdges)
+	private val verSumR2 = DoubleArray(totalEdges)
+	private val verExcS = DoubleArray(totalEdges)
+	private val lastVerifyRelRms = DoubleArray(totalEdges) { Double.NaN }
+	private val lastVerifyDuM = DoubleArray(totalEdges) { Double.NaN }
 
 	@Volatile
 	var hasWaist: Boolean = true
@@ -209,6 +223,8 @@ class OnlineStrapSelfID(
 	// Scratch arrays (zero per-tick heap allocations)
 	private val aEdge = DoubleArray(18) // 3x6 row-major
 	private val yEdge = DoubleArray(3)
+	private val rEdge = DoubleArray(3)
+	private val zero6 = DoubleArray(6)
 	private val solveMat6 = Array(6) { DoubleArray(6) }
 	private val solveRhs6 = DoubleArray(6)
 	private val eigMat6 = Array(6) { DoubleArray(6) }
@@ -324,23 +340,33 @@ class OnlineStrapSelfID(
 		uChPrior[0] = 0.0
 		uChPrior[1] = max(0.20, lCh * 0.85)
 		uChPrior[2] = 0.0
-		if (!warmStarted) {
-			for (e in 0 until totalEdges) {
-				System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
+		var updatedAny = false
+		for (e in 0 until totalEdges) {
+			if (!warmStarted && !edgeGreen[e] && !edgeVerifying[e] && !edgeVerifiedLock[e]) {
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				updatedAny = true
 			}
+		}
+		if (!warmStarted) {
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+		if (updatedAny) {
 			lastSnapshot = buildSnapshot()
 		}
 	}
 
 	private fun setEdgePrior(e: Int, upx: Double, upy: Double, upz: Double, ucx: Double, ucy: Double, ucz: Double) {
-		val dst = uPrior[e]
-		dst[0] = upx
-		dst[1] = upy
-		dst[2] = upz
-		dst[3] = ucx
-		dst[4] = ucy
-		dst[5] = ucz
+		val nom = uNominal[e]
+		nom[0] = upx
+		nom[1] = upy
+		nom[2] = upz
+		nom[3] = ucx
+		nom[4] = ucy
+		nom[5] = ucz
+		if (!warmStarted && !edgeGreen[e] && !edgeVerifying[e] && !edgeVerifiedLock[e]) {
+			System.arraycopy(nom, 0, uPrior[e], 0, 6)
+		}
 	}
 
 	fun loadWarmStart(savedOffsets: Map<String, List<Double>>): Boolean {
@@ -351,7 +377,7 @@ class OnlineStrapSelfID(
 		// (CH->L/R_UA parent endpoint spans front-chest strap to shoulder joint, so allow MAX_SAVED_RADIAL_M = 0.30 m).
 		for (ed in EDGES) {
 			val vals = savedOffsets[ed.name] ?: return false
-			val nom = uPrior[ed.index]
+			val nom = uNominal[ed.index]
 			val dp = sqrt(
 				(vals[0] - nom[0]) *
 					(vals[0] - nom[0]) +
@@ -369,7 +395,8 @@ class OnlineStrapSelfID(
 					(vals[5] - nom[5]),
 			)
 			val maxDevP = if (ed.index == 6 || ed.index == 7) IkHeadingConfigManager.MAX_SAVED_RADIAL_M else 0.16
-			if (dp > maxDevP || dc > 0.16) {
+			val maxDevC = if (ed.index == 1) 0.24 else 0.16
+			if (dp > maxDevP || dc > maxDevC) {
 				return false
 			}
 		}
@@ -379,6 +406,14 @@ class OnlineStrapSelfID(
 				uPrior[ed.index][i] = vals[i]
 				uHat[ed.index][i] = vals[i]
 			}
+			edgeLambda[ed.index] = WARM_LAMBDA
+			edgeVerifying[ed.index] = false
+			edgeVerifiedLock[ed.index] = false
+			verSumY2[ed.index] = 0.0
+			verSumR2[ed.index] = 0.0
+			verExcS[ed.index] = 0.0
+			lastVerifyRelRms[ed.index] = Double.NaN
+			lastVerifyDuM[ed.index] = Double.NaN
 		}
 		warmStarted = true
 		lambdaPrior = WARM_LAMBDA
@@ -403,6 +438,19 @@ class OnlineStrapSelfID(
 	}
 
 	fun isEdgeGreen(edgeIndex: Int): Boolean = edgeGreen[edgeIndex]
+
+	fun isEdgeVerifying(edgeIndex: Int): Boolean = edgeVerifying[edgeIndex]
+
+	fun getLastVerifyRelRms(edgeIndex: Int): Double = lastVerifyRelRms[edgeIndex]
+
+	fun getLastVerifyDuM(edgeIndex: Int): Double = lastVerifyDuM[edgeIndex]
+
+	fun anyActiveEdgeVerifying(): Boolean {
+		for (e in 0 until totalEdges) {
+			if (isEdgeActive(e) && edgeVerifying[e]) return true
+		}
+		return false
+	}
 
 	fun isEdgeActive(e: Int): Boolean = when (e) {
 		0, 1 -> hasWaist
@@ -433,7 +481,7 @@ class OnlineStrapSelfID(
 
 	fun isAllGreen(): Boolean = nGreenEdges() == activeEdgeCount()
 
-	fun isLockedGreen(): Boolean = persistedAllGreen && isAllGreen()
+	fun isLockedGreen(): Boolean = persistedAllGreen && isAllGreen() && !anyActiveEdgeVerifying()
 
 	/**
 	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
@@ -449,11 +497,12 @@ class OnlineStrapSelfID(
 
 	/**
 	 * Called on Mounting or Full reset: enables session ingestion (`hasCleanReset = true`),
-	 * resets SVF4 warmup, and cleanly resets Gram if previous state was never cleanly mounted/GREEN
-	 * (only preserving warm-start / decayed Gram from validated post-reset GREEN estimates).
+	 * resets SVF4 warmup, and puts previously trusted edges (warm-started or post-reset GREEN)
+	 * into non-destructive residual verification instead of wiping them back to nominal.
+	 * Untrusted edges start cleanly from nominal at `COLD_LAMBDA`.
 	 */
 	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
-		val hadValidatedState = hasCleanReset && (isAllGreen() || warmStarted)
+		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
 		svfInitialized = false
 		svfValid = false
@@ -465,41 +514,54 @@ class OnlineStrapSelfID(
 		histWrite = 0
 		persistedAllGreen = false
 		loggedPersistReject = false
-		if (hadValidatedState) {
-			for (e in 0 until totalEdges) {
-				val g = gram[e]
-				val r = rhs[e]
-				for (i in 0 until 36) g[i] *= 0.25
-				for (i in 0 until 6) r[i] *= 0.25
+
+		if (skeleton != null) {
+			setNominalPriorsFromSkeleton(skeleton)
+		}
+
+		var anyTrusted = false
+		for (e in 0 until totalEdges) {
+			val trusted = (warmStarted && e < NUM_EDGES) || (hadCleanReset && edgeGreen[e])
+			gram[e].fill(0.0)
+			rhs[e].fill(0.0)
+			verSumY2[e] = 0.0
+			verSumR2[e] = 0.0
+			verExcS[e] = 0.0
+			lastVerifyRelRms[e] = Double.NaN
+			lastVerifyDuM[e] = Double.NaN
+			edgeVerifiedLock[e] = false
+			if (trusted) {
+				anyTrusted = true
+				System.arraycopy(uHat[e], 0, uPrior[e], 0, 6)
+				edgeLambda[e] = WARM_LAMBDA
+				edgeGreen[e] = true
+				edgeVerifying[e] = true
+				if (edgeMinEig[e] < SIGMA_MIN_THRESH) edgeMinEig[e] = SIGMA_MIN_THRESH
+				edgeStabCm[e] = 0.0
+			} else {
+				edgeLambda[e] = COLD_LAMBDA
 				edgeGreen[e] = false
+				edgeVerifying[e] = false
+				edgeMinEig[e] = 0.0
+				edgeStabCm[e] = 999.0
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 			}
+		}
+
+		if (anyTrusted) {
 			for (i in 0 until 9) gramCh[i] *= 0.25
 			for (i in 0 until 3) rhsCh[i] *= 0.25
+			nextSolveAtS = elapsedS + 1.0
 		} else {
 			tAccumS = 0.0
 			nUpdates = 0L
 			elapsedS = 0.0
 			nextSolveAtS = 1.0
-			for (e in 0 until totalEdges) {
-				gram[e].fill(0.0)
-				rhs[e].fill(0.0)
-				edgeGreen[e] = false
-				edgeMinEig[e] = 0.0
-				edgeStabCm[e] = 999.0
-			}
 			gramCh.fill(0.0)
 			rhsCh.fill(0.0)
-			if (!warmStarted) {
-				lambdaPrior = COLD_LAMBDA
-				if (skeleton != null) {
-					setNominalPriorsFromSkeleton(skeleton)
-				} else {
-					for (e in 0 until totalEdges) {
-						System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
-					}
-					System.arraycopy(uChPrior, 0, uChHat, 0, 3)
-				}
-			}
+			lambdaPrior = COLD_LAMBDA
+			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
 		lastSnapshot = buildSnapshot()
 	}
@@ -527,7 +589,15 @@ class OnlineStrapSelfID(
 		for (e in 0 until totalEdges) {
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
+			edgeLambda[e] = COLD_LAMBDA
 			edgeGreen[e] = false
+			edgeVerifying[e] = false
+			edgeVerifiedLock[e] = false
+			verSumY2[e] = 0.0
+			verSumR2[e] = 0.0
+			verExcS[e] = 0.0
+			lastVerifyRelRms[e] = Double.NaN
+			lastVerifyDuM[e] = Double.NaN
 			edgeMinEig[e] = 0.0
 			edgeStabCm[e] = 999.0
 		}
@@ -537,7 +607,8 @@ class OnlineStrapSelfID(
 			setNominalPriorsFromSkeleton(skeleton)
 		} else {
 			for (e in 0 until totalEdges) {
-				System.arraycopy(uPrior[e], 0, uHat[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 			}
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
@@ -912,13 +983,15 @@ class OnlineStrapSelfID(
 
 		// Rate-invariant dt-weighted Gram updates across active edges (with per-edge EIV excitation gate)
 		for (ed in ALL_EDGES) {
-			if (!isEdgeActive(ed.index)) continue
+			val edgeIdx = ed.index
+			if (!isEdgeActive(edgeIdx)) continue
+			if (edgeGreen[edgeIdx] && edgeVerifiedLock[edgeIdx]) continue
 			val kp = kFrob[ed.parent]
 			val kc = kFrob[ed.child]
 			if (max(kp, kc) < MIN_EDGE_K_FROB) continue
 			// Require child rotational excitation on thigh/shin edges so quiet planted-foot squats
 			// do not EIV-shrink lower-leg lever arms toward the knee/hip joint.
-			if ((ed.index == 2 || ed.index == 3 || ed.index == 4 || ed.index == 5) && kc < MIN_EDGE_K_FROB) continue
+			if ((edgeIdx == 2 || edgeIdx == 3 || edgeIdx == 4 || edgeIdx == 5) && kc < MIN_EDGE_K_FROB) continue
 			val pOff = ed.parent * 9
 			val cOff = ed.child * 9
 			val apOff = ed.parent * 3
@@ -937,7 +1010,7 @@ class OnlineStrapSelfID(
 			}
 			// Continuous Cauchy-4 physics-residual weight (V1_c4_m30L85_a25):
 			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
-			val uCur = uHat[ed.index]
+			val uCur = uHat[edgeIdx]
 			var rSq = 0.0
 			var ySq = 0.0
 			for (row in 0 until 3) {
@@ -955,15 +1028,79 @@ class OnlineStrapSelfID(
 					aEdge[aRow + 5] *
 					uCur[5]
 				val dr = yEdge[row] - yPred
+				rEdge[row] = dr
 				rSq += dr * dr
 				ySq += yEdge[row] * yEdge[row]
 			}
-			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[ed.index]) + CAUCHY_Y_ALPHA * sqrt(ySq)
+			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
 			val ratioSq = rSq / (dScale * dScale)
 			val dtW = dt / (1.0 + ratioSq * ratioSq)
 
-			val g = gram[ed.index]
-			val r = rhs[ed.index]
+			if (edgeVerifying[edgeIdx]) {
+				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2) {
+					val g = gram[edgeIdx]
+					val r = rhs[edgeIdx]
+					for (i in 0 until 6) {
+						val a0i = aEdge[i]
+						val a1i = aEdge[6 + i]
+						val a2i = aEdge[12 + i]
+						r[i] += dtW * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
+						for (j in i until 6) {
+							val v = dtW * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+							g[i * 6 + j] += v
+							if (j != i) g[j * 6 + i] += v
+						}
+					}
+					verSumY2[edgeIdx] += dtW * ySq
+					verSumR2[edgeIdx] += dtW * rSq
+					verExcS[edgeIdx] += dtW
+					if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S && verSumY2[edgeIdx] >= VERIFY_MIN_Y2) {
+						val relRms = sqrt(verSumR2[edgeIdx] / verSumY2[edgeIdx])
+						for (i in 0 until 6) {
+							for (j in 0 until 6) {
+								solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+							}
+						}
+						val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
+						val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
+						val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
+						val duMaxM = max(duP, duC)
+						lastVerifyRelRms[edgeIdx] = relRms
+						lastVerifyDuM[edgeIdx] = duMaxM
+						g.fill(0.0)
+						r.fill(0.0)
+						if (relRms <= VERIFY_MAX_REL_RMS && duMaxM <= VERIFY_MAX_DU_M) {
+							edgeVerifying[edgeIdx] = false
+							edgeVerifiedLock[edgeIdx] = true
+							edgeGreen[edgeIdx] = true
+							if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
+							edgeStabCm[edgeIdx] = 0.0
+							LogManager.info(
+								"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
+									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm)",
+							)
+						} else {
+							edgeVerifying[edgeIdx] = false
+							edgeVerifiedLock[edgeIdx] = false
+							edgeGreen[edgeIdx] = false
+							edgeMinEig[edgeIdx] = 0.0
+							edgeStabCm[edgeIdx] = 999.0
+							edgeLambda[edgeIdx] = COLD_LAMBDA
+							System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
+							System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
+							LogManager.info(
+								"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
+									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm); re-learning from nominal",
+							)
+						}
+						lastSnapshot = buildSnapshot()
+					}
+				}
+				continue
+			}
+
+			val g = gram[edgeIdx]
+			val r = rhs[edgeIdx]
 			for (i in 0 until 6) {
 				val a0i = aEdge[i]
 				val a1i = aEdge[6 + i]
@@ -1012,13 +1149,15 @@ class OnlineStrapSelfID(
 		for (ed in ALL_EDGES) {
 			val e = ed.index
 			if (!isEdgeActive(e)) continue
+			if (edgeVerifying[e] || (edgeGreen[e] && edgeVerifiedLock[e])) continue
 			val g = gram[e]
 			val r = rhs[e]
 			val pr = uPrior[e]
+			val lam = edgeLambda[e]
 			for (i in 0 until 6) {
-				solveRhs6[i] = r[i] + lambdaPrior * pr[i]
+				solveRhs6[i] = r[i] + lam * pr[i]
 				for (j in 0 until 6) {
-					solveMat6[i][j] = g[i * 6 + j] + if (i == j) lambdaPrior else 0.0
+					solveMat6[i][j] = g[i * 6 + j] + if (i == j) lam else 0.0
 				}
 			}
 			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
@@ -1061,9 +1200,17 @@ class OnlineStrapSelfID(
 		}
 
 		var allG = true
+		var anyVerifying = false
 		for (ed in ALL_EDGES) {
 			val e = ed.index
 			if (!isEdgeActive(e)) continue
+			if (edgeVerifying[e]) {
+				anyVerifying = true
+				continue
+			}
+			if (edgeGreen[e] && edgeVerifiedLock[e]) {
+				continue
+			}
 			val minEig = max(0.0, symmetricMinEigenvalue6(gram[e]))
 			edgeMinEig[e] = minEig
 			val dMaxM = if (prevSlot >= 0) {
@@ -1083,7 +1230,7 @@ class OnlineStrapSelfID(
 			if (!edgeGreen[e]) allG = false
 		}
 
-		if (allG && !persistedAllGreen && hasWaist && hasLeftArm && hasRightArm) {
+		if (allG && !anyVerifying && !persistedAllGreen && hasWaist && hasLeftArm && hasRightArm) {
 			val exported = exportOffsetsMap()
 			if (IkHeadingConfigManager.isValidSavedStrapOffsets(exported)) {
 				persistedAllGreen = true
@@ -1095,7 +1242,7 @@ class OnlineStrapSelfID(
 					"[OnlineStrapSelfID] All edges GREEN, but saved strap offset validation rejected persistence",
 				)
 			}
-		} else if (allG && !persistedAllGreen) {
+		} else if (allG && !anyVerifying && !persistedAllGreen) {
 			persistedAllGreen = true
 		}
 
