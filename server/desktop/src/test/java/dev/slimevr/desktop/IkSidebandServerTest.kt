@@ -4,8 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import dev.slimevr.desktop.ik.IkSidebandServer
 import dev.slimevr.desktop.platform.windows.WindowsThreadScheduler
 import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -16,6 +18,7 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -323,6 +326,137 @@ class IkSidebandServerTest {
 			val s1 = mapper.readTree(b1)
 			assertEquals(IkHeadingConfig.SPINE_MODE_ANALYTICAL, s1.get("config").get("spineIkMode").asText())
 			assertEquals(IkHeadingConfig.SPINE_MODE_ANALYTICAL, s1.get("rigidSpineIk").get("mode").asText())
+		} finally {
+			server.stop()
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testProportionsApplyClearsStaleMountResultMutualExclusionAndMeasuredFsHz(@TempDir tempDir: Path) {
+		fun eulerYzx(pitchDeg: Double): Quaternion = EulerAngles(
+			EulerOrder.YZX,
+			Math.toRadians(pitchDeg).toFloat(),
+			0f,
+			0f,
+		).toQuaternion().unit()
+
+		fun rotV(q: Quaternion, x: Double, y: Double, z: Double): Vector3 = q.sandwich(Vector3(x.toFloat(), y.toFloat(), z.toFloat()))
+
+		val tHead = Tracker(
+			device = null,
+			id = 0,
+			name = "HEAD",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isHmd = true,
+			trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+		val posList = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+		val imus = Array(9) { idx ->
+			Tracker(
+				device = null,
+				id = idx + 1,
+				name = posList[idx].name,
+				trackerPosition = posList[idx],
+				hasRotation = true,
+				hasAcceleration = true,
+				allowReset = true,
+				allowMounting = true,
+				trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val all = listOf(tHead) + imus.toList()
+		val initOffsets = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.10f,
+			SkeletonConfigOffsets.NECK to 0.10f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.16f,
+			SkeletonConfigOffsets.CHEST to 0.16f,
+			SkeletonConfigOffsets.WAIST to 0.20f,
+			SkeletonConfigOffsets.HIP to 0.04f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.42f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.50f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+		)
+		val hpm = HumanPoseManager(all, initOffsets)
+		val skel = HumanSkeleton(hpm, all)
+		val mgr = IkHeadingManager(skel, configPath = tempDir.resolve("ik_heading_config.yml"), startBackgroundWorker = false)
+		val server = IkSidebandServer({ mgr }, port = 0)
+		assertTrue(server.start())
+		val port = server.boundPort
+		try {
+			// 1. Default measured fsHz is 200.0 before 2 ticks, then tracks actual 162 Hz EMA spacing cleanly
+			assertEquals(200.0, mgr.forceRefreshSnapshot().rigidSpineIk.fsHz, 0.01)
+			var nowNs = 1_000_000_000L
+			val dt162Ns = 6_172_840L
+			repeat(40) {
+				mgr.preUpdatePose(nowNs)
+				nowNs += dt162Ns
+			}
+			val measuredFs = mgr.forceRefreshSnapshot().rigidSpineIk.fsHz
+			assertTrue(measuredFs in 158.0..166.0, "Expected measured fsHz ~162 Hz, got $measuredFs")
+
+			// 2. Create stale failed mounting result ("Stand pose not locked")
+			request(port, "POST", "/api/ik/mounting", """{"action":"start"}""")
+			val (_, mFailJson) = request(port, "POST", "/api/ik/mounting", """{"action":"stop"}""")
+			assertEquals("Stand pose not locked", mapper.readTree(mFailJson).get("mounting").get("lastResult").get("summary").asText())
+
+			// 3. Test mutual exclusion between mounting and proportions
+			request(port, "POST", "/api/ik/mounting", """{"action":"start"}""")
+			assertTrue(mgr.mounting.isActive)
+			request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"start"}""")
+			assertFalse(mgr.mounting.isActive, "Starting Proportions must cancel active Auto-Mount")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
+			assertEquals(0, mgr.mounting.bufferedFrameCount)
+
+			// 4. Feed valid squat sequence into Proportions, stop & apply(applyMounting=true) -> clears stale mounting.lastResult!
+			val qZero = FloatArray(36)
+			val aZero = FloatArray(27)
+			val rm = EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(35.0).toFloat(), 0f).toQuaternion().unit()
+			for (i in 0 until 450) { // 18 s @ 25 Hz
+				val t = i * 0.04
+				val sq = if (t in 3.0..15.0) kotlin.math.abs(kotlin.math.sin(kotlin.math.PI * (t - 3.0) / 4.0)) else 0.0
+				val qHip = eulerYzx(-24.0 * sq)
+				val qWa = eulerYzx(-34.0 * sq)
+				val qCh = eulerYzx(-42.0 * sq)
+				val qTh = eulerYzx(+55.0 * sq)
+				val qSh = eulerYzx(-26.0 * sq)
+				val qH = eulerYzx(-16.0 * sq)
+				val neck = rotV(qSh, 0.0, 0.46, 0.0) + rotV(qTh, 0.0, 0.42, 0.0) + rotV(qHip, 0.0, 0.04, 0.0) + rotV(qWa, 0.0, 0.20, 0.0) + rotV(qCh, 0.0, 0.32, 0.0)
+				val headP = Vector3(0f, 0.04f, 0f) + neck + rotV(qH, 0.0, 0.10, 0.0) - rotV(qH, 0.0, 0.0, 0.10)
+				val bq = arrayOf(qHip, qWa, qCh, qTh, qTh, qSh, qSh, Quaternion.IDENTITY, Quaternion.IDENTITY)
+				for (k in 0 until 9) {
+					val qr = (bq[k] * rm).unit()
+					qZero[k * 4 + 0] = qr.x
+					qZero[k * 4 + 1] = qr.y
+					qZero[k * 4 + 2] = qr.z
+					qZero[k * 4 + 3] = qr.w
+				}
+				mgr.proportions.addDirectSampleV2(t, 0x7F, headP.x.toDouble(), headP.y.toDouble(), headP.z.toDouble(), qH, qZero, aZero)
+			}
+			val (cStop, stopResp) = request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"stop"}""")
+			assertEquals(200, cStop)
+			assertTrue(mapper.readTree(stopResp).get("proportions").get("proposal").get("ok").asBoolean())
+
+			val (cApp, appResp) = request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"apply","applyMounting":true}""")
+			assertEquals(200, cApp)
+			val appNode = mapper.readTree(appResp)
+			assertTrue(appNode.get("mounting").get("lastResult").isNull, "Applying Proportions w/ mounting must clear stale mounting.lastResult")
+			assertNull(mgr.mounting.lastResult)
 		} finally {
 			server.stop()
 			mgr.shutdown()

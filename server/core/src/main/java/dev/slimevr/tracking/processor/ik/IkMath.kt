@@ -10,8 +10,10 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -133,18 +135,22 @@ object IkMath {
 		return doubleArrayOf(cos(theta), sin(theta), planarity)
 	}
 
-	/** Zero-allocation in-place median (insertion sort; ideal for small hot-path scratch buffers). */
+	/** Zero-allocation in-place median (insertion sort for small arrays, `DoubleArray.sort` for large). */
 	fun medianInPlace(buf: DoubleArray, count: Int): Double {
 		if (count <= 0) return 0.0
 		if (count == 1) return buf[0]
-		for (i in 1 until count) {
-			val key = buf[i]
-			var j = i - 1
-			while (j >= 0 && buf[j] > key) {
-				buf[j + 1] = buf[j]
-				j--
+		if (count <= 64) {
+			for (i in 1 until count) {
+				val key = buf[i]
+				var j = i - 1
+				while (j >= 0 && buf[j] > key) {
+					buf[j + 1] = buf[j]
+					j--
+				}
+				buf[j + 1] = key
 			}
-			buf[j + 1] = key
+		} else {
+			buf.sort(0, count)
 		}
 		val mid = count ushr 1
 		return if ((count and 1) == 1) buf[mid] else 0.5 * (buf[mid - 1] + buf[mid])
@@ -287,5 +293,390 @@ object IkMath {
 			}
 			outDiagInv[k] = norm2
 		}
+	}
+
+	/**
+	 * Exact continuous-time ZOH trapezoidal state transition for physical `(y, v = y')`:
+	 * `y'' + (2*zeta/tau)*y' + (1/tau^2)*(y - u) = 0`, invariant to variable `dt`.
+	 * Resets state `(y = x[k+1], v = 0)` whenever `dt > gapResetS || dt <= 0.0`.
+	 */
+	private fun damp2ExactForward(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		tauS: Double,
+		zeta: Double,
+		gapResetS: Double,
+		out: DoubleArray,
+	) {
+		if (n <= 0 || d <= 0) return
+		System.arraycopy(x, 0, out, 0, d)
+		if (tauS <= 1e-6 || n == 1) {
+			if (x !== out) System.arraycopy(x, 0, out, 0, n * d)
+			return
+		}
+		val wn = 1.0 / tauS
+		val wn2 = wn * wn
+		val sig = zeta * wn
+		val underdamped = zeta < 0.999
+		val wd = if (underdamped) wn * sqrt(max(1e-8, 1.0 - zeta * zeta)) else 0.0
+		val y = DoubleArray(d) { c -> x[c] }
+		val v = DoubleArray(d)
+
+		for (k in 0 until n - 1) {
+			val dt = t[k + 1] - t[k]
+			val kOff = k * d
+			val nOff = (k + 1) * d
+			if (dt <= 0.0 || dt > gapResetS) {
+				for (c in 0 until d) {
+					val xn = x[nOff + c]
+					y[c] = xn
+					v[c] = 0.0
+					out[nOff + c] = xn
+				}
+				continue
+			}
+			val dtC = dt.coerceIn(1e-6, gapResetS)
+			val cEe: Double
+			val cEv: Double
+			val cVe: Double
+			val cVv: Double
+			if (underdamped) {
+				val ex = exp(-sig * dtC)
+				val cd = cos(wd * dtC)
+				val sd = sin(wd * dtC)
+				cEe = ex * (cd + (sig / wd) * sd)
+				cEv = ex * (sd / wd)
+				cVe = ex * ((-sig * sig / wd - wd) * sd)
+				cVv = ex * (cd - (sig / wd) * sd)
+			} else {
+				val ex = exp(-wn * dtC)
+				cEe = ex * (1.0 + wn * dtC)
+				cEv = ex * dtC
+				cVe = ex * (-wn2 * dtC)
+				cVv = ex * (1.0 - wn * dtC)
+			}
+			for (c in 0 until d) {
+				val uk = 0.5 * (x[kOff + c] + x[nOff + c])
+				val e0 = y[c] - uk
+				val en = cEe * e0 + cEv * v[c]
+				val vNew = cVe * e0 + cVv * v[c]
+				val yNew = uk + en
+				y[c] = yNew
+				v[c] = vNew
+				out[nOff + c] = yNew
+			}
+		}
+	}
+
+	/**
+	 * Zero-phase continuous-state forward-backward filter (`filtfilt`) over `n` variable-dt samples
+	 * of dimension `d` (row-major `x[i * d + c]`). Uses reflection padding (`pad = round(3*tauS/dtMed)`)
+	 * and gap resets (`dt > gapResetS || dt <= 0.0`) so phase lag is exact `0.0 ms` across any rate.
+	 */
+	fun zpFiltFiltExact(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		tauS: Double,
+		zeta: Double = 0.7071067811865476,
+		gapResetS: Double = 0.15,
+		out: DoubleArray,
+	) {
+		if (n <= 0 || d <= 0) return
+		if (n < 4 || tauS <= 1e-6) {
+			if (x !== out) System.arraycopy(x, 0, out, 0, n * d)
+			return
+		}
+		val dts = DoubleArray(n - 1)
+		for (i in 0 until n - 1) {
+			dts[i] = max(1e-4, t[i + 1] - t[i])
+		}
+		val dtMed = medianInPlace(dts, n - 1)
+		val pad = (3.0 * tauS / dtMed).roundToInt().coerceIn(1, n - 1)
+		val nExt = n + 2 * pad
+		val tExt = DoubleArray(nExt)
+		val xExt = DoubleArray(nExt * d)
+		val fwd = DoubleArray(nExt * d)
+
+		val tFirst = t[0]
+		for (i in 0 until pad) {
+			val j = pad - i
+			tExt[i] = tFirst - (t[j] - tFirst)
+			val dstOff = i * d
+			val srcOff = j * d
+			for (c in 0 until d) {
+				xExt[dstOff + c] = 2.0 * x[c] - x[srcOff + c]
+			}
+		}
+		System.arraycopy(t, 0, tExt, pad, n)
+		System.arraycopy(x, 0, xExt, pad * d, n * d)
+
+		val tLast = t[n - 1]
+		val lastOff = (n - 1) * d
+		for (i in 0 until pad) {
+			val j = n - 2 - i
+			tExt[pad + n + i] = tLast + (tLast - t[j])
+			val dstOff = (pad + n + i) * d
+			val srcOff = j * d
+			for (c in 0 until d) {
+				xExt[dstOff + c] = 2.0 * x[lastOff + c] - x[srcOff + c]
+			}
+		}
+
+		damp2ExactForward(xExt, nExt, d, tExt, tauS, zeta, gapResetS, fwd)
+
+		// Reverse sample order and negate timestamps in-place for backward pass
+		var lo = 0
+		var hi = nExt - 1
+		while (lo < hi) {
+			val tLo = tExt[lo]
+			tExt[lo] = -tExt[hi]
+			tExt[hi] = -tLo
+			val loOff = lo * d
+			val hiOff = hi * d
+			for (c in 0 until d) {
+				val tmp = fwd[loOff + c]
+				fwd[loOff + c] = fwd[hiOff + c]
+				fwd[hiOff + c] = tmp
+			}
+			lo++
+			hi--
+		}
+		if (lo == hi) tExt[lo] = -tExt[lo]
+
+		damp2ExactForward(fwd, nExt, d, tExt, tauS, zeta, gapResetS, xExt)
+
+		for (i in 0 until n) {
+			val srcOff = (nExt - 1 - (pad + i)) * d
+			val dstOff = i * d
+			for (c in 0 until d) {
+				out[dstOff + c] = xExt[srcOff + c]
+			}
+		}
+	}
+
+	/**
+	 * Hemisphere-aligned zero-phase quaternion smoothing (`fc = 4.0 Hz` default).
+	 * Reads `(x, y, z, w)` from `qFlat[i * stride + offset + 0..3]` and writes unit quaternions to
+	 * `outQ[i * outStride + outOffset + 0..3]`.
+	 */
+	fun zpFiltFiltQuat(
+		qFlat: DoubleArray,
+		n: Int,
+		stride: Int,
+		offset: Int,
+		t: DoubleArray,
+		tauS: Double = 1.0 / (2.0 * PI * 4.0),
+		gapResetS: Double = 0.15,
+		outQ: DoubleArray,
+		outStride: Int = stride,
+		outOffset: Int = offset,
+	) {
+		if (n <= 0) return
+		val qa = DoubleArray(n * 4)
+		for (i in 0 until n) {
+			val sOff = i * stride + offset
+			var qx = qFlat[sOff + 0]
+			var qy = qFlat[sOff + 1]
+			var qz = qFlat[sOff + 2]
+			var qw = qFlat[sOff + 3]
+			val norm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+			if (norm > 1e-12) {
+				val inv = 1.0 / norm
+				qx *= inv
+				qy *= inv
+				qz *= inv
+				qw *= inv
+			} else {
+				qx = 0.0
+				qy = 0.0
+				qz = 0.0
+				qw = 1.0
+			}
+			if (i > 0) {
+				val pOff = (i - 1) * 4
+				val dot = qa[pOff + 0] * qx + qa[pOff + 1] * qy + qa[pOff + 2] * qz + qa[pOff + 3] * qw
+				if (dot < 0.0) {
+					qx = -qx
+					qy = -qy
+					qz = -qz
+					qw = -qw
+				}
+			}
+			val dOff = i * 4
+			qa[dOff + 0] = qx
+			qa[dOff + 1] = qy
+			qa[dOff + 2] = qz
+			qa[dOff + 3] = qw
+		}
+
+		val qFilt = DoubleArray(n * 4)
+		zpFiltFiltExact(qa, n, 4, t, tauS, 0.7071067811865476, gapResetS, qFilt)
+
+		for (i in 0 until n) {
+			val fOff = i * 4
+			var qx = qFilt[fOff + 0]
+			var qy = qFilt[fOff + 1]
+			var qz = qFilt[fOff + 2]
+			var qw = qFilt[fOff + 3]
+			val norm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+			if (norm > 1e-12) {
+				val inv = 1.0 / norm
+				qx *= inv
+				qy *= inv
+				qz *= inv
+				qw *= inv
+			} else {
+				qx = 0.0
+				qy = 0.0
+				qz = 0.0
+				qw = 1.0
+			}
+			val dstOff = i * outStride + outOffset
+			outQ[dstOff + 0] = qx
+			outQ[dstOff + 1] = qy
+			outQ[dstOff + 2] = qz
+			outQ[dstOff + 3] = qw
+		}
+	}
+
+	/**
+	 * Non-uniform centered 1st derivative (`dy/dt`) with gap awareness (`0.0` if both sides are gaps).
+	 */
+	fun centralDiff1NonUniform(
+		y: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		gapResetS: Double = 0.15,
+		outD1: DoubleArray,
+	) {
+		if (n <= 0 || d <= 0) return
+		if (n == 1) {
+			outD1.fill(0.0, 0, d)
+			return
+		}
+		val dtFirst = t[1] - t[0]
+		if (dtFirst > 0.0 && dtFirst <= gapResetS) {
+			val inv = 1.0 / max(dtFirst, 1e-4)
+			for (c in 0 until d) outD1[c] = (y[d + c] - y[c]) * inv
+		} else {
+			for (c in 0 until d) outD1[c] = 0.0
+		}
+
+		val lastOff = (n - 1) * d
+		val prevLastOff = (n - 2) * d
+		val dtLast = t[n - 1] - t[n - 2]
+		if (dtLast > 0.0 && dtLast <= gapResetS) {
+			val inv = 1.0 / max(dtLast, 1e-4)
+			for (c in 0 until d) outD1[lastOff + c] = (y[lastOff + c] - y[prevLastOff + c]) * inv
+		} else {
+			for (c in 0 until d) outD1[lastOff + c] = 0.0
+		}
+
+		for (i in 1 until n - 1) {
+			val dt1 = t[i] - t[i - 1]
+			val dt2 = t[i + 1] - t[i]
+			val ok1 = dt1 > 0.0 && dt1 <= gapResetS
+			val ok2 = dt2 > 0.0 && dt2 <= gapResetS
+			val curOff = i * d
+			val pOff = (i - 1) * d
+			val nOff = (i + 1) * d
+			if (ok1 && ok2) {
+				val h1 = max(dt1, 1e-4)
+				val h2 = max(dt2, 1e-4)
+				val c0 = -h2 / (h1 * (h1 + h2))
+				val c1 = (h2 - h1) / (h1 * h2)
+				val c2 = h1 / (h2 * (h1 + h2))
+				for (c in 0 until d) {
+					outD1[curOff + c] = c0 * y[pOff + c] + c1 * y[curOff + c] + c2 * y[nOff + c]
+				}
+			} else if (ok2) {
+				val inv = 1.0 / max(dt2, 1e-4)
+				for (c in 0 until d) outD1[curOff + c] = (y[nOff + c] - y[curOff + c]) * inv
+			} else if (ok1) {
+				val inv = 1.0 / max(dt1, 1e-4)
+				for (c in 0 until d) outD1[curOff + c] = (y[curOff + c] - y[pOff + c]) * inv
+			} else {
+				for (c in 0 until d) outD1[curOff + c] = 0.0
+			}
+		}
+	}
+
+	/**
+	 * Non-uniform centered 2nd derivative (`d2y/dt2`), outputting `0.0` at gaps (`dt > gapResetS || dt <= 0.0`).
+	 */
+	fun centralDiff2NonUniform(
+		y: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		gapResetS: Double = 0.15,
+		outD2: DoubleArray,
+	) {
+		if (n <= 0 || d <= 0) return
+		if (n < 3) {
+			outD2.fill(0.0, 0, n * d)
+			return
+		}
+		for (i in 1 until n - 1) {
+			val dt1 = t[i] - t[i - 1]
+			val dt2 = t[i + 1] - t[i]
+			val curOff = i * d
+			if (dt1 <= 0.0 || dt1 > gapResetS || dt2 <= 0.0 || dt2 > gapResetS) {
+				for (c in 0 until d) outD2[curOff + c] = 0.0
+				continue
+			}
+			val h1 = max(dt1, 1e-4)
+			val h2 = max(dt2, 1e-4)
+			val invH1 = 1.0 / h1
+			val invH2 = 1.0 / h2
+			val invSum = 2.0 / (h1 + h2)
+			val pOff = (i - 1) * d
+			val nOff = (i + 1) * d
+			for (c in 0 until d) {
+				val y0 = y[curOff + c]
+				outD2[curOff + c] = ((y[nOff + c] - y0) * invH2 - (y0 - y[pOff + c]) * invH1) * invSum
+			}
+		}
+		val dtFirst = t[1] - t[0]
+		if (dtFirst > 0.0 && dtFirst <= gapResetS) {
+			System.arraycopy(outD2, d, outD2, 0, d)
+		} else {
+			outD2.fill(0.0, 0, d)
+		}
+		val dtLast = t[n - 1] - t[n - 2]
+		val lastOff = (n - 1) * d
+		if (dtLast > 0.0 && dtLast <= gapResetS) {
+			System.arraycopy(outD2, (n - 2) * d, outD2, lastOff, d)
+		} else {
+			outD2.fill(0.0, lastOff, lastOff + d)
+		}
+	}
+
+	/**
+	 * Zero-phase 8th-order critically damped SVF (`zpSVF4`: two forward-backward passes of
+	 * `Crit2` at `fcHz = 4.2 Hz` default) followed by non-uniform central 2nd difference.
+	 * Matches `OnlineStrapSelfID`'s causal `3.0 Hz` SVF4 amplitude band with `0.0 ms` phase lag.
+	 */
+	fun zpSvf4AndAccel(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		fcHz: Double = 4.2,
+		gapResetS: Double = 0.15,
+		outFilt: DoubleArray,
+		outD2: DoubleArray,
+	) {
+		if (n <= 0 || d <= 0) return
+		val tauS = 1.0 / (2.0 * PI * fcHz)
+		val pass1 = DoubleArray(n * d)
+		zpFiltFiltExact(x, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1)
+		zpFiltFiltExact(pass1, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = outFilt)
+		centralDiff2NonUniform(outFilt, n, d, t, gapResetS = gapResetS, outD2 = outD2)
 	}
 }

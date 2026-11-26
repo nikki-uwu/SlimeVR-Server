@@ -140,6 +140,9 @@ class IkHeadingManager(
 	private var pausedByAutoBone: Boolean = false
 	private var pausedByMounting: Boolean = false
 	private var lastSnapshotNs: Long = 0L
+	private var prevPreUpdateNs: Long = 0L
+	private var emaTickDtNs: Long = 0L
+	private var preUpdateTickSamples: Int = 0
 	private val deltasScratch = FloatArray(IkDefaults.SPINE_OUT_DIM)
 	private val u6Scratch = DoubleArray(6)
 	private val bodyTrackersScratch = ArrayList<Tracker>(16)
@@ -214,6 +217,15 @@ class IkHeadingManager(
 	 * and Better AutoBone capture if active.
 	 */
 	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
+		if (prevPreUpdateNs != 0L) {
+			val dtNs = nowNs - prevPreUpdateNs
+			if (dtNs in 200_000L..250_000_000L) {
+				emaTickDtNs = if (preUpdateTickSamples == 0) dtNs else ((emaTickDtNs * 15L + dtNs) ushr 4)
+				if (preUpdateTickSamples < 2) preUpdateTickSamples++
+			}
+		}
+		prevPreUpdateNs = nowNs
+
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
 			return
@@ -221,7 +233,7 @@ class IkHeadingManager(
 		val anyCustomEnabled = autoHeading.enabled || strapSelfId.enabled || analyticalSpine.enabled
 		if (anyCustomEnabled) {
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
-			val bodyTrackers = skeleton.humanPoseManager.server?.allTrackers ?: fillBodyTrackersScratch()
+			val bodyTrackers = fillBodyTrackersScratch()
 			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
 			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
 				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
@@ -308,13 +320,21 @@ class IkHeadingManager(
 		strapSelfId.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
 		analyticalSpine.reset()
+		mounting.clearLastResult()
 		latestSnapshot = buildSnapshot()
 	}
 
 	fun onMountingReset() {
+		onMountingReset(clearMountingResult = true)
+	}
+
+	private fun onMountingReset(clearMountingResult: Boolean) {
 		strapSelfId.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
 		analyticalSpine.reset()
+		if (clearMountingResult) {
+			mounting.clearLastResult()
+		}
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -369,13 +389,34 @@ class IkHeadingManager(
 	fun handleProportionsAction(action: String, applyMounting: Boolean = true): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
+				if (mounting.isActive) {
+					mounting.cancel()
+					pausedByMounting = false
+				}
 				setPausedForAutoBone(true)
 				proportions.startCapture()
 			}
 
 			"stop" -> {
 				val floorY = skeleton.legTweaks.floorLevel.toDouble()
-				proportions.stopAndSolve(skeleton.humanPoseManager, floorY)
+				var learnedLegCount = 0
+				val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e ->
+					DoubleArray(6).also { dst ->
+						val useLearned = (e in 2..5) && (strapSelfId.isEdgeGreen(e) || strapSelfId.warmStarted)
+						if (useLearned) {
+							strapSelfId.copyEdgeU(e, dst)
+							learnedLegCount++
+						} else {
+							strapSelfId.copyEdgePrior(e, dst)
+						}
+					}
+				}
+				proportions.stopAndSolve(
+					hpm = skeleton.humanPoseManager,
+					yFloorM = floorY,
+					uNomPriors = uNom,
+					usingLearnedU = (learnedLegCount == 4),
+				)
 				setPausedForAutoBone(false)
 			}
 
@@ -414,6 +455,10 @@ class IkHeadingManager(
 	fun handleMountingAction(action: String): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
+				if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+					proportions.cancelCapture()
+					pausedByAutoBone = false
+				}
 				pausedByMounting = true
 				syncCalibrationPause()
 				mounting.start()
@@ -424,7 +469,7 @@ class IkHeadingManager(
 				pausedByMounting = false
 				syncCalibrationPause()
 				if (outcome.valid) {
-					onMountingReset()
+					onMountingReset(clearMountingResult = false)
 				}
 			}
 
@@ -460,6 +505,11 @@ class IkHeadingManager(
 		analyticalSpine.copyLatestDeltas(deltasScratch)
 		val deltasDeg = DoubleArray(IkDefaults.SPINE_OUT_DIM) { i -> deltasScratch[i].toDouble() * RAD_TO_DEG }
 
+		val measuredFs = if (preUpdateTickSamples >= 2 && emaTickDtNs > 0L) {
+			kotlin.math.round((1_000_000_000.0 / emaTickDtNs) * 10.0) / 10.0
+		} else {
+			200.0
+		}
 		val rec = skeleton.highRateRecorder
 		return IkStatusSnapshot(
 			schemaVersion = 1,
@@ -482,7 +532,7 @@ class IkHeadingManager(
 				mode = spineIkMode,
 				pausedForAutoBone = analyticalSpine.pausedForAutoBone,
 				lastStepMs = analyticalSpine.lastStepMs,
-				fsHz = 200.0,
+				fsHz = measuredFs,
 				latestDeltasDeg = deltasDeg,
 			),
 			proportions = ProportionsView(
