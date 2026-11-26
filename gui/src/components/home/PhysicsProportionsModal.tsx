@@ -4,6 +4,7 @@ import { RpcMessage, SkeletonConfigRequestT } from 'solarxr-protocol';
 import { BaseModal } from '@/components/commons/BaseModal';
 import { Typography } from '@/components/commons/Typography';
 import { Button } from '@/components/commons/Button';
+import { CheckboxInternal } from '@/components/commons/Checkbox';
 import { ProgressBar } from '@/components/commons/ProgressBar';
 import { useSmartTracking } from '@/hooks/smart-tracking';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
@@ -19,6 +20,7 @@ export function PhysicsProportionsModal({
   const { status, proportionsAction } = useSmartTracking();
   const { sendRPCPacket } = useWebsocketAPI();
   const [busy, setBusy] = useState(false);
+  const [applyMounting, setApplyMounting] = useState(true);
 
   if (!status) return null;
 
@@ -36,13 +38,21 @@ export function PhysicsProportionsModal({
   const runAction = async (action: 'start' | 'stop' | 'cancel' | 'apply') => {
     setBusy(true);
     try {
-      await proportionsAction(action);
       if (action === 'apply') {
+        const mountOpt = Boolean(proposal?.mountingAvailable) && applyMounting;
+        await proportionsAction('apply', mountOpt);
         sendRPCPacket(
           RpcMessage.SkeletonConfigRequest,
           new SkeletonConfigRequestT()
         );
         onClose();
+      } else {
+        const next = await proportionsAction(action);
+        if (action === 'stop') {
+          setApplyMounting(
+            Boolean(next?.proportions?.proposal?.mountingAvailable ?? true)
+          );
+        }
       }
     } finally {
       setBusy(false);
@@ -50,6 +60,15 @@ export function PhysicsProportionsModal({
   };
 
   const captureProgress = Math.min(1, proportions.elapsedSec / 25.0);
+  const propEyeCm = proposal
+    ? (proposal.eyeHeightCm ?? proposal.hmdHeightCm)
+    : 0;
+  const propFullCm = proposal
+    ? (proposal.estimatedFullHeightCm ?? propEyeCm / 0.936)
+    : 0;
+  const mountAvail = Boolean(proposal?.mountingAvailable);
+  const mountCount = proposal?.mountingAppliedCount ?? 0;
+  const mountTotal = proposal?.mountingTotalCount ?? 0;
 
   return (
     <BaseModal
@@ -74,15 +93,16 @@ export function PhysicsProportionsModal({
                 )}
               </Typography>
               <Typography color="secondary">
-                1. Turn your head left/right and nod gently a few times.
+                1. Stand upright briefly (~1-2s), then turn your head left/right
+                and nod gently a few times.
               </Typography>
               <Typography color="secondary">
-                2. Do 2-3 slow squats and bend forward/sideways with feet
-                planted.
+                2. Do 2-3 slow squats and forward/sideways bends with feet
+                planted (no prior Mounting or Full Reset required).
               </Typography>
               <Typography color="secondary">
-                3. Stop after ~20-30s to review the proposed bone lengths before
-                applying.
+                3. Optional with controllers held: raise arms in wide circles
+                and bend elbows ~90 deg to measure upper/lower arm lengths.
               </Typography>
             </div>
             <div className="flex justify-end gap-2">
@@ -146,13 +166,64 @@ export function PhysicsProportionsModal({
         {captureState === 'SOLVED' && proposal && (
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2 bg-background-70 rounded-md px-3 py-2">
-              <Typography bold>
-                {proposal.ok ? 'Calibration ready' : proposal.message}
-              </Typography>
+              <div className="flex flex-col">
+                <Typography bold>
+                  {proposal.ok ? 'Calibration ready' : proposal.message}
+                </Typography>
+                <Typography color="secondary">
+                  {`Eye Height: ${propEyeCm.toFixed(1)} cm · Est. Full Height: ${propFullCm.toFixed(1)} cm`}
+                </Typography>
+              </div>
               <Typography color="secondary">
                 {`Foot slide: ${proposal.footSlideOldCm.toFixed(2)} cm -> ${proposal.footSlideNewCm.toFixed(2)} cm`}
               </Typography>
             </div>
+
+            {proposal.floorMismatchDetected && (
+              <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-40 rounded-md px-3 py-2">
+                <Typography color="secondary">
+                  {`Floor-height offset detected (${(proposal.estimatedFloorOffsetCm ?? 0) >= 0 ? '+' : ''}${(proposal.estimatedFloorOffsetCm ?? 0).toFixed(1)} cm) - ignored cleanly so leg/torso lengths stayed immune.`}
+                </Typography>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1">
+              <CheckboxInternal
+                name="smartTracking.proportionsApplyMounting"
+                variant="checkbox"
+                outlined
+                color="secondary"
+                checked={mountAvail && applyMounting}
+                disabled={!mountAvail || busy}
+                label={
+                  mountAvail
+                    ? l10n.getString(
+                        'home-smart_tracking-proportions-apply_mounting',
+                        {
+                          applied: mountCount,
+                          total: mountTotal,
+                        }
+                      )
+                    : `Mounting Reset not available (${proposal.mountingSummary || 'not observable'})`
+                }
+                onChange={(e) => setApplyMounting(e.currentTarget.checked)}
+              />
+              {mountAvail && proposal.mountingSummary && (
+                <div className="px-1">
+                  <Typography color="secondary">
+                    {proposal.mountingSummary}
+                  </Typography>
+                </div>
+              )}
+              {proposal.armSummary && (
+                <div className="px-1">
+                  <Typography color="secondary">
+                    {`Arms: ${proposal.armSummary}`}
+                  </Typography>
+                </div>
+              )}
+            </div>
+
             <div className="bg-background-70 rounded-md p-3 flex flex-col gap-1.5 max-h-60 overflow-y-auto">
               {proposal.diffs.map((d) => (
                 <div

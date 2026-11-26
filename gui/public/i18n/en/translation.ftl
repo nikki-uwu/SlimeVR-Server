@@ -1765,6 +1765,7 @@ home-smart_tracking-proportions-stop_compute = Stop & Compute
 home-smart_tracking-proportions-cancel = Cancel
 home-smart_tracking-proportions-redo = Redo
 home-smart_tracking-proportions-apply = Apply Proportions
+home-smart_tracking-proportions-apply_mounting = Also apply Mounting Reset ({$applied}/{$total} solved)
 home-smart_tracking-settings-title = Smart Tracking Settings
 home-smart_tracking-settings-warm_start = Warm-start strap offsets from last session
 home-smart_tracking-settings-clear_saved = Re-learn Straps (Clear Saved)

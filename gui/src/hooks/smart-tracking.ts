@@ -78,10 +78,24 @@ export interface CalibrationProposal {
   ok: boolean;
   message: string;
   hmdHeightCm: number;
+  eyeHeightCm?: number;
+  estimatedFullHeightCm?: number;
   footSlideOldCm: number;
   footSlideNewCm: number;
   headTurnFrames: number;
   squatBendFrames: number;
+  mountingAvailable?: boolean;
+  mountingAppliedCount?: number;
+  mountingTotalCount?: number;
+  mountingSkippedParts?: string[];
+  mountingMermaidRefined?: boolean;
+  mountingSummary?: string;
+  armsSolved?: boolean;
+  armFrames?: number;
+  armSphereRmsCm?: number;
+  armSummary?: string;
+  floorMismatchDetected?: boolean;
+  estimatedFloorOffsetCm?: number;
   diffs: OffsetDiff[];
   proposedMeters: Record<string, number>;
 }
@@ -93,6 +107,8 @@ export interface ProportionsView {
   maxDiffRawCm: number;
   maxDiffScaledCm: number;
   currentHeightCm: number;
+  eyeHeightCm?: number;
+  estimatedFullHeightCm?: number;
   elapsedSec: number;
   frameCount: number;
   headTurnFrames: number;
@@ -364,9 +380,16 @@ export function useSmartTracking() {
     return postSideband('/api/ik/strap/reset', {});
   }, []);
 
-  const proportionsAction = useCallback(async (action: ProportionsAction) => {
-    return postSideband('/api/ik/proportions/calibrate', { action });
-  }, []);
+  const proportionsAction = useCallback(
+    async (action: ProportionsAction, applyMounting?: boolean) => {
+      const payload: Record<string, unknown> = { action };
+      if (applyMounting !== undefined) {
+        payload.applyMounting = applyMounting;
+      }
+      return postSideband('/api/ik/proportions/calibrate', payload);
+    },
+    []
+  );
 
   const recorderAction = useCallback(async (action: RecorderAction) => {
     return postSideband('/api/ik/recorder', { action });

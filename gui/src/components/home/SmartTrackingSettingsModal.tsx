@@ -23,6 +23,8 @@ export function SmartTrackingSettingsModal({
 
   const { config, strapSelfId, proportions } = status;
   const isCalibrated = proportions.status === 'CALIBRATED';
+  const eyeHeightCm = proportions.eyeHeightCm ?? proportions.currentHeightCm;
+  const fullHeightCm = proportions.estimatedFullHeightCm ?? eyeHeightCm / 0.936;
 
   return (
     <BaseModal
@@ -110,7 +112,7 @@ export function SmartTrackingSettingsModal({
                   : l10n.getString('home-smart_tracking-proportions-default')}
               </span>
               <Typography color="secondary">
-                {`${proportions.currentHeightCm.toFixed(1)} cm`}
+                {`Eye ${eyeHeightCm.toFixed(1)} cm · Est. Full ${fullHeightCm.toFixed(1)} cm`}
               </Typography>
             </div>
             <Button

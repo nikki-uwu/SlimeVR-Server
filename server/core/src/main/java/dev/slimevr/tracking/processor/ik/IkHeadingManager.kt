@@ -71,6 +71,8 @@ class IkHeadingManager(
 		val maxDiffRawCm: Double,
 		val maxDiffScaledCm: Double,
 		val currentHeightCm: Double,
+		val eyeHeightCm: Double,
+		val estimatedFullHeightCm: Double,
 		val elapsedSec: Double,
 		val frameCount: Int,
 		val headTurnFrames: Int,
@@ -364,7 +366,7 @@ class IkHeadingManager(
 		return forceRefreshSnapshot()
 	}
 
-	fun handleProportionsAction(action: String): IkStatusSnapshot {
+	fun handleProportionsAction(action: String, applyMounting: Boolean = true): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
 				setPausedForAutoBone(true)
@@ -383,8 +385,14 @@ class IkHeadingManager(
 			}
 
 			"apply" -> {
-				if (proportions.applyLastProposal(skeleton.humanPoseManager)) {
+				val hadMount = proportions.lastProposal?.mountingAvailable == true
+				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
 					strapSelfId.setNominalPriorsFromSkeleton(skeleton)
+					if (applyMounting && hadMount) {
+						onMountingReset()
+					} else {
+						analyticalSpine.reset()
+					}
 				}
 			}
 
@@ -484,6 +492,8 @@ class IkHeadingManager(
 				maxDiffRawCm = propSnap.maxDiffRawCm,
 				maxDiffScaledCm = propSnap.maxDiffScaledCm,
 				currentHeightCm = propSnap.currentHeightCm,
+				eyeHeightCm = propSnap.eyeHeightCm,
+				estimatedFullHeightCm = propSnap.estimatedFullHeightCm,
 				elapsedSec = propSnap.elapsedSec,
 				frameCount = propSnap.frameCount,
 				headTurnFrames = propSnap.headTurnFrames,

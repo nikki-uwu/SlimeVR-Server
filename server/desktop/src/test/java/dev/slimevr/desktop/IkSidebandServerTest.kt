@@ -74,6 +74,8 @@ class IkSidebandServerTest {
 			assertTrue(node.get("config").get("autoHeadingEnabled").asBoolean())
 			assertTrue(node.get("config").get("rigidSpineIkEnabled").asBoolean())
 			assertEquals("RAW_DEFAULT", node.get("proportions").get("status").asText())
+			assertTrue(node.get("proportions").get("eyeHeightCm").asDouble() > 140.0)
+			assertTrue(node.get("proportions").get("estimatedFullHeightCm").asDouble() > 150.0)
 			assertTrue(node.get("proportions").get("shouldPrompt").asBoolean())
 			val visuals = node.get("trackerVisuals")
 			assertEquals(9, visuals.size(), "trackerVisuals must contain all 9 physical IMUs")
@@ -119,6 +121,9 @@ class IkSidebandServerTest {
 			assertEquals(200, cP2)
 			assertEquals("IDLE", mapper.readTree(p2Resp).get("proportions").get("captureState").asText())
 			assertFalse(mgr.analyticalSpine.pausedForAutoBone)
+			val (cP3, p3Resp) = request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"apply","applyMounting":false}""")
+			assertEquals(200, cP3)
+			assertEquals("IDLE", mapper.readTree(p3Resp).get("proportions").get("captureState").asText())
 
 			// 5b. Verify "mounting" JSON schema in GET /api/ik/status + POST /api/ik/mounting start -> cancel / stop
 			val mntInit = node.get("mounting")

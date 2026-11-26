@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `GET  /api/ik/events`              Server-Sent Events (`text/event-stream`) at 4 Hz
  *   - `POST /api/ik/config`              Partial config toggle update -> atomic `ik_heading_config.yml`
  *   - `POST /api/ik/strap/reset`         Cold-reset strap self-ID ("I moved my straps")
- *   - `POST /api/ik/proportions/calibrate` `{"action":"start"|"stop"|"cancel"|"apply"|"dismiss"}`
+ *   - `POST /api/ik/proportions/calibrate` `{"action":"start"|"stop"|"cancel"|"apply"|"dismiss","applyMounting"?:boolean}`
  *   - `POST /api/ik/recorder`            `{"action":"start"|"stop"}`
  *   - `POST /api/ik/mounting`            `{"action":"start"|"stop"|"cancel"}`
  */
@@ -311,8 +311,9 @@ class IkSidebandServer(
 				sendError(ex, 400, "Missing action")
 				return
 			}
+			val applyMounting = if (body.has("applyMounting")) body.get("applyMounting").asBoolean(true) else true
 			val snap = runOnServerThread {
-				managerProvider().handleProportionsAction(action)
+				managerProvider().handleProportionsAction(action, applyMounting)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {

@@ -87,7 +87,7 @@ class ContinuousMountingCalibrator {
 		val result: MountingResult,
 	)
 
-	private class CaptureFrame(
+	internal class CaptureFrame(
 		val tSec: Double,
 		val connectedMask: Int,
 		val qRaw: FloatArray, // 9 * 4 (x, y, z, w)
@@ -231,6 +231,1132 @@ class ContinuousMountingCalibrator {
 			val d = (abs(ax * bx + ay * by + az * bz + aw * bw) / denom).coerceIn(0.0, 1.0)
 			return 2.0 * acos(d) * RAD_TO_DEG
 		}
+
+		internal fun getSkeletonTrackers(skeleton: HumanSkeleton): Array<Tracker?> = arrayOf(
+			skeleton.hipTracker,
+			skeleton.waistTracker,
+			skeleton.chestTracker ?: skeleton.upperChestTracker,
+			skeleton.leftUpperLegTracker,
+			skeleton.rightUpperLegTracker,
+			skeleton.leftLowerLegTracker,
+			skeleton.rightLowerLegTracker,
+			skeleton.leftUpperArmTracker,
+			skeleton.rightUpperArmTracker,
+		)
+
+		internal fun applyOutcomeToSkeleton(
+			outcome: SolveOutcome,
+			skeleton: HumanSkeleton,
+			resetSource: String = "ContinuousAutoMount",
+		): Int {
+			val trackers = getSkeletonTrackers(skeleton)
+			val refStand = EulerAngles(EulerOrder.YZX, 0f, outcome.hmdYawStandRad.toFloat(), 0f).toQuaternion()
+			var actuallyApplied = 0
+			for (k in 0 until NUM_TRACKERS) {
+				val tr = trackers[k] ?: continue
+				if (outcome.confident[k] && tr.allowMounting) {
+					tr.resetsHandler.applyContinuousMountingFromStand(
+						qRawStand = outcome.qRawStand[k],
+						hmdYawStandRad = outcome.hmdYawStandRad.toFloat(),
+						mountPhiRad = outcome.phiRad[k].toFloat(),
+					)
+					actuallyApplied++
+				} else if (!outcome.confident[k] && tr.allowReset && tr.needReset) {
+					// Never leave a skipped unconfident tracker unreset on a mismatched heading!
+					tr.resetsHandler.resetFull(refStand)
+				}
+			}
+
+			if (actuallyApplied > 0) {
+				if (!skeleton.localizer.getEnabled()) {
+					skeleton.legTweaks.resetFloorLevel()
+				}
+				skeleton.legTweaks.resetBuffer()
+				skeleton.localizer.reset()
+				skeleton.highRateRecorder.onResetEvent("mounting", resetSource)
+				val srv = skeleton.humanPoseManager.server
+				if (srv != null) {
+					srv.configManager.vrConfig.resetsConfig.lastMountingMethod = MountingMethods.AUTOMATIC
+					srv.trackingChecklistManager.resetMountingCompleted = true
+					srv.configManager.saveConfig()
+				}
+			}
+			return actuallyApplied
+		}
+
+		internal fun solveBatchWithSmartStand(
+			captured: List<CaptureFrame>,
+			connCopy: BooleanArray,
+			armsCopy: Array<ArmsResetModes>,
+			uNomPriors: Array<DoubleArray>? = null,
+			usingLearnedU: Boolean = false,
+		): SolveOutcome {
+			val totalConnected = connCopy.count { it }
+			val nTotal = captured.size
+			if (nTotal < 10 || totalConnected == 0) {
+				val skipped = (0 until NUM_TRACKERS).filter { connCopy[it] }.map { BODY_PARTS[it] }
+				val res = MountingResult(0, totalConnected, skipped, false, "Not enough frames captured")
+				return SolveOutcome(
+					valid = false,
+					standLocked = false,
+					qRawStand = Array(NUM_TRACKERS) { Quaternion.IDENTITY },
+					hmdYawStandRad = 0.0,
+					phiRad = DoubleArray(NUM_TRACKERS),
+					peakTiltDeg = DoubleArray(NUM_TRACKERS),
+					planarity = DoubleArray(NUM_TRACKERS),
+					confident = BooleanArray(NUM_TRACKERS),
+					connected = connCopy,
+					mermaidRefined = false,
+					mermaidDeltaDeg = DoubleArray(NUM_TRACKERS),
+					walkFwdSamples = 0,
+					result = res,
+				)
+			}
+
+			val t0 = captured[0].tSec
+			val totalDur = captured[nTotal - 1].tSec - t0
+			val settleOffsetSec = if (totalDur >= 15.0) 1.0 else 0.0
+			var iSettle = 0
+			while (iSettle < nTotal && (captured[iSettle].tSec - t0) < settleOffsetSec) iSettle++
+			if (iSettle >= nTotal - 10) iSettle = 0
+
+			val dts = DoubleArray(nTotal - 1) { i -> max(1e-3, captured[i + 1].tSec - captured[i].tSec) }
+			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.005, 0.20)
+			val winLen = ((1.0 / dtMed) + 0.5).toInt().coerceIn(8, max(8, nTotal - iSettle))
+
+			// Compute HMD 90th percentile height over settle-trimmed window
+			val ys = DoubleArray(nTotal - iSettle) { captured[iSettle + it].hmdPos[1].toDouble() }
+			val ysSorted = ys.copyOf().also { it.sort() }
+			val hmdP90 = ysSorted[((ysSorted.size - 1) * 90) / 100]
+
+			val omMax = DoubleArray(nTotal)
+			for (i in 1 until nTotal) {
+				val dt = max(1e-3, captured[i].tSec - captured[i - 1].tSec)
+				val ha = captured[i - 1].hmdRot
+				val hb = captured[i].hmdRot
+				var maxOm = quatAngleDeg(
+					ha[0].toDouble(),
+					ha[1].toDouble(),
+					ha[2].toDouble(),
+					ha[3].toDouble(),
+					hb[0].toDouble(),
+					hb[1].toDouble(),
+					hb[2].toDouble(),
+					hb[3].toDouble(),
+				) /
+					dt
+				val bothMask = captured[i - 1].connectedMask and captured[i].connectedMask
+				val qa = captured[i - 1].qRaw
+				val qb = captured[i].qRaw
+				for (k in 0 until NUM_TRACKERS) {
+					if ((bothMask and (1 shl k)) == 0) continue
+					val o = k * 4
+					val deg = quatAngleDeg(
+						qa[o].toDouble(),
+						qa[o + 1].toDouble(),
+						qa[o + 2].toDouble(),
+						qa[o + 3].toDouble(),
+						qb[o].toDouble(),
+						qb[o + 1].toDouble(),
+						qb[o + 2].toDouble(),
+						qb[o + 3].toDouble(),
+					) /
+						dt
+					if (deg > maxOm) maxOm = deg
+				}
+				omMax[i] = maxOm
+			}
+			omMax[0] = if (nTotal > 1) omMax[1] else 0.0
+
+			var bestS = iSettle
+			var bestScore = Double.POSITIVE_INFINITY
+			var foundUprightQuiet = false
+			for (s0 in iSettle..(nTotal - winLen)) {
+				var minY = Double.POSITIVE_INFINITY
+				var sumOm = 0.0
+				var peakOm = 0.0
+				for (j in s0 until s0 + winLen) {
+					val hyVal = captured[j].hmdPos[1].toDouble()
+					if (hyVal < minY) minY = hyVal
+					val o = omMax[j]
+					sumOm += o
+					if (o > peakOm) peakOm = o
+				}
+				if (minY < hmdP90 - 0.10) continue
+				val meanOm = sumOm / winLen
+				val score = meanOm + 0.1 * peakOm + 0.002 * (captured[s0].tSec - t0)
+				if (meanOm < STAND_SOFT_MAX_OMEGA_DEG_S && score < bestScore) {
+					bestScore = score
+					bestS = s0
+					foundUprightQuiet = true
+				}
+			}
+
+			var bestFallbackMeanOm = Double.POSITIVE_INFINITY
+			if (!foundUprightQuiet) {
+				for (s0 in iSettle..(nTotal - winLen)) {
+					var sumOm = 0.0
+					var sumY = 0.0
+					for (j in s0 until s0 + winLen) {
+						sumOm += omMax[j]
+						sumY += captured[j].hmdPos[1].toDouble()
+					}
+					val meanOm = sumOm / winLen
+					val meanY = sumY / winLen
+					val score = meanOm - 50.0 * meanY
+					if (score < bestScore) {
+						bestScore = score
+						bestS = s0
+						bestFallbackMeanOm = meanOm
+					}
+				}
+				if (bestFallbackMeanOm > 25.0) {
+					val skipped = (0 until NUM_TRACKERS).filter { connCopy[it] }.map { BODY_PARTS[it] }
+					val res = MountingResult(0, totalConnected, skipped, false, "Stand pose not locked")
+					return SolveOutcome(
+						valid = false,
+						standLocked = false,
+						qRawStand = Array(NUM_TRACKERS) { Quaternion.IDENTITY },
+						hmdYawStandRad = 0.0,
+						phiRad = DoubleArray(NUM_TRACKERS),
+						peakTiltDeg = DoubleArray(NUM_TRACKERS),
+						planarity = DoubleArray(NUM_TRACKERS),
+						confident = BooleanArray(NUM_TRACKERS),
+						connected = connCopy,
+						mermaidRefined = false,
+						mermaidDeltaDeg = DoubleArray(NUM_TRACKERS),
+						walkFwdSamples = 0,
+						result = res,
+					)
+				}
+			}
+
+			var sinSum = 0.0
+			var cosSum = 0.0
+			var ySum = 0.0
+			var yCnt = 0
+			for (j in bestS until bestS + winLen) {
+				val hr = captured[j].hmdRot
+				val hy = IkMath.hmdYawRad(hr[0].toDouble(), hr[1].toDouble(), hr[2].toDouble(), hr[3].toDouble())
+				sinSum += sin(hy)
+				cosSum += cos(hy)
+				val hpY = captured[j].hmdPos[1].toDouble()
+				if (hpY > 0.3) {
+					ySum += hpY
+					yCnt++
+				}
+			}
+			val hyStand = atan2(sinSum, cosSum)
+			val yStand = if (yCnt > 0) ySum / yCnt else 1.60
+
+			val rStandCopy = Array(NUM_TRACKERS) { doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) }
+			val qStandCopy = Array(NUM_TRACKERS) { Quaternion.IDENTITY }
+			val tmp = DoubleArray(9)
+			for (k in 0 until NUM_TRACKERS) {
+				val mSum = DoubleArray(9)
+				var cnt = 0
+				for (j in bestS until bestS + winLen) {
+					val fr = captured[j]
+					if ((fr.connectedMask and (1 shl k)) == 0) continue
+					val o = k * 4
+					quatToMat3(
+						fr.qRaw[o].toDouble(),
+						fr.qRaw[o + 1].toDouble(),
+						fr.qRaw[o + 2].toDouble(),
+						fr.qRaw[o + 3].toDouble(),
+						tmp,
+					)
+					for (i in 0 until 9) mSum[i] += tmp[i]
+					cnt++
+				}
+				if (cnt > 0) {
+					val rMean = projectToSo3(mSum)
+					System.arraycopy(rMean, 0, rStandCopy[k], 0, 9)
+					qStandCopy[k] = mat3ToQuat(rMean)
+				}
+			}
+
+			val evalFrames = if (iSettle > 0 && nTotal - iSettle >= 10) captured.subList(iSettle, nTotal) else captured
+			return solveFromCapturedFrames(
+				captured = evalFrames,
+				rStandCopy = rStandCopy,
+				qStandCopy = qStandCopy,
+				hyStand = hyStand,
+				yStand = yStand,
+				connCopy = connCopy,
+				armsCopy = armsCopy,
+				uNomPriors = uNomPriors,
+				usingLearnedU = usingLearnedU,
+				torsoAndArmBoutFallback = true,
+				useTrueHmdYaw = true,
+			)
+		}
+
+		internal fun solveFromCapturedFrames(
+			captured: List<CaptureFrame>,
+			rStandCopy: Array<DoubleArray>,
+			qStandCopy: Array<Quaternion>,
+			hyStand: Double,
+			yStand: Double,
+			connCopy: BooleanArray,
+			armsCopy: Array<ArmsResetModes>,
+			uNomPriors: Array<DoubleArray>? = null,
+			usingLearnedU: Boolean = false,
+			torsoAndArmBoutFallback: Boolean = false,
+			useTrueHmdYaw: Boolean = false,
+		): SolveOutcome {
+			val totalConnected = connCopy.count { it }
+			val n = captured.size
+			val tArr = DoubleArray(n) { captured[it].tSec }
+			val dts = DoubleArray(max(1, n - 1)) { i ->
+				if (i + 1 < n) max(1e-3, tArr[i + 1] - tArr[i]) else 0.02
+			}
+			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.005, 0.20)
+			val padSamples = max(2, (0.20 / dtMed + 0.5).toInt())
+			val hyArr = DoubleArray(n) { i ->
+				val hr = captured[i].hmdRot
+				if (useTrueHmdYaw) {
+					IkMath.hmdYawRad(hr[0].toDouble(), hr[1].toDouble(), hr[2].toDouble(), hr[3].toDouble())
+				} else {
+					hmdYawRad(hr[0].toDouble(), hr[1].toDouble(), hr[2].toDouble(), hr[3].toDouble())
+				}
+			}
+
+			// Central-difference HMD XZ speed for cleanly separating squat vs walk frames
+			val hmdVx = DoubleArray(n)
+			val hmdVz = DoubleArray(n)
+			val hmdSpd = DoubleArray(n)
+			for (i in 0 until n) {
+				val i0 = max(0, i - 1)
+				val i1 = min(n - 1, i + 1)
+				val dt = max(1e-3, tArr[i1] - tArr[i0])
+				hmdVx[i] = (captured[i1].hmdPos[0] - captured[i0].hmdPos[0]) / dt
+				hmdVz[i] = (captured[i1].hmdPos[2] - captured[i0].hmdPos[2]) / dt
+				hmdSpd[i] = hypot(hmdVx[i], hmdVz[i])
+			}
+
+			// Compute HMD-aligned per-frame tilt vectors v_xz[i, k] and tilts[i, k]
+			val vxAll = Array(NUM_TRACKERS) { DoubleArray(n) }
+			val vzAll = Array(NUM_TRACKERS) { DoubleArray(n) }
+			val tiltAll = Array(NUM_TRACKERS) { DoubleArray(n) }
+			val thTilt = DoubleArray(n)
+			val matTmp = DoubleArray(9)
+
+			for (i in 0 until n) {
+				val fr = captured[i]
+				val dhy = hyArr[i] - hyStand
+				val c = cos(-dhy)
+				val s = sin(-dhy)
+				var lT = -1.0
+				var rT = -1.0
+				var maxT = 0.0
+				for (k in 0 until NUM_TRACKERS) {
+					if ((fr.connectedMask and (1 shl k)) == 0) continue
+					val o = k * 4
+					quatToMat3(
+						fr.qRaw[o].toDouble(),
+						fr.qRaw[o + 1].toDouble(),
+						fr.qRaw[o + 2].toDouble(),
+						fr.qRaw[o + 3].toDouble(),
+						matTmp,
+					)
+					val rs = rStandCopy[k]
+					val s10 = rs[3]
+					val s11 = rs[4]
+					val s12 = rs[5]
+					val vyx = matTmp[0] * s10 + matTmp[1] * s11 + matTmp[2] * s12
+					val vyy = matTmp[3] * s10 + matTmp[4] * s11 + matTmp[5] * s12
+					val vyz = matTmp[6] * s10 + matTmp[7] * s11 + matTmp[8] * s12
+					val tDeg = acos(vyy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+					tiltAll[k][i] = tDeg
+					vxAll[k][i] = c * vyx + s * vyz
+					vzAll[k][i] = -s * vyx + c * vyz
+					if (tDeg > maxT) maxT = tDeg
+					if (k == 3) lT = tDeg
+					if (k == 4) rT = tDeg
+				}
+				thTilt[i] = when {
+					lT >= 0.0 && rT >= 0.0 -> 0.5 * (lT + rT)
+					lT >= 0.0 -> lT
+					rT >= 0.0 -> rT
+					else -> maxT
+				}
+			}
+
+			val nonWalkMask = BooleanArray(n) { i ->
+				val uprightHmd = captured[i].hmdPos[1].toDouble() >= 0.85 * yStand
+				!(hmdSpd[i] > 0.35 && uprightHmd && thTilt[i] < 25.0)
+			}
+			var maxNonWalkTh = 0.0
+			for (i in 0 until n) {
+				if (nonWalkMask[i] && thTilt[i] > maxNonWalkTh) maxNonWalkTh = thTilt[i]
+			}
+			val squatMask = BooleanArray(n)
+			val epPeakThresh = max(10.0, 0.50 * maxNonWalkTh)
+			var idxEp = 0
+			while (idxEp < n) {
+				if (nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
+					val epStart = idxEp
+					var epPeak = 0.0
+					while (idxEp < n && nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
+						if (thTilt[idxEp] > epPeak) epPeak = thTilt[idxEp]
+						idxEp++
+					}
+					val epEnd = idxEp
+					if (epPeak >= epPeakThresh) {
+						val padL = max(0, epStart - padSamples)
+						val padR = min(n, epEnd + padSamples)
+						for (j in padL until padR) squatMask[j] = true
+					}
+				} else {
+					idxEp++
+				}
+			}
+			var nSquat = 0
+			for (i in 0 until n) if (squatMask[i]) nSquat++
+			if (nSquat < 15) {
+				squatMask.fill(true)
+			}
+
+			var maxThTilt = 0.0
+			for (i in 0 until n) {
+				if (squatMask[i] && thTilt[i] > maxThTilt) maxThTilt = thTilt[i]
+			}
+			val deepThresh = 0.70 * max(maxThTilt, 1.0)
+			val deepMask = BooleanArray(n) { i -> squatMask[i] && thTilt[i] >= deepThresh }
+			var nDeep = 0
+			for (i in 0 until n) if (deepMask[i]) nDeep++
+			if (nDeep < 3) {
+				for (i in 0 until n) deepMask[i] = squatMask[i]
+			}
+
+			val phi = DoubleArray(NUM_TRACKERS)
+			val peakTilt = DoubleArray(NUM_TRACKERS)
+			val planarity = DoubleArray(NUM_TRACKERS)
+			val confident = BooleanArray(NUM_TRACKERS)
+
+			val actVx = DoubleArray(n)
+			val actVz = DoubleArray(n)
+			val perpScratch = DoubleArray(n)
+
+			fun solveTrackerOnMask(
+				k: Int,
+				mask: BooleanArray,
+				refDeepMask: BooleanArray,
+				out: DoubleArray,
+			): Boolean {
+				var pk = 0.0
+				var signRx = 0.0
+				var signRz = 0.0
+				var signCnt = 0
+				var nAct = 0
+
+				for (i in 0 until n) {
+					if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
+					val tk = tiltAll[k][i]
+					if (tk > pk) pk = tk
+					if (refDeepMask[i]) {
+						signRx += vxAll[k][i]
+						signRz += vzAll[k][i]
+						signCnt++
+					}
+					if (tk >= ACTIVE_TILT_DEG) {
+						actVx[nAct] = vxAll[k][i]
+						actVz[nAct] = vzAll[k][i]
+						nAct++
+					}
+				}
+				if (nAct < 3) {
+					nAct = 0
+					for (i in 0 until n) {
+						if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
+						actVx[nAct] = vxAll[k][i]
+						actVz[nAct] = vzAll[k][i]
+						nAct++
+					}
+				}
+				if (nAct < 2) {
+					out[0] = 0.0
+					out[1] = pk
+					out[2] = 0.0
+					return false
+				}
+				if (signCnt > 0) {
+					signRx /= signCnt
+					signRz /= signCnt
+				}
+
+				var sxx = 0.0
+				var sxz = 0.0
+				var szz = 0.0
+				for (j in 0 until nAct) {
+					val x = actVx[j]
+					val z = actVz[j]
+					sxx += x * x
+					sxz += x * z
+					szz += z * z
+				}
+				val svd0 = svd2x2Scatter(sxx, sxz, szz)
+				var ux = svd0[0]
+				var uz = svd0[1]
+				val plan = svd0[2]
+				if (signRx * ux + signRz * uz < 0.0) {
+					ux = -ux
+					uz = -uz
+				}
+
+				for (it in 0 until 5) {
+					for (j in 0 until nAct) {
+						perpScratch[j] = abs(actVx[j] * (-uz) + actVz[j] * ux)
+					}
+					val medPerp = medianInPlace(perpScratch.copyOf(nAct), nAct)
+					val scale = max(medPerp * 1.4826, 0.015)
+					var wxx = 0.0
+					var wxz = 0.0
+					var wzz = 0.0
+					for (j in 0 until nAct) {
+						val w = min(1.0, (1.345 * scale) / max(perpScratch[j], 1e-6))
+						val x = actVx[j]
+						val z = actVz[j]
+						wxx += w * x * x
+						wxz += w * x * z
+						wzz += w * z * z
+					}
+					val svdH = svd2x2Scatter(wxx, wxz, wzz)
+					ux = svdH[0]
+					uz = svdH[1]
+					if (signRx * ux + signRz * uz < 0.0) {
+						ux = -ux
+						uz = -uz
+					}
+				}
+
+				val phiK = phiFromTiltVec(ux, uz, k, armsCopy[k])
+				val signNorm = hypot(signRx, signRz)
+				val rmsTilt = sqrt(max(0.0, (sxx + szz) / nAct))
+				val signClear = signCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
+				val ok = (pk >= MIN_PEAK_TILT_DEG) && (plan >= MIN_PLANARITY) && signClear
+				out[0] = phiK
+				out[1] = pk
+				out[2] = plan
+				return ok
+			}
+
+			val solveOut = DoubleArray(3)
+			for (k in 0 until NUM_TRACKERS) {
+				if (!connCopy[k]) continue
+				val ok = solveTrackerOnMask(k, squatMask, deepMask, solveOut)
+				phi[k] = solveOut[0]
+				peakTilt[k] = solveOut[1]
+				planarity[k] = solveOut[2]
+				confident[k] = ok
+
+				val allowBoutFallback = (k == 7 || k == 8) || (torsoAndArmBoutFallback && (k in 0..2 || k == 5 || k == 6))
+				if (!ok && allowBoutFallback) {
+					val boutMask = BooleanArray(n)
+					val boutDeepMask = BooleanArray(n)
+					var bestScore = -1.0
+					var bestPhi = phi[k]
+					var bestPk = peakTilt[k]
+					var bestPlan = planarity[k]
+					var idxA = 0
+					while (idxA < n) {
+						if (nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
+							val sIdx = idxA
+							var epPk = 0.0
+							while (idxA < n && nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
+								if (tiltAll[k][idxA] > epPk) epPk = tiltAll[k][idxA]
+								idxA++
+							}
+							val eIdx = idxA
+							if (epPk >= MIN_PEAK_TILT_DEG && (eIdx - sIdx) >= 5) {
+								boutMask.fill(false)
+								boutDeepMask.fill(false)
+								val padL = max(0, sIdx - padSamples)
+								val padR = min(n, eIdx + padSamples)
+								val deepA = 0.70 * epPk
+								for (j in padL until padR) {
+									boutMask[j] = true
+									if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+								}
+								if (solveTrackerOnMask(k, boutMask, boutDeepMask, solveOut)) {
+									val score = solveOut[2] * solveOut[1]
+									if (score > bestScore) {
+										bestScore = score
+										bestPhi = solveOut[0]
+										bestPk = solveOut[1]
+										bestPlan = solveOut[2]
+									}
+								}
+							}
+						} else {
+							idxA++
+						}
+					}
+					if (bestScore > 0.0) {
+						phi[k] = bestPhi
+						peakTilt[k] = bestPk
+						planarity[k] = bestPlan
+						confident[k] = true
+					}
+				}
+			}
+
+			val mermaidDeltaDeg = DoubleArray(NUM_TRACKERS)
+			var mermaidRefined = false
+			var walkFwdTotal = 0
+
+			val canAttemptWalk = confident[0] && confident[2] && (confident[3] || confident[4]) && n >= 200
+			if (canAttemptWalk) {
+				val walkRes = runMermaidWalkPolish(
+					captured = captured,
+					tArr = tArr,
+					hyArr = hyArr,
+					hmdVx = hmdVx,
+					hmdVz = hmdVz,
+					hmdSpd = hmdSpd,
+					rStand = rStandCopy,
+					hyStand = hyStand,
+					yStand = yStand,
+					phiBase = phi,
+					confident = confident,
+					thTilt = thTilt,
+					uNomPriors = uNomPriors,
+					usingLearnedU = usingLearnedU,
+				)
+				walkFwdTotal = walkRes.nFwd
+				if (walkRes.appliedAny) {
+					for (k in LEG_INDICES) {
+						if (confident[k] && abs(walkRes.deltaDeg[k]) > 1e-4) {
+							mermaidDeltaDeg[k] = walkRes.deltaDeg[k]
+							phi[k] = wrapRad(phi[k] + walkRes.deltaDeg[k] * DEG_TO_RAD)
+							mermaidRefined = true
+						}
+					}
+				}
+			}
+
+			val skipped = ArrayList<String>()
+			var appliedCount = 0
+			for (k in 0 until NUM_TRACKERS) {
+				if (!connCopy[k]) continue
+				if (confident[k]) {
+					appliedCount++
+				} else {
+					skipped.add(BODY_PARTS[k])
+				}
+			}
+
+			val summary = buildString {
+				append("Applied $appliedCount/$totalConnected trackers")
+				if (mermaidRefined) append(" (Mermaid-Legs refined)")
+				if (skipped.isNotEmpty()) append("; skipped ${skipped.joinToString(", ")}")
+			}
+
+			val res = MountingResult(
+				appliedCount = appliedCount,
+				totalCount = totalConnected,
+				skippedParts = skipped,
+				mermaidRefined = mermaidRefined,
+				summary = summary,
+			)
+
+			return SolveOutcome(
+				valid = appliedCount > 0,
+				standLocked = true,
+				qRawStand = qStandCopy,
+				hmdYawStandRad = hyStand,
+				phiRad = phi,
+				peakTiltDeg = peakTilt,
+				planarity = planarity,
+				confident = confident,
+				connected = connCopy,
+				mermaidRefined = mermaidRefined,
+				mermaidDeltaDeg = mermaidDeltaDeg,
+				walkFwdSamples = walkFwdTotal,
+				result = res,
+			)
+		}
+
+		private class WalkPolishResult(
+			val nFwd: Int,
+			val appliedAny: Boolean,
+			val deltaDeg: DoubleArray,
+		)
+
+		private fun runMermaidWalkPolish(
+			captured: List<CaptureFrame>,
+			tArr: DoubleArray,
+			hyArr: DoubleArray,
+			hmdVx: DoubleArray,
+			hmdVz: DoubleArray,
+			hmdSpd: DoubleArray,
+			rStand: Array<DoubleArray>,
+			hyStand: Double,
+			yStand: Double,
+			phiBase: DoubleArray,
+			confident: BooleanArray,
+			thTilt: DoubleArray,
+			uNomPriors: Array<DoubleArray>?,
+			usingLearnedU: Boolean = false,
+		): WalkPolishResult {
+			val n = captured.size
+			val deltaOut = DoubleArray(NUM_TRACKERS)
+			val dtMed = if (n >= 2) {
+				val dts = DoubleArray(n - 1) { max(1e-3, tArr[it + 1] - tArr[it]) }
+				medianInPlace(dts, dts.size)
+			} else {
+				0.02
+			}
+			val fs = 1.0 / max(1e-3, dtMed)
+			val scaleFs = fs / 25.0
+
+			val activeIdx = intArrayOf(0, 2, 3, 4, 5, 6)
+			val ywCos = DoubleArray(NUM_TRACKERS)
+			val ywSin = DoubleArray(NUM_TRACKERS)
+			val rmEst = Array(NUM_TRACKERS) { DoubleArray(9) }
+			for (k in activeIdx) {
+				val psiW = hyStand + phiBase[k]
+				ywCos[k] = cos(psiW)
+				ywSin[k] = sin(psiW)
+				val cp = cos(-phiBase[k])
+				val sp = sin(-phiBase[k])
+				val rs = rStand[k]
+				val dst = rmEst[k]
+				for (r in 0 until 3) {
+					val t0 = rs[0 * 3 + r]
+					val t1 = rs[1 * 3 + r]
+					val t2 = rs[2 * 3 + r]
+					dst[r * 3 + 0] = t0 * cp - t2 * sp
+					dst[r * 3 + 1] = t1
+					dst[r * 3 + 2] = t0 * sp + t2 * cp
+				}
+			}
+
+			val nChPer = 12
+			val totalCh = 6 * nChPer
+			val xPrev = DoubleArray(totalCh)
+			val y1 = DoubleArray(totalCh)
+			val y2 = DoubleArray(totalCh)
+			val y3 = DoubleArray(totalCh)
+			val y4 = DoubleArray(totalCh)
+			val wc = 2.0 * PI * SVF_FC_HZ
+			val wc2 = wc * wc
+
+			val aF = Array(6) { DoubleArray(n * 3) }
+			val kF = Array(6) { DoubleArray(n * 9) }
+			val rVy = Array(6) { DoubleArray(n * 3) }
+			val upFull = BooleanArray(n)
+			val rRawTmp = DoubleArray(9)
+			val rMidTmp = DoubleArray(9)
+			val rAdjTmp = DoubleArray(9)
+			val xCur = DoubleArray(totalCh)
+
+			val t0 = tArr[0]
+			for (i in 0 until n) {
+				val fr = captured[i]
+				val dt = if (i == 0) 0.0 else (tArr[i] - tArr[i - 1]).coerceIn(1e-4, 0.15)
+				val aStep = wc * dt
+				val eStep = if (i == 0) 1.0 else exp(-aStep)
+				val a2 = 0.5 * aStep * aStep
+				val a3 = a2 * aStep / 3.0
+
+				for (si in 0 until 6) {
+					val k = activeIdx[si]
+					val qo = k * 4
+					quatToMat3(
+						fr.qRaw[qo].toDouble(),
+						fr.qRaw[qo + 1].toDouble(),
+						fr.qRaw[qo + 2].toDouble(),
+						fr.qRaw[qo + 3].toDouble(),
+						rRawTmp,
+					)
+					val rm = rmEst[k]
+					for (r in 0 until 3) {
+						val a0 = rRawTmp[r * 3 + 0]
+						val a1 = rRawTmp[r * 3 + 1]
+						val a2r = rRawTmp[r * 3 + 2]
+						rMidTmp[r * 3 + 0] = a0 * rm[0] + a1 * rm[3] + a2r * rm[6]
+						rMidTmp[r * 3 + 1] = a0 * rm[1] + a1 * rm[4] + a2r * rm[7]
+						rMidTmp[r * 3 + 2] = a0 * rm[2] + a1 * rm[5] + a2r * rm[8]
+					}
+					val cw = ywCos[k]
+					val sw = ywSin[k]
+					for (c in 0 until 3) {
+						val m0 = rMidTmp[0 * 3 + c]
+						val m1 = rMidTmp[1 * 3 + c]
+						val m2 = rMidTmp[2 * 3 + c]
+						rAdjTmp[0 * 3 + c] = cw * m0 + sw * m2
+						rAdjTmp[1 * 3 + c] = m1
+						rAdjTmp[2 * 3 + c] = -sw * m0 + cw * m2
+					}
+					rVy[si][i * 3 + 0] = rAdjTmp[1]
+					rVy[si][i * 3 + 1] = rAdjTmp[4]
+					rVy[si][i * 3 + 2] = rAdjTmp[7]
+
+					val ao = k * 3
+					val arx = fr.aRaw[ao].toDouble()
+					val ary = fr.aRaw[ao + 1].toDouble()
+					val arz = fr.aRaw[ao + 2].toDouble()
+					val base = si * nChPer
+					xCur[base + 0] = cw * arx + sw * arz
+					xCur[base + 1] = ary
+					xCur[base + 2] = -sw * arx + cw * arz
+					for (m in 0 until 9) xCur[base + 3 + m] = rAdjTmp[m]
+				}
+
+				if (i == 0) {
+					System.arraycopy(xCur, 0, xPrev, 0, totalCh)
+					System.arraycopy(xCur, 0, y1, 0, totalCh)
+					System.arraycopy(xCur, 0, y2, 0, totalCh)
+					System.arraycopy(xCur, 0, y3, 0, totalCh)
+					System.arraycopy(xCur, 0, y4, 0, totalCh)
+				} else {
+					for (c in 0 until totalCh) {
+						val u = 0.5 * (xPrev[c] + xCur[c])
+						xPrev[c] = xCur[c]
+						val e1 = y1[c] - u
+						val e2 = y2[c] - u
+						val e3 = y3[c] - u
+						val e4 = y4[c] - u
+						y1[c] = u + eStep * e1
+						y2[c] = u + eStep * (e2 + aStep * e1)
+						y3[c] = u + eStep * (e3 + aStep * e2 + a2 * e1)
+						y4[c] = u + eStep * (e4 + aStep * e3 + a2 * e2 + a3 * e1)
+					}
+				}
+
+				for (si in 0 until 6) {
+					val base = si * nChPer
+					aF[si][i * 3 + 0] = y4[base + 0]
+					aF[si][i * 3 + 1] = y4[base + 1]
+					aF[si][i * 3 + 2] = y4[base + 2]
+					for (m in 0 until 9) {
+						val idx = base + 3 + m
+						kF[si][i * 9 + m] = wc2 * (y2[idx] - 2.0 * y3[idx] + y4[idx])
+					}
+				}
+
+				val acx = aF[1][i * 3 + 0]
+				val acy = aF[1][i * 3 + 1]
+				val acz = aF[1][i * 3 + 2]
+				val acMag = sqrt(acx * acx + acy * acy + acz * acz)
+				val rHipY = rVy[0][i * 3 + 1]
+				val rChY = rVy[1][i * 3 + 1]
+				val rLthY = if (confident[3]) rVy[2][i * 3 + 1] else 1.0
+				val rRthY = if (confident[4]) rVy[3][i * 3 + 1] else 1.0
+				upFull[i] = ((tArr[i] - t0) >= SVF_WARMUP_SEC) &&
+					(fr.hmdPos[1].toDouble() >= 0.78 * yStand) &&
+					(rChY >= 0.78) &&
+					(rHipY >= 0.78) &&
+					(min(rLthY, rRthY) >= 0.65) &&
+					(acMag <= 3.2) &&
+					(abs(acy) <= 2.8)
+			}
+
+			val fwdFull = BooleanArray(n)
+			var totalFwd = 0
+			for (i in 0 until n) {
+				if (!upFull[i] || hmdSpd[i] <= 0.25) continue
+				val psiVel = atan2(-hmdVx[i], -hmdVz[i])
+				if (cos(psiVel - hyArr[i]) > 0.5) {
+					fwdFull[i] = true
+					totalFwd++
+				}
+			}
+			if (totalFwd < MERMAID_MIN_FWD_SAMPLES) {
+				return WalkPolishResult(totalFwd, false, deltaOut)
+			}
+
+			var warmupStart = 0
+			while (warmupStart < n && (tArr[warmupStart] - t0) < SVF_WARMUP_SEC) warmupStart++
+			var lastDeepSquatEnd = warmupStart
+			for (i in warmupStart until n) {
+				if (thTilt[i] >= 25.0 && !upFull[i]) {
+					lastDeepSquatEnd = i + 1
+				}
+			}
+			val walkStartAfterSquat = min(n, lastDeepSquatEnd + (1.5 * fs).toInt())
+			var fwdAfterSquat = 0
+			for (i in walkStartAfterSquat until n) if (fwdFull[i]) fwdAfterSquat++
+			val iw0 = if (fwdAfterSquat >= MERMAID_MIN_FWD_SAMPLES) walkStartAfterSquat else warmupStart
+			val nw = n - iw0
+			if (nw < 50) return WalkPolishResult(totalFwd, false, deltaOut)
+
+			var nUpW = 0
+			var acXzSum = 0.0
+			val acXz2 = DoubleArray(nw)
+			for (j in 0 until nw) {
+				val i = iw0 + j
+				val ax = aF[1][i * 3 + 0]
+				val az = aF[1][i * 3 + 2]
+				val a2 = ax * ax + az * az
+				acXz2[j] = a2
+				if (upFull[i]) {
+					nUpW++
+					acXzSum += sqrt(a2)
+				}
+			}
+			val upFrac = nUpW.toDouble() / nw
+			val acRaw = if (nUpW > 0) acXzSum / nUpW else 0.0
+			val mbW = BooleanArray(nw) { upFull[iw0 + it] }
+			var acTr = acRaw
+			if (acRaw > 0.95) {
+				val win = max(3, (1.0 * fs + 0.5).toInt())
+				val half = win ushr 1
+				var mbCnt = 0
+				var mbSum = 0.0
+				val cand = BooleanArray(nw)
+				for (j in 0 until nw) {
+					val lo = max(0, j - half)
+					val hi = min(nw - 1, j + (win - 1 - half))
+					var s2 = 0.0
+					for (m in lo..hi) s2 += acXz2[m]
+					val ac1s = sqrt(max(0.0, s2 / win))
+					val ok = upFull[iw0 + j] && ac1s <= 1.35
+					cand[j] = ok
+					if (ok) {
+						mbCnt++
+						mbSum += sqrt(acXz2[j])
+					}
+				}
+				if (mbCnt >= (6.0 * fs).toInt()) {
+					System.arraycopy(cand, 0, mbW, 0, nw)
+					acTr = mbSum / mbCnt
+				}
+			}
+
+			fun slotOf(k: Int): Int = when (k) {
+				0 -> 0
+				2 -> 1
+				3 -> 2
+				4 -> 3
+				5 -> 4
+				6 -> 5
+				else -> -1
+			}
+
+			var nMb = 0
+			for (j in 0 until nw) if (mbW[j]) nMb++
+			val dE = DoubleArray(4)
+			val infE = DoubleArray(4)
+			var rSum = 0.0
+			var rCnt = 0
+
+			if (nMb >= 25) {
+				val apX = DoubleArray(nMb)
+				val apY = DoubleArray(nMb)
+				val apZ = DoubleArray(nMb)
+				val acX = DoubleArray(nMb)
+				val acY = DoubleArray(nMb)
+				val acZ = DoubleArray(nMb)
+				val u6 = DoubleArray(6)
+
+				for (le in 0 until 4) {
+					val edgeIdx = LEG_EDGES[le][0]
+					val pK = LEG_EDGES[le][1]
+					val cK = LEG_EDGES[le][2]
+					if (!confident[pK] || !confident[cK]) continue
+					val pS = slotOf(pK)
+					val cS = slotOf(cK)
+					if (uNomPriors != null && edgeIdx < uNomPriors.size) {
+						System.arraycopy(uNomPriors[edgeIdx], 0, u6, 0, 6)
+					} else {
+						defaultLegPrior(edgeIdx, u6)
+					}
+					val upx = u6[0]
+					val upy = u6[1]
+					val upz = u6[2]
+					val ucx = u6[3]
+					val ucy = u6[4]
+					val ucz = u6[5]
+					var m = 0
+					for (j in 0 until nw) {
+						if (!mbW[j]) continue
+						val i = iw0 + j
+						val pA = i * 3
+						val pKOff = i * 9
+						apX[m] = aF[pS][pA] + kF[pS][pKOff] * upx + kF[pS][pKOff + 1] * upy + kF[pS][pKOff + 2] * upz
+						apY[m] = aF[pS][pA + 1] + kF[pS][pKOff + 3] * upx + kF[pS][pKOff + 4] * upy + kF[pS][pKOff + 5] * upz
+						apZ[m] = aF[pS][pA + 2] + kF[pS][pKOff + 6] * upx + kF[pS][pKOff + 7] * upy + kF[pS][pKOff + 8] * upz
+
+						acX[m] = aF[cS][pA] + kF[cS][pKOff] * ucx + kF[cS][pKOff + 1] * ucy + kF[cS][pKOff + 2] * ucz
+						acY[m] = aF[cS][pA + 1] + kF[cS][pKOff + 3] * ucx + kF[cS][pKOff + 4] * ucy + kF[cS][pKOff + 5] * ucz
+						acZ[m] = aF[cS][pA + 2] + kF[cS][pKOff + 6] * ucx + kF[cS][pKOff + 7] * ucy + kF[cS][pKOff + 8] * ucz
+						m++
+					}
+					val (th, infRaw) = AutoHeadingRecovery.huber2dYawAlign(apX, apZ, acX, acZ, nMb, deltaHub = 0.5, nIter = 6)
+					dE[le] = th
+					infE[le] = infRaw / scaleFs
+					val ct = cos(th)
+					val st = sin(th)
+					var num = 0.0
+					var np2 = 0.0
+					var nc2 = 0.0
+					for (q in 0 until nMb) {
+						val rx = ct * acX[q] + st * acZ[q]
+						val ry = acY[q]
+						val rz = -st * acX[q] + ct * acZ[q]
+						num += apX[q] * rx + apY[q] * ry + apZ[q] * rz
+						np2 += apX[q] * apX[q] + apY[q] * apY[q] + apZ[q] * apZ[q]
+						nc2 += rx * rx + ry * ry + rz * rz
+					}
+					val rVal = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
+					rSum += rVal
+					rCnt++
+				}
+			}
+
+			val meanLegR = if (rCnt > 0) rSum / rCnt else 0.0
+			val svfBandOkStrict = (acTr in 0.20..1.25) && (meanLegR >= 0.85) && (upFrac >= 0.45)
+			val svfBandOkFallback = !usingLearnedU && (acTr in 0.20..1.25) && (meanLegR >= 0.75) && (upFrac >= 0.45)
+
+			val svfObsDeg = DoubleArray(NUM_TRACKERS)
+			val svfInfo = DoubleArray(NUM_TRACKERS)
+			val svfMask = BooleanArray(NUM_TRACKERS)
+			if (confident[3] && infE[0] >= MIN_EDGE_INFO_25HZ) {
+				svfObsDeg[3] = wrapDeg(dE[0] * RAD_TO_DEG)
+				svfInfo[3] = infE[0]
+				svfMask[3] = true
+			}
+			if (confident[4] && infE[1] >= MIN_EDGE_INFO_25HZ) {
+				svfObsDeg[4] = wrapDeg(dE[1] * RAD_TO_DEG)
+				svfInfo[4] = infE[1]
+				svfMask[4] = true
+			}
+			if (confident[5] && svfMask[3] && infE[2] >= MIN_EDGE_INFO_25HZ) {
+				svfObsDeg[5] = wrapDeg((dE[0] + dE[2]) * RAD_TO_DEG)
+				svfInfo[5] = infE[2]
+				svfMask[5] = true
+			}
+			if (confident[6] && svfMask[4] && infE[3] >= MIN_EDGE_INFO_25HZ) {
+				svfObsDeg[6] = wrapDeg((dE[1] + dE[3]) * RAD_TO_DEG)
+				svfInfo[6] = infE[3]
+				svfMask[6] = true
+			}
+
+			val fwdIdx = IntArray(nw)
+			var nFwdW = 0
+			for (j in 0 until nw) {
+				val i = iw0 + j
+				if (fwdFull[i]) fwdIdx[nFwdW++] = i
+			}
+
+			val wswObsDeg = DoubleArray(NUM_TRACKERS)
+			val wswValid = BooleanArray(NUM_TRACKERS)
+			if (nFwdW >= MERMAID_MIN_FWD_SAMPLES) {
+				val cv = DoubleArray(nFwdW)
+				val sv = DoubleArray(nFwdW)
+				for (m in 0 until nFwdW) {
+					val i = fwdIdx[m]
+					val psiVel = atan2(-hmdVx[i], -hmdVz[i])
+					cv[m] = cos(-psiVel)
+					sv[m] = sin(-psiVel)
+				}
+				val vxW = DoubleArray(nFwdW)
+				val vzW = DoubleArray(nFwdW)
+				for (k in LEG_INDICES) {
+					if (!confident[k]) continue
+					val si = slotOf(k)
+					var mx = 0.0
+					var mz = 0.0
+					for (m in 0 until nFwdW) {
+						val i = fwdIdx[m]
+						val vyx = rVy[si][i * 3 + 0]
+						val vyz = rVy[si][i * 3 + 2]
+						val x = cv[m] * vyx + sv[m] * vyz
+						val z = -sv[m] * vyx + cv[m] * vyz
+						vxW[m] = x
+						vzW[m] = z
+						mx += x
+						mz += z
+					}
+					mx /= nFwdW
+					mz /= nFwdW
+					var sxx = 0.0
+					var sxz = 0.0
+					var szz = 0.0
+					for (m in 0 until nFwdW) {
+						val dx = vxW[m] - mx
+						val dz = vzW[m] - mz
+						sxx += dx * dx
+						sxz += dx * dz
+						szz += dz * dz
+					}
+					val svd = svd2x2Scatter(sxx, sxz, szz)
+					var u1x = svd[0]
+					var u1z = svd[1]
+					if (u1z < 0.0) {
+						u1x = -u1x
+						u1z = -u1z
+					}
+					wswObsDeg[k] = -atan2(u1x, u1z) * RAD_TO_DEG
+					wswValid[k] = svd[2] >= 2.2
+				}
+			}
+
+			var appliedAny = false
+			if (upFrac >= 0.45 && (svfBandOkStrict || svfBandOkFallback) && nFwdW >= MERMAID_MIN_FWD_SAMPLES) {
+				for (k in LEG_INDICES) {
+					if (!confident[k]) continue
+					val ka = svfObsDeg[k]
+					val kw = wswObsDeg[k]
+					val kinOk = wswValid[k]
+					val rOkForK = svfBandOkStrict || (svfBandOkFallback && kinOk)
+					val accOk = svfMask[k] && rOkForK && svfInfo[k] >= MIN_EDGE_INFO_25HZ
+					val db = if (k == 3 || k == 4) 5.5 else 12.0
+
+					if (accOk && kinOk) {
+						if ((ka * kw > 0.0) && abs(wrapDeg(ka - kw)) <= 14.0) {
+							val v = 0.55 * ka + 0.45 * kw
+							val mag = abs(v)
+							if (mag > db) {
+								val s = min(1.0, (mag - db) / 6.0)
+								deltaOut[k] = sign(v) * (mag - 0.5 * db * (1.0 - 0.7 * s)) * s
+								appliedAny = true
+							}
+						}
+					} else if (accOk && !kinOk) {
+						val gate = max(db + 3.0, 10.0)
+						val mag = abs(ka)
+						if (mag > gate) {
+							val s = min(1.0, (mag - gate) / 6.0)
+							deltaOut[k] = sign(ka) * (mag - 3.5 * (1.0 - 0.5 * s)) * s
+							appliedAny = true
+						}
+					}
+				}
+			}
+
+			return WalkPolishResult(nFwdW, appliedAny, deltaOut)
+		}
+
+		internal fun defaultLegPrior(edgeIndex: Int, dst6: DoubleArray) {
+			dst6.fill(0.0)
+			when (edgeIndex) {
+				2 -> {
+					dst6[0] = -0.13
+					dst6[1] = -0.02
+					dst6[4] = +0.21
+				}
+
+				3 -> {
+					dst6[0] = +0.13
+					dst6[1] = -0.02
+					dst6[4] = +0.21
+				}
+
+				4 -> {
+					dst6[1] = -0.21
+					dst6[4] = +0.25
+				}
+
+				5 -> {
+					dst6[1] = -0.21
+					dst6[4] = +0.25
+				}
+			}
+		}
 	}
 
 	@Volatile
@@ -350,17 +1476,7 @@ class ContinuousMountingCalibrator {
 		liveHistWrite = 0
 	}
 
-	private fun getSkeletonTrackers(skeleton: HumanSkeleton): Array<Tracker?> = arrayOf(
-		skeleton.hipTracker,
-		skeleton.waistTracker,
-		skeleton.chestTracker ?: skeleton.upperChestTracker,
-		skeleton.leftUpperLegTracker,
-		skeleton.rightUpperLegTracker,
-		skeleton.leftLowerLegTracker,
-		skeleton.rightLowerLegTracker,
-		skeleton.leftUpperArmTracker,
-		skeleton.rightUpperArmTracker,
-	)
+	private fun getSkeletonTrackers(skeleton: HumanSkeleton): Array<Tracker?> = Companion.getSkeletonTrackers(skeleton)
 
 	/**
 	 * Called on the 200+ Hz `VRServer` loop via `IkHeadingManager.preUpdatePose(...)` ONLY when `isActive`.
@@ -821,379 +1937,21 @@ class ContinuousMountingCalibrator {
 			)
 		}
 
-		val n = captured.size
-		val tArr = DoubleArray(n) { captured[it].tSec }
-		val hyArr = DoubleArray(n) { i ->
-			val hr = captured[i].hmdRot
-			hmdYawRad(hr[0].toDouble(), hr[1].toDouble(), hr[2].toDouble(), hr[3].toDouble())
-		}
-
-		// Central-difference HMD XZ speed for cleanly separating squat vs walk frames
-		val hmdVx = DoubleArray(n)
-		val hmdVz = DoubleArray(n)
-		val hmdSpd = DoubleArray(n)
-		for (i in 0 until n) {
-			val i0 = max(0, i - 1)
-			val i1 = min(n - 1, i + 1)
-			val dt = max(1e-3, tArr[i1] - tArr[i0])
-			hmdVx[i] = (captured[i1].hmdPos[0] - captured[i0].hmdPos[0]) / dt
-			hmdVz[i] = (captured[i1].hmdPos[2] - captured[i0].hmdPos[2]) / dt
-			hmdSpd[i] = hypot(hmdVx[i], hmdVz[i])
-		}
-
-		// Compute HMD-aligned per-frame tilt vectors v_xz[i, k] and tilts[i, k]
-		val vxAll = Array(NUM_TRACKERS) { DoubleArray(n) }
-		val vzAll = Array(NUM_TRACKERS) { DoubleArray(n) }
-		val tiltAll = Array(NUM_TRACKERS) { DoubleArray(n) }
-		val thTilt = DoubleArray(n)
-		val matTmp = DoubleArray(9)
-
-		for (i in 0 until n) {
-			val fr = captured[i]
-			val dhy = hyArr[i] - hyStand
-			val c = cos(-dhy)
-			val s = sin(-dhy)
-			var lT = -1.0
-			var rT = -1.0
-			var maxT = 0.0
-			for (k in 0 until NUM_TRACKERS) {
-				if ((fr.connectedMask and (1 shl k)) == 0) continue
-				val o = k * 4
-				quatToMat3(
-					fr.qRaw[o].toDouble(),
-					fr.qRaw[o + 1].toDouble(),
-					fr.qRaw[o + 2].toDouble(),
-					fr.qRaw[o + 3].toDouble(),
-					matTmp,
-				)
-				val rs = rStandCopy[k]
-				val s10 = rs[3]
-				val s11 = rs[4]
-				val s12 = rs[5]
-				val vyx = matTmp[0] * s10 + matTmp[1] * s11 + matTmp[2] * s12
-				val vyy = matTmp[3] * s10 + matTmp[4] * s11 + matTmp[5] * s12
-				val vyz = matTmp[6] * s10 + matTmp[7] * s11 + matTmp[8] * s12
-				val tDeg = acos(vyy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-				tiltAll[k][i] = tDeg
-				vxAll[k][i] = c * vyx + s * vyz
-				vzAll[k][i] = -s * vyx + c * vyz
-				if (tDeg > maxT) maxT = tDeg
-				if (k == 3) lT = tDeg
-				if (k == 4) rT = tDeg
-			}
-			thTilt[i] = when {
-				lT >= 0.0 && rT >= 0.0 -> 0.5 * (lT + rT)
-				lT >= 0.0 -> lT
-				rT >= 0.0 -> rT
-				else -> maxT
-			}
-		}
-
-		// Isolate true squat episode(s) cleanly so optional walking/turning after the squat
-		// cannot dilute Continuous_TiltSVD or tracker planarity.
-		val nonWalkMask = BooleanArray(n) { i ->
-			val uprightHmd = captured[i].hmdPos[1].toDouble() >= 0.85 * yStand
-			!(hmdSpd[i] > 0.35 && uprightHmd && thTilt[i] < 25.0)
-		}
-		var maxNonWalkTh = 0.0
-		for (i in 0 until n) {
-			if (nonWalkMask[i] && thTilt[i] > maxNonWalkTh) maxNonWalkTh = thTilt[i]
-		}
-		val squatMask = BooleanArray(n)
-		val epPeakThresh = max(10.0, 0.50 * maxNonWalkTh)
-		var idxEp = 0
-		while (idxEp < n) {
-			if (nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
-				val epStart = idxEp
-				var epPeak = 0.0
-				while (idxEp < n && nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
-					if (thTilt[idxEp] > epPeak) epPeak = thTilt[idxEp]
-					idxEp++
-				}
-				val epEnd = idxEp
-				if (epPeak >= epPeakThresh) {
-					val padL = max(0, epStart - 10)
-					val padR = min(n, epEnd + 10)
-					for (j in padL until padR) squatMask[j] = true
-				}
-			} else {
-				idxEp++
-			}
-		}
-		var nSquat = 0
-		for (i in 0 until n) if (squatMask[i]) nSquat++
-		if (nSquat < 15) {
-			squatMask.fill(true)
-			nSquat = n
-		}
-
-		// Deep-squat reference mask for rock-solid sign disambiguation (>= 70% max th_tilt)
-		var maxThTilt = 0.0
-		for (i in 0 until n) {
-			if (squatMask[i] && thTilt[i] > maxThTilt) maxThTilt = thTilt[i]
-		}
-		val deepThresh = 0.70 * max(maxThTilt, 1.0)
-		val deepMask = BooleanArray(n) { i -> squatMask[i] && thTilt[i] >= deepThresh }
-		var nDeep = 0
-		for (i in 0 until n) if (deepMask[i]) nDeep++
-		if (nDeep < 3) {
-			for (i in 0 until n) deepMask[i] = squatMask[i]
-		}
-
-		// Step 1: Continuous_TiltSVD + 5-iter Huber-IRLS per connected tracker
-		val phi = DoubleArray(NUM_TRACKERS)
-		val peakTilt = DoubleArray(NUM_TRACKERS)
-		val planarity = DoubleArray(NUM_TRACKERS)
-		val confident = BooleanArray(NUM_TRACKERS)
-
-		val actVx = DoubleArray(n)
-		val actVz = DoubleArray(n)
-		val perpScratch = DoubleArray(n)
-
-		fun solveTrackerOnMask(
-			k: Int,
-			mask: BooleanArray,
-			refDeepMask: BooleanArray,
-			out: DoubleArray,
-		): Boolean {
-			var pk = 0.0
-			var signRx = 0.0
-			var signRz = 0.0
-			var signCnt = 0
-			var nAct = 0
-
-			for (i in 0 until n) {
-				if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
-				val tk = tiltAll[k][i]
-				if (tk > pk) pk = tk
-				if (refDeepMask[i]) {
-					signRx += vxAll[k][i]
-					signRz += vzAll[k][i]
-					signCnt++
-				}
-				if (tk >= ACTIVE_TILT_DEG) {
-					actVx[nAct] = vxAll[k][i]
-					actVz[nAct] = vzAll[k][i]
-					nAct++
-				}
-			}
-			if (nAct < 3) {
-				nAct = 0
-				for (i in 0 until n) {
-					if (!mask[i] || (captured[i].connectedMask and (1 shl k)) == 0) continue
-					actVx[nAct] = vxAll[k][i]
-					actVz[nAct] = vzAll[k][i]
-					nAct++
-				}
-			}
-			if (nAct < 2) {
-				out[0] = 0.0
-				out[1] = pk
-				out[2] = 0.0
-				return false
-			}
-			if (signCnt > 0) {
-				signRx /= signCnt
-				signRz /= signCnt
-			}
-
-			// Unweighted Continuous_TiltSVD (for exact planarity + initial axis)
-			var sxx = 0.0
-			var sxz = 0.0
-			var szz = 0.0
-			for (j in 0 until nAct) {
-				val x = actVx[j]
-				val z = actVz[j]
-				sxx += x * x
-				sxz += x * z
-				szz += z * z
-			}
-			val svd0 = svd2x2Scatter(sxx, sxz, szz)
-			var ux = svd0[0]
-			var uz = svd0[1]
-			val plan = svd0[2]
-			if (signRx * ux + signRz * uz < 0.0) {
-				ux = -ux
-				uz = -uz
-			}
-
-			// 5-iteration Huber-IRLS refinement (matches Continuous_TiltSVD_Huber)
-			for (it in 0 until 5) {
-				for (j in 0 until nAct) {
-					perpScratch[j] = abs(actVx[j] * (-uz) + actVz[j] * ux)
-				}
-				val medPerp = medianInPlace(perpScratch.copyOf(nAct), nAct)
-				val scale = max(medPerp * 1.4826, 0.015)
-				var wxx = 0.0
-				var wxz = 0.0
-				var wzz = 0.0
-				for (j in 0 until nAct) {
-					val w = min(1.0, (1.345 * scale) / max(perpScratch[j], 1e-6))
-					val x = actVx[j]
-					val z = actVz[j]
-					wxx += w * x * x
-					wxz += w * x * z
-					wzz += w * z * z
-				}
-				val svdH = svd2x2Scatter(wxx, wxz, wzz)
-				ux = svdH[0]
-				uz = svdH[1]
-				if (signRx * ux + signRz * uz < 0.0) {
-					ux = -ux
-					uz = -uz
-				}
-			}
-
-			val phiK = phiFromTiltVec(ux, uz, k, armsCopy[k])
-			val signNorm = hypot(signRx, signRz)
-			val rmsTilt = sqrt(max(0.0, (sxx + szz) / nAct))
-			val signClear = signCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
-			val ok = (pk >= MIN_PEAK_TILT_DEG) && (plan >= MIN_PLANARITY) && signClear
-			out[0] = phiK
-			out[1] = pk
-			out[2] = plan
-			return ok
-		}
-
-		val solveOut = DoubleArray(3)
-		for (k in 0 until NUM_TRACKERS) {
-			if (!connCopy[k]) continue
-			val ok = solveTrackerOnMask(k, squatMask, deepMask, solveOut)
-			phi[k] = solveOut[0]
-			peakTilt[k] = solveOut[1]
-			planarity[k] = solveOut[2]
-			confident[k] = ok
-
-			// Standing planar arm-raise fallback for L/R_UPPER_ARM (7, 8): if arms did not achieve
-			// clean planar excitation inside squatMask, search independent non-walk arm tilt bouts
-			// (still rejecting 3D circles with planarity < 3.0 and P5 opposing-tilt cancellation).
-			if (!ok && (k == 7 || k == 8)) {
-				val armEpMask = BooleanArray(n)
-				val armDeepMask = BooleanArray(n)
-				var bestScore = -1.0
-				var bestPhi = phi[k]
-				var bestPk = peakTilt[k]
-				var bestPlan = planarity[k]
-				var idxA = 0
-				while (idxA < n) {
-					if (nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
-						val sIdx = idxA
-						var epPk = 0.0
-						while (idxA < n && nonWalkMask[idxA] && tiltAll[k][idxA] >= 5.0) {
-							if (tiltAll[k][idxA] > epPk) epPk = tiltAll[k][idxA]
-							idxA++
-						}
-						val eIdx = idxA
-						if (epPk >= MIN_PEAK_TILT_DEG && (eIdx - sIdx) >= 5) {
-							armEpMask.fill(false)
-							armDeepMask.fill(false)
-							val padL = max(0, sIdx - 10)
-							val padR = min(n, eIdx + 10)
-							val deepA = 0.70 * epPk
-							for (j in padL until padR) {
-								armEpMask[j] = true
-								if (tiltAll[k][j] >= deepA) armDeepMask[j] = true
-							}
-							if (solveTrackerOnMask(k, armEpMask, armDeepMask, solveOut)) {
-								val score = solveOut[2] * solveOut[1]
-								if (score > bestScore) {
-									bestScore = score
-									bestPhi = solveOut[0]
-									bestPk = solveOut[1]
-									bestPlan = solveOut[2]
-								}
-							}
-						}
-					} else {
-						idxA++
-					}
-				}
-				if (bestScore > 0.0) {
-					phi[k] = bestPhi
-					peakTilt[k] = bestPk
-					planarity[k] = bestPlan
-					confident[k] = true
-				}
-			}
-		}
-
-		// Step 2: Optional Mermaid-Legs Walk Polish (`Fused_SVF4_WalkSwing`) on legs ONLY
-		val mermaidDeltaDeg = DoubleArray(NUM_TRACKERS)
-		var mermaidRefined = false
-		var walkFwdTotal = 0
-
-		val canAttemptWalk = confident[0] && confident[2] && (confident[3] || confident[4]) && n >= 200
-		if (canAttemptWalk) {
-			val walkRes = runMermaidWalkPolish(
-				captured = captured,
-				tArr = tArr,
-				hyArr = hyArr,
-				hmdVx = hmdVx,
-				hmdVz = hmdVz,
-				hmdSpd = hmdSpd,
-				rStand = rStandCopy,
-				hyStand = hyStand,
-				yStand = yStand,
-				phiBase = phi,
-				confident = confident,
-				thTilt = thTilt,
-				uNomPriors = uNomPriors,
-				usingLearnedU = usingLearnedU,
-			)
-			walkFwdTotal = walkRes.nFwd
-			if (walkRes.appliedAny) {
-				for (k in LEG_INDICES) {
-					if (confident[k] && abs(walkRes.deltaDeg[k]) > 1e-4) {
-						mermaidDeltaDeg[k] = walkRes.deltaDeg[k]
-						phi[k] = wrapRad(phi[k] + walkRes.deltaDeg[k] * DEG_TO_RAD)
-						mermaidRefined = true
-					}
-				}
-			}
-		}
-
-		val skipped = ArrayList<String>()
-		var appliedCount = 0
-		for (k in 0 until NUM_TRACKERS) {
-			if (!connCopy[k]) continue
-			if (confident[k]) {
-				appliedCount++
-			} else {
-				skipped.add(BODY_PARTS[k])
-			}
-		}
-
-		val summary = buildString {
-			append("Applied $appliedCount/$totalConnected trackers")
-			if (mermaidRefined) append(" (Mermaid-Legs refined)")
-			if (skipped.isNotEmpty()) append("; skipped ${skipped.joinToString(", ")}")
-		}
-
-		val res = MountingResult(
-			appliedCount = appliedCount,
-			totalCount = totalConnected,
-			skippedParts = skipped,
-			mermaidRefined = mermaidRefined,
-			summary = summary,
+		val outcome = solveFromCapturedFrames(
+			captured = captured,
+			rStandCopy = rStandCopy,
+			qStandCopy = qStandCopy,
+			hyStand = hyStand,
+			yStand = yStand,
+			connCopy = connCopy,
+			armsCopy = armsCopy,
+			uNomPriors = uNomPriors,
+			usingLearnedU = usingLearnedU,
+			torsoAndArmBoutFallback = false,
 		)
-		lastResult = res
+		lastResult = outcome.result
 		resetLiveTelemetry()
-
-		return SolveOutcome(
-			valid = appliedCount > 0,
-			standLocked = true,
-			qRawStand = qStandCopy,
-			hmdYawStandRad = hyStand,
-			phiRad = phi,
-			peakTiltDeg = peakTilt,
-			planarity = planarity,
-			confident = confident,
-			connected = connCopy,
-			mermaidRefined = mermaidRefined,
-			mermaidDeltaDeg = mermaidDeltaDeg,
-			walkFwdSamples = walkFwdTotal,
-			result = res,
-		)
+		return outcome
 	}
 
 	/**
@@ -1224,39 +1982,7 @@ class ContinuousMountingCalibrator {
 			return outcome
 		}
 
-		val trackers = getSkeletonTrackers(skeleton)
-		val refStand = EulerAngles(EulerOrder.YZX, 0f, outcome.hmdYawStandRad.toFloat(), 0f).toQuaternion()
-		var actuallyApplied = 0
-		for (k in 0 until NUM_TRACKERS) {
-			val tr = trackers[k] ?: continue
-			if (outcome.confident[k] && tr.allowMounting) {
-				tr.resetsHandler.applyContinuousMountingFromStand(
-					qRawStand = outcome.qRawStand[k],
-					hmdYawStandRad = outcome.hmdYawStandRad.toFloat(),
-					mountPhiRad = outcome.phiRad[k].toFloat(),
-				)
-				actuallyApplied++
-			} else if (!outcome.confident[k] && tr.allowReset && tr.needReset) {
-				// Never leave a skipped unconfident tracker unreset on a mismatched heading!
-				tr.resetsHandler.resetFull(refStand)
-			}
-		}
-
-		if (actuallyApplied > 0) {
-			if (!skeleton.localizer.getEnabled()) {
-				skeleton.legTweaks.resetFloorLevel()
-			}
-			skeleton.legTweaks.resetBuffer()
-			skeleton.localizer.reset()
-			skeleton.highRateRecorder.onResetEvent("mounting", "ContinuousAutoMount")
-			val srv = skeleton.humanPoseManager.server
-			if (srv != null) {
-				srv.configManager.vrConfig.resetsConfig.lastMountingMethod = MountingMethods.AUTOMATIC
-				srv.trackingChecklistManager.resetMountingCompleted = true
-				srv.configManager.saveConfig()
-			}
-		}
-
+		val actuallyApplied = applyOutcomeToSkeleton(outcome, skeleton, "ContinuousAutoMount")
 		LogManager.info(
 			"[ContinuousMount] ${outcome.result.summary} (actuallyApplied=$actuallyApplied, walkFwd=${outcome.walkFwdSamples}, mermaid=${outcome.mermaidRefined})",
 		)
@@ -1291,509 +2017,6 @@ class ContinuousMountingCalibrator {
 			perTracker = perList,
 			lastResult = lastResult,
 		)
-	}
-
-	private data class WalkPolishResult(
-		val nFwd: Int,
-		val appliedAny: Boolean,
-		val deltaDeg: DoubleArray,
-	)
-
-	/**
-	 * Exact Kotlin port of `eval_continuous_mounting.py` `run_step_d_walk_refine` ->
-	 * `svf4_undebiased_legs_only(use_nominal_u=True)` + `walk_vel_swing_svd` + `fuse_svf4_and_walk_swing`.
-	 */
-	private fun runMermaidWalkPolish(
-		captured: List<CaptureFrame>,
-		tArr: DoubleArray,
-		hyArr: DoubleArray,
-		hmdVx: DoubleArray,
-		hmdVz: DoubleArray,
-		hmdSpd: DoubleArray,
-		rStand: Array<DoubleArray>,
-		hyStand: Double,
-		yStand: Double,
-		phiBase: DoubleArray,
-		confident: BooleanArray,
-		thTilt: DoubleArray,
-		uNomPriors: Array<DoubleArray>?,
-		usingLearnedU: Boolean = false,
-	): WalkPolishResult {
-		val n = captured.size
-		val deltaOut = DoubleArray(NUM_TRACKERS)
-		val dtMed = if (n >= 2) {
-			val dts = DoubleArray(n - 1) { max(1e-3, tArr[it + 1] - tArr[it]) }
-			medianInPlace(dts, dts.size)
-		} else {
-			0.02
-		}
-		val fs = 1.0 / max(1e-3, dtMed)
-		val scaleFs = fs / 25.0 // Normalize Huber info to exact 25 Hz equivalent units!
-
-		// Precompute blind mounting transform matrices per tracker:
-		//   R_adj_blind(t) = Ry(psi_w) * R_raw(t) * (R_stand^T * Ry(-phi))
-		//   a_world_blind(t) = Ry(psi_w) * a_raw(t)
-		val activeIdx = intArrayOf(0, 2, 3, 4, 5, 6)
-		val ywCos = DoubleArray(NUM_TRACKERS)
-		val ywSin = DoubleArray(NUM_TRACKERS)
-		val rmEst = Array(NUM_TRACKERS) { DoubleArray(9) }
-		for (k in activeIdx) {
-			val psiW = hyStand + phiBase[k]
-			ywCos[k] = cos(psiW)
-			ywSin[k] = sin(psiW)
-			val cp = cos(-phiBase[k])
-			val sp = sin(-phiBase[k])
-			// Rm = R_stand^T * Ry(-phi)
-			val rs = rStand[k]
-			val dst = rmEst[k]
-			for (r in 0 until 3) {
-				// Row r of R_stand^T is col r of R_stand: [rs[0*3+r], rs[1*3+r], rs[2*3+r]]
-				val t0 = rs[0 * 3 + r]
-				val t1 = rs[1 * 3 + r]
-				val t2 = rs[2 * 3 + r]
-				dst[r * 3 + 0] = t0 * cp - t2 * sp
-				dst[r * 3 + 1] = t1
-				dst[r * 3 + 2] = t0 * sp + t2 * cp
-			}
-		}
-
-		// Run exact 4-pole critically-damped SVF4 (fc = 3.0 Hz) on the reconstructed blind stream
-		val nChPer = 12 // 3 accel + 9 rot
-		val totalCh = 6 * nChPer
-		val xPrev = DoubleArray(totalCh)
-		val y1 = DoubleArray(totalCh)
-		val y2 = DoubleArray(totalCh)
-		val y3 = DoubleArray(totalCh)
-		val y4 = DoubleArray(totalCh)
-		val wc = 2.0 * PI * SVF_FC_HZ
-		val wc2 = wc * wc
-
-		val aF = Array(6) { DoubleArray(n * 3) }
-		val kF = Array(6) { DoubleArray(n * 9) }
-		val rVy = Array(6) { DoubleArray(n * 3) } // col1(R_adj_blind) for upright gate & WalkVelSwingSVD
-		val upFull = BooleanArray(n)
-		val rRawTmp = DoubleArray(9)
-		val rMidTmp = DoubleArray(9)
-		val rAdjTmp = DoubleArray(9)
-		val xCur = DoubleArray(totalCh)
-
-		val t0 = tArr[0]
-		for (i in 0 until n) {
-			val fr = captured[i]
-			val dt = if (i == 0) 0.0 else (tArr[i] - tArr[i - 1]).coerceIn(1e-4, 0.15)
-			val aStep = wc * dt
-			val eStep = if (i == 0) 1.0 else exp(-aStep)
-			val a2 = 0.5 * aStep * aStep
-			val a3 = a2 * aStep / 3.0
-
-			for (si in 0 until 6) {
-				val k = activeIdx[si]
-				val qo = k * 4
-				quatToMat3(
-					fr.qRaw[qo].toDouble(),
-					fr.qRaw[qo + 1].toDouble(),
-					fr.qRaw[qo + 2].toDouble(),
-					fr.qRaw[qo + 3].toDouble(),
-					rRawTmp,
-				)
-				// rMid = R_raw * rmEst[k]
-				val rm = rmEst[k]
-				for (r in 0 until 3) {
-					val a0 = rRawTmp[r * 3 + 0]
-					val a1 = rRawTmp[r * 3 + 1]
-					val a2 = rRawTmp[r * 3 + 2]
-					rMidTmp[r * 3 + 0] = a0 * rm[0] + a1 * rm[3] + a2 * rm[6]
-					rMidTmp[r * 3 + 1] = a0 * rm[1] + a1 * rm[4] + a2 * rm[7]
-					rMidTmp[r * 3 + 2] = a0 * rm[2] + a1 * rm[5] + a2 * rm[8]
-				}
-				// rAdj = Ry(psi_w) * rMid
-				val cw = ywCos[k]
-				val sw = ywSin[k]
-				for (c in 0 until 3) {
-					val m0 = rMidTmp[0 * 3 + c]
-					val m1 = rMidTmp[1 * 3 + c]
-					val m2 = rMidTmp[2 * 3 + c]
-					rAdjTmp[0 * 3 + c] = cw * m0 + sw * m2
-					rAdjTmp[1 * 3 + c] = m1
-					rAdjTmp[2 * 3 + c] = -sw * m0 + cw * m2
-				}
-				rVy[si][i * 3 + 0] = rAdjTmp[1]
-				rVy[si][i * 3 + 1] = rAdjTmp[4]
-				rVy[si][i * 3 + 2] = rAdjTmp[7]
-
-				val ao = k * 3
-				val arx = fr.aRaw[ao].toDouble()
-				val ary = fr.aRaw[ao + 1].toDouble()
-				val arz = fr.aRaw[ao + 2].toDouble()
-				val base = si * nChPer
-				xCur[base + 0] = cw * arx + sw * arz
-				xCur[base + 1] = ary
-				xCur[base + 2] = -sw * arx + cw * arz
-				for (m in 0 until 9) xCur[base + 3 + m] = rAdjTmp[m]
-			}
-
-			if (i == 0) {
-				System.arraycopy(xCur, 0, xPrev, 0, totalCh)
-				System.arraycopy(xCur, 0, y1, 0, totalCh)
-				System.arraycopy(xCur, 0, y2, 0, totalCh)
-				System.arraycopy(xCur, 0, y3, 0, totalCh)
-				System.arraycopy(xCur, 0, y4, 0, totalCh)
-			} else {
-				for (c in 0 until totalCh) {
-					val u = 0.5 * (xPrev[c] + xCur[c])
-					xPrev[c] = xCur[c]
-					val e1 = y1[c] - u
-					val e2 = y2[c] - u
-					val e3 = y3[c] - u
-					val e4 = y4[c] - u
-					y1[c] = u + eStep * e1
-					y2[c] = u + eStep * (e2 + aStep * e1)
-					y3[c] = u + eStep * (e3 + aStep * e2 + a2 * e1)
-					y4[c] = u + eStep * (e4 + aStep * e3 + a2 * e2 + a3 * e1)
-				}
-			}
-
-			for (si in 0 until 6) {
-				val base = si * nChPer
-				aF[si][i * 3 + 0] = y4[base + 0]
-				aF[si][i * 3 + 1] = y4[base + 1]
-				aF[si][i * 3 + 2] = y4[base + 2]
-				for (m in 0 until 9) {
-					val idx = base + 3 + m
-					kF[si][i * 9 + m] = wc2 * (y2[idx] - 2.0 * y3[idx] + y4[idx])
-				}
-			}
-
-			// Exact upright + non-impact gate (post-warmup)
-			val acx = aF[1][i * 3 + 0]
-			val acy = aF[1][i * 3 + 1]
-			val acz = aF[1][i * 3 + 2]
-			val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-			val rHipY = rVy[0][i * 3 + 1]
-			val rChY = rVy[1][i * 3 + 1]
-			val rLthY = if (confident[3]) rVy[2][i * 3 + 1] else 1.0
-			val rRthY = if (confident[4]) rVy[3][i * 3 + 1] else 1.0
-			upFull[i] = ((tArr[i] - t0) >= SVF_WARMUP_SEC) &&
-				(fr.hmdPos[1].toDouble() >= 0.78 * yStand) &&
-				(rChY >= 0.78) &&
-				(rHipY >= 0.78) &&
-				(min(rLthY, rRthY) >= 0.65) &&
-				(acMag <= 3.2) &&
-				(abs(acy) <= 2.8)
-		}
-
-		// Find forward-walking mask across all frames
-		val fwdFull = BooleanArray(n)
-		var totalFwd = 0
-		for (i in 0 until n) {
-			if (!upFull[i] || hmdSpd[i] <= 0.25) continue
-			val psiVel = atan2(-hmdVx[i], -hmdVz[i])
-			if (cos(psiVel - hyArr[i]) > 0.5) {
-				fwdFull[i] = true
-				totalFwd++
-			}
-		}
-		if (totalFwd < MERMAID_MIN_FWD_SAMPLES) {
-			return WalkPolishResult(totalFwd, false, deltaOut)
-		}
-
-		// Isolate post-squat walking window if squat preceded walk (matches run_step_d_walk_refine)
-		var warmupStart = 0
-		while (warmupStart < n && (tArr[warmupStart] - t0) < SVF_WARMUP_SEC) warmupStart++
-		var lastDeepSquatEnd = warmupStart
-		for (i in warmupStart until n) {
-			if (thTilt[i] >= 25.0 && !upFull[i]) {
-				lastDeepSquatEnd = i + 1
-			}
-		}
-		val walkStartAfterSquat = min(n, lastDeepSquatEnd + (1.5 * fs).toInt())
-		var fwdAfterSquat = 0
-		for (i in walkStartAfterSquat until n) if (fwdFull[i]) fwdAfterSquat++
-		val iw0 = if (fwdAfterSquat >= MERMAID_MIN_FWD_SAMPLES) walkStartAfterSquat else warmupStart
-		val nw = n - iw0
-		if (nw < 50) return WalkPolishResult(totalFwd, false, deltaOut)
-
-		// --- 1. Un-debiased SVF4 on 4 leg edges using nominal lever arms `uNom` ---
-		var nUpW = 0
-		var acXzSum = 0.0
-		val acXz2 = DoubleArray(nw)
-		for (j in 0 until nw) {
-			val i = iw0 + j
-			val ax = aF[1][i * 3 + 0]
-			val az = aF[1][i * 3 + 2]
-			val a2 = ax * ax + az * az
-			acXz2[j] = a2
-			if (upFull[i]) {
-				nUpW++
-				acXzSum += sqrt(a2)
-			}
-		}
-		val upFrac = nUpW.toDouble() / nw
-		val acRaw = if (nUpW > 0) acXzSum / nUpW else 0.0
-		val mbW = BooleanArray(nw) { upFull[iw0 + it] }
-		var acTr = acRaw
-		if (acRaw > 0.95) {
-			val win = max(3, (1.0 * fs + 0.5).toInt())
-			val half = win ushr 1
-			var mbCnt = 0
-			var mbSum = 0.0
-			val cand = BooleanArray(nw)
-			for (j in 0 until nw) {
-				val lo = max(0, j - half)
-				val hi = min(nw - 1, j + (win - 1 - half))
-				var s2 = 0.0
-				for (m in lo..hi) s2 += acXz2[m]
-				val ac1s = sqrt(max(0.0, s2 / win))
-				val ok = upFull[iw0 + j] && ac1s <= 1.35
-				cand[j] = ok
-				if (ok) {
-					mbCnt++
-					mbSum += sqrt(acXz2[j])
-				}
-			}
-			if (mbCnt >= (6.0 * fs).toInt()) {
-				System.arraycopy(cand, 0, mbW, 0, nw)
-				acTr = mbSum / mbCnt
-			}
-		}
-
-		// Map tracker index k in {0,2,3,4,5,6} -> slot si in {0..5}
-		fun slotOf(k: Int): Int = when (k) {
-			0 -> 0
-			2 -> 1
-			3 -> 2
-			4 -> 3
-			5 -> 4
-			6 -> 5
-			else -> -1
-		}
-
-		var nMb = 0
-		for (j in 0 until nw) if (mbW[j]) nMb++
-		val dE = DoubleArray(4)
-		val infE = DoubleArray(4)
-		val rE = DoubleArray(4)
-		var rSum = 0.0
-		var rCnt = 0
-
-		if (nMb >= 25) {
-			val apX = DoubleArray(nMb)
-			val apY = DoubleArray(nMb)
-			val apZ = DoubleArray(nMb)
-			val acX = DoubleArray(nMb)
-			val acY = DoubleArray(nMb)
-			val acZ = DoubleArray(nMb)
-			val u6 = DoubleArray(6)
-
-			for (le in 0 until 4) {
-				val edgeIdx = LEG_EDGES[le][0]
-				val pK = LEG_EDGES[le][1]
-				val cK = LEG_EDGES[le][2]
-				if (!confident[pK] || !confident[cK]) continue
-				val pS = slotOf(pK)
-				val cS = slotOf(cK)
-				if (uNomPriors != null && edgeIdx < uNomPriors.size) {
-					System.arraycopy(uNomPriors[edgeIdx], 0, u6, 0, 6)
-				} else {
-					defaultLegPrior(edgeIdx, u6)
-				}
-				val upx = u6[0]
-				val upy = u6[1]
-				val upz = u6[2]
-				val ucx = u6[3]
-				val ucy = u6[4]
-				val ucz = u6[5]
-				var m = 0
-				for (j in 0 until nw) {
-					if (!mbW[j]) continue
-					val i = iw0 + j
-					val pA = i * 3
-					val pKOff = i * 9
-					apX[m] = aF[pS][pA] + kF[pS][pKOff] * upx + kF[pS][pKOff + 1] * upy + kF[pS][pKOff + 2] * upz
-					apY[m] = aF[pS][pA + 1] + kF[pS][pKOff + 3] * upx + kF[pS][pKOff + 4] * upy + kF[pS][pKOff + 5] * upz
-					apZ[m] = aF[pS][pA + 2] + kF[pS][pKOff + 6] * upx + kF[pS][pKOff + 7] * upy + kF[pS][pKOff + 8] * upz
-
-					acX[m] = aF[cS][pA] + kF[cS][pKOff] * ucx + kF[cS][pKOff + 1] * ucy + kF[cS][pKOff + 2] * ucz
-					acY[m] = aF[cS][pA + 1] + kF[cS][pKOff + 3] * ucx + kF[cS][pKOff + 4] * ucy + kF[cS][pKOff + 5] * ucz
-					acZ[m] = aF[cS][pA + 2] + kF[cS][pKOff + 6] * ucx + kF[cS][pKOff + 7] * ucy + kF[cS][pKOff + 8] * ucz
-					m++
-				}
-				val (th, infRaw) = AutoHeadingRecovery.huber2dYawAlign(apX, apZ, acX, acZ, nMb, deltaHub = 0.5, nIter = 6)
-				dE[le] = th
-				infE[le] = infRaw / scaleFs
-				val ct = cos(th)
-				val st = sin(th)
-				var num = 0.0
-				var np2 = 0.0
-				var nc2 = 0.0
-				for (q in 0 until nMb) {
-					val rx = ct * acX[q] + st * acZ[q]
-					val ry = acY[q]
-					val rz = -st * acX[q] + ct * acZ[q]
-					num += apX[q] * rx + apY[q] * ry + apZ[q] * rz
-					np2 += apX[q] * apX[q] + apY[q] * apY[q] + apZ[q] * apZ[q]
-					nc2 += rx * rx + ry * ry + rz * rz
-				}
-				val rVal = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
-				rE[le] = rVal
-				rSum += rVal
-				rCnt++
-			}
-		}
-
-		val meanLegR = if (rCnt > 0) rSum / rCnt else 0.0
-		val svfBandOkStrict = (acTr in 0.20..1.25) && (meanLegR >= 0.85) && (upFrac >= 0.45)
-		// When using unlearned uNom fallback on gentle walks, allow meanLegR >= 0.75 ONLY when WalkVelSwingSVD corroborates!
-		val svfBandOkFallback = !usingLearnedU && (acTr in 0.20..1.25) && (meanLegR >= 0.75) && (upFrac >= 0.45)
-
-		val svfObsDeg = DoubleArray(NUM_TRACKERS)
-		val svfInfo = DoubleArray(NUM_TRACKERS)
-		val svfMask = BooleanArray(NUM_TRACKERS)
-		// Chain from HIP = 0 deg
-		if (confident[3] && infE[0] >= MIN_EDGE_INFO_25HZ) {
-			svfObsDeg[3] = wrapDeg(dE[0] * RAD_TO_DEG)
-			svfInfo[3] = infE[0]
-			svfMask[3] = true
-		}
-		if (confident[4] && infE[1] >= MIN_EDGE_INFO_25HZ) {
-			svfObsDeg[4] = wrapDeg(dE[1] * RAD_TO_DEG)
-			svfInfo[4] = infE[1]
-			svfMask[4] = true
-		}
-		if (confident[5] && svfMask[3] && infE[2] >= MIN_EDGE_INFO_25HZ) {
-			svfObsDeg[5] = wrapDeg((dE[0] + dE[2]) * RAD_TO_DEG)
-			svfInfo[5] = infE[2]
-			svfMask[5] = true
-		}
-		if (confident[6] && svfMask[4] && infE[3] >= MIN_EDGE_INFO_25HZ) {
-			svfObsDeg[6] = wrapDeg((dE[1] + dE[3]) * RAD_TO_DEG)
-			svfInfo[6] = infE[3]
-			svfMask[6] = true
-		}
-
-		// --- 2. WalkVelSwingSVD on forward walking frames in [iw0..n) ---
-		val fwdIdx = IntArray(nw)
-		var nFwdW = 0
-		for (j in 0 until nw) {
-			val i = iw0 + j
-			if (fwdFull[i]) fwdIdx[nFwdW++] = i
-		}
-
-		val wswObsDeg = DoubleArray(NUM_TRACKERS)
-		val wswValid = BooleanArray(NUM_TRACKERS)
-		if (nFwdW >= MERMAID_MIN_FWD_SAMPLES) {
-			val cv = DoubleArray(nFwdW)
-			val sv = DoubleArray(nFwdW)
-			for (m in 0 until nFwdW) {
-				val i = fwdIdx[m]
-				val psiVel = atan2(-hmdVx[i], -hmdVz[i])
-				cv[m] = cos(-psiVel)
-				sv[m] = sin(-psiVel)
-			}
-			val vxW = DoubleArray(nFwdW)
-			val vzW = DoubleArray(nFwdW)
-			for (k in LEG_INDICES) {
-				if (!confident[k]) continue
-				val si = slotOf(k)
-				var mx = 0.0
-				var mz = 0.0
-				for (m in 0 until nFwdW) {
-					val i = fwdIdx[m]
-					val vyx = rVy[si][i * 3 + 0]
-					val vyz = rVy[si][i * 3 + 2]
-					val x = cv[m] * vyx + sv[m] * vyz
-					val z = -sv[m] * vyx + cv[m] * vyz
-					vxW[m] = x
-					vzW[m] = z
-					mx += x
-					mz += z
-				}
-				mx /= nFwdW
-				mz /= nFwdW
-				var sxx = 0.0
-				var sxz = 0.0
-				var szz = 0.0
-				for (m in 0 until nFwdW) {
-					val dx = vxW[m] - mx
-					val dz = vzW[m] - mz
-					sxx += dx * dx
-					sxz += dx * dz
-					szz += dz * dz
-				}
-				val svd = svd2x2Scatter(sxx, sxz, szz)
-				var u1x = svd[0]
-				var u1z = svd[1]
-				if (u1z < 0.0) {
-					u1x = -u1x
-					u1z = -u1z
-				}
-				wswObsDeg[k] = -atan2(u1x, u1z) * RAD_TO_DEG
-				wswValid[k] = svd[2] >= 2.2
-			}
-		}
-
-		// --- 3. Fuse un-debiased SVF4 + WalkVelSwingSVD (exact fuse_svf4_and_walk_swing) ---
-		var appliedAny = false
-		if (upFrac >= 0.45 && (svfBandOkStrict || svfBandOkFallback) && nFwdW >= MERMAID_MIN_FWD_SAMPLES) {
-			for (k in LEG_INDICES) {
-				if (!confident[k]) continue
-				val ka = svfObsDeg[k]
-				val kw = wswObsDeg[k]
-				val kinOk = wswValid[k]
-				val rOkForK = svfBandOkStrict || (svfBandOkFallback && kinOk)
-				val accOk = svfMask[k] && rOkForK && svfInfo[k] >= MIN_EDGE_INFO_25HZ
-				val db = if (k == 3 || k == 4) 5.5 else 12.0
-
-				if (accOk && kinOk) {
-					if ((ka * kw > 0.0) && abs(wrapDeg(ka - kw)) <= 14.0) {
-						val v = 0.55 * ka + 0.45 * kw
-						val mag = abs(v)
-						if (mag > db) {
-							val s = min(1.0, (mag - db) / 6.0)
-							deltaOut[k] = sign(v) * (mag - 0.5 * db * (1.0 - 0.7 * s)) * s
-							appliedAny = true
-						}
-					}
-				} else if (accOk && !kinOk) {
-					val gate = max(db + 3.0, 10.0)
-					val mag = abs(ka)
-					if (mag > gate) {
-						val s = min(1.0, (mag - gate) / 6.0)
-						deltaOut[k] = sign(ka) * (mag - 3.5 * (1.0 - 0.5 * s)) * s
-						appliedAny = true
-					}
-				}
-			}
-		}
-
-		return WalkPolishResult(nFwdW, appliedAny, deltaOut)
-	}
-
-	private fun defaultLegPrior(edgeIndex: Int, dst6: DoubleArray) {
-		dst6.fill(0.0)
-		when (edgeIndex) {
-			2 -> {
-				dst6[0] = -0.13
-				dst6[1] = -0.02
-				dst6[4] = +0.21
-			}
-
-			3 -> {
-				dst6[0] = +0.13
-				dst6[1] = -0.02
-				dst6[4] = +0.21
-			}
-
-			4 -> {
-				dst6[1] = -0.21
-				dst6[4] = +0.25
-			}
-
-			5 -> {
-				dst6[1] = -0.21
-				dst6[4] = +0.25
-			}
-		}
 	}
 
 	private fun round1(v: Double): Double = kotlin.math.round(v * 10.0) / 10.0
