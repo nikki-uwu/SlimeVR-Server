@@ -594,12 +594,25 @@ class AutoHeadingRecovery(
 			dropWaist: Boolean = false,
 			dropLeftArm: Boolean = false,
 			dropRightArm: Boolean = false,
+			appliedYawDeg: DoubleArray? = null,
 		): FusedHeadingResult {
 			if (upFrac < UPRIGHT_FRAC_MIN) {
+				val holdSafe = DoubleArray(NUM_IMUS) { k ->
+					if (appliedYawDeg != null && k < appliedYawDeg.size) {
+						when {
+							dropLeftArm && k == IkDefaults.IMU_L_UA -> 0.0
+							dropRightArm && k == IkDefaults.IMU_R_UA -> 0.0
+							dropWaist && k == IkDefaults.IMU_WAIST -> appliedYawDeg[IkDefaults.IMU_HIP]
+							else -> appliedYawDeg[k]
+						}
+					} else {
+						0.0
+					}
+				}
 				return FusedHeadingResult(
 					fusObsDeg = DoubleArray(NUM_IMUS),
-					fusSafeDeg = DoubleArray(NUM_IMUS),
-					maskSafe = BooleanArray(NUM_IMUS),
+					fusSafeDeg = holdSafe,
+					maskSafe = BooleanArray(NUM_IMUS) { k -> abs(holdSafe[k]) > 0.25 },
 					svfBandOk = false,
 				)
 			}
@@ -671,6 +684,7 @@ class AutoHeadingRecovery(
 					dropWaist = dropWaist,
 					dropLeftArm = dropLeftArm,
 					dropRightArm = dropRightArm,
+					appliedYawDeg = appliedYawDeg,
 					isSlotActive = ::isSlotActive,
 				)
 			}
@@ -681,6 +695,11 @@ class AutoHeadingRecovery(
 			val maskSafe = BooleanArray(NUM_IMUS)
 
 			for (k in 0 until NUM_IMUS) {
+				if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
+				if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
+				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
+				val holdYaw = if (appliedYawDeg != null && k < appliedYawDeg.size) appliedYawDeg[k] else 0.0
+
 				val edgeInfo = if (k == 0) svf.chInfo else svfNodeInfo[k]
 				val testEdgeInfo = if (k == 0) svf.chInfo else svfTestNodeInfo[k]
 				val svfEdgeValid = svfValid[k] && svfBandOk && (edgeInfo >= MIN_EDGE_INFO)
@@ -702,13 +721,19 @@ class AutoHeadingRecovery(
 				}
 				fusObs[k] = fusedYawDeg
 
+				val vetoedK = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
+				val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
+				val directSvfOppose = (svfEdgeValid && agreeDeg > 8.0) || edgeOppK
+				val quietStanding = !svfBandOk && tstAcRms < 0.20
+
 				if (svfEdgeValid && svfWeight >= 0.18) {
 					// Require either shrunk-model confirmation or >= 3.2 deg physical SVF4 drift before pulling.
 					if ((agreeDeg <= 8.0 && (oriZeroFirmMask[k] || abs(svfYawDeg[k]) >= 3.2)) || (sameSign && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 4.0)) {
-						val mag = abs(fusedYawDeg)
-						if (mag > 3.2) {
-							val ramp = min(1.0, (mag - 3.2) / 4.5)
-							fusSafe[k] = sign(fusedYawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
+						val r = softRampDeg(fusedYawDeg)
+						fusSafe[k] = if (abs(r) < 1e-6 && abs(holdYaw) > 0.25 && !(abs(svfYawDeg[k]) <= 2.5 && abs(oriYawDeg[k]) <= 2.5)) {
+							holdYaw
+						} else {
+							r
 						}
 					} else if (abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
 						fusSafe[k] = svfYawDeg[k]
@@ -722,21 +747,16 @@ class AutoHeadingRecovery(
 					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
 						// Cap orientation-model pull to physical SVF4 magnitude and apply the same 3.2 deg soft ramp.
 						val cappedYawDeg = if (abs(oriZeroFirmDeg[k]) > abs(svfYawDeg[k])) svfYawDeg[k] else oriZeroFirmDeg[k]
-						val mag = abs(cappedYawDeg)
-						if (mag > 3.2) {
-							val ramp = min(1.0, (mag - 3.2) / 4.5)
-							fusSafe[k] = sign(cappedYawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
-						}
+						val ramped = softRampDeg(cappedYawDeg)
+						fusSafe[k] = if (abs(ramped) < 1e-6 && abs(holdYaw) > 0.25) holdYaw else ramped
+					} else {
+						fusSafe[k] = holdYaw
 					}
 				} else {
 					// Block uncorroborated room/relative yaw pulls during sideways looks, quiet standing, or SVF4 disagreement.
-					val quietStanding = !svfBandOk && tstAcRms < 0.20
-					val vetoedK = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
-					val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
-					val directSvfOppose = (svfEdgeValid && abs(wrapDeg(oriYawDeg[k] - svfYawDeg[k])) > 8.0) || edgeOppK
 					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0) {
 						if (quietStanding || vetoedK || directSvfOppose) {
-							fusSafe[k] = 0.0
+							fusSafe[k] = holdYaw
 						} else {
 							val svfStrongCorroborated = svfBandOk &&
 								activeCount >= 2 &&
@@ -744,19 +764,24 @@ class AutoHeadingRecovery(
 								(svfRoomMed * oriRoomZeroFirmDeg > 0.0)
 							val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
 							val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
-							var cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
-							if (abs(cand) > 0.25 && (abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2)) {
-								if (baseRoom == 0.0 && abs(relOnly) <= 2.5) {
-									cand = 0.0
-								}
-								fusSafe[k] = cand
-							}
+							val cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
+							val acceptCand = abs(cand) > 0.25 &&
+								(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
+								!(baseRoom == 0.0 && abs(relOnly) <= 2.5)
+							fusSafe[k] = if (acceptCand) cand else holdYaw
 						}
 					} else if (oriZeroFirmMask[k] && !vetoedK && !directSvfOppose) {
 						fusSafe[k] = oriZeroFirmDeg[k]
+					} else {
+						fusSafe[k] = holdYaw
 					}
 				}
 				maskSafe[k] = abs(fusSafe[k]) > 0.25
+			}
+			if (dropWaist) {
+				fusObs[IkDefaults.IMU_WAIST] = fusObs[IkDefaults.IMU_HIP]
+				fusSafe[IkDefaults.IMU_WAIST] = fusSafe[IkDefaults.IMU_HIP]
+				maskSafe[IkDefaults.IMU_WAIST] = abs(fusSafe[IkDefaults.IMU_WAIST]) > 0.25
 			}
 			return FusedHeadingResult(fusObs, fusSafe, maskSafe, svfBandOk)
 		}
@@ -764,8 +789,20 @@ class AutoHeadingRecovery(
 		private fun softRampDeg(yawDeg: Double): Double {
 			val mag = abs(yawDeg)
 			if (mag <= 3.2) return 0.0
-			val ramp = min(1.0, (mag - 3.2) / 4.5)
-			return sign(yawDeg) * (mag - 2.4 * (1.0 - 0.5 * ramp)) * ramp
+			val rLow = min(1.0, (mag - 3.2) / 4.5)
+			val yLow = (mag - 2.4 * (1.0 - 0.5 * rLow)) * rLow
+			val tHigh = ((mag - 13.5) / 7.0).coerceIn(0.0, 1.0)
+			val sHigh = tHigh * tHigh * (3.0 - 2.0 * tHigh)
+			return sign(yawDeg) * (yLow + sHigh * (mag - yLow))
+		}
+
+		private fun rampOrHold(
+			yawDeg: Double,
+			holdYaw: Double,
+			allowClearZero: Boolean,
+		): Double {
+			val r = softRampDeg(yawDeg)
+			return if (abs(r) < 1e-6 && abs(holdYaw) > 0.25 && !allowClearZero) holdYaw else r
 		}
 
 		private fun fuseUnifiedFactorGraph(
@@ -793,6 +830,7 @@ class AutoHeadingRecovery(
 			dropWaist: Boolean,
 			dropLeftArm: Boolean,
 			dropRightArm: Boolean,
+			appliedYawDeg: DoubleArray?,
 			isSlotActive: (Int) -> Boolean,
 		): FusedHeadingResult {
 			val quietStanding = !svfBandOk && tstAcRms < 0.20
@@ -805,6 +843,7 @@ class AutoHeadingRecovery(
 			val nodeEdgeInfo = DoubleArray(NUM_IMUS)
 			val nodeTestInfo = DoubleArray(NUM_IMUS)
 			val svfEdgeValid = BooleanArray(NUM_IMUS)
+			val svfStrongConf = DoubleArray(NUM_IMUS)
 			val vetoed = BooleanArray(NUM_IMUS)
 			val edgeOpp = BooleanArray(NUM_IMUS)
 			val agreeDeg = DoubleArray(NUM_IMUS)
@@ -817,6 +856,10 @@ class AutoHeadingRecovery(
 			val oriRoomTarget = DoubleArray(NUM_IMUS)
 			val zeroPriorW = DoubleArray(NUM_IMUS) { 1e-4 }
 
+			fun edgeOkAt(e: Int): Boolean = e < svf.edgeOk.size && svf.edgeOk[e]
+			fun edgeCalAt(e: Int): Double = if (e < svf.edgeCalInfo.size) svf.edgeCalInfo[e] else 0.0
+			fun edgeRAt(e: Int): Double = if (e < svf.edgeR.size) svf.edgeR[e] else 0.0
+
 			var nOriRoomSvfNodes = 0
 			for (k in 0 until NUM_IMUS) {
 				val eInfo = if (k == 0) svf.chInfo else svfNodeInfo[k]
@@ -824,6 +867,92 @@ class AutoHeadingRecovery(
 				nodeEdgeInfo[k] = eInfo
 				nodeTestInfo[k] = tInfo
 				svfEdgeValid[k] = svfValid[k] && svfBandOk && (eInfo >= MIN_EDGE_INFO) && (k != 0 || svfNodeInfo[0] >= MIN_EDGE_INFO * 0.5)
+				if (k <= 6 && svfEdgeValid[k] && calLocked) {
+					val tEff = if (k == 0) min(eInfo, svfNodeInfo[0]) else eInfo
+					// HMD->CHEST baseline yaw is fixed 0.0 deg
+					val cInfo = when (k) {
+						IkDefaults.IMU_CHEST -> svf.chInfo
+
+						IkDefaults.IMU_HIP -> {
+							val c8 = if (edgeOkAt(IkDefaults.EDGE_HIP_CHEST_DIRECT)) edgeCalAt(IkDefaults.EDGE_HIP_CHEST_DIRECT) else 0.0
+							val c01 = if (edgeOkAt(0) && edgeOkAt(1)) min(edgeCalAt(0), edgeCalAt(1)) else 0.0
+							max(c8, c01)
+						}
+
+						IkDefaults.IMU_WAIST -> {
+							if (edgeOkAt(1)) {
+								edgeCalAt(1)
+							} else if (edgeOkAt(0) && edgeOkAt(IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
+								min(edgeCalAt(0), edgeCalAt(IkDefaults.EDGE_HIP_CHEST_DIRECT))
+							} else {
+								0.0
+							}
+						}
+
+						IkDefaults.IMU_L_THIGH -> edgeCalAt(2)
+
+						IkDefaults.IMU_R_THIGH -> edgeCalAt(3)
+
+						IkDefaults.IMU_L_SHIN -> edgeCalAt(4)
+
+						IkDefaults.IMU_R_SHIN -> edgeCalAt(5)
+
+						IkDefaults.IMU_L_UA -> edgeCalAt(6)
+
+						IkDefaults.IMU_R_UA -> edgeCalAt(7)
+
+						else -> 0.0
+					}
+					val rNode = when (k) {
+						IkDefaults.IMU_CHEST -> {
+							val rDir = if (edgeOkAt(IkDefaults.EDGE_HIP_CHEST_DIRECT)) edgeRAt(IkDefaults.EDGE_HIP_CHEST_DIRECT) else svf.meanEdgeR
+							if (svf.chComOk && svf.chComR >= COM_CH_MIN_R) max(rDir, svf.chComR) else rDir
+						}
+
+						IkDefaults.IMU_HIP -> {
+							val r8 = if (edgeOkAt(IkDefaults.EDGE_HIP_CHEST_DIRECT)) edgeRAt(IkDefaults.EDGE_HIP_CHEST_DIRECT) else 0.0
+							val r01 = if (edgeOkAt(0) && edgeOkAt(1)) min(edgeRAt(0), edgeRAt(1)) else 0.0
+							max(r8, r01)
+						}
+
+						IkDefaults.IMU_WAIST -> {
+							if (edgeOkAt(1)) {
+								edgeRAt(1)
+							} else if (edgeOkAt(0) && edgeOkAt(IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
+								min(edgeRAt(0), edgeRAt(IkDefaults.EDGE_HIP_CHEST_DIRECT))
+							} else {
+								0.0
+							}
+						}
+
+						IkDefaults.IMU_L_THIGH -> edgeRAt(2)
+
+						IkDefaults.IMU_R_THIGH -> edgeRAt(3)
+
+						IkDefaults.IMU_L_SHIN -> edgeRAt(4)
+
+						IkDefaults.IMU_R_SHIN -> edgeRAt(5)
+
+						IkDefaults.IMU_L_UA -> edgeRAt(6)
+
+						IkDefaults.IMU_R_UA -> edgeRAt(7)
+
+						else -> 0.0
+					}
+					val harmInf = if (k == IkDefaults.IMU_CHEST) {
+						tEff
+					} else if (cInfo > 0.0) {
+						2.0 * tEff * cInfo / max(1.0, tEff + cInfo)
+					} else {
+						0.0
+					}
+					val infLow = if (k >= 7) 300.0 else 190.0
+					val infSpan = if (k >= 7) 250.0 else 140.0
+					val qInf = ((harmInf - infLow) / infSpan).coerceIn(0.0, 1.0)
+					val qAc = ((tstAcRms - 0.23) / 0.14).coerceIn(0.0, 1.0)
+					val qR = ((rNode - 0.85) / 0.05).coerceIn(0.0, 1.0)
+					svfStrongConf[k] = qInf * qAc * qR
+				}
 				vetoed[k] = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
 				edgeOpp[k] = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
 				agreeDeg[k] = abs(wrapDeg(svfYawDeg[k] - oriYawDeg[k]))
@@ -926,8 +1055,8 @@ class AutoHeadingRecovery(
 				}
 			}
 
-			// Normalize correlated TinyOri unary room weights separately on torso+legs (0..6) vs arms (7..8)
-			// so torso nodes cannot outvote 1 HMD->CHEST anchor while CHEST & arms keep proportional TinyOri damping.
+			// Normalize correlated TinyOri unary room weights separately on torso+legs (0..6) vs arms (7..8),
+			// then attenuate TinyOri unary pull whenever physical SVF4 has strong locked walk excitation & coherence.
 			if (nOriRoomSvfNodes > 0) {
 				var sumTorsoLegW = 0.0
 				for (k in 0..6) {
@@ -943,7 +1072,8 @@ class AutoHeadingRecovery(
 					}
 				}
 				if (svfChActive && svfEdgeValid[IkDefaults.IMU_CHEST] && oriRoomW[IkDefaults.IMU_CHEST] > 0.0 && oriAgrees[IkDefaults.IMU_CHEST]) {
-					val chTargetRatioW = (0.19 * svfChW).coerceIn(0.12, 0.55)
+					val qDriftCh = ((abs(svfYawDeg[IkDefaults.IMU_CHEST]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+					val chTargetRatioW = (0.19 * svfChW * (1.0 - 0.60 * svfStrongConf[IkDefaults.IMU_CHEST] * qDriftCh)).coerceIn(0.0, 0.55)
 					if (oriRoomW[IkDefaults.IMU_CHEST] < chTargetRatioW) {
 						oriRoomW[IkDefaults.IMU_CHEST] = chTargetRatioW
 					}
@@ -969,6 +1099,15 @@ class AutoHeadingRecovery(
 					val armScale = maxArmRoomW / sumArmAdjusted
 					for (k in 7..8) {
 						if (svfEdgeValid[k] && oriRoomW[k] > 0.0) oriRoomW[k] *= armScale
+					}
+				}
+				for (k in 0..6) {
+					if (svfEdgeValid[k] && svfStrongConf[k] > 0.0 && oriRoomW[k] > 0.0) {
+						val qDriftK = ((abs(svfYawDeg[k]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+						val effStrongK = svfStrongConf[k] * qDriftK
+						if (effStrongK > 0.0) {
+							oriRoomW[k] *= (1.0 - 0.65 * effStrongK)
+						}
 					}
 				}
 			}
@@ -1006,6 +1145,13 @@ class AutoHeadingRecovery(
 					if (sumRelW > maxTotalRelW) {
 						val relScale = maxTotalRelW / sumRelW
 						for (j in 1 until NUM_IMUS) oriRelW[j] *= relScale
+					}
+					for (j in 1..6) {
+						val qDriftPair = ((max(abs(svfYawDeg[j]), abs(svfYawDeg[0])) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+						val pairStrong = min(svfStrongConf[j], svfStrongConf[0]) * qDriftPair
+						if (pairStrong > 0.0 && oriRelW[j] > 0.0) {
+							oriRelW[j] *= (1.0 - 0.65 * pairStrong)
+						}
 					}
 				}
 			}
@@ -1110,30 +1256,37 @@ class AutoHeadingRecovery(
 			val fusSafe = DoubleArray(NUM_IMUS)
 			val maskSafe = BooleanArray(NUM_IMUS)
 
-			// Post-graph C1-continuous safety & deadband envelope
+			// Post-graph C1-continuous safety & deadband envelope (HOLD appliedYawDeg instead of bleeding to 0.0!)
 			for (k in 0 until NUM_IMUS) {
 				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
 				if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
 				if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
 
+				val rawHoldYaw = if (appliedYawDeg != null && k < appliedYawDeg.size) appliedYawDeg[k] else 0.0
+				val armWalkReleaseZero = k >= 7 && svfBandOk && !isPostSitRescue[k] && abs(oriYawDeg[k]) <= 3.2
+				val holdYaw = if (armWalkReleaseZero) 0.0 else rawHoldYaw
 				val directSvfOppose = (svfEdgeValid[k] && agreeDeg[k] > 8.0) || edgeOpp[k]
 				val oriFallbackSafe = if (roomUncorr) {
 					if (!quietStanding && !vetoed[k] && !directSvfOppose) {
 						val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
 						val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
-						var cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
-						if (abs(cand) > 0.25 && (abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2)) {
-							if (baseRoom == 0.0 && abs(relOnly) <= 2.5) 0.0 else cand
-						} else {
-							0.0
-						}
+						val cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
+						val acceptCand = abs(cand) > 0.25 &&
+							(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
+							!(baseRoom == 0.0 && abs(relOnly) <= 2.5)
+						val antiUnwind = abs(holdYaw) >= 8.0 &&
+							hasSvfRoom &&
+							(svfRoomMed * holdYaw > 0.0) &&
+							abs(svfRoomMed) >= abs(holdYaw) &&
+							(cand * holdYaw <= 0.0 || abs(cand) < abs(holdYaw))
+						if (acceptCand && !antiUnwind) cand else holdYaw
 					} else {
-						0.0
+						holdYaw
 					}
 				} else if (oriZeroFirmMask[k] && !vetoed[k] && !directSvfOppose) {
 					oriZeroFirmDeg[k]
 				} else {
-					0.0
+					holdYaw
 				}
 
 				if (svfEdgeValid[k]) {
@@ -1148,20 +1301,34 @@ class AutoHeadingRecovery(
 					if (agreeDeg[k] > 8.0 && sameSign[k] && abs(cand) > abs(svfYawDeg[k])) {
 						cand = svfYawDeg[k]
 					}
+					val svfClearedZero = svfStrongConf[k] >= 0.35 &&
+						(abs(svfYawDeg[k]) <= 2.5 || (holdYaw * svfYawDeg[k] <= 0.0 && abs(svfYawDeg[k]) <= 3.2))
 					val svfSafeK = if (oriAgrees[k]) {
-						softRampDeg(cand)
+						rampOrHold(cand, holdYaw, svfClearedZero)
 					} else if (isPostSitRescue[k] && svfConf >= 0.99) {
 						cand
 					} else if (abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
 						svfYawDeg[k]
+					} else if (k <= 6 && svfStrongConf[k] >= 0.50 && nodeTestInfo[k] >= 1500.0 && timeSinceUprightS > POST_SIT_RESCUE_WINDOW_S && abs(svfYawDeg[k]) >= 10.0 && abs(oriYawDeg[k]) <= 2.5 && (!oriZeroFirmMask[k] || abs(oriZeroFirmDeg[k]) <= 2.5)) {
+						rampOrHold(cand, holdYaw, svfClearedZero)
 					} else if (sameSign[k] && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 3.0) {
 						val baseMin = ((min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) - 3.0) / 1.0).coerceIn(0.0, 1.0)
-						baseMin * softRampDeg(cand)
+						val ramped = softRampDeg(cand)
+						if (abs(ramped) < 1e-6 && !svfClearedZero) {
+							holdYaw
+						} else {
+							holdYaw + baseMin * (ramped - holdYaw)
+						}
 					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
 						val cappedYawDeg = if (abs(oriZeroFirmDeg[k]) > abs(svfYawDeg[k])) svfYawDeg[k] else oriZeroFirmDeg[k]
-						softRampDeg(cappedYawDeg)
+						val r = rampOrHold(cappedYawDeg, holdYaw, svfClearedZero)
+						if (abs(holdYaw) >= 8.0 && !svfClearedZero && (holdYaw * svfYawDeg[k] > 0.0) && abs(svfYawDeg[k]) >= abs(holdYaw) && abs(r) < abs(holdYaw)) {
+							holdYaw
+						} else {
+							r
+						}
 					} else {
-						0.0
+						if (svfClearedZero) 0.0 else holdYaw
 					}
 					fusSafe[k] = (1.0 - svfConf) * oriFallbackSafe + svfConf * svfSafeK
 				} else {
@@ -1311,6 +1478,7 @@ class AutoHeadingRecovery(
 	private val wsActIdx = IntArray(RING_25HZ_CAP)
 	private val wsHubW = DoubleArray(RING_25HZ_CAP)
 	private val wsU6 = DoubleArray(6)
+	private val wsCurApplied = DoubleArray(NUM_IMUS)
 
 	// Cached Y-axis yaw quaternions to avoid 18x sin/cos per 200Hz tick
 	private val cachedYawRad = FloatArray(NUM_IMUS)
@@ -2355,7 +2523,7 @@ class AutoHeadingRecovery(
 							if (!sidewaysGazeActive || isExtremeRel) {
 								lastSvfVetoClockS[oppNode] = nowRingS
 							}
-						} else if (!svf.maskObs[oppNode]) {
+						} else if (!svf.maskObs[oppNode] && abs(ori.corObsDeg[oppNode]) <= 8.0) {
 							lastSvfVetoClockS[oppNode] = -1e9
 						}
 					}
@@ -2365,6 +2533,7 @@ class AutoHeadingRecovery(
 				recentSvfVetoBuf[k] = (nowRingS - lastSvfVetoClockS[k]) <= 90.0
 			}
 
+			System.arraycopy(appliedYawDeg, 0, wsCurApplied, 0, NUM_IMUS)
 			val fused = fuseSvf4AndTinyOri(
 				svf = svf,
 				ori = ori,
@@ -2378,6 +2547,7 @@ class AutoHeadingRecovery(
 				dropWaist = dropWaistSnap,
 				dropLeftArm = dropLeftArmSnap,
 				dropRightArm = dropRightArmSnap,
+				appliedYawDeg = wsCurApplied,
 			)
 			if (dropLeftArmSnap) fused.fusSafeDeg[IkDefaults.IMU_L_UA] = 0.0
 			if (dropRightArmSnap) fused.fusSafeDeg[IkDefaults.IMU_R_UA] = 0.0

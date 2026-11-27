@@ -1088,4 +1088,310 @@ class AutoHeadingRecoveryTest {
 		}
 		assertTrue(maxLUaVetoClock < 0.0, "234658 sustained sideways monitor gaze must NEVER fire 90 s L_UA veto (got vClk=$maxLUaVetoClock)")
 	}
+
+	@Test
+	fun testGraphHoldZeroBleedHighConfRshRecoveryAnd8xSidewaysSafety() {
+		val d2r = PI / 180.0
+		val fullCalEdgeInfo = DoubleArray(9) { 500.0 }
+		val fullCalLocked = BooleanArray(9) { true }
+
+		// 1. Upright quietStanding (!svfBandOk, tstAcRms=0.08) & recentSvfVeto HOLD appliedYawDeg with 0.000 deg bleed
+		val appliedHeld = doubleArrayOf(-12.5, -9.3, -21.8, -21.7, +14.0, -8.0, -13.2, -10.5, +18.0)
+		val svfQuiet = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9) { 500.0 },
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.96,
+			tstAcRms = 0.08,
+		)
+		val oriNearZero = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 0.2 },
+			corZfirmDeg = DoubleArray(9),
+			maskZfirm = BooleanArray(9),
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+		val fusedQuietHold = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfQuiet,
+			ori = oriNearZero,
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.08,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+			appliedYawDeg = appliedHeld,
+		)
+		for (k in 0 until 9) {
+			assertEquals(
+				appliedHeld[k],
+				fusedQuietHold.fusSafeDeg[k],
+				0.0,
+				"Upright quietStanding must HOLD exact appliedYawDeg[$k] with 0.000 deg bleed",
+			)
+		}
+
+		// Active-walk veto HOLD on body trackers vs arm stale-target release when TinyOri returns near 0 (031027 R_UA)
+		val svfWalkArmNoisy = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9).apply {
+				this[7] = +20.0 * d2r // E7 CHEST->R_UA = +20 deg
+				this[8] = +15.0 * d2r // E8 HIP->CHEST = +15 deg -> HIP = -15 deg (opposing ori=+0.2, vetoed)
+			},
+			infTst = DoubleArray(9).apply {
+				fill(500.0)
+				this[0] = 100.0 // weak E0/E8 so HIP stays below svfStrongConf/bypass and tests veto HOLD
+				this[8] = 100.0
+			},
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.96,
+			tstAcRms = 0.55,
+		)
+		val vetoHip = BooleanArray(9) { it == 0 }
+		val fusedVetoAndArm = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfWalkArmNoisy,
+			ori = oriNearZero,
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.55,
+			calLocked = true,
+			recentSvfVeto = vetoHip,
+			timeSinceUprightS = 120.0,
+			appliedYawDeg = appliedHeld,
+		)
+		assertEquals(
+			appliedHeld[0],
+			fusedVetoAndArm.fusSafeDeg[0],
+			0.0,
+			"Vetoed HIP must hold appliedYawDeg without bleeding to 0",
+		)
+		assertEquals(
+			0.0,
+			fusedVetoAndArm.fusSafeDeg[8],
+			0.0,
+			"Active-walk uncorroborated R_UA must release stale +18.0 hold when TinyOri returns near 0",
+		)
+
+		// 2. High-conf SVF4 R_SH (k=6, inf >= 1200) recovery without TinyOri deadlock vs 230708 HIP(+8.2)/Ori(-3.4) & 105837 low-info(<1200) rejection
+		val dHighConfRsh = DoubleArray(9).apply {
+			this[3] = -8.2 * d2r // keeps R_TH at 0.0 deg when HIP = +8.2 deg
+			this[5] = -13.8 * d2r // E5 R_TH->R_SH = -13.8 deg (R_SH = -13.8 deg, |svf| >= 10.0)
+			this[8] = -8.2 * d2r // E8 HIP->CHEST = -8.2 deg -> HIP = +8.2 deg (< 10.0)
+			this[0] = -8.2 * d2r
+		}
+		val infHighRsh = DoubleArray(9) { if (it == 5) 2000.0 else 520.0 }
+		val svfRshAndHip = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dHighConfRsh,
+			infTst = infHighRsh,
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 520.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 520.0,
+			upFrac = 0.96,
+			tstAcRms = 0.55,
+		)
+		assertEquals(+8.2, svfRshAndHip.corObsDeg[0], 0.1)
+		assertEquals(-13.8, svfRshAndHip.corObsDeg[6], 0.1)
+		val oriRshDeadlockTest = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9).apply {
+				this[0] = -3.4 // 230708 E096 HIP signature: |ori| > 2.5 vs |svf|=8.2 < 10.0
+				this[6] = +0.5 // 031059 R_SH signature: |ori| <= 2.5 vs |svf|=13.8 >= 10.0
+			},
+			corZfirmDeg = DoubleArray(9).apply {
+				this[0] = -3.0
+			},
+			maskZfirm = BooleanArray(9) { it == 0 },
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+		val fusedRsh = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfRshAndHip,
+			ori = oriRshDeadlockTest,
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.55,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+			timeSinceUprightS = 999.0,
+		)
+		assertTrue(
+			fusedRsh.fusSafeDeg[6] < -10.0,
+			"High-conf SVF4 R_SH (-13.8 deg, inf=2000) must recover without TinyOri deadlock (got ${fusedRsh.fusSafeDeg[6]})",
+		)
+		assertEquals(
+			0.0,
+			fusedRsh.fusSafeDeg[0],
+			0.0,
+			"230708 E096 HIP (svf=+8.2 < 10.0, ori=-3.4 > 2.5) must NOT trip L1310 bypass",
+		)
+		val svfModInfRsh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dHighConfRsh,
+			infTst = DoubleArray(9) { if (it == 5) 700.0 else 520.0 },
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 520.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 520.0,
+			upFrac = 0.96,
+			tstAcRms = 0.55,
+		)
+		val fusedModInfRsh = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfModInfRsh,
+			ori = oriRshDeadlockTest,
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.55,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+			timeSinceUprightS = 999.0,
+		)
+		assertEquals(
+			0.0,
+			fusedModInfRsh.fusSafeDeg[6],
+			0.0,
+			"105837 E068 moderate-info SVF4 R_SH (inf=700 < 1500) must NOT override TinyOri near 0",
+		)
+		val fusedPostLieSub15 = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfRshAndHip,
+			ori = oriRshDeadlockTest,
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.55,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+			timeSinceUprightS = 9.0,
+		)
+		assertEquals(
+			0.0,
+			fusedPostLieSub15.fusSafeDeg[6],
+			0.0,
+			"105837 E068 post-lie standup (< 60s, |svf| < 15 deg) must NOT trip L1310 bypass",
+		)
+
+		// 3. Graph-solved 032604 BUG-A2b (svf6=-25 vs oriZf6=+16.4) & 8/8 sideways looks exact 0.000 deg
+		val infBugA2b = DoubleArray(9) { if (it == 5) 205.0 else 500.0 }
+		val dBugA2b = DoubleArray(9).apply { this[5] = -25.0 * d2r }
+		val svfBugA2b = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dBugA2b,
+			infTst = infBugA2b,
+			rTst = DoubleArray(9) { 0.91 },
+			dChTst = 0.0,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.72,
+			tstAcRms = 0.24,
+		)
+		val oriDuck = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 6) 16.8 else 0.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 6) 16.4 else 0.0 },
+			maskZfirm = BooleanArray(9) { it == 6 },
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+		val fusedA2bZero = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfBugA2b,
+			ori = oriDuck,
+			upFrac = 0.72,
+			calAcRms = 0.45,
+			tstAcRms = 0.24,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+		)
+		assertEquals(
+			0.0,
+			fusedA2bZero.fusSafeDeg[6],
+			0.0,
+			"Graph-solved 032604 BUG-A2b must output exact 0.000 deg on R_SHIN",
+		)
+
+		val svfSidewaysActive = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9) { 500.0 },
+			rTst = DoubleArray(9) { 0.95 },
+			dChTst = 0.35 * d2r,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = fullCalLocked,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = fullCalEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.96,
+			tstAcRms = 0.55,
+		)
+		val sidewaysAngles = doubleArrayOf(30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 90.0, -90.0)
+		for (lookDeg in sidewaysAngles) {
+			val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { lookDeg },
+				corZfirmDeg = DoubleArray(9) { lookDeg },
+				maskZfirm = BooleanArray(9) { true },
+				relSigDeg = DoubleArray(8) { 4.0 },
+				roomSigDeg = 4.0,
+			)
+			val fusedActiveLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+				svf = svfSidewaysActive,
+				ori = oriSideways,
+				upFrac = 0.96,
+				calAcRms = 0.55,
+				tstAcRms = 0.55,
+				calLocked = true,
+			)
+			val fusedQuietLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+				svf = svfQuiet,
+				ori = oriSideways,
+				upFrac = 0.96,
+				calAcRms = 0.55,
+				tstAcRms = 0.08,
+				calLocked = true,
+			)
+			for (k in 0 until 9) {
+				assertEquals(
+					0.0,
+					fusedActiveLook.fusSafeDeg[k],
+					0.0,
+					"Active sideways look ($lookDeg deg) leaked on IMU $k",
+				)
+				assertEquals(
+					0.0,
+					fusedQuietLook.fusSafeDeg[k],
+					0.0,
+					"Quiet sideways look ($lookDeg deg) leaked on IMU $k",
+				)
+			}
+		}
+	}
 }
