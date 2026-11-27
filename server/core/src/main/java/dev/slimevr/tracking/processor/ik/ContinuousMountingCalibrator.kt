@@ -1109,10 +1109,13 @@ class ContinuousMountingCalibrator {
 				planarity[k] = solveOut[2]
 				confident[k] = ok
 
-				val allowBoutFallback = (k == 7 || k == 8) || (torsoAndArmBoutFallback && (k in 0..2 || k == 5 || k == 6))
+				val isThigh = (k == 3 || k == 4)
+				val allowBoutFallback = (k == 7 || k == 8) || (torsoAndArmBoutFallback && (k in 0..6))
 				if (!ok && allowBoutFallback) {
 					val boutMask = BooleanArray(n)
 					val boutDeepMask = BooleanArray(n)
+					val otherThigh = if (k == 3) 4 else 3
+					val minThighBoutSamples = max(5, (0.8 * fs).toInt())
 					var bestScore = -1.0
 					var bestPhi = phi[k]
 					var bestPk = peakTilt[k]
@@ -1128,16 +1131,47 @@ class ContinuousMountingCalibrator {
 							}
 							val eIdx = idxA
 							if (epPk >= MIN_PEAK_TILT_DEG && (eIdx - sIdx) >= 5) {
-								boutMask.fill(false)
-								boutDeepMask.fill(false)
 								val padL = max(0, sIdx - padSamples)
 								val padR = min(n, eIdx + padSamples)
+								if (isThigh) {
+									if (epPk < 28.0 || epPk > 92.0 || (eIdx - sIdx) < minThighBoutSamples) {
+										continue
+									}
+									var minHmdY = Double.POSITIVE_INFINITY
+									var hySin = 0.0
+									var hyCos = 0.0
+									var otherPk = 0.0
+									var hasSqOverlap = false
+									for (j in padL until padR) {
+										val hyJ = hyArr[j]
+										hySin += sin(hyJ)
+										hyCos += cos(hyJ)
+										val yJ = hmdPosFilt[j * 3 + 1]
+										if (yJ < minHmdY) minHmdY = yJ
+										if (squatMask[j]) hasSqOverlap = true
+										if (connCopy[otherThigh] && tiltAll[otherThigh][j] > otherPk) {
+											otherPk = tiltAll[otherThigh][j]
+										}
+									}
+									if (!hasSqOverlap || minHmdY > 0.82 * yStand) continue
+									if (connCopy[otherThigh] && otherPk < 25.0) continue
+									val hyMean = atan2(hySin, hyCos)
+									var maxYawDevDeg = 0.0
+									for (j in padL until padR) {
+										val dDeg = abs(wrapDeg((hyArr[j] - hyMean) * RAD_TO_DEG))
+										if (dDeg > maxYawDevDeg) maxYawDevDeg = dDeg
+									}
+									if (maxYawDevDeg > 28.0) continue
+								}
+								boutMask.fill(false)
+								boutDeepMask.fill(false)
 								val deepA = 0.70 * epPk
 								for (j in padL until padR) {
 									boutMask[j] = true
 									if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
 								}
 								if (solveTrackerOnMask(k, boutMask, boutDeepMask, solveOut)) {
+									if (isThigh && solveOut[2] < 12.0) continue
 									val score = solveOut[2] * solveOut[1]
 									if (score > bestScore) {
 										bestScore = score

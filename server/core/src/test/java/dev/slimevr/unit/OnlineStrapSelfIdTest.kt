@@ -12,6 +12,7 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -22,6 +23,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -36,6 +38,9 @@ class OnlineStrapSelfIdTest {
 		)
 		val REAL_SLIMEBIN_031027 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-25_031027.slimebin",
+		)
+		val REAL_SLIMEBIN_234658 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_234658.slimebin",
 		)
 	}
 
@@ -615,5 +620,241 @@ class OnlineStrapSelfIdTest {
 		assertEquals(8, strap.exportOffsetsMap().size, "9T YAML map must stay 8-key backward-compatible")
 		assertTrue(strap.isEdgeSolved(8), "Direct HIP->CHEST (E8) must be solved simultaneously in 9T")
 		assertTrue(strap.isEdgeGreen(8), "Direct HIP->CHEST (E8) should converge GREEN concurrently in 9T")
+	}
+
+	@Test
+	fun testYawInvariantSlipMonitorAndRelearnUnder45DegDriftAndReal234658() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+			REAL_SLIMEBIN_105837.exists(),
+			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
+		)
+
+		fun applyNikkiPriors(id: OnlineStrapSelfID) {
+			id.setNominalPriors(
+				upperChestLen = 0.19991,
+				chestLen = 0.19991,
+				waistLen = 0.18464,
+				hipLen = 0.041122817,
+				upperLegLen = 0.41781,
+				lowerLegLen = 0.50828,
+				upperArmLen = 0.31701,
+				hipsWidth = 0.26,
+				shouldersWidth = 0.35,
+			)
+		}
+
+		fun rotateWorldYawInto(
+			srcA: DoubleArray,
+			srcR: DoubleArray,
+			dstA: DoubleArray,
+			dstR: DoubleArray,
+			yawByTrackerRad: DoubleArray,
+		) {
+			for (j in 0 until 9) {
+				val th = yawByTrackerRad[j]
+				val c = cos(th)
+				val s = sin(th)
+				val ao = j * 3
+				val ax = srcA[ao + 0]
+				val az = srcA[ao + 2]
+				dstA[ao + 0] = c * ax + s * az
+				dstA[ao + 1] = srcA[ao + 1]
+				dstA[ao + 2] = -s * ax + c * az
+				val ro = j * 9
+				for (col in 0 until 3) {
+					val r0 = srcR[ro + col]
+					val r2 = srcR[ro + 6 + col]
+					dstR[ro + col] = c * r0 + s * r2
+					dstR[ro + 3 + col] = srcR[ro + 3 + col]
+					dstR[ro + 6 + col] = -s * r0 + c * r2
+				}
+			}
+		}
+
+		val sl1058 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
+		val postIdx = sl1058.t.indices.filter { sl1058.rc[it] >= 2 }
+		assertTrue(postIdx.size > 5000)
+
+		val p3 = DoubleArray(3)
+		val cold = OnlineStrapSelfID()
+		applyNikkiPriors(cold)
+		cold.onMountingOrFullReset()
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) cold.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			cold.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+		}
+		assertEquals(8, cold.nGreenEdges())
+		val trueOffsets = cold.exportOffsetsMap()
+		val origE4 = trueOffsets["L_TH->L_SH"]!!
+
+		// 1. Unchanged straps under continuous +/-45 deg parent-child yaw drift (CHEST +45, L_SH -45):
+		//    must verify 8/8 GREEN, lock GREEN, emit 0 false slips, and drop 0 edges!
+		val aBuf = DoubleArray(27)
+		val rBuf = DoubleArray(81)
+		val yawRad = DoubleArray(9)
+		val unchangedDrift = OnlineStrapSelfID()
+		applyNikkiPriors(unchangedDrift)
+		assertTrue(unchangedDrift.loadWarmStart(trueOffsets))
+		unchangedDrift.onMountingOrFullReset()
+		var droppedUnderDrift = false
+		for (pass in 0 until 2) {
+			if (pass > 0) unchangedDrift.onYawReset()
+			for (k in 1 until postIdx.size) {
+				val i = postIdx[k]
+				val ip = postIdx[k - 1]
+				if (sl1058.rc[i] != sl1058.rc[ip]) unchangedDrift.onYawReset()
+				val frac = (pass * postIdx.size + k).toDouble() / (2.0 * postIdx.size)
+				yawRad[2] = Math.toRadians(45.0 * frac) // CHEST drifts to +45 deg vs WAIST/HIP
+				yawRad[5] = Math.toRadians(-45.0 * frac) // L_SH drifts to -45 deg vs L_TH
+				rotateWorldYawInto(sl1058.aWorldAll[i], sl1058.rAdjAll[i], aBuf, rBuf, yawRad)
+				val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+				p3[0] = sl1058.pHmd[i].x.toDouble()
+				p3[1] = sl1058.pHmd[i].y.toDouble()
+				p3[2] = sl1058.pHmd[i].z.toDouble()
+				unchangedDrift.stepDirect(dt, aBuf, rBuf, p3)
+				if (unchangedDrift.nGreenEdges() < 8) droppedUnderDrift = true
+			}
+		}
+		assertFalse(droppedUnderDrift, "45 deg continuous parent-child drift must cause 0 drops on unchanged straps")
+		assertEquals(8, unchangedDrift.nGreenEdges())
+		assertTrue(unchangedDrift.isLockedGreen(), "Unchanged straps under 45 deg drift must lock 8/8 GREEN")
+		assertTrue(unchangedDrift.lastSnapshot.suspectedSlipEdges.isEmpty(), "45 deg drift must produce 0 false slips")
+
+		// 2. Physical 15 cm Y & 12 cm Z slip on E4 STILL caught and re-learned < 2.0 cm even under continuous 45 deg drift!
+		val nomE4 = OnlineStrapSelfID().also { applyNikkiPriors(it) }.exportOffsetsMap()["L_TH->L_SH"]!!
+		val ySign = if (origE4[4] >= nomE4[4]) -1.0 else 1.0
+		for ((shiftLabel, dY, dZ) in listOf(Triple("15cmY", ySign * 0.15, 0.0), Triple("12cmZ", 0.0, 0.12))) {
+			val shifted = LinkedHashMap(trueOffsets)
+			shifted["L_TH->L_SH"] = listOf(origE4[0], origE4[1], origE4[2], origE4[3], origE4[4] + dY, origE4[5] + dZ)
+			val slipped = OnlineStrapSelfID()
+			applyNikkiPriors(slipped)
+			assertTrue(slipped.loadWarmStart(shifted))
+			slipped.onMountingOrFullReset()
+			var e4Dropped = false
+			var otherDropped = false
+			for (pass in 0 until 2) {
+				if (pass > 0) slipped.onYawReset()
+				for (k in 1 until postIdx.size) {
+					val i = postIdx[k]
+					val ip = postIdx[k - 1]
+					if (sl1058.rc[i] != sl1058.rc[ip]) slipped.onYawReset()
+					val frac = (pass * postIdx.size + k).toDouble() / (2.0 * postIdx.size)
+					yawRad[2] = Math.toRadians(45.0 * frac)
+					yawRad[5] = Math.toRadians(-45.0 * frac)
+					rotateWorldYawInto(sl1058.aWorldAll[i], sl1058.rAdjAll[i], aBuf, rBuf, yawRad)
+					val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+					p3[0] = sl1058.pHmd[i].x.toDouble()
+					p3[1] = sl1058.pHmd[i].y.toDouble()
+					p3[2] = sl1058.pHmd[i].z.toDouble()
+					slipped.stepDirect(dt, aBuf, rBuf, p3)
+					if (!slipped.isEdgeGreen(4)) e4Dropped = true
+					for (e in 0 until 8) if (e != 4 && !slipped.isEdgeGreen(e)) otherDropped = true
+				}
+			}
+			val relearned = slipped.exportOffsetsMap()["L_TH->L_SH"]!!
+			val errCm = sqrt(
+				(relearned[3] - origE4[3]) *
+					(relearned[3] - origE4[3]) +
+					(relearned[4] - origE4[4]) *
+					(relearned[4] - origE4[4]) +
+					(relearned[5] - origE4[5]) *
+					(relearned[5] - origE4[5]),
+			) *
+				100.0
+			println("[YawDrift45Deg $shiftLabel] e4Dropped=$e4Dropped otherDropped=$otherDropped relearnErrCm=${"%.2f".format(errCm)} nGreen=${slipped.nGreenEdges()}")
+			assertTrue(e4Dropped, "Real $shiftLabel slip under 45 deg drift must still drop E4")
+			assertFalse(otherDropped, "Real $shiftLabel slip under 45 deg drift must NOT drop other edges")
+			assertEquals(8, slipped.nGreenEdges())
+			assertTrue(errCm < 2.0, "Re-learned E4 under 45 deg drift error too large: $errCm cm")
+		}
+
+		// 3. Mid-session locked-GREEN 15 cm Y slip on E4 while L_SH drifts -45 deg -> post-GREEN slip monitor catches & re-learns < 2.0 cm!
+		val postSlip = OnlineStrapSelfID()
+		applyNikkiPriors(postSlip)
+		assertTrue(postSlip.loadWarmStart(trueOffsets))
+		postSlip.onMountingOrFullReset()
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) postSlip.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			postSlip.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+		}
+		assertTrue(postSlip.isLockedGreen())
+		val uHatFld = OnlineStrapSelfID::class.java.getDeclaredField("uHat").apply { isAccessible = true }
+
+		@Suppress("UNCHECKED_CAST")
+		(uHatFld.get(postSlip) as Array<DoubleArray>)[4][4] = origE4[4] + ySign * 0.15
+		var sawSlipUnderDrift = false
+		var otherDroppedPostSlip = false
+		for (pass in 0 until 2) {
+			postSlip.onYawReset()
+			for (k in 1 until postIdx.size) {
+				val i = postIdx[k]
+				val ip = postIdx[k - 1]
+				if (sl1058.rc[i] != sl1058.rc[ip]) postSlip.onYawReset()
+				val frac = (pass * postIdx.size + k).toDouble() / (2.0 * postIdx.size)
+				yawRad[2] = Math.toRadians(45.0 * frac)
+				yawRad[5] = Math.toRadians(-45.0 * frac)
+				rotateWorldYawInto(sl1058.aWorldAll[i], sl1058.rAdjAll[i], aBuf, rBuf, yawRad)
+				val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+				p3[0] = sl1058.pHmd[i].x.toDouble()
+				p3[1] = sl1058.pHmd[i].y.toDouble()
+				p3[2] = sl1058.pHmd[i].z.toDouble()
+				postSlip.stepDirect(dt, aBuf, rBuf, p3)
+				if (postSlip.isEdgeSuspectedSlip(4) && postSlip.lastSnapshot.suspectedSlipEdges.contains("L_TH->L_SH")) {
+					sawSlipUnderDrift = true
+				}
+				for (e in 0 until 8) if (e != 4 && !postSlip.isEdgeGreen(e)) otherDroppedPostSlip = true
+			}
+		}
+		assertTrue(sawSlipUnderDrift, "Post-GREEN slip monitor must detect real 15 cm E4 slip under 45 deg drift")
+		assertFalse(otherDroppedPostSlip, "Post-GREEN slip monitor must isolate E4 cleanly")
+
+		// 4. Real 234658 session (32-49 deg real WAIST->CHEST & L_TH->L_SH drift): 0 false slips across entire capture!
+		if (REAL_SLIMEBIN_234658.exists()) {
+			val sl2346 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_234658, 0.0, 243.4, stride = 2)
+			val off2346 = mapOf(
+				"HIP->WAIST" to listOf(-0.00857, 0.02681, -0.02376, -0.01825, -0.04801, -0.02068),
+				"WAIST->CHEST" to listOf(0.01576, 0.12602, -0.07812, 0.01468, -0.15487, 0.14145),
+				"HIP->L_TH" to listOf(-0.11773, -0.08071, -0.14488, -0.01069, 0.31000, 0.04810),
+				"HIP->R_TH" to listOf(0.10016, -0.07088, -0.12881, 0.02007, 0.31096, 0.05408),
+				"L_TH->L_SH" to listOf(0.02177, -0.06189, 0.04769, -0.01302, 0.33962, -0.06012),
+				"R_TH->R_SH" to listOf(0.02781, -0.09966, 0.08094, 0.02158, 0.35387, -0.04931),
+				"CH->L_UA" to listOf(-0.17082, 0.05034, 0.17556, 0.05151, 0.14989, -0.03572),
+				"CH->R_UA" to listOf(0.16334, 0.07210, 0.20207, -0.07076, 0.13379, -0.00787),
+			)
+			val live2346 = OnlineStrapSelfID()
+			live2346.setNominalPriors(
+				0.15998197, 0.15998197, 0.27145377, 0.041122817,
+				0.4125828, 0.5366389, 0.32161933, 0.26928765, 0.35,
+			)
+			assertTrue(live2346.loadWarmStart(off2346))
+			live2346.onMountingOrFullReset()
+			val greenBefore = live2346.nGreenEdges()
+			var dropped2346 = false
+			var anySlip2346 = false
+			for (k in 1 until sl2346.t.size) {
+				val dt = (sl2346.t[k] - sl2346.t[k - 1]).coerceIn(1e-4, 0.10)
+				p3[0] = sl2346.pHmd[k].x.toDouble()
+				p3[1] = sl2346.pHmd[k].y.toDouble()
+				p3[2] = sl2346.pHmd[k].z.toDouble()
+				live2346.stepDirectGuarded(dt, sl2346.aWorldAll[k], sl2346.rAdjAll[k], p3, sl2346.qHmd[k])
+				if (live2346.nGreenEdges() < greenBefore) dropped2346 = true
+				if (live2346.lastSnapshot.suspectedSlipEdges.isNotEmpty()) anySlip2346 = true
+			}
+			assertEquals(8, live2346.nGreenEdges(), "Real 234658 replay must finish 8/8 GREEN")
+			assertFalse(dropped2346, "Real 234658 replay under 32-49 deg drift must drop 0 edges")
+			assertFalse(anySlip2346, "Real 234658 replay under 32-49 deg drift must emit 0 false slips")
+		}
 	}
 }

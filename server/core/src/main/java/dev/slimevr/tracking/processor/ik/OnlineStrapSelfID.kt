@@ -11,9 +11,13 @@ import org.apache.commons.math3.linear.EigenDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -236,7 +240,6 @@ class OnlineStrapSelfID(
 	private val edgeVerifiedLock = BooleanArray(totalEdges)
 	private val edgeWarmTrusted = BooleanArray(totalEdges)
 	private val verSumY2 = DoubleArray(totalEdges)
-	private val verSumR2 = DoubleArray(totalEdges)
 	private val verExcS = DoubleArray(totalEdges)
 	private val verNextEigCheckS = DoubleArray(totalEdges)
 	private val lastVerifyRelRms = DoubleArray(totalEdges) { Double.NaN }
@@ -245,11 +248,26 @@ class OnlineStrapSelfID(
 
 	// Lightweight post-GREEN multi-bout slip monitor state (zero per-tick heap allocations)
 	private val slipSumY2 = DoubleArray(totalEdges)
-	private val slipSumR2 = DoubleArray(totalEdges)
 	private val slipExcS = DoubleArray(totalEdges)
 	private val slipBadBouts = IntArray(totalEdges)
 	private val slipLastBoutClockS = DoubleArray(totalEdges) { -1e9 }
 	private val edgeSuspectedSlip = BooleanArray(totalEdges)
+
+	// Bout-local 2D horizontal yaw-invariant sufficient statistics for locked slip monitor & verification (mutually exclusive)
+	private val boutPpp = Array(totalEdges) { DoubleArray(16) }
+	private val boutPcc = Array(totalEdges) { DoubleArray(16) }
+	private val boutBy = Array(totalEdges) { DoubleArray(16) }
+	private val boutBxz = Array(totalEdges) { DoubleArray(16) }
+	private val boutBjxz = Array(totalEdges) { DoubleArray(16) }
+
+	// Coherence-gated rolling 2D parent-child yaw alignment active during post-slip / post-verify-fail re-learning
+	private val coldYawAlignActive = BooleanArray(totalEdges)
+	private val edgeEmaAc = DoubleArray(totalEdges)
+	private val edgeEmaAs = DoubleArray(totalEdges)
+	private val edgeEmaEpp = DoubleArray(totalEdges)
+	private val edgeEmaEcc = DoubleArray(totalEdges)
+	private val edgeCos = DoubleArray(totalEdges) { 1.0 }
+	private val edgeSin = DoubleArray(totalEdges) { 0.0 }
 
 	@Volatile
 	var hasWaist: Boolean = true
@@ -287,6 +305,16 @@ class OnlineStrapSelfID(
 	private val solveRhs3 = DoubleArray(3)
 	private val ageScratch = DoubleArray(NUM_TRACKERS)
 	private val kFrob = DoubleArray(NUM_TRACKERS)
+	private val boutXp = DoubleArray(12)
+	private val boutXc = DoubleArray(12)
+	private val boutG6 = DoubleArray(36)
+	private val boutB6 = DoubleArray(6)
+	private val boutU6 = DoubleArray(6)
+	private var boutLastRelRms = 0.0
+	private var boutLastDuM = 0.0
+	private var boutLastMinEig = 0.0
+	private var boutLastCos = 1.0
+	private var boutLastSin = 0.0
 
 	// Bone lengths for anatomical axial bounds & Cauchy-4 edge scale (updated by setNominalPriors)
 	private var boneHipLen: Double = 0.04
@@ -489,13 +517,13 @@ class OnlineStrapSelfID(
 			edgeVerifying[e] = false
 			edgeVerifiedLock[e] = false
 			verSumY2[e] = 0.0
-			verSumR2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
 			lastVerifyRelRms[e] = Double.NaN
 			lastVerifyDuM[e] = Double.NaN
 			lastVerifyMinEig[e] = Double.NaN
 			resetSlipStateForEdge(e)
+			resetEdgeYawAlign(e)
 		}
 		warmStarted = true
 		lambdaPrior = WARM_LAMBDA
@@ -513,13 +541,84 @@ class OnlineStrapSelfID(
 		return out
 	}
 
+	private fun clearEdgeBoutStats(e: Int) {
+		boutPpp[e].fill(0.0)
+		boutPcc[e].fill(0.0)
+		boutBy[e].fill(0.0)
+		boutBxz[e].fill(0.0)
+		boutBjxz[e].fill(0.0)
+	}
+
+	private fun resetEdgeYawAlign(
+		e: Int,
+		c: Double = 1.0,
+		s: Double = 0.0,
+		weight: Double = 0.0,
+		active: Boolean = false,
+	) {
+		coldYawAlignActive[e] = active
+		edgeCos[e] = c
+		edgeSin[e] = s
+		edgeEmaAc[e] = weight * c
+		edgeEmaAs[e] = weight * s
+		edgeEmaEpp[e] = weight
+		edgeEmaEcc[e] = weight
+	}
+
+	private fun updateColdYawAlign(
+		e: Int,
+		vp0: Double,
+		vp1: Double,
+		vp2: Double,
+		vc0: Double,
+		vc1: Double,
+		vc2: Double,
+		dt: Double,
+	) {
+		val vpXzSq = vp0 * vp0 + vp2 * vp2
+		val vcXzSq = vc0 * vc0 + vc2 * vc2
+		// Require dynamic horizontal excitation (> 0.40 m/s^2) on both endpoints so sensor bias/sway never drifts alignment
+		if (vpXzSq < 0.16 || vcXzSq < 0.16) return
+		val vpMag = sqrt(vpXzSq + vp1 * vp1)
+		val vcMag = sqrt(vcXzSq + vc1 * vc1)
+		val dYawScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[e]) +
+			CAUCHY_Y_ALPHA *
+			0.5 *
+			(vpMag + vcMag)
+		val rMag = abs(vpMag - vcMag) / dYawScale
+		if (rMag > 1.5) return
+		val wYaw = dt / (1.0 + rMag * rMag * rMag * rMag)
+		val decay = exp(-wYaw * (vpXzSq + vcXzSq) / 36.0)
+		edgeEmaAc[e] = decay * edgeEmaAc[e] + wYaw * (vp0 * vc0 + vp2 * vc2)
+		edgeEmaAs[e] = decay * edgeEmaAs[e] + wYaw * (vp0 * vc2 - vp2 * vc0)
+		edgeEmaEpp[e] = decay * edgeEmaEpp[e] + wYaw * vpXzSq
+		edgeEmaEcc[e] = decay * edgeEmaEcc[e] + wYaw * vcXzSq
+		val emaDen = sqrt(edgeEmaEpp[e] * edgeEmaEcc[e])
+		val emaNum = hypot(edgeEmaAc[e], edgeEmaAs[e])
+		if (emaDen >= 1.2 && emaNum > 1e-6 && (emaNum / emaDen) >= 0.80) {
+			val rawCos = edgeEmaAc[e] / emaNum
+			val rawSin = edgeEmaAs[e] / emaNum
+			val isZero = (edgeCos[e] == 1.0 && edgeSin[e] == 0.0)
+			// Engage for coherent horizontal drift > 12 deg (cos < 0.97815) during re-learn; release < 6 deg
+			if (!isZero || rawCos < 0.97815) {
+				if (!isZero && rawCos > 0.99452) {
+					edgeCos[e] = 1.0
+					edgeSin[e] = 0.0
+				} else {
+					edgeCos[e] = rawCos
+					edgeSin[e] = rawSin
+				}
+			}
+		}
+	}
+
 	private fun resetSlipStateForEdge(e: Int) {
 		slipSumY2[e] = 0.0
-		slipSumR2[e] = 0.0
 		slipExcS[e] = 0.0
 		slipBadBouts[e] = 0
 		slipLastBoutClockS[e] = -1e9
 		edgeSuspectedSlip[e] = false
+		clearEdgeBoutStats(e)
 	}
 
 	fun copyEdgeU(edgeIndex: Int, dst6: DoubleArray) {
@@ -610,6 +709,15 @@ class OnlineStrapSelfID(
 	 */
 	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
 		resetFilterState(warmupS)
+		for (e in 0 until totalEdges) {
+			resetEdgeYawAlign(e)
+			if (edgeGreen[e] && !edgeVerifying[e]) {
+				slipSumY2[e] = 0.0
+				slipExcS[e] = 0.0
+				verNextEigCheckS[e] = 0.0
+				clearEdgeBoutStats(e)
+			}
+		}
 	}
 
 	/**
@@ -639,7 +747,6 @@ class OnlineStrapSelfID(
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
 			verSumY2[e] = 0.0
-			verSumR2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
 			lastVerifyRelRms[e] = Double.NaN
@@ -647,6 +754,7 @@ class OnlineStrapSelfID(
 			lastVerifyMinEig[e] = Double.NaN
 			edgeVerifiedLock[e] = false
 			resetSlipStateForEdge(e)
+			resetEdgeYawAlign(e)
 			if (trusted) {
 				anyTrusted = true
 				System.arraycopy(uHat[e], 0, uPrior[e], 0, 6)
@@ -709,7 +817,6 @@ class OnlineStrapSelfID(
 			edgeVerifiedLock[e] = false
 			edgeWarmTrusted[e] = false
 			verSumY2[e] = 0.0
-			verSumR2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
 			lastVerifyRelRms[e] = Double.NaN
@@ -718,6 +825,7 @@ class OnlineStrapSelfID(
 			edgeMinEig[e] = 0.0
 			edgeStabCm[e] = 999.0
 			resetSlipStateForEdge(e)
+			resetEdgeYawAlign(e)
 		}
 		gramCh.fill(0.0)
 		rhsCh.fill(0.0)
@@ -1211,19 +1319,154 @@ class OnlineStrapSelfID(
 			val cOff = ed.child * 9
 			val apOff = ed.parent * 3
 			val acOff = ed.child * 3
-			for (row in 0 until 3) {
-				val aRow = row * 6
-				val pRow = pOff + row * 3
-				val cRow = cOff + row * 3
-				aEdge[aRow + 0] = kF[pRow + 0]
-				aEdge[aRow + 1] = kF[pRow + 1]
-				aEdge[aRow + 2] = kF[pRow + 2]
-				aEdge[aRow + 3] = -kF[cRow + 0]
-				aEdge[aRow + 4] = -kF[cRow + 1]
-				aEdge[aRow + 5] = -kF[cRow + 2]
-				yEdge[row] = aF[acOff + row] - aF[apOff + row]
-			}
 			val uCur = uHat[edgeIdx]
+
+			// Bout-local 2D yaw-invariant post-GREEN slip monitor & mounting verification
+			if (lockedEdge || edgeVerifying[edgeIdx]) {
+				if (lockedEdge && !isReportedEdge) continue
+				val y0 = aF[acOff + 0] - aF[apOff + 0]
+				val y1Raw = aF[acOff + 1] - aF[apOff + 1]
+				val y2Raw = aF[acOff + 2] - aF[apOff + 2]
+				val ySqRaw = y0 * y0 + y1Raw * y1Raw + y2Raw * y2Raw
+				if (ySqRaw >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 &&
+					(!lockedEdge || (elapsedS - slipLastBoutClockS[edgeIdx]) >= SLIP_BOUT_SEP_S)
+				) {
+					if (lockedEdge && slipExcS[edgeIdx] == 0.0) {
+						clearEdgeBoutStats(edgeIdx)
+					} else if (!lockedEdge && verExcS[edgeIdx] == 0.0) {
+						clearEdgeBoutStats(edgeIdx)
+					}
+					for (row in 0 until 3) {
+						val xpOff = row * 4
+						val kpRow = pOff + row * 3
+						val kcRow = cOff + row * 3
+						boutXp[xpOff + 0] = aF[apOff + row]
+						boutXp[xpOff + 1] = kF[kpRow + 0]
+						boutXp[xpOff + 2] = kF[kpRow + 1]
+						boutXp[xpOff + 3] = kF[kpRow + 2]
+						boutXc[xpOff + 0] = aF[acOff + row]
+						boutXc[xpOff + 1] = kF[kcRow + 0]
+						boutXc[xpOff + 2] = kF[kcRow + 1]
+						boutXc[xpOff + 3] = kF[kcRow + 2]
+					}
+					accumulateBoutStats(edgeIdx, dt)
+					if (lockedEdge) {
+						slipSumY2[edgeIdx] += dt * ySqRaw
+						slipExcS[edgeIdx] += dt
+						if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
+							slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
+							elapsedS >= verNextEigCheckS[edgeIdx]
+						) {
+							verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+							if (evaluateBoutInnovation(edgeIdx, SLIP_BOUT_MIN_Y2, uCur)) {
+								val boutRelRms = boutLastRelRms
+								val boutDuM = boutLastDuM
+								slipSumY2[edgeIdx] = 0.0
+								slipExcS[edgeIdx] = 0.0
+								slipLastBoutClockS[edgeIdx] = elapsedS
+								val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
+									(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
+								if (slipBoutBad) {
+									slipBadBouts[edgeIdx]++
+									if (slipBadBouts[edgeIdx] >= SLIP_CONSECUTIVE_BOUTS) {
+										edgeSuspectedSlip[edgeIdx] = true
+										sessionLockedGreen = false
+										persistedAllGreen = false
+										slipBadBouts[edgeIdx] = 0
+										resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
+										nextSolveAtS = elapsedS + 1.0
+										LogManager.warning(
+											"[OnlineStrapSelfID] Strap slip suspected on ${ed.name} " +
+												"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
+										)
+										lastSnapshot = buildSnapshot()
+									}
+								} else {
+									slipBadBouts[edgeIdx] = 0
+								}
+							}
+						}
+					} else {
+						verSumY2[edgeIdx] += dt * ySqRaw
+						verExcS[edgeIdx] += dt
+						if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
+							verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
+							elapsedS >= verNextEigCheckS[edgeIdx]
+						) {
+							verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+							if (evaluateBoutInnovation(edgeIdx, VERIFY_MIN_Y2, uCur)) {
+								val relRms = boutLastRelRms
+								val duMaxM = boutLastDuM
+								val verMinEig = boutLastMinEig
+								lastVerifyRelRms[edgeIdx] = relRms
+								lastVerifyDuM[edgeIdx] = duMaxM
+								lastVerifyMinEig[edgeIdx] = verMinEig
+								verSumY2[edgeIdx] = 0.0
+								verExcS[edgeIdx] = 0.0
+								val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
+									(relRms <= VERIFY_MAX_REL_RMS) &&
+									!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
+								if (verifyPassed) {
+									edgeVerifying[edgeIdx] = false
+									edgeVerifiedLock[edgeIdx] = true
+									edgeGreen[edgeIdx] = true
+									edgeSuspectedSlip[edgeIdx] = false
+									if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
+									edgeStabCm[edgeIdx] = 0.0
+									if (isReportedEdge) {
+										LogManager.info(
+											"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
+												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
+										)
+									}
+								} else {
+									resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
+									if (isReportedEdge) {
+										LogManager.info(
+											"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
+												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
+										)
+									}
+								}
+								if (isReportedEdge) {
+									lastSnapshot = buildSnapshot()
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+
+			// Track parent-child horizontal yaw drift during post-slip / post-verify-fail re-learning (initial cold starts stay unrotated)
+			if (coldYawAlignActive[edgeIdx]) {
+				val vp0 = aF[apOff + 0] + kF[pOff + 0] * uCur[0] + kF[pOff + 1] * uCur[1] + kF[pOff + 2] * uCur[2]
+				val vp1 = aF[apOff + 1] + kF[pOff + 3] * uCur[0] + kF[pOff + 4] * uCur[1] + kF[pOff + 5] * uCur[2]
+				val vp2 = aF[apOff + 2] + kF[pOff + 6] * uCur[0] + kF[pOff + 7] * uCur[1] + kF[pOff + 8] * uCur[2]
+				val vc0 = aF[acOff + 0] + kF[cOff + 0] * uCur[3] + kF[cOff + 1] * uCur[4] + kF[cOff + 2] * uCur[5]
+				val vc1 = aF[acOff + 1] + kF[cOff + 3] * uCur[3] + kF[cOff + 4] * uCur[4] + kF[cOff + 5] * uCur[5]
+				val vc2 = aF[acOff + 2] + kF[cOff + 6] * uCur[3] + kF[cOff + 7] * uCur[4] + kF[cOff + 8] * uCur[5]
+				updateColdYawAlign(edgeIdx, vp0, vp1, vp2, vc0, vc1, vc2, dt)
+			}
+			val ce = edgeCos[edgeIdx]
+			val se = edgeSin[edgeIdx]
+
+			for (j in 0 until 3) {
+				aEdge[j] = kF[pOff + j]
+				aEdge[6 + j] = kF[pOff + 3 + j]
+				aEdge[12 + j] = kF[pOff + 6 + j]
+				val kc0j = kF[cOff + j]
+				val kc2j = kF[cOff + 6 + j]
+				aEdge[3 + j] = -(ce * kc0j + se * kc2j)
+				aEdge[6 + 3 + j] = -kF[cOff + 3 + j]
+				aEdge[12 + 3 + j] = -(-se * kc0j + ce * kc2j)
+			}
+			val ac0 = aF[acOff + 0]
+			val ac2 = aF[acOff + 2]
+			yEdge[0] = (ce * ac0 + se * ac2) - aF[apOff + 0]
+			yEdge[1] = aF[acOff + 1] - aF[apOff + 1]
+			yEdge[2] = (-se * ac0 + ce * ac2) - aF[apOff + 2]
+
 			var rSq = 0.0
 			var ySq = 0.0
 			for (row in 0 until 3) {
@@ -1244,171 +1487,6 @@ class OnlineStrapSelfID(
 				rEdge[row] = dr
 				rSq += dr * dr
 				ySq += yEdge[row] * yEdge[row]
-			}
-
-			// Lightweight post-GREEN multi-bout slip monitor (reuses idle gram/rhs during separated 3s bouts; zero per-tick allocs)
-			if (lockedEdge) {
-				if (!isReportedEdge) continue
-				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 && (elapsedS - slipLastBoutClockS[edgeIdx]) >= SLIP_BOUT_SEP_S) {
-					val g = gram[edgeIdx]
-					val r = rhs[edgeIdx]
-					// Clear stale cold-solved Gram on first sample of a new bout
-					if (slipExcS[edgeIdx] == 0.0) {
-						g.fill(0.0)
-						r.fill(0.0)
-					}
-					for (i in 0 until 6) {
-						val a0i = aEdge[i]
-						val a1i = aEdge[6 + i]
-						val a2i = aEdge[12 + i]
-						r[i] += dt * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
-						for (j in i until 6) {
-							val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
-							g[i * 6 + j] += v
-							if (j != i) g[j * 6 + i] += v
-						}
-					}
-					slipSumY2[edgeIdx] += dt * ySq
-					slipSumR2[edgeIdx] += dt * rSq
-					slipExcS[edgeIdx] += dt
-					if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
-						slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
-						elapsedS >= verNextEigCheckS[edgeIdx]
-					) {
-						verNextEigCheckS[edgeIdx] = elapsedS + 1.0
-						val boutMinEig = max(0.0, symmetricMinEigenvalue6(g))
-						if (boutMinEig >= VERIFY_MIN_EIG) {
-							val boutRelRms = sqrt(slipSumR2[edgeIdx] / slipSumY2[edgeIdx])
-							for (i in 0 until 6) {
-								for (j in 0 until 6) {
-									solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
-								}
-							}
-							val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
-							val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
-							val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
-							val boutDuM = max(duP, duC)
-							g.fill(0.0)
-							r.fill(0.0)
-							slipSumY2[edgeIdx] = 0.0
-							slipSumR2[edgeIdx] = 0.0
-							slipExcS[edgeIdx] = 0.0
-							slipLastBoutClockS[edgeIdx] = elapsedS
-							val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
-								(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
-							if (slipBoutBad) {
-								slipBadBouts[edgeIdx]++
-								if (slipBadBouts[edgeIdx] >= SLIP_CONSECUTIVE_BOUTS) {
-									edgeVerifiedLock[edgeIdx] = false
-									edgeGreen[edgeIdx] = false
-									edgeWarmTrusted[edgeIdx] = false
-									edgeSuspectedSlip[edgeIdx] = true
-									sessionLockedGreen = false
-									persistedAllGreen = false
-									edgeMinEig[edgeIdx] = 0.0
-									edgeStabCm[edgeIdx] = 999.0
-									edgeLambda[edgeIdx] = COLD_LAMBDA
-									System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
-									System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
-									slipBadBouts[edgeIdx] = 0
-									nextSolveAtS = elapsedS + 1.0
-									LogManager.warning(
-										"[OnlineStrapSelfID] Strap slip suspected on ${ed.name} " +
-											"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
-									)
-									lastSnapshot = buildSnapshot()
-								}
-							} else {
-								slipBadBouts[edgeIdx] = 0
-							}
-						}
-					}
-				}
-				continue
-			}
-
-			if (edgeVerifying[edgeIdx]) {
-				// Unweighted residual + 6-DOF Gram innovation with min-eigenvalue conditioning gate (>= 12.0)
-				// so real strap slips are never masked by Cauchy-4 down-weighting or 1-axis motion.
-				if (ySq >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2) {
-					val g = gram[edgeIdx]
-					val r = rhs[edgeIdx]
-					for (i in 0 until 6) {
-						val a0i = aEdge[i]
-						val a1i = aEdge[6 + i]
-						val a2i = aEdge[12 + i]
-						r[i] += dt * (a0i * rEdge[0] + a1i * rEdge[1] + a2i * rEdge[2])
-						for (j in i until 6) {
-							val v = dt * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
-							g[i * 6 + j] += v
-							if (j != i) g[j * 6 + i] += v
-						}
-					}
-					verSumY2[edgeIdx] += dt * ySq
-					verSumR2[edgeIdx] += dt * rSq
-					verExcS[edgeIdx] += dt
-					if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
-						verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
-						elapsedS >= verNextEigCheckS[edgeIdx]
-					) {
-						verNextEigCheckS[edgeIdx] = elapsedS + 1.0
-						val verMinEig = max(0.0, symmetricMinEigenvalue6(g))
-						if (verMinEig >= VERIFY_MIN_EIG) {
-							val relRms = sqrt(verSumR2[edgeIdx] / verSumY2[edgeIdx])
-							for (i in 0 until 6) {
-								for (j in 0 until 6) {
-									solveMat6[i][j] = g[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
-								}
-							}
-							val du = IkMath.solveLinearSystem(solveMat6, r, zero6)
-							val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
-							val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
-							val duMaxM = max(duP, duC)
-							lastVerifyRelRms[edgeIdx] = relRms
-							lastVerifyDuM[edgeIdx] = duMaxM
-							lastVerifyMinEig[edgeIdx] = verMinEig
-							g.fill(0.0)
-							r.fill(0.0)
-							val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
-								(relRms <= VERIFY_MAX_REL_RMS) &&
-								!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
-							if (verifyPassed) {
-								edgeVerifying[edgeIdx] = false
-								edgeVerifiedLock[edgeIdx] = true
-								edgeGreen[edgeIdx] = true
-								edgeSuspectedSlip[edgeIdx] = false
-								if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
-								edgeStabCm[edgeIdx] = 0.0
-								if (isReportedEdge) {
-									LogManager.info(
-										"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
-											"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
-									)
-								}
-							} else {
-								edgeVerifying[edgeIdx] = false
-								edgeVerifiedLock[edgeIdx] = false
-								edgeGreen[edgeIdx] = false
-								edgeWarmTrusted[edgeIdx] = false
-								edgeMinEig[edgeIdx] = 0.0
-								edgeStabCm[edgeIdx] = 999.0
-								edgeLambda[edgeIdx] = COLD_LAMBDA
-								System.arraycopy(uNominal[edgeIdx], 0, uPrior[edgeIdx], 0, 6)
-								System.arraycopy(uNominal[edgeIdx], 0, uHat[edgeIdx], 0, 6)
-								if (isReportedEdge) {
-									LogManager.info(
-										"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
-											"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
-									)
-								}
-							}
-							if (isReportedEdge) {
-								lastSnapshot = buildSnapshot()
-							}
-						}
-					}
-				}
-				continue
 			}
 
 			// Continuous Cauchy-4 residual down-weighting (rejects in-place pokes/impacts without losing rigid motion):
@@ -1676,6 +1754,214 @@ class OnlineStrapSelfID(
 		val dy = a[aOff + 1] - b[bOff + 1]
 		val dz = a[aOff + 2] - b[bOff + 2]
 		return sqrt(dx * dx + dy * dy + dz * dz)
+	}
+
+	private fun evaluateBoutInnovation(e: Int, minY2: Double, uCur: DoubleArray): Boolean {
+		val hatTheta = solveBoutOptimalYaw(e, uNominal[e], uCur)
+		val cHat = cos(hatTheta)
+		val sHat = sin(hatTheta)
+		val alignedY2 = evalAlignedY2(e, cHat, sHat)
+		if (alignedY2 < minY2) return false
+		buildAlignedGram6(e, cHat, sHat, boutG6)
+		val minEig = max(0.0, symmetricMinEigenvalue6(boutG6))
+		if (minEig < VERIFY_MIN_EIG) return false
+		val alignedR2 = evalAlignedR2(e, cHat, sHat, uCur)
+		boutLastRelRms = sqrt(alignedR2 / alignedY2)
+		buildAlignedInnovRhs6(e, cHat, sHat, uCur, boutB6)
+		for (i in 0 until 6) {
+			for (j in 0 until 6) {
+				solveMat6[i][j] = boutG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+			}
+		}
+		val du = IkMath.solveLinearSystem(solveMat6, boutB6, zero6)
+		val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
+		val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
+		boutLastDuM = max(duP, duC)
+		boutLastMinEig = minEig
+		boutLastCos = cHat
+		boutLastSin = sHat
+		clearEdgeBoutStats(e)
+		gram[e].fill(0.0)
+		rhs[e].fill(0.0)
+		return true
+	}
+
+	private fun resetEdgeForYawAlignedRelearn(e: Int, cHat: Double, sHat: Double) {
+		edgeVerifying[e] = false
+		edgeVerifiedLock[e] = false
+		edgeGreen[e] = false
+		edgeWarmTrusted[e] = false
+		edgeMinEig[e] = 0.0
+		edgeStabCm[e] = 999.0
+		edgeLambda[e] = COLD_LAMBDA
+		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+		if (cHat < 0.97815) {
+			resetEdgeYawAlign(e, cHat, sHat, weight = 4.0, active = true)
+		} else {
+			resetEdgeYawAlign(e, active = true)
+		}
+	}
+
+	private fun accumulateBoutStats(e: Int, dt: Double) {
+		val ppp = boutPpp[e]
+		val pcc = boutPcc[e]
+		val by = boutBy[e]
+		val bxz = boutBxz[e]
+		val bjxz = boutBjxz[e]
+		val xp = boutXp
+		val xc = boutXc
+		for (i in 0 until 4) {
+			val px0 = xp[i]
+			val py0 = xp[4 + i]
+			val pz0 = xp[8 + i]
+			val cx0 = xc[i]
+			val cy0 = xc[4 + i]
+			val cz0 = xc[8 + i]
+			for (j in i until 4) {
+				val vpp = dt * (px0 * xp[j] + py0 * xp[4 + j] + pz0 * xp[8 + j])
+				val vcc = dt * (cx0 * xc[j] + cy0 * xc[4 + j] + cz0 * xc[8 + j])
+				ppp[i * 4 + j] += vpp
+				if (j != i) ppp[j * 4 + i] += vpp
+				pcc[i * 4 + j] += vcc
+				if (j != i) pcc[j * 4 + i] += vcc
+			}
+			for (j in 0 until 4) {
+				val cxj = xc[j]
+				val cyj = xc[4 + j]
+				val czj = xc[8 + j]
+				val idx = i * 4 + j
+				by[idx] += dt * (py0 * cyj)
+				bxz[idx] += dt * (px0 * cxj + pz0 * czj)
+				bjxz[idx] += dt * (px0 * czj - pz0 * cxj)
+			}
+		}
+	}
+
+	private fun bilinear4(
+		m: DoubleArray,
+		u0: Double,
+		u1: Double,
+		u2: Double,
+		u3: Double,
+		v0: Double,
+		v1: Double,
+		v2: Double,
+		v3: Double,
+	): Double = u0 *
+		(m[0] * v0 + m[1] * v1 + m[2] * v2 + m[3] * v3) +
+		u1 *
+		(m[4] * v0 + m[5] * v1 + m[6] * v2 + m[7] * v3) +
+		u2 *
+		(m[8] * v0 + m[9] * v1 + m[10] * v2 + m[11] * v3) +
+		u3 *
+		(m[12] * v0 + m[13] * v1 + m[14] * v2 + m[15] * v3)
+
+	private fun evalAlignedY2(e: Int, c: Double, s: Double): Double {
+		val sumY2 = boutPpp[e][0] + boutPcc[e][0] - 2.0 * (boutBy[e][0] + c * boutBxz[e][0] + s * boutBjxz[e][0])
+		return max(0.0, sumY2)
+	}
+
+	private fun evalAlignedR2(e: Int, c: Double, s: Double, u: DoubleArray): Double {
+		val pp = bilinear4(boutPpp[e], 1.0, u[0], u[1], u[2], 1.0, u[0], u[1], u[2])
+		val cc = bilinear4(boutPcc[e], 1.0, u[3], u[4], u[5], 1.0, u[3], u[4], u[5])
+		val cy = bilinear4(boutBy[e], 1.0, u[0], u[1], u[2], 1.0, u[3], u[4], u[5])
+		val cxz = bilinear4(boutBxz[e], 1.0, u[0], u[1], u[2], 1.0, u[3], u[4], u[5])
+		val cjxz = bilinear4(boutBjxz[e], 1.0, u[0], u[1], u[2], 1.0, u[3], u[4], u[5])
+		return max(0.0, pp + cc - 2.0 * (cy + c * cxz + s * cjxz))
+	}
+
+	private fun buildAlignedGram6(e: Int, c: Double, s: Double, gOut: DoubleArray) {
+		val ppp = boutPpp[e]
+		val pcc = boutPcc[e]
+		val by = boutBy[e]
+		val bxz = boutBxz[e]
+		val bjxz = boutBjxz[e]
+		for (a in 0 until 3) {
+			val ar = a + 1
+			for (b in 0 until 3) {
+				val br = b + 1
+				gOut[a * 6 + b] = ppp[ar * 4 + br]
+				gOut[(3 + a) * 6 + (3 + b)] = pcc[ar * 4 + br]
+				val idx = ar * 4 + br
+				val pc = -(by[idx] + c * bxz[idx] + s * bjxz[idx])
+				gOut[a * 6 + (3 + b)] = pc
+				gOut[(3 + b) * 6 + a] = pc
+			}
+		}
+	}
+
+	private fun buildAlignedColdRhs6(e: Int, c: Double, s: Double, rOut: DoubleArray) {
+		val ppp = boutPpp[e]
+		val pcc = boutPcc[e]
+		val by = boutBy[e]
+		val bxz = boutBxz[e]
+		val bjxz = boutBjxz[e]
+		for (a in 0 until 3) {
+			val pIdx = (a + 1) * 4
+			rOut[a] = (by[pIdx] + c * bxz[pIdx] + s * bjxz[pIdx]) - ppp[pIdx]
+			val cIdx = a + 1
+			rOut[3 + a] = (by[cIdx] + c * bxz[cIdx] + s * bjxz[cIdx]) - pcc[cIdx]
+		}
+	}
+
+	private fun buildAlignedInnovRhs6(e: Int, c: Double, s: Double, u: DoubleArray, rOut: DoubleArray) {
+		buildAlignedColdRhs6(e, c, s, rOut)
+		for (i in 0 until 6) {
+			var gu = 0.0
+			for (j in 0 until 6) {
+				gu += boutG6[i * 6 + j] * u[j]
+			}
+			rOut[i] -= gu
+		}
+	}
+
+	private fun solveBoutOptimalYaw(e: Int, uNomE: DoubleArray, uCurE: DoubleArray): Double {
+		var bestObj = Double.POSITIVE_INFINITY
+		var bestC = 1.0
+		var bestS = 0.0
+		for (seedIdx in 0 until 2) {
+			val uSeed = if (seedIdx == 0) uNomE else uCurE
+			val a0 = bilinear4(boutBxz[e], 1.0, uSeed[0], uSeed[1], uSeed[2], 1.0, uSeed[3], uSeed[4], uSeed[5])
+			val b0 = bilinear4(boutBjxz[e], 1.0, uSeed[0], uSeed[1], uSeed[2], 1.0, uSeed[3], uSeed[4], uSeed[5])
+			val n0 = hypot(a0, b0)
+			var c = if (n0 > 1e-9) a0 / n0 else 1.0
+			var s = if (n0 > 1e-9) b0 / n0 else 0.0
+			for (it in 0 until 4) {
+				buildAlignedGram6(e, c, s, boutG6)
+				buildAlignedColdRhs6(e, c, s, boutB6)
+				for (i in 0 until 6) {
+					solveRhs6[i] = boutB6[i] + COLD_LAMBDA * uNomE[i]
+					for (j in 0 until 6) {
+						solveMat6[i][j] = boutG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+					}
+				}
+				val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, uNomE)
+				System.arraycopy(sol, 0, boutU6, 0, 6)
+				clampEdgeAnatomical(e, boutU6)
+				clampVec3(boutU6, 0, MAX_LEVER_M)
+				clampVec3(boutU6, 3, MAX_LEVER_M)
+				val a1 = bilinear4(boutBxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
+				val b1 = bilinear4(boutBjxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
+				val n1 = hypot(a1, b1)
+				if (n1 > 1e-9) {
+					c = a1 / n1
+					s = b1 / n1
+				}
+			}
+			var priSq = 0.0
+			for (i in 0 until 6) {
+				val d = boutU6[i] - uNomE[i]
+				priSq += d * d
+			}
+			val obj = evalAlignedR2(e, c, s, boutU6) + COLD_LAMBDA * priSq
+			if (obj < bestObj) {
+				bestObj = obj
+				bestC = c
+				bestS = s
+			}
+		}
+		return atan2(bestS, bestC)
 	}
 
 	private fun symmetricMinEigenvalue6(sym: DoubleArray): Double {

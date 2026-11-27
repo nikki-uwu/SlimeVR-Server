@@ -3,6 +3,7 @@ package dev.slimevr.unit
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
@@ -20,6 +21,7 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedReader
@@ -32,6 +34,7 @@ import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.max
 
 class AutoHeadingRecoveryTest {
@@ -765,5 +768,324 @@ class AutoHeadingRecoveryTest {
 		)
 		assertEquals(-14.0, resDisagree.corObsDeg[2], 0.01)
 		assertEquals(300.0, resDisagree.nodeInfo[2], 0.1)
+	}
+
+	@Test
+	fun testPostAutoHeadingExtendedKneeAndSpineRecomputeAndPauseImmunity() {
+		val offsets = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.14266f,
+			SkeletonConfigOffsets.NECK to 0.07949f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.19991f,
+			SkeletonConfigOffsets.CHEST to 0.19991f,
+			SkeletonConfigOffsets.WAIST to 0.18464f,
+			SkeletonConfigOffsets.HIP to 0.04112f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.41781f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.50828f,
+			SkeletonConfigOffsets.UPPER_ARM to 0.31701f,
+			SkeletonConfigOffsets.LOWER_ARM to 0.29422f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+			SkeletonConfigOffsets.SHOULDERS_WIDTH to 0.35f,
+		)
+		fun mkTracker(id: Int, pos: TrackerPosition, isHmd: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "b1-${pos.name}",
+			trackerPosition = pos,
+			hasPosition = isHmd,
+			hasRotation = true,
+			hasAcceleration = !isHmd,
+			isHmd = isHmd,
+			allowReset = false,
+			allowMounting = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			if (isHmd) position = Vector3(0f, 1.60f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+		fun wrapDeg(d: Double): Double {
+			var x = (d + 180.0) % 360.0
+			if (x < 0.0) x += 360.0
+			return x - 180.0
+		}
+		fun fwdYawDeg(q: Quaternion): Double {
+			val v = q.sandwich(Vector3(0f, 0f, -1f))
+			return atan2(-v.x.toDouble(), -v.z.toDouble()) * (180.0 / PI)
+		}
+		fun maxBoneErrMm(skel: HumanSkeleton): Double {
+			val bones = arrayOf(
+				skel.headBone, skel.neckBone, skel.upperChestBone, skel.chestBone,
+				skel.waistBone, skel.hipBone, skel.leftHipBone, skel.rightHipBone,
+				skel.leftUpperLegBone, skel.leftKneeTrackerBone, skel.leftLowerLegBone,
+				skel.rightUpperLegBone, skel.rightKneeTrackerBone, skel.rightLowerLegBone,
+			)
+			var mx = 0.0
+			for (b in bones) {
+				mx = max(mx, abs((b.getTailPosition() - b.getPosition()).len() - b.length).toDouble() * 1000.0)
+			}
+			return mx
+		}
+
+		// 1. Extended knee opposite thigh (-18.5) vs shin (+15.0) AutoHeading yaw must match pre-rotated ref (< 0.1 deg, 0.000 mm stretch)
+		val rawAh = listOf(
+			mkTracker(0, TrackerPosition.HEAD, isHmd = true),
+			mkTracker(1, TrackerPosition.HIP),
+			mkTracker(2, TrackerPosition.WAIST),
+			mkTracker(3, TrackerPosition.CHEST),
+			mkTracker(4, TrackerPosition.LEFT_UPPER_LEG),
+			mkTracker(5, TrackerPosition.RIGHT_UPPER_LEG),
+			mkTracker(6, TrackerPosition.LEFT_LOWER_LEG),
+			mkTracker(7, TrackerPosition.RIGHT_LOWER_LEG),
+			mkTracker(8, TrackerPosition.LEFT_UPPER_ARM),
+			mkTracker(9, TrackerPosition.RIGHT_UPPER_ARM),
+		)
+		val rawRef = List(rawAh.size) { i ->
+			mkTracker(100 + i, rawAh[i].trackerPosition!!, isHmd = rawAh[i].isHmd)
+		}
+
+		val hpmAh = HumanPoseManager(rawAh, offsets)
+		val skelAh = hpmAh.skeleton
+		skelAh.legTweaks.enabled = false
+		skelAh.analyticalSpine.enabled = false
+		skelAh.updateToggleState(SkeletonConfigToggles.EXTENDED_KNEE_MODEL, true)
+
+		val hpmRef = HumanPoseManager(rawRef, offsets)
+		val skelRef = hpmRef.skeleton
+		skelRef.legTweaks.enabled = false
+		skelRef.analyticalSpine.enabled = false
+		skelRef.updateToggleState(SkeletonConfigToggles.EXTENDED_KNEE_MODEL, true)
+
+		try {
+			val qHead = EulerAngles(EulerOrder.YZX, 0.05f, 0.40f, -0.04f).toQuaternion().unit()
+			val qHip = EulerAngles(EulerOrder.YZX, -0.10f, 0.35f, 0.05f).toQuaternion().unit()
+			val qWaist = EulerAngles(EulerOrder.YZX, -0.12f, 0.38f, 0.03f).toQuaternion().unit()
+			val qChest = EulerAngles(EulerOrder.YZX, -0.15f, 0.42f, 0.02f).toQuaternion().unit()
+			val qLThigh = EulerAngles(EulerOrder.YZX, -0.45f, 0.25f, 0.18f).toQuaternion().unit()
+			val qRThigh = EulerAngles(EulerOrder.YZX, -0.20f, 0.45f, -0.10f).toQuaternion().unit()
+			val qLShin = EulerAngles(EulerOrder.YZX, 0.35f, 0.10f, -0.08f).toQuaternion().unit()
+			val qRShin = EulerAngles(EulerOrder.YZX, 0.25f, 0.50f, 0.05f).toQuaternion().unit()
+			val qUA = EulerAngles(EulerOrder.YZX, 0.1f, 0.4f, 0.1f).toQuaternion().unit()
+
+			val rots = arrayOf(qHead, qHip, qWaist, qChest, qLThigh, qRThigh, qLShin, qRShin, qUA, qUA)
+			for (i in rots.indices) {
+				rawAh[i].setRotation(rots[i])
+				rawRef[i].setRotation(rots[i])
+			}
+
+			val yawDeg = doubleArrayOf(-20.0, -40.0, +10.5, -18.5, -9.0, +15.0, -4.0, -5.0, +12.0)
+			for (j in 0 until 9) {
+				val qYaw = Quaternion.fromRotationVector(0f, Math.toRadians(yawDeg[j]).toFloat(), 0f)
+				rawRef[1 + j].setRotation((qYaw * rots[1 + j]).unit())
+			}
+
+			skelAh.ikHeadingManager.applyConfigToModules(
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
+			)
+			skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+			skelAh.updatePose()
+
+			skelRef.ikHeadingManager.applyConfigToModules(
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
+			)
+			skelRef.updatePose()
+
+			val lKneeBoneYawAh = fwdYawDeg(skelAh.leftKneeTrackerBone.getGlobalRotation() * skelAh.leftKneeTrackerBone.rotationOffset.inv())
+			val lKneeBoneYawRef = fwdYawDeg(skelRef.leftKneeTrackerBone.getGlobalRotation() * skelRef.leftKneeTrackerBone.rotationOffset.inv())
+			val lKneeTrkAh = skelAh.computedLeftKneeTracker!!
+			val lKneeTrkRef = skelRef.computedLeftKneeTracker!!
+			val diffBone = abs(wrapDeg(lKneeBoneYawAh - lKneeBoneYawRef))
+			val diffTrk = abs(wrapDeg(fwdYawDeg(lKneeTrkAh.getRotation()) - fwdYawDeg(lKneeTrkRef.getRotation())))
+			assertTrue(diffBone < 0.1, "Post-AutoHeading extendedKnee bone yaw diverged from ground truth by $diffBone deg")
+			assertTrue(diffTrk < 0.1, "Post-AutoHeading extendedKnee computed tracker diverged by $diffTrk deg")
+			assertTrue(maxBoneErrMm(skelAh) < 0.001, "Bone stretch violation: ${maxBoneErrMm(skelAh)} mm")
+			// Hard Law #4: raw tracker rotations never mutated by downstream apply
+			assertEquals(qLThigh, rawAh[4].getRotation())
+			assertEquals(qLShin, rawAh[6].getRotation())
+
+			// 2. pauseTracking = true must produce 0.0000 deg compounding across 100 ticks
+			val lKneePaused = skelAh.leftKneeTrackerBone.getGlobalRotation()
+			hpmAh.setPauseTracking(true, "unit-test")
+			repeat(100) {
+				hpmAh.update()
+			}
+			val rotAfterPause = skelAh.leftKneeTrackerBone.getGlobalRotation()
+			val dotPause = abs((lKneePaused.inv() * rotAfterPause).w.toDouble()).coerceIn(0.0, 1.0)
+			val pauseShiftDeg = 2.0 * acos(dotPause) * (180.0 / PI)
+			assertTrue(pauseShiftDeg < 1e-4, "pauseTracking compounded extendedKnee by $pauseShiftDeg deg")
+
+			// 3. Extended spine & extended pelvis post-AutoHeading recompute (when waist/hip trackers absent)
+			val noSpineWaistAh = listOf(
+				mkTracker(200, TrackerPosition.HEAD, isHmd = true),
+				mkTracker(201, TrackerPosition.CHEST),
+				mkTracker(202, TrackerPosition.LEFT_UPPER_LEG),
+				mkTracker(203, TrackerPosition.RIGHT_UPPER_LEG),
+			)
+			val noSpineWaistRef = List(4) { i ->
+				mkTracker(210 + i, noSpineWaistAh[i].trackerPosition!!, isHmd = noSpineWaistAh[i].isHmd)
+			}
+			val hpm6Ah = HumanPoseManager(noSpineWaistAh, offsets)
+			val skel6Ah = hpm6Ah.skeleton
+			skel6Ah.legTweaks.enabled = false
+			skel6Ah.analyticalSpine.enabled = false
+			skel6Ah.updateToggleState(SkeletonConfigToggles.EXTENDED_SPINE_MODEL, true)
+			skel6Ah.updateToggleState(SkeletonConfigToggles.EXTENDED_PELVIS_MODEL, true)
+
+			val hpm6Ref = HumanPoseManager(noSpineWaistRef, offsets)
+			val skel6Ref = hpm6Ref.skeleton
+			skel6Ref.legTweaks.enabled = false
+			skel6Ref.analyticalSpine.enabled = false
+			skel6Ref.updateToggleState(SkeletonConfigToggles.EXTENDED_SPINE_MODEL, true)
+			skel6Ref.updateToggleState(SkeletonConfigToggles.EXTENDED_PELVIS_MODEL, true)
+
+			val rots6 = arrayOf(qHead, qChest, qLThigh, qRThigh)
+			val yaw6 = doubleArrayOf(0.0, 0.0, +18.0, -14.0, +10.0, 0.0, 0.0, 0.0, 0.0)
+			val yawRawIdx = doubleArrayOf(0.0, +18.0, -14.0, +10.0)
+			for (i in 0 until 4) {
+				noSpineWaistAh[i].setRotation(rots6[i])
+				val qY = Quaternion.fromRotationVector(0f, Math.toRadians(yawRawIdx[i]).toFloat(), 0f)
+				noSpineWaistRef[i].setRotation((qY * rots6[i]).unit())
+			}
+			skel6Ah.ikHeadingManager.applyConfigToModules(
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
+			)
+			skel6Ah.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaw6)
+			skel6Ah.updatePose()
+
+			skel6Ref.ikHeadingManager.applyConfigToModules(
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
+			)
+			skel6Ref.updatePose()
+
+			val diffWaist = abs(
+				wrapDeg(
+					fwdYawDeg(skel6Ah.waistBone.getGlobalRotation() * skel6Ah.waistBone.rotationOffset.inv()) -
+						fwdYawDeg(skel6Ref.waistBone.getGlobalRotation() * skel6Ref.waistBone.rotationOffset.inv()),
+				),
+			)
+			val diffHip = abs(
+				wrapDeg(
+					fwdYawDeg(skel6Ah.hipBone.getGlobalRotation() * skel6Ah.hipBone.rotationOffset.inv()) -
+						fwdYawDeg(skel6Ref.hipBone.getGlobalRotation() * skel6Ref.hipBone.rotationOffset.inv()),
+				),
+			)
+			assertTrue(diffWaist < 0.1, "Extended spine waist yaw mismatch: $diffWaist deg")
+			assertTrue(diffHip < 0.1, "Extended pelvis hip yaw mismatch: $diffHip deg")
+			assertTrue(maxBoneErrMm(skel6Ah) < 0.001)
+			skel6Ah.ikHeadingManager.shutdown()
+			skel6Ref.ikHeadingManager.shutdown()
+		} finally {
+			skelAh.ikHeadingManager.shutdown()
+			skelRef.ikHeadingManager.shutdown()
+		}
+	}
+
+	@Test
+	fun testSidewaysGazeShieldsSingleCycleTinyOriVsSvfVetoAndReplays234658() {
+		// 1. Unit verification of 25 s sideways gaze window & instantaneous forward-look overhang (e.g. 234658 t=217 s)
+		val strap = OnlineStrapSelfID()
+		val ah = AutoHeadingRecovery(strap)
+		val tLen = 125 // 25 s @ 5 Hz
+		val qCopy = FloatArray(tLen * 9 * 4)
+		val vCopy = FloatArray(tLen * 21)
+		fun putQ(arr: FloatArray, off: Int, q: Quaternion) {
+			arr[off + 0] = q.x
+			arr[off + 1] = q.y
+			arr[off + 2] = q.z
+			arr[off + 3] = q.w
+		}
+		val qForward = Quaternion.IDENTITY
+		val qLookSide = EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(-45.0).toFloat(), 0f).toQuaternion().unit()
+		for (i in 0 until tLen) {
+			putQ(vCopy, i * 21 + 3, if (i in 40..70) qLookSide else qForward)
+			for (j in 0 until 9) putQ(qCopy, (i * 9 + j) * 4, qForward)
+		}
+		assertTrue(
+			ah.hasSidewaysGazeInWindow(qCopy, vCopy, tLen, 0.0),
+			"31/125 frames (24.8% >= 15%) at -45 deg gaze must keep sideways shield active even after snapping forward",
+		)
+		// If CHEST has +45 deg appliedYaw compensating raw forward, HMD - CHEST_eff is -45 deg -> must also trigger sideways!
+		val vAllZero = FloatArray(tLen * 21)
+		for (i in 0 until tLen) putQ(vAllZero, i * 21 + 3, qForward)
+		assertTrue(
+			ah.hasSidewaysGazeInWindow(qCopy, vAllZero, tLen, -45.0),
+			"CHEST appliedYaw offset must count toward effective |HMD - CHEST| sideways gaze check",
+		)
+		assertFalse(
+			ah.hasSidewaysGazeInWindow(qCopy, vAllZero, tLen, 0.0),
+			"Pure forward gaze (0 deg) must NOT enable sideways shield",
+		)
+
+		// 2. Real 234658 replay: sustained -30..-69 deg monitor gaze must produce 0 false 90s vetoes on L_UA (idx=7)
+		val f2346 = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_234658.slimebin")
+		assumeTrue(f2346.exists(), "Local recording not present: ${f2346.path}")
+		val sl = Session10HardeningTest.loadSlimebinSlice(f2346, 0.0, 243.4, stride = 3)
+		val p3 = DoubleArray(3)
+		val strapLive = OnlineStrapSelfID()
+		strapLive.setNominalPriors(0.19991, 0.19991, 0.18464, 0.041122817, 0.41781, 0.50828, 0.31701, 0.26, 0.35)
+		strapLive.onMountingOrFullReset()
+		for (k in 1 until sl.t.size) {
+			val dt = (sl.t[k] - sl.t[k - 1]).coerceIn(0.002, 0.10)
+			p3[0] = sl.pHmd[k].x.toDouble()
+			p3[1] = sl.pHmd[k].y.toDouble()
+			p3[2] = sl.pHmd[k].z.toDouble()
+			strapLive.stepDirectGuarded(dt, sl.aWorldAll[k], sl.rAdjAll[k], p3, sl.qHmd[k])
+		}
+		val learned2346 = strapLive.exportOffsetsMap()
+		strapLive.loadWarmStart(learned2346)
+		strapLive.onMountingOrFullReset()
+		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val ahLive = AutoHeadingRecovery(strapLive, net)
+		val calYField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeYaw").apply { isAccessible = true }
+		val calIField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeInfo").apply { isAccessible = true }
+		val calLField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeLocked").apply { isAccessible = true }
+		val calChLField = AutoHeadingRecovery::class.java.getDeclaredField("calChLocked").apply { isAccessible = true }
+		val calChIField = AutoHeadingRecovery::class.java.getDeclaredField("calChInfo").apply { isAccessible = true }
+		val calLkField = AutoHeadingRecovery::class.java.getDeclaredField("calLocked").apply { isAccessible = true }
+		val calAcField = AutoHeadingRecovery::class.java.getDeclaredField("calAcRms").apply { isAccessible = true }
+		val elRField = AutoHeadingRecovery::class.java.getDeclaredField("elapsedSinceResetS").apply { isAccessible = true }
+		val cy = calYField.get(ahLive) as DoubleArray
+		val ci = calIField.get(ahLive) as DoubleArray
+		val cl = calLField.get(ahLive) as BooleanArray
+		val calDegReal = doubleArrayOf(+1.15, -3.74, -1.39, -2.32, +2.22, -2.90, -21.97, +18.76, -1.08)
+		val calInfReal = doubleArrayOf(329.7, 281.6, 333.6, 424.2, 890.6, 1127.3, 374.4, 388.2, 291.5)
+		for (e in 0 until 9) {
+			cy[e] = Math.toRadians(calDegReal[e])
+			ci[e] = calInfReal[e]
+			cl[e] = true
+		}
+		calChLField.setBoolean(ahLive, true)
+		calChIField.setDouble(ahLive, 500.0)
+		calLkField.setBoolean(ahLive, true)
+		calAcField.setDouble(ahLive, 0.438)
+		elRField.setDouble(ahLive, 1947.0)
+		ahLive.setAppliedYawDegForTest(doubleArrayOf(-17.5, -23.3, +9.2, -18.2, -9.3, +7.8, 0.0, -5.0, -15.0))
+
+		var last5 = -1e9
+		var last25 = -1e9
+		var nextInfer = sl.t[0] + 3.5
+		var maxLUaVetoClock = -1e9
+		for (k in 1 until sl.t.size) {
+			val dt = (sl.t[k] - sl.t[k - 1]).coerceIn(0.002, 0.10)
+			val ph = sl.pHmd[k]
+			p3[0] = ph.x.toDouble()
+			p3[1] = ph.y.toDouble()
+			p3[2] = ph.z.toDouble()
+			val qArr = Array(9) { j ->
+				val o = j * 4
+				Quaternion(sl.qAdjFlat[k][o + 3], sl.qAdjFlat[k][o], sl.qAdjFlat[k][o + 1], sl.qAdjFlat[k][o + 2]).unit()
+			}
+			strapLive.stepDirectGuarded(dt, sl.aWorldAll[k], sl.rAdjAll[k], p3, sl.qHmd[k])
+			val push5 = (sl.t[k] - last5) >= 0.195 || last5 < 0.0
+			if (push5) last5 = sl.t[k]
+			val push25 = (sl.t[k] - last25) >= 0.039 || last25 < 0.0
+			if (push25) last25 = sl.t[k]
+			ahLive.ingestDirect5HzAnd25Hz(qArr, ph, sl.qHmd[k], sl.pLHand[k], sl.qLHand[k], sl.pRHand[k], sl.qRHand[k], push5, push25, dt)
+			if (sl.t[k] >= nextInfer) {
+				nextInfer += 3.5
+				ahLive.runInferenceCycleOnce(0L, true)
+				maxLUaVetoClock = max(maxLUaVetoClock, ahLive.getLastSvfVetoClockSForTest()[7])
+			}
+		}
+		assertTrue(maxLUaVetoClock < 0.0, "234658 sustained sideways monitor gaze must NEVER fire 90 s L_UA veto (got vClk=$maxLUaVetoClock)")
 	}
 }

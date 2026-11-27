@@ -867,33 +867,56 @@ class HumanSkeleton(
 			hipTrackerBone.setRotation(yawRot)
 		}
 
+		// Extended spine and pelvis models (also recomputed post-AutoHeading)
+		applyExtendedSpineAndPelvis(
+			qHipYaw = IDENTITY,
+			qWaistYaw = IDENTITY,
+			qChestYaw = IDENTITY,
+			qLeftThighYaw = IDENTITY,
+			qRightThighYaw = IDENTITY,
+			fromPreAutoHeading = true,
+		)
+	}
+
+	private fun applyExtendedSpineAndPelvis(
+		qHipYaw: Quaternion,
+		qWaistYaw: Quaternion,
+		qChestYaw: Quaternion,
+		qLeftThighYaw: Quaternion,
+		qRightThighYaw: Quaternion,
+		fromPreAutoHeading: Boolean,
+	) {
+		val leftLegRot = leftUpperLegTracker?.let {
+			val q = it.getRotation()
+			if (qLeftThighYaw == IDENTITY) q else (qLeftThighYaw * q).unit()
+		} ?: IDENTITY
+		val rightLegRot = rightUpperLegTracker?.let {
+			val q = it.getRotation()
+			if (qRightThighYaw == IDENTITY) q else (qRightThighYaw * q).unit()
+		} ?: IDENTITY
+
+		var hipRecomputed = false
+
 		// Extended spine model
 		if (extendedSpineModel && hasSpineTracker) {
 			// Tries to guess missing lower spine trackers by interpolating rotations
 			if (waistTracker == null) {
 				getFirstAvailableTracker(chestTracker, upperChestTracker)?.let { chest ->
+					val chestRaw = chest.getRotation()
+					val chestRot = if (qChestYaw == IDENTITY) chestRaw else (qChestYaw * chestRaw).unit()
 					hipTracker?.let {
 						// Calculates waist from chest + hip
-						var hipRot = it.getRotation()
-						var chestRot = chest.getRotation()
+						val hipRaw = it.getRotation()
+						val hipRot = if (qHipYaw == IDENTITY) hipRaw else (qHipYaw * hipRaw).unit()
 
 						// Interpolate between the chest and the hip
-						chestRot = chestRot.interpQ(hipRot, waistFromChestHipAveraging)
-
-						// Set waist's rotation
-						waistBone.setRotation(chestRot)
+						waistBone.setRotation(chestRot.interpQ(hipRot, waistFromChestHipAveraging))
 					} ?: run {
 						if (hasKneeTrackers) {
 							// Calculates waist from chest + legs
-							var leftLegRot = leftUpperLegTracker?.getRotation() ?: IDENTITY
-							var rightLegRot = rightUpperLegTracker?.getRotation() ?: IDENTITY
-							var chestRot = chest.getRotation()
-
-							// Interpolate between the pelvis, averaged from the legs, and the chest
-							chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit()
-
-							// Set waist's rotation
-							waistBone.setRotation(chestRot)
+							waistBone.setRotation(
+								chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
+							)
 						}
 					}
 				}
@@ -901,22 +924,21 @@ class HumanSkeleton(
 			if (hipTracker == null && hasKneeTrackers) {
 				waistTracker?.let {
 					// Calculates hip from waist + legs
-					var leftLegRot = leftUpperLegTracker?.getRotation() ?: IDENTITY
-					var rightLegRot = rightUpperLegTracker?.getRotation() ?: IDENTITY
-					var waistRot = it.getRotation()
+					val waistRaw = it.getRotation()
+					var waistRot = if (qWaistYaw == IDENTITY) waistRaw else (qWaistYaw * waistRaw).unit()
 
-					// Interpolate between the pelvis, averaged from the legs, and the chest
+					// Interpolate between the pelvis, averaged from the legs, and the waist
 					waistRot = waistRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
 
 					// Set hip rotation
 					hipBone.setRotation(waistRot)
 					hipTrackerBone.setRotation(waistRot)
+					hipRecomputed = true
 				} ?: run {
 					getFirstAvailableTracker(chestTracker, upperChestTracker)?.let {
 						// Calculates hip from chest + legs
-						var leftLegRot = leftUpperLegTracker?.getRotation() ?: IDENTITY
-						var rightLegRot = rightUpperLegTracker?.getRotation() ?: IDENTITY
-						var chestRot = it.getRotation()
+						val chestRaw = it.getRotation()
+						var chestRot = if (qChestYaw == IDENTITY) chestRaw else (qChestYaw * chestRaw).unit()
 
 						// Interpolate between the pelvis, averaged from the legs, and the chest
 						chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
@@ -924,6 +946,7 @@ class HumanSkeleton(
 						// Set hip rotation
 						hipBone.setRotation(chestRot)
 						hipTrackerBone.setRotation(chestRot)
+						hipRecomputed = true
 					}
 				}
 			}
@@ -931,9 +954,21 @@ class HumanSkeleton(
 
 		// Extended pelvis model
 		if (extendedPelvisModel && hasKneeTrackers && hipTracker == null) {
-			val leftLegRot = leftUpperLegTracker?.getRotation() ?: IDENTITY
-			val rightLegRot = rightUpperLegTracker?.getRotation() ?: IDENTITY
-			val hipRot = hipBone.getLocalRotation()
+			val hipRot = if (fromPreAutoHeading || hipRecomputed || !hasSpineTracker) {
+				if (fromPreAutoHeading) {
+					hipBone.getLocalRotation()
+				} else {
+					(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
+				}
+			} else {
+				val baseTr = getFirstAvailableTracker(waistTracker, chestTracker, upperChestTracker)
+				if (baseTr != null) {
+					val baseYaw = if (baseTr === waistTracker) qWaistYaw else qChestYaw
+					if (baseYaw == IDENTITY) baseTr.getRotation() else (baseYaw * baseTr.getRotation()).unit()
+				} else {
+					(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
+				}
+			}
 
 			val extendedPelvisRot = extendedPelvisYawRoll(leftLegRot, rightLegRot, hipRot)
 
@@ -946,11 +981,90 @@ class HumanSkeleton(
 			// Set new hip rotation
 			hipBone.setRotation(newHipRot)
 			hipTrackerBone.setRotation(newHipRot)
+			hipRecomputed = true
 		}
 
-		// Set left and right hip rotations to the hip's
-		leftHipBone.setRotation(hipBone.getLocalRotation())
-		rightHipBone.setRotation(hipBone.getLocalRotation())
+		if (fromPreAutoHeading || hipRecomputed) {
+			// Set left and right hip rotations to the hip's
+			leftHipBone.setRotation(hipBone.getLocalRotation())
+			rightHipBone.setRotation(hipBone.getLocalRotation())
+		}
+	}
+
+	private fun applyExtendedKneeLeg(
+		upperLegBone: Bone,
+		kneeTrackerBone: Bone,
+		upperLegTracker: Tracker?,
+		lowerLegTracker: Tracker?,
+		qUpperYaw: Quaternion,
+		qLowerYaw: Quaternion,
+		onlyIfRotated: Boolean = false,
+	) {
+		if (!extendedKneeModel) return
+		if (onlyIfRotated && qUpperYaw == IDENTITY && qLowerYaw == IDENTITY) return
+		val upper = upperLegTracker ?: return
+		val lower = lowerLegTracker ?: return
+		val upperRaw = upper.getRotation()
+		val lowerRaw = lower.getRotation()
+		val upperRot = if (qUpperYaw == IDENTITY) upperRaw else (qUpperYaw * upperRaw).unit()
+		val lowerRot = if (qLowerYaw == IDENTITY) lowerRaw else (qLowerYaw * lowerRaw).unit()
+		val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
+
+		upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
+		kneeTrackerBone.setRotation(upperRot.interpR(extendedRot, kneeTrackerAnkleAveraging))
+	}
+
+	internal fun isExtendedKneeActiveForLeg(isLeft: Boolean): Boolean = if (isLeft) {
+		extendedKneeModel && leftUpperLegTracker != null && leftLowerLegTracker != null
+	} else {
+		extendedKneeModel && rightUpperLegTracker != null && rightLowerLegTracker != null
+	}
+
+	internal fun recomputeExtendedModelsPostAutoHeading(
+		qHipYaw: Quaternion,
+		qWaistYaw: Quaternion,
+		qChestYaw: Quaternion,
+		qLeftThighYaw: Quaternion,
+		qRightThighYaw: Quaternion,
+		qLeftShinYaw: Quaternion,
+		qRightShinYaw: Quaternion,
+	) {
+		if (pauseTracking) return
+		if (hasSpineTracker && (extendedSpineModel || extendedPelvisModel)) {
+			val anySpineOrThighYaw = (qHipYaw != IDENTITY) ||
+				(qWaistYaw != IDENTITY) ||
+				(qChestYaw != IDENTITY) ||
+				(qLeftThighYaw != IDENTITY) ||
+				(qRightThighYaw != IDENTITY)
+			if (anySpineOrThighYaw) {
+				applyExtendedSpineAndPelvis(
+					qHipYaw = qHipYaw,
+					qWaistYaw = qWaistYaw,
+					qChestYaw = qChestYaw,
+					qLeftThighYaw = qLeftThighYaw,
+					qRightThighYaw = qRightThighYaw,
+					fromPreAutoHeading = false,
+				)
+			}
+		}
+		applyExtendedKneeLeg(
+			leftUpperLegBone,
+			leftKneeTrackerBone,
+			leftUpperLegTracker,
+			leftLowerLegTracker,
+			qLeftThighYaw,
+			qLeftShinYaw,
+			onlyIfRotated = true,
+		)
+		applyExtendedKneeLeg(
+			rightUpperLegBone,
+			rightKneeTrackerBone,
+			rightUpperLegTracker,
+			rightLowerLegTracker,
+			qRightThighYaw,
+			qRightShinYaw,
+			onlyIfRotated = true,
+		)
 	}
 
 	/**
@@ -996,20 +1110,14 @@ class HumanSkeleton(
 		footTrackerBone.setRotation(legRot)
 
 		// Extended knee model
-		if (extendedKneeModel) {
-			upperLegTracker?.let { upper ->
-				lowerLegTracker?.let { lower ->
-					// Averages the upper leg's rotation with the local lower leg's
-					// pitch and roll and apply to the tracker node.
-					val upperRot = upper.getRotation()
-					val lowerRot = lower.getRotation()
-					val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
-
-					upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
-					kneeTrackerBone.setRotation(upperRot.interpR(extendedRot, kneeTrackerAnkleAveraging))
-				}
-			}
-		}
+		applyExtendedKneeLeg(
+			upperLegBone,
+			kneeTrackerBone,
+			upperLegTracker,
+			lowerLegTracker,
+			IDENTITY,
+			IDENTITY,
+		)
 	}
 
 	/**

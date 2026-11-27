@@ -120,6 +120,9 @@ class AutoHeadingRecovery(
 		const val COM_CH_MAX_AGREE_DEG = 10.0
 		const val COM_CH_SOLO_MIN_R = 0.95
 		const val COM_CH_SOLO_MIN_INFO = 120.0
+		const val SIDEWAYS_GAZE_THRESH_DEG = 25.0
+		const val SIDEWAYS_GAZE_FRAC_MIN = 0.15
+		const val SIDEWAYS_GAZE_WINDOW_FRAMES = 125 // 25 s @ 5 Hz
 		private const val DEG_TO_RAD = PI / 180.0
 		private const val RAD_TO_DEG = 180.0 / PI
 
@@ -2311,6 +2314,7 @@ class AutoHeadingRecovery(
 				Svf4HeadingResult(DoubleArray(NUM_IMUS), BooleanArray(NUM_IMUS), DoubleArray(NUM_IMUS), 0.0, 0.0, 0.0, 0.0)
 			}
 
+			val sidewaysGazeActive = hasSidewaysGazeInWindow(wsQ, wsV, effTLen, appliedYawDeg[IkDefaults.IMU_CHEST])
 			val effCalAc = if (calLocked) calAcRms else svf.tstAcRms
 			val svfBandActive = (effCalAc in 0.20..1.25) && (svf.tstAcRms in 0.20..1.25) && (svf.meanEdgeR >= 0.85)
 			edgeLocalOpposeBuf.fill(false)
@@ -2319,14 +2323,20 @@ class AutoHeadingRecovery(
 					val infK = if (k == 0) svf.chInfo else svf.nodeInfo[k]
 					val accValidK = svf.maskObs[k] && (infK >= MIN_EDGE_INFO)
 					if (accValidK) {
-						if (abs(wrapDeg(ori.corObsDeg[k] - svf.corObsDeg[k])) > 8.0) {
-							lastSvfVetoClockS[k] = nowRingS
+						val gapDeg = abs(wrapDeg(ori.corObsDeg[k] - svf.corObsDeg[k]))
+						if (gapDeg > 8.0) {
+							val isExtremeOpp = gapDeg > 25.0 || ((ori.corObsDeg[k] * svf.corObsDeg[k] < 0.0) && gapDeg > 16.0)
+							if (!sidewaysGazeActive || isExtremeOpp) {
+								lastSvfVetoClockS[k] = nowRingS
+							}
 						} else {
 							lastSvfVetoClockS[k] = -1e9
 						}
 					}
 				}
 				// Preserve local edge-relative SVF4 veto even behind a weakly-excited or masked node without blaming CHEST on torso chords.
+				// Shield moderate/same-sign 90 s veto latch during sustained sideways gaze (> 25 deg |HMD - CHEST|),
+				// while keeping the instantaneous single-cycle edgeLocalOppose guard active on the current step.
 				for (ed in OnlineStrapSelfID.ALL_EDGES) {
 					if (!isEdgeActiveForTopology(ed.index, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap)) continue
 					if (ed.index == IkDefaults.EDGE_HIP_CHEST_DIRECT && !dropWaistSnap && svf.edgeOk[0]) continue
@@ -2338,9 +2348,13 @@ class AutoHeadingRecovery(
 						}
 						val relOri = wrapDeg(ori.corObsDeg[ed.child] - ori.corObsDeg[ed.parent])
 						val relSvf = wrapDeg(svf.dNetRad[ed.index] * RAD_TO_DEG)
-						if (abs(wrapDeg(relOri - relSvf)) > 8.0) {
+						val relGap = abs(wrapDeg(relOri - relSvf))
+						if (relGap > 8.0) {
 							edgeLocalOpposeBuf[oppNode] = true
-							lastSvfVetoClockS[oppNode] = nowRingS
+							val isExtremeRel = relGap > 25.0 || ((relOri * relSvf < 0.0) && relGap > 16.0)
+							if (!sidewaysGazeActive || isExtremeRel) {
+								lastSvfVetoClockS[oppNode] = nowRingS
+							}
 						} else if (!svf.maskObs[oppNode]) {
 							lastSvfVetoClockS[oppNode] = -1e9
 						}
@@ -2398,6 +2412,47 @@ class AutoHeadingRecovery(
 		}
 		lastSnapshot = buildSnapshot()
 		return lastSnapshot
+	}
+
+	internal fun hasSidewaysGazeInWindow(
+		qCopy: FloatArray,
+		vCopy: FloatArray,
+		tLen: Int,
+		chestAppliedDeg: Double,
+	): Boolean {
+		if (tLen <= 0) return false
+		val start = max(0, tLen - SIDEWAYS_GAZE_WINDOW_FRAMES)
+		var validCnt = 0
+		var sideCnt = 0
+		var latestAbsGaze = 0.0
+		for (i in start until tLen) {
+			val hOff = i * 21 + 3
+			val hx = vCopy[hOff].toDouble()
+			val hy = vCopy[hOff + 1].toDouble()
+			val hz = vCopy[hOff + 2].toDouble()
+			val hw = vCopy[hOff + 3].toDouble()
+			val hfx = -2.0 * (hx * hz + hw * hy)
+			val hfz = -(1.0 - 2.0 * (hx * hx + hy * hy))
+			if (hfx * hfx + hfz * hfz < 0.03) continue
+
+			val cOff = (i * NUM_IMUS + IkDefaults.IMU_CHEST) * 4
+			val cx = qCopy[cOff].toDouble()
+			val cy = qCopy[cOff + 1].toDouble()
+			val cz = qCopy[cOff + 2].toDouble()
+			val cw = qCopy[cOff + 3].toDouble()
+			val cfx = -2.0 * (cx * cz + cw * cy)
+			val cfz = -(1.0 - 2.0 * (cx * cx + cy * cy))
+			if (cfx * cfx + cfz * cfz < 0.03) continue
+
+			val hmdYaw = atan2(-hfx, -hfz) * RAD_TO_DEG
+			val chYaw = atan2(-cfx, -cfz) * RAD_TO_DEG + chestAppliedDeg
+			val absGaze = abs(wrapDeg(hmdYaw - chYaw))
+			latestAbsGaze = absGaze
+			validCnt++
+			if (absGaze > SIDEWAYS_GAZE_THRESH_DEG) sideCnt++
+		}
+		if (validCnt == 0) return false
+		return latestAbsGaze > SIDEWAYS_GAZE_THRESH_DEG || (sideCnt.toDouble() / validCnt) >= SIDEWAYS_GAZE_FRAC_MIN
 	}
 
 	private fun isHmdOffHead(
@@ -2862,11 +2917,15 @@ class AutoHeadingRecovery(
 		rotateBoneYaw(skeleton.upperChestBone, 2)
 		rotateBoneYaw(skeleton.chestTrackerBone, 2)
 
-		// 3, 4: L_THIGH, R_THIGH
+		// 3, 4: L_THIGH, R_THIGH (recompute extendedKneeTrackerBone post-AutoHeading from yaw-corrected thigh + shin)
 		rotateBoneYaw(skeleton.leftUpperLegBone, 3)
-		rotateBoneYaw(skeleton.leftKneeTrackerBone, 3)
+		if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
+			rotateBoneYaw(skeleton.leftKneeTrackerBone, 3)
+		}
 		rotateBoneYaw(skeleton.rightUpperLegBone, 4)
-		rotateBoneYaw(skeleton.rightKneeTrackerBone, 4)
+		if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
+			rotateBoneYaw(skeleton.rightKneeTrackerBone, 4)
+		}
 
 		// 5, 6: L_SHIN, R_SHIN (+ foot if no dedicated foot tracker)
 		rotateBoneYaw(skeleton.leftLowerLegBone, 5)
@@ -2895,6 +2954,16 @@ class AutoHeadingRecovery(
 				rotateBoneYaw(skeleton.rightLowerArmBone, 8)
 			}
 		}
+
+		skeleton.recomputeExtendedModelsPostAutoHeading(
+			qHipYaw = getYawQuat(0),
+			qWaistYaw = getYawQuat(if (skeleton.waistTracker != null) 1 else 0),
+			qChestYaw = getYawQuat(2),
+			qLeftThighYaw = getYawQuat(3),
+			qRightThighYaw = getYawQuat(4),
+			qLeftShinYaw = getYawQuat(5),
+			qRightShinYaw = getYawQuat(6),
+		)
 	}
 
 	private fun getYawQuat(imuIdx: Int): Quaternion {

@@ -1480,4 +1480,57 @@ class PhysicsProportionsCalibratorTest {
 			assertTrue(peaks[ri] < 0.8, "zpSvf4 d2 mismatch @ $fs Hz: ${peaks[ri]}")
 		}
 	}
+
+	@Test
+	fun testReal231106Calib1PerBoutPlanarThighSolve9Of9AndNegativeGuards() {
+		val f2311 = File(SESSIONS_DIR, "rec_2026-11-26_231106.slimebin")
+		assumeTrue(f2311.exists(), "Local recording not present: ${f2311.path}")
+
+		val hpmRaw = HumanPoseManager(emptyList(), RAW_DEFAULT)
+
+		// Bug #4: 231106 Calib #1 (10.459..71.1 s) has Squat #1 cleanly planar (31.9) and Squat #2 twisted > 120 deg,
+		// which collapsed pooled thigh planarity to 2.3..2.9 and skipped L/R_UPPER_LEG (7/9). Per-bout planar
+		// fallback must solve full 9/9 cleanly without railing while keeping negative guards rejected.
+		val sCal1 = loadSliceFullRate(f2311, 10.459, 71.1, stride = 1)
+		val cal1 = PhysicsProportionsCalibrator()
+		feedSliceV2(cal1, sCal1)
+		val res1 = cal1.stopAndSolve(hpmRaw, yFloorM = 0.0)
+		println(
+			"[231106 Calib #1] ok=${res1.ok} mnt=${res1.mountingAppliedCount}/9 " +
+				"eye=${"%.2f".format(res1.eyeHeightCm)} arms=${res1.armsSolved} msg=${res1.message}",
+		)
+		assertTrue(res1.ok, "231106 Calib #1 must solve cleanly: ${res1.message}")
+		assertEquals(9, res1.mountingAppliedCount, "231106 Calib #1 must solve full 9/9 trackers, summary=${res1.mountingSummary}")
+		assertNotRailed(res1, "231106_cal1")
+		assertTrue(res1.eyeHeightCm in 150.0..179.0, "231106 Calib #1 eye=${res1.eyeHeightCm}")
+
+		val sCal2 = loadSliceFullRate(f2311, 87.767, 167.653, stride = 1)
+		val cal2 = PhysicsProportionsCalibrator()
+		feedSliceV2(cal2, sCal2)
+		val res2 = cal2.stopAndSolve(hpmRaw, yFloorM = 0.0)
+		assertTrue(res2.ok, "231106 Calib #2 must solve cleanly: ${res2.message}")
+		assertEquals(9, res2.mountingAppliedCount, "231106 Calib #2 must solve full 9/9 trackers")
+		assertNotRailed(res2, "231106_cal2")
+
+		// Verify all multi-heading / knee-lift / seated negative guards remain strictly REJECTED
+		val negCases = listOf(
+			Triple("rec_2026-11-23_095645.slimebin", 0.0, 61.7),
+			Triple("rec_2026-11-23_102938.slimebin", 175.0, 205.0),
+			Triple("rec_2026-11-23_230708.slimebin", 345.0, 420.0),
+			Triple("rec_2026-11-24_032604.slimebin", 0.0, 220.0),
+			Triple("rec_2026-11-25_031027.slimebin", 120.0, 280.0),
+			Triple("rec_2026-11-25_043013.slimebin", 0.0, 75.0),
+			Triple("rec_2026-11-25_072652.slimebin", 1430.0, 1620.0),
+		)
+		for ((fn, t0, t1) in negCases) {
+			val file = File(SESSIONS_DIR, fn)
+			if (!file.exists()) continue
+			val sl = loadSliceFullRate(file, t0, t1, stride = 1)
+			val cal = PhysicsProportionsCalibrator()
+			feedSliceV2(cal, sl)
+			val res = cal.stopAndSolve(hpmRaw, yFloorM = 0.0)
+			assertFalse(res.ok, "Negative guard $fn [$t0..$t1] MUST stay rejected!")
+			assertTrue(res.proposedMeters.isEmpty())
+		}
+	}
 }
