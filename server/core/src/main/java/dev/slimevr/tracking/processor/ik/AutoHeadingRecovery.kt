@@ -2893,7 +2893,59 @@ class AutoHeadingRecovery(
 	 * Pure unit-quaternion rotations only -> 0.000 mm bone stretch!
 	 */
 	fun applyDownstreamToSkeleton(skeleton: HumanSkeleton) {
-		if (!isApplyingLive() || skeleton.getPauseTracking()) return
+		if (!applyDownstreamBonesOnly(skeleton)) return
+		skeleton.recomputeExtendedModelsPostAutoHeading(
+			qHipYaw = getYawQuat(0),
+			qWaistYaw = getYawQuat(if (skeleton.waistTracker != null) 1 else 0),
+			qChestYaw = getYawQuat(2),
+			qLeftThighYaw = getYawQuat(3),
+			qRightThighYaw = getYawQuat(4),
+			qLeftShinYaw = getYawQuat(5),
+			qRightShinYaw = getYawQuat(6),
+		)
+	}
+
+	/**
+	 * Shared strictly-downstream coordinator: applies AutoHeading yaw to direct tracker bones,
+	 * optionally runs causal [LivePoseDisagreementGuard], and recomputes extended spine/pelvis/knee
+	 * models using the stabilized rotations so downstream IK sees consistent cleaned bones.
+	 */
+	@JvmOverloads
+	fun applyDownstreamWithPoseGuard(
+		skeleton: HumanSkeleton,
+		poseGuard: LivePoseDisagreementGuard,
+		strapSelfId: OnlineStrapSelfID? = null,
+		nowNs: Long = System.nanoTime(),
+		runPoseGuard: Boolean = true,
+	) {
+		if (skeleton.getPauseTracking()) return
+		val ahApplied = applyDownstreamBonesOnly(skeleton)
+		if (runPoseGuard) {
+			poseGuard.update(skeleton, strapSelfId, this, nowNs)
+		}
+		if (ahApplied || poseGuard.latestDampedCount > 0) {
+			val zero = Quaternion.IDENTITY
+			val useAh = ahApplied && isApplyingLive()
+			skeleton.recomputeExtendedModelsPostAutoHeading(
+				qHipYaw = if (useAh) getYawQuat(0) else zero,
+				qWaistYaw = if (useAh) getYawQuat(if (skeleton.waistTracker != null) 1 else 0) else zero,
+				qChestYaw = if (useAh) getYawQuat(2) else zero,
+				qLeftThighYaw = if (useAh) getYawQuat(3) else zero,
+				qRightThighYaw = if (useAh) getYawQuat(4) else zero,
+				qLeftShinYaw = if (useAh) getYawQuat(5) else zero,
+				qRightShinYaw = if (useAh) getYawQuat(6) else zero,
+				poseGuard = if (poseGuard.latestDampedCount > 0) poseGuard else null,
+			)
+		}
+	}
+
+	/**
+	 * Applies AutoHeading yaw strictly to direct tracker-driven bones and returns `true`
+	 * if any yaw delta was non-zero, letting the caller run extended model recomputation
+	 * AFTER downstream [LivePoseDisagreementGuard].
+	 */
+	internal fun applyDownstreamBonesOnly(skeleton: HumanSkeleton): Boolean {
+		if (!isApplyingLive() || skeleton.getPauseTracking()) return false
 		var anyNonZero = false
 		for (i in 0 until NUM_IMUS) {
 			if (abs(appliedYawRad[i]) > 1e-5f) {
@@ -2901,7 +2953,7 @@ class AutoHeadingRecovery(
 				break
 			}
 		}
-		if (!anyNonZero) return
+		if (!anyNonZero) return false
 
 		// 0: HIP
 		rotateBoneYaw(skeleton.hipBone, 0)
@@ -2955,18 +3007,10 @@ class AutoHeadingRecovery(
 			}
 		}
 
-		skeleton.recomputeExtendedModelsPostAutoHeading(
-			qHipYaw = getYawQuat(0),
-			qWaistYaw = getYawQuat(if (skeleton.waistTracker != null) 1 else 0),
-			qChestYaw = getYawQuat(2),
-			qLeftThighYaw = getYawQuat(3),
-			qRightThighYaw = getYawQuat(4),
-			qLeftShinYaw = getYawQuat(5),
-			qRightShinYaw = getYawQuat(6),
-		)
+		return true
 	}
 
-	private fun getYawQuat(imuIdx: Int): Quaternion {
+	internal fun getYawQuat(imuIdx: Int): Quaternion {
 		val rad = appliedYawRad[imuIdx]
 		if (rad != cachedYawRad[imuIdx]) {
 			cachedYawRad[imuIdx] = rad

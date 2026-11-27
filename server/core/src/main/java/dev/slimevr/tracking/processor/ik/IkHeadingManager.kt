@@ -45,6 +45,15 @@ class IkHeadingManager(
 		val warmStartStraps: Boolean,
 		val proportionsPromptDismissed: Boolean,
 		val lowImpactScheduling: Boolean,
+		val poseDisagreementGuardEnabled: Boolean = true,
+	)
+
+	data class PoseDisagreementGuardView(
+		val enabled: Boolean,
+		val active: Boolean,
+		val minW: Double,
+		val dampedCount: Int,
+		val dampedNode: String?,
 	)
 
 	data class RigidSpineView(
@@ -102,6 +111,7 @@ class IkHeadingManager(
 		val autoHeading: AutoHeadingRecovery.HeadingSnapshot,
 		val strapSelfId: OnlineStrapSelfID.StrapSnapshot,
 		val rigidSpineIk: RigidSpineView,
+		val poseDisagreementGuard: PoseDisagreementGuardView,
 		val proportions: ProportionsView,
 		val recorder: RecorderView,
 		val mounting: ContinuousMountingCalibrator.MountingSnapshot,
@@ -111,6 +121,17 @@ class IkHeadingManager(
 	companion object {
 		private const val SNAPSHOT_INTERVAL_NS = 250_000_000L // 4 Hz
 		private const val RAD_TO_DEG = 180.0 / PI
+		private val POSE_GUARD_NODE_LABELS = arrayOf(
+			"HIP",
+			"WAIST",
+			"CHEST",
+			"L_THIGH",
+			"R_THIGH",
+			"L_SHIN",
+			"R_SHIN",
+			"L_UA",
+			"R_UA",
+		)
 
 		private fun defaultConfigPath(skeleton: HumanSkeleton): Path {
 			val srv = skeleton.humanPoseManager.server
@@ -128,7 +149,12 @@ class IkHeadingManager(
 	val configManager = IkHeadingConfigManager(configPath)
 	val strapSelfId = OnlineStrapSelfID()
 	val autoHeading = AutoHeadingRecovery(strapSelfId)
-	val analyticalSpine = AnalyticalSmoothSpine(skeleton, autoHeadingProvider = { autoHeading })
+	val poseDisagreementGuard = LivePoseDisagreementGuard()
+	val analyticalSpine = AnalyticalSmoothSpine(
+		skeleton,
+		autoHeadingProvider = { autoHeading },
+		poseGuardProvider = { poseDisagreementGuard },
+	)
 	val hmdRecenterGuard = HmdRecenterGuard()
 	val proportions = PhysicsProportionsCalibrator()
 	val mounting = ContinuousMountingCalibrator()
@@ -203,6 +229,7 @@ class IkHeadingManager(
 		strapSelfId.enabled = cfg.strapAdaptationEnabled
 		spineIkMode = IkHeadingConfig.sanitizeSpineMode(cfg.spineIkMode)
 		analyticalSpine.enabled = cfg.rigidSpineIkEnabled
+		poseDisagreementGuard.enabled = cfg.poseDisagreementGuardEnabled
 	}
 
 	/**
@@ -228,9 +255,13 @@ class IkHeadingManager(
 
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
+			poseDisagreementGuard.reset()
 			return
 		}
-		val anyCustomEnabled = autoHeading.enabled || strapSelfId.enabled || analyticalSpine.enabled
+		val anyCustomEnabled = autoHeading.enabled ||
+			strapSelfId.enabled ||
+			analyticalSpine.enabled ||
+			poseDisagreementGuard.enabled
 		if (anyCustomEnabled) {
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
 			val bodyTrackers = fillBodyTrackersScratch()
@@ -238,8 +269,12 @@ class IkHeadingManager(
 			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
 				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				autoHeading.onPlayspaceYawShift()
+				poseDisagreementGuard.onYawOrRecenterReset()
 			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
 				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+				poseDisagreementGuard.onYawOrRecenterReset()
+			} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
+				poseDisagreementGuard.onYawOrRecenterReset()
 			}
 		} else {
 			hmdRecenterGuard.reset()
@@ -281,12 +316,21 @@ class IkHeadingManager(
 	}
 
 	/**
-	 * Strictly downstream AutoHeading yaw application called right AFTER `updateTransforms()`
-	 * and BEFORE `updateBones()` and `applySpineIk()`.
+	 * Strictly downstream AutoHeading yaw + causal Pose Disagreement Guard application called
+	 * right AFTER `updateTransforms()` and BEFORE `updateBones()` and `applySpineIk()`.
 	 */
-	fun applyAutoHeadingDownstream() {
-		if (skeleton.getPauseTracking()) return
-		autoHeading.applyDownstreamToSkeleton(skeleton)
+	fun applyAutoHeadingDownstream(nowNs: Long = System.nanoTime()) {
+		autoHeading.applyDownstreamWithPoseGuard(
+			skeleton = skeleton,
+			poseGuard = poseDisagreementGuard,
+			strapSelfId = strapSelfId,
+			nowNs = nowNs,
+			runPoseGuard = !hmdRecenterGuard.isStabilizing,
+		)
+	}
+
+	fun onUnpauseTracking() {
+		poseDisagreementGuard.reset()
 	}
 
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {
@@ -319,6 +363,7 @@ class IkHeadingManager(
 	fun onFullReset() {
 		strapSelfId.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
+		poseDisagreementGuard.reset()
 		analyticalSpine.reset()
 		mounting.clearLastResult()
 		latestSnapshot = buildSnapshot()
@@ -331,6 +376,7 @@ class IkHeadingManager(
 	private fun onMountingReset(clearMountingResult: Boolean) {
 		strapSelfId.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
+		poseDisagreementGuard.reset()
 		analyticalSpine.reset()
 		if (clearMountingResult) {
 			mounting.clearLastResult()
@@ -341,6 +387,7 @@ class IkHeadingManager(
 	fun onYawReset() {
 		strapSelfId.onYawReset()
 		autoHeading.onUserReset()
+		poseDisagreementGuard.onYawOrRecenterReset()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -353,6 +400,7 @@ class IkHeadingManager(
 		val paused = pausedByAutoBone || pausedByMounting
 		analyticalSpine.pausedForAutoBone = paused
 		autoHeading.setPausedForCalibrationState(paused)
+		poseDisagreementGuard.pausedForCalibration = paused
 	}
 
 	fun updateConfigPatch(
@@ -363,6 +411,7 @@ class IkHeadingManager(
 		proportionsPromptDismissed: Boolean? = null,
 		lowImpactScheduling: Boolean? = null,
 		spineIkMode: String? = null,
+		poseDisagreementGuardEnabled: Boolean? = null,
 	): IkStatusSnapshot {
 		val updated = configManager.update { cfg ->
 			if (autoHeadingEnabled != null) cfg.autoHeadingEnabled = autoHeadingEnabled
@@ -372,6 +421,7 @@ class IkHeadingManager(
 			if (proportionsPromptDismissed != null) cfg.proportionsPromptDismissed = proportionsPromptDismissed
 			if (lowImpactScheduling != null) cfg.lowImpactScheduling = lowImpactScheduling
 			if (spineIkMode != null) cfg.spineIkMode = IkHeadingConfig.sanitizeSpineMode(spineIkMode)
+			if (poseDisagreementGuardEnabled != null) cfg.poseDisagreementGuardEnabled = poseDisagreementGuardEnabled
 		}
 		applyConfigToModules(updated)
 		return forceRefreshSnapshot()
@@ -511,6 +561,12 @@ class IkHeadingManager(
 			200.0
 		}
 		val rec = skeleton.highRateRecorder
+		val pgSlot = poseDisagreementGuard.latestDampedSlot
+		val pgActive = poseDisagreementGuard.enabled &&
+			!poseDisagreementGuard.pausedForCalibration &&
+			poseDisagreementGuard.latestDampedCount > 0 &&
+			poseDisagreementGuard.latestMinW < 0.999
+		val pgNode = if (pgSlot in POSE_GUARD_NODE_LABELS.indices) POSE_GUARD_NODE_LABELS[pgSlot] else null
 		return IkStatusSnapshot(
 			schemaVersion = 1,
 			serverVersion = HighRateRecorder.serverVersion,
@@ -523,6 +579,7 @@ class IkHeadingManager(
 				warmStartStraps = cfg.warmStartStraps,
 				proportionsPromptDismissed = cfg.proportionsPromptDismissed,
 				lowImpactScheduling = cfg.lowImpactScheduling,
+				poseDisagreementGuardEnabled = cfg.poseDisagreementGuardEnabled,
 			),
 			autoHeading = ahSnap,
 			strapSelfId = stSnap,
@@ -534,6 +591,13 @@ class IkHeadingManager(
 				lastStepMs = analyticalSpine.lastStepMs,
 				fsHz = measuredFs,
 				latestDeltasDeg = deltasDeg,
+			),
+			poseDisagreementGuard = PoseDisagreementGuardView(
+				enabled = poseDisagreementGuard.enabled,
+				active = pgActive,
+				minW = poseDisagreementGuard.latestMinW,
+				dampedCount = poseDisagreementGuard.latestDampedCount,
+				dampedNode = pgNode,
 			),
 			proportions = ProportionsView(
 				status = propSnap.status,

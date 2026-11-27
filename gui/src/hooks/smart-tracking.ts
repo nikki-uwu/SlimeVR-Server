@@ -11,6 +11,15 @@ export interface IkConfigView {
   warmStartStraps: boolean;
   proportionsPromptDismissed: boolean;
   lowImpactScheduling: boolean;
+  poseDisagreementGuardEnabled?: boolean;
+}
+
+export interface PoseDisagreementGuardView {
+  enabled: boolean;
+  active: boolean;
+  minW: number;
+  dampedCount: number;
+  dampedNode?: string | null;
 }
 
 export interface AutoHeadingSnapshot {
@@ -174,6 +183,7 @@ export interface IkStatusSnapshot {
   autoHeading: AutoHeadingSnapshot;
   strapSelfId: StrapSelfIdSnapshot;
   rigidSpineIk: RigidSpineView;
+  poseDisagreementGuard?: PoseDisagreementGuardView;
   proportions: ProportionsView;
   recorder: RecorderView;
   mounting?: MountingStatus;

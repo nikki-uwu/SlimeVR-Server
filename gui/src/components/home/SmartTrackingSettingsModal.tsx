@@ -21,7 +21,14 @@ export function SmartTrackingSettingsModal({
 
   if (!status) return null;
 
-  const { config, strapSelfId, proportions } = status;
+  const { config, strapSelfId, proportions, poseDisagreementGuard } = status;
+  const poseGuardEnabled = config.poseDisagreementGuardEnabled ?? true;
+  const poseGuardActive = poseGuardEnabled && !!poseDisagreementGuard?.active;
+  const poseGuardStatusText = !poseGuardEnabled
+    ? l10n.getString('home-smart_tracking-status-off')
+    : poseGuardActive
+      ? `${l10n.getString('home-smart_tracking-status-active')} · ${poseDisagreementGuard?.dampedNode ?? 'IMU'} (w=${poseDisagreementGuard!.minW.toFixed(2)})`
+      : `${l10n.getString('home-smart_tracking-status-standby')} (w=${(poseDisagreementGuard?.minW ?? 1).toFixed(2)})`;
   const isCalibrated = proportions.status === 'CALIBRATED';
   const eyeHeightCm = proportions.eyeHeightCm ?? proportions.currentHeightCm;
   const fullHeightCm = proportions.estimatedFullHeightCm ?? eyeHeightCm / 0.936;
@@ -122,6 +129,57 @@ export function SmartTrackingSettingsModal({
               id="home-smart_tracking-proportions-calibrate"
             />
           </div>
+        </div>
+
+        {/* Pose Disagreement Guard */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <Typography
+              variant="section-title"
+              id="home-smart_tracking-settings-pose_guard"
+            />
+            <span
+              className={
+                !poseGuardEnabled
+                  ? 'inline-flex items-center gap-1.5 text-standard-bold text-background-10 bg-background-70 rounded-md px-2 py-0.5'
+                  : poseGuardActive
+                    ? 'inline-flex items-center gap-1.5 text-standard-bold text-status-warning bg-status-warning bg-opacity-20 rounded-md px-2 py-0.5'
+                    : 'inline-flex items-center gap-1.5 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5'
+              }
+            >
+              <span
+                className={
+                  !poseGuardEnabled
+                    ? 'w-2 h-2 rounded-full bg-background-30'
+                    : poseGuardActive
+                      ? 'w-2 h-2 rounded-full bg-status-warning animate-pulse'
+                      : 'w-2 h-2 rounded-full bg-status-success'
+                }
+              />
+              {poseGuardStatusText}
+            </span>
+          </div>
+          <CheckboxInternal
+            name="smartTracking.poseDisagreementGuardEnabled"
+            variant="toggle"
+            outlined
+            color="secondary"
+            checked={poseGuardEnabled}
+            disabled={busy}
+            label={l10n.getString(
+              'home-smart_tracking-settings-pose_guard_toggle'
+            )}
+            onChange={async (e) => {
+              setBusy(true);
+              try {
+                await updateConfig({
+                  poseDisagreementGuardEnabled: e.currentTarget.checked,
+                });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
         </div>
 
         {/* Low-impact background scheduling */}

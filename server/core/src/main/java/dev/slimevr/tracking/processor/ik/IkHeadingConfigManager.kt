@@ -24,6 +24,7 @@ data class IkHeadingConfig(
 	var warmStartStraps: Boolean = true,
 	var proportionsPromptDismissed: Boolean = false,
 	var lowImpactScheduling: Boolean = true,
+	var poseDisagreementGuardEnabled: Boolean = true,
 	var savedStrapTimestampMs: Long = 0L,
 	var savedStrapOffsets: MutableMap<String, List<Double>> = LinkedHashMap(),
 ) {
@@ -47,6 +48,7 @@ data class IkHeadingConfig(
 			warmStartStraps = warmStartStraps,
 			proportionsPromptDismissed = proportionsPromptDismissed,
 			lowImpactScheduling = lowImpactScheduling,
+			poseDisagreementGuardEnabled = poseDisagreementGuardEnabled,
 			savedStrapTimestampMs = savedStrapTimestampMs,
 			savedStrapOffsets = offsetsCopy,
 		)

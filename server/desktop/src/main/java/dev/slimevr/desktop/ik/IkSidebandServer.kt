@@ -273,8 +273,9 @@ class IkSidebandServer(
 			val dp = if (body.has("proportionsPromptDismissed")) body.get("proportionsPromptDismissed").asBoolean() else null
 			val li = if (body.has("lowImpactScheduling")) body.get("lowImpactScheduling").asBoolean() else null
 			val sm = if (body.has("spineIkMode")) body.get("spineIkMode").asText() else null
+			val pd = if (body.has("poseDisagreementGuardEnabled")) body.get("poseDisagreementGuardEnabled").asBoolean() else null
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
@@ -402,6 +403,7 @@ private val FALLBACK_HTML = """
   <button onclick="toggle('autoHeadingEnabled')">Toggle Auto-Heading</button>
   <button onclick="toggle('strapAdaptationEnabled')">Toggle Strap Self-ID</button>
   <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
+  <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle Pose Disagreement Guard</button>
   <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>
 </div>
 <div class="card"><pre id="out">Connecting...</pre></div>

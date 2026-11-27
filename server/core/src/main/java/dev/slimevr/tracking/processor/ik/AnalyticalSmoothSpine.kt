@@ -40,6 +40,7 @@ import kotlin.math.tanh
 class AnalyticalSmoothSpine(
 	private val skeleton: HumanSkeleton?,
 	private val autoHeadingProvider: (() -> AutoHeadingRecovery?)? = null,
+	private val poseGuardProvider: (() -> LivePoseDisagreementGuard?)? = null,
 ) {
 
 	companion object {
@@ -469,16 +470,18 @@ class AnalyticalSmoothSpine(
 		lastUpdateNs = nowNs
 
 		val ah = autoHeadingProvider?.invoke()
+		val pg = poseGuardProvider?.invoke()
 		val ph = head.position
 		val qHead = head.getRotation()
 		IkMath.quatToMat3(qHead, curRh, 0)
-		packImu7Rot(0, pelvis, ah, 0, qHpYawScratch4)
-		packImu7Rot(1, waist, ah, if (hasWaistTracker) 1 else 0, null)
-		packImu7Rot(2, chest, ah, 2, qChYawScratch4)
-		packImu7Rot(3, lTh, ah, 3, null)
-		packImu7Rot(4, rTh, ah, 4, null)
-		packImu7Rot(5, lSh, ah, 5, null)
-		packImu7Rot(6, rSh, ah, 6, null)
+		val waistGuardSlot = if (skel.hipTracker != null) 1 else 0
+		packImu7Rot(0, pelvis, ah, 0, pg, 0, qHpYawScratch4)
+		packImu7Rot(1, waist, ah, if (hasWaistTracker) 1 else 0, pg, waistGuardSlot, null)
+		packImu7Rot(2, chest, ah, 2, pg, 2, qChYawScratch4)
+		packImu7Rot(3, lTh, ah, 3, pg, 3, null)
+		packImu7Rot(4, rTh, ah, 4, pg, 4, null)
+		packImu7Rot(5, lSh, ah, 5, pg, 5, null)
+		packImu7Rot(6, rSh, ah, 6, pg, 6, null)
 
 		val fallbackStandY = ah?.lastSnapshot?.standingHmdY?.toFloat() ?: 0f
 		val wC = stepGateAndDamper(
@@ -1212,8 +1215,18 @@ class AnalyticalSmoothSpine(
 		tracker: Tracker,
 		ah: AutoHeadingRecovery?,
 		yawSlot: Int,
+		pg: LivePoseDisagreementGuard?,
+		guardSlot: Int,
 		outQuat4: DoubleArray?,
 	) {
+		if (pg != null && pg.isSlotDamped(guardSlot)) {
+			val qDamped = pg.getEffectiveSlotQuat(guardSlot)
+			IkMath.quatToMat3(qDamped, curRsl, idx * 9)
+			if (outQuat4 != null) {
+				normQuat(qDamped.w.toDouble(), qDamped.x.toDouble(), qDamped.y.toDouble(), qDamped.z.toDouble(), outQuat4, 0)
+			}
+			return
+		}
 		val yawRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
 		val qBase = tracker.getRotation()
 		if (yawRad != 0f) {

@@ -204,15 +204,21 @@ class PerformanceAndLeakSoakTest {
 		repeat(10_000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
 		val lockedSvfUsPerTick = (System.nanoTime() - tLockedSvf0) * 1e-3 / 10_000.0
 
-		// Short-circuit both OFF inside IkHeadingManager.preUpdatePose()
-		mgr.updateConfigPatch(autoHeadingEnabled = false, strapAdaptationEnabled = false)
+		// Short-circuit all OFF inside IkHeadingManager.preUpdatePose() & applyAutoHeadingDownstream()
+		mgr.updateConfigPatch(
+			autoHeadingEnabled = false,
+			strapAdaptationEnabled = false,
+			poseDisagreementGuardEnabled = false,
+		)
 		repeat(2000) {
 			mgr.preUpdatePose(tNs)
+			mgr.applyAutoHeadingDownstream(tNs)
 			tNs += dtNs
 		}
 		val tOff0 = System.nanoTime()
 		repeat(50_000) {
 			mgr.preUpdatePose(tNs)
+			mgr.applyAutoHeadingDownstream(tNs)
 			tNs += dtNs
 		}
 		val offUsPerTick = (System.nanoTime() - tOff0) * 1e-3 / 50_000.0

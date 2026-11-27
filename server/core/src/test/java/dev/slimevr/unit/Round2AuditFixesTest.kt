@@ -189,12 +189,13 @@ class Round2AuditFixesTest {
 			assertEquals(yFixBefore, hipT.resetsHandler.getWorldHeadingFix(), "Paused tracking must NOT mutate physical IMU yawFix")
 			assertEquals(0L, mgr.hmdRecenterGuard.recenterCount)
 
-			// 4b. Unpaused, but all 3 custom tracking features disabled
+			// 4b. Unpaused, but all 4 custom tracking features disabled
 			skel.setPauseTracking(false, "test")
 			mgr.updateConfigPatch(
 				autoHeadingEnabled = false,
 				strapAdaptationEnabled = false,
 				rigidSpineIkEnabled = false,
+				poseDisagreementGuardEnabled = false,
 			)
 			ns += 10_000_000L
 			headT.position = Vector3(0f, 1.65f, 0f)

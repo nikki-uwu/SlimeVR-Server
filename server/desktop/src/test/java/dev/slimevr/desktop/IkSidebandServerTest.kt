@@ -76,6 +76,11 @@ class IkSidebandServerTest {
 			assertEquals(1, node.get("schemaVersion").asInt())
 			assertTrue(node.get("config").get("autoHeadingEnabled").asBoolean())
 			assertTrue(node.get("config").get("rigidSpineIkEnabled").asBoolean())
+			assertTrue(node.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertTrue(node.get("poseDisagreementGuard").get("enabled").asBoolean())
+			assertFalse(node.get("poseDisagreementGuard").get("active").asBoolean())
+			assertEquals(1.0, node.get("poseDisagreementGuard").get("minW").asDouble(), 1e-6)
+			assertEquals(0, node.get("poseDisagreementGuard").get("dampedCount").asInt())
 			assertEquals("RAW_DEFAULT", node.get("proportions").get("status").asText())
 			assertTrue(node.get("proportions").get("eyeHeightCm").asDouble() > 140.0)
 			assertTrue(node.get("proportions").get("estimatedFullHeightCm").asDouble() > 150.0)
@@ -93,22 +98,27 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"proportionsPromptDismissed":true}""",
+				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":false,"proportionsPromptDismissed":true}""",
 			)
 			assertEquals(200, cCfg)
 			val cfgNode = mapper.readTree(cfgResp)
 			assertFalse(cfgNode.get("config").get("autoHeadingEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("rigidSpineIkEnabled").asBoolean())
+			assertFalse(cfgNode.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertFalse(cfgNode.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(cfgNode.get("proportions").get("shouldPrompt").asBoolean())
 			assertFalse(mgr.autoHeading.enabled)
 			assertFalse(mgr.analyticalSpine.enabled)
+			assertFalse(mgr.poseDisagreementGuard.enabled)
 			assertTrue(Files.exists(cfgPath), "ik_heading_config.yml must be saved atomically")
 
 			// Verify reload roundtrip from disk
 			val mgrReloaded = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
 			assertFalse(mgrReloaded.configManager.config.autoHeadingEnabled)
 			assertFalse(mgrReloaded.configManager.config.rigidSpineIkEnabled)
+			assertFalse(mgrReloaded.configManager.config.poseDisagreementGuardEnabled)
 			assertTrue(mgrReloaded.configManager.config.proportionsPromptDismissed)
+			mgrReloaded.shutdown()
 
 			// 4. POST /api/ik/strap/reset
 			val (cRst, rstResp) = request(port, "POST", "/api/ik/strap/reset", "{}")
