@@ -28,8 +28,8 @@ import kotlin.math.sqrt
  * Walk Polish + guarded non-squat `zpSVF4` walk chaining fallback).
  *
  * State machine:
- *   `IDLE -> SETTLING (1.0 s) -> STANDING (auto-lock SO(3) mean once < 5 deg/s for 1.0 s,
- *   or soft fallback at 6.0 s) -> CAPTURING (native 160-200 Hz packet-arrival SoA, max 180 s = 36,000 frames) -> IDLE`.
+ *   `IDLE -> SETTLING (1.0 s) -> STANDING (auto-lock SO(3) mean once 0.20 s windowed omega < 5 deg/s
+ *   and HMD still for 1.0 s, or soft fallback at 6.0 s) -> CAPTURING (native 160-200 Hz packet-arrival SoA, max 180 s = 36,000 frames) -> IDLE`.
  *
  * Guarantees:
  *   - 100% blind operation from `tracker.getRawRotation()` and `tracker.getAcceleration()` + HMD pose.
@@ -100,8 +100,12 @@ class ContinuousMountingCalibrator {
 	companion object {
 		const val NUM_TRACKERS = 9
 		const val SETTLING_SEC = 1.0
-		const val STAND_STILL_DEG_S = 5.0
-		const val STAND_HMD_STILL_DEG_S = 10.0
+		const val STAND_STILL_DEG_S = 3.5
+		const val STAND_HMD_STILL_DEG_S = 6.0
+		const val STAND_HMD_VERT_SPEED_MPS = 0.12
+		const val STAND_HMD_HOLD_DRIFT_M = 0.06
+		const val STAND_WIN_SEC = 0.20
+		const val STAND_WIN_MIN_SEC = 0.15
 		const val STAND_STILL_HOLD_SEC = 1.0
 		const val STAND_BUF_MIN_SEC = 0.8
 		const val STAND_BUF_MAX_SEC = 6.0
@@ -2113,6 +2117,7 @@ class ContinuousMountingCalibrator {
 	private var stOmegaMax: DoubleArray? = null
 	private var stImuOmegaMax: DoubleArray? = null
 	private var stHmdOmega: DoubleArray? = null
+	private var stHmdVertSpeed: DoubleArray? = null
 	private var stQRaw: FloatArray? = null
 	private var stARaw: FloatArray? = null
 	private var stHmdPos: FloatArray? = null
@@ -2124,10 +2129,7 @@ class ContinuousMountingCalibrator {
 	private var standHead: Int = 0
 	private var standCount: Int = 0
 	private var stillStartSec: Double = -1.0
-	private var hasPrevStandQ: Boolean = false
-	private var prevStandSec: Double = 0.0
-	private val prevStandQ = FloatArray(NUM_TRACKERS * 4)
-	private val prevStandHmdRot = FloatArray(4)
+	private var stillStartHmdY: Double = 0.0
 
 	// Zero-GC SoA capture buffer (allocated lazily on start(), nulled immediately on stop / cancel)
 	private var capTSec: DoubleArray? = null
@@ -2194,6 +2196,7 @@ class ContinuousMountingCalibrator {
 		stOmegaMax = DoubleArray(STAND_BUF_CAP)
 		stImuOmegaMax = DoubleArray(STAND_BUF_CAP)
 		stHmdOmega = DoubleArray(STAND_BUF_CAP)
+		stHmdVertSpeed = DoubleArray(STAND_BUF_CAP)
 		stQRaw = FloatArray(STAND_BUF_CAP * 36)
 		stARaw = FloatArray(STAND_BUF_CAP * 27)
 		stHmdPos = FloatArray(STAND_BUF_CAP * 3)
@@ -2210,6 +2213,7 @@ class ContinuousMountingCalibrator {
 		stOmegaMax = null
 		stImuOmegaMax = null
 		stHmdOmega = null
+		stHmdVertSpeed = null
 		stQRaw = null
 		stARaw = null
 		stHmdPos = null
@@ -2221,7 +2225,7 @@ class ContinuousMountingCalibrator {
 		standHead = 0
 		standCount = 0
 		stillStartSec = -1.0
-		hasPrevStandQ = false
+		stillStartHmdY = 0.0
 	}
 
 	private fun ensureCaptureBuffers() {
@@ -2507,44 +2511,16 @@ class ContinuousMountingCalibrator {
 		if (state == State.STANDING) {
 			if (connectedMask == 0) return
 			ensureStandBuffers()
-			var imuOmegaMax = 0.0
-			var hmdOmega = 0.0
-			if (hasPrevStandQ) {
-				val dt = max(1e-3, tSec - prevStandSec)
-				val hmdDeg = quatAngleDeg(
-					prevStandHmdRot[0].toDouble(),
-					prevStandHmdRot[1].toDouble(),
-					prevStandHmdRot[2].toDouble(),
-					prevStandHmdRot[3].toDouble(),
-					hmdRot[0].toDouble(),
-					hmdRot[1].toDouble(),
-					hmdRot[2].toDouble(),
-					hmdRot[3].toDouble(),
-				)
-				hmdOmega = hmdDeg / dt
-
-				for (k in 0 until NUM_TRACKERS) {
-					if ((connectedMask and (1 shl k)) == 0) continue
-					val o = k * 4
-					val deg = quatAngleDeg(
-						prevStandQ[o].toDouble(),
-						prevStandQ[o + 1].toDouble(),
-						prevStandQ[o + 2].toDouble(),
-						prevStandQ[o + 3].toDouble(),
-						qRaw[o].toDouble(),
-						qRaw[o + 1].toDouble(),
-						qRaw[o + 2].toDouble(),
-						qRaw[o + 3].toDouble(),
-					)
-					val rate = deg / dt
-					if (rate > imuOmegaMax) imuOmegaMax = rate
-				}
-			}
-			val omegaMax = max(imuOmegaMax, hmdOmega)
-			System.arraycopy(qRaw, 0, prevStandQ, 0, 36)
-			System.arraycopy(hmdRot, 0, prevStandHmdRot, 0, 4)
-			prevStandSec = tSec
-			hasPrevStandQ = true
+			val stT = stTSec!!
+			val stC = stConnMask!!
+			val stQ = stQRaw!!
+			val stHp = stHmdPos!!
+			val stHr = stHmdRot!!
+			val stOm = stOmegaMax!!
+			val stImuOm = stImuOmegaMax!!
+			val stHmdOm = stHmdOmega!!
+			val stHmdVy = stHmdVertSpeed!!
+			val stHY = stHmdY!!
 
 			val hy = hmdYawRad(hmdRot[0].toDouble(), hmdRot[1].toDouble(), hmdRot[2].toDouble(), hmdRot[3].toDouble())
 			if (standCount == STAND_BUF_CAP) {
@@ -2553,29 +2529,92 @@ class ContinuousMountingCalibrator {
 			}
 			val slot = (standHead + standCount) % STAND_BUF_CAP
 			standCount++
-			stTSec!![slot] = tSec
-			stConnMask!![slot] = connectedMask
-			stOmegaMax!![slot] = omegaMax
-			stImuOmegaMax!![slot] = imuOmegaMax
-			stHmdOmega!![slot] = hmdOmega
-			System.arraycopy(qRaw, 0, stQRaw!!, slot * 36, 36)
+			stT[slot] = tSec
+			stC[slot] = connectedMask
+			System.arraycopy(qRaw, 0, stQ, slot * 36, 36)
 			System.arraycopy(aRaw, 0, stARaw!!, slot * 27, 27)
-			System.arraycopy(hmdPos, 0, stHmdPos!!, slot * 3, 3)
-			System.arraycopy(hmdRot, 0, stHmdRot!!, slot * 4, 4)
+			System.arraycopy(hmdPos, 0, stHp, slot * 3, 3)
+			System.arraycopy(hmdRot, 0, stHr, slot * 4, 4)
 			stHandMask!![slot] = handMask.toByte()
 			System.arraycopy(handPos6, 0, stHandPosLR!!, slot * 6, 6)
 			stHmdYaw!![slot] = hy
-			stHmdY!![slot] = hmdPos[1].toDouble()
+			stHY[slot] = hmdPos[1].toDouble()
 
-			val ringSpanSec = tSec - stTSec!![standHead]
-			if (imuOmegaMax < STAND_STILL_DEG_S && hmdOmega < STAND_HMD_STILL_DEG_S) {
-				if (stillStartSec < 0.0) {
+			// Rate-invariant ~0.20 s windowed stillness check across 50..200 Hz (avoids 6 ms jitter spikes)
+			var winRefSlot = -1
+			var dtWin = 0.0
+			if (standCount >= 2) {
+				var r = standCount - 2
+				while (r >= 0) {
+					val candSlot = (standHead + r) % STAND_BUF_CAP
+					val dt = tSec - stT[candSlot]
+					winRefSlot = candSlot
+					dtWin = dt
+					if (dt >= STAND_WIN_SEC - 1e-4) break
+					r--
+				}
+			}
+
+			var imuOmegaMax = 0.0
+			var hmdOmega = 0.0
+			var hmdVertSpeed = 0.0
+			val hasFullWin = winRefSlot >= 0 && dtWin >= STAND_WIN_MIN_SEC
+			if (winRefSlot >= 0 && dtWin > 1e-4) {
+				val hrOff = winRefSlot * 4
+				val hmdDeg = quatAngleDeg(
+					stHr[hrOff + 0].toDouble(),
+					stHr[hrOff + 1].toDouble(),
+					stHr[hrOff + 2].toDouble(),
+					stHr[hrOff + 3].toDouble(),
+					hmdRot[0].toDouble(),
+					hmdRot[1].toDouble(),
+					hmdRot[2].toDouble(),
+					hmdRot[3].toDouble(),
+				)
+				hmdOmega = hmdDeg / dtWin
+				hmdVertSpeed = abs(hmdPos[1].toDouble() - stHp[winRefSlot * 3 + 1].toDouble()) / dtWin
+
+				val commonMask = connectedMask and stC[winRefSlot]
+				val qRefBase = winRefSlot * 36
+				for (k in 0 until NUM_TRACKERS) {
+					if ((commonMask and (1 shl k)) == 0) continue
+					val qOff = k * 4
+					val rOff = qRefBase + qOff
+					val deg = quatAngleDeg(
+						stQ[rOff + 0].toDouble(),
+						stQ[rOff + 1].toDouble(),
+						stQ[rOff + 2].toDouble(),
+						stQ[rOff + 3].toDouble(),
+						qRaw[qOff + 0].toDouble(),
+						qRaw[qOff + 1].toDouble(),
+						qRaw[qOff + 2].toDouble(),
+						qRaw[qOff + 3].toDouble(),
+					)
+					val rate = deg / dtWin
+					if (rate > imuOmegaMax) imuOmegaMax = rate
+				}
+			}
+			val omegaMax = max(imuOmegaMax, hmdOmega)
+			stOm[slot] = omegaMax
+			stImuOm[slot] = imuOmegaMax
+			stHmdOm[slot] = hmdOmega
+			stHmdVy[slot] = hmdVertSpeed
+
+			val ringSpanSec = tSec - stT[standHead]
+			if (hasFullWin &&
+				imuOmegaMax < STAND_STILL_DEG_S &&
+				hmdOmega < STAND_HMD_STILL_DEG_S &&
+				hmdVertSpeed < STAND_HMD_VERT_SPEED_MPS
+			) {
+				val curHmdY = hmdPos[1].toDouble()
+				if (stillStartSec < 0.0 || abs(curHmdY - stillStartHmdY) >= STAND_HMD_HOLD_DRIFT_M) {
 					stillStartSec = tSec
-				} else if ((tSec - stillStartSec) >= STAND_STILL_HOLD_SEC && ringSpanSec >= STAND_BUF_MIN_SEC) {
+					stillStartHmdY = curHmdY
+				} else if ((tSec - stillStartSec) >= STAND_STILL_HOLD_SEC - 1e-6 && ringSpanSec >= STAND_BUF_MIN_SEC) {
 					var relStart = 0
 					while (relStart < standCount) {
 						val idx = (standHead + relStart) % STAND_BUF_CAP
-						if (stTSec!![idx] >= stillStartSec - 1e-6) break
+						if (stT[idx] >= stillStartSec - 1e-6) break
 						relStart++
 					}
 					if (standCount - relStart >= 5) {
@@ -2587,34 +2626,49 @@ class ContinuousMountingCalibrator {
 				stillStartSec = -1.0
 			}
 
-			val standElapsed = tSec - stTSec!![standHead]
+			val standElapsed = tSec - stT[standHead]
 			if (standElapsed >= STAND_SOFT_FALLBACK_SEC && standCount >= 5) {
-				// Soft fallback after 6.0 s: select quietest >= 1.0 s physical window ONLY if mean omega < 12 deg/s,
-				// promoting any trailing samples after that window directly into CAPTURING!
+				// Soft fallback after 6.0 s: select quietest >= 1.0 s physical window ONLY if mean omega < 12 deg/s
+				// and HMD vertical motion/height are consistent with upright standing, promoting trailing samples to CAPTURING.
+				var maxRingHmdY = 0.0
+				for (r in 0 until standCount) {
+					val y = stHY[(standHead + r) % STAND_BUF_CAP]
+					if (y > maxRingHmdY) maxRingHmdY = y
+				}
 				var bestStart = -1
 				var bestEnd = -1
 				var bestMeanOmega = Double.POSITIVE_INFINITY
 				var endRel = 0
 				var winSum = 0.0
+				var winVySum = 0.0
+				var winYSum = 0.0
 				for (sRel in 0 until standCount) {
 					val sIdx = (standHead + sRel) % STAND_BUF_CAP
-					val tStartW = stTSec!![sIdx]
+					val tStartW = stT[sIdx]
 					while (endRel < standCount) {
 						val eIdx = (standHead + endRel) % STAND_BUF_CAP
-						winSum += stOmegaMax!![eIdx]
+						winSum += stOm[eIdx]
+						winVySum += stHmdVy[eIdx]
+						winYSum += stHY[eIdx]
 						endRel++
-						if (stTSec!![eIdx] - tStartW >= STAND_STILL_HOLD_SEC - 1e-6) break
+						if (stT[eIdx] - tStartW >= STAND_STILL_HOLD_SEC - 1e-6) break
 					}
 					val eLastIdx = (standHead + endRel - 1) % STAND_BUF_CAP
-					if (stTSec!![eLastIdx] - tStartW >= 0.95) {
-						val mOm = winSum / (endRel - sRel)
-						if (mOm < bestMeanOmega) {
+					val winCount = endRel - sRel
+					if (winCount >= 5 && stT[eLastIdx] - tStartW >= 0.95) {
+						val mOm = winSum / winCount
+						val mVy = winVySum / winCount
+						val mHy = winYSum / winCount
+						val heightOk = (maxRingHmdY <= 0.5) || (mHy >= 0.85 * maxRingHmdY)
+						if (mVy < STAND_HMD_VERT_SPEED_MPS && heightOk && mOm < bestMeanOmega) {
 							bestMeanOmega = mOm
 							bestStart = sRel
 							bestEnd = endRel
 						}
 					}
-					winSum -= stOmegaMax!![sIdx]
+					winSum -= stOm[sIdx]
+					winVySum -= stHmdVy[sIdx]
+					winYSum -= stHY[sIdx]
 				}
 				if (bestStart >= 0 && bestMeanOmega < STAND_SOFT_MAX_OMEGA_DEG_S) {
 					lockStandFromRing(bestStart, bestEnd, standCount)
@@ -2623,7 +2677,7 @@ class ContinuousMountingCalibrator {
 			}
 
 			// Evict oldest samples past STAND_BUF_MAX_SEC so ring covers physical 6.0 s regardless of sample rate
-			while (standCount > 1 && (tSec - stTSec!![standHead]) > STAND_BUF_MAX_SEC + 0.05) {
+			while (standCount > 1 && (tSec - stT[standHead]) > STAND_BUF_MAX_SEC + 0.05) {
 				standHead = (standHead + 1) % STAND_BUF_CAP
 				standCount--
 			}

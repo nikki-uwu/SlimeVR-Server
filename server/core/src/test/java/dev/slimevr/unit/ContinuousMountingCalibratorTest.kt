@@ -988,4 +988,130 @@ class ContinuousMountingCalibratorTest {
 		assertTrue(legLocksBad < 4 || !outBad.confident[0], "Weak/gappy 095645 must NOT falsely lock full torso+legs!")
 		assertEquals(0, calBad.bufferedFrameCount)
 	}
+
+	@Test
+	fun testWindowedStandLockRateInvariantAcrossJitterAndRejectsMotion() {
+		// (a) Rate invariance across 50 Hz, 100 Hz, and 162 Hz under realistic 0.033 deg/tick
+		//     IMU jitter (~5.35 deg/s raw 6 ms frame-to-frame delta at 162 Hz, which stalled the old 1-tick gate).
+		val aZero = FloatArray(27)
+		val hrStill = floatArrayOf(0f, 0f, 0f, 1f)
+		for (hz in intArrayOf(50, 100, 162)) {
+			val cal = ContinuousMountingCalibrator()
+			cal.start(0L)
+			val dt = 1.0 / hz
+			val nSteps = (3.5 * hz).toInt()
+			var lockTimeAfterSettling = Double.NaN
+			for (i in 0 until nSteps) {
+				val tSec = i * dt
+				// Inject +/-0.0165 deg multi-axis alternating jitter (0.033 deg/tick = 5.35 deg/s at 162 Hz)
+				val sign = if ((i and 1) == 0) 1.0 else -1.0
+				val qJitter = FloatArray(36)
+				for (k in 0 until 9) {
+					val ax = (0.012 * sign * (if (k % 2 == 0) 1.0 else -1.0)).toFloat()
+					val az = (0.0113 * sign * (if (k % 3 == 0) 1.0 else -1.0)).toFloat()
+					val q = EulerAngles(EulerOrder.YZX, Math.toRadians(ax.toDouble()).toFloat(), 0f, Math.toRadians(az.toDouble()).toFloat()).toQuaternion().unit()
+					qJitter[k * 4 + 0] = q.x
+					qJitter[k * 4 + 1] = q.y
+					qJitter[k * 4 + 2] = q.z
+					qJitter[k * 4 + 3] = q.w
+				}
+				val hp = floatArrayOf(0f, (1.60 + 0.001 * sin(2.0 * PI * 0.25 * tSec)).toFloat(), 0f)
+				cal.ingestDirectSample(tSec, 511, qJitter, aZero, hp, hrStill)
+				if (lockTimeAfterSettling.isNaN() && cal.state == ContinuousMountingCalibrator.State.CAPTURING) {
+					lockTimeAfterSettling = tSec - ContinuousMountingCalibrator.SETTLING_SEC
+				}
+			}
+			assertEquals(
+				ContinuousMountingCalibrator.State.CAPTURING,
+				cal.state,
+				"Quiet standing at $hz Hz with 0.033 deg/tick jitter must lock into CAPTURING",
+			)
+			assertTrue(
+				lockTimeAfterSettling in 1.0..1.35,
+				"Expected $hz Hz quiet standing lock in 1.0..1.35 s after settling (not 6.0 s!), got $lockTimeAfterSettling s",
+			)
+			cal.cancel()
+		}
+
+		// (b) Active turning, active squatting, and slow vertical crouch creep MUST NOT falsely lock;
+		//     once the user returns upright and stands still at 162 Hz with 0.04 deg/tick raw jitter,
+		//     the fast windowed stand lock triggers in ~1.0-1.35 s (matching 051732 behavior without Downloads dependency).
+		val calMotion = ContinuousMountingCalibrator()
+		calMotion.start(0L)
+		val dt162 = 1.0 / 162.0
+		var simT = 0.0
+		val qBuf = FloatArray(36)
+
+		fun feedMotionStep(imuPitchDeg: Double, imuYawDeg: Double, hmdY: Double, hmdYawDeg: Double, stepIdx: Int) {
+			val sgn = if ((stepIdx and 1) == 0) 1.0 else -1.0
+			for (k in 0 until 9) {
+				val jDeg = 0.019 * sgn * (if (k % 2 == 0) 1.0 else -1.0) // 0.038 deg/tick = 6.16 deg/s at 162 Hz
+				val q = EulerAngles(
+					EulerOrder.YZX,
+					Math.toRadians(imuPitchDeg + jDeg).toFloat(),
+					Math.toRadians(imuYawDeg).toFloat(),
+					Math.toRadians(jDeg * 0.5).toFloat(),
+				).toQuaternion().unit()
+				qBuf[k * 4 + 0] = q.x
+				qBuf[k * 4 + 1] = q.y
+				qBuf[k * 4 + 2] = q.z
+				qBuf[k * 4 + 3] = q.w
+			}
+			val qh = EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(hmdYawDeg).toFloat(), 0f).toQuaternion().unit()
+			calMotion.ingestDirectSample(
+				simT,
+				511,
+				qBuf,
+				aZero,
+				floatArrayOf(0f, hmdY.toFloat(), 0f),
+				floatArrayOf(qh.x, qh.y, qh.z, qh.w),
+			)
+			simT += dt162
+		}
+
+		// 1.0 s settling
+		for (i in 0 until 165) {
+			feedMotionStep(0.0, 0.0, 1.60, 0.0, i)
+		}
+		assertEquals(ContinuousMountingCalibrator.State.STANDING, calMotion.state)
+
+		// 1.5 s turning at 14 deg/s (> 5 deg/s over 0.20 s) -> must stay STANDING
+		for (i in 0 until (1.5 * 162).toInt()) {
+			val tLocal = i * dt162
+			feedMotionStep(0.0, 14.0 * tLocal, 1.60, 14.0 * tLocal, i)
+		}
+		assertEquals(ContinuousMountingCalibrator.State.STANDING, calMotion.state, "Active 14 deg/s turning must not lock")
+
+		// 1.5 s active squatting (hmdY 1.60 -> 1.15 -> 1.60 m, torso/legs pitching 35 deg) -> must stay STANDING
+		for (i in 0 until (1.5 * 162).toInt()) {
+			val phase = i / (1.5 * 162)
+			val s = sin(PI * phase)
+			feedMotionStep(35.0 * s, 21.0, 1.60 - 0.45 * s, 21.0, i)
+		}
+		assertEquals(ContinuousMountingCalibrator.State.STANDING, calMotion.state, "Active squatting must not lock")
+
+		// 1.2 s slow vertical crouch creep (0.16 m/s HMD descent with flat orientation) -> HMD vertical check blocks lock
+		for (i in 0 until (1.2 * 162).toInt()) {
+			val tLocal = i * dt162
+			feedMotionStep(0.0, 21.0, 1.60 - 0.16 * tLocal, 21.0, i)
+		}
+		assertEquals(ContinuousMountingCalibrator.State.STANDING, calMotion.state, "Slow vertical crouch descent must not lock")
+
+		// Return upright (hmdY = 1.60 m) and stand quietly at 162 Hz with 6.16 deg/s raw 6 ms jitter -> fast-locks (< 6.0 s total!)
+		val tQuietStart = simT
+		var quietLockDelay = Double.NaN
+		for (i in 0 until (1.6 * 162).toInt()) {
+			feedMotionStep(0.0, 21.0, 1.60, 21.0, i)
+			if (quietLockDelay.isNaN() && calMotion.state == ContinuousMountingCalibrator.State.CAPTURING) {
+				quietLockDelay = simT - tQuietStart
+				break
+			}
+		}
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, calMotion.state, "Post-motion upright stand must fast-lock cleanly")
+		assertTrue(
+			quietLockDelay in 1.0..1.35,
+			"Expected post-motion 162 Hz quiet stand fast-lock in 1.0..1.35 s, got $quietLockDelay s",
+		)
+		calMotion.cancel()
+	}
 }
