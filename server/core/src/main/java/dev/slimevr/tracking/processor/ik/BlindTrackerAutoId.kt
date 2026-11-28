@@ -2947,12 +2947,33 @@ class LiveSwapMonitor(
 	private var startNs: Long = 0L
 	private var lastSkeletonIngestNs: Long = 0L
 
+	private val ringLock = Any()
+	private val evalLock = Any()
+
+	@Volatile
 	private var head: Int = 0
+
+	@Volatile
 	private var count: Int = 0
+
+	@Volatile
 	private var motionCount: Int = 0
+
+	@Volatile
+	private var stateGen: Long = 0L
+
+	@Volatile
+	private var ringSeq: Long = 0L
+
+	private var lastEvalSeq: Long = -1L
+	private var lastEvalEpoch: Long = -1L
+	private var lastEvalFloorY: Double = Double.NaN
 	private var lastIngestS: Double = -1e9
 	private var lastEvalS: Double = -1e9
-	private var isDismissed: Boolean = false
+
+	@Volatile
+	var isDismissed: Boolean = false
+		private set
 
 	@Volatile
 	var activeAlert: SwapAlert? = null
@@ -2964,8 +2985,9 @@ class LiveSwapMonitor(
 	val motionSampleCount: Int
 		get() = motionCount
 
-	@Synchronized
-	fun reset() {
+	private fun resetStateLocked() {
+		stateGen++
+		ringSeq++
 		head = 0
 		count = 0
 		motionCount = 0
@@ -2981,14 +3003,69 @@ class LiveSwapMonitor(
 		lastCtrlLookupNs = 0L
 	}
 
-	@Synchronized
-	fun dismiss() {
-		activeAlert = null
-		isDismissed = true
+	fun reset() {
+		synchronized(ringLock) {
+			resetStateLocked()
+		}
 	}
 
-	@Synchronized
+	fun dismiss() {
+		synchronized(ringLock) {
+			stateGen++
+			activeAlert = null
+			isDismissed = true
+		}
+	}
+
 	fun ingestSample(
+		tSec: Double,
+		phX: Float,
+		phY: Float,
+		phZ: Float,
+		qhX: Float,
+		qhY: Float,
+		qhZ: Float,
+		qhW: Float,
+		connMask: Int,
+		freshMask: Int,
+		qRaw36: FloatArray,
+		aRaw27: FloatArray,
+		hasHandL: Boolean = false,
+		lhX: Float = 0f,
+		lhY: Float = 0f,
+		lhZ: Float = 0f,
+		hasHandR: Boolean = false,
+		rhX: Float = 0f,
+		rhY: Float = 0f,
+		rhZ: Float = 0f,
+	): Boolean {
+		synchronized(ringLock) {
+			return ingestSampleLocked(
+				tSec = tSec,
+				phX = phX,
+				phY = phY,
+				phZ = phZ,
+				qhX = qhX,
+				qhY = qhY,
+				qhZ = qhZ,
+				qhW = qhW,
+				connMask = connMask,
+				freshMask = freshMask,
+				qRaw36 = qRaw36,
+				aRaw27 = aRaw27,
+				hasHandL = hasHandL,
+				lhX = lhX,
+				lhY = lhY,
+				lhZ = lhZ,
+				hasHandR = hasHandR,
+				rhX = rhX,
+				rhY = rhY,
+				rhZ = rhZ,
+			)
+		}
+	}
+
+	private fun ingestSampleLocked(
 		tSec: Double,
 		phX: Float,
 		phY: Float,
@@ -3013,7 +3090,7 @@ class LiveSwapMonitor(
 		if (!tSec.isFinite() || qRaw36.size < 36 || aRaw27.size < 27) return false
 		if (count > 0) {
 			if (tSec < lastIngestS - 0.1) {
-				reset()
+				resetStateLocked()
 			} else if ((tSec - lastIngestS) < minDtS) {
 				return false
 			}
@@ -3055,6 +3132,7 @@ class LiveSwapMonitor(
 		head = if (slot + 1 >= CAP) 0 else slot + 1
 		if (count < CAP) count++
 		lastIngestS = tSec
+		ringSeq++
 		return true
 	}
 
@@ -3099,132 +3177,132 @@ class LiveSwapMonitor(
 		)
 	}
 
-	@Synchronized
 	@JvmOverloads
 	fun ingestFromSkeleton(
 		skeleton: HumanSkeleton,
 		nowNs: Long = System.nanoTime(),
 	): Boolean {
-		val minDtNs = (minDtS * 1e9).toLong()
-		if (lastSkeletonIngestNs != 0L && (nowNs - lastSkeletonIngestNs) < minDtNs) {
-			return false
-		}
-		val headTracker = skeleton.headTracker ?: return false
-		if (!headTracker.hasPosition || !headTracker.hasRotation) return false
-
-		ContinuousMountingCalibrator.fillSkeletonTrackers(skeleton, scratchTrackers)
-		var lHand = skeleton.leftHandTracker
-		var rHand = skeleton.rightHandTracker
-		if (lHand == null || rHand == null) {
-			val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
-			if (fbList != null) {
-				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
-				if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
-			} else {
-				if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
-				if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
-				if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
-					lastCtrlLookupNs = nowNs
-					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
-					if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
-				}
-				if (lHand == null) lHand = cachedFallbackL
-				if (rHand == null) rHand = cachedFallbackR
+		synchronized(ringLock) {
+			val minDtNs = (minDtS * 1e9).toLong()
+			if (lastSkeletonIngestNs != 0L && (nowNs - lastSkeletonIngestNs) < minDtNs) {
+				return false
 			}
-		}
+			val headTracker = skeleton.headTracker ?: return false
+			if (!headTracker.hasPosition || !headTracker.hasRotation) return false
 
-		if (startNs == 0L) startNs = nowNs
-		lastSkeletonIngestNs = nowNs
-		val tS = (nowNs - startNs) * 1e-9
-
-		var connMask = 0
-		var freshMask = 0
-		for (k in 0 until NUM_TRACKERS) {
-			val tr = scratchTrackers[k]
-			val qOff = k * 4
-			val aOff = k * 3
-			if (tr != null && tr.status.sendData) {
-				connMask = connMask or (1 shl k)
-				val tickNs = tr.lastDataTickNs
-				if (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS) {
-					freshMask = freshMask or (1 shl k)
+			ContinuousMountingCalibrator.fillSkeletonTrackers(skeleton, scratchTrackers)
+			var lHand = skeleton.leftHandTracker
+			var rHand = skeleton.rightHandTracker
+			if (lHand == null || rHand == null) {
+				val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
+				if (fbList != null) {
+					if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
+					if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
+				} else {
+					if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
+					if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
+					if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
+						lastCtrlLookupNs = nowNs
+						if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
+						if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
+					}
+					if (lHand == null) lHand = cachedFallbackL
+					if (rHand == null) rHand = cachedFallbackR
 				}
-				val qr = tr.getRawRotation()
-				scratchQRaw36[qOff + 0] = qr.x
-				scratchQRaw36[qOff + 1] = qr.y
-				scratchQRaw36[qOff + 2] = qr.z
-				scratchQRaw36[qOff + 3] = qr.w
-				val acc = tr.getAcceleration()
-				scratchARaw27[aOff + 0] = acc.x
-				scratchARaw27[aOff + 1] = acc.y
-				scratchARaw27[aOff + 2] = acc.z
-			} else {
-				scratchQRaw36[qOff + 0] = 0f
-				scratchQRaw36[qOff + 1] = 0f
-				scratchQRaw36[qOff + 2] = 0f
-				scratchQRaw36[qOff + 3] = 1f
-				scratchARaw27[aOff + 0] = 0f
-				scratchARaw27[aOff + 1] = 0f
-				scratchARaw27[aOff + 2] = 0f
 			}
-		}
 
-		val ph = headTracker.position
-		val qh = headTracker.getRotation()
-		val hasL = lHand != null && lHand.hasPosition && lHand.status.sendData
-		val lhX: Float
-		val lhY: Float
-		val lhZ: Float
-		if (hasL) {
-			val p = lHand.position
-			lhX = p.x
-			lhY = p.y
-			lhZ = p.z
-		} else {
-			lhX = 0f
-			lhY = 0f
-			lhZ = 0f
-		}
-		val hasR = rHand != null && rHand.hasPosition && rHand.status.sendData
-		val rhX: Float
-		val rhY: Float
-		val rhZ: Float
-		if (hasR) {
-			val p = rHand.position
-			rhX = p.x
-			rhY = p.y
-			rhZ = p.z
-		} else {
-			rhX = 0f
-			rhY = 0f
-			rhZ = 0f
-		}
+			if (startNs == 0L) startNs = nowNs
+			lastSkeletonIngestNs = nowNs
+			val tS = (nowNs - startNs) * 1e-9
 
-		return ingestSample(
-			tSec = tS,
-			phX = ph.x,
-			phY = ph.y,
-			phZ = ph.z,
-			qhX = qh.x,
-			qhY = qh.y,
-			qhZ = qh.z,
-			qhW = qh.w,
-			connMask = connMask,
-			freshMask = freshMask,
-			qRaw36 = scratchQRaw36,
-			aRaw27 = scratchARaw27,
-			hasHandL = hasL,
-			lhX = lhX,
-			lhY = lhY,
-			lhZ = lhZ,
-			hasHandR = hasR,
-			rhX = rhX,
-			rhY = rhY,
-			rhZ = rhZ,
-		)
+			var connMask = 0
+			var freshMask = 0
+			for (k in 0 until NUM_TRACKERS) {
+				val tr = scratchTrackers[k]
+				val qOff = k * 4
+				val aOff = k * 3
+				if (tr != null && tr.status.sendData) {
+					connMask = connMask or (1 shl k)
+					val tickNs = tr.lastDataTickNs
+					if (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS) {
+						freshMask = freshMask or (1 shl k)
+					}
+					val qr = tr.getRawRotation()
+					scratchQRaw36[qOff + 0] = qr.x
+					scratchQRaw36[qOff + 1] = qr.y
+					scratchQRaw36[qOff + 2] = qr.z
+					scratchQRaw36[qOff + 3] = qr.w
+					val acc = tr.getAcceleration()
+					scratchARaw27[aOff + 0] = acc.x
+					scratchARaw27[aOff + 1] = acc.y
+					scratchARaw27[aOff + 2] = acc.z
+				} else {
+					scratchQRaw36[qOff + 0] = 0f
+					scratchQRaw36[qOff + 1] = 0f
+					scratchQRaw36[qOff + 2] = 0f
+					scratchQRaw36[qOff + 3] = 1f
+					scratchARaw27[aOff + 0] = 0f
+					scratchARaw27[aOff + 1] = 0f
+					scratchARaw27[aOff + 2] = 0f
+				}
+			}
+
+			val ph = headTracker.position
+			val qh = headTracker.getRotation()
+			val hasL = lHand != null && lHand.hasPosition && lHand.status.sendData
+			val lhX: Float
+			val lhY: Float
+			val lhZ: Float
+			if (hasL) {
+				val p = lHand.position
+				lhX = p.x
+				lhY = p.y
+				lhZ = p.z
+			} else {
+				lhX = 0f
+				lhY = 0f
+				lhZ = 0f
+			}
+			val hasR = rHand != null && rHand.hasPosition && rHand.status.sendData
+			val rhX: Float
+			val rhY: Float
+			val rhZ: Float
+			if (hasR) {
+				val p = rHand.position
+				rhX = p.x
+				rhY = p.y
+				rhZ = p.z
+			} else {
+				rhX = 0f
+				rhY = 0f
+				rhZ = 0f
+			}
+
+			return ingestSampleLocked(
+				tSec = tS,
+				phX = ph.x,
+				phY = ph.y,
+				phZ = ph.z,
+				qhX = qh.x,
+				qhY = qh.y,
+				qhZ = qh.z,
+				qhW = qh.w,
+				connMask = connMask,
+				freshMask = freshMask,
+				qRaw36 = scratchQRaw36,
+				aRaw27 = scratchARaw27,
+				hasHandL = hasL,
+				lhX = lhX,
+				lhY = lhY,
+				lhZ = lhZ,
+				hasHandR = hasR,
+				rhX = rhX,
+				rhY = rhY,
+				rhZ = rhZ,
+			)
+		}
 	}
 
-	@Synchronized
 	@JvmOverloads
 	fun evaluateIfDue(
 		nowS: Double,
@@ -3232,99 +3310,133 @@ class LiveSwapMonitor(
 		minMotionFrames: Int = DEFAULT_MIN_MOTION_FRAMES,
 		yFloorM: Double = 0.0,
 	): SwapAlert? {
-		if (isDismissed) return null
-		if (lastEvalS > -1e8 && (nowS - lastEvalS) < minEvalIntervalS) return activeAlert
-		if (count < minMotionFrames || motionCount < minMotionFrames) return activeAlert
+		synchronized(evalLock) {
+			val n: Int
+			val epoch: Long
+			val curSeq: Long
+			synchronized(ringLock) {
+				if (isDismissed) return null
+				if (lastEvalS > -1e8 && (nowS - lastEvalS) < minEvalIntervalS) return activeAlert
+				if (count < minMotionFrames || motionCount < minMotionFrames) return activeAlert
 
-		lastEvalS = nowS
-		val n = count
-		val startIdx = if (count < CAP) 0 else head
-		val firstLen = min(n, CAP - startIdx)
-		val secondLen = n - firstLen
+				curSeq = ringSeq
+				epoch = stateGen
+				if (lastEvalEpoch == epoch && lastEvalSeq == curSeq && lastEvalFloorY == yFloorM) {
+					lastEvalS = nowS
+					return activeAlert
+				}
 
-		System.arraycopy(ringTSec, startIdx, evalTSec, 0, firstLen)
-		System.arraycopy(ringPh, startIdx * 3, evalPh, 0, firstLen * 3)
-		System.arraycopy(ringHmdRot, startIdx * 4, evalHmdRot, 0, firstLen * 4)
-		System.arraycopy(ringConnMask, startIdx, evalConnMask, 0, firstLen)
-		System.arraycopy(ringFreshMask, startIdx, evalFreshMask, 0, firstLen)
-		System.arraycopy(ringQRaw, startIdx * 36, evalQRaw, 0, firstLen * 36)
-		System.arraycopy(ringARaw, startIdx * 27, evalARaw, 0, firstLen * 27)
-		System.arraycopy(ringHasHandL, startIdx, evalHasHandL, 0, firstLen)
-		System.arraycopy(ringHandPosL, startIdx * 3, evalHandPosL, 0, firstLen * 3)
-		System.arraycopy(ringHasHandR, startIdx, evalHasHandR, 0, firstLen)
-		System.arraycopy(ringHandPosR, startIdx * 3, evalHandPosR, 0, firstLen * 3)
+				lastEvalS = nowS
+				n = count
+				val startIdx = if (count < CAP) 0 else head
+				val firstLen = min(n, CAP - startIdx)
+				val secondLen = n - firstLen
 
-		if (secondLen > 0) {
-			System.arraycopy(ringTSec, 0, evalTSec, firstLen, secondLen)
-			System.arraycopy(ringPh, 0, evalPh, firstLen * 3, secondLen * 3)
-			System.arraycopy(ringHmdRot, 0, evalHmdRot, firstLen * 4, secondLen * 4)
-			System.arraycopy(ringConnMask, 0, evalConnMask, firstLen, secondLen)
-			System.arraycopy(ringFreshMask, 0, evalFreshMask, firstLen, secondLen)
-			System.arraycopy(ringQRaw, 0, evalQRaw, firstLen * 36, secondLen * 36)
-			System.arraycopy(ringARaw, 0, evalARaw, firstLen * 27, secondLen * 27)
-			System.arraycopy(ringHasHandL, 0, evalHasHandL, firstLen, secondLen)
-			System.arraycopy(ringHandPosL, 0, evalHandPosL, firstLen * 3, secondLen * 3)
-			System.arraycopy(ringHasHandR, 0, evalHasHandR, firstLen, secondLen)
-			System.arraycopy(ringHandPosR, 0, evalHandPosR, firstLen * 3, secondLen * 3)
+				System.arraycopy(ringTSec, startIdx, evalTSec, 0, firstLen)
+				System.arraycopy(ringPh, startIdx * 3, evalPh, 0, firstLen * 3)
+				System.arraycopy(ringHmdRot, startIdx * 4, evalHmdRot, 0, firstLen * 4)
+				System.arraycopy(ringConnMask, startIdx, evalConnMask, 0, firstLen)
+				System.arraycopy(ringFreshMask, startIdx, evalFreshMask, 0, firstLen)
+				System.arraycopy(ringQRaw, startIdx * 36, evalQRaw, 0, firstLen * 36)
+				System.arraycopy(ringARaw, startIdx * 27, evalARaw, 0, firstLen * 27)
+				System.arraycopy(ringHasHandL, startIdx, evalHasHandL, 0, firstLen)
+				System.arraycopy(ringHandPosL, startIdx * 3, evalHandPosL, 0, firstLen * 3)
+				System.arraycopy(ringHasHandR, startIdx, evalHasHandR, 0, firstLen)
+				System.arraycopy(ringHandPosR, startIdx * 3, evalHandPosR, 0, firstLen * 3)
+
+				if (secondLen > 0) {
+					System.arraycopy(ringTSec, 0, evalTSec, firstLen, secondLen)
+					System.arraycopy(ringPh, 0, evalPh, firstLen * 3, secondLen * 3)
+					System.arraycopy(ringHmdRot, 0, evalHmdRot, firstLen * 4, secondLen * 4)
+					System.arraycopy(ringConnMask, 0, evalConnMask, firstLen, secondLen)
+					System.arraycopy(ringFreshMask, 0, evalFreshMask, firstLen, secondLen)
+					System.arraycopy(ringQRaw, 0, evalQRaw, firstLen * 36, secondLen * 36)
+					System.arraycopy(ringARaw, 0, evalARaw, firstLen * 27, secondLen * 27)
+					System.arraycopy(ringHasHandL, 0, evalHasHandL, firstLen, secondLen)
+					System.arraycopy(ringHandPosL, 0, evalHandPosL, firstLen * 3, secondLen * 3)
+					System.arraycopy(ringHasHandR, 0, evalHasHandR, firstLen, secondLen)
+					System.arraycopy(ringHandPosR, 0, evalHandPosR, firstLen * 3, secondLen * 3)
+				}
+			}
+
+			// Heavy BlindTrackerAutoId solve runs completely outside ringLock so VRServer never stalls
+			val detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+				n = n,
+				tSec = evalTSec,
+				ph = evalPh,
+				hmdRot = evalHmdRot,
+				connMask = evalConnMask,
+				freshMask = evalFreshMask,
+				qRaw = evalQRaw,
+				aRaw = evalARaw,
+				hasHandL = evalHasHandL,
+				handPosL = evalHandPosL,
+				hasHandR = evalHasHandR,
+				handPosR = evalHandPosR,
+				yFloorM = yFloorM,
+			)
+
+			if (detailed == null) {
+				synchronized(ringLock) {
+					if (stateGen == epoch && !isDismissed) {
+						lastEvalEpoch = epoch
+						lastEvalSeq = curSeq
+						lastEvalFloorY = yFloorM
+						return activeAlert
+					}
+					return null
+				}
+			}
+
+			val res = detailed.autoId
+			val candidateAlert: SwapAlert? = if (!res.ok || res.swapCandidates.isEmpty()) {
+				null
+			} else {
+				val lrSwapFlag = res.snrLr >= SNR_LR_ALERT &&
+					res.wSignedCm < -W_SIGNED_ALERT_CM &&
+					res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_THIGH && it.roleB == IkDefaults.IMU_R_THIGH }
+				val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
+					res.wUaCm < -W_UA_ALERT_CM &&
+					res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
+				val treeSwapFlag = (detailed.bestTreeGap >= TREE_GAP_ALERT && detailed.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
+					(detailed.bestTreeGap >= STRONG_TREE_GAP_ALERT && detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
+				val handArmSwap = res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
+					res.snrLr >= 12.0 &&
+					detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
+				val hipWaistGravitySwap = res.swapCandidates.any {
+					it.roleA == IkDefaults.IMU_HIP && it.roleB == IkDefaults.IMU_WAIST && it.gapScore >= HIP_WAIST_GAP_ALERT
+				}
+
+				if (!lrSwapFlag && !uaSwapFlag && !treeSwapFlag && !handArmSwap && !hipWaistGravitySwap) {
+					null
+				} else {
+					val primary = res.swapCandidates[0]
+					val msg = "Possible tracker swap detected: ${primary.label}"
+					SwapAlert(
+						candidates = res.swapCandidates,
+						primary = primary,
+						message = msg,
+						timestampS = nowS,
+						snrLr = res.snrLr,
+						wSignedCm = res.wSignedCm,
+						snrUa = res.snrUa,
+						wUaCm = res.wUaCm,
+						treeGapScore = detailed.bestTreeGap,
+					)
+				}
+			}
+
+			synchronized(ringLock) {
+				if (stateGen != epoch || isDismissed) {
+					return null
+				}
+				lastEvalEpoch = epoch
+				lastEvalSeq = curSeq
+				lastEvalFloorY = yFloorM
+				activeAlert = candidateAlert
+				return candidateAlert
+			}
 		}
-
-		val detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
-			n = n,
-			tSec = evalTSec,
-			ph = evalPh,
-			hmdRot = evalHmdRot,
-			connMask = evalConnMask,
-			freshMask = evalFreshMask,
-			qRaw = evalQRaw,
-			aRaw = evalARaw,
-			hasHandL = evalHasHandL,
-			handPosL = evalHandPosL,
-			hasHandR = evalHasHandR,
-			handPosR = evalHandPosR,
-			yFloorM = yFloorM,
-		) ?: return activeAlert
-
-		val res = detailed.autoId
-		if (!res.ok || res.swapCandidates.isEmpty()) {
-			activeAlert = null
-			return null
-		}
-
-		val lrSwapFlag = res.snrLr >= SNR_LR_ALERT &&
-			res.wSignedCm < -W_SIGNED_ALERT_CM &&
-			res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_THIGH && it.roleB == IkDefaults.IMU_R_THIGH }
-		val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
-			res.wUaCm < -W_UA_ALERT_CM &&
-			res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
-		val treeSwapFlag = (detailed.bestTreeGap >= TREE_GAP_ALERT && detailed.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
-			(detailed.bestTreeGap >= STRONG_TREE_GAP_ALERT && detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
-		val handArmSwap = res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
-			res.snrLr >= 12.0 &&
-			detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
-		val hipWaistGravitySwap = res.swapCandidates.any {
-			it.roleA == IkDefaults.IMU_HIP && it.roleB == IkDefaults.IMU_WAIST && it.gapScore >= HIP_WAIST_GAP_ALERT
-		}
-
-		if (!lrSwapFlag && !uaSwapFlag && !treeSwapFlag && !handArmSwap && !hipWaistGravitySwap) {
-			activeAlert = null
-			return null
-		}
-
-		val primary = res.swapCandidates[0]
-		val msg = "Possible tracker swap detected: ${primary.label}"
-		val alert = SwapAlert(
-			candidates = res.swapCandidates,
-			primary = primary,
-			message = msg,
-			timestampS = nowS,
-			snrLr = res.snrLr,
-			wSignedCm = res.wSignedCm,
-			snrUa = res.snrUa,
-			wUaCm = res.wUaCm,
-			treeGapScore = detailed.bestTreeGap,
-		)
-		activeAlert = alert
-		return alert
 	}
 
 	private fun detectMotionFrame(

@@ -211,7 +211,7 @@ class PerformanceAndLeakSoakTest {
 			poseDisagreementGuardEnabled = false,
 			onlineMountingEnabled = false,
 		)
-		repeat(2000) {
+		repeat(10_000) {
 			mgr.preUpdatePose(tNs)
 			mgr.applyAutoHeadingDownstream(tNs)
 			tNs += dtNs
@@ -333,5 +333,156 @@ class PerformanceAndLeakSoakTest {
 				"Paced T=599 spread=${"%.1f".format(pacedWallMs)} ms (8 slices x 15ms)",
 		)
 		assertTrue(pacedWallMs in 110.0..450.0, "Expected cooperative paced spread ~150-250 ms, got $pacedWallMs ms")
+	}
+
+	@Test
+	fun test50kTickActiveResetSoakZeroLeakAndLatencyStats(@TempDir tmpDir: Path) {
+		val offsets = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.142f,
+			SkeletonConfigOffsets.NECK to 0.080f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.200f,
+			SkeletonConfigOffsets.CHEST to 0.200f,
+			SkeletonConfigOffsets.WAIST to 0.185f,
+			SkeletonConfigOffsets.HIP to 0.041f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.418f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.508f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+		)
+		fun makeActiveTracker(id: Int, pos: TrackerPosition, isHmd: Boolean = false, isHand: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "active-perf-${pos.name}",
+			trackerPosition = pos,
+			hasPosition = isHmd || isHand,
+			hasRotation = true,
+			hasAcceleration = !isHmd && !isHand,
+			isComputed = isHmd || isHand,
+			allowReset = !isHand,
+			allowMounting = !isHmd && !isHand,
+			isHmd = isHmd,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (isHmd) {
+				position = Vector3(0f, 1.60f, 0f)
+			} else if (isHand) {
+				position = Vector3(0f, 1.0f, 0f)
+			} else {
+				resetsHandler.mountingOrientation = Quaternion.IDENTITY
+			}
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		val tHead = makeActiveTracker(0, TrackerPosition.HEAD, isHmd = true)
+		val tLHand = makeActiveTracker(10, TrackerPosition.LEFT_HAND, isHand = true)
+		val tRHand = makeActiveTracker(11, TrackerPosition.RIGHT_HAND, isHand = true)
+		val tImus = arrayOf(
+			makeActiveTracker(1, TrackerPosition.HIP),
+			makeActiveTracker(2, TrackerPosition.WAIST),
+			makeActiveTracker(3, TrackerPosition.CHEST),
+			makeActiveTracker(4, TrackerPosition.LEFT_UPPER_LEG),
+			makeActiveTracker(5, TrackerPosition.RIGHT_UPPER_LEG),
+			makeActiveTracker(6, TrackerPosition.LEFT_LOWER_LEG),
+			makeActiveTracker(7, TrackerPosition.RIGHT_LOWER_LEG),
+			makeActiveTracker(8, TrackerPosition.LEFT_UPPER_ARM),
+			makeActiveTracker(9, TrackerPosition.RIGHT_UPPER_ARM),
+		)
+		val allTrackers = listOf(tHead, tLHand, tRHand) + tImus.toList()
+		val hpm = HumanPoseManager(allTrackers, offsets)
+		val skel = HumanSkeleton(hpm, allTrackers)
+		val mgr = IkHeadingManager(
+			skel,
+			configPath = tmpDir.resolve("ik_heading_active_soak.yml"),
+			startBackgroundWorker = false,
+		)
+		mgr.onFullReset()
+		for (tr in allTrackers) tr.needReset = false
+
+		val bones = arrayOf(
+			skel.headBone, skel.neckBone, skel.upperChestBone, skel.chestBone,
+			skel.waistBone, skel.hipBone, skel.leftUpperLegBone, skel.rightUpperLegBone,
+			skel.leftLowerLegBone, skel.rightLowerLegBone,
+		)
+		val expectedLens = FloatArray(bones.size) { bones[it].length }
+
+		var tNs = 1_000_000_000L
+		val dtNs = 5_000_000L // 200 Hz synthetic stream
+
+		// Warmup 5,000 ticks so SVF reset warmup expires & JIT stabilizes
+		for (step in 0 until 5000) {
+			val phase = step * 0.02f
+			tHead.position = Vector3(0.02f * sin(phase), 1.60f + 0.015f * cos(phase), 0.01f * sin(phase))
+			tImus[0].setRotation(Quaternion.fromRotationVector(Vector3(-0.08f * sin(phase), 0.04f * cos(phase), 0f)))
+			tImus[1].setRotation(Quaternion.fromRotationVector(Vector3(-0.10f * sin(phase), 0f, 0f)))
+			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.14f * sin(phase), 0.05f * cos(phase), 0f)))
+			tImus[3].setRotation(Quaternion.fromRotationVector(Vector3(0.20f * sin(phase), 0f, 0f)))
+			tImus[4].setRotation(Quaternion.fromRotationVector(Vector3(-0.20f * sin(phase), 0f, 0f)))
+			mgr.preUpdatePose(tNs)
+			skel.updatePose()
+			mgr.applyAutoHeadingDownstream(tNs)
+			skel.updateBones()
+			mgr.analyticalSpine.update(tNs)
+			mgr.postUpdatePose(tNs)
+			tNs += dtNs
+		}
+
+		// Allocate timing buffer BEFORE baseline heap snapshot so it is excluded from soak delta
+		val nTicks = 50_000
+		val tickUs = DoubleArray(nTicks)
+		val heapBeforeMb = usedHeapMb()
+
+		var maxBoneErrMm = 0.0
+		var sumTickUs = 0.0
+		val tSoak0 = System.nanoTime()
+		for (step in 0 until nTicks) {
+			val phase = step * 0.015f
+			tHead.position = Vector3(0.02f * sin(phase), 1.60f + 0.015f * cos(phase), 0.01f * sin(phase))
+			tImus[0].setRotation(Quaternion.fromRotationVector(Vector3(-0.08f * sin(phase), 0.04f * cos(phase), 0f)))
+			tImus[1].setRotation(Quaternion.fromRotationVector(Vector3(-0.10f * sin(phase), 0f, 0f)))
+			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.14f * sin(phase), 0.05f * cos(phase), 0f)))
+			tImus[3].setRotation(Quaternion.fromRotationVector(Vector3(0.20f * sin(phase), 0f, 0f)))
+			tImus[4].setRotation(Quaternion.fromRotationVector(Vector3(-0.20f * sin(phase), 0f, 0f)))
+			val t0 = System.nanoTime()
+			mgr.preUpdatePose(tNs)
+			skel.updatePose()
+			mgr.applyAutoHeadingDownstream(tNs)
+			skel.updateBones()
+			mgr.analyticalSpine.update(tNs)
+			mgr.postUpdatePose(tNs)
+			val elapsedUs = (System.nanoTime() - t0) * 1e-3
+			tickUs[step] = elapsedUs
+			sumTickUs += elapsedUs
+			if (step % 500 == 0) {
+				for (b in bones.indices) {
+					val errMm = abs((bones[b].getTailPosition() - bones[b].getPosition()).len() - expectedLens[b]).toDouble() * 1000.0
+					maxBoneErrMm = max(maxBoneErrMm, errMm)
+				}
+			}
+			tNs += dtNs
+		}
+		val soakTotalMs = (System.nanoTime() - tSoak0) * 1e-6
+		val heapAfterMb = usedHeapMb()
+		val heapGrowthMb = heapAfterMb - heapBeforeMb
+
+		tickUs.sort()
+		val avgUs = sumTickUs / nTicks
+		val p95Us = tickUs[(nTicks * 0.95).toInt()]
+		val p99Us = tickUs[(nTicks * 0.99).toInt()]
+		val maxUs = tickUs[nTicks - 1]
+		val svfUpdates = mgr.trackerPositionEstimator.nUpdates
+
+		mgr.shutdown()
+
+		println(
+			"[PerformanceAndLeakSoakTest] 50k ACTIVE-reset soak PASSED in ${"%.1f".format(soakTotalMs)} ms " +
+				"(avg=${"%.3f".format(avgUs)} us/tick, p95=${"%.3f".format(p95Us)} us, p99=${"%.3f".format(p99Us)} us, max=${"%.3f".format(maxUs)} us) | " +
+				"heap ${"%.2f".format(heapBeforeMb)} -> ${"%.2f".format(heapAfterMb)} MB (delta=${"%.2f".format(heapGrowthMb)} MB) | " +
+				"maxBoneErr=${"%.6f".format(maxBoneErrMm)} mm | svfUpdates=$svfUpdates",
+		)
+
+		assertTrue(svfUpdates > 1000L, "Expected active reset soak to exercise SVF strap updates, got nUpdates=$svfUpdates")
+		assertTrue(avgUs < 30.0, "Active reset 50k soak avg $avgUs us/tick exceeded 30.0 us/tick")
+		assertTrue(maxBoneErrMm < 0.001, "Bone stretch violation during active 50k soak: $maxBoneErrMm mm")
+		assertTrue(heapGrowthMb < 4.0, "Retained heap grew too much during active 50k soak: $heapGrowthMb MB")
 	}
 }

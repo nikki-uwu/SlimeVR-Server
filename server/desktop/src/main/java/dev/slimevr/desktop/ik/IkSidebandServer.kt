@@ -11,9 +11,11 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -43,6 +45,7 @@ class IkSidebandServer(
 		const val DEFAULT_PORT = 21111
 		private const val SSE_INTERVAL_MS = 250L
 		private const val DISPATCH_TIMEOUT_MS = 5000L
+		private const val CALIBRATION_DISPATCH_TIMEOUT_MS = 15000L
 		private const val MAX_REQUEST_BYTES = 65536
 		private const val MAX_SSE_CLIENTS = 16
 	}
@@ -159,7 +162,36 @@ class IkSidebandServer(
 		sendJson(ex, status, mapOf("error" to msg))
 	}
 
-	private fun <T> runOnServerThread(block: () -> T): T {
+	private fun trySendError(ex: HttpExchange, status: Int, msg: String) {
+		try {
+			if (ex.responseCode < 0) {
+				sendError(ex, status, msg)
+			}
+		} catch (_: Exception) {
+		}
+	}
+
+	private fun safeClose(ex: HttpExchange) {
+		try {
+			ex.close()
+		} catch (_: Exception) {
+		}
+	}
+
+	private fun optBool(body: JsonNode, field: String): Boolean? {
+		val n = body.get(field) ?: return null
+		return if (n.isNull) null else n.asBoolean()
+	}
+
+	private fun optText(body: JsonNode, field: String): String? {
+		val n = body.get(field) ?: return null
+		return if (n.isNull) null else n.asText()
+	}
+
+	private fun <T> runOnServerThread(
+		timeoutMs: Long = DISPATCH_TIMEOUT_MS,
+		block: () -> T,
+	): T {
 		val disp = taskDispatcher
 		if (disp == null) {
 			return block()
@@ -174,7 +206,27 @@ class IkSidebandServer(
 				}
 			},
 		)
-		return fut.get(DISPATCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+		return fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+	}
+
+	private fun handleDispatchException(ex: HttpExchange, e: Exception, fallbackStatus: Int = 400) {
+		when (e) {
+			is TimeoutException -> trySendError(ex, 504, "Server busy, operation timed out")
+
+			is InterruptedException -> {
+				Thread.currentThread().interrupt()
+				trySendError(ex, 503, "Request interrupted")
+			}
+
+			is ExecutionException -> {
+				val cause = e.cause
+				val msg = cause?.message ?: e.message ?: "Internal server error"
+				val st = if (cause is IllegalArgumentException) 400 else 500
+				trySendError(ex, st, msg)
+			}
+
+			else -> trySendError(ex, fallbackStatus, e.message ?: "Bad request")
+		}
 	}
 
 	private fun handleStatus(ex: HttpExchange) {
@@ -186,7 +238,9 @@ class IkSidebandServer(
 			}
 			sendJson(ex, 200, managerProvider().latestSnapshot)
 		} catch (e: Exception) {
-			sendError(ex, 500, e.message ?: "Internal error")
+			trySendError(ex, 500, e.message ?: "Internal error")
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -272,22 +326,24 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val ah = if (body.has("autoHeadingEnabled")) body.get("autoHeadingEnabled").asBoolean() else null
-			val st = if (body.has("strapAdaptationEnabled")) body.get("strapAdaptationEnabled").asBoolean() else null
-			val sp = if (body.has("rigidSpineIkEnabled")) body.get("rigidSpineIkEnabled").asBoolean() else null
-			val ws = if (body.has("warmStartStraps")) body.get("warmStartStraps").asBoolean() else null
-			val dp = if (body.has("proportionsPromptDismissed")) body.get("proportionsPromptDismissed").asBoolean() else null
-			val li = if (body.has("lowImpactScheduling")) body.get("lowImpactScheduling").asBoolean() else null
-			val sm = if (body.has("spineIkMode")) body.get("spineIkMode").asText() else null
-			val pd = if (body.has("poseDisagreementGuardEnabled")) body.get("poseDisagreementGuardEnabled").asBoolean() else null
-			val om = if (body.has("onlineMountingEnabled")) body.get("onlineMountingEnabled").asBoolean() else null
-			val sd = if (body.has("seatedDriftEnabled") && !body.get("seatedDriftEnabled").isNull) body.get("seatedDriftEnabled").asBoolean() else null
+			val ah = optBool(body, "autoHeadingEnabled")
+			val st = optBool(body, "strapAdaptationEnabled")
+			val sp = optBool(body, "rigidSpineIkEnabled")
+			val ws = optBool(body, "warmStartStraps")
+			val dp = optBool(body, "proportionsPromptDismissed")
+			val li = optBool(body, "lowImpactScheduling")
+			val sm = optText(body, "spineIkMode")
+			val pd = optBool(body, "poseDisagreementGuardEnabled")
+			val om = optBool(body, "onlineMountingEnabled")
+			val sd = optBool(body, "seatedDriftEnabled")
 			val snap = runOnServerThread {
 				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -303,7 +359,9 @@ class IkSidebandServer(
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 500, e.message ?: "Internal error")
+			handleDispatchException(ex, e, fallbackStatus = 500)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -315,18 +373,20 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val action = body.get("action")?.asText() ?: ""
+			val action = optText(body, "action") ?: ""
 			if (action.isBlank()) {
 				sendError(ex, 400, "Missing action")
 				return
 			}
-			val applyMounting = if (body.has("applyMounting")) body.get("applyMounting").asBoolean(true) else true
-			val snap = runOnServerThread {
+			val applyMounting = optBool(body, "applyMounting") ?: true
+			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
 				managerProvider().handleProportionsAction(action, applyMounting)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -338,7 +398,7 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val action = body.get("action")?.asText() ?: ""
+			val action = optText(body, "action") ?: ""
 			if (action.isBlank()) {
 				sendError(ex, 400, "Missing action")
 				return
@@ -348,7 +408,9 @@ class IkSidebandServer(
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -360,17 +422,19 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val action = body.get("action")?.asText()?.lowercase() ?: ""
+			val action = optText(body, "action")?.lowercase() ?: ""
 			if (action != "start" && action != "stop" && action != "cancel") {
 				sendError(ex, 400, "Invalid action (expected start|stop|cancel)")
 				return
 			}
-			val snap = runOnServerThread {
+			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
 				managerProvider().handleMountingAction(action)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -382,27 +446,21 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val action = body.get("action")?.asText()?.lowercase() ?: ""
+			val action = optText(body, "action")?.lowercase() ?: ""
 			if (action != "start" && action != "stop" && action != "cancel" && action != "apply") {
 				sendError(ex, 400, "Invalid action (expected start|stop|cancel|apply)")
 				return
 			}
-			val applyMounting = if (body.has("applyMounting") && !body.get("applyMounting").isNull) {
-				body.get("applyMounting").asBoolean(true)
-			} else {
-				true
-			}
-			val applySwaps: Boolean? = if (body.has("applySwaps") && !body.get("applySwaps").isNull) {
-				body.get("applySwaps").asBoolean()
-			} else {
-				null
-			}
-			val snap = runOnServerThread {
+			val applyMounting = optBool(body, "applyMounting") ?: true
+			val applySwaps = optBool(body, "applySwaps")
+			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
 				managerProvider().handleFirstTimeSetupAction(action, applyMounting, applySwaps)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -414,7 +472,7 @@ class IkSidebandServer(
 				return
 			}
 			val body = readBodyJson(ex)
-			val target = body.get("target")?.asText()?.lowercase() ?: ""
+			val target = optText(body, "target")?.lowercase() ?: ""
 			if (target != "shift" && target != "swap" && target != "all") {
 				sendError(ex, 400, "Invalid target (expected shift|swap|all)")
 				return
@@ -434,7 +492,9 @@ class IkSidebandServer(
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -451,7 +511,9 @@ class IkSidebandServer(
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
-			sendError(ex, 400, e.message ?: "Bad request")
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
 		}
 	}
 
@@ -467,7 +529,9 @@ class IkSidebandServer(
 			ex.sendResponseHeaders(200, html.size.toLong())
 			ex.responseBody.use { it.write(html) }
 		} catch (e: Exception) {
-			sendError(ex, 500, e.message ?: "Internal error")
+			trySendError(ex, 500, e.message ?: "Internal error")
+		} finally {
+			safeClose(ex)
 		}
 	}
 }

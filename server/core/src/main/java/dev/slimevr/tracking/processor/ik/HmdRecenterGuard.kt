@@ -438,7 +438,7 @@ class HmdRecenterGuard {
 			for (j in 0 until snapCount) {
 				if (snapIds[j] == t.id) {
 					val ang = IkMath.quatAngleDeg(qCur, snapQ[j])
-					if (ang > maxDeg) maxDeg = ang
+					if (ang.isFinite() && ang > maxDeg) maxDeg = ang
 					matchedThis = true
 					break
 				}
@@ -446,7 +446,7 @@ class HmdRecenterGuard {
 			for (j in 0 until prevSnapCount) {
 				if (prevSnapIds[j] == t.id) {
 					val ang = IkMath.quatAngleDeg(qCur, prevSnapQ[j])
-					if (ang > maxDeg) maxDeg = ang
+					if (ang.isFinite() && ang > maxDeg) maxDeg = ang
 					matchedThis = true
 					break
 				}
@@ -461,9 +461,11 @@ class HmdRecenterGuard {
 		for (i in bodyTrackers.indices) {
 			val t = bodyTrackers[i]
 			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
+			val qRaw = t.getRawRotation()
+			if (!isValidQuat(qRaw)) continue
 			if (n >= IMU_SNAP_CAP) break
 			snapIds[n] = t.id
-			snapQ[n] = t.getRawRotation()
+			snapQ[n] = qRaw
 			n++
 		}
 		snapCount = n

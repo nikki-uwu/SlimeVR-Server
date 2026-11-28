@@ -226,8 +226,21 @@ object IkMath {
 		lFlat: DoubleArray,
 		regEps: Double = 1e-12,
 	): Boolean {
-		if (n <= 0) return false
-		for (i in 0 until n * n) lFlat[i] = 0.0
+		if (n <= 0 || !regEps.isFinite() || regEps <= 0.0) return false
+		if (aFlat.size < n * n || b.size < n || xOut.size < n || lFlat.size < n * n) return false
+		for (i in 0 until n) {
+			if (!b[i].isFinite()) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
+		}
+		for (idx in 0 until n * n) {
+			if (!aFlat[idx].isFinite()) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
+			lFlat[idx] = 0.0
+		}
 		for (i in 0 until n) {
 			val iOff = i * n
 			var diagSum = 0.0
@@ -236,7 +249,15 @@ object IkMath {
 				diagSum += lIk * lIk
 			}
 			val d = aFlat[iOff + i] - diagSum
+			if (!d.isFinite()) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
 			val lIi = if (d > regEps) sqrt(d) else sqrt(regEps)
+			if (!lIi.isFinite() || lIi <= 0.0) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
 			lFlat[iOff + i] = lIi
 			val invL = 1.0 / lIi
 			for (j in (i + 1) until n) {
@@ -246,7 +267,12 @@ object IkMath {
 					s += lFlat[jOff + k] * lFlat[iOff + k]
 				}
 				val aJi = 0.5 * (aFlat[jOff + i] + aFlat[iOff + j])
-				lFlat[jOff + i] = (aJi - s) * invL
+				val lJi = (aJi - s) * invL
+				if (!lJi.isFinite()) {
+					xOut.fill(0.0, 0, n)
+					return false
+				}
+				lFlat[jOff + i] = lJi
 			}
 		}
 		// Forward substitution: L * y = b (store y in xOut temporarily)
@@ -256,7 +282,12 @@ object IkMath {
 			for (k in 0 until i) {
 				s -= lFlat[iOff + k] * xOut[k]
 			}
-			xOut[i] = s / lFlat[iOff + i]
+			val yI = s / lFlat[iOff + i]
+			if (!yI.isFinite()) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
+			xOut[i] = yI
 		}
 		// Backward substitution: L^T * x = y
 		for (i in (n - 1) downTo 0) {
@@ -264,7 +295,12 @@ object IkMath {
 			for (k in (i + 1) until n) {
 				s -= lFlat[k * n + i] * xOut[k]
 			}
-			xOut[i] = s / lFlat[i * n + i]
+			val xI = s / lFlat[i * n + i]
+			if (!xI.isFinite()) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
+			xOut[i] = xI
 		}
 		return true
 	}

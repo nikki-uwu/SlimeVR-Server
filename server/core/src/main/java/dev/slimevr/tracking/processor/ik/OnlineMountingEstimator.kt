@@ -511,6 +511,14 @@ class OnlineMountingEstimator {
 			return
 		}
 
+		val nowSec = nowNs * 1e-9
+		if (!nowSec.isFinite()) return
+		// Early 50 Hz decimation check before reading boxed Quaternion/Vector3 getters
+		if (hasLastStep) {
+			val rawDt = nowSec - lastStepSec
+			if (rawDt >= -0.5 && rawDt < DT_STEP_MIN_S) return
+		}
+
 		val hmdValid = head.status == TrackerStatus.OK &&
 			head.hasPosition &&
 			head.hasRotation &&
@@ -547,7 +555,7 @@ class OnlineMountingEstimator {
 
 		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
 		stepPreHeadingInternal(
-			nowSec = nowNs * 1e-9,
+			nowSec = nowSec,
 			hmdPos = scratchHmdPos3,
 			hmdRot = scratchHmdRot4,
 			hmdValid = hmdValid,

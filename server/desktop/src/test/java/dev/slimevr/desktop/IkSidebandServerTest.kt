@@ -697,4 +697,86 @@ class IkSidebandServerTest {
 			mgr.shutdown()
 		}
 	}
+
+	@Test
+	fun testPartialConfigExplicitNullPreservesValuesAndDispatchErrors(@TempDir tmpDir: Path) {
+		val hpm = HumanPoseManager(emptyList())
+		val skel = HumanSkeleton(hpm, emptyList())
+		val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("null_cfg.yml"), startBackgroundWorker = false)
+		val srv = IkSidebandServer(managerProvider = { mgr }, taskDispatcher = null, port = 0)
+		assertTrue(srv.start())
+		try {
+			val port = srv.boundPort
+			val (cSet, _) = request(
+				port,
+				"POST",
+				"/api/ik/config",
+				"""{"autoHeadingEnabled":false,"strapAdaptationEnabled":false,"rigidSpineIkEnabled":false,"warmStartStraps":false,"lowImpactScheduling":true,"spineIkMode":"analytical","poseDisagreementGuardEnabled":false,"onlineMountingEnabled":false,"seatedDriftEnabled":false}""",
+			)
+			assertEquals(200, cSet)
+
+			// Explicit JSON nulls must preserve prior values instead of coercing booleans to false
+			val (cNull, nullResp) = request(
+				port,
+				"POST",
+				"/api/ik/config",
+				"""{"autoHeadingEnabled":null,"strapAdaptationEnabled":null,"rigidSpineIkEnabled":null,"warmStartStraps":null,"proportionsPromptDismissed":true,"lowImpactScheduling":null,"spineIkMode":null,"poseDisagreementGuardEnabled":null,"onlineMountingEnabled":null,"seatedDriftEnabled":null}""",
+			)
+			assertEquals(200, cNull)
+			val cfg = mapper.readTree(nullResp).get("config")
+			assertFalse(cfg.get("autoHeadingEnabled").asBoolean())
+			assertFalse(cfg.get("strapAdaptationEnabled").asBoolean())
+			assertFalse(cfg.get("rigidSpineIkEnabled").asBoolean())
+			assertFalse(cfg.get("warmStartStraps").asBoolean())
+			assertTrue(cfg.get("proportionsPromptDismissed").asBoolean())
+			assertTrue(cfg.get("lowImpactScheduling").asBoolean())
+			assertEquals("ANALYTICAL", cfg.get("spineIkMode").asText())
+			assertFalse(cfg.get("poseDisagreementGuardEnabled").asBoolean())
+			assertFalse(cfg.get("onlineMountingEnabled").asBoolean())
+			assertFalse(cfg.get("seatedDriftEnabled").asBoolean())
+		} finally {
+			srv.stop()
+		}
+
+		// Dispatch ExecutionException returns 500 cleanly without crashing/hanging
+		val errSrv = IkSidebandServer(
+			managerProvider = { error("boom-manager") },
+			taskDispatcher = { task -> task.run() },
+			port = 0,
+		)
+		assertTrue(errSrv.start())
+		try {
+			val (cErr, errBody) = request(errSrv.boundPort, "POST", "/api/ik/strap/reset", "{}")
+			assertEquals(500, cErr)
+			assertTrue(errBody.contains("boom-manager"))
+		} finally {
+			errSrv.stop()
+		}
+
+		// Dispatch TimeoutException returns HTTP 504
+		val srvTimeout = IkSidebandServer(
+			managerProvider = { mgr },
+			taskDispatcher = { _ ->
+				// Intentionally never run so dispatch hits timeout
+			},
+			port = 0,
+		)
+		assertTrue(srvTimeout.start())
+		try {
+			val conn = URL("http://127.0.0.1:${srvTimeout.boundPort}/api/ik/strap/reset").openConnection() as HttpURLConnection
+			conn.requestMethod = "POST"
+			conn.connectTimeout = 3000
+			conn.readTimeout = 8000
+			conn.doOutput = true
+			conn.setRequestProperty("Content-Type", "application/json")
+			conn.outputStream.use { it.write("{}".toByteArray(StandardCharsets.UTF_8)) }
+			val code = conn.responseCode
+			val errText = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+			conn.disconnect()
+			assertEquals(504, code, "Timed-out dispatch must return HTTP 504, got $code ($errText)")
+		} finally {
+			srvTimeout.stop()
+			mgr.shutdown()
+		}
+	}
 }

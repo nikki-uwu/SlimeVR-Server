@@ -24,7 +24,9 @@ import kotlin.math.sqrt
  *
  * Strictly zero per-tick heap allocations and Android API 26 compatible.
  */
-class SeatedLyingDriftEstimator {
+class SeatedLyingDriftEstimator @JvmOverloads constructor(
+	private val staggerBlocks: Boolean = false,
+) {
 
 	data class SeatedDriftTelemetry(
 		val enabled: Boolean,
@@ -263,10 +265,14 @@ class SeatedLyingDriftEstimator {
 	private var totalTimeS = 0.0
 	private var binAccumDtS = 0.0
 	private var seatedActiveState = false
-	private var blkSampleIdx = 0
-	private var blkDtSum = 0.0
-	private var blkHipAccSqSum = 0.0
-	private var blkHipFreshCount = 0
+	private val blkSampleIdx = IntArray(NUM_IMUS)
+	private val blkExpectedSamples = IntArray(NUM_IMUS) { BLK_SAMPLES }
+	private val slotFreshThisTick = BooleanArray(NUM_IMUS)
+	private val blkDtSum = DoubleArray(NUM_IMUS)
+	private val hip5sAccSqRing = DoubleArray(BLK_SAMPLES)
+	private val hip5sFreshRing = BooleanArray(BLK_SAMPLES)
+	private var hip5sWriteIdx = 0
+	private var hip5sCount = 0
 
 	// 1.0 s (25-sample) rolling HIP accel RMS for time-aligned phi_walk separation
 	private val hipWalkWinCap = 25
@@ -348,6 +354,9 @@ class SeatedLyingDriftEstimator {
 
 		for (k in 0 until NUM_IMUS) {
 			System.arraycopy(aPriorFlat, 0, aFlat[k], 0, RLS_MAT_SIZE)
+			val startIdx = initialBlkSampleIdx(k)
+			blkSampleIdx[k] = startIdx
+			blkExpectedSamples[k] = BLK_SAMPLES - startIdx
 		}
 
 		val halfN = STFT_NFFT ushr 1
@@ -406,21 +415,33 @@ class SeatedLyingDriftEstimator {
 		else -> true
 	}
 
+	private fun initialBlkSampleIdx(slot: Int): Int = if (staggerBlocks) (slot * 14) % BLK_SAMPLES else 0
+
+	private fun resetSlotBlockAccumulatorsLocked(slot: Int) {
+		blkSampleIdx[slot] = 0
+		blkExpectedSamples[slot] = BLK_SAMPLES
+		blkDtSum[slot] = 0.0
+		blkFreshCount[slot] = 0
+		blkWySum[slot] = 0.0
+		blkValidDtSum[slot] = 0.0
+		blkWxzSqSum[slot] = 0.0
+		blkAccSqSum[slot] = 0.0
+		val gOff = slot * 3
+		blkGsum[gOff] = 0.0
+		blkGsum[gOff + 1] = 0.0
+		blkGsum[gOff + 2] = 0.0
+	}
+
 	private fun resetBlockAccumulatorsLocked() {
-		blkSampleIdx = 0
-		blkDtSum = 0.0
-		blkHipAccSqSum = 0.0
-		blkHipFreshCount = 0
+		hip5sWriteIdx = 0
+		hip5sCount = 0
+		hip5sAccSqRing.fill(0.0)
+		hip5sFreshRing.fill(false)
 		for (k in 0 until NUM_IMUS) {
-			blkFreshCount[k] = 0
-			blkWySum[k] = 0.0
-			blkValidDtSum[k] = 0.0
-			blkWxzSqSum[k] = 0.0
-			blkAccSqSum[k] = 0.0
-			val gOff = k * 3
-			blkGsum[gOff] = 0.0
-			blkGsum[gOff + 1] = 0.0
-			blkGsum[gOff + 2] = 0.0
+			resetSlotBlockAccumulatorsLocked(k)
+			val startIdx = initialBlkSampleIdx(k)
+			blkSampleIdx[k] = startIdx
+			blkExpectedSamples[k] = BLK_SAMPLES - startIdx
 		}
 	}
 
@@ -473,7 +494,9 @@ class SeatedLyingDriftEstimator {
 		val sol = colSol[slot]
 		val cov = covBNoise[slot]
 
-		IkMath.solveSpdCholeskyInPlace(RLS_DIM, a, c, x, l, regEps = 1e-12)
+		if (!IkMath.solveSpdCholeskyInPlace(RLS_DIM, a, c, x, l, regEps = 1e-12)) {
+			return
+		}
 
 		for (j in 0 until RLS_DIM) {
 			for (i in 0 until RLS_DIM) {
@@ -642,7 +665,9 @@ class SeatedLyingDriftEstimator {
 	}
 
 	private fun evalShrinkageLocked(slot: Int, g3: DoubleArray): Double {
+		if (!g3[0].isFinite() || !g3[1].isFinite() || !g3[2].isFinite()) return 0.0
 		val b = xCur[slot]
+		if (!b[0].isFinite() || !b[1].isFinite() || !b[2].isFinite()) return 0.0
 		val rRaw = g3[0] * b[0] + g3[1] * b[1] + g3[2] * b[2]
 		val cov = covBNoise[slot]
 		val aInv = aInvFlat[slot]
@@ -660,6 +685,7 @@ class SeatedLyingDriftEstimator {
 		} else {
 			varNoise
 		}
+		if (!rRaw.isFinite() || !varR.isFinite()) return 0.0
 		val sigR = sqrt(max(0.0, varR))
 		val dbEff = max(DB_FLOOR_DPM, Z_DB * sigR)
 		val absRaw = abs(rRaw)
@@ -814,73 +840,82 @@ class SeatedLyingDriftEstimator {
 		hipWalkActiveNow = rms > BLK_DYN_HIP_ACC_MAX_MPS2
 	}
 
-	private fun evaluateBlk5Locked(hasWaist: Boolean, hasLeftArm: Boolean, hasRightArm: Boolean) {
-		val blkDtS = blkDtSum
-		val hasHipStats = blkHipFreshCount > 0
-		val hipRms5s = if (hasHipStats) sqrt(blkHipAccSqSum / blkHipFreshCount) else 0.0
-		val hipDynamicOk = !hasHipStats || (hipRms5s <= BLK_DYN_HIP_ACC_MAX_MPS2)
-		val alpha = if (blkDtS > 0.0) exp(-blkDtS / TAU_FORGET_S) else 1.0
-		val invSigmaBlkSq = 1.0 / (SIGMA_BLK_DPM * SIGMA_BLK_DPM)
-
-		for (k in 0 until NUM_IMUS) {
-			if (!isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) continue
-
-			if (anyDataObserved[k] && blkDtS > 0.0) {
-				val a = aFlat[k]
-				val c = cVec[k]
-				for (idx in 0 until RLS_MAT_SIZE) {
-					val aObs = a[idx] - aPriorFlat[idx]
-					a[idx] = aPriorFlat[idx] + alpha * aObs
-				}
-				for (i in 0 until RLS_DIM) {
-					c[i] *= alpha
-				}
+	private fun computeHipDynamicOkLocked(): Boolean {
+		var freshCnt = 0
+		var accSqSum = 0.0
+		for (i in 0 until hip5sCount) {
+			if (hip5sFreshRing[i]) {
+				freshCnt++
+				accSqSum += hip5sAccSqRing[i]
 			}
+		}
+		if (freshCnt <= 0) return true
+		val hipRms5s = sqrt(max(0.0, accSqSum) / freshCnt)
+		return hipRms5s <= BLK_DYN_HIP_ACC_MAX_MPS2
+	}
 
-			val nFresh = blkFreshCount[k]
-			val validDt = blkValidDtSum[k]
-			val freshFrac = nFresh.toDouble() / BLK_SAMPLES
-			var admitted = false
-			if (hipDynamicOk &&
-				nFresh >= 2 &&
-				validDt > 1e-6 &&
-				freshFrac >= BLK_MIN_FRESH_FRAC
-			) {
-				val gOff = k * 3
-				val gmx = blkGsum[gOff]
-				val gmy = blkGsum[gOff + 1]
-				val gmz = blkGsum[gOff + 2]
-				val gNorm = sqrt(gmx * gmx + gmy * gmy + gmz * gmz)
-				if (gNorm > 1e-9) {
-					val invGNorm = 1.0 / gNorm
-					val gbx = gmx * invGNorm
-					val gby = gmy * invGNorm
-					val gbz = gmz * invGNorm
+	private fun evaluateSlotBlk5Locked(k: Int, hipDynamicOk: Boolean, hasWaist: Boolean, freshNow: Boolean) {
+		val blkDtS = blkDtSum[k]
+		val alpha = if (blkDtS > 0.0) exp(-blkDtS / TAU_FORGET_S) else 1.0
 
-					val bufOff = k * BLK_SAMPLES
-					var maxTiltDeg = 0.0
-					for (i in 0 until nFresh) {
-						val idx = bufOff + i
-						val gx = blkGxBuf[idx]
-						val gy = blkGyBuf[idx]
-						val gz = blkGzBuf[idx]
-						val cx = gy * gbz - gz * gby
-						val cy = gz * gbx - gx * gbz
-						val cz = gx * gby - gy * gbx
-						val dot = gx * gbx + gy * gby + gz * gbz
-						val tiltDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), dot) * RAD_TO_DEG
-						if (tiltDeg > maxTiltDeg) maxTiltDeg = tiltDeg
-					}
+		if (anyDataObserved[k] && blkDtS > 0.0) {
+			val a = aFlat[k]
+			val c = cVec[k]
+			for (idx in 0 until RLS_MAT_SIZE) {
+				val aObs = a[idx] - aPriorFlat[idx]
+				a[idx] = aPriorFlat[idx] + alpha * aObs
+			}
+			for (i in 0 until RLS_DIM) {
+				c[i] *= alpha
+			}
+		}
 
-					val wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
-					val accRms = sqrt(blkAccSqSum[k] / nFresh)
-					val wyBlkMean = blkWySum[k] / validDt
-					if (maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
-						wxzRms < BLK_MAX_WXZ_RMS_DPS &&
-						accRms < BLK_MAX_ACC_RMS_MPS2 &&
-						abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM
-					) {
-						var vetoed = false
+		val nFresh = blkFreshCount[k]
+		val validDt = blkValidDtSum[k]
+		val expSamples = max(1, blkExpectedSamples[k])
+		val freshFrac = nFresh.toDouble() / expSamples
+		var admitted = false
+		if (hipDynamicOk &&
+			nFresh >= 2 &&
+			validDt > 1e-6 &&
+			freshFrac >= BLK_MIN_FRESH_FRAC
+		) {
+			val gOff = k * 3
+			val gmx = blkGsum[gOff]
+			val gmy = blkGsum[gOff + 1]
+			val gmz = blkGsum[gOff + 2]
+			val gNorm = sqrt(gmx * gmx + gmy * gmy + gmz * gmz)
+			if (gNorm > 1e-9) {
+				val invGNorm = 1.0 / gNorm
+				val gbx = gmx * invGNorm
+				val gby = gmy * invGNorm
+				val gbz = gmz * invGNorm
+
+				val bufOff = k * BLK_SAMPLES
+				var maxTiltDeg = 0.0
+				for (i in 0 until nFresh) {
+					val idx = bufOff + i
+					val gx = blkGxBuf[idx]
+					val gy = blkGyBuf[idx]
+					val gz = blkGzBuf[idx]
+					val cx = gy * gbz - gz * gby
+					val cy = gz * gbx - gx * gbz
+					val cz = gx * gby - gy * gbx
+					val dot = gx * gbx + gy * gby + gz * gbz
+					val tiltDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), dot) * RAD_TO_DEG
+					if (tiltDeg > maxTiltDeg) maxTiltDeg = tiltDeg
+				}
+
+				val wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
+				val accRms = sqrt(blkAccSqSum[k] / nFresh)
+				val wyBlkMean = blkWySum[k] / validDt
+				if (maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
+					wxzRms < BLK_MAX_WXZ_RMS_DPS &&
+					accRms < BLK_MAX_ACC_RMS_MPS2 &&
+					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM
+				) {
+					var vetoed = false
+					if (abs(wyBlkMean) > STFT_WY_ABS_MIN_DPM) {
 						val stftN = stftCount[k]
 						if (stftN >= STFT_MIN_SAMPLES) {
 							val ring = stftWyRing[k]
@@ -897,58 +932,62 @@ class SeatedLyingDriftEstimator {
 									(abs(wyBlkMean) <= STFT_CONST_BIAS_MAX_DPM) &&
 									(lastStftHalfDiffDpm <= STFT_CONST_BIAS_HALF_DIFF_MAX_DPM) &&
 									(ratioDcAcPost <= STFT_RATIO_VETO)
-							if (abs(wyBlkMean) > STFT_WY_ABS_MIN_DPM &&
-								!isStationaryConstantBias &&
-								lastStftRatioDcPost > STFT_RATIO_VETO
-							) {
+							if (!isStationaryConstantBias && lastStftRatioDcPost > STFT_RATIO_VETO) {
 								vetoed = true
 								stftVetoCount[k]++
 							}
 						}
-
-						if (!vetoed) {
-							val h = hBlkScratch
-							h[0] = gbx
-							h[1] = gby
-							h[2] = gbz
-							h[3] = 0.0
-
-							val x = xCur[k]
-							val yPred = gbx * x[0] + gby * x[1] + gbz * x[2]
-							val absRes = abs(wyBlkMean - yPred)
-							val huber = if (absRes <= HUBER_DELTA_BLK_DPM) 1.0 else HUBER_DELTA_BLK_DPM / max(absRes, 1e-6)
-							val sigEff = SIGMA_BLK_DPM * (1.0 + 0.35 * (wxzRms / 1.5))
-							val w = huber / (sigEff * sigEff)
-
-							val a = aFlat[k]
-							val c = cVec[k]
-							for (i in 0 until 3) {
-								val hi = h[i]
-								c[i] += w * hi * wyBlkMean
-								val iOff = i * RLS_DIM
-								for (j in 0 until 3) {
-									a[iOff + j] += w * hi * h[j]
-								}
-							}
-							anyDataObserved[k] = true
-							blk5AdmittedCount[k]++
-							lastAdmittedBlk5TimeS[k] = totalTimeS
-							highMotionSinceBlk5S[k] = 0.0
-							admitted = true
-						}
 					}
-				}
-			}
 
-			if (admitted || anyDataObserved[k]) {
-				solveRlsAndNoiseCov(k)
-				if (hasValidGpcb[k]) {
-					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
+					if (!vetoed) {
+						val h = hBlkScratch
+						h[0] = gbx
+						h[1] = gby
+						h[2] = gbz
+						h[3] = 0.0
+
+						val x = xCur[k]
+						val yPred = gbx * x[0] + gby * x[1] + gbz * x[2]
+						val absRes = abs(wyBlkMean - yPred)
+						val huber = if (absRes <= HUBER_DELTA_BLK_DPM) 1.0 else HUBER_DELTA_BLK_DPM / max(absRes, 1e-6)
+						val baseBlkSigma = if (expSamples < BLK_SAMPLES) {
+							SIGMA_BLK_DPM * sqrt(BLK_SAMPLES.toDouble() / expSamples)
+						} else {
+							SIGMA_BLK_DPM
+						}
+						val sigEff = baseBlkSigma * (1.0 + 0.35 * (wxzRms / 1.5))
+						val w = huber / (sigEff * sigEff)
+
+						val a = aFlat[k]
+						val c = cVec[k]
+						for (i in 0 until 3) {
+							val hi = h[i]
+							c[i] += w * hi * wyBlkMean
+							val iOff = i * RLS_DIM
+							for (j in 0 until 3) {
+								a[iOff + j] += w * hi * h[j]
+							}
+						}
+						anyDataObserved[k] = true
+						blk5AdmittedCount[k]++
+						lastAdmittedBlk5TimeS[k] = totalTimeS
+						highMotionSinceBlk5S[k] = 0.0
+						admitted = true
+					}
 				}
 			}
 		}
 
-		if (!hasWaist) {
+		if (admitted || anyDataObserved[k]) {
+			solveRlsAndNoiseCov(k)
+			if (freshNow && hasValidGpcb[k]) {
+				estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
+			}
+		}
+
+		resetSlotBlockAccumulatorsLocked(k)
+
+		if (!hasWaist && k == IkDefaults.IMU_HIP) {
 			estDriftDpm[IkDefaults.IMU_WAIST] = estDriftDpm[IkDefaults.IMU_HIP]
 			appliedSeatedDeg[IkDefaults.IMU_WAIST] = appliedSeatedDeg[IkDefaults.IMU_HIP]
 			learnedAxisCount[IkDefaults.IMU_WAIST] = learnedAxisCount[IkDefaults.IMU_HIP]
@@ -956,9 +995,6 @@ class SeatedLyingDriftEstimator {
 			stftVetoCount[IkDefaults.IMU_WAIST] = stftVetoCount[IkDefaults.IMU_HIP]
 			svfAnchorCount[IkDefaults.IMU_WAIST] = svfAnchorCount[IkDefaults.IMU_HIP]
 		}
-
-		resetBlockAccumulatorsLocked()
-		publishTelemetryLocked()
 	}
 
 	private fun computeCircularMedian3Deg(a0: Double, a1: Double, a2: Double): Double {
@@ -1123,15 +1159,20 @@ class SeatedLyingDriftEstimator {
 
 			val dtMin = dt / 60.0
 			if (runBin) {
-				blkDtSum += binDt
-				if (freshMask[0] && accNormMps2[0].isFinite()) {
-					val acc0 = abs(accNormMps2[0])
-					blkHipFreshCount++
-					blkHipAccSqSum += acc0 * acc0
+				val hipFresh = freshMask[0] && accNormMps2[0].isFinite()
+				val acc0 = if (hipFresh) abs(accNormMps2[0]) else 0.0
+				hip5sAccSqRing[hip5sWriteIdx] = acc0 * acc0
+				hip5sFreshRing[hip5sWriteIdx] = hipFresh
+				var nextHip5Idx = hip5sWriteIdx + 1
+				if (nextHip5Idx == BLK_SAMPLES) nextHip5Idx = 0
+				hip5sWriteIdx = nextHip5Idx
+				if (hip5sCount < BLK_SAMPLES) hip5sCount++
+				if (hipFresh) {
 					pushHipWalkSampleLocked(acc0)
 				}
 			}
 
+			val hipPhaseBase = blkSampleIdx[0]
 			for (k in 0 until NUM_IMUS) {
 				val active = isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)
 				if (!active) {
@@ -1141,18 +1182,33 @@ class SeatedLyingDriftEstimator {
 						dtSincePrevR[k] = 0.0
 						highMotionSinceBlk5S[k] = 0.0
 						clearStftSlotLocked(k)
+						resetSlotBlockAccumulatorsLocked(k)
+						val startIdx = initialBlkSampleIdx(k)
+						blkSampleIdx[k] = startIdx
+						blkExpectedSamples[k] = BLK_SAMPLES - startIdx
 					}
+					slotFreshThisTick[k] = false
 					estDriftDpm[k] = 0.0
 					continue
 				}
-				prevSlotActive[k] = true
+				if (!prevSlotActive[k]) {
+					prevSlotActive[k] = true
+					val startIdx = if (staggerBlocks) (hipPhaseBase + k * 14) % BLK_SAMPLES else hipPhaseBase
+					blkSampleIdx[k] = startIdx
+					blkExpectedSamples[k] = BLK_SAMPLES - startIdx
+				}
 
 				val qx = rawQx[k]
 				val qy = rawQy[k]
 				val qz = rawQz[k]
 				val qw = rawQw[k]
-				val quatFinite = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite()
+				val quatFinite = qx.isFinite() &&
+					qy.isFinite() &&
+					qz.isFinite() &&
+					qw.isFinite() &&
+					(qx * qx + qy * qy + qz * qz + qw * qw > 1e-12)
 				val freshK = freshMask[k] && quatFinite
+				slotFreshThisTick[k] = freshK
 
 				if (freshK || !hasValidGpcb[k]) {
 					if (quatFinite) {
@@ -1197,6 +1253,8 @@ class SeatedLyingDriftEstimator {
 				}
 
 				if (runBin) {
+					blkDtSum[k] += binDt
+					blkSampleIdx[k]++
 					if (freshK) {
 						IkMath.quatToMat3(qx, qy, qz, qw, rCurScratch, 0)
 						if (!hasPrevBinR[k]) {
@@ -1264,21 +1322,31 @@ class SeatedLyingDriftEstimator {
 			}
 
 			if (!hasWaist) {
+				slotFreshThisTick[IkDefaults.IMU_WAIST] = slotFreshThisTick[IkDefaults.IMU_HIP]
 				outDeltaAppliedDeg[IkDefaults.IMU_WAIST] = outDeltaAppliedDeg[IkDefaults.IMU_HIP]
 				estDriftDpm[IkDefaults.IMU_WAIST] = estDriftDpm[IkDefaults.IMU_HIP]
-				if (seatedPosture && freshMask[IkDefaults.IMU_HIP]) {
+				if (seatedPosture && slotFreshThisTick[IkDefaults.IMU_HIP]) {
 					appliedSeatedDeg[IkDefaults.IMU_WAIST] = appliedSeatedDeg[IkDefaults.IMU_HIP]
 				}
 			}
 
+			var anyBlk5Completed = false
 			if (runBin) {
-				blkSampleIdx++
-				if (blkSampleIdx >= BLK_SAMPLES) {
-					evaluateBlk5Locked(hasWaist, hasLeftArm, hasRightArm)
-				} else if (prevSeated != seatedPosture || latestTelemetry.enabled != enabled) {
-					publishTelemetryLocked()
+				var hipDynCached = false
+				var hipDynOk = true
+				for (k in 0 until NUM_IMUS) {
+					if (!isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) continue
+					if (blkSampleIdx[k] >= BLK_SAMPLES) {
+						if (!hipDynCached) {
+							hipDynOk = computeHipDynamicOkLocked()
+							hipDynCached = true
+						}
+						evaluateSlotBlk5Locked(k, hipDynOk, hasWaist, slotFreshThisTick[k])
+						anyBlk5Completed = true
+					}
 				}
-			} else if (prevSeated != seatedPosture || latestTelemetry.enabled != enabled) {
+			}
+			if (anyBlk5Completed || prevSeated != seatedPosture || latestTelemetry.enabled != enabled) {
 				publishTelemetryLocked()
 			}
 		}
@@ -1312,12 +1380,14 @@ class SeatedLyingDriftEstimator {
 				val corDeg = svfCorObsDeg[k]
 				if (!corDeg.isFinite()) continue
 
+				val nodeInfRaw = svfNodeInfo[k]
+				if (!nodeInfRaw.isFinite()) continue
 				val infK = if (k == IkDefaults.IMU_CHEST) {
-					max(svfNodeInfo[k], svfChInfo)
+					max(nodeInfRaw, svfChInfo)
 				} else {
-					svfNodeInfo[k]
+					nodeInfRaw
 				}
-				if (infK < minEdgeInfo) continue
+				if (!infK.isFinite() || infK < minEdgeInfo) continue
 
 				val p = phiPcb[k]
 				val pNorm = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
@@ -1516,7 +1586,7 @@ class SeatedLyingDriftEstimator {
 		telemetryWriteIdx = writeIdx xor 1
 
 		val en = enabled
-		val activePosture = en && !pausedForTracking && seatedActiveState
+		val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
 		var activeCnt = 0
 		for (k in 0 until NUM_IMUS) {
 			val x = xCur[k]
@@ -1554,7 +1624,7 @@ class SeatedLyingDriftEstimator {
 		if (!copyArrays) return latestTelemetry
 		synchronized(stateLock) {
 			val en = enabled
-			val activePosture = en && !pausedForTracking && seatedActiveState
+			val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
 			var activeCnt = 0
 			val estCopy = DoubleArray(NUM_IMUS)
 			val appCopy = DoubleArray(NUM_IMUS)

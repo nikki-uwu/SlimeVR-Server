@@ -1915,6 +1915,7 @@ class HumanSkeleton(
 			}
 		}
 		legTweaks.resetBuffer()
+		ikHeadingManager.onMountingReset()
 		LogManager.info("[HumanSkeleton] Clear: mounting ($resetSourceName)")
 
 		if (humanPoseManager.server != null) {

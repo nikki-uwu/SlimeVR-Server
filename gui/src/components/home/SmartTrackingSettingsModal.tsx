@@ -4,7 +4,13 @@ import { BaseModal } from '@/components/commons/BaseModal';
 import { Typography } from '@/components/commons/Typography';
 import { Button } from '@/components/commons/Button';
 import { CheckboxInternal } from '@/components/commons/Checkbox';
-import { useSmartTracking } from '@/hooks/smart-tracking';
+import { WarningIcon } from '@/components/commons/icon/WarningIcon';
+import {
+  fmtNum,
+  fmtSignedNum,
+  getLastSidebandError,
+  useSmartTracking,
+} from '@/hooks/smart-tracking';
 
 const SEATED_SLOT_LABELS = [
   'Hip',
@@ -28,8 +34,10 @@ export function SmartTrackingSettingsModal({
   onOpenProportions: () => void;
 }) {
   const { l10n } = useLocalization();
-  const { status, updateConfig, resetStraps } = useSmartTracking();
+  const { available, status, lastError, updateConfig, resetStraps } =
+    useSmartTracking();
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   if (!status) return null;
 
@@ -46,8 +54,8 @@ export function SmartTrackingSettingsModal({
   const poseGuardStatusText = !poseGuardEnabled
     ? l10n.getString('home-smart_tracking-status-off')
     : poseGuardActive
-      ? `${l10n.getString('home-smart_tracking-status-active')} · ${poseDisagreementGuard?.dampedNode ?? 'IMU'} (w=${poseDisagreementGuard!.minW.toFixed(2)})`
-      : `${l10n.getString('home-smart_tracking-status-standby')} (w=${(poseDisagreementGuard?.minW ?? 1).toFixed(2)})`;
+      ? `${l10n.getString('home-smart_tracking-status-active')} | ${poseDisagreementGuard?.dampedNode ?? 'IMU'} (w=${fmtNum(poseDisagreementGuard?.minW, 2, '1.00')})`
+      : `${l10n.getString('home-smart_tracking-status-standby')} (w=${fmtNum(poseDisagreementGuard?.minW, 2, '1.00')})`;
   const onlineMountingEnabled = config.onlineMountingEnabled ?? true;
   const onlineMountingActive =
     onlineMountingEnabled && !!onlineMounting?.active;
@@ -56,8 +64,8 @@ export function SmartTrackingSettingsModal({
   const onlineMountingStatusText = !onlineMountingEnabled
     ? l10n.getString('home-smart_tracking-status-off')
     : onlineMountingActive
-      ? `${l10n.getString('home-smart_tracking-status-active')} (${onlineMountingMax.toFixed(1)} deg max, ${onlineMountingAcc.toFixed(0)}s)`
-      : `${l10n.getString('home-smart_tracking-status-standby')} (${onlineMountingAcc.toFixed(0)}s)`;
+      ? `${l10n.getString('home-smart_tracking-status-active')} (${fmtNum(onlineMountingMax, 1, '0.0')} deg max, ${fmtNum(onlineMountingAcc, 0, '0')}s)`
+      : `${l10n.getString('home-smart_tracking-status-standby')} (${fmtNum(onlineMountingAcc, 0, '0')}s)`;
   const seatedDriftEnabled = config.seatedDriftEnabled ?? true;
   const seatedPostureActive =
     seatedDriftEnabled && !!seatedDrift?.seatedPostureActive;
@@ -85,6 +93,23 @@ export function SmartTrackingSettingsModal({
   const isCalibrated = proportions.status === 'CALIBRATED';
   const eyeHeightCm = proportions.eyeHeightCm ?? proportions.currentHeightCm;
   const fullHeightCm = proportions.estimatedFullHeightCm ?? eyeHeightCm / 0.936;
+  const controlsDisabled = busy || !available;
+  const displayedError = actionError || (available ? null : lastError);
+
+  const runMutation = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      const res = await fn();
+      if (!res) {
+        setActionError(
+          getLastSidebandError() || 'Unable to update Smart Tracking setting.'
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <BaseModal
@@ -99,6 +124,30 @@ export function SmartTrackingSettingsModal({
           id="home-smart_tracking-settings-title"
         />
 
+        {!available && (
+          <div
+            role="alert"
+            className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-50 rounded-md px-3 py-2 flex items-center gap-2 text-status-warning"
+          >
+            <span className="flex-shrink-0">
+              <WarningIcon width={18} />
+            </span>
+            <Typography>
+              Smart Tracking sideband is offline. Settings are read-only until
+              reconnected.
+            </Typography>
+          </div>
+        )}
+
+        {displayedError && (
+          <div
+            role="alert"
+            className="bg-status-critical bg-opacity-15 border border-status-critical border-opacity-50 rounded-md px-3 py-2"
+          >
+            <Typography>{displayedError}</Typography>
+          </div>
+        )}
+
         {/* Strap warm-start & reset */}
         <div className="flex flex-col gap-2">
           <Typography
@@ -111,34 +160,27 @@ export function SmartTrackingSettingsModal({
             outlined
             color="secondary"
             checked={config.warmStartStraps}
-            disabled={busy}
+            disabled={controlsDisabled}
             label={l10n.getString('home-smart_tracking-settings-warm_start')}
-            onChange={async (e) => {
-              setBusy(true);
-              try {
-                await updateConfig({
-                  warmStartStraps: e.currentTarget.checked,
-                });
-              } finally {
-                setBusy(false);
-              }
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              void runMutation(() =>
+                updateConfig({
+                  warmStartStraps: checked,
+                })
+              );
             }}
           />
           <div className="flex items-center justify-between gap-2 bg-background-70 rounded-md px-3 py-2">
             <Typography color="secondary">
-              {`Converged edges: ${strapSelfId.nGreen} / ${strapSelfId.edges.length} · ${strapSelfId.tAccumS.toFixed(0)}s`}
+              {`Converged edges: ${strapSelfId.nGreen} / ${strapSelfId.edges.length} | ${fmtNum(strapSelfId.tAccumS, 0, '0')}s`}
             </Typography>
             <Button
               variant="tertiary"
-              disabled={busy}
+              disabled={controlsDisabled}
               className="py-1.5 px-3"
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await resetStraps();
-                } finally {
-                  setBusy(false);
-                }
+              onClick={() => {
+                void runMutation(() => resetStraps());
               }}
               id="home-smart_tracking-settings-clear_saved"
             />
@@ -172,12 +214,13 @@ export function SmartTrackingSettingsModal({
                   : l10n.getString('home-smart_tracking-proportions-default')}
               </span>
               <Typography color="secondary">
-                {`Eye ${eyeHeightCm.toFixed(1)} cm · Est. Full ${fullHeightCm.toFixed(1)} cm`}
+                {`Eye ${fmtNum(eyeHeightCm, 1)} cm | Est. Full ${fmtNum(fullHeightCm, 1)} cm`}
               </Typography>
             </div>
             <Button
               variant="primary"
               className="py-1.5 px-3"
+              disabled={controlsDisabled}
               onClick={onOpenProportions}
               id="home-smart_tracking-proportions-calibrate"
             />
@@ -218,19 +261,17 @@ export function SmartTrackingSettingsModal({
             outlined
             color="secondary"
             checked={poseGuardEnabled}
-            disabled={busy}
+            disabled={controlsDisabled}
             label={l10n.getString(
               'home-smart_tracking-settings-pose_guard_toggle'
             )}
-            onChange={async (e) => {
-              setBusy(true);
-              try {
-                await updateConfig({
-                  poseDisagreementGuardEnabled: e.currentTarget.checked,
-                });
-              } finally {
-                setBusy(false);
-              }
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              void runMutation(() =>
+                updateConfig({
+                  poseDisagreementGuardEnabled: checked,
+                })
+              );
             }}
           />
         </div>
@@ -267,19 +308,17 @@ export function SmartTrackingSettingsModal({
             outlined
             color="secondary"
             checked={onlineMountingEnabled}
-            disabled={busy}
+            disabled={controlsDisabled}
             label={l10n.getString(
               'home-smart_tracking-settings-online_mounting_toggle'
             )}
-            onChange={async (e) => {
-              setBusy(true);
-              try {
-                await updateConfig({
-                  onlineMountingEnabled: e.currentTarget.checked,
-                });
-              } finally {
-                setBusy(false);
-              }
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              void runMutation(() =>
+                updateConfig({
+                  onlineMountingEnabled: checked,
+                })
+              );
             }}
           />
         </div>
@@ -316,25 +355,23 @@ export function SmartTrackingSettingsModal({
             outlined
             color="secondary"
             checked={seatedDriftEnabled}
-            disabled={busy}
+            disabled={controlsDisabled}
             label={l10n.getString(
               'home-smart_tracking-settings-seated_drift_toggle'
             )}
-            onChange={async (e) => {
-              setBusy(true);
-              try {
-                await updateConfig({
-                  seatedDriftEnabled: e.currentTarget.checked,
-                });
-              } finally {
-                setBusy(false);
-              }
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              void runMutation(() =>
+                updateConfig({
+                  seatedDriftEnabled: checked,
+                })
+              );
             }}
           />
           {seatedDrift && (
             <div className="flex flex-col gap-1.5 bg-background-70 rounded-md px-3 py-2">
               <Typography color="secondary">
-                {`Active seated trackers: ${seatedDrift.activeSeatedCount} · 3D PCB axes learned: ${totalLearnedAxes}/${totalPossibleAxes}`}
+                {`Active seated trackers: ${seatedDrift.activeSeatedCount} | 3D PCB axes learned: ${totalLearnedAxes}/${totalPossibleAxes}`}
               </Typography>
               {activeSeatedSlots.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
@@ -343,7 +380,7 @@ export function SmartTrackingSettingsModal({
                       key={s.slot}
                       className="text-standard text-background-20 bg-background-80 rounded px-2 py-0.5"
                     >
-                      {`${SEATED_SLOT_LABELS[s.slot] ?? `Slot ${s.slot + 1}`}: ${s.axes}/3 axes · ${s.dpm.toFixed(1)} dpm (${s.appliedDeg >= 0 ? '+' : ''}${s.appliedDeg.toFixed(1)} deg)`}
+                      {`${SEATED_SLOT_LABELS[s.slot] ?? `Slot ${s.slot + 1}`}: ${s.axes}/3 axes | ${fmtNum(s.dpm, 1, '0.0')} dpm (${fmtSignedNum(s.appliedDeg, 1, '0.0')} deg)`}
                     </span>
                   ))}
                 </div>
@@ -364,17 +401,15 @@ export function SmartTrackingSettingsModal({
             outlined
             color="secondary"
             checked={config.lowImpactScheduling ?? true}
-            disabled={busy}
+            disabled={controlsDisabled}
             label={l10n.getString('home-smart_tracking-settings-low_impact')}
-            onChange={async (e) => {
-              setBusy(true);
-              try {
-                await updateConfig({
-                  lowImpactScheduling: e.currentTarget.checked,
-                });
-              } finally {
-                setBusy(false);
-              }
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              void runMutation(() =>
+                updateConfig({
+                  lowImpactScheduling: checked,
+                })
+              );
             }}
           />
         </div>

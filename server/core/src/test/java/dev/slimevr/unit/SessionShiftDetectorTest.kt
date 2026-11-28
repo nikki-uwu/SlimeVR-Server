@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
@@ -789,5 +790,96 @@ class SessionShiftDetectorTest {
 		val alloc2 = bytesAfter - bytesMid
 		assertTrue(det.evaluated, "Should have auto-evaluated during zero-alloc test")
 		assertEquals(0L, alloc2, "Hot ingestion + auto-evaluation must allocate 0 bytes (run1=$alloc1, run2=$alloc2)")
+	}
+
+	@Test
+	fun testIngestFromSkeleton200HzEarlyDecimationZeroAllocAndParity() {
+		fun mkTracker(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "shift-$id",
+			trackerPosition = pos,
+			hasPosition = hasPos,
+			hasRotation = true,
+			hasAcceleration = false,
+			isHmd = hasPos,
+			allowReset = false,
+			allowMounting = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (hasPos) position = Vector3(0f, STAND_Y_M.toFloat(), 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		val head = mkTracker(0, TrackerPosition.HEAD, hasPos = true)
+		val hip = mkTracker(1, TrackerPosition.HIP)
+		val waist = mkTracker(2, TrackerPosition.WAIST)
+		val chest = mkTracker(3, TrackerPosition.CHEST)
+		val lTh = mkTracker(4, TrackerPosition.LEFT_UPPER_LEG)
+		val rTh = mkTracker(5, TrackerPosition.RIGHT_UPPER_LEG)
+		val lSh = mkTracker(6, TrackerPosition.LEFT_LOWER_LEG)
+		val rSh = mkTracker(7, TrackerPosition.RIGHT_LOWER_LEG)
+		val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+		val hpm = HumanPoseManager(all, BENCH_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		try {
+			val det200 = SessionShiftDetector()
+			val det50 = SessionShiftDetector()
+			val twistChest = rotY(26.0)
+			val t0Ns = 10_000_000_000L
+			val n200 = 26 * 200 // 26 s @ 200 Hz
+			for (step in 0 until n200) {
+				val t = step * 0.005
+				val nowNs = t0Ns + step * 5_000_000L
+				val isWalk = t >= 4.0
+				val pz = if (isWalk) -0.65 * (t - 4.0) else 0.0
+				val phase = 2.0 * PI * 1.45 * maxOf(0.0, t - 4.0)
+				head.position = Vector3(0f, STAND_Y_M.toFloat(), pz.toFloat())
+				head.setRotation(Quaternion.IDENTITY)
+				chest.setRotation(twistChest)
+				lTh.setRotation(rotX(if (isWalk) 0.50 * sin(phase) else 0.0))
+				rTh.setRotation(rotX(if (isWalk) 0.50 * sin(phase + PI) else 0.0))
+				lSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase) else 0.0))
+				rSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase + PI) else 0.0))
+
+				det200.ingestFromSkeleton(skel, nowNs)
+				if (step % 4 == 0) {
+					det50.ingestFromSkeleton(skel, nowNs)
+				}
+			}
+
+			val s200 = det200.snapshot()
+			val s50 = det50.snapshot()
+			assertTrue(s200.evaluated)
+			assertTrue(s200.shiftDetected)
+			assertEquals(s50.evaluated, s200.evaluated)
+			assertEquals(s50.shiftDetected, s200.shiftDetected)
+			assertEquals(s50.dominantCue, s200.dominantCue)
+			assertEquals(s50.maxShiftDeg, s200.maxShiftDeg, 1e-6)
+
+			val bean = ManagementFactory.getThreadMXBean() as ThreadMXBean
+			if (bean.isThreadAllocatedMemorySupported) {
+				if (!bean.isThreadAllocatedMemoryEnabled) bean.isThreadAllocatedMemoryEnabled = true
+				val tid = Thread.currentThread().id
+				// Warm up both accepted and early-skip decimation paths once before measuring
+				val warmBaseNs = t0Ns + n200 * 5_000_000L + 20_000_000L
+				det200.ingestFromSkeleton(skel, warmBaseNs)
+				for (k in 1..3) det200.ingestFromSkeleton(skel, warmBaseNs + k * 5_000_000L)
+
+				val skipBaseNs = warmBaseNs + 20_000_000L
+				det200.ingestFromSkeleton(skel, skipBaseNs)
+				val alloc0 = bean.getThreadAllocatedBytes(tid)
+				// 3 sub-20ms ticks hit the early decimation gate (zero getter allocations)
+				for (k in 1..3) {
+					det200.ingestFromSkeleton(skel, skipBaseNs + k * 5_000_000L)
+				}
+				val alloc1 = bean.getThreadAllocatedBytes(tid)
+				assertEquals(0L, alloc1 - alloc0, "Sub-50Hz skipped ingestFromSkeleton ticks must allocate 0 bytes")
+			}
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
 	}
 }

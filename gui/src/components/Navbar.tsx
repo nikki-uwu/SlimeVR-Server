@@ -34,7 +34,7 @@ export function NavButton({
       state={state}
       className={classnames(
         'flex flex-col justify-center xs:gap-4 mobile:gap-2',
-        'mobile:w-[65px] mobile:h-[65px]',
+        'mobile:w-[56px] smol:w-[65px] mobile:h-[65px] mobile:flex-shrink-0',
         'xs:py-3 mobile:py-4 rounded-md mobile:rounded-b-none group',
         {
           'bg-accent-background-50 fill-accent-background-20': doesMatch,
@@ -114,7 +114,7 @@ export function Navbar() {
   const { l10n } = useLocalization();
 
   return isMobile ? (
-    <div className="flex flex-row justify-around px-2 pt-2 bg-background-80 gap-2">
+    <div className="flex flex-row justify-around px-2 pt-2 bg-background-80 gap-1 smol:gap-2 overflow-x-auto overflow-y-hidden no-scrollbar">
       <MainLinks />
     </div>
   ) : (

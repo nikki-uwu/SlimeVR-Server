@@ -15,7 +15,12 @@ import { ProgressBar } from '@/components/commons/ProgressBar';
 import { CheckIcon } from '@/components/commons/icon/CheckIcon';
 import { WarningIcon } from '@/components/commons/icon/WarningIcon';
 import { SparkleIcon } from '@/components/commons/icon/SparkleIcon';
-import { useSmartTracking } from '@/hooks/smart-tracking';
+import {
+  fmtNum,
+  fmtSignedNum,
+  getLastSidebandError,
+  useSmartTracking,
+} from '@/hooks/smart-tracking';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
 import {
   assignedTrackersAtom,
@@ -46,28 +51,42 @@ export function FirstTimeSetupPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const lastSummaryRef = useRef<unknown>(null);
   const wasCapturingRef = useRef(false);
+  const hasSyncedInitialSolvedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const fts = status?.firstTimeSetup;
   const ftsState = fts?.state ?? 'IDLE';
   const summary = fts?.summary ?? null;
 
-  // Keep wizard step in sync if user enters while capturing or just finished solving
+  // Keep wizard step in sync if user enters while capturing, already solved, or just finished solving
   useEffect(() => {
     if (!fts) return;
     if (fts.state === 'CAPTURING') {
+      hasSyncedInitialSolvedRef.current = true;
       wasCapturingRef.current = true;
       if (step !== 3) {
         setStep(3);
       }
-    } else if (
-      fts.state === 'SOLVED' &&
-      fts.summary &&
-      step === 3 &&
-      wasCapturingRef.current
-    ) {
-      wasCapturingRef.current = false;
-      setStep(4);
+    } else if (fts.state === 'SOLVED' && fts.summary) {
+      if (!hasSyncedInitialSolvedRef.current) {
+        hasSyncedInitialSolvedRef.current = true;
+        wasCapturingRef.current = false;
+        if (step !== 4) {
+          setStep(4);
+        }
+      } else if (step === 3 && wasCapturingRef.current) {
+        wasCapturingRef.current = false;
+        setStep(4);
+      }
     } else if (fts.state === 'IDLE' || fts.state === 'ERROR') {
+      hasSyncedInitialSolvedRef.current = true;
       wasCapturingRef.current = false;
     }
   }, [fts?.state, fts?.summary, step]);
@@ -104,8 +123,12 @@ export function FirstTimeSetupPage() {
     setActionError(null);
     try {
       const next = await setupAction('start');
+      if (!mountedRef.current) return;
       if (!next) {
-        setActionError('Unable to reach Smart Tracking setup endpoint.');
+        setActionError(
+          getLastSidebandError() ||
+            'Unable to reach Smart Tracking setup endpoint.'
+        );
         return;
       }
       if (next.firstTimeSetup?.state === 'ERROR') {
@@ -116,7 +139,9 @@ export function FirstTimeSetupPage() {
       }
       setStep(3);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -125,8 +150,12 @@ export function FirstTimeSetupPage() {
     setActionError(null);
     try {
       const next = await setupAction('stop');
+      if (!mountedRef.current) return;
       if (!next) {
-        setActionError('Unable to reach Smart Tracking setup endpoint.');
+        setActionError(
+          getLastSidebandError() ||
+            'Unable to reach Smart Tracking setup endpoint.'
+        );
         return;
       }
       if (
@@ -142,22 +171,50 @@ export function FirstTimeSetupPage() {
         );
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleCancelCapture = async (goHome = false) => {
+    if (!available) {
+      if (goHome) {
+        navigate('/');
+      } else {
+        setActionError(null);
+        setStep(3);
+      }
+      return;
+    }
     setBusy(true);
     setActionError(null);
     try {
-      await setupAction('cancel');
+      const next = await setupAction('cancel');
+      if (!mountedRef.current) return;
+      if (!next) {
+        setActionError(
+          getLastSidebandError() ||
+            'Failed to cancel setup - Smart Tracking sideband did not respond.'
+        );
+        return;
+      }
+      if (next.firstTimeSetup?.state === 'ERROR') {
+        setActionError(
+          next.firstTimeSetup.errorMessage ||
+            l10n.getString('first_time_setup-step_3-error_default')
+        );
+        return;
+      }
       if (goHome) {
         navigate('/');
       } else {
         setStep(3);
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -169,8 +226,12 @@ export function FirstTimeSetupPage() {
         applyMounting: true,
         applySwaps,
       });
+      if (!mountedRef.current) return;
       if (!next) {
-        setActionError('Failed to apply setup - server did not respond.');
+        setActionError(
+          getLastSidebandError() ||
+            'Failed to apply setup - server did not respond.'
+        );
         return;
       }
       if (next.firstTimeSetup?.state === 'ERROR') {
@@ -186,7 +247,9 @@ export function FirstTimeSetupPage() {
       );
       navigate('/');
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -197,7 +260,10 @@ export function FirstTimeSetupPage() {
     { num: 4, id: 'first_time_setup-step_4-label' },
   ];
 
-  const captureProgress = Math.min(1, (fts?.elapsedSec ?? 0) / 25.0);
+  const elapsedSecSafe = Number.isFinite(fts?.elapsedSec)
+    ? (fts?.elapsedSec ?? 0)
+    : 0;
+  const captureProgress = Math.min(1, Math.max(0, elapsedSecSafe / 25.0));
 
   return (
     <div className="flex flex-col gap-5 w-full max-w-4xl mx-auto p-6">
@@ -219,6 +285,7 @@ export function FirstTimeSetupPage() {
             return (
               <div
                 key={item.num}
+                aria-current={isCurrent ? 'step' : undefined}
                 className={classNames(
                   'rounded-md px-3 py-2 flex items-center gap-2 border transition-colors',
                   isCurrent
@@ -296,11 +363,13 @@ export function FirstTimeSetupPage() {
           <div className="flex flex-wrap gap-3">
             <Button
               variant={trackersReady === 'yes' ? 'primary' : 'secondary'}
+              aria-pressed={trackersReady === 'yes'}
               onClick={() => setTrackersReady('yes')}
               id="first_time_setup-yes"
             />
             <Button
               variant={trackersReady === 'no' ? 'primary' : 'secondary'}
+              aria-pressed={trackersReady === 'no'}
               onClick={() => setTrackersReady('no')}
               id="first_time_setup-no"
             />
@@ -341,11 +410,13 @@ export function FirstTimeSetupPage() {
           <div className="flex flex-wrap gap-3">
             <Button
               variant={headsetFloorReady === 'yes' ? 'primary' : 'secondary'}
+              aria-pressed={headsetFloorReady === 'yes'}
               onClick={() => setHeadsetFloorReady('yes')}
               id="first_time_setup-yes"
             />
             <Button
               variant={headsetFloorReady === 'no' ? 'primary' : 'secondary'}
+              aria-pressed={headsetFloorReady === 'no'}
               onClick={() => setHeadsetFloorReady('no')}
               id="first_time_setup-no"
             />
@@ -381,7 +452,7 @@ export function FirstTimeSetupPage() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-center">
             <div className="bg-background-80 rounded-lg p-2 flex items-center justify-center">
               <img
-                src="/images/first_time_setup_robot.gif"
+                src="./images/first_time_setup_robot.gif"
                 alt="Guided calibration movement demonstration"
                 className="w-full max-h-[280px] object-contain rounded-md"
               />
@@ -407,7 +478,7 @@ export function FirstTimeSetupPage() {
                     <Typography bold>
                       {isCapturing
                         ? l10n.getString('first_time_setup-step_3-capturing', {
-                            sec: (fts?.elapsedSec ?? 0).toFixed(1),
+                            sec: fmtNum(fts?.elapsedSec, 1, '0.0'),
                             frames: fts?.frameCount ?? 0,
                           })
                         : isError
@@ -553,24 +624,25 @@ export function FirstTimeSetupPage() {
                   />
                   <div className="flex flex-wrap gap-x-4 gap-y-1">
                     <Typography>
-                      {`Eye Height: ${summary.eyeHeightCm.toFixed(1)} cm`}
+                      {`Eye Height: ${fmtNum(summary.eyeHeightCm, 1)} cm`}
                     </Typography>
                     <Typography>
-                      {`Est. Full Height: ${summary.estimatedFullHeightCm.toFixed(1)} cm`}
+                      {`Est. Full Height: ${fmtNum(summary.estimatedFullHeightCm, 1)} cm`}
                     </Typography>
                   </div>
                   <Typography color="secondary">
-                    {`Foot slide: ${summary.footSlideOldCm.toFixed(2)} cm -> ${summary.footSlideNewCm.toFixed(2)} cm`}
+                    {`Foot slide: ${fmtNum(summary.footSlideOldCm, 2)} cm -> ${fmtNum(summary.footSlideNewCm, 2)} cm`}
                   </Typography>
                   {summary.floorMismatchDetected && (
                     <Typography color="text-status-warning">
-                      {`Floor offset detected (${summary.estimatedFloorOffsetCm >= 0 ? '+' : ''}${summary.estimatedFloorOffsetCm.toFixed(1)} cm) - ignored cleanly during leg solve.`}
+                      {`Floor offset detected (${fmtSignedNum(summary.estimatedFloorOffsetCm, 1)} cm) - ignored cleanly during leg solve.`}
                     </Typography>
                   )}
                   {summary.diffs.length > 0 && (
                     <div className="pt-1">
                       <button
                         type="button"
+                        aria-expanded={showBoneDiffs}
                         onClick={() => setShowBoneDiffs((prev) => !prev)}
                         className="text-standard-bold text-accent-background-10 hover:underline cursor-pointer"
                       >
@@ -593,7 +665,7 @@ export function FirstTimeSetupPage() {
                             >
                               <Typography color="secondary">{d.key}</Typography>
                               <Typography bold>
-                                {`${d.oldCm.toFixed(1)} -> ${d.proposedCm.toFixed(1)} cm (${d.deltaCm >= 0 ? '+' : ''}${d.deltaCm.toFixed(1)})`}
+                                {`${fmtNum(d.oldCm, 1)} -> ${fmtNum(d.proposedCm, 1)} cm (${fmtSignedNum(d.deltaCm, 1)})`}
                               </Typography>
                             </div>
                           ))}
@@ -702,7 +774,7 @@ export function FirstTimeSetupPage() {
                           : 'bg-status-warning bg-opacity-20 text-status-warning'
                       )}
                     >
-                      {`SNR_LR ${summary.snrLr.toFixed(1)} (${summary.lrConfident ? 'Confident' : 'Ambiguous - verify'})`}
+                      {`SNR_LR ${fmtNum(summary.snrLr, 1)} (${summary.lrConfident ? 'Confident' : 'Ambiguous - verify'})`}
                     </span>
                   </div>
 
@@ -715,7 +787,7 @@ export function FirstTimeSetupPage() {
                         >
                           <Typography bold>{cand.label}</Typography>
                           <Typography color="secondary">
-                            {`${cand.reason} (score ${cand.gapScore.toFixed(2)})`}
+                            {`${cand.reason} (score ${fmtNum(cand.gapScore, 2)})`}
                           </Typography>
                         </div>
                       ))}

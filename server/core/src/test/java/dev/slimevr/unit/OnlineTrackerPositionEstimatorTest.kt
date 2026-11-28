@@ -1,7 +1,12 @@
 package dev.slimevr.unit
 
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
+import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
@@ -11,6 +16,7 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -1734,5 +1740,144 @@ class OnlineTrackerPositionEstimatorTest {
 		estColdArm.copyEdgeU(6, armHat)
 		assertEquals(0.0, armHead[2], 1e-12)
 		assertEquals(+0.130, armHat[2], 1e-12)
+	}
+
+	@Test
+	fun testNaNInfZeroQuatGuardsAndAtomicHeadingSnapshotRecovery() {
+		// 1. OnlineTrackerPositionEstimator: atomic copyHeadingSnapshot (all 9 edges + uChHat) & NaN/Inf/zero-quat guard
+		val est = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(0.20, 0.20, 0.18, 0.04, 0.42, 0.50, 0.31, 0.26, 0.35, useAnatomicalColdPriors = true)
+			onMountingOrFullReset()
+		}
+		val edges9 = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
+		val uch3 = DoubleArray(3)
+		est.copyHeadingSnapshot(edges9, uch3)
+		val armHead = DoubleArray(6)
+		val edge8Hat = DoubleArray(6)
+		est.copyEdgeUForHeading(6, armHead)
+		est.copyEdgeUForHeading(IkDefaults.EDGE_HIP_CHEST_DIRECT, edge8Hat)
+		for (i in 0 until 6) {
+			assertEquals(armHead[i], edges9[6][i], 1e-12)
+			assertEquals(edge8Hat[i], edges9[IkDefaults.EDGE_HIP_CHEST_DIRECT][i], 1e-12)
+		}
+		for (i in 0 until 3) {
+			assertEquals(est.uChHat[i], uch3[i], 1e-12)
+		}
+
+		val aClean = DoubleArray(27)
+		val rClean = DoubleArray(81)
+		for (k in 0 until 9) {
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rClean, k * 9)
+		}
+		val pClean = doubleArrayOf(0.0, 1.65, 0.0)
+		for (step in 0 until 200) {
+			est.stepDirectGuarded(0.01, aClean, rClean, pClean, Quaternion.IDENTITY)
+		}
+		assertTrue(est.svfValid)
+
+		val aBad = aClean.copyOf().apply { this[2 * 3] = Double.NaN }
+		val pInf = doubleArrayOf(Double.POSITIVE_INFINITY, 1.65, 0.0)
+		val zeroQ = Quaternion(0f, 0f, 0f, 0f)
+		assertFalse(est.stepDirectGuarded(0.01, aBad, rClean, pClean, Quaternion.IDENTITY))
+		assertFalse(est.stepDirectGuarded(0.01, aClean, rClean, pInf, Quaternion.IDENTITY))
+		assertFalse(est.stepDirectGuarded(0.01, aClean, rClean, pClean, zeroQ))
+		assertFalse(est.svfValid)
+		for (v in est.aF) assertTrue(v.isFinite(), "aF must remain finite after invalid frames")
+		for (v in est.kF) assertTrue(v.isFinite(), "kF must remain finite after invalid frames")
+		for (v in est.ahF) assertTrue(v.isFinite(), "ahF must remain finite after invalid frames")
+		for (v in est.pHmdLatest) assertTrue(v.isFinite(), "pHmdLatest must remain finite after invalid frames")
+		for (step in 0 until 200) {
+			est.stepDirectGuarded(0.01, aClean, rClean, pClean, Quaternion.IDENTITY)
+		}
+		assertTrue(est.svfValid, "SVF must recover cleanly after transient NaN/Inf/zero-quat frames")
+		for (v in est.kF) assertTrue(v.isFinite())
+
+		// 2. HighDisturbanceTrackerFilter: NaN / Inf / zero-quat guard & recovery
+		val filt = HighDisturbanceTrackerFilter()
+		val qClean9 = Array(9) { Quaternion.IDENTITY }
+		val qZero9 = Array(9) { Quaternion.IDENTITY }.apply { this[2] = zeroQ }
+		val pHmdOk = Vector3(0f, 1.65f, 0f)
+		for (step in 0 until 30) {
+			filt.stepDirect(0.005, pHmdOk, Quaternion.IDENTITY, qClean9, aClean)
+		}
+		filt.stepDirect(0.005, pHmdOk, Quaternion.IDENTITY, qZero9, aBad)
+		filt.stepDirect(0.005, Vector3(Float.NaN, 1.65f, 0f), zeroQ, qClean9, aClean)
+		assertTrue(filt.latestMinW.isFinite())
+		for (slot in 0 until 9) {
+			val qEff = filt.getEffectiveSlotQuat(slot)
+			assertTrue(qEff.w.isFinite() && qEff.x.isFinite() && qEff.y.isFinite() && qEff.z.isFinite())
+		}
+		for (step in 0 until 30) {
+			filt.stepDirect(0.005, pHmdOk, Quaternion.IDENTITY, qClean9, aClean)
+		}
+		assertTrue(filt.latestMinW.isFinite())
+
+		// 3. AnalyticalSmoothSpine: NaN HMD / zero tracker quat guard preserves finite Bones & recovers
+		fun mkTr(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "nan-spine-$id",
+			trackerPosition = pos,
+			hasPosition = hasPos,
+			hasRotation = true,
+			hasAcceleration = !hasPos,
+			isHmd = hasPos,
+			allowReset = false,
+			allowMounting = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (hasPos) position = Vector3(0f, 1.65f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		val head = mkTr(0, TrackerPosition.HEAD, hasPos = true)
+		val hip = mkTr(1, TrackerPosition.HIP)
+		val waist = mkTr(2, TrackerPosition.WAIST)
+		val chest = mkTr(3, TrackerPosition.CHEST)
+		val lTh = mkTr(4, TrackerPosition.LEFT_UPPER_LEG)
+		val rTh = mkTr(5, TrackerPosition.RIGHT_UPPER_LEG)
+		val lSh = mkTr(6, TrackerPosition.LEFT_LOWER_LEG)
+		val rSh = mkTr(7, TrackerPosition.RIGHT_LOWER_LEG)
+		val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+		val hpm = HumanPoseManager(all)
+		val skel = HumanSkeleton(hpm, all)
+		try {
+			val spine = AnalyticalSmoothSpine(skel)
+
+			val bentHead = EulerAngles(EulerOrder.YZX, -0.85f, 0f, 0f).toQuaternion().unit()
+			val bentChest = EulerAngles(EulerOrder.YZX, -0.65f, 0f, 0f).toQuaternion().unit()
+			val bentWaist = EulerAngles(EulerOrder.YZX, -0.35f, 0f, 0f).toQuaternion().unit()
+			head.setRotation(bentHead)
+			chest.setRotation(bentChest)
+			waist.setRotation(bentWaist)
+			for (step in 0 until 20) {
+				skel.headBone.update()
+				spine.update(1_000_000_000L + step * 5_000_000L)
+			}
+			assertTrue(spine.isActive)
+
+			// Inject NaN head & zero-quat chest -> spine pauses safely without writing NaN to bones
+			head.position = Vector3(Float.NaN, 1.65f, 0f)
+			spine.update(1_200_000_000L)
+			assertFalse(spine.isActive)
+			head.position = Vector3(0f, 1.65f, 0f)
+			chest.setRotation(zeroQ)
+			spine.update(1_205_000_000L)
+			assertFalse(spine.isActive)
+			for (bone in listOf(skel.neckBone, skel.upperChestBone, skel.chestBone, skel.chestTrackerBone, skel.waistBone)) {
+				val qB = bone.getLocalRotation()
+				assertNotNull(qB)
+				assertTrue(qB.w.isFinite() && qB.x.isFinite() && qB.y.isFinite() && qB.z.isFinite(), "Bone rotation corrupted with NaN")
+			}
+
+			// Clean frame recovers immediately
+			chest.setRotation(bentChest)
+			spine.update(1_210_000_000L)
+			assertTrue(spine.isActive)
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
 	}
 }

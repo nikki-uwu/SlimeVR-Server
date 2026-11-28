@@ -30,6 +30,8 @@ import java.lang.management.ManagementFactory
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -1123,5 +1125,116 @@ class BlindTrackerAutoIdTest {
 			)
 			assertTrue(swCands.any { it.label == label }, "Real 074153 swapped $label missed: $swCands")
 		}
+	}
+
+	@Test
+	fun testConcurrentLiveSwapMonitorNonBlockingIngestAndEpochDiscard() {
+		val cap = buildSynthCapture(seed = 808L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
+		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+		val monitor = LiveSwapMonitor()
+		val qr36 = FloatArray(36)
+		val ar27 = FloatArray(27)
+		for (i in 0 until swCap.n) {
+			System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
+			System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
+			monitor.ingestSample(
+				tSec = swCap.tSec[i],
+				phX = swCap.ph[i * 3 + 0],
+				phY = swCap.ph[i * 3 + 1],
+				phZ = swCap.ph[i * 3 + 2],
+				qhX = swCap.hmdRot[i * 4 + 0],
+				qhY = swCap.hmdRot[i * 4 + 1],
+				qhZ = swCap.hmdRot[i * 4 + 2],
+				qhW = swCap.hmdRot[i * 4 + 3],
+				connMask = swCap.connMask[i],
+				freshMask = swCap.freshMask[i],
+				qRaw36 = qr36,
+				aRaw27 = ar27,
+				hasHandL = swCap.hasHandL[i],
+				lhX = swCap.handPosL[i * 3 + 0],
+				lhY = swCap.handPosL[i * 3 + 1],
+				lhZ = swCap.handPosL[i * 3 + 2],
+				hasHandR = swCap.hasHandR[i],
+				rhX = swCap.handPosR[i * 3 + 0],
+				rhY = swCap.handPosR[i * 3 + 1],
+				rhZ = swCap.handPosR[i * 3 + 2],
+			)
+		}
+
+		val workerError = AtomicReference<Throwable?>(null)
+		val workerAlertSeen = AtomicBoolean(false)
+		val workerDone = AtomicBoolean(false)
+
+		val worker = Thread {
+			try {
+				for (iter in 0 until 3) {
+					val res = monitor.evaluateIfDue(nowS = 100.0 + iter * 10.0, minEvalIntervalS = 0.0)
+					if (res != null && res.candidates.any { it.label == "L_TH<->R_TH" }) {
+						workerAlertSeen.set(true)
+					}
+				}
+			} catch (t: Throwable) {
+				workerError.set(t)
+			} finally {
+				workerDone.set(true)
+			}
+		}.apply {
+			isDaemon = true
+			start()
+		}
+
+		var maxIngestMs = 0.0
+		var ingestsDuringEval = 0
+		var idx = 0
+		while (!workerDone.get() && ingestsDuringEval < 500) {
+			val s = idx % swCap.n
+			System.arraycopy(swCap.qRaw9x4, s * 36, qr36, 0, 36)
+			System.arraycopy(swCap.aRaw9x3, s * 27, ar27, 0, 27)
+			val tNs0 = System.nanoTime()
+			monitor.ingestSample(
+				tSec = 30.0 + idx * 0.005,
+				phX = swCap.ph[s * 3 + 0],
+				phY = swCap.ph[s * 3 + 1],
+				phZ = swCap.ph[s * 3 + 2],
+				qhX = swCap.hmdRot[s * 4 + 0],
+				qhY = swCap.hmdRot[s * 4 + 1],
+				qhZ = swCap.hmdRot[s * 4 + 2],
+				qhW = swCap.hmdRot[s * 4 + 3],
+				connMask = swCap.connMask[s],
+				freshMask = swCap.freshMask[s],
+				qRaw36 = qr36,
+				aRaw27 = ar27,
+				hasHandL = swCap.hasHandL[s],
+				lhX = swCap.handPosL[s * 3 + 0],
+				lhY = swCap.handPosL[s * 3 + 1],
+				lhZ = swCap.handPosL[s * 3 + 2],
+				hasHandR = swCap.hasHandR[s],
+				rhX = swCap.handPosR[s * 3 + 0],
+				rhY = swCap.handPosR[s * 3 + 1],
+				rhZ = swCap.handPosR[s * 3 + 2],
+			)
+			val dtMs = (System.nanoTime() - tNs0) * 1e-6
+			if (dtMs > maxIngestMs) maxIngestMs = dtMs
+			ingestsDuringEval++
+			idx++
+			Thread.sleep(1L)
+		}
+		worker.join(15_000L)
+		assertNull(workerError.get(), "Background evaluateIfDue threw: ${workerError.get()}")
+		assertTrue(workerDone.get(), "Background evaluateIfDue worker did not finish in time")
+		assertTrue(workerAlertSeen.get(), "Expected background evaluateIfDue to detect L_TH<->R_TH swap")
+		assertTrue(maxIngestMs < 15.0, "ingestSample must never block on background solve (max=${"%.2f".format(maxIngestMs)} ms)")
+
+		// Verify dismiss() + reset() epoch guards clear activeAlert cleanly
+		monitor.dismiss()
+		assertTrue(monitor.isDismissed)
+		assertNull(monitor.activeAlert)
+		assertNull(monitor.evaluateIfDue(nowS = 200.0, minEvalIntervalS = 0.0))
+
+		monitor.reset()
+		assertFalse(monitor.isDismissed)
+		assertNull(monitor.activeAlert)
+		assertEquals(0, monitor.sampleCount)
+		assertEquals(0, monitor.motionSampleCount)
 	}
 }

@@ -1114,4 +1114,78 @@ class OvernightUnifiedIntegrationTest {
 			mgr.shutdown()
 		}
 	}
+
+	@Test
+	fun test7_Phase2BufferCleanupNoOpConfigAndClearMountingReset(@TempDir tmpDir: Path) {
+		val headT = makeHeadTracker()
+		val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+		val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val all = listOf(headT, lHandT, rHandT) + imus.toList()
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		skel.highRateRecorder.fallbackTrackersOverride = all
+
+		// 1. Clean 9T FirstTimeSetup (0 unassigned, 0 swaps) releases SoA buffers immediately on stop while apply still succeeds
+		val seq = buildSynthMotion(durS = 22.0, dt = 0.02, turning = true)
+		val mgr = skel.ikHeadingManager
+		val mgrIso = IkHeadingManager(skel, configPath = tmpDir.resolve("iso_cleanup.yml"), startBackgroundWorker = false)
+		try {
+			mgr.handleFirstTimeSetupAction("start")
+			val t0Ns = System.nanoTime()
+			for (i in 0 until seq.n) {
+				headT.position = seq.ph[i]
+				headT.setRotation(seq.qH[i])
+				lHandT.position = seq.pLh[i]
+				rHandT.position = seq.pRh[i]
+				for (k in 0 until 9) {
+					imus[k].setRotation(seq.qRaw[i][k])
+					imus[k].setAcceleration(seq.aLocal[i][k])
+				}
+				mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+			}
+			val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+			assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
+			assertTrue(stopSnap.firstTimeSetup.elapsedSec > 0.0)
+			assertEquals("SOLVED", stopSnap.firstTimeSetup.state)
+			assertEquals(
+				0,
+				mgr.firstTimeSetup.snapshot(skel).frameCount,
+				"Clean 9T setup with no swaps must free SoA capture buffers immediately on stop",
+			)
+
+			// Switching to proportions calibration when firstTimeSetup is SOLVED cancels firstTimeSetup back to IDLE
+			mgr.handleProportionsAction("start")
+			assertTrue(mgr.firstTimeSetup.isIdle, "Starting proportions while setup is SOLVED must cancel setup to IDLE")
+			mgr.handleProportionsAction("cancel")
+
+			// No-op AutoHeading config patch must not wipe state
+			val ahSnapBefore = mgr.autoHeading.refreshSnapshot()
+			assertTrue(ahSnapBefore.enabled)
+			val updatedSnap = mgr.updateConfigPatch(proportionsPromptDismissed = true)
+			assertTrue(updatedSnap.config.proportionsPromptDismissed)
+			assertTrue(mgr.autoHeading.enabled)
+			assertEquals(ahSnapBefore.state, updatedSnap.autoHeading.state)
+
+			// clearTrackersMounting on HumanSkeleton resets IK liveSwap/strap/mounting/shift state
+			mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
+			mgr.liveSwapMonitor.ingestFromSkeleton(skel, t0Ns + 30_000_000_000L)
+			assertEquals(1, mgr.liveSwapMonitor.sampleCount)
+			skel.clearTrackersMounting("phase2-clear-mounting-test")
+			assertEquals(0, mgr.liveSwapMonitor.sampleCount, "clearTrackersMounting must reset LiveSwapMonitor via ikHeadingManager")
+			assertEquals(0.0, mgr.onlineMounting.acceptedSec, 1e-12)
+			assertFalse(mgr.sessionShiftDetector.evaluated)
+
+			// Switching out of active CAPTURING FirstTimeSetup via proportions start cleans up buffers to IDLE
+			mgrIso.handleFirstTimeSetupAction("start")
+			assertFalse(mgrIso.firstTimeSetup.isIdle)
+			mgrIso.handleProportionsAction("start")
+			assertTrue(mgrIso.firstTimeSetup.isIdle)
+			assertEquals(0, mgrIso.firstTimeSetup.snapshot(skel).frameCount)
+			mgrIso.handleProportionsAction("cancel")
+		} finally {
+			mgrIso.shutdown()
+			mgr.shutdown()
+		}
+	}
 }

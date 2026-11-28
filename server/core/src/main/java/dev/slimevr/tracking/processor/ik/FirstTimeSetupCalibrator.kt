@@ -156,6 +156,20 @@ class FirstTimeSetupCalibrator {
 	val isCapturing: Boolean
 		get() = captureState == SetupState.CAPTURING
 
+	val isIdle: Boolean
+		get() = captureState == SetupState.IDLE
+
+	private fun isFiniteXYZ(x: Float, y: Float, z: Float): Boolean = x.isFinite() && y.isFinite() && z.isFinite()
+
+	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
+		val x = q.x.toDouble()
+		val y = q.y.toDouble()
+		val z = q.z.toDouble()
+		val w = q.w.toDouble()
+		val n2 = x * x + y * y + z * z + w * w
+		return n2.isFinite() && n2 > 1e-24
+	}
+
 	// Zero-alloc live IMU counting scratch
 	private val liveCountsOut3 = IntArray(3)
 	private val scanSeenTrackers = arrayOfNulls<Tracker>(MAX_LIVE_SCAN)
@@ -489,6 +503,10 @@ class FirstTimeSetupCalibrator {
 			}
 		}
 
+		val ph = head.position
+		val qh = head.getRotation()
+		if (!isFiniteXYZ(ph.x, ph.y, ph.z) || !isFiniteNonZeroQuat(qh)) return
+
 		for (bi in 0 until kTotal) {
 			prevTickTrackerNs[bi] = capturedTrackers[bi].lastDataTickNs
 		}
@@ -504,8 +522,6 @@ class FirstTimeSetupCalibrator {
 		val idx = frameCount
 		bufTSec!![idx] = tS
 
-		val ph = head.position
-		val qh = head.getRotation()
 		val phOff = idx * 3
 		val qhOff = idx * 4
 		val bHmdP = bufHmdPos!!
@@ -528,17 +544,21 @@ class FirstTimeSetupCalibrator {
 			val dstIdx = idx * kTotal + bi
 			val qo = dstIdx * 4
 			val ao = dstIdx * 3
-			val isOk = tr.status.sendData && tr.hasRotation
+			val qr = if (tr.status.sendData && tr.hasRotation) tr.getRawRotation() else Quaternion.IDENTITY
+			val acc = if (tr.status.sendData && tr.hasRotation) tr.getAcceleration() else null
+			val isOk = tr.status.sendData &&
+				tr.hasRotation &&
+				acc != null &&
+				isFiniteNonZeroQuat(qr) &&
+				isFiniteXYZ(acc.x, acc.y, acc.z)
 			bConn[dstIdx] = isOk
 			if (isOk) {
 				val tickNs = tr.lastDataTickNs
 				bFresh[dstIdx] = (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS)
-				val qr = tr.getRawRotation()
 				bQ[qo + 0] = qr.x
 				bQ[qo + 1] = qr.y
 				bQ[qo + 2] = qr.z
 				bQ[qo + 3] = qr.w
-				val acc = tr.getAcceleration()
 				bA[ao + 0] = acc.x
 				bA[ao + 1] = acc.y
 				bA[ao + 2] = acc.z
@@ -565,19 +585,20 @@ class FirstTimeSetupCalibrator {
 		val bPosL = bufHandPosL!!
 		val bRotL = bufHandRotL!!
 		val bNeedL = bufHandNeedResetL!!
-		if (lHand != null && lHand.hasPosition && lHand.status.sendData) {
+		val pL = if (lHand != null && lHand.hasPosition && lHand.status.sendData) lHand.position else null
+		if (lHand != null && pL != null && isFiniteXYZ(pL.x, pL.y, pL.z)) {
 			bHasL[idx] = true
-			val p = lHand.position
-			bPosL[phOff + 0] = p.x
-			bPosL[phOff + 1] = p.y
-			bPosL[phOff + 2] = p.z
-			bHasRotL[idx] = lHand.hasRotation
-			if (lHand.hasRotation) {
-				val q = lHand.getRotation()
-				bRotL[qhOff + 0] = q.x
-				bRotL[qhOff + 1] = q.y
-				bRotL[qhOff + 2] = q.z
-				bRotL[qhOff + 3] = q.w
+			bPosL[phOff + 0] = pL.x
+			bPosL[phOff + 1] = pL.y
+			bPosL[phOff + 2] = pL.z
+			val qL = if (lHand.hasRotation) lHand.getRotation() else Quaternion.IDENTITY
+			val validRotL = lHand.hasRotation && isFiniteNonZeroQuat(qL)
+			bHasRotL[idx] = validRotL
+			if (validRotL) {
+				bRotL[qhOff + 0] = qL.x
+				bRotL[qhOff + 1] = qL.y
+				bRotL[qhOff + 2] = qL.z
+				bRotL[qhOff + 3] = qL.w
 			} else {
 				bRotL[qhOff + 0] = 0f
 				bRotL[qhOff + 1] = 0f
@@ -603,19 +624,20 @@ class FirstTimeSetupCalibrator {
 		val bPosR = bufHandPosR!!
 		val bRotR = bufHandRotR!!
 		val bNeedR = bufHandNeedResetR!!
-		if (rHand != null && rHand.hasPosition && rHand.status.sendData) {
+		val pR = if (rHand != null && rHand.hasPosition && rHand.status.sendData) rHand.position else null
+		if (rHand != null && pR != null && isFiniteXYZ(pR.x, pR.y, pR.z)) {
 			bHasR[idx] = true
-			val p = rHand.position
-			bPosR[phOff + 0] = p.x
-			bPosR[phOff + 1] = p.y
-			bPosR[phOff + 2] = p.z
-			bHasRotR[idx] = rHand.hasRotation
-			if (rHand.hasRotation) {
-				val q = rHand.getRotation()
-				bRotR[qhOff + 0] = q.x
-				bRotR[qhOff + 1] = q.y
-				bRotR[qhOff + 2] = q.z
-				bRotR[qhOff + 3] = q.w
+			bPosR[phOff + 0] = pR.x
+			bPosR[phOff + 1] = pR.y
+			bPosR[phOff + 2] = pR.z
+			val qR = if (rHand.hasRotation) rHand.getRotation() else Quaternion.IDENTITY
+			val validRotR = rHand.hasRotation && isFiniteNonZeroQuat(qR)
+			bHasRotR[idx] = validRotR
+			if (validRotR) {
+				bRotR[qhOff + 0] = qR.x
+				bRotR[qhOff + 1] = qR.y
+				bRotR[qhOff + 2] = qR.z
+				bRotR[qhOff + 3] = qR.w
 			} else {
 				bRotR[qhOff + 0] = 0f
 				bRotR[qhOff + 1] = 0f
@@ -720,38 +742,112 @@ class FirstTimeSetupCalibrator {
 			return failStop(skeleton, msg)
 		}
 
-		val floorY = skeleton.legTweaks.floorLevel.toDouble()
-		val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = (snapUnassignedCount == 0))
+		try {
+			val floorY = skeleton.legTweaks.floorLevel.toDouble()
+			val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = (snapUnassignedCount == 0))
 
-		if (snapUnassignedCount > 0) {
-			if (kTotal != 6 && kTotal != 7 && kTotal != 9) {
-				val msg = "Blind Auto-ID requires 6, 7, or 9 connected physical body IMUs (found $kTotal)."
-				return failStop(skeleton, msg)
+			if (snapUnassignedCount > 0) {
+				if (kTotal != 6 && kTotal != 7 && kTotal != 9) {
+					val msg = "Blind Auto-ID requires 6, 7, or 9 connected physical body IMUs (found $kTotal)."
+					return failStop(skeleton, msg)
+				}
+
+				val autoId = BlindTrackerAutoId.solveFromCapture(
+					n = nFrames,
+					k = kTotal,
+					tSec = tSec,
+					ph = bufHmdPos!!,
+					hmdRot = bufHmdRot!!,
+					qBlind = bufQRaw!!,
+					aBlind = bufARaw!!,
+					freshBlind = bufFresh!!,
+					hasHandL = bufHasHandL,
+					handPosL = bufHandPosL,
+					hasHandR = bufHasHandR,
+					handPosR = bufHandPosR,
+					yFloorM = floorY,
+					assignedRoles = null,
+				)
+				if (!autoId.ok) {
+					val msg = autoId.promptMessage ?: "Unable to identify tracker roles from capture."
+					return failStop(skeleton, msg)
+				}
+
+				val canonicalSlots = IntArray(kTotal) { bi -> autoId.predictedRoles[bi] }
+				val swapCands = buildMixedSwapCandidates(autoId, canonicalSlots)
+
+				val propCal = PhysicsProportionsCalibrator()
+				val prop = solveWithSlotMapping(
+					propCal = propCal,
+					skeleton = skeleton,
+					slotMapping = canonicalSlots,
+					floorY = floorY,
+					uNom = uNom,
+					usingLearnedU = false,
+				)
+
+				val mappings = buildUnassignedMappings(autoId, assignedApplied = false)
+				val lrConf = autoId.lrConfident
+				val summary = buildSummaryView(
+					skeleton = skeleton,
+					prop = prop,
+					canonicalSlots = canonicalSlots,
+					unassignedMappings = mappings,
+					swapCandidates = swapCands,
+					snrLr = autoId.snrLr,
+					lrConfident = lrConf,
+					extraMsg = if (!lrConf) {
+						"Low turn excitation (SNR_LR=${"%.1f".format(autoId.snrLr)}): torso confident; take 2 steps or turn slightly to confirm L/R limbs."
+					} else {
+						null
+					},
+				)
+				lastSummary = summary
+
+				if (!prop.ok) {
+					lastError = prop.message
+					captureState = SetupState.ERROR
+					clearPendingSolve()
+					releaseCaptureFrames()
+					return snapshot(skeleton)
+				}
+
+				pendingPropCal = propCal
+				pendingProp = prop
+				pendingAutoId = autoId
+				pendingSwapCandidates = swapCands
+				pendingCanonicalSlots = canonicalSlots
+				lastError = null
+				captureState = SetupState.SOLVED
+				return snapshot(skeleton)
 			}
 
-			val autoId = BlindTrackerAutoId.solveFromCapture(
-				n = nFrames,
-				k = kTotal,
-				tSec = tSec,
-				ph = bufHmdPos!!,
-				hmdRot = bufHmdRot!!,
-				qBlind = bufQRaw!!,
-				aBlind = bufARaw!!,
-				freshBlind = bufFresh!!,
-				hasHandL = bufHasHandL,
-				handPosL = bufHandPosL,
-				hasHandR = bufHasHandR,
-				handPosR = bufHandPosR,
-				yFloorM = floorY,
-				assignedRoles = null,
-			)
-			if (!autoId.ok) {
-				val msg = autoId.promptMessage ?: "Unable to identify tracker roles from capture."
-				return failStop(skeleton, msg)
+			// All IMUs already assigned
+			var presentMask = 0
+			for (bi in 0 until kTotal) {
+				val s = initialSlots[bi]
+				if (s in 0 until IkDefaults.NUM_IMUS) {
+					presentMask = presentMask or (1 shl s)
+				}
+			}
+			val requiredCoreMask = (1 shl IkDefaults.IMU_HIP) or
+				(1 shl IkDefaults.IMU_CHEST) or
+				(1 shl IkDefaults.IMU_L_THIGH) or
+				(1 shl IkDefaults.IMU_R_THIGH) or
+				(1 shl IkDefaults.IMU_L_SHIN) or
+				(1 shl IkDefaults.IMU_R_SHIN)
+			if ((presentMask and requiredCoreMask) != requiredCoreMask) {
+				return failStop(
+					skeleton,
+					"First-Time Setup requires Hip, Chest, and all 4 leg trackers (6T/7T/9T) connected and assigned.",
+				)
 			}
 
-			val canonicalSlots = IntArray(kTotal) { bi -> autoId.predictedRoles[bi] }
-			val swapCands = buildMixedSwapCandidates(autoId, canonicalSlots)
+			val canonicalSlots = initialSlots.copyOf()
+			val usingLearnedU = (0..3).count { idx ->
+				val e = 2 + idx
+				trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted
+			} == 4
 
 			val propCal = PhysicsProportionsCalibrator()
 			val prop = solveWithSlotMapping(
@@ -760,24 +856,23 @@ class FirstTimeSetupCalibrator {
 				slotMapping = canonicalSlots,
 				floorY = floorY,
 				uNom = uNom,
-				usingLearnedU = false,
+				usingLearnedU = usingLearnedU,
 			)
 
-			val mappings = buildUnassignedMappings(autoId, assignedApplied = false)
-			val lrConf = autoId.lrConfident
+			val swapEval = runAssignedSwapCheck(canonicalSlots, floorY)
+			val swapCands = swapEval?.autoId?.swapCandidates ?: prop.swapCandidates
+			val snrLr = swapEval?.autoId?.snrLr ?: 0.0
+			val lrConf = swapEval?.autoId?.lrConfident ?: false
+
 			val summary = buildSummaryView(
 				skeleton = skeleton,
 				prop = prop,
 				canonicalSlots = canonicalSlots,
-				unassignedMappings = mappings,
+				unassignedMappings = emptyList(),
 				swapCandidates = swapCands,
-				snrLr = autoId.snrLr,
+				snrLr = snrLr,
 				lrConfident = lrConf,
-				extraMsg = if (!lrConf) {
-					"Low turn excitation (SNR_LR=${"%.1f".format(autoId.snrLr)}): torso confident; take 2 steps or turn slightly to confirm L/R limbs."
-				} else {
-					null
-				},
+				extraMsg = null,
 			)
 			lastSummary = summary
 
@@ -791,84 +886,24 @@ class FirstTimeSetupCalibrator {
 
 			pendingPropCal = propCal
 			pendingProp = prop
-			pendingAutoId = autoId
+			pendingAutoId = null
 			pendingSwapCandidates = swapCands
 			pendingCanonicalSlots = canonicalSlots
 			lastError = null
 			captureState = SetupState.SOLVED
 			return snapshot(skeleton)
-		}
-
-		// All IMUs already assigned
-		var presentMask = 0
-		for (bi in 0 until kTotal) {
-			val s = initialSlots[bi]
-			if (s in 0 until IkDefaults.NUM_IMUS) {
-				presentMask = presentMask or (1 shl s)
+		} finally {
+			val canReSolve = (captureState == SetupState.SOLVED) &&
+				(snapUnassignedCount > 0 || pendingSwapCandidates.isNotEmpty())
+			if (!canReSolve) {
+				if (captureState == SetupState.CAPTURING) {
+					lastError = lastError ?: "First-time setup calibration failed unexpectedly."
+					captureState = SetupState.ERROR
+					clearPendingSolve()
+				}
+				releaseCaptureFrames()
 			}
 		}
-		val requiredCoreMask = (1 shl IkDefaults.IMU_HIP) or
-			(1 shl IkDefaults.IMU_CHEST) or
-			(1 shl IkDefaults.IMU_L_THIGH) or
-			(1 shl IkDefaults.IMU_R_THIGH) or
-			(1 shl IkDefaults.IMU_L_SHIN) or
-			(1 shl IkDefaults.IMU_R_SHIN)
-		if ((presentMask and requiredCoreMask) != requiredCoreMask) {
-			return failStop(
-				skeleton,
-				"First-Time Setup requires Hip, Chest, and all 4 leg trackers (6T/7T/9T) connected and assigned.",
-			)
-		}
-
-		val canonicalSlots = initialSlots.copyOf()
-		val usingLearnedU = (0..3).count { idx ->
-			val e = 2 + idx
-			trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted
-		} == 4
-
-		val propCal = PhysicsProportionsCalibrator()
-		val prop = solveWithSlotMapping(
-			propCal = propCal,
-			skeleton = skeleton,
-			slotMapping = canonicalSlots,
-			floorY = floorY,
-			uNom = uNom,
-			usingLearnedU = usingLearnedU,
-		)
-
-		val swapEval = runAssignedSwapCheck(canonicalSlots, floorY)
-		val swapCands = swapEval?.autoId?.swapCandidates ?: prop.swapCandidates
-		val snrLr = swapEval?.autoId?.snrLr ?: 0.0
-		val lrConf = swapEval?.autoId?.lrConfident ?: false
-
-		val summary = buildSummaryView(
-			skeleton = skeleton,
-			prop = prop,
-			canonicalSlots = canonicalSlots,
-			unassignedMappings = emptyList(),
-			swapCandidates = swapCands,
-			snrLr = snrLr,
-			lrConfident = lrConf,
-			extraMsg = null,
-		)
-		lastSummary = summary
-
-		if (!prop.ok) {
-			lastError = prop.message
-			captureState = SetupState.ERROR
-			clearPendingSolve()
-			releaseCaptureFrames()
-			return snapshot(skeleton)
-		}
-
-		pendingPropCal = propCal
-		pendingProp = prop
-		pendingAutoId = null
-		pendingSwapCandidates = swapCands
-		pendingCanonicalSlots = canonicalSlots
-		lastError = null
-		captureState = SetupState.SOLVED
-		return snapshot(skeleton)
 	}
 
 	@Synchronized
@@ -1040,6 +1075,13 @@ class FirstTimeSetupCalibrator {
 		val effectiveCal: PhysicsProportionsCalibrator
 		val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
 		if (needReSolve) {
+			if (bufTSec == null || frameCount <= 0) {
+				lastError = "Capture buffers unavailable for re-solve."
+				captureState = SetupState.ERROR
+				clearPendingSolve()
+				releaseCaptureFrames()
+				return
+			}
 			val floorY = skeleton.legTweaks.floorLevel.toDouble()
 			val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = false)
 			val reCal = PhysicsProportionsCalibrator()

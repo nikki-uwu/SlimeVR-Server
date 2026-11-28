@@ -6,9 +6,11 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -30,12 +32,17 @@ import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
 
 class AutoHeadingRecoveryTest {
 
@@ -1393,5 +1400,266 @@ class AutoHeadingRecoveryTest {
 				)
 			}
 		}
+	}
+
+	@Test
+	fun testIkMathSpdCholeskyNonFiniteGuardAndHmdRecenterNaNSafety() {
+		// 1. IkMath.solveSpdCholeskyInPlace must reject NaN/Inf in A or b, zero xOut, and return false
+		val lScratch = DoubleArray(4)
+		val xOut = doubleArrayOf(9.0, -7.0)
+		val aNaN = doubleArrayOf(1.0, Double.NaN, Double.NaN, 1.0)
+		val bValid = doubleArrayOf(1.0, 2.0)
+		assertFalse(IkMath.solveSpdCholeskyInPlace(2, aNaN, bValid, xOut, lScratch))
+		assertEquals(0.0, xOut[0], 0.0)
+		assertEquals(0.0, xOut[1], 0.0)
+
+		xOut[0] = 5.0
+		xOut[1] = -3.0
+		val aInf = doubleArrayOf(Double.POSITIVE_INFINITY, 0.0, 0.0, 1.0)
+		assertFalse(IkMath.solveSpdCholeskyInPlace(2, aInf, bValid, xOut, lScratch))
+		assertEquals(0.0, xOut[0], 0.0)
+		assertEquals(0.0, xOut[1], 0.0)
+
+		xOut[0] = 4.0
+		xOut[1] = -2.0
+		val aValid = doubleArrayOf(2.0, 0.0, 0.0, 2.0)
+		val bNaN = doubleArrayOf(1.0, Double.NaN)
+		assertFalse(IkMath.solveSpdCholeskyInPlace(2, aValid, bNaN, xOut, lScratch))
+		assertEquals(0.0, xOut[0], 0.0)
+		assertEquals(0.0, xOut[1], 0.0)
+
+		// 2. HmdRecenterGuard: NaN IMU at snapshot time skips invalid IMU without allowing false shift or missing real body turn
+		fun makeHeadTracker(): Tracker = Tracker(
+			device = null,
+			id = 100,
+			name = "rec-hmd",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isHmd = true,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			position = Vector3(0f, 1.60f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		fun makeBodyTracker(id: Int, pos: TrackerPosition): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "rec-${pos.name}",
+			trackerPosition = pos,
+			hasRotation = true,
+			allowReset = true,
+			allowMounting = true,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			resetsHandler.mountingOrientation = Quaternion.IDENTITY
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		// Case A: Single CHEST IMU has NaN rotation at snapshot -> HMD jump must STALL_HOLD, never RECENTER_SHIFT
+		val guardA = HmdRecenterGuard()
+		val headA = makeHeadTracker()
+		val chestNaN = makeBodyTracker(1, TrackerPosition.CHEST).apply {
+			setRotation(Quaternion(1f, 0f, Float.NaN, 0f))
+		}
+		var tNs = 1_000_000_000L
+		val dtNs = 5_000_000L
+		for (i in 0 until 6) {
+			headA.position = Vector3(i * 0.002f, 1.60f, 0f)
+			guardA.update(headA, listOf(chestNaN), tNs)
+			tNs += dtNs
+		}
+		headA.setRotation(Quaternion.rotationAroundYAxis((60.0 * PI / 180.0).toFloat()))
+		val evA = guardA.update(headA, listOf(chestNaN), tNs)
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, evA)
+		assertEquals(0, guardA.recenterCount)
+
+		// Case B: NaN CHEST alongside finite HIP turning 40 deg during HMD jump -> STALL_HOLD (detects HIP turn cleanly)
+		val guardB = HmdRecenterGuard()
+		val headB = makeHeadTracker()
+		val hipB = makeBodyTracker(2, TrackerPosition.HIP)
+		val chestNaNB = makeBodyTracker(3, TrackerPosition.CHEST).apply {
+			setRotation(Quaternion(1f, Float.NaN, 0f, 0f))
+		}
+		tNs = 1_000_000_000L
+		for (i in 0 until 6) {
+			headB.position = Vector3(i * 0.002f, 1.60f, 0f)
+			guardB.update(headB, listOf(hipB, chestNaNB), tNs)
+			tNs += dtNs
+		}
+		headB.setRotation(Quaternion.rotationAroundYAxis((60.0 * PI / 180.0).toFloat()))
+		hipB.setRotation(Quaternion.rotationAroundYAxis((40.0 * PI / 180.0).toFloat()))
+		val evB = guardB.update(headB, listOf(hipB, chestNaNB), tNs)
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, evB)
+		assertEquals(0, guardB.recenterCount)
+	}
+
+	@Test
+	fun testNonFiniteInputImmunityAcrossNetAndAutoHeadingRecovery() {
+		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val tLen = 100
+		val qBad = FloatArray(tLen * 36)
+		val vBad = FloatArray(tLen * 21)
+		for (t in 0 until tLen) {
+			for (i in 0 until 9) qBad[(t * 9 + i) * 4 + 3] = 1f
+			vBad[t * 21 + 1] = 1.60f
+			for (h in 0 until 3) vBad[t * 21 + h * 7 + 6] = 1f
+		}
+		qBad[5 * 36 + 0] = Float.NaN
+		val resNaNQ = net.infer(qBad, vBad, tLen, maskHmd = false)
+		for (k in 0 until 9) {
+			assertTrue(resNaNQ.corObsDeg[k].isFinite(), "NaN qIn produced non-finite corObsDeg[$k]")
+			assertTrue(resNaNQ.corZfirmDeg[k].isFinite(), "NaN qIn produced non-finite corZfirmDeg[$k]")
+			assertFalse(resNaNQ.activeMask[k], "NaN qIn must return inactive mask[$k]")
+		}
+		assertTrue(resNaNQ.roomSigDeg.isFinite())
+		for (k in 0 until 8) assertTrue(resNaNQ.relSigDeg[k].isFinite())
+
+		qBad[5 * 36 + 0] = 0f
+		vBad[10 * 21 + 1] = Float.POSITIVE_INFINITY
+		val resInfV = net.infer(qBad, vBad, tLen, maskHmd = false)
+		for (k in 0 until 9) {
+			assertTrue(resInfV.corObsDeg[k].isFinite())
+			assertTrue(resInfV.corZfirmDeg[k].isFinite())
+		}
+
+		// Non-finite values inside Svf4HeadingResult / InferenceResult / upFrac passed to fuseSvf4AndTinyOri
+		val svfBad = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = DoubleArray(9) { if (it == 2) Double.NaN else 10.0 },
+			maskObs = BooleanArray(9) { true },
+			nodeInfo = DoubleArray(9) { if (it == 4) Double.POSITIVE_INFINITY else 500.0 },
+			chInfo = 500.0,
+			uprightFrac = 0.95,
+			meanEdgeR = 0.95,
+			tstAcRms = 0.55,
+			graphSolved = true,
+		)
+		val oriBad = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 6) Double.NaN else 10.0 },
+			corZfirmDeg = DoubleArray(9) { 10.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = Double.NaN,
+		)
+		val fusedSafe = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfBad, oriBad, 0.95, 0.55, 0.55)
+		val fusedBadUp = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfBad, oriBad, Double.NaN, 0.55, 0.55)
+		for (k in 0 until 9) {
+			assertTrue(fusedSafe.fusObsDeg[k].isFinite())
+			assertTrue(fusedSafe.fusSafeDeg[k].isFinite())
+			assertTrue(fusedBadUp.fusSafeDeg[k].isFinite())
+		}
+
+		// Direct ingestion + MHE step with NaN & zero quaternion
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator(), net)
+		val qZero = Quaternion(0f, 0f, 0f, 0f)
+		val qNaN = Quaternion(0f, Float.NaN, 0f, 1f)
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		qImu[2] = qZero
+		qImu[3] = qNaN
+		ah.ingestDirect5HzAnd25Hz(
+			qImu9 = qImu,
+			pHmd = Vector3(0f, Float.NaN, 0f),
+			qHmd = Quaternion.IDENTITY,
+			pLHand = Vector3.NULL,
+			qLHand = Quaternion.IDENTITY,
+			pRHand = Vector3.NULL,
+			qRHand = Quaternion.IDENTITY,
+			push5Hz = true,
+			push25Hz = true,
+			dtS = 0.04,
+		)
+		ah.setTargetSafeDegForTest(DoubleArray(9) { if (it == 2) Double.NaN else 5.0 })
+		ah.stepMheDtForTest(Double.NaN)
+		ah.stepMheDtForTest(0.01)
+		for (k in 0 until 9) {
+			assertTrue(ah.getAppliedYawDegCopy()[k].isFinite())
+		}
+	}
+
+	@Test
+	fun testConcurrentWorkerAndPoseResetStressNoDeadlockAndFiniteState() {
+		val strap = OnlineTrackerPositionEstimator()
+		val ah = AutoHeadingRecovery(strap)
+		val ready = CountDownLatch(2)
+		val err = AtomicReference<Throwable?>(null)
+		val stop = AtomicBoolean(false)
+
+		val poseThread = Thread({
+			ready.countDown()
+			ready.await()
+			try {
+				val qWalk = Array(9) { Quaternion.IDENTITY }
+				for (i in 0 until 4000) {
+					if (stop.get()) break
+					val ph = i * 0.03f
+					val qTilt = Quaternion.fromRotationVector(Vector3(0.15f * sin(ph), 0.05f * cos(ph), 0f)).unit()
+					qWalk[2] = qTilt
+					qWalk[3] = Quaternion.fromRotationVector(Vector3(0.25f * sin(ph), 0f, 0f)).unit()
+					qWalk[4] = Quaternion.fromRotationVector(Vector3(-0.25f * sin(ph), 0f, 0f)).unit()
+					ah.ingestDirect5HzAnd25Hz(
+						qImu9 = qWalk,
+						pHmd = Vector3(0.02f * sin(ph), 1.60f, 0f),
+						qHmd = Quaternion.IDENTITY,
+						pLHand = Vector3(-0.2f, 1.1f, 0f),
+						qLHand = Quaternion.IDENTITY,
+						pRHand = Vector3(0.2f, 1.1f, 0f),
+						qRHand = Quaternion.IDENTITY,
+						push5Hz = (i % 5 == 0),
+						push25Hz = true,
+						dtS = 0.04,
+					)
+					when (i % 320) {
+						80 -> ah.onPlayspaceYawShift()
+						160 -> ah.onYawReset()
+						240 -> ah.setPausedForCalibrationState(true)
+						250 -> ah.setPausedForCalibrationState(false)
+						300 -> ah.onFullReset()
+					}
+					val yaws = ah.getAppliedYawDegCopy()
+					for (k in 0 until 9) {
+						assertTrue(yaws[k].isFinite(), "Pose thread observed non-finite appliedYawDeg[$k]")
+					}
+				}
+			} catch (t: Throwable) {
+				err.compareAndSet(null, t)
+			}
+		}, "test-ah-pose")
+
+		val workerThread = Thread({
+			ready.countDown()
+			ready.await()
+			try {
+				for (i in 0 until 60) {
+					if (stop.get()) break
+					val snap = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = false)
+					assertTrue(snap.uprightFrac.isFinite())
+					assertTrue(snap.bufferFillSec.isFinite())
+					for (k in 0 until 9) {
+						assertTrue(snap.appliedYawDeg[k].isFinite())
+						assertTrue(snap.targetSafeDeg[k].isFinite())
+						assertTrue(snap.oriObsDeg[k].isFinite())
+						assertTrue(snap.svfObsDeg[k].isFinite())
+					}
+					Thread.sleep(2L)
+				}
+			} catch (t: Throwable) {
+				err.compareAndSet(null, t)
+			}
+		}, "test-ah-worker")
+
+		poseThread.start()
+		workerThread.start()
+		workerThread.join(15_000L)
+		stop.set(true)
+		poseThread.join(15_000L)
+
+		assertFalse(workerThread.isAlive, "Worker stress thread timed out (potential deadlock)")
+		assertFalse(poseThread.isAlive, "Pose stress thread timed out (potential deadlock)")
+		val caught = err.get()
+		if (caught != null) throw caught
 	}
 }

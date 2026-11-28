@@ -965,14 +965,7 @@ class HighDisturbanceTrackerFilter {
 
 		val ph = head.position
 		val qh = head.getRotation()
-		if (!ph.x.isFinite() ||
-			!ph.y.isFinite() ||
-			!ph.z.isFinite() ||
-			!qh.w.isFinite() ||
-			!qh.x.isFinite() ||
-			!qh.y.isFinite() ||
-			!qh.z.isFinite()
-		) {
+		if (!isFiniteVec3(ph) || !isFiniteNonZeroQuat(qh)) {
 			return
 		}
 
@@ -1002,7 +995,12 @@ class HighDisturbanceTrackerFilter {
 		IkMath.quatToMat3(qh, curRh, 0)
 		val neckT = skeleton.neckTracker
 		if (neckT != null && isTrackerOkWithin(neckT, nowNs, HARD_STALE_AGE_MS)) {
-			IkMath.quatToMat3(neckT.getRotation(), curRNk, 0)
+			val nq = neckT.getRotation()
+			if (isFiniteNonZeroQuat(nq)) {
+				IkMath.quatToMat3(nq, curRNk, 0)
+			} else {
+				System.arraycopy(curRh, 0, curRNk, 0, 9)
+			}
 		} else {
 			System.arraycopy(curRh, 0, curRNk, 0, 9)
 		}
@@ -1058,6 +1056,9 @@ class HighDisturbanceTrackerFilter {
 	) {
 		if (!enabled || pausedForCalibration) {
 			clearDampedState()
+			return
+		}
+		if (!dtS.isFinite() || !isFiniteVec3(pHmd) || !isFiniteNonZeroQuat(qHmd)) {
 			return
 		}
 
@@ -1116,12 +1117,26 @@ class HighDisturbanceTrackerFilter {
 			val nrm = sqrt(
 				qk.x.toDouble() * qk.x + qk.y.toDouble() * qk.y + qk.z.toDouble() * qk.z + qk.w.toDouble() * qk.w,
 			)
-			val inv = if (nrm > 1e-12) 1.0 / nrm else 1.0
-			qMeasX[k] = qk.x.toDouble() * inv
-			qMeasY[k] = qk.y.toDouble() * inv
-			qMeasZ[k] = qk.z.toDouble() * inv
-			qMeasW[k] = qk.w.toDouble() * inv
-			IkMath.quatToMat3(qMeasX[k], qMeasY[k], qMeasZ[k], qMeasW[k], curRmeas, k * 9)
+			val validQ = qk.x.isFinite() &&
+				qk.y.isFinite() &&
+				qk.z.isFinite() &&
+				qk.w.isFinite() &&
+				nrm.isFinite() &&
+				nrm > 1e-12
+			if (validQ) {
+				val inv = 1.0 / nrm
+				qMeasX[k] = qk.x.toDouble() * inv
+				qMeasY[k] = qk.y.toDouble() * inv
+				qMeasZ[k] = qk.z.toDouble() * inv
+				qMeasW[k] = qk.w.toDouble() * inv
+				IkMath.quatToMat3(qMeasX[k], qMeasY[k], qMeasZ[k], qMeasW[k], curRmeas, k * 9)
+			} else if (!filtersInitialized) {
+				qMeasX[k] = 0.0
+				qMeasY[k] = 0.0
+				qMeasZ[k] = 0.0
+				qMeasW[k] = 1.0
+				IkMath.quatToMat3(0.0, 0.0, 0.0, 1.0, curRmeas, k * 9)
+			}
 
 			val f = if (fresh9 != null) fresh9[k] else true
 			val age = if (ageMs9 != null) ageMs9[k] else 0.0
@@ -1131,13 +1146,17 @@ class HighDisturbanceTrackerFilter {
 				8 -> hasRightArm
 				else -> true
 			}
-			curFresh[k] = active && f
-			curAgeMs[k] = if (active) age else 1e9
 			val aOff = k * 3
+			val a0 = aWorld9x3[aOff]
+			val a1 = aWorld9x3[aOff + 1]
+			val a2 = aWorld9x3[aOff + 2]
+			val validA = a0.isFinite() && a1.isFinite() && a2.isFinite()
+			curFresh[k] = active && f && validQ && validA
+			curAgeMs[k] = if (active && validQ && validA && age.isFinite()) age else 1e9
 			if (curFresh[k]) {
-				curAw[aOff] = aWorld9x3[aOff]
-				curAw[aOff + 1] = aWorld9x3[aOff + 1]
-				curAw[aOff + 2] = aWorld9x3[aOff + 2]
+				curAw[aOff] = a0
+				curAw[aOff + 1] = a1
+				curAw[aOff + 2] = a2
 			} else {
 				curAw[aOff] = 0.0
 				curAw[aOff + 1] = 0.0
@@ -1154,6 +1173,17 @@ class HighDisturbanceTrackerFilter {
 
 		stepCore(dtS = if (isGap) 0.0 else dtS, isGap = isGap, isRc = isRc)
 		isActive = true
+	}
+
+	private fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+
+	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
+		val x = q.x.toDouble()
+		val y = q.y.toDouble()
+		val z = q.z.toDouble()
+		val w = q.w.toDouble()
+		val n2 = x * x + y * y + z * z + w * w
+		return n2.isFinite() && n2 > 1e-24
 	}
 
 	private fun advanceClockAndCheckDt(nowNs: Long): Double {
@@ -1192,11 +1222,25 @@ class HighDisturbanceTrackerFilter {
 		val ldt = tracker.lastDataTickNs
 		val ageMs = if (ldt <= 0L) 0.0 else max(0.0, (nowNs - ldt) * 1e-6)
 		val f = statusOk && ageMs <= HARD_STALE_AGE_MS
-		curFresh[slot] = f
-		curAgeMs[slot] = if (statusOk) ageMs else 1e9
 
 		val qBase = tracker.getRotation()
 		val yawRad = if (ah != null && ah.isApplyingLive()) ah.getAppliedYawRad(yawSlot) else 0f
+		val aOff = slot * 3
+		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) {
+			curFresh[slot] = false
+			curAgeMs[slot] = 1e9
+			curAw[aOff] = 0.0
+			curAw[aOff + 1] = 0.0
+			curAw[aOff + 2] = 0.0
+			if (!filtersInitialized) {
+				qMeasX[slot] = 0.0
+				qMeasY[slot] = 0.0
+				qMeasZ[slot] = 0.0
+				qMeasW[slot] = 1.0
+				IkMath.quatToMat3(0.0, 0.0, 0.0, 1.0, curRmeas, slot * 9)
+			}
+			return
+		}
 		val qFinal = if (abs(yawRad) > 1e-5f) {
 			val h = 0.5 * yawRad
 			val qYaw = Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f)
@@ -1214,14 +1258,36 @@ class HighDisturbanceTrackerFilter {
 				qFinal.w.toDouble() *
 				qFinal.w,
 		)
-		val inv = if (nrm > 1e-12 && nrm.isFinite()) 1.0 / nrm else 1.0
+		if (!qFinal.x.isFinite() ||
+			!qFinal.y.isFinite() ||
+			!qFinal.z.isFinite() ||
+			!qFinal.w.isFinite() ||
+			!nrm.isFinite() ||
+			nrm <= 1e-12
+		) {
+			curFresh[slot] = false
+			curAgeMs[slot] = 1e9
+			curAw[aOff] = 0.0
+			curAw[aOff + 1] = 0.0
+			curAw[aOff + 2] = 0.0
+			if (!filtersInitialized) {
+				qMeasX[slot] = 0.0
+				qMeasY[slot] = 0.0
+				qMeasZ[slot] = 0.0
+				qMeasW[slot] = 1.0
+				IkMath.quatToMat3(0.0, 0.0, 0.0, 1.0, curRmeas, slot * 9)
+			}
+			return
+		}
+		curFresh[slot] = f
+		curAgeMs[slot] = if (statusOk) ageMs else 1e9
+		val inv = 1.0 / nrm
 		qMeasX[slot] = qFinal.x.toDouble() * inv
 		qMeasY[slot] = qFinal.y.toDouble() * inv
 		qMeasZ[slot] = qFinal.z.toDouble() * inv
 		qMeasW[slot] = qFinal.w.toDouble() * inv
 		IkMath.quatToMat3(qMeasX[slot], qMeasY[slot], qMeasZ[slot], qMeasW[slot], curRmeas, slot * 9)
 
-		val aOff = slot * 3
 		if (f) {
 			val aw = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
 			var ax = aw.x.toDouble()

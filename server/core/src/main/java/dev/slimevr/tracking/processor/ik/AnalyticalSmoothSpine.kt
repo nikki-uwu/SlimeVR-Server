@@ -455,6 +455,34 @@ class AnalyticalSmoothSpine(
 			return
 		}
 
+		val ah = autoHeadingProvider?.invoke()
+		val pg = disturbanceFilterProvider?.invoke()
+		val ph = head.position
+		val qHead = head.getRotation()
+		if (!ph.x.isFinite() ||
+			!ph.y.isFinite() ||
+			!ph.z.isFinite() ||
+			!isFiniteNonZeroQuat(qHead)
+		) {
+			isActive = false
+			latestDeltasRad.fill(0f)
+			return
+		}
+		val waistGuardSlot = if (skel.hipTracker != null) 1 else 0
+		val allSlotsValid = packImu7Rot(0, pelvis, ah, 0, pg, 0, qHpYawScratch4) &&
+			packImu7Rot(1, waist, ah, if (hasWaistTracker) 1 else 0, pg, waistGuardSlot, null) &&
+			packImu7Rot(2, chest, ah, 2, pg, 2, qChYawScratch4) &&
+			packImu7Rot(3, lTh, ah, 3, pg, 3, null) &&
+			packImu7Rot(4, rTh, ah, 4, pg, 4, null) &&
+			packImu7Rot(5, lSh, ah, 5, pg, 5, null) &&
+			packImu7Rot(6, rSh, ah, 6, pg, 6, null)
+		if (!allSlotsValid) {
+			isActive = false
+			latestDeltasRad.fill(0f)
+			return
+		}
+		IkMath.quatToMat3(qHead, curRh, 0)
+
 		val t0 = System.nanoTime()
 		val dtS = if (lastUpdateNs == 0L) {
 			0.005
@@ -468,20 +496,6 @@ class AnalyticalSmoothSpine(
 			}
 		}
 		lastUpdateNs = nowNs
-
-		val ah = autoHeadingProvider?.invoke()
-		val pg = disturbanceFilterProvider?.invoke()
-		val ph = head.position
-		val qHead = head.getRotation()
-		IkMath.quatToMat3(qHead, curRh, 0)
-		val waistGuardSlot = if (skel.hipTracker != null) 1 else 0
-		packImu7Rot(0, pelvis, ah, 0, pg, 0, qHpYawScratch4)
-		packImu7Rot(1, waist, ah, if (hasWaistTracker) 1 else 0, pg, waistGuardSlot, null)
-		packImu7Rot(2, chest, ah, 2, pg, 2, qChYawScratch4)
-		packImu7Rot(3, lTh, ah, 3, pg, 3, null)
-		packImu7Rot(4, rTh, ah, 4, pg, 4, null)
-		packImu7Rot(5, lSh, ah, 5, pg, 5, null)
-		packImu7Rot(6, rSh, ah, 6, pg, 6, null)
 
 		val fallbackStandY = ah?.lastSnapshot?.standingHmdY?.toFloat() ?: 0f
 		val wC = stepGateAndDamper(
@@ -517,6 +531,16 @@ class AnalyticalSmoothSpine(
 		val qChestBase = skel.chestBone.getLocalRotation()
 		val qChestTrackerBase = skel.chestTrackerBone.getLocalRotation()
 		val qWaistBase = skel.waistBone.getLocalRotation()
+		if (!isFiniteNonZeroQuat(qNeckBase) ||
+			!isFiniteNonZeroQuat(qUpperChestBase) ||
+			!isFiniteNonZeroQuat(qChestBase) ||
+			!isFiniteNonZeroQuat(qChestTrackerBase) ||
+			!isFiniteNonZeroQuat(qWaistBase)
+		) {
+			isActive = false
+			latestDeltasRad.fill(0f)
+			return
+		}
 
 		val qWakw: Double
 		val qWakx: Double
@@ -1099,7 +1123,7 @@ class AnalyticalSmoothSpine(
 		outOff: Int,
 	): Boolean {
 		val n = sqrt(w * w + x * x + y * y + z * z)
-		if (n <= 1e-12) {
+		if (!n.isFinite() || n <= 1e-12) {
 			out[outOff] = 1.0
 			out[outOff + 1] = 0.0
 			out[outOff + 2] = 0.0
@@ -1112,6 +1136,15 @@ class AnalyticalSmoothSpine(
 		out[outOff + 2] = y * inv
 		out[outOff + 3] = z * inv
 		return true
+	}
+
+	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
+		val x = q.x.toDouble()
+		val y = q.y.toDouble()
+		val z = q.z.toDouble()
+		val w = q.w.toDouble()
+		val n2 = x * x + y * y + z * z + w * w
+		return n2.isFinite() && n2 > 1e-24
 	}
 
 	private fun storeQuat16(off: Int, w: Double, x: Double, y: Double, z: Double) {
@@ -1218,17 +1251,21 @@ class AnalyticalSmoothSpine(
 		pg: HighDisturbanceTrackerFilter?,
 		guardSlot: Int,
 		outQuat4: DoubleArray?,
-	) {
+	): Boolean {
 		if (pg != null && pg.isSlotDamped(guardSlot)) {
 			val qDamped = pg.getEffectiveSlotQuat(guardSlot)
+			if (!isFiniteNonZeroQuat(qDamped)) return false
 			IkMath.quatToMat3(qDamped, curRsl, idx * 9)
 			if (outQuat4 != null) {
-				normQuat(qDamped.w.toDouble(), qDamped.x.toDouble(), qDamped.y.toDouble(), qDamped.z.toDouble(), outQuat4, 0)
+				if (!normQuat(qDamped.w.toDouble(), qDamped.x.toDouble(), qDamped.y.toDouble(), qDamped.z.toDouble(), outQuat4, 0)) {
+					return false
+				}
 			}
-			return
+			return true
 		}
 		val yawRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
 		val qBase = tracker.getRotation()
+		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) return false
 		if (yawRad != 0f) {
 			val half = 0.5 * yawRad
 			val cw = cos(half).toFloat()
@@ -1237,15 +1274,22 @@ class AnalyticalSmoothSpine(
 			val qx = cw * qBase.x + sy * qBase.z
 			val qy = cw * qBase.y + sy * qBase.w
 			val qz = cw * qBase.z - sy * qBase.x
+			val n2 = qw.toDouble() * qw + qx.toDouble() * qx + qy.toDouble() * qy + qz.toDouble() * qz
+			if (!n2.isFinite() || n2 <= 1e-24) return false
 			IkMath.quatToMat3(qx.toDouble(), qy.toDouble(), qz.toDouble(), qw.toDouble(), curRsl, idx * 9)
 			if (outQuat4 != null) {
-				normQuat(qw.toDouble(), qx.toDouble(), qy.toDouble(), qz.toDouble(), outQuat4, 0)
+				if (!normQuat(qw.toDouble(), qx.toDouble(), qy.toDouble(), qz.toDouble(), outQuat4, 0)) {
+					return false
+				}
 			}
 		} else {
 			IkMath.quatToMat3(qBase, curRsl, idx * 9)
 			if (outQuat4 != null) {
-				normQuat(qBase.w.toDouble(), qBase.x.toDouble(), qBase.y.toDouble(), qBase.z.toDouble(), outQuat4, 0)
+				if (!normQuat(qBase.w.toDouble(), qBase.x.toDouble(), qBase.y.toDouble(), qBase.z.toDouble(), outQuat4, 0)) {
+					return false
+				}
 			}
 		}
+		return true
 	}
 }

@@ -306,6 +306,23 @@ export type AlertDismissTarget = 'shift' | 'swap' | 'all';
 
 export const smartTrackingStatusAtom = atom<IkStatusSnapshot | null>(null);
 export const smartTrackingAvailableAtom = atom<boolean>(false);
+export const smartTrackingErrorAtom = atom<string | null>(null);
+
+export function fmtNum(value: unknown, digits: number, fallback = '--'): string {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return num.toFixed(digits);
+}
+
+export function fmtSignedNum(value: unknown, digits: number, fallback = '--'): string {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return `${num >= 0 ? '+' : ''}${num.toFixed(digits)}`;
+}
 
 const SHOW_TRACKERS_STORAGE_KEY = 'slimevr.showLearnedTrackers';
 
@@ -334,18 +351,27 @@ export const showLearnedTrackersAtom = atom(
 );
 
 // Ref-counted singleton SSE listener so multiple components share one EventSource
-type Listener = (snap: IkStatusSnapshot | null, available: boolean) => void;
+type Listener = (
+  snap: IkStatusSnapshot | null,
+  available: boolean,
+  lastError: string | null
+) => void;
 
 const listeners = new Set<Listener>();
 let currentSnap: IkStatusSnapshot | null = null;
 let currentAvailable = false;
+let currentError: string | null = null;
 let eventSource: EventSource | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let probeAbort: AbortController | null = null;
 let failureCount = 0;
 
+export function getLastSidebandError(): string | null {
+  return currentError;
+}
+
 function notifyAll() {
-  listeners.forEach((fn) => fn(currentSnap, currentAvailable));
+  listeners.forEach((fn) => fn(currentSnap, currentAvailable, currentError));
 }
 
 function stopStream() {
@@ -376,26 +402,37 @@ function startStream() {
   if (listeners.size === 0 || eventSource !== null || probeAbort !== null) return;
 
   // Probe /api/ik/status first with a short fetch so stock slimevr.jar stays silent and clean
-  const controller = new AbortController();
-  probeAbort = controller;
-  const timeout = setTimeout(() => controller.abort(), 1200);
+  const myController = new AbortController();
+  let timedOut = false;
+  probeAbort = myController;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    myController.abort();
+  }, 1200);
 
   fetch(`${IK_SIDEBAND_BASE_URL}/api/ik/status`, {
     method: 'GET',
-    signal: controller.signal,
+    signal: myController.signal,
     cache: 'no-store',
   })
     .then(async (res) => {
       clearTimeout(timeout);
-      if (probeAbort === controller) probeAbort = null;
+      if (probeAbort !== myController || myController.signal.aborted) {
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const snap = (await res.json()) as IkStatusSnapshot;
+      if (probeAbort !== myController || myController.signal.aborted) {
+        return;
+      }
+      probeAbort = null;
+      if (listeners.size === 0 || eventSource !== null) return;
+
       failureCount = 0;
       currentSnap = snap;
       currentAvailable = true;
       notifyAll();
 
-      if (listeners.size === 0 || eventSource !== null) return;
       const es = new EventSource(`${IK_SIDEBAND_BASE_URL}/api/ik/events`);
       eventSource = es;
 
@@ -426,8 +463,14 @@ function startStream() {
     })
     .catch(() => {
       clearTimeout(timeout);
-      if (probeAbort === controller) probeAbort = null;
+      const isCurrentProbe = probeAbort === myController;
+      if (isCurrentProbe) {
+        probeAbort = null;
+      }
       if (listeners.size === 0) return;
+      if (!isCurrentProbe || (myController.signal.aborted && !timedOut)) {
+        return;
+      }
       failureCount++;
       if (currentAvailable) {
         currentAvailable = false;
@@ -441,37 +484,72 @@ async function postSideband(
   path: string,
   body: Record<string, unknown>
 ): Promise<IkStatusSnapshot | null> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 15000);
+  currentError = null;
   try {
     const res = await fetch(`${IK_SIDEBAND_BASE_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       cache: 'no-store',
+      signal: controller.signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let errMsg = `Sideband error (HTTP ${res.status})`;
+      try {
+        const errJson = (await res.json()) as {
+          error?: unknown;
+          message?: unknown;
+        };
+        if (typeof errJson?.error === 'string' && errJson.error.trim()) {
+          errMsg = errJson.error.trim();
+        } else if (typeof errJson?.message === 'string' && errJson.message.trim()) {
+          errMsg = errJson.message.trim();
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
+      currentError = errMsg;
+      notifyAll();
+      return null;
+    }
     const snap = (await res.json()) as IkStatusSnapshot;
+    currentError = null;
     currentSnap = snap;
     currentAvailable = true;
     notifyAll();
     return snap;
   } catch {
+    currentError = timedOut
+      ? 'Smart Tracking sideband timed out after 15s.'
+      : 'Unable to reach Smart Tracking sideband.';
+    notifyAll();
     return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 export function useSmartTrackingSubscription() {
   const setStatus = useSetAtom(smartTrackingStatusAtom);
   const setAvailable = useSetAtom(smartTrackingAvailableAtom);
+  const setError = useSetAtom(smartTrackingErrorAtom);
 
   useEffect(() => {
-    const listener: Listener = (snap, avail) => {
+    const listener: Listener = (snap, avail, err) => {
       setStatus(snap);
       setAvailable(avail);
+      setError(err);
     };
     listeners.add(listener);
     // Sync immediately with any cached snapshot
-    if (currentSnap || currentAvailable) {
-      listener(currentSnap, currentAvailable);
+    if (currentSnap || currentAvailable || currentError) {
+      listener(currentSnap, currentAvailable, currentError);
     }
     startStream();
     return () => {
@@ -480,13 +558,14 @@ export function useSmartTrackingSubscription() {
         stopStream();
       }
     };
-  }, [setStatus, setAvailable]);
+  }, [setStatus, setAvailable, setError]);
 }
 
 export function useSmartTracking() {
   useSmartTrackingSubscription();
   const status = useAtomValue(smartTrackingStatusAtom);
   const available = useAtomValue(smartTrackingAvailableAtom);
+  const lastError = useAtomValue(smartTrackingErrorAtom);
   const [showLearnedTrackers, setShowLearnedTrackers] = useAtom(
     showLearnedTrackersAtom
   );
@@ -550,6 +629,7 @@ export function useSmartTracking() {
   return {
     available,
     status,
+    lastError,
     showLearnedTrackers,
     setShowLearnedTrackers,
     updateConfig,

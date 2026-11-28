@@ -315,10 +315,6 @@ class IkHeadingManager(
 		null
 	}
 
-	@Volatile
-	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
-		private set
-
 	init {
 		val cfg = configManager.load()
 		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
@@ -375,8 +371,11 @@ class IkHeadingManager(
 		if (startBackgroundWorker) {
 			autoHeading.startWorker()
 		}
-		latestSnapshot = buildSnapshot()
 	}
+
+	@Volatile
+	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
+		private set
 
 	private fun persistOffsetsMapAsync(offsetsMap: Map<String, List<Double>>, logMsg: String) {
 		val snapshotCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
@@ -408,7 +407,9 @@ class IkHeadingManager(
 
 	fun applyConfigToModules(cfg: IkHeadingConfig) {
 		IkThreadSchedulerHook.setLowImpactEnabled(cfg.lowImpactScheduling)
-		autoHeading.setEnabledState(cfg.autoHeadingEnabled)
+		if (autoHeading.enabled != cfg.autoHeadingEnabled) {
+			autoHeading.setEnabledState(cfg.autoHeadingEnabled)
+		}
 		autoHeading.setSeatedDriftEnabledState(cfg.seatedDriftEnabled)
 		autoHeading.seatedLyingDrift.torsoSafetyFenceEnabled = cfg.seatedTorsoFenceEnabled
 		trackerPositionEstimator.enabled = cfg.strapAdaptationEnabled
@@ -782,7 +783,7 @@ class IkHeadingManager(
 					mounting.cancel()
 					pausedByMounting = false
 				}
-				if (firstTimeSetup.isCapturing) {
+				if (!firstTimeSetup.isIdle) {
 					firstTimeSetup.cancel()
 				}
 				setPausedForAutoBone(true)
@@ -861,7 +862,7 @@ class IkHeadingManager(
 					proportions.cancelCapture()
 					pausedByAutoBone = false
 				}
-				if (firstTimeSetup.isCapturing) {
+				if (!firstTimeSetup.isIdle) {
 					firstTimeSetup.cancel()
 					pausedByAutoBone = false
 				}
@@ -993,6 +994,7 @@ class IkHeadingManager(
 
 	fun shutdown() {
 		mounting.cancel()
+		proportions.cancelCapture()
 		firstTimeSetup.shutdown()
 		autoHeading.stopWorker()
 		skeleton.highRateRecorder.shutdown()

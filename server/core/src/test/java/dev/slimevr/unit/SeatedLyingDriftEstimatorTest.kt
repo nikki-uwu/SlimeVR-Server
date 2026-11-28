@@ -2189,4 +2189,321 @@ class SeatedLyingDriftEstimatorTest {
 		val waveExtrap = abs(estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA] - beforeWave)
 		assertTrue(waveExtrap < 2.5, "Active 300 s arm waving extrapolated $waveExtrap deg >= 2.5 deg")
 	}
+
+	@Test
+	fun test15_StaggeredBlk5PhaseAvoidsMultiSlotSpikeAndPreservesParity() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val nTicks = 600 * 25 // 10 min @ 25 Hz
+		val estSync = SeatedLyingDriftEstimator(staggerBlocks = false)
+		val estStagger = SeatedLyingDriftEstimator(staggerBlocks = true)
+		val bufSync = StepBuffers()
+		val bufStagger = StepBuffers()
+
+		var maxSyncSameTick = 0
+		var maxStaggerSameTick = 0
+		var prevSyncBlk = LongArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		var prevStaggerBlk = LongArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		var driftDeg = 0.0
+
+		for (i in 0 until nTicks) {
+			val t = i * dt
+			driftDeg += (4.5 / 60.0) * dt
+			val w = 2.0 * PI * 0.25 * t
+			val qPose = eulerQuatDeg(0.40 * sin(w), 0.20 * cos(w), 0.30 * sin(w + 0.5))
+			val qRaw = (yawQuat(driftDeg) * qPose).unit()
+			bufSync.setAllQuat(qRaw)
+			bufSync.accNorm.fill(0.02)
+			bufStagger.setAllQuat(qRaw)
+			bufStagger.accNorm.fill(0.02)
+
+			estSync.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufSync.rawQx,
+				rawQy = bufSync.rawQy,
+				rawQz = bufSync.rawQz,
+				rawQw = bufSync.rawQw,
+				accNormMps2 = bufSync.accNorm,
+				freshMask = bufSync.fresh,
+				adjYawDeg = bufSync.adjYawDeg,
+				adjUpY = bufSync.adjUpY,
+				curAppliedYawDeg = bufSync.curApplied,
+				outDeltaAppliedDeg = bufSync.deltaApplied,
+			)
+			estStagger.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufStagger.rawQx,
+				rawQy = bufStagger.rawQy,
+				rawQz = bufStagger.rawQz,
+				rawQw = bufStagger.rawQw,
+				accNormMps2 = bufStagger.accNorm,
+				freshMask = bufStagger.fresh,
+				adjYawDeg = bufStagger.adjYawDeg,
+				adjUpY = bufStagger.adjUpY,
+				curAppliedYawDeg = bufStagger.curApplied,
+				outDeltaAppliedDeg = bufStagger.deltaApplied,
+			)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				bufSync.curApplied[k] = IkMath.wrapDeg(bufSync.curApplied[k] + bufSync.deltaApplied[k])
+				bufStagger.curApplied[k] = IkMath.wrapDeg(bufStagger.curApplied[k] + bufStagger.deltaApplied[k])
+			}
+
+			val curSyncBlk = estSync.latestTelemetry.blk5AdmittedCount
+			val curStaggerBlk = estStagger.latestTelemetry.blk5AdmittedCount
+			var syncCompleted = 0
+			var staggerCompleted = 0
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				if (curSyncBlk[k] > prevSyncBlk[k]) syncCompleted++
+				if (curStaggerBlk[k] > prevStaggerBlk[k]) staggerCompleted++
+			}
+			maxSyncSameTick = max(maxSyncSameTick, syncCompleted)
+			maxStaggerSameTick = max(maxStaggerSameTick, staggerCompleted)
+			if (syncCompleted > 0) prevSyncBlk = curSyncBlk.copyOf()
+			if (staggerCompleted > 0) prevStaggerBlk = curStaggerBlk.copyOf()
+		}
+
+		assertEquals(9, maxSyncSameTick, "Default un-staggered estimator completes all 9 slots simultaneously")
+		assertEquals(1, maxStaggerSameTick, "Staggered estimator must complete at most 1 slot per blk5 tick, got $maxStaggerSameTick")
+
+		val telSync = estSync.getTelemetry()
+		val telStagger = estStagger.getTelemetry()
+		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+			assertTrue(telStagger.blk5AdmittedCount[k] >= 100L, "Slot $k admitted=${telStagger.blk5AdmittedCount[k]}")
+			val resSync = abs(driftDeg + telSync.appliedSeatedDeg[k])
+			val res = abs(driftDeg + telStagger.appliedSeatedDeg[k])
+			val maxAllowedRes = if (k < IkDefaults.IMU_L_UA) 6.5 else 8.5
+			assertTrue(resSync < maxAllowedRes, "Baseline slot $k residual $resSync deg >= $maxAllowedRes deg")
+			assertTrue(res < maxAllowedRes, "Staggered slot $k residual $res deg >= $maxAllowedRes deg")
+			assertEquals(
+				telSync.appliedSeatedDeg[k],
+				telStagger.appliedSeatedDeg[k],
+				1.5,
+				"Staggered vs default parity diverged on slot $k (sync=${telSync.appliedSeatedDeg[k]}, stagger=${telStagger.appliedSeatedDeg[k]})",
+			)
+		}
+	}
+
+	@Test
+	fun test16_LowDriftSkipsStftAndZeroQuatAndNaNGuardsAndCalPauseSilence() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+
+		// 1. Low-drift (|wyBlkMean| <= 2.0 dpm) skips STFT even when 60 s STFT ring holds prior slow-turn energy
+		val estSkip = SeatedLyingDriftEstimator()
+		val bufSkip = StepBuffers()
+		var yawDeg = 0.0
+		for (i in 0 until (55 * 25)) {
+			val rateDpm = 16.0 * (1.0 - i.toDouble() / (55 * 25))
+			yawDeg += (rateDpm / 60.0) * dt
+			bufSkip.setAllQuat(yawQuat(yawDeg))
+			bufSkip.accNorm.fill(0.01)
+			estSkip.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufSkip.rawQx,
+				rawQy = bufSkip.rawQy,
+				rawQz = bufSkip.rawQz,
+				rawQw = bufSkip.rawQw,
+				accNormMps2 = bufSkip.accNorm,
+				freshMask = bufSkip.fresh,
+				adjYawDeg = bufSkip.adjYawDeg,
+				adjUpY = bufSkip.adjUpY,
+				curAppliedYawDeg = bufSkip.curApplied,
+				outDeltaAppliedDeg = bufSkip.deltaApplied,
+			)
+		}
+		val vetoBefore = estSkip.getTelemetry().stftVetoCount[2]
+		val blkBefore = estSkip.getTelemetry().blk5AdmittedCount[2]
+		for (i in 0 until 125) {
+			yawDeg += (1.2 / 60.0) * dt
+			val qPose = eulerQuatDeg(0.25 * sin(2.0 * PI * 0.25 * (i * dt)), 0.0, 0.0)
+			bufSkip.setAllQuat((yawQuat(yawDeg) * qPose).unit())
+			bufSkip.accNorm.fill(0.01)
+			estSkip.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufSkip.rawQx,
+				rawQy = bufSkip.rawQy,
+				rawQz = bufSkip.rawQz,
+				rawQw = bufSkip.rawQw,
+				accNormMps2 = bufSkip.accNorm,
+				freshMask = bufSkip.fresh,
+				adjYawDeg = bufSkip.adjYawDeg,
+				adjUpY = bufSkip.adjUpY,
+				curAppliedYawDeg = bufSkip.curApplied,
+				outDeltaAppliedDeg = bufSkip.deltaApplied,
+			)
+		}
+		val telAfterLowDrift = estSkip.getTelemetry()
+		assertEquals(blkBefore + 1L, telAfterLowDrift.blk5AdmittedCount[2], "Calm +1.2 dpm block should be admitted cleanly")
+		assertEquals(vetoBefore, telAfterLowDrift.stftVetoCount[2], "Low-drift |wy| <= 2.0 dpm must skip STFT check")
+
+		// 2. feedSvfAnchors NaN guard + 3. Zero/NaN quaternion rejection without corrupting learned state
+		val estGuard = SeatedLyingDriftEstimator()
+		val bufGuard = StepBuffers()
+		var gYaw = 0.0
+		for (i in 0 until (60 * 25)) {
+			gYaw += (4.5 / 60.0) * dt
+			bufGuard.setAllQuat(yawQuat(gYaw))
+			bufGuard.accNorm.fill(0.01)
+			estGuard.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufGuard.rawQx,
+				rawQy = bufGuard.rawQy,
+				rawQz = bufGuard.rawQz,
+				rawQw = bufGuard.rawQw,
+				accNormMps2 = bufGuard.accNorm,
+				freshMask = bufGuard.fresh,
+				adjYawDeg = bufGuard.adjYawDeg,
+				adjUpY = bufGuard.adjUpY,
+				curAppliedYawDeg = bufGuard.curApplied,
+				outDeltaAppliedDeg = bufGuard.deltaApplied,
+			)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				bufGuard.curApplied[k] = IkMath.wrapDeg(bufGuard.curApplied[k] + bufGuard.deltaApplied[k])
+			}
+		}
+		val telLearned = estGuard.getTelemetry()
+
+		val svfCor = DoubleArray(9) { -3.0 }
+		svfCor[IkDefaults.IMU_L_THIGH] = Double.POSITIVE_INFINITY
+		val svfMask = BooleanArray(9) { true }
+		val svfInfo = DoubleArray(9) { 400.0 }
+		svfInfo[IkDefaults.IMU_CHEST] = Double.NaN
+		estGuard.feedSvfAnchors(
+			svfCorObsDeg = svfCor,
+			svfMaskObs = svfMask,
+			svfNodeInfo = svfInfo,
+			svfChInfo = 400.0,
+			minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+			dropWaist = false,
+			dropLeftArm = false,
+			dropRightArm = false,
+		)
+		val telSvf = estGuard.getTelemetry()
+		assertEquals(1L, telSvf.svfAnchorCount[IkDefaults.IMU_HIP])
+		assertEquals(0L, telSvf.svfAnchorCount[IkDefaults.IMU_CHEST], "NaN svfNodeInfo on CHEST must be rejected")
+		assertEquals(0L, telSvf.svfAnchorCount[IkDefaults.IMU_L_THIGH], "Infinite svfCorObsDeg on L_THIGH must be rejected")
+		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+			assertTrue(telSvf.estDriftDpm[k].isFinite(), "estDriftDpm[$k] became non-finite")
+			assertTrue(telSvf.bPcbNormDpm[k].isFinite(), "bPcbNormDpm[$k] became non-finite")
+			assertTrue(telSvf.bWalkDpm[k].isFinite(), "bWalkDpm[$k] became non-finite")
+		}
+
+		// Inject 250 ticks of (0,0,0,0) quaternion on CHEST and NaN quaternion on L_THIGH
+		for (i in 0 until 250) {
+			bufGuard.setAllQuat(yawQuat(gYaw))
+			bufGuard.rawQx[IkDefaults.IMU_CHEST] = 0.0
+			bufGuard.rawQy[IkDefaults.IMU_CHEST] = 0.0
+			bufGuard.rawQz[IkDefaults.IMU_CHEST] = 0.0
+			bufGuard.rawQw[IkDefaults.IMU_CHEST] = 0.0
+			bufGuard.rawQx[IkDefaults.IMU_L_THIGH] = Double.NaN
+			bufGuard.fresh[IkDefaults.IMU_CHEST] = true
+			bufGuard.fresh[IkDefaults.IMU_L_THIGH] = true
+			estGuard.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufGuard.rawQx,
+				rawQy = bufGuard.rawQy,
+				rawQz = bufGuard.rawQz,
+				rawQw = bufGuard.rawQw,
+				accNormMps2 = bufGuard.accNorm,
+				freshMask = bufGuard.fresh,
+				adjYawDeg = bufGuard.adjYawDeg,
+				adjUpY = bufGuard.adjUpY,
+				curAppliedYawDeg = bufGuard.curApplied,
+				outDeltaAppliedDeg = bufGuard.deltaApplied,
+			)
+		}
+		val telAfterBadQuat = estGuard.getTelemetry()
+		assertEquals(0.0, telAfterBadQuat.estDriftDpm[IkDefaults.IMU_CHEST], 0.0, "Zero quaternion must mark slot non-fresh")
+		assertEquals(0.0, telAfterBadQuat.estDriftDpm[IkDefaults.IMU_L_THIGH], 0.0, "NaN quaternion must mark slot non-fresh")
+		assertEquals(
+			telLearned.appliedSeatedDeg[IkDefaults.IMU_CHEST],
+			telAfterBadQuat.appliedSeatedDeg[IkDefaults.IMU_CHEST],
+			0.0,
+			"Zero quaternion must not mutate appliedSeatedDeg",
+		)
+		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+			assertTrue(telAfterBadQuat.bPcbNormDpm[k].isFinite())
+		}
+
+		// 4. pausedForCalibration = true while seated must report seatedPostureActive == false without per-tick alloc churn
+		assertTrue(estGuard.latestTelemetry.seatedPostureActive)
+		estGuard.setPausedForCalibration(true)
+		assertFalse(estGuard.latestTelemetry.seatedPostureActive)
+		assertFalse(estGuard.getTelemetry().seatedPostureActive)
+		bufGuard.setAllQuat(Quaternion.IDENTITY)
+		for (i in 0 until 20) {
+			estGuard.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufGuard.rawQx,
+				rawQy = bufGuard.rawQy,
+				rawQz = bufGuard.rawQz,
+				rawQw = bufGuard.rawQw,
+				accNormMps2 = bufGuard.accNorm,
+				freshMask = bufGuard.fresh,
+				adjYawDeg = bufGuard.adjYawDeg,
+				adjUpY = bufGuard.adjUpY,
+				curAppliedYawDeg = bufGuard.curApplied,
+				outDeltaAppliedDeg = bufGuard.deltaApplied,
+			)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				assertEquals(0.0, bufGuard.deltaApplied[k], 0.0)
+			}
+		}
+		assertFalse(estGuard.latestTelemetry.seatedPostureActive)
+		assertFalse(estGuard.getTelemetry().seatedPostureActive)
+
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
+			if (!tmx.isThreadAllocatedMemoryEnabled) tmx.isThreadAllocatedMemoryEnabled = true
+			val tid = Thread.currentThread().id
+			val a0 = tmx.getThreadAllocatedBytes(tid)
+			for (i in 0 until 200) {
+				estGuard.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = bufGuard.rawQx,
+					rawQy = bufGuard.rawQy,
+					rawQz = bufGuard.rawQz,
+					rawQw = bufGuard.rawQw,
+					accNormMps2 = bufGuard.accNorm,
+					freshMask = bufGuard.fresh,
+					adjYawDeg = bufGuard.adjYawDeg,
+					adjUpY = bufGuard.adjUpY,
+					curAppliedYawDeg = bufGuard.curApplied,
+					outDeltaAppliedDeg = bufGuard.deltaApplied,
+				)
+			}
+			val a1 = tmx.getThreadAllocatedBytes(tid)
+			assertEquals(0L, a1 - a0, "Paused calibration while seated must allocate 0 bytes/tick")
+		}
+	}
 }

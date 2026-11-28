@@ -1037,646 +1037,661 @@ class PhysicsProportionsCalibrator {
 			)
 		}
 
-		val hmdPosArr = bufHmdPos!!
-		val hmdRotArr = bufHmdRot!!
-		val connMaskArr = bufConnMask!!
-		val freshMaskArr = bufFreshMask!!
-		val hasRawArr = bufHasRawImu!!
-		val qRawArr = bufQRaw!!
-		val aRawArr = bufARaw!!
-		val rDirArr = bufRAlignedDirect
-		val hasHandLArr = bufHasHandL!!
-		val hasHandRotLArr = bufHasHandRotL!!
-		val handPosLArr = bufHandPosL!!
-		val handRotLArr = bufHandRotL!!
-		val handNeedRstLArr = bufHandNeedResetL!!
-		val hasHandRArr = bufHasHandR!!
-		val hasHandRotRArr = bufHasHandRotR!!
-		val handPosRArr = bufHandPosR!!
-		val handRotRArr = bufHandRotR!!
-		val handNeedRstRArr = bufHandNeedResetR!!
+		var solvedCleanly = false
+		try {
+			val hmdPosArr = bufHmdPos!!
+			val hmdRotArr = bufHmdRot!!
+			val connMaskArr = bufConnMask!!
+			val freshMaskArr = bufFreshMask!!
+			val hasRawArr = bufHasRawImu!!
+			val qRawArr = bufQRaw!!
+			val aRawArr = bufARaw!!
+			val rDirArr = bufRAlignedDirect
+			val hasHandLArr = bufHasHandL!!
+			val hasHandRotLArr = bufHasHandRotL!!
+			val handPosLArr = bufHandPosL!!
+			val handRotLArr = bufHandRotL!!
+			val handNeedRstLArr = bufHandNeedResetL!!
+			val hasHandRArr = bufHasHandR!!
+			val hasHandRotRArr = bufHasHandRotR!!
+			val handPosRArr = bufHandPosR!!
+			val handRotRArr = bufHandRotR!!
+			val handNeedRstRArr = bufHandNeedResetR!!
 
-		var hasRawImu = false
-		for (i in 0 until nFrames) {
-			if (hasRawArr[i]) {
-				hasRawImu = true
-				break
-			}
-		}
-
-		val phSmooth = DoubleArray(nFrames * 3)
-		val qhSmooth = DoubleArray(nFrames * 4)
-		val rH = DoubleArray(nFrames * 9)
-		val rAligned = DoubleArray(nFrames * 81)
-
-		var mountingAvailable = false
-		var mountingApplied = 0
-		var mountingTotal = 0
-		var mountingSkipped = emptyList<String>()
-		var mountingMermaid = false
-		var mountingSummary = "Direct post-reset samples (no mounting solve needed)"
-		var mountOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
-
-		// Stage 0: Internal zero-prerequisite SmartStand v3.1 mounting solve + 4.0 Hz zero-phase smoothing
-		if (hasRawImu) {
-			val connFlags = BooleanArray(NUM_TRACKERS)
+			var hasRawImu = false
 			for (i in 0 until nFrames) {
-				val cm = connMaskArr[i]
-				for (k in 0 until NUM_TRACKERS) {
-					if ((cm and (1 shl k)) != 0) connFlags[k] = true
+				if (hasRawArr[i]) {
+					hasRawImu = true
+					break
 				}
 			}
-			val qRawSmooth = DoubleArray(nFrames * 36)
-			val outcome = ContinuousMountingCalibrator.solveBatchWithSmartStand(
-				nTotal = nFrames,
-				tSec = tSec,
-				connMask = connMaskArr,
-				qRaw = qRawArr,
-				aRaw = aRawArr,
-				hmdPos = hmdPosArr,
-				hmdRot = hmdRotArr,
-				connCopy = connFlags,
-				armsCopy = armsResetModes.copyOf(),
-				hasHandL = hasHandLArr,
-				handPosL = handPosLArr,
-				hasHandR = hasHandRArr,
-				handPosR = handPosRArr,
-				uNomPriors = uNomPriors,
-				usingLearnedU = usingLearnedU,
-				outFilteredHmdPos = phSmooth,
-				outFilteredHmdRot = qhSmooth,
-				outFilteredQRaw = qRawSmooth,
-			)
-			val hasWaist = outcome.connected[1]
-			val torsoConf = (if (outcome.confident[0]) 1 else 0) +
-				(if (!hasWaist || outcome.confident[1]) 1 else 0) +
-				(if (outcome.confident[2]) 1 else 0)
-			val thighConf = (if (outcome.confident[3]) 1 else 0) + (if (outcome.confident[4]) 1 else 0)
-			val chestPeak = max(outcome.peakTiltDeg[2], if (hasWaist) outcome.peakTiltDeg[1] else 0.0)
-			val thighPeak = max(outcome.peakTiltDeg[3], outcome.peakTiltDeg[4])
-			val bendsMountOk = (torsoConf == 3) && chestPeak >= 35.0 && thighPeak < 25.0
 
-			if (!outcome.valid || torsoConf < 3 || (thighConf < 2 && !bendsMountOk)) {
-				val reason = "Mounting not observable cleanly (${outcome.result.summary}); stand still upright briefly then do clear squats or bends."
-				return failSolve(reason)
-			}
+			val phSmooth = DoubleArray(nFrames * 3)
+			val qhSmooth = DoubleArray(nFrames * 4)
+			val rH = DoubleArray(nFrames * 9)
+			val rAligned = DoubleArray(nFrames * 81)
 
-			for (i in 0 until nFrames) {
-				val ho = i * 4
-				IkMath.quatToMat3(qhSmooth[ho + 0], qhSmooth[ho + 1], qhSmooth[ho + 2], qhSmooth[ho + 3], rH, i * 9)
-			}
-			applyMountingAlignmentToArrays(nFrames, connMaskArr, qRawSmooth, outcome, rAligned)
-			mountOutcome = outcome
-			mountingAvailable = outcome.valid && outcome.result.appliedCount > 0
-			mountingApplied = outcome.result.appliedCount
-			mountingTotal = outcome.result.totalCount
-			mountingSkipped = outcome.result.skippedParts
-			mountingMermaid = outcome.mermaidRefined
-			mountingSummary = outcome.result.summary
-		} else {
-			// Legacy addDirectSample path: zero-phase 4.0 Hz smooth ph, qH, and post-reset rAligned
-			val tau4 = 1.0 / (2.0 * PI * ORIENT_FILT_FC_HZ)
-			val phRawD = DoubleArray(nFrames * 3) { hmdPosArr[it].toDouble() }
-			val qhRawD = DoubleArray(nFrames * 4) { hmdRotArr[it].toDouble() }
-			IkMath.zpFiltFiltExact(phRawD, nFrames, 3, tSec, tau4, 0.7071067811865476, GAP_RESET_SEC, phSmooth)
-			IkMath.zpFiltFiltQuat(qhRawD, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qhSmooth)
-			for (i in 0 until nFrames) {
-				val ho = i * 4
-				IkMath.quatToMat3(qhSmooth[ho + 0], qhSmooth[ho + 1], qhSmooth[ho + 2], qhSmooth[ho + 3], rH, i * 9)
-			}
-			if (rDirArr != null) {
-				val qTkIn = DoubleArray(nFrames * 4)
-				val qTkOut = DoubleArray(nFrames * 4)
-				val matTmp = DoubleArray(9)
-				for (k in 0 until NUM_TRACKERS) {
-					if (k < 7) {
-						for (i in 0 until nFrames) {
-							val rOff = i * 81 + k * 9
-							for (m in 0 until 9) matTmp[m] = rDirArr[rOff + m].toDouble()
-							val q = IkMath.mat3ToQuat(matTmp)
-							qTkIn[i * 4 + 0] = q.x.toDouble()
-							qTkIn[i * 4 + 1] = q.y.toDouble()
-							qTkIn[i * 4 + 2] = q.z.toDouble()
-							qTkIn[i * 4 + 3] = q.w.toDouble()
-						}
-						IkMath.zpFiltFiltQuat(qTkIn, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qTkOut)
-						for (i in 0 until nFrames) {
-							val qo = i * 4
-							IkMath.quatToMat3(qTkOut[qo + 0], qTkOut[qo + 1], qTkOut[qo + 2], qTkOut[qo + 3], rAligned, i * 81 + k * 9)
-						}
-					} else {
-						for (i in 0 until nFrames) {
-							val o = i * 81 + k * 9
-							rAligned[o + 0] = 1.0
-							rAligned[o + 4] = 1.0
-							rAligned[o + 8] = 1.0
+			var mountingAvailable = false
+			var mountingApplied = 0
+			var mountingTotal = 0
+			var mountingSkipped = emptyList<String>()
+			var mountingMermaid = false
+			var mountingSummary = "Direct post-reset samples (no mounting solve needed)"
+			var mountOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
+
+			// Stage 0: Internal zero-prerequisite SmartStand v3.1 mounting solve + 4.0 Hz zero-phase smoothing
+			if (hasRawImu) {
+				val connFlags = BooleanArray(NUM_TRACKERS)
+				for (i in 0 until nFrames) {
+					val cm = connMaskArr[i]
+					for (k in 0 until NUM_TRACKERS) {
+						if ((cm and (1 shl k)) != 0) connFlags[k] = true
+					}
+				}
+				val qRawSmooth = DoubleArray(nFrames * 36)
+				val outcome = ContinuousMountingCalibrator.solveBatchWithSmartStand(
+					nTotal = nFrames,
+					tSec = tSec,
+					connMask = connMaskArr,
+					qRaw = qRawArr,
+					aRaw = aRawArr,
+					hmdPos = hmdPosArr,
+					hmdRot = hmdRotArr,
+					connCopy = connFlags,
+					armsCopy = armsResetModes.copyOf(),
+					hasHandL = hasHandLArr,
+					handPosL = handPosLArr,
+					hasHandR = hasHandRArr,
+					handPosR = handPosRArr,
+					uNomPriors = uNomPriors,
+					usingLearnedU = usingLearnedU,
+					outFilteredHmdPos = phSmooth,
+					outFilteredHmdRot = qhSmooth,
+					outFilteredQRaw = qRawSmooth,
+				)
+				val hasWaist = outcome.connected[1]
+				val torsoConf = (if (outcome.confident[0]) 1 else 0) +
+					(if (!hasWaist || outcome.confident[1]) 1 else 0) +
+					(if (outcome.confident[2]) 1 else 0)
+				val thighConf = (if (outcome.confident[3]) 1 else 0) + (if (outcome.confident[4]) 1 else 0)
+				val chestPeak = max(outcome.peakTiltDeg[2], if (hasWaist) outcome.peakTiltDeg[1] else 0.0)
+				val thighPeak = max(outcome.peakTiltDeg[3], outcome.peakTiltDeg[4])
+				val bendsMountOk = (torsoConf == 3) && chestPeak >= 35.0 && thighPeak < 25.0
+
+				if (!outcome.valid || torsoConf < 3 || (thighConf < 2 && !bendsMountOk)) {
+					val reason = "Mounting not observable cleanly (${outcome.result.summary}); stand still upright briefly then do clear squats or bends."
+					solvedCleanly = true
+					return failSolve(reason)
+				}
+
+				for (i in 0 until nFrames) {
+					val ho = i * 4
+					IkMath.quatToMat3(qhSmooth[ho + 0], qhSmooth[ho + 1], qhSmooth[ho + 2], qhSmooth[ho + 3], rH, i * 9)
+				}
+				applyMountingAlignmentToArrays(nFrames, connMaskArr, qRawSmooth, outcome, rAligned)
+				mountOutcome = outcome
+				mountingAvailable = outcome.valid && outcome.result.appliedCount > 0
+				mountingApplied = outcome.result.appliedCount
+				mountingTotal = outcome.result.totalCount
+				mountingSkipped = outcome.result.skippedParts
+				mountingMermaid = outcome.mermaidRefined
+				mountingSummary = outcome.result.summary
+			} else {
+				// Legacy addDirectSample path: zero-phase 4.0 Hz smooth ph, qH, and post-reset rAligned
+				val tau4 = 1.0 / (2.0 * PI * ORIENT_FILT_FC_HZ)
+				val phRawD = DoubleArray(nFrames * 3) { hmdPosArr[it].toDouble() }
+				val qhRawD = DoubleArray(nFrames * 4) { hmdRotArr[it].toDouble() }
+				IkMath.zpFiltFiltExact(phRawD, nFrames, 3, tSec, tau4, 0.7071067811865476, GAP_RESET_SEC, phSmooth)
+				IkMath.zpFiltFiltQuat(qhRawD, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qhSmooth)
+				for (i in 0 until nFrames) {
+					val ho = i * 4
+					IkMath.quatToMat3(qhSmooth[ho + 0], qhSmooth[ho + 1], qhSmooth[ho + 2], qhSmooth[ho + 3], rH, i * 9)
+				}
+				if (rDirArr != null) {
+					val qTkIn = DoubleArray(nFrames * 4)
+					val qTkOut = DoubleArray(nFrames * 4)
+					val matTmp = DoubleArray(9)
+					for (k in 0 until NUM_TRACKERS) {
+						if (k < 7) {
+							for (i in 0 until nFrames) {
+								val rOff = i * 81 + k * 9
+								for (m in 0 until 9) matTmp[m] = rDirArr[rOff + m].toDouble()
+								val q = IkMath.mat3ToQuat(matTmp)
+								qTkIn[i * 4 + 0] = q.x.toDouble()
+								qTkIn[i * 4 + 1] = q.y.toDouble()
+								qTkIn[i * 4 + 2] = q.z.toDouble()
+								qTkIn[i * 4 + 3] = q.w.toDouble()
+							}
+							IkMath.zpFiltFiltQuat(qTkIn, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qTkOut)
+							for (i in 0 until nFrames) {
+								val qo = i * 4
+								IkMath.quatToMat3(qTkOut[qo + 0], qTkOut[qo + 1], qTkOut[qo + 2], qTkOut[qo + 3], rAligned, i * 81 + k * 9)
+							}
+						} else {
+							for (i in 0 until nFrames) {
+								val o = i * 81 + k * 9
+								rAligned[o + 0] = 1.0
+								rAligned[o + 4] = 1.0
+								rAligned[o + 8] = 1.0
+							}
 						}
 					}
 				}
 			}
-		}
 
-		// Point 5b(a): zpSVF4 (4.2 Hz) Hip-Thigh Belly-Pinch Slip Guard
-		val slipBad = computeZpSvf4BellyPinchMask(
-			nFrames = nFrames,
-			tSec = tSec,
-			aRaw = aRawArr,
-			rAligned = rAligned,
-			mountOutcome = mountOutcome,
-			hasRawImu = hasRawImu,
-			uNomPriors = uNomPriors,
-		)
+			// Point 5b(a): zpSVF4 (4.2 Hz) Hip-Thigh Belly-Pinch Slip Guard
+			val slipBad = computeZpSvf4BellyPinchMask(
+				nFrames = nFrames,
+				tSec = tSec,
+				aRaw = aRawArr,
+				rAligned = rAligned,
+				mountOutcome = mountOutcome,
+				hasRawImu = hasRawImu,
+				uNomPriors = uNomPriors,
+			)
 
-		val statusBefore = detectStatus(hpm).status
-		val curHeadShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble()
-		val curNeck = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble()
-		val curUch = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble()
-		val curCh = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
-		val curWaist = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()
-		val curHip = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble()
-		val curUleg = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
-		val curLleg = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
-		val curHipsW = hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
-		val curShDist = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_DISTANCE).toDouble()
-		val curShWidth = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble()
-		val curUarm = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
-		val curLarm = hpm.getOffset(SkeletonConfigOffsets.LOWER_ARM).toDouble()
-		val handOffsetY = hpm.getOffset(SkeletonConfigOffsets.HAND_Y).toDouble()
-		val handOffsetZ = hpm.getOffset(SkeletonConfigOffsets.HAND_Z).toDouble()
+			val statusBefore = detectStatus(hpm).status
+			val curHeadShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble()
+			val curNeck = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble()
+			val curUch = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble()
+			val curCh = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
+			val curWaist = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()
+			val curHip = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble()
+			val curUleg = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
+			val curLleg = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
+			val curHipsW = hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
+			val curShDist = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_DISTANCE).toDouble()
+			val curShWidth = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble()
+			val curUarm = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
+			val curLarm = hpm.getOffset(SkeletonConfigOffsets.LOWER_ARM).toDouble()
+			val handOffsetY = hpm.getOffset(SkeletonConfigOffsets.HAND_Y).toDouble()
+			val handOffsetZ = hpm.getOffset(SkeletonConfigOffsets.HAND_Z).toDouble()
 
-		// Stage 1: Clean Stationary >= 3.0 s HeadNeck solver on zero-phase smoothed poses
-		val (solvedNeck, solvedHeadShift, nHeadUsed) = solveHeadNeckClean(
-			n = nFrames,
-			tSec = tSec,
-			ph = phSmooth,
-			rH = rH,
-			rAligned = rAligned,
-			defaultNeck = curNeck,
-			defaultHeadShift = curHeadShift,
-			lTorsoEst = curUch + curCh + curWaist + curHip,
-		)
+			// Stage 1: Clean Stationary >= 3.0 s HeadNeck solver on zero-phase smoothed poses
+			val (solvedNeck, solvedHeadShift, nHeadUsed) = solveHeadNeckClean(
+				n = nFrames,
+				tSec = tSec,
+				ph = phSmooth,
+				rH = rH,
+				rAligned = rAligned,
+				defaultNeck = curNeck,
+				defaultHeadShift = curHeadShift,
+				lTorsoEst = curUch + curCh + curWaist + curHip,
+			)
 
-		val fracCh = if (statusBefore == ProportionsStatus.CALIBRATED && (curUch + curCh + curWaist) > 1e-4) {
-			((curUch + curCh) / (curUch + curCh + curWaist)).coerceIn(0.48, 0.74)
-		} else {
-			DEFAULT_CHEST_SPINE_FRAC
-		}
-		val uchFrac = if ((curUch + curCh) > 1e-4) (curUch / (curUch + curCh)).coerceIn(0.2, 0.8) else 0.5
+			val fracCh = if (statusBefore == ProportionsStatus.CALIBRATED && (curUch + curCh + curWaist) > 1e-4) {
+				((curUch + curCh) / (curUch + curCh + curWaist)).coerceIn(0.48, 0.74)
+			} else {
+				DEFAULT_CHEST_SPINE_FRAC
+			}
+			val uchFrac = if ((curUch + curCh) > 1e-4) (curUch / (curUch + curCh)).coerceIn(0.2, 0.8) else 0.5
 
-		val initSpineParams = doubleArrayOf(
-			curUch + curCh + curWaist,
-			0.0,
-			curUleg,
-			curLleg,
-			curHipsW,
-		)
-		var curParams = initSpineParams.copyOf()
-		var lastBouts: List<PlantedSegment> = emptyList()
-		var phYStand = 0.0
-		var lastSv3 = DoubleArray(3)
-		var lastBendsOnly = false
+			val initSpineParams = doubleArrayOf(
+				curUch + curCh + curWaist,
+				0.0,
+				curUleg,
+				curLleg,
+				curHipsW,
+			)
+			var curParams = initSpineParams.copyOf()
+			var lastBouts: List<PlantedSegment> = emptyList()
+			var phYStand = 0.0
+			var lastSv3 = DoubleArray(3)
+			var lastBendsOnly = false
 
-		// Precompute AnalyticalSmoothSpine raw sagittal deltas + meanCosKnee + upright stand HMD Y (floor-offset invariant)
-		val rawSpineDeltas = DoubleArray(nFrames * 3) // [dNk, dCh, dWa] per frame
-		val meanCosKnee = DoubleArray(nFrames)
-		val rSlTmp = DoubleArray(7 * 9)
-		val rHTmp = DoubleArray(9)
-		val out4Tmp = DoubleArray(4)
-		val upM = BooleanArray(nFrames)
-		var upCnt = 0
-		for (i in 0 until nFrames) {
-			val rOff = i * 81
-			System.arraycopy(rH, i * 9, rHTmp, 0, 9)
-			System.arraycopy(rAligned, rOff, rSlTmp, 0, 7 * 9)
-			AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
-			rawSpineDeltas[i * 3 + 0] = out4Tmp[0]
-			rawSpineDeltas[i * 3 + 1] = out4Tmp[2]
-			rawSpineDeltas[i * 3 + 2] = out4Tmp[3]
-
-			val cosL = rAligned[rOff + 3 * 9 + 1] *
-				rAligned[rOff + 5 * 9 + 1] +
-				rAligned[rOff + 3 * 9 + 4] *
-				rAligned[rOff + 5 * 9 + 4] +
-				rAligned[rOff + 3 * 9 + 7] *
-				rAligned[rOff + 5 * 9 + 7]
-			val cosR = rAligned[rOff + 4 * 9 + 1] *
-				rAligned[rOff + 6 * 9 + 1] +
-				rAligned[rOff + 4 * 9 + 4] *
-				rAligned[rOff + 6 * 9 + 4] +
-				rAligned[rOff + 4 * 9 + 7] *
-				rAligned[rOff + 6 * 9 + 7]
-			meanCosKnee[i] = 0.5 * (cosL + cosR)
-
-			val up = rAligned[rOff + 2 * 9 + 4] > 0.95 &&
-				rAligned[rOff + 0 * 9 + 4] > 0.95 &&
-				rAligned[rOff + 3 * 9 + 4] > 0.95 &&
-				rAligned[rOff + 4 * 9 + 4] > 0.95 &&
-				rAligned[rOff + 5 * 9 + 4] > 0.95 &&
-				rAligned[rOff + 6 * 9 + 4] > 0.95
-			upM[i] = up
-			if (up) upCnt++
-		}
-		if (upCnt < 5) {
-			upCnt = 0
+			// Precompute AnalyticalSmoothSpine raw sagittal deltas + meanCosKnee + upright stand HMD Y (floor-offset invariant)
+			val rawSpineDeltas = DoubleArray(nFrames * 3) // [dNk, dCh, dWa] per frame
+			val meanCosKnee = DoubleArray(nFrames)
+			val rSlTmp = DoubleArray(7 * 9)
+			val rHTmp = DoubleArray(9)
+			val out4Tmp = DoubleArray(4)
+			val upM = BooleanArray(nFrames)
+			var upCnt = 0
 			for (i in 0 until nFrames) {
 				val rOff = i * 81
-				val up = rAligned[rOff + 2 * 9 + 4] > 0.90 &&
-					rAligned[rOff + 3 * 9 + 4] > 0.90 &&
-					rAligned[rOff + 4 * 9 + 4] > 0.90
+				System.arraycopy(rH, i * 9, rHTmp, 0, 9)
+				System.arraycopy(rAligned, rOff, rSlTmp, 0, 7 * 9)
+				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				rawSpineDeltas[i * 3 + 0] = out4Tmp[0]
+				rawSpineDeltas[i * 3 + 1] = out4Tmp[2]
+				rawSpineDeltas[i * 3 + 2] = out4Tmp[3]
+
+				val cosL = rAligned[rOff + 3 * 9 + 1] *
+					rAligned[rOff + 5 * 9 + 1] +
+					rAligned[rOff + 3 * 9 + 4] *
+					rAligned[rOff + 5 * 9 + 4] +
+					rAligned[rOff + 3 * 9 + 7] *
+					rAligned[rOff + 5 * 9 + 7]
+				val cosR = rAligned[rOff + 4 * 9 + 1] *
+					rAligned[rOff + 6 * 9 + 1] +
+					rAligned[rOff + 4 * 9 + 4] *
+					rAligned[rOff + 6 * 9 + 4] +
+					rAligned[rOff + 4 * 9 + 7] *
+					rAligned[rOff + 6 * 9 + 7]
+				meanCosKnee[i] = 0.5 * (cosL + cosR)
+
+				val up = rAligned[rOff + 2 * 9 + 4] > 0.95 &&
+					rAligned[rOff + 0 * 9 + 4] > 0.95 &&
+					rAligned[rOff + 3 * 9 + 4] > 0.95 &&
+					rAligned[rOff + 4 * 9 + 4] > 0.95 &&
+					rAligned[rOff + 5 * 9 + 4] > 0.95 &&
+					rAligned[rOff + 6 * 9 + 4] > 0.95
 				upM[i] = up
 				if (up) upCnt++
 			}
-		}
-		if (upCnt == 0) {
-			return failSolve("No upright standing pose detected in capture.", headUsed = nHeadUsed)
-		}
-		val upPhY = DoubleArray(upCnt)
-		var uPtr = 0
-		for (i in 0 until nFrames) if (upM[i]) upPhY[uPtr++] = phSmooth[i * 3 + 1]
-		phYStand = IkMath.medianInPlace(upPhY, upCnt)
-
-		val rNkEffCol1 = DoubleArray(nFrames * 3)
-		val rChEffCol1 = DoubleArray(nFrames * 3)
-		val rWaEffCol1 = DoubleArray(nFrames * 3)
-		val rawDamperGain = DoubleArray(nFrames)
-		val smoothDamperGain = DoubleArray(nFrames)
-		val damperTauS = 1.0 / (2.0 * PI * FLOOR_DAMPER_FC_HZ)
-
-		fun updateCurvedSpineCols(curH: Double) {
-			val dropThresh = (0.25 * curH).coerceIn(0.35, 0.48)
-			for (i in 0 until nFrames) {
-				val deepFloor = (phYStand - phSmooth[i * 3 + 1]) > dropThresh && meanCosKnee[i] < 0.78
-				rawDamperGain[i] = if (deepFloor) 0.20 else 1.0
-			}
-			IkMath.zpFiltFiltExact(rawDamperGain, nFrames, 1, tSec, damperTauS, zeta = 1.0, gapResetS = GAP_RESET_SEC, out = smoothDamperGain)
-			for (i in 0 until nFrames) {
-				val g = smoothDamperGain[i]
-				val dNk = rawSpineDeltas[i * 3 + 0] * g
-				val dCh = rawSpineDeltas[i * 3 + 1] * g
-				val dWa = rawSpineDeltas[i * 3 + 2] * g
-				val cNk = cos(dNk)
-				val sNk = sin(dNk)
-				val cCh = cos(dCh)
-				val sCh = sin(dCh)
-				val cWa = cos(dWa)
-				val sWa = sin(dWa)
-				val hOff = i * 9
-				val rOff = i * 81
-				val waOff = rOff + 1 * 9
-				val chOff = rOff + 2 * 9
-				val dOff = i * 3
-				for (a in 0 until 3) {
-					val aO = a * 3
-					rNkEffCol1[dOff + a] = rH[hOff + aO + 1] * cNk + rH[hOff + aO + 2] * sNk
-					rChEffCol1[dOff + a] = rAligned[chOff + aO + 1] * cCh + rAligned[chOff + aO + 2] * sCh
-					rWaEffCol1[dOff + a] = rAligned[waOff + aO + 1] * cWa + rAligned[waOff + aO + 2] * sWa
-				}
-			}
-		}
-
-		var finalRNkCol1 = rNkEffCol1
-		var finalRChCol1 = rChEffCol1
-		var finalRWaCol1 = rWaEffCol1
-
-		// Stage 2: 2-Pass Floor-Immune Bout Refinement + Curved-Spine Equal-Weight Rep1 IRLS
-		for (pass in 0 until 2) {
-			val curH = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
-			updateCurvedSpineCols(curH)
-
-			val lChCur = fracCh * curParams[0] + curParams[1]
-			val lWaCur = (1.0 - fracCh) * curParams[0] - curParams[1]
-			val segs = detectCleanPlantedBouts(
-				n = nFrames,
-				tSec = tSec,
-				ph = phSmooth,
-				rH = rH,
-				rAligned = rAligned,
-				rNkCol1 = rNkEffCol1,
-				rChCol1 = rChEffCol1,
-				rWaCol1 = rWaEffCol1,
-				freshMask = freshMaskArr,
-				slipBad = slipBad,
-				upM = upM,
-				upCnt = upCnt,
-				neckLength = solvedNeck,
-				headShift = solvedHeadShift,
-				lCh = lChCur,
-				lWa = lWaCur,
-				lHip = curHip,
-				lTh = curParams[2],
-				lSn = curParams[3],
-				wHip = curParams[4],
-				mountConf = mountOutcome?.confident,
-			)
-			var totPlanted = 0
-			for (s in segs) totPlanted += (s.endIdx - s.startIdx)
-			if (segs.isEmpty() || totPlanted < 25) {
-				return failSolve(
-					"Not enough planted lower-body stance frames ($totPlanted). Keep feet planted while squatting/bending.",
-					headUsed = nHeadUsed,
-				)
-			}
-
-			val plantedIdxList = collectUniqueSortedFrameIndices(nFrames, segs)
-			var chMax = 0.0
-			var thMax = 0.0
-			var shMax = 0.0
-			var nDynPlanted = 0
-			var dynDurSec = 0.0
-			for (idx in plantedIdxList) {
-				val rOff = idx * 81
-				val chDeg = acos(rAligned[rOff + 2 * 9 + 4].coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-				val thDeg = acos(min(rAligned[rOff + 3 * 9 + 4], rAligned[rOff + 4 * 9 + 4]).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-				val shDeg = acos(min(rAligned[rOff + 5 * 9 + 4], rAligned[rOff + 6 * 9 + 4]).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-				if (chDeg > chMax) chMax = chDeg
-				if (thDeg > thMax) thMax = thDeg
-				if (shDeg > shMax) shMax = shDeg
-				if (chDeg > 18.0 || thDeg > 18.0) {
-					nDynPlanted++
-					val dtIdx = if (nFrames < 2) {
-						0.04
-					} else if (idx == 0) {
-						(tSec[1] - tSec[0]).coerceIn(0.002, 0.10)
-					} else {
-						(tSec[idx] - tSec[idx - 1]).coerceIn(0.002, 0.10)
-					}
-					dynDurSec += dtIdx
-				}
-			}
-			if (max(chMax, thMax) < 22.0 || dynDurSec < 0.8 || nDynPlanted < 15) {
-				return failSolve(
-					"Not enough dynamic squat/bend excitation in planted stance (peak=${"%.1f".format(max(chMax, thMax))} deg, dynDur=${"%.2f".format(dynDurSec)} s).",
-					headUsed = nHeadUsed,
-				)
-			}
-
-			val segObs = buildEqualWeightRep1SegObs(rAligned, segs)
-			val (sv2p, sv3p) = evalPlantedJacobianSvs(segObs, rAligned, rChEffCol1, rWaEffCol1, fracCh)
-			val bendsOnly = (thMax < 25.0) || (sv2p[1] < 5.0)
-			if (sv2p[0] < 20.0 || (!bendsOnly && sv2p[1] < 5.0)) {
-				return failSolve(
-					"Torso/leg motion is too weakly conditioned (sv=[${"%.1f".format(sv2p[0])}, ${"%.1f".format(sv2p[1])}]). Perform deeper forward bends or squats.",
-					headUsed = nHeadUsed,
-				)
-			}
-
-			val shinsConf = if (mountOutcome != null) (mountOutcome.confident[5] && mountOutcome.confident[6]) else true
-			// Require sv3p[2] >= 11.5 so shallow bends + walking stance roll (8.1..9.3) stay anchored while deep squats (13.9..14.3) solve shin length.
-			val shinExcited = (shMax >= 18.0) && (sv3p[2] >= 11.5) && shinsConf
-			val ankleM = if (shinExcited) (0.025 * curH).coerceIn(0.032, 0.048) else 0.0
-
-			val nextParams = solveLowerBodyIrlsV2(
-				startParams = curParams,
-				initRefParams = initSpineParams,
-				segObs = segObs,
-				ph = phSmooth,
-				rH = rH,
-				rAligned = rAligned,
-				rNkCol1 = rNkEffCol1,
-				rChCol1 = rChEffCol1,
-				rWaCol1 = rWaEffCol1,
-				fracCh = fracCh,
-				neckLength = solvedNeck,
-				headShift = solvedHeadShift,
-				hipLength = curHip,
-				bendsOnly = bendsOnly,
-				shinExcited = shinExcited,
-				ankleOffsetM = ankleM,
-			)
-			val prevH = curH
-			val nextH = solvedNeck + nextParams[0] + curHip + nextParams[2] + nextParams[3]
-			curParams = nextParams
-			lastBouts = segs
-			lastSv3 = sv3p
-			lastBendsOnly = bendsOnly
-			if (pass == 0 && abs(nextH - prevH) < 0.005) break
-		}
-
-		// Recompute final FloorDamper curved columns with solved curH for accurate slide report
-		val solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
-		updateCurvedSpineCols(solvedEyeHeightM)
-		finalRNkCol1 = rNkEffCol1
-		finalRChCol1 = rChEffCol1
-		finalRWaCol1 = rWaEffCol1
-
-		val lSp = curParams[0]
-		val dSpl = curParams[1]
-		val lTh = curParams[2]
-		val lSn = curParams[3]
-		val wHip = curParams[4]
-		val lChTot = fracCh * lSp + dSpl
-		val lWa = (1.0 - fracCh) * lSp - dSpl
-		val newUch = uchFrac * lChTot
-		val newCh = (1.0 - uchFrac) * lChTot
-
-		val solvedEyeHeightCm = solvedEyeHeightM * 100.0
-		val estimatedFullHeightCm = solvedEyeHeightCm / EYE_HEIGHT_TO_FULL_RATIO
-
-		val measuredAbovePassedFloorM = phYStand - yFloorM
-		val floorOffsetFromEyeM = measuredAbovePassedFloorM - solvedEyeHeightM
-		val floorMismatchDetected = abs(floorOffsetFromEyeM) > 0.10
-		val hmdHeightCm = if (floorMismatchDetected) solvedEyeHeightCm else measuredAbovePassedFloorM * 100.0
-
-		val slideOldCm = evalFootSlideRmsCm(
-			ph = phSmooth,
-			rH = rH,
-			rAligned = rAligned,
-			rNkCol1 = finalRNkCol1,
-			rChCol1 = finalRChCol1,
-			rWaCol1 = finalRWaCol1,
-			neckLength = solvedNeck,
-			headShift = solvedHeadShift,
-			lCh = curUch + curCh,
-			lWa = curWaist,
-			lHip = curHip,
-			lTh = curUleg,
-			lSn = curLleg,
-			wHip = curHipsW,
-			segments = lastBouts,
-		)
-		val slideNewCm = evalFootSlideRmsCm(
-			ph = phSmooth,
-			rH = rH,
-			rAligned = rAligned,
-			rNkCol1 = finalRNkCol1,
-			rChCol1 = finalRChCol1,
-			rWaCol1 = finalRWaCol1,
-			neckLength = solvedNeck,
-			headShift = solvedHeadShift,
-			lCh = lChTot,
-			lWa = lWa,
-			lHip = curHip,
-			lTh = lTh,
-			lSn = lSn,
-			wHip = wHip,
-			segments = lastBouts,
-		)
-
-		// Stage 3: Full-rate zero-phase guarded 3-DOF arm solver
-		val maxArmReachM = 0.95 * max(1.0, solvedEyeHeightM / DEFAULT_HEIGHT_M)
-		val armRes = solveArmsGuarded(
-			n = nFrames,
-			tSec = tSec,
-			ph = phSmooth,
-			rH = rH,
-			rAligned = rAligned,
-			freshMask = freshMaskArr,
-			hasHandL = hasHandLArr,
-			hasHandRotL = hasHandRotLArr,
-			handPosL = handPosLArr,
-			handRotL = handRotLArr,
-			handNeedResetL = handNeedRstLArr,
-			hasHandR = hasHandRArr,
-			hasHandRotR = hasHandRotRArr,
-			handPosR = handPosRArr,
-			handRotR = handRotRArr,
-			handNeedResetR = handNeedRstRArr,
-			mountOutcome = mountOutcome,
-			neckLength = solvedNeck,
-			headShift = solvedHeadShift,
-			curShWidth = curShWidth,
-			curShDist = curShDist,
-			curUarm = curUarm,
-			curLarm = curLarm,
-			handOffsetY = handOffsetY,
-			handOffsetZ = handOffsetZ,
-			maxReachM = maxArmReachM,
-		)
-
-		val proposedMap = LinkedHashMap<SkeletonConfigOffsets, Float>()
-		proposedMap[SkeletonConfigOffsets.HEAD] = solvedHeadShift.toFloat()
-		proposedMap[SkeletonConfigOffsets.NECK] = solvedNeck.toFloat()
-		proposedMap[SkeletonConfigOffsets.UPPER_CHEST] = newUch.toFloat()
-		proposedMap[SkeletonConfigOffsets.CHEST] = newCh.toFloat()
-		proposedMap[SkeletonConfigOffsets.WAIST] = lWa.toFloat()
-		proposedMap[SkeletonConfigOffsets.UPPER_LEG] = lTh.toFloat()
-		proposedMap[SkeletonConfigOffsets.LOWER_LEG] = lSn.toFloat()
-		proposedMap[SkeletonConfigOffsets.HIPS_WIDTH] = wHip.toFloat()
-
-		val diffs = ArrayList<OffsetDiff>(10)
-		diffs.add(makeDiff("headShift", curHeadShift, solvedHeadShift))
-		diffs.add(makeDiff("neckLength", curNeck, solvedNeck))
-		diffs.add(makeDiff("upperChestLength", curUch, newUch))
-		diffs.add(makeDiff("chestLength", curCh, newCh))
-		diffs.add(makeDiff("waistLength", curWaist, lWa))
-		diffs.add(makeDiff("upperLegLength", curUleg, lTh))
-		diffs.add(makeDiff("lowerLegLength", curLleg, lSn))
-		diffs.add(makeDiff("hipsWidth", curHipsW, wHip))
-		if (armRes.ok) {
-			val uaM = armRes.uaCm / 100.0
-			val laM = armRes.laCm / 100.0
-			proposedMap[SkeletonConfigOffsets.UPPER_ARM] = uaM.toFloat()
-			proposedMap[SkeletonConfigOffsets.LOWER_ARM] = laM.toFloat()
-			diffs.add(makeDiff("upperArmLength", curUarm, uaM))
-			diffs.add(makeDiff("lowerArmLength", curLarm, laM))
-		}
-
-		var solvedStrapWarmStart: Map<String, DoubleArray>? = null
-		var swapCandidates: List<SwapCandidate> = emptyList()
-		if (hasRawImu && mountOutcome != null && mountOutcome.valid) {
-			val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
-			val aWorld = DoubleArray(nFrames * 27)
-			val warmFreshMask = IntArray(nFrames)
-			var confMask = 0
-			for (k in 0 until NUM_TRACKERS) {
-				if (mountOutcome.confident[k]) confMask = confMask or (1 shl k)
-				val psi = if (mountOutcome.confident[k]) {
-					mountOutcome.hmdYawStandRad + mountOutcome.phiRad[k]
-				} else {
-					mountOutcome.hmdYawStandRad
-				}
-				val cw = cos(psi)
-				val sw = sin(psi)
+			if (upCnt < 5) {
+				upCnt = 0
 				for (i in 0 until nFrames) {
-					val ao = i * 27 + k * 3
-					val ax = aRawArr[ao + 0].toDouble()
-					val ay = aRawArr[ao + 1].toDouble()
-					val az = aRawArr[ao + 2].toDouble()
-					aWorld[ao + 0] = cw * ax + sw * az
-					aWorld[ao + 1] = ay
-					aWorld[ao + 2] = -sw * ax + cw * az
+					val rOff = i * 81
+					val up = rAligned[rOff + 2 * 9 + 4] > 0.90 &&
+						rAligned[rOff + 3 * 9 + 4] > 0.90 &&
+						rAligned[rOff + 4 * 9 + 4] > 0.90
+					upM[i] = up
+					if (up) upCnt++
 				}
 			}
-			for (i in 0 until nFrames) {
-				warmFreshMask[i] = freshMaskArr[i] and confMask
+			if (upCnt == 0) {
+				solvedCleanly = true
+				return failSolve("No upright standing pose detected in capture.", headUsed = nHeadUsed)
 			}
-			solvedStrapWarmStart = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
-				n = nFrames,
-				tSec = tSec,
+			val upPhY = DoubleArray(upCnt)
+			var uPtr = 0
+			for (i in 0 until nFrames) if (upM[i]) upPhY[uPtr++] = phSmooth[i * 3 + 1]
+			phYStand = IkMath.medianInPlace(upPhY, upCnt)
+
+			val rNkEffCol1 = DoubleArray(nFrames * 3)
+			val rChEffCol1 = DoubleArray(nFrames * 3)
+			val rWaEffCol1 = DoubleArray(nFrames * 3)
+			val rawDamperGain = DoubleArray(nFrames)
+			val smoothDamperGain = DoubleArray(nFrames)
+			val damperTauS = 1.0 / (2.0 * PI * FLOOR_DAMPER_FC_HZ)
+
+			fun updateCurvedSpineCols(curH: Double) {
+				val dropThresh = (0.25 * curH).coerceIn(0.35, 0.48)
+				for (i in 0 until nFrames) {
+					val deepFloor = (phYStand - phSmooth[i * 3 + 1]) > dropThresh && meanCosKnee[i] < 0.78
+					rawDamperGain[i] = if (deepFloor) 0.20 else 1.0
+				}
+				IkMath.zpFiltFiltExact(rawDamperGain, nFrames, 1, tSec, damperTauS, zeta = 1.0, gapResetS = GAP_RESET_SEC, out = smoothDamperGain)
+				for (i in 0 until nFrames) {
+					val g = smoothDamperGain[i]
+					val dNk = rawSpineDeltas[i * 3 + 0] * g
+					val dCh = rawSpineDeltas[i * 3 + 1] * g
+					val dWa = rawSpineDeltas[i * 3 + 2] * g
+					val cNk = cos(dNk)
+					val sNk = sin(dNk)
+					val cCh = cos(dCh)
+					val sCh = sin(dCh)
+					val cWa = cos(dWa)
+					val sWa = sin(dWa)
+					val hOff = i * 9
+					val rOff = i * 81
+					val waOff = rOff + 1 * 9
+					val chOff = rOff + 2 * 9
+					val dOff = i * 3
+					for (a in 0 until 3) {
+						val aO = a * 3
+						rNkEffCol1[dOff + a] = rH[hOff + aO + 1] * cNk + rH[hOff + aO + 2] * sNk
+						rChEffCol1[dOff + a] = rAligned[chOff + aO + 1] * cCh + rAligned[chOff + aO + 2] * sCh
+						rWaEffCol1[dOff + a] = rAligned[waOff + aO + 1] * cWa + rAligned[waOff + aO + 2] * sWa
+					}
+				}
+			}
+
+			var finalRNkCol1 = rNkEffCol1
+			var finalRChCol1 = rChEffCol1
+			var finalRWaCol1 = rWaEffCol1
+
+			// Stage 2: 2-Pass Floor-Immune Bout Refinement + Curved-Spine Equal-Weight Rep1 IRLS
+			for (pass in 0 until 2) {
+				val curH = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+				updateCurvedSpineCols(curH)
+
+				val lChCur = fracCh * curParams[0] + curParams[1]
+				val lWaCur = (1.0 - fracCh) * curParams[0] - curParams[1]
+				val segs = detectCleanPlantedBouts(
+					n = nFrames,
+					tSec = tSec,
+					ph = phSmooth,
+					rH = rH,
+					rAligned = rAligned,
+					rNkCol1 = rNkEffCol1,
+					rChCol1 = rChEffCol1,
+					rWaCol1 = rWaEffCol1,
+					freshMask = freshMaskArr,
+					slipBad = slipBad,
+					upM = upM,
+					upCnt = upCnt,
+					neckLength = solvedNeck,
+					headShift = solvedHeadShift,
+					lCh = lChCur,
+					lWa = lWaCur,
+					lHip = curHip,
+					lTh = curParams[2],
+					lSn = curParams[3],
+					wHip = curParams[4],
+					mountConf = mountOutcome?.confident,
+				)
+				var totPlanted = 0
+				for (s in segs) totPlanted += (s.endIdx - s.startIdx)
+				if (segs.isEmpty() || totPlanted < 25) {
+					solvedCleanly = true
+					return failSolve(
+						"Not enough planted lower-body stance frames ($totPlanted). Keep feet planted while squatting/bending.",
+						headUsed = nHeadUsed,
+					)
+				}
+
+				val plantedIdxList = collectUniqueSortedFrameIndices(nFrames, segs)
+				var chMax = 0.0
+				var thMax = 0.0
+				var shMax = 0.0
+				var nDynPlanted = 0
+				var dynDurSec = 0.0
+				for (idx in plantedIdxList) {
+					val rOff = idx * 81
+					val chDeg = acos(rAligned[rOff + 2 * 9 + 4].coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+					val thDeg = acos(min(rAligned[rOff + 3 * 9 + 4], rAligned[rOff + 4 * 9 + 4]).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+					val shDeg = acos(min(rAligned[rOff + 5 * 9 + 4], rAligned[rOff + 6 * 9 + 4]).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+					if (chDeg > chMax) chMax = chDeg
+					if (thDeg > thMax) thMax = thDeg
+					if (shDeg > shMax) shMax = shDeg
+					if (chDeg > 18.0 || thDeg > 18.0) {
+						nDynPlanted++
+						val dtIdx = if (nFrames < 2) {
+							0.04
+						} else if (idx == 0) {
+							(tSec[1] - tSec[0]).coerceIn(0.002, 0.10)
+						} else {
+							(tSec[idx] - tSec[idx - 1]).coerceIn(0.002, 0.10)
+						}
+						dynDurSec += dtIdx
+					}
+				}
+				if (max(chMax, thMax) < 22.0 || dynDurSec < 0.8 || nDynPlanted < 15) {
+					solvedCleanly = true
+					return failSolve(
+						"Not enough dynamic squat/bend excitation in planted stance (peak=${"%.1f".format(max(chMax, thMax))} deg, dynDur=${"%.2f".format(dynDurSec)} s).",
+						headUsed = nHeadUsed,
+					)
+				}
+
+				val segObs = buildEqualWeightRep1SegObs(rAligned, segs)
+				val (sv2p, sv3p) = evalPlantedJacobianSvs(segObs, rAligned, rChEffCol1, rWaEffCol1, fracCh)
+				val bendsOnly = (thMax < 25.0) || (sv2p[1] < 5.0)
+				if (sv2p[0] < 20.0 || (!bendsOnly && sv2p[1] < 5.0)) {
+					solvedCleanly = true
+					return failSolve(
+						"Torso/leg motion is too weakly conditioned (sv=[${"%.1f".format(sv2p[0])}, ${"%.1f".format(sv2p[1])}]). Perform deeper forward bends or squats.",
+						headUsed = nHeadUsed,
+					)
+				}
+
+				val shinsConf = if (mountOutcome != null) (mountOutcome.confident[5] && mountOutcome.confident[6]) else true
+				// Require sv3p[2] >= 11.5 so shallow bends + walking stance roll (8.1..9.3) stay anchored while deep squats (13.9..14.3) solve shin length.
+				val shinExcited = (shMax >= 18.0) && (sv3p[2] >= 11.5) && shinsConf
+				val ankleM = if (shinExcited) (0.025 * curH).coerceIn(0.032, 0.048) else 0.0
+
+				val nextParams = solveLowerBodyIrlsV2(
+					startParams = curParams,
+					initRefParams = initSpineParams,
+					segObs = segObs,
+					ph = phSmooth,
+					rH = rH,
+					rAligned = rAligned,
+					rNkCol1 = rNkEffCol1,
+					rChCol1 = rChEffCol1,
+					rWaCol1 = rWaEffCol1,
+					fracCh = fracCh,
+					neckLength = solvedNeck,
+					headShift = solvedHeadShift,
+					hipLength = curHip,
+					bendsOnly = bendsOnly,
+					shinExcited = shinExcited,
+					ankleOffsetM = ankleM,
+				)
+				val prevH = curH
+				val nextH = solvedNeck + nextParams[0] + curHip + nextParams[2] + nextParams[3]
+				curParams = nextParams
+				lastBouts = segs
+				lastSv3 = sv3p
+				lastBendsOnly = bendsOnly
+				if (pass == 0 && abs(nextH - prevH) < 0.005) break
+			}
+
+			// Recompute final FloorDamper curved columns with solved curH for accurate slide report
+			val solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+			updateCurvedSpineCols(solvedEyeHeightM)
+			finalRNkCol1 = rNkEffCol1
+			finalRChCol1 = rChEffCol1
+			finalRWaCol1 = rWaEffCol1
+
+			val lSp = curParams[0]
+			val dSpl = curParams[1]
+			val lTh = curParams[2]
+			val lSn = curParams[3]
+			val wHip = curParams[4]
+			val lChTot = fracCh * lSp + dSpl
+			val lWa = (1.0 - fracCh) * lSp - dSpl
+			val newUch = uchFrac * lChTot
+			val newCh = (1.0 - uchFrac) * lChTot
+
+			val solvedEyeHeightCm = solvedEyeHeightM * 100.0
+			val estimatedFullHeightCm = solvedEyeHeightCm / EYE_HEIGHT_TO_FULL_RATIO
+
+			val measuredAbovePassedFloorM = phYStand - yFloorM
+			val floorOffsetFromEyeM = measuredAbovePassedFloorM - solvedEyeHeightM
+			val floorMismatchDetected = abs(floorOffsetFromEyeM) > 0.10
+			val hmdHeightCm = if (floorMismatchDetected) solvedEyeHeightCm else measuredAbovePassedFloorM * 100.0
+
+			val slideOldCm = evalFootSlideRmsCm(
+				ph = phSmooth,
+				rH = rH,
 				rAligned = rAligned,
-				aWorld = aWorld,
-				freshMask = warmFreshMask,
-				hasWaist = mountOutcome.connected[1],
-				hasLeftArm = mountOutcome.connected[7],
-				hasRightArm = mountOutcome.connected[8],
-				upperChestLen = newUch,
-				chestLen = newCh,
-				waistLen = lWa,
-				hipLen = curHip,
-				upperLegLen = lTh,
-				lowerLegLen = lSn,
-				upperArmLen = lUaFinal,
-				hipsWidth = wHip,
-				shouldersWidth = curShWidth,
+				rNkCol1 = finalRNkCol1,
+				rChCol1 = finalRChCol1,
+				rWaCol1 = finalRWaCol1,
+				neckLength = solvedNeck,
+				headShift = solvedHeadShift,
+				lCh = curUch + curCh,
+				lWa = curWaist,
+				lHip = curHip,
+				lTh = curUleg,
+				lSn = curLleg,
+				wHip = curHipsW,
+				segments = lastBouts,
 			)
-			swapCandidates = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
+			val slideNewCm = evalFootSlideRmsCm(
+				ph = phSmooth,
+				rH = rH,
+				rAligned = rAligned,
+				rNkCol1 = finalRNkCol1,
+				rChCol1 = finalRChCol1,
+				rWaCol1 = finalRWaCol1,
+				neckLength = solvedNeck,
+				headShift = solvedHeadShift,
+				lCh = lChTot,
+				lWa = lWa,
+				lHip = curHip,
+				lTh = lTh,
+				lSn = lSn,
+				wHip = wHip,
+				segments = lastBouts,
+			)
+
+			// Stage 3: Full-rate zero-phase guarded 3-DOF arm solver
+			val maxArmReachM = 0.95 * max(1.0, solvedEyeHeightM / DEFAULT_HEIGHT_M)
+			val armRes = solveArmsGuarded(
 				n = nFrames,
 				tSec = tSec,
-				ph = hmdPosArr,
-				hmdRot = hmdRotArr,
-				connMask = connMaskArr,
+				ph = phSmooth,
+				rH = rH,
+				rAligned = rAligned,
 				freshMask = freshMaskArr,
-				qRaw = qRawArr,
-				aRaw = aRawArr,
 				hasHandL = hasHandLArr,
+				hasHandRotL = hasHandRotLArr,
 				handPosL = handPosLArr,
+				handRotL = handRotLArr,
+				handNeedResetL = handNeedRstLArr,
 				hasHandR = hasHandRArr,
+				hasHandRotR = hasHandRotRArr,
 				handPosR = handPosRArr,
-				yFloorM = yFloorM,
+				handRotR = handRotRArr,
+				handNeedResetR = handNeedRstRArr,
+				mountOutcome = mountOutcome,
+				neckLength = solvedNeck,
+				headShift = solvedHeadShift,
+				curShWidth = curShWidth,
+				curShDist = curShDist,
+				curUarm = curUarm,
+				curLarm = curLarm,
+				handOffsetY = handOffsetY,
+				handOffsetZ = handOffsetZ,
+				maxReachM = maxArmReachM,
 			)
-		}
 
-		val summaryMsg = buildString {
-			append("Solved from $nFrames frames (headTurns=$nHeadUsed, squats/bends=$liveSquatBendFrames")
-			if (lastBendsOnly) append(", bends-only legs anchored")
-			if (mountingAvailable) append(", mounting=$mountingApplied/$mountingTotal")
-			if (armRes.ok) append(", arms=${"%.1f".format(armRes.uaCm)}/${"%.1f".format(armRes.laCm)} cm")
-			append(", sv3[2]=${"%.1f".format(lastSv3[2])})")
-		}
+			val proposedMap = LinkedHashMap<SkeletonConfigOffsets, Float>()
+			proposedMap[SkeletonConfigOffsets.HEAD] = solvedHeadShift.toFloat()
+			proposedMap[SkeletonConfigOffsets.NECK] = solvedNeck.toFloat()
+			proposedMap[SkeletonConfigOffsets.UPPER_CHEST] = newUch.toFloat()
+			proposedMap[SkeletonConfigOffsets.CHEST] = newCh.toFloat()
+			proposedMap[SkeletonConfigOffsets.WAIST] = lWa.toFloat()
+			proposedMap[SkeletonConfigOffsets.UPPER_LEG] = lTh.toFloat()
+			proposedMap[SkeletonConfigOffsets.LOWER_LEG] = lSn.toFloat()
+			proposedMap[SkeletonConfigOffsets.HIPS_WIDTH] = wHip.toFloat()
 
-		val prop = CalibrationProposal(
-			ok = true,
-			message = summaryMsg,
-			hmdHeightCm = hmdHeightCm,
-			eyeHeightCm = solvedEyeHeightCm,
-			estimatedFullHeightCm = estimatedFullHeightCm,
-			footSlideOldCm = slideOldCm,
-			footSlideNewCm = slideNewCm,
-			headTurnFrames = nHeadUsed,
-			squatBendFrames = liveSquatBendFrames,
-			mountingAvailable = mountingAvailable,
-			mountingAppliedCount = mountingApplied,
-			mountingTotalCount = mountingTotal,
-			mountingSkippedParts = mountingSkipped,
-			mountingMermaidRefined = mountingMermaid,
-			mountingSummary = mountingSummary,
-			armsSolved = armRes.ok,
-			armFrames = armRes.usedFrames,
-			armSphereRmsCm = armRes.rmsCm,
-			armSummary = armRes.summary,
-			floorMismatchDetected = floorMismatchDetected,
-			estimatedFloorOffsetCm = floorOffsetFromEyeM * 100.0,
-			diffs = diffs,
-			proposedMeters = proposedMap,
-			solvedStrapWarmStart = solvedStrapWarmStart,
-			swapCandidates = swapCandidates,
-		)
-		pendingMountingOutcome = mountOutcome
-		lastProposal = prop
-		captureState = CaptureState.SOLVED
-		lastError = null
-		releaseCaptureFrames()
-		return prop
+			val diffs = ArrayList<OffsetDiff>(10)
+			diffs.add(makeDiff("headShift", curHeadShift, solvedHeadShift))
+			diffs.add(makeDiff("neckLength", curNeck, solvedNeck))
+			diffs.add(makeDiff("upperChestLength", curUch, newUch))
+			diffs.add(makeDiff("chestLength", curCh, newCh))
+			diffs.add(makeDiff("waistLength", curWaist, lWa))
+			diffs.add(makeDiff("upperLegLength", curUleg, lTh))
+			diffs.add(makeDiff("lowerLegLength", curLleg, lSn))
+			diffs.add(makeDiff("hipsWidth", curHipsW, wHip))
+			if (armRes.ok) {
+				val uaM = armRes.uaCm / 100.0
+				val laM = armRes.laCm / 100.0
+				proposedMap[SkeletonConfigOffsets.UPPER_ARM] = uaM.toFloat()
+				proposedMap[SkeletonConfigOffsets.LOWER_ARM] = laM.toFloat()
+				diffs.add(makeDiff("upperArmLength", curUarm, uaM))
+				diffs.add(makeDiff("lowerArmLength", curLarm, laM))
+			}
+
+			var solvedStrapWarmStart: Map<String, DoubleArray>? = null
+			var swapCandidates: List<SwapCandidate> = emptyList()
+			if (hasRawImu && mountOutcome != null && mountOutcome.valid) {
+				val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
+				val aWorld = DoubleArray(nFrames * 27)
+				val warmFreshMask = IntArray(nFrames)
+				var confMask = 0
+				for (k in 0 until NUM_TRACKERS) {
+					if (mountOutcome.confident[k]) confMask = confMask or (1 shl k)
+					val psi = if (mountOutcome.confident[k]) {
+						mountOutcome.hmdYawStandRad + mountOutcome.phiRad[k]
+					} else {
+						mountOutcome.hmdYawStandRad
+					}
+					val cw = cos(psi)
+					val sw = sin(psi)
+					for (i in 0 until nFrames) {
+						val ao = i * 27 + k * 3
+						val ax = aRawArr[ao + 0].toDouble()
+						val ay = aRawArr[ao + 1].toDouble()
+						val az = aRawArr[ao + 2].toDouble()
+						aWorld[ao + 0] = cw * ax + sw * az
+						aWorld[ao + 1] = ay
+						aWorld[ao + 2] = -sw * ax + cw * az
+					}
+				}
+				for (i in 0 until nFrames) {
+					warmFreshMask[i] = freshMaskArr[i] and confMask
+				}
+				solvedStrapWarmStart = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+					n = nFrames,
+					tSec = tSec,
+					rAligned = rAligned,
+					aWorld = aWorld,
+					freshMask = warmFreshMask,
+					hasWaist = mountOutcome.connected[1],
+					hasLeftArm = mountOutcome.connected[7],
+					hasRightArm = mountOutcome.connected[8],
+					upperChestLen = newUch,
+					chestLen = newCh,
+					waistLen = lWa,
+					hipLen = curHip,
+					upperLegLen = lTh,
+					lowerLegLen = lSn,
+					upperArmLen = lUaFinal,
+					hipsWidth = wHip,
+					shouldersWidth = curShWidth,
+				)
+				swapCandidates = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
+					n = nFrames,
+					tSec = tSec,
+					ph = hmdPosArr,
+					hmdRot = hmdRotArr,
+					connMask = connMaskArr,
+					freshMask = freshMaskArr,
+					qRaw = qRawArr,
+					aRaw = aRawArr,
+					hasHandL = hasHandLArr,
+					handPosL = handPosLArr,
+					hasHandR = hasHandRArr,
+					handPosR = handPosRArr,
+					yFloorM = yFloorM,
+				)
+			}
+
+			val summaryMsg = buildString {
+				append("Solved from $nFrames frames (headTurns=$nHeadUsed, squats/bends=$liveSquatBendFrames")
+				if (lastBendsOnly) append(", bends-only legs anchored")
+				if (mountingAvailable) append(", mounting=$mountingApplied/$mountingTotal")
+				if (armRes.ok) append(", arms=${"%.1f".format(armRes.uaCm)}/${"%.1f".format(armRes.laCm)} cm")
+				append(", sv3[2]=${"%.1f".format(lastSv3[2])})")
+			}
+
+			val prop = CalibrationProposal(
+				ok = true,
+				message = summaryMsg,
+				hmdHeightCm = hmdHeightCm,
+				eyeHeightCm = solvedEyeHeightCm,
+				estimatedFullHeightCm = estimatedFullHeightCm,
+				footSlideOldCm = slideOldCm,
+				footSlideNewCm = slideNewCm,
+				headTurnFrames = nHeadUsed,
+				squatBendFrames = liveSquatBendFrames,
+				mountingAvailable = mountingAvailable,
+				mountingAppliedCount = mountingApplied,
+				mountingTotalCount = mountingTotal,
+				mountingSkippedParts = mountingSkipped,
+				mountingMermaidRefined = mountingMermaid,
+				mountingSummary = mountingSummary,
+				armsSolved = armRes.ok,
+				armFrames = armRes.usedFrames,
+				armSphereRmsCm = armRes.rmsCm,
+				armSummary = armRes.summary,
+				floorMismatchDetected = floorMismatchDetected,
+				estimatedFloorOffsetCm = floorOffsetFromEyeM * 100.0,
+				diffs = diffs,
+				proposedMeters = proposedMap,
+				solvedStrapWarmStart = solvedStrapWarmStart,
+				swapCandidates = swapCandidates,
+			)
+			pendingMountingOutcome = mountOutcome
+			lastProposal = prop
+			captureState = CaptureState.SOLVED
+			lastError = null
+			solvedCleanly = true
+			return prop
+		} finally {
+			if (!solvedCleanly && captureState == CaptureState.CAPTURING) {
+				captureState = CaptureState.ERROR
+				lastError = lastError ?: "Proportions calibration failed unexpectedly."
+				pendingMountingOutcome = null
+			}
+			releaseCaptureFrames()
+		}
 	}
 
 	@Synchronized

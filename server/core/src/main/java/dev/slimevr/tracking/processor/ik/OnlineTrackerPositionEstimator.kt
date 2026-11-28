@@ -146,6 +146,17 @@ class OnlineTrackerPositionEstimator(
 
 		fun quatToRowMajor3x3(q: Quaternion, out: DoubleArray, offset: Int) = IkMath.quatToMat3(q, out, offset)
 
+		private fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+
+		private fun isFiniteUnitQuat(q: Quaternion): Boolean {
+			val x = q.x.toDouble()
+			val y = q.y.toDouble()
+			val z = q.z.toDouble()
+			val w = q.w.toDouble()
+			val n2 = x * x + y * y + z * z + w * w
+			return n2.isFinite() && n2 > 1e-24
+		}
+
 		/** Builds `9 x 6` anatomical cold strap priors `[upx, upy, upz, ucx, ucy, ucz]` in meters. */
 		fun buildAnatColdPriors(
 			upperChestLen: Double = 0.16,
@@ -937,6 +948,11 @@ class OnlineTrackerPositionEstimator(
 	private val uChPrior = doubleArrayOf(0.0, 0.329, 0.0)
 	val uChHat = doubleArrayOf(0.0, 0.329, 0.0)
 
+	// Synchronized heading snapshot for concurrent AutoHeadingRecovery worker reads
+	private val headingSnapshotLock = Any()
+	private val headingEdgesSnap = Array(totalEdges) { DoubleArray(6) }
+	private val uChSnap = doubleArrayOf(0.0, 0.329, 0.0)
+
 	// 1 Hz stability ring buffer (16 snapshots x 9*6 doubles)
 	private val histTime = DoubleArray(HIST_CAP) { -1e9 }
 	private val histU = Array(HIST_CAP) { DoubleArray(totalEdges * 6) }
@@ -1140,6 +1156,7 @@ class OnlineTrackerPositionEstimator(
 		if (!warmStarted) {
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
+		publishHeadingSnapshot()
 		if (updatedAny) {
 			lastSnapshot = buildSnapshot()
 		}
@@ -1227,6 +1244,7 @@ class OnlineTrackerPositionEstimator(
 		}
 		warmStarted = loadedCount > 0
 		lambdaPrior = if (loadedCount > 0) WARM_LAMBDA else COLD_LAMBDA
+		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
 
@@ -1420,6 +1438,30 @@ class OnlineTrackerPositionEstimator(
 		System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
 	}
 
+	private fun publishHeadingSnapshot() {
+		synchronized(headingSnapshotLock) {
+			for (e in 0 until totalEdges) {
+				val src = if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) uHeadingArmHat[e - 6] else uHat[e]
+				System.arraycopy(src, 0, headingEdgesSnap[e], 0, 6)
+			}
+			System.arraycopy(uChHat, 0, uChSnap, 0, 3)
+		}
+	}
+
+	/** Thread-safe atomic copy of active heading lever edges and CHEST->HEAD vector. */
+	fun copyHeadingSnapshot(dstEdges6: Array<DoubleArray>, dstUCh3: DoubleArray) {
+		synchronized(headingSnapshotLock) {
+			val edgeCount = min(dstEdges6.size, totalEdges)
+			for (e in 0 until edgeCount) {
+				System.arraycopy(headingEdgesSnap[e], 0, dstEdges6[e], 0, 6)
+			}
+			val chLen = min(dstUCh3.size, 3)
+			if (chLen > 0) {
+				System.arraycopy(uChSnap, 0, dstUCh3, 0, chLen)
+			}
+		}
+	}
+
 	fun copyEdgePrior(edgeIndex: Int, dst6: DoubleArray) {
 		System.arraycopy(uPrior[edgeIndex], 0, dst6, 0, 6)
 	}
@@ -1590,6 +1632,7 @@ class OnlineTrackerPositionEstimator(
 			lambdaPrior = COLD_LAMBDA
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
+		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
 
@@ -1650,6 +1693,7 @@ class OnlineTrackerPositionEstimator(
 			System.arraycopy(uMinimax[7], 0, uHeadingArmHat[1], 0, 6)
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
+		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
 
@@ -1707,25 +1751,44 @@ class OnlineTrackerPositionEstimator(
 		if (lUa != null) packTracker(7, lUa, nowNs) else packAbsentTracker(7)
 		if (rUa != null) packTracker(8, rUa, nowNs) else packAbsentTracker(8)
 
-		val ph = head?.position ?: Vector3.NULL
-		pHmdLatest[0] = ph.x.toDouble()
-		pHmdLatest[1] = ph.y.toDouble()
-		pHmdLatest[2] = ph.z.toDouble()
+		val ph = head?.position
+		val qh = head?.getRotation()
 		val hasPositionalHmd = (head != null && head.hasPosition && head.hasRotation)
-		val hmdAgeMs = if (hasPositionalHmd) {
+		var hmdAgeMs = if (hasPositionalHmd) {
 			val ldt = head.lastDataTickNs
 			if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
 		} else {
 			1e9
+		}
+		var hasInvalidInput = false
+		if (head != null && hasPositionalHmd) {
+			if (ph == null || !isFiniteVec3(ph) || qh == null || !isFiniteUnitQuat(qh)) {
+				hmdAgeMs = 1e9
+				hasInvalidInput = true
+			} else {
+				pHmdLatest[0] = ph.x.toDouble()
+				pHmdLatest[1] = ph.y.toDouble()
+				pHmdLatest[2] = ph.z.toDouble()
+			}
+		} else {
+			val phOrNull = ph ?: Vector3.NULL
+			if (!isFiniteVec3(phOrNull) || (qh != null && !isFiniteUnitQuat(qh))) {
+				hasInvalidInput = true
+			} else {
+				pHmdLatest[0] = phOrNull.x.toDouble()
+				pHmdLatest[1] = phOrNull.y.toDouble()
+				pHmdLatest[2] = phOrNull.z.toDouble()
+			}
 		}
 
 		return stepPacked(
 			dt = dt,
 			agesMs = ageScratch,
 			enforceLiveGuard = true,
-			qHmd = head?.getRotation(),
+			qHmd = if (qh != null && isFiniteUnitQuat(qh)) qh else null,
 			hmdAgeMs = hmdAgeMs,
 			hasPositionalHmd = hasPositionalHmd,
+			hasInvalidInput = hasInvalidInput,
 		)
 	}
 
@@ -1745,6 +1808,10 @@ class OnlineTrackerPositionEstimator(
 	private fun packTracker(idx: Int, tracker: dev.slimevr.tracking.trackers.Tracker, nowNs: Long) {
 		val q = tracker.getRotation()
 		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
+		if (!isFiniteUnitQuat(q) || !isFiniteVec3(aW)) {
+			ageScratch[idx] = 1e9
+			return
+		}
 		val base = idx * CHANNELS_PER_TRACKER
 		xNow[base + 0] = aW.x.toDouble()
 		xNow[base + 1] = aW.y.toDouble()
@@ -1766,6 +1833,37 @@ class OnlineTrackerPositionEstimator(
 		pHmd3: DoubleArray? = null,
 		ageMs9: DoubleArray? = null,
 	): Boolean {
+		var hasInvalid = false
+		if (pHmd3 != null && (!pHmd3[0].isFinite() || !pHmd3[1].isFinite() || !pHmd3[2].isFinite())) {
+			hasInvalid = true
+		}
+		if (!hasInvalid) {
+			for (i in 0 until NUM_TRACKERS * 3) {
+				if (!aWorld9x3[i].isFinite()) {
+					hasInvalid = true
+					break
+				}
+			}
+		}
+		if (!hasInvalid) {
+			for (i in 0 until NUM_TRACKERS * 9) {
+				if (!rAdj9x9[i].isFinite()) {
+					hasInvalid = true
+					break
+				}
+			}
+		}
+		if (hasInvalid) {
+			return stepPacked(
+				dt = dt,
+				agesMs = ageScratch,
+				enforceLiveGuard = false,
+				qHmd = null,
+				hmdAgeMs = 0.0,
+				hasPositionalHmd = false,
+				hasInvalidInput = true,
+			)
+		}
 		for (i in 0 until NUM_TRACKERS) {
 			val base = i * CHANNELS_PER_TRACKER
 			val aOff = i * 3
@@ -1801,6 +1899,37 @@ class OnlineTrackerPositionEstimator(
 		hmdAgeMs: Double = 0.0,
 		ageMs9: DoubleArray? = null,
 	): Boolean {
+		var hasInvalid = !isFiniteUnitQuat(qHmd) ||
+			!pHmd3[0].isFinite() ||
+			!pHmd3[1].isFinite() ||
+			!pHmd3[2].isFinite()
+		if (!hasInvalid) {
+			for (i in 0 until NUM_TRACKERS * 3) {
+				if (!aWorld9x3[i].isFinite()) {
+					hasInvalid = true
+					break
+				}
+			}
+		}
+		if (!hasInvalid) {
+			for (i in 0 until NUM_TRACKERS * 9) {
+				if (!rAdj9x9[i].isFinite()) {
+					hasInvalid = true
+					break
+				}
+			}
+		}
+		if (hasInvalid) {
+			return stepPacked(
+				dt = dt,
+				agesMs = ageScratch,
+				enforceLiveGuard = true,
+				qHmd = null,
+				hmdAgeMs = 1e9,
+				hasPositionalHmd = true,
+				hasInvalidInput = true,
+			)
+		}
 		for (i in 0 until NUM_TRACKERS) {
 			val base = i * CHANNELS_PER_TRACKER
 			val aOff = i * 3
@@ -1870,10 +1999,25 @@ class OnlineTrackerPositionEstimator(
 		qHmd: Quaternion?,
 		hmdAgeMs: Double,
 		hasPositionalHmd: Boolean = (qHmd != null),
+		hasInvalidInput: Boolean = false,
 	): Boolean {
-		// Gate SVF4 and CoM filters on packet freshness BEFORE stepping filter state so stale Wi-Fi frames
+		// Gate SVF4 and CoM filters on packet freshness & finiteness BEFORE stepping filter state so stale or NaN/Inf/zero-quat frames
 		// cannot corrupt filter derivatives or inject a post-dropout impulse.
-		var anyStale = enforceLiveGuard && hasPositionalHmd && !(hmdAgeMs <= MAX_AGE_MS)
+		var anyStale = hasInvalidInput || (enforceLiveGuard && hasPositionalHmd && !(hmdAgeMs <= MAX_AGE_MS))
+		if (!anyStale && (!pHmdLatest[0].isFinite() || !pHmdLatest[1].isFinite() || !pHmdLatest[2].isFinite())) {
+			anyStale = true
+		}
+		if (!anyStale && qHmd != null && !isFiniteUnitQuat(qHmd)) {
+			anyStale = true
+		}
+		if (!anyStale) {
+			for (i in 0 until totalCh) {
+				if (!xNow[i].isFinite()) {
+					anyStale = true
+					break
+				}
+			}
+		}
 		if (!anyStale) {
 			for (t in 0 until NUM_TRACKERS) {
 				if (!(agesMs[t] <= MAX_AGE_MS)) {
@@ -2459,6 +2603,7 @@ class OnlineTrackerPositionEstimator(
 			System.arraycopy(solCh, 0, uChHat, 0, 3)
 			clampVec3(uChHat, 0, 0.55)
 		}
+		publishHeadingSnapshot()
 
 		// Store snapshot in ring buffer
 		val slot = histWrite % HIST_CAP
@@ -2679,6 +2824,7 @@ class OnlineTrackerPositionEstimator(
 		} else {
 			resetEdgeYawAlign(e, active = true)
 		}
+		publishHeadingSnapshot()
 	}
 
 	private fun accumulateBoutStats(e: Int, dt: Double) {

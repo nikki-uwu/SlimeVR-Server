@@ -342,6 +342,9 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		val p0x = vNat[0]
 		val p0y = vNat[1]
 		val p0z = vNat[2]
+		if (!p0x.isFinite() || !p0y.isFinite() || !p0z.isFinite()) {
+			return invalidZeroResult()
+		}
 		for (t in 0 until tLen) {
 			for (i in 0 until 9) {
 				val mOff = (t * 9 + i) * 9
@@ -350,20 +353,40 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 				} else {
 					val srcIdx = if (dropWaist && i == 1) 0 else i
 					val qOff = (t * 9 + srcIdx) * 4
-					quatToMat3(qImu[qOff], qImu[qOff + 1], qImu[qOff + 2], qImu[qOff + 3], mImuScr, mOff)
+					val qx = qImu[qOff]
+					val qy = qImu[qOff + 1]
+					val qz = qImu[qOff + 2]
+					val qw = qImu[qOff + 3]
+					if (!qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()) {
+						return invalidZeroResult()
+					}
+					quatToMat3(qx, qy, qz, qw, mImuScr, mOff)
 				}
 			}
 			for (n in 0 until 3) {
 				val vOff = (t * 3 + n) * 7
+				val px = vNat[vOff + 0]
+				val py = vNat[vOff + 1]
+				val pz = vNat[vOff + 2]
+				if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) {
+					return invalidZeroResult()
+				}
 				val pOff = (t * 3 + n) * 3
-				pNat[pOff + 0] = vNat[vOff + 0] - p0x
-				pNat[pOff + 1] = vNat[vOff + 1] - p0y
-				pNat[pOff + 2] = vNat[vOff + 2] - p0z
+				pNat[pOff + 0] = px - p0x
+				pNat[pOff + 1] = py - p0y
+				pNat[pOff + 2] = pz - p0z
 				if (maskHmd && n == 0) {
 					val mOff = (t * 3 + n) * 9
 					for (k in 0 until 9) mNat[mOff + k] = 0f
 				} else {
-					quatToMat3(vNat[vOff + 3], vNat[vOff + 4], vNat[vOff + 5], vNat[vOff + 6], mNat, (t * 3 + n) * 9)
+					val qx = vNat[vOff + 3]
+					val qy = vNat[vOff + 4]
+					val qz = vNat[vOff + 5]
+					val qw = vNat[vOff + 6]
+					if (!qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()) {
+						return invalidZeroResult()
+					}
+					quatToMat3(qx, qy, qz, qw, mNat, (t * 3 + n) * 9)
 				}
 			}
 		}
@@ -526,10 +549,17 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 
 		val corObsDeg = DoubleArray(9) { deltaCur[it] * RAD_TO_DEG }
 		val relSigDeg = DoubleArray(8) { j ->
-			val ls = relOut[j * 3 + 2].toDouble().coerceIn(LOG_SIG_MIN, LOG_SIG_MAX)
+			val rawLs = relOut[j * 3 + 2].toDouble()
+			if (!rawLs.isFinite()) return invalidZeroResult()
+			val ls = rawLs.coerceIn(LOG_SIG_MIN, LOG_SIG_MAX)
 			exp(ls) * RAD_TO_DEG
 		}
-		val roomSigDeg = exp(roomOut[2].toDouble().coerceIn(LOG_SIG_MIN, LOG_SIG_MAX)) * RAD_TO_DEG
+		val rawRoomLs = roomOut[2].toDouble()
+		if (!rawRoomLs.isFinite()) return invalidZeroResult()
+		val roomSigDeg = exp(rawRoomLs.coerceIn(LOG_SIG_MIN, LOG_SIG_MAX)) * RAD_TO_DEG
+		for (i in 0 until 9) {
+			if (!corObsDeg[i].isFinite()) return invalidZeroResult()
+		}
 
 		// Exact zfirm shrinkage matching phase4_t2b_train_and_eval_kotlin_fused.py
 		val roomObs = wrapDeg(corObsDeg[0])
@@ -585,6 +615,15 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 			activeMask = activeMask,
 		)
 	}
+
+	private fun invalidZeroResult(): InferenceResult = InferenceResult(
+		corObsDeg = DoubleArray(9),
+		corZfirmDeg = DoubleArray(9),
+		maskZfirm = BooleanArray(9),
+		relSigDeg = DoubleArray(8) { 120.0 },
+		roomSigDeg = 120.0,
+		activeMask = BooleanArray(9),
+	)
 
 	private fun buildFeatures(
 		tLen: Int,

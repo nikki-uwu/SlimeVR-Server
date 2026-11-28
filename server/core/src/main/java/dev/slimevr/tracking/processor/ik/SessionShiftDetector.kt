@@ -344,6 +344,15 @@ class SessionShiftDetector @JvmOverloads constructor(
 			return
 		}
 
+		val nowSec = nowNs * 1e-9
+		// Early 50 Hz decimation check before reading boxed Quaternion/Vector3 getters
+		if (hasLastAcceptedWall) {
+			val rawDt = nowSec - lastAcceptedWallSec
+			if (rawDt >= -0.5 && rawDt < MIN_DT_S) {
+				return
+			}
+		}
+
 		val hp = head.position
 		val hq = head.getRotation()
 		scratchHmdPos3[0] = hp.x
@@ -372,7 +381,7 @@ class SessionShiftDetector @JvmOverloads constructor(
 		packSkeletonSlot(SLOT_R_SH, skeleton.rightLowerLegTracker, nowNs)
 
 		stepSampleInternal(
-			nowSec = nowNs * 1e-9,
+			nowSec = nowSec,
 			hmdPos3 = scratchHmdPos3,
 			hmdRot4 = scratchHmdRot4,
 			hmdValid = true,
