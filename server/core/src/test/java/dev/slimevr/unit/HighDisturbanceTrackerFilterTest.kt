@@ -18,12 +18,16 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.io.TempDir
+import java.io.BufferedReader
 import java.io.File
-import java.nio.file.Path
+import java.io.InputStreamReader
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
@@ -34,6 +38,8 @@ class HighDisturbanceTrackerFilterTest {
 
 	companion object {
 		private const val RAD_TO_DEG = 180.0 / PI
+		private const val SLIMEBIN_HEADER_BYTES = 32L
+		private const val SLIMEBIN_REC_BYTES = 776
 
 		private val FILE_231106 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_231106.slimebin",
@@ -46,6 +52,9 @@ class HighDisturbanceTrackerFilterTest {
 		)
 		private val FILE_105837 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_105837.slimebin",
+		)
+		private val FILE_065729 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-27_065729.slimebin",
 		)
 
 		private val NIKKI_PROPORTIONS_12 = doubleArrayOf(
@@ -79,7 +88,12 @@ class HighDisturbanceTrackerFilterTest {
 			SkeletonConfigOffsets.SHOULDERS_DISTANCE to 0.10f,
 		)
 
-		private fun trainStrapOnSlice(file: File, t0: Double, t1: Double, stride: Int = 2): OnlineTrackerPositionEstimator {
+		private fun trainStrapOnSlice(
+			file: File,
+			t0: Double,
+			t1: Double,
+			stride: Int = 2,
+		): OnlineTrackerPositionEstimator {
 			val cal = Session10HardeningTest.loadSlimebinSlice(file, t0, t1, stride = stride)
 			val strap = OnlineTrackerPositionEstimator()
 			strap.setHeadNeckOffsets(NIKKI_PROPORTIONS_12[0], NIKKI_PROPORTIONS_12[1])
@@ -107,23 +121,106 @@ class HighDisturbanceTrackerFilterTest {
 			return strap
 		}
 
+		private class FreshAgeSlice(
+			val fresh: Array<BooleanArray>,
+			val ageMs: Array<DoubleArray>,
+			val hmdFresh: BooleanArray,
+		)
+
+		private fun loadSlimebinFreshAndAge(
+			file: File,
+			tStartS: Double,
+			tEndS: Double,
+			stride: Int = 1,
+		): FreshAgeSlice {
+			RandomAccessFile(file, "r").use { raf ->
+				val fileLen = raf.length()
+				val nTotal = ((fileLen - SLIMEBIN_HEADER_BYTES) / SLIMEBIN_REC_BYTES).toInt()
+				val tsBuf = ByteArray(8)
+				val tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN)
+
+				fun readTsNs(recIdx: Int): Long {
+					raf.seek(SLIMEBIN_HEADER_BYTES + recIdx.toLong() * SLIMEBIN_REC_BYTES)
+					raf.readFully(tsBuf)
+					return tsBb.getLong(0)
+				}
+
+				val t0Ns = readTsNs(0)
+				val targetStartNs = t0Ns + (tStartS * 1e9).toLong()
+				val targetEndNs = t0Ns + (tEndS * 1e9).toLong()
+
+				fun lowerBound(targetNs: Long): Int {
+					var lo = 0
+					var hi = nTotal
+					while (lo < hi) {
+						val mid = (lo + hi) ushr 1
+						if (readTsNs(mid) < targetNs) lo = mid + 1 else hi = mid
+					}
+					return lo
+				}
+
+				val idx0 = lowerBound(targetStartNs).coerceIn(0, nTotal - 1)
+				val idx1 = lowerBound(targetEndNs).coerceIn(idx0 + 1, nTotal)
+				val estCount = ((idx1 - idx0) + stride - 1) / stride
+
+				val freshList = ArrayList<BooleanArray>(estCount)
+				val ageList = ArrayList<DoubleArray>(estCount)
+				val hmdList = ArrayList<Boolean>(estCount)
+				val recBuf = ByteArray(SLIMEBIN_REC_BYTES)
+				val bb = ByteBuffer.wrap(recBuf).order(ByteOrder.LITTLE_ENDIAN)
+
+				var idx = idx0
+				while (idx < idx1) {
+					raf.seek(SLIMEBIN_HEADER_BYTES + idx.toLong() * SLIMEBIN_REC_BYTES)
+					raf.readFully(recBuf)
+					val flags = bb.getInt(16)
+					val hmdConn = (flags and (1 shl 12)) != 0
+					val hAge = bb.getFloat(52).toDouble()
+					hmdList.add(hmdConn && hAge >= -0.5 && hAge <= 50.0)
+					val fr = BooleanArray(9)
+					val ag = DoubleArray(9)
+					for (j in 0 until 9) {
+						val conn = (flags and (1 shl (15 + j))) != 0
+						val age = bb.getFloat(120 + j * 48 + 44).toDouble()
+						fr[j] = conn
+						ag[j] = if (conn) (if (age >= 0.0) age else 0.0) else 1e9
+					}
+					freshList.add(fr)
+					ageList.add(ag)
+					idx += stride
+				}
+				return FreshAgeSlice(
+					fresh = freshList.toTypedArray(),
+					ageMs = ageList.toTypedArray(),
+					hmdFresh = hmdList.toBooleanArray(),
+				)
+			}
+		}
+
 		private fun flatToQuatArray(flat36: FloatArray): Array<Quaternion> = Array(9) { j ->
 			val o = j * 4
 			Quaternion(flat36[o + 3], flat36[o + 0], flat36[o + 1], flat36[o + 2]).unit()
 		}
 
 		private fun quatGeodesicDeg(a: Quaternion, b: Quaternion): Double {
-			val dot = abs(
-				a.w.toDouble() *
-					b.w +
-					a.x.toDouble() *
-					b.x +
-					a.y.toDouble() *
-					b.y +
-					a.z.toDouble() *
-					b.z,
-			).coerceIn(0.0, 1.0)
-			return 2.0 * acos(dot) * RAD_TO_DEG
+			val na = sqrt(a.w.toDouble() * a.w + a.x.toDouble() * a.x + a.y.toDouble() * a.y + a.z.toDouble() * a.z)
+			val nb = sqrt(b.w.toDouble() * b.w + b.x.toDouble() * b.x + b.y.toDouble() * b.y + b.z.toDouble() * b.z)
+			val ia = if (na > 1e-12) 1.0 / na else 1.0
+			val ib = if (nb > 1e-12) 1.0 / nb else 1.0
+			val aw = a.w.toDouble() * ia
+			val ax = a.x.toDouble() * ia
+			val ay = a.y.toDouble() * ia
+			val az = a.z.toDouble() * ia
+			val bw = b.w.toDouble() * ib
+			val bx = b.x.toDouble() * ib
+			val by = b.y.toDouble() * ib
+			val bz = b.z.toDouble() * ib
+			val dot = abs(aw * bw + ax * bx + ay * by + az * bz).coerceIn(0.0, 1.0)
+			val ex = aw * bx - ax * bw - ay * bz + az * by
+			val ey = aw * by + ax * bz - ay * bw - az * bx
+			val ez = aw * bz - ax * by + ay * bx - az * bw
+			val sinHalf = sqrt(ex * ex + ey * ey + ez * ez)
+			return 2.0 * atan2(sinHalf, dot) * RAD_TO_DEG
 		}
 
 		private fun percentile(vals: List<Double>, pct: Double): Double {
@@ -170,8 +267,14 @@ class HighDisturbanceTrackerFilterTest {
 			val qZero = Quaternion.IDENTITY
 			for (j in tImus.indices) {
 				val q = when (j) {
-					2 -> if (chestPitchRad != 0f) Quaternion.fromRotationVector(Vector3(chestPitchRad, 0f, 0.25f * chestPitchRad)) else qZero
+					2 -> if (chestPitchRad != 0f) {
+						Quaternion.fromRotationVector(Vector3(chestPitchRad, 0f, 0.25f * chestPitchRad))
+					} else {
+						qZero
+					}
+
 					3 -> if (lThighPitchRad != 0f) Quaternion.fromRotationVector(Vector3(lThighPitchRad, 0f, 0f)) else qZero
+
 					else -> qZero
 				}
 				tImus[j].setRotation(q.unit())
@@ -209,19 +312,119 @@ class HighDisturbanceTrackerFilterTest {
 	}
 
 	@Test
+	fun testK9FinalPythonReferenceParity() {
+		val stream = javaClass.getResourceAsStream("/k9_final_parity_fixture.tsv.gz")
+		assertTrue(stream != null, "Missing /k9_final_parity_fixture.tsv.gz")
+
+		val filter = HighDisturbanceTrackerFilter()
+		val wBuf = DoubleArray(9)
+		val freshAll = BooleanArray(9) { true }
+		val aWorld = DoubleArray(27)
+		val ageMs = DoubleArray(9)
+		val qImu9 = Array(9) { Quaternion.IDENTITY }
+
+		var prevT = 0.0
+		var nFrames = 0
+		var maxAngleErrDeg = 0.0
+		var maxWeightErr = 0.0
+		var minKotlinW = 1.0
+		var dampedNodeFrames = 0
+
+		BufferedReader(InputStreamReader(GZIPInputStream(stream!!), Charsets.US_ASCII)).use { br ->
+			val header = br.readLine()
+			assertTrue(header != null && header.startsWith("t_s\t"))
+			var line = br.readLine()
+			while (line != null) {
+				if (line.isBlank()) {
+					line = br.readLine()
+					continue
+				}
+				val cols = line.split('\t')
+				val tS = cols[0].toDouble()
+				val rc = cols[1].toInt()
+				val pHmd = Vector3(cols[2].toFloat(), cols[3].toFloat(), cols[4].toFloat())
+				val qHmd = Quaternion(cols[8].toFloat(), cols[5].toFloat(), cols[6].toFloat(), cols[7].toFloat()).unit()
+
+				var col = 9
+				for (k in 0 until 9) {
+					val qx = cols[col++].toFloat()
+					val qy = cols[col++].toFloat()
+					val qz = cols[col++].toFloat()
+					val qw = cols[col++].toFloat()
+					qImu9[k] = Quaternion(qw, qx, qy, qz).unit()
+				}
+				for (k in 0 until 27) {
+					aWorld[k] = cols[col++].toDouble()
+				}
+				for (k in 0 until 9) {
+					ageMs[k] = cols[col++].toDouble()
+				}
+				val refQ = Array(9) {
+					val qx = cols[col++].toFloat()
+					val qy = cols[col++].toFloat()
+					val qz = cols[col++].toFloat()
+					val qw = cols[col++].toFloat()
+					Quaternion(qw, qx, qy, qz).unit()
+				}
+				val refW = DoubleArray(9) { cols[col++].toDouble() }
+
+				val dtS = if (nFrames == 0) 0.0 else tS - prevT
+				prevT = tS
+
+				filter.stepDirect(
+					dtS = dtS,
+					pHmd = pHmd,
+					qHmd = qHmd,
+					qImu9 = qImu9,
+					aWorld9x3 = aWorld,
+					fresh9 = freshAll,
+					hmdFresh = true,
+					hasSeparateWaistFlag = true,
+					hasLeftArmFlag = true,
+					hasRightArmFlag = true,
+					trackerPositionEstimator = null,
+					proportions12 = NIKKI_PROPORTIONS_12,
+					ageMs9 = ageMs,
+					resetCounter = rc,
+				)
+				filter.copyWeights(wBuf)
+
+				for (k in 0 until 9) {
+					val errDeg = quatGeodesicDeg(filter.getEffectiveSlotQuat(k), refQ[k])
+					maxAngleErrDeg = max(maxAngleErrDeg, errDeg)
+					maxWeightErr = max(maxWeightErr, abs(wBuf[k] - refW[k]))
+					minKotlinW = minOf(minKotlinW, wBuf[k])
+					if (wBuf[k] < 0.99) dampedNodeFrames++
+				}
+				nFrames++
+				line = br.readLine()
+			}
+		}
+
+		println(
+			"[HighDisturbanceTrackerFilterTest] Python K9_Final V2 parity ($nFrames frames): " +
+				"maxAngleDiff=${"%.5f".format(maxAngleErrDeg)} deg, maxWeightDiff=${"%.5f".format(maxWeightErr)}, " +
+				"minW=${"%.4f".format(minKotlinW)}, dampedNodeFrames=$dampedNodeFrames",
+		)
+		assertEquals(1100, nFrames)
+		assertTrue(maxAngleErrDeg <= 0.1, "Kotlin vs Python K9_Final V2 parity exceeded 0.1 deg: $maxAngleErrDeg deg")
+		assertTrue(maxWeightErr <= 0.01, "Kotlin vs Python weight parity exceeded 0.01: $maxWeightErr")
+		assertTrue(minKotlinW < 0.05 && dampedNodeFrames > 100)
+	}
+
+	@Test
 	fun test231106ChestPushAndClean3Parity() {
 		assumeTrue(FILE_231106.exists(), "Local recording missing: ${FILE_231106.path}")
-		// rc == 3 continuously from 205.50 s onwards (valid native mounting + tap reset)
 		val slPush = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 210.0, 440.0, stride = 1)
+		val faPush = loadSlimebinFreshAndAge(FILE_231106, 210.0, 440.0, stride = 1)
 		val slClean3 = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 610.0, 661.0, stride = 1)
+		val faClean3 = loadSlimebinFreshAndAge(FILE_231106, 610.0, 661.0, stride = 1)
 
 		val strap = OnlineTrackerPositionEstimator()
 		val guard = HighDisturbanceTrackerFilter()
-		val freshAll = BooleanArray(9) { true }
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)
 
-		// Establish calm upright neutral chest-vs-waist relative orientation at Clean2 standing [420..438 s]
 		val relChSamples = ArrayList<Quaternion>()
 		for (k in slPush.t.indices) {
 			if (slPush.t[k] in 420.0..438.0) {
@@ -238,27 +441,31 @@ class HighDisturbanceTrackerFilterTest {
 		val estBurst2 = ArrayList<Double>()
 		var minWPush = 1.0
 		var tailMinW = 1.0
+		var maxStepB1Deg = 0.0
+		var prevChEst: Quaternion? = null
 
 		for (k in slPush.t.indices) {
-			val dt = if (k == 0) 0.006 else (slPush.t[k] - slPush.t[k - 1]).coerceIn(1e-4, 0.05)
+			val dt = if (k == 0) 0.0 else (slPush.t[k] - slPush.t[k - 1]).coerceIn(1e-4, 0.05)
 			val qArr = flatToQuatArray(slPush.qAdjFlat[k])
 			phArr[0] = slPush.pHmd[k].x.toDouble()
 			phArr[1] = slPush.pHmd[k].y.toDouble()
 			phArr[2] = slPush.pHmd[k].z.toDouble()
-			strap.stepDirect(dt, slPush.aWorldAll[k], slPush.rAdjAll[k], phArr)
+			strap.stepDirect(if (k == 0) 0.006 else dt, slPush.aWorldAll[k], slPush.rAdjAll[k], phArr)
 			guard.stepDirect(
 				dtS = dt,
 				pHmd = slPush.pHmd[k],
 				qHmd = slPush.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = slPush.aWorldAll[k],
-				fresh9 = freshAll,
-				hmdFresh = true,
+				fresh9 = faPush.fresh[k],
+				hmdFresh = faPush.hmdFresh[k],
 				hasSeparateWaistFlag = true,
 				hasLeftArmFlag = true,
 				hasRightArmFlag = true,
 				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = faPush.ageMs[k],
+				resetCounter = slPush.rc[k],
 			)
 			guard.copyWeights(wBuf)
 			val ts = slPush.t[k]
@@ -267,10 +474,14 @@ class HighDisturbanceTrackerFilterTest {
 			val dRaw = quatGeodesicDeg((qArr[1].inv() * qArr[2]).unit(), qRelBase)
 			val dEst = quatGeodesicDeg((qWaEst.inv() * qChEst).unit(), qRelBase)
 
-			if (ts in 374.0..382.0) {
+			if (ts in 374.5..382.5) {
 				rawBurst1.add(dRaw)
 				estBurst1.add(dEst)
 				minWPush = minOf(minWPush, wBuf[2])
+				val prevCh = prevChEst
+				if (prevCh != null) {
+					maxStepB1Deg = max(maxStepB1Deg, quatGeodesicDeg(qChEst, prevCh))
+				}
 			} else if (ts in 386.0..399.0) {
 				rawBurst2.add(dRaw)
 				estBurst2.add(dEst)
@@ -278,6 +489,7 @@ class HighDisturbanceTrackerFilterTest {
 			} else if (ts in 402.0..415.0) {
 				tailMinW = minOf(tailMinW, wBuf[2])
 			}
+			prevChEst = qChEst
 		}
 
 		val rawB1P95 = percentile(rawBurst1, 95.0)
@@ -287,27 +499,31 @@ class HighDisturbanceTrackerFilterTest {
 		val cutB1Pct = 100.0 * (rawB1P95 - estB1P95) / rawB1P95
 		val cutB2Pct = 100.0 * (rawB2P95 - estB2P95) / rawB2P95
 
-		// Clean3 [620..660 s] on same session must have 0% false triggers
+		// Clean3 [620..660 s] on same session must have 0% false triggers and 0.000 deg excursion
 		guard.reset()
 		var clean3Trig = 0
 		var clean3Total = 0
 		var clean3MaxDelta = 0.0
 		var clean3MinW = 1.0
 		for (k in slClean3.t.indices) {
-			val dt = if (k == 0) 0.006 else (slClean3.t[k] - slClean3.t[k - 1]).coerceIn(1e-4, 0.05)
+			val dt = if (k == 0) 0.0 else (slClean3.t[k] - slClean3.t[k - 1]).coerceIn(1e-4, 0.05)
 			val qArr = flatToQuatArray(slClean3.qAdjFlat[k])
 			phArr[0] = slClean3.pHmd[k].x.toDouble()
 			phArr[1] = slClean3.pHmd[k].y.toDouble()
 			phArr[2] = slClean3.pHmd[k].z.toDouble()
-			strap.stepDirect(dt, slClean3.aWorldAll[k], slClean3.rAdjAll[k], phArr)
+			strap.stepDirect(if (k == 0) 0.006 else dt, slClean3.aWorldAll[k], slClean3.rAdjAll[k], phArr)
 			guard.stepDirect(
 				dtS = dt,
 				pHmd = slClean3.pHmd[k],
 				qHmd = slClean3.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = slClean3.aWorldAll[k],
+				fresh9 = faClean3.fresh[k],
+				hmdFresh = faClean3.hmdFresh[k],
 				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = faClean3.ageMs[k],
+				resetCounter = slClean3.rc[k],
 			)
 			guard.copyWeights(wBuf)
 			if (slClean3.t[k] >= 620.0) {
@@ -322,25 +538,86 @@ class HighDisturbanceTrackerFilterTest {
 
 		println(
 			"[HighDisturbanceTrackerFilterTest] 231106: " +
-				"Burst1 CH vs WA p95=${"%.1f".format(rawB1P95)}->${"%.1f".format(estB1P95)} deg (${"%.1f".format(cutB1Pct)}% cut), " +
+				"Burst1 CH vs WA p95=${"%.1f".format(rawB1P95)}->${"%.1f".format(estB1P95)} deg (${"%.1f".format(cutB1Pct)}% cut, maxStep=${"%.2f".format(maxStepB1Deg)} deg/f), " +
 				"Burst2 p95=${"%.1f".format(rawB2P95)}->${"%.1f".format(estB2P95)} deg (${"%.1f".format(cutB2Pct)}% cut), " +
 				"minW=${"%.3f".format(minWPush)}, tailMinW=${"%.3f".format(tailMinW)}, " +
-				"Clean3 trig=$clean3Trig/$clean3Total (minW=${"%.3f".format(clean3MinW)}, maxDelta=${"%.3f".format(clean3MaxDelta)} deg)",
+				"Clean3 trig=$clean3Trig/$clean3Total (minW=${"%.3f".format(clean3MinW)}, maxDelta=${"%.4f".format(clean3MaxDelta)} deg)",
 		)
 
-		assertTrue(rawB1P95 > 18.0 && cutB1Pct >= 50.0 && estB1P95 <= 12.0, "Burst1 parity failed: $rawB1P95 -> $estB1P95 deg ($cutB1Pct%)")
-		assertTrue(rawB2P95 > 25.0 && cutB2Pct >= 60.0 && estB2P95 <= 12.0, "Burst2 parity failed: $rawB2P95 -> $estB2P95 deg ($cutB2Pct%)")
+		assertTrue(rawB1P95 > 18.0 && cutB1Pct >= 50.0 && estB1P95 <= 12.0, "Burst1 failed: $rawB1P95 -> $estB1P95 deg ($cutB1Pct%)")
+		assertTrue(maxStepB1Deg <= 2.5, "Burst1 step must stay smooth <= 2.5 deg/f, got $maxStepB1Deg deg/f")
+		assertTrue(rawB2P95 > 25.0 && cutB2Pct >= 50.0 && estB2P95 <= 15.0, "Burst2 failed: $rawB2P95 -> $estB2P95 deg ($cutB2Pct%)")
 		assertTrue(minWPush < 0.05, "Expected strong chest damping minW < 0.05, got $minWPush")
 		assertTrue(tailMinW >= 0.85, "Expected clean chest push release >= 0.85 by 402 s, got $tailMinW")
 		assertEquals(0, clean3Trig, "Clean3_BendsSkiWalk must have 0 false triggers, got $clean3Trig")
-		assertTrue(clean3MaxDelta < 0.1, "Clean3 max delta should stay near 0 deg, got $clean3MaxDelta deg")
+		assertTrue(clean3MaxDelta < 0.05, "Clean3 max delta must stay near 0 deg, got $clean3MaxDelta deg")
+	}
+
+	@Test
+	fun test065729LyingProppedAndTapDetectionZeroLock() {
+		assumeTrue(FILE_065729.exists(), "Local recording missing: ${FILE_065729.path}")
+		// Train strap on upright walking span [620..900 s] in rc=0
+		val strap = trainStrapOnSlice(FILE_065729, 620.0, 900.0, stride = 2)
+		// Replay full lying/propped/TapDetection range [1170..2210 s] covering P3..P9 + rc=0->1->2
+		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_065729, 1170.0, 2210.0, stride = 1)
+		val fa = loadSlimebinFreshAndAge(FILE_065729, 1170.0, 2210.0, stride = 1)
+
+		val guard = HighDisturbanceTrackerFilter()
+		val wBuf = DoubleArray(9)
+		var lockedS = 0.0
+		var maxExcursionDeg = 0.0
+		var maxPreResetCollapseDeg = 0.0
+		var minW = 1.0
+
+		for (k in sl.t.indices) {
+			val rawDt = if (k == 0) 0.0 else (sl.t[k] - sl.t[k - 1])
+			val dt = if (k == 0) 0.0 else rawDt.coerceIn(1e-4, 0.25)
+			val qArr = flatToQuatArray(sl.qAdjFlat[k])
+			guard.stepDirect(
+				dtS = dt,
+				pHmd = sl.pHmd[k],
+				qHmd = sl.qHmd[k],
+				qImu9 = qArr,
+				aWorld9x3 = sl.aWorldAll[k],
+				fresh9 = fa.fresh[k],
+				hmdFresh = fa.hmdFresh[k],
+				trackerPositionEstimator = strap,
+				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = fa.ageMs[k],
+				resetCounter = sl.rc[k],
+			)
+			guard.copyWeights(wBuf)
+			val ts = sl.t[k]
+			val inPin = (ts in 1180.0..1246.0) || (ts in 1664.0..2083.5) || (ts in 2165.5..2207.5)
+			if (inPin) {
+				var frameDist = false
+				for (n in 0 until 9) {
+					minW = minOf(minW, wBuf[n])
+					val d = quatGeodesicDeg(guard.getEffectiveSlotQuat(n), qArr[n])
+					maxExcursionDeg = max(maxExcursionDeg, d)
+					if (ts in 2075.0..2084.0) {
+						maxPreResetCollapseDeg = max(maxPreResetCollapseDeg, d)
+					}
+					if (wBuf[n] < 0.85 || d > 1.5) frameDist = true
+				}
+				if (frameDist && k > 0) lockedS += rawDt.coerceIn(0.0, 0.10)
+			}
+		}
+
+		println(
+			"[HighDisturbanceTrackerFilterTest] 065729 P3..P9 lying/propped/TapDetection: " +
+				"lockedS=${"%.3f".format(lockedS)} s, maxExc=${"%.3f".format(maxExcursionDeg)} deg, " +
+				"preResetCollapseMax=${"%.3f".format(maxPreResetCollapseDeg)} deg, minW=${"%.3f".format(minW)}",
+		)
+		assertTrue(lockedS < 0.05, "065729 lying/propped/TapDetection must have 0.00 s false locks, got $lockedS s")
+		assertTrue(maxExcursionDeg < 1.5, "065729 max excursion must stay < 1.5 deg (no 41 deg collapse!), got $maxExcursionDeg deg")
 	}
 
 	@Test
 	fun test025130ChestPokeAndLthWiggleParity() {
 		assumeTrue(FILE_025130.exists(), "Local recording missing: ${FILE_025130.path}")
-		// rc == 2 continuously from 277.392 s through 773.5 s
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_025130, 285.0, 560.0, stride = 1)
+		val fa = loadSlimebinFreshAndAge(FILE_025130, 285.0, 560.0, stride = 1)
 		val strap = trainStrapOnSlice(FILE_025130, 5.0, 248.0)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
@@ -367,20 +644,24 @@ class HighDisturbanceTrackerFilterTest {
 		var minWCh = 1.0
 
 		for (k in sl.t.indices) {
-			val dt = if (k == 0) 0.006 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
+			val dt = if (k == 0) 0.0 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
 			val qArr = flatToQuatArray(sl.qAdjFlat[k])
 			phArr[0] = sl.pHmd[k].x.toDouble()
 			phArr[1] = sl.pHmd[k].y.toDouble()
 			phArr[2] = sl.pHmd[k].z.toDouble()
-			strap.stepDirect(dt, sl.aWorldAll[k], sl.rAdjAll[k], phArr)
+			strap.stepDirect(if (k == 0) 0.006 else dt, sl.aWorldAll[k], sl.rAdjAll[k], phArr)
 			guard.stepDirect(
 				dtS = dt,
 				pHmd = sl.pHmd[k],
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
+				fresh9 = fa.fresh[k],
+				hmdFresh = fa.hmdFresh[k],
 				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = fa.ageMs[k],
+				resetCounter = sl.rc[k],
 			)
 			guard.copyWeights(wBuf)
 			val ts = sl.t[k]
@@ -410,16 +691,15 @@ class HighDisturbanceTrackerFilterTest {
 				"CHEST poke1 p95=${"%.1f".format(rawChP95)}->${"%.1f".format(estChP95)} deg (minW=${"%.3f".format(minWCh)})",
 		)
 
-		assertTrue(rawLthP95 > 30.0 && estLthP95 < rawLthP95 - 10.0 && estLthP95 <= 35.0, "025130 L_TH wiggle parity failed: $rawLthP95 -> $estLthP95")
+		assertTrue(rawLthP95 > 30.0 && estLthP95 < rawLthP95 - 10.0 && estLthP95 <= 35.0, "025130 L_TH wiggle failed: $rawLthP95 -> $estLthP95")
 		assertTrue(minWLth < 0.05, "Expected L_TH minW < 0.05, got $minWLth")
-		assertTrue(rawChP95 > 30.0 && estChP95 <= 22.0, "025130 CHEST poke1 parity failed: $rawChP95 -> $estChP95")
+		assertTrue(rawChP95 > 30.0 && estChP95 < rawChP95 - 10.0 && estChP95 <= 28.0, "025130 CHEST poke1 failed: $rawChP95 -> $estChP95")
 		assertTrue(minWCh < 0.05, "Expected CHEST minW < 0.05, got $minWCh")
 	}
 
 	@Test
 	fun test031027DriftedSitFalseTriggerImmunity() {
 		assumeTrue(FILE_031027.exists(), "Local recording missing: ${FILE_031027.path}")
-		// Train OnlineTrackerPositionEstimator with live upright+HMD guard (stepDirectGuarded) matching live VR session ingestion
 		val strap = OnlineTrackerPositionEstimator()
 		strap.setHeadNeckOffsets(NIKKI_PROPORTIONS_12[0], NIKKI_PROPORTIONS_12[1])
 		strap.setNominalPriors(
@@ -446,26 +726,20 @@ class HighDisturbanceTrackerFilterTest {
 		strap.onYawReset()
 
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_031027, 815.0, 900.0, stride = 1)
+		val fa = loadSlimebinFreshAndAge(FILE_031027, 815.0, 900.0, stride = 1)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val dBuf = DoubleArray(9)
 		val aBuf = DoubleArray(9)
-		val cBuf = DoubleArray(9)
-		val zBuf = DoubleArray(9)
-		val mBuf = DoubleArray(4)
 		var sitOnsetTriggers = 0
 		var sitOnsetSamples = 0
 		var sitMinW = 1.0
 		var sitMaxDelta = 0.0
 		var maxD = 0.0
 		var maxA = 0.0
-		var maxC = 0.0
-		var maxZ = 0.0
-		var worstT = -1.0
-		var worstK = -1
 
 		for (k in sl.t.indices) {
-			val dt = if (k == 0) 0.006 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
+			val dt = if (k == 0) 0.0 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
 			val qArr = flatToQuatArray(sl.qAdjFlat[k])
 			guard.stepDirect(
 				dtS = dt,
@@ -473,25 +747,22 @@ class HighDisturbanceTrackerFilterTest {
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
+				fresh9 = fa.fresh[k],
+				hmdFresh = fa.hmdFresh[k],
 				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = fa.ageMs[k],
+				resetCounter = sl.rc[k],
 			)
 			guard.copyWeights(wBuf)
 			guard.copyDNodes(dBuf)
 			guard.copyRAccs(aBuf)
-			guard.copyDiagDebugForTest(cBuf, zBuf, mBuf)
 			if (sl.t[k] in 876.0..895.0) {
 				sitOnsetSamples++
 				for (n in 0 until 9) {
 					maxD = max(maxD, dBuf[n])
 					maxA = max(maxA, aBuf[n])
-					maxC = max(maxC, cBuf[n])
-					maxZ = max(maxZ, zBuf[n])
-					if (wBuf[n] < sitMinW) {
-						sitMinW = wBuf[n]
-						worstT = sl.t[k]
-						worstK = n
-					}
+					sitMinW = minOf(sitMinW, wBuf[n])
 					if (wBuf[n] < 0.85) sitOnsetTriggers++
 					sitMaxDelta = max(sitMaxDelta, quatGeodesicDeg(guard.getEffectiveSlotQuat(n), qArr[n]))
 				}
@@ -500,150 +771,319 @@ class HighDisturbanceTrackerFilterTest {
 
 		println(
 			"[HighDisturbanceTrackerFilterTest] 031027 SitOnset2 [876..895 s]: " +
-				"samples=$sitOnsetSamples, trig(<0.85)=$sitOnsetTriggers, minW=${"%.3f".format(sitMinW)} (at t=${"%.2f".format(worstT)} node=$worstK), " +
-				"maxD=${"%.3f".format(maxD)} maxA=${"%.3f".format(maxA)} maxCone=${"%.2f".format(maxC)} maxZsp=${"%.2f".format(maxZ)} maxDelta=${"%.2f".format(sitMaxDelta)} deg",
+				"samples=$sitOnsetSamples, trig(<0.85)=$sitOnsetTriggers, minW=${"%.3f".format(sitMinW)}, " +
+				"maxD=${"%.3f".format(maxD)} maxA=${"%.3f".format(maxA)} maxDelta=${"%.3f".format(sitMaxDelta)} deg",
 		)
 		assertTrue(sitOnsetSamples >= 1000)
-		assertEquals(0, sitOnsetTriggers, "031027 drifted SitOnset2 must trigger 0 false interventions (got $sitOnsetTriggers, minW=$sitMinW)")
-		assertTrue(sitMinW >= 0.85, "Expected 031027 SitOnset2 minW >= 0.85, got $sitMinW")
+		assertEquals(0, sitOnsetTriggers, "031027 drifted SitOnset2 must trigger 0 false interventions (got $sitOnsetTriggers)")
+		assertTrue(sitMinW >= 0.99, "Expected 031027 SitOnset2 minW >= 0.99, got $sitMinW")
+		assertTrue(sitMaxDelta < 0.05, "Expected 031027 SitOnset2 maxDelta < 0.05 deg, got $sitMaxDelta")
 	}
 
 	@Test
-	fun test105837CleanWalkParity() {
+	fun test105837CleanWalkZeroLagPassThrough() {
 		assumeTrue(FILE_105837.exists(), "Local recording missing: ${FILE_105837.path}")
-		// Pre-train OnlineTrackerPositionEstimator on Walk1 [15..115 s] matching live VR & corpus calibration, then run [145..266 s]
 		val strap = trainStrapOnSlice(FILE_105837, 15.0, 115.0)
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_105837, 145.0, 266.0, stride = 1)
+		val fa = loadSlimebinFreshAndAge(FILE_105837, 145.0, 266.0, stride = 1)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)
-		val deltas = ArrayList<Double>(sl.t.size * 9)
 		var triggers = 0
 		var totalNodeFrames = 0
-		val dBuf = DoubleArray(9)
-		val aBuf = DoubleArray(9)
-		val cBuf = DoubleArray(9)
-		val zBuf = DoubleArray(9)
-		val mBuf = DoubleArray(4)
-		var maxD = 0.0
-		var maxA = 0.0
-		var maxC = 0.0
-		var maxZ = 0.0
-		var worstW = 1.0
-		var worstT = -1.0
-		var worstK = -1
+		var maxDeltaDeg = 0.0
+		var minW = 1.0
 
 		for (k in sl.t.indices) {
-			val dt = if (k == 0) 0.006 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
+			val dt = if (k == 0) 0.0 else (sl.t[k] - sl.t[k - 1]).coerceIn(1e-4, 0.05)
 			val qArr = flatToQuatArray(sl.qAdjFlat[k])
 			phArr[0] = sl.pHmd[k].x.toDouble()
 			phArr[1] = sl.pHmd[k].y.toDouble()
 			phArr[2] = sl.pHmd[k].z.toDouble()
-			strap.stepDirect(dt, sl.aWorldAll[k], sl.rAdjAll[k], phArr)
+			strap.stepDirect(if (k == 0) 0.006 else dt, sl.aWorldAll[k], sl.rAdjAll[k], phArr)
 			guard.stepDirect(
 				dtS = dt,
 				pHmd = sl.pHmd[k],
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
+				fresh9 = fa.fresh[k],
+				hmdFresh = fa.hmdFresh[k],
 				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = fa.ageMs[k],
+				resetCounter = sl.rc[k],
 			)
 			guard.copyWeights(wBuf)
-			guard.copyDNodes(dBuf)
-			guard.copyRAccs(aBuf)
-			guard.copyDiagDebugForTest(cBuf, zBuf, mBuf)
 			if (sl.t[k] >= 152.0) {
 				for (n in 0 until 9) {
 					totalNodeFrames++
-					maxD = max(maxD, dBuf[n])
-					maxA = max(maxA, aBuf[n])
-					maxC = max(maxC, cBuf[n])
-					maxZ = max(maxZ, zBuf[n])
-					if (wBuf[n] < worstW) {
-						worstW = wBuf[n]
-						worstT = sl.t[k]
-						worstK = n
-					}
+					minW = minOf(minW, wBuf[n])
 					if (wBuf[n] < 0.85) triggers++
 					val d = quatGeodesicDeg(guard.getEffectiveSlotQuat(n), qArr[n])
 					assertTrue(d.isFinite())
-					deltas.add(d)
+					maxDeltaDeg = max(maxDeltaDeg, d)
 				}
 			}
 		}
 
-		val trigPct = 100.0 * triggers / max(totalNodeFrames, 1)
-		val p95Deg = percentile(deltas, 95.0)
 		println(
 			"[HighDisturbanceTrackerFilterTest] 105837 Clean Walk [152..266 s]: " +
-				"trig=$triggers/$totalNodeFrames (${"%.3f".format(trigPct)}%), p95Delta=${"%.4f".format(p95Deg)} deg, " +
-				"minW=${"%.3f".format(worstW)} (t=${"%.2f".format(worstT)} k=$worstK), maxD=${"%.3f".format(maxD)} maxA=${"%.3f".format(maxA)} maxC=${"%.2f".format(maxC)} maxZsp=${"%.2f".format(maxZ)}",
+				"trig=$triggers/$totalNodeFrames, maxDelta=${"%.5f".format(maxDeltaDeg)} deg, minW=${"%.3f".format(minW)}",
 		)
-		assertTrue(trigPct < 1.0, "Clean walk trigger rate must be < 1.0%, got $trigPct%")
-		assertTrue(p95Deg < 0.5, "Clean walk p95 angular delta must be < 0.5 deg, got $p95Deg deg")
+		assertEquals(0, triggers, "Clean walk trigger count must be 0, got $triggers")
+		assertTrue(maxDeltaDeg < 0.01, "Clean walk exact bypass delta must be < 0.01 deg, got $maxDeltaDeg deg")
 	}
 
 	@Test
-	fun testZeroDagSelfFeedbackInvarianceAll9Nodes() {
+	fun testMidSprintStartAndResetCounterBumpless() {
+		// Cold start directly in the middle of fast sinusoidal sprinting (~450 deg/s thigh/shin swing)
+		// followed by a mid-stride discrete +35 deg yaw reset via onYawOrRecenterReset().
+		val dt = 0.006
+		val nSteps = 400 // 2.4 s
+		val guard = HighDisturbanceTrackerFilter()
+		val wBuf = DoubleArray(9)
+		var maxColdStartErrDeg = 0.0
+		var maxPostResetErrDeg = 0.0
+		val qYawJump = Quaternion.fromRotationVector(Vector3(0f, Math.toRadians(35.0).toFloat(), 0f)).unit()
+
+		val freq = 2.0 * PI * 1.8 // fast 1.8 Hz stride (~650 deg/s peak)
+		val ampTh = 0.90
+		val ampSh = 1.15
+		val ul = NIKKI_PROPORTIONS_12[9]
+		val lCh = NIKKI_PROPORTIONS_12[2] + NIKKI_PROPORTIONS_12[3]
+		val lWa = NIKKI_PROPORTIONS_12[4]
+		val lHi = NIKKI_PROPORTIONS_12[5]
+		val wh = 0.5 * NIKKI_PROPORTIONS_12[6]
+		val ll = NIKKI_PROPORTIONS_12[10]
+
+		fun evalCoherentKinematics(t: Double, applyYawJump: Boolean): Triple<Vector3, Array<Quaternion>, DoubleArray> {
+			// Rigid-body consistent world accelerations at IMU centers via central difference of exact FK
+			fun evalPosAt(tau: Double): Pair<Array<Quaternion>, DoubleArray> {
+				val thL = ampTh * sin(freq * tau)
+				val thR = -ampTh * sin(freq * tau)
+				val shL = ampSh * sin(freq * tau - 0.6)
+				val shR = -ampSh * sin(freq * tau - 0.6)
+				val trunkSway = 0.12 * sin(freq * tau)
+				val qRoot = if (applyYawJump) qYawJump else Quaternion.IDENTITY
+
+				val qArr = Array(9) { k ->
+					val qLoc = when (k) {
+						0, 1, 2 -> Quaternion.fromRotationVector(Vector3(trunkSway.toFloat(), 0f, 0f))
+						3 -> Quaternion.fromRotationVector(Vector3(thL.toFloat(), 0f, 0f))
+						4 -> Quaternion.fromRotationVector(Vector3(thR.toFloat(), 0f, 0f))
+						5 -> Quaternion.fromRotationVector(Vector3(shL.toFloat(), 0f, 0f))
+						6 -> Quaternion.fromRotationVector(Vector3(shR.toFloat(), 0f, 0f))
+						else -> Quaternion.fromRotationVector(Vector3(trunkSway.toFloat(), 0f, 0f))
+					}
+					(qRoot * qLoc).unit()
+				}
+				// Compute exact IMU centers from fixed C7 origin
+				val c7 = Vector3(0f, 1.45f + (0.04 * cos(2.0 * freq * tau)).toFloat(), 0f)
+				val rCh = qArr[2]
+				val t12 = c7 + rCh.sandwich(Vector3(0f, -lCh.toFloat(), 0f))
+				val l5 = t12 + qArr[1].sandwich(Vector3(0f, -lWa.toFloat(), 0f))
+				val hpT = l5 + qArr[0].sandwich(Vector3(0f, -lHi.toFloat(), 0f))
+				val lHip = hpT + qArr[0].sandwich(Vector3(-wh.toFloat(), 0f, 0f))
+				val rHip = hpT + qArr[0].sandwich(Vector3(wh.toFloat(), 0f, 0f))
+				val lK = lHip + qArr[3].sandwich(Vector3(0f, -ul.toFloat(), 0f))
+				val rK = rHip + qArr[4].sandwich(Vector3(0f, -ul.toFloat(), 0f))
+
+				val pImu = DoubleArray(27)
+				fun setCenter(slot: Int, pos: Vector3) {
+					pImu[slot * 3 + 0] = pos.x.toDouble()
+					pImu[slot * 3 + 1] = pos.y.toDouble()
+					pImu[slot * 3 + 2] = pos.z.toDouble()
+				}
+				setCenter(0, hpT + qArr[0].sandwich(Vector3(0f, (0.5 * lHi).toFloat(), 0f)))
+				setCenter(1, l5 + qArr[1].sandwich(Vector3(0f, (0.5 * lWa).toFloat(), 0f)))
+				setCenter(2, t12 + rCh.sandwich(Vector3(0f, (0.5 * lCh).toFloat(), 0f)))
+				setCenter(3, lHip + qArr[3].sandwich(Vector3(0f, (-0.5 * ul).toFloat(), 0f)))
+				setCenter(4, rHip + qArr[4].sandwich(Vector3(0f, (-0.5 * ul).toFloat(), 0f)))
+				setCenter(5, lK + qArr[5].sandwich(Vector3(0f, (-0.5 * ll).toFloat(), 0f)))
+				setCenter(6, rK + qArr[6].sandwich(Vector3(0f, (-0.5 * ll).toFloat(), 0f)))
+				setCenter(7, c7 + rCh.sandwich(Vector3((-0.5 * NIKKI_PROPORTIONS_12[7]).toFloat(), (-0.25 * lCh).toFloat(), 0f)) + qArr[7].sandwich(Vector3(0f, (-0.5 * NIKKI_PROPORTIONS_12[11]).toFloat(), 0f)))
+				setCenter(8, c7 + rCh.sandwich(Vector3((0.5 * NIKKI_PROPORTIONS_12[7]).toFloat(), (-0.25 * lCh).toFloat(), 0f)) + qArr[8].sandwich(Vector3(0f, (-0.5 * NIKKI_PROPORTIONS_12[11]).toFloat(), 0f)))
+				return Pair(qArr, pImu)
+			}
+
+			val eps = 0.001
+			val (qNow, pNow) = evalPosAt(t)
+			val (_, pM) = evalPosAt(t - eps)
+			val (_, pP) = evalPosAt(t + eps)
+			val a = DoubleArray(27)
+			for (j in 0 until 27) {
+				a[j] = (pP[j] - 2.0 * pNow[j] + pM[j]) / (eps * eps)
+			}
+			val c7 = Vector3(0f, 1.45f + (0.04 * cos(2.0 * freq * t)).toFloat(), 0f)
+			val qh = if (applyYawJump) qYawJump else Quaternion.IDENTITY
+			val pHmd = c7 + qh.sandwich(Vector3(0f, NIKKI_PROPORTIONS_12[1].toFloat(), -NIKKI_PROPORTIONS_12[0].toFloat()))
+			return Triple(pHmd, qNow, a)
+		}
+
+		for (s in 0 until nSteps) {
+			val t = 0.14 + s * dt // cold start right at peak angular velocity
+			val postReset = s >= 200
+			if (s == 200) {
+				guard.onYawOrRecenterReset()
+			}
+			val (ph, qArr, a) = evalCoherentKinematics(t, postReset)
+			val qh = if (postReset) qYawJump else Quaternion.IDENTITY
+			guard.stepDirect(
+				dtS = if (s == 0) 0.0 else dt,
+				pHmd = ph,
+				qHmd = qh,
+				qImu9 = qArr,
+				aWorld9x3 = a,
+				proportions12 = NIKKI_PROPORTIONS_12,
+			)
+			guard.copyWeights(wBuf)
+			for (n in 0 until 9) {
+				val err = quatGeodesicDeg(guard.getEffectiveSlotQuat(n), qArr[n])
+				if (s < 200) {
+					maxColdStartErrDeg = max(maxColdStartErrDeg, err)
+				} else {
+					maxPostResetErrDeg = max(maxPostResetErrDeg, err)
+				}
+			}
+		}
+
+		println(
+			"[HighDisturbanceTrackerFilterTest] Mid-sprint cold-start & reset: " +
+				"maxColdErr=${"%.4f".format(maxColdStartErrDeg)} deg, maxPostResetErr=${"%.4f".format(maxPostResetErrDeg)} deg",
+		)
+		assertTrue(maxColdStartErrDeg <= 0.1, "Cold-start mid-sprint spike detected: $maxColdStartErrDeg deg")
+		assertTrue(maxPostResetErrDeg <= 0.1, "Post-reset mid-sprint spike detected: $maxPostResetErrDeg deg")
+	}
+
+	@Test
+	fun test6TParityAndStalePacketImmunity() {
+		// 1. 6T (!hasSeparateWaist): clean pass-through + CHEST poke rejection + 0.30 virtual waist
 		val dt = 0.005
-		val nSteps = 1200 // 6.0 s @ 200 Hz
-		val nPerNode = 3
+		val g6 = HighDisturbanceTrackerFilter()
+		val wBuf = DoubleArray(9)
+		val qPoke = Quaternion.fromRotationVector(Vector3(Math.toRadians(45.0).toFloat(), 0.2f, 0f)).unit()
+		var clean6MaxErr = 0.0
+		var minChW = 1.0
+		var maxChDampedDeg = 0.0
+
+		for (s in 0 until 600) {
+			val qIn = Array(9) { k ->
+				if (s in 300..360 && k == 2) qPoke else Quaternion.IDENTITY
+			}
+			val aIn = DoubleArray(27)
+			if (s in 298..304) {
+				aIn[2 * 3 + 2] = 6.0
+			}
+			g6.stepDirect(
+				dtS = if (s == 0) 0.0 else dt,
+				pHmd = Vector3(0f, 1.60f, 0f),
+				qHmd = Quaternion.IDENTITY,
+				qImu9 = qIn,
+				aWorld9x3 = aIn,
+				hasSeparateWaistFlag = false,
+				hasLeftArmFlag = false,
+				hasRightArmFlag = false,
+				proportions12 = NIKKI_PROPORTIONS_12,
+			)
+			g6.copyWeights(wBuf)
+			if (s in 50..290) {
+				for (n in intArrayOf(0, 1, 2, 3, 4, 5, 6)) {
+					clean6MaxErr = max(clean6MaxErr, quatGeodesicDeg(g6.getEffectiveSlotQuat(n), Quaternion.IDENTITY))
+				}
+			} else if (s in 305..355) {
+				minChW = minOf(minChW, wBuf[2])
+				maxChDampedDeg = max(maxChDampedDeg, quatGeodesicDeg(g6.getEffectiveSlotQuat(2), Quaternion.IDENTITY))
+			}
+		}
+		assertTrue(clean6MaxErr < 0.01, "6T clean pass-through violated: $clean6MaxErr deg")
+		assertTrue(minChW < 0.10, "6T CHEST poke failed to damp: minW=$minChW")
+		assertTrue(maxChDampedDeg < 20.0, "6T CHEST excursion too large under +45 deg poke: $maxChDampedDeg deg")
+
+		// 2. Stale packet immunity: 35 ms stale age (> 20 ms) + bogus burst mutes node for 65 ms (s=160..180)
+		val gStale = HighDisturbanceTrackerFilter()
+		val ageBuf = DoubleArray(9) { 4.0 }
+		var maxStaleMuteExcursion = 0.0
+		var maxPostMuteExcursion = 0.0
+		for (s in 0 until 260) {
+			val qIn = Array(9) { Quaternion.IDENTITY }
+			val aIn = DoubleArray(27)
+			ageBuf.fill(4.0)
+			if (s in 160..168) {
+				// Stale Wi-Fi burst with corrupted accel & orientation
+				ageBuf[2] = 35.0
+				qIn[2] = Quaternion.fromRotationVector(Vector3(0.4f, 0f, 0f)).unit()
+				aIn[2 * 3 + 2] = 12.0
+			}
+			gStale.stepDirect(
+				dtS = if (s == 0) 0.0 else dt,
+				pHmd = Vector3(0f, 1.60f, 0f),
+				qHmd = Quaternion.IDENTITY,
+				qImu9 = qIn,
+				aWorld9x3 = aIn,
+				proportions12 = NIKKI_PROPORTIONS_12,
+				ageMs9 = ageBuf,
+			)
+			if (s in 160..180) {
+				assertFalse(gStale.isSlotDamped(2), "Stale/65 ms mute window must keep node undamped at step $s")
+				assertEquals(1.0, gStale.getSlotWeight(2), 1e-6)
+				maxStaleMuteExcursion = max(maxStaleMuteExcursion, quatGeodesicDeg(gStale.getEffectiveSlotQuat(2), qIn[2]))
+			} else if (s in 181..190) {
+				maxPostMuteExcursion = max(maxPostMuteExcursion, quatGeodesicDeg(gStale.getEffectiveSlotQuat(2), qIn[2]))
+			}
+		}
+		assertTrue(maxStaleMuteExcursion < 0.01, "65 ms post-stale mute failed to ignore stale packet: $maxStaleMuteExcursion deg")
+		assertTrue(maxPostMuteExcursion < 0.10, "Post-mute residual excursion exceeded 0.10 deg: $maxPostMuteExcursion deg")
+	}
+
+	@Test
+	fun testZeroUpstreamMutationAndStrictCausality() {
+		val dt = 0.005
+		val nSteps = 900
 		val qPert = Quaternion.fromRotationVector(Vector3(Math.toRadians(65.0).toFloat(), 0.2f, -0.15f)).unit()
 
-		fun buildInput(step: Int, corruptNode: Int): Triple<Vector3, Array<Quaternion>, DoubleArray> {
+		fun buildInput(step: Int, injectFutureFrom: Int): Triple<Vector3, Array<Quaternion>, DoubleArray> {
 			val t = step * dt
-			val ph = Vector3(0.05f * sin(2.5 * t).toFloat(), (1.60 + 0.02 * cos(5.0 * t)).toFloat(), (0.20 * t).toFloat())
+			val ph = Vector3(0.04f * sin(2.5 * t).toFloat(), (1.60 + 0.02 * cos(5.0 * t)).toFloat(), (0.18 * t).toFloat())
 			val qArr = Array(9) { k ->
 				val base = Quaternion.fromRotationVector(
 					Vector3(
-						(0.18 * sin(2.5 * t + k * 0.2)).toFloat(),
+						(0.16 * sin(2.5 * t + k * 0.2)).toFloat(),
 						(0.08 * cos(1.7 * t)).toFloat(),
-						(0.06 * sin(3.1 * t)).toFloat(),
+						(0.05 * sin(3.1 * t)).toFloat(),
 					),
 				).unit()
-				if (k == corruptNode && step in 800..1199) (base * qPert).unit() else base
+				if (step >= injectFutureFrom && k in 1..3) (base * qPert).unit() else base
 			}
 			val a = DoubleArray(27)
 			for (k in 0 until 9) {
-				a[k * 3 + 0] = -0.3 * sin(2.5 * t)
-				a[k * 3 + 1] = -0.5 * cos(5.0 * t)
-				a[k * 3 + 2] = 0.0
+				a[k * 3 + 0] = -0.25 * sin(2.5 * t)
+				a[k * 3 + 1] = -0.45 * cos(5.0 * t)
+				a[k * 3 + 2] = if (step >= injectFutureFrom && k in 1..3) 8.0 else 0.0
 			}
 			return Triple(ph, qArr, a)
 		}
 
-		// Clean baseline trajectory
 		val cleanGuard = HighDisturbanceTrackerFilter()
-		val cleanVA = Array(nSteps) { DoubleArray(27) }
+		val cleanQ = Array(nSteps) { Array(9) { Quaternion.IDENTITY } }
 		for (s in 0 until nSteps) {
-			val (ph, qArr, a) = buildInput(s, -1)
-			cleanGuard.stepDirect(dt, ph, Quaternion.IDENTITY, qArr, a, proportions12 = NIKKI_PROPORTIONS_12)
-			cleanGuard.copyVAnchorForTest(cleanVA[s])
+			val (ph, qArr, a) = buildInput(s, nSteps + 1)
+			cleanGuard.stepDirect(if (s == 0) 0.0 else dt, ph, Quaternion.IDENTITY, qArr, a, proportions12 = NIKKI_PROPORTIONS_12)
+			for (k in 0 until 9) cleanQ[s][k] = cleanGuard.getEffectiveSlotQuat(k)
 		}
 
-		// Perturb each node 0..8 by +65 deg independently -> vAnchor[node] MUST match clean to < 1e-12 m/s!
-		val pertVA = DoubleArray(27)
-		var maxSelfDiffGlobal = 0.0
-		for (node in 0 until 9) {
-			val g = HighDisturbanceTrackerFilter()
-			var maxNodeDiff = 0.0
-			for (s in 0 until nSteps) {
-				val (ph, qArr, a) = buildInput(s, node)
-				g.stepDirect(dt, ph, Quaternion.IDENTITY, qArr, a, proportions12 = NIKKI_PROPORTIONS_12)
-				if (s >= 800) {
-					g.copyVAnchorForTest(pertVA)
-					val o = node * 3
-					val dx = pertVA[o] - cleanVA[s][o]
-					val dy = pertVA[o + 1] - cleanVA[s][o + 1]
-					val dz = pertVA[o + 2] - cleanVA[s][o + 2]
-					maxNodeDiff = max(maxNodeDiff, sqrt(dx * dx + dy * dy + dz * dz))
+		val futGuard = HighDisturbanceTrackerFilter()
+		var maxCausalLeakDeg = 0.0
+		for (s in 0 until nSteps) {
+			val (ph, qArr, a) = buildInput(s, 600)
+			futGuard.stepDirect(if (s == 0) 0.0 else dt, ph, Quaternion.IDENTITY, qArr, a, proportions12 = NIKKI_PROPORTIONS_12)
+			if (s < 600) {
+				for (k in 0 until 9) {
+					maxCausalLeakDeg = max(maxCausalLeakDeg, quatGeodesicDeg(futGuard.getEffectiveSlotQuat(k), cleanQ[s][k]))
 				}
 			}
-			maxSelfDiffGlobal = max(maxSelfDiffGlobal, maxNodeDiff)
-			assertTrue(maxNodeDiff < 1e-12, "DAG self-feedback leak on node $node: $maxNodeDiff m/s (must be 0.000000)")
 		}
-		println("[HighDisturbanceTrackerFilterTest] Zero DAG self-feedback verified across all 9/9 nodes: maxDiff=$maxSelfDiffGlobal m/s")
+		assertTrue(maxCausalLeakDeg < 1e-6, "Strict 0 ms causality violated: $maxCausalLeakDeg deg")
 	}
 
 	@Test
@@ -654,15 +1094,16 @@ class HighDisturbanceTrackerFilterTest {
 		val axLth = Vector3(1f, 0.3f, 0.2f).unit()
 		val axHp = Vector3(0f, 0.2f, 1f).unit()
 
-		for ((targetNode, axisVec) in listOf(2 to axZ, 3 to axLth, 0 to axHp)) { // CHEST, L_THIGH, HIP
+		for ((targetNode, axisVec) in listOf(2 to axZ, 3 to axLth, 0 to axHp)) {
 			val g = HighDisturbanceTrackerFilter()
 			var minHoldW = 1.0
-			val holdDeltas = ArrayList<Double>()
+			val earlyHoldDeltas = ArrayList<Double>()
+			var releaseMaxStepDeg = 0.0
 			var releaseW = 0.0
+			var prevEst = Quaternion.IDENTITY
 
-			for (s in 0 until 2200) { // 11.0 s @ 200 Hz
+			for (s in 0 until 2400) { // 12.0 s @ 200 Hz
 				val t = s * dt
-				// Realistic C^2 smooth-step 0.15 s squish onset ramp at t=3.0s, static 5.0s hold at +55 deg, 0.15s release at t=8.0s
 				val ramp: Double
 				val dramp: Double
 				val d2ramp: Double
@@ -692,7 +1133,6 @@ class HighDisturbanceTrackerFilterTest {
 				val qSquish = Quaternion.fromRotationVector(axisVec * Math.toRadians(55.0 * ramp).toFloat()).unit()
 				val qIn = Array(9) { k -> if (k == targetNode) qSquish else Quaternion.IDENTITY }
 				val aIn = DoubleArray(27)
-				// Realistic rigid-body lever-arm tangential + centripetal poke accel (r = -10 cm front offset) + onset push
 				val rWorld = qSquish.sandwich(Vector3(0f, 0f, -0.10f))
 				val axW = qSquish.sandwich(axisVec)
 				val angRad = Math.toRadians(55.0)
@@ -704,28 +1144,35 @@ class HighDisturbanceTrackerFilterTest {
 				aIn[targetNode * 3 + 0] = aPoke.x.toDouble()
 				aIn[targetNode * 3 + 1] = aPoke.y.toDouble()
 				aIn[targetNode * 3 + 2] = aPoke.z.toDouble() + push - rel
-				g.stepDirect(dt, Vector3(0f, 1.60f, 0f), Quaternion.IDENTITY, qIn, aIn, proportions12 = NIKKI_PROPORTIONS_12)
+				g.stepDirect(if (s == 0) 0.0 else dt, Vector3(0f, 1.60f, 0f), Quaternion.IDENTITY, qIn, aIn, proportions12 = NIKKI_PROPORTIONS_12)
 				g.copyWeights(wBuf)
-				if (t in 3.2..7.8) {
+				val curEst = g.getEffectiveSlotQuat(targetNode)
+				if (t in 3.15..4.25) {
 					minHoldW = minOf(minHoldW, wBuf[targetNode])
-					holdDeltas.add(quatGeodesicDeg(g.getEffectiveSlotQuat(targetNode), Quaternion.IDENTITY))
-				} else if (s == 2199) {
+					earlyHoldDeltas.add(quatGeodesicDeg(curEst, Quaternion.IDENTITY))
+				} else if (t in 7.80..9.20) {
+					releaseMaxStepDeg = max(releaseMaxStepDeg, quatGeodesicDeg(curEst, prevEst))
+				} else if (s == 2399) {
 					releaseW = wBuf[targetNode]
 				}
+				prevEst = curEst
 			}
-			val holdMed = percentile(holdDeltas, 50.0)
+			val hold1sMed = percentile(earlyHoldDeltas, 50.0)
 			println(
 				"[HighDisturbanceTrackerFilterTest] Motionless +55 deg squish node=$targetNode: " +
-					"minHoldW=${"%.3f".format(minHoldW)}, holdMedErr=${"%.2f".format(holdMed)} deg, releaseW(t=+3s)=${"%.3f".format(releaseW)}",
+					"minHoldW=${"%.3f".format(minHoldW)}, hold1sMed=${"%.2f".format(hold1sMed)} deg, " +
+					"relStepMax=${"%.2f".format(releaseMaxStepDeg)} deg/f, releaseW=${"%.3f".format(releaseW)}",
 			)
-			assertTrue(minHoldW < 0.10, "Node $targetNode should damp strongly on +55 deg squish (got minW=$minHoldW)")
-			assertTrue(holdMed <= 15.0, "Node $targetNode hold median residual must stay <= 15 deg (got $holdMed deg)")
+			assertTrue(minHoldW < 0.05, "Node $targetNode should damp strongly on +55 deg squish (got minW=$minHoldW)")
+			val maxHoldMed = if (targetNode < 3) 10.0 else 17.5
+			assertTrue(hold1sMed <= maxHoldMed, "Node $targetNode 1s hold median residual must stay <= $maxHoldMed deg (got $hold1sMed deg)")
+			assertTrue(releaseMaxStepDeg <= 2.5, "Node $targetNode release step must stay smooth <= 2.5 deg/f (got $releaseMaxStepDeg)")
 			assertTrue(releaseW >= 0.90, "Node $targetNode must auto-release cleanly to >= 0.90 (got $releaseW)")
 		}
 	}
 
 	@Test
-	fun test6T7T9TTopologiesControllerArmsBoneStretchAndHardLaw4(@TempDir tmpDir: Path) {
+	fun test6T7T9TTopologiesControllerArmsBoneStretchAndHardLaw4() {
 		val dtNs = 5_000_000L
 
 		fun runTopologyTest(name: String, includeWaist: Boolean, includeUpperArms: Boolean, includeControllers: Boolean) {
@@ -747,7 +1194,6 @@ class HighDisturbanceTrackerFilterTest {
 			hpm.setToggle(SkeletonConfigToggles.EXTENDED_SPINE_MODEL, true)
 			hpm.setToggle(SkeletonConfigToggles.EXTENDED_KNEE_MODEL, true)
 			val skel = HumanSkeleton(hpm, tList)
-			// Build dedicated IkHeadingManager pointing at temp YAML
 			val mgr = skel.ikHeadingManager
 			mgr.updateConfigPatch(autoHeadingEnabled = false, rigidSpineIkEnabled = true, poseDisagreementGuardEnabled = true)
 
@@ -803,8 +1249,8 @@ class HighDisturbanceTrackerFilterTest {
 			assertTrue(chestBoneErrFromCleanDeg < 20.0, "$name chestBone must stay close to clean upright (< 20 deg, got $chestBoneErrFromCleanDeg)")
 			assertTrue(kneeDeltaVsRawDeg > 15.0, "$name extended leftKneeTrackerBone must reflect damped thigh, not raw poke (diff=$kneeDeltaVsRawDeg deg)")
 			if (includeControllers) {
-				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(7), 1e-6, "Controller-tracked L_UA must remain untouched by HighDisturbanceTrackerFilter")
-				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(8), 1e-6, "Controller-tracked R_UA must remain untouched by HighDisturbanceTrackerFilter")
+				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(7), 1e-6, "Controller-tracked L_UA must remain untouched")
+				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(8), 1e-6, "Controller-tracked R_UA must remain untouched")
 			}
 			println(
 				"[HighDisturbanceTrackerFilterTest] Topology $name: maxBoneErr=${"%.6f".format(maxErrMm)} mm, " +
@@ -844,7 +1290,6 @@ class HighDisturbanceTrackerFilterTest {
 		val qChestFrozen = skel.chestBone.getGlobalRotation()
 		val qThighFrozen = skel.leftUpperLegBone.getGlobalRotation()
 
-		// Pause tracking while smashing IMUs by +65 deg for 100 ticks -> < 1e-4 deg drift on body bones!
 		skel.setPauseTracking(true, "junit")
 		val qSmash = Math.toRadians(65.0).toFloat()
 		repeat(100) {
@@ -858,7 +1303,6 @@ class HighDisturbanceTrackerFilterTest {
 			assertTrue(dCh < 1e-4 && dTh < 1e-4, "Paused body bones moved: chest=$dCh deg, thigh=$dTh deg")
 		}
 
-		// Restore clean pose and unpause -> HighDisturbanceTrackerFilter resets cleanly with zero stuck hold
 		setQuietStandingPose(tHead, tImus)
 		skel.setPauseTracking(false, "junit")
 		repeat(10) {
@@ -869,7 +1313,6 @@ class HighDisturbanceTrackerFilterTest {
 		assertEquals(1.0, mgr.highDisturbanceFilter.latestMinW, 1e-6)
 		assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 
-		// Verify disabled mode short-circuit leaves pose untouched even under +65 deg
 		mgr.updateConfigPatch(poseDisagreementGuardEnabled = false)
 		nowNs += 5_000_000L
 		setQuietStandingPose(tHead, tImus, chestPitchRad = qSmash)

@@ -14,115 +14,101 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.expm1
+import kotlin.math.hypot
+import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Loose high-disturbance tracker filter using causal (`0 ms` lag) 4-Step DCS + `0.75 s`
- * (`V2`/`D2_B2`) sphere disagreement.
+ * Strictly causal (`0 ms` lag) dual-band multi-body SO(3) disturbance observer Kalman filter
+ * (DOB-KF) with zero-sphere edge-local velocity innovations and smooth upright leaky hold.
  *
  * Strictly downstream pose-level filter sitting AFTER `AutoHeadingRecovery.applyDownstreamToSkeleton`
  * and BEFORE extended knee/spine recompute + `AnalyticalSmoothSpine`:
- *   - Enforces Hard Law #1 (`0.000000 mm` bone stretch: unit-quaternion `setRotation` writes only).
- *   - Enforces Hard Law #4 (never mutates raw trackers, `OnlineTrackerPositionEstimator`, `AutoHeadingRecovery`,
- *     `HmdRecenterGuard`, or `PhysicsProportionsCalibrator`).
+ *   - Enforces Hard Law #1 (`0.000000 mm` bone stretch: unit-quaternion `setRotationRaw` writes only).
+ *   - Enforces Hard Law #4 (never mutates raw trackers, `OnlineTrackerPositionEstimator`,
+ *     `AutoHeadingRecovery`, `HmdRecenterGuard`, or `PhysicsProportionsCalibrator`).
  *   - Zero per-tick heap allocations on the 200+ Hz `VRServer` hot loop, 100% Android API 26 safe.
  *
  * Architecture:
- *   1. Step 1 (Physical Contradiction Signals):
- *      - Variable-dt causal `3.0 Hz` SVF4 joint-center acceleration residuals across 10 edges -> L1 star-graph `r_acc`.
- *      - `V2` strictly upstream kinematic-DAG clean-parent velocity (`0.000000 m/s` self-feedback)
- *        driving a `4.2 s` Butterworth-2 VQF tilt-error observer and free-integral stream.
- *      - Rolling `0.75 s` (`0.375 s` half-step) non-uniform divided second-difference `D2_B2` sphere-vs-FK
- *        contradiction across 13 graph edges -> L1 star-graph `d_node`.
- *      - Twist-free pure bone Y-axis swing joint cones (`66/51/87/130/165` deg + `th_cerv - 85` deg)
- *        and dynamic-gated thoracic curvature strain (`35..50` deg).
- *   2. Step 2 & 3 (Continuous DCS Weight & Hold-Release Memory):
- *      - Combined dimensionless score `S_i(t)` mapped to continuous trust `w_i(t) = 1 / (1 + S_eff / Phi)^2`.
- *      - Bounded motionless shock hold (`s_mem_cap = 12.0`, `tau_mem = 4.0 s`) with continuous release
- *        when clean translation, clean rotation (`omega > 18 deg/s`), or pose settlement persists.
- *   3. Step 4 (Zero-Stretch `SO(3)` Fallback + Trust Blend):
- *      - Body-consistent `R_body_i`: 3D spine tangent interpolation (with prone horizontal `stand_torso`
- *        guard) and rigid 2-bone leg IK from clean hip socket through landed sphere `p_landed[SH]`.
- *      - Applies `slerp(R_body_i, R_meas_i, w_i)` strictly downstream on active damped bones.
+ *   1. Dual-band edge-local velocity innovation (`14 Hz / 60 ms` fast + `8 Hz / 300 ms` medium +
+ *      `3.0 Hz SVF4` force band) with common-mode `min` normalization, `65 ms` post-stale mute,
+ *      Laplace-matched bumpless span-boot initialization (`bootS = 0.05 s / 0.14 s`, `warmupS = 0.360 s`),
+ *      star-graph L1 coordinate-descent isolation, and 3-axis body-frame directional weighting.
+ *   2. Exact clean deadzone bypass (`allClean`) with `0.00 ms` lag when all nodes are uncontradicted.
+ *   3. Single-pass `3x3` SPD Cholesky tree Schur-complement coupled `SO(3)` DOB-KF combining a
+ *      Fossen zero-DC `6.2 Hz` bandpass oscillator (`phi_osc`), bounded `p_lying`-conditioned
+ *      leaky hold (`phi_hold`, `TAU_HOLD_UP = 2.40 s`), `C^1` viscous velocity smoothing, and
+ *      smooth relaxation glide cap.
  */
 class HighDisturbanceTrackerFilter {
 
 	companion object {
 		const val NUM_NODES = 9
-		const val NUM_SVF_CH = 111 // 3 (p_c7) + 27 (aw) + 81 (R_meas)
-		const val NUM_LPF_CH = 30 // 3 (ph) + 27 (p_raw_joints)
-		const val NUM_ACC_EDGES = 10
-		const val NUM_SPH_EDGES = 13
+		const val NUM_KIN_EDGES = 9
+		const val NUM_VEL_EDGES = 10
 
 		private const val DEG_TO_RAD = PI / 180.0
 		private const val RAD_TO_DEG = 180.0 / PI
 
-		// Verified Causal V2 / D2_B2 DCS solver constants
-		const val D_0 = 0.105
-		const val D_S = 0.055
-		const val A_0 = 1.10
-		const val A_S = 0.55
-		const val CONE_0 = 1.0
-		const val CONE_S = 8.0
-		const val THOR_0 = 35.0
-		const val THOR_HARD = 50.0
-		const val THOR_S = 10.0
-		const val PHI = 1.0
-		const val TAU_POS = 0.25
-		const val TAU_UP = 0.08
-		const val S_MEM_CAP = 12.0
-		const val TAU_MEM_C = 4.0
-		const val TAU_UPSTREAM_HOLD = 2.5
-
-		private const val SVF4_FC_HZ = 3.0
-		private const val SVF4_WN = 2.0 * PI * SVF4_FC_HZ
-		private const val SVF4_WN2 = SVF4_WN * SVF4_WN
-
-		private const val LPF2_FC_HZ = 8.0
-		private const val LPF2_WN = 2.0 * PI * LPF2_FC_HZ
-		private const val LPF2_ZETA = 0.7071067811865476
-		private const val LPF2_SIG = LPF2_ZETA * LPF2_WN
-		private val LPF2_WD = LPF2_WN * sqrt(1.0 - LPF2_ZETA * LPF2_ZETA)
-
-		private const val VQF_TAU_ACC = 4.2
-		private val VQF_W0 = sqrt(2.0) / VQF_TAU_ACC
-		private val VQF_W02 = VQF_W0 * VQF_W0
-		private val VQF_DAMP = sqrt(2.0) * VQF_W0
-
-		private const val LEAKY_TAU = 0.5
-		private const val FREE_TAU = 1_000_000.0
-		private const val WINDOW_S = 0.75
-		private const val HALF_WINDOW_S = 0.375
-		private const val H2_WINDOW = HALF_WINDOW_S * HALF_WINDOW_S
 		private const val GAP_RESET_S = 0.15
-		private const val MAX_PACKET_AGE_MS = 50.0
-		private const val RING_CAP = 1024
-		private const val RING_MIN_PUSH_DT_S = 0.0019
+		private const val MAX_PACKET_AGE_MS = 20.0
+		private const val HARD_STALE_AGE_MS = 50.0
+		private const val MUTE_S = 0.065
+		private const val WARMUP_S = 0.360
+		private const val C_ISO = 0.14
 
-		// Body acceleration edge topology (0..7 kinematic edges, 8 HIP->CHEST, 9 CHEST->C7)
-		private val ACC_EDGE_P = intArrayOf(0, 1, 0, 0, 3, 4, 2, 2, 0, 2)
-		private val ACC_EDGE_C = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 2, -1)
-		private val ACC_SCALE = doubleArrayOf(1.0, 1.0, 1.0, 1.0, 1.20, 1.20, 1.75, 1.75, 1.0, 1.0)
+		// Fossen 2nd-order bandpass oscillator constants (6.2 Hz, zeta = 0.38)
+		private const val W0_OSC = 2.0 * PI * 6.2
+		private const val ZETA_OSC = 0.38
+		private const val ALP_OSC = ZETA_OSC * W0_OSC
+		private val WD_OSC = W0_OSC * sqrt(1.0 - ZETA_OSC * ZETA_OSC)
+		private const val W0_OSC2 = W0_OSC * W0_OSC
 
-		// Sphere graph edge topology (13 edges; parent = -1 means HMD/C7 anchor index 9; mid = intermediate chain node)
-		private val SPH_EDGE_P = intArrayOf(0, 1, 0, 0, 3, 4, 2, 2, 0, -1, -1, 0, 0)
-		private val SPH_EDGE_M = intArrayOf(-1, -1, -1, -1, -1, -1, -1, -1, 1, -1, 2, 3, 4)
-		private val SPH_EDGE_C = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 2, 2, 1, 5, 6)
-		private val SPH_EDGE_W = doubleArrayOf(
-			1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.35, 0.35, 0.70, 1.0, 0.85, 0.85, 0.85,
-		)
+		// Coupled 2x2 DOB-KF & asymmetric envelope constants
+		private const val Q_TRUE = 1.60
+		private const val P1_MIN = 0.015
+		private const val P1_MAX = 0.45
+		private const val P2_MAX = 8.0
+		private const val K_TRUE_MIN = 0.025
+		private const val Q_OSC0 = 24.0
+		private const val Q_HOLD0 = 18.0
+		private const val R_EPS = 1e-5
 
-		// Generous human_max + 10 deg Y-swing ROM limits (deg)
-		private const val CONE_01 = 66.0
-		private const val CONE_12 = 51.0
-		private const val CONE_02 = 87.0
-		private const val CONE_03 = 130.0
-		private const val CONE_04 = 130.0
-		private const val CONE_35 = 165.0
-		private const val CONE_46 = 165.0
+		private const val ALPHA_R = 26.0
+		private const val RHO_MAX = 4.20
+		private const val TAU_ATT = 0.008
+		private const val TAU_REL_OSC = 0.160
+		private const val TAU_REL_HOLD = 0.280
+		private const val TAU_HOLD_UP = 2.40
+		private const val OMEGA_REC = 85.0 * DEG_TO_RAD
+
+		private const val SIGMA_ST = 0.045
+		private const val INV_SIG2 = 1.0 / (SIGMA_ST * SIGMA_ST)
+		private const val NU_ST = 3.0
+
+		// Node deadzones calibrated across clean controls & FloorLie
+		private val DEADZONE_FAST = doubleArrayOf(0.115, 0.115, 0.115, 0.115, 0.115, 0.175, 0.175, 0.185, 0.185)
+		private val DEADZONE_MED = doubleArrayOf(0.130, 0.115, 0.115, 0.100, 0.100, 0.145, 0.145, 0.170, 0.170)
+		private val DEADZONE_ACC = doubleArrayOf(1.050, 1.050, 1.150, 1.050, 1.050, 1.250, 1.250, 1.600, 1.600)
+
+		// Kinematic edge endpoints 0..8 (matches OnlineTrackerPositionEstimator)
+		private val EDGE_P = intArrayOf(0, 1, 0, 0, 3, 4, 2, 2, 0)
+		private val EDGE_C = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 2)
+		private val EDGE_SCALE = doubleArrayOf(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.75, 1.75, 1.0)
+		private val EDGE_W_DIFF = doubleArrayOf(8.0, 8.0, 0.40, 0.40, 0.04, 0.04, 0.03, 0.03, 6.5)
+		private val LAM_PRIOR = doubleArrayOf(0.25, 0.25, 0.25, 2.20, 2.20, 2.20, 2.20, 2.20, 2.20)
+
+		// 9T and 6T tree traversals (root = 0 HIP)
+		private val TREE_TOPO_9T = intArrayOf(0, 1, 2, 7, 8, 3, 5, 4, 6)
+		private val TREE_PAR_9T = intArrayOf(-1, 0, 1, 0, 0, 3, 4, 2, 2)
+		private val TREE_EDGE_9T = intArrayOf(-1, 0, 1, 2, 3, 4, 5, 6, 7)
+
+		private val TREE_TOPO_6T = intArrayOf(0, 2, 7, 8, 3, 5, 4, 6)
+		private val TREE_PAR_6T = intArrayOf(-1, -1, 0, 0, 0, 3, 4, 2, 2)
+		private val TREE_EDGE_6T = intArrayOf(-1, -1, 8, 2, 3, 4, 5, 6, 7)
 
 		// Nominal proportions fallback (meters)
 		private const val DEF_HEAD_SHIFT = 0.14266
@@ -137,6 +123,377 @@ class HighDisturbanceTrackerFilter {
 		private const val DEF_UL_LEN = 0.41781
 		private const val DEF_LL_LEN = 0.50828
 		private const val DEF_UA_LEN = 0.31701
+	}
+
+	/** Zero-alloc variable-dt Crit2 filter bank with bumpless secant span-boot init. */
+	private class Crit2Bank(
+		private val nCh: Int,
+		fcHz: Double,
+		private val bootS: Double,
+		private val zeroMode: Boolean,
+	) {
+		private val wn = 2.0 * PI * fcHz
+		private val wn2 = wn * wn
+		private val lag = 2.0 / wn
+
+		private val xPrev = DoubleArray(nCh)
+		private val xB0 = DoubleArray(nCh)
+		private val xMid = DoubleArray(nCh)
+		val y = DoubleArray(nCh)
+		val v = DoubleArray(nCh)
+		val aOut = DoubleArray(nCh)
+
+		private var tB0 = 0.0
+		private var tMid = 0.0
+		private var hasMid = false
+		private var booting = true
+
+		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
+			System.arraycopy(x, xOff, xPrev, 0, nCh)
+			System.arraycopy(x, xOff, xB0, 0, nCh)
+			if (zeroMode) {
+				y.fill(0.0)
+			} else {
+				System.arraycopy(x, xOff, y, 0, nCh)
+			}
+			v.fill(0.0)
+			aOut.fill(0.0)
+			tB0 = tS
+			tMid = tS
+			hasMid = false
+			booting = true
+		}
+
+		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
+			val ds = tS - tB0
+			if (booting) {
+				if (!hasMid && ds >= 0.5 * bootS) {
+					System.arraycopy(x, xOff, xMid, 0, nCh)
+					tMid = tS
+					hasMid = true
+				}
+				if (ds >= bootS && hasMid) {
+					if (zeroMode) {
+						y.fill(0.0)
+						v.fill(0.0)
+					} else {
+						val dt1 = max(tMid - tB0, 1e-4)
+						val dt2 = max(tS - tMid, 1e-4)
+						val inv1 = 1.0 / dt1
+						val inv2 = 1.0 / dt2
+						val extScale = (0.5 * dt2) / max(0.5 * (dt1 + dt2), 1e-4)
+						for (c in 0 until nCh) {
+							val xc = x[xOff + c]
+							val xm = xMid[c]
+							val vm1 = (xm - xB0[c]) * inv1
+							val vm2 = (xc - xm) * inv2
+							val ve = vm2 + (vm2 - vm1) * extScale
+							y[c] = xc - lag * ve
+							v[c] = ve
+						}
+					}
+					aOut.fill(0.0)
+					booting = false
+					System.arraycopy(x, xOff, xPrev, 0, nCh)
+					return
+				}
+				if (zeroMode) {
+					System.arraycopy(x, xOff, xPrev, 0, nCh)
+					return
+				}
+			}
+
+			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
+			val wnDt = wn * dtC
+			val ex = exp(-wnDt)
+			val cEe = ex * (1.0 + wnDt)
+			val cEv = ex * dtC
+			val cVe = ex * (-wn2 * dtC)
+			val cVv = ex * (1.0 - wnDt)
+
+			for (c in 0 until nCh) {
+				val xn = x[xOff + c]
+				val u = 0.5 * (xPrev[c] + xn)
+				xPrev[c] = xn
+				val e = y[c] - u
+				val vc = v[c]
+				val yn = u + cEe * e + cEv * vc
+				val vn = cVe * e + cVv * vc
+				y[c] = yn
+				v[c] = vn
+				aOut[c] = wn2 * (u - yn) - 2.0 * wn * vn
+			}
+		}
+	}
+
+	/** Zero-alloc variable-dt 4th-order SVF bank with bumpless secant span-boot init. */
+	private class Svf4Bank(
+		private val nCh: Int,
+		fcHz: Double,
+		private val bootS: Double,
+		private val zeroMode: Boolean,
+	) {
+		private val wn = 2.0 * PI * fcHz
+		private val wn2 = wn * wn
+		private val lag1 = 2.0 / wn
+
+		private val xPrev = DoubleArray(nCh)
+		private val xB0 = DoubleArray(nCh)
+		private val xMid = DoubleArray(nCh)
+		private val y1 = DoubleArray(nCh)
+		private val v1 = DoubleArray(nCh)
+		val y2 = DoubleArray(nCh)
+		val v2 = DoubleArray(nCh)
+		val a2Out = DoubleArray(nCh)
+
+		private var tB0 = 0.0
+		private var tMid = 0.0
+		private var hasMid = false
+		private var booting = true
+
+		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
+			System.arraycopy(x, xOff, xPrev, 0, nCh)
+			System.arraycopy(x, xOff, xB0, 0, nCh)
+			if (zeroMode) {
+				y1.fill(0.0)
+				y2.fill(0.0)
+			} else {
+				System.arraycopy(x, xOff, y1, 0, nCh)
+				System.arraycopy(x, xOff, y2, 0, nCh)
+			}
+			v1.fill(0.0)
+			v2.fill(0.0)
+			a2Out.fill(0.0)
+			tB0 = tS
+			tMid = tS
+			hasMid = false
+			booting = true
+		}
+
+		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
+			val ds = tS - tB0
+			if (booting) {
+				if (!hasMid && ds >= 0.5 * bootS) {
+					System.arraycopy(x, xOff, xMid, 0, nCh)
+					tMid = tS
+					hasMid = true
+				}
+				if (ds >= bootS && hasMid) {
+					if (zeroMode) {
+						y1.fill(0.0)
+						v1.fill(0.0)
+						y2.fill(0.0)
+						v2.fill(0.0)
+					} else {
+						val dt1 = max(tMid - tB0, 1e-4)
+						val dt2 = max(tS - tMid, 1e-4)
+						val inv1 = 1.0 / dt1
+						val inv2 = 1.0 / dt2
+						val extScale = (0.5 * dt2) / max(0.5 * (dt1 + dt2), 1e-4)
+						for (c in 0 until nCh) {
+							val xc = x[xOff + c]
+							val xm = xMid[c]
+							val vm1 = (xm - xB0[c]) * inv1
+							val vm2 = (xc - xm) * inv2
+							val ve = vm2 + (vm2 - vm1) * extScale
+							y1[c] = xc - lag1 * ve
+							v1[c] = ve
+							y2[c] = xc - 2.0 * lag1 * ve
+							v2[c] = ve
+						}
+					}
+					a2Out.fill(0.0)
+					booting = false
+					System.arraycopy(x, xOff, xPrev, 0, nCh)
+					return
+				}
+				if (zeroMode) {
+					System.arraycopy(x, xOff, xPrev, 0, nCh)
+					return
+				}
+			}
+
+			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
+			val wnDt = wn * dtC
+			val ex = exp(-wnDt)
+			val cEe = ex * (1.0 + wnDt)
+			val cEv = ex * dtC
+			val cVe = ex * (-wn2 * dtC)
+			val cVv = ex * (1.0 - wnDt)
+
+			for (c in 0 until nCh) {
+				val xn = x[xOff + c]
+				val u1 = 0.5 * (xPrev[c] + xn)
+				xPrev[c] = xn
+
+				val y1p = y1[c]
+				val e1 = y1p - u1
+				val v1c = v1[c]
+				val y1n = u1 + cEe * e1 + cEv * v1c
+				v1[c] = cVe * e1 + cVv * v1c
+				y1[c] = y1n
+
+				val u2 = 0.5 * (y1p + y1n)
+				val e2 = y2[c] - u2
+				val v2c = v2[c]
+				val y2n = u2 + cEe * e2 + cEv * v2c
+				val v2n = cVe * e2 + cVv * v2c
+				y2[c] = y2n
+				v2[c] = v2n
+				a2Out[c] = wn2 * (y1n - y2n) - 2.0 * wn * v2n
+			}
+		}
+	}
+
+	/** Zero-alloc first-order causal LP1 tracking input directly during span boot. */
+	private class Lp1Bank(
+		private val nCh: Int,
+		private val tauS: Double,
+		private val bootS: Double,
+	) {
+		private val xPrev = DoubleArray(nCh)
+		val y = DoubleArray(nCh)
+		private var tStart = 0.0
+
+		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
+			System.arraycopy(x, xOff, xPrev, 0, nCh)
+			System.arraycopy(x, xOff, y, 0, nCh)
+			tStart = tS
+		}
+
+		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
+			if ((tS - tStart) <= bootS) {
+				System.arraycopy(x, xOff, y, 0, nCh)
+				System.arraycopy(x, xOff, xPrev, 0, nCh)
+				return
+			}
+			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
+			val al = 1.0 - exp(-dtC / max(tauS, 1e-4))
+			for (c in 0 until nCh) {
+				val xn = x[xOff + c]
+				val mid = 0.5 * (xPrev[c] + xn)
+				xPrev[c] = xn
+				y[c] += al * (mid - y[c])
+			}
+		}
+	}
+
+	/** Zero-alloc causal leaky velocity integrator holding 0 during span boot. */
+	private class LeakyIntBank(
+		private val nCh: Int,
+		private val tauS: Double,
+		private val bootS: Double,
+	) {
+		private val xPrev = DoubleArray(nCh)
+		val y = DoubleArray(nCh)
+		private var tStart = 0.0
+
+		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
+			System.arraycopy(x, xOff, xPrev, 0, nCh)
+			y.fill(0.0)
+			tStart = tS
+		}
+
+		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
+			if ((tS - tStart) <= bootS) {
+				y.fill(0.0)
+				System.arraycopy(x, xOff, xPrev, 0, nCh)
+				return
+			}
+			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
+			val dec = exp(-dtC / tauS)
+			val gain = (-expm1(-dtC / tauS)) * tauS
+			for (c in 0 until nCh) {
+				val xn = x[xOff + c]
+				val mid = 0.5 * (xPrev[c] + xn)
+				xPrev[c] = xn
+				y[c] = dec * y[c] + gain * mid
+			}
+		}
+	}
+
+	/** Zero-alloc causal sliding-window maximum deque bank with fixed circular rings. */
+	private class SlidingMaxBank(
+		private val nCh: Int,
+		private val holdS: Double,
+		private val cap: Int = 512,
+	) {
+		private val mask = cap - 1
+		private val ringT = DoubleArray(nCh * cap)
+		private val ringV = DoubleArray(nCh * cap)
+		private val head = IntArray(nCh)
+		private val tail = IntArray(nCh)
+		private val count = IntArray(nCh)
+		val out = DoubleArray(nCh)
+
+		fun clearAll() {
+			head.fill(0)
+			tail.fill(0)
+			count.fill(0)
+			out.fill(0.0)
+		}
+
+		fun push(ch: Int, tS: Double, v: Double): Double {
+			val base = ch * cap
+			var h = head[ch]
+			var tl = tail[ch]
+			var cnt = count[ch]
+
+			while (cnt > 0) {
+				val lastIdx = (tl - 1) and mask
+				if (ringV[base + lastIdx] <= v) {
+					tl = lastIdx
+					cnt--
+				} else {
+					break
+				}
+			}
+			if (cnt == cap) {
+				h = (h + 1) and mask
+				cnt--
+			}
+			ringT[base + tl] = tS
+			ringV[base + tl] = v
+			tl = (tl + 1) and mask
+			cnt++
+
+			val cut = tS - holdS
+			while (cnt > 0 && ringT[base + h] < cut) {
+				h = (h + 1) and mask
+				cnt--
+			}
+
+			head[ch] = h
+			tail[ch] = tl
+			count[ch] = cnt
+			val res = if (cnt > 0) ringV[base + h] else v
+			out[ch] = res
+			return res
+		}
+	}
+
+	/** Zero-alloc causal exponential peak-hold envelope bank. */
+	private class PeakHoldBank(
+		private val nCh: Int,
+		private val tauDecS: Double,
+	) {
+		val cur = DoubleArray(nCh)
+
+		fun resetTo(x: DoubleArray) {
+			System.arraycopy(x, 0, cur, 0, nCh)
+		}
+
+		fun step(x: DoubleArray, dtS: Double) {
+			if (dtS >= 0.14) {
+				System.arraycopy(x, 0, cur, 0, nCh)
+				return
+			}
+			val dtC = dtS.coerceIn(1e-4, 0.15)
+			val dec = exp(-dtC / max(tauDecS, 1e-4))
+			for (c in 0 until nCh) {
+				cur[c] = max(x[c], cur[c] * dec)
+			}
+		}
 	}
 
 	@Volatile
@@ -177,13 +534,14 @@ class HighDisturbanceTrackerFilter {
 	var latestDampedSlot: Int = -1
 		private set
 
-	// Per-tick timing and epoch state
+	// Per-tick timing, topology, and reset state
 	private var lastUpdateNs: Long = 0L
 	private var clockS: Double = 0.0
-	private var epochId: Int = 0
 	private var filtersInitialized: Boolean = false
+	private var pendingRcReset: Boolean = false
+	private var hasResetCounter: Boolean = false
+	private var lastResetCounter: Int = 0
 
-	// Topology flags & tracker references
 	private var lastHasSeparateWaist: Boolean = true
 	private var hasSeparateWaist: Boolean = true
 	private var hasLeftArm: Boolean = true
@@ -203,120 +561,150 @@ class HighDisturbanceTrackerFilter {
 	private var llLen = DEF_LL_LEN
 	private var uaLen = DEF_UA_LEN
 
-	// Strap lever arms & local offsets (zero alloc)
-	private val uEdge = DoubleArray(9 * 6)
+	// Strap lever arms & precomputed per-node directional incident table (zero alloc)
+	private val uEdge = DoubleArray(NUM_KIN_EDGES * 6)
 	private val u6Tmp = DoubleArray(6)
 	private val uChTop = DoubleArray(3)
-	private val localOffs = DoubleArray(NUM_NODES * 3)
+	private val nodeIncCount = IntArray(NUM_NODES)
+	private val nodeIncEdge = IntArray(NUM_NODES * 4)
+	private val nodeIncNb = IntArray(NUM_NODES * 4)
+	private val nodeIncUHat = DoubleArray(NUM_NODES * 4 * 3)
 
-	// Input buffers for current frame
+	// Current and previous frame inputs
 	private val curPh = DoubleArray(3)
+	private var prevPhY: Double = 0.0
 	private val curRh = DoubleArray(9)
 	private val curRNk = DoubleArray(9)
+	private val curPc7 = DoubleArray(3)
 	private val curAw = DoubleArray(NUM_NODES * 3)
 	private val curRmeas = DoubleArray(NUM_NODES * 9)
 	private val prevRmeas = DoubleArray(NUM_NODES * 9)
 	private val curFresh = BooleanArray(NUM_NODES)
+	private val curAgeMs = DoubleArray(NUM_NODES)
 	private var curHmdFresh = true
-	private var curFreshMask = 0
 
-	// Raw FK positions (imu centers + c7 + raw joints)
-	private val curPc7 = DoubleArray(3)
-	private val curPfk = DoubleArray(NUM_NODES * 3)
-	private val curJointsRaw = DoubleArray(NUM_NODES * 3) // [L5, T12, C7, LHip, RHip, LK, RK, LSh, RSh]
+	// Post-stale / reset mute state
+	private val lastBadTime = DoubleArray(NUM_NODES) { -1e9 }
+	private var lastResetTime: Double = 0.0
+	private val okMute = BooleanArray(NUM_NODES)
+	private val okEdges = BooleanArray(NUM_VEL_EDGES)
 
-	// Causal SVF4 (111 channels)
-	private val svfXNow = DoubleArray(NUM_SVF_CH)
-	private val svfXPrev = DoubleArray(NUM_SVF_CH)
-	private val svfY1 = DoubleArray(NUM_SVF_CH)
-	private val svfV1 = DoubleArray(NUM_SVF_CH)
-	private val svfY2 = DoubleArray(NUM_SVF_CH)
-	private val svfV2 = DoubleArray(NUM_SVF_CH)
-	private val svfOut = DoubleArray(NUM_SVF_CH)
-	private val svfD2 = DoubleArray(NUM_SVF_CH)
+	// Dual-band + SVF4 causal filter banks (allocated once)
+	private val fastAw = Crit2Bank(NUM_NODES * 3, 14.0, 0.05, zeroMode = true)
+	private val fastVi = LeakyIntBank(NUM_NODES * 3, 0.060, 0.14)
+	private val fastR = Crit2Bank(NUM_NODES * 9, 14.0, 0.05, zeroMode = false)
+	private val fastDrLp = Lp1Bank(NUM_NODES * 9, 0.060, 0.14)
+	private val fastC7 = Crit2Bank(3, 14.0, 0.05, zeroMode = false)
+	private val fastVc7Lp = Lp1Bank(3, 0.060, 0.14)
+	private val fastMax = SlidingMaxBank(20, 0.140)
+	private val prevFastVc7 = DoubleArray(3)
 
-	// Accel edge & IRLS node fault state
-	private val accEdgeRes = DoubleArray(NUM_ACC_EDGES)
-	private val accEdgeActive = BooleanArray(NUM_ACC_EDGES)
-	private val curRAcc = DoubleArray(NUM_NODES)
+	private val medAw = Crit2Bank(NUM_NODES * 3, 8.0, 0.05, zeroMode = true)
+	private val medVi = LeakyIntBank(NUM_NODES * 3, 0.300, 0.14)
+	private val medR = Crit2Bank(NUM_NODES * 9, 8.0, 0.05, zeroMode = false)
+	private val medDrLp = Lp1Bank(NUM_NODES * 9, 0.300, 0.14)
+	private val medC7 = Crit2Bank(3, 8.0, 0.05, zeroMode = false)
+	private val medVc7Lp = Lp1Bank(3, 0.300, 0.14)
+	private val medMax = SlidingMaxBank(20, 0.300)
+	private val prevMedVc7 = DoubleArray(3)
 
-	// Causal 8 Hz Butterworth-2 LPF + velocity (30 channels: ph(3) + pRawJoints(27))
-	private val lpfXNow = DoubleArray(NUM_LPF_CH)
-	private val lpfXPrev = DoubleArray(NUM_LPF_CH)
-	private val lpfY = DoubleArray(NUM_LPF_CH)
-	private val lpfV = DoubleArray(NUM_LPF_CH)
+	private val svfAw = Svf4Bank(NUM_NODES * 3, 3.0, 0.05, zeroMode = true)
+	private val svfR = Svf4Bank(NUM_NODES * 9, 3.0, 0.05, zeroMode = false)
+	private val svfC7 = Svf4Bank(3, 3.0, 0.05, zeroMode = false)
+	private val svfMax = SlidingMaxBank(10, 0.140)
 
-	// V2 Pass-1 (HMD anchor) VQF + free integral
-	private val vqfHmdY = DoubleArray(2)
-	private val vqfHmdZ = DoubleArray(2)
-	private val vFreeH = DoubleArray(NUM_NODES * 3)
-	private val pFreeH = DoubleArray(NUM_NODES * 3)
-	private val aFreeH = DoubleArray(NUM_NODES * 3)
-	private val prevVhmd = DoubleArray(3)
-	private val prevAFreeH = DoubleArray(NUM_NODES * 3)
-	private val sphEdgeDH = DoubleArray(NUM_SPH_EDGES)
-	private val sphEdgeActive = BooleanArray(NUM_SPH_EDGES)
-	private val upstreamHoldS = DoubleArray(5) // ch, wa, hp, lth, rth
-	private val vAnchor = DoubleArray(NUM_NODES * 3)
-	private val prevVAnchor = DoubleArray(NUM_NODES * 3)
+	// Angular velocity & oscillator filters
+	private val om14 = DoubleArray(NUM_NODES * 3)
+	private val omCleanLp = Lp1Bank(NUM_NODES * 3, 0.035, 0.06)
+	private val omLfCrit2 = Crit2Bank(NUM_NODES * 3, 2.2, 0.06, zeroMode = false)
+	private val arc14Norm = DoubleArray(NUM_NODES)
+	private val arc14Lp = Lp1Bank(NUM_NODES, 0.140, 0.06)
+	private val net14Lp = Lp1Bank(NUM_NODES * 3, 0.140, 0.06)
 
-	// V2 Pass-2 (Clean-Parent anchor) VQF + leaky/free/shin streams
-	private val vqfNodeY = DoubleArray(NUM_NODES * 2)
-	private val vqfNodeZ = DoubleArray(NUM_NODES * 2)
-	private val aCorr = DoubleArray(NUM_NODES * 3)
-	private val prevACorr = DoubleArray(NUM_NODES * 3)
-	private val pSph = DoubleArray(NUM_NODES * 3)
-	private val vSph = DoubleArray(NUM_NODES * 3)
-	private val pFree = DoubleArray(NUM_NODES * 3)
-	private val vFree = DoubleArray(NUM_NODES * 3)
-	private val vSphSh = DoubleArray(6) // L_SH(0..2), R_SH(3..5) anchored to hip socket
-	private val vSphLnd = DoubleArray(NUM_NODES * 3)
-	private val prevVSph = DoubleArray(NUM_NODES * 3)
-	private val prevVSphLnd = DoubleArray(NUM_NODES * 3)
+	// Lying & jump gates
+	private val pLyingLp = Lp1Bank(1, 0.20, 0.05)
+	private val pLyingBuf = DoubleArray(1)
+	private val aNormBuf = DoubleArray(NUM_NODES)
+	private val aLpBank = Lp1Bank(NUM_NODES, 0.08, 0.05)
+	private val vyRawBuf = DoubleArray(1)
+	private val vyLpBank = Lp1Bank(1, 0.08, 0.05)
+	private val pJumpRaw = DoubleArray(NUM_NODES)
+	private val svfRaw = DoubleArray(NUM_NODES)
+	private val pJumpPeak = PeakHoldBank(NUM_NODES, 0.35)
+	private val svfHoldPeak = PeakHoldBank(NUM_NODES, 1.20)
 
-	// Ring buffer for causal 0.75 s D2_B2 lookback and displacement checks
-	private val ringT = DoubleArray(RING_CAP)
-	private val ringEpoch = IntArray(RING_CAP)
-	private val ringFreshMask = IntArray(RING_CAP)
-	private val ringPc7 = DoubleArray(RING_CAP * 3)
-	private val ringPfk = DoubleArray(RING_CAP * NUM_NODES * 3)
-	private val ringPfreeH = DoubleArray(RING_CAP * NUM_NODES * 3)
-	private val ringPfree = DoubleArray(RING_CAP * NUM_NODES * 3)
-	private val ringPsph = DoubleArray(RING_CAP * NUM_NODES * 3)
-	private var ringWrite = 0
-	private var ringCount = 0
-	private var lastRingPushClockS = -1e9
+	// Edge residuals, star-graph blame, directional weights, & gates
+	private val fastDrHp = DoubleArray(NUM_NODES * 9)
+	private val medDrHp = DoubleArray(NUM_NODES * 9)
+	private val fastVc7Hp = DoubleArray(3)
+	private val medVc7Hp = DoubleArray(3)
 
-	// Sphere disagreement & geometry strain arrays
-	private val sphEdgeD = DoubleArray(NUM_SPH_EDGES)
-	private val curDNode = DoubleArray(NUM_NODES)
-	private val coneNode = DoubleArray(NUM_NODES)
-	private var curThThor = 0.0
-	private var curResCh = 0.0
-	private var curResWa = 0.0
+	private val etaFast = DoubleArray(NUM_VEL_EDGES)
+	private val shFast = DoubleArray(NUM_VEL_EDGES)
+	private val rmomFast = DoubleArray(NUM_VEL_EDGES * 3)
+	private val dminFast = DoubleArray(NUM_VEL_EDGES)
 
-	// DCS score, hold-release memory, weights, landed spheres
-	private val zD = DoubleArray(NUM_NODES)
-	private val zA = DoubleArray(NUM_NODES)
-	private val zCone = DoubleArray(NUM_NODES)
-	private val zSp = DoubleArray(NUM_NODES)
-	private val sInst = DoubleArray(NUM_NODES)
-	private val sEff = DoubleArray(NUM_NODES)
-	private val wInst = DoubleArray(NUM_NODES) { 1.0 }
+	private val etaMed = DoubleArray(NUM_VEL_EDGES)
+	private val shMed = DoubleArray(NUM_VEL_EDGES)
+	private val rmomMed = DoubleArray(NUM_VEL_EDGES * 3)
+	private val dminMed = DoubleArray(NUM_VEL_EDGES)
+
+	private val etaAcc = DoubleArray(NUM_VEL_EDGES)
+
+	private val sFast = DoubleArray(NUM_NODES)
+	private val sMed = DoubleArray(NUM_NODES)
+	private val sAcc = DoubleArray(NUM_NODES)
+	private val cMed = DoubleArray(NUM_NODES)
+	private val dFastN = DoubleArray(NUM_NODES)
+	private val dMedN = DoubleArray(NUM_NODES)
+	private val dAccN = DoubleArray(NUM_NODES)
+	private val uWaistSpin = DoubleArray(1)
+	private val axisMult = DoubleArray(NUM_NODES * 3)
+	private val uAxis = DoubleArray(NUM_NODES * 3)
+	private val pJump = DoubleArray(NUM_NODES)
+	private val oscRatio = DoubleArray(NUM_NODES)
+	private var pLying: Double = 0.0
+	private var tauScaleLie: Double = 1.0
+
+	// DOB-KF per-node state
+	private val rTrue = DoubleArray(NUM_NODES * 9)
+	private val omTrue = DoubleArray(NUM_NODES * 3)
+	private val phiHold = DoubleArray(NUM_NODES * 3)
+	private val phiOsc = DoubleArray(NUM_NODES * 3)
+	private val vOsc = DoubleArray(NUM_NODES * 3)
+	private val phiLp = DoubleArray(NUM_NODES * 3)
+	private val p11 = DoubleArray(NUM_NODES * 3) { P1_MIN }
+	private val p12 = DoubleArray(NUM_NODES * 3)
+	private val p22 = DoubleArray(NUM_NODES * 3)
+	private val rhoOsc = DoubleArray(NUM_NODES * 3)
+	private val rhoHold = DoubleArray(NUM_NODES * 3)
+	private val wStPrev = DoubleArray(NUM_NODES * 3) { 1.0 }
+	private val inDz = BooleanArray(NUM_NODES) { true }
+
+	// DOB-KF per-tick Schur & prediction workspaces
+	private val qOscNode = DoubleArray(NUM_NODES * 3)
+	private val qHoldNode = DoubleArray(NUM_NODES * 3)
+	private val sNode = DoubleArray(NUM_NODES)
+	private val nodeQDistActive = BooleanArray(NUM_NODES)
+	private val rTruePred = DoubleArray(NUM_NODES * 9)
+	private val rTgtArr = DoubleArray(NUM_NODES * 9)
+	private val phiOscPred = DoubleArray(NUM_NODES * 3)
+	private val vOscPred = DoubleArray(NUM_NODES * 3)
+	private val phiHoldPred = DoubleArray(NUM_NODES * 3)
+	private val p11M = DoubleArray(NUM_NODES * 3)
+	private val p12M = DoubleArray(NUM_NODES * 3)
+	private val p22M = DoubleArray(NUM_NODES * 3)
+	private val kTrueArr = DoubleArray(NUM_NODES * 3)
+	private val schurA = DoubleArray(NUM_NODES * 9)
+	private val schurB = DoubleArray(NUM_NODES * 3)
+	private val schurZMsg = DoubleArray(NUM_NODES * 3)
+	private val schurMMsg = DoubleArray(NUM_NODES * 9)
+	private val schurXSol = DoubleArray(NUM_NODES * 3)
+	private val wSumNode = DoubleArray(NUM_NODES)
+	private val edgeWEff = DoubleArray(NUM_NODES)
+
+	// Output state (matrices + unit quaternions)
 	private val curW = DoubleArray(NUM_NODES) { 1.0 }
-	private val mShock = DoubleArray(NUM_NODES)
-	private val omegaEma = DoubleArray(NUM_NODES)
-	private val pSphDispNorm = DoubleArray(NUM_NODES)
-	private val motAgreeEma = DoubleArray(NUM_NODES)
-	private val poseAgreeEma = DoubleArray(NUM_NODES)
-	private val angBodyDeg = DoubleArray(NUM_NODES)
-	private val pLandedPre = DoubleArray(NUM_NODES * 3)
-	private val pLanded = DoubleArray(NUM_NODES * 3)
-	private val wChain = DoubleArray(NUM_NODES)
-
-	// R_body & final qEst output (both matrices + quaternions; zero allocs on readback)
-	private val rBodyPre = DoubleArray(NUM_NODES * 9)
-	private val rBody = DoubleArray(NUM_NODES * 9)
 	private val rEst = DoubleArray(NUM_NODES * 9)
 	private val qMeasX = DoubleArray(NUM_NODES)
 	private val qMeasY = DoubleArray(NUM_NODES)
@@ -328,25 +716,17 @@ class HighDisturbanceTrackerFilter {
 	private val qEstW = DoubleArray(NUM_NODES) { 1.0 }
 	private val slotDamped = BooleanArray(NUM_NODES)
 
-	// IRLS 9x9 Cholesky scratch (reused cleanly for both acc & sph star-graph solves)
-	private val irlsBtWB = DoubleArray(81)
-	private val irlsRhs = DoubleArray(9)
-	private val irlsS = DoubleArray(9)
-	private val irlsSPrev = DoubleArray(9)
-	private val irlsL = DoubleArray(81)
-	private val irlsPred = DoubleArray(13)
-	private val irlsW = DoubleArray(13)
-	private val irlsBw = DoubleArray(13 * 9)
-	private val irlsRw = DoubleArray(13)
-
-	// Vector/SO(3) scratch helpers
-	private val vTmpA = DoubleArray(3)
-	private val vTmpB = DoubleArray(3)
-	private val vTmpC = DoubleArray(3)
-	private val rTmp9 = DoubleArray(9)
-	private val rTmp2_9 = DoubleArray(9)
-	private val qTmp4A = DoubleArray(4)
-	private val qTmp4B = DoubleArray(4)
+	// Scratch buffers (zero alloc)
+	private val wmV = DoubleArray(5)
+	private val wmW = DoubleArray(5)
+	private val tmpM3A = DoubleArray(9)
+	private val tmpM3B = DoubleArray(9)
+	private val tmpM3C = DoubleArray(9)
+	private val tmpLam = DoubleArray(9)
+	private val tmpV3A = DoubleArray(3)
+	private val tmpV3B = DoubleArray(3)
+	private val tmpQ4A = DoubleArray(4)
+	private val tmpQ4B = DoubleArray(4)
 
 	init {
 		reset()
@@ -354,67 +734,48 @@ class HighDisturbanceTrackerFilter {
 
 	fun reset() {
 		lastUpdateNs = 0L
-		resetContinuousState(incrementEpoch = true)
+		hasResetCounter = false
+		lastResetCounter = 0
+		pendingRcReset = false
+		resetContinuousState()
 	}
 
 	fun onYawOrRecenterReset() {
-		lastUpdateNs = 0L
-		resetContinuousState(incrementEpoch = true)
+		if (filtersInitialized) {
+			pendingRcReset = true
+		} else {
+			reset()
+		}
 	}
 
-	private fun resetContinuousState(incrementEpoch: Boolean) {
-		if (incrementEpoch) {
-			epochId++
-		}
+	private fun resetContinuousState() {
 		filtersInitialized = false
-		ringWrite = 0
-		ringCount = 0
-		lastRingPushClockS = -1e9
-		svfXNow.fill(0.0)
-		svfXPrev.fill(0.0)
-		svfY1.fill(0.0)
-		svfV1.fill(0.0)
-		svfY2.fill(0.0)
-		svfV2.fill(0.0)
-		svfOut.fill(0.0)
-		svfD2.fill(0.0)
-		lpfXNow.fill(0.0)
-		lpfXPrev.fill(0.0)
-		lpfY.fill(0.0)
-		lpfV.fill(0.0)
-		vqfHmdY.fill(0.0)
-		vqfHmdZ.fill(0.0)
-		vqfNodeY.fill(0.0)
-		vqfNodeZ.fill(0.0)
-		vFreeH.fill(0.0)
-		pFreeH.fill(0.0)
-		aFreeH.fill(0.0)
-		prevAFreeH.fill(0.0)
-		prevVhmd.fill(0.0)
-		upstreamHoldS.fill(0.0)
-		vAnchor.fill(0.0)
-		prevVAnchor.fill(0.0)
-		aCorr.fill(0.0)
-		prevACorr.fill(0.0)
-		pSph.fill(0.0)
-		vSph.fill(0.0)
-		pFree.fill(0.0)
-		vFree.fill(0.0)
-		vSphSh.fill(0.0)
-		vSphLnd.fill(0.0)
-		prevVSph.fill(0.0)
-		prevVSphLnd.fill(0.0)
-		omegaEma.fill(0.0)
-		pSphDispNorm.fill(0.0)
-		motAgreeEma.fill(0.0)
-		poseAgreeEma.fill(0.0)
-		mShock.fill(0.0)
-		sInst.fill(0.0)
-		sEff.fill(0.0)
-		curRAcc.fill(0.0)
-		curDNode.fill(0.0)
-		coneNode.fill(0.0)
-		wInst.fill(1.0)
+		pendingRcReset = false
+		lastBadTime.fill(-1e9)
+		lastResetTime = clockS
+		okMute.fill(false)
+		okEdges.fill(false)
+		prevPhY = 0.0
+		prevFastVc7.fill(0.0)
+		prevMedVc7.fill(0.0)
+		fastMax.clearAll()
+		medMax.clearAll()
+		svfMax.clearAll()
+		sFast.fill(0.0)
+		sMed.fill(0.0)
+		sAcc.fill(0.0)
+		cMed.fill(0.0)
+		dFastN.fill(0.0)
+		dMedN.fill(0.0)
+		dAccN.fill(0.0)
+		uAxis.fill(0.0)
+		pJump.fill(0.0)
+		oscRatio.fill(0.0)
+		pLying = 0.0
+		tauScaleLie = 1.0
+
+		resetDobKfState()
+
 		curW.fill(1.0)
 		slotDamped.fill(false)
 		for (k in 0 until NUM_NODES) {
@@ -426,11 +787,30 @@ class HighDisturbanceTrackerFilter {
 			qEstY[k] = 0.0
 			qEstZ[k] = 0.0
 			qEstW[k] = 1.0
+			setIdentityMat3(rEst, k * 9)
+			setIdentityMat3(rTrue, k * 9)
+			setIdentityMat3(curRmeas, k * 9)
+			setIdentityMat3(prevRmeas, k * 9)
 		}
 		isActive = false
 		latestMinW = 1.0
 		latestDampedCount = 0
 		latestDampedSlot = -1
+	}
+
+	private fun resetDobKfState() {
+		omTrue.fill(0.0)
+		phiHold.fill(0.0)
+		phiOsc.fill(0.0)
+		vOsc.fill(0.0)
+		phiLp.fill(0.0)
+		p11.fill(P1_MIN)
+		p12.fill(0.0)
+		p22.fill(0.0)
+		rhoOsc.fill(0.0)
+		rhoHold.fill(0.0)
+		wStPrev.fill(1.0)
+		inDz.fill(true)
 	}
 
 	fun isSlotDamped(slot: Int): Boolean = enabled && !pausedForCalibration && slot in 0 until NUM_NODES && slotDamped[slot]
@@ -439,34 +819,17 @@ class HighDisturbanceTrackerFilter {
 
 	fun copyWeights(dst9: DoubleArray) {
 		val len = min(NUM_NODES, dst9.size)
-		for (k in 0 until len) dst9[k] = curW[k]
+		System.arraycopy(curW, 0, dst9, 0, len)
 	}
 
 	fun copyDNodes(dst9: DoubleArray) {
 		val len = min(NUM_NODES, dst9.size)
-		for (k in 0 until len) dst9[k] = curDNode[k]
+		for (k in 0 until len) dst9[k] = max(dFastN[k], dMedN[k])
 	}
 
 	fun copyRAccs(dst9: DoubleArray) {
 		val len = min(NUM_NODES, dst9.size)
-		for (k in 0 until len) dst9[k] = curRAcc[k]
-	}
-
-	internal fun copyVAnchorForTest(dst27: DoubleArray) {
-		val len = min(NUM_NODES * 3, dst27.size)
-		System.arraycopy(vAnchor, 0, dst27, 0, len)
-	}
-
-	internal fun copyDiagDebugForTest(coneDst9: DoubleArray, zSpDst9: DoubleArray, metaDst4: DoubleArray) {
-		val len = min(NUM_NODES, coneDst9.size)
-		System.arraycopy(coneNode, 0, coneDst9, 0, len)
-		System.arraycopy(zSp, 0, zSpDst9, 0, min(NUM_NODES, zSpDst9.size))
-		if (metaDst4.size >= 4) {
-			metaDst4[0] = curThThor
-			metaDst4[1] = curResCh
-			metaDst4[2] = curResWa
-			metaDst4[3] = sphEdgeD[9]
-		}
+		System.arraycopy(sAcc, 0, dst9, 0, len)
 	}
 
 	fun getEffectiveSlotQuat(slot: Int): Quaternion {
@@ -543,7 +906,6 @@ class HighDisturbanceTrackerFilter {
 		val lUa = if (!skeleton.isTrackingLeftArmFromController) skeleton.leftUpperArmTracker else null
 		val rUa = if (!skeleton.isTrackingRightArmFromController) skeleton.rightUpperArmTracker else null
 
-		// Wait safely until active trackers have completed initial reset
 		if (pelvis.needReset ||
 			(sepWaist && waist.needReset) ||
 			chest.needReset ||
@@ -572,19 +934,21 @@ class HighDisturbanceTrackerFilter {
 		}
 
 		val dtS = advanceClockAndCheckDt(nowNs)
-		if (dtS < 0.0) {
-			// Duplicate exact nanosecond tick: apply existing state cleanly without double-stepping
+		if (dtS < -0.5) {
+			// Duplicate nanosecond timestamp: apply existing state without double-stepping
 			applyToSkeletonBones(skeleton)
 			return
 		}
 
+		val topoChanged = filtersInitialized && (lastHasSeparateWaist != sepWaist)
+		val isGap = !filtersInitialized || dtS <= 0.0 || dtS > GAP_RESET_S || topoChanged
+		val isRc = !isGap && pendingRcReset
+		pendingRcReset = false
+
 		hasSeparateWaist = sepWaist
+		lastHasSeparateWaist = sepWaist
 		hasLeftArm = (lUa != null)
 		hasRightArm = (rUa != null)
-		if (lastHasSeparateWaist != hasSeparateWaist) {
-			lastHasSeparateWaist = hasSeparateWaist
-			resetContinuousState(incrementEpoch = true)
-		}
 
 		loadProportionsFromSkeleton(skeleton)
 		loadEdgeLeversFromEstimator(trackerPositionEstimator)
@@ -594,12 +958,12 @@ class HighDisturbanceTrackerFilter {
 		curPh[2] = ph.z.toDouble()
 		IkMath.quatToMat3(qh, curRh, 0)
 		val neckT = skeleton.neckTracker
-		if (neckT != null && isFreshTracker(neckT, nowNs)) {
+		if (neckT != null && isTrackerOkWithin(neckT, nowNs, HARD_STALE_AGE_MS)) {
 			IkMath.quatToMat3(neckT.getRotation(), curRNk, 0)
 		} else {
 			System.arraycopy(curRh, 0, curRNk, 0, 9)
 		}
-		curHmdFresh = isFreshTracker(head, nowNs)
+		curHmdFresh = isTrackerOkWithin(head, nowNs, HARD_STALE_AGE_MS)
 
 		packSlotFromTracker(0, pelvis, autoHeading, 0, nowNs)
 		if (hasSeparateWaist && waist != null) {
@@ -607,6 +971,7 @@ class HighDisturbanceTrackerFilter {
 		} else {
 			copySlotFrom(1, 0)
 			curFresh[1] = false
+			curAgeMs[1] = 1e9
 		}
 		packSlotFromTracker(2, chest, autoHeading, 2, nowNs)
 		packSlotFromTracker(3, lTh, autoHeading, 3, nowNs)
@@ -624,7 +989,7 @@ class HighDisturbanceTrackerFilter {
 			packAbsentSlot(8, copyOrientationSlot = 2)
 		}
 
-		stepCore(dtS)
+		stepCore(dtS = if (isGap) 0.0 else dtS, isGap = isGap, isRc = isRc)
 		isActive = true
 		applyToSkeletonBones(skeleton)
 	}
@@ -645,6 +1010,8 @@ class HighDisturbanceTrackerFilter {
 		hasRightArmFlag: Boolean = true,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 		proportions12: DoubleArray? = null,
+		ageMs9: DoubleArray? = null,
+		resetCounter: Int? = null,
 	) {
 		if (!enabled || pausedForCalibration) {
 			slotDamped.fill(false)
@@ -670,21 +1037,33 @@ class HighDisturbanceTrackerFilter {
 			uaLen = proportions12[11]
 		}
 
-		val resetDueToGap = !filtersInitialized || dtS <= 0.0 || dtS > GAP_RESET_S || lastHasSeparateWaist != hasSeparateWaistFlag
+		val topoChanged = filtersInitialized && (lastHasSeparateWaist != hasSeparateWaistFlag)
+		val isGap = !filtersInitialized || dtS <= 0.0 || dtS > GAP_RESET_S || topoChanged
+		var rcJump = false
+		if (resetCounter != null) {
+			if (hasResetCounter && resetCounter != lastResetCounter) {
+				rcJump = true
+			}
+			lastResetCounter = resetCounter
+			hasResetCounter = true
+		}
+		val isRc = !isGap && (pendingRcReset || rcJump)
+		pendingRcReset = false
+
 		hasSeparateWaist = hasSeparateWaistFlag
+		lastHasSeparateWaist = hasSeparateWaist
 		hasLeftArm = hasLeftArmFlag
 		hasRightArm = hasRightArmFlag
-		if (resetDueToGap) {
-			if (filtersInitialized) {
-				resetContinuousState(incrementEpoch = true)
-			}
-		}
-		lastHasSeparateWaist = hasSeparateWaist
 
 		loadEdgeLeversFromEstimator(trackerPositionEstimator)
 
-		val dtUse = if (!filtersInitialized) 0.0 else dtS.coerceIn(1e-6, GAP_RESET_S)
-		clockS += dtUse
+		if (isGap) {
+			if (filtersInitialized) {
+				clockS += if (dtS > 0.0) dtS else 1.0
+			}
+		} else {
+			clockS += dtS
+		}
 
 		curPh[0] = pHmd.x.toDouble()
 		curPh[1] = pHmd.y.toDouble()
@@ -706,6 +1085,7 @@ class HighDisturbanceTrackerFilter {
 			IkMath.quatToMat3(qMeasX[k], qMeasY[k], qMeasZ[k], qMeasW[k], curRmeas, k * 9)
 
 			val f = if (fresh9 != null) fresh9[k] else true
+			val age = if (ageMs9 != null) ageMs9[k] else 0.0
 			val active = when (k) {
 				1 -> hasSeparateWaist
 				7 -> hasLeftArm
@@ -713,6 +1093,7 @@ class HighDisturbanceTrackerFilter {
 				else -> true
 			}
 			curFresh[k] = active && f
+			curAgeMs[k] = if (active) age else 1e9
 			val aOff = k * 3
 			if (curFresh[k]) {
 				curAw[aOff] = aWorld9x3[aOff]
@@ -727,11 +1108,12 @@ class HighDisturbanceTrackerFilter {
 		if (!hasSeparateWaist) {
 			copySlotFrom(1, 0)
 			curFresh[1] = false
+			curAgeMs[1] = 1e9
 		}
 		if (!hasLeftArm) packAbsentSlot(7, copyOrientationSlot = 2)
 		if (!hasRightArm) packAbsentSlot(8, copyOrientationSlot = 2)
 
-		stepCore(dtUse)
+		stepCore(dtS = if (isGap) 0.0 else dtS, isGap = isGap, isRc = isRc)
 		isActive = true
 	}
 
@@ -741,9 +1123,9 @@ class HighDisturbanceTrackerFilter {
 			return 0.0
 		}
 		val rawDt = (nowNs - lastUpdateNs) * 1e-9
-		if (rawDt < 0.0 || rawDt > GAP_RESET_S) {
-			resetContinuousState(incrementEpoch = true)
+		if (rawDt < 0.0) {
 			lastUpdateNs = nowNs
+			clockS += 1.0
 			return 0.0
 		}
 		if (rawDt < 1e-6) {
@@ -754,10 +1136,10 @@ class HighDisturbanceTrackerFilter {
 		return rawDt
 	}
 
-	private fun isFreshTracker(tracker: Tracker, nowNs: Long): Boolean {
+	private fun isTrackerOkWithin(tracker: Tracker, nowNs: Long, maxAgeMs: Double): Boolean {
 		if (tracker.status != TrackerStatus.OK) return false
 		val ldt = tracker.lastDataTickNs
-		return ldt <= 0L || (nowNs - ldt) * 1e-6 <= MAX_PACKET_AGE_MS
+		return ldt <= 0L || (nowNs - ldt) * 1e-6 <= maxAgeMs
 	}
 
 	private fun packSlotFromTracker(
@@ -767,8 +1149,13 @@ class HighDisturbanceTrackerFilter {
 		yawSlot: Int,
 		nowNs: Long,
 	) {
-		val f = isFreshTracker(tracker, nowNs)
+		val statusOk = (tracker.status == TrackerStatus.OK)
+		val ldt = tracker.lastDataTickNs
+		val ageMs = if (ldt <= 0L) 0.0 else max(0.0, (nowNs - ldt) * 1e-6)
+		val f = statusOk && ageMs <= HARD_STALE_AGE_MS
 		curFresh[slot] = f
+		curAgeMs[slot] = if (statusOk) ageMs else 1e9
+
 		val qBase = tracker.getRotation()
 		val yawRad = if (ah != null && ah.isApplyingLive()) ah.getAppliedYawRad(yawSlot) else 0f
 		val qFinal = if (abs(yawRad) > 1e-5f) {
@@ -803,6 +1190,7 @@ class HighDisturbanceTrackerFilter {
 			var az = aw.z.toDouble()
 			if (!ax.isFinite() || !ay.isFinite() || !az.isFinite()) {
 				curFresh[slot] = false
+				curAgeMs[slot] = 1e9
 				curAw[aOff] = 0.0
 				curAw[aOff + 1] = 0.0
 				curAw[aOff + 2] = 0.0
@@ -837,6 +1225,7 @@ class HighDisturbanceTrackerFilter {
 
 	private fun packAbsentSlot(slot: Int, copyOrientationSlot: Int) {
 		curFresh[slot] = false
+		curAgeMs[slot] = 1e9
 		qMeasX[slot] = qMeasX[copyOrientationSlot]
 		qMeasY[slot] = qMeasY[copyOrientationSlot]
 		qMeasZ[slot] = qMeasZ[copyOrientationSlot]
@@ -908,47 +1297,26 @@ class HighDisturbanceTrackerFilter {
 			)
 		}
 
-		// Local offsets relative to each bone's proximal head joint (exact corpus_calibration match)
-		val u1Off = 6
-		val u2Off = 12
-		val u3Off = 18
-		localOffs[0] = 0.5 * ((-wh - uEdge[u2Off + 0]) + (wh - uEdge[u3Off + 0]))
-		localOffs[1] = 0.5 * ((-hiLen - uEdge[u2Off + 1]) + (-hiLen - uEdge[u3Off + 1]))
-		localOffs[2] = 0.5 * (-uEdge[u2Off + 2] - uEdge[u3Off + 2])
-
-		localOffs[3] = -uEdge[u1Off + 0]
-		localOffs[4] = -uEdge[u1Off + 1]
-		localOffs[5] = -uEdge[u1Off + 2]
-
 		val chUx: Double
 		val chUy: Double
 		val chUz: Double
 		if (hasSeparateWaist) {
+			val u1Off = 6
 			chUx = uEdge[u1Off + 3]
 			chUy = uEdge[u1Off + 4]
 			chUz = uEdge[u1Off + 5]
 		} else {
 			val u8Off = 8 * 6
+			val midWaOffset = max(0.0, min(0.40, 0.5 * (waLen + lCh)) - 0.5 * lCh)
 			chUx = uEdge[u8Off + 3]
-			chUy = uEdge[u8Off + 4] + 0.5 * waLen
+			chUy = uEdge[u8Off + 4] + midWaOffset
 			chUz = uEdge[u8Off + 5]
 		}
-		localOffs[6] = -chUx
-		localOffs[7] = -chLen - chUy
-		localOffs[8] = -chUz
-
-		// Exact CHEST IMU -> C7 top-neck joint center vector
 		uChTop[0] = chUx
 		uChTop[1] = lCh + chUy
 		uChTop[2] = chUz
 
-		for (k in 3 until NUM_NODES) {
-			val uOff = (k - 1) * 6 + 3
-			val dstOff = k * 3
-			localOffs[dstOff + 0] = -uEdge[uOff + 0]
-			localOffs[dstOff + 1] = -uEdge[uOff + 1]
-			localOffs[dstOff + 2] = -uEdge[uOff + 2]
-		}
+		rebuildNodeIncidentTable()
 	}
 
 	private fun setNominalEdge(e: Int, px: Double, py: Double, pz: Double, cx: Double, cy: Double, cz: Double) {
@@ -961,1481 +1329,1518 @@ class HighDisturbanceTrackerFilter {
 		uEdge[o + 5] = cz
 	}
 
-	private fun stepCore(dtS: Double) {
-		curFreshMask = 0
-		for (k in 0 until NUM_NODES) {
-			if (curFresh[k]) curFreshMask = curFreshMask or (1 shl k)
+	private fun rebuildNodeIncidentTable() {
+		nodeIncCount.fill(0)
+		for (ei in 0 until NUM_KIN_EDGES) {
+			if (!hasSeparateWaist && (ei == 0 || ei == 1)) continue
+			val p = EDGE_P[ei]
+			val c = EDGE_C[ei]
+			val uOff = ei * 6
+			if (p != 2 || (ei != 6 && ei != 7)) {
+				addNodeIncEdge(p, ei, c, uEdge[uOff + 0], uEdge[uOff + 1], uEdge[uOff + 2])
+			}
+			addNodeIncEdge(c, ei, p, -uEdge[uOff + 3], -uEdge[uOff + 4], -uEdge[uOff + 5])
 		}
-		if (curHmdFresh) curFreshMask = curFreshMask or (1 shl 9)
+		addNodeIncEdge(2, 9, -1, uChTop[0], uChTop[1], uChTop[2])
+	}
 
-		// 1. Raw strict FK joint centers & IMU world positions
-		computeStrictRawFk()
+	private fun addNodeIncEdge(k: Int, ei: Int, nb: Int, ux: Double, uy: Double, uz: Double) {
+		val idx = nodeIncCount[k]
+		val slot = k * 4 + idx
+		nodeIncEdge[slot] = ei
+		nodeIncNb[slot] = nb
+		val inv = 1.0 / max(sqrt(ux * ux + uy * uy + uz * uz), 0.08)
+		val uOff = slot * 3
+		nodeIncUHat[uOff + 0] = ux * inv
+		nodeIncUHat[uOff + 1] = uy * inv
+		nodeIncUHat[uOff + 2] = uz * inv
+		nodeIncCount[k] = idx + 1
+	}
 
-		// Pack SVF4 input (p_c7 + aw + R_meas) and 8 Hz LPF input (ph + raw_joints)
-		System.arraycopy(curPc7, 0, svfXNow, 0, 3)
-		System.arraycopy(curAw, 0, svfXNow, 3, NUM_NODES * 3)
-		System.arraycopy(curRmeas, 0, svfXNow, 30, NUM_NODES * 9)
+	private fun computePc7() {
+		curPc7[0] = curPh[0] + curRh[2] * headShift - curRNk[1] * neckLen
+		curPc7[1] = curPh[1] + curRh[5] * headShift - curRNk[4] * neckLen
+		curPc7[2] = curPh[2] + curRh[8] * headShift - curRNk[7] * neckLen
+	}
 
-		System.arraycopy(curPh, 0, lpfXNow, 0, 3)
-		System.arraycopy(curJointsRaw, 0, lpfXNow, 3, NUM_NODES * 3)
+	private fun stepCore(dtS: Double, isGap: Boolean, isRc: Boolean) {
+		computePc7()
 
-		if (!filtersInitialized) {
-			initializeFiltersAndBuffers()
+		if (isGap || isRc) {
+			val resetWasInitial = !filtersInitialized
 			filtersInitialized = true
+
+			lastResetTime = clockS
+			if (resetWasInitial) {
+				lastBadTime.fill(-1e9)
+			} else {
+				lastBadTime.fill(clockS)
+			}
+			updateStaleMuteMask()
+
+			// Reset all causal frontend filter banks to bumpless span-boot init
+			fastAw.resetSpan(curAw, 0, clockS)
+			fastVi.resetSpan(fastAw.y, 0, clockS)
+			fastR.resetSpan(curRmeas, 0, clockS)
+			fastDrLp.resetSpan(fastR.v, 0, clockS)
+			fastC7.resetSpan(curPc7, 0, clockS)
+			fastVc7Lp.resetSpan(fastC7.v, 0, clockS)
+			System.arraycopy(fastC7.v, 0, prevFastVc7, 0, 3)
+
+			medAw.resetSpan(curAw, 0, clockS)
+			medVi.resetSpan(medAw.y, 0, clockS)
+			medR.resetSpan(curRmeas, 0, clockS)
+			medDrLp.resetSpan(medR.v, 0, clockS)
+			medC7.resetSpan(curPc7, 0, clockS)
+			medVc7Lp.resetSpan(medC7.v, 0, clockS)
+			System.arraycopy(medC7.v, 0, prevMedVc7, 0, 3)
+
+			svfAw.resetSpan(curAw, 0, clockS)
+			svfR.resetSpan(curRmeas, 0, clockS)
+			svfC7.resetSpan(curPc7, 0, clockS)
+
+			fastMax.clearAll()
+			medMax.clearAll()
+			svfMax.clearAll()
+			for (k in 0 until NUM_NODES) {
+				fastMax.push(k, clockS, 0.0)
+				fastMax.push(NUM_NODES + k, clockS, 0.0)
+				medMax.push(k, clockS, 0.0)
+				medMax.push(NUM_NODES + k, clockS, 0.0)
+				svfMax.push(k, clockS, 0.0)
+			}
+			fastMax.push(18, clockS, 0.0)
+			fastMax.push(19, clockS, 0.0)
+			medMax.push(18, clockS, 0.0)
+			medMax.push(19, clockS, 0.0)
+			svfMax.push(9, clockS, 0.0)
+
+			om14.fill(0.0)
+			omCleanLp.resetSpan(om14, 0, clockS)
+			omLfCrit2.resetSpan(om14, 0, clockS)
+			arc14Norm.fill(0.0)
+			arc14Lp.resetSpan(arc14Norm, 0, clockS)
+			net14Lp.resetSpan(om14, 0, clockS)
+
+			pLyingBuf[0] = computeRawLyingProb(zeroAccel = true)
+			pLyingLp.resetSpan(pLyingBuf, 0, clockS)
+			pLying = pLyingLp.y[0].coerceIn(0.0, 1.0)
+			tauScaleLie = 1.0 / (1.0 + 14.0 * smoothstep((pLying - 0.35) / 0.30))
+
+			for (k in 0 until NUM_NODES) {
+				val o = k * 3
+				aNormBuf[k] = norm3(curAw, o)
+			}
+			aLpBank.resetSpan(aNormBuf, 0, clockS)
+			vyRawBuf[0] = if (!isGap && dtS > 0.0 && dtS <= 0.14) {
+				abs(curPh[1] - prevPhY) / dtS.coerceIn(1e-4, 0.15)
+			} else {
+				0.0
+			}
+			vyLpBank.resetSpan(vyRawBuf, 0, clockS)
+			for (k in 0 until NUM_NODES) {
+				pJumpRaw[k] = max((aLpBank.y[k] - 1.5) / 2.5, (vyLpBank.y[0] - 0.35) / 0.50).coerceIn(0.0, 1.0)
+			}
+			pJumpPeak.resetTo(pJumpRaw)
+			svfRaw.fill(0.0)
+			svfHoldPeak.resetTo(svfRaw)
+
+			sFast.fill(0.0)
+			sMed.fill(0.0)
+			sAcc.fill(0.0)
+			cMed.fill(0.0)
+			dFastN.fill(0.0)
+			dMedN.fill(0.0)
+			dAccN.fill(0.0)
+			uAxis.fill(0.0)
+			pJump.fill(0.0)
+			oscRatio.fill(0.0)
+
+			if (isGap) {
+				resetDobKfState()
+				for (k in 0 until NUM_NODES) {
+					val mOff = k * 9
+					System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+					System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
+					qEstX[k] = qMeasX[k]
+					qEstY[k] = qMeasY[k]
+					qEstZ[k] = qMeasZ[k]
+					qEstW[k] = qMeasW[k]
+					curW[k] = 1.0
+					slotDamped[k] = false
+				}
+				if (!hasSeparateWaist) {
+					applyVirtual6TWaist()
+				}
+				latestMinW = 1.0
+				latestDampedCount = 0
+				latestDampedSlot = -1
+			} else {
+				// Bumpless transport across discrete reset_counter / yaw reset jump
+				handleResetCounterTransition()
+			}
+
+			System.arraycopy(curRmeas, 0, prevRmeas, 0, NUM_NODES * 9)
+			prevPhY = curPh[1]
 			return
 		}
 
-		// 2. Step continuous variable-dt causal SVF4 (fc = 3.0 Hz) -> r_acc[0..8]
-		stepSvf4(dtS)
-		computeJointCenterRAcc()
+		// Normal continuous frame step
+		updateStaleMuteMask()
+		stepFrontend(dtS)
+		stepDobKf(dtS)
 
-		// 3. Step 8 Hz causal Butterworth-2 LPF + analytical velocities
-		stepLpf2AndVel(dtS)
+		System.arraycopy(curRmeas, 0, prevRmeas, 0, NUM_NODES * 9)
+		prevPhY = curPh[1]
+	}
 
-		// 4. V2 Pass-1 HMD-anchor VQF -> free stream -> push/eval D2_B2 -> upstream hold DAG v_anchor
-		stepB2VqfHmd(dtS)
+	private fun updateStaleMuteMask() {
 		for (k in 0 until NUM_NODES) {
-			val o = k * 3
-			if (curFresh[k]) {
-				// run_b2_vqf_observer returns g_err = -z, so a_free_h = aw - g_err = aw + z
-				aFreeH[o] = curAw[o] + vqfHmdZ[0]
-				aFreeH[o + 1] = curAw[o + 1]
-				aFreeH[o + 2] = curAw[o + 2] + vqfHmdZ[1]
+			val okRaw = curFresh[k] && curAgeMs[k] >= -0.5 && curAgeMs[k] <= MAX_PACKET_AGE_MS
+			if (!okRaw) {
+				lastBadTime[k] = clockS
+			}
+		}
+		val warmOk = (clockS - lastResetTime) >= WARMUP_S
+		for (k in 0 until NUM_NODES) {
+			okMute[k] = warmOk && ((clockS - lastBadTime[k]) > MUTE_S)
+		}
+		for (ei in 0 until NUM_KIN_EDGES) {
+			okEdges[ei] = if (!hasSeparateWaist && (ei == 0 || ei == 1)) {
+				false
+			} else if (hasSeparateWaist && ei == 8) {
+				okMute[0] && okMute[2] && okMute[1]
 			} else {
-				aFreeH[o] = 0.0
-				aFreeH[o + 1] = 0.0
-				aFreeH[o + 2] = 0.0
+				okMute[EDGE_P[ei]] && okMute[EDGE_C[ei]]
 			}
 		}
-		stepLeakyVelStream(
-			dtS = dtS,
-			tauLeak = FREE_TAU,
-			nStreams = NUM_NODES,
-			aCur = aFreeH,
-			aPrev = prevAFreeH,
-			vAnchorCur = lpfV, // v_hmd across all 9 nodes for Pass-1 DAG evaluation
-			vAnchorPrev = prevVhmd,
-			broadcastAnchor = true,
-			vState = vFreeH,
-			pState = pFreeH,
-			vPrevOut = null,
-		)
-		System.arraycopy(aFreeH, 0, prevAFreeH, 0, NUM_NODES * 3)
+		okEdges[9] = okMute[2] && curHmdFresh
+	}
 
-		// Lookup 0.375 s & 0.75 s lags from ring before pushing current sample
-		val lagIdx375 = findLagIndex(HALF_WINDOW_S)
-		val lagIdx750 = findLagIndex(WINDOW_S)
-		val vOkD2 = checkD2Validity(lagIdx375, lagIdx750)
+	private fun stepFrontend(dtS: Double) {
+		val dtC = dtS.coerceIn(1e-4, GAP_RESET_S)
 
-		// Compute D2_B2 Pass-1 edge contradictions for strictly upstream DAG weights
-		if (vOkD2) {
-			evalD2SphereEdges(lagIdx375, lagIdx750, usePass1FreeH = true, outEdges = sphEdgeDH)
-		} else {
-			sphEdgeDH.fill(0.0)
+		// 1. Fast Band (14 Hz, 60 ms)
+		fastAw.step(curAw, 0, clockS, dtS)
+		fastVi.step(fastAw.y, 0, clockS, dtS)
+		fastR.step(curRmeas, 0, clockS, dtS)
+		fastDrLp.step(fastR.v, 0, clockS, dtS)
+		for (i in 0 until NUM_NODES * 9) {
+			fastDrHp[i] = fastR.v[i] - fastDrLp.y[i]
 		}
-		computeVAnchorDag(dtS)
-
-		// 5. V2 Pass-2 Clean-Parent VQF -> sphere, free, and thigh-immune shin streams
-		stepB2VqfMulti(dtS)
-		for (k in 0 until NUM_NODES) {
-			val o = k * 3
-			val zo = k * 2
-			if (curFresh[k]) {
-				aCorr[o] = curAw[o] + vqfNodeZ[zo]
-				aCorr[o + 1] = curAw[o + 1]
-				aCorr[o + 2] = curAw[o + 2] + vqfNodeZ[zo + 1]
-			} else {
-				aCorr[o] = 0.0
-				aCorr[o + 1] = 0.0
-				aCorr[o + 2] = 0.0
-			}
-		}
-		// Note: run_b2_vqf_observer returns g_err = -z, and a_corr = aw - g_err = aw + z (see dcs_sphere_solver.py line 235!)
-		stepLeakyVelStream(
-			dtS = dtS,
-			tauLeak = LEAKY_TAU,
-			nStreams = NUM_NODES,
-			aCur = aCorr,
-			aPrev = prevACorr,
-			vAnchorCur = vAnchor,
-			vAnchorPrev = prevVAnchor,
-			broadcastAnchor = false,
-			vState = vSph,
-			pState = pSph,
-			vPrevOut = prevVSph,
-		)
-		stepLeakyVelStream(
-			dtS = dtS,
-			tauLeak = FREE_TAU,
-			nStreams = NUM_NODES,
-			aCur = aCorr,
-			aPrev = prevACorr,
-			vAnchorCur = vAnchor,
-			vAnchorPrev = prevVAnchor,
-			broadcastAnchor = false,
-			vState = vFree,
-			pState = pFree,
-			vPrevOut = null,
-		)
-		stepShinHipAnchoredVelocity(dtS)
-
-		// Evaluate Pass-2 D2_B2 sphere disagreement & displacement magnitude over 0.75 s
-		if (vOkD2) {
-			evalD2SphereEdges(lagIdx375, lagIdx750, usePass1FreeH = false, outEdges = sphEdgeD)
-			sphEdgeD[6] = max(0.0, sphEdgeD[6] - 0.05)
-			sphEdgeD[7] = max(0.0, sphEdgeD[7] - 0.05)
-			solveNodeSphereDisagreement()
-		} else {
-			sphEdgeD.fill(0.0)
-			curDNode.fill(0.0)
-		}
-
-		// p_sph_disp_norm over 0.75 s lookback in same epoch
-		val dispLag = findSameEpochLagOrEarliest(lagIdx750)
-		if (dispLag >= 0) {
-			val pOff = dispLag * NUM_NODES * 3
-			for (k in 0 until NUM_NODES) {
-				val o = k * 3
-				val dx = pSph[o] - ringPsph[pOff + o]
-				val dy = pSph[o + 1] - ringPsph[pOff + o + 1]
-				val dz = pSph[o + 2] - ringPsph[pOff + o + 2]
-				pSphDispNorm[k] = sqrt(dx * dx + dy * dy + dz * dz)
-			}
-		} else {
-			pSphDispNorm.fill(0.0)
-		}
-
-		// Push current sample to ring buffer if >= 1.9 ms elapsed since last push
-		if (clockS - lastRingPushClockS >= RING_MIN_PUSH_DT_S || ringCount == 0) {
-			pushRingSample()
-		}
-
-		// Update angular speed EMA
-		val aOm = 1.0 - exp(-dtS / 0.12)
-		val invDtO = 1.0 / max(dtS, 1e-3)
-		for (k in 0 until NUM_NODES) {
-			val omInst = geodesicDegMat3(curRmeas, k * 9, prevRmeas, k * 9) * invDtO
-			omegaEma[k] += aOm * (omInst - omegaEma[k])
-		}
-
-		// 6. Step 2: Geometry cones + spine curvature + instantaneous score S_inst -> w_inst
-		computeGeometryAndConeStrain()
-		computeInstantaneousScoresAndWeights(dtS)
-
-		// First pass landed sphere + R_body_pre (no hold-memory feedback) for pose settlement check
-		System.arraycopy(vSph, 0, vSphLnd, 0, NUM_NODES * 3)
-		updateLandedSphere(dtS, wInst, vSphLnd, prevVSph, pLandedPre)
-		solveRBody(pLandedPre, wInst, rBodyPre)
-		for (k in 0 until NUM_NODES) {
-			angBodyDeg[k] = geodesicDegMat3(curRmeas, k * 9, rBodyPre, k * 9)
-		}
-
-		// 7. Step 3: Hold-release memory & final DCS trust weights w[0..8]
-		computeHoldWeights(dtS)
-
-		// 8. Step 4: Thigh-immune landed sphere + R_body + slerp(R_body, R_meas, w)
-		System.arraycopy(vSph, 0, vSphLnd, 0, NUM_NODES * 3)
-		val w3Sq = curW[3] * curW[3]
-		val w4Sq = curW[4] * curW[4]
-		val o5 = 5 * 3
-		val o6 = 6 * 3
+		fastC7.step(curPc7, 0, clockS, dtS)
+		fastVc7Lp.step(fastC7.v, 0, clockS, dtS)
 		for (c in 0 until 3) {
-			vSphLnd[o5 + c] = w3Sq * vSph[o5 + c] + (1.0 - w3Sq) * vSphSh[c]
-			vSphLnd[o6 + c] = w4Sq * vSph[o6 + c] + (1.0 - w4Sq) * vSphSh[3 + c]
+			fastVc7Hp[c] = fastC7.v[c] - fastVc7Lp.y[c]
 		}
-		updateLandedSphere(dtS, curW, vSphLnd, prevVSphLnd, pLanded)
-		solveRBody(pLanded, curW, rBody)
+		for (k in 0 until NUM_NODES) {
+			val o = k * 3
+			fastMax.push(k, clockS, norm3(fastAw.y, o))
+			fastMax.push(NUM_NODES + k, clockS, norm3(fastVi.y, o))
+		}
+		fastMax.push(18, clockS, norm3(fastVc7Hp, 0))
+		val ac7Fast = if (dtS > 1e-4 && dtS < GAP_RESET_S) {
+			val dx = fastC7.v[0] - prevFastVc7[0]
+			val dy = fastC7.v[1] - prevFastVc7[1]
+			val dz = fastC7.v[2] - prevFastVc7[2]
+			min(40.0, sqrt(dx * dx + dy * dy + dz * dz) / dtS)
+		} else {
+			0.0
+		}
+		System.arraycopy(fastC7.v, 0, prevFastVc7, 0, 3)
+		fastMax.push(19, clockS, ac7Fast)
 
-		var minW = 1.0
+		computeVelBandEdges(
+			dRhp = fastDrHp,
+			vi = fastVi.y,
+			vc7Hp = fastVc7Hp,
+			maxOut = fastMax.out,
+			rMomOut = rmomFast,
+			dMinOut = dminFast,
+			etaOut = etaFast,
+			shareOut = shFast,
+		)
+
+		// 14 Hz world angular velocity + low-pass + 2.2 Hz limb band + oscillation ratio
+		for (k in 0 until NUM_NODES) {
+			val mOff = k * 9
+			val o = k * 3
+			val dR = fastR.v
+			val rm = curRmeas
+			om14[o + 0] = dR[mOff + 6] * rm[mOff + 3] + dR[mOff + 7] * rm[mOff + 4] + dR[mOff + 8] * rm[mOff + 5]
+			om14[o + 1] = dR[mOff + 0] * rm[mOff + 6] + dR[mOff + 1] * rm[mOff + 7] + dR[mOff + 2] * rm[mOff + 8]
+			om14[o + 2] = dR[mOff + 3] * rm[mOff + 0] + dR[mOff + 4] * rm[mOff + 1] + dR[mOff + 5] * rm[mOff + 2]
+			arc14Norm[k] = norm3(om14, o)
+		}
+		omCleanLp.step(om14, 0, clockS, dtS)
+		omLfCrit2.step(om14, 0, clockS, dtS)
+		arc14Lp.step(arc14Norm, 0, clockS, dtS)
+		net14Lp.step(om14, 0, clockS, dtS)
+		for (k in 0 until NUM_NODES) {
+			val arc = arc14Lp.y[k]
+			val net = norm3(net14Lp.y, k * 3)
+			val rev = ((arc - 1.15 * net) / (net + 0.50)).coerceIn(0.0, 1.0)
+			oscRatio[k] = (rev * smoothstep((arc - 1.20) / 1.00)).coerceIn(0.0, 1.0)
+		}
+
+		// 2. Medium Band (8 Hz, 300 ms)
+		medAw.step(curAw, 0, clockS, dtS)
+		medVi.step(medAw.y, 0, clockS, dtS)
+		medR.step(curRmeas, 0, clockS, dtS)
+		medDrLp.step(medR.v, 0, clockS, dtS)
+		for (i in 0 until NUM_NODES * 9) {
+			medDrHp[i] = medR.v[i] - medDrLp.y[i]
+		}
+		medC7.step(curPc7, 0, clockS, dtS)
+		medVc7Lp.step(medC7.v, 0, clockS, dtS)
+		for (c in 0 until 3) {
+			medVc7Hp[c] = medC7.v[c] - medVc7Lp.y[c]
+		}
+		for (k in 0 until NUM_NODES) {
+			val o = k * 3
+			medMax.push(k, clockS, norm3(medAw.y, o))
+			medMax.push(NUM_NODES + k, clockS, norm3(medVi.y, o))
+		}
+		medMax.push(18, clockS, norm3(medVc7Hp, 0))
+		val ac7Med = if (dtS > 1e-4 && dtS < GAP_RESET_S) {
+			val dx = medC7.v[0] - prevMedVc7[0]
+			val dy = medC7.v[1] - prevMedVc7[1]
+			val dz = medC7.v[2] - prevMedVc7[2]
+			min(40.0, sqrt(dx * dx + dy * dy + dz * dz) / dtS)
+		} else {
+			0.0
+		}
+		System.arraycopy(medC7.v, 0, prevMedVc7, 0, 3)
+		medMax.push(19, clockS, ac7Med)
+
+		computeVelBandEdges(
+			dRhp = medDrHp,
+			vi = medVi.y,
+			vc7Hp = medVc7Hp,
+			maxOut = medMax.out,
+			rMomOut = rmomMed,
+			dMinOut = dminMed,
+			etaOut = etaMed,
+			shareOut = shMed,
+		)
+
+		// 3. Slow Force Band (3 Hz SVF4)
+		svfAw.step(curAw, 0, clockS, dtS)
+		svfR.step(curRmeas, 0, clockS, dtS)
+		svfC7.step(curPc7, 0, clockS, dtS)
+		for (k in 0 until NUM_NODES) {
+			svfMax.push(k, clockS, norm3(svfAw.y2, k * 3))
+		}
+		svfMax.push(9, clockS, min(40.0, norm3(svfC7.a2Out, 0)))
+		computeAccBandEdges()
+
+		// 4. Star-graph L1 coordinate descent blame isolation
+		solveStarCd(etaFast, shFast, leafGateThr = 0.05, sOut = sFast)
+		solveStarCd(etaMed, shMed, leafGateThr = 0.05, sOut = sMed)
+		solveStarCd(etaAcc, shFast, leafGateThr = 0.25, sOut = sAcc)
+
+		// 5. Smooth lying posture p_lying in [0, 1]
+		pLyingBuf[0] = computeRawLyingProb(zeroAccel = false)
+		pLyingLp.step(pLyingBuf, 0, clockS, dtS)
+		pLying = pLyingLp.y[0].coerceIn(0.0, 1.0)
+		val gLieTorso = 1.0 - smoothstep((pLying - 0.50) / 0.22)
+		val lieLimbMult = 1.0 + 1.8 * smoothstep((pLying - 0.45) / 0.30)
+		tauScaleLie = 1.0 / (1.0 + 14.0 * smoothstep((pLying - 0.35) / 0.30))
+
+		// 6. Gated spinal differential spin detector for 9T WAIST (node 1)
+		var uWs = 0.0
+		if (hasSeparateWaist && okMute[0] && okMute[1] && okMute[2]) {
+			val om0 = arc14Norm[0] * RAD_TO_DEG
+			val om1 = arc14Norm[1] * RAD_TO_DEG
+			val om2 = arc14Norm[2] * RAD_TO_DEG
+			val df0 = sFast[0] / DEADZONE_FAST[0]
+			val df2 = sFast[2] / DEADZONE_FAST[2]
+			if (om1 > max(om0, om2) + 60.0 && etaFast[0] > 0.04 && etaFast[1] > 0.04 && df0 < 1.0 && df2 < 1.0) {
+				val dx = om14[3] - 0.5 * (om14[0] + om14[6])
+				val dy = om14[4] - 0.5 * (om14[1] + om14[7])
+				val dz = om14[5] - 0.5 * (om14[2] + om14[8])
+				val diffWaDeg = sqrt(dx * dx + dy * dy + dz * dz) * RAD_TO_DEG
+				val d0Wspin = 145.0 + 100.0 * pLying
+				uWs = max(0.0, diffWaDeg - d0Wspin) / 55.0
+			}
+		}
+		uWaistSpin[0] = uWs
+
+		// 7. Leaky sub-threshold CUSUM on medium band (tau = 0.35 s) + deadzone normalization
+		val decC = exp(-dtS / 0.35)
+		for (k in 0 until NUM_NODES) {
+			val dfk = sFast[k] / DEADZONE_FAST[k]
+			val dmk = sMed[k] / DEADZONE_MED[k]
+			val dak = sAcc[k] / DEADZONE_ACC[k]
+			val ck = (decC * cMed[k] + (dmk - 0.78) * dtS / 0.18).coerceIn(0.0, 2.5)
+			cMed[k] = ck
+			val ldiv = if (k >= 3) lieLimbMult else 1.0
+			dFastN[k] = dfk / ldiv
+			dMedN[k] = max(dmk, ck) / ldiv
+			dAccN[k] = dak / ldiv
+		}
+
+		// 8. Body-frame 3-axis directional contradiction multiplier (applied before deadzone)
+		computeAxisWeightsDual()
+		if (hasSeparateWaist) {
+			val uImp1 = hypot(
+				max(0.0, (dFastN[1] - 1.0) / 0.45),
+				max(0.0, (dAccN[1] - 1.0) / 0.45),
+			)
+			val uMed1 = max(0.0, dMedN[1] - 1.0) / 0.38
+			if (uWs > max(uImp1, uMed1)) {
+				axisMult[3] = 1.0
+				axisMult[4] = 1.0
+				axisMult[5] = 1.0
+			}
+		}
+
+		for (k in 0 until NUM_NODES) {
+			val gPost = if (k < 3) gLieTorso else 1.0
+			val o = k * 3
+			val dfk = dFastN[k]
+			val dmk = dMedN[k]
+			val dak = dAccN[k]
+			for (a in 0 until 3) {
+				val am = axisMult[o + a]
+				val uImpA = hypot(
+					max(0.0, (dfk * am - 1.0) / 0.45),
+					max(0.0, (dak * (0.35 + 0.65 * am) - 1.0) / 0.45),
+				)
+				val uMedA = max(0.0, dmk * am - 1.0) / 0.38
+				var ua = hypot(uImpA, uMedA)
+				if (k == 1 && hasSeparateWaist) {
+					ua = hypot(ua, uWs)
+				}
+				uAxis[o + a] = ua * gPost
+			}
+		}
+
+		// 9. Trunk-confirmed zero-sphere jump indicator p_jump
+		for (k in 0 until NUM_NODES) {
+			aNormBuf[k] = norm3(curAw, k * 3)
+		}
+		aLpBank.step(aNormBuf, 0, clockS, dtS)
+		vyRawBuf[0] = if (dtS <= 0.14) abs(curPh[1] - prevPhY) / dtC else 0.0
+		vyLpBank.step(vyRawBuf, 0, clockS, dtS)
+		val vyTerm = (vyLpBank.y[0] - 0.35) / 0.50
+		for (k in 0 until NUM_NODES) {
+			pJumpRaw[k] = max((aLpBank.y[k] - 1.5) / 2.5, vyTerm).coerceIn(0.0, 1.0)
+			svfRaw[k] = (((sAcc[k] / DEADZONE_ACC[k]) - 1.30) / 0.45).coerceIn(0.0, 1.0)
+		}
+		pJumpPeak.step(pJumpRaw, dtS)
+		svfHoldPeak.step(svfRaw, dtS)
+		val pjTrunk = max(pJumpPeak.cur[0], pJumpPeak.cur[2])
+		val pjGate = ((pjTrunk - 0.40) / 0.25).coerceIn(0.0, 1.0)
+		for (k in 0 until NUM_NODES) {
+			pJump[k] = pJumpPeak.cur[k] * (1.0 - svfHoldPeak.cur[k]) * pjGate
+		}
+	}
+
+	private fun computeRawLyingProb(zeroAccel: Boolean): Double {
+		val hpY = abs(curRmeas[0 * 9 + 4])
+		val chY = abs(curRmeas[2 * 9 + 4])
+		val thY = 0.5 * (abs(curRmeas[3 * 9 + 4]) + abs(curRmeas[4 * 9 + 4]))
+		val hHip = smoothstep((0.55 - hpY) / 0.25)
+		val hCh = smoothstep((0.80 - chY) / 0.35)
+		val hLegs = smoothstep((0.68 - thY) / 0.28)
+		val upVeto = smoothstep((hpY - 0.65) / 0.15) * smoothstep((thY - 0.65) / 0.15)
+		val aTorso = if (zeroAccel) 0.0 else 0.5 * (norm3(svfAw.y2, 0) + norm3(svfAw.y2, 6))
+		val ratio = aTorso / 4.5
+		return hHip * max(hCh, 0.85 * hLegs) * (1.0 - upVeto) * exp(-(ratio * ratio))
+	}
+
+	private fun computeVelBandEdges(
+		dRhp: DoubleArray,
+		vi: DoubleArray,
+		vc7Hp: DoubleArray,
+		maxOut: DoubleArray,
+		rMomOut: DoubleArray,
+		dMinOut: DoubleArray,
+		etaOut: DoubleArray,
+		shareOut: DoubleArray,
+	) {
+		for (ei in 0 until NUM_KIN_EDGES) {
+			val p = EDGE_P[ei]
+			val c = EDGE_C[ei]
+			val uOff = ei * 6
+			val rpOff = p * 9
+			val rcOff = c * 9
+			val up0 = uEdge[uOff + 0]
+			val up1 = uEdge[uOff + 1]
+			val up2 = uEdge[uOff + 2]
+			val uc0 = uEdge[uOff + 3]
+			val uc1 = uEdge[uOff + 4]
+			val uc2 = uEdge[uOff + 5]
+
+			val vrpx = dRhp[rpOff + 0] * up0 + dRhp[rpOff + 1] * up1 + dRhp[rpOff + 2] * up2
+			val vrpy = dRhp[rpOff + 3] * up0 + dRhp[rpOff + 4] * up1 + dRhp[rpOff + 5] * up2
+			val vrpz = dRhp[rpOff + 6] * up0 + dRhp[rpOff + 7] * up1 + dRhp[rpOff + 8] * up2
+
+			val vrcx = dRhp[rcOff + 0] * uc0 + dRhp[rcOff + 1] * uc1 + dRhp[rcOff + 2] * uc2
+			val vrcy = dRhp[rcOff + 3] * uc0 + dRhp[rcOff + 4] * uc1 + dRhp[rcOff + 5] * uc2
+			val vrcz = dRhp[rcOff + 6] * uc0 + dRhp[rcOff + 7] * uc1 + dRhp[rcOff + 8] * uc2
+
+			val vpOff = p * 3
+			val vcOff = c * 3
+			val invSc = 1.0 / EDGE_SCALE[ei]
+			val dvx = ((vrpx - vrcx) - (vi[vcOff + 0] - vi[vpOff + 0])) * invSc
+			val dvy = ((vrpy - vrcy) - (vi[vcOff + 1] - vi[vpOff + 1])) * invSc
+			val dvz = ((vrpz - vrcz) - (vi[vcOff + 2] - vi[vpOff + 2])) * invSc
+
+			val dm = 1.0 + 0.45 * min(maxOut[p], maxOut[c]) + 3.0 * min(maxOut[NUM_NODES + p], maxOut[NUM_NODES + c])
+			val rOff = ei * 3
+			rMomOut[rOff + 0] = dvx
+			rMomOut[rOff + 1] = dvy
+			rMomOut[rOff + 2] = dvz
+			dMinOut[ei] = dm
+			etaOut[ei] = if (okEdges[ei]) sqrt(dvx * dvx + dvy * dvy + dvz * dvz) / dm else 0.0
+			val np2 = vrpx * vrpx + vrpy * vrpy + vrpz * vrpz + 1e-4
+			val nc2 = vrcx * vrcx + vrcy * vrcy + vrcz * vrcz + 1e-4
+			shareOut[ei] = np2 / (np2 + nc2)
+		}
+
+		// Edge 9: CHEST -> C7
+		val r2Off = 2 * 9
+		val vrchx = dRhp[r2Off + 0] * uChTop[0] + dRhp[r2Off + 1] * uChTop[1] + dRhp[r2Off + 2] * uChTop[2]
+		val vrchy = dRhp[r2Off + 3] * uChTop[0] + dRhp[r2Off + 4] * uChTop[1] + dRhp[r2Off + 5] * uChTop[2]
+		val vrchz = dRhp[r2Off + 6] * uChTop[0] + dRhp[r2Off + 7] * uChTop[1] + dRhp[r2Off + 8] * uChTop[2]
+		val v2Off = 2 * 3
+		val dv9x = (vi[v2Off + 0] + vrchx) - vc7Hp[0]
+		val dv9y = (vi[v2Off + 1] + vrchy) - vc7Hp[1]
+		val dv9z = (vi[v2Off + 2] + vrchz) - vc7Hp[2]
+		val dm9 = 1.0 + 0.45 * min(maxOut[2], maxOut[19]) + 3.0 * min(maxOut[NUM_NODES + 2], maxOut[18])
+		rMomOut[9 * 3 + 0] = dv9x
+		rMomOut[9 * 3 + 1] = dv9y
+		rMomOut[9 * 3 + 2] = dv9z
+		dMinOut[9] = dm9
+		etaOut[9] = if (okEdges[9]) sqrt(dv9x * dv9x + dv9y * dv9y + dv9z * dv9z) / dm9 else 0.0
+		shareOut[9] = 0.0
+	}
+
+	private fun computeAccBandEdges() {
+		val af = svfAw.y2
+		val kf = svfR.a2Out
+		val ac7 = svfC7.a2Out
+		for (ei in 0 until NUM_KIN_EDGES) {
+			if (!okEdges[ei]) {
+				etaAcc[ei] = 0.0
+				continue
+			}
+			val p = EDGE_P[ei]
+			val c = EDGE_C[ei]
+			val uOff = ei * 6
+			val apOff = p * 3
+			val acOff = c * 3
+			val kpOff = p * 9
+			val kcOff = c * 9
+			var errSq = 0.0
+			for (row in 0 until 3) {
+				val kpR = kpOff + row * 3
+				val kcR = kcOff + row * 3
+				val ap = af[apOff + row] +
+					kf[kpR + 0] *
+					uEdge[uOff + 0] +
+					kf[kpR + 1] *
+					uEdge[uOff + 1] +
+					kf[kpR + 2] *
+					uEdge[uOff + 2]
+				val ac = af[acOff + row] +
+					kf[kcR + 0] *
+					uEdge[uOff + 3] +
+					kf[kcR + 1] *
+					uEdge[uOff + 4] +
+					kf[kcR + 2] *
+					uEdge[uOff + 5]
+				val d = ac - ap
+				errSq += d * d
+			}
+			val dm3 = 1.0 + 0.15 * min(svfMax.out[p], svfMax.out[c])
+			etaAcc[ei] = (sqrt(errSq) / EDGE_SCALE[ei]) / dm3
+		}
+
+		if (okEdges[9]) {
+			val k2Off = 2 * 9
+			var errSq = 0.0
+			for (row in 0 until 3) {
+				val kR = k2Off + row * 3
+				val ach = af[6 + row] +
+					kf[kR + 0] *
+					uChTop[0] +
+					kf[kR + 1] *
+					uChTop[1] +
+					kf[kR + 2] *
+					uChTop[2]
+				val d = ach - ac7[row]
+				errSq += d * d
+			}
+			val dm39 = 1.0 + 0.15 * min(svfMax.out[2], svfMax.out[9])
+			etaAcc[9] = sqrt(errSq) / dm39
+		} else {
+			etaAcc[9] = 0.0
+		}
+	}
+
+	private fun weightedMedianN(n: Int): Double {
+		for (i in 1 until n) {
+			val kv = wmV[i]
+			val kw = wmW[i]
+			var j = i - 1
+			while (j >= 0 && wmV[j] > kv) {
+				wmV[j + 1] = wmV[j]
+				wmW[j + 1] = wmW[j]
+				j--
+			}
+			wmV[j + 1] = kv
+			wmW[j + 1] = kw
+		}
+		var tot = 0.0
+		for (i in 0 until n) tot += wmW[i]
+		val half = 0.5 * tot
+		var cw = 0.0
+		for (i in 0 until n) {
+			cw += wmW[i]
+			if (cw >= half) return wmV[i]
+		}
+		return wmV[n - 1]
+	}
+
+	private fun solveStarCd(
+		edgeR: DoubleArray,
+		share: DoubleArray,
+		leafGateThr: Double,
+		sOut: DoubleArray,
+	) {
+		sOut.fill(0.0)
+		val w0 = if (okEdges[0]) 1.0 else 0.01
+		val w1 = if (okEdges[1]) 1.0 else 0.01
+		val w2 = if (okEdges[2]) 0.9 else 0.01
+		val w3 = if (okEdges[3]) 0.9 else 0.01
+		val w4 = if (okEdges[4]) 1.0 else 0.01
+		val w5 = if (okEdges[5]) 1.0 else 0.01
+		val w8 = if (okEdges[8]) (if (!hasSeparateWaist) 1.0 else 0.9) else 0.01
+		val w9 = if (okEdges[9]) 1.0 else 0.01
+		val lamStd = 0.85
+		val lamHp6 = 1.05
+
+		for (pass in 0 until 3) {
+			if (hasSeparateWaist) {
+				wmV[0] = 0.0
+				wmW[0] = lamStd
+				wmV[1] = max(0.0, edgeR[1] - sOut[1])
+				wmW[1] = w1
+				wmV[2] = max(0.0, edgeR[8] - sOut[0])
+				wmW[2] = w8
+				wmV[3] = edgeR[9]
+				wmW[3] = w9
+				sOut[2] = weightedMedianN(4)
+
+				wmV[0] = 0.0
+				wmW[0] = lamStd
+				wmV[1] = max(0.0, edgeR[0] - sOut[0])
+				wmW[1] = w0
+				wmV[2] = max(0.0, edgeR[1] - sOut[2])
+				wmW[2] = w1
+				sOut[1] = weightedMedianN(3)
+
+				wmV[0] = 0.0
+				wmW[0] = lamStd
+				wmV[1] = max(0.0, edgeR[0] - sOut[1])
+				wmW[1] = w0
+				wmV[2] = max(0.0, edgeR[2] - sOut[3])
+				wmW[2] = w2
+				wmV[3] = max(0.0, edgeR[3] - sOut[4])
+				wmW[3] = w3
+				wmV[4] = max(0.0, edgeR[8] - sOut[2])
+				wmW[4] = w8
+				sOut[0] = weightedMedianN(5)
+			} else {
+				wmV[0] = 0.0
+				wmW[0] = lamStd
+				wmV[1] = max(0.0, edgeR[8] - sOut[0])
+				wmW[1] = w8
+				wmV[2] = edgeR[9]
+				wmW[2] = w9
+				sOut[2] = weightedMedianN(3)
+
+				sOut[1] = 0.0
+
+				wmV[0] = 0.0
+				wmW[0] = lamHp6
+				wmV[1] = max(0.0, edgeR[2] - sOut[3])
+				wmW[1] = w2
+				wmV[2] = max(0.0, edgeR[3] - sOut[4])
+				wmW[2] = w3
+				wmV[3] = max(0.0, edgeR[8] - sOut[2])
+				wmW[3] = w8
+				sOut[0] = weightedMedianN(4)
+			}
+
+			wmV[0] = 0.0
+			wmW[0] = lamStd
+			wmV[1] = max(0.0, edgeR[2] - sOut[0])
+			wmW[1] = w2
+			wmV[2] = max(0.0, edgeR[4] - sOut[5])
+			wmW[2] = w4
+			sOut[3] = weightedMedianN(3)
+
+			wmV[0] = 0.0
+			wmW[0] = lamStd
+			wmV[1] = max(0.0, edgeR[3] - sOut[0])
+			wmW[1] = w3
+			wmV[2] = max(0.0, edgeR[5] - sOut[6])
+			wmW[2] = w5
+			sOut[4] = weightedMedianN(3)
+
+			val u4 = max(0.0, edgeR[4] - sOut[3])
+			val u5 = max(0.0, edgeR[5] - sOut[4])
+			val g5 = if (sOut[3] > leafGateThr) {
+				(1.0 - sOut[3] / max(edgeR[4], 1e-3)).coerceIn(0.0, 1.0) * (1.0 - share[4])
+			} else {
+				1.0
+			}
+			val g6 = if (sOut[4] > leafGateThr) {
+				(1.0 - sOut[4] / max(edgeR[5], 1e-3)).coerceIn(0.0, 1.0) * (1.0 - share[5])
+			} else {
+				1.0
+			}
+			sOut[5] = if (okEdges[4]) u4 * (1.3 * (1.0 - share[4])).coerceIn(0.15, 1.0) * g5 else 0.0
+			sOut[6] = if (okEdges[5]) u5 * (1.3 * (1.0 - share[5])).coerceIn(0.15, 1.0) * g6 else 0.0
+		}
+
+		sOut[7] = if (okEdges[6]) max(0.0, edgeR[6] - 0.5 * sOut[2]) else 0.0
+		sOut[8] = if (okEdges[7]) max(0.0, edgeR[7] - 0.5 * sOut[2]) else 0.0
+	}
+
+	private fun computeAxisWeightsDual() {
+		axisMult.fill(1.0)
+		for (k in 0 until NUM_NODES) {
+			if (!hasSeparateWaist && k == 1) continue
+			val useFast = sFast[k] >= 0.85 * sMed[k]
+			val rMom = if (useFast) rmomFast else rmomMed
+			val dMin = if (useFast) dminFast else dminMed
+			val eta = if (useFast) etaFast else etaMed
+			val sUse = if (useFast) sFast else sMed
+
+			var gx = 0.0
+			var gy = 0.0
+			var gz = 0.0
+			var eSum = 0.0
+			val rmOff = k * 9
+			val cnt = nodeIncCount[k]
+			for (idx in 0 until cnt) {
+				val slot = k * 4 + idx
+				val ei = nodeIncEdge[slot]
+				if (!okEdges[ei]) continue
+				val etaEi = eta[ei]
+				if (etaEi <= 1e-4) continue
+				val nb = nodeIncNb[slot]
+				val sNb = if (nb >= 0) sUse[nb] else 0.0
+				val wIe = ((etaEi - sNb) / max(etaEi, 1e-4)).coerceIn(0.0, 1.0)
+				if (wIe <= 0.0) continue
+
+				val invDm = 1.0 / max(dMin[ei], 1e-4)
+				val eOff = ei * 3
+				val rx = rMom[eOff + 0] * invDm
+				val ry = rMom[eOff + 1] * invDm
+				val rz = rMom[eOff + 2] * invDm
+
+				// Body-frame residual r_b = R_meas[k]^T * rn[ei]
+				val rbx = curRmeas[rmOff + 0] * rx + curRmeas[rmOff + 3] * ry + curRmeas[rmOff + 6] * rz
+				val rby = curRmeas[rmOff + 1] * rx + curRmeas[rmOff + 4] * ry + curRmeas[rmOff + 7] * rz
+				val rbz = curRmeas[rmOff + 2] * rx + curRmeas[rmOff + 5] * ry + curRmeas[rmOff + 8] * rz
+
+				val uOff = slot * 3
+				val ux = nodeIncUHat[uOff + 0]
+				val uy = nodeIncUHat[uOff + 1]
+				val uz = nodeIncUHat[uOff + 2]
+
+				gx += wIe * (uy * rbz - uz * rby)
+				gy += wIe * (uz * rbx - ux * rbz)
+				gz += wIe * (ux * rby - uy * rbx)
+				eSum += wIe * etaEi
+			}
+
+			val gMag = sqrt(gx * gx + gy * gy + gz * gz)
+			val invG = 1.0 / max(gMag, 1e-6)
+			val obs = (gMag / max(eSum, 1e-4)).coerceIn(0.0, 1.0)
+			val oneMinusObs = 1.0 - obs
+			val aOff = k * 3
+			axisMult[aOff + 0] = obs * max(abs(gx) * invG, C_ISO) + oneMinusObs
+			axisMult[aOff + 1] = obs * max(abs(gy) * invG, C_ISO) + oneMinusObs
+			axisMult[aOff + 2] = obs * max(abs(gz) * invG, C_ISO) + oneMinusObs
+		}
+	}
+
+	private fun handleResetCounterTransition() {
+		val topo = if (hasSeparateWaist) TREE_TOPO_9T else TREE_TOPO_6T
 		var dampedCnt = 0
 		var worstSlot = -1
-		for (k in 0 until NUM_NODES) {
-			val activeSlot = when (k) {
-				1 -> hasSeparateWaist
-				7 -> hasLeftArm
-				8 -> hasRightArm
-				else -> true
-			}
-			val wk = if (activeSlot) curW[k] else 1.0
-			curW[k] = wk
-			if (wk < minW) {
-				minW = wk
-				worstSlot = k
-			}
-			if (activeSlot && wk < 1.0 - 1e-6) {
-				dampedCnt++
+		var maxPhiNorm = 0.0
+
+		for (idx in topo.indices) {
+			val k = topo[idx]
+			val mOff = k * 9
+			val o = k * 3
+			if (!inDz[k] && pLying < 0.50) {
+				// Transport R_true[k] across discrete yaw/mounting jump: (R_meas * R_meas_prev^T) * R_true
+				mulMat3ABt(curRmeas, mOff, prevRmeas, mOff, tmpM3A)
+				mulMat3(tmpM3A, 0, rTrue, mOff, tmpM3B)
+				orthonormalizeMat3Into(tmpM3B, rTrue, mOff)
+				System.arraycopy(rTrue, mOff, rEst, mOff, 9)
+				mat3ToQuatWxyz(rTrue, mOff, tmpQ4A)
+				qEstW[k] = tmpQ4A[0]
+				qEstX[k] = tmpQ4A[1]
+				qEstY[k] = tmpQ4A[2]
+				qEstZ[k] = tmpQ4A[3]
+				for (a in 0 until 3) {
+					rhoOsc[o + a] = min(rhoOsc[o + a], 1.5)
+					rhoHold[o + a] = min(rhoHold[o + a], 1.5)
+				}
 				slotDamped[k] = true
-				slerpMat3ToEst(k, wk)
+				dampedCnt++
+				val pNorm = norm3(phiHold, o) + norm3(phiOsc, o)
+				if (pNorm > maxPhiNorm) {
+					maxPhiNorm = pNorm
+					worstSlot = k
+				}
 			} else {
-				slotDamped[k] = false
-				System.arraycopy(curRmeas, k * 9, rEst, k * 9, 9)
+				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
 				qEstX[k] = qMeasX[k]
 				qEstY[k] = qMeasY[k]
 				qEstZ[k] = qMeasZ[k]
 				qEstW[k] = qMeasW[k]
+				for (a in 0 until 3) {
+					phiHold[o + a] = 0.0
+					phiOsc[o + a] = 0.0
+					vOsc[o + a] = 0.0
+					phiLp[o + a] = 0.0
+					p11[o + a] = P1_MIN
+					p12[o + a] = 0.0
+					p22[o + a] = 0.0
+					rhoOsc[o + a] = 0.0
+					rhoHold[o + a] = 0.0
+					wStPrev[o + a] = 1.0
+				}
+				inDz[k] = true
+				slotDamped[k] = false
 			}
+			omTrue[o + 0] = 0.0
+			omTrue[o + 1] = 0.0
+			omTrue[o + 2] = 0.0
+			curW[k] = 1.0
+		}
+
+		if (!hasSeparateWaist) {
+			applyVirtual6TWaist()
+		}
+		latestMinW = 1.0
+		latestDampedCount = dampedCnt
+		latestDampedSlot = if (dampedCnt > 0) worstSlot else -1
+	}
+
+	private fun stepDobKf(dtS: Double) {
+		val topo = if (hasSeparateWaist) TREE_TOPO_9T else TREE_TOPO_6T
+		val parMap = if (hasSeparateWaist) TREE_PAR_9T else TREE_PAR_6T
+		val edgeMap = if (hasSeparateWaist) TREE_EDGE_9T else TREE_EDGE_6T
+
+		// 1. Update per-axis asymmetric disturbance envelopes rhoOsc & rhoHold
+		val decAtt = exp(-dtS / TAU_ATT)
+		val tauRelOscBase = max(0.05, TAU_REL_OSC * tauScaleLie)
+		val tauRelHoldBase = max(0.06, TAU_REL_HOLD * tauScaleLie)
+		val decRelOscBase = exp(-dtS / tauRelOscBase)
+		val decRelHoldBase = exp(-dtS / tauRelHoldBase)
+
+		var allClean = true
+		for (idx in topo.indices) {
+			val k = topo[idx]
+			val o = k * 3
+			val oscK = oscRatio[k]
+			val decRelOscK: Double
+			val decRelHoldK: Double
+			if (k >= 3) {
+				val sprintRel = 1.0 + 7.0 * smoothstep((arc14Lp.y[k] - 3.8) / 2.2)
+				decRelOscK = exp(-dtS / max(0.012, tauRelOscBase / sprintRel))
+				decRelHoldK = exp(-dtS / max(0.018, tauRelHoldBase / sprintRel))
+			} else {
+				decRelOscK = decRelOscBase
+				decRelHoldK = decRelHoldBase
+			}
+			val holdWeight = 1.0 - smoothstep((oscK - 0.15) / 0.45)
+
+			var rMaxK = 0.0
+			for (a in 0 until 3) {
+				val idxA = o + a
+				val ua = uAxis[idxA]
+				val rt = min(RHO_MAX, ln1p(ALPHA_R * ua * ua))
+				val rtOsc = oscK * rt
+				val rtHold = holdWeight * rt
+
+				var ro = rtOsc + (rhoOsc[idxA] - rtOsc) * (if (rtOsc > rhoOsc[idxA]) decAtt else decRelOscK)
+				var rh = rtHold + (rhoHold[idxA] - rtHold) * (if (rtHold > rhoHold[idxA]) decAtt else decRelHoldK)
+				if (ro < 1e-4 && rtOsc == 0.0) ro = 0.0
+				if (rh < 1e-4 && rtHold == 0.0) rh = 0.0
+				rhoOsc[idxA] = ro
+				rhoHold[idxA] = rh
+
+				qOscNode[idxA] = if (ro > 0.0) Q_OSC0 * expm1(ro) else 0.0
+				qHoldNode[idxA] = if (rh > 0.0) Q_HOLD0 * expm1(rh) else 0.0
+				if (ro > rMaxK) rMaxK = ro
+				if (rh > rMaxK) rMaxK = rh
+			}
+			sNode[k] = exp(-rMaxK)
+			if (!(inDz[k] && rMaxK == 0.0)) {
+				allClean = false
+			}
+		}
+
+		// Exact 0.00 ms deadzone shortcut across whole tree when clean
+		if (allClean) {
+			for (idx in topo.indices) {
+				val k = topo[idx]
+				val mOff = k * 9
+				val o = k * 3
+				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
+				qEstX[k] = qMeasX[k]
+				qEstY[k] = qMeasY[k]
+				qEstZ[k] = qMeasZ[k]
+				qEstW[k] = qMeasW[k]
+				System.arraycopy(omCleanLp.y, o, omTrue, o, 3)
+				p11[o + 0] = P1_MIN
+				p11[o + 1] = P1_MIN
+				p11[o + 2] = P1_MIN
+				p12[o + 0] = 0.0
+				p12[o + 1] = 0.0
+				p12[o + 2] = 0.0
+				p22[o + 0] = 0.0
+				p22[o + 1] = 0.0
+				p22[o + 2] = 0.0
+				wStPrev[o + 0] = 1.0
+				wStPrev[o + 1] = 1.0
+				wStPrev[o + 2] = 1.0
+				curW[k] = 1.0
+				slotDamped[k] = false
+			}
+			if (!hasSeparateWaist) {
+				applyVirtual6TWaist()
+			}
+			latestMinW = 1.0
+			latestDampedCount = 0
+			latestDampedSlot = -1
+			return
+		}
+
+		// 2. Predict states & build 3x3 tree information system (schurA, schurB)
+		val edOsc = exp(-ALP_OSC * dtS)
+		val csOsc = cos(WD_OSC * dtS)
+		val snOsc = sin(WD_OSC * dtS)
+		val cPp = edOsc * (csOsc + (ALP_OSC / WD_OSC) * snOsc)
+		val cPv = edOsc * (snOsc / WD_OSC)
+		val cVp = edOsc * (-(W0_OSC2 / WD_OSC) * snOsc)
+		val cVv = edOsc * (csOsc - (ALP_OSC / WD_OSC) * snOsc)
+
+		val betaTrunk = exp(-dtS / 0.025)
+		val betaLimb = exp(-dtS / 0.065)
+		val maxHoldStep = OMEGA_REC * dtS
+		val decPoFree = exp(-dtS / 0.030)
+		val decVoFree = exp(-dtS / 0.020)
+		val limbCovDecay = exp(-dtS / 0.025)
+
+		wSumNode.fill(0.0)
+		edgeWEff.fill(0.0)
+		for (ti in 1 until topo.size) {
+			val c = topo[ti]
+			val p = parMap[c]
+			val ei = edgeMap[c]
+			val weBase = when {
+				ei == 6 && !hasLeftArm -> 0.0
+				ei == 7 && !hasRightArm -> 0.0
+				else -> EDGE_W_DIFF[ei]
+			}
+			val weEff = if (ei == 0 || ei == 1 || ei == 8) {
+				weBase * (0.20 + 0.80 * max(sNode[p], sNode[c]))
+			} else {
+				weBase
+			}
+			edgeWEff[c] = weEff
+			wSumNode[p] += weEff
+			wSumNode[c] += weEff
+		}
+
+		for (idx in topo.indices) {
+			val k = topo[idx]
+			val o = k * 3
+			val mOff = k * 9
+			val hasQ = (
+				qOscNode[o + 0] +
+					qOscNode[o + 1] +
+					qOscNode[o + 2] +
+					qHoldNode[o + 0] +
+					qHoldNode[o + 1] +
+					qHoldNode[o + 2]
+				) > 0.0
+			nodeQDistActive[k] = hasQ
+
+			val om14x = om14[o + 0]
+			val om14y = om14[o + 1]
+			val om14z = om14[o + 2]
+			val omSpd2 = om14x * om14x + om14y * om14y + om14z * om14z
+			val om14Spd = sqrt(omSpd2)
+
+			val bv: Double
+			var omEffX: Double
+			var omEffY: Double
+			var omEffZ: Double
+			if (k < 3) {
+				bv = betaTrunk
+				if (inDz[k]) {
+					omEffX = omCleanLp.y[o + 0]
+					omEffY = omCleanLp.y[o + 1]
+					omEffZ = omCleanLp.y[o + 2]
+				} else {
+					omEffX = omTrue[o + 0]
+					omEffY = omTrue[o + 1]
+					omEffZ = omTrue[o + 2]
+				}
+			} else {
+				bv = betaLimb
+				val sk = sNode[k]
+				if (inDz[k]) {
+					omEffX = sk * omCleanLp.y[o + 0]
+					omEffY = sk * omCleanLp.y[o + 1]
+					omEffZ = sk * omCleanLp.y[o + 2]
+				} else {
+					val oneMinusSk = 1.0 - sk
+					omEffX = oneMinusSk * omTrue[o + 0] + sk * omCleanLp.y[o + 0]
+					omEffY = oneMinusSk * omTrue[o + 1] + sk * omCleanLp.y[o + 1]
+					omEffZ = oneMinusSk * omTrue[o + 2] + sk * omCleanLp.y[o + 2]
+				}
+				val rMaxO = max(rhoOsc[o + 0], max(rhoOsc[o + 1], rhoOsc[o + 2]))
+				val distOsc = smoothstep((rMaxO - 0.90) / 0.80)
+				val swingGuard = 1.0 - smoothstep((max(om14Spd, arc14Lp.y[k]) - 5.5) / 2.2)
+				val blendLf = pJump[k] * oscRatio[k] * distOsc * swingGuard
+				if (blendLf > 0.01) {
+					val oneMinusBl = 1.0 - blendLf
+					omEffX = oneMinusBl * omEffX + blendLf * omLfCrit2.y[o + 0]
+					omEffY = oneMinusBl * omEffY + blendLf * omLfCrit2.y[o + 1]
+					omEffZ = oneMinusBl * omEffZ + blendLf * omLfCrit2.y[o + 2]
+				}
+			}
+
+			val dpX = bv * omEffX * dtS
+			val dpY = bv * omEffY * dtS
+			val dpZ = bv * omEffZ * dtS
+			expSo3Into(dpX, dpY, dpZ, tmpM3A)
+			mulMat3(tmpM3A, 0, rTrue, mOff, rTruePred, mOff)
+
+			// Fossen 2nd-order oscillator propagation when driven; critically damped decay otherwise
+			for (a in 0 until 3) {
+				val idxA = o + a
+				val po = phiOsc[idxA]
+				val vo = vOsc[idxA]
+				if (qOscNode[idxA] > 0.5 && uAxis[idxA] > 1e-6) {
+					phiOscPred[idxA] = cPp * po + cPv * vo
+					vOscPred[idxA] = cVp * po + cVv * vo
+				} else {
+					phiOscPred[idxA] = decPoFree * po
+					vOscPred[idxA] = decVoFree * vo
+				}
+			}
+
+			// Conditioned OU static-hold propagation for phi_hold
+			val calmHold = exp(-omSpd2 / (0.55 * 0.55))
+			val oscK = oscRatio[k]
+			val phOx = phiHold[o + 0]
+			val phOy = phiHold[o + 1]
+			val phOz = phiHold[o + 2]
+			val phNrm = sqrt(phOx * phOx + phOy * phOy + phOz * phOz)
+			val holdGate = smoothstep((phNrm - 0.12) / 0.12)
+			val baseHoldUp = 0.22 + (TAU_HOLD_UP - 0.22) * holdGate
+			val tauHoldEff = max(
+				0.08,
+				baseHoldUp *
+					tauScaleLie *
+					(0.16 + 0.84 * calmHold * (1.0 - 0.85 * oscK)) *
+					(1.0 - 0.82 * pJump[k]),
+			)
+			val aH = exp(-dtS / tauHoldEff)
+			var phpX = aH * phOx
+			var phpY = aH * phOy
+			var phpZ = aH * phOz
+			if (!hasQ) {
+				val dphX = phpX - phOx
+				val dphY = phpY - phOy
+				val dphZ = phpZ - phOz
+				val dphNrm = sqrt(dphX * dphX + dphY * dphY + dphZ * dphZ)
+				if (dphNrm > maxHoldStep) {
+					val scH = maxHoldStep / dphNrm
+					phpX = phOx + scH * dphX
+					phpY = phOy + scH * dphY
+					phpZ = phOz + scH * dphZ
+				}
+			}
+			phiHoldPred[o + 0] = phpX
+			phiHoldPred[o + 1] = phpY
+			phiHoldPred[o + 2] = phpZ
+
+			val pdX = phiOscPred[o + 0] + phpX
+			val pdY = phiOscPred[o + 1] + phpY
+			val pdZ = phiOscPred[o + 2] + phpZ
+			expSo3Into(-pdX, -pdY, -pdZ, tmpM3A)
+			mulMat3(curRmeas, mOff, tmpM3A, 0, rTgtArr, mOff)
+			mulMat3ABt(rTgtArr, mOff, rTrue, mOff, tmpM3B)
+			logSo3Into(tmpM3B, tmpV3A) // e_tgt
+
+			// 2x2 covariance predict & effective per-axis precision gam
+			val aEff = 0.6 * aH + 0.4 * edOsc
+			val aEff2 = aEff * aEff
+			val qTrEff = if (k >= 3) {
+				val exOm = max(0.0, max(om14Spd, arc14Lp.y[k]) - 4.2)
+				Q_TRUE + 10.0 * pJump[k] + 0.80 * exOm * exOm
+			} else {
+				Q_TRUE
+			}
+			val lamP = if (inDz[k] && !hasQ) 1.0e4 else LAM_PRIOR[k]
+			val lamTotK = lamP + wSumNode[k]
+
+			for (a in 0 until 3) {
+				val idxA = o + a
+				val qdA = qOscNode[idxA] + qHoldNode[idxA]
+				val p11ma = (p11[idxA] + qTrEff * dtS).coerceIn(P1_MIN, P1_MAX)
+				val p22ma = if (k >= 3 && uAxis[idxA] <= 1e-6 && arc14Lp.y[k] > 3.8 && rhoHold[idxA] < 0.8) {
+					(p22[idxA] * limbCovDecay).coerceIn(0.0, P2_MAX)
+				} else {
+					(aEff2 * p22[idxA] + qdA * dtS).coerceIn(0.0, P2_MAX)
+				}
+				val lim12 = 0.85 * min(p11ma, p22ma)
+				val p12ma = (aEff * p12[idxA]).coerceIn(-lim12, lim12)
+				p11M[idxA] = p11ma
+				p12M[idxA] = p12ma
+				p22M[idxA] = p22ma
+
+				if (inDz[k] && !hasQ) {
+					tmpV3B[a] = 1.0e6 * dtS
+					kTrueArr[idxA] = 1.0
+				} else if (qdA == 0.0) {
+					tmpV3B[a] = max(450.0 * dtS, 18.0 * lamTotK)
+					kTrueArr[idxA] = 1.0
+				} else {
+					val sA = p11ma + 2.0 * p12ma + p22ma + R_EPS
+					val ktA = ((p11ma + p12ma) / sA).coerceIn(K_TRUE_MIN, 1.0)
+					kTrueArr[idxA] = ktA
+					tmpV3B[a] = max(0.35 * dtS, (ktA / max(1.0 - ktA, 1e-4)) * lamTotK * wStPrev[idxA])
+				}
+			}
+
+			rotDiagWorldInto(rTruePred, mOff, tmpV3B[0], tmpV3B[1], tmpV3B[2], tmpLam)
+			schurA[mOff + 0] = tmpLam[0] + lamP
+			schurA[mOff + 1] = tmpLam[1]
+			schurA[mOff + 2] = tmpLam[2]
+			schurA[mOff + 3] = tmpLam[3]
+			schurA[mOff + 4] = tmpLam[4] + lamP
+			schurA[mOff + 5] = tmpLam[5]
+			schurA[mOff + 6] = tmpLam[6]
+			schurA[mOff + 7] = tmpLam[7]
+			schurA[mOff + 8] = tmpLam[8] + lamP
+
+			val et0 = tmpV3A[0]
+			val et1 = tmpV3A[1]
+			val et2 = tmpV3A[2]
+			schurB[o + 0] = lamP * dpX + tmpLam[0] * et0 + tmpLam[1] * et1 + tmpLam[2] * et2
+			schurB[o + 1] = lamP * dpY + tmpLam[3] * et0 + tmpLam[4] * et1 + tmpLam[5] * et2
+			schurB[o + 2] = lamP * dpZ + tmpLam[6] * et0 + tmpLam[7] * et1 + tmpLam[8] * et2
+		}
+
+		// 3. Single-pass O(N) coupled 3x3 SPD tree elimination (Leaf->Root & Root->Leaf)
+		for (ti in 1 until topo.size) {
+			val c = topo[ti]
+			val p = parMap[c]
+			val weEff = edgeWEff[c]
+			val apOff = p * 9
+			val acOff = c * 9
+			schurA[apOff + 0] += weEff
+			schurA[apOff + 4] += weEff
+			schurA[apOff + 8] += weEff
+			schurA[acOff + 0] += weEff
+			schurA[acOff + 4] += weEff
+			schurA[acOff + 8] += weEff
+		}
+
+		for (ti in topo.size - 1 downTo 1) {
+			val c = topo[ti]
+			val p = parMap[c]
+			val weEff = edgeWEff[c]
+			solveSpd3VecAndMat(c, weEff)
+			val apOff = p * 9
+			val bpOff = p * 3
+			val mcOff = c * 9
+			val zcOff = c * 3
+			schurB[bpOff + 0] += weEff * schurZMsg[zcOff + 0]
+			schurB[bpOff + 1] += weEff * schurZMsg[zcOff + 1]
+			schurB[bpOff + 2] += weEff * schurZMsg[zcOff + 2]
+			for (j in 0 until 9) {
+				schurA[apOff + j] -= weEff * schurMMsg[mcOff + j]
+			}
+		}
+
+		val root = topo[0]
+		solveSpd3Vec(root)
+		for (ti in 1 until topo.size) {
+			val c = topo[ti]
+			val p = parMap[c]
+			val xpOff = p * 3
+			val xp0 = schurXSol[xpOff + 0]
+			val xp1 = schurXSol[xpOff + 1]
+			val xp2 = schurXSol[xpOff + 2]
+			val mcOff = c * 9
+			val zcOff = c * 3
+			val xcOff = c * 3
+			schurXSol[xcOff + 0] = schurZMsg[zcOff + 0] +
+				schurMMsg[mcOff + 0] *
+				xp0 +
+				schurMMsg[mcOff + 1] *
+				xp1 +
+				schurMMsg[mcOff + 2] *
+				xp2
+			schurXSol[xcOff + 1] = schurZMsg[zcOff + 1] +
+				schurMMsg[mcOff + 3] *
+				xp0 +
+				schurMMsg[mcOff + 4] *
+				xp1 +
+				schurMMsg[mcOff + 5] *
+				xp2
+			schurXSol[xcOff + 2] = schurZMsg[zcOff + 2] +
+				schurMMsg[mcOff + 6] *
+				xp0 +
+				schurMMsg[mcOff + 7] *
+				xp1 +
+				schurMMsg[mcOff + 8] *
+				xp2
+		}
+
+		// 4. C^1 velocity smoothing, retraction, disturbance split & covariance update
+		val invDt = 1.0 / max(dtS, 1e-4)
+		val alHp = 1.0 - exp(-dtS / 0.22)
+		val covDecay = exp(-dtS / 0.15)
+		var minW = 1.0
+		var dampedCnt = 0
+		var worstWSlot = -1
+		var worstPhiSlot = -1
+		var maxPhiNorm = 0.0
+
+		for (idx in topo.indices) {
+			val k = topo[idx]
+			val o = k * 3
+			val mOff = k * 9
+			val hasQ = nodeQDistActive[k]
+			val activeSlot = when (k) {
+				1 -> hasSeparateWaist
+				7 -> hasLeftArm
+				8 -> hasRightArm
+				else -> true
+			}
+
+			if (inDz[k] && !hasQ) {
+				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
+				qEstX[k] = qMeasX[k]
+				qEstY[k] = qMeasY[k]
+				qEstZ[k] = qMeasZ[k]
+				qEstW[k] = qMeasW[k]
+				System.arraycopy(omCleanLp.y, o, omTrue, o, 3)
+				p11[o + 0] = P1_MIN
+				p11[o + 1] = P1_MIN
+				p11[o + 2] = P1_MIN
+				p12[o + 0] = 0.0
+				p12[o + 1] = 0.0
+				p12[o + 2] = 0.0
+				p22[o + 0] = 0.0
+				p22[o + 1] = 0.0
+				p22[o + 2] = 0.0
+				wStPrev[o + 0] = 1.0
+				wStPrev[o + 1] = 1.0
+				wStPrev[o + 2] = 1.0
+				curW[k] = 1.0
+				slotDamped[k] = false
+				continue
+			}
+
+			val omSol0 = schurXSol[o + 0] * invDt
+			val omSol1 = schurXSol[o + 1] * invDt
+			val omSol2 = schurXSol[o + 2] * invDt
+			val sk = sNode[k]
+			val tauV = 0.014 * (1.0 - smoothstep((sk - 0.85) / 0.15))
+			val omUpd0: Double
+			val omUpd1: Double
+			val omUpd2: Double
+			if (tauV > 1e-4 && !inDz[k]) {
+				val alV = 1.0 - exp(-dtS / tauV)
+				omUpd0 = omTrue[o + 0] + alV * (omSol0 - omTrue[o + 0])
+				omUpd1 = omTrue[o + 1] + alV * (omSol1 - omTrue[o + 1])
+				omUpd2 = omTrue[o + 2] + alV * (omSol2 - omTrue[o + 2])
+			} else {
+				omUpd0 = omSol0
+				omUpd1 = omSol1
+				omUpd2 = omSol2
+			}
+
+			expSo3Into(omUpd0 * dtS, omUpd1 * dtS, omUpd2 * dtS, tmpM3A)
+			mulMat3(tmpM3A, 0, rTrue, mOff, tmpM3B, 0) // R_new in tmpM3B
+			mulMat3AtB(tmpM3B, 0, curRmeas, mOff, tmpM3C)
+			logSo3Into(tmpM3C, tmpV3A) // phi_tot
+
+			// High-pass disturbance bleed during strong oscillation / jump-squat
+			val oscStrong = smoothstep((oscRatio[k] - 0.50) / 0.35)
+			val oscBleed = max(pJump[k] * oscRatio[k], oscStrong)
+			for (a in 0 until 3) {
+				phiLp[o + a] += alHp * (tmpV3A[a] - phiLp[o + a])
+			}
+			if (oscBleed > 0.10 && hasQ) {
+				val bGain = oscBleed * (if (k < 3) 0.25 else 0.16)
+				val b0 = bGain * phiLp[o + 0]
+				val b1 = bGain * phiLp[o + 1]
+				val b2 = bGain * phiLp[o + 2]
+				phiLp[o + 0] -= b0
+				phiLp[o + 1] -= b1
+				phiLp[o + 2] -= b2
+				expSo3Into(b0, b1, b2, tmpM3A)
+				mulMat3(tmpM3B, 0, tmpM3A, 0, tmpM3C, 0)
+				System.arraycopy(tmpM3C, 0, tmpM3B, 0, 9)
+				mulMat3AtB(tmpM3B, 0, curRmeas, mOff, tmpM3C)
+				logSo3Into(tmpM3C, tmpV3A)
+			}
+
+			mulMat3AtB(tmpM3B, 0, rTgtArr, mOff, tmpM3C)
+			logSo3Into(tmpM3C, tmpV3B) // err_tgt_b
+
+			var wMinNode = 1.0
+			var voscNorm2 = 0.0
+			for (a in 0 until 3) {
+				val idxA = o + a
+				val qo = qOscNode[idxA]
+				val qh = qHoldNode[idxA]
+				val qdA = qo + qh
+				val phiA = tmpV3A[a]
+				val poP = phiOscPred[idxA]
+				val voP = vOscPred[idxA]
+				val phP = phiHoldPred[idxA]
+				val poN: Double
+				val voN: Double
+				val phN: Double
+				if (qdA > 0.0) {
+					val etaOsc = qo / max(qdA, 1e-12)
+					val dPhi = phiA - (poP + phP)
+					poN = poP + etaOsc * dPhi
+					voN = voP + (W0_OSC * 0.45) * etaOsc * dPhi
+					phN = phiA - poN
+
+					val kt = kTrueArr[idxA]
+					val kd = 1.0 - kt
+					val p11ma = p11M[idxA]
+					val p12ma = p12M[idxA]
+					val p22ma = p22M[idxA]
+					val core = kd * kd * p11ma - 2.0 * kt * kd * p12ma + kt * kt * p22ma
+					val p11n = (core + kt * kt * R_EPS).coerceIn(P1_MIN, P1_MAX)
+					val p22n = (core + kd * kd * R_EPS).coerceIn(0.0, P2_MAX)
+					val p12r = -core + kt * kd * R_EPS
+					val limn = 0.85 * min(p11n, p22n)
+					p11[idxA] = p11n
+					p22[idxA] = p22n
+					p12[idxA] = p12r.coerceIn(-limn, limn)
+					if (kt < wMinNode) wMinNode = kt
+				} else {
+					val totPred = poP + phP
+					poN = if (abs(totPred) > 1e-9 && abs(poP) > 1e-9) {
+						phiA * (poP / totPred).coerceIn(0.0, 1.0)
+					} else {
+						0.0
+					}
+					voN = voP * 0.5
+					phN = phiA - poN
+
+					val p11n = (p11M[idxA] * covDecay).coerceIn(P1_MIN, P1_MAX)
+					val p22n = p22M[idxA]
+					val limn = 0.85 * min(p11n, p22n)
+					p11[idxA] = p11n
+					p22[idxA] = p22n
+					p12[idxA] = p12M[idxA].coerceIn(-limn, limn)
+				}
+				phiHold[idxA] = phN
+				phiOsc[idxA] = poN
+				vOsc[idxA] = voN
+				voscNorm2 += voN * voN
+
+				val ebA = tmpV3B[a]
+				wStPrev[idxA] = if (k >= 3 && uAxis[idxA] <= 1e-6 && rhoHold[idxA] < 0.8) {
+					1.0
+				} else {
+					(NU_ST + 1.0) / (NU_ST + (ebA * ebA) * INV_SIG2)
+				}
+			}
+
+			val phiNorm2 = tmpV3A[0] * tmpV3A[0] + tmpV3A[1] * tmpV3A[1] + tmpV3A[2] * tmpV3A[2]
+			if (!hasQ && phiNorm2 < 1.2e-5 && voscNorm2 < 1e-4) {
+				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
+				qEstX[k] = qMeasX[k]
+				qEstY[k] = qMeasY[k]
+				qEstZ[k] = qMeasZ[k]
+				qEstW[k] = qMeasW[k]
+				System.arraycopy(omCleanLp.y, o, omTrue, o, 3)
+				phiHold[o + 0] = 0.0
+				phiHold[o + 1] = 0.0
+				phiHold[o + 2] = 0.0
+				phiOsc[o + 0] = 0.0
+				phiOsc[o + 1] = 0.0
+				phiOsc[o + 2] = 0.0
+				vOsc[o + 0] = 0.0
+				vOsc[o + 1] = 0.0
+				vOsc[o + 2] = 0.0
+				phiLp[o + 0] = 0.0
+				phiLp[o + 1] = 0.0
+				phiLp[o + 2] = 0.0
+				p11[o + 0] = P1_MIN
+				p11[o + 1] = P1_MIN
+				p11[o + 2] = P1_MIN
+				p12[o + 0] = 0.0
+				p12[o + 1] = 0.0
+				p12[o + 2] = 0.0
+				p22[o + 0] = 0.0
+				p22[o + 1] = 0.0
+				p22[o + 2] = 0.0
+				wStPrev[o + 0] = 1.0
+				wStPrev[o + 1] = 1.0
+				wStPrev[o + 2] = 1.0
+				inDz[k] = true
+				curW[k] = 1.0
+				slotDamped[k] = false
+			} else {
+				orthonormalizeMat3Into(tmpM3B, rTrue, mOff)
+				System.arraycopy(rTrue, mOff, rEst, mOff, 9)
+				mat3ToQuatWxyz(rTrue, mOff, tmpQ4A)
+				qEstW[k] = tmpQ4A[0]
+				qEstX[k] = tmpQ4A[1]
+				qEstY[k] = tmpQ4A[2]
+				qEstZ[k] = tmpQ4A[3]
+				omTrue[o + 0] = omUpd0
+				omTrue[o + 1] = omUpd1
+				omTrue[o + 2] = omUpd2
+				inDz[k] = false
+				if (activeSlot) {
+					curW[k] = wMinNode
+					slotDamped[k] = true
+					dampedCnt++
+					if (wMinNode < minW) {
+						minW = wMinNode
+						worstWSlot = k
+					}
+					if (phiNorm2 > maxPhiNorm) {
+						maxPhiNorm = phiNorm2
+						worstPhiSlot = k
+					}
+				} else {
+					curW[k] = 1.0
+					slotDamped[k] = false
+				}
+			}
+		}
+
+		if (!hasSeparateWaist) {
+			applyVirtual6TWaist()
 		}
 		latestMinW = minW
 		latestDampedCount = dampedCnt
-		latestDampedSlot = if (dampedCnt > 0 && minW < 0.999) worstSlot else -1
-
-		// Save previous-step arrays
-		System.arraycopy(curRmeas, 0, prevRmeas, 0, NUM_NODES * 9)
-		System.arraycopy(aFreeH, 0, prevAFreeH, 0, NUM_NODES * 3)
-		System.arraycopy(lpfV, 0, prevVhmd, 0, 3)
-		System.arraycopy(vAnchor, 0, prevVAnchor, 0, NUM_NODES * 3)
-		System.arraycopy(aCorr, 0, prevACorr, 0, NUM_NODES * 3)
-		System.arraycopy(vSph, 0, prevVSph, 0, NUM_NODES * 3)
-		System.arraycopy(vSphLnd, 0, prevVSphLnd, 0, NUM_NODES * 3)
-	}
-
-	private fun initializeFiltersAndBuffers() {
-		computeStrictRawFk()
-		System.arraycopy(curPc7, 0, svfXNow, 0, 3)
-		System.arraycopy(curAw, 0, svfXNow, 3, NUM_NODES * 3)
-		System.arraycopy(curRmeas, 0, svfXNow, 30, NUM_NODES * 9)
-		System.arraycopy(svfXNow, 0, svfXPrev, 0, NUM_SVF_CH)
-		System.arraycopy(svfXNow, 0, svfY1, 0, NUM_SVF_CH)
-		System.arraycopy(svfXNow, 0, svfY2, 0, NUM_SVF_CH)
-		System.arraycopy(svfXNow, 0, svfOut, 0, NUM_SVF_CH)
-		svfV1.fill(0.0)
-		svfV2.fill(0.0)
-		svfD2.fill(0.0)
-
-		System.arraycopy(curPh, 0, lpfXNow, 0, 3)
-		System.arraycopy(curJointsRaw, 0, lpfXNow, 3, NUM_NODES * 3)
-		System.arraycopy(lpfXNow, 0, lpfXPrev, 0, NUM_LPF_CH)
-		System.arraycopy(lpfXNow, 0, lpfY, 0, NUM_LPF_CH)
-		lpfV.fill(0.0)
-
-		vqfHmdY[0] = 0.0
-		vqfHmdY[1] = 0.0
-		vqfHmdZ.fill(0.0)
-		vqfNodeY.fill(0.0)
-		vqfNodeZ.fill(0.0)
-
-		vFreeH.fill(0.0)
-		System.arraycopy(curPfk, 0, pFreeH, 0, NUM_NODES * 3)
-		aFreeH.fill(0.0)
-		prevAFreeH.fill(0.0)
-		prevVhmd.fill(0.0)
-		upstreamHoldS.fill(0.0)
-		vAnchor.fill(0.0)
-		prevVAnchor.fill(0.0)
-		aCorr.fill(0.0)
-		prevACorr.fill(0.0)
-		System.arraycopy(curPfk, 0, pSph, 0, NUM_NODES * 3)
-		vSph.fill(0.0)
-		System.arraycopy(curPfk, 0, pFree, 0, NUM_NODES * 3)
-		vFree.fill(0.0)
-		vSphSh.fill(0.0)
-		vSphLnd.fill(0.0)
-		prevVSph.fill(0.0)
-		prevVSphLnd.fill(0.0)
-		System.arraycopy(curPfk, 0, pLandedPre, 0, NUM_NODES * 3)
-		System.arraycopy(curPfk, 0, pLanded, 0, NUM_NODES * 3)
-		System.arraycopy(curRmeas, 0, prevRmeas, 0, NUM_NODES * 9)
-
-		omegaEma.fill(0.0)
-		pSphDispNorm.fill(0.0)
-		motAgreeEma.fill(0.0)
-		poseAgreeEma.fill(0.0)
-		mShock.fill(0.0)
-		curRAcc.fill(0.0)
-		curDNode.fill(0.0)
-		wInst.fill(1.0)
-		curW.fill(1.0)
-		slotDamped.fill(false)
-		System.arraycopy(curRmeas, 0, rEst, 0, NUM_NODES * 9)
-		System.arraycopy(qMeasX, 0, qEstX, 0, NUM_NODES)
-		System.arraycopy(qMeasY, 0, qEstY, 0, NUM_NODES)
-		System.arraycopy(qMeasZ, 0, qEstZ, 0, NUM_NODES)
-		System.arraycopy(qMeasW, 0, qEstW, 0, NUM_NODES)
-		latestMinW = 1.0
-		latestDampedCount = 0
-		latestDampedSlot = -1
-
-		pushRingSample()
-	}
-
-	private fun computeStrictRawFk() {
-		// p_c7 = ph + rh * (0,0,headShift) - r_nk[:, 1] * neckLen
-		curPc7[0] = curPh[0] + curRh[2] * headShift - curRNk[1] * neckLen
-		curPc7[1] = curPh[1] + curRh[5] * headShift - curRNk[4] * neckLen
-		curPc7[2] = curPh[2] + curRh[8] * headShift - curRNk[7] * neckLen
-
-		val c7x = curPc7[0]
-		val c7y = curPc7[1]
-		val c7z = curPc7[2]
-
-		val r2 = 2 * 9
-		val lTotCh = ucLen + chLen
-		val t12x = c7x - lTotCh * curRmeas[r2 + 1]
-		val t12y = c7y - lTotCh * curRmeas[r2 + 4]
-		val t12z = c7z - lTotCh * curRmeas[r2 + 7]
-
-		val jchx = c7x - ucLen * curRmeas[r2 + 1]
-		val jchy = c7y - ucLen * curRmeas[r2 + 4]
-		val jchz = c7z - ucLen * curRmeas[r2 + 7]
-
-		val r1 = 1 * 9
-		val l5x = t12x - waLen * curRmeas[r1 + 1]
-		val l5y = t12y - waLen * curRmeas[r1 + 4]
-		val l5z = t12z - waLen * curRmeas[r1 + 7]
-
-		val r0 = 0
-		val hptx = l5x - hiLen * curRmeas[r0 + 1]
-		val hpty = l5y - hiLen * curRmeas[r0 + 4]
-		val hptz = l5z - hiLen * curRmeas[r0 + 7]
-
-		val hw = 0.5 * hipsWidth
-		val lhx = hptx - hw * curRmeas[r0 + 0]
-		val lhy = hpty - hw * curRmeas[r0 + 3]
-		val lhz = hptz - hw * curRmeas[r0 + 6]
-
-		val rhx = hptx + hw * curRmeas[r0 + 0]
-		val rhy = hpty + hw * curRmeas[r0 + 3]
-		val rhz = hptz + hw * curRmeas[r0 + 6]
-
-		val r3 = 3 * 9
-		val lkx = lhx - ulLen * curRmeas[r3 + 1]
-		val lky = lhy - ulLen * curRmeas[r3 + 4]
-		val lkz = lhz - ulLen * curRmeas[r3 + 7]
-
-		val r4 = 4 * 9
-		val rkx = rhx - ulLen * curRmeas[r4 + 1]
-		val rky = rhy - ulLen * curRmeas[r4 + 4]
-		val rkz = rhz - ulLen * curRmeas[r4 + 7]
-
-		val ws = 0.5 * shWidth
-		val lshx = c7x + curRmeas[r2 + 0] * (-ws) + curRmeas[r2 + 1] * (-shDist)
-		val lshy = c7y + curRmeas[r2 + 3] * (-ws) + curRmeas[r2 + 4] * (-shDist)
-		val lshz = c7z + curRmeas[r2 + 6] * (-ws) + curRmeas[r2 + 7] * (-shDist)
-
-		val rshx = c7x + curRmeas[r2 + 0] * ws + curRmeas[r2 + 1] * (-shDist)
-		val rshy = c7y + curRmeas[r2 + 3] * ws + curRmeas[r2 + 4] * (-shDist)
-		val rshz = c7z + curRmeas[r2 + 6] * ws + curRmeas[r2 + 7] * (-shDist)
-
-		// Joint order for V2 DAG: [L5, T12, C7, LHip, RHip, LK, RK, LSh, RSh]
-		curJointsRaw[0] = l5x
-		curJointsRaw[1] = l5y
-		curJointsRaw[2] = l5z
-		curJointsRaw[3] = t12x
-		curJointsRaw[4] = t12y
-		curJointsRaw[5] = t12z
-		curJointsRaw[6] = c7x
-		curJointsRaw[7] = c7y
-		curJointsRaw[8] = c7z
-		curJointsRaw[9] = lhx
-		curJointsRaw[10] = lhy
-		curJointsRaw[11] = lhz
-		curJointsRaw[12] = rhx
-		curJointsRaw[13] = rhy
-		curJointsRaw[14] = rhz
-		curJointsRaw[15] = lkx
-		curJointsRaw[16] = lky
-		curJointsRaw[17] = lkz
-		curJointsRaw[18] = rkx
-		curJointsRaw[19] = rky
-		curJointsRaw[20] = rkz
-		curJointsRaw[21] = lshx
-		curJointsRaw[22] = lshy
-		curJointsRaw[23] = lshz
-		curJointsRaw[24] = rshx
-		curJointsRaw[25] = rshy
-		curJointsRaw[26] = rshz
-
-		// IMU sphere positions: bone_head[k] + R_meas[k] * local_offs[k] (CHEST head is j_ch_h)
-		addRotatedOffset(0, l5x, l5y, l5z)
-		addRotatedOffset(1, t12x, t12y, t12z)
-		addRotatedOffset(2, jchx, jchy, jchz)
-		addRotatedOffset(3, lhx, lhy, lhz)
-		addRotatedOffset(4, rhx, rhy, rhz)
-		addRotatedOffset(5, lkx, lky, lkz)
-		addRotatedOffset(6, rkx, rky, rkz)
-		addRotatedOffset(7, lshx, lshy, lshz)
-		addRotatedOffset(8, rshx, rshy, rshz)
-	}
-
-	private fun addRotatedOffset(k: Int, bx: Double, by: Double, bz: Double) {
-		val rOff = k * 9
-		val oOff = k * 3
-		val lx = localOffs[oOff]
-		val ly = localOffs[oOff + 1]
-		val lz = localOffs[oOff + 2]
-		curPfk[oOff] = bx + curRmeas[rOff] * lx + curRmeas[rOff + 1] * ly + curRmeas[rOff + 2] * lz
-		curPfk[oOff + 1] = by + curRmeas[rOff + 3] * lx + curRmeas[rOff + 4] * ly + curRmeas[rOff + 5] * lz
-		curPfk[oOff + 2] = bz + curRmeas[rOff + 6] * lx + curRmeas[rOff + 7] * ly + curRmeas[rOff + 8] * lz
-	}
-
-	private fun stepSvf4(dtS: Double) {
-		val wnDt = SVF4_WN * dtS
-		val ex = exp(-wnDt)
-		val cEe = ex * (1.0 + wnDt)
-		val cEv = ex * dtS
-		val cVe = ex * (-SVF4_WN2 * dtS)
-		val cVv = ex * (1.0 - wnDt)
-
-		for (c in 0 until NUM_SVF_CH) {
-			val xn = svfXNow[c]
-			val u1 = 0.5 * (svfXPrev[c] + xn)
-			svfXPrev[c] = xn
-
-			val y1Prev = svfY1[c]
-			val v1Prev = svfV1[c]
-			val e1 = y1Prev - u1
-			val y1New = u1 + cEe * e1 + cEv * v1Prev
-			val v1New = cVe * e1 + cVv * v1Prev
-			svfY1[c] = y1New
-			svfV1[c] = v1New
-
-			val u2 = 0.5 * (y1Prev + y1New)
-			val e2 = svfY2[c] - u2
-			val v2Prev = svfV2[c]
-			val y2New = u2 + cEe * e2 + cEv * v2Prev
-			val v2New = cVe * e2 + cVv * v2Prev
-			svfY2[c] = y2New
-			svfV2[c] = v2New
-
-			svfOut[c] = y2New
-			svfD2[c] = SVF4_WN2 * (y1New - y2New) - 2.0 * SVF4_WN * v2New
+		latestDampedSlot = when {
+			dampedCnt == 0 -> -1
+			minW < 0.999 -> worstWSlot
+			else -> worstPhiSlot
 		}
 	}
 
-	private fun computeJointCenterRAcc() {
-		// svfOut[0..2] = p_c7 filtered, svfD2[0..2] = a_c7
-		// svfOut[3..29] = a_f[0..8], svfD2[30..110] = k_f[0..8]
-		for (ei in 0 until 9) {
-			val p = ACC_EDGE_P[ei]
-			val c = ACC_EDGE_C[ei]
-			val topActive = when (ei) {
-				0, 1 -> hasSeparateWaist
-				6 -> hasLeftArm
-				7 -> hasRightArm
-				else -> true
-			}
-			val ok = topActive && curFresh[p] && curFresh[c]
-			accEdgeActive[ei] = topActive
-			if (!ok) {
-				accEdgeRes[ei] = 0.0
-				continue
-			}
-			val uOff = ei * 6
-			val apOff = 3 + p * 3
-			val acOff = 3 + c * 3
-			val kpOff = 30 + p * 9
-			val kcOff = 30 + c * 9
-			var resSq = 0.0
-			for (row in 0 until 3) {
-				val kpR = kpOff + row * 3
-				val kcR = kcOff + row * 3
-				val ajP = svfOut[apOff + row] +
-					svfD2[kpR] *
-					uEdge[uOff] +
-					svfD2[kpR + 1] *
-					uEdge[uOff + 1] +
-					svfD2[kpR + 2] *
-					uEdge[uOff + 2]
-				val ajC = svfOut[acOff + row] +
-					svfD2[kcR] *
-					uEdge[uOff + 3] +
-					svfD2[kcR + 1] *
-					uEdge[uOff + 4] +
-					svfD2[kcR + 2] *
-					uEdge[uOff + 5]
-				val diff = ajC - ajP
-				resSq += diff * diff
-			}
-			accEdgeRes[ei] = sqrt(resSq) / ACC_SCALE[ei]
-		}
-
-		// Edge 9: CHEST -> C7
-		accEdgeActive[9] = true
-		if (curFresh[2] && curHmdFresh) {
-			val a2Off = 3 + 2 * 3
-			val k2Off = 30 + 2 * 9
-			var resSq = 0.0
-			for (row in 0 until 3) {
-				val kR = k2Off + row * 3
-				val ajTop = svfOut[a2Off + row] +
-					svfD2[kR] *
-					uChTop[0] +
-					svfD2[kR + 1] *
-					uChTop[1] +
-					svfD2[kR + 2] *
-					uChTop[2]
-				val diff = ajTop - svfD2[row]
-				resSq += diff * diff
-			}
-			accEdgeRes[9] = sqrt(resSq)
-		} else {
-			accEdgeRes[9] = 0.0
-		}
-
-		solveStarNodeAccFault()
-	}
-
-	private fun solveStarNodeAccFault() {
-		var anyPos = false
-		for (ei in 0 until NUM_ACC_EDGES) {
-			if (accEdgeActive[ei] && accEdgeRes[ei] > 1e-12) {
-				anyPos = true
-				break
-			}
-		}
-		if (!anyPos) {
-			curRAcc.fill(0.0)
-			return
-		}
-
-		irlsS.fill(0.0)
-		val eps = 0.08
-		val regLam = 0.35
-
-		for (iter in 0 until 12) {
-			System.arraycopy(irlsS, 0, irlsSPrev, 0, NUM_NODES)
-			for (k in 0 until NUM_NODES) irlsRhs[k] = -regLam
-			irlsBtWB.fill(0.0)
-			for (k in 0 until NUM_NODES) irlsBtWB[k * NUM_NODES + k] = 0.15
-
-			for (ei in 0 until NUM_ACC_EDGES) {
-				if (!accEdgeActive[ei]) continue
-				val p = ACC_EDGE_P[ei]
-				val c = ACC_EDGE_C[ei]
-				val pred = irlsS[p] + (if (c >= 0) irlsS[c] else 0.0)
-				val r = accEdgeRes[ei]
-				val w = 1.0 / max(abs(r - pred), eps)
-				irlsBtWB[p * NUM_NODES + p] += w
-				irlsRhs[p] += w * r
-				if (c >= 0) {
-					irlsBtWB[c * NUM_NODES + c] += w
-					irlsBtWB[p * NUM_NODES + c] += w
-					irlsBtWB[c * NUM_NODES + p] += w
-					irlsRhs[c] += w * r
-				}
-			}
-
-			IkMath.solveSpdCholeskyInPlace(NUM_NODES, irlsBtWB, irlsRhs, irlsS, irlsL, regEps = 1e-12)
-			var changed = false
-			for (k in 0 until NUM_NODES) {
-				val clamped = max(0.0, irlsS[k])
-				irlsS[k] = clamped
-				if (abs(clamped - irlsSPrev[k]) > 1e-12) changed = true
-			}
-			if (!changed) break
-		}
-
-		for (k in 0 until NUM_NODES) curRAcc[k] = irlsS[k]
-		if (!hasSeparateWaist) curRAcc[1] = 0.0
-		if (!hasLeftArm) curRAcc[7] = 0.0
-		if (!hasRightArm) curRAcc[8] = 0.0
-	}
-
-	private fun stepLpf2AndVel(dtS: Double) {
-		val ex = exp(-LPF2_SIG * dtS)
-		val cd = cos(LPF2_WD * dtS)
-		val sd = sin(LPF2_WD * dtS)
-		val cEe = ex * (cd + (LPF2_SIG / LPF2_WD) * sd)
-		val cEv = ex * (sd / LPF2_WD)
-		val cVe = ex * ((-LPF2_SIG * LPF2_SIG / LPF2_WD - LPF2_WD) * sd)
-		val cVv = ex * (cd - (LPF2_SIG / LPF2_WD) * sd)
-
-		for (c in 0 until NUM_LPF_CH) {
-			val xn = lpfXNow[c]
-			val uk = 0.5 * (lpfXPrev[c] + xn)
-			lpfXPrev[c] = xn
-			val e0 = lpfY[c] - uk
-			val vOld = lpfV[c]
-			val en = cEe * e0 + cEv * vOld
-			lpfV[c] = cVe * e0 + cVv * vOld
-			lpfY[c] = uk + en
-		}
-	}
-
-	private fun stepB2VqfHmd(dtS: Double) {
-		// lpfV[0..2] is current v_hmd; prevVhmd[0..2] is previous v_hmd
-		val halfDt = 0.5 * dtS
-		for (axis in 0 until 2) {
-			val c = if (axis == 0) 0 else 2
-			val vp = prevVhmd[c]
-			val vc = lpfV[c]
-			val vm = 0.5 * (vp + vc)
-			val y = vqfHmdY[axis]
-			val z = vqfHmdZ[axis]
-			val ky1 = z
-			val kz1 = VQF_W02 * (vp - y) - VQF_DAMP * z
-			val yM = y + halfDt * ky1
-			val zM = z + halfDt * kz1
-			val ky2 = zM
-			val kz2 = VQF_W02 * (vm - yM) - VQF_DAMP * zM
-			vqfHmdY[axis] = y + dtS * ky2
-			vqfHmdZ[axis] = z + dtS * kz2
-		}
-	}
-
-	private fun stepB2VqfMulti(dtS: Double) {
-		val halfDt = 0.5 * dtS
-		for (k in 0 until NUM_NODES) {
-			val vOff = k * 3
-			val sOff = k * 2
-			for (axis in 0 until 2) {
-				val comp = if (axis == 0) 0 else 2
-				val vp = prevVAnchor[vOff + comp]
-				val vc = vAnchor[vOff + comp]
-				val vm = 0.5 * (vp + vc)
-				val y = vqfNodeY[sOff + axis]
-				val z = vqfNodeZ[sOff + axis]
-				val ky1 = z
-				val kz1 = VQF_W02 * (vp - y) - VQF_DAMP * z
-				val yM = y + halfDt * ky1
-				val zM = z + halfDt * kz1
-				val ky2 = zM
-				val kz2 = VQF_W02 * (vm - yM) - VQF_DAMP * zM
-				vqfNodeY[sOff + axis] = y + dtS * ky2
-				vqfNodeZ[sOff + axis] = z + dtS * kz2
-			}
-		}
-	}
-
-	private fun stepLeakyVelStream(
-		dtS: Double,
-		tauLeak: Double,
-		nStreams: Int,
-		aCur: DoubleArray,
-		aPrev: DoubleArray,
-		vAnchorCur: DoubleArray,
-		vAnchorPrev: DoubleArray,
-		broadcastAnchor: Boolean,
-		vState: DoubleArray,
-		pState: DoubleArray,
-		vPrevOut: DoubleArray?,
-	) {
-		val negRatio = -dtS / tauLeak
-		val alpha = exp(negRatio)
-		val gain = (-expm1(negRatio)) * tauLeak
-		val halfDt = 0.5 * dtS
-		for (k in 0 until nStreams) {
-			val o = k * 3
-			val ao = if (broadcastAnchor) 0 else o
-			for (c in 0 until 3) {
-				val vOld = vState[o + c]
-				if (vPrevOut != null) vPrevOut[o + c] = vOld
-				val vtMid = 0.5 * (vAnchorPrev[ao + c] + vAnchorCur[ao + c])
-				val aMid = 0.5 * (aPrev[o + c] + aCur[o + c])
-				val vNew = vtMid + alpha * (vOld - vtMid) + aMid * gain
-				vState[o + c] = vNew
-				pState[o + c] += halfDt * (vOld + vNew)
-			}
-		}
-	}
-
-	private fun stepShinHipAnchoredVelocity(dtS: Double) {
-		val negRatio = -dtS / LEAKY_TAU
-		val alpha = exp(negRatio)
-		val gain = (-expm1(negRatio)) * LEAKY_TAU
-		for (leg in 0 until 2) {
-			val shNode = 5 + leg
-			val thNode = 3 + leg
-			val aOff = shNode * 3
-			val ancOff = thNode * 3
-			val sOff = leg * 3
-			for (c in 0 until 3) {
-				val vOld = vSphSh[sOff + c]
-				val vtMid = 0.5 * (prevVAnchor[ancOff + c] + vAnchor[ancOff + c])
-				val aMid = 0.5 * (prevACorr[aOff + c] + aCorr[aOff + c])
-				vSphSh[sOff + c] = vtMid + alpha * (vOld - vtMid) + aMid * gain
-			}
-		}
-	}
-
-	private fun computeVAnchorDag(dtS: Double) {
-		val decUp = exp(-dtS / TAU_UPSTREAM_HOLD)
-
-		// Strictly proximal/upstream hold weights (exact 0.000000 self-feedback!)
-		val wChUp = stepUpstreamWeight(0, sphEdgeDH[9], accEdgeRes[9], decUp)
-		val wWaUp = if (hasSeparateWaist) {
-			stepUpstreamWeight(1, min(sphEdgeDH[1], sphEdgeDH[10]), accEdgeRes[1], decUp)
-		} else {
-			1.0
-		}
-		val wHpUp = if (hasSeparateWaist) {
-			stepUpstreamWeight(2, min(sphEdgeDH[0], sphEdgeDH[8]), min(accEdgeRes[0], accEdgeRes[8]), decUp)
-		} else {
-			stepUpstreamWeight(2, sphEdgeDH[8], accEdgeRes[8], decUp)
-		}
-		val wLthUp = stepUpstreamWeight(3, sphEdgeDH[2], accEdgeRes[2], decUp)
-		val wRthUp = stepUpstreamWeight(4, sphEdgeDH[3], accEdgeRes[3], decUp)
-
-		val wcHp = wHpUp * (if (hasSeparateWaist) wWaUp else 1.0) * wChUp
-		val wcLth = wLthUp * wcHp
-		val wcRth = wRthUp * wcHp
-
-		// lpfV offsets: 0..2 = ph vel; 3..29 = 9 raw joints [L5(0), T12(1), C7(2), LHip(3), RHip(4), LK(5), RK(6), LSh(7), RSh(8)]
-		val rL5 = 3
-		val rT12 = 6
-		val rC7 = 9
-		val rLHip = 12
-		val rRHip = 15
-		val rLK = 18
-		val rRK = 21
-		val rLSh = 24
-		val rRSh = 27
-
-		for (c in 0 until 3) {
-			val vc7 = lpfV[rC7 + c]
-			val vt12 = wChUp * lpfV[rT12 + c] + (1.0 - wChUp) * vc7
-			val vl5 = if (hasSeparateWaist) (wWaUp * lpfV[rL5 + c] + (1.0 - wWaUp) * vt12) else vt12
-			val vlhip = wcHp * lpfV[rLHip + c] + (1.0 - wcHp) * vl5
-			val vrhip = wcHp * lpfV[rRHip + c] + (1.0 - wcHp) * vl5
-			val vlk = wcLth * lpfV[rLK + c] + (1.0 - wcLth) * vlhip
-			val vrk = wcRth * lpfV[rRK + c] + (1.0 - wcRth) * vrhip
-			val vlsh = wChUp * lpfV[rLSh + c] + (1.0 - wChUp) * vc7
-			val vrsh = wChUp * lpfV[rRSh + c] + (1.0 - wChUp) * vc7
-
-			vAnchor[0 * 3 + c] = vl5
-			vAnchor[1 * 3 + c] = vt12
-			vAnchor[2 * 3 + c] = vc7
-			vAnchor[3 * 3 + c] = vlhip
-			vAnchor[4 * 3 + c] = vrhip
-			vAnchor[5 * 3 + c] = vlk
-			vAnchor[6 * 3 + c] = vrk
-			vAnchor[7 * 3 + c] = vlsh
-			vAnchor[8 * 3 + c] = vrsh
-		}
-	}
-
-	private fun stepUpstreamWeight(slot: Int, dE: Double, aE: Double, dec: Double): Double {
-		val zd = max(0.0, dE - D_0) / D_S
-		val za = max(0.0, aE - A_0) / A_S
-		val sInst = zd * zd + za * za
-		val held = max(sInst, upstreamHoldS[slot] * dec)
-		upstreamHoldS[slot] = held
-		val sEff = max(sInst, 0.90 * held)
-		val inv = 1.0 / (1.0 + sEff / PHI)
-		return (inv * inv).coerceIn(0.01, 1.0)
-	}
-
-	private fun pushRingSample() {
-		val slot = ringWrite
-		ringT[slot] = clockS
-		ringEpoch[slot] = epochId
-		ringFreshMask[slot] = curFreshMask
-		System.arraycopy(curPc7, 0, ringPc7, slot * 3, 3)
-		System.arraycopy(curPfk, 0, ringPfk, slot * NUM_NODES * 3, NUM_NODES * 3)
-		System.arraycopy(pFreeH, 0, ringPfreeH, slot * NUM_NODES * 3, NUM_NODES * 3)
-		System.arraycopy(pFree, 0, ringPfree, slot * NUM_NODES * 3, NUM_NODES * 3)
-		System.arraycopy(pSph, 0, ringPsph, slot * NUM_NODES * 3, NUM_NODES * 3)
-
-		ringWrite = (ringWrite + 1) % RING_CAP
-		if (ringCount < RING_CAP) ringCount++
-		lastRingPushClockS = clockS
-	}
-
-	private fun logicalToPhys(logicalIdx: Int): Int {
-		val head = if (ringCount < RING_CAP) 0 else ringWrite
-		return (head + logicalIdx) % RING_CAP
-	}
-
-	/** Binary search equivalent of numpy searchsorted(t, tNow - lagS, side='left') returning physical ring index, or -1 if empty. */
-	private fun findLagIndex(lagS: Double): Int {
-		if (ringCount == 0) return -1
-		val targetT = clockS - lagS
-		var lo = 0
-		var hi = ringCount - 1
-		while (lo < hi) {
-			val mid = (lo + hi) ushr 1
-			val pMid = logicalToPhys(mid)
-			if (ringT[pMid] < targetT) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		return logicalToPhys(lo)
-	}
-
-	private fun findSameEpochLagOrEarliest(phys75: Int): Int {
-		if (ringCount == 0) return -1
-		if (phys75 >= 0 && ringEpoch[phys75] == epochId) return phys75
-		var lo = 0
-		var hi = ringCount - 1
-		while (lo < hi) {
-			val mid = (lo + hi) ushr 1
-			if (ringEpoch[logicalToPhys(mid)] < epochId) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		val p = logicalToPhys(lo)
-		return if (ringEpoch[p] == epochId) p else -1
-	}
-
-	private fun checkD2Validity(p1: Int, p2: Int): Boolean {
-		if (p1 < 0 || p2 < 0) return false
-		if (ringEpoch[p1] != epochId || ringEpoch[p2] != epochId) return false
-		val dt1 = clockS - ringT[p1]
-		val dt2 = ringT[p1] - ringT[p2]
-		return dt1 >= 0.20 && dt2 >= 0.20 && dt1 <= 0.65 && dt2 <= 0.65
-	}
-
-	private fun evalD2SphereEdges(
-		p1: Int,
-		p2: Int,
-		usePass1FreeH: Boolean,
-		outEdges: DoubleArray,
-	) {
-		val dt1 = max(clockS - ringT[p1], 1e-4)
-		val dt2 = max(ringT[p1] - ringT[p2], 1e-4)
-		val invDt1 = 1.0 / dt1
-		val invDt2 = 1.0 / dt2
-		val sc = (2.0 * H2_WINDOW) / max(dt1 + dt2, 1e-4)
-
-		val sphArr = if (usePass1FreeH) ringPfreeH else ringPfree
-		val sphCurUse = if (usePass1FreeH) pFreeH else pFree
-
-		val p1ArrOff = p1 * NUM_NODES * 3
-		val p2ArrOff = p2 * NUM_NODES * 3
-		val p1C7Off = p1 * 3
-		val p2C7Off = p2 * 3
-
-		val maskBoth = curFreshMask and ringFreshMask[p1] and ringFreshMask[p2]
-
-		for (ei in 0 until NUM_SPH_EDGES) {
-			val p = SPH_EDGE_P[ei]
-			val c = SPH_EDGE_C[ei]
-			val edgeTopologyActive = when (ei) {
-				0, 1, 10 -> hasSeparateWaist
-				6 -> hasLeftArm
-				7 -> hasRightArm
-				else -> true
-			}
-			sphEdgeActive[ei] = edgeTopologyActive
-			val pi = if (p < 0) 9 else p
-			val freshOk = edgeTopologyActive &&
-				((maskBoth ushr c) and 1 != 0) &&
-				((maskBoth ushr pi) and 1 != 0)
-			if (!freshOk) {
-				outEdges[ei] = 0.0
-				continue
-			}
-
-			val cOff = c * 3
-			var errSq = 0.0
-			for (comp in 0 until 3) {
-				val sCurC = sphCurUse[cOff + comp]
-				val s1C = sphArr[p1ArrOff + cOff + comp]
-				val s2C = sphArr[p2ArrOff + cOff + comp]
-				val d2sC = sc * ((sCurC - s1C) * invDt1 - (s1C - s2C) * invDt2)
-
-				val fCurC = curPfk[cOff + comp]
-				val f1C = ringPfk[p1ArrOff + cOff + comp]
-				val f2C = ringPfk[p2ArrOff + cOff + comp]
-				val d2fC = sc * ((fCurC - f1C) * invDt1 - (f1C - f2C) * invDt2)
-
-				val d2sP: Double
-				val d2fP: Double
-				if (p < 0) {
-					val pCur = curPc7[comp]
-					val p1V = ringPc7[p1C7Off + comp]
-					val p2V = ringPc7[p2C7Off + comp]
-					val d = sc * ((pCur - p1V) * invDt1 - (p1V - p2V) * invDt2)
-					d2sP = d
-					d2fP = d
-				} else {
-					val pOff = p * 3
-					val sCurP = sphCurUse[pOff + comp]
-					val s1P = sphArr[p1ArrOff + pOff + comp]
-					val s2P = sphArr[p2ArrOff + pOff + comp]
-					d2sP = sc * ((sCurP - s1P) * invDt1 - (s1P - s2P) * invDt2)
-
-					val fCurP = curPfk[pOff + comp]
-					val f1P = ringPfk[p1ArrOff + pOff + comp]
-					val f2P = ringPfk[p2ArrOff + pOff + comp]
-					d2fP = sc * ((fCurP - f1P) * invDt1 - (f1P - f2P) * invDt2)
-				}
-
-				val diff = (d2sC - d2sP) - (d2fC - d2fP)
-				errSq += diff * diff
-			}
-			outEdges[ei] = sqrt(errSq)
-		}
-	}
-
-	private fun solveNodeSphereDisagreement() {
-		var anyPos = false
-		for (ei in 0 until NUM_SPH_EDGES) {
-			if (sphEdgeActive[ei] && sphEdgeD[ei] > 1e-12) {
-				anyPos = true
-				break
-			}
-		}
-		if (!anyPos) {
-			curDNode.fill(0.0)
-			return
-		}
-
-		irlsS.fill(0.0)
-		val eps = 0.015
-		val regLam = 0.012
-
-		for (iter in 0 until 8) {
-			System.arraycopy(irlsS, 0, irlsSPrev, 0, NUM_NODES)
-			for (k in 0 until NUM_NODES) irlsRhs[k] = -regLam
-			irlsBtWB.fill(0.0)
-			for (k in 0 until NUM_NODES) irlsBtWB[k * NUM_NODES + k] = 0.05
-
-			for (ei in 0 until NUM_SPH_EDGES) {
-				if (!sphEdgeActive[ei]) continue
-				val p = SPH_EDGE_P[ei]
-				val mRaw = SPH_EDGE_M[ei]
-				val m = if (mRaw == 1 && !hasSeparateWaist) -1 else mRaw
-				val c = SPH_EDGE_C[ei]
-				// Weight adjustment in 6T: boost direct HIP->CHEST (edge 8) to 1.0 when waist absent
-				val ew = if (!hasSeparateWaist && ei == 8) 1.0 else SPH_EDGE_W[ei]
-				val pred = ew * ((if (p >= 0) irlsS[p] else 0.0) + (if (m >= 0) irlsS[m] else 0.0) + irlsS[c])
-				val rw = ew * sphEdgeD[ei]
-				val w = 1.0 / max(abs(rw - pred), eps)
-				val wEw = w * ew
-				val wEw2 = wEw * ew
-
-				irlsBtWB[c * NUM_NODES + c] += wEw2
-				irlsRhs[c] += wEw * rw
-				if (p >= 0) {
-					irlsBtWB[p * NUM_NODES + p] += wEw2
-					irlsBtWB[p * NUM_NODES + c] += wEw2
-					irlsBtWB[c * NUM_NODES + p] += wEw2
-					irlsRhs[p] += wEw * rw
-				}
-				if (m >= 0) {
-					irlsBtWB[m * NUM_NODES + m] += wEw2
-					irlsBtWB[m * NUM_NODES + c] += wEw2
-					irlsBtWB[c * NUM_NODES + m] += wEw2
-					irlsRhs[m] += wEw * rw
-					if (p >= 0) {
-						irlsBtWB[p * NUM_NODES + m] += wEw2
-						irlsBtWB[m * NUM_NODES + p] += wEw2
-					}
-				}
-			}
-
-			IkMath.solveSpdCholeskyInPlace(NUM_NODES, irlsBtWB, irlsRhs, irlsS, irlsL, regEps = 1e-12)
-			var changed = false
-			for (k in 0 until NUM_NODES) {
-				val clamped = max(0.0, irlsS[k])
-				irlsS[k] = clamped
-				if (abs(clamped - irlsSPrev[k]) > 1e-12) changed = true
-			}
-			if (!changed) break
-		}
-
-		for (k in 0 until NUM_NODES) curDNode[k] = irlsS[k]
-		if (!hasSeparateWaist) curDNode[1] = 0.0
-		if (!hasLeftArm) curDNode[7] = 0.0
-		if (!hasRightArm) curDNode[8] = 0.0
-	}
-
-	private fun computeGeometryAndConeStrain() {
-		// Spine up-vectors: u_hd = rh[:, 1], u_ch = R[2][:, 1], u_wa = R[1][:, 1], u_hp = R[0][:, 1]
-		val hdX = curRh[1]
-		val hdY = curRh[4]
-		val hdZ = curRh[7]
-		val chX = curRmeas[2 * 9 + 1]
-		val chY = curRmeas[2 * 9 + 4]
-		val chZ = curRmeas[2 * 9 + 7]
-		val waX = curRmeas[1 * 9 + 1]
-		val waY = curRmeas[1 * 9 + 4]
-		val waZ = curRmeas[1 * 9 + 7]
-		val hpX = curRmeas[0 * 9 + 1]
-		val hpY = curRmeas[0 * 9 + 4]
-		val hpZ = curRmeas[0 * 9 + 7]
-
-		val thCerv = angVecDeg(hdX, hdY, hdZ, chX, chY, chZ)
-		curThThor = angVecDeg(chX, chY, chZ, waX, waY, waZ)
-
-		val sCw = max(ucLen + chLen + 0.5 * waLen + neckLen, 1e-4)
-		val aCh = (neckLen + ucLen) / sCw
-		var px = (1.0 - aCh) * hdX + aCh * waX
-		var py = (1.0 - aCh) * hdY + aCh * waY
-		var pz = (1.0 - aCh) * hdZ + aCh * waZ
-		var pn = sqrt(px * px + py * py + pz * pz)
-		if (pn > 1e-12) {
-			curResCh = angVecDeg(chX, chY, chZ, px / pn, py / pn, pz / pn)
-		} else {
-			curResCh = 0.0
-		}
-
-		val sWh = max(chLen + waLen + 0.5 * hiLen, 1e-4)
-		val aWa = (chLen + 0.5 * waLen) / sWh
-		px = (1.0 - aWa) * chX + aWa * hpX
-		py = (1.0 - aWa) * chY + aWa * hpY
-		pz = (1.0 - aWa) * chZ + aWa * hpZ
-		pn = sqrt(px * px + py * py + pz * pz)
-		if (pn > 1e-12) {
-			curResWa = angVecDeg(waX, waY, waZ, px / pn, py / pn, pz / pn)
-		} else {
-			curResWa = 0.0
-		}
-
-		val lthX = curRmeas[3 * 9 + 1]
-		val lthY = curRmeas[3 * 9 + 4]
-		val lthZ = curRmeas[3 * 9 + 7]
-		val rthX = curRmeas[4 * 9 + 1]
-		val rthY = curRmeas[4 * 9 + 4]
-		val rthZ = curRmeas[4 * 9 + 7]
-		val lshX = curRmeas[5 * 9 + 1]
-		val lshY = curRmeas[5 * 9 + 4]
-		val lshZ = curRmeas[5 * 9 + 7]
-		val rshX = curRmeas[6 * 9 + 1]
-		val rshY = curRmeas[6 * 9 + 4]
-		val rshZ = curRmeas[6 * 9 + 7]
-
-		val v01 = if (hasSeparateWaist) max(0.0, angVecDeg(hpX, hpY, hpZ, waX, waY, waZ) - CONE_01) else 0.0
-		val v12 = if (hasSeparateWaist) max(0.0, curThThor - CONE_12) else 0.0
-		val v02 = max(0.0, angVecDeg(hpX, hpY, hpZ, chX, chY, chZ) - CONE_02)
-		val v03 = max(0.0, angVecDeg(hpX, hpY, hpZ, lthX, lthY, lthZ) - CONE_03)
-		val v04 = max(0.0, angVecDeg(hpX, hpY, hpZ, rthX, rthY, rthZ) - CONE_04)
-		val v35 = max(0.0, angVecDeg(lthX, lthY, lthZ, lshX, lshY, lshZ) - CONE_35)
-		val v46 = max(0.0, angVecDeg(rthX, rthY, rthZ, rshX, rshY, rshZ) - CONE_46)
-
-		val vChHmd = max(0.0, thCerv - 85.0)
-		coneNode[0] = if (hasSeparateWaist) max(min(v01, v02), min(v03, v04)) else min(v03, v04)
-		coneNode[1] = if (hasSeparateWaist) min(v01, v12) else 0.0
-		coneNode[2] = if (hasSeparateWaist) min(min(v12, v02), vChHmd) else min(v02, vChHmd)
-		coneNode[3] = max(min(v03, v35), 0.5 * v03)
-		coneNode[4] = max(min(v04, v46), 0.5 * v04)
-		coneNode[5] = 0.75 * v35
-		coneNode[6] = 0.75 * v46
-		coneNode[7] = 0.0
-		coneNode[8] = 0.0
-	}
-
-	private fun computeInstantaneousScoresAndWeights(dtS: Double) {
-		for (k in 0 until NUM_NODES) {
-			zD[k] = max(0.0, curDNode[k] - D_0) / D_S
-			zA[k] = max(0.0, curRAcc[k] - A_0) / A_S
-			zCone[k] = max(0.0, coneNode[k] - CONE_0) / CONE_S
-			zSp[k] = 0.0
-		}
-
-		if (hasSeparateWaist) {
-			val thorEx = max(0.0, curThThor - THOR_0) / THOR_S
-			val thorHard = max(0.0, curThThor - THOR_HARD) / THOR_S
-			val dynTorso = min(max(zD[2] + zA[2], zD[1] + zA[1]), 1.0)
-			val thorEff = thorHard + dynTorso * max(0.0, thorEx - thorHard)
-			val rcW = (curResCh / max(curResCh + curResWa, 1e-3)).coerceIn(0.0, 1.0)
-			zSp[2] = thorEff * rcW * 0.65
-			zSp[1] = thorEff * (1.0 - rcW) * 0.65
-		} else {
-			// In 6T without separate WAIST IMU, total HIP->CHEST torso ROM is 87 deg
-			val thorEx6 = max(0.0, curThThor - 65.0) / THOR_S
-			val thorHard6 = max(0.0, curThThor - CONE_02) / THOR_S
-			val dynTorso = min(zD[2] + zA[2], 1.0)
-			zSp[2] = (thorHard6 + dynTorso * max(0.0, thorEx6 - thorHard6)) * 0.65
-			zSp[1] = 0.0
-		}
-
-		val alphaUp = 1.0 - exp(-dtS / TAU_UP)
-		for (k in 0 until NUM_NODES) {
-			val activeSlot = when (k) {
-				1 -> hasSeparateWaist
-				7 -> hasLeftArm
-				8 -> hasRightArm
-				else -> true
-			}
-			val si = if (activeSlot) {
-				zD[k] * zD[k] + zA[k] * zA[k] + zCone[k] * zCone[k] + zSp[k] * zSp[k]
-			} else {
-				0.0
-			}
-			sInst[k] = si
-			val inv = 1.0 / (1.0 + si / PHI)
-			val wRaw = (inv * inv).coerceIn(0.01, 1.0)
-			val prevW = wInst[k]
-			wInst[k] = if (wRaw < prevW) wRaw else (prevW + alphaUp * (wRaw - prevW)).coerceIn(0.01, 1.0)
-		}
-	}
-
-	private fun computeHoldWeights(dtS: Double) {
-		val aMot = 1.0 - exp(-dtS / 0.22)
-		val aPose = 1.0 - exp(-dtS / 0.35)
-		val alphaUp = 1.0 - exp(-dtS / TAU_UP)
-
-		for (k in 0 until NUM_NODES) {
-			val activeSlot = when (k) {
-				1 -> hasSeparateWaist
-				7 -> hasLeftArm
-				8 -> hasRightArm
-				else -> true
-			}
-			if (!activeSlot) {
-				mShock[k] = 0.0
-				sEff[k] = 0.0
-				curW[k] = 1.0
-				continue
-			}
-
-			val dr = curDNode[k] / D_0
-			val transClean = ((pSphDispNorm[k] - 0.08) / 0.14).coerceIn(0.0, 1.0) * exp(-(dr * dr))
-			val drRot = curDNode[k] / (0.75 * D_0)
-			val arRot = curRAcc[k] / (0.85 * A_0)
-			val rotClean = ((omegaEma[k] - 18.0) / 30.0).coerceIn(0.0, 1.0) * exp(-(drRot * drRot)) * exp(-(arRot * arRot))
-			val motRaw = max(transClean, rotClean)
-			motAgreeEma[k] += aMot * (motRaw - motAgreeEma[k])
-
-			val sNoD2 = zA[k] * zA[k] + zCone[k] * zCone[k] + zSp[k] * zSp[k]
-			val angR = angBodyDeg[k] / 11.0
-			val snR = sNoD2 / 0.35
-			val dnR = curDNode[k] / (1.2 * D_0)
-			val poseRaw = exp(-(angR * angR)) * exp(-(snR * snR)) * exp(-(dnR * dnR))
-			poseAgreeEma[k] += aPose * (poseRaw - poseAgreeEma[k])
-
-			val clearRate = max(motAgreeEma[k], poseAgreeEma[k]).coerceIn(0.0, 1.0)
-			val invTau = (1.0 / TAU_MEM_C) + (clearRate * clearRate) / 0.08
-			val dec = exp(-dtS * invTau)
-			val memIn = min(sInst[k], S_MEM_CAP)
-			val ms = max(memIn, mShock[k] * dec)
-			mShock[k] = ms
-
-			val se = max(sInst[k], 0.90 * ms)
-			sEff[k] = se
-			val inv = 1.0 / (1.0 + se / PHI)
-			val wRaw = (inv * inv).coerceIn(0.01, 1.0)
-			val prevW = curW[k]
-			curW[k] = if (wRaw < prevW) wRaw else (prevW + alphaUp * (wRaw - prevW)).coerceIn(0.01, 1.0)
-		}
-	}
-
-	private fun updateLandedSphere(
-		dtS: Double,
-		wArr: DoubleArray,
-		vCur: DoubleArray,
-		vPrev: DoubleArray,
-		pOut: DoubleArray,
-	) {
-		val w2 = wArr[2]
-		val w1 = wArr[1] * w2
-		val w0 = wArr[0] * (if (hasSeparateWaist) w1 else w2)
-		wChain[2] = w2
-		wChain[1] = if (hasSeparateWaist) w1 else w0
-		wChain[0] = w0
-		wChain[3] = wArr[3] * w0
-		wChain[4] = wArr[4] * w0
-		wChain[5] = wArr[5] * wChain[3]
-		wChain[6] = wArr[6] * wChain[4]
-		wChain[7] = wArr[7] * w2
-		wChain[8] = wArr[8] * w2
-
-		val halfDt = 0.5 * dtS
-		for (k in 0 until NUM_NODES) {
-			val wc = wChain[k]
-			val alpha = 1.0 - exp(-dtS * (wc * wc * wc) / TAU_POS)
-			val o = k * 3
-			for (c in 0 until 3) {
-				val pPred = pOut[o + c] + halfDt * (vPrev[o + c] + vCur[o + c])
-				pOut[o + c] = pPred + alpha * (curPfk[o + c] - pPred)
-			}
-		}
-	}
-
-	private fun solveRBody(
-		pLand: DoubleArray,
-		wArr: DoubleArray,
-		rOut: DoubleArray,
-	) {
-		System.arraycopy(curRmeas, 0, rOut, 0, NUM_NODES * 9)
-
-		val wHp = wArr[0]
-		val wWa = if (hasSeparateWaist) wArr[1] else wHp
-		val wCh = wArr[2]
-
-		val hdX = curRh[1]
-		val hdY = curRh[4]
-		val hdZ = curRh[7]
-		val hpX = curRmeas[1]
-		val hpY = curRmeas[4]
-		val hpZ = curRmeas[7]
-		val waX = curRmeas[9 + 1]
-		val waY = curRmeas[9 + 4]
-		val waZ = curRmeas[9 + 7]
-
-		// --- Torso CHEST (2) ---
-		val denomChLow = wWa + wHp
-		val alphaChLow = if (!hasSeparateWaist) {
-			0.0
-		} else if (denomChLow > 0.05) {
-			wWa / max(denomChLow, 1e-4)
-		} else {
-			0.5
-		}
-		slerpMat3(curRmeas, 0, curRmeas, 9, alphaChLow, rTmp9, 0) // R_ch_yaw_ref in rTmp9
-
-		var uxLow = (1.0 - alphaChLow) * hpX + alphaChLow * waX
-		var uyLow = (1.0 - alphaChLow) * hpY + alphaChLow * waY
-		var uzLow = (1.0 - alphaChLow) * hpZ + alphaChLow * waZ
-		val uLowN = max(sqrt(uxLow * uxLow + uyLow * uyLow + uzLow * uzLow), 1e-12)
-		uxLow /= uLowN
-		uyLow /= uLowN
-		uzLow /= uLowN
-
-		val alphaCh = (neckLen + ucLen) / max(neckLen + ucLen + chLen + 0.5 * waLen, 1e-4)
-		val wLowClean = max(wWa, wHp).coerceIn(0.0, 1.0)
-		var wHdEff = (1.0 - alphaCh * (1.0 + 0.45 * wLowClean)).coerceIn(0.22, 1.0 - alphaCh)
-		val xSt = ((uyLow - 0.35) / 0.30).coerceIn(0.0, 1.0)
-		val standTorso = xSt * xSt * (3.0 - 2.0 * xSt)
-		wHdEff *= standTorso
-
-		var uChBx = wHdEff * hdX + (1.0 - wHdEff) * uxLow
-		var uChBy = wHdEff * hdY + (1.0 - wHdEff) * uyLow
-		var uChBz = wHdEff * hdZ + (1.0 - wHdEff) * uzLow
-		val uChBN = max(sqrt(uChBx * uChBx + uChBy * uChBy + uChBz * uChBz), 1e-12)
-		uChBx /= uChBN
-		uChBy /= uChBN
-		uChBz /= uChBN
-		vecFromToMul(rTmp9[1], rTmp9[4], rTmp9[7], uChBx, uChBy, uChBz, rTmp9, 0, rOut, 2 * 9)
-
-		// --- Torso WAIST (1) ---
-		if (hasSeparateWaist) {
-			val denomWa = wCh + wHp
-			val alphaWa = if (denomWa > 0.05) wHp / max(denomWa, 1e-4) else 0.5
-			slerpMat3(curRmeas, 2 * 9, curRmeas, 0, alphaWa, rOut, 1 * 9)
-		}
-
-		// --- Torso HIP (0) ---
-		if (hasSeparateWaist) {
-			val denomHp = wWa + wCh
-			val alphaHp = if (denomHp > 0.05) wCh / max(denomHp, 1e-4) else 0.5
-			slerpMat3(curRmeas, 1 * 9, curRmeas, 2 * 9, alphaHp, rOut, 0)
-		} else {
-			System.arraycopy(curRmeas, 2 * 9, rOut, 0, 9)
-		}
-
-		// Tentative blended torso matrices R_est_0 (in rTmp9/0 -> re-use 3 local mats cleanly)
-		// Store R_est_0, R_est_1, R_est_2 using rTmp2_9? Let's keep dedicated scratch slots?
-		// Reuse rOut slots for R_est_0..2 temporarily? NO, callers inspect rBody! Use 3 tiny local arrays or class scratch.
-		slerpMat3(rOut, 0, curRmeas, 0, wHp, rEst, 0)
-		slerpMat3(rOut, 2 * 9, curRmeas, 2 * 9, wCh, rEst, 2 * 9)
-		if (hasSeparateWaist) {
-			slerpMat3(rOut, 9, curRmeas, 9, wWa, rEst, 9)
-		} else {
-			System.arraycopy(rEst, 0, rEst, 9, 9)
-		}
-
-		val c7x = curPc7[0]
-		val c7y = curPc7[1]
-		val c7z = curPc7[2]
-		val lTotCh = ucLen + chLen
-		val rEst2 = 2 * 9
-		val waiHx = c7x - lTotCh * rEst[rEst2 + 1]
-		val waiHy = c7y - lTotCh * rEst[rEst2 + 4]
-		val waiHz = c7z - lTotCh * rEst[rEst2 + 7]
-
-		val rEst1 = 9
-		val hipHx = waiHx - waLen * rEst[rEst1 + 1]
-		val hipHy = waiHy - waLen * rEst[rEst1 + 4]
-		val hipHz = waiHz - waLen * rEst[rEst1 + 7]
-
-		val hpTx = hipHx - hiLen * rEst[1]
-		val hpTy = hipHy - hiLen * rEst[4]
-		val hpTz = hipHz - hiLen * rEst[7]
-
-		val hw = 0.5 * hipsWidth
-		val lHipX = hpTx - hw * rEst[0]
-		val lHipY = hpTy - hw * rEst[3]
-		val lHipZ = hpTz - hw * rEst[6]
-		val rHipX = hpTx + hw * rEst[0]
-		val rHipY = hpTy + hw * rEst[3]
-		val rHipZ = hpTz + hw * rEst[6]
-
-		// --- Rigid 2-Bone Leg IK for Left (3, 5) and Right (4, 6) ---
-		solveLegTwoBoneIk(3, 5, lHipX, lHipY, lHipZ, pLand, wArr, rOut)
-		solveLegTwoBoneIk(4, 6, rHipX, rHipY, rHipZ, pLand, wArr, rOut)
-
-		// --- Arms (7, 8): rigid 1-bone sphere IK from clean shoulder ---
-		if (hasLeftArm || hasRightArm) {
-			val ws = 0.5 * shWidth
-			if (hasLeftArm) {
-				val sx = c7x + rEst[rEst2 + 0] * (-ws) + rEst[rEst2 + 1] * (-shDist)
-				val sy = c7y + rEst[rEst2 + 3] * (-ws) + rEst[rEst2 + 4] * (-shDist)
-				val sz = c7z + rEst[rEst2 + 6] * (-ws) + rEst[rEst2 + 7] * (-shDist)
-				solveArmOneBoneIk(7, sx, sy, sz, pLand, rOut)
-			}
-			if (hasRightArm) {
-				val sx = c7x + rEst[rEst2 + 0] * ws + rEst[rEst2 + 1] * (-shDist)
-				val sy = c7y + rEst[rEst2 + 3] * ws + rEst[rEst2 + 4] * (-shDist)
-				val sz = c7z + rEst[rEst2 + 6] * ws + rEst[rEst2 + 7] * (-shDist)
-				solveArmOneBoneIk(8, sx, sy, sz, pLand, rOut)
-			}
-		}
-	}
-
-	private fun solveLegTwoBoneIk(
-		thI: Int,
-		shI: Int,
-		hipJx: Double,
-		hipJy: Double,
-		hipJz: Double,
-		pLand: DoubleArray,
-		wArr: DoubleArray,
-		rOut: DoubleArray,
-	) {
-		val wTh = wArr[thI]
-		val wSh = wArr[shI]
-		val thM = thI * 9
-		val shM = shI * 9
-		val shOff = shI * 3
-
-		val refOff = if (wSh >= 0.35) shM else 0
-		val refArr = if (wSh >= 0.35) curRmeas else rEst
-		val vx = -localOffs[shOff]
-		val vy = -llLen - localOffs[shOff + 1]
-		val vz = -localOffs[shOff + 2]
-
-		val ankX = pLand[shOff] + refArr[refOff] * vx + refArr[refOff + 1] * vy + refArr[refOff + 2] * vz
-		val ankY = pLand[shOff + 1] + refArr[refOff + 3] * vx + refArr[refOff + 4] * vy + refArr[refOff + 5] * vz
-		val ankZ = pLand[shOff + 2] + refArr[refOff + 6] * vx + refArr[refOff + 7] * vy + refArr[refOff + 8] * vz
-
-		val dx = ankX - hipJx
-		val dy = ankY - hipJy
-		val dz = ankZ - hipJz
-		val dNorm = sqrt(dx * dx + dy * dy + dz * dz)
-		val minD = abs(ulLen - llLen) + 0.02
-		val maxD = ulLen + llLen - 1e-4
-		val dClamped = dNorm.coerceIn(minD, max(minD, maxD))
-		val invD = 1.0 / max(dNorm, 1e-12)
-		val dhx = dx * invD
-		val dhy = dy * invD
-		val dhz = dz * invD
-
-		val cosA = ((ulLen * ulLen + dClamped * dClamped - llLen * llLen) / (2.0 * ulLen * dClamped)).coerceIn(-1.0, 1.0)
-		val sinA = sqrt(max(0.0, 1.0 - cosA * cosA))
-
-		// Forward hip direction perpendicular to thigh-to-ankle line
-		val fhx = -rEst[2]
-		val fhy = -rEst[5]
-		val fhz = -rEst[8]
-		val fDot = fhx * dhx + fhy * dhy + fhz * dhz
-		var fhpX = fhx - fDot * dhx
-		var fhpY = fhy - fDot * dhy
-		var fhpZ = fhz - fDot * dhz
-		val fhpN = max(sqrt(fhpX * fhpX + fhpY * fhpY + fhpZ * fhpZ), 1e-12)
-		fhpX /= fhpN
-		fhpY /= fhpN
-		fhpZ /= fhpN
-
-		// Shin knee hint
-		val kxSh = ankX + llLen * curRmeas[shM + 1]
-		val kySh = ankY + llLen * curRmeas[shM + 4]
-		val kzSh = ankZ + llLen * curRmeas[shM + 7]
-		val hx = kxSh - hipJx
-		val hy = kySh - hipJy
-		val hz = kzSh - hipJz
-		val hDot = hx * dhx + hy * dhy + hz * dhz
-		val hpx = hx - hDot * dhx
-		val hpy = hy - hDot * dhy
-		val hpz = hz - hDot * dhz
-		val hpN = sqrt(hpx * hpx + hpy * hpy + hpz * hpz)
-
-		var fpX = fhpX
-		var fpY = fhpY
-		var fpZ = fhpZ
-		if (wSh > 0.35 && hpN > 0.03) {
-			val invHp = 1.0 / hpN
-			val sx = hpx * invHp
-			val sy = hpy * invHp
-			val sz = hpz * invHp
-			if (sx * fhpX + sy * fhpY + sz * fhpZ >= -0.2) {
-				fpX = sx
-				fpY = sy
-				fpZ = sz
-			}
-		}
-
-		val kneeIkX = hipJx + ulLen * (cosA * dhx + sinA * fpX)
-		val kneeIkY = hipJy + ulLen * (cosA * dhy + sinA * fpY)
-		val kneeIkZ = hipJz + ulLen * (cosA * dhz + sinA * fpZ)
-
-		var uthx = hipJx - kneeIkX
-		var uthy = hipJy - kneeIkY
-		var uthz = hipJz - kneeIkZ
-		val uthN = max(sqrt(uthx * uthx + uthy * uthy + uthz * uthz), 1e-12)
-		uthx /= uthN
-		uthy /= uthN
-		uthz /= uthN
-
-		val yawAlpha = wSh / max(wSh + 0.3, 1e-4)
-		slerpMat3Arrays(rEst, 0, curRmeas, shM, yawAlpha, rTmp9, 0)
-		vecFromToMul(rTmp9[1], rTmp9[4], rTmp9[7], uthx, uthy, uthz, rTmp9, 0, rOut, thM)
-
-		// Fallback SHIN orientation (when SHIN is compromised, thigh is clean)
-		slerpMat3Arrays(rOut, thM, curRmeas, thM, wTh, rTmp2_9, 0)
-		val kcX = hipJx - ulLen * rTmp2_9[1]
-		val kcY = hipJy - ulLen * rTmp2_9[4]
-		val kcZ = hipJz - ulLen * rTmp2_9[7]
-		val axk = kcX - ankX
-		val ayk = kcY - ankY
-		val azk = kcZ - ankZ
-		val vn = sqrt(axk * axk + ayk * ayk + azk * azk)
-		val ushx: Double
-		val ushy: Double
-		val ushz: Double
-		if (vn < 0.10) {
-			ushx = rTmp2_9[1]
-			ushy = rTmp2_9[4]
-			ushz = rTmp2_9[7]
-		} else {
-			val invV = 1.0 / vn
-			ushx = axk * invV
-			ushy = ayk * invV
-			ushz = azk * invV
-		}
-		vecFromToMul(rTmp2_9[1], rTmp2_9[4], rTmp2_9[7], ushx, ushy, ushz, rTmp2_9, 0, rOut, shM)
-	}
-
-	private fun solveArmOneBoneIk(
-		uaI: Int,
-		shJx: Double,
-		shJy: Double,
-		shJz: Double,
-		pLand: DoubleArray,
-		rOut: DoubleArray,
-	) {
-		val rEst2 = 2 * 9
-		val o = uaI * 3
-		val dx = pLand[o] - shJx
-		val dy = pLand[o + 1] - shJy
-		val dz = pLand[o + 2] - shJz
-		val n = sqrt(dx * dx + dy * dy + dz * dz)
-		val ux: Double
-		val uy: Double
-		val uz: Double
-		if (n > 0.04) {
-			val invN = -1.0 / n
-			ux = dx * invN
-			uy = dy * invN
-			uz = dz * invN
-		} else {
-			ux = rEst[rEst2 + 1]
-			uy = rEst[rEst2 + 4]
-			uz = rEst[rEst2 + 7]
-		}
-		vecFromToMul(rEst[rEst2 + 1], rEst[rEst2 + 4], rEst[rEst2 + 7], ux, uy, uz, rEst, rEst2, rOut, uaI * 9)
-	}
-
-	private fun slerpMat3ToEst(k: Int, w: Double) {
-		val mOff = k * 9
-		mat3ToQuat(rBody, mOff, qTmp4A)
+	private fun applyVirtual6TWaist() {
 		slerpQuatsInto(
-			qTmp4A[0], qTmp4A[1], qTmp4A[2], qTmp4A[3],
-			qMeasW[k], qMeasX[k], qMeasY[k], qMeasZ[k],
-			w,
-			qTmp4B,
+			qEstW[2], qEstX[2], qEstY[2], qEstZ[2],
+			qEstW[0], qEstX[0], qEstY[0], qEstZ[0],
+			0.30,
+			tmpQ4A,
 		)
-		qEstW[k] = qTmp4B[0]
-		qEstX[k] = qTmp4B[1]
-		qEstY[k] = qTmp4B[2]
-		qEstZ[k] = qTmp4B[3]
-		IkMath.quatToMat3(qEstX[k], qEstY[k], qEstZ[k], qEstW[k], rEst, mOff)
+		qEstW[1] = tmpQ4A[0]
+		qEstX[1] = tmpQ4A[1]
+		qEstY[1] = tmpQ4A[2]
+		qEstZ[1] = tmpQ4A[3]
+		IkMath.quatToMat3(qEstX[1], qEstY[1], qEstZ[1], qEstW[1], rEst, 9)
+		curW[1] = min(curW[2], curW[0])
+		slotDamped[1] = false
+	}
+
+	private fun solveSpd3VecAndMat(node: Int, wEdge: Double) {
+		val aOff = node * 9
+		val bOff = node * 3
+		val zOff = node * 3
+		val mOff = node * 9
+
+		val a00 = max(schurA[aOff + 0], 1e-9)
+		val inv00 = 1.0 / sqrt(a00)
+		val l10 = schurA[aOff + 3] * inv00
+		val l20 = schurA[aOff + 6] * inv00
+		val d11 = max(schurA[aOff + 4] - l10 * l10, 1e-9)
+		val inv11 = 1.0 / sqrt(d11)
+		val l21 = (schurA[aOff + 7] - l20 * l10) * inv11
+		val d22 = max(schurA[aOff + 8] - l20 * l20 - l21 * l21, 1e-9)
+		val inv22 = 1.0 / sqrt(d22)
+
+		val y0 = schurB[bOff + 0] * inv00
+		val y1 = (schurB[bOff + 1] - l10 * y0) * inv11
+		val y2 = (schurB[bOff + 2] - l20 * y0 - l21 * y1) * inv22
+		val z2 = y2 * inv22
+		val z1 = (y1 - l21 * z2) * inv11
+		val z0 = (y0 - l10 * z1 - l20 * z2) * inv00
+		schurZMsg[zOff + 0] = z0
+		schurZMsg[zOff + 1] = z1
+		schurZMsg[zOff + 2] = z2
+
+		for (col in 0 until 3) {
+			val c0 = if (col == 0) wEdge else 0.0
+			val c1 = if (col == 1) wEdge else 0.0
+			val c2 = if (col == 2) wEdge else 0.0
+			val yc0 = c0 * inv00
+			val yc1 = (c1 - l10 * yc0) * inv11
+			val yc2 = (c2 - l20 * yc0 - l21 * yc1) * inv22
+			val m2 = yc2 * inv22
+			val m1 = (yc1 - l21 * m2) * inv11
+			val m0 = (yc0 - l10 * m1 - l20 * m2) * inv00
+			schurMMsg[mOff + 0 + col] = m0
+			schurMMsg[mOff + 3 + col] = m1
+			schurMMsg[mOff + 6 + col] = m2
+		}
+	}
+
+	private fun solveSpd3Vec(node: Int) {
+		val aOff = node * 9
+		val bOff = node * 3
+		val xOff = node * 3
+
+		val a00 = max(schurA[aOff + 0], 1e-9)
+		val inv00 = 1.0 / sqrt(a00)
+		val l10 = schurA[aOff + 3] * inv00
+		val l20 = schurA[aOff + 6] * inv00
+		val d11 = max(schurA[aOff + 4] - l10 * l10, 1e-9)
+		val inv11 = 1.0 / sqrt(d11)
+		val l21 = (schurA[aOff + 7] - l20 * l10) * inv11
+		val d22 = max(schurA[aOff + 8] - l20 * l20 - l21 * l21, 1e-9)
+		val inv22 = 1.0 / sqrt(d22)
+
+		val y0 = schurB[bOff + 0] * inv00
+		val y1 = (schurB[bOff + 1] - l10 * y0) * inv11
+		val y2 = (schurB[bOff + 2] - l20 * y0 - l21 * y1) * inv22
+		val x2 = y2 * inv22
+		val x1 = (y1 - l21 * x2) * inv11
+		val x0 = (y0 - l10 * x1 - l20 * x2) * inv00
+		schurXSol[xOff + 0] = x0
+		schurXSol[xOff + 1] = x1
+		schurXSol[xOff + 2] = x2
 	}
 
 	private fun setBoneWorldRot(bone: Bone, qTrackerSpace: Quaternion) {
@@ -2460,7 +2865,6 @@ class HighDisturbanceTrackerFilter {
 				setBoneWorldRot(skeleton.waistBone, getEffectiveSlotQuat(1))
 			}
 		} else if (slotDamped[2]) {
-			// In 6T (waistTracker == null, extendedSpine == false), waistBone copies chestTracker
 			setBoneWorldRot(skeleton.waistBone, getEffectiveSlotQuat(2))
 		}
 		if (slotDamped[2]) {
@@ -2537,173 +2941,259 @@ class HighDisturbanceTrackerFilter {
 
 	// --- Pure Double Vector & SO(3) Primitive Math Helpers (zero allocation) ---
 
-	private fun angVecDeg(ax: Double, ay: Double, az: Double, bx: Double, by: Double, bz: Double): Double {
-		val dot = (ax * bx + ay * by + az * bz).coerceIn(-1.0, 1.0)
-		return acos(dot) * RAD_TO_DEG
+	private fun smoothstep(u: Double): Double {
+		val c = if (u <= 0.0) 0.0 else (if (u >= 1.0) 1.0 else u)
+		return c * c * (3.0 - 2.0 * c)
 	}
 
-	private fun geodesicDegMat3(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int): Double {
-		var tr = 0.0
-		for (i in 0 until 9) tr += a[aOff + i] * b[bOff + i]
-		val r00 = a[aOff] * b[bOff] + a[aOff + 3] * b[bOff + 3] + a[aOff + 6] * b[bOff + 6]
-		val r11 = a[aOff + 1] * b[bOff + 1] + a[aOff + 4] * b[bOff + 4] + a[aOff + 7] * b[bOff + 7]
-		val r22 = a[aOff + 2] * b[bOff + 2] + a[aOff + 5] * b[bOff + 5] + a[aOff + 8] * b[bOff + 8]
-		val trChk = r00 + r11 + r22
-		val sx = (a[aOff + 1] * b[bOff + 2] + a[aOff + 4] * b[bOff + 5] + a[aOff + 7] * b[bOff + 8]) -
-			(a[aOff + 2] * b[bOff + 1] + a[aOff + 5] * b[bOff + 4] + a[aOff + 8] * b[bOff + 7])
-		val sy = (a[aOff + 2] * b[bOff + 0] + a[aOff + 5] * b[bOff + 3] + a[aOff + 8] * b[bOff + 6]) -
-			(a[aOff + 0] * b[bOff + 2] + a[aOff + 3] * b[bOff + 5] + a[aOff + 6] * b[bOff + 8])
-		val sz = (a[aOff + 0] * b[bOff + 1] + a[aOff + 3] * b[bOff + 4] + a[aOff + 6] * b[bOff + 7]) -
-			(a[aOff + 1] * b[bOff + 0] + a[aOff + 4] * b[bOff + 3] + a[aOff + 7] * b[bOff + 6])
-		val skNorm = sqrt(sx * sx + sy * sy + sz * sz)
-		return if (skNorm > 1e-9 || trChk < 2.999999) {
-			atan2(skNorm, trChk - 1.0) * RAD_TO_DEG
+	private fun norm3(arr: DoubleArray, off: Int): Double {
+		val x = arr[off + 0]
+		val y = arr[off + 1]
+		val z = arr[off + 2]
+		return sqrt(x * x + y * y + z * z)
+	}
+
+	private fun setIdentityMat3(dst: DoubleArray, off: Int) {
+		dst[off + 0] = 1.0
+		dst[off + 1] = 0.0
+		dst[off + 2] = 0.0
+		dst[off + 3] = 0.0
+		dst[off + 4] = 1.0
+		dst[off + 5] = 0.0
+		dst[off + 6] = 0.0
+		dst[off + 7] = 0.0
+		dst[off + 8] = 1.0
+	}
+
+	private fun expSo3Into(vx: Double, vy: Double, vz: Double, out: DoubleArray) {
+		val th2 = vx * vx + vy * vy + vz * vz
+		val a: Double
+		val b: Double
+		if (th2 < 1e-12) {
+			a = 1.0 - th2 / 6.0
+			b = 0.5 - th2 / 24.0
 		} else {
-			0.0
+			val th = sqrt(th2)
+			a = sin(th) / th
+			b = (1.0 - cos(th)) / th2
 		}
+		val xx = vx * vx
+		val yy = vy * vy
+		val zz = vz * vz
+		val xy = vx * vy
+		val xz = vx * vz
+		val yz = vy * vz
+		val ax = a * vx
+		val ay = a * vy
+		val az = a * vz
+		out[0] = 1.0 - b * (yy + zz)
+		out[1] = b * xy - az
+		out[2] = b * xz + ay
+		out[3] = b * xy + az
+		out[4] = 1.0 - b * (xx + zz)
+		out[5] = b * yz - ax
+		out[6] = b * xz - ay
+		out[7] = b * yz + ax
+		out[8] = 1.0 - b * (xx + yy)
 	}
 
-	private fun vecFromToMul(
-		axIn: Double,
-		ayIn: Double,
-		azIn: Double,
-		bxIn: Double,
-		byIn: Double,
-		bzIn: Double,
-		src: DoubleArray,
-		srcOff: Int,
-		out: DoubleArray,
-		outOff: Int,
-	) {
-		val invA = 1.0 / max(sqrt(axIn * axIn + ayIn * ayIn + azIn * azIn), 1e-12)
-		val invB = 1.0 / max(sqrt(bxIn * bxIn + byIn * byIn + bzIn * bzIn), 1e-12)
-		val ax = axIn * invA
-		val ay = ayIn * invA
-		val az = azIn * invA
-		val bx = bxIn * invB
-		val by = byIn * invB
-		val bz = bzIn * invB
-		val c = (ax * bx + ay * by + az * bz).coerceIn(-1.0, 1.0)
-
-		val r00: Double
-		val r01: Double
-		val r02: Double
-		val r10: Double
-		val r11: Double
-		val r12: Double
-		val r20: Double
-		val r21: Double
-		val r22: Double
-
-		if (c < -0.9999) {
-			val rx = if (abs(ax) < 0.8) 1.0 else 0.0
-			val ry = if (abs(ax) < 0.8) 0.0 else 1.0
-			var ox = -az * ry
-			var oy = az * rx
-			var oz = ax * ry - ay * rx
-			val invO = 1.0 / max(sqrt(ox * ox + oy * oy + oz * oz), 1e-12)
-			ox *= invO
-			oy *= invO
-			oz *= invO
-			r00 = 2.0 * ox * ox - 1.0
-			r01 = 2.0 * ox * oy
-			r02 = 2.0 * ox * oz
-			r10 = r01
-			r11 = 2.0 * oy * oy - 1.0
-			r12 = 2.0 * oy * oz
-			r20 = r02
-			r21 = r12
-			r22 = 2.0 * oz * oz - 1.0
-		} else {
-			val kx = ay * bz - az * by
-			val ky = az * bx - ax * bz
-			val kz = ax * by - ay * bx
-			val invD = 1.0 / max(1.0 + c, 1e-6)
-			val kx2 = kx * kx
-			val ky2 = ky * ky
-			val kz2 = kz * kz
-			r00 = 1.0 + (-kz2 - ky2) * invD
-			r01 = -kz + kx * ky * invD
-			r02 = ky + kx * kz * invD
-			r10 = kz + kx * ky * invD
-			r11 = 1.0 + (-kz2 - kx2) * invD
-			r12 = -kx + ky * kz * invD
-			r20 = -ky + kx * kz * invD
-			r21 = kx + ky * kz * invD
-			r22 = 1.0 + (-ky2 - kx2) * invD
-		}
-
-		// Matrix product out = R_vf * src (aliasing-safe when src === out)
-		val s00 = src[srcOff + 0]
-		val s01 = src[srcOff + 1]
-		val s02 = src[srcOff + 2]
-		val s10 = src[srcOff + 3]
-		val s11 = src[srcOff + 4]
-		val s12 = src[srcOff + 5]
-		val s20 = src[srcOff + 6]
-		val s21 = src[srcOff + 7]
-		val s22 = src[srcOff + 8]
-
-		out[outOff + 0] = r00 * s00 + r01 * s10 + r02 * s20
-		out[outOff + 1] = r00 * s01 + r01 * s11 + r02 * s21
-		out[outOff + 2] = r00 * s02 + r01 * s12 + r02 * s22
-		out[outOff + 3] = r10 * s00 + r11 * s10 + r12 * s20
-		out[outOff + 4] = r10 * s01 + r11 * s11 + r12 * s21
-		out[outOff + 5] = r10 * s02 + r11 * s12 + r12 * s22
-		out[outOff + 6] = r20 * s00 + r21 * s10 + r22 * s20
-		out[outOff + 7] = r20 * s01 + r21 * s11 + r22 * s21
-		out[outOff + 8] = r20 * s02 + r21 * s12 + r22 * s22
+	private fun mulMat3(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray, outOff: Int = 0) {
+		val a00 = a[aOff + 0]
+		val a01 = a[aOff + 1]
+		val a02 = a[aOff + 2]
+		val a10 = a[aOff + 3]
+		val a11 = a[aOff + 4]
+		val a12 = a[aOff + 5]
+		val a20 = a[aOff + 6]
+		val a21 = a[aOff + 7]
+		val a22 = a[aOff + 8]
+		val b00 = b[bOff + 0]
+		val b01 = b[bOff + 1]
+		val b02 = b[bOff + 2]
+		val b10 = b[bOff + 3]
+		val b11 = b[bOff + 4]
+		val b12 = b[bOff + 5]
+		val b20 = b[bOff + 6]
+		val b21 = b[bOff + 7]
+		val b22 = b[bOff + 8]
+		out[outOff + 0] = a00 * b00 + a01 * b10 + a02 * b20
+		out[outOff + 1] = a00 * b01 + a01 * b11 + a02 * b21
+		out[outOff + 2] = a00 * b02 + a01 * b12 + a02 * b22
+		out[outOff + 3] = a10 * b00 + a11 * b10 + a12 * b20
+		out[outOff + 4] = a10 * b01 + a11 * b11 + a12 * b21
+		out[outOff + 5] = a10 * b02 + a11 * b12 + a12 * b22
+		out[outOff + 6] = a20 * b00 + a21 * b10 + a22 * b20
+		out[outOff + 7] = a20 * b01 + a21 * b11 + a22 * b21
+		out[outOff + 8] = a20 * b02 + a21 * b12 + a22 * b22
 	}
 
-	private fun slerpMat3(
-		r0: DoubleArray,
-		off0: Int,
-		r1: DoubleArray,
-		off1: Int,
-		alpha: Double,
-		out: DoubleArray,
-		outOff: Int,
-	) {
-		slerpMat3Arrays(r0, off0, r1, off1, alpha, out, outOff)
+	private fun mulMat3ABt(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) {
+		val a00 = a[aOff + 0]
+		val a01 = a[aOff + 1]
+		val a02 = a[aOff + 2]
+		val a10 = a[aOff + 3]
+		val a11 = a[aOff + 4]
+		val a12 = a[aOff + 5]
+		val a20 = a[aOff + 6]
+		val a21 = a[aOff + 7]
+		val a22 = a[aOff + 8]
+		val b00 = b[bOff + 0]
+		val b01 = b[bOff + 1]
+		val b02 = b[bOff + 2]
+		val b10 = b[bOff + 3]
+		val b11 = b[bOff + 4]
+		val b12 = b[bOff + 5]
+		val b20 = b[bOff + 6]
+		val b21 = b[bOff + 7]
+		val b22 = b[bOff + 8]
+		out[0] = a00 * b00 + a01 * b01 + a02 * b02
+		out[1] = a00 * b10 + a01 * b11 + a02 * b12
+		out[2] = a00 * b20 + a01 * b21 + a02 * b22
+		out[3] = a10 * b00 + a11 * b01 + a12 * b02
+		out[4] = a10 * b10 + a11 * b11 + a12 * b12
+		out[5] = a10 * b20 + a11 * b21 + a12 * b22
+		out[6] = a20 * b00 + a21 * b01 + a22 * b02
+		out[7] = a20 * b10 + a21 * b11 + a22 * b12
+		out[8] = a20 * b20 + a21 * b21 + a22 * b22
 	}
 
-	private fun slerpMat3Arrays(
-		r0: DoubleArray,
-		off0: Int,
-		r1: DoubleArray,
-		off1: Int,
-		alpha: Double,
-		out: DoubleArray,
-		outOff: Int,
-	) {
-		if (alpha <= 1e-9) {
-			System.arraycopy(r0, off0, out, outOff, 9)
+	private fun mulMat3AtB(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) {
+		val a00 = a[aOff + 0]
+		val a01 = a[aOff + 1]
+		val a02 = a[aOff + 2]
+		val a10 = a[aOff + 3]
+		val a11 = a[aOff + 4]
+		val a12 = a[aOff + 5]
+		val a20 = a[aOff + 6]
+		val a21 = a[aOff + 7]
+		val a22 = a[aOff + 8]
+		val b00 = b[bOff + 0]
+		val b01 = b[bOff + 1]
+		val b02 = b[bOff + 2]
+		val b10 = b[bOff + 3]
+		val b11 = b[bOff + 4]
+		val b12 = b[bOff + 5]
+		val b20 = b[bOff + 6]
+		val b21 = b[bOff + 7]
+		val b22 = b[bOff + 8]
+		out[0] = a00 * b00 + a10 * b10 + a20 * b20
+		out[1] = a00 * b01 + a10 * b11 + a20 * b21
+		out[2] = a00 * b02 + a10 * b12 + a20 * b22
+		out[3] = a01 * b00 + a11 * b10 + a21 * b20
+		out[4] = a01 * b01 + a11 * b11 + a21 * b21
+		out[5] = a01 * b02 + a11 * b12 + a21 * b22
+		out[6] = a02 * b00 + a12 * b10 + a22 * b20
+		out[7] = a02 * b01 + a12 * b11 + a22 * b21
+		out[8] = a02 * b02 + a12 * b12 + a22 * b22
+	}
+
+	private fun logSo3Into(r: DoubleArray, out: DoubleArray) {
+		val r00 = r[0]
+		val r01 = r[1]
+		val r02 = r[2]
+		val r10 = r[3]
+		val r11 = r[4]
+		val r12 = r[5]
+		val r20 = r[6]
+		val r21 = r[7]
+		val r22 = r[8]
+		val tr = r00 + r11 + r22
+		val vx = r21 - r12
+		val vy = r02 - r20
+		val vz = r10 - r01
+		val sn = sqrt(vx * vx + vy * vy + vz * vz) * 0.5
+		val cs = (0.5 * (tr - 1.0)).coerceIn(-1.0, 1.0)
+		val th = atan2(sn, cs)
+		if (th < 1e-7) {
+			val sc = 0.5 * (1.0 + th * th / 6.0)
+			out[0] = sc * vx
+			out[1] = sc * vy
+			out[2] = sc * vz
 			return
 		}
-		if (alpha >= 1.0 - 1e-9) {
-			System.arraycopy(r1, off1, out, outOff, 9)
+		if (sn > 1e-8) {
+			val sc = th / (2.0 * sn)
+			out[0] = sc * vx
+			out[1] = sc * vy
+			out[2] = sc * vz
 			return
 		}
-		mat3ToQuat(r0, off0, qTmp4A)
-		mat3ToQuat(r1, off1, qTmp4B)
-		slerpQuatsInto(
-			qTmp4A[0], qTmp4A[1], qTmp4A[2], qTmp4A[3],
-			qTmp4B[0], qTmp4B[1], qTmp4B[2], qTmp4B[3],
-			alpha,
-			qTmp4A,
-		)
-		IkMath.quatToMat3(qTmp4A[1], qTmp4A[2], qTmp4A[3], qTmp4A[0], out, outOff)
+		val d0 = max(0.0, 0.5 * (r00 + 1.0))
+		val d1 = max(0.0, 0.5 * (r11 + 1.0))
+		val d2 = max(0.0, 0.5 * (r22 + 1.0))
+		val ax: Double
+		val ay: Double
+		val az: Double
+		if (d0 >= d1 && d0 >= d2) {
+			ax = sqrt(d0)
+			val inv = 0.5 / max(ax, 1e-8)
+			ay = (r01 + r10) * inv
+			az = (r02 + r20) * inv
+		} else if (d1 >= d2) {
+			ay = sqrt(d1)
+			val inv = 0.5 / max(ay, 1e-8)
+			ax = (r01 + r10) * inv
+			az = (r12 + r21) * inv
+		} else {
+			az = sqrt(d2)
+			val inv = 0.5 / max(az, 1e-8)
+			ax = (r02 + r20) * inv
+			ay = (r12 + r21) * inv
+		}
+		val nrm = sqrt(ax * ax + ay * ay + az * az)
+		if (nrm < 1e-12) {
+			out[0] = 0.0
+			out[1] = 0.0
+			out[2] = 0.0
+			return
+		}
+		val sc = th / nrm
+		out[0] = sc * ax
+		out[1] = sc * ay
+		out[2] = sc * az
 	}
 
-	private fun mat3ToQuat(m: DoubleArray, o: Int, out4Wxyz: DoubleArray) {
+	private fun rotDiagWorldInto(r: DoubleArray, rOff: Int, g0: Double, g1: Double, g2: Double, out: DoubleArray) {
+		val r00 = r[rOff + 0]
+		val r01 = r[rOff + 1]
+		val r02 = r[rOff + 2]
+		val r10 = r[rOff + 3]
+		val r11 = r[rOff + 4]
+		val r12 = r[rOff + 5]
+		val r20 = r[rOff + 6]
+		val r21 = r[rOff + 7]
+		val r22 = r[rOff + 8]
+		val m00 = g0 * r00 * r00 + g1 * r01 * r01 + g2 * r02 * r02
+		val m01 = g0 * r00 * r10 + g1 * r01 * r11 + g2 * r02 * r12
+		val m02 = g0 * r00 * r20 + g1 * r01 * r21 + g2 * r02 * r22
+		val m11 = g0 * r10 * r10 + g1 * r11 * r11 + g2 * r12 * r12
+		val m12 = g0 * r10 * r20 + g1 * r11 * r21 + g2 * r12 * r22
+		val m22 = g0 * r20 * r20 + g1 * r21 * r21 + g2 * r22 * r22
+		out[0] = m00
+		out[1] = m01
+		out[2] = m02
+		out[3] = m01
+		out[4] = m11
+		out[5] = m12
+		out[6] = m02
+		out[7] = m12
+		out[8] = m22
+	}
+
+	private fun orthonormalizeMat3Into(src: DoubleArray, out: DoubleArray, outOff: Int) {
+		mat3ToQuatWxyz(src, 0, tmpQ4B)
+		IkMath.quatToMat3(tmpQ4B[1], tmpQ4B[2], tmpQ4B[3], tmpQ4B[0], out, outOff)
+	}
+
+	private fun mat3ToQuatWxyz(m: DoubleArray, o: Int, out4Wxyz: DoubleArray) {
 		val m00 = m[o + 0]
 		val m11 = m[o + 4]
 		val m22 = m[o + 8]
 		val tr = m00 + m11 + m22
-		var qw: Double
-		var qx: Double
-		var qy: Double
-		var qz: Double
+		val qw: Double
+		val qx: Double
+		val qy: Double
+		val qz: Double
 		if (tr > 0.0) {
 			val s = sqrt(max(1e-12, tr + 1.0)) * 2.0
 			qw = 0.25 * s
