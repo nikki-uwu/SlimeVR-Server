@@ -2105,5 +2105,88 @@ class SeatedLyingDriftEstimatorTest {
 			)
 		}
 		assertEquals(0.0, estArm.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA], 1e-9)
+
+		// Locked arm (10 >= 8 blocks) must continue through calm >30 s fidgets (< 10 deg/s)
+		// while gating active sustained arm waving (> 10 deg/s for > 20 s) well below un-gated drift.
+		val estArmGated = SeatedLyingDriftEstimator()
+		val bufArmGated = StepBuffers()
+		var gatedYaw = 0.0
+		for (i in 0 until (50 * 25)) {
+			gatedYaw += (4.5 / 60.0) * dt
+			bufArmGated.setAllQuat(yawQuat(gatedYaw))
+			bufArmGated.accNorm.fill(0.02)
+			estArmGated.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufArmGated.rawQx,
+				rawQy = bufArmGated.rawQy,
+				rawQz = bufArmGated.rawQz,
+				rawQw = bufArmGated.rawQw,
+				accNormMps2 = bufArmGated.accNorm,
+				freshMask = bufArmGated.fresh,
+				adjYawDeg = bufArmGated.adjYawDeg,
+				adjUpY = bufArmGated.adjUpY,
+				curAppliedYawDeg = bufArmGated.curApplied,
+				outDeltaAppliedDeg = bufArmGated.deltaApplied,
+			)
+		}
+		assertTrue(estArmGated.getTelemetry().blk5AdmittedCount[IkDefaults.IMU_L_UA] >= 8L)
+		val afterCalmLock = estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA]
+		for (i in 0 until (45 * 25)) {
+			val t = i * dt
+			gatedYaw += (4.5 / 60.0) * dt
+			val qFidget = (yawQuat(gatedYaw) * eulerQuatDeg(2.0 * sin(2.0 * PI * 0.28 * t), 0.0, 0.0)).unit()
+			bufArmGated.setAllQuat(qFidget)
+			bufArmGated.accNorm.fill(0.03)
+			estArmGated.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufArmGated.rawQx,
+				rawQy = bufArmGated.rawQy,
+				rawQz = bufArmGated.rawQz,
+				rawQw = bufArmGated.rawQw,
+				accNormMps2 = bufArmGated.accNorm,
+				freshMask = bufArmGated.fresh,
+				adjYawDeg = bufArmGated.adjYawDeg,
+				adjUpY = bufArmGated.adjUpY,
+				curAppliedYawDeg = bufArmGated.curApplied,
+				outDeltaAppliedDeg = bufArmGated.deltaApplied,
+			)
+		}
+		val calmGapComp = abs(estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA] - afterCalmLock)
+		assertTrue(calmGapComp > 2.5, "Calm >30 s arm gap should continue compensating (got $calmGapComp deg)")
+
+		val beforeWave = estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA]
+		for (i in 0 until (300 * 25)) {
+			val t = i * dt
+			bufArmGated.setAllQuat(Quaternion.IDENTITY)
+			bufArmGated.setSlotQuat(IkDefaults.IMU_L_UA, eulerQuatDeg(25.0 * sin(2.0 * PI * 0.4 * t), 0.0, 0.0))
+			bufArmGated.accNorm.fill(0.02)
+			estArmGated.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufArmGated.rawQx,
+				rawQy = bufArmGated.rawQy,
+				rawQz = bufArmGated.rawQz,
+				rawQw = bufArmGated.rawQw,
+				accNormMps2 = bufArmGated.accNorm,
+				freshMask = bufArmGated.fresh,
+				adjYawDeg = bufArmGated.adjYawDeg,
+				adjUpY = bufArmGated.adjUpY,
+				curAppliedYawDeg = bufArmGated.curApplied,
+				outDeltaAppliedDeg = bufArmGated.deltaApplied,
+			)
+		}
+		val waveExtrap = abs(estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA] - beforeWave)
+		assertTrue(waveExtrap < 2.5, "Active 300 s arm waving extrapolated $waveExtrap deg >= 2.5 deg")
 	}
 }
