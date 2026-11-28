@@ -74,6 +74,7 @@ class OnlineTrackerPositionEstimator(
 		const val COM_WARMUP_S = 2.0
 		const val AUX_E8_POST_LOCK_GRACE_S = 5.0
 		const val RESET_WARMUP_S = 1.5
+		const val STALE_RECOVERY_WARMUP_S = 0.25
 		const val MAX_DT_S = 0.15
 		const val MAX_ACC_MPS2 = 35.0
 		const val MAX_K_FROB = 250.0
@@ -215,6 +216,7 @@ class OnlineTrackerPositionEstimator(
 	private var svfInitialized: Boolean = false
 	private var warmupRemainingS: Double = RESET_WARMUP_S
 	private var comWarmupRemainingS: Double = COM_WARMUP_S
+	private var staleHoldDtS: Double = 0.0
 	private var auxE8PostLockRemainingS: Double = AUX_E8_POST_LOCK_GRACE_S
 	private var lastTickNs: Long = 0L
 	private var elapsedS: Double = 0.0
@@ -694,6 +696,7 @@ class OnlineTrackerPositionEstimator(
 		warmupRemainingS = warmupS
 		comValid = false
 		comWarmupRemainingS = COM_WARMUP_S
+		staleHoldDtS = 0.0
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
@@ -898,7 +901,8 @@ class OnlineTrackerPositionEstimator(
 		pHmdLatest[0] = ph.x.toDouble()
 		pHmdLatest[1] = ph.y.toDouble()
 		pHmdLatest[2] = ph.z.toDouble()
-		val hmdAgeMs = if (head != null && head.hasPosition && head.hasRotation) {
+		val hasPositionalHmd = (head != null && head.hasPosition && head.hasRotation)
+		val hmdAgeMs = if (hasPositionalHmd) {
 			val ldt = head.lastDataTickNs
 			if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
 		} else {
@@ -911,6 +915,7 @@ class OnlineTrackerPositionEstimator(
 			enforceLiveGuard = true,
 			qHmd = head?.getRotation(),
 			hmdAgeMs = hmdAgeMs,
+			hasPositionalHmd = hasPositionalHmd,
 		)
 	}
 
@@ -971,7 +976,7 @@ class OnlineTrackerPositionEstimator(
 			pHmdLatest[1] = 0.0
 			pHmdLatest[2] = 0.0
 		}
-		return stepPacked(dt, ageScratch, enforceLiveGuard = false, qHmd = null, hmdAgeMs = 0.0)
+		return stepPacked(dt, ageScratch, enforceLiveGuard = false, qHmd = null, hmdAgeMs = 0.0, hasPositionalHmd = false)
 	}
 
 	/**
@@ -1000,7 +1005,7 @@ class OnlineTrackerPositionEstimator(
 		pHmdLatest[0] = pHmd3[0]
 		pHmdLatest[1] = pHmd3[1]
 		pHmdLatest[2] = pHmd3[2]
-		return stepPacked(dt, ageScratch, enforceLiveGuard = true, qHmd = qHmd, hmdAgeMs = hmdAgeMs)
+		return stepPacked(dt, ageScratch, enforceLiveGuard = true, qHmd = qHmd, hmdAgeMs = hmdAgeMs, hasPositionalHmd = true)
 	}
 
 	private fun quatAngleDegToAnchor(q: Quaternion): Double {
@@ -1054,8 +1059,36 @@ class OnlineTrackerPositionEstimator(
 		enforceLiveGuard: Boolean,
 		qHmd: Quaternion?,
 		hmdAgeMs: Double,
+		hasPositionalHmd: Boolean = (qHmd != null),
 	): Boolean {
-		val resetFilter = !svfInitialized || dt <= 0.0 || dt > MAX_DT_S
+		// Gate SVF4 and CoM filters on packet freshness BEFORE stepping filter state so stale Wi-Fi frames
+		// cannot corrupt filter derivatives or inject a post-dropout impulse.
+		var anyStale = enforceLiveGuard && hasPositionalHmd && !(hmdAgeMs <= MAX_AGE_MS)
+		if (!anyStale) {
+			for (t in 0 until NUM_TRACKERS) {
+				if (!(agesMs[t] <= MAX_AGE_MS)) {
+					anyStale = true
+					break
+				}
+			}
+		}
+		if (anyStale) {
+			if (!dt.isFinite() || dt < 0.0) {
+				resetFilterState(RESET_WARMUP_S)
+			} else {
+				if (svfInitialized && dt > 0.0) {
+					staleHoldDtS = min(MAX_DT_S + 1.0, staleHoldDtS + dt)
+				}
+				svfValid = false
+				comValid = false
+			}
+			return false
+		}
+
+		val stepDt = if (svfInitialized) dt + staleHoldDtS else dt
+		val isStaleGapReset = svfInitialized && dt.isFinite() && dt > 0.0 && dt <= MAX_DT_S && stepDt > MAX_DT_S
+		staleHoldDtS = 0.0
+		val resetFilter = !svfInitialized || !dt.isFinite() || dt <= 0.0 || stepDt <= 0.0 || stepDt > MAX_DT_S
 
 		// Shift HMD position to cervical neck base when qHmd is available so pure head rotation does not create fake linear acceleration
 		if (qHmd != null) {
@@ -1067,10 +1100,10 @@ class OnlineTrackerPositionEstimator(
 				prevHmdOmegaQ = qHmd
 				hasPrevHmdOmegaQ = true
 				hmdInstOmegaDegS = 0.0
-			} else if (dt > 1e-4) {
-				val instDegS = min(2000.0, IkMath.quatAngleDeg(qHmd, prevHmdOmegaQ) / dt)
+			} else if (stepDt > 1e-4) {
+				val instDegS = min(2000.0, IkMath.quatAngleDeg(qHmd, prevHmdOmegaQ) / stepDt)
 				prevHmdOmegaQ = qHmd
-				val alpha = dt / (0.04 + dt)
+				val alpha = stepDt / (0.04 + stepDt)
 				hmdInstOmegaDegS += alpha * (instDegS - hmdInstOmegaDegS)
 			}
 		} else {
@@ -1124,13 +1157,16 @@ class OnlineTrackerPositionEstimator(
 			svfInitialized = true
 			svfValid = false
 			comValid = false
-			warmupRemainingS = RESET_WARMUP_S
+			hasHmdVelAnchor = false
+			hmdSpdLatest = 0.0
+			hmdRotDegSLatest = 0.0
+			warmupRemainingS = if (isStaleGapReset) STALE_RECOVERY_WARMUP_S else RESET_WARMUP_S
 			comWarmupRemainingS = COM_WARMUP_S
 			return false
 		}
 
 		// Exact 4-pole critically-damped SVF step (zero allocations)
-		val a = WC * dt
+		val a = WC * stepDt
 		val e = exp(-a)
 		val a2 = 0.5 * a * a
 		val a3 = a2 * a / 3.0
@@ -1165,11 +1201,11 @@ class OnlineTrackerPositionEstimator(
 		}
 
 		// Exact [0.25, 0.90] Hz CoM bandpass step (LP4 @ 0.90 Hz + HP2 @ 0.25 Hz, zero allocations)
-		val ac = COM_LP_WC * dt
+		val ac = COM_LP_WC * stepDt
 		val ec = exp(-ac)
 		val ac2 = 0.5 * ac * ac
 		val ac3 = ac2 * ac / 3.0
-		val eh = exp(-COM_HP_WC * dt)
+		val eh = exp(-COM_HP_WC * stepDt)
 		val oneMinusEh = 1.0 - eh
 		for (i in 0 until comChCount) {
 			val xn = comXNow[i]
@@ -1216,13 +1252,13 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 
-		elapsedS += dt
+		elapsedS += stepDt
 		if (comWarmupRemainingS > 0.0) {
-			comWarmupRemainingS = max(0.0, comWarmupRemainingS - dt)
+			comWarmupRemainingS = max(0.0, comWarmupRemainingS - stepDt)
 		}
 		comValid = (comWarmupRemainingS <= 0.0)
 		if (warmupRemainingS > 0.0) {
-			warmupRemainingS = max(0.0, warmupRemainingS - dt)
+			warmupRemainingS = max(0.0, warmupRemainingS - stepDt)
 			if (warmupRemainingS > 0.0) {
 				svfValid = false
 				return false
@@ -1273,7 +1309,7 @@ class OnlineTrackerPositionEstimator(
 					yStandRef = if (yStandRefSamples == 0) pHmdLatest[1] else 0.9 * yStandRef + 0.1 * pHmdLatest[1]
 					yStandRefSamples++
 				} else if (pHmdLatest[1] >= 0.88 * yStandRef) {
-					val alpha = (1.0 - exp(-dt / 15.0)).coerceIn(0.0, 0.05)
+					val alpha = (1.0 - exp(-stepDt / 15.0)).coerceIn(0.0, 0.05)
 					yStandRef += alpha * (pHmdLatest[1] - yStandRef)
 				}
 			}
@@ -1286,9 +1322,8 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 
-		// Outlier & packet-age gates
+		// Outlier magnitude gates (packet age was already gated before stepping SVF4/CoM)
 		for (t in 0 until NUM_TRACKERS) {
-			if (agesMs[t] > MAX_AGE_MS) return true
 			val aOff = t * 3
 			val aSq = aF[aOff] * aF[aOff] + aF[aOff + 1] * aF[aOff + 1] + aF[aOff + 2] * aF[aOff + 2]
 			if (!aSq.isFinite() || aSq > MAX_ACC_MPS2 * MAX_ACC_MPS2) return true
@@ -1349,10 +1384,10 @@ class OnlineTrackerPositionEstimator(
 						boutXc[xpOff + 2] = kF[kcRow + 1]
 						boutXc[xpOff + 3] = kF[kcRow + 2]
 					}
-					accumulateBoutStats(edgeIdx, dt)
+					accumulateBoutStats(edgeIdx, stepDt)
 					if (lockedEdge) {
-						slipSumY2[edgeIdx] += dt * ySqRaw
-						slipExcS[edgeIdx] += dt
+						slipSumY2[edgeIdx] += stepDt * ySqRaw
+						slipExcS[edgeIdx] += stepDt
 						if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
 							slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
 							elapsedS >= verNextEigCheckS[edgeIdx]
@@ -1387,8 +1422,8 @@ class OnlineTrackerPositionEstimator(
 							}
 						}
 					} else {
-						verSumY2[edgeIdx] += dt * ySqRaw
-						verExcS[edgeIdx] += dt
+						verSumY2[edgeIdx] += stepDt * ySqRaw
+						verExcS[edgeIdx] += stepDt
 						if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
 							verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
 							elapsedS >= verNextEigCheckS[edgeIdx]
@@ -1446,7 +1481,7 @@ class OnlineTrackerPositionEstimator(
 				val vc0 = aF[acOff + 0] + kF[cOff + 0] * uCur[3] + kF[cOff + 1] * uCur[4] + kF[cOff + 2] * uCur[5]
 				val vc1 = aF[acOff + 1] + kF[cOff + 3] * uCur[3] + kF[cOff + 4] * uCur[4] + kF[cOff + 5] * uCur[5]
 				val vc2 = aF[acOff + 2] + kF[cOff + 6] * uCur[3] + kF[cOff + 7] * uCur[4] + kF[cOff + 8] * uCur[5]
-				updateColdYawAlign(edgeIdx, vp0, vp1, vp2, vc0, vc1, vc2, dt)
+				updateColdYawAlign(edgeIdx, vp0, vp1, vp2, vc0, vc1, vc2, stepDt)
 			}
 			val ce = edgeCos[edgeIdx]
 			val se = edgeSin[edgeIdx]
@@ -1493,7 +1528,7 @@ class OnlineTrackerPositionEstimator(
 			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
 			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
 			val ratioSq = rSq / (dScale * dScale)
-			val dtW = dt / (1.0 + ratioSq * ratioSq)
+			val dtW = stepDt / (1.0 + ratioSq * ratioSq)
 
 			val g = gram[edgeIdx]
 			val r = rhs[edgeIdx]
@@ -1512,7 +1547,7 @@ class OnlineTrackerPositionEstimator(
 
 		// When all active edges are locked GREEN, bound auxiliary E8 solves to a short grace window, then short-circuit!
 		if (allLockedNow && auxE8PostLockRemainingS > 0.0) {
-			auxE8PostLockRemainingS = max(0.0, auxE8PostLockRemainingS - dt)
+			auxE8PostLockRemainingS = max(0.0, auxE8PostLockRemainingS - stepDt)
 		}
 		val dirEdgeIdx = IkDefaults.EDGE_HIP_CHEST_DIRECT
 		val auxE8NeedsSolve = !isEdgeActive(dirEdgeIdx) &&
@@ -1533,16 +1568,16 @@ class OnlineTrackerPositionEstimator(
 					val k0i = kF[chKOff + i]
 					val k1i = kF[chKOff + 3 + i]
 					val k2i = kF[chKOff + 6 + i]
-					rhsCh[i] += dt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
+					rhsCh[i] += stepDt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
 					for (j in i until 3) {
-						val v = dt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
+						val v = stepDt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
 						gramCh[i * 3 + j] += v
 						if (j != i) gramCh[j * 3 + i] += v
 					}
 				}
 			}
 
-			tAccumS += dt
+			tAccumS += stepDt
 			nUpdates++
 		}
 

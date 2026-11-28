@@ -857,4 +857,199 @@ class OnlineTrackerPositionEstimatorTest {
 			assertFalse(anySlip2346, "Real 234658 replay under 32-49 deg drift must emit 0 false slips")
 		}
 	}
+
+	@Test
+	fun testStalePacketsGateSvf4AndComWithoutCorruptionAndRecoverCleanly() {
+		fun fillTrajectory(
+			t: Double,
+			aOut: DoubleArray,
+			rOut: DoubleArray,
+			pHmdOut: DoubleArray,
+		) {
+			aOut.fill(0.0)
+			for (j in 0 until 9) {
+				val phase = 0.25 * j
+				val yaw = 0.55 * sin(2.4 * t + phase)
+				val pitch = 0.20 * cos(1.7 * t + phase)
+				val q = EulerAngles(EulerOrder.YZX, pitch.toFloat(), yaw.toFloat(), 0f).toQuaternion().unit()
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, j * 9)
+				aOut[j * 3 + 0] = 1.8 * sin(4.2 * t + phase)
+				aOut[j * 3 + 1] = 0.6 * cos(3.1 * t + phase)
+				aOut[j * 3 + 2] = 1.4 * cos(3.7 * t + phase)
+			}
+			pHmdOut[0] = 0.12 * sin(2.5 * t)
+			pHmdOut[1] = 1.68 + 0.04 * sin(3.0 * t)
+			pHmdOut[2] = 0.10 * cos(2.1 * t)
+		}
+
+		fun readDoubleArrayField(obj: OnlineTrackerPositionEstimator, name: String): DoubleArray {
+			val f = OnlineTrackerPositionEstimator::class.java.getDeclaredField(name).apply { isAccessible = true }
+			return (f.get(obj) as DoubleArray).copyOf()
+		}
+
+		fun assertExactArray(expected: DoubleArray, actual: DoubleArray, label: String) {
+			assertEquals(expected.size, actual.size, "$label size mismatch")
+			for (i in expected.indices) {
+				assertEquals(expected[i], actual[i], 0.0, "$label[$i] mutated by stale packet")
+			}
+		}
+
+		val dt = 0.02
+		val est = OnlineTrackerPositionEstimator()
+		val ref = OnlineTrackerPositionEstimator()
+		val a = DoubleArray(27)
+		val r = DoubleArray(81)
+		val p = DoubleArray(3)
+		val aBogus = DoubleArray(27) { 28.0 }
+		val rBogus = DoubleArray(81)
+		val qBogus = EulerAngles(EulerOrder.YZX, 1.1f, -2.2f, 0.7f).toQuaternion().unit()
+		for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qBogus, rBogus, j * 9)
+		val pBogus = doubleArrayOf(9.0, 0.2, -9.0)
+
+		// 1. Warm up both SVF4 (1.5 s) and CoM (2.0 s) on fresh trajectory
+		var stepIdx = 0
+		while (stepIdx < 125) { // 2.50 s
+			val t = stepIdx * dt
+			fillTrajectory(t, a, r, p)
+			est.stepDirect(dt, a, r, p)
+			ref.stepDirect(dt, a, r, p)
+			stepIdx++
+		}
+		assertTrue(est.svfValid, "SVF4 must be valid after 2.5 s fresh warmup")
+		assertTrue(est.comValid, "CoM must be valid after 2.5 s fresh warmup")
+
+		// Snapshot internal SVF4 + CoM filter states and public outputs
+		val snapY1 = readDoubleArrayField(est, "y1")
+		val snapY2 = readDoubleArrayField(est, "y2")
+		val snapY3 = readDoubleArrayField(est, "y3")
+		val snapY4 = readDoubleArrayField(est, "y4")
+		val snapPy1 = readDoubleArrayField(est, "py1")
+		val snapPy2 = readDoubleArrayField(est, "py2")
+		val snapPy4 = readDoubleArrayField(est, "py4")
+		val snapComY1 = readDoubleArrayField(est, "comY1")
+		val snapComY4 = readDoubleArrayField(est, "comY4")
+		val snapComHp1 = readDoubleArrayField(est, "comHp1")
+		val snapComHp2 = readDoubleArrayField(est, "comHp2")
+		val snapAf = est.aF.copyOf()
+		val snapKf = est.kF.copyOf()
+		val snapAhf = est.ahF.copyOf()
+		val snapACom = est.aComCh.copyOf()
+		val snapAhCom = est.ahCom.copyOf()
+		val snapKCom = est.kComCh.copyOf()
+		val snapUpdates = est.nUpdates
+		val snapTAccum = est.tAccumS
+
+		// 2. Short stale burst (2 frames = 40 ms <= MAX_DT_S) with bogus jump data must NOT touch SVF4 or CoM!
+		val staleAges = DoubleArray(9) { if (it == 2) 65.0 else 0.0 }
+		for (s in 0 until 2) {
+			assertFalse(
+				est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = staleAges),
+				"Stale packet (ageMs=65 > MAX_AGE_MS) must return false",
+			)
+			assertFalse(est.svfValid, "svfValid must be false on stale frame")
+			assertFalse(est.comValid, "comValid must be false on stale frame")
+			stepIdx++
+		}
+		assertExactArray(snapY1, readDoubleArrayField(est, "y1"), "y1")
+		assertExactArray(snapY2, readDoubleArrayField(est, "y2"), "y2")
+		assertExactArray(snapY3, readDoubleArrayField(est, "y3"), "y3")
+		assertExactArray(snapY4, readDoubleArrayField(est, "y4"), "y4")
+		assertExactArray(snapPy1, readDoubleArrayField(est, "py1"), "py1")
+		assertExactArray(snapPy2, readDoubleArrayField(est, "py2"), "py2")
+		assertExactArray(snapPy4, readDoubleArrayField(est, "py4"), "py4")
+		assertExactArray(snapComY1, readDoubleArrayField(est, "comY1"), "comY1")
+		assertExactArray(snapComY4, readDoubleArrayField(est, "comY4"), "comY4")
+		assertExactArray(snapComHp1, readDoubleArrayField(est, "comHp1"), "comHp1")
+		assertExactArray(snapComHp2, readDoubleArrayField(est, "comHp2"), "comHp2")
+		assertExactArray(snapAf, est.aF, "aF")
+		assertExactArray(snapKf, est.kF, "kF")
+		assertExactArray(snapAhf, est.ahF, "ahF")
+		assertExactArray(snapACom, est.aComCh, "aComCh")
+		assertExactArray(snapAhCom, est.ahCom, "ahCom")
+		assertExactArray(snapKCom, est.kComCh, "kComCh")
+		assertEquals(snapUpdates, est.nUpdates, "Stale packets must not increment nUpdates")
+		assertEquals(snapTAccum, est.tAccumS, 0.0, "Stale packets must not advance tAccumS")
+
+		// Fresh recovery after short stale burst preserves variable-dt continuity without resetting warmup!
+		for (k in 0 until 2) {
+			val t = (stepIdx - 2 + k) * dt
+			fillTrajectory(t, a, r, p)
+			ref.stepDirect(dt, a, r, p)
+		}
+		fillTrajectory(stepIdx * dt, a, r, p)
+		ref.stepDirect(dt, a, r, p)
+		assertTrue(est.stepDirect(dt, a, r, p), "Short stale burst recovery (gap <= MAX_DT_S) must recover immediately")
+		assertTrue(est.svfValid, "svfValid must resume immediately after brief stale burst")
+		assertTrue(est.comValid, "comValid must resume immediately after brief stale burst")
+		for (i in est.aF.indices) {
+			assertTrue(abs(est.aF[i] - ref.aF[i]) < 0.35, "aF[$i] diverged from continuous ref: ${est.aF[i]} vs ${ref.aF[i]}")
+		}
+		for (i in est.aComCh.indices) {
+			assertTrue(abs(est.aComCh[i] - ref.aComCh[i]) < 0.05, "aComCh[$i] diverged from ref: ${est.aComCh[i]} vs ${ref.aComCh[i]}")
+		}
+		stepIdx++
+
+		// 3. Stale HMD packet in stepDirectGuarded must also hold SVF4/CoM/hmdInstOmegaDegS untouched
+		val guarded = OnlineTrackerPositionEstimator()
+		for (k in 0 until 125) {
+			val t = k * dt
+			fillTrajectory(t, a, r, p)
+			val qh = EulerAngles(EulerOrder.YZX, 0f, (0.3 * sin(2.0 * t)).toFloat(), 0f).toQuaternion().unit()
+			guarded.stepDirectGuarded(dt, a, r, p, qh, hmdAgeMs = 0.0)
+		}
+		assertTrue(guarded.svfValid && guarded.comValid)
+		val gAhfBefore = guarded.ahF.copyOf()
+		val gAhComBefore = guarded.ahCom.copyOf()
+		val gOmegaBefore = guarded.hmdInstOmegaDegS
+		assertFalse(
+			guarded.stepDirectGuarded(dt, aBogus, rBogus, pBogus, qBogus, hmdAgeMs = 80.0),
+			"Stale HMD ageMs=80 > MAX_AGE_MS must gate SVF4/CoM step",
+		)
+		assertExactArray(gAhfBefore, guarded.ahF, "guarded.ahF")
+		assertExactArray(gAhComBefore, guarded.ahCom, "guarded.ahCom")
+		assertEquals(gOmegaBefore, guarded.hmdInstOmegaDegS, 0.0, "Stale HMD must not corrupt hmdInstOmegaDegS")
+
+		// 4. Long Wi-Fi dropout (15 stale frames = 300 ms > MAX_DT_S) holds cleanly, resets on recovery, and warms back up
+		val preLongY4 = readDoubleArrayField(est, "y4")
+		val preLongComY4 = readDoubleArrayField(est, "comY4")
+		val longStaleAges = DoubleArray(9) { if (it == 0) 250.0 else 0.0 }
+		for (s in 0 until 15) {
+			assertFalse(est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = longStaleAges))
+			assertFalse(est.svfValid)
+			assertFalse(est.comValid)
+			stepIdx++
+		}
+		assertExactArray(preLongY4, readDoubleArrayField(est, "y4"), "longStale.y4")
+		assertExactArray(preLongComY4, readDoubleArrayField(est, "comY4"), "longStale.comY4")
+
+		// First fresh frame after > MAX_DT_S dropout resets filter cleanly (no derivative spike across gap)
+		fillTrajectory(stepIdx * dt, a, r, p)
+		assertFalse(est.stepDirect(dt, a, r, p), "First fresh frame after > MAX_DT_S stale gap must reset warmup")
+		assertFalse(est.svfValid)
+		assertFalse(est.comValid)
+		stepIdx++
+
+		// Warm back up for 2.1 s on fresh data -> SVF4 recovers at 0.25 s, CoM at 2.0 s, bounded outputs
+		for (k in 0 until 105) {
+			fillTrajectory(stepIdx * dt, a, r, p)
+			est.stepDirect(dt, a, r, p)
+			if (k == 14) { // 15 * 0.02 = 0.30 s (> 0.25 s SVF4 settle, < 2.0 s CoM warmup)
+				assertTrue(est.svfValid, "SVF4 should recover after 0.25 s post-stale settle")
+				assertFalse(est.comValid, "CoM bandpass must remain invalid until 2.0 s warmup completes")
+			}
+			stepIdx++
+		}
+		assertTrue(est.svfValid, "SVF4 must recover cleanly after post-dropout warmup")
+		assertTrue(est.comValid, "CoM must recover cleanly after post-dropout warmup")
+
+		// Boundary ageMs == MAX_AGE_MS (50.0) must still step cleanly
+		val boundaryAges = DoubleArray(9) { OnlineTrackerPositionEstimator.MAX_AGE_MS }
+		fillTrajectory(stepIdx * dt, a, r, p)
+		assertTrue(est.stepDirect(dt, a, r, p, ageMs9 = boundaryAges), "ageMs == MAX_AGE_MS must be treated as fresh")
+		assertTrue(est.svfValid && est.comValid)
+		stepIdx++
+		for (v in est.kF) assertTrue(v.isFinite() && abs(v) < 50.0, "Post-dropout kF spike/NaN: $v")
+		for (v in est.aF) assertTrue(v.isFinite() && abs(v) < 10.0, "Post-dropout aF spike/NaN: $v")
+		for (v in est.kComCh) assertTrue(v.isFinite() && abs(v) < 20.0, "Post-dropout kComCh spike/NaN: $v")
+	}
 }
