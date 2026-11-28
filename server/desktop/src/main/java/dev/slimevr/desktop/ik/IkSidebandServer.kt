@@ -405,6 +405,7 @@ private val FALLBACK_HTML = """
   <button onclick="toggle('strapAdaptationEnabled')">Toggle Tracker Position Estimator</button>
   <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
   <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle High-Disturbance Tracker Filter</button>
+  <button onclick="toggle('onlineMountingEnabled')">Toggle Online Mounting Adaptation</button>
   <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>
 </div>
 <div class="card"><pre id="out">Connecting...</pre></div>

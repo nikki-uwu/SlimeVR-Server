@@ -348,10 +348,50 @@ class AlphaFinalPolishTest {
 			"[Fix2 025130 Cauchy-4] CH u_c.y=${"%.4f".format(uCh[4])} m (G1=${idP.isEdgeGreen(1)}), " +
 				"L_TH u_c.y=${"%.4f".format(uLth[4])} m, R_TH u_c.y=${"%.4f".format(uRth[4])} m",
 		)
-		assertTrue(uCh[4] <= -0.14, "Cauchy-4 must protect CHEST from collapsing to -0.036 m during pokes, got ${uCh[4]}")
-		assertFalse(idP.isEdgeGreen(1), "Cauchy-4 must not falsely lock WAIST->CHEST GREEN on pokes")
+		assertTrue(uCh[4] <= -0.14 && uCh[4] >= -0.22, "Cauchy-4 must converge accurately to CHEST sternum without poke collapse, got ${uCh[4]}")
+		assertTrue(idP.isEdgeGreen(1), "Full 025130 rc 1..2 (5 min genuine walking + pokes) must lock WAIST->CHEST GREEN")
 		assertTrue(uLth[4] >= 0.24, "Cauchy-4 must protect L_THIGH from wiggle collapse, got ${uLth[4]}")
 		assertTrue(uRth[4] >= 0.24, "Cauchy-4 must protect R_THIGH from wiggle collapse, got ${uRth[4]}")
+
+		// 4. Poke-only window (528..620 s in rc == 2) MUST NOT falsely lock WAIST->CHEST GREEN or corrupt u_c.y
+		val idPokeOnly = OnlineTrackerPositionEstimator()
+		idPokeOnly.setNominalPriors(
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble(),
+			NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble(),
+		)
+		var pokeStarted = false
+		var pokePrevIdx = -1
+		var lastPokeT = 528.0
+		for (i in sl.t.indices) {
+			if (sl.rc[i] != 2 || sl.t[i] < 528.0 || sl.t[i] > 620.0) continue
+			if (!pokeStarted) {
+				pokeStarted = true
+				pokePrevIdx = i
+				continue
+			}
+			val dt = sl.t[i] - sl.t[pokePrevIdx]
+			pokePrevIdx = i
+			if (dt <= 0.0 || dt > 0.15) continue
+			val ph = sl.pHmd[i]
+			p3[0] = ph.x.toDouble()
+			p3[1] = ph.y.toDouble()
+			p3[2] = ph.z.toDouble()
+			idPokeOnly.stepDirectGuarded(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3, sl.qHmd[i])
+			lastPokeT = sl.t[i]
+		}
+		idPokeOnly.solveAndCheckGreen(lastPokeT)
+		val uPokeCh = DoubleArray(6)
+		idPokeOnly.copyEdgeU(1, uPokeCh)
+		println("[Fix2 025130 Poke-Only 528..620] CH u_c.y=${"%.4f".format(uPokeCh[4])} m, G1=${idPokeOnly.isEdgeGreen(1)}")
+		assertFalse(idPokeOnly.isEdgeGreen(1), "Chest poke-only window must NOT falsely lock WAIST->CHEST GREEN")
+		assertTrue(uPokeCh[4] <= -0.14, "Co-move + Cauchy-4 must protect CHEST during isolated pokes, got ${uPokeCh[4]}")
 	}
 
 	@Test

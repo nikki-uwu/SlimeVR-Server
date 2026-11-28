@@ -6,6 +6,7 @@ import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerStatus
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.util.Arrays
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -23,11 +24,19 @@ import kotlin.math.tan
  * `0=HIP, 1=WAIST, 2=CHEST, 3=L_TH, 4=R_TH, 5=L_SH, 6=R_SH`.
  *
  * Strictly non-feedback and zero-stretch:
- * - Reads raw pre-heading HMD and tracker state during `preUpdatePose()`.
+ * - Reads raw pre-heading HMD and tracker state during `preUpdatePose()`, coupled directly
+ *   with live [AutoHeadingRecovery] SVF4 yaw/posture/gaze, [HighDisturbanceTrackerFilter]
+ *   per-slot disturbance & lying probability, and [OnlineTrackerPositionEstimator] edge mask.
  * - Decimates internally to ~50 Hz (`dt >= 0.019 s`) and runs 0.20 s window updates.
- * - Zone 1 (Torso: HMD <-> CHEST <-> WAIST <-> HIP) uses clean upright-shin forward bends.
- * - Zones 2 & 3 (Left & Right Legs, decoupled) use brisk multi-stride straight walking
+ * - Zone 1A (Torso Bends: HMD <-> CHEST <-> WAIST <-> HIP) uses clean upright-shin deep forward
+ *   bends (`HIP >= 28 deg`, `WAIST >= 25 deg`, `CHEST >= 25 deg`, tight azimuth agreement).
+ * - Zone 1B (Torso Walk: HIP, WAIST, CHEST) continuously aligns torso mounting during clean
+ *   straight forward/backward indoor walking once AutoHeading's SVF4 separates world yaw drift.
+ * - Zones 2 & 3 (Left & Right Legs, decoupled) use normal indoor walking (`>= 0.48 m/s`)
  *   with local sagittal angular-velocity PCA + vertical-yaw axis blend and thigh-shin plane check.
+ * - Upper arms (`L_UA`, `R_UA`, AH slots 7..8) are left untouched because physiological humeral
+ *   abduction and axial pro/supination cannot be disambiguated cleanly without forearm/wrist
+ *   trackers (`wyRat` frequently `0.44..2.25` and wide arm-carry azimuths).
  * - Applies right-side local-Y unit-quaternion rotation `q_out = q_bone * q_y(-m_hat)` via
  *   `Bone.setRotationRaw`, preserving `0.000000 mm` bone lengths and `u_hat` frame invariance.
  * - Zero per-tick heap allocations; 100% Android API 26 compatible.
@@ -60,17 +69,36 @@ class OnlineMountingEstimator {
 		const val MAX_OFFSET_DEG = 30.0
 		private val MAX_OFFSET_RAD = MAX_OFFSET_DEG * DEG_TO_RAD
 
-		private const val WA_BEND_DEG = 22.0
-		private const val CH_BEND_DEG = 20.0
-		private const val SPD_MIN = 0.72
-		private const val L1_TH_MIN = 1.10
-		private const val L1_SH_MIN = 1.40
-		private const val WHP_MAX_DEG_S = 34.0
+		private const val HIP_BEND_DEG = 28.0
+		private const val WA_BEND_DEG = 25.0
+		private const val CH_BEND_DEG = 25.0
+		private const val SPD_MIN = 0.48
+		private const val L1_TH_MIN = 1.00
+		private const val L1_SH_MIN = 1.35
+		private const val WHP_MAX_DEG_S = 28.0
 		private const val D_SWING_MAX_DEG = 18.0
 		private const val LEG_MIN_EV_S = 0.55
 		private const val TORSO_MIN_EV_S = 0.60
-		private const val LEG_MIN_DUR_S = 0.68
+		private const val LEG_MIN_DUR_S = 0.65
+		private const val WALK_STREAK_LEG_MIN_S = 0.58
 		private const val LEG_MIN_SAMPLES = 14
+
+		private const val TORSO_WALK_SPD_MIN = 0.30
+		private const val TORSO_WALK_DIR_MAX_DEG = 18.0
+		private const val TORSO_WALK_HEAD_RATE_MAX_DEG_S = 30.0
+		private const val TORSO_WALK_HIP_RATE_MAX_DEG_S = 30.0
+		private const val TORSO_WALK_STREAK_MIN_S = 0.45
+		private const val TORSO_WALK_SVF_GAP_MAX_DEG = 3.5
+		private const val TORSO_WALK_MIN_DUR_S = 0.70
+		private const val TORSO_WALK_MIN_SAMPLES = 20
+		private const val TORSO_WALK_IQR_MAX_DEG = 5.5
+		private const val TORSO_WALK_DEADBAND_DEG = 2.2
+		private const val TORSO_WALK_DEADBAND_RAMP_DEG = 3.0
+		private const val TORSO_WALK_SLEW_DEG_S = 1.5
+		private const val TORSO_WALK_MIN_EV_S = 0.55
+
+		private const val PERSIST_MIN_DELTA_DEG = 0.5
+		private const val PERSIST_MIN_INTERVAL_S = 5.0
 
 		private const val SVF_CHEST_FC = 4.2
 		private const val SVF_HMD_FC = 3.0
@@ -79,14 +107,16 @@ class OnlineMountingEstimator {
 
 		private const val LAG_CAP = 64
 		private const val WIN_A_CAP = 160
+		private const val WIN_TW_CAP = 128
 		private const val WIN_B_CAP = 192
 		private const val WIN_A_HORIZON_S = 2.52
+		private const val WIN_TW_HORIZON_S = 2.52
 		private const val WIN_B_HORIZON_S = 3.02
 
-		private val COS_10 = cos(10.0 * DEG_TO_RAD)
-		private val COS_16 = cos(16.0 * DEG_TO_RAD)
+		private val COS_HIP_BEND = cos(HIP_BEND_DEG * DEG_TO_RAD)
 		private val COS_WA = cos(WA_BEND_DEG * DEG_TO_RAD)
 		private val COS_CH = cos(CH_BEND_DEG * DEG_TO_RAD)
+		private val COS_16 = cos(16.0 * DEG_TO_RAD)
 		private val COS_82 = cos(82.0 * DEG_TO_RAD)
 		private val INIT_VAR = (20.0 * DEG_TO_RAD) * (20.0 * DEG_TO_RAD)
 		private val SLIP_VAR = (12.0 * DEG_TO_RAD) * (12.0 * DEG_TO_RAD)
@@ -168,7 +198,7 @@ class OnlineMountingEstimator {
 	private var lagPtr = 0
 	private var lagCount = 0
 
-	// Zone 1 Torso ring buffer (2.5 s)
+	// Zone 1A Torso bend ring buffer (2.5 s)
 	private val aTime = DoubleArray(WIN_A_CAP)
 	private val aVx = DoubleArray(WIN_A_CAP * 3)
 	private val aVz = DoubleArray(WIN_A_CAP * 3)
@@ -176,6 +206,37 @@ class OnlineMountingEstimator {
 	private val aValid = BooleanArray(WIN_A_CAP * 3)
 	private var aPtr = 0
 	private var aCount = 0
+
+	// Zone 1B Torso walk ring buffer (2.5 s)
+	private var walkTorsoStreak = 0.0
+	private val twTime = DoubleArray(WIN_TW_CAP)
+	private val twDt = DoubleArray(WIN_TW_CAP)
+	private val twRes = DoubleArray(WIN_TW_CAP * 3)
+	private val twValid = BooleanArray(WIN_TW_CAP * 3)
+	private val twSortBuf = DoubleArray(WIN_TW_CAP)
+	private var twPtr = 0
+	private var twCount = 0
+
+	// Live coupling inputs (AutoHeading, K9_Final, OnlineTrackerPositionEstimator)
+	private var ahCouplingActive = false
+	private var ahCalLocked = false
+	private var ahSvfBandOk = false
+	private var ahPausedPosture = false
+	private var ahSidewaysGaze = false
+	private val ahAppliedYawDeg9 = DoubleArray(IkDefaults.NUM_IMUS)
+	private val ahSvfObsDeg9 = DoubleArray(IkDefaults.NUM_IMUS)
+	private val ahSvfNodeInfo9 = DoubleArray(IkDefaults.NUM_IMUS)
+	private var k9CouplingActive = false
+	private var k9LyingProb = 0.0
+	private val k9SlotDisturbed9 = BooleanArray(IkDefaults.NUM_IMUS)
+	private var strapCouplingActive = false
+	private val strapEdgeSolved9 = BooleanArray(IkDefaults.TOTAL_EDGE_SLOTS)
+
+	// Persistence callback & throttle state
+	private var persistCallback: ((DoubleArray) -> Unit)? = null
+	private val persistSnapshotBuf = DoubleArray(NUM_SLOTS)
+	private val lastPersistedDeg = DoubleArray(NUM_SLOTS)
+	private var lastPersistSec = Double.NEGATIVE_INFINITY
 
 	// Zones 2 & 3 Leg ring buffer (3.0 s; 4 leg channels: 0=L_TH, 1=R_TH, 2=L_SH, 3=R_SH)
 	private val walkStreakZone = DoubleArray(2)
@@ -233,6 +294,38 @@ class OnlineMountingEstimator {
 		return mx
 	}
 
+	@Synchronized
+	fun setPersistCallback(callback: ((DoubleArray) -> Unit)?) {
+		persistCallback = callback
+	}
+
+	/**
+	 * Warm-starts learned mounting yaw offsets from persisted `ik_heading_config.yml`.
+	 * Rejects non-finite, wrong-length, or out-of-bounds (`> MAX_OFFSET_DEG`) lists.
+	 */
+	@Synchronized
+	fun loadSavedOffsetsDeg(offsetsDegList: List<Double>): Boolean {
+		if (offsetsDegList.size != NUM_SLOTS) return false
+		for (k in 0 until NUM_SLOTS) {
+			val v = offsetsDegList[k]
+			if (!v.isFinite() || abs(v) > MAX_OFFSET_DEG + 1e-6) return false
+		}
+		for (k in 0 until NUM_SLOTS) {
+			val clamped = offsetsDegList[k].coerceIn(-MAX_OFFSET_DEG, MAX_OFFSET_DEG)
+			val rad = clamped * DEG_TO_RAD
+			mEst[k] = rad
+			mHat[k] = rad
+			evidenceS[k] = if (abs(clamped) > 1e-3) 1.0 else 0.0
+			lastPersistedDeg[k] = clamped
+			cachedMountRad[k] = Float.NaN
+		}
+		cachedMountW.fill(1f)
+		cachedMountY.fill(0f)
+		lastPersistSec = Double.NEGATIVE_INFINITY
+		clearSignalBuffers()
+		return true
+	}
+
 	/**
 	 * Full or Mounting reset: wipes all learned mounting estimates `m_hat`, Kalman variances,
 	 * standing reference, and rolling buffers back to `0.0`.
@@ -250,6 +343,8 @@ class OnlineMountingEstimator {
 		cachedMountRad.fill(Float.NaN)
 		cachedMountW.fill(1f)
 		cachedMountY.fill(0f)
+		lastPersistedDeg.fill(0.0)
+		lastPersistSec = Double.NEGATIVE_INFINITY
 
 		hasLastStep = false
 		lastStepSec = 0.0
@@ -262,6 +357,7 @@ class OnlineMountingEstimator {
 		activeStandingSec = 0.0
 
 		clearSignalBuffers()
+		clearCouplingState()
 	}
 
 	/**
@@ -272,6 +368,72 @@ class OnlineMountingEstimator {
 	fun onYawOrRecenterPause() {
 		resetCooldownS = 0.8
 		clearSignalBuffers()
+	}
+
+	private fun clearCouplingState() {
+		ahCouplingActive = false
+		ahCalLocked = false
+		ahSvfBandOk = false
+		ahPausedPosture = false
+		ahSidewaysGaze = false
+		ahAppliedYawDeg9.fill(0.0)
+		ahSvfObsDeg9.fill(0.0)
+		ahSvfNodeInfo9.fill(0.0)
+		k9CouplingActive = false
+		k9LyingProb = 0.0
+		k9SlotDisturbed9.fill(false)
+		strapCouplingActive = false
+		strapEdgeSolved9.fill(false)
+	}
+
+	private fun syncCouplingFromModules(
+		autoHeading: AutoHeadingRecovery?,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+	) {
+		if (autoHeading != null && autoHeading.enabled && !autoHeading.pausedForCalibration) {
+			ahCouplingActive = true
+			ahCalLocked = autoHeading.isCalLocked()
+			ahSvfBandOk = autoHeading.isSvfBandOk()
+			ahPausedPosture = autoHeading.isPausedPosture()
+			ahSidewaysGaze = autoHeading.isSidewaysGaze()
+			for (k in 0 until IkDefaults.NUM_IMUS) {
+				ahAppliedYawDeg9[k] = autoHeading.getAppliedYawDeg(k)
+				ahSvfObsDeg9[k] = autoHeading.getSvfObsDeg(k)
+				ahSvfNodeInfo9[k] = autoHeading.getSvfNodeInfo(k)
+			}
+		} else {
+			ahCouplingActive = false
+			ahCalLocked = false
+			ahSvfBandOk = false
+			ahPausedPosture = false
+			ahSidewaysGaze = false
+			ahAppliedYawDeg9.fill(0.0)
+			ahSvfObsDeg9.fill(0.0)
+			ahSvfNodeInfo9.fill(0.0)
+		}
+
+		if (disturbanceFilter != null && disturbanceFilter.enabled && !disturbanceFilter.pausedForCalibration) {
+			k9CouplingActive = true
+			k9LyingProb = disturbanceFilter.getLyingProb()
+			for (k in 0 until IkDefaults.NUM_IMUS) {
+				k9SlotDisturbed9[k] = disturbanceFilter.isSlotDisturbed(k)
+			}
+		} else {
+			k9CouplingActive = false
+			k9LyingProb = 0.0
+			k9SlotDisturbed9.fill(false)
+		}
+
+		if (trackerPositionEstimator != null && trackerPositionEstimator.enabled) {
+			strapCouplingActive = true
+			for (e in 0 until IkDefaults.TOTAL_EDGE_SLOTS) {
+				strapEdgeSolved9[e] = trackerPositionEstimator.isEdgeSolved(e)
+			}
+		} else {
+			strapCouplingActive = false
+			strapEdgeSolved9.fill(false)
+		}
 	}
 
 	private fun clearSignalBuffers() {
@@ -295,6 +457,10 @@ class OnlineMountingEstimator {
 		aPtr = 0
 		aCount = 0
 		aValid.fill(false)
+		twPtr = 0
+		twCount = 0
+		twValid.fill(false)
+		walkTorsoStreak = 0.0
 		bPtr = 0
 		bCount = 0
 		bValid.fill(false)
@@ -305,8 +471,15 @@ class OnlineMountingEstimator {
 	 * Live skeleton ingestion called in `IkHeadingManager.preUpdatePose()` BEFORE `updateTransforms()`.
 	 * Zero heap allocations.
 	 */
+	@JvmOverloads
 	@Synchronized
-	fun ingestFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
+	fun ingestFromSkeleton(
+		skeleton: HumanSkeleton,
+		nowNs: Long = System.nanoTime(),
+		autoHeading: AutoHeadingRecovery? = null,
+		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
+	) {
 		if (!enabled) return
 		val head = skeleton.headTracker ?: return
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
@@ -366,7 +539,8 @@ class OnlineMountingEstimator {
 		packTrackerSlot(5, lSh, nowNs)
 		packTrackerSlot(6, rSh, nowNs)
 
-		ingestPreHeading(
+		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
+		stepPreHeadingInternal(
 			nowSec = nowNs * 1e-9,
 			hmdPos = scratchHmdPos3,
 			hmdRot = scratchHmdRot4,
@@ -414,6 +588,64 @@ class OnlineMountingEstimator {
 	 */
 	@Synchronized
 	fun ingestPreHeading(
+		nowSec: Double,
+		hmdPos: FloatArray,
+		hmdRot: FloatArray,
+		hmdValid: Boolean,
+		bodyRots9: FloatArray,
+		bodyAccs9: FloatArray,
+		bodyAgesMs9: FloatArray,
+		bodyValid9: BooleanArray,
+		is6T: Boolean,
+	) {
+		clearCouplingState()
+		stepPreHeadingInternal(
+			nowSec = nowSec,
+			hmdPos = hmdPos,
+			hmdRot = hmdRot,
+			hmdValid = hmdValid,
+			bodyRots9 = bodyRots9,
+			bodyAccs9 = bodyAccs9,
+			bodyAgesMs9 = bodyAgesMs9,
+			bodyValid9 = bodyValid9,
+			is6T = is6T,
+		)
+	}
+
+	/**
+	 * Coupled pre-heading ingestion for integrated replay/pipeline verification with live
+	 * [AutoHeadingRecovery], [HighDisturbanceTrackerFilter], and [OnlineTrackerPositionEstimator].
+	 */
+	@Synchronized
+	fun ingestPreHeadingCoupled(
+		nowSec: Double,
+		hmdPos: FloatArray,
+		hmdRot: FloatArray,
+		hmdValid: Boolean,
+		bodyRots9: FloatArray,
+		bodyAccs9: FloatArray,
+		bodyAgesMs9: FloatArray,
+		bodyValid9: BooleanArray,
+		is6T: Boolean,
+		autoHeading: AutoHeadingRecovery?,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+	) {
+		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
+		stepPreHeadingInternal(
+			nowSec = nowSec,
+			hmdPos = hmdPos,
+			hmdRot = hmdRot,
+			hmdValid = hmdValid,
+			bodyRots9 = bodyRots9,
+			bodyAccs9 = bodyAccs9,
+			bodyAgesMs9 = bodyAgesMs9,
+			bodyValid9 = bodyValid9,
+			is6T = is6T,
+		)
+	}
+
+	private fun stepPreHeadingInternal(
 		nowSec: Double,
 		hmdPos: FloatArray,
 		hmdRot: FloatArray,
@@ -665,7 +897,7 @@ class OnlineMountingEstimator {
 		val spd = hypot(vx, vz)
 		val wdir = atan2(-vx, -vz)
 
-		// Per-tracker poke / dropout cooldown
+		// Per-tracker poke / disturbance / dropout cooldown (individual slot muting)
 		for (k in 0 until NUM_SLOTS) {
 			if (is6T && k == SLOT_WAIST) {
 				pokeCooldownS[k] = 0.0
@@ -674,7 +906,8 @@ class OnlineMountingEstimator {
 			val limOm = if (k < 3) 175.0 else 520.0
 			val limEdge = if (k < 3) 60.0 else 550.0
 			val limHf = if (k < 3) 30.0 else 350.0
-			if (!tkOk[k] || omMagDeg[k] > limOm || edgeDiffDeg[k] > limEdge || omHfDeg[k] > limHf) {
+			val disturbedK = k9CouplingActive && k9SlotDisturbed9[k]
+			if (!tkOk[k] || disturbedK || omMagDeg[k] > limOm || edgeDiffDeg[k] > limEdge || omHfDeg[k] > limHf) {
 				pokeCooldownS[k] = 0.6
 			} else if (pokeCooldownS[k] > 0.0) {
 				pokeCooldownS[k] = max(0.0, pokeCooldownS[k] - dt)
@@ -726,7 +959,7 @@ class OnlineMountingEstimator {
 			activeStandingSec += dt
 		}
 
-		// --- ZONE 1: Torso Chain (HMD <-> CHEST <-> WAIST <-> HIP) ---
+		// --- ZONE 1A: Strict Torso Forward Bend (HMD <-> CHEST <-> WAIST <-> HIP) ---
 		val whAbs = abs(wHyDeg)
 		val whpAbs = abs(wHpDeg)
 		val shUpright = tkOk[SLOT_L_SH] && tkOk[SLOT_R_SH] && ry[SLOT_L_SH] > 0.84 && ry[SLOT_R_SH] > 0.84
@@ -742,32 +975,37 @@ class OnlineMountingEstimator {
 			recentlyUpright &&
 			shUpright &&
 			thNotSeated &&
+			(k9LyingProb < 0.15) &&
 			(resetCooldownS <= 0.0) &&
-			(whAbs <= 35.0) &&
-			(whpAbs <= 40.0) &&
+			(whAbs <= 30.0) &&
+			(whpAbs <= 35.0) &&
 			(hRatio in 0.52..0.87) &&
 			tkOk[SLOT_HIP] &&
 			tkOk[SLOT_CHEST]
-		val bentCheck = (ry[SLOT_CHEST] < COS_CH) &&
-			((tkOk[SLOT_WAIST] && ry[SLOT_WAIST] < COS_WA) || ry[SLOT_HIP] < COS_16)
-		if (torsoOk && bentCheck) {
-			val azCh = atan2(-uxW[SLOT_CHEST], -uzW[SLOT_CHEST])
-			val azHp = atan2(-uxW[SLOT_HIP], -uzW[SLOT_HIP])
-			val hpTilted = ry[SLOT_HIP] < COS_10
-			val chHpAligned = !hpTilted || (abs(IkMath.wrapRad(azCh - azHp) * RAD_TO_DEG) <= 18.0)
-			val chHmdAligned = abs(IkMath.wrapRad(azCh - hy) * RAD_TO_DEG) <= 18.0
-			if (chHpAligned && chHmdAligned) {
+		val strictBent = (ry[SLOT_HIP] < COS_HIP_BEND) &&
+			(is6T || (tkOk[SLOT_WAIST] && ry[SLOT_WAIST] < COS_WA)) &&
+			(ry[SLOT_CHEST] < COS_CH)
+		if (torsoOk && strictBent) {
+			val azCh = IkMath.wrapRad(atan2(-uxW[SLOT_CHEST], -uzW[SLOT_CHEST]) + ahAppliedYawDeg9[SLOT_CHEST] * DEG_TO_RAD)
+			val azHp = IkMath.wrapRad(atan2(-uxW[SLOT_HIP], -uzW[SLOT_HIP]) + ahAppliedYawDeg9[SLOT_HIP] * DEG_TO_RAD)
+			val chHpAligned = abs(IkMath.wrapRad(azCh - azHp) * RAD_TO_DEG) <= 12.0
+			val chHmdAligned = abs(IkMath.wrapRad(azCh - hy) * RAD_TO_DEG) <= 12.0
+			val hpHmdAligned = abs(IkMath.wrapRad(azHp - hy) * RAD_TO_DEG) <= 12.0
+			if (chHpAligned && chHmdAligned && hpHmdAligned) {
 				for (k in 0..2) {
 					if (is6T && k == SLOT_WAIST) continue
-					val thresh = when (k) {
-						0 -> COS_10
-						1 -> COS_WA
-						else -> COS_CH
+					val thresh = if (k == SLOT_HIP) {
+						COS_HIP_BEND
+					} else if (k == SLOT_WAIST) {
+						COS_WA
+					} else {
+						COS_CH
 					}
+					val azLimDeg = if (k == SLOT_WAIST) 20.0 else 12.0
 					if (tkOk[k] && pokeCooldownS[k] <= 0.0 && omMagDeg[k] <= 150.0 && edgeDiffDeg[k] <= 55.0) {
 						if (ry[k] > COS_82 && ry[k] < thresh) {
-							val azK = atan2(-uxW[k], -uzW[k])
-							if (abs(IkMath.wrapRad(azK - hy) * RAD_TO_DEG) <= 20.0) {
+							val azK = IkMath.wrapRad(atan2(-uxW[k], -uzW[k]) + ahAppliedYawDeg9[k] * DEG_TO_RAD)
+							if (abs(IkMath.wrapRad(azK - hy) * RAD_TO_DEG) <= azLimDeg) {
 								val idx = aSlotBase + k
 								aVx[idx] = vOwnX[k]
 								aVz[idx] = vOwnZ[k]
@@ -783,20 +1021,87 @@ class OnlineMountingEstimator {
 		aPtr = (aPtr + 1) % WIN_A_CAP
 		if (aCount < WIN_A_CAP) aCount++
 
-		// --- ZONES 2 & 3: Decoupled Brisk Walk Leg Pairs ---
-		val dwHy = abs(IkMath.wrapRad(wdir - hy) * RAD_TO_DEG)
-		val svfBand = (acChXzEma in 0.15..1.35) && (acChY <= 2.8) && (acChMag <= 3.5)
+		// --- ZONE 1B: Coupled Continuous Walking Torso Alignment (HIP, WAIST, CHEST) ---
+		val dwFwd = abs(IkMath.wrapRad(wdir - hy) * RAD_TO_DEG)
+		val dwBwd = abs(IkMath.wrapRad(wdir - (hy + PI)) * RAD_TO_DEG)
+		val dwWalkMin = min(dwFwd, dwBwd)
+		val walkTorsoBase = hmdOk &&
+			hasStandY &&
+			(resetCooldownS <= 0.0) &&
+			(k9LyingProb < 0.15) &&
+			!ahPausedPosture &&
+			!ahSidewaysGaze &&
+			(hRatio >= 0.82) &&
+			(vyH >= -0.15) &&
+			(vyH <= 0.20) &&
+			(spd >= TORSO_WALK_SPD_MIN) &&
+			(dwWalkMin <= TORSO_WALK_DIR_MAX_DEG) &&
+			(whAbs <= TORSO_WALK_HEAD_RATE_MAX_DEG_S) &&
+			(whpAbs <= TORSO_WALK_HIP_RATE_MAX_DEG_S) &&
+			tkOk[SLOT_HIP] &&
+			tkOk[SLOT_CHEST] &&
+			(is6T || tkOk[SLOT_WAIST]) &&
+			(ry[SLOT_HIP] >= 0.86) &&
+			(ry[SLOT_CHEST] >= 0.86) &&
+			(is6T || ry[SLOT_WAIST] >= 0.86)
+		if (walkTorsoBase) {
+			walkTorsoStreak += dt
+		} else {
+			walkTorsoStreak = max(0.0, walkTorsoStreak - 2.0 * dt)
+		}
+		twTime[twPtr] = tCur
+		twDt[twPtr] = dt
+		val twSlotBase = twPtr * 3
+		for (k in 0..2) {
+			if (is6T && k == SLOT_WAIST) {
+				twValid[twSlotBase + k] = false
+				continue
+			}
+			val minInfo = if (k == SLOT_CHEST) 0.5 * IkDefaults.MIN_EDGE_INFO else IkDefaults.MIN_EDGE_INFO
+			val svfSettled = ahCouplingActive &&
+				ahCalLocked &&
+				ahSvfBandOk &&
+				(ahSvfNodeInfo9[k] >= minInfo) &&
+				(abs(IkMath.wrapDeg(ahSvfObsDeg9[k] - ahAppliedYawDeg9[k])) <= TORSO_WALK_SVF_GAP_MAX_DEG)
+			if (walkTorsoBase && walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S && pokeCooldownS[k] <= 0.0 && svfSettled) {
+				val resApp = IkMath.wrapRad(oy[k] + ahAppliedYawDeg9[k] * DEG_TO_RAD - hy)
+				val resSvf = IkMath.wrapRad(oy[k] + ahSvfObsDeg9[k] * DEG_TO_RAD - hy)
+				if (abs(resApp) <= 35.0 * DEG_TO_RAD && abs(resSvf) <= 35.0 * DEG_TO_RAD) {
+					// Take the conservative common-sign magnitude between post-applied and post-SVF residuals
+					// so sub-ramp (< 3.5 deg) world gyro drift not yet applied by AutoHeading never leaks into mounting.
+					twRes[twSlotBase + k] = if (resApp * resSvf > 0.0) {
+						val mag = min(abs(resApp), abs(resSvf))
+						if (resApp >= 0.0) mag else -mag
+					} else {
+						0.0
+					}
+					twValid[twSlotBase + k] = true
+				} else {
+					twValid[twSlotBase + k] = false
+				}
+			} else {
+				twValid[twSlotBase + k] = false
+			}
+		}
+		val latestTwPtr = twPtr
+		twPtr = (twPtr + 1) % WIN_TW_CAP
+		if (twCount < WIN_TW_CAP) twCount++
+
+		// --- ZONES 2 & 3: Decoupled Normal Indoor Walk Leg Pairs ---
+		val dwHy = dwFwd
+		val svfBand = (acChXzEma in 0.12..1.35) && (acChY <= 2.8) && (acChMag <= 3.5)
 		val sharedWalkOk = hmdOk &&
 			hasStandY &&
 			(resetCooldownS <= 0.0) &&
+			(k9LyingProb < 0.15) &&
+			!ahPausedPosture &&
 			(hRatio >= 0.80) &&
-			(vyH >= -0.15) &&
-			(abs(vyH) <= 0.25) &&
+			(vyH in -0.12..0.20) &&
 			svfBand &&
 			tkOk[SLOT_HIP] &&
 			tkOk[SLOT_CHEST] &&
-			(ry[SLOT_HIP] >= 0.80) &&
-			(ry[SLOT_CHEST] >= 0.78) &&
+			(ry[SLOT_HIP] >= 0.82) &&
+			(ry[SLOT_CHEST] >= 0.80) &&
 			(spd >= SPD_MIN) &&
 			(dwHy <= 16.0) &&
 			(whAbs <= 24.0) &&
@@ -815,7 +1120,7 @@ class OnlineMountingEstimator {
 			val thOkStep = sharedWalkOk && tkOk[thK] && (pokeCooldownS[thK] <= 0.0) && (ry[thK] >= 0.58)
 			if (thOkStep) {
 				walkStreakZone[zIdx] += dt
-			} else if (whAbs <= 26.0 && dwHy <= 18.0 && spd >= 0.45) {
+			} else if (whAbs <= 26.0 && dwHy <= 18.0 && spd >= max(0.35, SPD_MIN - 0.12)) {
 				walkStreakZone[zIdx] = max(0.0, walkStreakZone[zIdx] - 2.0 * dt)
 			} else {
 				walkStreakZone[zIdx] = 0.0
@@ -856,7 +1161,7 @@ class OnlineMountingEstimator {
 
 		var anyAccepted = false
 		for (k in 0..2) {
-			if (aValid[aSlotBase + k]) {
+			if (aValid[aSlotBase + k] || twValid[twSlotBase + k]) {
 				anyAccepted = true
 				break
 			}
@@ -877,11 +1182,28 @@ class OnlineMountingEstimator {
 		if (tickDt >= DT_UPDATE_S - 1e-6) {
 			val dtUpd = tickDt
 			tickDt = 0.0
-			runWindowUpdate(tCur, dtUpd, latestAPtr, wdir, is6T)
+			runWindowUpdate(tCur, dtUpd, latestAPtr, latestTwPtr, wdir, is6T)
 		}
 	}
 
-	private fun runWindowUpdate(tCur: Double, dtUpd: Double, latestAPtr: Int, wdir: Double, is6T: Boolean) {
+	private fun isSpineSolvedForSlot(k: Int, is6T: Boolean): Boolean {
+		if (!strapCouplingActive) return true
+		return when {
+			is6T -> strapEdgeSolved9[IkDefaults.EDGE_HIP_CHEST_DIRECT]
+			k == SLOT_HIP -> strapEdgeSolved9[0] || strapEdgeSolved9[IkDefaults.EDGE_HIP_CHEST_DIRECT]
+			k == SLOT_WAIST -> strapEdgeSolved9[0] && strapEdgeSolved9[1]
+			else -> strapEdgeSolved9[1] || strapEdgeSolved9[IkDefaults.EDGE_HIP_CHEST_DIRECT]
+		}
+	}
+
+	private fun runWindowUpdate(
+		tCur: Double,
+		dtUpd: Double,
+		latestAPtr: Int,
+		latestTwPtr: Int,
+		wdir: Double,
+		is6T: Boolean,
+	) {
 		bObsValid.fill(false)
 		zoneWorldAngValid.fill(false)
 
@@ -901,7 +1223,7 @@ class OnlineMountingEstimator {
 					durTh += bDt[slot]
 				}
 			}
-			if (walkStreakZone[zIdx] < 0.65 || durTh < LEG_MIN_DUR_S || nTh < LEG_MIN_SAMPLES) {
+			if (walkStreakZone[zIdx] < WALK_STREAK_LEG_MIN_S || durTh < LEG_MIN_DUR_S || nTh < LEG_MIN_SAMPLES) {
 				continue
 			}
 
@@ -1050,6 +1372,8 @@ class OnlineMountingEstimator {
 			var mObs = 0.0
 			var sigRad = 0.0
 			var anyAForK = false
+			var slewDegS = NORMAL_SLEW_DEG_S
+			var minEvReq = LEG_MIN_EV_S
 
 			if (k < 3) {
 				if (aValid[latestAPtr * 3 + k]) {
@@ -1095,7 +1419,34 @@ class OnlineMountingEstimator {
 								sigRad = (baseSigDeg * DEG_TO_RAD) / max(0.40, meanSin)
 								mObs = mA
 								hasObs = true
+								slewDegS = NORMAL_SLEW_DEG_S
+								minEvReq = TORSO_MIN_EV_S
 							}
+						}
+					}
+				} else if (twValid[latestTwPtr * 3 + k]) {
+					var nTw = 0
+					var durTw = 0.0
+					for (ageIdx in 0 until twCount) {
+						val slot = (twPtr - 1 - ageIdx + WIN_TW_CAP) % WIN_TW_CAP
+						if (tCur - twTime[slot] > WIN_TW_HORIZON_S) break
+						val idx = slot * 3 + k
+						if (!twValid[idx]) continue
+						twSortBuf[nTw++] = twRes[idx]
+						durTw += twDt[slot]
+					}
+					if (nTw >= TORSO_WALK_MIN_SAMPLES && durTw >= TORSO_WALK_MIN_DUR_S) {
+						Arrays.sort(twSortBuf, 0, nTw)
+						val med = twSortBuf[nTw / 2]
+						val q25 = twSortBuf[nTw / 4]
+						val q75 = twSortBuf[(3 * nTw) / 4]
+						val iqrDeg = (q75 - q25) * RAD_TO_DEG
+						if (iqrDeg <= TORSO_WALK_IQR_MAX_DEG && abs(med) <= 32.0 * DEG_TO_RAD) {
+							mObs = rampDeadbandRad(med, TORSO_WALK_DEADBAND_DEG, TORSO_WALK_DEADBAND_RAMP_DEG)
+							sigRad = (3.2 + 0.4 * iqrDeg) * DEG_TO_RAD
+							hasObs = true
+							slewDegS = if (isSpineSolvedForSlot(k, is6T)) TORSO_WALK_SLEW_DEG_S else 1.0
+							minEvReq = TORSO_WALK_MIN_EV_S
 						}
 					}
 				}
@@ -1103,6 +1454,8 @@ class OnlineMountingEstimator {
 				mObs = bObsVal[k]
 				sigRad = bObsSig[k]
 				hasObs = true
+				slewDegS = NORMAL_SLEW_DEG_S
+				minEvReq = LEG_MIN_EV_S
 			}
 
 			if (!hasObs) {
@@ -1137,9 +1490,9 @@ class OnlineMountingEstimator {
 			stateVar[k] = (1.0 - kGain) * pPred
 			evidenceS[k] += dtUpd
 
-			val minEv = if (k < 3 && anyAForK) TORSO_MIN_EV_S else LEG_MIN_EV_S
+			val minEv = if (k < 3 && anyAForK) TORSO_MIN_EV_S else minEvReq
 			if (evidenceS[k] >= minEv) {
-				val rateDeg = if (slipActive[k]) SLIP_SLEW_DEG_S else NORMAL_SLEW_DEG_S
+				val rateDeg = if (slipActive[k]) max(slewDegS, SLIP_SLEW_DEG_S) else slewDegS
 				val stepLim = (rateDeg * DEG_TO_RAD) * dtUpd
 				val errS = IkMath.wrapRad(mEst[k] - mHat[k])
 				val nextHat = if (abs(errS) <= stepLim) {
@@ -1152,6 +1505,23 @@ class OnlineMountingEstimator {
 					slipActive[k] = false
 					slipAccumS[k] = 0.0
 				}
+			}
+		}
+
+		val cb = persistCallback
+		if (cb != null && (tCur - lastPersistSec) >= PERSIST_MIN_INTERVAL_S) {
+			var maxDelta = 0.0
+			var maxCur = 0.0
+			for (k in 0 until NUM_SLOTS) {
+				val deg = mHat[k] * RAD_TO_DEG
+				persistSnapshotBuf[k] = deg
+				maxDelta = max(maxDelta, abs(deg - lastPersistedDeg[k]))
+				maxCur = max(maxCur, abs(deg))
+			}
+			if (maxCur >= PERSIST_MIN_DELTA_DEG && maxDelta >= PERSIST_MIN_DELTA_DEG) {
+				System.arraycopy(persistSnapshotBuf, 0, lastPersistedDeg, 0, NUM_SLOTS)
+				lastPersistSec = tCur
+				cb.invoke(persistSnapshotBuf)
 			}
 		}
 	}

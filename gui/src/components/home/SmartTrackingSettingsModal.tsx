@@ -21,7 +21,13 @@ export function SmartTrackingSettingsModal({
 
   if (!status) return null;
 
-  const { config, strapSelfId, proportions, poseDisagreementGuard } = status;
+  const {
+    config,
+    strapSelfId,
+    proportions,
+    poseDisagreementGuard,
+    onlineMounting,
+  } = status;
   const poseGuardEnabled = config.poseDisagreementGuardEnabled ?? true;
   const poseGuardActive = poseGuardEnabled && !!poseDisagreementGuard?.active;
   const poseGuardStatusText = !poseGuardEnabled
@@ -29,6 +35,16 @@ export function SmartTrackingSettingsModal({
     : poseGuardActive
       ? `${l10n.getString('home-smart_tracking-status-active')} · ${poseDisagreementGuard?.dampedNode ?? 'IMU'} (w=${poseDisagreementGuard!.minW.toFixed(2)})`
       : `${l10n.getString('home-smart_tracking-status-standby')} (w=${(poseDisagreementGuard?.minW ?? 1).toFixed(2)})`;
+  const onlineMountingEnabled = config.onlineMountingEnabled ?? true;
+  const onlineMountingActive =
+    onlineMountingEnabled && !!onlineMounting?.active;
+  const onlineMountingMax = onlineMounting?.maxOffsetDeg ?? 0;
+  const onlineMountingAcc = onlineMounting?.acceptedSec ?? 0;
+  const onlineMountingStatusText = !onlineMountingEnabled
+    ? l10n.getString('home-smart_tracking-status-off')
+    : onlineMountingActive
+      ? `${l10n.getString('home-smart_tracking-status-active')} (${onlineMountingMax.toFixed(1)} deg max, ${onlineMountingAcc.toFixed(0)}s)`
+      : `${l10n.getString('home-smart_tracking-status-standby')} (${onlineMountingAcc.toFixed(0)}s)`;
   const isCalibrated = proportions.status === 'CALIBRATED';
   const eyeHeightCm = proportions.eyeHeightCm ?? proportions.currentHeightCm;
   const fullHeightCm = proportions.estimatedFullHeightCm ?? eyeHeightCm / 0.936;
@@ -174,6 +190,55 @@ export function SmartTrackingSettingsModal({
               try {
                 await updateConfig({
                   poseDisagreementGuardEnabled: e.currentTarget.checked,
+                });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+        </div>
+
+        {/* Online Mounting Adaptation */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <Typography
+              variant="section-title"
+              id="home-smart_tracking-settings-online_mounting"
+            />
+            <span
+              className={
+                !onlineMountingEnabled
+                  ? 'inline-flex items-center gap-1.5 text-standard-bold text-background-10 bg-background-70 rounded-md px-2 py-0.5'
+                  : 'inline-flex items-center gap-1.5 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5'
+              }
+            >
+              <span
+                className={
+                  !onlineMountingEnabled
+                    ? 'w-2 h-2 rounded-full bg-background-30'
+                    : onlineMountingActive
+                      ? 'w-2 h-2 rounded-full bg-status-success animate-pulse'
+                      : 'w-2 h-2 rounded-full bg-status-success'
+                }
+              />
+              {onlineMountingStatusText}
+            </span>
+          </div>
+          <CheckboxInternal
+            name="smartTracking.onlineMountingEnabled"
+            variant="toggle"
+            outlined
+            color="secondary"
+            checked={onlineMountingEnabled}
+            disabled={busy}
+            label={l10n.getString(
+              'home-smart_tracking-settings-online_mounting_toggle'
+            )}
+            onChange={async (e) => {
+              setBusy(true);
+              try {
+                await updateConfig({
+                  onlineMountingEnabled: e.currentTarget.checked,
                 });
               } finally {
                 setBusy(false);

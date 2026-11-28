@@ -3,9 +3,14 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
+import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
+import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -19,17 +24,20 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -481,5 +489,525 @@ class OnlineMountingEstimatorTest {
 			assertTrue(bedMaxDm[k] <= 0.01, "Bed-lying drift on slot $k: ${bedMaxDm[k]} deg")
 		}
 		assertFalse(est.maxOffsetDeg() > 0.5, "Unexpected offset in 065729: ${est.maxOffsetDeg()}")
+	}
+
+	private fun makeFullBenchTrackers(): Pair<HumanSkeleton, Map<TrackerPosition, Tracker>> {
+		val map = LinkedHashMap<TrackerPosition, Tracker>()
+		val list = ArrayList<Tracker>()
+		val specs = listOf(
+			TrackerPosition.HEAD to true,
+			TrackerPosition.HIP to false,
+			TrackerPosition.WAIST to false,
+			TrackerPosition.CHEST to false,
+			TrackerPosition.LEFT_UPPER_LEG to false,
+			TrackerPosition.RIGHT_UPPER_LEG to false,
+			TrackerPosition.LEFT_LOWER_LEG to false,
+			TrackerPosition.RIGHT_LOWER_LEG to false,
+			TrackerPosition.LEFT_UPPER_ARM to false,
+			TrackerPosition.RIGHT_UPPER_ARM to false,
+		)
+		specs.forEachIndexed { idx, (pos, isHmd) ->
+			val t = Tracker(
+				device = null,
+				id = idx + 1,
+				name = "bench-${pos.name}",
+				trackerPosition = pos,
+				hasPosition = isHmd,
+				hasRotation = true,
+				hasAcceleration = !isHmd,
+				isHmd = isHmd,
+				allowReset = !isHmd,
+				allowMounting = !isHmd,
+				trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+				if (isHmd) position = Vector3(0f, 1.65f, 0f)
+			}
+			map[pos] = t
+			list.add(t)
+		}
+		val hpm = HumanPoseManager(list, NIKKI_OFFSETS)
+		hpm.skeleton.legTweaks.enabled = false
+		hpm.skeleton.analyticalSpine.enabled = false
+		return hpm.skeleton to map
+	}
+
+	@Test
+	fun testMakeVisualPreservesTrue3dLateralXAndAxialPosition(@TempDir tmpDir: Path) {
+		val (skel, trMap) = makeFullBenchTrackers()
+		val chTracker = trMap[TrackerPosition.CHEST]!!
+		// Simulate PCB mounted +25 deg yaw on forward-facing chest (chestBone = IDENTITY after full reset)
+		val qPcbRot = quatRightMulY(Quaternion.IDENTITY, 25.0 * DEG_TO_RAD)
+		chTracker.resetsHandler.mountingOrientation = qPcbRot.inv()
+		chTracker.setRotation(qPcbRot)
+		chTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+		skel.updatePose()
+
+		val mgr = IkHeadingManager(
+			skel,
+			configPath = tmpDir.resolve("ik_heading_config.yml"),
+			startBackgroundWorker = false,
+		)
+		try {
+			val chestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble()
+			val offsets = LinkedHashMap(mgr.trackerPositionEstimator.exportOffsetsMap())
+			// True learned CHEST offset shifted +5.0 cm laterally toward right arm (+X), 12.5 cm above waist, 10.0 cm forward (-Z):
+			// raw localOffset = -u_c = (+0.050, -chestLen - (-0.125), -0.100), rHoriz = hypot(0.050, 0.100) = 0.1118 in [0.060, 0.150].
+			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, -0.050, -0.125, +0.100)
+			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
+
+			val snap = mgr.forceRefreshSnapshot()
+			val chVis = snap.trackerVisuals.first { it.bodyPart == "CHEST" }
+			assertEquals(+0.050, chVis.localOffsetMeters[0], 1e-4, "Lateral +5 cm +X offset must be preserved")
+			assertEquals(-chestLen + 0.125, chVis.localOffsetMeters[1], 1e-4, "Axial Y height must match")
+			assertEquals(-0.100, chVis.localOffsetMeters[2], 1e-4, "Anterior -Z offset must match")
+
+			// Excess radial magnitude clamps radially into [0.060, 0.150] while preserving +X/+Z sign & ratio
+			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, -0.120, -0.125, +0.160)
+			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
+			val snapClamped = mgr.forceRefreshSnapshot()
+			val chClamped = snapClamped.trackerVisuals.first { it.bodyPart == "CHEST" }
+			val rHorizClamped = hypot(chClamped.localOffsetMeters[0], chClamped.localOffsetMeters[2])
+			assertEquals(0.150, rHorizClamped, 1e-4)
+			assertTrue(chClamped.localOffsetMeters[0] > 0.085, "Clamped X must stay proportionally positive: ${chClamped.localOffsetMeters[0]}")
+
+			// Box 3D orientation still preserves pcbLocalRot (+25 deg yaw relative to chestBone)
+			val qVisLocal = Quaternion(
+				chVis.pcbLocalRot[3].toFloat(),
+				chVis.pcbLocalRot[0].toFloat(),
+				chVis.pcbLocalRot[1].toFloat(),
+				chVis.pcbLocalRot[2].toFloat(),
+			).unit()
+			val angDeg = 2.0 * acos(abs((qVisLocal.inv() * qPcbRot).w.toDouble()).coerceIn(0.0, 1.0)) * RAD_TO_DEG
+			assertTrue(angDeg < 1.0, "pcbLocalRot should match PCB orientation (err=$angDeg deg)")
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testMountingPersistenceSaveLoadValidationAndResetLifecycle(@TempDir tmpDir: Path) {
+		// Validator bounds
+		assertTrue(IkHeadingConfigManager.isValidSavedMountingOffsets(listOf(2.0, -3.5, 8.0, -12.0, 0.0, 10.5, -6.0)))
+		assertFalse(IkHeadingConfigManager.isValidSavedMountingOffsets(listOf(1.0, 2.0, 3.0)))
+		assertFalse(IkHeadingConfigManager.isValidSavedMountingOffsets(listOf(0.0, 0.0, Double.NaN, 0.0, 0.0, 0.0, 0.0)))
+		assertFalse(IkHeadingConfigManager.isValidSavedMountingOffsets(listOf(0.0, 0.0, 35.0, 0.0, 0.0, 0.0, 0.0)))
+
+		val cfgPath = tmpDir.resolve("ik_heading_config.yml")
+		val seedCfg = IkHeadingConfigManager(cfgPath)
+		seedCfg.update { cfg ->
+			cfg.savedMountingOffsetsDeg = mutableListOf(2.5, -1.5, 9.0, -11.0, 4.0, 12.0, -5.0)
+			cfg.savedMountingTimestampMs = 123456L
+		}
+
+		val (skel1, _) = makeFullBenchTrackers()
+		val mgr1 = IkHeadingManager(skel1, configPath = cfgPath, startBackgroundWorker = false)
+		try {
+			assertEquals(9.0f, mgr1.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-3f)
+			assertEquals(-11.0f, mgr1.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_L_TH], 1e-3f)
+
+			// Yaw reset preserves saved mounting offsets in memory AND on disk
+			mgr1.onYawReset()
+			assertEquals(9.0f, mgr1.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-3f)
+			assertEquals(7, IkHeadingConfigManager(cfgPath).load().savedMountingOffsetsDeg.size)
+
+			// Mounting reset clears memory AND disk
+			mgr1.onMountingReset()
+			assertEquals(0.0f, mgr1.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-5f)
+			assertTrue(IkHeadingConfigManager(cfgPath).load().savedMountingOffsetsDeg.isEmpty())
+		} finally {
+			mgr1.shutdown()
+		}
+
+		// Second session loads persisted offsets on startup and Full Reset clears memory AND disk
+		seedCfg.update { cfg ->
+			cfg.savedMountingOffsetsDeg = mutableListOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+			cfg.savedMountingTimestampMs = 654321L
+		}
+		val (skel2, _) = makeFullBenchTrackers()
+		val mgr2 = IkHeadingManager(skel2, configPath = cfgPath, startBackgroundWorker = false)
+		try {
+			assertEquals(3.0f, mgr2.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-3f)
+			mgr2.onFullReset()
+			assertEquals(0.0f, mgr2.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-5f)
+			assertTrue(IkHeadingConfigManager(cfgPath).load().savedMountingOffsetsDeg.isEmpty())
+
+			// Corrupted persisted config gets sanitized cleanly on load
+			val cfgMgrRaw = IkHeadingConfigManager(cfgPath)
+			cfgMgrRaw.save(
+				IkHeadingConfig(
+					savedMountingOffsetsDeg = mutableListOf(0.0, 0.0, 99.0, 0.0, 0.0, 0.0, 0.0),
+				),
+			)
+			assertTrue(cfgMgrRaw.load().savedMountingOffsetsDeg.isEmpty())
+		} finally {
+			mgr2.shutdown()
+		}
+	}
+
+	@Test
+	fun testCoupledTorsoWalkRecoveryAndStrictBendRejection() {
+		// 1. Strict Bend Gate must REJECT shallow-hip diagonal lean (HIP 18 deg < 28 deg, WAIST 37 deg, CHEST 56 deg)
+		val estLean = OnlineMountingEstimator()
+		val hmdPos = FloatArray(3)
+		val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
+		val bodyRots = FloatArray(36)
+		val bodyAccs = FloatArray(27)
+		val bodyAges = FloatArray(9) { 5f }
+		val bodyValid = BooleanArray(9) { true }
+
+		fun fillIdentityTrackers(r9: FloatArray, q0: Quaternion, q1: Quaternion, q2: Quaternion) {
+			val qs = arrayOf(q0, q1, q2, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY)
+			for (k in 0..8) {
+				r9[k * 4 + 0] = qs[k].x
+				r9[k * 4 + 1] = qs[k].y
+				r9[k * 4 + 2] = qs[k].z
+				r9[k * 4 + 3] = qs[k].w
+			}
+		}
+
+		// Warm stand baseline (2 s)
+		fillIdentityTrackers(bodyRots, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY)
+		for (i in 0 until 100) {
+			hmdPos[0] = 0f
+			hmdPos[1] = 1.65f
+			hmdPos[2] = 0f
+			estLean.ingestPreHeading(i * 0.02, hmdPos, hmdRot, true, bodyRots, bodyAccs, bodyAges, bodyValid, false)
+		}
+
+		// Lean phase (4 s): HIP bent only 18 deg (< 28 deg!), WAIST 37 deg, CHEST 56 deg, skewed local +8 deg
+		val qHpShallow = quatRightMulY(EulerAngles(EulerOrder.YZX, (-18.0 * DEG_TO_RAD).toFloat(), 0f, 0f).toQuaternion(), 8.0 * DEG_TO_RAD)
+		val qWaLean = quatRightMulY(EulerAngles(EulerOrder.YZX, (-37.0 * DEG_TO_RAD).toFloat(), 0f, 0f).toQuaternion(), 8.0 * DEG_TO_RAD)
+		val qChLean = quatRightMulY(EulerAngles(EulerOrder.YZX, (-56.0 * DEG_TO_RAD).toFloat(), 0f, 0f).toQuaternion(), 8.0 * DEG_TO_RAD)
+		fillIdentityTrackers(bodyRots, qHpShallow, qWaLean, qChLean)
+		hmdPos[1] = 1.25f
+		for (i in 100 until 300) {
+			estLean.ingestPreHeading(i * 0.02, hmdPos, hmdRot, true, bodyRots, bodyAccs, bodyAges, bodyValid, false)
+		}
+		assertEquals(0.0f, estLean.offsetsDeg[OnlineMountingEstimator.SLOT_HIP], 1e-4f, "Shallow HIP (< 28 deg) must stay 0")
+		assertEquals(0.0f, estLean.offsetsDeg[OnlineMountingEstimator.SLOT_WAIST], 1e-4f, "Shallow HIP lean must reject WAIST")
+		assertEquals(0.0f, estLean.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-4f, "Shallow HIP lean must reject CHEST")
+
+		// 2. Coupled Continuous Walking Torso Alignment (+8 deg CHEST mounting, ZERO bend):
+		// Straight upright walk + rhythmic walk accel builds AH SVF4 calLocked + svfBandOk + nodeInfo,
+		// and OnlineMountingEstimator recovers CHEST toward +8 deg strictly during walking!
+		val (skel, trMap) = makeFullBenchTrackers()
+		for ((pos, tr) in trMap) {
+			if (!tr.isHmd) tr.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+		}
+		val head = trMap[TrackerPosition.HEAD]!!
+		val waist = trMap[TrackerPosition.WAIST]!!
+		val chest = trMap[TrackerPosition.CHEST]!!
+		val strap = OnlineTrackerPositionEstimator().apply {
+			setNominalPriorsFromSkeleton(skel)
+			onMountingOrFullReset(skel)
+		}
+		val ah = AutoHeadingRecovery(strap)
+		val k9 = HighDisturbanceTrackerFilter()
+		val estWalk = OnlineMountingEstimator()
+
+		val qChMounted = quatRightMulY(Quaternion.IDENTITY, +8.0 * DEG_TO_RAD)
+		val bodyAccW = DoubleArray(27)
+		val bodyRMat = DoubleArray(81)
+		val pHmd = DoubleArray(3)
+		val age9 = DoubleArray(9) { 5.0 }
+		var tSec = 0.0
+		var nextInf = 3.5
+		val baseNs = 1_000_000_000L
+		for (step in 0 until 2200) { // 44 s @ 50 Hz smooth straight shuttle walk
+			tSec = step * 0.02
+			val nowNs = baseNs + (step * 20_000_000L)
+			val w1 = 2.0 * PI * 1.3
+			val w2 = 2.0 * PI * 1.6
+			val xPos = 0.009 * sin(w1 * tSec)
+			val yPos = 1.65 + 0.006 * sin(w2 * tSec)
+			val zPos = -2.8 * sin(0.22 * tSec) + 0.007 * sin(w1 * tSec + 0.5)
+			val ax = -0.009 * w1 * w1 * sin(w1 * tSec)
+			val ay = -0.006 * w2 * w2 * sin(w2 * tSec)
+			val az = 2.8 * 0.22 * 0.22 * sin(0.22 * tSec) - 0.007 * w1 * w1 * sin(w1 * tSec + 0.5)
+
+			head.position = Vector3(xPos.toFloat(), yPos.toFloat(), zPos.toFloat())
+			head.setRotation(Quaternion.IDENTITY)
+			waist.setRotation(Quaternion.IDENTITY)
+			chest.setRotation(qChMounted)
+			trMap[TrackerPosition.HIP]!!.setRotation(Quaternion.IDENTITY)
+
+			for (j in 0..8) {
+				val posEnum = when (j) {
+					0 -> TrackerPosition.HIP
+					1 -> TrackerPosition.WAIST
+					2 -> TrackerPosition.CHEST
+					3 -> TrackerPosition.LEFT_UPPER_LEG
+					4 -> TrackerPosition.RIGHT_UPPER_LEG
+					5 -> TrackerPosition.LEFT_LOWER_LEG
+					6 -> TrackerPosition.RIGHT_LOWER_LEG
+					7 -> TrackerPosition.LEFT_UPPER_ARM
+					else -> TrackerPosition.RIGHT_UPPER_ARM
+				}
+				val tr = trMap[posEnum]!!
+				tr.setAcceleration(Vector3(ax.toFloat(), ay.toFloat(), az.toFloat()))
+				val q = tr.getRotation()
+				IkMath.quatToMat3(q, bodyRMat, j * 9)
+				bodyRots[j * 4 + 0] = q.x
+				bodyRots[j * 4 + 1] = q.y
+				bodyRots[j * 4 + 2] = q.z
+				bodyRots[j * 4 + 3] = q.w
+				bodyAccs[j * 3 + 0] = ax.toFloat()
+				bodyAccs[j * 3 + 1] = ay.toFloat()
+				bodyAccs[j * 3 + 2] = az.toFloat()
+				bodyAccW[j * 3 + 0] = ax
+				bodyAccW[j * 3 + 1] = ay
+				bodyAccW[j * 3 + 2] = az
+			}
+			pHmd[0] = head.position.x.toDouble()
+			pHmd[1] = head.position.y.toDouble()
+			pHmd[2] = head.position.z.toDouble()
+			hmdPos[0] = head.position.x
+			hmdPos[1] = head.position.y
+			hmdPos[2] = head.position.z
+
+			strap.stepDirectGuarded(0.02, bodyAccW, bodyRMat, pHmd, Quaternion.IDENTITY, 5.0, age9)
+			ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+			if (tSec >= nextInf) {
+				nextInf = tSec + 3.5
+				ah.runInferenceCycleOnce(0L, true)
+			}
+			estWalk.ingestPreHeadingCoupled(
+				nowSec = tSec,
+				hmdPos = hmdPos,
+				hmdRot = hmdRot,
+				hmdValid = true,
+				bodyRots9 = bodyRots,
+				bodyAccs9 = bodyAccs,
+				bodyAgesMs9 = bodyAges,
+				bodyValid9 = bodyValid,
+				is6T = false,
+				autoHeading = ah,
+				disturbanceFilter = k9,
+				trackerPositionEstimator = strap,
+			)
+		}
+		assertTrue(ah.isCalLocked(), "AH should be calLocked after 44 s walk")
+		val chWalkHat = estWalk.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST]
+		val ahAppCh = ah.getAppliedYawDeg(OnlineMountingEstimator.SLOT_CHEST)
+		val ahSvfCh = ah.getSvfObsDeg(OnlineMountingEstimator.SLOT_CHEST)
+		val chNetDeg = chWalkHat - ahAppCh
+		assertEquals(
+			8.0,
+			chNetDeg,
+			2.5,
+			"Coupled walking torso net correction (mHat - appliedYaw) should recover +8 deg CHEST without bow (mHat=$chWalkHat, ahApp=$ahAppCh, svf=$ahSvfCh)",
+		)
+		assertTrue(abs(estWalk.offsetsDeg[OnlineMountingEstimator.SLOT_HIP]) <= 1.5f, "HIP should stay clean (got ${estWalk.offsetsDeg[0]})")
+	}
+
+	@Test
+	fun testPerTrackerDisturbanceMutingIsolatesPokedLeg() {
+		// Synthetic normal indoor walk (0.55 m/s) with twisted L_TH (-14 deg) and R_TH (+14 deg).
+		// Poking/damping ONLY L_TH (via kinematic angular velocity disturbance & dropout) must mute L_TH
+		// individually while R_TH still converges cleanly!
+		val est = OnlineMountingEstimator()
+		val hmdPos = FloatArray(3)
+		val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
+		val bodyRots = FloatArray(36)
+		val bodyAccs = FloatArray(27)
+		val bodyAges = FloatArray(9) { 5f }
+		val bodyValid = BooleanArray(9) { true }
+
+		// Pre-warm standing Y
+		for (i in 0 until 100) {
+			hmdPos[1] = 1.65f
+			for (k in 0..8) bodyRots[k * 4 + 3] = 1f
+			est.ingestPreHeading(i * 0.02, hmdPos, hmdRot, true, bodyRots, bodyAccs, bodyAges, bodyValid, false)
+		}
+
+		// Straight walk for 10 s at 0.56 m/s with rhythmic leg swing; disturb L_TH (slot 3) on every third tick via dropout/age
+		for (i in 100 until 600) {
+			val t = i * 0.02
+			val phase = 2.0 * PI * 1.45 * (t - 2.0)
+			hmdPos[0] = 0f
+			hmdPos[1] = (1.65 + 0.015 * sin(2.0 * phase)).toFloat()
+			hmdPos[2] = (-0.56 * (t - 2.0)).toFloat()
+
+			val qRTh = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (0.48 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion(),
+				14.0 * DEG_TO_RAD,
+			)
+			val qRSh = EulerAngles(EulerOrder.YZX, (-0.55 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion()
+			val qLTh = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (0.48 * sin(phase)).toFloat(), 0f, 0f).toQuaternion(),
+				-14.0 * DEG_TO_RAD,
+			)
+			val qLSh = EulerAngles(EulerOrder.YZX, (-0.55 * sin(phase)).toFloat(), 0f, 0f).toQuaternion()
+
+			val qs = arrayOf(Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, qLTh, qRTh, qLSh, qRSh)
+			for (k in 0..6) {
+				bodyRots[k * 4 + 0] = qs[k].x
+				bodyRots[k * 4 + 1] = qs[k].y
+				bodyRots[k * 4 + 2] = qs[k].z
+				bodyRots[k * 4 + 3] = qs[k].w
+			}
+			bodyAccs[6] = 0f
+			bodyAccs[7] = (0.35 * sin(phase)).toFloat()
+			bodyAccs[8] = (-0.45 * cos(phase)).toFloat()
+			// Repeatedly bump/disturb L_TH (slot 3 -> aged packet / high jump cooldown >= 0.6 s) while leaving R_TH clean!
+			bodyValid[3] = (i % 15 != 0)
+			est.ingestPreHeading(t, hmdPos, hmdRot, true, bodyRots, bodyAccs, bodyAges, bodyValid, false)
+		}
+		assertEquals(0.0f, est.offsetsDeg[OnlineMountingEstimator.SLOT_L_TH], 1e-4f, "Repeatedly disturbed L_TH must stay muted")
+		assertTrue(est.offsetsDeg[OnlineMountingEstimator.SLOT_R_TH] > 5.0f, "Clean R_TH must continue adapting (got ${est.offsetsDeg[4]})")
+
+		// Also verify live coupled HighDisturbanceTrackerFilter (k9) per-slot muting with valid fresh packets!
+		val (skelK9, trMapK9) = makeFullBenchTrackers()
+		for ((_, tr) in trMapK9) {
+			if (!tr.isHmd) tr.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+		}
+		val k9 = HighDisturbanceTrackerFilter()
+		val estK9 = OnlineMountingEstimator()
+		val hmdK9 = trMapK9[TrackerPosition.HEAD]!!
+		val hipTr = trMapK9[TrackerPosition.HIP]!!
+		val waistTr = trMapK9[TrackerPosition.WAIST]!!
+		val chestTr = trMapK9[TrackerPosition.CHEST]!!
+		val lThTr = trMapK9[TrackerPosition.LEFT_UPPER_LEG]!!
+		val rThTr = trMapK9[TrackerPosition.RIGHT_UPPER_LEG]!!
+		val lShTr = trMapK9[TrackerPosition.LEFT_LOWER_LEG]!!
+		val rShTr = trMapK9[TrackerPosition.RIGHT_LOWER_LEG]!!
+		val ulLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+		val llLen = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+		val hipsHalfW = 0.5 * NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+
+		fun walkEnv(tSec: Double): Double {
+			if (tSec <= 2.0) return 0.0
+			val u = ((tSec - 2.0) / 1.0).coerceIn(0.0, 1.0)
+			return u * u * (3.0 - 2.0 * u)
+		}
+
+		fun legKinAt(tSec: Double): Array<Vector3> {
+			// Compute clean world IMU orientations & C^1-smooth positions matching HighDisturbanceTrackerFilter nominal lever priors
+			val env = walkEnv(tSec)
+			val walking = tSec > 2.0
+			val phase = if (walking) 2.0 * PI * 1.45 * (tSec - 2.0) else 0.0
+			val zH = (if (walking) (-0.56 * (tSec - 2.0) * env) else 0.0) + 0.005 * env * cos(phase)
+			val xH = 0.006 * env * sin(phase)
+			val yH = 1.65 + 0.003 * env * sin(2.0 * phase)
+			val thAmp = 0.48 * env
+			val shAmp = 0.55 * env
+			val qRTh = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (thAmp * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion(),
+				14.0 * DEG_TO_RAD,
+			)
+			val qRSh = EulerAngles(EulerOrder.YZX, (-shAmp * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion()
+			val qLTh = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (thAmp * sin(phase)).toFloat(), 0f, 0f).toQuaternion(),
+				-14.0 * DEG_TO_RAD,
+			)
+			val qLSh = EulerAngles(EulerOrder.YZX, (-shAmp * sin(phase)).toFloat(), 0f, 0f).toQuaternion()
+			val hiLen = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!
+			val pHip = Vector3(xH.toFloat(), (yH - 0.72).toFloat(), zH.toFloat())
+			val pLHip = pHip + Vector3((-hipsHalfW).toFloat(), -0.5f * hiLen, 0f)
+			val pRHip = pHip + Vector3(hipsHalfW.toFloat(), -0.5f * hiLen, 0f)
+			val pLTh = pLHip + qLTh.sandwich(Vector3(0f, (-0.5 * ulLen).toFloat(), 0f))
+			val pRTh = pRHip + qRTh.sandwich(Vector3(0f, (-0.5 * ulLen).toFloat(), 0f))
+			val pLKnee = pLHip + qLTh.sandwich(Vector3(0f, (-ulLen).toFloat(), 0f))
+			val pRKnee = pRHip + qRTh.sandwich(Vector3(0f, (-ulLen).toFloat(), 0f))
+			val pLSh = pLKnee + qLSh.sandwich(Vector3(0f, (-0.5 * llLen).toFloat(), 0f))
+			val pRSh = pRKnee + qRSh.sandwich(Vector3(0f, (-0.5 * llLen).toFloat(), 0f))
+			return arrayOf(pHip, pLTh, pRTh, pLSh, pRSh, Vector3(xH.toFloat(), yH.toFloat(), zH.toFloat()))
+		}
+
+		var everDisturbedLth = false
+		var everDisturbedRth = false
+		val baseNs = 2_000_000_000L
+		val dtK9 = 0.01
+		val invDt2K9 = 1.0f / (dtK9 * dtK9).toFloat()
+		for (step in 0 until 1300) { // 13 s @ 100 Hz (0.56 m/s clean walk + sharp L_TH poke impulse every 0.35 s for t >= 3 s)
+			val t = step * dtK9
+			val nowNs = baseNs + step * 10_000_000L
+			val env = walkEnv(t)
+			val walking = t > 2.0
+			val phase = if (walking) 2.0 * PI * 1.45 * (t - 2.0) else 0.0
+			val pPrev = legKinAt(max(0.0, t - dtK9))
+			val pCur = legKinAt(t)
+			val pNext = legKinAt(t + dtK9)
+			val accHip = (pNext[0] - pCur[0] * 2f + pPrev[0]) * invDt2K9
+			val accLTh = (pNext[1] - pCur[1] * 2f + pPrev[1]) * invDt2K9
+			val accRTh = (pNext[2] - pCur[2] * 2f + pPrev[2]) * invDt2K9
+			val accLSh = (pNext[3] - pCur[3] * 2f + pPrev[3]) * invDt2K9
+			val accRSh = (pNext[4] - pCur[4] * 2f + pPrev[4]) * invDt2K9
+
+			hmdK9.position = pCur[5]
+			hmdK9.setRotation(Quaternion.IDENTITY)
+			hmdPos[0] = pCur[5].x
+			hmdPos[1] = pCur[5].y
+			hmdPos[2] = pCur[5].z
+
+			val pokePulse = if (t >= 3.0 && (step % 35 in 0..4)) sin(2.0 * PI * 6.0 * (step % 35) * 0.01) else 0.0
+			val qRTh = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (0.48 * env * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion(),
+				14.0 * DEG_TO_RAD,
+			)
+			val qRSh = EulerAngles(EulerOrder.YZX, (-0.55 * env * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion()
+			val qLThBase = quatRightMulY(
+				EulerAngles(EulerOrder.YZX, (0.48 * env * sin(phase)).toFloat(), 0f, 0f).toQuaternion(),
+				-14.0 * DEG_TO_RAD,
+			)
+			val qLTh = (qLThBase * EulerAngles(EulerOrder.YZX, (0.45 * pokePulse).toFloat(), (0.35 * pokePulse).toFloat(), 0f).toQuaternion()).unit()
+			val qLSh = EulerAngles(EulerOrder.YZX, (-0.55 * env * sin(phase)).toFloat(), 0f, 0f).toQuaternion()
+
+			hipTr.setRotation(Quaternion.IDENTITY)
+			waistTr.setRotation(Quaternion.IDENTITY)
+			chestTr.setRotation(Quaternion.IDENTITY)
+			rThTr.setRotation(qRTh)
+			rShTr.setRotation(qRSh)
+			lThTr.setRotation(qLTh)
+			lShTr.setRotation(qLSh)
+
+			// Tracker.getAcceleration() applies rawRot.sandwich(_acceleration) when allowReset=true
+			hipTr.setAcceleration(accHip)
+			waistTr.setAcceleration(accHip)
+			chestTr.setAcceleration(accHip)
+			rThTr.setAcceleration(qRTh.inv().sandwich(accRTh))
+			rShTr.setAcceleration(qRSh.inv().sandwich(accRSh))
+			lShTr.setAcceleration(qLSh.inv().sandwich(accLSh))
+			lThTr.setAcceleration(qLTh.inv().sandwich(accLTh + Vector3((4.5 * pokePulse).toFloat(), 0f, 0f)))
+
+			skelK9.updatePose(nowNs)
+			k9.update(skelK9, null, null, nowNs)
+			if (t >= 3.1) {
+				if (k9.isSlotDisturbed(OnlineMountingEstimator.SLOT_L_TH)) everDisturbedLth = true
+				if (k9.isSlotDisturbed(OnlineMountingEstimator.SLOT_R_TH)) everDisturbedRth = true
+			}
+
+			val qs = arrayOf(Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, qLTh, qRTh, qLSh, qRSh)
+			for (k in 0..6) {
+				bodyRots[k * 4 + 0] = qs[k].x
+				bodyRots[k * 4 + 1] = qs[k].y
+				bodyRots[k * 4 + 2] = qs[k].z
+				bodyRots[k * 4 + 3] = qs[k].w
+				bodyValid[k] = true
+			}
+			bodyAccs[6] = accHip.x
+			bodyAccs[7] = accHip.y
+			bodyAccs[8] = accHip.z
+			estK9.ingestPreHeadingCoupled(
+				nowSec = t,
+				hmdPos = hmdPos,
+				hmdRot = hmdRot,
+				hmdValid = true,
+				bodyRots9 = bodyRots,
+				bodyAccs9 = bodyAccs,
+				bodyAgesMs9 = bodyAges,
+				bodyValid9 = bodyValid,
+				is6T = false,
+				autoHeading = null,
+				disturbanceFilter = k9,
+				trackerPositionEstimator = null,
+			)
+		}
+		assertTrue(everDisturbedLth, "K9 filter should flag poked L_TH via isSlotDisturbed(3)")
+		assertFalse(everDisturbedRth, "K9 filter must keep clean walking R_TH undisturbed")
+		assertEquals(0.0f, estK9.offsetsDeg[OnlineMountingEstimator.SLOT_L_TH], 1e-4f, "Coupled K9 disturbance must mute poked L_TH")
+		assertTrue(estK9.offsetsDeg[OnlineMountingEstimator.SLOT_R_TH] > 5.0f, "Clean R_TH must converge under K9 coupling (got ${estK9.offsetsDeg[4]})")
 	}
 }

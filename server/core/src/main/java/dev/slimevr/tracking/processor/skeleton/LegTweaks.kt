@@ -71,6 +71,22 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		private const val MAX_DISENGAGEMENT_OFFSET = 0.30f
 		private const val DEFAULT_ARM_DISTANCE = 0.15f
 		private const val MAX_CORRECTION_STRENGTH_DELTA = 1.0f
+
+		// posture disengagement thresholds & smooth transition rates (s)
+		private const val CHAIR_MAX_THIGH_UP_Y = 0.42f
+		private const val CHAIR_MAX_HIP_RATIO = 0.65f
+		private const val CROSS_MIN_THIGH_UP_Y = 0.40f
+		private const val CROSS_MIN_SHIN_UP_Y = 0.58f
+		private const val CROSS_FOOT_LIFT_M = 0.12f
+		private const val KNEEL_MAX_SHIN_UP_Y = 0.35f
+		private const val KNEEL_MAX_HIP_RATIO = 0.82f
+		private const val LIE_MAX_TORSO_UP_Y = 0.55f
+		private const val LIE_MAX_HIP_RATIO = 0.75f
+		private const val LIE_MAX_SHIN_UP_Y = 0.45f
+		private const val MIN_CALIBRATED_HIP_DIST_M = 0.10f
+		private const val POSTURE_DISENGAGE_TAU_S = 0.25f
+		private const val POSTURE_REENGAGE_TAU_S = 0.25f
+		private const val POSTURE_ACTIVE_THRESH = 0.50f
 	}
 
 	// state variables
@@ -92,6 +108,10 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 	var toeSnapEnabled = false
 	var footPlantEnabled = false
 	private var active = false
+	private var standingBlend = 1.0f
+	private var prevStandingBlend = 1.0f
+	private var lastPostureTickNs = 0L
+	private var stepDtOverrideS = -1.0f
 	private var leftFramesLocked = 0
 	private var rightFramesLocked = 0
 	private var leftFramesUnlocked = 0
@@ -131,6 +151,7 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 
 	fun resetFloorLevel() {
 		initialized = false
+		lastPostureTickNs = 0L
 	}
 
 	fun setFloorClipEnabled(floorClipEnabled: Boolean) {
@@ -156,7 +177,16 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 
 	fun resetBuffer() {
 		bufferInvalid = true
+		lastPostureTickNs = 0L
 	}
+
+	fun setStepDtOverrideForTest(dtS: Float) {
+		stepDtOverrideS = dtS
+	}
+
+	fun isStandingActiveForTest(): Boolean = active
+
+	fun getStandingBlendForTest(): Float = standingBlend
 
 	fun setConfig(config: LegTweaksConfig) {
 		this.config = config
@@ -285,10 +315,6 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		// update the foot length
 		footLength = skeleton.leftFootBone.length
 
-		// if the user is standing start checking for a good time to enable leg
-		// tweaks
-		active = isStanding()
-
 		// if the buffer is invalid add all the extra info
 		if (bufferInvalid && !localizerMode) {
 			bufferHead
@@ -299,6 +325,11 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 					rightKneePosition,
 					hipPosition,
 				)
+
+			// Initialize standingBlend directly from current posture on fresh/reset buffer
+			standingBlend = if (isNonStandingPosture()) 0f else 1f
+			prevStandingBlend = standingBlend
+			updateStandingState(0f)
 
 			// if active correct clipping before populating corrected positions
 			if (active) {
@@ -316,6 +347,8 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			bufferHead.leftLegState = LegTweaksBuffer.UNLOCKED
 			bufferHead.rightLegState = LegTweaksBuffer.UNLOCKED
 			bufferInvalid = false
+		} else {
+			active = isStanding()
 		}
 
 		// update the buffer
@@ -364,13 +397,15 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 
 	// returns true if the foot is clipped and false if it is not
 	private fun isClipped(leftOffset: Float, rightOffset: Float): Boolean = (
-		leftFootPosition.y < floorLevel + leftOffset * footLength ||
-			rightFootPosition.y < floorLevel + rightOffset * footLength
+		leftFootPosition.y < floorLevel + leftOffset * footLength - currentDisengagementOffset ||
+			rightFootPosition.y < floorLevel + rightOffset * footLength - currentDisengagementOffset
 		)
 
 	// corrects the foot position to be above the floor level that is calculated
 	// on calibration
 	private fun correctClipping() {
+		if (standingBlend <= 0f) return
+
 		// calculate how angled down the feet are as a scalar value between 0
 		// and 1 (0 = flat, 1 = max angle)
 		val leftOffset: Float = getFootOffset(leftFootRotation)
@@ -395,7 +430,8 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 						leftFootPosition.y -
 						currentDisengagementOffset
 					),
-			)
+			) *
+				standingBlend
 			leftFootPosition = Vector3(
 				leftFootPosition.x,
 				leftFootPosition.y + displacement,
@@ -423,7 +459,8 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 						rightFootPosition.y -
 						currentDisengagementOffset
 					),
-			)
+			) *
+				standingBlend
 			rightFootPosition = Vector3(
 				rightFootPosition.x,
 				rightFootPosition.y + displacement,
@@ -450,6 +487,12 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		// for either foot that is locked get its position (x and z only we let
 		// y move freely) and set it to be there
 		val bufPrev = bufferHead.parent ?: return
+		if (standingBlend <= 0f) return
+
+		val rawLeftX = leftFootPosition.x
+		val rawLeftZ = leftFootPosition.z
+		val rawRightX = rightFootPosition.x
+		val rawRightZ = rightFootPosition.z
 
 		if (bufferHead.leftLegState == LegTweaksBuffer.LOCKED) {
 			leftFootPosition = Vector3(
@@ -483,6 +526,21 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		}
 		if (bufferHead.rightLegState == LegTweaksBuffer.UNLOCKED) {
 			rightFootPosition = correctUnlockedFootTracker(rightFootPosition, bufPrev.rightFootPosition, bufPrev.rightFootPositionCorrected, bufferHead.rightFootVelocity, rightFramesUnlocked)
+		}
+
+		// Fade XZ correction strictly linearly relative to prior blended frame (avoids compound blend^N decay)
+		if (standingBlend < prevStandingBlend && prevStandingBlend > 1e-4f) {
+			val stepRatio = standingBlend / prevStandingBlend
+			leftFootPosition = Vector3(
+				rawLeftX + stepRatio * (leftFootPosition.x - rawLeftX),
+				leftFootPosition.y,
+				rawLeftZ + stepRatio * (leftFootPosition.z - rawLeftZ),
+			)
+			rightFootPosition = Vector3(
+				rawRightX + stepRatio * (rightFootPosition.x - rawRightX),
+				rightFootPosition.y,
+				rawRightZ + stepRatio * (rightFootPosition.z - rawRightZ),
+			)
 		}
 	}
 
@@ -799,47 +857,108 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			)
 	}
 
+	private fun quatUpY(q: Quaternion): Float {
+		val nSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+		if (nSq <= 1e-12f) return 1f
+		return 1f - 2f * (q.x * q.x + q.z * q.z) / nSq
+	}
+
+	private fun isNonStandingPosture(): Boolean {
+		val hipCalibrated = hipToFloorDist > MIN_CALIBRATED_HIP_DIST_M
+		val legLength = skeleton.leftUpperLegBone.length + skeleton.leftLowerLegBone.length
+		val refHipHeight = max(if (hipCalibrated) hipToFloorDist else 0f, legLength)
+		val effFloor = if (hipCalibrated) floorLevel else min(leftFootPosition.y, rightFootPosition.y)
+		val cutoff = floorLevel + hipToFloorDist - (hipToFloorDist * STANDING_CUTOFF_VERTICAL)
+		val lowHipCutoff = hipCalibrated && (hipPosition.y < cutoff)
+		val hipRatio = if (refHipHeight > MIN_CALIBRATED_HIP_DIST_M) (hipPosition.y - effFloor) / refHipHeight else 1f
+
+		val lThUpY = quatUpY(skeleton.leftUpperLegBone.getGlobalRotation())
+		val rThUpY = quatUpY(skeleton.rightUpperLegBone.getGlobalRotation())
+		val lShUpY = quatUpY(skeleton.leftLowerLegBone.getGlobalRotation())
+		val rShUpY = quatUpY(skeleton.rightLowerLegBone.getGlobalRotation())
+		val hpUpY = quatUpY(skeleton.hipBone.getGlobalRotation())
+		val chUpY = quatUpY(skeleton.chestBone.getGlobalRotation())
+
+		val maxThY = max(lThUpY, rThUpY)
+		val minThY = min(lThUpY, rThUpY)
+		val maxShY = max(lShUpY, rShUpY)
+		val minShY = min(lShUpY, rShUpY)
+		val maxTorsoY = max(hpUpY, chUpY)
+
+		if (refHipHeight <= MIN_CALIBRATED_HIP_DIST_M) {
+			return (maxThY < 0.25f || maxShY < 0.25f || maxTorsoY < 0.45f)
+		}
+
+		// Standard/slouched chair sit: both thighs horizontal/raised while hip lowered below standing
+		val chairSit = (maxThY < CHAIR_MAX_THIGH_UP_Y) && (hipRatio < CHAIR_MAX_HIP_RATIO)
+		// Crossed or single-leg-extended chair sit: one thigh horizontal, other shin crossed or foot raised
+		val footLifted = max(leftFootPosition.y, rightFootPosition.y) > effFloor + CROSS_FOOT_LIFT_M
+		val crossedSit = (minThY < CROSS_MIN_THIGH_UP_Y) && (minShY < CROSS_MIN_SHIN_UP_Y || footLifted) && (hipRatio < CHAIR_MAX_HIP_RATIO)
+		// Floor kneeling (horizontal shins) or floor/sofa lying (flat torso + lowered hip or low shins)
+		val floorKneelOrLie =
+			(maxShY < KNEEL_MAX_SHIN_UP_Y && hipRatio < KNEEL_MAX_HIP_RATIO) ||
+				(maxTorsoY < LIE_MAX_TORSO_UP_Y && (hipRatio < LIE_MAX_HIP_RATIO || maxShY < LIE_MAX_SHIN_UP_Y))
+
+		return lowHipCutoff || chairSit || crossedSit || floorKneelOrLie
+	}
+
+	private fun updateStandingState(dtS: Float): Boolean {
+		prevStandingBlend = standingBlend
+		val nonStanding = isNonStandingPosture()
+		if (dtS > 0f) {
+			standingBlend = if (nonStanding) {
+				max(0f, standingBlend - dtS / POSTURE_DISENGAGE_TAU_S)
+			} else {
+				min(1f, standingBlend + dtS / POSTURE_REENGAGE_TAU_S)
+			}
+		}
+
+		val hipCalibrated = hipToFloorDist > MIN_CALIBRATED_HIP_DIST_M
+		val cutoff = floorLevel + hipToFloorDist - (hipToFloorDist * STANDING_CUTOFF_VERTICAL)
+		val hipDiseng = if (hipCalibrated && hipPosition.y < cutoff && (floorLevel - cutoff) < -1e-4f) {
+			val raw = (1f - ((floorLevel - hipPosition.y) / (floorLevel - cutoff))) * MAX_DISENGAGEMENT_OFFSET
+			FastMath.clamp(raw, 0f, MAX_DISENGAGEMENT_OFFSET)
+		} else {
+			0f
+		}
+		currentDisengagementOffset = hipDiseng
+
+		active = standingBlend > POSTURE_ACTIVE_THRESH
+		return active
+	}
+
 	// returns true if it is likely the user is standing
 	private fun isStanding(): Boolean {
-		// if the hip is below the vertical cutoff, user is not standing
-		val cutoff = (
-			floorLevel +
-				hipToFloorDist -
-				(hipToFloorDist * STANDING_CUTOFF_VERTICAL)
-			)
-		if (hipPosition.y < cutoff) {
-			currentDisengagementOffset = (
-				(
-					1 -
-						(
-							(floorLevel - hipPosition.y) /
-								(floorLevel - cutoff)
-							)
-					) *
-					MAX_DISENGAGEMENT_OFFSET
-				)
-			return false
+		val dtS = if (stepDtOverrideS > 0f) {
+			stepDtOverrideS
+		} else {
+			val nowNs = System.nanoTime()
+			val d = if (lastPostureTickNs == 0L) 0f else ((nowNs - lastPostureTickNs) * 1e-9f).coerceIn(0.001f, 0.05f)
+			lastPostureTickNs = nowNs
+			d
 		}
-		currentDisengagementOffset = 0f
-		return true
+		return updateStandingState(dtS)
 	}
 
 	// move the knees in to a position that is closer to the truth
 	private fun solveLowerBody() {
+		if (standingBlend <= 0f) return
+
 		// calculate the left and right hip nodes in standing space
 		val leftHip = hipPosition
 		val rightHip = hipPosition
 
 		// before moving the knees back closer to the hip nodes, offset them
-		// the same amount the foot trackers where offset
+		// the same amount the foot trackers were offset (already scaled by standingBlend)
+		val kneeLatWeight = KNEE_LATERAL_WEIGHT
 		val leftXDif = leftFootPosition.x - bufferHead.leftFootPosition.x
 		val rightXDif = rightFootPosition.x - bufferHead.rightFootPosition.x
 		val leftZDif = leftFootPosition.z - bufferHead.leftFootPosition.z
 		val rightZDif = rightFootPosition.z - bufferHead.rightFootPosition.z
-		val leftX = leftKneePosition.x + leftXDif * KNEE_LATERAL_WEIGHT
-		val leftZ = leftKneePosition.z + leftZDif * KNEE_LATERAL_WEIGHT
-		val rightX = rightKneePosition.x + rightXDif * KNEE_LATERAL_WEIGHT
-		val rightZ = rightKneePosition.z + rightZDif * KNEE_LATERAL_WEIGHT
+		val leftX = leftKneePosition.x + leftXDif * kneeLatWeight
+		val leftZ = leftKneePosition.z + leftZDif * kneeLatWeight
+		val rightX = rightKneePosition.x + rightXDif * kneeLatWeight
+		val rightZ = rightKneePosition.z + rightZDif * kneeLatWeight
 		leftKneePosition = Vector3(leftX, leftKneePosition.y, leftZ)
 		rightKneePosition = Vector3(rightX, rightKneePosition.y, rightZ)
 

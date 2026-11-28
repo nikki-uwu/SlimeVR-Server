@@ -28,8 +28,9 @@ import kotlin.math.sqrt
  * yielding phase-matched `a_f = H[a_world]` and `K_f = (s^2 H)[R_adj]`, plus `ah_f = (s^2 H)[p_hmd]`.
  *
  * Accumulates rate-invariant `dt`-weighted 6x6 Gram systems across active kinematic edges
- * (zero per-tick heap allocations) and solves at 1 Hz via 6x6 Cholesky + Jacobi min-eigenvalue
- * GREEN/READY gating (`minEig >= 40.0` AND 10s stability `< 0.8 cm`).
+ * (zero per-tick heap allocations) and solves at 1 Hz via 6x6 Cholesky/SVD + EigenDecomposition
+ * GREEN/READY gating (quiet-calibrated BCLS debiasing, `minEig >= 40.0` on limbs,
+ * `minEig >= 16.0` with `eig1 >= 22.0` and `eig3 >= 80.0` on torso edges, plus 10s stability `< 0.8 cm`).
  */
 class OnlineTrackerPositionEstimator(
 	private var onAllGreenPersist: ((Map<String, List<Double>>) -> Unit)? = null,
@@ -79,6 +80,9 @@ class OnlineTrackerPositionEstimator(
 		const val MAX_ACC_MPS2 = 35.0
 		const val MAX_K_FROB = 250.0
 		const val MIN_EDGE_K_FROB = 4.0
+		const val TORSO_K_FROB_MIN = 1.2
+		const val TORSO_CO_MOVE_K_MIN = 0.85
+		const val TORSO_K_FROB_FULL = 2.8
 		const val CAUCHY_FLOOR_MPS2 = 0.30
 		const val CAUCHY_EDGE_LEN_COEFF = 0.85
 		const val CAUCHY_Y_ALPHA = 0.25
@@ -88,6 +92,13 @@ class OnlineTrackerPositionEstimator(
 		const val COLD_LAMBDA = 20.0
 		const val WARM_LAMBDA = 150.0
 		const val SIGMA_MIN_THRESH = 40.0
+		const val TORSO_SIGMA_MIN_THRESH = 16.0
+		const val TORSO_EIG1_MIN_THRESH = 22.0
+		const val TORSO_EIG3_MIN_THRESH = 80.0
+		const val BCLS_QUIET_K_FROB_MAX = 0.8
+		const val BCLS_MIN_QUIET_DT_S = 2.0
+		const val BCLS_DEFAULT_SIGMA_K = 0.045
+		const val BCLS_RAW_FLOOR_FRAC = 0.35
 		const val STAB_THRESH_M = 0.008
 		const val STAB_WINDOW_S = 10.0
 		const val HIST_CAP = 16
@@ -307,6 +318,16 @@ class OnlineTrackerPositionEstimator(
 	private val solveRhs3 = DoubleArray(3)
 	private val ageScratch = DoubleArray(NUM_TRACKERS)
 	private val kFrob = DoubleArray(NUM_TRACKERS)
+	private val quietDt = DoubleArray(NUM_TRACKERS)
+	private val quietKtk = Array(NUM_TRACKERS) { DoubleArray(9) }
+	private val edgeWeightedDt = DoubleArray(totalEdges)
+	private val bclsSigK = Array(NUM_TRACKERS) { DoubleArray(9) }
+	private val bclsBias6 = DoubleArray(36)
+	private val bclsDiff6 = Array(6) { DoubleArray(6) }
+	private val bclsG6 = DoubleArray(36)
+	private val bclsEigTmp = DoubleArray(6)
+	private val bclsEvalAsc = DoubleArray(6)
+	private val bclsRawDiag = DoubleArray(6)
 	private val boutXp = DoubleArray(12)
 	private val boutXc = DoubleArray(12)
 	private val boutG6 = DoubleArray(36)
@@ -749,6 +770,7 @@ class OnlineTrackerPositionEstimator(
 			val trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e])
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
+			edgeWeightedDt[e] = 0.0
 			verSumY2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
@@ -764,7 +786,8 @@ class OnlineTrackerPositionEstimator(
 				edgeLambda[e] = WARM_LAMBDA
 				edgeGreen[e] = true
 				edgeVerifying[e] = true
-				if (edgeMinEig[e] < SIGMA_MIN_THRESH) edgeMinEig[e] = SIGMA_MIN_THRESH
+				val eigReq = greenMinEigThresh(e)
+				if (edgeMinEig[e] < eigReq) edgeMinEig[e] = eigReq
 				edgeStabCm[e] = 0.0
 			} else {
 				edgeLambda[e] = COLD_LAMBDA
@@ -811,9 +834,12 @@ class OnlineTrackerPositionEstimator(
 		sessionLockedGreen = false
 		persistedAllGreen = false
 		loggedPersistReject = false
+		quietDt.fill(0.0)
+		for (t in 0 until NUM_TRACKERS) quietKtk[t].fill(0.0)
 		for (e in 0 until totalEdges) {
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
+			edgeWeightedDt[e] = 0.0
 			edgeLambda[e] = COLD_LAMBDA
 			edgeGreen[e] = false
 			edgeVerifying[e] = false
@@ -1337,6 +1363,27 @@ class OnlineTrackerPositionEstimator(
 			kFrob[t] = sqrt(kSq)
 		}
 
+		// Accumulate causal quiet rotational noise floor (||K_f||_F < 0.8) for online BCLS debiasing
+		if (!allLockedNow) {
+			for (t in 0 until NUM_TRACKERS) {
+				if (kFrob[t] < BCLS_QUIET_K_FROB_MAX) {
+					quietDt[t] += stepDt
+					val kOff = t * 9
+					val qk = quietKtk[t]
+					for (i in 0 until 3) {
+						val k0i = kF[kOff + i]
+						val k1i = kF[kOff + 3 + i]
+						val k2i = kF[kOff + 6 + i]
+						for (j in i until 3) {
+							val v = stepDt * (k0i * kF[kOff + j] + k1i * kF[kOff + 3 + j] + k2i * kF[kOff + 6 + j])
+							qk[i * 3 + j] += v
+							if (j != i) qk[j * 3 + i] += v
+						}
+					}
+				}
+			}
+		}
+
 		// Rate-invariant dt-weighted Gram updates across solved edges (including auxiliary HIP->CHEST chord)
 		for (ed in ALL_EDGES) {
 			val edgeIdx = ed.index
@@ -1346,10 +1393,22 @@ class OnlineTrackerPositionEstimator(
 			val lockedEdge = edgeGreen[edgeIdx] && (edgeVerifiedLock[edgeIdx] || allLockedNow)
 			val kp = kFrob[ed.parent]
 			val kc = kFrob[ed.child]
-			if (max(kp, kc) < MIN_EDGE_K_FROB) continue
-			// Require child rotational excitation on thigh/shin edges so quiet planted-foot squats
-			// do not EIV-shrink lower-leg lever arms toward the knee/hip joint.
-			if ((edgeIdx == 2 || edgeIdx == 3 || edgeIdx == 4 || edgeIdx == 5) && kc < MIN_EDGE_K_FROB) continue
+			val kMax = max(kp, kc)
+			val kMin = min(kp, kc)
+			val torsoLearning = !lockedEdge && !edgeVerifying[edgeIdx] && isTorsoEdge(edgeIdx)
+			val snrWeight: Double
+			if (torsoLearning) {
+				// Require co-moving parent+child torso segments to reject single-strap hand pokes while accepting gentle walking/bending
+				if (kMin < TORSO_CO_MOVE_K_MIN || kMax < TORSO_K_FROB_MIN) continue
+				val uRamp = ((kMax - TORSO_K_FROB_MIN) / (TORSO_K_FROB_FULL - TORSO_K_FROB_MIN)).coerceIn(0.0, 1.0)
+				snrWeight = uRamp * uRamp
+			} else {
+				if (kMax < MIN_EDGE_K_FROB) continue
+				// Require child rotational excitation on thigh/shin edges so quiet planted-foot squats
+				// do not EIV-shrink lower-leg lever arms toward the knee/hip joint.
+				if ((edgeIdx == 2 || edgeIdx == 3 || edgeIdx == 4 || edgeIdx == 5) && kc < MIN_EDGE_K_FROB) continue
+				snrWeight = 1.0
+			}
 			val pOff = ed.parent * 9
 			val cOff = ed.child * 9
 			val apOff = ed.parent * 3
@@ -1446,7 +1505,8 @@ class OnlineTrackerPositionEstimator(
 									edgeVerifiedLock[edgeIdx] = true
 									edgeGreen[edgeIdx] = true
 									edgeSuspectedSlip[edgeIdx] = false
-									if (edgeMinEig[edgeIdx] < SIGMA_MIN_THRESH) edgeMinEig[edgeIdx] = SIGMA_MIN_THRESH
+									val eigReq = greenMinEigThresh(edgeIdx)
+									if (edgeMinEig[edgeIdx] < eigReq) edgeMinEig[edgeIdx] = eigReq
 									edgeStabCm[edgeIdx] = 0.0
 									if (isReportedEdge) {
 										LogManager.info(
@@ -1528,7 +1588,8 @@ class OnlineTrackerPositionEstimator(
 			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
 			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
 			val ratioSq = rSq / (dScale * dScale)
-			val dtW = stepDt / (1.0 + ratioSq * ratioSq)
+			val dtW = (stepDt * snrWeight) / (1.0 + ratioSq * ratioSq)
+			edgeWeightedDt[edgeIdx] += dtW
 
 			val g = gram[edgeIdx]
 			val r = rhs[edgeIdx]
@@ -1591,18 +1652,19 @@ class OnlineTrackerPositionEstimator(
 	/** Solves active and auxiliary edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
 		val allLockedNow = isLockedGreen()
+		refreshBclsNoiseMatrices()
 		for (ed in ALL_EDGES) {
 			val e = ed.index
 			if (!isEdgeSolved(e)) continue
 			if (edgeVerifying[e] || (edgeGreen[e] && (edgeVerifiedLock[e] || allLockedNow))) continue
-			val g = gram[e]
 			val r = rhs[e]
 			val pr = uPrior[e]
 			val lam = edgeLambda[e]
+			prepareBclsDebiasedGram(ed)
 			for (i in 0 until 6) {
 				solveRhs6[i] = r[i] + lam * pr[i]
 				for (j in 0 until 6) {
-					solveMat6[i][j] = g[i * 6 + j] + if (i == j) lam else 0.0
+					solveMat6[i][j] = bclsG6[i * 6 + j] + if (i == j) lam else 0.0
 				}
 			}
 			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
@@ -1659,7 +1721,8 @@ class OnlineTrackerPositionEstimator(
 			if (edgeGreen[e] && (edgeVerifiedLock[e] || allLockedNow)) {
 				continue
 			}
-			val minEig = max(0.0, symmetricMinEigenvalue6(gram[e]))
+			computeBclsCheckEigenvalues(ed)
+			val minEig = max(0.0, bclsEvalAsc[0])
 			edgeMinEig[e] = minEig
 			val dMaxM = if (prevSlot >= 0) {
 				val prev = histU[prevSlot]
@@ -1672,7 +1735,14 @@ class OnlineTrackerPositionEstimator(
 				9.99
 			}
 			edgeStabCm[e] = dMaxM * 100.0
-			if (!edgeGreen[e] && minEig >= SIGMA_MIN_THRESH && dMaxM < STAB_THRESH_M) {
+			val condOk = if (isTorsoEdge(e)) {
+				bclsEvalAsc[0] >= TORSO_SIGMA_MIN_THRESH &&
+					bclsEvalAsc[1] >= TORSO_EIG1_MIN_THRESH &&
+					bclsEvalAsc[3] >= TORSO_EIG3_MIN_THRESH
+			} else {
+				bclsEvalAsc[0] >= SIGMA_MIN_THRESH
+			}
+			if (!edgeGreen[e] && condOk && dMaxM < STAB_THRESH_M) {
 				edgeGreen[e] = true
 				edgeSuspectedSlip[e] = false
 			}
@@ -1818,6 +1888,7 @@ class OnlineTrackerPositionEstimator(
 		clearEdgeBoutStats(e)
 		gram[e].fill(0.0)
 		rhs[e].fill(0.0)
+		edgeWeightedDt[e] = 0.0
 		return true
 	}
 
@@ -1829,6 +1900,7 @@ class OnlineTrackerPositionEstimator(
 		edgeMinEig[e] = 0.0
 		edgeStabCm[e] = 999.0
 		edgeLambda[e] = COLD_LAMBDA
+		edgeWeightedDt[e] = 0.0
 		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 		if (cHat < 0.97815) {
@@ -1999,17 +2071,141 @@ class OnlineTrackerPositionEstimator(
 		return atan2(bestS, bestC)
 	}
 
-	private fun symmetricMinEigenvalue6(sym: DoubleArray): Double {
+	private fun isTorsoEdge(e: Int): Boolean = e == 0 || e == 1 || e == IkDefaults.EDGE_HIP_CHEST_DIRECT
+
+	private fun greenMinEigThresh(e: Int): Double = if (isTorsoEdge(e)) TORSO_SIGMA_MIN_THRESH else SIGMA_MIN_THRESH
+
+	private fun refreshBclsNoiseMatrices() {
+		for (t in 0 until NUM_TRACKERS) {
+			val dst = bclsSigK[t]
+			val qd = quietDt[t]
+			if (qd >= BCLS_MIN_QUIET_DT_S) {
+				val src = quietKtk[t]
+				for (i in 0 until 9) dst[i] = src[i] / qd
+			} else {
+				for (i in 0 until 9) {
+					dst[i] = if (i == 0 || i == 4 || i == 8) BCLS_DEFAULT_SIGMA_K else 0.0
+				}
+			}
+		}
+	}
+
+	private fun buildEdgeNoiseBias6(ed: EdgeDef) {
+		bclsBias6.fill(0.0)
+		val wDt = edgeWeightedDt[ed.index]
+		val sigP = bclsSigK[ed.parent]
+		val sigC = bclsSigK[ed.child]
+		for (i in 0 until 3) {
+			for (j in 0 until 3) {
+				bclsBias6[i * 6 + j] = wDt * sigP[i * 3 + j]
+				bclsBias6[(3 + i) * 6 + (3 + j)] = wDt * sigC[i * 3 + j]
+			}
+		}
+	}
+
+	/** Decomposes `(gram[ed] - bclsBias6)` and records non-negative raw Rayleigh diagonals `v_k^T G v_k`. */
+	private fun decomposeRawMinusBias(ed: EdgeDef): EigenDecomposition {
+		val g = gram[ed.index]
+		for (i in 0 until 6) {
+			for (j in 0 until 6) {
+				bclsDiff6[i][j] = g[i * 6 + j] - bclsBias6[i * 6 + j]
+			}
+		}
+		val dec = EigenDecomposition(Array2DRowRealMatrix(bclsDiff6, false))
+		val vMat = dec.v
+		for (k in 0 until 6) {
+			var rawD = 0.0
+			for (i in 0 until 6) {
+				val vi = vMat.getEntry(i, k)
+				var gvj = 0.0
+				for (j in 0 until 6) {
+					gvj += g[i * 6 + j] * vMat.getEntry(j, k)
+				}
+				rawD += vi * gvj
+			}
+			bclsRawDiag[k] = max(0.0, rawD)
+		}
+		return dec
+	}
+
+	private fun prepareBclsDebiasedGram(ed: EdgeDef) {
+		val g = gram[ed.index]
+		val wDt = edgeWeightedDt[ed.index]
+		if (wDt <= 1e-6) {
+			System.arraycopy(g, 0, bclsG6, 0, 36)
+			return
+		}
+		buildEdgeNoiseBias6(ed)
+		val meRaw = symmetricExtremeEigenvalue6(g, wantMax = false)
+		val meBias = symmetricExtremeEigenvalue6(bclsBias6, wantMax = true)
+		if (meRaw <= 2.0 * meBias) {
+			System.arraycopy(g, 0, bclsG6, 0, 36)
+			return
+		}
+		val dec = decomposeRawMinusBias(ed)
+		val eigs = dec.realEigenvalues
+		val vMat = dec.v
+		for (k in 0 until 6) {
+			bclsEigTmp[k] = max(eigs[k], BCLS_RAW_FLOOR_FRAC * bclsRawDiag[k])
+		}
+		for (i in 0 until 6) {
+			for (j in i until 6) {
+				var sum = 0.0
+				for (k in 0 until 6) {
+					sum += bclsEigTmp[k] * vMat.getEntry(i, k) * vMat.getEntry(j, k)
+				}
+				bclsG6[i * 6 + j] = sum
+				bclsG6[j * 6 + i] = sum
+			}
+		}
+	}
+
+	private fun computeBclsCheckEigenvalues(ed: EdgeDef) {
+		val g = gram[ed.index]
+		if (edgeWeightedDt[ed.index] <= 1e-6) {
+			for (i in 0 until 6) {
+				for (j in 0 until 6) {
+					eigMat6[i][j] = g[i * 6 + j]
+				}
+			}
+			val eigs = EigenDecomposition(Array2DRowRealMatrix(eigMat6, false)).realEigenvalues
+			for (k in 0 until 6) bclsEvalAsc[k] = max(0.0, eigs[k])
+		} else {
+			buildEdgeNoiseBias6(ed)
+			val dec = decomposeRawMinusBias(ed)
+			val eigs = dec.realEigenvalues
+			for (k in 0 until 6) {
+				bclsEvalAsc[k] = eigs[k].coerceIn(0.0, bclsRawDiag[k])
+			}
+		}
+		for (i in 1 until 6) {
+			val key = bclsEvalAsc[i]
+			var j = i - 1
+			while (j >= 0 && bclsEvalAsc[j] > key) {
+				bclsEvalAsc[j + 1] = bclsEvalAsc[j]
+				j--
+			}
+			bclsEvalAsc[j + 1] = key
+		}
+	}
+
+	private fun symmetricExtremeEigenvalue6(sym: DoubleArray, wantMax: Boolean): Double {
 		for (i in 0 until 6) {
 			for (j in 0 until 6) {
 				eigMat6[i][j] = sym[i * 6 + j]
 			}
 		}
 		val eigs = EigenDecomposition(Array2DRowRealMatrix(eigMat6, false)).realEigenvalues
-		var mn = eigs[0]
+		var extreme = eigs[0]
 		for (i in 1 until eigs.size) {
-			if (eigs[i] < mn) mn = eigs[i]
+			if (wantMax) {
+				if (eigs[i] > extreme) extreme = eigs[i]
+			} else {
+				if (eigs[i] < extreme) extreme = eigs[i]
+			}
 		}
-		return mn
+		return extreme
 	}
+
+	private fun symmetricMinEigenvalue6(sym: DoubleArray): Double = symmetricExtremeEigenvalue6(sym, wantMax = false)
 }

@@ -832,6 +832,28 @@ class HighDisturbanceTrackerFilter {
 		System.arraycopy(sAcc, 0, dst9, 0, len)
 	}
 
+	fun getLyingProb(): Double = if (enabled && !pausedForCalibration) pLying else 0.0
+
+	fun isSlotDisturbed(slot: Int): Boolean = enabled &&
+		!pausedForCalibration &&
+		slot in 0 until NUM_NODES &&
+		(slotDamped[slot] || nodeQDistActive[slot] || curW[slot] < 0.85 || max(dFastN[slot], dMedN[slot]) > 1.0)
+
+	fun getSlotDisturbanceScore(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_NODES) {
+		max(dFastN[slot], dMedN[slot])
+	} else {
+		0.0
+	}
+
+	fun copyDisturbanceScores(dst9: DoubleArray) {
+		val len = min(NUM_NODES, dst9.size)
+		if (!enabled || pausedForCalibration) {
+			for (k in 0 until len) dst9[k] = 0.0
+			return
+		}
+		for (k in 0 until len) dst9[k] = max(dFastN[k], dMedN[k])
+	}
+
 	fun getEffectiveSlotQuat(slot: Int): Quaternion {
 		if (slot !in 0 until NUM_NODES) return Quaternion.IDENTITY
 		return Quaternion(

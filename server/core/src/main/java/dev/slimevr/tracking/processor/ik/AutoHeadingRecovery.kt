@@ -1387,10 +1387,26 @@ class AutoHeadingRecovery(
 		val postSitBurst: BooleanArray,
 	)
 
+	private class CouplingState(
+		val svfObsDeg: DoubleArray = DoubleArray(NUM_IMUS),
+		val svfNodeInfo: DoubleArray = DoubleArray(NUM_IMUS),
+		val svfTestNodeInfo: DoubleArray = DoubleArray(NUM_IMUS),
+		var svfBandOk: Boolean = false,
+		var calLocked: Boolean = false,
+		var pausedPosture: Boolean = false,
+		var sidewaysGaze: Boolean = false,
+	)
+
 	private val zeroBurstFlags = BooleanArray(NUM_IMUS)
 
 	@Volatile
 	private var liveControl: ControlTarget = ControlTarget(DoubleArray(NUM_IMUS), zeroBurstFlags)
+
+	private val couplingSlots = arrayOf(CouplingState(), CouplingState())
+	private var couplingWriteIdx = 0
+
+	@Volatile
+	private var liveCoupling: CouplingState = couplingSlots[0]
 
 	// 5 Hz rolling ring buffer (synchronized by ringLock, touched only at 5 Hz!)
 	private val ringLock = Any()
@@ -1446,6 +1462,8 @@ class AutoHeadingRecovery(
 	private var lastWorkerInferMs: Double = 0.0
 	private var lastUprightFrac: Double = 0.0
 	private var lastSvfBandOk: Boolean = false
+
+	@Volatile
 	private var recentPostureHold: Boolean = false
 	private val workerRunning = AtomicBoolean(false)
 	private var workerThread: Thread? = null
@@ -1525,6 +1543,22 @@ class AutoHeadingRecovery(
 
 	fun getAppliedYawRad(imuIdx: Int): Float = if (isApplyingLive()) appliedYawRad[imuIdx] else 0f
 
+	fun getAppliedYawDeg(slot: Int): Double = if (isApplyingLive() && slot in 0 until NUM_IMUS) appliedYawDeg[slot] else 0.0
+
+	fun getSvfObsDeg(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfObsDeg[slot] else 0.0
+
+	fun getSvfNodeInfo(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfNodeInfo[slot] else 0.0
+
+	fun getSvfTestNodeInfo(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfTestNodeInfo[slot] else 0.0
+
+	fun isSvfBandOk(): Boolean = enabled && !pausedForCalibration && liveCoupling.svfBandOk
+
+	fun isCalLocked(): Boolean = enabled && !pausedForCalibration && liveCoupling.calLocked
+
+	fun isPausedPosture(): Boolean = !enabled || pausedForCalibration || recentPostureHold || liveCoupling.pausedPosture
+
+	fun isSidewaysGaze(): Boolean = enabled && !pausedForCalibration && liveCoupling.sidewaysGaze
+
 	fun getAppliedYawDegCopy(): DoubleArray = appliedYawDeg.copyOf()
 
 	fun startWorker() {
@@ -1572,6 +1606,36 @@ class AutoHeadingRecovery(
 		liveControl = ControlTarget(targetSafeDeg.copyOf(), burst)
 	}
 
+	private fun publishCouplingLocked(
+		svfInfo: DoubleArray?,
+		svfTestInfo: DoubleArray?,
+		svfBandOk: Boolean,
+		calLockedVal: Boolean,
+		pausedPostureVal: Boolean,
+		sidewaysGazeVal: Boolean,
+		preserveInfo: Boolean = false,
+	) {
+		val prev = liveCoupling
+		val dst = couplingSlots[couplingWriteIdx]
+		couplingWriteIdx = couplingWriteIdx xor 1
+		System.arraycopy(lastSvfObsDeg, 0, dst.svfObsDeg, 0, NUM_IMUS)
+		when {
+			svfInfo != null -> System.arraycopy(svfInfo, 0, dst.svfNodeInfo, 0, NUM_IMUS)
+			preserveInfo -> System.arraycopy(prev.svfNodeInfo, 0, dst.svfNodeInfo, 0, NUM_IMUS)
+			else -> dst.svfNodeInfo.fill(0.0)
+		}
+		when {
+			svfTestInfo != null -> System.arraycopy(svfTestInfo, 0, dst.svfTestNodeInfo, 0, NUM_IMUS)
+			preserveInfo -> System.arraycopy(prev.svfTestNodeInfo, 0, dst.svfTestNodeInfo, 0, NUM_IMUS)
+			else -> dst.svfTestNodeInfo.fill(0.0)
+		}
+		dst.svfBandOk = svfBandOk
+		dst.calLocked = calLockedVal
+		dst.pausedPosture = pausedPostureVal
+		dst.sidewaysGaze = sidewaysGazeVal
+		liveCoupling = dst
+	}
+
 	/**
 	 * Called on any user reset (Full / Yaw / Mounting):
 	 * Immediately zeroes applied yaw offset and clears rolling windows + SVF4 baseline lock.
@@ -1612,6 +1676,7 @@ class AutoHeadingRecovery(
 			recentPostureHold = false
 			standSeenClockS = Double.NaN
 			publishControlLocked()
+			publishCouplingLocked(null, null, false, false, false, false)
 		}
 		last5HzNs = 0L
 		last25HzNs = 0L
@@ -1639,6 +1704,7 @@ class AutoHeadingRecovery(
 			motionSinceLastInfer = true
 			System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 			publishControlLocked()
+			publishCouplingLocked(null, null, false, calLocked, false, false)
 		}
 		last5HzNs = 0L
 		last25HzNs = 0L
@@ -1688,6 +1754,7 @@ class AutoHeadingRecovery(
 				recentPostureHold = false
 				standSeenClockS = Double.NaN
 				publishControlLocked()
+				publishCouplingLocked(null, null, false, false, false, false)
 			}
 			last5HzNs = 0L
 			last25HzNs = 0L
@@ -1716,6 +1783,11 @@ class AutoHeadingRecovery(
 				appliedYawDeg.fill(0.0)
 				appliedYawRad.fill(0f)
 				publishControlLocked()
+				publishCouplingLocked(null, null, false, calLocked, true, false)
+			}
+		} else {
+			synchronized(ringLock) {
+				publishCouplingLocked(null, null, lastSvfBandOk, calLocked, recentPostureHold || lastUprightFrac < UPRIGHT_FRAC_MIN, false, preserveInfo = true)
 			}
 		}
 		lastSnapshot = buildSnapshot()
@@ -2294,6 +2366,7 @@ class AutoHeadingRecovery(
 				lastSvfBandOk = false
 				lastWorkerInferMs = 0.0
 				publishControlLocked()
+				publishCouplingLocked(null, null, false, calLocked, true, false)
 			}
 			lastSnapshot = buildSnapshot()
 			return lastSnapshot
@@ -2309,6 +2382,7 @@ class AutoHeadingRecovery(
 				lastSvfBandOk = false
 				lastWorkerInferMs = 0.0
 				publishControlLocked()
+				publishCouplingLocked(null, null, false, calLocked, true, false)
 			}
 			lastSnapshot = buildSnapshot()
 			return lastSnapshot
@@ -2322,6 +2396,7 @@ class AutoHeadingRecovery(
 				publishControlLocked()
 				lastUprightFrac = upFrac
 				lastWorkerInferMs = 0.0
+				publishCouplingLocked(null, null, lastSvfBandOk, calLocked, recentPostureHold || upFrac < UPRIGHT_FRAC_MIN, liveCoupling.sidewaysGaze, preserveInfo = true)
 			}
 			lastSnapshot = buildSnapshot()
 			return lastSnapshot
@@ -2579,6 +2654,14 @@ class AutoHeadingRecovery(
 			lastWorkerInferMs = inferMs
 			hasEvaluatedSinceReset = true
 			motionSinceLastInfer = false
+			publishCouplingLocked(
+				svfInfo = svf.nodeInfo,
+				svfTestInfo = svf.testNodeInfo,
+				svfBandOk = fused.svfBandOk,
+				calLockedVal = calLocked,
+				pausedPostureVal = recentPostureHold || upFrac < UPRIGHT_FRAC_MIN,
+				sidewaysGazeVal = sidewaysGazeActive,
+			)
 		}
 		lastSnapshot = buildSnapshot()
 		return lastSnapshot

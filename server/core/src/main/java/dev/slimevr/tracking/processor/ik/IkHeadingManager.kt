@@ -17,6 +17,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -180,6 +181,9 @@ class IkHeadingManager(
 	var spineIkMode: String = IkDefaults.SPINE_MODE_ANALYTICAL
 		private set
 
+	@Volatile
+	private var mountingResetGen: Int = 0
+	private var hmdGuardResetClean: Boolean = true
 	private var pausedByAutoBone: Boolean = false
 	private var pausedByMounting: Boolean = false
 	private var lastSnapshotNs: Long = 0L
@@ -233,6 +237,37 @@ class IkHeadingManager(
 				}
 			}
 		}
+		onlineMounting.setPersistCallback { offsetsArr ->
+			val listCopy = ArrayList<Double>(offsetsArr.size)
+			for (v in offsetsArr) listCopy.add(v)
+			val savedAtMs = System.currentTimeMillis()
+			val gen = mountingResetGen
+			try {
+				persistExecutor.execute {
+					if (mountingResetGen != gen) return@execute
+					configManager.update { cfg ->
+						if (mountingResetGen != gen) return@update
+						cfg.savedMountingOffsetsDeg = listCopy
+						cfg.savedMountingTimestampMs = savedAtMs
+					}
+					LogManager.info("[OnlineMountingEstimator] Persisted learned mounting offsets to ik_heading_config.yml")
+				}
+			} catch (_: RejectedExecutionException) {
+				// Shutdown already in progress; ignore late persistence request cleanly.
+			}
+		}
+		if (cfg.savedMountingOffsetsDeg.isNotEmpty()) {
+			val okMount = onlineMounting.loadSavedOffsetsDeg(cfg.savedMountingOffsetsDeg)
+			if (okMount) {
+				LogManager.info("[OnlineMountingEstimator] Loaded saved mounting offsets from ik_heading_config.yml")
+			} else {
+				LogManager.warning("[OnlineMountingEstimator] Discarding corrupted saved mounting offsets from ik_heading_config.yml")
+				configManager.update {
+					it.savedMountingOffsetsDeg.clear()
+					it.savedMountingTimestampMs = 0L
+				}
+			}
+		}
 		applyConfigToModules(cfg)
 		if (startBackgroundWorker) {
 			autoHeading.startWorker()
@@ -276,12 +311,12 @@ class IkHeadingManager(
 			highDisturbanceFilter.reset()
 			return
 		}
-		val anyCustomEnabled = autoHeading.enabled ||
+		val anyPrePoseEnabled = autoHeading.enabled ||
 			trackerPositionEstimator.enabled ||
-			analyticalSpine.enabled ||
 			highDisturbanceFilter.enabled ||
 			onlineMounting.enabled
-		if (anyCustomEnabled) {
+		if (anyPrePoseEnabled) {
+			hmdGuardResetClean = false
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
 			val bodyTrackers = fillBodyTrackersScratch()
 			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
@@ -299,7 +334,13 @@ class IkHeadingManager(
 				onlineMounting.onYawOrRecenterPause()
 			}
 		} else {
-			hmdRecenterGuard.reset()
+			if (!hmdGuardResetClean) {
+				hmdRecenterGuard.reset()
+				hmdGuardResetClean = true
+			}
+			if (!mounting.isActive && proportions.captureState != PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+				return
+			}
 		}
 
 		if (mounting.isActive) {
@@ -313,7 +354,13 @@ class IkHeadingManager(
 				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
 			}
 			if (onlineMounting.enabled && !pausedByAutoBone && !pausedByMounting) {
-				onlineMounting.ingestFromSkeleton(skeleton, nowNs)
+				onlineMounting.ingestFromSkeleton(
+					skeleton = skeleton,
+					nowNs = nowNs,
+					autoHeading = autoHeading,
+					disturbanceFilter = highDisturbanceFilter,
+					trackerPositionEstimator = trackerPositionEstimator,
+				)
 			}
 		}
 		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING && !hmdRecenterGuard.isStabilizing) {
@@ -345,6 +392,9 @@ class IkHeadingManager(
 	 * right AFTER `updateTransforms()` and BEFORE `updateBones()` and `applySpineIk()`.
 	 */
 	fun applyAutoHeadingDownstream(nowNs: Long = System.nanoTime()) {
+		if (!autoHeading.enabled && !highDisturbanceFilter.enabled && !onlineMounting.enabled) {
+			return
+		}
 		autoHeading.applyDownstreamWithDisturbanceFilter(
 			skeleton = skeleton,
 			disturbanceFilter = highDisturbanceFilter,
@@ -393,7 +443,9 @@ class IkHeadingManager(
 		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		mounting.clearLastResult()
+		mountingResetGen++
 		onlineMounting.reset()
+		clearSavedMountingOffsets()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -409,8 +461,20 @@ class IkHeadingManager(
 		if (clearMountingResult) {
 			mounting.clearLastResult()
 		}
+		mountingResetGen++
 		onlineMounting.reset()
+		clearSavedMountingOffsets()
 		latestSnapshot = buildSnapshot()
+	}
+
+	private fun clearSavedMountingOffsets() {
+		val cur = configManager.config
+		if (cur.savedMountingOffsetsDeg.isNotEmpty() || cur.savedMountingTimestampMs != 0L) {
+			configManager.update { cfg ->
+				cfg.savedMountingOffsetsDeg.clear()
+				cfg.savedMountingTimestampMs = 0L
+			}
+		}
 	}
 
 	fun onYawReset() {
@@ -892,26 +956,29 @@ class IkHeadingManager(
 			pcbLocalRot = Quaternion.IDENTITY
 		}
 
-		// Keep exact axial height y from OnlineTrackerPositionEstimator, and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz
+		// Keep exact axial height y and true learned 3D horizontal (x, z) skin position clamped to anatomical radial bounds [rMin, rMax].
 		val visOffset = if (tracker != null) {
-			val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
-			var nx = pcbNormal.x.toDouble()
-			var nz = pcbNormal.z.toDouble()
-			val nLen = sqrt(nx * nx + nz * nz)
-			if (nLen > 1e-4) {
-				nx /= nLen
-				nz /= nLen
+			val rx = rawLocalOffset[0]
+			val rz = rawLocalOffset[2]
+			val rHoriz = if (learned) hypot(rx, rz) else 0.0
+			if (learned && rHoriz > 1e-4) {
+				val rClamped = max(rMin, min(rMax, rHoriz))
+				val scale = rClamped / rHoriz
+				doubleArrayOf(rx * scale, rawLocalOffset[1], rz * scale)
 			} else {
-				nx = 0.0
-				nz = if (nomZ >= 0.0) 1.0 else -1.0
+				val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
+				var nx = pcbNormal.x.toDouble()
+				var nz = pcbNormal.z.toDouble()
+				val nLen = hypot(nx, nz)
+				if (nLen > 1e-4) {
+					nx /= nLen
+					nz /= nLen
+				} else {
+					nx = 0.0
+					nz = if (nomZ >= 0.0) 1.0 else -1.0
+				}
+				doubleArrayOf(rDefault * nx, rawLocalOffset[1], rDefault * nz)
 			}
-			val dot = rawLocalOffset[0] * nx + rawLocalOffset[2] * nz
-			val rVis = if (learned && dot > 0.0) {
-				max(rMin, min(rMax, dot))
-			} else {
-				rDefault
-			}
-			doubleArrayOf(rVis * nx, rawLocalOffset[1], rVis * nz)
 		} else {
 			rawLocalOffset
 		}

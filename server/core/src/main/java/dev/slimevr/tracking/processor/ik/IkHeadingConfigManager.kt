@@ -11,6 +11,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -28,6 +29,8 @@ data class IkHeadingConfig(
 	var onlineMountingEnabled: Boolean = true,
 	var savedStrapTimestampMs: Long = 0L,
 	var savedStrapOffsets: MutableMap<String, List<Double>> = LinkedHashMap(),
+	var savedMountingTimestampMs: Long = 0L,
+	var savedMountingOffsetsDeg: MutableList<Double> = ArrayList(),
 ) {
 	companion object {
 		const val SPINE_MODE_ANALYTICAL = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -40,6 +43,7 @@ data class IkHeadingConfig(
 		for ((k, v) in savedStrapOffsets) {
 			offsetsCopy[k] = v.toList()
 		}
+		val mountingCopy = ArrayList<Double>(savedMountingOffsetsDeg)
 		return IkHeadingConfig(
 			version = version,
 			autoHeadingEnabled = autoHeadingEnabled,
@@ -53,6 +57,8 @@ data class IkHeadingConfig(
 			onlineMountingEnabled = onlineMountingEnabled,
 			savedStrapTimestampMs = savedStrapTimestampMs,
 			savedStrapOffsets = offsetsCopy,
+			savedMountingTimestampMs = savedMountingTimestampMs,
+			savedMountingOffsetsDeg = mountingCopy,
 		)
 	}
 }
@@ -135,6 +141,16 @@ class IkHeadingConfigManager(private val configFile: Path) {
 			return true
 		}
 
+		fun isValidSavedMountingOffsets(offsets: List<Double>?): Boolean {
+			if (offsets == null || offsets.size != OnlineMountingEstimator.NUM_SLOTS) return false
+			for (v in offsets) {
+				if (!v.isFinite() || abs(v) > OnlineMountingEstimator.MAX_OFFSET_DEG + 1e-6) {
+					return false
+				}
+			}
+			return true
+		}
+
 		fun resolveSiblingPath(vrConfigPath: String?): Path {
 			if (!vrConfigPath.isNullOrBlank()) {
 				val parent = Paths.get(vrConfigPath).toAbsolutePath().parent
@@ -170,6 +186,11 @@ class IkHeadingConfigManager(private val configFile: Path) {
 				LogManager.warning("[IkHeadingConfig] Discarding corrupted/out-of-bounds savedStrapOffsets on load")
 				loaded.savedStrapOffsets.clear()
 				loaded.savedStrapTimestampMs = 0L
+			}
+			if (loaded.savedMountingOffsetsDeg.isNotEmpty() && !isValidSavedMountingOffsets(loaded.savedMountingOffsetsDeg)) {
+				LogManager.warning("[IkHeadingConfig] Discarding corrupted/out-of-bounds savedMountingOffsetsDeg on load")
+				loaded.savedMountingOffsetsDeg.clear()
+				loaded.savedMountingTimestampMs = 0L
 			}
 			config = loaded
 			LogManager.info("[IkHeadingConfig] Loaded $configFile")

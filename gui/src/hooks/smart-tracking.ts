@@ -12,6 +12,15 @@ export interface IkConfigView {
   proportionsPromptDismissed: boolean;
   lowImpactScheduling: boolean;
   poseDisagreementGuardEnabled?: boolean;
+  onlineMountingEnabled?: boolean;
+}
+
+export interface OnlineMountingView {
+  enabled: boolean;
+  active: boolean;
+  acceptedSec: number;
+  maxOffsetDeg: number;
+  offsetsDeg: number[];
 }
 
 export interface HighDisturbanceTrackerFilterView {
@@ -187,6 +196,7 @@ export interface IkStatusSnapshot {
   proportions: ProportionsView;
   recorder: RecorderView;
   mounting?: MountingStatus;
+  onlineMounting?: OnlineMountingView;
   trackerVisuals: TrackerVisualView[];
 }
 

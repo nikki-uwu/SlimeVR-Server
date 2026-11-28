@@ -42,6 +42,15 @@ class OnlineTrackerPositionEstimatorTest {
 		val REAL_SLIMEBIN_234658 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_234658.slimebin",
 		)
+		val REAL_SLIMEBIN_075537 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-28_075537.slimebin",
+		)
+		val REAL_SLIMEBIN_095645 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_095645.slimebin",
+		)
+		val REAL_SLIMEBIN_060149 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-28_060149.slimebin",
+		)
 	}
 
 	@Test
@@ -1051,5 +1060,121 @@ class OnlineTrackerPositionEstimatorTest {
 		for (v in est.kF) assertTrue(v.isFinite() && abs(v) < 50.0, "Post-dropout kF spike/NaN: $v")
 		for (v in est.aF) assertTrue(v.isFinite() && abs(v) < 10.0, "Post-dropout aF spike/NaN: $v")
 		for (v in est.kComCh) assertTrue(v.isFinite() && abs(v) < 20.0, "Post-dropout kComCh spike/NaN: $v")
+	}
+
+	@Test
+	fun testTorsoFastLocking075537AndQuietZeroFalseGreen095645() {
+		fun applyNov28Priors(id: OnlineTrackerPositionEstimator) {
+			id.setHeadNeckOffsets(headShift = 0.12575157, neckLength = 0.06319836)
+			id.setNominalPriors(
+				upperChestLen = 0.15998197,
+				chestLen = 0.15998197,
+				waistLen = 0.27145377,
+				hipLen = 0.041122817,
+				upperLegLen = 0.4125828,
+				lowerLegLen = 0.5366389,
+				upperArmLen = 0.32161933,
+				hipsWidth = 0.26928765,
+				shouldersWidth = 0.35,
+			)
+		}
+
+		fun replaySlice(
+			id: OnlineTrackerPositionEstimator,
+			sl: Session10HardeningTest.Companion.SlimebinSlice,
+			useGuarded: Boolean = true,
+		) {
+			val p3 = DoubleArray(3)
+			for (i in 1 until sl.t.size) {
+				if (sl.rc[i] != sl.rc[i - 1]) {
+					id.onYawReset()
+					continue
+				}
+				val dt = sl.t[i] - sl.t[i - 1]
+				if (dt <= 0.0 || dt > 0.15) continue
+				p3[0] = sl.pHmd[i].x.toDouble()
+				p3[1] = sl.pHmd[i].y.toDouble()
+				p3[2] = sl.pHmd[i].z.toDouble()
+				if (useGuarded) {
+					id.stepDirectGuarded(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3, sl.qHmd[i])
+				} else {
+					id.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
+				}
+			}
+			id.solveAndCheckGreen(sl.t.last() - sl.t.first())
+		}
+
+		// 1. Synthetic noisy stationary stream: quiet BCLS measures noise floor and stays 0/8 GREEN
+		val noisyQuiet = OnlineTrackerPositionEstimator()
+		val rNoise = DoubleArray(81)
+		val aNoise = DoubleArray(27)
+		var rng = 987654321L
+		fun nextGaussApprox(scale: Double): Double {
+			rng = rng * 6364136223846793005L + 1442695040888963407L
+			val u1 = ((rng ushr 11).toDouble() / (1L shl 53).toDouble()) - 0.5
+			rng = rng * 6364136223846793005L + 1442695040888963407L
+			val u2 = ((rng ushr 11).toDouble() / (1L shl 53).toDouble()) - 0.5
+			return (u1 + u2) * scale
+		}
+		for (step in 0 until 6000) {
+			for (j in 0 until 9) {
+				val q = EulerAngles(
+					EulerOrder.YZX,
+					nextGaussApprox(0.015).toFloat(),
+					nextGaussApprox(0.015).toFloat(),
+					nextGaussApprox(0.015).toFloat(),
+				).toQuaternion().unit()
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rNoise, j * 9)
+				aNoise[j * 3 + 0] = nextGaussApprox(0.08)
+				aNoise[j * 3 + 1] = nextGaussApprox(0.08)
+				aNoise[j * 3 + 2] = nextGaussApprox(0.08)
+			}
+			noisyQuiet.stepDirect(0.02, aNoise, rNoise)
+		}
+		val nqSnap = noisyQuiet.solveAndCheckGreen(120.0)
+		assertEquals(0, nqSnap.nGreen, "Noisy stationary stream MUST produce 0/8 GREEN")
+
+		// 2. Real quiet stand (095645): both quiet 0..48 s and full capture MUST remain 0/8 GREEN
+		assumeTrue(
+			REAL_SLIMEBIN_095645.exists() && REAL_SLIMEBIN_075537.exists() && REAL_SLIMEBIN_060149.exists(),
+			"Required real .slimebin captures not present locally",
+		)
+
+		val sl0956Q = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_095645, 0.0, 48.0, stride = 2)
+		val id0956Q = OnlineTrackerPositionEstimator()
+		replaySlice(id0956Q, sl0956Q, useGuarded = true)
+		assertEquals(0, id0956Q.nGreenEdges(), "095645 quiet stand 0..48 s MUST stay 0/8 GREEN")
+
+		val sl0956F = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_095645, 0.0, 70.0, stride = 2)
+		val id0956F = OnlineTrackerPositionEstimator()
+		replaySlice(id0956F, sl0956F, useGuarded = true)
+		assertEquals(0, id0956F.nGreenEdges(), "095645 full capture MUST stay 0/8 GREEN")
+
+		// 3. Real 075537 normal walking/bending (0..400 s, BEFORE 404 s hula circles): MUST reach 8/8 GREEN cleanly!
+		val sl0755 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_075537, 0.0, 400.0, stride = 2)
+		val id0755 = OnlineTrackerPositionEstimator()
+		applyNov28Priors(id0755)
+		replaySlice(id0755, sl0755, useGuarded = true)
+		val snap0755 = id0755.lastSnapshot
+		println(
+			"[Fix3 075537 <400s] nGreen=${snap0755.nGreen}/8, E0=${"%.2f".format(snap0755.edges[0].minEig)}(G=${snap0755.edges[0].green}), " +
+				"E1=${"%.2f".format(snap0755.edges[1].minEig)}(G=${snap0755.edges[1].green}), slips=${snap0755.suspectedSlipEdges}",
+		)
+		assertEquals(8, snap0755.nGreen, "075537 normal movement before 400 s MUST lock 8/8 GREEN without hip circles")
+		assertTrue(id0755.isEdgeGreen(0), "HIP->WAIST (E0) must lock GREEN before 400 s")
+		assertTrue(id0755.isEdgeGreen(1), "WAIST->CHEST (E1) must lock GREEN before 400 s")
+		assertTrue(snap0755.suspectedSlipEdges.isEmpty(), "075537 must emit 0 false slips")
+
+		// 4. Real 060149 normal 99 s walk/bend capture: MUST also reach 8/8 GREEN!
+		val sl0601 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_060149, 0.0, 105.0, stride = 2)
+		val id0601 = OnlineTrackerPositionEstimator()
+		applyNov28Priors(id0601)
+		replaySlice(id0601, sl0601, useGuarded = true)
+		val snap0601 = id0601.lastSnapshot
+		println(
+			"[Fix3 060149 99s] nGreen=${snap0601.nGreen}/8, E0=${"%.2f".format(snap0601.edges[0].minEig)}, " +
+				"E1=${"%.2f".format(snap0601.edges[1].minEig)}, slips=${snap0601.suspectedSlipEdges}",
+		)
+		assertEquals(8, snap0601.nGreen, "060149 normal 99 s movement MUST lock 8/8 GREEN cleanly")
 	}
 }
