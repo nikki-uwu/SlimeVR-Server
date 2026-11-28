@@ -14,7 +14,7 @@ export interface IkConfigView {
   poseDisagreementGuardEnabled?: boolean;
 }
 
-export interface PoseDisagreementGuardView {
+export interface HighDisturbanceTrackerFilterView {
   enabled: boolean;
   active: boolean;
   minW: number;
@@ -55,7 +55,7 @@ export interface StrapEdgeSnapshot {
   uc: number[];
 }
 
-export interface StrapSelfIdSnapshot {
+export interface TrackerPositionSnapshot {
   enabled: boolean;
   warmStarted: boolean;
   waitingForReset?: boolean;
@@ -181,9 +181,9 @@ export interface IkStatusSnapshot {
   timestampMs: number;
   config: IkConfigView;
   autoHeading: AutoHeadingSnapshot;
-  strapSelfId: StrapSelfIdSnapshot;
+  strapSelfId: TrackerPositionSnapshot;
   rigidSpineIk: RigidSpineView;
-  poseDisagreementGuard?: PoseDisagreementGuardView;
+  poseDisagreementGuard?: HighDisturbanceTrackerFilterView;
   proportions: ProportionsView;
   recorder: RecorderView;
   mounting?: MountingStatus;

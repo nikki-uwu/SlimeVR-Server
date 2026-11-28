@@ -4,7 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
@@ -109,7 +109,7 @@ class AlphaFinalPolishTest {
 	@Test
 	fun testFix1_AutoHeadingV5OptBW45OnReal031027FinalStandupKneeRaisesAndZeroSitting() {
 		// 1. Unit check on standing high knee raise vs chair sitting (isUprightPosture oneLegStance)
-		val strapU = OnlineStrapSelfID()
+		val strapU = OnlineTrackerPositionEstimator()
 		val ahU = AutoHeadingRecovery(strapU)
 		val qId = Array(9) { Quaternion.IDENTITY }
 		val aZero = DoubleArray(27)
@@ -135,7 +135,7 @@ class AlphaFinalPolishTest {
 		// High left-knee raise while standing upright (L_TH horizontal 85 deg, standing R_TH & R_SH upright, phY = 1.62 m >= 0.88*1.65)
 		val qKnee = Array(9) { k -> if (k == 3) pitchX(-85.0) else Quaternion.IDENTITY }
 		val rKnee = DoubleArray(81)
-		for (k in 0 until 9) OnlineStrapSelfID.quatToRowMajor3x3(qKnee[k], rKnee, k * 9)
+		for (k in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qKnee[k], rKnee, k * 9)
 		for (i in 0 until 250) {
 			val tS = i * 0.04
 			val swayX = (0.02 * sin(tS * 1.7)).toFloat()
@@ -171,7 +171,7 @@ class AlphaFinalPolishTest {
 		val calSlice = Session10HardeningTest.loadSlimebinSlice(REC_031027, 0.0, 75.0, stride = 3)
 		val endSlice = Session10HardeningTest.loadSlimebinSlice(REC_031027, 2740.0, 2918.0, stride = 3)
 
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		strap.setNominalPriors(
 			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
 			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
@@ -263,7 +263,7 @@ class AlphaFinalPolishTest {
 	@Test
 	fun testFix2_Cauchy4PokeRejectionOnReal025130WarmStart21CmReloadAndE0HipCap() {
 		// 1. loadWarmStart accepts valid 0.21 m front-chest CH->L/R_UA deviation while rejecting > 0.30 m
-		val idW = OnlineStrapSelfID()
+		val idW = OnlineTrackerPositionEstimator()
 		idW.setNominalPriors(
 			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
 			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
@@ -287,10 +287,10 @@ class AlphaFinalPolishTest {
 
 		val bad35 = LinkedHashMap(valid21)
 		bad35["CH->L_UA"] = listOf(nomLua[0], nomLua[1], 0.35, nomLua[3], nomLua[4], nomLua[5])
-		assertFalse(OnlineStrapSelfID().loadWarmStart(bad35), "Out-of-bounds 0.35 m radial CH->L_UA must still be rejected")
+		assertFalse(OnlineTrackerPositionEstimator().loadWarmStart(bad35), "Out-of-bounds 0.35 m radial CH->L_UA must still be rejected")
 
 		// 2. E0 (HIP->WAIST) u_p.y capped at boneHipLen (never slides below hip sockets)
-		val idCap = OnlineStrapSelfID()
+		val idCap = OnlineTrackerPositionEstimator()
 		val hipLen = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
 		idCap.setNominalPriors(0.20, 0.20, 0.185, hipLen, 0.418, 0.508, 0.317, 0.26, 0.35)
 		val uE0 = DoubleArray(6)
@@ -301,7 +301,7 @@ class AlphaFinalPolishTest {
 		// 3. Real rec_2026-11-25_025130.slimebin (Seg 1+2 pokes/wiggles: rc in 1..2): Cauchy-4 rejects pokes!
 		assumeTrue(REC_025130.exists(), "Local recording not present: ${REC_025130.path}")
 		val sl = Session10HardeningTest.loadSlimebinSlice(REC_025130, 0.0, 780.0, stride = 3)
-		val idP = OnlineStrapSelfID()
+		val idP = OnlineTrackerPositionEstimator()
 		idP.setNominalPriors(
 			NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
 			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
@@ -363,11 +363,11 @@ class AlphaFinalPolishTest {
 			val lHi = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
 			val wh = 0.5 * NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
 			// Put distinct Y in E0 (ill-conditioned +0.04 m -> -0.04 m) vs E2/E3 (-0.01 m -> -lHi + 0.01 m = -0.031 m)
-			val offsets = LinkedHashMap(mgr.strapSelfId.exportOffsetsMap())
+			val offsets = LinkedHashMap(mgr.trackerPositionEstimator.exportOffsetsMap())
 			offsets["HIP->WAIST"] = listOf(0.0, 0.040, -0.055, 0.0, -0.092, 0.0)
 			offsets["HIP->L_TH"] = listOf(-wh, -0.010, -0.055, 0.0, 0.209, 0.0)
 			offsets["HIP->R_TH"] = listOf(+wh, -0.010, -0.055, 0.0, 0.209, 0.0)
-			assertTrue(mgr.strapSelfId.loadWarmStart(offsets))
+			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
 
 			val snap = mgr.forceRefreshSnapshot()
 			val hipVis = snap.trackerVisuals.first { it.bodyPart == "HIP" }
@@ -452,7 +452,7 @@ class AlphaFinalPolishTest {
 		val sl = Session10HardeningTest.loadSlimebinSlice(REC_072652, 0.0, 3732.0, stride = 3)
 		assertTrue(sl.t.size > 20000)
 
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		strap.setHeadNeckOffsets(
 			NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble(),
 			NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble(),

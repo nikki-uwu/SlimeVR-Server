@@ -5,7 +5,7 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -140,7 +140,7 @@ class PerformanceAndLeakSoakTest {
 		val heapAfterMb = usedHeapMb()
 		val heapGrowthMb = heapAfterMb - heapBeforeMb
 
-		// Measure Tier B: OnlineStrapSelfID active vs locked-GREEN vs disabled short-circuit
+		// Measure Tier B: OnlineTrackerPositionEstimator active vs locked-GREEN vs disabled short-circuit
 		val aDummy = DoubleArray(27)
 		val rIdent = DoubleArray(81)
 		for (i in 0 until 9) {
@@ -148,15 +148,15 @@ class PerformanceAndLeakSoakTest {
 			rIdent[i * 9 + 4] = 1.0
 			rIdent[i * 9 + 8] = 1.0
 		}
-		val strapBench = OnlineStrapSelfID()
+		val strapBench = OnlineTrackerPositionEstimator()
 		repeat(2000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
 		val tActive0 = System.nanoTime()
 		repeat(10_000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
 		val activeUsPerTick = (System.nanoTime() - tActive0) * 1e-3 / 10_000.0
 
 		// Drive physically consistent rigid-body 3-axis rotations so all 8 edges converge GREEN & lock (persistedAllGreen = true)
-		val strapLock = OnlineStrapSelfID()
-		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { strapLock.copyEdgePrior(e, it) } }
+		val strapLock = OnlineTrackerPositionEstimator()
+		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { strapLock.copyEdgePrior(e, it) } }
 		val rSynth = DoubleArray(81)
 		val aSynth = DoubleArray(27)
 		val dtSynth = 0.01
@@ -166,10 +166,10 @@ class PerformanceAndLeakSoakTest {
 				val ry = 0.6 * cos(3.1 * tS + i * 0.5)
 				val rz = 0.6 * sin(3.7 * tS + i * 0.7)
 				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
-				OnlineStrapSelfID.quatToRowMajor3x3(q, rOut, i * 9)
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, i * 9)
 			}
 			pOut.fill(0.0)
-			for (ed in OnlineStrapSelfID.EDGES) {
+			for (ed in OnlineTrackerPositionEstimator.EDGES) {
 				val u = uNom[ed.index]
 				val pOff = ed.parent * 9
 				val cOff = ed.child * 9
@@ -244,7 +244,7 @@ class PerformanceAndLeakSoakTest {
 	fun testAutoHeadingInstantZeroMsSkipAndCooperativePacing(@TempDir tmpDir: Path) {
 		val hpm = HumanPoseManager(emptyList())
 		val skel = HumanSkeleton(hpm, emptyList())
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 
 		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")

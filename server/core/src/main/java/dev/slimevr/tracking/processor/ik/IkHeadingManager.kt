@@ -1,5 +1,6 @@
 package dev.slimevr.tracking.processor.ik
 
+import com.fasterxml.jackson.annotation.JsonProperty
 import dev.slimevr.VRServer
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.BoneType
@@ -23,8 +24,9 @@ import kotlin.math.sqrt
 /**
  * Unified coordinator for all Phase 4 Pure-Kotlin IK & Heading Recovery modules:
  *  - [IkHeadingConfigManager] (atomic sibling `ik_heading_config.yml`)
- *  - [OnlineStrapSelfID] (Track 1 SVF4 + 8-edge Cholesky + GREEN/READY)
+ *  - [OnlineTrackerPositionEstimator] (Track 1 SVF4 + 8-edge Cholesky + GREEN/READY)
  *  - [AutoHeadingRecovery] (Track 2b `FusSafe_Kotlin` on `Thread.MIN_PRIORITY` daemon)
+ *  - [HighDisturbanceTrackerFilter] (loose high-disturbance tracker filter)
  *  - [AnalyticalSmoothSpine] (closed-form zero-weight smooth-spine IK)
  *  - [HmdRecenterGuard] (playspace recenter auto-yaw-shift & HMD tracking-loss guard)
  *  - [PhysicsProportionsCalibrator] (detector + Better AutoBone Gauss-Newton solver)
@@ -48,7 +50,7 @@ class IkHeadingManager(
 		val poseDisagreementGuardEnabled: Boolean = true,
 	)
 
-	data class PoseDisagreementGuardView(
+	data class HighDisturbanceTrackerFilterView(
 		val enabled: Boolean,
 		val active: Boolean,
 		val minW: Double,
@@ -109,9 +111,13 @@ class IkHeadingManager(
 		val timestampMs: Long,
 		val config: ConfigView,
 		val autoHeading: AutoHeadingRecovery.HeadingSnapshot,
-		val strapSelfId: OnlineStrapSelfID.StrapSnapshot,
+		@get:JsonProperty("strapSelfId")
+		@field:JsonProperty("strapSelfId")
+		val trackerPositionEstimator: OnlineTrackerPositionEstimator.StrapSnapshot,
 		val rigidSpineIk: RigidSpineView,
-		val poseDisagreementGuard: PoseDisagreementGuardView,
+		@get:JsonProperty("poseDisagreementGuard")
+		@field:JsonProperty("poseDisagreementGuard")
+		val highDisturbanceFilter: HighDisturbanceTrackerFilterView,
 		val proportions: ProportionsView,
 		val recorder: RecorderView,
 		val mounting: ContinuousMountingCalibrator.MountingSnapshot,
@@ -121,7 +127,7 @@ class IkHeadingManager(
 	companion object {
 		private const val SNAPSHOT_INTERVAL_NS = 250_000_000L // 4 Hz
 		private const val RAD_TO_DEG = 180.0 / PI
-		private val POSE_GUARD_NODE_LABELS = arrayOf(
+		private val FILTER_NODE_LABELS = arrayOf(
 			"HIP",
 			"WAIST",
 			"CHEST",
@@ -147,13 +153,13 @@ class IkHeadingManager(
 	}
 
 	val configManager = IkHeadingConfigManager(configPath)
-	val strapSelfId = OnlineStrapSelfID()
-	val autoHeading = AutoHeadingRecovery(strapSelfId)
-	val poseDisagreementGuard = LivePoseDisagreementGuard()
+	val trackerPositionEstimator = OnlineTrackerPositionEstimator()
+	val autoHeading = AutoHeadingRecovery(trackerPositionEstimator)
+	val highDisturbanceFilter = HighDisturbanceTrackerFilter()
 	val analyticalSpine = AnalyticalSmoothSpine(
 		skeleton,
 		autoHeadingProvider = { autoHeading },
-		poseGuardProvider = { poseDisagreementGuard },
+		disturbanceFilterProvider = { highDisturbanceFilter },
 	)
 	val hmdRecenterGuard = HmdRecenterGuard()
 	val proportions = PhysicsProportionsCalibrator()
@@ -185,8 +191,8 @@ class IkHeadingManager(
 
 	init {
 		val cfg = configManager.load()
-		strapSelfId.setNominalPriorsFromSkeleton(skeleton)
-		strapSelfId.setPersistCallback { offsetsMap ->
+		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
+		trackerPositionEstimator.setPersistCallback { offsetsMap ->
 			val snapshotCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
 			for ((k, v) in offsetsMap) {
 				snapshotCopy[k] = v.toList()
@@ -198,18 +204,18 @@ class IkHeadingManager(
 						it.savedStrapOffsets = snapshotCopy
 						it.savedStrapTimestampMs = savedAtMs
 					}
-					LogManager.info("[OnlineStrapSelfID] All active edges GREEN - persisted warm-start offsets to ik_heading_config.yml")
+					LogManager.info("[OnlineTrackerPositionEstimator] All active edges GREEN - persisted warm-start offsets to ik_heading_config.yml")
 				}
 			} catch (_: RejectedExecutionException) {
 				// Shutdown already in progress; ignore late persistence request cleanly.
 			}
 		}
 		if (cfg.warmStartStraps && cfg.savedStrapOffsets.isNotEmpty()) {
-			val ok = strapSelfId.loadWarmStart(cfg.savedStrapOffsets)
+			val ok = trackerPositionEstimator.loadWarmStart(cfg.savedStrapOffsets)
 			if (ok) {
-				LogManager.info("[OnlineStrapSelfID] Loaded warm-start strap offsets from ik_heading_config.yml")
+				LogManager.info("[OnlineTrackerPositionEstimator] Loaded warm-start strap offsets from ik_heading_config.yml")
 			} else {
-				LogManager.warning("[OnlineStrapSelfID] Discarding corrupted warm-start strap offsets from ik_heading_config.yml")
+				LogManager.warning("[OnlineTrackerPositionEstimator] Discarding corrupted warm-start strap offsets from ik_heading_config.yml")
 				configManager.update {
 					it.savedStrapOffsets.clear()
 					it.savedStrapTimestampMs = 0L
@@ -226,10 +232,10 @@ class IkHeadingManager(
 	fun applyConfigToModules(cfg: IkHeadingConfig) {
 		IkThreadSchedulerHook.setLowImpactEnabled(cfg.lowImpactScheduling)
 		autoHeading.setEnabledState(cfg.autoHeadingEnabled)
-		strapSelfId.enabled = cfg.strapAdaptationEnabled
+		trackerPositionEstimator.enabled = cfg.strapAdaptationEnabled
 		spineIkMode = IkHeadingConfig.sanitizeSpineMode(cfg.spineIkMode)
 		analyticalSpine.enabled = cfg.rigidSpineIkEnabled
-		poseDisagreementGuard.enabled = cfg.poseDisagreementGuardEnabled
+		highDisturbanceFilter.enabled = cfg.poseDisagreementGuardEnabled
 	}
 
 	/**
@@ -255,26 +261,26 @@ class IkHeadingManager(
 
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
-			poseDisagreementGuard.reset()
+			highDisturbanceFilter.reset()
 			return
 		}
 		val anyCustomEnabled = autoHeading.enabled ||
-			strapSelfId.enabled ||
+			trackerPositionEstimator.enabled ||
 			analyticalSpine.enabled ||
-			poseDisagreementGuard.enabled
+			highDisturbanceFilter.enabled
 		if (anyCustomEnabled) {
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
 			val bodyTrackers = fillBodyTrackersScratch()
 			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
 			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
-				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				autoHeading.onPlayspaceYawShift()
-				poseDisagreementGuard.onYawOrRecenterReset()
+				highDisturbanceFilter.onYawOrRecenterReset()
 			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
-				strapSelfId.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
-				poseDisagreementGuard.onYawOrRecenterReset()
+				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+				highDisturbanceFilter.onYawOrRecenterReset()
 			} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
-				poseDisagreementGuard.onYawOrRecenterReset()
+				highDisturbanceFilter.onYawOrRecenterReset()
 			}
 		} else {
 			hmdRecenterGuard.reset()
@@ -283,9 +289,9 @@ class IkHeadingManager(
 		if (mounting.isActive) {
 			mounting.tickFromSkeleton(skeleton, nowNs)
 		} else if (!hmdRecenterGuard.isStabilizing) {
-			val needSvf = autoHeading.enabled || strapSelfId.enabled
+			val needSvf = autoHeading.enabled || trackerPositionEstimator.enabled
 			if (needSvf) {
-				strapSelfId.updateFromSkeleton(skeleton, nowNs)
+				trackerPositionEstimator.updateFromSkeleton(skeleton, nowNs)
 			}
 			if (autoHeading.enabled) {
 				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
@@ -316,21 +322,21 @@ class IkHeadingManager(
 	}
 
 	/**
-	 * Strictly downstream AutoHeading yaw + causal Pose Disagreement Guard application called
+	 * Strictly downstream AutoHeading yaw + causal High-Disturbance Tracker Filter application called
 	 * right AFTER `updateTransforms()` and BEFORE `updateBones()` and `applySpineIk()`.
 	 */
 	fun applyAutoHeadingDownstream(nowNs: Long = System.nanoTime()) {
-		autoHeading.applyDownstreamWithPoseGuard(
+		autoHeading.applyDownstreamWithDisturbanceFilter(
 			skeleton = skeleton,
-			poseGuard = poseDisagreementGuard,
-			strapSelfId = strapSelfId,
+			disturbanceFilter = highDisturbanceFilter,
+			trackerPositionEstimator = trackerPositionEstimator,
 			nowNs = nowNs,
-			runPoseGuard = !hmdRecenterGuard.isStabilizing,
+			runDisturbanceFilter = !hmdRecenterGuard.isStabilizing,
 		)
 	}
 
 	fun onUnpauseTracking() {
-		poseDisagreementGuard.reset()
+		highDisturbanceFilter.reset()
 	}
 
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {
@@ -361,9 +367,9 @@ class IkHeadingManager(
 	}
 
 	fun onFullReset() {
-		strapSelfId.onMountingOrFullReset(skeleton)
+		trackerPositionEstimator.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
-		poseDisagreementGuard.reset()
+		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		mounting.clearLastResult()
 		latestSnapshot = buildSnapshot()
@@ -374,9 +380,9 @@ class IkHeadingManager(
 	}
 
 	private fun onMountingReset(clearMountingResult: Boolean) {
-		strapSelfId.onMountingOrFullReset(skeleton)
+		trackerPositionEstimator.onMountingOrFullReset(skeleton)
 		autoHeading.onUserReset()
-		poseDisagreementGuard.reset()
+		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		if (clearMountingResult) {
 			mounting.clearLastResult()
@@ -385,9 +391,9 @@ class IkHeadingManager(
 	}
 
 	fun onYawReset() {
-		strapSelfId.onYawReset()
+		trackerPositionEstimator.onYawReset()
 		autoHeading.onUserReset()
-		poseDisagreementGuard.onYawOrRecenterReset()
+		highDisturbanceFilter.onYawOrRecenterReset()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -400,7 +406,7 @@ class IkHeadingManager(
 		val paused = pausedByAutoBone || pausedByMounting
 		analyticalSpine.pausedForAutoBone = paused
 		autoHeading.setPausedForCalibrationState(paused)
-		poseDisagreementGuard.pausedForCalibration = paused
+		highDisturbanceFilter.pausedForCalibration = paused
 	}
 
 	fun updateConfigPatch(
@@ -428,7 +434,7 @@ class IkHeadingManager(
 	}
 
 	fun resetStrapsCold(): IkStatusSnapshot {
-		strapSelfId.resetCold(skeleton)
+		trackerPositionEstimator.resetCold(skeleton)
 		configManager.update { cfg ->
 			cfg.savedStrapOffsets.clear()
 			cfg.savedStrapTimestampMs = 0L
@@ -450,14 +456,15 @@ class IkHeadingManager(
 			"stop" -> {
 				val floorY = skeleton.legTweaks.floorLevel.toDouble()
 				var learnedLegCount = 0
-				val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e ->
+				val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
 					DoubleArray(6).also { dst ->
-						val useLearned = (e in 2..5) && (strapSelfId.isEdgeGreen(e) || strapSelfId.warmStarted)
+						val useLearned = (e in 2..5) &&
+							(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
 						if (useLearned) {
-							strapSelfId.copyEdgeU(e, dst)
+							trackerPositionEstimator.copyEdgeU(e, dst)
 							learnedLegCount++
 						} else {
-							strapSelfId.copyEdgePrior(e, dst)
+							trackerPositionEstimator.copyEdgePrior(e, dst)
 						}
 					}
 				}
@@ -478,7 +485,7 @@ class IkHeadingManager(
 			"apply" -> {
 				val hadMount = proportions.lastProposal?.mountingAvailable == true
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
-					strapSelfId.setNominalPriorsFromSkeleton(skeleton)
+					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					if (applyMounting && hadMount) {
 						onMountingReset()
 					} else {
@@ -515,7 +522,7 @@ class IkHeadingManager(
 			}
 
 			"stop" -> {
-				val outcome = mounting.stopAndApply(skeleton, strapSelfId)
+				val outcome = mounting.stopAndApply(skeleton, trackerPositionEstimator)
 				pausedByMounting = false
 				syncCalibrationPause()
 				if (outcome.valid) {
@@ -547,7 +554,7 @@ class IkHeadingManager(
 	private fun buildSnapshot(): IkStatusSnapshot {
 		val cfg = configManager.config
 		val ahSnap = autoHeading.refreshSnapshot()
-		val stSnap = strapSelfId.lastSnapshot
+		val stSnap = trackerPositionEstimator.lastSnapshot
 		val propSnap = proportions.snapshot(skeleton.humanPoseManager)
 		val shouldPrompt = !cfg.proportionsPromptDismissed &&
 			propSnap.status != PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED.name
@@ -561,12 +568,12 @@ class IkHeadingManager(
 			200.0
 		}
 		val rec = skeleton.highRateRecorder
-		val pgSlot = poseDisagreementGuard.latestDampedSlot
-		val pgActive = poseDisagreementGuard.enabled &&
-			!poseDisagreementGuard.pausedForCalibration &&
-			poseDisagreementGuard.latestDampedCount > 0 &&
-			poseDisagreementGuard.latestMinW < 0.999
-		val pgNode = if (pgSlot in POSE_GUARD_NODE_LABELS.indices) POSE_GUARD_NODE_LABELS[pgSlot] else null
+		val pgSlot = highDisturbanceFilter.latestDampedSlot
+		val pgActive = highDisturbanceFilter.enabled &&
+			!highDisturbanceFilter.pausedForCalibration &&
+			highDisturbanceFilter.latestDampedCount > 0 &&
+			highDisturbanceFilter.latestMinW < 0.999
+		val pgNode = if (pgSlot in FILTER_NODE_LABELS.indices) FILTER_NODE_LABELS[pgSlot] else null
 		return IkStatusSnapshot(
 			schemaVersion = 1,
 			serverVersion = HighRateRecorder.serverVersion,
@@ -582,7 +589,7 @@ class IkHeadingManager(
 				poseDisagreementGuardEnabled = cfg.poseDisagreementGuardEnabled,
 			),
 			autoHeading = ahSnap,
-			strapSelfId = stSnap,
+			trackerPositionEstimator = stSnap,
 			rigidSpineIk = RigidSpineView(
 				enabled = analyticalSpine.enabled,
 				active = analyticalSpine.isActive,
@@ -592,11 +599,11 @@ class IkHeadingManager(
 				fsHz = measuredFs,
 				latestDeltasDeg = deltasDeg,
 			),
-			poseDisagreementGuard = PoseDisagreementGuardView(
-				enabled = poseDisagreementGuard.enabled,
+			highDisturbanceFilter = HighDisturbanceTrackerFilterView(
+				enabled = highDisturbanceFilter.enabled,
 				active = pgActive,
-				minW = poseDisagreementGuard.latestMinW,
-				dampedCount = poseDisagreementGuard.latestDampedCount,
+				minW = highDisturbanceFilter.latestMinW,
+				dampedCount = highDisturbanceFilter.latestDampedCount,
 				dampedNode = pgNode,
 			),
 			proportions = ProportionsView(
@@ -633,7 +640,7 @@ class IkHeadingManager(
 	 * physical IMUs so Wave 2B's Three.js SkeletonVisualizer renders each tracker box directly on
 	 * Nikki's exact physical height, skin side, and PCB tilt/rotation at native 60 fps.
 	 *
-	 * Keeps [OnlineStrapSelfID]'s underlying raw `u_hat` 100% untouched for physics & heading!
+	 * Keeps [OnlineTrackerPositionEstimator]'s underlying raw `u_hat` 100% untouched for physics & heading!
 	 */
 	private fun buildTrackerVisuals(ahSnap: AutoHeadingRecovery.HeadingSnapshot): List<TrackerVisualView> {
 		val hpm = skeleton.humanPoseManager
@@ -644,15 +651,15 @@ class IkHeadingManager(
 		val lSn = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
 		val lUa = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
 		val wh = 0.5 * hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
-		val warm = strapSelfId.warmStarted
+		val warm = trackerPositionEstimator.warmStarted
 
 		val out = ArrayList<TrackerVisualView>(9)
 
 		// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST; fallback to E0 only if neither thigh edge is learned)
 		run {
-			val gW = strapSelfId.isEdgeGreen(0)
-			val gL = strapSelfId.isEdgeGreen(2)
-			val gR = strapSelfId.isEdgeGreen(3)
+			val gW = trackerPositionEstimator.isEdgeGreen(0)
+			val gL = trackerPositionEstimator.isEdgeGreen(2)
+			val gR = trackerPositionEstimator.isEdgeGreen(3)
 			val useL = gL || warm
 			val useR = gR || warm
 			val learned = useL || useR || gW
@@ -662,14 +669,14 @@ class IkHeadingManager(
 				var sz = 0.0
 				var c = 0
 				if (useL) {
-					strapSelfId.copyEdgeU(2, u6Scratch)
+					trackerPositionEstimator.copyEdgeU(2, u6Scratch)
 					sx += -wh - u6Scratch[0]
 					sy += -lHi - u6Scratch[1]
 					sz += -u6Scratch[2]
 					c++
 				}
 				if (useR) {
-					strapSelfId.copyEdgeU(3, u6Scratch)
+					trackerPositionEstimator.copyEdgeU(3, u6Scratch)
 					sx += +wh - u6Scratch[0]
 					sy += -lHi - u6Scratch[1]
 					sz += -u6Scratch[2]
@@ -677,7 +684,7 @@ class IkHeadingManager(
 				}
 				doubleArrayOf(sx / c, sy / c, sz / c)
 			} else if (gW) {
-				strapSelfId.copyEdgeU(0, u6Scratch)
+				trackerPositionEstimator.copyEdgeU(0, u6Scratch)
 				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
 			} else {
 				doubleArrayOf(0.0, -0.5 * lHi, +0.055)
@@ -693,9 +700,9 @@ class IkHeadingManager(
 
 		// 1: WAIST (bone head = WAIST->CHEST joint -> localOffset = -u_p(edge 1))
 		run {
-			val learned = strapSelfId.isEdgeGreen(1) || warm
+			val learned = trackerPositionEstimator.isEdgeGreen(1) || warm
 			val rawLoc = if (learned) {
-				strapSelfId.copyEdgeU(1, u6Scratch)
+				trackerPositionEstimator.copyEdgeU(1, u6Scratch)
 				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
 			} else {
 				doubleArrayOf(0.0, -0.5 * lWa, +0.060)
@@ -711,9 +718,9 @@ class IkHeadingManager(
 
 		// 2: CHEST (chestBone head is chestLen above WAIST->CHEST joint -> localOffset = [0,-chestLen,0] - u_c(edge 1))
 		run {
-			val learned = strapSelfId.isEdgeGreen(1) || warm
+			val learned = trackerPositionEstimator.isEdgeGreen(1) || warm
 			val rawLoc = if (learned) {
-				strapSelfId.copyEdgeU(1, u6Scratch)
+				trackerPositionEstimator.copyEdgeU(1, u6Scratch)
 				doubleArrayOf(-u6Scratch[3], -chestLen - u6Scratch[4], -u6Scratch[5])
 			} else {
 				doubleArrayOf(0.0, -0.5 * chestLen, -0.100)
@@ -811,9 +818,9 @@ class IkHeadingManager(
 		nomZ: Double,
 		appliedYawDeg: Double,
 	): TrackerVisualView {
-		val learned = strapSelfId.isEdgeGreen(edgeIndex) || warm
+		val learned = trackerPositionEstimator.isEdgeGreen(edgeIndex) || warm
 		val rawLoc = if (learned) {
-			strapSelfId.copyEdgeU(edgeIndex, u6Scratch)
+			trackerPositionEstimator.copyEdgeU(edgeIndex, u6Scratch)
 			doubleArrayOf(-u6Scratch[3], -u6Scratch[4], -u6Scratch[5])
 		} else {
 			nominal
@@ -847,7 +854,7 @@ class IkHeadingManager(
 			pcbLocalRot = Quaternion.IDENTITY
 		}
 
-		// Keep exact SelfID axial height y, and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz
+		// Keep exact axial height y from OnlineTrackerPositionEstimator, and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz
 		val visOffset = if (tracker != null) {
 			val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
 			var nx = pcbNormal.x.toDouble()

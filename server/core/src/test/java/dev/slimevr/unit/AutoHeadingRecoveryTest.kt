@@ -9,7 +9,7 @@ import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -180,7 +180,7 @@ class AutoHeadingRecoveryTest {
 		}
 
 		// Toggle OFF zeroes applied yaw immediately
-		val ah = AutoHeadingRecovery(OnlineStrapSelfID())
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		ah.setEnabledState(false)
 		assertTrue(!ah.isApplyingLive())
 		for (i in 0 until 9) {
@@ -458,7 +458,7 @@ class AutoHeadingRecoveryTest {
 		}
 
 		// Verify MHE snap-to-zero deadband (< 0.05 deg snaps immediately to 0.0f when target == 0)
-		val ah = AutoHeadingRecovery(OnlineStrapSelfID())
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		ah.setAppliedYawDegForTest(DoubleArray(9) { 0.04 })
 		ah.setTargetSafeDegForTest(DoubleArray(9) { 0.0 })
 		ah.stepMheDtForTest(0.02)
@@ -477,7 +477,7 @@ class AutoHeadingRecoveryTest {
 			val recBytes = 776
 			val nTotal = (bytes.size - 32) / recBytes
 			val t0Ns = bb.getLong(32)
-			val strap = OnlineStrapSelfID()
+			val strap = OnlineTrackerPositionEstimator()
 			val ahReplay = AutoHeadingRecovery(strap)
 			val qImu = Array(9) { Quaternion.IDENTITY }
 			val aW = DoubleArray(27)
@@ -505,7 +505,7 @@ class AutoHeadingRecoveryTest {
 					val o = base + 120 + j * 48
 					val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24)).unit()
 					qImu[j] = qa
-					OnlineStrapSelfID.quatToRowMajor3x3(qa, rA, j * 9)
+					OnlineTrackerPositionEstimator.quatToRowMajor3x3(qa, rA, j * 9)
 					aW[j * 3 + 0] = bb.getFloat(o + 32).toDouble()
 					aW[j * 3 + 1] = bb.getFloat(o + 36).toDouble()
 					aW[j * 3 + 2] = bb.getFloat(o + 40).toDouble()
@@ -530,12 +530,12 @@ class AutoHeadingRecoveryTest {
 	}
 
 	@Test
-	fun testUnmountedStrapSelfIdGuardAndCorruptedConfigSanitization(@TempDir tmpDir: Path) {
+	fun testUnmountedTrackerPositionEstimatorGuardAndCorruptedConfigSanitization(@TempDir tmpDir: Path) {
 		// 1. IkHeadingConfigManager.load() must reject NaN, ||u|| > 0.45 m, and radial > 0.22 m
 		val cfgPath = tmpDir.resolve("ik_heading_config.yml")
 		val cfgMgr = IkHeadingConfigManager(cfgPath)
 		val badRadial = LinkedHashMap<String, List<Double>>()
-		for (ed in OnlineStrapSelfID.EDGES) {
+		for (ed in OnlineTrackerPositionEstimator.EDGES) {
 			badRadial[ed.name] = listOf(0.25, 0.0, 0.25, 0.0, 0.10, 0.0) // radial = 0.35 m > 0.22 m!
 		}
 		cfgMgr.save(IkHeadingConfig(savedStrapOffsets = badRadial, savedStrapTimestampMs = 12345L))
@@ -573,30 +573,30 @@ class AutoHeadingRecoveryTest {
 		val skel = HumanSkeleton(hpm, trackers)
 		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
 		try {
-			assertFalse(mgr.strapSelfId.warmStarted, "Poisoned 21:43:12 warm-start must be rejected!")
+			assertFalse(mgr.trackerPositionEstimator.warmStarted, "Poisoned 21:43:12 warm-start must be rejected!")
 			assertTrue(mgr.configManager.config.savedStrapOffsets.isEmpty(), "Rejected warm-start must be auto-cleared on disk!")
-			assertTrue(mgr.strapSelfId.lastSnapshot.waitingForReset, "Fresh session must start in waitingForReset=true")
+			assertTrue(mgr.trackerPositionEstimator.lastSnapshot.waitingForReset, "Fresh session must start in waitingForReset=true")
 
 			// Feeding live frames BEFORE any reset must NOT ingest or accumulate Gram!
 			var tNs = 1_000_000_000L
 			repeat(200) {
-				assertFalse(mgr.strapSelfId.updateFromSkeleton(skel, tNs))
+				assertFalse(mgr.trackerPositionEstimator.updateFromSkeleton(skel, tNs))
 				tNs += 20_000_000L
 			}
-			assertEquals(0L, mgr.strapSelfId.nUpdates)
-			assertEquals(0, mgr.strapSelfId.nGreenEdges())
+			assertEquals(0L, mgr.trackerPositionEstimator.nUpdates)
+			assertEquals(0, mgr.trackerPositionEstimator.nGreenEdges())
 
 			// Even after onMountingReset(), if any tracker still has needReset=true, ingestion stays blocked!
 			mgr.onMountingReset()
-			assertFalse(mgr.strapSelfId.lastSnapshot.waitingForReset)
-			assertFalse(mgr.strapSelfId.updateFromSkeleton(skel, tNs))
-			assertEquals(0L, mgr.strapSelfId.nUpdates)
+			assertFalse(mgr.trackerPositionEstimator.lastSnapshot.waitingForReset)
+			assertFalse(mgr.trackerPositionEstimator.updateFromSkeleton(skel, tNs))
+			assertEquals(0L, mgr.trackerPositionEstimator.nUpdates)
 
 			// Once needReset is cleared on all trackers, ingestion activates cleanly!
 			trackers.forEach { it.needReset = false }
 			tNs += 20_000_000L
-			mgr.strapSelfId.updateFromSkeleton(skel, tNs) // initializes SVF4
-			assertFalse(mgr.strapSelfId.lastSnapshot.waitingForReset)
+			mgr.trackerPositionEstimator.updateFromSkeleton(skel, tNs) // initializes SVF4
+			assertFalse(mgr.trackerPositionEstimator.lastSnapshot.waitingForReset)
 		} finally {
 			mgr.shutdown()
 		}
@@ -701,7 +701,7 @@ class AutoHeadingRecoveryTest {
 	@Test
 	fun testTrackBChestComWarmupResetAndCoherenceGuards() {
 		// 1. CoM [0.25, 0.90] Hz filter obeys 2.0 s warmup and resets cleanly on onYawReset / resetCold
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val aW = DoubleArray(27)
 		val rA = DoubleArray(81) { idx -> if (idx % 9 in setOf(0, 4, 8)) 1.0 else 0.0 }
 		val pH = DoubleArray(3)
@@ -982,7 +982,7 @@ class AutoHeadingRecoveryTest {
 	@Test
 	fun testSidewaysGazeShieldsSingleCycleTinyOriVsSvfVetoAndReplays234658() {
 		// 1. Unit verification of 25 s sideways gaze window & instantaneous forward-look overhang (e.g. 234658 t=217 s)
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val tLen = 125 // 25 s @ 5 Hz
 		val qCopy = FloatArray(tLen * 9 * 4)
@@ -1020,7 +1020,7 @@ class AutoHeadingRecoveryTest {
 		assumeTrue(f2346.exists(), "Local recording not present: ${f2346.path}")
 		val sl = Session10HardeningTest.loadSlimebinSlice(f2346, 0.0, 243.4, stride = 3)
 		val p3 = DoubleArray(3)
-		val strapLive = OnlineStrapSelfID()
+		val strapLive = OnlineTrackerPositionEstimator()
 		strapLive.setNominalPriors(0.19991, 0.19991, 0.18464, 0.041122817, 0.41781, 0.50828, 0.31701, 0.26, 0.35)
 		strapLive.onMountingOrFullReset()
 		for (k in 1 until sl.t.size) {

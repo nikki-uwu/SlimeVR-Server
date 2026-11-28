@@ -1348,7 +1348,7 @@ class PhysicsProportionsCalibratorTest {
 				if (hasL[i]) qlh[i] = fillHand(-0.5, qUaL, qLaL, plh[i])
 				if (hasR[i]) qrh[i] = fillHand(+0.5, qUaR, qLaR, prh[i])
 
-				// Compute physical IMU strap world positions matching OnlineStrapSelfID / PhysicsProportionsCalibrator priors
+				// Compute physical IMU strap world positions matching OnlineTrackerPositionEstimator / PhysicsProportionsCalibrator priors
 				val pOff = i * 27
 				fun setImu(slot: Int, base: DoubleArray, q: Quaternion, ux: Double, uy: Double, uz: Double) {
 					val off = rotateVec(q, ux, uy, uz)

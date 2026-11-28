@@ -660,7 +660,7 @@ object IkMath {
 	/**
 	 * Zero-phase 8th-order critically damped SVF (`zpSVF4`: two forward-backward passes of
 	 * `Crit2` at `fcHz = 4.2 Hz` default) followed by non-uniform central 2nd difference.
-	 * Matches `OnlineStrapSelfID`'s causal `3.0 Hz` SVF4 amplitude band with `0.0 ms` phase lag.
+	 * Matches `OnlineTrackerPositionEstimator`'s causal `3.0 Hz` SVF4 amplitude band with `0.0 ms` phase lag.
 	 */
 	fun zpSvf4AndAccel(
 		x: DoubleArray,

@@ -20,12 +20,13 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Causal (`0 ms` lag) 4-Step DCS + `0.75 s` (`V2`/`D2_B2`) Sphere Disagreement Solver.
+ * Loose high-disturbance tracker filter using causal (`0 ms` lag) 4-Step DCS + `0.75 s`
+ * (`V2`/`D2_B2`) sphere disagreement.
  *
- * Strictly downstream pose-level guard sitting AFTER `AutoHeadingRecovery.applyDownstreamToSkeleton`
+ * Strictly downstream pose-level filter sitting AFTER `AutoHeadingRecovery.applyDownstreamToSkeleton`
  * and BEFORE extended knee/spine recompute + `AnalyticalSmoothSpine`:
  *   - Enforces Hard Law #1 (`0.000000 mm` bone stretch: unit-quaternion `setRotation` writes only).
- *   - Enforces Hard Law #4 (never mutates raw trackers, `OnlineStrapSelfID`, `AutoHeadingRecovery`,
+ *   - Enforces Hard Law #4 (never mutates raw trackers, `OnlineTrackerPositionEstimator`, `AutoHeadingRecovery`,
  *     `HmdRecenterGuard`, or `PhysicsProportionsCalibrator`).
  *   - Zero per-tick heap allocations on the 200+ Hz `VRServer` hot loop, 100% Android API 26 safe.
  *
@@ -47,7 +48,7 @@ import kotlin.math.sqrt
  *        guard) and rigid 2-bone leg IK from clean hip socket through landed sphere `p_landed[SH]`.
  *      - Applies `slerp(R_body_i, R_meas_i, w_i)` strictly downstream on active damped bones.
  */
-class LivePoseDisagreementGuard {
+class HighDisturbanceTrackerFilter {
 
 	companion object {
 		const val NUM_NODES = 9
@@ -502,7 +503,7 @@ class LivePoseDisagreementGuard {
 	 */
 	fun update(
 		skeleton: HumanSkeleton,
-		strapSelfId: OnlineStrapSelfID?,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
 		autoHeading: AutoHeadingRecovery?,
 		nowNs: Long = System.nanoTime(),
 	) {
@@ -586,7 +587,7 @@ class LivePoseDisagreementGuard {
 		}
 
 		loadProportionsFromSkeleton(skeleton)
-		loadEdgeLeversFromStrapId(strapSelfId)
+		loadEdgeLeversFromEstimator(trackerPositionEstimator)
 
 		curPh[0] = ph.x.toDouble()
 		curPh[1] = ph.y.toDouble()
@@ -642,7 +643,7 @@ class LivePoseDisagreementGuard {
 		hasSeparateWaistFlag: Boolean = true,
 		hasLeftArmFlag: Boolean = true,
 		hasRightArmFlag: Boolean = true,
-		strapSelfId: OnlineStrapSelfID? = null,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 		proportions12: DoubleArray? = null,
 	) {
 		if (!enabled || pausedForCalibration) {
@@ -680,7 +681,7 @@ class LivePoseDisagreementGuard {
 		}
 		lastHasSeparateWaist = hasSeparateWaist
 
-		loadEdgeLeversFromStrapId(strapSelfId)
+		loadEdgeLeversFromEstimator(trackerPositionEstimator)
 
 		val dtUse = if (!filtersInitialized) 0.0 else dtS.coerceIn(1e-6, GAP_RESET_S)
 		clockS += dtUse
@@ -863,18 +864,18 @@ class LivePoseDisagreementGuard {
 		uaLen = max(0.10, hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble())
 	}
 
-	private fun loadEdgeLeversFromStrapId(strapId: OnlineStrapSelfID?) {
+	private fun loadEdgeLeversFromEstimator(estimator: OnlineTrackerPositionEstimator?) {
 		val lCh = ucLen + chLen
 		val wh = 0.5 * hipsWidth
 		val ws = 0.5 * shWidth
-		if (strapId != null) {
+		if (estimator != null) {
 			for (e in 0 until 8) {
-				strapId.copyEdgeU(e, u6Tmp)
+				estimator.copyEdgeU(e, u6Tmp)
 				System.arraycopy(u6Tmp, 0, uEdge, e * 6, 6)
 			}
 			val e8 = IkDefaults.EDGE_HIP_CHEST_DIRECT
-			if (!hasSeparateWaist || strapId.isEdgeGreen(e8)) {
-				strapId.copyEdgeU(e8, u6Tmp)
+			if (!hasSeparateWaist || estimator.isEdgeGreen(e8)) {
+				estimator.copyEdgeU(e8, u6Tmp)
 				System.arraycopy(u6Tmp, 0, uEdge, 8 * 6, 6)
 			} else {
 				val o0 = 0

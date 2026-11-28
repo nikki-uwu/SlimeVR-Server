@@ -561,7 +561,7 @@ class PhysicsProportionsCalibrator {
 				scratchARaw27[k * 3 + 0] = acc.x
 				scratchARaw27[k * 3 + 1] = acc.y
 				scratchARaw27[k * 3 + 2] = acc.z
-				OnlineStrapSelfID.quatToRowMajor3x3(qr, liveCurRawMatsFlat, k * 9)
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qr, liveCurRawMatsFlat, k * 9)
 			} else {
 				scratchQRaw36[k * 4 + 0] = 0f
 				scratchQRaw36[k * 4 + 1] = 0f
@@ -581,7 +581,7 @@ class PhysicsProportionsCalibrator {
 					else -> null
 				}
 				if (fb != null) {
-					OnlineStrapSelfID.quatToRowMajor3x3(fb.getRawRotation(), liveCurRawMatsFlat, k * 9)
+					OnlineTrackerPositionEstimator.quatToRowMajor3x3(fb.getRawRotation(), liveCurRawMatsFlat, k * 9)
 				} else {
 					val o = k * 9
 					liveCurRawMatsFlat.fill(0.0, o, o + 9)
@@ -601,7 +601,7 @@ class PhysicsProportionsCalibrator {
 		scratchHmdRot4[1] = qh.y
 		scratchHmdRot4[2] = qh.z
 		scratchHmdRot4[3] = qh.w
-		OnlineStrapSelfID.quatToRowMajor3x3(qh, liveCurHmdMat, 0)
+		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qh, liveCurHmdMat, 0)
 
 		var hasL = false
 		var hasR = false
@@ -693,7 +693,7 @@ class PhysicsProportionsCalibrator {
 
 		val qList = arrayOf(qHip, qWaist, qChest, qLTh, qRTh, qLSh, qRSh)
 		for (k in 0 until 7) {
-			OnlineStrapSelfID.quatToRowMajor3x3(qList[k], liveCurRawMatsFlat, k * 9)
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qList[k], liveCurRawMatsFlat, k * 9)
 		}
 		for (k in 7 until NUM_TRACKERS) {
 			val o = k * 9
@@ -702,7 +702,7 @@ class PhysicsProportionsCalibrator {
 			liveCurRawMatsFlat[o + 4] = 1.0
 			liveCurRawMatsFlat[o + 8] = 1.0
 		}
-		OnlineStrapSelfID.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
+		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
 
 		scratchHmdPos3[0] = phX.toFloat()
 		scratchHmdPos3[1] = phY.toFloat()
@@ -795,7 +795,7 @@ class PhysicsProportionsCalibrator {
 				liveCurRawMatsFlat[mOff + 8] = 1.0
 			}
 		}
-		OnlineStrapSelfID.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
+		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
 
 		scratchHmdPos3[0] = phX.toFloat()
 		scratchHmdPos3[1] = phY.toFloat()

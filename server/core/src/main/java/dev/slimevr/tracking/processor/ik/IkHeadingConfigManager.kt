@@ -84,22 +84,24 @@ class IkHeadingConfigManager(private val configFile: Path) {
 		 */
 		fun isValidSavedStrapOffsets(offsets: Map<String, List<Double>>?): Boolean {
 			if (offsets == null || offsets.isEmpty()) return false
-			val knownByName = HashMap<String, OnlineStrapSelfID.EdgeDef>(OnlineStrapSelfID.ALL_EDGES.size)
-			for (ed in OnlineStrapSelfID.ALL_EDGES) {
+			val knownByName = HashMap<String, OnlineTrackerPositionEstimator.EdgeDef>(
+				OnlineTrackerPositionEstimator.ALL_EDGES.size,
+			)
+			for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 				knownByName[ed.name] = ed
 			}
 			for (k in offsets.keys) {
 				if (!knownByName.containsKey(k)) return false
 			}
 			// Require the 4 leg edges (2..5) plus either waist spine (0 & 1) or direct HIP->CHEST (8)
-			val hasLegs = offsets.containsKey(OnlineStrapSelfID.EDGES[2].name) &&
-				offsets.containsKey(OnlineStrapSelfID.EDGES[3].name) &&
-				offsets.containsKey(OnlineStrapSelfID.EDGES[4].name) &&
-				offsets.containsKey(OnlineStrapSelfID.EDGES[5].name)
+			val hasLegs = offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[2].name) &&
+				offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[3].name) &&
+				offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[4].name) &&
+				offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[5].name)
 			if (!hasLegs) return false
-			val hasWaistSpine = offsets.containsKey(OnlineStrapSelfID.EDGES[0].name) &&
-				offsets.containsKey(OnlineStrapSelfID.EDGES[1].name)
-			val hasDirectSpine = offsets.containsKey(OnlineStrapSelfID.EDGE_HIP_CHEST.name)
+			val hasWaistSpine = offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[0].name) &&
+				offsets.containsKey(OnlineTrackerPositionEstimator.EDGES[1].name)
+			val hasDirectSpine = offsets.containsKey(OnlineTrackerPositionEstimator.EDGE_HIP_CHEST.name)
 			if (!hasWaistSpine && !hasDirectSpine) return false
 
 			for ((name, vals) in offsets) {

@@ -3,7 +3,7 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -364,7 +364,7 @@ class ContinuousMountingCalibratorTest {
 
 			val (skel, pair) = makeNineImuSkeleton()
 			val (head, imus) = pair
-			val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+			val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 			val cal = ContinuousMountingCalibrator()
 
 			// Run through full live state machine: SETTLING (1.0 s) -> STANDING (auto-lock) -> CAPTURING
@@ -455,7 +455,7 @@ class ContinuousMountingCalibratorTest {
 
 		val (skel, pair) = makeNineImuSkeleton()
 		val (head, imus) = pair
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 
 		// Pre-populate sentinel mountRotFix on every tracker to verify unconfident trackers are NOT mutated
 		val sentinelMount = Array(9) { k ->
@@ -570,8 +570,8 @@ class ContinuousMountingCalibratorTest {
 		val rmGt = extractGroundTruthRMount(sess, 143.12, 3)
 
 		val (skel, _) = makeNineImuSkeleton()
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
-		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { strap.copyEdgePrior(e, it) } }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
+		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { strap.copyEdgePrior(e, it) } }
 
 		// Real 105837 Ski #1 (stand [137.4..138.8] -> squat [139.0..145.6]) + real 30 s walk [225.0..255.0]
 		// (ZERO yaw reset between squat and walk; mean_leg_r ~ 0.876 >= 0.85 -> svf_band_ok = true)
@@ -838,8 +838,8 @@ class ContinuousMountingCalibratorTest {
 		val rmGt = extractGroundTruthRMount(sess50, 143.12, 3)
 
 		val (skel, _) = makeNineImuSkeleton()
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
-		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { strap.copyEdgePrior(e, it) } }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
+		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { strap.copyEdgePrior(e, it) } }
 
 		val standIdx = fullAll.t.indices.filter { fullAll.t[it] in 137.4..138.8 }
 		val rStandGt = Array(9) { k ->
@@ -944,7 +944,7 @@ class ContinuousMountingCalibratorTest {
 		val slWalk = loadSlimebinFullRateSlice(REAL_SLIMEBIN_105837, 221.0, 265.0, stride = 1)
 		val (skel, pair) = makeNineImuSkeleton()
 		val (head, imus) = pair
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val cal = ContinuousMountingCalibrator()
 		val tBaseNs = (slWalk.t[0] * 1e9).toLong()
 		cal.start(tBaseNs)

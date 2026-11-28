@@ -12,13 +12,16 @@ import { RecordIcon } from '@/components/commons/icon/RecordIcon';
 import { SkiIcon } from '@/components/commons/icon/SkiIcon';
 import { CloseIcon } from '@/components/commons/icon/CloseIcon';
 import { CheckIcon } from '@/components/commons/icon/CheckIcon';
-import { useSmartTracking, StrapSelfIdSnapshot } from '@/hooks/smart-tracking';
+import {
+  useSmartTracking,
+  TrackerPositionSnapshot,
+} from '@/hooks/smart-tracking';
 import { useConfig } from '@/hooks/config';
 import { restartAndPlay, scaledProportionsClick } from '@/sounds/sounds';
 import { SmartTrackingSettingsModal } from './SmartTrackingSettingsModal';
 import { PhysicsProportionsModal } from './PhysicsProportionsModal';
 
-function computeStrapProgress(strap: StrapSelfIdSnapshot): number {
+function computeStrapProgress(strap: TrackerPositionSnapshot): number {
   if (strap.allGreen) return 1;
   if (!strap.edges || strap.edges.length === 0) return 0;
   let sum = 0;
@@ -64,7 +67,7 @@ export function SmartTrackingBar() {
   const prevAllGreenRef = useRef<boolean | null>(null);
   const prevStandLockedRef = useRef<boolean | null>(null);
 
-  // Soft audio chime once when strap self-ID transitions from Learning -> Ready
+  // Soft audio chime once when online tracker position estimation transitions from Learning -> Ready
   useEffect(() => {
     if (!status) return;
     const nowGreen = status.strapSelfId.allGreen;

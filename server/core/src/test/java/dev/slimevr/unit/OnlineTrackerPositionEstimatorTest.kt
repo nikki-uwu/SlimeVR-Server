@@ -1,7 +1,7 @@
 package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
@@ -27,7 +27,7 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class OnlineStrapSelfIdTest {
+class OnlineTrackerPositionEstimatorTest {
 
 	companion object {
 		val REAL_SLIMEBIN_105837 = File(
@@ -106,7 +106,7 @@ class OnlineStrapSelfIdTest {
 
 	@Test
 	fun testStationaryZeroFalseGreenAndSyntheticRecovery(@TempDir tmpDir: Path) {
-		val id = OnlineStrapSelfID()
+		val id = OnlineTrackerPositionEstimator()
 		val aZero = DoubleArray(27)
 		val rIdent = DoubleArray(81)
 		for (i in 0 until 9) {
@@ -211,7 +211,7 @@ class OnlineStrapSelfIdTest {
 			val r = DoubleArray(81)
 			val qa = qAdjList[i]
 			for (j in 0 until 9) {
-				OnlineStrapSelfID.quatToRowMajor3x3(
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(
 					Quaternion(qa[j * 4 + 3], qa[j * 4 + 0], qa[j * 4 + 1], qa[j * 4 + 2]),
 					r,
 					j * 9,
@@ -223,7 +223,7 @@ class OnlineStrapSelfIdTest {
 			val r = DoubleArray(81)
 			val qr = qRawList[i]
 			for (j in 0 until 9) {
-				OnlineStrapSelfID.quatToRowMajor3x3(
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(
 					Quaternion(qr[j * 4 + 3], qr[j * 4 + 0], qr[j * 4 + 1], qr[j * 4 + 2]),
 					r,
 					j * 9,
@@ -273,7 +273,7 @@ class OnlineStrapSelfIdTest {
 
 		// Train on first half, validate transport closure drop on disjoint second half!
 		val mid = n / 2
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val tStartCpu = System.nanoTime()
 		for (i in 1 until mid) {
 			if (rcList[i] != rcList[i - 1]) strap.onYawReset()
@@ -295,7 +295,7 @@ class OnlineStrapSelfIdTest {
 			val dt = tList[i] - tList[i - 1]
 			val ok = strap.stepDirect(dt, aWorldAll[i], rAdjAll[i], phList[i])
 			if (ok) {
-				for (ed in OnlineStrapSelfID.EDGES) {
+				for (ed in OnlineTrackerPositionEstimator.EDGES) {
 					val u = uHalf[ed.index]
 					for (row in 0 until 3) {
 						val y = strap.aF[ed.child * 3 + row] - strap.aF[ed.parent * 3 + row]
@@ -321,7 +321,7 @@ class OnlineStrapSelfIdTest {
 		meanDrop /= 8.0
 
 		println(
-			"[OnlineStrapSelfIdTest] 105837 real replay: mean_closure_drop=${"%.2f".format(meanDrop)}%, " +
+			"[OnlineTrackerPositionEstimatorTest] 105837 real replay: mean_closure_drop=${"%.2f".format(meanDrop)}%, " +
 				"nGreen=${fullSnap.nGreen}/8, cpu=${"%.3f".format(stepUs)} us/tick",
 		)
 		assertTrue(meanDrop > 60.0, "Expected >60% transport closure drop on 105837, got $meanDrop%")
@@ -342,7 +342,7 @@ class OnlineStrapSelfIdTest {
 			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
 		)
 
-		fun applyNikkiPriors(id: OnlineStrapSelfID) {
+		fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
 			id.setNominalPriors(
 				upperChestLen = 0.19991,
 				chestLen = 0.19991,
@@ -362,7 +362,7 @@ class OnlineStrapSelfIdTest {
 		assertTrue(postIdx.size > 5000)
 
 		// 1. Cold learn on 105837 to obtain converged true offsets
-		val cold = OnlineStrapSelfID()
+		val cold = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(cold)
 		cold.onMountingOrFullReset()
 		val p3 = DoubleArray(3)
@@ -411,7 +411,7 @@ class OnlineStrapSelfIdTest {
 		assertEquals(trueOffsets["L_TH->L_SH"], cold.exportOffsetsMap()["L_TH->L_SH"], "Verified u_hat must stay identical")
 
 		// 3. One strap moved (15 cm along shin Y on E4 L_TH->L_SH) -> ONLY E4 drops & re-learns!
-		val movedY = OnlineStrapSelfID()
+		val movedY = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(movedY)
 		val nomMap = movedY.exportOffsetsMap()
 		val shiftedOffsets = LinkedHashMap(trueOffsets)
@@ -460,7 +460,7 @@ class OnlineStrapSelfIdTest {
 		assertTrue(errAfterCm < 3.0, "Re-learned E4 shin offset should converge within 3 cm of true offset, got $errAfterCm cm")
 
 		// 4. One strap flipped Z (12 cm Z shift on E4 L_TH->L_SH) -> ONLY E4 drops & re-learns!
-		val movedZ = OnlineStrapSelfID()
+		val movedZ = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(movedZ)
 		val flippedZOffsets = LinkedHashMap(trueOffsets)
 		val zSign = if (origE4[5] >= 0.0) -1.0 else 1.0
@@ -497,7 +497,7 @@ class OnlineStrapSelfIdTest {
 		if (REAL_SLIMEBIN_025130.exists()) {
 			val slPoke = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_025130, 0.0, 780.0, stride = 3)
 			// Learn clean Seg 0 offsets (rc == 0)
-			val seg0 = OnlineStrapSelfID()
+			val seg0 = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(seg0)
 			seg0.onMountingOrFullReset()
 			for (i in 1 until slPoke.t.size) {
@@ -510,7 +510,7 @@ class OnlineStrapSelfIdTest {
 			}
 			val clean0251 = seg0.exportOffsetsMap()
 
-			val pokeVerify = OnlineStrapSelfID()
+			val pokeVerify = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(pokeVerify)
 			assertTrue(pokeVerify.loadWarmStart(clean0251))
 			pokeVerify.onMountingOrFullReset()
@@ -539,7 +539,7 @@ class OnlineStrapSelfIdTest {
 		// 6. Real 031027 unchanged check (converged Seg 0 -> mounting reset -> Seg 0 replay stays 8/8 GREEN)
 		if (REAL_SLIMEBIN_031027.exists()) {
 			val sl0310 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_031027, 0.0, 260.0, stride = 3)
-			val id0310 = OnlineStrapSelfID()
+			val id0310 = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(id0310)
 			id0310.onMountingOrFullReset()
 			for (i in 1 until sl0310.t.size) {
@@ -577,7 +577,7 @@ class OnlineStrapSelfIdTest {
 		assertEquals(0, cold.nGreenEdges())
 		assertFalse(cold.anyActiveEdgeVerifying())
 		assertFalse(cold.isLockedGreen())
-		val nom = OnlineStrapSelfID().also { applyNikkiPriors(it) }.exportOffsetsMap()
+		val nom = OnlineTrackerPositionEstimator().also { applyNikkiPriors(it) }.exportOffsetsMap()
 		assertEquals(nom["L_TH->L_SH"], cold.exportOffsetsMap()["L_TH->L_SH"], "resetCold() must restore nominal priors")
 	}
 
@@ -589,7 +589,7 @@ class OnlineStrapSelfIdTest {
 		)
 		val sl1058 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
 		val postIdx = sl1058.t.indices.filter { sl1058.rc[it] >= 2 }
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		strap.setNominalPriors(
 			upperChestLen = 0.19991,
 			chestLen = 0.19991,
@@ -629,7 +629,7 @@ class OnlineStrapSelfIdTest {
 			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
 		)
 
-		fun applyNikkiPriors(id: OnlineStrapSelfID) {
+		fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
 			id.setNominalPriors(
 				upperChestLen = 0.19991,
 				chestLen = 0.19991,
@@ -676,7 +676,7 @@ class OnlineStrapSelfIdTest {
 		assertTrue(postIdx.size > 5000)
 
 		val p3 = DoubleArray(3)
-		val cold = OnlineStrapSelfID()
+		val cold = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(cold)
 		cold.onMountingOrFullReset()
 		for (k in 1 until postIdx.size) {
@@ -698,7 +698,7 @@ class OnlineStrapSelfIdTest {
 		val aBuf = DoubleArray(27)
 		val rBuf = DoubleArray(81)
 		val yawRad = DoubleArray(9)
-		val unchangedDrift = OnlineStrapSelfID()
+		val unchangedDrift = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(unchangedDrift)
 		assertTrue(unchangedDrift.loadWarmStart(trueOffsets))
 		unchangedDrift.onMountingOrFullReset()
@@ -727,12 +727,12 @@ class OnlineStrapSelfIdTest {
 		assertTrue(unchangedDrift.lastSnapshot.suspectedSlipEdges.isEmpty(), "45 deg drift must produce 0 false slips")
 
 		// 2. Physical 15 cm Y & 12 cm Z slip on E4 STILL caught and re-learned < 2.0 cm even under continuous 45 deg drift!
-		val nomE4 = OnlineStrapSelfID().also { applyNikkiPriors(it) }.exportOffsetsMap()["L_TH->L_SH"]!!
+		val nomE4 = OnlineTrackerPositionEstimator().also { applyNikkiPriors(it) }.exportOffsetsMap()["L_TH->L_SH"]!!
 		val ySign = if (origE4[4] >= nomE4[4]) -1.0 else 1.0
 		for ((shiftLabel, dY, dZ) in listOf(Triple("15cmY", ySign * 0.15, 0.0), Triple("12cmZ", 0.0, 0.12))) {
 			val shifted = LinkedHashMap(trueOffsets)
 			shifted["L_TH->L_SH"] = listOf(origE4[0], origE4[1], origE4[2], origE4[3], origE4[4] + dY, origE4[5] + dZ)
-			val slipped = OnlineStrapSelfID()
+			val slipped = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(slipped)
 			assertTrue(slipped.loadWarmStart(shifted))
 			slipped.onMountingOrFullReset()
@@ -775,7 +775,7 @@ class OnlineStrapSelfIdTest {
 		}
 
 		// 3. Mid-session locked-GREEN 15 cm Y slip on E4 while L_SH drifts -45 deg -> post-GREEN slip monitor catches & re-learns < 2.0 cm!
-		val postSlip = OnlineStrapSelfID()
+		val postSlip = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(postSlip)
 		assertTrue(postSlip.loadWarmStart(trueOffsets))
 		postSlip.onMountingOrFullReset()
@@ -790,7 +790,7 @@ class OnlineStrapSelfIdTest {
 			postSlip.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
 		}
 		assertTrue(postSlip.isLockedGreen())
-		val uHatFld = OnlineStrapSelfID::class.java.getDeclaredField("uHat").apply { isAccessible = true }
+		val uHatFld = OnlineTrackerPositionEstimator::class.java.getDeclaredField("uHat").apply { isAccessible = true }
 
 		@Suppress("UNCHECKED_CAST")
 		(uHatFld.get(postSlip) as Array<DoubleArray>)[4][4] = origE4[4] + ySign * 0.15
@@ -833,7 +833,7 @@ class OnlineStrapSelfIdTest {
 				"CH->L_UA" to listOf(-0.17082, 0.05034, 0.17556, 0.05151, 0.14989, -0.03572),
 				"CH->R_UA" to listOf(0.16334, 0.07210, 0.20207, -0.07076, 0.13379, -0.00787),
 			)
-			val live2346 = OnlineStrapSelfID()
+			val live2346 = OnlineTrackerPositionEstimator()
 			live2346.setNominalPriors(
 				0.15998197, 0.15998197, 0.27145377, 0.041122817,
 				0.4125828, 0.5366389, 0.32161933, 0.26928765, 0.35,

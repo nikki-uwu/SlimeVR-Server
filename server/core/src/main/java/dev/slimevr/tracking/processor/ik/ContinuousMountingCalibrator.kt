@@ -142,7 +142,7 @@ class ContinuousMountingCalibrator {
 
 		val LEG_INDICES = intArrayOf(3, 4, 5, 6)
 
-		// Leg edges matching OnlineStrapSelfID.EDGES indices 2, 3, 4, 5
+		// Leg edges matching OnlineTrackerPositionEstimator.EDGES indices 2, 3, 4, 5
 		private val LEG_EDGES = arrayOf(
 			intArrayOf(2, 0, 3), // HIP -> LEFT_UPPER_LEG
 			intArrayOf(3, 0, 4), // HIP -> RIGHT_UPPER_LEG
@@ -2990,17 +2990,21 @@ class ContinuousMountingCalibrator {
 	 * untouched). Notifies SlimeVR reset listeners if at least one tracker was updated.
 	 */
 	@Synchronized
-	fun stopAndApply(skeleton: HumanSkeleton, strapSelfId: OnlineStrapSelfID? = null): SolveOutcome {
+	fun stopAndApply(
+		skeleton: HumanSkeleton,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
+	): SolveOutcome {
 		var learnedLegCount = 0
-		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e ->
+		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
 			DoubleArray(6).also { dst ->
-				if (strapSelfId != null) {
-					val useLearned = (e in 2..5) && (strapSelfId.isEdgeGreen(e) || strapSelfId.warmStarted)
+				if (trackerPositionEstimator != null) {
+					val useLearned = (e in 2..5) &&
+						(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
 					if (useLearned) {
-						strapSelfId.copyEdgeU(e, dst)
+						trackerPositionEstimator.copyEdgeU(e, dst)
 						learnedLegCount++
 					} else {
-						strapSelfId.copyEdgePrior(e, dst)
+						trackerPositionEstimator.copyEdgePrior(e, dst)
 					}
 				} else {
 					defaultLegPrior(e, dst)

@@ -40,7 +40,7 @@ import kotlin.math.tanh
 class AnalyticalSmoothSpine(
 	private val skeleton: HumanSkeleton?,
 	private val autoHeadingProvider: (() -> AutoHeadingRecovery?)? = null,
-	private val poseGuardProvider: (() -> LivePoseDisagreementGuard?)? = null,
+	private val disturbanceFilterProvider: (() -> HighDisturbanceTrackerFilter?)? = null,
 ) {
 
 	companion object {
@@ -470,7 +470,7 @@ class AnalyticalSmoothSpine(
 		lastUpdateNs = nowNs
 
 		val ah = autoHeadingProvider?.invoke()
-		val pg = poseGuardProvider?.invoke()
+		val pg = disturbanceFilterProvider?.invoke()
 		val ph = head.position
 		val qHead = head.getRotation()
 		IkMath.quatToMat3(qHead, curRh, 0)
@@ -1215,7 +1215,7 @@ class AnalyticalSmoothSpine(
 		tracker: Tracker,
 		ah: AutoHeadingRecovery?,
 		yawSlot: Int,
-		pg: LivePoseDisagreementGuard?,
+		pg: HighDisturbanceTrackerFilter?,
 		guardSlot: Int,
 		outQuat4: DoubleArray?,
 	) {

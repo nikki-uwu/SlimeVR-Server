@@ -11,8 +11,8 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.config.SkeletonConfigValues
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
+import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.LivePoseDisagreementGuard
 import dev.slimevr.tracking.processor.stayaligned.StayAligned
 import dev.slimevr.tracking.processor.stayaligned.trackers.TrackerSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -884,10 +884,10 @@ class HumanSkeleton(
 		tracker: Tracker?,
 		slot: Int,
 		qYaw: Quaternion,
-		poseGuard: LivePoseDisagreementGuard?,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
 	): Quaternion {
-		if (poseGuard != null && poseGuard.isSlotDamped(slot)) {
-			return poseGuard.getEffectiveSlotQuat(slot)
+		if (disturbanceFilter != null && disturbanceFilter.isSlotDamped(slot)) {
+			return disturbanceFilter.getEffectiveSlotQuat(slot)
 		}
 		val raw = tracker?.getRotation() ?: return IDENTITY
 		return if (qYaw == IDENTITY) raw else (qYaw * raw).unit()
@@ -900,15 +900,15 @@ class HumanSkeleton(
 		qLeftThighYaw: Quaternion,
 		qRightThighYaw: Quaternion,
 		fromPreAutoHeading: Boolean,
-		poseGuard: LivePoseDisagreementGuard? = null,
+		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 	) {
 		val leftLegRot = if (leftUpperLegTracker != null) {
-			resolveTrackerRotWithGuards(leftUpperLegTracker, 3, qLeftThighYaw, poseGuard)
+			resolveTrackerRotWithGuards(leftUpperLegTracker, 3, qLeftThighYaw, disturbanceFilter)
 		} else {
 			IDENTITY
 		}
 		val rightLegRot = if (rightUpperLegTracker != null) {
-			resolveTrackerRotWithGuards(rightUpperLegTracker, 4, qRightThighYaw, poseGuard)
+			resolveTrackerRotWithGuards(rightUpperLegTracker, 4, qRightThighYaw, disturbanceFilter)
 		} else {
 			IDENTITY
 		}
@@ -920,10 +920,10 @@ class HumanSkeleton(
 			// Tries to guess missing lower spine trackers by interpolating rotations
 			if (waistTracker == null) {
 				getFirstAvailableTracker(chestTracker, upperChestTracker)?.let { chest ->
-					val chestRot = resolveTrackerRotWithGuards(chest, 2, qChestYaw, poseGuard)
+					val chestRot = resolveTrackerRotWithGuards(chest, 2, qChestYaw, disturbanceFilter)
 					hipTracker?.let {
 						// Calculates waist from chest + hip
-						val hipRot = resolveTrackerRotWithGuards(it, 0, qHipYaw, poseGuard)
+						val hipRot = resolveTrackerRotWithGuards(it, 0, qHipYaw, disturbanceFilter)
 
 						// Interpolate between the chest and the hip
 						waistBone.setRotation(chestRot.interpQ(hipRot, waistFromChestHipAveraging))
@@ -944,7 +944,7 @@ class HumanSkeleton(
 						it,
 						if (hipTracker != null) 1 else 0,
 						qWaistYaw,
-						poseGuard,
+						disturbanceFilter,
 					)
 
 					// Interpolate between the pelvis, averaged from the legs, and the waist
@@ -957,7 +957,7 @@ class HumanSkeleton(
 				} ?: run {
 					getFirstAvailableTracker(chestTracker, upperChestTracker)?.let {
 						// Calculates hip from chest + legs
-						var chestRot = resolveTrackerRotWithGuards(it, 2, qChestYaw, poseGuard)
+						var chestRot = resolveTrackerRotWithGuards(it, 2, qChestYaw, disturbanceFilter)
 
 						// Interpolate between the pelvis, averaged from the legs, and the chest
 						chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
@@ -985,7 +985,7 @@ class HumanSkeleton(
 					val isWaist = (baseTr === waistTracker)
 					val baseYaw = if (isWaist) qWaistYaw else qChestYaw
 					val baseSlot = if (isWaist) (if (hipTracker != null) 1 else 0) else 2
-					resolveTrackerRotWithGuards(baseTr, baseSlot, baseYaw, poseGuard)
+					resolveTrackerRotWithGuards(baseTr, baseSlot, baseYaw, disturbanceFilter)
 				} else {
 					(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
 				}
@@ -1022,22 +1022,22 @@ class HumanSkeleton(
 		onlyIfRotated: Boolean = false,
 		upperSlot: Int = -1,
 		lowerSlot: Int = -1,
-		poseGuard: LivePoseDisagreementGuard? = null,
+		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 	) {
 		if (!extendedKneeModel) return
-		val upperDamped = poseGuard?.isSlotDamped(upperSlot) == true
-		val lowerDamped = poseGuard?.isSlotDamped(lowerSlot) == true
+		val upperDamped = disturbanceFilter?.isSlotDamped(upperSlot) == true
+		val lowerDamped = disturbanceFilter?.isSlotDamped(lowerSlot) == true
 		if (onlyIfRotated && qUpperYaw == IDENTITY && qLowerYaw == IDENTITY && !upperDamped && !lowerDamped) return
 		val upper = upperLegTracker ?: return
 		val lower = lowerLegTracker ?: return
 		val upperRot = if (upperDamped) {
-			poseGuard.getEffectiveSlotQuat(upperSlot)
+			disturbanceFilter.getEffectiveSlotQuat(upperSlot)
 		} else {
 			val upperRaw = upper.getRotation()
 			if (qUpperYaw == IDENTITY) upperRaw else (qUpperYaw * upperRaw).unit()
 		}
 		val lowerRot = if (lowerDamped) {
-			poseGuard.getEffectiveSlotQuat(lowerSlot)
+			disturbanceFilter.getEffectiveSlotQuat(lowerSlot)
 		} else {
 			val lowerRaw = lower.getRotation()
 			if (qLowerYaw == IDENTITY) lowerRaw else (qLowerYaw * lowerRaw).unit()
@@ -1062,7 +1062,7 @@ class HumanSkeleton(
 		qRightThighYaw: Quaternion,
 		qLeftShinYaw: Quaternion,
 		qRightShinYaw: Quaternion,
-		poseGuard: LivePoseDisagreementGuard? = null,
+		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 	) {
 		if (pauseTracking) return
 		if (hasSpineTracker && (extendedSpineModel || extendedPelvisModel)) {
@@ -1071,13 +1071,13 @@ class HumanSkeleton(
 				(qChestYaw != IDENTITY) ||
 				(qLeftThighYaw != IDENTITY) ||
 				(qRightThighYaw != IDENTITY)
-			val anySpineOrThighDamped = poseGuard != null &&
+			val anySpineOrThighDamped = disturbanceFilter != null &&
 				(
-					poseGuard.isSlotDamped(0) ||
-						poseGuard.isSlotDamped(1) ||
-						poseGuard.isSlotDamped(2) ||
-						poseGuard.isSlotDamped(3) ||
-						poseGuard.isSlotDamped(4)
+					disturbanceFilter.isSlotDamped(0) ||
+						disturbanceFilter.isSlotDamped(1) ||
+						disturbanceFilter.isSlotDamped(2) ||
+						disturbanceFilter.isSlotDamped(3) ||
+						disturbanceFilter.isSlotDamped(4)
 					)
 			if (anySpineOrThighYaw || anySpineOrThighDamped) {
 				applyExtendedSpineAndPelvis(
@@ -1087,7 +1087,7 @@ class HumanSkeleton(
 					qLeftThighYaw = qLeftThighYaw,
 					qRightThighYaw = qRightThighYaw,
 					fromPreAutoHeading = false,
-					poseGuard = poseGuard,
+					disturbanceFilter = disturbanceFilter,
 				)
 			}
 		}
@@ -1101,7 +1101,7 @@ class HumanSkeleton(
 			onlyIfRotated = true,
 			upperSlot = 3,
 			lowerSlot = 5,
-			poseGuard = poseGuard,
+			disturbanceFilter = disturbanceFilter,
 		)
 		applyExtendedKneeLeg(
 			rightUpperLegBone,
@@ -1113,7 +1113,7 @@ class HumanSkeleton(
 			onlyIfRotated = true,
 			upperSlot = 4,
 			lowerSlot = 6,
-			poseGuard = poseGuard,
+			disturbanceFilter = disturbanceFilter,
 		)
 	}
 
@@ -1970,7 +1970,7 @@ class HumanSkeleton(
 
 	fun setPauseTracking(pauseTracking: Boolean, sourceName: String?) {
 		if (!pauseTracking && this.pauseTracking) {
-			// If unpausing tracking, clear the legtweaks buffer and pose disagreement state
+			// If unpausing tracking, clear the legtweaks buffer and high-disturbance tracker filter state
 			legTweaks.resetBuffer()
 			ikHeadingManager.onUnpauseTracking()
 		}

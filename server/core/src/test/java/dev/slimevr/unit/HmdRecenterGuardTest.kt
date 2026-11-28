@@ -424,7 +424,7 @@ class HmdRecenterGuardTest {
 		val hpm = HumanPoseManager(all)
 		val skel = HumanSkeleton(hpm, all)
 		val mgr = skel.ikHeadingManager
-		mgr.strapSelfId.onMountingOrFullReset(skel)
+		mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
 		mgr.autoHeading.setAppliedYawDegForTest(DoubleArray(9) { 4.5 })
 
 		var tNs = 1_000_000_000L
@@ -442,7 +442,7 @@ class HmdRecenterGuardTest {
 		assertTrue(mgr.autoHeading.getRing5CountForTest() > 0, "Expected ring5 populated before recenter")
 
 		// Snapshot u_hat and appliedYawDeg right before abrupt +90 deg + 0.50 m playspace recenter
-		val uBefore = mgr.strapSelfId.exportOffsetsMap()
+		val uBefore = mgr.trackerPositionEstimator.exportOffsetsMap()
 		val appliedBefore = mgr.autoHeading.getAppliedYawDegCopy()[0]
 		assertTrue(appliedBefore > 3.0, "Expected non-zero live appliedYawDeg before recenter, got $appliedBefore")
 
@@ -455,7 +455,7 @@ class HmdRecenterGuardTest {
 
 		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, mgr.hmdRecenterGuard.lastEvent)
 		assertTrue(mgr.hmdRecenterGuard.isStabilizing)
-		assertFalse(mgr.strapSelfId.svfValid, "SVF4 must reset cleanly on recenter so no 1000 m/s^2 spike enters Gram")
+		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must reset cleanly on recenter so no 1000 m/s^2 spike enters Gram")
 		assertEquals(0, mgr.autoHeading.getRing5CountForTest(), "AutoHeading ring5 must flush step discontinuity")
 		// Live appliedYawDeg stays intact across the recenter (zero avatar snap!)
 		assertEquals(appliedBefore, mgr.autoHeading.getAppliedYawDegCopy()[0], 1e-6)
@@ -469,7 +469,7 @@ class HmdRecenterGuardTest {
 			for (imu in imus) imu.dataTick()
 			mgr.preUpdatePose(tNs)
 		}
-		val uAfter = mgr.strapSelfId.exportOffsetsMap()
+		val uAfter = mgr.trackerPositionEstimator.exportOffsetsMap()
 		assertEquals(uBefore.keys, uAfter.keys)
 		for ((k, beforeVals) in uBefore) {
 			val afterVals = uAfter[k]!!

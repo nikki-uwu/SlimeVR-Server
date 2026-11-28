@@ -9,7 +9,7 @@ import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -217,7 +217,7 @@ class Round2AuditFixesTest {
 
 	@Test
 	fun testBug2_MonotonicClockAndTargetHoldAcrossPlayspaceRecenter() {
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val q9 = Array(9) { Quaternion.IDENTITY }
 		val pH = Vector3(0f, 1.65f, 0f)
@@ -256,7 +256,7 @@ class Round2AuditFixesTest {
 	fun testBug3_StaleSlewGuardPerTrackerBurstAndWhCalmSkip() {
 		// 1. Stale tracker packet (> 50 ms) must return BEFORE stepMhe (zero slew!)
 		val (skel, headT, tMap) = makeFull9Skeleton()
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		strap.onMountingOrFullReset(skel)
 		for (t in tMap.values) t.needReset = false
 		val ah = AutoHeadingRecovery(strap)
@@ -274,7 +274,7 @@ class Round2AuditFixesTest {
 		assertEquals(appAfterFresh, ah.getAppliedYawDegCopy()[0], 1e-9, "Stale trackers must NEVER slew MHE")
 
 		// 2. Per-tracker postSitBurst: CHEST (k=2) burst=true slews <= 1.5 deg/s while L_UA (k=7) burst=false stays <= 0.5 deg/s!
-		val ahBurst = AutoHeadingRecovery(OnlineStrapSelfID())
+		val ahBurst = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		ahBurst.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
 		ahBurst.setTargetSafeDegForTest(DoubleArray(9) { 25.0 })
 		val burstMask = BooleanArray(9).apply { this[2] = true } // ONLY CHEST allowed burst
@@ -285,7 +285,7 @@ class Round2AuditFixesTest {
 		assertTrue(appBurst[7] <= 0.501, "Non-burst L_UA must remain strictly capped at <= 0.5 deg/s, got ${appBurst[7]}")
 
 		// 3. whCalm (< 25 calm frames with wHmd <= 180 deg/s) must skip dCh (infCh = 0.0) instead of accepting violent spins!
-		val strapSpin = OnlineStrapSelfID()
+		val strapSpin = OnlineTrackerPositionEstimator()
 		val ahSpin = AutoHeadingRecovery(strapSpin)
 		val qId = Array(9) { Quaternion.IDENTITY }
 		val aSpin = DoubleArray(27)
@@ -320,7 +320,7 @@ class Round2AuditFixesTest {
 	@Test
 	fun testBug4_SixTrackerPersistenceNoHipDoubleCountAndActiveOnlyOriMedZf(@TempDir tmpDir: Path) {
 		// 1. 6-tracker persistence roundtrip (HIP->CHEST + 4 legs = 5 edges)
-		val strap6 = OnlineStrapSelfID()
+		val strap6 = OnlineTrackerPositionEstimator()
 		strap6.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 		assertEquals(5, strap6.activeEdgeCount())
 		val exported6 = strap6.exportOffsetsMap()
@@ -336,7 +336,7 @@ class Round2AuditFixesTest {
 		}
 		val reloaded = IkHeadingConfigManager(tmpDir.resolve("ik_heading_6t.yml")).load()
 		assertEquals(5, reloaded.savedStrapOffsets.size, "6-tracker savedStrapOffsets must survive YAML reload")
-		val strap6Reload = OnlineStrapSelfID()
+		val strap6Reload = OnlineTrackerPositionEstimator()
 		strap6Reload.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 		assertTrue(strap6Reload.loadWarmStart(reloaded.savedStrapOffsets), "6-tracker loadWarmStart must succeed")
 		strap6Reload.onMountingOrFullReset()
@@ -446,12 +446,12 @@ class Round2AuditFixesTest {
 		val postIdx = sl.t.indices.filter { sl.rc[it] >= 2 }
 		assertTrue(postIdx.size > 5000)
 
-		fun applyNikkiPriors(id: OnlineStrapSelfID) {
+		fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
 			id.setNominalPriors(0.19991, 0.19991, 0.18464, 0.041122817, 0.41781, 0.50828, 0.31701, 0.26, 0.35)
 		}
 
 		// Cold-learn true offsets on 105837
-		val cold = OnlineStrapSelfID()
+		val cold = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(cold)
 		cold.onMountingOrFullReset()
 		val p3 = DoubleArray(3)
@@ -469,7 +469,7 @@ class Round2AuditFixesTest {
 		val trueOffsets = cold.exportOffsetsMap()
 
 		// 1. Per-edge trust clear: fail E4 verification, then trigger a 2nd onMountingOrFullReset() -> E4 MUST NOT be re-trusted!
-		val nonRetrust = OnlineStrapSelfID()
+		val nonRetrust = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(nonRetrust)
 		val shifted = LinkedHashMap(trueOffsets)
 		val origE4 = trueOffsets["L_TH->L_SH"]!!
@@ -495,7 +495,7 @@ class Round2AuditFixesTest {
 		}
 		assertTrue(failedIdx > 0, "E4 must fail unweighted verification")
 		assertTrue(
-			nonRetrust.getLastVerifyMinEig(4) >= OnlineStrapSelfID.VERIFY_MIN_EIG,
+			nonRetrust.getLastVerifyMinEig(4) >= OnlineTrackerPositionEstimator.VERIFY_MIN_EIG,
 			"Verification must wait for verMinEig >= 12.0, got ${nonRetrust.getLastVerifyMinEig(4)}",
 		)
 		// Immediately press Mounting Reset a 2nd time before E4 re-learns -> E4 MUST stay untrusted (false), while other 7 stay trusted!
@@ -505,7 +505,7 @@ class Round2AuditFixesTest {
 
 		// 2. Post-GREEN multi-bout slip monitor: lock 8/8 GREEN, then inject a mid-session 15 cm Y slip on E4
 		//    and replay 105837 twice -> 2 separated bouts (>= 10 s) must detect slip, expose suspectedSlipEdges, and re-learn!
-		val slipId = OnlineStrapSelfID()
+		val slipId = OnlineTrackerPositionEstimator()
 		applyNikkiPriors(slipId)
 		assertTrue(slipId.loadWarmStart(trueOffsets))
 		slipId.onMountingOrFullReset()
@@ -524,7 +524,7 @@ class Round2AuditFixesTest {
 		assertTrue(slipId.lastSnapshot.suspectedSlipEdges.isEmpty(), "0 false slip triggers expected on unchanged 105837")
 
 		// Simulate a physical mid-session +15 cm shin strap slip on L_SHIN (equivalent to shifting locked uHat[4] by 15 cm)
-		val uHatFld = OnlineStrapSelfID::class.java.getDeclaredField("uHat").apply { isAccessible = true }
+		val uHatFld = OnlineTrackerPositionEstimator::class.java.getDeclaredField("uHat").apply { isAccessible = true }
 
 		@Suppress("UNCHECKED_CAST")
 		val uHatArr = uHatFld.get(slipId) as Array<DoubleArray>
@@ -573,7 +573,7 @@ class Round2AuditFixesTest {
 		// 3. Verify 0 false slip triggers on real 025130 Seg 1+2 (with chest hand-pokes & thigh wiggles!)
 		if (REC_025130.exists()) {
 			val slPoke = Session10HardeningTest.loadSlimebinSlice(REC_025130, 0.0, 780.0, stride = 3)
-			val seg0 = OnlineStrapSelfID()
+			val seg0 = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(seg0)
 			seg0.onMountingOrFullReset()
 			for (i in 1 until slPoke.t.size) {
@@ -584,7 +584,7 @@ class Round2AuditFixesTest {
 				p3[2] = slPoke.pHmd[i].z.toDouble()
 				seg0.stepDirectGuarded(dt, slPoke.aWorldAll[i], slPoke.rAdjAll[i], p3, slPoke.qHmd[i])
 			}
-			val pokeId = OnlineStrapSelfID()
+			val pokeId = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(pokeId)
 			assertTrue(pokeId.loadWarmStart(seg0.exportOffsetsMap()))
 			pokeId.onMountingOrFullReset()

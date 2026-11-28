@@ -23,7 +23,7 @@ import kotlin.math.sqrt
  * Pure-Kotlin, zero-DLL, strictly non-feedback Fused Auto-Heading Recovery.
  *
  * Combines:
- *  - Kinematic causal SVF4 (`OnlineStrapSelfID`: filtered bone accelerations, strap moments, and head-relative closure)
+ *  - Kinematic causal SVF4 (`OnlineTrackerPositionEstimator`: filtered bone accelerations, strap moments, and head-relative closure)
  *  - Stateless 5 Hz orientation-only neural estimator (`AutoHeadingOriKotlinNet`) on a single `Thread.MIN_PRIORITY`
  *    background daemon worker (`AutoHeading-Worker`) at 0.5 Hz (every 2 seconds)
  *  - Pure physical Upright + Non-Impact Gate (`0.00 deg` on kneeling, sitting, bends, cat-cow, crouch)
@@ -31,7 +31,7 @@ import kotlin.math.sqrt
  *  - Rate-limited `<= 0.5 deg/s` non-feedback yaw state applied only downstream of raw/adjusted inputs
  */
 class AutoHeadingRecovery(
-	private val strapId: OnlineStrapSelfID,
+	private val trackerPositionEstimator: OnlineTrackerPositionEstimator,
 	private val net: AutoHeadingOriKotlinNet? = loadNetSafely(),
 ) {
 
@@ -108,7 +108,7 @@ class AutoHeadingRecovery(
 		const val MHE_GAIN = 0.12
 		const val MIN_EDGE_INFO = 180.0
 		const val UPRIGHT_FRAC_MIN = 0.45
-		const val MAX_PACKET_AGE_MS = OnlineStrapSelfID.MAX_AGE_MS
+		const val MAX_PACKET_AGE_MS = OnlineTrackerPositionEstimator.MAX_AGE_MS
 		const val COM_DELTA_HUB = 0.15
 		const val COM_MAG_THRESH = 0.10
 		const val COM_MIN_FRAMES = 75
@@ -393,7 +393,7 @@ class AutoHeadingRecovery(
 					if (bestU < 0) break
 					visited[bestU] = true
 
-					for (ed in OnlineStrapSelfID.ALL_EDGES) {
+					for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 						val e = ed.index
 						if (e >= nEdgeSlots || !edgeOk[e]) continue
 						val p = ed.parent
@@ -434,7 +434,7 @@ class AutoHeadingRecovery(
 					for (k in 0 until NUM_IMUS) {
 						if (!isFree[k]) hMat[k * NUM_IMUS + k] = 1.0
 					}
-					for (ed in OnlineStrapSelfID.ALL_EDGES) {
+					for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 						val e = ed.index
 						if (e >= nEdgeSlots || !edgeOk[e]) continue
 						val p = ed.parent
@@ -1195,7 +1195,7 @@ class AutoHeadingRecovery(
 				}
 
 				// 2. SVF4 kinematic edges connecting anchored components (including simultaneous E8 HIP<->CHEST)
-				for (ed in OnlineStrapSelfID.ALL_EDGES) {
+				for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 					val e = ed.index
 					if (e >= nEdges || svfEdgeW[e] <= 0.0) continue
 					val p = ed.parent
@@ -1520,7 +1520,7 @@ class AutoHeadingRecovery(
 			hasLeftArm = leftArm
 			hasRightArm = rightArm
 		}
-		strapId.setActiveTopology(waist, leftArm, rightArm)
+		trackerPositionEstimator.setActiveTopology(waist, leftArm, rightArm)
 	}
 
 	fun getAppliedYawRad(imuIdx: Int): Float = if (isApplyingLive()) appliedYawRad[imuIdx] else 0f
@@ -1753,7 +1753,7 @@ class AutoHeadingRecovery(
 		val rHand = skeleton.rightHandTracker
 
 		// Never ingest or slew AutoHeading before a clean Mounting/Full reset or while active IMUs await reset
-		if (!strapId.hasCleanReset ||
+		if (!trackerPositionEstimator.hasCleanReset ||
 			pelvis.needReset ||
 			(hasSeparateWaist && waist.needReset) ||
 			chest.needReset ||
@@ -1799,12 +1799,12 @@ class AutoHeadingRecovery(
 		if (!pausedForCalibration) elapsedSinceResetS += dtStand
 		val ph = head.position
 		val qh = head.getRotation()
-		val rChY = strapId.rAdjLatest[2 * 9 + 4]
-		val rHipY = strapId.rAdjLatest[0 * 9 + 4]
-		val rLthY = strapId.rAdjLatest[3 * 9 + 4]
-		val rRthY = strapId.rAdjLatest[4 * 9 + 4]
-		val rLshY = strapId.rAdjLatest[5 * 9 + 4]
-		val rRshY = strapId.rAdjLatest[6 * 9 + 4]
+		val rChY = trackerPositionEstimator.rAdjLatest[2 * 9 + 4]
+		val rHipY = trackerPositionEstimator.rAdjLatest[0 * 9 + 4]
+		val rLthY = trackerPositionEstimator.rAdjLatest[3 * 9 + 4]
+		val rRthY = trackerPositionEstimator.rAdjLatest[4 * 9 + 4]
+		val rLshY = trackerPositionEstimator.rAdjLatest[5 * 9 + 4]
+		val rRshY = trackerPositionEstimator.rAdjLatest[6 * 9 + 4]
 		updateStandingHmdY(ph, qh, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
 
 		// 5 Hz orientation buffer capture
@@ -1830,17 +1830,17 @@ class AutoHeadingRecovery(
 			)
 		}
 
-		// 25 Hz SVF4 buffer capture (reusing OnlineStrapSelfID's filtered a_f, K_f, ah_f and < 1 Hz CoM signals)
-		if (strapId.svfValid && (last25HzNs == 0L || (nowNs - last25HzNs) >= 39_000_000L)) {
+		// 25 Hz SVF4 buffer capture (reusing OnlineTrackerPositionEstimator's filtered a_f, K_f, ah_f and < 1 Hz CoM signals)
+		if (trackerPositionEstimator.svfValid && (last25HzNs == 0L || (nowNs - last25HzNs) >= 39_000_000L)) {
 			last25HzNs = nowNs
-			val acx = strapId.aF[2 * 3 + 0]
-			val acy = strapId.aF[2 * 3 + 1]
-			val acz = strapId.aF[2 * 3 + 2]
+			val acx = trackerPositionEstimator.aF[2 * 3 + 0]
+			val acy = trackerPositionEstimator.aF[2 * 3 + 1]
+			val acz = trackerPositionEstimator.aF[2 * 3 + 2]
 			val acMag = sqrt(acx * acx + acy * acy + acz * acz)
 			val upright = isUprightPosture(ph.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
 				(acMag <= 3.2) &&
 				(abs(acy) <= 2.8)
-			push25HzSvfFrame(strapId.aF, strapId.kF, strapId.ahF, upright, strapId.hmdInstOmegaDegS)
+			push25HzSvfFrame(trackerPositionEstimator.aF, trackerPositionEstimator.kF, trackerPositionEstimator.ahF, upright, trackerPositionEstimator.hmdInstOmegaDegS)
 		}
 	}
 
@@ -1859,12 +1859,12 @@ class AutoHeadingRecovery(
 		push25Hz: Boolean,
 		dtS: Double,
 	) {
-		val rChY = strapId.rAdjLatest[2 * 9 + 4]
-		val rHipY = strapId.rAdjLatest[0 * 9 + 4]
-		val rLthY = strapId.rAdjLatest[3 * 9 + 4]
-		val rRthY = strapId.rAdjLatest[4 * 9 + 4]
-		val rLshY = strapId.rAdjLatest[5 * 9 + 4]
-		val rRshY = strapId.rAdjLatest[6 * 9 + 4]
+		val rChY = trackerPositionEstimator.rAdjLatest[2 * 9 + 4]
+		val rHipY = trackerPositionEstimator.rAdjLatest[0 * 9 + 4]
+		val rLthY = trackerPositionEstimator.rAdjLatest[3 * 9 + 4]
+		val rRthY = trackerPositionEstimator.rAdjLatest[4 * 9 + 4]
+		val rLshY = trackerPositionEstimator.rAdjLatest[5 * 9 + 4]
+		val rRshY = trackerPositionEstimator.rAdjLatest[6 * 9 + 4]
 		if (!pausedForCalibration) elapsedSinceResetS += dtS.coerceIn(0.0, 0.25)
 		updateStandingHmdY(pHmd, qHmd, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtS)
 		if (push5Hz) {
@@ -1873,15 +1873,15 @@ class AutoHeadingRecovery(
 				pHmd, qHmd, pLHand, qLHand, pRHand, qRHand,
 			)
 		}
-		if (push25Hz && strapId.svfValid) {
-			val acx = strapId.aF[2 * 3 + 0]
-			val acy = strapId.aF[2 * 3 + 1]
-			val acz = strapId.aF[2 * 3 + 2]
+		if (push25Hz && trackerPositionEstimator.svfValid) {
+			val acx = trackerPositionEstimator.aF[2 * 3 + 0]
+			val acy = trackerPositionEstimator.aF[2 * 3 + 1]
+			val acz = trackerPositionEstimator.aF[2 * 3 + 2]
 			val acMag = sqrt(acx * acx + acy * acy + acz * acz)
 			val upright = isUprightPosture(pHmd.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
 				(acMag <= 3.2) &&
 				(abs(acy) <= 2.8)
-			push25HzSvfFrame(strapId.aF, strapId.kF, strapId.ahF, upright, strapId.hmdInstOmegaDegS)
+			push25HzSvfFrame(trackerPositionEstimator.aF, trackerPositionEstimator.kF, trackerPositionEstimator.ahF, upright, trackerPositionEstimator.hmdInstOmegaDegS)
 		}
 		stepMheDt(dtS)
 	}
@@ -2097,12 +2097,12 @@ class AutoHeadingRecovery(
 			System.arraycopy(af, 0, ringAf, slot * 27, 27)
 			System.arraycopy(kf, 0, ringKf, slot * 81, 81)
 			System.arraycopy(ahf, 0, ringAhf, slot * 3, 3)
-			System.arraycopy(strapId.aComCh, 0, ringAComCh, slot * 3, 3)
-			System.arraycopy(strapId.kComCh, 0, ringKComCh, slot * 9, 9)
-			System.arraycopy(strapId.ahCom, 0, ringAhCom, slot * 3, 3)
+			System.arraycopy(trackerPositionEstimator.aComCh, 0, ringAComCh, slot * 3, 3)
+			System.arraycopy(trackerPositionEstimator.kComCh, 0, ringKComCh, slot * 9, 9)
+			System.arraycopy(trackerPositionEstimator.ahCom, 0, ringAhCom, slot * 3, 3)
 			ringUp[slot] = upright
 			ringWh[slot] = hmdOmegaDegS
-			ringComOk[slot] = strapId.comValid
+			ringComOk[slot] = trackerPositionEstimator.comValid
 			ring25Write++
 			if (ring25Count < RING_25HZ_CAP) ring25Count++
 
@@ -2505,7 +2505,7 @@ class AutoHeadingRecovery(
 				// Preserve local edge-relative SVF4 veto even behind a weakly-excited or masked node without blaming CHEST on torso chords.
 				// Shield moderate/same-sign 90 s veto latch during sustained sideways gaze (> 25 deg |HMD - CHEST|),
 				// while keeping the instantaneous single-cycle edgeLocalOppose guard active on the current step.
-				for (ed in OnlineStrapSelfID.ALL_EDGES) {
+				for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 					if (!isEdgeActiveForTopology(ed.index, dropWaistSnap, dropLeftArmSnap, dropRightArmSnap)) continue
 					if (ed.index == IkDefaults.EDGE_HIP_CHEST_DIRECT && !dropWaistSnap && svf.edgeOk[0]) continue
 					if (ed.index < svf.edgeOk.size && svf.edgeOk[ed.index]) {
@@ -2802,7 +2802,7 @@ class AutoHeadingRecovery(
 		up: BooleanArray,
 	): ComAlignResult {
 		if (n25 < COM_MIN_FRAMES) return ComAlignResult(false, 0.0, 0.0, 0.0)
-		val uch = strapId.uChHat
+		val uch = trackerPositionEstimator.uChHat
 		var k = 0
 		for (i in 0 until n25) {
 			if (!up[i] || !wsComOk[i] || wsWh[i] > 180.0) continue
@@ -2873,9 +2873,9 @@ class AutoHeadingRecovery(
 		val acZ = wsAcZ
 		val u6 = wsU6
 
-		for (ed in OnlineStrapSelfID.ALL_EDGES) {
+		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 			if (!isEdgeActiveForTopology(ed.index, dropWaist, dropLeftArm, dropRightArm)) continue
-			strapId.copyEdgeU(ed.index, u6)
+			trackerPositionEstimator.copyEdgeU(ed.index, u6)
 			val upx = u6[0]
 			val upy = u6[1]
 			val upz = u6[2]
@@ -2919,7 +2919,7 @@ class AutoHeadingRecovery(
 
 		// CHEST(2) -> HEAD: strictly require >= 25 calm upright frames (wHmd <= 180 deg/s) when wh is supplied;
 		// never silently fall back to violent > 180 deg/s head spins!
-		val uch = strapId.uChHat
+		val uch = trackerPositionEstimator.uChHat
 		val dCh: Double
 		val infCh: Double
 		if (wh != null) {
@@ -3077,23 +3077,23 @@ class AutoHeadingRecovery(
 
 	/**
 	 * Shared strictly-downstream coordinator: applies AutoHeading yaw to direct tracker bones,
-	 * optionally runs causal [LivePoseDisagreementGuard], and recomputes extended spine/pelvis/knee
+	 * optionally runs causal [HighDisturbanceTrackerFilter], and recomputes extended spine/pelvis/knee
 	 * models using the stabilized rotations so downstream IK sees consistent cleaned bones.
 	 */
 	@JvmOverloads
-	fun applyDownstreamWithPoseGuard(
+	fun applyDownstreamWithDisturbanceFilter(
 		skeleton: HumanSkeleton,
-		poseGuard: LivePoseDisagreementGuard,
-		strapSelfId: OnlineStrapSelfID? = null,
+		disturbanceFilter: HighDisturbanceTrackerFilter,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 		nowNs: Long = System.nanoTime(),
-		runPoseGuard: Boolean = true,
+		runDisturbanceFilter: Boolean = true,
 	) {
 		if (skeleton.getPauseTracking()) return
 		val ahApplied = applyDownstreamBonesOnly(skeleton)
-		if (runPoseGuard) {
-			poseGuard.update(skeleton, strapSelfId, this, nowNs)
+		if (runDisturbanceFilter) {
+			disturbanceFilter.update(skeleton, trackerPositionEstimator, this, nowNs)
 		}
-		if (ahApplied || poseGuard.latestDampedCount > 0) {
+		if (ahApplied || disturbanceFilter.latestDampedCount > 0) {
 			val zero = Quaternion.IDENTITY
 			val useAh = ahApplied && isApplyingLive()
 			skeleton.recomputeExtendedModelsPostAutoHeading(
@@ -3104,7 +3104,7 @@ class AutoHeadingRecovery(
 				qRightThighYaw = if (useAh) getYawQuat(4) else zero,
 				qLeftShinYaw = if (useAh) getYawQuat(5) else zero,
 				qRightShinYaw = if (useAh) getYawQuat(6) else zero,
-				poseGuard = if (poseGuard.latestDampedCount > 0) poseGuard else null,
+				disturbanceFilter = if (disturbanceFilter.latestDampedCount > 0) disturbanceFilter else null,
 			)
 		}
 	}
@@ -3112,7 +3112,7 @@ class AutoHeadingRecovery(
 	/**
 	 * Applies AutoHeading yaw strictly to direct tracker-driven bones and returns `true`
 	 * if any yaw delta was non-zero, letting the caller run extended model recomputation
-	 * AFTER downstream [LivePoseDisagreementGuard].
+	 * AFTER downstream [HighDisturbanceTrackerFilter].
 	 */
 	internal fun applyDownstreamBonesOnly(skeleton: HumanSkeleton): Boolean {
 		if (!isApplyingLive() || skeleton.getPauseTracking()) return false

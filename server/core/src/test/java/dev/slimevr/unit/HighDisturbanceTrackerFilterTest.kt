@@ -4,9 +4,9 @@ import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
+import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.LivePoseDisagreementGuard
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -30,7 +30,7 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class LivePoseDisagreementGuardTest {
+class HighDisturbanceTrackerFilterTest {
 
 	companion object {
 		private const val RAD_TO_DEG = 180.0 / PI
@@ -79,9 +79,9 @@ class LivePoseDisagreementGuardTest {
 			SkeletonConfigOffsets.SHOULDERS_DISTANCE to 0.10f,
 		)
 
-		private fun trainStrapOnSlice(file: File, t0: Double, t1: Double, stride: Int = 2): OnlineStrapSelfID {
+		private fun trainStrapOnSlice(file: File, t0: Double, t1: Double, stride: Int = 2): OnlineTrackerPositionEstimator {
 			val cal = Session10HardeningTest.loadSlimebinSlice(file, t0, t1, stride = stride)
-			val strap = OnlineStrapSelfID()
+			val strap = OnlineTrackerPositionEstimator()
 			strap.setHeadNeckOffsets(NIKKI_PROPORTIONS_12[0], NIKKI_PROPORTIONS_12[1])
 			strap.setNominalPriors(
 				upperChestLen = NIKKI_PROPORTIONS_12[2],
@@ -215,8 +215,8 @@ class LivePoseDisagreementGuardTest {
 		val slPush = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 210.0, 440.0, stride = 1)
 		val slClean3 = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 610.0, 661.0, stride = 1)
 
-		val strap = OnlineStrapSelfID()
-		val guard = LivePoseDisagreementGuard()
+		val strap = OnlineTrackerPositionEstimator()
+		val guard = HighDisturbanceTrackerFilter()
 		val freshAll = BooleanArray(9) { true }
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)
@@ -257,7 +257,7 @@ class LivePoseDisagreementGuardTest {
 				hasSeparateWaistFlag = true,
 				hasLeftArmFlag = true,
 				hasRightArmFlag = true,
-				strapSelfId = strap,
+				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
 			)
 			guard.copyWeights(wBuf)
@@ -306,7 +306,7 @@ class LivePoseDisagreementGuardTest {
 				qHmd = slClean3.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = slClean3.aWorldAll[k],
-				strapSelfId = strap,
+				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
 			)
 			guard.copyWeights(wBuf)
@@ -321,7 +321,7 @@ class LivePoseDisagreementGuardTest {
 		}
 
 		println(
-			"[LivePoseDisagreementGuardTest] 231106: " +
+			"[HighDisturbanceTrackerFilterTest] 231106: " +
 				"Burst1 CH vs WA p95=${"%.1f".format(rawB1P95)}->${"%.1f".format(estB1P95)} deg (${"%.1f".format(cutB1Pct)}% cut), " +
 				"Burst2 p95=${"%.1f".format(rawB2P95)}->${"%.1f".format(estB2P95)} deg (${"%.1f".format(cutB2Pct)}% cut), " +
 				"minW=${"%.3f".format(minWPush)}, tailMinW=${"%.3f".format(tailMinW)}, " +
@@ -342,7 +342,7 @@ class LivePoseDisagreementGuardTest {
 		// rc == 2 continuously from 277.392 s through 773.5 s
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_025130, 285.0, 560.0, stride = 1)
 		val strap = trainStrapOnSlice(FILE_025130, 5.0, 248.0)
-		val guard = LivePoseDisagreementGuard()
+		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)
 
@@ -379,7 +379,7 @@ class LivePoseDisagreementGuardTest {
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
-				strapSelfId = strap,
+				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
 			)
 			guard.copyWeights(wBuf)
@@ -405,7 +405,7 @@ class LivePoseDisagreementGuardTest {
 		val estChP95 = percentile(estCh, 95.0)
 
 		println(
-			"[LivePoseDisagreementGuardTest] 025130: " +
+			"[HighDisturbanceTrackerFilterTest] 025130: " +
 				"L_TH wiggle p95=${"%.1f".format(rawLthP95)}->${"%.1f".format(estLthP95)} deg (minW=${"%.3f".format(minWLth)}), " +
 				"CHEST poke1 p95=${"%.1f".format(rawChP95)}->${"%.1f".format(estChP95)} deg (minW=${"%.3f".format(minWCh)})",
 		)
@@ -419,8 +419,8 @@ class LivePoseDisagreementGuardTest {
 	@Test
 	fun test031027DriftedSitFalseTriggerImmunity() {
 		assumeTrue(FILE_031027.exists(), "Local recording missing: ${FILE_031027.path}")
-		// Train OnlineStrapSelfID with live upright+HMD guard (stepDirectGuarded) matching live VR session ingestion
-		val strap = OnlineStrapSelfID()
+		// Train OnlineTrackerPositionEstimator with live upright+HMD guard (stepDirectGuarded) matching live VR session ingestion
+		val strap = OnlineTrackerPositionEstimator()
 		strap.setHeadNeckOffsets(NIKKI_PROPORTIONS_12[0], NIKKI_PROPORTIONS_12[1])
 		strap.setNominalPriors(
 			upperChestLen = NIKKI_PROPORTIONS_12[2],
@@ -446,7 +446,7 @@ class LivePoseDisagreementGuardTest {
 		strap.onYawReset()
 
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_031027, 815.0, 900.0, stride = 1)
-		val guard = LivePoseDisagreementGuard()
+		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val dBuf = DoubleArray(9)
 		val aBuf = DoubleArray(9)
@@ -473,7 +473,7 @@ class LivePoseDisagreementGuardTest {
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
-				strapSelfId = strap,
+				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
 			)
 			guard.copyWeights(wBuf)
@@ -499,7 +499,7 @@ class LivePoseDisagreementGuardTest {
 		}
 
 		println(
-			"[LivePoseDisagreementGuardTest] 031027 SitOnset2 [876..895 s]: " +
+			"[HighDisturbanceTrackerFilterTest] 031027 SitOnset2 [876..895 s]: " +
 				"samples=$sitOnsetSamples, trig(<0.85)=$sitOnsetTriggers, minW=${"%.3f".format(sitMinW)} (at t=${"%.2f".format(worstT)} node=$worstK), " +
 				"maxD=${"%.3f".format(maxD)} maxA=${"%.3f".format(maxA)} maxCone=${"%.2f".format(maxC)} maxZsp=${"%.2f".format(maxZ)} maxDelta=${"%.2f".format(sitMaxDelta)} deg",
 		)
@@ -511,10 +511,10 @@ class LivePoseDisagreementGuardTest {
 	@Test
 	fun test105837CleanWalkParity() {
 		assumeTrue(FILE_105837.exists(), "Local recording missing: ${FILE_105837.path}")
-		// Pre-train OnlineStrapSelfID on Walk1 [15..115 s] matching live VR & corpus calibration, then run [145..266 s]
+		// Pre-train OnlineTrackerPositionEstimator on Walk1 [15..115 s] matching live VR & corpus calibration, then run [145..266 s]
 		val strap = trainStrapOnSlice(FILE_105837, 15.0, 115.0)
 		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_105837, 145.0, 266.0, stride = 1)
-		val guard = LivePoseDisagreementGuard()
+		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)
 		val deltas = ArrayList<Double>(sl.t.size * 9)
@@ -546,7 +546,7 @@ class LivePoseDisagreementGuardTest {
 				qHmd = sl.qHmd[k],
 				qImu9 = qArr,
 				aWorld9x3 = sl.aWorldAll[k],
-				strapSelfId = strap,
+				trackerPositionEstimator = strap,
 				proportions12 = NIKKI_PROPORTIONS_12,
 			)
 			guard.copyWeights(wBuf)
@@ -576,7 +576,7 @@ class LivePoseDisagreementGuardTest {
 		val trigPct = 100.0 * triggers / max(totalNodeFrames, 1)
 		val p95Deg = percentile(deltas, 95.0)
 		println(
-			"[LivePoseDisagreementGuardTest] 105837 Clean Walk [152..266 s]: " +
+			"[HighDisturbanceTrackerFilterTest] 105837 Clean Walk [152..266 s]: " +
 				"trig=$triggers/$totalNodeFrames (${"%.3f".format(trigPct)}%), p95Delta=${"%.4f".format(p95Deg)} deg, " +
 				"minW=${"%.3f".format(worstW)} (t=${"%.2f".format(worstT)} k=$worstK), maxD=${"%.3f".format(maxD)} maxA=${"%.3f".format(maxA)} maxC=${"%.2f".format(maxC)} maxZsp=${"%.2f".format(maxZ)}",
 		)
@@ -614,7 +614,7 @@ class LivePoseDisagreementGuardTest {
 		}
 
 		// Clean baseline trajectory
-		val cleanGuard = LivePoseDisagreementGuard()
+		val cleanGuard = HighDisturbanceTrackerFilter()
 		val cleanVA = Array(nSteps) { DoubleArray(27) }
 		for (s in 0 until nSteps) {
 			val (ph, qArr, a) = buildInput(s, -1)
@@ -626,7 +626,7 @@ class LivePoseDisagreementGuardTest {
 		val pertVA = DoubleArray(27)
 		var maxSelfDiffGlobal = 0.0
 		for (node in 0 until 9) {
-			val g = LivePoseDisagreementGuard()
+			val g = HighDisturbanceTrackerFilter()
 			var maxNodeDiff = 0.0
 			for (s in 0 until nSteps) {
 				val (ph, qArr, a) = buildInput(s, node)
@@ -643,7 +643,7 @@ class LivePoseDisagreementGuardTest {
 			maxSelfDiffGlobal = max(maxSelfDiffGlobal, maxNodeDiff)
 			assertTrue(maxNodeDiff < 1e-12, "DAG self-feedback leak on node $node: $maxNodeDiff m/s (must be 0.000000)")
 		}
-		println("[LivePoseDisagreementGuardTest] Zero DAG self-feedback verified across all 9/9 nodes: maxDiff=$maxSelfDiffGlobal m/s")
+		println("[HighDisturbanceTrackerFilterTest] Zero DAG self-feedback verified across all 9/9 nodes: maxDiff=$maxSelfDiffGlobal m/s")
 	}
 
 	@Test
@@ -655,7 +655,7 @@ class LivePoseDisagreementGuardTest {
 		val axHp = Vector3(0f, 0.2f, 1f).unit()
 
 		for ((targetNode, axisVec) in listOf(2 to axZ, 3 to axLth, 0 to axHp)) { // CHEST, L_THIGH, HIP
-			val g = LivePoseDisagreementGuard()
+			val g = HighDisturbanceTrackerFilter()
 			var minHoldW = 1.0
 			val holdDeltas = ArrayList<Double>()
 			var releaseW = 0.0
@@ -715,7 +715,7 @@ class LivePoseDisagreementGuardTest {
 			}
 			val holdMed = percentile(holdDeltas, 50.0)
 			println(
-				"[LivePoseDisagreementGuardTest] Motionless +55 deg squish node=$targetNode: " +
+				"[HighDisturbanceTrackerFilterTest] Motionless +55 deg squish node=$targetNode: " +
 					"minHoldW=${"%.3f".format(minHoldW)}, holdMedErr=${"%.2f".format(holdMed)} deg, releaseW(t=+3s)=${"%.3f".format(releaseW)}",
 			)
 			assertTrue(minHoldW < 0.10, "Node $targetNode should damp strongly on +55 deg squish (got minW=$minHoldW)")
@@ -787,14 +787,14 @@ class LivePoseDisagreementGuardTest {
 				maxErrMm = max(maxErrMm, maxSkeletonBoneStretchMm(skel, includeUpperArms))
 			}
 
-			val wChest = mgr.poseDisagreementGuard.getSlotWeight(2)
-			val wLth = mgr.poseDisagreementGuard.getSlotWeight(3)
+			val wChest = mgr.highDisturbanceFilter.getSlotWeight(2)
+			val wLth = mgr.highDisturbanceFilter.getSlotWeight(3)
 			val chestBoneActual = (skel.chestBone.getGlobalRotation() * skel.chestBone.rotationOffset.inv()).unit()
 			val chestBoneErrFromCleanDeg = quatGeodesicDeg(chestBoneActual, Quaternion.IDENTITY)
 			val kneeActual = (skel.leftKneeTrackerBone.getGlobalRotation() * skel.leftKneeTrackerBone.rotationOffset.inv()).unit()
 			val kneeDeltaVsRawDeg = quatGeodesicDeg(kneeActual, qPoke55)
 
-			// Hard Law #4 check: raw trackers never mutated by PoseGuard
+			// Hard Law #4 check: raw trackers never mutated by HighDisturbanceTrackerFilter
 			assertTrue(quatGeodesicDeg(tChest.getRotation(), qPoke55) < 1e-4, "$name Hard Law #4 violated on raw chest tracker")
 			assertTrue(quatGeodesicDeg(tLTh.getRotation(), qPoke55) < 1e-4, "$name Hard Law #4 violated on raw thigh tracker")
 			assertTrue(maxErrMm < 0.001, "$name Hard Law #1 bone stretch violation: $maxErrMm mm")
@@ -803,11 +803,11 @@ class LivePoseDisagreementGuardTest {
 			assertTrue(chestBoneErrFromCleanDeg < 20.0, "$name chestBone must stay close to clean upright (< 20 deg, got $chestBoneErrFromCleanDeg)")
 			assertTrue(kneeDeltaVsRawDeg > 15.0, "$name extended leftKneeTrackerBone must reflect damped thigh, not raw poke (diff=$kneeDeltaVsRawDeg deg)")
 			if (includeControllers) {
-				assertEquals(1.0, mgr.poseDisagreementGuard.getSlotWeight(7), 1e-6, "Controller-tracked L_UA must remain untouched by PoseGuard")
-				assertEquals(1.0, mgr.poseDisagreementGuard.getSlotWeight(8), 1e-6, "Controller-tracked R_UA must remain untouched by PoseGuard")
+				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(7), 1e-6, "Controller-tracked L_UA must remain untouched by HighDisturbanceTrackerFilter")
+				assertEquals(1.0, mgr.highDisturbanceFilter.getSlotWeight(8), 1e-6, "Controller-tracked R_UA must remain untouched by HighDisturbanceTrackerFilter")
 			}
 			println(
-				"[LivePoseDisagreementGuardTest] Topology $name: maxBoneErr=${"%.6f".format(maxErrMm)} mm, " +
+				"[HighDisturbanceTrackerFilterTest] Topology $name: maxBoneErr=${"%.6f".format(maxErrMm)} mm, " +
 					"wCH=${"%.3f".format(wChest)}, wLTH=${"%.3f".format(wLth)}, chestBoneErr=${"%.2f".format(chestBoneErrFromCleanDeg)} deg, kneeDiffVsRaw=${"%.2f".format(kneeDeltaVsRawDeg)} deg",
 			)
 		}
@@ -851,14 +851,14 @@ class LivePoseDisagreementGuardTest {
 			nowNs += 5_000_000L
 			setQuietStandingPose(tHead, tImus, chestPitchRad = qSmash, lThighPitchRad = qSmash)
 			skel.updatePose(nowNs)
-			assertEquals(0, mgr.poseDisagreementGuard.latestDampedCount)
-			assertFalse(mgr.poseDisagreementGuard.isActive)
+			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
+			assertFalse(mgr.highDisturbanceFilter.isActive)
 			val dCh = quatGeodesicDeg(skel.chestBone.getGlobalRotation(), qChestFrozen)
 			val dTh = quatGeodesicDeg(skel.leftUpperLegBone.getGlobalRotation(), qThighFrozen)
 			assertTrue(dCh < 1e-4 && dTh < 1e-4, "Paused body bones moved: chest=$dCh deg, thigh=$dTh deg")
 		}
 
-		// Restore clean pose and unpause -> PoseGuard resets cleanly with zero stuck hold
+		// Restore clean pose and unpause -> HighDisturbanceTrackerFilter resets cleanly with zero stuck hold
 		setQuietStandingPose(tHead, tImus)
 		skel.setPauseTracking(false, "junit")
 		repeat(10) {
@@ -866,17 +866,17 @@ class LivePoseDisagreementGuardTest {
 			setQuietStandingPose(tHead, tImus)
 			skel.updatePose(nowNs)
 		}
-		assertEquals(1.0, mgr.poseDisagreementGuard.latestMinW, 1e-6)
-		assertEquals(0, mgr.poseDisagreementGuard.latestDampedCount)
+		assertEquals(1.0, mgr.highDisturbanceFilter.latestMinW, 1e-6)
+		assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 
 		// Verify disabled mode short-circuit leaves pose untouched even under +65 deg
 		mgr.updateConfigPatch(poseDisagreementGuardEnabled = false)
 		nowNs += 5_000_000L
 		setQuietStandingPose(tHead, tImus, chestPitchRad = qSmash)
 		skel.updatePose(nowNs)
-		assertFalse(mgr.poseDisagreementGuard.enabled)
-		assertFalse(mgr.poseDisagreementGuard.isActive)
-		assertEquals(0, mgr.poseDisagreementGuard.latestDampedCount)
+		assertFalse(mgr.highDisturbanceFilter.enabled)
+		assertFalse(mgr.highDisturbanceFilter.isActive)
+		assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 		mgr.shutdown()
 	}
 }

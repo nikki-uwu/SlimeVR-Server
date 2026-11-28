@@ -5,7 +5,7 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -120,9 +120,9 @@ class Session020547BugfixTest {
 			assertEquals(-0.5 * chestLen, chFallback.localOffsetMeters[1], 1e-4)
 
 			// 2. Learned warm-start offsets: WAIST->CHEST u_c.y = -0.125 m (12.5 cm above waist-chest joint)
-			val offsets = LinkedHashMap(mgr.strapSelfId.exportOffsetsMap())
+			val offsets = LinkedHashMap(mgr.trackerPositionEstimator.exportOffsetsMap())
 			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, 0.0, -0.125, 0.100)
-			assertTrue(mgr.strapSelfId.loadWarmStart(offsets))
+			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
 
 			val snapLearned = mgr.forceRefreshSnapshot()
 			val chLearned = snapLearned.trackerVisuals.first { it.bodyPart == "CHEST" }
@@ -141,9 +141,9 @@ class Session020547BugfixTest {
 	}
 
 	@Test
-	fun testFix2_StrapSelfIdEivGuardAndAnatomicalBoundsOnReal020547SquatsOnly() {
+	fun testFix2_TrackerPositionEstimatorEivGuardAndAnatomicalBoundsOnReal020547SquatsOnly() {
 		// 1. Config validator rejects inverted / in-joint anatomical signs while accepting valid defaults
-		val idValid = OnlineStrapSelfID()
+		val idValid = OnlineTrackerPositionEstimator()
 		val validMap = idValid.exportOffsetsMap()
 		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(validMap))
 
@@ -162,7 +162,7 @@ class Session020547BugfixTest {
 		val slice = Session10HardeningTest.loadSlimebinSlice(REC_020547, 0.0, 45.0, stride = 1)
 		assertTrue(slice.t.size > 1000)
 
-		val id = OnlineStrapSelfID()
+		val id = OnlineTrackerPositionEstimator()
 		id.setNominalPriors(
 			upperChestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
 			chestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),

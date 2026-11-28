@@ -8,7 +8,7 @@ import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -855,7 +855,7 @@ class AnalyticalSmoothSpineTest {
 					val (skel, tMap) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
 					skel.legTweaks.enabled = false
 					skel.ikHeadingManager.autoHeading.setEnabledState(false)
-					skel.ikHeadingManager.strapSelfId.enabled = false
+					skel.ikHeadingManager.trackerPositionEstimator.enabled = false
 
 					val qY = yawY(yDeg)
 					tMap[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.48f, 0f)
@@ -916,7 +916,7 @@ class AnalyticalSmoothSpineTest {
 			val (skel, tMap) = makeSkeletonWithTrackers(positions)
 			skel.legTweaks.enabled = false
 			skel.ikHeadingManager.autoHeading.setEnabledState(false)
-			skel.ikHeadingManager.strapSelfId.enabled = false
+			skel.ikHeadingManager.trackerPositionEstimator.enabled = false
 			skel.analyticalSpine.enabled = true
 
 			val poses = listOf(
@@ -1098,7 +1098,7 @@ class AnalyticalSmoothSpineTest {
 		)
 		skel.legTweaks.enabled = false
 		skel.ikHeadingManager.autoHeading.setEnabledState(false)
-		skel.ikHeadingManager.strapSelfId.enabled = false
+		skel.ikHeadingManager.trackerPositionEstimator.enabled = false
 
 		val qDedUch = (yawY(35.0) * pitchX(-30.0)).unit()
 		tMap[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.20f, -0.25f)
@@ -1140,7 +1140,7 @@ class AnalyticalSmoothSpineTest {
 		val (skelSit, tSit) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
 		skelSit.legTweaks.enabled = false
 		skelSit.ikHeadingManager.autoHeading.setEnabledState(false)
-		skelSit.ikHeadingManager.strapSelfId.enabled = false
+		skelSit.ikHeadingManager.trackerPositionEstimator.enabled = false
 		val expectedSpineSum = skelSit.neckBone.length +
 			skelSit.upperChestBone.length +
 			skelSit.chestBone.length +
@@ -1195,7 +1195,7 @@ class AnalyticalSmoothSpineTest {
 		val (skel214, t214) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
 		skel214.legTweaks.enabled = false
 		skel214.ikHeadingManager.autoHeading.setEnabledState(false)
-		skel214.ikHeadingManager.strapSelfId.enabled = false
+		skel214.ikHeadingManager.trackerPositionEstimator.enabled = false
 
 		var minGainBend = 1.0f
 		var minGainFloor = 1.0f
@@ -1445,7 +1445,7 @@ class AnalyticalSmoothSpineTest {
 
 	@Test
 	fun testP2b_StationaryCleanTargetZeroCreepDisableResetAndCalibrationPauseGuard() {
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val q9 = Array(9) { Quaternion.IDENTITY }
 
@@ -1507,7 +1507,7 @@ class AnalyticalSmoothSpineTest {
 		}
 		// Verify stale-packet Wi-Fi dropout guard (ageMs > 50 ms skips 5 Hz / 25 Hz ingestion cleanly)
 		val (skelWifi, tWifi) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
-		skelWifi.ikHeadingManager.strapSelfId.onMountingOrFullReset(skelWifi)
+		skelWifi.ikHeadingManager.trackerPositionEstimator.onMountingOrFullReset(skelWifi)
 		for (tr in tWifi.values) tr.needReset = false
 		val ahWifi = skelWifi.ikHeadingManager.autoHeading
 		// Stamp LEFT_UPPER_ARM, wait 65 ms (> 50 ms MAX_PACKET_AGE_MS), then stamp all other 9 trackers
@@ -1569,7 +1569,7 @@ class AnalyticalSmoothSpineTest {
 		assertFalse(skel9.ikHeadingManager.shouldPauseStockStayAligned())
 
 		// 4. 9-tracker setup with UNAVAILABLE weights (net == null) -> NOT operational!
-		val ahNoNet = AutoHeadingRecovery(OnlineStrapSelfID(), net = null)
+		val ahNoNet = AutoHeadingRecovery(OnlineTrackerPositionEstimator(), net = null)
 		assertFalse(ahNoNet.isOperational(skel9), "P3: AutoHeading with net=null must NOT report operational")
 	}
 
@@ -1697,7 +1697,7 @@ class AnalyticalSmoothSpineTest {
 		}
 		val hpm = HumanPoseManager(list, NIKKI_OFFSETS)
 		val skel = HumanSkeleton(hpm, list)
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val cal = ContinuousMountingCalibrator()
 
 		// Full live state machine: SETTLING (1.0 s) -> STANDING auto-lock (~1.0 s) -> CAPTURING (squat)
@@ -1807,11 +1807,11 @@ class AnalyticalSmoothSpineTest {
 			(skel.hipBone.getTailPosition() - skel.hipBone.getPosition()).len()
 		assertEquals(expectedSpineSum, segSum, 1e-4f, "6-tracker AnalyticalSmoothSpine must maintain 0.000 mm stretch")
 
-		// 2. OnlineStrapSelfID activates direct HIP->CHEST shortcut edge -> activeEdgeCount == 5!
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		// 2. OnlineTrackerPositionEstimator activates direct HIP->CHEST shortcut edge -> activeEdgeCount == 5!
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		for (tr in trackers.values) tr.dataTick()
 		strap.updateFromSkeleton(skel, System.nanoTime())
-		assertEquals(5, strap.activeEdgeCount(), "6-tracker OnlineStrapSelfID should have 5 active edges (HIP->CHEST direct + 4 leg edges)")
+		assertEquals(5, strap.activeEdgeCount(), "6-tracker OnlineTrackerPositionEstimator should have 5 active edges (HIP->CHEST direct + 4 leg edges)")
 
 		// 3. AutoHeadingRecovery 6-tracker PathProp routes room heading via direct HIP->CHEST (edge 8), arms stay 0.00 deg
 		val ah = AutoHeadingRecovery(strap)

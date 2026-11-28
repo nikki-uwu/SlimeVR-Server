@@ -4,7 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -72,7 +72,7 @@ class UnifiedReplayTest {
 
 	@Test
 	fun testEndToEndUnifiedReplayOnReal105837Session() {
-		val slimebin = OnlineStrapSelfIdTest.REAL_SLIMEBIN_105837
+		val slimebin = OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_105837
 		org.junit.jupiter.api.Assumptions.assumeTrue(slimebin.exists(), "Local recording not present: ${slimebin.path}")
 
 		val offsets = mapOf(
@@ -124,7 +124,7 @@ class UnifiedReplayTest {
 		val allTrackers = listOf(tHead, tLHand, tRHand) + tImus.toList()
 		val hpm = HumanPoseManager(allTrackers, offsets)
 		val skel = HumanSkeleton(hpm, allTrackers)
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		strap.setNominalPriorsFromSkeleton(skel)
 		val ah = AutoHeadingRecovery(strap)
 		val pip = AnalyticalSmoothSpine(skel, autoHeadingProvider = { ah })
@@ -165,8 +165,8 @@ class UnifiedReplayTest {
 				val o = base + 120 + j * 48
 				val qr = Quaternion(bb.getFloat(o + 12), bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8))
 				val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24))
-				OnlineStrapSelfID.quatToRowMajor3x3(qr, rRawAll[k], j * 9)
-				OnlineStrapSelfID.quatToRowMajor3x3(qa, rAdjAll[k], j * 9)
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qr, rRawAll[k], j * 9)
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qa, rAdjAll[k], j * 9)
 				aRawAll[k][j * 3 + 0] = bb.getFloat(o + 32).toDouble()
 				aRawAll[k][j * 3 + 1] = bb.getFloat(o + 36).toDouble()
 				aRawAll[k][j * 3 + 2] = bb.getFloat(o + 40).toDouble()
@@ -255,7 +255,7 @@ class UnifiedReplayTest {
 			phArr[1] = ph.y.toDouble()
 			phArr[2] = ph.z.toDouble()
 
-			// 1. Track 1 SVF4 + Online Strap Self-ID
+			// 1. Track 1 SVF4 + OnlineTrackerPositionEstimator
 			strap.stepDirect(dt, aWorldAll[k], rAdjAll[k], phArr)
 
 			// 2. Track 2b AutoHeading ingestion + periodic inference (every 30s to keep test fast!)

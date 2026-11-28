@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `GET  /api/ik/status`              Current immutable 4 Hz [IkHeadingManager.IkStatusSnapshot] JSON
  *   - `GET  /api/ik/events`              Server-Sent Events (`text/event-stream`) at 4 Hz
  *   - `POST /api/ik/config`              Partial config toggle update -> atomic `ik_heading_config.yml`
- *   - `POST /api/ik/strap/reset`         Cold-reset strap self-ID ("I moved my straps")
+ *   - `POST /api/ik/strap/reset`         Cold-reset online tracker position estimator ("I moved my straps")
  *   - `POST /api/ik/proportions/calibrate` `{"action":"start"|"stop"|"cancel"|"apply"|"dismiss","applyMounting"?:boolean}`
  *   - `POST /api/ik/recorder`            `{"action":"start"|"stop"}`
  *   - `POST /api/ik/mounting`            `{"action":"start"|"stop"|"cancel"}`
@@ -401,9 +401,9 @@ private val FALLBACK_HTML = """
 <h2>SlimeVR Unified IK &amp; Heading Recovery (Localhost Sideband)</h2>
 <div class="card">
   <button onclick="toggle('autoHeadingEnabled')">Toggle Auto-Heading</button>
-  <button onclick="toggle('strapAdaptationEnabled')">Toggle Strap Self-ID</button>
+  <button onclick="toggle('strapAdaptationEnabled')">Toggle Tracker Position Estimator</button>
   <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
-  <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle Pose Disagreement Guard</button>
+  <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle High-Disturbance Tracker Filter</button>
   <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>
 </div>
 <div class="card"><pre id="out">Connecting...</pre></div>

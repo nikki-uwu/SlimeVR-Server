@@ -8,7 +8,7 @@ import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -177,8 +177,8 @@ class Session10HardeningTest {
 						ar[j * 3 + 0] = bb.getFloat(o + 32)
 						ar[j * 3 + 1] = bb.getFloat(o + 36)
 						ar[j * 3 + 2] = bb.getFloat(o + 40)
-						OnlineStrapSelfID.quatToRowMajor3x3(Quaternion(qrw, qrx, qry, qrz).unit(), rr, j * 9)
-						OnlineStrapSelfID.quatToRowMajor3x3(Quaternion(qaw, qax, qay, qaz).unit(), ra, j * 9)
+						OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion(qrw, qrx, qry, qrz).unit(), rr, j * 9)
+						OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion(qaw, qax, qay, qaz).unit(), ra, j * 9)
 					}
 					qRawList.add(qr)
 					qAdjList.add(qa)
@@ -301,13 +301,13 @@ class Session10HardeningTest {
 	}
 
 	@Test
-	fun testP0_1_HmdOnTableGuardsAcrossAutoHeadingRigidPipAndStrapSelfId() {
+	fun testP0_1_HmdOnTableGuardsAcrossAutoHeadingRigidPipAndTrackerPositionEstimator() {
 		// 1. Synthetic tall-table test (HMD frozen at 1.85 m >= 0.78 * 2.15 m while body rotates & moves!)
-		val strapSyn = OnlineStrapSelfID()
+		val strapSyn = OnlineTrackerPositionEstimator()
 		val ahSyn = AutoHeadingRecovery(strapSyn)
 		val qId = Array(9) { Quaternion.IDENTITY }
 		val rId = DoubleArray(81)
-		for (j in 0 until 9) OnlineStrapSelfID.quatToRowMajor3x3(Quaternion.IDENTITY, rId, j * 9)
+		for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rId, j * 9)
 		val aZero = DoubleArray(27)
 		val phStand = doubleArrayOf(0.0, 2.15, 0.0)
 		// Warm up upright standing with slight head sway so yStandM locks ~2.15 m
@@ -333,7 +333,7 @@ class Session10HardeningTest {
 			val qBody = EulerAngles(EulerOrder.YZX, 0f, bodyYaw, 0f).toQuaternion()
 			val qArr = Array(9) { qBody }
 			val rArr = DoubleArray(81)
-			for (j in 0 until 9) OnlineStrapSelfID.quatToRowMajor3x3(qBody, rArr, j * 9)
+			for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qBody, rArr, j * 9)
 			val aBody = DoubleArray(27)
 			aBody[2 * 3 + 0] = 0.6 * sin(t * 5.0)
 			strapSyn.stepDirect(0.04, aBody, rArr, phTbl)
@@ -352,7 +352,7 @@ class Session10HardeningTest {
 
 		val (_, skel, pair) = makeSkeleton()
 		val (head, imus) = pair
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val ah = AutoHeadingRecovery(strap)
 		val pip = AnalyticalSmoothSpine(skel, autoHeadingProvider = { ah })
 
@@ -461,8 +461,8 @@ class Session10HardeningTest {
 		assertEquals(0.0, ahSnapAfter.lastInferMs, 0.0)
 		for (v in ahSnapAfter.targetSafeDeg) assertEquals(0.0, v, 0.0)
 		assertTrue(pipYAfter >= 2.05f, "RigidPip standingHmdY collapsed on table: $pipYAfter")
-		assertTrue(uChYAfter >= 0.10, "OnlineStrapSelfID uChHat.y inverted on table: $uChYAfter")
-		assertEquals(0L, tableGramAdds, "OnlineStrapSelfID MUST NOT accumulate Gram during table rest (6795..6825 s)!")
+		assertTrue(uChYAfter >= 0.10, "OnlineTrackerPositionEstimator uChHat.y inverted on table: $uChYAfter")
+		assertEquals(0L, tableGramAdds, "OnlineTrackerPositionEstimator MUST NOT accumulate Gram during table rest (6795..6825 s)!")
 	}
 
 	@Test
@@ -502,7 +502,7 @@ class Session10HardeningTest {
 		// 2. Real Session 10 replay (6470..6622 s: walking locks SVF4 baseline -> quiet duck-foot stands at 6505..6558 & 6599..6621 s!)
 		assumeTrue(REAL_SLIMEBIN_230708.exists(), "Local recording not present: ${REAL_SLIMEBIN_230708.path}")
 		val sl = loadSlimebinSlice(REAL_SLIMEBIN_230708, 6465.0, 6622.0, stride = 3)
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val phD = DoubleArray(3)
 		var last5 = -1e9
@@ -622,7 +622,7 @@ class Session10HardeningTest {
 		assumeTrue(REAL_SLIMEBIN_230708.exists(), "Local recording not present: ${REAL_SLIMEBIN_230708.path}")
 		// 160..225 s = walking & side-steps (upright), 228..304 s = upright kneeling (horizontal shins!)
 		val sl = loadSlimebinSlice(REAL_SLIMEBIN_230708, 160.0, 304.0, stride = 3)
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val phD = DoubleArray(3)
 		var last5 = -1e9
@@ -679,10 +679,10 @@ class Session10HardeningTest {
 		// 603..735 s: standing (603..630) + 2 Ski squats (633..655) + gentle walk with sideways looks (655..735)!
 		val sl = loadSlimebinSlice(REAL_SLIMEBIN_230708, 603.0, 735.0, stride = 3)
 
-		// Also train OnlineStrapSelfID on early walking (0..225 s) to get real learned uHat!
+		// Also train OnlineTrackerPositionEstimator on early walking (0..225 s) to get real learned uHat!
 		val earlySl = loadSlimebinSlice(REAL_SLIMEBIN_230708, 0.0, 225.0, stride = 3)
 		val (_, skel, _) = makeSkeleton(NIKKI_OFFSETS)
-		val learnedStrap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val learnedStrap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val phD = DoubleArray(3)
 		for (k in 1 until earlySl.t.size) {
 			val dt = (earlySl.t[k] - earlySl.t[k - 1]).coerceIn(0.002, 0.10)
@@ -692,8 +692,8 @@ class Session10HardeningTest {
 			learnedStrap.stepDirect(dt, earlySl.aWorldAll[k], earlySl.rAdjAll[k], phD)
 		}
 		learnedStrap.solveAndCheckGreen(earlySl.t.last() - earlySl.t.first())
-		val uLearned = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { learnedStrap.copyEdgeU(e, it) } }
-		val uNom = Array(OnlineStrapSelfID.NUM_EDGES) { e -> DoubleArray(6).also { learnedStrap.copyEdgePrior(e, it) } }
+		val uLearned = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { learnedStrap.copyEdgeU(e, it) } }
+		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { learnedStrap.copyEdgePrior(e, it) } }
 
 		fun runTrial(injectBowDeg: Double, uPriors: Array<DoubleArray>, usingLearnedU: Boolean): ContinuousMountingCalibrator.SolveOutcome {
 			val cal = ContinuousMountingCalibrator()
@@ -818,7 +818,7 @@ class Session10HardeningTest {
 		//    [3780..3810 s] locks active upright cal baseline -> stand/perch -> stand->sit [4063..4082 s]!
 		assumeTrue(REAL_SLIMEBIN_032604.exists(), "Local recording not present: ${REAL_SLIMEBIN_032604.path}")
 		val sl = loadSlimebinSlice(REAL_SLIMEBIN_032604, 3778.0, 4086.0, stride = 3)
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val phD = DoubleArray(3)
 		var last5 = -1e9
@@ -920,7 +920,7 @@ class Session10HardeningTest {
 		assertEquals(0.0, resSteady.fusSafeDeg[3], 0.0, "Steady-state upright (>60s) must NOT bypass TinyOri!")
 
 		// Steady-state MHE slew check: NEVER exceeds 0.5 deg/s when not in post-sit burst!
-		val ahSlew = AutoHeadingRecovery(OnlineStrapSelfID())
+		val ahSlew = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		ahSlew.setTargetSafeDegForTest(DoubleArray(9) { 20.0 })
 		ahSlew.stepMheDtForTest(1.0)
 		assertTrue(
@@ -929,7 +929,7 @@ class Session10HardeningTest {
 		)
 
 		// 2. Real Session 10 (rec_2026-11-23_230708.slimebin) post-1hr-sit rc=9 (stand 6128..6168 s):
-		//    Train OnlineStrapSelfID on upright early walking (530..640 s, matching live GREEN state),
+		//    Train OnlineTrackerPositionEstimator on upright early walking (530..640 s, matching live GREEN state),
 		//    lock active upright cal baseline on [5605..5652 s] (running 3.5 s worker cycles just like live),
 		//    then stream late chair sit (5990..6128 s) -> stand-up & walk (6128..6168.5 s)!
 		assumeTrue(REAL_SLIMEBIN_230708.exists(), "Local recording not present: ${REAL_SLIMEBIN_230708.path}")
@@ -939,7 +939,7 @@ class Session10HardeningTest {
 		val zeroRoomMae = trueRc9Deg.map { abs(it) }.average() // 3.42 deg
 
 		val (_, skel, _) = makeSkeleton(NIKKI_OFFSETS)
-		val strap = OnlineStrapSelfID().apply { setNominalPriorsFromSkeleton(skel) }
+		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val phD = DoubleArray(3)
 		for (k in 1 until trainSlice.t.size) {
 			val dt = (trainSlice.t[k] - trainSlice.t[k - 1]).coerceIn(0.002, 0.10)

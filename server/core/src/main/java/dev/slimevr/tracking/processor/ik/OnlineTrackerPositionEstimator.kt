@@ -21,7 +21,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Pure-math causal online 3D strap placement self-identification.
+ * Pure-math causal online 3D tracker position/offset estimation on each limb from raw motion.
  *
  * Uses exact variable-dt 4-pole critically-damped State-Variable Filtering (fc = 3.0 Hz)
  * on world-frame linear acceleration `a_world` and bone-aligned rotation matrices `R_adj`,
@@ -31,7 +31,7 @@ import kotlin.math.sqrt
  * (zero per-tick heap allocations) and solves at 1 Hz via 6x6 Cholesky + Jacobi min-eigenvalue
  * GREEN/READY gating (`minEig >= 40.0` AND 10s stability `< 0.8 cm`).
  */
-class OnlineStrapSelfID(
+class OnlineTrackerPositionEstimator(
 	private var onAllGreenPersist: ((Map<String, List<Double>>) -> Unit)? = null,
 ) {
 	data class EdgeDef(val index: Int, val parent: Int, val child: Int, val name: String)
@@ -859,7 +859,7 @@ class OnlineStrapSelfID(
 		hasLeftArm = (lUa != null)
 		hasRightArm = (rUa != null)
 
-		// Never ingest unmounted/unreset connected trackers into OnlineStrapSelfID
+		// Never ingest unmounted/unreset connected trackers into OnlineTrackerPositionEstimator
 		if (!hasCleanReset ||
 			pelvis.needReset ||
 			(hasSeparateWaist && waist.needReset) ||
@@ -1376,7 +1376,7 @@ class OnlineStrapSelfID(
 										resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
 										nextSolveAtS = elapsedS + 1.0
 										LogManager.warning(
-											"[OnlineStrapSelfID] Strap slip suspected on ${ed.name} " +
+											"[OnlineTrackerPositionEstimator] Strap slip suspected on ${ed.name} " +
 												"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
 										)
 										lastSnapshot = buildSnapshot()
@@ -1415,7 +1415,7 @@ class OnlineStrapSelfID(
 									edgeStabCm[edgeIdx] = 0.0
 									if (isReportedEdge) {
 										LogManager.info(
-											"[OnlineStrapSelfID] Edge ${ed.name} verified unchanged " +
+											"[OnlineTrackerPositionEstimator] Edge ${ed.name} verified unchanged " +
 												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
 										)
 									}
@@ -1423,7 +1423,7 @@ class OnlineStrapSelfID(
 									resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
 									if (isReportedEdge) {
 										LogManager.info(
-											"[OnlineStrapSelfID] Edge ${ed.name} strap movement detected " +
+											"[OnlineTrackerPositionEstimator] Edge ${ed.name} strap movement detected " +
 												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
 										)
 									}
@@ -1655,7 +1655,7 @@ class OnlineStrapSelfID(
 				} else if (!loggedPersistReject) {
 					loggedPersistReject = true
 					LogManager.warning(
-						"[OnlineStrapSelfID] All edges GREEN, but saved strap offset validation rejected persistence",
+						"[OnlineTrackerPositionEstimator] All edges GREEN, but saved strap offset validation rejected persistence",
 					)
 				}
 			}

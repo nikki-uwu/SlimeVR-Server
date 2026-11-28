@@ -4,7 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
-import dev.slimevr.tracking.processor.ik.OnlineStrapSelfID
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -82,7 +82,7 @@ class PostEtalonProposalsTest {
 
 	@Test
 	fun testP1_Fast2sPostureEntryHoldAndQuickStandResume() {
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val q9 = Array(9) { Quaternion.IDENTITY }
 		val pStand = Vector3(0f, 1.65f, 0f)
@@ -248,7 +248,7 @@ class PostEtalonProposalsTest {
 
 		// 3. Pre-reset gate: ingestPreHeadingFromSkeleton must skip before clean reset or while needReset == true
 		val (skel, headT, tMap) = makeFull9Skeleton()
-		val strap = OnlineStrapSelfID()
+		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		ah.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
 		ah.setTargetSafeDegForTest(DoubleArray(9) { 20.0 })

@@ -109,7 +109,7 @@ class IkSidebandServerTest {
 			assertFalse(cfgNode.get("proportions").get("shouldPrompt").asBoolean())
 			assertFalse(mgr.autoHeading.enabled)
 			assertFalse(mgr.analyticalSpine.enabled)
-			assertFalse(mgr.poseDisagreementGuard.enabled)
+			assertFalse(mgr.highDisturbanceFilter.enabled)
 			assertTrue(Files.exists(cfgPath), "ik_heading_config.yml must be saved atomically")
 
 			// Verify reload roundtrip from disk
