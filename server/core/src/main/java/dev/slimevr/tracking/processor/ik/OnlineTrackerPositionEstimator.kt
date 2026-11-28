@@ -1022,6 +1022,7 @@ class OnlineTrackerPositionEstimator(
 		neckLengthM = max(0.0, neckLength)
 	}
 
+	@JvmOverloads
 	fun setNominalPriorsFromSkeleton(skeleton: HumanSkeleton, useAnatomicalColdPriors: Boolean = true) {
 		val hpm = skeleton.humanPoseManager
 		setHeadNeckOffsets(
@@ -1055,6 +1056,7 @@ class OnlineTrackerPositionEstimator(
 		)
 	}
 
+	@JvmOverloads
 	fun setNominalPriors(
 		upperChestLen: Double,
 		chestLen: Double,

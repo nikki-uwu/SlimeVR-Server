@@ -1936,4 +1936,123 @@ class SeatedLyingDriftEstimatorTest {
 		val bytesAllocated = allocAfter - allocBefore
 		assertEquals(0L, bytesAllocated, "Expected 0 bytes allocated inside 10,000 stepTick calls, got $bytesAllocated bytes")
 	}
+
+	@Test
+	fun test14_ConstantBiasMicroFidgetAdmissionAndSwayRejection() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val estDrift = SeatedLyingDriftEstimator()
+		val bufDrift = StepBuffers()
+		var cumDriftDeg = 0.0
+		// 6 min seated with +4.5 dpm constant bias + gentle 0.35 deg/s postural micro-fidgets
+		for (i in 0 until (360 * 25)) {
+			val t = i * dt
+			cumDriftDeg += (4.5 / 60.0) * dt
+			val w = 2.0 * PI * 0.22 * t
+			val qPose = eulerQuatDeg(0.22 * sin(w), 0.14 * cos(w), 0.18 * sin(w + 0.7))
+			val qRaw = (yawQuat(cumDriftDeg) * qPose).unit()
+			bufDrift.setAllQuat(qRaw)
+			bufDrift.accNorm.fill(0.02)
+			estDrift.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufDrift.rawQx,
+				rawQy = bufDrift.rawQy,
+				rawQz = bufDrift.rawQz,
+				rawQw = bufDrift.rawQw,
+				accNormMps2 = bufDrift.accNorm,
+				freshMask = bufDrift.fresh,
+				adjYawDeg = bufDrift.adjYawDeg,
+				adjUpY = bufDrift.adjUpY,
+				curAppliedYawDeg = bufDrift.curApplied,
+				outDeltaAppliedDeg = bufDrift.deltaApplied,
+			)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				bufDrift.curApplied[k] = IkMath.wrapDeg(bufDrift.curApplied[k] + bufDrift.deltaApplied[k])
+			}
+		}
+		val telDrift = estDrift.getTelemetry()
+		assertTrue(
+			telDrift.stftVetoCount[2] == 0L,
+			"Constant 4.5 dpm bias with micro-fidgets must not be vetoed by STFT (vetos=${telDrift.stftVetoCount[2]})",
+		)
+		assertTrue(telDrift.blk5AdmittedCount[2] >= 65L, "Expected >=65 admitted blocks, got ${telDrift.blk5AdmittedCount[2]}")
+		assertTrue(abs(cumDriftDeg + telDrift.appliedSeatedDeg[2]) < 5.0, "Residual too high: ${cumDriftDeg + telDrift.appliedSeatedDeg[2]}")
+
+		// 2 min torso sway (wxz ~ 1.8 deg/s) at 0 dpm must be rejected by tightened wxzRms gate
+		val estSway = SeatedLyingDriftEstimator()
+		val bufSway = StepBuffers()
+		for (i in 0 until (120 * 25)) {
+			val t = i * dt
+			val w = 2.0 * PI * 0.25 * t
+			val qSway = eulerQuatDeg(1.45 * sin(w), 0.50 * sin(w), 1.05 * cos(w))
+			bufSway.setAllQuat(qSway)
+			bufSway.accNorm.fill(0.03)
+			estSway.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufSway.rawQx,
+				rawQy = bufSway.rawQy,
+				rawQz = bufSway.rawQz,
+				rawQw = bufSway.rawQw,
+				accNormMps2 = bufSway.accNorm,
+				freshMask = bufSway.fresh,
+				adjYawDeg = bufSway.adjYawDeg,
+				adjUpY = bufSway.adjUpY,
+				curAppliedYawDeg = bufSway.curApplied,
+				outDeltaAppliedDeg = bufSway.deltaApplied,
+			)
+		}
+		assertEquals(0L, estSway.getTelemetry().blk5AdmittedCount[2], "1.8 deg/s torso sway must be rejected")
+
+		// Pure walking SVF4 collinearity (blk5 == 0, only walking SVF4 with noisy offset) must suppress false b_pcb leakage
+		val estWalk = SeatedLyingDriftEstimator()
+		val bufWalk = StepBuffers()
+		val svfCor = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val svfMask = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { it == IkDefaults.IMU_L_UA }
+		val svfInfo = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 400.0 }
+		for (i in 0 until (300 * 25)) {
+			bufWalk.setAllQuat(Quaternion.IDENTITY)
+			bufWalk.accNorm.fill(1.6)
+			estWalk.stepTick(
+				dtS = dt,
+				seatedPosture = false,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufWalk.rawQx,
+				rawQy = bufWalk.rawQy,
+				rawQz = bufWalk.rawQz,
+				rawQw = bufWalk.rawQw,
+				accNormMps2 = bufWalk.accNorm,
+				freshMask = bufWalk.fresh,
+				adjYawDeg = bufWalk.adjYawDeg,
+				adjUpY = bufWalk.adjUpY,
+				curAppliedYawDeg = bufWalk.curApplied,
+				outDeltaAppliedDeg = bufWalk.deltaApplied,
+			)
+			if ((i + 1) % 200 == 0) {
+				svfCor[IkDefaults.IMU_L_UA] = -(i * dt / 60.0) * 5.0
+				estWalk.feedSvfAnchors(
+					svfCorObsDeg = svfCor,
+					svfMaskObs = svfMask,
+					svfNodeInfo = svfInfo,
+					svfChInfo = 400.0,
+					minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+					dropWaist = false,
+					dropLeftArm = false,
+					dropRightArm = false,
+				)
+			}
+		}
+		assertTrue(
+			abs(estWalk.getTelemetry().estDriftDpm[IkDefaults.IMU_L_UA]) < 2.0,
+			"Collinear walk-only SVF4 leaked into estDriftDpm=${estWalk.getTelemetry().estDriftDpm[IkDefaults.IMU_L_UA]}",
+		)
+	}
 }

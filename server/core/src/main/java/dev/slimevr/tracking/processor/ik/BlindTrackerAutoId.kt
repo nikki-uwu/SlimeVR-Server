@@ -135,13 +135,15 @@ class BlindTrackerAutoId {
 
 		private const val SNR_LR_CONFIDENT = 15.0
 		private const val SWAP_W_SIGNED_MIN_CM = 8.0
-		private const val SWAP_SNR_UA_MIN = 6.0
+		private const val SWAP_SNR_UA_MIN = 20.0
 		private const val SWAP_W_UA_MIN_CM = 12.0
 		private const val SWAP_TREE_GAP_MIN = 0.45
 		private const val SWAP_NORM_RES_DROP_MIN = 0.15
 		private const val SWAP_HIP_WAIST_GAP_MIN = 0.35
 		private const val SWAP_STRONG_TREE_GAP_MIN = 1.50
 		private const val SWAP_STRONG_NORM_RES_DROP_MIN = 0.08
+		private const val SWAP_TURN_TREE_GAP_FLOOR = -0.35
+		private const val SWAP_ARM_HAND_NORM_DROP_MIN = 0.08
 
 		private val SLOTS_6T = intArrayOf(
 			IkDefaults.IMU_HIP,
@@ -1458,6 +1460,9 @@ class BlindTrackerAutoId {
 					checkRoles.add(IkDefaults.IMU_R_THIGH to IkDefaults.IMU_R_SHIN)
 
 					var lthRthTriggered = false
+					val thighConfirmedRight = (reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm > SWAP_W_SIGNED_MIN_CM)
+					val shoulderConfirmedRight = (reportedSnrUa >= 12.0 && reportedWUaCm > SWAP_W_UA_MIN_CM)
+					val shinsMatchBest = (invAssigned[lshL] == bestAssign[lshL] && invAssigned[rshL] == bestAssign[rshL])
 					val candWork = invAssigned.copyOf()
 					for ((ra0, rb0) in checkRoles) {
 						val ra = min(ra0, rb0)
@@ -1480,8 +1485,14 @@ class BlindTrackerAutoId {
 
 						val label = "${roleLabel(ra)}<->${roleLabel(rb)}"
 						if (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) {
-							val lrLock = sameThighPair && reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM
-							val treeSwap = gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN
+							val lrLock = sameThighPair &&
+								reportedSnrLr >= SNR_LR_CONFIDENT &&
+								reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM &&
+								gap >= SWAP_TURN_TREE_GAP_FLOOR
+							// Suppress pure thigh tree-swap if turning physics already confirmed thighs are right and shins are mismatched.
+							val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+								normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+								!(thighConfirmedRight && !shinsMatchBest)
 							if (lrLock || treeSwap) {
 								lthRthTriggered = true
 								val reason = if (lrLock) {
@@ -1492,25 +1503,33 @@ class BlindTrackerAutoId {
 								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
 							}
 						} else if (ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN) {
-							val treeSwap = gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN
 							val pairedFullLegSwap = lthRthTriggered &&
 								invAssigned[lshL] == bestAssign[rshL] &&
 								invAssigned[rshL] == bestAssign[lshL]
+							// Suppress spurious shin tree-swap when L_TH<->R_TH already triggered and shins match bestAssign.
+							val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+								normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+								!(lthRthTriggered && shinsMatchBest)
 							if (treeSwap || pairedFullLegSwap) {
-								val reason = if (treeSwap) {
-									"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
-								} else {
+								val reason = if (pairedFullLegSwap) {
 									"Paired full-leg L/R swap with thighs (snrLr=${"%.1f".format(reportedSnrLr)})"
+								} else {
+									"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
 								}
 								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
 							}
 						} else if (ra == IkDefaults.IMU_L_UA && rb == IkDefaults.IMU_R_UA) {
-							val shoulderLock = sameArmPair && reportedSnrUa >= SWAP_SNR_UA_MIN && reportedWUaCm < -SWAP_W_UA_MIN_CM
+							val shoulderLock = sameArmPair &&
+								reportedSnrUa >= SWAP_SNR_UA_MIN &&
+								reportedWUaCm < -SWAP_W_UA_MIN_CM &&
+								gap >= SWAP_TURN_TREE_GAP_FLOOR
 							val handSphereLock = sameArmPair &&
+								!shoulderConfirmedRight &&
 								(hasLhExc || hasRhExc) &&
 								armMinHandStd < 6.0 &&
 								armHandMarginAssigned < -0.5 &&
-								gap >= 0.35
+								gap >= 0.35 &&
+								normResDrop >= SWAP_ARM_HAND_NORM_DROP_MIN
 							if (shoulderLock || handSphereLock) {
 								val reason = if (shoulderLock) {
 									"Shoulder turning lock (snrUa=${"%.1f".format(reportedSnrUa)}, wUa=${"%.1f".format(reportedWUaCm)} cm, treeGap=${"%.2f".format(gap)})"
@@ -2881,7 +2900,7 @@ class LiveSwapMonitor(
 		private const val STRONG_TREE_GAP_ALERT = 1.50
 		private const val STRONG_NORM_RES_DROP_ALERT = 0.08
 		private const val HIP_WAIST_GAP_ALERT = 0.35
-		private const val SNR_UA_ALERT = 6.0
+		private const val SNR_UA_ALERT = 20.0
 		private const val W_UA_ALERT_CM = 12.0
 	}
 
@@ -3271,11 +3290,17 @@ class LiveSwapMonitor(
 			return null
 		}
 
-		val lrSwapFlag = res.snrLr >= SNR_LR_ALERT && res.wSignedCm < -W_SIGNED_ALERT_CM
-		val uaSwapFlag = res.snrUa >= SNR_UA_ALERT && res.wUaCm < -W_UA_ALERT_CM
+		val lrSwapFlag = res.snrLr >= SNR_LR_ALERT &&
+			res.wSignedCm < -W_SIGNED_ALERT_CM &&
+			res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_THIGH && it.roleB == IkDefaults.IMU_R_THIGH }
+		val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
+			res.wUaCm < -W_UA_ALERT_CM &&
+			res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
 		val treeSwapFlag = (detailed.bestTreeGap >= TREE_GAP_ALERT && detailed.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
 			(detailed.bestTreeGap >= STRONG_TREE_GAP_ALERT && detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
-		val handArmSwap = res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
+		val handArmSwap = res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
+			res.snrLr >= 12.0 &&
+			detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
 		val hipWaistGravitySwap = res.swapCandidates.any {
 			it.roleA == IkDefaults.IMU_HIP && it.roleB == IkDefaults.IMU_WAIST && it.gapScore >= HIP_WAIST_GAP_ALERT
 		}

@@ -54,8 +54,8 @@ class SeatedLyingDriftEstimator {
 		const val BLK_SAMPLES = 125
 		const val BLK_MIN_FRESH_FRAC = 0.80
 		const val BLK_DYN_HIP_ACC_MAX_MPS2 = 0.55
-		const val BLK_MAX_TILT_EXCURSION_DEG = 10.0
-		const val BLK_MAX_WXZ_RMS_DPS = 3.0
+		const val BLK_MAX_TILT_EXCURSION_DEG = 6.0
+		const val BLK_MAX_WXZ_RMS_DPS = 1.20
 		const val BLK_MAX_ACC_RMS_MPS2 = 0.30
 		const val BLK_MAX_WY_ABS_DPM = 18.0
 
@@ -74,8 +74,10 @@ class SeatedLyingDriftEstimator {
 
 		const val SIGMA_BLK_DPM = 2.5
 		const val HUBER_DELTA_BLK_DPM = 3.5
-		const val SIGMA_SVF_DEG = 2.0
-		const val MIN_SVF_ANCHOR_SPACING_S = 5.0
+		const val SIGMA_SVF_DEG = 3.5
+		const val SIGMA_SVF_LEG_DEG = 5.0
+		const val SIGMA_SVF_ARM_DEG = 7.0
+		const val MIN_SVF_ANCHOR_SPACING_S = 8.0
 
 		const val DB_FLOOR_DPM = 0.6
 		const val Z_DB = 1.2
@@ -90,10 +92,8 @@ class SeatedLyingDriftEstimator {
 		const val FENCE_MAX_INIT_SPREAD_DEG = 25.0
 
 		private const val STFT_WY_ABS_MIN_DPM = 2.0
-		private const val STFT_ULTRA_STATIC_PPOST_MAX = 2.0
-		private const val STFT_ULTRA_STATIC_WXZ_MAX = 0.10
-		private const val STFT_ULTRA_STATIC_STD_MAX = 1.0
-		private const val STFT_ULTRA_STATIC_DC_MAX = 10.0
+		private const val STFT_CONST_BIAS_MAX_DPM = 10.0
+		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 3.5
 
 		/**
 		 * World-frame angular velocity vector (`deg/s`) from `dR = R_cur * R_prev^T` via SO(3) log map.
@@ -298,9 +298,11 @@ class SeatedLyingDriftEstimator {
 	private val fftBitRev = IntArray(STFT_NFFT)
 
 	private var lastStftPDc = 0.0
+	private var lastStftPDcAc = 0.0
 	private var lastStftPPost = 0.0
 	private var lastStftDcSigned = 0.0
 	private var lastStftStdWy = 0.0
+	private var lastStftHalfDiffDpm = 0.0
 	private var lastStftRatioDcPost = 0.0
 
 	// Relaxed torso consensus safety fence state
@@ -609,10 +611,21 @@ class SeatedLyingDriftEstimator {
 		val b = xCur[slot]
 		val rRaw = g3[0] * b[0] + g3[1] * b[1] + g3[2] * b[2]
 		val cov = covBNoise[slot]
+		val aInv = aInvFlat[slot]
 		val cg0 = cov[0] * g3[0] + cov[1] * g3[1] + cov[2] * g3[2]
 		val cg1 = cov[3] * g3[0] + cov[4] * g3[1] + cov[5] * g3[2]
 		val cg2 = cov[6] * g3[0] + cov[7] * g3[1] + cov[8] * g3[2]
-		val varR = g3[0] * cg0 + g3[1] * cg1 + g3[2] * cg2
+		val varNoise = g3[0] * cg0 + g3[1] * cg1 + g3[2] * cg2
+		// Include posterior A^-1 variance before any static blk5 anchor to suppress collinear upright phi_pcb <-> phi_walk modes.
+		val varR = if (blk5AdmittedCount[slot] == 0L) {
+			val ag0 = aInv[0] * g3[0] + aInv[1] * g3[1] + aInv[2] * g3[2]
+			val ag1 = aInv[RLS_DIM] * g3[0] + aInv[RLS_DIM + 1] * g3[1] + aInv[RLS_DIM + 2] * g3[2]
+			val ag2 = aInv[2 * RLS_DIM] * g3[0] + aInv[2 * RLS_DIM + 1] * g3[1] + aInv[2 * RLS_DIM + 2] * g3[2]
+			val varPost = g3[0] * ag0 + g3[1] * ag1 + g3[2] * ag2
+			max(varNoise, varPost)
+		} else {
+			varNoise
+		}
 		val sigR = sqrt(max(0.0, varR))
 		val dbEff = max(DB_FLOOR_DPM, Z_DB * sigR)
 		val absRaw = abs(rRaw)
@@ -625,8 +638,20 @@ class SeatedLyingDriftEstimator {
 
 	private fun computeStftStatsLocked(n: Int) {
 		var sum = 0.0
-		for (i in 0 until n) sum += stftSeg[i]
+		var half1Sum = 0.0
+		var half2Sum = 0.0
+		val halfIdx = n ushr 1
+		for (i in 0 until n) {
+			val v = stftSeg[i]
+			sum += v
+			if (i < halfIdx) half1Sum += v else half2Sum += v
+		}
 		val dcSigned = sum / n
+		val halfDiffDpm = if (halfIdx > 0 && n > halfIdx) {
+			abs(half2Sum / (n - halfIdx) - half1Sum / halfIdx)
+		} else {
+			0.0
+		}
 		var sqDiffSum = 0.0
 		for (i in 0 until n) {
 			val d = stftSeg[i] - dcSigned
@@ -665,6 +690,7 @@ class SeatedLyingDriftEstimator {
 		val halfN = STFT_NFFT ushr 1
 
 		var pDc = 0.0
+		var pDcAc = 0.0
 		var pPost = 0.0
 
 		// k = 0 (halved one-sided DC bin)
@@ -686,6 +712,7 @@ class SeatedLyingDriftEstimator {
 			val f = k * df
 			if (f < STFT_DC_MAX_HZ) {
 				pDc += (psdScale * uPow2) * df
+				pDcAc += (psdScale * vPow2) * df
 			}
 			if (f >= STFT_POST_MIN_HZ && f < STFT_POST_MAX_HZ) {
 				pPost += (psdScale * vPow2) * df
@@ -699,13 +726,15 @@ class SeatedLyingDriftEstimator {
 		}
 		if (fNyq >= STFT_POST_MIN_HZ && fNyq < STFT_POST_MAX_HZ) {
 			val vN = fftIm[halfN]
-			pPost += (0.5 * psdScale * vN * vN) * df
+			pPost += (psdScale * vN * vN) * df
 		}
 
 		lastStftPDc = pDc
+		lastStftPDcAc = pDcAc
 		lastStftPPost = pPost
 		lastStftDcSigned = dcSigned
 		lastStftStdWy = stdWy
+		lastStftHalfDiffDpm = halfDiffDpm
 		lastStftRatioDcPost = pDc / (pPost + 1.0)
 	}
 
@@ -828,12 +857,14 @@ class SeatedLyingDriftEstimator {
 								System.arraycopy(ring, 0, stftSeg, firstPart, stftN - firstPart)
 							}
 							computeStftStatsLocked(stftN)
-							val isUltraStaticRigidBias = (lastStftPPost < STFT_ULTRA_STATIC_PPOST_MAX) &&
-								(wxzRms < STFT_ULTRA_STATIC_WXZ_MAX) &&
-								(lastStftStdWy < STFT_ULTRA_STATIC_STD_MAX) &&
-								(abs(lastStftDcSigned) <= STFT_ULTRA_STATIC_DC_MAX)
+							val ratioDcAcPost = lastStftPDcAc / (lastStftPPost + 1.0)
+							val isStationaryConstantBias =
+								(abs(lastStftDcSigned) <= STFT_CONST_BIAS_MAX_DPM) &&
+									(abs(wyBlkMean) <= STFT_CONST_BIAS_MAX_DPM) &&
+									(lastStftHalfDiffDpm <= STFT_CONST_BIAS_HALF_DIFF_MAX_DPM) &&
+									(ratioDcAcPost <= STFT_RATIO_VETO)
 							if (abs(wyBlkMean) > STFT_WY_ABS_MIN_DPM &&
-								!isUltraStaticRigidBias &&
+								!isStationaryConstantBias &&
 								lastStftRatioDcPost > STFT_RATIO_VETO
 							) {
 								vetoed = true
@@ -1254,7 +1285,12 @@ class SeatedLyingDriftEstimator {
 				lastSvfUnwrappedDeg[k] = ySvf
 				lastSvfAnchorTimeS[k] = totalTimeS
 
-				val sigEff = SIGMA_SVF_DEG * max(1.0, sqrt(300.0 / infK))
+				val baseSvfSigma = when {
+					k <= IkDefaults.IMU_CHEST -> SIGMA_SVF_DEG
+					k <= IkDefaults.IMU_R_SHIN -> SIGMA_SVF_LEG_DEG
+					else -> SIGMA_SVF_ARM_DEG
+				}
+				val sigEff = baseSvfSigma * max(1.0, sqrt(300.0 / infK))
 				val wSvf = 1.0 / (sigEff * sigEff)
 
 				val h = hSvfScratch

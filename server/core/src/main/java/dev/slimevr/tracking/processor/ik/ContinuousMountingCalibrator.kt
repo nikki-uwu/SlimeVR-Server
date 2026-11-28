@@ -3601,6 +3601,7 @@ class ContinuousMountingCalibrator {
 	 * Deterministic direct sample ingestion for offline replay / JUnit tests (zero capture boxing).
 	 */
 	@Synchronized
+	@JvmOverloads
 	fun ingestDirectSample(
 		tSec: Double,
 		connectedMask: Int,
@@ -3713,8 +3714,10 @@ class ContinuousMountingCalibrator {
 				hmdVertSpeed = abs(hmdPos[1].toDouble() - stHp[winRefSlot * 3 + 1].toDouble()) / dtWin
 
 				val commonMask = connectedMask and stC[winRefSlot]
+				// Match batch coreMaskK: ignore upper-arm fidgeting when core body trackers (0..6) are present.
+				val coreLimitK = if ((commonMask and 0x7F) != 0) 7 else NUM_TRACKERS
 				val qRefBase = winRefSlot * 36
-				for (k in 0 until NUM_TRACKERS) {
+				for (k in 0 until coreLimitK) {
 					if ((commonMask and (1 shl k)) == 0) continue
 					val qOff = k * 4
 					val rOff = qRefBase + qOff
@@ -4093,6 +4096,7 @@ class ContinuousMountingCalibrator {
 	 * clears all buffers immediately, and returns the full [SolveOutcome] without mutating any skeleton.
 	 */
 	@Synchronized
+	@JvmOverloads
 	fun stopAndSolve(
 		uNomPriors: Array<DoubleArray>? = null,
 		usingLearnedU: Boolean = false,
@@ -4210,6 +4214,7 @@ class ContinuousMountingCalibrator {
 	 * untouched). Notifies SlimeVR reset listeners if at least one tracker was updated.
 	 */
 	@Synchronized
+	@JvmOverloads
 	fun stopAndApply(
 		skeleton: HumanSkeleton,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,

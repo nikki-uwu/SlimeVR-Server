@@ -669,6 +669,47 @@ class BlindTrackerAutoIdTest {
 			armNoHandsCands.any { it.label == "L_UA<->R_UA" },
 			"Expected L_UA<->R_UA without controllers via shoulder lock, got $armNoHandsCands",
 		)
+
+		// Single-pair leg swap disambiguation: thigh swap must NOT emit L_SH<->R_SH, shin swap must prioritize/solo L_SH<->R_SH
+		val thighOnlySwap = swapSoaRoles(clean9T, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+		val thighOnlyCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
+			n = thighOnlySwap.n,
+			tSec = thighOnlySwap.tSec,
+			ph = thighOnlySwap.ph,
+			hmdRot = thighOnlySwap.hmdRot,
+			connMask = thighOnlySwap.connMask,
+			freshMask = thighOnlySwap.freshMask,
+			qRaw = thighOnlySwap.qRaw9x4,
+			aRaw = thighOnlySwap.aRaw9x3,
+			hasHandL = thighOnlySwap.hasHandL,
+			handPosL = thighOnlySwap.handPosL,
+			hasHandR = thighOnlySwap.hasHandR,
+			handPosR = thighOnlySwap.handPosR,
+		)
+		assertTrue(
+			thighOnlyCands.any { it.label == "L_TH<->R_TH" } && thighOnlyCands.none { it.label == "L_SH<->R_SH" },
+			"Single L_TH<->R_TH swap should not emit L_SH<->R_SH: $thighOnlyCands",
+		)
+
+		val shinOnlySwap = swapSoaRoles(clean9T, IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_SHIN)
+		val shinOnlyCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
+			n = shinOnlySwap.n,
+			tSec = shinOnlySwap.tSec,
+			ph = shinOnlySwap.ph,
+			hmdRot = shinOnlySwap.hmdRot,
+			connMask = shinOnlySwap.connMask,
+			freshMask = shinOnlySwap.freshMask,
+			qRaw = shinOnlySwap.qRaw9x4,
+			aRaw = shinOnlySwap.aRaw9x3,
+			hasHandL = shinOnlySwap.hasHandL,
+			handPosL = shinOnlySwap.handPosL,
+			hasHandR = shinOnlySwap.hasHandR,
+			handPosR = shinOnlySwap.handPosR,
+		)
+		assertTrue(
+			shinOnlyCands.isNotEmpty() && shinOnlyCands[0].label == "L_SH<->R_SH" && shinOnlyCands.none { it.label == "L_TH<->R_TH" },
+			"Single L_SH<->R_SH swap should report L_SH<->R_SH solo: $shinOnlyCands",
+		)
 	}
 
 	@Test

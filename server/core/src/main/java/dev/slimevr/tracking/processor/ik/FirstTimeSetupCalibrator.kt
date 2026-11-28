@@ -983,12 +983,18 @@ class FirstTimeSetupCalibrator {
 			}
 			if (doSwaps && pendingSwapCandidates.isNotEmpty()) {
 				val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
+				var legHalfSwapped = false
 				for (i in 0 until pendingSwapCandidates.size) {
 					val cand = pendingSwapCandidates[i]
 					val ra = cand.roleA
 					val rb = cand.roleB
 					if (ra !in 0 until IkDefaults.NUM_IMUS || rb !in 0 until IkDefaults.NUM_IMUS) continue
 					if (swappedSlot[ra] || swappedSlot[rb]) continue
+					val isSingleLegPair = (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) ||
+						(ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN)
+					if (isSingleLegPair && legHalfSwapped && !cand.reason.startsWith("Paired full-leg")) {
+						continue
+					}
 					val biA = targetSlots.indexOfFirst { it == ra }
 					val biB = targetSlots.indexOfFirst { it == rb }
 					if (biA < 0 || biB < 0 || biA == biB) continue
@@ -1002,6 +1008,7 @@ class FirstTimeSetupCalibrator {
 					targetSlots[biB] = ra
 					swappedSlot[ra] = true
 					swappedSlot[rb] = true
+					if (isSingleLegPair) legHalfSwapped = true
 					modifiedTrackers.add(trA)
 					modifiedTrackers.add(trB)
 				}

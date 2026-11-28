@@ -82,13 +82,13 @@ class SessionShiftDetector @JvmOverloads constructor(
 
 		private const val WF_MIN_SPD = 0.38
 		private const val WF_MIN_DOT = 0.85
-		private const val WF_MAX_HMD_WY_DEG_S = 20.0
+		private const val WF_MAX_HMD_WY_DEG_S = 12.0
 		private const val BEND_MIN_DROP_M = 0.20
 		private const val BEND_MAX_HMD_WY_DEG_S = 25.0
 		private const val LOCO_WIN_S = 0.40
 		private const val LOCO_MIN_FRAC = 0.60
 
-		private const val CUE1_MIN_WF_FRAMES = 20
+		private const val CUE1_MIN_WF_FRAMES = 38
 		private const val CUE3_MIN_FRAMES = 25
 		private const val CUE3_MIN_RATIO = 3.5
 		private const val CUE3_W_SHIN = 0.80
