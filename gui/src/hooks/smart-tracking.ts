@@ -13,6 +13,7 @@ export interface IkConfigView {
   lowImpactScheduling: boolean;
   poseDisagreementGuardEnabled?: boolean;
   onlineMountingEnabled?: boolean;
+  seatedDriftEnabled?: boolean;
 }
 
 export interface OnlineMountingView {
@@ -184,6 +185,97 @@ export interface TrackerVisualView {
   appliedYawDeg: number;
 }
 
+export interface SeatedDriftView {
+  enabled: boolean;
+  seatedPostureActive: boolean;
+  activeSeatedCount: number;
+  estDriftDpm: number[];
+  appliedSeatedDeg: number[];
+  learnedAxisCount: number[];
+  bPcbNormDpm: number[];
+  bWalkDpm: number[];
+}
+
+export interface SessionShiftView {
+  shiftDetected: boolean;
+  dismissed: boolean;
+  evaluated: boolean;
+  maxShiftDeg: number;
+  dominantCue: string;
+  activeElapsedS: number;
+  thresholdDeg: number;
+}
+
+export interface SwapCandidateView {
+  roleA: number;
+  roleB: number;
+  label: string;
+  gapScore: number;
+  reason: string;
+}
+
+export interface LiveSwapView {
+  active: boolean;
+  dismissed: boolean;
+  message: string | null;
+  primaryLabel: string | null;
+  roleA: number;
+  roleB: number;
+  snrLr: number;
+  wSignedCm: number;
+  treeGapScore: number;
+  candidates: SwapCandidateView[];
+}
+
+export interface UnassignedMappingView {
+  trackerName: string;
+  predictedRole: string;
+  bodyPart: string;
+  confident?: boolean;
+  assigned?: boolean;
+}
+
+export interface FirstTimeSetupSummary {
+  ok: boolean;
+  message: string;
+  eyeHeightCm: number;
+  estimatedFullHeightCm: number;
+  footSlideOldCm: number;
+  footSlideNewCm: number;
+  mountingAppliedCount: number;
+  mountingTotalCount: number;
+  mountingSummary: string;
+  strapWarmStartReadyCount: number;
+  strapWarmStartTotalCount: number;
+  armsSolved: boolean;
+  armSummary: string;
+  floorMismatchDetected: boolean;
+  estimatedFloorOffsetCm: number;
+  unassignedDetectedCount: number;
+  unassignedMappings: UnassignedMappingView[];
+  swapDetected: boolean;
+  snrLr: number;
+  lrConfident: boolean;
+  defaultApplySwaps: boolean;
+  swapCandidates: SwapCandidateView[];
+  diffs: OffsetDiff[];
+}
+
+export interface FirstTimeSetupView {
+  state: 'IDLE' | 'CAPTURING' | 'SOLVED' | 'ERROR' | string;
+  connectedImuCount: number;
+  assignedImuCount: number;
+  unassignedImuCount: number;
+  elapsedSec: number;
+  frameCount: number;
+  headTurnFrames: number;
+  squatBendFrames: number;
+  standLocked: boolean;
+  readyToSolve: boolean;
+  errorMessage: string | null;
+  summary: FirstTimeSetupSummary | null;
+}
+
 export interface IkStatusSnapshot {
   schemaVersion: number;
   serverVersion: string;
@@ -197,6 +289,11 @@ export interface IkStatusSnapshot {
   recorder: RecorderView;
   mounting?: MountingStatus;
   onlineMounting?: OnlineMountingView;
+  seatedDrift?: SeatedDriftView;
+  sessionShift?: SessionShiftView;
+  liveSwap?: LiveSwapView;
+  firstTimeSetup?: FirstTimeSetupView;
+  filteringWarning?: boolean;
   trackerVisuals: TrackerVisualView[];
 }
 
@@ -204,6 +301,8 @@ export type IkConfigPatch = Partial<IkConfigView>;
 export type ProportionsAction = 'start' | 'stop' | 'cancel' | 'apply' | 'dismiss';
 export type RecorderAction = 'start' | 'stop';
 export type MountingAction = 'start' | 'stop' | 'cancel';
+export type FirstTimeSetupAction = 'start' | 'stop' | 'cancel' | 'apply';
+export type AlertDismissTarget = 'shift' | 'swap' | 'all';
 
 export const smartTrackingStatusAtom = atom<IkStatusSnapshot | null>(null);
 export const smartTrackingAvailableAtom = atom<boolean>(false);
@@ -423,6 +522,31 @@ export function useSmartTracking() {
   const stopAutoMount = useCallback(() => mountingAction('stop'), [mountingAction]);
   const cancelAutoMount = useCallback(() => mountingAction('cancel'), [mountingAction]);
 
+  const setupAction = useCallback(
+    async (
+      action: FirstTimeSetupAction,
+      opts?: { applyMounting?: boolean; applySwaps?: boolean }
+    ) => {
+      const payload: Record<string, unknown> = { action };
+      if (opts?.applyMounting !== undefined) {
+        payload.applyMounting = opts.applyMounting;
+      }
+      if (opts?.applySwaps !== undefined) {
+        payload.applySwaps = opts.applySwaps;
+      }
+      return postSideband('/api/ik/setup', payload);
+    },
+    []
+  );
+
+  const dismissAlert = useCallback(async (target: AlertDismissTarget) => {
+    return postSideband('/api/ik/alerts/dismiss', { target });
+  }, []);
+
+  const fixLiveSwap = useCallback(async () => {
+    return postSideband('/api/ik/alerts/fix-swap', {});
+  }, []);
+
   return {
     available,
     status,
@@ -435,5 +559,8 @@ export function useSmartTracking() {
     startAutoMount,
     stopAutoMount,
     cancelAutoMount,
+    setupAction,
+    dismissAlert,
+    fixLiveSwap,
   };
 }

@@ -1,9 +1,11 @@
+import { useLocalization } from '@fluent/react';
 import { useTrackingChecklist } from '@/hooks/tracking-checklist';
 import { TrackingChecklist } from './tracking-checklist/TrackingChecklist';
 import { SkeletonVisualizerWidget } from './widgets/SkeletonVisualizerWidget';
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import classNames from 'classnames';
 import { Typography } from './commons/Typography';
+import { Button } from './commons/Button';
 import { useLocaleConfig } from '@/i18n/config';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
 import {
@@ -17,6 +19,8 @@ import { RecordIcon } from './commons/icon/RecordIcon';
 import { PauseIcon } from './commons/icon/PauseIcon';
 import { HumanIcon } from './commons/icon/HumanIcon';
 import { EyeIcon } from './commons/icon/EyeIcon';
+import { CloseIcon } from './commons/icon/CloseIcon';
+import { WarningIcon } from './commons/icon/WarningIcon';
 import { useConfig } from '@/hooks/config';
 import { useBHV } from '@/hooks/bvh';
 import { usePauseTracking } from '@/hooks/pause-tracking';
@@ -25,6 +29,7 @@ import { useAtom, useAtomValue } from 'jotai';
 import {
   showLearnedTrackersAtom,
   smartTrackingAvailableAtom,
+  useSmartTracking,
   useSmartTrackingSubscription,
 } from '@/hooks/smart-tracking';
 import { CHECKBOX_CLASSES } from './commons/Checkbox';
@@ -150,6 +155,163 @@ export function PreviewControls({ open }: { open: boolean }) {
   );
 }
 
+function PreviewAlerts({ open }: { open: boolean }) {
+  const { l10n } = useLocalization();
+  const { available, status, startAutoMount, dismissAlert, fixLiveSwap } =
+    useSmartTracking();
+  const [busyKey, setBusyKey] = useState<'mount' | 'swap' | 'dismiss' | null>(
+    null
+  );
+  const [filteringDismissed, setFilteringDismissed] = useState(false);
+
+  if (!available || !status) return null;
+
+  const sessionShift = status.sessionShift;
+  const liveSwap = status.liveSwap;
+  const showShift = Boolean(
+    sessionShift?.shiftDetected && !sessionShift?.dismissed
+  );
+  const showSwap = Boolean(liveSwap?.active && !liveSwap?.dismissed);
+  const showFiltering = Boolean(status.filteringWarning && !filteringDismissed);
+
+  if (!showShift && !showSwap && !showFiltering) return null;
+
+  const cardPointerClass = open ? 'pointer-events-auto' : 'pointer-events-none';
+  const mountingIdle = !status.mounting || status.mounting.state === 'IDLE';
+
+  return (
+    <div
+      className={classNames(
+        'absolute right-2 left-2 bottom-20 z-20 flex flex-col gap-2 pointer-events-none max-h-[calc(100%-11rem)] overflow-y-auto transition-opacity',
+        open ? 'opacity-100' : 'opacity-0'
+      )}
+    >
+      {showShift && (
+        <div
+          className={classNames(
+            cardPointerClass,
+            'bg-background-80 bg-opacity-90 border border-status-warning border-opacity-50 rounded-lg p-2.5 shadow-md flex flex-col gap-2'
+          )}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-status-warning mt-1.5 flex-shrink-0" />
+              <Typography id="home-smart_tracking-alerts-session_shift" />
+            </div>
+            <button
+              type="button"
+              disabled={busyKey !== null}
+              onClick={async () => {
+                setBusyKey('dismiss');
+                try {
+                  await dismissAlert('shift');
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+              aria-label={l10n.getString('home-smart_tracking-alerts-dismiss')}
+              className="w-5 h-5 rounded-full hover:bg-background-60 flex items-center justify-center cursor-pointer flex-shrink-0"
+            >
+              <CloseIcon size={14} className="stroke-background-20" />
+            </button>
+          </div>
+          <div className="flex justify-end">
+            <Button
+              variant="primary"
+              className="py-1 px-2.5"
+              disabled={busyKey !== null || !mountingIdle}
+              onClick={async () => {
+                setBusyKey('mount');
+                try {
+                  await startAutoMount();
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+              id="home-smart_tracking-alerts-run_auto_mount"
+            />
+          </div>
+        </div>
+      )}
+
+      {showSwap && liveSwap && (
+        <div
+          className={classNames(
+            cardPointerClass,
+            'bg-background-80 bg-opacity-90 border border-status-warning border-opacity-60 rounded-lg p-2.5 shadow-md flex flex-col gap-2'
+          )}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <span className="text-status-warning mt-0.5 flex-shrink-0">
+                <WarningIcon width={15} />
+              </span>
+              <Typography
+                id="home-smart_tracking-alerts-live_swap"
+                vars={{ pair: liveSwap.primaryLabel ?? 'trackers' }}
+              />
+            </div>
+            <button
+              type="button"
+              disabled={busyKey !== null}
+              onClick={async () => {
+                setBusyKey('dismiss');
+                try {
+                  await dismissAlert('swap');
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+              aria-label={l10n.getString('home-smart_tracking-alerts-dismiss')}
+              className="w-5 h-5 rounded-full hover:bg-background-60 flex items-center justify-center cursor-pointer flex-shrink-0"
+            >
+              <CloseIcon size={14} className="stroke-background-20" />
+            </button>
+          </div>
+          <div className="flex justify-end">
+            <Button
+              variant="primary"
+              className="py-1 px-2.5"
+              disabled={busyKey !== null}
+              onClick={async () => {
+                setBusyKey('swap');
+                try {
+                  await fixLiveSwap();
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+              id="home-smart_tracking-alerts-fix_swap"
+            />
+          </div>
+        </div>
+      )}
+
+      {showFiltering && (
+        <div
+          className={classNames(
+            cardPointerClass,
+            'bg-background-80 bg-opacity-90 border border-background-40 rounded-lg px-2.5 py-1.5 shadow-md flex items-center justify-between gap-2'
+          )}
+        >
+          <Typography
+            color="secondary"
+            id="home-smart_tracking-alerts-filtering_warning"
+          />
+          <button
+            type="button"
+            onClick={() => setFilteringDismissed(true)}
+            aria-label={l10n.getString('home-smart_tracking-alerts-dismiss')}
+            className="w-5 h-5 rounded-full hover:bg-background-60 flex items-center justify-center cursor-pointer flex-shrink-0"
+          >
+            <CloseIcon size={14} className="stroke-background-20" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PreviewSection({ open }: { open: boolean }) {
   const { config, setConfig } = useConfig();
   const [disabledRender, setDisabledRender] = useState(config?.skeletonPreview);
@@ -230,6 +392,7 @@ function PreviewSection({ open }: { open: boolean }) {
           />
         </label>
       )}
+      <PreviewAlerts open={open} />
       <PreviewControls open={open} />
     </div>
   );

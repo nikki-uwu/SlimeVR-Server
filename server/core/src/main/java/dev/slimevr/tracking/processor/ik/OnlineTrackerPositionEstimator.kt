@@ -1352,6 +1352,8 @@ class OnlineTrackerPositionEstimator(
 
 	fun isEdgeGreen(edgeIndex: Int): Boolean = edgeGreen[edgeIndex]
 
+	fun isEdgeWarmTrusted(edgeIndex: Int): Boolean = edgeWarmTrusted[edgeIndex]
+
 	fun isEdgeVerifying(edgeIndex: Int): Boolean = edgeVerifying[edgeIndex]
 
 	fun getLastVerifyRelRms(edgeIndex: Int): Double = lastVerifyRelRms[edgeIndex]

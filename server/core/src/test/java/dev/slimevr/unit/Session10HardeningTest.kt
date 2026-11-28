@@ -353,7 +353,8 @@ class Session10HardeningTest {
 		val (_, skel, pair) = makeSkeleton()
 		val (head, imus) = pair
 		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
-		val ah = AutoHeadingRecovery(strap)
+		// Isolate cold MHE/SVF4 HMD-on-table hold behavior with seated PCB drift disabled.
+		val ah = AutoHeadingRecovery(strap).apply { setSeatedDriftEnabledState(false) }
 		val pip = AnalyticalSmoothSpine(skel, autoHeadingProvider = { ah })
 
 		var simNs = 1_000_000_000L

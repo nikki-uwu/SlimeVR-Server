@@ -60,6 +60,7 @@ import { ElectronContextC, provideElectron } from './hooks/electron';
 import { AppLocalizationProvider } from './i18n/config';
 import { openUrl } from './hooks/crossplatform';
 import { UdevRulesModal } from './components/onboarding/UdevRulesModal';
+import { FirstTimeSetupPage } from './components/setup/FirstTimeSetupPage';
 
 export const GH_REPO = 'SlimeVR/SlimeVR-Server';
 export const VersionContext = createContext('');
@@ -85,6 +86,14 @@ function Layout() {
             element={
               <MainLayout isMobile={isMobile} full>
                 <Home />
+              </MainLayout>
+            }
+          />
+          <Route
+            path="/first-time-setup"
+            element={
+              <MainLayout isMobile={isMobile}>
+                <FirstTimeSetupPage />
               </MainLayout>
             }
           />

@@ -30,6 +30,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `POST /api/ik/proportions/calibrate` `{"action":"start"|"stop"|"cancel"|"apply"|"dismiss","applyMounting"?:boolean}`
  *   - `POST /api/ik/recorder`            `{"action":"start"|"stop"}`
  *   - `POST /api/ik/mounting`            `{"action":"start"|"stop"|"cancel"}`
+ *   - `POST /api/ik/setup`               `{"action":"start"|"stop"|"cancel"|"apply","applyMounting"?:boolean,"applySwaps"?:boolean}`
+ *   - `POST /api/ik/alerts/dismiss`      `{"target":"shift"|"swap"|"all"}`
+ *   - `POST /api/ik/alerts/fix-swap`     `{}`
  */
 class IkSidebandServer(
 	private val managerProvider: () -> IkHeadingManager,
@@ -89,6 +92,9 @@ class IkSidebandServer(
 			srv.createContext("/api/ik/proportions/calibrate") { ex -> handleProportions(ex) }
 			srv.createContext("/api/ik/recorder") { ex -> handleRecorder(ex) }
 			srv.createContext("/api/ik/mounting") { ex -> handleMounting(ex) }
+			srv.createContext("/api/ik/setup") { ex -> handleSetup(ex) }
+			srv.createContext("/api/ik/alerts/dismiss") { ex -> handleAlertsDismiss(ex) }
+			srv.createContext("/api/ik/alerts/fix-swap") { ex -> handleAlertsFixSwap(ex) }
 			srv.start()
 			server = srv
 			LogManager.info("[IkSideband] Listening strictly on http://127.0.0.1:${srv.address.port}")
@@ -275,8 +281,9 @@ class IkSidebandServer(
 			val sm = if (body.has("spineIkMode")) body.get("spineIkMode").asText() else null
 			val pd = if (body.has("poseDisagreementGuardEnabled")) body.get("poseDisagreementGuardEnabled").asBoolean() else null
 			val om = if (body.has("onlineMountingEnabled")) body.get("onlineMountingEnabled").asBoolean() else null
+			val sd = if (body.has("seatedDriftEnabled") && !body.get("seatedDriftEnabled").isNull) body.get("seatedDriftEnabled").asBoolean() else null
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
@@ -367,6 +374,87 @@ class IkSidebandServer(
 		}
 	}
 
+	private fun handleSetup(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val action = body.get("action")?.asText()?.lowercase() ?: ""
+			if (action != "start" && action != "stop" && action != "cancel" && action != "apply") {
+				sendError(ex, 400, "Invalid action (expected start|stop|cancel|apply)")
+				return
+			}
+			val applyMounting = if (body.has("applyMounting") && !body.get("applyMounting").isNull) {
+				body.get("applyMounting").asBoolean(true)
+			} else {
+				true
+			}
+			val applySwaps: Boolean? = if (body.has("applySwaps") && !body.get("applySwaps").isNull) {
+				body.get("applySwaps").asBoolean()
+			} else {
+				null
+			}
+			val snap = runOnServerThread {
+				managerProvider().handleFirstTimeSetupAction(action, applyMounting, applySwaps)
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleAlertsDismiss(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			val body = readBodyJson(ex)
+			val target = body.get("target")?.asText()?.lowercase() ?: ""
+			if (target != "shift" && target != "swap" && target != "all") {
+				sendError(ex, 400, "Invalid target (expected shift|swap|all)")
+				return
+			}
+			val snap = runOnServerThread {
+				val mgr = managerProvider()
+				when (target) {
+					"shift" -> mgr.dismissShiftAlert()
+
+					"swap" -> mgr.dismissSwapAlert()
+
+					else -> {
+						mgr.dismissShiftAlert()
+						mgr.dismissSwapAlert()
+					}
+				}
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
+	private fun handleAlertsFixSwap(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			readBodyJson(ex)
+			val snap = runOnServerThread {
+				managerProvider().applyLiveSwapFix()
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			sendError(ex, 400, e.message ?: "Bad request")
+		}
+	}
+
 	private fun handleRoot(ex: HttpExchange) {
 		try {
 			if (handlePreflight(ex)) return
@@ -406,6 +494,7 @@ private val FALLBACK_HTML = """
   <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
   <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle High-Disturbance Tracker Filter</button>
   <button onclick="toggle('onlineMountingEnabled')">Toggle Online Mounting Adaptation</button>
+  <button onclick="toggle('seatedDriftEnabled')">Toggle Seated Drift Pre-Comp</button>
   <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>
 </div>
 <div class="card"><pre id="out">Connecting...</pre></div>

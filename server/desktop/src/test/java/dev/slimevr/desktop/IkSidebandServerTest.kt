@@ -77,6 +77,15 @@ class IkSidebandServerTest {
 			assertTrue(node.get("config").get("autoHeadingEnabled").asBoolean())
 			assertTrue(node.get("config").get("rigidSpineIkEnabled").asBoolean())
 			assertTrue(node.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertTrue(node.get("config").get("seatedDriftEnabled").asBoolean())
+			assertTrue(node.get("seatedDrift").get("enabled").asBoolean())
+			assertEquals(9, node.get("seatedDrift").get("estDriftDpm").size())
+			assertFalse(node.get("sessionShift").get("shiftDetected").asBoolean())
+			assertFalse(node.get("liveSwap").get("active").asBoolean())
+			assertEquals(-1, node.get("liveSwap").get("roleA").asInt())
+			assertEquals(-1, node.get("liveSwap").get("roleB").asInt())
+			assertEquals("IDLE", node.get("firstTimeSetup").get("state").asText())
+			assertFalse(node.get("filteringWarning").asBoolean())
 			assertTrue(node.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(node.get("poseDisagreementGuard").get("active").asBoolean())
 			assertEquals(1.0, node.get("poseDisagreementGuard").get("minW").asDouble(), 1e-6)
@@ -98,16 +107,19 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":false,"proportionsPromptDismissed":true}""",
+				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":false,"seatedDriftEnabled":false,"proportionsPromptDismissed":true}""",
 			)
 			assertEquals(200, cCfg)
 			val cfgNode = mapper.readTree(cfgResp)
 			assertFalse(cfgNode.get("config").get("autoHeadingEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("rigidSpineIkEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertFalse(cfgNode.get("config").get("seatedDriftEnabled").asBoolean())
+			assertFalse(cfgNode.get("seatedDrift").get("enabled").asBoolean())
 			assertFalse(cfgNode.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(cfgNode.get("proportions").get("shouldPrompt").asBoolean())
 			assertFalse(mgr.autoHeading.enabled)
+			assertFalse(mgr.autoHeading.seatedDriftEnabled)
 			assertFalse(mgr.analyticalSpine.enabled)
 			assertFalse(mgr.highDisturbanceFilter.enabled)
 			assertTrue(Files.exists(cfgPath), "ik_heading_config.yml must be saved atomically")
@@ -117,6 +129,7 @@ class IkSidebandServerTest {
 			assertFalse(mgrReloaded.configManager.config.autoHeadingEnabled)
 			assertFalse(mgrReloaded.configManager.config.rigidSpineIkEnabled)
 			assertFalse(mgrReloaded.configManager.config.poseDisagreementGuardEnabled)
+			assertFalse(mgrReloaded.configManager.config.seatedDriftEnabled)
 			assertTrue(mgrReloaded.configManager.config.proportionsPromptDismissed)
 			mgrReloaded.shutdown()
 
@@ -169,6 +182,35 @@ class IkSidebandServerTest {
 
 			val (cMBad, _) = request(port, "POST", "/api/ik/mounting", """{"action":"bogus"}""")
 			assertEquals(400, cMBad)
+
+			// 5c. POST /api/ik/setup, /api/ik/alerts/dismiss, /api/ik/alerts/fix-swap
+			val (cS1, s1Resp) = request(port, "POST", "/api/ik/setup", """{"action":"start"}""")
+			assertEquals(200, cS1)
+			assertEquals("CAPTURING", mapper.readTree(s1Resp).get("firstTimeSetup").get("state").asText())
+			assertTrue(mgr.autoHeading.pausedForCalibration)
+			val (cS2, s2Resp) = request(port, "POST", "/api/ik/setup", """{"action":"cancel"}""")
+			assertEquals(200, cS2)
+			assertEquals("IDLE", mapper.readTree(s2Resp).get("firstTimeSetup").get("state").asText())
+			assertFalse(mgr.autoHeading.pausedForCalibration)
+			val (cSBad, _) = request(port, "POST", "/api/ik/setup", """{"action":"invalid"}""")
+			assertEquals(400, cSBad)
+
+			val (cD1, d1Resp) = request(port, "POST", "/api/ik/alerts/dismiss", """{"target":"shift"}""")
+			assertEquals(200, cD1)
+			assertTrue(mapper.readTree(d1Resp).get("sessionShift").get("dismissed").asBoolean())
+			val (cD2, d2Resp) = request(port, "POST", "/api/ik/alerts/dismiss", """{"target":"swap"}""")
+			assertEquals(200, d2Resp.let { cD2 })
+			assertTrue(mapper.readTree(d2Resp).get("liveSwap").get("dismissed").asBoolean())
+			val (cD3, d3Resp) = request(port, "POST", "/api/ik/alerts/dismiss", """{"target":"all"}""")
+			assertEquals(200, cD3)
+			assertTrue(mapper.readTree(d3Resp).get("sessionShift").get("dismissed").asBoolean())
+			assertTrue(mapper.readTree(d3Resp).get("liveSwap").get("dismissed").asBoolean())
+			val (cDBad, _) = request(port, "POST", "/api/ik/alerts/dismiss", """{"target":"bogus"}""")
+			assertEquals(400, cDBad)
+
+			val (cFx, fxResp) = request(port, "POST", "/api/ik/alerts/fix-swap", "{}")
+			assertEquals(200, cFx)
+			assertFalse(mapper.readTree(fxResp).get("liveSwap").get("active").asBoolean())
 
 			// 6. GET /api/ik/events SSE stream delivers valid JSON data line immediately
 			val sseConn = URL("http://127.0.0.1:$port/api/ik/events").openConnection() as HttpURLConnection
@@ -467,6 +509,189 @@ class IkSidebandServerTest {
 			val appNode = mapper.readTree(appResp)
 			assertTrue(appNode.get("mounting").get("lastResult").isNull, "Applying Proportions w/ mounting must clear stale mounting.lastResult")
 			assertNull(mgr.mounting.lastResult)
+		} finally {
+			server.stop()
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testFirstTimeSetupHttpFlowAndAlertDismissFix(@TempDir tempDir: Path) {
+		fun eulerYzx(yawDeg: Double, pitchDeg: Double, rollDeg: Double): Quaternion = EulerAngles(
+			EulerOrder.YZX,
+			Math.toRadians(pitchDeg).toFloat(),
+			Math.toRadians(yawDeg).toFloat(),
+			Math.toRadians(rollDeg).toFloat(),
+		).toQuaternion().unit()
+
+		fun rotV(q: Quaternion, x: Double, y: Double, z: Double): Vector3 = q.sandwich(Vector3(x.toFloat(), y.toFloat(), z.toFloat()))
+
+		val tHead = Tracker(
+			device = null,
+			id = 0,
+			name = "HEAD",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isHmd = true,
+			trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+		val unassignedImus = Array(7) { idx ->
+			Tracker(
+				device = null,
+				id = idx + 1,
+				name = "blind-imu-$idx",
+				trackerPosition = null,
+				hasRotation = true,
+				hasAcceleration = true,
+				allowReset = true,
+				allowMounting = true,
+				trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val all = listOf(tHead) + unassignedImus.toList()
+		val hpm = HumanPoseManager(all)
+		val skel = HumanSkeleton(hpm, all)
+		skel.highRateRecorder.fallbackTrackersOverride = all
+		val mgr = IkHeadingManager(skel, configPath = tempDir.resolve("ik_heading_config.yml"), startBackgroundWorker = false)
+		val server = IkSidebandServer({ mgr }, port = 0)
+		assertTrue(server.start())
+		val port = server.boundPort
+		try {
+			val st0 = mapper.readTree(request(port, "GET", "/api/ik/status").second)
+			assertEquals(7, st0.get("firstTimeSetup").get("connectedImuCount").asInt())
+			assertEquals(0, st0.get("firstTimeSetup").get("assignedImuCount").asInt())
+			assertEquals(7, st0.get("firstTimeSetup").get("unassignedImuCount").asInt())
+
+			val (cStart, startBody) = request(port, "POST", "/api/ik/setup", """{"action":"start"}""")
+			assertEquals(200, cStart)
+			assertEquals("CAPTURING", mapper.readTree(startBody).get("firstTimeSetup").get("state").asText())
+
+			val lNeck = 0.10
+			val lUch = 0.16
+			val lCh = 0.16
+			val lWa = 0.20
+			val lHi = 0.04
+			val lTh = 0.42
+			val lSn = 0.50
+			val wHip = 0.26
+			val mMount = Array(7) { idx -> eulerYzx(idx * 25.0 - 60.0, 5.0, -3.0) }
+			val dt = 0.02
+			val nSteps = 1200 // 24 s @ 50 Hz
+			val pPrev = Array(7) { Vector3.NULL }
+			val pCur = Array(7) { Vector3.NULL }
+			val pNext = Array(7) { Vector3.NULL }
+
+			fun sampleKin(t: Double, outPos: Array<Vector3>, outQ: Array<Quaternion>): Pair<Vector3, Quaternion> {
+				val isStand = t < 6.0
+				val isPlantedSquat = t in 6.0..15.0
+				val isTurnWalk = t >= 15.0
+				val activeT = kotlin.math.max(0.0, t - 6.0)
+				val walkT = kotlin.math.max(0.0, t - 15.0)
+				val bodyYaw = if (isTurnWalk) {
+					110.0 * kotlin.math.sin(0.95 * walkT) + 45.0 * kotlin.math.sin(1.75 * walkT)
+				} else {
+					0.0
+				}
+				val walkX = if (isTurnWalk) 0.35 * kotlin.math.sin(1.7 * walkT) else 0.0
+				val walkZ = if (isTurnWalk) 0.30 * kotlin.math.cos(1.4 * walkT) - 0.30 else 0.0
+				val headYaw = bodyYaw + if (t in 2.5..6.0) 40.0 * kotlin.math.sin(2.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
+				val headPitch = if (t in 2.5..6.0) 18.0 * kotlin.math.sin(4.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
+				val sq = when {
+					isPlantedSquat -> 0.5 * (1.0 - kotlin.math.cos(2.0 * kotlin.math.PI * activeT / 4.5))
+					isTurnWalk -> 0.25 * (0.5 - 0.5 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.4 * walkT))
+					else -> 0.0
+				}
+				val stepPh = if (isTurnWalk) 4.2 * walkT else 0.0
+				val rollWave = if (!isStand) kotlin.math.sin(2.0 * activeT) else 0.0
+				val qHip = eulerYzx(bodyYaw, -18.0 * sq, 2.0 * rollWave)
+				val qWa = eulerYzx(bodyYaw, -30.0 * sq, 3.0 * rollWave)
+				val qCh = eulerYzx(bodyYaw, -40.0 * sq, 4.0 * rollWave)
+				val stepL = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, kotlin.math.sin(stepPh)) else 0.0
+				val stepR = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, -kotlin.math.sin(stepPh)) else 0.0
+				val qThL = eulerYzx(bodyYaw, 55.0 * sq + stepL, 0.0)
+				val qThR = eulerYzx(bodyYaw, 55.0 * sq + stepR, 0.0)
+				val shStepL = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, kotlin.math.sin(stepPh + 0.5)) else 0.0
+				val shStepR = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, -kotlin.math.sin(stepPh + 0.5)) else 0.0
+				val qShL = eulerYzx(bodyYaw, -30.0 * sq - shStepL, 0.0)
+				val qShR = eulerYzx(bodyYaw, -30.0 * sq - shStepR, 0.0)
+				val qH = eulerYzx(headYaw, headPitch - 12.0 * sq, 0.0)
+
+				val sShL = rotV(qShL, 0.0, lSn - 0.04, 0.0)
+				val sThL = rotV(qThL, 0.0, lTh, 0.0)
+				val xH = rotV(qHip, wHip, 0.0, 0.0)
+				val pAnk = Vector3(walkX.toFloat(), 0.04f, walkZ.toFloat())
+				val pHpL = pAnk + sShL + sThL
+				val pHpMid = pHpL + xH * 0.5f
+				val pHpR = pHpMid + xH * 0.5f
+				val pWaBot = pHpMid + rotV(qHip, 0.0, lHi, 0.0)
+				val pChBot = pWaBot + rotV(qWa, 0.0, lWa, 0.0)
+				val pNk = pChBot + rotV(qCh, 0.0, lUch + lCh, 0.0)
+				val pHead = pNk + rotV(qH, 0.0, lNeck, -0.10)
+
+				outQ[0] = qHip
+				outQ[1] = qWa
+				outQ[2] = qCh
+				outQ[3] = qThL
+				outQ[4] = qThR
+				outQ[5] = qShL
+				outQ[6] = qShR
+
+				outPos[0] = pHpMid + rotV(qHip, 0.0, 0.02, 0.06)
+				outPos[1] = pWaBot + rotV(qWa, 0.0, 0.10, 0.05)
+				outPos[2] = pChBot + rotV(qCh, 0.0, 0.16, 0.08)
+				outPos[3] = pHpL + rotV(qThL, -0.02, -0.20, 0.04)
+				outPos[4] = pHpR + rotV(qThR, 0.02, -0.20, 0.04)
+				outPos[5] = (pHpL - sThL) + rotV(qShL, -0.02, -0.25, 0.03)
+				outPos[6] = (pHpR - rotV(qThR, 0.0, lTh, 0.0)) + rotV(qShR, 0.02, -0.25, 0.03)
+				return pHead to qH
+			}
+
+			val qCur = Array(7) { Quaternion.IDENTITY }
+			val qDummy = Array(7) { Quaternion.IDENTITY }
+			val invDt2 = (1.0 / (dt * dt)).toFloat()
+			val t0Ns = System.nanoTime()
+			for (i in 0 until nSteps) {
+				val t = i * dt
+				sampleKin(t - dt, pPrev, qDummy)
+				sampleKin(t + dt, pNext, qDummy)
+				val (pH, qH) = sampleKin(t, pCur, qCur)
+				tHead.position = pH
+				tHead.setRotation(qH)
+				for (k in 0 until 7) {
+					val qr = (qCur[k] * mMount[k]).unit()
+					val aWorld = (pNext[k] - pCur[k] * 2f + pPrev[k]) * invDt2
+					val aLocal = qr.inv().sandwich(aWorld)
+					unassignedImus[k].setRotation(qr)
+					unassignedImus[k].setAcceleration(aLocal)
+				}
+				mgr.preUpdatePose(t0Ns + (t * 1e9).toLong())
+			}
+
+			val (cStop, stopBody) = request(port, "POST", "/api/ik/setup", """{"action":"stop"}""")
+			assertEquals(200, cStop)
+			val stopNode = mapper.readTree(stopBody).get("firstTimeSetup")
+			assertEquals("SOLVED", stopNode.get("state").asText())
+			assertTrue(stopNode.get("summary").get("ok").asBoolean())
+			assertEquals(7, stopNode.get("summary").get("unassignedDetectedCount").asInt())
+			assertTrue(stopNode.get("summary").get("lrConfident").asBoolean())
+			val mappingsNode = stopNode.get("summary").get("unassignedMappings")
+			assertEquals(7, mappingsNode.size())
+			assertEquals("HIP", mappingsNode[0].get("predictedRole").asText())
+			assertEquals(0, mappingsNode[0].get("predictedRoleIndex").asInt())
+
+			val (cApp, appBody) = request(port, "POST", "/api/ik/setup", """{"action":"apply","applyMounting":true,"applySwaps":null}""")
+			assertEquals(200, cApp)
+			val appJson = mapper.readTree(appBody)
+			assertEquals("IDLE", appJson.get("firstTimeSetup").get("state").asText())
+			assertTrue(appJson.get("strapSelfId").get("allGreen").asBoolean())
+			assertEquals(6, appJson.get("strapSelfId").get("nGreen").asInt())
+			assertEquals(unassignedImus[0], skel.hipTracker)
+			assertEquals(unassignedImus[3], skel.leftUpperLegTracker)
+			assertEquals(unassignedImus[4], skel.rightUpperLegTracker)
 		} finally {
 			server.stop()
 			mgr.shutdown()

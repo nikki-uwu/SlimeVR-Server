@@ -8,6 +8,7 @@ import { RulerIcon } from './commons/icon/RulerIcon';
 import { useBreakpoint } from '@/hooks/breakpoint';
 import { HomeIcon } from './commons/icon/HomeIcon';
 import { SkiIcon } from './commons/icon/SkiIcon';
+import { SparkleIcon } from './commons/icon/SparkleIcon';
 import { WifiIcon } from './commons/icon/WifiIcon';
 
 export function NavButton({
@@ -70,6 +71,9 @@ export function MainLinks() {
     <>
       <NavButton to="/" icon={<HomeIcon />}>
         {l10n.getString('navbar-home')}
+      </NavButton>
+      <NavButton to="/first-time-setup" icon={<SparkleIcon />}>
+        {l10n.getString('navbar-first_time_setup')}
       </NavButton>
       <NavButton
         to="/onboarding/trackers-assign"

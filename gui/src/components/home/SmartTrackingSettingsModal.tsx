@@ -6,6 +6,18 @@ import { Button } from '@/components/commons/Button';
 import { CheckboxInternal } from '@/components/commons/Checkbox';
 import { useSmartTracking } from '@/hooks/smart-tracking';
 
+const SEATED_SLOT_LABELS = [
+  'Hip',
+  'Waist',
+  'Chest',
+  'L Thigh',
+  'R Thigh',
+  'L Shin',
+  'R Shin',
+  'L Arm',
+  'R Arm',
+];
+
 export function SmartTrackingSettingsModal({
   isOpen,
   onClose,
@@ -27,6 +39,7 @@ export function SmartTrackingSettingsModal({
     proportions,
     poseDisagreementGuard,
     onlineMounting,
+    seatedDrift,
   } = status;
   const poseGuardEnabled = config.poseDisagreementGuardEnabled ?? true;
   const poseGuardActive = poseGuardEnabled && !!poseDisagreementGuard?.active;
@@ -45,6 +58,30 @@ export function SmartTrackingSettingsModal({
     : onlineMountingActive
       ? `${l10n.getString('home-smart_tracking-status-active')} (${onlineMountingMax.toFixed(1)} deg max, ${onlineMountingAcc.toFixed(0)}s)`
       : `${l10n.getString('home-smart_tracking-status-standby')} (${onlineMountingAcc.toFixed(0)}s)`;
+  const seatedDriftEnabled = config.seatedDriftEnabled ?? true;
+  const seatedPostureActive =
+    seatedDriftEnabled && !!seatedDrift?.seatedPostureActive;
+  const seatedDriftStatusText = !seatedDriftEnabled
+    ? l10n.getString('home-smart_tracking-status-off')
+    : seatedPostureActive
+      ? l10n.getString('home-smart_tracking-status-active_seated')
+      : l10n.getString('home-smart_tracking-status-standby');
+  const learnedAxisList = seatedDrift?.learnedAxisCount ?? [];
+  const estDriftList = seatedDrift?.estDriftDpm ?? [];
+  const appliedSeatedList = seatedDrift?.appliedSeatedDeg ?? [];
+  const totalLearnedAxes = learnedAxisList.reduce((acc, v) => acc + v, 0);
+  const totalPossibleAxes = learnedAxisList.length * 3;
+  const activeSeatedSlots = learnedAxisList
+    .map((axes, idx) => ({
+      slot: idx,
+      axes,
+      dpm: estDriftList[idx] ?? 0,
+      appliedDeg: appliedSeatedList[idx] ?? 0,
+    }))
+    .filter(
+      (s) =>
+        s.axes > 0 || Math.abs(s.dpm) >= 0.05 || Math.abs(s.appliedDeg) >= 0.05
+    );
   const isCalibrated = proportions.status === 'CALIBRATED';
   const eyeHeightCm = proportions.eyeHeightCm ?? proportions.currentHeightCm;
   const fullHeightCm = proportions.estimatedFullHeightCm ?? eyeHeightCm / 0.936;
@@ -52,7 +89,7 @@ export function SmartTrackingSettingsModal({
   return (
     <BaseModal
       isOpen={isOpen}
-      appendClasses="max-w-xl w-full"
+      appendClasses="max-w-xl w-full max-h-[90vh] overflow-y-auto"
       closeable
       onRequestClose={onClose}
     >
@@ -245,6 +282,74 @@ export function SmartTrackingSettingsModal({
               }
             }}
           />
+        </div>
+
+        {/* Seated & Lying Drift Pre-Compensation */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <Typography
+              variant="section-title"
+              id="home-smart_tracking-settings-seated_drift"
+            />
+            <span
+              className={
+                !seatedDriftEnabled
+                  ? 'inline-flex items-center gap-1.5 text-standard-bold text-background-10 bg-background-70 rounded-md px-2 py-0.5'
+                  : 'inline-flex items-center gap-1.5 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5'
+              }
+            >
+              <span
+                className={
+                  !seatedDriftEnabled
+                    ? 'w-2 h-2 rounded-full bg-background-30'
+                    : seatedPostureActive
+                      ? 'w-2 h-2 rounded-full bg-status-success animate-pulse'
+                      : 'w-2 h-2 rounded-full bg-status-success'
+                }
+              />
+              {seatedDriftStatusText}
+            </span>
+          </div>
+          <CheckboxInternal
+            name="smartTracking.seatedDriftEnabled"
+            variant="toggle"
+            outlined
+            color="secondary"
+            checked={seatedDriftEnabled}
+            disabled={busy}
+            label={l10n.getString(
+              'home-smart_tracking-settings-seated_drift_toggle'
+            )}
+            onChange={async (e) => {
+              setBusy(true);
+              try {
+                await updateConfig({
+                  seatedDriftEnabled: e.currentTarget.checked,
+                });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+          {seatedDrift && (
+            <div className="flex flex-col gap-1.5 bg-background-70 rounded-md px-3 py-2">
+              <Typography color="secondary">
+                {`Active seated trackers: ${seatedDrift.activeSeatedCount} · 3D PCB axes learned: ${totalLearnedAxes}/${totalPossibleAxes}`}
+              </Typography>
+              {activeSeatedSlots.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {activeSeatedSlots.map((s) => (
+                    <span
+                      key={s.slot}
+                      className="text-standard text-background-20 bg-background-80 rounded px-2 py-0.5"
+                    >
+                      {`${SEATED_SLOT_LABELS[s.slot] ?? `Slot ${s.slot + 1}`}: ${s.axes}/3 axes · ${s.dpm.toFixed(1)} dpm (${s.appliedDeg >= 0 ? '+' : ''}${s.appliedDeg.toFixed(1)} deg)`}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Low-impact background scheduling */}
