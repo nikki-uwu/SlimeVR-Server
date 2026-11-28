@@ -855,7 +855,12 @@ class HumanSkeleton(
 			}
 
 			// Hip and hip tracker
-			getFirstAvailableTracker(hipTracker, waistTracker, chestTracker, upperChestTracker)?.let {
+			val activeHipTracker = if (hipTracker?.status?.sendData == false && waistTracker?.status?.sendData == true) {
+				waistTracker
+			} else {
+				getFirstAvailableTracker(hipTracker, waistTracker, chestTracker, upperChestTracker)
+			}
+			activeHipTracker?.let {
 				hipBone.setRotation(it.getRotation())
 				hipTrackerBone.setRotation(it.getRotation())
 			}
@@ -2006,7 +2011,9 @@ class HumanSkeleton(
 	fun getPauseTracking(): Boolean = pauseTracking
 
 	fun setPauseTracking(pauseTracking: Boolean, sourceName: String?) {
-		if (!pauseTracking && this.pauseTracking) {
+		if (pauseTracking && !this.pauseTracking) {
+			ikHeadingManager.onPauseTracking()
+		} else if (!pauseTracking && this.pauseTracking) {
 			// If unpausing tracking, clear the legtweaks buffer and high-disturbance tracker filter state
 			legTweaks.resetBuffer()
 			ikHeadingManager.onUnpauseTracking()

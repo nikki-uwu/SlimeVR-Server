@@ -740,7 +740,30 @@ class HighDisturbanceTrackerFilter {
 		resetContinuousState()
 	}
 
+	/**
+	 * Immediately drops active hold/damping overrides across all slots so a recenter,
+	 * HMD outage, or stabilization hold never freezes bones on pre-outage orientations.
+	 */
+	internal fun clearDampedState() {
+		resetDobKfState()
+		curW.fill(1.0)
+		slotDamped.fill(false)
+		for (k in 0 until NUM_NODES) {
+			qEstX[k] = qMeasX[k]
+			qEstY[k] = qMeasY[k]
+			qEstZ[k] = qMeasZ[k]
+			qEstW[k] = qMeasW[k]
+			System.arraycopy(curRmeas, k * 9, rEst, k * 9, 9)
+			System.arraycopy(curRmeas, k * 9, rTrue, k * 9, 9)
+		}
+		isActive = false
+		latestMinW = 1.0
+		latestDampedCount = 0
+		latestDampedSlot = -1
+	}
+
 	fun onYawOrRecenterReset() {
+		clearDampedState()
 		if (filtersInitialized) {
 			pendingRcReset = true
 		} else {
@@ -895,11 +918,7 @@ class HighDisturbanceTrackerFilter {
 		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (!enabled || pausedForCalibration || skeleton.getPauseTracking()) {
-			slotDamped.fill(false)
-			isActive = false
-			latestMinW = 1.0
-			latestDampedCount = 0
-			latestDampedSlot = -1
+			clearDampedState()
 			return
 		}
 
@@ -1038,11 +1057,7 @@ class HighDisturbanceTrackerFilter {
 		resetCounter: Int? = null,
 	) {
 		if (!enabled || pausedForCalibration) {
-			slotDamped.fill(false)
-			isActive = false
-			latestMinW = 1.0
-			latestDampedCount = 0
-			latestDampedSlot = -1
+			clearDampedState()
 			return
 		}
 

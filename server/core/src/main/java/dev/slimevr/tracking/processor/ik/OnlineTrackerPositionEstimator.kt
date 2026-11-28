@@ -718,6 +718,7 @@ class OnlineTrackerPositionEstimator(
 		comValid = false
 		comWarmupRemainingS = COM_WARMUP_S
 		staleHoldDtS = 0.0
+		lastTickNs = 0L
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
@@ -872,6 +873,7 @@ class OnlineTrackerPositionEstimator(
 
 	/** Live tick called from `HumanSkeleton.updatePose()` (supports 6, 7, or 9 physical IMUs). */
 	fun updateFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()): Boolean {
+		if (skeleton.getPauseTracking()) return false
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return false
 		val waist = skeleton.waistTracker
 		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return false

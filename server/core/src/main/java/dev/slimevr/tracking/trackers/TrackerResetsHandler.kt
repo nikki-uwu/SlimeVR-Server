@@ -43,6 +43,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	var allowDriftCompensation = false
 	var lastResetQuaternion: Quaternion? = null
 
+	val hasResetApplied: Boolean
+		get() = lastResetQuaternion != null
+
 	// Manual mounting orientation
 	var mountingOrientation = HalfHorizontal
 		set(value) {

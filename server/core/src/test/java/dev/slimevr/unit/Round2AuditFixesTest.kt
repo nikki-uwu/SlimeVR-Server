@@ -5,10 +5,12 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
+import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -603,6 +605,269 @@ class Round2AuditFixesTest {
 			}
 			assertEquals(8, pokeId.nGreenEdges(), "025130 hand-pokes must produce 0 false verification/slip drops")
 			assertTrue(pokeId.lastSnapshot.suspectedSlipEdges.isEmpty(), "025130 hand-pokes must produce 0 false suspectedSlipEdges")
+		}
+	}
+
+	@Test
+	fun testFix1_HmdOutageStallHoldClearsDampedBonesZeroFreeze() {
+		val (skel, headT, tMap) = makeFull9Skeleton()
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.updateConfigPatch(
+				autoHeadingEnabled = false,
+				strapAdaptationEnabled = false,
+				rigidSpineIkEnabled = false,
+				poseDisagreementGuardEnabled = true,
+				onlineMountingEnabled = false,
+			)
+			val dtNs = 5_000_000L
+			var nowNs = 10_000_000_000L
+			headT.position = Vector3(0f, 1.65f, 0f)
+			headT.setRotation(Quaternion.IDENTITY)
+			for (t in tMap.values) {
+				if (!t.isHmd) {
+					t.setRotation(Quaternion.IDENTITY)
+					t.setAcceleration(Vector3.NULL)
+				}
+			}
+			skel.resetTrackersFull("junit")
+			// 1. Warm up 2.0 s clean upright pose
+			repeat(400) {
+				nowNs += dtNs
+				headT.position = Vector3(0f, 1.65f, 0f)
+				headT.setRotation(Quaternion.IDENTITY)
+				for (t in tMap.values) {
+					if (!t.isHmd) {
+						t.setRotation(Quaternion.IDENTITY)
+						t.setAcceleration(Vector3.NULL)
+					}
+				}
+				skel.updatePose(nowNs)
+			}
+
+			// 2. Poke CHEST +55 deg so slot 2 enters damped hold state
+			val tChest = tMap[TrackerPosition.CHEST]!!
+			val qPoke55 = pitchQ(55.0)
+			repeat(80) { s ->
+				nowNs += dtNs
+				tChest.setRotation(qPoke55)
+				tChest.setAcceleration(if (s < 5) Vector3(0f, 0f, 8f) else Vector3.NULL)
+				skel.updatePose(nowNs)
+			}
+			tChest.setAcceleration(Vector3.NULL)
+			assertTrue(mgr.highDisturbanceFilter.isSlotDamped(2), "CHEST must be damped before HMD outage")
+			assertTrue(mgr.highDisturbanceFilter.latestDampedCount > 0)
+
+			// 3. Simulate HMD disconnect / STALL_HOLD (head status DISCONNECTED + large teleport)
+			headT.status = TrackerStatus.DISCONNECTED
+			headT.position = Vector3(1.2f, 1.65f, 0f)
+			headT.setRotation(yawQ(90.0))
+			nowNs += dtNs
+			skel.updatePose(nowNs)
+
+			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "HMD disconnect/jump must enter stabilizing state")
+			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount, "STALL_HOLD must immediately clear damped count")
+			assertFalse(mgr.highDisturbanceFilter.isSlotDamped(2), "CHEST damped override must clear on HMD outage (zero freeze)")
+			assertFalse(mgr.highDisturbanceFilter.isActive, "Filter must not stay active across stabilization")
+
+			// Verify chest bone is NOT stuck frozen on pre-outage ~0 deg pose when tracker moves to +30 deg
+			val qLive30 = pitchQ(30.0)
+			tChest.setRotation(qLive30)
+			nowNs += dtNs
+			skel.updatePose(nowNs)
+			val chestWorld = (skel.chestBone.getGlobalRotation() * skel.chestBone.rotationOffset.inv()).unit()
+			val dChestVsTracker = IkMath.quatAngleDeg(chestWorld, tChest.getRotation())
+			assertTrue(dChestVsTracker < 1.0, "Chest bone must follow live tracker instead of freezing on pre-outage qEst (err=$dChestVsTracker deg)")
+			assertTrue(IkMath.quatAngleDeg(chestWorld, Quaternion.IDENTITY) > 25.0, "Chest bone must actually move with live tracker")
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testFix2_HipDisconnectFallsBackToWaistAndRestoresCleanly() {
+		val (skel, headT, tMap) = makeFull9Skeleton()
+		val tHip = tMap[TrackerPosition.HIP]!!
+		val tWaist = tMap[TrackerPosition.WAIST]!!
+		var nowNs = 5_000_000_000L
+		headT.position = Vector3(0f, 1.65f, 0f)
+		headT.setRotation(Quaternion.IDENTITY)
+		for (t in tMap.values) {
+			if (!t.isHmd) t.setRotation(Quaternion.IDENTITY)
+		}
+		skel.resetTrackersFull("junit")
+		skel.updatePose(nowNs)
+		val hipLenPre = skel.hipBone.length
+		val lHipLenPre = skel.leftHipBone.length
+
+		// 1. HIP tracker drops RF (status = DISCONNECTED) while frozen at IDENTITY; WAIST pitches +35 deg
+		tHip.status = TrackerStatus.DISCONNECTED
+		tHip.setRotation(Quaternion.IDENTITY)
+		val qWaist35 = pitchQ(35.0)
+		tWaist.setRotation(qWaist35)
+		nowNs += 5_000_000L
+		skel.updatePose(nowNs)
+
+		val hipBoneWorld = (skel.hipBone.getGlobalRotation() * skel.hipBone.rotationOffset.inv()).unit()
+		val hipTrBoneWorld = (skel.hipTrackerBone.getGlobalRotation() * skel.hipTrackerBone.rotationOffset.inv()).unit()
+		assertTrue(
+			IkMath.quatAngleDeg(hipBoneWorld, tWaist.getRotation()) < 1.0,
+			"Disconnected HIP must fall back cleanly to online WAIST (err=${IkMath.quatAngleDeg(hipBoneWorld, tWaist.getRotation())} deg)",
+		)
+		assertTrue(
+			IkMath.quatAngleDeg(hipTrBoneWorld, tWaist.getRotation()) < 1.0,
+			"hipTrackerBone must follow online WAIST during HIP dropout",
+		)
+		assertTrue(IkMath.quatAngleDeg(hipBoneWorld, tHip.getRotation()) > 30.0, "hipBone must move away from frozen disconnected HIP")
+		assertEquals(hipLenPre, skel.hipBone.length, 1e-6f, "0.000000 mm stretch on hipBone")
+		assertEquals(lHipLenPre, skel.leftHipBone.length, 1e-6f, "0.000000 mm stretch on leftHipBone")
+
+		// 2. HIP reconnects (status = OK) and rotates to -25 deg -> pelvis seamlessly returns to HIP
+		tHip.status = TrackerStatus.OK
+		val qHipNeg25 = pitchQ(-25.0)
+		tHip.setRotation(qHipNeg25)
+		nowNs += 5_000_000L
+		skel.updatePose(nowNs)
+
+		val hipRestoredWorld = (skel.hipBone.getGlobalRotation() * skel.hipBone.rotationOffset.inv()).unit()
+		assertTrue(
+			IkMath.quatAngleDeg(hipRestoredWorld, tHip.getRotation()) < 1.0,
+			"Reconnected HIP must restore seamlessly (err=${IkMath.quatAngleDeg(hipRestoredWorld, tHip.getRotation())} deg)",
+		)
+		assertEquals(hipLenPre, skel.hipBone.length, 1e-6f, "0.000000 mm stretch after HIP reconnect")
+		skel.ikHeadingManager.shutdown()
+	}
+
+	@Test
+	fun testFix4_PauseTrackingFreezesAllModulesAndBriefHmdLossZeroGuard() {
+		val (skel, headT, tMap) = makeFull9Skeleton()
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.updateConfigPatch(
+				autoHeadingEnabled = true,
+				strapAdaptationEnabled = true,
+				rigidSpineIkEnabled = false,
+				poseDisagreementGuardEnabled = true,
+				onlineMountingEnabled = true,
+			)
+			val dtNs = 20_000_000L // 50 Hz
+			var nowNs = 10_000_000_000L
+
+			// Reset trackers cleanly and run 3.0 s upright walking/standing
+			headT.position = Vector3(0f, 1.65f, 0f)
+			headT.setRotation(Quaternion.IDENTITY)
+			skel.resetTrackersFull("junit")
+			for (step in 0 until 150) {
+				nowNs += dtNs
+				val x = (0.05 * sin(2.0 * PI * 0.5 * step * 0.02)).toFloat()
+				headT.position = Vector3(x, 1.65f, -0.5f * step * 0.02f)
+				headT.setRotation(Quaternion.IDENTITY)
+				val qWalk = pitchQ(12.0 * sin(2.0 * PI * 1.2 * step * 0.02))
+				for ((pos, t) in tMap) {
+					if (!t.isHmd) {
+						t.setRotation(if (pos.name.contains("LEG")) qWalk else Quaternion.IDENTITY)
+						t.setAcceleration(Vector3(0.2f, 0f, 0.3f))
+					}
+				}
+				skel.updatePose(nowNs)
+			}
+
+			// Brief < 0.25 s HMD outage fed directly to OnlineMountingEstimator: must not inject (0, 0, 0) spike
+			val bodyRots = FloatArray(36) { if (it % 4 == 3) 1f else 0f }
+			val bodyAccs = FloatArray(27)
+			val bodyAges = FloatArray(9) { 5f }
+			val bodyValid = BooleanArray(9) { true }
+			val accBeforeOutage = mgr.onlineMounting.acceptedSec
+			repeat(3) { k ->
+				// 60 ms (< 0.25 s DT_GAP_RESET_S)
+				mgr.onlineMounting.ingestPreHeading(
+					nowSec = 4.0 + k * 0.02,
+					hmdPos = floatArrayOf(0f, 0f, 0f),
+					hmdRot = floatArrayOf(0f, 0f, 0f, 1f),
+					hmdValid = false,
+					bodyRots9 = bodyRots,
+					bodyAccs9 = bodyAccs,
+					bodyAgesMs9 = bodyAges,
+					bodyValid9 = bodyValid,
+					is6T = false,
+				)
+			}
+			assertEquals(accBeforeOutage, mgr.onlineMounting.acceptedSec, 1e-6, "Brief HMD outage must not advance acceptedSec")
+			for (off in mgr.onlineMounting.offsetsDeg) {
+				assertTrue(off.isFinite() && abs(off) <= 45f, "Brief HMD outage must keep offsets clean, got $off")
+			}
+
+			// Also start continuous mounting capture cleanly, then PAUSE tracking
+			mgr.handleMountingAction("start")
+			val tBeforePauseNs = nowNs
+			repeat(60) {
+				nowNs += dtNs
+				skel.updatePose(nowNs)
+			}
+			assertTrue(mgr.mounting.isActive)
+			val ring5Pre = mgr.autoHeading.getRing5CountForTest()
+			val ahAppPre = mgr.autoHeading.getAppliedYawDegCopy()
+			val tAccumPre = mgr.trackerPositionEstimator.tAccumS
+			val nUpdPre = mgr.trackerPositionEstimator.nUpdates
+			val omAccPre = mgr.onlineMounting.acceptedSec
+			val omOffPre = mgr.onlineMounting.offsetsDeg.copyOf()
+			val mntCntPre = mgr.mounting.bufferedFrameCount
+			val clockPre = mgr.autoHeading.getMonotonicClockSForTest()
+
+			skel.setPauseTracking(true, "junit")
+			assertTrue(mgr.autoHeading.pausedForTracking)
+			repeat(40) {
+				nowNs += dtNs
+				headT.position = Vector3(5f, 0.5f, 5f)
+				headT.setRotation(yawQ(110.0))
+				for (t in tMap.values) {
+					if (!t.isHmd) {
+						t.setRotation(pitchQ(70.0))
+						t.setAcceleration(Vector3(15f, -8f, 12f))
+					}
+				}
+				skel.updatePose(nowNs)
+				mgr.autoHeading.runInferenceCycleOnce()
+				mgr.trackerPositionEstimator.updateFromSkeleton(skel, nowNs)
+				mgr.onlineMounting.ingestFromSkeleton(skel, nowNs)
+				mgr.mounting.tickFromSkeleton(skel, nowNs)
+			}
+
+			assertEquals(ring5Pre, mgr.autoHeading.getRing5CountForTest(), "AutoHeading ring5 must stay frozen while paused")
+			assertEquals(clockPre, mgr.autoHeading.getMonotonicClockSForTest(), 1e-9, "AutoHeading monotonic clock must freeze while paused")
+			for (k in 0 until 9) {
+				assertEquals(ahAppPre[k], mgr.autoHeading.getAppliedYawDegCopy()[k], 1e-6, "AutoHeading yaw[$k] drifted while paused")
+			}
+			assertEquals(tAccumPre, mgr.trackerPositionEstimator.tAccumS, 1e-9, "Strap tAccumS must freeze while paused")
+			assertEquals(nUpdPre, mgr.trackerPositionEstimator.nUpdates, "Strap nUpdates must freeze while paused")
+			assertEquals(omAccPre, mgr.onlineMounting.acceptedSec, 1e-9, "OnlineMounting acceptedSec must freeze while paused")
+			for (k in 0 until 7) {
+				assertEquals(omOffPre[k], mgr.onlineMounting.offsetsDeg[k], 1e-6f, "OnlineMounting mHat[$k] mutated while paused")
+			}
+			assertEquals(mntCntPre, mgr.mounting.bufferedFrameCount, "ContinuousMounting frame buffer must freeze while paused")
+			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
+			mgr.mounting.cancel()
+
+			// Unpause after brief (< 0.15 s) pose recovery: verify rings flushed cleanly and estimation resumes
+			headT.position = Vector3(0f, 1.65f, 0f)
+			headT.setRotation(Quaternion.IDENTITY)
+			for (t in tMap.values) {
+				if (!t.isHmd) {
+					t.setRotation(Quaternion.IDENTITY)
+					t.setAcceleration(Vector3.NULL)
+				}
+			}
+			skel.setPauseTracking(false, "junit")
+			assertFalse(mgr.autoHeading.pausedForTracking)
+			assertEquals(0, mgr.autoHeading.getRing5CountForTest(), "Unpause must flush AutoHeading pre-pause ring5")
+			nowNs += 5_000_000L // < 0.15 s pause gap!
+			skel.updatePose(nowNs)
+			// Even across < 0.15 s pause, strap SVF4 warmup resets cleanly (svfValid == false immediately on 1st unpaused frame)
+			assertFalse(mgr.trackerPositionEstimator.svfValid, "Brief < 0.15 s pause must flush strap SVF4 warmup cleanly")
+			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
+			assertTrue(tBeforePauseNs < nowNs)
+		} finally {
+			mgr.shutdown()
 		}
 	}
 }

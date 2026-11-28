@@ -180,6 +180,7 @@ class OnlineMountingEstimator {
 
 	// 2-stage biquad SVF4 states for CHEST accel (3ch) and HMD pos (3ch)
 	private var svfInit = false
+	private var hmdSvfInit = false
 	private val chAccS1 = DoubleArray(6)
 	private val chAccS2 = DoubleArray(6)
 	private val chAccF = DoubleArray(3)
@@ -439,6 +440,7 @@ class OnlineMountingEstimator {
 	private fun clearSignalBuffers() {
 		prevRiValid = false
 		svfInit = false
+		hmdSvfInit = false
 		chAccS1.fill(0.0)
 		chAccS2.fill(0.0)
 		chAccF.fill(0.0)
@@ -481,6 +483,10 @@ class OnlineMountingEstimator {
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 	) {
 		if (!enabled) return
+		if (skeleton.getPauseTracking()) {
+			onYawOrRecenterPause()
+			return
+		}
 		val head = skeleton.headTracker ?: return
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
 		val waist = skeleton.waistTracker
@@ -720,16 +726,18 @@ class OnlineMountingEstimator {
 			hmdRot[2].isFinite() &&
 			hmdRot[3].isFinite()
 		val hmdOk = hmdPosOk
-
-		IkMath.quatToMat3(
-			hmdRot[0].toDouble(),
-			hmdRot[1].toDouble(),
-			hmdRot[2].toDouble(),
-			hmdRot[3].toDouble(),
-			curRh,
-			0,
-		)
-		val hy = hmdYawRadFromMat3(curRh)
+		var hy = 0.0
+		if (hmdOk) {
+			IkMath.quatToMat3(
+				hmdRot[0].toDouble(),
+				hmdRot[1].toDouble(),
+				hmdRot[2].toDouble(),
+				hmdRot[3].toDouble(),
+				curRh,
+				0,
+			)
+			hy = hmdYawRadFromMat3(curRh)
+		}
 
 		for (k in 0 until NUM_SLOTS) {
 			val age = bodyAgesMs9[k].toDouble()
@@ -788,22 +796,33 @@ class OnlineMountingEstimator {
 			chAccS1.fill(0.0)
 			chAccS2.fill(0.0)
 			acChXzEma = hypot(chAx, chAz)
-			hmdPosF[0] = phX
-			hmdPosF[1] = phY
-			hmdPosF[2] = phZ
-			hmdPosS1.fill(0.0)
-			// Steady-state DC initialization avoids false HMD startup velocity transients
-			for (st in 0..1) {
-				hmdPosS2[st * 3 + 0] = phX
-				hmdPosS2[st * 3 + 1] = phY
-				hmdPosS2[st * 3 + 2] = phZ
-			}
 		} else {
 			stepSvf4Vec3(chAx, chAy, chAz, dt, SVF_CHEST_FC, chAccS1, chAccS2, chAccF)
 			val acXzRaw = hypot(chAccF[0], chAccF[2])
 			val aSm = 1.0 - exp(-dt / 0.50)
 			acChXzEma += aSm * (acXzRaw - acChXzEma)
-			stepSvf4Vec3(phX, phY, phZ, dt, SVF_HMD_FC, hmdPosS1, hmdPosS2, hmdPosF)
+		}
+		if (hmdOk) {
+			if (!hmdSvfInit) {
+				hmdSvfInit = true
+				hmdPosF[0] = phX
+				hmdPosF[1] = phY
+				hmdPosF[2] = phZ
+				hmdPosS1.fill(0.0)
+				// Steady-state DC initialization avoids false HMD startup velocity transients
+				for (st in 0..1) {
+					hmdPosS2[st * 3 + 0] = phX
+					hmdPosS2[st * 3 + 1] = phY
+					hmdPosS2[st * 3 + 2] = phZ
+				}
+			} else {
+				stepSvf4Vec3(phX, phY, phZ, dt, SVF_HMD_FC, hmdPosS1, hmdPosS2, hmdPosF)
+			}
+		} else {
+			// Reset HMD SVF and lag ring during outages so (0,0,0) is never filtered into hmdPosF
+			hmdSvfInit = false
+			lagPtr = 0
+			lagCount = 0
 		}
 		val acChY = abs(chAccF[1])
 		val acChMag = sqrt(chAccF[0] * chAccF[0] + chAccF[1] * chAccF[1] + chAccF[2] * chAccF[2])
@@ -860,39 +879,41 @@ class OnlineMountingEstimator {
 			}
 		}
 
-		// 0.40 s lagged HMD velocities & yaw rates
+		// 0.40 s lagged HMD velocities & yaw rates (only pushed when hmdOk)
 		var vx = 0.0
 		var vyH = 0.0
 		var vz = 0.0
 		var wHyDeg = 0.0
 		var wHpDeg = 0.0
-		if (lagCount > 0) {
-			var foundIdx = -1
-			for (back in 0 until lagCount) {
-				val idx = (lagPtr - 1 - back + LAG_CAP) % LAG_CAP
-				val dtL = tCur - lagTime[idx]
-				if (dtL >= 0.39) {
-					if (dtL <= 1.0) foundIdx = idx
-					break
+		if (hmdOk) {
+			if (lagCount > 0) {
+				var foundIdx = -1
+				for (back in 0 until lagCount) {
+					val idx = (lagPtr - 1 - back + LAG_CAP) % LAG_CAP
+					val dtL = tCur - lagTime[idx]
+					if (dtL >= 0.39) {
+						if (dtL <= 1.0) foundIdx = idx
+						break
+					}
+				}
+				if (foundIdx >= 0) {
+					val dtLag = max(1e-3, tCur - lagTime[foundIdx])
+					vx = (hmdPosF[0] - lagPhX[foundIdx]) / dtLag
+					vyH = (hmdPosF[1] - lagPhY[foundIdx]) / dtLag
+					vz = (hmdPosF[2] - lagPhZ[foundIdx]) / dtLag
+					wHyDeg = IkMath.wrapRad(hy - lagHy[foundIdx]) * RAD_TO_DEG / dtLag
+					wHpDeg = IkMath.wrapRad(oy[0] - lagOy0[foundIdx]) * RAD_TO_DEG / dtLag
 				}
 			}
-			if (foundIdx >= 0) {
-				val dtLag = max(1e-3, tCur - lagTime[foundIdx])
-				vx = (hmdPosF[0] - lagPhX[foundIdx]) / dtLag
-				vyH = (hmdPosF[1] - lagPhY[foundIdx]) / dtLag
-				vz = (hmdPosF[2] - lagPhZ[foundIdx]) / dtLag
-				wHyDeg = IkMath.wrapRad(hy - lagHy[foundIdx]) * RAD_TO_DEG / dtLag
-				wHpDeg = IkMath.wrapRad(oy[0] - lagOy0[foundIdx]) * RAD_TO_DEG / dtLag
-			}
+			lagTime[lagPtr] = tCur
+			lagPhX[lagPtr] = hmdPosF[0]
+			lagPhY[lagPtr] = hmdPosF[1]
+			lagPhZ[lagPtr] = hmdPosF[2]
+			lagHy[lagPtr] = hy
+			lagOy0[lagPtr] = oy[0]
+			lagPtr = (lagPtr + 1) % LAG_CAP
+			if (lagCount < LAG_CAP) lagCount++
 		}
-		lagTime[lagPtr] = tCur
-		lagPhX[lagPtr] = hmdPosF[0]
-		lagPhY[lagPtr] = hmdPosF[1]
-		lagPhZ[lagPtr] = hmdPosF[2]
-		lagHy[lagPtr] = hy
-		lagOy0[lagPtr] = oy[0]
-		lagPtr = (lagPtr + 1) % LAG_CAP
-		if (lagCount < LAG_CAP) lagCount++
 
 		val spd = hypot(vx, vz)
 		val wdir = atan2(-vx, -vz)

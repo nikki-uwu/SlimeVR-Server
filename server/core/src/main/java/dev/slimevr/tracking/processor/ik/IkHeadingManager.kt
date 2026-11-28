@@ -309,7 +309,12 @@ class IkHeadingManager(
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
 			highDisturbanceFilter.reset()
+			autoHeading.setPausedForTrackingState(true)
+			mounting.onTrackingPausedOrHmdOutage()
 			return
+		}
+		if (autoHeading.pausedForTracking) {
+			onUnpauseTracking()
 		}
 		val anyPrePoseEnabled = autoHeading.enabled ||
 			trackerPositionEstimator.enabled ||
@@ -344,7 +349,17 @@ class IkHeadingManager(
 		}
 
 		if (mounting.isActive) {
-			mounting.tickFromSkeleton(skeleton, nowNs)
+			val head = skeleton.headTracker
+			val hmdLiveOk = head != null &&
+				head.status.sendData &&
+				head.hasPosition &&
+				head.hasRotation &&
+				(head.lastDataTickNs <= 0L || (nowNs - head.lastDataTickNs) * 1e-6 <= 100.0)
+			if (!hmdRecenterGuard.isStabilizing && hmdLiveOk) {
+				mounting.tickFromSkeleton(skeleton, nowNs)
+			} else {
+				mounting.onTrackingPausedOrHmdOutage()
+			}
 		} else if (!hmdRecenterGuard.isStabilizing) {
 			val needSvf = autoHeading.enabled || trackerPositionEstimator.enabled
 			if (needSvf) {
@@ -395,19 +410,32 @@ class IkHeadingManager(
 		if (!autoHeading.enabled && !highDisturbanceFilter.enabled && !onlineMounting.enabled) {
 			return
 		}
+		val stabilizing = hmdRecenterGuard.isStabilizing
+		if (stabilizing && (highDisturbanceFilter.latestDampedCount > 0 || highDisturbanceFilter.isActive)) {
+			highDisturbanceFilter.clearDampedState()
+		}
 		autoHeading.applyDownstreamWithDisturbanceFilter(
 			skeleton = skeleton,
 			disturbanceFilter = highDisturbanceFilter,
 			trackerPositionEstimator = trackerPositionEstimator,
 			nowNs = nowNs,
-			runDisturbanceFilter = !hmdRecenterGuard.isStabilizing,
+			runDisturbanceFilter = !stabilizing,
 			onlineMounting = onlineMounting,
 		)
 	}
 
+	fun onPauseTracking() {
+		autoHeading.setPausedForTrackingState(true)
+		mounting.onTrackingPausedOrHmdOutage()
+	}
+
 	fun onUnpauseTracking() {
+		hmdRecenterGuard.reset()
 		highDisturbanceFilter.reset()
+		trackerPositionEstimator.onYawReset()
+		autoHeading.onUnpauseTracking()
 		onlineMounting.onYawOrRecenterPause()
+		mounting.onTrackingPausedOrHmdOutage()
 	}
 
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {

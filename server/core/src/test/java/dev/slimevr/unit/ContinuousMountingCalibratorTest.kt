@@ -3,6 +3,8 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -17,9 +19,11 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -35,6 +39,9 @@ class ContinuousMountingCalibratorTest {
 		)
 		val REAL_SLIMEBIN_095834 = File(
 			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_095834.slimebin",
+		)
+		val REAL_SLIMEBIN_120851 = File(
+			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-28_120851.slimebin",
 		)
 
 		private const val RAD_TO_DEG = 180.0 / PI
@@ -1113,5 +1120,295 @@ class ContinuousMountingCalibratorTest {
 			"Expected post-motion 162 Hz quiet stand fast-lock in 1.0..1.35 s, got $quietLockDelay s",
 		)
 		calMotion.cancel()
+	}
+
+	@Test
+	fun testSyntheticSideGlancesAtStandLockSquatAndStopAchieveUnder2DegErrorAndStraightHeading() {
+		// Arbitrary strap mounting offsets + arbitrary per-IMU sensor world drift, body physically facing room 0 deg (-Z)
+		val truePhiDeg = doubleArrayOf(35.0, -70.0, 125.0, -45.0, 95.0, -140.0, 55.0, 110.0, -115.0)
+		val driftDeg = doubleArrayOf(-25.0, 60.0, -110.0, 40.0, -85.0, 130.0, -45.0, 75.0, -30.0)
+		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
+		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
+		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
+		val standRaw = Array(9) { k -> mul3(driftMat[k], rmTrueT[k]) }
+		val dt = 1.0 / 162.0
+
+		fun rotXMat(rad: Double): DoubleArray {
+			val c = cos(rad)
+			val s = sin(rad)
+			return doubleArrayOf(
+				1.0, 0.0, 0.0,
+				0.0, c, -s,
+				0.0, s, c,
+			)
+		}
+
+		fun feedPhase(
+			skel: HumanSkeleton,
+			head: Tracker,
+			imus: Array<Tracker>,
+			cal: ContinuousMountingCalibrator,
+			tStart: Double,
+			dur: Double,
+			fn: (tLocal: Double) -> Triple<Double, Double, Pair<Double, Double>>, // hmdYawDeg, hmdY, (torsoPitchDeg, thighPitchDeg)
+		): Double {
+			var t = tStart
+			val nSteps = (dur / dt).toInt()
+			for (i in 0 until nSteps) {
+				val (hyDeg, hyM, pitches) = fn(i * dt)
+				val (tpDeg, thDeg) = pitches
+				head.position = Vector3(0f, hyM.toFloat(), 0f)
+				val qH = EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit()
+				head.setRotation(qH)
+				for (k in 0 until 9) {
+					val segPitchRad = when {
+						k in 0..2 -> (-tpDeg * DEG_TO_RAD)
+						k == 3 || k == 4 -> (thDeg * DEG_TO_RAD)
+						k == 5 || k == 6 -> (-0.5 * thDeg * DEG_TO_RAD)
+						else -> (-0.7 * tpDeg * DEG_TO_RAD)
+					}
+					// Physical sensor rotation: R_raw = Ry(drift_k) * Rx(segPitch_k) * Rm_true^T
+					val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
+					imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k].setAcceleration(Vector3.NULL)
+				}
+				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
+				t += dt
+			}
+			return t
+		}
+
+		// Case (a): Cold un-reset skeleton; +45 deg right glance at standLock, 0 deg squat, -42 deg glance at Stop
+		val (skelCold, pairCold) = makeNineImuSkeleton()
+		val (headCold, imusCold) = pairCold
+		val calCold = ContinuousMountingCalibrator()
+		calCold.start(0L)
+		var tc = 0.0
+		tc = feedPhase(skelCold, headCold, imusCold, calCold, tc, 2.5) { _ -> Triple(+45.0, 1.65, 0.0 to 0.0) }
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, calCold.state)
+		tc = feedPhase(skelCold, headCold, imusCold, calCold, tc, 4.0) { tl ->
+			val s = sin(PI * (tl / 4.0))
+			val yawGlance = 15.0 * sin(2.0 * PI * (tl / 4.0)) // gentle look during squat around 0 deg
+			Triple(yawGlance, 1.65 - 0.55 * s, (45.0 * s) to (60.0 * s))
+		}
+		feedPhase(skelCold, headCold, imusCold, calCold, tc, 1.0) { _ -> Triple(-42.0, 1.65, 0.0 to 0.0) }
+		val outCold = calCold.stopAndApply(skelCold)
+		assertTrue(outCold.valid)
+		assertEquals(9, outCold.result.appliedCount)
+		val coldMountErrs = evalYawErrDeg(outCold.phiRad, outCold.qRawStand, rmTrue)
+		val coldMaxMountErr = coldMountErrs.maxOf { abs(it) }
+		assertTrue(coldMaxMountErr < 2.0, "Cold side-glance max mount error must be < 2 deg, got $coldMaxMountErr (${coldMountErrs.toList()})")
+		for (k in 0 until 9) {
+			imusCold[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
+			val yPredDeg = ContinuousMountingCalibrator.hmdYawRad(imusCold[k].getRotation()) * RAD_TO_DEG
+			assertTrue(abs(yPredDeg) < 2.0, "Cold body yaw[$k] must stay dead-straight (< 2 deg), got $yPredDeg deg")
+		}
+
+		// Case (b): Pre-calibrated skeleton facing 0 deg; +45 deg glance at standLock, +35 deg glance during squat, -42 deg at Stop
+		val (skelCal, pairCal) = makeNineImuSkeleton()
+		val (headCal, imusCal) = pairCal
+		headCal.position = Vector3(0f, 1.65f, 0f)
+		headCal.setRotation(Quaternion.IDENTITY)
+		for (k in 0 until 9) imusCal[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
+		skelCal.resetTrackersFull("junit")
+
+		val calWarm = ContinuousMountingCalibrator()
+		calWarm.start(0L)
+		var tw = 0.0
+		tw = feedPhase(skelCal, headCal, imusCal, calWarm, tw, 2.5) { _ -> Triple(+45.0, 1.65, 0.0 to 0.0) }
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, calWarm.state)
+		tw = feedPhase(skelCal, headCal, imusCal, calWarm, tw, 4.0) { tl ->
+			val s = sin(PI * (tl / 4.0))
+			Triple(+35.0, 1.65 - 0.55 * s, (45.0 * s) to (60.0 * s))
+		}
+		feedPhase(skelCal, headCal, imusCal, calWarm, tw, 1.0) { _ -> Triple(-42.0, 1.65, 0.0 to 0.0) }
+		val outWarm = calWarm.stopAndApply(skelCal)
+		assertTrue(outWarm.valid)
+		assertEquals(9, outWarm.result.appliedCount)
+		val warmMountErrs = evalYawErrDeg(outWarm.phiRad, outWarm.qRawStand, rmTrue)
+		val warmMaxMountErr = warmMountErrs.maxOf { abs(it) }
+		assertTrue(warmMaxMountErr < 2.0, "Calibrated side-glance max mount error must be < 2 deg, got $warmMaxMountErr (${warmMountErrs.toList()})")
+		for (k in 0 until 9) {
+			imusCal[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
+			val yPredDeg = ContinuousMountingCalibrator.hmdYawRad(imusCal[k].getRotation()) * RAD_TO_DEG
+			assertTrue(abs(yPredDeg) < 1.5, "Calibrated body yaw[$k] must NOT snap toward +45/+35/-42 deg glances, got $yPredDeg deg")
+		}
+
+		// Case (c): Whole-body +-30 deg yaw turn between Squat #1 and Squat #2 (plus independent +-40 deg neck turns!)
+		val (skelTurn, pairTurn) = makeNineImuSkeleton()
+		val (headTurn, imusTurn) = pairTurn
+		val calTurn = ContinuousMountingCalibrator()
+		fun feedBodyTurnPhase(
+			tStart: Double,
+			dur: Double,
+			fn: (tLocal: Double) -> Triple<Double, Double, Pair<Double, Pair<Double, Double>>>, // bodyYawDeg, headRelYawDeg, (hmdY, (tpDeg, thDeg))
+		): Double {
+			var t = tStart
+			val nSteps = (dur / dt).toInt()
+			for (i in 0 until nSteps) {
+				val (byDeg, hRelDeg, geom) = fn(i * dt)
+				val (hyM, pitches) = geom
+				val (tpDeg, thDeg) = pitches
+				headTurn.position = Vector3(0f, hyM.toFloat(), 0f)
+				val hyDeg = byDeg + hRelDeg
+				headTurn.setRotation(EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
+				val bodyRot = rotYMat(byDeg * DEG_TO_RAD)
+				for (k in 0 until 9) {
+					val segPitchRad = when {
+						k in 0..2 -> (-tpDeg * DEG_TO_RAD)
+						k == 3 || k == 4 -> (thDeg * DEG_TO_RAD)
+						k == 5 || k == 6 -> (-0.5 * thDeg * DEG_TO_RAD)
+						else -> (-0.7 * tpDeg * DEG_TO_RAD)
+					}
+					// R_raw = Ry(drift_k) * Ry(bodyYaw) * Rx(segPitch_k) * Rm_true^T
+					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotXMat(segPitchRad), rmTrueT[k])))
+					imusTurn[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imusTurn[k].setAcceleration(Vector3.NULL)
+				}
+				calTurn.tickFromSkeleton(skelTurn, (t * 1e9).toLong())
+				t += dt
+			}
+			return t
+		}
+
+		calTurn.start(0L)
+		var tt = 0.0
+		// StandLock with +35 deg head glance
+		tt = feedBodyTurnPhase(tt, 2.5) { _ -> Triple(0.0, +35.0, 1.65 to (0.0 to 0.0)) }
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, calTurn.state)
+		// Squat #1 at bodyYaw = 0 deg with -40 deg head glance
+		tt = feedBodyTurnPhase(tt, 3.0) { tl ->
+			val s = sin(PI * (tl / 3.0))
+			Triple(0.0, -40.0, (1.65 - 0.55 * s) to ((45.0 * s) to (60.0 * s)))
+		}
+		// Upright body turn from 0 deg to +30 deg, then Squat #2 at bodyYaw = +30 deg with -35 deg head glance
+		tt = feedBodyTurnPhase(tt, 2.0) { tl ->
+			val u = (tl / 2.0).coerceIn(0.0, 1.0)
+			Triple(30.0 * u, +25.0, 1.65 to (0.0 to 0.0))
+		}
+		tt = feedBodyTurnPhase(tt, 3.0) { tl ->
+			val s = sin(PI * (tl / 3.0))
+			Triple(30.0, -35.0, (1.65 - 0.55 * s) to ((45.0 * s) to (60.0 * s)))
+		}
+		// Upright body turn from +30 deg to -30 deg, then Squat #3 at bodyYaw = -30 deg, then look -45 deg for Stop
+		tt = feedBodyTurnPhase(tt, 2.5) { tl ->
+			val u = (tl / 2.5).coerceIn(0.0, 1.0)
+			Triple(30.0 - 60.0 * u, 0.0, 1.65 to (0.0 to 0.0))
+		}
+		tt = feedBodyTurnPhase(tt, 3.0) { tl ->
+			val s = sin(PI * (tl / 3.0))
+			Triple(-30.0, +40.0, (1.65 - 0.55 * s) to ((45.0 * s) to (60.0 * s)))
+		}
+		feedBodyTurnPhase(tt, 1.0) { _ -> Triple(-30.0, -45.0, 1.65 to (0.0 to 0.0)) }
+		val outTurn = calTurn.stopAndApply(skelTurn)
+		assertTrue(outTurn.valid)
+		assertEquals(9, outTurn.result.appliedCount)
+		val turnMaxErr = evalYawErrDeg(outTurn.phiRad, outTurn.qRawStand, rmTrue).maxOf { abs(it) }
+		assertTrue(turnMaxErr < 2.0, "Whole-body +-30 deg turn + +-40 deg neck turns must keep mount error < 2 deg, got $turnMaxErr")
+	}
+
+	@Test
+	fun testReal120851Rc1EliminatesSidewaysMountSkewAndPostStopJump() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_120851.exists(), "Local recording not present: ${REAL_SLIMEBIN_120851.path}")
+		val sess = loadSlimebinFullRateSlice(REAL_SLIMEBIN_120851, 24.0, 56.0, stride = 1)
+		val (skel, pair) = makeNineImuSkeleton()
+		val (head, imus) = pair
+
+		// Seed torso trackers with exact pre-rc1 calibrated heading from 120851 (chest facing mirror ~-102.2 deg at t=26.5)
+		val initIdx = sess.t.indices.first { sess.t[it] >= 26.5 }
+		val chQAdjInit = Quaternion(
+			sess.qAdj[initIdx][2 * 4 + 3],
+			sess.qAdj[initIdx][2 * 4 + 0],
+			sess.qAdj[initIdx][2 * 4 + 1],
+			sess.qAdj[initIdx][2 * 4 + 2],
+		).unit()
+		val torsoYawPreRc1 = ContinuousMountingCalibrator.hmdYawRad(chQAdjInit).toFloat()
+		head.position = Vector3(sess.hmdPos[initIdx][0], sess.hmdPos[initIdx][1], sess.hmdPos[initIdx][2])
+		head.setRotation(EulerAngles(EulerOrder.YZX, 0f, torsoYawPreRc1, 0f).toQuaternion().unit())
+		for (k in 0 until 9) {
+			val qo = k * 4
+			imus[k].setRotation(Quaternion(sess.qRaw[initIdx][qo + 3], sess.qRaw[initIdx][qo], sess.qRaw[initIdx][qo + 1], sess.qRaw[initIdx][qo + 2]).unit())
+		}
+		skel.resetTrackersFull("pre_rc1")
+
+		val cal = ContinuousMountingCalibrator()
+		val tStartIdx = sess.t.indices.first { sess.t[it] >= 24.5 }
+		val tStopIdx = sess.t.indices.last { sess.t[it] <= 48.90 }
+		cal.start((sess.t[tStartIdx] * 1e9).toLong())
+
+		for (i in tStartIdx..tStopIdx) {
+			head.position = Vector3(sess.hmdPos[i][0], sess.hmdPos[i][1], sess.hmdPos[i][2])
+			head.setRotation(Quaternion(sess.hmdRot[i][3], sess.hmdRot[i][0], sess.hmdRot[i][1], sess.hmdRot[i][2]).unit())
+			for (k in 0 until 9) {
+				val qo = k * 4
+				val ao = k * 3
+				imus[k].setRotation(Quaternion(sess.qRaw[i][qo + 3], sess.qRaw[i][qo], sess.qRaw[i][qo + 1], sess.qRaw[i][qo + 2]).unit())
+				imus[k].setAcceleration(Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2]))
+			}
+			cal.tickFromSkeleton(skel, (sess.t[i] * 1e9).toLong())
+		}
+
+		// Record chest yaw immediately before Stop so we verify ZERO +42 deg / -6 deg Stop jump
+		val chYawBeforeStop = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val out = cal.stopAndApply(skel)
+		assertTrue(out.valid)
+		assertEquals(9, out.result.appliedCount, "All 9 trackers must lock cleanly on 120851 rc=1")
+		val chYawAtStop = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val stopJumpDeg = abs(ContinuousMountingCalibrator.wrapDeg(chYawAtStop - chYawBeforeStop))
+		assertTrue(stopJumpDeg < 2.0, "stopAndApply must not snap toward -147 deg Stop glance (jump=$stopJumpDeg deg)")
+		// Without dhy smearing, CHEST/WAIST/HIP planarity jumps from ~16-20 to > 50!
+		assertTrue(out.planarity[0] > 40.0, "HIP planarity should be > 40 without head-turn dhy skew, got ${out.planarity[0]}")
+		assertTrue(out.planarity[1] > 45.0, "WAIST planarity should be > 45 without head-turn dhy skew, got ${out.planarity[1]}")
+		assertTrue(out.planarity[2] > 45.0, "CHEST planarity should be > 45 without head-turn dhy skew, got ${out.planarity[2]}")
+
+		// Evaluate immediately at post-Stop forward look (t = 55.3 s where head looks forward ~-100.7 deg)
+		val postIdx = sess.t.indices.first { sess.t[it] >= 55.3 }
+		for (k in 0 until 9) {
+			val qo = k * 4
+			imus[k].setRotation(Quaternion(sess.qRaw[postIdx][qo + 3], sess.qRaw[postIdx][qo], sess.qRaw[postIdx][qo + 1], sess.qRaw[postIdx][qo + 2]).unit())
+		}
+		val hYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(
+			Quaternion(sess.hmdRot[postIdx][3], sess.hmdRot[postIdx][0], sess.hmdRot[postIdx][1], sess.hmdRot[postIdx][2]).unit(),
+		) *
+			RAD_TO_DEG
+		val chYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val hpYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(imus[0].getRotation()) * RAD_TO_DEG
+		val chOff = ContinuousMountingCalibrator.wrapDeg(chYawPostDeg - hYawPostDeg)
+		val hpOff = ContinuousMountingCalibrator.wrapDeg(hpYawPostDeg - hYawPostDeg)
+		println("[120851 rc=1 Fixed] planarity[0..2]=${"%.1f".format(out.planarity[0])}/${"%.1f".format(out.planarity[1])}/${"%.1f".format(out.planarity[2])}, stopJump=${"%.2f".format(stopJumpDeg)} deg, chOff=${"%.2f".format(chOff)} deg, hpOff=${"%.2f".format(hpOff)} deg")
+		assertTrue(abs(chOff) < 4.5, "CHEST must face forward after Stop instead of -10..-14 deg sideways, got $chOff deg")
+		assertTrue(abs(hpOff) < 7.0, "HIP must stay near forward after Stop (eliminating -15..-18 deg skew), got $hpOff deg")
+		assertTrue(abs(ContinuousMountingCalibrator.wrapDeg(hpOff - chOff)) < 3.0, "HIP and CHEST headings must align closely (< 3 deg), got diff=${ContinuousMountingCalibrator.wrapDeg(hpOff - chOff)} deg")
+	}
+
+	@Test
+	fun testHmdOutageAndGuardStabilizingGateMountingTick(@TempDir tmpDir: Path) {
+		val (skel, pair) = makeNineImuSkeleton()
+		val (head, imus) = pair
+		val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("ik_mnt_gate.yml"), startBackgroundWorker = false)
+		try {
+			head.position = Vector3(0f, 1.65f, 0f)
+			head.setRotation(Quaternion.IDENTITY)
+			mgr.handleMountingAction("start")
+			var nowNs = 1_000_000_000L
+			// Advance 2.5 s while HMD is DISCONNECTED -> must never advance STANDING or lock stand
+			head.status = TrackerStatus.DISCONNECTED
+			for (step in 0 until 125) {
+				nowNs += 20_000_000L
+				for (t in imus) t.setRotation(Quaternion.IDENTITY)
+				mgr.preUpdatePose(nowNs)
+			}
+			assertFalse(mgr.mounting.snapshot().standLocked, "HMD disconnect must never allow standLock at dummy identity pose")
+			assertEquals(0, mgr.mounting.bufferedFrameCount, "HMD disconnect must not buffer fake stand frames")
+
+			// Restore HMD briefly with large teleport -> HmdRecenterGuard isStabilizing gates mounting tick
+			head.status = TrackerStatus.OK
+			head.position = Vector3(2.0f, 1.65f, 0f)
+			mgr.preUpdatePose(nowNs + 20_000_000L)
+			assertEquals(0, mgr.mounting.bufferedFrameCount, "isStabilizing must gate mounting frame ingestion")
+		} finally {
+			mgr.mounting.cancel()
+			mgr.shutdown()
+		}
 	}
 }

@@ -1353,6 +1353,10 @@ class AutoHeadingRecovery(
 	@Volatile
 	var pausedForCalibration: Boolean = false
 
+	@Volatile
+	var pausedForTracking: Boolean = false
+		private set
+
 	// Non-feedback applied yaw state (degrees & radians) updated at <= 0.5 deg/s
 	private val appliedYawDeg = DoubleArray(NUM_IMUS)
 	private val appliedYawRad = FloatArray(NUM_IMUS)
@@ -1555,7 +1559,7 @@ class AutoHeadingRecovery(
 
 	fun isCalLocked(): Boolean = enabled && !pausedForCalibration && liveCoupling.calLocked
 
-	fun isPausedPosture(): Boolean = !enabled || pausedForCalibration || recentPostureHold || liveCoupling.pausedPosture
+	fun isPausedPosture(): Boolean = !enabled || pausedForCalibration || pausedForTracking || recentPostureHold || liveCoupling.pausedPosture
 
 	fun isSidewaysGaze(): Boolean = enabled && !pausedForCalibration && liveCoupling.sidewaysGaze
 
@@ -1592,7 +1596,7 @@ class AutoHeadingRecovery(
 				if (!workerRunning.get()) break
 			}
 			if (!workerRunning.get()) break
-			if (!enabled || pausedForCalibration) continue
+			if (!enabled || pausedForCalibration || pausedForTracking) continue
 			try {
 				val paceNs = if (IkThreadSchedulerHook.lowImpactScheduling) WORKER_PACE_SLICE_NS else 0L
 				runInferenceCycleOnce(paceSliceNs = paceNs, allowStationarySkip = true)
@@ -1794,11 +1798,66 @@ class AutoHeadingRecovery(
 	}
 
 	/**
+	 * Freezes ingestion, worker inference, and MHE slew when SlimeVR tracking is paused
+	 * while holding currently converged [appliedYawDeg] intact.
+	 */
+	fun setPausedForTrackingState(paused: Boolean) {
+		val changed = (pausedForTracking != paused)
+		pausedForTracking = paused
+		if (!changed) return
+		if (paused) {
+			synchronized(ringLock) {
+				ring5Gen++
+				recentPostureHold = false
+				motionSinceLastInfer = false
+				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+				publishControlLocked()
+				publishCouplingLocked(null, null, lastSvfBandOk, calLocked, true, false, preserveInfo = true)
+			}
+			last5HzNs = 0L
+			last25HzNs = 0L
+			lastMheNs = 0L
+			lastStandTickNs = 0L
+		}
+		lastSnapshot = buildSnapshot()
+	}
+
+	/**
+	 * Flushes rolling 5 Hz / 25 Hz windows on tracking resume so stale pre-pause samples
+	 * never mix with post-pause frames, while preserving [appliedYawDeg] and monotonic timers.
+	 */
+	fun onUnpauseTracking() {
+		pausedForTracking = false
+		synchronized(ringLock) {
+			ring5Write = 0
+			ring5Count = 0
+			ring5Gen++
+			ring25Write = 0
+			ring25Count = 0
+			hasPrev5HzMotionSample = false
+			hasHmdStandAnchor = false
+			recentPostureHold = false
+			motionSinceLastInfer = true
+			System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+			publishControlLocked()
+			publishCouplingLocked(null, null, false, calLocked, false, false)
+		}
+		last5HzNs = 0L
+		last25HzNs = 0L
+		lastMheNs = 0L
+		lastStandTickNs = 0L
+		lastSnapshot = buildSnapshot()
+	}
+
+	/**
 	 * Called from 200 Hz `HumanSkeleton.updatePose()` BEFORE any AutoHeading yaw is applied
 	 * (strictly non-feedback!). Subsamples to 5 Hz & 25 Hz and advances smooth <= 0.5 deg/s MHE.
 	 */
 	fun ingestPreHeadingFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
-		if (!enabled) return
+		if (!enabled || pausedForTracking || skeleton.getPauseTracking()) {
+			lastMheNs = 0L
+			return
+		}
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
 		val waist = skeleton.waistTracker
 		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return
@@ -2270,7 +2329,7 @@ class AutoHeadingRecovery(
 		val dropRightArmSnap: Boolean
 
 		synchronized(ringLock) {
-			if (!enabled || pausedForCalibration) {
+			if (!enabled || pausedForCalibration || pausedForTracking) {
 				lastSnapshot = buildSnapshot()
 				return lastSnapshot
 			}
@@ -2360,7 +2419,7 @@ class AutoHeadingRecovery(
 		if (upFrac < UPRIGHT_FRAC_MIN || recent2sUpFrac < RECENT_POSTURE_UPRIGHT_MIN) {
 			val effUpFrac = min(upFrac, recent2sUpFrac)
 			synchronized(ringLock) {
-				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
+				if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking) return lastSnapshot
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 				lastUprightFrac = effUpFrac
 				lastSvfBandOk = false
@@ -2376,7 +2435,7 @@ class AutoHeadingRecovery(
 		// Check recent 15 s of 5 Hz poses + 25 Hz SVF4 accel: frozen HMD while body moves -> PAUSED_POSTURE (HOLD, 0.0 ms).
 		if (isHmdOffHead(wsQ, wsV, tLen, wsAf, wsAhf, effN25)) {
 			synchronized(ringLock) {
-				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
+				if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking) return lastSnapshot
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 				lastUprightFrac = 0.0
 				lastSvfBandOk = false
@@ -2390,7 +2449,7 @@ class AutoHeadingRecovery(
 
 		if (allowStationarySkip && hasEvaluatedSinceReset && !hadMotion) {
 			synchronized(ringLock) {
-				if (genStart != ring5Gen || !enabled || pausedForCalibration) return lastSnapshot
+				if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking) return lastSnapshot
 				// Freeze target at current applied yaw when stationary so motionless periods have zero drift creep.
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 				publishControlLocked()
@@ -2431,11 +2490,11 @@ class AutoHeadingRecovery(
 			effTLen,
 			maskHmd = false,
 			paceSliceNs = paceSliceNs,
-			shouldAbort = { ring5Gen != genStart || !enabled || pausedForCalibration },
+			shouldAbort = { ring5Gen != genStart || !enabled || pausedForCalibration || pausedForTracking },
 			imuDropMask = imuDropMask,
 			dropWaist = dropWaistSnap,
 		)
-		if (ring5Gen != genStart || !enabled || pausedForCalibration) return lastSnapshot
+		if (ring5Gen != genStart || !enabled || pausedForCalibration || pausedForTracking) return lastSnapshot
 
 		val tstAcRms: Double
 		val rawEdge: RawEdgeYaws?
@@ -2455,7 +2514,7 @@ class AutoHeadingRecovery(
 		// Lock/refine per-edge SVF4 baseline ONLY in initial [0..CAL_WINDOW_MAX_S] post-reset window,
 		// defaulting uncalibrated slots to 0.0 deg thereafter (never baking late gyro drift!).
 		synchronized(ringLock) {
-			if (genStart != ring5Gen || !enabled || pausedForCalibration || recentPostureHold) return lastSnapshot
+			if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || recentPostureHold) return lastSnapshot
 
 			val nowRingS = monotonic5HzTicks * SAMPLE_DT_5
 			val inCalWindow = (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
@@ -3108,6 +3167,7 @@ class AutoHeadingRecovery(
 	}
 
 	private fun stepMheDt(dtS: Double) {
+		if (pausedForTracking) return
 		if (!isApplyingLive() || dtS <= 0.0) {
 			for (i in 0 until NUM_IMUS) {
 				appliedYawDeg[i] = 0.0
@@ -3177,6 +3237,8 @@ class AutoHeadingRecovery(
 		val omApplied = onlineMounting?.applyDownstreamToBones(skeleton) ?: false
 		if (runDisturbanceFilter) {
 			disturbanceFilter.update(skeleton, trackerPositionEstimator, this, nowNs, onlineMounting)
+		} else if (disturbanceFilter.latestDampedCount > 0 || disturbanceFilter.isActive) {
+			disturbanceFilter.clearDampedState()
 		}
 		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
 			val zero = Quaternion.IDENTITY
@@ -3313,6 +3375,7 @@ class AutoHeadingRecovery(
 		val stateStr = when {
 			!enabled -> "OFF"
 			pausedForCalibration -> "PAUSED_CALIB"
+			pausedForTracking -> "PAUSED_TRACKING"
 			net == null -> "UNAVAILABLE"
 			fillSec < MIN_5HZ_FRAMES * SAMPLE_DT_5 -> "WARMING"
 			lastUprightFrac < UPRIGHT_FRAC_MIN -> "PAUSED_POSTURE"
