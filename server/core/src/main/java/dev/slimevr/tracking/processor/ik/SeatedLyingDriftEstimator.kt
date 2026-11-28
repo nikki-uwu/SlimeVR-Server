@@ -79,8 +79,8 @@ class SeatedLyingDriftEstimator {
 		const val SIGMA_SVF_ARM_DEG = 7.0
 		const val MIN_SVF_ANCHOR_SPACING_S = 8.0
 
-		const val DB_FLOOR_DPM = 0.6
-		const val Z_DB = 1.2
+		const val DB_FLOOR_DPM = 0.60
+		const val Z_DB = 1.20
 		const val CAP_RATE_DPM = 12.0
 		const val LEARNED_AXIS_INFO_THRESH = 0.50
 
@@ -92,8 +92,14 @@ class SeatedLyingDriftEstimator {
 		const val FENCE_MAX_INIT_SPREAD_DEG = 25.0
 
 		private const val STFT_WY_ABS_MIN_DPM = 2.0
-		private const val STFT_CONST_BIAS_MAX_DPM = 10.0
-		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 3.5
+		private const val STFT_CONST_BIAS_MAX_DPM = 8.0
+		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 2.5
+		private const val STFT_CONST_BIAS_WXZ_MAX = 0.45
+		private const val STFT_CONST_BIAS_STD_MAX = 4.0
+		private const val STFT_CONST_BIAS_RATIO_MAX = 0.30
+		private const val MIN_BLK5_APPLY_BODY_LEG = 0L
+		private const val MIN_BLK5_APPLY_ARM = 8L
+		private const val ACTIVE_BLK5_STALE_S = 15.0
 
 		/**
 		 * World-frame angular velocity vector (`deg/s`) from `dR = R_cur * R_prev^T` via SO(3) log map.
@@ -246,6 +252,7 @@ class SeatedLyingDriftEstimator {
 	private val thetaPredDeg = DoubleArray(NUM_IMUS)
 	private val learnedAxisCount = IntArray(NUM_IMUS)
 	private val blk5AdmittedCount = LongArray(NUM_IMUS)
+	private val lastAdmittedBlk5TimeS = DoubleArray(NUM_IMUS) { Double.NEGATIVE_INFINITY }
 	private val stftVetoCount = LongArray(NUM_IMUS)
 	private val svfAnchorCount = LongArray(NUM_IMUS)
 
@@ -607,6 +614,30 @@ class SeatedLyingDriftEstimator {
 		lastSvfAnchorTimeS[slot] = Double.NEGATIVE_INFINITY
 	}
 
+	private fun schurMarginalizeBWalk(slot: Int) {
+		val a = aFlat[slot]
+		val c = cVec[slot]
+		val aWW = max(a[3 * RLS_DIM + 3], 1e-9)
+		val c3 = c[3]
+		for (i in 0 until RLS_DIM) {
+			if (i == 3) continue
+			val ai3 = a[i * RLS_DIM + 3]
+			val gain = ai3 / aWW
+			c[i] -= gain * c3
+			val iOff = i * RLS_DIM
+			for (j in 0 until RLS_DIM) {
+				if (j == 3) continue
+				a[iOff + j] -= gain * a[3 * RLS_DIM + j]
+			}
+		}
+		for (i in 0 until RLS_DIM) {
+			a[3 * RLS_DIM + i] = 0.0
+			a[i * RLS_DIM + 3] = 0.0
+		}
+		a[3 * RLS_DIM + 3] = aPriorFlat[3 * RLS_DIM + 3]
+		c[3] = 0.0
+	}
+
 	private fun evalShrinkageLocked(slot: Int, g3: DoubleArray): Double {
 		val b = xCur[slot]
 		val rRaw = g3[0] * b[0] + g3[1] * b[1] + g3[2] * b[2]
@@ -859,10 +890,12 @@ class SeatedLyingDriftEstimator {
 							computeStftStatsLocked(stftN)
 							val ratioDcAcPost = lastStftPDcAc / (lastStftPPost + 1.0)
 							val isStationaryConstantBias =
-								(abs(lastStftDcSigned) <= STFT_CONST_BIAS_MAX_DPM) &&
+								(wxzRms < STFT_CONST_BIAS_WXZ_MAX) &&
+									(lastStftStdWy < STFT_CONST_BIAS_STD_MAX) &&
+									(abs(lastStftDcSigned) <= STFT_CONST_BIAS_MAX_DPM) &&
 									(abs(wyBlkMean) <= STFT_CONST_BIAS_MAX_DPM) &&
 									(lastStftHalfDiffDpm <= STFT_CONST_BIAS_HALF_DIFF_MAX_DPM) &&
-									(ratioDcAcPost <= STFT_RATIO_VETO)
+									(ratioDcAcPost <= STFT_CONST_BIAS_RATIO_MAX)
 							if (abs(wyBlkMean) > STFT_WY_ABS_MIN_DPM &&
 								!isStationaryConstantBias &&
 								lastStftRatioDcPost > STFT_RATIO_VETO
@@ -898,6 +931,7 @@ class SeatedLyingDriftEstimator {
 							}
 							anyDataObserved[k] = true
 							blk5AdmittedCount[k]++
+							lastAdmittedBlk5TimeS[k] = totalTimeS
 							admitted = true
 						}
 					}
@@ -1142,11 +1176,15 @@ class SeatedLyingDriftEstimator {
 					estDriftDpm[k] = rShrunk
 
 					if (seatedPosture) {
-						val dThetaPredDeg = (rShrunk / 60.0) * dt
-						thetaPredDeg[k] += dThetaPredDeg
-						val deltaApplied = -dThetaPredDeg
-						outDeltaAppliedDeg[k] = deltaApplied
-						appliedSeatedDeg[k] += deltaApplied
+						val minBlk = if (k >= IkDefaults.IMU_L_UA) MIN_BLK5_APPLY_ARM else MIN_BLK5_APPLY_BODY_LEG
+						val recentStatic = (totalTimeS - lastAdmittedBlk5TimeS[k]) <= ACTIVE_BLK5_STALE_S
+						if (blk5AdmittedCount[k] >= minBlk && recentStatic) {
+							val dThetaPredDeg = (rShrunk / 60.0) * dt
+							thetaPredDeg[k] += dThetaPredDeg
+							val deltaApplied = -dThetaPredDeg
+							outDeltaAppliedDeg[k] = deltaApplied
+							appliedSeatedDeg[k] += deltaApplied
+						}
 					}
 				} else if (!freshK) {
 					estDriftDpm[k] = 0.0
@@ -1333,6 +1371,7 @@ class SeatedLyingDriftEstimator {
 		synchronized(stateLock) {
 			for (k in 0 until NUM_IMUS) {
 				schurResetC0(k)
+				schurMarginalizeBWalk(k)
 				solveRlsAndNoiseCov(k)
 				appliedSeatedDeg[k] = 0.0
 				thetaPredDeg[k] = 0.0
@@ -1399,6 +1438,7 @@ class SeatedLyingDriftEstimator {
 				thetaPredDeg[k] = 0.0
 				learnedAxisCount[k] = 0
 				blk5AdmittedCount[k] = 0L
+				lastAdmittedBlk5TimeS[k] = Double.NEGATIVE_INFINITY
 				stftVetoCount[k] = 0L
 				svfAnchorCount[k] = 0L
 				prevSlotActive[k] = false

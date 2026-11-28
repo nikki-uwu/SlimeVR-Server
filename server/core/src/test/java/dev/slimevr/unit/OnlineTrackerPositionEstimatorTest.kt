@@ -1253,6 +1253,12 @@ class OnlineTrackerPositionEstimatorTest {
 		for (i in 0 until 6) {
 			assertEquals(expected[8][i], map6["HIP->CHEST"]!![i], 1e-12)
 		}
+		val armColdHeading = DoubleArray(6)
+		est.copyEdgeUForHeading(6, armColdHeading)
+		assertEquals(-0.5 * sw, armColdHeading[0], 1e-12)
+		assertEquals(0.0, armColdHeading[2], 1e-12)
+		assertEquals(0.0, armColdHeading[3], 1e-12)
+		assertEquals(0.5 * ua, armColdHeading[4], 1e-12)
 
 		// Verify anat_cold sits closer to real 105837 learned straps than flat 50% nominal priors
 		if (REAL_SLIMEBIN_105837.exists()) {
@@ -1629,5 +1635,104 @@ class OnlineTrackerPositionEstimatorTest {
 		println("[BatchZpSvf4 105837] nReal=$nReal, post-replay nGreen=${est9.nGreenEdges()}/8, slips=${est9.lastSnapshot.suspectedSlipEdges}")
 		assertEquals(8, est9.nGreenEdges(), "Post-apply live replay on 105837 must hold 8/8 GREEN")
 		assertTrue(est9.lastSnapshot.suspectedSlipEdges.isEmpty(), "Post-apply live replay must emit 0 false slips")
+	}
+
+	@Test
+	fun test14_DisturbanceFilterBlendAndArmHeadingIsolation() {
+		val uc = 0.20
+		val ch = 0.20
+		val wa = 0.18
+		val hp = 0.04
+		val th = 0.42
+		val sn = 0.50
+		val ua = 0.31
+		val hw = 0.26
+		val sw = 0.35
+
+		val est = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+		}
+
+		// Before clean reset (!hasCleanReset), copyEdgeUForDisturbanceFilter returns minimax centerline
+		// even though copyEdgeU holds anat_cold priors.
+		val uDist = DoubleArray(6)
+		val uHat4 = DoubleArray(6)
+		est.copyEdgeUForDisturbanceFilter(4, uDist)
+		est.copyEdgeU(4, uHat4)
+		assertEquals(0.0, uDist[0], 1e-12)
+		assertEquals(-0.5 * th, uDist[1], 1e-12)
+		assertEquals(0.0, uDist[2], 1e-12)
+		assertEquals(0.0, uDist[3], 1e-12)
+		assertEquals(0.5 * sn, uDist[4], 1e-12)
+		assertEquals(0.0, uDist[5], 1e-12)
+		assertTrue(abs(uHat4[4] - uDist[4]) > 0.05)
+
+		// After clean reset and dynamic shin/thigh motion, copyEdgeUForDisturbanceFilter blends smoothly to uHat.
+		est.onMountingOrFullReset()
+		val dt = 0.01
+		val nSteps = 2000
+		val trueU = OnlineTrackerPositionEstimator.buildAnatColdPriors(uc, ch, wa, hp, th, sn, ua, hw, sw)
+		val aWorld = DoubleArray(27)
+		val rAdj = DoubleArray(81)
+		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
+		for (step in 0 until nSteps) {
+			val t = step * dt
+			val qHip = Quaternion.fromRotationVector(0.15f * kotlin.math.sin(2.5 * t).toFloat(), 0.2f * kotlin.math.cos(1.9 * t).toFloat(), 0.1f * kotlin.math.sin(3.1 * t).toFloat()).unit()
+			val qTh = Quaternion.fromRotationVector(0.55f * kotlin.math.sin(3.0 * t).toFloat(), 0.35f * kotlin.math.cos(2.3 * t).toFloat(), 0.25f * kotlin.math.sin(4.1 * t).toFloat()).unit()
+			val qSh = Quaternion.fromRotationVector((-0.65f * kotlin.math.sin(3.7 * t)).toFloat(), 0.40f * kotlin.math.cos(2.7 * t).toFloat(), 0.30f * kotlin.math.sin(5.0 * t).toFloat()).unit()
+			for (k in 0 until 9) {
+				val qk = when (k) {
+					3 -> qTh
+					5 -> qSh
+					else -> qHip
+				}
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qk, rAdj, k * 9)
+			}
+			// Rigidly couple edge 4 (L_TH -> L_SH) via angular difference so BCLS minEig climbs cleanly
+			val qThNext = Quaternion.fromRotationVector(0.55f * kotlin.math.sin(3.0 * (t + 1e-3)).toFloat(), 0.35f * kotlin.math.cos(2.3 * (t + 1e-3)).toFloat(), 0.25f * kotlin.math.sin(4.1 * (t + 1e-3)).toFloat()).unit()
+			val qThPrev = Quaternion.fromRotationVector(0.55f * kotlin.math.sin(3.0 * (t - 1e-3)).toFloat(), 0.35f * kotlin.math.cos(2.3 * (t - 1e-3)).toFloat(), 0.25f * kotlin.math.sin(4.1 * (t - 1e-3)).toFloat()).unit()
+			val qShNext = Quaternion.fromRotationVector((-0.65f * kotlin.math.sin(3.7 * (t + 1e-3))).toFloat(), 0.40f * kotlin.math.cos(2.7 * (t + 1e-3)).toFloat(), 0.30f * kotlin.math.sin(5.0 * (t + 1e-3)).toFloat()).unit()
+			val qShPrev = Quaternion.fromRotationVector((-0.65f * kotlin.math.sin(3.7 * (t - 1e-3))).toFloat(), 0.40f * kotlin.math.cos(2.7 * (t - 1e-3)).toFloat(), 0.30f * kotlin.math.sin(5.0 * (t - 1e-3)).toFloat()).unit()
+			val rThP = DoubleArray(9)
+			val rThM = DoubleArray(9)
+			val rShP = DoubleArray(9)
+			val rShM = DoubleArray(9)
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qThNext, rThP, 0)
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qThPrev, rThM, 0)
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qShNext, rShP, 0)
+			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qShPrev, rShM, 0)
+			val inv2 = 1.0 / (1e-3 * 1e-3)
+			val u4True = trueU[4]
+			for (row in 0 until 3) {
+				val r3 = row * 3
+				val pKneeP = (rThP[r3] * u4True[0] + rThP[r3 + 1] * u4True[1] + rThP[r3 + 2] * u4True[2])
+				val pKneeC = (rAdj[3 * 9 + r3] * u4True[0] + rAdj[3 * 9 + r3 + 1] * u4True[1] + rAdj[3 * 9 + r3 + 2] * u4True[2])
+				val pKneeM = (rThM[r3] * u4True[0] + rThM[r3 + 1] * u4True[1] + rThM[r3 + 2] * u4True[2])
+				val pShP = pKneeP - (rShP[r3] * u4True[3] + rShP[r3 + 1] * u4True[4] + rShP[r3 + 2] * u4True[5])
+				val pShC = pKneeC - (rAdj[5 * 9 + r3] * u4True[3] + rAdj[5 * 9 + r3 + 1] * u4True[4] + rAdj[5 * 9 + r3 + 2] * u4True[5])
+				val pShM = pKneeM - (rShM[r3] * u4True[3] + rShM[r3 + 1] * u4True[4] + rShM[r3 + 2] * u4True[5])
+				// Relative acceleration a5 - a3 = d^2/dt^2 (R3 u_p - R5 u_c)
+				aWorld[3 * 3 + row] = 0.0
+				aWorld[5 * 3 + row] = (pShP - 2.0 * pShC + pShM) * inv2
+			}
+			est.stepDirect(dt, aWorld, rAdj, pHmd)
+		}
+		est.copyEdgeUForDisturbanceFilter(4, uDist)
+		est.copyEdgeU(4, uHat4)
+		for (i in 0 until 6) {
+			assertEquals(uHat4[i], uDist[i], 1e-9, "Excited edge 4 disturbance filter offset[$i] must converge to uHat")
+		}
+
+		// Cold heading arm path keeps uMinimax prior instead of anat_cold (+0.130 Z) when arm is unlearned
+		val estColdArm = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+			onMountingOrFullReset()
+		}
+		val armHead = DoubleArray(6)
+		val armHat = DoubleArray(6)
+		estColdArm.copyEdgeUForHeading(6, armHead)
+		estColdArm.copyEdgeU(6, armHat)
+		assertEquals(0.0, armHead[2], 1e-12)
+		assertEquals(+0.130, armHat[2], 1e-12)
 	}
 }

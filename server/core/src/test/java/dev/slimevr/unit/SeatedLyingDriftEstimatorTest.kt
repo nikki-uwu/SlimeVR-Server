@@ -2054,5 +2054,56 @@ class SeatedLyingDriftEstimatorTest {
 			abs(estWalk.getTelemetry().estDriftDpm[IkDefaults.IMU_L_UA]) < 2.0,
 			"Collinear walk-only SVF4 leaked into estDriftDpm=${estWalk.getTelemetry().estDriftDpm[IkDefaults.IMU_L_UA]}",
 		)
+
+		// Active upper-arm motion after brief rest must not extrapolate static bias across moving minutes
+		val estArm = SeatedLyingDriftEstimator()
+		val bufArm = StepBuffers()
+		var armYaw = 0.0
+		for (i in 0 until (25 * 25)) {
+			armYaw += (4.5 / 60.0) * dt
+			bufArm.setAllQuat(yawQuat(armYaw))
+			bufArm.accNorm.fill(0.02)
+			estArm.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufArm.rawQx,
+				rawQy = bufArm.rawQy,
+				rawQz = bufArm.rawQz,
+				rawQw = bufArm.rawQw,
+				accNormMps2 = bufArm.accNorm,
+				freshMask = bufArm.fresh,
+				adjYawDeg = bufArm.adjYawDeg,
+				adjUpY = bufArm.adjUpY,
+				curAppliedYawDeg = bufArm.curApplied,
+				outDeltaAppliedDeg = bufArm.deltaApplied,
+			)
+		}
+		for (i in 0 until (300 * 25)) {
+			val t = i * dt
+			bufArm.setAllQuat(Quaternion.IDENTITY)
+			bufArm.setSlotQuat(IkDefaults.IMU_L_UA, eulerQuatDeg(25.0 * sin(2.0 * PI * 0.4 * t), 0.0, 0.0))
+			bufArm.accNorm.fill(0.02)
+			estArm.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufArm.rawQx,
+				rawQy = bufArm.rawQy,
+				rawQz = bufArm.rawQz,
+				rawQw = bufArm.rawQw,
+				accNormMps2 = bufArm.accNorm,
+				freshMask = bufArm.fresh,
+				adjYawDeg = bufArm.adjYawDeg,
+				adjUpY = bufArm.adjUpY,
+				curAppliedYawDeg = bufArm.curApplied,
+				outDeltaAppliedDeg = bufArm.deltaApplied,
+			)
+		}
+		assertEquals(0.0, estArm.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA], 1e-9)
 	}
 }

@@ -3388,7 +3388,7 @@ class AutoHeadingRecovery(
 
 		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 			if (!isEdgeActiveForTopology(ed.index, dropWaist, dropLeftArm, dropRightArm)) continue
-			trackerPositionEstimator.copyEdgeU(ed.index, u6)
+			trackerPositionEstimator.copyEdgeUForHeading(ed.index, u6)
 			val upx = u6[0]
 			val upy = u6[1]
 			val upz = u6[2]

@@ -874,8 +874,14 @@ class OnlineTrackerPositionEstimator(
 	private val gram = Array(totalEdges) { DoubleArray(36) }
 	private val rhs = Array(totalEdges) { DoubleArray(6) }
 	private val uNominal = Array(totalEdges) { DoubleArray(6) }
+	private val uMinimax = Array(totalEdges) { DoubleArray(6) }
 	private val uPrior = Array(totalEdges) { DoubleArray(6) }
 	private val uHat = Array(totalEdges) { DoubleArray(6) }
+	private val uHeadingArmHat = Array(2) { DoubleArray(6) }
+	private val armGram = Array(2) { DoubleArray(36) }
+	private val armRhs = Array(2) { DoubleArray(6) }
+	private val armWeightedDt = DoubleArray(2)
+	private var lastUseAnatColdPriors: Boolean = true
 	private val edgeLambda = DoubleArray(totalEdges) { COLD_LAMBDA }
 	private val edgeGreen = BooleanArray(totalEdges)
 	private val edgeMinEig = DoubleArray(totalEdges)
@@ -1086,6 +1092,19 @@ class OnlineTrackerPositionEstimator(
 		edgeCharLen[6] = boneUpperArmLen
 		edgeCharLen[7] = boneUpperArmLen
 		edgeCharLen[IkDefaults.EDGE_HIP_CHEST_DIRECT] = 0.5 * (boneHipLen + boneWaistLen + boneLCh)
+		lastUseAnatColdPriors = useAnatomicalColdPriors
+		fillNominal50Priors(
+			dst = uMinimax,
+			upperChestLen = upperChestLen,
+			chestLen = chestLen,
+			waistLen = waistLen,
+			hipLen = hipLen,
+			upperLegLen = upperLegLen,
+			lowerLegLen = lowerLegLen,
+			upperArmLen = upperArmLen,
+			hipsWidth = hipsWidth,
+			shouldersWidth = shouldersWidth,
+		)
 		if (useAnatomicalColdPriors) {
 			fillAnatColdPriors(
 				dst = uNominal,
@@ -1100,18 +1119,9 @@ class OnlineTrackerPositionEstimator(
 				shouldersWidth = shouldersWidth,
 			)
 		} else {
-			fillNominal50Priors(
-				dst = uNominal,
-				upperChestLen = upperChestLen,
-				chestLen = chestLen,
-				waistLen = waistLen,
-				hipLen = hipLen,
-				upperLegLen = upperLegLen,
-				lowerLegLen = lowerLegLen,
-				upperArmLen = upperArmLen,
-				hipsWidth = hipsWidth,
-				shouldersWidth = shouldersWidth,
-			)
+			for (e in 0 until totalEdges) {
+				System.arraycopy(uMinimax[e], 0, uNominal[e], 0, 6)
+			}
 		}
 		uChPrior[0] = 0.0
 		uChPrior[1] = max(0.14, boneLCh * 0.45)
@@ -1121,6 +1131,9 @@ class OnlineTrackerPositionEstimator(
 			if (!warmStarted && !edgeGreen[e] && !edgeVerifying[e] && !edgeVerifiedLock[e]) {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				if (e == 6 || e == 7) {
+					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[e - 6], 0, 6)
+				}
 				updatedAny = true
 			}
 		}
@@ -1181,9 +1194,23 @@ class OnlineTrackerPositionEstimator(
 				}
 				edgeLambda[e] = WARM_LAMBDA
 				edgeWarmTrusted[e] = true
+				if (e == 6 || e == 7) {
+					val aIdx = e - 6
+					System.arraycopy(uHat[e], 0, uHeadingArmHat[aIdx], 0, 6)
+					armGram[aIdx].fill(0.0)
+					armRhs[aIdx].fill(0.0)
+					armWeightedDt[aIdx] = 0.0
+				}
 			} else {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				if (e == 6 || e == 7) {
+					val aIdx = e - 6
+					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+					armGram[aIdx].fill(0.0)
+					armRhs[aIdx].fill(0.0)
+					armWeightedDt[aIdx] = 0.0
+				}
 				edgeLambda[e] = COLD_LAMBDA
 			}
 			edgeGreen[e] = false
@@ -1348,6 +1375,51 @@ class OnlineTrackerPositionEstimator(
 		System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
 	}
 
+	/**
+	 * Returns minimax [uMinimax] on completely unexcited cold edges, smoothly blending to [uHat]
+	 * once real dynamic motion begins adapting the edge (`edgeMinEig` & `edgeWeightedDt`), so cold
+	 * sessions avoid off-axis prior false damping while partially learned edges do not revert to nominal.
+	 */
+	fun copyEdgeUForDisturbanceFilter(edgeIndex: Int, dst6: DoubleArray) {
+		if (edgeGreen[edgeIndex] || edgeWarmTrusted[edgeIndex]) {
+			System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
+			return
+		}
+		if (!hasCleanReset) {
+			System.arraycopy(uMinimax[edgeIndex], 0, dst6, 0, 6)
+			return
+		}
+		val wEig = ((edgeMinEig[edgeIndex] - 2.0) / 8.0).coerceIn(0.0, 1.0)
+		val wDt = ((edgeWeightedDt[edgeIndex] - 1.0) / 2.0).coerceIn(0.0, 1.0)
+		val alpha = min(wEig, wDt)
+		if (alpha <= 0.0) {
+			System.arraycopy(uMinimax[edgeIndex], 0, dst6, 0, 6)
+			return
+		}
+		if (alpha >= 1.0) {
+			System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
+			return
+		}
+		val nom = uMinimax[edgeIndex]
+		val hat = uHat[edgeIndex]
+		val oneMinusAlpha = 1.0 - alpha
+		for (i in 0 until 6) {
+			dst6[i] = oneMinusAlpha * nom[i] + alpha * hat[i]
+		}
+	}
+
+	/**
+	 * Returns [uHat] for torso/legs and warm-trusted upper arms, and centerline-prior [uHeadingArmHat]
+	 * on cold-started upper arms (6, 7) to avoid radial `anat_cold` bias while adapting smoothly.
+	 */
+	fun copyEdgeUForHeading(edgeIndex: Int, dst6: DoubleArray) {
+		if ((edgeIndex == 6 || edgeIndex == 7) && !edgeWarmTrusted[edgeIndex]) {
+			System.arraycopy(uHeadingArmHat[edgeIndex - 6], 0, dst6, 0, 6)
+			return
+		}
+		System.arraycopy(uHat[edgeIndex], 0, dst6, 0, 6)
+	}
+
 	fun copyEdgePrior(edgeIndex: Int, dst6: DoubleArray) {
 		System.arraycopy(uPrior[edgeIndex], 0, dst6, 0, 6)
 	}
@@ -1459,7 +1531,7 @@ class OnlineTrackerPositionEstimator(
 		loggedPersistReject = false
 
 		if (skeleton != null) {
-			setNominalPriorsFromSkeleton(skeleton)
+			setNominalPriorsFromSkeleton(skeleton, lastUseAnatColdPriors)
 		}
 
 		var anyTrusted = false
@@ -1494,6 +1566,13 @@ class OnlineTrackerPositionEstimator(
 				edgeStabCm[e] = 999.0
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				if (e == 6 || e == 7) {
+					val aIdx = e - 6
+					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+					armGram[aIdx].fill(0.0)
+					armRhs[aIdx].fill(0.0)
+					armWeightedDt[aIdx] = 0.0
+				}
 			}
 		}
 
@@ -1553,15 +1632,22 @@ class OnlineTrackerPositionEstimator(
 			resetSlipStateForEdge(e)
 			resetEdgeYawAlign(e)
 		}
+		for (aIdx in 0 until 2) {
+			armGram[aIdx].fill(0.0)
+			armRhs[aIdx].fill(0.0)
+			armWeightedDt[aIdx] = 0.0
+		}
 		gramCh.fill(0.0)
 		rhsCh.fill(0.0)
 		if (skeleton != null) {
-			setNominalPriorsFromSkeleton(skeleton)
+			setNominalPriorsFromSkeleton(skeleton, lastUseAnatColdPriors)
 		} else {
 			for (e in 0 until totalEdges) {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 			}
+			System.arraycopy(uMinimax[6], 0, uHeadingArmHat[0], 0, 6)
+			System.arraycopy(uMinimax[7], 0, uHeadingArmHat[1], 0, 6)
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
 		lastSnapshot = buildSnapshot()
@@ -2260,47 +2346,17 @@ class OnlineTrackerPositionEstimator(
 			yEdge[1] = aF[acOff + 1] - aF[apOff + 1]
 			yEdge[2] = (-se * ac0 + ce * ac2) - aF[apOff + 2]
 
-			var rSq = 0.0
-			var ySq = 0.0
-			for (row in 0 until 3) {
-				val aRow = row * 6
-				val yPred = aEdge[aRow + 0] *
-					uCur[0] +
-					aEdge[aRow + 1] *
-					uCur[1] +
-					aEdge[aRow + 2] *
-					uCur[2] +
-					aEdge[aRow + 3] *
-					uCur[3] +
-					aEdge[aRow + 4] *
-					uCur[4] +
-					aEdge[aRow + 5] *
-					uCur[5]
-				val dr = yEdge[row] - yPred
-				rEdge[row] = dr
-				rSq += dr * dr
-				ySq += yEdge[row] * yEdge[row]
-			}
-
-			// Continuous Cauchy-4 residual down-weighting (rejects in-place pokes/impacts without losing rigid motion):
-			// w = 1 / (1 + (r / d)^4), d = max(0.30, 0.85 * L_edge) + 0.25 * ||y||
+			val ySq = yEdge[0] * yEdge[0] + yEdge[1] * yEdge[1] + yEdge[2] * yEdge[2]
 			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
-			val ratioSq = rSq / (dScale * dScale)
-			val dtW = (stepDt * snrWeight) / (1.0 + ratioSq * ratioSq)
+			val snrDt = stepDt * snrWeight
+			val dtW = computeCauchy4Weight(uCur, dScale, snrDt, writeResidual = true)
 			edgeWeightedDt[edgeIdx] += dtW
-
-			val g = gram[edgeIdx]
-			val r = rhs[edgeIdx]
-			for (i in 0 until 6) {
-				val a0i = aEdge[i]
-				val a1i = aEdge[6 + i]
-				val a2i = aEdge[12 + i]
-				r[i] += dtW * (a0i * yEdge[0] + a1i * yEdge[1] + a2i * yEdge[2])
-				for (j in i until 6) {
-					val v = dtW * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
-					g[i * 6 + j] += v
-					if (j != i) g[j * 6 + i] += v
-				}
+			accumulateEdgeGram6(gram[edgeIdx], rhs[edgeIdx], dtW)
+			if ((edgeIdx == 6 || edgeIdx == 7) && !edgeWarmTrusted[edgeIdx]) {
+				val aIdx = edgeIdx - 6
+				val dtWArm = computeCauchy4Weight(uHeadingArmHat[aIdx], dScale, snrDt, writeResidual = false)
+				armWeightedDt[aIdx] += dtWArm
+				accumulateEdgeGram6(armGram[aIdx], armRhs[aIdx], dtWArm)
 			}
 		}
 
@@ -2371,6 +2427,24 @@ class OnlineTrackerPositionEstimator(
 			clampEdgeAnatomical(e, dst)
 			clampVec3(dst, 0, MAX_LEVER_M)
 			clampVec3(dst, 3, MAX_LEVER_M)
+			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
+				val aIdx = e - 6
+				val armNom = uMinimax[e]
+				val armR = armRhs[aIdx]
+				prepareBclsDebiasedGram(ed, armGram[aIdx], armWeightedDt[aIdx])
+				for (i in 0 until 6) {
+					solveRhs6[i] = armR[i] + COLD_LAMBDA * armNom[i]
+					for (j in 0 until 6) {
+						solveMat6[i][j] = bclsG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+					}
+				}
+				val solArm = IkMath.solveLinearSystem(solveMat6, solveRhs6, armNom)
+				val armDst = uHeadingArmHat[aIdx]
+				System.arraycopy(solArm, 0, armDst, 0, 6)
+				clampEdgeAnatomical(e, armDst)
+				clampVec3(armDst, 0, MAX_LEVER_M)
+				clampVec3(armDst, 3, MAX_LEVER_M)
+			}
 		}
 
 		// Solve CHEST->HEAD 3x3 (uChHat is unpersisted so always use COLD_LAMBDA even on warmStart)
@@ -2593,6 +2667,13 @@ class OnlineTrackerPositionEstimator(
 		edgeWeightedDt[e] = 0.0
 		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+		if (e == 6 || e == 7) {
+			val aIdx = e - 6
+			System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+			armGram[aIdx].fill(0.0)
+			armRhs[aIdx].fill(0.0)
+			armWeightedDt[aIdx] = 0.0
+		}
 		if (cHat < 0.97815) {
 			resetEdgeYawAlign(e, cHat, sHat, weight = 4.0, active = true)
 		} else {
@@ -2780,9 +2861,52 @@ class OnlineTrackerPositionEstimator(
 		}
 	}
 
-	private fun buildEdgeNoiseBias6(ed: EdgeDef) {
+	/** Evaluates Cauchy-4 robust weight for residual `(yEdge - aEdge * uVec)` against `dScale`. */
+	private fun computeCauchy4Weight(
+		uVec: DoubleArray,
+		dScale: Double,
+		snrDt: Double,
+		writeResidual: Boolean,
+	): Double {
+		var rSq = 0.0
+		for (row in 0 until 3) {
+			val aRow = row * 6
+			val yPred = aEdge[aRow + 0] *
+				uVec[0] +
+				aEdge[aRow + 1] *
+				uVec[1] +
+				aEdge[aRow + 2] *
+				uVec[2] +
+				aEdge[aRow + 3] *
+				uVec[3] +
+				aEdge[aRow + 4] *
+				uVec[4] +
+				aEdge[aRow + 5] *
+				uVec[5]
+			val dr = yEdge[row] - yPred
+			if (writeResidual) rEdge[row] = dr
+			rSq += dr * dr
+		}
+		val ratioSq = rSq / (dScale * dScale)
+		return snrDt / (1.0 + ratioSq * ratioSq)
+	}
+
+	private fun accumulateEdgeGram6(g: DoubleArray, r: DoubleArray, dtW: Double) {
+		for (i in 0 until 6) {
+			val a0i = aEdge[i]
+			val a1i = aEdge[6 + i]
+			val a2i = aEdge[12 + i]
+			r[i] += dtW * (a0i * yEdge[0] + a1i * yEdge[1] + a2i * yEdge[2])
+			for (j in i until 6) {
+				val v = dtW * (a0i * aEdge[j] + a1i * aEdge[6 + j] + a2i * aEdge[12 + j])
+				g[i * 6 + j] += v
+				if (j != i) g[j * 6 + i] += v
+			}
+		}
+	}
+
+	private fun buildEdgeNoiseBias6(ed: EdgeDef, wDt: Double = edgeWeightedDt[ed.index]) {
 		bclsBias6.fill(0.0)
-		val wDt = edgeWeightedDt[ed.index]
 		val sigP = bclsSigK[ed.parent]
 		val sigC = bclsSigK[ed.child]
 		for (i in 0 until 3) {
@@ -2793,9 +2917,8 @@ class OnlineTrackerPositionEstimator(
 		}
 	}
 
-	/** Decomposes `(gram[ed] - bclsBias6)` and records non-negative raw Rayleigh diagonals `v_k^T G v_k`. */
-	private fun decomposeRawMinusBias(ed: EdgeDef): EigenDecomposition {
-		val g = gram[ed.index]
+	/** Decomposes `(g - bclsBias6)` and records non-negative raw Rayleigh diagonals `v_k^T G v_k`. */
+	private fun decomposeRawMinusBias(g: DoubleArray): EigenDecomposition {
 		for (i in 0 until 6) {
 			for (j in 0 until 6) {
 				bclsDiff6[i][j] = g[i * 6 + j] - bclsBias6[i * 6 + j]
@@ -2818,21 +2941,23 @@ class OnlineTrackerPositionEstimator(
 		return dec
 	}
 
-	private fun prepareBclsDebiasedGram(ed: EdgeDef) {
-		val g = gram[ed.index]
-		val wDt = edgeWeightedDt[ed.index]
+	private fun prepareBclsDebiasedGram(
+		ed: EdgeDef,
+		g: DoubleArray = gram[ed.index],
+		wDt: Double = edgeWeightedDt[ed.index],
+	) {
 		if (wDt <= 1e-6) {
 			System.arraycopy(g, 0, bclsG6, 0, 36)
 			return
 		}
-		buildEdgeNoiseBias6(ed)
+		buildEdgeNoiseBias6(ed, wDt)
 		val meRaw = symmetricExtremeEigenvalue6(g, wantMax = false)
 		val meBias = symmetricExtremeEigenvalue6(bclsBias6, wantMax = true)
 		if (meRaw <= 2.0 * meBias) {
 			System.arraycopy(g, 0, bclsG6, 0, 36)
 			return
 		}
-		val dec = decomposeRawMinusBias(ed)
+		val dec = decomposeRawMinusBias(g)
 		val eigs = dec.realEigenvalues
 		val vMat = dec.v
 		for (k in 0 until 6) {
@@ -2862,7 +2987,7 @@ class OnlineTrackerPositionEstimator(
 			for (k in 0 until 6) bclsEvalAsc[k] = max(0.0, eigs[k])
 		} else {
 			buildEdgeNoiseBias6(ed)
-			val dec = decomposeRawMinusBias(ed)
+			val dec = decomposeRawMinusBias(g)
 			val eigs = dec.realEigenvalues
 			for (k in 0 until 6) {
 				bclsEvalAsc[k] = eigs[k].coerceIn(0.0, bclsRawDiag[k])

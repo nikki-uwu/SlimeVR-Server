@@ -1296,41 +1296,16 @@ class HighDisturbanceTrackerFilter {
 		val lCh = ucLen + chLen
 		val wh = 0.5 * hipsWidth
 		val ws = 0.5 * shWidth
-		// Default unlearned cold edges to minimax bone centerlines before strap learning converges.
-		setNominalEdge(0, 0.0, 0.5 * hiLen, 0.0, 0.0, -0.5 * waLen, 0.0)
-		setNominalEdge(1, 0.0, 0.5 * waLen, 0.0, 0.0, -0.5 * lCh, 0.0)
-		setNominalEdge(2, -wh, -0.5 * hiLen, 0.0, 0.0, 0.5 * ulLen, 0.0)
-		setNominalEdge(3, wh, -0.5 * hiLen, 0.0, 0.0, 0.5 * ulLen, 0.0)
-		setNominalEdge(4, 0.0, -0.5 * ulLen, 0.0, 0.0, 0.5 * llLen, 0.0)
-		setNominalEdge(5, 0.0, -0.5 * ulLen, 0.0, 0.0, 0.5 * llLen, 0.0)
-		setNominalEdge(6, -ws, 0.25 * lCh, 0.0, 0.0, 0.5 * uaLen, 0.0)
-		setNominalEdge(7, ws, 0.25 * lCh, 0.0, 0.0, 0.5 * uaLen, 0.0)
-		setNominalEdge(
-			8,
-			0.0,
-			min(0.40, 0.5 * (hiLen + waLen)),
-			0.0,
-			0.0,
-			-min(0.40, 0.5 * (waLen + lCh)),
-			0.0,
-		)
 		if (estimator != null) {
 			for (e in 0 until 8) {
-				if (estimator.isEdgeGreen(e) || estimator.isEdgeWarmTrusted(e)) {
-					estimator.copyEdgeU(e, u6Tmp)
-					System.arraycopy(u6Tmp, 0, uEdge, e * 6, 6)
-				}
+				estimator.copyEdgeUForDisturbanceFilter(e, u6Tmp)
+				System.arraycopy(u6Tmp, 0, uEdge, e * 6, 6)
 			}
 			val e8 = IkDefaults.EDGE_HIP_CHEST_DIRECT
-			if ((!hasSeparateWaist && (estimator.isEdgeGreen(e8) || estimator.isEdgeWarmTrusted(e8))) ||
-				estimator.isEdgeGreen(e8)
-			) {
-				estimator.copyEdgeU(e8, u6Tmp)
+			if (!hasSeparateWaist || estimator.isEdgeGreen(e8)) {
+				estimator.copyEdgeUForDisturbanceFilter(e8, u6Tmp)
 				System.arraycopy(u6Tmp, 0, uEdge, 8 * 6, 6)
-			} else if (estimator.isEdgeGreen(0) ||
-				estimator.isEdgeGreen(1) ||
-				(estimator.isEdgeWarmTrusted(0) && estimator.isEdgeWarmTrusted(1))
-			) {
+			} else {
 				val o0 = 0
 				val o1 = 6
 				val o8 = 8 * 6
@@ -1341,6 +1316,24 @@ class HighDisturbanceTrackerFilter {
 				uEdge[o8 + 4] = uEdge[o1 + 4] - 0.5 * waLen
 				uEdge[o8 + 5] = uEdge[o1 + 5]
 			}
+		} else {
+			setNominalEdge(0, 0.0, 0.5 * hiLen, 0.0, 0.0, -0.5 * waLen, 0.0)
+			setNominalEdge(1, 0.0, 0.5 * waLen, 0.0, 0.0, -0.5 * lCh, 0.0)
+			setNominalEdge(2, -wh, -0.5 * hiLen, 0.0, 0.0, 0.5 * ulLen, 0.0)
+			setNominalEdge(3, wh, -0.5 * hiLen, 0.0, 0.0, 0.5 * ulLen, 0.0)
+			setNominalEdge(4, 0.0, -0.5 * ulLen, 0.0, 0.0, 0.5 * llLen, 0.0)
+			setNominalEdge(5, 0.0, -0.5 * ulLen, 0.0, 0.0, 0.5 * llLen, 0.0)
+			setNominalEdge(6, -ws, 0.25 * lCh, 0.0, 0.0, 0.5 * uaLen, 0.0)
+			setNominalEdge(7, ws, 0.25 * lCh, 0.0, 0.0, 0.5 * uaLen, 0.0)
+			setNominalEdge(
+				8,
+				0.0,
+				min(0.40, 0.5 * (hiLen + waLen)),
+				0.0,
+				0.0,
+				-min(0.40, 0.5 * (waLen + lCh)),
+				0.0,
+			)
 		}
 
 		val chUx: Double
