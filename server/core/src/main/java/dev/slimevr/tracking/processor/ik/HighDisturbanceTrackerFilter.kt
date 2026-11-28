@@ -864,11 +864,13 @@ class HighDisturbanceTrackerFilter {
 	 * `AutoHeadingRecovery.applyDownstreamToSkeleton` and BEFORE extended model recompute +
 	 * `AnalyticalSmoothSpine`.
 	 */
+	@JvmOverloads
 	fun update(
 		skeleton: HumanSkeleton,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
 		autoHeading: AutoHeadingRecovery?,
 		nowNs: Long = System.nanoTime(),
+		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (!enabled || pausedForCalibration || skeleton.getPauseTracking()) {
 			slotDamped.fill(false)
@@ -936,7 +938,7 @@ class HighDisturbanceTrackerFilter {
 		val dtS = advanceClockAndCheckDt(nowNs)
 		if (dtS < -0.5) {
 			// Duplicate nanosecond timestamp: apply existing state without double-stepping
-			applyToSkeletonBones(skeleton)
+			applyToSkeletonBones(skeleton, onlineMounting)
 			return
 		}
 
@@ -991,7 +993,7 @@ class HighDisturbanceTrackerFilter {
 
 		stepCore(dtS = if (isGap) 0.0 else dtS, isGap = isGap, isRc = isRc)
 		isActive = true
-		applyToSkeletonBones(skeleton)
+		applyToSkeletonBones(skeleton, onlineMounting)
 	}
 
 	/**
@@ -2847,12 +2849,18 @@ class HighDisturbanceTrackerFilter {
 		bone.setRotationRaw((qTrackerSpace * bone.rotationOffset).unit())
 	}
 
-	private fun applyToSkeletonBones(skeleton: HumanSkeleton) {
+	private fun resolveOutputSlotQuat(slot: Int, onlineMounting: OnlineMountingEstimator?): Quaternion {
+		val qEst = getEffectiveSlotQuat(slot)
+		val qMount = onlineMounting?.getMountQuat(slot) ?: Quaternion.IDENTITY
+		return if (qMount == Quaternion.IDENTITY) qEst else (qEst * qMount).unit()
+	}
+
+	private fun applyToSkeletonBones(skeleton: HumanSkeleton, onlineMounting: OnlineMountingEstimator? = null) {
 		if (latestDampedCount == 0) return
 
 		// 0: HIP
 		if (slotDamped[0]) {
-			val qHp = getEffectiveSlotQuat(0)
+			val qHp = resolveOutputSlotQuat(0, onlineMounting)
 			setBoneWorldRot(skeleton.hipBone, qHp)
 			setBoneWorldRot(skeleton.hipTrackerBone, qHp)
 			setBoneWorldRot(skeleton.leftHipBone, qHp)
@@ -2862,13 +2870,13 @@ class HighDisturbanceTrackerFilter {
 		// 1 & 2: WAIST and CHEST
 		if (hasSeparateWaist) {
 			if (slotDamped[1]) {
-				setBoneWorldRot(skeleton.waistBone, getEffectiveSlotQuat(1))
+				setBoneWorldRot(skeleton.waistBone, resolveOutputSlotQuat(1, onlineMounting))
 			}
 		} else if (slotDamped[2]) {
-			setBoneWorldRot(skeleton.waistBone, getEffectiveSlotQuat(2))
+			setBoneWorldRot(skeleton.waistBone, resolveOutputSlotQuat(2, onlineMounting))
 		}
 		if (slotDamped[2]) {
-			val qCh = getEffectiveSlotQuat(2)
+			val qCh = resolveOutputSlotQuat(2, onlineMounting)
 			setBoneWorldRot(skeleton.chestBone, qCh)
 			if (skeleton.upperChestTracker == null) {
 				setBoneWorldRot(skeleton.upperChestBone, qCh)
@@ -2880,14 +2888,14 @@ class HighDisturbanceTrackerFilter {
 
 		// 3, 4: L_THIGH, R_THIGH
 		if (slotDamped[3]) {
-			val qLth = getEffectiveSlotQuat(3)
+			val qLth = resolveOutputSlotQuat(3, onlineMounting)
 			setBoneWorldRot(skeleton.leftUpperLegBone, qLth)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
 				setBoneWorldRot(skeleton.leftKneeTrackerBone, qLth)
 			}
 		}
 		if (slotDamped[4]) {
-			val qRth = getEffectiveSlotQuat(4)
+			val qRth = resolveOutputSlotQuat(4, onlineMounting)
 			setBoneWorldRot(skeleton.rightUpperLegBone, qRth)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
 				setBoneWorldRot(skeleton.rightKneeTrackerBone, qRth)
@@ -2896,7 +2904,7 @@ class HighDisturbanceTrackerFilter {
 
 		// 5, 6: L_SHIN, R_SHIN (+ foot if no dedicated foot tracker)
 		if (slotDamped[5]) {
-			val qLsh = getEffectiveSlotQuat(5)
+			val qLsh = resolveOutputSlotQuat(5, onlineMounting)
 			setBoneWorldRot(skeleton.leftLowerLegBone, qLsh)
 			if (skeleton.leftFootTracker == null) {
 				setBoneWorldRot(skeleton.leftFootBone, qLsh)
@@ -2904,7 +2912,7 @@ class HighDisturbanceTrackerFilter {
 			}
 		}
 		if (slotDamped[6]) {
-			val qRsh = getEffectiveSlotQuat(6)
+			val qRsh = resolveOutputSlotQuat(6, onlineMounting)
 			setBoneWorldRot(skeleton.rightLowerLegBone, qRsh)
 			if (skeleton.rightFootTracker == null) {
 				setBoneWorldRot(skeleton.rightFootBone, qRsh)

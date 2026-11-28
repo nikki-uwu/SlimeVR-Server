@@ -3076,9 +3076,9 @@ class AutoHeadingRecovery(
 	}
 
 	/**
-	 * Shared strictly-downstream coordinator: applies AutoHeading yaw to direct tracker bones,
-	 * optionally runs causal [HighDisturbanceTrackerFilter], and recomputes extended spine/pelvis/knee
-	 * models using the stabilized rotations so downstream IK sees consistent cleaned bones.
+	 * Shared strictly-downstream coordinator: applies AutoHeading yaw and online mounting
+	 * adjustment to direct tracker bones, optionally runs causal [HighDisturbanceTrackerFilter],
+	 * and recomputes extended spine/pelvis/knee models so downstream IK sees consistent cleaned bones.
 	 */
 	@JvmOverloads
 	fun applyDownstreamWithDisturbanceFilter(
@@ -3087,13 +3087,15 @@ class AutoHeadingRecovery(
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 		nowNs: Long = System.nanoTime(),
 		runDisturbanceFilter: Boolean = true,
+		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (skeleton.getPauseTracking()) return
 		val ahApplied = applyDownstreamBonesOnly(skeleton)
+		val omApplied = onlineMounting?.applyDownstreamToBones(skeleton) ?: false
 		if (runDisturbanceFilter) {
-			disturbanceFilter.update(skeleton, trackerPositionEstimator, this, nowNs)
+			disturbanceFilter.update(skeleton, trackerPositionEstimator, this, nowNs, onlineMounting)
 		}
-		if (ahApplied || disturbanceFilter.latestDampedCount > 0) {
+		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
 			val zero = Quaternion.IDENTITY
 			val useAh = ahApplied && isApplyingLive()
 			skeleton.recomputeExtendedModelsPostAutoHeading(
@@ -3105,6 +3107,7 @@ class AutoHeadingRecovery(
 				qLeftShinYaw = if (useAh) getYawQuat(5) else zero,
 				qRightShinYaw = if (useAh) getYawQuat(6) else zero,
 				disturbanceFilter = if (disturbanceFilter.latestDampedCount > 0) disturbanceFilter else null,
+				onlineMounting = if (omApplied) onlineMounting else null,
 			)
 		}
 	}

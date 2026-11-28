@@ -48,6 +48,15 @@ class IkHeadingManager(
 		val proportionsPromptDismissed: Boolean,
 		val lowImpactScheduling: Boolean,
 		val poseDisagreementGuardEnabled: Boolean = true,
+		val onlineMountingEnabled: Boolean = true,
+	)
+
+	data class OnlineMountingView(
+		val enabled: Boolean,
+		val active: Boolean,
+		val acceptedSec: Double,
+		val maxOffsetDeg: Double,
+		val offsetsDeg: FloatArray,
 	)
 
 	data class HighDisturbanceTrackerFilterView(
@@ -121,6 +130,7 @@ class IkHeadingManager(
 		val proportions: ProportionsView,
 		val recorder: RecorderView,
 		val mounting: ContinuousMountingCalibrator.MountingSnapshot,
+		val onlineMounting: OnlineMountingView,
 		val trackerVisuals: List<TrackerVisualView>,
 	)
 
@@ -164,6 +174,7 @@ class IkHeadingManager(
 	val hmdRecenterGuard = HmdRecenterGuard()
 	val proportions = PhysicsProportionsCalibrator()
 	val mounting = ContinuousMountingCalibrator()
+	val onlineMounting = OnlineMountingEstimator()
 
 	@Volatile
 	var spineIkMode: String = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -236,6 +247,7 @@ class IkHeadingManager(
 		spineIkMode = IkHeadingConfig.sanitizeSpineMode(cfg.spineIkMode)
 		analyticalSpine.enabled = cfg.rigidSpineIkEnabled
 		highDisturbanceFilter.enabled = cfg.poseDisagreementGuardEnabled
+		onlineMounting.enabled = cfg.onlineMountingEnabled
 	}
 
 	/**
@@ -267,7 +279,8 @@ class IkHeadingManager(
 		val anyCustomEnabled = autoHeading.enabled ||
 			trackerPositionEstimator.enabled ||
 			analyticalSpine.enabled ||
-			highDisturbanceFilter.enabled
+			highDisturbanceFilter.enabled ||
+			onlineMounting.enabled
 		if (anyCustomEnabled) {
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
 			val bodyTrackers = fillBodyTrackersScratch()
@@ -276,11 +289,14 @@ class IkHeadingManager(
 				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				autoHeading.onPlayspaceYawShift()
 				highDisturbanceFilter.onYawOrRecenterReset()
+				onlineMounting.onYawOrRecenterPause()
 			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
 				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				highDisturbanceFilter.onYawOrRecenterReset()
+				onlineMounting.onYawOrRecenterPause()
 			} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
 				highDisturbanceFilter.onYawOrRecenterReset()
+				onlineMounting.onYawOrRecenterPause()
 			}
 		} else {
 			hmdRecenterGuard.reset()
@@ -295,6 +311,9 @@ class IkHeadingManager(
 			}
 			if (autoHeading.enabled) {
 				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
+			}
+			if (onlineMounting.enabled && !pausedByAutoBone && !pausedByMounting) {
+				onlineMounting.ingestFromSkeleton(skeleton, nowNs)
 			}
 		}
 		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING && !hmdRecenterGuard.isStabilizing) {
@@ -332,11 +351,13 @@ class IkHeadingManager(
 			trackerPositionEstimator = trackerPositionEstimator,
 			nowNs = nowNs,
 			runDisturbanceFilter = !hmdRecenterGuard.isStabilizing,
+			onlineMounting = onlineMounting,
 		)
 	}
 
 	fun onUnpauseTracking() {
 		highDisturbanceFilter.reset()
+		onlineMounting.onYawOrRecenterPause()
 	}
 
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {
@@ -372,6 +393,7 @@ class IkHeadingManager(
 		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		mounting.clearLastResult()
+		onlineMounting.reset()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -387,6 +409,7 @@ class IkHeadingManager(
 		if (clearMountingResult) {
 			mounting.clearLastResult()
 		}
+		onlineMounting.reset()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -394,6 +417,7 @@ class IkHeadingManager(
 		trackerPositionEstimator.onYawReset()
 		autoHeading.onUserReset()
 		highDisturbanceFilter.onYawOrRecenterReset()
+		onlineMounting.onYawOrRecenterPause()
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -418,6 +442,7 @@ class IkHeadingManager(
 		lowImpactScheduling: Boolean? = null,
 		spineIkMode: String? = null,
 		poseDisagreementGuardEnabled: Boolean? = null,
+		onlineMountingEnabled: Boolean? = null,
 	): IkStatusSnapshot {
 		val updated = configManager.update { cfg ->
 			if (autoHeadingEnabled != null) cfg.autoHeadingEnabled = autoHeadingEnabled
@@ -428,6 +453,7 @@ class IkHeadingManager(
 			if (lowImpactScheduling != null) cfg.lowImpactScheduling = lowImpactScheduling
 			if (spineIkMode != null) cfg.spineIkMode = IkHeadingConfig.sanitizeSpineMode(spineIkMode)
 			if (poseDisagreementGuardEnabled != null) cfg.poseDisagreementGuardEnabled = poseDisagreementGuardEnabled
+			if (onlineMountingEnabled != null) cfg.onlineMountingEnabled = onlineMountingEnabled
 		}
 		applyConfigToModules(updated)
 		return forceRefreshSnapshot()
@@ -587,6 +613,7 @@ class IkHeadingManager(
 				proportionsPromptDismissed = cfg.proportionsPromptDismissed,
 				lowImpactScheduling = cfg.lowImpactScheduling,
 				poseDisagreementGuardEnabled = cfg.poseDisagreementGuardEnabled,
+				onlineMountingEnabled = cfg.onlineMountingEnabled,
 			),
 			autoHeading = ahSnap,
 			trackerPositionEstimator = stSnap,
@@ -630,6 +657,17 @@ class IkHeadingManager(
 				lastFileName = rec.getLastFileName(),
 			),
 			mounting = mounting.snapshot(),
+			onlineMounting = run {
+				val offs = onlineMounting.offsetsDeg
+				val maxDeg = onlineMounting.maxOffsetDeg()
+				OnlineMountingView(
+					enabled = onlineMounting.enabled,
+					active = onlineMounting.enabled && maxDeg > 0.05,
+					acceptedSec = onlineMounting.acceptedSec,
+					maxOffsetDeg = maxDeg,
+					offsetsDeg = offs,
+				)
+			},
 			trackerVisuals = buildTrackerVisuals(ahSnap),
 		)
 	}

@@ -274,8 +274,9 @@ class IkSidebandServer(
 			val li = if (body.has("lowImpactScheduling")) body.get("lowImpactScheduling").asBoolean() else null
 			val sm = if (body.has("spineIkMode")) body.get("spineIkMode").asText() else null
 			val pd = if (body.has("poseDisagreementGuardEnabled")) body.get("poseDisagreementGuardEnabled").asBoolean() else null
+			val om = if (body.has("onlineMountingEnabled")) body.get("onlineMountingEnabled").asBoolean() else null
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
