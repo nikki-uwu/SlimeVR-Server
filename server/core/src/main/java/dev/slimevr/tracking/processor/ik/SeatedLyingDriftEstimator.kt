@@ -92,14 +92,15 @@ class SeatedLyingDriftEstimator {
 		const val FENCE_MAX_INIT_SPREAD_DEG = 25.0
 
 		private const val STFT_WY_ABS_MIN_DPM = 2.0
-		private const val STFT_CONST_BIAS_MAX_DPM = 8.0
-		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 2.5
-		private const val STFT_CONST_BIAS_WXZ_MAX = 0.45
-		private const val STFT_CONST_BIAS_STD_MAX = 4.0
-		private const val STFT_CONST_BIAS_RATIO_MAX = 0.30
+		private const val STFT_CONST_BIAS_MAX_DPM = 10.0
+		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 3.5
+		private const val STFT_CONST_BIAS_WXZ_MAX = 0.90
+		private const val STFT_CONST_BIAS_STD_MAX = 5.5
+		private const val STFT_CONST_BIAS_RATIO_MAX = 0.40
 		private const val MIN_BLK5_APPLY_BODY_LEG = 0L
 		private const val MIN_BLK5_APPLY_ARM = 8L
-		private const val ACTIVE_BLK5_STALE_S = 15.0
+		private const val ACTIVE_BLK5_STALE_S_BODY_LEG = 90.0
+		private const val ACTIVE_BLK5_STALE_S_ARM = 30.0
 
 		/**
 		 * World-frame angular velocity vector (`deg/s`) from `dR = R_cur * R_prev^T` via SO(3) log map.
@@ -1176,8 +1177,10 @@ class SeatedLyingDriftEstimator {
 					estDriftDpm[k] = rShrunk
 
 					if (seatedPosture) {
-						val minBlk = if (k >= IkDefaults.IMU_L_UA) MIN_BLK5_APPLY_ARM else MIN_BLK5_APPLY_BODY_LEG
-						val recentStatic = (totalTimeS - lastAdmittedBlk5TimeS[k]) <= ACTIVE_BLK5_STALE_S
+						val isArm = k >= IkDefaults.IMU_L_UA
+						val minBlk = if (isArm) MIN_BLK5_APPLY_ARM else MIN_BLK5_APPLY_BODY_LEG
+						val staleLim = if (isArm) ACTIVE_BLK5_STALE_S_ARM else ACTIVE_BLK5_STALE_S_BODY_LEG
+						val recentStatic = (totalTimeS - lastAdmittedBlk5TimeS[k]) <= staleLim
 						if (blk5AdmittedCount[k] >= minBlk && recentStatic) {
 							val dThetaPredDeg = (rShrunk / 60.0) * dt
 							thetaPredDeg[k] += dThetaPredDeg
