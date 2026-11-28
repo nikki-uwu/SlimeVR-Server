@@ -13,6 +13,7 @@ import org.apache.commons.math3.linear.EigenDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -92,6 +93,8 @@ class PhysicsProportionsCalibrator {
 		val estimatedFloorOffsetCm: Double,
 		val diffs: List<OffsetDiff>,
 		val proposedMeters: Map<SkeletonConfigOffsets, Float>,
+		val solvedStrapWarmStart: Map<String, DoubleArray>? = null,
+		val swapCandidates: List<SwapCandidate> = emptyList(),
 	)
 
 	data class CalibratorSnapshot(
@@ -131,6 +134,7 @@ class PhysicsProportionsCalibrator {
 		val rChY: DoubleArray, // m * 3
 		val rUaY: DoubleArray, // m * 3
 		val needReset: BooleanArray, // m
+		val handRotUsable: Boolean,
 	)
 
 	private class ArmSolveResult(
@@ -261,6 +265,21 @@ class PhysicsProportionsCalibrator {
 			)
 		}
 
+		/**
+		 * Computes default-proportion height scale from standing HMD height after subtracting any
+		 * known floor offset [yFloorM] so Guardian/SteamVR floor shifts never bias prior scaling.
+		 */
+		fun estimateFloorCorrectedHeightScale(phYStand: Double, yFloorM: Double = 0.0): Double {
+			val measuredAboveFloorM = phYStand - yFloorM
+			return if (DEFAULT_HEIGHT_M > 0.1 && measuredAboveFloorM > 0.1) {
+				measuredAboveFloorM / DEFAULT_HEIGHT_M
+			} else {
+				1.0
+			}
+		}
+
+		private fun isNonIdentityQuat(q: Quaternion): Boolean = abs(q.x) > 1e-4f || abs(q.y) > 1e-4f || abs(q.z) > 1e-4f || abs(abs(q.w) - 1f) > 1e-4f
+
 		private fun angSpeedDegFlat(rA: DoubleArray, offA: Int, rB: DoubleArray, offB: Int, dt: Double): Double {
 			var tr = 0.0
 			for (c in 0 until 9) {
@@ -344,10 +363,12 @@ class PhysicsProportionsCalibrator {
 	private var bufARaw: FloatArray? = null // MAX_FRAMES * 27
 	private var bufRAlignedDirect: FloatArray? = null // lazily allocated only when addDirectSample() is called
 	private var bufHasHandL: BooleanArray? = null
+	private var bufHasHandRotL: BooleanArray? = null
 	private var bufHandPosL: FloatArray? = null // MAX_FRAMES * 3
 	private var bufHandRotL: FloatArray? = null // MAX_FRAMES * 4 (x, y, z, w)
 	private var bufHandNeedResetL: BooleanArray? = null
 	private var bufHasHandR: BooleanArray? = null
+	private var bufHasHandRotR: BooleanArray? = null
 	private var bufHandPosR: FloatArray? = null // MAX_FRAMES * 3
 	private var bufHandRotR: FloatArray? = null // MAX_FRAMES * 4 (x, y, z, w)
 	private var bufHandNeedResetR: BooleanArray? = null
@@ -407,10 +428,12 @@ class PhysicsProportionsCalibrator {
 		bufQRaw = FloatArray(MAX_FRAMES * 36)
 		bufARaw = FloatArray(MAX_FRAMES * 27)
 		bufHasHandL = BooleanArray(MAX_FRAMES)
+		bufHasHandRotL = BooleanArray(MAX_FRAMES)
 		bufHandPosL = FloatArray(MAX_FRAMES * 3)
 		bufHandRotL = FloatArray(MAX_FRAMES * 4)
 		bufHandNeedResetL = BooleanArray(MAX_FRAMES)
 		bufHasHandR = BooleanArray(MAX_FRAMES)
+		bufHasHandRotR = BooleanArray(MAX_FRAMES)
 		bufHandPosR = FloatArray(MAX_FRAMES * 3)
 		bufHandRotR = FloatArray(MAX_FRAMES * 4)
 		bufHandNeedResetR = BooleanArray(MAX_FRAMES)
@@ -428,10 +451,12 @@ class PhysicsProportionsCalibrator {
 		bufARaw = null
 		bufRAlignedDirect = null
 		bufHasHandL = null
+		bufHasHandRotL = null
 		bufHandPosL = null
 		bufHandRotL = null
 		bufHandNeedResetL = null
 		bufHasHandR = null
+		bufHasHandRotR = null
 		bufHandPosR = null
 		bufHandRotR = null
 		bufHandNeedResetR = null
@@ -604,20 +629,30 @@ class PhysicsProportionsCalibrator {
 		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qh, liveCurHmdMat, 0)
 
 		var hasL = false
+		var hasRotL = false
 		var hasR = false
+		var hasRotR = false
 		var needRstL = false
 		var needRstR = false
-		if (lHand != null && lHand.hasPosition && lHand.hasRotation && lHand.status.sendData) {
+		if (lHand != null && lHand.hasPosition && lHand.status.sendData) {
 			hasL = true
 			val p = lHand.position
-			val q = lHand.getRotation()
 			scratchHandPosL3[0] = p.x
 			scratchHandPosL3[1] = p.y
 			scratchHandPosL3[2] = p.z
-			scratchHandRotL4[0] = q.x
-			scratchHandRotL4[1] = q.y
-			scratchHandRotL4[2] = q.z
-			scratchHandRotL4[3] = q.w
+			hasRotL = lHand.hasRotation
+			if (hasRotL) {
+				val q = lHand.getRotation()
+				scratchHandRotL4[0] = q.x
+				scratchHandRotL4[1] = q.y
+				scratchHandRotL4[2] = q.z
+				scratchHandRotL4[3] = q.w
+			} else {
+				scratchHandRotL4[0] = 0f
+				scratchHandRotL4[1] = 0f
+				scratchHandRotL4[2] = 0f
+				scratchHandRotL4[3] = 1f
+			}
 			needRstL = !skeleton.isTrackingLeftArmFromController || lHand.needReset
 		} else {
 			scratchHandPosL3.fill(0f)
@@ -626,17 +661,25 @@ class PhysicsProportionsCalibrator {
 			scratchHandRotL4[2] = 0f
 			scratchHandRotL4[3] = 1f
 		}
-		if (rHand != null && rHand.hasPosition && rHand.hasRotation && rHand.status.sendData) {
+		if (rHand != null && rHand.hasPosition && rHand.status.sendData) {
 			hasR = true
 			val p = rHand.position
-			val q = rHand.getRotation()
 			scratchHandPosR3[0] = p.x
 			scratchHandPosR3[1] = p.y
 			scratchHandPosR3[2] = p.z
-			scratchHandRotR4[0] = q.x
-			scratchHandRotR4[1] = q.y
-			scratchHandRotR4[2] = q.z
-			scratchHandRotR4[3] = q.w
+			hasRotR = rHand.hasRotation
+			if (hasRotR) {
+				val q = rHand.getRotation()
+				scratchHandRotR4[0] = q.x
+				scratchHandRotR4[1] = q.y
+				scratchHandRotR4[2] = q.z
+				scratchHandRotR4[3] = q.w
+			} else {
+				scratchHandRotR4[0] = 0f
+				scratchHandRotR4[1] = 0f
+				scratchHandRotR4[2] = 0f
+				scratchHandRotR4[3] = 1f
+			}
 			needRstR = !skeleton.isTrackingRightArmFromController || rHand.needReset
 		} else {
 			scratchHandPosR3.fill(0f)
@@ -657,10 +700,12 @@ class PhysicsProportionsCalibrator {
 			aRaw27 = scratchARaw27,
 			rAlignedDirect81 = null,
 			hasHandL = hasL,
+			hasHandRotL = hasRotL,
 			handPosL3 = scratchHandPosL3,
 			handRotL4 = scratchHandRotL4,
 			handNeedResetL = needRstL,
 			hasHandR = hasR,
+			hasHandRotR = hasRotR,
 			handPosR3 = scratchHandPosR3,
 			handRotR4 = scratchHandRotR4,
 			handNeedResetR = needRstR,
@@ -735,10 +780,12 @@ class PhysicsProportionsCalibrator {
 			aRaw27 = scratchARaw27,
 			rAlignedDirect81 = liveCurRawMatsFlat,
 			hasHandL = false,
+			hasHandRotL = false,
 			handPosL3 = scratchHandPosL3,
 			handRotL4 = scratchHandRotL4,
 			handNeedResetL = false,
 			hasHandR = false,
+			hasHandRotR = false,
 			handPosR3 = scratchHandPosR3,
 			handRotR4 = scratchHandRotR4,
 			handNeedResetR = false,
@@ -770,6 +817,8 @@ class PhysicsProportionsCalibrator {
 		qHandR: Quaternion = Quaternion.IDENTITY,
 		handRawNeedResetR: Boolean = true,
 		armsMode: ArmsResetModes = ArmsResetModes.BACK,
+		hasHandRotL: Boolean? = null,
+		hasHandRotR: Boolean? = null,
 	) {
 		if (captureState != CaptureState.CAPTURING) captureState = CaptureState.CAPTURING
 		ensureCaptureBuffers()
@@ -804,14 +853,23 @@ class PhysicsProportionsCalibrator {
 		scratchHmdRot4[1] = qH.y
 		scratchHmdRot4[2] = qH.z
 		scratchHmdRot4[3] = qH.w
+		val effHasHandRotL = hasHandL && (hasHandRotL ?: isNonIdentityQuat(qHandL))
+		val effHasHandRotR = hasHandR && (hasHandRotR ?: isNonIdentityQuat(qHandR))
 		if (hasHandL) {
 			scratchHandPosL3[0] = handPosL[0].toFloat()
 			scratchHandPosL3[1] = handPosL[1].toFloat()
 			scratchHandPosL3[2] = handPosL[2].toFloat()
-			scratchHandRotL4[0] = qHandL.x
-			scratchHandRotL4[1] = qHandL.y
-			scratchHandRotL4[2] = qHandL.z
-			scratchHandRotL4[3] = qHandL.w
+			if (effHasHandRotL) {
+				scratchHandRotL4[0] = qHandL.x
+				scratchHandRotL4[1] = qHandL.y
+				scratchHandRotL4[2] = qHandL.z
+				scratchHandRotL4[3] = qHandL.w
+			} else {
+				scratchHandRotL4[0] = 0f
+				scratchHandRotL4[1] = 0f
+				scratchHandRotL4[2] = 0f
+				scratchHandRotL4[3] = 1f
+			}
 		} else {
 			scratchHandPosL3.fill(0f)
 			scratchHandRotL4[0] = 0f
@@ -823,10 +881,17 @@ class PhysicsProportionsCalibrator {
 			scratchHandPosR3[0] = handPosR[0].toFloat()
 			scratchHandPosR3[1] = handPosR[1].toFloat()
 			scratchHandPosR3[2] = handPosR[2].toFloat()
-			scratchHandRotR4[0] = qHandR.x
-			scratchHandRotR4[1] = qHandR.y
-			scratchHandRotR4[2] = qHandR.z
-			scratchHandRotR4[3] = qHandR.w
+			if (effHasHandRotR) {
+				scratchHandRotR4[0] = qHandR.x
+				scratchHandRotR4[1] = qHandR.y
+				scratchHandRotR4[2] = qHandR.z
+				scratchHandRotR4[3] = qHandR.w
+			} else {
+				scratchHandRotR4[0] = 0f
+				scratchHandRotR4[1] = 0f
+				scratchHandRotR4[2] = 0f
+				scratchHandRotR4[3] = 1f
+			}
 		} else {
 			scratchHandPosR3.fill(0f)
 			scratchHandRotR4[0] = 0f
@@ -846,10 +911,12 @@ class PhysicsProportionsCalibrator {
 			aRaw27 = aRaw9x3,
 			rAlignedDirect81 = null,
 			hasHandL = hasHandL,
+			hasHandRotL = effHasHandRotL,
 			handPosL3 = scratchHandPosL3,
 			handRotL4 = scratchHandRotL4,
 			handNeedResetL = handRawNeedResetL,
 			hasHandR = hasHandR,
+			hasHandRotR = effHasHandRotR,
 			handPosR3 = scratchHandPosR3,
 			handRotR4 = scratchHandRotR4,
 			handNeedResetR = handRawNeedResetR,
@@ -868,10 +935,12 @@ class PhysicsProportionsCalibrator {
 		aRaw27: FloatArray,
 		rAlignedDirect81: DoubleArray?,
 		hasHandL: Boolean,
+		hasHandRotL: Boolean,
 		handPosL3: FloatArray,
 		handRotL4: FloatArray,
 		handNeedResetL: Boolean,
 		hasHandR: Boolean,
+		hasHandRotR: Boolean,
 		handPosR3: FloatArray,
 		handRotR4: FloatArray,
 		handNeedResetR: Boolean,
@@ -896,10 +965,12 @@ class PhysicsProportionsCalibrator {
 			for (m in 0 until 81) rDir[dstOff + m] = rAlignedDirect81[m].toFloat()
 		}
 		bufHasHandL!![idx] = hasHandL
+		bufHasHandRotL!![idx] = hasHandRotL
 		System.arraycopy(handPosL3, 0, bufHandPosL!!, idx * 3, 3)
 		System.arraycopy(handRotL4, 0, bufHandRotL!!, idx * 4, 4)
 		bufHandNeedResetL!![idx] = handNeedResetL
 		bufHasHandR!![idx] = hasHandR
+		bufHasHandRotR!![idx] = hasHandRotR
 		System.arraycopy(handPosR3, 0, bufHandPosR!!, idx * 3, 3)
 		System.arraycopy(handRotR4, 0, bufHandRotR!!, idx * 4, 4)
 		bufHandNeedResetR!![idx] = handNeedResetR
@@ -975,10 +1046,12 @@ class PhysicsProportionsCalibrator {
 		val aRawArr = bufARaw!!
 		val rDirArr = bufRAlignedDirect
 		val hasHandLArr = bufHasHandL!!
+		val hasHandRotLArr = bufHasHandRotL!!
 		val handPosLArr = bufHandPosL!!
 		val handRotLArr = bufHandRotL!!
 		val handNeedRstLArr = bufHandNeedResetL!!
 		val hasHandRArr = bufHasHandR!!
+		val hasHandRotRArr = bufHasHandRotR!!
 		val handPosRArr = bufHandPosR!!
 		val handRotRArr = bufHandRotR!!
 		val handNeedRstRArr = bufHandNeedResetR!!
@@ -1348,7 +1421,8 @@ class PhysicsProportionsCalibrator {
 			}
 
 			val shinsConf = if (mountOutcome != null) (mountOutcome.confident[5] && mountOutcome.confident[6]) else true
-			val shinExcited = (shMax >= 18.0) && (sv3p[2] >= 8.0) && shinsConf
+			// Require sv3p[2] >= 11.5 so shallow bends + walking stance roll (8.1..9.3) stay anchored while deep squats (13.9..14.3) solve shin length.
+			val shinExcited = (shMax >= 18.0) && (sv3p[2] >= 11.5) && shinsConf
 			val ankleM = if (shinExcited) (0.025 * curH).coerceIn(0.032, 0.048) else 0.0
 
 			val nextParams = solveLowerBodyIrlsV2(
@@ -1448,10 +1522,12 @@ class PhysicsProportionsCalibrator {
 			rAligned = rAligned,
 			freshMask = freshMaskArr,
 			hasHandL = hasHandLArr,
+			hasHandRotL = hasHandRotLArr,
 			handPosL = handPosLArr,
 			handRotL = handRotLArr,
 			handNeedResetL = handNeedRstLArr,
 			hasHandR = hasHandRArr,
+			hasHandRotR = hasHandRotRArr,
 			handPosR = handPosRArr,
 			handRotR = handRotRArr,
 			handNeedResetR = handNeedRstRArr,
@@ -1495,6 +1571,71 @@ class PhysicsProportionsCalibrator {
 			diffs.add(makeDiff("lowerArmLength", curLarm, laM))
 		}
 
+		var solvedStrapWarmStart: Map<String, DoubleArray>? = null
+		var swapCandidates: List<SwapCandidate> = emptyList()
+		if (hasRawImu && mountOutcome != null && mountOutcome.valid) {
+			val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
+			val aWorld = DoubleArray(nFrames * 27)
+			val warmFreshMask = IntArray(nFrames)
+			var confMask = 0
+			for (k in 0 until NUM_TRACKERS) {
+				if (mountOutcome.confident[k]) confMask = confMask or (1 shl k)
+				val psi = if (mountOutcome.confident[k]) {
+					mountOutcome.hmdYawStandRad + mountOutcome.phiRad[k]
+				} else {
+					mountOutcome.hmdYawStandRad
+				}
+				val cw = cos(psi)
+				val sw = sin(psi)
+				for (i in 0 until nFrames) {
+					val ao = i * 27 + k * 3
+					val ax = aRawArr[ao + 0].toDouble()
+					val ay = aRawArr[ao + 1].toDouble()
+					val az = aRawArr[ao + 2].toDouble()
+					aWorld[ao + 0] = cw * ax + sw * az
+					aWorld[ao + 1] = ay
+					aWorld[ao + 2] = -sw * ax + cw * az
+				}
+			}
+			for (i in 0 until nFrames) {
+				warmFreshMask[i] = freshMaskArr[i] and confMask
+			}
+			solvedStrapWarmStart = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+				n = nFrames,
+				tSec = tSec,
+				rAligned = rAligned,
+				aWorld = aWorld,
+				freshMask = warmFreshMask,
+				hasWaist = mountOutcome.connected[1],
+				hasLeftArm = mountOutcome.connected[7],
+				hasRightArm = mountOutcome.connected[8],
+				upperChestLen = newUch,
+				chestLen = newCh,
+				waistLen = lWa,
+				hipLen = curHip,
+				upperLegLen = lTh,
+				lowerLegLen = lSn,
+				upperArmLen = lUaFinal,
+				hipsWidth = wHip,
+				shouldersWidth = curShWidth,
+			)
+			swapCandidates = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
+				n = nFrames,
+				tSec = tSec,
+				ph = hmdPosArr,
+				hmdRot = hmdRotArr,
+				connMask = connMaskArr,
+				freshMask = freshMaskArr,
+				qRaw = qRawArr,
+				aRaw = aRawArr,
+				hasHandL = hasHandLArr,
+				handPosL = handPosLArr,
+				hasHandR = hasHandRArr,
+				handPosR = handPosRArr,
+				yFloorM = yFloorM,
+			)
+		}
+
 		val summaryMsg = buildString {
 			append("Solved from $nFrames frames (headTurns=$nHeadUsed, squats/bends=$liveSquatBendFrames")
 			if (lastBendsOnly) append(", bends-only legs anchored")
@@ -1527,6 +1668,8 @@ class PhysicsProportionsCalibrator {
 			estimatedFloorOffsetCm = floorOffsetFromEyeM * 100.0,
 			diffs = diffs,
 			proposedMeters = proposedMap,
+			solvedStrapWarmStart = solvedStrapWarmStart,
+			swapCandidates = swapCandidates,
 		)
 		pendingMountingOutcome = mountOutcome
 		lastProposal = prop
@@ -2800,10 +2943,12 @@ class PhysicsProportionsCalibrator {
 		rAligned: DoubleArray,
 		freshMask: IntArray,
 		hasHandL: BooleanArray,
+		hasHandRotL: BooleanArray,
 		handPosL: FloatArray,
 		handRotL: FloatArray,
 		handNeedResetL: BooleanArray,
 		hasHandR: BooleanArray,
+		hasHandRotR: BooleanArray,
 		handPosR: FloatArray,
 		handRotR: FloatArray,
 		handNeedResetR: BooleanArray,
@@ -2854,6 +2999,7 @@ class PhysicsProportionsCalibrator {
 			sideSgn: Double,
 			armConf: Boolean,
 			hasHand: BooleanArray,
+			hasHandRot: BooleanArray,
 			handPos: FloatArray,
 			handRot: FloatArray,
 			handNeedReset: BooleanArray,
@@ -2910,6 +3056,10 @@ class PhysicsProportionsCalibrator {
 			val rUaY = DoubleArray(m * 3)
 			val needRst = BooleanArray(m)
 
+			var rotNonIdentCount = 0
+			var adjStepCount = 0
+			var noisyJumpCount = 0
+
 			for (p in 0 until m) {
 				val i = goodIdx[p]
 				tg[p] = tSec[i]
@@ -2918,10 +3068,46 @@ class PhysicsProportionsCalibrator {
 				hpRaw[p * 3 + 0] = handPos[p3 + 0].toDouble()
 				hpRaw[p * 3 + 1] = handPos[p3 + 1].toDouble()
 				hpRaw[p * 3 + 2] = handPos[p3 + 2].toDouble()
-				hqRaw[p * 4 + 0] = handRot[p4 + 0].toDouble()
-				hqRaw[p * 4 + 1] = handRot[p4 + 1].toDouble()
-				hqRaw[p * 4 + 2] = handRot[p4 + 2].toDouble()
-				hqRaw[p * 4 + 3] = handRot[p4 + 3].toDouble()
+				val qx = handRot[p4 + 0].toDouble()
+				val qy = handRot[p4 + 1].toDouble()
+				val qz = handRot[p4 + 2].toDouble()
+				val qw = handRot[p4 + 3].toDouble()
+				hqRaw[p * 4 + 0] = qx
+				hqRaw[p * 4 + 1] = qy
+				hqRaw[p * 4 + 2] = qz
+				hqRaw[p * 4 + 3] = qw
+
+				val qNormSq = qx * qx + qy * qy + qz * qz + qw * qw
+				val qVecSq = qx * qx + qy * qy + qz * qz
+				if (hasHandRot[i] && qNormSq > 1e-12 && (qVecSq / qNormSq) > 1e-8) {
+					rotNonIdentCount++
+				}
+				if (p > 0) {
+					val idxPrev = goodIdx[p - 1]
+					val dtStep = tg[p] - tg[p - 1]
+					if (dtStep > 0.0 && dtStep <= 0.2 && hasHandRot[idxPrev] && hasHandRot[i]) {
+						adjStepCount++
+						val prevOff = (p - 1) * 4
+						val px = hqRaw[prevOff + 0]
+						val py = hqRaw[prevOff + 1]
+						val pz = hqRaw[prevOff + 2]
+						val pw = hqRaw[prevOff + 3]
+						val prevNorm = sqrt(px * px + py * py + pz * pz + pw * pw).coerceAtLeast(1e-9)
+						val curNorm = sqrt(qNormSq).coerceAtLeast(1e-9)
+						val dotH = abs((px * qx + py * qy + pz * qz + pw * qw) / (prevNorm * curNorm)).coerceIn(0.0, 1.0)
+						val handJumpDeg = 2.0 * acos(dotH) * RAD_TO_DEG
+						if (handJumpDeg > 30.0) {
+							val uaPrevOff = idxPrev * 81 + armIdx * 9
+							val uaCurOff = i * 81 + armIdx * 9
+							var tr = 0.0
+							for (c in 0 until 9) tr += rAligned[uaPrevOff + c] * rAligned[uaCurOff + c]
+							val uaJumpDeg = acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+							if (uaJumpDeg < max(15.0, 0.5 * handJumpDeg)) {
+								noisyJumpCount++
+							}
+						}
+					}
+				}
 
 				val chOff = i * 81 + 2 * 9
 				val uaOff = i * 81 + armIdx * 9
@@ -2937,11 +3123,24 @@ class PhysicsProportionsCalibrator {
 				needRst[p] = handNeedReset[i]
 			}
 
+			val rotPresent = rotNonIdentCount >= max(10, m / 10)
+			val rotNoisy = adjStepCount > 0 && noisyJumpCount > 0.10 * adjStepCount
+			val handRotUsable = rotPresent && !rotNoisy
+
 			IkMath.zpFiltFiltExact(hpRaw, m, 3, tg, tau4, 0.7071067811865476, GAP_RESET_SEC, hpFilt)
-			IkMath.zpFiltFiltQuat(hqRaw, m, 4, 0, tg, tau4, GAP_RESET_SEC, hqFilt)
-			for (p in 0 until m) {
-				val qo = p * 4
-				IkMath.quatToMat3(hqFilt[qo + 0], hqFilt[qo + 1], hqFilt[qo + 2], hqFilt[qo + 3], hrFilt, p * 9)
+			if (handRotUsable) {
+				IkMath.zpFiltFiltQuat(hqRaw, m, 4, 0, tg, tau4, GAP_RESET_SEC, hqFilt)
+				for (p in 0 until m) {
+					val qo = p * 4
+					IkMath.quatToMat3(hqFilt[qo + 0], hqFilt[qo + 1], hqFilt[qo + 2], hqFilt[qo + 3], hrFilt, p * 9)
+				}
+			} else {
+				for (p in 0 until m) {
+					val rOff = p * 9
+					hrFilt[rOff + 0] = 1.0
+					hrFilt[rOff + 4] = 1.0
+					hrFilt[rOff + 8] = 1.0
+				}
 			}
 
 			// Excitation check on smoothed trajectory
@@ -3001,11 +3200,11 @@ class PhysicsProportionsCalibrator {
 			val posStdCm = sqrt(pVarSum / m) * 100.0
 			if (ang95 < 20.0 || svU[1] < 0.08 || posStdCm < 5.0) return null
 
-			return ArmSideData(goodIdx.toIntArray(), hpFilt, hrFilt, pSh0, rChY, rUaY, needRst)
+			return ArmSideData(goodIdx.toIntArray(), hpFilt, hrFilt, pSh0, rChY, rUaY, needRst, handRotUsable)
 		}
 
-		val sideL = prepareArmSide(7, -0.5, lUaConf, hasHandL, handPosL, handRotL, handNeedResetL)
-		val sideR = prepareArmSide(8, +0.5, rUaConf, hasHandR, handPosR, handRotR, handNeedResetR)
+		val sideL = prepareArmSide(7, -0.5, lUaConf, hasHandL, hasHandRotL, handPosL, handRotL, handNeedResetL)
+		val sideR = prepareArmSide(8, +0.5, rUaConf, hasHandR, hasHandRotR, handPosR, handRotR, handNeedResetR)
 		if (sideL == null && sideR == null) {
 			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, 0.0, 0, "Stationary or unexcited arms (kept current)")
 		}
@@ -3016,9 +3215,11 @@ class PhysicsProportionsCalibrator {
 			val rmsInCm: Double,
 			val svOkCond: Double,
 			val obsCount: Int,
+			val bentCount: Int,
+			val flexOk: Boolean,
 		)
 
-		fun fitWithSignFlip(flipExpectedZ: Boolean): ArmCandidate {
+		fun fitWithSignFlip(flipExpectedZ: Boolean, useOpticalZero: Boolean = false): ArmCandidate {
 			val maxObs = (sideL?.indices?.size ?: 0) + (sideR?.indices?.size ?: 0)
 			val pSh0A = DoubleArray(maxObs * 3)
 			val rChYA = DoubleArray(maxObs * 3)
@@ -3034,11 +3235,20 @@ class PhysicsProportionsCalibrator {
 				for (p in 0 until m) {
 					val hrOff = p * 9
 					val hpOff = p * 3
-					val useNegZ = if (flipExpectedZ) !sd.needReset[p] else sd.needReset[p]
-					val oz = if (useNegZ) -handOffsetZ else +handOffsetZ
-					val pwx = sd.hpFilt[hpOff + 0] + sd.hrFilt[hrOff + 1] * handOffsetY + sd.hrFilt[hrOff + 2] * oz
-					val pwy = sd.hpFilt[hpOff + 1] + sd.hrFilt[hrOff + 4] * handOffsetY + sd.hrFilt[hrOff + 5] * oz
-					val pwz = sd.hpFilt[hpOff + 2] + sd.hrFilt[hrOff + 7] * handOffsetY + sd.hrFilt[hrOff + 8] * oz
+					val pwx: Double
+					val pwy: Double
+					val pwz: Double
+					if (useOpticalZero) {
+						pwx = sd.hpFilt[hpOff + 0]
+						pwy = sd.hpFilt[hpOff + 1]
+						pwz = sd.hpFilt[hpOff + 2]
+					} else {
+						val useNegZ = if (flipExpectedZ) !sd.needReset[p] else sd.needReset[p]
+						val oz = if (useNegZ) -handOffsetZ else +handOffsetZ
+						pwx = sd.hpFilt[hpOff + 0] + sd.hrFilt[hrOff + 1] * handOffsetY + sd.hrFilt[hrOff + 2] * oz
+						pwy = sd.hpFilt[hpOff + 1] + sd.hrFilt[hrOff + 4] * handOffsetY + sd.hrFilt[hrOff + 5] * oz
+						pwz = sd.hpFilt[hpOff + 2] + sd.hrFilt[hrOff + 7] * handOffsetY + sd.hrFilt[hrOff + 8] * oz
+					}
 					pwSide[hpOff + 0] = pwx
 					pwSide[hpOff + 1] = pwy
 					pwSide[hpOff + 2] = pwz
@@ -3130,7 +3340,7 @@ class PhysicsProportionsCalibrator {
 
 			if (sideL != null) addDedupSide(sideL, 0)
 			if (sideR != null) addDedupSide(sideR, 1)
-			if (mObs < 15) return ArmCandidate(curUarm, curLarm, 999.0, 999.0, mObs)
+			if (mObs < 15) return ArmCandidate(curUarm, curLarm, 999.0, 999.0, mObs, 0, false)
 
 			var lua = curUarm.coerceIn(0.15, 0.45)
 			var lla = curLarm.coerceIn(0.15, 0.45)
@@ -3208,6 +3418,7 @@ class PhysicsProportionsCalibrator {
 			}
 
 			gramJ2.fill(0.0)
+			var bentCount = 0
 			for (i in 0 until mObs) {
 				val o = i * 3
 				val vx = pwA[o + 0] - (pSh0A[o + 0] - sd * rChYA[o + 0] - lua * rUaYA[o + 0])
@@ -3217,7 +3428,10 @@ class PhysicsProportionsCalibrator {
 				val resCm = (norm - lla) * 100.0
 				resArr[i] = resCm
 				absResArr[i] = abs(resCm)
-				val j0 = ((vx * rUaYA[o + 0] + vy * rUaYA[o + 1] + vz * rUaYA[o + 2]) / norm) * 100.0
+				val dotUa = (vx * rUaYA[o + 0] + vy * rUaYA[o + 1] + vz * rUaYA[o + 2]) / norm
+				val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+				if (flexDeg in 65.0..135.0) bentCount++
+				val j0 = dotUa * 100.0
 				val j1 = -100.0
 				gramJ2[0] += j0 * j0
 				gramJ2[1] += j0 * j1
@@ -3242,12 +3456,44 @@ class PhysicsProportionsCalibrator {
 			}
 			val rmsInCm = if (inCnt > 0) sqrt(errSqIn / inCnt) else sqrt(errSqAll / mObs)
 			val svOkCond = if (svJ[1] >= 12.0 && cond <= 12.0) cond else (1000.0 + cond)
-			return ArmCandidate(lua, lla, rmsInCm, svOkCond, mObs)
+			val reqBent = if (mObs >= 120) ceil(0.10 * mObs).toInt() else 12
+			val flexOk = bentCount >= reqBent
+			return ArmCandidate(lua, lla, rmsInCm, svOkCond, mObs, bentCount, flexOk)
 		}
 
-		val candExpected = fitWithSignFlip(false)
-		val candFlipped = fitWithSignFlip(true)
-		val best = if (candFlipped.rmsInCm + 0.3 < candExpected.rmsInCm) candFlipped else candExpected
+		fun isGeomValidArmCand(c: ArmCandidate): Boolean = c.rmsInCm <= 4.0 &&
+			c.lua in 0.152..0.448 &&
+			c.lla in 0.152..0.448
+
+		fun isValidArmCand(c: ArmCandidate): Boolean = isGeomValidArmCand(c) &&
+			c.svOkCond < 1000.0 &&
+			c.flexOk
+
+		val handRotUsable = (sideL == null || sideL.handRotUsable) && (sideR == null || sideR.handRotUsable)
+		val candOpticalZero = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
+		val best = if (!handRotUsable) {
+			candOpticalZero
+		} else {
+			val candExpected = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = false)
+			val candFlipped = fitWithSignFlip(flipExpectedZ = true, useOpticalZero = false)
+			val bestCtrl = if (candFlipped.rmsInCm + 0.3 < candExpected.rmsInCm) candFlipped else candExpected
+			val optRatioOk = candOpticalZero.lua > 1e-6 && (candOpticalZero.lla / candOpticalZero.lua) in 0.72..1.25
+			// Only fall back to optical wrist if controller geometry fails OR optical cleanly beats controller RMS.
+			if (!isGeomValidArmCand(bestCtrl)) {
+				if (isValidArmCand(candOpticalZero) || candOpticalZero.rmsInCm + 0.5 < bestCtrl.rmsInCm) {
+					candOpticalZero
+				} else {
+					bestCtrl
+				}
+			} else if (isValidArmCand(candOpticalZero) &&
+				optRatioOk &&
+				candOpticalZero.rmsInCm + 0.5 < bestCtrl.rmsInCm
+			) {
+				candOpticalZero
+			} else {
+				bestCtrl
+			}
+		}
 		val usedN = (sideL?.indices?.size ?: 0) + (sideR?.indices?.size ?: 0)
 
 		if (best.rmsInCm > 4.0) {
@@ -3255,6 +3501,9 @@ class PhysicsProportionsCalibrator {
 		}
 		if (best.svOkCond >= 1000.0) {
 			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Need shoulder lifts + elbow bends together (kept current)")
+		}
+		if (!best.flexOk) {
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Need elbow bends in 65..135 deg with shoulder motion (kept current)")
 		}
 		if (best.lua !in 0.152..0.448 || best.lla !in 0.152..0.448) {
 			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Arm fit hit safety limit (kept current)")

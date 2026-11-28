@@ -2,6 +2,7 @@ package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.config.MountingMethods
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -86,6 +87,7 @@ class ContinuousMountingCalibrator {
 		val mermaidDeltaDeg: DoubleArray,
 		val walkFwdSamples: Int,
 		val result: MountingResult,
+		val solvedStrapWarmStart: Map<String, DoubleArray>? = null,
 	)
 
 	internal class CaptureFrame(
@@ -127,6 +129,36 @@ class ContinuousMountingCalibrator {
 		const val GAP_RESET_SEC = 0.15
 		const val MIN_EDGE_INFO_25HZ = 180.0
 		const val NONSQUAT_MIN_EDGE_INFO_25HZ = 400.0
+
+		const val DEFAULT_HEAD_SHIFT_M = 0.10
+		const val DEFAULT_NECK_LENGTH_M = 0.10
+		const val DEFAULT_SHOULDERS_WIDTH_M = 0.35
+		const val DEFAULT_SHOULDERS_DISTANCE_M = 0.08
+		const val DEFAULT_UPPER_ARM_LEN_M = 0.26
+		const val DEFAULT_LOWER_ARM_LEN_M = 0.26
+		const val DEFAULT_UPPER_CHEST_LEN_M = 0.16
+		const val DEFAULT_CHEST_LEN_M = 0.16
+		const val DEFAULT_WAIST_LEN_M = 0.20
+		const val DEFAULT_HIP_LEN_M = 0.04
+		const val DEFAULT_UPPER_LEG_LEN_M = 0.42
+		const val DEFAULT_LOWER_LEG_LEN_M = 0.50
+		const val DEFAULT_HIPS_WIDTH_M = 0.26
+
+		private const val ARM_PRESERVE_MIN_TILT_DEG = 20.0
+		private const val ARM_PRESERVE_MIN_PLANARITY = 3.5
+		private const val HAND_MIN_BENT_SAMPLES = 50
+		private const val HAND_MIN_EXTENDED_SAMPLES = 35
+		private const val HAND_BENT_FLEX_MIN_DEG = 70.0
+		private const val HAND_BENT_FLEX_MAX_DEG = 130.0
+		private const val HAND_DIST_TOL_M = 0.09
+		private const val HAND_MIN_HORIZ_PROJ_M = 0.16
+		private const val HAND_EXT_TILT_P92_MIN_DEG = 14.0
+		private const val HAND_EXT_HP_STD_MIN_M = 0.05
+		private const val HAND_EXT_SPHERE_CONTRAST_MIN_M = 0.025
+		private const val HAND_CTRL_EXTRA_M = 0.11
+		private const val HAND_TELEPORT_MAX_DT_S = 0.30
+		private const val HAND_TELEPORT_MIN_JUMP_M = 0.08
+		private const val HAND_TELEPORT_MAX_SPEED_MPS = 4.0
 
 		private const val RAD_TO_DEG = 180.0 / PI
 		private const val DEG_TO_RAD = PI / 180.0
@@ -445,6 +477,20 @@ class ContinuousMountingCalibrator {
 			armsCopy: Array<ArmsResetModes>,
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
+			headShift: Double = DEFAULT_HEAD_SHIFT_M,
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
+			computeStrapWarmStart: Boolean = false,
 		): SolveOutcome {
 			val nTotal = captured.size
 			val totalConnected = connCopy.count { it }
@@ -478,6 +524,20 @@ class ContinuousMountingCalibrator {
 				armsCopy = armsCopy,
 				uNomPriors = uNomPriors,
 				usingLearnedU = usingLearnedU,
+				headShift = headShift,
+				neckLength = neckLength,
+				shouldersWidth = shouldersWidth,
+				shouldersDistance = shouldersDistance,
+				upperArmLength = upperArmLength,
+				lowerArmLength = lowerArmLength,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+				hipsWidth = hipsWidth,
+				computeStrapWarmStart = computeStrapWarmStart,
 			)
 		}
 
@@ -506,6 +566,20 @@ class ContinuousMountingCalibrator {
 			outFilteredHmdPos: DoubleArray? = null,
 			outFilteredHmdRot: DoubleArray? = null,
 			outFilteredQRaw: DoubleArray? = null,
+			headShift: Double = DEFAULT_HEAD_SHIFT_M,
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
+			computeStrapWarmStart: Boolean = false,
 		): SolveOutcome {
 			val totalConnected = connCopy.count { it }
 			if (nTotal < 10 || totalConnected == 0) {
@@ -789,6 +863,10 @@ class ContinuousMountingCalibrator {
 			val qhEv = if (evalOff == 0) qhFilt else qhFilt.copyOfRange(evalOff * 4, nTotal * 4)
 			val phEvRaw = if (evalOff == 0) hmdPos else hmdPos.copyOfRange(evalOff * 3, nTotal * 3)
 			val qhEvRaw = if (evalOff == 0) hmdRot else hmdRot.copyOfRange(evalOff * 4, nTotal * 4)
+			val hasHandLEv = if (hasHandL == null || evalOff == 0 || hasHandL.size < nTotal) hasHandL else hasHandL.copyOfRange(evalOff, nTotal)
+			val handPosLEv = if (handPosL == null || evalOff == 0 || handPosL.size < nTotal * 3) handPosL else handPosL.copyOfRange(evalOff * 3, nTotal * 3)
+			val hasHandREv = if (hasHandR == null || evalOff == 0 || hasHandR.size < nTotal) hasHandR else hasHandR.copyOfRange(evalOff, nTotal)
+			val handPosREv = if (handPosR == null || evalOff == 0 || handPosR.size < nTotal * 3) handPosR else handPosR.copyOfRange(evalOff * 3, nTotal * 3)
 
 			return solveFromPrimitiveArrays(
 				n = nEv,
@@ -807,11 +885,29 @@ class ContinuousMountingCalibrator {
 				yStand = yStand,
 				connCopy = connCopy,
 				armsCopy = armsCopy,
+				hasHandL = hasHandLEv,
+				handPosL = handPosLEv,
+				hasHandR = hasHandREv,
+				handPosR = handPosREv,
 				uNomPriors = uNomPriors,
 				usingLearnedU = usingLearnedU,
 				torsoAndArmBoutFallback = true,
 				useTrueHmdYaw = true,
 				allowNonSquatWalkFallback = allowNonSquatWalkFallback,
+				headShift = headShift,
+				neckLength = neckLength,
+				shouldersWidth = shouldersWidth,
+				shouldersDistance = shouldersDistance,
+				upperArmLength = upperArmLength,
+				lowerArmLength = lowerArmLength,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+				hipsWidth = hipsWidth,
+				computeStrapWarmStart = computeStrapWarmStart,
 			)
 		}
 
@@ -829,10 +925,26 @@ class ContinuousMountingCalibrator {
 			yStand: Double,
 			connCopy: BooleanArray,
 			armsCopy: Array<ArmsResetModes>,
+			handMaskArr: ByteArray? = null,
+			handPosArr: FloatArray? = null,
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
 			torsoAndArmBoutFallback: Boolean = false,
 			useTrueHmdYaw: Boolean = false,
+			headShift: Double = DEFAULT_HEAD_SHIFT_M,
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
+			computeStrapWarmStart: Boolean = false,
 		): SolveOutcome {
 			val phFilt = DoubleArray(n * 3)
 			val qhFilt = DoubleArray(n * 4)
@@ -849,6 +961,46 @@ class ContinuousMountingCalibrator {
 				outQhFilt = qhFilt,
 				outQRawFilt = qRawFilt,
 			)
+			var hasHandL: BooleanArray? = null
+			var handPosL: FloatArray? = null
+			var hasHandR: BooleanArray? = null
+			var handPosR: FloatArray? = null
+			if (handMaskArr != null && handPosArr != null && handMaskArr.size >= n && handPosArr.size >= n * 6) {
+				var anyL = false
+				var anyR = false
+				for (i in 0 until n) {
+					val hm = handMaskArr[i].toInt() and 0xFF
+					if ((hm and 1) != 0) anyL = true
+					if ((hm and 2) != 0) anyR = true
+				}
+				if (anyL) {
+					hasHandL = BooleanArray(n)
+					handPosL = FloatArray(n * 3)
+				}
+				if (anyR) {
+					hasHandR = BooleanArray(n)
+					handPosR = FloatArray(n * 3)
+				}
+				if (anyL || anyR) {
+					for (i in 0 until n) {
+						val hm = handMaskArr[i].toInt() and 0xFF
+						val src = i * 6
+						val dst = i * 3
+						if (hasHandL != null && handPosL != null && (hm and 1) != 0) {
+							hasHandL[i] = true
+							handPosL[dst + 0] = handPosArr[src + 0]
+							handPosL[dst + 1] = handPosArr[src + 1]
+							handPosL[dst + 2] = handPosArr[src + 2]
+						}
+						if (hasHandR != null && handPosR != null && (hm and 2) != 0) {
+							hasHandR[i] = true
+							handPosR[dst + 0] = handPosArr[src + 3]
+							handPosR[dst + 1] = handPosArr[src + 4]
+							handPosR[dst + 2] = handPosArr[src + 5]
+						}
+					}
+				}
+			}
 			return solveFromPrimitiveArrays(
 				n = n,
 				tArr = tArr,
@@ -866,11 +1018,29 @@ class ContinuousMountingCalibrator {
 				yStand = yStand,
 				connCopy = connCopy,
 				armsCopy = armsCopy,
+				hasHandL = hasHandL,
+				handPosL = handPosL,
+				hasHandR = hasHandR,
+				handPosR = handPosR,
 				uNomPriors = uNomPriors,
 				usingLearnedU = usingLearnedU,
 				torsoAndArmBoutFallback = torsoAndArmBoutFallback,
 				useTrueHmdYaw = useTrueHmdYaw,
 				allowNonSquatWalkFallback = true,
+				headShift = headShift,
+				neckLength = neckLength,
+				shouldersWidth = shouldersWidth,
+				shouldersDistance = shouldersDistance,
+				upperArmLength = upperArmLength,
+				lowerArmLength = lowerArmLength,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+				hipsWidth = hipsWidth,
+				computeStrapWarmStart = computeStrapWarmStart,
 			)
 		}
 
@@ -891,11 +1061,29 @@ class ContinuousMountingCalibrator {
 			yStand: Double,
 			connCopy: BooleanArray,
 			armsCopy: Array<ArmsResetModes>,
+			hasHandL: BooleanArray? = null,
+			handPosL: FloatArray? = null,
+			hasHandR: BooleanArray? = null,
+			handPosR: FloatArray? = null,
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
 			torsoAndArmBoutFallback: Boolean = false,
 			useTrueHmdYaw: Boolean = false,
 			allowNonSquatWalkFallback: Boolean = false,
+			headShift: Double = DEFAULT_HEAD_SHIFT_M,
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
+			computeStrapWarmStart: Boolean = false,
 		): SolveOutcome {
 			val totalConnected = connCopy.count { it }
 			val dts = DoubleArray(max(1, n - 1)) { i ->
@@ -1409,6 +1597,49 @@ class ContinuousMountingCalibrator {
 				nonSquatWalkApplied = nsRes.appliedAny
 			}
 
+			// Bent-elbow / sphere-contrast p_hand XYZ fallback ONLY when chest is mounted and TiltSVD lacks a clean forward arm sweep
+			if (confident[2]) {
+				for (armIdx in intArrayOf(7, 8)) {
+					if (!connCopy[armIdx]) continue
+					if (confident[armIdx] &&
+						peakTilt[armIdx] >= ARM_PRESERVE_MIN_TILT_DEG &&
+						planarity[armIdx] >= ARM_PRESERVE_MIN_PLANARITY
+					) {
+						continue
+					}
+					val hasHandArr = if (armIdx == 7) hasHandL else hasHandR
+					val handPosArr = if (armIdx == 7) handPosL else handPosR
+					if (hasHandArr == null || handPosArr == null) continue
+					val sideSgn = if (armIdx == 7) -1.0 else +1.0
+					val solvedPhi = solveUpperArmFromHandXyz(
+						n = n,
+						tArr = tArr,
+						connMask = connMask,
+						qRawFilt = qRawFilt,
+						phFilt = hmdPosFilt,
+						qhFilt = hmdRotFilt,
+						rStandCh = rStandCopy[2],
+						rStandUa = rStandCopy[armIdx],
+						phiChest = phi[2],
+						hyRefOut = hyRefOut,
+						armIdx = armIdx,
+						sideSgn = sideSgn,
+						hasHand = hasHandArr,
+						handPos = handPosArr,
+						headShift = headShift,
+						neckLength = neckLength,
+						shouldersWidth = shouldersWidth,
+						shouldersDistance = shouldersDistance,
+						upperArmLength = upperArmLength,
+						lowerArmLength = lowerArmLength,
+					)
+					if (solvedPhi != null) {
+						phi[armIdx] = solvedPhi
+						confident[armIdx] = true
+					}
+				}
+			}
+
 			val skipped = ArrayList<String>()
 			var appliedCount = 0
 			for (k in 0 until NUM_TRACKERS) {
@@ -1418,6 +1649,32 @@ class ContinuousMountingCalibrator {
 				} else {
 					skipped.add(BODY_PARTS[k])
 				}
+			}
+
+			val warmStartMap = if (computeStrapWarmStart && appliedCount > 0 && n >= 25) {
+				buildStrapWarmStartFromOutcome(
+					n = n,
+					tArr = tArr,
+					connMask = connMask,
+					connCopy = connCopy,
+					confident = confident,
+					qRawFilt = qRawFilt,
+					aRaw = aRaw,
+					rStandCopy = rStandCopy,
+					hyRefOut = hyRefOut,
+					phi = phi,
+					upperChestLen = upperChestLen,
+					chestLen = chestLen,
+					waistLen = waistLen,
+					hipLen = hipLen,
+					upperLegLen = upperLegLen,
+					lowerLegLen = lowerLegLen,
+					upperArmLength = upperArmLength,
+					hipsWidth = hipsWidth,
+					shouldersWidth = shouldersWidth,
+				)
+			} else {
+				null
 			}
 
 			val summary = buildString {
@@ -1449,6 +1706,7 @@ class ContinuousMountingCalibrator {
 				mermaidDeltaDeg = mermaidDeltaDeg,
 				walkFwdSamples = walkFwdTotal,
 				result = res,
+				solvedStrapWarmStart = warmStartMap,
 			)
 		}
 
@@ -1520,6 +1778,705 @@ class ContinuousMountingCalibrator {
 				outAW[dstA + 1] = ary
 				outAW[dstA + 2] = -sw * arx + cw * arz
 			}
+		}
+
+		private class ArmHandWorkspace(m: Int) {
+			val pSh = DoubleArray(m * 3)
+			val mRel = DoubleArray(m * 9)
+			val hpFilt = DoubleArray(m * 3)
+			val bentM = DoubleArray(m)
+			val bentSin2 = DoubleArray(m)
+			val bentDists = DoubleArray(m)
+			val absRes = DoubleArray(m)
+			val allDists = DoubleArray(m)
+			val absResCopy = DoubleArray(m)
+		}
+
+		private fun evalArmHandMetrics(
+			ws: ArmHandWorkspace,
+			m: Int,
+			stride: Int,
+			hyRefOut: Double,
+			phi: Double,
+			lUa: Double,
+			lLa: Double,
+			dNom: Double,
+			outStats: DoubleArray, // [0]=bentScore, [1]=bentCnt, [2]=bentMedDist, [3]=extRms, [4]=sphInliers, [5]=allMedDist
+		) {
+			val psi = hyRefOut + phi
+			val cw = cos(psi)
+			val sw = sin(psi)
+			val cp = cos(phi)
+			val sp = sin(phi)
+			val minValidDist = lLa - 0.06
+			val maxValidDist = lLa + 0.18
+			val alignScale = 15.0 * DEG_TO_RAD
+
+			var nEval = 0
+			var flexBandCnt = 0
+			var bentCnt = 0
+			var sphInliers = 0
+			var sphCauchySum = 0.0
+			var sphHuberSum = 0.0
+			var bentSphCauchySum = 0.0
+			var bentAlignSum = 0.0
+			var bentW = 0.0
+
+			var p = 0
+			while (p < m) {
+				val mOff = p * 9
+				val shOff = p * 3
+				val m01 = ws.mRel[mOff + 1]
+				val m11 = ws.mRel[mOff + 4]
+				val m21 = ws.mRel[mOff + 7]
+				val u1x = cw * m01 + sw * m21
+				val u1y = m11
+				val u1z = -sw * m01 + cw * m21
+
+				val vx = ws.hpFilt[shOff + 0] - (ws.pSh[shOff + 0] - lUa * u1x)
+				val vy = ws.hpFilt[shOff + 1] - (ws.pSh[shOff + 1] - lUa * u1y)
+				val vz = ws.hpFilt[shOff + 2] - (ws.pSh[shOff + 2] - lUa * u1z)
+				val dist = sqrt(vx * vx + vy * vy + vz * vz)
+				if (dist <= 1e-6) {
+					p += stride
+					continue
+				}
+
+				ws.allDists[nEval] = dist
+				nEval++
+
+				val rSph = dist - dNom
+				val absR = abs(rSph)
+				sphCauchySum += (rSph * rSph) / (rSph * rSph + 0.045 * 0.045)
+				val clipR = min(0.20, absR)
+				sphHuberSum += clipR * clipR
+				if (absR <= HAND_DIST_TOL_M) sphInliers++
+
+				val cosFlex = ((-vx * u1x - vy * u1y - vz * u1z) / dist).coerceIn(-1.0, 1.0)
+				val flexRad = acos(cosFlex)
+				val flexDeg = flexRad * RAD_TO_DEG
+
+				val v1x = cw * vx - sw * vz
+				val v1y = vy
+				val v1z = sw * vx + cw * vz
+				val v2x = ws.mRel[mOff + 0] * v1x + ws.mRel[mOff + 3] * v1y + ws.mRel[mOff + 6] * v1z
+				val v2z = ws.mRel[mOff + 2] * v1x + ws.mRel[mOff + 5] * v1y + ws.mRel[mOff + 8] * v1z
+				val vlx = cp * v2x + sp * v2z
+				val vlz = -sp * v2x + cp * v2z
+				val horizNorm = hypot(vlx, vlz)
+
+				if (flexDeg in HAND_BENT_FLEX_MIN_DEG..HAND_BENT_FLEX_MAX_DEG && horizNorm >= HAND_MIN_HORIZ_PROJ_M) {
+					flexBandCnt++
+					if (absR <= HAND_DIST_TOL_M) {
+						val mObs = atan2(vlx, -vlz)
+						val sFlex = sin(flexRad)
+						val s2 = sFlex * sFlex
+						val wRob = 1.0 / (1.0 + (mObs / alignScale) * (mObs / alignScale))
+						val w = s2 * wRob
+						ws.bentDists[bentCnt] = dist
+						ws.bentM[bentCnt] = mObs
+						ws.bentSin2[bentCnt] = s2
+						bentCnt++
+						bentAlignSum += w * (1.0 - cos(mObs))
+						bentW += w
+						bentSphCauchySum += (rSph * rSph) / (rSph * rSph + 0.045 * 0.045)
+					}
+				}
+				p += stride
+			}
+
+			val minBentNeeded = if (stride == 1) HAND_MIN_BENT_SAMPLES else max(8, (HAND_MIN_BENT_SAMPLES + stride - 1) / stride)
+			val extRms = if (nEval > 0) sqrt(sphHuberSum / nEval) else 9.99
+			val allMedDist = if (nEval > 0) medianInPlace(ws.allDists, nEval) else 0.0
+			var bentMedDist = 0.0
+			var bentScore = Double.POSITIVE_INFINITY
+			if (bentCnt >= minBentNeeded && nEval > 0) {
+				System.arraycopy(ws.bentDists, 0, ws.absResCopy, 0, bentCnt)
+				bentMedDist = medianInPlace(ws.absResCopy, bentCnt)
+				if (bentMedDist in minValidDist..maxValidDist) {
+					val lSphAll = sphCauchySum / nEval
+					val lSphBent = bentSphCauchySum / bentCnt
+					val lAlign = if (bentW > 1e-6) bentAlignSum / bentW else 1.0
+					val inlierFrac = bentCnt.toDouble() / max(1, flexBandCnt)
+					bentScore = 0.5 * lSphAll + 0.5 * lSphBent + 2.0 * lAlign + 0.3 * (1.0 - inlierFrac)
+				}
+			}
+
+			outStats[0] = bentScore
+			outStats[1] = bentCnt.toDouble()
+			outStats[2] = bentMedDist
+			outStats[3] = extRms
+			outStats[4] = sphInliers.toDouble()
+			outStats[5] = allMedDist
+		}
+
+		private fun fitBentCircularCauchyMean(ws: ArmHandWorkspace, bentCnt: Int, outTwo: DoubleArray) {
+			if (bentCnt <= 0) {
+				outTwo[0] = 0.0
+				outTwo[1] = PI
+				return
+			}
+			var sSum = 0.0
+			var cSum = 0.0
+			for (j in 0 until bentCnt) {
+				val w = ws.bentSin2[j]
+				val m = ws.bentM[j]
+				sSum += w * sin(m)
+				cSum += w * cos(m)
+			}
+			var mHat = atan2(sSum, cSum)
+			var medAbsR = PI
+			for (iter in 0 until 4) {
+				for (j in 0 until bentCnt) {
+					val r = abs(wrapRad(ws.bentM[j] - mHat))
+					ws.absRes[j] = r
+					ws.absResCopy[j] = r
+				}
+				medAbsR = medianInPlace(ws.absResCopy, bentCnt)
+				val scale = max(6.0 * DEG_TO_RAD, 2.0 * 1.4826 * medAbsR)
+				val invScale2 = 1.0 / (scale * scale)
+				sSum = 0.0
+				cSum = 0.0
+				for (j in 0 until bentCnt) {
+					val r = ws.absRes[j]
+					val w = ws.bentSin2[j] / (1.0 + r * r * invScale2)
+					val m = ws.bentM[j]
+					sSum += w * sin(m)
+					cSum += w * cos(m)
+				}
+				mHat = atan2(sSum, cSum)
+			}
+			for (j in 0 until bentCnt) {
+				ws.absResCopy[j] = abs(wrapRad(ws.bentM[j] - mHat))
+			}
+			medAbsR = medianInPlace(ws.absResCopy, bentCnt)
+			outTwo[0] = mHat
+			outTwo[1] = medAbsR
+		}
+
+		private fun solveUpperArmFromHandXyz(
+			n: Int,
+			tArr: DoubleArray,
+			connMask: IntArray,
+			qRawFilt: DoubleArray,
+			phFilt: DoubleArray,
+			qhFilt: DoubleArray,
+			rStandCh: DoubleArray,
+			rStandUa: DoubleArray,
+			phiChest: Double,
+			hyRefOut: Double,
+			armIdx: Int,
+			sideSgn: Double,
+			hasHand: BooleanArray,
+			handPos: FloatArray,
+			headShift: Double,
+			neckLength: Double,
+			shouldersWidth: Double,
+			shouldersDistance: Double,
+			upperArmLength: Double,
+			lowerArmLength: Double,
+		): Double? {
+			if (n < HAND_MIN_EXTENDED_SAMPLES || hasHand.size < n || handPos.size < n * 3) return null
+
+			val reqBits = (1 shl 2) or (1 shl armIdx)
+			val maxNeckReach = max(1.45, 0.5 * shouldersWidth + shouldersDistance + upperArmLength + lowerArmLength + 0.40)
+			val goodIdx = IntArray(n)
+			var goodCnt = 0
+			var hasLastGood = false
+			var lastGx = 0.0
+			var lastGy = 0.0
+			var lastGz = 0.0
+			var lastGt = Double.NEGATIVE_INFINITY
+			val rHmdTmp = DoubleArray(9)
+
+			// 1. Despike p_hand (XYZ only; handRot completely ignored)
+			for (i in 0 until n) {
+				if ((connMask[i] and reqBits) != reqBits || !hasHand[i]) continue
+				val pOff = i * 3
+				val x = handPos[pOff + 0].toDouble()
+				val y = handPos[pOff + 1].toDouble()
+				val z = handPos[pOff + 2].toDouble()
+				if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+				val hMag = sqrt(x * x + y * y + z * z)
+				if (hMag <= 1e-4) continue
+
+				val hOff = i * 4
+				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp)
+				val pNx = phFilt[pOff + 0] + headShift * rHmdTmp[2] - neckLength * rHmdTmp[1]
+				val pNy = phFilt[pOff + 1] + headShift * rHmdTmp[5] - neckLength * rHmdTmp[4]
+				val pNz = phFilt[pOff + 2] + headShift * rHmdTmp[8] - neckLength * rHmdTmp[7]
+				val dNeck = sqrt((x - pNx) * (x - pNx) + (y - pNy) * (y - pNy) + (z - pNz) * (z - pNz))
+				if (dNeck > maxNeckReach) continue
+
+				val ti = tArr[i]
+				if (hasLastGood && (ti - lastGt) < HAND_TELEPORT_MAX_DT_S) {
+					val dt = max(1e-3, ti - lastGt)
+					val jump = sqrt((x - lastGx) * (x - lastGx) + (y - lastGy) * (y - lastGy) + (z - lastGz) * (z - lastGz))
+					if (jump > max(HAND_TELEPORT_MIN_JUMP_M, HAND_TELEPORT_MAX_SPEED_MPS * dt)) {
+						// Guard against a single-frame outlier right at the initial sample
+						if (goodCnt == 1 && i + 1 < n && (connMask[i + 1] and reqBits) == reqBits && hasHand[i + 1]) {
+							val nx = handPos[(i + 1) * 3 + 0].toDouble()
+							val ny = handPos[(i + 1) * 3 + 1].toDouble()
+							val nz = handPos[(i + 1) * 3 + 2].toDouble()
+							if (nx.isFinite() && ny.isFinite() && nz.isFinite()) {
+								val dn = sqrt((nx - x) * (nx - x) + (ny - y) * (ny - y) + (nz - z) * (nz - z))
+								if (dn <= HAND_TELEPORT_MIN_JUMP_M) {
+									goodIdx[0] = i
+									lastGx = x
+									lastGy = y
+									lastGz = z
+									lastGt = ti
+								}
+							}
+						}
+						continue
+					}
+				}
+				goodIdx[goodCnt++] = i
+				lastGx = x
+				lastGy = y
+				lastGz = z
+				lastGt = ti
+				hasLastGood = true
+			}
+
+			val m = goodCnt
+			if (m < HAND_MIN_EXTENDED_SAMPLES) return null
+
+			val tg = DoubleArray(m)
+			val hpRaw = DoubleArray(m * 3)
+			for (p in 0 until m) {
+				val i = goodIdx[p]
+				tg[p] = tArr[i]
+				val src = i * 3
+				val dst = p * 3
+				hpRaw[dst + 0] = handPos[src + 0].toDouble()
+				hpRaw[dst + 1] = handPos[src + 1].toDouble()
+				hpRaw[dst + 2] = handPos[src + 2].toDouble()
+			}
+
+			val ws = ArmHandWorkspace(m)
+			val tau4 = 1.0 / (2.0 * PI * ORIENT_FILT_FC_HZ)
+			IkMath.zpFiltFiltExact(hpRaw, m, 3, tg, tau4, 0.7071067811865476, GAP_RESET_SEC, ws.hpFilt)
+
+			// 2. Precompute shoulder position p_sh(t) and M(t) = R_raw_ua(t) * R_stand_ua^T
+			val psiCh = hyRefOut + phiChest
+			val cwCh = cos(psiCh)
+			val swCh = sin(psiCh)
+			val cpCh = cos(-phiChest)
+			val spCh = sin(-phiChest)
+			val rmCh = DoubleArray(9)
+			for (r in 0 until 3) {
+				val t0 = rStandCh[0 * 3 + r]
+				val t1 = rStandCh[1 * 3 + r]
+				val t2 = rStandCh[2 * 3 + r]
+				rmCh[r * 3 + 0] = t0 * cpCh - t2 * spCh
+				rmCh[r * 3 + 1] = t1
+				rmCh[r * 3 + 2] = t0 * spCh + t2 * cpCh
+			}
+
+			val shLocX = sideSgn * 0.5 * shouldersWidth
+			val shLocY = -shouldersDistance
+			val rRawTmp = DoubleArray(9)
+			val rMidTmp = DoubleArray(9)
+			val tilts = DoubleArray(m)
+			var meanWx = 0.0
+			var meanWy = 0.0
+			var meanWz = 0.0
+			var meanRx = 0.0
+			var meanRy = 0.0
+			var meanRz = 0.0
+
+			for (p in 0 until m) {
+				val i = goodIdx[p]
+				val pOff = i * 3
+				val hOff = i * 4
+				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp)
+				val pNx = phFilt[pOff + 0] + headShift * rHmdTmp[2] - neckLength * rHmdTmp[1]
+				val pNy = phFilt[pOff + 1] + headShift * rHmdTmp[5] - neckLength * rHmdTmp[4]
+				val pNz = phFilt[pOff + 2] + headShift * rHmdTmp[8] - neckLength * rHmdTmp[7]
+
+				val chQOff = i * 36 + 2 * 4
+				quatToMat3(qRawFilt[chQOff + 0], qRawFilt[chQOff + 1], qRawFilt[chQOff + 2], qRawFilt[chQOff + 3], rRawTmp)
+				for (r in 0 until 3) {
+					val a0 = rRawTmp[r * 3 + 0]
+					val a1 = rRawTmp[r * 3 + 1]
+					val a2r = rRawTmp[r * 3 + 2]
+					rMidTmp[r * 3 + 0] = a0 * rmCh[0] + a1 * rmCh[3] + a2r * rmCh[6]
+					rMidTmp[r * 3 + 1] = a0 * rmCh[1] + a1 * rmCh[4] + a2r * rmCh[7]
+					rMidTmp[r * 3 + 2] = a0 * rmCh[2] + a1 * rmCh[5] + a2r * rmCh[8]
+				}
+				val rCh00 = cwCh * rMidTmp[0] + swCh * rMidTmp[6]
+				val rCh01 = cwCh * rMidTmp[1] + swCh * rMidTmp[7]
+				val rCh10 = rMidTmp[3]
+				val rCh11 = rMidTmp[4]
+				val rCh20 = -swCh * rMidTmp[0] + cwCh * rMidTmp[6]
+				val rCh21 = -swCh * rMidTmp[1] + cwCh * rMidTmp[7]
+
+				val shDst = p * 3
+				val shX = pNx + rCh00 * shLocX + rCh01 * shLocY
+				val shY = pNy + rCh10 * shLocX + rCh11 * shLocY
+				val shZ = pNz + rCh20 * shLocX + rCh21 * shLocY
+				ws.pSh[shDst + 0] = shX
+				ws.pSh[shDst + 1] = shY
+				ws.pSh[shDst + 2] = shZ
+
+				val uaQOff = i * 36 + armIdx * 4
+				quatToMat3(qRawFilt[uaQOff + 0], qRawFilt[uaQOff + 1], qRawFilt[uaQOff + 2], qRawFilt[uaQOff + 3], rRawTmp)
+				val mOff = p * 9
+				for (r in 0 until 3) {
+					val a0 = rRawTmp[r * 3 + 0]
+					val a1 = rRawTmp[r * 3 + 1]
+					val a2r = rRawTmp[r * 3 + 2]
+					ws.mRel[mOff + r * 3 + 0] = a0 * rStandUa[0] + a1 * rStandUa[1] + a2r * rStandUa[2]
+					ws.mRel[mOff + r * 3 + 1] = a0 * rStandUa[3] + a1 * rStandUa[4] + a2r * rStandUa[5]
+					ws.mRel[mOff + r * 3 + 2] = a0 * rStandUa[6] + a1 * rStandUa[7] + a2r * rStandUa[8]
+				}
+				tilts[p] = acos(ws.mRel[mOff + 4].coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+
+				val hx = ws.hpFilt[shDst + 0]
+				val hy = ws.hpFilt[shDst + 1]
+				val hz = ws.hpFilt[shDst + 2]
+				meanWx += hx
+				meanWy += hy
+				meanWz += hz
+				meanRx += (hx - shX)
+				meanRy += (hy - shY)
+				meanRz += (hz - shZ)
+			}
+
+			meanWx /= m
+			meanWy /= m
+			meanWz /= m
+			meanRx /= m
+			meanRy /= m
+			meanRz /= m
+			var varW = 0.0
+			var varR = 0.0
+			for (p in 0 until m) {
+				val o = p * 3
+				val dwx = ws.hpFilt[o + 0] - meanWx
+				val dwy = ws.hpFilt[o + 1] - meanWy
+				val dwz = ws.hpFilt[o + 2] - meanWz
+				varW += dwx * dwx + dwy * dwy + dwz * dwz
+				val drx = (ws.hpFilt[o + 0] - ws.pSh[o + 0]) - meanRx
+				val dry = (ws.hpFilt[o + 1] - ws.pSh[o + 1]) - meanRy
+				val drz = (ws.hpFilt[o + 2] - ws.pSh[o + 2]) - meanRz
+				varR += drx * drx + dry * dry + drz * drz
+			}
+			val hpStd = sqrt(varW / m)
+			val hpRelStd = sqrt(varR / m)
+			tilts.sort()
+			val armTiltP92 = percentileSorted(tilts, m, 92.0)
+
+			// 3. 4-deg grid scan over [-180, 180) evaluating both d_nom = L_la and d_nom = L_la + 0.11
+			val dNomCands = doubleArrayOf(lowerArmLength, lowerArmLength + HAND_CTRL_EXTRA_M)
+			val scanStride = max(1, m / 1800)
+			val stats = DoubleArray(6)
+			val fitTwo = DoubleArray(2)
+			val minValidDist = lowerArmLength - 0.06
+			val maxValidDist = lowerArmLength + 0.18
+
+			var bestBentScore = Double.POSITIVE_INFINITY
+			var bestBentPhi = 0.0
+			var bestBentDNom = lowerArmLength
+			var bestBentWorstScore = 0.0
+
+			var bestExtRms = Double.POSITIVE_INFINITY
+			var bestExtPhi = 0.0
+			var bestExtDNom = lowerArmLength
+			var worstExtRmsForBest = 0.0
+			var p50ExtRmsForBest = 0.0
+			val extRmsScan = DoubleArray(90)
+
+			for (dNom in dNomCands) {
+				var dBestBent = Double.POSITIVE_INFINITY
+				var dBestBentPhi = 0.0
+				var dWorstBent = 0.0
+				var dBestExt = Double.POSITIVE_INFINITY
+				var dBestExtPhi = 0.0
+				var dWorstExt = 0.0
+
+				for (step in 0 until 90) {
+					val phiCand = wrapRad((-180.0 + 4.0 * step) * DEG_TO_RAD)
+					evalArmHandMetrics(ws, m, scanStride, hyRefOut, phiCand, upperArmLength, lowerArmLength, dNom, stats)
+					val bScore = stats[0]
+					val eRms = stats[3]
+					extRmsScan[step] = eRms
+					if (bScore.isFinite()) {
+						if (bScore < dBestBent) {
+							dBestBent = bScore
+							dBestBentPhi = phiCand
+						}
+						if (bScore > dWorstBent) dWorstBent = bScore
+					}
+					if (eRms < dBestExt) {
+						dBestExt = eRms
+						dBestExtPhi = phiCand
+					}
+					if (eRms > dWorstExt) dWorstExt = eRms
+				}
+
+				if (dBestBent < bestBentScore) {
+					bestBentScore = dBestBent
+					bestBentPhi = dBestBentPhi
+					bestBentDNom = dNom
+					bestBentWorstScore = dWorstBent
+				}
+				if (dBestExt < bestExtRms) {
+					evalArmHandMetrics(ws, m, 1, hyRefOut, dBestExtPhi, upperArmLength, lowerArmLength, dNom, stats)
+					if (stats[5] in minValidDist..maxValidDist) {
+						bestExtRms = dBestExt
+						bestExtPhi = dBestExtPhi
+						bestExtDNom = dNom
+						worstExtRmsForBest = dWorstExt
+						extRmsScan.sort()
+						p50ExtRmsForBest = percentileSorted(extRmsScan, 90, 50.0)
+					}
+				}
+			}
+
+			// 4. Strict bent-elbow p_hand XYZ gated fit around phi0 (minSamples >= 50)
+			if (bestBentScore.isFinite()) {
+				var phiCur = bestBentPhi
+				for (it in 0 until 5) {
+					evalArmHandMetrics(ws, m, 1, hyRefOut, phiCur, upperArmLength, lowerArmLength, bestBentDNom, stats)
+					val bentCnt = stats[1].toInt()
+					if (bentCnt < HAND_MIN_BENT_SAMPLES || !stats[0].isFinite()) {
+						phiCur = Double.NaN
+						break
+					}
+					fitBentCircularCauchyMean(ws, bentCnt, fitTwo)
+					val mHat = fitTwo[0]
+					val candPlus = wrapRad(phiCur + mHat)
+					val candMinus = wrapRad(phiCur - mHat)
+
+					var bestPhiNext = phiCur
+					var bestObjNext = stats[0]
+					for (cand in doubleArrayOf(candPlus, candMinus)) {
+						evalArmHandMetrics(ws, m, 1, hyRefOut, cand, upperArmLength, lowerArmLength, bestBentDNom, stats)
+						if (stats[0] < bestObjNext) {
+							bestObjNext = stats[0]
+							bestPhiNext = cand
+						}
+					}
+
+					val center = bestPhiNext
+					val stepDegs = if (it <= 1) doubleArrayOf(-2.0, -1.0, -0.5, 0.5, 1.0, 2.0) else doubleArrayOf(-0.25, -0.05, 0.05, 0.25)
+					for (dDeg in stepDegs) {
+						val cand = wrapRad(center + dDeg * DEG_TO_RAD)
+						evalArmHandMetrics(ws, m, 1, hyRefOut, cand, upperArmLength, lowerArmLength, bestBentDNom, stats)
+						if (stats[0] < bestObjNext) {
+							bestObjNext = stats[0]
+							bestPhiNext = cand
+						}
+					}
+
+					val delta = abs(wrapRad(bestPhiNext - phiCur))
+					phiCur = bestPhiNext
+					if (delta < 0.05 * DEG_TO_RAD) break
+				}
+
+				if (phiCur.isFinite()) {
+					evalArmHandMetrics(ws, m, 1, hyRefOut, phiCur, upperArmLength, lowerArmLength, bestBentDNom, stats)
+					val bentCnt = stats[1].toInt()
+					val medDist = stats[2]
+					if (bentCnt >= HAND_MIN_BENT_SAMPLES &&
+						medDist in minValidDist..maxValidDist &&
+						stats[0].isFinite()
+					) {
+						fitBentCircularCauchyMean(ws, bentCnt, fitTwo)
+						val mHatFinal = fitTwo[0]
+						val medAbsR = fitTwo[1]
+						val contrastOk = (bestBentWorstScore - stats[0] >= 0.004) || (armTiltP92 >= 8.0)
+						if (abs(mHatFinal) <= 22.0 * DEG_TO_RAD &&
+							medAbsR <= 25.0 * DEG_TO_RAD &&
+							contrastOk
+						) {
+							return phiCur
+						}
+					}
+				}
+			}
+
+			// 5. Fallback for < 50 bent samples ONLY when strong extended/sphere elbow-tilt contrast exists
+			if (m >= HAND_MIN_EXTENDED_SAMPLES &&
+				armTiltP92 >= HAND_EXT_TILT_P92_MIN_DEG &&
+				hpStd >= HAND_EXT_HP_STD_MIN_M &&
+				hpRelStd >= HAND_EXT_HP_STD_MIN_M &&
+				bestExtRms.isFinite() &&
+				(worstExtRmsForBest - bestExtRms) >= HAND_EXT_SPHERE_CONTRAST_MIN_M &&
+				(p50ExtRmsForBest - bestExtRms) >= 0.012
+			) {
+				var phiExt = bestExtPhi
+				var curBestRms = bestExtRms
+				for (halfSpanDeg in doubleArrayOf(4.0, 0.6)) {
+					val stepDeg = if (halfSpanDeg > 1.0) 0.5 else 0.1
+					val nSteps = ((2.0 * halfSpanDeg) / stepDeg).roundToInt()
+					val base = phiExt
+					for (s in 0..nSteps) {
+						val cand = wrapRad(base + (-halfSpanDeg + s * stepDeg) * DEG_TO_RAD)
+						evalArmHandMetrics(ws, m, 1, hyRefOut, cand, upperArmLength, lowerArmLength, bestExtDNom, stats)
+						if (stats[3] < curBestRms && stats[5] in minValidDist..maxValidDist) {
+							curBestRms = stats[3]
+							phiExt = cand
+						}
+					}
+				}
+				evalArmHandMetrics(ws, m, 1, hyRefOut, phiExt, upperArmLength, lowerArmLength, bestExtDNom, stats)
+				val finalRms = stats[3]
+				val finalInliers = stats[4].toInt()
+				val finalMedDist = stats[5]
+				val contrast = worstExtRmsForBest - finalRms
+				if (finalInliers >= HAND_MIN_EXTENDED_SAMPLES &&
+					finalInliers * 2 >= m &&
+					finalMedDist in minValidDist..maxValidDist &&
+					finalRms <= 0.065 &&
+					contrast >= HAND_EXT_SPHERE_CONTRAST_MIN_M &&
+					(p50ExtRmsForBest - finalRms) >= 0.012
+				) {
+					return phiExt
+				}
+			}
+
+			return null
+		}
+
+		private fun buildStrapWarmStartFromOutcome(
+			n: Int,
+			tArr: DoubleArray,
+			connMask: IntArray,
+			connCopy: BooleanArray,
+			confident: BooleanArray,
+			qRawFilt: DoubleArray,
+			aRaw: FloatArray,
+			rStandCopy: Array<DoubleArray>,
+			hyRefOut: Double,
+			phi: DoubleArray,
+			upperChestLen: Double,
+			chestLen: Double,
+			waistLen: Double,
+			hipLen: Double,
+			upperLegLen: Double,
+			lowerLegLen: Double,
+			upperArmLength: Double,
+			hipsWidth: Double,
+			shouldersWidth: Double,
+		): Map<String, DoubleArray>? {
+			var maxAbsAcc = 0f
+			for (i in 0 until n) {
+				val cm = connMask[i]
+				val aBase = i * 27
+				for (k in 0 until NUM_TRACKERS) {
+					if ((cm and (1 shl k)) == 0 || !confident[k]) continue
+					val ak = aBase + k * 3
+					for (c in 0 until 3) {
+						val av = abs(aRaw[ak + c])
+						if (av.isFinite() && av > maxAbsAcc) maxAbsAcc = av
+					}
+				}
+			}
+			if (maxAbsAcc < 0.05f) return null
+
+			val rAligned = DoubleArray(n * 81)
+			val aWorld = DoubleArray(n * 27)
+			val warmFreshMask = IntArray(n)
+			var confMask = 0
+			for (k in 0 until NUM_TRACKERS) {
+				if (confident[k]) confMask = confMask or (1 shl k)
+			}
+
+			val rmPerK = Array(NUM_TRACKERS) { k ->
+				val rs = rStandCopy[k]
+				val dst = DoubleArray(9)
+				val cp = cos(-phi[k])
+				val sp = sin(-phi[k])
+				for (r in 0 until 3) {
+					val t0 = rs[0 * 3 + r]
+					val t1 = rs[1 * 3 + r]
+					val t2 = rs[2 * 3 + r]
+					dst[r * 3 + 0] = t0 * cp - t2 * sp
+					dst[r * 3 + 1] = t1
+					dst[r * 3 + 2] = t0 * sp + t2 * cp
+				}
+				dst
+			}
+			val cosW = DoubleArray(NUM_TRACKERS) { k -> cos(hyRefOut + phi[k]) }
+			val sinW = DoubleArray(NUM_TRACKERS) { k -> sin(hyRefOut + phi[k]) }
+			val rRawTmp = DoubleArray(9)
+			val rMidTmp = DoubleArray(9)
+
+			for (i in 0 until n) {
+				val fm = connMask[i] and confMask
+				warmFreshMask[i] = fm
+				val qBase = i * 36
+				val rBase = i * 81
+				val aBase = i * 27
+				for (k in 0 until NUM_TRACKERS) {
+					val rDst = rBase + k * 9
+					if ((fm and (1 shl k)) == 0) {
+						rAligned[rDst + 0] = 1.0
+						rAligned[rDst + 4] = 1.0
+						rAligned[rDst + 8] = 1.0
+						continue
+					}
+					val qo = qBase + k * 4
+					quatToMat3(
+						qRawFilt[qo + 0],
+						qRawFilt[qo + 1],
+						qRawFilt[qo + 2],
+						qRawFilt[qo + 3],
+						rRawTmp,
+					)
+					val rm = rmPerK[k]
+					for (r in 0 until 3) {
+						val a0 = rRawTmp[r * 3 + 0]
+						val a1 = rRawTmp[r * 3 + 1]
+						val a2r = rRawTmp[r * 3 + 2]
+						rMidTmp[r * 3 + 0] = a0 * rm[0] + a1 * rm[3] + a2r * rm[6]
+						rMidTmp[r * 3 + 1] = a0 * rm[1] + a1 * rm[4] + a2r * rm[7]
+						rMidTmp[r * 3 + 2] = a0 * rm[2] + a1 * rm[5] + a2r * rm[8]
+					}
+					val cw = cosW[k]
+					val sw = sinW[k]
+					for (c in 0 until 3) {
+						val m0 = rMidTmp[0 * 3 + c]
+						val m1 = rMidTmp[1 * 3 + c]
+						val m2 = rMidTmp[2 * 3 + c]
+						rAligned[rDst + 0 * 3 + c] = cw * m0 + sw * m2
+						rAligned[rDst + 1 * 3 + c] = m1
+						rAligned[rDst + 2 * 3 + c] = -sw * m0 + cw * m2
+					}
+					val aSrc = aBase + k * 3
+					val arx = aRaw[aSrc + 0].toDouble()
+					val ary = aRaw[aSrc + 1].toDouble()
+					val arz = aRaw[aSrc + 2].toDouble()
+					aWorld[aSrc + 0] = cw * arx + sw * arz
+					aWorld[aSrc + 1] = ary
+					aWorld[aSrc + 2] = -sw * arx + cw * arz
+				}
+			}
+
+			return OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+				n = n,
+				tSec = tArr,
+				rAligned = rAligned,
+				aWorld = aWorld,
+				freshMask = warmFreshMask,
+				hasWaist = connCopy[1],
+				hasLeftArm = connCopy[7],
+				hasRightArm = connCopy[8],
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+				upperArmLen = upperArmLength,
+				hipsWidth = hipsWidth,
+				shouldersWidth = shouldersWidth,
+				uPriors = null,
+			)
 		}
 
 		private fun runMermaidWalkPolish(
@@ -2652,6 +3609,8 @@ class ContinuousMountingCalibrator {
 		hmdPos3: FloatArray,
 		hmdRot4: FloatArray,
 		armsMode: ArmsResetModes = ArmsResetModes.BACK,
+		handMask: Int = 0,
+		handPos6: FloatArray? = null,
 	) {
 		if (state == State.IDLE) return
 		lastElapsedSec = max(0.0, tSec)
@@ -2669,8 +3628,12 @@ class ContinuousMountingCalibrator {
 				return
 			}
 		}
-		scratchHandPos6.fill(0f)
-		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, 0, scratchHandPos6)
+		if (handMask != 0 && handPos6 != null && handPos6.size >= 6) {
+			System.arraycopy(handPos6, 0, scratchHandPos6, 0, 6)
+		} else {
+			scratchHandPos6.fill(0f)
+		}
+		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, handMask, scratchHandPos6)
 	}
 
 	private fun ingestSamplePrimitive(
@@ -3133,6 +4096,19 @@ class ContinuousMountingCalibrator {
 	fun stopAndSolve(
 		uNomPriors: Array<DoubleArray>? = null,
 		usingLearnedU: Boolean = false,
+		headShift: Double = DEFAULT_HEAD_SHIFT_M,
+		neckLength: Double = DEFAULT_NECK_LENGTH_M,
+		shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+		shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+		upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+		lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+		upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+		chestLen: Double = DEFAULT_CHEST_LEN_M,
+		waistLen: Double = DEFAULT_WAIST_LEN_M,
+		hipLen: Double = DEFAULT_HIP_LEN_M,
+		upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+		lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+		hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
 	): SolveOutcome {
 		val wasLocked = standLocked
 		val nCap = capCount
@@ -3142,6 +4118,8 @@ class ContinuousMountingCalibrator {
 		val aRawArr = capARaw
 		val hmdPosArr = capHmdPos
 		val hmdRotArr = capHmdRot
+		val handMaskArr = capHandMask
+		val handPosArr = capHandPosLR
 
 		val rStandCopy = Array(NUM_TRACKERS) { k -> rStandMats[k].copyOf() }
 		val qStandCopy = Array(NUM_TRACKERS) { k -> qRawStand[k] }
@@ -3201,9 +4179,25 @@ class ContinuousMountingCalibrator {
 			yStand = yStand,
 			connCopy = connCopy,
 			armsCopy = armsCopy,
+			handMaskArr = handMaskArr,
+			handPosArr = handPosArr,
 			uNomPriors = uNomPriors,
 			usingLearnedU = usingLearnedU,
 			torsoAndArmBoutFallback = false,
+			headShift = headShift,
+			neckLength = neckLength,
+			shouldersWidth = shouldersWidth,
+			shouldersDistance = shouldersDistance,
+			upperArmLength = upperArmLength,
+			lowerArmLength = lowerArmLength,
+			upperChestLen = upperChestLen,
+			chestLen = chestLen,
+			waistLen = waistLen,
+			hipLen = hipLen,
+			upperLegLen = upperLegLen,
+			lowerLegLen = lowerLegLen,
+			hipsWidth = hipsWidth,
+			computeStrapWarmStart = true,
 		)
 		lastResult = outcome.result
 		resetLiveTelemetry()
@@ -3220,6 +4214,21 @@ class ContinuousMountingCalibrator {
 		skeleton: HumanSkeleton,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 	): SolveOutcome {
+		val hpm = skeleton.humanPoseManager
+		val headShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble()
+		val neckLength = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble()
+		val shouldersWidth = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble()
+		val shouldersDistance = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_DISTANCE).toDouble()
+		val upperArmLength = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
+		val lowerArmLength = hpm.getOffset(SkeletonConfigOffsets.LOWER_ARM).toDouble()
+		val upperChestLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble()
+		val chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
+		val waistLen = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()
+		val hipLen = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble()
+		val upperLegLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
+		val lowerLegLen = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
+		val hipsWidth = hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
+
 		var learnedLegCount = 0
 		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
 			DoubleArray(6).also { dst ->
@@ -3237,13 +4246,34 @@ class ContinuousMountingCalibrator {
 				}
 			}
 		}
-		val outcome = stopAndSolve(uNom, usingLearnedU = (learnedLegCount == 4))
+		val outcome = stopAndSolve(
+			uNomPriors = uNom,
+			usingLearnedU = (learnedLegCount == 4),
+			headShift = headShift,
+			neckLength = neckLength,
+			shouldersWidth = shouldersWidth,
+			shouldersDistance = shouldersDistance,
+			upperArmLength = upperArmLength,
+			lowerArmLength = lowerArmLength,
+			upperChestLen = upperChestLen,
+			chestLen = chestLen,
+			waistLen = waistLen,
+			hipLen = hipLen,
+			upperLegLen = upperLegLen,
+			lowerLegLen = lowerLegLen,
+			hipsWidth = hipsWidth,
+		)
 		if (!outcome.valid) {
 			LogManager.info("[ContinuousMount] Stop: ${outcome.result.summary}")
 			return outcome
 		}
 
 		val actuallyApplied = applyOutcomeToSkeleton(outcome, skeleton, "ContinuousAutoMount")
+		val warmStart = outcome.solvedStrapWarmStart
+		if (warmStart != null && trackerPositionEstimator != null) {
+			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
+			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+		}
 		LogManager.info(
 			"[ContinuousMount] ${outcome.result.summary} (actuallyApplied=$actuallyApplied, walkFwd=${outcome.walkFwdSamples}, mermaid=${outcome.mermaidRefined})",
 		)

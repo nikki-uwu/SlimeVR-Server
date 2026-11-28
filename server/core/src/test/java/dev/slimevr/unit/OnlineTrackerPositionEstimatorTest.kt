@@ -23,7 +23,9 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -1176,5 +1178,456 @@ class OnlineTrackerPositionEstimatorTest {
 				"E1=${"%.2f".format(snap0601.edges[1].minEig)}, slips=${snap0601.suspectedSlipEdges}",
 		)
 		assertEquals(8, snap0601.nGreen, "060149 normal 99 s movement MUST lock 8/8 GREEN cleanly")
+	}
+
+	@Test
+	fun testAnatColdPriorsMatchSpecPassValidationAndImproveColdConvergence() {
+		val uc = 0.19991
+		val ch = 0.19991
+		val wa = 0.18464
+		val hp = 0.041122817
+		val th = 0.41781
+		val sn = 0.50828
+		val ua = 0.31701
+		val hw = 0.26
+		val sw = 0.35
+
+		val built = OnlineTrackerPositionEstimator.buildAnatColdPriors(
+			upperChestLen = uc,
+			chestLen = ch,
+			waistLen = wa,
+			hipLen = hp,
+			upperLegLen = th,
+			lowerLegLen = sn,
+			upperArmLen = ua,
+			hipsWidth = hw,
+			shouldersWidth = sw,
+		)
+		val lCh = max(0.10, uc + ch)
+		val wh = 0.5 * hw
+		val ws = 0.5 * sw
+		val expected = arrayOf(
+			doubleArrayOf(0.0, 0.032, -0.032, 0.0, -0.062, -0.025),
+			doubleArrayOf(0.0, 0.5 * wa, -0.055, 0.0, -0.5 * lCh, +0.115),
+			doubleArrayOf(-0.9 * wh, -0.065, -0.105, -0.015, 0.65 * th, +0.040),
+			doubleArrayOf(+0.9 * wh, -0.065, -0.105, +0.015, 0.65 * th, +0.040),
+			doubleArrayOf(-0.015, -0.26 * th, +0.055, -0.020, 0.70 * sn, -0.045),
+			doubleArrayOf(+0.015, -0.26 * th, +0.055, +0.020, 0.70 * sn, -0.045),
+			doubleArrayOf(-0.9 * ws, +0.22 * lCh, +0.130, +0.055, 0.48 * ua, -0.025),
+			doubleArrayOf(+0.9 * ws, +0.22 * lCh, +0.130, -0.055, 0.48 * ua, -0.025),
+			doubleArrayOf(0.0, min(0.40, 0.5 * (hp + wa)), -0.080, 0.0, -min(0.40, 0.62 * lCh), +0.100),
+		)
+		for (e in 0 until 9) {
+			for (i in 0 until 6) {
+				assertEquals(expected[e][i], built[e][i], 1e-12, "buildAnatColdPriors[$e][$i] mismatch")
+			}
+		}
+
+		// Verify setNominalPriors(..., useAnatomicalColdPriors = true) installs exact anat_cold into uNominal/uHat/uPrior and passes validation across 9T/7T/6T
+		val est = OnlineTrackerPositionEstimator()
+		est.setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+		val map9 = est.exportOffsetsMap()
+		assertEquals(8, map9.size)
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(map9), "9T anat_cold map must pass config validation")
+		for (ed in OnlineTrackerPositionEstimator.EDGES) {
+			val actual = map9[ed.name]!!
+			for (i in 0 until 6) {
+				assertEquals(expected[ed.index][i], actual[i], 1e-12)
+			}
+		}
+
+		// Verify default 9-arg setNominalPriors keeps legacy nominal_50 when useAnatomicalColdPriors = false
+		val estLegacy = OnlineTrackerPositionEstimator()
+		estLegacy.setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw)
+		assertEquals(0.5 * sn, estLegacy.exportOffsetsMap()["L_TH->L_SH"]!![4], 1e-12)
+
+		est.setActiveTopology(waist = true, leftArm = false, rightArm = false)
+		val map7 = est.exportOffsetsMap()
+		assertEquals(6, map7.size)
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(map7), "7T anat_cold map must pass config validation")
+
+		est.setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		val map6 = est.exportOffsetsMap()
+		assertEquals(5, map6.size)
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(map6), "6T anat_cold map must pass config validation")
+		for (i in 0 until 6) {
+			assertEquals(expected[8][i], map6["HIP->CHEST"]!![i], 1e-12)
+		}
+
+		// Verify anat_cold sits closer to real 105837 learned straps than flat 50% nominal priors
+		if (REAL_SLIMEBIN_105837.exists()) {
+			val sl = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
+			val postIdx = sl.t.indices.filter { sl.rc[it] >= 2 }
+			val full = OnlineTrackerPositionEstimator()
+			full.setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+			full.onMountingOrFullReset()
+			val p3 = DoubleArray(3)
+			for (k in 1 until postIdx.size) {
+				val i = postIdx[k]
+				val ip = postIdx[k - 1]
+				if (sl.rc[i] != sl.rc[ip]) full.onYawReset()
+				val dt = (sl.t[i] - sl.t[ip]).coerceIn(1e-4, 0.10)
+				p3[0] = sl.pHmd[i].x.toDouble()
+				p3[1] = sl.pHmd[i].y.toDouble()
+				p3[2] = sl.pHmd[i].z.toDouble()
+				full.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
+			}
+			assertEquals(8, full.nGreenEdges())
+			val gt = full.exportOffsetsMap()
+			val flat50 = arrayOf(
+				doubleArrayOf(0.0, 0.5 * hp, 0.0, 0.0, -0.5 * wa, 0.0),
+				doubleArrayOf(0.0, 0.5 * wa, 0.0, 0.0, -0.5 * lCh, 0.0),
+				doubleArrayOf(-wh, -0.5 * hp, 0.0, 0.0, 0.5 * th, 0.0),
+				doubleArrayOf(+wh, -0.5 * hp, 0.0, 0.0, 0.5 * th, 0.0),
+				doubleArrayOf(0.0, -0.5 * th, 0.0, 0.0, 0.5 * sn, 0.0),
+				doubleArrayOf(0.0, -0.5 * th, 0.0, 0.0, 0.5 * sn, 0.0),
+				doubleArrayOf(-ws, 0.25 * lCh, 0.0, 0.0, 0.5 * ua, 0.0),
+				doubleArrayOf(+ws, 0.25 * lCh, 0.0, 0.0, 0.5 * ua, 0.0),
+			)
+			var errAnatSum = 0.0
+			var errFlatSum = 0.0
+			for (ed in OnlineTrackerPositionEstimator.EDGES) {
+				val uGt = gt[ed.name]!!
+				val uAnat = expected[ed.index]
+				val uFlat = flat50[ed.index]
+				val dpA = sqrt((uGt[0] - uAnat[0]) * (uGt[0] - uAnat[0]) + (uGt[1] - uAnat[1]) * (uGt[1] - uAnat[1]) + (uGt[2] - uAnat[2]) * (uGt[2] - uAnat[2]))
+				val dcA = sqrt((uGt[3] - uAnat[3]) * (uGt[3] - uAnat[3]) + (uGt[4] - uAnat[4]) * (uGt[4] - uAnat[4]) + (uGt[5] - uAnat[5]) * (uGt[5] - uAnat[5]))
+				val dpF = sqrt((uGt[0] - uFlat[0]) * (uGt[0] - uFlat[0]) + (uGt[1] - uFlat[1]) * (uGt[1] - uFlat[1]) + (uGt[2] - uFlat[2]) * (uGt[2] - uFlat[2]))
+				val dcF = sqrt((uGt[3] - uFlat[3]) * (uGt[3] - uFlat[3]) + (uGt[4] - uFlat[4]) * (uGt[4] - uFlat[4]) + (uGt[5] - uFlat[5]) * (uGt[5] - uFlat[5]))
+				errAnatSum += max(dpA, dcA)
+				errFlatSum += max(dpF, dcF)
+			}
+			val meanAnatCm = (errAnatSum / 8.0) * 100.0
+			val meanFlatCm = (errFlatSum / 8.0) * 100.0
+			println("[AnatCold 105837] mean prior error: anat_cold=${"%.2f".format(meanAnatCm)} cm vs flat_50=${"%.2f".format(meanFlatCm)} cm")
+			assertTrue(meanAnatCm < meanFlatCm, "anat_cold ($meanAnatCm cm) must beat flat 50% prior ($meanFlatCm cm)")
+		}
+	}
+
+	@Test
+	fun testLoadWarmStartPerEdgeFallbackAndGuardedTopologies() {
+		fun newAnatColdEst(): OnlineTrackerPositionEstimator = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(0.16, 0.16, 0.20, 0.04, 0.42, 0.50, 0.26, 0.26, 0.35, useAnatomicalColdPriors = true)
+		}
+
+		// 1. Single edge exceeding maxDevP (> 0.16 m) while passing isValidSavedStrapOffsets:
+		//    loadWarmStart loads the other 7 edges and falls ONLY the out-of-bounds edge back to anat_cold.
+		val base = newAnatColdEst()
+		val nomMap = base.exportOffsetsMap()
+		val oneDrifted = LinkedHashMap<String, List<Double>>(8)
+		for ((k, v) in nomMap) {
+			val m = v.toMutableList()
+			if (k == "HIP->L_TH") {
+				// Shift parent Z by -0.18 m (> 0.16 m dev, while radP = hypot(-0.117, -0.285) = 0.308? wait: keep radP <= 0.30!)
+				m[0] = -0.05
+				m[1] = -0.08
+				m[2] = -0.28 // dp = sqrt((0.067)^2 + (-0.015)^2 + (-0.175)^2) = 0.188 > 0.16; radP = 0.284 <= 0.30; normP = 0.295 <= 0.45
+			} else {
+				m[2] += 0.015
+			}
+			oneDrifted[k] = m
+		}
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(oneDrifted))
+
+		val estPartial = newAnatColdEst()
+		assertTrue(estPartial.loadWarmStart(oneDrifted), "1 drifted edge must fall back per-edge instead of rejecting all 8")
+		assertTrue(estPartial.warmStarted)
+		estPartial.onMountingOrFullReset()
+		assertEquals(7, estPartial.nGreenEdges(), "7 valid edges must enter GREEN while 1 fallback edge stays cold")
+		assertFalse(estPartial.isEdgeGreen(2), "Drifted HIP->L_TH must fall back to cold anat_cold")
+		val u2 = DoubleArray(6)
+		estPartial.copyEdgeU(2, u2)
+		for (i in 0 until 6) assertEquals(nomMap["HIP->L_TH"]!![i], u2[i], 1e-12)
+		val u3 = DoubleArray(6)
+		estPartial.copyEdgeU(3, u3)
+		assertEquals(oneDrifted["HIP->R_TH"]!![2], u3[2], 1e-12)
+
+		// 2. If ALL edges exceed maxDevP/maxDevC (even if valid geometry), loadWarmStart returns false without enabling warmStarted
+		val allDrifted = LinkedHashMap<String, List<Double>>(8)
+		for (ed in OnlineTrackerPositionEstimator.EDGES) {
+			val v = nomMap[ed.name]!!.toMutableList()
+			// Shift child Z away by +0.25 m (> 0.24 / 0.16) while staying <= 0.30 radial (except arms parent where maxDevP = 0.30 -> shift child!)
+			if (ed.index == 1) {
+				v[5] = -0.15 // dc = | -0.15 - 0.115 | = 0.265 > 0.24, rad = 0.15 <= 0.30
+			} else {
+				v[5] = if (v[5] >= 0.0) v[5] - 0.20 else v[5] + 0.20 // dc = 0.20 > 0.16, rad <= 0.25
+			}
+			allDrifted[ed.name] = v
+		}
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(allDrifted))
+		val estNone = newAnatColdEst()
+		assertFalse(estNone.loadWarmStart(allDrifted), "All edges exceeding maxDev must return false")
+		assertFalse(estNone.warmStarted)
+
+		// 3. loadWarmStartPerEdgeGuarded + loadWarmStartDoubleArrays handle mixed valid + bad-sign/bad-radial edges independently
+		val mixedBad = LinkedHashMap<String, List<Double>>(8)
+		for ((k, v) in nomMap) mixedBad[k] = v.toMutableList()
+		mixedBad["L_TH->L_SH"] = listOf(-0.015, -0.10, 0.05, -0.02, -0.05, -0.04) // bad sign (shin y < 0)
+		mixedBad["CH->L_UA"] = listOf(-0.15, 0.07, 0.35, 0.05, 0.12, -0.02) // bad radial (> 0.30)
+		assertFalse(newAnatColdEst().loadWarmStart(mixedBad), "Whole-map loadWarmStart must reject invalid signs/radials")
+
+		val guarded = newAnatColdEst()
+		val nLoaded = guarded.loadWarmStartPerEdgeGuarded(mixedBad)
+		assertEquals(6, nLoaded, "Per-edge guarded loader must accept 6 valid edges and reject 2 corrupt edges")
+		assertTrue(guarded.warmStarted)
+		guarded.onMountingOrFullReset()
+		assertEquals(6, guarded.nGreenEdges())
+		assertFalse(guarded.isEdgeGreen(4), "Bad-sign L_TH->L_SH must fall back to cold")
+		assertFalse(guarded.isEdgeGreen(6), "Bad-radial CH->L_UA must fall back to cold")
+
+		val guardedDbl = newAnatColdEst()
+		val mixedDbl = LinkedHashMap<String, DoubleArray>(8)
+		for ((k, v) in mixedBad) mixedDbl[k] = v.toDoubleArray()
+		assertEquals(6, guardedDbl.loadWarmStartDoubleArrays(mixedDbl))
+		assertTrue(guardedDbl.warmStarted)
+		guardedDbl.onMountingOrFullReset()
+		assertEquals(6, guardedDbl.nGreenEdges())
+
+		val allBad = mapOf("L_TH->L_SH" to listOf(0.0, 0.1, 0.0, 0.0, -0.1, 0.0))
+		assertEquals(0, guarded.loadWarmStartPerEdgeGuarded(allBad))
+		assertFalse(guarded.warmStarted)
+
+		// 4. 6T (E8 HIP->CHEST + 4 legs) and 7T (no E6/E7) topologies work cleanly across all loaders and reset
+		val est6 = newAnatColdEst()
+		est6.setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		val map6 = est6.exportOffsetsMap()
+		assertEquals(5, map6.size)
+		assertTrue(est6.loadWarmStart(map6))
+		est6.onMountingOrFullReset()
+		assertEquals(5, est6.activeEdgeCount())
+		assertEquals(5, est6.nGreenEdges())
+		assertTrue(est6.isAllGreen())
+		assertTrue(est6.isEdgeGreen(8))
+
+		val est6G = newAnatColdEst()
+		est6G.setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		assertEquals(5, est6G.loadWarmStartPerEdgeGuarded(map6))
+		est6G.onMountingOrFullReset()
+		assertEquals(5, est6G.nGreenEdges())
+
+		val est7 = newAnatColdEst()
+		est7.setActiveTopology(waist = true, leftArm = false, rightArm = false)
+		val map7 = est7.exportOffsetsMap()
+		assertEquals(6, map7.size)
+		assertTrue(est7.loadWarmStart(map7))
+		est7.onMountingOrFullReset()
+		assertEquals(6, est7.activeEdgeCount())
+		assertEquals(6, est7.nGreenEdges())
+		assertTrue(est7.isAllGreen())
+		assertFalse(est7.isEdgeGreen(6))
+		assertFalse(est7.isEdgeGreen(7))
+	}
+
+	@Test
+	fun testSolveBatchZpSvf4WarmStartSyntheticAndReal105837() {
+		// 1. Synthetic rigid-body multi-axis trajectory with known strap offsets + 1 unexcited arm (R_UA stationary -> falls back cleanly)
+		val uc = 0.19991
+		val ch = 0.19991
+		val wa = 0.18464
+		val hp = 0.041122817
+		val th = 0.41781
+		val sn = 0.50828
+		val ua = 0.31701
+		val hw = 0.26
+		val sw = 0.35
+
+		val priors = OnlineTrackerPositionEstimator.buildAnatColdPriors(uc, ch, wa, hp, th, sn, ua, hw, sw)
+		val uTrue = Array(9) { e -> priors[e].copyOf() }
+		uTrue[2][5] += 0.03
+		uTrue[4][4] -= 0.03
+		uTrue[6][2] += 0.04
+
+		val dt = 0.01
+		val nSyn = 2400 // 24 s @ 100 Hz
+		val tSyn = DoubleArray(nSyn) { it * dt }
+		val rSyn = DoubleArray(nSyn * 81)
+		val aSyn = DoubleArray(nSyn * 27)
+		val freshSyn = IntArray(nSyn) { 0x1FF }
+
+		fun computePosAt(tS: Double, rOut: DoubleArray, pOut: DoubleArray) {
+			for (k in 0 until 9) {
+				if (k == 8) {
+					// Leave R_UA stationary so minEig < 2.0 tests automatic anat_cold fallback!
+					OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rOut, k * 9)
+					continue
+				}
+				val rx = 0.55 * sin(2.6 * tS + k * 0.31)
+				val ry = 0.55 * cos(3.0 * tS + k * 0.47)
+				val rz = 0.55 * sin(3.6 * tS + k * 0.63)
+				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, k * 9)
+			}
+			pOut.fill(0.0)
+			for (ed in OnlineTrackerPositionEstimator.EDGES) {
+				val u = uTrue[ed.index]
+				val pOff = ed.parent * 9
+				val cOff = ed.child * 9
+				val ppOff = ed.parent * 3
+				val pcOff = ed.child * 3
+				for (row in 0 until 3) {
+					val rP = pOff + row * 3
+					val rC = cOff + row * 3
+					val dp = rOut[rP] * u[0] + rOut[rP + 1] * u[1] + rOut[rP + 2] * u[2]
+					val dc = rOut[rC] * u[3] + rOut[rC + 1] * u[4] + rOut[rC + 2] * u[5]
+					pOut[pcOff + row] = pOut[ppOff + row] + dp - dc
+				}
+			}
+		}
+
+		val rM = DoubleArray(81)
+		val rP = DoubleArray(81)
+		val rC = DoubleArray(81)
+		val pM = DoubleArray(27)
+		val pC = DoubleArray(27)
+		val pP = DoubleArray(27)
+		val invDt2 = 1.0 / (dt * dt)
+		for (i in 0 until nSyn) {
+			val tS = tSyn[i]
+			computePosAt(tS - dt, rM, pM)
+			computePosAt(tS + dt, rP, pP)
+			computePosAt(tS, rC, pC)
+			System.arraycopy(rC, 0, rSyn, i * 81, 81)
+			for (k in 0 until 27) {
+				aSyn[i * 27 + k] = (pP[k] - 2.0 * pC[k] + pM[k]) * invDt2
+			}
+		}
+		// Mark 3 frames of L_UA non-fresh with bogus accel to verify pre-filter masking
+		for (badIdx in intArrayOf(500, 501, 502)) {
+			freshSyn[badIdx] = freshSyn[badIdx] and (1 shl 7).inv()
+			aSyn[badIdx * 27 + 7 * 3 + 0] = 999.0
+		}
+
+		val batchSyn9 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nSyn, tSec = tSyn, rAligned = rSyn, aWorld = aSyn, freshMask = freshSyn,
+			hasWaist = true, hasLeftArm = true, hasRightArm = true,
+			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+			upperLegLen = th, lowerLegLen = sn, upperArmLen = ua,
+			hipsWidth = hw, shouldersWidth = sw,
+		)
+		assertEquals(8, batchSyn9.size)
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(batchSyn9.mapValues { it.value.toList() }))
+		// Unexcited CH->R_UA must fall back cleanly to anat_cold[7]
+		for (m in 0 until 6) {
+			assertEquals(priors[7][m], batchSyn9["CH->R_UA"]!![m], 1e-9, "Stationary CH->R_UA must fall back to anat_cold")
+		}
+		// Excited edges (e.g. HIP->L_TH, L_TH->L_SH, CH->L_UA) must recover true perturbed offsets < 1.5 cm
+		for (ed in listOf(OnlineTrackerPositionEstimator.EDGES[2], OnlineTrackerPositionEstimator.EDGES[4], OnlineTrackerPositionEstimator.EDGES[6])) {
+			val sol = batchSyn9[ed.name]!!
+			val errP = sqrt((sol[0] - uTrue[ed.index][0]) * (sol[0] - uTrue[ed.index][0]) + (sol[1] - uTrue[ed.index][1]) * (sol[1] - uTrue[ed.index][1]) + (sol[2] - uTrue[ed.index][2]) * (sol[2] - uTrue[ed.index][2]))
+			val errC = sqrt((sol[3] - uTrue[ed.index][3]) * (sol[3] - uTrue[ed.index][3]) + (sol[4] - uTrue[ed.index][4]) * (sol[4] - uTrue[ed.index][4]) + (sol[5] - uTrue[ed.index][5]) * (sol[5] - uTrue[ed.index][5]))
+			assertTrue(max(errP, errC) < 0.015, "Synthetic ${ed.name} error=${max(errP, errC) * 100.0} cm")
+		}
+
+		// Loads cleanly into 9T / 7T / 6T estimators before onMountingOrFullReset() and starts 8/8, 6/6, 5/5 GREEN!
+		val estSyn9 = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+		}
+		assertEquals(8, estSyn9.loadWarmStartDoubleArrays(batchSyn9))
+		estSyn9.onMountingOrFullReset()
+		assertEquals(8, estSyn9.nGreenEdges())
+
+		val batchSyn6 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nSyn, tSec = tSyn, rAligned = rSyn, aWorld = aSyn, freshMask = freshSyn,
+			hasWaist = false, hasLeftArm = false, hasRightArm = false,
+			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+			upperLegLen = th, lowerLegLen = sn, upperArmLen = ua,
+			hipsWidth = hw, shouldersWidth = sw,
+		)
+		assertEquals(5, batchSyn6.size)
+		assertTrue(batchSyn6.containsKey("HIP->CHEST"))
+		val estSyn6 = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+			setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		}
+		assertEquals(5, estSyn6.loadWarmStartDoubleArrays(batchSyn6))
+		estSyn6.onMountingOrFullReset()
+		assertEquals(5, estSyn6.nGreenEdges())
+
+		// 2. Real 105837 continuous post-mount segment: solveBatchZpSvf4WarmStart -> loadWarmStart -> 8/8 & 6/6 GREEN!
+		assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
+		val sl = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 144.0, 260.0, stride = 1)
+		// Keep contiguous segment with uniform reset counter (avoid yaw-reset jump inside batch filter)
+		val rcTarget = sl.rc[0]
+		val nReal = sl.t.indices.takeWhile { sl.rc[it] == rcTarget }.size
+		assertTrue(nReal > 3000, "Expected >3000 contiguous frames in 105837, got $nReal")
+		val tReal = DoubleArray(nReal) { sl.t[it] - sl.t[0] }
+		val rReal = DoubleArray(nReal * 81)
+		val aReal = DoubleArray(nReal * 27)
+		val freshReal = IntArray(nReal) { 0x1FF }
+		for (i in 0 until nReal) {
+			System.arraycopy(sl.rAdjAll[i], 0, rReal, i * 81, 81)
+			System.arraycopy(sl.aWorldAll[i], 0, aReal, i * 27, 27)
+		}
+
+		val batch9 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
+			hasWaist = true, hasLeftArm = true, hasRightArm = true,
+			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+			upperLegLen = th, lowerLegLen = sn, upperArmLen = ua,
+			hipsWidth = hw, shouldersWidth = sw,
+		)
+		assertEquals(8, batch9.size)
+		val batch9Lists = batch9.mapValues { it.value.toList() }
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(batch9Lists), "105837 9T batch warm-start must pass config validation")
+
+		val est9 = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+		}
+		assertTrue(est9.loadWarmStart(batch9Lists), "105837 9T batch warm-start must load cleanly via loadWarmStart")
+		est9.onMountingOrFullReset()
+		assertEquals(8, est9.nGreenEdges(), "105837 9T batch warm-start must start at 8/8 GREEN")
+
+		val batch7 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
+			hasWaist = true, hasLeftArm = false, hasRightArm = false,
+			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+			upperLegLen = th, lowerLegLen = sn, upperArmLen = ua,
+			hipsWidth = hw, shouldersWidth = sw,
+		)
+		assertEquals(6, batch7.size)
+		val batch7Lists = batch7.mapValues { it.value.toList() }
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(batch7Lists))
+		val est7 = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+			setActiveTopology(waist = true, leftArm = false, rightArm = false)
+		}
+		assertTrue(est7.loadWarmStart(batch7Lists), "105837 7T batch warm-start must load cleanly")
+		est7.onMountingOrFullReset()
+		assertEquals(6, est7.nGreenEdges(), "105837 7T batch warm-start must start at 6/6 GREEN")
+
+		val batch6 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
+			hasWaist = false, hasLeftArm = false, hasRightArm = false,
+			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+			upperLegLen = th, lowerLegLen = sn, upperArmLen = ua,
+			hipsWidth = hw, shouldersWidth = sw,
+		)
+		assertEquals(5, batch6.size)
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(batch6.mapValues { it.value.toList() }))
+		val est6 = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+			setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		}
+		assertEquals(5, est6.loadWarmStartDoubleArrays(batch6))
+		est6.onMountingOrFullReset()
+		assertEquals(5, est6.nGreenEdges(), "105837 6T batch warm-start must start at 5/5 GREEN")
+
+		// Verify 105837 batch solution holds 8/8 GREEN without drops on subsequent live replay (260..320 s)
+		val slPost = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 260.0, 320.0, stride = 2)
+		val p3 = DoubleArray(3)
+		for (i in 1 until slPost.t.size) {
+			if (slPost.rc[i] != slPost.rc[i - 1]) {
+				est9.onYawReset()
+				continue
+			}
+			val dtPost = (slPost.t[i] - slPost.t[i - 1]).coerceIn(1e-4, 0.10)
+			p3[0] = slPost.pHmd[i].x.toDouble()
+			p3[1] = slPost.pHmd[i].y.toDouble()
+			p3[2] = slPost.pHmd[i].z.toDouble()
+			est9.stepDirect(dtPost, slPost.aWorldAll[i], slPost.rAdjAll[i], p3)
+		}
+		println("[BatchZpSvf4 105837] nReal=$nReal, post-replay nGreen=${est9.nGreenEdges()}/8, slips=${est9.lastSnapshot.suspectedSlipEdges}")
+		assertEquals(8, est9.nGreenEdges(), "Post-apply live replay on 105837 must hold 8/8 GREEN")
+		assertTrue(est9.lastSnapshot.suspectedSlipEdges.isEmpty(), "Post-apply live replay must emit 0 false slips")
 	}
 }

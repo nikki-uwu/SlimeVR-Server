@@ -1411,4 +1411,529 @@ class ContinuousMountingCalibratorTest {
 			mgr.shutdown()
 		}
 	}
+
+	private fun makeNineImuWithHandsSkeleton(
+		includeWaist: Boolean = true,
+		includeArms: Boolean = true,
+	): Pair<HumanSkeleton, Pair<Tracker, Pair<Array<Tracker?>, Pair<Tracker, Tracker>>>> {
+		val head = Tracker(
+			device = null, id = 0, name = "HEAD",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true, hasRotation = true, isHmd = true,
+			allowReset = false, allowMounting = false, trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		val lHand = Tracker(
+			device = null, id = 10, name = "L_HAND",
+			trackerPosition = TrackerPosition.LEFT_HAND,
+			hasPosition = true, hasRotation = true,
+			allowReset = false, allowMounting = false, trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		val rHand = Tracker(
+			device = null, id = 11, name = "R_HAND",
+			trackerPosition = TrackerPosition.RIGHT_HAND,
+			hasPosition = true, hasRotation = true,
+			allowReset = false, allowMounting = false, trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		val positions = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+		val imus = Array<Tracker?>(9) { k ->
+			if (!includeWaist && k == 1) return@Array null
+			if (!includeArms && (k == 7 || k == 8)) return@Array null
+			Tracker(
+				device = null, id = k + 1, name = positions[k].name,
+				trackerPosition = positions[k],
+				hasRotation = true, hasAcceleration = true,
+				allowReset = true, allowMounting = true, trackRotDirection = false,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val all = ArrayList<Tracker>(12)
+		all.add(head)
+		all.add(lHand)
+		all.add(rHand)
+		for (t in imus) if (t != null) all.add(t)
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		skel.highRateRecorder.fallbackTrackersOverride = all
+		return skel to (head to (imus to (lHand to rHand)))
+	}
+
+	private fun rotXMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			1.0, 0.0, 0.0,
+			0.0, c, -s,
+			0.0, s, c,
+		)
+	}
+
+	private fun rotZMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, -s, 0.0,
+			s, c, 0.0,
+			0.0, 0.0, 1.0,
+		)
+	}
+
+	private fun mul3Vec(m: DoubleArray, x: Double, y: Double, z: Double): DoubleArray = doubleArrayOf(
+		m[0] * x + m[1] * y + m[2] * z,
+		m[3] * x + m[4] * y + m[5] * z,
+		m[6] * x + m[7] * y + m[8] * z,
+	)
+
+	@Test
+	fun testBentElbowHandXyzFallbackControllerAndOpticalHtWithCorruptRotAndTeleports() {
+		val truePhiDeg = doubleArrayOf(20.0, -35.0, 50.0, -25.0, 45.0, -60.0, 30.0, 42.0, -55.0)
+		val driftDeg = doubleArrayOf(-20.0, 35.0, -50.0, 25.0, -45.0, 60.0, -30.0, -42.0, 55.0)
+		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
+		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
+		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
+		val dt = 0.02
+
+		val headShift = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val neckLen = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val shWidth = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+		val shDist = 0.08
+		val lUa = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble()
+		val lLa = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_ARM]!!.toDouble()
+
+		for (isController in booleanArrayOf(true, false)) {
+			val dHand = if (isController) lLa + 0.11 else lLa
+			val (skel, bundle) = makeNineImuWithHandsSkeleton()
+			val (head, rest) = bundle
+			val (imus, hands) = rest
+			val (lHand, rHand) = hands
+			val cal = ContinuousMountingCalibrator()
+			var t = 0.0
+			cal.start(0L)
+
+			fun stepPose(
+				tpDeg: Double,
+				thDeg: Double,
+				lUaPitchDeg: Double,
+				lUaRollDeg: Double,
+				lUaYawDeg: Double,
+				lFlexDeg: Double,
+				rUaPitchDeg: Double,
+				rUaRollDeg: Double,
+				rUaYawDeg: Double,
+				rFlexDeg: Double,
+				stepIdx: Int,
+			) {
+				val hp = doubleArrayOf(0.0, 1.60 - 0.30 * sin(thDeg * DEG_TO_RAD).coerceAtLeast(0.0), 0.0)
+				head.position = Vector3(hp[0].toFloat(), hp[1].toFloat(), hp[2].toFloat())
+				head.setRotation(Quaternion.IDENTITY)
+				val pNk = doubleArrayOf(hp[0], hp[1] - neckLen, hp[2] + headShift)
+
+				val rChSeg = rotXMat(-tpDeg * DEG_TO_RAD)
+				val rUaL = mul3(rotYMat(lUaYawDeg * DEG_TO_RAD), mul3(rotXMat(lUaPitchDeg * DEG_TO_RAD), rotZMat(lUaRollDeg * DEG_TO_RAD)))
+				val rUaR = mul3(rotYMat(rUaYawDeg * DEG_TO_RAD), mul3(rotXMat(rUaPitchDeg * DEG_TO_RAD), rotZMat(rUaRollDeg * DEG_TO_RAD)))
+				val rLaL = mul3(rUaL, rotXMat(lFlexDeg * DEG_TO_RAD))
+				val rLaR = mul3(rUaR, rotXMat(rFlexDeg * DEG_TO_RAD))
+
+				val pShLOff = mul3Vec(rChSeg, -0.5 * shWidth, -shDist, 0.0)
+				val pShROff = mul3Vec(rChSeg, +0.5 * shWidth, -shDist, 0.0)
+				val elVecL = mul3Vec(rUaL, 0.0, -lUa, 0.0)
+				val elVecR = mul3Vec(rUaR, 0.0, -lUa, 0.0)
+				val faVecL = mul3Vec(rLaL, 0.0, -dHand, 0.0)
+				val faVecR = mul3Vec(rLaR, 0.0, -dHand, 0.0)
+
+				var lhx = pNk[0] + pShLOff[0] + elVecL[0] + faVecL[0]
+				var lhy = pNk[1] + pShLOff[1] + elVecL[1] + faVecL[1]
+				var lhz = pNk[2] + pShLOff[2] + elVecL[2] + faVecL[2]
+				var rhx = pNk[0] + pShROff[0] + elVecR[0] + faVecR[0]
+				var rhy = pNk[1] + pShROff[1] + elVecR[1] + faVecR[1]
+				var rhz = pNk[2] + pShROff[2] + elVecR[2] + faVecR[2]
+
+				// Inject > 5 cm optical teleports every 10th sample during motion
+				if (stepIdx >= 150 && stepIdx % 10 == 3) {
+					lhx += 0.25
+					lhy += 0.18
+					rhx -= 0.22
+					rhz += 0.30
+				}
+				lHand.position = Vector3(lhx.toFloat(), lhy.toFloat(), lhz.toFloat())
+				rHand.position = Vector3(rhx.toFloat(), rhy.toFloat(), rhz.toFloat())
+				// Corrupt handRot wildly to verify XYZ-only ignores handRot
+				val qCorruptL = EulerAngles(EulerOrder.YZX, (3.7 * t).toFloat(), (-5.1 * t).toFloat(), (2.9 * t).toFloat()).toQuaternion().unit()
+				val qCorruptR = EulerAngles(EulerOrder.YZX, (-4.3 * t).toFloat(), (6.2 * t).toFloat(), (-3.1 * t).toFloat()).toQuaternion().unit()
+				lHand.setRotation(qCorruptL)
+				rHand.setRotation(qCorruptR)
+
+				for (k in 0 until 9) {
+					val rSeg = when {
+						k in 0..2 -> rChSeg
+						k == 3 || k == 4 -> rotXMat(thDeg * DEG_TO_RAD)
+						k == 5 || k == 6 -> rotXMat(-0.5 * thDeg * DEG_TO_RAD)
+						k == 7 -> rUaL
+						else -> rUaR
+					}
+					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
+					imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k]!!.setAcceleration(Vector3.NULL)
+				}
+				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
+				t += dt
+			}
+
+			var sIdx = 0
+			// 1. Settling + standing (2.5 s)
+			for (i in 0 until 125) {
+				stepPose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, sIdx++)
+			}
+			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+
+			// 2. Squat (3.0 s) with arms completely STILL so TiltSVD leaves arms unconfident
+			for (i in 0 until 150) {
+				val s = sin(PI * i / 150.0)
+				stepPose(38.0 * s, 55.0 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, sIdx++)
+			}
+
+			// 3. Multi-axis bent-elbow curls/swings (5.0 s): isotropic 3D motion -> TiltSVD planarity < 3.5 -> p_hand XYZ fallback triggers!
+			for (i in 0 until 250) {
+				val u = i / 250.0
+				val ph1 = 2.0 * PI * 2.0 * u
+				val ph2 = 2.0 * PI * 3.0 * u
+				val lPitch = 28.0 * sin(ph1)
+				val lRoll = -26.0 * (1.0 - cos(ph2)) * 0.5 - 12.0
+				val lYaw = 20.0 * cos(ph1)
+				val lFlex = 95.0 + 20.0 * sin(ph2)
+				val rPitch = 28.0 * cos(ph1)
+				val rRoll = +26.0 * (1.0 - cos(ph2)) * 0.5 + 12.0
+				val rYaw = -20.0 * sin(ph1)
+				val rFlex = 95.0 + 20.0 * cos(ph2)
+				stepPose(0.0, 0.0, lPitch, lRoll, lYaw, lFlex, rPitch, rRoll, rYaw, rFlex, sIdx++)
+			}
+
+			val outcome = cal.stopAndApply(skel)
+			assertTrue(outcome.valid)
+			assertEquals(0, cal.bufferedFrameCount)
+			assertTrue(outcome.confident[7], "L_UA must recover via bent-elbow p_hand fallback (controller=$isController)")
+			assertTrue(outcome.confident[8], "R_UA must recover via bent-elbow p_hand fallback (controller=$isController)")
+			val errs = evalYawErrDeg(outcome.phiRad, outcome.qRawStand, rmTrue)
+			val lErr = abs(errs[7])
+			val rErr = abs(errs[8])
+			println("[BentElbowHandFallback controller=$isController] L_UA err=${"%.2f".format(lErr)} deg, R_UA err=${"%.2f".format(rErr)} deg, peakTilt=${outcome.peakTiltDeg[7]}/${outcome.peakTiltDeg[8]}, plan=${outcome.planarity[7]}/${outcome.planarity[8]}")
+			assertTrue(lErr < 3.5, "L_UA mounting error must be < 3.5 deg (controller=$isController), got $lErr deg")
+			assertTrue(rErr < 3.5, "R_UA mounting error must be < 3.5 deg (controller=$isController), got $rErr deg")
+		}
+	}
+
+	@Test
+	fun testCollinearAndStraightArmCurlsBelow60DegStrictlyRejected() {
+		val truePhiDeg = doubleArrayOf(15.0, -20.0, 30.0, -30.0, 40.0, -50.0, 25.0, 48.0, -52.0)
+		val driftDeg = DoubleArray(9) { -truePhiDeg[it] }
+		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
+		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
+		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
+		val dt = 0.02
+
+		val headShift = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val neckLen = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val shWidth = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+		val shDist = 0.08
+		val lUa = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble()
+		val lLa = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_ARM]!!.toDouble()
+
+		val (skel, bundle) = makeNineImuWithHandsSkeleton()
+		val (head, rest) = bundle
+		val (imus, hands) = rest
+		val (lHand, rHand) = hands
+		val cal = ContinuousMountingCalibrator()
+		var t = 0.0
+		cal.start(0L)
+
+		fun feedFrame(tpDeg: Double, thDeg: Double, uaTiltDeg: Double, flexDeg: Double) {
+			val hp = doubleArrayOf(0.0, 1.60 - 0.30 * sin(thDeg * DEG_TO_RAD).coerceAtLeast(0.0), 0.0)
+			head.position = Vector3(hp[0].toFloat(), hp[1].toFloat(), hp[2].toFloat())
+			head.setRotation(Quaternion.IDENTITY)
+			val pNk = doubleArrayOf(hp[0], hp[1] - neckLen, hp[2] + headShift)
+
+			val rChSeg = rotXMat(-tpDeg * DEG_TO_RAD)
+			val rUa = rotXMat(uaTiltDeg * DEG_TO_RAD)
+			val rLa = mul3(rUa, rotXMat(flexDeg * DEG_TO_RAD))
+
+			val pShLOff = mul3Vec(rChSeg, -0.5 * shWidth, -shDist, 0.0)
+			val pShROff = mul3Vec(rChSeg, +0.5 * shWidth, -shDist, 0.0)
+			val elVec = mul3Vec(rUa, 0.0, -lUa, 0.0)
+			val faVec = mul3Vec(rLa, 0.0, -lLa, 0.0)
+
+			lHand.position = Vector3(
+				(pNk[0] + pShLOff[0] + elVec[0] + faVec[0]).toFloat(),
+				(pNk[1] + pShLOff[1] + elVec[1] + faVec[1]).toFloat(),
+				(pNk[2] + pShLOff[2] + elVec[2] + faVec[2]).toFloat(),
+			)
+			rHand.position = Vector3(
+				(pNk[0] + pShROff[0] + elVec[0] + faVec[0]).toFloat(),
+				(pNk[1] + pShROff[1] + elVec[1] + faVec[1]).toFloat(),
+				(pNk[2] + pShROff[2] + elVec[2] + faVec[2]).toFloat(),
+			)
+			for (k in 0 until 9) {
+				val rSeg = when {
+					k in 0..2 -> rChSeg
+					k == 3 || k == 4 -> rotXMat(thDeg * DEG_TO_RAD)
+					k == 5 || k == 6 -> rotXMat(-0.5 * thDeg * DEG_TO_RAD)
+					else -> rUa
+				}
+				val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
+				imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+				imus[k]!!.setAcceleration(Vector3.NULL)
+			}
+			cal.tickFromSkeleton(skel, (t * 1e9).toLong())
+			t += dt
+		}
+
+		// Stand + Squat (arms completely straight down)
+		for (i in 0 until 125) feedFrame(0.0, 0.0, 0.0, 0.0)
+		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+		for (i in 0 until 150) {
+			val s = sin(PI * i / 150.0)
+			feedFrame(38.0 * s, 55.0 * s, 0.0, 0.0)
+		}
+		// Shallow < 60 deg curls (flex 0..52 deg, upper arm near vertical <= 8 deg) -> MUST strictly reject!
+		for (i in 0 until 200) {
+			val s = abs(sin(2.0 * PI * i / 100.0))
+			feedFrame(0.0, 0.0, 8.0 * s, 52.0 * s)
+		}
+
+		val out = cal.stopAndApply(skel)
+		assertTrue(out.valid, "Torso and legs should still solve")
+		assertFalse(out.confident[7], "< 60 deg collinear/straight-arm curl MUST be rejected for L_UA")
+		assertFalse(out.confident[8], "< 60 deg collinear/straight-arm curl MUST be rejected for R_UA")
+		assertEquals(7, out.result.appliedCount)
+	}
+
+	@Test
+	fun testCleanTiltSvdSkiSweepsNeverDegradedByHandFallback() {
+		// 1. Synthetic clean forward TiltSVD ski sweep with offset/perturbed hand positions -> ZERO change vs no-hand solve!
+		val truePhiDeg = doubleArrayOf(25.0, -40.0, 65.0, -35.0, 50.0, -70.0, 35.0, 40.0, -45.0)
+		val driftDeg = DoubleArray(9) { -truePhiDeg[it] }
+		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
+		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
+		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
+		val dt = 0.02
+
+		fun runSynthSki(withHands: Boolean): ContinuousMountingCalibrator.SolveOutcome {
+			val (skel, bundle) = makeNineImuWithHandsSkeleton()
+			val (head, rest) = bundle
+			val (imus, hands) = rest
+			val (lHand, rHand) = hands
+			if (!withHands) {
+				lHand.status = TrackerStatus.DISCONNECTED
+				rHand.status = TrackerStatus.DISCONNECTED
+			}
+			val cal = ContinuousMountingCalibrator()
+			cal.start(0L)
+			var t = 0.0
+			for (i in 0 until 275) {
+				val s = if (i < 125) 0.0 else sin(PI * (i - 125) / 150.0)
+				val tp = 38.0 * s
+				val th = 55.0 * s
+				val armP = 48.0 * s
+				head.position = Vector3(0f, (1.60 - 0.30 * s).toFloat(), 0f)
+				head.setRotation(Quaternion.IDENTITY)
+				if (withHands) {
+					// Deliberately supply awkward laterally biased bent-hand positions; TiltSVD preservation MUST ignore them!
+					lHand.position = Vector3(-0.35f, (1.20 - 0.15 * s).toFloat(), (-0.45 * s).toFloat())
+					rHand.position = Vector3(+0.35f, (1.20 - 0.15 * s).toFloat(), (-0.45 * s).toFloat())
+				}
+				for (k in 0 until 9) {
+					val rSeg = when {
+						k in 0..2 -> rotXMat(-tp * DEG_TO_RAD)
+						k == 3 || k == 4 -> rotXMat(th * DEG_TO_RAD)
+						k == 5 || k == 6 -> rotXMat(-0.5 * th * DEG_TO_RAD)
+						else -> rotXMat(armP * DEG_TO_RAD)
+					}
+					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
+					imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k]!!.setAcceleration(Vector3.NULL)
+				}
+				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
+				t += dt
+			}
+			return cal.stopAndSolve()
+		}
+
+		val outNoHands = runSynthSki(withHands = false)
+		val outWithHands = runSynthSki(withHands = true)
+		assertTrue(outNoHands.confident[7] && outNoHands.confident[8])
+		assertTrue(outWithHands.confident[7] && outWithHands.confident[8])
+		assertEquals(outNoHands.phiRad[7], outWithHands.phiRad[7], 1e-6, "Clean TiltSVD L_UA must NEVER be altered by p_hand")
+		assertEquals(outNoHands.phiRad[8], outWithHands.phiRad[8], 1e-6, "Clean TiltSVD R_UA must NEVER be altered by p_hand")
+
+		// 2. Real 105837 & 095834 ski-sweep captures WITH real controller hand XYZ wired from slimebin -> identical All-9 MAE & arms!
+		val specs = listOf(
+			Triple(REAL_SLIMEBIN_105837, Triple(138.13, 143.12, 3), 137.4..145.6),
+			Triple(REAL_SLIMEBIN_095834, Triple(115.33, 119.80, 7), 114.6..121.4),
+		)
+		for ((file, meta, range) in specs) {
+			org.junit.jupiter.api.Assumptions.assumeTrue(file.exists(), "Local recording not present: ${file.path}")
+			val (_, tMnt, rcPost) = meta
+			val sess = loadSlimebin50Hz(file)
+			val rmGt = extractGroundTruthRMount(sess, tMnt, rcPost)
+
+			val bytes = file.readBytes()
+			val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+			val recBytes = 776
+			val nTotal = (bytes.size - 32) / recBytes
+			val t0Ns = bb.getLong(32)
+			val tStartSec = range.start - 1.05
+
+			fun runReal(withHands: Boolean): ContinuousMountingCalibrator.SolveOutcome {
+				val (skel, bundle) = makeNineImuWithHandsSkeleton()
+				val (head, rest) = bundle
+				val (imus, hands) = rest
+				val (lHand, rHand) = hands
+				if (!withHands) {
+					lHand.status = TrackerStatus.DISCONNECTED
+					rHand.status = TrackerStatus.DISCONNECTED
+				}
+				val cal = ContinuousMountingCalibrator()
+				cal.start((tStartSec * 1e9).toLong())
+				var lastKeep = -1e9
+				for (f in 0 until nTotal) {
+					val base = 32 + f * recBytes
+					val ts = (bb.getLong(base) - t0Ns) * 1e-9
+					if (ts < tStartSec || ts > range.endInclusive) continue
+					if (ts < lastKeep) continue
+					lastKeep = ts + 0.0195
+					val flags = bb.getInt(base + 16)
+					head.position = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
+					head.setRotation(Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit())
+					if (withHands) {
+						val lOk = (flags and (1 shl 13)) != 0
+						val rOk = (flags and (1 shl 14)) != 0
+						lHand.status = if (lOk) TrackerStatus.OK else TrackerStatus.DISCONNECTED
+						rHand.status = if (rOk) TrackerStatus.OK else TrackerStatus.DISCONNECTED
+						lHand.position = Vector3(bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64))
+						rHand.position = Vector3(bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96))
+					}
+					for (k in 0 until 9) {
+						val o = base + 120 + k * 48
+						val qRawK = Quaternion(bb.getFloat(o + 12), bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8)).unit()
+						imus[k]!!.setRotation(qRawK)
+						val aWorld = Vector3(bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40))
+						imus[k]!!.setAcceleration(qRawK.inv().sandwich(aWorld))
+					}
+					cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
+				}
+				return cal.stopAndApply(skel)
+			}
+
+			val noH = runReal(false)
+			val withH = runReal(true)
+			assertEquals(9, withH.result.appliedCount)
+			assertEquals(noH.phiRad[7], withH.phiRad[7], 1e-6, "${file.name} L_UA degraded by hand fallback")
+			assertEquals(noH.phiRad[8], withH.phiRad[8], 1e-6, "${file.name} R_UA degraded by hand fallback")
+			val all9Mae = evalYawErrDeg(withH.phiRad, withH.qRawStand, rmGt).map { abs(it) }.average()
+			assertTrue(all9Mae < 1.5, "${file.name} All-9 MAE with hands must stay < 1.5 deg, got $all9Mae")
+		}
+	}
+
+	@Test
+	fun testSolvedStrapWarmStartLoadsAndProducesImmediateAllGreenAfterReset() {
+		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
+		// Capture 105837 squat [137.4..145.6] + real walk [222.5..255.0] with true world accelerations
+		val fullAll = loadSlimebinFullRateSlice(REAL_SLIMEBIN_105837, 136.0, 260.0, stride = 1)
+		val standIdx = fullAll.t.indices.filter { fullAll.t[it] in 137.4..138.8 }
+		val squatIdx = fullAll.t.indices.filter { fullAll.t[it] in 139.0..145.6 }
+		val walkIdx = fullAll.t.indices.filter { fullAll.t[it] in 222.5..255.0 }
+
+		for (is7Tracker6Edge in booleanArrayOf(false, true)) {
+			val includeArms = !is7Tracker6Edge
+			val expectedEdges = if (is7Tracker6Edge) 6 else 8
+			val (skel, bundle) = makeNineImuWithHandsSkeleton(includeWaist = true, includeArms = includeArms)
+			val (head, rest) = bundle
+			val (imus, hands) = rest
+			hands.first.status = TrackerStatus.DISCONNECTED
+			hands.second.status = TrackerStatus.DISCONNECTED
+
+			val strap = OnlineTrackerPositionEstimator().apply {
+				setNominalPriorsFromSkeleton(skel)
+				setActiveTopology(waist = true, leftArm = includeArms, rightArm = includeArms)
+			}
+			val cal = ContinuousMountingCalibrator()
+			var tNs = 1_000_000_000L
+			val stepNs = 6_172_840L // ~162 Hz
+			cal.start(tNs)
+
+			fun feedRawIdx(idx: Int) {
+				head.position = Vector3(fullAll.hmdPos[idx][0], fullAll.hmdPos[idx][1], fullAll.hmdPos[idx][2])
+				head.setRotation(Quaternion(fullAll.hmdRot[idx][3], fullAll.hmdRot[idx][0], fullAll.hmdRot[idx][1], fullAll.hmdRot[idx][2]).unit())
+				head.dataTick()
+				for (k in 0 until 9) {
+					val tr = imus[k] ?: continue
+					val qo = k * 4
+					val ao = k * 3
+					val qRawK = Quaternion(fullAll.qRaw[idx][qo + 3], fullAll.qRaw[idx][qo], fullAll.qRaw[idx][qo + 1], fullAll.qRaw[idx][qo + 2]).unit()
+					tr.setRotation(qRawK)
+					val aWorld = Vector3(fullAll.aRaw[idx][ao], fullAll.aRaw[idx][ao + 1], fullAll.aRaw[idx][ao + 2])
+					tr.setAcceleration(qRawK.inv().sandwich(aWorld))
+					tr.dataTick()
+				}
+				cal.tickFromSkeleton(skel, tNs)
+				tNs += stepNs
+			}
+
+			// 1. Settling + standing
+			var kPad = 0
+			while (cal.state != ContinuousMountingCalibrator.State.CAPTURING && kPad < 600) {
+				val idx = if (kPad < standIdx.size) standIdx[kPad] else standIdx.last()
+				feedRawIdx(idx)
+				kPad++
+			}
+			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+			// 2. Squat + walk
+			for (idx in squatIdx) feedRawIdx(idx)
+			for (idx in walkIdx) feedRawIdx(idx)
+
+			val outcome = cal.stopAndApply(skel, strap)
+			assertTrue(outcome.valid)
+			val ws = outcome.solvedStrapWarmStart
+			assertNotNull(ws, "solvedStrapWarmStart must be exported when capture has real motion")
+			assertEquals(expectedEdges, ws!!.size, "Expected $expectedEdges active edges in solvedStrapWarmStart")
+
+			// Calling onMountingOrFullReset() must immediately mark all active edges GREEN (8/8 or 6/6)
+			strap.onMountingOrFullReset(skel)
+			assertEquals(expectedEdges, strap.nGreenEdges(), "Expected immediate $expectedEdges/$expectedEdges GREEN after onMountingOrFullReset()")
+			assertTrue(strap.isAllGreen())
+
+			// Also verify post-mounting walk frames verify cleanly without dropping GREEN
+			for (idx in walkIdx.take(1500)) {
+				head.position = Vector3(fullAll.hmdPos[idx][0], fullAll.hmdPos[idx][1], fullAll.hmdPos[idx][2])
+				head.setRotation(Quaternion(fullAll.hmdRot[idx][3], fullAll.hmdRot[idx][0], fullAll.hmdRot[idx][1], fullAll.hmdRot[idx][2]).unit())
+				head.dataTick()
+				for (k in 0 until 9) {
+					val tr = imus[k] ?: continue
+					val qo = k * 4
+					val ao = k * 3
+					val qRawK = Quaternion(fullAll.qRaw[idx][qo + 3], fullAll.qRaw[idx][qo], fullAll.qRaw[idx][qo + 1], fullAll.qRaw[idx][qo + 2]).unit()
+					tr.setRotation(qRawK)
+					val aWorld = Vector3(fullAll.aRaw[idx][ao], fullAll.aRaw[idx][ao + 1], fullAll.aRaw[idx][ao + 2])
+					tr.setAcceleration(qRawK.inv().sandwich(aWorld))
+					tr.dataTick()
+				}
+				strap.updateFromSkeleton(skel, tNs)
+				tNs += stepNs
+			}
+			assertEquals(expectedEdges, strap.nGreenEdges(), "Post-mounting verification must keep all $expectedEdges/$expectedEdges GREEN")
+		}
+	}
 }
