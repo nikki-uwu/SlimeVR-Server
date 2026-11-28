@@ -336,4 +336,42 @@ class HighRateRecorderTest {
 		assertEquals(HighRateRecorder.HEADER_BYTES + 25L * HighRateRecorder.RECORD_BYTES, size)
 		assertTrue(abs(size - (32L + 25L * 776L)) == 0L)
 	}
+
+	@Test
+	fun testResolveOutputDirAndAutoCreateNestedDir(@TempDir tempDir: File) {
+		assertEquals(HighRateRecorder.DEFAULT_OUTPUT_DIR, HighRateRecorder.resolveOutputDir(null))
+		assertEquals(HighRateRecorder.DEFAULT_OUTPUT_DIR, HighRateRecorder.resolveOutputDir(""))
+		assertEquals(HighRateRecorder.DEFAULT_OUTPUT_DIR, HighRateRecorder.resolveOutputDir("   \t  "))
+
+		val nestedDir = File(tempDir, "portable_unpacked/sub/recordings")
+		assertFalse(nestedDir.exists())
+		val resolved = HighRateRecorder.resolveOutputDir("  ${nestedDir.absolutePath}  ")
+		assertEquals(nestedDir.absolutePath, resolved.absolutePath)
+
+		val (hpm, tr) = buildRig()
+		val sk = hpm.skeleton
+		val rec = HighRateRecorder(sk, outputDir = resolved, autoWatchTrigger = false)
+		assertEquals(resolved, rec.outputDir)
+
+		val binFile = rec.startRecording()
+		assertTrue(nestedDir.isDirectory, "Recorder must create missing parent directories automatically")
+		assertEquals(nestedDir.absolutePath, binFile.parentFile.absolutePath)
+
+		tr[TrackerPosition.CHEST]!!.dataTick()
+		sk.updateBones()
+		rec.capturePrePip()
+		assertTrue(rec.capturePostPose(nowNsOverride = 1_000_000_000L, forceEmit = true))
+		rec.onResetEvent("yaw", "unit-test")
+
+		val written = rec.stopRecording()
+		assertEquals(1L, written)
+		assertTrue(
+			binFile.isFile &&
+				binFile.length() == (HighRateRecorder.HEADER_BYTES + HighRateRecorder.RECORD_BYTES).toLong(),
+		)
+		val metaFile = File(nestedDir, binFile.nameWithoutExtension + ".meta.json")
+		val resetsFile = File(nestedDir, binFile.nameWithoutExtension + "_resets.jsonl")
+		assertTrue(metaFile.isFile && metaFile.length() > 0L)
+		assertTrue(resetsFile.isFile && resetsFile.readText(Charsets.UTF_8).contains("\"type\":\"yaw\""))
+	}
 }

@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class HighRateRecorder(
 	private val skeleton: HumanSkeleton,
-	private val outputDir: File = DEFAULT_OUTPUT_DIR,
+	val outputDir: File = resolveOutputDir(),
 	autoWatchTrigger: Boolean = (skeleton.humanPoseManager.server != null),
 ) {
 	companion object {
@@ -61,7 +61,17 @@ class HighRateRecorder(
 		/** Heartbeat fallback if sensors are momentarily quiet (40 ms = 25 Hz). */
 		const val MAX_IDLE_INTERVAL_NS = 40_000_000L
 
+		const val ENV_RECORDER_DIR = "SLIMEVR_RECORDER_DIR"
 		val DEFAULT_OUTPUT_DIR = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate")
+
+		/**
+		 * Resolves the recorder output directory from [envValue] (defaults to
+		 * `SLIMEVR_RECORDER_DIR`), falling back to [DEFAULT_OUTPUT_DIR] when unset or blank.
+		 */
+		fun resolveOutputDir(envValue: String? = System.getenv(ENV_RECORDER_DIR)): File {
+			val trimmed = envValue?.trim()
+			return if (!trimmed.isNullOrEmpty()) File(trimmed) else DEFAULT_OUTPUT_DIR
+		}
 
 		val NATIVE_NAMES = arrayOf("HEAD", "LEFT_HAND", "RIGHT_HAND")
 		val IMU_NAMES = arrayOf(
