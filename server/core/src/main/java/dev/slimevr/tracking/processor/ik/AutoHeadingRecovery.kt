@@ -1357,6 +1357,15 @@ class AutoHeadingRecovery(
 	var pausedForTracking: Boolean = false
 		private set
 
+	@Volatile
+	var seatedDriftEnabled: Boolean = true
+
+	@Volatile
+	var hmdStabilizing: Boolean = false
+		private set
+
+	val seatedLyingDrift: SeatedLyingDriftEstimator = SeatedLyingDriftEstimator()
+
 	// Non-feedback applied yaw state (degrees & radians) updated at <= 0.5 deg/s
 	private val appliedYawDeg = DoubleArray(NUM_IMUS)
 	private val appliedYawRad = FloatArray(NUM_IMUS)
@@ -1507,6 +1516,25 @@ class AutoHeadingRecovery(
 	private val cachedYawQuatW = FloatArray(NUM_IMUS) { 1f }
 	private val cachedYawQuatY = FloatArray(NUM_IMUS)
 
+	// Pre-allocated scratch arrays for zero-allocation SeatedLyingDriftEstimator stepping
+	private val sdRawQx = DoubleArray(NUM_IMUS)
+	private val sdRawQy = DoubleArray(NUM_IMUS)
+	private val sdRawQz = DoubleArray(NUM_IMUS)
+	private val sdRawQw = DoubleArray(NUM_IMUS)
+	private val sdAccNorm = DoubleArray(NUM_IMUS)
+	private val sdFresh = BooleanArray(NUM_IMUS)
+	private val sdAdjYawDeg = DoubleArray(NUM_IMUS)
+	private val sdAdjUpY = DoubleArray(NUM_IMUS)
+	private val sdCurApplied = DoubleArray(NUM_IMUS)
+	private val sdDeltaAppliedDeg = DoubleArray(NUM_IMUS)
+	private val sdRAdjTmp = DoubleArray(9)
+	private var lastSeatedTickNs: Long = 0L
+	private var bodyNonUprightAccumS: Double = 0.0
+
+	@Volatile
+	private var wasInSeatedMode: Boolean = false
+	private var pendingSeatedSyncDeg: Double = 0.0
+
 	@Volatile
 	var lastSnapshot: HeadingSnapshot = buildSnapshot()
 		private set
@@ -1564,6 +1592,31 @@ class AutoHeadingRecovery(
 	fun isSidewaysGaze(): Boolean = enabled && !pausedForCalibration && liveCoupling.sidewaysGaze
 
 	fun getAppliedYawDegCopy(): DoubleArray = appliedYawDeg.copyOf()
+
+	fun getSeatedDriftTelemetry(): SeatedLyingDriftEstimator.SeatedDriftTelemetry = seatedLyingDrift.getTelemetry()
+
+	fun getLatestSeatedDriftTelemetry(): SeatedLyingDriftEstimator.SeatedDriftTelemetry = seatedLyingDrift.latestTelemetry
+
+	fun setSeatedDriftEnabledState(enable: Boolean) {
+		seatedDriftEnabled = enable
+		seatedLyingDrift.enabled = enabled && enable
+		if (!enable) {
+			wasInSeatedMode = false
+			pendingSeatedSyncDeg = 0.0
+		}
+	}
+
+	fun onHmdStabilizing(isStabilizing: Boolean) {
+		val changed = (hmdStabilizing != isStabilizing)
+		hmdStabilizing = isStabilizing
+		if (changed) {
+			lastMheNs = 0L
+			if (isStabilizing) {
+				last5HzNs = 0L
+				last25HzNs = 0L
+			}
+		}
+	}
 
 	fun startWorker() {
 		if (net == null) return
@@ -1640,60 +1693,103 @@ class AutoHeadingRecovery(
 		liveCoupling = dst
 	}
 
-	/**
-	 * Called on any user reset (Full / Yaw / Mounting):
-	 * Immediately zeroes applied yaw offset and clears rolling windows + SVF4 baseline lock.
-	 */
-	fun onUserReset() {
-		synchronized(ringLock) {
-			ring5Write = 0
-			ring5Count = 0
-			ring5Gen++
-			monotonic5HzTicks = 0L
-			ring25Write = 0
-			ring25Count = 0
-			calLocked = false
-			calEdgeLocked.fill(false)
-			calChLocked = false
-			calN25Locked = 0
-			calEdgeYaw.fill(0.0)
-			calEdgeInfo.fill(0.0)
-			calChYaw = 0.0
-			calChInfo = 0.0
-			calAcRms = 0.0
-			elapsedSinceResetS = 0.0
-			targetSafeDeg.fill(0.0)
-			appliedYawDeg.fill(0.0)
-			appliedYawRad.fill(0f)
-			lastOriObsDeg.fill(0.0)
-			lastSvfObsDeg.fill(0.0)
-			lastUprightFrac = 0.0
-			lastSvfBandOk = false
-			motionSinceLastInfer = true
-			hasEvaluatedSinceReset = false
-			hasPrev5HzMotionSample = false
-			lastSvfVetoClockS.fill(-1e9)
-			hasHmdStandAnchor = false
-			nonUprightAccumS = 0.0
-			lastNonUpDurS = 0.0
-			hadNonUprightStretch = false
-			recentPostureHold = false
-			standSeenClockS = Double.NaN
-			publishControlLocked()
-			publishCouplingLocked(null, null, false, false, false, false)
-		}
+	private fun clearAutoHeadingCoreLocked() {
+		ring5Write = 0
+		ring5Count = 0
+		ring5Gen++
+		monotonic5HzTicks = 0L
+		ring25Write = 0
+		ring25Count = 0
+		calLocked = false
+		calEdgeLocked.fill(false)
+		calChLocked = false
+		calN25Locked = 0
+		calEdgeYaw.fill(0.0)
+		calEdgeInfo.fill(0.0)
+		calChYaw = 0.0
+		calChInfo = 0.0
+		calAcRms = 0.0
+		elapsedSinceResetS = 0.0
+		targetSafeDeg.fill(0.0)
+		appliedYawDeg.fill(0.0)
+		appliedYawRad.fill(0f)
+		lastOriObsDeg.fill(0.0)
+		lastSvfObsDeg.fill(0.0)
+		lastUprightFrac = 0.0
+		lastSvfBandOk = false
+		motionSinceLastInfer = true
+		hasEvaluatedSinceReset = false
+		hasPrev5HzMotionSample = false
+		lastSvfVetoClockS.fill(-1e9)
+		hasHmdStandAnchor = false
+		nonUprightAccumS = 0.0
+		lastNonUpDurS = 0.0
+		hadNonUprightStretch = false
+		recentPostureHold = false
+		standSeenClockS = Double.NaN
+		publishControlLocked()
+		publishCouplingLocked(null, null, false, false, false, false)
+	}
+
+	private fun clearSeatedTickClocks() {
 		last5HzNs = 0L
 		last25HzNs = 0L
 		lastMheNs = 0L
 		lastStandTickNs = 0L
+		lastSeatedTickNs = 0L
+		bodyNonUprightAccumS = 0.0
+		wasInSeatedMode = false
+		pendingSeatedSyncDeg = 0.0
+	}
+
+	/**
+	 * Full cold reset: clears AutoHeading state AND wipes learned seated 3D PCB RLS biases.
+	 */
+	fun onFullReset() {
+		synchronized(ringLock) {
+			clearAutoHeadingCoreLocked()
+		}
+		seatedLyingDrift.onFullReset()
+		clearSeatedTickClocks()
 		lastSnapshot = buildSnapshot()
+	}
+
+	/**
+	 * Yaw reset: clears applied yaw and rolling buffers while preserving learned seated 3D PCB biases.
+	 */
+	fun onYawReset() {
+		synchronized(ringLock) {
+			clearAutoHeadingCoreLocked()
+		}
+		seatedLyingDrift.onYawReset()
+		clearSeatedTickClocks()
+		lastSnapshot = buildSnapshot()
+	}
+
+	/**
+	 * Mounting reset: clears applied yaw and rolling buffers while preserving pre-mounting 3D PCB biases.
+	 */
+	fun onMountingReset() {
+		synchronized(ringLock) {
+			clearAutoHeadingCoreLocked()
+		}
+		seatedLyingDrift.onMountingReset()
+		clearSeatedTickClocks()
+		lastSnapshot = buildSnapshot()
+	}
+
+	/**
+	 * Called on backward-compatible cold user reset: delegates to [onFullReset].
+	 */
+	fun onUserReset() {
+		onFullReset()
 	}
 
 	/**
 	 * Called when [HmdRecenterGuard] applies a playspace world-Y yaw shift to all IMUs:
 	 * flushes the rolling 5 Hz / 25 Hz step discontinuity cleanly so neither SVF4 nor TinyOri
 	 * sees a fake teleport impulse, holds [targetSafeDeg] at current [appliedYawDeg] during refill,
-	 * and keeps [monotonic5HzTicks] monotonic so veto / stand-up timers never rewind.
+	 * keeps [monotonic5HzTicks] monotonic, and Schur-marginalizes `c_0` on [seatedLyingDrift].
 	 */
 	fun onPlayspaceYawShift() {
 		synchronized(ringLock) {
@@ -1710,8 +1806,14 @@ class AutoHeadingRecovery(
 			publishControlLocked()
 			publishCouplingLocked(null, null, false, calLocked, false, false)
 		}
+		seatedLyingDrift.onRecenterShift()
 		last5HzNs = 0L
 		last25HzNs = 0L
+		lastSeatedTickNs = 0L
+	}
+
+	fun onRecenterShift() {
+		onPlayspaceYawShift()
 	}
 
 	/**
@@ -1722,47 +1824,14 @@ class AutoHeadingRecovery(
 	fun setEnabledState(enable: Boolean) {
 		val changed = (enabled != enable)
 		enabled = enable
+		seatedLyingDrift.enabled = enable && seatedDriftEnabled
 		if (!enable) {
 			synchronized(ringLock) {
-				ring5Write = 0
-				ring5Count = 0
-				ring5Gen++
-				monotonic5HzTicks = 0L
-				ring25Write = 0
-				ring25Count = 0
-				calLocked = false
-				calEdgeLocked.fill(false)
-				calChLocked = false
-				calN25Locked = 0
-				calEdgeYaw.fill(0.0)
-				calEdgeInfo.fill(0.0)
-				calChYaw = 0.0
-				calChInfo = 0.0
-				calAcRms = 0.0
-				elapsedSinceResetS = 0.0
-				targetSafeDeg.fill(0.0)
-				appliedYawDeg.fill(0.0)
-				appliedYawRad.fill(0f)
-				lastOriObsDeg.fill(0.0)
-				lastSvfObsDeg.fill(0.0)
-				lastUprightFrac = 0.0
-				lastSvfBandOk = false
+				clearAutoHeadingCoreLocked()
 				lastWorkerInferMs = 0.0
-				motionSinceLastInfer = true
-				hasEvaluatedSinceReset = false
-				hasPrev5HzMotionSample = false
-				lastSvfVetoClockS.fill(-1e9)
-				nonUprightAccumS = 0.0
-				lastNonUpDurS = 0.0
-				hadNonUprightStretch = false
-				recentPostureHold = false
-				standSeenClockS = Double.NaN
-				publishControlLocked()
-				publishCouplingLocked(null, null, false, false, false, false)
 			}
-			last5HzNs = 0L
-			last25HzNs = 0L
-			lastMheNs = 0L
+			seatedLyingDrift.onFullReset()
+			clearSeatedTickClocks()
 		} else if (changed) {
 			synchronized(ringLock) {
 				motionSinceLastInfer = true
@@ -1779,6 +1848,7 @@ class AutoHeadingRecovery(
 	 */
 	fun setPausedForCalibrationState(paused: Boolean) {
 		pausedForCalibration = paused
+		seatedLyingDrift.setPausedForCalibration(paused)
 		if (paused) {
 			synchronized(ringLock) {
 				ring5Gen++
@@ -1789,6 +1859,9 @@ class AutoHeadingRecovery(
 				publishControlLocked()
 				publishCouplingLocked(null, null, false, calLocked, true, false)
 			}
+			lastSeatedTickNs = 0L
+			wasInSeatedMode = false
+			pendingSeatedSyncDeg = 0.0
 		} else {
 			synchronized(ringLock) {
 				publishCouplingLocked(null, null, lastSvfBandOk, calLocked, recentPostureHold || lastUprightFrac < UPRIGHT_FRAC_MIN, false, preserveInfo = true)
@@ -1804,6 +1877,7 @@ class AutoHeadingRecovery(
 	fun setPausedForTrackingState(paused: Boolean) {
 		val changed = (pausedForTracking != paused)
 		pausedForTracking = paused
+		seatedLyingDrift.setPausedForTracking(paused)
 		if (!changed) return
 		if (paused) {
 			synchronized(ringLock) {
@@ -1818,6 +1892,9 @@ class AutoHeadingRecovery(
 			last25HzNs = 0L
 			lastMheNs = 0L
 			lastStandTickNs = 0L
+			lastSeatedTickNs = 0L
+			bodyNonUprightAccumS = 0.0
+			pendingSeatedSyncDeg = 0.0
 		}
 		lastSnapshot = buildSnapshot()
 	}
@@ -1828,6 +1905,7 @@ class AutoHeadingRecovery(
 	 */
 	fun onUnpauseTracking() {
 		pausedForTracking = false
+		seatedLyingDrift.onUnpauseTracking()
 		synchronized(ringLock) {
 			ring5Write = 0
 			ring5Count = 0
@@ -1846,16 +1924,143 @@ class AutoHeadingRecovery(
 		last25HzNs = 0L
 		lastMheNs = 0L
 		lastStandTickNs = 0L
+		lastSeatedTickNs = 0L
+		bodyNonUprightAccumS = 0.0
+		pendingSeatedSyncDeg = 0.0
 		lastSnapshot = buildSnapshot()
+	}
+
+	private fun isBodyUprightByImus(
+		rChY: Double,
+		rHipY: Double,
+		rLthY: Double,
+		rRthY: Double,
+		rLshY: Double,
+		rRshY: Double,
+	): Boolean {
+		if (rChY < 0.78 || rHipY < 0.78) return false
+		val bothLegs = (min(rLthY, rRthY) >= 0.65) && (max(rLshY, rRshY) >= 0.45)
+		val oneLegStance = (rLthY >= 0.80 && rLshY >= 0.65) || (rRthY >= 0.80 && rRshY >= 0.65)
+		return bothLegs || oneLegStance
+	}
+
+	private fun packSeatedBodySlotFromTracker(slot: Int, tracker: Tracker?, nowNs: Long, useRAdjLatest: Boolean) {
+		if (tracker == null) {
+			sdFresh[slot] = false
+			sdRawQx[slot] = 0.0
+			sdRawQy[slot] = 0.0
+			sdRawQz[slot] = 0.0
+			sdRawQw[slot] = 1.0
+			sdAccNorm[slot] = 0.0
+			sdAdjYawDeg[slot] = 0.0
+			sdAdjUpY[slot] = 1.0
+			return
+		}
+		val fresh = tracker.status.sendData && isFreshPacket(tracker, nowNs)
+		sdFresh[slot] = fresh
+		val qRaw = tracker.getRawRotation()
+		sdRawQx[slot] = qRaw.x.toDouble()
+		sdRawQy[slot] = qRaw.y.toDouble()
+		sdRawQz[slot] = qRaw.z.toDouble()
+		sdRawQw[slot] = qRaw.w.toDouble()
+		sdAccNorm[slot] = tracker.getAcceleration().len().toDouble()
+		if (useRAdjLatest) {
+			val rOff = slot * 9
+			sdAdjUpY[slot] = trackerPositionEstimator.rAdjLatest[rOff + 4]
+			sdAdjYawDeg[slot] = SeatedLyingDriftEstimator.verticalYawDegFromMat3(trackerPositionEstimator.rAdjLatest, rOff)
+		} else {
+			IkMath.quatToMat3(tracker.getRotation(), sdRAdjTmp, 0)
+			sdAdjUpY[slot] = sdRAdjTmp[4]
+			sdAdjYawDeg[slot] = SeatedLyingDriftEstimator.verticalYawDegFromMat3(sdRAdjTmp, 0)
+		}
+	}
+
+	private fun stepSeatedDriftAndApply(
+		dtS: Double,
+		inSeatedMode: Boolean,
+		hasSeparateWaist: Boolean,
+		hasLeft: Boolean,
+		hasRight: Boolean,
+		anyFresh: Boolean,
+	) {
+		val seatedActive = enabled && seatedDriftEnabled
+		seatedLyingDrift.enabled = seatedActive
+		if (!seatedActive || !anyFresh || dtS <= 0.0) {
+			if (!seatedActive) {
+				wasInSeatedMode = false
+				pendingSeatedSyncDeg = 0.0
+			}
+			return
+		}
+
+		System.arraycopy(appliedYawDeg, 0, sdCurApplied, 0, NUM_IMUS)
+		seatedLyingDrift.stepTick(
+			dtS = dtS,
+			seatedPosture = inSeatedMode,
+			hasWaist = hasSeparateWaist,
+			hasLeftArm = hasLeft,
+			hasRightArm = hasRight,
+			rawQx = sdRawQx,
+			rawQy = sdRawQy,
+			rawQz = sdRawQz,
+			rawQw = sdRawQw,
+			accNormMps2 = sdAccNorm,
+			freshMask = sdFresh,
+			adjYawDeg = sdAdjYawDeg,
+			adjUpY = sdAdjUpY,
+			curAppliedYawDeg = sdCurApplied,
+			outDeltaAppliedDeg = sdDeltaAppliedDeg,
+		)
+
+		var maxDelta = 0.0
+		if (inSeatedMode && isApplyingLive()) {
+			for (k in 0 until NUM_IMUS) {
+				if (!hasSeparateWaist && k == IkDefaults.IMU_WAIST) continue
+				if (!hasLeft && k == IkDefaults.IMU_L_UA) continue
+				if (!hasRight && k == IkDefaults.IMU_R_UA) continue
+				val d = sdDeltaAppliedDeg[k]
+				if (d != 0.0) {
+					val next = wrapDeg(appliedYawDeg[k] + d)
+					appliedYawDeg[k] = next
+					appliedYawRad[k] = (next * DEG_TO_RAD).toFloat()
+					maxDelta = max(maxDelta, abs(d))
+				}
+			}
+			if (!hasSeparateWaist) {
+				appliedYawDeg[IkDefaults.IMU_WAIST] = appliedYawDeg[IkDefaults.IMU_HIP]
+				appliedYawRad[IkDefaults.IMU_WAIST] = appliedYawRad[IkDefaults.IMU_HIP]
+			}
+			if (!hasLeft) {
+				appliedYawDeg[IkDefaults.IMU_L_UA] = 0.0
+				appliedYawRad[IkDefaults.IMU_L_UA] = 0f
+			}
+			if (!hasRight) {
+				appliedYawDeg[IkDefaults.IMU_R_UA] = 0.0
+				appliedYawRad[IkDefaults.IMU_R_UA] = 0f
+			}
+			pendingSeatedSyncDeg += maxDelta
+		}
+
+		val exitingSeated = wasInSeatedMode && !inSeatedMode
+		if (exitingSeated || (inSeatedMode && pendingSeatedSyncDeg >= 0.1)) {
+			synchronized(ringLock) {
+				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+				publishControlLocked()
+			}
+			pendingSeatedSyncDeg = 0.0
+		}
+		wasInSeatedMode = inSeatedMode
 	}
 
 	/**
 	 * Called from 200 Hz `HumanSkeleton.updatePose()` BEFORE any AutoHeading yaw is applied
-	 * (strictly non-feedback!). Subsamples to 5 Hz & 25 Hz and advances smooth <= 0.5 deg/s MHE.
+	 * (strictly non-feedback!). Subsamples to 5 Hz & 25 Hz, steps HMD-independent seated/lying
+	 * 3D PCB drift estimation, and advances smooth <= 0.5 deg/s MHE.
 	 */
 	fun ingestPreHeadingFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (!enabled || pausedForTracking || skeleton.getPauseTracking()) {
 			lastMheNs = 0L
+			lastSeatedTickNs = 0L
 			return
 		}
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
@@ -1867,7 +2072,7 @@ class AutoHeadingRecovery(
 		val rSh = skeleton.rightLowerLegTracker ?: return
 		val lUa = skeleton.leftUpperArmTracker
 		val rUa = skeleton.rightUpperArmTracker
-		val head = skeleton.headTracker ?: return
+		val head = skeleton.headTracker
 
 		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
 		val hasL = (lUa != null)
@@ -1896,26 +2101,103 @@ class AutoHeadingRecovery(
 			(rUa != null && rUa.needReset)
 		) {
 			lastMheNs = 0L
+			lastSeatedTickNs = 0L
 			return
 		}
 
-		// Skip stale/frozen Wi-Fi dropout frames (> 50 ms packet age on connected trackers) BEFORE slewing MHE
-		if (!isFreshPacket(head, nowNs) ||
-			!isFreshPacket(pelvis, nowNs) ||
-			(hasSeparateWaist && !isFreshPacket(waist, nowNs)) ||
-			!isFreshPacket(chest, nowNs) ||
-			!isFreshPacket(lTh, nowNs) ||
-			!isFreshPacket(rTh, nowNs) ||
-			!isFreshPacket(lSh, nowNs) ||
-			!isFreshPacket(rSh, nowNs) ||
-			(lUa != null && !isFreshPacket(lUa, nowNs)) ||
-			(rUa != null && !isFreshPacket(rUa, nowNs))
-		) {
+		val dtSeated = if (lastSeatedTickNs == 0L) {
+			lastSeatedTickNs = nowNs
+			0.0
+		} else {
+			val d = (nowNs - lastSeatedTickNs) * 1e-9
+			lastSeatedTickNs = nowNs
+			d.coerceIn(0.0, 0.25)
+		}
+
+		val hmdOkAndFresh = head != null &&
+			head.hasPosition &&
+			head.hasRotation &&
+			head.status.sendData &&
+			isFreshPacket(head, nowNs)
+		val hmdLive = hmdOkAndFresh && !hmdStabilizing
+		val useRAdjLatest = hmdLive &&
+			(
+				trackerPositionEstimator.rAdjLatest[0] != 0.0 ||
+					trackerPositionEstimator.rAdjLatest[4] != 0.0 ||
+					trackerPositionEstimator.rAdjLatest[8] != 0.0
+				)
+
+		packSeatedBodySlotFromTracker(0, pelvis, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(1, if (hasSeparateWaist) waist else pelvis, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(2, chest, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(3, lTh, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(4, rTh, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(5, lSh, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(6, rSh, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(7, lUa, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(8, rUa, nowNs, useRAdjLatest)
+
+		val anyBodyFresh = sdFresh[0] ||
+			(hasSeparateWaist && sdFresh[1]) ||
+			sdFresh[2] ||
+			sdFresh[3] ||
+			sdFresh[4] ||
+			sdFresh[5] ||
+			sdFresh[6] ||
+			(hasL && sdFresh[7]) ||
+			(hasR && sdFresh[8])
+		val allBodyFresh = sdFresh[0] &&
+			(!hasSeparateWaist || sdFresh[1]) &&
+			sdFresh[2] &&
+			sdFresh[3] &&
+			sdFresh[4] &&
+			sdFresh[5] &&
+			sdFresh[6] &&
+			(!hasL || sdFresh[7]) &&
+			(!hasR || sdFresh[8])
+
+		val rHipY = sdAdjUpY[0]
+		val rChY = sdAdjUpY[2]
+		val rLthY = sdAdjUpY[3]
+		val rRthY = sdAdjUpY[4]
+		val rLshY = sdAdjUpY[5]
+		val rRshY = sdAdjUpY[6]
+		val bodyUprightNow = isBodyUprightByImus(rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+		if (anyBodyFresh && dtSeated > 0.0) {
+			if (!bodyUprightNow) {
+				bodyNonUprightAccumS = min(10.0, bodyNonUprightAccumS + dtSeated)
+			} else {
+				bodyNonUprightAccumS = 0.0
+			}
+		}
+
+		val seatedByRing25 = synchronized(ringLock) {
+			(ring25Count >= RECENT_POSTURE_25HZ_FRAMES && recentPostureHold) ||
+				(hasEvaluatedSinceReset && lastUprightFrac < UPRIGHT_FRAC_MIN)
+		}
+		val inSeatedMode = !pausedForCalibration &&
+			if (hmdLive) {
+				seatedByRing25
+			} else {
+				bodyNonUprightAccumS >= 2.0 || (seatedByRing25 && !bodyUprightNow)
+			}
+
+		stepSeatedDriftAndApply(
+			dtS = dtSeated,
+			inSeatedMode = inSeatedMode,
+			hasSeparateWaist = hasSeparateWaist,
+			hasLeft = hasL,
+			hasRight = hasR,
+			anyFresh = anyBodyFresh,
+		)
+
+		// Skip AutoHeading SVF4/TinyOri/MHE slew whenever HMD is missing/stabilizing/stale or any body tracker dropped
+		if (head == null || !hmdLive || !allBodyFresh) {
 			lastMheNs = 0L
 			return
 		}
 
-		// Advance smooth <= 0.5 deg/s MHE state even between background solves
+		// Advance smooth <= 0.5 deg/s MHE state when upright (seated mode is handled by seatedLyingDrift)
 		stepMhe(nowNs)
 
 		// Update standing height estimate on upright active-HMD standing frames
@@ -1930,12 +2212,6 @@ class AutoHeadingRecovery(
 		if (!pausedForCalibration) elapsedSinceResetS += dtStand
 		val ph = head.position
 		val qh = head.getRotation()
-		val rChY = trackerPositionEstimator.rAdjLatest[2 * 9 + 4]
-		val rHipY = trackerPositionEstimator.rAdjLatest[0 * 9 + 4]
-		val rLthY = trackerPositionEstimator.rAdjLatest[3 * 9 + 4]
-		val rRthY = trackerPositionEstimator.rAdjLatest[4 * 9 + 4]
-		val rLshY = trackerPositionEstimator.rAdjLatest[5 * 9 + 4]
-		val rRshY = trackerPositionEstimator.rAdjLatest[6 * 9 + 4]
 		updateStandingHmdY(ph, qh, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
 
 		// 5 Hz orientation buffer capture
@@ -1978,6 +2254,7 @@ class AutoHeadingRecovery(
 	/**
 	 * Direct deterministic ingestion for offline replay / JUnit tests.
 	 */
+	@JvmOverloads
 	fun ingestDirect5HzAnd25Hz(
 		qImu9: Array<Quaternion>,
 		pHmd: Vector3,
@@ -1989,13 +2266,89 @@ class AutoHeadingRecovery(
 		push5Hz: Boolean,
 		push25Hz: Boolean,
 		dtS: Double,
+		qRaw9: Array<Quaternion>? = null,
+		aWorld27: DoubleArray? = null,
+		hmdFresh: Boolean = true,
+		bodyFresh9: BooleanArray? = null,
 	) {
-		val rChY = trackerPositionEstimator.rAdjLatest[2 * 9 + 4]
-		val rHipY = trackerPositionEstimator.rAdjLatest[0 * 9 + 4]
-		val rLthY = trackerPositionEstimator.rAdjLatest[3 * 9 + 4]
-		val rRthY = trackerPositionEstimator.rAdjLatest[4 * 9 + 4]
-		val rLshY = trackerPositionEstimator.rAdjLatest[5 * 9 + 4]
-		val rRshY = trackerPositionEstimator.rAdjLatest[6 * 9 + 4]
+		val rAdjLatest = trackerPositionEstimator.rAdjLatest
+		val hasRAdj = (rAdjLatest[0] != 0.0 || rAdjLatest[4] != 0.0 || rAdjLatest[8] != 0.0)
+		val rawSource = qRaw9 ?: qImu9
+		var anyBodyFresh = false
+		for (k in 0 until NUM_IMUS) {
+			val freshK = bodyFresh9 == null || (k < bodyFresh9.size && bodyFresh9[k])
+			sdFresh[k] = freshK
+			if (freshK) anyBodyFresh = true
+			val qr = if (k < rawSource.size) rawSource[k] else Quaternion.IDENTITY
+			sdRawQx[k] = qr.x.toDouble()
+			sdRawQy[k] = qr.y.toDouble()
+			sdRawQz[k] = qr.z.toDouble()
+			sdRawQw[k] = qr.w.toDouble()
+			sdAccNorm[k] = if (aWorld27 != null && k * 3 + 2 < aWorld27.size) {
+				val ax = aWorld27[k * 3 + 0]
+				val ay = aWorld27[k * 3 + 1]
+				val az = aWorld27[k * 3 + 2]
+				sqrt(ax * ax + ay * ay + az * az)
+			} else if (trackerPositionEstimator.svfValid) {
+				val af = trackerPositionEstimator.aF
+				val ax = af[k * 3 + 0]
+				val ay = af[k * 3 + 1]
+				val az = af[k * 3 + 2]
+				sqrt(ax * ax + ay * ay + az * az)
+			} else {
+				0.0
+			}
+			if (hasRAdj) {
+				val rOff = k * 9
+				sdAdjUpY[k] = rAdjLatest[rOff + 4]
+				sdAdjYawDeg[k] = SeatedLyingDriftEstimator.verticalYawDegFromMat3(rAdjLatest, rOff)
+			} else {
+				val qa = if (k < qImu9.size) qImu9[k] else Quaternion.IDENTITY
+				IkMath.quatToMat3(qa, sdRAdjTmp, 0)
+				sdAdjUpY[k] = sdRAdjTmp[4]
+				sdAdjYawDeg[k] = SeatedLyingDriftEstimator.verticalYawDegFromMat3(sdRAdjTmp, 0)
+			}
+		}
+
+		val rHipY = sdAdjUpY[0]
+		val rChY = sdAdjUpY[2]
+		val rLthY = sdAdjUpY[3]
+		val rRthY = sdAdjUpY[4]
+		val rLshY = sdAdjUpY[5]
+		val rRshY = sdAdjUpY[6]
+		val hmdLive = hmdFresh && !hmdStabilizing
+		val bodyUprightNow = isBodyUprightByImus(rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+		if (anyBodyFresh && dtS > 0.0) {
+			if (!bodyUprightNow) {
+				bodyNonUprightAccumS = min(10.0, bodyNonUprightAccumS + dtS.coerceIn(0.0, 0.25))
+			} else {
+				bodyNonUprightAccumS = 0.0
+			}
+		}
+
+		val seatedByRing25 = synchronized(ringLock) {
+			(ring25Count >= RECENT_POSTURE_25HZ_FRAMES && recentPostureHold) ||
+				(hasEvaluatedSinceReset && lastUprightFrac < UPRIGHT_FRAC_MIN)
+		}
+		val inSeatedMode = !pausedForCalibration &&
+			if (hmdLive) {
+				seatedByRing25
+			} else {
+				bodyNonUprightAccumS >= 2.0 || (seatedByRing25 && !bodyUprightNow)
+			}
+
+		stepSeatedDriftAndApply(
+			dtS = dtS.coerceIn(0.0, 0.25),
+			inSeatedMode = inSeatedMode,
+			hasSeparateWaist = hasWaist,
+			hasLeft = hasLeftArm,
+			hasRight = hasRightArm,
+			anyFresh = anyBodyFresh,
+		)
+
+		if (!hmdLive) {
+			return
+		}
 		if (!pausedForCalibration) elapsedSinceResetS += dtS.coerceIn(0.0, 0.25)
 		updateStandingHmdY(pHmd, qHmd, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtS)
 		if (push5Hz) {
@@ -2707,6 +3060,24 @@ class AutoHeadingRecovery(
 			System.arraycopy(ori.corObsDeg, 0, lastOriObsDeg, 0, NUM_IMUS)
 			System.arraycopy(svf.corObsDeg, 0, lastSvfObsDeg, 0, NUM_IMUS)
 			System.arraycopy(fused.fusSafeDeg, 0, targetSafeDeg, 0, NUM_IMUS)
+			if (seatedDriftEnabled &&
+				!hmdStabilizing &&
+				calLocked &&
+				fused.svfBandOk &&
+				svf.graphSolved &&
+				upFrac >= UPRIGHT_FRAC_MIN
+			) {
+				seatedLyingDrift.feedSvfAnchors(
+					svfCorObsDeg = svf.corObsDeg,
+					svfMaskObs = svf.maskObs,
+					svfNodeInfo = svf.nodeInfo,
+					svfChInfo = svf.chInfo,
+					minEdgeInfo = MIN_EDGE_INFO,
+					dropWaist = dropWaistSnap,
+					dropLeftArm = dropLeftArmSnap,
+					dropRightArm = dropRightArmSnap,
+				)
+			}
 			publishControlLocked(burstFlags)
 			lastUprightFrac = upFrac
 			lastSvfBandOk = fused.svfBandOk
@@ -3168,6 +3539,7 @@ class AutoHeadingRecovery(
 
 	private fun stepMheDt(dtS: Double) {
 		if (pausedForTracking) return
+		if (wasInSeatedMode && seatedDriftEnabled) return
 		if (!isApplyingLive() || dtS <= 0.0) {
 			for (i in 0 until NUM_IMUS) {
 				appliedYawDeg[i] = 0.0
