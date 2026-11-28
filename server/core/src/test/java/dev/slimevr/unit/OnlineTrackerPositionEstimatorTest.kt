@@ -59,6 +59,12 @@ class OnlineTrackerPositionEstimatorTest {
 		val REAL_SLIMEBIN_060149 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-28_060149.slimebin",
 		)
+		val REAL_SLIMEBIN_231106 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_231106.slimebin",
+		)
+		val REAL_SLIMEBIN_120851 = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-28_120851.slimebin",
+		)
 	}
 
 	@Test
@@ -1217,8 +1223,8 @@ class OnlineTrackerPositionEstimatorTest {
 			doubleArrayOf(0.0, 0.5 * wa, -0.055, 0.0, -0.5 * lCh, +0.115),
 			doubleArrayOf(-0.9 * wh, -0.065, -0.105, -0.015, 0.65 * th, +0.040),
 			doubleArrayOf(+0.9 * wh, -0.065, -0.105, +0.015, 0.65 * th, +0.040),
-			doubleArrayOf(-0.015, -0.26 * th, +0.055, -0.020, 0.70 * sn, -0.045),
-			doubleArrayOf(+0.015, -0.26 * th, +0.055, +0.020, 0.70 * sn, -0.045),
+			doubleArrayOf(-0.015, -0.26 * th, +0.055, 0.0, 0.70 * sn, -0.045),
+			doubleArrayOf(+0.015, -0.26 * th, +0.055, 0.0, 0.70 * sn, -0.045),
 			doubleArrayOf(-0.9 * ws, +0.22 * lCh, +0.130, +0.055, 0.48 * ua, -0.025),
 			doubleArrayOf(+0.9 * ws, +0.22 * lCh, +0.130, -0.055, 0.48 * ua, -0.025),
 			doubleArrayOf(0.0, min(0.40, 0.5 * (hp + wa)), -0.080, 0.0, -min(0.40, 0.62 * lCh), +0.100),
@@ -1878,6 +1884,158 @@ class OnlineTrackerPositionEstimatorTest {
 			assertTrue(spine.isActive)
 		} finally {
 			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	@Test
+	fun testSolveBatchZpSvf4RejectsWeakSkiSquatLateralDriftAndPreservesRealAutomountWindows() {
+		val uc = 0.19991
+		val ch = 0.19991
+		val wa = 0.18464
+		val hp = 0.041122817
+		val th = 0.41781
+		val sn = 0.50828
+		val ua = 0.31701
+		val hw = 0.26
+		val sw = 0.35
+		val priors = OnlineTrackerPositionEstimator.buildAnatColdPriors(uc, ch, wa, hp, th, sn, ua, hw, sw)
+
+		// 1. Planar ski-squat with small 3.5 deg lateral wobble + correlated 1.5 cm strap bounce on shins:
+		//    weak lateral eigenmode (~2.5-5) must NOT drift sideways on L_TH->L_SH / R_TH->R_SH.
+		val nSyn = 1000
+		val dt = 0.02
+		val tSyn = DoubleArray(nSyn) { it * dt }
+		val rSyn = DoubleArray(nSyn * 81)
+		val aSyn = DoubleArray(nSyn * 27)
+		val fmSyn = IntArray(nSyn) { 0x1FF }
+		val pAll = Array(nSyn) { DoubleArray(27) }
+		val pTmp = DoubleArray(3)
+		for (i in 0 until nSyn) {
+			val t = tSyn[i]
+			val act = if (t > 2.0) 1.0 else 0.0
+			val sq = act * 0.5 * (1.0 - cos(2.0 * PI * (t - 2.0) / 2.2))
+			val thPitch = (55.0 * sq) * (PI / 180.0)
+			val shPitch = (-35.0 * sq) * (PI / 180.0)
+			val wobble = act * (3.5 * sin(2.0 * PI * 1.15 * t)) * (PI / 180.0)
+			val yaw = act * (4.0 * sin(2.0 * PI * 0.85 * t)) * (PI / 180.0)
+			val qTh = EulerAngles(EulerOrder.YZX, thPitch.toFloat(), yaw.toFloat(), wobble.toFloat()).toQuaternion().unit()
+			val qSh = EulerAngles(EulerOrder.YZX, shPitch.toFloat(), yaw.toFloat(), wobble.toFloat()).toQuaternion().unit()
+			for (k in 0 until 9) {
+				val qk = when (k) {
+					3, 4 -> qTh
+					5, 6 -> qSh
+					else -> Quaternion.IDENTITY
+				}
+				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qk, rSyn, i * 81 + k * 9)
+			}
+			for (leg in 0 until 2) {
+				val e = 4 + leg
+				val thIdx = 3 + leg
+				val shIdx = 5 + leg
+				val u = priors[e]
+				val rThOff = i * 81 + thIdx * 9
+				val rShOff = i * 81 + shIdx * 9
+				for (row in 0 until 3) {
+					val kneeCoord = if (row == 1) 0.85 else 0.0
+					pTmp[0] = rSyn[rThOff + row * 3] * u[0] + rSyn[rThOff + row * 3 + 1] * u[1] + rSyn[rThOff + row * 3 + 2] * u[2]
+					pTmp[1] = rSyn[rShOff + row * 3] * u[3] + rSyn[rShOff + row * 3 + 1] * u[4] + rSyn[rShOff + row * 3 + 2] * u[5]
+					pAll[i][thIdx * 3 + row] = kneeCoord - pTmp[0]
+					pAll[i][shIdx * 3 + row] = kneeCoord - pTmp[1]
+				}
+				pAll[i][shIdx * 3 + 0] += (if (leg == 0) -1.0 else 1.0) * act * 0.015 * sin(2.0 * PI * 1.15 * t)
+			}
+		}
+		val invDt2 = 1.0 / (dt * dt)
+		for (i in 1 until nSyn - 1) {
+			for (m in 0 until 27) {
+				aSyn[i * 27 + m] = (pAll[i + 1][m] - 2.0 * pAll[i][m] + pAll[i - 1][m]) * invDt2
+			}
+		}
+		val wsSquat = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			n = nSyn,
+			tSec = tSyn,
+			rAligned = rSyn,
+			aWorld = aSyn,
+			freshMask = fmSyn,
+			hasWaist = true,
+			hasLeftArm = true,
+			hasRightArm = true,
+			upperChestLen = uc,
+			chestLen = ch,
+			waistLen = wa,
+			hipLen = hp,
+			upperLegLen = th,
+			lowerLegLen = sn,
+			upperArmLen = ua,
+			hipsWidth = hw,
+			shouldersWidth = sw,
+		)
+		for (en in listOf("L_TH->L_SH", "R_TH->R_SH")) {
+			val uSh = wsSquat[en]!!
+			assertTrue(abs(uSh[3]) <= 0.030, "$en weak-roll ski-squat u_c.x=${uSh[3]} must stay bounded")
+			assertTrue(hypot(uSh[3], uSh[5]) <= 0.11, "$en radC must obey shin limit")
+		}
+
+		// 2. Real calib_automount captures (105837, 060149, 075537, 231106, 120851): shins accurate & <= 11 cm radius.
+		val realWindows = listOf(
+			Triple(REAL_SLIMEBIN_105837, 144.0 to 260.0, 2),
+			Triple(REAL_SLIMEBIN_060149, 0.0 to 30.0, 0),
+			Triple(REAL_SLIMEBIN_075537, 0.0 to 30.0, 0),
+			Triple(REAL_SLIMEBIN_231106, 617.0 to 652.8, 1),
+			Triple(REAL_SLIMEBIN_120851, 24.7 to 48.9, 1),
+		)
+		assumeTrue(realWindows.all { it.first.exists() }, "Required real .slimebin captures not present")
+		for ((file, win, minRc) in realWindows) {
+			val full = Session10HardeningTest.loadSlimebinSlice(file, 0.0, 9999.0, stride = 2)
+			val gtEst = OnlineTrackerPositionEstimator().apply {
+				setNominalPriors(uc, ch, wa, hp, th, sn, ua, hw, sw, useAnatomicalColdPriors = true)
+				onMountingOrFullReset()
+			}
+			val p3 = DoubleArray(3)
+			var prev = -1
+			for (i in full.t.indices) {
+				if (full.rc[i] < minRc) continue
+				if (prev >= 0) {
+					if (full.rc[i] != full.rc[prev]) gtEst.onYawReset()
+					val dtStep = full.t[i] - full.t[prev]
+					if (dtStep > 0.0 && dtStep <= 0.15) {
+						p3[0] = full.pHmd[i].x.toDouble()
+						p3[1] = full.pHmd[i].y.toDouble()
+						p3[2] = full.pHmd[i].z.toDouble()
+						gtEst.stepDirect(dtStep, full.aWorldAll[i], full.rAdjAll[i], p3)
+					}
+				}
+				prev = i
+			}
+			gtEst.solveAndCheckGreen(full.t.last())
+			val gt = gtEst.exportOffsetsMap()
+
+			val sl = Session10HardeningTest.loadSlimebinSlice(file, win.first, win.second, stride = 3)
+			val rc0 = sl.rc[0]
+			val nW = sl.t.indices.takeWhile { sl.rc[it] == rc0 }.size
+			val tW = DoubleArray(nW) { sl.t[it] - sl.t[0] }
+			val rW = DoubleArray(nW * 81)
+			val aW = DoubleArray(nW * 27)
+			val fmW = IntArray(nW) { 0x1FF }
+			for (i in 0 until nW) {
+				System.arraycopy(sl.rAdjAll[i], 0, rW, i * 81, 81)
+				System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
+			}
+			val ws = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+				n = nW, tSec = tW, rAligned = rW, aWorld = aW, freshMask = fmW,
+				hasWaist = true, hasLeftArm = true, hasRightArm = true,
+				upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
+				upperLegLen = th, lowerLegLen = sn, upperArmLen = ua, hipsWidth = hw, shouldersWidth = sw,
+			)
+			assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(ws.mapValues { it.value.toList() }))
+			for (en in listOf("L_TH->L_SH", "R_TH->R_SH")) {
+				val u = ws[en]!!
+				val g = gt[en]!!
+				val errC = sqrt((u[3] - g[3]) * (u[3] - g[3]) + (u[4] - g[4]) * (u[4] - g[4]) + (u[5] - g[5]) * (u[5] - g[5])) * 100.0
+				val radC = hypot(u[3], u[5])
+				assertTrue(radC <= 0.11 + 1e-6, "${file.name} $en radC=${radC * 100.0} cm exceeds 11 cm")
+				assertTrue(errC < 3.5, "${file.name} $en errC=$errC cm too large vs online GT")
+			}
 		}
 	}
 }

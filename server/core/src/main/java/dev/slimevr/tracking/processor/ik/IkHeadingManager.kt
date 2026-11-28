@@ -1384,29 +1384,26 @@ class IkHeadingManager(
 			pcbLocalRot = Quaternion.IDENTITY
 		}
 
-		// Keep exact axial height y and true learned 3D horizontal (x, z) skin position clamped to anatomical radial bounds [rMin, rMax].
+		// Keep exact axial height y from OnlineTrackerPositionEstimator and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz.
 		val visOffset = if (tracker != null) {
-			val rx = rawLocalOffset[0]
-			val rz = rawLocalOffset[2]
-			val rHoriz = if (learned) hypot(rx, rz) else 0.0
-			if (learned && rHoriz > 1e-4) {
-				val rClamped = max(rMin, min(rMax, rHoriz))
-				val scale = rClamped / rHoriz
-				doubleArrayOf(rx * scale, rawLocalOffset[1], rz * scale)
+			val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
+			var nx = pcbNormal.x.toDouble()
+			var nz = pcbNormal.z.toDouble()
+			val nLen = hypot(nx, nz)
+			if (nLen > 1e-4) {
+				nx /= nLen
+				nz /= nLen
 			} else {
-				val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
-				var nx = pcbNormal.x.toDouble()
-				var nz = pcbNormal.z.toDouble()
-				val nLen = hypot(nx, nz)
-				if (nLen > 1e-4) {
-					nx /= nLen
-					nz /= nLen
-				} else {
-					nx = 0.0
-					nz = if (nomZ >= 0.0) 1.0 else -1.0
-				}
-				doubleArrayOf(rDefault * nx, rawLocalOffset[1], rDefault * nz)
+				nx = 0.0
+				nz = if (nomZ >= 0.0) 1.0 else -1.0
 			}
+			val dot = rawLocalOffset[0] * nx + rawLocalOffset[2] * nz
+			val rVis = if (learned && dot > 0.0) {
+				max(rMin, min(rMax, dot))
+			} else {
+				rDefault
+			}
+			doubleArrayOf(rVis * nx, rawLocalOffset[1], rVis * nz)
 		} else {
 			rawLocalOffset
 		}

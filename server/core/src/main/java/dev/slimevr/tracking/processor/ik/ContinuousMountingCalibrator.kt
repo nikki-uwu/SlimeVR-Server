@@ -191,10 +191,9 @@ class ContinuousMountingCalibrator {
 		fun wrapDeg(deg: Double): Double = IkMath.wrapDeg(deg)
 
 		fun hmdYawRad(qx: Double, qy: Double, qz: Double, qw: Double): Double {
-			// Exact match to eval_continuous_mounting.py: 2 * atan2(qy, qw) on normalized quat
 			val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
 			val inv = if (n > 1e-8) 1.0 / n else 1.0
-			return wrapRad(2.0 * atan2(qy * inv, qw * inv))
+			return IkMath.hmdYawRad(qx * inv, qy * inv, qz * inv, qw * inv)
 		}
 
 		fun hmdYawRad(q: Quaternion): Double = hmdYawRad(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble())
@@ -245,6 +244,178 @@ class ContinuousMountingCalibrator {
 
 		private fun median3(a: Double, b: Double, c: Double): Double = max(min(a, b), min(max(a, b), c))
 
+		private fun weightedCircularMedian(angles: DoubleArray, weights: DoubleArray, m: Int): Double {
+			if (m <= 0) return 0.0
+			if (m == 1) return wrapRad(angles[0])
+			if (m == 2) {
+				if (abs(weights[0] - weights[1]) <= 1e-6 * (weights[0] + weights[1])) {
+					return wrapRad(angles[0] + 0.5 * wrapRad(angles[1] - angles[0]))
+				}
+				return wrapRad(if (weights[0] > weights[1]) angles[0] else angles[1])
+			}
+			var bestAngle = angles[0]
+			var bestCost = Double.POSITIVE_INFINITY
+			for (i in 0 until m) {
+				val a = angles[i]
+				var cost = 0.0
+				for (j in 0 until m) {
+					cost += weights[j] * abs(wrapRad(angles[j] - a))
+				}
+				if (cost < bestCost) {
+					bestCost = cost
+					bestAngle = a
+				}
+			}
+			return wrapRad(bestAngle)
+		}
+
+		/**
+		 * Estimates the world forward heading of the StandLock body frame using quiet upright
+		 * frames (HMD yaw minus instantaneous unwrapped torso yaw relative to StandLock),
+		 * trimming terminal Stop-button head turns and preferring coherent, sustained
+		 * post-squat upright plateaus (>= 3.0 s inliers) when present.
+		 */
+		private fun computeStandBodyWorldYawRad(
+			n: Int,
+			tArr: DoubleArray,
+			dtMed: Double,
+			hyArr: DoubleArray,
+			hyStand: Double,
+			hmdPosFilt: DoubleArray,
+			yStand: Double,
+			maxTorsoTiltArr: DoubleArray,
+			torsoConnMask: IntArray,
+			cumTorsoWy: Array<DoubleArray>,
+			exactTorsoWy: Array<DoubleArray>,
+			standRefIdx: Int,
+			lastRealSquatIdx: Int,
+			hasExplicitStandWindow: Boolean,
+		): Double {
+			if (n < 3) return hyStand
+			val totalDur = tArr[n - 1] - tArr[0]
+			val trimMargin = if (totalDur >= 4.0) 2.2 else min(1.5, 0.35 * totalDur)
+			val trimCut = tArr[n - 1] - trimMargin
+
+			val validUp = BooleanArray(n)
+			val bodyYaw = DoubleArray(n)
+			val slotBuf = DoubleArray(3)
+			for (i in 0 until n) {
+				val tm = torsoConnMask[i]
+				if (tm == 0 || maxTorsoTiltArr[i] > 8.0 || hmdPosFilt[i * 3 + 1] < 0.90 * yStand) continue
+				var cnt = 0
+				for (k in 0 until 3) {
+					if ((tm and (1 shl k)) == 0) continue
+					val refCum = cumTorsoWy[k][i] - cumTorsoWy[k][standRefIdx]
+					var y = exactTorsoWy[k][i]
+					y += kotlin.math.round((refCum - y) / (2.0 * PI)) * 2.0 * PI
+					slotBuf[cnt++] = y
+				}
+				bodyYaw[i] = when (cnt) {
+					1 -> slotBuf[0]
+					2 -> 0.5 * (slotBuf[0] + slotBuf[1])
+					else -> median3(slotBuf[0], slotBuf[1], slotBuf[2])
+				}
+				validUp[i] = true
+			}
+
+			val diffYaw = DoubleArray(n)
+			val frameDt = DoubleArray(n)
+			val allCandIdx = IntArray(n)
+			var allRawCnt = 0
+			var allDurSec = 0.0
+			val postStart = if (lastRealSquatIdx >= 0) lastRealSquatIdx + 1 else n
+			val postCandIdx = IntArray(n)
+			var postRawCnt = 0
+			var postDurSec = 0.0
+
+			for (i in 0 until n) {
+				if (!validUp[i] || tArr[i] >= trimCut) continue
+				var hmdWyOk = true
+				if (i in 1 until n - 1) {
+					val dtL = tArr[i] - tArr[i - 1]
+					val dtR = tArr[i + 1] - tArr[i]
+					if (dtL > GAP_RESET_SEC || dtR > GAP_RESET_SEC || (dtL + dtR) <= 1e-3) {
+						hmdWyOk = false
+					} else {
+						val hWy = abs(wrapDeg((hyArr[i + 1] - hyArr[i - 1]) * RAD_TO_DEG)) / (dtL + dtR)
+						if (hWy > 12.0) hmdWyOk = false
+					}
+				} else if (i == 0) {
+					val dtR = tArr[1] - tArr[0]
+					if (dtR > GAP_RESET_SEC ||
+						dtR <= 1e-3 ||
+						abs(wrapDeg((hyArr[1] - hyArr[0]) * RAD_TO_DEG)) / dtR > 12.0
+					) {
+						hmdWyOk = false
+					}
+				}
+				if (!hmdWyOk) continue
+
+				if (i in 1 until n - 1 && validUp[i - 1] && validUp[i + 1]) {
+					val dtB = tArr[i + 1] - tArr[i - 1]
+					val bWy = abs(wrapDeg((bodyYaw[i + 1] - bodyYaw[i - 1]) * RAD_TO_DEG)) / dtB
+					if (bWy > 15.0) continue
+				}
+
+				val dti = if (i + 1 < n) (tArr[i + 1] - tArr[i]).coerceIn(0.004, 0.20) else dtMed
+				diffYaw[i] = wrapRad(hyArr[i] - bodyYaw[i])
+				frameDt[i] = dti
+				allCandIdx[allRawCnt++] = i
+				allDurSec += dti
+				if (i >= postStart) {
+					postCandIdx[postRawCnt++] = i
+					postDurSec += dti
+				}
+			}
+
+			val maxBins = 240
+			val binAngles = DoubleArray(maxBins + 1)
+			val binWeights = DoubleArray(maxBins + 1)
+
+			fun fillBins(indices: IntArray, rawCnt: Int, includeStandAnchor: Boolean): Int {
+				var m = 0
+				if (includeStandAnchor) {
+					binAngles[0] = hyStand
+					binWeights[0] = STAND_STILL_HOLD_SEC
+					m = 1
+				}
+				if (rawCnt <= 0) return m
+				val step = max(1, (rawCnt + maxBins - 1) / maxBins)
+				var s = 0
+				while (s < rawCnt && m < binAngles.size) {
+					val e = min(rawCnt, s + step)
+					var wSum = 0.0
+					for (p in s until e) wSum += frameDt[indices[p]]
+					val rep = indices[(s + e) ushr 1]
+					binAngles[m] = diffYaw[rep]
+					binWeights[m] = wSum
+					m++
+					s = e
+				}
+				return m
+			}
+
+			if (postDurSec >= 3.0 && postRawCnt >= 5) {
+				val mPost = fillBins(postCandIdx, postRawCnt, false)
+				val medPost = weightedCircularMedian(binAngles, binWeights, mPost)
+				var inlierDur = 0.0
+				for (p in 0 until postRawCnt) {
+					val idx = postCandIdx[p]
+					if (abs(wrapDeg((diffYaw[idx] - medPost) * RAD_TO_DEG)) <= 8.0) {
+						inlierDur += frameDt[idx]
+					}
+				}
+				if (inlierDur >= 3.0 && inlierDur >= 0.65 * postDurSec) {
+					return medPost
+				}
+			}
+			if (allDurSec >= 0.4 && allRawCnt > 0) {
+				val mAll = fillBins(allCandIdx, allRawCnt, !hasExplicitStandWindow)
+				return weightedCircularMedian(binAngles, binWeights, mAll)
+			}
+			return hyStand
+		}
+
 		private fun percentileSorted(sorted: DoubleArray, count: Int, pct: Double): Double {
 			if (count <= 0) return 0.0
 			if (count == 1) return sorted[0]
@@ -293,29 +464,7 @@ class ContinuousMountingCalibrator {
 			resetSource: String = "ContinuousAutoMount",
 		): Int {
 			val trackers = getSkeletonTrackers(skeleton)
-			var sinTorso = 0.0
-			var cosTorso = 0.0
-			var nTorsoCal = 0
-			for (k in 0..2) {
-				val tr = trackers[k] ?: continue
-				if (tr.allowMounting && tr.resetsHandler.hasResetApplied && !tr.needReset && outcome.connected[k]) {
-					val qCal = tr.resetsHandler.getReferenceAdjustedDriftRotationFrom(outcome.qRawStand[k])
-					val yCal = hmdYawRad(qCal)
-					sinTorso += sin(yCal)
-					cosTorso += cos(yCal)
-					nTorsoCal++
-				}
-			}
-			val worldYawStandRad = if (nTorsoCal > 0) {
-				val yTorso = atan2(sinTorso, cosTorso)
-				if (abs(wrapRad(yTorso - outcome.hmdYawStandRad)) <= 75.0 * DEG_TO_RAD) {
-					yTorso
-				} else {
-					outcome.hmdYawStandRad
-				}
-			} else {
-				outcome.hmdYawStandRad
-			}
+			val worldYawStandRad = outcome.hmdYawStandRad
 			val refStand = EulerAngles(EulerOrder.YZX, 0f, worldYawStandRad.toFloat(), 0f).toQuaternion()
 			var actuallyApplied = 0
 			for (k in 0 until NUM_TRACKERS) {
@@ -868,6 +1017,8 @@ class ContinuousMountingCalibrator {
 			val hasHandREv = if (hasHandR == null || evalOff == 0 || hasHandR.size < nTotal) hasHandR else hasHandR.copyOfRange(evalOff, nTotal)
 			val handPosREv = if (handPosR == null || evalOff == 0 || handPosR.size < nTotal * 3) handPosR else handPosR.copyOfRange(evalOff * 3, nTotal * 3)
 
+			val standStartEv = (bestS - evalOff).coerceIn(0, max(0, nEv - 1))
+			val standEndEv = (wEnd - evalOff).coerceIn(1, nEv)
 			return solveFromPrimitiveArrays(
 				n = nEv,
 				tArr = tEv,
@@ -892,8 +1043,9 @@ class ContinuousMountingCalibrator {
 				uNomPriors = uNomPriors,
 				usingLearnedU = usingLearnedU,
 				torsoAndArmBoutFallback = true,
-				useTrueHmdYaw = true,
 				allowNonSquatWalkFallback = allowNonSquatWalkFallback,
+				standStartIdx = standStartEv,
+				standEndIdx = standEndEv,
 				headShift = headShift,
 				neckLength = neckLength,
 				shouldersWidth = shouldersWidth,
@@ -930,7 +1082,8 @@ class ContinuousMountingCalibrator {
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
 			torsoAndArmBoutFallback: Boolean = false,
-			useTrueHmdYaw: Boolean = false,
+			standStartIdx: Int = -1,
+			standEndIdx: Int = -1,
 			headShift: Double = DEFAULT_HEAD_SHIFT_M,
 			neckLength: Double = DEFAULT_NECK_LENGTH_M,
 			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
@@ -1025,8 +1178,9 @@ class ContinuousMountingCalibrator {
 				uNomPriors = uNomPriors,
 				usingLearnedU = usingLearnedU,
 				torsoAndArmBoutFallback = torsoAndArmBoutFallback,
-				useTrueHmdYaw = useTrueHmdYaw,
 				allowNonSquatWalkFallback = true,
+				standStartIdx = standStartIdx,
+				standEndIdx = standEndIdx,
 				headShift = headShift,
 				neckLength = neckLength,
 				shouldersWidth = shouldersWidth,
@@ -1068,8 +1222,9 @@ class ContinuousMountingCalibrator {
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
 			torsoAndArmBoutFallback: Boolean = false,
-			useTrueHmdYaw: Boolean = false,
 			allowNonSquatWalkFallback: Boolean = false,
+			standStartIdx: Int = -1,
+			standEndIdx: Int = -1,
 			headShift: Double = DEFAULT_HEAD_SHIFT_M,
 			neckLength: Double = DEFAULT_NECK_LENGTH_M,
 			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
@@ -1095,11 +1250,7 @@ class ContinuousMountingCalibrator {
 
 			val hyArr = DoubleArray(n) { i ->
 				val o = i * 4
-				if (useTrueHmdYaw) {
-					IkMath.hmdYawRad(hmdRotFilt[o + 0], hmdRotFilt[o + 1], hmdRotFilt[o + 2], hmdRotFilt[o + 3])
-				} else {
-					hmdYawRad(hmdRotFilt[o + 0], hmdRotFilt[o + 1], hmdRotFilt[o + 2], hmdRotFilt[o + 3])
-				}
+				hmdYawRad(hmdRotFilt[o + 0], hmdRotFilt[o + 1], hmdRotFilt[o + 2], hmdRotFilt[o + 3])
 			}
 
 			// Non-uniform central-difference HMD XZ velocity on zero-phase smoothed HMD position
@@ -1125,8 +1276,6 @@ class ContinuousMountingCalibrator {
 			val exactTorsoWy = Array(3) { DoubleArray(n) }
 			val torsoConnMask = IntArray(n)
 			val maxTorsoTiltArr = DoubleArray(n)
-			var standRefIdx = 0
-			var bestStandTorsoTilt = Double.POSITIVE_INFINITY
 
 			for (i in 0 until n) {
 				var lT = -1.0
@@ -1193,15 +1342,42 @@ class ContinuousMountingCalibrator {
 				}
 				torsoConnMask[i] = tMask
 				maxTorsoTiltArr[i] = maxTorsoT
-				if (tMask != 0 && maxTorsoT < bestStandTorsoTilt) {
-					bestStandTorsoTilt = maxTorsoT
-					standRefIdx = i
-				}
 				thTilt[i] = when {
 					lT >= 0.0 && rT >= 0.0 -> 0.5 * (lT + rT)
 					lT >= 0.0 -> lT
 					rT >= 0.0 -> rT
 					else -> maxT
+				}
+			}
+
+			// Anchor standRefIdx strictly inside StandLock (batch) or initial pre-squat stand window (live);
+			// never pick a post-squat frame that would break or skip pre-squat / squat torsoYaw unwrapping.
+			val hasExplicitStandWin = standStartIdx in 0 until n && standEndIdx > standStartIdx
+			var standRefIdx = 0
+			var bestStandTorsoTilt = Double.POSITIVE_INFINITY
+			if (hasExplicitStandWin) {
+				val hi = min(n, standEndIdx)
+				for (i in standStartIdx until hi) {
+					if (torsoConnMask[i] != 0 && maxTorsoTiltArr[i] < bestStandTorsoTilt) {
+						bestStandTorsoTilt = maxTorsoTiltArr[i]
+						standRefIdx = i
+					}
+				}
+				if (!bestStandTorsoTilt.isFinite()) standRefIdx = standStartIdx
+			} else {
+				var firstBendIdx = n
+				for (i in 0 until n) {
+					if (thTilt[i] >= 15.0 || maxTorsoTiltArr[i] >= 15.0 || hmdPosFilt[i * 3 + 1] < 0.88 * yStand) {
+						firstBendIdx = i
+						break
+					}
+				}
+				val preSearchEnd = max(1, min(firstBendIdx, max(1, (2.0 * fs).toInt())))
+				for (i in 0 until preSearchEnd) {
+					if (torsoConnMask[i] != 0 && maxTorsoTiltArr[i] < bestStandTorsoTilt) {
+						bestStandTorsoTilt = maxTorsoTiltArr[i]
+						standRefIdx = i
+					}
 				}
 			}
 
@@ -1215,7 +1391,6 @@ class ContinuousMountingCalibrator {
 			for (i in 0 until n) {
 				val tm = torsoConnMask[i]
 				val uprightOk = tm != 0 &&
-					i >= standRefIdx &&
 					maxTorsoTiltArr[i] <= 4.5 &&
 					hmdPosFilt[i * 3 + 1] >= 0.95 * yStand
 				if (uprightOk) {
@@ -1290,31 +1465,38 @@ class ContinuousMountingCalibrator {
 			}
 			var nSquat = 0
 			for (i in 0 until n) if (squatMask[i]) nSquat++
+			val lastRealSquatIdx = if (nSquat >= 15) {
+				var lastSq = -1
+				for (i in n - 1 downTo 0) {
+					if (squatMask[i] && (thTilt[i] >= 12.0 || maxTorsoTiltArr[i] >= 12.0)) {
+						lastSq = i
+						break
+					}
+				}
+				lastSq
+			} else {
+				-1
+			}
 			if (nSquat < 15) {
 				squatMask.fill(true)
 			}
 
-			var sqSin = 0.0
-			var sqCos = 0.0
-			var sqW = 0.0
-			for (i in 0 until n) {
-				if (!squatMask[i]) continue
-				val w = if (thTilt[i] >= MIN_PEAK_TILT_DEG) thTilt[i] else 0.0
-				if (w > 0.0) {
-					sqSin += w * sin(hyArr[i])
-					sqCos += w * cos(hyArr[i])
-					sqW += w
-				}
-			}
-			if (sqW <= 0.0) {
-				for (i in 0 until n) {
-					if (!squatMask[i]) continue
-					sqSin += sin(hyArr[i])
-					sqCos += cos(hyArr[i])
-					sqW += 1.0
-				}
-			}
-			val hyRefOut = if (sqW > 0.0) atan2(sqSin, sqCos) else hyStand
+			val worldYawStandRad = computeStandBodyWorldYawRad(
+				n = n,
+				tArr = tArr,
+				dtMed = dtMed,
+				hyArr = hyArr,
+				hyStand = hyStand,
+				hmdPosFilt = hmdPosFilt,
+				yStand = yStand,
+				maxTorsoTiltArr = maxTorsoTiltArr,
+				torsoConnMask = torsoConnMask,
+				cumTorsoWy = cumTorsoWy,
+				exactTorsoWy = exactTorsoWy,
+				standRefIdx = standRefIdx,
+				lastRealSquatIdx = lastRealSquatIdx,
+				hasExplicitStandWindow = hasExplicitStandWin,
+			)
 
 			var maxThTilt = 0.0
 			for (i in 0 until n) {
@@ -1553,7 +1735,7 @@ class ContinuousMountingCalibrator {
 					hmdVz = hmdVz,
 					hmdSpd = hmdSpd,
 					rStand = rStandCopy,
-					hyStand = hyStand,
+					hyStand = worldYawStandRad,
 					yStand = yStand,
 					phiBase = phi,
 					confident = confident,
@@ -1587,7 +1769,7 @@ class ContinuousMountingCalibrator {
 					hmdVz = hmdVz,
 					hmdSpd = hmdSpd,
 					rStand = rStandCopy,
-					hyStand = hyStand,
+					hyStand = worldYawStandRad,
 					yStand = yStand,
 					phiInOut = phi,
 					confidentInOut = confident,
@@ -1621,7 +1803,7 @@ class ContinuousMountingCalibrator {
 						rStandCh = rStandCopy[2],
 						rStandUa = rStandCopy[armIdx],
 						phiChest = phi[2],
-						hyRefOut = hyRefOut,
+						hyRefOut = worldYawStandRad,
 						armIdx = armIdx,
 						sideSgn = sideSgn,
 						hasHand = hasHandArr,
@@ -1661,7 +1843,7 @@ class ContinuousMountingCalibrator {
 					qRawFilt = qRawFilt,
 					aRaw = aRaw,
 					rStandCopy = rStandCopy,
-					hyRefOut = hyRefOut,
+					hyRefOut = worldYawStandRad,
 					phi = phi,
 					upperChestLen = upperChestLen,
 					chestLen = chestLen,
@@ -1696,7 +1878,7 @@ class ContinuousMountingCalibrator {
 				valid = appliedCount > 0,
 				standLocked = true,
 				qRawStand = qStandCopy,
-				hmdYawStandRad = hyRefOut,
+				hmdYawStandRad = worldYawStandRad,
 				phiRad = phi,
 				peakTiltDeg = peakTilt,
 				planarity = planarity,

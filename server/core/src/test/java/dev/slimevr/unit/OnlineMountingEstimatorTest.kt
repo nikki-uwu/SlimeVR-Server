@@ -536,12 +536,42 @@ class OnlineMountingEstimatorTest {
 	@Test
 	fun testMakeVisualPreservesTrue3dLateralXAndAxialPosition(@TempDir tmpDir: Path) {
 		val (skel, trMap) = makeFullBenchTrackers()
+		for ((_, tr) in trMap) {
+			tr.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+		}
+		// Forward-facing chest PCB yawed +25 deg toward right (+X, -Z): EulerYZX Y=155 deg -> +Z normal = (+sin 25, 0, -cos 25) = (+0.4226, 0, -0.9063)
 		val chTracker = trMap[TrackerPosition.CHEST]!!
-		// Simulate PCB mounted +25 deg yaw on forward-facing chest (chestBone = IDENTITY after full reset)
-		val qPcbRot = quatRightMulY(Quaternion.IDENTITY, 25.0 * DEG_TO_RAD)
+		val qPcbRot = quatRightMulY(Quaternion.IDENTITY, (180.0 - 25.0) * DEG_TO_RAD)
 		chTracker.resetsHandler.mountingOrientation = qPcbRot.inv()
 		chTracker.setRotation(qPcbRot)
 		chTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+
+		// Outer-front shin PCBs (left normal [-0.97, 0, -0.24], right normal [+0.99, 0, -0.05])
+		val lShTracker = trMap[TrackerPosition.LEFT_LOWER_LEG]!!
+		val qLShPcb = quatRightMulY(Quaternion.IDENTITY, atan2(-0.97, -0.24))
+		lShTracker.resetsHandler.mountingOrientation = qLShPcb.inv()
+		lShTracker.setRotation(qLShPcb)
+		lShTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+
+		val rShTracker = trMap[TrackerPosition.RIGHT_LOWER_LEG]!!
+		val qRShPcb = quatRightMulY(Quaternion.IDENTITY, atan2(+0.99, -0.05))
+		rShTracker.resetsHandler.mountingOrientation = qRShPcb.inv()
+		rShTracker.setRotation(qRShPcb)
+		rShTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+
+		// Anterior thigh and outer-back upper arm PCBs
+		val lThTracker = trMap[TrackerPosition.LEFT_UPPER_LEG]!!
+		val qLThPcb = quatRightMulY(Quaternion.IDENTITY, PI)
+		lThTracker.resetsHandler.mountingOrientation = qLThPcb.inv()
+		lThTracker.setRotation(qLThPcb)
+		lThTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+
+		val lUaTracker = trMap[TrackerPosition.LEFT_UPPER_ARM]!!
+		val qLUaPcb = quatRightMulY(Quaternion.IDENTITY, atan2(-0.86, +0.50))
+		lUaTracker.resetsHandler.mountingOrientation = qLUaPcb.inv()
+		lUaTracker.setRotation(qLUaPcb)
+		lUaTracker.resetsHandler.resetFull(Quaternion.IDENTITY)
+
 		skel.updatePose()
 
 		val mgr = IkHeadingManager(
@@ -552,27 +582,54 @@ class OnlineMountingEstimatorTest {
 		try {
 			val chestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble()
 			val offsets = LinkedHashMap(mgr.trackerPositionEstimator.exportOffsetsMap())
-			// True learned CHEST offset shifted +5.0 cm laterally toward right arm (+X), 12.5 cm above waist, 10.0 cm forward (-Z):
-			// raw localOffset = -u_c = (+0.050, -chestLen - (-0.125), -0.100), rHoriz = hypot(0.050, 0.100) = 0.1118 in [0.060, 0.150].
+			// True learned CHEST offset (+5.0 cm +X, 12.5 cm above waist, -10.0 cm -Z): projects cleanly onto +25 deg forward chest pcbNormal.
 			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, -0.050, -0.125, +0.100)
+			// Thigh with Q-angle u_c.x leak (-3.4 cm -> -u_c.x = +3.4 cm inner) still anchors horizontally along front -Z pcbNormal.
+			offsets["HIP->L_TH"] = listOf(-0.127, -0.080, -0.110, -0.034, +0.322, +0.042)
+			// Shins with tibial bow / stance tilt (u_c.x = -0.062 / +0.083, u_c.z = -0.085 / -0.071 -> -u_c points INNER-BACK!)
+			// must render OUTER-FRONT along pcbNormal at exact learned axial height (-0.342 / -0.350 m).
+			offsets["L_TH->L_SH"] = listOf(-0.022, -0.086, +0.052, -0.0615, +0.3420, -0.0848)
+			offsets["R_TH->R_SH"] = listOf(+0.015, -0.078, +0.042, +0.0827, +0.3504, -0.0708)
+			// Upper arm with u_c posterior-inward projection stays on outer-back pcbNormal.
+			offsets["CH->L_UA"] = listOf(-0.180, +0.070, +0.130, +0.051, +0.163, -0.042)
 			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
 
 			val snap = mgr.forceRefreshSnapshot()
 			val chVis = snap.trackerVisuals.first { it.bodyPart == "CHEST" }
-			assertEquals(+0.050, chVis.localOffsetMeters[0], 1e-4, "Lateral +5 cm +X offset must be preserved")
-			assertEquals(-chestLen + 0.125, chVis.localOffsetMeters[1], 1e-4, "Axial Y height must match")
-			assertEquals(-0.100, chVis.localOffsetMeters[2], 1e-4, "Anterior -Z offset must match")
+			val chDot = 0.050 * sin((180.0 - 25.0) * DEG_TO_RAD) + (-0.100) * cos((180.0 - 25.0) * DEG_TO_RAD)
+			assertEquals(chDot * sin((180.0 - 25.0) * DEG_TO_RAD), chVis.localOffsetMeters[0], 1e-4, "Chest X follows pcbNormal")
+			assertEquals(-chestLen + 0.125, chVis.localOffsetMeters[1], 1e-4, "Chest axial Y height must match")
+			assertEquals(chDot * cos((180.0 - 25.0) * DEG_TO_RAD), chVis.localOffsetMeters[2], 1e-4, "Chest Z follows pcbNormal")
 
-			// Excess radial magnitude clamps radially into [0.060, 0.150] while preserving +X/+Z sign & ratio
+			val lThVis = snap.trackerVisuals.first { it.bodyPart == "LEFT_UPPER_LEG" }
+			assertEquals(0.0, lThVis.localOffsetMeters[0], 1e-3, "Anterior thigh must ignore Q-angle lateral leak")
+			assertEquals(-0.322, lThVis.localOffsetMeters[1], 1e-4, "Thigh axial Y height must match")
+			assertEquals(-0.042, lThVis.localOffsetMeters[2], 1e-4, "Thigh front depth clamped along -Z pcbNormal")
+
+			val lShVis = snap.trackerVisuals.first { it.bodyPart == "LEFT_LOWER_LEG" }
+			val rShVis = snap.trackerVisuals.first { it.bodyPart == "RIGHT_LOWER_LEG" }
+			assertTrue(lShVis.localOffsetMeters[0] < -0.025, "L_SH must render OUTER (-X), got ${lShVis.localOffsetMeters[0]}")
+			assertTrue(lShVis.localOffsetMeters[2] < -0.004, "L_SH must render FRONT (-Z), got ${lShVis.localOffsetMeters[2]}")
+			assertEquals(-0.3420, lShVis.localOffsetMeters[1], 1e-4, "L_SH axial ankle height must match -u_c.y")
+			assertTrue(rShVis.localOffsetMeters[0] > +0.025, "R_SH must render OUTER (+X), got ${rShVis.localOffsetMeters[0]}")
+			assertTrue(rShVis.localOffsetMeters[2] <= 0.0, "R_SH must render FRONT (-Z), got ${rShVis.localOffsetMeters[2]}")
+			assertEquals(-0.3504, rShVis.localOffsetMeters[1], 1e-4, "R_SH axial ankle height must match -u_c.y")
+
+			val lUaVis = snap.trackerVisuals.first { it.bodyPart == "LEFT_UPPER_ARM" }
+			assertTrue(lUaVis.localOffsetMeters[0] < -0.045, "L_UA must render OUTER (-X), got ${lUaVis.localOffsetMeters[0]}")
+			assertTrue(lUaVis.localOffsetMeters[2] > +0.020, "L_UA must render BACK (+Z), got ${lUaVis.localOffsetMeters[2]}")
+			assertEquals(-0.163, lUaVis.localOffsetMeters[1], 1e-4, "L_UA axial height must match")
+
+			// Excess radial magnitude clamps radially into [0.060, 0.150] strictly along pcbNormal
 			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, -0.120, -0.125, +0.160)
 			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
 			val snapClamped = mgr.forceRefreshSnapshot()
 			val chClamped = snapClamped.trackerVisuals.first { it.bodyPart == "CHEST" }
 			val rHorizClamped = hypot(chClamped.localOffsetMeters[0], chClamped.localOffsetMeters[2])
 			assertEquals(0.150, rHorizClamped, 1e-4)
-			assertTrue(chClamped.localOffsetMeters[0] > 0.085, "Clamped X must stay proportionally positive: ${chClamped.localOffsetMeters[0]}")
+			assertTrue(chClamped.localOffsetMeters[0] > 0.055, "Clamped X must align with +25 deg forward pcbNormal: ${chClamped.localOffsetMeters[0]}")
 
-			// Box 3D orientation still preserves pcbLocalRot (+25 deg yaw relative to chestBone)
+			// Box 3D orientation still preserves pcbLocalRot (+25 deg yaw on forward-facing chestBone)
 			val qVisLocal = Quaternion(
 				chVis.pcbLocalRot[3].toFloat(),
 				chVis.pcbLocalRot[0].toFloat(),

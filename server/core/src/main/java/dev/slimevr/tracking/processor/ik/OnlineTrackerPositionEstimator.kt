@@ -17,6 +17,7 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -99,6 +100,11 @@ class OnlineTrackerPositionEstimator(
 		const val BCLS_MIN_QUIET_DT_S = 2.0
 		const val BCLS_DEFAULT_SIGMA_K = 0.045
 		const val BCLS_RAW_FLOOR_FRAC = 0.35
+		private const val BATCH_MIN_K_FROB = 2.0
+		private const val BATCH_WEAK_EIG_REF = 25.0
+		private const val BATCH_WEAK_EIG_POW = 1.5
+		private const val BATCH_BCLS_RAW_MIN = 12.0
+		private const val BATCH_BCLS_NOISE_MULT = 2.5
 		const val STAB_THRESH_M = 0.008
 		const val STAB_WINDOW_S = 10.0
 		const val HIST_CAP = 16
@@ -252,8 +258,8 @@ class OnlineTrackerPositionEstimator(
 			setRow6(dst[1], 0.0, 0.5 * lWa, -0.055, 0.0, -0.5 * lCh, +0.115)
 			setRow6(dst[2], -0.9 * wh, -0.065, -0.105, -0.015, 0.65 * lTh, +0.040)
 			setRow6(dst[3], +0.9 * wh, -0.065, -0.105, +0.015, 0.65 * lTh, +0.040)
-			setRow6(dst[4], -0.015, -0.26 * lTh, +0.055, -0.020, 0.70 * lSn, -0.045)
-			setRow6(dst[5], +0.015, -0.26 * lTh, +0.055, +0.020, 0.70 * lSn, -0.045)
+			setRow6(dst[4], -0.015, -0.26 * lTh, +0.055, 0.0, 0.70 * lSn, -0.045)
+			setRow6(dst[5], +0.015, -0.26 * lTh, +0.055, 0.0, 0.70 * lSn, -0.045)
 			setRow6(dst[6], -0.9 * ws, +0.22 * lCh, +0.130, +0.055, 0.48 * lUa, -0.025)
 			setRow6(dst[7], +0.9 * ws, +0.22 * lCh, +0.130, -0.055, 0.48 * lUa, -0.025)
 			setRow6(
@@ -340,6 +346,15 @@ class OnlineTrackerPositionEstimator(
 				v[off + 2] *= sr
 			}
 			clampVec3Static(v, off, maxNorm)
+		}
+
+		private fun maxWarmStartRadial(e: Int, isChild: Boolean): Double = when (e) {
+			0 -> 0.13
+			1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> if (isChild) 0.22 else 0.14
+			2, 3 -> if (isChild) 0.13 else 0.295
+			4, 5 -> if (isChild) 0.11 else 0.13
+			6, 7 -> if (isChild) 0.13 else 0.295
+			else -> 0.295
 		}
 
 		private fun clampEndpointDeviation3(v: DoubleArray, off: Int, nom: DoubleArray, maxDev: Double) {
@@ -587,6 +602,7 @@ class OnlineTrackerPositionEstimator(
 			val aMat = DoubleArray(18)
 			val yVec = DoubleArray(3)
 			val ebFl = DoubleArray(6)
+			val lamMode = DoubleArray(6)
 			val uPr = DoubleArray(6)
 			val uCur = DoubleArray(6)
 
@@ -623,6 +639,41 @@ class OnlineTrackerPositionEstimator(
 						val cKOff = i * 81 + c * 9
 						val pAOff = i * 27 + p * 3
 						val cAOff = i * 27 + c * 3
+						var apSq = 0.0
+						var acSq = 0.0
+						for (m in 0 until 3) {
+							val ap = aF[pAOff + m]
+							val ac = aF[cAOff + m]
+							apSq += ap * ap
+							acSq += ac * ac
+						}
+						if (!apSq.isFinite() ||
+							!acSq.isFinite() ||
+							apSq > MAX_ACC_MPS2 * MAX_ACC_MPS2 ||
+							acSq > MAX_ACC_MPS2 * MAX_ACC_MPS2
+						) {
+							continue
+						}
+						var kpSq = 0.0
+						var kcSq = 0.0
+						for (m in 0 until 9) {
+							val kpVal = kF[pKOff + m]
+							val kcVal = kF[cKOff + m]
+							kpSq += kpVal * kpVal
+							kcSq += kcVal * kcVal
+						}
+						if (!kpSq.isFinite() ||
+							!kcSq.isFinite() ||
+							kpSq > MAX_K_FROB * MAX_K_FROB ||
+							kcSq > MAX_K_FROB * MAX_K_FROB
+						) {
+							continue
+						}
+						val kp = sqrt(kpSq)
+						val kc = sqrt(kcSq)
+						if (max(kp, kc) < BATCH_MIN_K_FROB) continue
+						if (e in 2..5 && kc < BATCH_MIN_K_FROB) continue
+
 						var rSq = 0.0
 						var ySq = 0.0
 						for (row in 0 until 3) {
@@ -684,58 +735,59 @@ class OnlineTrackerPositionEstimator(
 					for (r in 0 until 6) {
 						for (col in 0 until 6) {
 							matRaw[r][col] = gRaw[r * 6 + col]
-							matBias[r][col] = bias6[r * 6 + col]
 						}
 					}
-					val eigsRaw = EigenDecomposition(Array2DRowRealMatrix(matRaw, false)).realEigenvalues
-					var meRaw = eigsRaw[0]
-					for (k in 1 until 6) if (eigsRaw[k] < meRaw) meRaw = eigsRaw[k]
-					val eigsBias = EigenDecomposition(Array2DRowRealMatrix(matBias, false)).realEigenvalues
-					var meBias = eigsBias[0]
-					for (k in 1 until 6) if (eigsBias[k] > meBias) meBias = eigsBias[k]
-
-					if (wDtSum > 1e-6 && meRaw > 2.0 * meBias) {
+					val decRaw = EigenDecomposition(Array2DRowRealMatrix(matRaw, false))
+					val eigsRaw = decRaw.realEigenvalues
+					val vRaw = decRaw.v
+					for (k in 0 until 6) {
+						val rawD = max(0.0, eigsRaw[k])
+						var bD = 0.0
 						for (r in 0 until 6) {
+							val vr = vRaw.getEntry(r, k)
+							var bvc = 0.0
 							for (col in 0 until 6) {
-								matDiff[r][col] = gRaw[r * 6 + col] - bias6[r * 6 + col]
+								bvc += bias6[r * 6 + col] * vRaw.getEntry(col, k)
 							}
+							bD += vr * bvc
 						}
-						val dec = EigenDecomposition(Array2DRowRealMatrix(matDiff, false))
-						val eigsD = dec.realEigenvalues
-						val vMat = dec.v
-						for (k in 0 until 6) {
-							var rawD = 0.0
-							for (r in 0 until 6) {
-								val vr = vMat.getEntry(r, k)
-								var gvc = 0.0
-								for (col in 0 until 6) {
-									gvc += gRaw[r * 6 + col] * vMat.getEntry(col, k)
-								}
-								rawD += vr * gvc
-							}
-							ebFl[k] = max(eigsD[k], BCLS_RAW_FLOOR_FRAC * max(0.0, rawD))
+						val bPos = max(0.0, bD)
+						// Apply BCLS subtraction only along modes cleanly above noise floor; ramp Tikhonov ridge on weak axes.
+						val debD = if (wDtSum > 1e-6 && rawD > BATCH_BCLS_NOISE_MULT * bPos && rawD >= BATCH_BCLS_RAW_MIN) {
+							max(rawD - bPos, BCLS_RAW_FLOOR_FRAC * rawD)
+						} else {
+							rawD
 						}
-						for (r in 0 until 6) {
-							for (col in r until 6) {
-								var sum = 0.0
-								for (k in 0 until 6) {
-									sum += ebFl[k] * vMat.getEntry(r, k) * vMat.getEntry(col, k)
-								}
-								matDeb[r][col] = sum
-								matDeb[col][r] = sum
-							}
-						}
-					} else {
-						for (r in 0 until 6) {
-							for (col in 0 until 6) {
-								matDeb[r][col] = gRaw[r * 6 + col]
-							}
+						ebFl[k] = debD
+						lamMode[k] = if (debD < BATCH_WEAK_EIG_REF) {
+							min(lam * 100.0, lam * (BATCH_WEAK_EIG_REF / max(debD, 0.5)).pow(BATCH_WEAK_EIG_POW))
+						} else {
+							lam
 						}
 					}
-
 					for (r in 0 until 6) {
-						matDeb[r][r] += lam
-						rhsDeb[r] = rhsE[r] + lam * uPr[r]
+						for (col in r until 6) {
+							var sumA = 0.0
+							var sumL = 0.0
+							for (k in 0 until 6) {
+								val vr = vRaw.getEntry(r, k)
+								val vc = vRaw.getEntry(col, k)
+								val lK = lamMode[k]
+								sumA += (ebFl[k] + lK) * vr * vc
+								sumL += lK * vr * vc
+							}
+							matDeb[r][col] = sumA
+							matDeb[col][r] = sumA
+							matBias[r][col] = sumL
+							matBias[col][r] = sumL
+						}
+					}
+					for (r in 0 until 6) {
+						var lp = 0.0
+						for (col in 0 until 6) {
+							lp += matBias[r][col] * uPr[col]
+						}
+						rhsDeb[r] = rhsE[r] + lp
 					}
 					val sol = IkMath.solveLinearSystem(matDeb, rhsDeb, uPr)
 					System.arraycopy(sol, 0, uCur, 0, 6)
@@ -771,15 +823,17 @@ class OnlineTrackerPositionEstimator(
 					System.arraycopy(nom, 0, uCur, 0, 6)
 				}
 
-				// Guard exported offsets within loadWarmStart and IkHeadingConfigManager limits.
+				// Guard exported offsets within anatomical limb radii, loadWarmStart, and IkHeadingConfigManager limits.
 				val maxP = if (e == 6 || e == 7) 0.28 else 0.15
 				val maxC = if (e == 1 || e == IkDefaults.EDGE_HIP_CHEST_DIRECT) 0.23 else 0.15
-				clampRadialAndNorm3(uCur, 0, 0.295, 0.445)
-				clampRadialAndNorm3(uCur, 3, 0.295, 0.445)
+				val maxRadP = maxWarmStartRadial(e, isChild = false)
+				val maxRadC = maxWarmStartRadial(e, isChild = true)
+				clampRadialAndNorm3(uCur, 0, maxRadP, 0.445)
+				clampRadialAndNorm3(uCur, 3, maxRadC, 0.445)
 				clampEndpointDeviation3(uCur, 0, nom, maxP)
 				clampEndpointDeviation3(uCur, 3, nom, maxC)
-				clampRadialAndNorm3(uCur, 0, 0.295, 0.445)
-				clampRadialAndNorm3(uCur, 3, 0.295, 0.445)
+				clampRadialAndNorm3(uCur, 0, maxRadP, 0.445)
+				clampRadialAndNorm3(uCur, 3, maxRadC, 0.445)
 				if (!isValidSingleEdgeGeometry(e, uCur[0], uCur[1], uCur[2], uCur[3], uCur[4], uCur[5])) {
 					System.arraycopy(nom, 0, uCur, 0, 6)
 				}
