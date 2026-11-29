@@ -1484,7 +1484,14 @@ class AutoHeadingRecovery(
 	private val hmdStandAnchorPos = FloatArray(3)
 	private val hmdStandAnchorQ = FloatArray(4) { if (it == 3) 1f else 0f }
 	private var hmdMoveClockS: Double = 0.0
-	private var lastHmdMoveClockS: Double = 0.0
+	private var lastHmdMoveClockS: Double = -1e9
+	private var yStepDwellS: Double = 0.0
+	private var yStepSumY: Double = 0.0
+	private var yStepCount: Int = 0
+	private var yStepDistinctMoves: Int = 0
+
+	@Volatile
+	private var lastHmdOffHead: Boolean = false
 
 	// Per-tracker recent SVF4 disagreement memory (blocks quiet-stand duck-foot oscillation for 90 s)
 	private val lastSvfVetoClockS = DoubleArray(NUM_IMUS) { -1e9 }
@@ -1720,6 +1727,8 @@ class AutoHeadingRecovery(
 
 	fun isSidewaysGaze(): Boolean = enabled && !pausedForCalibration && liveCoupling.sidewaysGaze
 
+	internal fun isHmdOffHeadLatest(): Boolean = lastHmdOffHead
+
 	fun getAppliedYawDegCopy(): DoubleArray = synchronized(applyStateLock) { appliedYawDeg.copyOf() }
 
 	fun getSeatedDriftTelemetry(): SeatedLyingDriftEstimator.SeatedDriftTelemetry = seatedLyingDrift.getTelemetry()
@@ -1822,6 +1831,13 @@ class AutoHeadingRecovery(
 		liveCoupling = dst
 	}
 
+	private fun resetYStepCandidate() {
+		yStepDwellS = 0.0
+		yStepSumY = 0.0
+		yStepCount = 0
+		yStepDistinctMoves = 0
+	}
+
 	private fun clearAutoHeadingCoreLocked() {
 		ring5Write = 0
 		ring5Count = 0
@@ -1854,6 +1870,9 @@ class AutoHeadingRecovery(
 		hasPrev5HzMotionSample = false
 		lastSvfVetoClockS.fill(-1e9)
 		hasHmdStandAnchor = false
+		lastHmdMoveClockS = -1e9
+		lastHmdOffHead = false
+		resetYStepCandidate()
 		nonUprightAccumS = 0.0
 		lastNonUpDurS = 0.0
 		hadNonUprightStretch = false
@@ -1933,7 +1952,10 @@ class AutoHeadingRecovery(
 			ring25ReadyForHold = false
 			hasPrev5HzMotionSample = false
 			hasHmdStandAnchor = false
+			lastHmdMoveClockS = -1e9
+			resetYStepCandidate()
 			recentPostureHold = false
+			lastHmdOffHead = false
 			motionSinceLastInfer = true
 			synchronized(applyStateLock) {
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
@@ -2059,7 +2081,10 @@ class AutoHeadingRecovery(
 			ring25ReadyForHold = false
 			hasPrev5HzMotionSample = false
 			hasHmdStandAnchor = false
+			lastHmdMoveClockS = -1e9
+			resetYStepCandidate()
 			recentPostureHold = false
+			lastHmdOffHead = false
 			motionSinceLastInfer = true
 			synchronized(applyStateLock) {
 				System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
@@ -2620,9 +2645,10 @@ class AutoHeadingRecovery(
 		rRshY: Double,
 	): Boolean {
 		if (!phY.isFinite() || !rChY.isFinite() || !rHipY.isFinite()) return false
-		if (phY < 0.78 * yStandM || rChY < 0.78 || rHipY < 0.78) return false
+		val expectedEyeH = trackerPositionEstimator.getExpectedEyeHeightM()
+		if (phY < yStandM - 0.22 * expectedEyeH || rChY < 0.78 || rHipY < 0.78) return false
 		val bothLegs = (min(rLthY, rRthY) >= 0.65) && (max(rLshY, rRshY) >= 0.45)
-		val oneLegStance = (phY >= 0.88 * yStandM) &&
+		val oneLegStance = (phY >= yStandM - 0.12 * expectedEyeH) &&
 			((rLthY >= 0.80 && rLshY >= 0.65) || (rRthY >= 0.80 && rRshY >= 0.65))
 		return bothLegs || oneLegStance
 	}
@@ -2646,6 +2672,7 @@ class AutoHeadingRecovery(
 		if (!isFiniteVec3(ph) || !isFiniteNonZeroQuat(qH) || !dtS.isFinite()) return
 		val dt = dtS.coerceIn(0.0, 0.5)
 		hmdMoveClockS += dt
+		var anchorMovedThisTick = false
 		if (!hasHmdStandAnchor) {
 			hmdStandAnchorPos[0] = ph.x
 			hmdStandAnchorPos[1] = ph.y
@@ -2654,7 +2681,6 @@ class AutoHeadingRecovery(
 			hmdStandAnchorQ[1] = qH.y
 			hmdStandAnchorQ[2] = qH.z
 			hmdStandAnchorQ[3] = qH.w
-			lastHmdMoveClockS = hmdMoveClockS
 			hasHmdStandAnchor = true
 		} else {
 			val dx = (ph.x - hmdStandAnchorPos[0]).toDouble()
@@ -2700,27 +2726,61 @@ class AutoHeadingRecovery(
 				hmdStandAnchorQ[2] = qH.z
 				hmdStandAnchorQ[3] = qH.w
 				lastHmdMoveClockS = hmdMoveClockS
+				anchorMovedThisTick = true
 			}
 		}
 		val hmdMovedRecently = (hmdMoveClockS - lastHmdMoveClockS) <= 2.0
+		val hmdMovingNow = (hmdMoveClockS - lastHmdMoveClockS) <= 0.60
+		val expectedEyeH = trackerPositionEstimator.getExpectedEyeHeightM()
+		val phY = ph.y.toDouble()
+		val hmdPosValid = ph.y.isFinite() &&
+			(ph.x * ph.x + ph.y * ph.y + ph.z * ph.z > 1e-6f) &&
+			(ph.y > 0.8f || hmdMovedRecently)
+		val strictUpright = (rChY > 0.90 && rHipY > 0.90 && rLthY > 0.88 && rRthY > 0.88 && rLshY > 0.80 && rRshY > 0.80)
+		val veryUpright = (rChY > 0.94 && rHipY > 0.94 && rLthY > 0.94 && rRthY > 0.94 && rLshY > 0.85 && rRshY > 0.85)
 
-		if (ph.y > 0.8f &&
-			rChY > 0.94 &&
-			rHipY > 0.94 &&
-			rLthY > 0.94 &&
-			rRthY > 0.94 &&
-			rLshY > 0.85 &&
-			rRshY > 0.85
-		) {
+		if (hmdPosValid && !lastHmdOffHead && veryUpright) {
 			if (yStandSamples < 50) {
-				if (yStandSamples < 5 || hmdMovedRecently) {
-					yStandM = if (yStandSamples == 0) ph.y.toDouble() else 0.9 * yStandM + 0.1 * ph.y.toDouble()
+				if ((yStandSamples < 5 && ph.y > 0.8f) || hmdMovedRecently) {
+					yStandM = if (yStandSamples == 0) phY else 0.9 * yStandM + 0.1 * phY
 					yStandSamples++
 				}
-			} else if (hmdMovedRecently && ph.y.toDouble() >= 0.88 * yStandM) {
+			} else if (hmdMovedRecently && phY >= yStandM - 0.12 * expectedEyeH) {
 				val alpha = (1.0 - exp(-dt / 15.0)).coerceIn(0.0, 0.05)
-				yStandM += alpha * (ph.y.toDouble() - yStandM)
+				yStandM += alpha * (phY - yStandM)
 			}
+		}
+
+		// Sustained step-shift re-anchor (e.g. mid-session +-50 cm floor jump while worn & upright)
+		if (yStandSamples >= 5) {
+			if (!hmdPosValid || !strictUpright || lastHmdOffHead || abs(phY - yStandM) <= 0.12 * expectedEyeH) {
+				resetYStepCandidate()
+			} else if (!hmdMovingNow) {
+				if (hmdMoveClockS - lastHmdMoveClockS > 1.0) {
+					resetYStepCandidate()
+				}
+			} else if (veryUpright) {
+				if (yStepCount > 0 && abs(phY - yStepSumY / yStepCount) > 0.12) {
+					yStepDwellS = dt
+					yStepSumY = phY
+					yStepCount = 1
+					yStepDistinctMoves = if (anchorMovedThisTick) 1 else 0
+				} else {
+					yStepDwellS += dt
+					yStepSumY += phY
+					yStepCount++
+					if (anchorMovedThisTick) {
+						yStepDistinctMoves++
+					}
+				}
+				if (yStepDwellS >= 2.5 && yStepDistinctMoves >= 2 && yStepCount > 0) {
+					yStandM = yStepSumY / yStepCount
+					yStandSamples = max(yStandSamples, 50)
+					resetYStepCandidate()
+				}
+			}
+		} else {
+			resetYStepCandidate()
 		}
 	}
 
@@ -3043,12 +3103,16 @@ class AutoHeadingRecovery(
 				upFrac
 			}
 
+			// Evaluate HMD-off-head before upright return so lastHmdOffHead cannot stay latched on height shifts
+			val hmdOffHead = isHmdOffHead(wsQ, wsV, tLen, wsAf, wsAhf, effN25)
+
 			if (upFrac < UPRIGHT_FRAC_MIN || recent2sUpFrac < RECENT_POSTURE_UPRIGHT_MIN) {
 				val effUpFrac = min(upFrac, recent2sUpFrac)
 				synchronized(ringLock) {
 					if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
 						return lastSnapshot
 					}
+					lastHmdOffHead = hmdOffHead
 					synchronized(applyStateLock) {
 						System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 					}
@@ -3065,11 +3129,12 @@ class AutoHeadingRecovery(
 
 			// Explicit HMD-off-head / HMD-on-table pause gate (catches table-rest even on tall >= 1.7m tables!):
 			// Check recent 15 s of 5 Hz poses + 25 Hz SVF4 accel: frozen HMD while body moves -> PAUSED_POSTURE (HOLD, 0.0 ms).
-			if (isHmdOffHead(wsQ, wsV, tLen, wsAf, wsAhf, effN25)) {
+			if (hmdOffHead) {
 				synchronized(ringLock) {
 					if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
 						return lastSnapshot
 					}
+					lastHmdOffHead = true
 					synchronized(applyStateLock) {
 						System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
 					}
@@ -3089,6 +3154,7 @@ class AutoHeadingRecovery(
 					if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
 						return lastSnapshot
 					}
+					lastHmdOffHead = false
 					// Freeze target at current applied yaw when stationary so motionless periods have zero drift creep.
 					synchronized(applyStateLock) {
 						System.arraycopy(appliedYawDeg, 0, targetSafeDeg, 0, NUM_IMUS)
@@ -3180,7 +3246,11 @@ class AutoHeadingRecovery(
 			val snapCalChInfo: Double
 			val snapCalAcRms: Double
 			synchronized(ringLock) {
-				if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing || recentPostureHold) {
+				if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
+					return lastSnapshot
+				}
+				lastHmdOffHead = false
+				if (recentPostureHold) {
 					return lastSnapshot
 				}
 

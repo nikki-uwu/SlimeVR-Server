@@ -9,6 +9,7 @@ import io.github.axisangles.ktmath.Vector3
 import java.util.Arrays
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -156,6 +157,19 @@ class OnlineMountingEstimator {
 	private var lastStepSec = 0.0
 	private var hasStandY = false
 	private var yStandEma = 0.0
+	private var expectedBodyHeightM: Double = 1.60
+	private var standInitSamples: Int = 0
+	private var hasHmdMoveAnchor: Boolean = false
+	private var hmdAnchorSec: Double = 0.0
+	private var hmdAnchorX: Double = 0.0
+	private var hmdAnchorY: Double = 0.0
+	private var hmdAnchorZ: Double = 0.0
+	private val hmdAnchorR = DoubleArray(9)
+	private var lastHmdMoveSec: Double = -1e9
+	private var yStepDwellS: Double = 0.0
+	private var yStepFrozenS: Double = 0.0
+	private var yStepSumY: Double = 0.0
+	private var yStepCount: Int = 0
 	private var lastUprightSec = -1e9
 	private var resetCooldownS = 0.0
 	private var tickDt = 0.0
@@ -224,6 +238,7 @@ class OnlineMountingEstimator {
 	private var ahSvfBandOk = false
 	private var ahPausedPosture = false
 	private var ahSidewaysGaze = false
+	private var ahOffHead = false
 	private val ahAppliedYawDeg9 = DoubleArray(IkDefaults.NUM_IMUS)
 	private val ahSvfObsDeg9 = DoubleArray(IkDefaults.NUM_IMUS)
 	private val ahSvfNodeInfo9 = DoubleArray(IkDefaults.NUM_IMUS)
@@ -351,6 +366,8 @@ class OnlineMountingEstimator {
 		lastStepSec = 0.0
 		hasStandY = false
 		yStandEma = 0.0
+		expectedBodyHeightM = 1.60
+		standInitSamples = 0
 		lastUprightSec = -1e9
 		resetCooldownS = 0.0
 		tickDt = 0.0
@@ -368,6 +385,10 @@ class OnlineMountingEstimator {
 	@Synchronized
 	fun onYawOrRecenterPause() {
 		resetCooldownS = 0.8
+		yStepDwellS = 0.0
+		yStepFrozenS = 0.0
+		yStepSumY = 0.0
+		yStepCount = 0
 		clearSignalBuffers()
 	}
 
@@ -377,6 +398,7 @@ class OnlineMountingEstimator {
 		ahSvfBandOk = false
 		ahPausedPosture = false
 		ahSidewaysGaze = false
+		ahOffHead = false
 		ahAppliedYawDeg9.fill(0.0)
 		ahSvfObsDeg9.fill(0.0)
 		ahSvfNodeInfo9.fill(0.0)
@@ -392,12 +414,19 @@ class OnlineMountingEstimator {
 		disturbanceFilter: HighDisturbanceTrackerFilter?,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
 	) {
+		val posEst = trackerPositionEstimator
+		val expEyeH = if (posEst != null) posEst.getExpectedEyeHeightM() else Double.NaN
+		if (expEyeH.isFinite() && expEyeH >= 0.6) {
+			expectedBodyHeightM = expEyeH
+		}
+
 		if (autoHeading != null && autoHeading.enabled && !autoHeading.pausedForCalibration) {
 			ahCouplingActive = true
 			ahCalLocked = autoHeading.isCalLocked()
 			ahSvfBandOk = autoHeading.isSvfBandOk()
 			ahPausedPosture = autoHeading.isPausedPosture()
 			ahSidewaysGaze = autoHeading.isSidewaysGaze()
+			ahOffHead = autoHeading.isHmdOffHeadLatest()
 			for (k in 0 until IkDefaults.NUM_IMUS) {
 				ahAppliedYawDeg9[k] = autoHeading.getAppliedYawDeg(k)
 				ahSvfObsDeg9[k] = autoHeading.getSvfObsDeg(k)
@@ -409,6 +438,7 @@ class OnlineMountingEstimator {
 			ahSvfBandOk = false
 			ahPausedPosture = false
 			ahSidewaysGaze = false
+			ahOffHead = false
 			ahAppliedYawDeg9.fill(0.0)
 			ahSvfObsDeg9.fill(0.0)
 			ahSvfNodeInfo9.fill(0.0)
@@ -441,6 +471,17 @@ class OnlineMountingEstimator {
 		prevRiValid = false
 		svfInit = false
 		hmdSvfInit = false
+		hasHmdMoveAnchor = false
+		hmdAnchorSec = 0.0
+		hmdAnchorX = 0.0
+		hmdAnchorY = 0.0
+		hmdAnchorZ = 0.0
+		hmdAnchorR.fill(0.0)
+		lastHmdMoveSec = -1e9
+		yStepDwellS = 0.0
+		yStepFrozenS = 0.0
+		yStepSumY = 0.0
+		yStepCount = 0
 		chAccS1.fill(0.0)
 		chAccS2.fill(0.0)
 		chAccF.fill(0.0)
@@ -834,6 +875,36 @@ class OnlineMountingEstimator {
 			lagPtr = 0
 			lagCount = 0
 		}
+		if (!hmdOk) {
+			hasHmdMoveAnchor = false
+		} else if (!hasHmdMoveAnchor) {
+			hasHmdMoveAnchor = true
+			hmdAnchorSec = tCur
+			hmdAnchorX = hmdPosF[0]
+			hmdAnchorY = hmdPosF[1]
+			hmdAnchorZ = hmdPosF[2]
+			System.arraycopy(curRh, 0, hmdAnchorR, 0, 9)
+		} else {
+			val dtAnchor = tCur - hmdAnchorSec
+			if (dtAnchor >= 0.18) {
+				val dx = hmdPosF[0] - hmdAnchorX
+				val dy = hmdPosF[1] - hmdAnchorY
+				val dz = hmdPosF[2] - hmdAnchorZ
+				val dist = sqrt(dx * dx + dy * dy + dz * dz)
+				var tr = 0.0
+				for (m in 0 until 9) tr += hmdAnchorR[m] * curRh[m]
+				val angDeg = acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+				if (dist > 0.002 || angDeg > 0.5) {
+					lastHmdMoveSec = tCur
+				}
+				hmdAnchorSec = tCur
+				hmdAnchorX = hmdPosF[0]
+				hmdAnchorY = hmdPosF[1]
+				hmdAnchorZ = hmdPosF[2]
+				System.arraycopy(curRh, 0, hmdAnchorR, 0, 9)
+			}
+		}
+		val hmdMovingNow = hasHmdMoveAnchor && (tCur - lastHmdMoveSec) <= 0.60
 		val acChY = abs(chAccF[1])
 		val acChMag = sqrt(chAccF[0] * chAccF[0] + chAccF[1] * chAccF[1] + chAccF[2] * chAccF[2])
 
@@ -946,33 +1017,109 @@ class OnlineMountingEstimator {
 		}
 
 		// Strict upright standing height EMA
-		var allOk = hmdOk && (resetCooldownS <= 0.0)
+		var coreTrackersOk = true
 		var minRyAll = 1.0
 		var maxOmAll = 0.0
 		for (k in 0 until NUM_SLOTS) {
 			if (is6T && k == SLOT_WAIST) continue
 			if (!tkOk[k]) {
-				allOk = false
+				coreTrackersOk = false
 				break
 			}
 			if (ry[k] < minRyAll) minRyAll = ry[k]
 			if (omMagDeg[k] > maxOmAll) maxOmAll = omMagDeg[k]
 		}
+		val allOk = hmdOk && (resetCooldownS <= 0.0) && coreTrackersOk
 		if (allOk && minRyAll > 0.86 && maxOmAll < 60.0) {
 			if (!hasStandY) {
-				if (phY > 0.80) {
+				if (phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6) && (phY > 0.25 || hmdMovingNow)) {
 					yStandEma = phY
 					hasStandY = true
+					standInitSamples = 1
 					lastUprightSec = tCur
 				}
-			} else if (phY >= 0.82 * yStandEma) {
-				val alphaY = 1.0 - exp(-dt / if (phY > yStandEma) 5.0 else 30.0)
-				yStandEma += alphaY * (phY - yStandEma)
-				lastUprightSec = tCur
+			} else if (phY >= yStandEma - 0.18 * expectedBodyHeightM) {
+				if (!ahOffHead) {
+					lastUprightSec = tCur
+				}
+				if (standInitSamples < 5 || (hmdMovingNow && !ahOffHead)) {
+					val alphaY = 1.0 - exp(-dt / if (phY > yStandEma) 5.0 else 30.0)
+					yStandEma += alphaY * (phY - yStandEma)
+					if (standInitSamples < 1000) standInitSamples++
+				}
 			}
 		}
 
-		val hRatio = if (hasStandY && yStandEma > 0.3) phY / yStandEma else 0.0
+		// Sustained step-shift re-anchor (mid-session playspace floor jump)
+		if (hasStandY && abs(phY - yStandEma) > 0.18 * expectedBodyHeightM) {
+			val strictUpright = coreTrackersOk &&
+				ry[SLOT_HIP] > 0.88 &&
+				ry[SLOT_CHEST] > 0.88 &&
+				ry[SLOT_L_TH] > 0.85 &&
+				ry[SLOT_R_TH] > 0.85 &&
+				ry[SLOT_L_SH] > 0.78 &&
+				ry[SLOT_R_SH] > 0.78
+			val veryUpright = coreTrackersOk &&
+				ry[SLOT_HIP] > 0.90 &&
+				ry[SLOT_CHEST] > 0.90 &&
+				(is6T || ry[SLOT_WAIST] > 0.90) &&
+				ry[SLOT_L_TH] > 0.90 &&
+				ry[SLOT_R_TH] > 0.90 &&
+				ry[SLOT_L_SH] > 0.85 &&
+				ry[SLOT_R_SH] > 0.85 &&
+				maxOmAll < 60.0
+			val phyOk = phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6)
+			if (!strictUpright || ahOffHead || !hmdOk || resetCooldownS > 0.0 || !phyOk) {
+				yStepDwellS = 0.0
+				yStepFrozenS = 0.0
+				yStepSumY = 0.0
+				yStepCount = 0
+			} else if (!hmdMovingNow) {
+				yStepFrozenS += dt
+				if (yStepFrozenS > 1.0) {
+					yStepDwellS = 0.0
+					yStepFrozenS = 0.0
+					yStepSumY = 0.0
+					yStepCount = 0
+				}
+			} else {
+				yStepFrozenS = 0.0
+				if (veryUpright) {
+					if (yStepCount > 0) {
+						val yStepMean = yStepSumY / yStepCount
+						if (abs(phY - yStepMean) <= 0.12) {
+							yStepSumY += phY
+							yStepCount++
+							yStepDwellS += dt
+						} else {
+							yStepSumY = phY
+							yStepCount = 1
+							yStepDwellS = dt
+						}
+					} else {
+						yStepSumY = phY
+						yStepCount = 1
+						yStepDwellS = dt
+					}
+					if (yStepDwellS >= 2.5 && yStepCount > 0) {
+						yStandEma = yStepSumY / yStepCount
+						standInitSamples = max(standInitSamples, 10)
+						lastUprightSec = tCur
+						yStepDwellS = 0.0
+						yStepFrozenS = 0.0
+						yStepSumY = 0.0
+						yStepCount = 0
+					}
+				}
+			}
+		} else {
+			yStepDwellS = 0.0
+			yStepFrozenS = 0.0
+			yStepSumY = 0.0
+			yStepCount = 0
+		}
+
+		val hRatio = if (hasStandY) 1.0 - (yStandEma - phY) / expectedBodyHeightM else 0.0
 		val recentlyUpright = (tCur - lastUprightSec) <= 5.0
 
 		var minRyTorsoTh = 1.0
@@ -1673,6 +1820,8 @@ class OnlineMountingEstimator {
 		val qOut = if (rotOff == Quaternion.IDENTITY) qCorrected else (qCorrected * rotOff).unit()
 		bone.setRotationRaw(qOut)
 	}
+
+	internal fun getYStandEmaForTest(): Double = yStandEma
 
 	internal fun setOffsetsDegForTest(deg7: FloatArray) {
 		val n = min(NUM_SLOTS, deg7.size)

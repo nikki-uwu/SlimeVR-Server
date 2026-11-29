@@ -210,6 +210,25 @@ class ContinuousMountingCalibrator {
 		fun svd2x2Scatter(sxx: Double, sxz: Double, szz: Double): DoubleArray = IkMath.svd2x2Scatter(sxx, sxz, szz)
 
 		/**
+		 * Computes expected standing HMD height in meters from vertical skeleton bone segments
+		 * (+0.02 m eye-to-head allowance; `1.60 m` on `DEFAULT_*` constants).
+		 */
+		internal fun computeExpectedStandingBodyHeightM(
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+		): Double {
+			val total = neckLength + upperChestLen + chestLen + waistLen + hipLen + upperLegLen + lowerLegLen + 0.02
+			return if (total.isFinite()) total.coerceIn(1.10, 2.20) else 1.60
+		}
+
+		private fun isValidHmdPos(px: Double, py: Double, pz: Double): Boolean = px.isFinite() && py.isFinite() && pz.isFinite() && (px * px + py * py + pz * pz) > 1e-8
+
+		/**
 		 * SlimeVR physical sign convention for mounting azimuth `phi` (radians),
 		 * matching both `eval_continuous_mounting.py` and `TrackerResetsHandler.resetMounting`.
 		 */
@@ -284,6 +303,7 @@ class ContinuousMountingCalibrator {
 			hyStand: Double,
 			hmdPosFilt: DoubleArray,
 			yStand: Double,
+			expectedBodyHeightM: Double = 1.60,
 			maxTorsoTiltArr: DoubleArray,
 			torsoConnMask: IntArray,
 			cumTorsoWy: Array<DoubleArray>,
@@ -302,7 +322,7 @@ class ContinuousMountingCalibrator {
 			val slotBuf = DoubleArray(3)
 			for (i in 0 until n) {
 				val tm = torsoConnMask[i]
-				if (tm == 0 || maxTorsoTiltArr[i] > 8.0 || hmdPosFilt[i * 3 + 1] < 0.90 * yStand) continue
+				if (tm == 0 || maxTorsoTiltArr[i] > 8.0 || hmdPosFilt[i * 3 + 1] < yStand - 0.10 * expectedBodyHeightM) continue
 				var cnt = 0
 				for (k in 0 until 3) {
 					if ((tm and (1 shl k)) == 0) continue
@@ -735,6 +755,15 @@ class ContinuousMountingCalibrator {
 			if (nTotal < 10 || totalConnected == 0) {
 				return invalidOutcome(connCopy, "Not enough frames captured")
 			}
+			val expectedBodyHeightM = computeExpectedStandingBodyHeightM(
+				neckLength = neckLength,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+			)
 
 			val phFilt = outFilteredHmdPos ?: DoubleArray(nTotal * 3)
 			val qhFilt = outFilteredHmdRot ?: DoubleArray(nTotal * 4)
@@ -813,6 +842,7 @@ class ContinuousMountingCalibrator {
 				val prefY = DoubleArray(nAvail + 1)
 				val prefY2 = DoubleArray(nAvail + 1)
 				val prefOm = DoubleArray(nAvail + 1)
+				val prefValidHmd = IntArray(nAvail + 1)
 				val hasHands = hasHandL != null && handPosL != null && hasHandR != null && handPosR != null
 				val prefBothH = if (hasHands) IntArray(nAvail + 1) else null
 				val prefLhY = if (hasHands) DoubleArray(nAvail + 1) else null
@@ -820,10 +850,18 @@ class ContinuousMountingCalibrator {
 
 				for (j in 0 until nAvail) {
 					val idx = iSettle + j
-					val y = phFilt[idx * 3 + 1]
+					val pOff = idx * 3
+					val px = phFilt[pOff + 0]
+					val y = phFilt[pOff + 1]
+					val pz = phFilt[pOff + 2]
+					val rx = hmdPos[pOff + 0].toDouble()
+					val ry = hmdPos[pOff + 1].toDouble()
+					val rz = hmdPos[pOff + 2].toDouble()
+					val validHmd = isValidHmdPos(px, y, pz) && isValidHmdPos(rx, ry, rz)
 					prefY[j + 1] = prefY[j] + y
 					prefY2[j + 1] = prefY2[j] + y * y
 					prefOm[j + 1] = prefOm[j] + omMax[idx]
+					prefValidHmd[j + 1] = prefValidHmd[j] + (if (validHmd) 1 else 0)
 					if (prefBothH != null && prefLhY != null && prefRhY != null && hasHandL != null && hasHandR != null && handPosL != null && handPosR != null) {
 						val bh = if (hasHandL[idx] && hasHandR[idx]) 1 else 0
 						prefBothH[j + 1] = prefBothH[j] + bh
@@ -846,6 +884,8 @@ class ContinuousMountingCalibrator {
 				val meanOms = DoubleArray(nWin)
 				val peakOms = DoubleArray(nWin)
 				val handPen = DoubleArray(nWin)
+				val hmdWinOk = BooleanArray(nWin)
+				var anyValidHmdWin = false
 				val quietList = DoubleArray(nWin)
 				var quietCnt = 0
 				val quietFbList = DoubleArray(nWin)
@@ -870,17 +910,20 @@ class ContinuousMountingCalibrator {
 						val sY = sqrt(max(0.0, mY2 - mY * mY))
 						val mOm = (prefOm[j + 1] - prefOm[sRel]) / winLen
 						val pOm = omMax[iSettle + maxDeque[maxHead]]
+						val winHmdOk = (prefValidHmd[j + 1] - prefValidHmd[sRel]) == winLen
 
 						meanYs[sRel] = mY
 						minYs[sRel] = phFilt[(iSettle + minDeque[minHead]) * 3 + 1]
 						stdYs[sRel] = sY
 						meanOms[sRel] = mOm
 						peakOms[sRel] = pOm
+						hmdWinOk[sRel] = winHmdOk
+						if (winHmdOk) anyValidHmdWin = true
 
-						if (mOm < 10.0 && pOm < 25.0 && sY < 0.018 && mY > 0.5) {
+						if (mOm < 10.0 && pOm < 25.0 && sY < 0.018 && winHmdOk) {
 							quietList[quietCnt++] = mY
 						}
-						if (mOm < 15.0 && mY > 0.5) {
+						if (mOm < 15.0 && winHmdOk) {
 							quietFbList[quietFbCnt++] = mY
 						}
 
@@ -918,7 +961,7 @@ class ContinuousMountingCalibrator {
 				var bestScore = Double.POSITIVE_INFINITY
 				var foundOk = false
 				for (w in 0 until nWin) {
-					if (minYs[w] < hmdUprightRef - 0.06 || meanOms[w] >= 12.0) continue
+					if ((anyValidHmdWin && !hmdWinOk[w]) || minYs[w] < hmdUprightRef - 0.06 || meanOms[w] >= 12.0) continue
 					val tOff = tSec[iSettle + w] - t0
 					val score = meanOms[w] +
 						0.08 *
@@ -941,6 +984,7 @@ class ContinuousMountingCalibrator {
 					var bestFbScore = Double.POSITIVE_INFINITY
 					var bestFbMeanOm = Double.POSITIVE_INFINITY
 					for (w in 0 until nWin) {
+						if (anyValidHmdWin && !hmdWinOk[w]) continue
 						val score = meanOms[w] + 0.05 * peakOms[w] - 50.0 * meanYs[w] + handPen[w]
 						if (score < bestFbScore) {
 							bestFbScore = score
@@ -964,14 +1008,20 @@ class ContinuousMountingCalibrator {
 				val hy = IkMath.hmdYawRad(qhFilt[ho + 0], qhFilt[ho + 1], qhFilt[ho + 2], qhFilt[ho + 3])
 				sinSum += sin(hy)
 				cosSum += cos(hy)
-				val hpY = phFilt[j * 3 + 1]
-				if (hpY > 0.3) {
+				val hpOff = j * 3
+				val px = phFilt[hpOff + 0]
+				val hpY = phFilt[hpOff + 1]
+				val pz = phFilt[hpOff + 2]
+				val rx = hmdPos[hpOff + 0].toDouble()
+				val ry = hmdPos[hpOff + 1].toDouble()
+				val rz = hmdPos[hpOff + 2].toDouble()
+				if (isValidHmdPos(px, hpY, pz) && isValidHmdPos(rx, ry, rz)) {
 					ySum += hpY
 					yCnt++
 				}
 			}
 			val hyStand = atan2(sinSum, cosSum)
-			val yStand = if (yCnt > 0) ySum / yCnt else 1.60
+			val yStand = if (yCnt > 0) ySum / yCnt else expectedBodyHeightM
 
 			val rStandCopy = Array(NUM_TRACKERS) { doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) }
 			val qStandCopy = Array(NUM_TRACKERS) { Quaternion.IDENTITY }
@@ -1216,6 +1266,7 @@ class ContinuousMountingCalibrator {
 			rStandCopy: Array<DoubleArray>,
 			hyStand: Double,
 			yStand: Double,
+			expectedBodyHeightM: Double = 1.60,
 			connCopy: BooleanArray,
 			armsCopy: Array<ArmsResetModes>,
 			dtMed: Double,
@@ -1336,7 +1387,7 @@ class ContinuousMountingCalibrator {
 			} else {
 				var firstBendIdx = n
 				for (i in 0 until n) {
-					if (thTilt[i] >= 15.0 || maxTorsoTiltArr[i] >= 15.0 || hmdPosFilt[i * 3 + 1] < 0.88 * yStand) {
+					if (thTilt[i] >= 15.0 || maxTorsoTiltArr[i] >= 15.0 || hmdPosFilt[i * 3 + 1] < yStand - 0.12 * expectedBodyHeightM) {
 						firstBendIdx = i
 						break
 					}
@@ -1361,7 +1412,7 @@ class ContinuousMountingCalibrator {
 				val tm = torsoConnMask[i]
 				val uprightOk = tm != 0 &&
 					maxTorsoTiltArr[i] <= 4.5 &&
-					hmdPosFilt[i * 3 + 1] >= 0.95 * yStand
+					hmdPosFilt[i * 3 + 1] >= yStand - 0.05 * expectedBodyHeightM
 				if (uprightOk) {
 					var cnt = 0
 					for (k in 0 until 3) {
@@ -1404,7 +1455,7 @@ class ContinuousMountingCalibrator {
 			}
 
 			val nonWalkMask = BooleanArray(n) { i ->
-				val uprightHmd = hmdPosFilt[i * 3 + 1] >= 0.85 * yStand
+				val uprightHmd = hmdPosFilt[i * 3 + 1] >= yStand - 0.15 * expectedBodyHeightM
 				!(hmdSpd[i] > 0.35 && uprightHmd && thTilt[i] < 25.0)
 			}
 			var maxNonWalkTh = 0.0
@@ -1458,6 +1509,7 @@ class ContinuousMountingCalibrator {
 				hyStand = hyStand,
 				hmdPosFilt = hmdPosFilt,
 				yStand = yStand,
+				expectedBodyHeightM = expectedBodyHeightM,
 				maxTorsoTiltArr = maxTorsoTiltArr,
 				torsoConnMask = torsoConnMask,
 				cumTorsoWy = cumTorsoWy,
@@ -1644,7 +1696,7 @@ class ContinuousMountingCalibrator {
 											otherPk = tiltAll[otherThigh][j]
 										}
 									}
-									if (!hasSqOverlap || minHmdY > 0.82 * yStand) continue
+									if (!hasSqOverlap || (yStand - minHmdY) < 0.18 * expectedBodyHeightM) continue
 									if (connCopy[otherThigh] && otherPk < 25.0) continue
 									val hyMean = atan2(hySin, hyCos)
 									var maxYawDevDeg = 0.0
@@ -1732,6 +1784,15 @@ class ContinuousMountingCalibrator {
 			computeStrapWarmStart: Boolean = false,
 		): SolveOutcome {
 			val totalConnected = connCopy.count { it }
+			val expectedBodyHeightM = computeExpectedStandingBodyHeightM(
+				neckLength = neckLength,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+			)
 			val dts = DoubleArray(max(1, n - 1)) { i ->
 				if (i + 1 < n) max(1e-3, tArr[i + 1] - tArr[i]) else 0.02
 			}
@@ -1771,6 +1832,7 @@ class ContinuousMountingCalibrator {
 				rStandCopy = rStandCopy,
 				hyStand = hyStand,
 				yStand = yStand,
+				expectedBodyHeightM = expectedBodyHeightM,
 				connCopy = connCopy,
 				armsCopy = armsCopy,
 				dtMed = dtMed,
@@ -1809,6 +1871,7 @@ class ContinuousMountingCalibrator {
 					rStand = rStandCopy,
 					hyStand = worldYawStandRad,
 					yStand = yStand,
+					expectedBodyHeightM = expectedBodyHeightM,
 					phiBase = phi,
 					confident = confident,
 					thTilt = thTilt,
@@ -1844,6 +1907,7 @@ class ContinuousMountingCalibrator {
 					rStand = rStandCopy,
 					hyStand = worldYawStandRad,
 					yStand = yStand,
+					expectedBodyHeightM = expectedBodyHeightM,
 					phiInOut = phi,
 					confidentInOut = confident,
 					uNomPriors = uNomPriors,
@@ -2836,6 +2900,7 @@ class ContinuousMountingCalibrator {
 			rStand: Array<DoubleArray>,
 			hyStand: Double,
 			yStand: Double,
+			expectedBodyHeightM: Double = 1.60,
 			phiBase: DoubleArray,
 			confident: BooleanArray,
 			thTilt: DoubleArray,
@@ -2892,7 +2957,7 @@ class ContinuousMountingCalibrator {
 				upFull[i] = dtOk &&
 					((tArr[i] - t0) >= SVF_WARMUP_SEC) &&
 					((tEnd - tArr[i]) >= SVF_WARMUP_SEC) &&
-					(hmdPosFilt[i * 3 + 1] >= 0.78 * yStand) &&
+					(hmdPosFilt[i * 3 + 1] >= yStand - 0.22 * expectedBodyHeightM) &&
 					(rChY >= 0.78) &&
 					(rHipY >= 0.78) &&
 					(min(rLthY, rRthY) >= 0.65) &&
@@ -3242,6 +3307,7 @@ class ContinuousMountingCalibrator {
 			rStand: Array<DoubleArray>,
 			hyStand: Double,
 			yStand: Double,
+			expectedBodyHeightM: Double = 1.60,
 			phiInOut: DoubleArray,
 			confidentInOut: BooleanArray,
 			uNomPriors: Array<DoubleArray>?,
@@ -3278,7 +3344,7 @@ class ContinuousMountingCalibrator {
 				val up = dtOk &&
 					((tArr[i] - t0) >= SVF_WARMUP_SEC) &&
 					((tEnd - tArr[i]) >= SVF_WARMUP_SEC) &&
-					(hmdPosFilt[i * 3 + 1] >= 0.78 * yStand)
+					(hmdPosFilt[i * 3 + 1] >= yStand - 0.22 * expectedBodyHeightM)
 				uprightBase[i] = up
 				if (up) {
 					nUp++
@@ -3604,6 +3670,7 @@ class ContinuousMountingCalibrator {
 	private var standLocked: Boolean = false
 	private var hmdYawStandRad: Double = 0.0
 	private var yStandM: Double = 1.60
+	private var expectedBodyHeightM: Double = 1.60
 	private val rStandMats = Array(NUM_TRACKERS) { doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) }
 	private val qRawStand = Array(NUM_TRACKERS) { Quaternion.IDENTITY }
 	private val connectedFlags = BooleanArray(NUM_TRACKERS)
@@ -3796,6 +3863,7 @@ class ContinuousMountingCalibrator {
 		standLocked = false
 		hmdYawStandRad = 0.0
 		yStandM = 1.60
+		expectedBodyHeightM = 1.60
 		connectedFlags.fill(false)
 		armsModePerTracker.fill(ArmsResetModes.BACK)
 		prevTickTrackerNs.fill(0L)
@@ -4006,7 +4074,21 @@ class ContinuousMountingCalibrator {
 			scratchHandPos6[5] = 0f
 		}
 
+		updateExpectedBodyHeightFromSkeleton(skeleton)
 		ingestSamplePrimitive(elapsedSec, mask, scratchQRaw36, scratchARaw27, scratchHmdPos3, scratchHmdRot4, handMask, scratchHandPos6)
+	}
+
+	private fun updateExpectedBodyHeightFromSkeleton(skeleton: HumanSkeleton) {
+		val hpm = skeleton.humanPoseManager
+		expectedBodyHeightM = computeExpectedStandingBodyHeightM(
+			neckLength = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble(),
+			upperChestLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble(),
+			chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble(),
+			waistLen = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble(),
+			hipLen = hpm.getOffset(SkeletonConfigOffsets.HIP).toDouble(),
+			upperLegLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble(),
+			lowerLegLen = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble(),
+		)
 	}
 
 	/**
@@ -4183,10 +4265,17 @@ class ContinuousMountingCalibrator {
 			if (standElapsed >= STAND_SOFT_FALLBACK_SEC && standCount >= 5) {
 				// Soft fallback after 6.0 s: select quietest >= 1.0 s physical window ONLY if mean omega < 12 deg/s
 				// and HMD vertical motion/height are consistent with upright standing, promoting trailing samples to CAPTURING.
-				var maxRingHmdY = 0.0
+				var hasRingY = false
+				var maxRingHmdY = -Double.MAX_VALUE
 				for (r in 0 until standCount) {
-					val y = stHY[(standHead + r) % STAND_BUF_CAP]
-					if (y > maxRingHmdY) maxRingHmdY = y
+					val slotR = (standHead + r) % STAND_BUF_CAP
+					val px = stHp[slotR * 3 + 0].toDouble()
+					val py = stHp[slotR * 3 + 1].toDouble()
+					val pz = stHp[slotR * 3 + 2].toDouble()
+					if (isValidHmdPos(px, py, pz)) {
+						hasRingY = true
+						if (py > maxRingHmdY) maxRingHmdY = py
+					}
 				}
 				var bestStart = -1
 				var bestEnd = -1
@@ -4195,6 +4284,7 @@ class ContinuousMountingCalibrator {
 				var winSum = 0.0
 				var winVySum = 0.0
 				var winYSum = 0.0
+				var winValidYCount = 0
 				for (sRel in 0 until standCount) {
 					val sIdx = (standHead + sRel) % STAND_BUF_CAP
 					val tStartW = stT[sIdx]
@@ -4202,7 +4292,16 @@ class ContinuousMountingCalibrator {
 						val eIdx = (standHead + endRel) % STAND_BUF_CAP
 						winSum += stOm[eIdx]
 						winVySum += stHmdVy[eIdx]
-						winYSum += stHY[eIdx]
+						val eHpOff = eIdx * 3
+						if (isValidHmdPos(
+								stHp[eHpOff + 0].toDouble(),
+								stHp[eHpOff + 1].toDouble(),
+								stHp[eHpOff + 2].toDouble(),
+							)
+						) {
+							winYSum += stHY[eIdx]
+							winValidYCount++
+						}
 						endRel++
 						if (stT[eIdx] - tStartW >= STAND_STILL_HOLD_SEC - 1e-6) break
 					}
@@ -4211,8 +4310,14 @@ class ContinuousMountingCalibrator {
 					if (winCount >= 5 && stT[eLastIdx] - tStartW >= 0.95) {
 						val mOm = winSum / winCount
 						val mVy = winVySum / winCount
-						val mHy = winYSum / winCount
-						val heightOk = (maxRingHmdY <= 0.5) || (mHy >= 0.85 * maxRingHmdY)
+						val heightOk = if (!hasRingY) {
+							true
+						} else if (winValidYCount > 0) {
+							val mHy = winYSum / winValidYCount
+							mHy >= maxRingHmdY - 0.15 * expectedBodyHeightM
+						} else {
+							false
+						}
 						if (mVy < STAND_HMD_VERT_SPEED_MPS && heightOk && mOm < bestMeanOmega) {
 							bestMeanOmega = mOm
 							bestStart = sRel
@@ -4221,7 +4326,16 @@ class ContinuousMountingCalibrator {
 					}
 					winSum -= stOm[sIdx]
 					winVySum -= stHmdVy[sIdx]
-					winYSum -= stHY[sIdx]
+					val sHpOff = sIdx * 3
+					if (isValidHmdPos(
+							stHp[sHpOff + 0].toDouble(),
+							stHp[sHpOff + 1].toDouble(),
+							stHp[sHpOff + 2].toDouble(),
+						)
+					) {
+						winYSum -= stHY[sIdx]
+						winValidYCount--
+					}
 				}
 				if (bestStart >= 0 && bestMeanOmega < STAND_SOFT_MAX_OMEGA_DEG_S) {
 					lockStandFromRing(bestStart, bestEnd, standCount)
@@ -4283,19 +4397,22 @@ class ContinuousMountingCalibrator {
 		val hmArr = stHandMask!!
 		val hlArr = stHandPosLR!!
 		val hyArr = stHmdYaw!!
-		val yArr = stHmdY!!
 
 		for (r in relStart until relEnd) {
 			val slot = (standHead + r) % STAND_BUF_CAP
 			sinSum += sin(hyArr[slot])
 			cosSum += cos(hyArr[slot])
-			if (yArr[slot] > 0.5) {
-				ySum += yArr[slot]
+			val hpOff = slot * 3
+			val px = hpArr[hpOff + 0].toDouble()
+			val py = hpArr[hpOff + 1].toDouble()
+			val pz = hpArr[hpOff + 2].toDouble()
+			if (isValidHmdPos(px, py, pz)) {
+				ySum += py
 				yCnt++
 			}
 		}
 		hmdYawStandRad = atan2(sinSum, cosSum)
-		yStandM = if (yCnt > 0) ySum / yCnt else 1.60
+		yStandM = if (yCnt > 0) ySum / yCnt else expectedBodyHeightM
 
 		val tmp = DoubleArray(9)
 		for (k in 0 until NUM_TRACKERS) {
@@ -4394,7 +4511,7 @@ class ContinuousMountingCalibrator {
 				val vx = (hmdPos[0] - livePosHist[bestIdx * 3 + 0]) / bestDt
 				val vz = (hmdPos[2] - livePosHist[bestIdx * 3 + 2]) / bestDt
 				liveHmdSpd = hypot(vx, vz)
-				if (liveHmdSpd > 0.25 && hmdPos[1].toDouble() >= 0.78 * yStandM) {
+				if (liveHmdSpd > 0.25 && hmdPos[1].toDouble() >= yStandM - 0.22 * expectedBodyHeightM) {
 					val psiVel = atan2(-vx, -vz)
 					if (cos(psiVel - hy) > 0.5) {
 						liveWalkFwdSamples++
@@ -4446,7 +4563,7 @@ class ContinuousMountingCalibrator {
 		}
 		if (thTilt > squatPeakDeg) squatPeakDeg = thTilt
 
-		val isUprightWalk = (liveHmdSpd > 0.35 && hmdPos[1].toDouble() >= 0.85 * yStandM && thTilt < 25.0)
+		val isUprightWalk = (liveHmdSpd > 0.35 && hmdPos[1].toDouble() >= yStandM - 0.15 * expectedBodyHeightM && thTilt < 25.0)
 		for (k in 0 until NUM_TRACKERS) {
 			val tiltDeg = liveTiltScratch[k]
 			if (tiltDeg < 0.0) continue
@@ -4646,6 +4763,15 @@ class ContinuousMountingCalibrator {
 		val upperLegLen = hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble()
 		val lowerLegLen = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
 		val hipsWidth = hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
+		expectedBodyHeightM = computeExpectedStandingBodyHeightM(
+			neckLength = neckLength,
+			upperChestLen = upperChestLen,
+			chestLen = chestLen,
+			waistLen = waistLen,
+			hipLen = hipLen,
+			upperLegLen = upperLegLen,
+			lowerLegLen = lowerLegLen,
+		)
 
 		var learnedLegCount = 0
 		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->

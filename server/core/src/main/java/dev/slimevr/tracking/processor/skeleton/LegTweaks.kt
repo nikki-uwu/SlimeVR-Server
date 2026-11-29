@@ -87,6 +87,25 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		private const val POSTURE_DISENGAGE_TAU_S = 0.25f
 		private const val POSTURE_REENGAGE_TAU_S = 0.25f
 		private const val POSTURE_ACTIVE_THRESH = 0.50f
+
+		// mid-session floor-jump recovery thresholds (standing-only + live non-table HMD gated)
+		private const val FLOOR_JUMP_MIN_DIFF_M = 0.25f
+		private const val FLOOR_AUTO_REFINE_DIFF_M = 0.015f
+		private const val FLOOR_JUMP_DWELL_S = 1.5f
+		private const val FLOOR_BASELINE_WARMUP_S = 0.5f
+		private const val FLOOR_BASELINE_EMA_TAU_S = 2.0f
+		private const val FLOOR_JUMP_TARGET_TOL_M = 0.12f
+		private const val FLOOR_JUMP_BRIEF_SWAY_S = 0.25f
+		private const val FLOOR_FOOT_SPREAD_MAX_M = 0.06f
+		private const val FLOOR_STRICT_SPREAD_MAX_M = 0.12f
+		private const val HMD_TABLE_DISP_M = 0.025f
+		private const val HMD_TABLE_ANG_DEG = 2.0f
+		private const val HMD_TABLE_MIN_STILL_S = 0.40f
+		private const val BODY_ROT_WHILE_HMD_FROZEN_DEG = 10.0f
+		private const val BODY_TURN_DECAY_DEG_S = 3.0f
+		private const val BODY_TURN_CAP_DEG = 24.0f
+		private const val BODY_STEP_SLEW_CAP_DEG_S = 360.0f
+		private const val RAD_TO_DEG = 180.0 / PI
 	}
 
 	// state variables
@@ -122,6 +141,36 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 	private var rightToeTouched = false
 	private var localizerMode = false
 
+	// mid-session floor-jump monitor & HMD-vs-body table anchor (zero-allocation primitives)
+	private var lastFloorMonTickNs = 0L
+	private var hasMotionAnchor = false
+	private var refHmdX = 0.0f
+	private var refHmdY = 0.0f
+	private var refHmdZ = 0.0f
+	private var refHmdQx = 0.0f
+	private var refHmdQy = 0.0f
+	private var refHmdQz = 0.0f
+	private var refHmdQw = 1.0f
+	private var prevTorsoChestQx = 0.0f
+	private var prevTorsoChestQy = 0.0f
+	private var prevTorsoChestQz = 0.0f
+	private var prevTorsoChestQw = 1.0f
+	private var prevTorsoHipQx = 0.0f
+	private var prevTorsoHipQy = 0.0f
+	private var prevTorsoHipQz = 0.0f
+	private var prevTorsoHipQw = 1.0f
+	private var hmdTableStillS = 0.0f
+	private var bodyTurnWhileHmdFrozenDeg = 0.0f
+	private var hasUprightFootBaseline = false
+	private var prevUprightFootY = 0.0f
+	private var uprightBaselineWarmupS = 0.0f
+	private var downBaselineHoldS = 0.0f
+	private var floorLevelAutoRecovered = false
+	private var floorStepDwellS = 0.0f
+	private var floorStepNonVeryS = 0.0f
+	private var floorStepSumY = 0.0f
+	private var floorStepCount = 0
+
 	// config
 	private var config: LegTweaksConfig? = null
 
@@ -149,9 +198,49 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		updateConfig()
 	}
 
+	private fun resetFloorStepDwell() {
+		floorStepDwellS = 0.0f
+		floorStepNonVeryS = 0.0f
+		floorStepSumY = 0.0f
+		floorStepCount = 0
+	}
+
+	private fun resetFloorRecoveryTracking() {
+		hasMotionAnchor = false
+		hmdTableStillS = 0.0f
+		bodyTurnWhileHmdFrozenDeg = 0.0f
+		uprightBaselineWarmupS = 0.0f
+		downBaselineHoldS = 0.0f
+		resetFloorStepDwell()
+	}
+
+	private fun resetFloorMonitorState() {
+		lastFloorMonTickNs = 0L
+		refHmdX = 0.0f
+		refHmdY = 0.0f
+		refHmdZ = 0.0f
+		refHmdQx = 0.0f
+		refHmdQy = 0.0f
+		refHmdQz = 0.0f
+		refHmdQw = 1.0f
+		prevTorsoChestQx = 0.0f
+		prevTorsoChestQy = 0.0f
+		prevTorsoChestQz = 0.0f
+		prevTorsoChestQw = 1.0f
+		prevTorsoHipQx = 0.0f
+		prevTorsoHipQy = 0.0f
+		prevTorsoHipQz = 0.0f
+		prevTorsoHipQw = 1.0f
+		resetFloorRecoveryTracking()
+	}
+
 	fun resetFloorLevel() {
 		initialized = false
 		lastPostureTickNs = 0L
+		hasUprightFootBaseline = false
+		prevUprightFootY = 0.0f
+		floorLevelAutoRecovered = false
+		resetFloorMonitorState()
 	}
 
 	fun setFloorClipEnabled(floorClipEnabled: Boolean) {
@@ -172,12 +261,19 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 
 	fun setLocalizerMode(value: Boolean) {
 		localizerMode = value
-		if (value) setFloorLevel(0.0f)
+		if (value) {
+			setFloorLevel(0.0f)
+			hasUprightFootBaseline = false
+			prevUprightFootY = 0.0f
+			floorLevelAutoRecovered = false
+			resetFloorMonitorState()
+		}
 	}
 
 	fun resetBuffer() {
 		bufferInvalid = true
 		lastPostureTickNs = 0L
+		resetFloorMonitorState()
 	}
 
 	fun setStepDtOverrideForTest(dtS: Float) {
@@ -296,6 +392,281 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			if (skeleton.rightLowerLegTracker != null) skeleton.rightLowerLegTracker!!.getAcceleration() else Vector3.NULL
 	}
 
+	private fun isFiniteQuat(q: Quaternion): Boolean {
+		val nSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+		return q.x.isFinite() &&
+			q.y.isFinite() &&
+			q.z.isFinite() &&
+			q.w.isFinite() &&
+			nSq > 1e-12f
+	}
+
+	private fun quatAngDeg(
+		q: Quaternion,
+		bx: Float,
+		by: Float,
+		bz: Float,
+		bw: Float,
+	): Float {
+		val qx = q.x.toDouble()
+		val qy = q.y.toDouble()
+		val qz = q.z.toDouble()
+		val qw = q.w.toDouble()
+		val dx = bx.toDouble()
+		val dy = by.toDouble()
+		val dz = bz.toDouble()
+		val dw = bw.toDouble()
+		val n0Sq = qx * qx + qy * qy + qz * qz + qw * qw
+		val n1Sq = dx * dx + dy * dy + dz * dz + dw * dw
+		if (!n0Sq.isFinite() || !n1Sq.isFinite() || n0Sq <= 1e-12 || n1Sq <= 1e-12) return 0f
+		val cosHalf = abs(qx * dx + qy * dy + qz * dz + qw * dw)
+		val vx = -qw * dx + qx * dw - qy * dz + qz * dy
+		val vy = -qw * dy + qx * dz + qy * dw - qz * dx
+		val vz = -qw * dz - qx * dy + qy * dx + qz * dw
+		val sinHalf = sqrt(vx * vx + vy * vy + vz * vz)
+		if (!sinHalf.isFinite() || !cosHalf.isFinite()) return 0f
+		val ang = 2.0 * atan2(sinHalf, cosHalf) * RAD_TO_DEG
+		return if (ang.isFinite()) ang.toFloat() else 0f
+	}
+
+	private fun setMotionAnchor(
+		hPos: Vector3,
+		hRot: Quaternion,
+		qChest: Quaternion,
+		qHip: Quaternion,
+	) {
+		refHmdX = hPos.x
+		refHmdY = hPos.y
+		refHmdZ = hPos.z
+		refHmdQx = hRot.x
+		refHmdQy = hRot.y
+		refHmdQz = hRot.z
+		refHmdQw = hRot.w
+		prevTorsoChestQx = qChest.x
+		prevTorsoChestQy = qChest.y
+		prevTorsoChestQz = qChest.z
+		prevTorsoChestQw = qChest.w
+		prevTorsoHipQx = qHip.x
+		prevTorsoHipQy = qHip.y
+		prevTorsoHipQz = qHip.z
+		prevTorsoHipQw = qHip.w
+		hmdTableStillS = 0.0f
+		bodyTurnWhileHmdFrozenDeg = 0.0f
+		hasMotionAnchor = true
+	}
+
+	/**
+	 * Detects sustained floor-level mismatches and mid-session Guardian floor jumps using raw FK
+	 * foot positions anchored at the lowest planted foot, real leg+torso tracker presence, live
+	 * non-table HMD checks, and strict upright geometry without heap allocations on the hot loop.
+	 *
+	 * - Case A: feet penetrating >= 0.25 m below floorLevel always recover downward.
+	 * - Case B: static elevated startups above floorLevel = 0 stay untouched (no false lift).
+	 * - Case C: genuine >= 0.25 m upward steps above both floorLevel and the previously established
+	 *   upright baseline recover upward and mark floorLevelAutoRecovered for clean refinement.
+	 */
+	private fun updateFloorJumpRecovery() {
+		val dtStepS = if (stepDtOverrideS > 0f) {
+			stepDtOverrideS
+		} else {
+			val nowNs = System.nanoTime()
+			val d = if (lastFloorMonTickNs == 0L) {
+				0f
+			} else {
+				((nowNs - lastFloorMonTickNs) * 1e-9f).coerceIn(0.001f, 0.05f)
+			}
+			lastFloorMonTickNs = nowNs
+			d
+		}
+
+		val rawHipTracker = skeleton.hipTracker
+		val rawWaistTracker = skeleton.waistTracker
+		val torsoHipTracker = when {
+			rawHipTracker?.status?.sendData == true -> rawHipTracker
+			rawWaistTracker?.status?.sendData == true -> rawWaistTracker
+			else -> null
+		}
+		val rawChestTracker = skeleton.chestTracker
+		val rawUpperChestTracker = skeleton.upperChestTracker
+		val torsoChestTracker = when {
+			rawChestTracker?.status?.sendData == true -> rawChestTracker
+			rawUpperChestTracker?.status?.sendData == true -> rawUpperChestTracker
+			else -> null
+		}
+		val hasLegTrackers =
+			skeleton.hasKneeTrackers &&
+				skeleton.leftUpperLegTracker?.status?.sendData == true &&
+				skeleton.rightUpperLegTracker?.status?.sendData == true &&
+				skeleton.leftLowerLegTracker?.status?.sendData == true &&
+				skeleton.rightLowerLegTracker?.status?.sendData == true
+		if (!hasLegTrackers || torsoHipTracker == null || torsoChestTracker == null) {
+			resetFloorRecoveryTracking()
+			return
+		}
+
+		val head = skeleton.headTracker
+		if (head == null || !head.status.sendData || !head.hasPosition || !head.hasRotation) {
+			resetFloorRecoveryTracking()
+			return
+		}
+		val hPos = head.position
+		val hRot = head.getRotation()
+		val hasLiveHmd =
+			hPos.x.isFinite() &&
+				hPos.y.isFinite() &&
+				hPos.z.isFinite() &&
+				(hPos.x != 0f || hPos.y != 0f || hPos.z != 0f) &&
+				isFiniteQuat(hRot)
+		if (!hasLiveHmd) {
+			resetFloorRecoveryTracking()
+			return
+		}
+
+		// Track physical torso IMU rotations so neck-to-chest constraint twist wraps cannot trigger false table locks
+		val qChestTrack = torsoChestTracker.getRotation()
+		val qHipTrack = torsoHipTracker.getRotation()
+		val qChestBone = skeleton.chestBone.getGlobalRotation()
+		val qHipBone = skeleton.hipBone.getGlobalRotation()
+		if (!isFiniteQuat(qChestTrack) || !isFiniteQuat(qHipTrack) || !isFiniteQuat(qChestBone) || !isFiniteQuat(qHipBone)) {
+			resetFloorRecoveryTracking()
+			return
+		}
+
+		if (!hasMotionAnchor) {
+			setMotionAnchor(hPos, hRot, qChestTrack, qHipTrack)
+		} else {
+			val dx = hPos.x - refHmdX
+			val dy = hPos.y - refHmdY
+			val dz = hPos.z - refHmdZ
+			val hmdDisp = sqrt(dx * dx + dy * dy + dz * dz)
+			val hmdAngDeg = quatAngDeg(hRot, refHmdQx, refHmdQy, refHmdQz, refHmdQw)
+			if (hmdDisp > HMD_TABLE_DISP_M || hmdAngDeg > HMD_TABLE_ANG_DEG) {
+				setMotionAnchor(hPos, hRot, qChestTrack, qHipTrack)
+			} else if (dtStepS > 0f) {
+				hmdTableStillS += dtStepS
+				val chestStep = quatAngDeg(qChestTrack, prevTorsoChestQx, prevTorsoChestQy, prevTorsoChestQz, prevTorsoChestQw)
+				val hipStep = quatAngDeg(qHipTrack, prevTorsoHipQx, prevTorsoHipQy, prevTorsoHipQz, prevTorsoHipQw)
+				prevTorsoChestQx = qChestTrack.x
+				prevTorsoChestQy = qChestTrack.y
+				prevTorsoChestQz = qChestTrack.z
+				prevTorsoChestQw = qChestTrack.w
+				prevTorsoHipQx = qHipTrack.x
+				prevTorsoHipQy = qHipTrack.y
+				prevTorsoHipQz = qHipTrack.z
+				prevTorsoHipQw = qHipTrack.w
+				val stepAng = min(max(chestStep, hipStep), BODY_STEP_SLEW_CAP_DEG_S * dtStepS)
+				bodyTurnWhileHmdFrozenDeg = (bodyTurnWhileHmdFrozenDeg - BODY_TURN_DECAY_DEG_S * dtStepS + stepAng).coerceIn(0.0f, BODY_TURN_CAP_DEG)
+			}
+		}
+		val hmdFrozenWhileBodyMoves = (hmdTableStillS >= HMD_TABLE_MIN_STILL_S) && (bodyTurnWhileHmdFrozenDeg > BODY_ROT_WHILE_HMD_FROZEN_DEG)
+
+		// Check ONLY isHmdOffHeadLatest(), not isPausedPosture(), so -50/-77 cm floor drops do not deadlock
+		val ah = skeleton.ikHeadingManager.autoHeading
+		val ahOffHead = ah.enabled && ah.isHmdOffHeadLatest()
+		val hmdValidForRecovery = !ahOffHead && !hmdFrozenWhileBodyMoves
+
+		val minFootY = min(leftFootPosition.y, rightFootPosition.y)
+		val footSpreadY = abs(leftFootPosition.y - rightFootPosition.y)
+		val legLen = skeleton.leftUpperLegBone.length + skeleton.leftLowerLegBone.length
+		val hipToFoot = hipPosition.y - minFootY
+		if (!minFootY.isFinite() || !footSpreadY.isFinite() || !hipToFoot.isFinite()) {
+			uprightBaselineWarmupS = 0.0f
+			downBaselineHoldS = 0.0f
+			resetFloorStepDwell()
+			return
+		}
+
+		val lThUpY = quatUpY(skeleton.leftUpperLegBone.getGlobalRotation())
+		val rThUpY = quatUpY(skeleton.rightUpperLegBone.getGlobalRotation())
+		val lShUpY = quatUpY(skeleton.leftLowerLegBone.getGlobalRotation())
+		val rShUpY = quatUpY(skeleton.rightLowerLegBone.getGlobalRotation())
+		val hpUpY = quatUpY(qHipBone)
+		val chUpY = quatUpY(qChestBone)
+
+		val veryUpright =
+			(lThUpY > 0.96f && rThUpY > 0.96f && lShUpY > 0.94f && rShUpY > 0.94f && hpUpY > 0.93f && chUpY > 0.93f) &&
+				(footSpreadY < FLOOR_FOOT_SPREAD_MAX_M) &&
+				(legLen <= 0.10f || hipToFoot >= 0.94f * legLen)
+		val strictUpright =
+			(lThUpY > 0.90f && rThUpY > 0.90f && lShUpY > 0.85f && rShUpY > 0.85f && hpUpY > 0.90f && chUpY > 0.90f) &&
+				(footSpreadY < FLOOR_STRICT_SPREAD_MAX_M) &&
+				(legLen <= 0.10f || hipToFoot >= 0.88f * legLen)
+
+		val caseADrop = minFootY <= floorLevel - FLOOR_JUMP_MIN_DIFF_M
+		val caseCUpwardJump =
+			hasUprightFootBaseline &&
+				(minFootY >= floorLevel + FLOOR_JUMP_MIN_DIFF_M) &&
+				(minFootY >= prevUprightFootY + FLOOR_JUMP_MIN_DIFF_M)
+		val autoRefineDown =
+			floorLevelAutoRecovered &&
+				(minFootY <= floorLevel - FLOOR_AUTO_REFINE_DIFF_M)
+		val shiftTriggered = caseADrop || caseCUpwardJump || autoRefineDown
+
+		if (!hmdValidForRecovery || !strictUpright) {
+			resetFloorStepDwell()
+			uprightBaselineWarmupS = 0.0f
+			downBaselineHoldS = 0.0f
+			return
+		}
+
+		if (shiftTriggered) {
+			uprightBaselineWarmupS = 0.0f
+			downBaselineHoldS = 0.0f
+			if (veryUpright) {
+				floorStepNonVeryS = 0.0f
+				if (dtStepS > 0f) {
+					if (floorStepCount > 0 && abs(minFootY - floorStepSumY / floorStepCount) > FLOOR_JUMP_TARGET_TOL_M) {
+						floorStepDwellS = dtStepS
+						floorStepSumY = minFootY
+						floorStepCount = 1
+					} else {
+						floorStepDwellS += dtStepS
+						floorStepSumY += minFootY
+						floorStepCount += 1
+					}
+					if (floorStepDwellS >= FLOOR_JUMP_DWELL_S && floorStepCount > 0) {
+						val newFloor = floorStepSumY / floorStepCount
+						setFloorLevel(newFloor)
+						floorLevelAutoRecovered = true
+						hasUprightFootBaseline = true
+						prevUprightFootY = newFloor
+						bufferInvalid = true
+						resetFloorStepDwell()
+					}
+				}
+			} else if (dtStepS > 0f) {
+				floorStepNonVeryS += dtStepS
+				if (floorStepNonVeryS > FLOOR_JUMP_BRIEF_SWAY_S) {
+					resetFloorStepDwell()
+				}
+			}
+		} else {
+			resetFloorStepDwell()
+			if (veryUpright && dtStepS > 0f) {
+				if (!hasUprightFootBaseline) {
+					uprightBaselineWarmupS += dtStepS
+					if (uprightBaselineWarmupS >= FLOOR_BASELINE_WARMUP_S) {
+						hasUprightFootBaseline = true
+						prevUprightFootY = minFootY
+					}
+				} else if (abs(minFootY - prevUprightFootY) < FLOOR_JUMP_MIN_DIFF_M) {
+					downBaselineHoldS = 0.0f
+					val alpha = (dtStepS / FLOOR_BASELINE_EMA_TAU_S).coerceIn(0f, 0.25f)
+					prevUprightFootY += alpha * (minFootY - prevUprightFootY)
+				} else if (minFootY <= prevUprightFootY - FLOOR_JUMP_MIN_DIFF_M) {
+					downBaselineHoldS += dtStepS
+					if (downBaselineHoldS >= FLOOR_JUMP_DWELL_S) {
+						prevUprightFootY = minFootY
+						downBaselineHoldS = 0.0f
+					}
+				}
+			} else if (!veryUpright) {
+				uprightBaselineWarmupS = 0.0f
+				downBaselineHoldS = 0.0f
+			}
+		}
+	}
+
 	// updates the object with the latest data from the skeleton
 	private fun preUpdate() {
 		// populate the vectors with the latest data
@@ -310,6 +681,10 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			// very wrong
 			bufferInvalid = true
 			initialized = true
+		}
+
+		if (initialized && !localizerMode) {
+			updateFloorJumpRecovery()
 		}
 
 		// update the foot length

@@ -143,6 +143,8 @@ class PhysicsProportionsCalibrator {
 		val ok: Boolean,
 		val uaCm: Double,
 		val laCm: Double,
+		val shDistCm: Double,
+		val shWidthCm: Double,
 		val rmsCm: Double,
 		val usedFrames: Int,
 		val summary: String,
@@ -284,6 +286,11 @@ class PhysicsProportionsCalibrator {
 
 		private fun isNonIdentityQuat(q: Quaternion): Boolean = abs(q.x) > 1e-4f || abs(q.y) > 1e-4f || abs(q.z) > 1e-4f || abs(abs(q.w) - 1f) > 1e-4f
 
+		private fun smoothstep01(x: Double): Double {
+			val t = x.coerceIn(0.0, 1.0)
+			return t * t * (3.0 - 2.0 * t)
+		}
+
 		private fun angSpeedDegFlat(rA: DoubleArray, offA: Int, rB: DoubleArray, offB: Int, dt: Double): Double {
 			var tr = 0.0
 			for (c in 0 until 9) {
@@ -332,6 +339,382 @@ class PhysicsProportionsCalibrator {
 			for (i in 0 until dim) {
 				if (!sol[i].isFinite()) return false
 				xOut[i] = sol[i]
+			}
+			return true
+		}
+
+		private fun evalQuadObj5D(hFlat: DoubleArray, g0: DoubleArray, d: DoubleArray): Double {
+			var qVal = 0.0
+			for (p in 0 until 5) {
+				var hd = 0.0
+				val rowOff = p * 5
+				for (q in 0 until 5) hd += hFlat[rowOff + q] * d[q]
+				qVal += d[p] * (g0[p] + 0.5 * hd)
+			}
+			return qVal
+		}
+
+		private fun activeFaceKey5D(active: BooleanArray, d: DoubleArray, lo: DoubleArray, hi: DoubleArray): Int {
+			var key = 0
+			for (p in 0 until 5) {
+				val digit = if (!active[p]) {
+					0
+				} else if (d[p] <= 0.5 * (lo[p] + hi[p])) {
+					1
+				} else {
+					2
+				}
+				key = key * 3 + digit
+			}
+			return key
+		}
+
+		private fun kktViolation5D(hFlat: DoubleArray, g0: DoubleArray, d: DoubleArray, lo: DoubleArray, hi: DoubleArray): Double {
+			var maxViol = 0.0
+			for (p in 0 until 5) {
+				if (lo[p] >= hi[p] - 1e-12) continue
+				var g = g0[p]
+				val rowOff = p * 5
+				for (q in 0 until 5) g += hFlat[rowOff + q] * d[q]
+				val v = when {
+					d[p] <= lo[p] + 1e-11 -> max(0.0, -g)
+					d[p] >= hi[p] - 1e-11 -> max(0.0, g)
+					else -> abs(g)
+				}
+				if (v > maxViol) maxViol = v
+			}
+			return maxViol
+		}
+
+		private fun projectedCauchyStep5D(
+			hFlat: DoubleArray,
+			g0: DoubleArray,
+			lo: DoubleArray,
+			hi: DoubleArray,
+			d: DoubleArray,
+			dirScratch: DoubleArray,
+		) {
+			for (p in 0 until 5) {
+				var g = g0[p]
+				val rowOff = p * 5
+				for (q in 0 until 5) g += hFlat[rowOff + q] * d[q]
+				dirScratch[p] = if (
+					lo[p] >= hi[p] - 1e-12 ||
+					(d[p] <= lo[p] + 1e-15 && g >= 0.0) ||
+					(d[p] >= hi[p] - 1e-15 && g <= 0.0)
+				) {
+					0.0
+				} else {
+					-g
+				}
+			}
+			for (seg in 0 until 5) {
+				var dtMax = Double.POSITIVE_INFINITY
+				var anyMoving = false
+				for (p in 0 until 5) {
+					val vp = dirScratch[p]
+					if (vp < -1e-15) {
+						anyMoving = true
+						val bp = max(0.0, (lo[p] - d[p]) / vp)
+						if (bp < dtMax) dtMax = bp
+					} else if (vp > 1e-15) {
+						anyMoving = true
+						val bp = max(0.0, (hi[p] - d[p]) / vp)
+						if (bp < dtMax) dtMax = bp
+					}
+				}
+				if (!anyMoving) break
+				var slope = 0.0
+				var curv = 0.0
+				for (p in 0 until 5) {
+					var g = g0[p]
+					var hv = 0.0
+					val rowOff = p * 5
+					for (q in 0 until 5) {
+						val hPq = hFlat[rowOff + q]
+						g += hPq * d[q]
+						hv += hPq * dirScratch[q]
+					}
+					slope += g * dirScratch[p]
+					curv += dirScratch[p] * hv
+				}
+				if (slope >= 0.0) break
+				val dtOpt = if (curv > 0.0) -slope / curv else dtMax
+				if (dtOpt.isFinite() && dtOpt < dtMax) {
+					for (p in 0 until 5) {
+						if (dirScratch[p] != 0.0) {
+							d[p] = (d[p] + dtOpt * dirScratch[p]).coerceIn(lo[p], hi[p])
+						}
+					}
+					break
+				}
+				if (!dtMax.isFinite()) break
+				for (p in 0 until 5) {
+					val vp = dirScratch[p]
+					if (vp < -1e-15) {
+						val bp = max(0.0, (lo[p] - d[p]) / vp)
+						if (bp <= dtMax + 1e-15) {
+							d[p] = lo[p]
+							dirScratch[p] = 0.0
+						} else {
+							d[p] = (d[p] + dtMax * vp).coerceIn(lo[p], hi[p])
+						}
+					} else if (vp > 1e-15) {
+						val bp = max(0.0, (hi[p] - d[p]) / vp)
+						if (bp <= dtMax + 1e-15) {
+							d[p] = hi[p]
+							dirScratch[p] = 0.0
+						} else {
+							d[p] = (d[p] + dtMax * vp).coerceIn(lo[p], hi[p])
+						}
+					}
+				}
+			}
+		}
+
+		/**
+		 * Solves the 5-D box-constrained QP `min_{lo <= d <= hi} 0.5 * d^T H d + g0^T d`
+		 * starting from `d = 0` via active-set with anti-cycling and projected-Cauchy fallback.
+		 * Returns `false` if any subsystem linear solve fails.
+		 */
+		internal fun solveBoxQp5D(
+			hFlat: DoubleArray,
+			g0: DoubleArray,
+			lo: DoubleArray,
+			hi: DoubleArray,
+			dOut: DoubleArray,
+			active: BooleanArray = BooleanArray(5),
+			gRem: DoubleArray = DoubleArray(5),
+			hSub: DoubleArray = DoubleArray(25),
+			gSub: DoubleArray = DoubleArray(5),
+			delta: DoubleArray = DoubleArray(5),
+			visitedQ: DoubleArray = DoubleArray(243),
+			cauchyDir: DoubleArray = DoubleArray(5),
+		): Boolean {
+			var hDiagMax = 1.0
+			var g0AbsMax = 0.0
+			var maxSpan = 0.04
+			for (p in 0 until 5) {
+				val dVal = abs(hFlat[p * 5 + p])
+				if (dVal > hDiagMax) hDiagMax = dVal
+				val gVal = abs(g0[p])
+				if (gVal > g0AbsMax) g0AbsMax = gVal
+				val span = hi[p] - lo[p]
+				if (span > maxSpan) maxSpan = span
+				dOut[p] = if (lo[p] >= hi[p] - 1e-12) {
+					0.5 * (lo[p] + hi[p])
+				} else {
+					0.0.coerceIn(lo[p], hi[p])
+				}
+			}
+			val gTol = 1e-12 * max(1.0, g0AbsMax + hDiagMax * maxSpan)
+
+			for (p in 0 until 5) {
+				active[p] = if (lo[p] >= hi[p] - 1e-12) {
+					true
+				} else {
+					(dOut[p] <= lo[p] + 1e-12 && g0[p] > gTol) ||
+						(dOut[p] >= hi[p] - 1e-12 && g0[p] < -gTol)
+				}
+			}
+			visitedQ.fill(Double.POSITIVE_INFINITY)
+			visitedQ[activeFaceKey5D(active, dOut, lo, hi)] = evalQuadObj5D(hFlat, g0, dOut)
+
+			var converged = false
+			for (inner in 0 until 16) {
+				var anyFree = false
+				for (p in 0 until 5) {
+					var g = g0[p]
+					val rowOff = p * 5
+					for (q in 0 until 5) g += hFlat[rowOff + q] * dOut[q]
+					gRem[p] = g
+					if (!active[p]) anyFree = true
+				}
+				if (!anyFree) {
+					var bestDrop = -1
+					var bestViol = gTol
+					for (p in 0 until 5) {
+						if (lo[p] >= hi[p] - 1e-12) continue
+						val vLo = if (dOut[p] <= lo[p] + 1e-11 && gRem[p] < -bestViol) -gRem[p] else 0.0
+						val vHi = if (dOut[p] >= hi[p] - 1e-11 && gRem[p] > bestViol) gRem[p] else 0.0
+						val v = max(vLo, vHi)
+						if (v > bestViol) {
+							bestViol = v
+							bestDrop = p
+						}
+					}
+					if (bestDrop >= 0) {
+						active[bestDrop] = false
+						val key = activeFaceKey5D(active, dOut, lo, hi)
+						val qNow = evalQuadObj5D(hFlat, g0, dOut)
+						if (qNow >= visitedQ[key] - 1e-13 * max(1.0, abs(qNow))) break
+						visitedQ[key] = qNow
+					} else {
+						converged = true
+						break
+					}
+				}
+				for (p in 0 until 5) {
+					val rowOff = p * 5
+					if (active[p]) {
+						for (q in 0 until 5) hSub[rowOff + q] = 0.0
+						hSub[rowOff + p] = 1.0
+						gSub[p] = 0.0
+					} else {
+						for (q in 0 until 5) {
+							hSub[rowOff + q] = if (active[q]) 0.0 else hFlat[rowOff + q]
+						}
+						gSub[p] = gRem[p]
+					}
+				}
+				if (!solveSymmetricLinearSystem(hSub, gSub, 5, delta)) {
+					return false
+				}
+
+				var alpha = 1.0
+				var blockingP = -1
+				var blockingHi = false
+				for (p in 0 until 5) {
+					if (active[p]) continue
+					val inc = -delta[p]
+					if (inc < -1e-14) {
+						val aLim = max(0.0, (lo[p] - dOut[p]) / inc)
+						if (aLim < alpha) {
+							alpha = aLim
+							blockingP = p
+							blockingHi = false
+						}
+					} else if (inc > 1e-14) {
+						val aLim = max(0.0, (hi[p] - dOut[p]) / inc)
+						if (aLim < alpha) {
+							alpha = aLim
+							blockingP = p
+							blockingHi = true
+						}
+					}
+				}
+
+				if (blockingP >= 0 && alpha <= 1e-12) {
+					dOut[blockingP] = if (blockingHi) hi[blockingP] else lo[blockingP]
+					active[blockingP] = true
+					val key = activeFaceKey5D(active, dOut, lo, hi)
+					val qNow = evalQuadObj5D(hFlat, g0, dOut)
+					if (qNow >= visitedQ[key] - 1e-13 * max(1.0, abs(qNow))) break
+					visitedQ[key] = qNow
+					continue
+				}
+
+				alpha = alpha.coerceIn(0.0, 1.0)
+				for (p in 0 until 5) {
+					if (active[p]) continue
+					dOut[p] = (dOut[p] + alpha * (-delta[p])).coerceIn(lo[p], hi[p])
+				}
+
+				if (blockingP >= 0) {
+					dOut[blockingP] = if (blockingHi) hi[blockingP] else lo[blockingP]
+					active[blockingP] = true
+					val key = activeFaceKey5D(active, dOut, lo, hi)
+					val qNow = evalQuadObj5D(hFlat, g0, dOut)
+					if (qNow >= visitedQ[key] - 1e-13 * max(1.0, abs(qNow))) break
+					visitedQ[key] = qNow
+				} else {
+					var bestDrop = -1
+					var bestViol = gTol
+					for (p in 0 until 5) {
+						if (!active[p] || lo[p] >= hi[p] - 1e-12) continue
+						var g = g0[p]
+						val rowOff = p * 5
+						for (q in 0 until 5) g += hFlat[rowOff + q] * dOut[q]
+						val vLo = if (dOut[p] <= lo[p] + 1e-11 && g < -bestViol) -g else 0.0
+						val vHi = if (dOut[p] >= hi[p] - 1e-11 && g > bestViol) g else 0.0
+						val v = max(vLo, vHi)
+						if (v > bestViol) {
+							bestViol = v
+							bestDrop = p
+						}
+					}
+					if (bestDrop >= 0) {
+						active[bestDrop] = false
+						val key = activeFaceKey5D(active, dOut, lo, hi)
+						val qNow = evalQuadObj5D(hFlat, g0, dOut)
+						if (qNow >= visitedQ[key] - 1e-13 * max(1.0, abs(qNow))) break
+						visitedQ[key] = qNow
+					} else {
+						converged = true
+						break
+					}
+				}
+			}
+
+			var dMaxAbs = 0.0
+			for (p in 0 until 5) {
+				val a = abs(dOut[p])
+				if (a > dMaxAbs) dMaxAbs = a
+			}
+			if (!converged || (dMaxAbs == 0.0 && kktViolation5D(hFlat, g0, dOut, lo, hi) > gTol)) {
+				for (fb in 0 until 16) {
+					if (kktViolation5D(hFlat, g0, dOut, lo, hi) <= gTol) break
+					projectedCauchyStep5D(hFlat, g0, lo, hi, dOut, cauchyDir)
+					var anyFreeFb = false
+					for (p in 0 until 5) {
+						var g = g0[p]
+						val rowOff = p * 5
+						for (q in 0 until 5) g += hFlat[rowOff + q] * dOut[q]
+						gRem[p] = g
+						active[p] = when {
+							lo[p] >= hi[p] - 1e-12 -> true
+
+							dOut[p] <= lo[p] + 1e-12 && g > gTol -> {
+								dOut[p] = lo[p]
+								true
+							}
+
+							dOut[p] >= hi[p] - 1e-12 && g < -gTol -> {
+								dOut[p] = hi[p]
+								true
+							}
+
+							else -> {
+								anyFreeFb = true
+								false
+							}
+						}
+					}
+					if (!anyFreeFb) continue
+					for (p in 0 until 5) {
+						val rowOff = p * 5
+						if (active[p]) {
+							for (q in 0 until 5) hSub[rowOff + q] = 0.0
+							hSub[rowOff + p] = 1.0
+							gSub[p] = 0.0
+						} else {
+							for (q in 0 until 5) {
+								hSub[rowOff + q] = if (active[q]) 0.0 else hFlat[rowOff + q]
+							}
+							gSub[p] = gRem[p]
+						}
+					}
+					if (!solveSymmetricLinearSystem(hSub, gSub, 5, delta)) {
+						return false
+					}
+					var alphaFb = 1.0
+					for (p in 0 until 5) {
+						if (active[p]) continue
+						val inc = -delta[p]
+						if (inc < -1e-14) {
+							alphaFb = min(alphaFb, max(0.0, (lo[p] - dOut[p]) / inc))
+						} else if (inc > 1e-14) {
+							alphaFb = min(alphaFb, max(0.0, (hi[p] - dOut[p]) / inc))
+						}
+					}
+					if (alphaFb > 0.0) {
+						for (p in 0 until 5) {
+							if (!active[p]) {
+								dOut[p] = (dOut[p] + alphaFb * (-delta[p])).coerceIn(lo[p], hi[p])
+							}
+						}
+					}
+				}
 			}
 			return true
 		}
@@ -1500,7 +1883,8 @@ class PhysicsProportionsCalibrator {
 			var lastSegObs: List<SegObs> = emptyList()
 			var lastSv3 = DoubleArray(3)
 			var lastBendsOnly = false
-			var lastShinExcited = false
+			var lastShinObsConf = 0.0
+			var lastSquatConf = 0.0
 			var lastAnkleM = 0.0
 
 			val rawSpineDeltas = DoubleArray(nFrames * 3)
@@ -1533,14 +1917,31 @@ class PhysicsProportionsCalibrator {
 					rAligned[rOff + 6 * 9 + 7].toDouble()
 				meanCosKnee[i] = 0.5 * (cosL + cosR)
 
-				val up = rAligned[rOff + 2 * 9 + 4] > 0.95f &&
-					rAligned[rOff + 0 * 9 + 4] > 0.95f &&
-					rAligned[rOff + 3 * 9 + 4] > 0.95f &&
-					rAligned[rOff + 4 * 9 + 4] > 0.95f &&
-					rAligned[rOff + 5 * 9 + 4] > 0.95f &&
-					rAligned[rOff + 6 * 9 + 4] > 0.95f
+				// Require upright HMD (<= ~14 deg) + upright body segments (<= ~15 deg) so tilted head doesn't bias phYStand.
+				val up = rH[i * 9 + 4] > 0.97 &&
+					rAligned[rOff + 2 * 9 + 4] > 0.965f &&
+					rAligned[rOff + 0 * 9 + 4] > 0.965f &&
+					rAligned[rOff + 3 * 9 + 4] > 0.965f &&
+					rAligned[rOff + 4 * 9 + 4] > 0.965f &&
+					rAligned[rOff + 5 * 9 + 4] > 0.965f &&
+					rAligned[rOff + 6 * 9 + 4] > 0.965f
 				upM[i] = up
 				if (up) upCnt++
+			}
+			if (upCnt < 5) {
+				upCnt = 0
+				for (i in 0 until nFrames) {
+					val rOff = i * 81
+					val up = rH[i * 9 + 4] > 0.94 &&
+						rAligned[rOff + 2 * 9 + 4] > 0.94f &&
+						rAligned[rOff + 0 * 9 + 4] > 0.94f &&
+						rAligned[rOff + 3 * 9 + 4] > 0.94f &&
+						rAligned[rOff + 4 * 9 + 4] > 0.94f &&
+						rAligned[rOff + 5 * 9 + 4] > 0.94f &&
+						rAligned[rOff + 6 * 9 + 4] > 0.94f
+					upM[i] = up
+					if (up) upCnt++
+				}
 			}
 			if (upCnt < 5) {
 				upCnt = 0
@@ -1603,6 +2004,7 @@ class PhysicsProportionsCalibrator {
 
 			for (pass in 0 until 2) {
 				val curH = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+				val prevAnkleM = lastAnkleM
 				updateCurvedSpineCols(curH)
 
 				val lChCur = fracCh * curParams[0] + curParams[1]
@@ -1628,6 +2030,7 @@ class PhysicsProportionsCalibrator {
 					lTh = curParams[2],
 					lSn = curParams[3],
 					wHip = curParams[4],
+					hAnkM = lastAnkleM,
 					mountConf = mountOutcome?.confident,
 				)
 				var totPlanted = 0
@@ -1686,8 +2089,16 @@ class PhysicsProportionsCalibrator {
 				}
 
 				val shinsConf = if (mountOutcome != null) (mountOutcome.confident[5] && mountOutcome.confident[6]) else true
-				val shinExcited = (shMax >= 18.0) && (sv3p[2] >= 11.5) && shinsConf
-				val ankleM = if (shinExcited) (0.025 * curH).coerceIn(0.032, 0.048) else 0.0
+				// Stature-consistent anatomical ankle offset (0.036 * stature = 0.03846 * eyeHeight) ramped smoothly on sv3[2].
+				val ankleRamp = smoothstep01((sv3p[2] - 10.2) / 1.8)
+				val ankleFullM = ((0.036 / EYE_HEIGHT_TO_FULL_RATIO) * curH).coerceIn(0.045, 0.075)
+				val ankleM = if (shinsConf) ankleFullM * ankleRamp else 0.0
+				val svConf = smoothstep01((sv3p[2] - 10.2) / 3.5)
+				val shConf = smoothstep01((shMax - 14.0) / 10.0)
+				val shinObsConf = if (shinsConf) svConf * shConf else 0.0
+				val thConf = smoothstep01((thMax - 24.0) / 10.0)
+				val sv2Conf = smoothstep01((sv2p[1] - 4.8) / 4.2)
+				val squatConf = thConf * sv2Conf
 
 				val nextParams = solveLowerBodyIrlsV2(
 					startParams = curParams,
@@ -1703,8 +2114,8 @@ class PhysicsProportionsCalibrator {
 					neckLength = solvedNeck,
 					headShift = solvedHeadShift,
 					hipLength = curHip,
-					bendsOnly = bendsOnly,
-					shinExcited = shinExcited,
+					squatConf = squatConf,
+					shinObsConf = shinObsConf,
 					ankleOffsetM = ankleM,
 				)
 				val prevH = curH
@@ -1714,40 +2125,77 @@ class PhysicsProportionsCalibrator {
 				lastSegObs = segObs
 				lastSv3 = sv3p
 				lastBendsOnly = bendsOnly
-				lastShinExcited = shinExcited
+				lastShinObsConf = shinObsConf
+				lastSquatConf = squatConf
 				lastAnkleM = ankleM
-				if (pass == 0 && abs(nextH - prevH) < 0.005) break
+				if (pass == 0 && abs(nextH - prevH) < 0.005 && abs(ankleM - prevAnkleM) < 1e-4) break
 			}
 
+			val hasWaist = if (mountOutcome != null) {
+				mountOutcome.connected[1]
+			} else {
+				var hw = false
+				for (i in 0 until nFrames) {
+					if ((connMaskArr[i] and (1 shl 1)) != 0) {
+						hw = true
+						break
+					}
+				}
+				hw
+			}
 			val boneSumDiff = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
 			updateCurvedSpineCols(boneSumDiff)
 			var solvedEyeHeightM = boneSumDiff
 			val measuredAbovePassedFloorM = phYStand - yFloorM
-			var floorOffsetFromEyeM = measuredAbovePassedFloorM - boneSumDiff
-			val floorMismatchDetected = abs(floorOffsetFromEyeM) > 0.10
-			if (!floorMismatchDetected && measuredAbovePassedFloorM in 0.80..2.30) {
-				curParams = solveLowerBodyIrlsV2(
-					startParams = curParams,
-					initRefParams = initSpineParams,
-					segObs = lastSegObs,
-					ph = phSmooth,
-					rH = rH,
-					rAligned = rAligned,
-					rNkCol1 = rNkEffCol1,
-					rChCol1 = rChEffCol1,
-					rWaCol1 = rWaEffCol1,
-					fracCh = fracCh,
-					neckLength = solvedNeck,
-					headShift = solvedHeadShift,
-					hipLength = curHip,
-					bendsOnly = lastBendsOnly,
-					shinExcited = lastShinExcited,
-					ankleOffsetM = lastAnkleM,
-					standingEyeTargetM = measuredAbovePassedFloorM,
-				)
-				solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
-				updateCurvedSpineCols(solvedEyeHeightM)
-				floorOffsetFromEyeM = measuredAbovePassedFloorM - solvedEyeHeightM
+			val rawFloorOffsetM = measuredAbovePassedFloorM - boneSumDiff
+			// Always report the pre-closure kinematic floor discrepancy so mild shifts remain visible instead of masked to 0 cm.
+			val floorOffsetFromEyeM = rawFloorOffsetM
+			val headConf = smoothstep01(nHeadUsed / 60.0)
+			val obsBase = max(0.036, 0.0225 * boneSumDiff)
+			// Under good squats (squatConf ~ 1), weak shin conditioning mostly leaves ~0.057 * H uncertain.
+			val unobsShinFrac = 1.0 - lastShinObsConf
+			val unobsShin = unobsShinFrac * 0.057 * boneSumDiff
+			val unobsSquat = (1.0 - lastSquatConf) * 0.175 * boneSumDiff
+			val unobsHead = (1.0 - headConf) * 0.045 * boneSumDiff
+			val unobsWaist = if (hasWaist) 0.0 else 0.055 * boneSumDiff
+			val thrVar = obsBase * obsBase + unobsShin * unobsShin + unobsSquat * unobsSquat
+			val floorThrM = sqrt(thrVar + unobsHead * unobsHead + unobsWaist * unobsWaist)
+			val floorMismatchDetected = (measuredAbovePassedFloorM !in 0.80..2.30) || (abs(rawFloorOffsetM) >= floorThrM)
+			if (measuredAbovePassedFloorM in 0.80..2.30) {
+				// Smooth C1 plateau closure (~99.2% inside 0.34 * cut, max slope <= 1.30 cm/cm),
+				// tapering to 0 by floorCutM (4.65 cm full obs, <= 11.4 cm weak shins, <= 14.3 cm bends/6T).
+				val sqBaseVar = obsBase * obsBase + unobsSquat * unobsSquat
+				val otherVar = sqBaseVar + unobsHead * unobsHead + unobsWaist * unobsWaist
+				val extraOther = (sqrt(otherVar) - obsBase).coerceAtLeast(0.0)
+				val shinCutBoost = 0.070 * (unobsShinFrac / (unobsShinFrac + 0.04))
+				val otherCutBoost = 0.030 * (extraOther / (extraOther + 0.025))
+				val floorCutM = 0.0465 + shinCutBoost + otherCutBoost
+				val uFloor = (abs(rawFloorOffsetM) / floorCutM).coerceIn(0.0, 1.0)
+				val standingFloorAlpha = 0.992 * (1.0 - smoothstep01((uFloor - 0.34) / 0.66))
+				if (standingFloorAlpha > 1e-4) {
+					curParams = solveLowerBodyIrlsV2(
+						startParams = curParams,
+						initRefParams = initSpineParams,
+						segObs = lastSegObs,
+						ph = phSmooth,
+						rH = rH,
+						rAligned = rAligned,
+						rNkCol1 = rNkEffCol1,
+						rChCol1 = rChEffCol1,
+						rWaCol1 = rWaEffCol1,
+						fracCh = fracCh,
+						neckLength = solvedNeck,
+						headShift = solvedHeadShift,
+						hipLength = curHip,
+						squatConf = lastSquatConf,
+						shinObsConf = lastShinObsConf,
+						ankleOffsetM = lastAnkleM,
+						standingEyeTargetM = measuredAbovePassedFloorM,
+						standingFloorAlpha = standingFloorAlpha,
+					)
+					solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+					updateCurvedSpineCols(solvedEyeHeightM)
+				}
 			}
 
 			val lSp = curParams[0]
@@ -1779,6 +2227,7 @@ class PhysicsProportionsCalibrator {
 				lTh = curUleg,
 				lSn = curLleg,
 				wHip = curHipsW,
+				hAnkM = lastAnkleM,
 				segments = lastBouts,
 			)
 			val slideNewCm = evalFootSlideRmsCm(
@@ -1796,6 +2245,7 @@ class PhysicsProportionsCalibrator {
 				lTh = lTh,
 				lSn = lSn,
 				wHip = wHip,
+				hAnkM = lastAnkleM,
 				segments = lastBouts,
 			)
 			LowerBodyStageResult(
@@ -1824,6 +2274,14 @@ class PhysicsProportionsCalibrator {
 
 		// Stage 3: Full-rate zero-phase guarded 3-DOF arm solver
 		val maxArmReachM = 0.95 * max(1.0, lbRes.solvedEyeHeightM / DEFAULT_HEIGHT_M)
+		val defaultShW = SkeletonConfigOffsets.SHOULDERS_WIDTH.defaultValue.toDouble()
+		val scaledShWidthM = (defaultShW * (lbRes.solvedEyeHeightM / DEFAULT_HEIGHT_M)).coerceIn(0.24, 0.48)
+		// Preserve any previously calibrated SHOULDERS_WIDTH untouched (including values within <= 5 mm of 0.35 m).
+		val armShWidthInit = if (statusBefore == ProportionsStatus.CALIBRATED && curShWidth > 1e-4) {
+			curShWidth
+		} else {
+			scaledShWidthM
+		}
 		val armRes = solveArmsGuarded(
 			n = nFrames,
 			tSec = tSec,
@@ -1844,7 +2302,7 @@ class PhysicsProportionsCalibrator {
 			mountOutcome = mountOutcome,
 			neckLength = solvedNeck,
 			headShift = solvedHeadShift,
-			curShWidth = curShWidth,
+			curShWidth = armShWidthInit,
 			curShDist = curShDist,
 			curUarm = curUarm,
 			curLarm = curLarm,
@@ -1863,7 +2321,7 @@ class PhysicsProportionsCalibrator {
 		proposedMap[SkeletonConfigOffsets.LOWER_LEG] = lbRes.lSn.toFloat()
 		proposedMap[SkeletonConfigOffsets.HIPS_WIDTH] = lbRes.wHip.toFloat()
 
-		val diffs = ArrayList<OffsetDiff>(10)
+		val diffs = ArrayList<OffsetDiff>(12)
 		diffs.add(makeDiff("headShift", curHeadShift, solvedHeadShift))
 		diffs.add(makeDiff("neckLength", curNeck, solvedNeck))
 		diffs.add(makeDiff("upperChestLength", curUch, lbRes.newUch))
@@ -1875,16 +2333,24 @@ class PhysicsProportionsCalibrator {
 		if (armRes.ok) {
 			val uaM = armRes.uaCm / 100.0
 			val laM = armRes.laCm / 100.0
+			val shDistM = armRes.shDistCm / 100.0
 			proposedMap[SkeletonConfigOffsets.UPPER_ARM] = uaM.toFloat()
 			proposedMap[SkeletonConfigOffsets.LOWER_ARM] = laM.toFloat()
+			proposedMap[SkeletonConfigOffsets.SHOULDERS_DISTANCE] = shDistM.toFloat()
 			diffs.add(makeDiff("upperArmLength", curUarm, uaM))
 			diffs.add(makeDiff("lowerArmLength", curLarm, laM))
+			diffs.add(makeDiff("shouldersDistance", curShDist, shDistM))
+			if (statusBefore != ProportionsStatus.CALIBRATED && abs(armShWidthInit - curShWidth) > 1e-4) {
+				proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH] = armShWidthInit.toFloat()
+				diffs.add(makeDiff("shouldersWidth", curShWidth, armShWidthInit))
+			}
 		}
 
 		// Stage 4: Streaming tree-ordered batch zpSVF4 warm-start (zero n*27 aWorld / zero n*81 filter allocs)
 		var solvedStrapWarmStart: Map<String, DoubleArray>? = null
 		if (hasRawImu && mountOutcome != null && mountOutcome.valid) {
 			val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
+			val shWidthFinal = proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH]?.toDouble() ?: curShWidth
 			val warmFreshMask = IntArray(nFrames)
 			var confMask = 0
 			val cosW = DoubleArray(NUM_TRACKERS)
@@ -1956,7 +2422,7 @@ class PhysicsProportionsCalibrator {
 				lowerLegLen = lbRes.lSn,
 				upperArmLen = lUaFinal,
 				hipsWidth = lbRes.wHip,
-				shouldersWidth = curShWidth,
+				shouldersWidth = shWidthFinal,
 			)
 		}
 
@@ -2638,6 +3104,13 @@ class PhysicsProportionsCalibrator {
 		return Triple(-h0, h1, totalN)
 	}
 
+	/**
+	 * Computes 3D foot-contact position for frame [i].
+	 * Note: `SkeletonConfigManager` / [HumanSkeleton] apply `-`[SkeletonConfigOffsets.FOOT_SHIFT]
+	 * as a local Z offset on the rotating `LOWER_LEG` bone (`(0, -LOWER_LEG, -FOOT_SHIFT)`), not on
+	 * the flat stationary foot; when upright (`R_shin = I`) that offset contributes zero vertical Y
+	 * shift, and this solver models the shin as `(0, -L_shRot, 0)` plus vertical `-hAnkM` to floor contact.
+	 */
 	private fun footPosInto(
 		i: Int,
 		side: Int,
@@ -2714,6 +3187,7 @@ class PhysicsProportionsCalibrator {
 		lTh: Double,
 		lSn: Double,
 		wHip: Double,
+		hAnkM: Double,
 		mountConf: BooleanArray?,
 	): List<PlantedSegment> {
 		if (n < 10 || upCnt == 0) return emptyList()
@@ -2744,7 +3218,7 @@ class PhysicsProportionsCalibrator {
 			for (i in 0 until n) {
 				footPosInto(
 					i, side, sgn, ph, rH, rAligned, rNkCol1, rChCol1, rWaCol1,
-					neckLength, headShift, lCh, lWa, lHip, lTh, lSn, wHip, 0.0, pf, i * 3,
+					neckLength, headShift, lCh, lWa, lHip, lTh, lSn, wHip, hAnkM, pf, i * 3,
 				)
 			}
 			var pyi = 0
@@ -3017,6 +3491,7 @@ class PhysicsProportionsCalibrator {
 		lTh: Double,
 		lSn: Double,
 		wHip: Double,
+		hAnkM: Double,
 		segments: List<PlantedSegment>,
 	): Double {
 		var sumSq = 0.0
@@ -3035,7 +3510,7 @@ class PhysicsProportionsCalibrator {
 			for (idx in 0 until m) {
 				footPosInto(
 					seg.startIdx + idx, seg.side, sgn, ph, rH, rAligned, rNkCol1, rChCol1, rWaCol1,
-					neckLength, headShift, lCh, lWa, lHip, lTh, lSn, wHip, 0.0, pts, idx * 3,
+					neckLength, headShift, lCh, lWa, lHip, lTh, lSn, wHip, hAnkM, pts, idx * 3,
 				)
 				mx += pts[idx * 3 + 0]
 				my += pts[idx * 3 + 1]
@@ -3073,15 +3548,18 @@ class PhysicsProportionsCalibrator {
 		neckLength: Double,
 		headShift: Double,
 		hipLength: Double,
-		bendsOnly: Boolean,
-		shinExcited: Boolean,
+		squatConf: Double,
+		shinObsConf: Double,
 		ankleOffsetM: Double,
 		standingEyeTargetM: Double? = null,
+		standingFloorAlpha: Double = 0.0,
 	): DoubleArray {
 		val lb = doubleArrayOf(0.38, -0.06, 0.32, 0.36, 0.18)
 		val ub = doubleArrayOf(0.78, +0.06, 0.58, 0.66, 0.34)
 		val x = DoubleArray(5) { i -> startParams[i].coerceIn(lb[i], ub[i]) }
 		val oneMinusCh = 1.0 - fracCh
+		val squatC = squatConf.coerceIn(0.0, 1.0)
+		val shinC = shinObsConf.coerceIn(0.0, 1.0)
 
 		var nEff = 0.0
 		var maxSegLen = 0
@@ -3092,12 +3570,24 @@ class PhysicsProportionsCalibrator {
 		}
 		if (nEff < 20.0 || maxSegLen == 0) return x
 
-		val axW = if (bendsOnly) doubleArrayOf(0.25, 1.0, 0.25) else doubleArrayOf(1.0, 1.0, 1.0)
+		val xzAxW = 0.25 + 0.75 * squatC
+		val axW = doubleArrayOf(xzAxW, 1.0, xzAxW)
 		val cm2PerM2 = 100.0 * 100.0
 		val jtJ = DoubleArray(25)
 		val jtR = DoubleArray(5)
 		val jRow = DoubleArray(5)
 		val delta = DoubleArray(5)
+		val jtJSub = DoubleArray(25)
+		val jtRSub = DoubleArray(5)
+		val gRem = DoubleArray(5)
+		val dTotal = DoubleArray(5)
+		val lo = DoubleArray(5)
+		val hi = DoubleArray(5)
+		val active = BooleanArray(5)
+		val visitedQ = DoubleArray(243)
+		val cauchyDir = DoubleArray(5)
+		val floorDir = doubleArrayOf(1.0, 0.0, 1.0, 1.0, 0.0)
+		val floorComp = DoubleArray(5)
 		val segPts = DoubleArray(maxSegLen * 3)
 		val segJ = DoubleArray(maxSegLen * 15)
 		val rnScratch = DoubleArray(maxSegLen)
@@ -3145,14 +3635,15 @@ class PhysicsProportionsCalibrator {
 			jtJ[4 * 5 + 4] += pWh
 			jtR[4] += pWh * (wHip - wHipPrior)
 
-			// 3. Shin-to-thigh anatomical ratio prior (L_sn - 1.18 * L_th ~ N(0, 3.5 cm))
-			val nRat = if (shinExcited) (0.04 * nEff) else (0.35 * nEff)
+			// 3. Smooth shin-to-thigh anatomical ratio prior (L_sn - 1.18 * L_th ~ N(0, 3.5 cm))
+			val nRat = (0.35 - 0.31 * shinC) * nEff
 			val pRat = (nRat / (3.5 * 3.5)) * cm2PerM2
 			accum5(0.0, 0.0, -1.18, 1.0, 0.0, lSn - 1.18 * lTh, pRat)
 
-			// 4. Straight-leg bends-only guard
-			if (bendsOnly) {
-				val pThSp = ((0.35 * nEff) / (3.0 * 3.0)) * cm2PerM2
+			// 4. Smooth straight-leg bends-only guard
+			val bendsBlend = 1.0 - squatC
+			if (bendsBlend > 1e-4) {
+				val pThSp = ((0.35 * bendsBlend * nEff) / (3.0 * 3.0)) * cm2PerM2
 				accum5(-0.808, 0.0, 1.0, 0.0, 0.0, lTh - 0.808 * lSp, pThSp)
 			}
 
@@ -3163,14 +3654,7 @@ class PhysicsProportionsCalibrator {
 			jtJ[2 * 5 + 2] += pInit
 			jtR[2] += pInit * (lTh - initRefParams[2])
 
-			// 6. Physical Standing Floor-Closure equation (0.5 cm sigma) when VR floor is valid
-			if (standingEyeTargetM != null) {
-				val pFloor = ((1.0 * nEff) / (0.5 * 0.5)) * cm2PerM2
-				val floorResM = (neckLength + lSp + hipLength + lTh + lSn) - standingEyeTargetM
-				accum5(1.0, 0.0, 1.0, 1.0, 0.0, floorResM, pFloor)
-			}
-
-			// 7. Per-bout weighted demeaned 3D foot constancy terms
+			// 6. Per-bout weighted demeaned 3D foot constancy terms
 			for (seg in segObs) {
 				val idxs = seg.indices
 				val ws = seg.weights
@@ -3287,11 +3771,42 @@ class PhysicsProportionsCalibrator {
 			}
 
 			for (p in 0 until 5) jtJ[p * 5 + p] += 5.0
-			if (!solveSymmetricLinearSystem(jtJ, jtR, 5, delta)) break
+
+			// 7. Exact Sherman-Morrison rank-1 standing floor-closure calibrated to target pull fraction alpha
+			if (standingEyeTargetM != null && standingFloorAlpha > 1e-4) {
+				floorComp.fill(0.0)
+				if (solveSymmetricLinearSystem(jtJ, floorDir, 5, floorComp)) {
+					val eyeComp = floorComp[0] + floorComp[2] + floorComp[3]
+					if (eyeComp > 1e-12) {
+						val alphaClamped = standingFloorAlpha.coerceIn(0.0, 0.995)
+						val pFloor = (1.0 / eyeComp) * (alphaClamped / (1.0 - alphaClamped))
+						val floorResM = (neckLength + lSp + hipLength + lTh + lSn) - standingEyeTargetM
+						accum5(1.0, 0.0, 1.0, 1.0, 0.0, floorResM, pFloor)
+					}
+				}
+			}
+			for (p in 0 until 5) {
+				lo[p] = max(-0.04, lb[p] - x[p])
+				hi[p] = min(0.04, ub[p] - x[p])
+			}
+			val qpSolveFailed = !solveBoxQp5D(
+				hFlat = jtJ,
+				g0 = jtR,
+				lo = lo,
+				hi = hi,
+				dOut = dTotal,
+				active = active,
+				gRem = gRem,
+				hSub = jtJSub,
+				gSub = jtRSub,
+				delta = delta,
+				visitedQ = visitedQ,
+				cauchyDir = cauchyDir,
+			)
+			if (qpSolveFailed) break
 			var maxStep = 0.0
 			for (p in 0 until 5) {
-				val stepM = (-delta[p]).coerceIn(-0.04, 0.04)
-				val nx = (x[p] + stepM).coerceIn(lb[p], ub[p])
+				val nx = (x[p] + dTotal[p]).coerceIn(lb[p], ub[p])
 				maxStep = max(maxStep, abs(nx - x[p]))
 				x[p] = nx
 			}
@@ -3337,7 +3852,7 @@ class PhysicsProportionsCalibrator {
 		val lUaConf = if (mountOutcome != null) mountOutcome.confident[7] else false
 		val rUaConf = if (mountOutcome != null) mountOutcome.confident[8] else false
 		if (!chestConf || (!lUaConf && !rUaConf)) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, 0.0, 0, "Upper-arm IMUs not excited cleanly (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, curShWidth * 100.0, 0.0, 0, "Upper-arm IMUs not excited cleanly (kept current)")
 		}
 
 		var rawCtrlCount = 0
@@ -3346,7 +3861,7 @@ class PhysicsProportionsCalibrator {
 			if (hasHandR[i]) rawCtrlCount++
 		}
 		if (rawCtrlCount < 30) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, 0.0, 0, "Controllers not tracked (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, curShWidth * 100.0, 0.0, 0, "Controllers not tracked (kept current)")
 		}
 
 		val shDist = curShDist.coerceIn(0.04, 0.16)
@@ -3576,12 +4091,13 @@ class PhysicsProportionsCalibrator {
 		val sideL = prepareArmSide(7, -0.5, lUaConf, hasHandL, hasHandRotL, handPosL, handRotL, handNeedResetL)
 		val sideR = prepareArmSide(8, +0.5, rUaConf, hasHandR, hasHandRotR, handPosR, handRotR, handNeedResetR)
 		if (sideL == null && sideR == null) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, 0.0, 0, "Stationary or unexcited arms (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, shDist * 100.0, shWidth * 100.0, 0.0, 0, "Stationary or unexcited arms (kept current)")
 		}
 
 		data class ArmCandidate(
 			val lua: Double,
 			val lla: Double,
+			val sd: Double,
 			val rmsInCm: Double,
 			val svOkCond: Double,
 			val obsCount: Int,
@@ -3710,7 +4226,7 @@ class PhysicsProportionsCalibrator {
 
 			if (sideL != null) addDedupSide(sideL, 0)
 			if (sideR != null) addDedupSide(sideR, 1)
-			if (mObs < 15) return ArmCandidate(curUarm, curLarm, 999.0, 999.0, mObs, 0, false)
+			if (mObs < 15) return ArmCandidate(curUarm, curLarm, shDist, 999.0, 999.0, mObs, 0, false)
 
 			var lua = curUarm.coerceIn(0.15, 0.45)
 			var lla = curLarm.coerceIn(0.15, 0.45)
@@ -3722,6 +4238,7 @@ class PhysicsProportionsCalibrator {
 			val pSd = ((0.15 * mObs) / (4.5 * 4.5)) * 100.0 * 100.0
 			val resArr = DoubleArray(mObs)
 			val absResArr = DoubleArray(mObs)
+			val absResScratch = DoubleArray(mObs)
 			val j0Arr = DoubleArray(mObs)
 			val j2Arr = DoubleArray(mObs)
 
@@ -3742,7 +4259,8 @@ class PhysicsProportionsCalibrator {
 					j2Arr[i] = (ux * rChYA[o + 0] + uy * rChYA[o + 1] + uz * rChYA[o + 2]) * 100.0
 				}
 
-				val medAbs = IkMath.medianInPlace(absResArr.copyOf(mObs), mObs)
+				System.arraycopy(absResArr, 0, absResScratch, 0, mObs)
+				val medAbs = IkMath.medianInPlace(absResScratch, mObs)
 				val scaleC = max(2.8, 2.0 * 1.4826 * medAbs)
 				h3.fill(0.0)
 				g3.fill(0.0)
@@ -3811,7 +4329,8 @@ class PhysicsProportionsCalibrator {
 			val svJ = symGramSingularValuesDesc(gramJ2, 2, mObs.toDouble())
 			val cond = if (svJ[1] > 1e-6) svJ[0] / svJ[1] else 999.0
 
-			val medAbs = IkMath.medianInPlace(absResArr.copyOf(mObs), mObs)
+			System.arraycopy(absResArr, 0, absResScratch, 0, mObs)
+			val medAbs = IkMath.medianInPlace(absResScratch, mObs)
 			val inlierCut = max(6.0, 3.0 * medAbs)
 			var errSqIn = 0.0
 			var inCnt = 0
@@ -3828,7 +4347,7 @@ class PhysicsProportionsCalibrator {
 			val svOkCond = if (svJ[1] >= 12.0 && cond <= 12.0) cond else (1000.0 + cond)
 			val reqBent = if (mObs >= 120) ceil(0.10 * mObs).toInt() else 12
 			val flexOk = bentCount >= reqBent
-			return ArmCandidate(lua, lla, rmsInCm, svOkCond, mObs, bentCount, flexOk)
+			return ArmCandidate(lua, lla, sd, rmsInCm, svOkCond, mObs, bentCount, flexOk)
 		}
 
 		fun isGeomValidArmCand(c: ArmCandidate): Boolean = c.rmsInCm <= 4.0 &&
@@ -3846,37 +4365,47 @@ class PhysicsProportionsCalibrator {
 			val candExpected = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = false)
 			val candFlipped = fitWithSignFlip(flipExpectedZ = true, useOpticalZero = false)
 			val bestCtrl = if (candFlipped.rmsInCm + 0.3 < candExpected.rmsInCm) candFlipped else candExpected
-			// Always prefer valid VR controller solves; only fall back to optical wrist if controller geometry fails.
-			if (isGeomValidArmCand(bestCtrl)) {
-				bestCtrl
-			} else {
-				val candOpticalZero = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
+			val candOpticalZero = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
+			val ctrlRatio = bestCtrl.lla / bestCtrl.lua.coerceAtLeast(1e-6)
+			val optRatio = candOpticalZero.lla / candOpticalZero.lua.coerceAtLeast(1e-6)
+			if (!isGeomValidArmCand(bestCtrl)) {
 				if (isValidArmCand(candOpticalZero) || candOpticalZero.rmsInCm + 0.5 < bestCtrl.rmsInCm) {
 					candOpticalZero
 				} else {
 					bestCtrl
 				}
+			} else {
+				val pickOptical = isValidArmCand(candOpticalZero) &&
+					optRatio in 0.55..1.25 &&
+					(
+						(ctrlRatio !in 0.68..1.18 && candOpticalZero.rmsInCm <= bestCtrl.rmsInCm + 0.3) ||
+							candOpticalZero.rmsInCm + 0.8 < bestCtrl.rmsInCm ||
+							(bestCtrl.rmsInCm > 1.0 && candOpticalZero.rmsInCm < 0.6 * bestCtrl.rmsInCm)
+						)
+				if (pickOptical) candOpticalZero else bestCtrl
 			}
 		}
 		val usedN = (sideL?.indices?.size ?: 0) + (sideR?.indices?.size ?: 0)
 
 		if (best.rmsInCm > 4.0) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "High arm sphere error (${"%.1f".format(best.rmsInCm)} cm > 4 cm; kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, shWidth * 100.0, best.rmsInCm, usedN, "High arm sphere error (${"%.1f".format(best.rmsInCm)} cm > 4 cm; kept current)")
 		}
 		if (best.svOkCond >= 1000.0) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Need shoulder lifts + elbow bends together (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, shWidth * 100.0, best.rmsInCm, usedN, "Need shoulder lifts + elbow bends together (kept current)")
 		}
 		if (!best.flexOk) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Need elbow bends in 65..135 deg with shoulder motion (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, shWidth * 100.0, best.rmsInCm, usedN, "Need elbow bends in 65..135 deg with shoulder motion (kept current)")
 		}
 		if (best.lua !in 0.152..0.448 || best.lla !in 0.152..0.448) {
-			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, best.rmsInCm, usedN, "Arm fit hit safety limit (kept current)")
+			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, shWidth * 100.0, best.rmsInCm, usedN, "Arm fit hit safety limit (kept current)")
 		}
 
 		return ArmSolveResult(
 			ok = true,
 			uaCm = best.lua * 100.0,
 			laCm = best.lla * 100.0,
+			shDistCm = best.sd * 100.0,
+			shWidthCm = shWidth * 100.0,
 			rmsCm = best.rmsInCm,
 			usedFrames = usedN,
 			summary = "Solved from $usedN samples (sphere RMS ${"%.2f".format(best.rmsInCm)} cm)",

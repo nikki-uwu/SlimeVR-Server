@@ -987,6 +987,13 @@ class OnlineTrackerPositionEstimator(
 	// Upright + live-HMD Gram accumulation guard state (live & guarded replay)
 	private var yStandRef: Double = 0.0
 	private var yStandRefSamples: Int = 0
+	private var yStandStepDwellS: Double = 0.0
+	private var yStandStepFrozenS: Double = 0.0
+	private var yStandStepSumY: Double = 0.0
+	private var yStandStepCount: Int = 0
+
+	@Volatile
+	private var externalHmdOffHead: Boolean = false
 	private var hasHmdVelAnchor: Boolean = false
 	private val hmdVelAnchorPos = DoubleArray(3)
 	private val hmdVelAnchorQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
@@ -1700,6 +1707,17 @@ class OnlineTrackerPositionEstimator(
 
 	fun isLockedGreen(): Boolean = sessionLockedGreen && isAllGreen() && !anyActiveEdgeVerifying()
 
+	internal fun getExpectedEyeHeightM(): Double = (boneUpperLegLen + boneLowerLegLen + boneHipLen + boneWaistLen + boneLCh + neckLengthM + 0.02).coerceIn(1.10, 2.20)
+
+	internal fun getYStandRefForTest(): Double = yStandRef
+
+	private fun resetYStandStepCandidate() {
+		yStandStepDwellS = 0.0
+		yStandStepFrozenS = 0.0
+		yStandStepSumY = 0.0
+		yStandStepCount = 0
+	}
+
 	private fun resetFilterState(warmupS: Double) {
 		svfInitialized = false
 		svfValid = false
@@ -1713,6 +1731,7 @@ class OnlineTrackerPositionEstimator(
 		hmdRotDegSLatest = 0.0
 		hasPrevHmdOmegaQ = false
 		hmdInstOmegaDegS = 0.0
+		resetYStandStepCandidate()
 		aComCh.fill(0.0)
 		ahCom.fill(0.0)
 		kComCh.fill(0.0)
@@ -1724,6 +1743,7 @@ class OnlineTrackerPositionEstimator(
 	@JvmOverloads
 	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
 		resetFilterState(warmupS)
+		externalHmdOffHead = false
 		for (e in 0 until totalEdges) {
 			resetEdgeYawAlign(e)
 			if (edgeGreen[e] && !edgeVerifying[e]) {
@@ -1746,6 +1766,7 @@ class OnlineTrackerPositionEstimator(
 		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
 		resetFilterState(RESET_WARMUP_S)
+		externalHmdOffHead = false
 		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
 		histCount = 0
 		histWrite = 0
@@ -1824,6 +1845,8 @@ class OnlineTrackerPositionEstimator(
 		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
 		yStandRef = 0.0
 		yStandRefSamples = 0
+		resetYStandStepCandidate()
+		externalHmdOffHead = false
 		warmStarted = false
 		lambdaPrior = COLD_LAMBDA
 		tAccumS = 0.0
@@ -1964,6 +1987,8 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 
+		externalHmdOffHead = skeleton.ikHeadingManager.autoHeading.isHmdOffHeadLatest()
+
 		return stepPacked(
 			dt = dt,
 			agesMs = ageScratch,
@@ -2016,6 +2041,7 @@ class OnlineTrackerPositionEstimator(
 		pHmd3: DoubleArray? = null,
 		ageMs9: DoubleArray? = null,
 	): Boolean {
+		externalHmdOffHead = false
 		var hasInvalid = false
 		if (pHmd3 != null && (!pHmd3[0].isFinite() || !pHmd3[1].isFinite() || !pHmd3[2].isFinite())) {
 			hasInvalid = true
@@ -2082,6 +2108,7 @@ class OnlineTrackerPositionEstimator(
 		hmdAgeMs: Double = 0.0,
 		ageMs9: DoubleArray? = null,
 	): Boolean {
+		externalHmdOffHead = false
 		var hasInvalid = !isFiniteUnitQuat(qHmd) ||
 			!pHmd3[0].isFinite() ||
 			!pHmd3[1].isFinite() ||
@@ -2431,27 +2458,58 @@ class OnlineTrackerPositionEstimator(
 			val rLshY = rAdjLatest[5 * 9 + 4]
 			val rRshY = rAdjLatest[6 * 9 + 4]
 			val hmdLive = (hmdAgeMs <= MAX_AGE_MS) && (hmdRotDegSLatest > 0.8 || hmdSpdLatest > 0.015)
+			val expectedEyeH = getExpectedEyeHeightM()
+			val phY = pHmdLatest[1]
+			val hmdPosValid = phY.isFinite() &&
+				(pHmdLatest[0] * pHmdLatest[0] + phY * phY + pHmdLatest[2] * pHmdLatest[2] > 1e-6) &&
+				(phY > 0.25 || hmdLive)
+			val strictUpright = (rHipY > 0.90 && rChY > 0.90 && rLthY > 0.88 && rRthY > 0.88 && rLshY > 0.80 && rRshY > 0.80)
+			val veryUpright = (rHipY > 0.92 && rChY > 0.92 && rLthY > 0.92 && rRthY > 0.92 && rLshY > 0.85 && rRshY > 0.85)
 
 			// Protected standing height reference (rate-invariant tau=15s EMA, immune to HMD-on-table collapse)
-			if (hmdLive &&
-				pHmdLatest[1] > 0.8 &&
-				rHipY > 0.92 &&
-				rChY > 0.92 &&
-				rLthY > 0.92 &&
-				rRthY > 0.92 &&
-				rLshY > 0.85 &&
-				rRshY > 0.85
-			) {
+			if (hmdLive && !externalHmdOffHead && hmdPosValid && veryUpright) {
 				if (yStandRefSamples < 50) {
-					yStandRef = if (yStandRefSamples == 0) pHmdLatest[1] else 0.9 * yStandRef + 0.1 * pHmdLatest[1]
+					yStandRef = if (yStandRefSamples == 0) phY else 0.9 * yStandRef + 0.1 * phY
 					yStandRefSamples++
-				} else if (pHmdLatest[1] >= 0.88 * yStandRef) {
+				} else if (phY >= yStandRef - 0.12 * expectedEyeH) {
 					val alpha = (1.0 - exp(-stepDt / 15.0)).coerceIn(0.0, 0.05)
-					yStandRef += alpha * (pHmdLatest[1] - yStandRef)
+					yStandRef += alpha * (phY - yStandRef)
 				}
 			}
 
-			val heightOk = (yStandRefSamples < 5) || (pHmdLatest[1] >= 0.84 * yStandRef)
+			// Sustained step-shift re-anchor (e.g. mid-session +-50 cm floor jump while worn & upright)
+			if (yStandRefSamples >= 5) {
+				if (!hmdPosValid || !strictUpright || externalHmdOffHead || abs(phY - yStandRef) <= 0.12 * expectedEyeH) {
+					resetYStandStepCandidate()
+				} else if (!hmdLive) {
+					yStandStepFrozenS += stepDt
+					if (yStandStepFrozenS > 1.0) {
+						resetYStandStepCandidate()
+					}
+				} else {
+					yStandStepFrozenS = 0.0
+					if (veryUpright) {
+						if (yStandStepCount > 0 && abs(phY - yStandStepSumY / yStandStepCount) > 0.12) {
+							yStandStepDwellS = stepDt
+							yStandStepSumY = phY
+							yStandStepCount = 1
+						} else {
+							yStandStepDwellS += stepDt
+							yStandStepSumY += phY
+							yStandStepCount += 1
+						}
+						if (yStandStepDwellS >= 2.5 && yStandStepCount > 0) {
+							yStandRef = yStandStepSumY / yStandStepCount
+							yStandRefSamples = max(yStandRefSamples, 50)
+							resetYStandStepCandidate()
+						}
+					}
+				}
+			} else {
+				resetYStandStepCandidate()
+			}
+
+			val heightOk = (yStandRefSamples < 5) || (phY >= yStandRef - 0.16 * expectedEyeH)
 			val minUpperUp = min(min(rHipY, rChY), min(rLthY, rRthY))
 			val maxShinUp = max(rLshY, rRshY)
 			if (!hmdLive || !heightOk || minUpperUp < 0.65 || maxShinUp < 0.45) {

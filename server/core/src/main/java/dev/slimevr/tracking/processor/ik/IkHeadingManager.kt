@@ -803,7 +803,8 @@ class IkHeadingManager(
 
 			"stop" -> {
 				try {
-					val floorY = skeleton.legTweaks.floorLevel.toDouble()
+					// Ignore stale pre-reset legTweaks.floorLevel (from uncalibrated feet); VR floor is 0.0 (matches FirstTimeSetupCalibrator)
+					val floorY = 0.0
 					var learnedLegCount = 0
 					val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
 						DoubleArray(6).also { dst ->

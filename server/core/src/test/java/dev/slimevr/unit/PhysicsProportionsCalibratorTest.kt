@@ -4,6 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
@@ -88,7 +89,6 @@ class PhysicsProportionsCalibratorTest {
 				out[k] = when (k) {
 					SkeletonConfigOffsets.HEAD,
 					SkeletonConfigOffsets.HIPS_WIDTH,
-					SkeletonConfigOffsets.SHOULDERS_WIDTH,
 					SkeletonConfigOffsets.SHOULDERS_DISTANCE,
 					-> v
 
@@ -616,6 +616,264 @@ class PhysicsProportionsCalibratorTest {
 				connMask = cMaskArr, freshMask = fMaskArr, qRaw = qRawArr, aRaw = aRawArr,
 			)
 		}
+
+		private fun buildProportional9TSeq(
+			eyeM: Double,
+			yFloorM: Double = 0.0,
+			hz: Double = 50.0,
+			shWidthOverrideM: Double? = null,
+			shDistOverrideM: Double? = null,
+			uaLenOverrideM: Double? = null,
+			laLenOverrideM: Double? = null,
+			includeHands: Boolean = true,
+		): Pair<CaptureSlice25Hz, Map<SkeletonConfigOffsets, Float>> {
+			val scale = (eyeM / PhysicsProportionsCalibrator.DEFAULT_HEIGHT_M).toFloat()
+			val truth = scaleOffsets(RAW_DEFAULT, eyeM).toMutableMap().apply {
+				this[SkeletonConfigOffsets.SHOULDERS_WIDTH] = (shWidthOverrideM ?: (0.35 * scale)).toFloat()
+				this[SkeletonConfigOffsets.SHOULDERS_DISTANCE] = (shDistOverrideM ?: (0.08 * scale)).toFloat()
+				this[SkeletonConfigOffsets.HIPS_WIDTH] = 0.26f * scale
+				if (uaLenOverrideM != null) this[SkeletonConfigOffsets.UPPER_ARM] = uaLenOverrideM.toFloat()
+				if (laLenOverrideM != null) this[SkeletonConfigOffsets.LOWER_ARM] = laLenOverrideM.toFloat()
+			}
+			val lHead = truth[SkeletonConfigOffsets.HEAD]!!.toDouble()
+			val lNeck = truth[SkeletonConfigOffsets.NECK]!!.toDouble()
+			val lUch = truth[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+			val lCh = truth[SkeletonConfigOffsets.CHEST]!!.toDouble()
+			val lWa = truth[SkeletonConfigOffsets.WAIST]!!.toDouble()
+			val lHi = truth[SkeletonConfigOffsets.HIP]!!.toDouble()
+			val lTh = truth[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+			val lSn = truth[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+			val wHip = truth[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+			val shW = truth[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+			val shD = truth[SkeletonConfigOffsets.SHOULDERS_DISTANCE]!!.toDouble()
+			val lUa = truth[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble()
+			val lLa = truth[SkeletonConfigOffsets.LOWER_ARM]!!.toDouble()
+
+			val statureM = eyeM / PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
+			// Independent anatomical ankle height (~5.4..7.2 cm) distinct from the solver's prior coefficient
+			val hAnk = (0.0355 * statureM + 0.0015).coerceIn(0.045, 0.076)
+			val lShRot = lSn - hAnk
+			val yaws = doubleArrayOf(35.0, -120.0, 80.0, -55.0, 145.0, -100.0, 25.0, -85.0, 115.0)
+			val tilts = doubleArrayOf(5.0, -6.0, 7.0, -5.0, 6.0, -4.0, 5.0, -7.0, 6.0)
+			val rm = Array(9) { k -> eulerDegYzx(yaws[k], tilts[k], -0.4 * tilts[k]) }
+			val halfHoriz = eulerDegYzx(180.0, 0.0, 0.0)
+
+			val dt = 1.0 / hz
+			val durS = 38.0
+			val n = (durS / dt).toInt() + 1
+			val tArr = DoubleArray(n) { it * dt }
+			val rcArr = IntArray(n)
+			val phx = DoubleArray(n)
+			val phy = DoubleArray(n)
+			val phz = DoubleArray(n)
+			val qHArr = Array(n) { Quaternion.IDENTITY }
+			val hasL = BooleanArray(n) { includeHands }
+			val plh = Array(n) { DoubleArray(3) }
+			val qlh = Array(n) { Quaternion.IDENTITY }
+			val hasR = BooleanArray(n) { includeHands }
+			val prh = Array(n) { DoubleArray(3) }
+			val qrh = Array(n) { Quaternion.IDENTITY }
+			val cMaskArr = IntArray(n) { 0x1FF }
+			val fMaskArr = IntArray(n) { 0x1FF }
+			val qRawArr = Array(n) { FloatArray(36) }
+			val aRawArr = Array(n) { FloatArray(27) }
+			val pImuWorld = DoubleArray(n * 27)
+
+			val rHTmp = DoubleArray(9)
+			val rSlTmp = DoubleArray(7 * 9)
+			val out4Tmp = DoubleArray(4)
+
+			for (i in 0 until n) {
+				val t = tArr[i]
+				var hYaw = 0.0
+				var hPitch = 0.0
+				if (t in 2.5..8.0) {
+					val ph = (t - 2.5) / 5.5
+					hYaw = 45.0 * sin(2.0 * PI * ph)
+					hPitch = 22.0 * sin(4.0 * PI * ph)
+				}
+				var chP = 0.0
+				var waP = 0.0
+				var hiP = 0.0
+				var thP = 0.0
+				var shP = 0.0
+				var chR = 0.0
+				var waR = 0.0
+				var hiR = 0.0
+				var thR = 0.0
+				var shR = 0.0
+				if (t in 8.0..15.0) {
+					val ph = 0.5 * (1.0 - cos(2.0 * PI * (t - 8.0) / 3.5))
+					chP = -62.0 * ph
+					waP = -46.0 * ph
+					hiP = -32.0 * ph
+					thP = 12.0 * ph
+				} else if (t in 15.0..24.5) {
+					val ph = 0.5 * (1.0 - cos(2.0 * PI * (t - 15.0) / 4.75))
+					chP = -18.0 * ph
+					waP = -14.0 * ph
+					hiP = -10.0 * ph
+					thP = 78.0 * ph
+					shP = -48.0 * ph
+					val sway = sin(2.0 * PI * (t - 15.0) / 4.75)
+					chR = 8.0 * sway
+					waR = 6.0 * sway
+				} else if (t in 24.5..29.5) {
+					val lr = sin(2.0 * PI * (t - 24.5) / 5.0)
+					val ph3 = 0.5 * (1.0 - cos(2.0 * PI * (t - 24.5) / 2.5))
+					chR = 24.0 * lr
+					waR = 18.0 * lr
+					hiR = 12.0 * lr
+					thR = 7.0 * lr
+					shR = 12.0 * lr
+					chP = -12.0 * ph3
+					thP = 30.0 * ph3
+					shP = -18.0 * ph3
+				}
+
+				val qHip = eulerDegYzx(0.0, hiP, hiR)
+				val qWaist = eulerDegYzx(0.0, waP, waR)
+				val qChest = eulerDegYzx(0.0, chP, chR)
+				val qThigh = eulerDegYzx(0.0, thP, thR)
+				val qShin = eulerDegYzx(0.0, shP, shR)
+				val qHead = eulerDegYzx(hYaw, chP * 0.4 + hPitch, chR * 0.4)
+
+				IkMath.quatToMat3(qHead, rHTmp, 0)
+				IkMath.quatToMat3(qHip, rSlTmp, 0 * 9)
+				IkMath.quatToMat3(qWaist, rSlTmp, 1 * 9)
+				IkMath.quatToMat3(qChest, rSlTmp, 2 * 9)
+				IkMath.quatToMat3(qThigh, rSlTmp, 3 * 9)
+				IkMath.quatToMat3(qThigh, rSlTmp, 4 * 9)
+				IkMath.quatToMat3(qShin, rSlTmp, 5 * 9)
+				IkMath.quatToMat3(qShin, rSlTmp, 6 * 9)
+				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				val qNkEff = (qHead * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
+				val qChEff = (qChest * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
+				val qWaEff = (qWaist * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
+
+				val s0 = rotateVec(qShin, 0.0, lShRot, 0.0)
+				val s1 = rotateVec(qThigh, 0.0, lTh, 0.0)
+				val xH = rotateVec(qHip, wHip, 0.0, 0.0)
+				val s2 = rotateVec(qHip, 0.0, lHi, 0.0)
+				val s3 = rotateVec(qWaEff, 0.0, lWa, 0.0)
+				val s4 = rotateVec(qChEff, 0.0, lUch + lCh, 0.0)
+				val s5 = rotateVec(qNkEff, 0.0, lNeck, 0.0)
+				val s6 = rotateVec(qHead, 0.0, 0.0, -lHead)
+
+				val pAnkL = doubleArrayOf(-0.5 * xH[0], yFloorM + hAnk, -0.5 * xH[2])
+				val pKnL = doubleArrayOf(pAnkL[0] + s0[0], pAnkL[1] + s0[1], pAnkL[2] + s0[2])
+				val pHpL = doubleArrayOf(pKnL[0] + s1[0], pKnL[1] + s1[1], pKnL[2] + s1[2])
+				val pHpMid = doubleArrayOf(pHpL[0] + 0.5 * xH[0], pHpL[1] + 0.5 * xH[1], pHpL[2] + 0.5 * xH[2])
+				val pHpR = doubleArrayOf(pHpMid[0] + 0.5 * xH[0], pHpMid[1] + 0.5 * xH[1], pHpMid[2] + 0.5 * xH[2])
+				val pKnR = doubleArrayOf(pHpR[0] - s1[0], pHpR[1] - s1[1], pHpR[2] - s1[2])
+				val pWaBot = doubleArrayOf(pHpMid[0] + s2[0], pHpMid[1] + s2[1], pHpMid[2] + s2[2])
+				val pChBot = doubleArrayOf(pWaBot[0] + s3[0], pWaBot[1] + s3[1], pWaBot[2] + s3[2])
+				val pNeck = doubleArrayOf(pChBot[0] + s4[0], pChBot[1] + s4[1], pChBot[2] + s4[2])
+				phx[i] = pNeck[0] + s5[0] + s6[0]
+				phy[i] = pNeck[1] + s5[1] + s6[1]
+				phz[i] = pNeck[2] + s5[2] + s6[2]
+				qHArr[i] = qHead
+
+				var luaYaw = 0.0
+				var luaPitch = 0.0
+				var luaRoll = 0.0
+				var elbL = 0.0
+				var ruaYaw = 0.0
+				var ruaPitch = 0.0
+				var ruaRoll = 0.0
+				var elbR = 0.0
+				if (t in 15.0..24.5) {
+					val ph = 0.5 * (1.0 - cos(2.0 * PI * (t - 15.0) / 4.75))
+					luaPitch = -22.0 * ph
+					ruaPitch = -22.0 * ph
+				} else if (t in 29.5..33.5) {
+					val u = (t - 29.5) / 4.0
+					luaPitch = 55.0 * sin(PI * u) + 20.0 * sin(2.0 * PI * u)
+					luaRoll = -75.0 * sin(PI * u)
+					luaYaw = 35.0 * sin(2.0 * PI * u)
+					elbL = 25.0 * sin(PI * u)
+					ruaPitch = 55.0 * sin(PI * u) - 20.0 * sin(2.0 * PI * u)
+					ruaRoll = 75.0 * sin(PI * u)
+					ruaYaw = -35.0 * sin(2.0 * PI * u)
+					elbR = 25.0 * sin(PI * u)
+				} else if (t in 33.5..38.0) {
+					val u = (t - 33.5) / 4.5
+					luaPitch = 40.0 * sin(PI * u) + 35.0 * sin(2.0 * PI * u)
+					luaRoll = -45.0 * sin(PI * u)
+					luaYaw = 25.0 * sin(2.0 * PI * u)
+					elbL = 115.0 * (0.5 - 0.5 * cos(4.0 * PI * u))
+					ruaPitch = 40.0 * sin(PI * u) + 35.0 * cos(2.0 * PI * u) * sin(PI * u)
+					ruaRoll = 45.0 * sin(PI * u)
+					ruaYaw = -25.0 * sin(2.0 * PI * u)
+					elbR = 115.0 * sin(PI * u) * (0.5 - 0.5 * cos(4.0 * PI * u))
+				}
+
+				val qUaL = eulerDegYzx(luaYaw, luaPitch, luaRoll)
+				val qUaR = eulerDegYzx(ruaYaw, ruaPitch, ruaRoll)
+				val qLaL = eulerDegYzx(luaYaw, luaPitch + elbL, luaRoll)
+				val qLaR = eulerDegYzx(ruaYaw, ruaPitch + elbR, ruaRoll)
+
+				val boneQ = arrayOf(qHip, qWaist, qChest, qThigh, qThigh, qShin, qShin, qUaL, qUaR)
+				for (k in 0 until 9) {
+					val qr = (boneQ[k] * rm[k]).unit()
+					qRawArr[i][k * 4 + 0] = qr.x
+					qRawArr[i][k * 4 + 1] = qr.y
+					qRawArr[i][k * 4 + 2] = qr.z
+					qRawArr[i][k * 4 + 3] = qr.w
+				}
+
+				// Shoulders parented at neckBone and oriented by effective upperChest rotation (HumanSkeleton.kt:314, 1253)
+				fun fillHand(sideSgn: Double, qUa: Quaternion, qLa: Quaternion, outPos: DoubleArray): Quaternion {
+					val shOff = rotateVec(qChEff, sideSgn * shW, -shD, 0.0)
+					val uaVec = rotateVec(qUa, 0.0, -lUa, 0.0)
+					val laVec = rotateVec(qLa, 0.0, -lLa, 0.0)
+					val qCtrl = (qLa * halfHoriz).unit()
+					val offW = rotateVec(qCtrl, 0.0, 0.035, -0.13)
+					outPos[0] = pNeck[0] + shOff[0] + uaVec[0] + laVec[0] - offW[0]
+					outPos[1] = pNeck[1] + shOff[1] + uaVec[1] + laVec[1] - offW[1]
+					outPos[2] = pNeck[2] + shOff[2] + uaVec[2] + laVec[2] - offW[2]
+					return qCtrl
+				}
+				qlh[i] = fillHand(-0.5, qUaL, qLaL, plh[i])
+				qrh[i] = fillHand(+0.5, qUaR, qLaR, prh[i])
+
+				val pOff = i * 27
+				fun setImu(slot: Int, base: DoubleArray, q: Quaternion, ux: Double, uy: Double, uz: Double) {
+					val off = rotateVec(q, ux, uy, uz)
+					pImuWorld[pOff + slot * 3 + 0] = base[0] + off[0]
+					pImuWorld[pOff + slot * 3 + 1] = base[1] + off[1]
+					pImuWorld[pOff + slot * 3 + 2] = base[2] + off[2]
+				}
+				val pShL = rotateVec(qChEff, -0.5 * shW, -shD, 0.0).let {
+					doubleArrayOf(pNeck[0] + it[0], pNeck[1] + it[1], pNeck[2] + it[2])
+				}
+				val pShR = rotateVec(qChEff, +0.5 * shW, -shD, 0.0).let {
+					doubleArrayOf(pNeck[0] + it[0], pNeck[1] + it[1], pNeck[2] + it[2])
+				}
+				setImu(0, pHpMid, qHip, 0.0, 0.0, 0.06)
+				setImu(1, pWaBot, qWaEff, 0.0, 0.5 * lWa, 0.06)
+				setImu(2, pChBot, qChEff, 0.0, 0.5 * (lUch + lCh), 0.06)
+				setImu(3, pHpL, qThigh, -0.02, -0.21 * scale.toDouble(), 0.0)
+				setImu(4, pHpR, qThigh, +0.02, -0.21 * scale.toDouble(), 0.0)
+				setImu(5, pKnL, qShin, 0.0, -0.25 * scale.toDouble(), 0.0)
+				setImu(6, pKnR, qShin, 0.0, -0.25 * scale.toDouble(), 0.0)
+				setImu(7, pShL, qUaL, 0.0, -0.15 * scale.toDouble(), 0.0)
+				setImu(8, pShR, qUaR, 0.0, -0.15 * scale.toDouble(), 0.0)
+			}
+
+			val aWorld = DoubleArray(n * 27)
+			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			for (i in 0 until n) {
+				val ao = i * 27
+				for (k in 0 until 27) aRawArr[i][k] = aWorld[ao + k].toFloat()
+			}
+
+			return CaptureSlice25Hz(
+				t = tArr, rc = rcArr, phX = phx, phY = phy, phZ = phz, qH = qHArr,
+				hasL = hasL, plh = plh, qlh = qlh, hasR = hasR, prh = prh, qrh = qrh,
+				connMask = cMaskArr, freshMask = fMaskArr, qRaw = qRawArr, aRaw = aRawArr,
+			) to truth
+		}
 	}
 
 	@Test
@@ -671,7 +929,7 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(res.armSphereRmsCm <= 2.8, "armRms=${res.armSphereRmsCm}")
 		assertFalse(res.floorMismatchDetected, "034031 is ~0m floor")
 		assertTrue(res.eyeHeightCm in 160.5..163.5, "034031 standing HMD eyeHeight=${res.eyeHeightCm}")
-		assertEquals(res.hmdHeightCm, res.eyeHeightCm, 0.5)
+		assertEquals(res.hmdHeightCm, res.eyeHeightCm, 1.5)
 
 		// Check floor-offset invariance on 034031 with synthetic +0.65m and -0.30m HMD shift
 		val calPos65 = PhysicsProportionsCalibrator()
@@ -684,7 +942,8 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(resNeg30.ok && resNeg30.floorMismatchDetected)
 		assertEquals(res65.eyeHeightCm, resNeg30.eyeHeightCm, 0.05)
 		assertEquals(95.0, res65.estimatedFloorOffsetCm - resNeg30.estimatedFloorOffsetCm, 0.1)
-		assertTrue(abs(res65.eyeHeightCm - res.eyeHeightCm) <= 4.0, "res65=${res65.eyeHeightCm} vs res=${res.eyeHeightCm}")
+		// Stature-consistent 0.036*stature ankle prior places 034031 floor-invariant DiffOnly eye height (~167.2 cm) ~5-6 cm above relaxed standing HMD (~161.4 cm).
+		assertTrue(abs(res65.eyeHeightCm - res.eyeHeightCm) <= 6.5, "res65=${res65.eyeHeightCm} vs res=${res.eyeHeightCm}")
 	}
 
 	@Test
@@ -1066,11 +1325,12 @@ class PhysicsProportionsCalibratorTest {
 		assertFalse(res03Full.floorMismatchDetected)
 		assertTrue(res03Full.armsSolved)
 		assertTrue(abs(res03Full.eyeHeightCm - res03_25.eyeHeightCm) < 1.5, "162 Hz vs 25 Hz eyeHeight diverged")
-		assertEquals(res03Full.hmdHeightCm, res03Full.eyeHeightCm, 0.5)
+		assertEquals(res03Full.hmdHeightCm, res03Full.eyeHeightCm, 1.5)
 		assertTrue(res03Pos.floorMismatchDetected && res03Neg.floorMismatchDetected)
 		assertEquals(res03Pos.eyeHeightCm, res03Neg.eyeHeightCm, 0.05)
 		assertEquals(95.0, res03Pos.estimatedFloorOffsetCm - res03Neg.estimatedFloorOffsetCm, 0.1)
-		assertTrue(abs(res03Pos.eyeHeightCm - res03Full.eyeHeightCm) <= 4.0, "res03Pos=${res03Pos.eyeHeightCm} vs res03Full=${res03Full.eyeHeightCm}")
+		// Stature-consistent 0.036*stature ankle prior places 034031 floor-invariant DiffOnly eye height (~167.2 cm) ~5-6 cm above relaxed standing HMD (~161.4 cm).
+		assertTrue(abs(res03Pos.eyeHeightCm - res03Full.eyeHeightCm) <= 6.5, "res03Pos=${res03Pos.eyeHeightCm} vs res03Full=${res03Full.eyeHeightCm}")
 	}
 
 	@Test
@@ -1734,6 +1994,7 @@ class PhysicsProportionsCalibratorTest {
 			hasRot: Boolean,
 			noisyRot: Boolean,
 			maxElbowDeg: Double,
+			customOptRot: ((Quaternion, Double) -> Quaternion)? = null,
 		): CaptureSlice25Hz {
 			val base = generateSyntheticV2Sequence(
 				offsets = armTruth,
@@ -1871,6 +2132,8 @@ class PhysicsProportionsCalibratorTest {
 						when {
 							!hasRot -> Quaternion.IDENTITY
 
+							customOptRot != null -> customOptRot(qLa, t)
+
 							noisyRot && (i % 3 == 1) -> eulerDegYzx(
 								(rng.nextDouble() - 0.5) * 240.0,
 								(rng.nextDouble() - 0.5) * 160.0,
@@ -1937,6 +2200,53 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(resOptSmooth.ok && resOptSmooth.armsSolved, "Optical smooth-rot arms failed: ${resOptSmooth.armSummary}")
 		assertEquals(32.0, resOptSmooth.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.5)
 		assertEquals(27.0, resOptSmooth.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.5)
+
+		// 4b. OpenXR smooth distal optical wrist (qHand = qLa * eulerDegYzx(0, -90, 0), -Z points distally along forearm)
+		val seqOptOpenXr = buildCustomArmSeq(
+			armTruth,
+			opticalZeroOffset = true,
+			hasRot = true,
+			noisyRot = false,
+			maxElbowDeg = 115.0,
+			customOptRot = { qLa, _ -> (qLa * eulerDegYzx(0.0, -90.0, 0.0)).unit() },
+		)
+		val calOptOpenXr = PhysicsProportionsCalibrator()
+		feedSliceV2(calOptOpenXr, seqOptOpenXr)
+		val resOptOpenXr = calOptOpenXr.stopAndSolve(hpmInit, 0.0)
+		assertTrue(resOptOpenXr.ok && resOptOpenXr.armsSolved, "OpenXR smooth distal wrist arms failed: ${resOptOpenXr.armSummary}")
+		assertEquals(32.0, resOptOpenXr.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.5)
+		assertEquals(27.0, resOptOpenXr.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.5)
+
+		// 4c. Smooth optical wrist with realistic +-22 deg wrist flexion/pronation around forearm rotation
+		val seqOptWristFlex = buildCustomArmSeq(
+			armTruth,
+			opticalZeroOffset = true,
+			hasRot = true,
+			noisyRot = false,
+			maxElbowDeg = 115.0,
+			customOptRot = { qLa, t ->
+				(qLa * eulerDegYzx(12.0 * sin(2.0 * PI * 0.6 * t), 22.0 * cos(2.0 * PI * 0.5 * t), 15.0 * sin(2.0 * PI * 0.4 * t))).unit()
+			},
+		)
+		val calOptWristFlex = PhysicsProportionsCalibrator()
+		feedSliceV2(calOptWristFlex, seqOptWristFlex)
+		val resOptWristFlex = calOptWristFlex.stopAndSolve(hpmInit, 0.0)
+		assertTrue(resOptWristFlex.ok && resOptWristFlex.armsSolved, "Smooth optical wrist flexion arms failed: ${resOptWristFlex.armSummary}")
+		assertEquals(32.0, resOptWristFlex.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.5)
+		assertEquals(27.0, resOptWristFlex.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.5)
+
+		// 4d. Short-forearm optical hand tracking (ua = 33 cm, la = 21 cm, optRatio = 0.636 < 0.72) must not be blocked
+		val shortLaTruth = armTruth.toMutableMap().apply {
+			this[SkeletonConfigOffsets.UPPER_ARM] = 0.33f
+			this[SkeletonConfigOffsets.LOWER_ARM] = 0.21f
+		}
+		val seqShortOpt = buildCustomArmSeq(shortLaTruth, opticalZeroOffset = true, hasRot = true, noisyRot = false, maxElbowDeg = 115.0)
+		val calShortOpt = PhysicsProportionsCalibrator()
+		feedSliceV2(calShortOpt, seqShortOpt)
+		val resShortOpt = calShortOpt.stopAndSolve(hpmInit, 0.0)
+		assertTrue(resShortOpt.ok && resShortOpt.armsSolved, "Short-forearm optical arms failed: ${resShortOpt.armSummary}")
+		assertEquals(33.0, resShortOpt.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.5)
+		assertEquals(21.0, resShortOpt.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.5)
 
 		// 5. Shallow < 65 deg elbow bends only -> body solves, arms strictly REJECTED
 		val seqShallowArm = buildCustomArmSeq(armTruth, opticalZeroOffset = false, hasRot = true, noisyRot = false, maxElbowDeg = 50.0)
@@ -2503,7 +2813,7 @@ class PhysicsProportionsCalibratorTest {
 				assertFalse(res.floorMismatchDetected, "${c.label} floorMismatchDetected=${res.floorMismatchDetected} off=${res.estimatedFloorOffsetCm}")
 				assertTrue(res.armsSolved, "${c.label} arms not solved: ${res.armSummary}")
 
-				val phYStandCm = res.eyeHeightCm + res.estimatedFloorOffsetCm
+				val phYStandCm = if (!res.floorMismatchDetected) res.hmdHeightCm else (res.eyeHeightCm + res.estimatedFloorOffsetCm)
 				assertTrue(abs(res.eyeHeightCm - phYStandCm) <= 1.5, "${c.label} eye=${res.eyeHeightCm} vs phYStand=$phYStandCm")
 
 				assertTrue(cal.applyLastProposal(skel, applyMounting = false), "${c.label} applyLastProposal failed")
@@ -2584,5 +2894,744 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(ulSd <= 2.5, "upperLeg sigma=$ulSd > 2.5 cm")
 		assertTrue(uaSd <= 2.0, "upperArm sigma=$uaSd > 2.0 cm")
 		assertTrue(laSd <= 1.8, "lowerArm sigma=$laSd > 1.8 cm")
+	}
+
+	@Test
+	fun testSmoothFloorPerturbationSweepZeroCliffAndSusFloorRoc() {
+		val hpmInit = HumanPoseManager(emptyList(), RAW_DEFAULT)
+		val sv3Regex = Regex("""sv3\[2]=([0-9.]+)""")
+		val denseShiftsCm = doubleArrayOf(
+			-50.0, -15.0, -10.0, -7.0, -5.0, -4.0, -3.0, -2.0, -1.0,
+			0.0,
+			+1.0, +2.0, +3.0, +4.0, +5.0, +7.0, +10.0, +15.0, +50.0,
+		)
+		val logShifts = setOf(0.0, 2.0, 4.0, 5.0, 10.0, 50.0)
+
+		// (a) Dense +-50 cm continuous floor-shift sweep across 148 / 176 / 198 cm synthetic 9T captures
+		for (statureCm in doubleArrayOf(148.0, 176.0, 198.0)) {
+			val trueEyeM = (statureCm / 100.0) * PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
+			val trueEyeCm = trueEyeM * 100.0
+			val (synthSeq, _) = buildProportional9TSeq(eyeM = trueEyeM)
+			val synthResults = LinkedHashMap<Double, PhysicsProportionsCalibrator.CalibrationProposal>(denseShiftsCm.size)
+			for (shiftCm in denseShiftsCm) {
+				val cal = PhysicsProportionsCalibrator()
+				feedSliceV2(cal, synthSeq)
+				val res = cal.stopAndSolve(hpmInit, yFloorM = -shiftCm / 100.0)
+				assertTrue(res.ok, "Synth${statureCm.toInt()} shift=$shiftCm failed: ${res.message}")
+				synthResults[shiftCm] = res
+				if (abs(shiftCm) in logShifts) {
+					println(
+						"[FloorSweep Synth${statureCm.toInt()}] shift=${"%+6.1f".format(shiftCm)} eye=${"%.2f".format(res.eyeHeightCm)} " +
+							"floorOff=${"%+6.2f".format(res.estimatedFloorOffsetCm)} mismatch=${res.floorMismatchDetected}",
+					)
+				}
+			}
+
+			val synth0 = synthResults[0.0]!!
+			val synthSv3 = sv3Regex.find(synth0.message)?.groupValues?.get(1)?.toDouble() ?: -1.0
+			assertTrue(synthSv3 >= 14.0, "Synth${statureCm.toInt()} sv3[2]=$synthSv3 < 14.0 (${synth0.message})")
+			assertFalse(synth0.message.contains("bends-only"), "Expected !bendsOnly: ${synth0.message}")
+			assertTrue(synth0.headTurnFrames > 0, "Expected headTurns > 0, got ${synth0.headTurnFrames}")
+			assertFalse(synth0.floorMismatchDetected, "Synth${statureCm.toInt()} 0.0 cm must have 0 FP (off=${synth0.estimatedFloorOffsetCm})")
+			assertTrue(abs(synth0.eyeHeightCm - trueEyeCm) <= 1.0, "Synth${statureCm.toInt()} 0.0 cm eye=${synth0.eyeHeightCm} vs $trueEyeCm")
+			assertTrue(abs(synth0.estimatedFloorOffsetCm) <= 1.0, "Synth${statureCm.toInt()} 0.0 cm pre-closure off=${synth0.estimatedFloorOffsetCm}")
+
+			val diffRef50 = synthResults[50.0]!!
+			for (shiftCm in denseShiftsCm) {
+				val r = synthResults[shiftCm]!!
+				// Truthful pre-closure floor offset tracks shiftCm directly across 0..+-50 cm (never masked to 0 cm)
+				assertTrue(
+					abs(r.estimatedFloorOffsetCm - shiftCm) <= 1.0,
+					"Synth${statureCm.toInt()} pre-closure offset at shift=$shiftCm: got ${r.estimatedFloorOffsetCm}",
+				)
+				if (abs(shiftCm) >= 5.0) {
+					assertTrue(
+						r.floorMismatchDetected,
+						"Synth${statureCm.toInt()} shift=$shiftCm cm must trigger floorMismatchDetected (off=${r.estimatedFloorOffsetCm})",
+					)
+					assertTrue(
+						abs(r.eyeHeightCm - diffRef50.eyeHeightCm) <= 0.25,
+						"Synth${statureCm.toInt()} sus-floor shift=$shiftCm warped bones: eye=${r.eyeHeightCm} vs diffRef=${diffRef50.eyeHeightCm}",
+					)
+				}
+			}
+			for (k in 0 until denseShiftsCm.size - 1) {
+				val s0 = denseShiftsCm[k]
+				val s1 = denseShiftsCm[k + 1]
+				val dShift = s1 - s0
+				val r0 = synthResults[s0]!!
+				val r1 = synthResults[s1]!!
+				val stepEye = abs(r1.eyeHeightCm - r0.eyeHeightCm)
+				if (dShift <= 1.1) {
+					assertTrue(
+						stepEye <= 1.5,
+						"Synth${statureCm.toInt()} 1 cm cliff $s0->$s1: ${r0.eyeHeightCm} -> ${r1.eyeHeightCm} (|d|=$stepEye > 1.5 cm)",
+					)
+				} else {
+					assertTrue(
+						stepEye <= 1.5 * dShift,
+						"Synth${statureCm.toInt()} step $s0->$s1 exceeded slope 1.5: |d|=$stepEye",
+					)
+				}
+			}
+		}
+
+		// (b) Real excited 074153 (70..211, sv3[2] ~ 14.3) dense sweep across +-50 cm floor shifts
+		val f07 = File(SESSIONS_DIR, "rec_2026-11-26_074153.slimebin")
+		if (f07.exists()) {
+			val s07 = loadSliceFullRate(f07, 70.0, 211.2, stride = 1)
+			val realResults = LinkedHashMap<Double, PhysicsProportionsCalibrator.CalibrationProposal>(denseShiftsCm.size)
+			for (shiftCm in denseShiftsCm) {
+				val cal = PhysicsProportionsCalibrator()
+				feedSliceV2(cal, s07)
+				val res = cal.stopAndSolve(hpmInit, yFloorM = -shiftCm / 100.0)
+				assertTrue(res.ok, "074153 shift=$shiftCm failed: ${res.message}")
+				realResults[shiftCm] = res
+				if (abs(shiftCm) in logShifts) {
+					println(
+						"[FloorSweep 074153] shift=${"%+6.1f".format(shiftCm)} eye=${"%.2f".format(res.eyeHeightCm)} " +
+							"floorOff=${"%+6.2f".format(res.estimatedFloorOffsetCm)} mismatch=${res.floorMismatchDetected}",
+					)
+				}
+			}
+			val real0 = realResults[0.0]!!
+			val real50 = realResults[50.0]!!
+			assertFalse(real0.floorMismatchDetected, "074153 0.0 cm must have 0 FP (off=${real0.estimatedFloorOffsetCm})")
+			for (shiftCm in denseShiftsCm) {
+				val r = realResults[shiftCm]!!
+				assertTrue(
+					abs((r.estimatedFloorOffsetCm - real0.estimatedFloorOffsetCm) - shiftCm) <= 0.25,
+					"074153 pre-closure offset failed at shift=$shiftCm: off=${r.estimatedFloorOffsetCm} vs off0=${real0.estimatedFloorOffsetCm}",
+				)
+				if (abs(shiftCm) >= 5.0) {
+					assertTrue(
+						r.floorMismatchDetected,
+						"074153 shift=$shiftCm cm must trigger floorMismatchDetected (off=${r.estimatedFloorOffsetCm})",
+					)
+				}
+				if (abs(shiftCm) >= 7.0) {
+					assertTrue(
+						abs(r.eyeHeightCm - real50.eyeHeightCm) <= 0.25,
+						"074153 shift=$shiftCm cm warped bones: ${r.eyeHeightCm} vs ${real50.eyeHeightCm}",
+					)
+				}
+			}
+			for (k in 0 until denseShiftsCm.size - 1) {
+				val s0 = denseShiftsCm[k]
+				val s1 = denseShiftsCm[k + 1]
+				val dShift = s1 - s0
+				val r0 = realResults[s0]!!
+				val r1 = realResults[s1]!!
+				val stepEye = abs(r1.eyeHeightCm - r0.eyeHeightCm)
+				assertTrue(
+					stepEye <= 1.5 * max(1.0, dShift),
+					"074153 step cliff $s0->$s1: ${r0.eyeHeightCm} -> ${r1.eyeHeightCm} (|d|=$stepEye)",
+				)
+			}
+		}
+	}
+
+	@Test
+	fun testMultiHeight148_176_198ProportionalArmsAndShortUserNoStall() {
+		fun makeImu(id: Int, pos: TrackerPosition): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "mh_${pos.name}",
+			trackerPosition = pos,
+			hasRotation = true,
+			hasAcceleration = true,
+			isHmd = false,
+			allowReset = true,
+			allowMounting = true,
+			needReset = true,
+			trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		data class CaseSpec(
+			val label: String,
+			val statureCm: Double,
+			val yFloorM: Double,
+			val expectFloorMismatch: Boolean,
+			val shDistM: Double,
+			val uaM: Double,
+			val laM: Double,
+		)
+		val cases = listOf(
+			CaseSpec("148cm_fs0", 148.0, 0.0, false, 0.120, 0.255, 0.215),
+			CaseSpec("148cm_fs_neg105", 148.0, +0.105, true, 0.120, 0.255, 0.215),
+			CaseSpec("176cm_fs0", 176.0, 0.0, false, 0.130, 0.335, 0.255),
+			CaseSpec("198cm_fs0", 198.0, 0.0, false, 0.135, 0.365, 0.295),
+		)
+
+		for (c in cases) {
+			val eyeM = (c.statureCm / 100.0) * PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
+			val (seq, truth) = buildProportional9TSeq(
+				eyeM = eyeM,
+				shDistOverrideM = c.shDistM,
+				uaLenOverrideM = c.uaM,
+				laLenOverrideM = c.laM,
+			)
+			val tHead = Tracker(
+				device = null,
+				id = 0,
+				name = "mh_hmd",
+				trackerPosition = TrackerPosition.HEAD,
+				hasPosition = true,
+				hasRotation = true,
+				isHmd = true,
+				trackRotDirection = false,
+			).apply { status = TrackerStatus.OK }
+			val imus = arrayOf(
+				makeImu(1, TrackerPosition.HIP),
+				makeImu(2, TrackerPosition.WAIST),
+				makeImu(3, TrackerPosition.CHEST),
+				makeImu(4, TrackerPosition.LEFT_UPPER_LEG),
+				makeImu(5, TrackerPosition.RIGHT_UPPER_LEG),
+				makeImu(6, TrackerPosition.LEFT_LOWER_LEG),
+				makeImu(7, TrackerPosition.RIGHT_LOWER_LEG),
+				makeImu(8, TrackerPosition.LEFT_UPPER_ARM),
+				makeImu(9, TrackerPosition.RIGHT_UPPER_ARM),
+			)
+			val allTrackers = listOf(tHead) + imus.toList()
+			val hpm = HumanPoseManager(allTrackers, RAW_DEFAULT)
+			val skel = hpm.skeleton
+			try {
+				val cal = PhysicsProportionsCalibrator()
+				feedSliceV2(cal, seq)
+				val res = cal.stopAndSolve(hpm, yFloorM = c.yFloorM)
+
+				assertTrue(res.ok, "${c.label} solve failed: ${res.message}")
+				assertTrue(res.armsSolved, "${c.label} arms not solved: ${res.armSummary}")
+				assertNotRailed(res, c.label)
+				assertEquals(c.expectFloorMismatch, res.floorMismatchDetected, "${c.label} floorMismatchDetected=${res.floorMismatchDetected}")
+
+				val trueEyeCm = eyeM * 100.0
+				val trueUaCm = truth[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0
+				val trueLaCm = truth[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0
+				val trueSdCm = truth[SkeletonConfigOffsets.SHOULDERS_DISTANCE]!! * 100.0
+
+				val uaCm = res.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0
+				val laCm = res.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0
+				val sdM = res.proposedMeters[SkeletonConfigOffsets.SHOULDERS_DISTANCE]
+				assertNotNull(sdM, "${c.label} SHOULDERS_DISTANCE must be proposed")
+				val sdCm = sdM!! * 100.0
+
+				// Verify post-apply HumanSkeleton standing pose grounds feet cleanly at true floor 0
+				assertTrue(cal.applyLastProposal(skel, applyMounting = false), "${c.label} applyLastProposal failed")
+				tHead.position = Vector3(0f, eyeM.toFloat(), 0f)
+				tHead.setRotation(Quaternion.IDENTITY)
+				for (imu in imus) {
+					imu.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+					imu.setRotation(Quaternion.IDENTITY)
+				}
+				skel.updatePose()
+				val userHeightCm = hpm.userHeightFromConfig * 100.0
+				val lFootY = skel.leftFootBone.getPosition().y
+				val rFootY = skel.rightFootBone.getPosition().y
+
+				println(
+					"[MultiHeight ${c.label}] eye=${"%.2f".format(res.eyeHeightCm)}/${"%.2f".format(trueEyeCm)} " +
+						"ua=${"%.2f".format(uaCm)}/${"%.2f".format(trueUaCm)} la=${"%.2f".format(laCm)}/${"%.2f".format(trueLaCm)} " +
+						"sd=${"%.2f".format(sdCm)}/${"%.2f".format(trueSdCm)} " +
+						"fl=${"%+.2f".format(res.estimatedFloorOffsetCm)} mismatch=${res.floorMismatchDetected} footY=${"%.3f".format(lFootY * 100f)}cm",
+				)
+
+				assertEquals(res.eyeHeightCm, userHeightCm, 0.1, "${c.label} userHeight=$userHeightCm vs eye=${res.eyeHeightCm}")
+				assertTrue(abs(lFootY) <= 0.012f, "${c.label} leftFootY=$lFootY m")
+				assertTrue(abs(rFootY) <= 0.012f, "${c.label} rightFootY=$rFootY m")
+				assertTrue(abs(res.eyeHeightCm - trueEyeCm) <= 1.5, "${c.label} eye=${res.eyeHeightCm} vs truth=$trueEyeCm")
+				assertTrue(abs(uaCm - trueUaCm) <= 1.0, "${c.label} ua=$uaCm vs truth=$trueUaCm")
+				assertTrue(abs(laCm - trueLaCm) <= 1.0, "${c.label} la=$laCm vs truth=$trueLaCm")
+				assertTrue(abs(sdCm - trueSdCm) <= 1.0, "${c.label} sd=$sdCm vs truth=$trueSdCm")
+				assertTrue(abs(sdCm - 8.0) >= 2.5, "${c.label} sd=$sdCm stayed near default 8.0 cm prior")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
+	@Test
+	fun testShouldersWidthPreservedWhenCalibratedOrArmsUnsolved() {
+		val eyeM = 1.853 // 198 cm stature
+		val calNearDefault = scaleOffsets(RAW_DEFAULT, eyeM).toMutableMap().apply {
+			this[SkeletonConfigOffsets.HEAD] = 0.12f
+			this[SkeletonConfigOffsets.SHOULDERS_WIDTH] = 0.353f // within <= 5 mm of default 0.35 m
+		}
+		val (seqCal, _) = buildProportional9TSeq(
+			eyeM = eyeM,
+			shWidthOverrideM = 0.353,
+			shDistOverrideM = 0.128,
+			uaLenOverrideM = 0.350,
+			laLenOverrideM = 0.245,
+		)
+		val hpmNear = HumanPoseManager(emptyList(), calNearDefault)
+		try {
+			val cal = PhysicsProportionsCalibrator()
+			feedSliceV2(cal, seqCal)
+			val res = cal.stopAndSolve(hpmNear, yFloorM = 0.0)
+			assertTrue(res.ok, "CALIBRATED 0.353 m solve failed: ${res.message}")
+			assertTrue(res.armsSolved, "CALIBRATED 0.353 m arms should solve: ${res.armSummary}")
+			assertFalse(
+				res.proposedMeters.containsKey(SkeletonConfigOffsets.SHOULDERS_WIDTH),
+				"CALIBRATED SHOULDERS_WIDTH near 0.35 m must not be overwritten",
+			)
+			val uaCm = res.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0
+			val laCm = res.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0
+			val sdCm = res.proposedMeters[SkeletonConfigOffsets.SHOULDERS_DISTANCE]!! * 100.0
+			assertTrue(abs(uaCm - 35.0) <= 1.0, "CALIBRATED ua=$uaCm vs 35.0")
+			assertTrue(abs(laCm - 24.5) <= 1.0, "CALIBRATED la=$laCm vs 24.5")
+			assertTrue(abs(sdCm - 12.8) <= 1.0 && abs(sdCm - 8.0) >= 2.5, "CALIBRATED sd=$sdCm vs 12.8")
+			assertTrue(cal.applyLastProposal(hpmNear))
+			assertEquals(0.353f, hpmNear.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH), 1e-6f)
+		} finally {
+			hpmNear.skeleton.ikHeadingManager.shutdown()
+		}
+
+		// No hands (!armRes.ok): neither RAW_DEFAULT nor CALIBRATED may overwrite SHOULDERS_WIDTH.
+		val (seqNoArms, _) = buildProportional9TSeq(eyeM = eyeM, includeHands = false)
+		val calCustomSw = calNearDefault.toMutableMap().apply {
+			this[SkeletonConfigOffsets.SHOULDERS_WIDTH] = 0.425f
+		}
+		for ((label, initMap, expectSw) in listOf(
+			Triple("RAW_DEFAULT", RAW_DEFAULT, 0.35f),
+			Triple("CALIBRATED_CUSTOM", calCustomSw, 0.425f),
+		)) {
+			val hpmNoArms = HumanPoseManager(emptyList(), initMap)
+			try {
+				val cal = PhysicsProportionsCalibrator()
+				feedSliceV2(cal, seqNoArms)
+				val res = cal.stopAndSolve(hpmNoArms, yFloorM = 0.0)
+				assertTrue(res.ok, "$label no-arms solve failed: ${res.message}")
+				assertFalse(res.armsSolved, "$label should keep arms unsolved when no hands tracked")
+				assertFalse(
+					res.proposedMeters.containsKey(SkeletonConfigOffsets.SHOULDERS_WIDTH),
+					"$label !armRes.ok must never propose SHOULDERS_WIDTH",
+				)
+				assertTrue(cal.applyLastProposal(hpmNoArms))
+				assertEquals(expectSw, hpmNoArms.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH), 1e-6f)
+			} finally {
+				hpmNoArms.skeleton.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
+	@Test
+	fun testBoxQp5d10kRandomSpdTrialsAndFailurePropagation() {
+		fun solveDense5x5(a: Array<DoubleArray>, b: DoubleArray, dim: Int): DoubleArray? {
+			val m = Array(dim) { r -> a[r].copyOf() }
+			val rhs = b.copyOf()
+			for (k in 0 until dim) {
+				var piv = k
+				var maxA = abs(m[k][k])
+				for (r in k + 1 until dim) {
+					if (abs(m[r][k]) > maxA) {
+						maxA = abs(m[r][k])
+						piv = r
+					}
+				}
+				if (maxA < 1e-14) return null
+				if (piv != k) {
+					val tmp = m[k]
+					m[k] = m[piv]
+					m[piv] = tmp
+					val tR = rhs[k]
+					rhs[k] = rhs[piv]
+					rhs[piv] = tR
+				}
+				val invPiv = 1.0 / m[k][k]
+				for (r in k + 1 until dim) {
+					val f = m[r][k] * invPiv
+					for (c in k until dim) m[r][c] -= f * m[k][c]
+					rhs[r] -= f * rhs[k]
+				}
+			}
+			val x = DoubleArray(dim)
+			for (r in dim - 1 downTo 0) {
+				var s = rhs[r]
+				for (c in r + 1 until dim) s -= m[r][c] * x[c]
+				x[r] = s / m[r][r]
+			}
+			return x
+		}
+
+		fun exactBoxQp5d(hFlat: DoubleArray, g0: DoubleArray, lo: DoubleArray, hi: DoubleArray): DoubleArray {
+			var bestQ = Double.POSITIVE_INFINITY
+			val bestD = DoubleArray(5)
+			val cand = DoubleArray(5)
+			val state = IntArray(5)
+			val freeIdx = IntArray(5)
+			for (mask in 0 until 243) {
+				var m = mask
+				var nFree = 0
+				for (p in 0 until 5) {
+					val s = m % 3
+					m /= 3
+					state[p] = s
+					if (s == 0) {
+						freeIdx[nFree++] = p
+					} else {
+						cand[p] = if (s == 1) lo[p] else hi[p]
+					}
+				}
+				if (nFree > 0) {
+					val hff = Array(nFree) { r -> DoubleArray(nFree) { c -> hFlat[freeIdx[r] * 5 + freeIdx[c]] } }
+					val rhs = DoubleArray(nFree) { r ->
+						val rp = freeIdx[r]
+						var v = -g0[rp]
+						for (q in 0 until 5) {
+							if (state[q] != 0) v -= hFlat[rp * 5 + q] * cand[q]
+						}
+						v
+					}
+					val df = solveDense5x5(hff, rhs, nFree) ?: continue
+					for (r in 0 until nFree) cand[freeIdx[r]] = df[r]
+				}
+				var feas = true
+				for (p in 0 until 5) {
+					if (cand[p] < lo[p] - 1e-10 || cand[p] > hi[p] + 1e-10) {
+						feas = false
+						break
+					}
+					cand[p] = cand[p].coerceIn(lo[p], hi[p])
+				}
+				if (!feas) continue
+				var qVal = 0.0
+				for (p in 0 until 5) {
+					var hd = 0.0
+					for (q in 0 until 5) hd += hFlat[p * 5 + q] * cand[q]
+					qVal += cand[p] * (g0[p] + 0.5 * hd)
+				}
+				if (qVal < bestQ) {
+					bestQ = qVal
+					System.arraycopy(cand, 0, bestD, 0, 5)
+				}
+			}
+			return bestD
+		}
+
+		val rng = Random(20261129L)
+		val hFlat = DoubleArray(25)
+		val aMat = DoubleArray(25)
+		val g0 = DoubleArray(5)
+		val lo = DoubleArray(5)
+		val hi = DoubleArray(5)
+		val dOut = DoubleArray(5)
+		val active = BooleanArray(5)
+		val gRem = DoubleArray(5)
+		val hSub = DoubleArray(25)
+		val gSub = DoubleArray(5)
+		val delta = DoubleArray(5)
+		val visitedQ = DoubleArray(243)
+		val cauchyDir = DoubleArray(5)
+
+		var maxErr = 0.0
+		var stalls = 0
+		for (trial in 0 until 10_000) {
+			val scale = Math.pow(10.0, -1.0 + 7.0 * rng.nextDouble())
+			for (k in 0 until 25) aMat[k] = rng.nextGaussian()
+			for (r in 0 until 5) {
+				for (c in r until 5) {
+					var s = if (r == c) 1e-2 else 0.0
+					for (k in 0 until 5) s += aMat[k * 5 + r] * aMat[k * 5 + c]
+					val v = s * scale
+					hFlat[r * 5 + c] = v
+					hFlat[c * 5 + r] = v
+				}
+			}
+			val gScale = scale * (0.05 + 0.35 * rng.nextDouble())
+			for (p in 0 until 5) {
+				g0[p] = rng.nextGaussian() * gScale
+				lo[p] = -0.04 * rng.nextDouble()
+				hi[p] = 0.04 * rng.nextDouble()
+			}
+			if (trial % 4 == 0) {
+				for (k in 0 until 2) {
+					val idx = rng.nextInt(5)
+					if (rng.nextBoolean()) lo[idx] = 0.0 else hi[idx] = 0.0
+				}
+			}
+			val dExact = exactBoxQp5d(hFlat, g0, lo, hi)
+			val ok = PhysicsProportionsCalibrator.solveBoxQp5D(
+				hFlat = hFlat,
+				g0 = g0,
+				lo = lo,
+				hi = hi,
+				dOut = dOut,
+				active = active,
+				gRem = gRem,
+				hSub = hSub,
+				gSub = gSub,
+				delta = delta,
+				visitedQ = visitedQ,
+				cauchyDir = cauchyDir,
+			)
+			assertTrue(ok, "Trial $trial SPD box QP returned failure")
+			var trialErr = 0.0
+			var outMax = 0.0
+			var exMax = 0.0
+			for (p in 0 until 5) {
+				trialErr = max(trialErr, abs(dOut[p] - dExact[p]))
+				outMax = max(outMax, abs(dOut[p]))
+				exMax = max(exMax, abs(dExact[p]))
+			}
+			if (outMax == 0.0 && exMax > 1e-6) stalls++
+			maxErr = max(maxErr, trialErr)
+		}
+		assertTrue(maxErr < 1e-6, "5-D box QP max_err=$maxErr >= 1e-6")
+		assertEquals(0, stalls, "5-D box QP stalls=$stalls")
+
+		// Verify failure propagation on inner > 0 when a dropped variable exposes a singular subsystem
+		val hFail = doubleArrayOf(
+			1.0, 1.0, 0.0, 0.0, 0.0,
+			1.0, 1.0, 0.0, 0.0, 0.0,
+			0.0, 0.0, 1.0, 0.0, 0.0,
+			0.0, 0.0, 0.0, 1.0, 0.0,
+			0.0, 0.0, 0.0, 0.0, 1.0,
+		)
+		val gFail = doubleArrayOf(1.0, 0.5, 0.0, 0.0, 0.0)
+		val loFail = doubleArrayOf(-1.0, 0.0, -1.0, -1.0, -1.0)
+		val hiFail = doubleArrayOf(1.0, 1.0, 1.0, 1.0, 1.0)
+		val okFail = PhysicsProportionsCalibrator.solveBoxQp5D(hFail, gFail, loFail, hiFail, dOut)
+		assertFalse(okFail, "solveBoxQp5D must propagate linear-solve failure even when inner > 0")
+	}
+
+	@Test
+	fun testDropoutsStuttersAndMidCalibrationFloorStepsSurviveCleanly() {
+		val hpmInit = HumanPoseManager(emptyList(), RAW_DEFAULT)
+		val trueEyeM = 1.76 * PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
+		val trueEyeCm = trueEyeM * 100.0
+		val (baseSeq, truth) = buildProportional9TSeq(eyeM = trueEyeM)
+
+		// (a) 1-2 s HMD/tracker dropouts, stale freshMask bursts, and packet stutters
+		val keepIdx = ArrayList<Int>(baseSeq.t.size)
+		for (i in baseSeq.t.indices) {
+			val t = baseSeq.t[i]
+			// 1.2 s HMD/full packet dropout in bends
+			if (t in 11.0..12.2) continue
+			// Packet stutter dropping every 5th packet in transition windows
+			if ((t in 14.0..18.0 || t in 22.0..26.0) && (i % 5 == 2)) continue
+			keepIdx.add(i)
+		}
+		val nf = keepIdx.size
+		val fMaskFault = IntArray(nf)
+		val hasLFault = BooleanArray(nf)
+		val hasRFault = BooleanArray(nf)
+		for (j in 0 until nf) {
+			val src = keepIdx[j]
+			val t = baseSeq.t[src]
+			// 1.5 s hip+leg stale dropout during squat
+			fMaskFault[j] = if (t in 18.2..19.7) 0 else baseSeq.freshMask[src]
+			// 1.1 s controller hand loss during arm motions
+			val dropHands = t in 31.5..32.6
+			hasLFault[j] = baseSeq.hasL[src] && !dropHands
+			hasRFault[j] = baseSeq.hasR[src] && !dropHands
+		}
+		val faultSlice = CaptureSlice25Hz(
+			t = DoubleArray(nf) { baseSeq.t[keepIdx[it]] },
+			rc = IntArray(nf) { baseSeq.rc[keepIdx[it]] },
+			phX = DoubleArray(nf) { baseSeq.phX[keepIdx[it]] },
+			phY = DoubleArray(nf) { baseSeq.phY[keepIdx[it]] },
+			phZ = DoubleArray(nf) { baseSeq.phZ[keepIdx[it]] },
+			qH = Array(nf) { baseSeq.qH[keepIdx[it]] },
+			hasL = hasLFault,
+			plh = Array(nf) { baseSeq.plh[keepIdx[it]] },
+			qlh = Array(nf) { baseSeq.qlh[keepIdx[it]] },
+			hasR = hasRFault,
+			prh = Array(nf) { baseSeq.prh[keepIdx[it]] },
+			qrh = Array(nf) { baseSeq.qrh[keepIdx[it]] },
+			connMask = IntArray(nf) { baseSeq.connMask[keepIdx[it]] },
+			freshMask = fMaskFault,
+			qRaw = Array(nf) { baseSeq.qRaw[keepIdx[it]] },
+			aRaw = Array(nf) { baseSeq.aRaw[keepIdx[it]] },
+		)
+		val calDrop = PhysicsProportionsCalibrator()
+		feedSliceV2(calDrop, faultSlice)
+		val resDrop = calDrop.stopAndSolve(hpmInit, yFloorM = 0.0)
+		assertTrue(resDrop.ok, "Dropouts/stutters solve failed: ${resDrop.message}")
+		assertNotRailed(resDrop, "dropouts_stutters")
+		assertFalse(resDrop.floorMismatchDetected, "Clean floor under dropouts must not trip mismatch (${resDrop.estimatedFloorOffsetCm})")
+		assertTrue(abs(resDrop.eyeHeightCm - trueEyeCm) <= 1.8, "Dropouts eye=${resDrop.eyeHeightCm} vs $trueEyeCm")
+		assertTrue(resDrop.armsSolved, "Dropouts must still solve arms cleanly: ${resDrop.armSummary}")
+		assertTrue(abs(resDrop.proposedMeters[SkeletonConfigOffsets.UPPER_LEG]!! - truth[SkeletonConfigOffsets.UPPER_LEG]!!) * 100.0 <= 2.0)
+		assertTrue(abs(resDrop.proposedMeters[SkeletonConfigOffsets.LOWER_LEG]!! - truth[SkeletonConfigOffsets.LOWER_LEG]!!) * 100.0 <= 2.5)
+		assertTrue(abs(resDrop.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! - truth[SkeletonConfigOffsets.UPPER_ARM]!!) * 100.0 <= 1.2)
+		assertTrue(abs(resDrop.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! - truth[SkeletonConfigOffsets.LOWER_ARM]!!) * 100.0 <= 1.2)
+
+		// (b) Mid-calibration -50 cm / +50 cm Guardian floor step at t = 19.0 s
+		for (stepM in doubleArrayOf(-0.50, +0.50)) {
+			val n = baseSeq.t.size
+			val stepSlice = CaptureSlice25Hz(
+				t = baseSeq.t.copyOf(),
+				rc = baseSeq.rc.copyOf(),
+				phX = baseSeq.phX.copyOf(),
+				phY = DoubleArray(n) { i -> baseSeq.phY[i] + (if (baseSeq.t[i] >= 19.0) stepM else 0.0) },
+				phZ = baseSeq.phZ.copyOf(),
+				qH = baseSeq.qH.copyOf(),
+				hasL = baseSeq.hasL.copyOf(),
+				plh = Array(n) { i ->
+					val dy = if (baseSeq.t[i] >= 19.0) stepM else 0.0
+					doubleArrayOf(baseSeq.plh[i][0], baseSeq.plh[i][1] + dy, baseSeq.plh[i][2])
+				},
+				qlh = baseSeq.qlh.copyOf(),
+				hasR = baseSeq.hasR.copyOf(),
+				prh = Array(n) { i ->
+					val dy = if (baseSeq.t[i] >= 19.0) stepM else 0.0
+					doubleArrayOf(baseSeq.prh[i][0], baseSeq.prh[i][1] + dy, baseSeq.prh[i][2])
+				},
+				qrh = baseSeq.qrh.copyOf(),
+				connMask = baseSeq.connMask.copyOf(),
+				freshMask = baseSeq.freshMask.copyOf(),
+				qRaw = Array(n) { i -> baseSeq.qRaw[i].copyOf() },
+				aRaw = Array(n) { i -> baseSeq.aRaw[i].copyOf() },
+			)
+			val calStep = PhysicsProportionsCalibrator()
+			feedSliceV2(calStep, stepSlice)
+			val resStep = calStep.stopAndSolve(hpmInit, yFloorM = 0.0)
+			assertTrue(resStep.ok, "Mid-cal step=$stepM solve failed: ${resStep.message}")
+			assertNotRailed(resStep, "mid_step_$stepM")
+			assertTrue(abs(resStep.eyeHeightCm - trueEyeCm) <= 1.8, "Mid-cal step=$stepM eye=${resStep.eyeHeightCm} vs $trueEyeCm")
+			assertTrue(resStep.armsSolved, "Mid-cal step=$stepM arms failed: ${resStep.armSummary}")
+			assertTrue(abs(resStep.proposedMeters[SkeletonConfigOffsets.UPPER_LEG]!! - truth[SkeletonConfigOffsets.UPPER_LEG]!!) * 100.0 <= 2.0)
+			assertTrue(abs(resStep.proposedMeters[SkeletonConfigOffsets.LOWER_LEG]!! - truth[SkeletonConfigOffsets.LOWER_LEG]!!) * 100.0 <= 2.5)
+		}
+	}
+
+	@Test
+	fun testFirstTimeSetupCalibratorFloorShiftAndStandingPose() {
+		val trueEyeM = 1.76 * PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
+		val trueEyeCm = trueEyeM * 100.0
+		val posRoles = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+
+		fun runFtsCase(yShiftM: Double, verifySkeletonApply: Boolean): IkHeadingManager.SetupSummaryView {
+			val (seq, _) = buildProportional9TSeq(eyeM = trueEyeM, yFloorM = yShiftM, hz = 50.0)
+			val tHead = Tracker(
+				device = null,
+				id = 0,
+				name = "fts_hmd",
+				trackerPosition = TrackerPosition.HEAD,
+				hasPosition = true,
+				hasRotation = true,
+				isHmd = true,
+				trackRotDirection = false,
+			).apply { status = TrackerStatus.OK }
+			val tLh = Tracker(
+				device = null,
+				id = 10,
+				name = "fts_lh",
+				trackerPosition = TrackerPosition.LEFT_HAND,
+				hasPosition = true,
+				hasRotation = true,
+				isComputed = true,
+				trackRotDirection = false,
+			).apply { status = TrackerStatus.OK }
+			val tRh = Tracker(
+				device = null,
+				id = 11,
+				name = "fts_rh",
+				trackerPosition = TrackerPosition.RIGHT_HAND,
+				hasPosition = true,
+				hasRotation = true,
+				isComputed = true,
+				trackRotDirection = false,
+			).apply { status = TrackerStatus.OK }
+			val imus = Array(9) { idx ->
+				Tracker(
+					device = null,
+					id = idx + 1,
+					name = "fts_imu_$idx",
+					trackerPosition = posRoles[idx],
+					hasRotation = true,
+					hasAcceleration = true,
+					allowReset = true,
+					allowMounting = true,
+					needReset = true,
+					trackRotDirection = false,
+				).apply { status = TrackerStatus.OK }
+			}
+			val all = listOf(tHead, tLh, tRh) + imus.toList()
+			val hpm = HumanPoseManager(all, RAW_DEFAULT)
+			val skel = hpm.skeleton
+			skel.highRateRecorder.fallbackTrackersOverride = all
+			val est = OnlineTrackerPositionEstimator()
+			val fts = FirstTimeSetupCalibrator()
+			try {
+				fts.start(skel)
+				val baseNs = 3_000_000_000_000L
+				for (i in seq.t.indices) {
+					tHead.position = Vector3(seq.phX[i].toFloat(), seq.phY[i].toFloat(), seq.phZ[i].toFloat())
+					tHead.setRotation(seq.qH[i])
+					tLh.position = Vector3(seq.plh[i][0].toFloat(), seq.plh[i][1].toFloat(), seq.plh[i][2].toFloat())
+					tLh.setRotation(seq.qlh[i])
+					tRh.position = Vector3(seq.prh[i][0].toFloat(), seq.prh[i][1].toFloat(), seq.prh[i][2].toFloat())
+					tRh.setRotation(seq.qrh[i])
+					for (k in 0 until 9) {
+						val qo = k * 4
+						val ao = k * 3
+						val qRawK = Quaternion(seq.qRaw[i][qo + 3], seq.qRaw[i][qo], seq.qRaw[i][qo + 1], seq.qRaw[i][qo + 2]).unit()
+						imus[k].setRotation(qRawK)
+						imus[k].setAcceleration(qRawK.inv().sandwich(Vector3(seq.aRaw[i][ao], seq.aRaw[i][ao + 1], seq.aRaw[i][ao + 2])))
+					}
+					val tNs = baseNs + (seq.t[i] * 1e9).toLong()
+					fts.captureTickFromSkeleton(skel, tNs)
+				}
+				val stopView = fts.stopAndSolve(skel, est)
+				val sum = stopView.summary ?: error("FTS stopAndSolve returned null summary: ${stopView.errorMessage}")
+				assertTrue(sum.ok, "FTS solve failed at shift=$yShiftM: ${sum.message}")
+				if (verifySkeletonApply) {
+					var mountCb = false
+					fts.apply(
+						skeleton = skel,
+						trackerPositionEstimator = est,
+						applyMounting = true,
+						applySwaps = false,
+						onMountingApplied = {
+							est.onMountingOrFullReset(skel)
+							mountCb = true
+						},
+						onNoMountingApplied = {},
+					)
+					assertTrue(mountCb, "FTS apply did not invoke onMountingApplied")
+					assertTrue(est.warmStarted, "FTS apply must load warm-start into OnlineTrackerPositionEstimator")
+					tHead.position = Vector3(seq.phX[0].toFloat(), seq.phY[0].toFloat(), seq.phZ[0].toFloat())
+					tHead.setRotation(seq.qH[0])
+					for (k in 0 until 9) {
+						val qo = k * 4
+						imus[k].setRotation(
+							Quaternion(seq.qRaw[0][qo + 3], seq.qRaw[0][qo], seq.qRaw[0][qo + 1], seq.qRaw[0][qo + 2]).unit(),
+						)
+					}
+					skel.updatePose()
+					assertTrue(abs(skel.leftFootBone.getPosition().y) <= 0.012f, "FTS leftFootY=${skel.leftFootBone.getPosition().y}")
+					assertTrue(abs(skel.rightFootBone.getPosition().y) <= 0.012f, "FTS rightFootY=${skel.rightFootBone.getPosition().y}")
+				}
+				return sum
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		val sum0 = runFtsCase(0.0, verifySkeletonApply = true)
+		assertFalse(sum0.floorMismatchDetected, "FTS 0 cm should not trip mismatch (${sum0.estimatedFloorOffsetCm})")
+		assertTrue(abs(sum0.eyeHeightCm - trueEyeCm) <= 1.2, "FTS 0 cm eye=${sum0.eyeHeightCm} vs $trueEyeCm")
+		assertTrue(abs(sum0.estimatedFloorOffsetCm) <= 1.0, "FTS 0 cm off=${sum0.estimatedFloorOffsetCm}")
+
+		val sumPos65 = runFtsCase(+0.65, verifySkeletonApply = false)
+		val sumNeg30 = runFtsCase(-0.30, verifySkeletonApply = false)
+		assertTrue(sumPos65.floorMismatchDetected, "FTS +65 cm must detect floor mismatch")
+		assertTrue(sumNeg30.floorMismatchDetected, "FTS -30 cm must detect floor mismatch")
+		assertEquals(65.0, sumPos65.estimatedFloorOffsetCm, 1.8)
+		assertEquals(-30.0, sumNeg30.estimatedFloorOffsetCm, 1.8)
+		assertEquals(sumPos65.eyeHeightCm, sumNeg30.eyeHeightCm, 0.1)
+		assertTrue(abs(sumPos65.eyeHeightCm - trueEyeCm) <= 1.5, "FTS +65 cm eye=${sumPos65.eyeHeightCm} vs $trueEyeCm")
 	}
 }

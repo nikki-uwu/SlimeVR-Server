@@ -144,6 +144,7 @@ class BlindTrackerAutoId {
 		private const val SWAP_STRONG_NORM_RES_DROP_MIN = 0.08
 		private const val SWAP_TURN_TREE_GAP_FLOOR = -0.35
 		private const val SWAP_ARM_HAND_NORM_DROP_MIN = 0.08
+		private const val HMD_UPRIGHT_Y_MIN = 0.45
 
 		private val SLOTS_6T = intArrayOf(
 			IkDefaults.IMU_HIP,
@@ -355,7 +356,6 @@ class BlindTrackerAutoId {
 				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
 				handPosRFloat = handPosR,
 				handPosRDouble = null,
-				yFloorM = yFloorM,
 				assignedRoles = assignedRoles,
 			).autoId
 		}
@@ -464,7 +464,6 @@ class BlindTrackerAutoId {
 				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
 				handPosRFloat = null,
 				handPosRDouble = handPosR,
-				yFloorM = yFloorM,
 				assignedRoles = assignedRoles,
 			).autoId
 		}
@@ -648,7 +647,6 @@ class BlindTrackerAutoId {
 				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
 				handPosRFloat = handPosR,
 				handPosRDouble = null,
-				yFloorM = yFloorM,
 				assignedRoles = slots,
 			)
 		}
@@ -865,7 +863,6 @@ class BlindTrackerAutoId {
 			hasHandR: BooleanArray?,
 			handPosRFloat: FloatArray?,
 			handPosRDouble: DoubleArray?,
-			yFloorM: Double,
 			assignedRoles: IntArray?,
 		): SwapEvalResult {
 			val prep = prepareHmdSubsampled(n, tSec, extractHmd)
@@ -890,11 +887,19 @@ class BlindTrackerAutoId {
 			val vS = Array(k) { BooleanArray(ns) }
 			extractTrackersSubsampled(n, k, ns, idxList, tSec, useHmdMaskForImus, vhS, extractTracker, aS, rS, kS, vS)
 
-			// 5. Upright mask for gravity order penalty (with yFloorM and <10 fallback)
+			// 5. Floor-shift-invariant upright mask for gravity order penalty (with <10 fallback)
 			val phYBuf = DoubleArray(ns)
 			var phYCount = 0
 			for (s in 0 until ns) {
-				if (vhS[s]) phYBuf[phYCount++] = phS[s * 3 + 1]
+				if (vhS[s] && rhS[s * 9 + 4] >= HMD_UPRIGHT_Y_MIN) {
+					phYBuf[phYCount++] = phS[s * 3 + 1]
+				}
+			}
+			if (phYCount < 10) {
+				phYCount = 0
+				for (s in 0 until ns) {
+					if (vhS[s]) phYBuf[phYCount++] = phS[s * 3 + 1]
+				}
 			}
 			if (phYCount == 0) {
 				for (s in 0 until ns) phYBuf[phYCount++] = phS[s * 3 + 1]
@@ -904,7 +909,8 @@ class BlindTrackerAutoId {
 			var nUp = 0
 			for (s in 0 until ns) {
 				val phy = phS[s * 3 + 1]
-				if (vhS[s] && phy >= hyThr && (phy - yFloorM) > 1.15) {
+				val rhY = rhS[s * 9 + 4]
+				if (vhS[s] && phy >= hyThr && rhY >= HMD_UPRIGHT_Y_MIN) {
 					upS[s] = true
 					nUp++
 				}
@@ -1247,8 +1253,8 @@ class BlindTrackerAutoId {
 				vS = vS,
 				vhS = vhS,
 				phS = phS,
+				rhS = rhS,
 				hyThr = hyThr,
-				yFloorM = yFloorM,
 				xRightHmd = xRightHmd,
 				pairFits = pairFits,
 			)
@@ -1282,8 +1288,8 @@ class BlindTrackerAutoId {
 					vS = vS,
 					vhS = vhS,
 					phS = phS,
+					rhS = rhS,
 					hyThr = hyThr,
-					yFloorM = yFloorM,
 					xRightHmd = xRightHmd,
 					pairFits = pairFits,
 				)
@@ -1466,8 +1472,8 @@ class BlindTrackerAutoId {
 						vS = vS,
 						vhS = vhS,
 						phS = phS,
+						rhS = rhS,
 						hyThr = hyThr,
-						yFloorM = yFloorM,
 						xRightHmd = xRightHmd,
 						pairFits = pairFits,
 					)
@@ -1490,8 +1496,8 @@ class BlindTrackerAutoId {
 							vS = vS,
 							vhS = vhS,
 							phS = phS,
+							rhS = rhS,
 							hyThr = hyThr,
-							yFloorM = yFloorM,
 							xRightHmd = xRightHmd,
 							pairFits = pairFits,
 						)
@@ -1670,8 +1676,8 @@ class BlindTrackerAutoId {
 			vS: Array<BooleanArray>,
 			vhS: BooleanArray,
 			phS: DoubleArray,
+			rhS: DoubleArray,
 			hyThr: Double,
-			yFloorM: Double,
 			xRightHmd: DoubleArray,
 			pairFits: Array<PairFit>,
 		): LrLockEval {
@@ -1707,7 +1713,8 @@ class BlindTrackerAutoId {
 				if (m) {
 					nMLeg++
 					val phy = phS[s * 3 + 1]
-					if (phy >= hyThr && (phy - yFloorM) > 1.15) {
+					val rhY = rhS[s * 9 + 4]
+					if (phy >= hyThr && rhY >= HMD_UPRIGHT_Y_MIN) {
 						upLeg[s] = true
 						nUpLeg++
 					}
@@ -1860,8 +1867,8 @@ class BlindTrackerAutoId {
 			vS: Array<BooleanArray>,
 			vhS: BooleanArray,
 			phS: DoubleArray,
+			rhS: DoubleArray,
 			hyThr: Double,
-			yFloorM: Double,
 			xRightHmd: DoubleArray,
 			pairFits: Array<PairFit>,
 		): UaLockEval {
@@ -1897,7 +1904,8 @@ class BlindTrackerAutoId {
 				if (m) {
 					nMCh++
 					val phy = phS[s * 3 + 1]
-					if (phy >= hyThr && (phy - yFloorM) > 1.15) {
+					val rhY = rhS[s * 9 + 4]
+					if (phy >= hyThr && rhY >= HMD_UPRIGHT_Y_MIN) {
 						upCh[s] = true
 						nUpCh++
 					}
