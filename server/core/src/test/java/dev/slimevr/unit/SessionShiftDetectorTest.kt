@@ -809,6 +809,7 @@ class SessionShiftDetectorTest {
 		).apply {
 			status = TrackerStatus.OK
 			needReset = false
+			resetsHandler.mountingOrientation = Quaternion.IDENTITY
 			if (hasPos) position = Vector3(0f, STAND_Y_M.toFloat(), 0f)
 			setRotation(Quaternion.IDENTITY)
 		}
@@ -901,49 +902,71 @@ class SessionShiftDetectorTest {
 		).apply {
 			status = TrackerStatus.OK
 			needReset = false
+			resetsHandler.mountingOrientation = Quaternion.IDENTITY
 			if (hasPos) position = Vector3(0f, STAND_Y_M.toFloat(), 0f)
 			setRotation(Quaternion.IDENTITY)
 		}
 
-		val head = mkTracker(0, TrackerPosition.HEAD, hasPos = true)
-		val hip = mkTracker(1, TrackerPosition.HIP)
-		val waist = mkTracker(2, TrackerPosition.WAIST)
-		val chest = mkTracker(3, TrackerPosition.CHEST)
-		val lTh = mkTracker(4, TrackerPosition.LEFT_UPPER_LEG)
-		val rTh = mkTracker(5, TrackerPosition.RIGHT_UPPER_LEG)
-		val lSh = mkTracker(6, TrackerPosition.LEFT_LOWER_LEG)
-		val rSh = mkTracker(7, TrackerPosition.RIGHT_LOWER_LEG)
-		val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
-		val hpm = HumanPoseManager(all, BENCH_OFFSETS)
-		val skel = HumanSkeleton(hpm, all)
-		try {
-			val det = SessionShiftDetector()
-			val t0Ns = 20_000_000_000L
-			val yawRad = 35.0 * DEG_TO_RAD
-			val bodyQ = EulerAngles(EulerOrder.YZX, 0f, yawRad.toFloat(), 0f).toQuaternion().unit()
-			hip.setRotation(bodyQ)
-			waist.setRotation(bodyQ)
-			chest.setRotation(bodyQ)
-			lTh.setRotation(bodyQ)
-			rTh.setRotation(bodyQ)
-			lSh.setRotation(bodyQ)
-			rSh.setRotation(bodyQ)
-			// Sweep head straight up through +89 deg and straight down through -89 deg at fixed yaw + walk forward
-			for (step in 0 until 800) {
-				val t = step * 0.02
-				val nowNs = t0Ns + step * 20_000_000L
-				val pitchDeg = 89.5 * sin(2.0 * PI * 0.25 * t)
-				val qH = EulerAngles(EulerOrder.YZX, (pitchDeg * DEG_TO_RAD).toFloat(), yawRad.toFloat(), 0f).toQuaternion().unit()
-				val pz = -0.55 * t * cos(yawRad)
-				val px = -0.55 * t * sin(yawRad)
-				head.position = Vector3(px.toFloat(), STAND_Y_M.toFloat(), pz.toFloat())
-				head.setRotation(qH)
-				det.ingestFromSkeleton(skel, nowNs)
+		fun runSteepZenithWalk(basePitchDeg: Double, yawDeg: Double, chestTwistDeg: Double): SessionShiftDetector.ShiftSnapshot {
+			val head = mkTracker(0, TrackerPosition.HEAD, hasPos = true)
+			val hip = mkTracker(1, TrackerPosition.HIP)
+			val waist = mkTracker(2, TrackerPosition.WAIST)
+			val chest = mkTracker(3, TrackerPosition.CHEST)
+			val lTh = mkTracker(4, TrackerPosition.LEFT_UPPER_LEG)
+			val rTh = mkTracker(5, TrackerPosition.RIGHT_UPPER_LEG)
+			val lSh = mkTracker(6, TrackerPosition.LEFT_LOWER_LEG)
+			val rSh = mkTracker(7, TrackerPosition.RIGHT_LOWER_LEG)
+			val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+			val hpm = HumanPoseManager(all, BENCH_OFFSETS)
+			val skel = HumanSkeleton(hpm, all)
+			try {
+				val det = SessionShiftDetector(windowHorizonS = 6.0)
+				val t0Ns = 20_000_000_000L
+				val yawRad = yawDeg * DEG_TO_RAD
+				val bodyQ = EulerAngles(EulerOrder.YZX, 0f, yawRad.toFloat(), 0f).toQuaternion().unit()
+				val chestQ = EulerAngles(EulerOrder.YZX, 0f, ((yawDeg + chestTwistDeg) * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit()
+				hip.setRotation(bodyQ)
+				waist.setRotation(bodyQ)
+				chest.setRotation(chestQ)
+				lTh.setRotation(bodyQ)
+				rTh.setRotation(bodyQ)
+				lSh.setRotation(bodyQ)
+				rSh.setRotation(bodyQ)
+
+				// Walk forward 8 s (> 6.0 s horizon) while gazing steeply across +-90 deg zenith (hn < 0.25 on every frame)
+				for (step in 0 until 400) {
+					val t = step * 0.02
+					val nowNs = t0Ns + step * 20_000_000L
+					val pitchDeg = basePitchDeg + 3.0 * sin(2.0 * PI * 0.5 * t)
+					val qH = (rotY(yawDeg) * rotX(pitchDeg * DEG_TO_RAD)).unit()
+					val dist = if (t >= 0.5) 0.55 * (t - 0.5) else 0.0
+					val pz = -dist * cos(yawRad)
+					val px = -dist * sin(yawRad)
+					head.position = Vector3(px.toFloat(), STAND_Y_M.toFloat(), pz.toFloat())
+					head.setRotation(qH)
+					det.ingestFromSkeleton(skel, nowNs)
+				}
+				return det.snapshot()
+			} finally {
+				skel.ikHeadingManager.shutdown()
 			}
-			val snap = det.snapshot()
-			assertFalse(snap.shiftDetected, "Steady yaw sweep across +-89.5 deg zenith must not trigger false shift: $snap")
-		} finally {
-			skel.ikHeadingManager.shutdown()
 		}
+
+		// Steep UP crossing +90 deg (+86..+92 deg): requires -curHmdR[5] > 0.0 branch to maintain forward walking dot > 0.85
+		val upClean = runSteepZenithWalk(basePitchDeg = 89.0, yawDeg = 35.0, chestTwistDeg = 0.0)
+		assertTrue(upClean.evaluated, "Steep UP zenith walk must evaluate window via +Y fallback: $upClean")
+		assertFalse(upClean.shiftDetected, "Clean steep UP zenith walk must not trigger false shift: $upClean")
+		assertTrue(upClean.maxShiftDeg < 1.0, "Clean steep UP zenith walk maxShiftDeg must stay < 1.0 deg: $upClean")
+
+		// Steep DOWN crossing -90 deg (-86..-92 deg): opposite -curHmdR[5] <= 0.0 branch
+		val downClean = runSteepZenithWalk(basePitchDeg = -89.0, yawDeg = 35.0, chestTwistDeg = 0.0)
+		assertTrue(downClean.evaluated, "Steep DOWN zenith walk must evaluate window via +Y fallback: $downClean")
+		assertFalse(downClean.shiftDetected, "Clean steep DOWN zenith walk must not trigger false shift: $downClean")
+		assertTrue(downClean.maxShiftDeg < 1.0, "Clean steep DOWN zenith walk maxShiftDeg must stay < 1.0 deg: $downClean")
+
+		// True 26-deg torso twist while gazing steeply UP must still be detected cleanly
+		val upShifted = runSteepZenithWalk(basePitchDeg = 89.0, yawDeg = 35.0, chestTwistDeg = 26.0)
+		assertTrue(upShifted.evaluated)
+		assertTrue(upShifted.shiftDetected, "True 26-deg shift during steep UP zenith walk must still detect: $upShifted")
 	}
 }
