@@ -3,7 +3,6 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.VRServer
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.HumanPoseManager
-import dev.slimevr.tracking.processor.config.SkeletonConfigManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -226,7 +225,7 @@ class PhysicsProportionsCalibrator {
 				status = status,
 				maxDiffRawCm = maxRawCm,
 				maxDiffScaledCm = maxScaledCm,
-				currentHeightCm = (heightM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0,
+				currentHeightCm = heightM * 100.0,
 			)
 		}
 
@@ -265,7 +264,7 @@ class PhysicsProportionsCalibrator {
 				status = status,
 				maxDiffRawCm = maxRawCm,
 				maxDiffScaledCm = maxScaledCm,
-				currentHeightCm = (heightM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0,
+				currentHeightCm = heightM * 100.0,
 			)
 		}
 
@@ -1498,8 +1497,11 @@ class PhysicsProportionsCalibrator {
 			)
 			var curParams = initSpineParams.copyOf()
 			var lastBouts: List<PlantedSegment> = emptyList()
+			var lastSegObs: List<SegObs> = emptyList()
 			var lastSv3 = DoubleArray(3)
 			var lastBendsOnly = false
+			var lastShinExcited = false
+			var lastAnkleM = 0.0
 
 			val rawSpineDeltas = DoubleArray(nFrames * 3)
 			val meanCosKnee = DoubleArray(nFrames)
@@ -1709,14 +1711,44 @@ class PhysicsProportionsCalibrator {
 				val nextH = solvedNeck + nextParams[0] + curHip + nextParams[2] + nextParams[3]
 				curParams = nextParams
 				lastBouts = segs
+				lastSegObs = segObs
 				lastSv3 = sv3p
 				lastBendsOnly = bendsOnly
+				lastShinExcited = shinExcited
+				lastAnkleM = ankleM
 				if (pass == 0 && abs(nextH - prevH) < 0.005) break
 			}
 
-			val boneSumM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
-			updateCurvedSpineCols(boneSumM)
-			val solvedEyeHeightM = boneSumM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()
+			val boneSumDiff = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+			updateCurvedSpineCols(boneSumDiff)
+			var solvedEyeHeightM = boneSumDiff
+			val measuredAbovePassedFloorM = phYStand - yFloorM
+			var floorOffsetFromEyeM = measuredAbovePassedFloorM - boneSumDiff
+			val floorMismatchDetected = abs(floorOffsetFromEyeM) > 0.10
+			if (!floorMismatchDetected && measuredAbovePassedFloorM in 0.80..2.30) {
+				curParams = solveLowerBodyIrlsV2(
+					startParams = curParams,
+					initRefParams = initSpineParams,
+					segObs = lastSegObs,
+					ph = phSmooth,
+					rH = rH,
+					rAligned = rAligned,
+					rNkCol1 = rNkEffCol1,
+					rChCol1 = rChEffCol1,
+					rWaCol1 = rWaEffCol1,
+					fracCh = fracCh,
+					neckLength = solvedNeck,
+					headShift = solvedHeadShift,
+					hipLength = curHip,
+					bendsOnly = lastBendsOnly,
+					shinExcited = lastShinExcited,
+					ankleOffsetM = lastAnkleM,
+					standingEyeTargetM = measuredAbovePassedFloorM,
+				)
+				solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+				updateCurvedSpineCols(solvedEyeHeightM)
+				floorOffsetFromEyeM = measuredAbovePassedFloorM - solvedEyeHeightM
+			}
 
 			val lSp = curParams[0]
 			val dSpl = curParams[1]
@@ -1730,9 +1762,6 @@ class PhysicsProportionsCalibrator {
 
 			val solvedEyeHeightCm = solvedEyeHeightM * 100.0
 			val estimatedFullHeightCm = solvedEyeHeightCm / EYE_HEIGHT_TO_FULL_RATIO
-			val measuredAbovePassedFloorM = phYStand - yFloorM
-			val floorOffsetFromEyeM = measuredAbovePassedFloorM - solvedEyeHeightM
-			val floorMismatchDetected = abs(floorOffsetFromEyeM) > 0.10
 			val hmdHeightCm = if (floorMismatchDetected) solvedEyeHeightCm else measuredAbovePassedFloorM * 100.0
 
 			val slideOldCm = evalFootSlideRmsCm(
@@ -3047,6 +3076,7 @@ class PhysicsProportionsCalibrator {
 		bendsOnly: Boolean,
 		shinExcited: Boolean,
 		ankleOffsetM: Double,
+		standingEyeTargetM: Double? = null,
 	): DoubleArray {
 		val lb = doubleArrayOf(0.38, -0.06, 0.32, 0.36, 0.18)
 		val ub = doubleArrayOf(0.78, +0.06, 0.58, 0.66, 0.34)
@@ -3133,7 +3163,14 @@ class PhysicsProportionsCalibrator {
 			jtJ[2 * 5 + 2] += pInit
 			jtR[2] += pInit * (lTh - initRefParams[2])
 
-			// 6. Per-bout weighted demeaned 3D foot constancy terms
+			// 6. Physical Standing Floor-Closure equation (0.5 cm sigma) when VR floor is valid
+			if (standingEyeTargetM != null) {
+				val pFloor = ((1.0 * nEff) / (0.5 * 0.5)) * cm2PerM2
+				val floorResM = (neckLength + lSp + hipLength + lTh + lSn) - standingEyeTargetM
+				accum5(1.0, 0.0, 1.0, 1.0, 0.0, floorResM, pFloor)
+			}
+
+			// 7. Per-bout weighted demeaned 3D foot constancy terms
 			for (seg in segObs) {
 				val idxs = seg.indices
 				val ws = seg.weights
@@ -3803,28 +3840,22 @@ class PhysicsProportionsCalibrator {
 			c.flexOk
 
 		val handRotUsable = (sideL == null || sideL.handRotUsable) && (sideR == null || sideR.handRotUsable)
-		val candOpticalZero = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
 		val best = if (!handRotUsable) {
-			candOpticalZero
+			fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
 		} else {
 			val candExpected = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = false)
 			val candFlipped = fitWithSignFlip(flipExpectedZ = true, useOpticalZero = false)
 			val bestCtrl = if (candFlipped.rmsInCm + 0.3 < candExpected.rmsInCm) candFlipped else candExpected
-			val optRatioOk = candOpticalZero.lua > 1e-6 && (candOpticalZero.lla / candOpticalZero.lua) in 0.72..1.25
-			// Only fall back to optical wrist if controller geometry fails OR optical cleanly beats controller RMS.
-			if (!isGeomValidArmCand(bestCtrl)) {
+			// Always prefer valid VR controller solves; only fall back to optical wrist if controller geometry fails.
+			if (isGeomValidArmCand(bestCtrl)) {
+				bestCtrl
+			} else {
+				val candOpticalZero = fitWithSignFlip(flipExpectedZ = false, useOpticalZero = true)
 				if (isValidArmCand(candOpticalZero) || candOpticalZero.rmsInCm + 0.5 < bestCtrl.rmsInCm) {
 					candOpticalZero
 				} else {
 					bestCtrl
 				}
-			} else if (isValidArmCand(candOpticalZero) &&
-				optRatioOk &&
-				candOpticalZero.rmsInCm + 0.5 < bestCtrl.rmsInCm
-			) {
-				candOpticalZero
-			} else {
-				bestCtrl
 			}
 		}
 		val usedN = (sideL?.indices?.size ?: 0) + (sideR?.indices?.size ?: 0)

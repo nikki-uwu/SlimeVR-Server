@@ -969,4 +969,26 @@ class SessionShiftDetectorTest {
 		assertTrue(upShifted.evaluated)
 		assertTrue(upShifted.shiftDetected, "True 26-deg shift during steep UP zenith walk must still detect: $upShifted")
 	}
+
+	@Test
+	fun testMarkCalibratedThisSessionSilencesDetection() {
+		val det = SessionShiftDetector()
+		det.markCalibratedThisSession()
+		assertFalse(det.shiftDetected)
+		assertTrue(det.dismissed)
+		assertTrue(det.evaluated)
+
+		simulateWalkAndSquat(
+			det,
+			startTimeS = 0.0,
+			durationS = 27.0,
+			walkOnly = true,
+			twistsDeg = doubleArrayOf(0.0, 0.0, 28.0, 0.0, 0.0, 26.0, 0.0),
+			twistMode = TwistMode.LOCAL,
+		)
+		assertFalse(det.shiftDetected, "markCalibratedThisSession() must silence shiftDetected")
+		val snap = det.evaluateWindowNow()
+		assertFalse(snap.shiftDetected, "evaluateWindowNow() must remain silenced after markCalibratedThisSession()")
+		assertTrue(snap.dismissed)
+	}
 }

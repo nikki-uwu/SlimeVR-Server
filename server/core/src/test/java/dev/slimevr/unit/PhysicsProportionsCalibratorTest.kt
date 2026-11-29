@@ -1,7 +1,6 @@
 package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
-import dev.slimevr.tracking.processor.config.SkeletonConfigManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
@@ -671,14 +670,21 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(laCm in 27.0..33.0, "lowerArm=$laCm")
 		assertTrue(res.armSphereRmsCm <= 2.8, "armRms=${res.armSphereRmsCm}")
 		assertFalse(res.floorMismatchDetected, "034031 is ~0m floor")
+		assertTrue(res.eyeHeightCm in 160.5..163.5, "034031 standing HMD eyeHeight=${res.eyeHeightCm}")
+		assertEquals(res.hmdHeightCm, res.eyeHeightCm, 0.5)
 
 		// Check floor-offset invariance on 034031 with synthetic +0.65m and -0.30m HMD shift
 		val calPos65 = PhysicsProportionsCalibrator()
 		feedSliceV2(calPos65, slice, yShiftM = +0.65)
 		val res65 = calPos65.stopAndSolve(hpm, yFloorM = 0.0)
+		val calNeg30 = PhysicsProportionsCalibrator()
+		feedSliceV2(calNeg30, slice, yShiftM = -0.30)
+		val resNeg30 = calNeg30.stopAndSolve(hpm, yFloorM = 0.0)
 		assertTrue(res65.ok && res65.floorMismatchDetected)
-		assertEquals(res.eyeHeightCm, res65.eyeHeightCm, 0.05)
-		assertEquals(65.0, res65.estimatedFloorOffsetCm - res.estimatedFloorOffsetCm, 0.1)
+		assertTrue(resNeg30.ok && resNeg30.floorMismatchDetected)
+		assertEquals(res65.eyeHeightCm, resNeg30.eyeHeightCm, 0.05)
+		assertEquals(95.0, res65.estimatedFloorOffsetCm - resNeg30.estimatedFloorOffsetCm, 0.1)
+		assertTrue(abs(res65.eyeHeightCm - res.eyeHeightCm) <= 4.0, "res65=${res65.eyeHeightCm} vs res=${res.eyeHeightCm}")
 	}
 
 	@Test
@@ -720,8 +726,8 @@ class PhysicsProportionsCalibratorTest {
 				assertTrue(res.ok, "${w.label} expected OK from RAW_DEFAULT, failed: ${res.message}")
 				assertNotRailed(res, w.label)
 				// 214714_bends has sv3[2] = 9.5..9.9 < 11.5 so shinExcited stays false (ankleM = 0.0)
-				val minEye = if (w.label == "214714_bends") 152.0 else 155.0
-				assertTrue(res.eyeHeightCm in minEye..181.0, "${w.label} eye=${res.eyeHeightCm}")
+				val minEye = if (w.label == "214714_bends") 147.0 else 150.0
+				assertTrue(res.eyeHeightCm in minEye..176.0, "${w.label} eye=${res.eyeHeightCm}")
 				if (w.label != "034031_calib") {
 					assertTrue(res.floorMismatchDetected, "${w.label} should detect non-zero Guardian floor when yFloor=0")
 				}
@@ -768,7 +774,7 @@ class PhysicsProportionsCalibratorTest {
 			assertTrue(res.ok, "${c.name} failed: ${res.message}")
 			assertEquals(c.expectMounted, res.mountingAppliedCount, "${c.name} mounting count")
 			assertTrue(res.floorMismatchDetected, "${c.name} floor shift ${c.yFloor} must be detected cleanly")
-			assertEquals((c.yFloor - SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0, res.estimatedFloorOffsetCm, 4.5, "${c.name} floor offset")
+			assertEquals(c.yFloor * 100.0, res.estimatedFloorOffsetCm, 4.5, "${c.name} floor offset")
 
 			val m = res.proposedMeters
 			fun errCm(k: SkeletonConfigOffsets) = abs((m[k]!! - truth[k]!!) * 100.0)
@@ -779,8 +785,7 @@ class PhysicsProportionsCalibratorTest {
 			assertTrue(abs(estTorso - trueTorso) < 2.0, "${c.name} torso est=$estTorso vs $trueTorso")
 			assertTrue(errCm(SkeletonConfigOffsets.UPPER_LEG) < 1.8, "${c.name} uLeg err=${errCm(SkeletonConfigOffsets.UPPER_LEG)}")
 			assertTrue(errCm(SkeletonConfigOffsets.LOWER_LEG) < 2.2, "${c.name} lLeg err=${errCm(SkeletonConfigOffsets.LOWER_LEG)}")
-			val expectedEyeCm = (c.eyeM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0
-			assertTrue(abs(res.eyeHeightCm - expectedEyeCm) < 3.5, "${c.name} eye=${res.eyeHeightCm} vs $expectedEyeCm")
+			assertTrue(abs(res.eyeHeightCm - c.eyeM * 100.0) < 3.5, "${c.name} eye=${res.eyeHeightCm} vs ${c.eyeM * 100}")
 
 			if (c.expectArms) {
 				assertTrue(res.armsSolved, "${c.name} arms expected solved: ${res.armSummary}")
@@ -1061,10 +1066,11 @@ class PhysicsProportionsCalibratorTest {
 		assertFalse(res03Full.floorMismatchDetected)
 		assertTrue(res03Full.armsSolved)
 		assertTrue(abs(res03Full.eyeHeightCm - res03_25.eyeHeightCm) < 1.5, "162 Hz vs 25 Hz eyeHeight diverged")
-		assertEquals(res03Full.eyeHeightCm, res03Pos.eyeHeightCm, 0.05)
-		assertEquals(res03Full.eyeHeightCm, res03Neg.eyeHeightCm, 0.05)
-		assertEquals(65.0, res03Pos.estimatedFloorOffsetCm - res03Full.estimatedFloorOffsetCm, 0.1)
-		assertEquals(-30.0, res03Neg.estimatedFloorOffsetCm - res03Full.estimatedFloorOffsetCm, 0.1)
+		assertEquals(res03Full.hmdHeightCm, res03Full.eyeHeightCm, 0.5)
+		assertTrue(res03Pos.floorMismatchDetected && res03Neg.floorMismatchDetected)
+		assertEquals(res03Pos.eyeHeightCm, res03Neg.eyeHeightCm, 0.05)
+		assertEquals(95.0, res03Pos.estimatedFloorOffsetCm - res03Neg.estimatedFloorOffsetCm, 0.1)
+		assertTrue(abs(res03Pos.eyeHeightCm - res03Full.eyeHeightCm) <= 4.0, "res03Pos=${res03Pos.eyeHeightCm} vs res03Full=${res03Full.eyeHeightCm}")
 	}
 
 	@Test
@@ -1123,8 +1129,8 @@ class PhysicsProportionsCalibratorTest {
 				assertTrue(res.ok, "${w.label} full-rate expected OK, failed: ${res.message}")
 				assertNotRailed(res, w.label)
 				// 214714_bends has sv3[2] = 9.5..9.9 < 11.5 so shinExcited stays false (ankleM = 0.0)
-				val minEye = if (w.label == "214714_bends") 152.0 else 155.0
-				assertTrue(res.eyeHeightCm in minEye..184.0, "${w.label} eye=${res.eyeHeightCm}")
+				val minEye = if (w.label == "214714_bends") 147.0 else 150.0
+				assertTrue(res.eyeHeightCm in minEye..179.0, "${w.label} eye=${res.eyeHeightCm}")
 				if (!w.label.endsWith("_bends") && !w.label.startsWith("031027") && !w.label.startsWith("072652")) {
 					squatEyes.add(res.eyeHeightCm)
 				}
@@ -1405,9 +1411,8 @@ class PhysicsProportionsCalibratorTest {
 			feedSliceV2(cal, seq)
 			val res = cal.stopAndSolve(hpmWrongInit, yFloorM = 0.0)
 			assertTrue(res.ok, "162Hz Synth eye=$eyeM failed: ${res.message}")
-			val expectedEyeCm = (eyeM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0
-			assertTrue(abs(res.eyeHeightCm - expectedEyeCm) < 3.5, "162Hz eye=$eyeM -> ${res.eyeHeightCm} vs $expectedEyeCm")
-			assertEquals((yFloor - SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0, res.estimatedFloorOffsetCm, 4.5)
+			assertTrue(abs(res.eyeHeightCm - eyeM * 100.0) < 3.5, "162Hz eye=$eyeM -> ${res.eyeHeightCm}")
+			assertEquals(yFloor * 100.0, res.estimatedFloorOffsetCm, 4.5)
 			if (mask == 0x1FF) {
 				assertTrue(res.armsSolved, "162Hz 2.00m arms failed: ${res.armSummary}")
 				val uaErr = abs((res.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! - truth[SkeletonConfigOffsets.UPPER_ARM]!!) * 100.0)
@@ -1417,23 +1422,22 @@ class PhysicsProportionsCalibratorTest {
 		}
 
 		// 2. 6T (no Waist) Hip Belly-Pinch + 6.5 m/s^2 snap -> zpSVF4 slip guard protects convergence
-		val expected176EyeCm = (1.76 + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0
 		val (pinchSeq, _) = buildSynth162(1.76, 0x7D, 0.0, injectBellyPinch = true)
 		val calPinch = PhysicsProportionsCalibrator()
 		feedSliceV2(calPinch, pinchSeq)
 		val resPinch = calPinch.stopAndSolve(hpmWrongInit, yFloorM = 0.0)
-		println("[162Hz BellyPinch 6T] ok=${resPinch.ok} eye=${"%.2f".format(resPinch.eyeHeightCm)} (truth=$expected176EyeCm)")
+		println("[162Hz BellyPinch 6T] ok=${resPinch.ok} eye=${"%.2f".format(resPinch.eyeHeightCm)} (truth=176.0)")
 		assertTrue(resPinch.ok, "6T belly-pinch should recover cleanly: ${resPinch.message}")
-		assertTrue(abs(resPinch.eyeHeightCm - expected176EyeCm) < 5.0, "Belly-pinch eye=${resPinch.eyeHeightCm} vs $expected176EyeCm")
+		assertTrue(abs(resPinch.eyeHeightCm - 176.0) < 5.0, "Belly-pinch eye=${resPinch.eyeHeightCm} vs 176.0")
 
 		// 3. Slow intra-bout foot slip (< 0.25 m/s) -> adaptive Cauchy IRLS limits bias < 3.0 cm
 		val (slipSeq, _) = buildSynth162(1.76, 0x7F, 0.0, injectIntraBoutSlip = true)
 		val calSlip = PhysicsProportionsCalibrator()
 		feedSliceV2(calSlip, slipSeq)
 		val resSlip = calSlip.stopAndSolve(hpmWrongInit, yFloorM = 0.0)
-		println("[162Hz IntraBoutSlip] ok=${resSlip.ok} eye=${"%.2f".format(resSlip.eyeHeightCm)} (truth=$expected176EyeCm)")
+		println("[162Hz IntraBoutSlip] ok=${resSlip.ok} eye=${"%.2f".format(resSlip.eyeHeightCm)} (truth=176.0)")
 		assertTrue(resSlip.ok, "Intra-bout slip should solve cleanly: ${resSlip.message}")
-		assertTrue(abs(resSlip.eyeHeightCm - expected176EyeCm) < 3.5, "Intra-bout slip eye=${resSlip.eyeHeightCm} vs $expected176EyeCm")
+		assertTrue(abs(resSlip.eyeHeightCm - 176.0) < 3.5, "Intra-bout slip eye=${resSlip.eyeHeightCm} vs 176.0")
 	}
 
 	@Test
@@ -1693,7 +1697,10 @@ class PhysicsProportionsCalibratorTest {
 		assertTrue(sv3Shallow in 8.0..11.4, "Expected shallow bend sv3[2] in [8.0, 11.4], got $sv3Shallow (${resShallow.message})")
 		val lThSh = resShallow.proposedMeters[SkeletonConfigOffsets.UPPER_LEG]!!
 		val lSnSh = resShallow.proposedMeters[SkeletonConfigOffsets.LOWER_LEG]!!
-		assertTrue(lSnSh < 0.545f, "sv3[2]=$sv3Shallow < 11.5 must keep shin anchored near 1.18*L_th, got L_sn=$lSnSh (L_th=$lThSh)")
+		assertTrue(
+			abs(lSnSh - 1.18f * lThSh) < 0.02f,
+			"sv3[2]=$sv3Shallow < 11.5 must keep shin anchored near 1.18*L_th, got L_sn=$lSnSh (L_th=$lThSh)",
+		)
 
 		// 2. Deep squat (sv3[2] >= 11.5) -> shinExcited UNLOCKS and recovers true 59 cm lower leg cleanly
 		val deepSeq = buildShinThresholdSeq(tallShinTruth, thPeakDeg = 75.0, shPeakDeg = 42.0, shRollPeakDeg = 6.0)
@@ -2386,7 +2393,7 @@ class PhysicsProportionsCalibratorTest {
 		assertEquals(9, res.mountingAppliedCount)
 		assertEquals(9, res.mountingTotalCount)
 		assertFalse(res.floorMismatchDetected, "044516 should not detect floor mismatch (offset=${res.estimatedFloorOffsetCm}cm)")
-		assertTrue(abs(res.eyeHeightCm - 159.7) <= 2.5, "044516 eyeHeightCm=${res.eyeHeightCm} vs standing phYStand 159.7 cm")
+		assertTrue(abs(res.eyeHeightCm - 159.7) <= 1.5, "044516 eyeHeightCm=${res.eyeHeightCm} vs standing phYStand 159.7 cm")
 		assertTrue(res.estimatedFullHeightCm in 167.0..173.0, "044516 estimatedFullHeightCm=${res.estimatedFullHeightCm}")
 
 		val warmMap = res.solvedStrapWarmStart
@@ -2415,5 +2422,167 @@ class PhysicsProportionsCalibratorTest {
 		val postSnap = cal.snapshot(hpm)
 		assertEquals(res.eyeHeightCm, postSnap.eyeHeightCm, 0.05)
 		assertEquals(res.estimatedFullHeightCm, postSnap.estimatedFullHeightCm, 0.05)
+		assertEquals(res.eyeHeightCm, hpm.userHeightFromConfig * 100.0, 0.1)
+	}
+
+	@Test
+	fun testContinuousMultiCaptureRealSkeletonProportionsGate() {
+		data class CaptureWin(val label: String, val file: String, val t0: Double, val t1: Double)
+		val captures = listOf(
+			CaptureWin("034031", "rec_2026-11-26_034031.slimebin", 18.6, 183.2),
+			CaptureWin("074153", "rec_2026-11-26_074153.slimebin", 0.0, 211.2),
+			CaptureWin("231106", "rec_2026-11-26_231106.slimebin", 10.459, 71.1),
+			CaptureWin("044516", "rec_2026-11-29_044516.slimebin", 10.9, 87.8),
+		)
+		for (c in captures) {
+			assumeTrue(File(SESSIONS_DIR, c.file).exists(), "Local recording not present: ${c.file}")
+		}
+
+		fun makeImu(id: Int, pos: TrackerPosition): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "gate_${pos.name}",
+			trackerPosition = pos,
+			hasRotation = true,
+			hasAcceleration = true,
+			isHmd = false,
+			allowReset = true,
+			allowMounting = true,
+			needReset = false,
+			trackRotDirection = false,
+		).apply { status = TrackerStatus.OK }
+
+		data class Row(
+			val label: String,
+			val neck: Double,
+			val upperChest: Double,
+			val chest: Double,
+			val waist: Double,
+			val upperLeg: Double,
+			val lowerLeg: Double,
+			val hipsWidth: Double,
+			val upperArm: Double,
+			val lowerArm: Double,
+			val eyeHeight: Double,
+			val footY: Double,
+		)
+
+		val rows = ArrayList<Row>(captures.size)
+		for (c in captures) {
+			val slice = loadSliceFullRate(File(SESSIONS_DIR, c.file), c.t0, c.t1, stride = 1)
+			val tHead = Tracker(
+				device = null,
+				id = 0,
+				name = "gate_hmd",
+				trackerPosition = TrackerPosition.HEAD,
+				hasPosition = true,
+				hasRotation = true,
+				isHmd = true,
+				trackRotDirection = false,
+			).apply { status = TrackerStatus.OK }
+			val imus = arrayOf(
+				makeImu(1, TrackerPosition.HIP),
+				makeImu(2, TrackerPosition.WAIST),
+				makeImu(3, TrackerPosition.CHEST),
+				makeImu(4, TrackerPosition.LEFT_UPPER_LEG),
+				makeImu(5, TrackerPosition.RIGHT_UPPER_LEG),
+				makeImu(6, TrackerPosition.LEFT_LOWER_LEG),
+				makeImu(7, TrackerPosition.RIGHT_LOWER_LEG),
+				makeImu(8, TrackerPosition.LEFT_UPPER_ARM),
+				makeImu(9, TrackerPosition.RIGHT_UPPER_ARM),
+			)
+			val allTrackers = listOf(tHead) + imus.toList()
+			val hpm = HumanPoseManager(allTrackers, RAW_DEFAULT)
+			val skel = hpm.skeleton
+			try {
+				val cal = PhysicsProportionsCalibrator()
+				feedSliceV2(cal, slice)
+				val res = cal.stopAndSolve(hpm, yFloorM = 0.0)
+				assertTrue(res.ok, "${c.label} failed: ${res.message}")
+				assertNotRailed(res, c.label)
+				assertFalse(res.floorMismatchDetected, "${c.label} floorMismatchDetected=${res.floorMismatchDetected} off=${res.estimatedFloorOffsetCm}")
+				assertTrue(res.armsSolved, "${c.label} arms not solved: ${res.armSummary}")
+
+				val phYStandCm = res.eyeHeightCm + res.estimatedFloorOffsetCm
+				assertTrue(abs(res.eyeHeightCm - phYStandCm) <= 1.5, "${c.label} eye=${res.eyeHeightCm} vs phYStand=$phYStandCm")
+
+				assertTrue(cal.applyLastProposal(skel, applyMounting = false), "${c.label} applyLastProposal failed")
+				tHead.position = Vector3(0f, (phYStandCm / 100.0).toFloat(), 0f)
+				tHead.setRotation(Quaternion.IDENTITY)
+				for (imu in imus) {
+					imu.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+					imu.setRotation(Quaternion.IDENTITY)
+				}
+				skel.updatePose()
+
+				val userHeightCm = skel.humanPoseManager.userHeightFromConfig * 100.0
+				assertTrue(abs(userHeightCm - res.eyeHeightCm) <= 0.1, "${c.label} userHeight=$userHeightCm vs eye=${res.eyeHeightCm}")
+
+				val lFootY = skel.leftFootBone.getPosition().y
+				val rFootY = skel.rightFootBone.getPosition().y
+				assertTrue(abs(lFootY) <= 0.015f, "${c.label} leftFootY=$lFootY m")
+				assertTrue(abs(rFootY) <= 0.015f, "${c.label} rightFootY=$rFootY m")
+
+				val m = res.proposedMeters
+				val row = Row(
+					label = c.label,
+					neck = m[SkeletonConfigOffsets.NECK]!! * 100.0,
+					upperChest = m[SkeletonConfigOffsets.UPPER_CHEST]!! * 100.0,
+					chest = m[SkeletonConfigOffsets.CHEST]!! * 100.0,
+					waist = m[SkeletonConfigOffsets.WAIST]!! * 100.0,
+					upperLeg = m[SkeletonConfigOffsets.UPPER_LEG]!! * 100.0,
+					lowerLeg = m[SkeletonConfigOffsets.LOWER_LEG]!! * 100.0,
+					hipsWidth = m[SkeletonConfigOffsets.HIPS_WIDTH]!! * 100.0,
+					upperArm = m[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0,
+					lowerArm = m[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0,
+					eyeHeight = res.eyeHeightCm,
+					footY = 0.5 * (lFootY + rFootY) * 100.0,
+				)
+				rows.add(row)
+				println(
+					"[Gate ${row.label}] nk=${"%.2f".format(row.neck)} uch=${"%.2f".format(row.upperChest)} " +
+						"ch=${"%.2f".format(row.chest)} wa=${"%.2f".format(row.waist)} ul=${"%.2f".format(row.upperLeg)} " +
+						"ll=${"%.2f".format(row.lowerLeg)} wh=${"%.2f".format(row.hipsWidth)} " +
+						"ua=${"%.2f".format(row.upperArm)} la=${"%.2f".format(row.lowerArm)} " +
+						"eye=${"%.2f".format(row.eyeHeight)} phY=${"%.2f".format(phYStandCm)} footY=${"%.2f".format(row.footY)}cm",
+				)
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		fun stats(name: String, vals: List<Double>): Triple<Double, Double, Pair<Double, Double>> {
+			val mean = vals.average()
+			val sd = sqrt(vals.sumOf { (it - mean) * (it - mean) } / vals.size)
+			val mn = vals.min()
+			val mx = vals.max()
+			println(
+				"[Gate Stats] $name mean=${"%.2f".format(mean)} sigma=${"%.2f".format(sd)} " +
+					"range=${"%.2f".format(mn)}..${"%.2f".format(mx)} cm",
+			)
+			return Triple(mean, sd, mn to mx)
+		}
+
+		stats("neck", rows.map { it.neck })
+		stats("upperChest", rows.map { it.upperChest })
+		stats("chest", rows.map { it.chest })
+		stats("waist", rows.map { it.waist })
+		val (_, ulSd, _) = stats("upperLeg", rows.map { it.upperLeg })
+		val (_, llSd, _) = stats("lowerLeg", rows.map { it.lowerLeg })
+		stats("hipsWidth", rows.map { it.hipsWidth })
+		val (_, uaSd, _) = stats("upperArm", rows.map { it.upperArm })
+		val (_, laSd, _) = stats("lowerArm", rows.map { it.lowerArm })
+		stats("eyeHeight", rows.map { it.eyeHeight })
+		stats("footY", rows.map { it.footY })
+
+		assertTrue(llSd <= 2.5, "lowerLeg sigma=$llSd > 2.5 cm")
+		for (r in rows) {
+			assertTrue(r.lowerLeg >= 47.0, "${r.label} lowerLeg=${r.lowerLeg} < 47.0 cm")
+			assertTrue(r.upperArm in 29.5..35.0, "${r.label} upperArm=${r.upperArm} out of 29.5..35.0 cm")
+			assertTrue(r.lowerArm in 27.5..32.5, "${r.label} lowerArm=${r.lowerArm} out of 27.5..32.5 cm")
+		}
+		assertTrue(ulSd <= 2.5, "upperLeg sigma=$ulSd > 2.5 cm")
+		assertTrue(uaSd <= 2.0, "upperArm sigma=$uaSd > 2.0 cm")
+		assertTrue(laSd <= 1.8, "lowerArm sigma=$laSd > 1.8 cm")
 	}
 }

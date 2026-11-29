@@ -524,7 +524,12 @@ class IkHeadingManager(
 				}
 			}
 			if (anyPrePoseEnabled && !pausedByAutoBone && !pausedByMounting && !setupCapturing) {
-				sessionShiftDetector.ingestFromSkeleton(skeleton, nowNs, hmdRecenterGuard)
+				val setupState = firstTimeSetup.captureState
+				if (setupState != FirstTimeSetupCalibrator.SetupState.CAPTURING &&
+					setupState != FirstTimeSetupCalibrator.SetupState.SOLVED
+				) {
+					sessionShiftDetector.ingestFromSkeleton(skeleton, nowNs, hmdRecenterGuard)
+				}
 				if (!hmdStabilizing) {
 					liveSwapMonitor.ingestFromSkeleton(skeleton, nowNs)
 					if (startBackgroundWorker &&
@@ -840,6 +845,7 @@ class IkHeadingManager(
 							trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
 						}
 						onMountingReset()
+						sessionShiftDetector.markCalibratedThisSession()
 						if (warmStart != null && warmStart.isNotEmpty()) {
 							persistWarmStartOffsetsAsync()
 						}
@@ -889,6 +895,7 @@ class IkHeadingManager(
 				}
 				if (outcome.valid) {
 					onMountingReset(clearMountingResult = false)
+					sessionShiftDetector.markCalibratedThisSession()
 					val warmStart = outcome.solvedStrapWarmStart
 					if (warmStart != null && warmStart.isNotEmpty()) {
 						persistWarmStartOffsetsAsync()
@@ -947,6 +954,7 @@ class IkHeadingManager(
 					applySwaps = applySwaps,
 					onMountingApplied = {
 						onMountingReset(clearMountingResult = false)
+						sessionShiftDetector.markCalibratedThisSession()
 						persistWarmStartOffsetsAsync()
 					},
 					onNoMountingApplied = {

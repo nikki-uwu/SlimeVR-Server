@@ -279,6 +279,14 @@ class SessionShiftDetector @JvmOverloads constructor(
 	}
 
 	@Synchronized
+	fun markCalibratedThisSession() {
+		resetSession()
+		autoEvaluated = true
+		evaluated = true
+		dismissed = true
+	}
+
+	@Synchronized
 	fun snapshot(): ShiftSnapshot = ShiftSnapshot(
 		shiftDetected = shiftDetected,
 		maxShiftDeg = maxShiftDeg,
