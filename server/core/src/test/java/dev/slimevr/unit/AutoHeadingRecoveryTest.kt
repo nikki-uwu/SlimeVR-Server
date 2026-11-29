@@ -1662,4 +1662,302 @@ class AutoHeadingRecoveryTest {
 		val caught = err.get()
 		if (caught != null) throw caught
 	}
+
+	@Test
+	fun test234953_HipObservabilityUsesHipNodeInfoAndCorroboratedChestAnchor() {
+		val d2r = PI / 180.0
+		val calLockedArr = BooleanArray(9) { true }
+		val calEdgeInfo = doubleArrayOf(274.0, 276.0, 341.0, 372.0, 1112.0, 667.0, 369.0, 334.0, 290.0)
+		val dTst = doubleArrayOf(
+			-39.70 * d2r,
+			+45.41 * d2r,
+			-10.90 * d2r,
+			+4.82 * d2r,
+			+16.56 * d2r,
+			-1.30 * d2r,
+			0.0,
+			0.0,
+			+5.71 * d2r,
+		)
+		val infTst = doubleArrayOf(220.0, 196.0, 256.5, 259.9, 780.1, 731.5, 172.0, 175.0, 214.0)
+		val rTst = doubleArrayOf(0.99, 0.96, 0.88, 0.89, 0.97, 0.95, 0.95, 0.95, 0.95)
+
+		// Modest CHEST anchor (chInfo=133.0 in [90, 180)) alongside strong pelvis excitation (HIP nodeInfo >= 300)
+		val svfModestChest = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = dTst,
+			infTst = infTst,
+			rTst = rTst,
+			dChTst = 9.93 * d2r,
+			infChTst = 133.0,
+			calLocked = true,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 216.0,
+			upFrac = 1.0,
+			tstAcRms = 0.220,
+		)
+		assertTrue(
+			svfModestChest.nodeInfo[0] >= 300.0,
+			"HIP own cycle precision should remain >= 300 even when chInfo < 180 (got ${svfModestChest.nodeInfo[0]})",
+		)
+		assertTrue(svfModestChest.chInfo < 180.0)
+
+		// Agreeing TinyOri (oriZf0 = 0 so roomUncorr triggers on leg median > 8 deg, while CHEST agrees within 1 deg)
+		val oriWalking = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = doubleArrayOf(2.12, -32.71, 9.10, -3.13, 6.57, 10.02, 8.01, -10.52, -0.45),
+			corZfirmDeg = doubleArrayOf(0.0, -34.83, 2.07, 0.0, 0.0, 0.20, 0.0, -0.11, 0.0),
+			maskZfirm = booleanArrayOf(false, true, true, false, false, false, false, false, false),
+			relSigDeg = DoubleArray(8) { 3.5 },
+			roomSigDeg = 3.56,
+		)
+		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfModestChest,
+			ori = oriWalking,
+			upFrac = 1.0,
+			calAcRms = 0.407,
+			tstAcRms = 0.220,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+			appliedYawDeg = doubleArrayOf(0.0, -29.04, 4.06, -1.75, 1.88, 7.19, 1.15, -0.50, 0.0),
+		)
+		assertTrue(
+			fused.fusObsDeg[0] > 2.5,
+			"HIP must NOT be pinned near 0 by CHEST chInfo=133 (<180); got fusObs[HIP]=${fused.fusObsDeg[0]}",
+		)
+		assertTrue(
+			fused.fusObsDeg[4] > 8.0 && fused.fusSafeDeg[4] > 5.5,
+			"R_TH must recover cleanly without CHEST/HIP zero-prior stall (obs=${fused.fusObsDeg[4]}, safe=${fused.fusSafeDeg[4]})",
+		)
+		assertTrue(
+			fused.fusSafeDeg[6] > 5.5,
+			"R_SH must recover cleanly without CHEST/HIP zero-prior stall (safe=${fused.fusSafeDeg[6]})",
+		)
+
+		// Verify scalar fallback (graphSolved=false) also evaluates HIP against nodeInfo[0] rather than chInfo
+		val svfFallback = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = DoubleArray(9) { if (it == 0) 8.5 else 0.0 },
+			maskObs = BooleanArray(9) { true },
+			nodeInfo = DoubleArray(9) { if (it == 0) 310.0 else 500.0 },
+			chInfo = 133.0,
+			uprightFrac = 1.0,
+			meanEdgeR = 0.95,
+			tstAcRms = 0.30,
+			graphSolved = false,
+		)
+		val oriFallbackHip = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 0) 8.0 else 0.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 0) 8.0 else 0.0 },
+			maskZfirm = BooleanArray(9) { it == 0 },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = 3.0,
+		)
+		val fusedFallback = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfFallback,
+			ori = oriFallbackHip,
+			upFrac = 1.0,
+			calAcRms = 0.40,
+			tstAcRms = 0.30,
+			calLocked = true,
+		)
+		assertTrue(
+			fusedFallback.fusSafeDeg[0] > 4.0,
+			"Fallback path must use nodeInfo[0]=310 for HIP while chInfo=133>=90 (got ${fusedFallback.fusSafeDeg[0]})",
+		)
+
+		// Uncorroborated CHEST (ori disagrees) in 90..180 chInfo keeps zeroPriorW[CHEST]=0.80 shrink protection
+		val oriUncorrChest = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 0.0 },
+			corZfirmDeg = DoubleArray(9),
+			maskZfirm = BooleanArray(9),
+			relSigDeg = DoubleArray(8) { 3.5 },
+			roomSigDeg = 3.5,
+		)
+		val fusedUncorrChest = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfModestChest,
+			ori = oriUncorrChest,
+			upFrac = 1.0,
+			calAcRms = 0.407,
+			tstAcRms = 0.220,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+		)
+		assertTrue(
+			fusedUncorrChest.fusObsDeg[2] < 6.0,
+			"Uncorroborated CHEST (chInfo=133, ori=0) must remain shrunk by zeroPriorW (got ${fusedUncorrChest.fusObsDeg[2]})",
+		)
+
+		// Torso-to-room anchor < 90.0 (weak HMD->CHEST) + sideways look MUST keep 0.000 deg output across all 9 IMUs
+		val svfWeakRoom = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9) { 400.0 },
+			rTst = DoubleArray(9) { 0.95 },
+			dChTst = 0.0,
+			infChTst = 60.0,
+			calLocked = true,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 60.0,
+			upFrac = 1.0,
+			tstAcRms = 0.35,
+		)
+		val oriLook = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 45.0 },
+			corZfirmDeg = DoubleArray(9) { 45.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 3.5 },
+			roomSigDeg = 3.5,
+		)
+		val fusedWeakRoomLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfWeakRoom,
+			ori = oriLook,
+			upFrac = 1.0,
+			calAcRms = 0.40,
+			tstAcRms = 0.35,
+			calLocked = true,
+		)
+		for (k in 0 until 9) {
+			assertEquals(0.0, fusedWeakRoomLook.fusSafeDeg[k], 0.0, "Weak room anchor + sideways look leaked on IMU $k")
+		}
+	}
+
+	@Test
+	fun test234953_LimbSvfConfSmoothFromMinEdgeInfoWithSafetyGuards() {
+		val d2r = PI / 180.0
+		val calLockedArr = BooleanArray(9) { true }
+		val calEdgeInfo = DoubleArray(9) { 500.0 }
+
+		fun evalLegAndArm(legInf: Double, armInf: Double): Pair<Double, Double> {
+			val dTst = DoubleArray(9).apply {
+				this[3] = 8.0 * d2r // E3 -> R_TH = +8.0 deg
+				this[7] = 8.0 * d2r // E7 -> R_UA = +8.0 deg
+			}
+			val infTst = DoubleArray(9) { 500.0 }.apply {
+				this[3] = legInf
+				this[7] = armInf
+			}
+			val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+				dTst = dTst,
+				infTst = infTst,
+				rTst = DoubleArray(9) { 0.94 },
+				dChTst = 0.0,
+				infChTst = 500.0,
+				calLocked = true,
+				calEdgeLocked = calLockedArr,
+				calEdgeYaw = DoubleArray(9),
+				calEdgeInfo = calEdgeInfo,
+				calChLocked = true,
+				calChYaw = 0.0,
+				calChInfo = 500.0,
+				upFrac = 1.0,
+				tstAcRms = 0.45,
+			)
+			val ori = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { if (it == 4 || it == 8) 8.0 else 0.0 },
+				corZfirmDeg = DoubleArray(9),
+				maskZfirm = BooleanArray(9),
+				relSigDeg = DoubleArray(8) { 3.0 },
+				roomSigDeg = 3.0,
+			)
+			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+				svf = svf,
+				ori = ori,
+				upFrac = 1.0,
+				calAcRms = 0.45,
+				tstAcRms = 0.45,
+				calLocked = true,
+				recentSvfVeto = BooleanArray(9),
+			)
+			return fused.fusSafeDeg[4] to fused.fusSafeDeg[8]
+		}
+
+		val (rTh180, rUa180) = evalLegAndArm(180.0, 180.0)
+		val (rTh205, _) = evalLegAndArm(205.0, 180.0)
+		val (rTh247, rUa225) = evalLegAndArm(247.4, 225.4)
+		val (rTh251, _) = evalLegAndArm(250.6, 180.0)
+		val (rTh281, rUa281) = evalLegAndArm(281.25, 281.25)
+
+		assertEquals(0.0, rTh180, 1e-9, "Leg svfConf at MIN_EDGE_INFO=180.0 must be 0.0")
+		assertEquals(0.0, rUa180, 1e-9, "Arm svfConf at MIN_EDGE_INFO=180.0 must be 0.0")
+		assertTrue(rTh205 > 1.0, "Leg at inf=205 must not be muted by old 250 deadzone (got $rTh205)")
+		assertTrue(rTh247 > rTh205 && rTh251 > rTh247 && rTh281 > rTh251, "Leg svfConf ramp must rise monotonically on 180..281.25")
+		assertTrue(rUa225 > 0.25 && rUa225 < rTh247 * 0.5, "Arm at inf=225.4 must unmute smoothly without linear gesture spikes (got $rUa225)")
+		assertTrue(rUa281 > 6.0, "Arm reaches full confidence at 281.25 (got $rUa281)")
+
+		// Quiet standing, sideways look, and 032604 BUG-A2b (inf=205 opposing ori) remain strictly zero/held
+		val svfA2b = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9).apply { this[5] = -25.0 * d2r },
+			infTst = DoubleArray(9) { if (it == 5) 205.0 else 500.0 },
+			rTst = DoubleArray(9) { 0.91 },
+			dChTst = 0.0,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.72,
+			tstAcRms = 0.24,
+		)
+		val oriA2b = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 6) 16.8 else 0.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 6) 16.4 else 0.0 },
+			maskZfirm = BooleanArray(9) { it == 6 },
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+		val fusedA2b = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfA2b,
+			ori = oriA2b,
+			upFrac = 0.72,
+			calAcRms = 0.45,
+			tstAcRms = 0.24,
+			calLocked = true,
+			recentSvfVeto = BooleanArray(9),
+		)
+		assertEquals(0.0, fusedA2b.fusSafeDeg[6], 0.0, "BUG-A2b inf=205 opposing ori must remain exact 0.000 deg")
+
+		val held = doubleArrayOf(1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0)
+		val svfQuiet = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9) { 500.0 },
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 500.0,
+			calLocked = true,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 0.96,
+			tstAcRms = 0.08,
+		)
+		val fusedQuiet = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfQuiet,
+			ori = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { 45.0 },
+				corZfirmDeg = DoubleArray(9) { 45.0 },
+				maskZfirm = BooleanArray(9) { true },
+				relSigDeg = DoubleArray(8) { 3.0 },
+				roomSigDeg = 3.0,
+			),
+			upFrac = 0.96,
+			calAcRms = 0.45,
+			tstAcRms = 0.08,
+			calLocked = true,
+			appliedYawDeg = held,
+		)
+		for (k in 0 until 9) {
+			assertEquals(held[k], fusedQuiet.fusSafeDeg[k], 0.0, "Quiet stand leaked on IMU $k")
+		}
+	}
 }

@@ -710,7 +710,7 @@ class AutoHeadingRecovery(
 			for (j in 0 until NUM_IMUS) {
 				if (!isSlotActive(j)) continue
 				activeOriZeroFirmVals[activeOriCount++] = oriZeroFirmDeg[j]
-				val nodeInfo = if (j == 0) svfChInfo else svfNodeInfo[j]
+				val nodeInfo = if (j == IkDefaults.IMU_CHEST) max(svfNodeInfo[j], svfChInfo) else svfNodeInfo[j]
 				val nodeWeight = if (svfValid[j] && svfBandOk && nodeInfo >= MIN_EDGE_INFO) {
 					0.50 * min(1.0, max(0.0, (nodeInfo - MIN_EDGE_INFO) / 500.0))
 				} else {
@@ -767,9 +767,9 @@ class AutoHeadingRecovery(
 				val rawHoldVal = if (appliedYawDeg != null && k < appliedYawDeg.size) appliedYawDeg[k] else 0.0
 				val holdYaw = if (rawHoldVal.isFinite()) rawHoldVal else 0.0
 
-				val edgeInfo = if (k == 0) svfChInfo else svfNodeInfo[k]
-				val testEdgeInfo = if (k == 0) svfChInfo else svfTestNodeInfo[k]
-				val svfEdgeValid = svfValid[k] && svfBandOk && (edgeInfo >= MIN_EDGE_INFO)
+				val edgeInfo = if (k == IkDefaults.IMU_CHEST) max(svfNodeInfo[k], svfChInfo) else svfNodeInfo[k]
+				val testEdgeInfo = if (k == IkDefaults.IMU_CHEST) max(svfTestNodeInfo[k], svfChInfo) else svfTestNodeInfo[k]
+				val svfEdgeValid = svfValid[k] && svfBandOk && (edgeInfo >= MIN_EDGE_INFO) && (k != IkDefaults.IMU_HIP || svfChInfo >= MIN_EDGE_INFO * 0.5)
 				val effectiveEdgeInfo = if (k == 0 || k == 2) edgeInfo * 1.45 else edgeInfo
 				val svfWeight = if (svfEdgeValid) 0.80 * min(1.0, max(0.0, (effectiveEdgeInfo - MIN_EDGE_INFO) / 450.0)) else 0.0
 
@@ -948,13 +948,13 @@ class AutoHeadingRecovery(
 				ori.corObsDeg.getOrElse(k) { Double.NaN }.isFinite()
 			}
 			for (k in 0 until NUM_IMUS) {
-				val eInfo = if (k == 0) chInfoSafe else svfNodeInfo[k]
-				val tInfo = if (k == 0) chInfoSafe else svfTestNodeInfo[k]
+				val eInfo = if (k == IkDefaults.IMU_CHEST) max(svfNodeInfo[k], chInfoSafe) else svfNodeInfo[k]
+				val tInfo = if (k == IkDefaults.IMU_CHEST) max(svfTestNodeInfo[k], chInfoSafe) else svfTestNodeInfo[k]
 				nodeEdgeInfo[k] = eInfo
 				nodeTestInfo[k] = tInfo
-				svfEdgeValid[k] = svfValid[k] && svfBandOk && (eInfo >= MIN_EDGE_INFO) && (k != 0 || svfNodeInfo[0] >= MIN_EDGE_INFO * 0.5)
+				svfEdgeValid[k] = svfValid[k] && svfBandOk && (eInfo >= MIN_EDGE_INFO) && (k != IkDefaults.IMU_HIP || chInfoSafe >= MIN_EDGE_INFO * 0.5)
 				if (k <= 6 && svfEdgeValid[k] && calLocked) {
-					val tEff = if (k == 0) min(eInfo, svfNodeInfo[0]) else eInfo
+					val tEff = if (k == IkDefaults.IMU_HIP) min(tInfo, chInfoSafe) else tInfo
 					// HMD->CHEST baseline yaw is fixed 0.0 deg
 					val cInfo = when (k) {
 						IkDefaults.IMU_CHEST -> chInfoSafe
@@ -1096,6 +1096,9 @@ class AutoHeadingRecovery(
 						} else if (!svfBandOk && tstAcRms > 1.25 && oriZeroFirmMask[k]) {
 							oriRoomW[k] = 1.0
 							oriRoomTarget[k] = oriZeroFirmDeg[k]
+						} else if (k == IkDefaults.IMU_CHEST && svfBandOk && svfValid[k] && svfNodeInfo[k] >= MIN_EDGE_INFO * 0.5 && oriAgrees[k]) {
+							// Corroborated HMD->CHEST (`svfChActive` + `oriAgrees`) actively anchors CHEST; avoid 0.80 zero bias.
+							zeroPriorW[k] = 1e-4
 						} else {
 							zeroPriorW[k] = 0.80
 						}
@@ -1382,11 +1385,9 @@ class AutoHeadingRecovery(
 				if (svfEdgeValid[k]) {
 					val eInfo = nodeEdgeInfo[k]
 					val effInfo = if (k == 0 || k == 2) eInfo * 1.45 else eInfo
-					val svfConf = if (k <= 2) {
-						((effInfo - MIN_EDGE_INFO) / 101.25).coerceIn(0.0, 1.0)
-					} else {
-						((effInfo - 250.0) / 31.25).coerceIn(0.0, 1.0)
-					}
+					val baseSvfConf = ((effInfo - MIN_EDGE_INFO) / 101.25).coerceIn(0.0, 1.0)
+					// Open-chain upper arms cube the [180..281.25] ramp: zero deadzone, full 1.0 by 281.25, muted 180..230 gesture noise.
+					val svfConf = if (k <= 6) baseSvfConf else baseSvfConf * baseSvfConf * baseSvfConf
 					var cand = fusObs[k]
 					if (agreeDeg[k] > 8.0 && sameSign[k] && abs(cand) > abs(svfYawDeg[k])) {
 						cand = svfYawDeg[k]
@@ -1397,7 +1398,7 @@ class AutoHeadingRecovery(
 						rampOrHold(cand, holdYaw, svfClearedZero)
 					} else if (isPostSitRescue[k] && svfConf >= 0.99) {
 						cand
-					} else if (abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
+					} else if (svfConf >= 0.99 && abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
 						svfYawDeg[k]
 					} else if (k <= 6 && svfStrongConf[k] >= 0.50 && nodeTestInfo[k] >= 1500.0 && timeSinceUprightS > POST_SIT_RESCUE_WINDOW_S && abs(svfYawDeg[k]) >= 10.0 && abs(oriYawDeg[k]) <= 2.5 && (!oriZeroFirmMask[k] || abs(oriZeroFirmDeg[k]) <= 2.5)) {
 						rampOrHold(cand, holdYaw, svfClearedZero)
@@ -3303,7 +3304,7 @@ class AutoHeadingRecovery(
 			edgeLocalOpposeBuf.fill(false)
 			if (svfBandActive) {
 				for (k in 0 until NUM_IMUS) {
-					val infK = if (k == 0) svf.chInfo else svf.nodeInfo[k]
+					val infK = if (k == IkDefaults.IMU_CHEST) max(svf.nodeInfo[k], svf.chInfo) else svf.nodeInfo[k]
 					val accValidK = svf.maskObs[k] && (infK >= MIN_EDGE_INFO)
 					if (accValidK) {
 						val gapDeg = abs(wrapDeg(ori.corObsDeg[k] - svf.corObsDeg[k]))
@@ -3376,8 +3377,8 @@ class AutoHeadingRecovery(
 			val burstFlags = BooleanArray(NUM_IMUS)
 			if (snapCalLocked && fused.svfBandOk && timeSinceUprightS <= POST_SIT_BURST_WINDOW_S) {
 				for (k in 0 until NUM_IMUS) {
-					val infK = if (k == 0) svf.chInfo else svf.nodeInfo[k]
-					val tstInfK = if (k == 0) svf.chInfo else svf.testNodeInfo[k]
+					val infK = if (k == IkDefaults.IMU_CHEST) max(svf.nodeInfo[k], svf.chInfo) else svf.nodeInfo[k]
+					val tstInfK = if (k == IkDefaults.IMU_CHEST) max(svf.testNodeInfo[k], svf.chInfo) else svf.testNodeInfo[k]
 					if (svf.maskObs[k] && infK >= 360.0 && tstInfK >= POST_SIT_MIN_INFO && abs(svf.corObsDeg[k]) >= POST_SIT_MIN_DRIFT_DEG) {
 						burstFlags[k] = true
 					}
