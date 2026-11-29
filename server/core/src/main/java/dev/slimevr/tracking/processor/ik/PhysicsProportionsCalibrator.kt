@@ -1608,7 +1608,7 @@ class PhysicsProportionsCalibrator {
 				val segObs = buildEqualWeightRep1SegObs(rAligned, segs)
 				val (sv2p, sv3p) = evalPlantedJacobianSvs(segObs, rAligned, rChEffCol1, rWaEffCol1, fracCh)
 				val bendsOnly = (thMax < 25.0) || (sv2p[1] < 5.0)
-				if (sv2p[0] < 20.0 || (!bendsOnly && sv2p[1] < 5.0)) {
+				if (sv2p[0] < 20.0) {
 					lowerBodyError = failSolve(
 						"Torso/leg motion is too weakly conditioned (sv=[${"%.1f".format(sv2p[0])}, ${"%.1f".format(sv2p[1])}]). Perform deeper forward bends or squats.",
 						headUsed = nHeadUsed,

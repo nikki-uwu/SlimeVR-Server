@@ -1165,7 +1165,6 @@ class OnlineTrackerPositionEstimator(
 
 	// Bone lengths for anatomical axial bounds & Cauchy-4 edge scale (updated by setNominalPriors)
 	private var boneHipLen: Double = 0.04
-	private var boneChestLen: Double = 0.20
 	private var boneLCh: Double = 0.40
 	private var boneWaistLen: Double = 0.18
 	private var boneUpperLegLen: Double = 0.42
@@ -1263,7 +1262,6 @@ class OnlineTrackerPositionEstimator(
 		useAnatomicalColdPriors: Boolean = false,
 	) {
 		boneHipLen = max(0.02, hipLen)
-		boneChestLen = max(0.05, chestLen)
 		boneWaistLen = max(0.05, waistLen)
 		boneUpperLegLen = max(0.10, upperLegLen)
 		boneLowerLegLen = max(0.10, lowerLegLen)
@@ -2776,8 +2774,6 @@ class OnlineTrackerPositionEstimator(
 			val dst = uHat[e]
 			System.arraycopy(sol, 0, dst, 0, 6)
 			clampEdgeAnatomical(e, dst)
-			clampVec3(dst, 0, MAX_LEVER_M)
-			clampVec3(dst, 3, MAX_LEVER_M)
 			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
 				val aIdx = e - 6
 				val armNom = uMinimax[e]
@@ -2793,8 +2789,6 @@ class OnlineTrackerPositionEstimator(
 				val armDst = uHeadingArmHat[aIdx]
 				System.arraycopy(solArm, 0, armDst, 0, 6)
 				clampEdgeAnatomical(e, armDst)
-				clampVec3(armDst, 0, MAX_LEVER_M)
-				clampVec3(armDst, 3, MAX_LEVER_M)
 			}
 		}
 
@@ -2930,43 +2924,15 @@ class OnlineTrackerPositionEstimator(
 		)
 	}
 
-	private fun clampEdgeAnatomical(e: Int, u: DoubleArray) {
-		when (e) {
-			0 -> {
-				// HIP->WAIST: hip sits below/near hip-waist joint (capped at hipLength so E0 never slides below hip sockets)
-				u[1] = u[1].coerceIn(-0.02, boneHipLen)
-				u[4] = min(u[4], 0.02)
-			}
-
-			1 -> {
-				// WAIST->CHEST: waist sits below/near waist-chest joint, chest strap sits above it
-				u[1] = max(u[1], -0.02)
-				u[4] = min(u[4], -ANAT_AXIAL_FRAC * boneChestLen)
-			}
-
-			2, 3 -> {
-				// HIP->L/R_TH: thigh strap sits on limb below hip joint
-				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneUpperLegLen)
-			}
-
-			4, 5 -> {
-				// L/R_TH->L/R_SH: thigh strap sits above knee joint, shin strap sits below knee joint
-				u[1] = min(u[1], -ANAT_AXIAL_FRAC * boneUpperLegLen)
-				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneLowerLegLen)
-			}
-
-			6, 7 -> {
-				// CH->L/R_UA: upper-arm strap sits on limb below shoulder joint
-				u[4] = max(u[4], ANAT_AXIAL_FRAC * boneUpperArmLen)
-			}
-
-			IkDefaults.EDGE_HIP_CHEST_DIRECT -> {
-				// Direct HIP->CHEST shortcut when WAIST absent
-				u[1] = max(u[1], -0.02)
-				u[4] = min(u[4], -ANAT_AXIAL_FRAC * boneChestLen)
-			}
-		}
-	}
+	private fun clampEdgeAnatomical(e: Int, u: DoubleArray) = clampEdgeAnatomicalStatic(
+		e,
+		u,
+		boneHipLen,
+		boneLCh,
+		boneUpperLegLen,
+		boneLowerLegLen,
+		boneUpperArmLen,
+	)
 
 	private fun clampVec3(v: DoubleArray, off: Int, maxNorm: Double) = clampVec3Static(v, off, maxNorm)
 
@@ -3170,8 +3136,6 @@ class OnlineTrackerPositionEstimator(
 				val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, uNomE)
 				System.arraycopy(sol, 0, boutU6, 0, 6)
 				clampEdgeAnatomical(e, boutU6)
-				clampVec3(boutU6, 0, MAX_LEVER_M)
-				clampVec3(boutU6, 3, MAX_LEVER_M)
 				val a1 = bilinear4(boutBxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
 				val b1 = bilinear4(boutBjxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
 				val n1 = hypot(a1, b1)

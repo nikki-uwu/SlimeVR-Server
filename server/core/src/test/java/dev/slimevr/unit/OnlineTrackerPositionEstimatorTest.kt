@@ -2039,4 +2039,68 @@ class OnlineTrackerPositionEstimatorTest {
 			}
 		}
 	}
+
+	@Test
+	fun testClampEdgeAnatomicalUsesFullChestLenAndMatchesStatic() {
+		val uc = 0.20
+		val ch = 0.16
+		val wa = 0.18
+		val hp = 0.04
+		val th = 0.42
+		val sn = 0.50
+		val ua = 0.28
+		val lCh = uc + ch // 0.36 m, distinct from chestLen = 0.16 m
+
+		val est = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(uc, ch, wa, hp, th, sn, ua, 0.26, 0.35, useAnatomicalColdPriors = true)
+		}
+		val onlineClamp = OnlineTrackerPositionEstimator::class.java.getDeclaredMethod(
+			"clampEdgeAnatomical",
+			Int::class.javaPrimitiveType,
+			DoubleArray::class.java,
+		).apply { isAccessible = true }
+		val staticClamp = OnlineTrackerPositionEstimator.Companion::class.java.getDeclaredMethod(
+			"clampEdgeAnatomicalStatic",
+			Int::class.javaPrimitiveType,
+			DoubleArray::class.java,
+			Double::class.javaPrimitiveType,
+			Double::class.javaPrimitiveType,
+			Double::class.javaPrimitiveType,
+			Double::class.javaPrimitiveType,
+			Double::class.javaPrimitiveType,
+		).apply { isAccessible = true }
+
+		val expectedChestMinY = -OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lCh
+		for (edgeIdx in intArrayOf(1, IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
+			// u[4] = -0.030 lies between -0.15*chestLen (-0.024) and -0.15*lCh (-0.054), so only lCh catches it.
+			val u = doubleArrayOf(0.0, -0.05, 0.0, 0.0, -0.030, 0.0)
+			onlineClamp.invoke(est, edgeIdx, u)
+			assertEquals(-0.02, u[1], 1e-12, "Edge $edgeIdx parent y min clamp mismatch")
+			assertEquals(expectedChestMinY, u[4], 1e-12, "Edge $edgeIdx chest y must clamp to -ANAT_AXIAL_FRAC * boneLCh")
+		}
+
+		// Parity across all 9 edges + MAX_LEVER_M norm clamping
+		val seed = doubleArrayOf(0.55, -0.50, 0.20, -0.45, 0.55, -0.35)
+		for (edgeIdx in intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
+			val uOnline = seed.copyOf()
+			val uStatic = seed.copyOf()
+			onlineClamp.invoke(est, edgeIdx, uOnline)
+			staticClamp.invoke(OnlineTrackerPositionEstimator.Companion, edgeIdx, uStatic, hp, lCh, th, sn, ua)
+			for (i in 0 until 6) {
+				assertEquals(uStatic[i], uOnline[i], 0.0, "Edge $edgeIdx index $i mismatch vs clampEdgeAnatomicalStatic")
+			}
+			val normP = sqrt(uOnline[0] * uOnline[0] + uOnline[1] * uOnline[1] + uOnline[2] * uOnline[2])
+			val normC = sqrt(uOnline[3] * uOnline[3] + uOnline[4] * uOnline[4] + uOnline[5] * uOnline[5])
+			assertTrue(normP <= OnlineTrackerPositionEstimator.MAX_LEVER_M + 1e-12)
+			assertTrue(normC <= OnlineTrackerPositionEstimator.MAX_LEVER_M + 1e-12)
+		}
+
+		// Minimum lCh floor max(0.10, uc + ch) matches static helper
+		val estMin = OnlineTrackerPositionEstimator().apply {
+			setNominalPriors(0.02, 0.03, wa, hp, th, sn, ua, 0.26, 0.35, useAnatomicalColdPriors = true)
+		}
+		val uMin = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.05, 0.0)
+		onlineClamp.invoke(estMin, 1, uMin)
+		assertEquals(-OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * 0.10, uMin[4], 1e-12)
+	}
 }
