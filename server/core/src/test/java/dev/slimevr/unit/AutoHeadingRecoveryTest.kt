@@ -512,7 +512,7 @@ class AutoHeadingRecoveryTest {
 					val o = base + 120 + j * 48
 					val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24)).unit()
 					qImu[j] = qa
-					OnlineTrackerPositionEstimator.quatToRowMajor3x3(qa, rA, j * 9)
+					IkMath.quatToMat3(qa, rA, j * 9)
 					aW[j * 3 + 0] = bb.getFloat(o + 32).toDouble()
 					aW[j * 3 + 1] = bb.getFloat(o + 36).toDouble()
 					aW[j * 3 + 2] = bb.getFloat(o + 40).toDouble()

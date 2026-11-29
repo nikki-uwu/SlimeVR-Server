@@ -3,14 +3,18 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.config.MountingMethods
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
+import dev.slimevr.tracking.processor.ik.IkMath.hmdYawRad
+import dev.slimevr.tracking.processor.ik.IkMath.mat3ToQuat
+import dev.slimevr.tracking.processor.ik.IkMath.quatAngleDeg
+import dev.slimevr.tracking.processor.ik.IkMath.quatToMat3
+import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
+import dev.slimevr.tracking.processor.ik.IkMath.wrapRad
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
-import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -88,15 +92,6 @@ class ContinuousMountingCalibrator {
 		val walkFwdSamples: Int,
 		val result: MountingResult,
 		val solvedStrapWarmStart: Map<String, DoubleArray>? = null,
-	)
-
-	internal class CaptureFrame(
-		val tSec: Double,
-		val connectedMask: Int,
-		val qRaw: FloatArray, // 9 * 4 (x, y, z, w)
-		val aRaw: FloatArray, // 9 * 3 (x, y, z)
-		val hmdPos: FloatArray, // 3 (x, y, z)
-		val hmdRot: FloatArray, // 4 (x, y, z, w)
 	)
 
 	companion object {
@@ -187,28 +182,6 @@ class ContinuousMountingCalibrator {
 			intArrayOf(5, 4, 6), // RIGHT_UPPER_LEG -> RIGHT_LOWER_LEG
 		)
 
-		fun wrapRad(rad: Double): Double = IkMath.wrapRad(rad)
-
-		fun wrapDeg(deg: Double): Double = IkMath.wrapDeg(deg)
-
-		fun hmdYawRad(qx: Double, qy: Double, qz: Double, qw: Double): Double {
-			val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-			val inv = if (n > 1e-8) 1.0 / n else 1.0
-			return IkMath.hmdYawRad(qx * inv, qy * inv, qz * inv, qw * inv)
-		}
-
-		fun hmdYawRad(q: Quaternion): Double = hmdYawRad(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble())
-
-		fun quatToMat3(qx: Double, qy: Double, qz: Double, qw: Double, out: DoubleArray, off: Int = 0) = IkMath.quatToMat3(qx, qy, qz, qw, out, off)
-
-		fun mat3ToQuat(m: DoubleArray, off: Int = 0): Quaternion = if (off == 0) IkMath.mat3ToQuat(m) else IkMath.mat3ToQuat(m.copyOfRange(off, off + 9))
-
-		fun projectToSo3(m: DoubleArray): DoubleArray = IkMath.projectToSo3(m)
-
-		fun meanRotationSo3(mats: List<DoubleArray>): DoubleArray = IkMath.meanRotationSo3(mats)
-
-		fun svd2x2Scatter(sxx: Double, sxz: Double, szz: Double): DoubleArray = IkMath.svd2x2Scatter(sxx, sxz, szz)
-
 		/**
 		 * Computes expected standing HMD height in meters from vertical skeleton bone segments
 		 * (+0.02 m eye-to-head allowance; `1.60 m` on `DEFAULT_*` constants).
@@ -259,8 +232,6 @@ class ContinuousMountingCalibrator {
 			}
 			return wrapRad(-yawAngle)
 		}
-
-		private fun medianInPlace(arr: DoubleArray, count: Int): Double = IkMath.medianInPlace(arr, count)
 
 		private fun median3(a: Double, b: Double, c: Double): Double = max(min(a, b), min(max(a, b), c))
 
@@ -437,34 +408,6 @@ class ContinuousMountingCalibrator {
 			return hyStand
 		}
 
-		private fun percentileSorted(sorted: DoubleArray, count: Int, pct: Double): Double {
-			if (count <= 0) return 0.0
-			if (count == 1) return sorted[0]
-			val pos = (pct / 100.0) * (count - 1)
-			val lo = pos.toInt().coerceIn(0, count - 1)
-			val hi = min(count - 1, lo + 1)
-			val frac = pos - lo
-			return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-		}
-
-		private fun quatAngleDeg(
-			ax: Double,
-			ay: Double,
-			az: Double,
-			aw: Double,
-			bx: Double,
-			by: Double,
-			bz: Double,
-			bw: Double,
-		): Double {
-			val na = ax * ax + ay * ay + az * az + aw * aw
-			val nb = bx * bx + by * by + bz * bz + bw * bw
-			val denom = sqrt(na * nb)
-			if (denom < 1e-12) return 0.0
-			val d = (abs(ax * bx + ay * by + az * bz + aw * bw) / denom).coerceIn(0.0, 1.0)
-			return 2.0 * acos(d) * RAD_TO_DEG
-		}
-
 		internal fun fillSkeletonTrackers(skeleton: HumanSkeleton, dst: Array<Tracker?>) {
 			dst[0] = skeleton.hipTracker
 			dst[1] = skeleton.waistTracker
@@ -639,79 +582,6 @@ class ContinuousMountingCalibrator {
 		}
 
 		/**
-		 * Legacy `List<CaptureFrame>` batch entry point; delegates to the zero-boxing primitive-array overload.
-		 */
-		internal fun solveBatchWithSmartStand(
-			captured: List<CaptureFrame>,
-			connCopy: BooleanArray,
-			armsCopy: Array<ArmsResetModes>,
-			uNomPriors: Array<DoubleArray>? = null,
-			usingLearnedU: Boolean = false,
-			headShift: Double = DEFAULT_HEAD_SHIFT_M,
-			neckLength: Double = DEFAULT_NECK_LENGTH_M,
-			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
-			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
-			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
-			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
-			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
-			chestLen: Double = DEFAULT_CHEST_LEN_M,
-			waistLen: Double = DEFAULT_WAIST_LEN_M,
-			hipLen: Double = DEFAULT_HIP_LEN_M,
-			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
-			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
-			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
-			computeStrapWarmStart: Boolean = false,
-		): SolveOutcome {
-			val nTotal = captured.size
-			val totalConnected = connCopy.count { it }
-			if (nTotal < 10 || totalConnected == 0) {
-				return invalidOutcome(connCopy, "Not enough frames captured")
-			}
-			val tSec = DoubleArray(nTotal)
-			val connMask = IntArray(nTotal)
-			val qRaw = FloatArray(nTotal * 36)
-			val aRaw = FloatArray(nTotal * 27)
-			val hmdPos = FloatArray(nTotal * 3)
-			val hmdRot = FloatArray(nTotal * 4)
-			for (i in 0 until nTotal) {
-				val f = captured[i]
-				tSec[i] = f.tSec
-				connMask[i] = f.connectedMask
-				System.arraycopy(f.qRaw, 0, qRaw, i * 36, 36)
-				System.arraycopy(f.aRaw, 0, aRaw, i * 27, 27)
-				System.arraycopy(f.hmdPos, 0, hmdPos, i * 3, 3)
-				System.arraycopy(f.hmdRot, 0, hmdRot, i * 4, 4)
-			}
-			return solveBatchWithSmartStand(
-				nTotal = nTotal,
-				tSec = tSec,
-				connMask = connMask,
-				qRaw = qRaw,
-				aRaw = aRaw,
-				hmdPos = hmdPos,
-				hmdRot = hmdRot,
-				connCopy = connCopy,
-				armsCopy = armsCopy,
-				uNomPriors = uNomPriors,
-				usingLearnedU = usingLearnedU,
-				headShift = headShift,
-				neckLength = neckLength,
-				shouldersWidth = shouldersWidth,
-				shouldersDistance = shouldersDistance,
-				upperArmLength = upperArmLength,
-				lowerArmLength = lowerArmLength,
-				upperChestLen = upperChestLen,
-				chestLen = chestLen,
-				waistLen = waistLen,
-				hipLen = hipLen,
-				upperLegLen = upperLegLen,
-				lowerLegLen = lowerLegLen,
-				hipsWidth = hipsWidth,
-				computeStrapWarmStart = computeStrapWarmStart,
-			)
-		}
-
-		/**
 		 * Zero-boxing primitive-array batch SmartStand v3.1 + `Continuous_TiltSVD` + `zpSVF4` Walk Polish.
 		 * Optionally writes zero-phase `4.0 Hz` filtered trajectories to `outFiltered*` so callers
 		 * (e.g. [PhysicsProportionsCalibrator]) reuse them without filtering a second time.
@@ -791,7 +661,7 @@ class ContinuousMountingCalibrator {
 			if (iSettle >= nTotal - 10) iSettle = 0
 
 			val dts = DoubleArray(nTotal - 1) { i -> max(1e-3, tSec[i + 1] - tSec[i]) }
-			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
+			val dtMed = IkMath.medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
 			val winLen = ((1.25 / dtMed) + 0.5).toInt().coerceIn(8, max(8, nTotal - iSettle))
 
 			// Core body trackers 0..6 govern upright quietness (ignoring hand UI movement unless only arm trackers exist)
@@ -801,34 +671,14 @@ class ContinuousMountingCalibrator {
 				val dt = max(1e-3, tSec[i] - tSec[i - 1])
 				val hPrev = (i - 1) * 4
 				val hCur = i * 4
-				var maxOm = quatAngleDeg(
-					qhFilt[hPrev + 0],
-					qhFilt[hPrev + 1],
-					qhFilt[hPrev + 2],
-					qhFilt[hPrev + 3],
-					qhFilt[hCur + 0],
-					qhFilt[hCur + 1],
-					qhFilt[hCur + 2],
-					qhFilt[hCur + 3],
-				) /
-					dt
+				var maxOm = quatAngleDeg(qhFilt[hPrev + 0], qhFilt[hPrev + 1], qhFilt[hPrev + 2], qhFilt[hPrev + 3], qhFilt[hCur + 0], qhFilt[hCur + 1], qhFilt[hCur + 2], qhFilt[hCur + 3]) / dt
 				val bothMask = connMask[i - 1] and connMask[i]
 				val qaBase = (i - 1) * 36
 				val qbBase = i * 36
 				for (k in 0 until coreMaskK) {
 					if ((bothMask and (1 shl k)) == 0) continue
 					val o = k * 4
-					val deg = quatAngleDeg(
-						qRawFilt[qaBase + o + 0].toDouble(),
-						qRawFilt[qaBase + o + 1].toDouble(),
-						qRawFilt[qaBase + o + 2].toDouble(),
-						qRawFilt[qaBase + o + 3].toDouble(),
-						qRawFilt[qbBase + o + 0].toDouble(),
-						qRawFilt[qbBase + o + 1].toDouble(),
-						qRawFilt[qbBase + o + 2].toDouble(),
-						qRawFilt[qbBase + o + 3].toDouble(),
-					) /
-						dt
+					val deg = quatAngleDeg(qRawFilt[qaBase + o + 0].toDouble(), qRawFilt[qaBase + o + 1].toDouble(), qRawFilt[qaBase + o + 2].toDouble(), qRawFilt[qaBase + o + 3].toDouble(), qRawFilt[qbBase + o + 0].toDouble(), qRawFilt[qbBase + o + 1].toDouble(), qRawFilt[qbBase + o + 2].toDouble(), qRawFilt[qbBase + o + 3].toDouble()) / dt
 					if (deg > maxOm) maxOm = deg
 				}
 				omMax[i] = maxOm
@@ -943,18 +793,18 @@ class ContinuousMountingCalibrator {
 				val hmdUprightRef = when {
 					quietCnt > 0 -> {
 						quietList.sort(0, quietCnt)
-						percentileSorted(quietList, quietCnt, 90.0)
+						IkMath.percentileSorted(quietList, quietCnt, 90.0)
 					}
 
 					quietFbCnt > 0 -> {
 						quietFbList.sort(0, quietFbCnt)
-						percentileSorted(quietFbList, quietFbCnt, 90.0)
+						IkMath.percentileSorted(quietFbList, quietFbCnt, 90.0)
 					}
 
 					else -> {
 						val allY = DoubleArray(nAvail) { phFilt[(iSettle + it) * 3 + 1] }
 						allY.sort()
-						percentileSorted(allY, allY.size, 90.0)
+						IkMath.percentileSorted(allY, allY.size, 90.0)
 					}
 				}
 
@@ -1005,7 +855,7 @@ class ContinuousMountingCalibrator {
 			var yCnt = 0
 			for (j in bestS until wEnd) {
 				val ho = j * 4
-				val hy = IkMath.hmdYawRad(qhFilt[ho + 0], qhFilt[ho + 1], qhFilt[ho + 2], qhFilt[ho + 3])
+				val hy = hmdYawRad(qhFilt[ho + 0], qhFilt[ho + 1], qhFilt[ho + 2], qhFilt[ho + 3])
 				sinSum += sin(hy)
 				cosSum += cos(hy)
 				val hpOff = j * 3
@@ -1032,20 +882,14 @@ class ContinuousMountingCalibrator {
 				for (j in bestS until wEnd) {
 					if ((connMask[j] and (1 shl k)) == 0) continue
 					val o = j * 36 + k * 4
-					quatToMat3(
-						qRawFilt[o + 0].toDouble(),
-						qRawFilt[o + 1].toDouble(),
-						qRawFilt[o + 2].toDouble(),
-						qRawFilt[o + 3].toDouble(),
-						tmp,
-					)
+					quatToMat3(qRawFilt[o + 0].toDouble(), qRawFilt[o + 1].toDouble(), qRawFilt[o + 2].toDouble(), qRawFilt[o + 3].toDouble(), tmp, 0)
 					for (m in 0 until 9) mSum[m] += tmp[m]
 					cnt++
 				}
 				if (cnt > 0) {
-					val rMean = projectToSo3(mSum)
+					val rMean = IkMath.projectToSo3(mSum)
 					System.arraycopy(rMean, 0, rStandCopy[k], 0, 9)
-					qStandCopy[k] = mat3ToQuat(rMean)
+					qStandCopy[k] = mat3ToQuat(rMean, 0)
 				}
 			}
 
@@ -1123,8 +967,10 @@ class ContinuousMountingCalibrator {
 			yStand: Double,
 			connCopy: BooleanArray,
 			armsCopy: Array<ArmsResetModes>,
-			handMaskArr: ByteArray? = null,
-			handPosArr: FloatArray? = null,
+			hasHandL: BooleanArray? = null,
+			handPosL: FloatArray? = null,
+			hasHandR: BooleanArray? = null,
+			handPosR: FloatArray? = null,
 			uNomPriors: Array<DoubleArray>? = null,
 			usingLearnedU: Boolean = false,
 			torsoAndArmBoutFallback: Boolean = false,
@@ -1160,46 +1006,6 @@ class ContinuousMountingCalibrator {
 				outQhFilt = qhFilt,
 				outQRawFilt = qRawFilt,
 			)
-			var hasHandL: BooleanArray? = null
-			var handPosL: FloatArray? = null
-			var hasHandR: BooleanArray? = null
-			var handPosR: FloatArray? = null
-			if (handMaskArr != null && handPosArr != null && handMaskArr.size >= n && handPosArr.size >= n * 6) {
-				var anyL = false
-				var anyR = false
-				for (i in 0 until n) {
-					val hm = handMaskArr[i].toInt() and 0xFF
-					if ((hm and 1) != 0) anyL = true
-					if ((hm and 2) != 0) anyR = true
-				}
-				if (anyL) {
-					hasHandL = BooleanArray(n)
-					handPosL = FloatArray(n * 3)
-				}
-				if (anyR) {
-					hasHandR = BooleanArray(n)
-					handPosR = FloatArray(n * 3)
-				}
-				if (anyL || anyR) {
-					for (i in 0 until n) {
-						val hm = handMaskArr[i].toInt() and 0xFF
-						val src = i * 6
-						val dst = i * 3
-						if (hasHandL != null && handPosL != null && (hm and 1) != 0) {
-							hasHandL[i] = true
-							handPosL[dst + 0] = handPosArr[src + 0]
-							handPosL[dst + 1] = handPosArr[src + 1]
-							handPosL[dst + 2] = handPosArr[src + 2]
-						}
-						if (hasHandR != null && handPosR != null && (hm and 2) != 0) {
-							hasHandR[i] = true
-							handPosR[dst + 0] = handPosArr[src + 3]
-							handPosR[dst + 1] = handPosArr[src + 4]
-							handPosR[dst + 2] = handPosArr[src + 5]
-						}
-					}
-				}
-			}
 			return solveFromPrimitiveArrays(
 				n = n,
 				rawOff = 0,
@@ -1308,13 +1114,7 @@ class ContinuousMountingCalibrator {
 						continue
 					}
 					val o = qBase + k * 4
-					quatToMat3(
-						qRawFilt[o + 0].toDouble(),
-						qRawFilt[o + 1].toDouble(),
-						qRawFilt[o + 2].toDouble(),
-						qRawFilt[o + 3].toDouble(),
-						matTmp,
-					)
+					quatToMat3(qRawFilt[o + 0].toDouble(), qRawFilt[o + 1].toDouble(), qRawFilt[o + 2].toDouble(), qRawFilt[o + 3].toDouble(), matTmp, 0)
 					val rs = rStandCopy[k]
 					val s10 = rs[3]
 					val s11 = rs[4]
@@ -1597,7 +1397,7 @@ class ContinuousMountingCalibrator {
 					sxz += x * z
 					szz += z * z
 				}
-				val svd0 = svd2x2Scatter(sxx, sxz, szz)
+				val svd0 = IkMath.svd2x2Scatter(sxx, sxz, szz)
 				var ux = svd0[0]
 				var uz = svd0[1]
 				val plan = svd0[2]
@@ -1610,7 +1410,7 @@ class ContinuousMountingCalibrator {
 					for (j in 0 until nAct) {
 						perpScratch[j] = abs(actVx[j] * (-uz) + actVz[j] * ux)
 					}
-					val medPerp = medianInPlace(perpScratch.copyOf(nAct), nAct)
+					val medPerp = IkMath.medianInPlace(perpScratch.copyOf(nAct), nAct)
 					val scale = max(medPerp * 1.4826, 0.015)
 					var wxx = 0.0
 					var wxz = 0.0
@@ -1623,7 +1423,7 @@ class ContinuousMountingCalibrator {
 						wxz += w * x * z
 						wzz += w * z * z
 					}
-					val svdH = svd2x2Scatter(wxx, wxz, wzz)
+					val svdH = IkMath.svd2x2Scatter(wxx, wxz, wzz)
 					ux = svdH[0]
 					uz = svdH[1]
 					if (signRx * ux + signRz * uz < 0.0) {
@@ -1796,7 +1596,7 @@ class ContinuousMountingCalibrator {
 			val dts = DoubleArray(max(1, n - 1)) { i ->
 				if (i + 1 < n) max(1e-3, tArr[i + 1] - tArr[i]) else 0.02
 			}
-			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
+			val dtMed = IkMath.medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
 			val fs = 1.0 / dtMed
 			val padSamples = max(2, (0.20 / dtMed + 0.5).toInt())
 
@@ -2068,13 +1868,7 @@ class ContinuousMountingCalibrator {
 			for (i in 0 until n) {
 				val srcI = rawOff + i
 				val qo = srcI * 36 + k * 4
-				quatToMat3(
-					qRawFloat[qo + 0].toDouble(),
-					qRawFloat[qo + 1].toDouble(),
-					qRawFloat[qo + 2].toDouble(),
-					qRawFloat[qo + 3].toDouble(),
-					rRawTmp,
-				)
+				quatToMat3(qRawFloat[qo + 0].toDouble(), qRawFloat[qo + 1].toDouble(), qRawFloat[qo + 2].toDouble(), qRawFloat[qo + 3].toDouble(), rRawTmp, 0)
 				for (r in 0 until 3) {
 					val a0 = rRawTmp[r * 3 + 0]
 					val a1 = rRawTmp[r * 3 + 1]
@@ -2210,12 +2004,12 @@ class ContinuousMountingCalibrator {
 
 			val minBentNeeded = if (stride == 1) HAND_MIN_BENT_SAMPLES else max(8, (HAND_MIN_BENT_SAMPLES + stride - 1) / stride)
 			val extRms = if (nEval > 0) sqrt(sphHuberSum / nEval) else 9.99
-			val allMedDist = if (nEval > 0) medianInPlace(ws.allDists, nEval) else 0.0
+			val allMedDist = if (nEval > 0) IkMath.medianInPlace(ws.allDists, nEval) else 0.0
 			var bentMedDist = 0.0
 			var bentScore = Double.POSITIVE_INFINITY
 			if (bentCnt >= minBentNeeded && nEval > 0) {
 				System.arraycopy(ws.bentDists, 0, ws.absResCopy, 0, bentCnt)
-				bentMedDist = medianInPlace(ws.absResCopy, bentCnt)
+				bentMedDist = IkMath.medianInPlace(ws.absResCopy, bentCnt)
 				if (bentMedDist in minValidDist..maxValidDist) {
 					val lSphAll = sphCauchySum / nEval
 					val lSphBent = bentSphCauchySum / bentCnt
@@ -2255,7 +2049,7 @@ class ContinuousMountingCalibrator {
 					ws.absRes[j] = r
 					ws.absResCopy[j] = r
 				}
-				medAbsR = medianInPlace(ws.absResCopy, bentCnt)
+				medAbsR = IkMath.medianInPlace(ws.absResCopy, bentCnt)
 				val scale = max(6.0 * DEG_TO_RAD, 2.0 * 1.4826 * medAbsR)
 				val invScale2 = 1.0 / (scale * scale)
 				sSum = 0.0
@@ -2272,7 +2066,7 @@ class ContinuousMountingCalibrator {
 			for (j in 0 until bentCnt) {
 				ws.absResCopy[j] = abs(wrapRad(ws.bentM[j] - mHat))
 			}
-			medAbsR = medianInPlace(ws.absResCopy, bentCnt)
+			medAbsR = IkMath.medianInPlace(ws.absResCopy, bentCnt)
 			outTwo[0] = mHat
 			outTwo[1] = medAbsR
 		}
@@ -2325,7 +2119,7 @@ class ContinuousMountingCalibrator {
 				if (hMag <= 1e-4) continue
 
 				val hOff = i * 4
-				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp)
+				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp, 0)
 				val pNx = phFilt[pOff + 0] + headShift * rHmdTmp[2] - neckLength * rHmdTmp[1]
 				val pNy = phFilt[pOff + 1] + headShift * rHmdTmp[5] - neckLength * rHmdTmp[4]
 				val pNz = phFilt[pOff + 2] + headShift * rHmdTmp[8] - neckLength * rHmdTmp[7]
@@ -2415,13 +2209,13 @@ class ContinuousMountingCalibrator {
 				val i = goodIdx[p]
 				val pOff = i * 3
 				val hOff = i * 4
-				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp)
+				quatToMat3(qhFilt[hOff + 0], qhFilt[hOff + 1], qhFilt[hOff + 2], qhFilt[hOff + 3], rHmdTmp, 0)
 				val pNx = phFilt[pOff + 0] + headShift * rHmdTmp[2] - neckLength * rHmdTmp[1]
 				val pNy = phFilt[pOff + 1] + headShift * rHmdTmp[5] - neckLength * rHmdTmp[4]
 				val pNz = phFilt[pOff + 2] + headShift * rHmdTmp[8] - neckLength * rHmdTmp[7]
 
 				val chQOff = (rawOff + i) * 36 + 2 * 4
-				quatToMat3(qRawFilt[chQOff + 0].toDouble(), qRawFilt[chQOff + 1].toDouble(), qRawFilt[chQOff + 2].toDouble(), qRawFilt[chQOff + 3].toDouble(), rRawTmp)
+				quatToMat3(qRawFilt[chQOff + 0].toDouble(), qRawFilt[chQOff + 1].toDouble(), qRawFilt[chQOff + 2].toDouble(), qRawFilt[chQOff + 3].toDouble(), rRawTmp, 0)
 				for (r in 0 until 3) {
 					val a0 = rRawTmp[r * 3 + 0]
 					val a1 = rRawTmp[r * 3 + 1]
@@ -2446,7 +2240,7 @@ class ContinuousMountingCalibrator {
 				ws.pSh[shDst + 2] = shZ
 
 				val uaQOff = (rawOff + i) * 36 + armIdx * 4
-				quatToMat3(qRawFilt[uaQOff + 0].toDouble(), qRawFilt[uaQOff + 1].toDouble(), qRawFilt[uaQOff + 2].toDouble(), qRawFilt[uaQOff + 3].toDouble(), rRawTmp)
+				quatToMat3(qRawFilt[uaQOff + 0].toDouble(), qRawFilt[uaQOff + 1].toDouble(), qRawFilt[uaQOff + 2].toDouble(), qRawFilt[uaQOff + 3].toDouble(), rRawTmp, 0)
 				val mOff = p * 9
 				for (r in 0 until 3) {
 					val a0 = rRawTmp[r * 3 + 0]
@@ -2491,7 +2285,7 @@ class ContinuousMountingCalibrator {
 			val hpStd = sqrt(varW / m)
 			val hpRelStd = sqrt(varR / m)
 			tilts.sort()
-			val armTiltP92 = percentileSorted(tilts, m, 92.0)
+			val armTiltP92 = IkMath.percentileSorted(tilts, m, 92.0)
 
 			// 3. 4-deg grid scan over [-180, 180) evaluating both d_nom = L_la and d_nom = L_la + 0.11
 			val dNomCands = doubleArrayOf(lowerArmLength, lowerArmLength + HAND_CTRL_EXTRA_M)
@@ -2555,7 +2349,7 @@ class ContinuousMountingCalibrator {
 						bestExtDNom = dNom
 						worstExtRmsForBest = dWorstExt
 						extRmsScan.sort()
-						p50ExtRmsForBest = percentileSorted(extRmsScan, 90, 50.0)
+						p50ExtRmsForBest = IkMath.percentileSorted(extRmsScan, 90, 50.0)
 					}
 				}
 			}
@@ -2784,7 +2578,7 @@ class ContinuousMountingCalibrator {
 							continue
 						}
 						outFresh[i] = true
-						quatToMat3(qx, qy, qz, qw, rRawTmp)
+						quatToMat3(qx, qy, qz, qw, rRawTmp, 0)
 						for (r in 0 until 3) {
 							val a0 = rRawTmp[r * 3 + 0]
 							val a1 = rRawTmp[r * 3 + 1]
@@ -2866,13 +2660,7 @@ class ContinuousMountingCalibrator {
 			val rRawTmp = DoubleArray(9)
 			for (i in 0 until n) {
 				val qo = (rawOff + i) * 36 + k * 4
-				quatToMat3(
-					qRawFloat[qo + 0].toDouble(),
-					qRawFloat[qo + 1].toDouble(),
-					qRawFloat[qo + 2].toDouble(),
-					qRawFloat[qo + 3].toDouble(),
-					rRawTmp,
-				)
+				quatToMat3(qRawFloat[qo + 0].toDouble(), qRawFloat[qo + 1].toDouble(), qRawFloat[qo + 2].toDouble(), qRawFloat[qo + 3].toDouble(), rRawTmp, 0)
 				val m0 = rRawTmp[0] * s10 + rRawTmp[1] * s11 + rRawTmp[2] * s12
 				val m1 = rRawTmp[3] * s10 + rRawTmp[4] * s11 + rRawTmp[5] * s12
 				val m2 = rRawTmp[6] * s10 + rRawTmp[7] * s11 + rRawTmp[8] * s12
@@ -2909,7 +2697,7 @@ class ContinuousMountingCalibrator {
 		): WalkPolishResult {
 			val deltaOut = DoubleArray(NUM_TRACKERS)
 			val dts = if (n >= 2) DoubleArray(n - 1) { max(1e-3, tArr[it + 1] - tArr[it]) } else doubleArrayOf(0.02)
-			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
+			val dtMed = IkMath.medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
 			val fs = 1.0 / dtMed
 			val scaleFs = fs / 25.0
 			val minFwdReq = max(MERMAID_MIN_FWD_SAMPLES, kotlin.math.round(MERMAID_MIN_FWD_SEC * fs).toInt())
@@ -3072,6 +2860,7 @@ class ContinuousMountingCalibrator {
 				val acY = DoubleArray(nMb)
 				val acZ = DoubleArray(nMb)
 				val u6 = DoubleArray(6)
+				val hubOut = DoubleArray(2)
 
 				fun solveOneLegEdge(le: Int, afP: FloatArray, kfP: FloatArray, afC: FloatArray, kfC: FloatArray) {
 					val edgeIdx = LEG_EDGES[le][0]
@@ -3106,7 +2895,9 @@ class ContinuousMountingCalibrator {
 						m++
 					}
 					if (m < 10) return
-					val (th, infRaw) = AutoHeadingRecovery.huber2dYawAlign(apX, apZ, acX, acZ, m, deltaHub = 0.5, nIter = 6)
+					IkMath.huber2dYawAlign(apX, apZ, acX, acZ, m, deltaHub = 0.5, nIter = 6, magThresh = 0.25, outInfo2 = hubOut)
+					val th = hubOut[0]
+					val infRaw = hubOut[1]
 					dE[le] = th
 					infE[le] = infRaw / scaleFs
 					val ct = cos(th)
@@ -3233,7 +3024,7 @@ class ContinuousMountingCalibrator {
 						sxz += dx * dz
 						szz += dz * dz
 					}
-					val svd = svd2x2Scatter(sxx, sxz, szz)
+					val svd = IkMath.svd2x2Scatter(sxx, sxz, szz)
 					var u1x = svd[0]
 					var u1z = svd[1]
 					if (u1z < 0.0) {
@@ -3313,7 +3104,7 @@ class ContinuousMountingCalibrator {
 			uNomPriors: Array<DoubleArray>?,
 		): WalkPolishResult {
 			val dts = DoubleArray(n - 1) { max(1e-3, tArr[it + 1] - tArr[it]) }
-			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
+			val dtMed = IkMath.medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
 			val fs = 1.0 / dtMed
 			val scaleFs = fs / 25.0
 
@@ -3379,6 +3170,7 @@ class ContinuousMountingCalibrator {
 			val apZ = DoubleArray(nUp)
 			val acX = DoubleArray(nUp)
 			val acZ = DoubleArray(nUp)
+			val hubOut = DoubleArray(2)
 
 			fun alignEdge(
 				parentIdx: Int,
@@ -3393,7 +3185,8 @@ class ContinuousMountingCalibrator {
 				ucx: Double,
 				ucy: Double,
 				ucz: Double,
-			): Pair<Double, Double> {
+				outTwo: DoubleArray,
+			) {
 				val reqBits = (1 shl childIdx) or (if (parentIdx >= 0) (1 shl parentIdx) else 0)
 				var m = 0
 				for (i in 0 until n) {
@@ -3406,9 +3199,14 @@ class ContinuousMountingCalibrator {
 					acZ[m] = acSrc[pA + 2] + kcSrc[pKOff + 6] * ucx + kcSrc[pKOff + 7] * ucy + kcSrc[pKOff + 8] * ucz
 					m++
 				}
-				if (m < max(25, fs.toInt())) return 0.0 to 0.0
-				val (th, infRaw) = AutoHeadingRecovery.huber2dYawAlign(apX, apZ, acX, acZ, m, deltaHub = 0.5, nIter = 8)
-				return wrapRad(th) to (infRaw / scaleFs)
+				if (m < max(25, fs.toInt())) {
+					outTwo[0] = 0.0
+					outTwo[1] = 0.0
+					return
+				}
+				IkMath.huber2dYawAlign(apX, apZ, acX, acZ, m, deltaHub = 0.5, nIter = 8, magThresh = 0.25, outInfo2 = outTwo)
+				outTwo[0] = wrapRad(outTwo[0])
+				outTwo[1] = outTwo[1] / scaleFs
 			}
 
 			var appliedAny = false
@@ -3421,20 +3219,15 @@ class ContinuousMountingCalibrator {
 
 					for (i in 0 until n) {
 						val ho = i * 4
-						quatToMat3(
-							hmdRotRawFloat[ho + 0].toDouble(),
-							hmdRotRawFloat[ho + 1].toDouble(),
-							hmdRotRawFloat[ho + 2].toDouble(),
-							hmdRotRawFloat[ho + 3].toDouble(),
-							rAlTmp,
-							i * 9,
-						)
+						quatToMat3(hmdRotRawFloat[ho + 0].toDouble(), hmdRotRawFloat[ho + 1].toDouble(), hmdRotRawFloat[ho + 2].toDouble(), hmdRotRawFloat[ho + 3].toDouble(), rAlTmp, i * 9)
 					}
 					IkMath.zpSvf4AndAccelOptional(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, null, rAlTmp)
 					for (i in 0 until n * 9) kfParent[i] = rAlTmp[i].toFloat()
 
 					filterTracker(2, 0.0, afChild, kfChild)
-					val (phiCh, infCh) = alignEdge(-1, 2, afParent, kfParent, afChild, kfChild, 0.0, -0.08, +0.13, 0.0, +0.18, 0.0)
+					alignEdge(-1, 2, afParent, kfParent, afChild, kfChild, 0.0, -0.08, +0.13, 0.0, +0.18, 0.0, hubOut)
+					val phiCh = hubOut[0]
+					val infCh = hubOut[1]
 					if (infCh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 						phiInOut[2] = phiCh
 						confidentInOut[2] = true
@@ -3454,7 +3247,9 @@ class ContinuousMountingCalibrator {
 			if (connCopy[1]) {
 				if (!confidentInOut[1]) {
 					filterTracker(1, 0.0, afChild, kfChild)
-					val (phiWa, infWa) = alignEdge(2, 1, afParent, kfParent, afChild, kfChild, 0.0, -0.18, 0.0, 0.0, +0.10, 0.0)
+					alignEdge(2, 1, afParent, kfParent, afChild, kfChild, 0.0, -0.18, 0.0, 0.0, +0.10, 0.0, hubOut)
+					val phiWa = hubOut[0]
+					val infWa = hubOut[1]
 					if (infWa >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 						phiInOut[1] = phiWa
 						confidentInOut[1] = true
@@ -3466,7 +3261,9 @@ class ContinuousMountingCalibrator {
 					val afHpRaw = FloatArray(n * 3)
 					val kfHpRaw = FloatArray(n * 9)
 					filterTracker(0, 0.0, afHpRaw, kfHpRaw)
-					val (phiHp, infHp) = alignEdge(1, 0, afChild, kfChild, afHpRaw, kfHpRaw, 0.0, -0.10, 0.0, 0.0, +0.12, 0.0)
+					alignEdge(1, 0, afChild, kfChild, afHpRaw, kfHpRaw, 0.0, -0.10, 0.0, 0.0, +0.12, 0.0, hubOut)
+					val phiHp = hubOut[0]
+					val infHp = hubOut[1]
 					if (infHp >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 						phiInOut[0] = phiHp
 						confidentInOut[0] = true
@@ -3477,7 +3274,9 @@ class ContinuousMountingCalibrator {
 			}
 			if (!confidentInOut[0] && !hipParentSolved) {
 				filterTracker(0, 0.0, afChild, kfChild)
-				val (phiHp, infHp) = alignEdge(2, 0, afParent, kfParent, afChild, kfChild, 0.0, -0.35, 0.0, 0.0, +0.12, 0.0)
+				alignEdge(2, 0, afParent, kfParent, afChild, kfChild, 0.0, -0.35, 0.0, 0.0, +0.12, 0.0, hubOut)
+				val phiHp = hubOut[0]
+				val infHp = hubOut[1]
 				if (infHp >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					phiInOut[0] = phiHp
 					confidentInOut[0] = true
@@ -3520,13 +3319,7 @@ class ContinuousMountingCalibrator {
 					for (m in 0 until nFwd) {
 						val i = fwdIdx[m]
 						val qo = (rawOff + i) * 36 + k * 4
-						quatToMat3(
-							qRawFloat[qo + 0].toDouble(),
-							qRawFloat[qo + 1].toDouble(),
-							qRawFloat[qo + 2].toDouble(),
-							qRawFloat[qo + 3].toDouble(),
-							rTmp,
-						)
+						quatToMat3(qRawFloat[qo + 0].toDouble(), qRawFloat[qo + 1].toDouble(), qRawFloat[qo + 2].toDouble(), qRawFloat[qo + 3].toDouble(), rTmp, 0)
 						val m0 = rTmp[0] * s10 + rTmp[1] * s11 + rTmp[2] * s12
 						val m2 = rTmp[6] * s10 + rTmp[7] * s11 + rTmp[8] * s12
 						val vyx = cw0 * m0 + sw0 * m2
@@ -3550,7 +3343,7 @@ class ContinuousMountingCalibrator {
 						sxz += dx * dz
 						szz += dz * dz
 					}
-					val svd = svd2x2Scatter(sxx, sxz, szz)
+					val svd = IkMath.svd2x2Scatter(sxx, sxz, szz)
 					var u1x = svd[0]
 					var u1z = svd[1]
 					if (u1z < 0.0) {
@@ -3574,7 +3367,9 @@ class ContinuousMountingCalibrator {
 					defaultLegPrior(edgeIdx, u6)
 				}
 				filterTracker(ck, 0.0, afChild, kfChild)
-				val (phiTh, infTh) = alignEdge(0, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
+				alignEdge(0, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5], hubOut)
+				val phiTh = hubOut[0]
+				val infTh = hubOut[1]
 				if (infTh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					if (wswValid[ck]) {
 						val svfDeg = phiTh * RAD_TO_DEG
@@ -3607,7 +3402,9 @@ class ContinuousMountingCalibrator {
 				}
 				filterTracker(pk, phiInOut[pk], afParent, kfParent)
 				filterTracker(ck, 0.0, afChild, kfChild)
-				val (phiSh, infSh) = alignEdge(pk, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
+				alignEdge(pk, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5], hubOut)
+				val phiSh = hubOut[0]
+				val infSh = hubOut[1]
 				if (infSh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					if (wswValid[ck]) {
 						val svfDeg = phiSh * RAD_TO_DEG
@@ -3664,7 +3461,6 @@ class ContinuousMountingCalibrator {
 
 	private var startNs: Long = 0L
 	private var standingStartNs: Long = 0L
-	private var lastSampleNs: Long = 0L
 	private var lastElapsedSec: Double = 0.0
 
 	private var standLocked: Boolean = false
@@ -3697,28 +3493,11 @@ class ContinuousMountingCalibrator {
 	private var stillStartHmdY: Double = 0.0
 
 	// Zero-GC SoA capture buffer (allocated lazily & grown dynamically from INITIAL_CAPTURE_CAP up to MAX_CAPTURE_FRAMES; nulled immediately on stop / cancel)
-	private var capTSec: DoubleArray? = null
-	private var capConnMask: IntArray? = null
-	private var capQRaw: FloatArray? = null
-	private var capARaw: FloatArray? = null
-	private var capHmdPos: FloatArray? = null
-	private var capHmdRot: FloatArray? = null
-	private var capHandMask: ByteArray? = null
-	private var capHandPosLR: FloatArray? = null
-	private var capCapacity: Int = 0
-	private var capCount: Int = 0
+	private val capBuf = IkCaptureBuffer(kSlots = NUM_TRACKERS, useBitmasks = true, trackFreshMask = false, includeHandRotAndReset = false, initialCap = INITIAL_CAPTURE_CAP, maxFrames = MAX_CAPTURE_FRAMES)
 
 	// Preallocated tick scratch (0 heap allocs during tickFromSkeleton)
 	private val trackerScratch = arrayOfNulls<Tracker>(NUM_TRACKERS)
-	private val prevTickTrackerNs = LongArray(NUM_TRACKERS + 3) // 0..8 IMU, 9 HMD, 10 LHand, 11 RHand
-	private val scratchQRaw36 = FloatArray(NUM_TRACKERS * 4)
-	private val scratchARaw27 = FloatArray(NUM_TRACKERS * 3)
-	private val scratchHmdPos3 = FloatArray(3)
-	private val scratchHmdRot4 = FloatArray(4)
-	private val scratchHandPos6 = FloatArray(6)
-	private var cachedFallbackL: Tracker? = null
-	private var cachedFallbackR: Tracker? = null
-	private var lastCtrlLookupNs: Long = 0L
+	private val captureHelper = IkSkeletonCaptureHelper(NUM_TRACKERS)
 
 	// Live O(1) incremental bout-isolated squat & walk telemetry during CAPTURING
 	private var squatPeakDeg: Double = 0.0
@@ -3740,6 +3519,7 @@ class ContinuousMountingCalibrator {
 	private val liveVxScratch = DoubleArray(NUM_TRACKERS)
 	private val liveVzScratch = DoubleArray(NUM_TRACKERS)
 	private val liveMatScratch = DoubleArray(9)
+	private val liveSvdScratch = DoubleArray(4)
 	private val livePosHist = FloatArray(LIVE_HIST_CAP * 3)
 	private val liveTimeHist = DoubleArray(LIVE_HIST_CAP)
 	private var liveHistCount = 0
@@ -3750,7 +3530,7 @@ class ContinuousMountingCalibrator {
 		private set
 
 	val bufferedFrameCount: Int
-		get() = capCount + standCount
+		get() = capBuf.count + standCount
 
 	val isActive: Boolean
 		get() = state != State.IDLE
@@ -3794,49 +3574,9 @@ class ContinuousMountingCalibrator {
 		stillStartHmdY = 0.0
 	}
 
-	private fun ensureCaptureBuffers() {
-		if (capTSec != null) return
-		val cap = INITIAL_CAPTURE_CAP
-		capCapacity = cap
-		capTSec = DoubleArray(cap)
-		capConnMask = IntArray(cap)
-		capQRaw = FloatArray(cap * 36)
-		capARaw = FloatArray(cap * 27)
-		capHmdPos = FloatArray(cap * 3)
-		capHmdRot = FloatArray(cap * 4)
-		capHandMask = ByteArray(cap)
-		capHandPosLR = FloatArray(cap * 6)
-	}
-
-	private fun ensureCaptureCapacity(needed: Int) {
-		if (needed <= capCapacity) return
-		val newCap = min(
-			MAX_CAPTURE_FRAMES,
-			max(needed, capCapacity + max(INITIAL_CAPTURE_CAP, capCapacity / 2)),
-		)
-		capTSec = capTSec!!.copyOf(newCap)
-		capConnMask = capConnMask!!.copyOf(newCap)
-		capQRaw = capQRaw!!.copyOf(newCap * 36)
-		capARaw = capARaw!!.copyOf(newCap * 27)
-		capHmdPos = capHmdPos!!.copyOf(newCap * 3)
-		capHmdRot = capHmdRot!!.copyOf(newCap * 4)
-		capHandMask = capHandMask!!.copyOf(newCap)
-		capHandPosLR = capHandPosLR!!.copyOf(newCap * 6)
-		capCapacity = newCap
-	}
-
 	private fun clearCaptureBuffers() {
 		releaseStandBuffers()
-		capTSec = null
-		capConnMask = null
-		capQRaw = null
-		capARaw = null
-		capHmdPos = null
-		capHmdRot = null
-		capHandMask = null
-		capHandPosLR = null
-		capCapacity = 0
-		capCount = 0
+		capBuf.release()
 	}
 
 	@Synchronized
@@ -3853,12 +3593,11 @@ class ContinuousMountingCalibrator {
 	fun start(nowNs: Long = System.nanoTime()) {
 		clearCaptureBuffers()
 		ensureStandBuffers()
-		ensureCaptureBuffers()
+		capBuf.ensureAllocated()
 		lastResult = null
 		state = State.SETTLING
 		startNs = nowNs
 		standingStartNs = 0L
-		lastSampleNs = 0L
 		lastElapsedSec = 0.0
 		standLocked = false
 		hmdYawStandRad = 0.0
@@ -3866,10 +3605,7 @@ class ContinuousMountingCalibrator {
 		expectedBodyHeightM = 1.60
 		connectedFlags.fill(false)
 		armsModePerTracker.fill(ArmsResetModes.BACK)
-		prevTickTrackerNs.fill(0L)
-		cachedFallbackL = null
-		cachedFallbackR = null
-		lastCtrlLookupNs = 0L
+		captureHelper.resetTiming()
 		resetLiveTelemetry()
 		LogManager.info("[ContinuousMount] Started (SETTLING 1.0 s -> STANDING -> CAPTURING @ 160-200 Hz)")
 	}
@@ -3880,8 +3616,7 @@ class ContinuousMountingCalibrator {
 		state = State.IDLE
 		standLocked = false
 		lastElapsedSec = 0.0
-		cachedFallbackL = null
-		cachedFallbackR = null
+		captureHelper.resetTiming()
 		resetLiveTelemetry()
 		LogManager.info("[ContinuousMount] Cancelled; buffers cleared")
 	}
@@ -3909,8 +3644,7 @@ class ContinuousMountingCalibrator {
 	@Synchronized
 	fun onTrackingPausedOrHmdOutage() {
 		if (state == State.IDLE) return
-		lastSampleNs = 0L
-		prevTickTrackerNs.fill(0L)
+		captureHelper.resetTickStampsOnly()
 		stillStartSec = -1.0
 	}
 
@@ -3952,68 +3686,24 @@ class ContinuousMountingCalibrator {
 			if (elapsedSec >= SETTLING_SEC) {
 				state = State.STANDING
 				standingStartNs = nowNs
-				lastSampleNs = 0L
-				prevTickTrackerNs.fill(0L)
+				captureHelper.resetTickStampsOnly()
 				LogManager.info("[ContinuousMount] Settling done -> STANDING (auto-locking upright pose)")
 			}
 			return
 		}
 
 		fillSkeletonTrackers(skeleton, trackerScratch)
-		var lHand = skeleton.leftHandTracker
-		var rHand = skeleton.rightHandTracker
+		if (!captureHelper.isTickReady200Hz(nowNs, trackerScratch, NUM_TRACKERS, head)) return
 
-		val elapsedNs = if (lastSampleNs == 0L) Long.MAX_VALUE else nowNs - lastSampleNs
-		if (elapsedNs < MIN_SAMPLE_INTERVAL_NS) return
+		captureHelper.resolveHands(skeleton, nowNs)
+		var lHand = captureHelper.resolvedHandL
+		var rHand = captureHelper.resolvedHandR
+		captureHelper.recordTickTimestamps(trackerScratch, NUM_TRACKERS, head, lHand, rHand, nowNs)
 
-		// Check packet arrival timestamps without allocating server?.allTrackers per tick
-		var hasAnyDataTick = false
-		var anyAdvanced = false
-		for (k in 0 until NUM_TRACKERS) {
-			val tr = trackerScratch[k] ?: continue
-			val tick = tr.lastDataTickNs
-			if (tick != 0L) {
-				hasAnyDataTick = true
-				if (tick != prevTickTrackerNs[k]) anyAdvanced = true
-			}
-		}
-		val headTick = head.lastDataTickNs
-		if (headTick != 0L) {
-			hasAnyDataTick = true
-			if (headTick != prevTickTrackerNs[NUM_TRACKERS]) anyAdvanced = true
-		}
-
-		val shouldSample = (lastSampleNs == 0L) ||
-			(elapsedNs >= HEARTBEAT_INTERVAL_NS) ||
-			(anyAdvanced || !hasAnyDataTick)
-		if (!shouldSample) return
-
-		// Resolve unassigned fallback controllers at most every 0.5 s to avoid 1000 Hz FastList alloc
-		if (lHand == null || rHand == null) {
-			val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
-			if (fbList != null) {
-				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
-				if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
-			} else {
-				if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
-				if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
-				if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
-					lastCtrlLookupNs = nowNs
-					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
-					if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
-				}
-				if (lHand == null) lHand = cachedFallbackL
-				if (rHand == null) rHand = cachedFallbackR
-			}
-		}
-
-		for (k in 0 until NUM_TRACKERS) {
-			prevTickTrackerNs[k] = trackerScratch[k]?.lastDataTickNs ?: 0L
-		}
-		prevTickTrackerNs[NUM_TRACKERS] = head.lastDataTickNs
-		prevTickTrackerNs[NUM_TRACKERS + 1] = lHand?.lastDataTickNs ?: 0L
-		prevTickTrackerNs[NUM_TRACKERS + 2] = rHand?.lastDataTickNs ?: 0L
-		lastSampleNs = nowNs
+		val scratchQRaw = captureHelper.scratchQRaw
+		val scratchARaw = captureHelper.scratchARaw
+		val scratchHmdPos = captureHelper.scratchHmdPos3
+		val scratchHmdRot = captureHelper.scratchHmdRot4
 
 		var mask = 0
 		for (k in 0 until NUM_TRACKERS) {
@@ -4023,59 +3713,51 @@ class ContinuousMountingCalibrator {
 				connectedFlags[k] = true
 				armsModePerTracker[k] = tr.resetsHandler.armsResetMode
 				val q = tr.getRawRotation()
-				scratchQRaw36[k * 4 + 0] = q.x
-				scratchQRaw36[k * 4 + 1] = q.y
-				scratchQRaw36[k * 4 + 2] = q.z
-				scratchQRaw36[k * 4 + 3] = q.w
+				scratchQRaw[k * 4 + 0] = q.x
+				scratchQRaw[k * 4 + 1] = q.y
+				scratchQRaw[k * 4 + 2] = q.z
+				scratchQRaw[k * 4 + 3] = q.w
 				val a = tr.getAcceleration()
-				scratchARaw27[k * 3 + 0] = a.x
-				scratchARaw27[k * 3 + 1] = a.y
-				scratchARaw27[k * 3 + 2] = a.z
+				scratchARaw[k * 3 + 0] = a.x
+				scratchARaw[k * 3 + 1] = a.y
+				scratchARaw[k * 3 + 2] = a.z
 			} else {
-				scratchQRaw36[k * 4 + 0] = 0f
-				scratchQRaw36[k * 4 + 1] = 0f
-				scratchQRaw36[k * 4 + 2] = 0f
-				scratchQRaw36[k * 4 + 3] = 1f
-				scratchARaw27[k * 3 + 0] = 0f
-				scratchARaw27[k * 3 + 1] = 0f
-				scratchARaw27[k * 3 + 2] = 0f
+				scratchQRaw[k * 4 + 0] = 0f
+				scratchQRaw[k * 4 + 1] = 0f
+				scratchQRaw[k * 4 + 2] = 0f
+				scratchQRaw[k * 4 + 3] = 1f
+				scratchARaw[k * 3 + 0] = 0f
+				scratchARaw[k * 3 + 1] = 0f
+				scratchARaw[k * 3 + 2] = 0f
 			}
 		}
 
-		scratchHmdPos3[0] = hpHead.x
-		scratchHmdPos3[1] = hpHead.y
-		scratchHmdPos3[2] = hpHead.z
-		scratchHmdRot4[0] = hqHead.x
-		scratchHmdRot4[1] = hqHead.y
-		scratchHmdRot4[2] = hqHead.z
-		scratchHmdRot4[3] = hqHead.w
+		scratchHmdPos[0] = hpHead.x
+		scratchHmdPos[1] = hpHead.y
+		scratchHmdPos[2] = hpHead.z
+		scratchHmdRot[0] = hqHead.x
+		scratchHmdRot[1] = hqHead.y
+		scratchHmdRot[2] = hqHead.z
+		scratchHmdRot[3] = hqHead.w
 
-		var handMask = 0
-		if (lHand != null && lHand.hasPosition && lHand.status.sendData) {
-			handMask = handMask or 1
-			val lp = lHand.position
-			scratchHandPos6[0] = lp.x
-			scratchHandPos6[1] = lp.y
-			scratchHandPos6[2] = lp.z
-		} else {
-			scratchHandPos6[0] = 0f
-			scratchHandPos6[1] = 0f
-			scratchHandPos6[2] = 0f
-		}
-		if (rHand != null && rHand.hasPosition && rHand.status.sendData) {
-			handMask = handMask or 2
-			val rp = rHand.position
-			scratchHandPos6[3] = rp.x
-			scratchHandPos6[4] = rp.y
-			scratchHandPos6[5] = rp.z
-		} else {
-			scratchHandPos6[3] = 0f
-			scratchHandPos6[4] = 0f
-			scratchHandPos6[5] = 0f
-		}
+		val hmL = captureHelper.packHand(lHand, isLeft = true, skeleton = skeleton, requireFinite = false, absentNeedReset = false)
+		val hmR = captureHelper.packHand(rHand, isLeft = false, skeleton = skeleton, requireFinite = false, absentNeedReset = false)
+		val hasL = (hmL and IkSkeletonCaptureHelper.HAND_BIT_POS) != 0
+		val hasR = (hmR and IkSkeletonCaptureHelper.HAND_BIT_POS) != 0
 
 		updateExpectedBodyHeightFromSkeleton(skeleton)
-		ingestSamplePrimitive(elapsedSec, mask, scratchQRaw36, scratchARaw27, scratchHmdPos3, scratchHmdRot4, handMask, scratchHandPos6)
+		ingestSamplePrimitive(
+			elapsedSec,
+			mask,
+			scratchQRaw,
+			scratchARaw,
+			scratchHmdPos,
+			scratchHmdRot,
+			hasL,
+			captureHelper.scratchHandPosL3,
+			hasR,
+			captureHelper.scratchHandPosR3,
+		)
 	}
 
 	private fun updateExpectedBodyHeightFromSkeleton(skeleton: HumanSkeleton) {
@@ -4123,12 +3805,27 @@ class ContinuousMountingCalibrator {
 				return
 			}
 		}
-		if (handMask != 0 && handPos6 != null && handPos6.size >= 6) {
-			System.arraycopy(handPos6, 0, scratchHandPos6, 0, 6)
+		val handPosL3 = captureHelper.scratchHandPosL3
+		val handPosR3 = captureHelper.scratchHandPosR3
+		val hasL = if (handPos6 != null && handPos6.size >= 6 && (handMask and 1) != 0) {
+			handPosL3[0] = handPos6[0]
+			handPosL3[1] = handPos6[1]
+			handPosL3[2] = handPos6[2]
+			true
 		} else {
-			scratchHandPos6.fill(0f)
+			handPosL3.fill(0f)
+			false
 		}
-		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, handMask, scratchHandPos6)
+		val hasR = if (handPos6 != null && handPos6.size >= 6 && (handMask and 2) != 0) {
+			handPosR3[0] = handPos6[3]
+			handPosR3[1] = handPos6[4]
+			handPosR3[2] = handPos6[5]
+			true
+		} else {
+			handPosR3.fill(0f)
+			false
+		}
+		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, hasL, handPosL3, hasR, handPosR3)
 	}
 
 	private fun ingestSamplePrimitive(
@@ -4138,8 +3835,10 @@ class ContinuousMountingCalibrator {
 		aRaw: FloatArray,
 		hmdPos: FloatArray,
 		hmdRot: FloatArray,
-		handMask: Int,
-		handPos6: FloatArray,
+		hasL: Boolean,
+		handPosL3: FloatArray,
+		hasR: Boolean,
+		handPosR3: FloatArray,
 	) {
 		if (state == State.STANDING) {
 			if (connectedMask == 0) return
@@ -4168,8 +3867,18 @@ class ContinuousMountingCalibrator {
 			System.arraycopy(aRaw, 0, stARaw!!, slot * 27, 27)
 			System.arraycopy(hmdPos, 0, stHp, slot * 3, 3)
 			System.arraycopy(hmdRot, 0, stHr, slot * 4, 4)
+			var handMask = 0
+			if (hasL) handMask = handMask or 1
+			if (hasR) handMask = handMask or 2
 			stHandMask!![slot] = handMask.toByte()
-			System.arraycopy(handPos6, 0, stHandPosLR!!, slot * 6, 6)
+			val stHl = stHandPosLR!!
+			val hlOff = slot * 6
+			stHl[hlOff + 0] = handPosL3[0]
+			stHl[hlOff + 1] = handPosL3[1]
+			stHl[hlOff + 2] = handPosL3[2]
+			stHl[hlOff + 3] = handPosR3[0]
+			stHl[hlOff + 4] = handPosR3[1]
+			stHl[hlOff + 5] = handPosR3[2]
 			stHmdYaw!![slot] = hy
 			stHY[slot] = hmdPos[1].toDouble()
 
@@ -4194,16 +3903,7 @@ class ContinuousMountingCalibrator {
 			val hasFullWin = winRefSlot >= 0 && dtWin >= STAND_WIN_MIN_SEC
 			if (winRefSlot >= 0 && dtWin > 1e-4) {
 				val hrOff = winRefSlot * 4
-				val hmdDeg = quatAngleDeg(
-					stHr[hrOff + 0].toDouble(),
-					stHr[hrOff + 1].toDouble(),
-					stHr[hrOff + 2].toDouble(),
-					stHr[hrOff + 3].toDouble(),
-					hmdRot[0].toDouble(),
-					hmdRot[1].toDouble(),
-					hmdRot[2].toDouble(),
-					hmdRot[3].toDouble(),
-				)
+				val hmdDeg = quatAngleDeg(stHr[hrOff + 0].toDouble(), stHr[hrOff + 1].toDouble(), stHr[hrOff + 2].toDouble(), stHr[hrOff + 3].toDouble(), hmdRot[0].toDouble(), hmdRot[1].toDouble(), hmdRot[2].toDouble(), hmdRot[3].toDouble())
 				hmdOmega = hmdDeg / dtWin
 				hmdVertSpeed = abs(hmdPos[1].toDouble() - stHp[winRefSlot * 3 + 1].toDouble()) / dtWin
 
@@ -4215,16 +3915,7 @@ class ContinuousMountingCalibrator {
 					if ((commonMask and (1 shl k)) == 0) continue
 					val qOff = k * 4
 					val rOff = qRefBase + qOff
-					val deg = quatAngleDeg(
-						stQ[rOff + 0].toDouble(),
-						stQ[rOff + 1].toDouble(),
-						stQ[rOff + 2].toDouble(),
-						stQ[rOff + 3].toDouble(),
-						qRaw[qOff + 0].toDouble(),
-						qRaw[qOff + 1].toDouble(),
-						qRaw[qOff + 2].toDouble(),
-						qRaw[qOff + 3].toDouble(),
-					)
+					val deg = quatAngleDeg(stQ[rOff + 0].toDouble(), stQ[rOff + 1].toDouble(), stQ[rOff + 2].toDouble(), stQ[rOff + 3].toDouble(), qRaw[qOff + 0].toDouble(), qRaw[qOff + 1].toDouble(), qRaw[qOff + 2].toDouble(), qRaw[qOff + 3].toDouble())
 					val rate = deg / dtWin
 					if (rate > imuOmegaMax) imuOmegaMax = rate
 				}
@@ -4352,7 +4043,7 @@ class ContinuousMountingCalibrator {
 		}
 
 		if (state == State.CAPTURING) {
-			appendCaptureFrame(tSec, connectedMask, qRaw, aRaw, hmdPos, hmdRot, handMask, handPos6)
+			appendCaptureFrame(tSec, connectedMask, qRaw, aRaw, hmdPos, hmdRot, hasL, handPosL3, hasR, handPosR3)
 		}
 	}
 
@@ -4363,22 +4054,13 @@ class ContinuousMountingCalibrator {
 		aRaw: FloatArray,
 		hmdPos: FloatArray,
 		hmdRot: FloatArray,
-		handMask: Int,
-		handPos6: FloatArray,
+		hasL: Boolean,
+		handPosL3: FloatArray,
+		hasR: Boolean,
+		handPosR3: FloatArray,
 	) {
-		ensureCaptureBuffers()
-		val idx = capCount
-		if (idx >= MAX_CAPTURE_FRAMES) return
-		if (idx >= capCapacity) ensureCaptureCapacity(idx + 1)
-		capTSec!![idx] = tSec
-		capConnMask!![idx] = connectedMask
-		System.arraycopy(qRaw, 0, capQRaw!!, idx * 36, 36)
-		System.arraycopy(aRaw, 0, capARaw!!, idx * 27, 27)
-		System.arraycopy(hmdPos, 0, capHmdPos!!, idx * 3, 3)
-		System.arraycopy(hmdRot, 0, capHmdRot!!, idx * 4, 4)
-		capHandMask!![idx] = handMask.toByte()
-		System.arraycopy(handPos6, 0, capHandPosLR!!, idx * 6, 6)
-		capCount = idx + 1
+		if (capBuf.count >= MAX_CAPTURE_FRAMES) return
+		capBuf.appendBitmask(tSec, connectedMask, hmdPos, hmdRot, qRaw, aRaw, hasL, handPosL3, hasR, handPosR3)
 		updateLiveTelemetry(tSec, connectedMask, qRaw, hmdPos, hmdRot)
 	}
 
@@ -4422,20 +4104,14 @@ class ContinuousMountingCalibrator {
 				val slot = (standHead + r) % STAND_BUF_CAP
 				if ((cArr[slot] and (1 shl k)) == 0) continue
 				val o = slot * 36 + k * 4
-				quatToMat3(
-					qArr[o + 0].toDouble(),
-					qArr[o + 1].toDouble(),
-					qArr[o + 2].toDouble(),
-					qArr[o + 3].toDouble(),
-					tmp,
-				)
+				quatToMat3(qArr[o + 0].toDouble(), qArr[o + 1].toDouble(), qArr[o + 2].toDouble(), qArr[o + 3].toDouble(), tmp, 0)
 				for (i in 0 until 9) mSum[i] += tmp[i]
 				cnt++
 			}
 			if (cnt > 0) {
-				val rMean = projectToSo3(mSum)
+				val rMean = IkMath.projectToSo3(mSum)
 				System.arraycopy(rMean, 0, rStandMats[k], 0, 9)
-				qRawStand[k] = mat3ToQuat(rMean)
+				qRawStand[k] = mat3ToQuat(rMean, 0)
 			} else {
 				rStandMats[k] = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 				qRawStand[k] = Quaternion.IDENTITY
@@ -4446,24 +4122,49 @@ class ContinuousMountingCalibrator {
 		val promotedCount = totalCount - relEnd
 		standLocked = true
 		state = State.CAPTURING
-		ensureCaptureBuffers()
+		capBuf.ensureAllocated()
+		val tmpQRaw = captureHelper.scratchQRaw
+		val tmpARaw = captureHelper.scratchARaw
+		val tmpHmdPos = captureHelper.scratchHmdPos3
+		val tmpHmdRot = captureHelper.scratchHmdRot4
+		val tmpHandL = captureHelper.scratchHandPosL3
+		val tmpHandR = captureHelper.scratchHandPosR3
 		for (r in relEnd until totalCount) {
-			if (capCount >= MAX_CAPTURE_FRAMES) break
+			if (capBuf.count >= MAX_CAPTURE_FRAMES) break
 			val slot = (standHead + r) % STAND_BUF_CAP
-			System.arraycopy(qArr, slot * 36, scratchQRaw36, 0, 36)
-			System.arraycopy(aArr, slot * 27, scratchARaw27, 0, 27)
-			System.arraycopy(hpArr, slot * 3, scratchHmdPos3, 0, 3)
-			System.arraycopy(hrArr, slot * 4, scratchHmdRot4, 0, 4)
-			System.arraycopy(hlArr, slot * 6, scratchHandPos6, 0, 6)
+			System.arraycopy(qArr, slot * 36, tmpQRaw, 0, 36)
+			System.arraycopy(aArr, slot * 27, tmpARaw, 0, 27)
+			System.arraycopy(hpArr, slot * 3, tmpHmdPos, 0, 3)
+			System.arraycopy(hrArr, slot * 4, tmpHmdRot, 0, 4)
+			val hm = hmArr[slot].toInt() and 0xFF
+			val hlSrc = slot * 6
+			val hasL = (hm and 1) != 0
+			val hasR = (hm and 2) != 0
+			if (hasL) {
+				tmpHandL[0] = hlArr[hlSrc + 0]
+				tmpHandL[1] = hlArr[hlSrc + 1]
+				tmpHandL[2] = hlArr[hlSrc + 2]
+			} else {
+				tmpHandL.fill(0f)
+			}
+			if (hasR) {
+				tmpHandR[0] = hlArr[hlSrc + 3]
+				tmpHandR[1] = hlArr[hlSrc + 4]
+				tmpHandR[2] = hlArr[hlSrc + 5]
+			} else {
+				tmpHandR.fill(0f)
+			}
 			appendCaptureFrame(
 				tArr[slot],
 				cArr[slot],
-				scratchQRaw36,
-				scratchARaw27,
-				scratchHmdPos3,
-				scratchHmdRot4,
-				hmArr[slot].toInt() and 0xFF,
-				scratchHandPos6,
+				tmpQRaw,
+				tmpARaw,
+				tmpHmdPos,
+				tmpHmdRot,
+				hasL,
+				tmpHandL,
+				hasR,
+				tmpHandR,
 			)
 		}
 		releaseStandBuffers()
@@ -4479,12 +4180,7 @@ class ContinuousMountingCalibrator {
 		hmdPos: FloatArray,
 		hmdRot: FloatArray,
 	) {
-		val hy = hmdYawRad(
-			hmdRot[0].toDouble(),
-			hmdRot[1].toDouble(),
-			hmdRot[2].toDouble(),
-			hmdRot[3].toDouble(),
-		)
+		val hy = hmdYawRad(hmdRot[0].toDouble(), hmdRot[1].toDouble(), hmdRot[2].toDouble(), hmdRot[3].toDouble())
 
 		// Time-based rolling HMD XZ speed (looks back >= 0.10..0.20 s regardless of 50..200 Hz rate!)
 		val slot = liveHistWrite % LIVE_HIST_CAP
@@ -4530,13 +4226,7 @@ class ContinuousMountingCalibrator {
 				continue
 			}
 			val o = k * 4
-			quatToMat3(
-				qRaw[o + 0].toDouble(),
-				qRaw[o + 1].toDouble(),
-				qRaw[o + 2].toDouble(),
-				qRaw[o + 3].toDouble(),
-				liveMatScratch,
-			)
+			quatToMat3(qRaw[o + 0].toDouble(), qRaw[o + 1].toDouble(), qRaw[o + 2].toDouble(), qRaw[o + 3].toDouble(), liveMatScratch, 0)
 			val rs = rStandMats[k]
 			val s10 = rs[3]
 			val s11 = rs[4]
@@ -4585,8 +4275,10 @@ class ContinuousMountingCalibrator {
 				var activeBoutOk = false
 				var activePlan = 0.0
 				if (boutPeakDeg[k] >= MIN_PEAK_TILT_DEG && boutActCnt[k] >= 5) {
-					val svd = svd2x2Scatter(boutSxx[k], boutSxz[k], boutSzz[k])
-					activePlan = svd[2]
+					IkMath.svd2x2ScatterInto(boutSxx[k], boutSxz[k], boutSzz[k], liveSvdScratch)
+					val lam1 = liveSvdScratch[2]
+					val lam2 = liveSvdScratch[3]
+					activePlan = if (lam1 > 1e-12) sqrt(lam1) / max(sqrt(lam2), 1e-6) else 0.0
 					val sCnt = boutSignCnt[k]
 					val signNorm = if (sCnt > 0) hypot(boutSignX[k] / sCnt, boutSignZ[k] / sCnt) else 0.0
 					val rmsTilt = sqrt(max(0.0, (boutSxx[k] + boutSzz[k]) / boutActCnt[k]))
@@ -4597,14 +4289,17 @@ class ContinuousMountingCalibrator {
 				liveConfident[k] = latchedConfident[k] || activeBoutOk
 			} else {
 				if (boutPeakDeg[k] >= MIN_PEAK_TILT_DEG && boutActCnt[k] >= 5) {
-					val svd = svd2x2Scatter(boutSxx[k], boutSxz[k], boutSzz[k])
+					IkMath.svd2x2ScatterInto(boutSxx[k], boutSxz[k], boutSzz[k], liveSvdScratch)
+					val lam1 = liveSvdScratch[2]
+					val lam2 = liveSvdScratch[3]
+					val boutPlan = if (lam1 > 1e-12) sqrt(lam1) / max(sqrt(lam2), 1e-6) else 0.0
 					val sCnt = boutSignCnt[k]
 					val signNorm = if (sCnt > 0) hypot(boutSignX[k] / sCnt, boutSignZ[k] / sCnt) else 0.0
 					val rmsTilt = sqrt(max(0.0, (boutSxx[k] + boutSzz[k]) / boutActCnt[k]))
 					val signClear = sCnt > 0 && signNorm >= max(0.08, 0.25 * rmsTilt)
-					if (svd[2] >= MIN_PLANARITY && signClear) {
+					if (boutPlan >= MIN_PLANARITY && signClear) {
 						latchedConfident[k] = true
-						if (svd[2] > latchedPlanarity[k]) latchedPlanarity[k] = svd[2]
+						if (boutPlan > latchedPlanarity[k]) latchedPlanarity[k] = boutPlan
 					}
 				}
 				boutSxx[k] = 0.0
@@ -4645,15 +4340,17 @@ class ContinuousMountingCalibrator {
 		hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
 	): SolveOutcome {
 		val wasLocked = standLocked
-		val nCap = capCount
-		val tArr = capTSec
-		val connArr = capConnMask
-		val qRawArr = capQRaw
-		val aRawArr = capARaw
-		val hmdPosArr = capHmdPos
-		val hmdRotArr = capHmdRot
-		val handMaskArr = capHandMask
-		val handPosArr = capHandPosLR
+		val nCap = capBuf.count
+		val tArr = capBuf.tSec
+		val connArr = capBuf.connMask
+		val qRawArr = capBuf.qRaw
+		val aRawArr = capBuf.aRaw
+		val hmdPosArr = capBuf.hmdPos
+		val hmdRotArr = capBuf.hmdRot
+		val hasHandLArr = capBuf.hasHandL
+		val handPosLArr = capBuf.handPosL
+		val hasHandRArr = capBuf.hasHandR
+		val handPosRArr = capBuf.handPosR
 
 		val rStandCopy = Array(NUM_TRACKERS) { k -> rStandMats[k].copyOf() }
 		val qStandCopy = Array(NUM_TRACKERS) { k -> qRawStand[k] }
@@ -4667,8 +4364,7 @@ class ContinuousMountingCalibrator {
 		state = State.IDLE
 		standLocked = false
 		lastElapsedSec = 0.0
-		cachedFallbackL = null
-		cachedFallbackR = null
+		captureHelper.resetTiming()
 
 		val totalConnected = connCopy.count { it }
 		if (!wasLocked || nCap < 3 || tArr == null || connArr == null || qRawArr == null || aRawArr == null || hmdPosArr == null || hmdRotArr == null || totalConnected == 0) {
@@ -4713,8 +4409,10 @@ class ContinuousMountingCalibrator {
 			yStand = yStand,
 			connCopy = connCopy,
 			armsCopy = armsCopy,
-			handMaskArr = handMaskArr,
-			handPosArr = handPosArr,
+			hasHandL = hasHandLArr,
+			handPosL = handPosLArr,
+			hasHandR = hasHandRArr,
+			handPosR = handPosRArr,
 			uNomPriors = uNomPriors,
 			usingLearnedU = usingLearnedU,
 			torsoAndArmBoutFallback = false,

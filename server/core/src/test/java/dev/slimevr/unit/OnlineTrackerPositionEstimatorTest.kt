@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -234,7 +235,7 @@ class OnlineTrackerPositionEstimatorTest {
 			val r = DoubleArray(81)
 			val qa = qAdjList[i]
 			for (j in 0 until 9) {
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(
+				IkMath.quatToMat3(
 					Quaternion(qa[j * 4 + 3], qa[j * 4 + 0], qa[j * 4 + 1], qa[j * 4 + 2]),
 					r,
 					j * 9,
@@ -246,7 +247,7 @@ class OnlineTrackerPositionEstimatorTest {
 			val r = DoubleArray(81)
 			val qr = qRawList[i]
 			for (j in 0 until 9) {
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(
+				IkMath.quatToMat3(
 					Quaternion(qr[j * 4 + 3], qr[j * 4 + 0], qr[j * 4 + 1], qr[j * 4 + 2]),
 					r,
 					j * 9,
@@ -895,7 +896,7 @@ class OnlineTrackerPositionEstimatorTest {
 				val yaw = 0.55 * sin(2.4 * t + phase)
 				val pitch = 0.20 * cos(1.7 * t + phase)
 				val q = EulerAngles(EulerOrder.YZX, pitch.toFloat(), yaw.toFloat(), 0f).toQuaternion().unit()
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, j * 9)
+				IkMath.quatToMat3(q, rOut, j * 9)
 				aOut[j * 3 + 0] = 1.8 * sin(4.2 * t + phase)
 				aOut[j * 3 + 1] = 0.6 * cos(3.1 * t + phase)
 				aOut[j * 3 + 2] = 1.4 * cos(3.7 * t + phase)
@@ -926,7 +927,7 @@ class OnlineTrackerPositionEstimatorTest {
 		val aBogus = DoubleArray(27) { 28.0 }
 		val rBogus = DoubleArray(81)
 		val qBogus = EulerAngles(EulerOrder.YZX, 1.1f, -2.2f, 0.7f).toQuaternion().unit()
-		for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qBogus, rBogus, j * 9)
+		for (j in 0 until 9) IkMath.quatToMat3(qBogus, rBogus, j * 9)
 		val pBogus = doubleArrayOf(9.0, 0.2, -9.0)
 
 		// 1. Warm up both SVF4 (1.5 s) and CoM (2.0 s) on fresh trajectory
@@ -1138,7 +1139,7 @@ class OnlineTrackerPositionEstimatorTest {
 					nextGaussApprox(0.015).toFloat(),
 					nextGaussApprox(0.015).toFloat(),
 				).toQuaternion().unit()
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rNoise, j * 9)
+				IkMath.quatToMat3(q, rNoise, j * 9)
 				aNoise[j * 3 + 0] = nextGaussApprox(0.08)
 				aNoise[j * 3 + 1] = nextGaussApprox(0.08)
 				aNoise[j * 3 + 2] = nextGaussApprox(0.08)
@@ -1466,14 +1467,14 @@ class OnlineTrackerPositionEstimatorTest {
 			for (k in 0 until 9) {
 				if (k == 8) {
 					// Leave R_UA stationary so minEig < 2.0 tests automatic anat_cold fallback!
-					OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rOut, k * 9)
+					IkMath.quatToMat3(Quaternion.IDENTITY, rOut, k * 9)
 					continue
 				}
 				val rx = 0.55 * sin(2.6 * tS + k * 0.31)
 				val ry = 0.55 * cos(3.0 * tS + k * 0.47)
 				val rz = 0.55 * sin(3.6 * tS + k * 0.63)
 				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, k * 9)
+				IkMath.quatToMat3(q, rOut, k * 9)
 			}
 			pOut.fill(0.0)
 			for (ed in OnlineTrackerPositionEstimator.EDGES) {
@@ -1698,7 +1699,7 @@ class OnlineTrackerPositionEstimatorTest {
 					5 -> qSh
 					else -> qHip
 				}
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qk, rAdj, k * 9)
+				IkMath.quatToMat3(qk, rAdj, k * 9)
 			}
 			// Rigidly couple edge 4 (L_TH -> L_SH) via angular difference so BCLS minEig climbs cleanly
 			val qThNext = Quaternion.fromRotationVector(0.55f * kotlin.math.sin(3.0 * (t + 1e-3)).toFloat(), 0.35f * kotlin.math.cos(2.3 * (t + 1e-3)).toFloat(), 0.25f * kotlin.math.sin(4.1 * (t + 1e-3)).toFloat()).unit()
@@ -1709,10 +1710,10 @@ class OnlineTrackerPositionEstimatorTest {
 			val rThM = DoubleArray(9)
 			val rShP = DoubleArray(9)
 			val rShM = DoubleArray(9)
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qThNext, rThP, 0)
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qThPrev, rThM, 0)
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qShNext, rShP, 0)
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qShPrev, rShM, 0)
+			IkMath.quatToMat3(qThNext, rThP, 0)
+			IkMath.quatToMat3(qThPrev, rThM, 0)
+			IkMath.quatToMat3(qShNext, rShP, 0)
+			IkMath.quatToMat3(qShPrev, rShM, 0)
 			val inv2 = 1.0 / (1e-3 * 1e-3)
 			val u4True = trueU[4]
 			for (row in 0 until 3) {
@@ -1773,7 +1774,7 @@ class OnlineTrackerPositionEstimatorTest {
 		val aClean = DoubleArray(27)
 		val rClean = DoubleArray(81)
 		for (k in 0 until 9) {
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rClean, k * 9)
+			IkMath.quatToMat3(Quaternion.IDENTITY, rClean, k * 9)
 		}
 		val pClean = doubleArrayOf(0.0, 1.65, 0.0)
 		for (step in 0 until 200) {
@@ -1926,7 +1927,7 @@ class OnlineTrackerPositionEstimatorTest {
 					5, 6 -> qSh
 					else -> Quaternion.IDENTITY
 				}
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qk, rSyn, i * 81 + k * 9)
+				IkMath.quatToMat3(qk, rSyn, i * 81 + k * 9)
 			}
 			for (leg in 0 until 2) {
 				val e = 4 + leg

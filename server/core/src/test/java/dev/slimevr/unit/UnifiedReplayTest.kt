@@ -4,6 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -165,8 +166,8 @@ class UnifiedReplayTest {
 				val o = base + 120 + j * 48
 				val qr = Quaternion(bb.getFloat(o + 12), bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8))
 				val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24))
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qr, rRawAll[k], j * 9)
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qa, rAdjAll[k], j * 9)
+				IkMath.quatToMat3(qr, rRawAll[k], j * 9)
+				IkMath.quatToMat3(qa, rAdjAll[k], j * 9)
 				aRawAll[k][j * 3 + 0] = bb.getFloat(o + 32).toDouble()
 				aRawAll[k][j * 3 + 1] = bb.getFloat(o + 36).toDouble()
 				aRawAll[k][j * 3 + 2] = bb.getFloat(o + 40).toDouble()
@@ -213,6 +214,8 @@ class UnifiedReplayTest {
 		var ahCycles = 0
 		val qImuArr = Array(9) { Quaternion.IDENTITY }
 		val phArr = DoubleArray(3)
+		val propQRaw36 = FloatArray(36)
+		val propARaw27 = FloatArray(27)
 		var last5T = tArr[0]
 		var last25T = tArr[0]
 		var lastAhT = tArr[0]
@@ -265,10 +268,17 @@ class UnifiedReplayTest {
 			if (push25) {
 				last25T = tArr[k]
 				if (k < 4500) {
-					propCal.addDirectSample(
-						tArr[k] - tArr[0], phArr[0], phArr[1], phArr[2],
-						qh, qImuArr[0], qImuArr[1], qImuArr[2], qImuArr[3], qImuArr[4], qImuArr[5], qImuArr[6],
-					)
+					for (j in 0 until 9) {
+						val o = base + 120 + j * 48
+						propQRaw36[j * 4 + 0] = bb.getFloat(o + 0)
+						propQRaw36[j * 4 + 1] = bb.getFloat(o + 4)
+						propQRaw36[j * 4 + 2] = bb.getFloat(o + 8)
+						propQRaw36[j * 4 + 3] = bb.getFloat(o + 12)
+						propARaw27[j * 3 + 0] = bb.getFloat(o + 32)
+						propARaw27[j * 3 + 1] = bb.getFloat(o + 36)
+						propARaw27[j * 3 + 2] = bb.getFloat(o + 40)
+					}
+					propCal.addDirectSampleV2(tArr[k] - tArr[0], 0x1FF, phArr[0], phArr[1], phArr[2], qh, propQRaw36, propARaw27)
 				}
 			}
 			ah.ingestDirect5HzAnd25Hz(qImuArr, ph, qh, plh, qlh, prh, qrh, push5, push25, dt)

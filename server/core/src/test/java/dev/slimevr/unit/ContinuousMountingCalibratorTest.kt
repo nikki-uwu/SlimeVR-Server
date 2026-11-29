@@ -180,7 +180,7 @@ class ContinuousMountingCalibratorTest {
 				DoubleArray(9).also {
 					val o = j * 4
 					val q = sess.qRaw[idx[m]]
-					ContinuousMountingCalibrator.quatToMat3(
+					IkMath.quatToMat3(
 						q[o].toDouble(),
 						q[o + 1].toDouble(),
 						q[o + 2].toDouble(),
@@ -195,7 +195,7 @@ class ContinuousMountingCalibratorTest {
 				DoubleArray(9).also {
 					val o = j * 4
 					val q = sess.qAdj[idx[m]]
-					ContinuousMountingCalibrator.quatToMat3(
+					IkMath.quatToMat3(
 						q[o].toDouble(),
 						q[o + 1].toDouble(),
 						q[o + 2].toDouble(),
@@ -231,7 +231,7 @@ class ContinuousMountingCalibratorTest {
 				val rm = mul3(mul3(transpose3(rRawMats[m][j]), yInv), rAdjMats[m][j])
 				rmList.add(rm)
 			}
-			rmGt[j] = ContinuousMountingCalibrator.meanRotationSo3(rmList)
+			rmGt[j] = IkMath.meanRotationSo3(rmList)
 		}
 		return rmGt
 	}
@@ -244,7 +244,7 @@ class ContinuousMountingCalibratorTest {
 		val errs = DoubleArray(9)
 		for (k in 0 until 9) {
 			val rStand = DoubleArray(9)
-			ContinuousMountingCalibrator.quatToMat3(
+			IkMath.quatToMat3(
 				qRawStand[k].x.toDouble(),
 				qRawStand[k].y.toDouble(),
 				qRawStand[k].z.toDouble(),
@@ -253,7 +253,7 @@ class ContinuousMountingCalibratorTest {
 			)
 			val rmEst = mul3(transpose3(rStand), rotYMat(-phiRad[k]))
 			val d = mul3(transpose3(rmGt[k]), rmEst)
-			errs[k] = ContinuousMountingCalibrator.wrapDeg(atan2(d[2] - d[6], d[0] + d[8]) * RAD_TO_DEG)
+			errs[k] = IkMath.wrapDeg(atan2(d[2] - d[6], d[0] + d[8]) * RAD_TO_DEG)
 		}
 		return errs
 	}
@@ -476,12 +476,12 @@ class ContinuousMountingCalibratorTest {
 		// Find exact standing R_stand to compute true thigh tilt so we feed ONLY shallow frames (th_tilt <= 25 deg)!
 		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
 		val rStand = Array(9) { k ->
-			ContinuousMountingCalibrator.meanRotationSo3(
+			IkMath.meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
 						val q = sess.qRaw[idx]
-						ContinuousMountingCalibrator.quatToMat3(
+						IkMath.quatToMat3(
 							q[o].toDouble(),
 							q[o + 1].toDouble(),
 							q[o + 2].toDouble(),
@@ -523,7 +523,7 @@ class ContinuousMountingCalibratorTest {
 			for (k in intArrayOf(3, 4)) {
 				val o = k * 4
 				val q = sess.qRaw[idx]
-				ContinuousMountingCalibrator.quatToMat3(
+				IkMath.quatToMat3(
 					q[o].toDouble(),
 					q[o + 1].toDouble(),
 					q[o + 2].toDouble(),
@@ -587,12 +587,12 @@ class ContinuousMountingCalibratorTest {
 		// (ZERO yaw reset between squat and walk; mean_leg_r ~ 0.876 >= 0.85 -> svf_band_ok = true)
 		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
 		val rStandGt = Array(9) { k ->
-			ContinuousMountingCalibrator.meanRotationSo3(
+			IkMath.meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
 						val q = sess.qRaw[idx]
-						ContinuousMountingCalibrator.quatToMat3(
+						IkMath.quatToMat3(
 							q[o].toDouble(),
 							q[o + 1].toDouble(),
 							q[o + 2].toDouble(),
@@ -627,7 +627,7 @@ class ContinuousMountingCalibratorTest {
 				for (k in 0 until 9) {
 					if (bowDeg[k] != 0.0) {
 						val o = k * 4
-						ContinuousMountingCalibrator.quatToMat3(
+						IkMath.quatToMat3(
 							qMod[o].toDouble(),
 							qMod[o + 1].toDouble(),
 							qMod[o + 2].toDouble(),
@@ -639,7 +639,7 @@ class ContinuousMountingCalibratorTest {
 						val dRw = mul3(rTmp, transpose3(rStandGt[k]))
 						val dRwBow = mul3(mul3(rotYMat(bRad), dRw), rotYMat(-bRad))
 						val rBow = mul3(dRwBow, rStandGt[k])
-						val qb = ContinuousMountingCalibrator.mat3ToQuat(rBow)
+						val qb = IkMath.mat3ToQuat(rBow)
 						qMod[o + 0] = qb.x
 						qMod[o + 1] = qb.y
 						qMod[o + 2] = qb.z
@@ -678,7 +678,7 @@ class ContinuousMountingCalibratorTest {
 		val bow25 = doubleArrayOf(0.0, 0.0, 0.0, +25.0, -25.0, +25.0, -25.0, 0.0, 0.0)
 		val bowOut = runCase(bow25)
 		val bowPhiPre = DoubleArray(9) { k ->
-			ContinuousMountingCalibrator.wrapRad(bowOut.phiRad[k] - bowOut.mermaidDeltaDeg[k] * DEG_TO_RAD)
+			IkMath.wrapRad(bowOut.phiRad[k] - bowOut.mermaidDeltaDeg[k] * DEG_TO_RAD)
 		}
 		val preErrs = evalYawErrDeg(bowPhiPre, bowOut.qRawStand, rmGt)
 		val postErrs = evalYawErrDeg(bowOut.phiRad, bowOut.qRawStand, rmGt)
@@ -853,12 +853,12 @@ class ContinuousMountingCalibratorTest {
 
 		val standIdx = fullAll.t.indices.filter { fullAll.t[it] in 137.4..138.8 }
 		val rStandGt = Array(9) { k ->
-			ContinuousMountingCalibrator.meanRotationSo3(
+			IkMath.meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
 						val q = fullAll.qRaw[idx]
-						ContinuousMountingCalibrator.quatToMat3(
+						IkMath.quatToMat3(
 							q[o].toDouble(),
 							q[o + 1].toDouble(),
 							q[o + 2].toDouble(),
@@ -890,7 +890,7 @@ class ContinuousMountingCalibratorTest {
 				for (k in 0 until 9) {
 					if (bowDeg[k] != 0.0) {
 						val o = k * 4
-						ContinuousMountingCalibrator.quatToMat3(
+						IkMath.quatToMat3(
 							qMod[o].toDouble(),
 							qMod[o + 1].toDouble(),
 							qMod[o + 2].toDouble(),
@@ -901,7 +901,7 @@ class ContinuousMountingCalibratorTest {
 						val dRw = mul3(rTmp, transpose3(rStandGt[k]))
 						val dRwBow = mul3(mul3(rotYMat(bRad), dRw), rotYMat(-bRad))
 						val rBow = mul3(dRwBow, rStandGt[k])
-						val qb = ContinuousMountingCalibrator.mat3ToQuat(rBow)
+						val qb = IkMath.mat3ToQuat(rBow)
 						qMod[o + 0] = qb.x
 						qMod[o + 1] = qb.y
 						qMod[o + 2] = qb.z
@@ -934,7 +934,7 @@ class ContinuousMountingCalibratorTest {
 
 		val bow25 = doubleArrayOf(0.0, 0.0, 0.0, +25.0, -25.0, +25.0, -25.0, 0.0, 0.0)
 		val bowOut = runCase162(bow25)
-		val bowPhiPre = DoubleArray(9) { k -> ContinuousMountingCalibrator.wrapRad(bowOut.phiRad[k] - bowOut.mermaidDeltaDeg[k] * DEG_TO_RAD) }
+		val bowPhiPre = DoubleArray(9) { k -> IkMath.wrapRad(bowOut.phiRad[k] - bowOut.mermaidDeltaDeg[k] * DEG_TO_RAD) }
 		val preErrs = evalYawErrDeg(bowPhiPre, bowOut.qRawStand, rmGt)
 		val postErrs = evalYawErrDeg(bowOut.phiRad, bowOut.qRawStand, rmGt)
 		val preThighMae = 0.5 * (abs(preErrs[3]) + abs(preErrs[4]))
@@ -1172,7 +1172,7 @@ class ContinuousMountingCalibratorTest {
 					}
 					// Physical sensor rotation: R_raw = Ry(drift_k) * Rx(segPitch_k) * Rm_true^T
 					val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
-					imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -1203,8 +1203,8 @@ class ContinuousMountingCalibratorTest {
 		val coldMaxMountErr = coldMountErrs.maxOf { abs(it) }
 		assertTrue(coldMaxMountErr < 2.0, "Cold side-glance max mount error must be < 2 deg, got $coldMaxMountErr (${coldMountErrs.toList()})")
 		for (k in 0 until 9) {
-			imusCold[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
-			val yPredDeg = ContinuousMountingCalibrator.hmdYawRad(imusCold[k].getRotation()) * RAD_TO_DEG
+			imusCold[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
+			val yPredDeg = IkMath.hmdYawRad(imusCold[k].getRotation()) * RAD_TO_DEG
 			assertTrue(abs(yPredDeg) < 2.0, "Cold body yaw[$k] must stay dead-straight (< 2 deg), got $yPredDeg deg")
 		}
 
@@ -1213,7 +1213,7 @@ class ContinuousMountingCalibratorTest {
 		val (headCal, imusCal) = pairCal
 		headCal.position = Vector3(0f, 1.65f, 0f)
 		headCal.setRotation(EulerAngles(EulerOrder.YZX, 0f, (25.0 * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
-		for (k in 0 until 9) imusCal[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
+		for (k in 0 until 9) imusCal[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
 		skelCal.resetTrackersFull("junit_drifted_25")
 
 		val calWarm = ContinuousMountingCalibrator()
@@ -1233,8 +1233,8 @@ class ContinuousMountingCalibratorTest {
 		val warmMaxMountErr = warmMountErrs.maxOf { abs(it) }
 		assertTrue(warmMaxMountErr < 2.0, "Drifted-remount side-glance max mount error must be < 2 deg, got $warmMaxMountErr (${warmMountErrs.toList()})")
 		for (k in 0 until 9) {
-			imusCal[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
-			val yPredDeg = ContinuousMountingCalibrator.hmdYawRad(imusCal[k].getRotation()) * RAD_TO_DEG
+			imusCal[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
+			val yPredDeg = IkMath.hmdYawRad(imusCal[k].getRotation()) * RAD_TO_DEG
 			assertTrue(abs(yPredDeg) < 1.5, "Auto-mount must clear +25 deg stale drift and NOT snap toward +35/-42 deg glances, got $yPredDeg deg")
 		}
 
@@ -1266,7 +1266,7 @@ class ContinuousMountingCalibratorTest {
 					}
 					// R_raw = Ry(drift_k) * Ry(bodyYaw) * Rx(segPitch_k) * Rm_true^T
 					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotXMat(segPitchRad), rmTrueT[k])))
-					imusTurn[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imusTurn[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imusTurn[k].setAcceleration(Vector3.NULL)
 				}
 				calTurn.tickFromSkeleton(skelTurn, (t * 1e9).toLong())
@@ -1326,7 +1326,7 @@ class ContinuousMountingCalibratorTest {
 			sess.qAdj[initIdx][2 * 4 + 1],
 			sess.qAdj[initIdx][2 * 4 + 2],
 		).unit()
-		val torsoYawPreRc1 = ContinuousMountingCalibrator.hmdYawRad(chQAdjInit).toFloat()
+		val torsoYawPreRc1 = IkMath.hmdYawRad(chQAdjInit).toFloat()
 		head.position = Vector3(sess.hmdPos[initIdx][0], sess.hmdPos[initIdx][1], sess.hmdPos[initIdx][2])
 		head.setRotation(EulerAngles(EulerOrder.YZX, 0f, torsoYawPreRc1, 0f).toQuaternion().unit())
 		for (k in 0 until 9) {
@@ -1353,13 +1353,13 @@ class ContinuousMountingCalibratorTest {
 		}
 
 		// Record chest yaw immediately before Stop so we verify ZERO +42 deg / -11 deg Stop snap
-		val chYawBeforeStop = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val chYawBeforeStop = IkMath.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
 		val out = cal.stopAndApply(skel)
 		assertTrue(out.valid)
 		assertEquals(9, out.result.appliedCount, "All 9 trackers must lock cleanly on 120851 rc=1")
-		val chYawAtStop = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
-		val stopJumpDeg = abs(ContinuousMountingCalibrator.wrapDeg(chYawAtStop - chYawBeforeStop))
-		val distFromStopGlanceDeg = abs(ContinuousMountingCalibrator.wrapDeg(chYawAtStop - (-147.0)))
+		val chYawAtStop = IkMath.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val stopJumpDeg = abs(IkMath.wrapDeg(chYawAtStop - chYawBeforeStop))
+		val distFromStopGlanceDeg = abs(IkMath.wrapDeg(chYawAtStop - (-147.0)))
 		assertTrue(distFromStopGlanceDeg > 35.0, "stopAndApply must not snap toward -147 deg Stop glance (chAtStop=$chYawAtStop deg)")
 		assertTrue(stopJumpDeg < 5.0, "stopAndApply should stay aligned near forward without +42/-11 deg snap (jump=$stopJumpDeg deg)")
 		// Without dhy smearing, CHEST/WAIST/HIP planarity jumps from ~16-20 to > 50!
@@ -1373,18 +1373,18 @@ class ContinuousMountingCalibratorTest {
 			val qo = k * 4
 			imus[k].setRotation(Quaternion(sess.qRaw[postIdx][qo + 3], sess.qRaw[postIdx][qo], sess.qRaw[postIdx][qo + 1], sess.qRaw[postIdx][qo + 2]).unit())
 		}
-		val hYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(
+		val hYawPostDeg = IkMath.hmdYawRad(
 			Quaternion(sess.hmdRot[postIdx][3], sess.hmdRot[postIdx][0], sess.hmdRot[postIdx][1], sess.hmdRot[postIdx][2]).unit(),
 		) *
 			RAD_TO_DEG
-		val chYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
-		val hpYawPostDeg = ContinuousMountingCalibrator.hmdYawRad(imus[0].getRotation()) * RAD_TO_DEG
-		val chOff = ContinuousMountingCalibrator.wrapDeg(chYawPostDeg - hYawPostDeg)
-		val hpOff = ContinuousMountingCalibrator.wrapDeg(hpYawPostDeg - hYawPostDeg)
+		val chYawPostDeg = IkMath.hmdYawRad(imus[2].getRotation()) * RAD_TO_DEG
+		val hpYawPostDeg = IkMath.hmdYawRad(imus[0].getRotation()) * RAD_TO_DEG
+		val chOff = IkMath.wrapDeg(chYawPostDeg - hYawPostDeg)
+		val hpOff = IkMath.wrapDeg(hpYawPostDeg - hYawPostDeg)
 		println("[120851 rc=1 Fixed] yawStand=${"%.2f".format(out.hmdYawStandRad * RAD_TO_DEG)} deg, planarity[0..2]=${"%.1f".format(out.planarity[0])}/${"%.1f".format(out.planarity[1])}/${"%.1f".format(out.planarity[2])}, stopJump=${"%.2f".format(stopJumpDeg)} deg, chOff=${"%.2f".format(chOff)} deg, hpOff=${"%.2f".format(hpOff)} deg")
 		assertTrue(abs(chOff) < 2.0, "CHEST must face forward after Stop (< 2.0 deg), got $chOff deg")
 		assertTrue(abs(hpOff) < 3.5, "HIP must stay near forward after Stop (< 3.5 deg), got $hpOff deg")
-		assertTrue(abs(ContinuousMountingCalibrator.wrapDeg(hpOff - chOff)) < 3.0, "HIP and CHEST headings must align closely (< 3 deg), got diff=${ContinuousMountingCalibrator.wrapDeg(hpOff - chOff)} deg")
+		assertTrue(abs(IkMath.wrapDeg(hpOff - chOff)) < 3.0, "HIP and CHEST headings must align closely (< 3 deg), got diff=${IkMath.wrapDeg(hpOff - chOff)} deg")
 	}
 
 	@Test
@@ -1592,7 +1592,7 @@ class ContinuousMountingCalibratorTest {
 						else -> rUaR
 					}
 					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
-					imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k]!!.setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -1699,7 +1699,7 @@ class ContinuousMountingCalibratorTest {
 					else -> rUa
 				}
 				val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
-				imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+				imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 				imus[k]!!.setAcceleration(Vector3.NULL)
 			}
 			cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -1768,7 +1768,7 @@ class ContinuousMountingCalibratorTest {
 						else -> rotXMat(armP * DEG_TO_RAD)
 					}
 					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
-					imus[k]!!.setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k]!!.setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -1991,7 +1991,7 @@ class ContinuousMountingCalibratorTest {
 						else -> (-0.7 * tpDeg * DEG_TO_RAD)
 					}
 					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotX(segP), rmTrueT[k])))
-					imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -2022,9 +2022,9 @@ class ContinuousMountingCalibratorTest {
 		assertTrue(mntErr < 2.0, "Mount error must stay < 2 deg despite StandLock/Squat glances, got $mntErr")
 		for (k in 0 until 9) {
 			val rStandRaw = mul3(driftMat[k], mul3(bodyRot, rmTrueT[k]))
-			imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rStandRaw))
-			val yawDeg = ContinuousMountingCalibrator.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
-			val errDeg = abs(ContinuousMountingCalibrator.wrapDeg(yawDeg - bodyYawDeg))
+			imus[k].setRotation(IkMath.mat3ToQuat(rStandRaw))
+			val yawDeg = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
+			val errDeg = abs(IkMath.wrapDeg(yawDeg - bodyYawDeg))
 			assertTrue(errDeg < 2.0, "Tracker[$k] post-apply forward heading must stay < 2.0 deg from +25 deg, got $errDeg deg")
 		}
 
@@ -2054,14 +2054,14 @@ class ContinuousMountingCalibratorTest {
 			val sinT = DoubleArray(3)
 			val cosT = DoubleArray(3)
 			for (idx in evalIdx) {
-				val hy = ContinuousMountingCalibrator.hmdYawRad(
+				val hy = IkMath.hmdYawRad(
 					Quaternion(sl.hmdRot[idx][3], sl.hmdRot[idx][0], sl.hmdRot[idx][1], sl.hmdRot[idx][2]).unit(),
 				)
 				for (k in 0..2) {
 					val qo = k * 4
 					i02[k].setRotation(Quaternion(sl.qRaw[idx][qo + 3], sl.qRaw[idx][qo], sl.qRaw[idx][qo + 1], sl.qRaw[idx][qo + 2]).unit())
-					val tkYaw = ContinuousMountingCalibrator.hmdYawRad(i02[k].getRotation())
-					val d = ContinuousMountingCalibrator.wrapRad(tkYaw - hy)
+					val tkYaw = IkMath.hmdYawRad(i02[k].getRotation())
+					val d = IkMath.wrapRad(tkYaw - hy)
 					sinT[k] += sin(d)
 					cosT[k] += cos(d)
 				}
@@ -2097,12 +2097,12 @@ class ContinuousMountingCalibratorTest {
 		head.position = Vector3(0f, 1.65f, 0f)
 		head.setRotation(EulerAngles(EulerOrder.YZX, 0f, (20.0 * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
 		for (k in 0 until 9) {
-			imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
+			imus[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
 		}
 		skel.resetTrackersFull("drifted_tap_detection")
 		for (k in 0..2) {
 			assertTrue(imus[k].resetsHandler.hasResetApplied && !imus[k].needReset)
-			val preYaw = ContinuousMountingCalibrator.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
+			val preYaw = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
 			assertTrue(abs(preYaw - 20.0) < 0.5, "Precondition: drifted TapDetection yaw must be +20 deg, got $preYaw")
 		}
 
@@ -2126,7 +2126,7 @@ class ContinuousMountingCalibratorTest {
 						else -> (-0.7 * tp * DEG_TO_RAD)
 					}
 					val rRaw = mul3(driftMat[k], mul3(rotX(segP), rmTrueT[k]))
-					imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -2142,8 +2142,8 @@ class ContinuousMountingCalibratorTest {
 		assertTrue(out.valid)
 		assertEquals(9, out.result.appliedCount)
 		for (k in 0 until 9) {
-			imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(standRaw[k]))
-			val postYawDeg = ContinuousMountingCalibrator.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
+			imus[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
+			val postYawDeg = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
 			assertTrue(abs(postYawDeg) < 2.0, "Second Auto-Mount MUST clear +20 deg stale drift on tracker[$k], got $postYawDeg deg")
 		}
 	}
@@ -2194,7 +2194,7 @@ class ContinuousMountingCalibratorTest {
 						else -> (-31.0 * s * DEG_TO_RAD)
 					}
 					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotX(segP), rmTrueT[k])))
-					imusS[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imusS[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imusS[k].setAcceleration(Vector3.NULL)
 				}
 				calS.tickFromSkeleton(skelS, (ts * 1e9).toLong())
@@ -2215,9 +2215,9 @@ class ContinuousMountingCalibratorTest {
 		assertEquals(9, outS.result.appliedCount)
 		for (k in 0 until 9) {
 			val rStandRaw = mul3(driftMat[k], mul3(bodyRot, rmTrueT[k]))
-			imusS[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rStandRaw))
-			val yawDeg = ContinuousMountingCalibrator.hmdYawRad(imusS[k].getRotation()) * RAD_TO_DEG
-			val errDeg = abs(ContinuousMountingCalibrator.wrapDeg(yawDeg - bodyYawDeg))
+			imusS[k].setRotation(IkMath.mat3ToQuat(rStandRaw))
+			val yawDeg = IkMath.hmdYawRad(imusS[k].getRotation()) * RAD_TO_DEG
+			val errDeg = abs(IkMath.wrapDeg(yawDeg - bodyYawDeg))
 			assertTrue(errDeg < 1.5, "+-45 deg mirror/Stop glance tracker[$k] error must be < 1.5 deg, got $errDeg deg")
 		}
 
@@ -2249,12 +2249,12 @@ class ContinuousMountingCalibratorTest {
 			val qo = k * 4
 			imus12[k].setRotation(Quaternion(sess.qRaw[postIdx][qo + 3], sess.qRaw[postIdx][qo], sess.qRaw[postIdx][qo + 1], sess.qRaw[postIdx][qo + 2]).unit())
 		}
-		val hy55 = ContinuousMountingCalibrator.hmdYawRad(
+		val hy55 = IkMath.hmdYawRad(
 			Quaternion(sess.hmdRot[postIdx][3], sess.hmdRot[postIdx][0], sess.hmdRot[postIdx][1], sess.hmdRot[postIdx][2]).unit(),
 		) *
 			RAD_TO_DEG
-		val chOff55 = ContinuousMountingCalibrator.wrapDeg(
-			ContinuousMountingCalibrator.hmdYawRad(imus12[2].getRotation()) * RAD_TO_DEG - hy55,
+		val chOff55 = IkMath.wrapDeg(
+			IkMath.hmdYawRad(imus12[2].getRotation()) * RAD_TO_DEG - hy55,
 		)
 		println("[Regression3 Cold 120851] worldYawStand=${"%.2f".format(out12.hmdYawStandRad * RAD_TO_DEG)} deg, chOff@55.3=${"%.2f".format(chOff55)} deg")
 		assertTrue(abs(chOff55) < 1.5, "Cold 120851 CHEST forward error at t=55.3 must be < 1.5 deg, got $chOff55 deg")
@@ -2269,9 +2269,9 @@ class ContinuousMountingCalibratorTest {
 			0f,
 			(30.0 * DEG_TO_RAD).toFloat(),
 		).toQuaternion().unit()
-		val legacy2AtanYawDeg = abs(ContinuousMountingCalibrator.wrapDeg(2.0 * atan2(qPitchRoll.y.toDouble(), qPitchRoll.w.toDouble()) * RAD_TO_DEG))
+		val legacy2AtanYawDeg = abs(IkMath.wrapDeg(2.0 * atan2(qPitchRoll.y.toDouble(), qPitchRoll.w.toDouble()) * RAD_TO_DEG))
 		assertTrue(legacy2AtanYawDeg > 10.0, "Baseline check: naive 2*atan2 leaks >10 deg under YXZ pitch=45, roll=30")
-		val leakedYawDeg = abs(ContinuousMountingCalibrator.hmdYawRad(qPitchRoll) * RAD_TO_DEG)
+		val leakedYawDeg = abs(IkMath.hmdYawRad(qPitchRoll) * RAD_TO_DEG)
 		assertTrue(leakedYawDeg < 0.05, "hmdYawRad must have zero pitch*roll yaw leak, got $leakedYawDeg deg")
 
 		// 2. Construct capture where StandLock torso has 3.0 deg forward lean, pre-squat turns body +25 deg,
@@ -2311,7 +2311,7 @@ class ContinuousMountingCalibratorTest {
 						else -> (-0.7 * tpDeg * DEG_TO_RAD)
 					}
 					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotX(segP), rmTrueT[k])))
-					imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
@@ -2342,9 +2342,9 @@ class ContinuousMountingCalibratorTest {
 		val bodyRot25 = rotYMat(25.0 * DEG_TO_RAD)
 		for (k in 0 until 9) {
 			val rRaw25 = mul3(driftMat[k], mul3(bodyRot25, rmTrueT[k]))
-			imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw25))
-			val yawDeg = ContinuousMountingCalibrator.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
-			val errDeg = abs(ContinuousMountingCalibrator.wrapDeg(yawDeg - 25.0))
+			imus[k].setRotation(IkMath.mat3ToQuat(rRaw25))
+			val yawDeg = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
+			val errDeg = abs(IkMath.wrapDeg(yawDeg - 25.0))
 			assertTrue(errDeg < 2.0, "Tracker[$k] at +25 deg post-squat stand must align within < 2.0 deg, got $errDeg deg")
 		}
 	}

@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -166,7 +167,7 @@ class PerformanceAndLeakSoakTest {
 				val ry = 0.6 * cos(3.1 * tS + i * 0.5)
 				val rz = 0.6 * sin(3.7 * tS + i * 0.7)
 				val q = Quaternion.fromRotationVector(Vector3(rx.toFloat(), ry.toFloat(), rz.toFloat())).unit()
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(q, rOut, i * 9)
+				IkMath.quatToMat3(q, rOut, i * 9)
 			}
 			pOut.fill(0.0)
 			for (ed in OnlineTrackerPositionEstimator.EDGES) {

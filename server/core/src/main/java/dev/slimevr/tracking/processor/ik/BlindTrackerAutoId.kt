@@ -1,6 +1,5 @@
 package dev.slimevr.tracking.processor.ik
 
-import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import kotlin.math.PI
@@ -904,7 +903,8 @@ class BlindTrackerAutoId {
 			if (phYCount == 0) {
 				for (s in 0 until ns) phYBuf[phYCount++] = phS[s * 3 + 1]
 			}
-			val hyThr = percentile(phYBuf, phYCount, 85.0) - 0.12
+			IkMath.sortInPlace(phYBuf, phYCount)
+			val hyThr = IkMath.percentileSorted(phYBuf, phYCount, 85.0) - 0.12
 			val upS = BooleanArray(ns)
 			var nUp = 0
 			for (s in 0 until ns) {
@@ -2421,7 +2421,7 @@ class BlindTrackerAutoId {
 					p2x[p] = a2Src[ao + 0] + k2Src[ko + 0] * uCur[3] + k2Src[ko + 1] * uCur[4] + k2Src[ko + 2] * uCur[5]
 					p2z[p] = a2Src[ao + 2] + k2Src[ko + 6] * uCur[3] + k2Src[ko + 7] * uCur[4] + k2Src[ko + 8] * uCur[5]
 				}
-				th = huber2dYawAlign(m, p1x, p1z, p2x, p2z, delta = 0.4, nIter = 4, magThresh = 0.10)
+				th = IkMath.wrapRad(IkMath.huber2dYawAlign(p1x, p1z, p2x, p2z, m, deltaHub = 0.4, nIter = 4, magThresh = 0.10, outInfo2 = null))
 			}
 
 			val cF = cos(th)
@@ -2452,7 +2452,9 @@ class BlindTrackerAutoId {
 				sumP1Sq += p10 * p10 + p11 * p11 + p12 * p12
 				sumP2Sq += p20 * p20 + p2yL * p2yL + p22 * p22
 			}
-			val q85 = max(1e-6, percentile(rn, m, 85.0))
+			val rnSorted = rn.copyOf(m)
+			IkMath.sortInPlace(rnSorted, m)
+			val q85 = max(1e-6, IkMath.percentileSorted(rnSorted, m, 85.0))
 			var inSq = 0.0
 			var inCnt = 0
 			var allSq = 0.0
@@ -2472,62 +2474,6 @@ class BlindTrackerAutoId {
 			}
 			val normRes = rms / refScale
 			return doubleArrayOf(rms, normRes, uCur[0], uCur[1], uCur[2], uCur[3], uCur[4], uCur[5], th)
-		}
-
-		private fun huber2dYawAlign(
-			m: Int,
-			apX: DoubleArray,
-			apZ: DoubleArray,
-			acX: DoubleArray,
-			acZ: DoubleArray,
-			delta: Double,
-			nIter: Int,
-			magThresh: Double,
-		): Double {
-			val thresh2 = magThresh * magThresh
-			var nAct = 0
-			for (p in 0 until m) {
-				val m2 = apX[p] * apX[p] + apZ[p] * apZ[p] + acX[p] * acX[p] + acZ[p] * acZ[p]
-				if (m2 > thresh2) nAct++
-			}
-			if (nAct < 8) return 0.0
-
-			val tx = DoubleArray(nAct)
-			val tz = DoubleArray(nAct)
-			val sx = DoubleArray(nAct)
-			val sz = DoubleArray(nAct)
-			val w = DoubleArray(nAct) { 1.0 }
-			var q = 0
-			for (p in 0 until m) {
-				val m2 = apX[p] * apX[p] + apZ[p] * apZ[p] + acX[p] * acX[p] + acZ[p] * acZ[p]
-				if (m2 > thresh2) {
-					tx[q] = apX[p]
-					tz[q] = apZ[p]
-					sx[q] = acX[p]
-					sz[q] = acZ[p]
-					q++
-				}
-			}
-
-			var th = 0.0
-			for (iter in 0 until nIter) {
-				var dot = 0.0
-				var crs = 0.0
-				for (i in 0 until nAct) {
-					val wi = w[i]
-					dot += wi * (tx[i] * sx[i] + tz[i] * sz[i])
-					crs += wi * (sz[i] * tx[i] - sx[i] * tz[i])
-				}
-				th = atan2(crs, dot)
-				val c = cos(th)
-				val s = sin(th)
-				for (i in 0 until nAct) {
-					val rx = (c * sx[i] + s * sz[i]) - tx[i]
-					val rz = (-s * sx[i] + c * sz[i]) - tz[i]
-					w[i] = 1.0 / max(delta, hypot(rx, rz))
-				}
-			}
-			return IkMath.wrapRad(th)
 		}
 
 		private fun fitHandActiveSphere(
@@ -2684,6 +2630,7 @@ class BlindTrackerAutoId {
 			val stOut = DoubleArray(7)
 			val jRow = DoubleArray(7)
 			val resCm = DoubleArray(m)
+			val resSorted = DoubleArray(m)
 			val diagReg = doubleArrayOf(15.0, 15.0, 15.0, 3.0, 3.0, 3.0, 1.0)
 
 			var bestStd = 999.0
@@ -2815,7 +2762,9 @@ class BlindTrackerAutoId {
 					val dist = sqrt(df0 * df0 + df1 * df1 + df2 * df2)
 					resCm[q] = abs(dist - lLa) * 100.0
 				}
-				val q90 = max(1.0, percentile(resCm, m, 90.0))
+				System.arraycopy(resCm, 0, resSorted, 0, m)
+				IkMath.sortInPlace(resSorted, m)
+				val q90 = max(1.0, IkMath.percentileSorted(resSorted, m, 90.0))
 				var inSq = 0.0
 				var inCnt = 0
 				var allSq = 0.0
@@ -2854,18 +2803,6 @@ class BlindTrackerAutoId {
 			var tr = 0.0
 			for (c in 0 until 9) tr += ra[offA + c] * rb[offB + c]
 			return acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
-		}
-
-		private fun percentile(vals: DoubleArray, count: Int, pct: Double): Double {
-			if (count <= 0) return 0.0
-			if (count == 1) return vals[0]
-			val sorted = vals.copyOf(count)
-			sorted.sort()
-			val pos = (pct / 100.0) * (count - 1)
-			val lo = pos.toInt().coerceIn(0, count - 1)
-			val hi = min(count - 1, lo + 1)
-			val frac = pos - lo
-			return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 		}
 
 		private fun interpolateGapsVecInPlace(
@@ -3017,9 +2954,7 @@ class LiveSwapMonitor(
 	private val scratchTrackers = arrayOfNulls<Tracker>(NUM_TRACKERS)
 	private val scratchQRaw36 = FloatArray(NUM_TRACKERS * 4)
 	private val scratchARaw27 = FloatArray(NUM_TRACKERS * 3)
-	private var cachedFallbackL: Tracker? = null
-	private var cachedFallbackR: Tracker? = null
-	private var lastCtrlLookupNs: Long = 0L
+	private val handCache = HandFallbackCache()
 	private var startNs: Long = 0L
 	private var lastSkeletonIngestNs: Long = 0L
 
@@ -3074,9 +3009,7 @@ class LiveSwapMonitor(
 		hasPrevMotionSample = false
 		startNs = 0L
 		lastSkeletonIngestNs = 0L
-		cachedFallbackL = null
-		cachedFallbackR = null
-		lastCtrlLookupNs = 0L
+		handCache.clear()
 	}
 
 	fun reset() {
@@ -3267,25 +3200,9 @@ class LiveSwapMonitor(
 			if (!headTracker.hasPosition || !headTracker.hasRotation) return false
 
 			ContinuousMountingCalibrator.fillSkeletonTrackers(skeleton, scratchTrackers)
-			var lHand = skeleton.leftHandTracker
-			var rHand = skeleton.rightHandTracker
-			if (lHand == null || rHand == null) {
-				val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
-				if (fbList != null) {
-					if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
-					if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
-				} else {
-					if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
-					if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
-					if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
-						lastCtrlLookupNs = nowNs
-						if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
-						if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
-					}
-					if (lHand == null) lHand = cachedFallbackL
-					if (rHand == null) rHand = cachedFallbackR
-				}
-			}
+			handCache.resolve(skeleton, nowNs)
+			val lHand = handCache.resolvedL
+			val rHand = handCache.resolvedR
 
 			if (startNs == 0L) startNs = nowNs
 			lastSkeletonIngestNs = nowNs

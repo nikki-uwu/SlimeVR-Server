@@ -6,7 +6,6 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -212,6 +211,7 @@ class SessionShiftDetector @JvmOverloads constructor(
 	private val scratchBodyAgesMs = FloatArray(NUM_SLOTS)
 	private val scratchBodyValid = BooleanArray(NUM_SLOTS)
 	private val scratchAngDeg = DoubleArray(CAP)
+	private val svdOut4 = DoubleArray(4)
 	private var svdOutX: Double = 0.0
 	private var svdOutZ: Double = 0.0
 	private var svdOut2X: Double = 0.0
@@ -812,19 +812,15 @@ class SessionShiftDetector @JvmOverloads constructor(
 	private fun computeDtMedian(): Double {
 		if (dtHistCount <= 0) return NOMINAL_DT_S
 		System.arraycopy(dtHist, 0, dtScratch, 0, dtHistCount)
-		return medianInPlaceZeroAlloc(dtScratch, dtHistCount)
+		return IkMath.medianInPlace(dtScratch, dtHistCount)
 	}
 
 	private fun computePercentile88(src: DoubleArray, count: Int): Double {
 		if (count <= 0) return 0.0
 		if (count == 1) return src[0]
 		System.arraycopy(src, 0, yStandScratch, 0, count)
-		sortInPlaceZeroAlloc(yStandScratch, count)
-		val pos = Y_STAND_PCT * (count - 1)
-		val lo = floor(pos).toInt()
-		val hi = min(count - 1, lo + 1)
-		val frac = pos - lo
-		return yStandScratch[lo] + frac * (yStandScratch[hi] - yStandScratch[lo])
+		IkMath.sortInPlace(yStandScratch, count)
+		return IkMath.percentileSorted(yStandScratch, count, Y_STAND_PCT * 100.0)
 	}
 
 	private fun evaluateWindowInternal() {
@@ -1084,58 +1080,8 @@ class SessionShiftDetector @JvmOverloads constructor(
 		for (i in 0 until count) {
 			angDeg[i] = IkMath.wrapDeg(angDeg[i] - c0Deg)
 		}
-		val medRel = medianInPlaceZeroAlloc(angDeg, count)
+		val medRel = IkMath.medianInPlace(angDeg, count)
 		return IkMath.wrapDeg(c0Deg + medRel)
-	}
-
-	private fun medianInPlaceZeroAlloc(buf: DoubleArray, count: Int): Double {
-		if (count <= 0) return 0.0
-		if (count == 1) return buf[0]
-		sortInPlaceZeroAlloc(buf, count)
-		val mid = count ushr 1
-		return if ((count and 1) == 1) buf[mid] else 0.5 * (buf[mid - 1] + buf[mid])
-	}
-
-	private fun sortInPlaceZeroAlloc(a: DoubleArray, n: Int) {
-		if (n <= 1) return
-		if (n <= 64) {
-			for (i in 1 until n) {
-				val key = a[i]
-				var j = i - 1
-				while (j >= 0 && a[j] > key) {
-					a[j + 1] = a[j]
-					j--
-				}
-				a[j + 1] = key
-			}
-			return
-		}
-		for (start in (n ushr 1) - 1 downTo 0) {
-			siftDown(a, start, n)
-		}
-		for (end in n - 1 downTo 1) {
-			val tmp = a[0]
-			a[0] = a[end]
-			a[end] = tmp
-			siftDown(a, 0, end)
-		}
-	}
-
-	private fun siftDown(a: DoubleArray, startIdx: Int, heapSize: Int) {
-		var root = startIdx
-		while (true) {
-			val left = (root shl 1) + 1
-			if (left >= heapSize) break
-			var largest = root
-			if (a[left] > a[largest]) largest = left
-			val right = left + 1
-			if (right < heapSize && a[right] > a[largest]) largest = right
-			if (largest == root) break
-			val tmp = a[root]
-			a[root] = a[largest]
-			a[largest] = tmp
-			root = largest
-		}
 	}
 
 	private fun solve2x2MajorAxis(
@@ -1145,17 +1091,14 @@ class SessionShiftDetector @JvmOverloads constructor(
 		minRatio: Double,
 		primary: Boolean,
 	): Boolean {
-		val tr = sxx + szz
-		val diff = sxx - szz
-		val disc = hypot(diff, 2.0 * sxz)
-		val lam1 = max(0.0, 0.5 * (tr + disc))
-		val lam0 = max(0.0, 0.5 * (tr - disc))
+		IkMath.svd2x2ScatterInto(sxx, sxz, szz, svdOut4)
+		val ux = svdOut4[0]
+		val uz = svdOut4[1]
+		val lam1 = svdOut4[2]
+		val lam0 = svdOut4[3]
 		if (lam1 <= 1e-6 || lam1 / max(lam0, 1e-8) < minRatio) {
 			return false
 		}
-		val theta = 0.5 * atan2(2.0 * sxz, diff)
-		val ux = cos(theta)
-		val uz = sin(theta)
 		if (primary) {
 			svdOutX = ux
 			svdOutZ = uz

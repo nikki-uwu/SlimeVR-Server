@@ -2,13 +2,10 @@ package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import io.github.axisangles.ktmath.Quaternion
-import kotlin.math.PI
-import kotlin.math.acos
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -39,7 +36,6 @@ class FirstTimeSetupCalibrator {
 		const val SNR_LR_CONFIDENT = 15.0
 
 		private const val STALE_IMU_NS = 100_000_000L
-		private const val RAD_TO_DEG = 180.0 / PI
 		private const val MAX_LIVE_SCAN = 64
 
 		fun isPhysicalBodyImu(tr: Tracker): Boolean = !tr.isInternal &&
@@ -83,24 +79,6 @@ class FirstTimeSetupCalibrator {
 		private fun isTorsoSlot(slot: Int): Boolean = slot == IkDefaults.IMU_HIP ||
 			slot == IkDefaults.IMU_WAIST ||
 			slot == IkDefaults.IMU_CHEST
-
-		private fun angSpeedDegFlat(rA: DoubleArray, offA: Int, rB: DoubleArray, offB: Int, dt: Double): Double {
-			var tr = 0.0
-			for (c in 0 until 9) {
-				tr += rA[offA + c] * rB[offB + c]
-			}
-			val cosA = ((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)
-			return acos(cosA) * RAD_TO_DEG / max(dt, 1e-3)
-		}
-
-		private fun cosTiltRelativeFlat(curR: DoubleArray, offCur: Int, refR: DoubleArray, offRef: Int): Double = (
-			curR[offCur + 3] *
-				refR[offRef + 3] +
-				curR[offCur + 4] *
-				refR[offRef + 4] +
-				curR[offCur + 5] *
-				refR[offRef + 5]
-			).coerceIn(-1.0, 1.0)
 
 		private fun skeletonTrackerAtIndex(skeleton: HumanSkeleton, idx: Int): Tracker? = when (idx) {
 			0 -> skeleton.headTracker
@@ -160,17 +138,6 @@ class FirstTimeSetupCalibrator {
 	val isIdle: Boolean
 		get() = captureState == SetupState.IDLE
 
-	private fun isFiniteXYZ(x: Float, y: Float, z: Float): Boolean = x.isFinite() && y.isFinite() && z.isFinite()
-
-	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
-		val x = q.x.toDouble()
-		val y = q.y.toDouble()
-		val z = q.z.toDouble()
-		val w = q.w.toDouble()
-		val n2 = x * x + y * y + z * z + w * w
-		return n2.isFinite() && n2 > 1e-24
-	}
-
 	// Zero-alloc live IMU counting scratch
 	private val liveCountsOut3 = IntArray(3)
 	private val scanSeenTrackers = arrayOfNulls<Tracker>(MAX_LIVE_SCAN)
@@ -184,32 +151,10 @@ class FirstTimeSetupCalibrator {
 	private var snapshotPoolTrackers: List<Tracker> = emptyList()
 
 	// SoA capture buffers (allocated dynamically from INITIAL_CAP up to MAX_FRAMES, nulled on apply/cancel/error/shutdown)
-	private var frameCount: Int = 0
-	private var capCapacity: Int = 0
-	private var bufKTotal: Int = 0
-	private var bufTSec: DoubleArray? = null
-	private var bufHmdPos: FloatArray? = null
-	private var bufHmdRot: FloatArray? = null
-	private var bufConn: BooleanArray? = null
-	private var bufFresh: BooleanArray? = null
-	private var bufQRaw: FloatArray? = null
-	private var bufARaw: FloatArray? = null
-	private var bufHasHandL: BooleanArray? = null
-	private var bufHasHandRotL: BooleanArray? = null
-	private var bufHandPosL: FloatArray? = null
-	private var bufHandRotL: FloatArray? = null
-	private var bufHandNeedResetL: BooleanArray? = null
-	private var bufHasHandR: BooleanArray? = null
-	private var bufHasHandRotR: BooleanArray? = null
-	private var bufHandPosR: FloatArray? = null
-	private var bufHandRotR: FloatArray? = null
-	private var bufHandNeedResetR: BooleanArray? = null
+	private var capBuf: IkCaptureBuffer? = null
+	private val captureHelper = IkSkeletonCaptureHelper(IkDefaults.NUM_IMUS)
 
 	// Preallocated capture tick scratch (zero allocation per tick)
-	private var prevTickTrackerNs: LongArray = LongArray(0)
-	private var prevHeadTickNs: Long = 0L
-	private var prevHandLTickNs: Long = 0L
-	private var prevHandRTickNs: Long = 0L
 	private var liveCurRawMats: DoubleArray = DoubleArray(0)
 	private var livePrevRawMats: DoubleArray = DoubleArray(0)
 	private var liveRefRawMats: DoubleArray = DoubleArray(0)
@@ -221,12 +166,8 @@ class FirstTimeSetupCalibrator {
 	private var prevLiveTSec: Double = 0.0
 	private var standYRef: Double = 0.0
 	private var standStillAccumS: Double = 0.0
-	private var cachedFallbackL: Tracker? = null
-	private var cachedFallbackR: Tracker? = null
-	private var lastCtrlLookupNs: Long = 0L
 
 	private var startNs: Long = 0L
-	private var lastSampleNs: Long = 0L
 	private var lastElapsedSec: Double = 0.0
 	private var liveHeadTurnFrames: Int = 0
 	private var liveSquatBendFrames: Int = 0
@@ -327,90 +268,13 @@ class FirstTimeSetupCalibrator {
 		outCounts3[2] = unassigned
 	}
 
-	private fun allocateBuffers(k: Int) {
-		val kAlloc = max(1, k)
-		val cap = INITIAL_CAP
-		bufKTotal = kAlloc
-		capCapacity = cap
-		bufTSec = DoubleArray(cap)
-		bufHmdPos = FloatArray(cap * 3)
-		bufHmdRot = FloatArray(cap * 4)
-		bufConn = BooleanArray(cap * kAlloc)
-		bufFresh = BooleanArray(cap * kAlloc)
-		bufQRaw = FloatArray(cap * kAlloc * 4)
-		bufARaw = FloatArray(cap * kAlloc * 3)
-		bufHasHandL = BooleanArray(cap)
-		bufHasHandRotL = BooleanArray(cap)
-		bufHandPosL = FloatArray(cap * 3)
-		bufHandRotL = FloatArray(cap * 4)
-		bufHandNeedResetL = BooleanArray(cap)
-		bufHasHandR = BooleanArray(cap)
-		bufHasHandRotR = BooleanArray(cap)
-		bufHandPosR = FloatArray(cap * 3)
-		bufHandRotR = FloatArray(cap * 4)
-		bufHandNeedResetR = BooleanArray(cap)
-
-		prevTickTrackerNs = LongArray(kAlloc)
-		liveCurRawMats = DoubleArray(kAlloc * 9)
-		livePrevRawMats = DoubleArray(kAlloc * 9)
-		liveRefRawMats = DoubleArray(kAlloc * 9)
-	}
-
-	private fun ensureCaptureCapacity(needed: Int) {
-		if (needed <= capCapacity) return
-		val newCap = kotlin.math.min(
-			MAX_FRAMES,
-			max(needed, capCapacity + max(INITIAL_CAP, capCapacity / 2)),
-		)
-		val kAlloc = max(1, bufKTotal)
-		bufTSec = bufTSec!!.copyOf(newCap)
-		bufHmdPos = bufHmdPos!!.copyOf(newCap * 3)
-		bufHmdRot = bufHmdRot!!.copyOf(newCap * 4)
-		bufConn = bufConn!!.copyOf(newCap * kAlloc)
-		bufFresh = bufFresh!!.copyOf(newCap * kAlloc)
-		bufQRaw = bufQRaw!!.copyOf(newCap * kAlloc * 4)
-		bufARaw = bufARaw!!.copyOf(newCap * kAlloc * 3)
-		bufHasHandL = bufHasHandL!!.copyOf(newCap)
-		bufHasHandRotL = bufHasHandRotL!!.copyOf(newCap)
-		bufHandPosL = bufHandPosL!!.copyOf(newCap * 3)
-		bufHandRotL = bufHandRotL!!.copyOf(newCap * 4)
-		bufHandNeedResetL = bufHandNeedResetL!!.copyOf(newCap)
-		bufHasHandR = bufHasHandR!!.copyOf(newCap)
-		bufHasHandRotR = bufHasHandRotR!!.copyOf(newCap)
-		bufHandPosR = bufHandPosR!!.copyOf(newCap * 3)
-		bufHandRotR = bufHandRotR!!.copyOf(newCap * 4)
-		bufHandNeedResetR = bufHandNeedResetR!!.copyOf(newCap)
-		capCapacity = newCap
-	}
-
 	private fun releaseCaptureFrames() {
-		frameCount = 0
-		capCapacity = 0
-		bufKTotal = 0
-		bufTSec = null
-		bufHmdPos = null
-		bufHmdRot = null
-		bufConn = null
-		bufFresh = null
-		bufQRaw = null
-		bufARaw = null
-		bufHasHandL = null
-		bufHasHandRotL = null
-		bufHandPosL = null
-		bufHandRotL = null
-		bufHandNeedResetL = null
-		bufHasHandR = null
-		bufHasHandRotR = null
-		bufHandPosR = null
-		bufHandRotR = null
-		bufHandNeedResetR = null
-		prevTickTrackerNs = LongArray(0)
+		capBuf?.release()
+		capBuf = null
+		captureHelper.resetTiming()
 		liveCurRawMats = DoubleArray(0)
 		livePrevRawMats = DoubleArray(0)
 		liveRefRawMats = DoubleArray(0)
-		cachedFallbackL = null
-		cachedFallbackR = null
-		lastCtrlLookupNs = 0L
 	}
 
 	private fun clearPendingSolve() {
@@ -445,14 +309,16 @@ class FirstTimeSetupCalibrator {
 			?: skeleton.rightUpperArmTracker?.resetsHandler?.armsResetMode
 			?: ArmsResetModes.BACK
 
-		allocateBuffers(kTotal)
+		val kAlloc = max(1, kTotal)
+		captureHelper.ensureSlotCapacity(kTotal)
+		captureHelper.resetTiming()
+		liveCurRawMats = DoubleArray(kAlloc * 9)
+		livePrevRawMats = DoubleArray(kAlloc * 9)
+		liveRefRawMats = DoubleArray(kAlloc * 9)
+		capBuf = IkCaptureBuffer(kSlots = kTotal, useBitmasks = false, trackFreshMask = true, includeHandRotAndReset = true, initialCap = INITIAL_CAP, maxFrames = MAX_FRAMES).also { it.ensureAllocated() }
 
 		startNs = 0L
-		lastSampleNs = 0L
 		lastElapsedSec = 0.0
-		prevHeadTickNs = 0L
-		prevHandLTickNs = 0L
-		prevHandRTickNs = 0L
 		hasLivePrev = false
 		hasLiveRef = false
 		prevLiveTSec = 0.0
@@ -491,124 +357,74 @@ class FirstTimeSetupCalibrator {
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != SetupState.CAPTURING) return
-		if (frameCount >= MAX_FRAMES) return
-
-		val elapsedNs = if (lastSampleNs == 0L) Long.MAX_VALUE else nowNs - lastSampleNs
-		if (elapsedNs < MIN_SAMPLE_INTERVAL_NS) return
+		val buf = capBuf ?: return
+		if (buf.count >= MAX_FRAMES) return
 
 		val head = skeleton.headTracker ?: return
 		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
+		if (!captureHelper.isTickReady200Hz(nowNs, capturedTrackers, kTotal, head)) return
 
-		var hasAnyDataTick = false
-		var anyAdvanced = false
-		for (bi in 0 until kTotal) {
-			val tick = capturedTrackers[bi].lastDataTickNs
-			if (tick != 0L) {
-				hasAnyDataTick = true
-				if (tick != prevTickTrackerNs[bi]) anyAdvanced = true
-			}
-		}
-		val headTick = head.lastDataTickNs
-		if (headTick != 0L) {
-			hasAnyDataTick = true
-			if (headTick != prevHeadTickNs) anyAdvanced = true
-		}
-
-		val shouldSample = (lastSampleNs == 0L) ||
-			(elapsedNs >= HEARTBEAT_INTERVAL_NS) ||
-			(anyAdvanced || !hasAnyDataTick)
-		if (!shouldSample) return
-
-		var lHand = skeleton.leftHandTracker
-		var rHand = skeleton.rightHandTracker
-		if (lHand == null || rHand == null) {
-			val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
-			if (fbList != null) {
-				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
-				if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
-			} else {
-				if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
-				if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
-				if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
-					lastCtrlLookupNs = nowNs
-					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
-					if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
-				}
-				if (lHand == null) lHand = cachedFallbackL
-				if (rHand == null) rHand = cachedFallbackR
-			}
-		}
+		captureHelper.resolveHands(skeleton, nowNs)
+		val lHand = captureHelper.resolvedHandL
+		val rHand = captureHelper.resolvedHandR
 
 		val ph = head.position
 		val qh = head.getRotation()
-		if (!isFiniteXYZ(ph.x, ph.y, ph.z) || !isFiniteNonZeroQuat(qh)) return
+		if (!IkMath.isFiniteXYZ(ph.x, ph.y, ph.z) || !IkMath.isFiniteNonZeroQuat(qh)) return
 
-		for (bi in 0 until kTotal) {
-			prevTickTrackerNs[bi] = capturedTrackers[bi].lastDataTickNs
-		}
-		prevHeadTickNs = headTick
-		prevHandLTickNs = lHand?.lastDataTickNs ?: 0L
-		prevHandRTickNs = rHand?.lastDataTickNs ?: 0L
+		captureHelper.recordTickTimestamps(capturedTrackers, kTotal, head, lHand, rHand, nowNs)
 
 		if (startNs == 0L) startNs = nowNs
-		lastSampleNs = nowNs
 		val tS = (nowNs - startNs) * 1e-9
 		lastElapsedSec = tS
 
-		val idx = frameCount
-		if (idx >= capCapacity) ensureCaptureCapacity(idx + 1)
-		bufTSec!![idx] = tS
+		val hPos3 = captureHelper.scratchHmdPos3
+		hPos3[0] = ph.x
+		hPos3[1] = ph.y
+		hPos3[2] = ph.z
+		val hRot4 = captureHelper.scratchHmdRot4
+		hRot4[0] = qh.x
+		hRot4[1] = qh.y
+		hRot4[2] = qh.z
+		hRot4[3] = qh.w
+		IkMath.quatToMat3(qh, liveCurHmdMat, 0)
 
-		val phOff = idx * 3
-		val qhOff = idx * 4
-		val bHmdP = bufHmdPos!!
-		val bHmdR = bufHmdRot!!
-		bHmdP[phOff + 0] = ph.x
-		bHmdP[phOff + 1] = ph.y
-		bHmdP[phOff + 2] = ph.z
-		bHmdR[qhOff + 0] = qh.x
-		bHmdR[qhOff + 1] = qh.y
-		bHmdR[qhOff + 2] = qh.z
-		bHmdR[qhOff + 3] = qh.w
-		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qh, liveCurHmdMat, 0)
-
-		val bConn = bufConn!!
-		val bFresh = bufFresh!!
-		val bQ = bufQRaw!!
-		val bA = bufARaw!!
+		val sConn = captureHelper.scratchConn
+		val sFresh = captureHelper.scratchFresh
+		val sQ = captureHelper.scratchQRaw
+		val sA = captureHelper.scratchARaw
 		for (bi in 0 until kTotal) {
 			val tr = capturedTrackers[bi]
-			val dstIdx = idx * kTotal + bi
-			val qo = dstIdx * 4
-			val ao = dstIdx * 3
+			val qo = bi * 4
+			val ao = bi * 3
 			val qr = if (tr.status.sendData && tr.hasRotation) tr.getRawRotation() else Quaternion.IDENTITY
 			val acc = if (tr.status.sendData && tr.hasRotation) tr.getAcceleration() else null
 			val isOk = tr.status.sendData &&
 				tr.hasRotation &&
 				acc != null &&
-				isFiniteNonZeroQuat(qr) &&
-				isFiniteXYZ(acc.x, acc.y, acc.z)
-			bConn[dstIdx] = isOk
+				IkMath.isFiniteNonZeroQuat(qr) &&
+				IkMath.isFiniteXYZ(acc.x, acc.y, acc.z)
+			sConn[bi] = isOk
 			if (isOk) {
 				val tickNs = tr.lastDataTickNs
-				bFresh[dstIdx] = (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS)
-				bQ[qo + 0] = qr.x
-				bQ[qo + 1] = qr.y
-				bQ[qo + 2] = qr.z
-				bQ[qo + 3] = qr.w
-				bA[ao + 0] = acc.x
-				bA[ao + 1] = acc.y
-				bA[ao + 2] = acc.z
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qr, liveCurRawMats, bi * 9)
+				sFresh[bi] = (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS)
+				sQ[qo + 0] = qr.x
+				sQ[qo + 1] = qr.y
+				sQ[qo + 2] = qr.z
+				sQ[qo + 3] = qr.w
+				sA[ao + 0] = acc.x
+				sA[ao + 1] = acc.y
+				sA[ao + 2] = acc.z
+				IkMath.quatToMat3(qr, liveCurRawMats, bi * 9)
 			} else {
-				bFresh[dstIdx] = false
-				bQ[qo + 0] = 0f
-				bQ[qo + 1] = 0f
-				bQ[qo + 2] = 0f
-				bQ[qo + 3] = 1f
-				bA[ao + 0] = 0f
-				bA[ao + 1] = 0f
-				bA[ao + 2] = 0f
+				sFresh[bi] = false
+				sQ[qo + 0] = 0f
+				sQ[qo + 1] = 0f
+				sQ[qo + 2] = 0f
+				sQ[qo + 3] = 1f
+				sA[ao + 0] = 0f
+				sA[ao + 1] = 0f
+				sA[ao + 2] = 0f
 				val mOff = bi * 9
 				liveCurRawMats.fill(0.0, mOff, mOff + 9)
 				liveCurRawMats[mOff + 0] = 1.0
@@ -617,86 +433,11 @@ class FirstTimeSetupCalibrator {
 			}
 		}
 
-		val bHasL = bufHasHandL!!
-		val bHasRotL = bufHasHandRotL!!
-		val bPosL = bufHandPosL!!
-		val bRotL = bufHandRotL!!
-		val bNeedL = bufHandNeedResetL!!
-		val pL = if (lHand != null && lHand.hasPosition && lHand.status.sendData) lHand.position else null
-		if (lHand != null && pL != null && isFiniteXYZ(pL.x, pL.y, pL.z)) {
-			bHasL[idx] = true
-			bPosL[phOff + 0] = pL.x
-			bPosL[phOff + 1] = pL.y
-			bPosL[phOff + 2] = pL.z
-			val qL = if (lHand.hasRotation) lHand.getRotation() else Quaternion.IDENTITY
-			val validRotL = lHand.hasRotation && isFiniteNonZeroQuat(qL)
-			bHasRotL[idx] = validRotL
-			if (validRotL) {
-				bRotL[qhOff + 0] = qL.x
-				bRotL[qhOff + 1] = qL.y
-				bRotL[qhOff + 2] = qL.z
-				bRotL[qhOff + 3] = qL.w
-			} else {
-				bRotL[qhOff + 0] = 0f
-				bRotL[qhOff + 1] = 0f
-				bRotL[qhOff + 2] = 0f
-				bRotL[qhOff + 3] = 1f
-			}
-			bNeedL[idx] = !skeleton.isTrackingLeftArmFromController || lHand.needReset
-		} else {
-			bHasL[idx] = false
-			bHasRotL[idx] = false
-			bPosL[phOff + 0] = 0f
-			bPosL[phOff + 1] = 0f
-			bPosL[phOff + 2] = 0f
-			bRotL[qhOff + 0] = 0f
-			bRotL[qhOff + 1] = 0f
-			bRotL[qhOff + 2] = 0f
-			bRotL[qhOff + 3] = 1f
-			bNeedL[idx] = true
-		}
-
-		val bHasR = bufHasHandR!!
-		val bHasRotR = bufHasHandRotR!!
-		val bPosR = bufHandPosR!!
-		val bRotR = bufHandRotR!!
-		val bNeedR = bufHandNeedResetR!!
-		val pR = if (rHand != null && rHand.hasPosition && rHand.status.sendData) rHand.position else null
-		if (rHand != null && pR != null && isFiniteXYZ(pR.x, pR.y, pR.z)) {
-			bHasR[idx] = true
-			bPosR[phOff + 0] = pR.x
-			bPosR[phOff + 1] = pR.y
-			bPosR[phOff + 2] = pR.z
-			val qR = if (rHand.hasRotation) rHand.getRotation() else Quaternion.IDENTITY
-			val validRotR = rHand.hasRotation && isFiniteNonZeroQuat(qR)
-			bHasRotR[idx] = validRotR
-			if (validRotR) {
-				bRotR[qhOff + 0] = qR.x
-				bRotR[qhOff + 1] = qR.y
-				bRotR[qhOff + 2] = qR.z
-				bRotR[qhOff + 3] = qR.w
-			} else {
-				bRotR[qhOff + 0] = 0f
-				bRotR[qhOff + 1] = 0f
-				bRotR[qhOff + 2] = 0f
-				bRotR[qhOff + 3] = 1f
-			}
-			bNeedR[idx] = !skeleton.isTrackingRightArmFromController || rHand.needReset
-		} else {
-			bHasR[idx] = false
-			bHasRotR[idx] = false
-			bPosR[phOff + 0] = 0f
-			bPosR[phOff + 1] = 0f
-			bPosR[phOff + 2] = 0f
-			bRotR[qhOff + 0] = 0f
-			bRotR[qhOff + 1] = 0f
-			bRotR[qhOff + 2] = 0f
-			bRotR[qhOff + 3] = 1f
-			bNeedR[idx] = true
-		}
+		val hmL = captureHelper.packHand(lHand, isLeft = true, skeleton = skeleton, requireFinite = true, absentNeedReset = true)
+		val hmR = captureHelper.packHand(rHand, isLeft = false, skeleton = skeleton, requireFinite = true, absentNeedReset = true)
+		buf.appendFromHelper(tS, captureHelper, 0, 0, hmL, hmR)
 
 		updateLiveProgress(tS, ph.x, ph.y, ph.z)
-		frameCount = idx + 1
 	}
 
 	private fun updateLiveProgress(tS: Double, phX: Float, phY: Float, phZ: Float) {
@@ -711,7 +452,7 @@ class FirstTimeSetupCalibrator {
 			return
 		}
 		val dt = max(tS - prevLiveTSec, 1e-3)
-		val wh = angSpeedDegFlat(livePrevHmdMat, 0, liveCurHmdMat, 0, dt)
+		val wh = IkMath.angSpeedDegFlat(livePrevHmdMat, 0, liveCurHmdMat, 0, dt)
 		val dx = (phX - livePrevHmdPos[0]).toDouble()
 		val dy = (phY - livePrevHmdPos[1]).toDouble()
 		val dz = (phZ - livePrevHmdPos[2]).toDouble()
@@ -719,7 +460,7 @@ class FirstTimeSetupCalibrator {
 
 		var maxBodyOmega = 0.0
 		for (bi in 0 until kTotal) {
-			val w = angSpeedDegFlat(livePrevRawMats, bi * 9, liveCurRawMats, bi * 9, dt)
+			val w = IkMath.angSpeedDegFlat(livePrevRawMats, bi * 9, liveCurRawMats, bi * 9, dt)
 			if (w > maxBodyOmega) maxBodyOmega = w
 		}
 
@@ -747,7 +488,7 @@ class FirstTimeSetupCalibrator {
 		if (hasLiveRef) {
 			var minCos = 1.0
 			for (bi in 0 until kTotal) {
-				val c = cosTiltRelativeFlat(liveCurRawMats, bi * 9, liveRefRawMats, bi * 9)
+				val c = IkMath.cosTiltRelativeFlat(liveCurRawMats, bi * 9, liveRefRawMats, bi * 9)
 				if (c < minCos) minCos = c
 			}
 			if (minCos < 0.94 || (standYRef - phY.toDouble()) >= 0.15) {
@@ -772,9 +513,10 @@ class FirstTimeSetupCalibrator {
 			return snapshot(skeleton)
 		}
 
-		val nFrames = frameCount
-		val tSec = bufTSec
-		if (nFrames < 60 || lastElapsedSec < 2.3 || tSec == null) {
+		val buf = capBuf
+		val nFrames = buf?.count ?: 0
+		val tSec = buf?.tSec
+		if (buf == null || nFrames < 60 || lastElapsedSec < 2.3 || tSec == null) {
 			val msg = "Not enough frames captured ($nFrames). Record at least 5 seconds of standing, head turns, and squats/bends."
 			return failStop(skeleton, msg)
 		}
@@ -794,15 +536,15 @@ class FirstTimeSetupCalibrator {
 					n = nFrames,
 					k = kTotal,
 					tSec = tSec,
-					ph = bufHmdPos!!,
-					hmdRot = bufHmdRot!!,
-					qBlind = bufQRaw!!,
-					aBlind = bufARaw!!,
-					freshBlind = bufFresh!!,
-					hasHandL = bufHasHandL,
-					handPosL = bufHandPosL,
-					hasHandR = bufHasHandR,
-					handPosR = bufHandPosR,
+					ph = buf.hmdPos!!,
+					hmdRot = buf.hmdRot!!,
+					qBlind = buf.qRaw!!,
+					aBlind = buf.aRaw!!,
+					freshBlind = buf.freshPerSlot!!,
+					hasHandL = buf.hasHandL,
+					handPosL = buf.handPosL,
+					hasHandR = buf.hasHandR,
+					handPosR = buf.handPosR,
 					yFloorM = floorY,
 					assignedRoles = null,
 				)
@@ -1115,7 +857,8 @@ class FirstTimeSetupCalibrator {
 			val effectiveCal: PhysicsProportionsCalibrator
 			val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
 			if (needReSolve) {
-				if (bufTSec == null || frameCount <= 0) {
+				val buf = capBuf
+				if (buf?.tSec == null || buf.count <= 0) {
 					lastError = "Capture buffers unavailable for re-solve."
 					captureState = SetupState.ERROR
 					return
@@ -1207,8 +950,9 @@ class FirstTimeSetupCalibrator {
 			assignedImus = liveCountsOut3[1]
 			unassignedImus = liveCountsOut3[2]
 		}
+		val curFrames = capBuf?.count ?: 0
 		val ready = (st == SetupState.CAPTURING) &&
-			frameCount >= READY_MIN_FRAMES &&
+			curFrames >= READY_MIN_FRAMES &&
 			lastElapsedSec >= READY_MIN_SEC
 		return IkHeadingManager.FirstTimeSetupView(
 			state = st.name,
@@ -1216,7 +960,7 @@ class FirstTimeSetupCalibrator {
 			assignedImuCount = assignedImus,
 			unassignedImuCount = unassignedImus,
 			elapsedSec = lastElapsedSec,
-			frameCount = frameCount,
+			frameCount = curFrames,
 			headTurnFrames = liveHeadTurnFrames,
 			squatBendFrames = liveSquatBendFrames,
 			standLocked = liveStandLocked,
@@ -1363,24 +1107,25 @@ class FirstTimeSetupCalibrator {
 		usingLearnedU: Boolean,
 		runAssignedSwaps: Boolean,
 	): PhysicsProportionsCalibrator.CalibrationProposal {
-		val nFrames = frameCount
-		val tSec = bufTSec!!
-		val hmdP = bufHmdPos!!
-		val hmdR = bufHmdRot!!
-		val bConn = bufConn!!
-		val bFresh = bufFresh!!
-		val bQ = bufQRaw!!
-		val bA = bufARaw!!
-		val bHasL = bufHasHandL!!
-		val bHasRotL = bufHasHandRotL!!
-		val bPosL = bufHandPosL!!
-		val bRotL = bufHandRotL!!
-		val bNeedL = bufHandNeedResetL!!
-		val bHasR = bufHasHandR!!
-		val bHasRotR = bufHasHandRotR!!
-		val bPosR = bufHandPosR!!
-		val bRotR = bufHandRotR!!
-		val bNeedR = bufHandNeedResetR!!
+		val buf = capBuf!!
+		val nFrames = buf.count
+		val tSec = buf.tSec!!
+		val hmdP = buf.hmdPos!!
+		val hmdR = buf.hmdRot!!
+		val bConn = buf.connPerSlot!!
+		val bFresh = buf.freshPerSlot!!
+		val bQ = buf.qRaw!!
+		val bA = buf.aRaw!!
+		val bHasL = buf.hasHandL!!
+		val bHasRotL = buf.hasHandRotL!!
+		val bPosL = buf.handPosL!!
+		val bRotL = buf.handRotL!!
+		val bNeedL = buf.handNeedResetL!!
+		val bHasR = buf.hasHandR!!
+		val bHasRotR = buf.hasHandRotR!!
+		val bPosR = buf.handPosR!!
+		val bRotR = buf.handRotR!!
+		val bNeedR = buf.handNeedResetR!!
 
 		val connMaskArr = IntArray(nFrames)
 		val freshMaskArr = IntArray(nFrames)
@@ -1423,10 +1168,8 @@ class FirstTimeSetupCalibrator {
 			hmdRotArr = hmdR,
 			connMaskArr = connMaskArr,
 			freshMaskArr = freshMaskArr,
-			hasRawImu = true,
 			qRawArr = qCanon,
 			aRawArr = aCanon,
-			rDirArr = null,
 			hasHandLArr = bHasL,
 			hasHandRotLArr = bHasRotL,
 			handPosLArr = bPosL,

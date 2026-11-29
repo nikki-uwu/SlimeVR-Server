@@ -1,6 +1,7 @@
 package dev.slimevr.tracking.processor.ik
 
 import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
 import org.apache.commons.math3.linear.Array2DRowRealMatrix
 import org.apache.commons.math3.linear.ArrayRealVector
 import org.apache.commons.math3.linear.CholeskyDecomposition
@@ -8,6 +9,7 @@ import org.apache.commons.math3.linear.LUDecomposition
 import org.apache.commons.math3.linear.SingularValueDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -25,22 +27,30 @@ import kotlin.math.sqrt
  */
 object IkMath {
 
+	@JvmStatic
 	fun wrapDeg(deg: Double): Double {
 		var x = (deg + 180.0) % 360.0
 		if (x < 0.0) x += 360.0
 		return x - 180.0
 	}
 
+	@JvmStatic
 	fun wrapRad(rad: Double): Double {
 		var x = (rad + PI) % (2.0 * PI)
 		if (x < 0.0) x += 2.0 * PI
 		return x - PI
 	}
 
-	fun quatToMat3(q: Quaternion, out: DoubleArray, off: Int = 0) {
-		quatToMat3(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble(), out, off)
-	}
+	@JvmStatic
+	fun quatToMat3(q: Quaternion, out: DoubleArray) = quatToMat3(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble(), out, 0)
 
+	@JvmStatic
+	fun quatToMat3(q: Quaternion, out: DoubleArray, off: Int = 0) = quatToMat3(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble(), out, off)
+
+	@JvmStatic
+	fun quatToMat3(x: Double, y: Double, z: Double, w: Double, out: DoubleArray) = quatToMat3(x, y, z, w, out, 0)
+
+	@JvmStatic
 	fun quatToMat3(x: Double, y: Double, z: Double, w: Double, out: DoubleArray, off: Int = 0) {
 		val n = sqrt(x * x + y * y + z * z + w * w)
 		val inv = if (n > 1e-12) 1.0 / n else 1.0
@@ -68,8 +78,21 @@ object IkMath {
 		out[off + 8] = 1.0 - 2.0 * (xx + yy)
 	}
 
-	fun mat3ToQuat(m: DoubleArray): Quaternion {
-		val tr = m[0] + m[4] + m[8]
+	@JvmStatic
+	fun mat3ToQuat(m: DoubleArray): Quaternion = mat3ToQuat(m, 0)
+
+	@JvmStatic
+	fun mat3ToQuat(m: DoubleArray, off: Int = 0): Quaternion {
+		val m0 = m[off + 0]
+		val m1 = m[off + 1]
+		val m2 = m[off + 2]
+		val m3 = m[off + 3]
+		val m4 = m[off + 4]
+		val m5 = m[off + 5]
+		val m6 = m[off + 6]
+		val m7 = m[off + 7]
+		val m8 = m[off + 8]
+		val tr = m0 + m4 + m8
 		val w: Double
 		val x: Double
 		val y: Double
@@ -77,32 +100,33 @@ object IkMath {
 		if (tr > 0.0) {
 			val s = sqrt(tr + 1.0) * 2.0
 			w = 0.25 * s
-			x = (m[7] - m[5]) / s
-			y = (m[2] - m[6]) / s
-			z = (m[3] - m[1]) / s
-		} else if (m[0] > m[4] && m[0] > m[8]) {
-			val s = sqrt(1.0 + m[0] - m[4] - m[8]) * 2.0
-			w = (m[7] - m[5]) / s
+			x = (m7 - m5) / s
+			y = (m2 - m6) / s
+			z = (m3 - m1) / s
+		} else if (m0 > m4 && m0 > m8) {
+			val s = sqrt(1.0 + m0 - m4 - m8) * 2.0
+			w = (m7 - m5) / s
 			x = 0.25 * s
-			y = (m[1] + m[3]) / s
-			z = (m[2] + m[6]) / s
-		} else if (m[4] > m[8]) {
-			val s = sqrt(1.0 + m[4] - m[0] - m[8]) * 2.0
-			w = (m[2] - m[6]) / s
-			x = (m[1] + m[3]) / s
+			y = (m1 + m3) / s
+			z = (m2 + m6) / s
+		} else if (m4 > m8) {
+			val s = sqrt(1.0 + m4 - m0 - m8) * 2.0
+			w = (m2 - m6) / s
+			x = (m1 + m3) / s
 			y = 0.25 * s
-			z = (m[5] + m[7]) / s
+			z = (m5 + m7) / s
 		} else {
-			val s = sqrt(1.0 + m[8] - m[0] - m[4]) * 2.0
-			w = (m[3] - m[1]) / s
-			x = (m[2] + m[6]) / s
-			y = (m[5] + m[7]) / s
+			val s = sqrt(1.0 + m8 - m0 - m4) * 2.0
+			w = (m3 - m1) / s
+			x = (m2 + m6) / s
+			y = (m5 + m7) / s
 			z = 0.25 * s
 		}
 		return Quaternion(w.toFloat(), x.toFloat(), y.toFloat(), z.toFloat()).unit()
 	}
 
 	/** Geodesic angle in degrees between two unit quaternions (Double atan2 avoids acos 1-ULP noise). */
+	@JvmStatic
 	fun quatAngleDeg(a: Quaternion, b: Quaternion): Double {
 		val ax = a.x.toDouble()
 		val ay = a.y.toDouble()
@@ -119,27 +143,65 @@ object IkMath {
 		return 2.0 * atan2(sqrt(rx * rx + ry * ry + rz * rz), rw) * IkDefaults.RAD_TO_DEG
 	}
 
+	/** Zero-allocation geodesic angle in degrees between two raw `(x, y, z, w)` quaternions. */
+	@JvmStatic
+	fun quatAngleDeg(ax: Double, ay: Double, az: Double, aw: Double, bx: Double, by: Double, bz: Double, bw: Double): Double {
+		val na = ax * ax + ay * ay + az * az + aw * aw
+		val nb = bx * bx + by * by + bz * bz + bw * bw
+		val denom = sqrt(na * nb)
+		if (!denom.isFinite() || denom < 1e-12) return 0.0
+		val d = (abs(ax * bx + ay * by + az * bz + aw * bw) / denom).coerceIn(0.0, 1.0)
+		val ang = 2.0 * acos(d) * IkDefaults.RAD_TO_DEG
+		return if (ang.isFinite()) ang else 0.0
+	}
+
+	/** Zero-allocation geodesic angle in degrees between [q] and 4-element `[x, y, z, w]` anchor. */
+	@JvmStatic
+	fun quatAngleDeg(q: Quaternion, anchor4: DoubleArray): Double = quatAngleDeg(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble(), anchor4[0], anchor4[1], anchor4[2], anchor4[3])
+
+	@JvmStatic
 	fun hmdYawRad(qx: Double, qy: Double, qz: Double, qw: Double): Double {
-		val fx = 2.0 * (qx * qz + qw * qy)
-		val fz = 1.0 - 2.0 * (qx * qx + qy * qy)
+		val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+		val inv = if (n > 1e-8) 1.0 / n else 1.0
+		val nx = qx * inv
+		val ny = qy * inv
+		val nz = qz * inv
+		val nw = qw * inv
+		val fx = 2.0 * (nx * nz + nw * ny)
+		val fz = 1.0 - 2.0 * (nx * nx + ny * ny)
 		return atan2(fx, fz)
 	}
 
-	fun svd2x2Scatter(sxx: Double, sxz: Double, szz: Double): DoubleArray {
+	@JvmStatic
+	fun hmdYawRad(q: Quaternion): Double = hmdYawRad(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble())
+
+	/** Zero-allocation 2x2 symmetric scatter SVD writing `[cos(theta), sin(theta), lam1, lam0]` to [out4]. */
+	@JvmStatic
+	fun svd2x2ScatterInto(sxx: Double, sxz: Double, szz: Double, out4: DoubleArray) {
 		val tr = sxx + szz
 		val diff = sxx - szz
 		val disc = hypot(diff, 2.0 * sxz)
 		val lam1 = max(0.0, 0.5 * (tr + disc))
-		val lam2 = max(0.0, 0.5 * (tr - disc))
+		val lam0 = max(0.0, 0.5 * (tr - disc))
 		val theta = 0.5 * atan2(2.0 * sxz, diff)
-		val planarity = if (lam1 > 1e-12) sqrt(lam1) / max(sqrt(lam2), 1e-6) else 0.0
-		return doubleArrayOf(cos(theta), sin(theta), planarity)
+		out4[0] = cos(theta)
+		out4[1] = sin(theta)
+		out4[2] = lam1
+		out4[3] = lam0
 	}
 
-	/** Zero-allocation in-place median (insertion sort for small arrays, `DoubleArray.sort` for large). */
-	fun medianInPlace(buf: DoubleArray, count: Int): Double {
-		if (count <= 0) return 0.0
-		if (count == 1) return buf[0]
+	@JvmStatic
+	fun svd2x2Scatter(sxx: Double, sxz: Double, szz: Double): DoubleArray {
+		val out4 = DoubleArray(4)
+		svd2x2ScatterInto(sxx, sxz, szz, out4)
+		val planarity = if (out4[2] > 1e-12) sqrt(out4[2]) / max(sqrt(out4[3]), 1e-6) else 0.0
+		return doubleArrayOf(out4[0], out4[1], planarity)
+	}
+
+	/** Zero-allocation in-place ascending sort (insertion sort for small arrays, `DoubleArray.sort` for large). */
+	@JvmStatic
+	fun sortInPlace(buf: DoubleArray, count: Int) {
+		if (count <= 1) return
 		if (count <= 64) {
 			for (i in 1 until count) {
 				val key = buf[i]
@@ -153,17 +215,150 @@ object IkMath {
 		} else {
 			buf.sort(0, count)
 		}
+	}
+
+	/** Linearly interpolated percentile (`pct` in `0..100`) on a pre-sorted prefix of length [count]. */
+	@JvmStatic
+	fun percentileSorted(sorted: DoubleArray, count: Int, pct: Double): Double {
+		if (count <= 0) return 0.0
+		if (count == 1) return sorted[0]
+		val pos = (pct / 100.0) * (count - 1)
+		val lo = pos.toInt().coerceIn(0, count - 1)
+		val hi = min(count - 1, lo + 1)
+		val frac = pos - lo
+		return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+	}
+
+	/** Zero-allocation in-place median (insertion sort for small arrays, `DoubleArray.sort` for large). */
+	@JvmStatic
+	fun medianInPlace(buf: DoubleArray, count: Int): Double {
+		if (count <= 0) return 0.0
+		if (count == 1) return buf[0]
+		sortInPlace(buf, count)
 		val mid = count ushr 1
 		return if ((count and 1) == 1) buf[mid] else 0.5 * (buf[mid - 1] + buf[mid])
 	}
 
+	@JvmStatic
 	fun medianSmall(vals: DoubleArray, count: Int): Double {
 		if (count <= 0) return 0.0
 		if (count == 1) return vals[0]
 		return medianInPlace(vals.copyOf(count), count)
 	}
 
+	private fun zeroOut2(outInfo2: DoubleArray?): Double {
+		if (outInfo2 != null) {
+			outInfo2[0] = 0.0
+			outInfo2[1] = 0.0
+		}
+		return 0.0
+	}
+
+	/**
+	 * Zero-allocation Huber-IRLS 2D horizontal yaw alignment solving `theta` (`R_y(theta) * s ~= t`),
+	 * returning `theta` in radians and optionally writing `[theta, max(0.0, info)]` to [outInfo2].
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun huber2dYawAlignInto(tx: DoubleArray, tz: DoubleArray, sx: DoubleArray, sz: DoubleArray, count: Int, actIdx: IntArray, w: DoubleArray, deltaHub: Double = 0.5, nIter: Int = 6, magThresh: Double = 0.25, outInfo2: DoubleArray? = null): Double {
+		val safeDeltaHub = if (deltaHub.isFinite() && deltaHub > 1e-6) deltaHub else 0.5
+		val magThreshSq = magThresh * magThresh
+		var nAct = 0
+		for (i in 0 until count) {
+			val txi = tx[i]
+			val tzi = tz[i]
+			val sxi = sx[i]
+			val szi = sz[i]
+			if (!txi.isFinite() || !tzi.isFinite() || !sxi.isFinite() || !szi.isFinite()) continue
+			val m2 = txi * txi + tzi * tzi + sxi * sxi + szi * szi
+			if (m2 > magThreshSq) actIdx[nAct++] = i
+		}
+		if (nAct < 8) return zeroOut2(outInfo2)
+		for (k in 0 until nAct) w[k] = 1.0
+		var theta = 0.0
+		for (it in 0 until nIter) {
+			var dot = 0.0
+			var crs = 0.0
+			for (k in 0 until nAct) {
+				val i = actIdx[k]
+				val wk = w[k]
+				dot += wk * (tx[i] * sx[i] + tz[i] * sz[i])
+				crs += wk * (sz[i] * tx[i] - sx[i] * tz[i])
+			}
+			if (!dot.isFinite() || !crs.isFinite()) return zeroOut2(outInfo2)
+			theta = atan2(crs, dot)
+			val c = cos(theta)
+			val s = sin(theta)
+			for (k in 0 until nAct) {
+				val i = actIdx[k]
+				val rx = (c * sx[i] + s * sz[i]) - tx[i]
+				val rz = (-s * sx[i] + c * sz[i]) - tz[i]
+				w[k] = 1.0 / max(safeDeltaHub, sqrt(rx * rx + rz * rz))
+			}
+		}
+		val c = cos(theta)
+		val s = sin(theta)
+		var info = 0.0
+		for (k in 0 until nAct) {
+			val i = actIdx[k]
+			info += w[k] * (tx[i] * (c * sx[i] + s * sz[i]) + tz[i] * (-s * sx[i] + c * sz[i]))
+		}
+		if (!theta.isFinite() || !info.isFinite()) return zeroOut2(outInfo2)
+		if (outInfo2 != null) {
+			outInfo2[0] = theta
+			outInfo2[1] = max(0.0, info)
+		}
+		return theta
+	}
+
+	/** Convenience Huber-IRLS 2D yaw alignment allocating scratch buffers internally. */
+	@JvmStatic
+	@JvmOverloads
+	fun huber2dYawAlign(tx: DoubleArray, tz: DoubleArray, sx: DoubleArray, sz: DoubleArray, count: Int, deltaHub: Double = 0.5, nIter: Int = 6, magThresh: Double = 0.25, outInfo2: DoubleArray? = null): Double {
+		if (count < 8) return zeroOut2(outInfo2)
+		return huber2dYawAlignInto(tx, tz, sx, sz, count, IntArray(count), DoubleArray(count), deltaHub, nIter, magThresh, outInfo2)
+	}
+
+	@JvmStatic
+	fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+
+	@JvmStatic
+	fun isFiniteXYZ(x: Float, y: Float, z: Float): Boolean = x.isFinite() && y.isFinite() && z.isFinite()
+
+	@JvmStatic
+	fun isFiniteNonZeroQuat(q: Quaternion): Boolean = isFiniteNonZeroQuat(q, 1e-24)
+
+	@JvmStatic
+	fun isFiniteNonZeroQuat(q: Quaternion, minNormSq: Double): Boolean {
+		val x = q.x.toDouble()
+		val y = q.y.toDouble()
+		val z = q.z.toDouble()
+		val w = q.w.toDouble()
+		val n2 = x * x + y * y + z * z + w * w
+		return n2.isFinite() && n2 > minNormSq
+	}
+
+	@JvmStatic
+	fun angSpeedDegFlat(rA: DoubleArray, offA: Int, rB: DoubleArray, offB: Int, dt: Double): Double {
+		var tr = 0.0
+		for (c in 0 until 9) tr += rA[offA + c] * rB[offB + c]
+		val cosA = ((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)
+		return acos(cosA) * IkDefaults.RAD_TO_DEG / max(dt, 1e-3)
+	}
+
+	@JvmStatic
+	fun angSpeedDegFlat(rA: FloatArray, offA: Int, rB: FloatArray, offB: Int, dt: Double): Double {
+		var tr = 0.0
+		for (c in 0 until 9) tr += rA[offA + c].toDouble() * rB[offB + c].toDouble()
+		val cosA = ((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)
+		return acos(cosA) * IkDefaults.RAD_TO_DEG / max(dt, 1e-3)
+	}
+
+	@JvmStatic
+	fun cosTiltRelativeFlat(curR: DoubleArray, offCur: Int, refR: DoubleArray?, offRef: Int): Double = if (refR == null) curR[offCur + 4].coerceIn(-1.0, 1.0) else (curR[offCur + 3] * refR[offRef + 3] + curR[offCur + 4] * refR[offRef + 4] + curR[offCur + 5] * refR[offRef + 5]).coerceIn(-1.0, 1.0)
+
 	/** Closest proper rotation matrix in SO(3) via stock `commons-math3` SVD (Procrustes). */
+	@JvmStatic
 	fun projectToSo3(m9: DoubleArray): DoubleArray {
 		val mat = Array2DRowRealMatrix(
 			arrayOf(
@@ -191,6 +386,7 @@ object IkMath {
 		)
 	}
 
+	@JvmStatic
 	fun meanRotationSo3(mats: List<DoubleArray>): DoubleArray {
 		if (mats.isEmpty()) return doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 		val sum = DoubleArray(9)
@@ -201,6 +397,7 @@ object IkMath {
 	}
 
 	/** Solves SPD linear system `A x = b` via stock `commons-math3` Cholesky (LU fallback). */
+	@JvmStatic
 	fun solveLinearSystem(a: Array<DoubleArray>, b: DoubleArray, fallback: DoubleArray): DoubleArray = try {
 		val m = Array2DRowRealMatrix(a, false)
 		val v = ArrayRealVector(b, false)
@@ -219,6 +416,8 @@ object IkMath {
 	 * Zero-allocation in-place Cholesky (`A = L L^T`) solver for small dense SPD systems (`n <= 9`).
 	 * Symmetrizes upper-lower triangle internally; leaves `aFlat` untouched and writes lower factor into `lFlat`.
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun solveSpdCholeskyInPlace(
 		n: Int,
 		aFlat: DoubleArray,
@@ -310,6 +509,7 @@ object IkMath {
 	 * Extracts exact inverse diagonal `diagInv[k] = (A^{-1})_{kk}` from a factored Cholesky matrix `L`
 	 * (`L * z = e_k => diagInv[k] = ||z||^2`), zero allocations.
 	 */
+	@JvmStatic
 	fun invertSpdDiagFromCholesky(
 		n: Int,
 		lFlat: DoubleArray,
@@ -412,6 +612,8 @@ object IkMath {
 	 * of dimension `d` (row-major `x[i * d + c]`). Uses reflection padding (`pad = round(3*tauS/dtMed)`)
 	 * and gap resets (`dt > gapResetS || dt <= 0.0`) so phase lag is exact `0.0 ms` across any rate.
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun zpFiltFiltExact(
 		x: DoubleArray,
 		n: Int,
@@ -512,6 +714,8 @@ object IkMath {
 	 * Reads `(x, y, z, w)` from `qFlat[i * stride + offset + 0..3]` and writes unit quaternions to
 	 * `outQ[i * outStride + outOffset + 0..3]`.
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun zpFiltFiltQuat(
 		qFlat: DoubleArray,
 		n: Int,
@@ -595,6 +799,8 @@ object IkMath {
 	/**
 	 * Non-uniform centered 1st derivative (`dy/dt`) with gap awareness (`0.0` if both sides are gaps).
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun centralDiff1NonUniform(
 		y: DoubleArray,
 		n: Int,
@@ -658,6 +864,8 @@ object IkMath {
 	/**
 	 * Non-uniform centered 2nd derivative (`d2y/dt2`), outputting `0.0` at gaps (`dt > gapResetS || dt <= 0.0`).
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun centralDiff2NonUniform(
 		y: DoubleArray,
 		n: Int,
@@ -711,6 +919,8 @@ object IkMath {
 	 * `Crit2` at `fcHz = 4.2 Hz` default) followed by non-uniform central 2nd difference.
 	 * Matches `OnlineTrackerPositionEstimator`'s causal `3.0 Hz` SVF4 amplitude band with `0.0 ms` phase lag.
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun zpSvf4AndAccel(
 		x: DoubleArray,
 		n: Int,
@@ -729,6 +939,8 @@ object IkMath {
 	 * `outD2 = null`) and channel slicing (`<= 3` channels per pass) so high-dimensional callers
 	 * keep peak temporary heap small and identical bit-for-bit to full-width execution.
 	 */
+	@JvmStatic
+	@JvmOverloads
 	fun zpSvf4AndAccelOptional(
 		x: DoubleArray,
 		n: Int,

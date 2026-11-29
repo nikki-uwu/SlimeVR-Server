@@ -1579,22 +1579,57 @@ class AnalyticalSmoothSpineTest {
 		val (skel1, _) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
 		val calUnplanted = PhysicsProportionsCalibrator()
 		calUnplanted.startCapture()
+		val qRaw = FloatArray(9 * 4)
+		val aZero = FloatArray(9 * 3)
+		fun putSlot(dst: FloatArray, slot: Int, q: Quaternion) {
+			val o = slot * 4
+			dst[o + 0] = q.x
+			dst[o + 1] = q.y
+			dst[o + 2] = q.z
+			dst[o + 3] = q.w
+		}
+		fun packQRaw7(
+			dst: FloatArray,
+			q0: Quaternion,
+			q1: Quaternion,
+			q2: Quaternion,
+			q3: Quaternion,
+			q4: Quaternion,
+			q5: Quaternion,
+			q6: Quaternion,
+		) {
+			putSlot(dst, 0, q0)
+			putSlot(dst, 1, q1)
+			putSlot(dst, 2, q2)
+			putSlot(dst, 3, q3)
+			putSlot(dst, 4, q4)
+			putSlot(dst, 5, q5)
+			putSlot(dst, 6, q6)
+			putSlot(dst, 7, Quaternion.IDENTITY)
+			putSlot(dst, 8, Quaternion.IDENTITY)
+		}
 		for (i in 0 until 100) {
 			val t = i * 0.04
 			// Continuously teleporting HMD + swinging legs -> zero planted foot stance bouts
-			calUnplanted.addDirectSample(
+			packQRaw7(
+				qRaw,
+				Quaternion.IDENTITY,
+				Quaternion.IDENTITY,
+				Quaternion.IDENTITY,
+				pitchX(35.0 * sin(t * 6.0)),
+				pitchX(-35.0 * sin(t * 6.0)),
+				pitchX(-30.0 * sin(t * 6.0)),
+				pitchX(30.0 * sin(t * 6.0)),
+			)
+			calUnplanted.addDirectSampleV2(
 				tS = t,
+				connectedMask = 0x7F,
 				phX = t * 1.8,
 				phY = 1.65 + 0.12 * sin(t * 7.0),
 				phZ = t * 0.6,
 				qH = yawY(35.0 * sin(t * 4.0)),
-				qHip = Quaternion.IDENTITY,
-				qWaist = Quaternion.IDENTITY,
-				qChest = Quaternion.IDENTITY,
-				qLTh = pitchX(35.0 * sin(t * 6.0)),
-				qRTh = pitchX(-35.0 * sin(t * 6.0)),
-				qLSh = pitchX(-30.0 * sin(t * 6.0)),
-				qRSh = pitchX(30.0 * sin(t * 6.0)),
+				qRaw9x4 = qRaw,
+				aRaw9x3 = aZero,
 			)
 		}
 		val resUnplanted = calUnplanted.stopAndSolve(skel1.humanPoseManager, yFloorM = 0.0)
@@ -1622,9 +1657,9 @@ class AnalyticalSmoothSpineTest {
 		for (i in 0 until 180) {
 			val t = i * 0.04
 			val phase = if (t < 1.5) 0.0 else sin(PI * ((t - 1.5) / 5.7)).coerceAtLeast(0.0)
-			val thSh = 20.0 * phase
-			val thTh = -45.0 * phase
-			val thTr = 35.0 * phase
+			val thSh = -20.0 * phase
+			val thTh = 45.0 * phase
+			val thTr = -35.0 * phase
 			val qSh = pitchX(thSh)
 			val qTh = pitchX(thTh)
 			val qTr = pitchX(thTr)
@@ -1645,19 +1680,16 @@ class AnalyticalSmoothSpineTest {
 			val phY = y1 + y2 + y3 + y4 + mHd[5] * (-lHead)
 			val phZ = z1 + z2 + z3 + z4 + mHd[8] * (-lHead)
 
-			calPlanted.addDirectSample(
+			packQRaw7(qRaw, qTr, qTr, qTr, qTh, qTh, qSh, qSh)
+			calPlanted.addDirectSampleV2(
 				tS = t,
+				connectedMask = 0x7F,
 				phX = 0.0,
 				phY = phY,
 				phZ = phZ,
 				qH = qHd,
-				qHip = qTr,
-				qWaist = qTr,
-				qChest = qTr,
-				qLTh = qTh,
-				qRTh = qTh,
-				qLSh = qSh,
-				qRSh = qSh,
+				qRaw9x4 = qRaw,
+				aRaw9x3 = aZero,
 			)
 		}
 		val resPlanted = calPlanted.stopAndSolve(skel2.humanPoseManager, yFloorM = 0.0)

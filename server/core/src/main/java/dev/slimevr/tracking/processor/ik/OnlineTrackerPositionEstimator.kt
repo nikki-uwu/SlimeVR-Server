@@ -10,7 +10,6 @@ import org.apache.commons.math3.linear.Array2DRowRealMatrix
 import org.apache.commons.math3.linear.EigenDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -122,7 +121,6 @@ class OnlineTrackerPositionEstimator(
 		const val SLIP_MIN_REL_RMS_FOR_DU = 0.30
 		const val SLIP_MAX_DU_M = 0.090
 		const val SLIP_CONSECUTIVE_BOUTS = 2
-		private const val RAD_TO_DEG = 180.0 / PI
 
 		val ROLE_NAMES = arrayOf(
 			"HIP",
@@ -149,19 +147,6 @@ class OnlineTrackerPositionEstimator(
 
 		val EDGE_HIP_CHEST = EdgeDef(IkDefaults.EDGE_HIP_CHEST_DIRECT, 0, 2, "HIP->CHEST")
 		val ALL_EDGES = EDGES + EDGE_HIP_CHEST
-
-		fun quatToRowMajor3x3(q: Quaternion, out: DoubleArray, offset: Int) = IkMath.quatToMat3(q, out, offset)
-
-		private fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
-
-		private fun isFiniteUnitQuat(q: Quaternion): Boolean {
-			val x = q.x.toDouble()
-			val y = q.y.toDouble()
-			val z = q.z.toDouble()
-			val w = q.w.toDouble()
-			val n2 = x * x + y * y + z * z + w * w
-			return n2.isFinite() && n2 > 1e-24
-		}
 
 		/** Builds `9 x 6` anatomical cold strap priors `[upx, upy, upz, ucx, ucy, ucz]` in meters. */
 		fun buildAnatColdPriors(
@@ -1968,7 +1953,7 @@ class OnlineTrackerPositionEstimator(
 		}
 		var hasInvalidInput = false
 		if (head != null && hasPositionalHmd) {
-			if (ph == null || !isFiniteVec3(ph) || qh == null || !isFiniteUnitQuat(qh)) {
+			if (ph == null || !IkMath.isFiniteVec3(ph) || qh == null || !IkMath.isFiniteNonZeroQuat(qh)) {
 				hmdAgeMs = 1e9
 				hasInvalidInput = true
 			} else {
@@ -1978,7 +1963,7 @@ class OnlineTrackerPositionEstimator(
 			}
 		} else {
 			val phOrNull = ph ?: Vector3.NULL
-			if (!isFiniteVec3(phOrNull) || (qh != null && !isFiniteUnitQuat(qh))) {
+			if (!IkMath.isFiniteVec3(phOrNull) || (qh != null && !IkMath.isFiniteNonZeroQuat(qh))) {
 				hasInvalidInput = true
 			} else {
 				pHmdLatest[0] = phOrNull.x.toDouble()
@@ -1993,7 +1978,7 @@ class OnlineTrackerPositionEstimator(
 			dt = dt,
 			agesMs = ageScratch,
 			enforceLiveGuard = true,
-			qHmd = if (qh != null && isFiniteUnitQuat(qh)) qh else null,
+			qHmd = if (qh != null && IkMath.isFiniteNonZeroQuat(qh)) qh else null,
 			hmdAgeMs = hmdAgeMs,
 			hasPositionalHmd = hasPositionalHmd,
 			hasInvalidInput = hasInvalidInput,
@@ -2016,7 +2001,7 @@ class OnlineTrackerPositionEstimator(
 	private fun packTracker(idx: Int, tracker: dev.slimevr.tracking.trackers.Tracker, nowNs: Long) {
 		val q = tracker.getRotation()
 		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
-		if (!isFiniteUnitQuat(q) || !isFiniteVec3(aW)) {
+		if (!IkMath.isFiniteNonZeroQuat(q) || !IkMath.isFiniteVec3(aW)) {
 			ageScratch[idx] = 1e9
 			return
 		}
@@ -2024,7 +2009,7 @@ class OnlineTrackerPositionEstimator(
 		xNow[base + 0] = aW.x.toDouble()
 		xNow[base + 1] = aW.y.toDouble()
 		xNow[base + 2] = aW.z.toDouble()
-		quatToRowMajor3x3(q, xNow, base + 3)
+		IkMath.quatToMat3(q, xNow, base + 3)
 		System.arraycopy(xNow, base + 3, rAdjLatest, idx * 9, 9)
 		val ldt = tracker.lastDataTickNs
 		ageScratch[idx] = if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
@@ -2109,7 +2094,7 @@ class OnlineTrackerPositionEstimator(
 		ageMs9: DoubleArray? = null,
 	): Boolean {
 		externalHmdOffHead = false
-		var hasInvalid = !isFiniteUnitQuat(qHmd) ||
+		var hasInvalid = !IkMath.isFiniteNonZeroQuat(qHmd) ||
 			!pHmd3[0].isFinite() ||
 			!pHmd3[1].isFinite() ||
 			!pHmd3[2].isFinite()
@@ -2157,26 +2142,6 @@ class OnlineTrackerPositionEstimator(
 		return stepPacked(dt, ageScratch, enforceLiveGuard = true, qHmd = qHmd, hmdAgeMs = hmdAgeMs, hasPositionalHmd = true)
 	}
 
-	private fun quatAngleDegToAnchor(q: Quaternion): Double {
-		val x0 = q.x.toDouble()
-		val y0 = q.y.toDouble()
-		val z0 = q.z.toDouble()
-		val w0 = q.w.toDouble()
-		val n0 = sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
-		val inv0 = if (n0 > 1e-8) 1.0 / n0 else 1.0
-		val dot = abs(
-			(x0 * inv0) *
-				hmdVelAnchorQ[0] +
-				(y0 * inv0) *
-				hmdVelAnchorQ[1] +
-				(z0 * inv0) *
-				hmdVelAnchorQ[2] +
-				(w0 * inv0) *
-				hmdVelAnchorQ[3],
-		).coerceIn(0.0, 1.0)
-		return 2.0 * acos(dot) * RAD_TO_DEG
-	}
-
 	private fun setHmdVelAnchor(q: Quaternion?) {
 		hmdVelAnchorPos[0] = pHmdLatest[0]
 		hmdVelAnchorPos[1] = pHmdLatest[1]
@@ -2217,7 +2182,7 @@ class OnlineTrackerPositionEstimator(
 		if (!anyStale && (!pHmdLatest[0].isFinite() || !pHmdLatest[1].isFinite() || !pHmdLatest[2].isFinite())) {
 			anyStale = true
 		}
-		if (!anyStale && qHmd != null && !isFiniteUnitQuat(qHmd)) {
+		if (!anyStale && qHmd != null && !IkMath.isFiniteNonZeroQuat(qHmd)) {
 			anyStale = true
 		}
 		if (!anyStale) {
@@ -2256,7 +2221,7 @@ class OnlineTrackerPositionEstimator(
 
 		// Shift HMD position to cervical neck base when qHmd is available so pure head rotation does not create fake linear acceleration
 		if (qHmd != null) {
-			quatToRowMajor3x3(qHmd, rHmdScratch, 0)
+			IkMath.quatToMat3(qHmd, rHmdScratch, 0)
 			pHmdSvf[0] = pHmdLatest[0] + headShiftM * rHmdScratch[2] - neckLengthM * rHmdScratch[1]
 			pHmdSvf[1] = pHmdLatest[1] + headShiftM * rHmdScratch[5] - neckLengthM * rHmdScratch[4]
 			pHmdSvf[2] = pHmdLatest[2] + headShiftM * rHmdScratch[8] - neckLengthM * rHmdScratch[7]
@@ -2446,7 +2411,7 @@ class OnlineTrackerPositionEstimator(
 					val dy = pHmdLatest[1] - hmdVelAnchorPos[1]
 					val dz = pHmdLatest[2] - hmdVelAnchorPos[2]
 					hmdSpdLatest = sqrt(dx * dx + dy * dy + dz * dz) / dWin
-					hmdRotDegSLatest = if (qHmd != null) quatAngleDegToAnchor(qHmd) / dWin else 0.0
+					hmdRotDegSLatest = if (qHmd != null) IkMath.quatAngleDeg(qHmd, hmdVelAnchorQ) / dWin else 0.0
 					setHmdVelAnchor(qHmd)
 				}
 			}

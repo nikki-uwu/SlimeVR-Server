@@ -1,6 +1,7 @@
 package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.tracking.processor.Bone
+import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.eiren.util.logging.LogManager
@@ -131,82 +132,6 @@ class AutoHeadingRecovery(
 		} catch (e: Exception) {
 			LogManager.severe("[AutoHeading] Failed to load bundled orientation weights: ${e.message}", e)
 			null
-		}
-
-		fun wrapDeg(deg: Double): Double = IkMath.wrapDeg(deg)
-
-		fun huber2dYawAlign(
-			tx: DoubleArray,
-			tz: DoubleArray,
-			sx: DoubleArray,
-			sz: DoubleArray,
-			count: Int,
-			deltaHub: Double = 0.5,
-			nIter: Int = 6,
-		): Pair<Double, Double> {
-			val actIdx = IntArray(count)
-			val w = DoubleArray(count)
-			return huber2dYawAlignInto(tx, tz, sx, sz, count, actIdx, w, deltaHub, nIter)
-		}
-
-		private fun huber2dYawAlignInto(
-			tx: DoubleArray,
-			tz: DoubleArray,
-			sx: DoubleArray,
-			sz: DoubleArray,
-			count: Int,
-			actIdx: IntArray,
-			w: DoubleArray,
-			deltaHub: Double = 0.5,
-			nIter: Int = 6,
-			magThresh: Double = 0.25,
-		): Pair<Double, Double> {
-			val safeDeltaHub = if (deltaHub.isFinite() && deltaHub > 1e-6) deltaHub else 0.5
-			val magThreshSq = magThresh * magThresh
-			var nAct = 0
-			for (i in 0 until count) {
-				val txi = tx[i]
-				val tzi = tz[i]
-				val sxi = sx[i]
-				val szi = sz[i]
-				if (!txi.isFinite() || !tzi.isFinite() || !sxi.isFinite() || !szi.isFinite()) continue
-				val m2 = txi * txi + tzi * tzi + sxi * sxi + szi * szi
-				if (m2 > magThreshSq) {
-					actIdx[nAct++] = i
-				}
-			}
-			if (nAct < 8) return 0.0 to 0.0
-			for (k in 0 until nAct) w[k] = 1.0
-			var theta = 0.0
-			for (it in 0 until nIter) {
-				var dot = 0.0
-				var crs = 0.0
-				for (k in 0 until nAct) {
-					val i = actIdx[k]
-					val wk = w[k]
-					dot += wk * (tx[i] * sx[i] + tz[i] * sz[i])
-					crs += wk * (sz[i] * tx[i] - sx[i] * tz[i])
-				}
-				if (!dot.isFinite() || !crs.isFinite()) return 0.0 to 0.0
-				theta = atan2(crs, dot)
-				val c = cos(theta)
-				val s = sin(theta)
-				for (k in 0 until nAct) {
-					val i = actIdx[k]
-					val rx = (c * sx[i] + s * sz[i]) - tx[i]
-					val rz = (-s * sx[i] + c * sz[i]) - tz[i]
-					w[k] = 1.0 / max(safeDeltaHub, sqrt(rx * rx + rz * rz))
-				}
-			}
-			val c = cos(theta)
-			val s = sin(theta)
-			var info = 0.0
-			for (k in 0 until nAct) {
-				val i = actIdx[k]
-				info += w[k] * (tx[i] * (c * sx[i] + s * sz[i]) + tz[i] * (-s * sx[i] + c * sz[i]))
-			}
-			if (!theta.isFinite() || !info.isFinite()) return 0.0 to 0.0
-			return theta to max(0.0, info)
 		}
 
 		internal fun isEdgeActiveForTopology(e: Int, dropWaist: Boolean, dropLeftArm: Boolean, dropRightArm: Boolean): Boolean = when (e) {
@@ -1631,6 +1556,7 @@ class AutoHeadingRecovery(
 	private val wsAcZ = DoubleArray(RING_25HZ_CAP)
 	private val wsActIdx = IntArray(RING_25HZ_CAP)
 	private val wsHubW = DoubleArray(RING_25HZ_CAP)
+	private val wsHubOut2 = DoubleArray(2)
 	private val wsEdgesU6 = Array(totalEdges) { DoubleArray(6) }
 	private val wsUCh3 = DoubleArray(3)
 	private val wsCurApplied = DoubleArray(NUM_IMUS)
@@ -3759,7 +3685,7 @@ class AutoHeadingRecovery(
 		if (sqrt(ahSum / k) < COM_MIN_AH_RMS || sqrt(bodySum / k) < COM_MIN_BODY_RMS) {
 			return ComAlignResult(false, 0.0, 0.0, 0.0)
 		}
-		val (th, inf) = huber2dYawAlignInto(
+		IkMath.huber2dYawAlignInto(
 			wsApX,
 			wsApZ,
 			wsAcX,
@@ -3768,8 +3694,12 @@ class AutoHeadingRecovery(
 			wsActIdx,
 			wsHubW,
 			deltaHub = COM_DELTA_HUB,
+			nIter = 6,
 			magThresh = COM_MAG_THRESH,
+			outInfo2 = wsHubOut2,
 		)
+		val th = wsHubOut2[0]
+		val inf = wsHubOut2[1]
 		val ct = cos(th)
 		val st = sin(th)
 		for (m in 0 until k) {
@@ -3834,7 +3764,21 @@ class AutoHeadingRecovery(
 				acZ[k] = af[cA + 2] + kf[cK + 6] * ucx + kf[cK + 7] * ucy + kf[cK + 8] * ucz
 				k++
 			}
-			val (th, inf) = huber2dYawAlignInto(apX, apZ, acX, acZ, nUp, wsActIdx, wsHubW, deltaHub = 0.5)
+			IkMath.huber2dYawAlignInto(
+				apX,
+				apZ,
+				acX,
+				acZ,
+				nUp,
+				wsActIdx,
+				wsHubW,
+				deltaHub = 0.5,
+				nIter = 6,
+				magThresh = 0.25,
+				outInfo2 = wsHubOut2,
+			)
+			val th = wsHubOut2[0]
+			val inf = wsHubOut2[1]
 			dE[ed.index] = th
 			infE[ed.index] = inf // already 25 Hz equivalent units!
 			val ct = cos(th)
@@ -3878,9 +3822,21 @@ class AutoHeadingRecovery(
 					apZ[k] = ahf[i * 3 + 2]
 					k++
 				}
-				val res = huber2dYawAlignInto(apX, apZ, acX, acZ, k, wsActIdx, wsHubW, deltaHub = 0.5)
-				dCh = res.first
-				infCh = res.second
+				IkMath.huber2dYawAlignInto(
+					apX,
+					apZ,
+					acX,
+					acZ,
+					k,
+					wsActIdx,
+					wsHubW,
+					deltaHub = 0.5,
+					nIter = 6,
+					magThresh = 0.25,
+					outInfo2 = wsHubOut2,
+				)
+				dCh = wsHubOut2[0]
+				infCh = wsHubOut2[1]
 			}
 		} else {
 			var k = 0
@@ -3894,9 +3850,21 @@ class AutoHeadingRecovery(
 				apZ[k] = ahf[i * 3 + 2]
 				k++
 			}
-			val res = huber2dYawAlignInto(apX, apZ, acX, acZ, k, wsActIdx, wsHubW, deltaHub = 0.5)
-			dCh = res.first
-			infCh = res.second
+			IkMath.huber2dYawAlignInto(
+				apX,
+				apZ,
+				acX,
+				acZ,
+				k,
+				wsActIdx,
+				wsHubW,
+				deltaHub = 0.5,
+				nIter = 6,
+				magThresh = 0.25,
+				outInfo2 = wsHubOut2,
+			)
+			dCh = wsHubOut2[0]
+			infCh = wsHubOut2[1]
 		}
 		return RawEdgeYaws(dE, infE, rE, dCh, infCh)
 	}

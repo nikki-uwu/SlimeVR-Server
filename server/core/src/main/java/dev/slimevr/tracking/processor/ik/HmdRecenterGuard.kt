@@ -94,14 +94,6 @@ class HmdRecenterGuard {
 			return ldt <= 0L || (nowNs - ldt) * 1e-6 <= MAX_HMD_AGE_MS
 		}
 
-		private fun isFiniteVec(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
-
-		private fun isValidQuat(q: Quaternion): Boolean {
-			if (!q.w.isFinite() || !q.x.isFinite() || !q.y.isFinite() || !q.z.isFinite()) return false
-			val n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
-			return n2 > 1e-8f
-		}
-
 		private fun isPhysicalBodyImu(t: Tracker): Boolean = t.allowReset &&
 			!t.isHmd &&
 			!t.isComputed &&
@@ -198,7 +190,7 @@ class HmdRecenterGuard {
 		}
 		val pNow = headTracker.position
 		val qRawNow = headTracker.getRotation()
-		if (!isFiniteVec(pNow) || !isValidQuat(qRawNow)) {
+		if (!IkMath.isFiniteVec3(pNow) || !IkMath.isFiniteNonZeroQuat(qRawNow, 1e-8)) {
 			return enterLost(dtS)
 		}
 		val qNow = canonicalizeQuat(qRawNow)
@@ -210,7 +202,7 @@ class HmdRecenterGuard {
 		// 2. SteamVR linear dead-reckoning detector: non-zero velocity bit-identical >= 0.10 s
 		val hasVel = headTracker.hasVelocity
 		val vNow = if (hasVel) headTracker.getVelocity() else Vector3.NULL
-		if (hasVel && isFiniteVec(vNow)) {
+		if (hasVel && IkMath.isFiniteVec3(vNow)) {
 			val vNormSq = vNow.x * vNow.x + vNow.y * vNow.y + vNow.z * vNow.z
 			if (vNormSq > 1e-10f) {
 				val xb = vNow.x.toRawBits()
@@ -305,7 +297,7 @@ class HmdRecenterGuard {
 
 		var accelJump = false
 		if (dtS >= 0.004) {
-			if (hasVel && hasPrevVelSample && isFiniteVec(vNow) && dp > ACCEL_MIN_DP_M) {
+			if (hasVel && hasPrevVelSample && IkMath.isFiniteVec3(vNow) && dp > ACCEL_MIN_DP_M) {
 				val dvx = (vNow.x - prevVel.x).toDouble()
 				val dvy = (vNow.y - prevVel.y).toDouble()
 				val dvz = (vNow.z - prevVel.z).toDouble()
@@ -433,7 +425,7 @@ class HmdRecenterGuard {
 			val t = bodyTrackers[i]
 			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
 			val qCur = t.getRawRotation()
-			if (!isValidQuat(qCur)) continue
+			if (!IkMath.isFiniteNonZeroQuat(qCur, 1e-8)) continue
 			var matchedThis = false
 			for (j in 0 until snapCount) {
 				if (snapIds[j] == t.id) {
@@ -462,7 +454,7 @@ class HmdRecenterGuard {
 			val t = bodyTrackers[i]
 			if (!isPhysicalBodyImu(t) || !isFreshImu(t, nowNs)) continue
 			val qRaw = t.getRawRotation()
-			if (!isValidQuat(qRaw)) continue
+			if (!IkMath.isFiniteNonZeroQuat(qRaw, 1e-8)) continue
 			if (n >= IMU_SNAP_CAP) break
 			snapIds[n] = t.id
 			snapQ[n] = qRaw
@@ -482,7 +474,7 @@ class HmdRecenterGuard {
 	) {
 		prevPos = pNow
 		prevRot = qNow
-		if (hasVel && isFiniteVec(vNow)) {
+		if (hasVel && IkMath.isFiniteVec3(vNow)) {
 			prevVel = vNow
 			hasPrevVelSample = true
 		} else {

@@ -8,6 +8,7 @@ import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -177,8 +178,8 @@ class Session10HardeningTest {
 						ar[j * 3 + 0] = bb.getFloat(o + 32)
 						ar[j * 3 + 1] = bb.getFloat(o + 36)
 						ar[j * 3 + 2] = bb.getFloat(o + 40)
-						OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion(qrw, qrx, qry, qrz).unit(), rr, j * 9)
-						OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion(qaw, qax, qay, qaz).unit(), ra, j * 9)
+						IkMath.quatToMat3(Quaternion(qrw, qrx, qry, qrz).unit(), rr, j * 9)
+						IkMath.quatToMat3(Quaternion(qaw, qax, qay, qaz).unit(), ra, j * 9)
 					}
 					qRawList.add(qr)
 					qAdjList.add(qa)
@@ -307,7 +308,7 @@ class Session10HardeningTest {
 		val ahSyn = AutoHeadingRecovery(strapSyn)
 		val qId = Array(9) { Quaternion.IDENTITY }
 		val rId = DoubleArray(81)
-		for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(Quaternion.IDENTITY, rId, j * 9)
+		for (j in 0 until 9) IkMath.quatToMat3(Quaternion.IDENTITY, rId, j * 9)
 		val aZero = DoubleArray(27)
 		val phStand = doubleArrayOf(0.0, 2.15, 0.0)
 		// Warm up upright standing with slight head sway so yStandM locks ~2.15 m
@@ -333,7 +334,7 @@ class Session10HardeningTest {
 			val qBody = EulerAngles(EulerOrder.YZX, 0f, bodyYaw, 0f).toQuaternion()
 			val qArr = Array(9) { qBody }
 			val rArr = DoubleArray(81)
-			for (j in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qBody, rArr, j * 9)
+			for (j in 0 until 9) IkMath.quatToMat3(qBody, rArr, j * 9)
 			val aBody = DoubleArray(27)
 			aBody[2 * 3 + 0] = 0.6 * sin(t * 5.0)
 			strapSyn.stepDirect(0.04, aBody, rArr, phTbl)
@@ -584,20 +585,15 @@ class Session10HardeningTest {
 		propCal.startCapture()
 
 		for (k in sl.t.indices) {
-			val qArr = flatToQuatArray(sl.qAdjFlat[k])
-			propCal.addDirectSample(
+			propCal.addDirectSampleV2(
 				tS = sl.t[k] - sl.t[0],
+				connectedMask = 0x1FF,
 				phX = sl.pHmd[k].x.toDouble(),
 				phY = sl.pHmd[k].y.toDouble(),
 				phZ = sl.pHmd[k].z.toDouble(),
 				qH = sl.qHmd[k],
-				qHip = qArr[0],
-				qWaist = qArr[1],
-				qChest = qArr[2],
-				qLTh = qArr[3],
-				qRTh = qArr[4],
-				qLSh = qArr[5],
-				qRSh = qArr[6],
+				qRaw9x4 = sl.qRawFlat[k],
+				aRaw9x3 = sl.aRawFlat[k],
 			)
 		}
 
@@ -732,7 +728,7 @@ class Session10HardeningTest {
 		fun legsMaeVsCleanDeg(clean: ContinuousMountingCalibrator.SolveOutcome, test: ContinuousMountingCalibrator.SolveOutcome): Double {
 			var sum = 0.0
 			for (k in intArrayOf(3, 4, 5, 6)) {
-				sum += abs(AutoHeadingRecovery.wrapDeg((test.phiRad[k] - clean.phiRad[k]) * RAD_TO_DEG))
+				sum += abs(IkMath.wrapDeg((test.phiRad[k] - clean.phiRad[k]) * RAD_TO_DEG))
 			}
 			return sum / 4.0
 		}
@@ -1012,7 +1008,7 @@ class Session10HardeningTest {
 				if (sitStandSlice.t[k] >= 6128.0) {
 					var mae = 0.0
 					for (j in 0 until 9) {
-						mae += abs(AutoHeadingRecovery.wrapDeg(trueRc9Deg[j] - snap.appliedYawDeg[j]))
+						mae += abs(IkMath.wrapDeg(trueRc9Deg[j] - snap.appliedYawDeg[j]))
 					}
 					mae /= 9.0
 					if (mae < minRoomMae) minRoomMae = mae

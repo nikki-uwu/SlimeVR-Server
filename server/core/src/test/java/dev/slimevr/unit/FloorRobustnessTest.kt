@@ -205,7 +205,7 @@ class FloorRobustnessTest {
 			val errs = DoubleArray(9)
 			for (k in 0 until 9) {
 				val rStand = DoubleArray(9)
-				ContinuousMountingCalibrator.quatToMat3(
+				IkMath.quatToMat3(
 					qRawStand[k].x.toDouble(),
 					qRawStand[k].y.toDouble(),
 					qRawStand[k].z.toDouble(),
@@ -214,7 +214,7 @@ class FloorRobustnessTest {
 				)
 				val rmEst = mul3(transpose3(rStand), rotYMat(-phiRad[k]))
 				val d = mul3(transpose3(rmGt[k]), rmEst)
-				errs[k] = ContinuousMountingCalibrator.wrapDeg(atan2(d[2] - d[6], d[0] + d[8]) * RAD_TO_DEG)
+				errs[k] = IkMath.wrapDeg(atan2(d[2] - d[6], d[0] + d[8]) * RAD_TO_DEG)
 			}
 			return errs
 		}
@@ -683,7 +683,7 @@ class FloorRobustnessTest {
 
 			for (k in 0 until 9) {
 				val qk = pose.qImu9[k]
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qk, rAdj81, k * 9)
+				IkMath.quatToMat3(qk, rAdj81, k * 9)
 				bodyRots9[k * 4 + 0] = qk.x
 				bodyRots9[k * 4 + 1] = qk.y
 				bodyRots9[k * 4 + 2] = qk.z
@@ -801,7 +801,19 @@ class FloorRobustnessTest {
 		// 1. Batch solveBatchWithSmartStand across static -50, 0, +50, +115 cm floor shifts
 		fun runBatchShift(floorOffsetM: Double, includeOpposingKickForBoutFallback: Boolean): ContinuousMountingCalibrator.SolveOutcome {
 			val standY = 1.60 - floorOffsetM
-			val frames = ArrayList<ContinuousMountingCalibrator.CaptureFrame>(1100)
+			val nTotal = (2.5 / dt).toInt() +
+				(6.0 / dt).toInt() +
+				(if (includeOpposingKickForBoutFallback) (1.5 / dt).toInt() + (0.5 / dt).toInt() else 0) +
+				(4.0 / dt).toInt() +
+				(4.0 / dt).toInt() +
+				(1.5 / dt).toInt()
+			val tSec = DoubleArray(nTotal)
+			val connMask = IntArray(nTotal) { 511 }
+			val qRaw = FloatArray(nTotal * 36)
+			val aRaw = FloatArray(nTotal * 27)
+			val hmdPos = FloatArray(nTotal * 3)
+			val hmdRot = FloatArray(nTotal * 4)
+			var idx = 0
 			var t = 0.0
 
 			fun appendPhase(durS: Double, poseFn: (tLocal: Double) -> Triple<DoubleArray, Double, Triple<Double, Double, Double>>) {
@@ -810,8 +822,7 @@ class FloorRobustnessTest {
 					val (hmdP, hyDeg, tilts) = poseFn(i * dt)
 					val (tpDeg, thDeg, shDeg) = tilts
 					val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
-					val qArr = FloatArray(36)
-					val aArr = FloatArray(27)
+					val qBase = idx * 36
 					for (k in 0 until 9) {
 						val segPitchRad = when {
 							k in 0..2 -> (-tpDeg * DEG_TO_RAD)
@@ -820,22 +831,23 @@ class FloorRobustnessTest {
 							else -> (-0.7 * max(tpDeg, abs(thDeg)) * DEG_TO_RAD)
 						}
 						val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
-						val qRaw = ContinuousMountingCalibrator.mat3ToQuat(rRaw)
-						qArr[k * 4 + 0] = qRaw.x
-						qArr[k * 4 + 1] = qRaw.y
-						qArr[k * 4 + 2] = qRaw.z
-						qArr[k * 4 + 3] = qRaw.w
+						val qk = IkMath.mat3ToQuat(rRaw)
+						qRaw[qBase + k * 4 + 0] = qk.x
+						qRaw[qBase + k * 4 + 1] = qk.y
+						qRaw[qBase + k * 4 + 2] = qk.z
+						qRaw[qBase + k * 4 + 3] = qk.w
 					}
-					frames.add(
-						ContinuousMountingCalibrator.CaptureFrame(
-							tSec = t,
-							connectedMask = 511,
-							qRaw = qArr,
-							aRaw = aArr,
-							hmdPos = floatArrayOf(hmdP[0].toFloat(), hmdP[1].toFloat(), hmdP[2].toFloat()),
-							hmdRot = floatArrayOf(qH.x, qH.y, qH.z, qH.w),
-						),
-					)
+					tSec[idx] = t
+					val pBase = idx * 3
+					hmdPos[pBase + 0] = hmdP[0].toFloat()
+					hmdPos[pBase + 1] = hmdP[1].toFloat()
+					hmdPos[pBase + 2] = hmdP[2].toFloat()
+					val rBase = idx * 4
+					hmdRot[rBase + 0] = qH.x
+					hmdRot[rBase + 1] = qH.y
+					hmdRot[rBase + 2] = qH.z
+					hmdRot[rBase + 3] = qH.w
+					idx++
 					t += dt
 				}
 			}
@@ -874,7 +886,13 @@ class FloorRobustnessTest {
 			}
 
 			return ContinuousMountingCalibrator.solveBatchWithSmartStand(
-				captured = frames,
+				nTotal = idx,
+				tSec = tSec,
+				connMask = connMask,
+				qRaw = qRaw,
+				aRaw = aRaw,
+				hmdPos = hmdPos,
+				hmdRot = hmdRot,
 				connCopy = connAll,
 				armsCopy = armsBack,
 			)
@@ -928,7 +946,7 @@ class FloorRobustnessTest {
 								else -> (-0.7 * tpDeg * DEG_TO_RAD)
 							}
 							val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
-							imus[k].setRotation(ContinuousMountingCalibrator.mat3ToQuat(rRaw))
+							imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 							imus[k].setAcceleration(Vector3.NULL)
 						}
 						cal.tickFromSkeleton(skel, (t * 1e9).toLong())

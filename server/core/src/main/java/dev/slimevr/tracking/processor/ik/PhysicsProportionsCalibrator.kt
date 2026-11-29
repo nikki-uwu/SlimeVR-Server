@@ -4,7 +4,6 @@ import dev.slimevr.VRServer
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Quaternion
@@ -289,37 +288,6 @@ class PhysicsProportionsCalibrator {
 		private fun smoothstep01(x: Double): Double {
 			val t = x.coerceIn(0.0, 1.0)
 			return t * t * (3.0 - 2.0 * t)
-		}
-
-		private fun angSpeedDegFlat(rA: DoubleArray, offA: Int, rB: DoubleArray, offB: Int, dt: Double): Double {
-			var tr = 0.0
-			for (c in 0 until 9) {
-				tr += rA[offA + c] * rB[offB + c]
-			}
-			val cosA = ((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)
-			return acos(cosA) * RAD_TO_DEG / max(dt, 1e-3)
-		}
-
-		private fun angSpeedDegFlat(rA: FloatArray, offA: Int, rB: FloatArray, offB: Int, dt: Double): Double {
-			var tr = 0.0
-			for (c in 0 until 9) {
-				tr += rA[offA + c].toDouble() * rB[offB + c].toDouble()
-			}
-			val cosA = ((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)
-			return acos(cosA) * RAD_TO_DEG / max(dt, 1e-3)
-		}
-
-		private fun cosTiltRelativeFlat(curR: DoubleArray, offCur: Int, refR: DoubleArray?, offRef: Int): Double = if (refR == null) {
-			curR[offCur + 4].coerceIn(-1.0, 1.0)
-		} else {
-			(
-				curR[offCur + 3] *
-					refR[offRef + 3] +
-					curR[offCur + 4] *
-					refR[offRef + 4] +
-					curR[offCur + 5] *
-					refR[offRef + 5]
-				).coerceIn(-1.0, 1.0)
 		}
 
 		private fun symGramSingularValuesDesc(gram: DoubleArray, dim: Int, totalWeight: Double): DoubleArray {
@@ -748,41 +716,20 @@ class PhysicsProportionsCalibrator {
 	}
 
 	// Zero-GC SoA capture buffers (allocated lazily and grown dynamically from INITIAL_CAP up to MAX_FRAMES; nulled immediately on release)
-	private var frameCount: Int = 0
-	private var bufCapacity: Int = 0
-	private var bufTSec: DoubleArray? = null
-	private var bufHmdPos: FloatArray? = null // MAX_FRAMES * 3
-	private var bufHmdRot: FloatArray? = null // MAX_FRAMES * 4 (x, y, z, w)
-	private var bufConnMask: IntArray? = null
-	private var bufFreshMask: IntArray? = null
-	private var bufHasRawImu: BooleanArray? = null
-	private var bufQRaw: FloatArray? = null // MAX_FRAMES * 36
-	private var bufARaw: FloatArray? = null // MAX_FRAMES * 27
-	private var bufRAlignedDirect: FloatArray? = null // lazily allocated only when addDirectSample() is called
-	private var bufHasHandL: BooleanArray? = null
-	private var bufHasHandRotL: BooleanArray? = null
-	private var bufHandPosL: FloatArray? = null // MAX_FRAMES * 3
-	private var bufHandRotL: FloatArray? = null // MAX_FRAMES * 4 (x, y, z, w)
-	private var bufHandNeedResetL: BooleanArray? = null
-	private var bufHasHandR: BooleanArray? = null
-	private var bufHasHandRotR: BooleanArray? = null
-	private var bufHandPosR: FloatArray? = null // MAX_FRAMES * 3
-	private var bufHandRotR: FloatArray? = null // MAX_FRAMES * 4 (x, y, z, w)
-	private var bufHandNeedResetR: BooleanArray? = null
+	private val capBuf = IkCaptureBuffer(
+		kSlots = NUM_TRACKERS,
+		useBitmasks = true,
+		trackFreshMask = true,
+		includeHandRotAndReset = true,
+		initialCap = INITIAL_CAP,
+		maxFrames = MAX_FRAMES,
+	)
+	private val captureHelper = IkSkeletonCaptureHelper(NUM_TRACKERS)
 
 	private val armsResetModes = Array(NUM_TRACKERS) { ArmsResetModes.BACK }
 
 	// Preallocated zero-alloc capture tick scratch
 	private val scratchTrackers = arrayOfNulls<Tracker>(NUM_TRACKERS)
-	private val prevTickTrackerNs = LongArray(NUM_TRACKERS + 3)
-	private val scratchQRaw36 = FloatArray(NUM_TRACKERS * 4)
-	private val scratchARaw27 = FloatArray(NUM_TRACKERS * 3)
-	private val scratchHmdPos3 = FloatArray(3)
-	private val scratchHmdRot4 = FloatArray(4)
-	private val scratchHandPosL3 = FloatArray(3)
-	private val scratchHandRotL4 = FloatArray(4)
-	private val scratchHandPosR3 = FloatArray(3)
-	private val scratchHandRotR4 = FloatArray(4)
 	private val liveCurRawMatsFlat = DoubleArray(NUM_TRACKERS * 9)
 	private val livePrevRawMatsFlat = DoubleArray(NUM_TRACKERS * 9)
 	private val liveRawRefMatsFlat = DoubleArray(NUM_TRACKERS * 9)
@@ -791,9 +738,6 @@ class PhysicsProportionsCalibrator {
 	private var hasLivePrev: Boolean = false
 	private var hasLiveRawRef: Boolean = false
 	private var prevLiveTSec: Double = 0.0
-	private var cachedFallbackL: Tracker? = null
-	private var cachedFallbackR: Tracker? = null
-	private var lastCtrlLookupNs: Long = 0L
 
 	@Volatile
 	var captureState: CaptureState = CaptureState.IDLE
@@ -810,103 +754,26 @@ class PhysicsProportionsCalibrator {
 	private var pendingMountingOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
 
 	private var startNs: Long = 0L
-	private var lastSampleNs: Long = 0L
 	private var liveHeadTurnFrames: Int = 0
 	private var liveSquatBendFrames: Int = 0
 
-	private fun ensureCaptureBuffers() {
-		if (bufTSec != null) return
-		val cap = INITIAL_CAP
-		bufCapacity = cap
-		bufTSec = DoubleArray(cap)
-		bufHmdPos = FloatArray(cap * 3)
-		bufHmdRot = FloatArray(cap * 4)
-		bufConnMask = IntArray(cap)
-		bufFreshMask = IntArray(cap)
-		bufHasRawImu = BooleanArray(cap)
-		bufQRaw = FloatArray(cap * 36)
-		bufARaw = FloatArray(cap * 27)
-		bufHasHandL = BooleanArray(cap)
-		bufHasHandRotL = BooleanArray(cap)
-		bufHandPosL = FloatArray(cap * 3)
-		bufHandRotL = FloatArray(cap * 4)
-		bufHandNeedResetL = BooleanArray(cap)
-		bufHasHandR = BooleanArray(cap)
-		bufHasHandRotR = BooleanArray(cap)
-		bufHandPosR = FloatArray(cap * 3)
-		bufHandRotR = FloatArray(cap * 4)
-		bufHandNeedResetR = BooleanArray(cap)
-	}
-
-	private fun ensureCaptureCapacity(needed: Int) {
-		if (needed <= bufCapacity) return
-		val newCap = min(
-			MAX_FRAMES,
-			max(needed, bufCapacity + max(INITIAL_CAP, bufCapacity / 2)),
-		)
-		bufTSec = bufTSec!!.copyOf(newCap)
-		bufHmdPos = bufHmdPos!!.copyOf(newCap * 3)
-		bufHmdRot = bufHmdRot!!.copyOf(newCap * 4)
-		bufConnMask = bufConnMask!!.copyOf(newCap)
-		bufFreshMask = bufFreshMask!!.copyOf(newCap)
-		bufHasRawImu = bufHasRawImu!!.copyOf(newCap)
-		bufQRaw = bufQRaw!!.copyOf(newCap * 36)
-		bufARaw = bufARaw!!.copyOf(newCap * 27)
-		bufRAlignedDirect?.let { bufRAlignedDirect = it.copyOf(newCap * 81) }
-		bufHasHandL = bufHasHandL!!.copyOf(newCap)
-		bufHasHandRotL = bufHasHandRotL!!.copyOf(newCap)
-		bufHandPosL = bufHandPosL!!.copyOf(newCap * 3)
-		bufHandRotL = bufHandRotL!!.copyOf(newCap * 4)
-		bufHandNeedResetL = bufHandNeedResetL!!.copyOf(newCap)
-		bufHasHandR = bufHasHandR!!.copyOf(newCap)
-		bufHasHandRotR = bufHasHandRotR!!.copyOf(newCap)
-		bufHandPosR = bufHandPosR!!.copyOf(newCap * 3)
-		bufHandRotR = bufHandRotR!!.copyOf(newCap * 4)
-		bufHandNeedResetR = bufHandNeedResetR!!.copyOf(newCap)
-		bufCapacity = newCap
-	}
-
 	private fun releaseCaptureFrames() {
-		frameCount = 0
-		bufCapacity = 0
-		bufTSec = null
-		bufHmdPos = null
-		bufHmdRot = null
-		bufConnMask = null
-		bufFreshMask = null
-		bufHasRawImu = null
-		bufQRaw = null
-		bufARaw = null
-		bufRAlignedDirect = null
-		bufHasHandL = null
-		bufHasHandRotL = null
-		bufHandPosL = null
-		bufHandRotL = null
-		bufHandNeedResetL = null
-		bufHasHandR = null
-		bufHasHandRotR = null
-		bufHandPosR = null
-		bufHandRotR = null
-		bufHandNeedResetR = null
+		capBuf.release()
+		captureHelper.resetTiming()
 		hasLivePrev = false
 		hasLiveRawRef = false
 		prevLiveTSec = 0.0
-		cachedFallbackL = null
-		cachedFallbackR = null
-		lastCtrlLookupNs = 0L
 	}
 
 	@Synchronized
 	fun startCapture() {
 		releaseCaptureFrames()
-		ensureCaptureBuffers()
+		capBuf.ensureAllocated()
 		armsResetModes.fill(ArmsResetModes.BACK)
 		pendingMountingOutcome = null
 		lastProposal = null
 		lastError = null
 		startNs = 0L
-		lastSampleNs = 0L
-		prevTickTrackerNs.fill(0L)
 		liveHeadTurnFrames = 0
 		liveSquatBendFrames = 0
 		captureState = CaptureState.CAPTURING
@@ -924,10 +791,7 @@ class PhysicsProportionsCalibrator {
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != CaptureState.CAPTURING) return
-		if (frameCount >= MAX_FRAMES) return
-
-		val elapsedNs = if (lastSampleNs == 0L) Long.MAX_VALUE else nowNs - lastSampleNs
-		if (elapsedNs < MIN_SAMPLE_INTERVAL_NS) return
+		if (capBuf.count >= MAX_FRAMES) return
 
 		val head = skeleton.headTracker ?: return
 		if (!head.hasPosition || !head.hasRotation) return
@@ -940,60 +804,20 @@ class PhysicsProportionsCalibrator {
 		val rSh = skeleton.rightLowerLegTracker ?: return
 
 		ContinuousMountingCalibrator.fillSkeletonTrackers(skeleton, scratchTrackers)
+		if (!captureHelper.isTickReady200Hz(nowNs, scratchTrackers, NUM_TRACKERS, head)) return
 
-		var lHand = skeleton.leftHandTracker
-		var rHand = skeleton.rightHandTracker
-
-		var hasAnyDataTick = false
-		var anyAdvanced = false
-		for (k in 0 until NUM_TRACKERS) {
-			val tr = scratchTrackers[k] ?: continue
-			val tick = tr.lastDataTickNs
-			if (tick != 0L) {
-				hasAnyDataTick = true
-				if (tick != prevTickTrackerNs[k]) anyAdvanced = true
-			}
-		}
-		val headTick = head.lastDataTickNs
-		if (headTick != 0L) {
-			hasAnyDataTick = true
-			if (headTick != prevTickTrackerNs[NUM_TRACKERS]) anyAdvanced = true
-		}
-
-		val shouldSample = (lastSampleNs == 0L) ||
-			(elapsedNs >= HEARTBEAT_INTERVAL_NS) ||
-			(anyAdvanced || !hasAnyDataTick)
-		if (!shouldSample) return
-
-		// Resolve unassigned fallback controllers at most every 0.5 s to avoid 1000 Hz FastList alloc
-		if (lHand == null || rHand == null) {
-			val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
-			if (fbList != null) {
-				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
-				if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
-			} else {
-				if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
-				if (cachedFallbackR?.status?.sendData != true) cachedFallbackR = null
-				if (lastCtrlLookupNs == 0L || (nowNs - lastCtrlLookupNs) >= 500_000_000L) {
-					lastCtrlLookupNs = nowNs
-					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
-					if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
-				}
-				if (lHand == null) lHand = cachedFallbackL
-				if (rHand == null) rHand = cachedFallbackR
-			}
-		}
-
-		for (k in 0 until NUM_TRACKERS) {
-			prevTickTrackerNs[k] = scratchTrackers[k]?.lastDataTickNs ?: 0L
-		}
-		prevTickTrackerNs[NUM_TRACKERS] = headTick
-		prevTickTrackerNs[NUM_TRACKERS + 1] = lHand?.lastDataTickNs ?: 0L
-		prevTickTrackerNs[NUM_TRACKERS + 2] = rHand?.lastDataTickNs ?: 0L
+		captureHelper.resolveHands(skeleton, nowNs)
+		val lHand = captureHelper.resolvedHandL
+		val rHand = captureHelper.resolvedHandR
+		captureHelper.recordTickTimestamps(scratchTrackers, NUM_TRACKERS, head, lHand, rHand, nowNs)
 
 		if (startNs == 0L) startNs = nowNs
-		lastSampleNs = nowNs
 		val tS = (nowNs - startNs) * 1e-9
+
+		val qRawScratch = captureHelper.scratchQRaw
+		val aRawScratch = captureHelper.scratchARaw
+		val hmdPosScratch = captureHelper.scratchHmdPos3
+		val hmdRotScratch = captureHelper.scratchHmdRot4
 
 		var connMask = 0
 		var freshMask = 0
@@ -1007,23 +831,23 @@ class PhysicsProportionsCalibrator {
 					freshMask = freshMask or (1 shl k)
 				}
 				val qr = tr.getRawRotation()
-				scratchQRaw36[k * 4 + 0] = qr.x
-				scratchQRaw36[k * 4 + 1] = qr.y
-				scratchQRaw36[k * 4 + 2] = qr.z
-				scratchQRaw36[k * 4 + 3] = qr.w
+				qRawScratch[k * 4 + 0] = qr.x
+				qRawScratch[k * 4 + 1] = qr.y
+				qRawScratch[k * 4 + 2] = qr.z
+				qRawScratch[k * 4 + 3] = qr.w
 				val acc = tr.getAcceleration()
-				scratchARaw27[k * 3 + 0] = acc.x
-				scratchARaw27[k * 3 + 1] = acc.y
-				scratchARaw27[k * 3 + 2] = acc.z
-				OnlineTrackerPositionEstimator.quatToRowMajor3x3(qr, liveCurRawMatsFlat, k * 9)
+				aRawScratch[k * 3 + 0] = acc.x
+				aRawScratch[k * 3 + 1] = acc.y
+				aRawScratch[k * 3 + 2] = acc.z
+				IkMath.quatToMat3(qr, liveCurRawMatsFlat, k * 9)
 			} else {
-				scratchQRaw36[k * 4 + 0] = 0f
-				scratchQRaw36[k * 4 + 1] = 0f
-				scratchQRaw36[k * 4 + 2] = 0f
-				scratchQRaw36[k * 4 + 3] = 1f
-				scratchARaw27[k * 3 + 0] = 0f
-				scratchARaw27[k * 3 + 1] = 0f
-				scratchARaw27[k * 3 + 2] = 0f
+				qRawScratch[k * 4 + 0] = 0f
+				qRawScratch[k * 4 + 1] = 0f
+				qRawScratch[k * 4 + 2] = 0f
+				qRawScratch[k * 4 + 3] = 1f
+				aRawScratch[k * 3 + 0] = 0f
+				aRawScratch[k * 3 + 1] = 0f
+				aRawScratch[k * 3 + 2] = 0f
 				val fb = when (k) {
 					0 -> hip
 					1 -> waist
@@ -1035,7 +859,7 @@ class PhysicsProportionsCalibrator {
 					else -> null
 				}
 				if (fb != null) {
-					OnlineTrackerPositionEstimator.quatToRowMajor3x3(fb.getRawRotation(), liveCurRawMatsFlat, k * 9)
+					IkMath.quatToMat3(fb.getRawRotation(), liveCurRawMatsFlat, k * 9)
 				} else {
 					val o = k * 9
 					liveCurRawMatsFlat.fill(0.0, o, o + 9)
@@ -1048,178 +872,32 @@ class PhysicsProportionsCalibrator {
 
 		val ph = head.position
 		val qh = head.getRotation()
-		scratchHmdPos3[0] = ph.x
-		scratchHmdPos3[1] = ph.y
-		scratchHmdPos3[2] = ph.z
-		scratchHmdRot4[0] = qh.x
-		scratchHmdRot4[1] = qh.y
-		scratchHmdRot4[2] = qh.z
-		scratchHmdRot4[3] = qh.w
-		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qh, liveCurHmdMat, 0)
+		hmdPosScratch[0] = ph.x
+		hmdPosScratch[1] = ph.y
+		hmdPosScratch[2] = ph.z
+		hmdRotScratch[0] = qh.x
+		hmdRotScratch[1] = qh.y
+		hmdRotScratch[2] = qh.z
+		hmdRotScratch[3] = qh.w
+		IkMath.quatToMat3(qh, liveCurHmdMat, 0)
 
-		var hasL = false
-		var hasRotL = false
-		var hasR = false
-		var hasRotR = false
-		var needRstL = false
-		var needRstR = false
-		if (lHand != null && lHand.hasPosition && lHand.status.sendData) {
-			hasL = true
-			val p = lHand.position
-			scratchHandPosL3[0] = p.x
-			scratchHandPosL3[1] = p.y
-			scratchHandPosL3[2] = p.z
-			hasRotL = lHand.hasRotation
-			if (hasRotL) {
-				val q = lHand.getRotation()
-				scratchHandRotL4[0] = q.x
-				scratchHandRotL4[1] = q.y
-				scratchHandRotL4[2] = q.z
-				scratchHandRotL4[3] = q.w
-			} else {
-				scratchHandRotL4[0] = 0f
-				scratchHandRotL4[1] = 0f
-				scratchHandRotL4[2] = 0f
-				scratchHandRotL4[3] = 1f
-			}
-			needRstL = !skeleton.isTrackingLeftArmFromController || lHand.needReset
-		} else {
-			scratchHandPosL3.fill(0f)
-			scratchHandRotL4[0] = 0f
-			scratchHandRotL4[1] = 0f
-			scratchHandRotL4[2] = 0f
-			scratchHandRotL4[3] = 1f
-		}
-		if (rHand != null && rHand.hasPosition && rHand.status.sendData) {
-			hasR = true
-			val p = rHand.position
-			scratchHandPosR3[0] = p.x
-			scratchHandPosR3[1] = p.y
-			scratchHandPosR3[2] = p.z
-			hasRotR = rHand.hasRotation
-			if (hasRotR) {
-				val q = rHand.getRotation()
-				scratchHandRotR4[0] = q.x
-				scratchHandRotR4[1] = q.y
-				scratchHandRotR4[2] = q.z
-				scratchHandRotR4[3] = q.w
-			} else {
-				scratchHandRotR4[0] = 0f
-				scratchHandRotR4[1] = 0f
-				scratchHandRotR4[2] = 0f
-				scratchHandRotR4[3] = 1f
-			}
-			needRstR = !skeleton.isTrackingRightArmFromController || rHand.needReset
-		} else {
-			scratchHandPosR3.fill(0f)
-			scratchHandRotR4[0] = 0f
-			scratchHandRotR4[1] = 0f
-			scratchHandRotR4[2] = 0f
-			scratchHandRotR4[3] = 1f
-		}
-
-		appendSoaFrame(
-			tS = tS,
-			connMask = connMask,
-			freshMask = freshMask,
-			hasRawImu = true,
-			hmdPos3 = scratchHmdPos3,
-			hmdRot4 = scratchHmdRot4,
-			qRaw36 = scratchQRaw36,
-			aRaw27 = scratchARaw27,
-			rAlignedDirect81 = null,
-			hasHandL = hasL,
-			hasHandRotL = hasRotL,
-			handPosL3 = scratchHandPosL3,
-			handRotL4 = scratchHandRotL4,
-			handNeedResetL = needRstL,
-			hasHandR = hasR,
-			hasHandRotR = hasRotR,
-			handPosR3 = scratchHandPosR3,
-			handRotR4 = scratchHandRotR4,
-			handNeedResetR = needRstR,
+		val hmL = captureHelper.packHand(
+			hand = lHand,
+			isLeft = true,
+			skeleton = skeleton,
+			requireFinite = false,
+			absentNeedReset = false,
 		)
-		updateLiveCounters(tS, hasRawImu = true)
-	}
-
-	/**
-	 * Direct frame injection preserving backward compatibility with existing JUnit tests
-	 * passing post-reset adjusted orientations (no raw IMU mounting stage).
-	 */
-	@Synchronized
-	fun addDirectSample(
-		tS: Double,
-		phX: Double,
-		phY: Double,
-		phZ: Double,
-		qH: Quaternion,
-		qHip: Quaternion,
-		qWaist: Quaternion,
-		qChest: Quaternion,
-		qLTh: Quaternion,
-		qRTh: Quaternion,
-		qLSh: Quaternion,
-		qRSh: Quaternion,
-	) {
-		if (captureState != CaptureState.CAPTURING) captureState = CaptureState.CAPTURING
-		ensureCaptureBuffers()
-		if (frameCount >= MAX_FRAMES) return
-
-		val qList = arrayOf(qHip, qWaist, qChest, qLTh, qRTh, qLSh, qRSh)
-		for (k in 0 until 7) {
-			OnlineTrackerPositionEstimator.quatToRowMajor3x3(qList[k], liveCurRawMatsFlat, k * 9)
-		}
-		for (k in 7 until NUM_TRACKERS) {
-			val o = k * 9
-			liveCurRawMatsFlat.fill(0.0, o, o + 9)
-			liveCurRawMatsFlat[o + 0] = 1.0
-			liveCurRawMatsFlat[o + 4] = 1.0
-			liveCurRawMatsFlat[o + 8] = 1.0
-		}
-		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
-
-		scratchHmdPos3[0] = phX.toFloat()
-		scratchHmdPos3[1] = phY.toFloat()
-		scratchHmdPos3[2] = phZ.toFloat()
-		scratchHmdRot4[0] = qH.x
-		scratchHmdRot4[1] = qH.y
-		scratchHmdRot4[2] = qH.z
-		scratchHmdRot4[3] = qH.w
-		scratchQRaw36.fill(0f)
-		scratchARaw27.fill(0f)
-		scratchHandPosL3.fill(0f)
-		scratchHandPosR3.fill(0f)
-		scratchHandRotL4[0] = 0f
-		scratchHandRotL4[1] = 0f
-		scratchHandRotL4[2] = 0f
-		scratchHandRotL4[3] = 1f
-		scratchHandRotR4[0] = 0f
-		scratchHandRotR4[1] = 0f
-		scratchHandRotR4[2] = 0f
-		scratchHandRotR4[3] = 1f
-
-		appendSoaFrame(
-			tS = tS,
-			connMask = 0x7F,
-			freshMask = 0x7F,
-			hasRawImu = false,
-			hmdPos3 = scratchHmdPos3,
-			hmdRot4 = scratchHmdRot4,
-			qRaw36 = scratchQRaw36,
-			aRaw27 = scratchARaw27,
-			rAlignedDirect81 = liveCurRawMatsFlat,
-			hasHandL = false,
-			hasHandRotL = false,
-			handPosL3 = scratchHandPosL3,
-			handRotL4 = scratchHandRotL4,
-			handNeedResetL = false,
-			hasHandR = false,
-			hasHandRotR = false,
-			handPosR3 = scratchHandPosR3,
-			handRotR4 = scratchHandRotR4,
-			handNeedResetR = false,
+		val hmR = captureHelper.packHand(
+			hand = rHand,
+			isLeft = false,
+			skeleton = skeleton,
+			requireFinite = false,
+			absentNeedReset = false,
 		)
-		updateLiveCounters(tS, hasRawImu = false)
+
+		capBuf.appendFromHelper(tS, captureHelper, connMask, freshMask, hmL, hmR)
+		updateLiveCounters(tS)
 	}
 
 	/**
@@ -1250,21 +928,14 @@ class PhysicsProportionsCalibrator {
 		hasHandRotR: Boolean? = null,
 	) {
 		if (captureState != CaptureState.CAPTURING) captureState = CaptureState.CAPTURING
-		ensureCaptureBuffers()
-		if (frameCount >= MAX_FRAMES) return
+		capBuf.ensureAllocated()
+		if (capBuf.count >= MAX_FRAMES) return
 
 		for (k in 0 until NUM_TRACKERS) {
 			if ((connectedMask and (1 shl k)) != 0) {
 				armsResetModes[k] = armsMode
 				val o = k * 4
-				IkMath.quatToMat3(
-					qRaw9x4[o + 0].toDouble(),
-					qRaw9x4[o + 1].toDouble(),
-					qRaw9x4[o + 2].toDouble(),
-					qRaw9x4[o + 3].toDouble(),
-					liveCurRawMatsFlat,
-					k * 9,
-				)
+				IkMath.quatToMat3(qRaw9x4[o + 0].toDouble(), qRaw9x4[o + 1].toDouble(), qRaw9x4[o + 2].toDouble(), qRaw9x4[o + 3].toDouble(), liveCurRawMatsFlat, k * 9)
 			} else {
 				val mOff = k * 9
 				liveCurRawMatsFlat.fill(0.0, mOff, mOff + 9)
@@ -1273,142 +944,73 @@ class PhysicsProportionsCalibrator {
 				liveCurRawMatsFlat[mOff + 8] = 1.0
 			}
 		}
-		OnlineTrackerPositionEstimator.quatToRowMajor3x3(qH, liveCurHmdMat, 0)
+		IkMath.quatToMat3(qH, liveCurHmdMat, 0)
 
-		scratchHmdPos3[0] = phX.toFloat()
-		scratchHmdPos3[1] = phY.toFloat()
-		scratchHmdPos3[2] = phZ.toFloat()
-		scratchHmdRot4[0] = qH.x
-		scratchHmdRot4[1] = qH.y
-		scratchHmdRot4[2] = qH.z
-		scratchHmdRot4[3] = qH.w
+		val hmdPosScratch = captureHelper.scratchHmdPos3
+		val hmdRotScratch = captureHelper.scratchHmdRot4
+		val handPosLScratch = captureHelper.scratchHandPosL3
+		val handRotLScratch = captureHelper.scratchHandRotL4
+		val handPosRScratch = captureHelper.scratchHandPosR3
+		val handRotRScratch = captureHelper.scratchHandRotR4
+		hmdPosScratch[0] = phX.toFloat()
+		hmdPosScratch[1] = phY.toFloat()
+		hmdPosScratch[2] = phZ.toFloat()
+		hmdRotScratch[0] = qH.x
+		hmdRotScratch[1] = qH.y
+		hmdRotScratch[2] = qH.z
+		hmdRotScratch[3] = qH.w
 		val effHasHandRotL = hasHandL && (hasHandRotL ?: isNonIdentityQuat(qHandL))
 		val effHasHandRotR = hasHandR && (hasHandRotR ?: isNonIdentityQuat(qHandR))
 		if (hasHandL) {
-			scratchHandPosL3[0] = handPosL[0].toFloat()
-			scratchHandPosL3[1] = handPosL[1].toFloat()
-			scratchHandPosL3[2] = handPosL[2].toFloat()
+			handPosLScratch[0] = handPosL[0].toFloat()
+			handPosLScratch[1] = handPosL[1].toFloat()
+			handPosLScratch[2] = handPosL[2].toFloat()
 			if (effHasHandRotL) {
-				scratchHandRotL4[0] = qHandL.x
-				scratchHandRotL4[1] = qHandL.y
-				scratchHandRotL4[2] = qHandL.z
-				scratchHandRotL4[3] = qHandL.w
+				handRotLScratch[0] = qHandL.x
+				handRotLScratch[1] = qHandL.y
+				handRotLScratch[2] = qHandL.z
+				handRotLScratch[3] = qHandL.w
 			} else {
-				scratchHandRotL4[0] = 0f
-				scratchHandRotL4[1] = 0f
-				scratchHandRotL4[2] = 0f
-				scratchHandRotL4[3] = 1f
+				handRotLScratch[0] = 0f
+				handRotLScratch[1] = 0f
+				handRotLScratch[2] = 0f
+				handRotLScratch[3] = 1f
 			}
 		} else {
-			scratchHandPosL3.fill(0f)
-			scratchHandRotL4[0] = 0f
-			scratchHandRotL4[1] = 0f
-			scratchHandRotL4[2] = 0f
-			scratchHandRotL4[3] = 1f
+			handPosLScratch.fill(0f)
+			handRotLScratch[0] = 0f
+			handRotLScratch[1] = 0f
+			handRotLScratch[2] = 0f
+			handRotLScratch[3] = 1f
 		}
 		if (hasHandR) {
-			scratchHandPosR3[0] = handPosR[0].toFloat()
-			scratchHandPosR3[1] = handPosR[1].toFloat()
-			scratchHandPosR3[2] = handPosR[2].toFloat()
+			handPosRScratch[0] = handPosR[0].toFloat()
+			handPosRScratch[1] = handPosR[1].toFloat()
+			handPosRScratch[2] = handPosR[2].toFloat()
 			if (effHasHandRotR) {
-				scratchHandRotR4[0] = qHandR.x
-				scratchHandRotR4[1] = qHandR.y
-				scratchHandRotR4[2] = qHandR.z
-				scratchHandRotR4[3] = qHandR.w
+				handRotRScratch[0] = qHandR.x
+				handRotRScratch[1] = qHandR.y
+				handRotRScratch[2] = qHandR.z
+				handRotRScratch[3] = qHandR.w
 			} else {
-				scratchHandRotR4[0] = 0f
-				scratchHandRotR4[1] = 0f
-				scratchHandRotR4[2] = 0f
-				scratchHandRotR4[3] = 1f
+				handRotRScratch[0] = 0f
+				handRotRScratch[1] = 0f
+				handRotRScratch[2] = 0f
+				handRotRScratch[3] = 1f
 			}
 		} else {
-			scratchHandPosR3.fill(0f)
-			scratchHandRotR4[0] = 0f
-			scratchHandRotR4[1] = 0f
-			scratchHandRotR4[2] = 0f
-			scratchHandRotR4[3] = 1f
+			handPosRScratch.fill(0f)
+			handRotRScratch[0] = 0f
+			handRotRScratch[1] = 0f
+			handRotRScratch[2] = 0f
+			handRotRScratch[3] = 1f
 		}
 
-		appendSoaFrame(
-			tS = tS,
-			connMask = connectedMask,
-			freshMask = freshMask,
-			hasRawImu = true,
-			hmdPos3 = scratchHmdPos3,
-			hmdRot4 = scratchHmdRot4,
-			qRaw36 = qRaw9x4,
-			aRaw27 = aRaw9x3,
-			rAlignedDirect81 = null,
-			hasHandL = hasHandL,
-			hasHandRotL = effHasHandRotL,
-			handPosL3 = scratchHandPosL3,
-			handRotL4 = scratchHandRotL4,
-			handNeedResetL = handRawNeedResetL,
-			hasHandR = hasHandR,
-			hasHandRotR = effHasHandRotR,
-			handPosR3 = scratchHandPosR3,
-			handRotR4 = scratchHandRotR4,
-			handNeedResetR = handRawNeedResetR,
-		)
-		updateLiveCounters(tS, hasRawImu = true)
+		capBuf.appendBitmask(tS, connectedMask, freshMask, captureHelper.scratchHmdPos3, captureHelper.scratchHmdRot4, qRaw9x4, aRaw9x3, hasHandL, captureHelper.scratchHandPosL3, effHasHandRotL, captureHelper.scratchHandRotL4, handRawNeedResetL, hasHandR, captureHelper.scratchHandPosR3, effHasHandRotR, captureHelper.scratchHandRotR4, handRawNeedResetR)
+		updateLiveCounters(tS)
 	}
 
-	private fun appendSoaFrame(
-		tS: Double,
-		connMask: Int,
-		freshMask: Int,
-		hasRawImu: Boolean,
-		hmdPos3: FloatArray,
-		hmdRot4: FloatArray,
-		qRaw36: FloatArray,
-		aRaw27: FloatArray,
-		rAlignedDirect81: DoubleArray?,
-		hasHandL: Boolean,
-		hasHandRotL: Boolean,
-		handPosL3: FloatArray,
-		handRotL4: FloatArray,
-		handNeedResetL: Boolean,
-		hasHandR: Boolean,
-		hasHandRotR: Boolean,
-		handPosR3: FloatArray,
-		handRotR4: FloatArray,
-		handNeedResetR: Boolean,
-	) {
-		val idx = frameCount
-		if (idx >= MAX_FRAMES) return
-		ensureCaptureBuffers()
-		if (idx >= bufCapacity) ensureCaptureCapacity(idx + 1)
-		bufTSec!![idx] = tS
-		bufConnMask!![idx] = connMask
-		bufFreshMask!![idx] = freshMask
-		bufHasRawImu!![idx] = hasRawImu
-		System.arraycopy(hmdPos3, 0, bufHmdPos!!, idx * 3, 3)
-		System.arraycopy(hmdRot4, 0, bufHmdRot!!, idx * 4, 4)
-		System.arraycopy(qRaw36, 0, bufQRaw!!, idx * 36, 36)
-		System.arraycopy(aRaw27, 0, bufARaw!!, idx * 27, 27)
-		if (rAlignedDirect81 != null) {
-			var rDir = bufRAlignedDirect
-			if (rDir == null) {
-				rDir = FloatArray(bufCapacity * 81)
-				bufRAlignedDirect = rDir
-			}
-			val dstOff = idx * 81
-			for (m in 0 until 81) rDir[dstOff + m] = rAlignedDirect81[m].toFloat()
-		}
-		bufHasHandL!![idx] = hasHandL
-		bufHasHandRotL!![idx] = hasHandRotL
-		System.arraycopy(handPosL3, 0, bufHandPosL!!, idx * 3, 3)
-		System.arraycopy(handRotL4, 0, bufHandRotL!!, idx * 4, 4)
-		bufHandNeedResetL!![idx] = handNeedResetL
-		bufHasHandR!![idx] = hasHandR
-		bufHasHandRotR!![idx] = hasHandRotR
-		System.arraycopy(handPosR3, 0, bufHandPosR!!, idx * 3, 3)
-		System.arraycopy(handRotR4, 0, bufHandRotR!!, idx * 4, 4)
-		bufHandNeedResetR!![idx] = handNeedResetR
-		frameCount = idx + 1
-	}
-
-	private fun updateLiveCounters(tS: Double, hasRawImu: Boolean) {
+	private fun updateLiveCounters(tS: Double) {
 		if (!hasLivePrev) {
 			System.arraycopy(liveCurRawMatsFlat, 0, livePrevRawMatsFlat, 0, 81)
 			System.arraycopy(liveCurHmdMat, 0, livePrevHmdMat, 0, 9)
@@ -1417,24 +1019,24 @@ class PhysicsProportionsCalibrator {
 			return
 		}
 		val dt = max(tS - prevLiveTSec, 1e-3)
-		val wh = angSpeedDegFlat(livePrevHmdMat, 0, liveCurHmdMat, 0, dt)
-		val wc = angSpeedDegFlat(livePrevRawMatsFlat, 2 * 9, liveCurRawMatsFlat, 2 * 9, dt)
-		val whip = angSpeedDegFlat(livePrevRawMatsFlat, 0, liveCurRawMatsFlat, 0, dt)
-		val wlth = angSpeedDegFlat(livePrevRawMatsFlat, 3 * 9, liveCurRawMatsFlat, 3 * 9, dt)
-		val wrth = angSpeedDegFlat(livePrevRawMatsFlat, 4 * 9, liveCurRawMatsFlat, 4 * 9, dt)
+		val wh = IkMath.angSpeedDegFlat(livePrevHmdMat, 0, liveCurHmdMat, 0, dt)
+		val wc = IkMath.angSpeedDegFlat(livePrevRawMatsFlat, 2 * 9, liveCurRawMatsFlat, 2 * 9, dt)
+		val whip = IkMath.angSpeedDegFlat(livePrevRawMatsFlat, 0, liveCurRawMatsFlat, 0, dt)
+		val wlth = IkMath.angSpeedDegFlat(livePrevRawMatsFlat, 3 * 9, liveCurRawMatsFlat, 3 * 9, dt)
+		val wrth = IkMath.angSpeedDegFlat(livePrevRawMatsFlat, 4 * 9, liveCurRawMatsFlat, 4 * 9, dt)
 
-		if (hasRawImu && !hasLiveRawRef && max(wh, max(wc, max(whip, max(wlth, wrth)))) < 15.0) {
+		if (!hasLiveRawRef && max(wh, max(wc, max(whip, max(wlth, wrth)))) < 15.0) {
 			System.arraycopy(liveCurRawMatsFlat, 0, liveRawRefMatsFlat, 0, 81)
 			hasLiveRawRef = true
 		}
 
-		val refArr = if (hasRawImu && hasLiveRawRef) liveRawRefMatsFlat else null
-		val upChest = cosTiltRelativeFlat(liveCurRawMatsFlat, 2 * 9, refArr, 2 * 9)
-		val upHip = cosTiltRelativeFlat(liveCurRawMatsFlat, 0 * 9, refArr, 0 * 9)
-		val upLTh = cosTiltRelativeFlat(liveCurRawMatsFlat, 3 * 9, refArr, 3 * 9)
-		val upRTh = cosTiltRelativeFlat(liveCurRawMatsFlat, 4 * 9, refArr, 4 * 9)
-		val upLSh = cosTiltRelativeFlat(liveCurRawMatsFlat, 5 * 9, refArr, 5 * 9)
-		val upRSh = cosTiltRelativeFlat(liveCurRawMatsFlat, 6 * 9, refArr, 6 * 9)
+		val refArr = if (hasLiveRawRef) liveRawRefMatsFlat else null
+		val upChest = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 2 * 9, refArr, 2 * 9)
+		val upHip = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 0 * 9, refArr, 0 * 9)
+		val upLTh = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 3 * 9, refArr, 3 * 9)
+		val upRTh = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 4 * 9, refArr, 4 * 9)
+		val upLSh = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 5 * 9, refArr, 5 * 9)
+		val upRSh = IkMath.cosTiltRelativeFlat(liveCurRawMatsFlat, 6 * 9, refArr, 6 * 9)
 
 		val upright = (upChest > 0.92 && upLTh > 0.92 && upRTh > 0.92)
 		if (upright && wh > 25.0 && wc < 15.0 && whip < 12.0) {
@@ -1485,8 +1087,8 @@ class PhysicsProportionsCalibrator {
 		usingLearnedU: Boolean = false,
 	): CalibrationProposal {
 		pendingMountingOutcome = null
-		val nFrames = frameCount
-		val tSec = bufTSec
+		val nFrames = capBuf.count
+		val tSec = capBuf.tSec
 		val totalDurS = if (tSec != null && nFrames >= 2) (tSec[nFrames - 1] - tSec[0]) else 0.0
 		if (nFrames < 60 || totalDurS < 2.3 || tSec == null) {
 			return failSolve(
@@ -1494,35 +1096,25 @@ class PhysicsProportionsCalibrator {
 			)
 		}
 
-		val hmdPosArr = bufHmdPos!!
-		val hmdRotArr = bufHmdRot!!
-		val connMaskArr = bufConnMask!!
-		val freshMaskArr = bufFreshMask!!
-		val hasRawArr = bufHasRawImu!!
-		val qRawArr = bufQRaw!!
-		val aRawArr = bufARaw!!
-		val rDirArr = bufRAlignedDirect
-		val hasHandLArr = bufHasHandL!!
-		val hasHandRotLArr = bufHasHandRotL!!
-		val handPosLArr = bufHandPosL!!
-		val handRotLArr = bufHandRotL!!
-		val handNeedRstLArr = bufHandNeedResetL!!
-		val hasHandRArr = bufHasHandR!!
-		val hasHandRotRArr = bufHasHandRotR!!
-		val handPosRArr = bufHandPosR!!
-		val handRotRArr = bufHandRotR!!
-		val handNeedRstRArr = bufHandNeedResetR!!
+		val hmdPosArr = capBuf.hmdPos!!
+		val hmdRotArr = capBuf.hmdRot!!
+		val connMaskArr = capBuf.connMask!!
+		val freshMaskArr = capBuf.freshMask!!
+		val qRawArr = capBuf.qRaw!!
+		val aRawArr = capBuf.aRaw!!
+		val hasHandLArr = capBuf.hasHandL!!
+		val hasHandRotLArr = capBuf.hasHandRotL!!
+		val handPosLArr = capBuf.handPosL!!
+		val handRotLArr = capBuf.handRotL!!
+		val handNeedRstLArr = capBuf.handNeedResetL!!
+		val hasHandRArr = capBuf.hasHandR!!
+		val hasHandRotRArr = capBuf.hasHandRotR!!
+		val handPosRArr = capBuf.handPosR!!
+		val handRotRArr = capBuf.handRotR!!
+		val handNeedRstRArr = capBuf.handNeedResetR!!
 		val armsCopy = armsResetModes.copyOf()
 		val headUsedCount = liveHeadTurnFrames
 		val squatUsedCount = liveSquatBendFrames
-
-		var hasRawImu = false
-		for (i in 0 until nFrames) {
-			if (hasRawArr[i]) {
-				hasRawImu = true
-				break
-			}
-		}
 
 		releaseCaptureFrames()
 
@@ -1533,10 +1125,8 @@ class PhysicsProportionsCalibrator {
 			hmdRotArr = hmdRotArr,
 			connMaskArr = connMaskArr,
 			freshMaskArr = freshMaskArr,
-			hasRawImu = hasRawImu,
 			qRawArr = qRawArr,
 			aRawArr = aRawArr,
-			rDirArr = rDirArr,
 			hasHandLArr = hasHandLArr,
 			hasHandRotLArr = hasHandRotLArr,
 			handPosLArr = handPosLArr,
@@ -1566,10 +1156,8 @@ class PhysicsProportionsCalibrator {
 		hmdRotArr: FloatArray,
 		connMaskArr: IntArray,
 		freshMaskArr: IntArray,
-		hasRawImu: Boolean,
 		qRawArr: FloatArray,
 		aRawArr: FloatArray,
-		rDirArr: FloatArray?,
 		hasHandLArr: BooleanArray,
 		hasHandRotLArr: BooleanArray,
 		handPosLArr: FloatArray,
@@ -1608,10 +1196,8 @@ class PhysicsProportionsCalibrator {
 				hmdRotArr = hmdRotArr,
 				connMaskArr = connMaskArr,
 				freshMaskArr = freshMaskArr,
-				hasRawImu = hasRawImu,
 				qRawArr = qRawArr,
 				aRawArr = aRawArr,
-				rDirArr = rDirArr,
 				hasHandLArr = hasHandLArr,
 				hasHandRotLArr = hasHandRotLArr,
 				handPosLArr = handPosLArr,
@@ -1636,7 +1222,7 @@ class PhysicsProportionsCalibrator {
 
 			val mountOutcome = core.mountOutcome
 			var prop = core.proposal
-			if (runAssignedSwaps && hasRawImu && mountOutcome != null && mountOutcome.valid) {
+			if (runAssignedSwaps && mountOutcome != null && mountOutcome.valid) {
 				val swapEval = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
 					n = nFrames,
 					tSec = tSec,
@@ -1682,10 +1268,8 @@ class PhysicsProportionsCalibrator {
 		hmdRotArr: FloatArray,
 		connMaskArr: IntArray,
 		freshMaskArr: IntArray,
-		hasRawImu: Boolean,
 		qRawArr: FloatArray,
 		aRawArr: FloatArray,
-		rDirArr: FloatArray?,
 		hasHandLArr: BooleanArray,
 		hasHandRotLArr: BooleanArray,
 		handPosLArr: FloatArray,
@@ -1706,114 +1290,59 @@ class PhysicsProportionsCalibrator {
 		val phSmooth = DoubleArray(nFrames * 3)
 		val qhSmooth = DoubleArray(nFrames * 4)
 
-		var mountingAvailable = false
-		var mountingApplied = 0
-		var mountingTotal = 0
-		var mountingSkipped = emptyList<String>()
-		var mountingMermaid = false
-		var mountingSummary = "Direct post-reset samples (no mounting solve needed)"
-		var mountOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
-		val rAligned: FloatArray
-
 		// Stage 0: Internal zero-prerequisite SmartStand v3.1 mounting solve + 4.0 Hz zero-phase smoothing.
 		// Allocate rAligned ONLY after Stage 0 completes so SmartStand and rAligned do not overlap on heap.
-		if (hasRawImu) {
-			val connFlags = BooleanArray(NUM_TRACKERS)
-			for (i in 0 until nFrames) {
-				val cm = connMaskArr[i]
-				for (k in 0 until NUM_TRACKERS) {
-					if ((cm and (1 shl k)) != 0) connFlags[k] = true
-				}
-			}
-			val qRawSmooth = FloatArray(nFrames * 36)
-			val outcome = ContinuousMountingCalibrator.solveBatchWithSmartStand(
-				nTotal = nFrames,
-				tSec = tSec,
-				connMask = connMaskArr,
-				qRaw = qRawArr,
-				aRaw = aRawArr,
-				hmdPos = hmdPosArr,
-				hmdRot = hmdRotArr,
-				connCopy = connFlags,
-				armsCopy = armsCopy,
-				hasHandL = hasHandLArr,
-				handPosL = handPosLArr,
-				hasHandR = hasHandRArr,
-				handPosR = handPosRArr,
-				uNomPriors = uNomPriors,
-				usingLearnedU = usingLearnedU,
-				outFilteredHmdPos = phSmooth,
-				outFilteredHmdRot = qhSmooth,
-				outFilteredQRaw = qRawSmooth,
-			)
-			val hasWaist = outcome.connected[1]
-			val torsoConf = (if (outcome.confident[0]) 1 else 0) +
-				(if (!hasWaist || outcome.confident[1]) 1 else 0) +
-				(if (outcome.confident[2]) 1 else 0)
-			val thighConf = (if (outcome.confident[3]) 1 else 0) + (if (outcome.confident[4]) 1 else 0)
-			val chestPeak = max(outcome.peakTiltDeg[2], if (hasWaist) outcome.peakTiltDeg[1] else 0.0)
-			val thighPeak = max(outcome.peakTiltDeg[3], outcome.peakTiltDeg[4])
-			val bendsMountOk = (torsoConf == 3) && chestPeak >= 35.0 && thighPeak < 25.0
-
-			if (!outcome.valid || torsoConf < 3 || (thighConf < 2 && !bendsMountOk)) {
-				val reason = "Mounting not observable cleanly (${outcome.result.summary}); stand still upright briefly then do clear squats or bends."
-				return CoreSolveOutcome(failSolve(reason), null)
-			}
-
-			rAligned = FloatArray(nFrames * 81)
-			applyMountingAlignmentToArrays(nFrames, connMaskArr, qRawSmooth, outcome, rAligned)
-			mountOutcome = outcome
-			mountingAvailable = outcome.valid && outcome.result.appliedCount > 0
-			mountingApplied = outcome.result.appliedCount
-			mountingTotal = outcome.result.totalCount
-			mountingSkipped = outcome.result.skippedParts
-			mountingMermaid = outcome.mermaidRefined
-			mountingSummary = outcome.result.summary
-		} else {
-			// Legacy addDirectSample path: zero-phase 4.0 Hz smooth ph, qH, and post-reset rAligned
-			val tau4 = 1.0 / (2.0 * PI * ORIENT_FILT_FC_HZ)
-			run {
-				val phRawD = DoubleArray(nFrames * 3) { hmdPosArr[it].toDouble() }
-				IkMath.zpFiltFiltExact(phRawD, nFrames, 3, tSec, tau4, 0.7071067811865476, GAP_RESET_SEC, phSmooth)
-			}
-			run {
-				val qhRawD = DoubleArray(nFrames * 4) { hmdRotArr[it].toDouble() }
-				IkMath.zpFiltFiltQuat(qhRawD, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qhSmooth)
-			}
-			rAligned = FloatArray(nFrames * 81)
-			if (rDirArr != null) {
-				val qTkIn = DoubleArray(nFrames * 4)
-				val qTkOut = DoubleArray(nFrames * 4)
-				val matTmp = DoubleArray(9)
-				for (k in 0 until NUM_TRACKERS) {
-					if (k < 7) {
-						for (i in 0 until nFrames) {
-							val rOff = i * 81 + k * 9
-							for (m in 0 until 9) matTmp[m] = rDirArr[rOff + m].toDouble()
-							val q = IkMath.mat3ToQuat(matTmp)
-							qTkIn[i * 4 + 0] = q.x.toDouble()
-							qTkIn[i * 4 + 1] = q.y.toDouble()
-							qTkIn[i * 4 + 2] = q.z.toDouble()
-							qTkIn[i * 4 + 3] = q.w.toDouble()
-						}
-						IkMath.zpFiltFiltQuat(qTkIn, nFrames, 4, 0, tSec, tau4, GAP_RESET_SEC, qTkOut)
-						for (i in 0 until nFrames) {
-							val qo = i * 4
-							IkMath.quatToMat3(qTkOut[qo + 0], qTkOut[qo + 1], qTkOut[qo + 2], qTkOut[qo + 3], matTmp, 0)
-							val dstO = i * 81 + k * 9
-							for (m in 0 until 9) rAligned[dstO + m] = matTmp[m].toFloat()
-						}
-					} else {
-						for (i in 0 until nFrames) {
-							val o = i * 81 + k * 9
-							rAligned[o + 0] = 1f
-							rAligned[o + 4] = 1f
-							rAligned[o + 8] = 1f
-						}
-					}
-				}
+		val connFlags = BooleanArray(NUM_TRACKERS)
+		for (i in 0 until nFrames) {
+			val cm = connMaskArr[i]
+			for (k in 0 until NUM_TRACKERS) {
+				if ((cm and (1 shl k)) != 0) connFlags[k] = true
 			}
 		}
+		val qRawSmooth = FloatArray(nFrames * 36)
+		val outcome = ContinuousMountingCalibrator.solveBatchWithSmartStand(
+			nTotal = nFrames,
+			tSec = tSec,
+			connMask = connMaskArr,
+			qRaw = qRawArr,
+			aRaw = aRawArr,
+			hmdPos = hmdPosArr,
+			hmdRot = hmdRotArr,
+			connCopy = connFlags,
+			armsCopy = armsCopy,
+			hasHandL = hasHandLArr,
+			handPosL = handPosLArr,
+			hasHandR = hasHandRArr,
+			handPosR = handPosRArr,
+			uNomPriors = uNomPriors,
+			usingLearnedU = usingLearnedU,
+			outFilteredHmdPos = phSmooth,
+			outFilteredHmdRot = qhSmooth,
+			outFilteredQRaw = qRawSmooth,
+		)
+		val hasWaist = outcome.connected[1]
+		val torsoConf = (if (outcome.confident[0]) 1 else 0) +
+			(if (!hasWaist || outcome.confident[1]) 1 else 0) +
+			(if (outcome.confident[2]) 1 else 0)
+		val thighConf = (if (outcome.confident[3]) 1 else 0) + (if (outcome.confident[4]) 1 else 0)
+		val chestPeak = max(outcome.peakTiltDeg[2], if (hasWaist) outcome.peakTiltDeg[1] else 0.0)
+		val thighPeak = max(outcome.peakTiltDeg[3], outcome.peakTiltDeg[4])
+		val bendsMountOk = (torsoConf == 3) && chestPeak >= 35.0 && thighPeak < 25.0
+
+		if (!outcome.valid || torsoConf < 3 || (thighConf < 2 && !bendsMountOk)) {
+			val reason = "Mounting not observable cleanly (${outcome.result.summary}); stand still upright briefly then do clear squats or bends."
+			return CoreSolveOutcome(failSolve(reason), null)
+		}
+
+		val rAligned = FloatArray(nFrames * 81)
+		applyMountingAlignmentToArrays(nFrames, connMaskArr, qRawSmooth, outcome, rAligned)
+		val mountOutcome = outcome
+		val mountingAvailable = outcome.valid && outcome.result.appliedCount > 0
+		val mountingApplied = outcome.result.appliedCount
+		val mountingTotal = outcome.result.totalCount
+		val mountingSkipped = outcome.result.skippedParts
+		val mountingMermaid = outcome.mermaidRefined
+		val mountingSummary = outcome.result.summary
 
 		val rH = DoubleArray(nFrames * 9)
 		for (i in 0 until nFrames) {
@@ -1828,7 +1357,6 @@ class PhysicsProportionsCalibrator {
 			aRaw = aRawArr,
 			rAligned = rAligned,
 			mountOutcome = mountOutcome,
-			hasRawImu = hasRawImu,
 			uNomPriors = uNomPriors,
 		)
 
@@ -2031,7 +1559,7 @@ class PhysicsProportionsCalibrator {
 					lSn = curParams[3],
 					wHip = curParams[4],
 					hAnkM = lastAnkleM,
-					mountConf = mountOutcome?.confident,
+					mountConf = mountOutcome.confident,
 				)
 				var totPlanted = 0
 				for (s in segs) totPlanted += (s.endIdx - s.startIdx)
@@ -2088,7 +1616,7 @@ class PhysicsProportionsCalibrator {
 					return@run null
 				}
 
-				val shinsConf = if (mountOutcome != null) (mountOutcome.confident[5] && mountOutcome.confident[6]) else true
+				val shinsConf = mountOutcome.confident[5] && mountOutcome.confident[6]
 				// Stature-consistent anatomical ankle offset (0.036 * stature = 0.03846 * eyeHeight) ramped smoothly on sv3[2].
 				val ankleRamp = smoothstep01((sv3p[2] - 10.2) / 1.8)
 				val ankleFullM = ((0.036 / EYE_HEIGHT_TO_FULL_RATIO) * curH).coerceIn(0.045, 0.075)
@@ -2131,18 +1659,6 @@ class PhysicsProportionsCalibrator {
 				if (pass == 0 && abs(nextH - prevH) < 0.005 && abs(ankleM - prevAnkleM) < 1e-4) break
 			}
 
-			val hasWaist = if (mountOutcome != null) {
-				mountOutcome.connected[1]
-			} else {
-				var hw = false
-				for (i in 0 until nFrames) {
-					if ((connMaskArr[i] and (1 shl 1)) != 0) {
-						hw = true
-						break
-					}
-				}
-				hw
-			}
 			val boneSumDiff = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
 			updateCurvedSpineCols(boneSumDiff)
 			var solvedEyeHeightM = boneSumDiff
@@ -2348,7 +1864,7 @@ class PhysicsProportionsCalibrator {
 
 		// Stage 4: Streaming tree-ordered batch zpSVF4 warm-start (zero n*27 aWorld / zero n*81 filter allocs)
 		var solvedStrapWarmStart: Map<String, DoubleArray>? = null
-		if (hasRawImu && mountOutcome != null && mountOutcome.valid) {
+		if (mountOutcome.valid) {
 			val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
 			val shWidthFinal = proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH]?.toDouble() ?: curShWidth
 			val warmFreshMask = IntArray(nFrames)
@@ -2519,8 +2035,8 @@ class PhysicsProportionsCalibrator {
 	@Synchronized
 	fun snapshot(hpm: HumanPoseManager): CalibratorSnapshot {
 		val det = detectStatus(hpm)
-		val nF = frameCount
-		val tSec = bufTSec
+		val nF = capBuf.count
+		val tSec = capBuf.tSec
 		val elapsed = if (tSec != null && nF >= 2) tSec[nF - 1] - tSec[0] else 0.0
 		val ready = captureState == CaptureState.CAPTURING &&
 			nF >= 150 &&
@@ -2638,14 +2154,7 @@ class PhysicsProportionsCalibrator {
 					continue
 				}
 				val o = qBase + k * 4
-				IkMath.quatToMat3(
-					qRawSmooth[o + 0].toDouble(),
-					qRawSmooth[o + 1].toDouble(),
-					qRawSmooth[o + 2].toDouble(),
-					qRawSmooth[o + 3].toDouble(),
-					rRaw,
-					0,
-				)
+				IkMath.quatToMat3(qRawSmooth[o + 0].toDouble(), qRawSmooth[o + 1].toDouble(), qRawSmooth[o + 2].toDouble(), qRawSmooth[o + 3].toDouble(), rRaw, 0)
 				val rm = rightPerK[k]
 				for (r in 0 until 3) {
 					val a0 = rRaw[r * 3 + 0]
@@ -2698,12 +2207,11 @@ class PhysicsProportionsCalibrator {
 		tSec: DoubleArray,
 		aRaw: FloatArray,
 		rAligned: FloatArray,
-		mountOutcome: ContinuousMountingCalibrator.SolveOutcome?,
-		hasRawImu: Boolean,
+		mountOutcome: ContinuousMountingCalibrator.SolveOutcome,
 		uNomPriors: Array<DoubleArray>?,
 	): BooleanArray {
 		val slipBad = BooleanArray(nFrames)
-		if (!hasRawImu || mountOutcome == null || nFrames < 20) return slipBad
+		if (nFrames < 20) return slipBad
 		if (!mountOutcome.confident[0] || !mountOutcome.confident[3] || !mountOutcome.confident[4]) return slipBad
 
 		// Verify real non-zero IMU acceleration exists on HIP/THIGHS (synthetic zero-accel unit tests skip cleanly)
@@ -2936,9 +2444,9 @@ class PhysicsProportionsCalibrator {
 		for (i in 1 until n) {
 			val dt = tSec[i] - tSec[i - 1]
 			if (dt <= 0.0 || dt > GAP_RESET_SEC) continue
-			wH[i] = angSpeedDegFlat(rH, (i - 1) * 9, rH, i * 9, dt)
-			wC[i] = angSpeedDegFlat(rAligned, (i - 1) * 81 + 2 * 9, rAligned, i * 81 + 2 * 9, dt)
-			wHip[i] = angSpeedDegFlat(rAligned, (i - 1) * 81 + 0 * 9, rAligned, i * 81 + 0 * 9, dt)
+			wH[i] = IkMath.angSpeedDegFlat(rH, (i - 1) * 9, rH, i * 9, dt)
+			wC[i] = IkMath.angSpeedDegFlat(rAligned, (i - 1) * 81 + 2 * 9, rAligned, i * 81 + 2 * 9, dt)
+			wHip[i] = IkMath.angSpeedDegFlat(rAligned, (i - 1) * 81 + 0 * 9, rAligned, i * 81 + 0 * 9, dt)
 			val rOff = i * 81
 			val up = rAligned[rOff + 2 * 9 + 4] > 0.94f &&
 				rAligned[rOff + 3 * 9 + 4] > 0.94f &&
@@ -3837,7 +3345,7 @@ class PhysicsProportionsCalibrator {
 		handPosR: FloatArray,
 		handRotR: FloatArray,
 		handNeedResetR: BooleanArray,
-		mountOutcome: ContinuousMountingCalibrator.SolveOutcome?,
+		mountOutcome: ContinuousMountingCalibrator.SolveOutcome,
 		neckLength: Double,
 		headShift: Double,
 		curShWidth: Double,
@@ -3848,9 +3356,9 @@ class PhysicsProportionsCalibrator {
 		handOffsetZ: Double,
 		maxReachM: Double,
 	): ArmSolveResult {
-		val chestConf = if (mountOutcome != null) mountOutcome.confident[2] else true
-		val lUaConf = if (mountOutcome != null) mountOutcome.confident[7] else false
-		val rUaConf = if (mountOutcome != null) mountOutcome.confident[8] else false
+		val chestConf = mountOutcome.confident[2]
+		val lUaConf = mountOutcome.confident[7]
+		val rUaConf = mountOutcome.confident[8]
 		if (!chestConf || (!lUaConf && !rUaConf)) {
 			return ArmSolveResult(false, curUarm * 100.0, curLarm * 100.0, curShDist * 100.0, curShWidth * 100.0, 0.0, 0, "Upper-arm IMUs not excited cleanly (kept current)")
 		}

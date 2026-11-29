@@ -4,6 +4,7 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Device
@@ -135,7 +136,7 @@ class AlphaFinalPolishTest {
 		// High left-knee raise while standing upright (L_TH horizontal 85 deg, standing R_TH & R_SH upright, phY = 1.62 m >= 0.88*1.65)
 		val qKnee = Array(9) { k -> if (k == 3) pitchX(-85.0) else Quaternion.IDENTITY }
 		val rKnee = DoubleArray(81)
-		for (k in 0 until 9) OnlineTrackerPositionEstimator.quatToRowMajor3x3(qKnee[k], rKnee, k * 9)
+		for (k in 0 until 9) IkMath.quatToMat3(qKnee[k], rKnee, k * 9)
 		for (i in 0 until 250) {
 			val tS = i * 0.04
 			val swayX = (0.02 * sin(tS * 1.7)).toFloat()
@@ -248,7 +249,7 @@ class AlphaFinalPolishTest {
 		val endApp = ah.getAppliedYawDegCopy()
 		val trueDrift7 = doubleArrayOf(29.2, -47.7, -2.0, 22.5, 8.9, 17.5, 15.4)
 		var mae7 = 0.0
-		for (k in 0 until 7) mae7 += abs(AutoHeadingRecovery.wrapDeg(endApp[k] - trueDrift7[k]))
+		for (k in 0 until 7) mae7 += abs(IkMath.wrapDeg(endApp[k] - trueDrift7[k]))
 		mae7 /= 7.0
 		println(
 			"[Fix1 031027 v6_clean_final] maxSeatedPull=${"%.3f".format(maxSeatedPull)} deg (leaks=$seatedLeaks), " +
@@ -615,7 +616,7 @@ class AlphaFinalPolishTest {
 		val trueR3 = doubleArrayOf(-6.6, -3.4, -12.1, 10.0, -18.7, -21.1, 2.7, -30.0, 15.5)
 		val endApp = ah.getAppliedYawDegCopy()
 		var endMae9 = 0.0
-		for (k in 0 until 9) endMae9 += abs(AutoHeadingRecovery.wrapDeg(endApp[k] - trueR3[k]))
+		for (k in 0 until 9) endMae9 += abs(IkMath.wrapDeg(endApp[k] - trueR3[k]))
 		endMae9 /= 9.0
 
 		println(
