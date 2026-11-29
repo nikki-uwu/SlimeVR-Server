@@ -1960,4 +1960,68 @@ class AutoHeadingRecoveryTest {
 			assertEquals(held[k], fusedQuiet.fusSafeDeg[k], 0.0, "Quiet stand leaked on IMU $k")
 		}
 	}
+
+	@Test
+	fun testChestRoomAnchorPersistsWhenHipDisconnected() {
+		val d2r = PI / 180.0
+		// Only CHEST(2) is room-anchored via HMD->CHEST; HIP(0) and leg edges have 0 info (roomOk[0] = false).
+		// By design, svf.chInfo reflects HIP-bridged room info (0.0 when HIP is disconnected), while nodeInfo[2] holds CHEST's anchor info.
+		val calLockedArr = BooleanArray(9)
+		val calEdgeInfo = DoubleArray(9)
+		val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9),
+			rTst = DoubleArray(9) { 0.92 },
+			dChTst = 14.0 * d2r,
+			infChTst = 500.0,
+			calLocked = false,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = false,
+			calChYaw = 0.0,
+			calChInfo = 0.0,
+			upFrac = 0.90,
+			tstAcRms = 0.45,
+		)
+		assertFalse(svf.maskObs[0], "HIP(0) should be disconnected in this topology")
+		assertTrue(svf.maskObs[2], "CHEST(2) should be room-anchored")
+		assertEquals(0.0, svf.chInfo, 0.0, "chInfo must stay 0.0 when HIP(0) has no path to CHEST(2)")
+		assertEquals(500.0, svf.nodeInfo[2], 1e-9, "nodeInfo[CHEST(2)] must preserve HMD->CHEST anchor info")
+
+		// Even when activeCount == 0 (90 <= nodeInfo[2] < 180) and HIP(0) is invalid, CHEST(2) fallback keeps hasSvfRoom true and svfRoomMed == 14 deg.
+		val svfMidCh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9),
+			rTst = DoubleArray(9) { 0.92 },
+			dChTst = 14.0 * d2r,
+			infChTst = 150.0,
+			calLocked = false,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = calEdgeInfo,
+			calChLocked = false,
+			calChYaw = 0.0,
+			calChInfo = 0.0,
+			upFrac = 0.90,
+			tstAcRms = 0.45,
+		)
+		assertEquals(150.0, svfMidCh.nodeInfo[2], 1e-9)
+		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfMidCh,
+			ori = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { 14.0 },
+				corZfirmDeg = DoubleArray(9) { 14.0 },
+				maskZfirm = BooleanArray(9) { true },
+				relSigDeg = DoubleArray(8) { 3.0 },
+				roomSigDeg = 3.0,
+			),
+			upFrac = 0.90,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = false,
+		)
+		assertTrue(fused.fusSafeDeg[2] > 5.0, "CHEST(2) room recovery must remain active without HIP(0), got ${fused.fusSafeDeg[2]}")
+		assertTrue(fused.fusSafeDeg[3] > 5.0, "Room corroboration via CHEST(2) fallback must allow TinyOri room recovery without HIP(0), got ${fused.fusSafeDeg[3]}")
+	}
 }

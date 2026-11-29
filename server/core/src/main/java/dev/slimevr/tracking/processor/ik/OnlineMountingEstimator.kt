@@ -778,7 +778,9 @@ class OnlineMountingEstimator {
 				curRi[mOff + 8] = 1.0
 			}
 			val mOff = k * 9
-			oy[k] = atan2(curRi[mOff + 2] - curRi[mOff + 6], curRi[mOff + 0] + curRi[mOff + 8])
+			val sOy0 = curRi[mOff + 2] - curRi[mOff + 6]
+			val cOy0 = curRi[mOff + 0] + curRi[mOff + 8]
+			oy[k] = if (sOy0 * sOy0 + cOy0 * cOy0 < 1e-12) 0.0 else atan2(sOy0, cOy0)
 			ry[k] = curRi[mOff + 4]
 			uxW[k] = curRi[mOff + 1]
 			uzW[k] = curRi[mOff + 7]
@@ -1780,14 +1782,14 @@ class OnlineMountingEstimator {
 		out3[2] = y2
 	}
 
-	private fun hmdYawRadFromMat3(r: DoubleArray): Double {
+	internal fun hmdYawRadFromMat3(r: DoubleArray): Double {
 		val fx = -r[2]
 		val fz = -r[8]
 		val hn = hypot(fx, fz)
 		val ux = r[1]
 		val uz = r[7]
 		val yf = atan2(-fx, -fz)
-		val yb = atan2(-ux, -uz)
+		val yb = if (-r[5] > 0.0) atan2(ux, uz) else atan2(-ux, -uz)
 		return IkMath.wrapRad(if (hn >= 0.25) yf else yb)
 	}
 

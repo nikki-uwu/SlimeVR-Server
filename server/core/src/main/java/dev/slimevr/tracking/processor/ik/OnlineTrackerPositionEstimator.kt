@@ -1596,6 +1596,7 @@ class OnlineTrackerPositionEstimator(
 	/**
 	 * Called on Yaw reset or playspace discontinuity: reset SVF4 warmup only, keep solved lever arms and GREEN state intact.
 	 */
+	@JvmOverloads
 	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
 		resetFilterState(warmupS)
 		for (e in 0 until totalEdges) {
@@ -1615,6 +1616,7 @@ class OnlineTrackerPositionEstimator(
 	 * into non-destructive residual verification instead of wiping them back to nominal.
 	 * Untrusted edges start cleanly from nominal at `COLD_LAMBDA`.
 	 */
+	@JvmOverloads
 	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
 		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
@@ -1691,6 +1693,7 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	/** Full cold reset ("I moved my straps" button). */
+	@JvmOverloads
 	fun resetCold(skeleton: HumanSkeleton? = null) {
 		resetFilterState(RESET_WARMUP_S)
 		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
@@ -1752,6 +1755,7 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	/** Live tick called from `HumanSkeleton.updatePose()` (supports 6, 7, or 9 physical IMUs). */
+	@JvmOverloads
 	fun updateFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()): Boolean {
 		if (skeleton.getPauseTracking()) return false
 		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return false
@@ -2602,6 +2606,7 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	/** Solves active and auxiliary edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
+	@JvmOverloads
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
 		val allLockedNow = isLockedGreen()
 		refreshBclsNoiseMatrices()

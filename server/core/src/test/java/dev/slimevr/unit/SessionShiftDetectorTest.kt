@@ -882,4 +882,68 @@ class SessionShiftDetectorTest {
 			skel.ikHeadingManager.shutdown()
 		}
 	}
+
+	@Test
+	fun testZenithUpAndDownPitchDoesNotTriggerFalseShift() {
+		fun mkTracker(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "t-$id-${pos.name}",
+			trackerPosition = pos,
+			hasPosition = hasPos,
+			hasRotation = true,
+			hasAcceleration = !hasPos,
+			isComputed = hasPos,
+			allowReset = true,
+			allowMounting = !hasPos,
+			isHmd = hasPos,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (hasPos) position = Vector3(0f, STAND_Y_M.toFloat(), 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		val head = mkTracker(0, TrackerPosition.HEAD, hasPos = true)
+		val hip = mkTracker(1, TrackerPosition.HIP)
+		val waist = mkTracker(2, TrackerPosition.WAIST)
+		val chest = mkTracker(3, TrackerPosition.CHEST)
+		val lTh = mkTracker(4, TrackerPosition.LEFT_UPPER_LEG)
+		val rTh = mkTracker(5, TrackerPosition.RIGHT_UPPER_LEG)
+		val lSh = mkTracker(6, TrackerPosition.LEFT_LOWER_LEG)
+		val rSh = mkTracker(7, TrackerPosition.RIGHT_LOWER_LEG)
+		val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+		val hpm = HumanPoseManager(all, BENCH_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		try {
+			val det = SessionShiftDetector()
+			val t0Ns = 20_000_000_000L
+			val yawRad = 35.0 * DEG_TO_RAD
+			val bodyQ = EulerAngles(EulerOrder.YZX, 0f, yawRad.toFloat(), 0f).toQuaternion().unit()
+			hip.setRotation(bodyQ)
+			waist.setRotation(bodyQ)
+			chest.setRotation(bodyQ)
+			lTh.setRotation(bodyQ)
+			rTh.setRotation(bodyQ)
+			lSh.setRotation(bodyQ)
+			rSh.setRotation(bodyQ)
+			// Sweep head straight up through +89 deg and straight down through -89 deg at fixed yaw + walk forward
+			for (step in 0 until 800) {
+				val t = step * 0.02
+				val nowNs = t0Ns + step * 20_000_000L
+				val pitchDeg = 89.5 * sin(2.0 * PI * 0.25 * t)
+				val qH = EulerAngles(EulerOrder.YZX, (pitchDeg * DEG_TO_RAD).toFloat(), yawRad.toFloat(), 0f).toQuaternion().unit()
+				val pz = -0.55 * t * cos(yawRad)
+				val px = -0.55 * t * sin(yawRad)
+				head.position = Vector3(px.toFloat(), STAND_Y_M.toFloat(), pz.toFloat())
+				head.setRotation(qH)
+				det.ingestFromSkeleton(skel, nowNs)
+			}
+			val snap = det.snapshot()
+			assertFalse(snap.shiftDetected, "Steady yaw sweep across +-89.5 deg zenith must not trigger false shift: $snap")
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+	}
 }

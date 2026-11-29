@@ -720,8 +720,9 @@ class AutoHeadingRecovery(
 					activeSvfVals[activeCount++] = svfYawDeg[j]
 				}
 			}
-			val hasSvfRoom = (activeCount >= 2) || (svfValid[0] && svfBandOk && svfChInfo >= 90.0)
-			val svfRoomMed = if (activeCount > 0) IkMath.medianInPlace(activeSvfVals, activeCount) else svfYawDeg[0]
+			val chRoomInfo = max(svfNodeInfo[IkDefaults.IMU_CHEST], svfChInfo)
+			val hasSvfRoom = (activeCount >= 2) || (svfValid[IkDefaults.IMU_CHEST] && svfBandOk && chRoomInfo >= 90.0)
+			val svfRoomMed = if (activeCount > 0) IkMath.medianInPlace(activeSvfVals, activeCount) else svfYawDeg[IkDefaults.IMU_CHEST]
 			val oriMedianZeroFirmDeg = if (activeOriCount > 0) IkMath.medianInPlace(activeOriZeroFirmVals, activeOriCount) else 0.0
 
 			if (svf.graphSolved) {

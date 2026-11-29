@@ -452,6 +452,7 @@ class FirstTimeSetupCalibrator {
 		cancel()
 	}
 
+	@JvmOverloads
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != SetupState.CAPTURING) return
@@ -1121,10 +1122,10 @@ class FirstTimeSetupCalibrator {
 		val applied = effectiveCal.applyLastProposal(skeleton, applyMounting = applyMounting)
 		if (applied) {
 			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-			if (warmStart != null && warmStart.isNotEmpty()) {
-				trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-			}
 			if (applyMounting && effectiveProp.mountingAvailable) {
+				if (warmStart != null && warmStart.isNotEmpty()) {
+					trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+				}
 				onMountingApplied()
 			} else {
 				onNoMountingApplied()

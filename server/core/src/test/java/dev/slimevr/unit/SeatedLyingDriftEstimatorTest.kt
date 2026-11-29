@@ -2506,4 +2506,15 @@ class SeatedLyingDriftEstimatorTest {
 			assertEquals(0L, a1 - a0, "Paused calibration while seated must allocate 0 bytes/tick")
 		}
 	}
+
+	@Test
+	fun testVerticalYawDegFromMat3FrobeniusSingularityReturnsZero() {
+		// Pure 180-deg roll/pitch flips yield s = r02 - r20 = 0 and c = r00 + r22 = 0 (guard must return 0.0, not +-180.0).
+		val flipRoll180 = doubleArrayOf(1.0, 0.0, -0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0)
+		val flipPitch180 = doubleArrayOf(-1.0, 0.0, -0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+		assertEquals(0.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(flipRoll180), 0.0)
+		assertEquals(0.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(flipPitch180), 0.0)
+		val rotY30 = doubleArrayOf(cos(30.0 * DEG_TO_RAD), 0.0, sin(30.0 * DEG_TO_RAD), 0.0, 1.0, 0.0, -sin(30.0 * DEG_TO_RAD), 0.0, cos(30.0 * DEG_TO_RAD))
+		assertEquals(30.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(rotY30), 1e-9)
+	}
 }

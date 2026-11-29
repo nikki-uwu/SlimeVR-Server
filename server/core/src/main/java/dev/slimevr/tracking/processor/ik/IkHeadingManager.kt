@@ -430,6 +430,7 @@ class IkHeadingManager(
 	 * feeds pure pre-autoheading tracker state into Track 1 SVF4, Track 2b rolling buffers,
 	 * seated/lying PCB drift estimation, session shift / live swap monitors, and setup capture.
 	 */
+	@JvmOverloads
 	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
 		if (prevPreUpdateNs != 0L) {
 			val dtNs = nowNs - prevPreUpdateNs
@@ -588,6 +589,7 @@ class IkHeadingManager(
 	 * Strictly downstream AutoHeading yaw + causal High-Disturbance Tracker Filter application called
 	 * right AFTER `updateTransforms()` and BEFORE `updateBones()` and `applySpineIk()`.
 	 */
+	@JvmOverloads
 	fun applyAutoHeadingDownstream(nowNs: Long = System.nanoTime()) {
 		if (!autoHeading.enabled && !highDisturbanceFilter.enabled && !onlineMounting.enabled) {
 			return
@@ -621,6 +623,7 @@ class IkHeadingManager(
 		mounting.onTrackingPausedOrHmdOutage()
 	}
 
+	@JvmOverloads
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {
 		if (skeleton.getPauseTracking()) return
 		analyticalSpine.update(nowNs)
@@ -635,6 +638,7 @@ class IkHeadingManager(
 	/**
 	 * Post-pose 4 Hz immutable snapshot refresh (called at end of `HumanSkeleton.updatePose()`).
 	 */
+	@JvmOverloads
 	fun postUpdatePose(nowNs: Long = System.nanoTime()) {
 		if (lastSnapshotNs == 0L || (nowNs - lastSnapshotNs) >= SNAPSHOT_INTERVAL_NS) {
 			lastSnapshotNs = nowNs
@@ -739,6 +743,7 @@ class IkHeadingManager(
 		highDisturbanceFilter.pausedForCalibration = paused
 	}
 
+	@JvmOverloads
 	fun updateConfigPatch(
 		autoHeadingEnabled: Boolean? = null,
 		strapAdaptationEnabled: Boolean? = null,
@@ -776,6 +781,7 @@ class IkHeadingManager(
 		return forceRefreshSnapshot()
 	}
 
+	@JvmOverloads
 	fun handleProportionsAction(action: String, applyMounting: Boolean = true): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
@@ -826,10 +832,10 @@ class IkHeadingManager(
 				val hadMount = prop?.mountingAvailable == true
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-					if (warmStart != null && warmStart.isNotEmpty()) {
-						trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-					}
 					if (applyMounting && hadMount) {
+						if (warmStart != null && warmStart.isNotEmpty()) {
+							trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+						}
 						onMountingReset()
 						if (warmStart != null && warmStart.isNotEmpty()) {
 							persistWarmStartOffsetsAsync()
@@ -894,6 +900,7 @@ class IkHeadingManager(
 		return forceRefreshSnapshot()
 	}
 
+	@JvmOverloads
 	fun handleFirstTimeSetupAction(
 		action: String,
 		applyMounting: Boolean = true,

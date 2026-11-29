@@ -1139,6 +1139,8 @@ class BlindTrackerAutoId {
 				val hn = hypot(fx, fz)
 				val hy = if (hn >= 0.25) {
 					atan2(-fx, -fz)
+				} else if (-rhS[ro + 5] > 0.0) {
+					atan2(rhS[ro + 1], rhS[ro + 7])
 				} else {
 					atan2(-rhS[ro + 1], -rhS[ro + 7])
 				}

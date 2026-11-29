@@ -1188,4 +1188,136 @@ class OvernightUnifiedIntegrationTest {
 			mgr.shutdown()
 		}
 	}
+
+	@Test
+	fun test8_PreMergeFixes_ChestTrackerBoneAndApplyMountingFalse(@TempDir tmpDir: Path) {
+		// 1. 8T+ (UPPER_CHEST + CHEST): AnalyticalSmoothSpine must preserve chestTrackerBone (= upperChestTracker)
+		run {
+			val head = makeHeadTracker()
+			val hip = makeBodyImu(1, TrackerPosition.HIP)
+			val waist = makeBodyImu(2, TrackerPosition.WAIST)
+			val chest = makeBodyImu(3, TrackerPosition.CHEST)
+			val upperChest = makeBodyImu(4, TrackerPosition.UPPER_CHEST)
+			val lTh = makeBodyImu(5, TrackerPosition.LEFT_UPPER_LEG)
+			val rTh = makeBodyImu(6, TrackerPosition.RIGHT_UPPER_LEG)
+			val lSh = makeBodyImu(7, TrackerPosition.LEFT_LOWER_LEG)
+			val rSh = makeBodyImu(8, TrackerPosition.RIGHT_LOWER_LEG)
+			val all = listOf(head, hip, waist, chest, upperChest, lTh, rTh, lSh, rSh)
+			val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+			val skel = HumanSkeleton(hpm, all)
+			try {
+				skel.legTweaks.enabled = false
+				skel.analyticalSpine.enabled = true
+				val qHead = eulerYzxDeg(0.0, -48.0, 0.0)
+				val qChest = eulerYzxDeg(0.0, -38.0, 0.0)
+				val qUpper = eulerYzxDeg(12.0, -14.0, 18.0)
+				val qWaist = eulerYzxDeg(0.0, -18.0, 0.0)
+				head.position = Vector3(0f, 1.50f, -0.15f)
+				head.setRotation(qHead)
+				chest.setRotation(qChest)
+				upperChest.setRotation(qUpper)
+				waist.setRotation(qWaist)
+				val t0Ns = 10_000_000_000L
+				for (step in 0 until 25) {
+					skel.updatePose(t0Ns + step * 5_000_000L)
+				}
+				assertTrue(skel.analyticalSpine.isActive, "AnalyticalSmoothSpine must engage during crouched forward lean")
+				val chChangeDeg = IkMath.quatAngleDeg(skel.chestBone.getLocalRotation(), qChest)
+				assertTrue(chChangeDeg > 0.2, "chestBone should be smoothed when active (delta=$chChangeDeg deg)")
+				val upperErrDeg = IkMath.quatAngleDeg(skel.upperChestBone.getLocalRotation(), qUpper)
+				val trackerBoneErrDeg = IkMath.quatAngleDeg(skel.chestTrackerBone.getLocalRotation(), qUpper)
+				assertTrue(upperErrDeg < 1e-4, "upperChestBone must preserve dedicated upperChestTracker (err=$upperErrDeg)")
+				assertTrue(trackerBoneErrDeg < 1e-4, "chestTrackerBone must preserve dedicated upperChestTracker (err=$trackerBoneErrDeg)")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 2. applyMounting = false in Proportions and FirstTimeSetup must NOT load warmStart solved in the unapplied mount frame
+		val seq = buildSynthMotion(durS = 22.0, dt = 0.02, turning = true)
+		val sentinelOffsets = mapOf(
+			"HIP->WAIST" to listOf(0.0, 0.11, 0.0, 0.0, -0.11, 0.0),
+			"WAIST->CHEST" to listOf(0.0, 0.14, 0.0, 0.0, -0.14, 0.0),
+			"HIP->L_TH" to listOf(-0.12, -0.05, 0.0, 0.0, 0.21, 0.0),
+			"HIP->R_TH" to listOf(0.12, -0.05, 0.0, 0.0, 0.21, 0.0),
+			"L_TH->L_SH" to listOf(0.0, -0.21, 0.0, 0.0, 0.25, 0.0),
+			"R_TH->R_SH" to listOf(0.0, -0.21, 0.0, 0.0, 0.25, 0.0),
+			"CH->L_UA" to listOf(-0.17, 0.06, 0.0, 0.0, 0.16, 0.0),
+			"CH->R_UA" to listOf(0.17, 0.06, 0.0, 0.0, 0.16, 0.0),
+		)
+
+		fun runApplyMountingFalseCheck(useFirstTimeSetup: Boolean) {
+			val headT = makeHeadTracker()
+			val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+			val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+			val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+			val all = listOf(headT, lHandT, rHandT) + imus.toList()
+			val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+			val skel = HumanSkeleton(hpm, all)
+			skel.highRateRecorder.fallbackTrackersOverride = all
+			val mgr = IkHeadingManager(
+				skel,
+				configPath = tmpDir.resolve(if (useFirstTimeSetup) "fts_nomount.yml" else "prop_nomount.yml"),
+				startBackgroundWorker = false,
+			)
+			try {
+				if (useFirstTimeSetup) {
+					mgr.handleFirstTimeSetupAction("start")
+				} else {
+					mgr.handleProportionsAction("start")
+				}
+				val t0Ns = System.nanoTime()
+				for (i in 0 until seq.n) {
+					headT.position = seq.ph[i]
+					headT.setRotation(seq.qH[i])
+					lHandT.position = seq.pLh[i]
+					rHandT.position = seq.pRh[i]
+					for (k in 0 until 9) {
+						imus[k].setRotation(seq.qRaw[i][k])
+						imus[k].setAcceleration(seq.aLocal[i][k])
+					}
+					mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+				}
+				if (useFirstTimeSetup) {
+					val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+					assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
+					assertTrue((stopSnap.firstTimeSetup.summary?.strapWarmStartReadyCount ?: 0) > 0)
+				} else {
+					val stopSnap = mgr.handleProportionsAction("stop")
+					assertTrue(stopSnap.proportions.proposal?.ok == true)
+					assertTrue(stopSnap.proportions.proposal?.mountingAvailable == true)
+				}
+				// Prime a pre-existing warm-started + GREEN edge state in the old mount frame
+				assertEquals(8, mgr.trackerPositionEstimator.loadWarmStartPerEdgeGuarded(sentinelOffsets))
+				mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
+				assertTrue(mgr.trackerPositionEstimator.isEdgeGreen(2))
+				val beforeU = DoubleArray(6)
+				mgr.trackerPositionEstimator.copyEdgeU(2, beforeU)
+
+				if (useFirstTimeSetup) {
+					mgr.handleFirstTimeSetupAction("apply", applyMounting = false)
+				} else {
+					mgr.handleProportionsAction("apply", applyMounting = false)
+				}
+				val afterU = DoubleArray(6)
+				mgr.trackerPositionEstimator.copyEdgeU(2, afterU)
+				assertTrue(
+					mgr.trackerPositionEstimator.isEdgeGreen(2),
+					"applyMounting=false must not wipe existing GREEN edge (firstTimeSetup=$useFirstTimeSetup)",
+				)
+				for (c in 0 until 6) {
+					assertEquals(
+						beforeU[c],
+						afterU[c],
+						1e-12,
+						"applyMounting=false must not load warm-start from unapplied mount frame (firstTimeSetup=$useFirstTimeSetup, comp=$c)",
+					)
+				}
+			} finally {
+				mgr.shutdown()
+			}
+		}
+		runApplyMountingFalseCheck(useFirstTimeSetup = false)
+		runApplyMountingFalseCheck(useFirstTimeSetup = true)
+	}
 }

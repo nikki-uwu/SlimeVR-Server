@@ -627,17 +627,19 @@ class AnalyticalSmoothSpine(
 		)
 		skel.chestBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 8))
 
-		solveBoneTargetAndDelta(
-			qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
-			qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
-			uBlended[6], uBlended[7], uBlended[8],
-			wSm,
-			qScratch4,
-			0,
-			null,
-			0,
-		)
-		skel.chestTrackerBone.setRotationRaw(quatFromBuf(qScratch4, 0))
+		if (!hasDedicatedUpperChest) {
+			solveBoneTargetAndDelta(
+				qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
+				qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
+				uBlended[6], uBlended[7], uBlended[8],
+				wSm,
+				qScratch4,
+				0,
+				null,
+				0,
+			)
+			skel.chestTrackerBone.setRotationRaw(quatFromBuf(qScratch4, 0))
+		}
 
 		solveBoneTargetAndDelta(
 			qWaistBase.w.toDouble(), qWaistBase.x.toDouble(), qWaistBase.y.toDouble(), qWaistBase.z.toDouble(),

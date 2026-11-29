@@ -601,9 +601,22 @@ class SessionShiftDetector @JvmOverloads constructor(
 		IkMath.quatToMat3(hqx, hqy, hqz, hqw, curHmdR, 0)
 		val hfxRaw = -curHmdR[2]
 		val hfzRaw = -curHmdR[8]
-		val hfNorm = max(hypot(hfxRaw, hfzRaw), 1e-6)
-		val hmdFwdX = hfxRaw / hfNorm
-		val hmdFwdZ = hfzRaw / hfNorm
+		val hn = hypot(hfxRaw, hfzRaw)
+		val fx: Double
+		val fz: Double
+		if (hn >= 0.25) {
+			fx = hfxRaw
+			fz = hfzRaw
+		} else if (-curHmdR[5] > 0.0) {
+			fx = -curHmdR[1]
+			fz = -curHmdR[7]
+		} else {
+			fx = curHmdR[1]
+			fz = curHmdR[7]
+		}
+		val hfNorm = max(hypot(fx, fz), 1e-12)
+		val hmdFwdX = fx / hfNorm
+		val hmdFwdZ = fz / hfNorm
 		val hmdYawRad = atan2(hmdFwdX, hmdFwdZ)
 		val hmdWyDegS = if (isDiffValid) {
 			abs(IkMath.wrapDeg((hmdYawRad - prevHmdYawRad) * RAD_TO_DEG)) / max(dt, 1e-4)

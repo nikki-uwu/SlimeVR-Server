@@ -1067,4 +1067,23 @@ class OnlineMountingEstimatorTest {
 		assertEquals(0.0f, estK9.offsetsDeg[OnlineMountingEstimator.SLOT_L_TH], 1e-4f, "Coupled K9 disturbance must mute poked L_TH")
 		assertTrue(estK9.offsetsDeg[OnlineMountingEstimator.SLOT_R_TH] > 5.0f, "Clean R_TH must converge under K9 coupling (got ${estK9.offsetsDeg[4]})")
 	}
+
+	@Test
+	fun testHmdYawRadFromMat3ContinuousThroughSteepUpAndDownZenith() {
+		val est = OnlineMountingEstimator()
+		val yawDeg = 42.0
+		val mat = DoubleArray(9)
+		for (pitchDeg in doubleArrayOf(-89.0, -85.0, -70.0, 0.0, 70.0, 85.0, 89.0)) {
+			val q = EulerAngles(
+				EulerOrder.YZX,
+				(pitchDeg * DEG_TO_RAD).toFloat(),
+				(yawDeg * DEG_TO_RAD).toFloat(),
+				0f,
+			).toQuaternion().unit()
+			IkMath.quatToMat3(q, mat, 0)
+			val extractedDeg = est.hmdYawRadFromMat3(mat) * 180.0 / PI
+			val errDeg = abs(IkMath.wrapDeg(extractedDeg - yawDeg))
+			assertTrue(errDeg < 1.0, "Zenith yaw flip at pitch=$pitchDeg deg: got $extractedDeg deg vs $yawDeg deg")
+		}
+	}
 }

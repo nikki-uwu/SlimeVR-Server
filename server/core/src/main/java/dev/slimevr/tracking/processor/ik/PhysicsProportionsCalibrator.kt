@@ -269,6 +269,7 @@ class PhysicsProportionsCalibrator {
 		 * Computes default-proportion height scale from standing HMD height after subtracting any
 		 * known floor offset [yFloorM] so Guardian/SteamVR floor shifts never bias prior scaling.
 		 */
+		@JvmOverloads
 		fun estimateFloorCorrectedHeightScale(phYStand: Double, yFloorM: Double = 0.0): Double {
 			val measuredAboveFloorM = phYStand - yFloorM
 			return if (DEFAULT_HEIGHT_M > 0.1 && measuredAboveFloorM > 0.1) {
@@ -492,6 +493,7 @@ class PhysicsProportionsCalibrator {
 		lastError = null
 	}
 
+	@JvmOverloads
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != CaptureState.CAPTURING) return
@@ -1020,6 +1022,7 @@ class PhysicsProportionsCalibrator {
 		prevLiveTSec = tS
 	}
 
+	@JvmOverloads
 	@Synchronized
 	fun stopAndSolve(
 		hpm: HumanPoseManager,
@@ -1697,6 +1700,7 @@ class PhysicsProportionsCalibrator {
 	@Synchronized
 	fun applyLastProposal(hpm: HumanPoseManager): Boolean = applyLastProposalInternal(hpm, hpm.skeleton, applyMounting = true)
 
+	@JvmOverloads
 	@Synchronized
 	fun applyLastProposal(skeleton: HumanSkeleton, applyMounting: Boolean = true): Boolean = applyLastProposalInternal(skeleton.humanPoseManager, skeleton, applyMounting = applyMounting)
 

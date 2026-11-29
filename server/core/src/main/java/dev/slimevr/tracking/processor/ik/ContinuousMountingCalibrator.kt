@@ -1325,7 +1325,9 @@ class ContinuousMountingCalibrator {
 							val d02 = matTmp[0] * pr[6] + matTmp[1] * pr[7] + matTmp[2] * pr[8]
 							val d20 = matTmp[6] * pr[0] + matTmp[7] * pr[1] + matTmp[8] * pr[2]
 							val d22 = matTmp[6] * pr[6] + matTmp[7] * pr[7] + matTmp[8] * pr[8]
-							cumPrev += atan2(d02 - d20, d00 + d22)
+							val ds = d02 - d20
+							val dc = d00 + d22
+							if (ds * ds + dc * dc >= 1e-12) cumPrev += atan2(ds, dc)
 						}
 						cumTorsoWy[k][i] = cumPrev
 						System.arraycopy(matTmp, 0, prevTorsoMat[k], 0, 9)
@@ -1337,7 +1339,9 @@ class ContinuousMountingCalibrator {
 						val e02 = matTmp[0] * rs[6] + matTmp[1] * rs[7] + matTmp[2] * rs[8]
 						val e20 = matTmp[6] * rs[0] + matTmp[7] * rs[1] + matTmp[8] * rs[2]
 						val e22 = matTmp[6] * rs[6] + matTmp[7] * rs[7] + matTmp[8] * rs[8]
-						exactTorsoWy[k][i] = atan2(e02 - e20, e00 + e22)
+						val es = e02 - e20
+						val ec = e00 + e22
+						exactTorsoWy[k][i] = if (es * es + ec * ec < 1e-12) 0.0 else atan2(es, ec)
 					}
 				}
 				torsoConnMask[i] = tMask
