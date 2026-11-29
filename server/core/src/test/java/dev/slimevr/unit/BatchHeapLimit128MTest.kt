@@ -2,6 +2,7 @@ package dev.slimevr.unit
 
 import com.sun.management.GarbageCollectionNotificationInfo
 import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
@@ -682,6 +683,7 @@ object BatchHeapLimit128MChildRunner {
 	private const val TRUE_SHW = 0.36
 	private const val TRUE_SHD = 0.08
 	private const val TRUE_EYE_CM = (TRUE_NECK + TRUE_UCH + TRUE_CH + TRUE_WA + TRUE_HIP + TRUE_TH + TRUE_SN) * 100.0
+	private val EXPECTED_EYE_CM = TRUE_EYE_CM + SkeletonConfigManager.FLOOR_OFFSET.toDouble() * 100.0
 
 	private val RAW_DEFAULT = mapOf(
 		SkeletonConfigOffsets.HEAD to 0.10f,
@@ -1246,8 +1248,8 @@ object BatchHeapLimit128MChildRunner {
 		require(sum.mountingAppliedCount >= 7) {
 			"Expected mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
 		}
-		require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"FirstTimeSetup unassigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+		require(abs(sum.eyeHeightCm - EXPECTED_EYE_CM) < 3.0) {
+			"FirstTimeSetup unassigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$EXPECTED_EYE_CM cm"
 		}
 		require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
 			"Expected 8/8 GREEN warm-started edges, got warmStarted=${est.warmStarted} nGreen=${est.nGreenEdges()}"
@@ -1284,8 +1286,8 @@ object BatchHeapLimit128MChildRunner {
 		require(sum.mountingAppliedCount >= 7) {
 			"Expected assigned mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
 		}
-		require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"FirstTimeSetup assigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+		require(abs(sum.eyeHeightCm - EXPECTED_EYE_CM) < 3.0) {
+			"FirstTimeSetup assigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$EXPECTED_EYE_CM cm"
 		}
 
 		var mountingCallbackFired = false
@@ -1367,8 +1369,8 @@ object BatchHeapLimit128MChildRunner {
 		}
 		val res = prop.stopAndSolve(hpm, yFloorM = 0.0)
 		require(res.ok) { "Proportions stopAndSolve failed: ${res.message}" }
-		require(abs(res.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"Proportions eyeHeight=${res.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+		require(abs(res.eyeHeightCm - EXPECTED_EYE_CM) < 3.0) {
+			"Proportions eyeHeight=${res.eyeHeightCm} cm vs truth=$EXPECTED_EYE_CM cm"
 		}
 		require(res.mountingAvailable && res.mountingAppliedCount >= 7) {
 			"Proportions mounting=${res.mountingAppliedCount}/9"

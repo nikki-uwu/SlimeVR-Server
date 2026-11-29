@@ -780,7 +780,8 @@ class FirstTimeSetupCalibrator {
 		}
 
 		try {
-			val floorY = skeleton.legTweaks.floorLevel.toDouble()
+			// Step 2 confirms VR floor is properly calibrated, so ignore stale pre-reset legTweaks.floorLevel
+			val floorY = 0.0
 			val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = (snapUnassignedCount == 0))
 
 			if (snapUnassignedCount > 0) {
@@ -1119,7 +1120,8 @@ class FirstTimeSetupCalibrator {
 					captureState = SetupState.ERROR
 					return
 				}
-				val floorY = skeleton.legTweaks.floorLevel.toDouble()
+				// Step 2 confirms VR floor is properly calibrated, so ignore stale pre-reset legTweaks.floorLevel
+				val floorY = 0.0
 				val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = false)
 				val reCal = PhysicsProportionsCalibrator()
 				val reProp = solveWithSlotMapping(

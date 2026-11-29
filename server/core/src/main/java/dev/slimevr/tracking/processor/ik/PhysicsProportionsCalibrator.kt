@@ -3,6 +3,7 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.VRServer
 import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -225,7 +226,7 @@ class PhysicsProportionsCalibrator {
 				status = status,
 				maxDiffRawCm = maxRawCm,
 				maxDiffScaledCm = maxScaledCm,
-				currentHeightCm = heightM * 100.0,
+				currentHeightCm = (heightM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0,
 			)
 		}
 
@@ -264,7 +265,7 @@ class PhysicsProportionsCalibrator {
 				status = status,
 				maxDiffRawCm = maxRawCm,
 				maxDiffScaledCm = maxScaledCm,
-				currentHeightCm = heightM * 100.0,
+				currentHeightCm = (heightM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()) * 100.0,
 			)
 		}
 
@@ -1713,8 +1714,9 @@ class PhysicsProportionsCalibrator {
 				if (pass == 0 && abs(nextH - prevH) < 0.005) break
 			}
 
-			val solvedEyeHeightM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
-			updateCurvedSpineCols(solvedEyeHeightM)
+			val boneSumM = solvedNeck + curParams[0] + curHip + curParams[2] + curParams[3]
+			updateCurvedSpineCols(boneSumM)
+			val solvedEyeHeightM = boneSumM + SkeletonConfigManager.FLOOR_OFFSET.toDouble()
 
 			val lSp = curParams[0]
 			val dSpl = curParams[1]
