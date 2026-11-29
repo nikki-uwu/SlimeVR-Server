@@ -13,6 +13,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -434,63 +435,75 @@ object IkMath {
 		val pad = (3.0 * tauS / dtMed).roundToInt().coerceIn(1, n - 1)
 		val nExt = n + 2 * pad
 		val tExt = DoubleArray(nExt)
-		val xExt = DoubleArray(nExt * d)
-		val fwd = DoubleArray(nExt * d)
-
 		val tFirst = t[0]
 		for (i in 0 until pad) {
-			val j = pad - i
-			tExt[i] = tFirst - (t[j] - tFirst)
-			val dstOff = i * d
-			val srcOff = j * d
-			for (c in 0 until d) {
-				xExt[dstOff + c] = 2.0 * x[c] - x[srcOff + c]
-			}
+			tExt[i] = tFirst - (t[pad - i] - tFirst)
 		}
 		System.arraycopy(t, 0, tExt, pad, n)
-		System.arraycopy(x, 0, xExt, pad * d, n * d)
-
 		val tLast = t[n - 1]
-		val lastOff = (n - 1) * d
 		for (i in 0 until pad) {
-			val j = n - 2 - i
-			tExt[pad + n + i] = tLast + (tLast - t[j])
-			val dstOff = (pad + n + i) * d
-			val srcOff = j * d
-			for (c in 0 until d) {
-				xExt[dstOff + c] = 2.0 * x[lastOff + c] - x[srcOff + c]
-			}
+			tExt[pad + n + i] = tLast + (tLast - t[n - 2 - i])
 		}
+		val tExtRev = DoubleArray(nExt) { idx -> -tExt[nExt - 1 - idx] }
 
-		damp2ExactForward(xExt, nExt, d, tExt, tauS, zeta, gapResetS, fwd)
+		val sliceW = if (d <= 3) d else 3
+		val xExt = DoubleArray(nExt * sliceW)
+		val fwd = DoubleArray(nExt * sliceW)
 
-		// Reverse sample order and negate timestamps in-place for backward pass
-		var lo = 0
-		var hi = nExt - 1
-		while (lo < hi) {
-			val tLo = tExt[lo]
-			tExt[lo] = -tExt[hi]
-			tExt[hi] = -tLo
-			val loOff = lo * d
-			val hiOff = hi * d
-			for (c in 0 until d) {
-				val tmp = fwd[loOff + c]
-				fwd[loOff + c] = fwd[hiOff + c]
-				fwd[hiOff + c] = tmp
+		var c0 = 0
+		while (c0 < d) {
+			val dc = min(sliceW, d - c0)
+			for (i in 0 until pad) {
+				val j = pad - i
+				val dstOff = i * dc
+				val srcOff = j * d + c0
+				for (c in 0 until dc) {
+					xExt[dstOff + c] = 2.0 * x[c0 + c] - x[srcOff + c]
+				}
 			}
-			lo++
-			hi--
-		}
-		if (lo == hi) tExt[lo] = -tExt[lo]
-
-		damp2ExactForward(fwd, nExt, d, tExt, tauS, zeta, gapResetS, xExt)
-
-		for (i in 0 until n) {
-			val srcOff = (nExt - 1 - (pad + i)) * d
-			val dstOff = i * d
-			for (c in 0 until d) {
-				out[dstOff + c] = xExt[srcOff + c]
+			for (i in 0 until n) {
+				val dstOff = (pad + i) * dc
+				val srcOff = i * d + c0
+				for (c in 0 until dc) {
+					xExt[dstOff + c] = x[srcOff + c]
+				}
 			}
+			val lastOff = (n - 1) * d + c0
+			for (i in 0 until pad) {
+				val j = n - 2 - i
+				val dstOff = (pad + n + i) * dc
+				val srcOff = j * d + c0
+				for (c in 0 until dc) {
+					xExt[dstOff + c] = 2.0 * x[lastOff + c] - x[srcOff + c]
+				}
+			}
+
+			damp2ExactForward(xExt, nExt, dc, tExt, tauS, zeta, gapResetS, fwd)
+
+			var lo = 0
+			var hi = nExt - 1
+			while (lo < hi) {
+				val loOff = lo * dc
+				val hiOff = hi * dc
+				for (c in 0 until dc) {
+					val tmp = fwd[loOff + c]
+					fwd[loOff + c] = fwd[hiOff + c]
+					fwd[hiOff + c] = tmp
+				}
+				lo++
+				hi--
+			}
+
+			damp2ExactForward(fwd, nExt, dc, tExtRev, tauS, zeta, gapResetS, xExt)
+
+			for (i in 0 until n) {
+				val srcOff = (nExt - 1 - (pad + i)) * dc
+				val dstOff = i * d + c0
+				for (c in 0 until dc) {
+					out[dstOff + c] = xExt[srcOff + c]
+				}
+			}
+			c0 += dc
 		}
 	}
 
@@ -708,11 +721,70 @@ object IkMath {
 		outFilt: DoubleArray,
 		outD2: DoubleArray,
 	) {
-		if (n <= 0 || d <= 0) return
+		zpSvf4AndAccelOptional(x, n, d, t, fcHz, gapResetS, outFilt, outD2)
+	}
+
+	/**
+	 * Bounded-scratch [zpSvf4AndAccel] supporting optional outputs (`outFilt = null` or
+	 * `outD2 = null`) and channel slicing (`<= 3` channels per pass) so high-dimensional callers
+	 * keep peak temporary heap small and identical bit-for-bit to full-width execution.
+	 */
+	fun zpSvf4AndAccelOptional(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		fcHz: Double = 4.2,
+		gapResetS: Double = 0.15,
+		outFilt: DoubleArray? = null,
+		outD2: DoubleArray? = null,
+	) {
+		if (n <= 0 || d <= 0 || (outFilt == null && outD2 == null)) return
 		val tauS = 1.0 / (2.0 * PI * fcHz)
-		val pass1 = DoubleArray(n * d)
-		zpFiltFiltExact(x, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1)
-		zpFiltFiltExact(pass1, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = outFilt)
-		centralDiff2NonUniform(outFilt, n, d, t, gapResetS = gapResetS, outD2 = outD2)
+		if (d <= 3 && outFilt != null && outD2 != null && x !== outFilt && x !== outD2) {
+			val pass1 = DoubleArray(n * d)
+			zpFiltFiltExact(x, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1)
+			zpFiltFiltExact(pass1, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = outFilt)
+			centralDiff2NonUniform(outFilt, n, d, t, gapResetS = gapResetS, outD2 = outD2)
+			return
+		}
+		val sliceW = min(3, d)
+		val inSlice = DoubleArray(n * sliceW)
+		val pass1Slice = DoubleArray(n * sliceW)
+		val filtSlice = DoubleArray(n * sliceW)
+		val d2Slice = if (outD2 != null) DoubleArray(n * sliceW) else null
+		var c0 = 0
+		while (c0 < d) {
+			val dc = min(sliceW, d - c0)
+			for (i in 0 until n) {
+				val srcOff = i * d + c0
+				val dstOff = i * dc
+				for (c in 0 until dc) {
+					inSlice[dstOff + c] = x[srcOff + c]
+				}
+			}
+			zpFiltFiltExact(inSlice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1Slice)
+			zpFiltFiltExact(pass1Slice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = filtSlice)
+			if (outFilt != null) {
+				for (i in 0 until n) {
+					val srcOff = i * dc
+					val dstOff = i * d + c0
+					for (c in 0 until dc) {
+						outFilt[dstOff + c] = filtSlice[srcOff + c]
+					}
+				}
+			}
+			if (outD2 != null && d2Slice != null) {
+				centralDiff2NonUniform(filtSlice, n, dc, t, gapResetS = gapResetS, outD2 = d2Slice)
+				for (i in 0 until n) {
+					val srcOff = i * dc
+					val dstOff = i * d + c0
+					for (c in 0 until dc) {
+						outD2[dstOff + c] = d2Slice[srcOff + c]
+					}
+				}
+			}
+			c0 += dc
+		}
 	}
 }

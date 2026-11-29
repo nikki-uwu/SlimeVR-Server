@@ -221,6 +221,19 @@ class BlindTrackerAutoId {
 			Topology.T9 -> SLOTS_9T.copyOf()
 		}
 
+		private class PreparedHmdSubsampled(
+			val ns: Int,
+			val idxList: IntArray,
+			val dtS: Double,
+			val useHmdMaskForImus: Boolean,
+			val ahS: DoubleArray,
+			val khS: DoubleArray,
+			val phS: DoubleArray,
+			val rhS: DoubleArray,
+			val vhS: BooleanArray,
+			val pnkS: DoubleArray,
+		)
+
 		@JvmOverloads
 		fun solveFromCapture(
 			n: Int,
@@ -250,99 +263,98 @@ class BlindTrackerAutoId {
 				return failResult(topology, "Insufficient capture frames: $n")
 			}
 
-			val rBlind = DoubleArray(n * k * 9)
-			val aBlindD = DoubleArray(n * k * 3)
-			val freshClean = BooleanArray(n * k)
-			for (i in 0 until n) {
-				for (bi in 0 until k) {
-					val idx = i * k + bi
-					val qo = idx * 4
-					val qx = qBlind[qo + 0].toDouble()
-					val qy = qBlind[qo + 1].toDouble()
-					val qz = qBlind[qo + 2].toDouble()
-					val qw = qBlind[qo + 3].toDouble()
-					val ao = idx * 3
-					val ax = aBlind[ao + 0].toDouble()
-					val ay = aBlind[ao + 1].toDouble()
-					val az = aBlind[ao + 2].toDouble()
-					val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
-					val isOk = freshBlind[idx] &&
-						qx.isFinite() &&
-						qy.isFinite() &&
-						qz.isFinite() &&
-						qw.isFinite() &&
-						qNorm2 > 1e-12 &&
-						ax.isFinite() &&
-						ay.isFinite() &&
-						az.isFinite()
-					freshClean[idx] = isOk
-					val rOff = idx * 9
-					if (isOk) {
-						IkMath.quatToMat3(qx, qy, qz, qw, rBlind, rOff)
-						aBlindD[ao + 0] = ax
-						aBlindD[ao + 1] = ay
-						aBlindD[ao + 2] = az
-					} else {
-						rBlind[rOff + 0] = 1.0
-						rBlind[rOff + 4] = 1.0
-						rBlind[rOff + 8] = 1.0
-					}
-				}
-			}
-
-			val phD = DoubleArray(n * 3) { ph[it].toDouble() }
-			val rhD = DoubleArray(n * 9)
-			val hmdValidInput = BooleanArray(n)
-			for (i in 0 until n) {
-				val po = i * 3
-				val ho = i * 4
-				val qx = hmdRot[ho + 0].toDouble()
-				val qy = hmdRot[ho + 1].toDouble()
-				val qz = hmdRot[ho + 2].toDouble()
-				val qw = hmdRot[ho + 3].toDouble()
-				val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
-				val pOk = phD[po + 0].isFinite() && phD[po + 1].isFinite() && phD[po + 2].isFinite()
-				val qOk = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite() && qNorm2 > 1e-12
-				hmdValidInput[i] = pOk && qOk
-				if (qOk) {
-					IkMath.quatToMat3(qx, qy, qz, qw, rhD, i * 9)
-				} else {
-					val ro = i * 9
-					rhD[ro + 0] = 1.0
-					rhD[ro + 4] = 1.0
-					rhD[ro + 8] = 1.0
-					phD[po + 0] = 0.0
-					phD[po + 1] = 0.0
-					phD[po + 2] = 0.0
-				}
-			}
-
-			val lhPosD = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) {
-				DoubleArray(n * 3) { handPosL[it].toDouble() }
-			} else {
-				null
-			}
-			val rhPosD = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) {
-				DoubleArray(n * 3) { handPosR[it].toDouble() }
-			} else {
-				null
-			}
-
 			return solveCore(
 				n = n,
 				k = k,
 				topology = topology,
 				tSec = tSec,
-				phRaw = phD,
-				rhRaw = rhD,
-				hmdValidInput = hmdValidInput,
-				rBlindRaw = rBlind,
-				aBlindRaw = aBlindD,
-				freshBlind = freshClean,
-				hasHandL = if (lhPosD != null) hasHandL else null,
-				handPosL = lhPosD,
-				hasHandR = if (rhPosD != null) hasHandR else null,
-				handPosR = rhPosD,
+				extractHmd = { phOut, rhOut, hmdValidOut ->
+					for (i in 0 until n) {
+						val po = i * 3
+						val ho = i * 4
+						val px = ph[po + 0].toDouble()
+						val py = ph[po + 1].toDouble()
+						val pz = ph[po + 2].toDouble()
+						val qx = hmdRot[ho + 0].toDouble()
+						val qy = hmdRot[ho + 1].toDouble()
+						val qz = hmdRot[ho + 2].toDouble()
+						val qw = hmdRot[ho + 3].toDouble()
+						val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
+						val pOk = px.isFinite() && py.isFinite() && pz.isFinite()
+						val qOk = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite() && qNorm2 > 1e-12
+						hmdValidOut[i] = pOk && qOk
+						if (pOk && qOk) {
+							phOut[po + 0] = px
+							phOut[po + 1] = py
+							phOut[po + 2] = pz
+							IkMath.quatToMat3(qx, qy, qz, qw, rhOut, i * 9)
+						} else {
+							val ro = i * 9
+							rhOut[ro + 0] = 1.0
+							rhOut[ro + 1] = 0.0
+							rhOut[ro + 2] = 0.0
+							rhOut[ro + 3] = 0.0
+							rhOut[ro + 4] = 1.0
+							rhOut[ro + 5] = 0.0
+							rhOut[ro + 6] = 0.0
+							rhOut[ro + 7] = 0.0
+							rhOut[ro + 8] = 1.0
+							phOut[po + 0] = 0.0
+							phOut[po + 1] = 0.0
+							phOut[po + 2] = 0.0
+						}
+					}
+				},
+				extractTracker = { bi, outR9, outA3, outFresh ->
+					var allFresh = true
+					for (i in 0 until n) {
+						val idx = i * k + bi
+						val qo = idx * 4
+						val qx = qBlind[qo + 0].toDouble()
+						val qy = qBlind[qo + 1].toDouble()
+						val qz = qBlind[qo + 2].toDouble()
+						val qw = qBlind[qo + 3].toDouble()
+						val ao = idx * 3
+						val ax = aBlind[ao + 0].toDouble()
+						val ay = aBlind[ao + 1].toDouble()
+						val az = aBlind[ao + 2].toDouble()
+						val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
+						val isOk = freshBlind[idx] &&
+							qx.isFinite() &&
+							qy.isFinite() &&
+							qz.isFinite() &&
+							qw.isFinite() &&
+							qNorm2 > 1e-12 &&
+							ax.isFinite() &&
+							ay.isFinite() &&
+							az.isFinite()
+						outFresh[i] = isOk
+						val rOff = i * 9
+						val aDst = i * 3
+						if (isOk) {
+							IkMath.quatToMat3(qx, qy, qz, qw, outR9, rOff)
+							outA3[aDst + 0] = ax
+							outA3[aDst + 1] = ay
+							outA3[aDst + 2] = az
+						} else {
+							allFresh = false
+							outR9.fill(0.0, rOff, rOff + 9)
+							outR9[rOff + 0] = 1.0
+							outR9[rOff + 4] = 1.0
+							outR9[rOff + 8] = 1.0
+							outA3[aDst + 0] = 0.0
+							outA3[aDst + 1] = 0.0
+							outA3[aDst + 2] = 0.0
+						}
+					}
+					allFresh
+				},
+				hasHandL = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) hasHandL else null,
+				handPosLFloat = handPosL,
+				handPosLDouble = null,
+				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
+				handPosRFloat = handPosR,
+				handPosRDouble = null,
 				yFloorM = yFloorM,
 				assignedRoles = assignedRoles,
 			).autoId
@@ -376,52 +388,82 @@ class BlindTrackerAutoId {
 			) {
 				return failResult(topology, "Insufficient capture frames: $n")
 			}
-			val hmdValidInput = BooleanArray(n) { i ->
-				val po = i * 3
-				val ro = i * 9
-				var ok = ph[po + 0].isFinite() && ph[po + 1].isFinite() && ph[po + 2].isFinite()
-				if (ok) {
-					for (c in 0 until 9) {
-						if (!rh[ro + c].isFinite()) {
-							ok = false
-							break
-						}
-					}
-				}
-				ok
-			}
-			val freshClean = BooleanArray(n * k) { idx ->
-				val ao = idx * 3
-				val ro = idx * 9
-				var ok = freshBlind[idx] &&
-					aBlind[ao + 0].isFinite() &&
-					aBlind[ao + 1].isFinite() &&
-					aBlind[ao + 2].isFinite()
-				if (ok) {
-					for (c in 0 until 9) {
-						if (!rBlind[ro + c].isFinite()) {
-							ok = false
-							break
-						}
-					}
-				}
-				ok
-			}
 			return solveCore(
 				n = n,
 				k = k,
 				topology = topology,
 				tSec = tSec,
-				phRaw = ph.copyOf(n * 3),
-				rhRaw = rh.copyOf(n * 9),
-				hmdValidInput = hmdValidInput,
-				rBlindRaw = rBlind.copyOf(n * k * 9),
-				aBlindRaw = aBlind.copyOf(n * k * 3),
-				freshBlind = freshClean,
-				hasHandL = hasHandL,
-				handPosL = handPosL,
-				hasHandR = hasHandR,
-				handPosR = handPosR,
+				extractHmd = { phOut, rhOut, hmdValidOut ->
+					for (i in 0 until n) {
+						val po = i * 3
+						val ro = i * 9
+						var ok = ph[po + 0].isFinite() && ph[po + 1].isFinite() && ph[po + 2].isFinite()
+						if (ok) {
+							for (c in 0 until 9) {
+								if (!rh[ro + c].isFinite()) {
+									ok = false
+									break
+								}
+							}
+						}
+						hmdValidOut[i] = ok
+						if (ok) {
+							System.arraycopy(ph, po, phOut, po, 3)
+							System.arraycopy(rh, ro, rhOut, ro, 9)
+						} else {
+							phOut[po + 0] = 0.0
+							phOut[po + 1] = 0.0
+							phOut[po + 2] = 0.0
+							rhOut.fill(0.0, ro, ro + 9)
+							rhOut[ro + 0] = 1.0
+							rhOut[ro + 4] = 1.0
+							rhOut[ro + 8] = 1.0
+						}
+					}
+				},
+				extractTracker = { bi, outR9, outA3, outFresh ->
+					var allFresh = true
+					for (i in 0 until n) {
+						val idx = i * k + bi
+						val ao = idx * 3
+						val ro = idx * 9
+						var ok = freshBlind[idx] &&
+							aBlind[ao + 0].isFinite() &&
+							aBlind[ao + 1].isFinite() &&
+							aBlind[ao + 2].isFinite()
+						if (ok) {
+							for (c in 0 until 9) {
+								if (!rBlind[ro + c].isFinite()) {
+									ok = false
+									break
+								}
+							}
+						}
+						outFresh[i] = ok
+						val dstR = i * 9
+						val dstA = i * 3
+						if (ok) {
+							System.arraycopy(rBlind, ro, outR9, dstR, 9)
+							System.arraycopy(aBlind, ao, outA3, dstA, 3)
+						} else {
+							allFresh = false
+							outR9.fill(0.0, dstR, dstR + 9)
+							outR9[dstR + 0] = 1.0
+							outR9[dstR + 4] = 1.0
+							outR9[dstR + 8] = 1.0
+							outA3[dstA + 0] = 0.0
+							outA3[dstA + 1] = 0.0
+							outA3[dstA + 2] = 0.0
+						}
+					}
+					allFresh
+				},
+				hasHandL = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) hasHandL else null,
+				handPosLFloat = null,
+				handPosLDouble = handPosL,
+				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
+				handPosRFloat = null,
+				handPosRDouble = handPosR,
 				yFloorM = yFloorM,
 				assignedRoles = assignedRoles,
 			).autoId
@@ -512,102 +554,100 @@ class BlindTrackerAutoId {
 			val k = slots.size
 			val topology = topologyForCount(k) ?: return null
 
-			val rBlind = DoubleArray(n * k * 9)
-			val aBlind = DoubleArray(n * k * 3)
-			val freshBlind = BooleanArray(n * k)
-			for (i in 0 until n) {
-				val activeMask = connMask[i] and freshMask[i]
-				for (bi in 0 until k) {
-					val slot = slots[bi]
-					val dstIdx = i * k + bi
-					val qo = i * 36 + slot * 4
-					val ao = i * 27 + slot * 3
-					val qx = qRaw[qo + 0].toDouble()
-					val qy = qRaw[qo + 1].toDouble()
-					val qz = qRaw[qo + 2].toDouble()
-					val qw = qRaw[qo + 3].toDouble()
-					val ax = aRaw[ao + 0].toDouble()
-					val ay = aRaw[ao + 1].toDouble()
-					val az = aRaw[ao + 2].toDouble()
-					val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
-					val isFresh = ((activeMask and (1 shl slot)) != 0) &&
-						qx.isFinite() &&
-						qy.isFinite() &&
-						qz.isFinite() &&
-						qw.isFinite() &&
-						qNorm2 > 1e-12 &&
-						ax.isFinite() &&
-						ay.isFinite() &&
-						az.isFinite()
-					freshBlind[dstIdx] = isFresh
-					val rOff = dstIdx * 9
-					val aDst = dstIdx * 3
-					if (isFresh) {
-						IkMath.quatToMat3(qx, qy, qz, qw, rBlind, rOff)
-						aBlind[aDst + 0] = ax
-						aBlind[aDst + 1] = ay
-						aBlind[aDst + 2] = az
-					} else {
-						rBlind[rOff + 0] = 1.0
-						rBlind[rOff + 4] = 1.0
-						rBlind[rOff + 8] = 1.0
-					}
-				}
-			}
-
-			val phD = DoubleArray(n * 3) { ph[it].toDouble() }
-			val rhD = DoubleArray(n * 9)
-			val hmdValidInput = BooleanArray(n)
-			for (i in 0 until n) {
-				val po = i * 3
-				val ho = i * 4
-				val qx = hmdRot[ho + 0].toDouble()
-				val qy = hmdRot[ho + 1].toDouble()
-				val qz = hmdRot[ho + 2].toDouble()
-				val qw = hmdRot[ho + 3].toDouble()
-				val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
-				val pOk = phD[po + 0].isFinite() && phD[po + 1].isFinite() && phD[po + 2].isFinite()
-				val qOk = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite() && qNorm2 > 1e-12
-				hmdValidInput[i] = pOk && qOk
-				if (qOk) {
-					IkMath.quatToMat3(qx, qy, qz, qw, rhD, i * 9)
-				} else {
-					val ro = i * 9
-					rhD[ro + 0] = 1.0
-					rhD[ro + 4] = 1.0
-					rhD[ro + 8] = 1.0
-					phD[po + 0] = 0.0
-					phD[po + 1] = 0.0
-					phD[po + 2] = 0.0
-				}
-			}
-
-			val lhPosD = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) {
-				DoubleArray(n * 3) { handPosL[it].toDouble() }
-			} else {
-				null
-			}
-			val rhPosD = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) {
-				DoubleArray(n * 3) { handPosR[it].toDouble() }
-			} else {
-				null
-			}
-
 			return solveCore(
 				n = n,
 				k = k,
 				topology = topology,
 				tSec = tSec,
-				phRaw = phD,
-				rhRaw = rhD,
-				hmdValidInput = hmdValidInput,
-				rBlindRaw = rBlind,
-				aBlindRaw = aBlind,
-				freshBlind = freshBlind,
-				hasHandL = if (lhPosD != null) hasHandL else null,
-				handPosL = lhPosD,
-				hasHandR = if (rhPosD != null) hasHandR else null,
-				handPosR = rhPosD,
+				extractHmd = { phOut, rhOut, hmdValidOut ->
+					for (i in 0 until n) {
+						val po = i * 3
+						val ho = i * 4
+						val px = ph[po + 0].toDouble()
+						val py = ph[po + 1].toDouble()
+						val pz = ph[po + 2].toDouble()
+						val qx = hmdRot[ho + 0].toDouble()
+						val qy = hmdRot[ho + 1].toDouble()
+						val qz = hmdRot[ho + 2].toDouble()
+						val qw = hmdRot[ho + 3].toDouble()
+						val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
+						val pOk = px.isFinite() && py.isFinite() && pz.isFinite()
+						val qOk = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite() && qNorm2 > 1e-12
+						hmdValidOut[i] = pOk && qOk
+						if (pOk && qOk) {
+							phOut[po + 0] = px
+							phOut[po + 1] = py
+							phOut[po + 2] = pz
+							IkMath.quatToMat3(qx, qy, qz, qw, rhOut, i * 9)
+						} else {
+							val ro = i * 9
+							rhOut[ro + 0] = 1.0
+							rhOut[ro + 1] = 0.0
+							rhOut[ro + 2] = 0.0
+							rhOut[ro + 3] = 0.0
+							rhOut[ro + 4] = 1.0
+							rhOut[ro + 5] = 0.0
+							rhOut[ro + 6] = 0.0
+							rhOut[ro + 7] = 0.0
+							rhOut[ro + 8] = 1.0
+							phOut[po + 0] = 0.0
+							phOut[po + 1] = 0.0
+							phOut[po + 2] = 0.0
+						}
+					}
+				},
+				extractTracker = { bi, outR9, outA3, outFresh ->
+					val slot = slots[bi]
+					val slotBit = 1 shl slot
+					var allFresh = true
+					for (i in 0 until n) {
+						val activeMask = connMask[i] and freshMask[i]
+						val qo = i * 36 + slot * 4
+						val ao = i * 27 + slot * 3
+						val qx = qRaw[qo + 0].toDouble()
+						val qy = qRaw[qo + 1].toDouble()
+						val qz = qRaw[qo + 2].toDouble()
+						val qw = qRaw[qo + 3].toDouble()
+						val ax = aRaw[ao + 0].toDouble()
+						val ay = aRaw[ao + 1].toDouble()
+						val az = aRaw[ao + 2].toDouble()
+						val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
+						val isFresh = ((activeMask and slotBit) != 0) &&
+							qx.isFinite() &&
+							qy.isFinite() &&
+							qz.isFinite() &&
+							qw.isFinite() &&
+							qNorm2 > 1e-12 &&
+							ax.isFinite() &&
+							ay.isFinite() &&
+							az.isFinite()
+						outFresh[i] = isFresh
+						val rOff = i * 9
+						val aDst = i * 3
+						if (isFresh) {
+							IkMath.quatToMat3(qx, qy, qz, qw, outR9, rOff)
+							outA3[aDst + 0] = ax
+							outA3[aDst + 1] = ay
+							outA3[aDst + 2] = az
+						} else {
+							allFresh = false
+							outR9.fill(0.0, rOff, rOff + 9)
+							outR9[rOff + 0] = 1.0
+							outR9[rOff + 4] = 1.0
+							outR9[rOff + 8] = 1.0
+							outA3[aDst + 0] = 0.0
+							outA3[aDst + 1] = 0.0
+							outA3[aDst + 2] = 0.0
+						}
+					}
+					allFresh
+				},
+				hasHandL = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) hasHandL else null,
+				handPosLFloat = handPosL,
+				handPosLDouble = null,
+				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
+				handPosRFloat = handPosR,
+				handPosRDouble = null,
 				yFloorM = yFloorM,
 				assignedRoles = slots,
 			)
@@ -636,24 +676,16 @@ class BlindTrackerAutoId {
 			swapCandidates = emptyList(),
 		)
 
-		private fun solveCore(
+		private fun prepareHmdSubsampled(
 			n: Int,
-			k: Int,
-			topology: Topology,
 			tSec: DoubleArray,
-			phRaw: DoubleArray,
-			rhRaw: DoubleArray,
-			hmdValidInput: BooleanArray,
-			rBlindRaw: DoubleArray,
-			aBlindRaw: DoubleArray,
-			freshBlind: BooleanArray,
-			hasHandL: BooleanArray?,
-			handPosL: DoubleArray?,
-			hasHandR: BooleanArray?,
-			handPosR: DoubleArray?,
-			yFloorM: Double,
-			assignedRoles: IntArray?,
-		): SwapEvalResult {
+			extractHmd: (phOut: DoubleArray, rhOut: DoubleArray, hmdValidOut: BooleanArray) -> Unit,
+		): PreparedHmdSubsampled {
+			val phRaw = DoubleArray(n * 3)
+			val rhRaw = DoubleArray(n * 9)
+			val hmdValidInput = BooleanArray(n)
+			extractHmd(phRaw, rhRaw, hmdValidInput)
+
 			// 1. HMD freeze (>= 3 consecutive zero-delta steps) & jump masking
 			val dpH = DoubleArray(n)
 			val dqH = DoubleArray(n)
@@ -693,57 +725,27 @@ class BlindTrackerAutoId {
 			}
 			val useHmdMaskForImus = (hOkCount >= MIN_FIT_SAMPLES) || !allHmdFinite
 
-			val phC = interpolateGapsVec(n, 3, tSec, phRaw, hOk)
-			val rhC = interpolateGapsSo3(n, tSec, rhRaw, hOk)
-
-			// 2. Stale IMU interpolation
-			val rbC = DoubleArray(n * k * 9)
-			val abC = DoubleArray(n * k * 3)
-			val validTrackerCol = BooleanArray(n)
-			val rTrackerTmp = DoubleArray(n * 9)
-			val aTrackerTmp = DoubleArray(n * 3)
-			for (bi in 0 until k) {
-				var allFresh = true
-				for (i in 0 until n) {
-					val f = freshBlind[i * k + bi]
-					validTrackerCol[i] = f
-					if (!f) allFresh = false
-					System.arraycopy(rBlindRaw, (i * k + bi) * 9, rTrackerTmp, i * 9, 9)
-					System.arraycopy(aBlindRaw, (i * k + bi) * 3, aTrackerTmp, i * 3, 3)
-				}
-				val rInterp = if (allFresh) rTrackerTmp else interpolateGapsSo3(n, tSec, rTrackerTmp, validTrackerCol)
-				val aInterp = if (allFresh) aTrackerTmp else interpolateGapsVec(n, 3, tSec, aTrackerTmp, validTrackerCol)
-				for (i in 0 until n) {
-					System.arraycopy(rInterp, i * 9, rbC, (i * k + bi) * 9, 9)
-					System.arraycopy(aInterp, i * 3, abC, (i * k + bi) * 3, 3)
-				}
-			}
+			val ivScratch = IntArray(n)
+			interpolateGapsVecInPlace(n, 3, tSec, phRaw, hOk, ivScratch)
+			interpolateGapsSo3InPlace(n, tSec, rhRaw, hOk, ivScratch)
 
 			// 3. Neck position & 4.2 Hz zero-phase filtering
 			val pNk = DoubleArray(n * 3)
 			for (i in 0 until n) {
 				val po = i * 3
 				val ro = i * 9
-				pNk[po + 0] = phC[po + 0] + 0.13 * rhC[ro + 2] - 0.08 * rhC[ro + 1]
-				pNk[po + 1] = phC[po + 1] + 0.13 * rhC[ro + 5] - 0.08 * rhC[ro + 4]
-				pNk[po + 2] = phC[po + 2] + 0.13 * rhC[ro + 8] - 0.08 * rhC[ro + 7]
+				pNk[po + 0] = phRaw[po + 0] + 0.13 * rhRaw[ro + 2] - 0.08 * rhRaw[ro + 1]
+				pNk[po + 1] = phRaw[po + 1] + 0.13 * rhRaw[ro + 5] - 0.08 * rhRaw[ro + 4]
+				pNk[po + 2] = phRaw[po + 2] + 0.13 * rhRaw[ro + 8] - 0.08 * rhRaw[ro + 7]
 			}
-
-			val aF = DoubleArray(n * k * 3)
-			val unusedAD2 = DoubleArray(n * k * 3)
-			IkMath.zpSvf4AndAccel(abC, n, 3 * k, tSec, SVF_FC_HZ, GAP_RESET_S, aF, unusedAD2)
-
-			val rF = DoubleArray(n * k * 9)
-			val kF = DoubleArray(n * k * 9)
-			IkMath.zpSvf4AndAccel(rbC, n, 9 * k, tSec, SVF_FC_HZ, GAP_RESET_S, rF, kF)
 
 			val pnkF = DoubleArray(n * 3)
 			val ahF = DoubleArray(n * 3)
-			IkMath.zpSvf4AndAccel(pNk, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, pnkF, ahF)
+			IkMath.zpSvf4AndAccelOptional(pNk, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, pnkF, ahF)
 
 			val rhFilt = DoubleArray(n * 9)
 			val tau42 = 1.0 / (2.0 * PI * SVF_FC_HZ)
-			IkMath.zpFiltFiltExact(rhC, n, 9, tSec, tau42, 0.7071067811865476, GAP_RESET_S, rhFilt)
+			IkMath.zpFiltFiltExact(rhRaw, n, 9, tSec, tau42, 0.7071067811865476, GAP_RESET_S, rhFilt)
 			val matTmp = DoubleArray(9)
 			for (i in 0 until n) {
 				val ro = i * 9
@@ -763,13 +765,13 @@ class BlindTrackerAutoId {
 			val stride = max(1, (TARGET_SAMPLE_DT_S / max(dtMed, 1e-4)).roundToInt())
 			val tStart = tSec[0]
 			val tEnd = tSec[n - 1]
-			val idxList = IntArray(n)
+			val idxBuf = IntArray(n)
 			var ns = 0
 			run {
 				var i = 0
 				while (i < n) {
 					if (tSec[i] >= tStart + EDGE_TRIM_S && tSec[i] <= tEnd - EDGE_TRIM_S) {
-						idxList[ns++] = i
+						idxBuf[ns++] = i
 						i += stride
 					} else {
 						i++
@@ -780,47 +782,113 @@ class BlindTrackerAutoId {
 				ns = 0
 				var i = 0
 				while (i < n) {
-					idxList[ns++] = i
+					idxBuf[ns++] = i
 					i += stride
 				}
 			}
-			if (ns < MIN_FIT_SAMPLES) {
-				return SwapEvalResult(failResult(topology, "Too few interior samples: $ns"), 0.0, 0.0)
-			}
-
+			val idxList = idxBuf.copyOf(ns)
 			val ts = DoubleArray(ns) { s -> tSec[idxList[s]] }
 			val dtSub = DoubleArray(max(1, ns - 1))
 			for (s in 0 until ns - 1) dtSub[s] = max(1e-4, ts[s + 1] - ts[s])
 			val dtS = if (ns >= 2) IkMath.medianInPlace(dtSub, ns - 1) else 0.025
 
-			// Extract subsampled arrays in tracker-major layout (k * ns * dim) for cache locality
-			val aS = Array(k) { DoubleArray(ns * 3) }
-			val rS = Array(k) { DoubleArray(ns * 9) }
-			val kS = Array(k) { DoubleArray(ns * 9) }
-			val vS = Array(k) { BooleanArray(ns) }
 			val ahS = DoubleArray(ns * 3)
 			val khS = DoubleArray(ns * 9)
 			val phS = DoubleArray(ns * 3)
 			val rhS = DoubleArray(ns * 9)
 			val vhS = BooleanArray(ns)
 			val pnkS = DoubleArray(ns * 3)
-
 			for (s in 0 until ns) {
 				val src = idxList[s]
-				val hValid = hOk[src]
-				vhS[s] = hValid
+				vhS[s] = hOk[src]
 				System.arraycopy(ahF, src * 3, ahS, s * 3, 3)
 				System.arraycopy(kHmd, src * 9, khS, s * 9, 9)
-				System.arraycopy(phC, src * 3, phS, s * 3, 3)
+				System.arraycopy(phRaw, src * 3, phS, s * 3, 3)
 				System.arraycopy(rhFilt, src * 9, rhS, s * 9, 9)
 				System.arraycopy(pnkF, src * 3, pnkS, s * 3, 3)
-				for (bi in 0 until k) {
-					vS[bi][s] = freshBlind[src * k + bi] && (!useHmdMaskForImus || hValid)
-					System.arraycopy(aF, (src * k + bi) * 3, aS[bi], s * 3, 3)
-					System.arraycopy(rF, (src * k + bi) * 9, rS[bi], s * 9, 9)
-					System.arraycopy(kF, (src * k + bi) * 9, kS[bi], s * 9, 9)
+			}
+			return PreparedHmdSubsampled(ns, idxList, dtS, useHmdMaskForImus, ahS, khS, phS, rhS, vhS, pnkS)
+		}
+
+		private fun extractTrackersSubsampled(
+			n: Int,
+			k: Int,
+			ns: Int,
+			idxList: IntArray,
+			tSec: DoubleArray,
+			useHmdMaskForImus: Boolean,
+			vhS: BooleanArray,
+			extractTracker: (bi: Int, outR9: DoubleArray, outA3: DoubleArray, outFresh: BooleanArray) -> Boolean,
+			aS: Array<DoubleArray>,
+			rS: Array<DoubleArray>,
+			kS: Array<DoubleArray>,
+			vS: Array<BooleanArray>,
+		) {
+			val rTrackerTmp = DoubleArray(n * 9)
+			val aTrackerTmp = DoubleArray(n * 3)
+			val rFiltTmp = DoubleArray(n * 9)
+			val kOutTmp = DoubleArray(n * 9)
+			val validTrackerCol = BooleanArray(n)
+			val ivScratch = IntArray(n)
+			for (bi in 0 until k) {
+				val allFresh = extractTracker(bi, rTrackerTmp, aTrackerTmp, validTrackerCol)
+				if (!allFresh) {
+					interpolateGapsSo3InPlace(n, tSec, rTrackerTmp, validTrackerCol, ivScratch)
+					interpolateGapsVecInPlace(n, 3, tSec, aTrackerTmp, validTrackerCol, ivScratch)
+				}
+				IkMath.zpSvf4AndAccelOptional(aTrackerTmp, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = aTrackerTmp, outD2 = null)
+				IkMath.zpSvf4AndAccelOptional(rTrackerTmp, n, 9, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = rFiltTmp, outD2 = kOutTmp)
+				val aDst = aS[bi]
+				val rDst = rS[bi]
+				val kDst = kS[bi]
+				val vDst = vS[bi]
+				for (s in 0 until ns) {
+					val src = idxList[s]
+					vDst[s] = validTrackerCol[src] && (!useHmdMaskForImus || vhS[s])
+					System.arraycopy(aTrackerTmp, src * 3, aDst, s * 3, 3)
+					System.arraycopy(rFiltTmp, src * 9, rDst, s * 9, 9)
+					System.arraycopy(kOutTmp, src * 9, kDst, s * 9, 9)
 				}
 			}
+		}
+
+		private fun solveCore(
+			n: Int,
+			k: Int,
+			topology: Topology,
+			tSec: DoubleArray,
+			extractHmd: (phOut: DoubleArray, rhOut: DoubleArray, hmdValidOut: BooleanArray) -> Unit,
+			extractTracker: (bi: Int, outR9: DoubleArray, outA3: DoubleArray, outFresh: BooleanArray) -> Boolean,
+			hasHandL: BooleanArray?,
+			handPosLFloat: FloatArray?,
+			handPosLDouble: DoubleArray?,
+			hasHandR: BooleanArray?,
+			handPosRFloat: FloatArray?,
+			handPosRDouble: DoubleArray?,
+			yFloorM: Double,
+			assignedRoles: IntArray?,
+		): SwapEvalResult {
+			val prep = prepareHmdSubsampled(n, tSec, extractHmd)
+			val ns = prep.ns
+			if (ns < MIN_FIT_SAMPLES) {
+				return SwapEvalResult(failResult(topology, "Too few interior samples: $ns"), 0.0, 0.0)
+			}
+			val idxList = prep.idxList
+			val dtS = prep.dtS
+			val useHmdMaskForImus = prep.useHmdMaskForImus
+			val ahS = prep.ahS
+			val khS = prep.khS
+			val phS = prep.phS
+			val rhS = prep.rhS
+			val vhS = prep.vhS
+			val pnkS = prep.pnkS
+
+			// Extract subsampled arrays one tracker at a time in tracker-major layout (k * ns * dim)
+			val aS = Array(k) { DoubleArray(ns * 3) }
+			val rS = Array(k) { DoubleArray(ns * 9) }
+			val kS = Array(k) { DoubleArray(ns * 9) }
+			val vS = Array(k) { BooleanArray(ns) }
+			extractTrackersSubsampled(n, k, ns, idxList, tSec, useHmdMaskForImus, vhS, extractTracker, aS, rS, kS, vS)
 
 			// 5. Upright mask for gravity order penalty (with yFloorM and <10 fallback)
 			val phYBuf = DoubleArray(ns)
@@ -951,16 +1019,17 @@ class BlindTrackerAutoId {
 			val rhFits = Array(k) { HandFit(false, 99.0, 0.0) }
 			var hasLhExc = false
 			var hasRhExc = false
-			if (hasArms && hasHandL != null && handPosL != null) {
+			val hasHandsL = hasHandL != null && (handPosLFloat != null || handPosLDouble != null)
+			if (hasArms && hasHandsL && hasHandL != null) {
 				val lhPosS = DoubleArray(ns * 3)
 				val lhValidS = BooleanArray(ns)
 				var validCountL = 0
 				for (s in 0 until ns) {
 					val src = idxList[s]
 					val po = src * 3
-					val hx = handPosL[po + 0]
-					val hy = handPosL[po + 1]
-					val hz = handPosL[po + 2]
+					val hx = handPosLFloat?.get(po + 0)?.toDouble() ?: handPosLDouble!![po + 0]
+					val hy = handPosLFloat?.get(po + 1)?.toDouble() ?: handPosLDouble!![po + 1]
+					val hz = handPosLFloat?.get(po + 2)?.toDouble() ?: handPosLDouble!![po + 2]
 					val ok = vhS[s] &&
 						hasHandL[src] &&
 						hx.isFinite() &&
@@ -984,16 +1053,17 @@ class BlindTrackerAutoId {
 					}
 				}
 			}
-			if (hasArms && hasHandR != null && handPosR != null) {
+			val hasHandsR = hasHandR != null && (handPosRFloat != null || handPosRDouble != null)
+			if (hasArms && hasHandsR && hasHandR != null) {
 				val rhPosS = DoubleArray(ns * 3)
 				val rhValidS = BooleanArray(ns)
 				var validCountR = 0
 				for (s in 0 until ns) {
 					val src = idxList[s]
 					val po = src * 3
-					val hx = handPosR[po + 0]
-					val hy = handPosR[po + 1]
-					val hz = handPosR[po + 2]
+					val hx = handPosRFloat?.get(po + 0)?.toDouble() ?: handPosRDouble!![po + 0]
+					val hy = handPosRFloat?.get(po + 1)?.toDouble() ?: handPosRDouble!![po + 1]
+					val hz = handPosRFloat?.get(po + 2)?.toDouble() ?: handPosRDouble!![po + 2]
 					val ok = vhS[s] &&
 						hasHandR[src] &&
 						hx.isFinite() &&
@@ -2790,32 +2860,31 @@ class BlindTrackerAutoId {
 			return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 		}
 
-		private fun interpolateGapsVec(
+		private fun interpolateGapsVecInPlace(
 			n: Int,
 			d: Int,
 			t: DoubleArray,
 			v: DoubleArray,
 			valid: BooleanArray,
-		): DoubleArray {
-			val iv = IntArray(n)
+			iv: IntArray,
+		) {
 			var nValid = 0
 			for (i in 0 until n) {
 				if (valid[i]) iv[nValid++] = i
 			}
-			if (nValid == n || nValid < 2) return v.copyOf(n * d)
+			if (nValid == n || nValid < 2) return
 
-			val out = v.copyOf(n * d)
 			var curK = 0
 			for (i in 0 until n) {
 				if (valid[i]) continue
 				val dstO = i * d
 				val ti = t[i]
 				if (i <= iv[0] || ti <= t[iv[0]]) {
-					System.arraycopy(v, iv[0] * d, out, dstO, d)
+					System.arraycopy(v, iv[0] * d, v, dstO, d)
 					continue
 				}
 				if (i >= iv[nValid - 1] || ti >= t[iv[nValid - 1]]) {
-					System.arraycopy(v, iv[nValid - 1] * d, out, dstO, d)
+					System.arraycopy(v, iv[nValid - 1] * d, v, dstO, d)
 					continue
 				}
 				while (curK + 1 < nValid && t[iv[curK + 1]] < ti) curK++
@@ -2826,26 +2895,24 @@ class BlindTrackerAutoId {
 				val o0 = i0 * d
 				val o1 = i1 * d
 				for (c in 0 until d) {
-					out[dstO + c] = v[o0 + c] + alpha * (v[o1 + c] - v[o0 + c])
+					v[dstO + c] = v[o0 + c] + alpha * (v[o1 + c] - v[o0 + c])
 				}
 			}
-			return out
 		}
 
-		private fun interpolateGapsSo3(
+		private fun interpolateGapsSo3InPlace(
 			n: Int,
 			t: DoubleArray,
 			r: DoubleArray,
 			valid: BooleanArray,
-		): DoubleArray {
-			val iv = IntArray(n)
+			iv: IntArray,
+		) {
 			var nValid = 0
 			for (i in 0 until n) {
 				if (valid[i]) iv[nValid++] = i
 			}
-			if (nValid == n || nValid < 2) return r.copyOf(n * 9)
+			if (nValid == n || nValid < 2) return
 
-			val out = r.copyOf(n * 9)
 			val mTmp = DoubleArray(9)
 			var curK = 0
 			for (i in 0 until n) {
@@ -2853,11 +2920,11 @@ class BlindTrackerAutoId {
 				val dstO = i * 9
 				val ti = t[i]
 				if (i <= iv[0] || ti <= t[iv[0]]) {
-					System.arraycopy(r, iv[0] * 9, out, dstO, 9)
+					System.arraycopy(r, iv[0] * 9, r, dstO, 9)
 					continue
 				}
 				if (i >= iv[nValid - 1] || ti >= t[iv[nValid - 1]]) {
-					System.arraycopy(r, iv[nValid - 1] * 9, out, dstO, 9)
+					System.arraycopy(r, iv[nValid - 1] * 9, r, dstO, 9)
 					continue
 				}
 				while (curK + 1 < nValid && t[iv[curK + 1]] < ti) curK++
@@ -2871,9 +2938,8 @@ class BlindTrackerAutoId {
 					mTmp[c] = r[o0 + c] + alpha * (r[o1 + c] - r[o0 + c])
 				}
 				val proj = IkMath.projectToSo3(mTmp)
-				System.arraycopy(proj, 0, out, dstO, 9)
+				System.arraycopy(proj, 0, r, dstO, 9)
 			}
-			return out
 		}
 	}
 }

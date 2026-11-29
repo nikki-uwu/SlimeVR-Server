@@ -117,6 +117,7 @@ class ContinuousMountingCalibrator {
 		const val MIN_SAMPLE_INTERVAL_NS = 5_000_000L // 200 Hz cap
 		const val HEARTBEAT_INTERVAL_NS = 40_000_000L // 25 Hz quiet heartbeat
 		const val SAMPLE_INTERVAL_NS = MIN_SAMPLE_INTERVAL_NS
+		const val INITIAL_CAPTURE_CAP = 2048
 		const val MAX_CAPTURE_FRAMES = 36_000 // 3 min @ 200 Hz
 		const val MIN_PEAK_TILT_DEG = 15.0
 		const val MIN_PLANARITY = 3.0
@@ -530,7 +531,7 @@ class ContinuousMountingCalibrator {
 			hmdRot: FloatArray,
 			outPhFilt: DoubleArray,
 			outQhFilt: DoubleArray,
-			outQRawFilt: DoubleArray,
+			outQRawFilt: FloatArray,
 		) {
 			val tau = 1.0 / (2.0 * PI * ORIENT_FILT_FC_HZ)
 			val phRawD = DoubleArray(n * 3)
@@ -555,10 +556,10 @@ class ContinuousMountingCalibrator {
 				if (!connCopy[k]) {
 					for (i in 0 until n) {
 						val o = i * 36 + k * 4
-						outQRawFilt[o + 0] = 0.0
-						outQRawFilt[o + 1] = 0.0
-						outQRawFilt[o + 2] = 0.0
-						outQRawFilt[o + 3] = 1.0
+						outQRawFilt[o + 0] = 0f
+						outQRawFilt[o + 1] = 0f
+						outQRawFilt[o + 2] = 0f
+						outQRawFilt[o + 3] = 1f
 					}
 					continue
 				}
@@ -609,10 +610,10 @@ class ContinuousMountingCalibrator {
 				for (i in 0 until n) {
 					val srcO = i * 4
 					val dstO = i * 36 + k * 4
-					outQRawFilt[dstO + 0] = qTkOut[srcO + 0]
-					outQRawFilt[dstO + 1] = qTkOut[srcO + 1]
-					outQRawFilt[dstO + 2] = qTkOut[srcO + 2]
-					outQRawFilt[dstO + 3] = qTkOut[srcO + 3]
+					outQRawFilt[dstO + 0] = qTkOut[srcO + 0].toFloat()
+					outQRawFilt[dstO + 1] = qTkOut[srcO + 1].toFloat()
+					outQRawFilt[dstO + 2] = qTkOut[srcO + 2].toFloat()
+					outQRawFilt[dstO + 3] = qTkOut[srcO + 3].toFloat()
 				}
 			}
 		}
@@ -714,7 +715,7 @@ class ContinuousMountingCalibrator {
 			allowNonSquatWalkFallback: Boolean = false,
 			outFilteredHmdPos: DoubleArray? = null,
 			outFilteredHmdRot: DoubleArray? = null,
-			outFilteredQRaw: DoubleArray? = null,
+			outFilteredQRaw: FloatArray? = null,
 			headShift: Double = DEFAULT_HEAD_SHIFT_M,
 			neckLength: Double = DEFAULT_NECK_LENGTH_M,
 			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
@@ -735,9 +736,9 @@ class ContinuousMountingCalibrator {
 				return invalidOutcome(connCopy, "Not enough frames captured")
 			}
 
-			val phFilt = DoubleArray(nTotal * 3)
-			val qhFilt = DoubleArray(nTotal * 4)
-			val qRawFilt = DoubleArray(nTotal * 36)
+			val phFilt = outFilteredHmdPos ?: DoubleArray(nTotal * 3)
+			val qhFilt = outFilteredHmdRot ?: DoubleArray(nTotal * 4)
+			val qRawFilt = outFilteredQRaw ?: FloatArray(nTotal * 36)
 			smoothCaptureSignals(
 				n = nTotal,
 				tSec = tSec,
@@ -750,9 +751,6 @@ class ContinuousMountingCalibrator {
 				outQhFilt = qhFilt,
 				outQRawFilt = qRawFilt,
 			)
-			if (outFilteredHmdPos != null) System.arraycopy(phFilt, 0, outFilteredHmdPos, 0, nTotal * 3)
-			if (outFilteredHmdRot != null) System.arraycopy(qhFilt, 0, outFilteredHmdRot, 0, nTotal * 4)
-			if (outFilteredQRaw != null) System.arraycopy(qRawFilt, 0, outFilteredQRaw, 0, nTotal * 36)
 
 			val t0 = tSec[0]
 			val totalDur = tSec[nTotal - 1] - t0
@@ -792,14 +790,14 @@ class ContinuousMountingCalibrator {
 					if ((bothMask and (1 shl k)) == 0) continue
 					val o = k * 4
 					val deg = quatAngleDeg(
-						qRawFilt[qaBase + o + 0],
-						qRawFilt[qaBase + o + 1],
-						qRawFilt[qaBase + o + 2],
-						qRawFilt[qaBase + o + 3],
-						qRawFilt[qbBase + o + 0],
-						qRawFilt[qbBase + o + 1],
-						qRawFilt[qbBase + o + 2],
-						qRawFilt[qbBase + o + 3],
+						qRawFilt[qaBase + o + 0].toDouble(),
+						qRawFilt[qaBase + o + 1].toDouble(),
+						qRawFilt[qaBase + o + 2].toDouble(),
+						qRawFilt[qaBase + o + 3].toDouble(),
+						qRawFilt[qbBase + o + 0].toDouble(),
+						qRawFilt[qbBase + o + 1].toDouble(),
+						qRawFilt[qbBase + o + 2].toDouble(),
+						qRawFilt[qbBase + o + 3].toDouble(),
 					) /
 						dt
 					if (deg > maxOm) maxOm = deg
@@ -985,10 +983,10 @@ class ContinuousMountingCalibrator {
 					if ((connMask[j] and (1 shl k)) == 0) continue
 					val o = j * 36 + k * 4
 					quatToMat3(
-						qRawFilt[o + 0],
-						qRawFilt[o + 1],
-						qRawFilt[o + 2],
-						qRawFilt[o + 3],
+						qRawFilt[o + 0].toDouble(),
+						qRawFilt[o + 1].toDouble(),
+						qRawFilt[o + 2].toDouble(),
+						qRawFilt[o + 3].toDouble(),
 						tmp,
 					)
 					for (m in 0 until 9) mSum[m] += tmp[m]
@@ -1005,9 +1003,6 @@ class ContinuousMountingCalibrator {
 			val nEv = nTotal - evalOff
 			val tEv = if (evalOff == 0) tSec else tSec.copyOfRange(evalOff, nTotal)
 			val connEv = if (evalOff == 0) connMask else connMask.copyOfRange(evalOff, nTotal)
-			val qRawEv = if (evalOff == 0) qRawFilt else qRawFilt.copyOfRange(evalOff * 36, nTotal * 36)
-			val qRawEvRaw = if (evalOff == 0) qRaw else qRaw.copyOfRange(evalOff * 36, nTotal * 36)
-			val aRawEv = if (evalOff == 0) aRaw else aRaw.copyOfRange(evalOff * 27, nTotal * 27)
 			val phEv = if (evalOff == 0) phFilt else phFilt.copyOfRange(evalOff * 3, nTotal * 3)
 			val qhEv = if (evalOff == 0) qhFilt else qhFilt.copyOfRange(evalOff * 4, nTotal * 4)
 			val phEvRaw = if (evalOff == 0) hmdPos else hmdPos.copyOfRange(evalOff * 3, nTotal * 3)
@@ -1021,11 +1016,12 @@ class ContinuousMountingCalibrator {
 			val standEndEv = (wEnd - evalOff).coerceIn(1, nEv)
 			return solveFromPrimitiveArrays(
 				n = nEv,
+				rawOff = evalOff,
 				tArr = tEv,
 				connMask = connEv,
-				qRawFilt = qRawEv,
-				qRawFloat = qRawEvRaw,
-				aRaw = aRawEv,
+				qRawFilt = qRawFilt,
+				qRawFloat = qRaw,
+				aRaw = aRaw,
 				hmdPosFilt = phEv,
 				hmdRotFilt = qhEv,
 				hmdPosRawFloat = phEvRaw,
@@ -1101,7 +1097,7 @@ class ContinuousMountingCalibrator {
 		): SolveOutcome {
 			val phFilt = DoubleArray(n * 3)
 			val qhFilt = DoubleArray(n * 4)
-			val qRawFilt = DoubleArray(n * 36)
+			val qRawFilt = FloatArray(n * 36)
 			smoothCaptureSignals(
 				n = n,
 				tSec = tArr,
@@ -1156,6 +1152,7 @@ class ContinuousMountingCalibrator {
 			}
 			return solveFromPrimitiveArrays(
 				n = n,
+				rawOff = 0,
 				tArr = tArr,
 				connMask = connMask,
 				qRawFilt = qRawFilt,
@@ -1198,68 +1195,36 @@ class ContinuousMountingCalibrator {
 			)
 		}
 
-		private fun solveFromPrimitiveArrays(
+		private class TiltSvdStageResult(
+			val phi: DoubleArray,
+			val peakTilt: DoubleArray,
+			val planarity: DoubleArray,
+			val confident: BooleanArray,
+			val worldYawStandRad: Double,
+			val thTilt: DoubleArray,
+		)
+
+		private fun solveTiltSvdStage(
 			n: Int,
+			rawOff: Int,
 			tArr: DoubleArray,
 			connMask: IntArray,
-			qRawFilt: DoubleArray, // n * 36 (already 4.0 Hz ZP smoothed)
-			qRawFloat: FloatArray, // n * 36 (unfiltered raw quats for matched zpSVF4)
-			aRaw: FloatArray, // n * 27
-			hmdPosFilt: DoubleArray, // n * 3 (already 4.0 Hz ZP smoothed)
-			hmdRotFilt: DoubleArray, // n * 4 (already 4.0 Hz ZP smoothed)
-			hmdPosRawFloat: FloatArray, // n * 3 (unfiltered raw HMD pos for matched zpSVF4)
-			hmdRotRawFloat: FloatArray, // n * 4 (unfiltered raw HMD rot for matched zpSVF4)
+			qRawFilt: FloatArray,
+			hmdPosFilt: DoubleArray,
+			hyArr: DoubleArray,
+			hmdSpd: DoubleArray,
 			rStandCopy: Array<DoubleArray>,
-			qStandCopy: Array<Quaternion>,
 			hyStand: Double,
 			yStand: Double,
 			connCopy: BooleanArray,
 			armsCopy: Array<ArmsResetModes>,
-			hasHandL: BooleanArray? = null,
-			handPosL: FloatArray? = null,
-			hasHandR: BooleanArray? = null,
-			handPosR: FloatArray? = null,
-			uNomPriors: Array<DoubleArray>? = null,
-			usingLearnedU: Boolean = false,
-			torsoAndArmBoutFallback: Boolean = false,
-			allowNonSquatWalkFallback: Boolean = false,
-			standStartIdx: Int = -1,
-			standEndIdx: Int = -1,
-			headShift: Double = DEFAULT_HEAD_SHIFT_M,
-			neckLength: Double = DEFAULT_NECK_LENGTH_M,
-			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
-			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
-			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
-			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
-			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
-			chestLen: Double = DEFAULT_CHEST_LEN_M,
-			waistLen: Double = DEFAULT_WAIST_LEN_M,
-			hipLen: Double = DEFAULT_HIP_LEN_M,
-			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
-			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
-			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
-			computeStrapWarmStart: Boolean = false,
-		): SolveOutcome {
-			val totalConnected = connCopy.count { it }
-			val dts = DoubleArray(max(1, n - 1)) { i ->
-				if (i + 1 < n) max(1e-3, tArr[i + 1] - tArr[i]) else 0.02
-			}
-			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
-			val fs = 1.0 / dtMed
-			val padSamples = max(2, (0.20 / dtMed + 0.5).toInt())
-
-			val hyArr = DoubleArray(n) { i ->
-				val o = i * 4
-				hmdYawRad(hmdRotFilt[o + 0], hmdRotFilt[o + 1], hmdRotFilt[o + 2], hmdRotFilt[o + 3])
-			}
-
-			// Non-uniform central-difference HMD XZ velocity on zero-phase smoothed HMD position
-			val hmdVel = DoubleArray(n * 3)
-			IkMath.centralDiff1NonUniform(hmdPosFilt, n, 3, tArr, GAP_RESET_SEC, hmdVel)
-			val hmdVx = DoubleArray(n) { i -> hmdVel[i * 3 + 0] }
-			val hmdVz = DoubleArray(n) { i -> hmdVel[i * 3 + 2] }
-			val hmdSpd = DoubleArray(n) { i -> hypot(hmdVx[i], hmdVz[i]) }
-
+			dtMed: Double,
+			fs: Double,
+			padSamples: Int,
+			torsoAndArmBoutFallback: Boolean,
+			standStartIdx: Int,
+			standEndIdx: Int,
+		): TiltSvdStageResult {
 			// Track whole-body torso yaw trajectory from standLock directly from connected torso IMUs
 			// (HIP/WAIST/CHEST): unwrap R_raw(t) * rStand^T vertical yaw with incremental omega_world_y
 			// and anchor continuously on upright frames (max torso tilt <= 4.5 deg, 0.25 s pre-bend lag).
@@ -1283,7 +1248,7 @@ class ContinuousMountingCalibrator {
 				var maxT = 0.0
 				var maxTorsoT = 0.0
 				var tMask = 0
-				val qBase = i * 36
+				val qBase = (rawOff + i) * 36
 				val cMask = connMask[i]
 				val ti = tArr[i]
 				for (k in 0 until NUM_TRACKERS) {
@@ -1293,10 +1258,10 @@ class ContinuousMountingCalibrator {
 					}
 					val o = qBase + k * 4
 					quatToMat3(
-						qRawFilt[o + 0],
-						qRawFilt[o + 1],
-						qRawFilt[o + 2],
-						qRawFilt[o + 3],
+						qRawFilt[o + 0].toDouble(),
+						qRawFilt[o + 1].toDouble(),
+						qRawFilt[o + 2].toDouble(),
+						qRawFilt[o + 3].toDouble(),
 						matTmp,
 					)
 					val rs = rStandCopy[k]
@@ -1720,6 +1685,108 @@ class ContinuousMountingCalibrator {
 				}
 			}
 
+			return TiltSvdStageResult(phi, peakTilt, planarity, confident, worldYawStandRad, thTilt)
+		}
+
+		private fun solveFromPrimitiveArrays(
+			n: Int,
+			rawOff: Int,
+			tArr: DoubleArray,
+			connMask: IntArray,
+			qRawFilt: FloatArray, // (rawOff + n) * 36 (already 4.0 Hz ZP smoothed)
+			qRawFloat: FloatArray, // (rawOff + n) * 36 (unfiltered raw quats for matched zpSVF4)
+			aRaw: FloatArray, // (rawOff + n) * 27
+			hmdPosFilt: DoubleArray, // n * 3 (already 4.0 Hz ZP smoothed)
+			hmdRotFilt: DoubleArray, // n * 4 (already 4.0 Hz ZP smoothed)
+			hmdPosRawFloat: FloatArray, // n * 3 (unfiltered raw HMD pos for matched zpSVF4)
+			hmdRotRawFloat: FloatArray, // n * 4 (unfiltered raw HMD rot for matched zpSVF4)
+			rStandCopy: Array<DoubleArray>,
+			qStandCopy: Array<Quaternion>,
+			hyStand: Double,
+			yStand: Double,
+			connCopy: BooleanArray,
+			armsCopy: Array<ArmsResetModes>,
+			hasHandL: BooleanArray? = null,
+			handPosL: FloatArray? = null,
+			hasHandR: BooleanArray? = null,
+			handPosR: FloatArray? = null,
+			uNomPriors: Array<DoubleArray>? = null,
+			usingLearnedU: Boolean = false,
+			torsoAndArmBoutFallback: Boolean = false,
+			allowNonSquatWalkFallback: Boolean = false,
+			standStartIdx: Int = -1,
+			standEndIdx: Int = -1,
+			headShift: Double = DEFAULT_HEAD_SHIFT_M,
+			neckLength: Double = DEFAULT_NECK_LENGTH_M,
+			shouldersWidth: Double = DEFAULT_SHOULDERS_WIDTH_M,
+			shouldersDistance: Double = DEFAULT_SHOULDERS_DISTANCE_M,
+			upperArmLength: Double = DEFAULT_UPPER_ARM_LEN_M,
+			lowerArmLength: Double = DEFAULT_LOWER_ARM_LEN_M,
+			upperChestLen: Double = DEFAULT_UPPER_CHEST_LEN_M,
+			chestLen: Double = DEFAULT_CHEST_LEN_M,
+			waistLen: Double = DEFAULT_WAIST_LEN_M,
+			hipLen: Double = DEFAULT_HIP_LEN_M,
+			upperLegLen: Double = DEFAULT_UPPER_LEG_LEN_M,
+			lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
+			hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
+			computeStrapWarmStart: Boolean = false,
+		): SolveOutcome {
+			val totalConnected = connCopy.count { it }
+			val dts = DoubleArray(max(1, n - 1)) { i ->
+				if (i + 1 < n) max(1e-3, tArr[i + 1] - tArr[i]) else 0.02
+			}
+			val dtMed = medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
+			val fs = 1.0 / dtMed
+			val padSamples = max(2, (0.20 / dtMed + 0.5).toInt())
+
+			val hyArr = DoubleArray(n) { i ->
+				val o = i * 4
+				hmdYawRad(hmdRotFilt[o + 0], hmdRotFilt[o + 1], hmdRotFilt[o + 2], hmdRotFilt[o + 3])
+			}
+
+			val hmdVx = DoubleArray(n)
+			val hmdVz = DoubleArray(n)
+			val hmdSpd = DoubleArray(n)
+			run {
+				val hmdVel = DoubleArray(n * 3)
+				IkMath.centralDiff1NonUniform(hmdPosFilt, n, 3, tArr, GAP_RESET_SEC, hmdVel)
+				for (i in 0 until n) {
+					val vx = hmdVel[i * 3 + 0]
+					val vz = hmdVel[i * 3 + 2]
+					hmdVx[i] = vx
+					hmdVz[i] = vz
+					hmdSpd[i] = hypot(vx, vz)
+				}
+			}
+
+			val svdRes = solveTiltSvdStage(
+				n = n,
+				rawOff = rawOff,
+				tArr = tArr,
+				connMask = connMask,
+				qRawFilt = qRawFilt,
+				hmdPosFilt = hmdPosFilt,
+				hyArr = hyArr,
+				hmdSpd = hmdSpd,
+				rStandCopy = rStandCopy,
+				hyStand = hyStand,
+				yStand = yStand,
+				connCopy = connCopy,
+				armsCopy = armsCopy,
+				dtMed = dtMed,
+				fs = fs,
+				padSamples = padSamples,
+				torsoAndArmBoutFallback = torsoAndArmBoutFallback,
+				standStartIdx = standStartIdx,
+				standEndIdx = standEndIdx,
+			)
+			val phi = svdRes.phi
+			val peakTilt = svdRes.peakTilt
+			val planarity = svdRes.planarity
+			val confident = svdRes.confident
+			val worldYawStandRad = svdRes.worldYawStandRad
+			val thTilt = svdRes.thTilt
+
 			val mermaidDeltaDeg = DoubleArray(NUM_TRACKERS)
 			var mermaidRefined = false
 			var walkFwdTotal = 0
@@ -1729,6 +1796,7 @@ class ContinuousMountingCalibrator {
 			if (canAttemptWalk) {
 				val walkRes = runMermaidWalkPolish(
 					n = n,
+					rawOff = rawOff,
 					tArr = tArr,
 					connMask = connMask,
 					qRawFloat = qRawFloat,
@@ -1760,6 +1828,7 @@ class ContinuousMountingCalibrator {
 			} else if (allowNonSquatWalkFallback && connCopy[0] && connCopy[2] && n >= max(100, (5.0 * fs).toInt()) && (tArr[n - 1] - tArr[0]) >= 5.0) {
 				val nsRes = runNonSquatWalkFallback(
 					n = n,
+					rawOff = rawOff,
 					tArr = tArr,
 					connMask = connMask,
 					connCopy = connCopy,
@@ -1799,6 +1868,7 @@ class ContinuousMountingCalibrator {
 					val sideSgn = if (armIdx == 7) -1.0 else +1.0
 					val solvedPhi = solveUpperArmFromHandXyz(
 						n = n,
+						rawOff = rawOff,
 						tArr = tArr,
 						connMask = connMask,
 						qRawFilt = qRawFilt,
@@ -1840,6 +1910,7 @@ class ContinuousMountingCalibrator {
 			val warmStartMap = if (computeStrapWarmStart && appliedCount > 0 && n >= 25) {
 				buildStrapWarmStartFromOutcome(
 					n = n,
+					rawOff = rawOff,
 					tArr = tArr,
 					connMask = connMask,
 					connCopy = connCopy,
@@ -1904,6 +1975,7 @@ class ContinuousMountingCalibrator {
 
 		private fun computeAlignedRotAndWorldAccel(
 			n: Int,
+			rawOff: Int,
 			k: Int,
 			qRawFloat: FloatArray,
 			aRaw: FloatArray,
@@ -1930,7 +2002,8 @@ class ContinuousMountingCalibrator {
 			val rRawTmp = DoubleArray(9)
 			val rMidTmp = DoubleArray(9)
 			for (i in 0 until n) {
-				val qo = i * 36 + k * 4
+				val srcI = rawOff + i
+				val qo = srcI * 36 + k * 4
 				quatToMat3(
 					qRawFloat[qo + 0].toDouble(),
 					qRawFloat[qo + 1].toDouble(),
@@ -1955,7 +2028,7 @@ class ContinuousMountingCalibrator {
 					outRAl[dstR + 1 * 3 + c] = m1
 					outRAl[dstR + 2 * 3 + c] = -sw * m0 + cw * m2
 				}
-				val ao = i * 27 + k * 3
+				val ao = srcI * 27 + k * 3
 				val arx = aRaw[ao + 0].toDouble()
 				val ary = aRaw[ao + 1].toDouble()
 				val arz = aRaw[ao + 2].toDouble()
@@ -2142,9 +2215,10 @@ class ContinuousMountingCalibrator {
 
 		private fun solveUpperArmFromHandXyz(
 			n: Int,
+			rawOff: Int,
 			tArr: DoubleArray,
 			connMask: IntArray,
-			qRawFilt: DoubleArray,
+			qRawFilt: FloatArray,
 			phFilt: DoubleArray,
 			qhFilt: DoubleArray,
 			rStandCh: DoubleArray,
@@ -2282,8 +2356,8 @@ class ContinuousMountingCalibrator {
 				val pNy = phFilt[pOff + 1] + headShift * rHmdTmp[5] - neckLength * rHmdTmp[4]
 				val pNz = phFilt[pOff + 2] + headShift * rHmdTmp[8] - neckLength * rHmdTmp[7]
 
-				val chQOff = i * 36 + 2 * 4
-				quatToMat3(qRawFilt[chQOff + 0], qRawFilt[chQOff + 1], qRawFilt[chQOff + 2], qRawFilt[chQOff + 3], rRawTmp)
+				val chQOff = (rawOff + i) * 36 + 2 * 4
+				quatToMat3(qRawFilt[chQOff + 0].toDouble(), qRawFilt[chQOff + 1].toDouble(), qRawFilt[chQOff + 2].toDouble(), qRawFilt[chQOff + 3].toDouble(), rRawTmp)
 				for (r in 0 until 3) {
 					val a0 = rRawTmp[r * 3 + 0]
 					val a1 = rRawTmp[r * 3 + 1]
@@ -2307,8 +2381,8 @@ class ContinuousMountingCalibrator {
 				ws.pSh[shDst + 1] = shY
 				ws.pSh[shDst + 2] = shZ
 
-				val uaQOff = i * 36 + armIdx * 4
-				quatToMat3(qRawFilt[uaQOff + 0], qRawFilt[uaQOff + 1], qRawFilt[uaQOff + 2], qRawFilt[uaQOff + 3], rRawTmp)
+				val uaQOff = (rawOff + i) * 36 + armIdx * 4
+				quatToMat3(qRawFilt[uaQOff + 0].toDouble(), qRawFilt[uaQOff + 1].toDouble(), qRawFilt[uaQOff + 2].toDouble(), qRawFilt[uaQOff + 3].toDouble(), rRawTmp)
 				val mOff = p * 9
 				for (r in 0 until 3) {
 					val a0 = rRawTmp[r * 3 + 0]
@@ -2530,11 +2604,12 @@ class ContinuousMountingCalibrator {
 
 		private fun buildStrapWarmStartFromOutcome(
 			n: Int,
+			rawOff: Int,
 			tArr: DoubleArray,
 			connMask: IntArray,
 			connCopy: BooleanArray,
 			confident: BooleanArray,
-			qRawFilt: DoubleArray,
+			qRawFilt: FloatArray,
 			aRaw: FloatArray,
 			rStandCopy: Array<DoubleArray>,
 			hyRefOut: Double,
@@ -2552,7 +2627,7 @@ class ContinuousMountingCalibrator {
 			var maxAbsAcc = 0f
 			for (i in 0 until n) {
 				val cm = connMask[i]
-				val aBase = i * 27
+				val aBase = (rawOff + i) * 27
 				for (k in 0 until NUM_TRACKERS) {
 					if ((cm and (1 shl k)) == 0 || !confident[k]) continue
 					val ak = aBase + k * 3
@@ -2564,12 +2639,13 @@ class ContinuousMountingCalibrator {
 			}
 			if (maxAbsAcc < 0.05f) return null
 
-			val rAligned = DoubleArray(n * 81)
-			val aWorld = DoubleArray(n * 27)
 			val warmFreshMask = IntArray(n)
 			var confMask = 0
 			for (k in 0 until NUM_TRACKERS) {
 				if (confident[k]) confMask = confMask or (1 shl k)
+			}
+			for (i in 0 until n) {
+				warmFreshMask[i] = connMask[i] and confMask
 			}
 
 			val rmPerK = Array(NUM_TRACKERS) { k ->
@@ -2592,63 +2668,80 @@ class ContinuousMountingCalibrator {
 			val rRawTmp = DoubleArray(9)
 			val rMidTmp = DoubleArray(9)
 
-			for (i in 0 until n) {
-				val fm = connMask[i] and confMask
-				warmFreshMask[i] = fm
-				val qBase = i * 36
-				val rBase = i * 81
-				val aBase = i * 27
-				for (k in 0 until NUM_TRACKERS) {
-					val rDst = rBase + k * 9
-					if ((fm and (1 shl k)) == 0) {
-						rAligned[rDst + 0] = 1.0
-						rAligned[rDst + 4] = 1.0
-						rAligned[rDst + 8] = 1.0
-						continue
-					}
-					val qo = qBase + k * 4
-					quatToMat3(
-						qRawFilt[qo + 0],
-						qRawFilt[qo + 1],
-						qRawFilt[qo + 2],
-						qRawFilt[qo + 3],
-						rRawTmp,
-					)
-					val rm = rmPerK[k]
-					for (r in 0 until 3) {
-						val a0 = rRawTmp[r * 3 + 0]
-						val a1 = rRawTmp[r * 3 + 1]
-						val a2r = rRawTmp[r * 3 + 2]
-						rMidTmp[r * 3 + 0] = a0 * rm[0] + a1 * rm[3] + a2r * rm[6]
-						rMidTmp[r * 3 + 1] = a0 * rm[1] + a1 * rm[4] + a2r * rm[7]
-						rMidTmp[r * 3 + 2] = a0 * rm[2] + a1 * rm[5] + a2r * rm[8]
-					}
-					val cw = cosW[k]
-					val sw = sinW[k]
-					for (c in 0 until 3) {
-						val m0 = rMidTmp[0 * 3 + c]
-						val m1 = rMidTmp[1 * 3 + c]
-						val m2 = rMidTmp[2 * 3 + c]
-						rAligned[rDst + 0 * 3 + c] = cw * m0 + sw * m2
-						rAligned[rDst + 1 * 3 + c] = m1
-						rAligned[rDst + 2 * 3 + c] = -sw * m0 + cw * m2
-					}
-					val aSrc = aBase + k * 3
-					val arx = aRaw[aSrc + 0].toDouble()
-					val ary = aRaw[aSrc + 1].toDouble()
-					val arz = aRaw[aSrc + 2].toDouble()
-					aWorld[aSrc + 0] = cw * arx + sw * arz
-					aWorld[aSrc + 1] = ary
-					aWorld[aSrc + 2] = -sw * arx + cw * arz
-				}
-			}
-
-			return OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			return OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStartStreaming(
 				n = n,
 				tSec = tArr,
-				rAligned = rAligned,
-				aWorld = aWorld,
 				freshMask = warmFreshMask,
+				extractTracker = { k, outR9, outA3, outFresh ->
+					val bit = 1 shl k
+					val rm = rmPerK[k]
+					val cw = cosW[k]
+					val sw = sinW[k]
+					for (i in 0 until n) {
+						val aDst = i * 3
+						val rDst = i * 9
+						if ((warmFreshMask[i] and bit) == 0) {
+							outFresh[i] = false
+							outA3[aDst + 0] = 0.0
+							outA3[aDst + 1] = 0.0
+							outA3[aDst + 2] = 0.0
+							outR9.fill(0.0, rDst, rDst + 9)
+							outR9[rDst + 0] = 1.0
+							outR9[rDst + 4] = 1.0
+							outR9[rDst + 8] = 1.0
+							continue
+						}
+						val srcI = rawOff + i
+						val qo = srcI * 36 + k * 4
+						val qx = qRawFilt[qo + 0].toDouble()
+						val qy = qRawFilt[qo + 1].toDouble()
+						val qz = qRawFilt[qo + 2].toDouble()
+						val qw = qRawFilt[qo + 3].toDouble()
+						val aSrc = srcI * 27 + k * 3
+						val arx = aRaw[aSrc + 0].toDouble()
+						val ary = aRaw[aSrc + 1].toDouble()
+						val arz = aRaw[aSrc + 2].toDouble()
+						if (!qx.isFinite() ||
+							!qy.isFinite() ||
+							!qz.isFinite() ||
+							!qw.isFinite() ||
+							!arx.isFinite() ||
+							!ary.isFinite() ||
+							!arz.isFinite()
+						) {
+							outFresh[i] = false
+							outA3[aDst + 0] = 0.0
+							outA3[aDst + 1] = 0.0
+							outA3[aDst + 2] = 0.0
+							outR9.fill(0.0, rDst, rDst + 9)
+							outR9[rDst + 0] = 1.0
+							outR9[rDst + 4] = 1.0
+							outR9[rDst + 8] = 1.0
+							continue
+						}
+						outFresh[i] = true
+						quatToMat3(qx, qy, qz, qw, rRawTmp)
+						for (r in 0 until 3) {
+							val a0 = rRawTmp[r * 3 + 0]
+							val a1 = rRawTmp[r * 3 + 1]
+							val a2r = rRawTmp[r * 3 + 2]
+							rMidTmp[r * 3 + 0] = a0 * rm[0] + a1 * rm[3] + a2r * rm[6]
+							rMidTmp[r * 3 + 1] = a0 * rm[1] + a1 * rm[4] + a2r * rm[7]
+							rMidTmp[r * 3 + 2] = a0 * rm[2] + a1 * rm[5] + a2r * rm[8]
+						}
+						for (c in 0 until 3) {
+							val m0 = rMidTmp[0 * 3 + c]
+							val m1 = rMidTmp[1 * 3 + c]
+							val m2 = rMidTmp[2 * 3 + c]
+							outR9[rDst + 0 * 3 + c] = cw * m0 + sw * m2
+							outR9[rDst + 1 * 3 + c] = m1
+							outR9[rDst + 2 * 3 + c] = -sw * m0 + cw * m2
+						}
+						outA3[aDst + 0] = cw * arx + sw * arz
+						outA3[aDst + 1] = ary
+						outA3[aDst + 2] = -sw * arx + cw * arz
+					}
+				},
 				hasWaist = connCopy[1],
 				hasLeftArm = connCopy[7],
 				hasRightArm = connCopy[8],
@@ -2665,8 +2758,72 @@ class ContinuousMountingCalibrator {
 			)
 		}
 
+		private fun computeWorldAccelOnly(
+			n: Int,
+			rawOff: Int,
+			k: Int,
+			aRaw: FloatArray,
+			hyStand: Double,
+			phiK: Double,
+			outAW: DoubleArray, // n * 3
+		) {
+			val psiW = hyStand + phiK
+			val cw = cos(psiW)
+			val sw = sin(psiW)
+			for (i in 0 until n) {
+				val ao = (rawOff + i) * 27 + k * 3
+				val arx = aRaw[ao + 0].toDouble()
+				val ary = aRaw[ao + 1].toDouble()
+				val arz = aRaw[ao + 2].toDouble()
+				val dstA = i * 3
+				outAW[dstA + 0] = cw * arx + sw * arz
+				outAW[dstA + 1] = ary
+				outAW[dstA + 2] = -sw * arx + cw * arz
+			}
+		}
+
+		private fun computeAlignedCol1(
+			n: Int,
+			rawOff: Int,
+			k: Int,
+			qRawFloat: FloatArray,
+			rStandK: DoubleArray,
+			hyStand: Double,
+			phiK: Double,
+			outVyY: FloatArray?, // n (may be null)
+			outVyXZ: FloatArray?, // n * 2 (may be null)
+		) {
+			val psiW = hyStand + phiK
+			val cw = cos(psiW)
+			val sw = sin(psiW)
+			val s10 = rStandK[3]
+			val s11 = rStandK[4]
+			val s12 = rStandK[5]
+			val rRawTmp = DoubleArray(9)
+			for (i in 0 until n) {
+				val qo = (rawOff + i) * 36 + k * 4
+				quatToMat3(
+					qRawFloat[qo + 0].toDouble(),
+					qRawFloat[qo + 1].toDouble(),
+					qRawFloat[qo + 2].toDouble(),
+					qRawFloat[qo + 3].toDouble(),
+					rRawTmp,
+				)
+				val m0 = rRawTmp[0] * s10 + rRawTmp[1] * s11 + rRawTmp[2] * s12
+				val m1 = rRawTmp[3] * s10 + rRawTmp[4] * s11 + rRawTmp[5] * s12
+				val m2 = rRawTmp[6] * s10 + rRawTmp[7] * s11 + rRawTmp[8] * s12
+				if (outVyY != null) outVyY[i] = m1.toFloat()
+				if (outVyXZ != null) {
+					val vo = i * 2
+					outVyXZ[vo + 0] = (cw * m0 + sw * m2).toFloat()
+					outVyXZ[vo + 1] = (-sw * m0 + cw * m2).toFloat()
+				}
+			}
+		}
+
 		private fun runMermaidWalkPolish(
 			n: Int,
+			rawOff: Int,
 			tArr: DoubleArray,
 			connMask: IntArray,
 			qRawFloat: FloatArray,
@@ -2692,42 +2849,44 @@ class ContinuousMountingCalibrator {
 			val scaleFs = fs / 25.0
 			val minFwdReq = max(MERMAID_MIN_FWD_SAMPLES, kotlin.math.round(MERMAID_MIN_FWD_SEC * fs).toInt())
 
-			val activeIdx = intArrayOf(0, 2, 3, 4, 5, 6)
-			val aF = Array(6) { DoubleArray(n * 3) }
-			val kF = Array(6) { DoubleArray(n * 9) }
-			val rVy = Array(6) { DoubleArray(n * 3) }
-			val rAlTmp = DoubleArray(n * 9)
-			val aWTmp = DoubleArray(n * 3)
-			val unusedD2 = DoubleArray(n * 3)
-			val rFiltTmp = DoubleArray(n * 9)
+			val aChF = FloatArray(n * 3)
+			run {
+				val aChTmp = DoubleArray(n * 3)
+				val phiCh = if (confident[2]) phiBase[2] else 0.0
+				computeWorldAccelOnly(n, rawOff, 2, aRaw, hyStand, phiCh, aChTmp)
+				IkMath.zpSvf4AndAccelOptional(aChTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, aChTmp, null)
+				for (i in 0 until n * 3) aChF[i] = aChTmp[i].toFloat()
+			}
 
-			for (si in 0 until 6) {
-				val k = activeIdx[si]
-				val phiUse = if (confident[k]) phiBase[k] else 0.0
-				computeAlignedRotAndWorldAccel(n, k, qRawFloat, aRaw, rStand[k], hyStand, phiUse, rAlTmp, aWTmp)
-				for (i in 0 until n) {
-					val ro = i * 9
-					val vo = i * 3
-					rVy[si][vo + 0] = rAlTmp[ro + 1]
-					rVy[si][vo + 1] = rAlTmp[ro + 4]
-					rVy[si][vo + 2] = rAlTmp[ro + 7]
-				}
-				IkMath.zpSvf4AndAccel(aWTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, aF[si], unusedD2)
-				IkMath.zpSvf4AndAccel(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, rFiltTmp, kF[si])
+			// Compact Float column-1 projections needed by upright gating & WalkSwing (0, 2, 3, 4, 5, 6)
+			val rHipYArr = FloatArray(n)
+			val rChYArr = FloatArray(n)
+			val rLthYArr = if (confident[3]) FloatArray(n) else null
+			val rRthYArr = if (confident[4]) FloatArray(n) else null
+			val rLegVyXZ = Array(4) { FloatArray(n * 2) }
+			computeAlignedCol1(n, rawOff, 0, qRawFloat, rStand[0], hyStand, if (confident[0]) phiBase[0] else 0.0, rHipYArr, null)
+			computeAlignedCol1(n, rawOff, 2, qRawFloat, rStand[2], hyStand, if (confident[2]) phiBase[2] else 0.0, rChYArr, null)
+			computeAlignedCol1(n, rawOff, 3, qRawFloat, rStand[3], hyStand, if (confident[3]) phiBase[3] else 0.0, rLthYArr, rLegVyXZ[0])
+			computeAlignedCol1(n, rawOff, 4, qRawFloat, rStand[4], hyStand, if (confident[4]) phiBase[4] else 0.0, rRthYArr, rLegVyXZ[1])
+			if (confident[5]) {
+				computeAlignedCol1(n, rawOff, 5, qRawFloat, rStand[5], hyStand, phiBase[5], null, rLegVyXZ[2])
+			}
+			if (confident[6]) {
+				computeAlignedCol1(n, rawOff, 6, qRawFloat, rStand[6], hyStand, phiBase[6], null, rLegVyXZ[3])
 			}
 
 			val t0 = tArr[0]
 			val tEnd = tArr[n - 1]
 			val upFull = BooleanArray(n)
 			for (i in 0 until n) {
-				val acx = aF[1][i * 3 + 0]
-				val acy = aF[1][i * 3 + 1]
-				val acz = aF[1][i * 3 + 2]
+				val acx = aChF[i * 3 + 0].toDouble()
+				val acy = aChF[i * 3 + 1].toDouble()
+				val acz = aChF[i * 3 + 2].toDouble()
 				val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-				val rHipY = rVy[0][i * 3 + 1]
-				val rChY = rVy[1][i * 3 + 1]
-				val rLthY = if (confident[3]) rVy[2][i * 3 + 1] else 1.0
-				val rRthY = if (confident[4]) rVy[3][i * 3 + 1] else 1.0
+				val rHipY = rHipYArr[i].toDouble()
+				val rChY = rChYArr[i].toDouble()
+				val rLthY = rLthYArr?.get(i)?.toDouble() ?: 1.0
+				val rRthY = rRthYArr?.get(i)?.toDouble() ?: 1.0
 				val dtOk = (i == 0 || (tArr[i] - tArr[i - 1]) <= GAP_RESET_SEC) &&
 					(i == n - 1 || (tArr[i + 1] - tArr[i]) <= GAP_RESET_SEC)
 				upFull[i] = dtOk &&
@@ -2775,8 +2934,8 @@ class ContinuousMountingCalibrator {
 			val acXz2 = DoubleArray(nw)
 			for (j in 0 until nw) {
 				val i = iw0 + j
-				val ax = aF[1][i * 3 + 0]
-				val az = aF[1][i * 3 + 2]
+				val ax = aChF[i * 3 + 0].toDouble()
+				val az = aChF[i * 3 + 2].toDouble()
 				val a2 = ax * ax + az * az
 				acXz2[j] = a2
 				if (upFull[i]) {
@@ -2814,24 +2973,33 @@ class ContinuousMountingCalibrator {
 				}
 			}
 
-			fun slotOf(k: Int): Int = when (k) {
-				0 -> 0
-				2 -> 1
-				3 -> 2
-				4 -> 3
-				5 -> 4
-				6 -> 5
-				else -> -1
-			}
-
 			var nMb = 0
 			for (j in 0 until nw) if (mbW[j]) nMb++
 			val dE = DoubleArray(4)
 			val infE = DoubleArray(4)
-			var rSum = 0.0
-			var rCnt = 0
+			val rVals = DoubleArray(4)
+			val rHas = BooleanArray(4)
 
 			if (nMb >= max(25, fs.toInt())) {
+				val rAlTmp = DoubleArray(n * 9)
+				val aWTmp = DoubleArray(n * 3)
+				val afHip = aChF // reuse CHEST accel buffer (no longer needed!)
+				val kfHip = FloatArray(n * 9)
+				val afTh = FloatArray(n * 3)
+				val kfTh = FloatArray(n * 9)
+				val needShin = (confident[3] && confident[5]) || (confident[4] && confident[6])
+				val afSh = if (needShin) FloatArray(n * 3) else FloatArray(0)
+				val kfSh = if (needShin) FloatArray(n * 9) else FloatArray(0)
+
+				fun filterOneTracker(k: Int, outAF: FloatArray, outKF: FloatArray) {
+					val phiUse = if (confident[k]) phiBase[k] else 0.0
+					computeAlignedRotAndWorldAccel(n, rawOff, k, qRawFloat, aRaw, rStand[k], hyStand, phiUse, rAlTmp, aWTmp)
+					IkMath.zpSvf4AndAccelOptional(aWTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, aWTmp, null)
+					for (i in 0 until n * 3) outAF[i] = aWTmp[i].toFloat()
+					IkMath.zpSvf4AndAccelOptional(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, null, rAlTmp)
+					for (i in 0 until n * 9) outKF[i] = rAlTmp[i].toFloat()
+				}
+
 				val apX = DoubleArray(nMb)
 				val apY = DoubleArray(nMb)
 				val apZ = DoubleArray(nMb)
@@ -2840,13 +3008,10 @@ class ContinuousMountingCalibrator {
 				val acZ = DoubleArray(nMb)
 				val u6 = DoubleArray(6)
 
-				for (le in 0 until 4) {
+				fun solveOneLegEdge(le: Int, afP: FloatArray, kfP: FloatArray, afC: FloatArray, kfC: FloatArray) {
 					val edgeIdx = LEG_EDGES[le][0]
 					val pK = LEG_EDGES[le][1]
 					val cK = LEG_EDGES[le][2]
-					if (!confident[pK] || !confident[cK]) continue
-					val pS = slotOf(pK)
-					val cS = slotOf(cK)
 					if (uNomPriors != null && edgeIdx < uNomPriors.size) {
 						System.arraycopy(uNomPriors[edgeIdx], 0, u6, 0, 6)
 					} else {
@@ -2866,16 +3031,16 @@ class ContinuousMountingCalibrator {
 						if ((connMask[i] and reqBits) != reqBits) continue
 						val pA = i * 3
 						val pKOff = i * 9
-						apX[m] = aF[pS][pA] + kF[pS][pKOff] * upx + kF[pS][pKOff + 1] * upy + kF[pS][pKOff + 2] * upz
-						apY[m] = aF[pS][pA + 1] + kF[pS][pKOff + 3] * upx + kF[pS][pKOff + 4] * upy + kF[pS][pKOff + 5] * upz
-						apZ[m] = aF[pS][pA + 2] + kF[pS][pKOff + 6] * upx + kF[pS][pKOff + 7] * upy + kF[pS][pKOff + 8] * upz
+						apX[m] = afP[pA] + kfP[pKOff] * upx + kfP[pKOff + 1] * upy + kfP[pKOff + 2] * upz
+						apY[m] = afP[pA + 1] + kfP[pKOff + 3] * upx + kfP[pKOff + 4] * upy + kfP[pKOff + 5] * upz
+						apZ[m] = afP[pA + 2] + kfP[pKOff + 6] * upx + kfP[pKOff + 7] * upy + kfP[pKOff + 8] * upz
 
-						acX[m] = aF[cS][pA] + kF[cS][pKOff] * ucx + kF[cS][pKOff + 1] * ucy + kF[cS][pKOff + 2] * ucz
-						acY[m] = aF[cS][pA + 1] + kF[cS][pKOff + 3] * ucx + kF[cS][pKOff + 4] * ucy + kF[cS][pKOff + 5] * ucz
-						acZ[m] = aF[cS][pA + 2] + kF[cS][pKOff + 6] * ucx + kF[cS][pKOff + 7] * ucy + kF[cS][pKOff + 8] * ucz
+						acX[m] = afC[pA] + kfC[pKOff] * ucx + kfC[pKOff + 1] * ucy + kfC[pKOff + 2] * ucz
+						acY[m] = afC[pA + 1] + kfC[pKOff + 3] * ucx + kfC[pKOff + 4] * ucy + kfC[pKOff + 5] * ucz
+						acZ[m] = afC[pA + 2] + kfC[pKOff + 6] * ucx + kfC[pKOff + 7] * ucy + kfC[pKOff + 8] * ucz
 						m++
 					}
-					if (m < 10) continue
+					if (m < 10) return
 					val (th, infRaw) = AutoHeadingRecovery.huber2dYawAlign(apX, apZ, acX, acZ, m, deltaHub = 0.5, nIter = 6)
 					dE[le] = th
 					infE[le] = infRaw / scaleFs
@@ -2892,12 +3057,39 @@ class ContinuousMountingCalibrator {
 						np2 += apX[q] * apX[q] + apY[q] * apY[q] + apZ[q] * apZ[q]
 						nc2 += rx * rx + ry * ry + rz * rz
 					}
-					val rVal = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
-					rSum += rVal
-					rCnt++
+					rVals[le] = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
+					rHas[le] = true
+				}
+
+				if (confident[0] && (confident[3] || confident[4])) {
+					filterOneTracker(0, afHip, kfHip)
+					if (confident[3]) {
+						filterOneTracker(3, afTh, kfTh)
+						solveOneLegEdge(0, afHip, kfHip, afTh, kfTh)
+						if (confident[5]) {
+							filterOneTracker(5, afSh, kfSh)
+							solveOneLegEdge(2, afTh, kfTh, afSh, kfSh)
+						}
+					}
+					if (confident[4]) {
+						filterOneTracker(4, afTh, kfTh)
+						solveOneLegEdge(1, afHip, kfHip, afTh, kfTh)
+						if (confident[6]) {
+							filterOneTracker(6, afSh, kfSh)
+							solveOneLegEdge(3, afTh, kfTh, afSh, kfSh)
+						}
+					}
 				}
 			}
 
+			var rSum = 0.0
+			var rCnt = 0
+			for (le in 0 until 4) {
+				if (rHas[le]) {
+					rSum += rVals[le]
+					rCnt++
+				}
+			}
 			val meanLegR = if (rCnt > 0) rSum / rCnt else 0.0
 			val svfBandOkStrict = (acTr in 0.20..1.25) && (meanLegR >= 0.85) && (upFrac >= 0.45)
 			val svfBandOkFallback = !usingLearnedU && (acTr in 0.20..1.25) && (meanLegR >= 0.75) && (upFrac >= 0.45)
@@ -2946,15 +3138,17 @@ class ContinuousMountingCalibrator {
 				}
 				val vxW = DoubleArray(nFwdW)
 				val vzW = DoubleArray(nFwdW)
-				for (k in LEG_INDICES) {
+				for (legPos in 0 until 4) {
+					val k = LEG_INDICES[legPos]
 					if (!confident[k]) continue
-					val si = slotOf(k)
+					val vyXZ = rLegVyXZ[legPos]
 					var mx = 0.0
 					var mz = 0.0
 					for (m in 0 until nFwdW) {
 						val i = fwdIdx[m]
-						val vyx = rVy[si][i * 3 + 0]
-						val vyz = rVy[si][i * 3 + 2]
+						val vo = i * 2
+						val vyx = vyXZ[vo + 0].toDouble()
+						val vyz = vyXZ[vo + 1].toDouble()
 						val x = cv[m] * vyx + sv[m] * vyz
 						val z = -sv[m] * vyx + cv[m] * vyz
 						vxW[m] = x
@@ -3032,6 +3226,7 @@ class ContinuousMountingCalibrator {
 		 */
 		private fun runNonSquatWalkFallback(
 			n: Int,
+			rawOff: Int,
 			tArr: DoubleArray,
 			connMask: IntArray,
 			connCopy: BooleanArray,
@@ -3059,7 +3254,7 @@ class ContinuousMountingCalibrator {
 			// Verify non-zero acceleration exists on chest/hip (synthetic zero-accel unit tests reject cleanly)
 			var maxAbsAcc = 0f
 			for (i in 0 until n) {
-				val o0 = i * 27
+				val o0 = (rawOff + i) * 27
 				for (c in 0 until 3) {
 					val aH = abs(aRaw[o0 + c])
 					val aC = abs(aRaw[o0 + 2 * 3 + c])
@@ -3099,47 +3294,19 @@ class ContinuousMountingCalibrator {
 				return WalkPolishResult(nFwd, false, DoubleArray(NUM_TRACKERS))
 			}
 
-			val hmdPosRawD = DoubleArray(n * 3) { hmdPosRawFloat[it].toDouble() }
-			val phSvf = DoubleArray(n * 3)
-			val d2Ph = DoubleArray(n * 3)
-			IkMath.zpSvf4AndAccel(hmdPosRawD, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, phSvf, d2Ph)
-
-			val rHmdMat = DoubleArray(n * 9)
-			for (i in 0 until n) {
-				val ho = i * 4
-				quatToMat3(
-					hmdRotRawFloat[ho + 0].toDouble(),
-					hmdRotRawFloat[ho + 1].toDouble(),
-					hmdRotRawFloat[ho + 2].toDouble(),
-					hmdRotRawFloat[ho + 3].toDouble(),
-					rHmdMat,
-					i * 9,
-				)
-			}
-			val rHmdSvf = DoubleArray(n * 9)
-			val kHmd = DoubleArray(n * 9)
-			IkMath.zpSvf4AndAccel(rHmdMat, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, rHmdSvf, kHmd)
-
-			// Base phi=0 zpSVF4 signals for core body slots 0..6
-			val a0F = arrayOfNulls<DoubleArray>(7)
-			val k0F = arrayOfNulls<DoubleArray>(7)
-			val rAl0 = arrayOfNulls<DoubleArray>(7)
 			val rAlTmp = DoubleArray(n * 9)
 			val aWTmp = DoubleArray(n * 3)
-			val unusedD2 = DoubleArray(n * 3)
-			val rFiltTmp = DoubleArray(n * 9)
-			for (k in 0 until 7) {
-				if (!connCopy[k]) continue
-				val r0K = DoubleArray(n * 9)
-				val a0K = DoubleArray(n * 3)
-				val afK = DoubleArray(n * 3)
-				val kfK = DoubleArray(n * 9)
-				computeAlignedRotAndWorldAccel(n, k, qRawFloat, aRaw, rStand[k], hyStand, 0.0, r0K, a0K)
-				IkMath.zpSvf4AndAccel(a0K, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, afK, unusedD2)
-				IkMath.zpSvf4AndAccel(r0K, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, rFiltTmp, kfK)
-				a0F[k] = afK
-				k0F[k] = kfK
-				rAl0[k] = r0K
+			val afParent = FloatArray(n * 3)
+			val kfParent = FloatArray(n * 9)
+			val afChild = FloatArray(n * 3)
+			val kfChild = FloatArray(n * 9)
+
+			fun filterTracker(k: Int, phiK: Double, outAF: FloatArray, outKF: FloatArray) {
+				computeAlignedRotAndWorldAccel(n, rawOff, k, qRawFloat, aRaw, rStand[k], hyStand, phiK, rAlTmp, aWTmp)
+				IkMath.zpSvf4AndAccelOptional(aWTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, aWTmp, null)
+				for (i in 0 until n * 3) outAF[i] = aWTmp[i].toFloat()
+				IkMath.zpSvf4AndAccelOptional(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, null, rAlTmp)
+				for (i in 0 until n * 9) outKF[i] = rAlTmp[i].toFloat()
 			}
 
 			val apX = DoubleArray(nUp)
@@ -3150,8 +3317,10 @@ class ContinuousMountingCalibrator {
 			fun alignEdge(
 				parentIdx: Int,
 				childIdx: Int,
-				apSrc: DoubleArray,
-				kpSrc: DoubleArray,
+				apSrc: FloatArray,
+				kpSrc: FloatArray,
+				acSrc: FloatArray,
+				kcSrc: FloatArray,
 				upx: Double,
 				upy: Double,
 				upz: Double,
@@ -3159,8 +3328,6 @@ class ContinuousMountingCalibrator {
 				ucy: Double,
 				ucz: Double,
 			): Pair<Double, Double> {
-				val acSrc = a0F[childIdx] ?: return 0.0 to 0.0
-				val kcSrc = k0F[childIdx] ?: return 0.0 to 0.0
 				val reqBits = (1 shl childIdx) or (if (parentIdx >= 0) (1 shl parentIdx) else 0)
 				var m = 0
 				for (i in 0 until n) {
@@ -3178,36 +3345,50 @@ class ContinuousMountingCalibrator {
 				return wrapRad(th) to (infRaw / scaleFs)
 			}
 
-			fun alignedAt(k: Int, phiK: Double): Pair<DoubleArray, DoubleArray> {
-				computeAlignedRotAndWorldAccel(n, k, qRawFloat, aRaw, rStand[k], hyStand, phiK, rAlTmp, aWTmp)
-				val af = DoubleArray(n * 3)
-				val kf = DoubleArray(n * 9)
-				IkMath.zpSvf4AndAccel(aWTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, af, unusedD2)
-				IkMath.zpSvf4AndAccel(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, rFiltTmp, kf)
-				return af to kf
-			}
-
 			var appliedAny = false
-			// 1. HMD -> Chest
+			// 1. HMD -> Chest (scope HMD filter buffers so they release before limb stages)
 			if (!confidentInOut[2]) {
-				val (phiCh, infCh) = alignEdge(-1, 2, d2Ph, kHmd, 0.0, -0.08, +0.13, 0.0, +0.18, 0.0)
-				if (infCh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
-					phiInOut[2] = phiCh
-					confidentInOut[2] = true
-					appliedAny = true
+				run {
+					for (i in 0 until n * 3) aWTmp[i] = hmdPosRawFloat[i].toDouble()
+					IkMath.zpSvf4AndAccelOptional(aWTmp, n, 3, tArr, SVF_FC_HZ, GAP_RESET_SEC, null, aWTmp)
+					for (i in 0 until n * 3) afParent[i] = aWTmp[i].toFloat()
+
+					for (i in 0 until n) {
+						val ho = i * 4
+						quatToMat3(
+							hmdRotRawFloat[ho + 0].toDouble(),
+							hmdRotRawFloat[ho + 1].toDouble(),
+							hmdRotRawFloat[ho + 2].toDouble(),
+							hmdRotRawFloat[ho + 3].toDouble(),
+							rAlTmp,
+							i * 9,
+						)
+					}
+					IkMath.zpSvf4AndAccelOptional(rAlTmp, n, 9, tArr, SVF_FC_HZ, GAP_RESET_SEC, null, rAlTmp)
+					for (i in 0 until n * 9) kfParent[i] = rAlTmp[i].toFloat()
+
+					filterTracker(2, 0.0, afChild, kfChild)
+					val (phiCh, infCh) = alignEdge(-1, 2, afParent, kfParent, afChild, kfChild, 0.0, -0.08, +0.13, 0.0, +0.18, 0.0)
+					if (infCh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
+						phiInOut[2] = phiCh
+						confidentInOut[2] = true
+						appliedAny = true
+					}
 				}
 			}
 			if (!confidentInOut[2]) {
 				return WalkPolishResult(nFwd, false, DoubleArray(NUM_TRACKERS))
 			}
 
-			val (afCh, kfCh) = alignedAt(2, phiInOut[2])
+			// Stage 2 uses (afParent, kfParent) for Chest(2) at phiInOut[2]
+			filterTracker(2, phiInOut[2], afParent, kfParent)
 
 			// 2. Chest -> Waist (if present) -> Hip, or direct Chest -> Hip
 			var hipParentSolved = false
 			if (connCopy[1]) {
 				if (!confidentInOut[1]) {
-					val (phiWa, infWa) = alignEdge(2, 1, afCh, kfCh, 0.0, -0.18, 0.0, 0.0, +0.10, 0.0)
+					filterTracker(1, 0.0, afChild, kfChild)
+					val (phiWa, infWa) = alignEdge(2, 1, afParent, kfParent, afChild, kfChild, 0.0, -0.18, 0.0, 0.0, +0.10, 0.0)
 					if (infWa >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 						phiInOut[1] = phiWa
 						confidentInOut[1] = true
@@ -3215,8 +3396,11 @@ class ContinuousMountingCalibrator {
 					}
 				}
 				if (confidentInOut[1] && !confidentInOut[0]) {
-					val (afWa, kfWa) = alignedAt(1, phiInOut[1])
-					val (phiHp, infHp) = alignEdge(1, 0, afWa, kfWa, 0.0, -0.10, 0.0, 0.0, +0.12, 0.0)
+					filterTracker(1, phiInOut[1], afChild, kfChild)
+					val afHpRaw = FloatArray(n * 3)
+					val kfHpRaw = FloatArray(n * 9)
+					filterTracker(0, 0.0, afHpRaw, kfHpRaw)
+					val (phiHp, infHp) = alignEdge(1, 0, afChild, kfChild, afHpRaw, kfHpRaw, 0.0, -0.10, 0.0, 0.0, +0.12, 0.0)
 					if (infHp >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 						phiInOut[0] = phiHp
 						confidentInOut[0] = true
@@ -3226,7 +3410,8 @@ class ContinuousMountingCalibrator {
 				}
 			}
 			if (!confidentInOut[0] && !hipParentSolved) {
-				val (phiHp, infHp) = alignEdge(2, 0, afCh, kfCh, 0.0, -0.35, 0.0, 0.0, +0.12, 0.0)
+				filterTracker(0, 0.0, afChild, kfChild)
+				val (phiHp, infHp) = alignEdge(2, 0, afParent, kfParent, afChild, kfChild, 0.0, -0.35, 0.0, 0.0, +0.12, 0.0)
 				if (infHp >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					phiInOut[0] = phiHp
 					confidentInOut[0] = true
@@ -3237,7 +3422,8 @@ class ContinuousMountingCalibrator {
 				return WalkPolishResult(nFwd, appliedAny, DoubleArray(NUM_TRACKERS))
 			}
 
-			val (afHp, kfHp) = alignedAt(0, phiInOut[0])
+			// Now reuse (afParent, kfParent) for Hip(0) at phiInOut[0]
+			filterTracker(0, phiInOut[0], afParent, kfParent)
 			val minFwdReq = max(MERMAID_MIN_FWD_SAMPLES, kotlin.math.round(MERMAID_MIN_FWD_SEC * fs).toInt())
 
 			// Optional WalkSwing axis extraction for corroborating leg polarity during forward walking
@@ -3252,16 +3438,33 @@ class ContinuousMountingCalibrator {
 					cv[m] = cos(-psiVel)
 					sv[m] = sin(-psiVel)
 				}
+				val cw0 = cos(hyStand)
+				val sw0 = sin(hyStand)
+				val rTmp = DoubleArray(9)
 				val vxW = DoubleArray(nFwd)
 				val vzW = DoubleArray(nFwd)
 				for (k in LEG_INDICES) {
-					val rK = rAl0[k] ?: continue
+					if (!connCopy[k]) continue
+					val rs = rStand[k]
+					val s10 = rs[3]
+					val s11 = rs[4]
+					val s12 = rs[5]
 					var mx = 0.0
 					var mz = 0.0
 					for (m in 0 until nFwd) {
 						val i = fwdIdx[m]
-						val vyx = rK[i * 9 + 1]
-						val vyz = rK[i * 9 + 7]
+						val qo = (rawOff + i) * 36 + k * 4
+						quatToMat3(
+							qRawFloat[qo + 0].toDouble(),
+							qRawFloat[qo + 1].toDouble(),
+							qRawFloat[qo + 2].toDouble(),
+							qRawFloat[qo + 3].toDouble(),
+							rTmp,
+						)
+						val m0 = rTmp[0] * s10 + rTmp[1] * s11 + rTmp[2] * s12
+						val m2 = rTmp[6] * s10 + rTmp[7] * s11 + rTmp[8] * s12
+						val vyx = cw0 * m0 + sw0 * m2
+						val vyz = -sw0 * m0 + cw0 * m2
 						val x = cv[m] * vyx + sv[m] * vyz
 						val z = -sv[m] * vyx + cv[m] * vyz
 						vxW[m] = x
@@ -3304,7 +3507,8 @@ class ContinuousMountingCalibrator {
 				} else {
 					defaultLegPrior(edgeIdx, u6)
 				}
-				val (phiTh, infTh) = alignEdge(0, ck, afHp, kfHp, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
+				filterTracker(ck, 0.0, afChild, kfChild)
+				val (phiTh, infTh) = alignEdge(0, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
 				if (infTh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					if (wswValid[ck]) {
 						val svfDeg = phiTh * RAD_TO_DEG
@@ -3324,7 +3528,7 @@ class ContinuousMountingCalibrator {
 				}
 			}
 
-			// 4. Thigh -> Shin
+			// 4. Thigh -> Shin (reuses afParent/kfParent for Thigh pk)
 			for (le in 2 until 4) {
 				val edgeIdx = LEG_EDGES[le][0]
 				val pk = LEG_EDGES[le][1]
@@ -3335,8 +3539,9 @@ class ContinuousMountingCalibrator {
 				} else {
 					defaultLegPrior(edgeIdx, u6)
 				}
-				val (afTh, kfTh) = alignedAt(pk, phiInOut[pk])
-				val (phiSh, infSh) = alignEdge(pk, ck, afTh, kfTh, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
+				filterTracker(pk, phiInOut[pk], afParent, kfParent)
+				filterTracker(ck, 0.0, afChild, kfChild)
+				val (phiSh, infSh) = alignEdge(pk, ck, afParent, kfParent, afChild, kfChild, u6[0], u6[1], u6[2], u6[3], u6[4], u6[5])
 				if (infSh >= NONSQUAT_MIN_EDGE_INFO_25HZ) {
 					if (wswValid[ck]) {
 						val svfDeg = phiSh * RAD_TO_DEG
@@ -3424,7 +3629,7 @@ class ContinuousMountingCalibrator {
 	private var stillStartSec: Double = -1.0
 	private var stillStartHmdY: Double = 0.0
 
-	// Zero-GC SoA capture buffer (allocated lazily on start(), nulled immediately on stop / cancel)
+	// Zero-GC SoA capture buffer (allocated lazily & grown dynamically from INITIAL_CAPTURE_CAP up to MAX_CAPTURE_FRAMES; nulled immediately on stop / cancel)
 	private var capTSec: DoubleArray? = null
 	private var capConnMask: IntArray? = null
 	private var capQRaw: FloatArray? = null
@@ -3433,6 +3638,7 @@ class ContinuousMountingCalibrator {
 	private var capHmdRot: FloatArray? = null
 	private var capHandMask: ByteArray? = null
 	private var capHandPosLR: FloatArray? = null
+	private var capCapacity: Int = 0
 	private var capCount: Int = 0
 
 	// Preallocated tick scratch (0 heap allocs during tickFromSkeleton)
@@ -3523,14 +3729,33 @@ class ContinuousMountingCalibrator {
 
 	private fun ensureCaptureBuffers() {
 		if (capTSec != null) return
-		capTSec = DoubleArray(MAX_CAPTURE_FRAMES)
-		capConnMask = IntArray(MAX_CAPTURE_FRAMES)
-		capQRaw = FloatArray(MAX_CAPTURE_FRAMES * 36)
-		capARaw = FloatArray(MAX_CAPTURE_FRAMES * 27)
-		capHmdPos = FloatArray(MAX_CAPTURE_FRAMES * 3)
-		capHmdRot = FloatArray(MAX_CAPTURE_FRAMES * 4)
-		capHandMask = ByteArray(MAX_CAPTURE_FRAMES)
-		capHandPosLR = FloatArray(MAX_CAPTURE_FRAMES * 6)
+		val cap = INITIAL_CAPTURE_CAP
+		capCapacity = cap
+		capTSec = DoubleArray(cap)
+		capConnMask = IntArray(cap)
+		capQRaw = FloatArray(cap * 36)
+		capARaw = FloatArray(cap * 27)
+		capHmdPos = FloatArray(cap * 3)
+		capHmdRot = FloatArray(cap * 4)
+		capHandMask = ByteArray(cap)
+		capHandPosLR = FloatArray(cap * 6)
+	}
+
+	private fun ensureCaptureCapacity(needed: Int) {
+		if (needed <= capCapacity) return
+		val newCap = min(
+			MAX_CAPTURE_FRAMES,
+			max(needed, capCapacity + max(INITIAL_CAPTURE_CAP, capCapacity / 2)),
+		)
+		capTSec = capTSec!!.copyOf(newCap)
+		capConnMask = capConnMask!!.copyOf(newCap)
+		capQRaw = capQRaw!!.copyOf(newCap * 36)
+		capARaw = capARaw!!.copyOf(newCap * 27)
+		capHmdPos = capHmdPos!!.copyOf(newCap * 3)
+		capHmdRot = capHmdRot!!.copyOf(newCap * 4)
+		capHandMask = capHandMask!!.copyOf(newCap)
+		capHandPosLR = capHandPosLR!!.copyOf(newCap * 6)
+		capCapacity = newCap
 	}
 
 	private fun clearCaptureBuffers() {
@@ -3543,6 +3768,7 @@ class ContinuousMountingCalibrator {
 		capHmdRot = null
 		capHandMask = null
 		capHandPosLR = null
+		capCapacity = 0
 		capCount = 0
 	}
 
@@ -4029,6 +4255,7 @@ class ContinuousMountingCalibrator {
 		ensureCaptureBuffers()
 		val idx = capCount
 		if (idx >= MAX_CAPTURE_FRAMES) return
+		if (idx >= capCapacity) ensureCaptureCapacity(idx + 1)
 		capTSec!![idx] = tSec
 		capConnMask!![idx] = connectedMask
 		System.arraycopy(qRaw, 0, capQRaw!!, idx * 36, 36)

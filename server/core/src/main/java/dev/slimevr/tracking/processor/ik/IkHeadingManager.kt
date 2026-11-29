@@ -797,27 +797,30 @@ class IkHeadingManager(
 			}
 
 			"stop" -> {
-				val floorY = skeleton.legTweaks.floorLevel.toDouble()
-				var learnedLegCount = 0
-				val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
-					DoubleArray(6).also { dst ->
-						val useLearned = (e in 2..5) &&
-							(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
-						if (useLearned) {
-							trackerPositionEstimator.copyEdgeU(e, dst)
-							learnedLegCount++
-						} else {
-							trackerPositionEstimator.copyEdgePrior(e, dst)
+				try {
+					val floorY = skeleton.legTweaks.floorLevel.toDouble()
+					var learnedLegCount = 0
+					val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
+						DoubleArray(6).also { dst ->
+							val useLearned = (e in 2..5) &&
+								(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
+							if (useLearned) {
+								trackerPositionEstimator.copyEdgeU(e, dst)
+								learnedLegCount++
+							} else {
+								trackerPositionEstimator.copyEdgePrior(e, dst)
+							}
 						}
 					}
+					proportions.stopAndSolve(
+						hpm = skeleton.humanPoseManager,
+						yFloorM = floorY,
+						uNomPriors = uNom,
+						usingLearnedU = (learnedLegCount == 4),
+					)
+				} finally {
+					setPausedForAutoBone(false)
 				}
-				proportions.stopAndSolve(
-					hpm = skeleton.humanPoseManager,
-					yFloorM = floorY,
-					uNomPriors = uNom,
-					usingLearnedU = (learnedLegCount == 4),
-				)
-				setPausedForAutoBone(false)
 			}
 
 			"cancel" -> {
@@ -878,9 +881,12 @@ class IkHeadingManager(
 			}
 
 			"stop" -> {
-				val outcome = mounting.stopAndApply(skeleton, trackerPositionEstimator)
-				pausedByMounting = false
-				syncCalibrationPause()
+				val outcome = try {
+					mounting.stopAndApply(skeleton, trackerPositionEstimator)
+				} finally {
+					pausedByMounting = false
+					syncCalibrationPause()
+				}
 				if (outcome.valid) {
 					onMountingReset(clearMountingResult = false)
 					val warmStart = outcome.solvedStrapWarmStart
@@ -920,8 +926,11 @@ class IkHeadingManager(
 			}
 
 			"stop" -> {
-				firstTimeSetup.stopAndSolve(skeleton, trackerPositionEstimator)
-				setPausedForAutoBone(false)
+				try {
+					firstTimeSetup.stopAndSolve(skeleton, trackerPositionEstimator)
+				} finally {
+					setPausedForAutoBone(false)
+				}
 			}
 
 			"cancel" -> {

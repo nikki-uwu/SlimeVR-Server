@@ -30,6 +30,45 @@ import {
 
 type WizardStep = 1 | 2 | 3 | 4;
 
+/**
+ * Centered equal-width Yes / No choice pair shared across prerequisite check steps.
+ */
+function YesNoChoiceGroup({
+  value,
+  onChange,
+}: {
+  value: 'yes' | 'no' | null;
+  onChange: (next: 'yes' | 'no') => void;
+}) {
+  const choices: Array<{ key: 'yes' | 'no'; id: string }> = [
+    { key: 'yes', id: 'first_time_setup-yes' },
+    { key: 'no', id: 'first_time_setup-no' },
+  ];
+
+  return (
+    <div className="grid grid-cols-1 smol:grid-cols-2 gap-4 w-fit mx-auto">
+      {choices.map(({ key, id }) => {
+        const selected = value === key;
+        return (
+          <Button
+            key={key}
+            variant={selected ? 'primary' : 'tertiary'}
+            aria-pressed={selected}
+            onClick={() => onChange(key)}
+            id={id}
+            className={classNames(
+              'w-full min-w-[160px] !py-3.5 !px-6 !rounded-lg border-2 !text-base !font-semibold transition-all cursor-pointer',
+              selected
+                ? 'border-accent-background-10 ring-2 ring-accent-background-20 ring-opacity-60 shadow-md'
+                : 'border-background-40 hover:border-background-20 shadow-sm'
+            )}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 export function FirstTimeSetupPage() {
   const { l10n } = useLocalization();
   const navigate = useNavigate();
@@ -329,12 +368,7 @@ export function FirstTimeSetupPage() {
       )}
 
       {available && step === 1 && (
-        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-4">
-          <Typography
-            variant="section-title"
-            id="first_time_setup-step_1-question"
-          />
-
+        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-5">
           {/* Live tracker summary */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="bg-background-70 rounded-md px-4 py-3 flex flex-col gap-1">
@@ -359,19 +393,16 @@ export function FirstTimeSetupPage() {
             </div>
           )}
 
-          {/* Yes / No choice */}
-          <div className="flex flex-wrap gap-3">
-            <Button
-              variant={trackersReady === 'yes' ? 'primary' : 'secondary'}
-              aria-pressed={trackersReady === 'yes'}
-              onClick={() => setTrackersReady('yes')}
-              id="first_time_setup-yes"
+          {/* Centered question and Yes / No choice */}
+          <div className="flex flex-col items-center gap-4 py-2">
+            <Typography
+              variant="section-title"
+              textAlign="text-center"
+              id="first_time_setup-step_1-question"
             />
-            <Button
-              variant={trackersReady === 'no' ? 'primary' : 'secondary'}
-              aria-pressed={trackersReady === 'no'}
-              onClick={() => setTrackersReady('no')}
-              id="first_time_setup-no"
+            <YesNoChoiceGroup
+              value={trackersReady}
+              onChange={setTrackersReady}
             />
           </div>
 
@@ -401,24 +432,17 @@ export function FirstTimeSetupPage() {
       )}
 
       {available && step === 2 && (
-        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-4">
-          <Typography
-            variant="section-title"
-            id="first_time_setup-step_2-question"
-          />
-
-          <div className="flex flex-wrap gap-3">
-            <Button
-              variant={headsetFloorReady === 'yes' ? 'primary' : 'secondary'}
-              aria-pressed={headsetFloorReady === 'yes'}
-              onClick={() => setHeadsetFloorReady('yes')}
-              id="first_time_setup-yes"
+        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-5">
+          {/* Centered question and Yes / No choice */}
+          <div className="flex flex-col items-center gap-4 py-3">
+            <Typography
+              variant="section-title"
+              textAlign="text-center"
+              id="first_time_setup-step_2-question"
             />
-            <Button
-              variant={headsetFloorReady === 'no' ? 'primary' : 'secondary'}
-              aria-pressed={headsetFloorReady === 'no'}
-              onClick={() => setHeadsetFloorReady('no')}
-              id="first_time_setup-no"
+            <YesNoChoiceGroup
+              value={headsetFloorReady}
+              onChange={setHeadsetFloorReady}
             />
           </div>
 
@@ -448,21 +472,30 @@ export function FirstTimeSetupPage() {
       )}
 
       {available && step === 3 && (
-        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-center">
-            <div className="bg-background-80 rounded-lg p-2 flex items-center justify-center">
+        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-5">
+          <div className="flex flex-col xs:flex-row items-start gap-6">
+            <div className="w-fit mx-auto xs:mx-0 rounded-xl overflow-hidden flex-shrink-0">
               <img
                 src="./images/first_time_setup_robot.gif"
                 alt="Guided calibration movement demonstration"
-                className="w-full max-h-[280px] object-contain rounded-md"
+                className="block max-h-[360px] w-auto object-contain"
               />
             </div>
 
-            <div className="flex flex-col gap-3">
-              <Typography id="first_time_setup-step_3-instructions" />
+            <div className="w-full xs:w-auto xs:flex-1 min-w-0 flex flex-col gap-4">
+              <div className="flex flex-col gap-2 leading-relaxed">
+                <Typography
+                  variant="section-title"
+                  id="first_time_setup-step_3-label"
+                />
+                <Typography
+                  variant="vr-accessible"
+                  id="first_time_setup-step_3-instructions"
+                />
+              </div>
 
               {/* Live capture status panel */}
-              <div className="bg-background-70 rounded-md p-3.5 flex flex-col gap-2.5">
+              <div className="bg-background-70 rounded-md p-4 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span
@@ -475,7 +508,7 @@ export function FirstTimeSetupPage() {
                             : 'bg-background-30'
                       )}
                     />
-                    <Typography bold>
+                    <Typography variant="vr-accessible" bold>
                       {isCapturing
                         ? l10n.getString('first_time_setup-step_3-capturing', {
                             sec: fmtNum(fts?.elapsedSec, 1, '0.0'),

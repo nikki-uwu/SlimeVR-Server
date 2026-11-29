@@ -407,6 +407,12 @@ class OnlineTrackerPositionEstimator(
 			clampVec3Static(u, 3, MAX_LEVER_M)
 		}
 
+		private class FilteredTrackerSlot(
+			val aF: FloatArray,
+			val kF: FloatArray,
+			val fresh: BooleanArray,
+		)
+
 		/**
 		 * Solves batch zero-phase 8th-order SVF4 (`fc = 4.5 Hz`) 3D strap lever arms with Cauchy-4 IRLS
 		 * and quiet-calibrated BCLS debiasing, returning an active-topology map safe for `loadWarmStart*`.
@@ -417,6 +423,112 @@ class OnlineTrackerPositionEstimator(
 			rAligned: DoubleArray,
 			aWorld: DoubleArray,
 			freshMask: IntArray,
+			hasWaist: Boolean,
+			hasLeftArm: Boolean,
+			hasRightArm: Boolean,
+			upperChestLen: Double,
+			chestLen: Double,
+			waistLen: Double,
+			hipLen: Double,
+			upperLegLen: Double,
+			lowerLegLen: Double,
+			upperArmLen: Double,
+			hipsWidth: Double,
+			shouldersWidth: Double,
+			uPriors: Array<DoubleArray>? = null,
+		): Map<String, DoubleArray> {
+			if (n < 25 || tSec.size < n || rAligned.size < n * 81 || aWorld.size < n * 27 || freshMask.size < n) {
+				return solveBatchZpSvf4WarmStartStreaming(
+					n = 0,
+					tSec = tSec,
+					freshMask = freshMask,
+					extractTracker = { _, _, _, _ -> },
+					hasWaist = hasWaist,
+					hasLeftArm = hasLeftArm,
+					hasRightArm = hasRightArm,
+					upperChestLen = upperChestLen,
+					chestLen = chestLen,
+					waistLen = waistLen,
+					hipLen = hipLen,
+					upperLegLen = upperLegLen,
+					lowerLegLen = lowerLegLen,
+					upperArmLen = upperArmLen,
+					hipsWidth = hipsWidth,
+					shouldersWidth = shouldersWidth,
+					uPriors = uPriors,
+				)
+			}
+			return solveBatchZpSvf4WarmStartStreaming(
+				n = n,
+				tSec = tSec,
+				freshMask = freshMask,
+				extractTracker = { k, outR9, outA3, outFresh ->
+					val bit = 1 shl k
+					for (i in 0 until n) {
+						val aOff = i * 27 + k * 3
+						val rOff = i * 81 + k * 9
+						var ok = (freshMask[i] and bit) != 0
+						if (ok) {
+							for (m in 0 until 3) {
+								if (!aWorld[aOff + m].isFinite()) {
+									ok = false
+									break
+								}
+							}
+						}
+						if (ok) {
+							for (m in 0 until 9) {
+								if (!rAligned[rOff + m].isFinite()) {
+									ok = false
+									break
+								}
+							}
+						}
+						outFresh[i] = ok
+						val dstA = i * 3
+						val dstR = i * 9
+						if (ok) {
+							outA3[dstA + 0] = aWorld[aOff + 0]
+							outA3[dstA + 1] = aWorld[aOff + 1]
+							outA3[dstA + 2] = aWorld[aOff + 2]
+							System.arraycopy(rAligned, rOff, outR9, dstR, 9)
+						} else {
+							outA3[dstA + 0] = 0.0
+							outA3[dstA + 1] = 0.0
+							outA3[dstA + 2] = 0.0
+							outR9.fill(0.0, dstR, dstR + 9)
+							outR9[dstR + 0] = 1.0
+							outR9[dstR + 4] = 1.0
+							outR9[dstR + 8] = 1.0
+						}
+					}
+				},
+				hasWaist = hasWaist,
+				hasLeftArm = hasLeftArm,
+				hasRightArm = hasRightArm,
+				upperChestLen = upperChestLen,
+				chestLen = chestLen,
+				waistLen = waistLen,
+				hipLen = hipLen,
+				upperLegLen = upperLegLen,
+				lowerLegLen = lowerLegLen,
+				upperArmLen = upperArmLen,
+				hipsWidth = hipsWidth,
+				shouldersWidth = shouldersWidth,
+				uPriors = uPriors,
+			)
+		}
+
+		/**
+		 * Memory-bounded tree-ordered batch `zpSVF4` (`fc = 4.5 Hz`) warm-start solver.
+		 * Filters at most one tracker at a time (`d = 9` / `d = 3`) via [IkMath.zpSvf4AndAccelOptional]
+		 * and holds at most 3 compact `FloatArray` tracker slots simultaneously across the body tree.
+		 */
+		internal fun solveBatchZpSvf4WarmStartStreaming(
+			n: Int,
+			tSec: DoubleArray,
+			freshMask: IntArray,
+			extractTracker: (k: Int, outR9: DoubleArray, outA3: DoubleArray, outFresh: BooleanArray) -> Unit,
 			hasWaist: Boolean,
 			hasLeftArm: Boolean,
 			hasRightArm: Boolean,
@@ -458,10 +570,10 @@ class OnlineTrackerPositionEstimator(
 				if (hasRightArm) add(EDGES[7])
 			}
 			val out = LinkedHashMap<String, DoubleArray>(activeEdges.size)
-			if (n < 25 || tSec.size < n || rAligned.size < n * 81 || aWorld.size < n * 27 || freshMask.size < n) {
-				for (ed in activeEdges) {
-					out[ed.name] = anatCold[ed.index].copyOf()
-				}
+			for (ed in activeEdges) {
+				out[ed.name] = anatCold[ed.index].copyOf()
+			}
+			if (n < 25 || tSec.size < n || freshMask.size < n) {
 				return out
 			}
 
@@ -470,63 +582,6 @@ class OnlineTrackerPositionEstimator(
 			val lTh = max(0.10, upperLegLen)
 			val lSn = max(0.10, lowerLegLen)
 			val lUa = max(0.10, upperArmLen)
-
-			// Mask non-fresh / non-finite tracker frames to identity rotation and zero acceleration before zpSVF4.
-			val rIn = DoubleArray(n * 81)
-			val aIn = DoubleArray(n * 27)
-			val cleanFresh = IntArray(n)
-			for (i in 0 until n) {
-				val mask = freshMask[i]
-				var cleanMask = 0
-				val aBase = i * 27
-				val rBase = i * 81
-				for (k in 0 until NUM_TRACKERS) {
-					val aOff = aBase + k * 3
-					val rOff = rBase + k * 9
-					var ok = (mask and (1 shl k)) != 0
-					if (ok) {
-						for (m in 0 until 3) if (!aWorld[aOff + m].isFinite()) ok = false
-						for (m in 0 until 9) if (!rAligned[rOff + m].isFinite()) ok = false
-					}
-					if (ok) {
-						aIn[aOff + 0] = aWorld[aOff + 0]
-						aIn[aOff + 1] = aWorld[aOff + 1]
-						aIn[aOff + 2] = aWorld[aOff + 2]
-						System.arraycopy(rAligned, rOff, rIn, rOff, 9)
-						cleanMask = cleanMask or (1 shl k)
-					} else {
-						rIn[rOff + 0] = 1.0
-						rIn[rOff + 4] = 1.0
-						rIn[rOff + 8] = 1.0
-					}
-				}
-				cleanFresh[i] = cleanMask
-			}
-
-			val aF = DoubleArray(n * 27)
-			val aD2Unused = DoubleArray(n * 27)
-			val rFUnused = DoubleArray(n * 81)
-			val kF = DoubleArray(n * 81)
-			IkMath.zpSvf4AndAccel(
-				x = aIn,
-				n = n,
-				d = 27,
-				t = tSec,
-				fcHz = 4.5,
-				gapResetS = MAX_DT_S,
-				outFilt = aF,
-				outD2 = aD2Unused,
-			)
-			IkMath.zpSvf4AndAccel(
-				x = rIn,
-				n = n,
-				d = 81,
-				t = tSec,
-				fcHz = 4.5,
-				gapResetS = MAX_DT_S,
-				outFilt = rFUnused,
-				outD2 = kF,
-			)
 
 			val dtV = DoubleArray(n)
 			val dt0 = if (n >= 2) tSec[1] - tSec[0] else 0.006
@@ -549,18 +604,49 @@ class OnlineTrackerPositionEstimator(
 				interior.fill(true)
 			}
 
+			// Single-tracker Double filter scratch (reused in-place across all trackers) + 3 compact FloatArray tree slots.
+			val rBuf = DoubleArray(n * 9)
+			val aBuf = DoubleArray(n * 3)
+			val slotHip = FilteredTrackerSlot(FloatArray(n * 3), FloatArray(n * 9), BooleanArray(n))
+			val slotA = FilteredTrackerSlot(FloatArray(n * 3), FloatArray(n * 9), BooleanArray(n))
+			val slotB = FilteredTrackerSlot(FloatArray(n * 3), FloatArray(n * 9), BooleanArray(n))
+
 			val sigK = Array(NUM_TRACKERS) { DoubleArray(9) }
 			val quietFrobSq = BCLS_QUIET_K_FROB_MAX * BCLS_QUIET_K_FROB_MAX
-			for (k in 0 until NUM_TRACKERS) {
+
+			fun prepareTrackerSlot(k: Int, dst: FilteredTrackerSlot) {
+				extractTracker(k, rBuf, aBuf, dst.fresh)
+				IkMath.zpSvf4AndAccelOptional(
+					x = aBuf,
+					n = n,
+					d = 3,
+					t = tSec,
+					fcHz = 4.5,
+					gapResetS = MAX_DT_S,
+					outFilt = aBuf,
+					outD2 = null,
+				)
+				IkMath.zpSvf4AndAccelOptional(
+					x = rBuf,
+					n = n,
+					d = 9,
+					t = tSec,
+					fcHz = 4.5,
+					gapResetS = MAX_DT_S,
+					outFilt = null,
+					outD2 = rBuf,
+				)
+
 				var qDtSum = 0.0
 				val sig = sigK[k]
-				val bit = 1 shl k
+				sig.fill(0.0)
+				val fresh = dst.fresh
 				for (i in 0 until n) {
-					if (!interior[i] || (cleanFresh[i] and bit) == 0) continue
-					val kOff = i * 81 + k * 9
+					if (!interior[i] || !fresh[i]) continue
+					val kOff = i * 9
 					var kSq = 0.0
 					for (m in 0 until 9) {
-						val kv = kF[kOff + m]
+						val kv = rBuf[kOff + m]
 						kSq += kv * kv
 					}
 					if (!kSq.isFinite() || kSq >= quietFrobSq) continue
@@ -568,11 +654,11 @@ class OnlineTrackerPositionEstimator(
 					if (dt <= 0.0) continue
 					qDtSum += dt
 					for (r in 0 until 3) {
-						val k0r = kF[kOff + r]
-						val k1r = kF[kOff + 3 + r]
-						val k2r = kF[kOff + 6 + r]
+						val k0r = rBuf[kOff + r]
+						val k1r = rBuf[kOff + 3 + r]
+						val k2r = rBuf[kOff + 6 + r]
 						for (c in r until 3) {
-							val v = dt * (k0r * kF[kOff + c] + k1r * kF[kOff + 3 + c] + k2r * kF[kOff + 6 + c])
+							val v = dt * (k0r * rBuf[kOff + c] + k1r * rBuf[kOff + 3 + c] + k2r * rBuf[kOff + 6 + c])
 							sig[r * 3 + c] += v
 							if (c != r) sig[c * 3 + r] += v
 						}
@@ -587,6 +673,11 @@ class OnlineTrackerPositionEstimator(
 					sig[4] = BCLS_DEFAULT_SIGMA_K
 					sig[8] = BCLS_DEFAULT_SIGMA_K
 				}
+
+				val aDst = dst.aF
+				for (i in 0 until n * 3) aDst[i] = aBuf[i].toFloat()
+				val kDst = dst.kF
+				for (i in 0 until n * 9) kDst[i] = rBuf[i].toFloat()
 			}
 
 			val charLens = doubleArrayOf(0.24, 0.32, 0.42, 0.42, 0.46, 0.46, 0.30, 0.30, 0.56)
@@ -606,19 +697,24 @@ class OnlineTrackerPositionEstimator(
 			val uPr = DoubleArray(6)
 			val uCur = DoubleArray(6)
 
-			for (ed in activeEdges) {
+			fun solveEdge(ed: EdgeDef, pSlot: FilteredTrackerSlot, cSlot: FilteredTrackerSlot) {
 				val e = ed.index
 				val p = ed.parent
 				val c = ed.child
 				val nom = anatCold[e]
-				val reqMask = (1 shl p) or (1 shl c)
+				val pFresh = pSlot.fresh
+				val cFresh = cSlot.fresh
+				val pAF = pSlot.aF
+				val pKF = pSlot.kF
+				val cAF = cSlot.aF
+				val cKF = cSlot.kF
 				var validCount = 0
 				for (i in 0 until n) {
-					if (interior[i] && (cleanFresh[i] and reqMask) == reqMask) validCount++
+					if (interior[i] && pFresh[i] && cFresh[i]) validCount++
 				}
 				if (validCount < 25) {
 					out[ed.name] = nom.copyOf()
-					continue
+					return
 				}
 
 				val srcPrior = if (priors[e].size == 6) priors[e] else nom
@@ -632,18 +728,16 @@ class OnlineTrackerPositionEstimator(
 					rhsE.fill(0.0)
 					wDtSum = 0.0
 					for (i in 0 until n) {
-						if (!interior[i] || (cleanFresh[i] and reqMask) != reqMask) continue
+						if (!interior[i] || !pFresh[i] || !cFresh[i]) continue
 						val dt = dtV[i]
 						if (dt <= 0.0) continue
-						val pKOff = i * 81 + p * 9
-						val cKOff = i * 81 + c * 9
-						val pAOff = i * 27 + p * 3
-						val cAOff = i * 27 + c * 3
+						val kOff = i * 9
+						val aOff = i * 3
 						var apSq = 0.0
 						var acSq = 0.0
 						for (m in 0 until 3) {
-							val ap = aF[pAOff + m]
-							val ac = aF[cAOff + m]
+							val ap = pAF[aOff + m].toDouble()
+							val ac = cAF[aOff + m].toDouble()
 							apSq += ap * ap
 							acSq += ac * ac
 						}
@@ -657,8 +751,8 @@ class OnlineTrackerPositionEstimator(
 						var kpSq = 0.0
 						var kcSq = 0.0
 						for (m in 0 until 9) {
-							val kpVal = kF[pKOff + m]
-							val kcVal = kF[cKOff + m]
+							val kpVal = pKF[kOff + m].toDouble()
+							val kcVal = cKF[kOff + m].toDouble()
 							kpSq += kpVal * kpVal
 							kcSq += kcVal * kcVal
 						}
@@ -677,16 +771,15 @@ class OnlineTrackerPositionEstimator(
 						var rSq = 0.0
 						var ySq = 0.0
 						for (row in 0 until 3) {
-							val pRow = pKOff + row * 3
-							val cRow = cKOff + row * 3
+							val kRow = kOff + row * 3
 							val aRow = row * 6
-							aMat[aRow + 0] = kF[pRow + 0]
-							aMat[aRow + 1] = kF[pRow + 1]
-							aMat[aRow + 2] = kF[pRow + 2]
-							aMat[aRow + 3] = -kF[cRow + 0]
-							aMat[aRow + 4] = -kF[cRow + 1]
-							aMat[aRow + 5] = -kF[cRow + 2]
-							val yVal = aF[cAOff + row] - aF[pAOff + row]
+							aMat[aRow + 0] = pKF[kRow + 0].toDouble()
+							aMat[aRow + 1] = pKF[kRow + 1].toDouble()
+							aMat[aRow + 2] = pKF[kRow + 2].toDouble()
+							aMat[aRow + 3] = -cKF[kRow + 0].toDouble()
+							aMat[aRow + 4] = -cKF[kRow + 1].toDouble()
+							aMat[aRow + 5] = -cKF[kRow + 2].toDouble()
+							val yVal = cAF[aOff + row].toDouble() - pAF[aOff + row].toDouble()
 							yVec[row] = yVal
 							ySq += yVal * yVal
 							val pred = aMat[aRow + 0] *
@@ -838,6 +931,38 @@ class OnlineTrackerPositionEstimator(
 					System.arraycopy(nom, 0, uCur, 0, 6)
 				}
 				out[ed.name] = uCur.copyOf()
+			}
+
+			// Tree traversal: each active tracker filtered exactly once while holding <= 3 tracker slots.
+			prepareTrackerSlot(0, slotHip)
+
+			prepareTrackerSlot(3, slotA)
+			solveEdge(EDGES[2], slotHip, slotA)
+			prepareTrackerSlot(5, slotB)
+			solveEdge(EDGES[4], slotA, slotB)
+
+			prepareTrackerSlot(4, slotA)
+			solveEdge(EDGES[3], slotHip, slotA)
+			prepareTrackerSlot(6, slotB)
+			solveEdge(EDGES[5], slotA, slotB)
+
+			if (hasWaist) {
+				prepareTrackerSlot(1, slotA)
+				solveEdge(EDGES[0], slotHip, slotA)
+				prepareTrackerSlot(2, slotB)
+				solveEdge(EDGES[1], slotA, slotB)
+			} else {
+				prepareTrackerSlot(2, slotB)
+				solveEdge(EDGE_HIP_CHEST, slotHip, slotB)
+			}
+
+			if (hasLeftArm) {
+				prepareTrackerSlot(7, slotA)
+				solveEdge(EDGES[6], slotB, slotA)
+			}
+			if (hasRightArm) {
+				prepareTrackerSlot(8, slotA)
+				solveEdge(EDGES[7], slotB, slotA)
 			}
 			return out
 		}

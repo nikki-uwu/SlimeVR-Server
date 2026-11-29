@@ -30,6 +30,7 @@ class FirstTimeSetupCalibrator {
 	}
 
 	companion object {
+		const val INITIAL_CAP = PhysicsProportionsCalibrator.INITIAL_CAP
 		const val MAX_FRAMES = PhysicsProportionsCalibrator.MAX_FRAMES
 		const val MIN_SAMPLE_INTERVAL_NS = PhysicsProportionsCalibrator.MIN_SAMPLE_INTERVAL_NS
 		const val HEARTBEAT_INTERVAL_NS = PhysicsProportionsCalibrator.HEARTBEAT_INTERVAL_NS
@@ -182,8 +183,10 @@ class FirstTimeSetupCalibrator {
 	private var snapUnassignedCount: Int = 0
 	private var snapshotPoolTrackers: List<Tracker> = emptyList()
 
-	// SoA capture buffers (allocated once on start, retained while SOLVED, nulled on apply/cancel/error/shutdown)
+	// SoA capture buffers (allocated dynamically from INITIAL_CAP up to MAX_FRAMES, nulled on apply/cancel/error/shutdown)
 	private var frameCount: Int = 0
+	private var capCapacity: Int = 0
+	private var bufKTotal: Int = 0
 	private var bufTSec: DoubleArray? = null
 	private var bufHmdPos: FloatArray? = null
 	private var bufHmdRot: FloatArray? = null
@@ -326,23 +329,26 @@ class FirstTimeSetupCalibrator {
 
 	private fun allocateBuffers(k: Int) {
 		val kAlloc = max(1, k)
-		bufTSec = DoubleArray(MAX_FRAMES)
-		bufHmdPos = FloatArray(MAX_FRAMES * 3)
-		bufHmdRot = FloatArray(MAX_FRAMES * 4)
-		bufConn = BooleanArray(MAX_FRAMES * kAlloc)
-		bufFresh = BooleanArray(MAX_FRAMES * kAlloc)
-		bufQRaw = FloatArray(MAX_FRAMES * kAlloc * 4)
-		bufARaw = FloatArray(MAX_FRAMES * kAlloc * 3)
-		bufHasHandL = BooleanArray(MAX_FRAMES)
-		bufHasHandRotL = BooleanArray(MAX_FRAMES)
-		bufHandPosL = FloatArray(MAX_FRAMES * 3)
-		bufHandRotL = FloatArray(MAX_FRAMES * 4)
-		bufHandNeedResetL = BooleanArray(MAX_FRAMES)
-		bufHasHandR = BooleanArray(MAX_FRAMES)
-		bufHasHandRotR = BooleanArray(MAX_FRAMES)
-		bufHandPosR = FloatArray(MAX_FRAMES * 3)
-		bufHandRotR = FloatArray(MAX_FRAMES * 4)
-		bufHandNeedResetR = BooleanArray(MAX_FRAMES)
+		val cap = INITIAL_CAP
+		bufKTotal = kAlloc
+		capCapacity = cap
+		bufTSec = DoubleArray(cap)
+		bufHmdPos = FloatArray(cap * 3)
+		bufHmdRot = FloatArray(cap * 4)
+		bufConn = BooleanArray(cap * kAlloc)
+		bufFresh = BooleanArray(cap * kAlloc)
+		bufQRaw = FloatArray(cap * kAlloc * 4)
+		bufARaw = FloatArray(cap * kAlloc * 3)
+		bufHasHandL = BooleanArray(cap)
+		bufHasHandRotL = BooleanArray(cap)
+		bufHandPosL = FloatArray(cap * 3)
+		bufHandRotL = FloatArray(cap * 4)
+		bufHandNeedResetL = BooleanArray(cap)
+		bufHasHandR = BooleanArray(cap)
+		bufHasHandRotR = BooleanArray(cap)
+		bufHandPosR = FloatArray(cap * 3)
+		bufHandRotR = FloatArray(cap * 4)
+		bufHandNeedResetR = BooleanArray(cap)
 
 		prevTickTrackerNs = LongArray(kAlloc)
 		liveCurRawMats = DoubleArray(kAlloc * 9)
@@ -350,8 +356,37 @@ class FirstTimeSetupCalibrator {
 		liveRefRawMats = DoubleArray(kAlloc * 9)
 	}
 
+	private fun ensureCaptureCapacity(needed: Int) {
+		if (needed <= capCapacity) return
+		val newCap = kotlin.math.min(
+			MAX_FRAMES,
+			max(needed, capCapacity + max(INITIAL_CAP, capCapacity / 2)),
+		)
+		val kAlloc = max(1, bufKTotal)
+		bufTSec = bufTSec!!.copyOf(newCap)
+		bufHmdPos = bufHmdPos!!.copyOf(newCap * 3)
+		bufHmdRot = bufHmdRot!!.copyOf(newCap * 4)
+		bufConn = bufConn!!.copyOf(newCap * kAlloc)
+		bufFresh = bufFresh!!.copyOf(newCap * kAlloc)
+		bufQRaw = bufQRaw!!.copyOf(newCap * kAlloc * 4)
+		bufARaw = bufARaw!!.copyOf(newCap * kAlloc * 3)
+		bufHasHandL = bufHasHandL!!.copyOf(newCap)
+		bufHasHandRotL = bufHasHandRotL!!.copyOf(newCap)
+		bufHandPosL = bufHandPosL!!.copyOf(newCap * 3)
+		bufHandRotL = bufHandRotL!!.copyOf(newCap * 4)
+		bufHandNeedResetL = bufHandNeedResetL!!.copyOf(newCap)
+		bufHasHandR = bufHasHandR!!.copyOf(newCap)
+		bufHasHandRotR = bufHasHandRotR!!.copyOf(newCap)
+		bufHandPosR = bufHandPosR!!.copyOf(newCap * 3)
+		bufHandRotR = bufHandRotR!!.copyOf(newCap * 4)
+		bufHandNeedResetR = bufHandNeedResetR!!.copyOf(newCap)
+		capCapacity = newCap
+	}
+
 	private fun releaseCaptureFrames() {
 		frameCount = 0
+		capCapacity = 0
+		bufKTotal = 0
 		bufTSec = null
 		bufHmdPos = null
 		bufHmdRot = null
@@ -521,6 +556,7 @@ class FirstTimeSetupCalibrator {
 		lastElapsedSec = tS
 
 		val idx = frameCount
+		if (idx >= capCapacity) ensureCaptureCapacity(idx + 1)
 		bufTSec!![idx] = tS
 
 		val phOff = idx * 3
@@ -785,6 +821,7 @@ class FirstTimeSetupCalibrator {
 					floorY = floorY,
 					uNom = uNom,
 					usingLearnedU = false,
+					runAssignedSwaps = false,
 				)
 
 				val mappings = buildUnassignedMappings(autoId, assignedApplied = false)
@@ -858,12 +895,12 @@ class FirstTimeSetupCalibrator {
 				floorY = floorY,
 				uNom = uNom,
 				usingLearnedU = usingLearnedU,
+				runAssignedSwaps = true,
 			)
 
-			val swapEval = runAssignedSwapCheck(canonicalSlots, floorY)
-			val swapCands = swapEval?.autoId?.swapCandidates ?: prop.swapCandidates
-			val snrLr = swapEval?.autoId?.snrLr ?: 0.0
-			val lrConf = swapEval?.autoId?.lrConfident ?: false
+			val swapCands = prop.swapCandidates
+			val snrLr = prop.swapSnrLr
+			val lrConf = prop.swapLrConfident
 
 			val summary = buildSummaryView(
 				skeleton = skeleton,
@@ -925,227 +962,231 @@ class FirstTimeSetupCalibrator {
 			return
 		}
 
-		val doSwaps = applySwaps ?: curSummary.defaultApplySwaps
-		val autoId = pendingAutoId
-		val targetSlots = pendingCanonicalSlots.copyOf()
-		val modifiedTrackers = ArrayList<Tracker>(kTotal)
+		try {
+			val doSwaps = applySwaps ?: curSummary.defaultApplySwaps
+			val autoId = pendingAutoId
+			val targetSlots = pendingCanonicalSlots.copyOf()
+			val modifiedTrackers = ArrayList<Tracker>(kTotal)
 
-		if (autoId != null) {
-			// Mixed or blind unassigned mode
-			val finalAssign = IntArray(kTotal) { -1 }
-			val occupiedByKeptPre = BooleanArray(IkDefaults.NUM_IMUS)
+			if (autoId != null) {
+				// Mixed or blind unassigned mode
+				val finalAssign = IntArray(kTotal) { -1 }
+				val occupiedByKeptPre = BooleanArray(IkDefaults.NUM_IMUS)
 
-			if (doSwaps) {
-				// Apply confident pre-assigned corrections and assign unassigned trackers
-				for (bi in 0 until kTotal) {
-					val initR = initialSlots[bi]
-					val predR = autoId.predictedRoles[bi]
-					val tier = autoId.boneTiers[bi]
-					if (initR >= 0) {
-						val usePred = isConfidentRoleDisagreement(initR, predR, autoId)
-						finalAssign[bi] = if (usePred) predR else initR
-						occupiedByKeptPre[finalAssign[bi]] = true
-					} else {
-						val canAssign = isTorsoTier(tier) || autoId.lrConfident || doSwaps
-						if (canAssign) {
-							finalAssign[bi] = predR
-						}
-					}
-				}
-				// Guard against collisions if one pre-assigned tracker kept initR on non-confident L/R
-				val usedMask = BooleanArray(IkDefaults.NUM_IMUS)
-				for (bi in 0 until kTotal) {
-					val s = finalAssign[bi]
-					if (initSlotKept(bi, s)) {
-						usedMask[s] = true
-					}
-				}
-				for (bi in 0 until kTotal) {
-					if (initialSlots[bi] >= 0 && !initSlotKept(bi, finalAssign[bi])) {
-						val s = finalAssign[bi]
-						if (s >= 0 && usedMask[s]) {
-							finalAssign[bi] = initialSlots[bi]
-						}
-						if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
-					}
-				}
-				for (bi in 0 until kTotal) {
-					if (initialSlots[bi] < 0) {
-						val s = finalAssign[bi]
-						if (s >= 0 && usedMask[s]) {
-							finalAssign[bi] = findFreeRoleForTier(autoId.boneTiers[bi], usedMask)
-						}
-						if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
-					}
-				}
-			} else {
-				// Keep all pre-assigned trackers at their initial slots; assign confident unassigned trackers
-				val usedMask = BooleanArray(IkDefaults.NUM_IMUS)
-				for (bi in 0 until kTotal) {
-					if (initialSlots[bi] >= 0) {
-						finalAssign[bi] = initialSlots[bi]
-						usedMask[initialSlots[bi]] = true
-					}
-				}
-				for (bi in 0 until kTotal) {
-					if (initialSlots[bi] < 0) {
+				if (doSwaps) {
+					// Apply confident pre-assigned corrections and assign unassigned trackers
+					for (bi in 0 until kTotal) {
+						val initR = initialSlots[bi]
+						val predR = autoId.predictedRoles[bi]
 						val tier = autoId.boneTiers[bi]
-						val canAssign = isTorsoTier(tier) || autoId.lrConfident
-						if (canAssign) {
-							var s = autoId.predictedRoles[bi]
-							if (usedMask[s]) {
-								s = findFreeRoleForTier(tier, usedMask)
+						if (initR >= 0) {
+							val usePred = isConfidentRoleDisagreement(initR, predR, autoId)
+							finalAssign[bi] = if (usePred) predR else initR
+							occupiedByKeptPre[finalAssign[bi]] = true
+						} else {
+							val canAssign = isTorsoTier(tier) || autoId.lrConfident || doSwaps
+							if (canAssign) {
+								finalAssign[bi] = predR
 							}
-							finalAssign[bi] = s
-							if (s >= 0) usedMask[s] = true
+						}
+					}
+					// Guard against collisions if one pre-assigned tracker kept initR on non-confident L/R
+					val usedMask = BooleanArray(IkDefaults.NUM_IMUS)
+					for (bi in 0 until kTotal) {
+						val s = finalAssign[bi]
+						if (initSlotKept(bi, s)) {
+							usedMask[s] = true
+						}
+					}
+					for (bi in 0 until kTotal) {
+						if (initialSlots[bi] >= 0 && !initSlotKept(bi, finalAssign[bi])) {
+							val s = finalAssign[bi]
+							if (s >= 0 && usedMask[s]) {
+								finalAssign[bi] = initialSlots[bi]
+							}
+							if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
+						}
+					}
+					for (bi in 0 until kTotal) {
+						if (initialSlots[bi] < 0) {
+							val s = finalAssign[bi]
+							if (s >= 0 && usedMask[s]) {
+								finalAssign[bi] = findFreeRoleForTier(autoId.boneTiers[bi], usedMask)
+							}
+							if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
+						}
+					}
+				} else {
+					// Keep all pre-assigned trackers at their initial slots; assign confident unassigned trackers
+					val usedMask = BooleanArray(IkDefaults.NUM_IMUS)
+					for (bi in 0 until kTotal) {
+						if (initialSlots[bi] >= 0) {
+							finalAssign[bi] = initialSlots[bi]
+							usedMask[initialSlots[bi]] = true
+						}
+					}
+					for (bi in 0 until kTotal) {
+						if (initialSlots[bi] < 0) {
+							val tier = autoId.boneTiers[bi]
+							val canAssign = isTorsoTier(tier) || autoId.lrConfident
+							if (canAssign) {
+								var s = autoId.predictedRoles[bi]
+								if (usedMask[s]) {
+									s = findFreeRoleForTier(tier, usedMask)
+								}
+								finalAssign[bi] = s
+								if (s >= 0) usedMask[s] = true
+							}
 						}
 					}
 				}
-			}
 
-			for (bi in 0 until kTotal) {
-				val target = finalAssign[bi]
-				val tr = capturedTrackers[bi]
-				if (target >= 0 && target != initialSlots[bi]) {
-					tr.trackerPosition = trackerPositionForSlot(target)
-					modifiedTrackers.add(tr)
-				}
-				targetSlots[bi] = if (target >= 0) target else pendingCanonicalSlots[bi]
-			}
-		} else {
-			// All IMUs already assigned
-			for (bi in 0 until kTotal) {
-				targetSlots[bi] = initialSlots[bi]
-			}
-			if (doSwaps && pendingSwapCandidates.isNotEmpty()) {
-				val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
-				var legHalfSwapped = false
-				for (i in 0 until pendingSwapCandidates.size) {
-					val cand = pendingSwapCandidates[i]
-					val ra = cand.roleA
-					val rb = cand.roleB
-					if (ra !in 0 until IkDefaults.NUM_IMUS || rb !in 0 until IkDefaults.NUM_IMUS) continue
-					if (swappedSlot[ra] || swappedSlot[rb]) continue
-					val isSingleLegPair = (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) ||
-						(ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN)
-					if (isSingleLegPair && legHalfSwapped && !cand.reason.startsWith("Paired full-leg")) {
-						continue
+				for (bi in 0 until kTotal) {
+					val target = finalAssign[bi]
+					val tr = capturedTrackers[bi]
+					if (target >= 0 && target != initialSlots[bi]) {
+						tr.trackerPosition = trackerPositionForSlot(target)
+						modifiedTrackers.add(tr)
 					}
-					val biA = targetSlots.indexOfFirst { it == ra }
-					val biB = targetSlots.indexOfFirst { it == rb }
-					if (biA < 0 || biB < 0 || biA == biB) continue
-					val trA = capturedTrackers[biA]
-					val trB = capturedTrackers[biB]
-					val posA = trA.trackerPosition
-					val posB = trB.trackerPosition
-					trA.trackerPosition = posB
-					trB.trackerPosition = posA
-					targetSlots[biA] = rb
-					targetSlots[biB] = ra
-					swappedSlot[ra] = true
-					swappedSlot[rb] = true
-					if (isSingleLegPair) legHalfSwapped = true
-					modifiedTrackers.add(trA)
-					modifiedTrackers.add(trB)
+					targetSlots[bi] = if (target >= 0) target else pendingCanonicalSlots[bi]
 				}
-			}
-		}
-
-		// Sync skeleton synchronously and persist tracker assignments if VRServer is active
-		if (modifiedTrackers.isNotEmpty()) {
-			val srv = skeleton.humanPoseManager.server
-			val fb = skeleton.highRateRecorder.fallbackTrackersOverride
-			val syncList = srv?.allTrackers
-				?: fb
-				?: collectAllTrackersForSync(skeleton, snapshotPoolTrackers)
-			skeleton.setTrackersFromList(syncList)
-			if (srv != null) {
-				for (i in 0 until modifiedTrackers.size) {
-					val tr = modifiedTrackers[i]
-					srv.humanPoseManager.trackerUpdated(tr)
-					srv.configManager.vrConfig.writeTrackerConfig(tr)
-				}
-				srv.refreshTrackersDriftCompensationEnabled()
-				srv.configManager.saveConfig()
-				srv.updateSkeletonModel()
-			}
-		}
-
-		// Re-solve proportions + mounting + zpSVF4 warm-start whenever slots changed from stop's canonical order
-		val needReSolve = (modifiedTrackers.isNotEmpty() && !targetSlots.contentEquals(pendingCanonicalSlots))
-		val effectiveCal: PhysicsProportionsCalibrator
-		val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
-		if (needReSolve) {
-			if (bufTSec == null || frameCount <= 0) {
-				lastError = "Capture buffers unavailable for re-solve."
-				captureState = SetupState.ERROR
-				clearPendingSolve()
-				releaseCaptureFrames()
-				return
-			}
-			val floorY = skeleton.legTweaks.floorLevel.toDouble()
-			val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = false)
-			val reCal = PhysicsProportionsCalibrator()
-			val reProp = solveWithSlotMapping(
-				propCal = reCal,
-				skeleton = skeleton,
-				slotMapping = targetSlots,
-				floorY = floorY,
-				uNom = uNom,
-				usingLearnedU = false,
-			)
-			if (!reProp.ok) {
-				lastError = reProp.message
-				lastSummary = buildSummaryView(
-					skeleton = skeleton,
-					prop = reProp,
-					canonicalSlots = targetSlots,
-					unassignedMappings = buildMappingsAfterApply(autoId),
-					swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
-					snrLr = curSummary.snrLr,
-					lrConfident = curSummary.lrConfident,
-					extraMsg = null,
-				)
-				captureState = SetupState.ERROR
-				clearPendingSolve()
-				releaseCaptureFrames()
-				return
-			}
-			effectiveCal = reCal
-			effectiveProp = reProp
-		} else {
-			effectiveCal = curCal
-			effectiveProp = curProp
-		}
-
-		val warmStart = effectiveProp.solvedStrapWarmStart
-		val applied = effectiveCal.applyLastProposal(skeleton, applyMounting = applyMounting)
-		if (applied) {
-			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-			if (applyMounting && effectiveProp.mountingAvailable) {
-				if (warmStart != null && warmStart.isNotEmpty()) {
-					trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-				}
-				onMountingApplied()
 			} else {
-				onNoMountingApplied()
+				// All IMUs already assigned
+				for (bi in 0 until kTotal) {
+					targetSlots[bi] = initialSlots[bi]
+				}
+				if (doSwaps && pendingSwapCandidates.isNotEmpty()) {
+					val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
+					var legHalfSwapped = false
+					for (i in 0 until pendingSwapCandidates.size) {
+						val cand = pendingSwapCandidates[i]
+						val ra = cand.roleA
+						val rb = cand.roleB
+						if (ra !in 0 until IkDefaults.NUM_IMUS || rb !in 0 until IkDefaults.NUM_IMUS) continue
+						if (swappedSlot[ra] || swappedSlot[rb]) continue
+						val isSingleLegPair = (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) ||
+							(ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN)
+						if (isSingleLegPair && legHalfSwapped && !cand.reason.startsWith("Paired full-leg")) {
+							continue
+						}
+						val biA = targetSlots.indexOfFirst { it == ra }
+						val biB = targetSlots.indexOfFirst { it == rb }
+						if (biA < 0 || biB < 0 || biA == biB) continue
+						val trA = capturedTrackers[biA]
+						val trB = capturedTrackers[biB]
+						val posA = trA.trackerPosition
+						val posB = trB.trackerPosition
+						trA.trackerPosition = posB
+						trB.trackerPosition = posA
+						targetSlots[biA] = rb
+						targetSlots[biB] = ra
+						swappedSlot[ra] = true
+						swappedSlot[rb] = true
+						if (isSingleLegPair) legHalfSwapped = true
+						modifiedTrackers.add(trA)
+						modifiedTrackers.add(trB)
+					}
+				}
 			}
-		}
 
-		lastSummary = buildSummaryView(
-			skeleton = skeleton,
-			prop = effectiveProp,
-			canonicalSlots = targetSlots,
-			unassignedMappings = buildMappingsAfterApply(autoId),
-			swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
-			snrLr = curSummary.snrLr,
-			lrConfident = curSummary.lrConfident,
-			extraMsg = curSummary.message.takeIf { !curSummary.lrConfident && autoId != null && !doSwaps },
-		)
-		lastError = null
-		clearPendingSolve()
-		releaseCaptureFrames()
-		captureState = SetupState.IDLE
+			// Sync skeleton synchronously and persist tracker assignments if VRServer is active
+			if (modifiedTrackers.isNotEmpty()) {
+				val srv = skeleton.humanPoseManager.server
+				val fb = skeleton.highRateRecorder.fallbackTrackersOverride
+				val syncList = srv?.allTrackers
+					?: fb
+					?: collectAllTrackersForSync(skeleton, snapshotPoolTrackers)
+				skeleton.setTrackersFromList(syncList)
+				if (srv != null) {
+					for (i in 0 until modifiedTrackers.size) {
+						val tr = modifiedTrackers[i]
+						srv.humanPoseManager.trackerUpdated(tr)
+						srv.configManager.vrConfig.writeTrackerConfig(tr)
+					}
+					srv.refreshTrackersDriftCompensationEnabled()
+					srv.configManager.saveConfig()
+					srv.updateSkeletonModel()
+				}
+			}
+
+			// Re-solve proportions + mounting + zpSVF4 warm-start whenever slots changed from stop's canonical order
+			val needReSolve = (modifiedTrackers.isNotEmpty() && !targetSlots.contentEquals(pendingCanonicalSlots))
+			val effectiveCal: PhysicsProportionsCalibrator
+			val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
+			if (needReSolve) {
+				if (bufTSec == null || frameCount <= 0) {
+					lastError = "Capture buffers unavailable for re-solve."
+					captureState = SetupState.ERROR
+					return
+				}
+				val floorY = skeleton.legTweaks.floorLevel.toDouble()
+				val uNom = buildUNomPriors(trackerPositionEstimator, useLearned = false)
+				val reCal = PhysicsProportionsCalibrator()
+				val reProp = solveWithSlotMapping(
+					propCal = reCal,
+					skeleton = skeleton,
+					slotMapping = targetSlots,
+					floorY = floorY,
+					uNom = uNom,
+					usingLearnedU = false,
+					runAssignedSwaps = false,
+				)
+				if (!reProp.ok) {
+					lastError = reProp.message
+					lastSummary = buildSummaryView(
+						skeleton = skeleton,
+						prop = reProp,
+						canonicalSlots = targetSlots,
+						unassignedMappings = buildMappingsAfterApply(autoId),
+						swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
+						snrLr = curSummary.snrLr,
+						lrConfident = curSummary.lrConfident,
+						extraMsg = null,
+					)
+					captureState = SetupState.ERROR
+					return
+				}
+				effectiveCal = reCal
+				effectiveProp = reProp
+			} else {
+				effectiveCal = curCal
+				effectiveProp = curProp
+			}
+
+			val warmStart = effectiveProp.solvedStrapWarmStart
+			val applied = effectiveCal.applyLastProposal(skeleton, applyMounting = applyMounting)
+			if (applied) {
+				trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
+				if (applyMounting && effectiveProp.mountingAvailable) {
+					if (warmStart != null && warmStart.isNotEmpty()) {
+						trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+					}
+					onMountingApplied()
+				} else {
+					onNoMountingApplied()
+				}
+			}
+
+			lastSummary = buildSummaryView(
+				skeleton = skeleton,
+				prop = effectiveProp,
+				canonicalSlots = targetSlots,
+				unassignedMappings = buildMappingsAfterApply(autoId),
+				swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
+				snrLr = curSummary.snrLr,
+				lrConfident = curSummary.lrConfident,
+				extraMsg = curSummary.message.takeIf { !curSummary.lrConfident && autoId != null && !doSwaps },
+			)
+			lastError = null
+			captureState = SetupState.IDLE
+		} catch (t: Throwable) {
+			lastError = t.message ?: "First-time setup apply failed (${t.javaClass.simpleName})."
+			captureState = SetupState.ERROR
+			throw t
+		} finally {
+			clearPendingSolve()
+			releaseCaptureFrames()
+		}
 	}
 
 	@Synchronized
@@ -1318,6 +1359,7 @@ class FirstTimeSetupCalibrator {
 		floorY: Double,
 		uNom: Array<DoubleArray>,
 		usingLearnedU: Boolean,
+		runAssignedSwaps: Boolean,
 	): PhysicsProportionsCalibrator.CalibrationProposal {
 		val nFrames = frameCount
 		val tSec = bufTSec!!
@@ -1337,111 +1379,6 @@ class FirstTimeSetupCalibrator {
 		val bPosR = bufHandPosR!!
 		val bRotR = bufHandRotR!!
 		val bNeedR = bufHandNeedResetR!!
-
-		val qTmp = FloatArray(IkDefaults.NUM_IMUS * 4)
-		val aTmp = FloatArray(IkDefaults.NUM_IMUS * 3)
-		val lPosTmp = DoubleArray(3)
-		val rPosTmp = DoubleArray(3)
-
-		propCal.startCapture()
-		for (i in 0 until nFrames) {
-			var connMask = 0
-			var freshMask = 0
-			qTmp.fill(0f)
-			aTmp.fill(0f)
-			for (s in 0 until IkDefaults.NUM_IMUS) {
-				qTmp[s * 4 + 3] = 1f
-			}
-			for (bi in 0 until kTotal) {
-				val slot = slotMapping[bi]
-				if (slot !in 0 until IkDefaults.NUM_IMUS) continue
-				val srcIdx = i * kTotal + bi
-				if (bConn[srcIdx]) {
-					connMask = connMask or (1 shl slot)
-					if (bFresh[srcIdx]) {
-						freshMask = freshMask or (1 shl slot)
-					}
-					val qo = srcIdx * 4
-					qTmp[slot * 4 + 0] = bQ[qo + 0]
-					qTmp[slot * 4 + 1] = bQ[qo + 1]
-					qTmp[slot * 4 + 2] = bQ[qo + 2]
-					qTmp[slot * 4 + 3] = bQ[qo + 3]
-					val ao = srcIdx * 3
-					aTmp[slot * 3 + 0] = bA[ao + 0]
-					aTmp[slot * 3 + 1] = bA[ao + 1]
-					aTmp[slot * 3 + 2] = bA[ao + 2]
-				}
-			}
-
-			val po = i * 3
-			val ro = i * 4
-			val qH = Quaternion(hmdR[ro + 3], hmdR[ro + 0], hmdR[ro + 1], hmdR[ro + 2])
-			val hasL = bHasL[i]
-			val hasR = bHasR[i]
-			if (hasL) {
-				lPosTmp[0] = bPosL[po + 0].toDouble()
-				lPosTmp[1] = bPosL[po + 1].toDouble()
-				lPosTmp[2] = bPosL[po + 2].toDouble()
-			}
-			if (hasR) {
-				rPosTmp[0] = bPosR[po + 0].toDouble()
-				rPosTmp[1] = bPosR[po + 1].toDouble()
-				rPosTmp[2] = bPosR[po + 2].toDouble()
-			}
-			val qHandL = if (hasL && bHasRotL[i]) {
-				Quaternion(bRotL[ro + 3], bRotL[ro + 0], bRotL[ro + 1], bRotL[ro + 2])
-			} else {
-				Quaternion.IDENTITY
-			}
-			val qHandR = if (hasR && bHasRotR[i]) {
-				Quaternion(bRotR[ro + 3], bRotR[ro + 0], bRotR[ro + 1], bRotR[ro + 2])
-			} else {
-				Quaternion.IDENTITY
-			}
-
-			propCal.addDirectSampleV2(
-				tS = tSec[i],
-				connectedMask = connMask,
-				phX = hmdP[po + 0].toDouble(),
-				phY = hmdP[po + 1].toDouble(),
-				phZ = hmdP[po + 2].toDouble(),
-				qH = qH,
-				qRaw9x4 = qTmp,
-				aRaw9x3 = aTmp,
-				freshMask = freshMask,
-				hasHandL = hasL,
-				handPosL = lPosTmp,
-				qHandL = qHandL,
-				handRawNeedResetL = bNeedL[i],
-				hasHandR = hasR,
-				handPosR = rPosTmp,
-				qHandR = qHandR,
-				handRawNeedResetR = bNeedR[i],
-				armsMode = pendingArmsMode,
-				hasHandRotL = if (hasL) bHasRotL[i] else false,
-				hasHandRotR = if (hasR) bHasRotR[i] else false,
-			)
-		}
-		return propCal.stopAndSolve(
-			hpm = skeleton.humanPoseManager,
-			yFloorM = floorY,
-			uNomPriors = uNom,
-			usingLearnedU = usingLearnedU,
-		)
-	}
-
-	private fun runAssignedSwapCheck(
-		slotMapping: IntArray,
-		floorY: Double,
-	): BlindTrackerAutoId.SwapEvalResult? {
-		val nFrames = frameCount
-		val tSec = bufTSec ?: return null
-		val hmdP = bufHmdPos ?: return null
-		val hmdR = bufHmdRot ?: return null
-		val bConn = bufConn ?: return null
-		val bFresh = bufFresh ?: return null
-		val bQ = bufQRaw ?: return null
-		val bA = bufARaw ?: return null
 
 		val connMaskArr = IntArray(nFrames)
 		val freshMaskArr = IntArray(nFrames)
@@ -1477,20 +1414,35 @@ class FirstTimeSetupCalibrator {
 			freshMaskArr[i] = fm
 		}
 
-		return BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
-			n = nFrames,
+		return propCal.solveFromCanonicalArrays(
+			nFrames = nFrames,
 			tSec = tSec,
-			ph = hmdP,
-			hmdRot = hmdR,
-			connMask = connMaskArr,
-			freshMask = freshMaskArr,
-			qRaw = qCanon,
-			aRaw = aCanon,
-			hasHandL = bufHasHandL,
-			handPosL = bufHandPosL,
-			hasHandR = bufHasHandR,
-			handPosR = bufHandPosR,
+			hmdPosArr = hmdP,
+			hmdRotArr = hmdR,
+			connMaskArr = connMaskArr,
+			freshMaskArr = freshMaskArr,
+			hasRawImu = true,
+			qRawArr = qCanon,
+			aRawArr = aCanon,
+			rDirArr = null,
+			hasHandLArr = bHasL,
+			hasHandRotLArr = bHasRotL,
+			handPosLArr = bPosL,
+			handRotLArr = bRotL,
+			handNeedRstLArr = bNeedL,
+			hasHandRArr = bHasR,
+			hasHandRotRArr = bHasRotR,
+			handPosRArr = bPosR,
+			handRotRArr = bRotR,
+			handNeedRstRArr = bNeedR,
+			armsCopy = Array(IkDefaults.NUM_IMUS) { pendingArmsMode },
+			hpm = skeleton.humanPoseManager,
 			yFloorM = floorY,
+			uNomPriors = uNom,
+			usingLearnedU = usingLearnedU,
+			liveHeadTurnCount = liveHeadTurnFrames,
+			liveSquatBendCount = liveSquatBendFrames,
+			runAssignedSwaps = runAssignedSwaps,
 		)
 	}
 
