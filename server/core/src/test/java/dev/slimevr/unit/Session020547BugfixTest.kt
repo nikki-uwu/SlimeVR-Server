@@ -21,8 +21,6 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.cos
@@ -34,8 +32,6 @@ class Session020547BugfixTest {
 		private val REC_020547 = File(
 			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_020547.slimebin",
 		)
-		private const val HEADER_BYTES = 32
-		private const val REC_BYTES = 776
 
 		private val NIKKI_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.14266f,
@@ -215,10 +211,8 @@ class Session020547BugfixTest {
 	fun testFix3_ContinuousMountingReal020547Stays9of9AndStandingArmRaisesVs3dCircles() {
 		// Part A: Real rec_2026-11-25_020547.slimebin (squats + arm raises -> 3D circles -> walk)
 		assumeTrue(REC_020547.exists(), "Local recording not present: ${REC_020547.path}")
-		val bytes = REC_020547.readBytes()
-		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val nTotal = (bytes.size - HEADER_BYTES) / REC_BYTES
-		val t0Ns = bb.getLong(HEADER_BYTES)
+		val sl = SlimebinTestCache.loadSlice(REC_020547, 0.0, Double.POSITIVE_INFINITY, stride = 1)
+		val t0Ns = 1_000_000_000L
 
 		val (skelReal, tReal) = makeFullSkeleton(allowReset = true)
 		val imuPosOrder = FULL_9_IMU_PLUS_HEAD.drop(1)
@@ -228,28 +222,32 @@ class Session020547BugfixTest {
 		var readyAt35 = 0
 		var readyAt45 = 0
 		var readyAtEnd = 0
-		for (i in 0 until nTotal) {
-			val base = HEADER_BYTES + i * REC_BYTES
-			val tsNs = bb.getLong(base)
-			val tSec = (tsNs - t0Ns) * 1e-9
-			tReal[TrackerPosition.HEAD]!!.position = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
-			tReal[TrackerPosition.HEAD]!!.setRotation(
-				Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit(),
-			)
-			for (j in 0 until 9) {
-				val o = base + 120 + j * 48
-				tReal[imuPosOrder[j]]!!.setRotation(
-					Quaternion(bb.getFloat(o + 12), bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8)).unit(),
-				)
-				tReal[imuPosOrder[j]]!!.setAcceleration(
-					Vector3(bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40)),
-				)
+		try {
+			for (i in sl.t.indices) {
+				val tSec = sl.t[i]
+				val tsNs = t0Ns + (tSec * 1e9).toLong()
+				tReal[TrackerPosition.HEAD]!!.position = sl.pHmd[i]
+				tReal[TrackerPosition.HEAD]!!.setRotation(sl.qHmd[i])
+				val qr = sl.qRawFlat[i]
+				val ar = sl.aRawFlat[i]
+				for (j in 0 until 9) {
+					val qo = j * 4
+					val ao = j * 3
+					tReal[imuPosOrder[j]]!!.setRotation(
+						Quaternion(qr[qo + 3], qr[qo + 0], qr[qo + 1], qr[qo + 2]).unit(),
+					)
+					tReal[imuPosOrder[j]]!!.setAcceleration(
+						Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2]),
+					)
+				}
+				calReal.tickFromSkeleton(skelReal, tsNs)
+				val rCnt = calReal.snapshot().confidentCount
+				if (tSec in 34.9..35.1) readyAt35 = rCnt
+				if (tSec in 44.9..45.1) readyAt45 = rCnt
+				readyAtEnd = rCnt
 			}
-			calReal.tickFromSkeleton(skelReal, tsNs)
-			val rCnt = calReal.snapshot().confidentCount
-			if (tSec in 34.9..35.1) readyAt35 = rCnt
-			if (tSec in 44.9..45.1) readyAt45 = rCnt
-			readyAtEnd = rCnt
+		} finally {
+			skelReal.ikHeadingManager.shutdown()
 		}
 		val resReal = calReal.stopAndSolve()
 		val confCount = resReal.confident.count { it }

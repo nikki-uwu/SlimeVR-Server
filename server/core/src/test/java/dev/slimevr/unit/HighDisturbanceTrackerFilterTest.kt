@@ -21,9 +21,6 @@ import org.junit.jupiter.api.Test
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
@@ -38,8 +35,6 @@ class HighDisturbanceTrackerFilterTest {
 
 	companion object {
 		private const val RAD_TO_DEG = 180.0 / PI
-		private const val SLIMEBIN_HEADER_BYTES = 32L
-		private const val SLIMEBIN_REC_BYTES = 776
 
 		private val FILE_231106 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_231106.slimebin",
@@ -127,74 +122,30 @@ class HighDisturbanceTrackerFilterTest {
 			val hmdFresh: BooleanArray,
 		)
 
-		private fun loadSlimebinFreshAndAge(
-			file: File,
-			tStartS: Double,
-			tEndS: Double,
-			stride: Int = 1,
-		): FreshAgeSlice {
-			RandomAccessFile(file, "r").use { raf ->
-				val fileLen = raf.length()
-				val nTotal = ((fileLen - SLIMEBIN_HEADER_BYTES) / SLIMEBIN_REC_BYTES).toInt()
-				val tsBuf = ByteArray(8)
-				val tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN)
-
-				fun readTsNs(recIdx: Int): Long {
-					raf.seek(SLIMEBIN_HEADER_BYTES + recIdx.toLong() * SLIMEBIN_REC_BYTES)
-					raf.readFully(tsBuf)
-					return tsBb.getLong(0)
-				}
-
-				val t0Ns = readTsNs(0)
-				val targetStartNs = t0Ns + (tStartS * 1e9).toLong()
-				val targetEndNs = t0Ns + (tEndS * 1e9).toLong()
-
-				fun lowerBound(targetNs: Long): Int {
-					var lo = 0
-					var hi = nTotal
-					while (lo < hi) {
-						val mid = (lo + hi) ushr 1
-						if (readTsNs(mid) < targetNs) lo = mid + 1 else hi = mid
-					}
-					return lo
-				}
-
-				val idx0 = lowerBound(targetStartNs).coerceIn(0, nTotal - 1)
-				val idx1 = lowerBound(targetEndNs).coerceIn(idx0 + 1, nTotal)
-				val estCount = ((idx1 - idx0) + stride - 1) / stride
-
-				val freshList = ArrayList<BooleanArray>(estCount)
-				val ageList = ArrayList<DoubleArray>(estCount)
-				val hmdList = ArrayList<Boolean>(estCount)
-				val recBuf = ByteArray(SLIMEBIN_REC_BYTES)
-				val bb = ByteBuffer.wrap(recBuf).order(ByteOrder.LITTLE_ENDIAN)
-
-				var idx = idx0
-				while (idx < idx1) {
-					raf.seek(SLIMEBIN_HEADER_BYTES + idx.toLong() * SLIMEBIN_REC_BYTES)
-					raf.readFully(recBuf)
-					val flags = bb.getInt(16)
-					val hmdConn = (flags and (1 shl 12)) != 0
-					val hAge = bb.getFloat(52).toDouble()
-					hmdList.add(hmdConn && hAge >= -0.5 && hAge <= 50.0)
-					val fr = BooleanArray(9)
-					val ag = DoubleArray(9)
-					for (j in 0 until 9) {
-						val conn = (flags and (1 shl (15 + j))) != 0
-						val age = bb.getFloat(120 + j * 48 + 44).toDouble()
-						fr[j] = conn
-						ag[j] = if (conn) (if (age >= 0.0) age else 0.0) else 1e9
-					}
-					freshList.add(fr)
-					ageList.add(ag)
-					idx += stride
-				}
-				return FreshAgeSlice(
-					fresh = freshList.toTypedArray(),
-					ageMs = ageList.toTypedArray(),
-					hmdFresh = hmdList.toBooleanArray(),
-				)
+		private fun extractFreshAndAge(sl: SlimebinTestCache.SlimebinSlice): FreshAgeSlice {
+			val n = sl.t.size
+			val fresh = Array(n) { k ->
+				val flags = sl.flags[k]
+				BooleanArray(9) { j -> (flags and (1 shl (15 + j))) != 0 }
 			}
+			val ageMs = Array(n) { k ->
+				val src = sl.ageMsFlat[k]
+				val fr = fresh[k]
+				DoubleArray(9) { j ->
+					if (fr[j]) {
+						val age = src[j].toDouble()
+						if (age >= 0.0) age else 0.0
+					} else {
+						1e9
+					}
+				}
+			}
+			val hmdFresh = BooleanArray(n) { k ->
+				val hmdConn = (sl.flags[k] and (1 shl 12)) != 0
+				val hAge = sl.hmdAgeMs[k].toDouble()
+				hmdConn && hAge >= -0.5 && hAge <= 50.0
+			}
+			return FreshAgeSlice(fresh = fresh, ageMs = ageMs, hmdFresh = hmdFresh)
 		}
 
 		private fun flatToQuatArray(flat36: FloatArray): Array<Quaternion> = Array(9) { j ->
@@ -415,10 +366,10 @@ class HighDisturbanceTrackerFilterTest {
 	@Test
 	fun test231106ChestPushAndClean3Parity() {
 		assumeTrue(FILE_231106.exists(), "Local recording missing: ${FILE_231106.path}")
-		val slPush = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 210.0, 440.0, stride = 1)
-		val faPush = loadSlimebinFreshAndAge(FILE_231106, 210.0, 440.0, stride = 1)
-		val slClean3 = Session10HardeningTest.loadSlimebinSlice(FILE_231106, 610.0, 661.0, stride = 1)
-		val faClean3 = loadSlimebinFreshAndAge(FILE_231106, 610.0, 661.0, stride = 1)
+		val slPush = SlimebinTestCache.loadSlice(FILE_231106, 210.0, 440.0, stride = 1)
+		val faPush = extractFreshAndAge(slPush)
+		val slClean3 = SlimebinTestCache.loadSlice(FILE_231106, 610.0, 661.0, stride = 1)
+		val faClean3 = extractFreshAndAge(slClean3)
 
 		val strap = OnlineTrackerPositionEstimator()
 		val guard = HighDisturbanceTrackerFilter()
@@ -559,8 +510,8 @@ class HighDisturbanceTrackerFilterTest {
 		// Train strap on upright walking span [620..900 s] in rc=0
 		val strap = trainStrapOnSlice(FILE_065729, 620.0, 900.0, stride = 2)
 		// Replay full lying/propped/TapDetection range [1170..2210 s] covering P3..P9 + rc=0->1->2
-		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_065729, 1170.0, 2210.0, stride = 1)
-		val fa = loadSlimebinFreshAndAge(FILE_065729, 1170.0, 2210.0, stride = 1)
+		val sl = SlimebinTestCache.loadSlice(FILE_065729, 1170.0, 2210.0, stride = 1)
+		val fa = extractFreshAndAge(sl)
 
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
@@ -616,8 +567,8 @@ class HighDisturbanceTrackerFilterTest {
 	@Test
 	fun test025130ChestPokeAndLthWiggleParity() {
 		assumeTrue(FILE_025130.exists(), "Local recording missing: ${FILE_025130.path}")
-		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_025130, 285.0, 560.0, stride = 1)
-		val fa = loadSlimebinFreshAndAge(FILE_025130, 285.0, 560.0, stride = 1)
+		val sl = SlimebinTestCache.loadSlice(FILE_025130, 285.0, 560.0, stride = 1)
+		val fa = extractFreshAndAge(sl)
 		val strap = trainStrapOnSlice(FILE_025130, 5.0, 248.0)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
@@ -725,8 +676,8 @@ class HighDisturbanceTrackerFilterTest {
 		strap.solveAndCheckGreen()
 		strap.onYawReset()
 
-		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_031027, 815.0, 900.0, stride = 1)
-		val fa = loadSlimebinFreshAndAge(FILE_031027, 815.0, 900.0, stride = 1)
+		val sl = SlimebinTestCache.loadSlice(FILE_031027, 815.0, 900.0, stride = 1)
+		val fa = extractFreshAndAge(sl)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val dBuf = DoubleArray(9)
@@ -784,8 +735,8 @@ class HighDisturbanceTrackerFilterTest {
 	fun test105837CleanWalkZeroLagPassThrough() {
 		assumeTrue(FILE_105837.exists(), "Local recording missing: ${FILE_105837.path}")
 		val strap = trainStrapOnSlice(FILE_105837, 15.0, 115.0)
-		val sl = Session10HardeningTest.loadSlimebinSlice(FILE_105837, 145.0, 266.0, stride = 1)
-		val fa = loadSlimebinFreshAndAge(FILE_105837, 145.0, 266.0, stride = 1)
+		val sl = SlimebinTestCache.loadSlice(FILE_105837, 145.0, 266.0, stride = 1)
+		val fa = extractFreshAndAge(sl)
 		val guard = HighDisturbanceTrackerFilter()
 		val wBuf = DoubleArray(9)
 		val phArr = DoubleArray(3)

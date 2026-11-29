@@ -22,8 +22,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -1188,58 +1186,57 @@ class AnalyticalSmoothSpineTest {
 		}
 
 		// 2. Real 214714 standing bend vs floor-sit damper
-		val bytes = REC_214714.readBytes()
-		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val nTotal = (bytes.size - 32) / 776
-		val t0Ns = bb.getLong(32)
+		val sl214 = SlimebinTestCache.loadSlice(REC_214714, 0.0, 550.0, stride = 3)
 		val (skel214, t214) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
-		skel214.legTweaks.enabled = false
-		skel214.ikHeadingManager.autoHeading.setEnabledState(false)
-		skel214.ikHeadingManager.trackerPositionEstimator.enabled = false
-
 		var minGainBend = 1.0f
 		var minGainFloor = 1.0f
 		var maxBendDeltaDeg = 0.0
-		var prevSec = -1.0
-		var simNs2 = 1_000_000_000L
-		val deltasBuf = FloatArray(12)
+		try {
+			skel214.legTweaks.enabled = false
+			skel214.ikHeadingManager.autoHeading.setEnabledState(false)
+			skel214.ikHeadingManager.trackerPositionEstimator.enabled = false
 
-		for (idx in 0 until nTotal step 3) {
-			val base = 32 + idx * 776
-			val tSec = (bb.getLong(base) - t0Ns) * 1e-9
-			val inSeed = tSec in 186.0..190.0
-			val inBend = tSec in 304.0..316.0
-			val inFloorRise = tSec in 542.0..549.0
-			if (!inSeed && !inBend && !inFloorRise) continue
-			if (prevSec > 0.0 && (tSec - prevSec) > 0.5) {
-				skel214.analyticalSpine.reset()
-			}
-			prevSec = tSec
+			var prevSec = -1.0
+			var simNs2 = 1_000_000_000L
+			val deltasBuf = FloatArray(12)
 
-			t214[TrackerPosition.HEAD]!!.position = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
-			t214[TrackerPosition.HEAD]!!.setRotation(
-				Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit(),
-			)
-			for (j in 0 until 9) {
-				val o = base + 120 + j * 48
-				t214[imuPosOrder[j]]!!.setRotation(
-					Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24)).unit(),
-				)
-			}
-			skel214.analyticalSpine.enabled = false
-			skel214.updatePose()
-			skel214.analyticalSpine.enabled = true
-			skel214.analyticalSpine.update(simNs2)
-			simNs2 += 20_000_000L
+			for (idx in sl214.t.indices) {
+				val tSec = sl214.t[idx]
+				val inSeed = tSec in 186.0..190.0
+				val inBend = tSec in 304.0..316.0
+				val inFloorRise = tSec in 542.0..549.0
+				if (!inSeed && !inBend && !inFloorRise) continue
+				if (prevSec > 0.0 && (tSec - prevSec) > 0.5) {
+					skel214.analyticalSpine.reset()
+				}
+				prevSec = tSec
 
-			skel214.analyticalSpine.copyLatestDeltas(deltasBuf)
-			if (inBend) {
-				minGainBend = min(minGainBend, skel214.analyticalSpine.currentFloorTransitionGain)
-				maxBendDeltaDeg = max(maxBendDeltaDeg, abs(deltasBuf[3].toDouble()) * (180.0 / PI))
+				t214[TrackerPosition.HEAD]!!.position = sl214.pHmd[idx]
+				t214[TrackerPosition.HEAD]!!.setRotation(sl214.qHmd[idx])
+				val qAdj = sl214.qAdjFlat[idx]
+				for (j in 0 until 9) {
+					val o = j * 4
+					t214[imuPosOrder[j]]!!.setRotation(
+						Quaternion(qAdj[o + 3], qAdj[o + 0], qAdj[o + 1], qAdj[o + 2]).unit(),
+					)
+				}
+				skel214.analyticalSpine.enabled = false
+				skel214.updatePose()
+				skel214.analyticalSpine.enabled = true
+				skel214.analyticalSpine.update(simNs2)
+				simNs2 += 20_000_000L
+
+				skel214.analyticalSpine.copyLatestDeltas(deltasBuf)
+				if (inBend) {
+					minGainBend = min(minGainBend, skel214.analyticalSpine.currentFloorTransitionGain)
+					maxBendDeltaDeg = max(maxBendDeltaDeg, abs(deltasBuf[3].toDouble()) * (180.0 / PI))
+				}
+				if (inFloorRise && tSec in 546.5..549.0) {
+					minGainFloor = min(minGainFloor, skel214.analyticalSpine.currentFloorTransitionGain)
+				}
 			}
-			if (inFloorRise && tSec in 546.5..549.0) {
-				minGainFloor = min(minGainFloor, skel214.analyticalSpine.currentFloorTransitionGain)
-			}
+		} finally {
+			skel214.ikHeadingManager.shutdown()
 		}
 
 		val meanSitShiftCm = sumSitShiftCm / sitSlice.t.size
@@ -1260,74 +1257,84 @@ class AnalyticalSmoothSpineTest {
 	fun testP1_PauseTrackingZeroBoneDriftAcrossAutoHeadingAndAnalyticalSpine() {
 		val mode = IkHeadingConfig.SPINE_MODE_ANALYTICAL
 		val (skel, trackers) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
-		skel.legTweaks.enabled = false
-		skel.ikHeadingManager.updateConfigPatch(
-			autoHeadingEnabled = true,
-			rigidSpineIkEnabled = true,
-			spineIkMode = mode,
-		)
-		// Bent pose so BOTH AutoHeading yaw AND Spine IK deltas are non-zero!
-		trackers[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.20f, 0.25f)
-		trackers[TrackerPosition.HEAD]!!.setRotation(pitchX(45.0))
-		trackers[TrackerPosition.HIP]!!.setRotation(pitchX(40.0))
-		trackers[TrackerPosition.WAIST]!!.setRotation(pitchX(55.0))
-		trackers[TrackerPosition.CHEST]!!.setRotation(pitchX(75.0))
-		trackers[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(pitchX(-15.0))
-		trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(pitchX(-15.0))
-		trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(pitchX(10.0))
-		trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(pitchX(10.0))
-		trackers[TrackerPosition.LEFT_UPPER_ARM]!!.setRotation(pitchX(25.0))
-		trackers[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(pitchX(25.0))
+		try {
+			skel.legTweaks.enabled = false
+			skel.ikHeadingManager.updateConfigPatch(
+				autoHeadingEnabled = true,
+				rigidSpineIkEnabled = true,
+				spineIkMode = mode,
+			)
+			// Bent pose so BOTH AutoHeading yaw AND Spine IK deltas are non-zero!
+			trackers[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.20f, 0.25f)
+			trackers[TrackerPosition.HEAD]!!.setRotation(pitchX(45.0))
+			trackers[TrackerPosition.HIP]!!.setRotation(pitchX(40.0))
+			trackers[TrackerPosition.WAIST]!!.setRotation(pitchX(55.0))
+			trackers[TrackerPosition.CHEST]!!.setRotation(pitchX(75.0))
+			trackers[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(pitchX(-15.0))
+			trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(pitchX(-15.0))
+			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(pitchX(10.0))
+			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(pitchX(10.0))
+			trackers[TrackerPosition.LEFT_UPPER_ARM]!!.setRotation(pitchX(25.0))
+			trackers[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(pitchX(25.0))
 
-		val yawDeg = doubleArrayOf(8.0, -6.0, 5.0, 7.0, -5.0, 10.0, -8.0, 4.0, -4.0)
-		skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
-		skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
-
-		// Run 3 active ticks to establish baseline pose
-		repeat(3) { skel.updatePose() }
-
-		val bodyBones = arrayOf(
-			skel.upperChestBone,
-			skel.chestBone,
-			skel.waistBone,
-			skel.hipBone,
-			skel.leftUpperLegBone,
-			skel.rightLowerLegBone,
-			skel.leftFootBone,
-			skel.leftUpperArmBone,
-		)
-
-		// Pause tracking -> freeze body bones! Run 20 consecutive updatePose() ticks.
-		skel.setPauseTracking(true, "AnalyticalSmoothSpineTest")
-		val frozenBodyRots = Array(bodyBones.size) { bodyBones[it].getLocalRotation() }
-
-		// Tick 1 of pause: stock updateHeadTransforms() snaps neckBone to headTracker; body bones stay 100% frozen
-		skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
-		skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
-		skel.updatePose()
-		val frozenNeckRotAfterTick1 = skel.neckBone.getLocalRotation()
-
-		repeat(19) {
-			// Keep applied yaw non-zero to verify it NEVER compounds on paused bones
+			val yawDeg = doubleArrayOf(8.0, -6.0, 5.0, 7.0, -5.0, 10.0, -8.0, 4.0, -4.0)
 			skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
 			skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
-			skel.updatePose()
-		}
 
-		var maxDriftDeg = quatDiffDeg(frozenNeckRotAfterTick1, skel.neckBone.getLocalRotation())
-		assertTrue(
-			maxDriftDeg < 1e-4,
-			"P1 regression ($mode): neckBone drifted $maxDriftDeg deg across paused ticks 1..20!",
-		)
-		for (i in bodyBones.indices) {
-			val drift = quatDiffDeg(frozenBodyRots[i], bodyBones[i].getLocalRotation())
-			maxDriftDeg = max(maxDriftDeg, drift)
-			assertTrue(
-				drift < 1e-4,
-				"P1 regression ($mode): bone ${bodyBones[i].boneType} drifted $drift deg across 20 paused ticks!",
+			// Run 3 active ticks to establish baseline pose
+			var simNs = 1_000_000_000L
+			repeat(3) {
+				skel.updatePose(simNs)
+				simNs += 5_000_000L
+			}
+
+			val bodyBones = arrayOf(
+				skel.upperChestBone,
+				skel.chestBone,
+				skel.waistBone,
+				skel.hipBone,
+				skel.leftUpperLegBone,
+				skel.rightLowerLegBone,
+				skel.leftFootBone,
+				skel.leftUpperArmBone,
 			)
+
+			// Pause tracking -> freeze body bones! Run 20 consecutive updatePose() ticks.
+			skel.setPauseTracking(true, "AnalyticalSmoothSpineTest")
+			val frozenBodyRots = Array(bodyBones.size) { bodyBones[it].getLocalRotation() }
+
+			// Tick 1 of pause: stock updateHeadTransforms() snaps neckBone to headTracker; body bones stay 100% frozen
+			skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
+			skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+			skel.updatePose(simNs)
+			simNs += 5_000_000L
+			val frozenNeckRotAfterTick1 = skel.neckBone.getLocalRotation()
+
+			repeat(19) {
+				// Keep applied yaw non-zero to verify it NEVER compounds on paused bones
+				skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
+				skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+				skel.updatePose(simNs)
+				simNs += 5_000_000L
+			}
+
+			var maxDriftDeg = quatDiffDeg(frozenNeckRotAfterTick1, skel.neckBone.getLocalRotation())
+			assertTrue(
+				maxDriftDeg < 1e-4,
+				"P1 regression ($mode): neckBone drifted $maxDriftDeg deg across paused ticks 1..20!",
+			)
+			for (i in bodyBones.indices) {
+				val drift = quatDiffDeg(frozenBodyRots[i], bodyBones[i].getLocalRotation())
+				maxDriftDeg = max(maxDriftDeg, drift)
+				assertTrue(
+					drift < 1e-4,
+					"P1 regression ($mode): bone ${bodyBones[i].boneType} drifted $drift deg across 20 paused ticks!",
+				)
+			}
+			println("[P1 pauseTracking] mode=$mode: maxBoneDrift=${"%.6f".format(maxDriftDeg)} deg across 20 paused ticks")
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
-		println("[P1 pauseTracking] mode=$mode: maxBoneDrift=${"%.6f".format(maxDriftDeg)} deg across 20 paused ticks")
 	}
 
 	@Test

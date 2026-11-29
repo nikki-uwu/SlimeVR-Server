@@ -83,6 +83,7 @@ class ProtobufBridgeVelocityTest {
 
 		// 2. Subsequent packets WITHOUT vx/vy/vz must clear hasVelocity=false so HmdRecenterGuard never trips VEL_SILENCE_S!
 		val guard = HmdRecenterGuard()
+		var tNs = 1_000_000_000L
 		for (i in 0 until 16) {
 			val noVel = ProtobufMessages.Position.newBuilder()
 				.setTrackerId(7)
@@ -96,13 +97,13 @@ class ProtobufBridgeVelocityTest {
 				.build()
 			bridge.feedPosition(noVel)
 			assertFalse(hmd.hasVelocity, "Omitted velocity must clear stale velocity (hasVelocity=false)")
-			val ev = guard.update(hmd, emptyList(), System.nanoTime())
+			val ev = guard.update(hmd, emptyList(), tNs)
 			assertEquals(
 				HmdRecenterGuard.Event.NONE,
 				ev,
 				"Bridge omitting velocity must never trigger false HMD_LOST after 0.10 s",
 			)
-			Thread.sleep(10)
+			tNs += 10_000_000L
 		}
 		assertFalse(guard.isHmdLost)
 	}

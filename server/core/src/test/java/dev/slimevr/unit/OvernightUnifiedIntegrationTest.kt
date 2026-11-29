@@ -292,6 +292,11 @@ class OvernightUnifiedIntegrationTest {
 			}
 			return MotionSample(n, tSec, ph, qH, pLh, pRh, qRaw, aLocal)
 		}
+
+		private val SYNTH_28_TURN by lazy { buildSynthMotion(durS = 28.0, dt = 0.02, turning = true) }
+		private val SYNTH_26_TURN by lazy { buildSynthMotion(durS = 26.0, dt = 0.02, turning = true) }
+		private val SYNTH_24_NO_TURN by lazy { buildSynthMotion(durS = 24.0, dt = 0.02, turning = false) }
+		private val SYNTH_22_TURN by lazy { buildSynthMotion(durS = 22.0, dt = 0.02, turning = true) }
 	}
 
 	@Test
@@ -486,7 +491,7 @@ class OvernightUnifiedIntegrationTest {
 
 	@Test
 	fun test2_ColdWipeRegressionFixMountingProportionsAndFirstTimeSetupPersistYaml(@TempDir tmpDir: Path) {
-		val seq = buildSynthMotion(durS = 28.0, dt = 0.02, turning = true)
+		val seq = SYNTH_28_TURN
 
 		// Helper to verify 9T and 6T across Auto-Mount, Proportions, and First-Time Setup
 		for (is6T in listOf(false, true)) {
@@ -537,6 +542,7 @@ class OvernightUnifiedIntegrationTest {
 					assertEquals(expectedGreen, mgr.trackerPositionEstimator.nGreenEdges())
 				} finally {
 					mgr.shutdown()
+					skel.ikHeadingManager.shutdown()
 				}
 				val savedCfg = IkHeadingConfigManager(cfgPath).load()
 				assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Auto-Mount stop must persist warm-start offsets to YAML")
@@ -579,6 +585,7 @@ class OvernightUnifiedIntegrationTest {
 					assertEquals(expectedGreen, applied.trackerPositionEstimator.nGreen)
 				} finally {
 					mgr.shutdown()
+					skel.ikHeadingManager.shutdown()
 				}
 				val savedCfg = IkHeadingConfigManager(cfgPath).load()
 				assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Proportions apply must persist warm-start offsets to YAML")
@@ -632,6 +639,7 @@ class OvernightUnifiedIntegrationTest {
 					assertEquals(expectedGreen, mgrReload.trackerPositionEstimator.nGreenEdges())
 				} finally {
 					mgrReload.shutdown()
+					skel.ikHeadingManager.shutdown()
 				}
 			}
 		}
@@ -845,7 +853,7 @@ class OvernightUnifiedIntegrationTest {
 	fun test5_FirstTimeSetupUnassignedAutoIdAndSwapsTrueVsFalse(@TempDir tmpDir: Path) {
 		// Part A: 7 unassigned IMUs with turning + squats -> auto-assigns all 7 + 6/6 GREEN straps
 		run {
-			val seq = buildSynthMotion(durS = 26.0, dt = 0.02, turning = true)
+			val seq = SYNTH_26_TURN
 			val slots7 = intArrayOf(0, 1, 2, 3, 4, 5, 6)
 			val headT = makeHeadTracker()
 			val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
@@ -893,12 +901,13 @@ class OvernightUnifiedIntegrationTest {
 				for (imu in imus) assertFalse(imu.needReset)
 			} finally {
 				mgr.shutdown()
+				skel.ikHeadingManager.shutdown()
 			}
 		}
 
 		// Part B: 7 unassigned IMUs squats-only (turning = false, SNR_LR < 15) -> assigns torso only when applySwaps=null
 		run {
-			val seqSq = buildSynthMotion(durS = 24.0, dt = 0.02, turning = false)
+			val seqSq = SYNTH_24_NO_TURN
 			val headT = makeHeadTracker()
 			val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
 			val all = listOf(headT) + imus.toList()
@@ -932,12 +941,13 @@ class OvernightUnifiedIntegrationTest {
 				assertEquals(null, skel.rightUpperLegTracker)
 			} finally {
 				mgr.shutdown()
+				skel.ikHeadingManager.shutdown()
 			}
 		}
 
 		// Part C: 9 assigned IMUs with L_THIGH <-> R_THIGH swapped: applySwaps=false vs applySwaps=true
 		run {
-			val seq = buildSynthMotion(durS = 28.0, dt = 0.02, turning = true)
+			val seq = SYNTH_28_TURN
 			val headT = makeHeadTracker()
 			val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
 			val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
@@ -1002,6 +1012,7 @@ class OvernightUnifiedIntegrationTest {
 				assertEquals(8, appTrue.trackerPositionEstimator.nGreen)
 			} finally {
 				mgr.shutdown()
+				skel.ikHeadingManager.shutdown()
 			}
 		}
 	}
@@ -1064,7 +1075,7 @@ class OvernightUnifiedIntegrationTest {
 			for (imu in imus) imu.needReset = false
 			mgr.onMountingReset()
 
-			val seq = buildSynthMotion(durS = 26.0, dt = 0.02, turning = true)
+			val seq = SYNTH_26_TURN
 			val tSwapNs = 50_000_000_000L
 			for (i in 0 until seq.n) {
 				headT.position = seq.ph[i]
@@ -1112,6 +1123,7 @@ class OvernightUnifiedIntegrationTest {
 			assertEquals(TrackerPosition.RIGHT_UPPER_LEG, imus[4].trackerPosition)
 		} finally {
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1127,7 +1139,7 @@ class OvernightUnifiedIntegrationTest {
 		skel.highRateRecorder.fallbackTrackersOverride = all
 
 		// 1. Clean 9T FirstTimeSetup (0 unassigned, 0 swaps) releases SoA buffers immediately on stop while apply still succeeds
-		val seq = buildSynthMotion(durS = 22.0, dt = 0.02, turning = true)
+		val seq = SYNTH_22_TURN
 		val mgr = skel.ikHeadingManager
 		val mgrIso = IkHeadingManager(skel, configPath = tmpDir.resolve("iso_cleanup.yml"), startBackgroundWorker = false)
 		try {
@@ -1186,6 +1198,7 @@ class OvernightUnifiedIntegrationTest {
 		} finally {
 			mgrIso.shutdown()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1234,7 +1247,7 @@ class OvernightUnifiedIntegrationTest {
 		}
 
 		// 2. applyMounting = false in Proportions and FirstTimeSetup must NOT load warmStart solved in the unapplied mount frame
-		val seq = buildSynthMotion(durS = 22.0, dt = 0.02, turning = true)
+		val seq = SYNTH_22_TURN
 		val sentinelOffsets = mapOf(
 			"HIP->WAIST" to listOf(0.0, 0.11, 0.0, 0.0, -0.11, 0.0),
 			"WAIST->CHEST" to listOf(0.0, 0.14, 0.0, 0.0, -0.14, 0.0),
@@ -1315,6 +1328,7 @@ class OvernightUnifiedIntegrationTest {
 				}
 			} finally {
 				mgr.shutdown()
+				skel.ikHeadingManager.shutdown()
 			}
 		}
 		runApplyMountingFalseCheck(useFirstTimeSetup = false)

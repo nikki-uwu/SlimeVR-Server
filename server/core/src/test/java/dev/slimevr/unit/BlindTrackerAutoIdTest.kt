@@ -25,10 +25,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
-import java.io.RandomAccessFile
 import java.lang.management.ManagementFactory
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -605,6 +602,8 @@ class BlindTrackerAutoIdTest {
 			Triple(IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST, "HIP<->WAIST"),
 			Triple(IkDefaults.IMU_L_UA, IkDefaults.IMU_R_UA, "L_UA<->R_UA"),
 		)
+		var thighOnlyCands: List<dev.slimevr.tracking.processor.ik.SwapCandidate>? = null
+		var shinOnlyCands: List<dev.slimevr.tracking.processor.ik.SwapCandidate>? = null
 		for ((ra, rb, expectedLabel) in swapPairs) {
 			val swappedSoa = swapSoaRoles(clean9T, ra, rb)
 			val candidates = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
@@ -622,6 +621,8 @@ class BlindTrackerAutoIdTest {
 				handPosR = swappedSoa.handPosR,
 				yFloorM = swappedSoa.yFloorM,
 			)
+			if (expectedLabel == "L_TH<->R_TH") thighOnlyCands = candidates
+			if (expectedLabel == "L_SH<->R_SH") shinOnlyCands = candidates
 			assertTrue(
 				candidates.any { it.roleA == minOf(ra, rb) && it.roleB == maxOf(ra, rb) && it.label == expectedLabel },
 				"Expected $expectedLabel in checkAssignedSwapsFromSoa, got $candidates",
@@ -673,43 +674,12 @@ class BlindTrackerAutoIdTest {
 		)
 
 		// Single-pair leg swap disambiguation: thigh swap must NOT emit L_SH<->R_SH, shin swap must prioritize/solo L_SH<->R_SH
-		val thighOnlySwap = swapSoaRoles(clean9T, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
-		val thighOnlyCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-			n = thighOnlySwap.n,
-			tSec = thighOnlySwap.tSec,
-			ph = thighOnlySwap.ph,
-			hmdRot = thighOnlySwap.hmdRot,
-			connMask = thighOnlySwap.connMask,
-			freshMask = thighOnlySwap.freshMask,
-			qRaw = thighOnlySwap.qRaw9x4,
-			aRaw = thighOnlySwap.aRaw9x3,
-			hasHandL = thighOnlySwap.hasHandL,
-			handPosL = thighOnlySwap.handPosL,
-			hasHandR = thighOnlySwap.hasHandR,
-			handPosR = thighOnlySwap.handPosR,
-		)
 		assertTrue(
-			thighOnlyCands.any { it.label == "L_TH<->R_TH" } && thighOnlyCands.none { it.label == "L_SH<->R_SH" },
+			thighOnlyCands!!.any { it.label == "L_TH<->R_TH" } && thighOnlyCands.none { it.label == "L_SH<->R_SH" },
 			"Single L_TH<->R_TH swap should not emit L_SH<->R_SH: $thighOnlyCands",
 		)
-
-		val shinOnlySwap = swapSoaRoles(clean9T, IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_SHIN)
-		val shinOnlyCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-			n = shinOnlySwap.n,
-			tSec = shinOnlySwap.tSec,
-			ph = shinOnlySwap.ph,
-			hmdRot = shinOnlySwap.hmdRot,
-			connMask = shinOnlySwap.connMask,
-			freshMask = shinOnlySwap.freshMask,
-			qRaw = shinOnlySwap.qRaw9x4,
-			aRaw = shinOnlySwap.aRaw9x3,
-			hasHandL = shinOnlySwap.hasHandL,
-			handPosL = shinOnlySwap.handPosL,
-			hasHandR = shinOnlySwap.hasHandR,
-			handPosR = shinOnlySwap.handPosR,
-		)
 		assertTrue(
-			shinOnlyCands.isNotEmpty() && shinOnlyCands[0].label == "L_SH<->R_SH" && shinOnlyCands.none { it.label == "L_TH<->R_TH" },
+			shinOnlyCands!!.isNotEmpty() && shinOnlyCands[0].label == "L_SH<->R_SH" && shinOnlyCands.none { it.label == "L_TH<->R_TH" },
 			"Single L_SH<->R_SH swap should report L_SH<->R_SH solo: $shinOnlyCands",
 		)
 	}
@@ -922,32 +892,35 @@ class BlindTrackerAutoIdTest {
 		val all = listOf(tHead) + tImus.toList()
 		val hpm = HumanPoseManager(all, mapOf(SkeletonConfigOffsets.HEAD to 0.12f))
 		val skel = HumanSkeleton(hpm, all)
+		try {
+			val cap = buildSynthCapture(seed = 606L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = false)
+			val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+			val monitor = LiveSwapMonitor()
+			val t0Ns = 1_000_000_000L
 
-		val cap = buildSynthCapture(seed = 606L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = false)
-		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
-		val monitor = LiveSwapMonitor()
-		val t0Ns = 1_000_000_000L
-
-		var alert: dev.slimevr.tracking.processor.ik.SwapAlert? = null
-		for (i in 0 until swCap.n) {
-			tHead.position = Vector3(swCap.ph[i * 3 + 0], swCap.ph[i * 3 + 1], swCap.ph[i * 3 + 2])
-			tHead.setRotation(Quaternion(swCap.hmdRot[i * 4 + 3], swCap.hmdRot[i * 4 + 0], swCap.hmdRot[i * 4 + 1], swCap.hmdRot[i * 4 + 2]))
-			for (k in 0 until 9) {
-				val qo = i * 36 + k * 4
-				val ao = i * 27 + k * 3
-				tImus[k].setRotation(Quaternion(swCap.qRaw9x4[qo + 3], swCap.qRaw9x4[qo + 0], swCap.qRaw9x4[qo + 1], swCap.qRaw9x4[qo + 2]))
-				tImus[k].setAcceleration(Vector3(swCap.aRaw9x3[ao + 0], swCap.aRaw9x3[ao + 1], swCap.aRaw9x3[ao + 2]))
+			var alert: dev.slimevr.tracking.processor.ik.SwapAlert? = null
+			for (i in 0 until swCap.n) {
+				tHead.position = Vector3(swCap.ph[i * 3 + 0], swCap.ph[i * 3 + 1], swCap.ph[i * 3 + 2])
+				tHead.setRotation(Quaternion(swCap.hmdRot[i * 4 + 3], swCap.hmdRot[i * 4 + 0], swCap.hmdRot[i * 4 + 1], swCap.hmdRot[i * 4 + 2]))
+				for (k in 0 until 9) {
+					val qo = i * 36 + k * 4
+					val ao = i * 27 + k * 3
+					tImus[k].setRotation(Quaternion(swCap.qRaw9x4[qo + 3], swCap.qRaw9x4[qo + 0], swCap.qRaw9x4[qo + 1], swCap.qRaw9x4[qo + 2]))
+					tImus[k].setAcceleration(Vector3(swCap.aRaw9x3[ao + 0], swCap.aRaw9x3[ao + 1], swCap.aRaw9x3[ao + 2]))
+				}
+				val nowNs = t0Ns + (swCap.tSec[i] * 1e9).toLong()
+				monitor.ingestFromSkeleton(skel, nowNs)
+				val al = monitor.evaluateIfDue(nowS = swCap.tSec[i])
+				if (al != null && alert == null) {
+					alert = al
+					break
+				}
 			}
-			val nowNs = t0Ns + (swCap.tSec[i] * 1e9).toLong()
-			monitor.ingestFromSkeleton(skel, nowNs)
-			val al = monitor.evaluateIfDue(nowS = swCap.tSec[i])
-			if (al != null && alert == null) {
-				alert = al
-				break
-			}
+			assertNotNull(alert, "Expected ingestFromSkeleton LiveSwapMonitor to detect L_TH<->R_TH")
+			assertTrue(alert!!.candidates.any { it.label == "L_TH<->R_TH" })
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
-		assertNotNull(alert, "Expected ingestFromSkeleton LiveSwapMonitor to detect L_TH<->R_TH")
-		assertTrue(alert!!.candidates.any { it.label == "L_TH<->R_TH" })
 	}
 
 	@Test
@@ -955,87 +928,69 @@ class BlindTrackerAutoIdTest {
 		val f = File(SESSIONS_DIR, "rec_2026-11-26_074153.slimebin")
 		assumeTrue(f.exists(), "Local recording not present: ${f.path}")
 
-		// Load [70..205 s] (real full capture with turning + bends + arms, snrLr >= 15)
-		val headerBytes = 32L
-		val recBytes = 776
-		val tList = ArrayList<Double>()
-		val phList = ArrayList<Float>()
-		val hmdRotList = ArrayList<Float>()
-		val connList = ArrayList<Int>()
-		val freshList = ArrayList<Int>()
-		val qList = ArrayList<Float>()
-		val aList = ArrayList<Float>()
-		val hasLList = ArrayList<Boolean>()
-		val plhList = ArrayList<Float>()
-		val hasRList = ArrayList<Boolean>()
-		val prhList = ArrayList<Float>()
+		// Load [70..205 s] via buffered SlimebinTestCache (real full capture with turning + bends + arms, snrLr >= 15)
+		val sl = SlimebinTestCache.loadSlice(f, 70.0, 205.0, stride = 1)
+		val n = sl.t.size
+		assumeTrue(n >= 1000)
 
-		RandomAccessFile(f, "r").use { raf ->
-			val nTotal = ((raf.length() - headerBytes) / recBytes).toInt()
-			val buf = ByteArray(recBytes)
-			val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
-			raf.seek(headerBytes)
-			raf.readFully(buf)
-			val t0Ns = bb.getLong(0)
-			for (idx in 0 until nTotal) {
-				raf.seek(headerBytes + idx.toLong() * recBytes)
-				raf.readFully(buf)
-				val ts = (bb.getLong(0) - t0Ns) * 1e-9
-				if (ts < 70.0) continue
-				if (ts > 205.0) break
-				val flags = bb.getInt(16)
-				tList.add(ts - 70.0)
-				phList.add(bb.getFloat(24))
-				phList.add(bb.getFloat(28))
-				phList.add(bb.getFloat(32))
-				hmdRotList.add(bb.getFloat(36))
-				hmdRotList.add(bb.getFloat(40))
-				hmdRotList.add(bb.getFloat(44))
-				hmdRotList.add(bb.getFloat(48))
-				hasLList.add((flags and (1 shl 13)) != 0)
-				plhList.add(bb.getFloat(56))
-				plhList.add(bb.getFloat(60))
-				plhList.add(bb.getFloat(64))
-				hasRList.add((flags and (1 shl 14)) != 0)
-				prhList.add(bb.getFloat(88))
-				prhList.add(bb.getFloat(92))
-				prhList.add(bb.getFloat(96))
-				var cMask = 0
-				var fMask = 0
-				for (j in 0 until 9) {
-					val o = 120 + j * 48
-					val conn = (flags and (1 shl (15 + j))) != 0
-					if (conn) cMask = cMask or (1 shl j)
-					val ageMs = bb.getFloat(o + 44)
-					if (conn && ageMs in -0.5f..50.0f) fMask = fMask or (1 shl j)
-					qList.add(bb.getFloat(o + 0))
-					qList.add(bb.getFloat(o + 4))
-					qList.add(bb.getFloat(o + 8))
-					qList.add(bb.getFloat(o + 12))
-					aList.add(bb.getFloat(o + 32))
-					aList.add(bb.getFloat(o + 36))
-					aList.add(bb.getFloat(o + 40))
-				}
-				connList.add(cMask)
-				freshList.add(fMask)
+		val tSec = DoubleArray(n) { sl.t[it] - 70.0 }
+		val ph = FloatArray(n * 3)
+		val hmdRot = FloatArray(n * 4)
+		val connMask = IntArray(n)
+		val freshMask = IntArray(n)
+		val qRaw9x4 = FloatArray(n * 36)
+		val aRaw9x3 = FloatArray(n * 27)
+		val hasHandL = BooleanArray(n)
+		val handPosL = FloatArray(n * 3)
+		val hasHandR = BooleanArray(n)
+		val handPosR = FloatArray(n * 3)
+
+		for (i in 0 until n) {
+			val flags = sl.flags[i]
+			val p = sl.pHmd[i]
+			val q = sl.qHmd[i]
+			ph[i * 3 + 0] = p.x
+			ph[i * 3 + 1] = p.y
+			ph[i * 3 + 2] = p.z
+			hmdRot[i * 4 + 0] = q.x
+			hmdRot[i * 4 + 1] = q.y
+			hmdRot[i * 4 + 2] = q.z
+			hmdRot[i * 4 + 3] = q.w
+			hasHandL[i] = (flags and (1 shl 13)) != 0
+			handPosL[i * 3 + 0] = sl.pLHand[i].x
+			handPosL[i * 3 + 1] = sl.pLHand[i].y
+			handPosL[i * 3 + 2] = sl.pLHand[i].z
+			hasHandR[i] = (flags and (1 shl 14)) != 0
+			handPosR[i * 3 + 0] = sl.pRHand[i].x
+			handPosR[i * 3 + 1] = sl.pRHand[i].y
+			handPosR[i * 3 + 2] = sl.pRHand[i].z
+			var cMask = 0
+			var fMask = 0
+			val ages = sl.ageMsFlat[i]
+			for (j in 0 until 9) {
+				val conn = (flags and (1 shl (15 + j))) != 0
+				if (conn) cMask = cMask or (1 shl j)
+				if (conn && ages[j] in -0.5f..50.0f) fMask = fMask or (1 shl j)
 			}
+			connMask[i] = cMask
+			freshMask[i] = fMask
+			System.arraycopy(sl.qRawFlat[i], 0, qRaw9x4, i * 36, 36)
+			System.arraycopy(sl.aRawFlat[i], 0, aRaw9x3, i * 27, 27)
 		}
 
-		val n = tList.size
-		assumeTrue(n >= 1000)
 		val cap = SynthCapture(
 			n = n,
-			tSec = tList.toDoubleArray(),
-			ph = phList.toFloatArray(),
-			hmdRot = hmdRotList.toFloatArray(),
-			connMask = connList.toIntArray(),
-			freshMask = freshList.toIntArray(),
-			qRaw9x4 = qList.toFloatArray(),
-			aRaw9x3 = aList.toFloatArray(),
-			hasHandL = hasLList.toBooleanArray(),
-			handPosL = plhList.toFloatArray(),
-			hasHandR = hasRList.toBooleanArray(),
-			handPosR = prhList.toFloatArray(),
+			tSec = tSec,
+			ph = ph,
+			hmdRot = hmdRot,
+			connMask = connMask,
+			freshMask = freshMask,
+			qRaw9x4 = qRaw9x4,
+			aRaw9x3 = aRaw9x3,
+			hasHandL = hasHandL,
+			handPosL = handPosL,
+			hasHandR = hasHandR,
+			handPosR = handPosR,
 			yFloorM = 0.0,
 		)
 		val blind = toBlindCapture(cap, Topology.T9, seed = 20261128L, useHands = true)

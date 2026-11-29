@@ -647,7 +647,6 @@ class FloorRobustnessTest {
 		h: LiveHarness,
 		durationS: Double,
 		stepLegRig: Boolean = true,
-		legSleepMs: Long = 0L,
 		poseAt: (tLocal: Double, tAbs: Double) -> LivePose,
 	) {
 		val dt = 0.02
@@ -759,7 +758,6 @@ class FloorRobustnessTest {
 				h.legRig.rFoot.setRotation(Quaternion.IDENTITY)
 				h.legRig.hip.setAcceleration(Vector3(bodyAccs9[0], bodyAccs9[1], bodyAccs9[2]))
 				h.legRig.chest.setAcceleration(Vector3(bodyAccs9[6], bodyAccs9[7], bodyAccs9[8]))
-				if (legSleepMs > 0L) Thread.sleep(legSleepMs)
 				h.legRig.hpm.update()
 			}
 			h.tLiveSec += dt
@@ -1102,7 +1100,7 @@ class FloorRobustnessTest {
 			h.legRig.hpm.update()
 			h.skel.resetTrackersFull("guardian-stand-0cm")
 			stepFiveModules(h, 2.9, stepLegRig = true) { _, tAbs -> naturalSwayPose(1.65, tAbs) }
-			stepFiveModules(h, 0.1, stepLegRig = true, legSleepMs = 10L) { _, _ ->
+			stepFiveModules(h, 0.1, stepLegRig = true) { _, _ ->
 				LivePose(Vector3(0f, 1.65f, 0f), Quaternion.IDENTITY, Array(9) { Quaternion.IDENTITY })
 			}
 
@@ -1123,7 +1121,7 @@ class FloorRobustnessTest {
 			// 1.0 s post-recovery window (total 3.8 s <= 4.0 s): gentle upright walk for ome/est/ah/spine,
 			// calm stand for LegTweaks lock verification
 			stepFiveModules(h, 0.9, stepLegRig = true) { tl, tAbs -> naturalSwayPose(1.15, tAbs, walkAmpZ = 0.22 * sin(PI * tl)) }
-			stepFiveModules(h, 0.1, stepLegRig = true, legSleepMs = 10L) { _, _ ->
+			stepFiveModules(h, 0.1, stepLegRig = true) { _, _ ->
 				LivePose(Vector3(0f, 1.15f, 0f), Quaternion.IDENTITY, Array(9) { Quaternion.IDENTITY })
 			}
 
@@ -1150,7 +1148,7 @@ class FloorRobustnessTest {
 			val activeSecPostRecovC = h.ome.activeStandingSec
 
 			stepFiveModules(h, 0.9, stepLegRig = true) { tl, tAbs -> naturalSwayPose(1.65, tAbs, walkAmpZ = 0.22 * sin(PI * tl)) }
-			stepFiveModules(h, 0.1, stepLegRig = true, legSleepMs = 10L) { _, _ ->
+			stepFiveModules(h, 0.1, stepLegRig = true) { _, _ ->
 				LivePose(Vector3(0f, 1.65f, 0f), Quaternion.IDENTITY, Array(9) { Quaternion.IDENTITY })
 			}
 
@@ -1255,15 +1253,14 @@ class FloorRobustnessTest {
 			LivePose(base.pHmd, base.qHmd, qLie)
 		}
 
-		// 4. HMD-on-table (frozen HMD at (0.3, 1.15, -0.5) & (0.3, 0.85, -0.5) while upright body sways/rotates)
-		for (tableY in doubleArrayOf(1.15, 0.85)) {
-			val pTable = Vector3(0.3f, tableY.toFloat(), -0.5f)
-			runNegativeCase("hmd_on_table_$tableY", durationS = 18.0, expectLegStandingActive = true, expectAhOffHeadPause = true) { _, tAbs ->
-				val qBody = yawY(25.0 * sin(1.8 * tAbs))
-				val acc = DoubleArray(27)
-				acc[2 * 3 + 0] = 0.55 * sin(4.5 * tAbs)
-				LivePose(pTable, Quaternion.IDENTITY, Array(9) { qBody }, acc)
-			}
+		// 4. HMD-on-table (frozen HMD at (0.3, 1.15, -0.5) while upright body sways/rotates; 0.85 m covered in Test 5)
+		val tableY = 1.15
+		val pTable = Vector3(0.3f, tableY.toFloat(), -0.5f)
+		runNegativeCase("hmd_on_table_$tableY", durationS = 18.0, expectLegStandingActive = true, expectAhOffHeadPause = true) { _, tAbs ->
+			val qBody = yawY(25.0 * sin(1.8 * tAbs))
+			val acc = DoubleArray(27)
+			acc[2 * 3 + 0] = 0.55 * sin(4.5 * tAbs)
+			LivePose(pTable, Quaternion.IDENTITY, Array(9) { qBody }, acc)
 		}
 	}
 

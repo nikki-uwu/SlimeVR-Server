@@ -26,13 +26,9 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
@@ -46,8 +42,6 @@ class Session10HardeningTest {
 		val REAL_SLIMEBIN_032604 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-24_032604.slimebin",
 		)
-		private const val HEADER_BYTES = 32L
-		private const val REC_BYTES = 776
 		private const val RAD_TO_DEG = 180.0 / PI
 
 		private val NIKKI_OFFSETS = mapOf(
@@ -82,8 +76,8 @@ class Session10HardeningTest {
 		)
 
 		/**
-		 * Streams ONLY the requested `[tStartS, tEndS]` time window from a huge `.slimebin`
-		 * via binary search on `RandomAccessFile` (< 20 MB RAM, never loads full 853 MB file!).
+		 * Streams ONLY the requested `[tStartS, tEndS]` time window via [SlimebinTestCache]
+		 * (< 20 MB RAM, buffered & cached across tests, never loads full 853 MB file!).
 		 */
 		fun loadSlimebinSlice(
 			file: File,
@@ -91,157 +85,22 @@ class Session10HardeningTest {
 			tEndS: Double,
 			stride: Int = 3,
 		): SlimebinSlice {
-			RandomAccessFile(file, "r").use { raf ->
-				val fileLen = raf.length()
-				val nTotal = ((fileLen - HEADER_BYTES) / REC_BYTES).toInt()
-				val tsBuf = ByteArray(8)
-				val tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN)
-
-				fun readTsNs(recIdx: Int): Long {
-					raf.seek(HEADER_BYTES + recIdx.toLong() * REC_BYTES)
-					raf.readFully(tsBuf)
-					return tsBb.getLong(0)
-				}
-
-				val t0Ns = readTsNs(0)
-				val targetStartNs = t0Ns + (tStartS * 1e9).toLong()
-				val targetEndNs = t0Ns + (tEndS * 1e9).toLong()
-
-				fun lowerBound(targetNs: Long): Int {
-					var lo = 0
-					var hi = nTotal
-					while (lo < hi) {
-						val mid = (lo + hi) ushr 1
-						if (readTsNs(mid) < targetNs) lo = mid + 1 else hi = mid
-					}
-					return lo
-				}
-
-				val idx0 = lowerBound(targetStartNs).coerceIn(0, nTotal - 1)
-				val idx1 = lowerBound(targetEndNs).coerceIn(idx0 + 1, nTotal)
-				val estCount = ((idx1 - idx0) + stride - 1) / stride
-
-				val tList = ArrayList<Double>(estCount)
-				val rcList = ArrayList<Int>(estCount)
-				val phList = ArrayList<Vector3>(estCount)
-				val qhList = ArrayList<Quaternion>(estCount)
-				val plhList = ArrayList<Vector3>(estCount)
-				val qlhList = ArrayList<Quaternion>(estCount)
-				val prhList = ArrayList<Vector3>(estCount)
-				val qrhList = ArrayList<Quaternion>(estCount)
-				val qRawList = ArrayList<FloatArray>(estCount)
-				val qAdjList = ArrayList<FloatArray>(estCount)
-				val aRawList = ArrayList<FloatArray>(estCount)
-				val rRawList = ArrayList<DoubleArray>(estCount)
-				val rAdjList = ArrayList<DoubleArray>(estCount)
-
-				val recBuf = ByteArray(REC_BYTES)
-				val bb = ByteBuffer.wrap(recBuf).order(ByteOrder.LITTLE_ENDIAN)
-
-				var idx = idx0
-				while (idx < idx1) {
-					raf.seek(HEADER_BYTES + idx.toLong() * REC_BYTES)
-					raf.readFully(recBuf)
-					val tsSec = (bb.getLong(0) - t0Ns) * 1e-9
-					tList.add(tsSec)
-					rcList.add(bb.getInt(20))
-					phList.add(Vector3(bb.getFloat(24), bb.getFloat(28), bb.getFloat(32)))
-					qhList.add(Quaternion(bb.getFloat(48), bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)).unit())
-					plhList.add(Vector3(bb.getFloat(56), bb.getFloat(60), bb.getFloat(64)))
-					qlhList.add(Quaternion(bb.getFloat(80), bb.getFloat(68), bb.getFloat(72), bb.getFloat(76)).unit())
-					prhList.add(Vector3(bb.getFloat(88), bb.getFloat(92), bb.getFloat(96)))
-					qrhList.add(Quaternion(bb.getFloat(112), bb.getFloat(100), bb.getFloat(104), bb.getFloat(108)).unit())
-
-					val qr = FloatArray(36)
-					val qa = FloatArray(36)
-					val ar = FloatArray(27)
-					val rr = DoubleArray(81)
-					val ra = DoubleArray(81)
-					for (j in 0 until 9) {
-						val o = 120 + j * 48
-						val qrx = bb.getFloat(o + 0)
-						val qry = bb.getFloat(o + 4)
-						val qrz = bb.getFloat(o + 8)
-						val qrw = bb.getFloat(o + 12)
-						val qax = bb.getFloat(o + 16)
-						val qay = bb.getFloat(o + 20)
-						val qaz = bb.getFloat(o + 24)
-						val qaw = bb.getFloat(o + 28)
-						qr[j * 4 + 0] = qrx
-						qr[j * 4 + 1] = qry
-						qr[j * 4 + 2] = qrz
-						qr[j * 4 + 3] = qrw
-						qa[j * 4 + 0] = qax
-						qa[j * 4 + 1] = qay
-						qa[j * 4 + 2] = qaz
-						qa[j * 4 + 3] = qaw
-						ar[j * 3 + 0] = bb.getFloat(o + 32)
-						ar[j * 3 + 1] = bb.getFloat(o + 36)
-						ar[j * 3 + 2] = bb.getFloat(o + 40)
-						IkMath.quatToMat3(Quaternion(qrw, qrx, qry, qrz).unit(), rr, j * 9)
-						IkMath.quatToMat3(Quaternion(qaw, qax, qay, qaz).unit(), ra, j * 9)
-					}
-					qRawList.add(qr)
-					qAdjList.add(qa)
-					aRawList.add(ar)
-					rRawList.add(rr)
-					rAdjList.add(ra)
-					idx += stride
-				}
-
-				val n = tList.size
-				val aWorldAll = Array(n) { DoubleArray(27) }
-				val uniqueRcs = rcList.distinct()
-				for (segRc in uniqueRcs) {
-					val ix = rcList.indices.filter { rcList[it] == segRc }
-					if (ix.size < 10) continue
-					for (j in 0 until 9) {
-						var cNum = 0.0
-						var sNum = 0.0
-						for (m in 1 until ix.size) {
-							val rr0 = rRawList[ix[m - 1]]
-							val rr1 = rRawList[ix[m]]
-							val ra0 = rAdjList[ix[m - 1]]
-							val ra1 = rAdjList[ix[m]]
-							val o = j * 9
-							val wrx = 0.5 * ((rr1[o + 6] * rr0[o + 3] + rr1[o + 7] * rr0[o + 4] + rr1[o + 8] * rr0[o + 5]) - (rr1[o + 3] * rr0[o + 6] + rr1[o + 4] * rr0[o + 7] + rr1[o + 5] * rr0[o + 8]))
-							val wrz = 0.5 * ((rr1[o + 3] * rr0[o + 0] + rr1[o + 4] * rr0[o + 1] + rr1[o + 5] * rr0[o + 2]) - (rr1[o + 0] * rr0[o + 3] + rr1[o + 1] * rr0[o + 4] + rr1[o + 2] * rr0[o + 5]))
-							val wax = 0.5 * ((ra1[o + 6] * ra0[o + 3] + ra1[o + 7] * ra0[o + 4] + ra1[o + 8] * ra0[o + 5]) - (ra1[o + 3] * ra0[o + 6] + ra1[o + 4] * ra0[o + 7] + ra1[o + 5] * ra0[o + 8]))
-							val waz = 0.5 * ((ra1[o + 3] * ra0[o + 0] + ra1[o + 4] * ra0[o + 1] + ra1[o + 5] * ra0[o + 2]) - (ra1[o + 0] * ra0[o + 3] + ra1[o + 1] * ra0[o + 4] + ra1[o + 2] * ra0[o + 5]))
-							cNum += wrx * wax + wrz * waz
-							sNum += wrz * wax - wrx * waz
-						}
-						val psi = atan2(sNum, cNum)
-						val cp = cos(psi)
-						val sp = sin(psi)
-						for (k in ix) {
-							val ar = aRawList[k]
-							val ax = ar[j * 3 + 0].toDouble()
-							val ay = ar[j * 3 + 1].toDouble()
-							val az = ar[j * 3 + 2].toDouble()
-							aWorldAll[k][j * 3 + 0] = cp * ax + sp * az
-							aWorldAll[k][j * 3 + 1] = ay
-							aWorldAll[k][j * 3 + 2] = -sp * ax + cp * az
-						}
-					}
-				}
-
-				return SlimebinSlice(
-					t = tList.toDoubleArray(),
-					rc = rcList.toIntArray(),
-					pHmd = phList.toTypedArray(),
-					qHmd = qhList.toTypedArray(),
-					pLHand = plhList.toTypedArray(),
-					qLHand = qlhList.toTypedArray(),
-					pRHand = prhList.toTypedArray(),
-					qRHand = qrhList.toTypedArray(),
-					qRawFlat = qRawList.toTypedArray(),
-					qAdjFlat = qAdjList.toTypedArray(),
-					aRawFlat = aRawList.toTypedArray(),
-					rAdjAll = rAdjList.toTypedArray(),
-					aWorldAll = aWorldAll,
-				)
-			}
+			val s = SlimebinTestCache.loadSlice(file, tStartS, tEndS, stride = stride)
+			return SlimebinSlice(
+				t = s.t,
+				rc = s.rc,
+				pHmd = s.pHmd,
+				qHmd = s.qHmd,
+				pLHand = s.pLHand,
+				qLHand = s.qLHand,
+				pRHand = s.pRHand,
+				qRHand = s.qRHand,
+				qRawFlat = s.qRawFlat,
+				qAdjFlat = s.qAdjFlat,
+				aRawFlat = s.aRawFlat,
+				rAdjAll = s.rAdjAll,
+				aWorldAll = s.aWorldAll,
+			)
 		}
 
 		private fun makeSkeleton(offsets: Map<SkeletonConfigOffsets, Float> = NIKKI_OFFSETS): Triple<HumanPoseManager, HumanSkeleton, Pair<Tracker, Array<Tracker>>> {

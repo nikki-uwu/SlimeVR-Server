@@ -36,10 +36,13 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `POST /api/ik/alerts/dismiss`      `{"target":"shift"|"swap"|"all"}`
  *   - `POST /api/ik/alerts/fix-swap`     `{}`
  */
-class IkSidebandServer(
+class IkSidebandServer @JvmOverloads constructor(
 	private val managerProvider: () -> IkHeadingManager,
 	private val taskDispatcher: ((Runnable) -> Unit)? = null,
 	private val port: Int = DEFAULT_PORT,
+	private val dispatchTimeoutMs: Long = DISPATCH_TIMEOUT_MS,
+	private val calibrationDispatchTimeoutMs: Long = CALIBRATION_DISPATCH_TIMEOUT_MS,
+	private val sseIntervalMs: Long = SSE_INTERVAL_MS,
 ) {
 	companion object {
 		const val DEFAULT_PORT = 21111
@@ -189,7 +192,7 @@ class IkSidebandServer(
 	}
 
 	private fun <T> runOnServerThread(
-		timeoutMs: Long = DISPATCH_TIMEOUT_MS,
+		timeoutMs: Long = dispatchTimeoutMs,
 		block: () -> T,
 	): T {
 		val disp = taskDispatcher
@@ -287,7 +290,7 @@ class IkSidebandServer(
 				val frame = getOrEncodeSseFrame(managerProvider().latestSnapshot)
 				out.write(frame)
 				out.flush()
-				Thread.sleep(SSE_INTERVAL_MS)
+				Thread.sleep(sseIntervalMs)
 			}
 		} catch (_: Exception) {
 			// Client disconnected or server shutting down
@@ -379,7 +382,7 @@ class IkSidebandServer(
 				return
 			}
 			val applyMounting = optBool(body, "applyMounting") ?: true
-			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
+			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
 				managerProvider().handleProportionsAction(action, applyMounting)
 			}
 			sendJson(ex, 200, snap)
@@ -427,7 +430,7 @@ class IkSidebandServer(
 				sendError(ex, 400, "Invalid action (expected start|stop|cancel)")
 				return
 			}
-			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
+			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
 				managerProvider().handleMountingAction(action)
 			}
 			sendJson(ex, 200, snap)
@@ -453,7 +456,7 @@ class IkSidebandServer(
 			}
 			val applyMounting = optBool(body, "applyMounting") ?: true
 			val applySwaps = optBool(body, "applySwaps")
-			val snap = runOnServerThread(CALIBRATION_DISPATCH_TIMEOUT_MS) {
+			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
 				managerProvider().handleFirstTimeSetupAction(action, applyMounting, applySwaps)
 			}
 			sendJson(ex, 200, snap)

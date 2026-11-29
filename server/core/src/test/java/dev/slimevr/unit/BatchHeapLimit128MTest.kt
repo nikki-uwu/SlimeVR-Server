@@ -1208,49 +1208,53 @@ object BatchHeapLimit128MChildRunner {
 		val gen = StreamingMotionGenerator()
 		val t0Ns = 1_000_000_000L
 
-		setup.start(skel)
-		for (i in 0 until nFrames) {
-			val tSec = i * DT_S
-			pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-			setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
-		}
-		val stopView = setup.stopAndSolve(skel, est)
-		val sum = stopView.summary ?: error("FirstTimeSetup stopAndSolve produced null summary: ${stopView.errorMessage}")
-		require(sum.ok) { "FirstTimeSetup unassigned solve failed: ${sum.message}" }
-		require(stopView.frameCount == nFrames) { "Expected $nFrames captured frames, got ${stopView.frameCount}" }
-		require(sum.unassignedDetectedCount == 9) { "Expected 9 unassigned IMUs, got ${sum.unassignedDetectedCount}" }
-		require(sum.lrConfident) { "Expected L/R confident (snrLr=${sum.snrLr})" }
-		require(sum.strapWarmStartReadyCount == 8 && sum.strapWarmStartTotalCount == 8) {
-			"Expected 8/8 warm-start ready, got ${sum.strapWarmStartReadyCount}/${sum.strapWarmStartTotalCount}"
-		}
-
-		var mountingCallbackFired = false
-		setup.apply(
-			skeleton = skel,
-			trackerPositionEstimator = est,
-			applyMounting = true,
-			applySwaps = true,
-			onMountingApplied = {
-				est.onMountingOrFullReset(skel)
-				mountingCallbackFired = true
-			},
-			onNoMountingApplied = {},
-		)
-		require(mountingCallbackFired) { "FirstTimeSetup apply did not fire onMountingApplied" }
-		require(setup.isIdle) { "FirstTimeSetup must return to IDLE after apply" }
-		for (k in 0 until 9) {
-			require(imus[k].trackerPosition == POSITIONS_9T[k]) {
-				"Tracker $k assigned to ${imus[k].trackerPosition} instead of ${POSITIONS_9T[k]}"
+		try {
+			setup.start(skel)
+			for (i in 0 until nFrames) {
+				val tSec = i * DT_S
+				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
 			}
-		}
-		require(sum.mountingAppliedCount >= 7) {
-			"Expected mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
-		}
-		require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"FirstTimeSetup unassigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
-		}
-		require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
-			"Expected 8/8 GREEN warm-started edges, got warmStarted=${est.warmStarted} nGreen=${est.nGreenEdges()}"
+			val stopView = setup.stopAndSolve(skel, est)
+			val sum = stopView.summary ?: error("FirstTimeSetup stopAndSolve produced null summary: ${stopView.errorMessage}")
+			require(sum.ok) { "FirstTimeSetup unassigned solve failed: ${sum.message}" }
+			require(stopView.frameCount == nFrames) { "Expected $nFrames captured frames, got ${stopView.frameCount}" }
+			require(sum.unassignedDetectedCount == 9) { "Expected 9 unassigned IMUs, got ${sum.unassignedDetectedCount}" }
+			require(sum.lrConfident) { "Expected L/R confident (snrLr=${sum.snrLr})" }
+			require(sum.strapWarmStartReadyCount == 8 && sum.strapWarmStartTotalCount == 8) {
+				"Expected 8/8 warm-start ready, got ${sum.strapWarmStartReadyCount}/${sum.strapWarmStartTotalCount}"
+			}
+
+			var mountingCallbackFired = false
+			setup.apply(
+				skeleton = skel,
+				trackerPositionEstimator = est,
+				applyMounting = true,
+				applySwaps = true,
+				onMountingApplied = {
+					est.onMountingOrFullReset(skel)
+					mountingCallbackFired = true
+				},
+				onNoMountingApplied = {},
+			)
+			require(mountingCallbackFired) { "FirstTimeSetup apply did not fire onMountingApplied" }
+			require(setup.isIdle) { "FirstTimeSetup must return to IDLE after apply" }
+			for (k in 0 until 9) {
+				require(imus[k].trackerPosition == POSITIONS_9T[k]) {
+					"Tracker $k assigned to ${imus[k].trackerPosition} instead of ${POSITIONS_9T[k]}"
+				}
+			}
+			require(sum.mountingAppliedCount >= 7) {
+				"Expected mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
+			}
+			require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
+				"FirstTimeSetup unassigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+			}
+			require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
+				"Expected 8/8 GREEN warm-started edges, got warmStarted=${est.warmStarted} nGreen=${est.nGreenEdges()}"
+			}
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1268,42 +1272,46 @@ object BatchHeapLimit128MChildRunner {
 		val gen = StreamingMotionGenerator()
 		val t0Ns = 1_000_000_000L
 
-		setup.start(skel)
-		for (i in 0 until nFrames) {
-			val tSec = i * DT_S
-			pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-			setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
-		}
-		val stopView = setup.stopAndSolve(skel, est)
-		val sum = stopView.summary ?: error("FirstTimeSetup assigned stopAndSolve produced null summary: ${stopView.errorMessage}")
-		require(sum.ok) { "FirstTimeSetup assigned solve failed: ${sum.message}" }
-		require(stopView.assignedImuCount == 9 && stopView.unassignedImuCount == 0) {
-			"Expected 9 assigned / 0 unassigned, got ${stopView.assignedImuCount}/${stopView.unassignedImuCount}"
-		}
-		require(!sum.swapDetected) { "Clean assigned capture produced unexpected swaps: ${sum.swapCandidates}" }
-		require(sum.mountingAppliedCount >= 7) {
-			"Expected assigned mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
-		}
-		require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"FirstTimeSetup assigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
-		}
+		try {
+			setup.start(skel)
+			for (i in 0 until nFrames) {
+				val tSec = i * DT_S
+				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
+			}
+			val stopView = setup.stopAndSolve(skel, est)
+			val sum = stopView.summary ?: error("FirstTimeSetup assigned stopAndSolve produced null summary: ${stopView.errorMessage}")
+			require(sum.ok) { "FirstTimeSetup assigned solve failed: ${sum.message}" }
+			require(stopView.assignedImuCount == 9 && stopView.unassignedImuCount == 0) {
+				"Expected 9 assigned / 0 unassigned, got ${stopView.assignedImuCount}/${stopView.unassignedImuCount}"
+			}
+			require(!sum.swapDetected) { "Clean assigned capture produced unexpected swaps: ${sum.swapCandidates}" }
+			require(sum.mountingAppliedCount >= 7) {
+				"Expected assigned mountingAppliedCount >= 7/9, got ${sum.mountingAppliedCount}/9"
+			}
+			require(abs(sum.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
+				"FirstTimeSetup assigned eyeHeight=${sum.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+			}
 
-		var mountingCallbackFired = false
-		setup.apply(
-			skeleton = skel,
-			trackerPositionEstimator = est,
-			applyMounting = true,
-			applySwaps = true,
-			onMountingApplied = {
-				est.onMountingOrFullReset(skel)
-				mountingCallbackFired = true
-			},
-			onNoMountingApplied = {},
-		)
-		require(mountingCallbackFired) { "FirstTimeSetup assigned apply did not fire onMountingApplied" }
-		require(setup.isIdle) { "FirstTimeSetup assigned must return to IDLE after apply" }
-		require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
-			"Expected 8/8 GREEN warm-started edges in assigned mode, got ${est.nGreenEdges()}"
+			var mountingCallbackFired = false
+			setup.apply(
+				skeleton = skel,
+				trackerPositionEstimator = est,
+				applyMounting = true,
+				applySwaps = true,
+				onMountingApplied = {
+					est.onMountingOrFullReset(skel)
+					mountingCallbackFired = true
+				},
+				onNoMountingApplied = {},
+			)
+			require(mountingCallbackFired) { "FirstTimeSetup assigned apply did not fire onMountingApplied" }
+			require(setup.isIdle) { "FirstTimeSetup assigned must return to IDLE after apply" }
+			require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
+				"Expected 8/8 GREEN warm-started edges in assigned mode, got ${est.nGreenEdges()}"
+			}
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1321,28 +1329,32 @@ object BatchHeapLimit128MChildRunner {
 		val gen = StreamingMotionGenerator()
 		val t0Ns = 1_000_000_000L
 
-		mounting.start(t0Ns)
-		for (i in 0 until nFrames) {
-			val tSec = i * DT_S
-			pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-			mounting.tickFromSkeleton(skel, t0Ns + i * DT_NS)
-		}
-		val outcome = mounting.stopAndApply(skel, est)
-		est.onMountingOrFullReset(skel)
+		try {
+			mounting.start(t0Ns)
+			for (i in 0 until nFrames) {
+				val tSec = i * DT_S
+				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				mounting.tickFromSkeleton(skel, t0Ns + i * DT_NS)
+			}
+			val outcome = mounting.stopAndApply(skel, est)
+			est.onMountingOrFullReset(skel)
 
-		require(outcome.valid) { "Auto-Mount failed: ${outcome.result.summary}" }
-		require(outcome.standLocked) { "Auto-Mount stand did not lock" }
-		require(outcome.result.appliedCount >= 7) {
-			"Auto-Mount appliedCount=${outcome.result.appliedCount}/9 < 7"
+			require(outcome.valid) { "Auto-Mount failed: ${outcome.result.summary}" }
+			require(outcome.standLocked) { "Auto-Mount stand did not lock" }
+			require(outcome.result.appliedCount >= 7) {
+				"Auto-Mount appliedCount=${outcome.result.appliedCount}/9 < 7"
+			}
+			val mntWs = outcome.solvedStrapWarmStart
+			require(mntWs != null && mntWs.size == 8) {
+				"Auto-Mount warmStart size=${mntWs?.size}"
+			}
+			require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
+				"Auto-Mount failed to load 8/8 GREEN edges: warmStarted=${est.warmStarted} nGreen=${est.nGreenEdges()}"
+			}
+			require(!mounting.isActive) { "Auto-Mount remained active after stopAndApply" }
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
-		val mntWs = outcome.solvedStrapWarmStart
-		require(mntWs != null && mntWs.size == 8) {
-			"Auto-Mount warmStart size=${mntWs?.size}"
-		}
-		require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
-			"Auto-Mount failed to load 8/8 GREEN edges: warmStarted=${est.warmStarted} nGreen=${est.nGreenEdges()}"
-		}
-		require(!mounting.isActive) { "Auto-Mount remained active after stopAndApply" }
 	}
 
 	private fun runProportionsStage(nFrames: Int) {
@@ -1359,29 +1371,33 @@ object BatchHeapLimit128MChildRunner {
 		val gen = StreamingMotionGenerator()
 		val t0Ns = 1_000_000_000L
 
-		prop.startCapture()
-		for (i in 0 until nFrames) {
-			val tSec = i * DT_S
-			pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-			prop.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
-		}
-		val res = prop.stopAndSolve(hpm, yFloorM = 0.0)
-		require(res.ok) { "Proportions stopAndSolve failed: ${res.message}" }
-		require(abs(res.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
-			"Proportions eyeHeight=${res.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
-		}
-		require(res.mountingAvailable && res.mountingAppliedCount >= 7) {
-			"Proportions mounting=${res.mountingAppliedCount}/9"
-		}
-		val ws = res.solvedStrapWarmStart ?: error("Proportions warmStart is null")
-		require(ws.size == 8) { "Proportions warmStart expected 8 edges, got ${ws.size}" }
-		require(prop.applyLastProposal(skel, applyMounting = true)) { "Proportions applyLastProposal returned false" }
+		try {
+			prop.startCapture()
+			for (i in 0 until nFrames) {
+				val tSec = i * DT_S
+				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				prop.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
+			}
+			val res = prop.stopAndSolve(hpm, yFloorM = 0.0)
+			require(res.ok) { "Proportions stopAndSolve failed: ${res.message}" }
+			require(abs(res.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
+				"Proportions eyeHeight=${res.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
+			}
+			require(res.mountingAvailable && res.mountingAppliedCount >= 7) {
+				"Proportions mounting=${res.mountingAppliedCount}/9"
+			}
+			val ws = res.solvedStrapWarmStart ?: error("Proportions warmStart is null")
+			require(ws.size == 8) { "Proportions warmStart expected 8 edges, got ${ws.size}" }
+			require(prop.applyLastProposal(skel, applyMounting = true)) { "Proportions applyLastProposal returned false" }
 
-		est.setNominalPriorsFromSkeleton(skel)
-		val loaded = est.loadWarmStartDoubleArrays(ws)
-		est.onMountingOrFullReset(skel)
-		require(loaded == 8 && est.nGreenEdges() == 8 && est.isAllGreen()) {
-			"Proportions warmStart failed to load 8/8 GREEN edges: loaded=$loaded nGreen=${est.nGreenEdges()}"
+			est.setNominalPriorsFromSkeleton(skel)
+			val loaded = est.loadWarmStartDoubleArrays(ws)
+			est.onMountingOrFullReset(skel)
+			require(loaded == 8 && est.nGreenEdges() == 8 && est.isAllGreen()) {
+				"Proportions warmStart failed to load 8/8 GREEN edges: loaded=$loaded nGreen=${est.nGreenEdges()}"
+			}
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1400,10 +1416,7 @@ object BatchHeapLimit128MChildRunner {
 		)
 
 		val n90 = 14_580 // 90 s @ 162 Hz
-		measureStageHeap("90s_FirstTimeSetup_Unassigned", 25.0) { runFirstTimeSetupUnassignedStage(n90) }
 		measureStageHeap("90s_FirstTimeSetup_Assigned", 25.0) { runFirstTimeSetupAssignedStage(n90) }
-		measureStageHeap("90s_ContinuousMounting", 25.0) { runAutoMountStage(n90) }
-		measureStageHeap("90s_PhysicsProportions", 25.0) { runProportionsStage(n90) }
 
 		val n120 = 20_000 // ~123.5 s @ 162 Hz
 		measureStageHeap("120s_FirstTimeSetup_Unassigned", 28.0) { runFirstTimeSetupUnassignedStage(n120) }

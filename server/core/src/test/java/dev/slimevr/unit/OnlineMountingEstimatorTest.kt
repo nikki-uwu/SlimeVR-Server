@@ -119,11 +119,6 @@ class OnlineMountingEstimatorTest {
 		captureChestEndSec: Double = -1.0,
 		onStep: ((tSec: Double, chestMat: DoubleArray, estimator: OnlineMountingEstimator) -> Unit)? = null,
 	) {
-		val recBytes = 776
-		val hdrBytes = 32
-		val buf = ByteArray(recBytes)
-		val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
-
 		val hmdPos = FloatArray(3)
 		val hmdRot = FloatArray(4)
 		val bodyRots = FloatArray(36)
@@ -131,6 +126,95 @@ class OnlineMountingEstimatorTest {
 		val bodyAges = FloatArray(9)
 		val bodyValid = BooleanArray(9)
 		val chMat = DoubleArray(9)
+
+		if (maxSec <= 600.0 || file == REC_105837 || file == REC_060149) {
+			val sl = SlimebinTestCache.loadSlice(file, 0.0, maxSec, stride = 1)
+			var prevRc = 0
+			var hasPrevRc = false
+			for (f in sl.t.indices) {
+				val tSec = sl.t[f]
+				if (tSec > maxSec) break
+				val flags = sl.flags[f]
+				val rc = sl.rc[f]
+				if (hasPrevRc && rc != prevRc) {
+					estimator.onYawOrRecenterPause()
+				}
+				prevRc = rc
+				hasPrevRc = true
+
+				val pauseTracking = ((flags ushr 25) and 1) != 0
+				val natConn = ((flags ushr 12) and 1) != 0
+				val hmdAge = sl.hmdAgeMs[f]
+				val hmdValid = natConn && !pauseTracking && (hmdAge in 0f..50f)
+
+				hmdPos[0] = sl.pHmd[f].x
+				hmdPos[1] = sl.pHmd[f].y
+				hmdPos[2] = sl.pHmd[f].z
+				hmdRot[0] = sl.qHmd[f].x
+				hmdRot[1] = sl.qHmd[f].y
+				hmdRot[2] = sl.qHmd[f].z
+				hmdRot[3] = sl.qHmd[f].w
+
+				val qa = sl.qAdjFlat[f]
+				val ar = sl.aRawFlat[f]
+				val ag = sl.ageMsFlat[f]
+				for (j in 0 until 7) {
+					val o4 = j * 4
+					val o3 = j * 3
+					var qx = qa[o4 + 0]
+					var qy = qa[o4 + 1]
+					var qz = qa[o4 + 2]
+					var qw = qa[o4 + 3]
+					if (injDeg != null && abs(injDeg[j]) > 1e-6) {
+						val qRot = quatRightMulY(Quaternion(qw, qx, qy, qz), injDeg[j] * DEG_TO_RAD)
+						qx = qRot.x
+						qy = qRot.y
+						qz = qRot.z
+						qw = qRot.w
+					}
+					bodyRots[o4 + 0] = qx
+					bodyRots[o4 + 1] = qy
+					bodyRots[o4 + 2] = qz
+					bodyRots[o4 + 3] = qw
+					bodyAccs[o3 + 0] = ar[o3 + 0]
+					bodyAccs[o3 + 1] = ar[o3 + 1]
+					bodyAccs[o3 + 2] = ar[o3 + 2]
+					bodyAges[j] = ag[j]
+					bodyValid[j] = (((flags ushr (15 + j)) and 1) != 0) && !pauseTracking
+				}
+				val is6T = !bodyValid[1]
+
+				estimator.ingestPreHeading(
+					nowSec = tSec,
+					hmdPos = hmdPos,
+					hmdRot = hmdRot,
+					hmdValid = hmdValid,
+					bodyRots9 = bodyRots,
+					bodyAccs9 = bodyAccs,
+					bodyAgesMs9 = bodyAges,
+					bodyValid9 = bodyValid,
+					is6T = is6T,
+				)
+
+				if (onStep != null && tSec in captureChestStartSec..captureChestEndSec) {
+					IkMath.quatToMat3(
+						bodyRots[8].toDouble(),
+						bodyRots[9].toDouble(),
+						bodyRots[10].toDouble(),
+						bodyRots[11].toDouble(),
+						chMat,
+						0,
+					)
+					onStep(tSec, chMat, estimator)
+				}
+			}
+			return
+		}
+
+		val recBytes = 776
+		val hdrBytes = 32
+		val buf = ByteArray(recBytes)
+		val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
 
 		var t0Ns = 0L
 		var hasT0 = false

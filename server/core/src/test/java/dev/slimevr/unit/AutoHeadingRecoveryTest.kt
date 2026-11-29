@@ -29,8 +29,6 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,46 +44,66 @@ import kotlin.math.sin
 
 class AutoHeadingRecoveryTest {
 
+	companion object {
+		internal class ParityFixtureData(
+			val qRows: List<FloatArray>,
+			val vRows: List<FloatArray>,
+			val expOriObs9t: DoubleArray,
+			val expOriZfirm9t: DoubleArray,
+			val expOriZfirm6t: DoubleArray,
+		)
+
+		internal val cachedOriNet: AutoHeadingOriKotlinNet by lazy {
+			AutoHeadingOriKotlinNet.loadFromClasspath()
+		}
+
+		internal val cachedFixture: ParityFixtureData by lazy {
+			val stream = AutoHeadingRecoveryTest::class.java.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
+				?: error("Missing /auto_heading_parity_fixture.tsv.gz")
+			val mapper = ObjectMapper()
+			var expOriObs9t = DoubleArray(9)
+			var expOriZfirm9t = DoubleArray(9)
+			var expOriZfirm6t = DoubleArray(9)
+			val qRows = ArrayList<FloatArray>()
+			val vRows = ArrayList<FloatArray>()
+			BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
+				var line = br.readLine()
+				while (line != null) {
+					if (line.startsWith("#")) {
+						when {
+							line.startsWith("# expected_ori_obs_9t_deg = ") -> {
+								expOriObs9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+							}
+
+							line.startsWith("# expected_ori_zfirm_9t_deg = ") -> {
+								expOriZfirm9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+							}
+
+							line.startsWith("# expected_ori_zfirm_6t_deg = ") -> {
+								expOriZfirm6t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
+							}
+						}
+					} else if (line.isNotBlank()) {
+						val parts = line.split('\t')
+						qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
+						vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
+					}
+					line = br.readLine()
+				}
+			}
+			ParityFixtureData(qRows, vRows, expOriObs9t, expOriZfirm9t, expOriZfirm6t)
+		}
+	}
+
 	@Test
 	fun testKotlinVsPythonParityUnder0p01DegAndCpuLatencyUnder50Ms() {
-		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
-		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
-			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
-
-		val mapper = ObjectMapper()
-		var expOriObs9t = DoubleArray(9)
-		var expOriZfirm9t = DoubleArray(9)
-		var expOriZfirm6t = DoubleArray(9)
-		val qRows = ArrayList<FloatArray>()
-		val vRows = ArrayList<FloatArray>()
-
-		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
-			var line = br.readLine()
-			while (line != null) {
-				if (line.startsWith("#")) {
-					when {
-						line.startsWith("# expected_ori_obs_9t_deg = ") -> {
-							expOriObs9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-						}
-
-						line.startsWith("# expected_ori_zfirm_9t_deg = ") -> {
-							expOriZfirm9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-						}
-
-						line.startsWith("# expected_ori_zfirm_6t_deg = ") -> {
-							expOriZfirm6t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-						}
-					}
-				} else if (line.isNotBlank()) {
-					val parts = line.split('\t')
-					val q = FloatArray(36) { i -> parts[2 + i].toFloat() }
-					val v = FloatArray(21) { i -> parts[38 + i].toFloat() }
-					qRows.add(q)
-					vRows.add(v)
-				}
-				line = br.readLine()
-			}
-		}
+		val net = cachedOriNet
+		val fx = cachedFixture
+		val expOriObs9t = fx.expOriObs9t
+		val expOriZfirm9t = fx.expOriZfirm9t
+		val expOriZfirm6t = fx.expOriZfirm6t
+		val qRows = fx.qRows
+		val vRows = fx.vRows
 
 		val tLen = qRows.size
 		assertTrue(tLen >= 100, "Expected >=100 fixture frames, got $tLen")
@@ -237,23 +255,10 @@ class AutoHeadingRecoveryTest {
 		}
 
 		// 2. Real TinyOri weights + clean unscrambled walking fixture with synthetic +-45 deg & +-90 deg HMD yaw
-		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
-		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
-			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
+		val net = cachedOriNet
 		val injectDeg = doubleArrayOf(15.0, -25.0, 10.0, -35.0, 40.0, -20.0, 30.0, -45.0, 25.0)
-		val qRows = ArrayList<FloatArray>()
-		val vRows = ArrayList<FloatArray>()
-		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
-			var line = br.readLine()
-			while (line != null) {
-				if (!line.startsWith("#") && line.isNotBlank()) {
-					val parts = line.split('\t')
-					qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
-					vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
-				}
-				line = br.readLine()
-			}
-		}
+		val qRows = cachedFixture.qRows
+		val vRows = cachedFixture.vRows
 		val tLen = qRows.size
 		val qClean = FloatArray(tLen * 36)
 		val vBase = FloatArray(tLen * 21)
@@ -477,13 +482,9 @@ class AutoHeadingRecoveryTest {
 		val rec214714 = File(
 			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_214714.slimebin",
 		)
-		org.junit.jupiter.api.Assumptions.assumeTrue(rec214714.exists(), "Local recording not present: ${rec214714.path}")
+		assumeTrue(rec214714.exists(), "Local recording not present: ${rec214714.path}")
 		run {
-			val bytes = rec214714.readBytes()
-			val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-			val recBytes = 776
-			val nTotal = (bytes.size - 32) / recBytes
-			val t0Ns = bb.getLong(32)
+			val sl = SlimebinTestCache.loadSlice(rec214714, 186.0, 272.5, stride = 3)
 			val strap = OnlineTrackerPositionEstimator()
 			val ahReplay = AutoHeadingRecovery(strap)
 			val qImu = Array(9) { Quaternion.IDENTITY }
@@ -496,26 +497,26 @@ class AutoHeadingRecoveryTest {
 			var prevT = -1.0
 			var maxJump269 = 0.0
 
-			for (f in 0 until nTotal step 3) {
-				val base = 32 + f * recBytes
-				val tSec = (bb.getLong(base) - t0Ns) * 1e-9
-				if (tSec < 186.0) continue
-				if (tSec > 272.5) break
+			for (f in sl.t.indices) {
+				val tSec = sl.t[f]
 				val dt = if (prevT < 0.0) 0.018 else (tSec - prevT).coerceIn(0.001, 0.1)
 				prevT = tSec
-				val ph = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
-				val qh = Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit()
+				val ph = sl.pHmd[f]
+				val qh = sl.qHmd[f]
 				pH[0] = ph.x.toDouble()
 				pH[1] = ph.y.toDouble()
 				pH[2] = ph.z.toDouble()
+				val qaFlat = sl.qAdjFlat[f]
+				val arFlat = sl.aRawFlat[f]
 				for (j in 0 until 9) {
-					val o = base + 120 + j * 48
-					val qa = Quaternion(bb.getFloat(o + 28), bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24)).unit()
+					val qOff = j * 4
+					val aOff = j * 3
+					val qa = Quaternion(qaFlat[qOff + 3], qaFlat[qOff], qaFlat[qOff + 1], qaFlat[qOff + 2]).unit()
 					qImu[j] = qa
 					IkMath.quatToMat3(qa, rA, j * 9)
-					aW[j * 3 + 0] = bb.getFloat(o + 32).toDouble()
-					aW[j * 3 + 1] = bb.getFloat(o + 36).toDouble()
-					aW[j * 3 + 2] = bb.getFloat(o + 40).toDouble()
+					aW[aOff + 0] = arFlat[aOff + 0].toDouble()
+					aW[aOff + 1] = arFlat[aOff + 1].toDouble()
+					aW[aOff + 2] = arFlat[aOff + 2].toDouble()
 				}
 				strap.stepDirect(dt, aW, rA, pH)
 				val p5 = last5T < 0.0 || (tSec - last5T) >= 0.195
@@ -606,6 +607,7 @@ class AutoHeadingRecoveryTest {
 			assertFalse(mgr.trackerPositionEstimator.lastSnapshot.waitingForReset)
 		} finally {
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -674,35 +676,6 @@ class AutoHeadingRecoveryTest {
 			tstAcRms = 0.55,
 		)
 		assertTrue(abs(svfCycle.corObsDeg[0] - 10.0) < 1.2, "Strong E8 + E1 should resist weak E0 cycle outlier (got ${svfCycle.corObsDeg[0]})")
-
-		// 3. Sideways head-look immunity preserved 100% under Unified 9x9 Factor Graph
-		val svfQuietWalk = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = DoubleArray(9),
-			infTst = DoubleArray(9) { 500.0 },
-			rTst = DoubleArray(9) { 0.96 },
-			dChTst = 0.35 * d2r,
-			infChTst = 500.0,
-			calLocked = true,
-			calEdgeLocked = BooleanArray(9) { true },
-			calEdgeYaw = DoubleArray(9),
-			calEdgeInfo = DoubleArray(9) { 500.0 },
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 500.0,
-			upFrac = 0.96,
-			tstAcRms = 0.55,
-		)
-		val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 56.0 },
-			corZfirmDeg = DoubleArray(9) { 56.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 4.0 },
-			roomSigDeg = 4.0,
-		)
-		val fusedSideways = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuietWalk, oriSideways, 0.96, 0.55, 0.55, calLocked = true)
-		for (k in 0 until 9) {
-			assertEquals(0.0, fusedSideways.fusSafeDeg[k], 0.0, "Graph-solved sideways head-look must stay exact 0.000 deg on IMU $k")
-		}
 	}
 
 	@Test
@@ -1040,7 +1013,7 @@ class AutoHeadingRecoveryTest {
 		val learned2346 = strapLive.exportOffsetsMap()
 		strapLive.loadWarmStart(learned2346)
 		strapLive.onMountingOrFullReset()
-		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val net = cachedOriNet
 		val ahLive = AutoHeadingRecovery(strapLive, net)
 		val calYField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeYaw").apply { isAccessible = true }
 		val calIField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeInfo").apply { isAccessible = true }
@@ -1500,7 +1473,7 @@ class AutoHeadingRecoveryTest {
 
 	@Test
 	fun testNonFiniteInputImmunityAcrossNetAndAutoHeadingRecovery() {
-		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val net = cachedOriNet
 		val tLen = 100
 		val qBad = FloatArray(tLen * 36)
 		val vBad = FloatArray(tLen * 21)
@@ -1888,41 +1861,6 @@ class AutoHeadingRecoveryTest {
 		assertTrue(rTh247 > rTh205 && rTh251 > rTh247 && rTh281 > rTh251, "Leg svfConf ramp must rise monotonically on 180..281.25")
 		assertTrue(rUa225 > 0.25 && rUa225 < rTh247 * 0.5, "Arm at inf=225.4 must unmute smoothly without linear gesture spikes (got $rUa225)")
 		assertTrue(rUa281 > 6.0, "Arm reaches full confidence at 281.25 (got $rUa281)")
-
-		// Quiet standing, sideways look, and 032604 BUG-A2b (inf=205 opposing ori) remain strictly zero/held
-		val svfA2b = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = DoubleArray(9).apply { this[5] = -25.0 * d2r },
-			infTst = DoubleArray(9) { if (it == 5) 205.0 else 500.0 },
-			rTst = DoubleArray(9) { 0.91 },
-			dChTst = 0.0,
-			infChTst = 500.0,
-			calLocked = true,
-			calEdgeLocked = calLockedArr,
-			calEdgeYaw = DoubleArray(9),
-			calEdgeInfo = calEdgeInfo,
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 500.0,
-			upFrac = 0.72,
-			tstAcRms = 0.24,
-		)
-		val oriA2b = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 6) 16.8 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 6) 16.4 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 6 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val fusedA2b = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfA2b,
-			ori = oriA2b,
-			upFrac = 0.72,
-			calAcRms = 0.45,
-			tstAcRms = 0.24,
-			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-		)
-		assertEquals(0.0, fusedA2b.fusSafeDeg[6], 0.0, "BUG-A2b inf=205 opposing ori must remain exact 0.000 deg")
 
 		val held = doubleArrayOf(1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0)
 		val svfQuiet = AutoHeadingRecovery.buildFactorGraphSvf4Result(

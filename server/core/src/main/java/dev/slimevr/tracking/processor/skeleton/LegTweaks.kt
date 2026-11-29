@@ -747,6 +747,12 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			if (skeleton.leftFootTracker != null && skeleton.rightFootTracker != null) LegTweaksBuffer.FOOT_ACCEL else LegTweaksBuffer.ANKLE_ACCEL
 		val centerOfMass: Vector3 = computeCenterOfMass()
 
+		val frameTimeNs = if (stepDtOverrideS > 0f) {
+			bufferHead.timeOfFrame + (stepDtOverrideS * 1_000_000_000f).toLong().coerceAtLeast(1L)
+		} else {
+			System.nanoTime()
+		}
+
 		// update the buffer head
 		bufferHead = LegTweaksBuffer(
 			leftFootPosition,
@@ -764,6 +770,7 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 			centerOfMass,
 			bufferHead,
 			active,
+			frameTimeNs,
 		)
 
 		// update the lock duration counters

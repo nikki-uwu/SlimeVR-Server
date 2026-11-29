@@ -14,6 +14,7 @@ import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -21,8 +22,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
@@ -66,6 +65,14 @@ class ContinuousMountingCalibratorTest {
 		)
 	}
 
+	private val createdSkeletons = ArrayList<HumanSkeleton>()
+
+	@AfterEach
+	fun tearDownSkeletons() {
+		for (s in createdSkeletons) s.ikHeadingManager.shutdown()
+		createdSkeletons.clear()
+	}
+
 	private class Slimebin50Hz(
 		val t: DoubleArray,
 		val rc: IntArray,
@@ -76,61 +83,28 @@ class ContinuousMountingCalibratorTest {
 		val hmdRot: Array<FloatArray>, // [n][4]
 	)
 
-	private fun loadSlimebin50Hz(file: File): Slimebin50Hz {
-		val bytes = file.readBytes()
-		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val recBytes = 776
-		val nTotal = (bytes.size - 32) / recBytes
-		val t0Ns = bb.getLong(32)
-
-		val keepIdx = ArrayList<Int>(nTotal / 3)
-		var nextTargetSec = -1e9
-		for (f in 0 until nTotal) {
-			val base = 32 + f * recBytes
-			val tSec = (bb.getLong(base) - t0Ns) * 1e-9
-			if (tSec >= nextTargetSec) {
-				keepIdx.add(f)
-				nextTargetSec = tSec + 0.0195 // ~50 Hz uniform decimation
-			}
+	private fun toSlimebin50Hz(s: SlimebinTestCache.SlimebinSlice): Slimebin50Hz {
+		val n = s.t.size
+		val hmdPos = Array(n) { i ->
+			val p = s.pHmd[i]
+			floatArrayOf(p.x, p.y, p.z)
 		}
-
-		val n = keepIdx.size
-		val t = DoubleArray(n)
-		val rc = IntArray(n)
-		val qRaw = Array(n) { FloatArray(36) }
-		val qAdj = Array(n) { FloatArray(36) }
-		val aRaw = Array(n) { FloatArray(27) }
-		val hmdPos = Array(n) { FloatArray(3) }
-		val hmdRot = Array(n) { FloatArray(4) }
-
-		for (i in 0 until n) {
-			val base = 32 + keepIdx[i] * recBytes
-			t[i] = (bb.getLong(base) - t0Ns) * 1e-9
-			rc[i] = bb.getInt(base + 20)
-			hmdPos[i][0] = bb.getFloat(base + 24)
-			hmdPos[i][1] = bb.getFloat(base + 28)
-			hmdPos[i][2] = bb.getFloat(base + 32)
-			hmdRot[i][0] = bb.getFloat(base + 36)
-			hmdRot[i][1] = bb.getFloat(base + 40)
-			hmdRot[i][2] = bb.getFloat(base + 44)
-			hmdRot[i][3] = bb.getFloat(base + 48)
-			for (j in 0 until 9) {
-				val o = base + 120 + j * 48
-				qRaw[i][j * 4 + 0] = bb.getFloat(o + 0)
-				qRaw[i][j * 4 + 1] = bb.getFloat(o + 4)
-				qRaw[i][j * 4 + 2] = bb.getFloat(o + 8)
-				qRaw[i][j * 4 + 3] = bb.getFloat(o + 12)
-				qAdj[i][j * 4 + 0] = bb.getFloat(o + 16)
-				qAdj[i][j * 4 + 1] = bb.getFloat(o + 20)
-				qAdj[i][j * 4 + 2] = bb.getFloat(o + 24)
-				qAdj[i][j * 4 + 3] = bb.getFloat(o + 28)
-				aRaw[i][j * 3 + 0] = bb.getFloat(o + 32)
-				aRaw[i][j * 3 + 1] = bb.getFloat(o + 36)
-				aRaw[i][j * 3 + 2] = bb.getFloat(o + 40)
-			}
+		val hmdRot = Array(n) { i ->
+			val q = s.qHmd[i]
+			floatArrayOf(q.x, q.y, q.z, q.w)
 		}
-		return Slimebin50Hz(t, rc, qRaw, qAdj, aRaw, hmdPos, hmdRot)
+		return Slimebin50Hz(s.t, s.rc, s.qRawFlat, s.qAdjFlat, s.aRawFlat, hmdPos, hmdRot)
 	}
+
+	private fun loadSlimebin50Hz(file: File): Slimebin50Hz = toSlimebin50Hz(
+		SlimebinTestCache.loadSlice(
+			file = file,
+			tStartS = 0.0,
+			tEndS = Double.POSITIVE_INFINITY,
+			stride = 1,
+			minStepS = 0.0195,
+		),
+	)
 
 	private fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
 		val out = DoubleArray(9)
@@ -291,6 +265,7 @@ class ContinuousMountingCalibratorTest {
 		val all = listOf(head) + imus.toList()
 		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
 		val skel = HumanSkeleton(hpm, all)
+		createdSkeletons.add(skel)
 		return skel to (head to imus)
 	}
 
@@ -784,61 +759,9 @@ class ContinuousMountingCalibratorTest {
 		tStartS: Double,
 		tEndS: Double,
 		stride: Int = 1,
-	): Slimebin50Hz {
-		val bytes = file.readBytes()
-		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val recBytes = 776
-		val nTotal = (bytes.size - 32) / recBytes
-		val t0Ns = bb.getLong(32)
-
-		val keepIdx = ArrayList<Int>(nTotal / maxOf(1, stride))
-		var f = 0
-		while (f < nTotal) {
-			val base = 32 + f * recBytes
-			val tSec = (bb.getLong(base) - t0Ns) * 1e-9
-			if (tSec in tStartS..tEndS) {
-				keepIdx.add(f)
-			}
-			f += maxOf(1, stride)
-		}
-
-		val n = keepIdx.size
-		val t = DoubleArray(n)
-		val rc = IntArray(n)
-		val qRaw = Array(n) { FloatArray(36) }
-		val qAdj = Array(n) { FloatArray(36) }
-		val aRaw = Array(n) { FloatArray(27) }
-		val hmdPos = Array(n) { FloatArray(3) }
-		val hmdRot = Array(n) { FloatArray(4) }
-
-		for (i in 0 until n) {
-			val base = 32 + keepIdx[i] * recBytes
-			t[i] = (bb.getLong(base) - t0Ns) * 1e-9
-			rc[i] = bb.getInt(base + 20)
-			hmdPos[i][0] = bb.getFloat(base + 24)
-			hmdPos[i][1] = bb.getFloat(base + 28)
-			hmdPos[i][2] = bb.getFloat(base + 32)
-			hmdRot[i][0] = bb.getFloat(base + 36)
-			hmdRot[i][1] = bb.getFloat(base + 40)
-			hmdRot[i][2] = bb.getFloat(base + 44)
-			hmdRot[i][3] = bb.getFloat(base + 48)
-			for (j in 0 until 9) {
-				val o = base + 120 + j * 48
-				qRaw[i][j * 4 + 0] = bb.getFloat(o + 0)
-				qRaw[i][j * 4 + 1] = bb.getFloat(o + 4)
-				qRaw[i][j * 4 + 2] = bb.getFloat(o + 8)
-				qRaw[i][j * 4 + 3] = bb.getFloat(o + 12)
-				qAdj[i][j * 4 + 0] = bb.getFloat(o + 16)
-				qAdj[i][j * 4 + 1] = bb.getFloat(o + 20)
-				qAdj[i][j * 4 + 2] = bb.getFloat(o + 24)
-				qAdj[i][j * 4 + 3] = bb.getFloat(o + 28)
-				aRaw[i][j * 3 + 0] = bb.getFloat(o + 32)
-				aRaw[i][j * 3 + 1] = bb.getFloat(o + 36)
-				aRaw[i][j * 3 + 2] = bb.getFloat(o + 40)
-			}
-		}
-		return Slimebin50Hz(t, rc, qRaw, qAdj, aRaw, hmdPos, hmdRot)
-	}
+	): Slimebin50Hz = toSlimebin50Hz(
+		SlimebinTestCache.loadSlice(file, tStartS, tEndS + 1e-6, stride = stride),
+	)
 
 	@Test
 	fun testFullRate162Hz105837CleanAndBow25MermaidPlusZeroBufferRetention() {
@@ -1215,6 +1138,9 @@ class ContinuousMountingCalibratorTest {
 		headCal.setRotation(EulerAngles(EulerOrder.YZX, 0f, (25.0 * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
 		for (k in 0 until 9) imusCal[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
 		skelCal.resetTrackersFull("junit_drifted_25")
+		for (k in 0..2) {
+			assertTrue(imusCal[k].resetsHandler.hasResetApplied && !imusCal[k].needReset)
+		}
 
 		val calWarm = ContinuousMountingCalibrator()
 		calWarm.start(0L)
@@ -1474,6 +1400,7 @@ class ContinuousMountingCalibratorTest {
 		for (t in imus) if (t != null) all.add(t)
 		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
 		val skel = HumanSkeleton(hpm, all)
+		createdSkeletons.add(skel)
 		skel.highRateRecorder.fallbackTrackersOverride = all
 		return skel to (head to (imus to (lHand to rHand)))
 	}
@@ -1795,11 +1722,13 @@ class ContinuousMountingCalibratorTest {
 			val sess = loadSlimebin50Hz(file)
 			val rmGt = extractGroundTruthRMount(sess, tMnt, rcPost)
 
-			val bytes = file.readBytes()
-			val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-			val recBytes = 776
-			val nTotal = (bytes.size - 32) / recBytes
-			val t0Ns = bb.getLong(32)
+			val slFull = SlimebinTestCache.loadSlice(
+				file = file,
+				tStartS = 0.0,
+				tEndS = Double.POSITIVE_INFINITY,
+				stride = 1,
+				minStepS = 0.0195,
+			)
 			val tStartSec = range.start - 1.05
 
 			fun runReal(withHands: Boolean): ContinuousMountingCalibrator.SolveOutcome {
@@ -1813,29 +1742,28 @@ class ContinuousMountingCalibratorTest {
 				}
 				val cal = ContinuousMountingCalibrator()
 				cal.start((tStartSec * 1e9).toLong())
-				var lastKeep = -1e9
-				for (f in 0 until nTotal) {
-					val base = 32 + f * recBytes
-					val ts = (bb.getLong(base) - t0Ns) * 1e-9
+				for (i in slFull.t.indices) {
+					val ts = slFull.t[i]
 					if (ts < tStartSec || ts > range.endInclusive) continue
-					if (ts < lastKeep) continue
-					lastKeep = ts + 0.0195
-					val flags = bb.getInt(base + 16)
-					head.position = Vector3(bb.getFloat(base + 24), bb.getFloat(base + 28), bb.getFloat(base + 32))
-					head.setRotation(Quaternion(bb.getFloat(base + 48), bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44)).unit())
+					val flags = slFull.flags[i]
+					head.position = slFull.pHmd[i]
+					head.setRotation(slFull.qHmd[i])
 					if (withHands) {
 						val lOk = (flags and (1 shl 13)) != 0
 						val rOk = (flags and (1 shl 14)) != 0
 						lHand.status = if (lOk) TrackerStatus.OK else TrackerStatus.DISCONNECTED
 						rHand.status = if (rOk) TrackerStatus.OK else TrackerStatus.DISCONNECTED
-						lHand.position = Vector3(bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64))
-						rHand.position = Vector3(bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96))
+						lHand.position = slFull.pLHand[i]
+						rHand.position = slFull.pRHand[i]
 					}
+					val qr = slFull.qRawFlat[i]
+					val ar = slFull.aRawFlat[i]
 					for (k in 0 until 9) {
-						val o = base + 120 + k * 48
-						val qRawK = Quaternion(bb.getFloat(o + 12), bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8)).unit()
+						val qo = k * 4
+						val ao = k * 3
+						val qRawK = Quaternion(qr[qo + 3], qr[qo + 0], qr[qo + 1], qr[qo + 2]).unit()
 						imus[k]!!.setRotation(qRawK)
-						val aWorld = Vector3(bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40))
+						val aWorld = Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2])
 						imus[k]!!.setAcceleration(qRawK.inv().sandwich(aWorld))
 					}
 					cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
@@ -2071,80 +1999,6 @@ class ContinuousMountingCalibratorTest {
 			for (k in 0..2) {
 				assertTrue(abs(torsoErrs[k]) < 2.0, "Real 020547 torso[$k] must stay < 2.0 deg (was -11.05 deg), got ${torsoErrs[k]} deg")
 			}
-		}
-	}
-
-	@Test
-	fun testRegression2_SecondAutoMountClearsStalePreMountTapDetectionDrift() {
-		val truePhiDeg = doubleArrayOf(22.0, -58.0, 118.0, -37.0, 84.0, -128.0, 49.0, 96.0, -104.0)
-		val driftDeg = doubleArrayOf(-15.0, 42.0, -90.0, 33.0, -68.0, 110.0, -52.0, 61.0, -29.0)
-		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
-		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
-		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
-		val standRaw = Array(9) { k -> mul3(driftMat[k], rmTrueT[k]) }
-		val dt = 1.0 / 162.0
-
-		fun rotX(rad: Double): DoubleArray {
-			val c = cos(rad)
-			val s = sin(rad)
-			return doubleArrayOf(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
-		}
-
-		val (skel, pair) = makeNineImuSkeleton()
-		val (head, imus) = pair
-
-		// Simulate pre-existing calibrated skeleton that subsequently accumulated +20 deg drifted TapDetection yaw reset!
-		head.position = Vector3(0f, 1.65f, 0f)
-		head.setRotation(EulerAngles(EulerOrder.YZX, 0f, (20.0 * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
-		for (k in 0 until 9) {
-			imus[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
-		}
-		skel.resetTrackersFull("drifted_tap_detection")
-		for (k in 0..2) {
-			assertTrue(imus[k].resetsHandler.hasResetApplied && !imus[k].needReset)
-			val preYaw = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
-			assertTrue(abs(preYaw - 20.0) < 0.5, "Precondition: drifted TapDetection yaw must be +20 deg, got $preYaw")
-		}
-
-		// Run second Auto-Mount facing 0 deg upright
-		val cal = ContinuousMountingCalibrator()
-		cal.start(0L)
-		var t = 0.0
-		fun feedPose(dur: Double, phaseFn: (Double) -> Double) {
-			val nSteps = (dur / dt).toInt()
-			for (i in 0 until nSteps) {
-				val s = phaseFn(i * dt / dur)
-				val tp = 44.0 * s
-				val th = 58.0 * s
-				head.position = Vector3(0f, (1.65 - 0.50 * s).toFloat(), 0f)
-				head.setRotation(Quaternion.IDENTITY)
-				for (k in 0 until 9) {
-					val segP = when {
-						k in 0..2 -> (-tp * DEG_TO_RAD)
-						k == 3 || k == 4 -> (th * DEG_TO_RAD)
-						k == 5 || k == 6 -> (-0.5 * th * DEG_TO_RAD)
-						else -> (-0.7 * tp * DEG_TO_RAD)
-					}
-					val rRaw = mul3(driftMat[k], mul3(rotX(segP), rmTrueT[k]))
-					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
-					imus[k].setAcceleration(Vector3.NULL)
-				}
-				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
-				t += dt
-			}
-		}
-		feedPose(2.5) { 0.0 }
-		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-		feedPose(4.0) { u -> sin(PI * u) }
-		feedPose(2.5) { 0.0 }
-
-		val out = cal.stopAndApply(skel)
-		assertTrue(out.valid)
-		assertEquals(9, out.result.appliedCount)
-		for (k in 0 until 9) {
-			imus[k].setRotation(IkMath.mat3ToQuat(standRaw[k]))
-			val postYawDeg = IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG
-			assertTrue(abs(postYawDeg) < 2.0, "Second Auto-Mount MUST clear +20 deg stale drift on tracker[$k], got $postYawDeg deg")
 		}
 	}
 

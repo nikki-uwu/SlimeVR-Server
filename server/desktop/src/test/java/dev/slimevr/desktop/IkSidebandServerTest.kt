@@ -230,6 +230,7 @@ class IkSidebandServerTest {
 		} finally {
 			srv.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -274,6 +275,7 @@ class IkSidebandServerTest {
 			assertTrue(shinVis.localOffsetMeters[0] < -0.030, "Expected outer-left -X offset, got ${shinVis.localOffsetMeters[0]}")
 		} finally {
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -282,9 +284,15 @@ class IkSidebandServerTest {
 		val hpm = HumanPoseManager(emptyList())
 		val skel = HumanSkeleton(hpm, emptyList())
 		val mgr = IkHeadingManager(skel, configPath = tempDir.resolve("ik_heading_config.yml"), startBackgroundWorker = false)
-		val server = IkSidebandServer({ mgr }, port = 0)
+		val server = IkSidebandServer({ mgr }, port = 0, sseIntervalMs = 20L)
 		assertTrue(server.start(), "IkSidebandServer failed to bind ephemeral port")
 		val port = server.boundPort
+		fun awaitZeroSseClients(timeoutMs: Long = 2000L) {
+			val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+			while (server.activeSseClients > 0 && System.nanoTime() < deadlineNs) {
+				Thread.sleep(10L)
+			}
+		}
 		try {
 			repeat(4) {
 				repeat(5) {
@@ -299,14 +307,15 @@ class IkSidebandServerTest {
 					}
 					conn.disconnect()
 				}
-				Thread.sleep(350)
+				awaitZeroSseClients()
 			}
-			Thread.sleep(500)
+			awaitZeroSseClients()
 			val remaining = server.activeSseClients
 			assertEquals(0, remaining, "SSE clients leaked after 20 rapid connect/disconnect cycles: remaining=$remaining")
 		} finally {
 			server.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -381,6 +390,7 @@ class IkSidebandServerTest {
 		} finally {
 			server.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -512,6 +522,7 @@ class IkSidebandServerTest {
 		} finally {
 			server.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -695,6 +706,7 @@ class IkSidebandServerTest {
 		} finally {
 			server.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -760,6 +772,7 @@ class IkSidebandServerTest {
 				// Intentionally never run so dispatch hits timeout
 			},
 			port = 0,
+			dispatchTimeoutMs = 150L,
 		)
 		assertTrue(srvTimeout.start())
 		try {
@@ -777,6 +790,7 @@ class IkSidebandServerTest {
 		} finally {
 			srvTimeout.stop()
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 }

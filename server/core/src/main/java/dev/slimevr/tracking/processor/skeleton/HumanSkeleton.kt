@@ -567,7 +567,7 @@ class HumanSkeleton(
 			ikHeadingManager.applyAutoHeadingDownstream(nowNs)
 		}
 		updateBones()
-		if (enforceConstraints) {
+		if (enforceConstraints && !pauseTracking) {
 			// TODO re-enable toggling correctConstraints once
 			// https://github.com/SlimeVR/SlimeVR-Server/issues/1297 is solved
 			headBone.updateWithConstraints(false)

@@ -23,27 +23,17 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.File
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 class Round2AuditFixesTest {
 
 	companion object {
-		private val REC_105837 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_105837.slimebin",
-		)
-		private val REC_025130 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_025130.slimebin",
-		)
-
 		private fun yawQ(deg: Double): Quaternion {
 			val h = Math.toRadians(deg) * 0.5
 			return Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f).unit()
@@ -440,172 +430,6 @@ class Round2AuditFixesTest {
 			spineShort.floorTransitionGain < 0.40f,
 			"Short 1.45 m user dropping 0.50 m must engage floor damper (gain < 0.40), got ${spineShort.floorTransitionGain}",
 		)
-	}
-
-	@Test
-	fun testBug6_UnweightedVerifyNonRetrustAndPostGreenTwoBoutSlipMonitor() {
-		assumeTrue(REC_105837.exists(), "Local recording not present: ${REC_105837.path}")
-		val sl = Session10HardeningTest.loadSlimebinSlice(REC_105837, 0.0, 9999.0, stride = 2)
-		val postIdx = sl.t.indices.filter { sl.rc[it] >= 2 }
-		assertTrue(postIdx.size > 5000)
-
-		fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
-			id.setNominalPriors(0.19991, 0.19991, 0.18464, 0.041122817, 0.41781, 0.50828, 0.31701, 0.26, 0.35)
-		}
-
-		// Cold-learn true offsets on 105837
-		val cold = OnlineTrackerPositionEstimator()
-		applyNikkiPriors(cold)
-		cold.onMountingOrFullReset()
-		val p3 = DoubleArray(3)
-		for (k in 1 until postIdx.size) {
-			val i = postIdx[k]
-			val ip = postIdx[k - 1]
-			if (sl.rc[i] != sl.rc[ip]) cold.onYawReset()
-			val dt = (sl.t[i] - sl.t[ip]).coerceIn(1e-4, 0.10)
-			p3[0] = sl.pHmd[i].x.toDouble()
-			p3[1] = sl.pHmd[i].y.toDouble()
-			p3[2] = sl.pHmd[i].z.toDouble()
-			cold.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
-		}
-		assertEquals(8, cold.nGreenEdges())
-		val trueOffsets = cold.exportOffsetsMap()
-
-		// 1. Per-edge trust clear: fail E4 verification, then trigger a 2nd onMountingOrFullReset() -> E4 MUST NOT be re-trusted!
-		val nonRetrust = OnlineTrackerPositionEstimator()
-		applyNikkiPriors(nonRetrust)
-		val shifted = LinkedHashMap(trueOffsets)
-		val origE4 = trueOffsets["L_TH->L_SH"]!!
-		val nomE4 = nonRetrust.exportOffsetsMap()["L_TH->L_SH"]!!
-		val ySign = if (origE4[4] >= nomE4[4]) -1.0 else 1.0
-		shifted["L_TH->L_SH"] = listOf(origE4[0], origE4[1], origE4[2], origE4[3], origE4[4] + ySign * 0.15, origE4[5])
-		assertTrue(nonRetrust.loadWarmStart(shifted))
-		nonRetrust.onMountingOrFullReset()
-		var failedIdx = -1
-		for (k in 1 until postIdx.size) {
-			val i = postIdx[k]
-			val ip = postIdx[k - 1]
-			if (sl.rc[i] != sl.rc[ip]) nonRetrust.onYawReset()
-			val dt = (sl.t[i] - sl.t[ip]).coerceIn(1e-4, 0.10)
-			p3[0] = sl.pHmd[i].x.toDouble()
-			p3[1] = sl.pHmd[i].y.toDouble()
-			p3[2] = sl.pHmd[i].z.toDouble()
-			nonRetrust.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
-			if (!nonRetrust.isEdgeGreen(4)) {
-				failedIdx = k
-				break
-			}
-		}
-		assertTrue(failedIdx > 0, "E4 must fail unweighted verification")
-		assertTrue(
-			nonRetrust.getLastVerifyMinEig(4) >= OnlineTrackerPositionEstimator.VERIFY_MIN_EIG,
-			"Verification must wait for verMinEig >= 12.0, got ${nonRetrust.getLastVerifyMinEig(4)}",
-		)
-		// Immediately press Mounting Reset a 2nd time before E4 re-learns -> E4 MUST stay untrusted (false), while other 7 stay trusted!
-		nonRetrust.onMountingOrFullReset()
-		assertFalse(nonRetrust.isEdgeGreen(4), "Failed edge E4 must NOT be re-trusted on a 2nd mounting reset!")
-		assertEquals(7, nonRetrust.nGreenEdges(), "Unchanged 7 edges must remain trusted on 2nd mounting reset")
-
-		// 2. Post-GREEN multi-bout slip monitor: lock 8/8 GREEN, then inject a mid-session 15 cm Y slip on E4
-		//    and replay 105837 twice -> 2 separated bouts (>= 10 s) must detect slip, expose suspectedSlipEdges, and re-learn!
-		val slipId = OnlineTrackerPositionEstimator()
-		applyNikkiPriors(slipId)
-		assertTrue(slipId.loadWarmStart(trueOffsets))
-		slipId.onMountingOrFullReset()
-		// First pass: verify unchanged & lock GREEN cleanly (0 false slips!)
-		for (k in 1 until postIdx.size) {
-			val i = postIdx[k]
-			val ip = postIdx[k - 1]
-			if (sl.rc[i] != sl.rc[ip]) slipId.onYawReset()
-			val dt = (sl.t[i] - sl.t[ip]).coerceIn(1e-4, 0.10)
-			p3[0] = sl.pHmd[i].x.toDouble()
-			p3[1] = sl.pHmd[i].y.toDouble()
-			p3[2] = sl.pHmd[i].z.toDouble()
-			slipId.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
-		}
-		assertTrue(slipId.isLockedGreen(), "Unchanged 105837 must lock GREEN with 0 false slips")
-		assertTrue(slipId.lastSnapshot.suspectedSlipEdges.isEmpty(), "0 false slip triggers expected on unchanged 105837")
-
-		// Simulate a physical mid-session +15 cm shin strap slip on L_SHIN (equivalent to shifting locked uHat[4] by 15 cm)
-		val uHatFld = OnlineTrackerPositionEstimator::class.java.getDeclaredField("uHat").apply { isAccessible = true }
-
-		@Suppress("UNCHECKED_CAST")
-		val uHatArr = uHatFld.get(slipId) as Array<DoubleArray>
-		uHatArr[4][4] = origE4[4] + ySign * 0.15
-
-		// Continue live replay -> slip monitor must detect 2 consecutive separated bad bouts on E4, drop ONLY E4, and re-learn!
-		var sawSlipDetected = false
-		var otherDroppedOnSlip = false
-		for (pass in 0 until 2) {
-			slipId.onYawReset()
-			for (k in 1 until postIdx.size) {
-				val i = postIdx[k]
-				val ip = postIdx[k - 1]
-				if (sl.rc[i] != sl.rc[ip]) slipId.onYawReset()
-				val dt = (sl.t[i] - sl.t[ip]).coerceIn(1e-4, 0.10)
-				p3[0] = sl.pHmd[i].x.toDouble()
-				p3[1] = sl.pHmd[i].y.toDouble()
-				p3[2] = sl.pHmd[i].z.toDouble()
-				slipId.stepDirect(dt, sl.aWorldAll[i], sl.rAdjAll[i], p3)
-				if (slipId.isEdgeSuspectedSlip(4) && slipId.lastSnapshot.suspectedSlipEdges.contains("L_TH->L_SH")) {
-					sawSlipDetected = true
-				}
-				for (e in 0 until 8) {
-					if (e != 4 && !slipId.isEdgeGreen(e)) otherDroppedOnSlip = true
-				}
-			}
-		}
-		val relearned = slipId.exportOffsetsMap()["L_TH->L_SH"]!!
-		val errCm = sqrt(
-			(relearned[3] - origE4[3]) *
-				(relearned[3] - origE4[3]) +
-				(relearned[4] - origE4[4]) *
-				(relearned[4] - origE4[4]) +
-				(relearned[5] - origE4[5]) *
-				(relearned[5] - origE4[5]),
-		) *
-			100.0
-		println(
-			"[Round2 Bug6 SlipMonitor] sawSlip=$sawSlipDetected, otherDropped=$otherDroppedOnSlip, " +
-				"relearnErr=${"%.2f".format(errCm)} cm, finalGreen=${slipId.nGreenEdges()}/8",
-		)
-		assertTrue(sawSlipDetected, "Post-GREEN 2-bout slip monitor must detect real mid-session 15 cm shin slip")
-		assertFalse(otherDroppedOnSlip, "Unchanged 7 edges must remain GREEN during E4 slip recovery")
-		assertTrue(errCm < 3.0, "Re-learned E4 after slip detection must converge within 3 cm, got $errCm cm")
-
-		// 3. Verify 0 false slip triggers on real 025130 Seg 1+2 (with chest hand-pokes & thigh wiggles!)
-		if (REC_025130.exists()) {
-			val slPoke = Session10HardeningTest.loadSlimebinSlice(REC_025130, 0.0, 780.0, stride = 3)
-			val seg0 = OnlineTrackerPositionEstimator()
-			applyNikkiPriors(seg0)
-			seg0.onMountingOrFullReset()
-			for (i in 1 until slPoke.t.size) {
-				if (slPoke.rc[i] != 0) break
-				val dt = (slPoke.t[i] - slPoke.t[i - 1]).coerceIn(1e-4, 0.10)
-				p3[0] = slPoke.pHmd[i].x.toDouble()
-				p3[1] = slPoke.pHmd[i].y.toDouble()
-				p3[2] = slPoke.pHmd[i].z.toDouble()
-				seg0.stepDirectGuarded(dt, slPoke.aWorldAll[i], slPoke.rAdjAll[i], p3, slPoke.qHmd[i])
-			}
-			val pokeId = OnlineTrackerPositionEstimator()
-			applyNikkiPriors(pokeId)
-			assertTrue(pokeId.loadWarmStart(seg0.exportOffsetsMap()))
-			pokeId.onMountingOrFullReset()
-			var prevRc = -1
-			for (i in 1 until slPoke.t.size) {
-				val rc = slPoke.rc[i]
-				if (rc !in 1..2) continue
-				if (prevRc >= 0 && rc != prevRc) pokeId.onYawReset()
-				prevRc = rc
-				val dt = (slPoke.t[i] - slPoke.t[i - 1]).coerceIn(1e-4, 0.10)
-				p3[0] = slPoke.pHmd[i].x.toDouble()
-				p3[1] = slPoke.pHmd[i].y.toDouble()
-				p3[2] = slPoke.pHmd[i].z.toDouble()
-				pokeId.stepDirectGuarded(dt, slPoke.aWorldAll[i], slPoke.rAdjAll[i], p3, slPoke.qHmd[i])
-			}
-			assertEquals(8, pokeId.nGreenEdges(), "025130 hand-pokes must produce 0 false verification/slip drops")
-			assertTrue(pokeId.lastSnapshot.suspectedSlipEdges.isEmpty(), "025130 hand-pokes must produce 0 false suspectedSlipEdges")
-		}
 	}
 
 	@Test

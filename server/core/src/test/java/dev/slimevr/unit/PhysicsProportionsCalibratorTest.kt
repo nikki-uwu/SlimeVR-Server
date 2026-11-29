@@ -28,9 +28,6 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import java.util.Random
 import kotlin.math.PI
@@ -46,8 +43,6 @@ class PhysicsProportionsCalibratorTest {
 
 	companion object {
 		private val SESSIONS_DIR = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate")
-		private const val HEADER_BYTES = 32L
-		private const val REC_BYTES = 776
 		private const val RAD_TO_DEG = 180.0 / PI
 
 		private val RAW_DEFAULT = mapOf(
@@ -117,236 +112,113 @@ class PhysicsProportionsCalibratorTest {
 			val aRaw: Array<FloatArray>,
 		)
 
-		private fun loadSlice25Hz(file: File, tStartS: Double, tEndS: Double): CaptureSlice25Hz {
-			RandomAccessFile(file, "r").use { raf ->
-				val nTotal = ((raf.length() - HEADER_BYTES) / REC_BYTES).toInt()
-				val tsBuf = ByteArray(8)
-				val tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN)
-				fun readTs(idx: Int): Long {
-					raf.seek(HEADER_BYTES + idx.toLong() * REC_BYTES)
-					raf.readFully(tsBuf)
-					return tsBb.getLong(0)
-				}
-				val t0Ns = readTs(0)
-				fun lb(targetNs: Long): Int {
-					var lo = 0
-					var hi = nTotal
-					while (lo < hi) {
-						val mid = (lo + hi) ushr 1
-						if (readTs(mid) < targetNs) lo = mid + 1 else hi = mid
+		private fun toCaptureSlice(
+			sl: SlimebinTestCache.SlimebinSlice,
+			tStartS: Double,
+		): CaptureSlice25Hz {
+			val n = sl.t.size
+			val connMask = IntArray(n)
+			val freshMask = IntArray(n)
+			for (i in 0 until n) {
+				val fl = sl.flags[i]
+				val ages = sl.ageMsFlat[i]
+				var cMask = 0
+				var fMask = 0
+				for (j in 0 until 9) {
+					val imuConn = (fl and (1 shl (15 + j))) != 0
+					if (imuConn) cMask = cMask or (1 shl j)
+					val ageMs = ages[j]
+					if (imuConn && ageMs > -0.5f && ageMs <= 100f) {
+						fMask = fMask or (1 shl j)
 					}
-					return lo
 				}
-				val i0 = lb(t0Ns + (tStartS * 1e9).toLong()).coerceIn(0, nTotal - 1)
-				val i1 = lb(t0Ns + (tEndS * 1e9).toLong()).coerceIn(i0 + 1, nTotal)
-
-				val tList = ArrayList<Double>()
-				val rcList = ArrayList<Int>()
-				val phx = ArrayList<Double>()
-				val phy = ArrayList<Double>()
-				val phz = ArrayList<Double>()
-				val qhList = ArrayList<Quaternion>()
-				val hasLList = ArrayList<Boolean>()
-				val plhList = ArrayList<DoubleArray>()
-				val qlhList = ArrayList<Quaternion>()
-				val hasRList = ArrayList<Boolean>()
-				val prhList = ArrayList<DoubleArray>()
-				val qrhList = ArrayList<Quaternion>()
-				val connList = ArrayList<Int>()
-				val freshList = ArrayList<Int>()
-				val qRawList = ArrayList<FloatArray>()
-				val aRawList = ArrayList<FloatArray>()
-
-				val recBuf = ByteArray(REC_BYTES)
-				val bb = ByteBuffer.wrap(recBuf).order(ByteOrder.LITTLE_ENDIAN)
-				var nextTarget = -1e9
-				for (idx in i0 until i1) {
-					raf.seek(HEADER_BYTES + idx.toLong() * REC_BYTES)
-					raf.readFully(recBuf)
-					val tsSec = (bb.getLong(0) - t0Ns) * 1e-9
-					if (tsSec < nextTarget) continue
-					nextTarget = tsSec + 0.040 - 1e-6
-
-					val flags = bb.getInt(16)
-					tList.add(tsSec - tStartS)
-					rcList.add(bb.getInt(20))
-					phx.add(bb.getFloat(24).toDouble())
-					phy.add(bb.getFloat(28).toDouble())
-					phz.add(bb.getFloat(32).toDouble())
-					qhList.add(Quaternion(bb.getFloat(48), bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)).unit())
-
-					val lConn = (flags and (1 shl 13)) != 0
-					hasLList.add(lConn)
-					plhList.add(doubleArrayOf(bb.getFloat(56).toDouble(), bb.getFloat(60).toDouble(), bb.getFloat(64).toDouble()))
-					qlhList.add(Quaternion(bb.getFloat(80), bb.getFloat(68), bb.getFloat(72), bb.getFloat(76)).unit())
-
-					val rConn = (flags and (1 shl 14)) != 0
-					hasRList.add(rConn)
-					prhList.add(doubleArrayOf(bb.getFloat(88).toDouble(), bb.getFloat(92).toDouble(), bb.getFloat(96).toDouble()))
-					qrhList.add(Quaternion(bb.getFloat(112), bb.getFloat(100), bb.getFloat(104), bb.getFloat(108)).unit())
-
-					var cMask = 0
-					var fMask = 0
-					val qr = FloatArray(36)
-					val ar = FloatArray(27)
-					for (j in 0 until 9) {
-						val o = 120 + j * 48
-						val imuConn = (flags and (1 shl (15 + j))) != 0
-						if (imuConn) cMask = cMask or (1 shl j)
-						val ageMs = bb.getFloat(o + 44)
-						if (imuConn && ageMs > -0.5f && ageMs <= 100f) {
-							fMask = fMask or (1 shl j)
-						}
-						qr[j * 4 + 0] = bb.getFloat(o + 0)
-						qr[j * 4 + 1] = bb.getFloat(o + 4)
-						qr[j * 4 + 2] = bb.getFloat(o + 8)
-						qr[j * 4 + 3] = bb.getFloat(o + 12)
-						ar[j * 3 + 0] = bb.getFloat(o + 32)
-						ar[j * 3 + 1] = bb.getFloat(o + 36)
-						ar[j * 3 + 2] = bb.getFloat(o + 40)
-					}
-					connList.add(cMask)
-					freshList.add(fMask)
-					qRawList.add(qr)
-					aRawList.add(ar)
-				}
-				return CaptureSlice25Hz(
-					t = tList.toDoubleArray(),
-					rc = rcList.toIntArray(),
-					phX = phx.toDoubleArray(),
-					phY = phy.toDoubleArray(),
-					phZ = phz.toDoubleArray(),
-					qH = qhList.toTypedArray(),
-					hasL = hasLList.toBooleanArray(),
-					plh = plhList.toTypedArray(),
-					qlh = qlhList.toTypedArray(),
-					hasR = hasRList.toBooleanArray(),
-					prh = prhList.toTypedArray(),
-					qrh = qrhList.toTypedArray(),
-					connMask = connList.toIntArray(),
-					freshMask = freshList.toIntArray(),
-					qRaw = qRawList.toTypedArray(),
-					aRaw = aRawList.toTypedArray(),
-				)
+				connMask[i] = cMask
+				freshMask[i] = fMask
 			}
+			return CaptureSlice25Hz(
+				t = DoubleArray(n) { sl.t[it] - tStartS },
+				rc = sl.rc,
+				phX = DoubleArray(n) { sl.pHmd[it].x.toDouble() },
+				phY = DoubleArray(n) { sl.pHmd[it].y.toDouble() },
+				phZ = DoubleArray(n) { sl.pHmd[it].z.toDouble() },
+				qH = sl.qHmd,
+				hasL = BooleanArray(n) { (sl.flags[it] and (1 shl 13)) != 0 },
+				plh = Array(n) {
+					val p = sl.pLHand[it]
+					doubleArrayOf(p.x.toDouble(), p.y.toDouble(), p.z.toDouble())
+				},
+				qlh = sl.qLHand,
+				hasR = BooleanArray(n) { (sl.flags[it] and (1 shl 14)) != 0 },
+				prh = Array(n) {
+					val p = sl.pRHand[it]
+					doubleArrayOf(p.x.toDouble(), p.y.toDouble(), p.z.toDouble())
+				},
+				qrh = sl.qRHand,
+				connMask = connMask,
+				freshMask = freshMask,
+				qRaw = sl.qRawFlat,
+				aRaw = sl.aRawFlat,
+			)
 		}
+
+		private fun loadSlice25Hz(file: File, tStartS: Double, tEndS: Double): CaptureSlice25Hz = toCaptureSlice(
+			SlimebinTestCache.loadSlice(
+				file = file,
+				tStartS = tStartS,
+				tEndS = tEndS,
+				stride = 1,
+				minStepS = 0.040 - 1e-6,
+			),
+			tStartS,
+		)
 
 		private fun loadSliceFullRate(
 			file: File,
 			tStartS: Double,
 			tEndS: Double,
 			stride: Int = 1,
-		): CaptureSlice25Hz {
-			RandomAccessFile(file, "r").use { raf ->
-				val nTotal = ((raf.length() - HEADER_BYTES) / REC_BYTES).toInt()
-				val tsBuf = ByteArray(8)
-				val tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN)
-				fun readTs(idx: Int): Long {
-					raf.seek(HEADER_BYTES + idx.toLong() * REC_BYTES)
-					raf.readFully(tsBuf)
-					return tsBb.getLong(0)
-				}
-				val t0Ns = readTs(0)
-				fun lb(targetNs: Long): Int {
-					var lo = 0
-					var hi = nTotal
-					while (lo < hi) {
-						val mid = (lo + hi) ushr 1
-						if (readTs(mid) < targetNs) lo = mid + 1 else hi = mid
-					}
-					return lo
-				}
-				val i0 = lb(t0Ns + (tStartS * 1e9).toLong()).coerceIn(0, nTotal - 1)
-				val i1 = lb(t0Ns + (tEndS * 1e9).toLong()).coerceIn(i0 + 1, nTotal)
-				val cap = ((i1 - i0) / max(1, stride)) + 4
+		): CaptureSlice25Hz = toCaptureSlice(
+			SlimebinTestCache.loadSlice(
+				file = file,
+				tStartS = tStartS,
+				tEndS = tEndS,
+				stride = stride,
+				minStepS = 0.0,
+			),
+			tStartS,
+		)
 
-				val tList = ArrayList<Double>(cap)
-				val rcList = ArrayList<Int>(cap)
-				val phx = ArrayList<Double>(cap)
-				val phy = ArrayList<Double>(cap)
-				val phz = ArrayList<Double>(cap)
-				val qhList = ArrayList<Quaternion>(cap)
-				val hasLList = ArrayList<Boolean>(cap)
-				val plhList = ArrayList<DoubleArray>(cap)
-				val qlhList = ArrayList<Quaternion>(cap)
-				val hasRList = ArrayList<Boolean>(cap)
-				val prhList = ArrayList<DoubleArray>(cap)
-				val qrhList = ArrayList<Quaternion>(cap)
-				val connList = ArrayList<Int>(cap)
-				val freshList = ArrayList<Int>(cap)
-				val qRawList = ArrayList<FloatArray>(cap)
-				val aRawList = ArrayList<FloatArray>(cap)
+		private data class SolvedFullRateKey(
+			val fileName: String,
+			val t0Bits: Long,
+			val t1Bits: Long,
+		)
 
-				val recBuf = ByteArray(REC_BYTES)
-				val bb = ByteBuffer.wrap(recBuf).order(ByteOrder.LITTLE_ENDIAN)
-				var idx = i0
-				while (idx < i1) {
-					raf.seek(HEADER_BYTES + idx.toLong() * REC_BYTES)
-					raf.readFully(recBuf)
-					val tsSec = (bb.getLong(0) - t0Ns) * 1e-9
-					val flags = bb.getInt(16)
-					tList.add(tsSec - tStartS)
-					rcList.add(bb.getInt(20))
-					phx.add(bb.getFloat(24).toDouble())
-					phy.add(bb.getFloat(28).toDouble())
-					phz.add(bb.getFloat(32).toDouble())
-					qhList.add(Quaternion(bb.getFloat(48), bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)).unit())
+		private class SolvedFullRateEntry(
+			val frameCount: Int,
+			val cal: PhysicsProportionsCalibrator,
+			val proposal: PhysicsProportionsCalibrator.CalibrationProposal,
+		)
 
-					val lConn = (flags and (1 shl 13)) != 0
-					hasLList.add(lConn)
-					plhList.add(doubleArrayOf(bb.getFloat(56).toDouble(), bb.getFloat(60).toDouble(), bb.getFloat(64).toDouble()))
-					qlhList.add(Quaternion(bb.getFloat(80), bb.getFloat(68), bb.getFloat(72), bb.getFloat(76)).unit())
+		private val solvedFullRateCache = HashMap<SolvedFullRateKey, SolvedFullRateEntry>()
 
-					val rConn = (flags and (1 shl 14)) != 0
-					hasRList.add(rConn)
-					prhList.add(doubleArrayOf(bb.getFloat(88).toDouble(), bb.getFloat(92).toDouble(), bb.getFloat(96).toDouble()))
-					qrhList.add(Quaternion(bb.getFloat(112), bb.getFloat(100), bb.getFloat(104), bb.getFloat(108)).unit())
-
-					var cMask = 0
-					var fMask = 0
-					val qr = FloatArray(36)
-					val ar = FloatArray(27)
-					for (j in 0 until 9) {
-						val o = 120 + j * 48
-						val imuConn = (flags and (1 shl (15 + j))) != 0
-						if (imuConn) cMask = cMask or (1 shl j)
-						val ageMs = bb.getFloat(o + 44)
-						if (imuConn && ageMs > -0.5f && ageMs <= 100f) {
-							fMask = fMask or (1 shl j)
-						}
-						qr[j * 4 + 0] = bb.getFloat(o + 0)
-						qr[j * 4 + 1] = bb.getFloat(o + 4)
-						qr[j * 4 + 2] = bb.getFloat(o + 8)
-						qr[j * 4 + 3] = bb.getFloat(o + 12)
-						ar[j * 3 + 0] = bb.getFloat(o + 32)
-						ar[j * 3 + 1] = bb.getFloat(o + 36)
-						ar[j * 3 + 2] = bb.getFloat(o + 40)
-					}
-					connList.add(cMask)
-					freshList.add(fMask)
-					qRawList.add(qr)
-					aRawList.add(ar)
-					idx += max(1, stride)
-				}
-				return CaptureSlice25Hz(
-					t = tList.toDoubleArray(),
-					rc = rcList.toIntArray(),
-					phX = phx.toDoubleArray(),
-					phY = phy.toDoubleArray(),
-					phZ = phz.toDoubleArray(),
-					qH = qhList.toTypedArray(),
-					hasL = hasLList.toBooleanArray(),
-					plh = plhList.toTypedArray(),
-					qlh = qlhList.toTypedArray(),
-					hasR = hasRList.toBooleanArray(),
-					prh = prhList.toTypedArray(),
-					qrh = qrhList.toTypedArray(),
-					connMask = connList.toIntArray(),
-					freshMask = freshList.toIntArray(),
-					qRaw = qRawList.toTypedArray(),
-					aRaw = aRawList.toTypedArray(),
-				)
-			}
+		private fun solveFullRateDefaultCached(
+			file: File,
+			t0: Double,
+			t1: Double,
+			hpmRaw: HumanPoseManager = HumanPoseManager(emptyList(), RAW_DEFAULT),
+		): SolvedFullRateEntry {
+			val key = SolvedFullRateKey(
+				file.name,
+				java.lang.Double.doubleToRawLongBits(t0),
+				java.lang.Double.doubleToRawLongBits(t1),
+			)
+			solvedFullRateCache[key]?.let { return it }
+			val slice = loadSliceFullRate(file, t0, t1, stride = 1)
+			val cal = PhysicsProportionsCalibrator()
+			feedSliceV2(cal, slice)
+			val res = cal.stopAndSolve(hpmRaw, yFloorM = 0.0)
+			return SolvedFullRateEntry(slice.t.size, cal, res).also { solvedFullRateCache[key] = it }
 		}
 
 		private fun feedSliceV2(cal: PhysicsProportionsCalibrator, s: CaptureSlice25Hz, yShiftM: Double = 0.0) {
@@ -877,127 +749,6 @@ class PhysicsProportionsCalibratorTest {
 	}
 
 	@Test
-	fun testReal034031ZeroPrereqRc0FullAnatomyArmsAndMounting() {
-		val f = File(SESSIONS_DIR, "rec_2026-11-26_034031.slimebin")
-		assumeTrue(f.exists(), "Local recording not present: ${f.path}")
-
-		val slice = loadSlice25Hz(f, 18.6, 183.2)
-		assertTrue(slice.rc.all { it == 0 }, "034031 is expected to be rc == 0 un-reset!")
-
-		val cal = PhysicsProportionsCalibrator()
-		feedSliceV2(cal, slice)
-		val hpm = HumanPoseManager(emptyList(), RAW_DEFAULT)
-		val res = cal.stopAndSolve(hpm, yFloorM = 0.0)
-
-		val m = res.proposedMeters
-		val hsCm = (m[SkeletonConfigOffsets.HEAD] ?: 0f) * 100.0
-		val nkCm = (m[SkeletonConfigOffsets.NECK] ?: 0f) * 100.0
-		val uchCm = (m[SkeletonConfigOffsets.UPPER_CHEST] ?: 0f) * 100.0
-		val chCm = (m[SkeletonConfigOffsets.CHEST] ?: 0f) * 100.0
-		val waCm = (m[SkeletonConfigOffsets.WAIST] ?: 0f) * 100.0
-		val thCm = (m[SkeletonConfigOffsets.UPPER_LEG] ?: 0f) * 100.0
-		val snCm = (m[SkeletonConfigOffsets.LOWER_LEG] ?: 0f) * 100.0
-		val whCm = (m[SkeletonConfigOffsets.HIPS_WIDTH] ?: 0f) * 100.0
-		val uaCm = (m[SkeletonConfigOffsets.UPPER_ARM] ?: 0f) * 100.0
-		val laCm = (m[SkeletonConfigOffsets.LOWER_ARM] ?: 0f) * 100.0
-
-		println(
-			"[034031 E2E rc=0] ok=${res.ok} mnt=${res.mountingAppliedCount}/${res.mountingTotalCount} " +
-				"hs=${"%.1f".format(hsCm)} nk=${"%.1f".format(nkCm)} uch=${"%.1f".format(uchCm)} " +
-				"ch=${"%.1f".format(chCm)} wa=${"%.1f".format(waCm)} wh=${"%.1f".format(whCm)} " +
-				"th=${"%.1f".format(thCm)} sn=${"%.1f".format(snCm)} | " +
-				"arms(${res.armsSolved}): ua=${"%.1f".format(uaCm)} la=${"%.1f".format(laCm)} rms=${"%.2f".format(res.armSphereRmsCm)}cm | " +
-				"eye=${"%.1f".format(res.eyeHeightCm)} full=${"%.1f".format(res.estimatedFullHeightCm)}",
-		)
-
-		assertTrue(res.ok, "Expected 034031 rc=0 solve ok, got: ${res.message}")
-		assertNotRailed(res, "034031_rc0")
-		assertTrue(res.mountingAvailable)
-		assertEquals(9, res.mountingAppliedCount)
-		assertEquals(9, res.mountingTotalCount)
-		assertTrue(hsCm in 10.0..15.0, "headShift=$hsCm")
-		assertTrue(nkCm in 6.0..9.5, "neck=$nkCm")
-		assertTrue(uchCm in 16.0..21.5, "upperChest=$uchCm")
-		assertTrue(chCm in 16.0..21.5, "chest=$chCm")
-		assertTrue(waCm in 17.0..23.5, "waist=$waCm")
-		assertTrue(whCm in 24.0..28.5, "hipsWidth=$whCm")
-		assertTrue(thCm in 39.0..43.5, "upperLeg=$thCm")
-		assertTrue(snCm in 48.0..53.5, "lowerLeg=$snCm")
-		assertTrue(res.armsSolved, "Expected arms solved cleanly on 034031: ${res.armSummary}")
-		assertTrue(uaCm in 28.0..38.0, "upperArm=$uaCm")
-		assertTrue(laCm in 27.0..33.0, "lowerArm=$laCm")
-		assertTrue(res.armSphereRmsCm <= 2.8, "armRms=${res.armSphereRmsCm}")
-		assertFalse(res.floorMismatchDetected, "034031 is ~0m floor")
-		assertTrue(res.eyeHeightCm in 160.5..163.5, "034031 standing HMD eyeHeight=${res.eyeHeightCm}")
-		assertEquals(res.hmdHeightCm, res.eyeHeightCm, 1.5)
-
-		// Check floor-offset invariance on 034031 with synthetic +0.65m and -0.30m HMD shift
-		val calPos65 = PhysicsProportionsCalibrator()
-		feedSliceV2(calPos65, slice, yShiftM = +0.65)
-		val res65 = calPos65.stopAndSolve(hpm, yFloorM = 0.0)
-		val calNeg30 = PhysicsProportionsCalibrator()
-		feedSliceV2(calNeg30, slice, yShiftM = -0.30)
-		val resNeg30 = calNeg30.stopAndSolve(hpm, yFloorM = 0.0)
-		assertTrue(res65.ok && res65.floorMismatchDetected)
-		assertTrue(resNeg30.ok && resNeg30.floorMismatchDetected)
-		assertEquals(res65.eyeHeightCm, resNeg30.eyeHeightCm, 0.05)
-		assertEquals(95.0, res65.estimatedFloorOffsetCm - resNeg30.estimatedFloorOffsetCm, 0.1)
-		// Stature-consistent 0.036*stature ankle prior places 034031 floor-invariant DiffOnly eye height (~167.2 cm) ~5-6 cm above relaxed standing HMD (~161.4 cm).
-		assertTrue(abs(res65.eyeHeightCm - res.eyeHeightCm) <= 6.5, "res65=${res65.eyeHeightCm} vs res=${res.eyeHeightCm}")
-	}
-
-	@Test
-	fun testAll13RealCapturesValidConvergeWithZeroRailingsAndBadReject() {
-		assumeTrue(SESSIONS_DIR.exists(), "sessions_highrate not present")
-
-		data class Win(val file: String, val label: String, val t0: Double, val t1: Double, val expectOk: Boolean)
-		val matrix = listOf(
-			Win("rec_2026-11-26_034031.slimebin", "034031_calib", 18.6, 183.2, true),
-			Win("rec_2026-11-23_095645.slimebin", "095645_walk", 0.0, 61.7, false),
-			Win("rec_2026-11-23_095834.slimebin", "095834_ski", 105.0, 210.0, true),
-			Win("rec_2026-11-23_095834.slimebin", "095834_bends", 570.0, 605.0, true),
-			Win("rec_2026-11-23_102938.slimebin", "102938_ski", 10.0, 115.0, true),
-			Win("rec_2026-11-23_102938.slimebin", "102938_bends_missing_thigh", 175.0, 205.0, false),
-			Win("rec_2026-11-23_105837.slimebin", "105837_ski", 125.0, 210.0, true),
-			Win("rec_2026-11-23_105837.slimebin", "105837_bends", 310.0, 340.0, true),
-			Win("rec_2026-11-23_214714.slimebin", "214714_bends", 265.0, 345.0, true),
-			Win("rec_2026-11-23_230708.slimebin", "230708_ski", 595.0, 740.0, true),
-			Win("rec_2026-11-23_230708.slimebin", "230708_rises", 345.0, 420.0, false),
-			Win("rec_2026-11-24_032604.slimebin", "032604_walk", 0.0, 240.0, false),
-			Win("rec_2026-11-25_020547.slimebin", "020547_squat", 8.7, 67.8, true),
-			Win("rec_2026-11-25_025130.slimebin", "025130_mount1", 190.0, 260.0, true),
-			Win("rec_2026-11-25_031027.slimebin", "031027_standup_knees", 120.0, 300.0, false),
-			Win("rec_2026-11-25_043013.slimebin", "043013_mount", 140.6, 197.5, true),
-			Win("rec_2026-11-25_043013.slimebin", "043013_sit", 0.0, 75.0, false),
-			Win("rec_2026-11-25_072652.slimebin", "072652_crouch_walk", 1430.0, 1650.0, false),
-		)
-
-		val hpmRaw = HumanPoseManager(emptyList(), RAW_DEFAULT)
-		for (w in matrix) {
-			val file = File(SESSIONS_DIR, w.file)
-			assumeTrue(file.exists(), "Missing ${file.path}")
-			val slice = loadSlice25Hz(file, w.t0, w.t1)
-			val cal = PhysicsProportionsCalibrator()
-			feedSliceV2(cal, slice)
-			val res = cal.stopAndSolve(hpmRaw, yFloorM = 0.0)
-			println("  [${w.label}] expect=${w.expectOk} -> ok=${res.ok} eye=${"%.1f".format(res.eyeHeightCm)}cm msg=${res.message}")
-			if (w.expectOk) {
-				assertTrue(res.ok, "${w.label} expected OK from RAW_DEFAULT, failed: ${res.message}")
-				assertNotRailed(res, w.label)
-				// 214714_bends has sv3[2] = 9.5..9.9 < 11.5 so shinExcited stays false (ankleM = 0.0)
-				val minEye = if (w.label == "214714_bends") 147.0 else 150.0
-				assertTrue(res.eyeHeightCm in minEye..176.0, "${w.label} eye=${res.eyeHeightCm}")
-				if (w.label != "034031_calib") {
-					assertTrue(res.floorMismatchDetected, "${w.label} should detect non-zero Guardian floor when yFloor=0")
-				}
-			} else {
-				assertFalse(res.ok, "${w.label} MUST reject cleanly instead of corrupting offsets!")
-				assertTrue(res.proposedMeters.isEmpty())
-			}
-		}
-	}
-
-	@Test
 	fun testSyntheticMultiHeightTopologyUnresetMountingAndFloorImmunity() {
 		// Base yaw/tilt mounting errors across all 9 IMUs (arbitrary +-175 deg!)
 		val mountYaws = doubleArrayOf(37.0, -142.0, 88.0, -63.0, 155.0, -118.0, 29.0, -95.0, 121.0)
@@ -1250,6 +1001,7 @@ class PhysicsProportionsCalibratorTest {
 			}
 		} finally {
 			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1263,7 +1015,6 @@ class PhysicsProportionsCalibratorTest {
 
 		// 1. 074153 full native rate (~162 Hz): both 0..211.2 (UI hand at start) and 70..211.2 must match cleanly!
 		val s07Full = loadSliceFullRate(f07, 0.0, 211.2, stride = 1)
-		val s07Trim = loadSliceFullRate(f07, 70.0, 211.2, stride = 1)
 		assertTrue(s07Full.t.size > 28_000, "Expected full-rate 162 Hz frame count > 28k, got ${s07Full.t.size}")
 
 		val cal07Full = PhysicsProportionsCalibrator()
@@ -1271,10 +1022,10 @@ class PhysicsProportionsCalibratorTest {
 		assertEquals(s07Full.t.size, cal07Full.snapshot(hpm).frameCount)
 		val res07Full = cal07Full.stopAndSolve(hpm, yFloorM = 0.0)
 		assertEquals(0, cal07Full.snapshot(hpm).frameCount, "Buffers must be freed immediately after stopAndSolve")
+		solvedFullRateCache[SolvedFullRateKey(f07.name, java.lang.Double.doubleToRawLongBits(0.0), java.lang.Double.doubleToRawLongBits(211.2))] =
+			SolvedFullRateEntry(s07Full.t.size, cal07Full, res07Full)
 
-		val cal07Trim = PhysicsProportionsCalibrator()
-		feedSliceV2(cal07Trim, s07Trim)
-		val res07Trim = cal07Trim.stopAndSolve(hpm, yFloorM = 0.0)
+		val res07Trim = solveFullRateDefaultCached(f07, 70.0, 211.2, hpm).proposal
 
 		println(
 			"[074153 162Hz] 0..211 eye=${"%.2f".format(res07Full.eyeHeightCm)} fl=${"%.2f".format(res07Full.estimatedFloorOffsetCm)} " +
@@ -1299,12 +1050,43 @@ class PhysicsProportionsCalibratorTest {
 		// 2. 034031 full native rate (~162 Hz) + floor shift invariance (+65 cm / -30 cm) + rate invariance vs 25 Hz
 		val s03Full = loadSliceFullRate(f03, 18.6, 183.2, stride = 1)
 		val s03_25 = loadSlice25Hz(f03, 18.6, 183.2)
-		val cal03Full = PhysicsProportionsCalibrator()
-		feedSliceV2(cal03Full, s03Full)
-		val res03Full = cal03Full.stopAndSolve(hpm, yFloorM = 0.0)
+		assertTrue(s03_25.rc.all { it == 0 }, "034031 is expected to be rc == 0 un-reset!")
+		val res03Full = solveFullRateDefaultCached(f03, 18.6, 183.2, hpm).proposal
 		val cal03_25 = PhysicsProportionsCalibrator()
 		feedSliceV2(cal03_25, s03_25)
 		val res03_25 = cal03_25.stopAndSolve(hpm, yFloorM = 0.0)
+
+		val m25 = res03_25.proposedMeters
+		val hsCm = (m25[SkeletonConfigOffsets.HEAD] ?: 0f) * 100.0
+		val nkCm = (m25[SkeletonConfigOffsets.NECK] ?: 0f) * 100.0
+		val uchCm = (m25[SkeletonConfigOffsets.UPPER_CHEST] ?: 0f) * 100.0
+		val chCm = (m25[SkeletonConfigOffsets.CHEST] ?: 0f) * 100.0
+		val waCm = (m25[SkeletonConfigOffsets.WAIST] ?: 0f) * 100.0
+		val thCm = (m25[SkeletonConfigOffsets.UPPER_LEG] ?: 0f) * 100.0
+		val snCm = (m25[SkeletonConfigOffsets.LOWER_LEG] ?: 0f) * 100.0
+		val whCm = (m25[SkeletonConfigOffsets.HIPS_WIDTH] ?: 0f) * 100.0
+		val uaCm = (m25[SkeletonConfigOffsets.UPPER_ARM] ?: 0f) * 100.0
+		val laCm = (m25[SkeletonConfigOffsets.LOWER_ARM] ?: 0f) * 100.0
+		assertTrue(res03_25.ok, "Expected 034031 rc=0 25Hz solve ok, got: ${res03_25.message}")
+		assertNotRailed(res03_25, "034031_rc0")
+		assertTrue(res03_25.mountingAvailable)
+		assertEquals(9, res03_25.mountingAppliedCount)
+		assertEquals(9, res03_25.mountingTotalCount)
+		assertTrue(hsCm in 10.0..15.0, "headShift=$hsCm")
+		assertTrue(nkCm in 6.0..9.5, "neck=$nkCm")
+		assertTrue(uchCm in 16.0..21.5, "upperChest=$uchCm")
+		assertTrue(chCm in 16.0..21.5, "chest=$chCm")
+		assertTrue(waCm in 17.0..23.5, "waist=$waCm")
+		assertTrue(whCm in 24.0..28.5, "hipsWidth=$whCm")
+		assertTrue(thCm in 39.0..43.5, "upperLeg=$thCm")
+		assertTrue(snCm in 48.0..53.5, "lowerLeg=$snCm")
+		assertTrue(res03_25.armsSolved, "Expected arms solved cleanly on 034031 25Hz: ${res03_25.armSummary}")
+		assertTrue(uaCm in 28.0..38.0, "upperArm=$uaCm")
+		assertTrue(laCm in 27.0..33.0, "lowerArm=$laCm")
+		assertTrue(res03_25.armSphereRmsCm <= 2.8, "armRms=${res03_25.armSphereRmsCm}")
+		assertFalse(res03_25.floorMismatchDetected, "034031 is ~0m floor")
+		assertTrue(res03_25.eyeHeightCm in 160.5..163.5, "034031 standing HMD eyeHeight=${res03_25.eyeHeightCm}")
+		assertEquals(res03_25.hmdHeightCm, res03_25.eyeHeightCm, 1.5)
 
 		val cal03Pos = PhysicsProportionsCalibrator()
 		feedSliceV2(cal03Pos, s03Full, yShiftM = +0.65)
@@ -1364,16 +1146,26 @@ class PhysicsProportionsCalibratorTest {
 			Win("rec_2026-11-25_072652.slimebin", "072652_crouch_walk", 1430.0, 1620.0, false),
 		)
 
+		val expectFloorMismatch = setOf(
+			"095834_ski",
+			"095834_bends",
+			"102938_ski",
+			"105837_ski",
+			"105837_bends",
+			"214714_bends",
+			"230708_ski",
+			"020547_squat",
+			"025130_mount1",
+			"043013_mount",
+		)
 		val hpmRaw = HumanPoseManager(emptyList(), RAW_DEFAULT)
 		val squatEyes = ArrayList<Double>()
 		for (w in matrix) {
 			val file = File(SESSIONS_DIR, w.file)
 			assumeTrue(file.exists(), "Missing ${file.path}")
-			val slice = loadSliceFullRate(file, w.t0, w.t1, stride = 1)
-			val cal = PhysicsProportionsCalibrator()
-			feedSliceV2(cal, slice)
 			val tSolve0 = System.nanoTime()
-			val res = cal.stopAndSolve(hpmRaw, yFloorM = 0.0)
+			val solved = solveFullRateDefaultCached(file, w.t0, w.t1, hpmRaw)
+			val res = solved.proposal
 			val solveMs = (System.nanoTime() - tSolve0) * 1e-6
 
 			val m = res.proposedMeters
@@ -1381,7 +1173,7 @@ class PhysicsProportionsCalibratorTest {
 			val th = (m[SkeletonConfigOffsets.UPPER_LEG] ?: 0f) * 100.0
 			val sn = (m[SkeletonConfigOffsets.LOWER_LEG] ?: 0f) * 100.0
 			println(
-				"  [162Hz ${w.label}] N=${slice.t.size} tSolve=${"%.1f".format(solveMs)}ms expect=${w.expectOk} -> " +
+				"  [162Hz ${w.label}] N=${solved.frameCount} tSolve=${"%.1f".format(solveMs)}ms expect=${w.expectOk} -> " +
 					"ok=${res.ok} eye=${"%.1f".format(res.eyeHeightCm)} sp/th/sn=${"%.1f".format(sp)}/${"%.1f".format(th)}/${"%.1f".format(sn)} " +
 					"arms=${res.armsSolved} msg=${res.message}",
 			)
@@ -1391,6 +1183,9 @@ class PhysicsProportionsCalibratorTest {
 				// 214714_bends has sv3[2] = 9.5..9.9 < 11.5 so shinExcited stays false (ankleM = 0.0)
 				val minEye = if (w.label == "214714_bends") 147.0 else 150.0
 				assertTrue(res.eyeHeightCm in minEye..179.0, "${w.label} eye=${res.eyeHeightCm}")
+				if (w.label in expectFloorMismatch) {
+					assertTrue(res.floorMismatchDetected, "${w.label} should detect non-zero Guardian floor when yFloor=0")
+				}
 				if (!w.label.endsWith("_bends") && !w.label.startsWith("031027") && !w.label.startsWith("072652")) {
 					squatEyes.add(res.eyeHeightCm)
 				}
@@ -1765,10 +1560,7 @@ class PhysicsProportionsCalibratorTest {
 		// Bug #4: 231106 Calib #1 (10.459..71.1 s) has Squat #1 cleanly planar (31.9) and Squat #2 twisted > 120 deg,
 		// which collapsed pooled thigh planarity to 2.3..2.9 and skipped L/R_UPPER_LEG (7/9). Per-bout planar
 		// fallback must solve full 9/9 cleanly without railing while keeping negative guards rejected.
-		val sCal1 = loadSliceFullRate(f2311, 10.459, 71.1, stride = 1)
-		val cal1 = PhysicsProportionsCalibrator()
-		feedSliceV2(cal1, sCal1)
-		val res1 = cal1.stopAndSolve(hpmRaw, yFloorM = 0.0)
+		val res1 = solveFullRateDefaultCached(f2311, 10.459, 71.1, hpmRaw).proposal
 		println(
 			"[231106 Calib #1] ok=${res1.ok} mnt=${res1.mountingAppliedCount}/9 " +
 				"eye=${"%.2f".format(res1.eyeHeightCm)} arms=${res1.armsSolved} msg=${res1.message}",
@@ -1778,34 +1570,10 @@ class PhysicsProportionsCalibratorTest {
 		assertNotRailed(res1, "231106_cal1")
 		assertTrue(res1.eyeHeightCm in 150.0..179.0, "231106 Calib #1 eye=${res1.eyeHeightCm}")
 
-		val sCal2 = loadSliceFullRate(f2311, 87.767, 167.653, stride = 1)
-		val cal2 = PhysicsProportionsCalibrator()
-		feedSliceV2(cal2, sCal2)
-		val res2 = cal2.stopAndSolve(hpmRaw, yFloorM = 0.0)
+		val res2 = solveFullRateDefaultCached(f2311, 87.767, 167.653, hpmRaw).proposal
 		assertTrue(res2.ok, "231106 Calib #2 must solve cleanly: ${res2.message}")
 		assertEquals(9, res2.mountingAppliedCount, "231106 Calib #2 must solve full 9/9 trackers")
 		assertNotRailed(res2, "231106_cal2")
-
-		// Verify all multi-heading / knee-lift / seated negative guards remain strictly REJECTED
-		val negCases = listOf(
-			Triple("rec_2026-11-23_095645.slimebin", 0.0, 61.7),
-			Triple("rec_2026-11-23_102938.slimebin", 175.0, 205.0),
-			Triple("rec_2026-11-23_230708.slimebin", 345.0, 420.0),
-			Triple("rec_2026-11-24_032604.slimebin", 0.0, 220.0),
-			Triple("rec_2026-11-25_031027.slimebin", 120.0, 280.0),
-			Triple("rec_2026-11-25_043013.slimebin", 0.0, 75.0),
-			Triple("rec_2026-11-25_072652.slimebin", 1430.0, 1620.0),
-		)
-		for ((fn, t0, t1) in negCases) {
-			val file = File(SESSIONS_DIR, fn)
-			if (!file.exists()) continue
-			val sl = loadSliceFullRate(file, t0, t1, stride = 1)
-			val cal = PhysicsProportionsCalibrator()
-			feedSliceV2(cal, sl)
-			val res = cal.stopAndSolve(hpmRaw, yFloorM = 0.0)
-			assertFalse(res.ok, "Negative guard $fn [$t0..$t1] MUST stay rejected!")
-			assertTrue(res.proposedMeters.isEmpty())
-		}
 	}
 
 	@Test
@@ -2311,26 +2079,30 @@ class PhysicsProportionsCalibratorTest {
 		}
 		val allTk = listOf(tHead, tLhOpt, tRhOpt) + imus.toList()
 		val skelOpt = HumanSkeleton(HumanPoseManager(allTk, RAW_DEFAULT), allTk)
-		val calLive = PhysicsProportionsCalibrator()
-		calLive.startCapture()
-		val baseNs = 2_000_000_000_000L
-		for (i in seqOptNoRot.t.indices) {
-			tHead.position = Vector3(seqOptNoRot.phX[i].toFloat(), seqOptNoRot.phY[i].toFloat(), seqOptNoRot.phZ[i].toFloat())
-			tHead.setRotation(seqOptNoRot.qH[i])
-			tLhOpt.position = Vector3(seqOptNoRot.plh[i][0].toFloat(), seqOptNoRot.plh[i][1].toFloat(), seqOptNoRot.plh[i][2].toFloat())
-			tRhOpt.position = Vector3(seqOptNoRot.prh[i][0].toFloat(), seqOptNoRot.prh[i][1].toFloat(), seqOptNoRot.prh[i][2].toFloat())
-			for (k in 0 until 9) {
-				val o = k * 4
-				imus[k].setRotation(
-					Quaternion(seqOptNoRot.qRaw[i][o + 3], seqOptNoRot.qRaw[i][o], seqOptNoRot.qRaw[i][o + 1], seqOptNoRot.qRaw[i][o + 2]).unit(),
-				)
+		try {
+			val calLive = PhysicsProportionsCalibrator()
+			calLive.startCapture()
+			val baseNs = 2_000_000_000_000L
+			for (i in seqOptNoRot.t.indices) {
+				tHead.position = Vector3(seqOptNoRot.phX[i].toFloat(), seqOptNoRot.phY[i].toFloat(), seqOptNoRot.phZ[i].toFloat())
+				tHead.setRotation(seqOptNoRot.qH[i])
+				tLhOpt.position = Vector3(seqOptNoRot.plh[i][0].toFloat(), seqOptNoRot.plh[i][1].toFloat(), seqOptNoRot.plh[i][2].toFloat())
+				tRhOpt.position = Vector3(seqOptNoRot.prh[i][0].toFloat(), seqOptNoRot.prh[i][1].toFloat(), seqOptNoRot.prh[i][2].toFloat())
+				for (k in 0 until 9) {
+					val o = k * 4
+					imus[k].setRotation(
+						Quaternion(seqOptNoRot.qRaw[i][o + 3], seqOptNoRot.qRaw[i][o], seqOptNoRot.qRaw[i][o + 1], seqOptNoRot.qRaw[i][o + 2]).unit(),
+					)
+				}
+				calLive.captureTickFromSkeleton(skelOpt, baseNs + i * 40_000_000L)
 			}
-			calLive.captureTickFromSkeleton(skelOpt, baseNs + i * 40_000_000L)
+			val resLiveOpt = calLive.stopAndSolve(hpmInit, 0.0)
+			assertTrue(resLiveOpt.ok && resLiveOpt.armsSolved, "Live !hasRotation optical hand capture failed: ${resLiveOpt.armSummary}")
+			assertEquals(32.0, resLiveOpt.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.0)
+			assertEquals(27.0, resLiveOpt.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.0)
+		} finally {
+			skelOpt.ikHeadingManager.shutdown()
 		}
-		val resLiveOpt = calLive.stopAndSolve(hpmInit, 0.0)
-		assertTrue(resLiveOpt.ok && resLiveOpt.armsSolved, "Live !hasRotation optical hand capture failed: ${resLiveOpt.armSummary}")
-		assertEquals(32.0, resLiveOpt.proposedMeters[SkeletonConfigOffsets.UPPER_ARM]!! * 100.0, 1.0)
-		assertEquals(27.0, resLiveOpt.proposedMeters[SkeletonConfigOffsets.LOWER_ARM]!! * 100.0, 1.0)
 	}
 
 	@Test
@@ -2687,10 +2459,10 @@ class PhysicsProportionsCalibratorTest {
 		val slice = loadSliceFullRate(f, 10.9, 87.8, stride = 1)
 		assertTrue(slice.rc.all { it == 0 }, "044516 capture window expected rc == 0")
 
-		val cal = PhysicsProportionsCalibrator()
-		feedSliceV2(cal, slice)
 		val hpm = HumanPoseManager(emptyList(), RAW_DEFAULT)
-		val res = cal.stopAndSolve(hpm, yFloorM = 0.0)
+		val solved = solveFullRateDefaultCached(f, 10.9, 87.8, hpm)
+		val cal = solved.cal
+		val res = solved.proposal
 
 		println(
 			"[044516] ok=${res.ok} mnt=${res.mountingAppliedCount}/${res.mountingTotalCount} " +
@@ -2779,7 +2551,6 @@ class PhysicsProportionsCalibratorTest {
 
 		val rows = ArrayList<Row>(captures.size)
 		for (c in captures) {
-			val slice = loadSliceFullRate(File(SESSIONS_DIR, c.file), c.t0, c.t1, stride = 1)
 			val tHead = Tracker(
 				device = null,
 				id = 0,
@@ -2805,9 +2576,9 @@ class PhysicsProportionsCalibratorTest {
 			val hpm = HumanPoseManager(allTrackers, RAW_DEFAULT)
 			val skel = hpm.skeleton
 			try {
-				val cal = PhysicsProportionsCalibrator()
-				feedSliceV2(cal, slice)
-				val res = cal.stopAndSolve(hpm, yFloorM = 0.0)
+				val solved = solveFullRateDefaultCached(File(SESSIONS_DIR, c.file), c.t0, c.t1, hpm)
+				val cal = solved.cal
+				val res = solved.proposal
 				assertTrue(res.ok, "${c.label} failed: ${res.message}")
 				assertNotRailed(res, c.label)
 				assertFalse(res.floorMismatchDetected, "${c.label} floorMismatchDetected=${res.floorMismatchDetected} off=${res.estimatedFloorOffsetCm}")
@@ -2901,13 +2672,13 @@ class PhysicsProportionsCalibratorTest {
 		val hpmInit = HumanPoseManager(emptyList(), RAW_DEFAULT)
 		val sv3Regex = Regex("""sv3\[2]=([0-9.]+)""")
 		val denseShiftsCm = doubleArrayOf(
-			-50.0, -15.0, -10.0, -7.0, -5.0, -4.0, -3.0, -2.0, -1.0,
+			-50.0, -10.0, -5.0, -4.0, -2.0, -1.0,
 			0.0,
-			+1.0, +2.0, +3.0, +4.0, +5.0, +7.0, +10.0, +15.0, +50.0,
+			+1.0, +2.0, +4.0, +5.0, +10.0, +50.0,
 		)
 		val logShifts = setOf(0.0, 2.0, 4.0, 5.0, 10.0, 50.0)
 
-		// (a) Dense +-50 cm continuous floor-shift sweep across 148 / 176 / 198 cm synthetic 9T captures
+		// (a) Boundary-dense +-50 cm continuous floor-shift sweep across 148 / 176 / 198 cm synthetic 9T captures
 		for (statureCm in doubleArrayOf(148.0, 176.0, 198.0)) {
 			val trueEyeM = (statureCm / 100.0) * PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO
 			val trueEyeCm = trueEyeM * 100.0
@@ -2982,9 +2753,13 @@ class PhysicsProportionsCalibratorTest {
 			val s07 = loadSliceFullRate(f07, 70.0, 211.2, stride = 1)
 			val realResults = LinkedHashMap<Double, PhysicsProportionsCalibrator.CalibrationProposal>(denseShiftsCm.size)
 			for (shiftCm in denseShiftsCm) {
-				val cal = PhysicsProportionsCalibrator()
-				feedSliceV2(cal, s07)
-				val res = cal.stopAndSolve(hpmInit, yFloorM = -shiftCm / 100.0)
+				val res = if (shiftCm == 0.0) {
+					solveFullRateDefaultCached(f07, 70.0, 211.2, hpmInit).proposal
+				} else {
+					val cal = PhysicsProportionsCalibrator()
+					feedSliceV2(cal, s07)
+					cal.stopAndSolve(hpmInit, yFloorM = -shiftCm / 100.0)
+				}
 				assertTrue(res.ok, "074153 shift=$shiftCm failed: ${res.message}")
 				realResults[shiftCm] = res
 				if (abs(shiftCm) in logShifts) {

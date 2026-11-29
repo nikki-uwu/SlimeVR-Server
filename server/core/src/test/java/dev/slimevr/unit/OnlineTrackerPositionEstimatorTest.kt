@@ -23,12 +23,9 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -66,6 +63,45 @@ class OnlineTrackerPositionEstimatorTest {
 		val REAL_SLIMEBIN_120851 = File(
 			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-28_120851.slimebin",
 		)
+
+		private fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
+			id.setNominalPriors(
+				upperChestLen = 0.19991,
+				chestLen = 0.19991,
+				waistLen = 0.18464,
+				hipLen = 0.041122817,
+				upperLegLen = 0.41781,
+				lowerLegLen = 0.50828,
+				upperArmLen = 0.31701,
+				hipsWidth = 0.26,
+				shouldersWidth = 0.35,
+			)
+		}
+
+		@Volatile
+		private var cached105837TrueOffsets: Map<String, List<Double>>? = null
+
+		private fun getOrLearn105837TrueOffsets(): Map<String, List<Double>> {
+			cached105837TrueOffsets?.let { return it }
+			val sl1058 = SlimebinTestCache.loadSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
+			val postIdx = sl1058.t.indices.filter { sl1058.rc[it] >= 2 }
+			val cold = OnlineTrackerPositionEstimator()
+			applyNikkiPriors(cold)
+			cold.onMountingOrFullReset()
+			val p3 = DoubleArray(3)
+			for (k in 1 until postIdx.size) {
+				val i = postIdx[k]
+				val ip = postIdx[k - 1]
+				if (sl1058.rc[i] != sl1058.rc[ip]) cold.onYawReset()
+				val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+				p3[0] = sl1058.pHmd[i].x.toDouble()
+				p3[1] = sl1058.pHmd[i].y.toDouble()
+				p3[2] = sl1058.pHmd[i].z.toDouble()
+				cold.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+			}
+			assertEquals(8, cold.nGreenEdges(), "Baseline cold learn on 105837 must converge 8/8 GREEN")
+			return cold.exportOffsetsMap().also { cached105837TrueOffsets = it }
+		}
 	}
 
 	@Test
@@ -177,122 +213,21 @@ class OnlineTrackerPositionEstimatorTest {
 
 	@Test
 	fun testRealSession105837ClosureAndGreenConvergence() {
-		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
+		assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
 
-		val bytes = REAL_SLIMEBIN_105837.readBytes()
-		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val recBytes = 776
-		val nFrames = (bytes.size - 32) / recBytes
-		assertTrue(nFrames > 20000)
+		val slFull = SlimebinTestCache.loadSlice(REAL_SLIMEBIN_105837, 0.0, Double.POSITIVE_INFINITY, stride = 1)
+		assertTrue(slFull.t.size > 20000)
 
 		// Load post-mounting-reset frames (resetCounter >= 2)
-		val tList = ArrayList<Double>(nFrames)
-		val rcList = ArrayList<Int>(nFrames)
-		val qRawList = ArrayList<FloatArray>(nFrames)
-		val qAdjList = ArrayList<FloatArray>(nFrames)
-		val aRawList = ArrayList<FloatArray>(nFrames)
-		val phList = ArrayList<DoubleArray>(nFrames)
-
-		for (f in 0 until nFrames) {
-			val base = 32 + f * recBytes
-			val monoNs = bb.getLong(base)
-			val rc = bb.getInt(base + 20)
-			if (rc < 2) continue
-			tList.add(monoNs * 1e-9)
-			rcList.add(rc)
-			phList.add(
-				doubleArrayOf(
-					bb.getFloat(base + 24).toDouble(),
-					bb.getFloat(base + 28).toDouble(),
-					bb.getFloat(base + 32).toDouble(),
-				),
-			)
-			val qr = FloatArray(36)
-			val qa = FloatArray(36)
-			val ar = FloatArray(27)
-			for (j in 0 until 9) {
-				val iOff = base + 120 + j * 48
-				qr[j * 4 + 0] = bb.getFloat(iOff + 0)
-				qr[j * 4 + 1] = bb.getFloat(iOff + 4)
-				qr[j * 4 + 2] = bb.getFloat(iOff + 8)
-				qr[j * 4 + 3] = bb.getFloat(iOff + 12)
-				qa[j * 4 + 0] = bb.getFloat(iOff + 16)
-				qa[j * 4 + 1] = bb.getFloat(iOff + 20)
-				qa[j * 4 + 2] = bb.getFloat(iOff + 24)
-				qa[j * 4 + 3] = bb.getFloat(iOff + 28)
-				ar[j * 3 + 0] = bb.getFloat(iOff + 32)
-				ar[j * 3 + 1] = bb.getFloat(iOff + 36)
-				ar[j * 3 + 2] = bb.getFloat(iOff + 40)
-			}
-			qRawList.add(qr)
-			qAdjList.add(qa)
-			aRawList.add(ar)
-		}
-
-		// Recover per-rc pure-Y yaw alignment psi matching TrackerResetsHandler.getWorldHeadingFix()
-		val n = tList.size
-		val rAdjAll = Array(n) { i ->
-			val r = DoubleArray(81)
-			val qa = qAdjList[i]
-			for (j in 0 until 9) {
-				IkMath.quatToMat3(
-					Quaternion(qa[j * 4 + 3], qa[j * 4 + 0], qa[j * 4 + 1], qa[j * 4 + 2]),
-					r,
-					j * 9,
-				)
-			}
-			r
-		}
-		val rRawAll = Array(n) { i ->
-			val r = DoubleArray(81)
-			val qr = qRawList[i]
-			for (j in 0 until 9) {
-				IkMath.quatToMat3(
-					Quaternion(qr[j * 4 + 3], qr[j * 4 + 0], qr[j * 4 + 1], qr[j * 4 + 2]),
-					r,
-					j * 9,
-				)
-			}
-			r
-		}
-		val aWorldAll = Array(n) { DoubleArray(27) }
-		val uniqueRcs = rcList.distinct()
-		for (segRc in uniqueRcs) {
-			val ix = rcList.indices.filter { rcList[it] == segRc }
-			if (ix.size < 20) continue
-			for (j in 0 until 9) {
-				var cNum = 0.0
-				var sNum = 0.0
-				var k = 3
-				while (k < ix.size) {
-					val i0 = ix[k - 3]
-					val i1 = ix[k]
-					val rr0 = rRawAll[i0]
-					val rr1 = rRawAll[i1]
-					val ra0 = rAdjAll[i0]
-					val ra1 = rAdjAll[i1]
-					val o = j * 9
-					val wrx = 0.5 * ((rr1[o + 6] * rr0[o + 3] + rr1[o + 7] * rr0[o + 4] + rr1[o + 8] * rr0[o + 5]) - (rr1[o + 3] * rr0[o + 6] + rr1[o + 4] * rr0[o + 7] + rr1[o + 5] * rr0[o + 8]))
-					val wrz = 0.5 * ((rr1[o + 3] * rr0[o + 0] + rr1[o + 4] * rr0[o + 1] + rr1[o + 5] * rr0[o + 2]) - (rr1[o + 0] * rr0[o + 3] + rr1[o + 1] * rr0[o + 4] + rr1[o + 2] * rr0[o + 5]))
-					val wax = 0.5 * ((ra1[o + 6] * ra0[o + 3] + ra1[o + 7] * ra0[o + 4] + ra1[o + 8] * ra0[o + 5]) - (ra1[o + 3] * ra0[o + 6] + ra1[o + 4] * ra0[o + 7] + ra1[o + 5] * ra0[o + 8]))
-					val waz = 0.5 * ((ra1[o + 3] * ra0[o + 0] + ra1[o + 4] * ra0[o + 1] + ra1[o + 5] * ra0[o + 2]) - (ra1[o + 0] * ra0[o + 3] + ra1[o + 1] * ra0[o + 4] + ra1[o + 2] * ra0[o + 5]))
-					cNum += wrx * wax + wrz * waz
-					sNum += wrz * wax - wrx * waz
-					k += 3
-				}
-				val psi = atan2(sNum, cNum)
-				val cp = cos(psi)
-				val sp = sin(psi)
-				for (idx in ix) {
-					val ar = aRawList[idx]
-					val ax = ar[j * 3 + 0].toDouble()
-					val ay = ar[j * 3 + 1].toDouble()
-					val az = ar[j * 3 + 2].toDouble()
-					aWorldAll[idx][j * 3 + 0] = cp * ax + sp * az
-					aWorldAll[idx][j * 3 + 1] = ay
-					aWorldAll[idx][j * 3 + 2] = -sp * ax + cp * az
-				}
-			}
+		val postIdx = slFull.t.indices.filter { slFull.rc[it] >= 2 }
+		val n = postIdx.size
+		val tList = DoubleArray(n) { slFull.t[postIdx[it]] }
+		val rcList = IntArray(n) { slFull.rc[postIdx[it]] }
+		val rAdjAll = Array(n) { slFull.rAdjAll[postIdx[it]] }
+		val aWorldAll = Array(n) { slFull.aWorldAll[postIdx[it]] }
+		val phList = Array(n) {
+			val p = slFull.pHmd[postIdx[it]]
+			doubleArrayOf(p.x.toDouble(), p.y.toDouble(), p.z.toDouble())
 		}
 
 		// Train on first half, validate transport closure drop on disjoint second half!
@@ -361,24 +296,10 @@ class OnlineTrackerPositionEstimatorTest {
 
 	@Test
 	fun testVerifyInsteadOfWipeAcrossMountingResetsOnRealCaptures() {
-		org.junit.jupiter.api.Assumptions.assumeTrue(
+		assumeTrue(
 			REAL_SLIMEBIN_105837.exists(),
 			"Local recording not present: ${REAL_SLIMEBIN_105837.path}",
 		)
-
-		fun applyNikkiPriors(id: OnlineTrackerPositionEstimator) {
-			id.setNominalPriors(
-				upperChestLen = 0.19991,
-				chestLen = 0.19991,
-				waistLen = 0.18464,
-				hipLen = 0.041122817,
-				upperLegLen = 0.41781,
-				lowerLegLen = 0.50828,
-				upperArmLen = 0.31701,
-				hipsWidth = 0.26,
-				shouldersWidth = 0.35,
-			)
-		}
 
 		// Load full 105837 post-reset frames (stride=2 for speed, ~100 Hz)
 		val sl1058 = Session10HardeningTest.loadSlimebinSlice(REAL_SLIMEBIN_105837, 0.0, 9999.0, stride = 2)
@@ -402,6 +323,7 @@ class OnlineTrackerPositionEstimatorTest {
 		}
 		assertEquals(8, cold.nGreenEdges(), "Baseline cold learn on 105837 must converge 8/8 GREEN")
 		val trueOffsets = cold.exportOffsetsMap()
+		if (cached105837TrueOffsets == null) cached105837TrueOffsets = trueOffsets
 
 		// 2. Unchanged straps across mounting reset (cold-converged -> mounting reset -> zero nominal jump!)
 		cold.onMountingOrFullReset()
@@ -558,7 +480,37 @@ class OnlineTrackerPositionEstimatorTest {
 					"nGreen=${pokeVerify.nGreenEdges()}/8, verifying=${(0 until 8).map { pokeVerify.isEdgeVerifying(it) }}",
 			)
 			assertEquals(8, pokeVerify.nGreenEdges(), "Hand-pokes during 025130 Seg 1+2 must NOT falsely drop any unchanged edge!")
+			assertTrue(pokeVerify.lastSnapshot.suspectedSlipEdges.isEmpty(), "025130 hand-pokes must produce 0 false suspectedSlipEdges")
 		}
+
+		// 5b. Per-edge trust clear: failed E4 verification stays untrusted across a 2nd onMountingOrFullReset()!
+		val nonRetrust = OnlineTrackerPositionEstimator()
+		applyNikkiPriors(nonRetrust)
+		assertTrue(nonRetrust.loadWarmStart(shiftedOffsets))
+		nonRetrust.onMountingOrFullReset()
+		var failedIdx = -1
+		for (k in 1 until postIdx.size) {
+			val i = postIdx[k]
+			val ip = postIdx[k - 1]
+			if (sl1058.rc[i] != sl1058.rc[ip]) nonRetrust.onYawReset()
+			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
+			p3[0] = sl1058.pHmd[i].x.toDouble()
+			p3[1] = sl1058.pHmd[i].y.toDouble()
+			p3[2] = sl1058.pHmd[i].z.toDouble()
+			nonRetrust.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
+			if (!nonRetrust.isEdgeGreen(4)) {
+				failedIdx = k
+				break
+			}
+		}
+		assertTrue(failedIdx > 0, "E4 must fail unweighted verification")
+		assertTrue(
+			nonRetrust.getLastVerifyMinEig(4) >= OnlineTrackerPositionEstimator.VERIFY_MIN_EIG,
+			"Verification must wait for verMinEig >= 12.0, got ${nonRetrust.getLastVerifyMinEig(4)}",
+		)
+		nonRetrust.onMountingOrFullReset()
+		assertFalse(nonRetrust.isEdgeGreen(4), "Failed edge E4 must NOT be re-trusted on a 2nd mounting reset!")
+		assertEquals(7, nonRetrust.nGreenEdges(), "Unchanged 7 edges must remain trusted on 2nd mounting reset")
 
 		// 6. Real 031027 unchanged check (converged Seg 0 -> mounting reset -> Seg 0 replay stays 8/8 GREEN)
 		if (REAL_SLIMEBIN_031027.exists()) {
@@ -700,21 +652,7 @@ class OnlineTrackerPositionEstimatorTest {
 		assertTrue(postIdx.size > 5000)
 
 		val p3 = DoubleArray(3)
-		val cold = OnlineTrackerPositionEstimator()
-		applyNikkiPriors(cold)
-		cold.onMountingOrFullReset()
-		for (k in 1 until postIdx.size) {
-			val i = postIdx[k]
-			val ip = postIdx[k - 1]
-			if (sl1058.rc[i] != sl1058.rc[ip]) cold.onYawReset()
-			val dt = (sl1058.t[i] - sl1058.t[ip]).coerceIn(1e-4, 0.10)
-			p3[0] = sl1058.pHmd[i].x.toDouble()
-			p3[1] = sl1058.pHmd[i].y.toDouble()
-			p3[2] = sl1058.pHmd[i].z.toDouble()
-			cold.stepDirect(dt, sl1058.aWorldAll[i], sl1058.rAdjAll[i], p3)
-		}
-		assertEquals(8, cold.nGreenEdges())
-		val trueOffsets = cold.exportOffsetsMap()
+		val trueOffsets = getOrLearn105837TrueOffsets()
 		val origE4 = trueOffsets["L_TH->L_SH"]!!
 
 		// 1. Unchanged straps under continuous +/-45 deg parent-child yaw drift (CHEST +45, L_SH -45):
@@ -843,6 +781,17 @@ class OnlineTrackerPositionEstimatorTest {
 		}
 		assertTrue(sawSlipUnderDrift, "Post-GREEN slip monitor must detect real 15 cm E4 slip under 45 deg drift")
 		assertFalse(otherDroppedPostSlip, "Post-GREEN slip monitor must isolate E4 cleanly")
+		val relearnedPost = postSlip.exportOffsetsMap()["L_TH->L_SH"]!!
+		val errPostCm = sqrt(
+			(relearnedPost[3] - origE4[3]) *
+				(relearnedPost[3] - origE4[3]) +
+				(relearnedPost[4] - origE4[4]) *
+				(relearnedPost[4] - origE4[4]) +
+				(relearnedPost[5] - origE4[5]) *
+				(relearnedPost[5] - origE4[5]),
+		) *
+			100.0
+		assertTrue(errPostCm < 3.0, "Re-learned E4 after post-GREEN slip detection must converge within 3 cm, got $errPostCm cm")
 
 		// 4. Real 234658 session (32-49 deg real WAIST->CHEST & L_TH->L_SH drift): 0 false slips across entire capture!
 		if (REAL_SLIMEBIN_234658.exists()) {

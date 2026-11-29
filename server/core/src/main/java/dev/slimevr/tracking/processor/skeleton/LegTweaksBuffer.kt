@@ -20,7 +20,9 @@ import kotlin.math.*
  * large range of actions and body types.
  */
 
-class LegTweaksBuffer @Suppress("ktlint") constructor() {
+class LegTweaksBuffer @JvmOverloads @Suppress("ktlint") constructor(
+	val timeOfFrame: Long = System.nanoTime(),
+) {
 	// hyperparameters / constants
 	companion object {
 		const val STATE_UNKNOWN = 0
@@ -177,7 +179,6 @@ class LegTweaksBuffer @Suppress("ktlint") constructor() {
 		private set
 
 	// other data
-	val timeOfFrame: Long = System.nanoTime()
 	var parent: LegTweaksBuffer? = null
 		private set
 
@@ -195,6 +196,7 @@ class LegTweaksBuffer @Suppress("ktlint") constructor() {
 	private var leftFootSensitivityAccel = 1.0f
 	private var rightFootSensitivityAccel = 1.0f
 
+	@JvmOverloads
 	constructor(
 		leftFootPosition: Vector3,
 		rightFootPosition: Vector3,
@@ -211,7 +213,8 @@ class LegTweaksBuffer @Suppress("ktlint") constructor() {
 		centerOfMass: Vector3,
 		parent: LegTweaksBuffer,
 		active: Boolean,
-	) : this() {
+		timeOfFrame: Long = System.nanoTime(),
+	) : this(timeOfFrame) {
 		this.leftFootPosition = leftFootPosition
 		this.rightFootPosition = rightFootPosition
 		this.leftKneePosition = leftKneePosition

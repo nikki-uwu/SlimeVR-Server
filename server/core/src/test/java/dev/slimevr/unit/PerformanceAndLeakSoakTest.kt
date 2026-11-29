@@ -2,7 +2,6 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
@@ -15,18 +14,25 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.nio.file.Path
-import java.util.zip.GZIPInputStream
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
 class PerformanceAndLeakSoakTest {
+
+	companion object {
+		@JvmStatic
+		@BeforeAll
+		fun releaseCachedFixtures() {
+			// Ensure .slimebin SoftReference slices retained by earlier suites do not inflate GC pressure during microsecond latency checks.
+			SlimebinTestCache.clear()
+		}
+	}
 
 	private fun makeTracker(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
 		device = null,
@@ -226,6 +232,7 @@ class PerformanceAndLeakSoakTest {
 		val offUsPerTick = (System.nanoTime() - tOff0) * 1e-3 / 50_000.0
 
 		mgr.shutdown()
+		skel.ikHeadingManager.shutdown()
 
 		println(
 			"[PerformanceAndLeakSoakTest] 50k-tick soak PASSED in ${"%.1f".format(soakTotalMs)} ms " +
@@ -243,27 +250,11 @@ class PerformanceAndLeakSoakTest {
 	}
 
 	@Test
-	fun testAutoHeadingInstantZeroMsSkipAndCooperativePacing(@TempDir tmpDir: Path) {
-		val hpm = HumanPoseManager(emptyList())
-		val skel = HumanSkeleton(hpm, emptyList())
+	fun testAutoHeadingInstantZeroMsSkipAndCooperativePacing() {
 		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
-
-		val stream = javaClass.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
-			?: error("Missing /auto_heading_parity_fixture.tsv.gz")
-		val qRows = ArrayList<FloatArray>()
-		val vRows = ArrayList<FloatArray>()
-		BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
-			var line = br.readLine()
-			while (line != null) {
-				if (!line.startsWith("#") && line.isNotBlank()) {
-					val parts = line.split('\t')
-					qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
-					vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
-				}
-				line = br.readLine()
-			}
-		}
+		val qRows = AutoHeadingRecoveryTest.cachedFixture.qRows
+		val vRows = AutoHeadingRecoveryTest.cachedFixture.vRows
 
 		// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip neural net in ~0.0 ms!
 		val qImu = Array(9) { Quaternion.IDENTITY }
@@ -312,7 +303,7 @@ class PerformanceAndLeakSoakTest {
 		assertTrue(statSkipMs < 5.0, "Stationary skip took $statSkipMs ms (expected < 5 ms)")
 
 		// 3. Cooperative pacing spreads T=599 inference smoothly over ~140-260 ms instead of a single CPU spike
-		val net = AutoHeadingOriKotlinNet.loadFromClasspath()
+		val net = AutoHeadingRecoveryTest.cachedOriNet
 		val tBench = 599
 		val qBench = FloatArray(tBench * 36)
 		val vBench = FloatArray(tBench * 21)
@@ -473,6 +464,7 @@ class PerformanceAndLeakSoakTest {
 		val svfUpdates = mgr.trackerPositionEstimator.nUpdates
 
 		mgr.shutdown()
+		skel.ikHeadingManager.shutdown()
 
 		println(
 			"[PerformanceAndLeakSoakTest] 50k ACTIVE-reset soak PASSED in ${"%.1f".format(soakTotalMs)} ms " +

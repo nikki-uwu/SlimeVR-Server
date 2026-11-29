@@ -11,6 +11,7 @@ import dev.slimevr.tracking.trackers.TrackerRole
 import dev.slimevr.tracking.trackers.TrackerStatus
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -140,24 +141,37 @@ class LegTweaksSeatedKneeTest {
 			return max(max(dLTh, dRTh), max(dLSh, dRSh)) * 1000f
 		}
 
-		private fun stepFrame(rig: Rig, sleepMs: Long = 8L) {
-			if (sleepMs > 0L) Thread.sleep(sleepMs)
+		private fun stepFrame(rig: Rig) {
 			rig.hpm.update()
 		}
 	}
 
+	private val createdManagers = ArrayList<HumanPoseManager>()
+
+	private fun newRig(preAdjustedReplay: Boolean = false): Rig = makeRig(preAdjustedReplay).also {
+		createdManagers.add(it.hpm)
+	}
+
+	@AfterEach
+	fun tearDownManagers() {
+		for (hpm in createdManagers) {
+			hpm.skeleton.ikHeadingManager.shutdown()
+		}
+		createdManagers.clear()
+	}
+
 	@Test
 	fun chairSitAndCrossedSitDisableKneeOvershootWithZeroBoneStretch() {
-		val rig = makeRig()
+		val rig = newRig()
 		val skel = rig.hpm.skeleton
 		val lt = skel.legTweaks
 		val standHmdY = rig.hpm.userHeightFromConfig
 
 		// Calibrate standing floor
 		rig.hmd.position = Vector3(0f, standHmdY, 0f)
-		stepFrame(rig, 0L)
+		stepFrame(rig)
 		skel.resetTrackersFull("test-stand")
-		repeat(5) { stepFrame(rig, 10L) }
+		repeat(5) { stepFrame(rig) }
 		assertTrue(lt.isStandingActiveForTest(), "Standing baseline must keep LegTweaks active")
 		assertEquals(1.0f, lt.getStandingBlendForTest(), 1e-4f)
 
@@ -173,7 +187,7 @@ class LegTweaksSeatedKneeTest {
 		rig.rShin.setRotation(shSitQ)
 
 		// Run 0.5 s at dt = 0.02 s -> standingBlend ramps down smoothly to 0
-		repeat(25) { stepFrame(rig, 10L) }
+		repeat(25) { stepFrame(rig) }
 		assertFalse(lt.isStandingActiveForTest(), "Chair sit with horizontal thighs must deactivate LegTweaks")
 		assertEquals(0.0f, lt.getStandingBlendForTest(), 1e-4f)
 		assertEquals(LegTweaksBuffer.UNLOCKED, lt.bufferHead.leftLegState)
@@ -194,7 +208,7 @@ class LegTweaksSeatedKneeTest {
 			rig.rThigh.setRotation(pitchX(78f - 10f * cos(phase)))
 			rig.lShin.setRotation(pitchX(5f + 15f * sin(phase)))
 			rig.rShin.setRotation(pitchX(-8f + 10f * cos(phase)))
-			stepFrame(rig, 8L)
+			stepFrame(rig)
 
 			val fkKneeL = skel.leftKneeTrackerBone.getTailPosition()
 			val fkKneeR = skel.rightKneeTrackerBone.getTailPosition()
@@ -216,7 +230,7 @@ class LegTweaksSeatedKneeTest {
 		rig.lShin.setRotation(rollZ(55f)) // crossed shin horizontally across other knee
 		rig.rThigh.setRotation(pitchX(50f))
 		rig.rShin.setRotation(pitchX(-5f))
-		repeat(15) { stepFrame(rig, 8L) }
+		repeat(15) { stepFrame(rig) }
 		assertFalse(lt.isStandingActiveForTest(), "Crossed chair sit must stay disengaged")
 		assertEquals(0.0f, lt.getStandingBlendForTest(), 1e-4f)
 
@@ -224,14 +238,14 @@ class LegTweaksSeatedKneeTest {
 		skel.resetTrackersYaw("test-seated-yaw-reset")
 		lt.resetFloorLevel()
 		lt.resetBuffer()
-		repeat(5) { stepFrame(rig, 8L) }
+		repeat(5) { stepFrame(rig) }
 		assertFalse(lt.isStandingActiveForTest(), "Resetting floor level while chair-seated must stay disengaged")
 		assertEquals(0.0f, lt.getStandingBlendForTest(), 1e-4f)
 	}
 
 	@Test
 	fun sitToStandAndStandToSitTransitionsAreSmoothWithoutSnaps() {
-		val rig = makeRig()
+		val rig = newRig()
 		val skel = rig.hpm.skeleton
 		val lt = skel.legTweaks
 		val standHmdY = rig.hpm.userHeightFromConfig
@@ -239,16 +253,16 @@ class LegTweaksSeatedKneeTest {
 
 		// Calibrate standing
 		rig.hmd.position = Vector3(0f, standHmdY, 0f)
-		stepFrame(rig, 0L)
+		stepFrame(rig)
 		skel.resetTrackersFull("test-trans")
-		repeat(5) { stepFrame(rig, 10L) }
+		repeat(5) { stepFrame(rig) }
 		assertTrue(lt.isStandingActiveForTest())
 
 		// Lock left foot on ground and move hip/knee slightly so skating correction holds nonzero foot XZ delta
 		rig.hmd.position = Vector3(0.05f, standHmdY, 0.04f)
-		stepFrame(rig, 15L)
+		stepFrame(rig)
 		rig.hmd.position = Vector3(0.06f, standHmdY, 0.05f)
-		stepFrame(rig, 15L)
+		stepFrame(rig)
 
 		// Smooth stand -> chair sit over 50 frames with planted feet (hip translates back onto chair while lowering)
 		var prevKneeL = cKneeL.position
@@ -267,7 +281,7 @@ class LegTweaksSeatedKneeTest {
 			rig.rThigh.setRotation(pitchX(thDeg))
 			rig.lShin.setRotation(pitchX(4f * u))
 			rig.rShin.setRotation(pitchX(4f * u))
-			stepFrame(rig, 10L)
+			stepFrame(rig)
 
 			val curBlend = lt.getStandingBlendForTest()
 			assertTrue(curBlend <= prevBlend + 1e-5f, "standingBlend must decrease monotonically during stand-to-sit")
@@ -304,7 +318,7 @@ class LegTweaksSeatedKneeTest {
 			rig.rThigh.setRotation(pitchX(thDeg))
 			rig.lShin.setRotation(pitchX(4f * u))
 			rig.rShin.setRotation(pitchX(4f * u))
-			stepFrame(rig, 10L)
+			stepFrame(rig)
 
 			val curBlend = lt.getStandingBlendForTest()
 			assertTrue(curBlend >= prevBlend - 1e-5f, "standingBlend must increase monotonically during sit-to-stand")
@@ -332,15 +346,15 @@ class LegTweaksSeatedKneeTest {
 
 	@Test
 	fun standingWalkHighKneeRaiseAndDynamicSquatRemainActive() {
-		val rig = makeRig()
+		val rig = newRig()
 		val skel = rig.hpm.skeleton
 		val lt = skel.legTweaks
 		val standHmdY = rig.hpm.userHeightFromConfig
 
 		rig.hmd.position = Vector3(0f, standHmdY, 0f)
-		stepFrame(rig, 0L)
+		stepFrame(rig)
 		skel.resetTrackersFull("test-walk")
-		repeat(5) { stepFrame(rig, 10L) }
+		repeat(5) { stepFrame(rig) }
 		assertTrue(lt.isStandingActiveForTest())
 		assertEquals(1.0f, lt.getStandingBlendForTest(), 1e-4f)
 
@@ -352,7 +366,7 @@ class LegTweaksSeatedKneeTest {
 			rig.rThigh.setRotation(pitchX(-25f * sin(ph)))
 			rig.lShin.setRotation(pitchX(-20f * max(0f, -sin(ph))))
 			rig.rShin.setRotation(pitchX(-20f * max(0f, sin(ph))))
-			stepFrame(rig, 8L)
+			stepFrame(rig)
 			assertTrue(lt.isStandingActiveForTest(), "Walking must remain active")
 			assertEquals(1.0f, lt.getStandingBlendForTest(), 1e-4f)
 		}
@@ -364,7 +378,7 @@ class LegTweaksSeatedKneeTest {
 		rig.rThigh.setRotation(pitchX(2f))
 		rig.rShin.setRotation(pitchX(0f))
 		repeat(15) {
-			stepFrame(rig, 8L)
+			stepFrame(rig)
 			assertTrue(lt.isStandingActiveForTest(), "Standing high knee raise must remain active")
 			assertEquals(1.0f, lt.getStandingBlendForTest(), 1e-4f)
 		}
@@ -376,7 +390,7 @@ class LegTweaksSeatedKneeTest {
 		rig.lShin.setRotation(pitchX(-22f))
 		rig.rShin.setRotation(pitchX(-22f))
 		repeat(15) {
-			stepFrame(rig, 8L)
+			stepFrame(rig)
 			assertTrue(lt.isStandingActiveForTest(), "Standing ski squat must remain active")
 			assertEquals(1.0f, lt.getStandingBlendForTest(), 1e-4f)
 		}
@@ -387,7 +401,7 @@ class LegTweaksSeatedKneeTest {
 		rig.rThigh.setRotation(Quaternion.IDENTITY)
 		rig.lShin.setRotation(Quaternion.IDENTITY)
 		rig.rShin.setRotation(Quaternion.IDENTITY)
-		repeat(4) { stepFrame(rig, 15L) }
+		repeat(4) { stepFrame(rig) }
 		assertTrue(lt.isStandingActiveForTest())
 		assertEquals(LegTweaksBuffer.LOCKED, lt.bufferHead.leftLegState, "Standing stationary foot lock must still engage")
 	}
@@ -458,11 +472,11 @@ class LegTweaksSeatedKneeTest {
 
 		// 1. 043013: Init Sit (0..44 s), Walk (48..56 s), Sit KneeSwing (72..80 & 100..124 s, skipping brief 91..93 s stand), Sit2 (212..232 s)
 		val f0430 = Session10HardeningTest.loadSlimebinSlice(REC_043013, 0.0, 233.0, stride = 4)
-		val (actInitSit, stInitSit) = replayCapture(makeRig(true), f0430, 1.0, 43.0)
-		val (actWalk0430, _) = replayCapture(makeRig(true), f0430, 48.0, 56.0, calWindowStart = 48.0)
-		val (actSitSwing1, stSwing1) = replayCapture(makeRig(true), f0430, 72.0, 80.0, calWindowStart = 48.0)
-		val (actSitSwing2, stSwing2) = replayCapture(makeRig(true), f0430, 100.0, 124.0, calWindowStart = 48.0)
-		val (actSit2, stSit2) = replayCapture(makeRig(true), f0430, 212.0, 232.0, calWindowStart = 140.0)
+		val (actInitSit, stInitSit) = replayCapture(newRig(true), f0430, 1.0, 43.0)
+		val (actWalk0430, _) = replayCapture(newRig(true), f0430, 48.0, 56.0, calWindowStart = 48.0)
+		val (actSitSwing1, stSwing1) = replayCapture(newRig(true), f0430, 72.0, 80.0, calWindowStart = 48.0)
+		val (actSitSwing2, stSwing2) = replayCapture(newRig(true), f0430, 100.0, 124.0, calWindowStart = 48.0)
+		val (actSit2, stSit2) = replayCapture(newRig(true), f0430, 212.0, 232.0, calWindowStart = 140.0)
 		println(
 			"[Fix6 043013] initSit=${"%.3f".format(actInitSit)}, walk=${"%.3f".format(actWalk0430)}, " +
 				"sitSwing1=${"%.3f".format(actSitSwing1)}, sitSwing2=${"%.3f".format(actSitSwing2)}, sit2=${"%.3f".format(actSit2)}",
@@ -476,21 +490,21 @@ class LegTweaksSeatedKneeTest {
 
 		// 2. 031027: Chair Sit1 (655..818 s) and Standing + KneeRaise (2838..2943 s)
 		val f0310 = Session10HardeningTest.loadSlimebinSlice(REC_031027, 20.0, 820.0, stride = 6)
-		val (actSit0310, st0310) = replayCapture(makeRig(true), f0310, 656.0, 818.0, calWindowStart = 25.0)
+		val (actSit0310, st0310) = replayCapture(newRig(true), f0310, 656.0, 818.0, calWindowStart = 25.0)
 		assertTrue(actSit0310 < 0.02f, "031027 Sit1 must disengage cleanly, active=$actSit0310")
 		assertTrue(st0310 < 1e-3f)
 
 		val f0310Kr = Session10HardeningTest.loadSlimebinSlice(REC_031027, 2825.0, 2945.0, stride = 4)
-		val (actKr1, _) = replayCapture(makeRig(true), f0310Kr, 2869.0, 2876.0, calWindowStart = 2838.0)
-		val (actKr2, _) = replayCapture(makeRig(true), f0310Kr, 2933.0, 2943.0, calWindowStart = 2838.0)
+		val (actKr1, _) = replayCapture(newRig(true), f0310Kr, 2869.0, 2876.0, calWindowStart = 2838.0)
+		val (actKr2, _) = replayCapture(newRig(true), f0310Kr, 2933.0, 2943.0, calWindowStart = 2838.0)
 		println("[Fix6 031027] sit1=${"%.3f".format(actSit0310)}, kr1=${"%.3f".format(actKr1)}, kr2=${"%.3f".format(actKr2)}")
 		assertTrue(actKr1 > 0.98f, "031027 KneeRaise1 must stay standing-active, active=$actKr1")
 		assertTrue(actKr2 > 0.98f, "031027 KneeRaise2 must stay standing-active, active=$actKr2")
 
 		// 3. 105837: Walk (15..114 s) + SkiSquat (137.4..145.6 s) must stay 100% standing-active
 		val f1058 = Session10HardeningTest.loadSlimebinSlice(REC_105837, 0.0, 148.0, stride = 4)
-		val (actWalk1058, _) = replayCapture(makeRig(true), f1058, 15.0, 114.0, calWindowStart = 2.0)
-		val (actSki1058, _) = replayCapture(makeRig(true), f1058, 137.4, 145.6, calWindowStart = 2.0)
+		val (actWalk1058, _) = replayCapture(newRig(true), f1058, 15.0, 114.0, calWindowStart = 2.0)
+		val (actSki1058, _) = replayCapture(newRig(true), f1058, 137.4, 145.6, calWindowStart = 2.0)
 		println("[Fix6 105837] walk=${"%.3f".format(actWalk1058)}, skiMount=${"%.3f".format(actSki1058)}")
 		assertTrue(actWalk1058 > 0.98f, "105837 Walk must stay active, active=$actWalk1058")
 		assertTrue(actSki1058 > 0.98f, "105837 SkiMount squat must stay active, active=$actSki1058")
