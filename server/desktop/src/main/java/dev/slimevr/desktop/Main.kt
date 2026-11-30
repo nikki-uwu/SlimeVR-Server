@@ -116,8 +116,12 @@ fun main(args: Array<String>) {
 	LogManager.info("Using log folder: $dir")
 	LogManager.info("Running version $VERSION")
 	dev.slimevr.tracking.processor.skeleton.HighRateRecorder.serverVersion = VERSION
-	dev.slimevr.desktop.platform.windows.WindowsHighResTimer.enable()
-	dev.slimevr.desktop.platform.windows.WindowsThreadScheduler.install()
+	if (OperatingSystem.currentPlatform == OperatingSystem.WINDOWS) {
+		dev.slimevr.desktop.platform.windows.WindowsHighResTimer.enable()
+		dev.slimevr.desktop.platform.windows.WindowsThreadScheduler.install()
+	} else if (isLinux) {
+		dev.slimevr.desktop.platform.linux.LinuxThreadScheduler.install()
+	}
 	if (!SystemUtils.isJavaVersionAtLeast(org.apache.commons.lang3.JavaVersion.JAVA_17)) {
 		LogManager.severe("SlimeVR start-up error! A minimum of Java 17 is required.")
 		JOptionPane

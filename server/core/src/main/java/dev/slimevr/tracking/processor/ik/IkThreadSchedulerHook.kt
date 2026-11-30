@@ -4,13 +4,15 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Android-safe hook for optional OS thread priority/affinity tuning.
- * `:server:core` uses a no-op default; `:server:desktop` installs `WindowsThreadScheduler` at startup.
+ * `:server:core` uses a no-op default; `:server:desktop` installs `WindowsThreadScheduler` on
+ * Windows and `LinuxThreadScheduler` on Linux at startup.
  */
 object IkThreadSchedulerHook {
 	enum class ThreadRole {
 		AUTO_HEADING_WORKER,
 		BACKGROUND_IO,
 		LATENCY_CRITICAL_SERVER,
+		BACKGROUND_SMOOTHER,
 	}
 
 	fun interface Provider {

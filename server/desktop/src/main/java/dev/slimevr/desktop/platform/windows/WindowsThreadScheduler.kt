@@ -4,21 +4,26 @@ import com.sun.jna.IntegerType
 import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
+import com.sun.jna.Structure
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
 import io.eiren.util.logging.LogManager
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Dynamic, hardware-topology-aware Windows thread scheduler (priority + affinity + soft ideal hint).
+ * Dynamic, hardware-topology-aware Windows thread scheduler (priority + affinity + EcoQoS + soft ideal hint).
  *
  * Inspects live physical cores, SMT masks, EfficiencyClass (Intel P/E), and L3 cache CCD boundaries
  * via Kernel32 `GetLogicalProcessorInformationEx` (no hardcoded core numbers) so:
  *  - `AutoHeading-Worker` runs on the highest-indexed physical cores (off Core 0 and off CCD0 V-Cache)
  *    at Windows `THREAD_PRIORITY_IDLE` (`-15`), preempted instantaneously by VRChat / SteamVR / `VRServer`.
+ *  - `BACKGROUND_SMOOTHER` runs on the same background core pool at `THREAD_PRIORITY_IDLE` (`-15`)
+ *    plus one-shot Windows EcoQoS (`SetThreadInformation(..., ThreadPowerThrottling)`), without
+ *    ever using `JOB_OBJECT_CPU_RATE_CONTROL` or `THREAD_MODE_BACKGROUND_BEGIN`.
  *  - `HighRateRecorder-IO` and `IkSideband-HTTP` run on the same high-core pool at
  *    `THREAD_PRIORITY_BELOW_NORMAL` (`-1`).
  *  - `VRServer` receives ONLY a soft `SetThreadIdealProcessor` hint toward a high non-Core-0 physical
@@ -31,6 +36,10 @@ object WindowsThreadScheduler {
 	const val THREAD_PRIORITY_BELOW_NORMAL = -1
 	const val THREAD_PRIORITY_NORMAL = 0
 
+	const val THREAD_POWER_THROTTLING_CLASS = 3
+	const val THREAD_POWER_THROTTLING_CURRENT_VERSION = 1
+	const val THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
 	private const val RELATION_PROCESSOR_CORE = 0
 	private const val RELATION_CACHE = 2
 
@@ -38,6 +47,16 @@ object WindowsThreadScheduler {
 		AUTO_HEADING_WORKER,
 		BACKGROUND_IO,
 		LATENCY_CRITICAL_SERVER,
+		BACKGROUND_SMOOTHER,
+	}
+
+	@Structure.FieldOrder("Version", "ControlMask", "StateMask")
+	class ThreadPowerThrottlingState : Structure() {
+		@JvmField var Version: Int = THREAD_POWER_THROTTLING_CURRENT_VERSION
+
+		@JvmField var ControlMask: Int = THREAD_POWER_THROTTLING_EXECUTION_SPEED
+
+		@JvmField var StateMask: Int = THREAD_POWER_THROTTLING_EXECUTION_SPEED
 	}
 
 	data class PhysicalCoreInfo(
@@ -70,6 +89,7 @@ object WindowsThreadScheduler {
 		val affinitySet: Boolean,
 		val idealCpuSet: Int,
 		val usedAffinityMask: Long,
+		val ecoQosSet: Boolean = false,
 	)
 
 	class ULongPtr(value: Long = 0L) : IntegerType(Native.POINTER_SIZE, value, true) {
@@ -103,10 +123,21 @@ object WindowsThreadScheduler {
 			nPriority: Int,
 		): Boolean
 
+		fun GetThreadPriority(
+			hThread: Pointer,
+		): Int
+
 		fun SetThreadIdealProcessor(
 			hThread: Pointer,
 			dwIdealProcessor: Int,
 		): Int
+
+		fun SetThreadInformation(
+			hThread: Pointer,
+			threadInformationClass: Int,
+			threadInformation: Pointer,
+			threadInformationSize: Int,
+		): Boolean
 	}
 
 	@Volatile
@@ -128,6 +159,8 @@ object WindowsThreadScheduler {
 	@Volatile
 	private var loggedPlanOnce = false
 
+	private val loggedEcoQosUnavailableOnce = AtomicBoolean(false)
+
 	fun isWindows(): Boolean = (System.getProperty("os.name") ?: "").startsWith("Windows", ignoreCase = true)
 
 	fun install() {
@@ -140,6 +173,7 @@ object WindowsThreadScheduler {
 				IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER -> ThreadRole.AUTO_HEADING_WORKER
 				IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO -> ThreadRole.BACKGROUND_IO
 				IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER -> ThreadRole.LATENCY_CRITICAL_SERVER
+				IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER -> ThreadRole.BACKGROUND_SMOOTHER
 			}
 			applyToCurrentThread(mapped)
 		}
@@ -428,6 +462,9 @@ object WindowsThreadScheduler {
 			} else {
 				true
 			}
+			if (role == ThreadRole.BACKGROUND_SMOOTHER) {
+				safeSetThreadEcoQos(k32, hThread, enable = false)
+			}
 			return ApplyResult(
 				supported = true,
 				applied = prioOk && affOk,
@@ -436,6 +473,7 @@ object WindowsThreadScheduler {
 				affinitySet = affOk,
 				idealCpuSet = -1,
 				usedAffinityMask = restoreMask,
+				ecoQosSet = false,
 			)
 		}
 
@@ -452,6 +490,26 @@ object WindowsThreadScheduler {
 					affinitySet = affOk,
 					idealCpuSet = -1,
 					usedAffinityMask = bgMask,
+				)
+			}
+
+			ThreadRole.BACKGROUND_SMOOTHER -> {
+				// One-shot EcoQoS (ThreadPowerThrottling) + THREAD_PRIORITY_IDLE (-15) +
+				// E-core / non-V-Cache background affinity. Never uses JOB_OBJECT_CPU_RATE_CONTROL
+				// or THREAD_MODE_BACKGROUND_BEGIN.
+				val prioOk = safeSetPriority(k32, hThread, THREAD_PRIORITY_IDLE)
+				val bgMask = plan?.backgroundAffinityMask ?: 0L
+				val affOk = if (bgMask != 0L) safeSetAffinity(k32, hThread, bgMask) else true
+				val ecoOk = safeSetThreadEcoQos(k32, hThread, enable = true)
+				ApplyResult(
+					supported = true,
+					applied = prioOk || affOk || ecoOk,
+					lowImpactEnabled = true,
+					prioritySet = prioOk,
+					affinitySet = affOk,
+					idealCpuSet = -1,
+					usedAffinityMask = bgMask,
+					ecoQosSet = ecoOk,
 				)
 			}
 
@@ -495,6 +553,15 @@ object WindowsThreadScheduler {
 		}
 	}
 
+	internal fun getCurrentThreadPriorityOrNull(): Int? {
+		val k32 = ensureKernel32() ?: return null
+		return try {
+			k32.GetThreadPriority(k32.GetCurrentThread())
+		} catch (_: Throwable) {
+			null
+		}
+	}
+
 	private fun safeSetPriority(k32: Kernel32Sched, hThread: Pointer, prio: Int): Boolean = try {
 		k32.SetThreadPriority(hThread, prio)
 	} catch (_: Throwable) {
@@ -508,5 +575,25 @@ object WindowsThreadScheduler {
 		} catch (_: Throwable) {
 			false
 		}
+	}
+
+	private fun safeSetThreadEcoQos(k32: Kernel32Sched, hThread: Pointer, enable: Boolean): Boolean = try {
+		val st = ThreadPowerThrottlingState()
+		st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION
+		st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED
+		st.StateMask = if (enable) THREAD_POWER_THROTTLING_EXECUTION_SPEED else 0
+		st.write()
+		val ok = k32.SetThreadInformation(hThread, THREAD_POWER_THROTTLING_CLASS, st.pointer, st.size())
+		if (!ok && enable && loggedEcoQosUnavailableOnce.compareAndSet(false, true)) {
+			LogManager.info(
+				"[WindowsThreadScheduler] Thread EcoQoS unavailable on this Windows build; continuing with priority/affinity only",
+			)
+		}
+		ok
+	} catch (t: Throwable) {
+		if (enable && loggedEcoQosUnavailableOnce.compareAndSet(false, true)) {
+			LogManager.info("[WindowsThreadScheduler] Thread EcoQoS skipped (${t.message})")
+		}
+		false
 	}
 }
