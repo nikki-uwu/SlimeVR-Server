@@ -41,6 +41,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class AutoHeadingRecoveryTest {
 
@@ -1961,5 +1962,427 @@ class AutoHeadingRecoveryTest {
 		)
 		assertTrue(fused.fusSafeDeg[2] > 5.0, "CHEST(2) room recovery must remain active without HIP(0), got ${fused.fusSafeDeg[2]}")
 		assertTrue(fused.fusSafeDeg[3] > 5.0, "Room corroboration via CHEST(2) fallback must allow TinyOri room recovery without HIP(0), got ${fused.fusSafeDeg[3]}")
+	}
+
+	@Test
+	fun testBodyLocalSagittalShinGateAttenuatesPureLateralSway() {
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		val method = AutoHeadingRecovery::class.java.getDeclaredMethod(
+			"computeRawEdgeYaws",
+			Int::class.javaPrimitiveType,
+			DoubleArray::class.java,
+			DoubleArray::class.java,
+			DoubleArray::class.java,
+			BooleanArray::class.java,
+			Array<DoubleArray>::class.java,
+			DoubleArray::class.java,
+			Boolean::class.javaPrimitiveType,
+			Boolean::class.javaPrimitiveType,
+			Boolean::class.javaPrimitiveType,
+			DoubleArray::class.java,
+			DoubleArray::class.java,
+		)
+		method.isAccessible = true
+
+		val n25 = 100
+		val up = BooleanArray(n25) { true }
+		val kf = DoubleArray(n25 * 81)
+		val ahf = DoubleArray(n25 * 3)
+		val edgesU6 = Array(9) { DoubleArray(6) }
+		val uch = DoubleArray(3)
+
+		// Arbitrary non-axis-aligned parent thigh heading (35 deg) to verify body-local projection.
+		val psi = 35.0 * PI / 180.0
+		val fx = cos(psi)
+		val fz = sin(psi)
+		val lx = -fz
+		val lz = fx
+		val fwd25 = DoubleArray(n25 * 4)
+		for (i in 0 until n25) {
+			val off = i * 4
+			fwd25[off + 0] = fx
+			fwd25[off + 1] = fz
+			fwd25[off + 2] = fx
+			fwd25[off + 3] = fz
+		}
+
+		val shinYawRad = 15.0 * PI / 180.0
+		val ct = cos(shinYawRad)
+		val st = sin(shinYawRad)
+
+		fun evalEdgeInfos(sagAmp: Double, latAmp: Double, useFwd: Boolean): DoubleArray {
+			val af = DoubleArray(n25 * 27)
+			for (i in 0 until n25) {
+				val s = sin(2.0 * PI * 1.2 * (i / 25.0))
+				val px = (sagAmp * fx + latAmp * lx) * s
+				val pz = (sagAmp * fz + latAmp * lz) * s
+				// Inverse yaw rotation so huber2dYawAlignInto recovers shinYawRad cleanly.
+				val cx = ct * px - st * pz
+				val cz = st * px + ct * pz
+				for (slot in intArrayOf(0, 3, 4)) {
+					val off = i * 27 + slot * 3
+					af[off] = px
+					af[off + 2] = pz
+				}
+				for (slot in intArrayOf(5, 6)) {
+					val off = i * 27 + slot * 3
+					af[off] = cx
+					af[off + 2] = cz
+				}
+			}
+			val raw = method.invoke(
+				ah,
+				n25,
+				af,
+				kf,
+				ahf,
+				up,
+				edgesU6,
+				uch,
+				false,
+				false,
+				false,
+				null,
+				if (useFwd) fwd25 else null,
+			)
+			val infField = raw::class.java.getDeclaredField("infE")
+			infField.isAccessible = true
+			return (infField.get(raw) as DoubleArray).copyOf()
+		}
+
+		val lateralInf = evalEdgeInfos(sagAmp = 0.0, latAmp = 2.0, useFwd = true)
+		val walkInf = evalEdgeInfos(sagAmp = 2.0, latAmp = 0.0, useFwd = true)
+		val walkUngatedInf = evalEdgeInfos(sagAmp = 2.0, latAmp = 0.0, useFwd = false)
+		// eFwd = 0.18 sits at the exact midpoint of [0.10, 0.26] smoothstep -> condFwd = 0.5.
+		val midInf = evalEdgeInfos(sagAmp = 2.0 * sqrt(0.18), latAmp = 2.0 * sqrt(0.82), useFwd = true)
+
+		assertEquals(0.0, lateralInf[4], 1e-9, "Pure lateral sway must zero L shin info, got ${lateralInf[4]}")
+		assertEquals(0.0, lateralInf[5], 1e-9, "Pure lateral sway must zero R shin info, got ${lateralInf[5]}")
+		assertTrue(lateralInf[2] > 100.0, "Non-shin HIP->L_THIGH edge must not be gated by shin eFwd, got ${lateralInf[2]}")
+
+		assertTrue(walkInf[4] > 100.0 && walkInf[5] > 100.0, "Sagittal walking swing must pass shin info cleanly")
+		assertEquals(walkUngatedInf[4], walkInf[4], 1e-6, "Pure sagittal walking swing must pass with condFwd == 1.0 (L)")
+		assertEquals(walkUngatedInf[5], walkInf[5], 1e-6, "Pure sagittal walking swing must pass with condFwd == 1.0 (R)")
+
+		assertEquals(0.5 * walkInf[4], midInf[4], walkInf[4] * 0.02, "Mid-sagittal eFwd=0.18 must yield ~0.5x shin info (L)")
+		assertEquals(0.5 * walkInf[5], midInf[5], walkInf[5] * 0.02, "Mid-sagittal eFwd=0.18 must yield ~0.5x shin info (R)")
+	}
+
+	@Test
+	fun testPreCalibrationStrapGuardPreservesTinyOriOnHipAndThighs() {
+		val d2r = PI / 180.0
+		val calLockedArr = BooleanArray(9) { true }
+		val strongInfo = DoubleArray(9) { 1200.0 }
+		val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = strongInfo,
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 10.0 * d2r,
+			infChTst = 1200.0,
+			calLocked = true,
+			calEdgeLocked = calLockedArr,
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = strongInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 1200.0,
+			upFrac = 1.0,
+			tstAcRms = 0.45,
+		)
+		// TinyOri agrees within 8 deg (4.0 vs 10.0) and reports smaller offset than SVF4.
+		val ori = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { 4.0 },
+			corZfirmDeg = DoubleArray(9) { 4.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+
+		val preCal = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svf,
+			ori = ori,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			strapAllGreen = false,
+		)
+		val allGreen = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svf,
+			ori = ori,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			strapAllGreen = true,
+		)
+
+		for (k in intArrayOf(0, 3, 4)) {
+			assertTrue(
+				preCal.fusObsDeg[k] < allGreen.fusObsDeg[k] - 0.3,
+				"Pre-cal strap guard must keep TinyOri pull on IMU $k: preCal=${preCal.fusObsDeg[k]}, green=${allGreen.fusObsDeg[k]}",
+			)
+			assertTrue(
+				preCal.fusSafeDeg[k] < allGreen.fusSafeDeg[k] - 0.8,
+				"Pre-cal strap guard must not apply high-conf SVF4 override on IMU $k: preCal=${preCal.fusSafeDeg[k]}, green=${allGreen.fusSafeDeg[k]}",
+			)
+		}
+
+		// Under recentSvfVeto, pre-calibration still allows TinyOri temperingTowardZero while locked straps block it.
+		val vetoAll = BooleanArray(9) { true }
+		val preCalVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svf,
+			ori = ori,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			recentSvfVeto = vetoAll,
+			strapAllGreen = false,
+		)
+		val greenVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svf,
+			ori = ori,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			recentSvfVeto = vetoAll,
+			strapAllGreen = true,
+		)
+
+		for (k in intArrayOf(0, 3, 4)) {
+			assertTrue(
+				preCalVeto.fusObsDeg[k] < greenVeto.fusObsDeg[k] - 0.3,
+				"Pre-cal veto temperingTowardZero must temper IMU $k toward TinyOri: preCal=${preCalVeto.fusObsDeg[k]}, green=${greenVeto.fusObsDeg[k]}",
+			)
+		}
+	}
+
+	@Test
+	fun testChestOpposeGuardBlocksFalseJumpWhileGazeImmuneUnwindClearsZero() {
+		// Part A1: directSvfOppose / chestCandOppose blocks false roomUncorr CHEST jump when SVF4 sees 0 deg with info >= 60.
+		val svfMidChZero = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9),
+			rTst = DoubleArray(9) { 0.94 },
+			dChTst = 0.0,
+			infChTst = 120.0,
+			calLocked = true,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9) { 500.0 },
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 500.0,
+			upFrac = 1.0,
+			tstAcRms = 0.45,
+		)
+		val oriFalseChest = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 2) 28.0 else 15.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 2) 28.0 else 15.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = 3.0,
+		)
+		val blockedByOppose = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfMidChZero,
+			ori = oriFalseChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = DoubleArray(9),
+			sidewaysGazeActive = false,
+		)
+		assertEquals(
+			0.0,
+			blockedByOppose.fusSafeDeg[2],
+			1e-9,
+			"CHEST directSvfOppose/chestCandOppose must block false roomUncorr jump, got ${blockedByOppose.fusSafeDeg[2]}",
+		)
+
+		// Part A2: even without SVF4 CHEST info, sidewaysGazeActive blocks false roomUncorr CHEST jump.
+		val svfNoCh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = DoubleArray(9),
+			rTst = DoubleArray(9) { 0.94 },
+			dChTst = 0.0,
+			infChTst = 0.0,
+			calLocked = true,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = DoubleArray(9),
+			calChLocked = false,
+			calChYaw = 0.0,
+			calChInfo = 0.0,
+			upFrac = 1.0,
+			tstAcRms = 0.45,
+		)
+		val noGazeFallback = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfNoCh,
+			ori = oriFalseChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = DoubleArray(9),
+			sidewaysGazeActive = false,
+		)
+		val blockedByGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfNoCh,
+			ori = oriFalseChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = DoubleArray(9),
+			sidewaysGazeActive = true,
+		)
+		assertTrue(noGazeFallback.fusSafeDeg[2] > 10.0, "Baseline without gaze/SVF oppose should accept relative chest candidate")
+		assertEquals(
+			0.0,
+			blockedByGaze.fusSafeDeg[2],
+			1e-9,
+			"sidewaysGazeActive must block false roomUncorr CHEST jump, got ${blockedByGaze.fusSafeDeg[2]}",
+		)
+
+		// Part B: gaze-immune unwind - strong SVF4 seeing zero still clears held CHEST yaw during a sideways head glance.
+		val strongInfo = DoubleArray(9) { 800.0 }
+		val svfStrongZero = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+			dTst = DoubleArray(9),
+			infTst = strongInfo,
+			rTst = DoubleArray(9) { 0.96 },
+			dChTst = 0.0,
+			infChTst = 800.0,
+			calLocked = true,
+			calEdgeLocked = BooleanArray(9) { true },
+			calEdgeYaw = DoubleArray(9),
+			calEdgeInfo = strongInfo,
+			calChLocked = true,
+			calChYaw = 0.0,
+			calChInfo = 800.0,
+			upFrac = 1.0,
+			tstAcRms = 0.45,
+		)
+		val heldChest = DoubleArray(9) { if (it == 2) 12.0 else 0.0 }
+		val oriStaleChest = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 2) 12.0 else 0.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 2) 12.0 else 0.0 },
+			maskZfirm = BooleanArray(9) { it == 2 },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = 3.0,
+		)
+		val unwindDuringGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfStrongZero,
+			ori = oriStaleChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = heldChest,
+			sidewaysGazeActive = true,
+		)
+		assertEquals(
+			0.0,
+			unwindDuringGaze.fusSafeDeg[2],
+			1e-9,
+			"svfClearedZero must unwind CHEST cleanly to 0 deg during sideways head glance, got ${unwindDuringGaze.fusSafeDeg[2]}",
+		)
+	}
+
+	@Test
+	fun testHighConfDeadzoneAndUnconditionalHoldFloorClearZeroBand() {
+		val d2r = PI / 180.0
+		val calLockedArr = BooleanArray(9) { true }
+		val strongInfo = DoubleArray(9) { 1200.0 }
+
+		fun evalHip(yawDeg: Double, holdYawDeg: Double, strapAllGreen: Boolean): Double {
+			val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+				dTst = DoubleArray(9),
+				infTst = strongInfo,
+				rTst = DoubleArray(9) { 0.96 },
+				dChTst = yawDeg * d2r,
+				infChTst = 1200.0,
+				calLocked = true,
+				calEdgeLocked = calLockedArr,
+				calEdgeYaw = DoubleArray(9),
+				calEdgeInfo = strongInfo,
+				calChLocked = true,
+				calChYaw = 0.0,
+				calChInfo = 1200.0,
+				upFrac = 1.0,
+				tstAcRms = 0.45,
+			)
+			val ori = AutoHeadingOriKotlinNet.InferenceResult(
+				corObsDeg = DoubleArray(9) { yawDeg },
+				corZfirmDeg = DoubleArray(9) { yawDeg },
+				maskZfirm = BooleanArray(9) { true },
+				relSigDeg = DoubleArray(8) { 3.0 },
+				roomSigDeg = 3.0,
+			)
+			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+				svf = svf,
+				ori = ori,
+				upFrac = 1.0,
+				calAcRms = 0.45,
+				tstAcRms = 0.45,
+				calLocked = true,
+				appliedYawDeg = DoubleArray(9) { holdYawDeg },
+				strapAllGreen = strapAllGreen,
+			)
+			return fused.fusSafeDeg[0]
+		}
+
+		// 1. Inside 2.5 deg svfClearedZero band (2.4 deg) with rampConf == 1.0 (holdYaw = 2.0 <= 3.0):
+		//    3.0 deg high-conf deadzone strictly encloses 2.5 deg band so svfClearedZero clears cleanly to 0.0.
+		assertEquals(
+			0.0,
+			evalHip(yawDeg = 2.4, holdYawDeg = 2.0, strapAllGreen = true),
+			1e-9,
+			"2.4 deg inside svfClearedZero band must clear to 0.0 with 3.0 deg high-conf deadzone",
+		)
+		assertEquals(
+			0.0,
+			evalHip(yawDeg = 2.4, holdYawDeg = 8.0, strapAllGreen = true),
+			1e-9,
+			"2.4 deg inside svfClearedZero band must unwind held 8.0 deg cleanly to 0.0",
+		)
+
+		// 2. Above 2.5 deg zero-clear band but inside 3.0 deg high-conf deadzone (2.8 deg): must hold without snapping.
+		assertEquals(
+			2.0,
+			evalHip(yawDeg = 2.8, holdYawDeg = 2.0, strapAllGreen = true),
+			1e-9,
+			"2.8 deg outside svfClearedZero band must preserve holdYaw under 3.0 deg deadzone",
+		)
+		assertEquals(
+			0.0,
+			evalHip(yawDeg = 3.0, holdYawDeg = 0.0, strapAllGreen = true),
+			1e-9,
+			"High-conf ramp must stay 0.0 at 3.0 deg deadzone edge",
+		)
+
+		// 3. Unconditional holdFloor = 0.35 prevents micro-ramp sag at 3.5 deg:
+		//    softRampHighConfDeg(3.5) ~= 0.259 deg < 0.35 (with rampConf == 1.0, holdYaw = 2.0)
+		//    softRampDeg(3.5) ~= 0.079 deg < 0.35 (with rampConf == 0.0, holdYaw = 6.0).
+		assertEquals(
+			2.0,
+			evalHip(yawDeg = 3.5, holdYawDeg = 2.0, strapAllGreen = true),
+			1e-9,
+			"Unconditional holdFloor=0.35 must preserve holdYaw when high-conf ramp output (~0.26 deg) < 0.35",
+		)
+		assertEquals(
+			6.0,
+			evalHip(yawDeg = 3.5, holdYawDeg = 6.0, strapAllGreen = false),
+			1e-9,
+			"Unconditional holdFloor=0.35 must preserve holdYaw when standard ramp output (~0.08 deg) < 0.35",
+		)
+
+		// 4. Above 3.0 deg deadzone (4.5 deg), high-conf ramp yields 2.25 deg vs standard ramp (~0.71 deg).
+		val highAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, strapAllGreen = true)
+		val lowAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, strapAllGreen = false)
+		assertEquals(2.25, highAt45, 0.05, "High-conf ramp at 4.5 deg must reach smoothstep midpoint 2.25 deg, got $highAt45")
+		assertTrue(lowAt45 < 1.0, "Standard ramp at 4.5 deg must stay below 1.0 deg, got $lowAt45")
 	}
 }

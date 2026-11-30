@@ -554,6 +554,8 @@ class AutoHeadingRecovery(
 			dropLeftArm: Boolean = false,
 			dropRightArm: Boolean = false,
 			appliedYawDeg: DoubleArray? = null,
+			sidewaysGazeActive: Boolean = false,
+			strapAllGreen: Boolean = true,
 		): FusedHeadingResult {
 			if (!upFrac.isFinite() || upFrac < UPRIGHT_FRAC_MIN || !tstAcRms.isFinite() || !calAcRms.isFinite()) {
 				val holdSafe = DoubleArray(NUM_IMUS) { k ->
@@ -677,6 +679,8 @@ class AutoHeadingRecovery(
 					dropLeftArm = dropLeftArm,
 					dropRightArm = dropRightArm,
 					appliedYawDeg = appliedYawDeg,
+					sidewaysGazeActive = sidewaysGazeActive,
+					strapAllGreen = strapAllGreen,
 					isSlotActive = ::isSlotActive,
 				)
 			}
@@ -796,13 +800,30 @@ class AutoHeadingRecovery(
 			return sign(yawDeg) * (yLow + sHigh * (mag - yLow))
 		}
 
+		private fun softRampHighConfDeg(yawDeg: Double): Double {
+			val mag = abs(yawDeg)
+			if (mag <= 3.0) return 0.0
+			val t = ((mag - 3.0) / 3.0).coerceIn(0.0, 1.0)
+			val s = t * t * (3.0 - 2.0 * t)
+			return sign(yawDeg) * (mag * s)
+		}
+
+		private fun softRampBlendDeg(yawDeg: Double, strongConf: Double): Double {
+			val rLow = softRampDeg(yawDeg)
+			if (strongConf <= 1e-6) return rLow
+			val rHigh = softRampHighConfDeg(yawDeg)
+			return rLow + strongConf.coerceIn(0.0, 1.0) * (rHigh - rLow)
+		}
+
 		private fun rampOrHold(
 			yawDeg: Double,
 			holdYaw: Double,
 			allowClearZero: Boolean,
+			strongConf: Double = 0.0,
 		): Double {
-			val r = softRampDeg(yawDeg)
-			return if (abs(r) < 1e-6 && abs(holdYaw) > 0.25 && !allowClearZero) holdYaw else r
+			val r = softRampBlendDeg(yawDeg, strongConf)
+			val holdFloor = 0.35
+			return if (abs(r) < holdFloor && abs(holdYaw) > 0.25 && !allowClearZero) holdYaw else r
 		}
 
 		private fun fuseUnifiedFactorGraph(
@@ -831,6 +852,8 @@ class AutoHeadingRecovery(
 			dropLeftArm: Boolean,
 			dropRightArm: Boolean,
 			appliedYawDeg: DoubleArray?,
+			sidewaysGazeActive: Boolean,
+			strapAllGreen: Boolean,
 			isSlotActive: (Int) -> Boolean,
 		): FusedHeadingResult {
 			val quietStanding = !svfBandOk && tstAcRms < 0.20
@@ -985,7 +1008,9 @@ class AutoHeadingRecovery(
 					continue
 				}
 				if (svfEdgeValid[k]) {
-					val temperingTowardZero = oriAgrees[k] && abs(oriYawDeg[k]) < abs(svfYawDeg[k])
+					val temperingTowardZero = oriAgrees[k] &&
+						abs(oriYawDeg[k]) < abs(svfYawDeg[k]) &&
+						(!strapAllGreen || sidewaysGazeActive || svfStrongConf[k] < 0.50)
 					val vetoBlockOri = (vetoed[k] || edgeOpp[k]) && !temperingTowardZero
 					val allowOri = oriFinite[k] &&
 						!vetoBlockOri &&
@@ -1089,8 +1114,12 @@ class AutoHeadingRecovery(
 					}
 				}
 				if (svfChActive && svfEdgeValid[IkDefaults.IMU_CHEST] && oriRoomW[IkDefaults.IMU_CHEST] > 0.0 && oriAgrees[IkDefaults.IMU_CHEST]) {
-					val qDriftCh = ((abs(svfYawDeg[IkDefaults.IMU_CHEST]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
-					val chTargetRatioW = (0.19 * svfChW * (1.0 - 0.60 * svfStrongConf[IkDefaults.IMU_CHEST] * qDriftCh)).coerceIn(0.0, 0.55)
+					val chTargetRatioW = if (strapAllGreen && !sidewaysGazeActive && agreeDeg[IkDefaults.IMU_CHEST] < 30.0) {
+						(0.19 * svfChW * (1.0 - 0.70 * svfStrongConf[IkDefaults.IMU_CHEST])).coerceIn(0.0, 0.55)
+					} else {
+						val qDriftCh = ((abs(svfYawDeg[IkDefaults.IMU_CHEST]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+						(0.19 * svfChW * (1.0 - 0.60 * svfStrongConf[IkDefaults.IMU_CHEST] * qDriftCh)).coerceIn(0.0, 0.55)
+					}
 					if (oriRoomW[IkDefaults.IMU_CHEST] < chTargetRatioW) {
 						oriRoomW[IkDefaults.IMU_CHEST] = chTargetRatioW
 					}
@@ -1120,10 +1149,14 @@ class AutoHeadingRecovery(
 				}
 				for (k in 0..6) {
 					if (svfEdgeValid[k] && svfStrongConf[k] > 0.0 && oriRoomW[k] > 0.0) {
-						val qDriftK = ((abs(svfYawDeg[k]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
-						val effStrongK = svfStrongConf[k] * qDriftK
-						if (effStrongK > 0.0) {
-							oriRoomW[k] *= (1.0 - 0.65 * effStrongK)
+						if (strapAllGreen && k <= 4 && !sidewaysGazeActive && agreeDeg[k] < 30.0) {
+							oriRoomW[k] *= (1.0 - 0.75 * svfStrongConf[k])
+						} else {
+							val qDriftK = ((abs(svfYawDeg[k]) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+							val effStrongK = svfStrongConf[k] * qDriftK
+							if (effStrongK > 0.0) {
+								oriRoomW[k] *= (1.0 - 0.65 * effStrongK)
+							}
 						}
 					}
 				}
@@ -1165,10 +1198,18 @@ class AutoHeadingRecovery(
 						for (j in 1 until NUM_IMUS) oriRelW[j] *= relScale
 					}
 					for (j in 1..6) {
-						val qDriftPair = ((max(abs(svfYawDeg[j]), abs(svfYawDeg[0])) - 14.5) / 6.0).coerceIn(0.0, 1.0)
-						val pairStrong = min(svfStrongConf[j], svfStrongConf[0]) * qDriftPair
-						if (pairStrong > 0.0 && oriRelW[j] > 0.0) {
-							oriRelW[j] *= (1.0 - 0.65 * pairStrong)
+						if (oriRelW[j] <= 0.0) continue
+						if (strapAllGreen && j <= 4 && !sidewaysGazeActive && agreeDeg[j] < 30.0 && agreeDeg[0] < 30.0) {
+							val pairStrong = min(svfStrongConf[j], svfStrongConf[0])
+							if (pairStrong > 0.0) {
+								oriRelW[j] *= (1.0 - 0.70 * pairStrong)
+							}
+						} else {
+							val qDriftPair = ((max(abs(svfYawDeg[j]), abs(svfYawDeg[0])) - 14.5) / 6.0).coerceIn(0.0, 1.0)
+							val pairStrong = min(svfStrongConf[j], svfStrongConf[0]) * qDriftPair
+							if (pairStrong > 0.0) {
+								oriRelW[j] *= (1.0 - 0.65 * pairStrong)
+							}
 						}
 					}
 				}
@@ -1284,13 +1325,26 @@ class AutoHeadingRecovery(
 				val rawHoldYaw = if (rawHoldVal.isFinite()) rawHoldVal else 0.0
 				val armWalkReleaseZero = k >= 7 && svfBandOk && !isPostSitRescue[k] && abs(oriYawDeg[k]) <= 3.2
 				val holdYaw = if (armWalkReleaseZero) 0.0 else rawHoldYaw
-				val directSvfOppose = (svfEdgeValid[k] && agreeDeg[k] > 8.0) || edgeOpp[k]
+				val directSvfOppose = (svfEdgeValid[k] && agreeDeg[k] > 8.0) ||
+					(k == IkDefaults.IMU_CHEST && svfValid[k] && svfBandOk && nodeEdgeInfo[k] >= 60.0 && agreeDeg[k] > 8.0) ||
+					edgeOpp[k]
+				val chestZfOppose = k == IkDefaults.IMU_CHEST &&
+					svfValid[k] &&
+					svfBandOk &&
+					nodeEdgeInfo[k] >= 60.0 &&
+					abs(wrapDeg(svfYawDeg[k] - oriZeroFirmDeg[k])) > 8.0
 				val oriFallbackSafe = if (roomUncorr) {
-					if (!quietStanding && !vetoed[k] && !directSvfOppose) {
+					if (!quietStanding && !vetoed[k] && !directSvfOppose && !(k == IkDefaults.IMU_CHEST && sidewaysGazeActive)) {
 						val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
 						val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
 						val cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
-						val acceptCand = abs(cand) > 0.25 &&
+						val chestCandOppose = k == IkDefaults.IMU_CHEST &&
+							svfValid[k] &&
+							svfBandOk &&
+							nodeEdgeInfo[k] >= 60.0 &&
+							abs(wrapDeg(svfYawDeg[k] - cand)) > 8.0
+						val acceptCand = !chestCandOppose &&
+							abs(cand) > 0.25 &&
 							(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
 							!(baseRoom == 0.0 && abs(relOnly) <= 2.5)
 						val antiUnwind = abs(holdYaw) >= 8.0 &&
@@ -1302,7 +1356,7 @@ class AutoHeadingRecovery(
 					} else {
 						holdYaw
 					}
-				} else if (oriZeroFirmMask[k] && !vetoed[k] && !directSvfOppose) {
+				} else if (oriZeroFirmMask[k] && !vetoed[k] && !directSvfOppose && !chestZfOppose) {
 					oriZeroFirmDeg[k]
 				} else {
 					holdYaw
@@ -1314,31 +1368,51 @@ class AutoHeadingRecovery(
 					val baseSvfConf = ((effInfo - MIN_EDGE_INFO) / 101.25).coerceIn(0.0, 1.0)
 					// Open-chain upper arms cube the [180..281.25] ramp: zero deadzone, full 1.0 by 281.25, muted 180..230 gesture noise.
 					val svfConf = if (k <= 6) baseSvfConf else baseSvfConf * baseSvfConf * baseSvfConf
+					val strongK = svfStrongConf[k]
 					var cand = fusObs[k]
 					if (agreeDeg[k] > 8.0 && sameSign[k] && abs(cand) > abs(svfYawDeg[k])) {
 						cand = svfYawDeg[k]
 					}
-					val svfClearedZero = svfStrongConf[k] >= 0.35 &&
+					val pullingTowardZero = abs(holdYaw) > 3.0 && (abs(cand) < abs(holdYaw) || cand * holdYaw <= 0.0)
+					val strapOkK = strapAllGreen || k == IkDefaults.IMU_CHEST
+					val rampConf = if (strapOkK && k <= 4 && !sidewaysGazeActive && !pullingTowardZero && strongK >= 0.45 && nodeTestInfo[k] >= 600.0) {
+						((strongK - 0.45) / 0.55).coerceIn(0.0, 1.0)
+					} else {
+						0.0
+					}
+					val svfClearedZero = strongK >= 0.35 &&
 						(abs(svfYawDeg[k]) <= 2.5 || (holdYaw * svfYawDeg[k] <= 0.0 && abs(svfYawDeg[k]) <= 3.2))
+					val oriNearZeroK = abs(oriYawDeg[k]) <= 2.5 && (!oriZeroFirmMask[k] || abs(oriZeroFirmDeg[k]) <= 2.5)
+					val oriWeakSameSignK = sameSign[k] &&
+						abs(oriYawDeg[k]) <= abs(svfYawDeg[k]) + 2.0 &&
+						(!oriZeroFirmMask[k] || svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0 || abs(oriZeroFirmDeg[k]) <= 2.5)
 					val svfSafeK = if (oriAgrees[k]) {
-						rampOrHold(cand, holdYaw, svfClearedZero)
+						rampOrHold(cand, holdYaw, svfClearedZero, rampConf)
 					} else if (isPostSitRescue[k] && svfConf >= 0.99) {
 						cand
 					} else if (svfConf >= 0.99 && abs(svfYawDeg[k]) >= 18.0 && (oriSigmaDeg[k] > 12.0 || abs(oriYawDeg[k]) > 12.0)) {
 						svfYawDeg[k]
-					} else if (k <= 6 && svfStrongConf[k] >= 0.50 && nodeTestInfo[k] >= 1500.0 && timeSinceUprightS > POST_SIT_RESCUE_WINDOW_S && abs(svfYawDeg[k]) >= 10.0 && abs(oriYawDeg[k]) <= 2.5 && (!oriZeroFirmMask[k] || abs(oriZeroFirmDeg[k]) <= 2.5)) {
-						rampOrHold(cand, holdYaw, svfClearedZero)
+					} else if (k <= 6 && strongK >= 0.50 && nodeTestInfo[k] >= 1500.0 && timeSinceUprightS > POST_SIT_RESCUE_WINDOW_S && abs(svfYawDeg[k]) >= 10.0 && oriNearZeroK) {
+						rampOrHold(cand, holdYaw, svfClearedZero, rampConf)
+					} else if (k == IkDefaults.IMU_CHEST && !sidewaysGazeActive && !pullingTowardZero && strongK >= 0.60 && nodeTestInfo[k] >= 650.0 && timeSinceUprightS > POST_SIT_RESCUE_WINDOW_S && abs(svfYawDeg[k]) >= 5.5 && agreeDeg[k] < 30.0 && (oriNearZeroK || oriWeakSameSignK)) {
+						rampOrHold(cand, holdYaw, svfClearedZero, rampConf)
 					} else if (sameSign[k] && min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) >= 3.0) {
 						val baseMin = ((min(abs(svfYawDeg[k]), abs(oriYawDeg[k])) - 3.0) / 1.0).coerceIn(0.0, 1.0)
-						val ramped = softRampDeg(cand)
-						if (abs(ramped) < 1e-6 && !svfClearedZero) {
+						val ramped = softRampBlendDeg(cand, rampConf)
+						val holdFloor = 0.35
+						if (abs(ramped) < holdFloor && !svfClearedZero) {
 							holdYaw
 						} else {
 							holdYaw + baseMin * (ramped - holdYaw)
 						}
 					} else if (oriZeroFirmMask[k] && (svfYawDeg[k] * oriZeroFirmDeg[k] > 0.0) && abs(svfYawDeg[k]) >= 3.2) {
 						val cappedYawDeg = if (abs(oriZeroFirmDeg[k]) > abs(svfYawDeg[k])) svfYawDeg[k] else oriZeroFirmDeg[k]
-						val r = rampOrHold(cappedYawDeg, holdYaw, svfClearedZero)
+						val targetYaw = if (strapOkK && k <= 4 && !sidewaysGazeActive && !pullingTowardZero && agreeDeg[k] < 30.0 && strongK >= 0.45) {
+							cappedYawDeg + strongK * (cand - cappedYawDeg)
+						} else {
+							cappedYawDeg
+						}
+						val r = rampOrHold(targetYaw, holdYaw, svfClearedZero, rampConf)
 						if (abs(holdYaw) >= 8.0 && !svfClearedZero && (holdYaw * svfYawDeg[k] > 0.0) && abs(svfYawDeg[k]) >= abs(holdYaw) && abs(r) < abs(holdYaw)) {
 							holdYaw
 						} else {
@@ -1468,6 +1542,7 @@ class AutoHeadingRecovery(
 	// 25 Hz SVF4 rolling ring buffer (30 s) for online SVF4 yaw alignment & baseline lock
 	private val ringAf = DoubleArray(RING_25HZ_CAP * NUM_IMUS * 3)
 	private val ringKf = DoubleArray(RING_25HZ_CAP * NUM_IMUS * 9)
+	private val ringFwd25 = DoubleArray(RING_25HZ_CAP * 4) // L_THIGH & R_THIGH horizontal forward (fx, fz) at 25 Hz
 	private val ringAhf = DoubleArray(RING_25HZ_CAP * 3)
 	private val ringAComCh = DoubleArray(RING_25HZ_CAP * 3)
 	private val ringKComCh = DoubleArray(RING_25HZ_CAP * 9)
@@ -1539,6 +1614,9 @@ class AutoHeadingRecovery(
 	private val wsV = FloatArray(RING_5HZ_CAP * 21)
 	private val wsAf = DoubleArray(RING_25HZ_CAP * 27)
 	private val wsKf = DoubleArray(RING_25HZ_CAP * 81)
+	private val wsFwd25 = DoubleArray(RING_25HZ_CAP * 4)
+	private val wsPFwdX = DoubleArray(RING_25HZ_CAP)
+	private val wsPFwdZ = DoubleArray(RING_25HZ_CAP)
 	private val wsAhf = DoubleArray(RING_25HZ_CAP * 3)
 	private val wsAComCh = DoubleArray(RING_25HZ_CAP * 3)
 	private val wsKComCh = DoubleArray(RING_25HZ_CAP * 9)
@@ -2830,6 +2908,21 @@ class AutoHeadingRecovery(
 			val slot = ring25Write % RING_25HZ_CAP
 			System.arraycopy(af, 0, ringAf, slot * 27, 27)
 			System.arraycopy(kf, 0, ringKf, slot * 81, 81)
+			val rLatest = trackerPositionEstimator.rAdjLatest
+			val fwdBase = slot * 4
+			for (tIdx in 0 until 2) {
+				val j = IkDefaults.IMU_L_THIGH + tIdx
+				val fx = -rLatest[j * 9 + 2]
+				val fz = -rLatest[j * 9 + 8]
+				val fn = sqrt(fx * fx + fz * fz)
+				if (fn.isFinite() && fn > 1e-4) {
+					ringFwd25[fwdBase + tIdx * 2 + 0] = fx / fn
+					ringFwd25[fwdBase + tIdx * 2 + 1] = fz / fn
+				} else {
+					ringFwd25[fwdBase + tIdx * 2 + 0] = 0.0
+					ringFwd25[fwdBase + tIdx * 2 + 1] = -1.0
+				}
+			}
 			System.arraycopy(ahf, 0, ringAhf, slot * 3, 3)
 			System.arraycopy(trackerPositionEstimator.aComCh, 0, ringAComCh, slot * 3, 3)
 			System.arraycopy(trackerPositionEstimator.kComCh, 0, ringKComCh, slot * 9, 9)
@@ -2964,6 +3057,7 @@ class AutoHeadingRecovery(
 					val s = (start25 + i) % RING_25HZ_CAP
 					System.arraycopy(ringAf, s * 27, wsAf, i * 27, 27)
 					System.arraycopy(ringKf, s * 81, wsKf, i * 81, 81)
+					System.arraycopy(ringFwd25, s * 4, wsFwd25, i * 4, 4)
 					System.arraycopy(ringAhf, s * 3, wsAhf, i * 3, 3)
 					System.arraycopy(ringAComCh, s * 3, wsAComCh, i * 3, 3)
 					System.arraycopy(ringKComCh, s * 9, wsKComCh, i * 9, 9)
@@ -3007,6 +3101,7 @@ class AutoHeadingRecovery(
 					if (tailUpFrac >= 0.70) {
 						System.arraycopy(wsAf, off25 * 27, wsAf, 0, postLen25 * 27)
 						System.arraycopy(wsKf, off25 * 81, wsKf, 0, postLen25 * 81)
+						System.arraycopy(wsFwd25, off25 * 4, wsFwd25, 0, postLen25 * 4)
 						System.arraycopy(wsAhf, off25 * 3, wsAhf, 0, postLen25 * 3)
 						System.arraycopy(wsAComCh, off25 * 3, wsAComCh, 0, postLen25 * 3)
 						System.arraycopy(wsKComCh, off25 * 9, wsKComCh, 0, postLen25 * 9)
@@ -3155,6 +3250,7 @@ class AutoHeadingRecovery(
 					dropLeftArm = dropLeftArmSnap,
 					dropRightArm = dropRightArmSnap,
 					wh = wsWh,
+					fwd25 = wsFwd25,
 				)
 				rawCom = computeRawChestCoMYaw(effN25, effMask, wsUCh3)
 			} else {
@@ -3363,6 +3459,8 @@ class AutoHeadingRecovery(
 				dropLeftArm = dropLeftArmSnap,
 				dropRightArm = dropRightArmSnap,
 				appliedYawDeg = wsCurApplied,
+				sidewaysGazeActive = sidewaysGazeActive,
+				strapAllGreen = trackerPositionEstimator.isAllGreen(),
 			)
 			if (dropLeftArmSnap) fused.fusSafeDeg[IkDefaults.IMU_L_UA] = 0.0
 			if (dropRightArmSnap) fused.fusSafeDeg[IkDefaults.IMU_R_UA] = 0.0
@@ -3724,6 +3822,7 @@ class AutoHeadingRecovery(
 		dropLeftArm: Boolean = false,
 		dropRightArm: Boolean = false,
 		wh: DoubleArray? = null,
+		fwd25: DoubleArray? = null,
 	): RawEdgeYaws {
 		var nUp = 0
 		for (i in 0 until n25) if (up[i]) nUp++
@@ -3748,6 +3847,8 @@ class AutoHeadingRecovery(
 			val ucx = u6[3]
 			val ucy = u6[4]
 			val ucz = u6[5]
+			val thighSubIdx = ed.parent - IkDefaults.IMU_L_THIGH
+			val checkShinFwd = fwd25 != null && ed.index in 4..5 && thighSubIdx in 0..1
 			var k = 0
 			for (i in 0 until n25) {
 				if (!up[i]) continue
@@ -3762,6 +3863,11 @@ class AutoHeadingRecovery(
 				acX[k] = af[cA + 0] + kf[cK + 0] * ucx + kf[cK + 1] * ucy + kf[cK + 2] * ucz
 				acY[k] = af[cA + 1] + kf[cK + 3] * ucx + kf[cK + 4] * ucy + kf[cK + 5] * ucz
 				acZ[k] = af[cA + 2] + kf[cK + 6] * ucx + kf[cK + 7] * ucy + kf[cK + 8] * ucz
+				if (checkShinFwd) {
+					val fOff = i * 4 + thighSubIdx * 2
+					wsPFwdX[k] = fwd25[fOff + 0]
+					wsPFwdZ[k] = fwd25[fOff + 1]
+				}
 				k++
 			}
 			IkMath.huber2dYawAlignInto(
@@ -3780,20 +3886,56 @@ class AutoHeadingRecovery(
 			val th = wsHubOut2[0]
 			val inf = wsHubOut2[1]
 			dE[ed.index] = th
-			infE[ed.index] = inf // already 25 Hz equivalent units!
 			val ct = cos(th)
 			val st = sin(th)
 			var num = 0.0
 			var np2 = 0.0
 			var nc2 = 0.0
+			var sFwd = 0.0
+			var sLat = 0.0
+			val magThreshSq = 0.25 * 0.25
 			for (m in 0 until nUp) {
-				val rx = ct * acX[m] + st * acZ[m]
-				val ry = acY[m]
-				val rz = -st * acX[m] + ct * acZ[m]
-				num += apX[m] * rx + apY[m] * ry + apZ[m] * rz
-				np2 += apX[m] * apX[m] + apY[m] * apY[m] + apZ[m] * apZ[m]
+				val px = apX[m]
+				val py = apY[m]
+				val pz = apZ[m]
+				val cx = acX[m]
+				val cy = acY[m]
+				val cz = acZ[m]
+				val rx = ct * cx + st * cz
+				val ry = cy
+				val rz = -st * cx + ct * cz
+				num += px * rx + py * ry + pz * rz
+				np2 += px * px + py * py + pz * pz
 				nc2 += rx * rx + ry * ry + rz * rz
+				if (checkShinFwd && (px * px + pz * pz + cx * cx + cz * cz) > magThreshSq) {
+					val errX = rx - px
+					val errZ = rz - pz
+					val wH = 1.0 / max(0.5, sqrt(errX * errX + errZ * errZ))
+					val mx = 0.5 * (px + rx)
+					val mz = 0.5 * (pz + rz)
+					// Project knee acceleration into parent thigh sagittal (fwd) vs coronal (lat) axes:
+					// straight walking & stepping have high sagittal eFwd, while pure lateral planted-foot sway has tiny eFwd.
+					val fx = wsPFwdX[m]
+					val fz = wsPFwdZ[m]
+					val bFwd = mx * fx + mz * fz
+					val bLat = -mx * fz + mz * fx
+					sFwd += wH * bFwd * bFwd
+					sLat += wH * bLat * bLat
+				}
 			}
+			var effInf = inf // already 25 Hz equivalent units!
+			if (checkShinFwd && effInf > 0.0) {
+				val tr = sFwd + sLat
+				val condFwd = if (tr > 1e-12) {
+					val eFwd = sFwd / tr
+					val tFwd = ((eFwd - 0.10) / 0.16).coerceIn(0.0, 1.0)
+					tFwd * tFwd * (3.0 - 2.0 * tFwd)
+				} else {
+					0.0
+				}
+				effInf *= condFwd
+			}
+			infE[ed.index] = effInf
 			val rEdgeVal = num / (sqrt(np2) * sqrt(nc2) + 1e-12)
 			rE[ed.index] = if (rEdgeVal.isFinite()) rEdgeVal else 0.0
 		}
