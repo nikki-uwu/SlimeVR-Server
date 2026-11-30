@@ -2052,4 +2052,575 @@ class OnlineTrackerPositionEstimatorTest {
 		onlineClamp.invoke(estMin, 1, uMin)
 		assertEquals(-OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * 0.10, uMin[4], 1e-12)
 	}
+
+	@Test
+	fun testNonUprightE0BendAndKneelAdmitsLearningWhenUndisturbed() {
+		fun mkTr(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "e0-admit-$id",
+			trackerPosition = pos,
+			hasPosition = hasPos,
+			hasRotation = true,
+			hasAcceleration = !hasPos,
+			isHmd = hasPos,
+			allowReset = false,
+			allowMounting = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (hasPos) position = Vector3(0f, 1.65f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		fun quatHipAt(t: Double): Quaternion = EulerAngles(
+			EulerOrder.YZX,
+			(0.78 + 0.18 * sin(4.5 * t)).toFloat(),
+			(0.28 * cos(3.6 * t)).toFloat(),
+			(0.18 * sin(5.4 * t)).toFloat(),
+		).toQuaternion().unit()
+
+		fun quatWaistAt(t: Double): Quaternion = EulerAngles(
+			EulerOrder.YZX,
+			(0.86 + 0.18 * sin(5.1 * t)).toFloat(),
+			(0.30 * cos(4.1 * t)).toFloat(),
+			(0.18 * sin(6.1 * t)).toFloat(),
+		).toQuaternion().unit()
+
+		fun quatChestAt(t: Double): Quaternion = EulerAngles(
+			EulerOrder.YZX,
+			(0.88 + 0.10 * sin(4.2 * t)).toFloat(),
+			(0.22 * cos(3.3 * t)).toFloat(),
+			(0.14 * sin(5.0 * t)).toFloat(),
+		).toQuaternion().unit()
+
+		val u0True = doubleArrayOf(0.015, 0.045, -0.095, -0.012, -0.055, -0.085)
+		val dt = 0.01
+		val eps = 1e-3
+		val invEps2 = 1.0 / (eps * eps)
+		val rHpP = DoubleArray(9)
+		val rHpC = DoubleArray(9)
+		val rHpM = DoubleArray(9)
+		val rWaP = DoubleArray(9)
+		val rWaC = DoubleArray(9)
+		val rWaM = DoubleArray(9)
+		val weightedDtFld = OnlineTrackerPositionEstimator::class.java
+			.getDeclaredField("edgeWeightedDt")
+			.apply { isAccessible = true }
+		val histCountFld = OnlineTrackerPositionEstimator::class.java
+			.getDeclaredField("histCount")
+			.apply { isAccessible = true }
+		val edgeGreenFld = OnlineTrackerPositionEstimator::class.java
+			.getDeclaredField("edgeGreen")
+			.apply { isAccessible = true }
+
+		fun runScenario(
+			qLth: (Double) -> Quaternion,
+			qRth: (Double) -> Quaternion,
+			phYNonUpright: Float,
+			durationS: Double,
+		): Pair<OnlineTrackerPositionEstimator, DoubleArray> {
+			val head = mkTr(0, TrackerPosition.HEAD, hasPos = true)
+			val hip = mkTr(1, TrackerPosition.HIP)
+			val waist = mkTr(2, TrackerPosition.WAIST)
+			val chest = mkTr(3, TrackerPosition.CHEST)
+			val lTh = mkTr(4, TrackerPosition.LEFT_UPPER_LEG)
+			val rTh = mkTr(5, TrackerPosition.RIGHT_UPPER_LEG)
+			val lSh = mkTr(6, TrackerPosition.LEFT_LOWER_LEG)
+			val rSh = mkTr(7, TrackerPosition.RIGHT_LOWER_LEG)
+			val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+			val hpm = HumanPoseManager(all)
+			val skel = HumanSkeleton(hpm, all)
+			try {
+				val est = OnlineTrackerPositionEstimator()
+				applyNikkiPriors(est)
+				est.onMountingOrFullReset()
+				val hd = skel.ikHeadingManager.highDisturbanceFilter
+				assertTrue(hd.enabled && !hd.pausedForCalibration)
+				assertTrue(hd.getSlotWeight(0) >= 0.95 && hd.getSlotWeight(1) >= 0.95)
+				assertTrue(hd.getLyingProb() < 0.15)
+
+				var nowNs = 1_000_000_000L
+				// Warm up upright at standing height so SVF4 is valid and yStandRef is anchored
+				for (s in 0 until 240) {
+					val t = s * dt
+					head.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), 1.65f, 0f)
+					head.setRotation(EulerAngles(EulerOrder.YZX, 0f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+					for (tr in all) {
+						if (tr !== head) {
+							tr.setRotation(Quaternion.IDENTITY)
+							tr.setAcceleration(Vector3.NULL)
+						}
+					}
+					est.updateFromSkeleton(skel, nowNs)
+					nowNs += 10_000_000L
+				}
+				assertTrue(est.svfValid, "SVF4 must be valid after upright warmup")
+				val histBeforeNonUpright = histCountFld.getInt(est)
+
+				val nSteps = (durationS / dt).toInt()
+				for (s in 0 until nSteps) {
+					val t = s * dt
+					val qHp = quatHipAt(t)
+					val qWa = quatWaistAt(t)
+					val qCh = quatChestAt(t)
+					val qLt = qLth(t)
+					val qRt = qRth(t)
+					IkMath.quatToMat3(quatHipAt(t + eps), rHpP, 0)
+					IkMath.quatToMat3(qHp, rHpC, 0)
+					IkMath.quatToMat3(quatHipAt(t - eps), rHpM, 0)
+					IkMath.quatToMat3(quatWaistAt(t + eps), rWaP, 0)
+					IkMath.quatToMat3(qWa, rWaC, 0)
+					IkMath.quatToMat3(quatWaistAt(t - eps), rWaM, 0)
+					var awx = 0.0
+					var awy = 0.0
+					var awz = 0.0
+					for (row in 0 until 3) {
+						val r3 = row * 3
+						val pP = (rHpP[r3] * u0True[0] + rHpP[r3 + 1] * u0True[1] + rHpP[r3 + 2] * u0True[2]) -
+							(rWaP[r3] * u0True[3] + rWaP[r3 + 1] * u0True[4] + rWaP[r3 + 2] * u0True[5])
+						val pC = (rHpC[r3] * u0True[0] + rHpC[r3 + 1] * u0True[1] + rHpC[r3 + 2] * u0True[2]) -
+							(rWaC[r3] * u0True[3] + rWaC[r3 + 1] * u0True[4] + rWaC[r3 + 2] * u0True[5])
+						val pM = (rHpM[r3] * u0True[0] + rHpM[r3 + 1] * u0True[1] + rHpM[r3 + 2] * u0True[2]) -
+							(rWaM[r3] * u0True[3] + rWaM[r3 + 1] * u0True[4] + rWaM[r3 + 2] * u0True[5])
+						val acc = (pP - 2.0 * pC + pM) * invEps2
+						when (row) {
+							0 -> awx = acc
+							1 -> awy = acc
+							else -> awz = acc
+						}
+					}
+
+					head.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), phYNonUpright, 0f)
+					head.setRotation(EulerAngles(EulerOrder.YZX, 0.35f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+					hip.setRotation(qHp)
+					hip.setAcceleration(Vector3.NULL)
+					waist.setRotation(qWa)
+					waist.setAcceleration(Vector3(awx.toFloat(), awy.toFloat(), awz.toFloat()))
+					chest.setRotation(qCh)
+					chest.setAcceleration(Vector3.NULL)
+					lTh.setRotation(qLt)
+					lTh.setAcceleration(Vector3.NULL)
+					rTh.setRotation(qRt)
+					rTh.setAcceleration(Vector3.NULL)
+					lSh.setRotation(Quaternion.IDENTITY)
+					lSh.setAcceleration(Vector3.NULL)
+					rSh.setRotation(Quaternion.IDENTITY)
+					rSh.setAcceleration(Vector3.NULL)
+
+					est.updateFromSkeleton(skel, nowNs)
+					nowNs += 10_000_000L
+				}
+				assertEquals(
+					histBeforeNonUpright,
+					histCountFld.getInt(est),
+					"Non-upright E0 branch must defer solveAndCheckGreen() until upright posture resumes",
+				)
+				val wDt = (weightedDtFld.get(est) as DoubleArray).copyOf()
+				return Pair(est, wDt)
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 1. Moderate forward bend / crouch: both thighs at ~55 deg (min >= 0.35, < 0.65), lowered HMD & chest <= 60 deg
+		val (estBend, wDtBend) = runScenario(
+			qLth = { t -> EulerAngles(EulerOrder.YZX, (0.95 + 0.08 * sin(3.9 * t)).toFloat(), 0f, 0f).toQuaternion().unit() },
+			qRth = { t -> EulerAngles(EulerOrder.YZX, (0.95 + 0.08 * cos(3.7 * t)).toFloat(), 0f, 0f).toQuaternion().unit() },
+			phYNonUpright = 1.05f,
+			durationS = 16.0,
+		)
+		val snapBend = estBend.solveAndCheckGreen(20.0)
+		assertTrue(
+			wDtBend[0] in 1.0..4.5,
+			"Non-upright bend must accumulate down-weighted (0.25x) E0 Gram weight, got ${wDtBend[0]}",
+		)
+		assertTrue(snapBend.edges[0].minEig > 4.0, "Undisturbed non-upright bend must excite E0 minEig > 4, got ${snapBend.edges[0].minEig}")
+		for (e in 1 until IkDefaults.TOTAL_EDGE_SLOTS) {
+			assertEquals(0.0, wDtBend[e], 1e-12, "Non-upright E0 branch must NOT accumulate edge $e")
+		}
+		val u0Prior = DoubleArray(6)
+		estBend.copyEdgePrior(0, u0Prior)
+		val u0Learned = DoubleArray(6)
+		estBend.copyEdgeU(0, u0Learned)
+		var initErrSq = 0.0
+		var errSq = 0.0
+		for (i in 0 until 6) {
+			val di = u0Prior[i] - u0True[i]
+			val dl = u0Learned[i] - u0True[i]
+			initErrSq += di * di
+			errSq += dl * dl
+		}
+		val initErrCm = sqrt(initErrSq) * 100.0
+		val errCm = sqrt(errSq) * 100.0
+		assertTrue(
+			errCm < initErrCm - 0.8,
+			"Non-upright bend E0 learning must move meaningfully toward ground truth (init=$initErrCm cm, learned=$errCm cm)",
+		)
+
+		// 2. One-knee kneel: L_TH vertical (rLthY ~ 0.96 >= 0.65), R_TH horizontal (rRthY ~ 0.08 < 0.35)
+		val (estKneel, wDtKneel) = runScenario(
+			qLth = { t -> EulerAngles(EulerOrder.YZX, (0.25 + 0.05 * sin(3.5 * t)).toFloat(), 0f, 0f).toQuaternion().unit() },
+			qRth = { _ -> EulerAngles(EulerOrder.YZX, 1.48f, 0f, 0f).toQuaternion().unit() },
+			phYNonUpright = 1.00f,
+			durationS = 8.0,
+		)
+		val snapKneel = estKneel.solveAndCheckGreen(12.0)
+		assertTrue(
+			wDtKneel[0] in 0.5..2.5,
+			"One-knee kneel must accumulate down-weighted (0.25x) E0 Gram weight, got ${wDtKneel[0]}",
+		)
+		assertTrue(snapKneel.edges[0].minEig > 1.5, "Undisturbed one-knee kneel must excite E0 minEig > 1.5, got ${snapKneel.edges[0].minEig}")
+		for (e in 1 until IkDefaults.TOTAL_EDGE_SLOTS) {
+			assertEquals(0.0, wDtKneel[e], 1e-12, "One-knee kneel E0 branch must NOT accumulate edge $e")
+		}
+
+		// 3. Pre-lock bootstrap gate: once edgeGreen[0] is true (even while other edges are not green),
+		// non-upright bends must NOT continue feeding E0
+		val head3 = mkTr(0, TrackerPosition.HEAD, hasPos = true)
+		val hip3 = mkTr(1, TrackerPosition.HIP)
+		val waist3 = mkTr(2, TrackerPosition.WAIST)
+		val chest3 = mkTr(3, TrackerPosition.CHEST)
+		val lTh3 = mkTr(4, TrackerPosition.LEFT_UPPER_LEG)
+		val rTh3 = mkTr(5, TrackerPosition.RIGHT_UPPER_LEG)
+		val lSh3 = mkTr(6, TrackerPosition.LEFT_LOWER_LEG)
+		val rSh3 = mkTr(7, TrackerPosition.RIGHT_LOWER_LEG)
+		val all3 = listOf(head3, hip3, waist3, chest3, lTh3, rTh3, lSh3, rSh3)
+		val skel3 = HumanSkeleton(HumanPoseManager(all3), all3)
+		try {
+			val est3 = OnlineTrackerPositionEstimator()
+			applyNikkiPriors(est3)
+			est3.onMountingOrFullReset()
+			var nowNs = 1_000_000_000L
+			for (s in 0 until 240) {
+				val t = s * dt
+				head3.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), 1.65f, 0f)
+				head3.setRotation(EulerAngles(EulerOrder.YZX, 0f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+				for (tr in all3) {
+					if (tr !== head3) {
+						tr.setRotation(Quaternion.IDENTITY)
+						tr.setAcceleration(Vector3.NULL)
+					}
+				}
+				est3.updateFromSkeleton(skel3, nowNs)
+				nowNs += 10_000_000L
+			}
+			(edgeGreenFld.get(est3) as BooleanArray)[0] = true
+			assertFalse(est3.isLockedGreen(), "Session must not be all-locked when only E0 is green")
+			val wBefore = (weightedDtFld.get(est3) as DoubleArray)[0]
+			for (s in 0 until 300) {
+				val t = s * dt
+				head3.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), 1.05f, 0f)
+				head3.setRotation(EulerAngles(EulerOrder.YZX, 0.35f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+				hip3.setRotation(quatHipAt(t))
+				waist3.setRotation(quatWaistAt(t))
+				chest3.setRotation(quatChestAt(t))
+				lTh3.setRotation(EulerAngles(EulerOrder.YZX, 0.95f, 0f, 0f).toQuaternion().unit())
+				rTh3.setRotation(EulerAngles(EulerOrder.YZX, 0.95f, 0f, 0f).toQuaternion().unit())
+				lSh3.setRotation(Quaternion.IDENTITY)
+				rSh3.setRotation(Quaternion.IDENTITY)
+				for (tr in all3) {
+					if (tr !== head3) tr.setAcceleration(Vector3.NULL)
+				}
+				est3.updateFromSkeleton(skel3, nowNs)
+				nowNs += 10_000_000L
+			}
+			assertEquals(
+				wBefore,
+				(weightedDtFld.get(est3) as DoubleArray)[0],
+				1e-12,
+				"Once E0 is already GREEN, non-upright bends must not accumulate further E0 Gram weight",
+			)
+		} finally {
+			skel3.ikHeadingManager.shutdown()
+		}
+	}
+
+	@Test
+	fun testNonUprightE0StrictlyBlockedDuringLyingSeatedAndDisturbanceCooldown() {
+		fun mkTr(id: Int, pos: TrackerPosition, hasPos: Boolean = false): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = "e0-block-$id",
+			trackerPosition = pos,
+			hasPosition = hasPos,
+			hasRotation = true,
+			hasAcceleration = !hasPos,
+			isHmd = hasPos,
+			allowReset = false,
+			allowMounting = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			needReset = false
+			if (hasPos) position = Vector3(0f, 1.65f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		val weightedDtFld = OnlineTrackerPositionEstimator::class.java
+			.getDeclaredField("edgeWeightedDt")
+			.apply { isAccessible = true }
+		val curWFld = HighDisturbanceTrackerFilter::class.java
+			.getDeclaredField("curW")
+			.apply { isAccessible = true }
+		val slotDampedFld = HighDisturbanceTrackerFilter::class.java
+			.getDeclaredField("slotDamped")
+			.apply { isAccessible = true }
+		val pLyingFld = HighDisturbanceTrackerFilter::class.java
+			.getDeclaredField("pLying")
+			.apply { isAccessible = true }
+
+		val dt = 0.01
+
+		fun setupRig(): Triple<HumanSkeleton, List<Tracker>, OnlineTrackerPositionEstimator> {
+			val head = mkTr(0, TrackerPosition.HEAD, hasPos = true)
+			val hip = mkTr(1, TrackerPosition.HIP)
+			val waist = mkTr(2, TrackerPosition.WAIST)
+			val chest = mkTr(3, TrackerPosition.CHEST)
+			val lTh = mkTr(4, TrackerPosition.LEFT_UPPER_LEG)
+			val rTh = mkTr(5, TrackerPosition.RIGHT_UPPER_LEG)
+			val lSh = mkTr(6, TrackerPosition.LEFT_LOWER_LEG)
+			val rSh = mkTr(7, TrackerPosition.RIGHT_LOWER_LEG)
+			val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
+			val hpm = HumanPoseManager(all)
+			val skel = HumanSkeleton(hpm, all)
+			val est = OnlineTrackerPositionEstimator()
+			applyNikkiPriors(est)
+			est.onMountingOrFullReset()
+			return Triple(skel, all, est)
+		}
+
+		fun warmUpUpright(
+			skel: HumanSkeleton,
+			all: List<Tracker>,
+			est: OnlineTrackerPositionEstimator,
+			startNs: Long = 1_000_000_000L,
+		): Long {
+			var nowNs = startNs
+			val head = all[0]
+			for (s in 0 until 240) {
+				val t = s * dt
+				head.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), 1.65f, 0f)
+				head.setRotation(EulerAngles(EulerOrder.YZX, 0f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+				for (tr in all) {
+					if (tr !== head) {
+						tr.setRotation(Quaternion.IDENTITY)
+						tr.setAcceleration(Vector3.NULL)
+					}
+				}
+				est.updateFromSkeleton(skel, nowNs)
+				nowNs += 10_000_000L
+			}
+			assertTrue(est.svfValid)
+			assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12)
+			return nowNs
+		}
+
+		fun stepPosture(
+			skel: HumanSkeleton,
+			all: List<Tracker>,
+			est: OnlineTrackerPositionEstimator,
+			startNs: Long,
+			steps: Int,
+			phY: Float,
+			baseHipPitch: Double,
+			baseWaistPitch: Double,
+			baseChestPitch: Double,
+			lThPitch: Float,
+			rThPitch: Float,
+			tOffset: Double = 0.0,
+		): Long {
+			var nowNs = startNs
+			val head = all[0]
+			val hip = all[1]
+			val waist = all[2]
+			val chest = all[3]
+			val lTh = all[4]
+			val rTh = all[5]
+			val lSh = all[6]
+			val rSh = all[7]
+			for (s in 0 until steps) {
+				val t = tOffset + s * dt
+				head.position = Vector3((0.04 * sin(2.4 * t)).toFloat(), phY, 0f)
+				head.setRotation(EulerAngles(EulerOrder.YZX, 0.25f, (0.18 * sin(2.1 * t)).toFloat(), 0f).toQuaternion().unit())
+				hip.setRotation(
+					EulerAngles(
+						EulerOrder.YZX,
+						(baseHipPitch + 0.16 * sin(4.5 * t)).toFloat(),
+						(0.28 * cos(3.6 * t)).toFloat(),
+						(0.18 * sin(5.4 * t)).toFloat(),
+					).toQuaternion().unit(),
+				)
+				waist.setRotation(
+					EulerAngles(
+						EulerOrder.YZX,
+						(baseWaistPitch + 0.16 * sin(5.1 * t)).toFloat(),
+						(0.30 * cos(4.1 * t)).toFloat(),
+						(0.18 * sin(6.1 * t)).toFloat(),
+					).toQuaternion().unit(),
+				)
+				chest.setRotation(
+					EulerAngles(
+						EulerOrder.YZX,
+						(baseChestPitch + 0.12 * sin(4.2 * t)).toFloat(),
+						(0.22 * cos(3.3 * t)).toFloat(),
+						(0.14 * sin(5.0 * t)).toFloat(),
+					).toQuaternion().unit(),
+				)
+				lTh.setRotation(EulerAngles(EulerOrder.YZX, lThPitch, 0f, 0f).toQuaternion().unit())
+				rTh.setRotation(EulerAngles(EulerOrder.YZX, rThPitch, 0f, 0f).toQuaternion().unit())
+				lSh.setRotation(Quaternion.IDENTITY)
+				rSh.setRotation(Quaternion.IDENTITY)
+				for (tr in all) {
+					if (tr !== head) tr.setAcceleration(Vector3.NULL)
+				}
+				est.updateFromSkeleton(skel, nowNs)
+				nowNs += 10_000_000L
+			}
+			return nowNs
+		}
+
+		// 1. Flat lying posture (rHipY/rWaistY/rChY ~ 0.1 < 0.40/0.35/0.25) -> strictly blocked
+		run {
+			val (skel, all, est) = setupRig()
+			try {
+				val t1 = warmUpUpright(skel, all, est)
+				stepPosture(
+					skel, all, est, t1, steps = 400, phY = 0.25f,
+					baseHipPitch = 1.48, baseWaistPitch = 1.50, baseChestPitch = 1.52,
+					lThPitch = 1.50f, rThPitch = 1.50f,
+				)
+				assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12, "Flat lying must strictly block E0")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 2. Seated horizontal-thigh posture (phY lowered, torso upright/bent, BOTH thighs horizontal -> max < 0.65 & min < 0.35) -> strictly blocked
+		run {
+			val (skel, all, est) = setupRig()
+			try {
+				val t1 = warmUpUpright(skel, all, est)
+				stepPosture(
+					skel, all, est, t1, steps = 400, phY = 1.10f,
+					baseHipPitch = 0.30, baseWaistPitch = 0.35, baseChestPitch = 0.45,
+					lThPitch = 1.48f, rThPitch = 1.45f,
+				)
+				assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12, "Seated horizontal thighs must strictly block E0")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 3. HighDisturbanceFilter lyingProb >= 0.15 in an otherwise admissible bend -> strictly blocked
+		run {
+			val (skel, all, est) = setupRig()
+			try {
+				val t1 = warmUpUpright(skel, all, est)
+				val hd = skel.ikHeadingManager.highDisturbanceFilter
+				pLyingFld.setDouble(hd, 0.20)
+				assertTrue(hd.getLyingProb() >= 0.15)
+				stepPosture(
+					skel, all, est, t1, steps = 300, phY = 1.05f,
+					baseHipPitch = 0.78, baseWaistPitch = 0.86, baseChestPitch = 0.88,
+					lThPitch = 0.95f, rThPitch = 0.95f,
+				)
+				assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12, "lyingProb >= 0.15 must strictly block E0")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 4. Active disturbance on HIP/WAIST (curW < 0.95 & slotDamped) + 0.60 s SVF4 cooldown guard + reset hygiene
+		val cooldownFld = OnlineTrackerPositionEstimator::class.java
+			.getDeclaredField("e0DisturbCooldownS")
+			.apply { isAccessible = true }
+		run {
+			val (skel, all, est) = setupRig()
+			try {
+				val t1 = warmUpUpright(skel, all, est)
+				val hd = skel.ikHeadingManager.highDisturbanceFilter
+				val curW = curWFld.get(hd) as DoubleArray
+				val slotDamped = slotDampedFld.get(hd) as BooleanArray
+
+				// 4a. HIP weight dip (curW[0] = 0.90 < 0.95) in valid bend -> strictly blocked
+				curW[0] = 0.90
+				val t2 = stepPosture(
+					skel, all, est, t1, steps = 150, phY = 1.05f,
+					baseHipPitch = 0.78, baseWaistPitch = 0.86, baseChestPitch = 0.88,
+					lThPitch = 0.95f, rThPitch = 0.95f, tOffset = 0.0,
+				)
+				assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12, "HIP hdWeight < 0.95 must strictly block E0")
+
+				// 4b. WAIST slotDamped = true (curW restored) -> strictly blocked & refreshes cooldown
+				curW[0] = 1.0
+				slotDamped[1] = true
+				assertTrue(hd.isSlotDisturbed(1))
+				val t3 = stepPosture(
+					skel, all, est, t2, steps = 100, phY = 1.05f,
+					baseHipPitch = 0.78, baseWaistPitch = 0.86, baseChestPitch = 0.88,
+					lThPitch = 0.95f, rThPitch = 0.95f, tOffset = 1.50,
+				)
+				assertEquals(0.0, (weightedDtFld.get(est) as DoubleArray)[0], 1e-12, "WAIST isSlotDisturbed must strictly block E0")
+
+				// 4c. Disturbance clears -> must remain strictly blocked through 0.55 s (< 0.60 s cooldown)
+				slotDamped[1] = false
+				assertFalse(hd.isSlotDisturbed(0) || hd.isSlotDisturbed(1))
+				val t4 = stepPosture(
+					skel, all, est, t3, steps = 55, phY = 1.05f,
+					baseHipPitch = 0.78, baseWaistPitch = 0.86, baseChestPitch = 0.88,
+					lThPitch = 0.95f, rThPitch = 0.95f, tOffset = 2.50,
+				)
+				assertEquals(
+					0.0,
+					(weightedDtFld.get(est) as DoubleArray)[0],
+					1e-12,
+					"E0 must remain strictly blocked during 0.60 s post-disturbance cooldown (at 0.55 s)",
+				)
+
+				// 4d. After cooldown expires (> 0.60 s clean bend), E0 resumes cleanly at 0.25x weight
+				stepPosture(
+					skel, all, est, t4, steps = 200, phY = 1.05f,
+					baseHipPitch = 0.78, baseWaistPitch = 0.86, baseChestPitch = 0.88,
+					lThPitch = 0.95f, rThPitch = 0.95f, tOffset = 3.05,
+				)
+				assertTrue(
+					(weightedDtFld.get(est) as DoubleArray)[0] > 0.2,
+					"E0 must resume learning cleanly after 0.60 s cooldown expires, got ${(weightedDtFld.get(est) as DoubleArray)[0]}",
+				)
+
+				// 4e. Reset hygiene clears disturbance cooldown cleanly
+				cooldownFld.setDouble(est, 0.50)
+				est.onYawReset()
+				assertEquals(0.0, cooldownFld.getDouble(est), 1e-12, "onYawReset must clear e0DisturbCooldownS")
+				cooldownFld.setDouble(est, 0.50)
+				est.resetCold()
+				assertEquals(0.0, cooldownFld.getDouble(est), 1e-12, "resetCold must clear e0DisturbCooldownS")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 5. Extreme forward lumbar fold (chest pitch > 60 deg -> rChY < 0.50) -> strictly blocked
+		run {
+			val (skel, all, est) = setupRig()
+			try {
+				val t1 = warmUpUpright(skel, all, est)
+				stepPosture(
+					skel, all, est, t1, steps = 300, phY = 1.05f,
+					baseHipPitch = 0.75, baseWaistPitch = 0.85, baseChestPitch = 1.25,
+					lThPitch = 0.95f, rThPitch = 0.95f,
+				)
+				assertEquals(
+					0.0,
+					(weightedDtFld.get(est) as DoubleArray)[0],
+					1e-12,
+					"Extreme forward lumbar fold (rChY < 0.50) must strictly block E0",
+				)
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+	}
 }

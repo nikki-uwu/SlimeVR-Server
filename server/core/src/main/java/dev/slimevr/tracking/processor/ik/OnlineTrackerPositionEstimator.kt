@@ -74,6 +74,8 @@ class OnlineTrackerPositionEstimator(
 		const val COM_HP_WC = 2.0 * PI * COM_HP_FC_HZ
 		const val COM_WARMUP_S = 2.0
 		const val AUX_E8_POST_LOCK_GRACE_S = 5.0
+		const val E0_DISTURB_COOLDOWN_S = 0.60
+		const val E0_NON_UPRIGHT_WEIGHT = 0.25
 		const val RESET_WARMUP_S = 1.5
 		const val STALE_RECOVERY_WARMUP_S = 0.25
 		const val MAX_DT_S = 0.15
@@ -979,6 +981,10 @@ class OnlineTrackerPositionEstimator(
 
 	@Volatile
 	private var externalHmdOffHead: Boolean = false
+
+	@Volatile
+	private var externalE0Disturbed: Boolean = false
+	private var e0DisturbCooldownS: Double = 0.0
 	private var hasHmdVelAnchor: Boolean = false
 	private val hmdVelAnchorPos = DoubleArray(3)
 	private val hmdVelAnchorQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
@@ -1727,6 +1733,8 @@ class OnlineTrackerPositionEstimator(
 	fun onYawReset(warmupS: Double = RESET_WARMUP_S) {
 		resetFilterState(warmupS)
 		externalHmdOffHead = false
+		externalE0Disturbed = false
+		e0DisturbCooldownS = 0.0
 		for (e in 0 until totalEdges) {
 			resetEdgeYawAlign(e)
 			if (edgeGreen[e] && !edgeVerifying[e]) {
@@ -1750,6 +1758,8 @@ class OnlineTrackerPositionEstimator(
 		hasCleanReset = true
 		resetFilterState(RESET_WARMUP_S)
 		externalHmdOffHead = false
+		externalE0Disturbed = false
+		e0DisturbCooldownS = 0.0
 		auxE8PostLockRemainingS = AUX_E8_POST_LOCK_GRACE_S
 		histCount = 0
 		histWrite = 0
@@ -1830,6 +1840,8 @@ class OnlineTrackerPositionEstimator(
 		yStandRefSamples = 0
 		resetYStandStepCandidate()
 		externalHmdOffHead = false
+		externalE0Disturbed = false
+		e0DisturbCooldownS = 0.0
 		warmStarted = false
 		lambdaPrior = COLD_LAMBDA
 		tAccumS = 0.0
@@ -1971,6 +1983,16 @@ class OnlineTrackerPositionEstimator(
 		}
 
 		externalHmdOffHead = skeleton.ikHeadingManager.autoHeading.isHmdOffHeadLatest()
+		val hd = skeleton.ikHeadingManager.highDisturbanceFilter
+		externalE0Disturbed = hd.enabled &&
+			!hd.pausedForCalibration &&
+			(
+				hd.isSlotDisturbed(0) ||
+					hd.isSlotDisturbed(1) ||
+					hd.getSlotWeight(0) < 0.95 ||
+					hd.getSlotWeight(1) < 0.95 ||
+					hd.getLyingProb() >= 0.15
+				)
 
 		return stepPacked(
 			dt = dt,
@@ -2025,6 +2047,7 @@ class OnlineTrackerPositionEstimator(
 		ageMs9: DoubleArray? = null,
 	): Boolean {
 		externalHmdOffHead = false
+		externalE0Disturbed = false
 		var hasInvalid = false
 		if (pHmd3 != null && (!pHmd3[0].isFinite() || !pHmd3[1].isFinite() || !pHmd3[2].isFinite())) {
 			hasInvalid = true
@@ -2092,6 +2115,7 @@ class OnlineTrackerPositionEstimator(
 		ageMs9: DoubleArray? = null,
 	): Boolean {
 		externalHmdOffHead = false
+		externalE0Disturbed = false
 		var hasInvalid = !IkMath.isFiniteNonZeroQuat(qHmd) ||
 			!pHmd3[0].isFinite() ||
 			!pHmd3[1].isFinite() ||
@@ -2397,6 +2421,7 @@ class OnlineTrackerPositionEstimator(
 		val allLockedNow = isLockedGreen()
 
 		// Upright + live-HMD guard for Gram accumulation (keeps SVF4 filter above always warm for AutoHeading!)
+		var uprightPostureOk = true
 		if (enforceLiveGuard) {
 			if (!hasHmdVelAnchor) {
 				setHmdVelAnchor(qHmd)
@@ -2472,11 +2497,35 @@ class OnlineTrackerPositionEstimator(
 				resetYStandStepCandidate()
 			}
 
+			if (externalE0Disturbed) {
+				e0DisturbCooldownS = E0_DISTURB_COOLDOWN_S
+			} else if (e0DisturbCooldownS > 0.0) {
+				e0DisturbCooldownS = max(0.0, e0DisturbCooldownS - stepDt)
+			}
+
 			val heightOk = (yStandRefSamples < 5) || (phY >= yStandRef - 0.16 * expectedEyeH)
 			val minUpperUp = min(min(rHipY, rChY), min(rLthY, rRthY))
 			val maxShinUp = max(rLshY, rRshY)
-			if (!hmdLive || !heightOk || minUpperUp < 0.65 || maxShinUp < 0.45) {
+			uprightPostureOk = heightOk && minUpperUp >= 0.65 && maxShinUp >= 0.45
+			if (!hmdLive) {
 				return true
+			}
+			if (!uprightPostureOk) {
+				val rWaistY = rAdjLatest[1 * 9 + 4]
+				val e0NeedsLearn = isEdgeSolved(0) &&
+					!edgeVerifying[0] &&
+					!edgeGreen[0]
+				val e0BendCrouchKneelOk = e0NeedsLearn &&
+					!externalHmdOffHead &&
+					!externalE0Disturbed &&
+					e0DisturbCooldownS <= 0.0 &&
+					rHipY >= 0.40 &&
+					rWaistY >= 0.35 &&
+					rChY >= 0.50 &&
+					(max(rLthY, rRthY) >= 0.65 || min(rLthY, rRthY) >= 0.35)
+				if (!e0BendCrouchKneelOk) {
+					return true
+				}
 			}
 		}
 
@@ -2496,7 +2545,7 @@ class OnlineTrackerPositionEstimator(
 		}
 
 		// Accumulate causal quiet rotational noise floor (||K_f||_F < 0.8) for online BCLS debiasing
-		if (!allLockedNow) {
+		if (uprightPostureOk && !allLockedNow) {
 			for (t in 0 until NUM_TRACKERS) {
 				if (kFrob[t] < BCLS_QUIET_K_FROB_MAX) {
 					quietDt[t] += stepDt
@@ -2519,6 +2568,7 @@ class OnlineTrackerPositionEstimator(
 		// Rate-invariant dt-weighted Gram updates across solved edges (including auxiliary HIP->CHEST chord)
 		for (ed in ALL_EDGES) {
 			val edgeIdx = ed.index
+			if (!uprightPostureOk && edgeIdx != 0) continue
 			if (!isEdgeSolved(edgeIdx)) continue
 			val isReportedEdge = isEdgeActive(edgeIdx)
 			if (!isReportedEdge && allLockedNow && auxE8PostLockRemainingS <= 0.0) continue
@@ -2696,7 +2746,8 @@ class OnlineTrackerPositionEstimator(
 
 			val ySq = yEdge[0] * yEdge[0] + yEdge[1] * yEdge[1] + yEdge[2] * yEdge[2]
 			val dScale = max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edgeCharLen[edgeIdx]) + CAUCHY_Y_ALPHA * sqrt(ySq)
-			val snrDt = stepDt * snrWeight
+			val postureWeight = if (uprightPostureOk) 1.0 else E0_NON_UPRIGHT_WEIGHT
+			val snrDt = stepDt * snrWeight * postureWeight
 			val dtW = computeCauchy4Weight(uCur, dScale, snrDt, writeResidual = true)
 			edgeWeightedDt[edgeIdx] += dtW
 			accumulateEdgeGram6(gram[edgeIdx], rhs[edgeIdx], dtW)
@@ -2707,6 +2758,9 @@ class OnlineTrackerPositionEstimator(
 				accumulateEdgeGram6(armGram[aIdx], armRhs[aIdx], dtWArm)
 			}
 		}
+
+		// Defer 1 Hz solves, stability history, and CHEST->HEAD updates until upright posture resumes
+		if (!uprightPostureOk) return true
 
 		// When all active edges are locked GREEN, bound auxiliary E8 solves to a short grace window, then short-circuit!
 		if (allLockedNow && auxE8PostLockRemainingS > 0.0) {
