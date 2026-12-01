@@ -198,7 +198,7 @@ object IkMath {
 		return doubleArrayOf(out4[0], out4[1], planarity)
 	}
 
-	/** Zero-allocation in-place ascending sort (insertion sort for small arrays, `DoubleArray.sort` for large). */
+	/** Zero-allocation in-place ascending sort (insertion sort for `<= 64`, in-place heapsort for `> 64`). */
 	@JvmStatic
 	fun sortInPlace(buf: DoubleArray, count: Int) {
 		if (count <= 1) return
@@ -213,7 +213,42 @@ object IkMath {
 				buf[j + 1] = key
 			}
 		} else {
-			buf.sort(0, count)
+			// Strict 0-allocation in-place heapsort (avoids JDK17 DualPivotQuicksort merge-buffer allocations)
+			for (start in (count ushr 1) - 1 downTo 0) {
+				var root = start
+				while (true) {
+					var child = (root shl 1) + 1
+					if (child >= count) break
+					if (child + 1 < count && buf[child] < buf[child + 1]) child++
+					if (buf[root] < buf[child]) {
+						val tmp = buf[root]
+						buf[root] = buf[child]
+						buf[child] = tmp
+						root = child
+					} else {
+						break
+					}
+				}
+			}
+			for (end in count - 1 downTo 1) {
+				val tmp = buf[end]
+				buf[end] = buf[0]
+				buf[0] = tmp
+				var root = 0
+				while (true) {
+					var child = (root shl 1) + 1
+					if (child >= end) break
+					if (child + 1 < end && buf[child] < buf[child + 1]) child++
+					if (buf[root] < buf[child]) {
+						val t2 = buf[root]
+						buf[root] = buf[child]
+						buf[child] = t2
+						root = child
+					} else {
+						break
+					}
+				}
+			}
 		}
 	}
 

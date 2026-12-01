@@ -339,8 +339,9 @@ class IkSidebandServer @JvmOverloads constructor(
 			val pd = optBool(body, "poseDisagreementGuardEnabled")
 			val om = optBool(body, "onlineMountingEnabled")
 			val sd = optBool(body, "seatedDriftEnabled")
+			val bg = optBool(body, "backgroundReferenceEstimatorEnabled")
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd, bg)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {

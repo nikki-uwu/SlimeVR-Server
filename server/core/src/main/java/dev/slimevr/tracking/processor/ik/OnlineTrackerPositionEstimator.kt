@@ -1064,7 +1064,9 @@ class OnlineTrackerPositionEstimator(
 	private val uNominal = Array(totalEdges) { DoubleArray(6) }
 	private val uMinimax = Array(totalEdges) { DoubleArray(6) }
 	private val uPrior = Array(totalEdges) { DoubleArray(6) }
+	private val uOnlineHat = Array(totalEdges) { DoubleArray(6) }
 	private val uHat = Array(totalEdges) { DoubleArray(6) }
+	private val uHeadingArmOnlineHat = Array(2) { DoubleArray(6) }
 	private val uHeadingArmHat = Array(2) { DoubleArray(6) }
 	private val armGram = Array(2) { DoubleArray(36) }
 	private val armRhs = Array(2) { DoubleArray(6) }
@@ -1072,8 +1074,31 @@ class OnlineTrackerPositionEstimator(
 	private var lastUseAnatColdPriors: Boolean = true
 	private val edgeLambda = DoubleArray(totalEdges) { COLD_LAMBDA }
 	private val edgeGreen = BooleanArray(totalEdges)
+	private val edgeOnlineMinEig = DoubleArray(totalEdges)
 	private val edgeMinEig = DoubleArray(totalEdges)
 	private val edgeStabCm = DoubleArray(totalEdges) { 999.0 }
+
+	// Background Reference Estimator strap fusion state & zero-alloc scratch (raw unmounted r_adj frame)
+	@Volatile
+	var currentMountEpoch: Int = 0
+		private set
+	private var lastAppliedBgSeq: Long = -1L
+	private var minAllowedBgSeq: Long = 0L
+	private var bgHasCachedRes: Boolean = false
+	private var bgCachedMountEpoch: Int = -1
+	private val bgLastUBg = Array(totalEdges) { DoubleArray(6) }
+	private val bgLastGBg = Array(totalEdges) { DoubleArray(36) }
+	private val bgLastRhsBg = Array(totalEdges) { DoubleArray(6) }
+	private val bgLastHasRhs = BooleanArray(totalEdges)
+	private val bgLastMinEig = DoubleArray(totalEdges)
+	private val bgLastSlipClean = BooleanArray(totalEdges)
+	private val bgLastPrevU = Array(totalEdges) { DoubleArray(6) }
+	private val bgHasPrevU = BooleanArray(totalEdges)
+	private val bgFuseMat6 = DoubleArray(36)
+	private val bgFuseL6 = DoubleArray(36)
+	private val bgFuseRhs6 = DoubleArray(6)
+	private val bgFuseSol6 = DoubleArray(6)
+	private val bgUClamped = DoubleArray(6)
 	private val edgeVerifying = BooleanArray(totalEdges)
 	private val edgeVerifiedLock = BooleanArray(totalEdges)
 	private val edgeWarmTrusted = BooleanArray(totalEdges)
@@ -1321,8 +1346,10 @@ class OnlineTrackerPositionEstimator(
 		for (e in 0 until totalEdges) {
 			if (!warmStarted && !edgeGreen[e] && !edgeVerifying[e] && !edgeVerifiedLock[e]) {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 				if (e == 6 || e == 7) {
+					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[e - 6], 0, 6)
 					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[e - 6], 0, 6)
 				}
 				updatedAny = true
@@ -1382,12 +1409,14 @@ class OnlineTrackerPositionEstimator(
 			if (vals != null && vals.size == 6) {
 				for (i in 0 until 6) {
 					uPrior[e][i] = vals[i]
+					uOnlineHat[e][i] = vals[i]
 					uHat[e][i] = vals[i]
 				}
 				edgeLambda[e] = WARM_LAMBDA
 				edgeWarmTrusted[e] = true
 				if (e == 6 || e == 7) {
 					val aIdx = e - 6
+					System.arraycopy(uHat[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 					System.arraycopy(uHat[e], 0, uHeadingArmHat[aIdx], 0, 6)
 					armGram[aIdx].fill(0.0)
 					armRhs[aIdx].fill(0.0)
@@ -1395,9 +1424,11 @@ class OnlineTrackerPositionEstimator(
 				}
 			} else {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 				if (e == 6 || e == 7) {
 					val aIdx = e - 6
+					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
 					armGram[aIdx].fill(0.0)
 					armRhs[aIdx].fill(0.0)
@@ -1700,6 +1731,8 @@ class OnlineTrackerPositionEstimator(
 
 	internal fun getYStandRefForTest(): Double = yStandRef
 
+	internal fun getEdgeOnlineMinEigForTest(edgeIndex: Int): Double = edgeOnlineMinEig[edgeIndex]
+
 	private fun resetYStandStepCandidate() {
 		yStandStepDwellS = 0.0
 		yStandStepFrozenS = 0.0
@@ -1756,6 +1789,14 @@ class OnlineTrackerPositionEstimator(
 	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
 		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
+		currentMountEpoch++
+		lastAppliedBgSeq = -1L
+		bgHasCachedRes = false
+		bgCachedMountEpoch = -1
+		bgLastSlipClean.fill(false)
+		bgLastHasRhs.fill(false)
+		bgLastMinEig.fill(0.0)
+		bgHasPrevU.fill(false)
 		resetFilterState(RESET_WARMUP_S)
 		externalHmdOffHead = false
 		externalE0Disturbed = false
@@ -1773,7 +1814,7 @@ class OnlineTrackerPositionEstimator(
 
 		var anyTrusted = false
 		for (e in 0 until totalEdges) {
-			val trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e])
+			val trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e] && edgeOnlineMinEig[e] >= greenMinEigThresh(e))
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
 			edgeWeightedDt[e] = 0.0
@@ -1789,22 +1830,27 @@ class OnlineTrackerPositionEstimator(
 			if (trusted) {
 				if (isEdgeActive(e)) anyTrusted = true
 				System.arraycopy(uHat[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uHat[e], 0, uOnlineHat[e], 0, 6)
 				edgeLambda[e] = WARM_LAMBDA
 				edgeGreen[e] = true
 				edgeVerifying[e] = true
 				val eigReq = greenMinEigThresh(e)
-				if (edgeMinEig[e] < eigReq) edgeMinEig[e] = eigReq
+				if (edgeOnlineMinEig[e] < eigReq) edgeOnlineMinEig[e] = eigReq
+				edgeMinEig[e] = edgeOnlineMinEig[e]
 				edgeStabCm[e] = 0.0
 			} else {
 				edgeLambda[e] = COLD_LAMBDA
 				edgeGreen[e] = false
 				edgeVerifying[e] = false
+				edgeOnlineMinEig[e] = 0.0
 				edgeMinEig[e] = 0.0
 				edgeStabCm[e] = 999.0
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 				if (e == 6 || e == 7) {
 					val aIdx = e - 6
+					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
 					armGram[aIdx].fill(0.0)
 					armRhs[aIdx].fill(0.0)
@@ -1853,6 +1899,15 @@ class OnlineTrackerPositionEstimator(
 		sessionLockedGreen = false
 		persistedAllGreen = false
 		loggedPersistReject = false
+		bgHasCachedRes = false
+		bgCachedMountEpoch = -1
+		bgLastSlipClean.fill(false)
+		bgLastHasRhs.fill(false)
+		bgLastMinEig.fill(0.0)
+		bgHasPrevU.fill(false)
+		if (lastAppliedBgSeq >= 0L) {
+			minAllowedBgSeq = max(minAllowedBgSeq, lastAppliedBgSeq + 1L)
+		}
 		quietDt.fill(0.0)
 		for (t in 0 until NUM_TRACKERS) quietKtk[t].fill(0.0)
 		for (e in 0 until totalEdges) {
@@ -1870,6 +1925,7 @@ class OnlineTrackerPositionEstimator(
 			lastVerifyRelRms[e] = Double.NaN
 			lastVerifyDuM[e] = Double.NaN
 			lastVerifyMinEig[e] = Double.NaN
+			edgeOnlineMinEig[e] = 0.0
 			edgeMinEig[e] = 0.0
 			edgeStabCm[e] = 999.0
 			resetSlipStateForEdge(e)
@@ -1887,8 +1943,11 @@ class OnlineTrackerPositionEstimator(
 		} else {
 			for (e in 0 until totalEdges) {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 			}
+			System.arraycopy(uMinimax[6], 0, uHeadingArmOnlineHat[0], 0, 6)
+			System.arraycopy(uMinimax[7], 0, uHeadingArmOnlineHat[1], 0, 6)
 			System.arraycopy(uMinimax[6], 0, uHeadingArmHat[0], 0, 6)
 			System.arraycopy(uMinimax[7], 0, uHeadingArmHat[1], 0, 6)
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
@@ -2825,9 +2884,9 @@ class OnlineTrackerPositionEstimator(
 				}
 			}
 			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
-			val dst = uHat[e]
-			System.arraycopy(sol, 0, dst, 0, 6)
-			clampEdgeAnatomical(e, dst)
+			val dstOn = uOnlineHat[e]
+			System.arraycopy(sol, 0, dstOn, 0, 6)
+			clampEdgeAnatomical(e, dstOn)
 			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
 				val aIdx = e - 6
 				val armNom = uMinimax[e]
@@ -2840,10 +2899,11 @@ class OnlineTrackerPositionEstimator(
 					}
 				}
 				val solArm = IkMath.solveLinearSystem(solveMat6, solveRhs6, armNom)
-				val armDst = uHeadingArmHat[aIdx]
+				val armDst = uHeadingArmOnlineHat[aIdx]
 				System.arraycopy(solArm, 0, armDst, 0, 6)
 				clampEdgeAnatomical(e, armDst)
 			}
+			fuseEdgeWithCachedBg(e)
 		}
 
 		// Solve CHEST->HEAD 3x3 (uChHat is unpersisted so always use COLD_LAMBDA even on warmStart)
@@ -2895,7 +2955,8 @@ class OnlineTrackerPositionEstimator(
 			}
 			computeBclsCheckEigenvalues(ed)
 			val minEig = max(0.0, bclsEvalAsc[0])
-			edgeMinEig[e] = minEig
+			edgeOnlineMinEig[e] = minEig
+			fuseEdgeWithCachedBg(e)
 			val dMaxM = if (prevSlot >= 0) {
 				val prev = histU[prevSlot]
 				val cur = uHat[e]
@@ -2938,9 +2999,243 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 
+		if (bgHasCachedRes && bgCachedMountEpoch == currentMountEpoch) {
+			publishHeadingSnapshot()
+		}
+
 		val snap = buildSnapshot()
 		lastSnapshot = snap
 		return snap
+	}
+
+	private fun bgFusionMinEigThresh(e: Int): Double = if (e == 0 || e == 1 || e == IkDefaults.EDGE_HIP_CHEST_DIRECT) {
+		TORSO_SIGMA_MIN_THRESH
+	} else {
+		SIGMA_MIN_THRESH
+	}
+
+	/**
+	 * Fuses validated GREEN (`minEigBg >= bgFusionMinEigThresh(e) && slipCleanBg`) [BackgroundReferenceEstimator]
+	 * lever arms `uBg` + `gBg` (in raw unmounted `r_adj` frame!) with decoupled causal [uOnlineHat]
+	 * via zero-alloc 6x6 SPD Cholesky. Guards strictly on `mountEpoch` and post-GREEN slip status,
+	 * excludes upper-arm edges `E6/E7` cleanly, never double-counts repeated 30 s publications, and
+	 * keeps `0 B/tick` on unchanged `solveSeq`.
+	 */
+	fun applyBackgroundStrapEstimate(bgRes: BackgroundReferenceEstimator.BackgroundReferenceResult?): Boolean {
+		if (bgRes == null || !bgRes.valid) return false
+		if (bgRes.mountEpoch != currentMountEpoch || bgRes.solveSeq < minAllowedBgSeq) return false
+		if (bgRes.solveSeq == lastAppliedBgSeq) return false
+		lastAppliedBgSeq = bgRes.solveSeq
+		bgHasCachedRes = true
+		bgCachedMountEpoch = bgRes.mountEpoch
+
+		var anyUpdated = false
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			if (!isEdgeSolved(e)) continue
+			if (e == 6 || e == 7) {
+				bgLastSlipClean[e] = false
+				bgLastHasRhs[e] = false
+				bgLastMinEig[e] = 0.0
+				if (!edgeVerifying[e]) {
+					System.arraycopy(uOnlineHat[e], 0, uHat[e], 0, 6)
+					edgeMinEig[e] = edgeOnlineMinEig[e]
+					if (!edgeWarmTrusted[e]) {
+						System.arraycopy(uHeadingArmOnlineHat[e - 6], 0, uHeadingArmHat[e - 6], 0, 6)
+					}
+				}
+				continue
+			}
+			val minEig = bgRes.minEigBg[e]
+			val bgOk = bgRes.slipCleanBg[e] &&
+				minEig.isFinite() &&
+				minEig >= bgFusionMinEigThresh(e) &&
+				!edgeSuspectedSlip[e] &&
+				!edgeVerifying[e] &&
+				isFiniteArray(bgRes.uBg[e], 6) &&
+				isFiniteArray(bgRes.gBg[e], 36)
+			if (bgOk) {
+				val uBgSrc = bgRes.uBg[e]
+				val duBg = if (bgHasPrevU[e]) {
+					val dp = normDiff3(uBgSrc, 0, bgLastPrevU[e], 0)
+					val dc = normDiff3(uBgSrc, 3, bgLastPrevU[e], 3)
+					max(dp, dc)
+				} else {
+					9.99
+				}
+				System.arraycopy(uBgSrc, 0, bgLastUBg[e], 0, 6)
+				System.arraycopy(bgRes.gBg[e], 0, bgLastGBg[e], 0, 36)
+				val rhsOk = bgRes.hasRhsBg[e] && isFiniteArray(bgRes.rhsBg[e], 6)
+				if (rhsOk) {
+					System.arraycopy(bgRes.rhsBg[e], 0, bgLastRhsBg[e], 0, 6)
+				}
+				bgLastHasRhs[e] = rhsOk
+				bgLastMinEig[e] = minEig
+				bgLastSlipClean[e] = true
+				fuseEdgeWithCachedBg(e)
+				if (!edgeGreen[e] && bgHasPrevU[e] && duBg < STAB_THRESH_M && minEig >= greenMinEigThresh(e)) {
+					edgeGreen[e] = true
+					edgeSuspectedSlip[e] = false
+					edgeStabCm[e] = min(edgeStabCm[e], duBg * 100.0)
+				}
+				System.arraycopy(uBgSrc, 0, bgLastPrevU[e], 0, 6)
+				bgHasPrevU[e] = true
+				anyUpdated = true
+			} else {
+				bgLastSlipClean[e] = false
+				bgLastHasRhs[e] = false
+				bgLastMinEig[e] = 0.0
+				if (!edgeVerifying[e]) {
+					System.arraycopy(uOnlineHat[e], 0, uHat[e], 0, 6)
+					edgeMinEig[e] = edgeOnlineMinEig[e]
+					if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
+						System.arraycopy(uHeadingArmOnlineHat[e - 6], 0, uHeadingArmHat[e - 6], 0, 6)
+					}
+				}
+			}
+		}
+
+		publishHeadingSnapshot()
+		if (anyUpdated) {
+			lastSnapshot = buildSnapshot()
+		}
+		return anyUpdated
+	}
+
+	/**
+	 * Clears cached [BackgroundReferenceEstimator] strap fusion state (e.g. when the background
+	 * reference estimator is disabled) and reverts active edges cleanly back to decoupled causal
+	 * online estimates.
+	 */
+	fun clearBackgroundState() {
+		lastAppliedBgSeq = -1L
+		bgHasCachedRes = false
+		bgCachedMountEpoch = -1
+		bgLastSlipClean.fill(false)
+		bgLastHasRhs.fill(false)
+		bgLastMinEig.fill(0.0)
+		bgHasPrevU.fill(false)
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			if (isEdgeSolved(e) && !edgeVerifying[e]) {
+				fuseEdgeWithCachedBg(e)
+			}
+		}
+		publishHeadingSnapshot()
+		lastSnapshot = buildSnapshot()
+	}
+
+	private fun fuseEdgeWithCachedBg(e: Int) {
+		val canFuse = e != 6 &&
+			e != 7 &&
+			bgHasCachedRes &&
+			bgCachedMountEpoch == currentMountEpoch &&
+			bgLastSlipClean[e] &&
+			bgLastMinEig[e] >= bgFusionMinEigThresh(e) &&
+			!edgeSuspectedSlip[e] &&
+			!edgeVerifying[e]
+		if (!canFuse) {
+			System.arraycopy(uOnlineHat[e], 0, uHat[e], 0, 6)
+			edgeMinEig[e] = edgeOnlineMinEig[e]
+			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
+				System.arraycopy(uHeadingArmOnlineHat[e - 6], 0, uHeadingArmHat[e - 6], 0, 6)
+			}
+			return
+		}
+		val eigLv = max(0.0, edgeOnlineMinEig[e])
+		val gBg = bgLastGBg[e]
+		val uBg = bgLastUBg[e]
+		// Warm-trusted edges use unbiased (gBg, rhsBg) with WARM_LAMBDA to prevent z=0 shrinkage;
+		// cold edges use exp3 fusion with a modest E0 torso cold-prior floor (15.0) so marginal E0
+		// blends smoothly with anatomical uOnlineHat while well-excited edges converge fully to uBg.
+		val useRhs = edgeWarmTrusted[e] && bgLastHasRhs[e]
+		val rhsBg = bgLastRhsBg[e]
+		val isLegEdge = e in 2..5
+		val wOnline = if (useRhs) {
+			max(eigLv, WARM_LAMBDA)
+		} else if (e == 0) {
+			max(eigLv, 15.0)
+		} else if (isLegEdge) {
+			max(eigLv, 20.0)
+		} else {
+			eigLv
+		}
+		// Keep already-GREEN online leg edges conservative across ALL axes (especially high-stiffness axial Y):
+		// wOnline is scalar isotropic eigLv while gBg is anisotropic (axial Y diagonal ~10-20x minEigBg), so cap
+		// max diagonal of (gBg * bgScale) to <= 0.5 * eigLv (at most 33% bg weight on any axis when already GREEN).
+		val bgScale = if (isLegEdge && eigLv >= SIGMA_MIN_THRESH) {
+			var maxDiag = bgLastMinEig[e]
+			for (i in 0 until 6) {
+				val d = gBg[i * 6 + i]
+				if (d.isFinite() && d > maxDiag) maxDiag = d
+			}
+			if (maxDiag > 0.5 * eigLv) (0.5 * eigLv) / maxDiag else 1.0
+		} else {
+			1.0
+		}
+		if (solvePrecisionWeighted6(uOnlineHat[e], wOnline, uBg, gBg, useRhs, rhsBg, bgUClamped, bgScale)) {
+			clampEdgeAnatomical(e, bgUClamped)
+			System.arraycopy(bgUClamped, 0, uHat[e], 0, 6)
+			edgeMinEig[e] = eigLv + bgLastMinEig[e] * bgScale
+		} else {
+			System.arraycopy(uOnlineHat[e], 0, uHat[e], 0, 6)
+			edgeMinEig[e] = edgeOnlineMinEig[e]
+		}
+		if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
+			val aIdx = e - 6
+			if (solvePrecisionWeighted6(uHeadingArmOnlineHat[aIdx], wOnline, uBg, gBg, useRhs, rhsBg, bgUClamped)) {
+				clampEdgeAnatomical(e, bgUClamped)
+				System.arraycopy(bgUClamped, 0, uHeadingArmHat[aIdx], 0, 6)
+			} else {
+				System.arraycopy(uHeadingArmOnlineHat[aIdx], 0, uHeadingArmHat[aIdx], 0, 6)
+			}
+		}
+	}
+
+	private fun solvePrecisionWeighted6(
+		uOn: DoubleArray,
+		wOn: Double,
+		uBg: DoubleArray,
+		gBg: DoubleArray,
+		useRhs: Boolean,
+		rhsBg: DoubleArray,
+		out6: DoubleArray,
+		bgScale: Double = 1.0,
+	): Boolean {
+		for (i in 0 until 6) {
+			var rhsVal = wOn * uOn[i]
+			val iOff = i * 6
+			if (useRhs) {
+				for (j in 0 until 6) {
+					val gij = 0.5 * (gBg[iOff + j] + gBg[j * 6 + i]) * bgScale
+					bgFuseMat6[iOff + j] = gij + if (i == j) (wOn + 1e-4) else 0.0
+				}
+				rhsVal += rhsBg[i] * bgScale
+			} else {
+				for (j in 0 until 6) {
+					val gij = 0.5 * (gBg[iOff + j] + gBg[j * 6 + i]) * bgScale
+					bgFuseMat6[iOff + j] = gij + if (i == j) (wOn + 1e-4) else 0.0
+					rhsVal += gij * uBg[j]
+				}
+			}
+			bgFuseRhs6[i] = rhsVal
+		}
+		if (!IkMath.solveSpdCholeskyInPlace(6, bgFuseMat6, bgFuseRhs6, bgFuseSol6, bgFuseL6)) {
+			return false
+		}
+		for (i in 0 until 6) {
+			if (!bgFuseSol6[i].isFinite()) return false
+		}
+		System.arraycopy(bgFuseSol6, 0, out6, 0, 6)
+		return true
+	}
+
+	private fun isFiniteArray(arr: DoubleArray, n: Int): Boolean {
+		if (arr.size < n) return false
+		for (i in 0 until n) {
+			if (!arr[i].isFinite()) return false
+		}
+		return true
 	}
 
 	private fun buildSnapshot(): StrapSnapshot {
@@ -3033,14 +3328,21 @@ class OnlineTrackerPositionEstimator(
 		edgeVerifiedLock[e] = false
 		edgeGreen[e] = false
 		edgeWarmTrusted[e] = false
+		edgeOnlineMinEig[e] = 0.0
 		edgeMinEig[e] = 0.0
 		edgeStabCm[e] = 999.0
 		edgeLambda[e] = COLD_LAMBDA
 		edgeWeightedDt[e] = 0.0
+		bgLastSlipClean[e] = false
+		bgLastHasRhs[e] = false
+		bgLastMinEig[e] = 0.0
+		bgHasPrevU[e] = false
 		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+		System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 		if (e == 6 || e == 7) {
 			val aIdx = e - 6
+			System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 			System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
 			armGram[aIdx].fill(0.0)
 			armRhs[aIdx].fill(0.0)

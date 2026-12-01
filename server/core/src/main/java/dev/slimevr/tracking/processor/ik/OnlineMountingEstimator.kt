@@ -142,11 +142,22 @@ class OnlineMountingEstimator {
 			return out
 		}
 
-	// Per-slot Kalman & servo state
+	// Per-slot Kalman & servo state (`mOnlineHat` = causal online; `mHat` = fused final output)
 	private val mEst = DoubleArray(NUM_SLOTS)
 	private val stateVar = DoubleArray(NUM_SLOTS) { INIT_VAR }
+	private val mOnlineHat = DoubleArray(NUM_SLOTS)
 	private val mHat = DoubleArray(NUM_SLOTS)
 	private val evidenceS = DoubleArray(NUM_SLOTS)
+
+	@Volatile
+	var currentMountEpoch: Int = 0
+		private set
+
+	@Volatile
+	var bgMountFusionEnabled: Boolean = false
+	private var hasBgMountActive: Boolean = false
+	private val lastSlotMountActive = BooleanArray(NUM_SLOTS)
+	private val bgMountHasApplied = BooleanArray(NUM_SLOTS)
 	private val slipAccumS = DoubleArray(NUM_SLOTS)
 	private val slipDir = DoubleArray(NUM_SLOTS)
 	private val slipActive = BooleanArray(NUM_SLOTS)
@@ -330,6 +341,7 @@ class OnlineMountingEstimator {
 			val clamped = offsetsDegList[k].coerceIn(-MAX_OFFSET_DEG, MAX_OFFSET_DEG)
 			val rad = clamped * DEG_TO_RAD
 			mEst[k] = rad
+			mOnlineHat[k] = rad
 			mHat[k] = rad
 			evidenceS[k] = if (abs(clamped) > 1e-3) 1.0 else 0.0
 			lastPersistedDeg[k] = clamped
@@ -337,6 +349,8 @@ class OnlineMountingEstimator {
 		}
 		cachedMountW.fill(1f)
 		cachedMountY.fill(0f)
+		hasBgMountActive = false
+		bgMountHasApplied.fill(false)
 		lastPersistSec = Double.NEGATIVE_INFINITY
 		clearSignalBuffers()
 		return true
@@ -348,8 +362,13 @@ class OnlineMountingEstimator {
 	 */
 	@Synchronized
 	fun reset() {
+		currentMountEpoch++
+		hasBgMountActive = false
+		lastSlotMountActive.fill(false)
+		bgMountHasApplied.fill(false)
 		mEst.fill(0.0)
 		stateVar.fill(INIT_VAR)
+		mOnlineHat.fill(0.0)
 		mHat.fill(0.0)
 		evidenceS.fill(0.0)
 		slipAccumS.fill(0.0)
@@ -428,7 +447,7 @@ class OnlineMountingEstimator {
 			ahSidewaysGaze = autoHeading.isSidewaysGaze()
 			ahOffHead = autoHeading.isHmdOffHeadLatest()
 			for (k in 0 until IkDefaults.NUM_IMUS) {
-				ahAppliedYawDeg9[k] = autoHeading.getAppliedYawDeg(k)
+				ahAppliedYawDeg9[k] = autoHeading.getOnlineAppliedYawDeg(k)
 				ahSvfObsDeg9[k] = autoHeading.getSvfObsDeg(k)
 				ahSvfNodeInfo9[k] = autoHeading.getSvfNodeInfo(k)
 			}
@@ -508,6 +527,7 @@ class OnlineMountingEstimator {
 		bCount = 0
 		bValid.fill(false)
 		walkStreakZone.fill(0.0)
+		lastSlotMountActive.fill(false)
 	}
 
 	/**
@@ -1337,6 +1357,19 @@ class OnlineMountingEstimator {
 		bPtr = (bPtr + 1) % WIN_B_CAP
 		if (bCount < WIN_B_CAP) bCount++
 
+		val walkTorsoActive = walkTorsoBase && (walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S)
+		for (k in 0..2) {
+			lastSlotMountActive[k] = !(is6T && k == SLOT_WAIST) &&
+				(
+					aValid[aSlotBase + k] ||
+						twValid[twSlotBase + k] ||
+						(walkTorsoActive && pokeCooldownS[k] <= 0.0)
+					)
+		}
+		for (bIdx in 0..3) {
+			lastSlotMountActive[3 + bIdx] = bValid[bSlotBase + bIdx]
+		}
+
 		var anyAccepted = false
 		for (k in 0..2) {
 			if (aValid[aSlotBase + k] || twValid[twSlotBase + k]) {
@@ -1638,7 +1671,7 @@ class OnlineMountingEstimator {
 
 			if (!hasObs) {
 				slipAccumS[k] = max(0.0, slipAccumS[k] - 0.5 * dtUpd)
-				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mHat[k])) < 1.5 * DEG_TO_RAD) {
+				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mOnlineHat[k])) < 1.5 * DEG_TO_RAD) {
 					slipActive[k] = false
 				}
 				continue
@@ -1672,14 +1705,17 @@ class OnlineMountingEstimator {
 			if (evidenceS[k] >= minEv) {
 				val rateDeg = if (slipActive[k]) max(slewDegS, SLIP_SLEW_DEG_S) else slewDegS
 				val stepLim = (rateDeg * DEG_TO_RAD) * dtUpd
-				val errS = IkMath.wrapRad(mEst[k] - mHat[k])
+				val errS = IkMath.wrapRad(mEst[k] - mOnlineHat[k])
 				val nextHat = if (abs(errS) <= stepLim) {
 					mEst[k]
 				} else {
-					mHat[k] + stepLim * (if (errS > 0.0) 1.0 else -1.0)
+					mOnlineHat[k] + stepLim * (if (errS > 0.0) 1.0 else -1.0)
 				}
-				mHat[k] = nextHat.coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
-				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mHat[k])) < 1.5 * DEG_TO_RAD) {
+				mOnlineHat[k] = nextHat.coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+				if (!bgMountHasApplied[k]) {
+					mHat[k] = mOnlineHat[k]
+				}
+				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mOnlineHat[k])) < 1.5 * DEG_TO_RAD) {
 					slipActive[k] = false
 					slipAccumS[k] = 0.0
 				}
@@ -1702,6 +1738,98 @@ class OnlineMountingEstimator {
 				cb.invoke(persistSnapshotBuf)
 			}
 		}
+	}
+
+	/**
+	 * Clears background mounting fusion state cleanly (e.g. when BackgroundReferenceEstimator is toggled OFF),
+	 * reverting final applied offsets directly to decoupled causal [mOnlineHat].
+	 */
+	@Synchronized
+	fun clearBackgroundState() {
+		hasBgMountActive = false
+		lastSlotMountActive.fill(false)
+		bgMountHasApplied.fill(false)
+		System.arraycopy(mOnlineHat, 0, mHat, 0, NUM_SLOTS)
+		cachedMountRad.fill(Float.NaN)
+	}
+
+	@Synchronized
+	internal fun setBgActiveGateForTest(
+		active7: BooleanArray,
+		pausedPosture: Boolean = false,
+		lyingProb: Double = 0.0,
+		offHead: Boolean = false,
+	) {
+		for (k in 0 until NUM_SLOTS) {
+			lastSlotMountActive[k] = k < active7.size && active7[k]
+		}
+		ahPausedPosture = pausedPosture
+		k9LyingProb = lyingProb
+		ahOffHead = offHead
+	}
+
+	/**
+	 * Circular Fisher fusion of [BackgroundReferenceEstimator] mounting offsets (`slots 0..6`, Cue A/C/B ONLY)
+	 * with decoupled causal [mOnlineHat], slewed smoothly at `<= 1.0 deg/s` (`0 B/tick`).
+	 * Guarantees `0.000 deg` pull whenever `mountFisher[k] <= 0.0`, `mountEpoch` mismatches, or
+	 * (when [gateOnActiveMotion] is true) posture/slot mounting is currently unobservable.
+	 */
+	@JvmOverloads
+	@Synchronized
+	fun applyBackgroundMountEstimate(
+		bgRes: BackgroundReferenceEstimator.BackgroundReferenceResult?,
+		dtS: Double,
+		gateOnActiveMotion: Boolean = false,
+	): Boolean {
+		if (!enabled || !bgMountFusionEnabled || !dtS.isFinite() || dtS <= 0.0) return false
+		if (bgRes == null || !bgRes.valid || bgRes.mountEpoch != currentMountEpoch) {
+			hasBgMountActive = false
+			return false
+		}
+		if (gateOnActiveMotion && (ahPausedPosture || ahOffHead || resetCooldownS > 0.0 || k9LyingProb >= 0.15)) {
+			return false
+		}
+		val dtClamped = dtS.coerceIn(0.0, 0.25)
+		val stepLim = (1.0 * DEG_TO_RAD) * dtClamped
+		var anyBgFisher = false
+		for (k in 0 until NUM_SLOTS) {
+			if (gateOnActiveMotion && !lastSlotMountActive[k]) continue
+			val fBg = bgRes.mountFisher[k]
+			val mBgDeg = bgRes.mBgDeg[k]
+			val mOn = mOnlineHat[k]
+			val mTarget: Double
+			val hasPositiveFisher = fBg.isFinite() && fBg > 0.0 && mBgDeg.isFinite()
+			if (!hasPositiveFisher) {
+				if (bgMountHasApplied[k]) continue
+				mTarget = mOn
+				if (abs(mHat[k] - mOn) <= 1e-12) continue
+			} else {
+				anyBgFisher = true
+				val mBgRad = mBgDeg.coerceIn(-MAX_OFFSET_DEG, MAX_OFFSET_DEG) * DEG_TO_RAD
+				val fLive = if (abs(mOn * RAD_TO_DEG) > 0.05 || evidenceS[k] >= LEG_MIN_EV_S) 4000.0 else 1000.0
+				val num = fLive * sin(mOn) + fBg * sin(mBgRad)
+				val den = fLive * cos(mOn) + fBg * cos(mBgRad)
+				mTarget = if (num * num + den * den > 1e-12) {
+					atan2(num, den).coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+				} else {
+					mOn
+				}
+			}
+			val err = IkMath.wrapRad(mTarget - mHat[k])
+			val next = if (abs(err) <= stepLim) {
+				mTarget
+			} else {
+				mHat[k] + stepLim * (if (err > 0.0) 1.0 else -1.0)
+			}
+			mHat[k] = next.coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+			if (hasPositiveFisher) {
+				bgMountHasApplied[k] = true
+			}
+		}
+		if (anyBgFisher) {
+			hasBgMountActive = true
+		}
+		return anyBgFisher
 	}
 
 	/**
@@ -1826,8 +1954,10 @@ class OnlineMountingEstimator {
 	internal fun setOffsetsDegForTest(deg7: FloatArray) {
 		val n = min(NUM_SLOTS, deg7.size)
 		for (k in 0 until n) {
-			mHat[k] = (deg7[k].toDouble() * DEG_TO_RAD).coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
-			mEst[k] = mHat[k]
+			val rad = (deg7[k].toDouble() * DEG_TO_RAD).coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+			mHat[k] = rad
+			mOnlineHat[k] = rad
+			mEst[k] = rad
 			cachedMountRad[k] = Float.NaN
 		}
 	}

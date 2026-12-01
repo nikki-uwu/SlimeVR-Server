@@ -217,6 +217,7 @@ class PerformanceAndLeakSoakTest {
 			strapAdaptationEnabled = false,
 			poseDisagreementGuardEnabled = false,
 			onlineMountingEnabled = false,
+			backgroundReferenceEstimatorEnabled = false,
 		)
 		repeat(10_000) {
 			mgr.preUpdatePose(tNs)
