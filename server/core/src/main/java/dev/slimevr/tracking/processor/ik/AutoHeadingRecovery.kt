@@ -5013,9 +5013,15 @@ class AutoHeadingRecovery(
 			rotateBoneYaw(skeleton.waistBone, if (skeleton.waistTracker != null) 1 else 0)
 
 			// 2: CHEST / UPPER CHEST
-			rotateBoneYaw(skeleton.chestBone, 2)
-			rotateBoneYaw(skeleton.upperChestBone, 2)
-			rotateBoneYaw(skeleton.chestTrackerBone, 2)
+			if (abs(appliedYawRad[2]) > 1e-5f) {
+				rotateBoneYaw(skeleton.chestBone, 2)
+				val slot2DrivesUpperChest = (skeleton.upperChestTracker == null || skeleton.chestTracker == null)
+				if (slot2DrivesUpperChest) {
+					rotateBoneYaw(skeleton.upperChestBone, 2)
+					rotateBoneYaw(skeleton.chestTrackerBone, 2)
+					skeleton.syncUpperChestDerivedArmBonesFromUpperChest()
+				}
+			}
 
 			// 3, 4: L_THIGH, R_THIGH (recompute extendedKneeTrackerBone post-AutoHeading from yaw-corrected thigh + shin)
 			rotateBoneYaw(skeleton.leftUpperLegBone, 3)
@@ -5045,6 +5051,10 @@ class AutoHeadingRecovery(
 				rotateBoneYaw(skeleton.leftElbowTrackerBone, 7)
 				if (skeleton.leftLowerArmTracker == null) {
 					rotateBoneYaw(skeleton.leftLowerArmBone, 7)
+					if (skeleton.leftHandTracker == null) {
+						rotateBoneYaw(skeleton.leftHandBone, 7)
+						rotateBoneYaw(skeleton.leftHandTrackerBone, 7)
+					}
 				}
 			}
 			if (!skeleton.isTrackingRightArmFromController && skeleton.rightUpperArmTracker != null) {
@@ -5052,6 +5062,10 @@ class AutoHeadingRecovery(
 				rotateBoneYaw(skeleton.rightElbowTrackerBone, 8)
 				if (skeleton.rightLowerArmTracker == null) {
 					rotateBoneYaw(skeleton.rightLowerArmBone, 8)
+					if (skeleton.rightHandTracker == null) {
+						rotateBoneYaw(skeleton.rightHandBone, 8)
+						rotateBoneYaw(skeleton.rightHandTrackerBone, 8)
+					}
 				}
 			}
 

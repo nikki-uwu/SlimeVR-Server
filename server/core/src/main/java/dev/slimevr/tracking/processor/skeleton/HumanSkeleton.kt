@@ -231,6 +231,14 @@ class HumanSkeleton(
 	private val extOmY7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS)
 	private val extHdQ4 = FloatArray(4)
 
+	// Zero-allocation snapshot of pre-Pass-1 unconstrained HMD-mode arm local rotations
+	// (8 constrained bones x 4 floats: L/R shoulder, upperArm, lowerArm, hand).
+	// Restored right before Pass-2 constraints when AnalyticalSmoothSpine moves upperChestBone
+	// so arm bones are clamped once against the final post-spine shoulder frame rather than
+	// asymmetrically double-clamped across Pass 1 and Pass 2.
+	private val preConstraintArmLocalRots = FloatArray(8 * 4)
+	private var preConstraintArmSavedMask: Int = 0
+
 	// Stay Aligned
 	var trackerSkeleton = TrackerSkeleton(this)
 	var stayAlignedConfig = StayAlignedConfig()
@@ -616,6 +624,11 @@ class HumanSkeleton(
 	 */
 	@ThreadSafe
 	fun updateBones() {
+		if (enforceConstraints) {
+			savePreConstraintArmRotations()
+		} else {
+			preConstraintArmSavedMask = 0
+		}
 		headBone.update()
 		if (isTrackingLeftArmFromController) leftHandTrackerBone.update()
 		if (isTrackingRightArmFromController) rightHandTrackerBone.update()
@@ -625,6 +638,7 @@ class HumanSkeleton(
 	 * Update all the bones' transforms from trackers
 	 */
 	private fun updateTransforms() {
+		preConstraintArmSavedMask = 0
 		// Head
 		updateHeadTransforms()
 
@@ -1696,6 +1710,144 @@ class HumanSkeleton(
 		}
 	}
 
+	private fun storePreConstraintArmRot(slot: Int, bone: Bone) {
+		val q = bone.getLocalRotation()
+		val o = slot shl 2
+		preConstraintArmLocalRots[o] = q.w
+		preConstraintArmLocalRots[o + 1] = q.x
+		preConstraintArmLocalRots[o + 2] = q.y
+		preConstraintArmLocalRots[o + 3] = q.z
+	}
+
+	private fun restorePreConstraintArmRot(slot: Int, bone: Bone) {
+		val o = slot shl 2
+		bone.setRotationRaw(
+			Quaternion(
+				preConstraintArmLocalRots[o],
+				preConstraintArmLocalRots[o + 1],
+				preConstraintArmLocalRots[o + 2],
+				preConstraintArmLocalRots[o + 3],
+			),
+		)
+	}
+
+	private fun savePreConstraintArmRotations() {
+		var mask = 0
+		if (!isTrackingLeftArmFromController) {
+			if (leftShoulderTracker != null) {
+				storePreConstraintArmRot(0, leftShoulderBone)
+				mask = mask or (1 shl 0)
+			}
+			if (leftUpperArmTracker != null || leftLowerArmTracker != null) {
+				storePreConstraintArmRot(1, leftUpperArmBone)
+				storePreConstraintArmRot(2, leftLowerArmBone)
+				storePreConstraintArmRot(3, leftHandBone)
+				mask = mask or (1 shl 1) or (1 shl 2) or (1 shl 3)
+			} else if (leftHandTracker != null) {
+				storePreConstraintArmRot(3, leftHandBone)
+				mask = mask or (1 shl 3)
+			}
+		}
+		if (!isTrackingRightArmFromController) {
+			if (rightShoulderTracker != null) {
+				storePreConstraintArmRot(4, rightShoulderBone)
+				mask = mask or (1 shl 4)
+			}
+			if (rightUpperArmTracker != null || rightLowerArmTracker != null) {
+				storePreConstraintArmRot(5, rightUpperArmBone)
+				storePreConstraintArmRot(6, rightLowerArmBone)
+				storePreConstraintArmRot(7, rightHandBone)
+				mask = mask or (1 shl 5) or (1 shl 6) or (1 shl 7)
+			} else if (rightHandTracker != null) {
+				storePreConstraintArmRot(7, rightHandBone)
+				mask = mask or (1 shl 7)
+			}
+		}
+		preConstraintArmSavedMask = mask
+	}
+
+	/**
+	 * Synchronizes HMD-mode arm/shoulder bones derived from [upperChestBone]
+	 * (`left/rightUpperShoulderBone`, untracked `left/rightShoulderBone`, and 6T/7T
+	 * fallback arm bones when neither upper nor lower arm tracker is present) after
+	 * downstream IK modules mutate [upperChestBone].
+	 *
+	 * Uses idempotent [Bone.setRotation] with pure world orientation extracted from
+	 * [upperChestBone] so non-identity shoulder `rotationOffset` is preserved without
+	 * squaring or compounding, and physical shoulder or controller-driven arms are
+	 * never overwritten.
+	 *
+	 * When [restorePreConstraintArms] is true (called from [AnalyticalSmoothSpine]
+	 * between Pass-1 and Pass-2 `updateWithConstraints`), any non-overwritten HMD-mode
+	 * constrained arm bone whose pre-Pass-1 rotation was saved in [updateBones] is
+	 * restored to its unconstrained local rotation so Pass 2 clamps it once against
+	 * the final post-spine shoulder frame.
+	 */
+	internal fun syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms: Boolean = false) {
+		val rotOff = upperChestBone.rotationOffset
+		val qLocal = upperChestBone.getLocalRotation()
+		val qUch = if (rotOff.w == 1f && rotOff.x == 0f && rotOff.y == 0f && rotOff.z == 0f) {
+			qLocal
+		} else {
+			(qLocal * rotOff.inv()).unit()
+		}
+		val restoreMask = if (restorePreConstraintArms && enforceConstraints && preConstraintArmSavedMask != 0) {
+			val m = preConstraintArmSavedMask
+			preConstraintArmSavedMask = 0
+			m
+		} else {
+			0
+		}
+
+		if (!isTrackingLeftArmFromController) {
+			leftUpperShoulderBone.setRotation(qUch)
+			if (leftShoulderTracker == null) {
+				leftShoulderBone.setRotation(qUch)
+			} else if ((restoreMask and (1 shl 0)) != 0) {
+				restorePreConstraintArmRot(0, leftShoulderBone)
+			}
+			if (leftUpperArmTracker == null && leftLowerArmTracker == null) {
+				leftUpperArmBone.setRotation(qUch)
+				leftElbowTrackerBone.setRotation(qUch)
+				leftLowerArmBone.setRotation(qUch)
+				if (leftHandTracker == null) {
+					leftHandBone.setRotation(qUch)
+					leftHandTrackerBone.setRotation(qUch)
+				} else if ((restoreMask and (1 shl 3)) != 0) {
+					restorePreConstraintArmRot(3, leftHandBone)
+				}
+			} else {
+				if ((restoreMask and (1 shl 1)) != 0) restorePreConstraintArmRot(1, leftUpperArmBone)
+				if ((restoreMask and (1 shl 2)) != 0) restorePreConstraintArmRot(2, leftLowerArmBone)
+				if ((restoreMask and (1 shl 3)) != 0) restorePreConstraintArmRot(3, leftHandBone)
+			}
+		}
+
+		if (!isTrackingRightArmFromController) {
+			rightUpperShoulderBone.setRotation(qUch)
+			if (rightShoulderTracker == null) {
+				rightShoulderBone.setRotation(qUch)
+			} else if ((restoreMask and (1 shl 4)) != 0) {
+				restorePreConstraintArmRot(4, rightShoulderBone)
+			}
+			if (rightUpperArmTracker == null && rightLowerArmTracker == null) {
+				rightUpperArmBone.setRotation(qUch)
+				rightElbowTrackerBone.setRotation(qUch)
+				rightLowerArmBone.setRotation(qUch)
+				if (rightHandTracker == null) {
+					rightHandBone.setRotation(qUch)
+					rightHandTrackerBone.setRotation(qUch)
+				} else if ((restoreMask and (1 shl 7)) != 0) {
+					restorePreConstraintArmRot(7, rightHandBone)
+				}
+			} else {
+				if ((restoreMask and (1 shl 5)) != 0) restorePreConstraintArmRot(5, rightUpperArmBone)
+				if ((restoreMask and (1 shl 6)) != 0) restorePreConstraintArmRot(6, rightLowerArmBone)
+				if ((restoreMask and (1 shl 7)) != 0) restorePreConstraintArmRot(7, rightHandBone)
+			}
+		}
+	}
+
 	/**
 	 * Update a finger's 3 bones' transforms
 	 */
@@ -1799,6 +1951,7 @@ class HumanSkeleton(
 
 	// Update the output trackers
 	private fun updateComputedTrackers() {
+		preConstraintArmSavedMask = 0
 		updateComputedTracker(computedHeadTracker, headTrackerBone)
 		updateComputedTracker(computedChestTracker, chestTrackerBone)
 		updateComputedTracker(computedHipTracker, hipTrackerBone)

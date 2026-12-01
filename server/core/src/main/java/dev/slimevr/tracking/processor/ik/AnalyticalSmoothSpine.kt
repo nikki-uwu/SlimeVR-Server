@@ -660,6 +660,7 @@ class AnalyticalSmoothSpine(
 				3,
 			)
 			skel.upperChestBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 4))
+			skel.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)
 		} else {
 			latestDeltasRad[3] = 0f
 			latestDeltasRad[4] = 0f

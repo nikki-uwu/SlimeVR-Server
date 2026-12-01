@@ -3052,11 +3052,11 @@ class HighDisturbanceTrackerFilter {
 		}
 		if (slotDamped[2]) {
 			setBoneWorldRotFromSlot(skeleton.chestBone, 2, omMask)
-			if (skeleton.upperChestTracker == null) {
+			val slot2DrivesUpperChest = (skeleton.upperChestTracker == null || skeleton.chestTracker == null)
+			if (slot2DrivesUpperChest) {
 				setBoneWorldRotFromSlot(skeleton.upperChestBone, 2, omMask)
-			}
-			if (skeleton.upperChestTracker == null || skeleton.chestTracker == null) {
 				setBoneWorldRotFromSlot(skeleton.chestTrackerBone, 2, omMask)
+				skeleton.syncUpperChestDerivedArmBonesFromUpperChest()
 			}
 		}
 

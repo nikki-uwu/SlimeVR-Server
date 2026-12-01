@@ -1929,11 +1929,11 @@ class OnlineMountingEstimator {
 		val qChest = getMountQuat(SLOT_CHEST)
 		if (qChest != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.chestBone, qChest)
-			if (skeleton.upperChestTracker == null) {
+			val slot2DrivesUpperChest = (skeleton.upperChestTracker == null || skeleton.chestTracker == null)
+			if (slot2DrivesUpperChest) {
 				rotateBoneLocalY(skeleton.upperChestBone, qChest)
-			}
-			if (skeleton.upperChestTracker == null || skeleton.chestTracker == null) {
 				rotateBoneLocalY(skeleton.chestTrackerBone, qChest)
+				skeleton.syncUpperChestDerivedArmBonesFromUpperChest()
 			}
 		}
 
