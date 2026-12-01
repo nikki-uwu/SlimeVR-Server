@@ -239,6 +239,16 @@ class HumanSkeleton(
 	private val preConstraintArmLocalRots = FloatArray(8 * 4)
 	private var preConstraintArmSavedMask: Int = 0
 
+	// Zero-allocation snapshot of pre-Pass-1 unconstrained spine (3) + lower-body (9)
+	// constrained bone local rotations (12 bones x 4 floats):
+	//   0: upperChest, 1: chest, 2: waist,
+	//   3: hip, 4: leftHip, 5: rightHip,
+	//   6: leftUpperLeg, 7: rightUpperLeg,
+	//   8: leftLowerLeg, 9: rightLowerLeg,
+	//   10: leftFoot, 11: rightFoot.
+	private val preConstraintSpineLowerLocalRots = FloatArray(12 * 4)
+	private var preConstraintSpineLowerSaved: Boolean = false
+
 	// Stay Aligned
 	var trackerSkeleton = TrackerSkeleton(this)
 	var stayAlignedConfig = StayAlignedConfig()
@@ -626,8 +636,10 @@ class HumanSkeleton(
 	fun updateBones() {
 		if (enforceConstraints) {
 			savePreConstraintArmRotations()
+			savePreConstraintSpineAndLowerBodyRotations()
 		} else {
 			preConstraintArmSavedMask = 0
+			preConstraintSpineLowerSaved = false
 		}
 		headBone.update()
 		if (isTrackingLeftArmFromController) leftHandTrackerBone.update()
@@ -639,6 +651,7 @@ class HumanSkeleton(
 	 */
 	private fun updateTransforms() {
 		preConstraintArmSavedMask = 0
+		preConstraintSpineLowerSaved = false
 		// Head
 		updateHeadTransforms()
 
@@ -1766,6 +1779,78 @@ class HumanSkeleton(
 		preConstraintArmSavedMask = mask
 	}
 
+	private fun storePreConstraintSpineLowerRot(slot: Int, bone: Bone) {
+		val q = bone.getLocalRotation()
+		val o = slot shl 2
+		preConstraintSpineLowerLocalRots[o] = q.w
+		preConstraintSpineLowerLocalRots[o + 1] = q.x
+		preConstraintSpineLowerLocalRots[o + 2] = q.y
+		preConstraintSpineLowerLocalRots[o + 3] = q.z
+	}
+
+	private fun restorePreConstraintSpineLowerRot(slot: Int, bone: Bone) {
+		val o = slot shl 2
+		bone.setRotationRaw(
+			Quaternion(
+				preConstraintSpineLowerLocalRots[o],
+				preConstraintSpineLowerLocalRots[o + 1],
+				preConstraintSpineLowerLocalRots[o + 2],
+				preConstraintSpineLowerLocalRots[o + 3],
+			),
+		)
+	}
+
+	private fun savePreConstraintSpineAndLowerBodyRotations() {
+		storePreConstraintSpineLowerRot(0, upperChestBone)
+		storePreConstraintSpineLowerRot(1, chestBone)
+		storePreConstraintSpineLowerRot(2, waistBone)
+		storePreConstraintSpineLowerRot(3, hipBone)
+		storePreConstraintSpineLowerRot(4, leftHipBone)
+		storePreConstraintSpineLowerRot(5, rightHipBone)
+		storePreConstraintSpineLowerRot(6, leftUpperLegBone)
+		storePreConstraintSpineLowerRot(7, rightUpperLegBone)
+		storePreConstraintSpineLowerRot(8, leftLowerLegBone)
+		storePreConstraintSpineLowerRot(9, rightLowerLegBone)
+		storePreConstraintSpineLowerRot(10, leftFootBone)
+		storePreConstraintSpineLowerRot(11, rightFootBone)
+		preConstraintSpineLowerSaved = true
+	}
+
+	internal fun copyPreConstraintSpineRotOrCurrent(slot: Int, bone: Bone, out: DoubleArray, outOff: Int) {
+		if (enforceConstraints && preConstraintSpineLowerSaved) {
+			val o = slot shl 2
+			out[outOff] = preConstraintSpineLowerLocalRots[o].toDouble()
+			out[outOff + 1] = preConstraintSpineLowerLocalRots[o + 1].toDouble()
+			out[outOff + 2] = preConstraintSpineLowerLocalRots[o + 2].toDouble()
+			out[outOff + 3] = preConstraintSpineLowerLocalRots[o + 3].toDouble()
+		} else {
+			val q = bone.getLocalRotation()
+			out[outOff] = q.w.toDouble()
+			out[outOff + 1] = q.x.toDouble()
+			out[outOff + 2] = q.y.toDouble()
+			out[outOff + 3] = q.z.toDouble()
+		}
+	}
+
+	internal fun restorePreConstraintSpineRot(slot: Int, bone: Bone) {
+		if (!enforceConstraints || !preConstraintSpineLowerSaved) return
+		restorePreConstraintSpineLowerRot(slot, bone)
+	}
+
+	internal fun restorePreConstraintLowerBodyRotations() {
+		if (!enforceConstraints || !preConstraintSpineLowerSaved) return
+		preConstraintSpineLowerSaved = false
+		restorePreConstraintSpineLowerRot(3, hipBone)
+		restorePreConstraintSpineLowerRot(4, leftHipBone)
+		restorePreConstraintSpineLowerRot(5, rightHipBone)
+		restorePreConstraintSpineLowerRot(6, leftUpperLegBone)
+		restorePreConstraintSpineLowerRot(7, rightUpperLegBone)
+		restorePreConstraintSpineLowerRot(8, leftLowerLegBone)
+		restorePreConstraintSpineLowerRot(9, rightLowerLegBone)
+		restorePreConstraintSpineLowerRot(10, leftFootBone)
+		restorePreConstraintSpineLowerRot(11, rightFootBone)
+	}
+
 	/**
 	 * Synchronizes HMD-mode arm/shoulder bones derived from [upperChestBone]
 	 * (`left/rightUpperShoulderBone`, untracked `left/rightShoulderBone`, and 6T/7T
@@ -1952,6 +2037,7 @@ class HumanSkeleton(
 	// Update the output trackers
 	private fun updateComputedTrackers() {
 		preConstraintArmSavedMask = 0
+		preConstraintSpineLowerSaved = false
 		updateComputedTracker(computedHeadTracker, headTrackerBone)
 		updateComputedTracker(computedChestTracker, chestTrackerBone)
 		updateComputedTracker(computedHipTracker, hipTrackerBone)

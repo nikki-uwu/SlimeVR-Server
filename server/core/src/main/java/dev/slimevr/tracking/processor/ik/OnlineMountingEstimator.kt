@@ -1913,11 +1913,13 @@ class OnlineMountingEstimator {
 			rotateBoneLocalY(skeleton.rightHipBone, qHip)
 		}
 
-		// 1: WAIST (in 6T, skip if extendedSpineModel will recompute; else follow primary tracker source)
+		// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
 		val waistSlot = when {
 			hasSeparateWaist -> SLOT_WAIST
 			skeleton.waistTracker != null -> SLOT_HIP
-			skeleton.chestTracker != null || skeleton.upperChestTracker != null -> SLOT_CHEST
+			skeleton.chestTracker != null -> SLOT_CHEST
+			skeleton.hipTracker != null -> SLOT_HIP
+			skeleton.upperChestTracker != null -> SLOT_CHEST
 			else -> SLOT_HIP
 		}
 		val qWaist = getMountQuat(waistSlot)

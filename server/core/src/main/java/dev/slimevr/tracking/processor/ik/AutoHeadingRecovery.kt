@@ -4941,7 +4941,7 @@ class AutoHeadingRecovery(
 	 */
 	fun applyDownstreamToSkeleton(skeleton: HumanSkeleton) {
 		if (!applyDownstreamBonesOnly(skeleton)) return
-		copyYawSinCos7(skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
+		copyYawSinCos7(skeleton.hipTracker != null && skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
 		skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
 			useAhYaw = true,
 			yawW7 = downstreamYawW7,
@@ -4974,7 +4974,7 @@ class AutoHeadingRecovery(
 		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
 			val useAh = ahApplied && isApplyingLive()
 			if (useAh) {
-				copyYawSinCos7(skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
+				copyYawSinCos7(skeleton.hipTracker != null && skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
 			}
 			skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
 				useAhYaw = useAh,
@@ -5009,8 +5009,15 @@ class AutoHeadingRecovery(
 			rotateBoneYaw(skeleton.leftHipBone, 0)
 			rotateBoneYaw(skeleton.rightHipBone, 0)
 
-			// 1: WAIST (mirrors HIP yaw when no separate waist tracker is connected)
-			rotateBoneYaw(skeleton.waistBone, if (skeleton.waistTracker != null) 1 else 0)
+			// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
+			val waistSlot = when {
+				skeleton.waistTracker != null -> if (skeleton.hipTracker != null) 1 else 0
+				skeleton.chestTracker != null -> 2
+				skeleton.hipTracker != null -> 0
+				skeleton.upperChestTracker != null -> 2
+				else -> 0
+			}
+			rotateBoneYaw(skeleton.waistBone, waistSlot)
 
 			// 2: CHEST / UPPER CHEST
 			if (abs(appliedYawRad[2]) > 1e-5f) {

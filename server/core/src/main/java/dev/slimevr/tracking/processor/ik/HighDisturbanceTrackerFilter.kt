@@ -3042,13 +3042,15 @@ class HighDisturbanceTrackerFilter {
 			setBoneWorldRotFromSlot(skeleton.rightHipBone, 0, omMask)
 		}
 
-		// 1 & 2: WAIST and CHEST
-		if (hasSeparateWaist) {
-			if (slotDamped[1]) {
-				setBoneWorldRotFromSlot(skeleton.waistBone, 1, omMask)
-			}
-		} else if (slotDamped[2]) {
-			setBoneWorldRotFromSlot(skeleton.waistBone, 2, omMask)
+		// 1 & 2: WAIST and CHEST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
+		val waistSlot = when {
+			skeleton.waistTracker != null -> if (hasSeparateWaist) 1 else 0
+			skeleton.chestTracker != null -> 2
+			skeleton.hipTracker != null -> 0
+			else -> 2
+		}
+		if (slotDamped[waistSlot]) {
+			setBoneWorldRotFromSlot(skeleton.waistBone, waistSlot, omMask)
 		}
 		if (slotDamped[2]) {
 			setBoneWorldRotFromSlot(skeleton.chestBone, 2, omMask)

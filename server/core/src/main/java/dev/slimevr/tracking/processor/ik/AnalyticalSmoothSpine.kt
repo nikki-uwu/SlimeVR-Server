@@ -1,5 +1,6 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.eiren.util.logging.LogManager
@@ -212,6 +213,7 @@ class AnalyticalSmoothSpine(
 	private val qWaKnotScratch4 = DoubleArray(4)
 	private val qHpYawScratch4 = DoubleArray(4)
 	private val qChYawScratch4 = DoubleArray(4)
+	private val spineBaseQuats12 = DoubleArray(12)
 
 	// Timing & FloorDamperState
 	private var lastUpdateNs: Long = 0L
@@ -506,9 +508,10 @@ class AnalyticalSmoothSpine(
 			latestDeltasRad.fill(0f)
 			return
 		}
-		val waistGuardSlot = if (skel.hipTracker != null) 1 else 0
+		val hasSeparateWaist = (skel.hipTracker != null && skel.waistTracker != null)
+		val waistSlot = if (hasSeparateWaist) 1 else 0
 		val allSlotsValid = packImu7Rot(0, pelvis, ah, 0, pg, 0, qHpYawScratch4) &&
-			packImu7Rot(1, waist, ah, if (hasWaistTracker) 1 else 0, pg, waistGuardSlot, null) &&
+			packImu7Rot(1, waist, ah, waistSlot, pg, waistSlot, null) &&
 			packImu7Rot(2, chest, ah, 2, pg, 2, qChYawScratch4) &&
 			packImu7Rot(3, lTh, ah, 3, pg, 3, null) &&
 			packImu7Rot(4, rTh, ah, 4, pg, 4, null) &&
@@ -578,15 +581,25 @@ class AnalyticalSmoothSpine(
 		boneLen5[4] = max(skel.hipBone.length.toDouble(), 1e-4)
 
 		val qNeckBase = skel.neckBone.getLocalRotation()
-		val qUpperChestBase = skel.upperChestBone.getLocalRotation()
-		val qChestBase = skel.chestBone.getLocalRotation()
-		val qChestTrackerBase = skel.chestTrackerBone.getLocalRotation()
-		val qWaistBase = skel.waistBone.getLocalRotation()
+		skel.copyPreConstraintSpineRotOrCurrent(0, skel.upperChestBone, spineBaseQuats12, 0)
+		skel.copyPreConstraintSpineRotOrCurrent(1, skel.chestBone, spineBaseQuats12, 4)
+		skel.copyPreConstraintSpineRotOrCurrent(2, skel.waistBone, spineBaseQuats12, 8)
+		val qUchW = spineBaseQuats12[0]
+		val qUchX = spineBaseQuats12[1]
+		val qUchY = spineBaseQuats12[2]
+		val qUchZ = spineBaseQuats12[3]
+		val qChW = spineBaseQuats12[4]
+		val qChX = spineBaseQuats12[5]
+		val qChY = spineBaseQuats12[6]
+		val qChZ = spineBaseQuats12[7]
+		val qWaW = spineBaseQuats12[8]
+		val qWaX = spineBaseQuats12[9]
+		val qWaY = spineBaseQuats12[10]
+		val qWaZ = spineBaseQuats12[11]
 		if (!isFiniteNonZeroQuat(qNeckBase) ||
-			!isFiniteNonZeroQuat(qUpperChestBase) ||
-			!isFiniteNonZeroQuat(qChestBase) ||
-			!isFiniteNonZeroQuat(qChestTrackerBase) ||
-			!isFiniteNonZeroQuat(qWaistBase)
+			!isFiniteNonZeroQuat4(qUchW, qUchX, qUchY, qUchZ) ||
+			!isFiniteNonZeroQuat4(qChW, qChX, qChY, qChZ) ||
+			!isFiniteNonZeroQuat4(qWaW, qWaX, qWaY, qWaZ)
 		) {
 			isActive = false
 			latestDeltasRad.fill(0f)
@@ -599,10 +612,10 @@ class AnalyticalSmoothSpine(
 		val qWakz: Double
 		if (hasWaistTracker) {
 			normQuat(
-				qWaistBase.w.toDouble(),
-				qWaistBase.x.toDouble(),
-				qWaistBase.y.toDouble(),
-				qWaistBase.z.toDouble(),
+				qWaW,
+				qWaX,
+				qWaY,
+				qWaZ,
 				qWaKnotScratch4,
 				0,
 			)
@@ -641,7 +654,7 @@ class AnalyticalSmoothSpine(
 				latestDeltasRad,
 				0,
 			)
-			skel.neckBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 0))
+			setBoneRawFromBuf(skel.neckBone, lastSolvedQuats, 0)
 		} else {
 			latestDeltasRad[0] = 0f
 			latestDeltasRad[1] = 0f
@@ -650,8 +663,8 @@ class AnalyticalSmoothSpine(
 
 		if (!hasDedicatedUpperChest) {
 			solveBoneTargetAndDelta(
-				qUpperChestBase.w.toDouble(), qUpperChestBase.x.toDouble(), qUpperChestBase.y.toDouble(), qUpperChestBase.z.toDouble(),
-				qUpperChestBase.w.toDouble(), qUpperChestBase.x.toDouble(), qUpperChestBase.y.toDouble(), qUpperChestBase.z.toDouble(),
+				qUchW, qUchX, qUchY, qUchZ,
+				qUchW, qUchX, qUchY, qUchZ,
 				uBlended[3], uBlended[4], uBlended[5],
 				wSm,
 				lastSolvedQuats,
@@ -659,17 +672,18 @@ class AnalyticalSmoothSpine(
 				latestDeltasRad,
 				3,
 			)
-			skel.upperChestBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 4))
+			setBoneRawFromBuf(skel.upperChestBone, lastSolvedQuats, 4)
 			skel.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)
 		} else {
+			skel.restorePreConstraintSpineRot(0, skel.upperChestBone)
 			latestDeltasRad[3] = 0f
 			latestDeltasRad[4] = 0f
 			latestDeltasRad[5] = 0f
 		}
 
 		solveBoneTargetAndDelta(
-			qChestBase.w.toDouble(), qChestBase.x.toDouble(), qChestBase.y.toDouble(), qChestBase.z.toDouble(),
-			qChestBase.w.toDouble(), qChestBase.x.toDouble(), qChestBase.y.toDouble(), qChestBase.z.toDouble(),
+			qChW, qChX, qChY, qChZ,
+			qChW, qChX, qChY, qChZ,
 			uBlended[6], uBlended[7], uBlended[8],
 			wSm,
 			lastSolvedQuats,
@@ -677,24 +691,28 @@ class AnalyticalSmoothSpine(
 			latestDeltasRad,
 			6,
 		)
-		skel.chestBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 8))
+		val qChestSolved = Quaternion(
+			lastSolvedQuats[8].toFloat(),
+			lastSolvedQuats[9].toFloat(),
+			lastSolvedQuats[10].toFloat(),
+			lastSolvedQuats[11].toFloat(),
+		)
+		skel.chestBone.setRotationRaw(qChestSolved)
 
 		if (!hasDedicatedUpperChest) {
-			solveBoneTargetAndDelta(
-				qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
-				qChestTrackerBase.w.toDouble(), qChestTrackerBase.x.toDouble(), qChestTrackerBase.y.toDouble(), qChestTrackerBase.z.toDouble(),
-				uBlended[6], uBlended[7], uBlended[8],
-				wSm,
-				qScratch4,
-				0,
-				null,
-				0,
-			)
-			skel.chestTrackerBone.setRotationRaw(quatFromBuf(qScratch4, 0))
+			// Apply solved chest world orientation via Bone.setRotation() so chestTrackerBone.rotationOffset
+			// (non-identity when SKELETON_OFFSET != 0 or CHEST_OFFSET < -CHEST) is preserved cleanly.
+			val chOff = skel.chestBone.rotationOffset
+			val qChestWorld = if (chOff.w == 1f && chOff.x == 0f && chOff.y == 0f && chOff.z == 0f) {
+				qChestSolved
+			} else {
+				(qChestSolved * chOff.inv()).unit()
+			}
+			skel.chestTrackerBone.setRotation(qChestWorld)
 		}
 
 		solveBoneTargetAndDelta(
-			qWaistBase.w.toDouble(), qWaistBase.x.toDouble(), qWaistBase.y.toDouble(), qWaistBase.z.toDouble(),
+			qWaW, qWaX, qWaY, qWaZ,
 			qWakw, qWakx, qWaky, qWakz,
 			uBlended[9], uBlended[10], uBlended[11],
 			wSm,
@@ -703,7 +721,8 @@ class AnalyticalSmoothSpine(
 			latestDeltasRad,
 			9,
 		)
-		skel.waistBone.setRotationRaw(quatFromBuf(lastSolvedQuats, 12))
+		setBoneRawFromBuf(skel.waistBone, lastSolvedQuats, 12)
+		skel.restorePreConstraintLowerBodyRotations()
 
 		// Re-propagate exact rigid FK from headBone root
 		skel.headBone.update()
@@ -1193,12 +1212,15 @@ class AnalyticalSmoothSpine(
 		return true
 	}
 
-	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
-		val x = q.x.toDouble()
-		val y = q.y.toDouble()
-		val z = q.z.toDouble()
-		val w = q.w.toDouble()
-		val n2 = x * x + y * y + z * z + w * w
+	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean = isFiniteNonZeroQuat4(
+		q.w.toDouble(),
+		q.x.toDouble(),
+		q.y.toDouble(),
+		q.z.toDouble(),
+	)
+
+	private fun isFiniteNonZeroQuat4(w: Double, x: Double, y: Double, z: Double): Boolean {
+		val n2 = w * w + x * x + y * y + z * z
 		return n2.isFinite() && n2 > 1e-24
 	}
 
@@ -1209,12 +1231,16 @@ class AnalyticalSmoothSpine(
 		lastSolvedQuats[off + 3] = z
 	}
 
-	private fun quatFromBuf(buf: DoubleArray, off: Int): Quaternion = Quaternion(
-		buf[off].toFloat(),
-		buf[off + 1].toFloat(),
-		buf[off + 2].toFloat(),
-		buf[off + 3].toFloat(),
-	)
+	private fun setBoneRawFromBuf(bone: Bone, buf: DoubleArray, off: Int) {
+		bone.setRotationRaw(
+			Quaternion(
+				buf[off].toFloat(),
+				buf[off + 1].toFloat(),
+				buf[off + 2].toFloat(),
+				buf[off + 3].toFloat(),
+			),
+		)
+	}
 
 	private fun stepFloorDamper(
 		phx: Float,
