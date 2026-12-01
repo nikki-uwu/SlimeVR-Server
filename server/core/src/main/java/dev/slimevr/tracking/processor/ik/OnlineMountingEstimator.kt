@@ -1851,6 +1851,40 @@ class OnlineMountingEstimator {
 	}
 
 	/**
+	 * Zero-allocation primitive snapshot of cached right-side local-Y mounting quaternions `(w, y)`
+	 * for slots `0..6`. Returns a bitmask where bit `s` is set iff slot `s` has a non-identity mount.
+	 */
+	@Synchronized
+	internal fun copyMountSinCos7(outW7: FloatArray, outY7: FloatArray): Int {
+		if (!enabled) {
+			for (s in 0 until NUM_SLOTS) {
+				outW7[s] = 1f
+				outY7[s] = 0f
+			}
+			return 0
+		}
+		var nonZeroMask = 0
+		for (s in 0 until NUM_SLOTS) {
+			val rad = (-mHat[s]).toFloat()
+			if (abs(rad) <= 1e-5f) {
+				outW7[s] = 1f
+				outY7[s] = 0f
+			} else {
+				if (rad != cachedMountRad[s]) {
+					cachedMountRad[s] = rad
+					val h = 0.5 * rad
+					cachedMountW[s] = cos(h).toFloat()
+					cachedMountY[s] = sin(h).toFloat()
+				}
+				outW7[s] = cachedMountW[s]
+				outY7[s] = cachedMountY[s]
+				nonZeroMask = nonZeroMask or (1 shl s)
+			}
+		}
+		return nonZeroMask
+	}
+
+	/**
 	 * Strictly downstream right-side local-Y application onto direct tracker-driven bones
 	 * (`q_out = q_bone * q_y(-m_hat)`), using `Bone.setRotationRaw` only (`0.000000 mm` bone stretch).
 	 * Called AFTER `AutoHeadingRecovery.applyDownstreamBonesOnly` and BEFORE
@@ -2061,16 +2095,7 @@ class OnlineMountingEstimator {
 		out3[2] = y2
 	}
 
-	internal fun hmdYawRadFromMat3(r: DoubleArray): Double {
-		val fx = -r[2]
-		val fz = -r[8]
-		val hn = hypot(fx, fz)
-		val ux = r[1]
-		val uz = r[7]
-		val yf = atan2(-fx, -fz)
-		val yb = if (-r[5] > 0.0) atan2(ux, uz) else atan2(-ux, -uz)
-		return IkMath.wrapRad(if (hn >= 0.25) yf else yb)
-	}
+	internal fun hmdYawRadFromMat3(r: DoubleArray): Double = IkMath.hmdYawRadFromMat3(r, 0)
 
 	private fun svd2x2Axis(sxx: Double, sxz: Double, szz: Double, out4: DoubleArray) {
 		val tr = sxx + szz

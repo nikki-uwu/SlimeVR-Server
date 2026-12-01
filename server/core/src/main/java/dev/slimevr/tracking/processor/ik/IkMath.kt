@@ -7,6 +7,7 @@ import org.apache.commons.math3.linear.ArrayRealVector
 import org.apache.commons.math3.linear.CholeskyDecomposition
 import org.apache.commons.math3.linear.LUDecomposition
 import org.apache.commons.math3.linear.SingularValueDecomposition
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -174,6 +175,41 @@ object IkMath {
 
 	@JvmStatic
 	fun hmdYawRad(q: Quaternion): Double = hmdYawRad(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble())
+
+	/**
+	 * Pitch/roll-free HMD horizontal yaw in radians from a row-major 3x3 rotation matrix.
+	 * Uses the horizontal forward vector `(-r[2], -r[8])` when not looking near vertical;
+	 * falls back to the head-up vector with a zenith `-r[5] > 0.0` sign guard near poles.
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun hmdYawRadFromMat3(r: DoubleArray, off: Int = 0): Double {
+		val fx = -r[off + 2]
+		val fz = -r[off + 8]
+		val hn = hypot(fx, fz)
+		val ux = r[off + 1]
+		val uz = r[off + 7]
+		val yf = atan2(-fx, -fz)
+		val yb = if (-r[off + 5] > 0.0) atan2(ux, uz) else atan2(-ux, -uz)
+		return wrapRad(if (hn >= 0.25) yf else yb)
+	}
+
+	/**
+	 * Frobenius-guarded vertical yaw in radians from a row-major 3x3 rotation matrix.
+	 * Returns `0.0` near 180-degree inverted singularities (`s*s + c*c < 1e-12`).
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun verticalYawRadFromMat3(r9: DoubleArray, off: Int = 0): Double {
+		val s = r9[off + 2] - r9[off + 6]
+		val c = r9[off + 0] + r9[off + 8]
+		return if (s * s + c * c < 1e-12) 0.0 else atan2(s, c)
+	}
+
+	/** Frobenius-guarded vertical yaw in degrees from a row-major 3x3 rotation matrix. */
+	@JvmStatic
+	@JvmOverloads
+	fun verticalYawDegFromMat3(r9: DoubleArray, off: Int = 0): Double = verticalYawRadFromMat3(r9, off) * IkDefaults.RAD_TO_DEG
 
 	/** Zero-allocation 2x2 symmetric scatter SVD writing `[cos(theta), sin(theta), lam1, lam0]` to [out4]. */
 	@JvmStatic
@@ -392,6 +428,287 @@ object IkMath {
 	@JvmStatic
 	fun cosTiltRelativeFlat(curR: DoubleArray, offCur: Int, refR: DoubleArray?, offRef: Int): Double = if (refR == null) curR[offCur + 4].coerceIn(-1.0, 1.0) else (curR[offCur + 3] * refR[offRef + 3] + curR[offCur + 4] * refR[offRef + 4] + curR[offCur + 5] * refR[offRef + 5]).coerceIn(-1.0, 1.0)
 
+	/**
+	 * Zero-allocation symmetric `n x n` cyclic Jacobi eigensolver (`A = V * diag(outEigs) * V^T`).
+	 *
+	 * Symmetrizes `aFlat` into `workA`, runs cyclic Givens rotations until the largest off-diagonal
+	 * entry falls below `max(1e-15, 1e-13 * matScale)` (or `maxSweeps` completes), and sorts
+	 * eigenvalues deterministically (`ascending = true` by default; `false` for descending).
+	 * When `outVFlat` is non-null, column `k` (`outVFlat[row * n + k]`) stores the unit eigenvector
+	 * paired with `outEigs[k]`.
+	 *
+	 * Safe for any small symmetric matrix (`n <= 9`, including indefinite `G - B` BCLS differences):
+	 * returns `false` and writes zero eigenvalues / identity eigenvectors if any input is non-finite.
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun cyclicJacobiSymmetric(
+		n: Int,
+		aFlat: DoubleArray,
+		aOff: Int = 0,
+		outEigs: DoubleArray,
+		workA: DoubleArray,
+		outVFlat: DoubleArray? = null,
+		ascending: Boolean = true,
+		maxSweeps: Int = 20,
+	): Boolean {
+		if (n <= 0 || aOff < 0 || maxSweeps <= 0) return false
+		val nn = n * n
+		if (aFlat.size < aOff + nn || outEigs.size < n || workA.size < nn) return false
+		if (outVFlat != null && outVFlat.size < nn) return false
+
+		var matScale = 0.0
+		for (r in 0 until n) {
+			val rOff = r * n
+			for (c in r until n) {
+				val v = 0.5 * (aFlat[aOff + rOff + c] + aFlat[aOff + c * n + r])
+				if (!v.isFinite()) {
+					outEigs.fill(0.0, 0, n)
+					if (outVFlat != null) {
+						outVFlat.fill(0.0, 0, nn)
+						for (i in 0 until n) outVFlat[i * n + i] = 1.0
+					}
+					return false
+				}
+				workA[rOff + c] = v
+				workA[c * n + r] = v
+				val av = abs(v)
+				if (av > matScale) matScale = av
+			}
+		}
+
+		if (outVFlat != null) {
+			outVFlat.fill(0.0, 0, nn)
+			for (i in 0 until n) outVFlat[i * n + i] = 1.0
+		}
+
+		if (matScale > 0.0) {
+			val eps = max(1e-15, 1e-13 * matScale)
+			for (sweep in 0 until maxSweeps) {
+				var maxOff = 0.0
+				for (p in 0 until n - 1) {
+					val pOff = p * n
+					for (q in (p + 1) until n) {
+						val apq = workA[pOff + q]
+						val absApq = abs(apq)
+						if (absApq > maxOff) maxOff = absApq
+						if (absApq <= eps) continue
+						val qOff = q * n
+						val app = workA[pOff + p]
+						val aqq = workA[qOff + q]
+						// Numerically stable Rutishauser formula: chooses the smaller rotation angle |t| <= 1
+						val tau = (aqq - app) / (2.0 * apq)
+						val t = if (tau >= 0.0) 1.0 / (tau + hypot(1.0, tau)) else -1.0 / (-tau + hypot(1.0, tau))
+						val c = 1.0 / hypot(1.0, t)
+						val s = t * c
+						workA[pOff + p] = app - t * apq
+						workA[qOff + q] = aqq + t * apq
+						workA[pOff + q] = 0.0
+						workA[qOff + p] = 0.0
+						for (r in 0 until n) {
+							if (r == p || r == q) continue
+							val rOff = r * n
+							val arp = workA[rOff + p]
+							val arq = workA[rOff + q]
+							val nrp = c * arp - s * arq
+							val nrq = s * arp + c * arq
+							workA[rOff + p] = nrp
+							workA[pOff + r] = nrp
+							workA[rOff + q] = nrq
+							workA[qOff + r] = nrq
+						}
+						if (outVFlat != null) {
+							for (r in 0 until n) {
+								val rOff = r * n
+								val vrp = outVFlat[rOff + p]
+								val vrq = outVFlat[rOff + q]
+								outVFlat[rOff + p] = c * vrp - s * vrq
+								outVFlat[rOff + q] = s * vrp + c * vrq
+							}
+						}
+					}
+				}
+				if (maxOff <= eps) break
+			}
+		}
+
+		for (i in 0 until n) {
+			val ev = workA[i * n + i]
+			if (!ev.isFinite()) {
+				outEigs.fill(0.0, 0, n)
+				if (outVFlat != null) {
+					outVFlat.fill(0.0, 0, nn)
+					for (k in 0 until n) outVFlat[k * n + k] = 1.0
+				}
+				return false
+			}
+			outEigs[i] = ev
+		}
+
+		// Deterministic selection sort of eigenvalues (and paired columns of outVFlat if requested)
+		for (i in 0 until n - 1) {
+			var best = i
+			var bestVal = outEigs[i]
+			for (j in (i + 1) until n) {
+				val v = outEigs[j]
+				if (if (ascending) v < bestVal else v > bestVal) {
+					best = j
+					bestVal = v
+				}
+			}
+			if (best != i) {
+				outEigs[best] = outEigs[i]
+				outEigs[i] = bestVal
+				if (outVFlat != null) {
+					for (r in 0 until n) {
+						val rOff = r * n
+						val tmp = outVFlat[rOff + i]
+						outVFlat[rOff + i] = outVFlat[rOff + best]
+						outVFlat[rOff + best] = tmp
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	/**
+	 * Zero-allocation closest proper rotation matrix in `SO(3)` (Kabsch / Umeyama Procrustes)
+	 * solved via 3x3 cyclic Jacobi on `M^T M`.
+	 *
+	 * Enforcing `det(V) = +1` and setting `u2 = u0 x u1` guarantees `det(U * V^T) = +1` and
+	 * flips the smallest singular value automatically when `det(M) < 0`, matching SVD Procrustes
+	 * to machine precision (`< 1e-13`) with 0 B heap allocation. Falls back to identity if `M`
+	 * is non-finite or rank < 2.
+	 */
+	@JvmStatic
+	fun projectToSo3InPlace(
+		m9: DoubleArray,
+		mOff: Int,
+		out9: DoubleArray,
+		outOff: Int,
+		workMtM9: DoubleArray,
+		workA9: DoubleArray,
+		workV9: DoubleArray,
+		workEigs3: DoubleArray,
+	): Boolean {
+		for (i in 0 until 9) {
+			if (!m9[mOff + i].isFinite()) {
+				writeIdentity3(out9, outOff)
+				return false
+			}
+		}
+		val m00 = m9[mOff + 0]
+		val m01 = m9[mOff + 1]
+		val m02 = m9[mOff + 2]
+		val m10 = m9[mOff + 3]
+		val m11 = m9[mOff + 4]
+		val m12 = m9[mOff + 5]
+		val m20 = m9[mOff + 6]
+		val m21 = m9[mOff + 7]
+		val m22 = m9[mOff + 8]
+
+		// Build symmetric 3x3 Gram matrix S = M^T * M
+		workMtM9[0] = m00 * m00 + m10 * m10 + m20 * m20
+		workMtM9[1] = m00 * m01 + m10 * m11 + m20 * m21
+		workMtM9[2] = m00 * m02 + m10 * m12 + m20 * m22
+		workMtM9[3] = workMtM9[1]
+		workMtM9[4] = m01 * m01 + m11 * m11 + m21 * m21
+		workMtM9[5] = m01 * m02 + m11 * m12 + m21 * m22
+		workMtM9[6] = workMtM9[2]
+		workMtM9[7] = workMtM9[5]
+		workMtM9[8] = m02 * m02 + m12 * m12 + m22 * m22
+
+		if (!cyclicJacobiSymmetric(3, workMtM9, 0, workEigs3, workA9, workV9, ascending = false)) {
+			writeIdentity3(out9, outOff)
+			return false
+		}
+
+		// Right singular vectors v0, v1, v2 (columns of workV9 ordered by s0 >= s1 >= s2)
+		val v00 = workV9[0]
+		val v10 = workV9[3]
+		val v20 = workV9[6]
+		val v01 = workV9[1]
+		val v11 = workV9[4]
+		val v21 = workV9[7]
+		var v02 = workV9[2]
+		var v12 = workV9[5]
+		var v22 = workV9[8]
+
+		// Keep V right-handed (det(V) = +1) by flipping the smallest singular vector v2 if needed
+		val detV = v00 * (v11 * v22 - v21 * v12) - v10 * (v01 * v22 - v21 * v02) + v20 * (v01 * v12 - v11 * v02)
+		if (detV < 0.0) {
+			v02 = -v02
+			v12 = -v12
+			v22 = -v22
+		}
+
+		val s0 = sqrt(max(0.0, workEigs3[0]))
+		val s1 = sqrt(max(0.0, workEigs3[1]))
+		if (s0 <= 1e-9 || s1 <= 1e-9) {
+			writeIdentity3(out9, outOff)
+			return false
+		}
+
+		// Left singular vectors u0 = (M * v0) / s0 and u1 = unit((M * v1) / s1 - (u0 . u1) * u0)
+		var u00 = (m00 * v00 + m01 * v10 + m02 * v20) / s0
+		var u10 = (m10 * v00 + m11 * v10 + m12 * v20) / s0
+		var u20 = (m20 * v00 + m21 * v10 + m22 * v20) / s0
+		val n0 = sqrt(u00 * u00 + u10 * u10 + u20 * u20)
+		if (n0 <= 1e-9) {
+			writeIdentity3(out9, outOff)
+			return false
+		}
+		u00 /= n0
+		u10 /= n0
+		u20 /= n0
+
+		var u01 = (m00 * v01 + m01 * v11 + m02 * v21) / s1
+		var u11 = (m10 * v01 + m11 * v11 + m12 * v21) / s1
+		var u21 = (m20 * v01 + m21 * v11 + m22 * v21) / s1
+		val dot01 = u00 * u01 + u10 * u11 + u20 * u21
+		u01 -= dot01 * u00
+		u11 -= dot01 * u10
+		u21 -= dot01 * u20
+		val n1 = sqrt(u01 * u01 + u11 * u11 + u21 * u21)
+		if (n1 <= 1e-9) {
+			writeIdentity3(out9, outOff)
+			return false
+		}
+		u01 /= n1
+		u11 /= n1
+		u21 /= n1
+
+		// u2 = u0 x u1 ensures det(U) = +1, hence det(U * V^T) = +1
+		val u02 = u10 * u21 - u20 * u11
+		val u12 = u20 * u01 - u00 * u21
+		val u22 = u00 * u11 - u10 * u01
+
+		// R = U * V^T
+		out9[outOff + 0] = u00 * v00 + u01 * v01 + u02 * v02
+		out9[outOff + 1] = u00 * v10 + u01 * v11 + u02 * v12
+		out9[outOff + 2] = u00 * v20 + u01 * v21 + u02 * v22
+		out9[outOff + 3] = u10 * v00 + u11 * v01 + u12 * v02
+		out9[outOff + 4] = u10 * v10 + u11 * v11 + u12 * v12
+		out9[outOff + 5] = u10 * v20 + u11 * v21 + u12 * v22
+		out9[outOff + 6] = u20 * v00 + u21 * v01 + u22 * v02
+		out9[outOff + 7] = u20 * v10 + u21 * v11 + u22 * v12
+		out9[outOff + 8] = u20 * v20 + u21 * v21 + u22 * v22
+		return true
+	}
+
+	private fun writeIdentity3(out9: DoubleArray, off: Int) {
+		out9[off + 0] = 1.0
+		out9[off + 1] = 0.0
+		out9[off + 2] = 0.0
+		out9[off + 3] = 0.0
+		out9[off + 4] = 1.0
+		out9[off + 5] = 0.0
+		out9[off + 6] = 0.0
+		out9[off + 7] = 0.0
+		out9[off + 8] = 1.0
+	}
+
 	/** Closest proper rotation matrix in SO(3) via stock `commons-math3` SVD (Procrustes). */
 	@JvmStatic
 	fun projectToSo3(m9: DoubleArray): DoubleArray {
@@ -568,6 +885,51 @@ object IkMath {
 	}
 
 	/**
+	 * Reusable scratch buffers for zero-phase `Crit2` / `zpSVF4` filtering so periodic callers
+	 * (such as `LiveSwapMonitor`) avoid multi-MB temporary allocations on every evaluation.
+	 */
+	internal class ZpFilterScratch(val minCap: Int = 0) {
+		var dts = DoubleArray(0)
+		var tExt = DoubleArray(0)
+		var tExtRev = DoubleArray(0)
+		var xExt = DoubleArray(0)
+		var fwd = DoubleArray(0)
+		var inSlice = DoubleArray(0)
+		var pass1Slice = DoubleArray(0)
+		var filtSlice = DoubleArray(0)
+		var d2Slice = DoubleArray(0)
+		var stateY = DoubleArray(3)
+		var stateV = DoubleArray(3)
+
+		fun ensureDts(n: Int): DoubleArray {
+			val capDts = max(1, max(n, minCap) - 1)
+			if (dts.size < capDts) dts = DoubleArray(capDts)
+			return dts
+		}
+
+		fun ensureExt(n: Int, nExt: Int, sliceW: Int) {
+			ensureDts(n)
+			val capExt = if (minCap > 0) max(nExt, minCap + 128) else nExt
+			if (tExt.size < capExt) tExt = DoubleArray(capExt)
+			if (tExtRev.size < capExt) tExtRev = DoubleArray(capExt)
+			val needExt = capExt * sliceW
+			if (xExt.size < needExt) xExt = DoubleArray(needExt)
+			if (fwd.size < needExt) fwd = DoubleArray(needExt)
+			if (stateY.size < sliceW) stateY = DoubleArray(sliceW)
+			if (stateV.size < sliceW) stateV = DoubleArray(sliceW)
+		}
+
+		fun ensureSlice(n: Int, sliceW: Int, needD2: Boolean) {
+			val capN = max(n, minCap)
+			val need = capN * sliceW
+			if (inSlice.size < need) inSlice = DoubleArray(need)
+			if (pass1Slice.size < need) pass1Slice = DoubleArray(need)
+			if (filtSlice.size < need) filtSlice = DoubleArray(need)
+			if (needD2 && d2Slice.size < need) d2Slice = DoubleArray(need)
+		}
+	}
+
+	/**
 	 * Exact continuous-time ZOH trapezoidal state transition for physical `(y, v = y')`:
 	 * `y'' + (2*zeta/tau)*y' + (1/tau^2)*(y - u) = 0`, invariant to variable `dt`.
 	 * Resets state `(y = x[k+1], v = 0)` whenever `dt > gapResetS || dt <= 0.0`.
@@ -581,6 +943,11 @@ object IkMath {
 		zeta: Double,
 		gapResetS: Double,
 		out: DoubleArray,
+		yBuf: DoubleArray? = null,
+		vBuf: DoubleArray? = null,
+		pacer: CooperativePacer? = null,
+		paceEpoch: Long = 0L,
+		paceEpochSource: AtomicLong? = null,
 	) {
 		if (n <= 0 || d <= 0) return
 		System.arraycopy(x, 0, out, 0, d)
@@ -593,10 +960,24 @@ object IkMath {
 		val sig = zeta * wn
 		val underdamped = zeta < 0.999
 		val wd = if (underdamped) wn * sqrt(max(1e-8, 1.0 - zeta * zeta)) else 0.0
-		val y = DoubleArray(d) { c -> x[c] }
-		val v = DoubleArray(d)
+		val y = if (yBuf != null && yBuf.size >= d) {
+			System.arraycopy(x, 0, yBuf, 0, d)
+			yBuf
+		} else {
+			DoubleArray(d) { c -> x[c] }
+		}
+		val v = if (vBuf != null && vBuf.size >= d) {
+			vBuf.fill(0.0, 0, d)
+			vBuf
+		} else {
+			DoubleArray(d)
+		}
 
 		for (k in 0 until n - 1) {
+			if (pacer != null && (k and 15) == 0) {
+				val abort = if (paceEpochSource != null) pacer.maybeYield(paceEpochSource) else pacer.maybeYield(paceEpoch)
+				if (abort) return
+			}
 			val dt = t[k + 1] - t[k]
 			val kOff = k * d
 			val nOff = (k + 1) * d
@@ -659,19 +1040,67 @@ object IkMath {
 		gapResetS: Double = 0.15,
 		out: DoubleArray,
 	) {
-		if (n <= 0 || d <= 0) return
+		zpFiltFiltExactWithScratch(x, n, d, t, tauS, zeta, gapResetS, out, scratch = null, pacer = null, paceEpoch = 0L)
+	}
+
+	/**
+	 * Reusable-scratch, cooperatively-paced variant of [zpFiltFiltExact].
+	 * Bit-exact arithmetic with [zpFiltFiltExact] while reusing caller-owned scratch arrays
+	 * and optionally yielding via [pacer] inside inner filter sweeps.
+	 */
+	internal fun zpFiltFiltExactWithScratch(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		tauS: Double,
+		zeta: Double = 0.7071067811865476,
+		gapResetS: Double = 0.15,
+		out: DoubleArray,
+		scratch: ZpFilterScratch? = null,
+		pacer: CooperativePacer? = null,
+		paceEpoch: Long = 0L,
+		paceEpochSource: AtomicLong? = null,
+	): Boolean {
+		if (n <= 0 || d <= 0) return true
 		if (n < 4 || tauS <= 1e-6) {
 			if (x !== out) System.arraycopy(x, 0, out, 0, n * d)
-			return
+			return true
 		}
-		val dts = DoubleArray(n - 1)
+		val dts = if (scratch != null) {
+			scratch.ensureDts(n)
+		} else {
+			DoubleArray(n - 1)
+		}
 		for (i in 0 until n - 1) {
 			dts[i] = max(1e-4, t[i + 1] - t[i])
 		}
 		val dtMed = medianInPlace(dts, n - 1)
 		val pad = (3.0 * tauS / dtMed).roundToInt().coerceIn(1, n - 1)
 		val nExt = n + 2 * pad
-		val tExt = DoubleArray(nExt)
+		val sliceW = if (d <= 3) d else 3
+		val tExt: DoubleArray
+		val tExtRev: DoubleArray
+		val xExt: DoubleArray
+		val fwd: DoubleArray
+		val yBuf: DoubleArray?
+		val vBuf: DoubleArray?
+		if (scratch != null) {
+			scratch.ensureExt(n, nExt, sliceW)
+			tExt = scratch.tExt
+			tExtRev = scratch.tExtRev
+			xExt = scratch.xExt
+			fwd = scratch.fwd
+			yBuf = scratch.stateY
+			vBuf = scratch.stateV
+		} else {
+			tExt = DoubleArray(nExt)
+			tExtRev = DoubleArray(nExt)
+			xExt = DoubleArray(nExt * sliceW)
+			fwd = DoubleArray(nExt * sliceW)
+			yBuf = null
+			vBuf = null
+		}
 		val tFirst = t[0]
 		for (i in 0 until pad) {
 			tExt[i] = tFirst - (t[pad - i] - tFirst)
@@ -681,11 +1110,9 @@ object IkMath {
 		for (i in 0 until pad) {
 			tExt[pad + n + i] = tLast + (tLast - t[n - 2 - i])
 		}
-		val tExtRev = DoubleArray(nExt) { idx -> -tExt[nExt - 1 - idx] }
-
-		val sliceW = if (d <= 3) d else 3
-		val xExt = DoubleArray(nExt * sliceW)
-		val fwd = DoubleArray(nExt * sliceW)
+		for (idx in 0 until nExt) {
+			tExtRev[idx] = -tExt[nExt - 1 - idx]
+		}
 
 		var c0 = 0
 		while (c0 < d) {
@@ -715,7 +1142,11 @@ object IkMath {
 				}
 			}
 
-			damp2ExactForward(xExt, nExt, dc, tExt, tauS, zeta, gapResetS, fwd)
+			damp2ExactForward(xExt, nExt, dc, tExt, tauS, zeta, gapResetS, fwd, yBuf, vBuf, pacer, paceEpoch, paceEpochSource)
+			if (pacer != null) {
+				val abort = if (paceEpochSource != null) pacer.shouldAbort(paceEpochSource) else pacer.shouldAbort(paceEpoch)
+				if (abort) return false
+			}
 
 			var lo = 0
 			var hi = nExt - 1
@@ -731,7 +1162,11 @@ object IkMath {
 				hi--
 			}
 
-			damp2ExactForward(fwd, nExt, dc, tExtRev, tauS, zeta, gapResetS, xExt)
+			damp2ExactForward(fwd, nExt, dc, tExtRev, tauS, zeta, gapResetS, xExt, yBuf, vBuf, pacer, paceEpoch, paceEpochSource)
+			if (pacer != null) {
+				val abort = if (paceEpochSource != null) pacer.shouldAbort(paceEpochSource) else pacer.shouldAbort(paceEpoch)
+				if (abort) return false
+			}
 
 			for (i in 0 until n) {
 				val srcOff = (nExt - 1 - (pad + i)) * dc
@@ -742,6 +1177,7 @@ object IkMath {
 			}
 			c0 += dc
 		}
+		return true
 	}
 
 	/**
@@ -986,20 +1422,58 @@ object IkMath {
 		outFilt: DoubleArray? = null,
 		outD2: DoubleArray? = null,
 	) {
-		if (n <= 0 || d <= 0 || (outFilt == null && outD2 == null)) return
+		zpSvf4AndAccelWithScratch(x, n, d, t, fcHz, gapResetS, outFilt, outD2, scratch = null, pacer = null, paceEpoch = 0L)
+	}
+
+	/**
+	 * Reusable-scratch, cooperatively-paced variant of [zpSvf4AndAccelOptional].
+	 * Returns `false` if [pacer] signalled an epoch/interrupt abort mid-pass.
+	 */
+	internal fun zpSvf4AndAccelWithScratch(
+		x: DoubleArray,
+		n: Int,
+		d: Int,
+		t: DoubleArray,
+		fcHz: Double = 4.2,
+		gapResetS: Double = 0.15,
+		outFilt: DoubleArray? = null,
+		outD2: DoubleArray? = null,
+		scratch: ZpFilterScratch? = null,
+		pacer: CooperativePacer? = null,
+		paceEpoch: Long = 0L,
+		paceEpochSource: AtomicLong? = null,
+	): Boolean {
+		if (n <= 0 || d <= 0 || (outFilt == null && outD2 == null)) return true
 		val tauS = 1.0 / (2.0 * PI * fcHz)
 		if (d <= 3 && outFilt != null && outD2 != null && x !== outFilt && x !== outD2) {
-			val pass1 = DoubleArray(n * d)
-			zpFiltFiltExact(x, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1)
-			zpFiltFiltExact(pass1, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = outFilt)
+			val pass1 = if (scratch != null) {
+				scratch.ensureSlice(n, d, needD2 = false)
+				scratch.pass1Slice
+			} else {
+				DoubleArray(n * d)
+			}
+			if (!zpFiltFiltExactWithScratch(x, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1, scratch = scratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) return false
+			if (!zpFiltFiltExactWithScratch(pass1, n, d, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = outFilt, scratch = scratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) return false
 			centralDiff2NonUniform(outFilt, n, d, t, gapResetS = gapResetS, outD2 = outD2)
-			return
+			return true
 		}
 		val sliceW = min(3, d)
-		val inSlice = DoubleArray(n * sliceW)
-		val pass1Slice = DoubleArray(n * sliceW)
-		val filtSlice = DoubleArray(n * sliceW)
-		val d2Slice = if (outD2 != null) DoubleArray(n * sliceW) else null
+		val inSlice: DoubleArray
+		val pass1Slice: DoubleArray
+		val filtSlice: DoubleArray
+		val d2Slice: DoubleArray?
+		if (scratch != null) {
+			scratch.ensureSlice(n, sliceW, needD2 = outD2 != null)
+			inSlice = scratch.inSlice
+			pass1Slice = scratch.pass1Slice
+			filtSlice = scratch.filtSlice
+			d2Slice = if (outD2 != null) scratch.d2Slice else null
+		} else {
+			inSlice = DoubleArray(n * sliceW)
+			pass1Slice = DoubleArray(n * sliceW)
+			filtSlice = DoubleArray(n * sliceW)
+			d2Slice = if (outD2 != null) DoubleArray(n * sliceW) else null
+		}
 		var c0 = 0
 		while (c0 < d) {
 			val dc = min(sliceW, d - c0)
@@ -1010,8 +1484,8 @@ object IkMath {
 					inSlice[dstOff + c] = x[srcOff + c]
 				}
 			}
-			zpFiltFiltExact(inSlice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1Slice)
-			zpFiltFiltExact(pass1Slice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = filtSlice)
+			if (!zpFiltFiltExactWithScratch(inSlice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = pass1Slice, scratch = scratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) return false
+			if (!zpFiltFiltExactWithScratch(pass1Slice, n, dc, t, tauS, zeta = 1.0, gapResetS = gapResetS, out = filtSlice, scratch = scratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) return false
 			if (outFilt != null) {
 				for (i in 0 until n) {
 					val srcOff = i * dc
@@ -1033,5 +1507,6 @@ object IkMath {
 			}
 			c0 += dc
 		}
+		return true
 	}
 }

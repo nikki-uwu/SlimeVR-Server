@@ -37,6 +37,7 @@ import io.github.axisangles.ktmath.Vector3.Companion.NULL
 import io.github.axisangles.ktmath.Vector3.Companion.POS_Y
 import solarxr_protocol.datatypes.BodyPart
 import java.lang.IllegalArgumentException
+import kotlin.math.sqrt
 import kotlin.properties.Delegates
 
 class HumanSkeleton(
@@ -224,6 +225,11 @@ class HumanSkeleton(
 	var localizer = Localizer(this)
 	var ikSolver = IKSolver(headBone)
 	var userHeightCalibration: UserHeightCalibration? = null
+
+	// Zero-allocation scratch buffers for post-AutoHeading extended-model recomputation
+	private val extOmW7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS) { 1f }
+	private val extOmY7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS)
+	private val extHdQ4 = FloatArray(4)
 
 	// Stay Aligned
 	var trackerSkeleton = TrackerSkeleton(this)
@@ -575,7 +581,9 @@ class HumanSkeleton(
 		highRateRecorder.capturePrePip()
 		if (!pauseTracking) {
 			ikHeadingManager.applySpineIk(nowNs)
-			if (enforceConstraints && ikHeadingManager.isSpineIkActive()) {
+			// Only re-run the full headBone constraint walk when spine IK actually mutated spine rotations
+			// on this tick; otherwise the L573 walk already holds the exact constrained bone positions.
+			if (enforceConstraints && ikHeadingManager.didSpineIkModifyBones()) {
 				headBone.updateWithConstraints(false)
 			}
 		}
@@ -1156,6 +1164,414 @@ class HumanSkeleton(
 			lowerSlot = 6,
 			disturbanceFilter = disturbanceFilter,
 			onlineMounting = onlineMounting,
+		)
+	}
+
+	private fun hasNonIdentityYaw(yawW7: FloatArray, yawY7: FloatArray, slot: Int): Boolean = slot in 0 until yawW7.size && (yawW7[slot] != 1f || yawY7[slot] != 0f)
+
+	private fun resolveSlotWxyz(
+		tracker: Tracker,
+		slot: Int,
+		yawSlot: Int,
+		useAhYaw: Boolean,
+		yawW7: FloatArray,
+		yawY7: FloatArray,
+		omMask: Int,
+		damped: Boolean,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
+		out4: FloatArray,
+	) {
+		var w: Float
+		var x: Float
+		var y: Float
+		var z: Float
+		if (damped && disturbanceFilter != null) {
+			disturbanceFilter.copyEffectiveSlotQuatWxyz(slot, out4)
+			w = out4[0]
+			x = out4[1]
+			y = out4[2]
+			z = out4[3]
+		} else {
+			val raw = tracker.getRotation()
+			w = raw.w
+			x = raw.x
+			y = raw.y
+			z = raw.z
+		}
+		// Right-multiply cached pure-Y online mounting quaternion (mw, 0, my, 0) in primitives when active
+		if (slot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl slot)) != 0) {
+			val mw = extOmW7[slot]
+			val my = extOmY7[slot]
+			val tw = w * mw - y * my
+			val tx = x * mw - z * my
+			val ty = y * mw + w * my
+			val tz = z * mw + x * my
+			val n2 = tw * tw + tx * tx + ty * ty + tz * tz
+			val inv = if (n2 > 1e-24f) (1.0 / sqrt(n2.toDouble())).toFloat() else 1f
+			w = tw * inv
+			x = tx * inv
+			y = ty * inv
+			z = tz * inv
+		}
+		// Left-multiply cached pure-Y AutoHeading yaw quaternion (yw, 0, yy, 0) when undamped and non-identity
+		if (!damped && useAhYaw && hasNonIdentityYaw(yawW7, yawY7, yawSlot)) {
+			val yw = yawW7[yawSlot]
+			val yy = yawY7[yawSlot]
+			val tw = yw * w - yy * y
+			val tx = yw * x + yy * z
+			val ty = yw * y + yy * w
+			val tz = yw * z - yy * x
+			val n2 = tw * tw + tx * tx + ty * ty + tz * tz
+			val inv = if (n2 > 1e-24f) (1.0 / sqrt(n2.toDouble())).toFloat() else 1f
+			w = tw * inv
+			x = tx * inv
+			y = ty * inv
+			z = tz * inv
+		}
+		out4[0] = w
+		out4[1] = x
+		out4[2] = y
+		out4[3] = z
+	}
+
+	/**
+	 * Zero-boxing primitive mirror of `applyExtendedSpineAndPelvis(..., fromPreAutoHeading = false)`.
+	 * Takes zero multi-field value-class `Quaternion` parameters to avoid both heap boxing and an
+	 * experimental `kotlinc` `-Xvalue-classes` local-register lowering bug observed when passing
+	 * five `Quaternion` arguments to a helper method.
+	 */
+	private fun applyExtendedSpineAndPelvisPrimitive(
+		useAhYaw: Boolean,
+		yawW7: FloatArray,
+		yawY7: FloatArray,
+		omMask: Int,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
+	) {
+		val lTr = leftUpperLegTracker
+		val leftLegRot = if (lTr != null) {
+			resolveSlotWxyz(
+				lTr,
+				slot = 3,
+				yawSlot = 3,
+				useAhYaw = useAhYaw,
+				yawW7 = yawW7,
+				yawY7 = yawY7,
+				omMask = omMask,
+				damped = disturbanceFilter?.isSlotDamped(3) == true,
+				disturbanceFilter = disturbanceFilter,
+				out4 = extHdQ4,
+			)
+			Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+		} else {
+			IDENTITY
+		}
+		val rTr = rightUpperLegTracker
+		val rightLegRot = if (rTr != null) {
+			resolveSlotWxyz(
+				rTr,
+				slot = 4,
+				yawSlot = 4,
+				useAhYaw = useAhYaw,
+				yawW7 = yawW7,
+				yawY7 = yawY7,
+				omMask = omMask,
+				damped = disturbanceFilter?.isSlotDamped(4) == true,
+				disturbanceFilter = disturbanceFilter,
+				out4 = extHdQ4,
+			)
+			Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+		} else {
+			IDENTITY
+		}
+
+		var hipRecomputed = false
+
+		// Extended spine model
+		if (extendedSpineModel && hasSpineTracker) {
+			// Tries to guess missing lower spine trackers by interpolating rotations
+			if (waistTracker == null) {
+				val chest = getFirstAvailableTracker(chestTracker, upperChestTracker)
+				if (chest != null) {
+					resolveSlotWxyz(
+						chest,
+						slot = 2,
+						yawSlot = 2,
+						useAhYaw = useAhYaw,
+						yawW7 = yawW7,
+						yawY7 = yawY7,
+						omMask = omMask,
+						damped = disturbanceFilter?.isSlotDamped(2) == true,
+						disturbanceFilter = disturbanceFilter,
+						out4 = extHdQ4,
+					)
+					val chestRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+					val hip = hipTracker
+					if (hip != null) {
+						// Calculates waist from chest + hip
+						resolveSlotWxyz(
+							hip,
+							slot = 0,
+							yawSlot = 0,
+							useAhYaw = useAhYaw,
+							yawW7 = yawW7,
+							yawY7 = yawY7,
+							omMask = omMask,
+							damped = disturbanceFilter?.isSlotDamped(0) == true,
+							disturbanceFilter = disturbanceFilter,
+							out4 = extHdQ4,
+						)
+						val hipRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+
+						// Interpolate between the chest and the hip
+						waistBone.setRotation(chestRot.interpQ(hipRot, waistFromChestHipAveraging))
+					} else if (hasKneeTrackers) {
+						// Calculates waist from chest + legs
+						waistBone.setRotation(
+							chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
+						)
+					}
+				}
+			}
+			if (hipTracker == null && hasKneeTrackers) {
+				val waist = waistTracker
+				if (waist != null) {
+					// Calculates hip from waist + legs. When hipTracker is null, waist drives
+					// pelvis slot 0 for disturbance/mounting while its AutoHeading yaw stays in yawSlot 1.
+					val waistSlot = if (hipTracker != null) 1 else 0
+					resolveSlotWxyz(
+						waist,
+						slot = waistSlot,
+						yawSlot = 1,
+						useAhYaw = useAhYaw,
+						yawW7 = yawW7,
+						yawY7 = yawY7,
+						omMask = omMask,
+						damped = disturbanceFilter?.isSlotDamped(waistSlot) == true,
+						disturbanceFilter = disturbanceFilter,
+						out4 = extHdQ4,
+					)
+					var waistRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+
+					// Interpolate between the pelvis, averaged from the legs, and the waist
+					waistRot = waistRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
+
+					// Set hip rotation
+					hipBone.setRotation(waistRot)
+					hipTrackerBone.setRotation(waistRot)
+					hipRecomputed = true
+				} else {
+					val chest = getFirstAvailableTracker(chestTracker, upperChestTracker)
+					if (chest != null) {
+						// Calculates hip from chest + legs
+						resolveSlotWxyz(
+							chest,
+							slot = 2,
+							yawSlot = 2,
+							useAhYaw = useAhYaw,
+							yawW7 = yawW7,
+							yawY7 = yawY7,
+							omMask = omMask,
+							damped = disturbanceFilter?.isSlotDamped(2) == true,
+							disturbanceFilter = disturbanceFilter,
+							out4 = extHdQ4,
+						)
+						var chestRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+
+						// Interpolate between the pelvis, averaged from the legs, and the chest
+						chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
+
+						// Set hip rotation
+						hipBone.setRotation(chestRot)
+						hipTrackerBone.setRotation(chestRot)
+						hipRecomputed = true
+					}
+				}
+			}
+		}
+
+		// Extended pelvis model
+		if (extendedPelvisModel && hasKneeTrackers && hipTracker == null) {
+			val hipRot = if (hipRecomputed || !hasSpineTracker) {
+				(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
+			} else {
+				val baseTr = getFirstAvailableTracker(waistTracker, chestTracker, upperChestTracker)
+				if (baseTr != null) {
+					val isWaist = (baseTr === waistTracker)
+					val baseSlot = if (isWaist) (if (hipTracker != null) 1 else 0) else 2
+					val baseYawSlot = if (isWaist) 1 else 2
+					resolveSlotWxyz(
+						baseTr,
+						slot = baseSlot,
+						yawSlot = baseYawSlot,
+						useAhYaw = useAhYaw,
+						yawW7 = yawW7,
+						yawY7 = yawY7,
+						omMask = omMask,
+						damped = disturbanceFilter?.isSlotDamped(baseSlot) == true,
+						disturbanceFilter = disturbanceFilter,
+						out4 = extHdQ4,
+					)
+					Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+				} else {
+					(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
+				}
+			}
+
+			val extendedPelvisRot = extendedPelvisYawRoll(leftLegRot, rightLegRot, hipRot)
+
+			// Interpolate between the hipRot and extendedPelvisRot
+			val newHipRot = hipRot.interpR(
+				if (extendedPelvisRot.lenSq() != 0.0f) extendedPelvisRot else IDENTITY,
+				hipLegsAveraging,
+			)
+
+			// Set new hip rotation
+			hipBone.setRotation(newHipRot)
+			hipTrackerBone.setRotation(newHipRot)
+			hipRecomputed = true
+		}
+
+		if (hipRecomputed) {
+			// Set left and right hip rotations to the hip's
+			leftHipBone.setRotation(hipBone.getLocalRotation())
+			rightHipBone.setRotation(hipBone.getLocalRotation())
+		}
+	}
+
+	private fun applyExtendedKneeLegPrimitive(
+		upperLegBone: Bone,
+		kneeTrackerBone: Bone,
+		upperLegTracker: Tracker?,
+		lowerLegTracker: Tracker?,
+		useAhYaw: Boolean,
+		yawW7: FloatArray,
+		yawY7: FloatArray,
+		omMask: Int,
+		upperSlot: Int,
+		lowerSlot: Int,
+		disturbanceFilter: HighDisturbanceTrackerFilter?,
+	) {
+		if (!extendedKneeModel) return
+		val upperDamped = disturbanceFilter?.isSlotDamped(upperSlot) == true
+		val lowerDamped = disturbanceFilter?.isSlotDamped(lowerSlot) == true
+		val hasUpperYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, upperSlot)
+		val hasLowerYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, lowerSlot)
+		val hasUpperMount = upperSlot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl upperSlot)) != 0
+		val hasLowerMount = lowerSlot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl lowerSlot)) != 0
+		if (!hasUpperYaw &&
+			!hasLowerYaw &&
+			!hasUpperMount &&
+			!hasLowerMount &&
+			!upperDamped &&
+			!lowerDamped
+		) {
+			return
+		}
+		val upper = upperLegTracker ?: return
+		val lower = lowerLegTracker ?: return
+		resolveSlotWxyz(
+			upper,
+			upperSlot,
+			upperSlot,
+			useAhYaw,
+			yawW7,
+			yawY7,
+			omMask,
+			upperDamped,
+			disturbanceFilter,
+			extHdQ4,
+		)
+		val upperRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+		resolveSlotWxyz(
+			lower,
+			lowerSlot,
+			lowerSlot,
+			useAhYaw,
+			yawW7,
+			yawY7,
+			omMask,
+			lowerDamped,
+			disturbanceFilter,
+			extHdQ4,
+		)
+		val lowerRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
+		val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
+
+		upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
+		kneeTrackerBone.setRotation(upperRot.interpR(extendedRot, kneeTrackerAnkleAveraging))
+	}
+
+	/**
+	 * Zero-boxing primitive path for post-AutoHeading extended-model recomputation.
+	 * Reads online mounting sin/cos once into scratch arrays, skips the 7T/9T no-op spine/pelvis branch
+	 * (when both waistTracker and hipTracker are present, `applyExtendedSpineAndPelvis(..., fromPreAutoHeading=false)`
+	 * writes zero bones), and multiplies pure-Y yaw/mount rotations in primitive floats.
+	 */
+	internal fun recomputeExtendedModelsPostAutoHeadingPrimitive(
+		useAhYaw: Boolean,
+		yawW7: FloatArray,
+		yawY7: FloatArray,
+		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
+		onlineMounting: OnlineMountingEstimator? = null,
+	) {
+		if (pauseTracking) return
+		val omMask = onlineMounting?.copyMountSinCos7(extOmW7, extOmY7) ?: 0
+		if (hasSpineTracker &&
+			(extendedSpineModel || extendedPelvisModel) &&
+			(waistTracker == null || hipTracker == null)
+		) {
+			val anySpineOrThighYaw = useAhYaw &&
+				(
+					hasNonIdentityYaw(yawW7, yawY7, 0) ||
+						hasNonIdentityYaw(yawW7, yawY7, 1) ||
+						hasNonIdentityYaw(yawW7, yawY7, 2) ||
+						hasNonIdentityYaw(yawW7, yawY7, 3) ||
+						hasNonIdentityYaw(yawW7, yawY7, 4)
+					)
+			val anySpineOrThighMount = (omMask and 0x1F) != 0
+			val anySpineOrThighDamped = disturbanceFilter != null &&
+				(
+					disturbanceFilter.isSlotDamped(0) ||
+						disturbanceFilter.isSlotDamped(1) ||
+						disturbanceFilter.isSlotDamped(2) ||
+						disturbanceFilter.isSlotDamped(3) ||
+						disturbanceFilter.isSlotDamped(4)
+					)
+			if (anySpineOrThighYaw || anySpineOrThighMount || anySpineOrThighDamped) {
+				applyExtendedSpineAndPelvisPrimitive(
+					useAhYaw = useAhYaw,
+					yawW7 = yawW7,
+					yawY7 = yawY7,
+					omMask = omMask,
+					disturbanceFilter = disturbanceFilter,
+				)
+			}
+		}
+		applyExtendedKneeLegPrimitive(
+			leftUpperLegBone,
+			leftKneeTrackerBone,
+			leftUpperLegTracker,
+			leftLowerLegTracker,
+			useAhYaw = useAhYaw,
+			yawW7 = yawW7,
+			yawY7 = yawY7,
+			omMask = omMask,
+			upperSlot = 3,
+			lowerSlot = 5,
+			disturbanceFilter = disturbanceFilter,
+		)
+		applyExtendedKneeLegPrimitive(
+			rightUpperLegBone,
+			rightKneeTrackerBone,
+			rightUpperLegTracker,
+			rightLowerLegTracker,
+			useAhYaw = useAhYaw,
+			yawW7 = yawW7,
+			yawY7 = yawY7,
+			omMask = omMask,
+			upperSlot = 4,
+			lowerSlot = 6,
+			disturbanceFilter = disturbanceFilter,
 		)
 	}
 

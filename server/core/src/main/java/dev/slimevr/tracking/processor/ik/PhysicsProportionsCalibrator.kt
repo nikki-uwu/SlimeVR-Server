@@ -7,8 +7,6 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Quaternion
-import org.apache.commons.math3.linear.Array2DRowRealMatrix
-import org.apache.commons.math3.linear.EigenDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -292,13 +290,14 @@ class PhysicsProportionsCalibrator {
 
 		private fun symGramSingularValuesDesc(gram: DoubleArray, dim: Int, totalWeight: Double): DoubleArray {
 			val denom = max(1e-6, totalWeight)
-			val mat = Array(dim) { r ->
-				DoubleArray(dim) { c -> gram[r * dim + c] / denom }
+			val nn = dim * dim
+			val scaled = DoubleArray(nn) { idx -> gram[idx] / denom }
+			val eigs = DoubleArray(dim)
+			val workA = DoubleArray(nn)
+			if (!IkMath.cyclicJacobiSymmetric(dim, scaled, 0, eigs, workA, outVFlat = null, ascending = false)) {
+				return DoubleArray(dim)
 			}
-			val eig = EigenDecomposition(Array2DRowRealMatrix(mat, false)).realEigenvalues
-			val out = DoubleArray(dim) { i -> sqrt(max(0.0, eig[i])) }
-			out.sortDescending()
-			return out
+			return DoubleArray(dim) { i -> sqrt(max(0.0, eigs[i])) }
 		}
 
 		private fun solveSymmetricLinearSystem(aFlat: DoubleArray, b: DoubleArray, dim: Int, xOut: DoubleArray): Boolean {

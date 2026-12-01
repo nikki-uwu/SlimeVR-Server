@@ -1851,13 +1851,44 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	private fun checkAbortActive(): Boolean = checkAbort(curSolvePaced, curSolveEpoch, curSolveStartSeq)
 
+	private fun checkAbortActiveNow(): Boolean = checkAbortNow(curSolvePaced, curSolveEpoch, curSolveStartSeq)
+
 	private fun isRingOverwritten(startSeq: Long): Boolean = (writeStartSeq.get() - startSeq) >= (RING_CAP - GUARD_SLOTS)
 
+	/**
+	 * Direct-clock abort and cooperative pacing check for strided tight loops (e.g. `(k and 63) == 0`).
+	 * Because tight loops already stride calls by 64 samples, calling `pacer.maybeYieldNow(solveEpoch)`
+	 * avoids accidental `64 * 64 = 4,096`-sample double-striding (which otherwise overshoots the
+	 * `0.35 ms` slice budget by `0.11-0.19 ms`), while keeping volatile reads 64x lower than per-sample
+	 * checking and re-checking SPSC ring overwrite only if the thread actually parked.
+	 */
 	private fun checkAbort(paced: Boolean, epoch: Long, startSeq: Long): Boolean {
-		if (solveEpoch.get() != epoch || Thread.currentThread().isInterrupted) return true
+		if (!paced) {
+			return solveEpoch.get() != epoch ||
+				Thread.currentThread().isInterrupted ||
+				isRingOverwritten(startSeq)
+		}
 		if (isRingOverwritten(startSeq)) return true
-		if (paced && pacer.maybeYield(solveEpoch)) return true
-		return isRingOverwritten(startSeq)
+		val yieldsBefore = pacer.yieldCount
+		if (pacer.maybeYieldNow(solveEpoch)) return true
+		return pacer.yieldCount != yieldsBefore && isRingOverwritten(startSeq)
+	}
+
+	/**
+	 * Direct-clock abort and cooperative pacing check (`pacer.maybeYieldNow`) for heavy outer-loop
+	 * iterations (9x9 Woodbury/Cholesky, arm sphere grid angles, mounting feature/window ticks) so
+	 * active compute slices stay tightly bounded near the 0.35 ms budget.
+	 */
+	private fun checkAbortNow(paced: Boolean, epoch: Long, startSeq: Long): Boolean {
+		if (!paced) {
+			return solveEpoch.get() != epoch ||
+				Thread.currentThread().isInterrupted ||
+				isRingOverwritten(startSeq)
+		}
+		if (isRingOverwritten(startSeq)) return true
+		val yieldsBefore = pacer.yieldCount
+		if (pacer.maybeYieldNow(solveEpoch)) return true
+		return pacer.yieldCount != yieldsBefore && isRingOverwritten(startSeq)
 	}
 
 	private fun ringIdx(seq: Long): Int = (seq and RING_MASK).toInt()
@@ -1891,16 +1922,42 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val qx = q3[off].toDouble()
 		val qy = q3[off + 1].toDouble()
 		val qz = q3[off + 2].toDouble()
-		val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+		// Diagonal elements (0, 4, 8) do not depend on qw, avoiding sqrt on 1/3 of all channels.
 		return when (elem) {
 			0 -> 1.0 - 2.0 * (qy * qy + qz * qz)
-			1 -> 2.0 * (qx * qy - qz * qw)
-			2 -> 2.0 * (qx * qz + qy * qw)
-			3 -> 2.0 * (qx * qy + qz * qw)
+
 			4 -> 1.0 - 2.0 * (qx * qx + qz * qz)
-			5 -> 2.0 * (qy * qz - qx * qw)
-			6 -> 2.0 * (qx * qz - qy * qw)
-			7 -> 2.0 * (qy * qz + qx * qw)
+
+			1 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qx * qy - qz * qw)
+			}
+
+			2 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qx * qz + qy * qw)
+			}
+
+			3 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qx * qy + qz * qw)
+			}
+
+			5 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qy * qz - qx * qw)
+			}
+
+			6 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qx * qz - qy * qw)
+			}
+
+			7 -> {
+				val qw = sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+				2.0 * (qy * qz + qx * qw)
+			}
+
 			else -> 1.0 - 2.0 * (qx * qx + qy * qy)
 		}
 	}
@@ -1945,7 +2002,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	/**
 	 * Zero-alloc 1-channel zero-phase continuous-time `filtfilt` operating in-place on `a.filtFwd[0..nSeg-1]`
 	 * using timestamps `ringTSec[startSeq + segOff .. + nSeg]`, reflection-padded per contiguous gap sub-segment.
-	 * On return, filtered result is stored in `a.filtFwd[0..nSeg-1]`.
+	 * Runs forward and backward passes directly in-place (zero array reversal) and writes the filtered
+	 * result back to `a.filtFwd[0..nSeg-1]`.
 	 */
 	private fun zpFiltFilt1ChPaced(
 		a: Arena,
@@ -1967,7 +2025,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var subEnd = subStart + 1
 			var prevT = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
 			while (subEnd < nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((subEnd and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				val curT = a.ringTSec[ringIdx(segSeq0 + subEnd)] - t0Abs
 				val dt = curT - prevT
 				if (dt <= 0.0 || dt > gapResetS) break
@@ -1987,7 +2045,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.filtXExt[i] = 2.0 * xFirst - a.filtFwd[j]
 				}
 				for (i in 0 until m) {
-					if (checkAbort(paced, epoch, startSeq)) return false
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 					a.filtTExt[pad + i] = a.ringTSec[ringIdx(segSeq0 + subStart + i)] - t0Abs
 					a.filtXExt[pad + i] = a.filtFwd[subStart + i]
 				}
@@ -1999,45 +2057,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.filtTExt[pad + m + i] = tLast + (tLast - tj)
 					a.filtXExt[pad + m + i] = 2.0 * xLast - a.filtFwd[j]
 				}
-				// Forward pass into filtFwd? Use filtFwd slice carefully -> store forward in filtTExt? No!
-				// Wait: filtFwd[subStart..subEnd] is already copied into filtXExt[pad..pad+m-1],
-				// AND we must not clobber filtFwd[subEnd..nSeg-1] yet!
-				// Check: since we process sub-segments left to right, let's check if nExt can overlap filtFwd[subEnd..]!
-				// Safe trick: if m < nSeg we only overwrite filtFwd[subStart..subEnd-1] AFTER filtering,
-				// wait: we only have 3 buffers (filtTExt, filtXExt, filtFwd)!
-				// Solution: run forward pass into a.filtFwd ONLY when single contiguous segment (m == nSeg, 99.9% of cases);
-				// or reverse xExt/tExt IN PLACE during single-segment, and for multi-gap sub-segments:
-				// Notice filtFwd[0..subStart-1] is ALREADY finalized and won't be read again, while filtFwd[subEnd..nSeg-1]
-				// is STILL raw input! We can save raw input of [subStart..subEnd-1] -> wait, we don't need to!
-				// Copy raw channel input from ring? Even simpler: keep filtFwd as the working temp ONLY if caller
-				// puts raw data into filtFwd[0..nSeg-1] AND we copy the small tail? No, ZERO alloc!
-				// Look! `damp2ExactForward1ChPaced` ONLY reads x[k] and x[k+1] (stride 1!), so `out === x` IS 100%
-				// IN-PLACE SAFE when we save `prevX = x[k]` before overwriting `x[k]`!!
 				if (!damp2ExactForwardInPlace1ChPaced(a.filtXExt, a.filtTExt, nExt, tauS, zeta, gapResetS, epoch, paced, startSeq)) {
 					return false
 				}
-				// Reverse filtXExt and negate-reverse filtTExt in-place!
-				var lo = 0
-				var hi = nExt - 1
-				while (lo < hi) {
-					if (checkAbort(paced, epoch, startSeq)) return false
-					val tx = a.filtXExt[lo]
-					a.filtXExt[lo] = a.filtXExt[hi]
-					a.filtXExt[hi] = tx
-					val tt = a.filtTExt[lo]
-					a.filtTExt[lo] = -a.filtTExt[hi]
-					a.filtTExt[hi] = -tt
-					lo++
-					hi--
-				}
-				if (lo == hi) a.filtTExt[lo] = -a.filtTExt[lo]
-				if (!damp2ExactForwardInPlace1ChPaced(a.filtXExt, a.filtTExt, nExt, tauS, zeta, gapResetS, epoch, paced, startSeq)) {
+				if (!damp2ExactBackwardInPlace1ChPaced(a.filtXExt, a.filtTExt, nExt, tauS, zeta, gapResetS, epoch, paced, startSeq)) {
 					return false
 				}
-				// Write un-reversed slice back into a.filtFwd[subStart..subEnd-1]
 				for (i in 0 until m) {
-					if (checkAbort(paced, epoch, startSeq)) return false
-					a.filtFwd[subStart + i] = a.filtXExt[nExt - 1 - (pad + i)]
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.filtFwd[subStart + i] = a.filtXExt[pad + i]
 				}
 			}
 			subStart = subEnd
@@ -2070,7 +2098,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var v = 0.0
 		var prevRaw = x[0]
 		for (k in 0 until nExt - 1) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((k and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			val dt = t[k + 1] - t[k]
 			val curRaw = x[k + 1]
 			if (dt <= 0.0 || dt > gapResetS) {
@@ -2110,6 +2138,297 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		return true
 	}
 
+	/**
+	 * In-place exact continuous-time ZOH backward pass (`k = nExt-2 downTo 0`), avoiding array
+	 * reversal. Mathematically bit-identical to reversing `(x, -t)` and running forward because
+	 * `(-t[k]) - (-t[k + 1]) == t[k + 1] - t[k]`.
+	 */
+	private fun damp2ExactBackwardInPlace1ChPaced(
+		x: DoubleArray,
+		t: DoubleArray,
+		nExt: Int,
+		tauS: Double,
+		zeta: Double,
+		gapResetS: Double,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		if (nExt <= 1 || tauS <= 1e-6) return true
+		val wn = 1.0 / tauS
+		val wn2 = wn * wn
+		val sig = zeta * wn
+		val underdamped = zeta < 0.999
+		val wd = if (underdamped) wn * sqrt(max(1e-8, 1.0 - zeta * zeta)) else 0.0
+		val invWd = if (underdamped) 1.0 / wd else 0.0
+		val sigOverWd = if (underdamped) sig * invWd else 0.0
+		val negWn2OverWd = if (underdamped) (-sig * sig * invWd - wd) else 0.0
+		var y = x[nExt - 1]
+		var v = 0.0
+		var prevRaw = y
+		for (k in (nExt - 2) downTo 0) {
+			if ((k and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val dt = t[k + 1] - t[k]
+			val curRaw = x[k]
+			if (dt <= 0.0 || dt > gapResetS) {
+				y = curRaw
+				v = 0.0
+				x[k] = curRaw
+				prevRaw = curRaw
+				continue
+			}
+			val dtC = dt.coerceIn(1e-6, gapResetS)
+			val uk = 0.5 * (prevRaw + curRaw)
+			val e0 = y - uk
+			val cEe: Double
+			val cEv: Double
+			val cVe: Double
+			val cVv: Double
+			if (underdamped) {
+				val ex = exp(-sig * dtC)
+				val cd = cos(wd * dtC)
+				val sd = sin(wd * dtC)
+				cEe = ex * (cd + sigOverWd * sd)
+				cEv = ex * (sd * invWd)
+				cVe = ex * (negWn2OverWd * sd)
+				cVv = ex * (cd - sigOverWd * sd)
+			} else {
+				val ex = exp(-wn * dtC)
+				cEe = ex * (1.0 + wn * dtC)
+				cEv = ex * dtC
+				cVe = ex * (-wn2 * dtC)
+				cVv = ex * (1.0 - wn * dtC)
+			}
+			y = uk + cEe * e0 + cEv * v
+			v = cVe * e0 + cVv * v
+			x[k] = y
+			prevRaw = curRaw
+		}
+		return true
+	}
+
+	/**
+	 * Precomputes reflection-padded step durations `dtC[0..nExt-2]` into `a.filtTExt` (with `-1.0`
+	 * marking any gap reset) and critically-damped decay factors `exp(-wn * dtC)` into `a.filtFwd`
+	 * ONCE for contiguous sub-segment `[subStart..subStart+m)`. Reused across all 4 sweeps of
+	 * `zpSVF4` and across all channels sharing this sub-segment (`0 B` added to `Arena`).
+	 */
+	private fun precomputeCrit2SubsegDtAndExp(
+		a: Arena,
+		segSeq0: Long,
+		subStart: Int,
+		m: Int,
+		pad: Int,
+		t0Abs: Double,
+		wn: Double,
+		gapResetS: Double,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		val subEnd = subStart + m
+		val nExt = m + (pad shl 1)
+		val tFirst = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
+		for (i in 0 until pad) {
+			val j = subStart + pad - i
+			val tj = a.ringTSec[ringIdx(segSeq0 + j)] - t0Abs
+			a.filtTExt[i] = tFirst - (tj - tFirst)
+		}
+		for (i in 0 until m) {
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			a.filtTExt[pad + i] = a.ringTSec[ringIdx(segSeq0 + subStart + i)] - t0Abs
+		}
+		val tLast = a.ringTSec[ringIdx(segSeq0 + subEnd - 1)] - t0Abs
+		for (i in 0 until pad) {
+			val j = subEnd - 2 - i
+			val tj = a.ringTSec[ringIdx(segSeq0 + j)] - t0Abs
+			a.filtTExt[pad + m + i] = tLast + (tLast - tj)
+		}
+		// Convert extended timestamps in-place to step durations dtC[k] (in a.filtTExt) and
+		// exp(-wn * dtC[k]) (in a.filtFwd); reading [k + 1] before writing [k] is strictly safe.
+		val dtArr = a.filtTExt
+		val exArr = a.filtFwd
+		for (k in 0 until nExt - 1) {
+			if ((k and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val dt = dtArr[k + 1] - dtArr[k]
+			if (dt <= 0.0 || dt > gapResetS) {
+				dtArr[k] = -1.0
+				exArr[k] = 0.0
+			} else {
+				val dtC = dt.coerceIn(1e-6, gapResetS)
+				dtArr[k] = dtC
+				exArr[k] = exp(-wn * dtC)
+			}
+		}
+		return true
+	}
+
+	/** Fills odd-reflection left `[0..pad-1]` and right `[pad+m..pad+m+pad-1]` pads around `x[pad..pad+m-1]`. */
+	private fun reflectionPadXInPlace(x: DoubleArray, pad: Int, m: Int) {
+		val xFirst = x[pad]
+		val twoPad = pad shl 1
+		for (i in 0 until pad) {
+			x[i] = 2.0 * xFirst - x[twoPad - i]
+		}
+		val rBase = pad + m
+		val xLast = x[rBase - 1]
+		for (i in 0 until pad) {
+			x[rBase + i] = 2.0 * xLast - x[rBase - 2 - i]
+		}
+	}
+
+	/**
+	 * Runs one zero-phase critically-damped (`zeta = 1.0`) forward + backward pass in-place on
+	 * `x[0..nExt-1]` using precomputed `dtArr[k]` (`a.filtTExt`) and `exArr[k]` (`a.filtFwd`).
+	 */
+	private fun crit2PrecomputedFwdBwdInPlace(
+		x: DoubleArray,
+		dtArr: DoubleArray,
+		exArr: DoubleArray,
+		nExt: Int,
+		wn: Double,
+		wn2: Double,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		if (nExt <= 1) return true
+		var y = x[0]
+		var v = 0.0
+		var prevRaw = y
+		for (k in 0 until nExt - 1) {
+			if ((k and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val curRaw = x[k + 1]
+			val dtC = dtArr[k]
+			if (dtC <= 0.0) {
+				y = curRaw
+				v = 0.0
+				x[k + 1] = curRaw
+				prevRaw = curRaw
+				continue
+			}
+			val uk = 0.5 * (prevRaw + curRaw)
+			val e0 = y - uk
+			val ex = exArr[k]
+			val wnDt = wn * dtC
+			val cEe = ex * (1.0 + wnDt)
+			val cEv = ex * dtC
+			val cVe = ex * (-wn2 * dtC)
+			val cVv = ex * (1.0 - wnDt)
+			y = uk + cEe * e0 + cEv * v
+			v = cVe * e0 + cVv * v
+			x[k + 1] = y
+			prevRaw = curRaw
+		}
+		y = x[nExt - 1]
+		v = 0.0
+		prevRaw = y
+		for (k in (nExt - 2) downTo 0) {
+			if ((k and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val curRaw = x[k]
+			val dtC = dtArr[k]
+			if (dtC <= 0.0) {
+				y = curRaw
+				v = 0.0
+				x[k] = curRaw
+				prevRaw = curRaw
+				continue
+			}
+			val uk = 0.5 * (prevRaw + curRaw)
+			val e0 = y - uk
+			val ex = exArr[k]
+			val wnDt = wn * dtC
+			val cEe = ex * (1.0 + wnDt)
+			val cEv = ex * dtC
+			val cVe = ex * (-wn2 * dtC)
+			val cVv = ex * (1.0 - wnDt)
+			y = uk + cEe * e0 + cEv * v
+			v = cVe * e0 + cVv * v
+			x[k] = y
+			prevRaw = curRaw
+		}
+		return true
+	}
+
+	/** Executes both zero-phase `Crit2` stages (`zpSVF4`) on `a.filtXExt[pad..pad+m-1]` using precomputed `(dtC, ex)`. */
+	private fun runPrecomputedZpSvf4Subseg(
+		a: Arena,
+		pad: Int,
+		m: Int,
+		wn: Double,
+		wn2: Double,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		val nExt = m + (pad shl 1)
+		reflectionPadXInPlace(a.filtXExt, pad, m)
+		if (!crit2PrecomputedFwdBwdInPlace(a.filtXExt, a.filtTExt, a.filtFwd, nExt, wn, wn2, epoch, paced, startSeq)) {
+			return false
+		}
+		reflectionPadXInPlace(a.filtXExt, pad, m)
+		return crit2PrecomputedFwdBwdInPlace(a.filtXExt, a.filtTExt, a.filtFwd, nExt, wn, wn2, epoch, paced, startSeq)
+	}
+
+	/**
+	 * Emits 2:1 decimated non-uniform central 2nd derivative (`d2`) for even 50 Hz indices inside
+	 * contiguous sub-segment `[subStart..subStart+m)` from filtered values in `a.filtXExt[pad..pad+m-1]`
+	 * directly into `dstBuf[(i / 2) * dstStride + dstChanOff]`, matching `centralD2NonUniform1Ch`
+	 * endpoint replication (`d2[st] = d2[st + 1]`, `d2[en - 1] = d2[en - 2]`).
+	 */
+	private fun emitSubsegD2Decimated2(
+		a: Arena,
+		segSeq0: Long,
+		subStart: Int,
+		m: Int,
+		pad: Int,
+		usePrecomputedDt: Boolean,
+		dstBuf: FloatArray,
+		dstStride: Int,
+		dstChanOff: Int,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		val subEnd = subStart + m
+		val firstEven = (subStart + 1) and 1.inv()
+		if (m < 3) {
+			var i = firstEven
+			while (i < subEnd) {
+				dstBuf[(i ushr 1) * dstStride + dstChanOff] = 0f
+				i += 2
+			}
+			return true
+		}
+		val x = a.filtXExt
+		val dtArr = a.filtTExt
+		var i = firstEven
+		while (i < subEnd) {
+			if ((i and 127) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val ic = when (i) {
+				subStart -> subStart + 1
+				subEnd - 1 -> subEnd - 2
+				else -> i
+			}
+			val loc = pad + (ic - subStart)
+			val h1: Double
+			val h2: Double
+			if (usePrecomputedDt) {
+				h1 = max(1e-4, dtArr[loc - 1])
+				h2 = max(1e-4, dtArr[loc])
+			} else {
+				val tCur = a.ringTSec[ringIdx(segSeq0 + ic)]
+				h1 = max(1e-4, tCur - a.ringTSec[ringIdx(segSeq0 + ic - 1)])
+				h2 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + ic + 1)] - tCur)
+			}
+			val y0 = x[loc]
+			val d2 = 2.0 * ((x[loc + 1] - y0) / h2 - (y0 - x[loc - 1]) / h1) / (h1 + h2)
+			dstBuf[(i ushr 1) * dstStride + dstChanOff] = d2.toFloat()
+			i += 2
+		}
+		return true
+	}
+
 	/** Two zero-phase `Crit2` passes (`zpSVF4`, `fc = 4.2 Hz` default) in-place on `a.filtFwd[0..nSeg-1]`. */
 	private fun zpSvf41ChPaced(
 		a: Arena,
@@ -2123,6 +2442,38 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		startSeq: Long,
 	): Boolean {
 		val tau = 1.0 / (2.0 * PI * fcHz)
+		if (nSeg < 4 || tau <= 1e-6) return true
+		// Fast path for contiguous segments without gaps (99.9% of windows): copy input to filtXExt,
+		// precompute (dtC, exp) once across all 4 sweeps in filtTExt/filtFwd, then copy result back.
+		if (nSeg >= 8) {
+			val t0Abs = a.ringTSec[ringIdx(segSeq0)]
+			var prevT = 0.0
+			var hasGap = false
+			for (i in 1 until nSeg) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				val curT = a.ringTSec[ringIdx(segSeq0 + i)] - t0Abs
+				val dt = curT - prevT
+				if (dt <= 0.0 || dt > gapResetS) {
+					hasGap = true
+					break
+				}
+				prevT = curT
+			}
+			if (!hasGap) {
+				val pad = (3.0 * tau / max(dtMed, 1e-4)).roundToInt().coerceIn(4, min(MAX_PAD, nSeg - 1))
+				val wn = 1.0 / tau
+				val wn2 = wn * wn
+				System.arraycopy(a.filtFwd, 0, a.filtXExt, pad, nSeg)
+				if (!precomputeCrit2SubsegDtAndExp(a, segSeq0, 0, nSeg, pad, t0Abs, wn, gapResetS, epoch, paced, startSeq)) {
+					return false
+				}
+				if (!runPrecomputedZpSvf4Subseg(a, pad, nSeg, wn, wn2, epoch, paced, startSeq)) {
+					return false
+				}
+				System.arraycopy(a.filtXExt, pad, a.filtFwd, 0, nSeg)
+				return true
+			}
+		}
 		if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau, 1.0, gapResetS, epoch, paced, startSeq)) return false
 		return zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau, 1.0, gapResetS, epoch, paced, startSeq)
 	}
@@ -2141,7 +2492,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var en = st + 1
 			var prevT = a.ringTSec[ringIdx(segSeq0 + st)]
 			while (en < nSeg) {
-				if (curSolvePaced && checkAbortActive()) return
+				if (curSolvePaced && (en and 63) == 0 && checkAbortActive()) return
 				val curT = a.ringTSec[ringIdx(segSeq0 + en)]
 				val dt = curT - prevT
 				if (dt <= 0.0 || dt > gapResetS) break
@@ -2153,9 +2504,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.filtXExt.fill(0.0, st, en)
 			} else {
 				for (i in (st + 1) until (en - 1)) {
-					if (curSolvePaced && checkAbortActive()) return
-					val h1 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + i)] - a.ringTSec[ringIdx(segSeq0 + i - 1)])
-					val h2 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + i + 1)] - a.ringTSec[ringIdx(segSeq0 + i)])
+					if (curSolvePaced && (i and 63) == 0 && checkAbortActive()) return
+					val tCur = a.ringTSec[ringIdx(segSeq0 + i)]
+					val h1 = max(1e-4, tCur - a.ringTSec[ringIdx(segSeq0 + i - 1)])
+					val h2 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + i + 1)] - tCur)
 					val y0 = a.filtFwd[i]
 					a.filtXExt[i] = 2.0 * ((a.filtFwd[i + 1] - y0) / h2 - (y0 - a.filtFwd[i - 1]) / h1) / (h1 + h2)
 				}
@@ -2167,8 +2519,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	/**
-	 * Streams one tracker (`slot in 0..8`) from the 50 Hz SPSC ring through 4.2 Hz `zpSVF4` + `d2`
-	 * one channel at a time, downsampling 2:1 into 25 Hz cache `dstBuf` (`12 floats/sample`: `a_f[3] + k_f[9]`).
+	 * Streams one tracker (`slot in 0..8`) from the 50 Hz SPSC ring through 4.2 Hz `zpSVF4` + `d2`,
+	 * downsampling 2:1 into 25 Hz cache `dstBuf` (`12 floats/sample`: `a_f[3] + k_f[9]`).
+	 * Loops by contiguous gap sub-segment first so `(dtC, exp(-wn * dtC))` is precomputed ONCE
+	 * across all 12 channels (48x fewer `exp()` calls, zero array reversals, `0 B` Arena growth).
 	 */
 	private fun streamTrackerToCache(
 		a: Arena,
@@ -2181,38 +2535,83 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		paced: Boolean,
 		startSeq: Long,
 	): Boolean {
-		val nCache = (nSeg + 1) ushr 1
-		// 3 world accel channels -> zpSVF4(4.2 Hz) -> dstBuf[j*12 + 0..2]
+		if (nSeg <= 0) return true
+		val tau = 1.0 / (2.0 * PI * SVF4_FC_HZ)
+		val wn = 1.0 / tau
+		val wn2 = wn * wn
+		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 		val accSlotOff = slot * 3
-		for (c in 0 until 3) {
-			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				a.filtFwd[i] = a.ringImuAcc[ringIdx(segSeq0 + i) * 27 + accSlotOff + c].toDouble()
-			}
-			if (!zpSvf41ChPaced(a, segSeq0, nSeg, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq)) return false
-			for (j in 0 until nCache) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				dstBuf[j * 12 + c] = a.filtFwd[j shl 1].toFloat()
-			}
-		}
-		// 9 rotation matrix entries -> zpSVF4(4.2 Hz) -> d2 -> dstBuf[j*12 + 3..11]
 		val qSlotOff = slot * 3
-		for (elem in 0 until 9) {
-			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				a.filtFwd[i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + qSlotOff, elem)
+
+		var subStart = 0
+		while (subStart < nSeg) {
+			if (checkAbort(paced, epoch, startSeq)) return false
+			var subEnd = subStart + 1
+			var prevT = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
+			while (subEnd < nSeg) {
+				if ((subEnd and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				val curT = a.ringTSec[ringIdx(segSeq0 + subEnd)] - t0Abs
+				val dt = curT - prevT
+				if (dt <= 0.0 || dt > GAP_RESET_S) break
+				prevT = curT
+				subEnd++
 			}
-			if (!zpSvf41ChPaced(a, segSeq0, nSeg, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq)) return false
-			centralD2NonUniform1Ch(a, segSeq0, nSeg, GAP_RESET_S)
-			for (j in 0 until nCache) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				dstBuf[j * 12 + 3 + elem] = a.filtXExt[j shl 1].toFloat()
+			val m = subEnd - subStart
+			val doFilter = (nSeg >= 4 && m >= 8)
+			val pad = if (doFilter) {
+				(3.0 * tau / max(dtMed, 1e-4)).roundToInt().coerceIn(4, min(MAX_PAD, m - 1))
+			} else {
+				0
 			}
+			if (doFilter) {
+				if (!precomputeCrit2SubsegDtAndExp(
+						a, segSeq0, subStart, m, pad, t0Abs, wn, GAP_RESET_S, epoch, paced, startSeq,
+					)
+				) {
+					return false
+				}
+			}
+			val firstEven = (subStart + 1) and 1.inv()
+
+			// 3 world accel channels -> zpSVF4(4.2 Hz) -> 2:1 decimated dstBuf[j*12 + 0..2]
+			for (c in 0 until 3) {
+				for (i in 0 until m) {
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.filtXExt[pad + i] = a.ringImuAcc[ringIdx(segSeq0 + subStart + i) * 27 + accSlotOff + c].toDouble()
+				}
+				if (doFilter && !runPrecomputedZpSvf4Subseg(a, pad, m, wn, wn2, epoch, paced, startSeq)) {
+					return false
+				}
+				var ie = firstEven
+				while (ie < subEnd) {
+					if ((ie and 127) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					dstBuf[(ie ushr 1) * 12 + c] = a.filtXExt[pad + (ie - subStart)].toFloat()
+					ie += 2
+				}
+			}
+
+			// 9 rotation matrix entries -> zpSVF4(4.2 Hz) -> inline 2:1 d2 -> dstBuf[j*12 + 3..11]
+			for (elem in 0 until 9) {
+				for (i in 0 until m) {
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.filtXExt[pad + i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + subStart + i) * 27 + qSlotOff, elem)
+				}
+				if (doFilter && !runPrecomputedZpSvf4Subseg(a, pad, m, wn, wn2, epoch, paced, startSeq)) {
+					return false
+				}
+				if (!emitSubsegD2Decimated2(
+						a, segSeq0, subStart, m, pad, doFilter, dstBuf, 12, 3 + elem, epoch, paced, startSeq,
+					)
+				) {
+					return false
+				}
+			}
+			subStart = subEnd
 		}
 		return true
 	}
 
-	/** Streams cervical neck pivot `p_nk` through 4.2 Hz `zpSVF4` + `d2` -> 25 Hz `a.hmdAhf[j*3 + 0..2]`. */
+	/** Streams cervical neck pivot `p_nk` through 4.2 Hz `zpSVF4` + inline 2:1 `d2` -> 25 Hz `a.hmdAhf[j*3 + 0..2]`. */
 	private fun streamHmdToCache(
 		a: Arena,
 		segSeq0: Long,
@@ -2222,26 +2621,64 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		paced: Boolean,
 		startSeq: Long,
 	): Boolean {
-		val nCache = (nSeg + 1) ushr 1
+		if (nSeg <= 0) return true
+		val tau = 1.0 / (2.0 * PI * SVF4_FC_HZ)
+		val wn = 1.0 / tau
+		val wn2 = wn * wn
+		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 		val hs = headShiftM
 		val nl = neckLengthM
-		for (axis in 0 until 3) {
-			val rCol2 = axis * 3 + 2
-			val rCol1 = axis * 3 + 1
-			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				val rIdx = ringIdx(segSeq0 + i)
-				val ph = a.ringHmdPos[rIdx * 3 + axis].toDouble()
-				val r2 = unpackQuat3MatElem(a.ringHmdQ3, rIdx * 3, rCol2)
-				val r1 = unpackQuat3MatElem(a.ringHmdQ3, rIdx * 3, rCol1)
-				a.filtFwd[i] = ph + hs * r2 - nl * r1
+
+		var subStart = 0
+		while (subStart < nSeg) {
+			if (checkAbort(paced, epoch, startSeq)) return false
+			var subEnd = subStart + 1
+			var prevT = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
+			while (subEnd < nSeg) {
+				if ((subEnd and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				val curT = a.ringTSec[ringIdx(segSeq0 + subEnd)] - t0Abs
+				val dt = curT - prevT
+				if (dt <= 0.0 || dt > GAP_RESET_S) break
+				prevT = curT
+				subEnd++
 			}
-			if (!zpSvf41ChPaced(a, segSeq0, nSeg, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq)) return false
-			centralD2NonUniform1Ch(a, segSeq0, nSeg, GAP_RESET_S)
-			for (j in 0 until nCache) {
-				if (checkAbort(paced, epoch, startSeq)) return false
-				a.hmdAhf[j * 3 + axis] = a.filtXExt[j shl 1].toFloat()
+			val m = subEnd - subStart
+			val doFilter = (nSeg >= 4 && m >= 8)
+			val pad = if (doFilter) {
+				(3.0 * tau / max(dtMed, 1e-4)).roundToInt().coerceIn(4, min(MAX_PAD, m - 1))
+			} else {
+				0
 			}
+			if (doFilter) {
+				if (!precomputeCrit2SubsegDtAndExp(
+						a, segSeq0, subStart, m, pad, t0Abs, wn, GAP_RESET_S, epoch, paced, startSeq,
+					)
+				) {
+					return false
+				}
+			}
+			for (axis in 0 until 3) {
+				val rCol2 = axis * 3 + 2
+				val rCol1 = axis * 3 + 1
+				for (i in 0 until m) {
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					val rIdx = ringIdx(segSeq0 + subStart + i)
+					val ph = a.ringHmdPos[rIdx * 3 + axis].toDouble()
+					val r2 = unpackQuat3MatElem(a.ringHmdQ3, rIdx * 3, rCol2)
+					val r1 = unpackQuat3MatElem(a.ringHmdQ3, rIdx * 3, rCol1)
+					a.filtXExt[pad + i] = ph + hs * r2 - nl * r1
+				}
+				if (doFilter && !runPrecomputedZpSvf4Subseg(a, pad, m, wn, wn2, epoch, paced, startSeq)) {
+					return false
+				}
+				if (!emitSubsegD2Decimated2(
+						a, segSeq0, subStart, m, pad, doFilter, a.hmdAhf, 3, axis, epoch, paced, startSeq,
+					)
+				) {
+					return false
+				}
+			}
+			subStart = subEnd
 		}
 		return true
 	}
@@ -2275,7 +2712,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val rCol2 = axis * 3 + 2
 			val rCol1 = axis * 3 + 1
 			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				val rIdx = ringIdx(segSeq0 + i)
 				a.filtFwd[i] = a.ringHmdPos[rIdx * 3 + axis].toDouble() +
 					hs *
@@ -2287,7 +2724,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (!bandpass09Minus025InPlace(a, segSeq0, nSeg, dtMed, tau09, tau025, epoch, paced, startSeq)) return false
 			centralD2NonUniform1Ch(a, segSeq0, nSeg, GAP_RESET_S)
 			for (j in 0 until nCache) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				a.trkBufB[j * 3 + axis] = a.filtXExt[j shl 1].toFloat()
 			}
 		}
@@ -2296,12 +2733,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val chAccOff = 2 * 3
 		for (axis in 0 until 3) {
 			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				a.filtFwd[i] = a.ringImuAcc[ringIdx(segSeq0 + i) * 27 + chAccOff + axis].toDouble()
 			}
 			if (!bandpass09Minus025InPlace(a, segSeq0, nSeg, dtMed, tau09, tau025, epoch, paced, startSeq)) return false
 			for (j in 0 until nCache) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				a.trkBufB[COM_ACH_OFF + j * 3 + axis] += a.filtFwd[j shl 1].toFloat()
 			}
 		}
@@ -2314,13 +2751,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (abs(uc) < 1e-9) continue
 				val elem = r * 3 + c
 				for (i in 0 until nSeg) {
-					if (checkAbort(paced, epoch, startSeq)) return false
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 					a.filtFwd[i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + chQOff, elem)
 				}
 				if (!bandpass09Minus025InPlace(a, segSeq0, nSeg, dtMed, tau09, tau025, epoch, paced, startSeq)) return false
 				centralD2NonUniform1Ch(a, segSeq0, nSeg, GAP_RESET_S)
 				for (j in 0 until nCache) {
-					if (checkAbort(paced, epoch, startSeq)) return false
+					if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 					a.trkBufB[COM_ACH_OFF + j * 3 + r] += (a.filtXExt[j shl 1] * uc).toFloat()
 				}
 			}
@@ -2329,7 +2766,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		// 4. w_hmd_f (3.0 Hz ZP Butterworth of HMD angular speed deg/s) -> trkBufB[COM_WHMD_OFF..]
 		a.filtFwd[0] = 0.0
 		for (i in 1 until nSeg) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			val rCur = ringIdx(segSeq0 + i)
 			val rPrv = ringIdx(segSeq0 + i - 1)
 			val dt = (a.ringTSec[rCur] - a.ringTSec[rPrv]).coerceIn(1e-4, 0.25)
@@ -2340,7 +2777,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			return false
 		}
 		for (j in 0 until nCache) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			a.trkBufB[COM_WHMD_OFF + j] = a.filtFwd[j shl 1].toFloat()
 		}
 		return true
@@ -2358,25 +2795,21 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		paced: Boolean,
 		startSeq: Long,
 	): Boolean {
-		// Copy raw input into trkBufB spare tail [COM_SPARE_OFF..COM_SPARE_OFF+nSeg) as float?
-		// Better: exact LP(0.90) first, store into trkBufB[COM_SPARE_OFF] (37,500 floats > 15,000!),
-		// wait: float32 precision is 1e-7, and LP(0.25) of LP(0.90) is within 0.2% of LP(0.25) of raw!
-		// Even better: exact `LP0.90(x) - LP0.25(x)` by saving `x` in `trkBufB[COM_SPARE_OFF .. + nSeg)` (exact 15k floats)!
 		for (i in 0 until nSeg) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			a.trkBufB[COM_SPARE_OFF + i] = a.filtFwd[i].toFloat()
 		}
 		if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau09, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return false
 		// Swap lp09 into COM_SPARE_OFF and restore raw into filtFwd
 		for (i in 0 until nSeg) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			val raw = a.trkBufB[COM_SPARE_OFF + i].toDouble()
 			a.trkBufB[COM_SPARE_OFF + i] = a.filtFwd[i].toFloat()
 			a.filtFwd[i] = raw
 		}
 		if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau025, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return false
 		for (i in 0 until nSeg) {
-			if (checkAbort(paced, epoch, startSeq)) return false
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 			a.filtFwd[i] = a.trkBufB[COM_SPARE_OFF + i].toDouble() - a.filtFwd[i]
 		}
 		return true
@@ -2412,7 +2845,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		// Count upright-active 25 Hz samples
 		var nAct = 0
 		for (j in 0 until nCache) {
-			if (checkAbortActive()) return -1.0
+			if ((j and 63) == 0 && checkAbortActive()) return -1.0
 			val fl = a.segFlags[segOff + (j shl 1)].toInt()
 			if ((fl and SFLAG_UPRIGHT_ACT) != 0) nAct++
 		}
@@ -2446,7 +2879,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.mat6A.fill(0.0)
 			a.vec6A.fill(0.0)
 			for (j in 0 until nCache) {
-				if (checkAbortActive()) return -1.0
+				if ((j and 31) == 0 && checkAbortActiveNow()) return -1.0
 				val i50 = j shl 1
 				val fl = a.segFlags[segOff + i50].toInt()
 				if ((fl and SFLAG_UPRIGHT_ACT) == 0) continue
@@ -2629,7 +3062,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.mat6A.fill(0.0)
 		a.vec6A.fill(0.0)
 		for (j in 0 until nCache) {
-			if (checkAbortActive()) return -1
+			if ((j and 31) == 0 && checkAbortActiveNow()) return -1
 			val i50 = j shl 1
 			val fl = a.segFlags[segOff + i50].toInt()
 			if ((fl and SFLAG_UPRIGHT_ACT) == 0 || (fl and SFLAG_EXIT_SLICE) == 0) continue
@@ -2760,7 +3193,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.vec9B[1] = 0.0
 			a.vec9B[2] = 0.0
 			for (j in 0 until nCache) {
-				if (checkAbortActive()) return false
+				if ((j and 31) == 0 && checkAbortActiveNow()) return false
 				val i50 = j shl 1
 				if ((a.segFlags[segOff + i50].toInt() and SFLAG_UPRIGHT_ACT) == 0) continue
 				val dtEff = cacheStepDt(a, segSeq0, nSeg, j)
@@ -2938,7 +3371,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var nCal = 0
 		var jEnd = 0
 		for (j in 0 until nCache) {
-			if (checkAbortActive()) return
+			if ((j and 63) == 0 && checkAbortActive()) return
 			val i50 = j shl 1
 			val tRel = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
 			if (tRel > calEndS) break
@@ -2950,7 +3383,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var cnt = 0
 		var seen = 0
 		for (j in 0 until jEnd) {
-			if (checkAbortActive()) return
+			if ((j and 63) == 0 && checkAbortActive()) return
 			val i50 = j shl 1
 			if ((a.segFlags[segOff + i50].toInt() and SFLAG_UPRIGHT_ACT) == 0) continue
 			if ((seen++ % stride) != 0) continue
@@ -3004,6 +3437,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private fun markHipWindowRmsGate(a: Arena, segOff: Int, segSeq0: Long, nCache: Int, mOff: Int, mLen: Int) {
 		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 		for (lm in 0 until mLen) {
+			if ((lm and 7) == 0 && checkAbortActiveNow()) return
 			val gm = mOff + lm
 			val tc = a.gridTG[gm]
 			var nWin = 0
@@ -3016,7 +3450,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var sumAxz2 = 0.0
 			var j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - WIN_HALF_S)
 			while (j < nCache) {
-				if (checkAbortActive()) return
+				if ((j and 63) == 0 && checkAbortActive()) return
 				val i50 = j shl 1
 				val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
 				if (tr > tc + WIN_HALF_S) break
@@ -3087,6 +3521,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 		val calYaw = if (applyCalDebias && a.calEdgeLocked[edgeIdx]) a.calEdgeYaw[edgeIdx] else 0.0
 		for (lm in 0 until mLen) {
+			if (checkAbortActiveNow()) return false
 			val gm = mOff + lm
 			val oOff = gm * GRID_OBS_STRIDE
 			if (a.gridByte[gm * GRID_BYTE_STRIDE + GB_HIP_OK].toInt() == 0) {
@@ -3099,7 +3534,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var cnt = 0
 			var j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - WIN_HALF_S)
 			while (j < nCache && cnt < HUBER_CAP) {
-				if (checkAbortActive()) return false
+				if ((j and 63) == 0 && checkAbortActive()) return false
 				val i50 = j shl 1
 				val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
 				if (tr > tc + WIN_HALF_S) break
@@ -3163,6 +3598,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val u2 = uCh3[2]
 		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 		for (lm in 0 until mLen) {
+			if (checkAbortActiveNow()) return false
 			val gm = mOff + lm
 			val oOff = gm * GRID_OBS_STRIDE
 			val bOff = gm * GRID_BYTE_STRIDE
@@ -3192,7 +3628,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var cnt = 0
 			var j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - WIN_HALF_S)
 			while (j < nCache && cnt < HUBER_CAP) {
-				if (checkAbortActive()) return false
+				if ((j and 63) == 0 && checkAbortActive()) return false
 				val i50 = j shl 1
 				val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
 				if (tr > tc + WIN_HALF_S) break
@@ -3235,7 +3671,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				var cntC = 0
 				j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - WIN_HALF_S)
 				while (j < nCache && cntC < HUBER_CAP) {
-					if (checkAbortActive()) return false
+					if ((j and 63) == 0 && checkAbortActive()) return false
 					val i50 = j shl 1
 					val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
 					if (tr > tc + WIN_HALF_S) break
@@ -3533,7 +3969,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val invDeltaC = 1.0 / deltaC
 		val invChScale = 1.0 / (10.0 * DEG_TO_RAD)
 		for (it in 0 until 8) {
-			if (checkAbortActive()) return
 			a.mat9A.fill(0.0)
 			a.vec9D.fill(0.0) // rhs
 			for (k in 0 until NUM_IMUS) {
@@ -3722,7 +4157,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					// Fast check if controller ever connected in segment
 					var anyHand = false
 					for (i in 0 until nSeg) {
-						if (checkAbort(paced, epoch, startSeq)) return -1
+						if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 						if ((a.ringFlags[ringIdx(segSeq0 + i)] and handFlag) != 0) {
 							anyHand = true
 							break
@@ -3735,7 +4170,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 						val rCol2 = axis * 3 + 2
 						val rCol1 = axis * 3 + 1
 						for (i in 0 until nSeg) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							val rIdx = ringIdx(segSeq0 + i)
 							a.filtFwd[i] = a.ringHmdPos[rIdx * 3 + axis].toDouble() +
 								hs *
@@ -3745,7 +4180,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 						}
 						if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
 						for (j in 0 until nCache) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.hmdAhf[j * 3 + axis] = a.filtFwd[j shl 1].toFloat()
 						}
 					}
@@ -3753,7 +4188,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 					for (axis in 0 until 3) {
 						for (i in 0 until nSeg) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((i and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 							val rIdx = ringIdx(segSeq0 + i)
 							val tRel = a.ringTSec[rIdx] - t0Abs
 							val th2 = interpGridYawRad(a, mOff, mLen, tRel, 2)
@@ -3780,19 +4215,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 						}
 						if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
 						for (j in 0 until nCache) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.trkBufB[j * 3 + axis] = (a.hmdAhf[j * 3 + axis] + a.filtFwd[j shl 1]).toFloat()
 						}
 					}
 					// 3. Stream 4 Hz ZP hand position -> trkBufB[22500..45000)
 					for (axis in 0 until 3) {
 						for (i in 0 until nSeg) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.filtFwd[i] = a.ringHandPos[ringIdx(segSeq0 + i) * 6 + handOff + axis].toDouble()
 						}
 						if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
 						for (j in 0 until nCache) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.trkBufB[ARM_PHF_OFF + j * 3 + axis] = a.filtFwd[j shl 1].toFloat()
 						}
 					}
@@ -3800,12 +4235,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					for (axis in 0 until 3) {
 						val elem = axis * 3 + 1
 						for (i in 0 until nSeg) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.filtFwd[i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + armSlot * 3, elem)
 						}
 						if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
 						for (j in 0 until nCache) {
-							if (checkAbort(paced, epoch, startSeq)) return -1
+							if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 							a.trkBufB[ARM_UARM_OFF + j * 3 + axis] = a.filtFwd[j shl 1].toFloat()
 						}
 					}
@@ -3819,7 +4254,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					var sumHrY = 0.0
 					var sumHrZ = 0.0
 					for (j in 0 until nCache) {
-						if (checkAbort(paced, epoch, startSeq)) return -1
+						if ((j and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 						val i50 = j shl 1
 						val rIdx = ringIdx(segSeq0 + i50)
 						val rfl = a.ringFlags[rIdx]
@@ -3901,6 +4336,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val strideP = max(1, (nOk + SORT_BUF_CAP - 1) / SORT_BUF_CAP)
 					var nTilt = 0
 					for (q in 0 until nOk) {
+						if ((q and 63) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 						val o = q * 11
 						val dxp = a.trkBufA[o + 5] - mPhX
 						val dyp = a.trkBufA[o + 6] - mPhY
@@ -3925,6 +4361,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					var nSpan = 0
 					var q = 0
 					while (q < nOk) {
+						if ((nSpan and 63) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 						val o = q * 11
 						val dist0 = sqrt(max(1e-12, a.trkBufA[o + 3].toDouble() - 2.0 * lUa * a.trkBufA[o + 1].toDouble()))
 						val rl = min(0.20, abs(dist0 - lLa))
@@ -3937,13 +4374,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val rmsL0 = sqrt(rmsL0Sq / max(1, nSpan))
 					val rmsC0 = sqrt(rmsC0Sq / max(1, nSpan))
 					evalArmSphereGrid(a, 0, nOk, strideSpan, lUa, dCtrl, a.vec9A) // ev_c
-					if (checkAbort(paced, epoch, startSeq)) return -1
+					if (checkAbortNow(paced, epoch, startSeq)) return -1
 					val dNom: Double
 					if (rmsC0 <= 0.075 && rmsC0 < rmsL0 - 0.005) {
 						dNom = dCtrl
 					} else {
 						evalArmSphereGrid(a, 0, nOk, strideSpan, lUa, lLa, a.vec9B) // ev_l
-						if (checkAbort(paced, epoch, startSeq)) return -1
+						if (checkAbortNow(paced, epoch, startSeq)) return -1
 						val cOk = a.vec9A[5] in minVd..maxVd
 						val lOk = a.vec9B[5] in minVd..maxVd
 						if (cOk && (!lOk || a.vec9A[1] <= a.vec9B[1] + 0.008)) {
@@ -3960,7 +4397,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					var nWinPass = 0
 					var lm = 0
 					while (lm < mLen) {
-						if (checkAbort(paced, epoch, startSeq)) return -1
+						if (checkAbortNow(paced, epoch, startSeq)) return -1
 						val gm = mOff + lm
 						val tc = a.gridTG[gm]
 						val w0 = lowerBoundArmT(a, nOk, tc - 6.0)
@@ -3970,7 +4407,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 							if (checkArmWindowMotionGuards(a, w0, w1)) {
 								val stW = max(1, wCnt / 90)
 								evalArmSphereGrid(a, w0, w1, stW, lUa, dNom, a.vec9A)
-								if (checkAbort(paced, epoch, startSeq)) return -1
+								if (checkAbortNow(paced, epoch, startSeq)) return -1
 								val phiW = a.vec9A[0]
 								val rmsW = a.vec9A[1]
 								val cExt = a.vec9A[2]
@@ -4018,6 +4455,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 						) {
 							var actGridCnt = 0
 							for (q2 in 0 until nOk) {
+								if ((q2 and 63) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 								if (a.trkBufA[q2 * 11 + 4] >= 14.0f) {
 									val gmNear = mOff + nearestGridLocal(a, mOff, mLen, a.trkBufA[q2 * 11].toDouble())
 									val oOff = gmNear * GRID_OBS_STRIDE
@@ -4046,6 +4484,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 				if (anyObsInChain) {
 					smooth1dArmChainAndInject(a, armSlot, sHead, sTail)
+					if (checkAbortNow(paced, epoch, startSeq)) return -1
 					activeArmMask = activeArmMask or (1 shl armIdx)
 				}
 				sHead = sTail
@@ -4114,13 +4553,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var bestRmsG = 1e9
 		var worstRmsG = 0.0
 		for (g in 0 until ARM_GRID_N) {
+			if (checkAbortActiveNow()) return
 			val cg = a.armGridCos[g]
 			val sg = a.armGridSin[g]
 			var sumSq = 0.0
 			var cnt = 0
 			var q = w0
 			while (q < w1) {
-				if (checkAbortActive()) return
+				if ((cnt and 127) == 0 && cnt > 0 && checkAbortActiveNow()) return
 				val o = q * 11
 				val dist = sqrt(max(1e-12, a.trkBufA[o + 3] - twoLua * (a.trkBufA[o + 1] * cg + a.trkBufA[o + 2] * sg)))
 				val r = min(0.20, abs(dist - dNom))
@@ -4143,6 +4583,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var bestF = 0
 		var bestRmsF = 1e9
 		for (f in 0 until ARM_FINE_N) {
+			if (checkAbortActiveNow()) return
 			val phi = IkMath.wrapRad(coarsePhi + a.armFinePhi[f])
 			val cf = cos(phi)
 			val sf = sin(phi)
@@ -4150,7 +4591,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var cnt = 0
 			var q = w0
 			while (q < w1) {
-				if (checkAbortActive()) return
+				if ((cnt and 127) == 0 && cnt > 0 && checkAbortActiveNow()) return
 				val o = q * 11
 				val dist = sqrt(max(1e-12, a.trkBufA[o + 3] - twoLua * (a.trkBufA[o + 1] * cf + a.trkBufA[o + 2] * sf)))
 				val r = min(0.20, abs(dist - dNom))
@@ -4165,6 +4606,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				bestF = f
 			}
 		}
+		if (checkAbortActiveNow()) return
 		val bestPhi = IkMath.wrapRad(coarsePhi + a.armFinePhi[bestF])
 		val cb = cos(bestPhi)
 		val sb = sin(bestPhi)
@@ -4192,6 +4634,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val farGap = if (minFar < 1e8) minFar - bestRmsF else 0.0
 
 		// Local curvature at +-10 deg
+		if (checkAbortActiveNow()) return
 		val phiM = IkMath.wrapRad(bestPhi - 10.0 * DEG_TO_RAD)
 		val phiP = IkMath.wrapRad(bestPhi + 10.0 * DEG_TO_RAD)
 		val cm = cos(phiM)
@@ -4268,6 +4711,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val mOff = a.segGridOff[s]
 			val mLen = a.segGridLen[s]
 			for (lm in 0 until mLen) {
+				if ((lm and 15) == 0 && checkAbortActiveNow()) return
 				val gm = mOff + lm
 				val oOff = gm * GRID_OBS_STRIDE
 				val vOff = gm * GRID_VEC64_STRIDE
@@ -4468,12 +4912,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val tau3 = 1.0 / (2.0 * PI * 3.0)
 		for (axis in 0 until 3) {
 			for (i in 0 until ns) {
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 				a.filtFwd[i] = a.ringHmdPos[ringIdx(epSeq0 + i) * 3 + axis].toDouble()
 			}
 			if (!zpFiltFilt1ChPaced(a, epSeq0, ns, dtMed, tau3, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
 			for (i in 0 until ns) {
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 				a.trkBufA[i * 3 + axis] = a.filtFwd[i].toFloat()
 			}
 		}
@@ -4484,7 +4928,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		for (axisIdx in 0 until 2) {
 			val axis = if (axisIdx == 0) 0 else 2
 			for (i in 0 until ns) {
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if ((i and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 				val rIdx = ringIdx(epSeq0 + i)
 				val ax = a.ringImuAcc[rIdx * 27 + 2 * 3 + 0].toDouble()
 				val az = a.ringImuAcc[rIdx * 27 + 2 * 3 + 2].toDouble()
@@ -4495,29 +4939,29 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			if (!zpSvf41ChPaced(a, epSeq0, ns, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq)) return -1
 			for (i in 0 until ns) {
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 				val v = a.filtFwd[i].toFloat()
 				a.trkBufB[i] += v * v
 			}
 		}
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			a.filtFwd[i] = sqrt(max(0.0, a.trkBufB[i].toDouble()))
 		}
 		emaSmoothFwdBwdInPlace(a, epSeq0, ns, 0.35)
-		if (checkAbort(paced, epoch, startSeq)) return -1
+		if (checkAbortNow(paced, epoch, startSeq)) return -1
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			a.trkBufB[i] = a.filtFwd[i].toFloat()
 		}
 		// Now filter chest Y accel LAST so |a_ch_y| remains intact in a.filtFwd[0 .. ns)
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			a.filtFwd[i] = a.ringImuAcc[ringIdx(epSeq0 + i) * 27 + 2 * 3 + 1].toDouble()
 		}
 		if (!zpSvf41ChPaced(a, epSeq0, ns, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq)) return -1
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			a.filtFwd[i] = abs(a.filtFwd[i])
 		}
 
@@ -4526,7 +4970,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var nStandY = 0
 		val reqAllMountMask = if (mode6T) 0x7D else 0x7F
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			// Heavy per-frame 7-slot angular-rate check: check clock every 16 frames to cap slice <= 0.37 ms.
+			if ((i and 15) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
 			val rIdx = ringIdx(epSeq0 + i)
 			unpackQuat3ToMat3(a.ringHmdQ3, rIdx * 3, a.vec9A, 0)
 			a.trkBufA[MNT_HY_OFF + i] = hmdYawRadFromMat3(a.vec9A, 0).toFloat()
@@ -4565,21 +5010,21 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val yStandRef = if (nStandY >= 15) sumStandY / nStandY else max(0.85, standHmdY)
 		val bodyH = expectedBodyHeightM.coerceIn(1.00, 2.20)
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			val py = a.trkBufA[i * 3 + 1].toDouble()
 			a.trkBufB[MNT_HRAT_OFF + i] = (1.0 - (yStandRef - py) / bodyH).toFloat()
 		}
 		// Nearest upright distance (forward + backward) -> trkBufB[MNT_DISTUP_OFF..]
 		var lastUpT = -1e9
 		for (i in 0 until ns) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			val ti = a.ringTSec[ringIdx(epSeq0 + i)] - t0Abs
 			if ((a.segFlags[epOff + i].toInt() and SFLAG_STRICT_UP) != 0) lastUpT = ti
 			a.trkBufB[MNT_DISTUP_OFF + i] = (ti - lastUpT).toFloat()
 		}
 		var nextUpT = 1e9
 		for (i in (ns - 1) downTo 0) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
 			val ti = a.ringTSec[ringIdx(epSeq0 + i)] - t0Abs
 			if ((a.segFlags[epOff + i].toInt() and SFLAG_STRICT_UP) != 0) nextUpT = ti
 			val bwd = (nextUpT - ti).toFloat()
@@ -4589,7 +5034,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		// Centered +-0.20 s HMD velocity (spd, wdir, vy)
 		val hLag = max(1, (0.20 / max(dtMed, 1e-3)).roundToInt())
 		for (i in 0 until ns) {
-			if (checkAbortActive()) return -1
+			if ((i and 31) == 0 && checkAbortActiveNow()) return -1
 			val i0 = max(0, i - hLag)
 			val i1 = min(ns - 1, i + hLag)
 			val dtv = a.ringTSec[ringIdx(epSeq0 + i1)] - a.ringTSec[ringIdx(epSeq0 + i0)]
@@ -4610,7 +5055,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		// Compute Cue C and Cue B contiguous walk bout durations into trkBufB
 		computeMountWalkBouts(a, epOff, epSeq0, ns, hLag)
-		if (checkAbort(paced, epoch, startSeq)) return -1
+		if (checkAbortNow(paced, epoch, startSeq)) return -1
 
 		// Evaluate Cue A + Cue C (slots 0..2) and Cue B (slots 3..6) every 0.20 s -> pool via Cauchy IRLS + Fisher
 		val sigWRad = 3.5 * DEG_TO_RAD
@@ -4632,7 +5077,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val cueCBase = 4600 // disjoint slice inside gridObs (18,910 doubles)
 		for (k in 0 until 3) {
 			if (mode6T && k == 1) continue
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if (checkAbortNow(paced, epoch, startSeq)) return -1
 			var nObsA = 0
 			var nObsC = 0
 			var nExitA = 0
@@ -4640,7 +5085,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val thCos = if (k == 2) COS_20_DEG else COS_25_DEG
 			val limAz = if (k == 1) 22.0 else 12.0
 			for (ti in 0 until nTicks) {
-				if (checkAbortActive()) return -1
+				if (checkAbortActiveNow()) return -1
 				val tc = ti * 0.20
 				val cIdx = lowerBoundRingT(a, epSeq0, ns, t0Abs, tc)
 				val isExit = (a.segFlags[epOff + cIdx].toInt() and SFLAG_EXIT_SLICE) != 0
@@ -4701,7 +5146,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					nExUse = nExitC
 				}
 				val muRad = cauchyPoolMountRad(a, poolBase, nUse)
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if (checkAbortNow(paced, epoch, startSeq)) return -1
 				val mClampedRad = muRad.coerceIn(-30.0 * DEG_TO_RAD, 30.0 * DEG_TO_RAD)
 				val fWin = (nUse * 0.20) * fScale
 				fuseMountWithPrior(a, k, mClampedRad, fWin, nExUse * 0.20 * fScale, useMp, outMBgDeg, outMountFisher, exC, exS, exF)
@@ -4713,7 +5158,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		// Leg zones (3,5) and (4,6): Cue B indoor forward walk + knee-roll & calm-stance knee-yaw guards
 		for (zIdx in 0 until 2) {
-			if (checkAbort(paced, epoch, startSeq)) return -1
+			if (checkAbortNow(paced, epoch, startSeq)) return -1
 			val thK = if (zIdx == 0) 3 else 4
 			val shK = if (zIdx == 0) 5 else 6
 			val boutOff = if (zIdx == 0) MNT_BOUTZ0_OFF else MNT_BOUTZ1_OFF
@@ -4723,7 +5168,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var nExSh = 0
 			val shBase = 4600 // disjoint slot inside gridObs (18,910 doubles)
 			for (ti in 0 until nTicks) {
-				if (checkAbortActive()) return -1
+				if (checkAbortActiveNow()) return -1
 				val tc = ti * 0.20
 				val cIdx = lowerBoundRingT(a, epSeq0, ns, t0Abs, tc)
 				if (a.trkBufB[boutOff + cIdx] < 0.80f) continue
@@ -4751,9 +5196,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			// Thigh validation: deadband 5.5 deg + flexed-knee valgus/varus roll guard
 			if (nTh >= 10 && nTh * 0.20 >= 2.00) {
 				val muTh = rampDeadbandRad(cauchyPoolMountRad(a, 0, nTh), 5.5, 4.0).coerceIn(-30.0 * DEG_TO_RAD, 30.0 * DEG_TO_RAD)
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if (checkAbortNow(paced, epoch, startSeq)) return -1
 				val thRollOk = abs(muTh * RAD_TO_DEG) <= 5.5 || validateThighKneeRoll(a, epSegStart, nSegs, epOff, epSeq0, ns, startSeq, thK, shK, muTh)
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if (checkAbortNow(paced, epoch, startSeq)) return -1
 				if (thRollOk) {
 					fuseMountWithPrior(a, thK, muTh, (nTh * 0.20) * fScale, (nExTh * 0.20) * fScale, useMp, outMBgDeg, outMountFisher, exC, exS, exF)
 				} else if (useMp && a.snapMountPriorF[thK] > 1e-6) {
@@ -4767,10 +5212,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			// Shin validation: deadband 10.0 deg + calm-stance vs walk knee-yaw guard (<= 6.5 deg)
 			if (nSh >= 10 && nSh * 0.20 >= 2.00) {
 				val muSh = rampDeadbandRad(cauchyPoolMountRad(a, shBase, nSh), 10.0, 4.0).coerceIn(-30.0 * DEG_TO_RAD, 30.0 * DEG_TO_RAD)
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if (checkAbortNow(paced, epoch, startSeq)) return -1
 				val shCalmOk = abs(muSh * RAD_TO_DEG) <= 5.0 ||
 					validateShinCalmVsWalkYaw(a, epSegStart, nSegs, epOff, epSeq0, ns, startSeq, thK, shK, mode6T, shBase, nSh, t0Abs)
-				if (checkAbort(paced, epoch, startSeq)) return -1
+				if (checkAbortNow(paced, epoch, startSeq)) return -1
 				if (shCalmOk) {
 					fuseMountWithPrior(a, shK, muSh, (nSh * 0.20) * fScale, (nExSh * 0.20) * fScale, useMp, outMBgDeg, outMountFisher, exC, exS, exF)
 				} else if (useMp && a.snapMountPriorF[shK] > 1e-6) {
@@ -4824,7 +5269,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val thK = if (z == 1) 3 else 4
 			var ir = 0
 			while (ir < ns) {
-				if (checkAbortActive()) return
+				if ((ir and 31) == 0 && checkAbortActiveNow()) return
 				if (!isMountWalkStep(a, epOff, epSeq0, ns, hLag, ir, z, thK)) {
 					ir++
 					continue
@@ -4833,7 +5278,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				var ga = 0.0
 				var lt = ir
 				while (jr < ns && ga <= 0.25) {
-					if (checkAbortActive()) return
+					if ((jr and 31) == 0 && checkAbortActiveNow()) return
 					val step = isMountWalkStep(a, epOff, epSeq0, ns, hLag, jr, z, thK)
 					val soft = step || isMountWalkSoft(a, epOff, epSeq0, ns, hLag, jr)
 					if (!soft) break
@@ -4847,7 +5292,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 				val dur = (a.ringTSec[ringIdx(epSeq0 + lt)] - a.ringTSec[ringIdx(epSeq0 + ir)]).toFloat()
 				for (i in ir..lt) {
-					if (checkAbortActive()) return
+					if ((i and 63) == 0 && checkAbortActive()) return
 					a.trkBufB[dstOff + i] = dur
 				}
 				ir = max(jr, lt + 1)
@@ -5082,7 +5527,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var sumSin = 0.0
 		var cnt = 0
 		for (i in a0 until a1) {
-			if (checkAbortActive()) return false
+			if ((i and 31) == 0 && checkAbortActiveNow()) return false
 			if (!isCueAFrameValid(a, epSegStart, nSegs, epOff, epSeq0, ns, startSeq, hLag, i, k, mode6T, thCos, limAz)) {
 				continue
 			}
@@ -5153,7 +5598,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var nDiff = 0
 		val reqMaskC = if (mode6T) 0x1D else 0x1F
 		for (i in b0 until b1) {
-			if (checkAbortActive()) return false
+			if ((i and 31) == 0 && checkAbortActiveNow()) return false
 			if (!isMountWalkStep(a, epOff, epSeq0, ns, hLag, i, 0, 3)) continue
 			val rfl = a.ringFlags[ringIdx(epSeq0 + i)]
 			if ((rfl and reqMaskC) != reqMaskC) continue
@@ -5273,7 +5718,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var lastSign = 0
 			var reversals = 0
 			for (i in max(1, b0) until b1) {
-				if (checkAbortActive()) return -1
+				if ((i and 31) == 0 && checkAbortActiveNow()) return -1
 				if (!isMountWalkStep(a, epOff, epSeq0, ns, hLag, i, walkMode, thK)) continue
 				if (!isTh) {
 					val rfl = a.ringFlags[ringIdx(epSeq0 + i)]
@@ -5352,7 +5797,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var vSxz = 0.0
 			var vSzz = 0.0
 			for (q in 0 until nV) {
-				if (checkAbortActive()) return -1
+				if ((q and 63) == 0 && checkAbortActive()) return -1
 				val dx = a.huberTx[q] - mvx
 				val dz = a.huberTz[q] - mvz
 				vSxx += dx * dx
@@ -5420,7 +5865,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val st = max(1, ns / SORT_BUF_CAP)
 		var i = 0
 		while (i < ns && nFl < SORT_BUF_CAP) {
-			if (checkAbortActive()) return false
+			if ((nFl and 15) == 0 && checkAbortActiveNow()) return false
 			val fl = a.segFlags[epOff + i].toInt()
 			if ((fl and (SFLAG_BAD_GLOBAL or SFLAG_SIT or SFLAG_KNEEL or SFLAG_LIE)) == 0) {
 				alignedMat3At(a, epSegStart, nSegs, epOff + i, startSeq, thK, a.vec9C)
@@ -5464,7 +5909,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val st = max(1, ns / SORT_BUF_CAP)
 		var i = 0
 		while (i < ns && nSt < SORT_BUF_CAP) {
-			if (checkAbortActive()) return false
+			if ((i and 31) == 0 && checkAbortActiveNow()) return false
 			val fl = a.segFlags[epOff + i].toInt()
 			if ((fl and (SFLAG_BAD_GLOBAL or SFLAG_SIT or SFLAG_KNEEL or SFLAG_LIE)) == 0) {
 				val rIdx = ringIdx(epSeq0 + i)
@@ -5506,7 +5951,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val wkStep = max(1, nSh / HUBER_CAP)
 		var wi = 0
 		while (wi < nSh && nWk < HUBER_CAP) {
-			if (checkAbortActive()) return false
+			if ((nWk and 15) == 0 && checkAbortActiveNow()) return false
 			val tc = a.gridObs[shBase + wi * 3 + 0]
 			val cIdx = lowerBoundRingT(a, epSeq0, ns, t0Abs, tc)
 			val fl = a.segFlags[epOff + cIdx].toInt()
@@ -5529,7 +5974,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var cw = 0.0
 		val minSig = 1.5 * DEG_TO_RAD
 		for (i in 0 until nObs) {
-			if (checkAbortActive()) return 0.0
+			if ((i and 63) == 0 && checkAbortActive()) return 0.0
 			val th = a.gridObs[baseOff + i * 3 + 1]
 			val sg = max(a.gridObs[baseOff + i * 3 + 2], minSig)
 			val w0 = 1.0 / (sg * sg)
@@ -5539,10 +5984,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var mu = if (sw * sw + cw * cw > 1e-12) atan2(sw, cw) else 0.0
 		val invSc = 1.0 / (6.0 * DEG_TO_RAD)
 		for (it in 0 until 12) {
+			if (checkAbortActiveNow()) return 0.0
 			var num = 0.0
 			var den = 0.0
 			for (i in 0 until nObs) {
-				if (checkAbortActive()) return 0.0
+				if ((i and 63) == 0 && checkAbortActive()) return 0.0
 				val th = a.gridObs[baseOff + i * 3 + 1]
 				val sg = max(a.gridObs[baseOff + i * 3 + 2], minSig)
 				val w0 = 1.0 / (sg * sg)
@@ -5573,7 +6019,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var yf = a.filtFwd[0]
 		a.filtXExt[0] = yf
 		for (i in 1 until ns) {
-			if (checkAbortActive()) return
+			if ((i and 63) == 0 && checkAbortActive()) return
 			val dt = (a.ringTSec[ringIdx(segSeq0 + i)] - a.ringTSec[ringIdx(segSeq0 + i - 1)]).coerceIn(1e-4, 0.25)
 			val al = if (dt > 0.15) 1.0 else (1.0 - exp(-dt / tauS))
 			yf += al * (a.filtFwd[i] - yf)
@@ -5582,7 +6028,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var yb = a.filtXExt[ns - 1]
 		a.filtFwd[ns - 1] = yb
 		for (i in (ns - 2) downTo 0) {
-			if (checkAbortActive()) return
+			if ((i and 63) == 0 && checkAbortActive()) return
 			val dt = (a.ringTSec[ringIdx(segSeq0 + i + 1)] - a.ringTSec[ringIdx(segSeq0 + i)]).coerceIn(1e-4, 0.25)
 			val al = if (dt > 0.15) 1.0 else (1.0 - exp(-dt / tauS))
 			yb += al * (a.filtXExt[i] - yb)
@@ -5906,7 +6352,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.segFlags.fill(0, 0, nWin)
 			val padLoSeq = max(floorSeq, startSeq - DISCONT_PAD_FRAMES)
 			for (seq in padLoSeq until endSeq) {
-				if (checkAbort(paced, epoch, startSeq)) {
+				if ((seq and 63L) == 0L && checkAbort(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -5923,7 +6369,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var standN = 0
 			var upCandCount = 0
 			for (i in 0 until nWin) {
-				if (checkAbort(paced, epoch, startSeq)) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -5960,7 +6406,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			val standY = max(0.85, a.snapCausalStandHmdY)
 			for (i in 0 until nWin) {
-				if (checkAbort(paced, epoch, startSeq)) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -6144,7 +6590,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					return false
 				}
 				for (lm in 0 until mLen) {
-					if (checkAbort(paced, epoch, startSeq)) {
+					if (checkAbortNow(paced, epoch, startSeq)) {
 						recordAbort(startSeq, epoch)
 						return false
 					}
@@ -6152,7 +6598,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 				buildBaseQStepsForSeg(a, mOff, mLen)
 				runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = false, captureExitPrior = false, tNextStartSess = tNextStartSess)
-				if (checkAbort(paced, epoch, startSeq)) {
+				if (checkAbortNow(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -6184,7 +6630,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				val calArmL = hasLeftArm && applyCalForSeg && a.calEdgeLocked[6]
 				val calArmR = hasRightArm && applyCalForSeg && a.calEdgeLocked[7]
 				for (lm in 0 until mLen) {
-					if (checkAbort(paced, epoch, startSeq)) {
+					if (checkAbortNow(paced, epoch, startSeq)) {
 						recordAbort(startSeq, epoch)
 						return false
 					}
@@ -6192,7 +6638,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 				buildBaseQStepsForSeg(a, mOff, mLen)
 				runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = true, captureExitPrior = false, tNextStartSess = tNextStartSess)
-				if (checkAbort(paced, epoch, startSeq)) {
+				if (checkAbortNow(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -6206,7 +6652,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				} else {
 					runBackwardFuseOnlyForSeg(a, s, captureExitPrior = useWarmStart, tNextStartSess = tNextStartSess)
 				}
-				if (checkAbort(paced, epoch, startSeq)) {
+				if (checkAbortNow(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
 					return false
 				}
@@ -6233,7 +6679,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					while (sTail < nSegs && a.chainId[sTail] == cid) sTail++
 					if (sTail - sHead >= 2) {
 						smoothPureYawChainFixA(a, sHead, sTail, tNextStartSess, useWarmStart)
-						if (checkAbort(paced, epoch, startSeq)) {
+						if (checkAbortNow(paced, epoch, startSeq)) {
 							recordAbort(startSeq, epoch)
 							return false
 						}
@@ -6272,6 +6718,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 			// 11. Precompute final edge minEig outside locks so publishLock stays strictly O(1) arraycopy
 			for (e in 0 until NUM_EDGES_TOTAL) {
+				if (checkAbortNow(paced, epoch, startSeq)) {
+					recordAbort(startSeq, epoch)
+					return false
+				}
 				a.segMinEig[e] = if (isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) {
 					cyclicJacobi6x6Eigenvalues(a.gRun, e * 36, a.vec6C, a.mat6B)
 				} else {
@@ -6280,7 +6730,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 
 			// 12. Final overwrite/epoch guard BEFORE atomic commit + publish
-			if (checkAbort(paced, epoch, startSeq)) {
+			if (checkAbortNow(paced, epoch, startSeq)) {
 				recordAbort(startSeq, epoch)
 				return false
 			}
@@ -6324,11 +6774,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var nSegs = 0
 		var s0 = 0
 		while (s0 < nWin && nSegs < MAX_SEGS) {
-			if (checkAbortActive()) return 0
+			if (checkAbortActiveNow()) return 0
 			val rcVal = a.ringRc[ringIdx(startSeq + s0)]
 			var s1 = s0 + 1
 			while (s1 < nWin && a.ringRc[ringIdx(startSeq + s1)] == rcVal) {
-				if (checkAbortActive()) return 0
+				if ((s1 and 63) == 0 && checkAbortActive()) return 0
 				s1++
 			}
 			// If we hit MAX_SEGS - 1, merge remaining frames into the last segment boundary
@@ -6392,14 +6842,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			for (k in 0 until MOUNT_SLOTS) {
 				val qOff = k * 3
 				for (i in 0 until nSeg) {
-					if (checkAbort(paced, epoch, startSeq)) return false
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 					a.filtFwd[i] = unpackQuat3UpY(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + qOff)
 				}
 				if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) {
 					return false
 				}
 				for (i in 0 until nSeg) {
-					if (checkAbort(paced, epoch, startSeq)) return false
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 					val qv = (a.filtFwd[i].coerceIn(-1.0, 1.0) * 32767.0).roundToInt().coerceIn(-32767, 32767)
 					a.segUpY7[(segOff + i) * MOUNT_SLOTS + k] = qv.toShort()
 				}
@@ -6409,7 +6859,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val st = max(1, (nSeg + SORT_BUF_CAP - 1) / SORT_BUF_CAP)
 			var si = 0
 			while (si < nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((nUpLeg and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				val uB = (segOff + si) * MOUNT_SLOTS
 				val cy = a.segUpY7[uB + 2] * INV_I16
 				val tl = a.segUpY7[uB + 3] * INV_I16
@@ -6431,7 +6881,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			val invSy = 1.0 / max(segStandY, 0.80)
 			for (i in 0 until nSeg) {
-				if (checkAbort(paced, epoch, startSeq)) return false
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 				val uB = (segOff + i) * MOUNT_SLOTS
 				val hpY = a.segUpY7[uB + 0] * INV_I16
 				val waY = a.segUpY7[uB + 1] * INV_I16
@@ -6508,12 +6958,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		curMu.fill(0.0)
 		curL.fill(0.0)
 		for (lm in (mLen - 1) downTo 0) {
-			if (checkAbortActive()) return
+			if (checkAbortActiveNow()) return
 			val gm = mOff + lm
 			if (lm < mLen - 1) {
 				val qOff = gm * GRID_VEC64_STRIDE + GV_QDIAG
 				for (k in 0 until NUM_IMUS) {
-					if (checkAbortActive()) return
 					a.vec9B[k] = a.gridVec64[qOff + k]
 				}
 				woodburyInfoPredict9x9(curL, a.vec9B, a.mat9B, a.mat9C, a.mat9D, a.mat9E)
@@ -6555,12 +7004,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		// Forward pass: stores (muF, L_f) in gridVec64 & gridLf
 		for (lm in 0 until mLen) {
-			if (checkAbortActive()) return
+			if (checkAbortActiveNow()) return
 			val gm = mOff + lm
 			if (lm > 0) {
 				val qOff = (gm - 1) * GRID_VEC64_STRIDE + GV_QDIAG
 				for (k in 0 until NUM_IMUS) {
-					if (checkAbortActive()) return
 					a.vec9B[k] = a.gridVec64[qOff + k]
 				}
 				woodburyInfoPredict9x9(curL, a.vec9B, a.mat9B, a.mat9C, a.mat9D, a.mat9E)
@@ -6593,12 +7041,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		curMu.fill(0.0)
 		curL.fill(0.0)
 		for (lm in (mLen - 1) downTo 0) {
-			if (checkAbortActive()) return
+			if (checkAbortActiveNow()) return
 			val gm = mOff + lm
 			if (lm < mLen - 1) {
 				val qOff = gm * GRID_VEC64_STRIDE + GV_QDIAG
 				for (k in 0 until NUM_IMUS) {
-					if (checkAbortActive()) return
 					a.vec9B[k] = a.gridVec64[qOff + k]
 				}
 				woodburyInfoPredict9x9(curL, a.vec9B, a.mat9B, a.mat9C, a.mat9D, a.mat9E)
@@ -6690,7 +7137,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				var nPre = 0
 				var nPst = 0
 				for (lm2 in 0 until mLen) {
-					if (checkAbortActive()) return 0
+					if ((lm2 and 63) == 0 && checkAbortActive()) return 0
 					val gm2 = mOff + lm2
 					if (a.gridByte[gm2 * GRID_BYTE_STRIDE + GB_OBSLOC + k].toInt() == 0) continue
 					val dt2 = a.gridTG[gm2] - tc
@@ -6729,7 +7176,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				var nPre = 0
 				var nPst = 0
 				for (lm2 in 0 until mLen) {
-					if (checkAbortActive()) return 0
+					if ((lm2 and 63) == 0 && checkAbortActive()) return 0
 					val gm2 = mOff + lm2
 					if (a.gridByte[gm2 * GRID_BYTE_STRIDE + GB_OBSLOC + k].toInt() == 0) continue
 					val l2 = locDiagPrecision(a, gm2, k)
@@ -6871,12 +7318,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 			}
 			for (lm in 0 until mLen) {
-				if (checkAbortActive()) return
+				if (checkAbortActiveNow()) return
 				val gm = mOff + lm
 				if (lm > 0) {
 					val qOff = (gm - 1) * GRID_VEC64_STRIDE + GV_QDIAG
 					for (k in 0 until NUM_IMUS) {
-						if (checkAbortActive()) return
 						a.vec9B[k] = a.gridVec64[qOff + k]
 					}
 					woodburyInfoPredict9x9(curL, a.vec9B, a.mat9B, a.mat9C, a.mat9D, a.mat9E)
@@ -6931,12 +7377,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				System.arraycopy(a.mat9B, 0, curL, 0, 81)
 			}
 			for (lm in (mLen - 1) downTo 0) {
-				if (checkAbortActive()) return
+				if (checkAbortActiveNow()) return
 				val gm = mOff + lm
 				if (lm < mLen - 1) {
 					val qOff = gm * GRID_VEC64_STRIDE + GV_QDIAG
 					for (k in 0 until NUM_IMUS) {
-						if (checkAbortActive()) return
 						a.vec9B[k] = a.gridVec64[qOff + k]
 					}
 					woodburyInfoPredict9x9(curL, a.vec9B, a.mat9B, a.mat9C, a.mat9D, a.mat9E)
@@ -7129,7 +7574,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				val tc = a.gridTG[gm]
 				var dMin = 1e9
 				for (lm2 in 0 until mLen) {
-					if (checkAbortActive()) return
+					if ((lm2 and 63) == 0 && checkAbortActive()) return
 					val gm2 = mOff + lm2
 					if (a.gridByte[gm2 * GRID_BYTE_STRIDE + GB_OBSLOC + k].toInt() != 0) {
 						val d = abs(a.gridTG[gm2] - tc)
@@ -7619,6 +8064,43 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		System.arraycopy(a.filtFwd, 0, outY, 0, n)
 		System.arraycopy(a.filtXExt, 0, outD2, 0, n)
 		return true
+	}
+
+	internal fun runStreamTrackerToCacheForTest(
+		tSec: DoubleArray,
+		accFlat3: FloatArray,
+		q3Flat: FloatArray,
+		slot: Int,
+		outCache12: FloatArray,
+	): Int {
+		val n = tSec.size
+		if (n <= 0 || n > MAX_WIN || slot !in 0 until NUM_IMUS) return -1
+		val nCache = (n + 1) ushr 1
+		if (accFlat3.size < n * 3 || q3Flat.size < n * 3 || outCache12.size < nCache * 12) return -1
+		ensureBuffersAllocated()
+		val a = arena ?: return -1
+		val slotOff = slot * 3
+		for (i in 0 until n) {
+			a.ringTSec[i] = tSec[i]
+			val base = i * 27 + slotOff
+			a.ringImuAcc[base + 0] = accFlat3[i * 3 + 0]
+			a.ringImuAcc[base + 1] = accFlat3[i * 3 + 1]
+			a.ringImuAcc[base + 2] = accFlat3[i * 3 + 2]
+			a.ringImuQ3[base + 0] = q3Flat[i * 3 + 0]
+			a.ringImuQ3[base + 1] = q3Flat[i * 3 + 1]
+			a.ringImuQ3[base + 2] = q3Flat[i * 3 + 2]
+		}
+		validFloorSeq.set(0L)
+		writeStartSeq.set(n.toLong())
+		writeCommitSeq.set(n.toLong())
+		val dtMed = estimateSegDtMed(a, 0L, n)
+		val epoch = solveEpoch.get()
+		curSolveEpoch = epoch
+		curSolveStartSeq = 0L
+		curSolvePaced = false
+		if (!streamTrackerToCache(a, 0L, n, dtMed, slot, a.trkBufA, epoch, paced = false, startSeq = 0L)) return -1
+		System.arraycopy(a.trkBufA, 0, outCache12, 0, nCache * 12)
+		return nCache
 	}
 
 	internal fun copyYawPriorForTest(outMu9: DoubleArray, outL81: DoubleArray): Boolean = synchronized(arenaLock) {

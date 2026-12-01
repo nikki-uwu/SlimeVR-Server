@@ -167,6 +167,15 @@ class AnalyticalSmoothSpine(
 	var isActive: Boolean = false
 		private set
 
+	/**
+	 * True ONLY when the most recent [update] actually wrote modified spine bone rotations (`wSm >= 1e-6`).
+	 * Stays `false` on idle upright/lying fast-exits so [HumanSkeleton.updatePose] skips the redundant
+	 * second `headBone.updateWithConstraints(false)` pass with bit-exact parity.
+	 */
+	@Volatile
+	var didModifyBonesLastTick: Boolean = false
+		private set
+
 	@Volatile
 	var lastStepMs: Double = 0.0
 		private set
@@ -270,6 +279,7 @@ class AnalyticalSmoothSpine(
 		yStepSumY = 0f
 		yStepCount = 0
 		isActive = false
+		didModifyBonesLastTick = false
 	}
 
 	fun resetAllIncludingStandingHeight() {
@@ -451,6 +461,7 @@ class AnalyticalSmoothSpine(
 	 * and BEFORE `updateComputedTrackers()` (only when `!pauseTracking`).
 	 */
 	fun update(nowNs: Long = System.nanoTime()) {
+		didModifyBonesLastTick = false
 		val skel = skeleton ?: return
 		if (!enabled || pausedForAutoBone || skel.getPauseTracking()) {
 			isActive = false
@@ -695,6 +706,7 @@ class AnalyticalSmoothSpine(
 
 		// Re-propagate exact rigid FK from headBone root
 		skel.headBone.update()
+		didModifyBonesLastTick = true
 		lastStepMs = (System.nanoTime() - t0) * 1e-6
 		isActive = true
 		if (!loggedActive) {

@@ -1703,10 +1703,23 @@ class AutoHeadingRecovery(
 	private val wsCalEdgeLocked = BooleanArray(totalEdges)
 	private val wsLastSvfVetoClockS = DoubleArray(NUM_IMUS) { -1e9 }
 
+	// Pre-allocated worker scratch owned strictly under inferScratchLock (eliminates per-cycle allocs)
+	private val wsImuDropMask = BooleanArray(NUM_IMUS)
+	private var wsGenStart: Int = 0
+	private val wsAbortCheck: () -> Boolean = {
+		ring5Gen != wsGenStart || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing
+	}
+	private var wsBurstUseMb: Boolean = false
+	private val wsRawDE = DoubleArray(totalEdges)
+	private val wsRawInfE = DoubleArray(totalEdges)
+	private val wsRawRE = DoubleArray(totalEdges)
+
 	// Cached Y-axis yaw quaternions to avoid 18x sin/cos per 200Hz tick
 	private val cachedYawRad = FloatArray(NUM_IMUS)
 	private val cachedYawQuatW = FloatArray(NUM_IMUS) { 1f }
 	private val cachedYawQuatY = FloatArray(NUM_IMUS)
+	private val downstreamYawW7 = FloatArray(7) { 1f }
+	private val downstreamYawY7 = FloatArray(7)
 
 	// Pre-allocated scratch arrays for zero-allocation SeatedLyingDriftEstimator stepping
 	private val sdRawQx = DoubleArray(NUM_IMUS)
@@ -2299,9 +2312,16 @@ class AutoHeadingRecovery(
 		val acc = tracker.getAcceleration()
 		val accLen = if (isFiniteVec3(acc)) acc.len().toDouble() else 0.0
 		sdAccNorm[slot] = if (accLen.isFinite()) accLen else 0.0
-		if (useRAdjLatest) {
-			val rOff = slot * 9
-			val rAdj = trackerPositionEstimator.rAdjLatest
+		val rOff = slot * 9
+		val rAdj = trackerPositionEstimator.rAdjLatest
+		// Require this slot's column-2 entries to be finite and non-zero (SO(3) col norm == 1) so a single
+		// zeroed dropout slot still falls back to tracker.getRotation() even when slot 0 is populated.
+		val slotHasRAdj = useRAdjLatest &&
+			rAdj[rOff + 2].isFinite() &&
+			rAdj[rOff + 5].isFinite() &&
+			rAdj[rOff + 8].isFinite() &&
+			(rAdj[rOff + 2] != 0.0 || rAdj[rOff + 5] != 0.0 || rAdj[rOff + 8] != 0.0)
+		if (slotHasRAdj) {
 			val upY = rAdj[rOff + 4]
 			val yawDeg = SeatedLyingDriftEstimator.verticalYawDegFromMat3(rAdj, rOff)
 			if (upY.isFinite() && yawDeg.isFinite()) {
@@ -2490,20 +2510,41 @@ class AutoHeadingRecovery(
 			d.coerceIn(0.0, 0.25)
 		}
 
-		val hmdOkAndFresh = head != null &&
+		// Read HMD position and rotation once into primitives to avoid repeated value-class getter boxing on 200 Hz ticks.
+		var phX = 0f
+		var phY = 0f
+		var phZ = 0f
+		var qhX = 0f
+		var qhY = 0f
+		var qhZ = 0f
+		var qhW = 1f
+		var hmdOkAndFresh = false
+		if (head != null &&
 			head.hasPosition &&
 			head.hasRotation &&
 			head.status.sendData &&
-			isFreshPacket(head, nowNs) &&
-			isFiniteVec3(head.position) &&
-			isFiniteNonZeroQuat(head.getRotation())
+			isFreshPacket(head, nowNs)
+		) {
+			val ph = head.position
+			val qh = head.getRotation()
+			if (isFiniteVec3(ph) && isFiniteNonZeroQuat(qh)) {
+				phX = ph.x
+				phY = ph.y
+				phZ = ph.z
+				qhX = qh.x
+				qhY = qh.y
+				qhZ = qh.z
+				qhW = qh.w
+				hmdOkAndFresh = true
+			}
+		}
 		val hmdLive = hmdOkAndFresh && !hmdStabilizing
 		val rAdjLatest = trackerPositionEstimator.rAdjLatest
 		val useRAdjLatest = hmdLive &&
-			rAdjLatest[0].isFinite() &&
-			rAdjLatest[4].isFinite() &&
+			rAdjLatest[2].isFinite() &&
+			rAdjLatest[5].isFinite() &&
 			rAdjLatest[8].isFinite() &&
-			(rAdjLatest[0] != 0.0 || rAdjLatest[4] != 0.0 || rAdjLatest[8] != 0.0)
+			(rAdjLatest[2] != 0.0 || rAdjLatest[5] != 0.0 || rAdjLatest[8] != 0.0)
 
 		packSeatedBodySlotFromTracker(0, pelvis, nowNs, useRAdjLatest)
 		packSeatedBodySlotFromTracker(1, if (hasSeparateWaist) waist else pelvis, nowNs, useRAdjLatest)
@@ -2525,20 +2566,34 @@ class AutoHeadingRecovery(
 			(hasL && sdFresh[7]) ||
 			(hasR && sdFresh[8])
 		if (hmdLive && sdFresh[IkDefaults.IMU_CHEST]) {
-			val hq = head.getRotation()
-			val hx = hq.x.toDouble()
-			val hy = hq.y.toDouble()
-			val hz = hq.z.toDouble()
-			val hw = hq.w.toDouble()
+			val hx = qhX.toDouble()
+			val hy = qhY.toDouble()
+			val hz = qhZ.toDouble()
+			val hw = qhW.toDouble()
 			val hfx = -2.0 * (hx * hz + hw * hy)
 			val hfz = -(1.0 - 2.0 * (hx * hx + hy * hy))
-			val cq = chest.getRotation()
-			val cx = cq.x.toDouble()
-			val cy = cq.y.toDouble()
-			val cz = cq.z.toDouble()
-			val cw = cq.w.toDouble()
-			val cfx = -2.0 * (cx * cz + cw * cy)
-			val cfz = -(1.0 - 2.0 * (cx * cx + cy * cy))
+			val chOff = IkDefaults.IMU_CHEST * 9
+			val cfx: Double
+			val cfz: Double
+			if (useRAdjLatest &&
+				rAdjLatest[chOff + 2].isFinite() &&
+				rAdjLatest[chOff + 5].isFinite() &&
+				rAdjLatest[chOff + 8].isFinite() &&
+				(rAdjLatest[chOff + 2] != 0.0 || rAdjLatest[chOff + 5] != 0.0 || rAdjLatest[chOff + 8] != 0.0)
+			) {
+				// Column 2 of rAdjLatest (from IkMath.quatToMat3) equals (2*(xz+wy), 2*(yz-wx), 1-2*(xx+yy)),
+				// so chest forward -Z in world space is (-r[2], -r[8]) without boxing chest.getRotation().
+				cfx = -rAdjLatest[chOff + 2]
+				cfz = -rAdjLatest[chOff + 8]
+			} else {
+				val cq = chest.getRotation()
+				val cx = cq.x.toDouble()
+				val cy = cq.y.toDouble()
+				val cz = cq.z.toDouble()
+				val cw = cq.w.toDouble()
+				cfx = -2.0 * (cx * cz + cw * cy)
+				cfz = -(1.0 - 2.0 * (cx * cx + cy * cy))
+			}
 			val gazeNow = if (hfx * hfx + hfz * hfz >= 0.03 && cfx * cfx + cfz * cfz >= 0.03) {
 				val hmdYaw = atan2(-hfx, -hfz) * RAD_TO_DEG
 				val chRawYaw = atan2(-cfx, -cfz) * RAD_TO_DEG
@@ -2636,31 +2691,38 @@ class AutoHeadingRecovery(
 			d.coerceIn(0.0, 0.25)
 		}
 		if (!pausedForCalibration) elapsedSinceResetS += dtStand
-		val ph = head.position
-		val qh = head.getRotation()
-		updateStandingHmdY(ph, qh, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
-		liveUprightNow = isUprightPosture(ph.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+		updateStandingHmdY(phX, phY, phZ, qhX, qhY, qhZ, qhW, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
+		liveUprightNow = isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
 
-		// 5 Hz orientation buffer capture
+		// 5 Hz orientation buffer capture (explicit non-null branches avoid nullable value-class boxing)
 		if (last5HzNs == 0L || (nowNs - last5HzNs) >= 195_000_000L) {
 			last5HzNs = nowNs
 			val qPelvis = pelvis.getRotation()
+			val qWaist = if (hasSeparateWaist) waist.getRotation() else qPelvis
+			val qLUa = if (lUa != null) lUa.getRotation() else Quaternion.IDENTITY
+			val qRUa = if (rUa != null) rUa.getRotation() else Quaternion.IDENTITY
+			val pH = Vector3(phX, phY, phZ)
+			val qH = Quaternion(qhW, qhX, qhY, qhZ)
+			val pL = if (lHand != null) lHand.position else pH
+			val qL = if (lHand != null) lHand.getRotation() else Quaternion.IDENTITY
+			val pR = if (rHand != null) rHand.position else pH
+			val qR = if (rHand != null) rHand.getRotation() else Quaternion.IDENTITY
 			push5HzFrame(
 				qPelvis,
-				if (hasSeparateWaist) waist.getRotation() else qPelvis,
+				qWaist,
 				chest.getRotation(),
 				lTh.getRotation(),
 				rTh.getRotation(),
 				lSh.getRotation(),
 				rSh.getRotation(),
-				lUa?.getRotation() ?: Quaternion.IDENTITY,
-				rUa?.getRotation() ?: Quaternion.IDENTITY,
-				ph,
-				qh,
-				lHand?.position ?: ph,
-				lHand?.getRotation() ?: Quaternion.IDENTITY,
-				rHand?.position ?: ph,
-				rHand?.getRotation() ?: Quaternion.IDENTITY,
+				qLUa,
+				qRUa,
+				pH,
+				qH,
+				pL,
+				qL,
+				pR,
+				qR,
 			)
 		}
 
@@ -2672,7 +2734,7 @@ class AutoHeadingRecovery(
 			val acz = trackerPositionEstimator.aF[2 * 3 + 2]
 			if (acx.isFinite() && acy.isFinite() && acz.isFinite()) {
 				val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-				val upright = isUprightPosture(ph.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
+				val upright = isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
 					(acMag <= 3.2) &&
 					(abs(acy) <= 2.8)
 				push25HzSvfFrame(
@@ -2707,10 +2769,10 @@ class AutoHeadingRecovery(
 		bodyFresh9: BooleanArray? = null,
 	) {
 		val rAdjLatest = trackerPositionEstimator.rAdjLatest
-		val hasRAdj = rAdjLatest[0].isFinite() &&
-			rAdjLatest[4].isFinite() &&
+		val hasRAdj = rAdjLatest[2].isFinite() &&
+			rAdjLatest[5].isFinite() &&
 			rAdjLatest[8].isFinite() &&
-			(rAdjLatest[0] != 0.0 || rAdjLatest[4] != 0.0 || rAdjLatest[8] != 0.0)
+			(rAdjLatest[2] != 0.0 || rAdjLatest[5] != 0.0 || rAdjLatest[8] != 0.0)
 		val rawSource = qRaw9 ?: qImu9
 		var anyBodyFresh = false
 		for (k in 0 until NUM_IMUS) {
@@ -2741,8 +2803,13 @@ class AutoHeadingRecovery(
 				0.0
 			}
 			sdAccNorm[k] = if (accRaw.isFinite()) accRaw else 0.0
-			if (hasRAdj) {
-				val rOff = k * 9
+			val rOff = k * 9
+			val slotHasRAdj = hasRAdj &&
+				rAdjLatest[rOff + 2].isFinite() &&
+				rAdjLatest[rOff + 5].isFinite() &&
+				rAdjLatest[rOff + 8].isFinite() &&
+				(rAdjLatest[rOff + 2] != 0.0 || rAdjLatest[rOff + 5] != 0.0 || rAdjLatest[rOff + 8] != 0.0)
+			if (slotHasRAdj) {
 				val upY = rAdjLatest[rOff + 4]
 				val yawDeg = SeatedLyingDriftEstimator.verticalYawDegFromMat3(rAdjLatest, rOff)
 				if (upY.isFinite() && yawDeg.isFinite()) {
@@ -2869,7 +2936,22 @@ class AutoHeadingRecovery(
 			return
 		}
 		if (!pausedForCalibration) elapsedSinceResetS += safeDtS
-		updateStandingHmdY(pHmd, qHmd, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtS)
+		updateStandingHmdY(
+			pHmd.x,
+			pHmd.y,
+			pHmd.z,
+			qHmd.x,
+			qHmd.y,
+			qHmd.z,
+			qHmd.w,
+			rHipY,
+			rChY,
+			rLthY,
+			rRthY,
+			rLshY,
+			rRshY,
+			dtS,
+		)
 		liveUprightNow = allBodyFresh && isUprightPosture(pHmd.y.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
 		if (push5Hz) {
 			push5HzFrame(
@@ -2922,8 +3004,13 @@ class AutoHeadingRecovery(
 	}
 
 	private fun updateStandingHmdY(
-		ph: Vector3,
-		qH: Quaternion,
+		phX: Float,
+		phY: Float,
+		phZ: Float,
+		qhX: Float,
+		qhY: Float,
+		qhZ: Float,
+		qhW: Float,
 		rHipY: Double,
 		rChY: Double,
 		rLthY: Double,
@@ -2932,27 +3019,38 @@ class AutoHeadingRecovery(
 		rRshY: Double,
 		dtS: Double,
 	) {
-		if (!isFiniteVec3(ph) || !isFiniteNonZeroQuat(qH) || !dtS.isFinite()) return
+		val qn2 = qhX * qhX + qhY * qhY + qhZ * qhZ + qhW * qhW
+		if (!phX.isFinite() ||
+			!phY.isFinite() ||
+			!phZ.isFinite() ||
+			!qhX.isFinite() ||
+			!qhY.isFinite() ||
+			!qhZ.isFinite() ||
+			!qhW.isFinite() ||
+			!qn2.isFinite() ||
+			qn2 <= 1e-12f ||
+			!dtS.isFinite()
+		) {
+			return
+		}
 		val dt = dtS.coerceIn(0.0, 0.5)
 		hmdMoveClockS += dt
 		var anchorMovedThisTick = false
 		if (!hasHmdStandAnchor) {
-			hmdStandAnchorPos[0] = ph.x
-			hmdStandAnchorPos[1] = ph.y
-			hmdStandAnchorPos[2] = ph.z
-			hmdStandAnchorQ[0] = qH.x
-			hmdStandAnchorQ[1] = qH.y
-			hmdStandAnchorQ[2] = qH.z
-			hmdStandAnchorQ[3] = qH.w
+			hmdStandAnchorPos[0] = phX
+			hmdStandAnchorPos[1] = phY
+			hmdStandAnchorPos[2] = phZ
+			hmdStandAnchorQ[0] = qhX
+			hmdStandAnchorQ[1] = qhY
+			hmdStandAnchorQ[2] = qhZ
+			hmdStandAnchorQ[3] = qhW
 			hasHmdStandAnchor = true
 		} else {
-			val dx = (ph.x - hmdStandAnchorPos[0]).toDouble()
-			val dy = (ph.y - hmdStandAnchorPos[1]).toDouble()
-			val dz = (ph.z - hmdStandAnchorPos[2]).toDouble()
+			val dx = (phX - hmdStandAnchorPos[0]).toDouble()
+			val dy = (phY - hmdStandAnchorPos[1]).toDouble()
+			val dz = (phZ - hmdStandAnchorPos[2]).toDouble()
 			val dist = sqrt(dx * dx + dy * dy + dz * dz)
-			val n0 = sqrt(
-				(qH.x * qH.x + qH.y * qH.y + qH.z * qH.z + qH.w * qH.w).toDouble(),
-			)
+			val n0 = sqrt(qn2.toDouble())
 			val n1 = sqrt(
 				(
 					hmdStandAnchorQ[0] *
@@ -2968,26 +3066,26 @@ class AutoHeadingRecovery(
 			val inv = if (n0 > 1e-8 && n1 > 1e-8) 1.0 / (n0 * n1) else 1.0
 			val dot = abs(
 				(
-					qH.x *
+					qhX *
 						hmdStandAnchorQ[0] +
-						qH.y *
+						qhY *
 						hmdStandAnchorQ[1] +
-						qH.z *
+						qhZ *
 						hmdStandAnchorQ[2] +
-						qH.w *
+						qhW *
 						hmdStandAnchorQ[3]
 					).toDouble() *
 					inv,
 			).coerceIn(0.0, 1.0)
 			val angDeg = 2.0 * acos(dot) * RAD_TO_DEG
 			if (dist > 0.002 || angDeg > 0.5) {
-				hmdStandAnchorPos[0] = ph.x
-				hmdStandAnchorPos[1] = ph.y
-				hmdStandAnchorPos[2] = ph.z
-				hmdStandAnchorQ[0] = qH.x
-				hmdStandAnchorQ[1] = qH.y
-				hmdStandAnchorQ[2] = qH.z
-				hmdStandAnchorQ[3] = qH.w
+				hmdStandAnchorPos[0] = phX
+				hmdStandAnchorPos[1] = phY
+				hmdStandAnchorPos[2] = phZ
+				hmdStandAnchorQ[0] = qhX
+				hmdStandAnchorQ[1] = qhY
+				hmdStandAnchorQ[2] = qhZ
+				hmdStandAnchorQ[3] = qhW
 				lastHmdMoveClockS = hmdMoveClockS
 				anchorMovedThisTick = true
 			}
@@ -2995,42 +3093,42 @@ class AutoHeadingRecovery(
 		val hmdMovedRecently = (hmdMoveClockS - lastHmdMoveClockS) <= 2.0
 		val hmdMovingNow = (hmdMoveClockS - lastHmdMoveClockS) <= 0.60
 		val expectedEyeH = trackerPositionEstimator.getExpectedEyeHeightM()
-		val phY = ph.y.toDouble()
-		val hmdPosValid = ph.y.isFinite() &&
-			(ph.x * ph.x + ph.y * ph.y + ph.z * ph.z > 1e-6f) &&
-			(ph.y > 0.8f || hmdMovedRecently)
+		val phYD = phY.toDouble()
+		val hmdPosValid = phY.isFinite() &&
+			(phX * phX + phY * phY + phZ * phZ > 1e-6f) &&
+			(phY > 0.8f || hmdMovedRecently)
 		val strictUpright = (rChY > 0.90 && rHipY > 0.90 && rLthY > 0.88 && rRthY > 0.88 && rLshY > 0.80 && rRshY > 0.80)
 		val veryUpright = (rChY > 0.94 && rHipY > 0.94 && rLthY > 0.94 && rRthY > 0.94 && rLshY > 0.85 && rRshY > 0.85)
 
 		if (hmdPosValid && !lastHmdOffHead && veryUpright) {
 			if (yStandSamples < 50) {
-				if ((yStandSamples < 5 && ph.y > 0.8f) || hmdMovedRecently) {
-					yStandM = if (yStandSamples == 0) phY else 0.9 * yStandM + 0.1 * phY
+				if ((yStandSamples < 5 && phY > 0.8f) || hmdMovedRecently) {
+					yStandM = if (yStandSamples == 0) phYD else 0.9 * yStandM + 0.1 * phYD
 					yStandSamples++
 				}
-			} else if (hmdMovedRecently && phY >= yStandM - 0.12 * expectedEyeH) {
+			} else if (hmdMovedRecently && phYD >= yStandM - 0.12 * expectedEyeH) {
 				val alpha = (1.0 - exp(-dt / 15.0)).coerceIn(0.0, 0.05)
-				yStandM += alpha * (phY - yStandM)
+				yStandM += alpha * (phYD - yStandM)
 			}
 		}
 
 		// Sustained step-shift re-anchor (e.g. mid-session +-50 cm floor jump while worn & upright)
 		if (yStandSamples >= 5) {
-			if (!hmdPosValid || !strictUpright || lastHmdOffHead || abs(phY - yStandM) <= 0.12 * expectedEyeH) {
+			if (!hmdPosValid || !strictUpright || lastHmdOffHead || abs(phYD - yStandM) <= 0.12 * expectedEyeH) {
 				resetYStepCandidate()
 			} else if (!hmdMovingNow) {
 				if (hmdMoveClockS - lastHmdMoveClockS > 1.0) {
 					resetYStepCandidate()
 				}
 			} else if (veryUpright) {
-				if (yStepCount > 0 && abs(phY - yStepSumY / yStepCount) > 0.12) {
+				if (yStepCount > 0 && abs(phYD - yStepSumY / yStepCount) > 0.12) {
 					yStepDwellS = dt
-					yStepSumY = phY
+					yStepSumY = phYD
 					yStepCount = 1
 					yStepDistinctMoves = if (anchorMovedThisTick) 1 else 0
 				} else {
 					yStepDwellS += dt
-					yStepSumY += phY
+					yStepSumY += phYD
 					yStepCount++
 					if (anchorMovedThisTick) {
 						yStepDistinctMoves++
@@ -3463,10 +3561,10 @@ class AutoHeadingRecovery(
 			}
 
 			val imuDropMask = if (dropLeftArmSnap || dropRightArmSnap) {
-				BooleanArray(NUM_IMUS).apply {
-					this[IkDefaults.IMU_L_UA] = dropLeftArmSnap
-					this[IkDefaults.IMU_R_UA] = dropRightArmSnap
-				}
+				wsImuDropMask.fill(false)
+				wsImuDropMask[IkDefaults.IMU_L_UA] = dropLeftArmSnap
+				wsImuDropMask[IkDefaults.IMU_R_UA] = dropRightArmSnap
+				wsImuDropMask
 			} else {
 				null
 			}
@@ -3475,6 +3573,7 @@ class AutoHeadingRecovery(
 				return lastSnapshot
 			}
 
+			wsGenStart = genStart
 			val t0 = System.nanoTime()
 			val ori = model.infer(
 				wsQ,
@@ -3482,7 +3581,7 @@ class AutoHeadingRecovery(
 				effTLen,
 				maskHmd = false,
 				paceSliceNs = paceSliceNs,
-				shouldAbort = { ring5Gen != genStart || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing },
+				shouldAbort = wsAbortCheck,
 				imuDropMask = imuDropMask,
 				dropWaist = dropWaistSnap,
 			)
@@ -3495,8 +3594,8 @@ class AutoHeadingRecovery(
 			val rawCom: ComAlignResult?
 			if (effN25 >= 25) {
 				trackerPositionEstimator.copyHeadingSnapshot(wsEdgesU6, wsUCh3)
-				val (effMask, acRms) = burstTrimmedMaskAndAcRms(effN25, wsAf, wsUp)
-				tstAcRms = acRms
+				tstAcRms = burstTrimmedMaskAndAcRms(effN25, wsAf, wsUp)
+				val effMask = if (wsBurstUseMb) wsMb else wsUp
 				rawEdge = computeRawEdgeYaws(
 					n25 = effN25,
 					af = wsAf,
@@ -3955,12 +4054,13 @@ class AutoHeadingRecovery(
 	/**
 	 * Conditional `v2` impact-burst trim: only strips `ac_1s > 1.35 m/s^2` jump spikes when raw
 	 * window mean exceeds normal walking (`> 0.95 m/s^2`) and keeps >= 6.0 s (150 frames) upright.
+	 * Sets [wsBurstUseMb] to indicate whether the caller should read [wsMb] or [up] without allocating a Pair.
 	 */
 	private fun burstTrimmedMaskAndAcRms(
 		n25: Int,
 		af: DoubleArray,
 		up: BooleanArray,
-	): Pair<BooleanArray, Double> {
+	): Double {
 		var nUp = 0
 		var acXzSum = 0.0
 		for (i in 0 until n25) {
@@ -3975,7 +4075,8 @@ class AutoHeadingRecovery(
 		}
 		val rawAcRms = if (nUp > 0) acXzSum / nUp else 0.0
 		if (rawAcRms <= 0.95 || n25 < 25) {
-			return up to rawAcRms
+			wsBurstUseMb = false
+			return rawAcRms
 		}
 		val win = 25 // 1.0 s @ 25 Hz
 		val half = win ushr 1
@@ -3995,9 +4096,11 @@ class AutoHeadingRecovery(
 			}
 		}
 		if (mbCount >= 150) {
-			return wsMb to (mbAcSum / mbCount)
+			wsBurstUseMb = true
+			return mbAcSum / mbCount
 		}
-		return up to rawAcRms
+		wsBurstUseMb = false
+		return rawAcRms
 	}
 
 	private data class RawEdgeYaws(
@@ -4085,9 +4188,13 @@ class AutoHeadingRecovery(
 	): RawEdgeYaws {
 		var nUp = 0
 		for (i in 0 until n25) if (up[i]) nUp++
-		val dE = DoubleArray(totalEdges)
-		val infE = DoubleArray(totalEdges)
-		val rE = DoubleArray(totalEdges)
+		// Reuse inferScratchLock-owned arrays so 25 Hz worker solves allocate zero per-edge arrays
+		val dE = wsRawDE
+		val infE = wsRawInfE
+		val rE = wsRawRE
+		dE.fill(0.0)
+		infE.fill(0.0)
+		rE.fill(0.0)
 		if (nUp < 25) return RawEdgeYaws(dE, infE, rE, 0.0, 0.0)
 
 		val apX = wsApX
@@ -4834,14 +4941,11 @@ class AutoHeadingRecovery(
 	 */
 	fun applyDownstreamToSkeleton(skeleton: HumanSkeleton) {
 		if (!applyDownstreamBonesOnly(skeleton)) return
-		skeleton.recomputeExtendedModelsPostAutoHeading(
-			qHipYaw = getYawQuat(0),
-			qWaistYaw = getYawQuat(if (skeleton.waistTracker != null) 1 else 0),
-			qChestYaw = getYawQuat(2),
-			qLeftThighYaw = getYawQuat(3),
-			qRightThighYaw = getYawQuat(4),
-			qLeftShinYaw = getYawQuat(5),
-			qRightShinYaw = getYawQuat(6),
+		copyYawSinCos7(skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
+		skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
+			useAhYaw = true,
+			yawW7 = downstreamYawW7,
+			yawY7 = downstreamYawY7,
 		)
 	}
 
@@ -4868,16 +4972,14 @@ class AutoHeadingRecovery(
 			disturbanceFilter.clearDampedState()
 		}
 		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
-			val zero = Quaternion.IDENTITY
 			val useAh = ahApplied && isApplyingLive()
-			skeleton.recomputeExtendedModelsPostAutoHeading(
-				qHipYaw = if (useAh) getYawQuat(0) else zero,
-				qWaistYaw = if (useAh) getYawQuat(if (skeleton.waistTracker != null) 1 else 0) else zero,
-				qChestYaw = if (useAh) getYawQuat(2) else zero,
-				qLeftThighYaw = if (useAh) getYawQuat(3) else zero,
-				qRightThighYaw = if (useAh) getYawQuat(4) else zero,
-				qLeftShinYaw = if (useAh) getYawQuat(5) else zero,
-				qRightShinYaw = if (useAh) getYawQuat(6) else zero,
+			if (useAh) {
+				copyYawSinCos7(skeleton.waistTracker != null, downstreamYawW7, downstreamYawY7)
+			}
+			skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
+				useAhYaw = useAh,
+				yawW7 = downstreamYawW7,
+				yawY7 = downstreamYawY7,
 				disturbanceFilter = if (disturbanceFilter.latestDampedCount > 0) disturbanceFilter else null,
 				onlineMounting = if (omApplied) onlineMounting else null,
 			)
@@ -4957,7 +5059,7 @@ class AutoHeadingRecovery(
 		}
 	}
 
-	internal fun getYawQuat(imuIdx: Int): Quaternion = synchronized(applyStateLock) {
+	private fun ensureYawSinCosLocked(imuIdx: Int) {
 		val rad = appliedYawRad[imuIdx]
 		if (rad != cachedYawRad[imuIdx]) {
 			cachedYawRad[imuIdx] = rad
@@ -4965,15 +5067,50 @@ class AutoHeadingRecovery(
 			cachedYawQuatW[imuIdx] = cos(h.toDouble()).toFloat()
 			cachedYawQuatY[imuIdx] = sin(h.toDouble()).toFloat()
 		}
+	}
+
+	/**
+	 * Zero-allocation snapshot of the 7 lower/torso pure-Y yaw quaternion `(w, y)` pairs
+	 * (mirroring HIP into slot 1 when no separate waist tracker is connected).
+	 */
+	internal fun copyYawSinCos7(hasSeparateWaist: Boolean, outW7: FloatArray, outY7: FloatArray) {
+		synchronized(applyStateLock) {
+			ensureYawSinCosLocked(0)
+			outW7[0] = cachedYawQuatW[0]
+			outY7[0] = cachedYawQuatY[0]
+			val waistIdx = if (hasSeparateWaist) 1 else 0
+			if (hasSeparateWaist) ensureYawSinCosLocked(1)
+			outW7[1] = cachedYawQuatW[waistIdx]
+			outY7[1] = cachedYawQuatY[waistIdx]
+			for (i in 2..6) {
+				ensureYawSinCosLocked(i)
+				outW7[i] = cachedYawQuatW[i]
+				outY7[i] = cachedYawQuatY[i]
+			}
+		}
+	}
+
+	internal fun getYawQuat(imuIdx: Int): Quaternion = synchronized(applyStateLock) {
+		ensureYawSinCosLocked(imuIdx)
 		Quaternion(cachedYawQuatW[imuIdx], 0f, cachedYawQuatY[imuIdx], 0f)
 	}
 
 	private fun rotateBoneYaw(bone: Bone, imuIdx: Int) {
 		val yawRad = appliedYawRad[imuIdx]
 		if (abs(yawRad) <= 1e-5f) return
-		val qYaw = getYawQuat(imuIdx)
+		ensureYawSinCosLocked(imuIdx)
+		val yw = cachedYawQuatW[imuIdx]
+		val yy = cachedYawQuatY[imuIdx]
 		// getLocalRotation() already includes * bone.rotationOffset -> MUST use setRotationRaw()!
-		bone.setRotationRaw((qYaw * bone.getLocalRotation()).unit())
+		// Multiply pure-Y yaw (yw, 0, yy, 0) * cur in primitives to avoid getYawQuat() value-class boxing.
+		val cur = bone.getLocalRotation()
+		val tw = yw * cur.w - yy * cur.y
+		val tx = yw * cur.x + yy * cur.z
+		val ty = yw * cur.y + yy * cur.w
+		val tz = yw * cur.z - yy * cur.x
+		val n2 = tw * tw + tx * tx + ty * ty + tz * tz
+		val inv = if (n2 > 1e-24f) (1.0 / sqrt(n2.toDouble())).toFloat() else 1f
+		bone.setRotationRaw(Quaternion(tw * inv, tx * inv, ty * inv, tz * inv))
 	}
 
 	fun refreshSnapshot(): HeadingSnapshot {

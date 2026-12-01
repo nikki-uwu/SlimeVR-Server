@@ -593,10 +593,12 @@ class IkHeadingManager(
 								val curGen = IkThreadSchedulerHook.configGeneration.get()
 								if (curGen != swapSeenSchedGen) {
 									swapSeenSchedGen = curGen
-									IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO)
+									// Route periodic swap detection to EcoQoS / IDLE (-15) / SCHED_IDLE so VRServer
+									// and games are never preempted by background evaluation slices.
+									IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER)
 								}
 								try {
-									liveSwapMonitor.evaluateIfDue(evalS, yFloorM = floorY)
+									liveSwapMonitor.evaluateIfDue(evalS, yFloorM = floorY, paceEnabled = true)
 								} catch (e: Exception) {
 									LogManager.warning("[LiveSwapMonitor] Evaluation warning: ${e.message}")
 								} finally {
@@ -684,6 +686,9 @@ class IkHeadingManager(
 	}
 
 	fun isSpineIkActive(): Boolean = analyticalSpine.isActive
+
+	/** True only when [applySpineIk] modified spine bones on the latest tick (skips redundant 2nd constraint walk when idle). */
+	fun didSpineIkModifyBones(): Boolean = analyticalSpine.didModifyBonesLastTick
 
 	fun writeActiveSpineDeltasTo(buf: ByteBuffer) {
 		analyticalSpine.writeSolvedDeltasTo(buf)
@@ -1094,6 +1099,7 @@ class IkHeadingManager(
 		} catch (_: InterruptedException) {
 			Thread.currentThread().interrupt()
 		}
+		liveSwapMonitor.releaseWorkspace()
 	}
 
 	private fun isTrackerFiltered(tr: Tracker?): Boolean = tr != null && tr.allowFiltering && tr.filteringHandler.filteringEnabled

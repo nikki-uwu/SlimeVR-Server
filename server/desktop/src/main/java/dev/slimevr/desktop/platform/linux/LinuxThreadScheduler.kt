@@ -10,9 +10,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Linux thread scheduler hook for flat-load background compute threads.
  *
- * For [IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER]:
+ * For [IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER] and
+ * [IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER]:
  * - Calls `sched_setscheduler(0, SCHED_IDLE, sched_param{sched_priority = 0})` on the calling thread
- *   so background smoothing runs strictly below normal real-time / VR workloads.
+ *   so background smoothing and periodic heading inference run strictly below normal real-time / VR
+ *   workloads (matching Windows EcoQoS / `THREAD_PRIORITY_IDLE`).
  * - If `sched_setscheduler` returns non-zero (for example due to container/seccomp/EPERM policy),
  *   gracefully falls back to `setpriority(PRIO_PROCESS, 0, 19)` (Linux per-thread lowest nice).
  * - Other thread roles remain safe no-ops; all native calls are guarded against any `Throwable`.
@@ -107,7 +109,9 @@ object LinuxThreadScheduler {
 		lowImpact: Boolean,
 		lib: LibCSched,
 	): ApplyResult = when (role) {
-		IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER -> {
+		IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER,
+		IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
+		-> {
 			if (!lowImpact) {
 				val restored = safeSetScheduler(lib, SCHED_OTHER, 0)
 				ApplyResult(
@@ -146,7 +150,6 @@ object LinuxThreadScheduler {
 			}
 		}
 
-		IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
 		IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO,
 		IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER,
 		-> ApplyResult(

@@ -102,27 +102,31 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		refineWT = transposeBlock(REFINE_BLOCK)
 	}
 
-	private fun ensureWorkspace(tLen: Int, l1: Int, l2: Int) {
+	private fun ensureWorkspace(tLen: Int) {
 		if (tLen <= wsCapT) return
-		wsCapT = tLen
-		mImuScrWs = FloatArray(tLen * 9 * 9)
-		mNatWs = FloatArray(tLen * 3 * 9)
-		pNatWs = FloatArray(tLen * 3 * 3)
-		wwNatWs = FloatArray(tLen * 3 * 3)
-		velNatWs = FloatArray(tLen * 3 * 3)
-		relPosNatWs = FloatArray(tLen * 3 * 3)
-		mImuKWs = FloatArray(tLen * 9 * 9)
-		tokWs = FloatArray(tLen * N_SENSORS * IN_DIM)
-		projBufWs = FloatArray(N_SENSORS * tLen * D_MODEL)
-		c1RowsWs = Array(N_SENSORS * l1) { FloatArray(D_MODEL) }
-		xBufWs = FloatArray(l2 * N_SENSORS * D_MODEL)
-		ctxBufWs = FloatArray(l2 * N_SENSORS * D_MODEL)
-		blkScratch1Ws = FloatArray(l2 * N_SENSORS * D_MODEL)
-		blkScratch2Ws = FloatArray(l2 * N_SENSORS * D_MODEL)
-		qkvBufWs = FloatArray(l2 * N_SENSORS * D_MODEL * 3)
-		attOutBufWs = FloatArray(l2 * N_SENSORS * D_MODEL)
-		ffnMidWs = FloatArray(l2 * N_SENSORS * D_MODEL * 2)
-		poolWeightsWs = FloatArray(l2)
+		// Pre-size up to full 120 s (600-frame) window once instead of reallocating ~8 MB every 3.5 s during warmup.
+		val capT = max(600, tLen)
+		val capL1 = (capT - 1) / 4 + 1
+		val capL2 = (capL1 - 1) / 2 + 1
+		wsCapT = capT
+		mImuScrWs = FloatArray(capT * 9 * 9)
+		mNatWs = FloatArray(capT * 3 * 9)
+		pNatWs = FloatArray(capT * 3 * 3)
+		wwNatWs = FloatArray(capT * 3 * 3)
+		velNatWs = FloatArray(capT * 3 * 3)
+		relPosNatWs = FloatArray(capT * 3 * 3)
+		mImuKWs = FloatArray(capT * 9 * 9)
+		tokWs = FloatArray(capT * N_SENSORS * IN_DIM)
+		projBufWs = FloatArray(N_SENSORS * capT * D_MODEL)
+		c1RowsWs = Array(N_SENSORS * capL1) { FloatArray(D_MODEL) }
+		xBufWs = FloatArray(capL2 * N_SENSORS * D_MODEL)
+		ctxBufWs = FloatArray(capL2 * N_SENSORS * D_MODEL)
+		blkScratch1Ws = FloatArray(capL2 * N_SENSORS * D_MODEL)
+		blkScratch2Ws = FloatArray(capL2 * N_SENSORS * D_MODEL)
+		qkvBufWs = FloatArray(capL2 * N_SENSORS * D_MODEL * 3)
+		attOutBufWs = FloatArray(capL2 * N_SENSORS * D_MODEL)
+		ffnMidWs = FloatArray(capL2 * N_SENSORS * D_MODEL * 2)
+		poolWeightsWs = FloatArray(capL2)
 	}
 
 	private fun transposeBlock(blk: BlockOffsets): TransposedBlock {
@@ -328,7 +332,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 		require(tLen >= 16) { "Window too short for AutoHeadingOriKotlinNet: T=$tLen" }
 		val l1 = (tLen - 1) / 4 + 1
 		val l2 = (l1 - 1) / 2 + 1
-		ensureWorkspace(tLen, l1, l2)
+		ensureWorkspace(tLen)
 
 		val mImuScr = mImuScrWs
 		val mNat = mNatWs

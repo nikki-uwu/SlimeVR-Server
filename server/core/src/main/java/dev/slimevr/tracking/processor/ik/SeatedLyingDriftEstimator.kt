@@ -155,11 +155,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		 * Vertical yaw in degrees from a row-major 3x3 rotation matrix.
 		 */
 		@JvmOverloads
-		fun verticalYawDegFromMat3(r9: DoubleArray, off: Int = 0): Double {
-			val s = r9[off + 2] - r9[off + 6]
-			val c = r9[off + 0] + r9[off + 8]
-			return if (s * s + c * c < 1e-12) 0.0 else atan2(s, c) * RAD_TO_DEG
-		}
+		fun verticalYawDegFromMat3(r9: DoubleArray, off: Int = 0): Double = IkMath.verticalYawDegFromMat3(r9, off)
 
 		/**
 		 * Standard iterative Cooley-Tukey radix-2 DIT FFT in-place.

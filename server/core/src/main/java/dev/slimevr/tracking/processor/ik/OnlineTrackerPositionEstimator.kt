@@ -6,8 +6,6 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
-import org.apache.commons.math3.linear.Array2DRowRealMatrix
-import org.apache.commons.math3.linear.EigenDecomposition
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -672,10 +670,14 @@ class OnlineTrackerPositionEstimator(
 			val gRaw = DoubleArray(36)
 			val rhsE = DoubleArray(6)
 			val bias6 = DoubleArray(36)
-			val matRaw = Array(6) { DoubleArray(6) }
-			val matBias = Array(6) { DoubleArray(6) }
-			val matDiff = Array(6) { DoubleArray(6) }
-			val matDeb = Array(6) { DoubleArray(6) }
+			val matBiasFlat = DoubleArray(36)
+			val matDiffFlat = DoubleArray(36)
+			val matDebFlat = DoubleArray(36)
+			val workA6 = DoubleArray(36)
+			val vMat6 = DoubleArray(36)
+			val eigs6 = DoubleArray(6)
+			val lFlat6 = DoubleArray(36)
+			val sol6 = DoubleArray(6)
 			val rhsDeb = DoubleArray(6)
 			val aMat = DoubleArray(18)
 			val yVec = DoubleArray(3)
@@ -812,22 +814,18 @@ class OnlineTrackerPositionEstimator(
 						}
 					}
 
-					for (r in 0 until 6) {
-						for (col in 0 until 6) {
-							matRaw[r][col] = gRaw[r * 6 + col]
-						}
+					if (!IkMath.cyclicJacobiSymmetric(6, gRaw, 0, eigs6, workA6, vMat6, ascending = false)) {
+						System.arraycopy(nom, 0, uCur, 0, 6)
+						break
 					}
-					val decRaw = EigenDecomposition(Array2DRowRealMatrix(matRaw, false))
-					val eigsRaw = decRaw.realEigenvalues
-					val vRaw = decRaw.v
 					for (k in 0 until 6) {
-						val rawD = max(0.0, eigsRaw[k])
+						val rawD = max(0.0, eigs6[k])
 						var bD = 0.0
 						for (r in 0 until 6) {
-							val vr = vRaw.getEntry(r, k)
+							val vr = vMat6[r * 6 + k]
 							var bvc = 0.0
 							for (col in 0 until 6) {
-								bvc += bias6[r * 6 + col] * vRaw.getEntry(col, k)
+								bvc += bias6[r * 6 + col] * vMat6[col * 6 + k]
 							}
 							bD += vr * bvc
 						}
@@ -850,51 +848,49 @@ class OnlineTrackerPositionEstimator(
 							var sumA = 0.0
 							var sumL = 0.0
 							for (k in 0 until 6) {
-								val vr = vRaw.getEntry(r, k)
-								val vc = vRaw.getEntry(col, k)
+								val vr = vMat6[r * 6 + k]
+								val vc = vMat6[col * 6 + k]
 								val lK = lamMode[k]
 								sumA += (ebFl[k] + lK) * vr * vc
 								sumL += lK * vr * vc
 							}
-							matDeb[r][col] = sumA
-							matDeb[col][r] = sumA
-							matBias[r][col] = sumL
-							matBias[col][r] = sumL
+							matDebFlat[r * 6 + col] = sumA
+							matDebFlat[col * 6 + r] = sumA
+							matBiasFlat[r * 6 + col] = sumL
+							matBiasFlat[col * 6 + r] = sumL
 						}
 					}
 					for (r in 0 until 6) {
 						var lp = 0.0
 						for (col in 0 until 6) {
-							lp += matBias[r][col] * uPr[col]
+							lp += matBiasFlat[r * 6 + col] * uPr[col]
 						}
 						rhsDeb[r] = rhsE[r] + lp
 					}
-					val sol = IkMath.solveLinearSystem(matDeb, rhsDeb, uPr)
-					System.arraycopy(sol, 0, uCur, 0, 6)
+					val okSol = IkMath.solveSpdCholeskyInPlace(6, matDebFlat, rhsDeb, sol6, lFlat6)
+					System.arraycopy(if (okSol) sol6 else uPr, 0, uCur, 0, 6)
 					clampEdgeAnatomicalStatic(e, uCur, lHp, lCh, lTh, lSn, lUa)
 				}
 
-				for (r in 0 until 6) {
-					for (col in 0 until 6) {
-						matDiff[r][col] = gRaw[r * 6 + col] - bias6[r * 6 + col]
-					}
+				for (idx in 0 until 36) {
+					matDiffFlat[idx] = gRaw[idx] - bias6[idx]
 				}
-				val decFinal = EigenDecomposition(Array2DRowRealMatrix(matDiff, false))
-				val eigsFinal = decFinal.realEigenvalues
-				val vFinal = decFinal.v
-				var minEig = Double.POSITIVE_INFINITY
-				for (k in 0 until 6) {
-					var rawD = 0.0
-					for (r in 0 until 6) {
-						val vr = vFinal.getEntry(r, k)
-						var gvc = 0.0
-						for (col in 0 until 6) {
-							gvc += gRaw[r * 6 + col] * vFinal.getEntry(col, k)
+				val okFinal = IkMath.cyclicJacobiSymmetric(6, matDiffFlat, 0, eigs6, workA6, vMat6, ascending = true)
+				var minEig = if (okFinal) Double.POSITIVE_INFINITY else Double.NaN
+				if (okFinal) {
+					for (k in 0 until 6) {
+						var rawD = 0.0
+						for (r in 0 until 6) {
+							val vr = vMat6[r * 6 + k]
+							var gvc = 0.0
+							for (col in 0 until 6) {
+								gvc += gRaw[r * 6 + col] * vMat6[col * 6 + k]
+							}
+							rawD += vr * gvc
 						}
-						rawD += vr * gvc
+						val chk = eigs6[k].coerceIn(0.0, max(0.0, rawD))
+						if (chk < minEig) minEig = chk
 					}
-					val chk = eigsFinal[k].coerceIn(0.0, max(0.0, rawD))
-					if (chk < minEig) minEig = chk
 				}
 
 				var allFinite = true
@@ -992,7 +988,7 @@ class OnlineTrackerPositionEstimator(
 	private var hmdSpdLatest: Double = 0.0
 	private var hmdRotDegSLatest: Double = 0.0
 	private var hasPrevHmdOmegaQ: Boolean = false
-	private var prevHmdOmegaQ: Quaternion = Quaternion.IDENTITY
+	private val prevHmdOmegaQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 
 	@Volatile
 	var hmdInstOmegaDegS: Double = 0.0
@@ -1161,15 +1157,17 @@ class OnlineTrackerPositionEstimator(
 	private var histWrite = 0
 	private var histCount = 0
 
-	// Scratch arrays (zero per-tick heap allocations)
+	// Scratch arrays (zero per-tick and 1 Hz solve heap allocations)
 	private val aEdge = DoubleArray(18) // 3x6 row-major
 	private val yEdge = DoubleArray(3)
 	private val rEdge = DoubleArray(3)
-	private val zero6 = DoubleArray(6)
-	private val solveMat6 = Array(6) { DoubleArray(6) }
+	private val solveMat6Flat = DoubleArray(36)
+	private val solveL6Flat = DoubleArray(36)
+	private val solveX6 = DoubleArray(6)
 	private val solveRhs6 = DoubleArray(6)
-	private val eigMat6 = Array(6) { DoubleArray(6) }
-	private val solveMat3 = Array(3) { DoubleArray(3) }
+	private val solveMat3Flat = DoubleArray(9)
+	private val solveL3Flat = DoubleArray(9)
+	private val solveX3 = DoubleArray(3)
 	private val solveRhs3 = DoubleArray(3)
 	private val ageScratch = DoubleArray(NUM_TRACKERS)
 	private val kFrob = DoubleArray(NUM_TRACKERS)
@@ -1178,7 +1176,10 @@ class OnlineTrackerPositionEstimator(
 	private val edgeWeightedDt = DoubleArray(totalEdges)
 	private val bclsSigK = Array(NUM_TRACKERS) { DoubleArray(9) }
 	private val bclsBias6 = DoubleArray(36)
-	private val bclsDiff6 = Array(6) { DoubleArray(6) }
+	private val bclsDiff6Flat = DoubleArray(36)
+	private val bclsWorkA36 = DoubleArray(36)
+	private val bclsV36 = DoubleArray(36)
+	private val bclsEigs6 = DoubleArray(6)
 	private val bclsG6 = DoubleArray(36)
 	private val bclsEigTmp = DoubleArray(6)
 	private val bclsEvalAsc = DoubleArray(6)
@@ -1754,6 +1755,8 @@ class OnlineTrackerPositionEstimator(
 		hasPrevHmdOmegaQ = false
 		hmdInstOmegaDegS = 0.0
 		resetYStandStepCandidate()
+		// Zero cached tracker rotation matrices so pre-heading ingest falls back cleanly on tick 0 after resets.
+		rAdjLatest.fill(0.0)
 		aComCh.fill(0.0)
 		ahCom.fill(0.0)
 		kComCh.fill(0.0)
@@ -2011,8 +2014,6 @@ class OnlineTrackerPositionEstimator(
 		if (lUa != null) packTracker(7, lUa, nowNs) else packAbsentTracker(7)
 		if (rUa != null) packTracker(8, rUa, nowNs) else packAbsentTracker(8)
 
-		val ph = head?.position
-		val qh = head?.getRotation()
 		val hasPositionalHmd = (head != null && head.hasPosition && head.hasRotation)
 		var hmdAgeMs = if (hasPositionalHmd) {
 			val ldt = head.lastDataTickNs
@@ -2020,25 +2021,47 @@ class OnlineTrackerPositionEstimator(
 		} else {
 			1e9
 		}
+		var hasQHmd = false
+		var qhX = 0.0
+		var qhY = 0.0
+		var qhZ = 0.0
+		var qhW = 1.0
 		var hasInvalidInput = false
-		if (head != null && hasPositionalHmd) {
-			if (ph == null || !IkMath.isFiniteVec3(ph) || qh == null || !IkMath.isFiniteNonZeroQuat(qh)) {
-				hmdAgeMs = 1e9
-				hasInvalidInput = true
+		// Check head != null before reading value-class position/rotation to avoid nullable boxing on the 200 Hz hot path.
+		if (head != null) {
+			val ph = head.position
+			val qh = head.getRotation()
+			val phValid = IkMath.isFiniteVec3(ph)
+			val qhValid = IkMath.isFiniteNonZeroQuat(qh)
+			if (qhValid) {
+				hasQHmd = true
+				qhX = qh.x.toDouble()
+				qhY = qh.y.toDouble()
+				qhZ = qh.z.toDouble()
+				qhW = qh.w.toDouble()
+			}
+			if (hasPositionalHmd) {
+				if (!phValid || !qhValid) {
+					hmdAgeMs = 1e9
+					hasInvalidInput = true
+				} else {
+					pHmdLatest[0] = ph.x.toDouble()
+					pHmdLatest[1] = ph.y.toDouble()
+					pHmdLatest[2] = ph.z.toDouble()
+				}
 			} else {
-				pHmdLatest[0] = ph.x.toDouble()
-				pHmdLatest[1] = ph.y.toDouble()
-				pHmdLatest[2] = ph.z.toDouble()
+				if (!phValid || !qhValid) {
+					hasInvalidInput = true
+				} else {
+					pHmdLatest[0] = ph.x.toDouble()
+					pHmdLatest[1] = ph.y.toDouble()
+					pHmdLatest[2] = ph.z.toDouble()
+				}
 			}
 		} else {
-			val phOrNull = ph ?: Vector3.NULL
-			if (!IkMath.isFiniteVec3(phOrNull) || (qh != null && !IkMath.isFiniteNonZeroQuat(qh))) {
-				hasInvalidInput = true
-			} else {
-				pHmdLatest[0] = phOrNull.x.toDouble()
-				pHmdLatest[1] = phOrNull.y.toDouble()
-				pHmdLatest[2] = phOrNull.z.toDouble()
-			}
+			pHmdLatest[0] = 0.0
+			pHmdLatest[1] = 0.0
+			pHmdLatest[2] = 0.0
 		}
 
 		externalHmdOffHead = skeleton.ikHeadingManager.autoHeading.isHmdOffHeadLatest()
@@ -2057,7 +2080,11 @@ class OnlineTrackerPositionEstimator(
 			dt = dt,
 			agesMs = ageScratch,
 			enforceLiveGuard = true,
-			qHmd = if (qh != null && IkMath.isFiniteNonZeroQuat(qh)) qh else null,
+			hasQHmd = hasQHmd,
+			qhX = qhX,
+			qhY = qhY,
+			qhZ = qhZ,
+			qhW = qhW,
 			hmdAgeMs = hmdAgeMs,
 			hasPositionalHmd = hasPositionalHmd,
 			hasInvalidInput = hasInvalidInput,
@@ -2080,8 +2107,19 @@ class OnlineTrackerPositionEstimator(
 	private fun packTracker(idx: Int, tracker: dev.slimevr.tracking.trackers.Tracker, nowNs: Long) {
 		val q = tracker.getRotation()
 		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
+		val off = idx * 9
 		if (!IkMath.isFiniteNonZeroQuat(q) || !IkMath.isFiniteVec3(aW)) {
+			// Zero this slot's cached rotation so pre-heading ingest falls back cleanly instead of reading stale pre-dropout data.
+			rAdjLatest.fill(0.0, off, off + 9)
 			ageScratch[idx] = 1e9
+			return
+		}
+		val ldt = tracker.lastDataTickNs
+		val ageMs = if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
+		ageScratch[idx] = ageMs
+		if (!(ageMs <= MAX_AGE_MS)) {
+			// Zero stale RF-dropout slot cache so recovery tick 0 reads fresh tracker.getRotation() instead of frozen pre-dropout yaw.
+			rAdjLatest.fill(0.0, off, off + 9)
 			return
 		}
 		val base = idx * CHANNELS_PER_TRACKER
@@ -2089,9 +2127,7 @@ class OnlineTrackerPositionEstimator(
 		xNow[base + 1] = aW.y.toDouble()
 		xNow[base + 2] = aW.z.toDouble()
 		IkMath.quatToMat3(q, xNow, base + 3)
-		System.arraycopy(xNow, base + 3, rAdjLatest, idx * 9, 9)
-		val ldt = tracker.lastDataTickNs
-		ageScratch[idx] = if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
+		System.arraycopy(xNow, base + 3, rAdjLatest, off, 9)
 	}
 
 	/**
@@ -2128,11 +2164,16 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 		if (hasInvalid) {
+			rAdjLatest.fill(0.0)
 			return stepPacked(
 				dt = dt,
 				agesMs = ageScratch,
 				enforceLiveGuard = false,
-				qHmd = null,
+				hasQHmd = false,
+				qhX = 0.0,
+				qhY = 0.0,
+				qhZ = 0.0,
+				qhW = 1.0,
 				hmdAgeMs = 0.0,
 				hasPositionalHmd = false,
 				hasInvalidInput = true,
@@ -2146,8 +2187,13 @@ class OnlineTrackerPositionEstimator(
 			xNow[base + 1] = aWorld9x3[aOff + 1]
 			xNow[base + 2] = aWorld9x3[aOff + 2]
 			System.arraycopy(rAdj9x9, rOff, xNow, base + 3, 9)
-			System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
-			ageScratch[i] = ageMs9?.get(i) ?: 0.0
+			val ageMs = ageMs9?.get(i) ?: 0.0
+			ageScratch[i] = ageMs
+			if (!(ageMs <= MAX_AGE_MS)) {
+				rAdjLatest.fill(0.0, rOff, rOff + 9)
+			} else {
+				System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
+			}
 		}
 		if (pHmd3 != null) {
 			pHmdLatest[0] = pHmd3[0]
@@ -2158,7 +2204,18 @@ class OnlineTrackerPositionEstimator(
 			pHmdLatest[1] = 0.0
 			pHmdLatest[2] = 0.0
 		}
-		return stepPacked(dt, ageScratch, enforceLiveGuard = false, qHmd = null, hmdAgeMs = 0.0, hasPositionalHmd = false)
+		return stepPacked(
+			dt = dt,
+			agesMs = ageScratch,
+			enforceLiveGuard = false,
+			hasQHmd = false,
+			qhX = 0.0,
+			qhY = 0.0,
+			qhZ = 0.0,
+			qhW = 1.0,
+			hmdAgeMs = 0.0,
+			hasPositionalHmd = false,
+		)
 	}
 
 	/**
@@ -2196,11 +2253,16 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 		if (hasInvalid) {
+			rAdjLatest.fill(0.0)
 			return stepPacked(
 				dt = dt,
 				agesMs = ageScratch,
 				enforceLiveGuard = true,
-				qHmd = null,
+				hasQHmd = false,
+				qhX = 0.0,
+				qhY = 0.0,
+				qhZ = 0.0,
+				qhW = 1.0,
 				hmdAgeMs = 1e9,
 				hasPositionalHmd = true,
 				hasInvalidInput = true,
@@ -2214,30 +2276,42 @@ class OnlineTrackerPositionEstimator(
 			xNow[base + 1] = aWorld9x3[aOff + 1]
 			xNow[base + 2] = aWorld9x3[aOff + 2]
 			System.arraycopy(rAdj9x9, rOff, xNow, base + 3, 9)
-			System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
-			ageScratch[i] = ageMs9?.get(i) ?: 0.0
+			val ageMs = ageMs9?.get(i) ?: 0.0
+			ageScratch[i] = ageMs
+			if (!(ageMs <= MAX_AGE_MS)) {
+				rAdjLatest.fill(0.0, rOff, rOff + 9)
+			} else {
+				System.arraycopy(rAdj9x9, rOff, rAdjLatest, rOff, 9)
+			}
 		}
 		pHmdLatest[0] = pHmd3[0]
 		pHmdLatest[1] = pHmd3[1]
 		pHmdLatest[2] = pHmd3[2]
-		return stepPacked(dt, ageScratch, enforceLiveGuard = true, qHmd = qHmd, hmdAgeMs = hmdAgeMs, hasPositionalHmd = true)
+		return stepPacked(
+			dt = dt,
+			agesMs = ageScratch,
+			enforceLiveGuard = true,
+			hasQHmd = true,
+			qhX = qHmd.x.toDouble(),
+			qhY = qHmd.y.toDouble(),
+			qhZ = qHmd.z.toDouble(),
+			qhW = qHmd.w.toDouble(),
+			hmdAgeMs = hmdAgeMs,
+			hasPositionalHmd = true,
+		)
 	}
 
-	private fun setHmdVelAnchor(q: Quaternion?) {
+	private fun setHmdVelAnchor(hasQ: Boolean, qx: Double, qy: Double, qz: Double, qw: Double) {
 		hmdVelAnchorPos[0] = pHmdLatest[0]
 		hmdVelAnchorPos[1] = pHmdLatest[1]
 		hmdVelAnchorPos[2] = pHmdLatest[2]
-		if (q != null) {
-			val x = q.x.toDouble()
-			val y = q.y.toDouble()
-			val z = q.z.toDouble()
-			val w = q.w.toDouble()
-			val n = sqrt(x * x + y * y + z * z + w * w)
+		if (hasQ) {
+			val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
 			val inv = if (n > 1e-8) 1.0 / n else 1.0
-			hmdVelAnchorQ[0] = x * inv
-			hmdVelAnchorQ[1] = y * inv
-			hmdVelAnchorQ[2] = z * inv
-			hmdVelAnchorQ[3] = w * inv
+			hmdVelAnchorQ[0] = qx * inv
+			hmdVelAnchorQ[1] = qy * inv
+			hmdVelAnchorQ[2] = qz * inv
+			hmdVelAnchorQ[3] = qw * inv
 		} else {
 			hmdVelAnchorQ[0] = 0.0
 			hmdVelAnchorQ[1] = 0.0
@@ -2252,9 +2326,13 @@ class OnlineTrackerPositionEstimator(
 		dt: Double,
 		agesMs: DoubleArray,
 		enforceLiveGuard: Boolean,
-		qHmd: Quaternion?,
+		hasQHmd: Boolean,
+		qhX: Double,
+		qhY: Double,
+		qhZ: Double,
+		qhW: Double,
 		hmdAgeMs: Double,
-		hasPositionalHmd: Boolean = (qHmd != null),
+		hasPositionalHmd: Boolean = hasQHmd,
 		hasInvalidInput: Boolean = false,
 	): Boolean {
 		// Gate SVF4 and CoM filters on packet freshness & finiteness BEFORE stepping filter state so stale or NaN/Inf/zero-quat frames
@@ -2263,7 +2341,16 @@ class OnlineTrackerPositionEstimator(
 		if (!anyStale && (!pHmdLatest[0].isFinite() || !pHmdLatest[1].isFinite() || !pHmdLatest[2].isFinite())) {
 			anyStale = true
 		}
-		if (!anyStale && qHmd != null && !IkMath.isFiniteNonZeroQuat(qHmd)) {
+		if (!anyStale &&
+			hasQHmd &&
+			(
+				!qhX.isFinite() ||
+					!qhY.isFinite() ||
+					!qhZ.isFinite() ||
+					!qhW.isFinite() ||
+					qhX * qhX + qhY * qhY + qhZ * qhZ + qhW * qhW <= 1e-24
+				)
+		) {
 			anyStale = true
 		}
 		if (!anyStale) {
@@ -2301,18 +2388,37 @@ class OnlineTrackerPositionEstimator(
 		val resetFilter = !svfInitialized || !dt.isFinite() || dt <= 0.0 || stepDt <= 0.0 || stepDt > MAX_DT_S
 
 		// Shift HMD position to cervical neck base when qHmd is available so pure head rotation does not create fake linear acceleration
-		if (qHmd != null) {
-			IkMath.quatToMat3(qHmd, rHmdScratch, 0)
+		if (hasQHmd) {
+			IkMath.quatToMat3(qhX, qhY, qhZ, qhW, rHmdScratch, 0)
 			pHmdSvf[0] = pHmdLatest[0] + headShiftM * rHmdScratch[2] - neckLengthM * rHmdScratch[1]
 			pHmdSvf[1] = pHmdLatest[1] + headShiftM * rHmdScratch[5] - neckLengthM * rHmdScratch[4]
 			pHmdSvf[2] = pHmdLatest[2] + headShiftM * rHmdScratch[8] - neckLengthM * rHmdScratch[7]
 			if (resetFilter || !hasPrevHmdOmegaQ) {
-				prevHmdOmegaQ = qHmd
+				prevHmdOmegaQ[0] = qhX
+				prevHmdOmegaQ[1] = qhY
+				prevHmdOmegaQ[2] = qhZ
+				prevHmdOmegaQ[3] = qhW
 				hasPrevHmdOmegaQ = true
 				hmdInstOmegaDegS = 0.0
 			} else if (stepDt > 1e-4) {
-				val instDegS = min(2000.0, IkMath.quatAngleDeg(qHmd, prevHmdOmegaQ) / stepDt)
-				prevHmdOmegaQ = qHmd
+				val instDegS = min(
+					2000.0,
+					IkMath.quatAngleDeg(
+						qhX,
+						qhY,
+						qhZ,
+						qhW,
+						prevHmdOmegaQ[0],
+						prevHmdOmegaQ[1],
+						prevHmdOmegaQ[2],
+						prevHmdOmegaQ[3],
+					) /
+						stepDt,
+				)
+				prevHmdOmegaQ[0] = qhX
+				prevHmdOmegaQ[1] = qhY
+				prevHmdOmegaQ[2] = qhZ
+				prevHmdOmegaQ[3] = qhW
 				val alpha = stepDt / (0.04 + stepDt)
 				hmdInstOmegaDegS += alpha * (instDegS - hmdInstOmegaDegS)
 			}
@@ -2483,7 +2589,7 @@ class OnlineTrackerPositionEstimator(
 		var uprightPostureOk = true
 		if (enforceLiveGuard) {
 			if (!hasHmdVelAnchor) {
-				setHmdVelAnchor(qHmd)
+				setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
 				hmdSpdLatest = 0.0
 				hmdRotDegSLatest = 0.0
 			} else {
@@ -2493,8 +2599,22 @@ class OnlineTrackerPositionEstimator(
 					val dy = pHmdLatest[1] - hmdVelAnchorPos[1]
 					val dz = pHmdLatest[2] - hmdVelAnchorPos[2]
 					hmdSpdLatest = sqrt(dx * dx + dy * dy + dz * dz) / dWin
-					hmdRotDegSLatest = if (qHmd != null) IkMath.quatAngleDeg(qHmd, hmdVelAnchorQ) / dWin else 0.0
-					setHmdVelAnchor(qHmd)
+					hmdRotDegSLatest = if (hasQHmd) {
+						IkMath.quatAngleDeg(
+							qhX,
+							qhY,
+							qhZ,
+							qhW,
+							hmdVelAnchorQ[0],
+							hmdVelAnchorQ[1],
+							hmdVelAnchorQ[2],
+							hmdVelAnchorQ[3],
+						) /
+							dWin
+					} else {
+						0.0
+					}
+					setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
 				}
 			}
 
@@ -2864,7 +2984,7 @@ class OnlineTrackerPositionEstimator(
 		return true
 	}
 
-	/** Solves active and auxiliary edges via stock `commons-math3` Cholesky & EigenDecomposition and updates GREEN flags. */
+	/** Solves active and auxiliary edges via zero-alloc in-place Cholesky & cyclic Jacobi and updates GREEN flags. */
 	@JvmOverloads
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
 		val allLockedNow = isLockedGreen()
@@ -2879,13 +2999,14 @@ class OnlineTrackerPositionEstimator(
 			prepareBclsDebiasedGram(ed)
 			for (i in 0 until 6) {
 				solveRhs6[i] = r[i] + lam * pr[i]
+				val rowOff = i * 6
 				for (j in 0 until 6) {
-					solveMat6[i][j] = bclsG6[i * 6 + j] + if (i == j) lam else 0.0
+					solveMat6Flat[rowOff + j] = bclsG6[rowOff + j] + if (i == j) lam else 0.0
 				}
 			}
-			val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, pr)
+			val ok = IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, solveX6, solveL6Flat)
 			val dstOn = uOnlineHat[e]
-			System.arraycopy(sol, 0, dstOn, 0, 6)
+			System.arraycopy(if (ok) solveX6 else pr, 0, dstOn, 0, 6)
 			clampEdgeAnatomical(e, dstOn)
 			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
 				val aIdx = e - 6
@@ -2894,13 +3015,14 @@ class OnlineTrackerPositionEstimator(
 				prepareBclsDebiasedGram(ed, armGram[aIdx], armWeightedDt[aIdx])
 				for (i in 0 until 6) {
 					solveRhs6[i] = armR[i] + COLD_LAMBDA * armNom[i]
+					val rowOff = i * 6
 					for (j in 0 until 6) {
-						solveMat6[i][j] = bclsG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+						solveMat6Flat[rowOff + j] = bclsG6[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
 					}
 				}
-				val solArm = IkMath.solveLinearSystem(solveMat6, solveRhs6, armNom)
+				val okArm = IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, solveX6, solveL6Flat)
 				val armDst = uHeadingArmOnlineHat[aIdx]
-				System.arraycopy(solArm, 0, armDst, 0, 6)
+				System.arraycopy(if (okArm) solveX6 else armNom, 0, armDst, 0, 6)
 				clampEdgeAnatomical(e, armDst)
 			}
 			fuseEdgeWithCachedBg(e)
@@ -2910,12 +3032,13 @@ class OnlineTrackerPositionEstimator(
 		if (!allLockedNow) {
 			for (i in 0 until 3) {
 				solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
+				val rowOff = i * 3
 				for (j in 0 until 3) {
-					solveMat3[i][j] = gramCh[i * 3 + j] + if (i == j) COLD_LAMBDA else 0.0
+					solveMat3Flat[rowOff + j] = gramCh[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
 				}
 			}
-			val solCh = IkMath.solveLinearSystem(solveMat3, solveRhs3, uChPrior)
-			System.arraycopy(solCh, 0, uChHat, 0, 3)
+			val okCh = IkMath.solveSpdCholeskyInPlace(3, solveMat3Flat, solveRhs3, solveX3, solveL3Flat)
+			System.arraycopy(if (okCh) solveX3 else uChPrior, 0, uChHat, 0, 3)
 			clampVec3(uChHat, 0, 0.55)
 		}
 		publishHeadingSnapshot()
@@ -3305,13 +3428,15 @@ class OnlineTrackerPositionEstimator(
 		boutLastRelRms = sqrt(alignedR2 / alignedY2)
 		buildAlignedInnovRhs6(e, cHat, sHat, uCur, boutB6)
 		for (i in 0 until 6) {
+			val rowOff = i * 6
 			for (j in 0 until 6) {
-				solveMat6[i][j] = boutG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+				solveMat6Flat[rowOff + j] = boutG6[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
 			}
 		}
-		val du = IkMath.solveLinearSystem(solveMat6, boutB6, zero6)
-		val duP = sqrt(du[0] * du[0] + du[1] * du[1] + du[2] * du[2])
-		val duC = sqrt(du[3] * du[3] + du[4] * du[4] + du[5] * du[5])
+		// solveSpdCholeskyInPlace zeroes solveX6 on failure, matching the zero6 fallback.
+		IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, boutB6, solveX6, solveL6Flat)
+		val duP = sqrt(solveX6[0] * solveX6[0] + solveX6[1] * solveX6[1] + solveX6[2] * solveX6[2])
+		val duC = sqrt(solveX6[3] * solveX6[3] + solveX6[4] * solveX6[4] + solveX6[5] * solveX6[5])
 		boutLastDuM = max(duP, duC)
 		boutLastMinEig = minEig
 		boutLastCos = cHat
@@ -3485,12 +3610,13 @@ class OnlineTrackerPositionEstimator(
 				buildAlignedColdRhs6(e, c, s, boutB6)
 				for (i in 0 until 6) {
 					solveRhs6[i] = boutB6[i] + COLD_LAMBDA * uNomE[i]
+					val rowOff = i * 6
 					for (j in 0 until 6) {
-						solveMat6[i][j] = boutG6[i * 6 + j] + if (i == j) COLD_LAMBDA else 0.0
+						solveMat6Flat[rowOff + j] = boutG6[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
 					}
 				}
-				val sol = IkMath.solveLinearSystem(solveMat6, solveRhs6, uNomE)
-				System.arraycopy(sol, 0, boutU6, 0, 6)
+				val okSol = IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, solveX6, solveL6Flat)
+				System.arraycopy(if (okSol) solveX6 else uNomE, 0, boutU6, 0, 6)
 				clampEdgeAnatomical(e, boutU6)
 				val a1 = bilinear4(boutBxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
 				val b1 = bilinear4(boutBjxz[e], 1.0, boutU6[0], boutU6[1], boutU6[2], 1.0, boutU6[3], boutU6[4], boutU6[5])
@@ -3590,28 +3716,30 @@ class OnlineTrackerPositionEstimator(
 		}
 	}
 
-	/** Decomposes `(g - bclsBias6)` and records non-negative raw Rayleigh diagonals `v_k^T G v_k`. */
-	private fun decomposeRawMinusBias(g: DoubleArray): EigenDecomposition {
-		for (i in 0 until 6) {
-			for (j in 0 until 6) {
-				bclsDiff6[i][j] = g[i * 6 + j] - bclsBias6[i * 6 + j]
-			}
+	/**
+	 * Zero-allocation eigendecomposition of `(g - bclsBias6)` into `bclsEigs6` / `bclsV36`,
+	 * recording non-negative raw Rayleigh diagonals `v_k^T G v_k` into `bclsRawDiag`.
+	 */
+	private fun decomposeRawMinusBias(g: DoubleArray): Boolean {
+		for (idx in 0 until 36) {
+			bclsDiff6Flat[idx] = g[idx] - bclsBias6[idx]
 		}
-		val dec = EigenDecomposition(Array2DRowRealMatrix(bclsDiff6, false))
-		val vMat = dec.v
+		if (!IkMath.cyclicJacobiSymmetric(6, bclsDiff6Flat, 0, bclsEigs6, bclsWorkA36, bclsV36, ascending = true)) {
+			return false
+		}
 		for (k in 0 until 6) {
 			var rawD = 0.0
 			for (i in 0 until 6) {
-				val vi = vMat.getEntry(i, k)
+				val vi = bclsV36[i * 6 + k]
 				var gvj = 0.0
 				for (j in 0 until 6) {
-					gvj += g[i * 6 + j] * vMat.getEntry(j, k)
+					gvj += g[i * 6 + j] * bclsV36[j * 6 + k]
 				}
 				rawD += vi * gvj
 			}
 			bclsRawDiag[k] = max(0.0, rawD)
 		}
-		return dec
+		return true
 	}
 
 	private fun prepareBclsDebiasedGram(
@@ -3626,21 +3754,18 @@ class OnlineTrackerPositionEstimator(
 		buildEdgeNoiseBias6(ed, wDt)
 		val meRaw = symmetricExtremeEigenvalue6(g, wantMax = false)
 		val meBias = symmetricExtremeEigenvalue6(bclsBias6, wantMax = true)
-		if (meRaw <= 2.0 * meBias) {
+		if (meRaw <= 2.0 * meBias || !decomposeRawMinusBias(g)) {
 			System.arraycopy(g, 0, bclsG6, 0, 36)
 			return
 		}
-		val dec = decomposeRawMinusBias(g)
-		val eigs = dec.realEigenvalues
-		val vMat = dec.v
 		for (k in 0 until 6) {
-			bclsEigTmp[k] = max(eigs[k], BCLS_RAW_FLOOR_FRAC * bclsRawDiag[k])
+			bclsEigTmp[k] = max(bclsEigs6[k], BCLS_RAW_FLOOR_FRAC * bclsRawDiag[k])
 		}
 		for (i in 0 until 6) {
 			for (j in i until 6) {
 				var sum = 0.0
 				for (k in 0 until 6) {
-					sum += bclsEigTmp[k] * vMat.getEntry(i, k) * vMat.getEntry(j, k)
+					sum += bclsEigTmp[k] * bclsV36[i * 6 + k] * bclsV36[j * 6 + k]
 				}
 				bclsG6[i * 6 + j] = sum
 				bclsG6[j * 6 + i] = sum
@@ -3651,21 +3776,22 @@ class OnlineTrackerPositionEstimator(
 	private fun computeBclsCheckEigenvalues(ed: EdgeDef) {
 		val g = gram[ed.index]
 		if (edgeWeightedDt[ed.index] <= 1e-6) {
-			for (i in 0 until 6) {
-				for (j in 0 until 6) {
-					eigMat6[i][j] = g[i * 6 + j]
-				}
+			if (IkMath.cyclicJacobiSymmetric(6, g, 0, bclsEigs6, bclsWorkA36, outVFlat = null, ascending = true)) {
+				for (k in 0 until 6) bclsEvalAsc[k] = max(0.0, bclsEigs6[k])
+			} else {
+				bclsEvalAsc.fill(0.0)
 			}
-			val eigs = EigenDecomposition(Array2DRowRealMatrix(eigMat6, false)).realEigenvalues
-			for (k in 0 until 6) bclsEvalAsc[k] = max(0.0, eigs[k])
-		} else {
-			buildEdgeNoiseBias6(ed)
-			val dec = decomposeRawMinusBias(g)
-			val eigs = dec.realEigenvalues
-			for (k in 0 until 6) {
-				bclsEvalAsc[k] = eigs[k].coerceIn(0.0, bclsRawDiag[k])
-			}
+			return
 		}
+		buildEdgeNoiseBias6(ed)
+		if (!decomposeRawMinusBias(g)) {
+			bclsEvalAsc.fill(0.0)
+			return
+		}
+		for (k in 0 until 6) {
+			bclsEvalAsc[k] = bclsEigs6[k].coerceIn(0.0, bclsRawDiag[k])
+		}
+		// Clamping to bclsRawDiag can reorder adjacent eigenvalues, so sort ascending in place.
 		for (i in 1 until 6) {
 			val key = bclsEvalAsc[i]
 			var j = i - 1
@@ -3678,21 +3804,10 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	private fun symmetricExtremeEigenvalue6(sym: DoubleArray, wantMax: Boolean): Double {
-		for (i in 0 until 6) {
-			for (j in 0 until 6) {
-				eigMat6[i][j] = sym[i * 6 + j]
-			}
+		if (!IkMath.cyclicJacobiSymmetric(6, sym, 0, bclsEigs6, bclsWorkA36, outVFlat = null, ascending = true)) {
+			return 0.0
 		}
-		val eigs = EigenDecomposition(Array2DRowRealMatrix(eigMat6, false)).realEigenvalues
-		var extreme = eigs[0]
-		for (i in 1 until eigs.size) {
-			if (wantMax) {
-				if (eigs[i] > extreme) extreme = eigs[i]
-			} else {
-				if (eigs[i] < extreme) extreme = eigs[i]
-			}
-		}
-		return extreme
+		return if (wantMax) bclsEigs6[5] else bclsEigs6[0]
 	}
 
 	private fun symmetricMinEigenvalue6(sym: DoubleArray): Double = symmetricExtremeEigenvalue6(sym, wantMax = false)

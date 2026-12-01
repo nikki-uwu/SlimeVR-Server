@@ -2,6 +2,8 @@ package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -191,6 +193,7 @@ class BlindTrackerAutoId {
 		}
 		private val COS_GRID = DoubleArray(N_YAW_GRID) { i -> cos(TH_GRID[i]) }
 		private val SIN_GRID = DoubleArray(N_YAW_GRID) { i -> sin(TH_GRID[i]) }
+		private val HAND_DIAG_REG = doubleArrayOf(15.0, 15.0, 15.0, 3.0, 3.0, 3.0, 1.0)
 
 		fun roleToBoneTier(role: Int): BoneTier = when (role) {
 			IkDefaults.IMU_HIP -> BoneTier.HIP
@@ -219,6 +222,245 @@ class BlindTrackerAutoId {
 			Topology.T6 -> SLOTS_6T.copyOf()
 			Topology.T7 -> SLOTS_7T.copyOf()
 			Topology.T9 -> SLOTS_9T.copyOf()
+		}
+
+		/**
+		 * Reusable evaluation scratch workspace owned by [LiveSwapMonitor] under `evalLock`.
+		 *
+		 * Eliminates ~28 MB of transient heap churn on every 5-second swap check while keeping peak
+		 * memory compact (~4 MB for `CAP = 1800, k = 9`) by aliasing full-rate HMD buffers with
+		 * per-tracker extraction buffers and freeing the entire workspace on `reset`/`dismiss`/`shutdown`.
+		 */
+		internal class EvalWorkspace(val minCap: Int = 0) {
+			// Full-rate n-length buffers shared sequentially across prepareHmdSubsampled -> extractTrackersSubsampled
+			var tmpN3A = DoubleArray(0)
+			var tmpN3B = DoubleArray(0)
+			var tmpN3C = DoubleArray(0)
+			var tmpN3D = DoubleArray(0)
+			var tmpN9A = DoubleArray(0)
+			var tmpN9B = DoubleArray(0)
+			var tmpN9C = DoubleArray(0)
+			var dpH = DoubleArray(0)
+			var dqH = DoubleArray(0)
+			var dts = DoubleArray(0)
+			var tmpNBoolA = BooleanArray(0)
+			var frStep = BooleanArray(0)
+			var hFrozen = BooleanArray(0)
+			var hOk = BooleanArray(0)
+			var ivScratch = IntArray(0)
+			var idxBuf = IntArray(0)
+
+			// Subsampled ns-length HMD and tracker arrays
+			var ts = DoubleArray(0)
+			var dtSub = DoubleArray(0)
+			var ahS = DoubleArray(0)
+			var khS = DoubleArray(0)
+			var phS = DoubleArray(0)
+			var rhS = DoubleArray(0)
+			var vhS = BooleanArray(0)
+			var pnkS = DoubleArray(0)
+			var phYBuf = DoubleArray(0)
+			var upS = BooleanArray(0)
+			val aS = Array(IkDefaults.NUM_IMUS) { DoubleArray(0) }
+			val rS = Array(IkDefaults.NUM_IMUS) { DoubleArray(0) }
+			val kS = Array(IkDefaults.NUM_IMUS) { DoubleArray(0) }
+			val vS = Array(IkDefaults.NUM_IMUS) { BooleanArray(0) }
+			var lhPosS = DoubleArray(0)
+			var lhValidS = BooleanArray(0)
+			var rhPosS = DoubleArray(0)
+			var rhValidS = BooleanArray(0)
+			var handValidI = BooleanArray(0)
+
+			// Zero-phase filter, SO(3) projection, and pairwise coupling scratch
+			val zpScratch = IkMath.ZpFilterScratch(minCap)
+			val so3MtM9 = DoubleArray(9)
+			val so3A9 = DoubleArray(9)
+			val so3V9 = DoubleArray(9)
+			val so3Eigs3 = DoubleArray(3)
+			val so3Tmp9 = DoubleArray(9)
+			var rawIdx = IntArray(0)
+			var actIdx = IntArray(0)
+			val subIdx = IntArray(MAX_PAIR_FIT_SAMPLES)
+			val ata = DoubleArray(36)
+			val aty = DoubleArray(6)
+			val lFlat = DoubleArray(36)
+			val uCur = DoubleArray(6)
+			val bestU = DoubleArray(6)
+			val aRow = DoubleArray(18)
+			val out9 = DoubleArray(9)
+			var p1x = DoubleArray(0)
+			var p1z = DoubleArray(0)
+			var p2x = DoubleArray(0)
+			var p2z = DoubleArray(0)
+			var cwArr = DoubleArray(0)
+			var rn = DoubleArray(0)
+			var rnSorted = DoubleArray(0)
+			var huberActIdx = IntArray(0)
+			var huberW = DoubleArray(0)
+
+			// Hand active-sphere fit scratch (reused across up to 18 hand fits per eval)
+			var handIdx0 = IntArray(0)
+			var handIdxDesp = IntArray(0)
+			var handActLocal = IntArray(0)
+			var handSelIdx = IntArray(0)
+			val handSubIdx = IntArray(MAX_HAND_FIT_SAMPLES)
+			var handRelAll = DoubleArray(0)
+			var handRxBuf = DoubleArray(0)
+			var handRyBuf = DoubleArray(0)
+			var handRzBuf = DoubleArray(0)
+			var handSelRel = DoubleArray(0)
+			val handSubRel = DoubleArray(MAX_HAND_FIT_SAMPLES * 3)
+			val handRcW = DoubleArray(MAX_HAND_FIT_SAMPLES * 9)
+			val handRi = DoubleArray(MAX_HAND_FIT_SAMPLES * 9)
+			val handHFlat = DoubleArray(49)
+			val handLFlat = DoubleArray(49)
+			val handGVec = DoubleArray(7)
+			val handStOut = DoubleArray(7)
+			val handJRow = DoubleArray(7)
+			val handResCm = DoubleArray(MAX_HAND_FIT_SAMPLES)
+			val handResSorted = DoubleArray(MAX_HAND_FIT_SAMPLES)
+
+			// Turning L/R lock scratch (reused across leg and arm turning locks)
+			var xRightHmd = DoubleArray(0)
+			var lockMaskA = BooleanArray(0)
+			var lockMaskB = BooleanArray(0)
+			var lockGVec = DoubleArray(0)
+			var lockYDiff = DoubleArray(0)
+			var lockValidIdx = IntArray(0)
+			var lockResBuf = DoubleArray(0)
+			var lockWWt = DoubleArray(0)
+
+			fun ensureFull(n: Int) {
+				val cap = max(n, minCap)
+				val n3 = cap * 3
+				val n9 = cap * 9
+				val nDts = max(1, cap - 1)
+				if (tmpN3A.size < n3) tmpN3A = DoubleArray(n3)
+				if (tmpN3B.size < n3) tmpN3B = DoubleArray(n3)
+				if (tmpN3C.size < n3) tmpN3C = DoubleArray(n3)
+				if (tmpN3D.size < n3) tmpN3D = DoubleArray(n3)
+				if (tmpN9A.size < n9) tmpN9A = DoubleArray(n9)
+				if (tmpN9B.size < n9) tmpN9B = DoubleArray(n9)
+				if (tmpN9C.size < n9) tmpN9C = DoubleArray(n9)
+				if (dpH.size < cap) dpH = DoubleArray(cap)
+				if (dqH.size < cap) dqH = DoubleArray(cap)
+				if (dts.size < nDts) dts = DoubleArray(nDts)
+				if (tmpNBoolA.size < cap) tmpNBoolA = BooleanArray(cap)
+				if (frStep.size < cap) frStep = BooleanArray(cap)
+				if (hFrozen.size < cap) hFrozen = BooleanArray(cap)
+				if (hOk.size < cap) hOk = BooleanArray(cap)
+				if (ivScratch.size < cap) ivScratch = IntArray(cap)
+				if (idxBuf.size < cap) idxBuf = IntArray(cap)
+			}
+
+			fun ensureSubsampledHmd(ns: Int) {
+				val cap = max(ns, minCap)
+				val ns3 = cap * 3
+				val ns9 = cap * 9
+				val nDt = max(1, cap - 1)
+				if (ts.size < cap) ts = DoubleArray(cap)
+				if (dtSub.size < nDt) dtSub = DoubleArray(nDt)
+				if (ahS.size < ns3) ahS = DoubleArray(ns3)
+				if (khS.size < ns9) khS = DoubleArray(ns9)
+				if (phS.size < ns3) phS = DoubleArray(ns3)
+				if (rhS.size < ns9) rhS = DoubleArray(ns9)
+				if (vhS.size < cap) vhS = BooleanArray(cap)
+				if (pnkS.size < ns3) pnkS = DoubleArray(ns3)
+				if (phYBuf.size < cap) phYBuf = DoubleArray(cap)
+				if (upS.size < cap) upS = BooleanArray(cap)
+			}
+
+			fun ensureSubsampledTrackers(k: Int, ns: Int) {
+				val cap = max(ns, minCap)
+				val ns3 = cap * 3
+				val ns9 = cap * 9
+				for (bi in 0 until k) {
+					if (aS[bi].size < ns3) aS[bi] = DoubleArray(ns3)
+					if (rS[bi].size < ns9) rS[bi] = DoubleArray(ns9)
+					if (kS[bi].size < ns9) kS[bi] = DoubleArray(ns9)
+					if (vS[bi].size < cap) vS[bi] = BooleanArray(cap)
+				}
+			}
+
+			fun ensureHands(ns: Int) {
+				val cap = max(ns, minCap)
+				val ns3 = cap * 3
+				if (lhPosS.size < ns3) lhPosS = DoubleArray(ns3)
+				if (lhValidS.size < cap) lhValidS = BooleanArray(cap)
+				if (rhPosS.size < ns3) rhPosS = DoubleArray(ns3)
+				if (rhValidS.size < cap) rhValidS = BooleanArray(cap)
+				if (handValidI.size < cap) handValidI = BooleanArray(cap)
+			}
+
+			fun ensurePairIndex(ns: Int) {
+				val cap = max(ns, minCap)
+				if (rawIdx.size < cap) rawIdx = IntArray(cap)
+				if (actIdx.size < cap) actIdx = IntArray(cap)
+			}
+
+			fun ensurePairSamples(m: Int) {
+				val cap = if (minCap > 0) max(m, MAX_PAIR_FIT_SAMPLES) else m
+				if (p1x.size < cap) p1x = DoubleArray(cap)
+				if (p1z.size < cap) p1z = DoubleArray(cap)
+				if (p2x.size < cap) p2x = DoubleArray(cap)
+				if (p2z.size < cap) p2z = DoubleArray(cap)
+				if (cwArr.size < cap) cwArr = DoubleArray(cap)
+				if (rn.size < cap) rn = DoubleArray(cap)
+				if (rnSorted.size < cap) rnSorted = DoubleArray(cap)
+				if (huberActIdx.size < cap) huberActIdx = IntArray(cap)
+				if (huberW.size < cap) huberW = DoubleArray(cap)
+			}
+
+			fun ensureHandFit(ns: Int) {
+				val cap = max(ns, minCap)
+				val ns3 = cap * 3
+				if (handIdx0.size < cap) handIdx0 = IntArray(cap)
+				if (handIdxDesp.size < cap) handIdxDesp = IntArray(cap)
+				if (handActLocal.size < cap) handActLocal = IntArray(cap)
+				if (handSelIdx.size < cap) handSelIdx = IntArray(cap)
+				if (handRelAll.size < ns3) handRelAll = DoubleArray(ns3)
+				if (handRxBuf.size < cap) handRxBuf = DoubleArray(cap)
+				if (handRyBuf.size < cap) handRyBuf = DoubleArray(cap)
+				if (handRzBuf.size < cap) handRzBuf = DoubleArray(cap)
+				if (handSelRel.size < ns3) handSelRel = DoubleArray(ns3)
+			}
+
+			fun ensureTurnLock(ns: Int) {
+				val cap = max(ns, minCap)
+				val ns3 = cap * 3
+				if (xRightHmd.size < ns3) xRightHmd = DoubleArray(ns3)
+				if (lockMaskA.size < cap) lockMaskA = BooleanArray(cap)
+				if (lockMaskB.size < cap) lockMaskB = BooleanArray(cap)
+				if (lockGVec.size < ns3) lockGVec = DoubleArray(ns3)
+				if (lockYDiff.size < ns3) lockYDiff = DoubleArray(ns3)
+				if (lockValidIdx.size < cap) lockValidIdx = IntArray(cap)
+				if (lockResBuf.size < cap) lockResBuf = DoubleArray(cap)
+				if (lockWWt.size < cap) lockWWt = DoubleArray(cap)
+			}
+		}
+
+		private fun paceMaybeYield(
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): Boolean = if (pacer == null) {
+			false
+		} else if (paceEpochSource != null) {
+			pacer.maybeYield(paceEpochSource)
+		} else {
+			pacer.maybeYield(paceEpoch)
+		}
+
+		private fun paceShouldAbort(
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): Boolean = if (pacer == null) {
+			false
+		} else if (paceEpochSource != null) {
+			pacer.shouldAbort(paceEpochSource)
+		} else {
+			pacer.shouldAbort(paceEpoch)
 		}
 
 		private class PreparedHmdSubsampled(
@@ -356,7 +598,7 @@ class BlindTrackerAutoId {
 				handPosRFloat = handPosR,
 				handPosRDouble = null,
 				assignedRoles = assignedRoles,
-			).autoId
+			)?.autoId ?: failResult(topology, "Solve aborted")
 		}
 
 		@JvmOverloads
@@ -464,7 +706,7 @@ class BlindTrackerAutoId {
 				handPosRFloat = null,
 				handPosRDouble = handPosR,
 				assignedRoles = assignedRoles,
-			).autoId
+			)?.autoId ?: failResult(topology, "Solve aborted")
 		}
 
 		@JvmOverloads
@@ -512,6 +754,10 @@ class BlindTrackerAutoId {
 			hasHandR: BooleanArray? = null,
 			handPosR: FloatArray? = null,
 			yFloorM: Double = 0.0,
+			workspace: EvalWorkspace? = null,
+			pacer: CooperativePacer? = null,
+			paceEpoch: Long = 0L,
+			paceEpochSource: AtomicLong? = null,
 		): SwapEvalResult? {
 			if (n < 25 ||
 				tSec.size < n ||
@@ -647,6 +893,10 @@ class BlindTrackerAutoId {
 				handPosRFloat = handPosR,
 				handPosRDouble = null,
 				assignedRoles = slots,
+				workspace = workspace,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
 			)
 		}
 
@@ -677,18 +927,35 @@ class BlindTrackerAutoId {
 			n: Int,
 			tSec: DoubleArray,
 			extractHmd: (phOut: DoubleArray, rhOut: DoubleArray, hmdValidOut: BooleanArray) -> Unit,
-		): PreparedHmdSubsampled {
-			val phRaw = DoubleArray(n * 3)
-			val rhRaw = DoubleArray(n * 9)
-			val hmdValidInput = BooleanArray(n)
+			workspace: EvalWorkspace?,
+			zpScratch: IkMath.ZpFilterScratch,
+			so3MtM9: DoubleArray,
+			so3A9: DoubleArray,
+			so3V9: DoubleArray,
+			so3Eigs3: DoubleArray,
+			so3Tmp9: DoubleArray,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): PreparedHmdSubsampled? {
+			workspace?.ensureFull(n)
+			val phRaw = workspace?.tmpN3A ?: DoubleArray(n * 3)
+			val rhRaw = workspace?.tmpN9A ?: DoubleArray(n * 9)
+			val hmdValidInput = workspace?.tmpNBoolA ?: BooleanArray(n)
 			extractHmd(phRaw, rhRaw, hmdValidInput)
 
 			// 1. HMD freeze (>= 3 consecutive zero-delta steps) & jump masking
-			val dpH = DoubleArray(n)
-			val dqH = DoubleArray(n)
-			val frStep = BooleanArray(n)
+			val dpH = workspace?.dpH ?: DoubleArray(n)
+			val dqH = workspace?.dqH ?: DoubleArray(n)
+			val frStep = workspace?.frStep ?: BooleanArray(n)
+			if (workspace != null) {
+				dpH.fill(0.0, 0, n)
+				dqH.fill(0.0, 0, n)
+				frStep.fill(false, 0, n)
+			}
 			frStep[0] = hmdValidInput[0]
 			for (i in 1 until n) {
+				if ((i and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				if (!hmdValidInput[i] || !hmdValidInput[i - 1]) continue
 				val p0 = (i - 1) * 3
 				val p1 = i * 3
@@ -701,7 +968,8 @@ class BlindTrackerAutoId {
 				dqH[i] = dq
 				frStep[i] = dp < 1e-7 && dq < 1e-7
 			}
-			val hFrozen = BooleanArray(n)
+			val hFrozen = workspace?.hFrozen ?: BooleanArray(n)
+			if (workspace != null) hFrozen.fill(false, 0, n)
 			if (n >= 3) {
 				for (i in 0 until n - 2) {
 					if (frStep[i] && frStep[i + 1] && frStep[i + 2]) {
@@ -711,7 +979,7 @@ class BlindTrackerAutoId {
 					}
 				}
 			}
-			val hOk = BooleanArray(n)
+			val hOk = workspace?.hOk ?: BooleanArray(n)
 			var hOkCount = 0
 			var allHmdFinite = true
 			for (i in 0 until n) {
@@ -722,12 +990,14 @@ class BlindTrackerAutoId {
 			}
 			val useHmdMaskForImus = (hOkCount >= MIN_FIT_SAMPLES) || !allHmdFinite
 
-			val ivScratch = IntArray(n)
+			val ivScratch = workspace?.ivScratch ?: IntArray(n)
+			if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 			interpolateGapsVecInPlace(n, 3, tSec, phRaw, hOk, ivScratch)
-			interpolateGapsSo3InPlace(n, tSec, rhRaw, hOk, ivScratch)
+			interpolateGapsSo3InPlace(n, tSec, rhRaw, hOk, ivScratch, so3Tmp9, so3MtM9, so3A9, so3V9, so3Eigs3)
+			if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 
 			// 3. Neck position & 4.2 Hz zero-phase filtering
-			val pNk = DoubleArray(n * 3)
+			val pNk = workspace?.tmpN3B ?: DoubleArray(n * 3)
 			for (i in 0 until n) {
 				val po = i * 3
 				val ro = i * 9
@@ -736,25 +1006,28 @@ class BlindTrackerAutoId {
 				pNk[po + 2] = phRaw[po + 2] + 0.13 * rhRaw[ro + 8] - 0.08 * rhRaw[ro + 7]
 			}
 
-			val pnkF = DoubleArray(n * 3)
-			val ahF = DoubleArray(n * 3)
-			IkMath.zpSvf4AndAccelOptional(pNk, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, pnkF, ahF)
-
-			val rhFilt = DoubleArray(n * 9)
-			val tau42 = 1.0 / (2.0 * PI * SVF_FC_HZ)
-			IkMath.zpFiltFiltExact(rhRaw, n, 9, tSec, tau42, 0.7071067811865476, GAP_RESET_S, rhFilt)
-			val matTmp = DoubleArray(9)
-			for (i in 0 until n) {
-				val ro = i * 9
-				System.arraycopy(rhFilt, ro, matTmp, 0, 9)
-				val proj = IkMath.projectToSo3(matTmp)
-				System.arraycopy(proj, 0, rhFilt, ro, 9)
+			val pnkF = workspace?.tmpN3C ?: DoubleArray(n * 3)
+			val ahF = workspace?.tmpN3D ?: DoubleArray(n * 3)
+			if (!IkMath.zpSvf4AndAccelWithScratch(pNk, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, pnkF, ahF, zpScratch, pacer, paceEpoch, paceEpochSource)) {
+				return null
 			}
-			val kHmd = DoubleArray(n * 9)
+
+			val rhFilt = workspace?.tmpN9B ?: DoubleArray(n * 9)
+			val tau42 = 1.0 / (2.0 * PI * SVF_FC_HZ)
+			if (!IkMath.zpFiltFiltExactWithScratch(rhRaw, n, 9, tSec, tau42, 0.7071067811865476, GAP_RESET_S, rhFilt, zpScratch, pacer, paceEpoch, paceEpochSource)) {
+				return null
+			}
+			for (i in 0 until n) {
+				if ((i and 7) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
+				val ro = i * 9
+				IkMath.projectToSo3InPlace(rhFilt, ro, rhFilt, ro, so3MtM9, so3A9, so3V9, so3Eigs3)
+			}
+			val kHmd = workspace?.tmpN9C ?: DoubleArray(n * 9)
 			IkMath.centralDiff2NonUniform(rhFilt, n, 9, tSec, GAP_RESET_S, kHmd)
+			if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 
 			// 4. 0.40 s interior trim & ~40 Hz strided subsampling
-			val dts = DoubleArray(max(1, n - 1))
+			val dts = workspace?.dts ?: DoubleArray(max(1, n - 1))
 			for (i in 0 until n - 1) {
 				dts[i] = max(1e-4, tSec[i + 1] - tSec[i])
 			}
@@ -762,7 +1035,7 @@ class BlindTrackerAutoId {
 			val stride = max(1, (TARGET_SAMPLE_DT_S / max(dtMed, 1e-4)).roundToInt())
 			val tStart = tSec[0]
 			val tEnd = tSec[n - 1]
-			val idxBuf = IntArray(n)
+			val idxBuf = workspace?.idxBuf ?: IntArray(n)
 			var ns = 0
 			run {
 				var i = 0
@@ -783,18 +1056,20 @@ class BlindTrackerAutoId {
 					i += stride
 				}
 			}
-			val idxList = idxBuf.copyOf(ns)
-			val ts = DoubleArray(ns) { s -> tSec[idxList[s]] }
-			val dtSub = DoubleArray(max(1, ns - 1))
+			val idxList = if (workspace != null) idxBuf else idxBuf.copyOf(ns)
+			workspace?.ensureSubsampledHmd(ns)
+			val ts = workspace?.ts ?: DoubleArray(ns)
+			for (s in 0 until ns) ts[s] = tSec[idxList[s]]
+			val dtSub = workspace?.dtSub ?: DoubleArray(max(1, ns - 1))
 			for (s in 0 until ns - 1) dtSub[s] = max(1e-4, ts[s + 1] - ts[s])
 			val dtS = if (ns >= 2) IkMath.medianInPlace(dtSub, ns - 1) else 0.025
 
-			val ahS = DoubleArray(ns * 3)
-			val khS = DoubleArray(ns * 9)
-			val phS = DoubleArray(ns * 3)
-			val rhS = DoubleArray(ns * 9)
-			val vhS = BooleanArray(ns)
-			val pnkS = DoubleArray(ns * 3)
+			val ahS = workspace?.ahS ?: DoubleArray(ns * 3)
+			val khS = workspace?.khS ?: DoubleArray(ns * 9)
+			val phS = workspace?.phS ?: DoubleArray(ns * 3)
+			val rhS = workspace?.rhS ?: DoubleArray(ns * 9)
+			val vhS = workspace?.vhS ?: BooleanArray(ns)
+			val pnkS = workspace?.pnkS ?: DoubleArray(ns * 3)
 			for (s in 0 until ns) {
 				val src = idxList[s]
 				vhS[s] = hOk[src]
@@ -820,21 +1095,37 @@ class BlindTrackerAutoId {
 			rS: Array<DoubleArray>,
 			kS: Array<DoubleArray>,
 			vS: Array<BooleanArray>,
-		) {
-			val rTrackerTmp = DoubleArray(n * 9)
-			val aTrackerTmp = DoubleArray(n * 3)
-			val rFiltTmp = DoubleArray(n * 9)
-			val kOutTmp = DoubleArray(n * 9)
-			val validTrackerCol = BooleanArray(n)
-			val ivScratch = IntArray(n)
+			workspace: EvalWorkspace?,
+			zpScratch: IkMath.ZpFilterScratch,
+			so3MtM9: DoubleArray,
+			so3A9: DoubleArray,
+			so3V9: DoubleArray,
+			so3Eigs3: DoubleArray,
+			so3Tmp9: DoubleArray,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): Boolean {
+			val rTrackerTmp = workspace?.tmpN9A ?: DoubleArray(n * 9)
+			val aTrackerTmp = workspace?.tmpN3A ?: DoubleArray(n * 3)
+			val rFiltTmp = workspace?.tmpN9B ?: DoubleArray(n * 9)
+			val kOutTmp = workspace?.tmpN9C ?: DoubleArray(n * 9)
+			val validTrackerCol = workspace?.tmpNBoolA ?: BooleanArray(n)
+			val ivScratch = workspace?.ivScratch ?: IntArray(n)
 			for (bi in 0 until k) {
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return false
 				val allFresh = extractTracker(bi, rTrackerTmp, aTrackerTmp, validTrackerCol)
 				if (!allFresh) {
-					interpolateGapsSo3InPlace(n, tSec, rTrackerTmp, validTrackerCol, ivScratch)
+					interpolateGapsSo3InPlace(n, tSec, rTrackerTmp, validTrackerCol, ivScratch, so3Tmp9, so3MtM9, so3A9, so3V9, so3Eigs3)
 					interpolateGapsVecInPlace(n, 3, tSec, aTrackerTmp, validTrackerCol, ivScratch)
 				}
-				IkMath.zpSvf4AndAccelOptional(aTrackerTmp, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = aTrackerTmp, outD2 = null)
-				IkMath.zpSvf4AndAccelOptional(rTrackerTmp, n, 9, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = rFiltTmp, outD2 = kOutTmp)
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return false
+				if (!IkMath.zpSvf4AndAccelWithScratch(aTrackerTmp, n, 3, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = aTrackerTmp, outD2 = null, scratch = zpScratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) {
+					return false
+				}
+				if (!IkMath.zpSvf4AndAccelWithScratch(rTrackerTmp, n, 9, tSec, SVF_FC_HZ, GAP_RESET_S, outFilt = rFiltTmp, outD2 = kOutTmp, scratch = zpScratch, pacer = pacer, paceEpoch = paceEpoch, paceEpochSource = paceEpochSource)) {
+					return false
+				}
 				val aDst = aS[bi]
 				val rDst = rS[bi]
 				val kDst = kS[bi]
@@ -847,6 +1138,7 @@ class BlindTrackerAutoId {
 					System.arraycopy(kOutTmp, src * 9, kDst, s * 9, 9)
 				}
 			}
+			return true
 		}
 
 		private fun solveCore(
@@ -863,8 +1155,33 @@ class BlindTrackerAutoId {
 			handPosRFloat: FloatArray?,
 			handPosRDouble: DoubleArray?,
 			assignedRoles: IntArray?,
-		): SwapEvalResult {
-			val prep = prepareHmdSubsampled(n, tSec, extractHmd)
+			workspace: EvalWorkspace? = null,
+			pacer: CooperativePacer? = null,
+			paceEpoch: Long = 0L,
+			paceEpochSource: AtomicLong? = null,
+		): SwapEvalResult? {
+			val zpScratch = workspace?.zpScratch ?: IkMath.ZpFilterScratch()
+			val so3MtM9 = workspace?.so3MtM9 ?: DoubleArray(9)
+			val so3A9 = workspace?.so3A9 ?: DoubleArray(9)
+			val so3V9 = workspace?.so3V9 ?: DoubleArray(9)
+			val so3Eigs3 = workspace?.so3Eigs3 ?: DoubleArray(3)
+			val so3Tmp9 = workspace?.so3Tmp9 ?: DoubleArray(9)
+
+			val prep = prepareHmdSubsampled(
+				n = n,
+				tSec = tSec,
+				extractHmd = extractHmd,
+				workspace = workspace,
+				zpScratch = zpScratch,
+				so3MtM9 = so3MtM9,
+				so3A9 = so3A9,
+				so3V9 = so3V9,
+				so3Eigs3 = so3Eigs3,
+				so3Tmp9 = so3Tmp9,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
+			) ?: return null
 			val ns = prep.ns
 			if (ns < MIN_FIT_SAMPLES) {
 				return SwapEvalResult(failResult(topology, "Too few interior samples: $ns"), 0.0, 0.0)
@@ -880,14 +1197,52 @@ class BlindTrackerAutoId {
 			val pnkS = prep.pnkS
 
 			// Extract subsampled arrays one tracker at a time in tracker-major layout (k * ns * dim)
-			val aS = Array(k) { DoubleArray(ns * 3) }
-			val rS = Array(k) { DoubleArray(ns * 9) }
-			val kS = Array(k) { DoubleArray(ns * 9) }
-			val vS = Array(k) { BooleanArray(ns) }
-			extractTrackersSubsampled(n, k, ns, idxList, tSec, useHmdMaskForImus, vhS, extractTracker, aS, rS, kS, vS)
+			val aS: Array<DoubleArray>
+			val rS: Array<DoubleArray>
+			val kS: Array<DoubleArray>
+			val vS: Array<BooleanArray>
+			if (workspace != null) {
+				workspace.ensureSubsampledTrackers(k, ns)
+				aS = workspace.aS
+				rS = workspace.rS
+				kS = workspace.kS
+				vS = workspace.vS
+			} else {
+				aS = Array(k) { DoubleArray(ns * 3) }
+				rS = Array(k) { DoubleArray(ns * 9) }
+				kS = Array(k) { DoubleArray(ns * 9) }
+				vS = Array(k) { BooleanArray(ns) }
+			}
+			if (!extractTrackersSubsampled(
+					n = n,
+					k = k,
+					ns = ns,
+					idxList = idxList,
+					tSec = tSec,
+					useHmdMaskForImus = useHmdMaskForImus,
+					vhS = vhS,
+					extractTracker = extractTracker,
+					aS = aS,
+					rS = rS,
+					kS = kS,
+					vS = vS,
+					workspace = workspace,
+					zpScratch = zpScratch,
+					so3MtM9 = so3MtM9,
+					so3A9 = so3A9,
+					so3V9 = so3V9,
+					so3Eigs3 = so3Eigs3,
+					so3Tmp9 = so3Tmp9,
+					pacer = pacer,
+					paceEpoch = paceEpoch,
+					paceEpochSource = paceEpochSource,
+				)
+			) {
+				return null
+			}
 
 			// 5. Floor-shift-invariant upright mask for gravity order penalty (with <10 fallback)
-			val phYBuf = DoubleArray(ns)
+			val phYBuf = workspace?.phYBuf ?: DoubleArray(ns)
 			var phYCount = 0
 			for (s in 0 until ns) {
 				if (vhS[s] && rhS[s * 9 + 4] >= HMD_UPRIGHT_Y_MIN) {
@@ -905,7 +1260,8 @@ class BlindTrackerAutoId {
 			}
 			IkMath.sortInPlace(phYBuf, phYCount)
 			val hyThr = IkMath.percentileSorted(phYBuf, phYCount, 85.0) - 0.12
-			val upS = BooleanArray(ns)
+			val upS = workspace?.upS ?: BooleanArray(ns)
+			if (workspace != null) upS.fill(false, 0, ns)
 			var nUp = 0
 			for (s in 0 until ns) {
 				val phy = phS[s * 3 + 1]
@@ -926,6 +1282,7 @@ class BlindTrackerAutoId {
 			}
 
 			// 6. Pairwise SO(3) coupling + gravity order penalty
+			val pairWs = workspace ?: EvalWorkspace()
 			val pairFits = Array(k * k) {
 				PairFit(false, 99.0, 9.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 			}
@@ -962,7 +1319,8 @@ class BlindTrackerAutoId {
 
 			for (i in 0 until k) {
 				for (j in i + 1 until k) {
-					val fit = fitPairCoupling(ns, aS[i], kS[i], aS[j], kS[j], vS[i], vS[j])
+					val fit = fitPairCoupling(ns, aS[i], kS[i], aS[j], kS[j], vS[i], vS[j], pairWs, pacer, paceEpoch, paceEpochSource)
+						?: return null
 					pairFits[i * k + j] = fit
 					pairFits[j * k + i] = PairFit(
 						ok = fit.ok,
@@ -1002,8 +1360,10 @@ class BlindTrackerAutoId {
 			}
 
 			// 7. HMD coupling
-			val hmdFits = Array(k) { i ->
-				fitHmdCoupling(ns, ahS, khS, aS[i], kS[i], vhS, vS[i])
+			val hmdFits = Array(k) { HmdFit(false, 99.0, 9.9, 0.0, 0.0, 0.0, 0.0) }
+			for (i in 0 until k) {
+				hmdFits[i] = fitHmdCoupling(ns, ahS, khS, aS[i], kS[i], vhS, vS[i], pairWs, pacer, paceEpoch, paceEpochSource)
+					?: return null
 			}
 			val hmdCosts = DoubleArray(k) { i ->
 				val hf = hmdFits[i]
@@ -1026,9 +1386,13 @@ class BlindTrackerAutoId {
 			var hasLhExc = false
 			var hasRhExc = false
 			val hasHandsL = hasHandL != null && (handPosLFloat != null || handPosLDouble != null)
+			val hasHandsR = hasHandR != null && (handPosRFloat != null || handPosRDouble != null)
+			if (hasArms && (hasHandsL || hasHandsR)) {
+				workspace?.ensureHands(ns)
+			}
 			if (hasArms && hasHandsL && hasHandL != null) {
-				val lhPosS = DoubleArray(ns * 3)
-				val lhValidS = BooleanArray(ns)
+				val lhPosS = workspace?.lhPosS ?: DoubleArray(ns * 3)
+				val lhValidS = workspace?.lhValidS ?: BooleanArray(ns)
 				var validCountL = 0
 				for (s in 0 until ns) {
 					val src = idxList[s]
@@ -1051,18 +1415,19 @@ class BlindTrackerAutoId {
 					}
 				}
 				if (validCountL >= MIN_HAND_FIT_SAMPLES) {
+					val validI = workspace?.handValidI ?: BooleanArray(ns)
 					for (i in 0 until k) {
-						val validI = BooleanArray(ns) { s -> lhValidS[s] && vS[i][s] }
-						val fit = fitHandActiveSphere(ns, pnkS, rS[chestPrelim], rS[i], lhPosS, validI, psiChPrelim, dtS)
+						for (s in 0 until ns) validI[s] = lhValidS[s] && vS[i][s]
+						val fit = fitHandActiveSphere(ns, pnkS, rS[chestPrelim], rS[i], lhPosS, validI, psiChPrelim, dtS, pairWs, pacer, paceEpoch, paceEpochSource)
+							?: return null
 						lhFits[i] = fit
 						if (fit.ok && fit.excCm >= 6.0) hasLhExc = true
 					}
 				}
 			}
-			val hasHandsR = hasHandR != null && (handPosRFloat != null || handPosRDouble != null)
 			if (hasArms && hasHandsR && hasHandR != null) {
-				val rhPosS = DoubleArray(ns * 3)
-				val rhValidS = BooleanArray(ns)
+				val rhPosS = workspace?.rhPosS ?: DoubleArray(ns * 3)
+				val rhValidS = workspace?.rhValidS ?: BooleanArray(ns)
 				var validCountR = 0
 				for (s in 0 until ns) {
 					val src = idxList[s]
@@ -1085,9 +1450,11 @@ class BlindTrackerAutoId {
 					}
 				}
 				if (validCountR >= MIN_HAND_FIT_SAMPLES) {
+					val validI = workspace?.handValidI ?: BooleanArray(ns)
 					for (i in 0 until k) {
-						val validI = BooleanArray(ns) { s -> rhValidS[s] && vS[i][s] }
-						val fit = fitHandActiveSphere(ns, pnkS, rS[chestPrelim], rS[i], rhPosS, validI, psiChPrelim, dtS)
+						for (s in 0 until ns) validI[s] = rhValidS[s] && vS[i][s]
+						val fit = fitHandActiveSphere(ns, pnkS, rS[chestPrelim], rS[i], rhPosS, validI, psiChPrelim, dtS, pairWs, pacer, paceEpoch, paceEpochSource)
+							?: return null
 						rhFits[i] = fit
 						if (fit.ok && fit.excCm >= 6.0) hasRhExc = true
 					}
@@ -1129,8 +1496,15 @@ class BlindTrackerAutoId {
 			val bestAssign = IntArray(k)
 			val assign = IntArray(k) { -1 }
 			val used = BooleanArray(k)
+			var dfsNodes = 0
+			var dfsAborted = false
 
 			fun dfs(depth: Int, curSc: Double) {
+				if (dfsAborted) return
+				if ((++dfsNodes and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) {
+					dfsAborted = true
+					return
+				}
 				if (curSc >= bestScore) return
 				if (depth == k) {
 					bestScore = curSc
@@ -1205,9 +1579,11 @@ class BlindTrackerAutoId {
 			}
 
 			dfs(0, 0.0)
+			if (dfsAborted) return null
 
 			// 10. Precompute HMD yaw & right-axis trajectory for symmetry breaking
-			val xRightHmd = DoubleArray(ns * 3)
+			pairWs.ensureTurnLock(ns)
+			val xRightHmd = pairWs.xRightHmd
 			for (s in 0 until ns) {
 				val ro = s * 9
 				val fx = -rhS[ro + 2]
@@ -1257,7 +1633,11 @@ class BlindTrackerAutoId {
 				hyThr = hyThr,
 				xRightHmd = xRightHmd,
 				pairFits = pairFits,
-			)
+				ws = pairWs,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
+			) ?: return null
 			var wSignedCmOut = legEval.wSignedCm
 			val snrLrOut = legEval.snrLr
 			if (legEval.scoreBIsRight < 0.0) {
@@ -1292,7 +1672,11 @@ class BlindTrackerAutoId {
 					hyThr = hyThr,
 					xRightHmd = xRightHmd,
 					pairFits = pairFits,
-				)
+					ws = pairWs,
+					pacer = pacer,
+					paceEpoch = paceEpoch,
+					paceEpochSource = paceEpochSource,
+				) ?: return null
 				wUaCmOut = armEval.wUaCm
 				snrUaOut = armEval.snrUa
 
@@ -1476,7 +1860,11 @@ class BlindTrackerAutoId {
 						hyThr = hyThr,
 						xRightHmd = xRightHmd,
 						pairFits = pairFits,
-					)
+						ws = pairWs,
+						pacer = pacer,
+						paceEpoch = paceEpoch,
+						paceEpochSource = paceEpochSource,
+					) ?: return null
 					reportedSnrLr = legAssignedEval.snrLr
 					reportedWSignedCm = legAssignedEval.wSignedCm
 
@@ -1500,7 +1888,11 @@ class BlindTrackerAutoId {
 							hyThr = hyThr,
 							xRightHmd = xRightHmd,
 							pairFits = pairFits,
-						)
+							ws = pairWs,
+							pacer = pacer,
+							paceEpoch = paceEpoch,
+							paceEpochSource = paceEpochSource,
+						) ?: return null
 						reportedSnrUa = armAssignedEval.snrUa
 						reportedWUaCm = armAssignedEval.wUaCm
 						if (hasLhExc) {
@@ -1680,7 +2072,12 @@ class BlindTrackerAutoId {
 			hyThr: Double,
 			xRightHmd: DoubleArray,
 			pairFits: Array<PairFit>,
-		): LrLockEval {
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): LrLockEval? {
+			ws.ensureTurnLock(ns)
 			val fitHipL = pairFits[bHip * k + bThL]
 			val fitHipR = pairFits[bHip * k + bThR]
 			val psiThL = psiHip + fitHipL.th
@@ -1703,11 +2100,13 @@ class BlindTrackerAutoId {
 			val vL = vS[bThL]
 			val vR = vS[bThR]
 
-			val mLeg = BooleanArray(ns)
-			val upLeg = BooleanArray(ns)
+			val mLeg = ws.lockMaskA
+			val upLeg = ws.lockMaskB
+			upLeg.fill(false, 0, ns)
 			var nMLeg = 0
 			var nUpLeg = 0
 			for (s in 0 until ns) {
+				if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				val m = vhS[s] && vHip[s] && vL[s] && vR[s]
 				mLeg[s] = m
 				if (m) {
@@ -1731,6 +2130,7 @@ class BlindTrackerAutoId {
 				var sy = 0.0
 				var sz = 0.0
 				for (s in 0 until ns) {
+					if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					if (!useMask[s]) continue
 					val po = s * 3
 					val hx = xRightHmd[po + 0]
@@ -1758,11 +2158,12 @@ class BlindTrackerAutoId {
 				(fitHipR.uiZ - fitHipL.uiZ) *
 				xr2
 
-			val gVec = DoubleArray(ns * 3)
-			val yDiff = DoubleArray(ns * 3)
-			val validIdx = IntArray(ns)
+			val gVec = ws.lockGVec
+			val yDiff = ws.lockYDiff
+			val validIdx = ws.lockValidIdx
 			var nValid = 0
 			for (s in 0 until ns) {
+				if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				if (!mLeg[s]) continue
 				val ro = s * 9
 				var kf2 = 0.0
@@ -1803,8 +2204,9 @@ class BlindTrackerAutoId {
 			var wSigned = 0.0
 			var snrLr = 0.0
 			if (nValid >= 10) {
-				val resBuf = DoubleArray(nValid)
-				val wWt = DoubleArray(nValid) { 1.0 }
+				val resBuf = ws.lockResBuf
+				val wWt = ws.lockWWt
+				wWt.fill(1.0, 0, nValid)
 				var gSumSq = 0.0
 				for (m in 0 until nValid) {
 					val mo = m * 3
@@ -1816,6 +2218,7 @@ class BlindTrackerAutoId {
 						gVec[mo + 2]
 				}
 				for (iter in 0 until 5) {
+					if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					var num = 0.0
 					var den = 1e-6
 					for (m in 0 until nValid) {
@@ -1871,7 +2274,12 @@ class BlindTrackerAutoId {
 			hyThr: Double,
 			xRightHmd: DoubleArray,
 			pairFits: Array<PairFit>,
-		): UaLockEval {
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): UaLockEval? {
+			ws.ensureTurnLock(ns)
 			val fitChL = pairFits[bCh * k + bUaL]
 			val fitChR = pairFits[bCh * k + bUaR]
 			val psiUaL = psiCh + fitChL.th
@@ -1894,11 +2302,13 @@ class BlindTrackerAutoId {
 			val vL = vS[bUaL]
 			val vR = vS[bUaR]
 
-			val mCh = BooleanArray(ns)
-			val upCh = BooleanArray(ns)
+			val mCh = ws.lockMaskA
+			val upCh = ws.lockMaskB
+			upCh.fill(false, 0, ns)
 			var nMCh = 0
 			var nUpCh = 0
 			for (s in 0 until ns) {
+				if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				val m = vhS[s] && vCh[s] && vL[s] && vR[s]
 				mCh[s] = m
 				if (m) {
@@ -1922,6 +2332,7 @@ class BlindTrackerAutoId {
 				var sy = 0.0
 				var sz = 0.0
 				for (s in 0 until ns) {
+					if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					if (!useMask[s]) continue
 					val po = s * 3
 					val hx = xRightHmd[po + 0]
@@ -1948,10 +2359,11 @@ class BlindTrackerAutoId {
 				(fitChR.uiZ - fitChL.uiZ) *
 				xr2
 
-			val gVec = DoubleArray(ns * 3)
-			val yDiff = DoubleArray(ns * 3)
+			val gVec = ws.lockGVec
+			val yDiff = ws.lockYDiff
 			var nValid = 0
 			for (s in 0 until ns) {
+				if ((s and 63) == 0 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				if (!mCh[s]) continue
 				val ro = s * 9
 				var kf2 = 0.0
@@ -1991,8 +2403,9 @@ class BlindTrackerAutoId {
 			var wUa = 0.0
 			var snrUa = 0.0
 			if (nValid >= 10) {
-				val resBuf = DoubleArray(nValid)
-				val wWt = DoubleArray(nValid) { 1.0 }
+				val resBuf = ws.lockResBuf
+				val wWt = ws.lockWWt
+				wWt.fill(1.0, 0, nValid)
 				var gSumSq = 0.0
 				for (m in 0 until nValid) {
 					val mo = m * 3
@@ -2004,6 +2417,7 @@ class BlindTrackerAutoId {
 						gVec[mo + 2]
 				}
 				for (iter in 0 until 5) {
+					if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					var num = 0.0
 					var den = 1e-6
 					for (m in 0 until nValid) {
@@ -2048,8 +2462,13 @@ class BlindTrackerAutoId {
 			kj: DoubleArray,
 			vi: BooleanArray,
 			vj: BooleanArray,
-		): PairFit {
-			val rawIdx = IntArray(ns)
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): PairFit? {
+			ws.ensurePairIndex(ns)
+			val rawIdx = ws.rawIdx
 			var nRaw = 0
 			for (s in 0 until ns) {
 				if (vi[s] && vj[s]) rawIdx[nRaw++] = s
@@ -2058,7 +2477,7 @@ class BlindTrackerAutoId {
 				return PairFit(false, 99.0, 9.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 			}
 
-			val actIdx = IntArray(nRaw)
+			val actIdx = ws.actIdx
 			var nAct = 0
 			for (idxPos in 0 until nRaw) {
 				val s = rawIdx[idxPos]
@@ -2084,8 +2503,9 @@ class BlindTrackerAutoId {
 			val idx: IntArray
 			if (useCount > MAX_PAIR_FIT_SAMPLES) {
 				m = MAX_PAIR_FIT_SAMPLES
-				idx = IntArray(m) { q ->
-					useSrc[(q.toLong() * (useCount - 1) / (MAX_PAIR_FIT_SAMPLES - 1)).toInt()]
+				idx = ws.subIdx
+				for (q in 0 until m) {
+					idx[q] = useSrc[(q.toLong() * (useCount - 1) / (MAX_PAIR_FIT_SAMPLES - 1)).toInt()]
 				}
 			} else {
 				m = useCount
@@ -2093,7 +2513,7 @@ class BlindTrackerAutoId {
 			}
 
 			val lam = 0.02 * m
-			return solve6DofYawCoupling(
+			val out = solve6DofYawCoupling(
 				m = m,
 				idx = idx,
 				a1Src = ai,
@@ -2106,22 +2526,25 @@ class BlindTrackerAutoId {
 				dScaleBase = 0.20,
 				dScaleSlope = 0.20,
 				isHmd = false,
-			).let { out ->
-				val uSum = hypot3(out[2], out[3], out[4]) + hypot3(out[5], out[6], out[7])
-				PairFit(
-					ok = true,
-					rms = out[0],
-					normRes = out[1],
-					uiX = out[2],
-					uiY = out[3],
-					uiZ = out[4],
-					ujX = out[5],
-					ujY = out[6],
-					ujZ = out[7],
-					uSum = uSum,
-					th = out[8],
-				)
-			}
+				ws = ws,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
+			) ?: return null
+			val uSum = hypot3(out[2], out[3], out[4]) + hypot3(out[5], out[6], out[7])
+			return PairFit(
+				ok = true,
+				rms = out[0],
+				normRes = out[1],
+				uiX = out[2],
+				uiY = out[3],
+				uiZ = out[4],
+				ujX = out[5],
+				ujY = out[6],
+				ujZ = out[7],
+				uSum = uSum,
+				th = out[8],
+			)
 		}
 
 		private fun fitHmdCoupling(
@@ -2132,8 +2555,13 @@ class BlindTrackerAutoId {
 			kj: DoubleArray,
 			vHmd: BooleanArray,
 			vj: BooleanArray,
-		): HmdFit {
-			val rawIdx = IntArray(ns)
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): HmdFit? {
+			ws.ensurePairIndex(ns)
+			val rawIdx = ws.rawIdx
 			var nRaw = 0
 			for (s in 0 until ns) {
 				if (vHmd[s] && vj[s]) rawIdx[nRaw++] = s
@@ -2142,7 +2570,7 @@ class BlindTrackerAutoId {
 				return HmdFit(false, 99.0, 9.9, 0.0, 0.0, 0.0, 0.0)
 			}
 
-			val actIdx = IntArray(nRaw)
+			val actIdx = ws.actIdx
 			var nAct = 0
 			for (idxPos in 0 until nRaw) {
 				val s = rawIdx[idxPos]
@@ -2167,8 +2595,9 @@ class BlindTrackerAutoId {
 			val idx: IntArray
 			if (useCount > MAX_PAIR_FIT_SAMPLES) {
 				m = MAX_PAIR_FIT_SAMPLES
-				idx = IntArray(m) { q ->
-					useSrc[(q.toLong() * (useCount - 1) / (MAX_PAIR_FIT_SAMPLES - 1)).toInt()]
+				idx = ws.subIdx
+				for (q in 0 until m) {
+					idx[q] = useSrc[(q.toLong() * (useCount - 1) / (MAX_PAIR_FIT_SAMPLES - 1)).toInt()]
 				}
 			} else {
 				m = useCount
@@ -2189,7 +2618,11 @@ class BlindTrackerAutoId {
 				dScaleBase = 0.25,
 				dScaleSlope = 0.25,
 				isHmd = true,
-			)
+				ws = ws,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
+			) ?: return null
 			return HmdFit(
 				ok = true,
 				rms = out[0],
@@ -2214,24 +2647,30 @@ class BlindTrackerAutoId {
 			dScaleBase: Double,
 			dScaleSlope: Double,
 			isHmd: Boolean,
-		): DoubleArray {
-			val ata = DoubleArray(36)
-			val aty = DoubleArray(6)
-			val lFlat = DoubleArray(36)
-			val uCur = DoubleArray(6)
-			val bestU = DoubleArray(6)
-			val aRow = DoubleArray(18)
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): DoubleArray? {
+			ws.ensurePairSamples(m)
+			val ata = ws.ata
+			val aty = ws.aty
+			val lFlat = ws.lFlat
+			val uCur = ws.uCur
+			val bestU = ws.bestU
+			val aRow = ws.aRow
 
-			val p1x = DoubleArray(m)
-			val p1z = DoubleArray(m)
-			val p2x = DoubleArray(m)
-			val p2z = DoubleArray(m)
+			val p1x = ws.p1x
+			val p1z = ws.p1z
+			val p2x = ws.p2x
+			val p2z = ws.p2z
 
 			var bestCost = 1e18
 			var bestTh = 0.0
 
 			// 18-yaw coarse grid + 6x6 ridge
 			for (ti in 0 until N_YAW_GRID) {
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				val c = COS_GRID[ti]
 				val s = SIN_GRID[ti]
 				ata.fill(0.0)
@@ -2239,6 +2678,7 @@ class BlindTrackerAutoId {
 				for (i in 0 until 6) ata[i * 6 + i] = lam
 
 				for (p in 0 until m) {
+					if ((p and 255) == 255 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					val fIdx = idx[p]
 					val ao = fIdx * 3
 					val ko = fIdx * 9
@@ -2295,6 +2735,7 @@ class BlindTrackerAutoId {
 
 				var sumRes2 = 0.0
 				for (p in 0 until m) {
+					if ((p and 255) == 255 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					val fIdx = idx[p]
 					val ao = fIdx * 3
 					val ko = fIdx * 9
@@ -2319,15 +2760,17 @@ class BlindTrackerAutoId {
 				}
 			}
 
-			// 4x Cauchy-4 IRLS + huber2dYawAlign
+			// 4x Cauchy-4 IRLS + zero-alloc huber2dYawAlignInto
 			var th = bestTh
 			System.arraycopy(bestU, 0, uCur, 0, 6)
-			val cwArr = DoubleArray(m)
+			val cwArr = ws.cwArr
 
 			for (iter in 0 until 4) {
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				val c = cos(th)
 				val s = sin(th)
 				for (p in 0 until m) {
+					if ((p and 255) == 255 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					val fIdx = idx[p]
 					val ao = fIdx * 3
 					val ko = fIdx * 9
@@ -2364,6 +2807,7 @@ class BlindTrackerAutoId {
 				for (i in 0 until 6) ata[i * 6 + i] = lam
 
 				for (p in 0 until m) {
+					if ((p and 255) == 255 && paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					val fIdx = idx[p]
 					val ao = fIdx * 3
 					val ko = fIdx * 9
@@ -2421,12 +2865,27 @@ class BlindTrackerAutoId {
 					p2x[p] = a2Src[ao + 0] + k2Src[ko + 0] * uCur[3] + k2Src[ko + 1] * uCur[4] + k2Src[ko + 2] * uCur[5]
 					p2z[p] = a2Src[ao + 2] + k2Src[ko + 6] * uCur[3] + k2Src[ko + 7] * uCur[4] + k2Src[ko + 8] * uCur[5]
 				}
-				th = IkMath.wrapRad(IkMath.huber2dYawAlign(p1x, p1z, p2x, p2z, m, deltaHub = 0.4, nIter = 4, magThresh = 0.10, outInfo2 = null))
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
+				th = IkMath.wrapRad(
+					IkMath.huber2dYawAlignInto(
+						tx = p1x,
+						tz = p1z,
+						sx = p2x,
+						sz = p2z,
+						count = m,
+						actIdx = ws.huberActIdx,
+						w = ws.huberW,
+						deltaHub = 0.4,
+						nIter = 4,
+						magThresh = 0.10,
+						outInfo2 = null,
+					),
+				)
 			}
 
 			val cF = cos(th)
 			val sF = sin(th)
-			val rn = DoubleArray(m)
+			val rn = ws.rn
 			var sumP1Sq = 0.0
 			var sumP2Sq = 0.0
 			for (p in 0 until m) {
@@ -2452,7 +2911,8 @@ class BlindTrackerAutoId {
 				sumP1Sq += p10 * p10 + p11 * p11 + p12 * p12
 				sumP2Sq += p20 * p20 + p2yL * p2yL + p22 * p22
 			}
-			val rnSorted = rn.copyOf(m)
+			val rnSorted = ws.rnSorted
+			System.arraycopy(rn, 0, rnSorted, 0, m)
 			IkMath.sortInPlace(rnSorted, m)
 			val q85 = max(1e-6, IkMath.percentileSorted(rnSorted, m, 85.0))
 			var inSq = 0.0
@@ -2473,7 +2933,17 @@ class BlindTrackerAutoId {
 				max(0.30, sqrt(0.5 * (sumP1Sq + sumP2Sq) / m))
 			}
 			val normRes = rms / refScale
-			return doubleArrayOf(rms, normRes, uCur[0], uCur[1], uCur[2], uCur[3], uCur[4], uCur[5], th)
+			val out9 = ws.out9
+			out9[0] = rms
+			out9[1] = normRes
+			out9[2] = uCur[0]
+			out9[3] = uCur[1]
+			out9[4] = uCur[2]
+			out9[5] = uCur[3]
+			out9[6] = uCur[4]
+			out9[7] = uCur[5]
+			out9[8] = th
+			return out9
 		}
 
 		private fun fitHandActiveSphere(
@@ -2485,8 +2955,13 @@ class BlindTrackerAutoId {
 			valid: BooleanArray,
 			psiC: Double,
 			dtS: Double,
-		): HandFit {
-			val idx0 = IntArray(ns)
+			ws: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+		): HandFit? {
+			ws.ensureHandFit(ns)
+			val idx0 = ws.handIdx0
 			var n0 = 0
 			for (s in 0 until ns) {
 				if (valid[s]) idx0[n0++] = s
@@ -2494,7 +2969,7 @@ class BlindTrackerAutoId {
 			if (n0 < MIN_HAND_FIT_SAMPLES) return HandFit(false, 99.0, 0.0)
 
 			// Despike optical hand tracking jumps (< 0.08 m per step)
-			val idxDesp = IntArray(n0)
+			val idxDesp = ws.handIdxDesp
 			var nDesp = 0
 			idxDesp[nDesp++] = idx0[0]
 			for (k in 1 until n0) {
@@ -2509,10 +2984,10 @@ class BlindTrackerAutoId {
 			}
 			if (nDesp < MIN_HAND_FIT_SAMPLES) return HandFit(false, 99.0, 0.0)
 
-			val relAll = DoubleArray(nDesp * 3)
-			val rxBuf = DoubleArray(nDesp)
-			val ryBuf = DoubleArray(nDesp)
-			val rzBuf = DoubleArray(nDesp)
+			val relAll = ws.handRelAll
+			val rxBuf = ws.handRxBuf
+			val ryBuf = ws.handRyBuf
+			val rzBuf = ws.handRzBuf
 			for (k in 0 until nDesp) {
 				val s3 = idxDesp[k] * 3
 				val rx = pHandS[s3 + 0] - pnkS[s3 + 0]
@@ -2530,7 +3005,7 @@ class BlindTrackerAutoId {
 			val medZ = IkMath.medianInPlace(rzBuf, nDesp)
 
 			val dtSafe = max(dtS, 0.01)
-			val actLocal = IntArray(nDesp)
+			val actLocal = ws.handActLocal
 			var nAct = 0
 			for (k in 0 until nDesp) {
 				val k3 = k * 3
@@ -2557,9 +3032,10 @@ class BlindTrackerAutoId {
 			val selN: Int
 			if (nAct >= 25) {
 				selN = nAct
-				selIdx = IntArray(selN) { q -> idxDesp[actLocal[q]] }
-				selRel = DoubleArray(selN * 3)
+				selIdx = ws.handSelIdx
+				selRel = ws.handSelRel
 				for (q in 0 until selN) {
+					selIdx[q] = idxDesp[actLocal[q]]
 					System.arraycopy(relAll, actLocal[q] * 3, selRel, q * 3, 3)
 				}
 			} else {
@@ -2573,8 +3049,8 @@ class BlindTrackerAutoId {
 			val rel: DoubleArray
 			if (selN > MAX_HAND_FIT_SAMPLES) {
 				m = MAX_HAND_FIT_SAMPLES
-				idx = IntArray(m)
-				rel = DoubleArray(m * 3)
+				idx = ws.handSubIdx
+				rel = ws.handSubRel
 				for (q in 0 until m) {
 					val src = (q.toLong() * (selN - 1) / (MAX_HAND_FIT_SAMPLES - 1)).toInt()
 					idx[q] = selIdx[src]
@@ -2606,10 +3082,11 @@ class BlindTrackerAutoId {
 			}
 			val excCm = sqrt(varSum / m) * 100.0
 			if (excCm < 5.0) return HandFit(false, 99.0, excCm)
+			if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 
 			val cC = cos(psiC)
 			val sC = sin(psiC)
-			val rcW = DoubleArray(m * 9)
+			val rcW = ws.handRcW
 			for (q in 0 until m) {
 				val srcO = idx[q] * 9
 				val dstO = q * 9
@@ -2623,18 +3100,19 @@ class BlindTrackerAutoId {
 				}
 			}
 
-			val ri = DoubleArray(m * 9)
-			val hFlat = DoubleArray(49)
-			val lFlat = DoubleArray(49)
-			val gVec = DoubleArray(7)
-			val stOut = DoubleArray(7)
-			val jRow = DoubleArray(7)
-			val resCm = DoubleArray(m)
-			val resSorted = DoubleArray(m)
-			val diagReg = doubleArrayOf(15.0, 15.0, 15.0, 3.0, 3.0, 3.0, 1.0)
+			val ri = ws.handRi
+			val hFlat = ws.handHFlat
+			val lFlat = ws.handLFlat
+			val gVec = ws.handGVec
+			val stOut = ws.handStOut
+			val jRow = ws.handJRow
+			val resCm = ws.handResCm
+			val resSorted = ws.handResSorted
+			val diagReg = HAND_DIAG_REG
 
 			var bestStd = 999.0
 			for (ti in 0 until N_YAW_GRID) {
+				if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 				val cP = COS_GRID[ti]
 				val sP = SIN_GRID[ti]
 				var md0 = 0.0
@@ -2672,6 +3150,7 @@ class BlindTrackerAutoId {
 				var lLa = 0.28
 
 				for (iter in 0 until 10) {
+					if (paceMaybeYield(pacer, paceEpoch, paceEpochSource)) return null
 					hFlat.fill(0.0)
 					for (d in 0 until 7) hFlat[d * 7 + d] = diagReg[d]
 					gVec[0] = 15.0 * vc0
@@ -2851,6 +3330,11 @@ class BlindTrackerAutoId {
 			r: DoubleArray,
 			valid: BooleanArray,
 			iv: IntArray,
+			mTmp: DoubleArray,
+			so3MtM9: DoubleArray,
+			so3A9: DoubleArray,
+			so3V9: DoubleArray,
+			so3Eigs3: DoubleArray,
 		) {
 			var nValid = 0
 			for (i in 0 until n) {
@@ -2858,7 +3342,6 @@ class BlindTrackerAutoId {
 			}
 			if (nValid == n || nValid < 2) return
 
-			val mTmp = DoubleArray(9)
 			var curK = 0
 			for (i in 0 until n) {
 				if (valid[i]) continue
@@ -2882,8 +3365,7 @@ class BlindTrackerAutoId {
 				for (c in 0 until 9) {
 					mTmp[c] = r[o0 + c] + alpha * (r[o1 + c] - r[o0 + c])
 				}
-				val proj = IkMath.projectToSo3(mTmp)
-				System.arraycopy(proj, 0, r, dstO, 9)
+				IkMath.projectToSo3InPlace(mTmp, 0, r, dstO, so3MtM9, so3A9, so3V9, so3Eigs3)
 			}
 		}
 	}
@@ -2905,6 +3387,11 @@ class LiveSwapMonitor(
 		const val DEFAULT_MIN_EVAL_INTERVAL_S = 5.0
 		const val DEFAULT_MIN_MOTION_FRAMES = 400
 		const val NUM_TRACKERS = IkDefaults.NUM_IMUS
+		internal const val DEFAULT_PACE_BUDGET_NS = 400_000L
+		internal const val DEFAULT_PACE_PARK_NS = 6_000_000L
+
+		// Inner loops stride their own checkpoints, so checkStride=1 avoids 4x overshoot on coarse solver loops
+		internal const val DEFAULT_PACE_CHECK_STRIDE = 1
 		private const val STALE_IMU_NS = 100_000_000L
 		private const val SNR_LR_ALERT = 15.0
 		private const val W_SIGNED_ALERT_CM = 8.0
@@ -2959,7 +3446,20 @@ class LiveSwapMonitor(
 	private var lastSkeletonIngestNs: Long = 0L
 
 	private val ringLock = Any()
-	private val evalLock = Any()
+	private val evalLock = ReentrantLock()
+
+	@Volatile
+	private var evalWorkspace: BlindTrackerAutoId.Companion.EvalWorkspace? = null
+
+	@Volatile
+	private var workspaceReleaseRequested: Boolean = false
+
+	/** Cooperative pacer used when [evaluateIfDue] runs with `paceEnabled = true`. */
+	internal val evalPacer = CooperativePacer(
+		budgetNs = DEFAULT_PACE_BUDGET_NS,
+		parkNs = DEFAULT_PACE_PARK_NS,
+		checkStride = DEFAULT_PACE_CHECK_STRIDE,
+	)
 
 	@Volatile
 	private var head: Int = 0
@@ -2970,8 +3470,7 @@ class LiveSwapMonitor(
 	@Volatile
 	private var motionCount: Int = 0
 
-	@Volatile
-	private var stateGen: Long = 0L
+	private val stateGenAtomic = AtomicLong(0L)
 
 	@Volatile
 	private var ringSeq: Long = 0L
@@ -2996,8 +3495,37 @@ class LiveSwapMonitor(
 	val motionSampleCount: Int
 		get() = motionCount
 
+	internal fun hasAllocatedWorkspace(): Boolean = evalWorkspace != null
+
+	/**
+	 * Releases the reusable evaluation scratch workspace (~4 MB when active) so memory returns
+	 * cleanly on shutdown, reset, or alert dismissal (`-Xmx128M` safe).
+	 */
+	fun releaseWorkspace() {
+		workspaceReleaseRequested = true
+		evalLock.lock()
+		try {
+			evalWorkspace = null
+			workspaceReleaseRequested = false
+		} finally {
+			evalLock.unlock()
+		}
+	}
+
+	private fun tryReleaseWorkspaceNonBlocking() {
+		workspaceReleaseRequested = true
+		if (evalLock.tryLock()) {
+			try {
+				evalWorkspace = null
+				workspaceReleaseRequested = false
+			} finally {
+				evalLock.unlock()
+			}
+		}
+	}
+
 	private fun resetStateLocked() {
-		stateGen++
+		stateGenAtomic.incrementAndGet()
 		ringSeq++
 		head = 0
 		count = 0
@@ -3016,14 +3544,16 @@ class LiveSwapMonitor(
 		synchronized(ringLock) {
 			resetStateLocked()
 		}
+		tryReleaseWorkspaceNonBlocking()
 	}
 
 	fun dismiss() {
 		synchronized(ringLock) {
-			stateGen++
+			stateGenAtomic.incrementAndGet()
 			activeAlert = null
 			isDismissed = true
 		}
+		tryReleaseWorkspaceNonBlocking()
 	}
 
 	fun ingestSample(
@@ -3302,18 +3832,24 @@ class LiveSwapMonitor(
 		minEvalIntervalS: Double = DEFAULT_MIN_EVAL_INTERVAL_S,
 		minMotionFrames: Int = DEFAULT_MIN_MOTION_FRAMES,
 		yFloorM: Double = 0.0,
+		paceEnabled: Boolean = false,
 	): SwapAlert? {
-		synchronized(evalLock) {
+		evalLock.lock()
+		try {
 			val n: Int
 			val epoch: Long
 			val curSeq: Long
 			synchronized(ringLock) {
-				if (isDismissed) return null
+				if (isDismissed) {
+					evalWorkspace = null
+					workspaceReleaseRequested = false
+					return null
+				}
 				if (lastEvalS > -1e8 && (nowS - lastEvalS) < minEvalIntervalS) return activeAlert
 				if (count < minMotionFrames || motionCount < minMotionFrames) return activeAlert
 
 				curSeq = ringSeq
-				epoch = stateGen
+				epoch = stateGenAtomic.get()
 				if (lastEvalEpoch == epoch && lastEvalSeq == curSeq && lastEvalFloorY == yFloorM) {
 					lastEvalS = nowS
 					return activeAlert
@@ -3352,29 +3888,47 @@ class LiveSwapMonitor(
 				}
 			}
 
+			// Pre-size workspace arrays to ring capacity CAP so ring fill (400 -> 1800 frames) never triggers reallocations.
+			// Never clear workspaceReleaseRequested here: only clear it after evalWorkspace = null is actually performed
+			// (e.g., in finally) so a concurrent reset/release request between ringLock exit and eval start is never lost.
+			val ws = evalWorkspace ?: BlindTrackerAutoId.Companion.EvalWorkspace(minCap = CAP).also { evalWorkspace = it }
+			val pacer = if (paceEnabled) evalPacer else null
+			pacer?.beginPass(epoch)
+
 			// Heavy BlindTrackerAutoId solve runs completely outside ringLock so VRServer never stalls
-			val detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
-				n = n,
-				tSec = evalTSec,
-				ph = evalPh,
-				hmdRot = evalHmdRot,
-				connMask = evalConnMask,
-				freshMask = evalFreshMask,
-				qRaw = evalQRaw,
-				aRaw = evalARaw,
-				hasHandL = evalHasHandL,
-				handPosL = evalHandPosL,
-				hasHandR = evalHasHandR,
-				handPosR = evalHandPosR,
-				yFloorM = yFloorM,
-			)
+			val detailed = try {
+				BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+					n = n,
+					tSec = evalTSec,
+					ph = evalPh,
+					hmdRot = evalHmdRot,
+					connMask = evalConnMask,
+					freshMask = evalFreshMask,
+					qRaw = evalQRaw,
+					aRaw = evalARaw,
+					hasHandL = evalHasHandL,
+					handPosL = evalHandPosL,
+					hasHandR = evalHasHandR,
+					handPosR = evalHandPosR,
+					yFloorM = yFloorM,
+					workspace = ws,
+					pacer = pacer,
+					paceEpoch = epoch,
+					paceEpochSource = if (pacer != null) stateGenAtomic else null,
+				)
+			} finally {
+				pacer?.endPass()
+			}
+			val aborted = pacer != null && pacer.shouldAbort(stateGenAtomic)
 
 			if (detailed == null) {
 				synchronized(ringLock) {
-					if (stateGen == epoch && !isDismissed) {
-						lastEvalEpoch = epoch
-						lastEvalSeq = curSeq
-						lastEvalFloorY = yFloorM
+					if (stateGenAtomic.get() == epoch && !isDismissed) {
+						if (!aborted) {
+							lastEvalEpoch = epoch
+							lastEvalSeq = curSeq
+							lastEvalFloorY = yFloorM
+						}
 						return activeAlert
 					}
 					return null
@@ -3420,7 +3974,7 @@ class LiveSwapMonitor(
 			}
 
 			synchronized(ringLock) {
-				if (stateGen != epoch || isDismissed) {
+				if (stateGenAtomic.get() != epoch || isDismissed) {
 					return null
 				}
 				lastEvalEpoch = epoch
@@ -3428,6 +3982,24 @@ class LiveSwapMonitor(
 				lastEvalFloorY = yFloorM
 				activeAlert = candidateAlert
 				return candidateAlert
+			}
+		} finally {
+			if (workspaceReleaseRequested || isDismissed) {
+				evalWorkspace = null
+				workspaceReleaseRequested = false
+			}
+			evalLock.unlock()
+			// Close the narrow window where tryReleaseWorkspaceNonBlocking() sets workspaceReleaseRequested = true
+			// and misses tryLock() just before evalLock.unlock() above.
+			if (workspaceReleaseRequested && evalLock.tryLock()) {
+				try {
+					if (workspaceReleaseRequested || isDismissed) {
+						evalWorkspace = null
+						workspaceReleaseRequested = false
+					}
+				} finally {
+					evalLock.unlock()
+				}
 			}
 		}
 	}

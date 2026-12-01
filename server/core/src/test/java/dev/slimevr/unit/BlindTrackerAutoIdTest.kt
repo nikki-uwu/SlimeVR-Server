@@ -26,7 +26,10 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.lang.management.ManagementFactory
+import java.lang.reflect.Modifier
 import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
@@ -1191,5 +1194,300 @@ class BlindTrackerAutoIdTest {
 		assertNull(monitor.activeAlert)
 		assertEquals(0, monitor.sampleCount)
 		assertEquals(0, monitor.motionSampleCount)
+	}
+
+	@Test
+	fun testTrackA_LiveSwapMonitorWorkspaceReusePacingParityAndRelease() {
+		val cap = buildSynthCapture(seed = 909L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
+		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+
+		fun feedAll(mon: LiveSwapMonitor, extraTicks: Int = 0) {
+			val qr36 = FloatArray(36)
+			val ar27 = FloatArray(27)
+			for (i in 0 until swCap.n) {
+				System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
+				System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
+				mon.ingestSample(
+					tSec = swCap.tSec[i],
+					phX = swCap.ph[i * 3 + 0],
+					phY = swCap.ph[i * 3 + 1],
+					phZ = swCap.ph[i * 3 + 2],
+					qhX = swCap.hmdRot[i * 4 + 0],
+					qhY = swCap.hmdRot[i * 4 + 1],
+					qhZ = swCap.hmdRot[i * 4 + 2],
+					qhW = swCap.hmdRot[i * 4 + 3],
+					connMask = swCap.connMask[i],
+					freshMask = swCap.freshMask[i],
+					qRaw36 = qr36,
+					aRaw27 = ar27,
+					hasHandL = swCap.hasHandL[i],
+					lhX = swCap.handPosL[i * 3 + 0],
+					lhY = swCap.handPosL[i * 3 + 1],
+					lhZ = swCap.handPosL[i * 3 + 2],
+					hasHandR = swCap.hasHandR[i],
+					rhX = swCap.handPosR[i * 3 + 0],
+					rhY = swCap.handPosR[i * 3 + 1],
+					rhZ = swCap.handPosR[i * 3 + 2],
+				)
+			}
+			for (e in 0 until extraTicks) {
+				val s = swCap.n - 1
+				System.arraycopy(swCap.qRaw9x4, s * 36, qr36, 0, 36)
+				System.arraycopy(swCap.aRaw9x3, s * 27, ar27, 0, 27)
+				mon.ingestSample(
+					tSec = swCap.tSec[s] + (e + 1) * 0.03,
+					phX = swCap.ph[s * 3 + 0],
+					phY = swCap.ph[s * 3 + 1],
+					phZ = swCap.ph[s * 3 + 2],
+					qhX = swCap.hmdRot[s * 4 + 0],
+					qhY = swCap.hmdRot[s * 4 + 1],
+					qhZ = swCap.hmdRot[s * 4 + 2],
+					qhW = swCap.hmdRot[s * 4 + 3],
+					connMask = swCap.connMask[s],
+					freshMask = swCap.freshMask[s],
+					qRaw36 = qr36,
+					aRaw27 = ar27,
+					hasHandL = swCap.hasHandL[s],
+					lhX = swCap.handPosL[s * 3 + 0],
+					lhY = swCap.handPosL[s * 3 + 1],
+					lhZ = swCap.handPosL[s * 3 + 2],
+					hasHandR = swCap.hasHandR[s],
+					rhX = swCap.handPosR[s * 3 + 0],
+					rhY = swCap.handPosR[s * 3 + 1],
+					rhZ = swCap.handPosR[s * 3 + 2],
+				)
+			}
+		}
+
+		// 1. Paced vs unpaced exact behavioral parity + sub-ms CooperativePacer slicing
+		val monUnpaced = LiveSwapMonitor()
+		val monPaced = LiveSwapMonitor()
+		assertFalse(monUnpaced.hasAllocatedWorkspace())
+		assertFalse(monPaced.hasAllocatedWorkspace())
+		feedAll(monUnpaced)
+		feedAll(monPaced)
+
+		val alertUnpaced = monUnpaced.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false)
+		val alertPaced = monPaced.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = true)
+		assertNotNull(alertUnpaced, "Unpaced evaluateIfDue must detect L_TH<->R_TH swap")
+		assertNotNull(alertPaced, "Paced evaluateIfDue must detect L_TH<->R_TH swap")
+		assertEquals(
+			alertUnpaced!!.candidates.map { it.label },
+			alertPaced!!.candidates.map { it.label },
+			"Paced vs unpaced candidate labels must match exactly",
+		)
+		assertEquals(
+			alertUnpaced.candidates.first().gapScore,
+			alertPaced.candidates.first().gapScore,
+			1e-9,
+			"Paced vs unpaced swap gapScore must match exactly",
+		)
+		assertEquals(
+			alertUnpaced.snrLr,
+			alertPaced.snrLr,
+			1e-9,
+			"Paced vs unpaced snrLr must match exactly",
+		)
+		assertTrue(monPaced.hasAllocatedWorkspace(), "Workspace should stay allocated for reuse after eval")
+		assertTrue(monPaced.evalPacer.yieldCount > 0L, "Paced LiveSwapMonitor must yield cooperatively")
+		// Allow generous OS scheduling headroom under JUnit while catching any multi-ms unpaced regression
+		assertTrue(
+			monPaced.evalPacer.maxSliceNs < 5_000_000L,
+			"Paced maxSliceNs too high: ${monPaced.evalPacer.maxSliceNs * 1e-6} ms",
+		)
+
+		// 2. Workspace reuse allocation drop on repeat evaluation (bump ringSeq so full solve re-runs)
+		val qr36 = FloatArray(36)
+		val ar27 = FloatArray(27)
+		val sLast = swCap.n - 1
+		System.arraycopy(swCap.qRaw9x4, sLast * 36, qr36, 0, 36)
+		System.arraycopy(swCap.aRaw9x3, sLast * 27, ar27, 0, 27)
+		monUnpaced.ingestSample(
+			tSec = swCap.tSec[sLast] + 0.05,
+			phX = swCap.ph[sLast * 3 + 0],
+			phY = swCap.ph[sLast * 3 + 1],
+			phZ = swCap.ph[sLast * 3 + 2],
+			qhX = swCap.hmdRot[sLast * 4 + 0],
+			qhY = swCap.hmdRot[sLast * 4 + 1],
+			qhZ = swCap.hmdRot[sLast * 4 + 2],
+			qhW = swCap.hmdRot[sLast * 4 + 3],
+			connMask = swCap.connMask[sLast],
+			freshMask = swCap.freshMask[sLast],
+			qRaw36 = qr36,
+			aRaw27 = ar27,
+			hasHandL = swCap.hasHandL[sLast],
+			lhX = swCap.handPosL[sLast * 3 + 0],
+			lhY = swCap.handPosL[sLast * 3 + 1],
+			lhZ = swCap.handPosL[sLast * 3 + 2],
+			hasHandR = swCap.hasHandR[sLast],
+			rhX = swCap.handPosR[sLast * 3 + 0],
+			rhY = swCap.handPosR[sLast * 3 + 1],
+			rhZ = swCap.handPosR[sLast * 3 + 2],
+		)
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
+			val tid = Thread.currentThread().id
+			val b0 = tmx.getThreadAllocatedBytes(tid)
+			val alert2 = monUnpaced.evaluateIfDue(nowS = 110.0, minEvalIntervalS = 0.0, paceEnabled = false)
+			val b1 = tmx.getThreadAllocatedBytes(tid)
+			val reuseBytes = b1 - b0
+			assertNotNull(alert2)
+			assertTrue(
+				reuseBytes < 300_000L,
+				"Repeat evaluateIfDue with reused EvalWorkspace must allocate < 300 KB (old 28 MB), got $reuseBytes B",
+			)
+		}
+
+		// 3. Clean workspace release via releaseWorkspace(), dismiss(), and reset()
+		monUnpaced.releaseWorkspace()
+		assertFalse(monUnpaced.hasAllocatedWorkspace(), "releaseWorkspace() must free EvalWorkspace")
+
+		monPaced.dismiss()
+		assertFalse(monPaced.hasAllocatedWorkspace(), "dismiss() must release EvalWorkspace")
+
+		val monReset = LiveSwapMonitor()
+		feedAll(monReset)
+		assertNotNull(monReset.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false))
+		assertTrue(monReset.hasAllocatedWorkspace())
+		monReset.reset()
+		assertFalse(monReset.hasAllocatedWorkspace(), "reset() must release EvalWorkspace")
+	}
+
+	@Test
+	fun testTrackA_LiveSwapMonitorConcurrentWorkspaceReleaseAndVisibility() {
+		// 1. Verify @Volatile visibility on evalWorkspace and workspaceReleaseRequested for lock-free cross-thread reads.
+		val evalWsFld = LiveSwapMonitor::class.java.getDeclaredField("evalWorkspace").apply { isAccessible = true }
+		val relReqFld = LiveSwapMonitor::class.java.getDeclaredField("workspaceReleaseRequested").apply { isAccessible = true }
+		assertTrue(
+			Modifier.isVolatile(evalWsFld.modifiers),
+			"LiveSwapMonitor.evalWorkspace must be @Volatile so hasAllocatedWorkspace() sees cross-thread updates",
+		)
+		assertTrue(
+			Modifier.isVolatile(relReqFld.modifiers),
+			"LiveSwapMonitor.workspaceReleaseRequested must be @Volatile",
+		)
+
+		val cap = buildSynthCapture(seed = 911L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
+		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+
+		fun feedAll(mon: LiveSwapMonitor) {
+			val qr36 = FloatArray(36)
+			val ar27 = FloatArray(27)
+			for (i in 0 until swCap.n) {
+				System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
+				System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
+				mon.ingestSample(
+					tSec = swCap.tSec[i],
+					phX = swCap.ph[i * 3 + 0],
+					phY = swCap.ph[i * 3 + 1],
+					phZ = swCap.ph[i * 3 + 2],
+					qhX = swCap.hmdRot[i * 4 + 0],
+					qhY = swCap.hmdRot[i * 4 + 1],
+					qhZ = swCap.hmdRot[i * 4 + 2],
+					qhW = swCap.hmdRot[i * 4 + 3],
+					connMask = swCap.connMask[i],
+					freshMask = swCap.freshMask[i],
+					qRaw36 = qr36,
+					aRaw27 = ar27,
+					hasHandL = swCap.hasHandL[i],
+					lhX = swCap.handPosL[i * 3 + 0],
+					lhY = swCap.handPosL[i * 3 + 1],
+					lhZ = swCap.handPosL[i * 3 + 2],
+					hasHandR = swCap.hasHandR[i],
+					rhX = swCap.handPosR[i * 3 + 0],
+					rhY = swCap.handPosR[i * 3 + 1],
+					rhZ = swCap.handPosR[i * 3 + 2],
+				)
+			}
+		}
+
+		// 2. Deterministic regression for the pre-eval release-flag clobber race:
+		//    If workspaceReleaseRequested is already true before eval starts (as when a concurrent reset/release
+		//    arrives between ringLock exit and evalWorkspace creation), finally MUST still free evalWorkspace.
+		val monPreFlag = LiveSwapMonitor()
+		feedAll(monPreFlag)
+		relReqFld.setBoolean(monPreFlag, true)
+		monPreFlag.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false)
+		assertFalse(
+			monPreFlag.hasAllocatedWorkspace(),
+			"Pending workspaceReleaseRequested before eval start must not be clobbered; finally must free evalWorkspace",
+		)
+		assertFalse(
+			relReqFld.getBoolean(monPreFlag),
+			"workspaceReleaseRequested must be cleared after evalWorkspace = null in finally",
+		)
+
+		// Subsequent normal evaluation (with flag now false) must allocate and retain workspace cleanly.
+		val sLast = swCap.n - 1
+		val qr36 = FloatArray(36)
+		val ar27 = FloatArray(27)
+		System.arraycopy(swCap.qRaw9x4, sLast * 36, qr36, 0, 36)
+		System.arraycopy(swCap.aRaw9x3, sLast * 27, ar27, 0, 27)
+		monPreFlag.ingestSample(
+			tSec = swCap.tSec[sLast] + 0.05,
+			phX = swCap.ph[sLast * 3 + 0],
+			phY = swCap.ph[sLast * 3 + 1],
+			phZ = swCap.ph[sLast * 3 + 2],
+			qhX = swCap.hmdRot[sLast * 4 + 0],
+			qhY = swCap.hmdRot[sLast * 4 + 1],
+			qhZ = swCap.hmdRot[sLast * 4 + 2],
+			qhW = swCap.hmdRot[sLast * 4 + 3],
+			connMask = swCap.connMask[sLast],
+			freshMask = swCap.freshMask[sLast],
+			qRaw36 = qr36,
+			aRaw27 = ar27,
+		)
+		assertNotNull(monPreFlag.evaluateIfDue(nowS = 110.0, minEvalIntervalS = 0.0, paceEnabled = false))
+		assertTrue(monPreFlag.hasAllocatedWorkspace(), "Normal eval after release must cache EvalWorkspace again")
+		monPreFlag.releaseWorkspace()
+		assertFalse(monPreFlag.hasAllocatedWorkspace())
+
+		// 3. Real concurrent multi-threaded stress: request reset() / releaseWorkspace() while paced evaluateIfDue holds evalLock.
+		val monConc = LiveSwapMonitor()
+		for (iter in 0 until 4) {
+			feedAll(monConc)
+			val started = CountDownLatch(1)
+			val workerErr = AtomicReference<Throwable?>(null)
+			val worker = Thread(
+				{
+					started.countDown()
+					try {
+						monConc.evaluateIfDue(
+							nowS = 100.0 + iter * 10.0,
+							minEvalIntervalS = 0.0,
+							paceEnabled = true,
+						)
+					} catch (t: Throwable) {
+						workerErr.set(t)
+					}
+				},
+				"live-swap-release-race-$iter",
+			)
+			worker.start()
+			assertTrue(started.await(5, TimeUnit.SECONDS), "Worker failed to start on iter=$iter")
+
+			// Spin briefly until worker allocates @Volatile evalWorkspace (or finishes), then trigger release concurrently.
+			val deadlineNs = System.nanoTime() + 5_000_000_000L
+			while (!monConc.hasAllocatedWorkspace() && worker.isAlive && System.nanoTime() < deadlineNs) {
+				Thread.yield()
+			}
+			if (iter % 2 == 0) {
+				monConc.reset()
+			} else {
+				monConc.releaseWorkspace()
+			}
+
+			worker.join(10_000L)
+			assertFalse(worker.isAlive, "Worker thread did not finish within 10 s on iter=$iter")
+			assertNull(workerErr.get(), "Worker threw unexpected exception on iter=$iter: ${workerErr.get()}")
+			assertFalse(
+				monConc.hasAllocatedWorkspace(),
+				"Concurrent ${if (iter % 2 == 0) "reset()" else "releaseWorkspace()"} must leave hasAllocatedWorkspace() == false (iter=$iter)",
+			)
+			assertFalse(
+				relReqFld.getBoolean(monConc),
+				"workspaceReleaseRequested must be false once workspace is freed (iter=$iter)",
+			)
+		}
 	}
 }

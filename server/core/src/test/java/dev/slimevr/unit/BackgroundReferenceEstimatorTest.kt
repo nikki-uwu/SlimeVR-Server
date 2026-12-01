@@ -4041,4 +4041,176 @@ class BackgroundReferenceEstimatorTest {
 		assertEquals(-1, est.copyCalEdgePriorForTest(rc1YawSlide, rc1LockSlide), "PR-5: cold onFullReset must reset last slot to -1")
 		est.releaseBuffers()
 	}
+
+	@Test
+	fun testB1PrecomputedZpSvf4AndStreamTrackerToCacheExactParityWithGaps() {
+		val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
+		try {
+			// Build a 50 Hz signal with two real gap discontinuities (> 0.15 s), a short m=5 island (< 8),
+			// and non-uniform jitter so both contiguous precomputed and multi-gap sub-segment paths are verified.
+			val n = 601
+			val tSec = DoubleArray(n)
+			var t = 10.0
+			for (i in 0 until n) {
+				tSec[i] = t
+				val step = when (i) {
+					200 -> 0.40
+
+					// gap #1
+					205 -> 0.35
+
+					// gap #2 creating a 5-sample island [201..205] (< 8 samples, >= 3 samples)
+					else -> 0.02 + 0.002 * sin(i * 0.13)
+				}
+				t += step
+			}
+			val x = DoubleArray(n) { i ->
+				val ti = tSec[i] - tSec[0]
+				1.3 * sin(2.0 * PI * 0.7 * ti) + 0.45 * cos(2.0 * PI * 2.1 * ti + 0.3) + 0.15 * sin(2.0 * PI * 6.5 * ti)
+			}
+
+			// 1. Direct double-precision zpSVF4 + d2 parity against IkMath.zpSvf4AndAccel (both contiguous and gapped)
+			val tContig = DoubleArray(300) { i -> 10.0 + i * 0.02 + 0.001 * sin(i * 0.21) }
+			val xContig = DoubleArray(300) { i -> x[i] }
+			val yContig = DoubleArray(300)
+			val d2Contig = DoubleArray(300)
+			assertTrue(est.runZpSvf4AndD2ForTest(tContig, xContig, BackgroundReferenceEstimator.SVF4_FC_HZ, BackgroundReferenceEstimator.GAP_RESET_S, yContig, d2Contig))
+			val refContigY = DoubleArray(300)
+			val refContigD2 = DoubleArray(300)
+			IkMath.zpSvf4AndAccel(xContig, 300, 1, tContig, BackgroundReferenceEstimator.SVF4_FC_HZ, BackgroundReferenceEstimator.GAP_RESET_S, refContigY, refContigD2)
+			var maxContigY = 0.0
+			var maxContigD2 = 0.0
+			for (i in 0 until 300) {
+				maxContigY = max(maxContigY, abs(yContig[i] - refContigY[i]))
+				maxContigD2 = max(maxContigD2, abs(d2Contig[i] - refContigD2[i]))
+			}
+			assertTrue(maxContigY < 1e-12, "B1 contiguous zpSVF4 parity must be < 1e-12, got $maxContigY")
+			assertTrue(maxContigD2 < 1e-10, "B1 contiguous zpSVF4 d2 parity must be < 1e-10, got $maxContigD2")
+
+			// Helper matching BackgroundReferenceEstimator's per-gap-subsegment reflection-padded zpSVF4
+			// (mirrors forensic_reconstruct.py: split at dt > GAP_RESET_S, pad & filter each m >= 8
+			// sub-segment independently, leave m < 8 islands unfiltered, then non-uniform central d2).
+			fun refSubsegZpSvf4AndD2(
+				tAll: DoubleArray,
+				xAll: DoubleArray,
+				d: Int,
+				outY: DoubleArray,
+				outD2: DoubleArray,
+			) {
+				val nAll = tAll.size
+				var s = 0
+				while (s < nAll) {
+					var e = s + 1
+					while (e < nAll) {
+						val dt = tAll[e] - tAll[e - 1]
+						if (dt <= 0.0 || dt > BackgroundReferenceEstimator.GAP_RESET_S) break
+						e++
+					}
+					val m = e - s
+					val tSub = DoubleArray(m) { k -> tAll[s + k] }
+					val xSub = DoubleArray(m * d) { k -> xAll[s * d + k] }
+					val ySub = DoubleArray(m * d)
+					val d2Sub = DoubleArray(m * d)
+					if (m >= 8) {
+						IkMath.zpSvf4AndAccel(
+							xSub,
+							m,
+							d,
+							tSub,
+							BackgroundReferenceEstimator.SVF4_FC_HZ,
+							BackgroundReferenceEstimator.GAP_RESET_S,
+							ySub,
+							d2Sub,
+						)
+					} else {
+						System.arraycopy(xSub, 0, ySub, 0, m * d)
+						IkMath.centralDiff2NonUniform(ySub, m, d, tSub, BackgroundReferenceEstimator.GAP_RESET_S, d2Sub)
+					}
+					System.arraycopy(ySub, 0, outY, s * d, m * d)
+					System.arraycopy(d2Sub, 0, outD2, s * d, m * d)
+					s = e
+				}
+			}
+
+			val yGap = DoubleArray(n)
+			val d2Gap = DoubleArray(n)
+			assertTrue(est.runZpSvf4AndD2ForTest(tSec, x, BackgroundReferenceEstimator.SVF4_FC_HZ, BackgroundReferenceEstimator.GAP_RESET_S, yGap, d2Gap))
+			val refGapY = DoubleArray(n)
+			val refGapD2 = DoubleArray(n)
+			refSubsegZpSvf4AndD2(tSec, x, 1, refGapY, refGapD2)
+			var maxGapY = 0.0
+			var maxGapD2 = 0.0
+			for (i in 0 until n) {
+				maxGapY = max(maxGapY, abs(yGap[i] - refGapY[i]))
+				maxGapD2 = max(maxGapD2, abs(d2Gap[i] - refGapD2[i]))
+			}
+			assertTrue(maxGapY < 1e-12, "B1 multi-gap zpSVF4 parity must be < 1e-12, got $maxGapY")
+			assertTrue(maxGapD2 < 1e-10, "B1 multi-gap zpSVF4 d2 parity must be < 1e-10, got $maxGapD2")
+
+			// 2. streamTrackerToCache 12-channel parity (3 accel + 9 rot mat elems, inline 2:1 d2) across gaps
+			val accFlat = FloatArray(n * 3)
+			val q3Flat = FloatArray(n * 3)
+			val accRefIn = DoubleArray(n * 3)
+			val rotRefIn = DoubleArray(n * 9)
+			val m9 = DoubleArray(9)
+			for (i in 0 until n) {
+				val ti = tSec[i] - tSec[0]
+				val ax = (0.8 * sin(1.7 * ti) + 0.3 * cos(3.9 * ti)).toFloat()
+				val ay = (0.4 * cos(1.1 * ti)).toFloat()
+				val az = (-0.6 * sin(2.3 * ti + 0.5)).toFloat()
+				accFlat[i * 3 + 0] = ax
+				accFlat[i * 3 + 1] = ay
+				accFlat[i * 3 + 2] = az
+				accRefIn[i * 3 + 0] = ax.toDouble()
+				accRefIn[i * 3 + 1] = ay.toDouble()
+				accRefIn[i * 3 + 2] = az.toDouble()
+
+				val yaw = 0.9 * sin(0.8 * ti)
+				val pitch = 0.35 * cos(1.3 * ti)
+				val roll = 0.25 * sin(1.9 * ti + 0.4)
+				val qY = Quaternion(cos(0.5 * yaw).toFloat(), 0f, sin(0.5 * yaw).toFloat(), 0f)
+				val qX = Quaternion(cos(0.5 * pitch).toFloat(), sin(0.5 * pitch).toFloat(), 0f, 0f)
+				val qZ = Quaternion(cos(0.5 * roll).toFloat(), 0f, 0f, sin(0.5 * roll).toFloat())
+				val q = (qY * qX * qZ).unit()
+				val sgn = if (q.w < 0f) -1f else 1f
+				val qx = q.x * sgn
+				val qy = q.y * sgn
+				val qz = q.z * sgn
+				q3Flat[i * 3 + 0] = qx
+				q3Flat[i * 3 + 1] = qy
+				q3Flat[i * 3 + 2] = qz
+				val qw = sqrt(max(0.0, 1.0 - qx.toDouble() * qx - qy.toDouble() * qy - qz.toDouble() * qz))
+				IkMath.quatToMat3(qx.toDouble(), qy.toDouble(), qz.toDouble(), qw, m9, 0)
+				for (e in 0 until 9) rotRefIn[i * 9 + e] = m9[e]
+			}
+			val nCache = (n + 1) ushr 1
+			val outCache = FloatArray(nCache * 12)
+			assertEquals(nCache, est.runStreamTrackerToCacheForTest(tSec, accFlat, q3Flat, slot = 2, outCache12 = outCache))
+			val refAccY = DoubleArray(n * 3)
+			val refAccD2 = DoubleArray(n * 3)
+			val refRotY = DoubleArray(n * 9)
+			val refRotD2 = DoubleArray(n * 9)
+			refSubsegZpSvf4AndD2(tSec, accRefIn, 3, refAccY, refAccD2)
+			refSubsegZpSvf4AndD2(tSec, rotRefIn, 9, refRotY, refRotD2)
+			var maxAccDiff = 0.0
+			var maxKfDiff = 0.0
+			for (j in 0 until nCache) {
+				val i50 = j shl 1
+				for (c in 0 until 3) {
+					maxAccDiff = max(maxAccDiff, abs(outCache[j * 12 + c].toDouble() - refAccY[i50 * 3 + c]))
+				}
+				for (e in 0 until 9) {
+					maxKfDiff = max(maxKfDiff, abs(outCache[j * 12 + 3 + e].toDouble() - refRotD2[i50 * 9 + e]))
+				}
+			}
+			assertTrue(maxAccDiff < 2e-6, "B1 streamTrackerToCache accel parity must be < 2e-6 (float32), got $maxAccDiff")
+			assertTrue(maxKfDiff < 5e-4, "B1 streamTrackerToCache k_f d2 parity must be < 5e-4 (float32), got $maxKfDiff")
+			assertTrue(
+				est.allocatedArenaBytes() <= BackgroundReferenceEstimator.MAX_ARENA_BYTES,
+				"B1 must keep Arena <= 6.50 MiB, got ${est.allocatedArenaBytes()}",
+			)
+		} finally {
+			est.releaseBuffers()
+		}
+	}
 }

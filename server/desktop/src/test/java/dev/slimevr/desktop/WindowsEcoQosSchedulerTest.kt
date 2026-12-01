@@ -326,11 +326,42 @@ class WindowsEcoQosSchedulerTest {
 		assertTrue(resRestore.schedOtherRestored)
 		assertEquals(LinuxThreadScheduler.SCHED_OTHER, lastPolicy)
 
-		// Case 5: Other roles are safe no-ops without invoking sched_setscheduler or setpriority
+		// Case 5: AUTO_HEADING_WORKER also receives SCHED_IDLE + nice(19) fallback + SCHED_OTHER restore on Linux
+		val resAhIdle = LinuxThreadScheduler.applyWithLibC(
+			IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
+			lowImpact = true,
+			lib = mockSuccess,
+		)
+		assertTrue(resAhIdle.supported)
+		assertTrue(resAhIdle.applied)
+		assertTrue(resAhIdle.schedIdleSet)
+		assertFalse(resAhIdle.niceFallbackSet)
+		assertEquals(LinuxThreadScheduler.SCHED_IDLE, lastPolicy)
+
+		val resAhFallback = LinuxThreadScheduler.applyWithLibC(
+			IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
+			lowImpact = true,
+			lib = mockFallback,
+		)
+		assertTrue(resAhFallback.supported)
+		assertTrue(resAhFallback.applied)
+		assertFalse(resAhFallback.schedIdleSet)
+		assertTrue(resAhFallback.niceFallbackSet)
+		assertEquals(LinuxThreadScheduler.NICE_LOWEST, fbPrio)
+
+		val resAhRestore = LinuxThreadScheduler.applyWithLibC(
+			IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
+			lowImpact = false,
+			lib = mockSuccess,
+		)
+		assertTrue(resAhRestore.applied)
+		assertTrue(resAhRestore.schedOtherRestored)
+		assertEquals(LinuxThreadScheduler.SCHED_OTHER, lastPolicy)
+
+		// Case 6: Other roles remain safe no-ops without invoking sched_setscheduler or setpriority
 		val schedBeforeOther = schedCalls
 		val niceBeforeOther = niceCalls
 		for (otherRole in listOf(
-			IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
 			IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO,
 			IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER,
 		)) {

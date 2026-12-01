@@ -1,5 +1,6 @@
 package dev.slimevr.unit
 
+import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
@@ -25,10 +26,12 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.lang.management.ManagementFactory
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
 
 class Round2AuditFixesTest {
@@ -690,6 +693,454 @@ class Round2AuditFixesTest {
 			assertFalse(mgr.trackerPositionEstimator.svfValid, "Brief < 0.15 s pause must flush strap SVF4 warmup cleanly")
 			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 			assertTrue(tBeforePauseNs < nowNs)
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testTrackA_CyclicJacobiSymmetricParityAndZeroSteadyAlloc() {
+		// Indefinite symmetric 6x6 test matrix (similar to BCLS G - B Gram difference)
+		val aIndef = doubleArrayOf(
+			12.5, -2.3, 0.7, 1.4, -0.9, 3.1,
+			-2.3, -4.2, 1.8, -0.5, 2.2, -1.1,
+			0.7, 1.8, 7.9, 2.6, -1.7, 0.4,
+			1.4, -0.5, 2.6, -1.5, 0.8, -2.9,
+			-0.9, 2.2, -1.7, 0.8, 5.3, 1.6,
+			3.1, -1.1, 0.4, -2.9, 1.6, 0.2,
+		)
+		// Symmetric 6x6 matrix with repeated eigenvalues
+		val aRep = doubleArrayOf(
+			4.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+			0.0, 4.0, 0.0, 0.0, 1.0, 0.0,
+			0.0, 0.0, 4.0, 0.0, 0.0, 1.0,
+			1.0, 0.0, 0.0, 4.0, 0.0, 0.0,
+			0.0, 1.0, 0.0, 0.0, 4.0, 0.0,
+			0.0, 0.0, 1.0, 0.0, 0.0, 4.0,
+		)
+		val eigs = DoubleArray(6)
+		val workA = DoubleArray(36)
+		val vFlat = DoubleArray(36)
+
+		for (ascending in listOf(true, false)) {
+			for (mat in listOf(aIndef, aRep)) {
+				val ok = IkMath.cyclicJacobiSymmetric(6, mat, 0, eigs, workA, vFlat, ascending)
+				assertTrue(ok, "cyclicJacobiSymmetric must succeed on clean symmetric 6x6")
+				for (i in 0 until 5) {
+					if (ascending) {
+						assertTrue(eigs[i] <= eigs[i + 1] + 1e-12, "Expected ascending eigenvalues")
+					} else {
+						assertTrue(eigs[i] >= eigs[i + 1] - 1e-12, "Expected descending eigenvalues")
+					}
+				}
+				// Verify V^T * V = I and V * diag(eigs) * V^T = A to < 1e-12
+				var maxOrthoErr = 0.0
+				var maxReconErr = 0.0
+				for (r in 0 until 6) {
+					for (c in 0 until 6) {
+						var ortho = 0.0
+						var recon = 0.0
+						for (k in 0 until 6) {
+							ortho += vFlat[k * 6 + r] * vFlat[k * 6 + c]
+							recon += vFlat[r * 6 + k] * eigs[k] * vFlat[c * 6 + k]
+						}
+						maxOrthoErr = max(maxOrthoErr, abs(ortho - if (r == c) 1.0 else 0.0))
+						maxReconErr = max(maxReconErr, abs(recon - mat[r * 6 + c]))
+					}
+				}
+				assertTrue(maxOrthoErr < 1e-12, "Eigenvector orthogonality error $maxOrthoErr >= 1e-12")
+				assertTrue(maxReconErr < 1e-12, "Spectral reconstruction error $maxReconErr >= 1e-12")
+			}
+		}
+
+		// Non-finite input guard must return false and reset outputs cleanly
+		val aBad = aIndef.copyOf()
+		aBad[7] = Double.NaN
+		assertFalse(IkMath.cyclicJacobiSymmetric(6, aBad, 0, eigs, workA, vFlat, true))
+		for (i in 0 until 6) assertEquals(0.0, eigs[i], 0.0)
+
+		// Steady-state 0 B allocation verification
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
+			val tid = Thread.currentThread().id
+			repeat(200) {
+				IkMath.cyclicJacobiSymmetric(6, aIndef, 0, eigs, workA, vFlat, true)
+			}
+			val b0 = tmx.getThreadAllocatedBytes(tid)
+			repeat(200) {
+				IkMath.cyclicJacobiSymmetric(6, aIndef, 0, eigs, workA, vFlat, true)
+			}
+			val b1 = tmx.getThreadAllocatedBytes(tid)
+			assertEquals(0L, b1 - b0, "cyclicJacobiSymmetric must allocate 0 B steady-state, got ${b1 - b0} B")
+		}
+	}
+
+	@Test
+	fun testTrackA_ProjectToSo3InPlaceParityAndZeroSteadyAlloc() {
+		val workMtM = DoubleArray(9)
+		val workA = DoubleArray(9)
+		val workV = DoubleArray(9)
+		val workEigs = DoubleArray(3)
+		val out9 = DoubleArray(9)
+
+		val cases = listOf(
+			// Clean tilted rotation + slight noise
+			doubleArrayOf(
+				0.84, -0.31, 0.49,
+				0.42, 0.91, -0.15,
+				-0.37, 0.34, 0.89,
+			),
+			// Reflection matrix (det < 0): must flip smallest singular value to enforce det = +1
+			doubleArrayOf(
+				-0.78, 0.45, -0.22,
+				0.52, 0.81, 0.31,
+				0.19, -0.35, 0.92,
+			),
+			// Near-diagonal scaled matrix
+			doubleArrayOf(
+				1.05, 0.02, -0.01,
+				-0.015, 0.97, 0.03,
+				0.02, -0.025, 1.03,
+			),
+		)
+
+		for (m in cases) {
+			val ref = IkMath.projectToSo3(m)
+			val ok = IkMath.projectToSo3InPlace(m, 0, out9, 0, workMtM, workA, workV, workEigs)
+			assertTrue(ok, "projectToSo3InPlace must succeed on full-rank 3x3 matrix")
+			var maxDiff = 0.0
+			for (i in 0 until 9) {
+				maxDiff = max(maxDiff, abs(out9[i] - ref[i]))
+			}
+			assertTrue(maxDiff < 1e-12, "projectToSo3InPlace vs projectToSo3 diff $maxDiff >= 1e-12")
+			val det = out9[0] *
+				(out9[4] * out9[8] - out9[5] * out9[7]) -
+				out9[1] *
+				(out9[3] * out9[8] - out9[5] * out9[6]) +
+				out9[2] *
+				(out9[3] * out9[7] - out9[4] * out9[6])
+			assertEquals(1.0, det, 1e-12, "Projected matrix must have det = +1")
+
+			// Verify in-place aliasing (m9 === out9, mOff == outOff)
+			val aliased = m.copyOf()
+			assertTrue(IkMath.projectToSo3InPlace(aliased, 0, aliased, 0, workMtM, workA, workV, workEigs))
+			for (i in 0 until 9) {
+				assertEquals(out9[i], aliased[i], 1e-12, "Aliased in-place output mismatch at [$i]")
+			}
+		}
+
+		// Non-finite guard must return false and write identity
+		val bad = cases[0].copyOf()
+		bad[4] = Double.POSITIVE_INFINITY
+		assertFalse(IkMath.projectToSo3InPlace(bad, 0, out9, 0, workMtM, workA, workV, workEigs))
+		for (i in 0 until 9) {
+			assertEquals(if (i == 0 || i == 4 || i == 8) 1.0 else 0.0, out9[i], 0.0)
+		}
+
+		// Steady-state 0 B allocation verification
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
+			val tid = Thread.currentThread().id
+			val src = cases[1]
+			repeat(200) {
+				IkMath.projectToSo3InPlace(src, 0, out9, 0, workMtM, workA, workV, workEigs)
+			}
+			val b0 = tmx.getThreadAllocatedBytes(tid)
+			repeat(200) {
+				IkMath.projectToSo3InPlace(src, 0, out9, 0, workMtM, workA, workV, workEigs)
+			}
+			val b1 = tmx.getThreadAllocatedBytes(tid)
+			assertEquals(0L, b1 - b0, "projectToSo3InPlace must allocate 0 B steady-state, got ${b1 - b0} B")
+		}
+	}
+
+	@Test
+	fun testTrackA_SpineDidModifyBonesA4ParityAndPrimitiveExtendedRecompute() {
+		val (skel, headT, tMap) = makeFull9Skeleton()
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.updateConfigPatch(
+				autoHeadingEnabled = false,
+				strapAdaptationEnabled = false,
+				rigidSpineIkEnabled = true,
+				poseDisagreementGuardEnabled = false,
+				onlineMountingEnabled = false,
+			)
+			val dtNs = 5_000_000L // 200 Hz
+			var nowNs = 5_000_000_000L
+			headT.position = Vector3(0f, 1.65f, 0f)
+			headT.setRotation(Quaternion.IDENTITY)
+			skel.resetTrackersFull("junit")
+
+			// Upright idle ticks: AnalyticalSmoothSpine fast-exits -> didModifyBonesLastTick == false
+			repeat(25) {
+				nowNs += dtNs
+				skel.updatePose(nowNs)
+			}
+			assertFalse(skel.analyticalSpine.didModifyBonesLastTick, "Upright idle pose must report didModifyBonesLastTick = false")
+			assertFalse(mgr.didSpineIkModifyBones(), "IkHeadingManager.didSpineIkModifyBones must match analyticalSpine")
+
+			// A4 parity: a redundant 2nd headBone.updateWithConstraints(false) must leave every bone position unchanged
+			val prePos = skel.allHumanBones.map { it.getTailPosition() }
+			val preLen = skel.allHumanBones.map { it.length }
+			skel.headBone.updateWithConstraints(false)
+			for (i in skel.allHumanBones.indices) {
+				val b = skel.allHumanBones[i]
+				val pAfter = b.getTailPosition()
+				val dp = (pAfter - prePos[i]).len()
+				assertTrue(dp < 1e-6f, "A4 upright skip changed ${b.boneType} tail pos by $dp m")
+				assertEquals(preLen[i], b.length, 1e-6f, "0.000000 mm bone stretch violated on ${b.boneType}")
+			}
+
+			// Forward torso bend: AnalyticalSmoothSpine mutates spine bones -> didModifyBonesLastTick == true, 0.000000 mm stretch
+			headT.position = Vector3(0f, 1.28f, -0.35f)
+			headT.setRotation(pitchQ(35.0))
+			tMap[TrackerPosition.HIP]?.setRotation(pitchQ(28.0))
+			tMap[TrackerPosition.WAIST]?.setRotation(pitchQ(42.0))
+			tMap[TrackerPosition.CHEST]?.setRotation(pitchQ(55.0))
+			repeat(40) {
+				nowNs += dtNs
+				skel.updatePose(nowNs)
+			}
+			assertTrue(skel.analyticalSpine.didModifyBonesLastTick, "Bent pose must report didModifyBonesLastTick = true")
+			assertTrue(mgr.didSpineIkModifyBones(), "IkHeadingManager.didSpineIkModifyBones must report true when bent")
+			for (i in skel.allHumanBones.indices) {
+				val b = skel.allHumanBones[i]
+				assertEquals(preLen[i], b.length, 1e-6f, "0.000000 mm bone stretch violated during bend on ${b.boneType}")
+			}
+
+			// Reset clears didModifyBonesLastTick
+			skel.analyticalSpine.reset()
+			assertFalse(skel.analyticalSpine.didModifyBonesLastTick, "reset() must clear didModifyBonesLastTick")
+
+			// A3 parity: recomputeExtendedModelsPostAutoHeadingPrimitive vs recomputeExtendedModelsPostAutoHeading
+			tMap[TrackerPosition.HIP]?.setRotation(yawQ(10.0) * pitchQ(8.0))
+			tMap[TrackerPosition.WAIST]?.setRotation(yawQ(12.0) * pitchQ(10.0))
+			tMap[TrackerPosition.CHEST]?.setRotation(yawQ(15.0) * pitchQ(12.0))
+			tMap[TrackerPosition.LEFT_UPPER_LEG]?.setRotation(yawQ(-18.0) * pitchQ(25.0))
+			tMap[TrackerPosition.RIGHT_UPPER_LEG]?.setRotation(yawQ(14.0) * pitchQ(20.0))
+			tMap[TrackerPosition.LEFT_LOWER_LEG]?.setRotation(yawQ(-8.0) * pitchQ(-30.0))
+			tMap[TrackerPosition.RIGHT_LOWER_LEG]?.setRotation(yawQ(22.0) * pitchQ(-25.0))
+			nowNs += dtNs
+			skel.updatePose(nowNs)
+
+			val yawsDeg = doubleArrayOf(5.0, -7.0, 9.0, -12.0, 14.0, -16.0, 18.0)
+			val yawQuats = Array(7) { i -> yawQ(yawsDeg[i]) }
+			val yawW7 = FloatArray(7) { i -> yawQuats[i].w }
+			val yawY7 = FloatArray(7) { i -> yawQuats[i].y }
+
+			skel.recomputeExtendedModelsPostAutoHeading(
+				qHipYaw = yawQuats[0],
+				qWaistYaw = yawQuats[1],
+				qChestYaw = yawQuats[2],
+				qLeftThighYaw = yawQuats[3],
+				qRightThighYaw = yawQuats[4],
+				qLeftShinYaw = yawQuats[5],
+				qRightShinYaw = yawQuats[6],
+			)
+			val refLUpper = skel.leftUpperLegBone.getLocalRotation()
+			val refLKnee = skel.leftKneeTrackerBone.getLocalRotation()
+			val refRUpper = skel.rightUpperLegBone.getLocalRotation()
+			val refRKnee = skel.rightKneeTrackerBone.getLocalRotation()
+
+			// Reset transforms and run primitive path
+			skel.updatePose(nowNs + dtNs)
+			skel.recomputeExtendedModelsPostAutoHeadingPrimitive(
+				useAhYaw = true,
+				yawW7 = yawW7,
+				yawY7 = yawY7,
+			)
+			assertTrue(IkMath.quatAngleDeg(refLUpper, skel.leftUpperLegBone.getLocalRotation()) < 1e-4)
+			assertTrue(IkMath.quatAngleDeg(refLKnee, skel.leftKneeTrackerBone.getLocalRotation()) < 1e-4)
+			assertTrue(IkMath.quatAngleDeg(refRUpper, skel.rightUpperLegBone.getLocalRotation()) < 1e-4)
+			assertTrue(IkMath.quatAngleDeg(refRKnee, skel.rightKneeTrackerBone.getLocalRotation()) < 1e-4)
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	@Test
+	fun testTrackA_RAdjLatestZeroedOnResetAndDropoutFallback() {
+		val (skel, headT, tMap) = makeFull9Skeleton()
+		val mgr = skel.ikHeadingManager
+		val est = mgr.trackerPositionEstimator
+		val ah = mgr.autoHeading
+		val chestT = tMap[TrackerPosition.CHEST]!!
+		val lastChRawYawFld = AutoHeadingRecovery::class.java.getDeclaredField("lastChRawYawDeg").apply { isAccessible = true }
+		val liveGazeFld = AutoHeadingRecovery::class.java.getDeclaredField("liveSidewaysGazeActive").apply { isAccessible = true }
+		val sdAdjYawFld = AutoHeadingRecovery::class.java.getDeclaredField("sdAdjYawDeg").apply { isAccessible = true }
+		val sdAdjUpYFld = AutoHeadingRecovery::class.java.getDeclaredField("sdAdjUpY").apply { isAccessible = true }
+		val lastTickFld = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+
+		fun stampFresh(nowNs: Long) {
+			for (t in tMap.values) {
+				lastTickFld.setLong(t, nowNs)
+			}
+		}
+
+		fun assertAllRAdjZero(msg: String) {
+			for (i in est.rAdjLatest.indices) {
+				assertEquals(0.0, est.rAdjLatest[i], 0.0, "$msg (idx=$i)")
+			}
+		}
+
+		fun assertSlotRAdjZero(slot: Int, msg: String) {
+			val off = slot * 9
+			for (i in 0 until 9) {
+				assertEquals(0.0, est.rAdjLatest[off + i], 0.0, "$msg (slot=$slot, off=$i)")
+			}
+		}
+
+		try {
+			mgr.updateConfigPatch(
+				autoHeadingEnabled = true,
+				strapAdaptationEnabled = true,
+				rigidSpineIkEnabled = false,
+				poseDisagreementGuardEnabled = false,
+				onlineMountingEnabled = false,
+				seatedDriftEnabled = true,
+			)
+			val dtNs = 5_000_000L
+			var nowNs = 10_000_000_000L
+			headT.position = Vector3(0f, 1.65f, 0f)
+			headT.setRotation(Quaternion.IDENTITY)
+			for (t in tMap.values) {
+				if (!t.isHmd) {
+					t.setRotation(Quaternion.IDENTITY)
+					t.setAcceleration(Vector3.NULL)
+				}
+			}
+			stampFresh(nowNs)
+			skel.resetTrackersFull("junit")
+
+			// Populate rAdjLatest with chest yawed +45 deg relative to HMD (0 deg).
+			chestT.setRotation(yawQ(45.0))
+			repeat(5) {
+				nowNs += dtNs
+				stampFresh(nowNs)
+				skel.updatePose(nowNs)
+			}
+			val chOff = 2 * 9
+			assertTrue(
+				est.rAdjLatest[0] != 0.0 || est.rAdjLatest[4] != 0.0 || est.rAdjLatest[8] != 0.0,
+				"Pelvis rAdjLatest must be populated after active ticks",
+			)
+			assertTrue(
+				est.rAdjLatest[chOff + 2] != 0.0 || est.rAdjLatest[chOff + 5] != 0.0 || est.rAdjLatest[chOff + 8] != 0.0,
+				"Chest rAdjLatest must be populated after active ticks",
+			)
+			assertTrue(liveGazeFld.getBoolean(ah), "45 deg chest-vs-HMD yaw must trigger sideways gaze before reset")
+
+			// 1. Every reset path (onYawReset, onMountingOrFullReset, resetCold) must zero rAdjLatest immediately.
+			est.onYawReset()
+			assertAllRAdjZero("onYawReset must zero rAdjLatest")
+
+			nowNs += dtNs
+			stampFresh(nowNs)
+			est.updateFromSkeleton(skel, nowNs)
+			assertTrue(est.rAdjLatest[chOff + 8] != 0.0, "rAdjLatest must re-populate after updateFromSkeleton")
+
+			est.onMountingOrFullReset(skel)
+			assertAllRAdjZero("onMountingOrFullReset must zero rAdjLatest")
+
+			nowNs += dtNs
+			stampFresh(nowNs)
+			est.updateFromSkeleton(skel, nowNs)
+			assertTrue(est.rAdjLatest[chOff + 8] != 0.0)
+
+			est.resetCold(skel)
+			assertAllRAdjZero("resetCold must zero rAdjLatest")
+
+			// 2. Post-reset tick 0: AutoHeadingRecovery.ingestPreHeadingFromSkeleton runs BEFORE updateFromSkeleton.
+			//    After yaw reset snaps chest back to 0 deg, tick 0 must NOT read stale +45 deg from rAdjLatest.
+			chestT.setRotation(yawQ(45.0))
+			repeat(3) {
+				nowNs += dtNs
+				stampFresh(nowNs)
+				skel.updatePose(nowNs)
+			}
+			mgr.onYawReset()
+			assertAllRAdjZero("IkHeadingManager.onYawReset must zero rAdjLatest before tick 0")
+			chestT.setRotation(Quaternion.IDENTITY)
+			nowNs += dtNs
+			stampFresh(nowNs)
+			skel.updatePose(nowNs)
+			assertEquals(
+				0.0,
+				lastChRawYawFld.getDouble(ah),
+				1e-3,
+				"Tick 0 after yaw reset must read fresh 0 deg chest rotation instead of stale +45 deg rAdjLatest",
+			)
+			assertFalse(
+				liveGazeFld.getBoolean(ah),
+				"Tick 0 after yaw reset must not false-trigger sideways gaze from stale +45 deg rAdjLatest",
+			)
+			assertEquals(0.0, (sdAdjYawFld.get(ah) as DoubleArray)[2], 1e-3, "Seated drift chest yaw must use fresh fallback on tick 0")
+			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Seated drift chest upY must use fresh fallback on tick 0")
+
+			// 3. Non-finite tracker dropout in packTracker zeroes ONLY the dropped slot; recovery tick 0 must fall back cleanly.
+			chestT.setRotation(yawQ(45.0))
+			repeat(3) {
+				nowNs += dtNs
+				stampFresh(nowNs)
+				est.updateFromSkeleton(skel, nowNs)
+			}
+			chestT.setRotation(Quaternion(Float.NaN, 0f, 0f, 1f))
+			nowNs += dtNs
+			stampFresh(nowNs)
+			assertFalse(est.updateFromSkeleton(skel, nowNs), "Non-finite chest frame must be rejected by updateFromSkeleton")
+			assertSlotRAdjZero(2, "Non-finite chest frame must zero chest rAdjLatest[18..26]")
+			assertTrue(
+				est.rAdjLatest[2] != 0.0 || est.rAdjLatest[5] != 0.0 || est.rAdjLatest[8] != 0.0,
+				"Healthy pelvis slot 0 stays populated while chest slot 2 is zeroed",
+			)
+
+			// Recover chest to 0 deg and run pre-heading ingest BEFORE updateFromSkeleton (exact tick-0 recovery order).
+			ah.onYawReset()
+			chestT.setRotation(Quaternion.IDENTITY)
+			nowNs += dtNs
+			stampFresh(nowNs)
+			ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+			assertEquals(
+				0.0,
+				lastChRawYawFld.getDouble(ah),
+				1e-3,
+				"Recovery after non-finite chest dropout must fall back to fresh chest.getRotation()",
+			)
+			assertFalse(
+				liveGazeFld.getBoolean(ah),
+				"Zeroed chest rAdjLatest slot must fall back cleanly instead of producing (0,0) false sideways gaze",
+			)
+			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Zeroed chest slot must not feed upY=0.0 into seated drift")
+			assertEquals(0.0, (sdAdjYawFld.get(ah) as DoubleArray)[2], 1e-3, "Zeroed chest slot must fall back to fresh yaw=0.0")
+
+			// 4. Stale tracker RF dropout (> 50 ms) in packTracker zeroes chest slot; recovery tick 0 falls back cleanly.
+			chestT.setRotation(yawQ(45.0))
+			repeat(3) {
+				nowNs += dtNs
+				stampFresh(nowNs)
+				est.updateFromSkeleton(skel, nowNs)
+			}
+			val staleChestTickNs = nowNs
+			nowNs += 80_000_000L // 80 ms > MAX_AGE_MS (50 ms)
+			stampFresh(nowNs)
+			lastTickFld.setLong(chestT, staleChestTickNs)
+			assertFalse(est.updateFromSkeleton(skel, nowNs), "Stale (>50 ms) chest packet must be rejected by updateFromSkeleton")
+			assertSlotRAdjZero(2, "Stale (>50 ms) chest packet must zero chest rAdjLatest[18..26]")
+
+			ah.onYawReset()
+			chestT.setRotation(Quaternion.IDENTITY)
+			nowNs += dtNs
+			stampFresh(nowNs)
+			ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+			assertEquals(
+				0.0,
+				lastChRawYawFld.getDouble(ah),
+				1e-3,
+				"Recovery after stale chest RF dropout must fall back to fresh chest.getRotation()",
+			)
+			assertFalse(liveGazeFld.getBoolean(ah), "Recovery after stale chest RF dropout must not trigger sideways gaze")
+			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Recovery after stale dropout must read upright upY=1.0")
 		} finally {
 			mgr.shutdown()
 		}

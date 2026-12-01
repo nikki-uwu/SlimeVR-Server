@@ -123,6 +123,13 @@ class HighDisturbanceTrackerFilter {
 		private const val DEF_UL_LEN = 0.41781
 		private const val DEF_LL_LEN = 0.50828
 		private const val DEF_UA_LEN = 0.31701
+
+		// Flush decaying IIR states below 1e-20 to 0.0 so quiet sitting/lying periods never enter
+		// IEEE-754 subnormal (denormal) range (~1e-308), which triggers ~10x x86 FPU microcode stalls.
+		// 1e-20 is 12+ orders of magnitude below physical sensor noise and changes outputs by < 1e-18.
+		private const val DENORMAL_FLUSH_THRESH = 1e-20
+
+		private fun flushDenormal(v: Double): Double = if (abs(v) < DENORMAL_FLUSH_THRESH) 0.0 else v
 	}
 
 	/** Zero-alloc variable-dt Crit2 filter bank with bumpless secant span-boot init. */
@@ -217,11 +224,11 @@ class HighDisturbanceTrackerFilter {
 				xPrev[c] = xn
 				val e = y[c] - u
 				val vc = v[c]
-				val yn = u + cEe * e + cEv * vc
-				val vn = cVe * e + cVv * vc
+				val yn = flushDenormal(u + cEe * e + cEv * vc)
+				val vn = flushDenormal(cVe * e + cVv * vc)
 				y[c] = yn
 				v[c] = vn
-				aOut[c] = wn2 * (u - yn) - 2.0 * wn * vn
+				aOut[c] = flushDenormal(wn2 * (u - yn) - 2.0 * wn * vn)
 			}
 		}
 	}
@@ -329,18 +336,18 @@ class HighDisturbanceTrackerFilter {
 				val y1p = y1[c]
 				val e1 = y1p - u1
 				val v1c = v1[c]
-				val y1n = u1 + cEe * e1 + cEv * v1c
-				v1[c] = cVe * e1 + cVv * v1c
+				val y1n = flushDenormal(u1 + cEe * e1 + cEv * v1c)
+				v1[c] = flushDenormal(cVe * e1 + cVv * v1c)
 				y1[c] = y1n
 
 				val u2 = 0.5 * (y1p + y1n)
 				val e2 = y2[c] - u2
 				val v2c = v2[c]
-				val y2n = u2 + cEe * e2 + cEv * v2c
-				val v2n = cVe * e2 + cVv * v2c
+				val y2n = flushDenormal(u2 + cEe * e2 + cEv * v2c)
+				val v2n = flushDenormal(cVe * e2 + cVv * v2c)
 				y2[c] = y2n
 				v2[c] = v2n
-				a2Out[c] = wn2 * (y1n - y2n) - 2.0 * wn * v2n
+				a2Out[c] = flushDenormal(wn2 * (y1n - y2n) - 2.0 * wn * v2n)
 			}
 		}
 	}
@@ -373,7 +380,7 @@ class HighDisturbanceTrackerFilter {
 				val xn = x[xOff + c]
 				val mid = 0.5 * (xPrev[c] + xn)
 				xPrev[c] = xn
-				y[c] += al * (mid - y[c])
+				y[c] = flushDenormal(y[c] + al * (mid - y[c]))
 			}
 		}
 	}
@@ -407,7 +414,7 @@ class HighDisturbanceTrackerFilter {
 				val xn = x[xOff + c]
 				val mid = 0.5 * (xPrev[c] + xn)
 				xPrev[c] = xn
-				y[c] = dec * y[c] + gain * mid
+				y[c] = flushDenormal(dec * y[c] + gain * mid)
 			}
 		}
 	}
@@ -491,7 +498,7 @@ class HighDisturbanceTrackerFilter {
 			val dtC = dtS.coerceIn(1e-4, 0.15)
 			val dec = exp(-dtC / max(tauDecS, 1e-4))
 			for (c in 0 until nCh) {
-				cur[c] = max(x[c], cur[c] * dec)
+				cur[c] = flushDenormal(max(x[c], cur[c] * dec))
 			}
 		}
 	}
@@ -646,6 +653,8 @@ class HighDisturbanceTrackerFilter {
 
 	private val etaMed = DoubleArray(NUM_VEL_EDGES)
 	private val shMed = DoubleArray(NUM_VEL_EDGES)
+	private val omScratchW7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS) { 1f }
+	private val omScratchY7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS)
 	private val rmomMed = DoubleArray(NUM_VEL_EDGES * 3)
 	private val dminMed = DoubleArray(NUM_VEL_EDGES)
 
@@ -885,6 +894,36 @@ class HighDisturbanceTrackerFilter {
 			qEstY[slot].toFloat(),
 			qEstZ[slot].toFloat(),
 		).unit()
+	}
+
+	/**
+	 * Zero-allocation primitive read of the normalized estimated slot quaternion `(w, x, y, z)`.
+	 */
+	internal fun copyEffectiveSlotQuatWxyz(slot: Int, out4: FloatArray) {
+		if (slot !in 0 until NUM_NODES) {
+			out4[0] = 1f
+			out4[1] = 0f
+			out4[2] = 0f
+			out4[3] = 0f
+			return
+		}
+		val w = qEstW[slot].toFloat()
+		val x = qEstX[slot].toFloat()
+		val y = qEstY[slot].toFloat()
+		val z = qEstZ[slot].toFloat()
+		val n2 = w * w + x * x + y * y + z * z
+		if (n2 > 1e-24f) {
+			val inv = (1.0 / sqrt(n2.toDouble())).toFloat()
+			out4[0] = w * inv
+			out4[1] = x * inv
+			out4[2] = y * inv
+			out4[3] = z * inv
+		} else {
+			out4[0] = 1f
+			out4[1] = 0f
+			out4[2] = 0f
+			out4[3] = 0f
+		}
 	}
 
 	fun getResolvedSlotRotation(slot: Int, fallbackTracker: Tracker?, ah: AutoHeadingRecovery?): Quaternion {
@@ -2948,103 +2987,129 @@ class HighDisturbanceTrackerFilter {
 		schurXSol[xOff + 2] = x2
 	}
 
-	private fun setBoneWorldRot(bone: Bone, qTrackerSpace: Quaternion) {
-		bone.setRotationRaw((qTrackerSpace * bone.rotationOffset).unit())
-	}
-
-	private fun resolveOutputSlotQuat(slot: Int, onlineMounting: OnlineMountingEstimator?): Quaternion {
-		val qEst = getEffectiveSlotQuat(slot)
-		val qMount = onlineMounting?.getMountQuat(slot) ?: Quaternion.IDENTITY
-		return if (qMount == Quaternion.IDENTITY) qEst else (qEst * qMount).unit()
+	private fun setBoneWorldRotFromSlot(bone: Bone, slot: Int, omMask: Int) {
+		var ew = qEstW[slot].toFloat()
+		var ex = qEstX[slot].toFloat()
+		var ey = qEstY[slot].toFloat()
+		var ez = qEstZ[slot].toFloat()
+		val en2 = ew * ew + ex * ex + ey * ey + ez * ez
+		if (en2 > 1e-24f) {
+			val invE = (1.0 / sqrt(en2.toDouble())).toFloat()
+			ew *= invE
+			ex *= invE
+			ey *= invE
+			ez *= invE
+		} else {
+			ew = 1f
+			ex = 0f
+			ey = 0f
+			ez = 0f
+		}
+		// Right-multiply cached pure-Y online mounting quaternion (mw, 0, my, 0) in primitives if non-identity.
+		if (slot < OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl slot)) != 0) {
+			val mw = omScratchW7[slot]
+			val my = omScratchY7[slot]
+			val tw = ew * mw - ey * my
+			val tx = ex * mw - ez * my
+			val ty = ey * mw + ew * my
+			val tz = ez * mw + ex * my
+			val tn2 = tw * tw + tx * tx + ty * ty + tz * tz
+			val invT = if (tn2 > 1e-24f) (1.0 / sqrt(tn2.toDouble())).toFloat() else 1f
+			ew = tw * invT
+			ex = tx * invT
+			ey = ty * invT
+			ez = tz * invT
+		}
+		val off = bone.rotationOffset
+		val rw = ew * off.w - ex * off.x - ey * off.y - ez * off.z
+		val rx = ew * off.x + ex * off.w + ey * off.z - ez * off.y
+		val ry = ew * off.y - ex * off.z + ey * off.w + ez * off.x
+		val rz = ew * off.z + ex * off.y - ey * off.x + ez * off.w
+		val rn2 = rw * rw + rx * rx + ry * ry + rz * rz
+		val invR = if (rn2 > 1e-24f) (1.0 / sqrt(rn2.toDouble())).toFloat() else 1f
+		bone.setRotationRaw(Quaternion(rw * invR, rx * invR, ry * invR, rz * invR))
 	}
 
 	private fun applyToSkeletonBones(skeleton: HumanSkeleton, onlineMounting: OnlineMountingEstimator? = null) {
 		if (latestDampedCount == 0) return
+		val omMask = onlineMounting?.copyMountSinCos7(omScratchW7, omScratchY7) ?: 0
 
 		// 0: HIP
 		if (slotDamped[0]) {
-			val qHp = resolveOutputSlotQuat(0, onlineMounting)
-			setBoneWorldRot(skeleton.hipBone, qHp)
-			setBoneWorldRot(skeleton.hipTrackerBone, qHp)
-			setBoneWorldRot(skeleton.leftHipBone, qHp)
-			setBoneWorldRot(skeleton.rightHipBone, qHp)
+			setBoneWorldRotFromSlot(skeleton.hipBone, 0, omMask)
+			setBoneWorldRotFromSlot(skeleton.hipTrackerBone, 0, omMask)
+			setBoneWorldRotFromSlot(skeleton.leftHipBone, 0, omMask)
+			setBoneWorldRotFromSlot(skeleton.rightHipBone, 0, omMask)
 		}
 
 		// 1 & 2: WAIST and CHEST
 		if (hasSeparateWaist) {
 			if (slotDamped[1]) {
-				setBoneWorldRot(skeleton.waistBone, resolveOutputSlotQuat(1, onlineMounting))
+				setBoneWorldRotFromSlot(skeleton.waistBone, 1, omMask)
 			}
 		} else if (slotDamped[2]) {
-			setBoneWorldRot(skeleton.waistBone, resolveOutputSlotQuat(2, onlineMounting))
+			setBoneWorldRotFromSlot(skeleton.waistBone, 2, omMask)
 		}
 		if (slotDamped[2]) {
-			val qCh = resolveOutputSlotQuat(2, onlineMounting)
-			setBoneWorldRot(skeleton.chestBone, qCh)
+			setBoneWorldRotFromSlot(skeleton.chestBone, 2, omMask)
 			if (skeleton.upperChestTracker == null) {
-				setBoneWorldRot(skeleton.upperChestBone, qCh)
+				setBoneWorldRotFromSlot(skeleton.upperChestBone, 2, omMask)
 			}
 			if (skeleton.upperChestTracker == null || skeleton.chestTracker == null) {
-				setBoneWorldRot(skeleton.chestTrackerBone, qCh)
+				setBoneWorldRotFromSlot(skeleton.chestTrackerBone, 2, omMask)
 			}
 		}
 
 		// 3, 4: L_THIGH, R_THIGH
 		if (slotDamped[3]) {
-			val qLth = resolveOutputSlotQuat(3, onlineMounting)
-			setBoneWorldRot(skeleton.leftUpperLegBone, qLth)
+			setBoneWorldRotFromSlot(skeleton.leftUpperLegBone, 3, omMask)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
-				setBoneWorldRot(skeleton.leftKneeTrackerBone, qLth)
+				setBoneWorldRotFromSlot(skeleton.leftKneeTrackerBone, 3, omMask)
 			}
 		}
 		if (slotDamped[4]) {
-			val qRth = resolveOutputSlotQuat(4, onlineMounting)
-			setBoneWorldRot(skeleton.rightUpperLegBone, qRth)
+			setBoneWorldRotFromSlot(skeleton.rightUpperLegBone, 4, omMask)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
-				setBoneWorldRot(skeleton.rightKneeTrackerBone, qRth)
+				setBoneWorldRotFromSlot(skeleton.rightKneeTrackerBone, 4, omMask)
 			}
 		}
 
 		// 5, 6: L_SHIN, R_SHIN (+ foot if no dedicated foot tracker)
 		if (slotDamped[5]) {
-			val qLsh = resolveOutputSlotQuat(5, onlineMounting)
-			setBoneWorldRot(skeleton.leftLowerLegBone, qLsh)
+			setBoneWorldRotFromSlot(skeleton.leftLowerLegBone, 5, omMask)
 			if (skeleton.leftFootTracker == null) {
-				setBoneWorldRot(skeleton.leftFootBone, qLsh)
-				setBoneWorldRot(skeleton.leftFootTrackerBone, qLsh)
+				setBoneWorldRotFromSlot(skeleton.leftFootBone, 5, omMask)
+				setBoneWorldRotFromSlot(skeleton.leftFootTrackerBone, 5, omMask)
 			}
 		}
 		if (slotDamped[6]) {
-			val qRsh = resolveOutputSlotQuat(6, onlineMounting)
-			setBoneWorldRot(skeleton.rightLowerLegBone, qRsh)
+			setBoneWorldRotFromSlot(skeleton.rightLowerLegBone, 6, omMask)
 			if (skeleton.rightFootTracker == null) {
-				setBoneWorldRot(skeleton.rightFootBone, qRsh)
-				setBoneWorldRot(skeleton.rightFootTrackerBone, qRsh)
+				setBoneWorldRotFromSlot(skeleton.rightFootBone, 6, omMask)
+				setBoneWorldRotFromSlot(skeleton.rightFootTrackerBone, 6, omMask)
 			}
 		}
 
 		// 7, 8: L_UA, R_UA (only when HMD-driven upper arm IMU present)
 		if (slotDamped[7] && !skeleton.isTrackingLeftArmFromController && skeleton.leftUpperArmTracker != null) {
-			val qLua = getEffectiveSlotQuat(7)
-			setBoneWorldRot(skeleton.leftUpperArmBone, qLua)
-			setBoneWorldRot(skeleton.leftElbowTrackerBone, qLua)
+			setBoneWorldRotFromSlot(skeleton.leftUpperArmBone, 7, 0)
+			setBoneWorldRotFromSlot(skeleton.leftElbowTrackerBone, 7, 0)
 			if (skeleton.leftLowerArmTracker == null) {
-				setBoneWorldRot(skeleton.leftLowerArmBone, qLua)
+				setBoneWorldRotFromSlot(skeleton.leftLowerArmBone, 7, 0)
 				if (skeleton.leftHandTracker == null) {
-					setBoneWorldRot(skeleton.leftHandBone, qLua)
-					setBoneWorldRot(skeleton.leftHandTrackerBone, qLua)
+					setBoneWorldRotFromSlot(skeleton.leftHandBone, 7, 0)
+					setBoneWorldRotFromSlot(skeleton.leftHandTrackerBone, 7, 0)
 				}
 			}
 		}
 		if (slotDamped[8] && !skeleton.isTrackingRightArmFromController && skeleton.rightUpperArmTracker != null) {
-			val qRua = getEffectiveSlotQuat(8)
-			setBoneWorldRot(skeleton.rightUpperArmBone, qRua)
-			setBoneWorldRot(skeleton.rightElbowTrackerBone, qRua)
+			setBoneWorldRotFromSlot(skeleton.rightUpperArmBone, 8, 0)
+			setBoneWorldRotFromSlot(skeleton.rightElbowTrackerBone, 8, 0)
 			if (skeleton.rightLowerArmTracker == null) {
-				setBoneWorldRot(skeleton.rightLowerArmBone, qRua)
+				setBoneWorldRotFromSlot(skeleton.rightLowerArmBone, 8, 0)
 				if (skeleton.rightHandTracker == null) {
-					setBoneWorldRot(skeleton.rightHandBone, qRua)
-					setBoneWorldRot(skeleton.rightHandTrackerBone, qRua)
+					setBoneWorldRotFromSlot(skeleton.rightHandBone, 8, 0)
+					setBoneWorldRotFromSlot(skeleton.rightHandTrackerBone, 8, 0)
 				}
 			}
 		}

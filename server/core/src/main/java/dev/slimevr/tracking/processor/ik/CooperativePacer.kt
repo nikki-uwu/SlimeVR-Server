@@ -169,6 +169,54 @@ class CooperativePacer internal constructor(
 	}
 
 	/**
+	 * Direct-clock cooperative pacing checkpoint for callers that already stride checks in their
+	 * loop (for example `(k and 63) == 0`) or sit at heavy iteration boundaries (for example 9x9
+	 * matrix steps). Checks abort and monotonic elapsed time immediately without waiting for
+	 * [checkStride] calls, preserving the strict zero-catch-up `LockSupport.parkNanos` rule.
+	 *
+	 * @return `true` if the caller must abort the pass immediately, `false` to continue.
+	 */
+	@JvmOverloads
+	fun maybeYieldNow(currentEpoch: Long = expectedEpoch): Boolean {
+		if (shouldAbort(currentEpoch)) return true
+		if (!passActive) {
+			sliceStartNs = hooks.nanoTime()
+			passActive = true
+			checkCounter = 0
+			return false
+		}
+		checkCounter = 0
+		val nowNs = hooks.nanoTime()
+		val elapsedNs = nowNs - sliceStartNs
+		if (elapsedNs < budgetNs) {
+			return false
+		}
+		return parkAndResetSlice(nowNs, elapsedNs, currentEpoch)
+	}
+
+	/**
+	 * Zero-allocation [AtomicLong] overload of [maybeYieldNow] that also re-reads [epochSource]
+	 * immediately after waking from `LockSupport.parkNanos`.
+	 */
+	fun maybeYieldNow(epochSource: AtomicLong): Boolean {
+		val curEpoch = epochSource.get()
+		if (shouldAbort(curEpoch)) return true
+		if (!passActive) {
+			sliceStartNs = hooks.nanoTime()
+			passActive = true
+			checkCounter = 0
+			return false
+		}
+		checkCounter = 0
+		val nowNs = hooks.nanoTime()
+		val elapsedNs = nowNs - sliceStartNs
+		if (elapsedNs < budgetNs) {
+			return false
+		}
+		return parkAndResetSlice(nowNs, elapsedNs, epochSource)
+	}
+
+	/**
 	 * Forces an immediate cooperative park boundary (for example between major solver stages),
 	 * updating telemetry and resetting `sliceStartNs` fresh with zero catch-up.
 	 * Never parks if [shouldAbort] is already `true`.

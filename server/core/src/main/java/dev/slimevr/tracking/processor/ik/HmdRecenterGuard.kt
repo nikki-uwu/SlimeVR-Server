@@ -140,15 +140,15 @@ class HmdRecenterGuard {
 	private var dtHistWrite: Int = 0
 	private var dtHistCount: Int = 0
 
-	// Fixed-capacity IMU raw-rotation snapshot tables (zero per-tick allocation)
+	// Fixed-capacity IMU raw-rotation snapshot tables (flat primitive FloatArray to avoid Quaternion value-class boxing)
 	private val snapIds = IntArray(IMU_SNAP_CAP) { -1 }
-	private val snapQ = Array(IMU_SNAP_CAP) { Quaternion.IDENTITY }
+	private val snapQ4 = FloatArray(IMU_SNAP_CAP * 4)
 	private var snapCount: Int = 0
 	private var snapAnchorNs: Long = 0L
 
 	// Older rolling anchor during omitted-velocity micro-drift streaks (0.15..0.30 s span)
 	private val prevSnapIds = IntArray(IMU_SNAP_CAP) { -1 }
-	private val prevSnapQ = Array(IMU_SNAP_CAP) { Quaternion.IDENTITY }
+	private val prevSnapQ4 = FloatArray(IMU_SNAP_CAP * 4)
 	private var prevSnapCount: Int = 0
 
 	fun reset() {
@@ -394,7 +394,7 @@ class HmdRecenterGuard {
 			val anchorAgeS = if (snapAnchorNs > 0L && nowNs > snapAnchorNs) (nowNs - snapAnchorNs) * 1e-9 else 0.0
 			if (anchorAgeS >= MICRO_DRIFT_ANCHOR_STEP_S) {
 				System.arraycopy(snapIds, 0, prevSnapIds, 0, snapCount)
-				System.arraycopy(snapQ, 0, prevSnapQ, 0, snapCount)
+				System.arraycopy(snapQ4, 0, prevSnapQ4, 0, snapCount * 4)
 				prevSnapCount = snapCount
 				captureImuSnapshot(bodyTrackers, nowNs)
 			}
@@ -429,7 +429,17 @@ class HmdRecenterGuard {
 			var matchedThis = false
 			for (j in 0 until snapCount) {
 				if (snapIds[j] == t.id) {
-					val ang = IkMath.quatAngleDeg(qCur, snapQ[j])
+					val o = j * 4
+					val ang = IkMath.quatAngleDeg(
+						qCur.x.toDouble(),
+						qCur.y.toDouble(),
+						qCur.z.toDouble(),
+						qCur.w.toDouble(),
+						snapQ4[o + 0].toDouble(),
+						snapQ4[o + 1].toDouble(),
+						snapQ4[o + 2].toDouble(),
+						snapQ4[o + 3].toDouble(),
+					)
 					if (ang.isFinite() && ang > maxDeg) maxDeg = ang
 					matchedThis = true
 					break
@@ -437,7 +447,17 @@ class HmdRecenterGuard {
 			}
 			for (j in 0 until prevSnapCount) {
 				if (prevSnapIds[j] == t.id) {
-					val ang = IkMath.quatAngleDeg(qCur, prevSnapQ[j])
+					val o = j * 4
+					val ang = IkMath.quatAngleDeg(
+						qCur.x.toDouble(),
+						qCur.y.toDouble(),
+						qCur.z.toDouble(),
+						qCur.w.toDouble(),
+						prevSnapQ4[o + 0].toDouble(),
+						prevSnapQ4[o + 1].toDouble(),
+						prevSnapQ4[o + 2].toDouble(),
+						prevSnapQ4[o + 3].toDouble(),
+					)
 					if (ang.isFinite() && ang > maxDeg) maxDeg = ang
 					matchedThis = true
 					break
@@ -457,7 +477,11 @@ class HmdRecenterGuard {
 			if (!IkMath.isFiniteNonZeroQuat(qRaw, 1e-8)) continue
 			if (n >= IMU_SNAP_CAP) break
 			snapIds[n] = t.id
-			snapQ[n] = qRaw
+			val o = n * 4
+			snapQ4[o + 0] = qRaw.x
+			snapQ4[o + 1] = qRaw.y
+			snapQ4[o + 2] = qRaw.z
+			snapQ4[o + 3] = qRaw.w
 			n++
 		}
 		snapCount = n

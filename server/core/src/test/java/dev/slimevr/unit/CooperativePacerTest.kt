@@ -468,4 +468,72 @@ class CooperativePacerTest {
 		assertEquals(0L, realNetBytes, "CooperativePacer real-park hot path must allocate strictly 0 bytes, got $realNetBytes B")
 		assertEquals(0L, netBytes, "CooperativePacer hot path must allocate strictly 0 bytes per slice, got $netBytes B")
 	}
+
+	@Test
+	fun testMaybeYieldNowImmediateClockCheckZeroCatchUpAndZeroAlloc() {
+		// 1. Direct clock check triggers on the very first call that crosses budgetNs regardless of checkStride=64
+		val hooks = FakePacerHooks { _, _ -> 40_000_000L } // 40 ms oversleep
+		val pacer = CooperativePacer(
+			budgetNs = 350_000L,
+			parkNs = 12_000_000L,
+			checkStride = 64,
+			hooks = hooks,
+		)
+		val epochAtomic = AtomicLong(9L)
+		pacer.beginPass(epoch = 9L)
+		hooks.nowNs += 200_000L
+		assertFalse(pacer.maybeYieldNow(epochAtomic), "Below budget must not park")
+		assertEquals(0L, pacer.yieldCount)
+		hooks.nowNs += 160_000L // total 360 us >= 350 us on call #2 (long before checkStride=64)
+		assertFalse(pacer.maybeYieldNow(epochAtomic), "Crossing budget must park and reset slice fresh")
+		assertEquals(1L, pacer.yieldCount)
+		assertEquals(360_000L, pacer.maxSliceNs)
+		// Zero catch-up after 40 ms oversleep: 340 us work must NOT park yet
+		hooks.nowNs += 340_000L
+		assertFalse(pacer.maybeYieldNow(9L))
+		assertEquals(1L, pacer.yieldCount)
+		// Epoch mismatch aborts immediately without parking
+		epochAtomic.set(10L)
+		assertTrue(pacer.maybeYieldNow(epochAtomic))
+		assertEquals(1L, pacer.yieldCount)
+		pacer.endPass()
+
+		// 2. Zero-allocation verification across maybeYieldNow overloads
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		assumeTrue(tmx != null && tmx.isThreadAllocatedMemorySupported, "ThreadMXBean allocation tracking unsupported")
+		if (!tmx!!.isThreadAllocatedMemoryEnabled) {
+			tmx.isThreadAllocatedMemoryEnabled = true
+		}
+		val zHooks = FakePacerHooks()
+		val zPacer = CooperativePacer(budgetNs = 1_000L, parkNs = 1_000L, checkStride = 64, hooks = zHooks)
+		val zEpoch = AtomicLong(3L)
+		for (pass in 0 until 200) {
+			zPacer.beginPass(3L)
+			for (i in 0 until 10) {
+				zHooks.nowNs += 500L
+				if (zPacer.maybeYieldNow(3L)) break
+				zHooks.nowNs += 500L
+				if (zPacer.maybeYieldNow(zEpoch)) break
+			}
+			zPacer.endPass()
+		}
+		val tid = Thread.currentThread().id
+		val baseline = tmx.getThreadAllocatedBytes(tid) - tmx.getThreadAllocatedBytes(tid)
+		val b0 = tmx.getThreadAllocatedBytes(tid)
+		var slices = 0L
+		for (pass in 0 until 100) {
+			zPacer.beginPass(3L)
+			for (i in 0 until 10) {
+				zHooks.nowNs += 500L
+				if (zPacer.maybeYieldNow(3L)) break
+				zHooks.nowNs += 500L
+				if (zPacer.maybeYieldNow(zEpoch)) break
+			}
+			zPacer.endPass()
+			slices += zPacer.slices
+		}
+		val netBytes = (tmx.getThreadAllocatedBytes(tid) - b0) - baseline
+		assertTrue(slices >= 500L, "Expected >= 500 slices, got $slices")
+		assertEquals(0L, netBytes, "maybeYieldNow hot path must allocate 0 B, got $netBytes B")
+	}
 }
