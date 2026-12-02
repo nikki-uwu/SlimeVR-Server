@@ -287,6 +287,9 @@ class IkHeadingManager(
 	private var mountingResetGen: Int = 0
 
 	@Volatile
+	private var strapResetGen: Int = 0
+
+	@Volatile
 	private var liveSwapDismissed: Boolean = false
 	private var hmdGuardResetClean: Boolean = true
 	private var pausedByAutoBone: Boolean = false
@@ -340,6 +343,7 @@ class IkHeadingManager(
 				}
 			}
 		}
+		trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 		onlineMounting.setPersistCallback { offsetsArr ->
 			val listCopy = ArrayList<Double>(offsetsArr.size)
 			for (v in offsetsArr) listCopy.add(v)
@@ -390,9 +394,12 @@ class IkHeadingManager(
 			snapshotCopy[k] = v.toList()
 		}
 		val savedAtMs = System.currentTimeMillis()
+		val gen = strapResetGen
 		try {
 			persistExecutor.execute {
+				if (strapResetGen != gen) return@execute
 				configManager.update {
+					if (strapResetGen != gen) return@update
 					it.savedStrapOffsets = snapshotCopy
 					it.savedStrapTimestampMs = savedAtMs
 				}
@@ -751,15 +758,16 @@ class IkHeadingManager(
 		latestSnapshot = buildSnapshot()
 	}
 
-	fun onMountingReset() {
-		onMountingReset(clearMountingResult = true)
+	@JvmOverloads
+	fun onMountingReset(yawResetIncluded: Boolean = true) {
+		onMountingReset(clearMountingResult = true, yawResetIncluded = yawResetIncluded)
 	}
 
-	private fun onMountingReset(clearMountingResult: Boolean) {
+	private fun onMountingReset(clearMountingResult: Boolean, yawResetIncluded: Boolean) {
 		trackerPositionEstimator.onMountingOrFullReset(skeleton)
-		autoHeading.onMountingReset()
+		autoHeading.onMountingReset(yawResetIncluded = yawResetIncluded)
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
-		backgroundReferenceEstimator.onMountingReset()
+		backgroundReferenceEstimator.onMountingReset(yawResetIncluded = yawResetIncluded)
 		sessionShiftDetector.onMountingReset()
 		liveSwapMonitor.reset()
 		liveSwapDismissed = false
@@ -767,6 +775,11 @@ class IkHeadingManager(
 		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		if (clearMountingResult) {
+			if (mounting.isActive) {
+				mounting.cancel()
+				pausedByMounting = false
+				syncCalibrationPause()
+			}
 			mounting.clearLastResult()
 		}
 		mountingResetGen++
@@ -842,6 +855,7 @@ class IkHeadingManager(
 	}
 
 	fun resetStrapsCold(): IkStatusSnapshot {
+		strapResetGen++
 		trackerPositionEstimator.resetCold(skeleton)
 		backgroundReferenceEstimator.onStrapColdReset()
 		configManager.update { cfg ->
@@ -910,8 +924,9 @@ class IkHeadingManager(
 					if (applyMounting && hadMount) {
 						if (warmStart != null && warmStart.isNotEmpty()) {
 							trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+							trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 						}
-						onMountingReset()
+						onMountingReset(yawResetIncluded = true)
 						sessionShiftDetector.markCalibratedThisSession()
 						if (warmStart != null && warmStart.isNotEmpty()) {
 							persistWarmStartOffsetsAsync()
@@ -954,15 +969,25 @@ class IkHeadingManager(
 			}
 
 			"stop" -> {
+				var appliedValid = false
 				val outcome = try {
-					mounting.stopAndApply(skeleton, trackerPositionEstimator)
+					val res = mounting.stopAndApply(skeleton, trackerPositionEstimator)
+					if (res.valid) {
+						// Reset SHARK modules strictly BEFORE unpausing calibration so no pre-reset tick
+						// or worker wake runs between apply and reset, and BgRef records the mount split cleanly.
+						onMountingReset(clearMountingResult = false, yawResetIncluded = true)
+						sessionShiftDetector.markCalibratedThisSession()
+						appliedValid = true
+					}
+					res
 				} finally {
 					pausedByMounting = false
 					syncCalibrationPause()
+					if (!appliedValid) {
+						sessionShiftDetector.onUnpauseTracking()
+					}
 				}
 				if (outcome.valid) {
-					onMountingReset(clearMountingResult = false)
-					sessionShiftDetector.markCalibratedThisSession()
 					val warmStart = outcome.solvedStrapWarmStart
 					if (warmStart != null && warmStart.isNotEmpty()) {
 						persistWarmStartOffsetsAsync()
@@ -1020,7 +1045,7 @@ class IkHeadingManager(
 					applyMounting = applyMounting,
 					applySwaps = applySwaps,
 					onMountingApplied = {
-						onMountingReset(clearMountingResult = false)
+						onMountingReset(clearMountingResult = false, yawResetIncluded = true)
 						sessionShiftDetector.markCalibratedThisSession()
 						persistWarmStartOffsetsAsync()
 					},
@@ -1078,7 +1103,7 @@ class IkHeadingManager(
 					srv.configManager.saveConfig()
 					srv.updateSkeletonModel()
 				}
-				onMountingReset(clearMountingResult = true)
+				onMountingReset(clearMountingResult = true, yawResetIncluded = true)
 			}
 		}
 		return forceRefreshSnapshot()

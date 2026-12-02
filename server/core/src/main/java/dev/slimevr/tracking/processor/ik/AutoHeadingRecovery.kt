@@ -1619,6 +1619,9 @@ class AutoHeadingRecovery(
 	private var calN25Locked = 0
 
 	@Volatile
+	private var calLockedByMountOnly: Boolean = false
+
+	@Volatile
 	private var elapsedSinceResetS = 0.0
 
 	@Volatile
@@ -1958,6 +1961,7 @@ class AutoHeadingRecovery(
 		calEdgeLocked.fill(false)
 		calChLocked = false
 		calN25Locked = 0
+		calLockedByMountOnly = false
 		calEdgeYaw.fill(0.0)
 		calEdgeInfo.fill(0.0)
 		calChYaw = 0.0
@@ -2048,16 +2052,88 @@ class AutoHeadingRecovery(
 	}
 
 	/**
-	 * Mounting reset: clears applied yaw and rolling buffers while preserving pre-mounting 3D PCB biases.
+	 * Mounting reset:
+	 * - When [yawResetIncluded] is true (ContinuousAutoMount, Proportions, First-Time Setup, or
+	 *   legacy replay callers), hardware yawFix was also reset so AutoHeading clears applied yaw
+	 *   and starts a fresh post-reset calibration window while preserving seated 3D PCB biases.
+	 * - When [yawResetIncluded] is false (pure manual stock resetMounting / clearMounting, which
+	 *   mutates mountRotFix via conjugation without resetting yawFix), preserves total appliedYawDeg
+	 *   bumplessly at Frame 0 (folding bgDeltaDeg into onlineAppliedYawDeg), preserves calLocked /
+	 *   calEdgeYaw / elapsedSinceResetS so un-reset yaw drift is never baked into calEdgeYaw, and
+	 *   flushes rolling windows across the mount discontinuity.
 	 */
-	fun onMountingReset() {
+	@JvmOverloads
+	fun onMountingReset(yawResetIncluded: Boolean = true) {
+		if (yawResetIncluded) {
+			synchronized(ringLock) {
+				currentRc++
+				clearAutoHeadingCoreLocked()
+			}
+			seatedLyingDrift.onMountingReset()
+			clearSeatedTickClocks()
+			lastSnapshot = buildSnapshot()
+			return
+		}
 		synchronized(ringLock) {
 			currentRc++
-			clearAutoHeadingCoreLocked()
+			clearAutoHeadingForMountOnlyLocked()
 		}
-		seatedLyingDrift.onMountingReset()
-		clearSeatedTickClocks()
+		seatedLyingDrift.onRecenterShift()
+		last5HzNs = 0L
+		last25HzNs = 0L
+		lastMheNs = 0L
+		lastSeatedTickNs = 0L
+		bodyNonUprightAccumS = 0.0
+		wasInSeatedMode = false
+		pendingSeatedSyncDeg = 0.0
 		lastSnapshot = buildSnapshot()
+	}
+
+	private fun clearAutoHeadingForMountOnlyLocked() {
+		calLockedByMountOnly = true
+		ring5Write = 0
+		ring5Count = 0
+		ring5Gen++
+		ring25Write = 0
+		ring25Count = 0
+		ring25ReadyForHold = false
+		lastUprightFrac = 1.0
+		hasPrev5HzMotionSample = false
+		hasHmdStandAnchor = false
+		lastHmdMoveClockS = -1e9
+		resetYStepCandidate()
+		recentPostureHold = false
+		liveUprightNow = false
+		liveSidewaysGazeActive = false
+		liveSidewaysGazeHoldS = 0.0
+		bgSidewaysGazeActive = false
+		bgSidewaysGazeHoldS = 0.0
+		lastHmdYawDeg = Double.NaN
+		lastChRawYawDeg = Double.NaN
+		lastHmdOffHead = false
+		motionSinceLastInfer = true
+		synchronized(applyStateLock) {
+			for (i in 0 until NUM_IMUS) {
+				val hold = if (appliedYawDeg[i].isFinite()) appliedYawDeg[i] else 0.0
+				onlineAppliedYawDeg[i] = hold
+				targetSafeDeg[i] = hold
+				combinedTargetYawDeg[i] = hold
+			}
+			bgDeltaDeg.fill(0.0)
+			bgDeltaTargetDeg.fill(0.0)
+			bgAnchored.fill(false)
+			armCtrlAnchored.fill(false)
+			hasBgTarget = false
+			bgFusionActive = false
+			lastBgBodyAllowed = false
+			lastBgArmCtrlMask = 0
+			lastOnlineStepDeg.fill(0.0)
+			lastBgSolvedSeq = -1L
+			bgFuseAccumDtS = 0.0
+			recomputeCombinedAppliedLocked()
+		}
+		publishControlLocked()
+		publishCouplingLocked(null, null, false, calLocked, false, false)
 	}
 
 	/**
@@ -3711,7 +3787,7 @@ class AutoHeadingRecovery(
 				}
 
 				nowRingS = monotonic5HzTicks * SAMPLE_DT_5
-				val inCalWindow = (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
+				val inCalWindow = !calLockedByMountOnly && (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
 				if (inCalWindow && rawEdge != null && tstAcRms in 0.20..1.25) {
 					if (!calLocked) {
 						if (effN25 >= 250 && upFrac >= UPRIGHT_FRAC_MIN) {

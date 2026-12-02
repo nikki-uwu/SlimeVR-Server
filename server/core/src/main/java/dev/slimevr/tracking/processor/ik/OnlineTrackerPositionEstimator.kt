@@ -113,6 +113,8 @@ class OnlineTrackerPositionEstimator(
 		const val VERIFY_MIN_EIG = 12.0
 		const val VERIFY_MAX_REL_RMS = 0.95
 		const val VERIFY_MAX_DU_M = 0.065
+		const val MOUNT_ROT_APPLY_MIN_DEG = 0.5
+		const val MOUNT_ROT_INVALIDATE_DEG = 25.0
 		const val VERIFY_REL_DU_GATE_M = 0.055
 		const val SLIP_BOUT_EXC_S = 3.0
 		const val SLIP_BOUT_MIN_Y2 = 1.5
@@ -1155,6 +1157,15 @@ class OnlineTrackerPositionEstimator(
 	private val headingEdgesSnap = Array(totalEdges) { DoubleArray(6) }
 	private val uChSnap = doubleArrayOf(0.0, 0.329, 0.0)
 
+	// Per-slot last observed TrackerResetsHandler.mountRotFix quaternion (x,y,z,w) for frame-exact uHat transport
+	private val lastMountRotFixQ4 = DoubleArray(NUM_TRACKERS * 4).apply {
+		for (k in 0 until NUM_TRACKERS) this[k * 4 + 3] = 1.0
+	}
+	private val hasLastMountRotFix = BooleanArray(NUM_TRACKERS)
+	private val mountDeltaMat9 = DoubleArray(NUM_TRACKERS * 9)
+	private val mountDeltaDeg = DoubleArray(NUM_TRACKERS)
+	private val mountDeltaValid = BooleanArray(NUM_TRACKERS)
+
 	// 1 Hz stability ring buffer (16 snapshots x 9*6 doubles)
 	private val histTime = DoubleArray(HIST_CAP) { -1e9 }
 	private val histU = Array(HIST_CAP) { DoubleArray(totalEdges * 6) }
@@ -1803,10 +1814,204 @@ class OnlineTrackerPositionEstimator(
 		}
 	}
 
+	private fun resolveSlotTracker(skeleton: HumanSkeleton, slot: Int): dev.slimevr.tracking.trackers.Tracker? = when (slot) {
+		0 -> skeleton.hipTracker ?: skeleton.waistTracker
+
+		1 -> if (skeleton.hipTracker != null && skeleton.waistTracker != null) {
+			skeleton.waistTracker
+		} else {
+			skeleton.hipTracker ?: skeleton.waistTracker
+		}
+
+		2 -> skeleton.chestTracker ?: skeleton.upperChestTracker
+
+		3 -> skeleton.leftUpperLegTracker
+
+		4 -> skeleton.rightUpperLegTracker
+
+		5 -> skeleton.leftLowerLegTracker
+
+		6 -> skeleton.rightLowerLegTracker
+
+		7 -> skeleton.leftUpperArmTracker
+
+		8 -> skeleton.rightUpperArmTracker
+
+		else -> null
+	}
+
+	private fun captureSlotMountRotFix(slot: Int, tr: dev.slimevr.tracking.trackers.Tracker) {
+		val rh = tr.resetsHandler
+		val qm = rh.mountRotFix
+		val qt = rh.tposeDownFix
+		// Effective right-side bone-space transform P = (mountRotFix * tposeDownFix).unit(),
+		// computed in pure primitives (0 B boxing) for ArmsResetModes.TPOSE_DOWN exactness.
+		val mx = qm.x.toDouble()
+		val my = qm.y.toDouble()
+		val mz = qm.z.toDouble()
+		val mw = qm.w.toDouble()
+		val tx = qt.x.toDouble()
+		val ty = qt.y.toDouble()
+		val tz = qt.z.toDouble()
+		val tw = qt.w.toDouble()
+		var qx = mw * tx + mx * tw + my * tz - mz * ty
+		var qy = mw * ty - mx * tz + my * tw + mz * tx
+		var qz = mw * tz + mx * ty - my * tx + mz * tw
+		var qw = mw * tw - mx * tx - my * ty - mz * tz
+		val n2 = qx * qx + qy * qy + qz * qz + qw * qw
+		if (!n2.isFinite() || n2 < 1e-12) {
+			qx = 0.0
+			qy = 0.0
+			qz = 0.0
+			qw = 1.0
+		} else {
+			val inv = 1.0 / sqrt(n2)
+			qx *= inv
+			qy *= inv
+			qz *= inv
+			qw *= inv
+			if (qw < 0.0) {
+				qx = -qx
+				qy = -qy
+				qz = -qz
+				qw = -qw
+			}
+		}
+		val off = slot * 4
+		lastMountRotFixQ4[off + 0] = qx
+		lastMountRotFixQ4[off + 1] = qy
+		lastMountRotFixQ4[off + 2] = qz
+		lastMountRotFixQ4[off + 3] = qw
+		hasLastMountRotFix[slot] = true
+	}
+
+	/**
+	 * Snapshots each connected tracker's current [TrackerResetsHandler.mountRotFix] so freshly loaded
+	 * warm-starts are never double-rotated by a subsequent [onMountingOrFullReset] call.
+	 */
+	fun captureCurrentMountRotFix(skeleton: HumanSkeleton) {
+		for (k in 0 until NUM_TRACKERS) {
+			val tr = resolveSlotTracker(skeleton, k)
+			if (tr != null) {
+				captureSlotMountRotFix(k, tr)
+			} else {
+				hasLastMountRotFix[k] = false
+				val off = k * 4
+				lastMountRotFixQ4[off + 0] = 0.0
+				lastMountRotFixQ4[off + 1] = 0.0
+				lastMountRotFixQ4[off + 2] = 0.0
+				lastMountRotFixQ4[off + 3] = 1.0
+			}
+		}
+	}
+
+	private fun rotateVec3InPlace(mat9: DoubleArray, matOff: Int, vec: DoubleArray, vecOff: Int) {
+		val x = vec[vecOff + 0]
+		val y = vec[vecOff + 1]
+		val z = vec[vecOff + 2]
+		vec[vecOff + 0] = mat9[matOff + 0] * x + mat9[matOff + 1] * y + mat9[matOff + 2] * z
+		vec[vecOff + 1] = mat9[matOff + 3] * x + mat9[matOff + 4] * y + mat9[matOff + 5] * z
+		vec[vecOff + 2] = mat9[matOff + 6] * x + mat9[matOff + 7] * y + mat9[matOff + 8] * z
+	}
+
+	private fun computeMountRotFixDeltas(skeleton: HumanSkeleton) {
+		mountDeltaDeg.fill(0.0)
+		mountDeltaValid.fill(false)
+		for (k in 0 until NUM_TRACKERS) {
+			if (!hasLastMountRotFix[k]) continue
+			val tr = resolveSlotTracker(skeleton, k) ?: continue
+			val rh = tr.resetsHandler
+			val qm = rh.mountRotFix
+			val qt = rh.tposeDownFix
+			val mx = qm.x.toDouble()
+			val my = qm.y.toDouble()
+			val mz = qm.z.toDouble()
+			val mw = qm.w.toDouble()
+			val tx = qt.x.toDouble()
+			val ty = qt.y.toDouble()
+			val tz = qt.z.toDouble()
+			val tw = qt.w.toDouble()
+			var nx = mw * tx + mx * tw + my * tz - mz * ty
+			var ny = mw * ty - mx * tz + my * tw + mz * tx
+			var nz = mw * tz + mx * ty - my * tx + mz * tw
+			var nw = mw * tw - mx * tx - my * ty - mz * tz
+			val nn2 = nx * nx + ny * ny + nz * nz + nw * nw
+			if (!nn2.isFinite() || nn2 < 1e-12) {
+				nx = 0.0
+				ny = 0.0
+				nz = 0.0
+				nw = 1.0
+			} else {
+				val inv = 1.0 / sqrt(nn2)
+				nx *= inv
+				ny *= inv
+				nz *= inv
+				nw *= inv
+			}
+			val qOff = k * 4
+			val ox = lastMountRotFixQ4[qOff + 0]
+			val oy = lastMountRotFixQ4[qOff + 1]
+			val oz = lastMountRotFixQ4[qOff + 2]
+			val ow = lastMountRotFixQ4[qOff + 3]
+			// Rigid-body invariance under P_old -> P_new (P = mountRotFix * tposeDownFix) requires
+			// P_new * u_new == P_old * u_old, so dM = qNew.inv() * qOld and u_new = R(dM) * u_old.
+			val ix = -nx
+			val iy = -ny
+			val iz = -nz
+			val iw = nw
+			var dx = iw * ox + ix * ow + iy * oz - iz * oy
+			var dy = iw * oy - ix * oz + iy * ow + iz * ox
+			var dz = iw * oz + ix * oy - iy * ox + iz * ow
+			var dw = iw * ow - ix * ox - iy * oy - iz * oz
+			val dn = sqrt(dx * dx + dy * dy + dz * dz + dw * dw)
+			if (dn > 1e-12) {
+				val invD = 1.0 / dn
+				dx *= invD
+				dy *= invD
+				dz *= invD
+				dw *= invD
+			} else {
+				dx = 0.0
+				dy = 0.0
+				dz = 0.0
+				dw = 1.0
+			}
+			if (dw < 0.0) {
+				dx = -dx
+				dy = -dy
+				dz = -dz
+				dw = -dw
+			}
+			val sinHalf = sqrt(dx * dx + dy * dy + dz * dz)
+			mountDeltaDeg[k] = 2.0 * atan2(sinHalf, dw) * (180.0 / PI)
+			mountDeltaValid[k] = true
+			val mOff = k * 9
+			val xx = dx * dx
+			val yy = dy * dy
+			val zz = dz * dz
+			val xy = dx * dy
+			val xz = dx * dz
+			val yz = dy * dz
+			val xw = dx * dw
+			val yw = dy * dw
+			val zw = dz * dw
+			mountDeltaMat9[mOff + 0] = 1.0 - 2.0 * (yy + zz)
+			mountDeltaMat9[mOff + 1] = 2.0 * (xy - zw)
+			mountDeltaMat9[mOff + 2] = 2.0 * (xz + yw)
+			mountDeltaMat9[mOff + 3] = 2.0 * (xy + zw)
+			mountDeltaMat9[mOff + 4] = 1.0 - 2.0 * (xx + zz)
+			mountDeltaMat9[mOff + 5] = 2.0 * (yz - xw)
+			mountDeltaMat9[mOff + 6] = 2.0 * (xz - yw)
+			mountDeltaMat9[mOff + 7] = 2.0 * (yz + xw)
+			mountDeltaMat9[mOff + 8] = 1.0 - 2.0 * (xx + yy)
+		}
+	}
+
 	/**
 	 * Called on Mounting or Full reset: enables session ingestion (`hasCleanReset = true`),
-	 * resets SVF4 warmup, and puts previously trusted edges (per-edge warm-start or post-reset GREEN)
-	 * into non-destructive residual verification instead of wiping them back to nominal.
+	 * resets SVF4 warmup, transforms or invalidates previously trusted edges when tracker
+	 * `mountRotFix` changed (`dM = qMountNew.inv() * qMountOld`), and puts retained trusted edges
+	 * into non-destructive residual verification instead of keeping stale-frame vectors locked GREEN.
 	 * Untrusted edges start cleanly from nominal at `COLD_LAMBDA`.
 	 */
 	@JvmOverloads
@@ -1834,14 +2039,75 @@ class OnlineTrackerPositionEstimator(
 
 		if (skeleton != null) {
 			setNominalPriorsFromSkeleton(skeleton, lastUseAnatColdPriors)
+			computeMountRotFixDeltas(skeleton)
+		} else {
+			mountDeltaDeg.fill(0.0)
+			mountDeltaValid.fill(false)
 		}
 
 		var anyTrusted = false
 		for (e in 0 until totalEdges) {
-			val trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e] && edgeOnlineMinEig[e] >= greenMinEigThresh(e))
+			var trusted = edgeWarmTrusted[e] || (hadCleanReset && edgeGreen[e] && edgeOnlineMinEig[e] >= greenMinEigThresh(e))
+			val pSlot = ALL_EDGES[e].parent
+			val cSlot = ALL_EDGES[e].child
+			val dpDeg = if (mountDeltaValid[pSlot]) mountDeltaDeg[pSlot] else 0.0
+			val dcDeg = if (mountDeltaValid[cSlot]) mountDeltaDeg[cSlot] else 0.0
+			val maxMountDeg = max(dpDeg, dcDeg)
+			if (trusted && maxMountDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+				if (maxMountDeg > MOUNT_ROT_INVALIDATE_DEG) {
+					trusted = false
+					edgeWarmTrusted[e] = false
+				} else {
+					System.arraycopy(uHat[e], 0, solveX6, 0, 6)
+					if (dpDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+						rotateVec3InPlace(mountDeltaMat9, pSlot * 9, solveX6, 0)
+					}
+					if (dcDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+						rotateVec3InPlace(mountDeltaMat9, cSlot * 9, solveX6, 3)
+					}
+					if (isValidSingleEdgeGeometry(e, solveX6[0], solveX6[1], solveX6[2], solveX6[3], solveX6[4], solveX6[5]) &&
+						isEdgeWithinNominalDev(e, solveX6[0], solveX6[1], solveX6[2], solveX6[3], solveX6[4], solveX6[5])
+					) {
+						System.arraycopy(solveX6, 0, uHat[e], 0, 6)
+						if (e == 6 || e == 7) {
+							val aIdx = e - 6
+							if (edgeWarmTrusted[e]) {
+								System.arraycopy(uHat[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+								System.arraycopy(uHat[e], 0, uHeadingArmHat[aIdx], 0, 6)
+							} else {
+								System.arraycopy(uHeadingArmHat[aIdx], 0, solveX6, 0, 6)
+								if (dpDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+									rotateVec3InPlace(mountDeltaMat9, pSlot * 9, solveX6, 0)
+								}
+								if (dcDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+									rotateVec3InPlace(mountDeltaMat9, cSlot * 9, solveX6, 3)
+								}
+								if (isValidSingleEdgeGeometry(e, solveX6[0], solveX6[1], solveX6[2], solveX6[3], solveX6[4], solveX6[5]) &&
+									isEdgeWithinNominalDev(e, solveX6[0], solveX6[1], solveX6[2], solveX6[3], solveX6[4], solveX6[5])
+								) {
+									System.arraycopy(solveX6, 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+									System.arraycopy(solveX6, 0, uHeadingArmHat[aIdx], 0, 6)
+								} else {
+									System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+									System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+								}
+							}
+						}
+					} else {
+						trusted = false
+						edgeWarmTrusted[e] = false
+					}
+				}
+			}
 			gram[e].fill(0.0)
 			rhs[e].fill(0.0)
 			edgeWeightedDt[e] = 0.0
+			if (e == 6 || e == 7) {
+				val aIdx = e - 6
+				armGram[aIdx].fill(0.0)
+				armRhs[aIdx].fill(0.0)
+				armWeightedDt[aIdx] = 0.0
+			}
 			verSumY2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
@@ -1876,16 +2142,31 @@ class OnlineTrackerPositionEstimator(
 					val aIdx = e - 6
 					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
-					armGram[aIdx].fill(0.0)
-					armRhs[aIdx].fill(0.0)
-					armWeightedDt[aIdx] = 0.0
 				}
 			}
 		}
 
+		val chMountDeg = if (mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
 		if (anyTrusted) {
-			for (i in 0 until 9) gramCh[i] *= 0.25
-			for (i in 0 until 3) rhsCh[i] *= 0.25
+			if (chMountDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+				gramCh.fill(0.0)
+				rhsCh.fill(0.0)
+				if (chMountDeg <= MOUNT_ROT_INVALIDATE_DEG) {
+					System.arraycopy(uChHat, 0, solveX3, 0, 3)
+					rotateVec3InPlace(mountDeltaMat9, 2 * 9, solveX3, 0)
+					val chNorm = sqrt(solveX3[0] * solveX3[0] + solveX3[1] * solveX3[1] + solveX3[2] * solveX3[2])
+					if (chNorm.isFinite() && chNorm <= MAX_LEVER_M && solveX3[1] >= 0.05) {
+						System.arraycopy(solveX3, 0, uChHat, 0, 3)
+					} else {
+						System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+					}
+				} else {
+					System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+				}
+			} else {
+				for (i in 0 until 9) gramCh[i] *= 0.25
+				for (i in 0 until 3) rhsCh[i] *= 0.25
+			}
 			nextSolveAtS = elapsedS + 1.0
 		} else {
 			tAccumS = 0.0
@@ -1896,6 +2177,9 @@ class OnlineTrackerPositionEstimator(
 			rhsCh.fill(0.0)
 			lambdaPrior = COLD_LAMBDA
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+		if (skeleton != null) {
+			captureCurrentMountRotFix(skeleton)
 		}
 		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
@@ -1964,6 +2248,7 @@ class OnlineTrackerPositionEstimator(
 		rhsCh.fill(0.0)
 		if (skeleton != null) {
 			setNominalPriorsFromSkeleton(skeleton, lastUseAnatColdPriors)
+			captureCurrentMountRotFix(skeleton)
 		} else {
 			for (e in 0 until totalEdges) {
 				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
@@ -2128,6 +2413,9 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	private fun packTracker(idx: Int, tracker: dev.slimevr.tracking.trackers.Tracker, nowNs: Long) {
+		if (!hasLastMountRotFix[idx]) {
+			captureSlotMountRotFix(idx, tracker)
+		}
 		val q = tracker.getRotation()
 		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
 		val off = idx * 9

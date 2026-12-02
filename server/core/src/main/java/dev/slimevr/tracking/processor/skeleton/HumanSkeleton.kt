@@ -2523,13 +2523,20 @@ class HumanSkeleton(
 			referenceRotation = it.getRotation()
 		}
 
+		var anySharkTrackerMounted = false
 		for (tracker in trackersToReset) {
 			// Only reset if tracker needsMounting
-			if (tracker != null && tracker.allowMounting && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
+			val bodyPart = tracker?.trackerPosition?.bodyPart
+			if (tracker != null && tracker.allowMounting && (bodyParts.isEmpty() || bodyParts.contains(bodyPart))) {
 				tracker.resetsHandler.resetMounting(referenceRotation)
+				if (bodyPart != null && isSharkBodyPart(bodyPart)) {
+					anySharkTrackerMounted = true
+				}
 			}
 		}
-		ikHeadingManager.onMountingReset()
+		if (anySharkTrackerMounted) {
+			ikHeadingManager.onMountingReset(yawResetIncluded = false)
+		}
 		highRateRecorder.onResetEvent("mounting", resetSourceName)
 		legTweaks.resetBuffer()
 		localizer.reset()
@@ -2557,6 +2564,22 @@ class HumanSkeleton(
 		LogManager.info("[HumanSkeleton] Reset: mounting ($resetSourceName)")
 	}
 
+	private fun isSharkBodyPart(bodyPart: Int): Boolean = when (bodyPart) {
+		BodyPart.HIP,
+		BodyPart.WAIST,
+		BodyPart.CHEST,
+		BodyPart.UPPER_CHEST,
+		BodyPart.LEFT_UPPER_LEG,
+		BodyPart.RIGHT_UPPER_LEG,
+		BodyPart.LEFT_LOWER_LEG,
+		BodyPart.RIGHT_LOWER_LEG,
+		BodyPart.LEFT_UPPER_ARM,
+		BodyPart.RIGHT_UPPER_ARM,
+		-> true
+
+		else -> false
+	}
+
 	@VRServerThread
 	fun clearTrackersMounting(resetSourceName: String?) {
 		headTracker?.let {
@@ -2570,7 +2593,8 @@ class HumanSkeleton(
 			}
 		}
 		legTweaks.resetBuffer()
-		ikHeadingManager.onMountingReset()
+		ikHeadingManager.onMountingReset(yawResetIncluded = false)
+		highRateRecorder.onResetEvent("mounting", resetSourceName ?: "ClearMounting")
 		LogManager.info("[HumanSkeleton] Clear: mounting ($resetSourceName)")
 
 		if (humanPoseManager.server != null) {

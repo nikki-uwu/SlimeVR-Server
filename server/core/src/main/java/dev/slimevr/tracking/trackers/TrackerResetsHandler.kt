@@ -118,7 +118,8 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * assuming a t-pose reference, adjusting to match our expected i-pose reference.
 	 * This is a global offset in rotation and affects the axes of rotation.
 	 */
-	private var tposeDownFix = Quaternion.IDENTITY
+	var tposeDownFix = Quaternion.IDENTITY
+		private set
 
 	/**
 	 * Reads/loads drift compensation settings from given config

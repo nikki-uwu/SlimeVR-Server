@@ -104,6 +104,17 @@ class SessionShiftDetector @JvmOverloads constructor(
 		private const val CUE4_BILAT_MIN_FRAMES = 25
 		private const val CUE4_BILAT_MIN_RATIO = 3.5
 		private const val CUE4_BILAT_SCALE = 0.85
+
+		private const val PERIODIC_EVAL_INTERVAL_S = 5.0
+		private const val MID_SESSION_MAX_DROP_M = 0.15
+		private const val MID_SESSION_LOC_W_LEG = 0.80
+		private const val MID_SESSION_LOC_MIN_FRAMES = 25
+		private const val MID_SESSION_LOC_MIN_RATIO = 5.0
+		private const val MID_SESSION_LOC_GROSS_MIN_FRAMES = 12
+		private const val MID_SESSION_LOC_GROSS_MIN_RATIO = 10.0
+		private const val MID_SESSION_LOC_THRESHOLD_DEG = 30.0
+		private const val MID_SESSION_LOC_GROSS_DEG = 45.0
+		private const val MID_SESSION_CONFIRM_MAX_AGE_S = 120.0
 	}
 
 	@Volatile
@@ -136,6 +147,9 @@ class SessionShiftDetector @JvmOverloads constructor(
 		private set
 
 	private var autoEvaluated: Boolean = false
+	private var nextPeriodicEvalClockS: Double = Double.POSITIVE_INFINITY
+	private var firstMidHitClockS: Double = Double.NaN
+	private var firstMidHitSlot: Int = -1
 	private var torWalkDeg: Double = 0.0
 	private var interTorDeg: Double = 0.0
 	private var locHingeDeg: Double = 0.0
@@ -222,6 +236,8 @@ class SessionShiftDetector @JvmOverloads constructor(
 		dismissed = true
 		shiftDetected = false
 		autoEvaluated = true
+		firstMidHitClockS = Double.NaN
+		firstMidHitSlot = -1
 	}
 
 	@Synchronized
@@ -230,6 +246,9 @@ class SessionShiftDetector @JvmOverloads constructor(
 		dismissed = false
 		evaluated = false
 		autoEvaluated = false
+		nextPeriodicEvalClockS = Double.POSITIVE_INFINITY
+		firstMidHitClockS = Double.NaN
+		firstMidHitSlot = -1
 		maxShiftDeg = 0.0
 		dominantCue = CUE_NONE
 		torWalkDeg = 0.0
@@ -331,7 +350,7 @@ class SessionShiftDetector @JvmOverloads constructor(
 		nowNs: Long = System.nanoTime(),
 		hmdRecenterGuard: HmdRecenterGuard? = null,
 	) {
-		if (!enabled || autoEvaluated || shiftDetected || dismissed) return
+		if (!enabled || shiftDetected || dismissed) return
 
 		val guard = hmdRecenterGuard ?: skeleton.ikHeadingManager.hmdRecenterGuard
 		val head = skeleton.headTracker
@@ -421,7 +440,7 @@ class SessionShiftDetector @JvmOverloads constructor(
 		pauseTracking: Boolean = false,
 		hmdStabilizing: Boolean = false,
 	) {
-		if (!enabled || autoEvaluated || shiftDetected || dismissed) return
+		if (!enabled || shiftDetected || dismissed) return
 		stepSampleInternal(
 			nowSec = nowSec,
 			hmdPos3 = hmdPos3,
@@ -805,7 +824,111 @@ class SessionShiftDetector @JvmOverloads constructor(
 			autoEvaluated = true
 			if (!dismissed && maxShiftDeg >= max(0.0, shiftThresholdDeg)) {
 				shiftDetected = true
+			} else {
+				nextPeriodicEvalClockS = activeClockS + PERIODIC_EVAL_INTERVAL_S
+				firstMidHitClockS = Double.NaN
+				firstMidHitSlot = -1
 			}
+		} else if (autoEvaluated && !shiftDetected && !dismissed && activeClockS >= nextPeriodicEvalClockS - 1e-9) {
+			nextPeriodicEvalClockS = activeClockS + PERIODIC_EVAL_INTERVAL_S
+			evaluateMidSessionLocHingeInternal()
+		}
+	}
+
+	/**
+	 * Phase 2 mid-session sliding monitor using strictly yaw-drift-invariant Cue 3 (`loc_hinge`,
+	 * `w_loc = R_adj^T * w_world`) on leg trackers (`L_TH..R_SH`) during upright straight forward
+	 * walking (`isWf && yStand - phY < 0.15 m`). Excludes low-HMD bends/sitting/lying and torso
+	 * gait roll to hold `0 / 28` corpus false alarms while catching short mid-session leg strap
+	 * spins (`>= 12` frames, `ratio >= 10.0`, `>= 45 deg` gross or disjoint `>= 20 s` `>= 30 deg`).
+	 * Zero heap allocations.
+	 */
+	private fun evaluateMidSessionLocHingeInternal() {
+		if (bufCount <= 0) return
+		val tMin = activeClockS - windowHorizonS - 1e-9
+		var bestMid = 0.0
+		var bestMidSlot = -1
+		var bestGross = 0.0
+		var anyMidQualified = false
+		for (k in SLOT_L_TH..SLOT_R_SH) {
+			var sxxLoc = 0.0
+			var sxzLoc = 0.0
+			var szzLoc = 0.0
+			var cntLoc = 0
+
+			for (i in 0 until bufCount) {
+				val idx = (bufHead + i) % CAP
+				if (bufActiveT[idx] < tMin) continue
+				if (!bufIsWf[idx]) continue
+				if ((yStand - bufPhY[idx]) >= MID_SESSION_MAX_DROP_M) continue
+				val outIdx = idx * NUM_SLOTS + k
+				if (!bufSlotDiffValid[outIdx]) continue
+				val wm = bufWMag[outIdx]
+				if (wm >= MID_SESSION_LOC_W_LEG) {
+					val lx = bufWLocX[outIdx]
+					val lz = bufWLocZ[outIdx]
+					sxxLoc += wm * lx * lx
+					sxzLoc += wm * lx * lz
+					szzLoc += wm * lz * lz
+					cntLoc++
+				}
+			}
+
+			if (cntLoc >= MID_SESSION_LOC_GROSS_MIN_FRAMES) {
+				if (solve2x2MajorAxis(sxxLoc, sxzLoc, szzLoc, MID_SESSION_LOC_GROSS_MIN_RATIO, primary = true)) {
+					val deg = axialDeg(svdOutX, svdOutZ, 1.0, 0.0)
+					if (deg > bestGross) bestGross = deg
+					if (cntLoc >= MID_SESSION_LOC_MIN_FRAMES) {
+						anyMidQualified = true
+						if (deg > bestMid) {
+							bestMid = deg
+							bestMidSlot = k
+						}
+					}
+				} else if (cntLoc >= MID_SESSION_LOC_MIN_FRAMES &&
+					solve2x2MajorAxis(sxxLoc, sxzLoc, szzLoc, MID_SESSION_LOC_MIN_RATIO, primary = true)
+				) {
+					val deg = axialDeg(svdOutX, svdOutZ, 1.0, 0.0)
+					anyMidQualified = true
+					if (deg > bestMid) {
+						bestMid = deg
+						bestMidSlot = k
+					}
+				}
+			}
+		}
+
+		val midThresh = max(max(0.0, shiftThresholdDeg), MID_SESSION_LOC_THRESHOLD_DEG)
+		val grossThresh = max(midThresh, MID_SESSION_LOC_GROSS_DEG)
+		if (bestGross >= grossThresh) {
+			locHingeDeg = bestGross
+			maxShiftDeg = bestGross
+			dominantCue = CUE_LOC_HINGE
+			shiftDetected = true
+			evaluated = true
+			firstMidHitClockS = Double.NaN
+			firstMidHitSlot = -1
+		} else if (bestMid >= midThresh) {
+			if (firstMidHitSlot != bestMidSlot ||
+				firstMidHitClockS.isNaN() ||
+				(activeClockS - firstMidHitClockS) > MID_SESSION_CONFIRM_MAX_AGE_S
+			) {
+				firstMidHitClockS = activeClockS
+				firstMidHitSlot = bestMidSlot
+			} else if ((activeClockS - firstMidHitClockS) >= windowHorizonS - 1e-9) {
+				locHingeDeg = bestMid
+				maxShiftDeg = bestMid
+				dominantCue = CUE_LOC_HINGE
+				shiftDetected = true
+				evaluated = true
+				firstMidHitClockS = Double.NaN
+				firstMidHitSlot = -1
+			}
+		} else if (anyMidQualified ||
+			(!firstMidHitClockS.isNaN() && (activeClockS - firstMidHitClockS) > MID_SESSION_CONFIRM_MAX_AGE_S)
+		) {
+			firstMidHitClockS = Double.NaN
+			firstMidHitSlot = -1
 		}
 	}
 

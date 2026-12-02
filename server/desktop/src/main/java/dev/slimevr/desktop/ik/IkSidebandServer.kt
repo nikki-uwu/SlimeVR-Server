@@ -35,6 +35,12 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `POST /api/ik/setup`               `{"action":"start"|"stop"|"cancel"|"apply","applyMounting"?:boolean,"applySwaps"?:boolean}`
  *   - `POST /api/ik/alerts/dismiss`      `{"target":"shift"|"swap"|"all"}`
  *   - `POST /api/ik/alerts/fix-swap`     `{}`
+ * Threading precondition: [taskDispatcher] MUST marshal mutating actions (such as
+ * `/api/ik/mounting`, `/api/ik/proportions/calibrate`, `/api/ik/setup`, and `/api/ik/strap/reset`)
+ * onto the `VRServer` pose thread whenever `HumanSkeleton.updatePose()` is active, because
+ * [IkHeadingManager] and `BackgroundReferenceEstimator` assume pose-thread writer affinity.
+ * Leaving [taskDispatcher] `null` executes directly on the HTTP thread and is only safe in
+ * single-threaded unit tests without a concurrent pose loop.
  */
 class IkSidebandServer @JvmOverloads constructor(
 	private val managerProvider: () -> IkHeadingManager,
@@ -431,6 +437,8 @@ class IkSidebandServer @JvmOverloads constructor(
 				sendError(ex, 400, "Invalid action (expected start|stop|cancel)")
 				return
 			}
+			// Precondition: production callers provide a VRServer pose-thread taskDispatcher so
+			// handleMountingAction / onMountingReset never races ingestFromSkeleton.
 			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
 				managerProvider().handleMountingAction(action)
 			}

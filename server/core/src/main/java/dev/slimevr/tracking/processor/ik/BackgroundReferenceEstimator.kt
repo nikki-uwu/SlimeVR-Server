@@ -56,6 +56,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		FULL(3),
 		RECENTER(4),
 		STRAP_SLIP(5),
+		MOUNTING_ONLY(6),
 	}
 
 	/**
@@ -559,6 +560,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@Volatile
 	private var currentMountEpoch: Int = 0
 
+	@Volatile
 	private var resetRingWriteIdx: Int = 0
 	private var resetRingCount: Int = 0
 	private var pendingRcJump: Boolean = false
@@ -591,6 +593,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	@Volatile
 	private var prevTickNs: Long = 0L
+
+	@Volatile
+	private var lastIngestNs: Long = 0L
+	private var pendingResetTimeSlotIdx: Int = -1
+	private var pendingResetTimeRc: Int = -1
 	private var lastPushNs: Long = 0L
 	private var lastWakeNs: Long = 0L
 	private var aaNeedReset: Boolean = true
@@ -855,8 +862,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			writeStartSeq.set(0L)
 			writeCommitSeq.set(0L)
 			validFloorSeq.set(0L)
-			resetRingWriteIdx = 0
 			resetRingCount = 0
+			resetRingWriteIdx = 0
+			lastIngestNs = 0L
+			pendingResetTimeSlotIdx = -1
+			pendingResetTimeRc = -1
 			clearHandFreezeState()
 			clearPersistentPriorsLocked()
 		}
@@ -985,8 +995,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		workerThread?.let { LockSupport.unpark(it) }
 	}
 
-	/** Hard split on mounting reset: clears strap, mounting, and yaw priors & invalidates live results. */
-	fun onMountingReset() {
+	/**
+	 * Hard split on mounting reset: clears strap, mounting, and yaw priors & invalidates live results.
+	 * When [yawResetIncluded] is false (pure manual stock resetMounting / clearMounting, which does
+	 * not reset hardware yawFix), records [ResetType.MOUNTING_ONLY] so strap/mount/arm priors split
+	 * cleanly without anchoring yaw to zero or baking un-reset drift into calEdgeYaw.
+	 */
+	@JvmOverloads
+	fun onMountingReset(yawResetIncluded: Boolean = true) {
 		val oldRc = currentRc
 		val newRc = oldRc + 1
 		currentRc = newRc
@@ -996,7 +1012,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		aaNeedReset = true
 		clearHandFreezeState()
 		solveEpoch.incrementAndGet()
-		recordResetEvent(oldRc, newRc, ResetType.MOUNTING, currentSimTimeSec())
+		val resetType = if (yawResetIncluded) ResetType.MOUNTING else ResetType.MOUNTING_ONLY
+		recordResetEvent(oldRc, newRc, resetType, currentSimTimeSec())
 		invalidateLiveResults()
 		synchronized(arenaLock) { clearPersistentPriorsLocked() }
 		workerThread?.let { LockSupport.unpark(it) }
@@ -1016,9 +1033,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		clearHandFreezeState()
 		System.arraycopy(lastFreshQ4, 0, preResetQ4, 0, NUM_IMUS * 4)
 		preResetValidMask = lastFreshValidMask
+		solveEpoch.incrementAndGet()
 		pendingResetSlotIdx = recordResetEvent(oldRc, newRc, ResetType.YAW, currentSimTimeSec())
 		pendingYawDeltaHwCapture = true
-		solveEpoch.incrementAndGet()
 		invalidateLiveResults()
 		workerThread?.let { LockSupport.unpark(it) }
 	}
@@ -1176,13 +1193,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	private fun currentSimTimeSec(): Double {
 		val t0 = firstTickNs
-		val tp = prevTickNs
+		val tp = lastIngestNs
 		return if (t0 != 0L && tp >= t0) (tp - t0) * 1e-9 else 0.0
 	}
 
 	private fun recordResetEvent(oldRc: Int, newRc: Int, type: ResetType, tSec: Double): Int {
+		// Pre-allocation (cold-start / disabled-period) resets have zero prior samples to split
+		// and no valid session clock; buffering them would fabricate a frame-0 ResetType.FULL
+		// zero-drift anchor (isResetAnchor=true) and bake pre-existing t=0 drift into calEdgeYaw.
+		// Once arena != null during an active session, lastIngestNs + pendingResetTimeSlotIdx +
+		// volatile resetRingWriteIdx record every reset cleanly across pauses and calibrations.
 		val a = arena ?: return -1
-		val slot = resetRingWriteIdx and (RESET_RING_CAP - 1)
+		val wr = resetRingWriteIdx
+		val slot = wr and (RESET_RING_CAP - 1)
 		a.rstRcOld[slot] = oldRc
 		a.rstRcNew[slot] = newRc
 		a.rstType[slot] = type.code
@@ -1192,8 +1215,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.rstDeltaHw[base + k] = 0.0
 			a.rstLDiff[base + k] = 0.0
 		}
-		resetRingWriteIdx++
 		if (resetRingCount < RESET_RING_CAP) resetRingCount++
+		// Volatile release after writing a.rst* arrays and resetRingCount
+		resetRingWriteIdx = wr + 1
+		pendingResetTimeSlotIdx = slot
+		pendingResetTimeRc = newRc
 		return slot
 	}
 
@@ -1534,6 +1560,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val dt = if (prevTickNs == 0L) 0.0 else (nowNs - prevTickNs) * 1e-9
 		val gapJump = (prevTickNs == 0L || dt <= 0.0 || dt > GAP_RESET_S)
 		prevTickNs = nowNs
+		lastIngestNs = nowNs
 
 		// Causal HMD freeze & jump checks
 		var hmdJump = false
@@ -1742,7 +1769,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val seq = writeCommitSeq.get()
 		writeStartSeq.set(seq + 1L)
 		val idx = (seq and RING_MASK).toInt()
-		a.ringTSec[idx] = (nowNs - firstTickNs) * 1e-9
+		val tSim = (nowNs - firstTickNs) * 1e-9
+		a.ringTSec[idx] = tSim
 		val accBase = idx * 27
 		for (c in 0 until 27) {
 			a.ringImuAcc[accBase + c] = a.aaY[c].toFloat()
@@ -1910,6 +1938,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (hasLeftArm) flags = flags or RFLAG_HAS_L_ARM
 		if (hasRightArm) flags = flags or RFLAG_HAS_R_ARM
 		a.ringFlags[idx] = flags
+
+		val prSlot = pendingResetTimeSlotIdx
+		if (prSlot >= 0 && currentRc == pendingResetTimeRc) {
+			a.rstTSec[prSlot] = tSim
+			pendingResetTimeSlotIdx = -1
+			pendingResetTimeRc = -1
+		}
 
 		writeCommitSeq.set(seq + 1L)
 	}
@@ -4818,7 +4853,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 
 			val isFirstResetAnchor = a.segAtRcStart[chainHead] &&
-				(a.segRstType[chainHead] == ResetType.MOUNTING.code || a.segRstType[chainHead] == ResetType.FULL.code)
+				(
+					a.segRstType[chainHead] == ResetType.MOUNTING.code ||
+						a.segRstType[chainHead] == ResetType.MOUNTING_ONLY.code ||
+						a.segRstType[chainHead] == ResetType.FULL.code
+					)
 			val canUseExitPrior = useWarmStart &&
 				chainHead == 0 &&
 				snapPriorValid &&
@@ -7704,7 +7743,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var mountClearedInExit = false
 			for (s in 0 until nSegs) {
 				val isMountRst = a.segAtRcStart[s] &&
-					(a.segRstType[s] == ResetType.MOUNTING.code || a.segRstType[s] == ResetType.FULL.code)
+					(
+						a.segRstType[s] == ResetType.MOUNTING.code ||
+							a.segRstType[s] == ResetType.MOUNTING_ONLY.code ||
+							a.segRstType[s] == ResetType.FULL.code
+						)
 				if (isMountRst) {
 					mountClearedInWin = true
 					if (a.segTSess0[s] < tNextStartSess) mountClearedInExit = true
@@ -7797,7 +7840,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			// 7. Per-segment Pass 0 + Pass 1 strap + spatial FG + single-seg FB + slip/bump detection
 			for (s in 0 until nSegs) {
 				val isMountRst = a.segAtRcStart[s] &&
-					(a.segRstType[s] == ResetType.MOUNTING.code || a.segRstType[s] == ResetType.FULL.code)
+					(
+						a.segRstType[s] == ResetType.MOUNTING.code ||
+							a.segRstType[s] == ResetType.MOUNTING_ONLY.code ||
+							a.segRstType[s] == ResetType.FULL.code
+						)
 				if (isMountRst) {
 					a.gRun.fill(0.0)
 					a.rhsRun.fill(0.0)
@@ -7969,7 +8016,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var epSegStart = nSegs - 1
 			while (epSegStart > 0) {
 				val isMr = a.segAtRcStart[epSegStart] &&
-					(a.segRstType[epSegStart] == ResetType.MOUNTING.code || a.segRstType[epSegStart] == ResetType.FULL.code)
+					(
+						a.segRstType[epSegStart] == ResetType.MOUNTING.code ||
+							a.segRstType[epSegStart] == ResetType.MOUNTING_ONLY.code ||
+							a.segRstType[epSegStart] == ResetType.FULL.code
+						)
 				if (isMr) break
 				epSegStart--
 			}
@@ -8079,8 +8130,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.chainDhw[dhwOff + k] = 0.0
 				a.chainLDiff[dhwOff + k] = 0.0
 			}
-			for (ri in 0 until resetRingCount) {
-				val slot = (resetRingWriteIdx - 1 - ri) and (RESET_RING_CAP - 1)
+			// Volatile acquire on resetRingWriteIdx before reading resetRingCount and a.rst* arrays
+			val wr = resetRingWriteIdx
+			val maxWr = if (wr >= RESET_RING_CAP) RESET_RING_CAP else max(0, wr)
+			val cnt = min(resetRingCount, maxWr)
+			for (ri in 0 until cnt) {
+				val slot = (wr - 1 - ri) and (RESET_RING_CAP - 1)
 				if (a.rstRcNew[slot] == rcVal) {
 					rType = a.rstType[slot]
 					atStart = abs(t0 - a.rstTSec[slot]) <= 3.0

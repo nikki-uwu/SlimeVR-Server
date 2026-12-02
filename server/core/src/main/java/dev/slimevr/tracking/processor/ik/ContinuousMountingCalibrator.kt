@@ -273,6 +273,7 @@ class ContinuousMountingCalibrator {
 			hyArr: DoubleArray,
 			hyStand: Double,
 			hmdPosFilt: DoubleArray,
+			hmdSpd: DoubleArray,
 			yStand: Double,
 			expectedBodyHeightM: Double = 1.60,
 			maxTorsoTiltArr: DoubleArray,
@@ -280,6 +281,7 @@ class ContinuousMountingCalibrator {
 			cumTorsoWy: Array<DoubleArray>,
 			exactTorsoWy: Array<DoubleArray>,
 			standRefIdx: Int,
+			firstRealSquatIdx: Int,
 			lastRealSquatIdx: Int,
 			hasExplicitStandWindow: Boolean,
 		): Double {
@@ -315,10 +317,17 @@ class ContinuousMountingCalibrator {
 			val allCandIdx = IntArray(n)
 			var allRawCnt = 0
 			var allDurSec = 0.0
+			val preEnd = if (firstRealSquatIdx > 0) firstRealSquatIdx else 0
+			val preCandIdx = IntArray(n)
+			var preRawCnt = 0
+			var preDurSec = 0.0
 			val postStart = if (lastRealSquatIdx >= 0) lastRealSquatIdx + 1 else n
 			val postCandIdx = IntArray(n)
 			var postRawCnt = 0
 			var postDurSec = 0.0
+			val postWalkCandIdx = IntArray(n)
+			var postWalkRawCnt = 0
+			var postWalkDurSec = 0.0
 
 			for (i in 0 until n) {
 				if (!validUp[i] || tArr[i] >= trimCut) continue
@@ -354,9 +363,17 @@ class ContinuousMountingCalibrator {
 				frameDt[i] = dti
 				allCandIdx[allRawCnt++] = i
 				allDurSec += dti
+				if (i < preEnd) {
+					preCandIdx[preRawCnt++] = i
+					preDurSec += dti
+				}
 				if (i >= postStart) {
 					postCandIdx[postRawCnt++] = i
 					postDurSec += dti
+					if (hmdSpd[i] > 0.18) {
+						postWalkCandIdx[postWalkRawCnt++] = i
+						postWalkDurSec += dti
+					}
 				}
 			}
 
@@ -387,24 +404,72 @@ class ContinuousMountingCalibrator {
 				return m
 			}
 
-			if (postDurSec >= 3.0 && postRawCnt >= 5) {
-				val mPost = fillBins(postCandIdx, postRawCnt, false)
-				val medPost = weightedCircularMedian(binAngles, binWeights, mPost)
-				var inlierDur = 0.0
-				for (p in 0 until postRawCnt) {
-					val idx = postCandIdx[p]
-					if (abs(wrapDeg((diffYaw[idx] - medPost) * RAD_TO_DEG)) <= 8.0) {
-						inlierDur += frameDt[idx]
+			fun inlierDuration(indices: IntArray, rawCnt: Int, med: Double, tolDeg: Double): Double {
+				var dur = 0.0
+				for (p in 0 until rawCnt) {
+					val idx = indices[p]
+					if (abs(wrapDeg((diffYaw[idx] - med) * RAD_TO_DEG)) <= tolDeg) {
+						dur += frameDt[idx]
 					}
 				}
-				if (inlierDur >= 3.0 && inlierDur >= 0.65 * postDurSec) {
-					return medPost
+				return dur
+			}
+
+			if (hasExplicitStandWindow) {
+				// Batch SmartStand path (PhysicsProportionsCalibrator / FirstTimeSetupCalibrator): unchanged.
+				if (postDurSec >= 3.0 && postRawCnt >= 5) {
+					val mPost = fillBins(postCandIdx, postRawCnt, false)
+					val medPost = weightedCircularMedian(binAngles, binWeights, mPost)
+					val inlierDur = inlierDuration(postCandIdx, postRawCnt, medPost, 8.0)
+					if (inlierDur >= 3.0 && inlierDur >= 0.65 * postDurSec) {
+						return medPost
+					}
+				}
+				if (allDurSec >= 0.4 && allRawCnt > 0) {
+					val mAll = fillBins(allCandIdx, allRawCnt, false)
+					return weightedCircularMedian(binAngles, binWeights, mAll)
+				}
+				return hyStand
+			}
+
+			// Live ContinuousAutoMount (!hasExplicitStandWindow): preserve the explicit upright StandLock
+			// anchor hyStand against stationary post-squat head glances and UI turns of any angle.
+			// Override hyStand only when independent physical evidence proves StandLock itself was glanced:
+			// (A) Both pre-squat and post-squat coherent upright plateaus agree (<= 4.0 deg) while both
+			//     disagree with hyStand (> 3.5 deg), e.g. soft-fallback StandLock glance (020547); OR
+			// (B) Sustained active post-squat walking (>= 3.0 s at > 0.18 m/s, >= 65% inliers within 6 deg)
+			//     shows a clear (> 4.0 deg) off-forward StandLock mirror glance (120851).
+			if (preDurSec >= 1.5 && preRawCnt >= 5 && postDurSec >= 2.0 && postRawCnt >= 5) {
+				val mPre = fillBins(preCandIdx, preRawCnt, false)
+				val medPre = weightedCircularMedian(binAngles, binWeights, mPre)
+				val preInl = inlierDuration(preCandIdx, preRawCnt, medPre, 5.0)
+				val mPost = fillBins(postCandIdx, postRawCnt, false)
+				val medPost = weightedCircularMedian(binAngles, binWeights, mPost)
+				val postInl = inlierDuration(postCandIdx, postRawCnt, medPost, 5.0)
+				if (preInl >= 0.65 * preDurSec &&
+					postInl >= 0.65 * postDurSec &&
+					abs(wrapDeg((medPre - medPost) * RAD_TO_DEG)) <= 4.0 &&
+					abs(wrapDeg((medPre - hyStand) * RAD_TO_DEG)) > 3.5 &&
+					abs(wrapDeg((medPost - hyStand) * RAD_TO_DEG)) > 3.5
+				) {
+					if (postDurSec >= 3.0) return medPost
+					val mAll = fillBins(allCandIdx, allRawCnt, false)
+					return weightedCircularMedian(binAngles, binWeights, mAll)
 				}
 			}
-			if (allDurSec >= 0.4 && allRawCnt > 0) {
-				val mAll = fillBins(allCandIdx, allRawCnt, !hasExplicitStandWindow)
-				return weightedCircularMedian(binAngles, binWeights, mAll)
+
+			if (postWalkDurSec >= 3.0 && postWalkRawCnt >= 5) {
+				val mWalk = fillBins(postWalkCandIdx, postWalkRawCnt, false)
+				val medWalk = weightedCircularMedian(binAngles, binWeights, mWalk)
+				val walkInl = inlierDuration(postWalkCandIdx, postWalkRawCnt, medWalk, 6.0)
+				if (walkInl >= 3.0 &&
+					walkInl >= 0.65 * postWalkDurSec &&
+					abs(wrapDeg((medWalk - hyStand) * RAD_TO_DEG)) > 4.0
+				) {
+					return medWalk
+				}
 			}
+
 			return hyStand
 		}
 
@@ -1285,17 +1350,21 @@ class ContinuousMountingCalibrator {
 			}
 			var nSquat = 0
 			for (i in 0 until n) if (squatMask[i]) nSquat++
-			val lastRealSquatIdx = if (nSquat >= 15) {
-				var lastSq = -1
-				for (i in n - 1 downTo 0) {
+			var firstRealSquatIdx = -1
+			var lastRealSquatIdx = -1
+			if (nSquat >= 15) {
+				for (i in 0 until n) {
 					if (squatMask[i] && (thTilt[i] >= 12.0 || maxTorsoTiltArr[i] >= 12.0)) {
-						lastSq = i
+						firstRealSquatIdx = i
 						break
 					}
 				}
-				lastSq
-			} else {
-				-1
+				for (i in n - 1 downTo 0) {
+					if (squatMask[i] && (thTilt[i] >= 12.0 || maxTorsoTiltArr[i] >= 12.0)) {
+						lastRealSquatIdx = i
+						break
+					}
+				}
 			}
 			if (nSquat < 15) {
 				squatMask.fill(true)
@@ -1308,6 +1377,7 @@ class ContinuousMountingCalibrator {
 				hyArr = hyArr,
 				hyStand = hyStand,
 				hmdPosFilt = hmdPosFilt,
+				hmdSpd = hmdSpd,
 				yStand = yStand,
 				expectedBodyHeightM = expectedBodyHeightM,
 				maxTorsoTiltArr = maxTorsoTiltArr,
@@ -1315,6 +1385,7 @@ class ContinuousMountingCalibrator {
 				cumTorsoWy = cumTorsoWy,
 				exactTorsoWy = exactTorsoWy,
 				standRefIdx = standRefIdx,
+				firstRealSquatIdx = firstRealSquatIdx,
 				lastRealSquatIdx = lastRealSquatIdx,
 				hasExplicitStandWindow = hasExplicitStandWin,
 			)
@@ -4515,6 +4586,7 @@ class ContinuousMountingCalibrator {
 		if (warmStart != null && trackerPositionEstimator != null) {
 			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 		}
 		LogManager.info(
 			"[ContinuousMount] ${outcome.result.summary} (actuallyApplied=$actuallyApplied, walkFwd=${outcome.walkFwdSamples}, mermaid=${outcome.mermaidRefined})",

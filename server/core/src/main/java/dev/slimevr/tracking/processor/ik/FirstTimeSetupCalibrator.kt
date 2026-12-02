@@ -905,6 +905,7 @@ class FirstTimeSetupCalibrator {
 				if (applyMounting && effectiveProp.mountingAvailable) {
 					if (warmStart != null && warmStart.isNotEmpty()) {
 						trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+						trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 					}
 					onMountingApplied()
 				} else {
