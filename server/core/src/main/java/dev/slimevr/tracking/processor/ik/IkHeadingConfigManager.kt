@@ -11,6 +11,8 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.security.MessageDigest
+import java.security.SecureRandom
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sqrt
@@ -25,7 +27,7 @@ data class IkHeadingConfig(
 	var warmStartStraps: Boolean = true,
 	var proportionsPromptDismissed: Boolean = false,
 	var lowImpactScheduling: Boolean = true,
-	var poseDisagreementGuardEnabled: Boolean = true,
+	var poseDisagreementGuardEnabled: Boolean = false,
 	var onlineMountingEnabled: Boolean = true,
 	var seatedDriftEnabled: Boolean = true,
 	var seatedTorsoFenceEnabled: Boolean = true,
@@ -34,6 +36,9 @@ data class IkHeadingConfig(
 	var savedStrapOffsets: MutableMap<String, List<Double>> = LinkedHashMap(),
 	var savedMountingTimestampMs: Long = 0L,
 	var savedMountingOffsetsDeg: MutableList<Double> = ArrayList(),
+	var sharkEnabled: Boolean = true,
+	var trackerIdSalt: String = "",
+	var trackerIdMap: MutableMap<String, String> = LinkedHashMap(),
 ) {
 	companion object {
 		const val SPINE_MODE_ANALYTICAL = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -47,6 +52,7 @@ data class IkHeadingConfig(
 			offsetsCopy[k] = v.toList()
 		}
 		val mountingCopy = ArrayList<Double>(savedMountingOffsetsDeg)
+		val trackerIdMapCopy = LinkedHashMap<String, String>(trackerIdMap)
 		return IkHeadingConfig(
 			version = version,
 			autoHeadingEnabled = autoHeadingEnabled,
@@ -65,6 +71,9 @@ data class IkHeadingConfig(
 			savedStrapOffsets = offsetsCopy,
 			savedMountingTimestampMs = savedMountingTimestampMs,
 			savedMountingOffsetsDeg = mountingCopy,
+			sharkEnabled = sharkEnabled,
+			trackerIdSalt = trackerIdSalt,
+			trackerIdMap = trackerIdMapCopy,
 		)
 	}
 }
@@ -82,6 +91,8 @@ class IkHeadingConfigManager(private val configFile: Path) {
 		configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 	}
 
+	data class TrackerIdAssignResult(val id: String, val salt: String, val mutated: Boolean)
+
 	@Volatile
 	var config: IkHeadingConfig = IkHeadingConfig()
 		private set
@@ -90,6 +101,39 @@ class IkHeadingConfigManager(private val configFile: Path) {
 		const val FILE_NAME = "ik_heading_config.yml"
 		const val MAX_SAVED_LEVER_NORM_M = 0.45
 		const val MAX_SAVED_RADIAL_M = 0.30
+		private val HEX_CHARS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f')
+		private val SECURE_RANDOM = SecureRandom()
+
+		private fun toHexLower(bytes: ByteArray): String {
+			val out = CharArray(bytes.size * 2)
+			for (i in bytes.indices) {
+				val v = bytes[i].toInt() and 0xFF
+				out[i * 2] = HEX_CHARS[v ushr 4]
+				out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+			}
+			return String(out)
+		}
+
+		fun generateTrackerIdSalt(): String = ByteArray(16).also { SECURE_RANDOM.nextBytes(it) }.let { toHexLower(it) }
+
+		/** Resolves or assigns a stable anonymized `T1..Tn` ID keyed by SHA-256 hex of `"$salt:$rawKey"`. */
+		fun resolveOrAssignTrackerId(salt: String, map: MutableMap<String, String>, rawKey: String): TrackerIdAssignResult {
+			val saltWasBlank = salt.isBlank()
+			val effectiveSalt = if (saltWasBlank) generateTrackerIdSalt() else salt
+			val hashKey = toHexLower(MessageDigest.getInstance("SHA-256").digest("$effectiveSalt:$rawKey".toByteArray(Charsets.UTF_8)))
+			val existing = map[hashKey]
+			if (!existing.isNullOrBlank()) return TrackerIdAssignResult(existing, effectiveSalt, saltWasBlank)
+			var maxIdx = 0
+			for (v in map.values) {
+				if (v.length >= 2 && v[0] == 'T') {
+					val n = v.substring(1).toIntOrNull()
+					if (n != null && n > maxIdx) maxIdx = n
+				}
+			}
+			val assigned = "T${maxIdx + 1}"
+			map[hashKey] = assigned
+			return TrackerIdAssignResult(assigned, effectiveSalt, true)
+		}
 
 		/**
 		 * Validates persisted active-topology strap lever-arm offsets (5-edge 6-tracker,

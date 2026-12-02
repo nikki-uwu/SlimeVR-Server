@@ -1,0 +1,1003 @@
+package dev.slimevr.unit
+
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.IkDefaults
+import dev.slimevr.tracking.processor.ik.IkHeadingConfig
+import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
+import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Device
+import dev.slimevr.tracking.trackers.DeviceOrigin
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import dev.slimevr.tracking.trackers.hid.HIDDevice
+import dev.slimevr.tracking.trackers.udp.BoardType
+import dev.slimevr.tracking.trackers.udp.IMUType
+import dev.slimevr.tracking.trackers.udp.MagnetometerStatus
+import dev.slimevr.tracking.trackers.udp.UDPDevice
+import io.github.axisangles.ktmath.EulerAngles
+import io.github.axisangles.ktmath.EulerOrder
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.file.Path
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+
+class Wave25SupportAndAutoCalibTest {
+
+	companion object {
+		private const val DEG_TO_RAD = PI / 180.0
+
+		private val NIKKI_OFFSETS = mapOf(
+			SkeletonConfigOffsets.HEAD to 0.14266f,
+			SkeletonConfigOffsets.NECK to 0.07949f,
+			SkeletonConfigOffsets.UPPER_CHEST to 0.19991f,
+			SkeletonConfigOffsets.CHEST to 0.19991f,
+			SkeletonConfigOffsets.WAIST to 0.18464f,
+			SkeletonConfigOffsets.HIP to 0.041122817f,
+			SkeletonConfigOffsets.UPPER_LEG to 0.41781f,
+			SkeletonConfigOffsets.LOWER_LEG to 0.50828f,
+			SkeletonConfigOffsets.UPPER_ARM to 0.31701f,
+			SkeletonConfigOffsets.LOWER_ARM to 0.29422f,
+			SkeletonConfigOffsets.HIPS_WIDTH to 0.26f,
+			SkeletonConfigOffsets.SHOULDERS_WIDTH to 0.35f,
+			SkeletonConfigOffsets.SHOULDERS_DISTANCE to 0.08f,
+		)
+
+		private val POSITIONS_9T = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+	}
+
+	private class TestRig(
+		val hpm: HumanPoseManager,
+		val skeleton: HumanSkeleton,
+		val head: Tracker,
+		val imus: Array<Tracker>,
+		val mgr: IkHeadingManager,
+	) {
+		fun shutdown() {
+			mgr.shutdown()
+			if (skeleton.ikHeadingManager !== mgr) {
+				skeleton.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
+	private fun makeHead(
+		device: Device? = null,
+		id: Int = 0,
+		name: String = "HEAD",
+		displayName: String = name,
+	): Tracker = Tracker(
+		device = device,
+		id = id,
+		name = name,
+		displayName = displayName,
+		trackerPosition = TrackerPosition.HEAD,
+		hasPosition = true,
+		hasRotation = true,
+		hasAcceleration = false,
+		isComputed = true,
+		allowReset = true,
+		allowMounting = false,
+		allowVelocity = true,
+		isHmd = true,
+		trackRotDirection = false,
+	).apply {
+		status = TrackerStatus.OK
+		needReset = false
+		position = Vector3(0f, 1.65f, 0f)
+		setRotation(Quaternion.IDENTITY)
+	}
+
+	private fun makeBodyImu(
+		id: Int,
+		pos: TrackerPosition,
+		device: Device? = null,
+		name: String = "imu-${pos.name}",
+		displayName: String = name,
+		imuType: IMUType? = IMUType.ICM45686,
+		trackerNum: Int? = 0,
+		magStatus: MagnetometerStatus = MagnetometerStatus.NOT_SUPPORTED,
+	): Tracker = Tracker(
+		device = device,
+		id = id,
+		name = name,
+		displayName = displayName,
+		trackerPosition = pos,
+		trackerNum = trackerNum,
+		hasPosition = false,
+		hasRotation = true,
+		hasAcceleration = true,
+		imuType = imuType,
+		allowFiltering = false,
+		allowReset = true,
+		allowMounting = true,
+		trackRotDirection = false,
+		magStatus = magStatus,
+	).apply {
+		status = TrackerStatus.OK
+		needReset = false
+		resetsHandler.mountingOrientation = Quaternion.IDENTITY
+		setRotation(Quaternion.IDENTITY)
+		setAcceleration(Vector3.NULL)
+	}
+
+	private fun buildNineImuRig(cfgPath: Path): TestRig {
+		val head = makeHead()
+		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val all = listOf(head) + imus.toList()
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+		return TestRig(hpm, skel, head, imus, mgr)
+	}
+
+	private fun eulerDegYzx(yawDeg: Double, pitchDeg: Double, rollDeg: Double): Quaternion = EulerAngles(
+		EulerOrder.YZX,
+		(pitchDeg * DEG_TO_RAD).toFloat(),
+		(yawDeg * DEG_TO_RAD).toFloat(),
+		(rollDeg * DEG_TO_RAD).toFloat(),
+	).toQuaternion().unit()
+
+	private fun rotateVec(q: Quaternion, x: Double, y: Double, z: Double): DoubleArray {
+		val v = q.sandwich(Vector3(x.toFloat(), y.toFloat(), z.toFloat()))
+		return doubleArrayOf(v.x.toDouble(), v.y.toDouble(), v.z.toDouble())
+	}
+
+	private fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+		val out = DoubleArray(9)
+		for (r in 0 until 3) {
+			for (c in 0 until 3) {
+				out[r * 3 + c] = a[r * 3 + 0] *
+					b[0 * 3 + c] +
+					a[r * 3 + 1] *
+					b[1 * 3 + c] +
+					a[r * 3 + 2] *
+					b[2 * 3 + c]
+			}
+		}
+		return out
+	}
+
+	private fun transpose3(a: DoubleArray): DoubleArray = doubleArrayOf(
+		a[0], a[3], a[6],
+		a[1], a[4], a[7],
+		a[2], a[5], a[8],
+	)
+
+	private fun rotXMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			1.0, 0.0, 0.0,
+			0.0, c, -s,
+			0.0, s, c,
+		)
+	}
+
+	private fun rotYMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, 0.0, s,
+			0.0, 1.0, 0.0,
+			-s, 0.0, c,
+		)
+	}
+
+	private fun buildValidSavedStrapOffsets(): MutableMap<String, List<Double>> {
+		val priors = OnlineTrackerPositionEstimator.buildAnatColdPriors(
+			upperChestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
+			chestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble(),
+			waistLen = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble(),
+			hipLen = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble(),
+			upperLegLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble(),
+			lowerLegLen = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble(),
+			upperArmLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble(),
+			hipsWidth = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble(),
+			shouldersWidth = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble(),
+		)
+		val out = LinkedHashMap<String, List<Double>>(OnlineTrackerPositionEstimator.NUM_EDGES)
+		for (e in 0 until OnlineTrackerPositionEstimator.NUM_EDGES) {
+			val row = priors[e].copyOf()
+			if (e == 2) row[0] += 0.004
+			out[OnlineTrackerPositionEstimator.EDGES[e].name] = row.toList()
+		}
+		assertTrue(IkHeadingConfigManager.isValidSavedStrapOffsets(out), "Fixture strap offsets must be valid")
+		return out
+	}
+
+	private fun feedSyntheticMountSquat(
+		rig: TestRig,
+		startNowNs: Long,
+		tickFn: (Long) -> Unit,
+	): Long {
+		val truePhiDeg = doubleArrayOf(35.0, -70.0, 125.0, -45.0, 95.0, -140.0, 55.0, 110.0, -115.0)
+		val driftDeg = doubleArrayOf(-25.0, 60.0, -110.0, 40.0, -85.0, 130.0, -45.0, 75.0, -30.0)
+		val rmTrueT = Array(9) { k -> transpose3(rotYMat(-truePhiDeg[k] * DEG_TO_RAD)) }
+		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
+		val dt = 0.02
+		val dtNs = 20_000_000L
+		var nowNs = startNowNs
+
+		fun runPhase(durS: Double, fn: (Double) -> Triple<Double, Double, Pair<Double, Double>>) {
+			val steps = (durS / dt).toInt()
+			for (i in 0 until steps) {
+				val (hyDeg, hyM, pitches) = fn(i * dt)
+				val (tpDeg, thDeg) = pitches
+				rig.head.position = Vector3(0f, hyM.toFloat(), 0f)
+				rig.head.setRotation(eulerDegYzx(hyDeg, 0.0, 0.0))
+				for (k in 0 until 9) {
+					val segPitchRad = when {
+						k in 0..2 -> -tpDeg * DEG_TO_RAD
+						k == 3 || k == 4 -> thDeg * DEG_TO_RAD
+						k == 5 || k == 6 -> -0.5 * thDeg * DEG_TO_RAD
+						else -> -0.7 * tpDeg * DEG_TO_RAD
+					}
+					val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
+					rig.imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
+					rig.imus[k].setAcceleration(Vector3.NULL)
+				}
+				tickFn(nowNs)
+				nowNs += dtNs
+			}
+		}
+
+		// 1.1 s settling -> 1.8 s quiet upright stand lock -> 4.0 s deep squat -> 0.5 s return upright
+		runPhase(1.1) { Triple(0.0, 1.65, 0.0 to 0.0) }
+		runPhase(1.8) { Triple(0.0, 1.65, 0.0 to 0.0) }
+		runPhase(4.0) { tl ->
+			val s = sin(PI * (tl / 4.0))
+			Triple(0.0, 1.65 - 0.55 * s, (45.0 * s) to (60.0 * s))
+		}
+		runPhase(0.5) { Triple(0.0, 1.65, 0.0 to 0.0) }
+		return nowNs
+	}
+
+	private fun feedSyntheticProportionsSequence(
+		rig: TestRig,
+		cal: PhysicsProportionsCalibrator,
+		startNowNs: Long,
+	) {
+		val lHead = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val lNeck = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val lUch = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lCh = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble()
+		val lWa = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble()
+		val lHi = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
+		val lTh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+		val lSn = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+		val wHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+		val eyeH = lNeck + lUch + lCh + lWa + lHi + lTh + lSn
+		val hAnk = (0.025 * eyeH).coerceIn(0.032, 0.048)
+		val lShRot = lSn - hAnk
+
+		val mountYaws = doubleArrayOf(50.0, -90.0, 120.0, -45.0, 80.0, -135.0, 35.0, -70.0, 145.0)
+		val rm = Array(9) { k -> eulerDegYzx(mountYaws[k], 0.0, 0.0) }
+		val dt = 0.04
+		val dtNs = 40_000_000L
+		val n = 513 // 20.52 s @ 25 Hz
+
+		for (i in 0 until n) {
+			val t = i * dt
+			var hYaw = 0.0
+			var hPitch = 0.0
+			if (t in 2.5..6.5) {
+				val ph = (t - 2.5) / 4.0
+				hYaw = 45.0 * sin(2.0 * PI * ph)
+				hPitch = 20.0 * sin(4.0 * PI * ph)
+			}
+			var chP = 0.0
+			var waP = 0.0
+			var hiP = 0.0
+			var thP = 0.0
+			var shP = 0.0
+			var chR = 0.0
+			var waR = 0.0
+			var hiR = 0.0
+			var armP = 0.0
+			if (t in 6.5..15.0) {
+				val sq = max(0.0, sin(PI * ((t - 6.5) / 4.25)))
+				val ph = abs(sin(PI * (t - 6.5) / 4.25))
+				chP = -42.0 * ph
+				waP = -34.0 * ph
+				hiP = -24.0 * ph
+				thP = 55.0 * ph
+				shP = -26.0 * ph
+				val sideW = if (t < 10.75) 1.0 else -1.0
+				chR = 6.0 * sideW * sq
+				waR = 5.0 * sideW * sq
+				armP = -25.0 * ph
+			} else if (t in 15.0..20.5) {
+				val lr = sin(2.0 * PI * (t - 15.0) / 5.5)
+				chR = 26.0 * lr
+				waR = 18.0 * lr
+				hiR = 10.0 * lr
+				chP = -22.0 * abs(lr)
+			}
+
+			val qHip = eulerDegYzx(0.0, hiP, hiR)
+			val qWaist = eulerDegYzx(0.0, waP, waR)
+			val qChest = eulerDegYzx(0.0, chP, chR)
+			val qThigh = eulerDegYzx(0.0, thP, 0.0)
+			val qShin = eulerDegYzx(0.0, shP, 0.0)
+			val qArm = eulerDegYzx(0.0, armP, 0.0)
+			val qHead = eulerDegYzx(hYaw, chP * 0.4 + hPitch, chR * 0.4)
+
+			val s0 = rotateVec(qShin, 0.0, lShRot, 0.0)
+			val s1 = rotateVec(qThigh, 0.0, lTh, 0.0)
+			val xH = rotateVec(qHip, wHip, 0.0, 0.0)
+			val s2 = rotateVec(qHip, 0.0, lHi, 0.0)
+			val s3 = rotateVec(qWaist, 0.0, lWa, 0.0)
+			val s4 = rotateVec(qChest, 0.0, lUch + lCh, 0.0)
+			val s5 = rotateVec(qHead, 0.0, lNeck, 0.0)
+			val s6 = rotateVec(qHead, 0.0, 0.0, -lHead)
+			val pNeckX = 0.5 * wHip + s0[0] + s1[0] - 0.5 * xH[0] + s2[0] + s3[0] + s4[0]
+			val pNeckY = hAnk + s0[1] + s1[1] - 0.5 * xH[1] + s2[1] + s3[1] + s4[1]
+			val pNeckZ = s0[2] + s1[2] - 0.5 * xH[2] + s2[2] + s3[2] + s4[2]
+
+			rig.head.position = Vector3(
+				(pNeckX + s5[0] + s6[0]).toFloat(),
+				(pNeckY + s5[1] + s6[1]).toFloat(),
+				(pNeckZ + s5[2] + s6[2]).toFloat(),
+			)
+			rig.head.setRotation(qHead)
+			val boneQ = arrayOf(qHip, qWaist, qChest, qThigh, qThigh, qShin, qShin, qArm, qArm)
+			for (k in 0 until 9) {
+				rig.imus[k].setRotation((boneQ[k] * rm[k]).unit())
+				rig.imus[k].setAcceleration(Vector3.NULL)
+			}
+			cal.captureTickFromSkeleton(rig.skeleton, startNowNs + i * dtNs)
+		}
+	}
+
+	@Test
+	fun testAutoCalibRecordingPassFailCancelConcurrentManualAndNullServerSkip(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val rig = buildNineImuRig(cfgPath)
+		val mgr = rig.mgr
+		val rec = rig.skeleton.highRateRecorder
+
+		try {
+			// 1. With autoCalibDirOverrideForTest == null and server == null, zero calibration files are written
+			assertNull(rig.hpm.server)
+			assertNull(mgr.autoCalibDirOverrideForTest)
+
+			mgr.handleProportionsAction("start")
+			assertFalse(rec.isCalibRecording)
+			assertNull(rec.currentCalibBinFile)
+			val propNullSnap = mgr.handleProportionsAction("stop")
+			assertNull(propNullSnap.proportions.savedRecordingPath)
+			assertNull(propNullSnap.proportions.savedRecordingName)
+			assertEquals(0L, propNullSnap.proportions.savedRecordingBytes)
+
+			mgr.handleMountingAction("start")
+			assertFalse(rec.isCalibRecording)
+			assertNull(rec.currentCalibBinFile)
+			val mountNullSnap = mgr.handleMountingAction("stop")
+			assertNull(mountNullSnap.mounting.savedRecordingPath)
+			assertNull(mountNullSnap.mounting.savedRecordingName)
+			assertEquals(0L, mountNullSnap.mounting.savedRecordingBytes)
+
+			mgr.handleFirstTimeSetupAction("start")
+			assertFalse(rec.isCalibRecording)
+			assertNull(rec.currentCalibBinFile)
+			val setupNullSnap = mgr.handleFirstTimeSetupAction("stop")
+			assertNull(setupNullSnap.firstTimeSetup.savedRecordingPath)
+			assertNull(setupNullSnap.firstTimeSetup.savedRecordingName)
+			assertEquals(0L, setupNullSnap.firstTimeSetup.savedRecordingBytes)
+
+			// 2. Fail case (too few frames) still flushes & preserves autocalib_ .slimebin + .meta.json
+			val calibDir = File(tempDir, "autocalib")
+			mgr.autoCalibDirOverrideForTest = calibDir
+
+			var nowNs = System.nanoTime() + 10_000_000L
+			fun stepRecordFrame() {
+				mgr.preUpdatePose(nowNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				assertTrue(rec.capturePostPose(nowNsOverride = nowNs, forceEmit = true))
+				nowNs += 20_000_000L
+			}
+
+			mgr.handleProportionsAction("start")
+			assertTrue(rec.isCalibRecording)
+			assertFalse(rec.isRecording)
+			repeat(5) { stepRecordFrame() }
+			val failSnap = mgr.handleProportionsAction("stop")
+			assertFalse(rec.isCalibRecording)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR.name, failSnap.proportions.captureState)
+			assertNotNull(failSnap.proportions.savedRecordingName)
+			assertTrue(failSnap.proportions.savedRecordingName!!.startsWith("autocalib_proportions_"))
+			assertNotNull(failSnap.proportions.savedRecordingPath)
+			val failBin = File(failSnap.proportions.savedRecordingPath!!)
+			assertTrue(failBin.isFile, "Failed calibration must flush and retain .slimebin on disk")
+			assertEquals(failBin.length(), failSnap.proportions.savedRecordingBytes)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, failBin.length())
+			val failMeta = File(failBin.parentFile, failBin.nameWithoutExtension + ".meta.json")
+			assertTrue(failMeta.isFile)
+			assertTrue(failMeta.readText(Charsets.UTF_8).contains("\"finished\": true"))
+
+			// 3. Concurrent manual recording (rec_...) + auto-calib start + cancel preserves both files independently
+			val manualDir = File(tempDir, "manual")
+			val manualBin = rec.startSession(manualDir)
+			assertTrue(rec.isRecording)
+			assertTrue(manualBin.name.startsWith("rec_"))
+			repeat(4) { stepRecordFrame() }
+			assertEquals(4L, rec.getFramesWritten())
+
+			mgr.handleMountingAction("start")
+			assertTrue(rec.isRecording, "Starting auto-calib must not interrupt manual recording")
+			assertTrue(rec.isCalibRecording)
+			val cancelBin = rec.currentCalibBinFile
+			assertNotNull(cancelBin)
+			assertTrue(cancelBin!!.name.startsWith("autocalib_mounting_"))
+			repeat(6) { stepRecordFrame() }
+			assertEquals(10L, rec.getFramesWritten())
+
+			val cancelSnap = mgr.handleMountingAction("cancel")
+			assertTrue(rec.isRecording, "Cancelling auto-calib must leave manual recording active")
+			assertFalse(rec.isCalibRecording)
+			assertNull(cancelSnap.mounting.savedRecordingName)
+			assertTrue(cancelBin.isFile, "Cancel must flush and preserve autocalib_ file on disk")
+			assertEquals(HighRateRecorder.HEADER_BYTES + 6L * HighRateRecorder.RECORD_BYTES, cancelBin.length())
+			val cancelMeta = File(cancelBin.parentFile, cancelBin.nameWithoutExtension + ".meta.json")
+			assertTrue(cancelMeta.isFile && cancelMeta.readText(Charsets.UTF_8).contains("\"finished\": true"))
+
+			repeat(3) { stepRecordFrame() }
+			val manualWritten = rec.stopSession()
+			assertFalse(rec.isRecording)
+			assertEquals(13L, manualWritten)
+			assertTrue(manualBin.isFile)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 13L * HighRateRecorder.RECORD_BYTES, manualBin.length())
+			val manualMeta = File(manualDir, manualBin.nameWithoutExtension + ".meta.json")
+			assertTrue(manualMeta.isFile && manualMeta.readText(Charsets.UTF_8).contains("\"framesWritten\": 13"))
+
+			// 4. Pass case (synthetic standing + squat for valid Auto-Mount solve) populates recording metadata
+			mgr.hmdRecenterGuard.reset()
+			mgr.handleMountingAction("start")
+			assertTrue(rec.isCalibRecording)
+			val passStartNs = System.nanoTime() + 10_000_000L
+			feedSyntheticMountSquat(rig, passStartNs) { tickNs ->
+				mgr.preUpdatePose(tickNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				rec.capturePostPose(nowNsOverride = tickNs, forceEmit = true)
+			}
+			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, mgr.mounting.state)
+
+			val passSnap = mgr.handleMountingAction("stop")
+			assertFalse(rec.isCalibRecording)
+			assertNotNull(passSnap.mounting.lastResult)
+			assertTrue(passSnap.mounting.lastResult!!.appliedCount >= 7, "Synthetic Auto-Mount pass must solve cleanly")
+			assertNotNull(passSnap.mounting.savedRecordingName)
+			assertTrue(passSnap.mounting.savedRecordingName!!.startsWith("autocalib_mounting_"))
+			assertNotNull(passSnap.mounting.savedRecordingPath)
+			val passBin = File(passSnap.mounting.savedRecordingPath!!)
+			assertTrue(passBin.isFile)
+			assertEquals(passBin.length(), passSnap.mounting.savedRecordingBytes)
+			assertTrue(passBin.length() > HighRateRecorder.HEADER_BYTES.toLong())
+			val passMeta = File(passBin.parentFile, passBin.nameWithoutExtension + ".meta.json")
+			assertTrue(passMeta.isFile && passMeta.readText(Charsets.UTF_8).contains("\"finished\": true"))
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testHardFiveMinuteAutoStopEvenDuringHmdStabilizingAndIdempotentRace(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val rig = buildNineImuRig(cfgPath)
+		val mgr = rig.mgr
+		val rec = rig.skeleton.highRateRecorder
+
+		try {
+			val calibDir = File(tempDir, "limit_autocalib")
+			mgr.autoCalibDirOverrideForTest = calibDir
+			mgr.maxCalibDurationNsForTest = 200_000_000L // 0.2 s deterministic limit
+
+			// Part A: Proportions auto-stops cleanly at limit even while hmdRecenterGuard.isStabilizing == true
+			val t0 = System.nanoTime() + 10_000_000L
+			mgr.handleProportionsAction("start")
+			assertTrue(rec.isCalibRecording)
+			for (i in 0 until 5) {
+				val tickNs = t0 + i * 20_000_000L
+				mgr.preUpdatePose(tickNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				assertTrue(rec.capturePostPose(nowNsOverride = tickNs, forceEmit = true))
+			}
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
+
+			// Trigger HMD outage so hmdRecenterGuard enters isStabilizing == true before the 0.2 s limit
+			rig.head.status = TrackerStatus.DISCONNECTED
+			mgr.preUpdatePose(t0 + 100_000_000L)
+			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "HMD outage must put recenter guard into stabilizing")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
+
+			// Advance past calibStartNs + maxCalibDurationNsForTest while STILL stabilizing
+			mgr.preUpdatePose(t0 + 220_000_000L)
+			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "Guard must remain stabilizing during auto-stop")
+			assertFalse(rec.isCalibRecording, "Auto-stop must flush and close calibration recording before solve")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, mgr.proportions.captureState)
+
+			val propAutoSnap = mgr.latestSnapshot
+			assertTrue(propAutoSnap.proportions.autoStoppedAtLimit)
+			assertNotNull(propAutoSnap.proportions.savedRecordingName)
+			assertTrue(propAutoSnap.proportions.savedRecordingName!!.startsWith("autocalib_proportions_"))
+			assertNotNull(propAutoSnap.proportions.savedRecordingPath)
+			val propBin = File(propAutoSnap.proportions.savedRecordingPath!!)
+			assertTrue(propBin.isFile)
+			assertEquals(propBin.length(), propAutoSnap.proportions.savedRecordingBytes)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, propBin.length())
+
+			// Simulate user clicking Stop at 4:59.9 right after auto-stop -> strictly idempotent
+			val propRaceSnap = mgr.handleProportionsAction("stop")
+			assertEquals(propAutoSnap.proportions.captureState, propRaceSnap.proportions.captureState)
+			assertEquals(propAutoSnap.proportions.proposal, propRaceSnap.proportions.proposal)
+			assertEquals(propAutoSnap.proportions.errorMessage, propRaceSnap.proportions.errorMessage)
+			assertEquals(propAutoSnap.proportions.savedRecordingName, propRaceSnap.proportions.savedRecordingName)
+			assertEquals(propAutoSnap.proportions.savedRecordingPath, propRaceSnap.proportions.savedRecordingPath)
+			assertEquals(propAutoSnap.proportions.savedRecordingBytes, propRaceSnap.proportions.savedRecordingBytes)
+			assertTrue(propRaceSnap.proportions.autoStoppedAtLimit)
+
+			// Part B: Auto-Mount auto-stops cleanly at limit even while hmdRecenterGuard.isStabilizing == true
+			rig.head.status = TrackerStatus.OK
+			mgr.hmdRecenterGuard.reset()
+			val t1 = System.nanoTime() + 10_000_000L
+			mgr.handleMountingAction("start")
+			assertTrue(mgr.mounting.isActive)
+			assertTrue(rec.isCalibRecording)
+			for (i in 0 until 5) {
+				val tickNs = t1 + i * 20_000_000L
+				mgr.preUpdatePose(tickNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				assertTrue(rec.capturePostPose(nowNsOverride = tickNs, forceEmit = true))
+			}
+
+			rig.head.status = TrackerStatus.DISCONNECTED
+			mgr.preUpdatePose(t1 + 100_000_000L)
+			assertTrue(mgr.hmdRecenterGuard.isStabilizing)
+			assertTrue(mgr.mounting.isActive)
+
+			mgr.preUpdatePose(t1 + 220_000_000L)
+			assertTrue(mgr.hmdRecenterGuard.isStabilizing)
+			assertFalse(mgr.mounting.isActive)
+			assertFalse(rec.isCalibRecording)
+
+			val mountAutoSnap = mgr.latestSnapshot
+			assertTrue(mountAutoSnap.mounting.autoStoppedAtLimit)
+			assertNotNull(mountAutoSnap.mounting.lastResult)
+			assertNotNull(mountAutoSnap.mounting.savedRecordingName)
+			assertTrue(mountAutoSnap.mounting.savedRecordingName!!.startsWith("autocalib_mounting_"))
+			assertNotNull(mountAutoSnap.mounting.savedRecordingPath)
+			val mountBin = File(mountAutoSnap.mounting.savedRecordingPath!!)
+			assertTrue(mountBin.isFile)
+			assertEquals(mountBin.length(), mountAutoSnap.mounting.savedRecordingBytes)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, mountBin.length())
+
+			val mountRaceSnap = mgr.handleMountingAction("stop")
+			assertEquals(mountAutoSnap.mounting.lastResult, mountRaceSnap.mounting.lastResult)
+			assertEquals(mountAutoSnap.mounting.savedRecordingName, mountRaceSnap.mounting.savedRecordingName)
+			assertEquals(mountAutoSnap.mounting.savedRecordingPath, mountRaceSnap.mounting.savedRecordingPath)
+			assertEquals(mountAutoSnap.mounting.savedRecordingBytes, mountRaceSnap.mounting.savedRecordingBytes)
+			assertTrue(mountRaceSnap.mounting.autoStoppedAtLimit)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testCalibratorStopIdempotencyDirect(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val rig = buildNineImuRig(cfgPath)
+
+		try {
+			// 1. Direct double-call idempotency on PhysicsProportionsCalibrator.stopAndSolve() in SOLVED state
+			val propCal = PhysicsProportionsCalibrator()
+			propCal.startCapture()
+			feedSyntheticProportionsSequence(rig, propCal, startNowNs = 1_000_000_000L)
+			val firstProp = propCal.stopAndSolve(rig.hpm)
+			assertTrue(firstProp.ok, "Expected valid synthetic Proportions solve, got: ${firstProp.message}")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVED, propCal.captureState)
+			assertSame(firstProp, propCal.lastProposal)
+
+			val secondProp = propCal.stopAndSolve(rig.hpm)
+			assertSame(firstProp, secondProp)
+			assertSame(firstProp, propCal.lastProposal)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVED, propCal.captureState)
+			propCal.cancelCapture()
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.IDLE, propCal.captureState)
+			assertNull(propCal.lastProposal)
+
+			// Also verify idempotency in ERROR state
+			val propErr = PhysicsProportionsCalibrator()
+			propErr.startCapture()
+			val errFirst = propErr.stopAndSolve(rig.hpm)
+			assertFalse(errFirst.ok)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, propErr.captureState)
+			val errMsg = propErr.lastError
+			assertNotNull(errMsg)
+			val errSecond = propErr.stopAndSolve(rig.hpm)
+			assertFalse(errSecond.ok)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, propErr.captureState)
+			assertEquals(errMsg, propErr.lastError)
+			assertEquals(errMsg, errSecond.message)
+
+			// 2. Direct double-call idempotency on ContinuousMountingCalibrator.stopAndSolve()
+			val mCalSolve = ContinuousMountingCalibrator()
+			mCalSolve.start(0L)
+			feedSyntheticMountSquat(rig, startNowNs = 0L) { tickNs ->
+				mCalSolve.tickFromSkeleton(rig.skeleton, tickNs)
+			}
+			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, mCalSolve.state)
+			assertTrue(mCalSolve.snapshot().standLocked)
+
+			val solve1 = mCalSolve.stopAndSolve()
+			assertTrue(solve1.valid, "Expected valid Auto-Mount solve, got: ${solve1.result.summary}")
+			assertEquals(ContinuousMountingCalibrator.State.IDLE, mCalSolve.state)
+			assertSame(solve1.result, mCalSolve.lastResult)
+
+			val solve2 = mCalSolve.stopAndSolve()
+			assertSame(solve1, solve2)
+			assertSame(solve1.result, mCalSolve.lastResult)
+			assertTrue(solve2.valid)
+			assertFalse(mCalSolve.lastResult!!.summary.contains("Stand pose not locked"))
+
+			// 3. Direct double-call idempotency on ContinuousMountingCalibrator.stopAndApply()
+			val mCalApply = ContinuousMountingCalibrator()
+			mCalApply.start(0L)
+			feedSyntheticMountSquat(rig, startNowNs = 0L) { tickNs ->
+				mCalApply.tickFromSkeleton(rig.skeleton, tickNs)
+			}
+			val apply1 = mCalApply.stopAndApply(rig.skeleton)
+			assertTrue(apply1.valid, "Expected valid Auto-Mount apply, got: ${apply1.result.summary}")
+			assertEquals(ContinuousMountingCalibrator.State.IDLE, mCalApply.state)
+			val savedApplyRes = mCalApply.lastResult
+			assertNotNull(savedApplyRes)
+
+			val apply2 = mCalApply.stopAndApply(rig.skeleton)
+			assertSame(apply1, apply2)
+			assertSame(savedApplyRes, mCalApply.lastResult)
+			assertTrue(apply2.valid)
+			assertFalse(mCalApply.lastResult!!.summary.contains("Stand pose not locked"))
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testMasterSharkBypassPreservesSavedConfigAndRestoresCleanly(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val savedStraps = buildValidSavedStrapOffsets()
+		val savedMounting = mutableListOf(3.5, -2.0, 4.0, -5.5, 6.0, -3.0, 2.5)
+		val strapTs = 1_700_000_000_000L
+		val mountTs = 1_700_000_001_000L
+
+		IkHeadingConfigManager(cfgPath).save(
+			IkHeadingConfig(
+				autoHeadingEnabled = true,
+				strapAdaptationEnabled = true,
+				rigidSpineIkEnabled = true,
+				warmStartStraps = true,
+				poseDisagreementGuardEnabled = true,
+				onlineMountingEnabled = true,
+				seatedDriftEnabled = true,
+				backgroundReferenceEstimatorEnabled = true,
+				sharkEnabled = true,
+				savedStrapTimestampMs = strapTs,
+				savedStrapOffsets = savedStraps,
+				savedMountingTimestampMs = mountTs,
+				savedMountingOffsetsDeg = savedMounting,
+			),
+		)
+
+		val rig = buildNineImuRig(cfgPath)
+		val mgr = rig.mgr
+
+		try {
+			assertTrue(mgr.autoHeading.enabled)
+			assertTrue(mgr.highDisturbanceFilter.enabled)
+			assertTrue(mgr.analyticalSpine.enabled)
+			assertTrue(mgr.onlineMounting.enabled)
+			assertTrue(mgr.trackerPositionEstimator.enabled)
+			assertTrue(mgr.backgroundReferenceEstimator.enabled)
+			assertTrue(mgr.trackerAccelPolarityMonitor.enabled)
+			assertTrue(mgr.shouldPauseStockStayAligned())
+			assertTrue(mgr.trackerPositionEstimator.warmStarted)
+			assertEquals(6.0, mgr.onlineMounting.maxOffsetDeg(), 1e-4)
+
+			// Master SHARK bypass OFF -> all live modules disabled, StayAligned released, YAML prefs & learned offsets preserved
+			val offSnap = mgr.updateConfigPatch(sharkEnabled = false)
+			assertFalse(offSnap.config.sharkEnabled)
+			assertFalse(offSnap.trackerPositionEstimator.enabled)
+			assertFalse(mgr.autoHeading.enabled)
+			assertFalse(mgr.autoHeading.seatedLyingDrift.enabled)
+			assertFalse(mgr.highDisturbanceFilter.enabled)
+			assertFalse(mgr.analyticalSpine.enabled)
+			assertFalse(mgr.onlineMounting.enabled)
+			assertFalse(mgr.trackerPositionEstimator.enabled)
+			assertFalse(mgr.backgroundReferenceEstimator.enabled)
+			assertFalse(mgr.trackerAccelPolarityMonitor.enabled)
+			assertFalse(mgr.shouldPauseStockStayAligned())
+
+			val diskOff = IkHeadingConfigManager(cfgPath).load()
+			assertFalse(diskOff.sharkEnabled)
+			assertTrue(diskOff.autoHeadingEnabled)
+			assertTrue(diskOff.strapAdaptationEnabled)
+			assertTrue(diskOff.rigidSpineIkEnabled)
+			assertTrue(diskOff.poseDisagreementGuardEnabled)
+			assertTrue(diskOff.onlineMountingEnabled)
+			assertTrue(diskOff.seatedDriftEnabled)
+			assertTrue(diskOff.backgroundReferenceEstimatorEnabled)
+			assertEquals(strapTs, diskOff.savedStrapTimestampMs)
+			assertEquals(savedStraps, diskOff.savedStrapOffsets)
+			assertEquals(mountTs, diskOff.savedMountingTimestampMs)
+			assertEquals(savedMounting, diskOff.savedMountingOffsetsDeg)
+
+			// Master SHARK bypass ON -> saved toggles and learned offsets restored cleanly
+			val onSnap = mgr.updateConfigPatch(sharkEnabled = true)
+			assertTrue(onSnap.config.sharkEnabled)
+			assertTrue(onSnap.trackerPositionEstimator.enabled)
+			assertTrue(onSnap.config.poseDisagreementGuardEnabled)
+			assertTrue(onSnap.config.seatedDriftEnabled)
+			assertTrue(mgr.autoHeading.enabled)
+			assertTrue(mgr.autoHeading.seatedLyingDrift.enabled)
+			assertTrue(mgr.highDisturbanceFilter.enabled)
+			assertTrue(mgr.analyticalSpine.enabled)
+			assertTrue(mgr.onlineMounting.enabled)
+			assertTrue(mgr.trackerPositionEstimator.enabled)
+			assertTrue(mgr.backgroundReferenceEstimator.enabled)
+			assertTrue(mgr.trackerAccelPolarityMonitor.enabled)
+			assertTrue(mgr.shouldPauseStockStayAligned())
+			assertTrue(mgr.trackerPositionEstimator.warmStarted)
+			assertEquals(6.0, mgr.onlineMounting.maxOffsetDeg(), 1e-4)
+
+			val diskOn = IkHeadingConfigManager(cfgPath).load()
+			assertTrue(diskOn.sharkEnabled)
+			assertEquals(savedStraps, diskOn.savedStrapOffsets)
+			assertEquals(savedMounting, diskOn.savedMountingOffsetsDeg)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testResetAllLearnedStateClearsLearnedDataPreservesPrefsAndTrackerIds(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val head = makeHead()
+		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val hip = imus[IkDefaults.IMU_HIP]
+		val chest = imus[IkDefaults.IMU_CHEST]
+
+		// Pre-seed anonymized T1 / T2 tracker IDs, learned strap/mounting offsets, and custom user toggles
+		val idMap = LinkedHashMap<String, String>()
+		val r1 = IkHeadingConfigManager.resolveOrAssignTrackerId("", idMap, HighRateRecorder.buildRawTrackerIdentityKey(hip))
+		val r2 = IkHeadingConfigManager.resolveOrAssignTrackerId(r1.salt, idMap, HighRateRecorder.buildRawTrackerIdentityKey(chest))
+		assertEquals("T1", r1.id)
+		assertEquals("T2", r2.id)
+		val expectedSalt = r2.salt
+		val expectedMap = LinkedHashMap(idMap)
+
+		val savedStraps = buildValidSavedStrapOffsets()
+		val savedMounting = mutableListOf(4.0, -3.0, 2.5, -5.0, 6.0, -2.0, 1.5)
+		IkHeadingConfigManager(cfgPath).save(
+			IkHeadingConfig(
+				poseDisagreementGuardEnabled = true,
+				seatedDriftEnabled = false,
+				sharkEnabled = true,
+				savedStrapTimestampMs = 1_700_000_000_000L,
+				savedStrapOffsets = savedStraps,
+				savedMountingTimestampMs = 1_700_000_001_000L,
+				savedMountingOffsetsDeg = savedMounting,
+				trackerIdSalt = expectedSalt,
+				trackerIdMap = LinkedHashMap(expectedMap),
+			),
+		)
+
+		val all = listOf(head) + imus.toList()
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+		val rig = TestRig(hpm, skel, head, imus, mgr)
+
+		try {
+			assertTrue(mgr.trackerPositionEstimator.warmStarted)
+			assertEquals(6.0, mgr.onlineMounting.maxOffsetDeg(), 1e-4)
+			assertEquals("T1", mgr.resolveAnonymizedTrackerId(hip))
+			assertEquals("T2", mgr.resolveAnonymizedTrackerId(chest))
+
+			// Quarantine and flip polarity on a live tracker
+			hip.accelPolarityOp = IkDefaults.O24_RZ_180
+			hip.accelPolarityTrusted = false
+			assertEquals(IkDefaults.O24_RZ_180, hip.accelPolarityOp)
+			assertFalse(hip.accelPolarityTrusted)
+
+			// Seed a prior SOLVED proportions proposal so resetAllLearnedState must clear it
+			mgr.proportions.startCapture()
+			feedSyntheticProportionsSequence(rig, mgr.proportions, startNowNs = 1_000_000_000L)
+			assertTrue(mgr.proportions.stopAndSolve(hpm).ok)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVED, mgr.proportions.captureState)
+			assertNotNull(mgr.proportions.lastProposal)
+
+			val snap = mgr.resetAllLearnedState()
+
+			// Persisted learned offsets and timestamps are cleared on disk
+			val diskAfter = IkHeadingConfigManager(cfgPath).load()
+			assertTrue(diskAfter.savedStrapOffsets.isEmpty())
+			assertEquals(0L, diskAfter.savedStrapTimestampMs)
+			assertTrue(diskAfter.savedMountingOffsetsDeg.isEmpty())
+			assertEquals(0L, diskAfter.savedMountingTimestampMs)
+
+			// Live tracker accel polarity reset to identity & trusted, live modules reset
+			assertEquals(IkDefaults.O24_IDENTITY, hip.accelPolarityOp)
+			assertTrue(hip.accelPolarityTrusted)
+			assertFalse(mgr.trackerPositionEstimator.warmStarted)
+			assertEquals(0.0, mgr.onlineMounting.maxOffsetDeg(), 1e-9)
+			assertNull(mgr.mounting.lastResult)
+			assertNull(snap.mounting.lastResult)
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.IDLE, mgr.proportions.captureState)
+			assertNull(mgr.proportions.lastProposal)
+			assertNull(snap.proportions.proposal)
+
+			// User toggles AND anonymized tracker ID salt/map (T1, T2) remain preserved
+			assertTrue(diskAfter.poseDisagreementGuardEnabled)
+			assertFalse(diskAfter.seatedDriftEnabled)
+			assertTrue(diskAfter.sharkEnabled)
+			assertTrue(snap.config.poseDisagreementGuardEnabled)
+			assertTrue(snap.config.sharkEnabled)
+			assertTrue(mgr.highDisturbanceFilter.enabled)
+			assertEquals(expectedSalt, diskAfter.trackerIdSalt)
+			assertEquals(expectedMap, diskAfter.trackerIdMap)
+			assertEquals("T1", mgr.resolveAnonymizedTrackerId(hip))
+			assertEquals("T2", mgr.resolveAnonymizedTrackerId(chest))
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testBuildSupportSummaryStrictAllowlistZeroPii(@TempDir tempDir: File) {
+		val prevServerVer = HighRateRecorder.serverVersion
+		HighRateRecorder.serverVersion = "wave25-test-v1"
+
+		val hmdDev = Device(DeviceOrigin.STEAMVR).apply {
+			name = "1PASH5D1P17365"
+			manufacturer = "Meta"
+		}
+		val head = makeHead(
+			device = hmdDev,
+			id = 1,
+			name = "1PASH5D1P17365",
+			displayName = "Meta Quest Pro (1PASH5D1P17365)",
+		)
+		val ip = InetAddress.getByName("192.168.1.42")
+		val udpDev = UDPDevice(InetSocketAddress(ip, 6969), ip, "AA:BB:CC:DD:EE:FF", BoardType.SLIMEVR_V1_2).apply {
+			firmwareVersion = "0.5.3"
+			protocolVersion = 22
+		}
+		val hidDev = HIDDevice(7).apply {
+			hardwareIdentifier = "0123456789AB"
+			boardType = BoardType.CUSTOM
+			firmwareVersion = "0.5.3-dev-20261202-deadbeef"
+		}
+		val hip = makeBodyImu(
+			id = 4,
+			pos = TrackerPosition.HIP,
+			device = udpDev,
+			name = "udp://AA:BB:CC:DD:EE:FF/0",
+			displayName = "Tracker 89AB",
+			imuType = IMUType.ICM45686,
+			trackerNum = 0,
+			magStatus = MagnetometerStatus.DISABLED,
+		)
+		val chest = makeBodyImu(
+			id = 5,
+			pos = TrackerPosition.CHEST,
+			device = hidDev,
+			name = "hid:0123456789AB",
+			displayName = "C:\\Users\\secretuser\\SlimeVR",
+			imuType = IMUType.BNO085,
+			trackerNum = 0,
+			magStatus = MagnetometerStatus.NOT_SUPPORTED,
+		)
+
+		val all = listOf(head, hip, chest)
+		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+		val skel = HumanSkeleton(hpm, all)
+		val cfgPath = tempDir.toPath().resolve("ik_heading_config.yml")
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+
+		try {
+			val summary = mgr.buildSupportSummary()
+
+			assertTrue(summary.all { it.code in 0..127 }, "Support summary must be pure ASCII")
+			assertTrue(summary.contains("SHARK Support Summary"))
+			assertTrue(summary.contains("recorderVersion=SHARK-HRR-v1"))
+			assertTrue(summary.contains("hmd=Quest Pro"))
+			assertTrue(summary.contains("trackerId=T1"))
+			assertTrue(summary.contains("trackerId=T2"))
+			assertTrue(summary.contains("fw=0.5.3"))
+			assertTrue(summary.contains("fw=Custom"))
+			assertTrue(summary.contains("boardClass=Official SlimeVR"))
+			assertTrue(summary.contains("boardClass=Custom"))
+			assertTrue(summary.contains("settings: "))
+			assertTrue(summary.contains("filtering: "))
+			assertTrue(summary.contains("warning="))
+			assertTrue(summary.contains("status: "))
+			assertTrue(summary.contains("filteringWarning="))
+
+			val bannedTokens = listOf(
+				"AA:BB:CC:DD:EE:FF",
+				"192.168.1.42",
+				"1PASH5D1P17365",
+				"0123456789AB",
+				"Tracker 89AB",
+				"89AB",
+				"secretuser",
+				"C:\\Users",
+				"deadbeef",
+				"0.5.3-dev",
+				"udp://",
+				"hid:",
+			)
+			for (token in bannedTokens) {
+				assertFalse(
+					summary.contains(token, ignoreCase = true),
+					"PII token leaked into buildSupportSummary(): $token\n$summary",
+				)
+			}
+
+			// Verify newline and non-ASCII bytes in serverVersion are sanitized to printable ASCII on one line
+			HighRateRecorder.serverVersion = "wave25-v1\ninjected=1\u00E9"
+			val sanitizedSummary = mgr.buildSupportSummary()
+			assertTrue(sanitizedSummary.all { it.code in 0..127 }, "Sanitized summary must remain pure ASCII")
+			assertTrue(
+				sanitizedSummary.contains("serverVersion=wave25-v1_injected=1_ recorderVersion="),
+				"Newline and non-ASCII in serverVersion must be sanitized cleanly: $sanitizedSummary",
+			)
+			assertFalse(
+				sanitizedSummary.lines().any { it.startsWith("injected=") },
+				"Newline in serverVersion must not inject a separate summary line",
+			)
+		} finally {
+			HighRateRecorder.serverVersion = prevServerVer
+			mgr.shutdown()
+			if (skel.ikHeadingManager !== mgr) {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+	}
+}

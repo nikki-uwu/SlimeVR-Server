@@ -9,11 +9,14 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Path
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -52,10 +55,11 @@ class IkHeadingManager(
 		val warmStartStraps: Boolean,
 		val proportionsPromptDismissed: Boolean,
 		val lowImpactScheduling: Boolean,
-		val poseDisagreementGuardEnabled: Boolean = true,
+		val poseDisagreementGuardEnabled: Boolean = false,
 		val onlineMountingEnabled: Boolean = true,
 		val seatedDriftEnabled: Boolean = true,
 		val backgroundReferenceEstimatorEnabled: Boolean = true,
+		val sharkEnabled: Boolean = true,
 	)
 
 	data class SeatedDriftView(
@@ -142,6 +146,10 @@ class IkHeadingManager(
 		val readyToSolve: Boolean,
 		val errorMessage: String?,
 		val summary: SetupSummaryView?,
+		val savedRecordingPath: String? = null,
+		val savedRecordingName: String? = null,
+		val savedRecordingBytes: Long = 0L,
+		val autoStoppedAtLimit: Boolean = false,
 	)
 
 	data class OnlineMountingView(
@@ -193,6 +201,10 @@ class IkHeadingManager(
 		val readyToSolve: Boolean,
 		val proposal: PhysicsProportionsCalibrator.CalibrationProposal?,
 		val errorMessage: String?,
+		val savedRecordingPath: String? = null,
+		val savedRecordingName: String? = null,
+		val savedRecordingBytes: Long = 0L,
+		val autoStoppedAtLimit: Boolean = false,
 	)
 
 	data class TrackerVisualView(
@@ -233,7 +245,11 @@ class IkHeadingManager(
 		val filteringWarning: Boolean,
 	)
 
+	private data class CalibRecMeta(val path: String? = null, val name: String? = null, val bytes: Long = 0L, val autoStopped: Boolean = false)
+
 	companion object {
+		const val MAX_CALIB_DURATION_NS = 300_000_000_000L
+		private val EMPTY_REC_META = CalibRecMeta()
 		private const val SNAPSHOT_INTERVAL_NS = 250_000_000L // 4 Hz
 		private const val RAD_TO_DEG = 180.0 / PI
 		private val FILTER_NODE_LABELS = arrayOf(
@@ -285,6 +301,15 @@ class IkHeadingManager(
 		private set
 
 	@Volatile
+	internal var maxCalibDurationNsForTest: Long = MAX_CALIB_DURATION_NS
+
+	@Volatile
+	internal var autoCalibDirOverrideForTest: File? = null
+
+	@Volatile
+	private var sharkMasterEnabled: Boolean = true
+
+	@Volatile
 	private var mountingResetGen: Int = 0
 
 	@Volatile
@@ -292,6 +317,21 @@ class IkHeadingManager(
 
 	@Volatile
 	private var liveSwapDismissed: Boolean = false
+
+	@Volatile
+	private var propRecMeta: CalibRecMeta = EMPTY_REC_META
+
+	@Volatile
+	private var mountRecMeta: CalibRecMeta = EMPTY_REC_META
+
+	@Volatile
+	private var setupRecMeta: CalibRecMeta = EMPTY_REC_META
+
+	private val trackerIdLock = Any()
+	private var trackerIdSaltCache: String = ""
+	private val trackerIdMapCache = LinkedHashMap<String, String>()
+	private var calibStartNs: Long = 0L
+	private var activeCalibKind: String? = null
 	private var hmdGuardResetClean: Boolean = true
 	private var pausedByAutoBone: Boolean = false
 	private var pausedByMounting: Boolean = false
@@ -324,6 +364,12 @@ class IkHeadingManager(
 
 	init {
 		val cfg = configManager.load()
+		synchronized(trackerIdLock) {
+			trackerIdSaltCache = cfg.trackerIdSalt
+			trackerIdMapCache.clear()
+			trackerIdMapCache.putAll(cfg.trackerIdMap)
+		}
+		skeleton.highRateRecorder.trackerIdResolver = { tr -> resolveAnonymizedTrackerId(tr) }
 		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 		trackerPositionEstimator.setPersistCallback { offsetsMap ->
@@ -338,7 +384,7 @@ class IkHeadingManager(
 				LogManager.info("[OnlineTrackerPositionEstimator] Loaded $nLoaded warm-start strap edges from ik_heading_config.yml")
 			} else {
 				LogManager.warning("[OnlineTrackerPositionEstimator] Discarding corrupted warm-start strap offsets from ik_heading_config.yml")
-				configManager.update {
+				updateConfig {
 					it.savedStrapOffsets.clear()
 					it.savedStrapTimestampMs = 0L
 				}
@@ -353,8 +399,8 @@ class IkHeadingManager(
 			try {
 				persistExecutor.execute {
 					if (mountingResetGen != gen) return@execute
-					configManager.update { cfg ->
-						if (mountingResetGen != gen) return@update
+					updateConfig { cfg ->
+						if (mountingResetGen != gen) return@updateConfig
 						cfg.savedMountingOffsetsDeg = listCopy
 						cfg.savedMountingTimestampMs = savedAtMs
 					}
@@ -370,7 +416,7 @@ class IkHeadingManager(
 				LogManager.info("[OnlineMountingEstimator] Loaded saved mounting offsets from ik_heading_config.yml")
 			} else {
 				LogManager.warning("[OnlineMountingEstimator] Discarding corrupted saved mounting offsets from ik_heading_config.yml")
-				configManager.update {
+				updateConfig {
 					it.savedMountingOffsetsDeg.clear()
 					it.savedMountingTimestampMs = 0L
 				}
@@ -389,6 +435,35 @@ class IkHeadingManager(
 	var latestSnapshot: IkStatusSnapshot = buildSnapshot()
 		private set
 
+	private fun syncTrackerIdsInto(cfg: IkHeadingConfig) {
+		synchronized(trackerIdLock) {
+			cfg.trackerIdSalt = trackerIdSaltCache
+			cfg.trackerIdMap = LinkedHashMap(trackerIdMapCache)
+		}
+	}
+
+	private fun updateConfig(mutator: (IkHeadingConfig) -> Unit): IkHeadingConfig = configManager.update { cfg ->
+		mutator(cfg)
+		syncTrackerIdsInto(cfg)
+	}
+
+	internal fun resolveAnonymizedTrackerId(tr: Tracker): String {
+		val rawKey = HighRateRecorder.buildRawTrackerIdentityKey(tr)
+		val res: IkHeadingConfigManager.TrackerIdAssignResult
+		synchronized(trackerIdLock) {
+			res = IkHeadingConfigManager.resolveOrAssignTrackerId(trackerIdSaltCache, trackerIdMapCache, rawKey)
+			trackerIdSaltCache = res.salt
+		}
+		if (res.mutated) {
+			try {
+				persistExecutor.execute { updateConfig {} }
+			} catch (_: RejectedExecutionException) {
+				// Shutdown already in progress
+			}
+		}
+		return res.id
+	}
+
 	private fun persistOffsetsMapAsync(offsetsMap: Map<String, List<Double>>, logMsg: String) {
 		val snapshotCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
 		for ((k, v) in offsetsMap) {
@@ -399,8 +474,8 @@ class IkHeadingManager(
 		try {
 			persistExecutor.execute {
 				if (strapResetGen != gen) return@execute
-				configManager.update {
-					if (strapResetGen != gen) return@update
+				updateConfig {
+					if (strapResetGen != gen) return@updateConfig
 					it.savedStrapOffsets = snapshotCopy
 					it.savedStrapTimestampMs = savedAtMs
 				}
@@ -420,25 +495,47 @@ class IkHeadingManager(
 		)
 	}
 
+	private fun forEachLiveTracker(action: (Tracker) -> Unit) {
+		skeleton.humanPoseManager.server?.allTrackers?.forEach(action)
+		fillBodyTrackersScratch().forEach(action)
+	}
+
 	fun applyConfigToModules(cfg: IkHeadingConfig) {
 		IkThreadSchedulerHook.setLowImpactEnabled(cfg.lowImpactScheduling)
-		if (autoHeading.enabled != cfg.autoHeadingEnabled) {
-			autoHeading.setEnabledState(cfg.autoHeadingEnabled)
+		val master = cfg.sharkEnabled
+		sharkMasterEnabled = master
+		val ahEn = master && cfg.autoHeadingEnabled
+		val stEn = master && cfg.strapAdaptationEnabled
+		val omEn = master && cfg.onlineMountingEnabled
+		if (autoHeading.enabled != ahEn) autoHeading.setEnabledState(ahEn)
+		autoHeading.setSeatedDriftEnabledState(master && cfg.seatedDriftEnabled)
+		autoHeading.seatedLyingDrift.torsoSafetyFenceEnabled = master && cfg.seatedTorsoFenceEnabled
+		if (trackerPositionEstimator.enabled != stEn) {
+			trackerPositionEstimator.enabled = stEn
+			trackerPositionEstimator.refreshSnapshot()
 		}
-		autoHeading.setSeatedDriftEnabledState(cfg.seatedDriftEnabled)
-		autoHeading.seatedLyingDrift.torsoSafetyFenceEnabled = cfg.seatedTorsoFenceEnabled
-		trackerPositionEstimator.enabled = cfg.strapAdaptationEnabled
 		spineIkMode = IkHeadingConfig.sanitizeSpineMode(cfg.spineIkMode)
-		analyticalSpine.enabled = cfg.rigidSpineIkEnabled
-		highDisturbanceFilter.enabled = cfg.poseDisagreementGuardEnabled
-		onlineMounting.enabled = cfg.onlineMountingEnabled
-		val bgEffectiveEnabled = cfg.backgroundReferenceEstimatorEnabled &&
-			(cfg.autoHeadingEnabled || cfg.strapAdaptationEnabled || cfg.onlineMountingEnabled)
+		analyticalSpine.enabled = master && cfg.rigidSpineIkEnabled
+		highDisturbanceFilter.enabled = master && cfg.poseDisagreementGuardEnabled
+		onlineMounting.enabled = omEn
+		trackerAccelPolarityMonitor.enabled = master
+		val bgEffectiveEnabled = master && cfg.backgroundReferenceEstimatorEnabled && (ahEn || stEn || omEn)
 		backgroundReferenceEstimator.setEnabledState(bgEffectiveEnabled)
 		if (!bgEffectiveEnabled) {
 			autoHeading.clearBackgroundDelta()
 			trackerPositionEstimator.clearBackgroundState()
 			onlineMounting.clearBackgroundState()
+		}
+		if (!master) {
+			highDisturbanceFilter.clearDampedState()
+			analyticalSpine.reset()
+			hmdRecenterGuard.reset()
+			trackerAccelPolarityMonitor.reset()
+			val hide = skeleton.humanPoseManager.server?.configManager?.vrConfig?.stayAlignedConfig?.hideYawCorrection ?: false
+			forEachLiveTracker { t ->
+				t.resetAccelPolarity()
+				t.stayAligned.hideCorrection = hide
+			}
 		}
 	}
 
@@ -446,7 +543,7 @@ class IkHeadingManager(
 	 * Suppress stock StayAligned ONLY when AutoHeading is truly operational (enabled, not paused,
 	 * weights loaded, and all required 9 IMUs + 6-DoF HEAD tracker present).
 	 */
-	fun shouldPauseStockStayAligned(): Boolean = autoHeading.isOperational(skeleton)
+	fun shouldPauseStockStayAligned(): Boolean = sharkMasterEnabled && autoHeading.isOperational(skeleton)
 
 	/**
 	 * Zero-allocation per-slot ownership check: true iff SHARK AutoHeading actively owns [tracker].
@@ -496,7 +593,7 @@ class IkHeadingManager(
 	 * parent headings.
 	 */
 	fun getDownstreamYawRadForTracker(tracker: Tracker?): Float {
-		if (tracker == null || !tracker.status.sendData || !autoHeading.isApplyingLive()) return 0f
+		if (!sharkMasterEnabled || tracker == null || !tracker.status.sendData || !autoHeading.isApplyingLive()) return 0f
 		if (IkDefaults.isExternal6DofOptical(tracker)) return 0f
 		val slot = when {
 			tracker === skeleton.hipTracker -> IkDefaults.IMU_HIP
@@ -563,11 +660,15 @@ class IkHeadingManager(
 		if (autoHeading.pausedForTracking) {
 			onUnpauseTracking()
 		}
-		val setupCapturing = firstTimeSetup.isCapturing
-		val anyPrePoseEnabled = autoHeading.enabled ||
-			trackerPositionEstimator.enabled ||
-			highDisturbanceFilter.enabled ||
-			onlineMounting.enabled
+		var setupCapturing = firstTimeSetup.isCapturing
+		val sharkMaster = sharkMasterEnabled
+		val anyPrePoseEnabled = sharkMaster &&
+			(
+				autoHeading.enabled ||
+					trackerPositionEstimator.enabled ||
+					highDisturbanceFilter.enabled ||
+					onlineMounting.enabled
+				)
 		if (anyPrePoseEnabled) {
 			hmdGuardResetClean = false
 			val wasStabilizing = hmdRecenterGuard.isStabilizing
@@ -600,9 +701,19 @@ class IkHeadingManager(
 			}
 			if (!mounting.isActive &&
 				proportions.captureState != PhysicsProportionsCalibrator.CaptureState.CAPTURING &&
-				!setupCapturing
+				!setupCapturing &&
+				activeCalibKind == null
 			) {
 				return
+			}
+		}
+
+		val calibKind = activeCalibKind
+		if (calibKind != null) {
+			if (calibStartNs == 0L) calibStartNs = nowNs
+			if (nowNs - calibStartNs >= maxCalibDurationNsForTest) {
+				triggerAutoStopCalibration(calibKind)
+				setupCapturing = firstTimeSetup.isCapturing
 			}
 		}
 
@@ -622,7 +733,7 @@ class IkHeadingManager(
 			} else {
 				mounting.onTrackingPausedOrHmdOutage()
 			}
-		} else {
+		} else if (sharkMaster) {
 			if (anyPrePoseEnabled && !hmdStabilizing && !pausedByAutoBone && !pausedByMounting && !setupCapturing) {
 				val polarityChangedMask = trackerAccelPolarityMonitor.updateFromSkeleton(skeleton, nowNs)
 				if (polarityChangedMask != 0) {
@@ -765,7 +876,7 @@ class IkHeadingManager(
 	 */
 	@JvmOverloads
 	fun applyAutoHeadingDownstream(nowNs: Long = System.nanoTime()) {
-		if (!autoHeading.enabled && !highDisturbanceFilter.enabled && !onlineMounting.enabled) {
+		if (!sharkMasterEnabled || (!autoHeading.enabled && !highDisturbanceFilter.enabled && !onlineMounting.enabled)) {
 			return
 		}
 		val stabilizing = hmdRecenterGuard.isStabilizing
@@ -803,14 +914,14 @@ class IkHeadingManager(
 
 	@JvmOverloads
 	fun applySpineIk(nowNs: Long = System.nanoTime()) {
-		if (skeleton.getPauseTracking()) return
+		if (!sharkMasterEnabled || skeleton.getPauseTracking()) return
 		analyticalSpine.update(nowNs)
 	}
 
-	fun isSpineIkActive(): Boolean = analyticalSpine.isActive
+	fun isSpineIkActive(): Boolean = sharkMasterEnabled && analyticalSpine.isActive
 
 	/** True only when [applySpineIk] modified spine bones on the latest tick (skips redundant 2nd constraint walk when idle). */
-	fun didSpineIkModifyBones(): Boolean = analyticalSpine.didModifyBonesLastTick
+	fun didSpineIkModifyBones(): Boolean = sharkMasterEnabled && analyticalSpine.didModifyBonesLastTick
 
 	fun writeActiveSpineDeltasTo(buf: ByteBuffer) {
 		analyticalSpine.writeSolvedDeltasTo(buf)
@@ -868,6 +979,7 @@ class IkHeadingManager(
 		highDisturbanceFilter.reset()
 		analyticalSpine.reset()
 		mounting.clearLastResult()
+		mountRecMeta = EMPTY_REC_META
 		mountingResetGen++
 		onlineMounting.reset()
 		clearSavedMountingOffsets()
@@ -893,11 +1005,13 @@ class IkHeadingManager(
 		analyticalSpine.reset()
 		if (clearMountingResult) {
 			if (mounting.isActive) {
+				if (activeCalibKind == "mounting") stopAndFlushAutoCalib()
 				mounting.cancel()
 				pausedByMounting = false
 				syncCalibrationPause()
 			}
 			mounting.clearLastResult()
+			mountRecMeta = EMPTY_REC_META
 		}
 		mountingResetGen++
 		onlineMounting.reset()
@@ -908,7 +1022,7 @@ class IkHeadingManager(
 	private fun clearSavedMountingOffsets() {
 		val cur = configManager.config
 		if (cur.savedMountingOffsetsDeg.isNotEmpty() || cur.savedMountingTimestampMs != 0L) {
-			configManager.update { cfg ->
+			updateConfig { cfg ->
 				cfg.savedMountingOffsetsDeg.clear()
 				cfg.savedMountingTimestampMs = 0L
 			}
@@ -955,8 +1069,9 @@ class IkHeadingManager(
 		onlineMountingEnabled: Boolean? = null,
 		seatedDriftEnabled: Boolean? = null,
 		backgroundReferenceEstimatorEnabled: Boolean? = null,
+		sharkEnabled: Boolean? = null,
 	): IkStatusSnapshot {
-		val updated = configManager.update { cfg ->
+		val updated = updateConfig { cfg ->
 			if (autoHeadingEnabled != null) cfg.autoHeadingEnabled = autoHeadingEnabled
 			if (strapAdaptationEnabled != null) cfg.strapAdaptationEnabled = strapAdaptationEnabled
 			if (rigidSpineIkEnabled != null) cfg.rigidSpineIkEnabled = rigidSpineIkEnabled
@@ -970,6 +1085,7 @@ class IkHeadingManager(
 			if (backgroundReferenceEstimatorEnabled != null) {
 				cfg.backgroundReferenceEstimatorEnabled = backgroundReferenceEstimatorEnabled
 			}
+			if (sharkEnabled != null) cfg.sharkEnabled = sharkEnabled
 		}
 		applyConfigToModules(updated)
 		return forceRefreshSnapshot()
@@ -979,57 +1095,207 @@ class IkHeadingManager(
 		strapResetGen++
 		trackerPositionEstimator.resetCold(skeleton)
 		backgroundReferenceEstimator.onStrapColdReset()
-		configManager.update { cfg ->
+		updateConfig { cfg ->
 			cfg.savedStrapOffsets.clear()
 			cfg.savedStrapTimestampMs = 0L
 		}
 		return forceRefreshSnapshot()
 	}
 
+	private fun cancelOtherCalibrations(except: String? = null) {
+		if (except != "mounting" && mounting.isActive) {
+			mounting.cancel()
+			pausedByMounting = false
+		}
+		if (except != "proportions" && proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+			proportions.cancelCapture()
+			pausedByAutoBone = false
+		}
+		if (except != "setup" && !firstTimeSetup.isIdle) {
+			firstTimeSetup.cancel()
+			pausedByAutoBone = false
+		}
+	}
+
+	fun resetAllLearnedState(): IkStatusSnapshot {
+		stopAndFlushAutoCalib()
+		cancelOtherCalibrations()
+		proportions.cancelCapture()
+		firstTimeSetup.cancel()
+		pausedByAutoBone = false
+		pausedByMounting = false
+		syncCalibrationPause()
+		propRecMeta = EMPTY_REC_META
+		mountRecMeta = EMPTY_REC_META
+		setupRecMeta = EMPTY_REC_META
+		strapResetGen++
+		mountingResetGen++
+		updateConfig { cfg ->
+			cfg.savedStrapTimestampMs = 0L
+			cfg.savedStrapOffsets.clear()
+			cfg.savedMountingTimestampMs = 0L
+			cfg.savedMountingOffsetsDeg.clear()
+		}
+		liveSwapDismissed = false
+		lastSwapDispatchNs = 0L
+		trackerPositionEstimator.resetCold(skeleton)
+		trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+		autoHeading.onFullReset()
+		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
+		backgroundReferenceEstimator.onFullReset()
+		onlineMounting.reset()
+		highDisturbanceFilter.reset()
+		analyticalSpine.resetAllIncludingStandingHeight()
+		sessionShiftDetector.resetSession()
+		liveSwapMonitor.reset()
+		hmdRecenterGuard.reset()
+		trackerAccelPolarityMonitor.reset()
+		forEachLiveTracker { it.resetAccelPolarity() }
+		mounting.clearLastResult()
+		return forceRefreshSnapshot()
+	}
+
+	fun buildSupportSummary(): String {
+		val cfg = configManager.config
+		val vrCfg = skeleton.humanPoseManager.server?.configManager?.vrConfig
+		val rawFt = vrCfg?.filters?.type ?: "unknown"
+		val filterType = if (rawFt == "none" || rawFt == "smoothing" || rawFt == "prediction" || rawFt == "unknown") rawFt else "other"
+		val filterAmount = String.format(Locale.US, "%.2f", vrCfg?.filters?.amount ?: 0f)
+		val yawSmooth = String.format(Locale.US, "%.2f", vrCfg?.resetsConfig?.yawResetSmoothTime ?: 0f)
+		val filterWarn = computeFilteringWarning()
+		val imus = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
+		val activeImus = imus.count { it != null && it.status.sendData }
+		val fb = skeleton.highRateRecorder.fallbackTrackersOverride ?: skeleton.humanPoseManager.server?.allTrackers
+		val head = skeleton.headTracker?.takeIf { it.status.sendData }
+		val lHand = HighRateRecorder.resolveControllerTracker(skeleton, true, skeleton.rightHandTracker, fb)
+		val rHand = HighRateRecorder.resolveControllerTracker(skeleton, false, lHand, fb)
+		fun modelOf(tr: Tracker?) = if (tr == null) "none" else HighRateRecorder.classifyDeviceModel(tr.displayName, tr.name, tr.device?.name, tr.device?.manufacturer)
+		val bgSnap = backgroundReferenceEstimator.getSnapshot()
+		val bgState = if (!bgSnap.enabled) {
+			"OFF"
+		} else if (bgSnap.valid) {
+			"VALID"
+		} else if (bgSnap.running) {
+			"WARMING"
+		} else {
+			"IDLE"
+		}
+		val safeServerVersion = HighRateRecorder.serverVersion.trim().let { raw ->
+			if (raw.isEmpty()) {
+				"unknown"
+			} else {
+				buildString(raw.length) {
+					for (ch in raw) {
+						append(if (ch.code in 0x20..0x7E) ch else '_')
+					}
+				}
+			}
+		}
+		val quarantined = Integer.bitCount(trackerAccelPolarityMonitor.accelTrustedMask.inv() and 0x1FF)
+		return buildString(1024) {
+			appendLine("SHARK Support Summary")
+			appendLine("serverVersion=$safeServerVersion recorderVersion=${HighRateRecorder.RECORDER_VERSION} osFamily=${HighRateRecorder.classifyOsFamily()}")
+			appendLine("settings: sharkEnabled=${cfg.sharkEnabled} autoHeading=${cfg.autoHeadingEnabled} strapAdapt=${cfg.strapAdaptationEnabled} spineIk=${cfg.rigidSpineIkEnabled} k9Guard=${cfg.poseDisagreementGuardEnabled} onlineMount=${cfg.onlineMountingEnabled} seatedDrift=${cfg.seatedDriftEnabled} bgRef=${cfg.backgroundReferenceEstimatorEnabled} lowImpact=${cfg.lowImpactScheduling} stayAligned=${vrCfg?.stayAlignedConfig?.enabled ?: false}")
+			appendLine("filtering: type=$filterType amount=$filterAmount yawResetSmoothTime=$yawSmooth warning=$filterWarn")
+			appendLine("topology: activeImus=$activeImus hmd=${modelOf(head)} leftController=${modelOf(lHand)} rightController=${modelOf(rHand)}")
+			appendLine("imuTrackers:")
+			for (i in 0 until HighRateRecorder.N_IMU) {
+				val tr = imus[i]?.takeIf { it.status.sendData } ?: continue
+				val dev = tr.device
+				val proto = (dev as? UDPDevice)?.protocolVersion ?: 0
+				appendLine("  slot=$i role=${HighRateRecorder.IMU_NAMES[i]} trackerId=${resolveAnonymizedTrackerId(tr)} connClass=${HighRateRecorder.classifyConnectionClass(dev)} imuType=${tr.imuType?.name ?: "UNKNOWN"} magStatus=${tr.magStatus.name} boardClass=${HighRateRecorder.classifyBoardClass(dev?.boardType)} fw=${HighRateRecorder.sanitizeFirmwareVersion(dev?.firmwareVersion)} proto=$proto trackerNum=${tr.trackerNum}")
+			}
+			append("status: ahOperational=${shouldPauseStockStayAligned()} bgRefState=$bgState shiftDetected=${sessionShiftDetector.snapshot().shiftDetected} swapDetected=${liveSwapMonitor.activeAlert != null && !liveSwapDismissed} accelPolarityQuarantined=$quarantined filteringWarning=$filterWarn")
+		}
+	}
+
+	private fun toCalibRecMeta(info: HighRateRecorder.CalibRecordingInfo?, autoStopped: Boolean): CalibRecMeta = if (info == null && !autoStopped) EMPTY_REC_META else CalibRecMeta(info?.path, info?.fileName, info?.bytes ?: 0L, autoStopped)
+
+	private fun startAutoCalibTracking(kind: String) {
+		stopAndFlushAutoCalib()
+		when (kind) {
+			"proportions" -> propRecMeta = EMPTY_REC_META
+			"mounting" -> mountRecMeta = EMPTY_REC_META
+			"setup" -> setupRecMeta = EMPTY_REC_META
+		}
+		activeCalibKind = kind
+		calibStartNs = 0L
+		val dirOverride = autoCalibDirOverrideForTest
+		if (skeleton.humanPoseManager.server != null || dirOverride != null) {
+			skeleton.highRateRecorder.startCalibRecording(kind, dirOverride ?: skeleton.highRateRecorder.outputDir)
+		}
+	}
+
+	private fun stopAndFlushAutoCalib(): HighRateRecorder.CalibRecordingInfo? {
+		activeCalibKind = null
+		calibStartNs = 0L
+		return skeleton.highRateRecorder.stopCalibRecording()
+	}
+
+	private fun triggerAutoStopCalibration(kind: String) {
+		try {
+			when (kind) {
+				"proportions" -> stopProportionsInternal(autoStopped = true)
+				"mounting" -> stopMountingInternal(autoStopped = true)
+				"setup" -> stopFirstTimeSetupInternal(autoStopped = true)
+				else -> stopAndFlushAutoCalib()
+			}
+			forceRefreshSnapshot()
+		} catch (t: Throwable) {
+			LogManager.severe("[IkHeadingManager] Auto-stop calibration ($kind) failed: ${t.message}")
+			runCatching { stopAndFlushAutoCalib() }
+			pausedByAutoBone = false
+			pausedByMounting = false
+			syncCalibrationPause()
+		}
+	}
+
+	private fun stopProportionsInternal(autoStopped: Boolean) {
+		if (proportions.captureState != PhysicsProportionsCalibrator.CaptureState.CAPTURING) return
+		val recInfo = stopAndFlushAutoCalib()
+		propRecMeta = toCalibRecMeta(recInfo, autoStopped)
+		try {
+			// Ignore stale pre-reset legTweaks.floorLevel (from uncalibrated feet); VR floor is 0.0 (matches FirstTimeSetupCalibrator)
+			val floorY = 0.0
+			var learnedLegCount = 0
+			val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
+				DoubleArray(6).also { dst ->
+					val useLearned = (e in 2..5) &&
+						(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
+					if (useLearned) {
+						trackerPositionEstimator.copyEdgeU(e, dst)
+						learnedLegCount++
+					} else {
+						trackerPositionEstimator.copyEdgePrior(e, dst)
+					}
+				}
+			}
+			proportions.stopAndSolve(
+				hpm = skeleton.humanPoseManager,
+				yFloorM = floorY,
+				uNomPriors = uNom,
+				usingLearnedU = (learnedLegCount == 4),
+			)
+		} finally {
+			setPausedForAutoBone(false)
+		}
+	}
+
 	@JvmOverloads
 	fun handleProportionsAction(action: String, applyMounting: Boolean = true): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
-				if (mounting.isActive) {
-					mounting.cancel()
-					pausedByMounting = false
-				}
-				if (!firstTimeSetup.isIdle) {
-					firstTimeSetup.cancel()
-				}
+				cancelOtherCalibrations("proportions")
 				setPausedForAutoBone(true)
 				proportions.startCapture()
+				startAutoCalibTracking("proportions")
 			}
 
-			"stop" -> {
-				try {
-					// Ignore stale pre-reset legTweaks.floorLevel (from uncalibrated feet); VR floor is 0.0 (matches FirstTimeSetupCalibrator)
-					val floorY = 0.0
-					var learnedLegCount = 0
-					val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
-						DoubleArray(6).also { dst ->
-							val useLearned = (e in 2..5) &&
-								(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
-							if (useLearned) {
-								trackerPositionEstimator.copyEdgeU(e, dst)
-								learnedLegCount++
-							} else {
-								trackerPositionEstimator.copyEdgePrior(e, dst)
-							}
-						}
-					}
-					proportions.stopAndSolve(
-						hpm = skeleton.humanPoseManager,
-						yFloorM = floorY,
-						uNomPriors = uNom,
-						usingLearnedU = (learnedLegCount == 4),
-					)
-				} finally {
-					setPausedForAutoBone(false)
-				}
-			}
+			"stop" -> stopProportionsInternal(autoStopped = false)
 
 			"cancel" -> {
+				stopAndFlushAutoCalib()
+				propRecMeta = EMPTY_REC_META
 				proportions.cancelCapture()
 				setPausedForAutoBone(false)
 				sessionShiftDetector.onUnpauseTracking()
@@ -1040,6 +1306,7 @@ class IkHeadingManager(
 				val warmStart = prop?.solvedStrapWarmStart
 				val hadMount = prop?.mountingAvailable == true
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
+					propRecMeta = EMPTY_REC_META
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 					if (applyMounting && hadMount) {
@@ -1059,7 +1326,7 @@ class IkHeadingManager(
 			}
 
 			"dismiss" -> {
-				configManager.update { it.proportionsPromptDismissed = true }
+				updateConfig { it.proportionsPromptDismissed = true }
 			}
 		}
 		return forceRefreshSnapshot()
@@ -1073,50 +1340,51 @@ class IkHeadingManager(
 		return forceRefreshSnapshot()
 	}
 
+	private fun stopMountingInternal(autoStopped: Boolean) {
+		if (!mounting.isActive) return
+		val recInfo = stopAndFlushAutoCalib()
+		mountRecMeta = toCalibRecMeta(recInfo, autoStopped)
+		var appliedValid = false
+		val outcome = try {
+			val res = mounting.stopAndApply(skeleton, trackerPositionEstimator)
+			if (res.valid) {
+				// Reset SHARK modules strictly BEFORE unpausing calibration so no pre-reset tick
+				// or worker wake runs between apply and reset, and BgRef records the mount split cleanly.
+				onMountingReset(clearMountingResult = false, yawResetIncluded = true)
+				sessionShiftDetector.markCalibratedThisSession()
+				appliedValid = true
+			}
+			res
+		} finally {
+			pausedByMounting = false
+			syncCalibrationPause()
+			if (!appliedValid) {
+				sessionShiftDetector.onUnpauseTracking()
+			}
+		}
+		if (outcome.valid) {
+			val warmStart = outcome.solvedStrapWarmStart
+			if (warmStart != null && warmStart.isNotEmpty()) {
+				persistWarmStartOffsetsAsync()
+			}
+		}
+	}
+
 	fun handleMountingAction(action: String): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
-				if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
-					proportions.cancelCapture()
-					pausedByAutoBone = false
-				}
-				if (!firstTimeSetup.isIdle) {
-					firstTimeSetup.cancel()
-					pausedByAutoBone = false
-				}
+				cancelOtherCalibrations("mounting")
 				pausedByMounting = true
 				syncCalibrationPause()
 				mounting.start()
+				startAutoCalibTracking("mounting")
 			}
 
-			"stop" -> {
-				var appliedValid = false
-				val outcome = try {
-					val res = mounting.stopAndApply(skeleton, trackerPositionEstimator)
-					if (res.valid) {
-						// Reset SHARK modules strictly BEFORE unpausing calibration so no pre-reset tick
-						// or worker wake runs between apply and reset, and BgRef records the mount split cleanly.
-						onMountingReset(clearMountingResult = false, yawResetIncluded = true)
-						sessionShiftDetector.markCalibratedThisSession()
-						appliedValid = true
-					}
-					res
-				} finally {
-					pausedByMounting = false
-					syncCalibrationPause()
-					if (!appliedValid) {
-						sessionShiftDetector.onUnpauseTracking()
-					}
-				}
-				if (outcome.valid) {
-					val warmStart = outcome.solvedStrapWarmStart
-					if (warmStart != null && warmStart.isNotEmpty()) {
-						persistWarmStartOffsetsAsync()
-					}
-				}
-			}
+			"stop" -> stopMountingInternal(autoStopped = false)
 
 			"cancel" -> {
+				stopAndFlushAutoCalib()
+				mountRecMeta = EMPTY_REC_META
 				mounting.cancel()
 				pausedByMounting = false
 				syncCalibrationPause()
@@ -1124,6 +1392,17 @@ class IkHeadingManager(
 			}
 		}
 		return forceRefreshSnapshot()
+	}
+
+	private fun stopFirstTimeSetupInternal(autoStopped: Boolean) {
+		if (!firstTimeSetup.isCapturing) return
+		val recInfo = stopAndFlushAutoCalib()
+		setupRecMeta = toCalibRecMeta(recInfo, autoStopped)
+		try {
+			firstTimeSetup.stopAndSolve(skeleton, trackerPositionEstimator)
+		} finally {
+			setPausedForAutoBone(false)
+		}
 	}
 
 	@JvmOverloads
@@ -1134,26 +1413,17 @@ class IkHeadingManager(
 	): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
-				if (mounting.isActive) {
-					mounting.cancel()
-					pausedByMounting = false
-				}
-				if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
-					proportions.cancelCapture()
-				}
+				cancelOtherCalibrations("setup")
 				setPausedForAutoBone(true)
 				firstTimeSetup.start(skeleton)
+				startAutoCalibTracking("setup")
 			}
 
-			"stop" -> {
-				try {
-					firstTimeSetup.stopAndSolve(skeleton, trackerPositionEstimator)
-				} finally {
-					setPausedForAutoBone(false)
-				}
-			}
+			"stop" -> stopFirstTimeSetupInternal(autoStopped = false)
 
 			"cancel" -> {
+				stopAndFlushAutoCalib()
+				setupRecMeta = EMPTY_REC_META
 				firstTimeSetup.cancel()
 				setPausedForAutoBone(false)
 				sessionShiftDetector.onUnpauseTracking()
@@ -1178,6 +1448,7 @@ class IkHeadingManager(
 						backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 					},
 				)
+				if (firstTimeSetup.isIdle) setupRecMeta = EMPTY_REC_META
 			}
 		}
 		return forceRefreshSnapshot()
@@ -1238,6 +1509,7 @@ class IkHeadingManager(
 	}
 
 	fun shutdown() {
+		stopAndFlushAutoCalib()
 		mounting.cancel()
 		proportions.cancelCapture()
 		firstTimeSetup.shutdown()
@@ -1307,6 +1579,9 @@ class IkHeadingManager(
 		val shiftSnap = sessionShiftDetector.snapshot()
 		val swapAlert = liveSwapMonitor.activeAlert
 		val swapPrim = swapAlert?.primary
+		val prm = propRecMeta
+		val mrm = mountRecMeta
+		val srm = setupRecMeta
 		return IkStatusSnapshot(
 			schemaVersion = 1,
 			serverVersion = HighRateRecorder.serverVersion,
@@ -1323,6 +1598,7 @@ class IkHeadingManager(
 				onlineMountingEnabled = cfg.onlineMountingEnabled,
 				seatedDriftEnabled = cfg.seatedDriftEnabled,
 				backgroundReferenceEstimatorEnabled = cfg.backgroundReferenceEstimatorEnabled,
+				sharkEnabled = cfg.sharkEnabled,
 			),
 			autoHeading = ahSnap,
 			trackerPositionEstimator = stSnap,
@@ -1358,6 +1634,10 @@ class IkHeadingManager(
 				readyToSolve = propSnap.readyToSolve,
 				proposal = propSnap.proposal,
 				errorMessage = propSnap.errorMessage,
+				savedRecordingPath = prm.path,
+				savedRecordingName = prm.name,
+				savedRecordingBytes = prm.bytes,
+				autoStoppedAtLimit = prm.autoStopped,
 			),
 			recorder = RecorderView(
 				recording = rec.isRecording,
@@ -1365,7 +1645,7 @@ class IkHeadingManager(
 				framesWritten = rec.getFramesWritten(),
 				lastFileName = rec.getLastFileName(),
 			),
-			mounting = mounting.snapshot(),
+			mounting = mounting.snapshot().copy(savedRecordingPath = mrm.path, savedRecordingName = mrm.name, savedRecordingBytes = mrm.bytes, autoStoppedAtLimit = mrm.autoStopped),
 			onlineMounting = run {
 				val offs = onlineMounting.offsetsDeg
 				val maxDeg = onlineMounting.maxOffsetDeg()
@@ -1409,7 +1689,7 @@ class IkHeadingManager(
 				treeGapScore = swapAlert?.treeGapScore ?: 0.0,
 				candidates = swapAlert?.candidates ?: emptyList(),
 			),
-			firstTimeSetup = firstTimeSetup.snapshot(skeleton),
+			firstTimeSetup = firstTimeSetup.snapshot(skeleton).copy(savedRecordingPath = srm.path, savedRecordingName = srm.name, savedRecordingBytes = srm.bytes, autoStoppedAtLimit = srm.autoStopped),
 			backgroundReference = backgroundReferenceEstimator.getSnapshot(),
 			filteringWarning = computeFilteringWarning(),
 		)

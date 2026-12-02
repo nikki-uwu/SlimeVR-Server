@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLocalization } from '@fluent/react';
 import { RpcMessage, SkeletonConfigRequestT } from 'solarxr-protocol';
 import { BaseModal } from '@/components/commons/BaseModal';
@@ -6,8 +6,9 @@ import { Typography } from '@/components/commons/Typography';
 import { Button } from '@/components/commons/Button';
 import { CheckboxInternal } from '@/components/commons/Checkbox';
 import { ProgressBar } from '@/components/commons/ProgressBar';
-import { useSmartTracking } from '@/hooks/smart-tracking';
+import { fmtNum, useSmartTracking } from '@/hooks/smart-tracking';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
+import { CalibRecordingSavedBanner } from './CalibRecordingSavedBanner';
 
 export function PhysicsProportionsModal({
   isOpen,
@@ -21,12 +22,37 @@ export function PhysicsProportionsModal({
   const { sendRPCPacket } = useWebsocketAPI();
   const [busy, setBusy] = useState(false);
   const [applyMounting, setApplyMounting] = useState(true);
+  const prevCaptureStateRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const hasStatus = status !== null;
+  const captureState = status?.proportions.captureState ?? 'IDLE';
+  const proposal = status?.proportions.proposal ?? null;
+  const mountAvail = Boolean(proposal?.mountingAvailable);
+
+  // Sync applyMounting on entry to SOLVED (including 5:00 SSE auto-stop)
+  useEffect(() => {
+    if (!hasStatus) return;
+    if (captureState === 'SOLVED') {
+      if (proposal && prevCaptureStateRef.current !== 'SOLVED') {
+        setApplyMounting(mountAvail);
+        prevCaptureStateRef.current = 'SOLVED';
+      }
+    } else {
+      prevCaptureStateRef.current = captureState;
+    }
+  }, [hasStatus, captureState, proposal, mountAvail]);
 
   if (!status) return null;
 
   const { proportions } = status;
-  const captureState = proportions.captureState;
-  const proposal = proportions.proposal;
 
   const handleClose = async () => {
     if (captureState === 'CAPTURING') {
@@ -39,8 +65,9 @@ export function PhysicsProportionsModal({
     setBusy(true);
     try {
       if (action === 'apply') {
-        const mountOpt = Boolean(proposal?.mountingAvailable) && applyMounting;
+        const mountOpt = mountAvail && applyMounting;
         await proportionsAction('apply', mountOpt);
+        if (!mountedRef.current) return;
         sendRPCPacket(
           RpcMessage.SkeletonConfigRequest,
           new SkeletonConfigRequestT()
@@ -48,6 +75,7 @@ export function PhysicsProportionsModal({
         onClose();
       } else {
         const next = await proportionsAction(action);
+        if (!mountedRef.current) return;
         if (action === 'stop') {
           setApplyMounting(
             Boolean(next?.proportions?.proposal?.mountingAvailable ?? true)
@@ -55,18 +83,22 @@ export function PhysicsProportionsModal({
         }
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
-  const captureProgress = Math.min(1, proportions.elapsedSec / 25.0);
+  const elapsedSafe = Number.isFinite(proportions.elapsedSec)
+    ? proportions.elapsedSec
+    : 0;
+  const captureProgress = Math.min(1, Math.max(0, elapsedSafe / 25.0));
   const propEyeCm = proposal
     ? (proposal.eyeHeightCm ?? proposal.hmdHeightCm)
     : 0;
   const propFullCm = proposal
     ? (proposal.estimatedFullHeightCm ?? propEyeCm / 0.936)
     : 0;
-  const mountAvail = Boolean(proposal?.mountingAvailable);
   const mountCount = proposal?.mountingAppliedCount ?? 0;
   const mountTotal = proposal?.mountingTotalCount ?? 0;
 
@@ -123,11 +155,17 @@ export function PhysicsProportionsModal({
 
         {captureState === 'CAPTURING' && (
           <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-status-critical">
-              <span className="w-2.5 h-2.5 rounded-full bg-status-critical animate-pulse" />
-              <Typography color="text-status-critical" bold>
-                {`Capturing · ${proportions.elapsedSec.toFixed(1)}s (${proportions.frameCount} frames)`}
-              </Typography>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-status-critical">
+                <span className="w-2.5 h-2.5 rounded-full bg-status-critical animate-pulse" />
+                <Typography color="text-status-critical" bold>
+                  {`Capturing | ${fmtNum(proportions.elapsedSec, 1, '0.0')}s / 5:00 (${proportions.frameCount} frames)`}
+                </Typography>
+              </div>
+              <span className="inline-flex items-center gap-1.5 text-standard-bold text-status-critical bg-status-critical bg-opacity-15 rounded-md px-2 py-0.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-status-critical animate-pulse" />
+                {l10n.getString('home-smart_tracking-calib_rec-auto_badge')}
+              </span>
             </div>
             <ProgressBar
               progress={captureProgress}
@@ -171,13 +209,20 @@ export function PhysicsProportionsModal({
                   {proposal.ok ? 'Calibration ready' : proposal.message}
                 </Typography>
                 <Typography color="secondary">
-                  {`Eye Height: ${propEyeCm.toFixed(1)} cm · Est. Full Height: ${propFullCm.toFixed(1)} cm`}
+                  {`Eye Height: ${fmtNum(propEyeCm, 1)} cm | Est. Full Height: ${fmtNum(propFullCm, 1)} cm`}
                 </Typography>
               </div>
               <Typography color="secondary">
-                {`Foot slide: ${proposal.footSlideOldCm.toFixed(2)} cm -> ${proposal.footSlideNewCm.toFixed(2)} cm`}
+                {`Foot slide: ${fmtNum(proposal.footSlideOldCm, 2)} cm -> ${fmtNum(proposal.footSlideNewCm, 2)} cm`}
               </Typography>
             </div>
+
+            <CalibRecordingSavedBanner
+              name={proportions.savedRecordingName}
+              path={proportions.savedRecordingPath}
+              bytes={proportions.savedRecordingBytes}
+              autoStoppedAtLimit={proportions.autoStoppedAtLimit}
+            />
 
             {proposal.floorMismatchDetected && (
               <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-40 rounded-md px-3 py-2">
@@ -268,6 +313,12 @@ export function PhysicsProportionsModal({
               {proportions.errorMessage ||
                 'Calibration failed - please try again.'}
             </Typography>
+            <CalibRecordingSavedBanner
+              name={proportions.savedRecordingName}
+              path={proportions.savedRecordingPath}
+              bytes={proportions.savedRecordingBytes}
+              autoStoppedAtLimit={proportions.autoStoppedAtLimit}
+            />
             <div className="flex justify-end gap-2">
               <Button
                 variant="tertiary"

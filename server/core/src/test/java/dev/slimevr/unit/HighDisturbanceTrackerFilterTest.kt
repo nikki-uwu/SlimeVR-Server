@@ -1233,6 +1233,9 @@ class HighDisturbanceTrackerFilterTest {
 		val hpm = HumanPoseManager(tList, NIKKI_OFFSETS)
 		val skel = HumanSkeleton(hpm, tList)
 		val mgr = skel.ikHeadingManager
+		assertFalse(mgr.highDisturbanceFilter.enabled, "K9 filter must default OFF on fresh IkHeadingConfig")
+		mgr.updateConfigPatch(poseDisagreementGuardEnabled = true)
+		assertTrue(mgr.highDisturbanceFilter.enabled)
 		var nowNs = 20_000_000_000L
 
 		repeat(200) {

@@ -35,6 +35,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `POST /api/ik/setup`               `{"action":"start"|"stop"|"cancel"|"apply","applyMounting"?:boolean,"applySwaps"?:boolean}`
  *   - `POST /api/ik/alerts/dismiss`      `{"target":"shift"|"swap"|"all"}`
  *   - `POST /api/ik/alerts/fix-swap`     `{}`
+ *   - `POST /api/ik/reset-learned`       Reset all SHARK learned state (keeps user toggles & tracker IDs)
+ *   - `GET  /api/ik/support-summary`     Sanitized pure-ASCII support summary JSON `{"summary": "..."}`
  * Threading precondition: [taskDispatcher] MUST marshal mutating actions (such as
  * `/api/ik/mounting`, `/api/ik/proportions/calibrate`, `/api/ik/setup`, and `/api/ik/strap/reset`)
  * onto the `VRServer` pose thread whenever `HumanSkeleton.updatePose()` is active, because
@@ -107,6 +109,8 @@ class IkSidebandServer @JvmOverloads constructor(
 			srv.createContext("/api/ik/setup") { ex -> handleSetup(ex) }
 			srv.createContext("/api/ik/alerts/dismiss") { ex -> handleAlertsDismiss(ex) }
 			srv.createContext("/api/ik/alerts/fix-swap") { ex -> handleAlertsFixSwap(ex) }
+			srv.createContext("/api/ik/reset-learned") { ex -> handleResetLearned(ex) }
+			srv.createContext("/api/ik/support-summary") { ex -> handleSupportSummary(ex) }
 			srv.start()
 			server = srv
 			LogManager.info("[IkSideband] Listening strictly on http://127.0.0.1:${srv.address.port}")
@@ -346,8 +350,9 @@ class IkSidebandServer @JvmOverloads constructor(
 			val om = optBool(body, "onlineMountingEnabled")
 			val sd = optBool(body, "seatedDriftEnabled")
 			val bg = optBool(body, "backgroundReferenceEstimatorEnabled")
+			val sh = optBool(body, "sharkEnabled")
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd, bg)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd, bg, sh)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
@@ -527,6 +532,29 @@ class IkSidebandServer @JvmOverloads constructor(
 		} finally {
 			safeClose(ex)
 		}
+	}
+
+	private fun handleSimpleDispatch(ex: HttpExchange, method: String, timeoutMs: Long, block: () -> Any) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals(method, ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			sendJson(ex, 200, runOnServerThread(timeoutMs, block))
+		} catch (e: Exception) {
+			handleDispatchException(ex, e, fallbackStatus = 500)
+		} finally {
+			safeClose(ex)
+		}
+	}
+
+	private fun handleResetLearned(ex: HttpExchange) = handleSimpleDispatch(ex, "POST", calibrationDispatchTimeoutMs) {
+		managerProvider().resetAllLearnedState()
+	}
+
+	private fun handleSupportSummary(ex: HttpExchange) = handleSimpleDispatch(ex, "GET", dispatchTimeoutMs) {
+		mapOf("summary" to managerProvider().buildSupportSummary())
 	}
 
 	private fun handleRoot(ex: HttpExchange) {

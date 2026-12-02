@@ -15,6 +15,7 @@ import { ProgressBar } from '@/components/commons/ProgressBar';
 import { CheckIcon } from '@/components/commons/icon/CheckIcon';
 import { WarningIcon } from '@/components/commons/icon/WarningIcon';
 import { SparkleIcon } from '@/components/commons/icon/SparkleIcon';
+import { CalibRecordingSavedBanner } from '@/components/home/CalibRecordingSavedBanner';
 import {
   fmtNum,
   fmtSignedNum,
@@ -496,7 +497,7 @@ export function FirstTimeSetupPage() {
 
               {/* Live capture status panel */}
               <div className="bg-background-70 rounded-md p-4 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span
                       className={classNames(
@@ -520,20 +521,30 @@ export function FirstTimeSetupPage() {
                     </Typography>
                   </div>
                   {isCapturing && (
-                    <span
-                      className={classNames(
-                        'text-standard-bold rounded-md px-2 py-0.5',
-                        fts?.standLocked
-                          ? 'bg-status-success bg-opacity-20 text-status-success'
-                          : 'bg-status-warning bg-opacity-20 text-status-warning'
-                      )}
-                    >
-                      {fts?.standLocked
-                        ? l10n.getString('first_time_setup-step_3-stand_locked')
-                        : l10n.getString(
-                            'first_time_setup-step_3-stand_waiting'
-                          )}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 text-standard-bold text-status-critical bg-status-critical bg-opacity-15 rounded-md px-2 py-0.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-status-critical animate-pulse" />
+                        {l10n.getString(
+                          'home-smart_tracking-calib_rec-auto_badge'
+                        )}
+                      </span>
+                      <span
+                        className={classNames(
+                          'text-standard-bold rounded-md px-2 py-0.5',
+                          fts?.standLocked
+                            ? 'bg-status-success bg-opacity-20 text-status-success'
+                            : 'bg-status-warning bg-opacity-20 text-status-warning'
+                        )}
+                      >
+                        {fts?.standLocked
+                          ? l10n.getString(
+                              'first_time_setup-step_3-stand_locked'
+                            )
+                          : l10n.getString(
+                              'first_time_setup-step_3-stand_waiting'
+                            )}
+                      </span>
+                    </div>
                   )}
                 </div>
 
@@ -577,6 +588,15 @@ export function FirstTimeSetupPage() {
                       l10n.getString('first_time_setup-step_3-error_default')}
                   </Typography>
                 </div>
+              )}
+
+              {!isCapturing && (isError || Boolean(actionError)) && (
+                <CalibRecordingSavedBanner
+                  name={fts?.savedRecordingName}
+                  path={fts?.savedRecordingPath}
+                  bytes={fts?.savedRecordingBytes}
+                  autoStoppedAtLimit={fts?.autoStoppedAtLimit}
+                />
               )}
             </div>
           </div>
@@ -646,6 +666,13 @@ export function FirstTimeSetupPage() {
                   <Typography>{summary.message}</Typography>
                 </div>
               )}
+
+              <CalibRecordingSavedBanner
+                name={fts?.savedRecordingName}
+                path={fts?.savedRecordingPath}
+                bytes={fts?.savedRecordingBytes}
+                autoStoppedAtLimit={fts?.autoStoppedAtLimit}
+              />
 
               {/* Summary grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

@@ -76,6 +76,10 @@ class ContinuousMountingCalibrator {
 		val totalConnected: Int,
 		val perTracker: List<TrackerMountStatus>,
 		val lastResult: MountingResult?,
+		val savedRecordingPath: String? = null,
+		val savedRecordingName: String? = null,
+		val savedRecordingBytes: Long = 0L,
+		val autoStoppedAtLimit: Boolean = false,
 	)
 
 	data class SolveOutcome(
@@ -114,7 +118,7 @@ class ContinuousMountingCalibrator {
 		const val HEARTBEAT_INTERVAL_NS = 40_000_000L // 25 Hz quiet heartbeat
 		const val SAMPLE_INTERVAL_NS = MIN_SAMPLE_INTERVAL_NS
 		const val INITIAL_CAPTURE_CAP = 2048
-		const val MAX_CAPTURE_FRAMES = 36_000 // 3 min @ 200 Hz
+		const val MAX_CAPTURE_FRAMES = IkCaptureBuffer.DEFAULT_MAX_FRAMES
 		const val MIN_PEAK_TILT_DEG = 15.0
 		const val MIN_PLANARITY = 3.0
 		const val ACTIVE_TILT_DEG = 3.0
@@ -3831,6 +3835,8 @@ class ContinuousMountingCalibrator {
 	// Preallocated tick scratch (0 heap allocs during tickFromSkeleton)
 	private val trackerScratch = arrayOfNulls<Tracker>(NUM_TRACKERS)
 	private val captureHelper = IkSkeletonCaptureHelper(NUM_TRACKERS)
+	private var directSampleStride: Int = 1
+	private var directSampleIndex: Long = 0L
 
 	// Live O(1) incremental bout-isolated squat & walk telemetry during CAPTURING
 	private var squatPeakDeg: Double = 0.0
@@ -3861,6 +3867,8 @@ class ContinuousMountingCalibrator {
 	@Volatile
 	var lastResult: MountingResult? = null
 		private set
+
+	private var lastOutcome: SolveOutcome? = null
 
 	val bufferedFrameCount: Int
 		get() = capBuf.count + standCount
@@ -3910,16 +3918,20 @@ class ContinuousMountingCalibrator {
 	private fun clearCaptureBuffers() {
 		releaseStandBuffers()
 		capBuf.release()
+		directSampleStride = 1
+		directSampleIndex = 0L
 	}
 
 	@Synchronized
 	fun clearLastResult() {
 		lastResult = null
+		lastOutcome = null
 	}
 
 	@Synchronized
 	fun syncAppliedResult(result: MountingResult) {
 		lastResult = result
+		lastOutcome = null
 	}
 
 	@Synchronized
@@ -3928,6 +3940,7 @@ class ContinuousMountingCalibrator {
 		ensureStandBuffers()
 		capBuf.ensureAllocated()
 		lastResult = null
+		lastOutcome = null
 		state = State.SETTLING
 		startNs = nowNs
 		standingStartNs = 0L
@@ -3949,6 +3962,7 @@ class ContinuousMountingCalibrator {
 		state = State.IDLE
 		standLocked = false
 		lastElapsedSec = 0.0
+		lastOutcome = null
 		captureHelper.resetTiming()
 		resetLiveTelemetry()
 		LogManager.info("[ContinuousMount] Cancelled; buffers cleared")
@@ -4164,7 +4178,7 @@ class ContinuousMountingCalibrator {
 			handPosR3.fill(0f)
 			false
 		}
-		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, hasL, handPosL3, hasR, handPosR3)
+		ingestSamplePrimitive(tSec, connectedMask, qRaw9x4, aRaw9x3, hmdPos3, hmdRot4, hasL, handPosL3, hasR, handPosR3, isDirect = true)
 	}
 
 	private fun ingestSamplePrimitive(
@@ -4178,6 +4192,7 @@ class ContinuousMountingCalibrator {
 		handPosL3: FloatArray,
 		hasR: Boolean,
 		handPosR3: FloatArray,
+		isDirect: Boolean = false,
 	) {
 		if (state == State.STANDING) {
 			if (connectedMask == 0) return
@@ -4382,7 +4397,7 @@ class ContinuousMountingCalibrator {
 		}
 
 		if (state == State.CAPTURING) {
-			appendCaptureFrame(tSec, connectedMask, qRaw, aRaw, hmdPos, hmdRot, hasL, handPosL3, hasR, handPosR3)
+			appendCaptureFrame(tSec, connectedMask, qRaw, aRaw, hmdPos, hmdRot, hasL, handPosL3, hasR, handPosR3, isDirect)
 		}
 	}
 
@@ -4397,8 +4412,20 @@ class ContinuousMountingCalibrator {
 		handPosL3: FloatArray,
 		hasR: Boolean,
 		handPosR3: FloatArray,
+		isDirect: Boolean = false,
 	) {
-		if (capBuf.count >= MAX_CAPTURE_FRAMES) return
+		if (isDirect) {
+			val seq = directSampleIndex++
+			if (directSampleStride > 1 && (seq and (directSampleStride - 1).toLong()) != 0L) return
+			if (capBuf.count >= MAX_CAPTURE_FRAMES) {
+				capBuf.compactHalfInPlace()
+				directSampleStride = min(1024, directSampleStride shl 1)
+				if ((seq and (directSampleStride - 1).toLong()) != 0L) return
+			}
+		} else if (capBuf.count >= MAX_CAPTURE_FRAMES) {
+			capBuf.compactHalfInPlace()
+			captureHelper.doubleSampleInterval()
+		}
 		capBuf.appendBitmask(tSec, connectedMask, hmdPos, hmdRot, qRaw, aRaw, hasL, handPosL3, hasR, handPosR3)
 		updateLiveTelemetry(tSec, connectedMask, qRaw, hmdPos, hmdRot)
 	}
@@ -4506,6 +4533,8 @@ class ContinuousMountingCalibrator {
 				tmpHandR,
 			)
 		}
+		directSampleStride = 1
+		directSampleIndex = capBuf.count.toLong()
 		releaseStandBuffers()
 		LogManager.info(
 			"[ContinuousMount] Stand locked ($sampleCount samples, promoted=$promotedCount, hmdYaw=${String.format("%.1f", hmdYawStandRad * RAD_TO_DEG)} deg, yStand=${String.format("%.2f", yStandM)} m) -> CAPTURING",
@@ -4655,6 +4684,20 @@ class ContinuousMountingCalibrator {
 		}
 	}
 
+	private fun invalidOutcome(
+		res: MountingResult,
+		standLocked: Boolean = false,
+		qStand: Array<Quaternion> = Array(NUM_TRACKERS) { Quaternion.IDENTITY },
+		hyStand: Double = 0.0,
+		conn: BooleanArray = BooleanArray(NUM_TRACKERS),
+	): SolveOutcome = SolveOutcome(
+		valid = false, standLocked = standLocked, qRawStand = qStand, hmdYawStandRad = hyStand,
+		phiRad = DoubleArray(NUM_TRACKERS), peakTiltDeg = DoubleArray(NUM_TRACKERS),
+		planarity = DoubleArray(NUM_TRACKERS), confident = BooleanArray(NUM_TRACKERS),
+		connected = conn, mermaidRefined = false, mermaidDeltaDeg = DoubleArray(NUM_TRACKERS),
+		walkFwdSamples = 0, result = res,
+	)
+
 	/**
 	 * Stops capture, runs zero-phase `Continuous_TiltSVD` (+ `zpSVF4` Mermaid-Legs / non-squat walk fallback),
 	 * clears all buffers immediately, and returns the full [SolveOutcome] without mutating any skeleton.
@@ -4678,6 +4721,9 @@ class ContinuousMountingCalibrator {
 		lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
 		hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
 	): SolveOutcome {
+		if (state == State.IDLE) {
+			return lastOutcome ?: invalidOutcome(lastResult ?: MountingResult(0, 0, emptyList(), false, "Auto-Mount is not active"))
+		}
 		val wasLocked = standLocked
 		val nCap = capBuf.count
 		val tArr = capBuf.tSec
@@ -4717,21 +4763,7 @@ class ContinuousMountingCalibrator {
 			)
 			lastResult = res
 			resetLiveTelemetry()
-			return SolveOutcome(
-				valid = false,
-				standLocked = wasLocked,
-				qRawStand = qStandCopy,
-				hmdYawStandRad = hyStand,
-				phiRad = DoubleArray(NUM_TRACKERS),
-				peakTiltDeg = DoubleArray(NUM_TRACKERS),
-				planarity = DoubleArray(NUM_TRACKERS),
-				confident = BooleanArray(NUM_TRACKERS),
-				connected = connCopy,
-				mermaidRefined = false,
-				mermaidDeltaDeg = DoubleArray(NUM_TRACKERS),
-				walkFwdSamples = 0,
-				result = res,
-			)
+			return invalidOutcome(res, wasLocked, qStandCopy, hyStand, connCopy).also { lastOutcome = it }
 		}
 
 		val outcome = solveFromCapturedArrays(
@@ -4771,6 +4803,7 @@ class ContinuousMountingCalibrator {
 			computeStrapWarmStart = true,
 		)
 		lastResult = outcome.result
+		lastOutcome = outcome
 		resetLiveTelemetry()
 		return outcome
 	}
@@ -4786,6 +4819,9 @@ class ContinuousMountingCalibrator {
 		skeleton: HumanSkeleton,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
 	): SolveOutcome {
+		if (state == State.IDLE) {
+			return lastOutcome ?: invalidOutcome(lastResult ?: MountingResult(0, 0, emptyList(), false, "Auto-Mount is not active"))
+		}
 		val hpm = skeleton.humanPoseManager
 		val headShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble()
 		val neckLength = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble()

@@ -1254,6 +1254,12 @@ class OnlineTrackerPositionEstimator(
 	var lastSnapshot: StrapSnapshot = buildSnapshot()
 		private set
 
+	internal fun refreshSnapshot(): StrapSnapshot {
+		val snap = buildSnapshot()
+		lastSnapshot = snap
+		return snap
+	}
+
 	init {
 		setNominalPriors(
 			upperChestLen = 0.16,

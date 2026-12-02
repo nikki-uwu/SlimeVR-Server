@@ -1519,13 +1519,15 @@ class MountingResetFixesTest {
 		try {
 			// 1. clearTrackersMounting logs "mounting" reset event in HighRateRecorder *_resets.jsonl
 			val recFile = skel.highRateRecorder.startRecording(tmpDir.toFile())
+			skel.clearTrackersMounting("ClearMounting")
 			skel.clearTrackersMounting("TestClearMount")
 			skel.highRateRecorder.stopRecording()
 			val resetsFile = File(recFile.parentFile, recFile.name.removeSuffix(".slimebin") + "_resets.jsonl")
 			assertTrue(resetsFile.exists(), "Resets JSONL must exist at ${resetsFile.path}")
 			val jsonl = resetsFile.readText()
-			assertTrue(jsonl.contains("\"type\":\"mounting\""), "clearTrackersMounting must log type=mounting, got: $jsonl")
-			assertTrue(jsonl.contains("\"source\":\"TestClearMount\""), "clearTrackersMounting must log source, got: $jsonl")
+			assertTrue(jsonl.contains("\"type\":\"mounting\",\"source\":\"ClearMounting\""), "clearTrackersMounting must log allowlisted source, got: $jsonl")
+			assertTrue(jsonl.contains("\"type\":\"mounting\",\"source\":\"Other\""), "Unknown reset source must be scrubbed to Other, got: $jsonl")
+			assertFalse(jsonl.contains("TestClearMount"), "Unknown reset source must not leak into _resets.jsonl, got: $jsonl")
 
 			// 2. IkHeadingManager.onMountingReset cancels active mounting capture and clears calibration pause
 			mgr.handleMountingAction("start")

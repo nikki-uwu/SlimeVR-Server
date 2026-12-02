@@ -1027,9 +1027,20 @@ class OvernightUnifiedIntegrationTest {
 		val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("alerts_test.yml"), startBackgroundWorker = false)
 
 		try {
-			// 1. filteringWarning toggles cleanly based on filteringHandler state when server == null
+			// 1. Fresh FiltersConfig defaults to OFF (none / 0.0f) and filteringWarning toggles cleanly when prediction is enabled
+			val defaultFilterCfg = FiltersConfig()
+			assertEquals("none", defaultFilterCfg.type)
+			assertEquals(0.0f, defaultFilterCfg.amount)
 			assertFalse(mgr.forceRefreshSnapshot().filteringWarning)
-			imus[2].filteringHandler.readFilteringConfig(FiltersConfig(), Quaternion.IDENTITY)
+			imus[2].filteringHandler.readFilteringConfig(defaultFilterCfg, Quaternion.IDENTITY)
+			assertFalse(mgr.forceRefreshSnapshot().filteringWarning)
+			imus[2].filteringHandler.readFilteringConfig(
+				FiltersConfig().apply {
+					type = "prediction"
+					amount = 0.2f
+				},
+				Quaternion.IDENTITY,
+			)
 			assertTrue(mgr.forceRefreshSnapshot().filteringWarning)
 			imus[2].filteringHandler.readFilteringConfig(FiltersConfig().apply { type = "none" }, Quaternion.IDENTITY)
 			assertFalse(mgr.forceRefreshSnapshot().filteringWarning)

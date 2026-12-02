@@ -2,10 +2,13 @@ package dev.slimevr.tracking.processor.skeleton
 
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
+import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
+import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.udp.BoardType
 import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
@@ -17,8 +20,10 @@ import java.io.FileOutputStream
 import java.io.FileWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Paths
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -31,21 +36,52 @@ import java.util.concurrent.atomic.AtomicInteger
  * `HumanSkeleton.updatePose()` with ZERO heap allocation and ZERO disk I/O on the
  * 1000 Hz `VRServer` thread:
  *   - Pre-allocated pool of 512 little-endian 776-byte `ByteBuffer`s (`freePool` <-> `writeQueue`).
- *   - Background daemon thread (`HighRateRecorder-IO`) polls `RECORD_ACTIVE` (or `RECORD_START`)
- *     every 250 ms and streams records to `rec_YYYY-MM-DD_HHMMSS.slimebin` + `.meta.json` +
- *     `_resets.jsonl`.
+ *   - Single background daemon thread (`HighRateRecorder-IO`) streams records concurrently to
+ *     independent manual (`rec_...`) and calibration (`autocalib_...`) sinks with 2 s flushes.
  *   - Event-driven capture: emits whenever ANY tracked IMU or native device has a new
  *     `Tracker.lastDataTickNs`, throttled only to a 5 ms (200 Hz) minimum interval so
  *     staggered packets across 9 trackers never produce duplicate 1000 Hz bloat (~9.3 MB/min).
  */
 class HighRateRecorder(
 	private val skeleton: HumanSkeleton,
-	val outputDir: File = resolveOutputDir(),
+	val outputDir: File = resolveOutputDirForSkeleton(skeleton),
 	autoWatchTrigger: Boolean = (skeleton.humanPoseManager.server != null),
 ) {
+	data class CalibRecordingInfo(val path: String, val fileName: String, val bytes: Long)
+
+	private class RecordingSink {
+		@Volatile
+		var active: Boolean = false
+
+		@Volatile
+		var binFile: File? = null
+
+		@Volatile
+		var metaFile: File? = null
+
+		@Volatile
+		var resetsFile: File? = null
+
+		@Volatile
+		var lastCompletedFileName: String? = null
+
+		@Volatile
+		var framesWritten: Long = 0L
+
+		@Volatile
+		var startNs: Long = 0L
+
+		var binOut: BufferedOutputStream? = null
+		var resetsOut: BufferedWriter? = null
+		var startWallMs: Long = 0L
+		var startDroppedFrames: Int = 0
+		var lastFlushNs: Long = 0L
+	}
+
 	companion object {
 		const val MAGIC = "SLIMEHR1"
 		const val FORMAT_VERSION = 1
+		const val RECORDER_VERSION = "SHARK-HRR-v1"
 		const val HEADER_BYTES = 32
 		const val RECORD_BYTES = 776
 		const val N_NATIVE = 3
@@ -55,6 +91,7 @@ class HighRateRecorder(
 		private const val POOL_SIZE = 512
 		private const val IO_BUF_BYTES = 65536
 		private const val TRIGGER_POLL_MS = 250L
+		private const val FLUSH_INTERVAL_NS = 2_000_000_000L
 
 		/** Minimum spacing between emitted binary frames (5 ms = 200 Hz cap). */
 		const val MIN_EMIT_INTERVAL_NS = 5_000_000L
@@ -65,13 +102,109 @@ class HighRateRecorder(
 		const val ENV_RECORDER_DIR = "SLIMEVR_RECORDER_DIR"
 		val DEFAULT_OUTPUT_DIR = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate")
 
-		/**
-		 * Resolves the recorder output directory from [envValue] (defaults to
-		 * `SLIMEVR_RECORDER_DIR`), falling back to [DEFAULT_OUTPUT_DIR] when unset or blank.
-		 */
+		private val SEMVER_REGEX = Regex("^v?(\\d+\\.\\d+\\.\\d+)$")
+		private val RESET_SOURCE_ALLOWLIST = setOf("WebSocketAPI", "TapDetection", "ContinuousAutoMount", "PhysicsProportionsV2", "ClearMounting", "TrackerServer", "Keybinding", "WebSocketVRBridge", "ProtobufBridge")
+		private val RESET_TYPE_ALLOWLIST = setOf("full", "yaw", "mounting")
+		private val FILTER_TYPE_ALLOWLIST = setOf("none", "smoothing", "prediction", "unknown")
+
+		/** Resolves the recorder output directory from [envValue], falling back to [DEFAULT_OUTPUT_DIR]. */
 		fun resolveOutputDir(envValue: String? = System.getenv(ENV_RECORDER_DIR)): File {
 			val trimmed = envValue?.trim()
 			return if (!trimmed.isNullOrEmpty()) File(trimmed) else DEFAULT_OUTPUT_DIR
+		}
+
+		fun resolveOutputDirForSkeleton(skeleton: HumanSkeleton, envValue: String? = System.getenv(ENV_RECORDER_DIR)): File {
+			val trimmed = envValue?.trim()
+			if (!trimmed.isNullOrEmpty()) return File(trimmed)
+			if (DEFAULT_OUTPUT_DIR.exists()) return DEFAULT_OUTPUT_DIR
+			val vrCfgPath = skeleton.humanPoseManager.server?.configManager?.configPath
+			if (!vrCfgPath.isNullOrBlank()) {
+				Paths.get(vrCfgPath).toAbsolutePath().parent?.let { return it.resolve("recordings").toFile() }
+			}
+			return File("recordings").absoluteFile
+		}
+
+		private fun defaultOsName(): String? = if (System.getProperty("java.vendor")?.contains("Android", ignoreCase = true) == true) "Android" else System.getProperty("os.name")
+
+		fun classifyOsFamily(osName: String? = defaultOsName()): String {
+			val s = osName?.trim()?.lowercase(Locale.ROOT) ?: return "Other"
+			return when {
+				s.contains("android") -> "Android"
+				s.contains("win") -> "Windows"
+				s.contains("mac") || s.contains("darwin") || s.contains("os x") -> "macOS"
+				s.contains("linux") -> "Linux"
+				else -> "Other"
+			}
+		}
+
+		fun classifyDeviceModel(vararg rawHints: String?): String {
+			val sb = StringBuilder(64)
+			for (hint in rawHints) {
+				if (hint.isNullOrBlank()) continue
+				if (sb.isNotEmpty()) sb.append(' ')
+				for (ch in hint) sb.append(if (ch == '_' || ch == '-') ' ' else ch.lowercaseChar())
+			}
+			if (sb.isEmpty()) return "Custom / Unknown"
+			val s = sb.toString()
+			return when {
+				s.contains("quest pro") || s.contains("questpro") -> "Quest Pro"
+				s.contains("quest 3s") || s.contains("quest3s") -> "Quest 3S"
+				s.contains("quest 3") || s.contains("quest3") -> "Quest 3"
+				s.contains("quest 2") || s.contains("quest2") -> "Quest 2"
+				s.contains("valve index") || s.contains("indexhmd") || s.contains("index hmd") -> "Valve Index"
+				s.contains("steam frame") || s.contains("steamframe") -> "Steam Frame"
+				s.contains("pico 4") || s.contains("pico4") -> "Pico 4"
+				s.contains("bigscreen beyond") || s.contains("bigscreen") -> "Bigscreen Beyond"
+				s.contains("vive pro") || s.contains("vivepro") -> "Vive Pro"
+				s.contains("htc vive") || (s.contains("htc") && s.contains("vive")) -> "HTC Vive"
+				s.contains("psvr2") || s.contains("psvr 2") || s.contains("playstation vr2") -> "PSVR2"
+				s.contains("steam link") || s.contains("steamlink") -> "Steam Link"
+				s.contains("virtual desktop") || s.contains("virtualdesktop") -> "Virtual Desktop"
+				s.contains("alvr") -> "ALVR"
+				else -> "Custom / Unknown"
+			}
+		}
+
+		fun classifyBoardClass(boardType: BoardType?): String = when (boardType) {
+			BoardType.SLIMEVR, BoardType.SLIMEVR_LEGACY, BoardType.SLIMEVR_DEV, BoardType.SLIMEVR_V1_2, BoardType.SLIMEVR_BUTTERFLY, BoardType.SLIMEVR_BUTTERFLY_DEV, BoardType.GLOVE_IMU_SLIMEVR_DEV -> "Official SlimeVR"
+			else -> "Custom"
+		}
+
+		fun classifyConnectionClass(dev: Device?): String {
+			if (dev == null) return "Other"
+			if (dev.javaClass.simpleName.contains("Serial", ignoreCase = true)) return "Serial"
+			return when (dev.origin) {
+				DeviceOrigin.UDP -> "UDP"
+				DeviceOrigin.HID -> "HID"
+				DeviceOrigin.STEAMVR -> "OpenVR"
+				DeviceOrigin.OSC, DeviceOrigin.VRCHAT, DeviceOrigin.VMC -> "OSC"
+				DeviceOrigin.SOLARXR, DeviceOrigin.WEBSOCKET -> "Virtual"
+			}
+		}
+
+		fun sanitizeFirmwareVersion(raw: String?): String {
+			if (raw.isNullOrBlank()) return "Unknown"
+			val trimmed = raw.trim()
+			return if (SEMVER_REGEX.matches(trimmed)) trimmed else "Custom"
+		}
+
+		fun sanitizeResetSource(raw: String?): String {
+			val trimmed = raw?.trim() ?: return "Other"
+			if (trimmed.startsWith("ProtobufBridge:")) return "ProtobufBridge"
+			return if (trimmed in RESET_SOURCE_ALLOWLIST) trimmed else "Other"
+		}
+
+		fun sanitizeResetType(raw: String?): String = if (raw != null && raw in RESET_TYPE_ALLOWLIST) raw else "other"
+
+		fun buildRawTrackerIdentityKey(tr: Tracker): String {
+			val hw = tr.device?.hardwareIdentifier?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
+			return "${tr.device?.origin?.name ?: "UNKNOWN"}:${hw ?: tr.name}#${tr.trackerNum}"
+		}
+
+		private fun sanitizeCalibKind(kind: String): String = when (kind.trim().lowercase(Locale.ROOT)) {
+			"proportions" -> "proportions"
+			"mounting" -> "mounting"
+			else -> "setup"
 		}
 
 		val NATIVE_NAMES = arrayOf("HEAD", "LEFT_HAND", "RIGHT_HAND")
@@ -228,9 +361,11 @@ class HighRateRecorder(
 	private val writeQueue = ArrayBlockingQueue<ByteBuffer>(POOL_SIZE)
 	private val resetQueue = ConcurrentLinkedQueue<String>()
 
+	private val manualSession = RecordingSink()
+	private val calibSession = RecordingSink()
+
 	@Volatile
-	var isRecording: Boolean = false
-		private set
+	private var anySessionActive: Boolean = false
 
 	@Volatile
 	private var apiRecordingRequested: Boolean = false
@@ -239,22 +374,26 @@ class HighRateRecorder(
 	private var shutdownRequested: Boolean = false
 
 	@Volatile
-	private var activeBinFile: File? = null
+	internal var trackerIdResolver: ((Tracker) -> String)? = null
 
-	@Volatile
-	private var lastCompletedFileName: String? = null
+	private val fallbackIdLock = Any()
+	private var fallbackIdSalt: String = ""
+	private val fallbackIdMap = LinkedHashMap<String, String>()
 
-	@Volatile
-	private var activeMetaFile: File? = null
+	val isRecording: Boolean
+		get() = manualSession.active
 
-	@Volatile
-	private var activeResetsFile: File? = null
+	val isCalibRecording: Boolean
+		get() = calibSession.active
 
 	val currentBinFile: File?
-		get() = activeBinFile
+		get() = manualSession.binFile
 
 	val currentMetaFile: File?
-		get() = activeMetaFile
+		get() = manualSession.metaFile
+
+	val currentCalibBinFile: File?
+		get() = calibSession.binFile
 
 	// VRServer-thread-only pre-allocated capture state (zero heap allocation per frame!)
 	private val prePosX = FloatArray(N_OUT_JOINTS)
@@ -266,16 +405,13 @@ class HighRateRecorder(
 	private var pendingUpdateMask: Int = 0
 	private var lastEmitNs: Long = 0L
 	private var seqNum: Int = 0
+
+	@Volatile
 	private var droppedFrames: Int = 0
+
+	@Volatile
 	private var forceNextFrame: Boolean = true
 	private val resetCounter = AtomicInteger(0)
-
-	// Writer-thread-only file handles & session stats
-	private var binOut: BufferedOutputStream? = null
-	private var resetsOut: BufferedWriter? = null
-	private var sessionFramesWritten: Long = 0L
-	private var sessionStartNs: Long = 0L
-	private var sessionStartWallMs: Long = 0L
 
 	private var ioThread: Thread? = null
 	private val sessionLock = Any()
@@ -312,7 +448,8 @@ class HighRateRecorder(
 		ioThread?.interrupt()
 		ioThread = null
 		synchronized(sessionLock) {
-			closeSessionLocked()
+			closeSinkLocked(manualSession)
+			closeSinkLocked(calibSession)
 		}
 	}
 
@@ -337,34 +474,25 @@ class HighRateRecorder(
 				if (nowMs - lastPollMs >= TRIGGER_POLL_MS) {
 					lastPollMs = nowMs
 					val wantRecord = apiRecordingRequested || triggerPresent()
-					if (wantRecord && !isRecording) {
+					if (wantRecord && !manualSession.active) {
 						synchronized(sessionLock) {
-							if (!isRecording) openSessionLocked(outputDir)
+							if (!manualSession.active) openSinkLocked(manualSession, outputDir, "rec")
 						}
-					} else if (!wantRecord && isRecording) {
+					} else if (!wantRecord && manualSession.active) {
 						synchronized(sessionLock) {
-							if (isRecording) closeSessionLocked()
+							if (manualSession.active) closeSinkLocked(manualSession)
 						}
 					}
 				}
 
-				if (isRecording) {
+				if (anySessionActive) {
 					val buf = writeQueue.poll(20L, TimeUnit.MILLISECONDS)
-					if (buf != null) {
-						synchronized(sessionLock) {
-							writeBufferLocked(buf)
-							// Drain any additional queued frames in a single burst
-							var next = writeQueue.poll()
-							while (next != null) {
-								writeBufferLocked(next)
-								next = writeQueue.poll()
-							}
-							drainResetsLocked()
+					synchronized(sessionLock) {
+						if (buf != null) {
+							writeBufferToActiveSinksLocked(buf)
 						}
-					} else {
-						synchronized(sessionLock) {
-							drainResetsLocked()
-						}
+						drainQueuesLocked()
+						maybeFlushActiveSinksLocked(System.nanoTime())
 					}
 				} else {
 					Thread.sleep(50L)
@@ -374,7 +502,8 @@ class HighRateRecorder(
 			} catch (e: Throwable) {
 				LogManager.severe("[HighRateRecorder] Writer loop error: ${e.message}")
 				synchronized(sessionLock) {
-					closeSessionLocked()
+					closeSinkLocked(manualSession)
+					closeSinkLocked(calibSession)
 				}
 				try {
 					Thread.sleep(500L)
@@ -384,7 +513,8 @@ class HighRateRecorder(
 			}
 		}
 		synchronized(sessionLock) {
-			closeSessionLocked()
+			closeSinkLocked(manualSession)
+			closeSinkLocked(calibSession)
 		}
 	}
 
@@ -393,19 +523,17 @@ class HighRateRecorder(
 	 */
 	fun startSession(targetDir: File = outputDir): File {
 		synchronized(sessionLock) {
-			if (isRecording) closeSessionLocked()
-			openSessionLocked(targetDir)
-			return activeBinFile!!
+			if (manualSession.active) closeSinkLocked(manualSession)
+			openSinkLocked(manualSession, targetDir, "rec")
+			return manualSession.binFile!!
 		}
 	}
 
 	/**
-	 * Flushes all queued frames & resets and closes the active recording cleanly.
+	 * Flushes all queued frames & resets and closes the active manual recording cleanly.
 	 */
-	fun stopSession(): Long {
-		synchronized(sessionLock) {
-			return closeSessionLocked()
-		}
+	fun stopSession(): Long = synchronized(sessionLock) {
+		closeSinkLocked(manualSession)
 	}
 
 	/**
@@ -414,10 +542,10 @@ class HighRateRecorder(
 	fun startRecording(targetDir: File = outputDir): File {
 		synchronized(sessionLock) {
 			apiRecordingRequested = true
-			if (!isRecording) {
-				openSessionLocked(targetDir)
+			if (!manualSession.active) {
+				openSinkLocked(manualSession, targetDir, "rec")
 			}
-			return activeBinFile!!
+			return manualSession.binFile!!
 		}
 	}
 
@@ -432,165 +560,271 @@ class HighRateRecorder(
 				File(outputDir, "RECORD_START").delete()
 			} catch (_: Exception) {
 			}
-			return closeSessionLocked()
+			return closeSinkLocked(manualSession)
+		}
+	}
+
+	fun startCalibRecording(kind: String, targetDir: File = outputDir): File? = synchronized(sessionLock) {
+		try {
+			if (calibSession.active) closeSinkLocked(calibSession)
+			openSinkLocked(calibSession, targetDir, "autocalib_${sanitizeCalibKind(kind)}")
+			calibSession.binFile
+		} catch (e: Exception) {
+			LogManager.warning("[HighRateRecorder] Failed to start calibration recording: ${e.message}")
+			null
+		}
+	}
+
+	fun stopCalibRecording(): CalibRecordingInfo? {
+		synchronized(sessionLock) {
+			if (!calibSession.active) return null
+			val bin = calibSession.binFile
+			closeSinkLocked(calibSession)
+			return if (bin == null || !bin.isFile) null else CalibRecordingInfo(bin.absolutePath, bin.name, bin.length())
 		}
 	}
 
 	fun getElapsedSec(): Double {
-		if (!isRecording || sessionStartNs == 0L) return 0.0
-		return ((System.nanoTime() - sessionStartNs) * 1e-9).coerceAtLeast(0.0)
+		val startNs = manualSession.startNs
+		if (!manualSession.active || startNs == 0L) return 0.0
+		return ((System.nanoTime() - startNs) * 1e-9).coerceAtLeast(0.0)
 	}
 
-	fun getFramesWritten(): Long = sessionFramesWritten
+	fun getFramesWritten(): Long = manualSession.framesWritten
 
-	fun getLastFileName(): String? = activeBinFile?.name ?: lastCompletedFileName
+	fun getLastFileName(): String? = manualSession.binFile?.name ?: manualSession.lastCompletedFileName
 
-	private fun openSessionLocked(targetDir: File) {
+	private fun openSinkLocked(sink: RecordingSink, targetDir: File, prefix: String) {
+		val hadActiveSink = manualSession.active || calibSession.active
+		if (hadActiveSink) {
+			// Flush pre-open frames only into the already-active sink so none bleed into the new sink
+			drainQueuesLocked()
+		} else {
+			var stale = writeQueue.poll()
+			while (stale != null) {
+				freePool.offer(stale)
+				stale = writeQueue.poll()
+			}
+			resetQueue.clear()
+			lastSeenTickNs.fill(0L)
+			pendingUpdateMask = 0
+			lastEmitNs = 0L
+			seqNum = 0
+			droppedFrames = 0
+			resetCounter.set(0)
+		}
+
 		if (!targetDir.exists()) {
 			targetDir.mkdirs()
 		}
 		val stamp = LocalDateTime.now().format(FILE_TS_FMT)
-		var baseName = "rec_$stamp"
+		var baseName = "${prefix}_$stamp"
 		var suffix = 0
 		while (File(targetDir, "$baseName.slimebin").exists()) {
 			suffix++
-			baseName = "rec_${stamp}_$suffix"
+			baseName = "${prefix}_${stamp}_$suffix"
 		}
 
 		val binFile = File(targetDir, "$baseName.slimebin")
 		val metaFile = File(targetDir, "$baseName.meta.json")
 		val resetsFile = File(targetDir, "${baseName}_resets.jsonl")
 
-		// Clear stale buffers before opening
-		var stale = writeQueue.poll()
-		while (stale != null) {
-			freePool.offer(stale)
-			stale = writeQueue.poll()
+		var bos: BufferedOutputStream? = null
+		var rw: BufferedWriter? = null
+		try {
+			bos = BufferedOutputStream(FileOutputStream(binFile), IO_BUF_BYTES)
+			val hdr = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+			hdr.put(MAGIC.toByteArray(Charsets.US_ASCII))
+			hdr.putInt(FORMAT_VERSION)
+			hdr.putInt(RECORD_BYTES)
+			hdr.putInt(N_NATIVE)
+			hdr.putInt(N_IMU)
+			hdr.putInt(N_OUT_JOINTS)
+			hdr.putInt(0)
+			bos.write(hdr.array(), 0, HEADER_BYTES)
+			bos.flush()
+
+			rw = BufferedWriter(FileWriter(resetsFile, Charsets.UTF_8))
+
+			val nowNs = System.nanoTime()
+			sink.startNs = nowNs
+			sink.startWallMs = System.currentTimeMillis()
+			sink.framesWritten = 0L
+			sink.startDroppedFrames = droppedFrames
+			sink.lastFlushNs = nowNs
+			sink.binFile = binFile
+			sink.metaFile = metaFile
+			sink.resetsFile = resetsFile
+			sink.binOut = bos
+			sink.resetsOut = rw
+
+			writeMetadataJson(sink, metaFile, binFile.name, resetsFile.name, finished = false)
+		} catch (t: Throwable) {
+			runCatching { rw?.close() }
+			runCatching { bos?.close() }
+			sink.startNs = 0L
+			sink.binOut = null
+			sink.resetsOut = null
+			sink.binFile = null
+			sink.metaFile = null
+			sink.resetsFile = null
+			throw t
 		}
-		resetQueue.clear()
 
-		val bos = BufferedOutputStream(FileOutputStream(binFile), IO_BUF_BYTES)
-		val hdr = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-		hdr.put(MAGIC.toByteArray(Charsets.US_ASCII))
-		hdr.putInt(FORMAT_VERSION)
-		hdr.putInt(RECORD_BYTES)
-		hdr.putInt(N_NATIVE)
-		hdr.putInt(N_IMU)
-		hdr.putInt(N_OUT_JOINTS)
-		hdr.putInt(0)
-		bos.write(hdr.array(), 0, HEADER_BYTES)
-		bos.flush()
-
-		val rw = BufferedWriter(FileWriter(resetsFile, Charsets.UTF_8))
-
-		sessionStartNs = System.nanoTime()
-		sessionStartWallMs = System.currentTimeMillis()
-		sessionFramesWritten = 0L
-
-		// Reset VRServer capture counters
-		lastSeenTickNs.fill(0L)
-		pendingUpdateMask = 0
-		lastEmitNs = 0L
-		seqNum = 0
-		droppedFrames = 0
 		forceNextFrame = true
-		resetCounter.set(0)
-
-		activeBinFile = binFile
-		activeMetaFile = metaFile
-		activeResetsFile = resetsFile
-		binOut = bos
-		resetsOut = rw
-
-		writeMetadataJson(metaFile, binFile.name, resetsFile.name, finished = false)
-
-		isRecording = true
+		sink.active = true
+		anySessionActive = true
 		LogManager.info("[HighRateRecorder] Recording started: ${binFile.absolutePath}")
 	}
 
-	private fun writeBufferLocked(buf: ByteBuffer) {
-		val out = binOut
-		if (out != null) {
-			out.write(buf.array(), 0, RECORD_BYTES)
-			sessionFramesWritten++
+	private fun writeBufferToActiveSinksLocked(buf: ByteBuffer) {
+		try {
+			val arr = buf.array()
+			if (manualSession.active) {
+				manualSession.binOut?.let {
+					it.write(arr, 0, RECORD_BYTES)
+					manualSession.framesWritten++
+				}
+			}
+			if (calibSession.active) {
+				calibSession.binOut?.let {
+					it.write(arr, 0, RECORD_BYTES)
+					calibSession.framesWritten++
+				}
+			}
+		} finally {
+			freePool.offer(buf)
 		}
-		freePool.offer(buf)
 	}
 
 	private fun drainResetsLocked() {
-		val rw = resetsOut ?: return
+		val mOut = if (manualSession.active) manualSession.resetsOut else null
+		val cOut = if (calibSession.active) calibSession.resetsOut else null
+		if (mOut == null && cOut == null) return
 		var wroteAny = false
 		var line = resetQueue.poll()
 		while (line != null) {
-			rw.write(line)
-			rw.newLine()
+			if (mOut != null) {
+				mOut.write(line)
+				mOut.newLine()
+			}
+			if (cOut != null) {
+				cOut.write(line)
+				cOut.newLine()
+			}
 			wroteAny = true
 			line = resetQueue.poll()
 		}
-		if (wroteAny) rw.flush()
+		if (wroteAny) {
+			mOut?.flush()
+			cOut?.flush()
+		}
 	}
 
-	private fun closeSessionLocked(): Long {
-		val wasRecording = isRecording
-		isRecording = false
-
-		// Drain any final frames already queued before stopping
+	private fun drainQueuesLocked() {
 		var next = writeQueue.poll()
 		while (next != null) {
-			writeBufferLocked(next)
+			writeBufferToActiveSinksLocked(next)
 			next = writeQueue.poll()
 		}
 		drainResetsLocked()
+	}
 
-		val written = sessionFramesWritten
-		val durS = if (sessionStartNs > 0L) maxOf(1e-6, (System.nanoTime() - sessionStartNs) * 1e-9) else 0.0
+	private fun maybeFlushActiveSinksLocked(nowNs: Long) {
+		if (manualSession.active && nowNs - manualSession.lastFlushNs >= FLUSH_INTERVAL_NS) {
+			manualSession.binOut?.flush()
+			manualSession.resetsOut?.flush()
+			manualSession.lastFlushNs = nowNs
+		}
+		if (calibSession.active && nowNs - calibSession.lastFlushNs >= FLUSH_INTERVAL_NS) {
+			calibSession.binOut?.flush()
+			calibSession.resetsOut?.flush()
+			calibSession.lastFlushNs = nowNs
+		}
+	}
+
+	private fun closeSinkLocked(sink: RecordingSink): Long {
+		val wasActive = sink.active
+		if (wasActive) {
+			drainQueuesLocked()
+		}
+		sink.active = false
+		anySessionActive = manualSession.active || calibSession.active
+
+		val written = sink.framesWritten
+		val durS = if (sink.startNs > 0L) maxOf(1e-6, (System.nanoTime() - sink.startNs) * 1e-9) else 0.0
 		val effHz = if (durS > 0.0) written / durS else 0.0
+		val sinkDropped = (droppedFrames - sink.startDroppedFrames).coerceAtLeast(0)
 
 		try {
-			binOut?.flush()
-			binOut?.close()
+			sink.binOut?.flush()
+			sink.binOut?.close()
 		} catch (_: Throwable) {
 		}
-		binOut = null
+		sink.binOut = null
 
 		try {
-			resetsOut?.flush()
-			resetsOut?.close()
+			sink.resetsOut?.flush()
+			sink.resetsOut?.close()
 		} catch (_: Throwable) {
 		}
-		resetsOut = null
+		sink.resetsOut = null
 
-		val meta = activeMetaFile
-		val bin = activeBinFile
-		val resets = activeResetsFile
+		val meta = sink.metaFile
+		val bin = sink.binFile
+		val resets = sink.resetsFile
 		if (bin != null) {
-			lastCompletedFileName = bin.name
+			sink.lastCompletedFileName = bin.name
 		}
-		if (wasRecording && meta != null && bin != null && resets != null) {
+		if (wasActive && meta != null && bin != null && resets != null) {
 			try {
-				writeMetadataJson(meta, bin.name, resets.name, finished = true, framesWritten = written, durationS = durS, effectiveHz = effHz)
+				writeMetadataJson(
+					sink = sink,
+					metaFile = meta,
+					binName = bin.name,
+					resetsName = resets.name,
+					finished = true,
+					framesWritten = written,
+					droppedInSink = sinkDropped,
+					durationS = durS,
+					effectiveHz = effHz,
+				)
 			} catch (_: Throwable) {
 			}
 			LogManager.info(
 				"[HighRateRecorder] Recording stopped: %d frames, %.2f s, %.1f Hz (dropped=%d) -> %s"
-					.format(written, durS, effHz, droppedFrames, bin.absolutePath),
+					.format(Locale.US, written, durS, effHz, sinkDropped, bin.absolutePath),
 			)
 		}
-		return written
+		return if (wasActive) written else 0L
 	}
 
+	private fun resolveLocalFallbackTrackerId(tr: Tracker): String {
+		val rawKey = buildRawTrackerIdentityKey(tr)
+		synchronized(fallbackIdLock) {
+			val res = IkHeadingConfigManager.resolveOrAssignTrackerId(fallbackIdSalt, fallbackIdMap, rawKey)
+			fallbackIdSalt = res.salt
+			return res.id
+		}
+	}
+
+	private fun resolveTrackerId(tr: Tracker): String = trackerIdResolver?.invoke(tr) ?: resolveLocalFallbackTrackerId(tr)
+
 	private fun writeMetadataJson(
+		sink: RecordingSink,
 		metaFile: File,
 		binName: String,
 		resetsName: String,
 		finished: Boolean,
 		framesWritten: Long = 0L,
+		droppedInSink: Int = 0,
 		durationS: Double = 0.0,
 		effectiveHz: Double = 0.0,
 	) {
 		val hpm = skeleton.humanPoseManager
 		val vrCfg = hpm.server?.configManager?.vrConfig
-		val filterType = vrCfg?.filters?.type ?: "unknown"
+		val rawFilterType = vrCfg?.filters?.type ?: "unknown"
+		val filterType = if (rawFilterType in FILTER_TYPE_ALLOWLIST) rawFilterType else "other"
 		val filterAmount = vrCfg?.filters?.amount ?: 0f
 		val yawResetSmoothTime = vrCfg?.resetsConfig?.yawResetSmoothTime ?: 0f
 		val ltStrength = vrCfg?.legTweaks?.correctionStrength ?: 0.3f
@@ -599,19 +833,21 @@ class HighRateRecorder(
 		sb.append("{\n")
 		sb.append("  \"format\": \"").append(MAGIC).append("\",\n")
 		sb.append("  \"version\": ").append(FORMAT_VERSION).append(",\n")
+		sb.append("  \"recorderVersion\": \"").append(RECORDER_VERSION).append("\",\n")
+		sb.append("  \"osFamily\": \"").append(classifyOsFamily()).append("\",\n")
 		sb.append("  \"headerBytes\": ").append(HEADER_BYTES).append(",\n")
 		sb.append("  \"recordBytes\": ").append(RECORD_BYTES).append(",\n")
 		sb.append("  \"binFile\": \"").append(jsonEscape(binName)).append("\",\n")
 		sb.append("  \"resetsFile\": \"").append(jsonEscape(resetsName)).append("\",\n")
 		sb.append("  \"serverVersion\": \"").append(jsonEscape(serverVersion)).append("\",\n")
-		sb.append("  \"startWallMs\": ").append(sessionStartWallMs).append(",\n")
-		sb.append("  \"startNanoTime\": ").append(sessionStartNs).append(",\n")
+		sb.append("  \"startWallMs\": ").append(sink.startWallMs).append(",\n")
+		sb.append("  \"startNanoTime\": ").append(sink.startNs).append(",\n")
 		sb.append("  \"minEmitIntervalMs\": ").append(MIN_EMIT_INTERVAL_NS * 1e-6).append(",\n")
 		sb.append("  \"finished\": ").append(finished).append(",\n")
 		sb.append("  \"framesWritten\": ").append(framesWritten).append(",\n")
-		sb.append("  \"droppedFrames\": ").append(droppedFrames).append(",\n")
-		sb.append("  \"durationS\": ").append("%.6f".format(durationS)).append(",\n")
-		sb.append("  \"effectiveHz\": ").append("%.3f".format(effectiveHz)).append(",\n")
+		sb.append("  \"droppedFrames\": ").append(droppedInSink).append(",\n")
+		sb.append("  \"durationS\": ").append("%.6f".format(Locale.US, durationS)).append(",\n")
+		sb.append("  \"effectiveHz\": ").append("%.3f".format(Locale.US, effectiveHz)).append(",\n")
 
 		sb.append("  \"config\": {\n")
 		sb.append("    \"filterType\": \"").append(jsonEscape(filterType)).append("\",\n")
@@ -640,15 +876,20 @@ class HighRateRecorder(
 		sb.append("  },\n")
 
 		sb.append("  \"nativeDevices\": [\n")
-		val nativeTrackers = arrayOf(skeleton.headTracker, skeleton.leftHandTracker, skeleton.rightHandTracker)
+		val fallbackList = fallbackTrackersOverride ?: hpm.server?.allTrackers
+		val tLh = resolveControllerTracker(skeleton, wantLeft = true, exclude = skeleton.rightHandTracker, allTrackersOverride = fallbackList)
+		val tRh = resolveControllerTracker(skeleton, wantLeft = false, exclude = tLh, allTrackersOverride = fallbackList)
+		val nativeTrackers = arrayOf(skeleton.headTracker, tLh, tRh)
 		for (i in 0 until N_NATIVE) {
-			val tr = nativeTrackers[i]
+			val tr = nativeTrackers[i]?.takeIf { it.status.sendData }
+			val connected = tr != null
+			val hasPos = tr?.hasPosition == true
+			val deviceModel = if (tr == null) "" else classifyDeviceModel(tr.displayName, tr.name, tr.device?.name, tr.device?.manufacturer)
 			sb.append("    {\"slot\": ").append(i)
 				.append(", \"role\": \"").append(NATIVE_NAMES[i]).append("\"")
-				.append(", \"name\": \"").append(jsonEscape(tr?.name ?: "")).append("\"")
-				.append(", \"displayName\": \"").append(jsonEscape(tr?.displayName ?: "")).append("\"")
-				.append(", \"connected\": ").append(tr != null && tr.status.sendData)
-				.append(", \"hasPosition\": ").append(tr?.hasPosition ?: false)
+				.append(", \"connected\": ").append(connected)
+				.append(", \"hasPosition\": ").append(hasPos)
+				.append(", \"deviceModel\": \"").append(jsonEscape(deviceModel)).append("\"")
 				.append("}")
 			sb.append(if (i + 1 < N_NATIVE) ",\n" else "\n")
 		}
@@ -657,23 +898,34 @@ class HighRateRecorder(
 		sb.append("  \"imuTrackers\": [\n")
 		val imuTrackers = getImuTrackersSnapshot()
 		for (i in 0 until N_IMU) {
-			val tr = imuTrackers[i]
+			val tr = imuTrackers[i]?.takeIf { it.status.sendData }
+			val connected = tr != null
 			val dev = tr?.device
 			val udpDev = dev as? UDPDevice
+			val tid = if (tr != null) resolveTrackerId(tr) else ""
+			val connClass = if (tr != null) classifyConnectionClass(dev) else ""
+			val isImu = tr != null && tr.isImu()
+			val hasAcc = tr != null && tr.hasAcceleration
+			val protoVer = if (tr != null) (udpDev?.protocolVersion ?: 0) else 0
+			val imuType = tr?.imuType?.name ?: "UNKNOWN"
+			val magStatus = tr?.magStatus?.name ?: "NOT_SUPPORTED"
+			val boardClass = if (tr != null) classifyBoardClass(dev?.boardType) else "Custom"
+			val fwVer = if (tr != null) sanitizeFirmwareVersion(dev?.firmwareVersion) else "Unknown"
+			val trNum = tr?.trackerNum ?: -1
 			sb.append("    {\"slot\": ").append(i)
 				.append(", \"role\": \"").append(IMU_NAMES[i]).append("\"")
-				.append(", \"name\": \"").append(jsonEscape(tr?.name ?: "")).append("\"")
-				.append(", \"displayName\": \"").append(jsonEscape(tr?.displayName ?: "")).append("\"")
-				.append(", \"imuType\": \"").append(jsonEscape(tr?.imuType?.name ?: "")).append("\"")
-				.append(", \"deviceOrigin\": \"").append(jsonEscape(dev?.origin?.name ?: "")).append("\"")
-				.append(", \"protocolVersion\": ").append(udpDev?.protocolVersion ?: 0)
-				.append(", \"firmwareVersion\": \"").append(jsonEscape(dev?.firmwareVersion ?: "")).append("\"")
-				.append(", \"boardType\": \"").append(jsonEscape(dev?.boardType?.name ?: "")).append("\"")
-				.append(", \"mcuType\": \"").append(jsonEscape(dev?.mcuType?.name ?: "")).append("\"")
-				.append(", \"trackerNum\": ").append(tr?.trackerNum ?: -1)
-				.append(", \"hasAcceleration\": ").append(tr?.hasAcceleration ?: false)
-				.append(", \"magStatus\": \"").append(jsonEscape(tr?.magStatus?.name ?: "")).append("\"")
-				.append(", \"connected\": ").append(tr != null && tr.status.sendData)
+				.append(", \"trackerId\": \"").append(jsonEscape(tid)).append("\"")
+				.append(", \"name\": \"").append(jsonEscape(tid)).append("\"")
+				.append(", \"connected\": ").append(connected)
+				.append(", \"connectionClass\": \"").append(jsonEscape(connClass)).append("\"")
+				.append(", \"isImu\": ").append(isImu)
+				.append(", \"hasAcceleration\": ").append(hasAcc)
+				.append(", \"protocolVersion\": ").append(protoVer)
+				.append(", \"imuType\": \"").append(jsonEscape(imuType)).append("\"")
+				.append(", \"magStatus\": \"").append(jsonEscape(magStatus)).append("\"")
+				.append(", \"boardClass\": \"").append(jsonEscape(boardClass)).append("\"")
+				.append(", \"firmwareVersion\": \"").append(jsonEscape(fwVer)).append("\"")
+				.append(", \"trackerNum\": ").append(trNum)
 				.append("}")
 			sb.append(if (i + 1 < N_IMU) ",\n" else "\n")
 		}
@@ -707,13 +959,14 @@ class HighRateRecorder(
 	 */
 	fun onResetEvent(type: String, source: String?) {
 		val count = resetCounter.incrementAndGet()
-		if (!isRecording) return
+		if (!anySessionActive) return
 		forceNextFrame = true
 		val nowNs = System.nanoTime()
 		val wallMs = System.currentTimeMillis()
-		val src = jsonEscape(source ?: "")
+		val safeType = sanitizeResetType(type)
+		val safeSrc = sanitizeResetSource(source)
 		resetQueue.offer(
-			"{\"nanoTime\":$nowNs,\"wallMs\":$wallMs,\"resetCounter\":$count,\"type\":\"$type\",\"source\":\"$src\"}",
+			"{\"nanoTime\":$nowNs,\"wallMs\":$wallMs,\"resetCounter\":$count,\"type\":\"$safeType\",\"source\":\"$safeSrc\"}",
 		)
 	}
 
@@ -722,7 +975,7 @@ class HighRateRecorder(
 	 * Zero heap allocation! Single volatile boolean check when idle.
 	 */
 	fun capturePrePip() {
-		if (!isRecording) {
+		if (!anySessionActive) {
 			hasPreSnapshot = false
 			return
 		}
@@ -750,7 +1003,7 @@ class HighRateRecorder(
 	 * @param forceEmit When true, bypasses the 5 ms throttle and emits immediately.
 	 */
 	fun capturePostPose(nowNsOverride: Long? = null, forceEmit: Boolean = false): Boolean {
-		if (!isRecording) return false
+		if (!anySessionActive) return false
 
 		val nowNs = nowNsOverride ?: System.nanoTime()
 
@@ -892,7 +1145,8 @@ class HighRateRecorder(
 		} else {
 			// Synchronous flush path for unit tests when no background watcher thread is running
 			synchronized(sessionLock) {
-				writeBufferLocked(buf)
+				writeBufferToActiveSinksLocked(buf)
+				maybeFlushActiveSinksLocked(nowNs)
 			}
 		}
 		return true

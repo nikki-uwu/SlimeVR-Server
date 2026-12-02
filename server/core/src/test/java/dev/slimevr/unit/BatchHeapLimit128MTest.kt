@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
+import dev.slimevr.tracking.processor.ik.IkCaptureBuffer
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkMath
@@ -1194,7 +1195,13 @@ object BatchHeapLimit128MChildRunner {
 		}
 	}
 
-	private fun runFirstTimeSetupUnassignedStage(nFrames: Int) {
+	private fun runFirstTimeSetupUnassignedStage(
+		nFrames: Int,
+		dtS: Double = DT_S,
+		dtNs: Long = DT_NS,
+		maxBufferedFrames: Int = Int.MAX_VALUE,
+		minElapsedSec: Double = 0.0,
+	) {
 		val headT = makeHeadTracker()
 		val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
 		val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
@@ -1211,14 +1218,45 @@ object BatchHeapLimit128MChildRunner {
 		try {
 			setup.start(skel)
 			for (i in 0 until nFrames) {
-				val tSec = i * DT_S
+				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-				setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
+				setup.captureTickFromSkeleton(skel, t0Ns + i * dtNs)
+			}
+			val capSnap = setup.snapshot(skel)
+			require(capSnap.frameCount in 1..maxBufferedFrames) {
+				"FirstTimeSetup frameCount=${capSnap.frameCount} outside 1..$maxBufferedFrames"
+			}
+			if (nFrames > maxBufferedFrames) {
+				require(capSnap.frameCount >= maxBufferedFrames / 2) {
+					"FirstTimeSetup compacted frameCount=${capSnap.frameCount} too small for $nFrames ticks"
+				}
+			} else {
+				require(capSnap.frameCount == nFrames) {
+					"Expected $nFrames buffered frames before solve, got ${capSnap.frameCount}"
+				}
+			}
+			if (minElapsedSec > 0.0) {
+				require(capSnap.elapsedSec >= minElapsedSec) {
+					"FirstTimeSetup elapsedSec=${capSnap.elapsedSec} < $minElapsedSec (expected compaction over full window)"
+				}
 			}
 			val stopView = setup.stopAndSolve(skel, est)
 			val sum = stopView.summary ?: error("FirstTimeSetup stopAndSolve produced null summary: ${stopView.errorMessage}")
 			require(sum.ok) { "FirstTimeSetup unassigned solve failed: ${sum.message}" }
-			require(stopView.frameCount == nFrames) { "Expected $nFrames captured frames, got ${stopView.frameCount}" }
+			val expectedStopFrames = if (capSnap.frameCount > 16_000) (capSnap.frameCount + 1) / 2 else capSnap.frameCount
+			require(stopView.frameCount == expectedStopFrames) {
+				"Expected $expectedStopFrames post-solve frames, got ${stopView.frameCount}"
+			}
+			if (nFrames > maxBufferedFrames) {
+				require(stopView.frameCount in (maxBufferedFrames / 2)..maxBufferedFrames) {
+					"Compacted stopView.frameCount=${stopView.frameCount} outside ${maxBufferedFrames / 2}..$maxBufferedFrames"
+				}
+			}
+			if (minElapsedSec > 0.0) {
+				require(stopView.elapsedSec >= minElapsedSec) {
+					"FirstTimeSetup stopView.elapsedSec=${stopView.elapsedSec} < $minElapsedSec"
+				}
+			}
 			require(sum.unassignedDetectedCount == 9) { "Expected 9 unassigned IMUs, got ${sum.unassignedDetectedCount}" }
 			require(sum.lrConfident) { "Expected L/R confident (snrLr=${sum.snrLr})" }
 			require(sum.strapWarmStartReadyCount == 8 && sum.strapWarmStartTotalCount == 8) {
@@ -1315,7 +1353,12 @@ object BatchHeapLimit128MChildRunner {
 		}
 	}
 
-	private fun runAutoMountStage(nFrames: Int) {
+	private fun runAutoMountStage(
+		nFrames: Int,
+		dtS: Double = DT_S,
+		dtNs: Long = DT_NS,
+		maxBufferedFrames: Int = Int.MAX_VALUE,
+	) {
 		val headT = makeHeadTracker()
 		val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
 		val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
@@ -1332,9 +1375,18 @@ object BatchHeapLimit128MChildRunner {
 		try {
 			mounting.start(t0Ns)
 			for (i in 0 until nFrames) {
-				val tSec = i * DT_S
+				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-				mounting.tickFromSkeleton(skel, t0Ns + i * DT_NS)
+				mounting.tickFromSkeleton(skel, t0Ns + i * dtNs)
+			}
+			val buffered = mounting.bufferedFrameCount
+			require(buffered in 1..maxBufferedFrames) {
+				"Auto-Mount bufferedFrameCount=$buffered outside 1..$maxBufferedFrames"
+			}
+			if (nFrames > maxBufferedFrames) {
+				require(buffered >= maxBufferedFrames / 2) {
+					"Auto-Mount compacted bufferedFrameCount=$buffered too small for $nFrames ticks"
+				}
 			}
 			val outcome = mounting.stopAndApply(skel, est)
 			est.onMountingOrFullReset(skel)
@@ -1357,7 +1409,13 @@ object BatchHeapLimit128MChildRunner {
 		}
 	}
 
-	private fun runProportionsStage(nFrames: Int) {
+	private fun runProportionsStage(
+		nFrames: Int,
+		dtS: Double = DT_S,
+		dtNs: Long = DT_NS,
+		maxBufferedFrames: Int = Int.MAX_VALUE,
+		minElapsedSec: Double = 0.0,
+	) {
 		val headT = makeHeadTracker()
 		val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
 		val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
@@ -1374,9 +1432,27 @@ object BatchHeapLimit128MChildRunner {
 		try {
 			prop.startCapture()
 			for (i in 0 until nFrames) {
-				val tSec = i * DT_S
+				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
-				prop.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
+				prop.captureTickFromSkeleton(skel, t0Ns + i * dtNs)
+			}
+			val snap = prop.snapshot(hpm)
+			require(snap.frameCount in 1..maxBufferedFrames) {
+				"Proportions frameCount=${snap.frameCount} outside 1..$maxBufferedFrames"
+			}
+			if (nFrames > maxBufferedFrames) {
+				require(snap.frameCount >= maxBufferedFrames / 2) {
+					"Proportions compacted frameCount=${snap.frameCount} too small for $nFrames ticks"
+				}
+			} else {
+				require(snap.frameCount == nFrames) {
+					"Expected $nFrames buffered Proportions frames before solve, got ${snap.frameCount}"
+				}
+			}
+			if (minElapsedSec > 0.0) {
+				require(snap.elapsedSec >= minElapsedSec) {
+					"Proportions elapsedSec=${snap.elapsedSec} < $minElapsedSec (expected compaction over full window)"
+				}
 			}
 			val res = prop.stopAndSolve(hpm, yFloorM = 0.0)
 			require(res.ok) { "Proportions stopAndSolve failed: ${res.message}" }
@@ -1422,6 +1498,54 @@ object BatchHeapLimit128MChildRunner {
 		measureStageHeap("120s_FirstTimeSetup_Unassigned", 28.0) { runFirstTimeSetupUnassignedStage(n120) }
 		measureStageHeap("120s_ContinuousMounting", 28.0) { runAutoMountStage(n120) }
 		measureStageHeap("120s_PhysicsProportions", 28.0) { runProportionsStage(n120) }
+
+		val dt200S = 0.005
+		val dt200Ns = 5_000_000L
+		val n300s200Hz = 60_000 // 300 s @ 200 Hz -> compacts cleanly to <= 24,000 buffered frames
+		measureStageHeap("300s_200Hz_Compacted_FirstTimeSetup_Unassigned", 28.0) {
+			runFirstTimeSetupUnassignedStage(
+				nFrames = n300s200Hz,
+				dtS = dt200S,
+				dtNs = dt200Ns,
+				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+				minElapsedSec = 290.0,
+			)
+		}
+		measureStageHeap("300s_200Hz_Compacted_ContinuousMounting", 28.0) {
+			runAutoMountStage(
+				nFrames = n300s200Hz,
+				dtS = dt200S,
+				dtNs = dt200Ns,
+				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+			)
+		}
+		measureStageHeap("300s_200Hz_Compacted_PhysicsProportions", 28.0) {
+			runProportionsStage(
+				nFrames = n300s200Hz,
+				dtS = dt200S,
+				dtNs = dt200Ns,
+				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+				minElapsedSec = 290.0,
+			)
+		}
+
+		val nPreCompact = IkCaptureBuffer.DEFAULT_MAX_FRAMES - 1 // 23,999 frames = worst-case pre-compaction ceiling
+		measureStageHeap("23999_FirstTimeSetup_Unassigned", 28.0) {
+			runFirstTimeSetupUnassignedStage(
+				nFrames = nPreCompact,
+				dtS = dt200S,
+				dtNs = dt200Ns,
+				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+			)
+		}
+		measureStageHeap("23999_PhysicsProportions", 28.0) {
+			runProportionsStage(
+				nFrames = nPreCompact,
+				dtS = dt200S,
+				dtNs = dt200Ns,
+				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+			)
+		}
 
 		val ref = liveBallastRef!!
 		var xor = 0

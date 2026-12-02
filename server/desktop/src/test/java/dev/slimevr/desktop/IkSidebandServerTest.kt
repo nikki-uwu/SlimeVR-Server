@@ -9,9 +9,14 @@ import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Device
+import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
+import dev.slimevr.tracking.trackers.udp.BoardType
+import dev.slimevr.tracking.trackers.udp.IMUType
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
@@ -25,6 +30,8 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -74,9 +81,10 @@ class IkSidebandServerTest {
 			assertEquals(200, cSt)
 			val node = mapper.readTree(stJson)
 			assertEquals(1, node.get("schemaVersion").asInt())
+			assertTrue(node.get("config").get("sharkEnabled").asBoolean())
 			assertTrue(node.get("config").get("autoHeadingEnabled").asBoolean())
 			assertTrue(node.get("config").get("rigidSpineIkEnabled").asBoolean())
-			assertTrue(node.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertFalse(node.get("config").get("poseDisagreementGuardEnabled").asBoolean())
 			assertTrue(node.get("config").get("seatedDriftEnabled").asBoolean())
 			assertTrue(node.get("seatedDrift").get("enabled").asBoolean())
 			assertEquals(9, node.get("seatedDrift").get("estDriftDpm").size())
@@ -86,7 +94,7 @@ class IkSidebandServerTest {
 			assertEquals(-1, node.get("liveSwap").get("roleB").asInt())
 			assertEquals("IDLE", node.get("firstTimeSetup").get("state").asText())
 			assertFalse(node.get("filteringWarning").asBoolean())
-			assertTrue(node.get("poseDisagreementGuard").get("enabled").asBoolean())
+			assertFalse(node.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(node.get("poseDisagreementGuard").get("active").asBoolean())
 			assertEquals(1.0, node.get("poseDisagreementGuard").get("minW").asDouble(), 1e-6)
 			assertEquals(0, node.get("poseDisagreementGuard").get("dampedCount").asInt())
@@ -107,28 +115,28 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":false,"seatedDriftEnabled":false,"proportionsPromptDismissed":true}""",
+				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":true,"seatedDriftEnabled":false,"proportionsPromptDismissed":true}""",
 			)
 			assertEquals(200, cCfg)
 			val cfgNode = mapper.readTree(cfgResp)
 			assertFalse(cfgNode.get("config").get("autoHeadingEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("rigidSpineIkEnabled").asBoolean())
-			assertFalse(cfgNode.get("config").get("poseDisagreementGuardEnabled").asBoolean())
+			assertTrue(cfgNode.get("config").get("poseDisagreementGuardEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("seatedDriftEnabled").asBoolean())
 			assertFalse(cfgNode.get("seatedDrift").get("enabled").asBoolean())
-			assertFalse(cfgNode.get("poseDisagreementGuard").get("enabled").asBoolean())
+			assertTrue(cfgNode.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(cfgNode.get("proportions").get("shouldPrompt").asBoolean())
 			assertFalse(mgr.autoHeading.enabled)
 			assertFalse(mgr.autoHeading.seatedDriftEnabled)
 			assertFalse(mgr.analyticalSpine.enabled)
-			assertFalse(mgr.highDisturbanceFilter.enabled)
+			assertTrue(mgr.highDisturbanceFilter.enabled)
 			assertTrue(Files.exists(cfgPath), "ik_heading_config.yml must be saved atomically")
 
 			// Verify reload roundtrip from disk
 			val mgrReloaded = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
 			assertFalse(mgrReloaded.configManager.config.autoHeadingEnabled)
 			assertFalse(mgrReloaded.configManager.config.rigidSpineIkEnabled)
-			assertFalse(mgrReloaded.configManager.config.poseDisagreementGuardEnabled)
+			assertTrue(mgrReloaded.configManager.config.poseDisagreementGuardEnabled)
 			assertFalse(mgrReloaded.configManager.config.seatedDriftEnabled)
 			assertTrue(mgrReloaded.configManager.config.proportionsPromptDismissed)
 			mgrReloaded.shutdown()
@@ -789,6 +797,104 @@ class IkSidebandServerTest {
 			assertEquals(504, code, "Timed-out dispatch must return HTTP 504, got $code ($errText)")
 		} finally {
 			srvTimeout.stop()
+			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	@Test
+	fun testSharkMasterBypassResetLearnedAndSupportSummaryEndpoints(@TempDir tmpDir: Path) {
+		val ip = InetAddress.getByName("192.168.55.99")
+		val udpDev = UDPDevice(InetSocketAddress(ip, 6969), ip, "AA:11:22:33:44:BB", BoardType.SLIMEVR_V1_2).apply {
+			firmwareVersion = "0.5.3-secret-dev-build"
+			protocolVersion = 22
+		}
+		val hmdDev = Device(DeviceOrigin.STEAMVR).apply {
+			name = "LHR-99887766"
+			manufacturer = "Meta"
+		}
+		val head = Tracker(
+			device = hmdDev,
+			id = 1,
+			name = "1PASH5D1P99999",
+			displayName = "Meta Quest Pro (1PASH5D1P99999)",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isComputed = true,
+			isHmd = true,
+		).apply { status = TrackerStatus.OK }
+		val hip = Tracker(
+			device = udpDev,
+			id = 2,
+			name = "udp://AA:11:22:33:44:BB/0",
+			displayName = "C:\\Users\\alice\\hip_tracker",
+			trackerPosition = TrackerPosition.HIP,
+			trackerNum = 0,
+			hasRotation = true,
+			hasAcceleration = true,
+			imuType = IMUType.ICM45686,
+		).apply { status = TrackerStatus.OK }
+
+		val cfgPath = tmpDir.resolve("support_cfg.yml")
+		val hpm = HumanPoseManager(listOf(head, hip))
+		val skel = HumanSkeleton(hpm, listOf(head, hip))
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+		val srv = IkSidebandServer(managerProvider = { mgr }, taskDispatcher = null, port = 0)
+		assertTrue(srv.start())
+		val port = srv.boundPort
+		try {
+			// 1. sharkEnabled bypass roundtrip via POST /api/ik/config
+			val (cOff, offResp) = request(port, "POST", "/api/ik/config", """{"sharkEnabled":false}""")
+			assertEquals(200, cOff)
+			val offJson = mapper.readTree(offResp)
+			assertFalse(offJson.get("config").get("sharkEnabled").asBoolean())
+			assertTrue(offJson.get("config").get("autoHeadingEnabled").asBoolean())
+			assertFalse(mgr.autoHeading.enabled)
+			assertFalse(mgr.analyticalSpine.enabled)
+			assertFalse(mgr.trackerAccelPolarityMonitor.enabled)
+
+			val (cOn, onResp) = request(port, "POST", "/api/ik/config", """{"sharkEnabled":true}""")
+			assertEquals(200, cOn)
+			assertTrue(mapper.readTree(onResp).get("config").get("sharkEnabled").asBoolean())
+			assertTrue(mgr.autoHeading.enabled)
+			assertTrue(mgr.analyticalSpine.enabled)
+			assertTrue(mgr.trackerAccelPolarityMonitor.enabled)
+
+			// 2. GET /api/ik/support-summary returns sanitized 200 JSON with zero PII
+			val (cSum, sumBody) = request(port, "GET", "/api/ik/support-summary")
+			assertEquals(200, cSum)
+			val summary = mapper.readTree(sumBody).get("summary").asText()
+			assertTrue(summary.contains("SHARK Support Summary"))
+			assertTrue(summary.contains("hmd=Quest Pro"))
+			assertTrue(summary.contains("trackerId=T1"))
+			assertTrue(summary.contains("fw=Custom"))
+			val banned = listOf("AA:11:22:33:44:BB", "192.168.55.99", "LHR-99887766", "1PASH5D1P99999", "C:\\Users\\alice", "alice", "secret-dev-build")
+			for (b in banned) {
+				assertFalse(summary.contains(b), "Support summary leaked PII token: $b\n$summary")
+			}
+			for (ch in summary) {
+				assertTrue(ch.code <= 127, "Support summary must be pure ASCII, found code ${ch.code}")
+			}
+
+			// 3. POST /api/ik/reset-learned clears learned state & returns snapshot JSON
+			mgr.configManager.update { cfg ->
+				cfg.savedMountingTimestampMs = 12345L
+				cfg.savedMountingOffsetsDeg = arrayListOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+			}
+			val (cRst, rstBody) = request(port, "POST", "/api/ik/reset-learned", "{}")
+			assertEquals(200, cRst)
+			assertEquals(1, mapper.readTree(rstBody).get("schemaVersion").asInt())
+			assertTrue(mgr.configManager.config.savedMountingOffsetsDeg.isEmpty())
+			assertEquals(0L, mgr.configManager.config.savedMountingTimestampMs)
+			assertTrue(mgr.configManager.config.trackerIdSalt.isNotEmpty())
+			assertTrue(mgr.configManager.config.trackerIdMap.isNotEmpty())
+
+			// Method guards (405)
+			assertEquals(405, request(port, "GET", "/api/ik/reset-learned").first)
+			assertEquals(405, request(port, "POST", "/api/ik/support-summary", "{}").first)
+		} finally {
+			srv.stop()
 			mgr.shutdown()
 			skel.ikHeadingManager.shutdown()
 		}

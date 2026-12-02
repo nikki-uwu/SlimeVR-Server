@@ -20,6 +20,7 @@ import { useConfig } from '@/hooks/config';
 import { restartAndPlay, scaledProportionsClick } from '@/sounds/sounds';
 import { SmartTrackingSettingsModal } from './SmartTrackingSettingsModal';
 import { PhysicsProportionsModal } from './PhysicsProportionsModal';
+import { CalibRecordingSavedBanner } from './CalibRecordingSavedBanner';
 
 function computeStrapProgress(strap: TrackerPositionSnapshot): number {
   if (strap.allGreen) return 1;
@@ -37,7 +38,7 @@ function computeStrapProgress(strap: TrackerPositionSnapshot): number {
 }
 
 function formatDuration(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
+  const s = Number.isFinite(sec) ? Math.max(0, Math.floor(sec)) : 0;
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
@@ -123,28 +124,42 @@ export function SmartTrackingBar() {
     mounting,
   } = status;
 
+  const sharkBypassed = config.sharkEnabled === false;
+  const cardToggleDisabled = sharkBypassed;
+
   const mountingActive = !!mounting && mounting.state !== 'IDLE';
+  const mountResultKey = mounting?.lastResult
+    ? `${mounting.lastResult.summary}|${mounting.savedRecordingName ?? ''}`
+    : null;
   const showMountResult =
     !!mounting &&
     mounting.state === 'IDLE' &&
-    mounting.lastResult !== null &&
-    mounting.lastResult.summary !== dismissedMountSummary;
+    mountResultKey !== null &&
+    mountResultKey !== dismissedMountSummary;
 
   const strapProgress = computeStrapProgress(strapSelfId);
   const strapPct = Math.round(strapProgress * 100);
   const strapWaitingReset =
+    !sharkBypassed &&
     strapSelfId.enabled &&
     !strapSelfId.allGreen &&
     !strapSelfId.warmStarted &&
     (strapSelfId.waitingForReset ??
       (strapSelfId.tAccumS < 0.5 && strapSelfId.warmupRemainingS > 0));
   const strapLearning =
+    !sharkBypassed &&
     strapSelfId.enabled &&
     !strapSelfId.allGreen &&
     !strapSelfId.warmStarted &&
     !strapWaitingReset;
 
   const headingStatusLabel = (() => {
+    if (sharkBypassed) {
+      return {
+        dot: 'bg-background-30',
+        text: l10n.getString('home-smart_tracking-status-bypassed'),
+      };
+    }
     if (!config.autoHeadingEnabled || autoHeading.state === 'OFF') {
       return {
         dot: 'bg-background-30',
@@ -193,6 +208,12 @@ export function SmartTrackingBar() {
   })();
 
   const rigidSpineStatus = (() => {
+    if (sharkBypassed) {
+      return {
+        dot: 'bg-background-30',
+        text: l10n.getString('home-smart_tracking-status-bypassed'),
+      };
+    }
     if (!config.rigidSpineIkEnabled) {
       return {
         dot: 'bg-background-30',
@@ -224,6 +245,7 @@ export function SmartTrackingBar() {
       | 'rigidSpineIkEnabled',
     next: boolean
   ) => {
+    if (sharkBypassed) return;
     setBusyKey(key);
     try {
       await updateConfig({ [key]: next });
@@ -233,6 +255,7 @@ export function SmartTrackingBar() {
   };
 
   const handleStrapReset = async () => {
+    if (sharkBypassed) return;
     setBusyKey('strapReset');
     try {
       await resetStraps();
@@ -278,26 +301,44 @@ export function SmartTrackingBar() {
       ? mounting.perTracker
           .map(
             (t) =>
-              `${t.bodyPart}: ${Math.round(t.peakTiltDeg)}°${t.confident ? ' OK' : ''}`
+              `${t.bodyPart}: ${Math.round(t.peakTiltDeg)} deg${t.confident ? ' OK' : ''}`
           )
-          .join(' · ')
+          .join(' | ')
       : '';
 
-  const headingTooltipText = config.autoHeadingEnabled
-    ? `${autoHeading.state} · max ${autoHeading.maxAppliedDeg.toFixed(1)}° · upright ${Math.round(
-        autoHeading.uprightFrac * 100
-      )}% (Stock Stay Aligned auto-paused)`
-    : l10n.getString('home-smart_tracking-auto_heading-tooltip');
+  const bypassedTooltipText = l10n.getString(
+    'home-smart_tracking-settings-master_shark_off_note'
+  );
 
-  const strapTooltipText =
-    strapSelfId.edges && strapSelfId.edges.length > 0
+  const headingTooltipText = sharkBypassed
+    ? bypassedTooltipText
+    : config.autoHeadingEnabled
+      ? `${autoHeading.state} | max ${autoHeading.maxAppliedDeg.toFixed(1)} deg | upright ${Math.round(
+          autoHeading.uprightFrac * 100
+        )}% (Stock Stay Aligned auto-paused)`
+      : l10n.getString('home-smart_tracking-auto_heading-tooltip');
+
+  const strapTooltipText = sharkBypassed
+    ? bypassedTooltipText
+    : strapSelfId.edges && strapSelfId.edges.length > 0
       ? strapSelfId.edges
           .map(
             (e) =>
               `${e.name}: ${e.green ? 'OK' : `${Math.min(99, Math.round((e.minEig / 40) * 100))}%`}`
           )
-          .join(' · ')
+          .join(' | ')
       : l10n.getString('home-smart_tracking-strap-tooltip');
+
+  const rigidSpineTooltipText = sharkBypassed
+    ? bypassedTooltipText
+    : `AnalyticalSmoothSpine curved-beam IK (0-weight, ${Math.round(rigidSpineIk.fsHz || 200)} Hz - ${rigidSpineIk.lastStepMs.toFixed(2)} ms)`;
+
+  const bypassedBadge = (
+    <div className="inline-flex items-center gap-1.5 text-standard-bold text-background-20 bg-background-50 rounded-md px-2 py-0.5">
+      <span className="w-2 h-2 rounded-full bg-background-30 flex-shrink-0" />
+      <span>{l10n.getString('home-smart_tracking-status-bypassed')}</span>
+    </div>
+  );
 
   return (
     <div className="flex flex-col gap-2 pt-2">
@@ -449,7 +490,7 @@ export function SmartTrackingBar() {
               <span
                 className={classNames(
                   'w-2 h-2 rounded-full flex-shrink-0',
-                  mounting.state === 'CAPTURING'
+                  mounting.state === 'CAPTURING' || mounting.state === 'MOVING'
                     ? 'bg-status-success animate-pulse'
                     : 'bg-status-warning animate-pulse'
                 )}
@@ -457,112 +498,132 @@ export function SmartTrackingBar() {
               <Typography truncate>
                 {mounting.state === 'SETTLING'
                   ? l10n.getString('home-smart_tracking-auto_mount-settling')
-                  : mounting.state === 'STANDING'
+                  : mounting.state === 'STANDING' ||
+                      mounting.state === 'STAND_LOCK'
                     ? l10n.getString('home-smart_tracking-auto_mount-standing')
                     : l10n.getString(
                         'home-smart_tracking-auto_mount-capturing'
                       )}
               </Typography>
             </div>
-            {mounting.state === 'CAPTURING' && (
-              <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
-                <Typography color="secondary" bold>
-                  {l10n.getString('home-smart_tracking-auto_mount-peak', {
-                    deg: Math.round(mounting.squatPeakDeg),
-                  })}
-                </Typography>
-                <Typography color="secondary">·</Typography>
-                <Typography color="secondary" bold>
-                  {l10n.getString(
-                    'home-smart_tracking-auto_mount-ready_count',
-                    {
-                      ready: mounting.confidentCount,
-                      total: mounting.totalConnected,
-                    }
+            <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
+              <Typography color="secondary">
+                {`${formatDuration(mounting.elapsedSec)} / 05:00`}
+              </Typography>
+              {(mounting.state === 'CAPTURING' ||
+                mounting.state === 'MOVING') && (
+                <>
+                  <Typography color="secondary">|</Typography>
+                  <Typography color="secondary" bold>
+                    {l10n.getString('home-smart_tracking-auto_mount-peak', {
+                      deg: Math.round(
+                        Number.isFinite(mounting.squatPeakDeg)
+                          ? mounting.squatPeakDeg
+                          : 0
+                      ),
+                    })}
+                  </Typography>
+                  <Typography color="secondary">|</Typography>
+                  <Typography color="secondary" bold>
+                    {l10n.getString(
+                      'home-smart_tracking-auto_mount-ready_count',
+                      {
+                        ready: mounting.confidentCount,
+                        total: mounting.totalConnected,
+                      }
+                    )}
+                  </Typography>
+                  {mounting.walkFwdSamples >= 150 && (
+                    <span className="inline-flex items-center gap-1 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5">
+                      <span className="fill-status-success flex items-center">
+                        <CheckIcon size={10} />
+                      </span>
+                      <span>
+                        {l10n.getString(
+                          'home-smart_tracking-auto_mount-walk_polish_ready'
+                        )}
+                      </span>
+                    </span>
                   )}
-                </Typography>
-                {mounting.walkFwdSamples >= 150 && (
-                  <span className="inline-flex items-center gap-1 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5">
-                    <span className="fill-status-success flex items-center">
-                      <CheckIcon size={10} />
-                    </span>
-                    <span>
-                      {l10n.getString(
-                        'home-smart_tracking-auto_mount-walk_polish_ready'
-                      )}
-                    </span>
-                  </span>
-                )}
-              </div>
-            )}
+                </>
+              )}
+            </div>
           </div>
         </Tooltip>
       )}
 
-      {/* Slim dismissible 1-line Auto Mount result chip after Stop & Apply */}
+      {/* Slim dismissible Auto Mount result chip after Stop & Apply */}
       {showMountResult && mounting?.lastResult && (
-        <Tooltip
-          preferedDirection="bottom"
-          disabled={!mounting.lastResult.summary}
-          content={<Typography>{mounting.lastResult.summary}</Typography>}
+        <div
+          className={classNames(
+            'mx-5 bg-background-60 rounded-lg px-3.5 py-1.5 flex flex-col gap-1 border border-opacity-40',
+            mounting.lastResult.skippedParts.length === 0 &&
+              mounting.lastResult.appliedCount > 0
+              ? 'border-status-success'
+              : 'border-status-warning'
+          )}
         >
-          <div
-            className={classNames(
-              'mx-5 bg-background-60 rounded-lg px-3.5 py-1.5 flex items-center justify-between gap-2 border border-opacity-40',
-              mounting.lastResult.skippedParts.length === 0 &&
-                mounting.lastResult.appliedCount > 0
-                ? 'border-status-success'
-                : 'border-status-warning'
-            )}
+          <Tooltip
+            preferedDirection="bottom"
+            disabled={!mounting.lastResult.summary}
+            content={<Typography>{mounting.lastResult.summary}</Typography>}
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={classNames(
-                  'w-2 h-2 rounded-full flex-shrink-0',
-                  mounting.lastResult.skippedParts.length === 0 &&
-                    mounting.lastResult.appliedCount > 0
-                    ? 'bg-status-success'
-                    : 'bg-status-warning'
-                )}
-              />
-              <Typography truncate>
-                {mounting.lastResult.skippedParts.length === 0 &&
-                mounting.lastResult.appliedCount > 0
-                  ? `${l10n.getString(
-                      'home-smart_tracking-auto_mount-applied',
-                      {
-                        applied: mounting.lastResult.appliedCount,
-                        total: mounting.lastResult.totalCount,
-                      }
-                    )}${
-                      mounting.lastResult.mermaidRefined
-                        ? ` ${l10n.getString('home-smart_tracking-auto_mount-mermaid_polish')}`
-                        : ''
-                    }`
-                  : mounting.lastResult.skippedParts.length > 0
-                    ? l10n.getString(
-                        'home-smart_tracking-auto_mount-applied_partial',
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={classNames(
+                    'w-2 h-2 rounded-full flex-shrink-0',
+                    mounting.lastResult.skippedParts.length === 0 &&
+                      mounting.lastResult.appliedCount > 0
+                      ? 'bg-status-success'
+                      : 'bg-status-warning'
+                  )}
+                />
+                <Typography truncate>
+                  {mounting.lastResult.skippedParts.length === 0 &&
+                  mounting.lastResult.appliedCount > 0
+                    ? `${l10n.getString(
+                        'home-smart_tracking-auto_mount-applied',
                         {
                           applied: mounting.lastResult.appliedCount,
                           total: mounting.lastResult.totalCount,
-                          skipped: mounting.lastResult.skippedParts.join(', '),
                         }
-                      )
-                    : mounting.lastResult.summary}
-              </Typography>
+                      )}${
+                        mounting.lastResult.mermaidRefined
+                          ? ` ${l10n.getString('home-smart_tracking-auto_mount-mermaid_polish')}`
+                          : ''
+                      }`
+                    : mounting.lastResult.skippedParts.length > 0
+                      ? l10n.getString(
+                          'home-smart_tracking-auto_mount-applied_partial',
+                          {
+                            applied: mounting.lastResult.appliedCount,
+                            total: mounting.lastResult.totalCount,
+                            skipped:
+                              mounting.lastResult.skippedParts.join(', '),
+                          }
+                        )
+                      : mounting.lastResult.summary}
+                </Typography>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedMountSummary(mountResultKey ?? '')}
+                aria-label={l10n.getString('home-settings-close')}
+                className="w-5 h-5 rounded-full hover:bg-background-50 flex items-center justify-center cursor-pointer flex-shrink-0"
+              >
+                <CloseIcon size={15} className="stroke-background-20" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                setDismissedMountSummary(mounting.lastResult?.summary ?? '')
-              }
-              aria-label={l10n.getString('home-settings-close')}
-              className="w-5 h-5 rounded-full hover:bg-background-50 flex items-center justify-center cursor-pointer flex-shrink-0"
-            >
-              <CloseIcon size={15} className="stroke-background-20" />
-            </button>
-          </div>
-        </Tooltip>
+          </Tooltip>
+          <CalibRecordingSavedBanner
+            compact
+            name={mounting.savedRecordingName}
+            path={mounting.savedRecordingPath}
+            bytes={mounting.savedRecordingBytes}
+            autoStoppedAtLimit={mounting.autoStoppedAtLimit}
+          />
+        </div>
       )}
 
       {/* 3-card native control strip */}
@@ -582,6 +643,7 @@ export function SmartTrackingBar() {
                   name="smartTracking.autoHeading"
                   variant="toggle"
                   checked={config.autoHeadingEnabled}
+                  disabled={cardToggleDisabled}
                   loading={busyKey === 'autoHeadingEnabled'}
                   onChange={(e) =>
                     handleToggle('autoHeadingEnabled', e.currentTarget.checked)
@@ -590,15 +652,21 @@ export function SmartTrackingBar() {
               </div>
             </div>
             <div className="flex items-center gap-2 -mt-1 pb-0.5">
-              <div
-                className={classNames(
-                  'w-2 h-2 rounded-full flex-shrink-0',
-                  headingStatusLabel.dot
-                )}
-              />
-              <Typography color="secondary" truncate>
-                {headingStatusLabel.text}
-              </Typography>
+              {sharkBypassed ? (
+                bypassedBadge
+              ) : (
+                <>
+                  <div
+                    className={classNames(
+                      'w-2 h-2 rounded-full flex-shrink-0',
+                      headingStatusLabel.dot
+                    )}
+                  />
+                  <Typography color="secondary" truncate>
+                    {headingStatusLabel.text}
+                  </Typography>
+                </>
+              )}
             </div>
           </div>
         </Tooltip>
@@ -618,6 +686,7 @@ export function SmartTrackingBar() {
                   name="smartTracking.strapAdaptation"
                   variant="toggle"
                   checked={config.strapAdaptationEnabled}
+                  disabled={cardToggleDisabled}
                   loading={busyKey === 'strapAdaptationEnabled'}
                   onChange={(e) =>
                     handleToggle(
@@ -629,7 +698,9 @@ export function SmartTrackingBar() {
               </div>
             </div>
             <div className="flex items-center justify-between gap-2 -mt-1 pb-0.5">
-              {!config.strapAdaptationEnabled ? (
+              {sharkBypassed ? (
+                bypassedBadge
+              ) : !config.strapAdaptationEnabled ? (
                 <div className="flex items-center gap-2">
                   <div className="w-2 h-2 rounded-full bg-background-30 flex-shrink-0" />
                   <Typography color="secondary">
@@ -670,7 +741,7 @@ export function SmartTrackingBar() {
                 </div>
               )}
 
-              {config.strapAdaptationEnabled && (
+              {!sharkBypassed && config.strapAdaptationEnabled && (
                 <Tooltip
                   preferedDirection="top"
                   content={
@@ -708,11 +779,7 @@ export function SmartTrackingBar() {
         {/* Card 3: Rigid Spine IK */}
         <Tooltip
           preferedDirection="bottom"
-          content={
-            <Typography>
-              {`AnalyticalSmoothSpine curved-beam IK (0-weight, ${Math.round(rigidSpineIk.fsHz || 200)} Hz - ${rigidSpineIk.lastStepMs.toFixed(2)} ms)`}
-            </Typography>
-          }
+          content={<Typography>{rigidSpineTooltipText}</Typography>}
         >
           <div className="bg-background-60 rounded-lg px-3.5 py-2 flex flex-col justify-between min-h-[66px]">
             <div className="flex items-center justify-between gap-2">
@@ -724,6 +791,7 @@ export function SmartTrackingBar() {
                   name="smartTracking.rigidSpineIk"
                   variant="toggle"
                   checked={config.rigidSpineIkEnabled}
+                  disabled={cardToggleDisabled}
                   loading={busyKey === 'rigidSpineIkEnabled'}
                   onChange={(e) =>
                     handleToggle('rigidSpineIkEnabled', e.currentTarget.checked)
@@ -732,15 +800,21 @@ export function SmartTrackingBar() {
               </div>
             </div>
             <div className="flex items-center gap-2 -mt-1 pb-0.5">
-              <div
-                className={classNames(
-                  'w-2 h-2 rounded-full flex-shrink-0',
-                  rigidSpineStatus.dot
-                )}
-              />
-              <Typography color="secondary" truncate>
-                {rigidSpineStatus.text}
-              </Typography>
+              {sharkBypassed ? (
+                bypassedBadge
+              ) : (
+                <>
+                  <div
+                    className={classNames(
+                      'w-2 h-2 rounded-full flex-shrink-0',
+                      rigidSpineStatus.dot
+                    )}
+                  />
+                  <Typography color="secondary" truncate>
+                    {rigidSpineStatus.text}
+                  </Typography>
+                </>
+              )}
             </div>
           </div>
         </Tooltip>

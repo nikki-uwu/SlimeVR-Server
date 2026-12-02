@@ -151,7 +151,7 @@ class PhysicsProportionsCalibrator {
 		const val DEFAULT_HEIGHT_M = 1.58 // 0.10 + 0.16 + 0.16 + 0.20 + 0.04 + 0.42 + 0.50
 		const val EYE_HEIGHT_TO_FULL_RATIO = 0.936
 		const val INITIAL_CAP = 2048
-		const val MAX_FRAMES = 36_000 // 3 min @ 200 Hz
+		const val MAX_FRAMES = IkCaptureBuffer.DEFAULT_MAX_FRAMES
 		const val MIN_SAMPLE_INTERVAL_NS = 5_000_000L // 200 Hz cap
 		const val HEARTBEAT_INTERVAL_NS = 40_000_000L // 25 Hz heartbeat
 		const val SAMPLE_INTERVAL_NS = MIN_SAMPLE_INTERVAL_NS
@@ -755,10 +755,14 @@ class PhysicsProportionsCalibrator {
 	private var startNs: Long = 0L
 	private var liveHeadTurnFrames: Int = 0
 	private var liveSquatBendFrames: Int = 0
+	private var directSampleStride: Int = 1
+	private var directSampleIndex: Long = 0L
 
 	private fun releaseCaptureFrames() {
 		capBuf.release()
 		captureHelper.resetTiming()
+		directSampleStride = 1
+		directSampleIndex = 0L
 		hasLivePrev = false
 		hasLiveRawRef = false
 		prevLiveTSec = 0.0
@@ -782,6 +786,7 @@ class PhysicsProportionsCalibrator {
 	fun cancelCapture() {
 		releaseCaptureFrames()
 		pendingMountingOutcome = null
+		lastProposal = null
 		captureState = CaptureState.IDLE
 		lastError = null
 	}
@@ -790,7 +795,6 @@ class PhysicsProportionsCalibrator {
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != CaptureState.CAPTURING) return
-		if (capBuf.count >= MAX_FRAMES) return
 
 		val head = skeleton.headTracker ?: return
 		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
@@ -910,6 +914,10 @@ class PhysicsProportionsCalibrator {
 			absentNeedReset = false,
 		)
 
+		if (capBuf.count >= MAX_FRAMES) {
+			capBuf.compactHalfInPlace()
+			captureHelper.doubleSampleInterval()
+		}
 		capBuf.appendFromHelper(tS, captureHelper, connMask, freshMask, hmL, hmR)
 		updateLiveCounters(tS)
 	}
@@ -942,8 +950,14 @@ class PhysicsProportionsCalibrator {
 		hasHandRotR: Boolean? = null,
 	) {
 		if (captureState != CaptureState.CAPTURING) captureState = CaptureState.CAPTURING
+		val seq = directSampleIndex++
+		if (directSampleStride > 1 && (seq and (directSampleStride - 1).toLong()) != 0L) return
 		capBuf.ensureAllocated()
-		if (capBuf.count >= MAX_FRAMES) return
+		if (capBuf.count >= MAX_FRAMES) {
+			capBuf.compactHalfInPlace()
+			directSampleStride = min(1024, directSampleStride shl 1)
+			if ((seq and (directSampleStride - 1).toLong()) != 0L) return
+		}
 
 		for (k in 0 until NUM_TRACKERS) {
 			if ((connectedMask and (1 shl k)) != 0) {
@@ -1100,6 +1114,10 @@ class PhysicsProportionsCalibrator {
 		uNomPriors: Array<DoubleArray>? = null,
 		usingLearnedU: Boolean = false,
 	): CalibrationProposal {
+		if (captureState != CaptureState.CAPTURING) {
+			lastProposal?.let { return it }
+			return failedProposal(lastError ?: "Proportions capture is not active.")
+		}
 		pendingMountingOutcome = null
 		val nFrames = capBuf.count
 		val tSec = capBuf.tSec
@@ -2113,36 +2131,38 @@ class PhysicsProportionsCalibrator {
 		)
 	}
 
+	private fun failedProposal(reason: String, headUsed: Int = liveHeadTurnFrames): CalibrationProposal = CalibrationProposal(
+		ok = false,
+		message = reason,
+		hmdHeightCm = 0.0,
+		eyeHeightCm = 0.0,
+		estimatedFullHeightCm = 0.0,
+		footSlideOldCm = 0.0,
+		footSlideNewCm = 0.0,
+		headTurnFrames = headUsed,
+		squatBendFrames = liveSquatBendFrames,
+		mountingAvailable = false,
+		mountingAppliedCount = 0,
+		mountingTotalCount = 0,
+		mountingSkippedParts = emptyList(),
+		mountingMermaidRefined = false,
+		mountingSummary = "",
+		armsSolved = false,
+		armFrames = 0,
+		armSphereRmsCm = 0.0,
+		armSummary = "",
+		floorMismatchDetected = false,
+		estimatedFloorOffsetCm = 0.0,
+		diffs = emptyList(),
+		proposedMeters = emptyMap(),
+	)
+
 	private fun failSolve(reason: String, headUsed: Int = liveHeadTurnFrames): CalibrationProposal {
 		captureState = CaptureState.ERROR
 		lastError = reason
 		pendingMountingOutcome = null
 		releaseCaptureFrames()
-		return CalibrationProposal(
-			ok = false,
-			message = reason,
-			hmdHeightCm = 0.0,
-			eyeHeightCm = 0.0,
-			estimatedFullHeightCm = 0.0,
-			footSlideOldCm = 0.0,
-			footSlideNewCm = 0.0,
-			headTurnFrames = headUsed,
-			squatBendFrames = liveSquatBendFrames,
-			mountingAvailable = false,
-			mountingAppliedCount = 0,
-			mountingTotalCount = 0,
-			mountingSkippedParts = emptyList(),
-			mountingMermaidRefined = false,
-			mountingSummary = "",
-			armsSolved = false,
-			armFrames = 0,
-			armSphereRmsCm = 0.0,
-			armSummary = "",
-			floorMismatchDetected = false,
-			estimatedFloorOffsetCm = 0.0,
-			diffs = emptyList(),
-			proposedMeters = emptyMap(),
-		)
+		return failedProposal(reason, headUsed)
 	}
 
 	private fun applyMountingAlignmentToArrays(

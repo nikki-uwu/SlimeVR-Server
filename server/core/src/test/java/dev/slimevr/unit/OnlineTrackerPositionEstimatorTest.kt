@@ -2225,6 +2225,7 @@ class OnlineTrackerPositionEstimatorTest {
 			val hpm = HumanPoseManager(all)
 			val skel = HumanSkeleton(hpm, all)
 			try {
+				skel.ikHeadingManager.updateConfigPatch(poseDisagreementGuardEnabled = true)
 				val est = OnlineTrackerPositionEstimator()
 				applyNikkiPriors(est)
 				est.onMountingOrFullReset()
@@ -2477,6 +2478,7 @@ class OnlineTrackerPositionEstimatorTest {
 			val all = listOf(head, hip, waist, chest, lTh, rTh, lSh, rSh)
 			val hpm = HumanPoseManager(all)
 			val skel = HumanSkeleton(hpm, all)
+			skel.ikHeadingManager.updateConfigPatch(poseDisagreementGuardEnabled = true)
 			val est = OnlineTrackerPositionEstimator()
 			applyNikkiPriors(est)
 			est.onMountingOrFullReset()

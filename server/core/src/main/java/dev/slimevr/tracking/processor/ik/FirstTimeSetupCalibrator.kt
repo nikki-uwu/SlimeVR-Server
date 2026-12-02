@@ -29,7 +29,7 @@ class FirstTimeSetupCalibrator {
 
 	companion object {
 		const val INITIAL_CAP = PhysicsProportionsCalibrator.INITIAL_CAP
-		const val MAX_FRAMES = PhysicsProportionsCalibrator.MAX_FRAMES
+		const val MAX_FRAMES = IkCaptureBuffer.DEFAULT_MAX_FRAMES
 		const val MIN_SAMPLE_INTERVAL_NS = PhysicsProportionsCalibrator.MIN_SAMPLE_INTERVAL_NS
 		const val HEARTBEAT_INTERVAL_NS = PhysicsProportionsCalibrator.HEARTBEAT_INTERVAL_NS
 		const val READY_MIN_FRAMES = 150
@@ -38,6 +38,7 @@ class FirstTimeSetupCalibrator {
 
 		private const val STALE_IMU_NS = 100_000_000L
 		private const val MAX_LIVE_SCAN = 64
+		private const val MAX_RETAINED_SOLVE_FRAMES = 16_000
 
 		fun isPhysicalBodyImu(tr: Tracker): Boolean = IkDefaults.isPhysicalImuWithAccel(tr) && tr.status.sendData
 
@@ -362,7 +363,6 @@ class FirstTimeSetupCalibrator {
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != SetupState.CAPTURING) return
 		val buf = capBuf ?: return
-		if (buf.count >= MAX_FRAMES) return
 
 		val head = skeleton.headTracker ?: return
 		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
@@ -454,6 +454,10 @@ class FirstTimeSetupCalibrator {
 
 		val hmL = captureHelper.packHand(lHand, isLeft = true, skeleton = skeleton, requireFinite = true, absentNeedReset = true)
 		val hmR = captureHelper.packHand(rHand, isLeft = false, skeleton = skeleton, requireFinite = true, absentNeedReset = true)
+		if (buf.count >= MAX_FRAMES) {
+			buf.compactHalfInPlace()
+			captureHelper.doubleSampleInterval()
+		}
 		buf.appendFromHelper(tS, captureHelper, 0, 0, hmL, hmR)
 
 		updateLiveProgress(tS, ph.x, ph.y, ph.z)
@@ -932,8 +936,7 @@ class FirstTimeSetupCalibrator {
 			val effectiveCal: PhysicsProportionsCalibrator
 			val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
 			if (needReSolve) {
-				val buf = capBuf
-				if (buf?.tSec == null || buf.count <= 0) {
+				if (capBuf?.tSec == null || capBuf!!.count <= 0) {
 					lastError = "Capture buffers unavailable for re-solve."
 					captureState = SetupState.ERROR
 					return
@@ -950,6 +953,7 @@ class FirstTimeSetupCalibrator {
 					uNom = uNom,
 					usingLearnedU = false,
 					runAssignedSwaps = false,
+					releaseBufAfterExtract = true,
 				)
 				if (!reProp.ok) {
 					lastError = reProp.message
@@ -1183,39 +1187,19 @@ class FirstTimeSetupCalibrator {
 		}
 	}
 
-	private fun solveWithSlotMapping(
-		propCal: PhysicsProportionsCalibrator,
-		skeleton: HumanSkeleton,
+	private fun packCanonicalFromBuffer(
+		buf: IkCaptureBuffer,
+		nFrames: Int,
 		slotMapping: IntArray,
-		floorY: Double,
-		uNom: Array<DoubleArray>,
-		usingLearnedU: Boolean,
-		runAssignedSwaps: Boolean,
-	): PhysicsProportionsCalibrator.CalibrationProposal {
-		val buf = capBuf!!
-		val nFrames = buf.count
-		val tSec = buf.tSec!!
-		val hmdP = buf.hmdPos!!
-		val hmdR = buf.hmdRot!!
+		connMaskArr: IntArray,
+		freshMaskArr: IntArray,
+		qCanon: FloatArray,
+		aCanon: FloatArray,
+	) {
 		val bConn = buf.connPerSlot!!
 		val bFresh = buf.freshPerSlot!!
 		val bQ = buf.qRaw!!
 		val bA = buf.aRaw!!
-		val bHasL = buf.hasHandL!!
-		val bHasRotL = buf.hasHandRotL!!
-		val bPosL = buf.handPosL!!
-		val bRotL = buf.handRotL!!
-		val bNeedL = buf.handNeedResetL!!
-		val bHasR = buf.hasHandR!!
-		val bHasRotR = buf.hasHandRotR!!
-		val bPosR = buf.handPosR!!
-		val bRotR = buf.handRotR!!
-		val bNeedR = buf.handNeedResetR!!
-
-		val connMaskArr = IntArray(nFrames)
-		val freshMaskArr = IntArray(nFrames)
-		val qCanon = FloatArray(nFrames * 36)
-		val aCanon = FloatArray(nFrames * 27)
 		for (i in 0 until nFrames) {
 			for (s in 0 until IkDefaults.NUM_IMUS) {
 				qCanon[i * 36 + s * 4 + 3] = 1f
@@ -1244,6 +1228,44 @@ class FirstTimeSetupCalibrator {
 			}
 			connMaskArr[i] = cm
 			freshMaskArr[i] = fm
+		}
+	}
+
+	private fun solveWithSlotMapping(
+		propCal: PhysicsProportionsCalibrator,
+		skeleton: HumanSkeleton,
+		slotMapping: IntArray,
+		floorY: Double,
+		uNom: Array<DoubleArray>,
+		usingLearnedU: Boolean,
+		runAssignedSwaps: Boolean,
+		releaseBufAfterExtract: Boolean = false,
+	): PhysicsProportionsCalibrator.CalibrationProposal {
+		if (!releaseBufAfterExtract && capBuf!!.count > MAX_RETAINED_SOLVE_FRAMES) {
+			capBuf!!.compactHalfInPlace()
+		}
+		val nFrames = capBuf!!.count
+		val tSec = capBuf!!.tSec!!
+		val hmdP = capBuf!!.hmdPos!!
+		val hmdR = capBuf!!.hmdRot!!
+		val bHasL = capBuf!!.hasHandL!!
+		val bHasRotL = capBuf!!.hasHandRotL!!
+		val bPosL = capBuf!!.handPosL!!
+		val bRotL = capBuf!!.handRotL!!
+		val bNeedL = capBuf!!.handNeedResetL!!
+		val bHasR = capBuf!!.hasHandR!!
+		val bHasRotR = capBuf!!.hasHandRotR!!
+		val bPosR = capBuf!!.handPosR!!
+		val bRotR = capBuf!!.handRotR!!
+		val bNeedR = capBuf!!.handNeedResetR!!
+
+		val connMaskArr = IntArray(nFrames)
+		val freshMaskArr = IntArray(nFrames)
+		val qCanon = FloatArray(nFrames * 36)
+		val aCanon = FloatArray(nFrames * 27)
+		packCanonicalFromBuffer(capBuf!!, nFrames, slotMapping, connMaskArr, freshMaskArr, qCanon, aCanon)
+		if (releaseBufAfterExtract) {
+			releaseCaptureFrames()
 		}
 
 		return propCal.solveFromCanonicalArrays(

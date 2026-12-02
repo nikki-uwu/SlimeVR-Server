@@ -4,6 +4,7 @@ import { useCallback, useEffect } from 'react';
 export const IK_SIDEBAND_BASE_URL = 'http://127.0.0.1:21111';
 
 export interface IkConfigView {
+  sharkEnabled?: boolean;
   autoHeadingEnabled: boolean;
   strapAdaptationEnabled: boolean;
   rigidSpineIkEnabled: boolean;
@@ -14,6 +15,14 @@ export interface IkConfigView {
   poseDisagreementGuardEnabled?: boolean;
   onlineMountingEnabled?: boolean;
   seatedDriftEnabled?: boolean;
+  backgroundReferenceEstimatorEnabled?: boolean;
+}
+
+export interface SavedRecordingMeta {
+  savedRecordingPath?: string | null;
+  savedRecordingName?: string | null;
+  savedRecordingBytes?: number;
+  autoStoppedAtLimit?: boolean;
 }
 
 export interface OnlineMountingView {
@@ -119,7 +128,7 @@ export interface CalibrationProposal {
   proposedMeters: Record<string, number>;
 }
 
-export interface ProportionsView {
+export interface ProportionsView extends SavedRecordingMeta {
   status: 'RAW_DEFAULT' | 'HEIGHT_SCALED_ONLY' | 'CALIBRATED' | string;
   shouldPrompt: boolean;
   captureState: 'IDLE' | 'CAPTURING' | 'SOLVED' | 'ERROR' | string;
@@ -161,7 +170,7 @@ export interface MountingResult {
   summary: string;
 }
 
-export interface MountingStatus {
+export interface MountingStatus extends SavedRecordingMeta {
   state: MountingState | string;
   elapsedSec: number;
   standLocked: boolean;
@@ -261,7 +270,7 @@ export interface FirstTimeSetupSummary {
   diffs: OffsetDiff[];
 }
 
-export interface FirstTimeSetupView {
+export interface FirstTimeSetupView extends SavedRecordingMeta {
   state: 'IDLE' | 'CAPTURING' | 'SOLVED' | 'ERROR' | string;
   connectedImuCount: number;
   assignedImuCount: number;
@@ -322,6 +331,17 @@ export function fmtSignedNum(value: unknown, digits: number, fallback = '--'): s
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num)) return fallback;
   return `${num >= 0 ? '+' : ''}${num.toFixed(digits)}`;
+}
+
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  return mb < 1024 ? `${mb.toFixed(2)} MB` : `${(mb / 1024).toFixed(2)} GB`;
 }
 
 const SHOW_TRACKERS_STORAGE_KEY = 'slimevr.showLearnedTrackers';
@@ -535,6 +555,39 @@ async function postSideband(
   }
 }
 
+export async function fetchSupportSummary(): Promise<string> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 15000);
+  try {
+    const res = await fetch(`${IK_SIDEBAND_BASE_URL}/api/ik/support-summary`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Support summary failed (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as { summary?: unknown };
+    if (typeof data?.summary !== 'string' || !data.summary.trim()) {
+      throw new Error('Server returned an empty or invalid support summary.');
+    }
+    return data.summary;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Support summary request timed out after 15s.');
+    }
+    throw err instanceof Error
+      ? err
+      : new Error('Unable to reach Smart Tracking sideband.');
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export function useSmartTrackingSubscription() {
   const setStatus = useSetAtom(smartTrackingStatusAtom);
   const setAvailable = useSetAtom(smartTrackingAvailableAtom);
@@ -576,6 +629,10 @@ export function useSmartTracking() {
 
   const resetStraps = useCallback(async () => {
     return postSideband('/api/ik/strap/reset', {});
+  }, []);
+
+  const resetLearnedState = useCallback(async () => {
+    return postSideband('/api/ik/reset-learned', {});
   }, []);
 
   const proportionsAction = useCallback(
@@ -634,6 +691,8 @@ export function useSmartTracking() {
     setShowLearnedTrackers,
     updateConfig,
     resetStraps,
+    resetLearnedState,
+    fetchSupportSummary,
     proportionsAction,
     recorderAction,
     startAutoMount,

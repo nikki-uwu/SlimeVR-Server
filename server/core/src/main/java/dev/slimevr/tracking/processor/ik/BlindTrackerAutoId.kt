@@ -128,6 +128,7 @@ class BlindTrackerAutoId {
 		private const val GAP_RESET_S = 0.15
 		private const val EDGE_TRIM_S = 0.40
 		private const val TARGET_SAMPLE_DT_S = 0.025
+		private const val MAX_SUBSAMPLED_FRAMES = 6_000
 		private const val MIN_FIT_SAMPLES = 25
 		private const val MAX_PAIR_FIT_SAMPLES = 700
 		private const val MIN_HAND_FIT_SAMPLES = 30
@@ -1058,6 +1059,16 @@ class BlindTrackerAutoId {
 					idxBuf[ns++] = i
 					i += stride
 				}
+			}
+			if (ns > MAX_SUBSAMPLED_FRAMES) {
+				val step = (ns + MAX_SUBSAMPLED_FRAMES - 1) / MAX_SUBSAMPLED_FRAMES
+				var outNs = 0
+				var s = 0
+				while (s < ns) {
+					idxBuf[outNs++] = idxBuf[s]
+					s += step
+				}
+				ns = outNs
 			}
 			val idxList = if (workspace != null) idxBuf else idxBuf.copyOf(ns)
 			workspace?.ensureSubsampledHmd(ns)

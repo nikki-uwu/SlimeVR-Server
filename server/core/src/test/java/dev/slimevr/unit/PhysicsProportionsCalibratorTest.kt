@@ -1019,7 +1019,11 @@ class PhysicsProportionsCalibratorTest {
 
 		val cal07Full = PhysicsProportionsCalibrator()
 		feedSliceV2(cal07Full, s07Full)
-		assertEquals(s07Full.t.size, cal07Full.snapshot(hpm).frameCount)
+		var expectedCompactedFrames = s07Full.t.size
+		while (expectedCompactedFrames > PhysicsProportionsCalibrator.MAX_FRAMES) {
+			expectedCompactedFrames = (expectedCompactedFrames + 1) / 2
+		}
+		assertEquals(expectedCompactedFrames, cal07Full.snapshot(hpm).frameCount)
 		val res07Full = cal07Full.stopAndSolve(hpm, yFloorM = 0.0)
 		assertEquals(0, cal07Full.snapshot(hpm).frameCount, "Buffers must be freed immediately after stopAndSolve")
 		solvedFullRateCache[SolvedFullRateKey(f07.name, java.lang.Double.doubleToRawLongBits(0.0), java.lang.Double.doubleToRawLongBits(211.2))] =

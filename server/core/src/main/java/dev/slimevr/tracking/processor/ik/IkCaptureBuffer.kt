@@ -21,7 +21,7 @@ internal class IkCaptureBuffer(
 ) {
 	companion object {
 		const val DEFAULT_INITIAL_CAP = 2048
-		const val DEFAULT_MAX_FRAMES = 36_000
+		const val DEFAULT_MAX_FRAMES = 24_000
 	}
 
 	var count: Int = 0
@@ -256,6 +256,64 @@ internal class IkCaptureBuffer(
 		writeHandRotAndReset(idx, hasRotL, hRotL4, needRstL, hasRotR, hRotR4, needRstR)
 		count = idx + 1
 	}
+
+	/**
+	 * Zero-allocation in-place 2x compaction keeping even-indexed frames (`0, 2, 4, ...`).
+	 * Keeps memory strictly bounded at `<= maxFrames` for long calibrations under `-Xmx128M`.
+	 */
+	fun compactHalfInPlace(): Int {
+		if (count <= 1) return count
+		val newCount = (count + 1) / 2
+		compactDouble1(tSec, newCount)
+		compactFloatStride(hmdPos, 3, newCount)
+		compactFloatStride(hmdRot, 4, newCount)
+		compactInt1(connMask, newCount)
+		compactInt1(freshMask, newCount)
+		compactBoolStride(connPerSlot, kAlloc, newCount)
+		compactBoolStride(freshPerSlot, kAlloc, newCount)
+		compactFloatStride(qRaw, kAlloc * 4, newCount)
+		compactFloatStride(aRaw, kAlloc * 3, newCount)
+		compactBoolStride(hasHandL, 1, newCount)
+		compactFloatStride(handPosL, 3, newCount)
+		compactBoolStride(hasHandR, 1, newCount)
+		compactFloatStride(handPosR, 3, newCount)
+		compactBoolStride(hasHandRotL, 1, newCount)
+		compactFloatStride(handRotL, 4, newCount)
+		compactBoolStride(handNeedResetL, 1, newCount)
+		compactBoolStride(hasHandRotR, 1, newCount)
+		compactFloatStride(handRotR, 4, newCount)
+		compactBoolStride(handNeedResetR, 1, newCount)
+		count = newCount
+		return newCount
+	}
+
+	private fun compactDouble1(arr: DoubleArray?, newCount: Int) {
+		if (arr == null) return
+		for (d in 1 until newCount) arr[d] = arr[d shl 1]
+	}
+
+	private fun compactInt1(arr: IntArray?, newCount: Int) {
+		if (arr == null) return
+		for (d in 1 until newCount) arr[d] = arr[d shl 1]
+	}
+
+	private fun compactBoolStride(arr: BooleanArray?, stride: Int, newCount: Int) {
+		if (arr == null) return
+		if (stride == 1) {
+			for (d in 1 until newCount) arr[d] = arr[d shl 1]
+		} else {
+			for (d in 1 until newCount) {
+				System.arraycopy(arr, (d shl 1) * stride, arr, d * stride, stride)
+			}
+		}
+	}
+
+	private fun compactFloatStride(arr: FloatArray?, stride: Int, newCount: Int) {
+		if (arr == null) return
+		for (d in 1 until newCount) {
+			System.arraycopy(arr, (d shl 1) * stride, arr, d * stride, stride)
+		}
+	}
 }
 
 /** Zero-allocation hand/controller fallback resolver shared across 200 Hz IK loops and [LiveSwapMonitor]. */
@@ -311,7 +369,9 @@ internal class HandFallbackCache {
 /** Preallocated zero-allocation tick gating, timestamp tracking, hand resolution, and scratch packing helper. */
 internal class IkSkeletonCaptureHelper(initialMaxTrackers: Int = IkDefaults.NUM_IMUS) {
 	companion object {
-		const val MIN_SAMPLE_INTERVAL_NS = 5_000_000L
+		const val DEFAULT_MIN_SAMPLE_INTERVAL_NS = 5_000_000L
+		const val MAX_SAMPLE_INTERVAL_NS = 40_000_000L
+		const val MIN_SAMPLE_INTERVAL_NS = DEFAULT_MIN_SAMPLE_INTERVAL_NS
 		const val HEARTBEAT_INTERVAL_NS = 40_000_000L
 		const val STALE_IMU_NS = 100_000_000L
 		const val HAND_BIT_POS = 1
@@ -319,6 +379,7 @@ internal class IkSkeletonCaptureHelper(initialMaxTrackers: Int = IkDefaults.NUM_
 		const val HAND_BIT_NEED_RESET = 4
 	}
 
+	var minSampleIntervalNs: Long = DEFAULT_MIN_SAMPLE_INTERVAL_NS
 	private val initialSlots = max(1, initialMaxTrackers)
 	var prevTickTrackerNs: LongArray = LongArray(initialSlots)
 		private set
@@ -371,14 +432,20 @@ internal class IkSkeletonCaptureHelper(initialMaxTrackers: Int = IkDefaults.NUM_
 
 	fun resetTiming() {
 		resetTickStampsOnly()
+		minSampleIntervalNs = DEFAULT_MIN_SAMPLE_INTERVAL_NS
 		handCache.clear()
 		resolvedHandL = null
 		resolvedHandR = null
 	}
 
+	fun doubleSampleInterval(): Long {
+		minSampleIntervalNs = min(MAX_SAMPLE_INTERVAL_NS, minSampleIntervalNs * 2L)
+		return minSampleIntervalNs
+	}
+
 	fun isTickReady200Hz(nowNs: Long, trackers: Array<out Tracker?>, nTrackers: Int, head: Tracker?): Boolean {
 		val elapsedNs = if (!hasLastSample) Long.MAX_VALUE else nowNs - lastSampleNs
-		if (elapsedNs < MIN_SAMPLE_INTERVAL_NS) return false
+		if (elapsedNs < minSampleIntervalNs) return false
 		val limit = min(max(0, nTrackers), trackers.size)
 		if (limit > prevTickTrackerNs.size) ensureSlotCapacity(limit)
 		var hasAnyDataTick = false
