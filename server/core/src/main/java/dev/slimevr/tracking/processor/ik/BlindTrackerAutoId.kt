@@ -120,6 +120,7 @@ class BlindTrackerAutoId {
 		val autoId: AutoIdResult,
 		val bestTreeGap: Double,
 		val bestNormResDrop: Double,
+		val assignedTreeScore: Double = Double.NaN,
 	)
 
 	companion object {
@@ -249,6 +250,7 @@ class BlindTrackerAutoId {
 			var hOk = BooleanArray(0)
 			var ivScratch = IntArray(0)
 			var idxBuf = IntArray(0)
+			var polBackupSlotA = FloatArray(0)
 
 			// Subsampled ns-length HMD and tracker arrays
 			var ts = DoubleArray(0)
@@ -351,6 +353,7 @@ class BlindTrackerAutoId {
 				if (hOk.size < cap) hOk = BooleanArray(cap)
 				if (ivScratch.size < cap) ivScratch = IntArray(cap)
 				if (idxBuf.size < cap) idxBuf = IntArray(cap)
+				if (polBackupSlotA.size < n3) polBackupSlotA = FloatArray(n3)
 			}
 
 			fun ensureSubsampledHmd(ns: Int) {
@@ -773,7 +776,7 @@ class BlindTrackerAutoId {
 
 			val slotCounts = IntArray(IkDefaults.NUM_IMUS)
 			for (i in 0 until n) {
-				val cm = connMask[i]
+				val cm = connMask[i] and freshMask[i]
 				for (s in 0 until IkDefaults.NUM_IMUS) {
 					if ((cm and (1 shl s)) != 0) slotCounts[s]++
 				}
@@ -1746,62 +1749,25 @@ class BlindTrackerAutoId {
 			val treeEdgeV = IntArray(nTreeEdges) { edgeVList[it] }
 			val treeEdgeGrav = BooleanArray(nTreeEdges) { edgeGravList[it] }
 
-			fun physTreeScore(aByRl: IntArray): Double {
-				val chB = aByRl[chL]
-				var sVal = -1.5 * min(12.0, hmdCosts[chB])
-				for (ei in 0 until nTreeEdges) {
-					val bu = aByRl[treeEdgeU[ei]]
-					val bv = aByRl[treeEdgeV[ei]]
-					val cClamped = min(12.0, costMat[bu * k + bv])
-					sVal -= 2.5 * ln1p(cClamped)
-					if (treeEdgeGrav[ei] && uDotG[bu * k + bv] > 0.02) {
-						sVal -= 0.50
-					}
-				}
-				if (hasArms) {
-					val luB = aByRl[luaL]
-					val ruB = aByRl[ruaL]
-					if (hasLhExc) sVal -= 0.30 * min(30.0, lhFits[luB].stdCm)
-					if (hasRhExc) sVal -= 0.30 * min(30.0, rhFits[ruB].stdCm)
-				}
-				return sVal
-			}
-
-			fun maxAffectedNormResDrop(aCur: IntArray, aAlt: IntArray, rlA: Int, rlB: Int): Double {
-				var maxDrop = -99.0
-				if (rlA == chL || rlB == chL) {
-					val hfCur = hmdFits[aCur[chL]]
-					val hfAlt = hmdFits[aAlt[chL]]
-					val nrCur = if (hfCur.ok) min(4.0, hfCur.normRes) else 4.0
-					val nrAlt = if (hfAlt.ok) min(4.0, hfAlt.normRes) else 4.0
-					maxDrop = max(maxDrop, nrCur - nrAlt)
-				}
-				for (ei in 0 until nTreeEdges) {
-					val uL = treeEdgeU[ei]
-					val vL = treeEdgeV[ei]
-					if (uL == rlA || vL == rlA || uL == rlB || vL == rlB) {
-						val nrCur = min(4.0, normResMat[aCur[uL] * k + aCur[vL]])
-						val nrAlt = min(4.0, normResMat[aAlt[uL] * k + aAlt[vL]])
-						maxDrop = max(maxDrop, nrCur - nrAlt)
-					}
-				}
-				return if (maxDrop > -90.0) maxDrop else 0.0
-			}
-
-			fun countGravityViolations(aByRl: IntArray): Int {
-				var cnt = 0
-				for (ei in 0 until nTreeEdges) {
-					if (treeEdgeGrav[ei]) {
-						val bu = aByRl[treeEdgeU[ei]]
-						val bv = aByRl[treeEdgeV[ei]]
-						if (uDotG[bu * k + bv] > 0.02) cnt++
-						if (uDotG[bv * k + bu] < -0.02) cnt++
-					}
-				}
-				return cnt
-			}
-
-			val bestTreeScore = physTreeScore(bestAssign)
+			val bestTreeScore = physTreeScore(
+				aByRl = bestAssign,
+				k = k,
+				chL = chL,
+				hasArms = hasArms,
+				luaL = luaL,
+				ruaL = ruaL,
+				hasLhExc = hasLhExc,
+				hasRhExc = hasRhExc,
+				nTreeEdges = nTreeEdges,
+				treeEdgeU = treeEdgeU,
+				treeEdgeV = treeEdgeV,
+				treeEdgeGrav = treeEdgeGrav,
+				hmdCosts = hmdCosts,
+				costMat = costMat,
+				uDotG = uDotG,
+				lhFits = lhFits,
+				rhFits = rhFits,
+			)
 
 			// 12. Predicted role per blind tracker & BoneTiers
 			val predictedRoles = IntArray(k)
@@ -1814,224 +1780,77 @@ class BlindTrackerAutoId {
 			val swapCandidates = ArrayList<SwapCandidate>()
 			var bestReportedGap = 0.0
 			var bestReportedNormResDrop = 0.0
+			var reportedAssignedTreeScore = Double.NaN
 			var reportedSnrLr = snrLrOut
 			var reportedWSignedCm = wSignedCmOut
 			var reportedSnrUa = snrUaOut
 			var reportedWUaCm = wUaCmOut
 
 			if (assignedRoles != null && assignedRoles.size == k) {
-				val invAssigned = IntArray(k) { -1 }
-				var validAssigned = true
-				for (bi in 0 until k) {
-					val r = assignedRoles[bi]
-					val rl = if (r in 0 until IkDefaults.NUM_IMUS) roleToLocal[r] else -1
-					if (rl < 0 || invAssigned[rl] >= 0) {
-						validAssigned = false
-						break
-					}
-					invAssigned[rl] = bi
-				}
-				if (validAssigned) {
-					val scAssigned = physTreeScore(invAssigned)
-					val gravViolAssigned = countGravityViolations(invAssigned)
-
-					// Evaluate L/R turning locks directly on the assigned thigh & arm trackers
-					val bHipUse = bestAssign[hpL]
-					val psiHipUse = if (waL >= 0) {
-						val bWaUse = bestAssign[waL]
-						hmdFits[bCh].th + pairFits[bCh * k + bWaUse].th + pairFits[bWaUse * k + bHipUse].th
-					} else {
-						hmdFits[bCh].th + pairFits[bCh * k + bHipUse].th
-					}
-					val legAssignedEval = evalLegTurningLock(
-						ns = ns,
-						k = k,
-						bHip = bHipUse,
-						bThL = invAssigned[lthL],
-						bThR = invAssigned[rthL],
-						psiHip = psiHipUse,
-						rS = rS,
-						kS = kS,
-						aS = aS,
-						vS = vS,
-						vhS = vhS,
-						phS = phS,
-						rhS = rhS,
-						hyThr = hyThr,
-						xRightHmd = xRightHmd,
-						pairFits = pairFits,
-						ws = pairWs,
-						pacer = pacer,
-						paceEpoch = paceEpoch,
-						paceEpochSource = paceEpochSource,
-					) ?: return null
-					reportedSnrLr = legAssignedEval.snrLr
-					reportedWSignedCm = legAssignedEval.wSignedCm
-
-					var armHandMarginAssigned = 0.0
-					var armMinHandStd = 99.0
-					if (hasArms) {
-						val armAssignedEval = evalArmTurningLock(
-							ns = ns,
-							k = k,
-							bCh = bCh,
-							bUaL = invAssigned[luaL],
-							bUaR = invAssigned[ruaL],
-							psiCh = hmdFits[bCh].th,
-							rS = rS,
-							kS = kS,
-							aS = aS,
-							vS = vS,
-							vhS = vhS,
-							phS = phS,
-							rhS = rhS,
-							hyThr = hyThr,
-							xRightHmd = xRightHmd,
-							pairFits = pairFits,
-							ws = pairWs,
-							pacer = pacer,
-							paceEpoch = paceEpoch,
-							paceEpochSource = paceEpochSource,
-						) ?: return null
-						reportedSnrUa = armAssignedEval.snrUa
-						reportedWUaCm = armAssignedEval.wUaCm
-						if (hasLhExc) {
-							armHandMarginAssigned += lhFits[invAssigned[ruaL]].stdCm - lhFits[invAssigned[luaL]].stdCm
-							armMinHandStd = min(armMinHandStd, min(lhFits[invAssigned[luaL]].stdCm, lhFits[invAssigned[ruaL]].stdCm))
-						}
-						if (hasRhExc) {
-							armHandMarginAssigned += rhFits[invAssigned[luaL]].stdCm - rhFits[invAssigned[ruaL]].stdCm
-							armMinHandStd = min(armMinHandStd, min(rhFits[invAssigned[luaL]].stdCm, rhFits[invAssigned[ruaL]].stdCm))
-						}
-					}
-
-					val sameThighPair = (
-						(invAssigned[lthL] == bestAssign[lthL] && invAssigned[rthL] == bestAssign[rthL]) ||
-							(invAssigned[lthL] == bestAssign[rthL] && invAssigned[rthL] == bestAssign[lthL])
-						)
-					val sameArmPair = hasArms &&
-						(
-							(invAssigned[luaL] == bestAssign[luaL] && invAssigned[ruaL] == bestAssign[ruaL]) ||
-								(invAssigned[luaL] == bestAssign[ruaL] && invAssigned[ruaL] == bestAssign[luaL])
-							)
-
-					val checkRoles = ArrayList<Pair<Int, Int>>(8)
-					checkRoles.add(IkDefaults.IMU_L_THIGH to IkDefaults.IMU_R_THIGH)
-					checkRoles.add(IkDefaults.IMU_L_SHIN to IkDefaults.IMU_R_SHIN)
-					checkRoles.add(IkDefaults.IMU_HIP to IkDefaults.IMU_CHEST)
-					if (waL >= 0) {
-						checkRoles.add(IkDefaults.IMU_HIP to IkDefaults.IMU_WAIST)
-						checkRoles.add(IkDefaults.IMU_WAIST to IkDefaults.IMU_CHEST)
-					}
-					if (hasArms) {
-						checkRoles.add(IkDefaults.IMU_L_UA to IkDefaults.IMU_R_UA)
-					}
-					checkRoles.add(IkDefaults.IMU_L_THIGH to IkDefaults.IMU_L_SHIN)
-					checkRoles.add(IkDefaults.IMU_R_THIGH to IkDefaults.IMU_R_SHIN)
-
-					var lthRthTriggered = false
-					val thighConfirmedRight = (reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm > SWAP_W_SIGNED_MIN_CM)
-					val shoulderConfirmedRight = (reportedSnrUa >= 12.0 && reportedWUaCm > SWAP_W_UA_MIN_CM)
-					val shinsMatchBest = (invAssigned[lshL] == bestAssign[lshL] && invAssigned[rshL] == bestAssign[rshL])
-					val candWork = invAssigned.copyOf()
-					for ((ra0, rb0) in checkRoles) {
-						val ra = min(ra0, rb0)
-						val rb = max(ra0, rb0)
-						val rlA = roleToLocal[ra]
-						val rlB = roleToLocal[rb]
-						if (rlA < 0 || rlB < 0) continue
-
-						System.arraycopy(invAssigned, 0, candWork, 0, k)
-						candWork[rlA] = invAssigned[rlB]
-						candWork[rlB] = invAssigned[rlA]
-
-						val scAlt = physTreeScore(candWork)
-						val gap = scAlt - scAssigned
-						val normResDrop = maxAffectedNormResDrop(invAssigned, candWork, rlA, rlB)
-						if (gap > bestReportedGap) {
-							bestReportedGap = gap
-							bestReportedNormResDrop = normResDrop
-						}
-
-						val label = "${roleLabel(ra)}<->${roleLabel(rb)}"
-						if (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) {
-							val lrLock = sameThighPair &&
-								reportedSnrLr >= SNR_LR_CONFIDENT &&
-								reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM &&
-								gap >= SWAP_TURN_TREE_GAP_FLOOR
-							// Suppress pure thigh tree-swap if turning physics already confirmed thighs are right and shins are mismatched.
-							val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
-								normResDrop >= SWAP_NORM_RES_DROP_MIN &&
-								!(thighConfirmedRight && !shinsMatchBest)
-							if (lrLock || treeSwap) {
-								lthRthTriggered = true
-								val reason = if (lrLock) {
-									"Turning L/R lock (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
-								} else {
-									"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
-								}
-								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
-							}
-						} else if (ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN) {
-							val pairedFullLegSwap = lthRthTriggered &&
-								invAssigned[lshL] == bestAssign[rshL] &&
-								invAssigned[rshL] == bestAssign[lshL]
-							// Suppress spurious shin tree-swap when L_TH<->R_TH already triggered and shins match bestAssign.
-							val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
-								normResDrop >= SWAP_NORM_RES_DROP_MIN &&
-								!(lthRthTriggered && shinsMatchBest)
-							if (treeSwap || pairedFullLegSwap) {
-								val reason = if (pairedFullLegSwap) {
-									"Paired full-leg L/R swap with thighs (snrLr=${"%.1f".format(reportedSnrLr)})"
-								} else {
-									"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
-								}
-								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
-							}
-						} else if (ra == IkDefaults.IMU_L_UA && rb == IkDefaults.IMU_R_UA) {
-							val shoulderLock = sameArmPair &&
-								reportedSnrUa >= SWAP_SNR_UA_MIN &&
-								reportedWUaCm < -SWAP_W_UA_MIN_CM &&
-								gap >= SWAP_TURN_TREE_GAP_FLOOR
-							val handSphereLock = sameArmPair &&
-								!shoulderConfirmedRight &&
-								(hasLhExc || hasRhExc) &&
-								armMinHandStd < 6.0 &&
-								armHandMarginAssigned < -0.5 &&
-								gap >= 0.35 &&
-								normResDrop >= SWAP_ARM_HAND_NORM_DROP_MIN
-							if (shoulderLock || handSphereLock) {
-								val reason = if (shoulderLock) {
-									"Shoulder turning lock (snrUa=${"%.1f".format(reportedSnrUa)}, wUa=${"%.1f".format(reportedWUaCm)} cm, treeGap=${"%.2f".format(gap)})"
-								} else {
-									"Active hand-sphere L/R mismatch (minStd=${"%.2f".format(armMinHandStd)} cm, treeGap=${"%.2f".format(gap)})"
-								}
-								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
-							}
-						} else if (ra == IkDefaults.IMU_HIP && rb == IkDefaults.IMU_WAIST) {
-							val gravImproved = countGravityViolations(candWork) < gravViolAssigned
-							if ((gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN) ||
-								(gap >= SWAP_HIP_WAIST_GAP_MIN && gravImproved)
-							) {
-								val reason = "Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}, gravImproved=$gravImproved"
-								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
-							}
-						} else {
-							val gravImproved = countGravityViolations(candWork) < gravViolAssigned
-							val clearDrop = gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN
-							val strongGapConfirm = gap >= SWAP_STRONG_TREE_GAP_MIN &&
-								(normResDrop >= SWAP_STRONG_NORM_RES_DROP_MIN || gravImproved)
-							if (clearDrop || strongGapConfirm) {
-								val reason = "Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
-								swapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
-							}
-						}
-					}
-
-					if (swapCandidates.size > 1) {
-						swapCandidates.sortByDescending { it.gapScore }
-					}
-				}
+				val swapMetrics = doubleArrayOf(
+					bestReportedGap,
+					bestReportedNormResDrop,
+					reportedAssignedTreeScore,
+					reportedSnrLr,
+					reportedWSignedCm,
+					reportedSnrUa,
+					reportedWUaCm,
+				)
+				val verifyOk = verifyAssignedSwapCandidates(
+					assignedRoles = assignedRoles,
+					ns = ns,
+					k = k,
+					roleToLocal = roleToLocal,
+					bestAssign = bestAssign,
+					chL = chL,
+					waL = waL,
+					hpL = hpL,
+					lthL = lthL,
+					rthL = rthL,
+					lshL = lshL,
+					rshL = rshL,
+					luaL = luaL,
+					ruaL = ruaL,
+					bCh = bCh,
+					hasArms = hasArms,
+					hasLhExc = hasLhExc,
+					hasRhExc = hasRhExc,
+					nTreeEdges = nTreeEdges,
+					treeEdgeU = treeEdgeU,
+					treeEdgeV = treeEdgeV,
+					treeEdgeGrav = treeEdgeGrav,
+					hmdFits = hmdFits,
+					hmdCosts = hmdCosts,
+					pairFits = pairFits,
+					costMat = costMat,
+					normResMat = normResMat,
+					uDotG = uDotG,
+					lhFits = lhFits,
+					rhFits = rhFits,
+					rS = rS,
+					kS = kS,
+					aS = aS,
+					vS = vS,
+					vhS = vhS,
+					phS = phS,
+					rhS = rhS,
+					hyThr = hyThr,
+					xRightHmd = xRightHmd,
+					pairWs = pairWs,
+					pacer = pacer,
+					paceEpoch = paceEpoch,
+					paceEpochSource = paceEpochSource,
+					outSwapCandidates = swapCandidates,
+					outMetrics7 = swapMetrics,
+				)
+				if (!verifyOk) return null
+				bestReportedGap = swapMetrics[0]
+				bestReportedNormResDrop = swapMetrics[1]
+				reportedAssignedTreeScore = swapMetrics[2]
+				reportedSnrLr = swapMetrics[3]
+				reportedWSignedCm = swapMetrics[4]
+				reportedSnrUa = swapMetrics[5]
+				reportedWUaCm = swapMetrics[6]
 			}
 
 			val lrConfident = reportedSnrLr >= SNR_LR_CONFIDENT
@@ -2052,7 +1871,457 @@ class BlindTrackerAutoId {
 				promptMessage = promptMsg,
 				swapCandidates = swapCandidates,
 			)
-			return SwapEvalResult(result, bestReportedGap, bestReportedNormResDrop)
+			return SwapEvalResult(result, bestReportedGap, bestReportedNormResDrop, reportedAssignedTreeScore)
+		}
+
+		private fun physTreeScore(
+			aByRl: IntArray,
+			k: Int,
+			chL: Int,
+			hasArms: Boolean,
+			luaL: Int,
+			ruaL: Int,
+			hasLhExc: Boolean,
+			hasRhExc: Boolean,
+			nTreeEdges: Int,
+			treeEdgeU: IntArray,
+			treeEdgeV: IntArray,
+			treeEdgeGrav: BooleanArray,
+			hmdCosts: DoubleArray,
+			costMat: DoubleArray,
+			uDotG: DoubleArray,
+			lhFits: Array<HandFit>,
+			rhFits: Array<HandFit>,
+		): Double {
+			val chB = aByRl[chL]
+			var sVal = -1.5 * min(12.0, hmdCosts[chB])
+			for (ei in 0 until nTreeEdges) {
+				val bu = aByRl[treeEdgeU[ei]]
+				val bv = aByRl[treeEdgeV[ei]]
+				val cClamped = min(12.0, costMat[bu * k + bv])
+				sVal -= 2.5 * ln1p(cClamped)
+				if (treeEdgeGrav[ei] && uDotG[bu * k + bv] > 0.02) {
+					sVal -= 0.50
+				}
+			}
+			if (hasArms) {
+				val luB = aByRl[luaL]
+				val ruB = aByRl[ruaL]
+				if (hasLhExc) sVal -= 0.30 * min(30.0, lhFits[luB].stdCm)
+				if (hasRhExc) sVal -= 0.30 * min(30.0, rhFits[ruB].stdCm)
+			}
+			return sVal
+		}
+
+		private fun maxAffectedNormResDrop(
+			aCur: IntArray,
+			aAlt: IntArray,
+			rlA: Int,
+			rlB: Int,
+			k: Int,
+			chL: Int,
+			nTreeEdges: Int,
+			treeEdgeU: IntArray,
+			treeEdgeV: IntArray,
+			hmdFits: Array<HmdFit>,
+			normResMat: DoubleArray,
+		): Double {
+			var maxDrop = -99.0
+			if (rlA == chL || rlB == chL) {
+				val hfCur = hmdFits[aCur[chL]]
+				val hfAlt = hmdFits[aAlt[chL]]
+				val nrCur = if (hfCur.ok) min(4.0, hfCur.normRes) else 4.0
+				val nrAlt = if (hfAlt.ok) min(4.0, hfAlt.normRes) else 4.0
+				maxDrop = max(maxDrop, nrCur - nrAlt)
+			}
+			for (ei in 0 until nTreeEdges) {
+				val uL = treeEdgeU[ei]
+				val vL = treeEdgeV[ei]
+				if (uL == rlA || vL == rlA || uL == rlB || vL == rlB) {
+					val nrCur = min(4.0, normResMat[aCur[uL] * k + aCur[vL]])
+					val nrAlt = min(4.0, normResMat[aAlt[uL] * k + aAlt[vL]])
+					maxDrop = max(maxDrop, nrCur - nrAlt)
+				}
+			}
+			return if (maxDrop > -90.0) maxDrop else 0.0
+		}
+
+		private fun countGravityViolations(
+			aByRl: IntArray,
+			k: Int,
+			nTreeEdges: Int,
+			treeEdgeU: IntArray,
+			treeEdgeV: IntArray,
+			treeEdgeGrav: BooleanArray,
+			uDotG: DoubleArray,
+		): Int {
+			var cnt = 0
+			for (ei in 0 until nTreeEdges) {
+				if (treeEdgeGrav[ei]) {
+					val bu = aByRl[treeEdgeU[ei]]
+					val bv = aByRl[treeEdgeV[ei]]
+					if (uDotG[bu * k + bv] > 0.02) cnt++
+					if (uDotG[bv * k + bu] < -0.02) cnt++
+				}
+			}
+			return cnt
+		}
+
+		private fun verifyAssignedSwapCandidates(
+			assignedRoles: IntArray,
+			ns: Int,
+			k: Int,
+			roleToLocal: IntArray,
+			bestAssign: IntArray,
+			chL: Int,
+			waL: Int,
+			hpL: Int,
+			lthL: Int,
+			rthL: Int,
+			lshL: Int,
+			rshL: Int,
+			luaL: Int,
+			ruaL: Int,
+			bCh: Int,
+			hasArms: Boolean,
+			hasLhExc: Boolean,
+			hasRhExc: Boolean,
+			nTreeEdges: Int,
+			treeEdgeU: IntArray,
+			treeEdgeV: IntArray,
+			treeEdgeGrav: BooleanArray,
+			hmdFits: Array<HmdFit>,
+			hmdCosts: DoubleArray,
+			pairFits: Array<PairFit>,
+			costMat: DoubleArray,
+			normResMat: DoubleArray,
+			uDotG: DoubleArray,
+			lhFits: Array<HandFit>,
+			rhFits: Array<HandFit>,
+			rS: Array<DoubleArray>,
+			kS: Array<DoubleArray>,
+			aS: Array<DoubleArray>,
+			vS: Array<BooleanArray>,
+			vhS: BooleanArray,
+			phS: DoubleArray,
+			rhS: DoubleArray,
+			hyThr: Double,
+			xRightHmd: DoubleArray,
+			pairWs: EvalWorkspace,
+			pacer: CooperativePacer?,
+			paceEpoch: Long,
+			paceEpochSource: AtomicLong?,
+			outSwapCandidates: ArrayList<SwapCandidate>,
+			outMetrics7: DoubleArray,
+		): Boolean {
+			val invAssigned = IntArray(k) { -1 }
+			var validAssigned = true
+			for (bi in 0 until k) {
+				val r = assignedRoles[bi]
+				val rl = if (r in 0 until IkDefaults.NUM_IMUS) roleToLocal[r] else -1
+				if (rl < 0 || invAssigned[rl] >= 0) {
+					validAssigned = false
+					break
+				}
+				invAssigned[rl] = bi
+			}
+			if (!validAssigned) return true
+
+			val scAssigned = physTreeScore(
+				aByRl = invAssigned,
+				k = k,
+				chL = chL,
+				hasArms = hasArms,
+				luaL = luaL,
+				ruaL = ruaL,
+				hasLhExc = hasLhExc,
+				hasRhExc = hasRhExc,
+				nTreeEdges = nTreeEdges,
+				treeEdgeU = treeEdgeU,
+				treeEdgeV = treeEdgeV,
+				treeEdgeGrav = treeEdgeGrav,
+				hmdCosts = hmdCosts,
+				costMat = costMat,
+				uDotG = uDotG,
+				lhFits = lhFits,
+				rhFits = rhFits,
+			)
+			outMetrics7[2] = scAssigned
+			val gravViolAssigned = countGravityViolations(
+				aByRl = invAssigned,
+				k = k,
+				nTreeEdges = nTreeEdges,
+				treeEdgeU = treeEdgeU,
+				treeEdgeV = treeEdgeV,
+				treeEdgeGrav = treeEdgeGrav,
+				uDotG = uDotG,
+			)
+
+			// Evaluate L/R turning locks directly on the assigned thigh & arm trackers
+			val bHipUse = bestAssign[hpL]
+			val psiHipUse = if (waL >= 0) {
+				val bWaUse = bestAssign[waL]
+				hmdFits[bCh].th + pairFits[bCh * k + bWaUse].th + pairFits[bWaUse * k + bHipUse].th
+			} else {
+				hmdFits[bCh].th + pairFits[bCh * k + bHipUse].th
+			}
+			val legAssignedEval = evalLegTurningLock(
+				ns = ns,
+				k = k,
+				bHip = bHipUse,
+				bThL = invAssigned[lthL],
+				bThR = invAssigned[rthL],
+				psiHip = psiHipUse,
+				rS = rS,
+				kS = kS,
+				aS = aS,
+				vS = vS,
+				vhS = vhS,
+				phS = phS,
+				rhS = rhS,
+				hyThr = hyThr,
+				xRightHmd = xRightHmd,
+				pairFits = pairFits,
+				ws = pairWs,
+				pacer = pacer,
+				paceEpoch = paceEpoch,
+				paceEpochSource = paceEpochSource,
+			) ?: return false
+			val reportedSnrLr = legAssignedEval.snrLr
+			val reportedWSignedCm = legAssignedEval.wSignedCm
+			outMetrics7[3] = reportedSnrLr
+			outMetrics7[4] = reportedWSignedCm
+
+			var reportedSnrUa = outMetrics7[5]
+			var reportedWUaCm = outMetrics7[6]
+			var armHandMarginAssigned = 0.0
+			var armMinHandStd = 99.0
+			if (hasArms) {
+				val armAssignedEval = evalArmTurningLock(
+					ns = ns,
+					k = k,
+					bCh = bCh,
+					bUaL = invAssigned[luaL],
+					bUaR = invAssigned[ruaL],
+					psiCh = hmdFits[bCh].th,
+					rS = rS,
+					kS = kS,
+					aS = aS,
+					vS = vS,
+					vhS = vhS,
+					phS = phS,
+					rhS = rhS,
+					hyThr = hyThr,
+					xRightHmd = xRightHmd,
+					pairFits = pairFits,
+					ws = pairWs,
+					pacer = pacer,
+					paceEpoch = paceEpoch,
+					paceEpochSource = paceEpochSource,
+				) ?: return false
+				reportedSnrUa = armAssignedEval.snrUa
+				reportedWUaCm = armAssignedEval.wUaCm
+				outMetrics7[5] = reportedSnrUa
+				outMetrics7[6] = reportedWUaCm
+				if (hasLhExc) {
+					armHandMarginAssigned += lhFits[invAssigned[ruaL]].stdCm - lhFits[invAssigned[luaL]].stdCm
+					armMinHandStd = min(armMinHandStd, min(lhFits[invAssigned[luaL]].stdCm, lhFits[invAssigned[ruaL]].stdCm))
+				}
+				if (hasRhExc) {
+					armHandMarginAssigned += rhFits[invAssigned[luaL]].stdCm - rhFits[invAssigned[ruaL]].stdCm
+					armMinHandStd = min(armMinHandStd, min(rhFits[invAssigned[luaL]].stdCm, rhFits[invAssigned[ruaL]].stdCm))
+				}
+			}
+
+			val sameThighPair = (
+				(invAssigned[lthL] == bestAssign[lthL] && invAssigned[rthL] == bestAssign[rthL]) ||
+					(invAssigned[lthL] == bestAssign[rthL] && invAssigned[rthL] == bestAssign[lthL])
+				)
+			val sameArmPair = hasArms &&
+				(
+					(invAssigned[luaL] == bestAssign[luaL] && invAssigned[ruaL] == bestAssign[ruaL]) ||
+						(invAssigned[luaL] == bestAssign[ruaL] && invAssigned[ruaL] == bestAssign[luaL])
+					)
+
+			val checkRoleA = IntArray(8)
+			val checkRoleB = IntArray(8)
+			var nCheckRoles = 0
+			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_THIGH
+			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_THIGH
+			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_SHIN
+			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_SHIN
+			checkRoleA[nCheckRoles] = IkDefaults.IMU_HIP
+			checkRoleB[nCheckRoles++] = IkDefaults.IMU_CHEST
+			if (waL >= 0) {
+				checkRoleA[nCheckRoles] = IkDefaults.IMU_HIP
+				checkRoleB[nCheckRoles++] = IkDefaults.IMU_WAIST
+				checkRoleA[nCheckRoles] = IkDefaults.IMU_WAIST
+				checkRoleB[nCheckRoles++] = IkDefaults.IMU_CHEST
+			}
+			if (hasArms) {
+				checkRoleA[nCheckRoles] = IkDefaults.IMU_L_UA
+				checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_UA
+			}
+			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_THIGH
+			checkRoleB[nCheckRoles++] = IkDefaults.IMU_L_SHIN
+			checkRoleA[nCheckRoles] = IkDefaults.IMU_R_THIGH
+			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_SHIN
+
+			var bestReportedGap = outMetrics7[0]
+			var bestReportedNormResDrop = outMetrics7[1]
+			var lthRthTriggered = false
+			val thighConfirmedRight = (reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm > SWAP_W_SIGNED_MIN_CM)
+			val shoulderConfirmedRight = (reportedSnrUa >= 12.0 && reportedWUaCm > SWAP_W_UA_MIN_CM)
+			val shinsMatchBest = (invAssigned[lshL] == bestAssign[lshL] && invAssigned[rshL] == bestAssign[rshL])
+			val candWork = invAssigned.copyOf()
+			for (ci in 0 until nCheckRoles) {
+				val ra0 = checkRoleA[ci]
+				val rb0 = checkRoleB[ci]
+				val ra = min(ra0, rb0)
+				val rb = max(ra0, rb0)
+				val rlA = roleToLocal[ra]
+				val rlB = roleToLocal[rb]
+				if (rlA < 0 || rlB < 0) continue
+
+				System.arraycopy(invAssigned, 0, candWork, 0, k)
+				candWork[rlA] = invAssigned[rlB]
+				candWork[rlB] = invAssigned[rlA]
+
+				val scAlt = physTreeScore(
+					aByRl = candWork,
+					k = k,
+					chL = chL,
+					hasArms = hasArms,
+					luaL = luaL,
+					ruaL = ruaL,
+					hasLhExc = hasLhExc,
+					hasRhExc = hasRhExc,
+					nTreeEdges = nTreeEdges,
+					treeEdgeU = treeEdgeU,
+					treeEdgeV = treeEdgeV,
+					treeEdgeGrav = treeEdgeGrav,
+					hmdCosts = hmdCosts,
+					costMat = costMat,
+					uDotG = uDotG,
+					lhFits = lhFits,
+					rhFits = rhFits,
+				)
+				val gap = scAlt - scAssigned
+				val normResDrop = maxAffectedNormResDrop(
+					aCur = invAssigned,
+					aAlt = candWork,
+					rlA = rlA,
+					rlB = rlB,
+					k = k,
+					chL = chL,
+					nTreeEdges = nTreeEdges,
+					treeEdgeU = treeEdgeU,
+					treeEdgeV = treeEdgeV,
+					hmdFits = hmdFits,
+					normResMat = normResMat,
+				)
+				if (gap > bestReportedGap) {
+					bestReportedGap = gap
+					bestReportedNormResDrop = normResDrop
+				}
+
+				val label = "${roleLabel(ra)}<->${roleLabel(rb)}"
+				if (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) {
+					val lrLock = sameThighPair &&
+						reportedSnrLr >= SNR_LR_CONFIDENT &&
+						reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM &&
+						gap >= SWAP_TURN_TREE_GAP_FLOOR
+					// Suppress pure thigh tree-swap if turning physics already confirmed thighs are right and shins are mismatched.
+					val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+						normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+						!(thighConfirmedRight && !shinsMatchBest)
+					if (lrLock || treeSwap) {
+						lthRthTriggered = true
+						val reason = if (lrLock) {
+							"Turning L/R lock (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
+						} else {
+							"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+						}
+						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					}
+				} else if (ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN) {
+					val pairedFullLegSwap = lthRthTriggered &&
+						invAssigned[lshL] == bestAssign[rshL] &&
+						invAssigned[rshL] == bestAssign[lshL]
+					// Suppress spurious shin tree-swap when L_TH<->R_TH already triggered and shins match bestAssign.
+					val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+						normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+						!(lthRthTriggered && shinsMatchBest)
+					if (treeSwap || pairedFullLegSwap) {
+						val reason = if (pairedFullLegSwap) {
+							"Paired full-leg L/R swap with thighs (snrLr=${"%.1f".format(reportedSnrLr)})"
+						} else {
+							"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+						}
+						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					}
+				} else if (ra == IkDefaults.IMU_L_UA && rb == IkDefaults.IMU_R_UA) {
+					val shoulderLock = sameArmPair &&
+						reportedSnrUa >= SWAP_SNR_UA_MIN &&
+						reportedWUaCm < -SWAP_W_UA_MIN_CM &&
+						gap >= SWAP_TURN_TREE_GAP_FLOOR
+					val handSphereLock = sameArmPair &&
+						!shoulderConfirmedRight &&
+						(hasLhExc || hasRhExc) &&
+						armMinHandStd < 6.0 &&
+						armHandMarginAssigned < -0.5 &&
+						gap >= 0.35 &&
+						normResDrop >= SWAP_ARM_HAND_NORM_DROP_MIN
+					if (shoulderLock || handSphereLock) {
+						val reason = if (shoulderLock) {
+							"Shoulder turning lock (snrUa=${"%.1f".format(reportedSnrUa)}, wUa=${"%.1f".format(reportedWUaCm)} cm, treeGap=${"%.2f".format(gap)})"
+						} else {
+							"Active hand-sphere L/R mismatch (minStd=${"%.2f".format(armMinHandStd)} cm, treeGap=${"%.2f".format(gap)})"
+						}
+						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					}
+				} else if (ra == IkDefaults.IMU_HIP && rb == IkDefaults.IMU_WAIST) {
+					val gravImproved = countGravityViolations(
+						aByRl = candWork,
+						k = k,
+						nTreeEdges = nTreeEdges,
+						treeEdgeU = treeEdgeU,
+						treeEdgeV = treeEdgeV,
+						treeEdgeGrav = treeEdgeGrav,
+						uDotG = uDotG,
+					) < gravViolAssigned
+					if ((gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN) ||
+						(gap >= SWAP_HIP_WAIST_GAP_MIN && gravImproved)
+					) {
+						val reason = "Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}, gravImproved=$gravImproved"
+						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					}
+				} else {
+					val gravImproved = countGravityViolations(
+						aByRl = candWork,
+						k = k,
+						nTreeEdges = nTreeEdges,
+						treeEdgeU = treeEdgeU,
+						treeEdgeV = treeEdgeV,
+						treeEdgeGrav = treeEdgeGrav,
+						uDotG = uDotG,
+					) < gravViolAssigned
+					val clearDrop = gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN
+					val strongGapConfirm = gap >= SWAP_STRONG_TREE_GAP_MIN &&
+						(normResDrop >= SWAP_STRONG_NORM_RES_DROP_MIN || gravImproved)
+					if (clearDrop || strongGapConfirm) {
+						val reason = "Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					}
+				}
+			}
+
+			if (outSwapCandidates.size > 1) {
+				outSwapCandidates.sortByDescending { it.gapScore }
+			}
+			outMetrics7[0] = bestReportedGap
+			outMetrics7[1] = bestReportedNormResDrop
+			return true
 		}
 
 		private fun evalLegTurningLock(
@@ -3402,6 +3671,13 @@ class LiveSwapMonitor(
 		private const val HIP_WAIST_GAP_ALERT = 0.35
 		private const val SNR_UA_ALERT = 20.0
 		private const val W_UA_ALERT_CM = 12.0
+		private const val CORE_MASK_6T =
+			(1 shl IkDefaults.IMU_HIP) or
+				(1 shl IkDefaults.IMU_CHEST) or
+				(1 shl IkDefaults.IMU_L_THIGH) or
+				(1 shl IkDefaults.IMU_R_THIGH) or
+				(1 shl IkDefaults.IMU_L_SHIN) or
+				(1 shl IkDefaults.IMU_R_SHIN)
 	}
 
 	// Fixed-capacity ~40 Hz ring buffers
@@ -3489,6 +3765,9 @@ class LiveSwapMonitor(
 	var activeAlert: SwapAlert? = null
 		private set
 
+	@Volatile
+	private var quarantinedSlotMask: Int = 0
+
 	val sampleCount: Int
 		get() = count
 
@@ -3534,6 +3813,7 @@ class LiveSwapMonitor(
 		lastEvalS = -1e9
 		isDismissed = false
 		activeAlert = null
+		quarantinedSlotMask = 0
 		hasPrevMotionSample = false
 		startNs = 0L
 		lastSkeletonIngestNs = 0L
@@ -3727,7 +4007,9 @@ class LiveSwapMonitor(
 				return false
 			}
 			val headTracker = skeleton.headTracker ?: return false
-			if (!headTracker.hasPosition || !headTracker.hasRotation) return false
+			if (!headTracker.status.sendData || !headTracker.hasPosition || !headTracker.hasRotation) return false
+			val headTickNs = headTracker.lastDataTickNs
+			if (headTickNs != 0L && (nowNs - headTickNs) > STALE_IMU_NS) return false
 
 			ContinuousMountingCalibrator.fillSkeletonTrackers(skeleton, scratchTrackers)
 			handCache.resolve(skeleton, nowNs)
@@ -3740,25 +4022,42 @@ class LiveSwapMonitor(
 
 			var connMask = 0
 			var freshMask = 0
+			var qMask = 0
 			for (k in 0 until NUM_TRACKERS) {
 				val tr = scratchTrackers[k]
 				val qOff = k * 4
 				val aOff = k * 3
-				if (tr != null && tr.status.sendData) {
-					connMask = connMask or (1 shl k)
-					val tickNs = tr.lastDataTickNs
-					if (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS) {
-						freshMask = freshMask or (1 shl k)
+				if (tr != null &&
+					tr.status.sendData &&
+					!IkDefaults.isExternal6DofOptical(tr) &&
+					IkDefaults.isPhysicalImuWithAccel(tr)
+				) {
+					if (!tr.accelPolarityTrusted) {
+						qMask = qMask or (1 shl k)
+						scratchQRaw36[qOff + 0] = 0f
+						scratchQRaw36[qOff + 1] = 0f
+						scratchQRaw36[qOff + 2] = 0f
+						scratchQRaw36[qOff + 3] = 1f
+						scratchARaw27[aOff + 0] = 0f
+						scratchARaw27[aOff + 1] = 0f
+						scratchARaw27[aOff + 2] = 0f
+					} else {
+						connMask = connMask or (1 shl k)
+						val tickNs = tr.lastDataTickNs
+						val maxAgeNs = max(STALE_IMU_NS, (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong())
+						if (tickNs == 0L || (nowNs - tickNs) <= maxAgeNs) {
+							freshMask = freshMask or (1 shl k)
+						}
+						val qr = tr.getRawRotation()
+						scratchQRaw36[qOff + 0] = qr.x
+						scratchQRaw36[qOff + 1] = qr.y
+						scratchQRaw36[qOff + 2] = qr.z
+						scratchQRaw36[qOff + 3] = qr.w
+						val acc = tr.getAcceleration()
+						scratchARaw27[aOff + 0] = acc.x
+						scratchARaw27[aOff + 1] = acc.y
+						scratchARaw27[aOff + 2] = acc.z
 					}
-					val qr = tr.getRawRotation()
-					scratchQRaw36[qOff + 0] = qr.x
-					scratchQRaw36[qOff + 1] = qr.y
-					scratchQRaw36[qOff + 2] = qr.z
-					scratchQRaw36[qOff + 3] = qr.w
-					val acc = tr.getAcceleration()
-					scratchARaw27[aOff + 0] = acc.x
-					scratchARaw27[aOff + 1] = acc.y
-					scratchARaw27[aOff + 2] = acc.z
 				} else {
 					scratchQRaw36[qOff + 0] = 0f
 					scratchQRaw36[qOff + 1] = 0f
@@ -3769,6 +4068,7 @@ class LiveSwapMonitor(
 					scratchARaw27[aOff + 2] = 0f
 				}
 			}
+			quarantinedSlotMask = qMask
 
 			val ph = headTracker.position
 			val qh = headTracker.getRotation()
@@ -3839,10 +4139,17 @@ class LiveSwapMonitor(
 			val n: Int
 			val epoch: Long
 			val curSeq: Long
+			val qMaskSnapshot: Int
 			synchronized(ringLock) {
 				if (isDismissed) {
 					evalWorkspace = null
 					workspaceReleaseRequested = false
+					return null
+				}
+				qMaskSnapshot = quarantinedSlotMask
+				if ((qMaskSnapshot and CORE_MASK_6T) != 0) {
+					activeAlert = null
+					lastEvalS = nowS
 					return null
 				}
 				if (lastEvalS > -1e8 && (nowS - lastEvalS) < minEvalIntervalS) return activeAlert
@@ -3896,8 +4203,11 @@ class LiveSwapMonitor(
 			pacer?.beginPass(epoch)
 
 			// Heavy BlindTrackerAutoId solve runs completely outside ringLock so VRServer never stalls
-			val detailed = try {
-				BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+			var candidateAlert: SwapAlert? = null
+			var detailed: BlindTrackerAutoId.SwapEvalResult? = null
+			var aborted = false
+			try {
+				detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
 					n = n,
 					tSec = evalTSec,
 					ph = evalPh,
@@ -3916,12 +4226,71 @@ class LiveSwapMonitor(
 					paceEpoch = epoch,
 					paceEpochSource = if (pacer != null) stateGenAtomic else null,
 				)
+				aborted = pacer != null && pacer.shouldAbort(stateGenAtomic)
+				val det = detailed
+				if (det != null && !aborted) {
+					val res = det.autoId
+					val filteredCands = if (qMaskSnapshot == 0 || res.swapCandidates.isEmpty()) {
+						res.swapCandidates
+					} else {
+						res.swapCandidates.filter { cand ->
+							(qMaskSnapshot and ((1 shl cand.roleA) or (1 shl cand.roleB))) == 0
+						}
+					}
+					if (res.ok && filteredCands.isNotEmpty()) {
+						val lrSwapFlag = res.snrLr >= SNR_LR_ALERT &&
+							res.wSignedCm < -W_SIGNED_ALERT_CM &&
+							filteredCands.any { it.roleA == IkDefaults.IMU_L_THIGH && it.roleB == IkDefaults.IMU_R_THIGH }
+						val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
+							res.wUaCm < -W_UA_ALERT_CM &&
+							filteredCands.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
+						val treeSwapFlag = (det.bestTreeGap >= TREE_GAP_ALERT && det.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
+							(det.bestTreeGap >= STRONG_TREE_GAP_ALERT && det.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
+						val handArmSwap = filteredCands.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
+							res.snrLr >= 12.0 &&
+							det.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
+						val hipWaistGravitySwap = filteredCands.any {
+							it.roleA == IkDefaults.IMU_HIP && it.roleB == IkDefaults.IMU_WAIST && it.gapScore >= HIP_WAIST_GAP_ALERT
+						}
+
+						if (lrSwapFlag || uaSwapFlag || treeSwapFlag || handArmSwap || hipWaistGravitySwap) {
+							val primary = filteredCands[0]
+							// In-place R_z(k*90) accel-polarity discriminator: suppress false swap alerts
+							// caused by an inverted sensor accelerometer rather than physically swapped trackers.
+							val isPolarityBug = isExplainedByInPlaceAccelPolarity(
+								n = n,
+								yFloorM = yFloorM,
+								ws = ws,
+								pacer = pacer,
+								epoch = epoch,
+								detailed = det,
+								primary = primary,
+								lrSwapFlag = lrSwapFlag,
+								uaSwapFlag = uaSwapFlag,
+							)
+							aborted = pacer != null && pacer.shouldAbort(stateGenAtomic)
+							if (!aborted && !isPolarityBug) {
+								val msg = "Possible tracker swap detected: ${primary.label}"
+								candidateAlert = SwapAlert(
+									candidates = filteredCands,
+									primary = primary,
+									message = msg,
+									timestampS = nowS,
+									snrLr = res.snrLr,
+									wSignedCm = res.wSignedCm,
+									snrUa = res.snrUa,
+									wUaCm = res.wUaCm,
+									treeGapScore = det.bestTreeGap,
+								)
+							}
+						}
+					}
+				}
 			} finally {
 				pacer?.endPass()
 			}
-			val aborted = pacer != null && pacer.shouldAbort(stateGenAtomic)
 
-			if (detailed == null) {
+			if (detailed == null || aborted) {
 				synchronized(ringLock) {
 					if (stateGenAtomic.get() == epoch && !isDismissed) {
 						if (!aborted) {
@@ -3932,44 +4301,6 @@ class LiveSwapMonitor(
 						return activeAlert
 					}
 					return null
-				}
-			}
-
-			val res = detailed.autoId
-			val candidateAlert: SwapAlert? = if (!res.ok || res.swapCandidates.isEmpty()) {
-				null
-			} else {
-				val lrSwapFlag = res.snrLr >= SNR_LR_ALERT &&
-					res.wSignedCm < -W_SIGNED_ALERT_CM &&
-					res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_THIGH && it.roleB == IkDefaults.IMU_R_THIGH }
-				val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
-					res.wUaCm < -W_UA_ALERT_CM &&
-					res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
-				val treeSwapFlag = (detailed.bestTreeGap >= TREE_GAP_ALERT && detailed.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
-					(detailed.bestTreeGap >= STRONG_TREE_GAP_ALERT && detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
-				val handArmSwap = res.swapCandidates.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
-					res.snrLr >= 12.0 &&
-					detailed.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
-				val hipWaistGravitySwap = res.swapCandidates.any {
-					it.roleA == IkDefaults.IMU_HIP && it.roleB == IkDefaults.IMU_WAIST && it.gapScore >= HIP_WAIST_GAP_ALERT
-				}
-
-				if (!lrSwapFlag && !uaSwapFlag && !treeSwapFlag && !handArmSwap && !hipWaistGravitySwap) {
-					null
-				} else {
-					val primary = res.swapCandidates[0]
-					val msg = "Possible tracker swap detected: ${primary.label}"
-					SwapAlert(
-						candidates = res.swapCandidates,
-						primary = primary,
-						message = msg,
-						timestampS = nowS,
-						snrLr = res.snrLr,
-						wSignedCm = res.wSignedCm,
-						snrUa = res.snrUa,
-						wUaCm = res.wUaCm,
-						treeGapScore = detailed.bestTreeGap,
-					)
 				}
 			}
 
@@ -4001,6 +4332,176 @@ class LiveSwapMonitor(
 					evalLock.unlock()
 				}
 			}
+		}
+	}
+
+	/**
+	 * Tests whether rotating sensor-local acceleration of [primary.roleA] or [primary.roleB]
+	 * in-place by `R_z(k*90)` (`k = 2, 1, 3`) WITHOUT swapping body slots eliminates the swap
+	 * candidate while strongly improving the unswapped kinematic tree fit above the putative swap.
+	 * Uses pre-allocated [ws.polBackupSlotA] and restores [evalARaw] cleanly in a `finally` block.
+	 */
+	private fun isExplainedByInPlaceAccelPolarity(
+		n: Int,
+		yFloorM: Double,
+		ws: BlindTrackerAutoId.Companion.EvalWorkspace,
+		pacer: CooperativePacer?,
+		epoch: Long,
+		detailed: BlindTrackerAutoId.SwapEvalResult,
+		primary: SwapCandidate,
+		lrSwapFlag: Boolean,
+		uaSwapFlag: Boolean,
+	): Boolean {
+		val scAssigned0 = detailed.assignedTreeScore
+		if (!scAssigned0.isFinite()) return false
+		val roleA = primary.roleA
+		val roleB = primary.roleB
+		if (roleA !in 0 until NUM_TRACKERS || roleB !in 0 until NUM_TRACKERS) return false
+		val scSwapped0 = scAssigned0 + primary.gapScore
+		ws.ensureFull(n)
+		val backup = ws.polBackupSlotA
+
+		for (slotIdx in 0..1) {
+			val slot = if (slotIdx == 0) roleA else roleB
+			if (slotIdx == 1 && slot == roleA) continue
+			for (i in 0 until n) {
+				val src = i * 27 + slot * 3
+				val dst = i * 3
+				backup[dst + 0] = evalARaw[src + 0]
+				backup[dst + 1] = evalARaw[src + 1]
+				backup[dst + 2] = evalARaw[src + 2]
+			}
+			try {
+				for (opIdx in 0..2) {
+					val op = when (opIdx) {
+						0 -> IkDefaults.O24_RZ_180
+						1 -> IkDefaults.O24_RZ_90
+						else -> IkDefaults.O24_RZ_270
+					}
+					applyInPlaceSlotRzOp(n, slot, op, backup)
+					val alt = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+						n = n,
+						tSec = evalTSec,
+						ph = evalPh,
+						hmdRot = evalHmdRot,
+						connMask = evalConnMask,
+						freshMask = evalFreshMask,
+						qRaw = evalQRaw,
+						aRaw = evalARaw,
+						hasHandL = evalHasHandL,
+						handPosL = evalHandPosL,
+						hasHandR = evalHasHandR,
+						handPosR = evalHandPosR,
+						yFloorM = yFloorM,
+						workspace = ws,
+						pacer = pacer,
+						paceEpoch = epoch,
+						paceEpochSource = if (pacer != null) stateGenAtomic else null,
+					) ?: return false
+					val scAlt = alt.assignedTreeScore
+					if (!alt.autoId.ok || !scAlt.isFinite()) continue
+					if ((scAlt - scAssigned0) < 0.35 || scAlt < (scSwapped0 - 0.15)) continue
+					var stillHasPair = false
+					val cands = alt.autoId.swapCandidates
+					for (ci in 0 until cands.size) {
+						val c = cands[ci]
+						if ((c.roleA == roleA && c.roleB == roleB) || (c.roleA == roleB && c.roleB == roleA)) {
+							stillHasPair = true
+							break
+						}
+					}
+					if (stillHasPair) continue
+					if (lrSwapFlag && alt.autoId.snrLr >= SNR_LR_ALERT && alt.autoId.wSignedCm < -W_SIGNED_ALERT_CM) {
+						continue
+					}
+					if (uaSwapFlag && alt.autoId.snrUa >= SNR_UA_ALERT && alt.autoId.wUaCm < -W_UA_ALERT_CM) {
+						continue
+					}
+					return true
+				}
+			} finally {
+				for (i in 0 until n) {
+					val src = i * 3
+					val dst = i * 27 + slot * 3
+					evalARaw[dst + 0] = backup[src + 0]
+					evalARaw[dst + 1] = backup[src + 1]
+					evalARaw[dst + 2] = backup[src + 2]
+				}
+			}
+		}
+		return false
+	}
+
+	private fun applyInPlaceSlotRzOp(
+		n: Int,
+		slot: Int,
+		op: Int,
+		backupSlotA: FloatArray,
+	) {
+		val slotQOff = slot * 4
+		val slotAOff = slot * 3
+		for (i in 0 until n) {
+			val bOff = i * 3
+			val ax = backupSlotA[bOff + 0].toDouble()
+			val ay = backupSlotA[bOff + 1].toDouble()
+			val az = backupSlotA[bOff + 2].toDouble()
+			val qOff = i * 36 + slotQOff
+			val aDst = i * 27 + slotAOff
+			var qx = evalQRaw[qOff + 0].toDouble()
+			var qy = evalQRaw[qOff + 1].toDouble()
+			var qz = evalQRaw[qOff + 2].toDouble()
+			var qw = evalQRaw[qOff + 3].toDouble()
+			val qNorm2 = qx * qx + qy * qy + qz * qz + qw * qw
+			if (!qNorm2.isFinite() || qNorm2 <= 1e-12 || !ax.isFinite() || !ay.isFinite() || !az.isFinite()) {
+				evalARaw[aDst + 0] = backupSlotA[bOff + 0]
+				evalARaw[aDst + 1] = backupSlotA[bOff + 1]
+				evalARaw[aDst + 2] = backupSlotA[bOff + 2]
+				continue
+			}
+			val inv = 1.0 / sqrt(qNorm2)
+			qx *= inv
+			qy *= inv
+			qz *= inv
+			qw *= inv
+
+			// a_sens = q_raw^-1 * a_raw
+			val ix = -qx
+			val iy = -qy
+			val iz = -qz
+			val t1x = 2.0 * (iy * az - iz * ay)
+			val t1y = 2.0 * (iz * ax - ix * az)
+			val t1z = 2.0 * (ix * ay - iy * ax)
+			val sx = ax + qw * t1x + (iy * t1z - iz * t1y)
+			val sy = ay + qw * t1y + (iz * t1x - ix * t1z)
+			val sz = az + qw * t1z + (ix * t1y - iy * t1x)
+
+			// Apply R_z(k*90) in sensor frame
+			val rx: Double
+			val ry: Double
+			when (op) {
+				IkDefaults.O24_RZ_180 -> {
+					rx = -sx
+					ry = -sy
+				}
+
+				IkDefaults.O24_RZ_90 -> {
+					rx = -sy
+					ry = sx
+				}
+
+				else -> {
+					rx = sy
+					ry = -sx
+				}
+			}
+
+			// Rotate back to raw-world: a_raw' = q_raw * (rx, ry, sz)
+			val t2x = 2.0 * (qy * sz - qz * ry)
+			val t2y = 2.0 * (qz * rx - qx * sz)
+			val t2z = 2.0 * (qx * ry - qy * rx)
+			evalARaw[aDst + 0] = (rx + qw * t2x + (qy * t2z - qz * t2y)).toFloat()
+			evalARaw[aDst + 1] = (ry + qw * t2y + (qz * t2x - qx * t2z)).toFloat()
+			evalARaw[aDst + 2] = (sz + qw * t2z + (qx * t2y - qy * t2x)).toFloat()
 		}
 	}
 

@@ -1,8 +1,10 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.trackers.Tracker
+import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
 
-/** Shared slot indices and tuning constants for the Pure-Kotlin IK & Auto-Heading stack. */
+/** Shared slot indices, O_24 polarity group helpers, tracker predicates, and tuning constants for the Pure-Kotlin IK & Auto-Heading stack. */
 object IkDefaults {
 	const val IMU_HIP = 0
 	const val IMU_WAIST = 1
@@ -36,4 +38,217 @@ object IkDefaults {
 	const val MHE_GAIN = 0.12
 
 	const val SPINE_MODE_ANALYTICAL = "ANALYTICAL"
+
+	/**
+	 * Proper octahedral rotation group O_24 (24 signed 3x3 axis permutations, det = +1).
+	 * Indices 0..3 are R_z(0), R_z(+90), R_z(180), R_z(270) so op = 0 is identity I
+	 * and op = 2 is R_z(180) = diag(-1, -1, +1).
+	 * For op in 0..23 and output row p in 0..2:
+	 *   (M_op * v)[p] = O24_SIGN[op * 3 + p] * v[O24_PERM[op * 3 + p]]
+	 */
+	const val O24_COUNT = 24
+	const val O24_IDENTITY = 0
+	const val O24_RZ_90 = 1
+	const val O24_RZ_180 = 2
+	const val O24_RZ_270 = 3
+
+	@JvmField
+	val O24_PERM: IntArray = intArrayOf(
+		// 0..3: R_z(0, +90, 180, 270)
+		0, 1, 2,
+		1, 0, 2,
+		0, 1, 2,
+		1, 0, 2,
+		// 4..5: remaining even (0,1,2)
+		0, 1, 2,
+		0, 1, 2,
+		// 6..9: even (1,2,0)
+		1, 2, 0,
+		1, 2, 0,
+		1, 2, 0,
+		1, 2, 0,
+		// 10..13: even (2,0,1)
+		2, 0, 1,
+		2, 0, 1,
+		2, 0, 1,
+		2, 0, 1,
+		// 14..15: remaining odd (1,0,2)
+		1, 0, 2,
+		1, 0, 2,
+		// 16..19: odd (0,2,1)
+		0, 2, 1,
+		0, 2, 1,
+		0, 2, 1,
+		0, 2, 1,
+		// 20..23: odd (2,1,0)
+		2, 1, 0,
+		2, 1, 0,
+		2, 1, 0,
+		2, 1, 0,
+	)
+
+	@JvmField
+	val O24_SIGN: IntArray = intArrayOf(
+		// 0..3: R_z(0, +90, 180, 270)
+		1, 1, 1,
+		-1, 1, 1,
+		-1, -1, 1,
+		1, -1, 1,
+		// 4..5: Rx(180), Ry(180)
+		1, -1, -1,
+		-1, 1, -1,
+		// 6..9: even (1,2,0), product of signs = +1
+		1, 1, 1,
+		1, -1, -1,
+		-1, 1, -1,
+		-1, -1, 1,
+		// 10..13: even (2,0,1), product of signs = +1
+		1, 1, 1,
+		1, -1, -1,
+		-1, 1, -1,
+		-1, -1, 1,
+		// 14..15: odd (1,0,2), product of signs = -1
+		1, 1, -1,
+		-1, -1, -1,
+		// 16..19: odd (0,2,1), product of signs = -1
+		1, -1, 1,
+		1, 1, -1,
+		-1, 1, 1,
+		-1, -1, -1,
+		// 20..23: odd (2,1,0), product of signs = -1
+		1, 1, -1,
+		-1, 1, 1,
+		1, -1, 1,
+		-1, -1, -1,
+	)
+
+	@JvmField
+	val O24_LABELS: Array<String> = arrayOf(
+		"I",
+		"Rz(+90)",
+		"Rz(180)",
+		"Rz(270)",
+		"Rx(180)",
+		"Ry(180)",
+		"O24(+y,+z,+x)",
+		"O24(+y,-z,-x)",
+		"O24(-y,+z,-x)",
+		"O24(-y,-z,+x)",
+		"O24(+z,+x,+y)",
+		"O24(+z,-x,-y)",
+		"O24(-z,+x,-y)",
+		"O24(-z,-x,+y)",
+		"O24(+y,+x,-z)",
+		"O24(-y,-x,-z)",
+		"Rx(+90)",
+		"Rx(270)",
+		"O24(-x,+z,+y)",
+		"O24(-x,-z,-y)",
+		"Ry(+90)",
+		"Ry(270)",
+		"O24(+z,-y,+x)",
+		"O24(-z,-y,-x)",
+	)
+
+	@JvmStatic
+	fun o24Label(op: Int): String = if (op in 0 until O24_COUNT) O24_LABELS[op] else "I"
+
+	@JvmStatic
+	fun applyO24ToVec3(op: Int, v: Vector3): Vector3 {
+		if (op <= 0 || op >= O24_COUNT) return v
+		val base = op * 3
+		val vx = v.x
+		val vy = v.y
+		val vz = v.z
+		val c0 = when (O24_PERM[base]) {
+			0 -> vx
+			1 -> vy
+			else -> vz
+		} *
+			O24_SIGN[base]
+		val c1 = when (O24_PERM[base + 1]) {
+			0 -> vx
+			1 -> vy
+			else -> vz
+		} *
+			O24_SIGN[base + 1]
+		val c2 = when (O24_PERM[base + 2]) {
+			0 -> vx
+			1 -> vy
+			else -> vz
+		} *
+			O24_SIGN[base + 2]
+		return Vector3(c0, c1, c2)
+	}
+
+	@JvmStatic
+	fun applyO24(op: Int, v: Vector3): Vector3 = applyO24ToVec3(op, v)
+
+	@JvmStatic
+	@JvmOverloads
+	fun applyO24Into(
+		op: Int,
+		ax: Double,
+		ay: Double,
+		az: Double,
+		out: DoubleArray,
+		off: Int = 0,
+	) {
+		if (op <= 0 || op >= O24_COUNT) {
+			out[off] = ax
+			out[off + 1] = ay
+			out[off + 2] = az
+			return
+		}
+		val base = op * 3
+		out[off] = when (O24_PERM[base]) {
+			0 -> ax
+			1 -> ay
+			else -> az
+		} *
+			O24_SIGN[base]
+		out[off + 1] = when (O24_PERM[base + 1]) {
+			0 -> ax
+			1 -> ay
+			else -> az
+		} *
+			O24_SIGN[base + 1]
+		out[off + 2] = when (O24_PERM[base + 2]) {
+			0 -> ax
+			1 -> ay
+			else -> az
+		} *
+			O24_SIGN[base + 2]
+	}
+
+	/** True iff [t] is non-null and actively sending live tracking data (`OK` or `BUSY`). */
+	@JvmStatic
+	fun isTrackerLive(t: Tracker?): Boolean = t != null && t.status.sendData
+
+	/**
+	 * True for external 6-DoF optical/computed body trackers (SteamVR Vive/Tundra, VRC/OSC 6-DoF,
+	 * VMC 6-DoF). False for physical SlimeVR IMUs and headless JUnit/replay mock IMUs.
+	 */
+	@JvmStatic
+	fun isExternal6DofOptical(t: Tracker?): Boolean = t != null && t.isExternal6DofOpticalFlag
+
+	/**
+	 * True for physical body rotation IMUs (excluding internal, HMD, computed, positional,
+	 * flex gloves, and non-IMU external devices). Permits `device == null` so headless JUnit
+	 * and replay mock body IMUs (which omit `imuType`) remain cleanly admitted.
+	 */
+	@JvmStatic
+	fun isPhysicalBodyImuBase(t: Tracker?): Boolean = t != null && t.isPhysicalBodyImuBaseFlag
+
+	/** Physical body rotation IMU that also provides linear acceleration. */
+	@JvmStatic
+	fun isPhysicalImuWithAccel(t: Tracker?): Boolean = t != null && t.isPhysicalImuWithAccelFlag
+
+	/** Rate-adaptive soft packet-age threshold (ms): 20 ms at >= 150 Hz/mock, 44 ms at 50 Hz, cap 55 ms. */
+	@JvmStatic
+	fun softPacketAgeMs(tracker: Tracker?): Double = tracker?.softPacketAgeMs() ?: 20.0
+
+	/** Rate-adaptive hard packet-age threshold (ms): 50 ms at >= 100 Hz/mock, 80 ms at 50 Hz, cap 120 ms. */
+	@JvmStatic
+	fun hardPacketAgeMs(tracker: Tracker?): Double = tracker?.hardPacketAgeMs() ?: 50.0
 }

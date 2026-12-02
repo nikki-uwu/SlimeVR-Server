@@ -1,5 +1,6 @@
 package dev.slimevr.unit
 
+import dev.slimevr.config.FiltersConfig
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
@@ -189,6 +190,7 @@ class HighDisturbanceTrackerFilterTest {
 			pos: TrackerPosition,
 			hasPos: Boolean = false,
 			isHmd: Boolean = false,
+			trackRotDirection: Boolean = false,
 		): Tracker = Tracker(
 			device = null,
 			id = id,
@@ -200,7 +202,7 @@ class HighDisturbanceTrackerFilterTest {
 			isHmd = isHmd,
 			allowReset = false,
 			allowMounting = false,
-			trackRotDirection = false,
+			trackRotDirection = trackRotDirection,
 		).apply {
 			status = TrackerStatus.OK
 			if (hasPos) position = Vector3(0f, 1.60f, 0f)
@@ -1272,5 +1274,163 @@ class HighDisturbanceTrackerFilterTest {
 		assertFalse(mgr.highDisturbanceFilter.isActive)
 		assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 		mgr.shutdown()
+	}
+
+	@Test
+	fun testNegativeHemisphereAlignmentDirectDisplayOffsetAnd6TNoWaistFlip() {
+		// Negative quaternion sheet facing ~180 deg in room (qy < -0.99, matching real BNO085 sheet)
+		val qNegBase = Quaternion(-0.06f, -0.02f, -0.997f, -0.04f).unit()
+		assertTrue(qNegBase.y < -0.99f, "Expected negative qy sheet")
+		val qNegHip = Quaternion(-0.04f, -0.01f, -0.998f, 0.05f).unit()
+		assertTrue(qNegBase.dot(qNegHip) > 0.99f, "Clean chest & hip start on same negative sheet")
+
+		// 1. Direct K9 path (!slotHasDisplayOffset): verify dot(qEst, qMeas) >= 0 during damping and yaw reset
+		run {
+			val dt = 0.005
+			val g = HighDisturbanceTrackerFilter()
+			val qPoke = (Quaternion.fromRotationVector(Vector3(Math.toRadians(45.0).toFloat(), 0.2f, 0f)).unit() * qNegBase).unit()
+			val qPokeAligned = if (qPoke.dot(qNegBase) < 0f) -qPoke else qPoke
+			val qOut4 = FloatArray(4)
+			var sawDamped = false
+			var sawPostResetDamped = false
+
+			for (s in 0 until 450) {
+				val qIn = Array(9) { k ->
+					when {
+						s in 300..360 && k == 2 -> qPokeAligned
+						k == 0 -> qNegHip
+						else -> qNegBase
+					}
+				}
+				val aIn = DoubleArray(27)
+				if (s in 298..306) {
+					aIn[2 * 3 + 2] = 7.0
+				}
+				g.stepDirect(
+					dtS = if (s == 0) 0.0 else dt,
+					pHmd = Vector3(0f, 1.60f, 0f),
+					qHmd = qNegBase,
+					qImu9 = qIn,
+					aWorld9x3 = aIn,
+					hasSeparateWaistFlag = false,
+					hasLeftArmFlag = false,
+					hasRightArmFlag = false,
+					proportions12 = NIKKI_PROPORTIONS_12,
+					resetCounter = if (s >= 330) 1 else 0,
+				)
+				if (s in 300..360 && g.isSlotDamped(2)) {
+					sawDamped = true
+					if (s >= 330) sawPostResetDamped = true
+					val qEff = g.getEffectiveSlotQuat(2)
+					assertTrue(
+						qEff.dot(qIn[2]) >= 0f,
+						"Step $s: qEst must stay hemisphere-aligned with qMeas (dot=${qEff.dot(qIn[2])})",
+					)
+					g.copyEffectiveSlotQuatWxyz(2, qOut4)
+					val dotPrim = qOut4[0] * qIn[2].w + qOut4[1] * qIn[2].x + qOut4[2] * qIn[2].y + qOut4[3] * qIn[2].z
+					assertTrue(dotPrim >= 0f, "Step $s: copyEffectiveSlotQuatWxyz dot=$dotPrim < 0")
+				}
+			}
+			assertTrue(sawDamped, "Expected CHEST damping on negative-sheet poke")
+			assertTrue(sawPostResetDamped, "Expected CHEST damping across reset-counter transition")
+		}
+
+		// 2. Full 6T HumanSkeleton (both smoothing=false and smoothing=true / slotHasDisplayOffset=true)
+		for (enableSmoothing in listOf(false, true)) {
+			val tHead = makeTracker(0, TrackerPosition.HEAD, hasPos = true, isHmd = true)
+			val tHip = makeTracker(1, TrackerPosition.HIP, trackRotDirection = enableSmoothing)
+			val tChest = makeTracker(3, TrackerPosition.CHEST, trackRotDirection = enableSmoothing)
+			val tLTh = makeTracker(4, TrackerPosition.LEFT_UPPER_LEG, trackRotDirection = enableSmoothing)
+			val tRTh = makeTracker(5, TrackerPosition.RIGHT_UPPER_LEG, trackRotDirection = enableSmoothing)
+			val tLSh = makeTracker(6, TrackerPosition.LEFT_LOWER_LEG, trackRotDirection = enableSmoothing)
+			val tRSh = makeTracker(7, TrackerPosition.RIGHT_LOWER_LEG, trackRotDirection = enableSmoothing)
+			val tImus = listOf(tHip, tChest, tLTh, tRTh, tLSh, tRSh)
+			val tList = listOf(tHead) + tImus
+
+			if (enableSmoothing) {
+				val fCfg = FiltersConfig().apply {
+					type = "smoothing"
+					amount = 0.2f
+				}
+				for (t in tImus) {
+					t.filteringHandler.readFilteringConfig(fCfg, if (t === tHip) qNegHip else qNegBase)
+				}
+			}
+
+			val hpm = HumanPoseManager(tList, NIKKI_OFFSETS)
+			hpm.setToggle(SkeletonConfigToggles.EXTENDED_SPINE_MODEL, true)
+			hpm.setToggle(SkeletonConfigToggles.EXTENDED_KNEE_MODEL, true)
+			val skel = hpm.skeleton
+			assertTrue(skel.waistBone.length > 0.15f, "Expected real waist bone length from offsets")
+			val mgr = skel.ikHeadingManager
+			mgr.updateConfigPatch(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = true)
+
+			var nowNs = 40_000_000_000L
+			val dtNs = 5_000_000L
+			val qPoke = (Quaternion.fromRotationVector(Vector3(Math.toRadians(35.0).toFloat(), 0.15f, -0.1f)).unit() * qNegBase).unit()
+			val qPokeAligned = if (qPoke.dot(qNegBase) < 0f) -qPoke else qPoke
+			var sawDamped = false
+			var minWaistUpY = 1.0f
+			val qOut4 = FloatArray(4)
+
+			try {
+				for (s in 0 until 480) {
+					nowNs += dtNs
+					tHead.position = Vector3(0f, 1.60f, 0f)
+					tHead.setRotation(qNegBase)
+					for (t in tImus) {
+						val qTarget = when {
+							s in 400..460 && t === tChest -> qPokeAligned
+							t === tHip -> qNegHip
+							else -> qNegBase
+						}
+						t.setRotation(qTarget)
+						t.setAcceleration(if (s in 398..406 && t === tChest) Vector3(0f, 0f, 7f) else Vector3.NULL)
+						if (enableSmoothing) {
+							t.filteringHandler.dataTick(qTarget)
+							t.filteringHandler.update()
+						}
+					}
+					skel.updatePose(nowNs)
+					if (s in 400..460) {
+						val df = mgr.highDisturbanceFilter
+						if (df.isSlotDamped(2)) {
+							sawDamped = true
+							val qDisp = tChest.getRotation()
+							val qEff = df.getEffectiveSlotQuat(2)
+							assertTrue(
+								qEff.dot(qDisp) >= 0f,
+								"smoothing=$enableSmoothing step=$s: qEff hemisphere flipped vs qDisplay (dot=${qEff.dot(qDisp)})",
+							)
+							df.copyEffectiveSlotQuatWxyz(2, qOut4)
+							val dotP = qOut4[0] * qDisp.w + qOut4[1] * qDisp.x + qOut4[2] * qDisp.y + qOut4[3] * qDisp.z
+							assertTrue(
+								dotP >= 0f,
+								"smoothing=$enableSmoothing step=$s: primitive qEff hemisphere flipped vs qDisplay (dot=$dotP)",
+							)
+							val waistWorld = (skel.waistBone.getGlobalRotation() * skel.waistBone.rotationOffset.inv()).unit()
+							val waistUpY = waistWorld.sandwich(Vector3(0f, 1f, 0f)).y
+							minWaistUpY = minOf(minWaistUpY, waistUpY)
+							assertTrue(
+								waistUpY > 0.85f,
+								"smoothing=$enableSmoothing step=$s: WAIST flipped! upY=$waistUpY",
+							)
+							assertTrue(
+								skel.waistBone.getTailPosition().y < skel.chestBone.getTailPosition().y,
+								"smoothing=$enableSmoothing step=$s: WAIST tail rose above CHEST tail",
+							)
+							assertTrue(
+								maxSkeletonBoneStretchMm(skel, false) < 0.001,
+								"smoothing=$enableSmoothing step=$s: bone stretch violation",
+							)
+						}
+					}
+				}
+				assertTrue(sawDamped, "smoothing=$enableSmoothing: expected CHEST damping")
+				assertTrue(minWaistUpY > 0.85f, "smoothing=$enableSmoothing: minWaistUpY=$minWaistUpY")
+			} finally {
+				mgr.shutdown()
+			}
+		}
 	}
 }

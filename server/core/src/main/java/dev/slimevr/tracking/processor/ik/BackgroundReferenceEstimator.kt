@@ -577,7 +577,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private val prevRawHmdPos = DoubleArray(3)
 	private val prevRawHmdQ4 = DoubleArray(4)
 	private var hasPrevRawHmd: Boolean = false
-	private var hmdFrozenStreak: Int = 0
+	private var hmdFrozenAccumS: Double = 0.0
+
+	@Volatile
+	private var latestOpticalSlotMask: Int = 0
 	private val handFreezeStreak = IntArray(2)
 	private val prevRawHandPos = DoubleArray(6)
 	private val hasPrevRawHand = BooleanArray(2)
@@ -867,6 +870,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			lastIngestNs = 0L
 			pendingResetTimeSlotIdx = -1
 			pendingResetTimeRc = -1
+			latestOpticalSlotMask = 0
+			clearHmdFreezeState()
 			clearHandFreezeState()
 			clearPersistentPriorsLocked()
 		}
@@ -937,6 +942,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (pausedForCalibration == paused) return
 		pausedForCalibration = paused
 		aaNeedReset = true
+		clearHmdFreezeState()
 		if (paused) {
 			solveEpoch.incrementAndGet()
 			workerThread?.let { LockSupport.unpark(it) }
@@ -954,6 +960,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (hmdStabilizing == stabilizing) return
 		hmdStabilizing = stabilizing
 		aaNeedReset = true
+		clearHmdFreezeState()
 		if (stabilizing) {
 			solveEpoch.incrementAndGet()
 			workerThread?.let { LockSupport.unpark(it) }
@@ -966,6 +973,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		pausedForTracking = true
 		aaNeedReset = true
 		poolPause = true
+		clearHmdFreezeState()
 		clearHandFreezeState()
 		solveEpoch.incrementAndGet()
 		workerThread?.let { LockSupport.unpark(it) }
@@ -975,6 +983,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		pausedForTracking = false
 		aaNeedReset = true
 		prevTickNs = 0L
+		clearHmdFreezeState()
 		clearHandFreezeState()
 	}
 
@@ -987,6 +996,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		pendingRcJump = true
 		pendingYawDeltaHwCapture = false
 		aaNeedReset = true
+		clearHmdFreezeState()
 		clearHandFreezeState()
 		solveEpoch.incrementAndGet()
 		recordResetEvent(oldRc, newRc, ResetType.FULL, currentSimTimeSec())
@@ -1010,6 +1020,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		pendingRcJump = true
 		pendingYawDeltaHwCapture = false
 		aaNeedReset = true
+		clearHmdFreezeState()
 		clearHandFreezeState()
 		solveEpoch.incrementAndGet()
 		val resetType = if (yawResetIncluded) ResetType.MOUNTING else ResetType.MOUNTING_ONLY
@@ -1030,6 +1041,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		currentRc = newRc
 		pendingRcJump = true
 		aaNeedReset = true
+		clearHmdFreezeState()
 		clearHandFreezeState()
 		System.arraycopy(lastFreshQ4, 0, preResetQ4, 0, NUM_IMUS * 4)
 		preResetValidMask = lastFreshValidMask
@@ -1044,6 +1056,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	fun onRecenterShift() {
 		aaNeedReset = true
 		poolDiscont = true
+		clearHmdFreezeState()
 		clearHandFreezeState()
 		solveEpoch.incrementAndGet()
 		workerThread?.let { LockSupport.unpark(it) }
@@ -1073,6 +1086,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			liveResult = nextSlot
 			nextPublishSlotIdx = 1 - nextPublishSlotIdx
 		}
+	}
+
+	private fun clearHmdFreezeState() {
+		hmdFrozenAccumS = 0.0
+		hasPrevRawHmd = false
 	}
 
 	private fun clearHandFreezeState() {
@@ -1281,6 +1299,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		uChNom[2] = 0.0
 	}
 
+	private fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
 	/**
 	 * Pose-thread 200 Hz live ingest from [HumanSkeleton] (`0 B/tick`, `< 3 us/tick`).
 	 * Called strictly BEFORE downstream heading/mounting/spine application.
@@ -1298,9 +1318,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 		if (!hasCleanResetFlag) return false
 
-		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return false
-		val waist = skeleton.waistTracker
-		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return false
+		val hipLive = liveTracker(skeleton.hipTracker)
+		val waistLive = liveTracker(skeleton.waistTracker)
+		val pelvis = hipLive ?: waistLive ?: skeleton.hipTracker ?: skeleton.waistTracker ?: return false
+		val waist = if (hipLive != null) waistLive else null
+		val chestLive = liveTracker(skeleton.chestTracker)
+		val upperChestLive = liveTracker(skeleton.upperChestTracker)
+		val chest = chestLive ?: upperChestLive ?: skeleton.chestTracker ?: skeleton.upperChestTracker ?: return false
 		val lTh = skeleton.leftUpperLegTracker ?: return false
 		val rTh = skeleton.rightUpperLegTracker ?: return false
 		val lSh = skeleton.leftLowerLegTracker ?: return false
@@ -1309,19 +1333,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val lUa = skeleton.leftUpperArmTracker
 		val rUa = skeleton.rightUpperArmTracker
 
-		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
-		if (pelvis.needReset ||
-			(hasSeparateWaist && waist.needReset) ||
-			chest.needReset ||
-			lTh.needReset ||
-			rTh.needReset ||
-			lSh.needReset ||
-			rSh.needReset
+		val hasSeparateWaist = (waist != null)
+		if ((pelvis.status.sendData && !IkDefaults.isExternal6DofOptical(pelvis) && pelvis.needReset) ||
+			(hasSeparateWaist && !IkDefaults.isExternal6DofOptical(waist) && waist.needReset) ||
+			(chest.status.sendData && !IkDefaults.isExternal6DofOptical(chest) && chest.needReset) ||
+			(lTh.status.sendData && !IkDefaults.isExternal6DofOptical(lTh) && lTh.needReset) ||
+			(rTh.status.sendData && !IkDefaults.isExternal6DofOptical(rTh) && rTh.needReset) ||
+			(lSh.status.sendData && !IkDefaults.isExternal6DofOptical(lSh) && lSh.needReset) ||
+			(rSh.status.sendData && !IkDefaults.isExternal6DofOptical(rSh) && rSh.needReset)
 		) {
 			return false
 		}
 		val hasL = (lUa != null && !lUa.needReset && lUa.status.sendData)
 		val hasR = (rUa != null && !rUa.needReset && rUa.status.sendData)
+
+		var optMask = 0
+		if (IkDefaults.isExternal6DofOptical(pelvis)) optMask = optMask or (1 shl 0)
+		if (hasSeparateWaist) {
+			if (IkDefaults.isExternal6DofOptical(waist)) optMask = optMask or (1 shl 1)
+		} else if ((optMask and (1 shl 0)) != 0) {
+			optMask = optMask or (1 shl 1)
+		}
+		if (IkDefaults.isExternal6DofOptical(chest)) optMask = optMask or (1 shl 2)
+		if (IkDefaults.isExternal6DofOptical(lTh)) optMask = optMask or (1 shl 3)
+		if (IkDefaults.isExternal6DofOptical(rTh)) optMask = optMask or (1 shl 4)
+		if (IkDefaults.isExternal6DofOptical(lSh)) optMask = optMask or (1 shl 5)
+		if (IkDefaults.isExternal6DofOptical(rSh)) optMask = optMask or (1 shl 6)
+		if (hasL && IkDefaults.isExternal6DofOptical(lUa)) optMask = optMask or (1 shl 7)
+		if (hasR && IkDefaults.isExternal6DofOptical(rUa)) optMask = optMask or (1 shl 8)
+		latestOpticalSlotMask = optMask
 
 		// Pack 9 physical IMU slots without allocating arrays or lists
 		packSkeletonTracker(0, pelvis, nowNs)
@@ -1341,7 +1381,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val natOk = head.status.sendData &&
 			head.hasPosition &&
 			head.hasRotation &&
-			hmdAgeMs <= MAX_AGE_MS &&
+			hmdAgeMs <= IkDefaults.hardPacketAgeMs(head) &&
 			IkMath.isFiniteVec3(ph) &&
 			IkMath.isFiniteNonZeroQuat(qh)
 		if (natOk) {
@@ -1405,11 +1445,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	private fun packSkeletonTracker(slot: Int, tracker: Tracker, nowNs: Long) {
-		val q = tracker.getRotation()
+		if (!tracker.status.sendData ||
+			!IkDefaults.isPhysicalImuWithAccel(tracker) ||
+			!tracker.accelPolarityTrusted
+		) {
+			ingFreshScratch[slot] = false
+			return
+		}
+		val q = tracker.getPhysicsRotation()
 		val aW = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
 		val ageMs = trackerAgeMs(tracker, nowNs)
-		val ok = tracker.status.sendData &&
-			ageMs <= MAX_AGE_MS &&
+		val ok = ageMs <= IkDefaults.hardPacketAgeMs(tracker) &&
 			IkMath.isFiniteNonZeroQuat(q) &&
 			IkMath.isFiniteVec3(aW)
 		ingFreshScratch[slot] = ok
@@ -1441,7 +1487,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 		val p = tracker.position
 		val ageMs = trackerAgeMs(tracker, nowNs)
-		if (ageMs > MAX_AGE_MS || !IkMath.isFiniteVec3(p)) {
+		if (ageMs > IkDefaults.hardPacketAgeMs(tracker) || !IkMath.isFiniteVec3(p)) {
 			ingHandPosScratch[dstOff] = 0.0
 			ingHandPosScratch[dstOff + 1] = 0.0
 			ingHandPosScratch[dstOff + 2] = 0.0
@@ -1488,6 +1534,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			aaNeedReset = true
 			return false
 		}
+		latestOpticalSlotMask = 0
 		for (k in 0 until NUM_IMUS) {
 			val ok = (fresh9 == null || fresh9[k]) &&
 				isFiniteQuat4(qImuXyzw9x4, k * 4) &&
@@ -1562,7 +1609,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		prevTickNs = nowNs
 		lastIngestNs = nowNs
 
-		// Causal HMD freeze & jump checks
+		// Causal HMD freeze & jump checks (wall-clock duration so 500-950 Hz server loops never false-latch)
 		var hmdJump = false
 		if (natOk) {
 			if (hasPrevRawHmd) {
@@ -1581,21 +1628,22 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					prevRawHmdQ4[3],
 				)
 				if (dp < 1e-7 && dq < 1e-7) {
-					hmdFrozenStreak += 1
+					hmdFrozenAccumS = if (!gapJump && dt > 0.0) min(10.0, hmdFrozenAccumS + dt) else 0.0
 				} else {
-					hmdFrozenStreak = 0
+					hmdFrozenAccumS = 0.0
 				}
 				if (dp > 0.25 || dq > 30.0) hmdJump = true
 			} else {
-				hmdFrozenStreak = 0
+				hmdFrozenAccumS = 0.0
 			}
 			System.arraycopy(ingHmdPosScratch, 0, prevRawHmdPos, 0, 3)
 			System.arraycopy(ingHmdQ4Scratch, 0, prevRawHmdQ4, 0, 4)
 			hasPrevRawHmd = true
 		} else {
-			hmdFrozenStreak = 0
+			hmdFrozenAccumS = 0.0
+			hasPrevRawHmd = false
 		}
-		val hmdFrozen = (hmdFrozenStreak >= 3)
+		val hmdFrozen = (hmdFrozenAccumS >= HMD_FROZEN_MIN_S)
 		val badBase = hmdFrozen || !natOk || pauseFlag || hmdStabilizing
 		val discont = gapJump || pendingRcJump || hmdJump
 
@@ -8791,6 +8839,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				outRes.mBgDeg[k] = atan2(a.snapMountPriorS[k], a.snapMountPriorC[k]) * RAD_TO_DEG
 			}
 		}
+		zeroOpticalResultSlots(outRes, latestOpticalSlotMask)
 		outRes.solveSeq = ++solveSeqCounter
 		outRes.valid = true
 	}
@@ -8901,6 +8950,43 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		for (k in 0 until MOUNT_SLOTS) {
 			outRes.mBgDeg[k] = if (mode6T && k == 1) 0.0 else mBgOut[k]
 			outRes.mountFisher[k] = if (mode6T && k == 1) 0.0 else mFishOut[k]
+		}
+		zeroOpticalResultSlots(outRes, latestOpticalSlotMask)
+	}
+
+	private fun zeroOpticalResultSlots(outRes: BackgroundReferenceResult, optMask: Int) {
+		if (optMask == 0) return
+		for (k in 0 until NUM_IMUS) {
+			if ((optMask and (1 shl k)) == 0) continue
+			outRes.psiBgDeg[k] = 0.0
+			outRes.sigmaBgDeg[k] = 90.0
+			outRes.obsState[k] = OBS_UNOBSERVABLE
+			for (j in 0 until NUM_IMUS) {
+				outRes.lsPub9x9[k * NUM_IMUS + j] = 0.0
+				outRes.lsPub9x9[j * NUM_IMUS + k] = 0.0
+			}
+			if (k in 7..8) {
+				val armIdx = k - 7
+				outRes.armCtrlActiveMask = outRes.armCtrlActiveMask and (1 shl armIdx).inv()
+				outRes.armCtrlDeffM[armIdx] = 0f
+				outRes.armCtrlSigmaDeg[armIdx] = 90f
+			}
+			if (k < MOUNT_SLOTS) {
+				outRes.mBgDeg[k] = 0.0
+				outRes.mountFisher[k] = 0.0
+			}
+		}
+		for (e in 0 until NUM_EDGES_TOTAL) {
+			val p = EDGE_PARENT[e]
+			val c = EDGE_CHILD[e]
+			if ((optMask and ((1 shl p) or (1 shl c))) != 0) {
+				System.arraycopy(uNom, e * 6, outRes.uBg[e], 0, 6)
+				outRes.gBg[e].fill(0.0)
+				outRes.rhsBg[e].fill(0.0)
+				outRes.minEigBg[e] = 0.0
+				outRes.hasRhsBg[e] = false
+				outRes.slipCleanBg[e] = false
+			}
 		}
 	}
 
@@ -9605,6 +9691,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 
 		const val MAX_AGE_MS = 50.0
+		private const val HMD_FROZEN_MIN_S = 0.060
 		const val GAP_RESET_S = 0.15
 		const val PUSH_INTERVAL_NS = 19_800_000L // ~50.0 Hz decimated SPSC push
 		const val DISCONT_PAD_FRAMES = 18 // +-0.35 s at 50 Hz

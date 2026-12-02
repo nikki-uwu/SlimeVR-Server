@@ -11,6 +11,7 @@ import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.util.concurrent.locks.StampedLock
 import kotlin.math.*
 
 private const val DRIFT_COOLDOWN_MS = 50000L
@@ -24,16 +25,23 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		Math.PI.toFloat(),
 		0f,
 	).toQuaternion()
+	private val fixWriteLock = Any()
+	private val fixLock = StampedLock()
+
 	private var driftAmount = 0f
 	private var averagedDriftQuat = Quaternion.IDENTITY
 	private var rotationSinceReset = Quaternion.IDENTITY
 	private var driftQuats = CircularArrayList<Quaternion>(0)
 	private var driftTimes = CircularArrayList<Long>(0)
+
+	@Volatile
 	private var totalDriftTime: Long = 0
 	private var driftSince: Long = 0
 	private var timeAtLastReset: Long = 0
 	private var compensateDrift = false
 	private var driftPrediction = false
+
+	@Volatile
 	private var driftCompensationEnabled = false
 	var armsResetMode = ArmsResetModes.BACK
 		private set
@@ -49,9 +57,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	// Manual mounting orientation
 	var mountingOrientation = HalfHorizontal
 		set(value) {
-			field = value
-			// Clear the mounting reset now that it's been set manually
-			clearMounting()
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					referenceFixGeneration++
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+				// Clear the mounting reset now that it's been set manually
+				clearMounting()
+			}
 		}
 
 	// Reference adjustment quats
@@ -65,6 +81,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * correct for the same rotation.
 	 */
 	private var gyroFix = Quaternion.IDENTITY
+		set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					updateCachedLeftFixUnderWriteLock()
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
 
 	/**
 	 * Attachment fix is set by full reset. This sets the current x and z rotations to
@@ -75,6 +102,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * zero-reference in the x and z axes.
 	 */
 	private var attachmentFix = Quaternion.IDENTITY
+		set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					referenceFixGeneration++
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
 
 	/**
 	 * Mounting rotation fix is set by mounting reset. This corrects for the mounting
@@ -89,7 +127,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * [mountingOrientation] will apply.
 	 */
 	var mountRotFix = Quaternion.IDENTITY
-		private set
+		private set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					updateCachedLeftFixUnderWriteLock()
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
 
 	/**
 	 * Yaw fix is set by yaw reset. This sets the current y rotation to match the
@@ -100,6 +148,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * rotation.
 	 */
 	private var yawFix = Quaternion.IDENTITY
+		set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					updateCachedLeftFixUnderWriteLock()
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
 
 	/**
 	 * Constraint fix is set by skeleton constraints. This corrects for any yaw rotation
@@ -107,6 +166,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * does not affect the axes of rotation.
 	 */
 	private var constraintFix = Quaternion.IDENTITY
+		set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					updateCachedLeftFixUnderWriteLock()
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
 
 	// Zero-reference/identity adjustment quats for IMU debugging
 	private var gyroFixNoMounting = Quaternion.IDENTITY
@@ -119,15 +189,56 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * This is a global offset in rotation and affects the axes of rotation.
 	 */
 	var tposeDownFix = Quaternion.IDENTITY
+		private set(value) {
+			synchronized(fixWriteLock) {
+				val stamp = fixLock.writeLock()
+				try {
+					field = value
+					referenceFixGeneration++
+				} finally {
+					fixLock.unlockWrite(stamp)
+				}
+			}
+		}
+
+	// Precomputed composite left reference fix for O(1) hot-path getWorldHeadingFix and getWorldAdjustedAccel
+	private var cachedLeftFix = Quaternion.IDENTITY
+	private var cachedLeftIsIdentity = true
+
+	@Volatile
+	internal var referenceFixGeneration: Int = 0
 		private set
+
+	internal val isDriftCompensationActive: Boolean
+		get() = driftCompensationEnabled && totalDriftTime > 0L
+
+	internal fun readFixStamp(): Long = fixLock.tryOptimisticRead()
+
+	internal fun validateFixStamp(stamp: Long): Boolean = stamp != 0L && fixLock.validate(stamp)
+
+	private fun isExactIdentity(q: Quaternion): Boolean = q.w == 1f && q.x == 0f && q.y == 0f && q.z == 0f
+
+	private fun updateCachedLeftFixUnderWriteLock() {
+		val left = constraintFix * yawFix * mountRotFix.inv() * gyroFix
+		cachedLeftFix = left
+		cachedLeftIsIdentity = isExactIdentity(left)
+		referenceFixGeneration++
+	}
 
 	/**
 	 * Reads/loads drift compensation settings from given config
 	 */
 	fun readDriftCompensationConfig(config: DriftCompensationConfig) {
 		compensateDrift = false
-		driftPrediction = config.prediction
-		driftAmount = config.amount
+		synchronized(fixWriteLock) {
+			val stamp = fixLock.writeLock()
+			try {
+				driftPrediction = config.prediction
+				driftAmount = config.amount
+			} finally {
+				fixLock.unlockWrite(stamp)
+			}
+		}
 		val maxResets = config.maxResets
 
 		if (compensateDrift && maxResets != driftQuats.capacity()) {
@@ -142,9 +253,16 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * Clears drift compensation data
 	 */
 	fun clearDriftCompensation() {
-		driftSince = 0L
+		synchronized(fixWriteLock) {
+			val stamp = fixLock.writeLock()
+			try {
+				driftSince = 0L
+				totalDriftTime = 0L
+			} finally {
+				fixLock.unlockWrite(stamp)
+			}
+		}
 		timeAtLastReset = 0L
-		totalDriftTime = 0L
 		driftQuats.clear()
 		driftTimes.clear()
 	}
@@ -154,12 +272,20 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * a computed head tracker exists.
 	 */
 	fun refreshDriftCompensationEnabled() {
-		driftCompensationEnabled = compensateDrift &&
+		val enabled = compensateDrift &&
 			allowDriftCompensation &&
 			TrackerUtils.getNonInternalNonImuTrackerForBodyPosition(
 				VRServer.instance.allTrackers,
 				TrackerPosition.HEAD,
 			) != null
+		synchronized(fixWriteLock) {
+			val stamp = fixLock.writeLock()
+			try {
+				driftCompensationEnabled = enabled
+			} finally {
+				fixLock.unlockWrite(stamp)
+			}
+		}
 	}
 
 	/**
@@ -205,12 +331,69 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * (such as [Tracker.getAcceleration] = rawRot.sandwich(localAccel)) into SteamVR
 	 * world coordinates matching [getReferenceAdjustedDriftRotationFrom].
 	 */
-	fun getWorldHeadingFix(): Quaternion = adjustToDrift(constraintFix * yawFix * mountRotFix.inv() * gyroFix)
+	fun getWorldHeadingFix(): Quaternion {
+		var spins = 0
+		while (true) {
+			val stamp = fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val left = cachedLeftFix
+				if (fixLock.validate(stamp)) {
+					return adjustToDrift(left)
+				}
+			}
+			if (++spins >= 64) {
+				if (spins >= 512) return getWorldHeadingFixFallback()
+				Thread.yield()
+			}
+		}
+	}
+
+	private fun getWorldHeadingFixFallback(): Quaternion {
+		val readStamp = fixLock.readLock()
+		val left = try {
+			cachedLeftFix
+		} finally {
+			fixLock.unlockRead(readStamp)
+		}
+		return adjustToDrift(left)
+	}
 
 	/**
 	 * Returns linear acceleration rotated into SteamVR world coordinates.
 	 */
-	fun getWorldAdjustedAccel(accel: Vector3): Vector3 = getWorldHeadingFix().sandwich(accel)
+	fun getWorldAdjustedAccel(accel: Vector3): Vector3 {
+		if (accel.x == 0f && accel.y == 0f && accel.z == 0f) return Vector3.NULL
+		var spins = 0
+		while (true) {
+			val stamp = fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val isId = cachedLeftIsIdentity
+				val left = if (isId) Quaternion.IDENTITY else cachedLeftFix
+				if (fixLock.validate(stamp)) {
+					if (isId && !isDriftCompensationActive) return accel
+					return adjustToDrift(left).sandwich(accel)
+				}
+			}
+			if (++spins >= 64) {
+				if (spins >= 512) return getWorldAdjustedAccelFallback(accel)
+				Thread.yield()
+			}
+		}
+	}
+
+	private fun getWorldAdjustedAccelFallback(accel: Vector3): Vector3 {
+		val readStamp = fixLock.readLock()
+		val isId: Boolean
+		val left: Quaternion
+		try {
+			isId = cachedLeftIsIdentity
+			left = if (isId) Quaternion.IDENTITY else cachedLeftFix
+		} finally {
+			fixLock.unlockRead(readStamp)
+		}
+		if (isId && !isDriftCompensationActive) return accel
+		return adjustToDrift(left).sandwich(accel)
+	}
 
 	/**
 	 * Applies a pure world-Y playspace recenter yaw shift on the left of [yawFix],
@@ -224,8 +407,10 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		) {
 			return
 		}
-		val qShift = Quaternion.rotationAroundYAxis(deltaYawRad)
-		yawFix = (qShift * yawFix).unit()
+		synchronized(fixWriteLock) {
+			val qShift = Quaternion.rotationAroundYAxis(deltaYawRad)
+			yawFix = (qShift * yawFix).unit()
+		}
 		tracker.resetFilteringQuats(reference)
 	}
 
@@ -234,26 +419,71 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * mounting-reset-adjusted by applying quaternions produced after
 	 * full reset, yaw rest and mounting reset
 	 */
-	private fun adjustToReference(rotation: Quaternion): Quaternion {
-		var rot = rotation
-		// Align heading axis with bone space
-		if (!tracker.isHmd || tracker.trackerPosition != TrackerPosition.HEAD) {
-			rot *= mountingOrientation
+	private fun adjustToReference(rotation: Quaternion): Quaternion = adjustToReferenceWithHmdFlag(rotation, tracker.isHmd && tracker.trackerPosition == TrackerPosition.HEAD)
+
+	internal fun adjustToReferenceWithHmdFlag(rotation: Quaternion, isHmdHead: Boolean): Quaternion {
+		var spins = 0
+		while (true) {
+			val stamp = fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val mntOri = mountingOrientation
+				val gFix = gyroFix
+				val aFix = attachmentFix
+				val mRotFix = mountRotFix
+				val tpFix = tposeDownFix
+				val yFix = yawFix
+				val cFix = constraintFix
+				if (fixLock.validate(stamp)) {
+					var rot = rotation
+					if (!isHmdHead) {
+						rot *= mntOri
+					}
+					rot = gFix * rot
+					rot *= aFix
+					rot = mRotFix.inv() * (rot * mRotFix)
+					rot *= tpFix
+					rot = yFix * rot
+					rot = cFix * rot
+					return rot
+				}
+			}
+			if (++spins >= 64) {
+				if (spins >= 512) return adjustToReferenceFallback(rotation, isHmdHead)
+				Thread.yield()
+			}
 		}
-		// Heading correction assuming manual orientation is correct
-		rot = gyroFix * rot
-		// Align attitude axes with bone space
-		rot *= attachmentFix
-		// Secondary heading axis alignment with bone space for automatic mounting
-		// Note: Applying an inverse amount of heading correction corresponding to the
-		//  axis alignment quaternion will leave the correction to another variable
-		rot = mountRotFix.inv() * (rot * mountRotFix)
-		// More attitude axes alignment specifically for the t-pose configuration, this
-		//  probably shouldn't be a separate variable from attachmentFix?
-		rot *= tposeDownFix
-		// More heading correction
-		rot = yawFix * rot
-		rot = constraintFix * rot
+	}
+
+	private fun adjustToReferenceFallback(rotation: Quaternion, isHmdHead: Boolean): Quaternion {
+		val readStamp = fixLock.readLock()
+		val mntOri: Quaternion
+		val gFix: Quaternion
+		val aFix: Quaternion
+		val mRotFix: Quaternion
+		val tpFix: Quaternion
+		val yFix: Quaternion
+		val cFix: Quaternion
+		try {
+			mntOri = mountingOrientation
+			gFix = gyroFix
+			aFix = attachmentFix
+			mRotFix = mountRotFix
+			tpFix = tposeDownFix
+			yFix = yawFix
+			cFix = constraintFix
+		} finally {
+			fixLock.unlockRead(readStamp)
+		}
+		var rot = rotation
+		if (!isHmdHead) {
+			rot *= mntOri
+		}
+		rot = gFix * rot
+		rot *= aFix
+		rot = mRotFix.inv() * (rot * mRotFix)
+		rot *= tpFix
+		rot = yFix * rot
+		rot = cFix * rot
 		return rot
 	}
 
@@ -277,14 +507,57 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * and returns it
 	 */
 	private fun adjustToDrift(rotation: Quaternion): Quaternion {
-		if (driftCompensationEnabled && totalDriftTime > 0) {
-			var driftTimeRatio = ((System.currentTimeMillis() - driftSince).toFloat() / totalDriftTime)
-			if (!driftPrediction) {
-				driftTimeRatio = min(1.0f, driftTimeRatio)
+		if (!driftCompensationEnabled || totalDriftTime <= 0L) return rotation
+		var spins = 0
+		while (true) {
+			val stamp = fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val enabled = driftCompensationEnabled
+				val total = totalDriftTime
+				val since = driftSince
+				val pred = driftPrediction
+				val amt = driftAmount
+				val avg = averagedDriftQuat
+				if (fixLock.validate(stamp)) {
+					if (!enabled || total <= 0L) return rotation
+					var driftTimeRatio = ((System.currentTimeMillis() - since).toFloat() / total)
+					if (!pred) {
+						driftTimeRatio = min(1.0f, driftTimeRatio)
+					}
+					return avg.pow(amt * driftTimeRatio) * rotation
+				}
 			}
-			return averagedDriftQuat.pow(driftAmount * driftTimeRatio) * rotation
+			if (++spins >= 64) {
+				if (spins >= 512) return adjustToDriftFallback(rotation)
+				Thread.yield()
+			}
 		}
-		return rotation
+	}
+
+	private fun adjustToDriftFallback(rotation: Quaternion): Quaternion {
+		val readStamp = fixLock.readLock()
+		val enabled: Boolean
+		val total: Long
+		val since: Long
+		val pred: Boolean
+		val amt: Float
+		val avg: Quaternion
+		try {
+			enabled = driftCompensationEnabled
+			total = totalDriftTime
+			since = driftSince
+			pred = driftPrediction
+			amt = driftAmount
+			avg = averagedDriftQuat
+		} finally {
+			fixLock.unlockRead(readStamp)
+		}
+		if (!enabled || total <= 0L) return rotation
+		var driftTimeRatio = ((System.currentTimeMillis() - since).toFloat() / total)
+		if (!pred) {
+			driftTimeRatio = min(1.0f, driftTimeRatio)
+		}
+		return avg.pow(amt * driftTimeRatio) * rotation
 	}
 
 	/**
@@ -547,7 +820,14 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 		val nowMs = System.currentTimeMillis()
 		timeAtLastReset = nowMs
-		driftSince = nowMs
+		synchronized(fixWriteLock) {
+			val stamp = fixLock.writeLock()
+			try {
+				driftSince = nowMs
+			} finally {
+				fixLock.unlockWrite(stamp)
+			}
+		}
 		lastResetQuaternion = adjustToReference(tracker.getRawRotation())
 
 		tracker.stayAligned.reset()
@@ -564,7 +844,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * Apply a corrective rotation to the gyroFix
 	 */
 	fun updateConstraintFix(correctedRotation: Quaternion) {
-		constraintFix *= correctedRotation
+		synchronized(fixWriteLock) {
+			constraintFix *= correctedRotation
+		}
 	}
 
 	fun clearMounting() {
@@ -625,15 +907,15 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 				// Add drift time to total
 				driftTimes.add(System.currentTimeMillis() - driftSince)
-				totalDriftTime = 0
+				var newTotalDriftTime = 0L
 				for (time in driftTimes) {
-					totalDriftTime += time
+					newTotalDriftTime += time
 				}
 
 				// Calculate drift Quaternions' weights
 				val driftWeights = ArrayList<Float>(driftTimes.size)
 				for (time in driftTimes) {
-					driftWeights.add(time.toFloat() / totalDriftTime.toFloat())
+					driftWeights.add(time.toFloat() / newTotalDriftTime.toFloat())
 				}
 
 				// Make it so recent Quaternions weigh more
@@ -645,11 +927,22 @@ class TrackerResetsHandler(val tracker: Tracker) {
 				}
 
 				// Set final averaged drift Quaternion
-				averagedDriftQuat = fromAveragedQuaternions(driftQuats, driftWeights)
+				val newAveragedDriftQuat = fromAveragedQuaternions(driftQuats, driftWeights)
+				val nowMs = System.currentTimeMillis()
+				synchronized(fixWriteLock) {
+					val stamp = fixLock.writeLock()
+					try {
+						totalDriftTime = newTotalDriftTime
+						averagedDriftQuat = newAveragedDriftQuat
+						driftSince = nowMs
+					} finally {
+						fixLock.unlockWrite(stamp)
+					}
+				}
 
 				// Save tracker rotation and current time
 				rotationSinceReset = driftQuats.latest
-				timeAtLastReset = System.currentTimeMillis()
+				timeAtLastReset = nowMs
 			} else if (System.currentTimeMillis() - timeAtLastReset < DRIFT_COOLDOWN_MS && driftQuats.size > 0) {
 				// Replace latest drift quaternion
 				rotationSinceReset *= (getYawQuaternion(rotQuat) / getYawQuaternion(beforeQuat))
@@ -657,15 +950,15 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 				// Add drift time to total
 				driftTimes[driftTimes.size - 1] = driftTimes.latest + System.currentTimeMillis() - driftSince
-				totalDriftTime = 0
+				var newTotalDriftTime = 0L
 				for (time in driftTimes) {
-					totalDriftTime += time
+					newTotalDriftTime += time
 				}
 
 				// Calculate drift Quaternions' weights
 				val driftWeights = ArrayList<Float>(driftTimes.size)
 				for (time in driftTimes) {
-					driftWeights.add(time.toFloat() / totalDriftTime.toFloat())
+					driftWeights.add(time.toFloat() / newTotalDriftTime.toFloat())
 				}
 
 				// Make it so recent Quaternions weigh more
@@ -677,12 +970,30 @@ class TrackerResetsHandler(val tracker: Tracker) {
 				}
 
 				// Set final averaged drift Quaternion
-				averagedDriftQuat = fromAveragedQuaternions(driftQuats, driftWeights)
+				val newAveragedDriftQuat = fromAveragedQuaternions(driftQuats, driftWeights)
+				val nowMs = System.currentTimeMillis()
+				synchronized(fixWriteLock) {
+					val stamp = fixLock.writeLock()
+					try {
+						totalDriftTime = newTotalDriftTime
+						averagedDriftQuat = newAveragedDriftQuat
+						driftSince = nowMs
+					} finally {
+						fixLock.unlockWrite(stamp)
+					}
+				}
 			} else {
-				timeAtLastReset = System.currentTimeMillis()
+				val nowMs = System.currentTimeMillis()
+				timeAtLastReset = nowMs
+				synchronized(fixWriteLock) {
+					val stamp = fixLock.writeLock()
+					try {
+						driftSince = nowMs
+					} finally {
+						fixLock.unlockWrite(stamp)
+					}
+				}
 			}
-
-			driftSince = System.currentTimeMillis()
 		}
 	}
 

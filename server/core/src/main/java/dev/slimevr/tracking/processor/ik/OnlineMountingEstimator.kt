@@ -3,7 +3,6 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
-import dev.slimevr.tracking.trackers.TrackerStatus
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import java.util.Arrays
@@ -285,6 +284,9 @@ class OnlineMountingEstimator {
 
 	// Reusable per-update & skeleton-ingest scratch buffers (zero heap allocation)
 	private val tkOk = BooleanArray(NUM_SLOTS)
+	private val slotOptical = BooleanArray(NUM_SLOTS)
+	private val slotAccelTrusted = BooleanArray(NUM_SLOTS) { true }
+	private val slotMaxAgeMs = DoubleArray(NUM_SLOTS) { 50.0 }
 	private val bObsValid = BooleanArray(NUM_SLOTS)
 	private val bObsVal = DoubleArray(NUM_SLOTS)
 	private val bObsSig = DoubleArray(NUM_SLOTS)
@@ -530,6 +532,8 @@ class OnlineMountingEstimator {
 		lastSlotMountActive.fill(false)
 	}
 
+	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
 	/**
 	 * Live skeleton ingestion called in `IkHeadingManager.preUpdatePose()` BEFORE `updateTransforms()`.
 	 * Zero heap allocations.
@@ -548,25 +552,29 @@ class OnlineMountingEstimator {
 			onYawOrRecenterPause()
 			return
 		}
-		val head = skeleton.headTracker ?: return
-		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
-		val waist = skeleton.waistTracker
-		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return
-		val lTh = skeleton.leftUpperLegTracker ?: return
-		val rTh = skeleton.rightUpperLegTracker ?: return
-		val lSh = skeleton.leftLowerLegTracker ?: return
-		val rSh = skeleton.rightLowerLegTracker ?: return
+		val head = liveTracker(skeleton.headTracker) ?: return
+		val liveHip = liveTracker(skeleton.hipTracker)
+		val liveWaist = liveTracker(skeleton.waistTracker)
+		val liveChest = liveTracker(skeleton.chestTracker)
+		val liveUpperChest = liveTracker(skeleton.upperChestTracker)
+		val pelvis = liveHip ?: liveWaist ?: return
+		val waist = liveWaist
+		val chest = liveChest ?: liveUpperChest ?: return
+		val lTh = liveTracker(skeleton.leftUpperLegTracker) ?: return
+		val rTh = liveTracker(skeleton.rightUpperLegTracker) ?: return
+		val lSh = liveTracker(skeleton.leftLowerLegTracker) ?: return
+		val rSh = liveTracker(skeleton.rightLowerLegTracker) ?: return
 
-		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
+		val hasSeparateWaist = (liveHip != null && liveWaist != null)
 		val is6T = !hasSeparateWaist
 
-		if (pelvis.needReset ||
-			(hasSeparateWaist && waist.needReset) ||
-			chest.needReset ||
-			lTh.needReset ||
-			rTh.needReset ||
-			lSh.needReset ||
-			rSh.needReset
+		if ((!IkDefaults.isExternal6DofOptical(pelvis) && pelvis.needReset) ||
+			(hasSeparateWaist && !IkDefaults.isExternal6DofOptical(waist) && waist!!.needReset) ||
+			(!IkDefaults.isExternal6DofOptical(chest) && chest.needReset) ||
+			(!IkDefaults.isExternal6DofOptical(lTh) && lTh.needReset) ||
+			(!IkDefaults.isExternal6DofOptical(rTh) && rTh.needReset) ||
+			(!IkDefaults.isExternal6DofOptical(lSh) && lSh.needReset) ||
+			(!IkDefaults.isExternal6DofOptical(rSh) && rSh.needReset)
 		) {
 			onYawOrRecenterPause()
 			return
@@ -580,10 +588,11 @@ class OnlineMountingEstimator {
 			if (rawDt >= -0.5 && rawDt < DT_STEP_MIN_S) return
 		}
 
-		val hmdValid = head.status == TrackerStatus.OK &&
+		val hmdMaxAgeMs = IkDefaults.hardPacketAgeMs(head)
+		val hmdValid = head.status.sendData &&
 			head.hasPosition &&
 			head.hasRotation &&
-			(head.lastDataTickNs <= 0L || (nowNs - head.lastDataTickNs) * 1e-6 <= 50.0)
+			(head.lastDataTickNs <= 0L || (nowNs - head.lastDataTickNs) * 1e-6 <= hmdMaxAgeMs)
 		val hp = head.position
 		val hq = head.getRotation()
 		scratchHmdPos3[0] = hp.x
@@ -595,9 +604,12 @@ class OnlineMountingEstimator {
 		scratchHmdRot4[3] = hq.w
 
 		packTrackerSlot(0, pelvis, nowNs)
-		if (hasSeparateWaist) {
+		if (hasSeparateWaist && waist != null) {
 			packTrackerSlot(1, waist, nowNs)
 		} else {
+			slotOptical[1] = false
+			slotAccelTrusted[1] = true
+			slotMaxAgeMs[1] = 50.0
 			scratchBodyValid9[1] = false
 			scratchBodyAges9[1] = 1e9f
 			scratchBodyRots9[4] = 0f
@@ -629,23 +641,45 @@ class OnlineMountingEstimator {
 	}
 
 	private fun packTrackerSlot(slot: Int, tr: Tracker, nowNs: Long) {
+		val optical = IkDefaults.isExternal6DofOptical(tr) ||
+			!IkDefaults.isPhysicalBodyImuBase(tr) ||
+			(tr.device != null && !tr.allowMounting)
+		val accelTrusted = !optical && IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted
+		slotOptical[slot] = optical
+		slotAccelTrusted[slot] = accelTrusted
+		if (optical) {
+			mHat[slot] = 0.0
+			mOnlineHat[slot] = 0.0
+			mEst[slot] = 0.0
+			evidenceS[slot] = 0.0
+			cachedMountRad[slot] = Float.NaN
+		}
+
+		val maxAgeMs = IkDefaults.hardPacketAgeMs(tr)
+		slotMaxAgeMs[slot] = maxAgeMs
 		val ageMs = if (tr.lastDataTickNs > 0L) max(0.0, (nowNs - tr.lastDataTickNs) * 1e-6) else 0.0
-		val ok = (tr.status == TrackerStatus.OK) && tr.hasRotation && ageMs <= 50.0
+		val ok = tr.status.sendData && tr.hasRotation && ageMs <= maxAgeMs
 		scratchBodyValid9[slot] = ok
 		scratchBodyAges9[slot] = ageMs.toFloat()
 
-		val q = tr.getRotation()
+		val q = tr.getPhysicsRotation()
 		val qOff = slot * 4
 		scratchBodyRots9[qOff + 0] = q.x
 		scratchBodyRots9[qOff + 1] = q.y
 		scratchBodyRots9[qOff + 2] = q.z
 		scratchBodyRots9[qOff + 3] = q.w
 
-		val aw = tr.resetsHandler.getWorldAdjustedAccel(tr.getAcceleration())
 		val aOff = slot * 3
-		scratchBodyAccs9[aOff + 0] = aw.x
-		scratchBodyAccs9[aOff + 1] = aw.y
-		scratchBodyAccs9[aOff + 2] = aw.z
+		if (accelTrusted) {
+			val aw = tr.resetsHandler.getWorldAdjustedAccel(tr.getAcceleration())
+			scratchBodyAccs9[aOff + 0] = aw.x
+			scratchBodyAccs9[aOff + 1] = aw.y
+			scratchBodyAccs9[aOff + 2] = aw.z
+		} else {
+			scratchBodyAccs9[aOff + 0] = 0f
+			scratchBodyAccs9[aOff + 1] = 0f
+			scratchBodyAccs9[aOff + 2] = 0f
+		}
 	}
 
 	/**
@@ -674,6 +708,9 @@ class OnlineMountingEstimator {
 		is6T: Boolean,
 	) {
 		clearCouplingState()
+		slotOptical.fill(false)
+		slotAccelTrusted.fill(true)
+		slotMaxAgeMs.fill(50.0)
 		stepPreHeadingInternal(
 			nowSec = nowSec,
 			hmdPos = hmdPos,
@@ -707,6 +744,9 @@ class OnlineMountingEstimator {
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
 	) {
 		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
+		slotOptical.fill(false)
+		slotAccelTrusted.fill(true)
+		slotMaxAgeMs.fill(50.0)
 		stepPreHeadingInternal(
 			nowSec = nowSec,
 			hmdPos = hmdPos,
@@ -820,7 +860,7 @@ class OnlineMountingEstimator {
 				qy.isFinite() &&
 				qz.isFinite() &&
 				qw.isFinite()
-			val validFlag = bodyValid9[k] && (age in 0.0..50.0) && qFinite
+			val validFlag = bodyValid9[k] && (age in 0.0..slotMaxAgeMs[k]) && qFinite
 			tkOk[k] = validFlag
 			if (qFinite) {
 				IkMath.quatToMat3(qx, qy, qz, qw, curRi, k * 9)
@@ -851,10 +891,23 @@ class OnlineMountingEstimator {
 			vOwnZ[k] = -sOy * uxW[k] + cOy * uzW[k]
 		}
 
-		// Causal SVF4 on CHEST linear acceleration (fc=4.2 Hz) and HMD position (fc=3.0 Hz)
-		val chAx = if (tkOk[SLOT_CHEST] && bodyAccs9[6].isFinite()) bodyAccs9[6].toDouble() else 0.0
-		val chAy = if (tkOk[SLOT_CHEST] && bodyAccs9[7].isFinite()) bodyAccs9[7].toDouble() else 0.0
-		val chAz = if (tkOk[SLOT_CHEST] && bodyAccs9[8].isFinite()) bodyAccs9[8].toDouble() else 0.0
+		// Causal SVF4 on CHEST linear acceleration (fc=4.2 Hz) and HMD position (fc=3.0 Hz).
+		// M2 (Vive CHEST) / quarantined-CHEST fallback: if CHEST is optical 6-DoF or has untrusted
+		// acceleration polarity, fall back to WAIST (if live & accel-trusted) else HIP so leg svfBand stays active.
+		val chestNeedsAccFallback = slotOptical[SLOT_CHEST] || !slotAccelTrusted[SLOT_CHEST]
+		val accSlot = if (!chestNeedsAccFallback) {
+			if (tkOk[SLOT_CHEST]) SLOT_CHEST else -1
+		} else {
+			when {
+				!is6T && tkOk[SLOT_WAIST] && !slotOptical[SLOT_WAIST] && slotAccelTrusted[SLOT_WAIST] -> SLOT_WAIST
+				tkOk[SLOT_HIP] && !slotOptical[SLOT_HIP] && slotAccelTrusted[SLOT_HIP] -> SLOT_HIP
+				else -> -1
+			}
+		}
+		val accOff = accSlot * 3
+		val chAx = if (accSlot >= 0 && bodyAccs9[accOff + 0].isFinite()) bodyAccs9[accOff + 0].toDouble() else 0.0
+		val chAy = if (accSlot >= 0 && bodyAccs9[accOff + 1].isFinite()) bodyAccs9[accOff + 1].toDouble() else 0.0
+		val chAz = if (accSlot >= 0 && bodyAccs9[accOff + 2].isFinite()) bodyAccs9[accOff + 2].toDouble() else 0.0
 		val phX = if (hmdOk) hmdPos[0].toDouble() else 0.0
 		val phY = if (hmdOk) hmdPos[1].toDouble() else 0.0
 		val phZ = if (hmdOk) hmdPos[2].toDouble() else 0.0
@@ -1191,7 +1244,7 @@ class OnlineMountingEstimator {
 			val hpHmdAligned = abs(IkMath.wrapRad(azHp - hy) * RAD_TO_DEG) <= 12.0
 			if (chHpAligned && chHmdAligned && hpHmdAligned) {
 				for (k in 0..2) {
-					if (is6T && k == SLOT_WAIST) continue
+					if ((is6T && k == SLOT_WAIST) || slotOptical[k] || !slotAccelTrusted[k]) continue
 					val thresh = if (k == SLOT_HIP) {
 						COS_HIP_BEND
 					} else if (k == SLOT_WAIST) {
@@ -1251,7 +1304,7 @@ class OnlineMountingEstimator {
 		twDt[twPtr] = dt
 		val twSlotBase = twPtr * 3
 		for (k in 0..2) {
-			if (is6T && k == SLOT_WAIST) {
+			if ((is6T && k == SLOT_WAIST) || slotOptical[k] || !slotAccelTrusted[k]) {
 				twValid[twSlotBase + k] = false
 				continue
 			}
@@ -1330,7 +1383,12 @@ class OnlineMountingEstimator {
 			for (pairIdx in 0..1) {
 				val k = if (pairIdx == 0) thK else shK
 				val bIdx = if (pairIdx == 0) bTh else bSh
-				val legClean = thOkStep && tkOk[k] && (pokeCooldownS[k] <= 0.0) && (pairIdx == 0 || ry[k] >= 0.65)
+				val legClean = thOkStep &&
+					tkOk[k] &&
+					!slotOptical[k] &&
+					slotAccelTrusted[k] &&
+					(pokeCooldownS[k] <= 0.0) &&
+					(pairIdx == 0 || ry[k] >= 0.65)
 				val idx = bSlotBase + bIdx
 				if (legClean) {
 					bVownX[idx] = vOwnX[k]
@@ -1360,6 +1418,8 @@ class OnlineMountingEstimator {
 		val walkTorsoActive = walkTorsoBase && (walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S)
 		for (k in 0..2) {
 			lastSlotMountActive[k] = !(is6T && k == SLOT_WAIST) &&
+				!slotOptical[k] &&
+				slotAccelTrusted[k] &&
 				(
 					aValid[aSlotBase + k] ||
 						twValid[twSlotBase + k] ||
@@ -1579,6 +1639,15 @@ class OnlineMountingEstimator {
 		// Per-slot Kalman + robust Cauchy + gentle slew update
 		for (k in 0 until NUM_SLOTS) {
 			if (is6T && k == SLOT_WAIST) continue
+			if (slotOptical[k]) {
+				mEst[k] = 0.0
+				mOnlineHat[k] = 0.0
+				mHat[k] = 0.0
+				evidenceS[k] = 0.0
+				cachedMountRad[k] = Float.NaN
+				continue
+			}
+			if (!slotAccelTrusted[k]) continue
 			var hasObs = false
 			var mObs = 0.0
 			var sigRad = 0.0
@@ -1793,6 +1862,14 @@ class OnlineMountingEstimator {
 		val stepLim = (1.0 * DEG_TO_RAD) * dtClamped
 		var anyBgFisher = false
 		for (k in 0 until NUM_SLOTS) {
+			if (slotOptical[k]) {
+				mEst[k] = 0.0
+				mOnlineHat[k] = 0.0
+				mHat[k] = 0.0
+				cachedMountRad[k] = Float.NaN
+				continue
+			}
+			if (!slotAccelTrusted[k]) continue
 			if (gateOnActiveMotion && !lastSlotMountActive[k]) continue
 			val fBg = bgRes.mountFisher[k]
 			val mBgDeg = bgRes.mBgDeg[k]
@@ -1838,7 +1915,7 @@ class OnlineMountingEstimator {
 	 */
 	@Synchronized
 	fun getMountQuat(slot: Int): Quaternion {
-		if (!enabled || slot !in 0 until NUM_SLOTS) return Quaternion.IDENTITY
+		if (!enabled || slot !in 0 until NUM_SLOTS || slotOptical[slot]) return Quaternion.IDENTITY
 		val rad = (-mHat[slot]).toFloat()
 		if (abs(rad) <= 1e-5f) return Quaternion.IDENTITY
 		if (rad != cachedMountRad[slot]) {
@@ -1865,7 +1942,7 @@ class OnlineMountingEstimator {
 		}
 		var nonZeroMask = 0
 		for (s in 0 until NUM_SLOTS) {
-			val rad = (-mHat[s]).toFloat()
+			val rad = if (slotOptical[s]) 0f else (-mHat[s]).toFloat()
 			if (abs(rad) <= 1e-5f) {
 				outW7[s] = 1f
 				outY7[s] = 0f
@@ -1895,17 +1972,33 @@ class OnlineMountingEstimator {
 		if (!enabled || skeleton.getPauseTracking()) return false
 		var anyNonZero = false
 		for (k in 0 until NUM_SLOTS) {
-			if (abs(mHat[k]) > 1e-5) {
+			if (!slotOptical[k] && abs(mHat[k]) > 1e-5) {
 				anyNonZero = true
 				break
 			}
 		}
 		if (!anyNonZero) return false
 
-		val hasSeparateWaist = (skeleton.hipTracker != null && skeleton.waistTracker != null)
+		val hip = skeleton.hipTracker
+		val waist = skeleton.waistTracker
+		val chest = skeleton.chestTracker
+		val upperChest = skeleton.upperChestTracker
+		val hasSeparateWaist = (hip != null && waist != null)
 
-		// 0: HIP / pelvis
-		val qHip = getMountQuat(SLOT_HIP)
+		// 0: HIP / pelvis (matches HumanSkeleton.updateSpineTransforms priority: hip -> waist -> chest -> upperChest)
+		val hipDriver = hip ?: waist ?: chest ?: upperChest
+		val hipOutSlot = when {
+			hip != null -> SLOT_HIP
+			waist != null -> SLOT_HIP
+			chest != null -> SLOT_CHEST
+			upperChest != null -> SLOT_CHEST
+			else -> -1
+		}
+		val qHip = if (hipOutSlot >= 0 && hipDriver != null && !IkDefaults.isExternal6DofOptical(hipDriver)) {
+			getMountQuat(hipOutSlot)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qHip != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.hipBone, qHip)
 			rotateBoneLocalY(skeleton.hipTrackerBone, qHip)
@@ -1914,24 +2007,34 @@ class OnlineMountingEstimator {
 		}
 
 		// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
+		val waistDriver = waist ?: chest ?: hip ?: upperChest
 		val waistSlot = when {
 			hasSeparateWaist -> SLOT_WAIST
-			skeleton.waistTracker != null -> SLOT_HIP
-			skeleton.chestTracker != null -> SLOT_CHEST
-			skeleton.hipTracker != null -> SLOT_HIP
-			skeleton.upperChestTracker != null -> SLOT_CHEST
-			else -> SLOT_HIP
+			waist != null -> SLOT_HIP
+			chest != null -> SLOT_CHEST
+			hip != null -> SLOT_HIP
+			upperChest != null -> SLOT_CHEST
+			else -> -1
 		}
-		val qWaist = getMountQuat(waistSlot)
+		val qWaist = if (waistSlot >= 0 && waistDriver != null && !IkDefaults.isExternal6DofOptical(waistDriver)) {
+			getMountQuat(waistSlot)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qWaist != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.waistBone, qWaist)
 		}
 
 		// 2: CHEST / UPPER CHEST
-		val qChest = getMountQuat(SLOT_CHEST)
+		val chestDriver = chest ?: upperChest
+		val qChest = if (chestDriver != null && !IkDefaults.isExternal6DofOptical(chestDriver)) {
+			getMountQuat(SLOT_CHEST)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qChest != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.chestBone, qChest)
-			val slot2DrivesUpperChest = (skeleton.upperChestTracker == null || skeleton.chestTracker == null)
+			val slot2DrivesUpperChest = (upperChest == null || chest == null)
 			if (slot2DrivesUpperChest) {
 				rotateBoneLocalY(skeleton.upperChestBone, qChest)
 				rotateBoneLocalY(skeleton.chestTrackerBone, qChest)
@@ -1940,14 +2043,24 @@ class OnlineMountingEstimator {
 		}
 
 		// 3, 4: L_TH, R_TH
-		val qLth = getMountQuat(SLOT_L_TH)
+		val lTh = skeleton.leftUpperLegTracker
+		val qLth = if (lTh != null && !IkDefaults.isExternal6DofOptical(lTh)) {
+			getMountQuat(SLOT_L_TH)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qLth != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.leftUpperLegBone, qLth)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
 				rotateBoneLocalY(skeleton.leftKneeTrackerBone, qLth)
 			}
 		}
-		val qRth = getMountQuat(SLOT_R_TH)
+		val rTh = skeleton.rightUpperLegTracker
+		val qRth = if (rTh != null && !IkDefaults.isExternal6DofOptical(rTh)) {
+			getMountQuat(SLOT_R_TH)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qRth != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.rightUpperLegBone, qRth)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
@@ -1956,7 +2069,12 @@ class OnlineMountingEstimator {
 		}
 
 		// 5, 6: L_SH, R_SH (+ foot when no dedicated foot tracker)
-		val qLsh = getMountQuat(SLOT_L_SH)
+		val lSh = skeleton.leftLowerLegTracker
+		val qLsh = if (lSh != null && !IkDefaults.isExternal6DofOptical(lSh)) {
+			getMountQuat(SLOT_L_SH)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qLsh != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.leftLowerLegBone, qLsh)
 			if (skeleton.leftFootTracker == null) {
@@ -1964,7 +2082,12 @@ class OnlineMountingEstimator {
 				rotateBoneLocalY(skeleton.leftFootTrackerBone, qLsh)
 			}
 		}
-		val qRsh = getMountQuat(SLOT_R_SH)
+		val rSh = skeleton.rightLowerLegTracker
+		val qRsh = if (rSh != null && !IkDefaults.isExternal6DofOptical(rSh)) {
+			getMountQuat(SLOT_R_SH)
+		} else {
+			Quaternion.IDENTITY
+		}
 		if (qRsh != Quaternion.IDENTITY) {
 			rotateBoneLocalY(skeleton.rightLowerLegBone, qRsh)
 			if (skeleton.rightFootTracker == null) {

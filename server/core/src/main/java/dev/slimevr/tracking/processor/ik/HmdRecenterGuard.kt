@@ -91,14 +91,11 @@ class HmdRecenterGuard {
 
 		private fun isFreshImu(t: Tracker, nowNs: Long): Boolean {
 			val ldt = t.lastDataTickNs
-			return ldt <= 0L || (nowNs - ldt) * 1e-6 <= MAX_HMD_AGE_MS
+			return ldt <= 0L || (nowNs - ldt) * 1e-6 <= IkDefaults.hardPacketAgeMs(t)
 		}
 
 		private fun isPhysicalBodyImu(t: Tracker): Boolean = t.allowReset &&
-			!t.isHmd &&
-			!t.isComputed &&
-			!t.isInternal &&
-			t.hasRotation &&
+			IkDefaults.isPhysicalBodyImuBase(t) &&
 			t.status.sendData
 	}
 
@@ -256,14 +253,15 @@ class HmdRecenterGuard {
 		}
 
 		// 5. Host timing stall guard (dt > 0.10 s or > 10x running median dt)
-		val dtMed = if (dtHistCount >= 5) {
+		val isStall = if (dtS > HOST_STALL_DT_S) {
+			true
+		} else if (dtHistCount >= 5 && dtS > STALL_MIN_DT_S) {
 			System.arraycopy(dtHist, 0, dtScratch, 0, dtHistCount)
-			IkMath.medianInPlace(dtScratch, dtHistCount)
+			val dtMed = IkMath.medianInPlace(dtScratch, dtHistCount)
+			dtMed > 0.0 && dtS > STALL_MEDIAN_MULT * dtMed
 		} else {
-			0.0
+			false
 		}
-		val isStall = (dtS > HOST_STALL_DT_S) ||
-			(dtHistCount >= 5 && dtS > STALL_MIN_DT_S && dtMed > 0.0 && dtS > STALL_MEDIAN_MULT * dtMed)
 		if (isStall) {
 			holdRemainingS = RETURN_DEBOUNCE_S
 			frozenAccumS = 0.0
@@ -316,7 +314,6 @@ class HmdRecenterGuard {
 			hasPrevStepVel = true
 		}
 
-		val maxImuRotDeg = computeMaxImuRotDeg(bodyTrackers, nowNs)
 		val isJump = (dp > JUMP_POS_M) || (dRotDeg > JUMP_ROT_DEG) || accelJump
 
 		if (isJump) {
@@ -339,6 +336,7 @@ class HmdRecenterGuard {
 				lastEvent = Event.STALL_HOLD
 				return Event.STALL_HOLD
 			}
+			val maxImuRotDeg = computeMaxImuRotDeg(bodyTrackers, nowNs)
 			if (!maxImuRotDeg.isFinite() || maxImuRotDeg >= IMU_STILL_MAX_ROT_DEG) {
 				// Physical body moved simultaneously OR 0 fresh matched body IMUs -> not a verified playspace shift
 				snapshotState(pNow, qNow, hasVel, vNow, bodyTrackers, nowNs)
@@ -382,15 +380,21 @@ class HmdRecenterGuard {
 		if (holdRemainingS > 0.0) {
 			holdRemainingS = max(0.0, holdRemainingS - dtS.coerceIn(0.0, HOST_STALL_DT_S))
 		}
-		// When velocity is omitted and HMD exhibits only micro-drift (< 0.5 mm, < 0.06 deg/frame),
-		// keep a bounded 0.15..0.30 s rolling IMU anchor without freezing lastMovedNs:
+		// Preserve a bounded 0.15..0.30 s rolling IMU anchor whenever the HMD pose is bit-identical
+		// (e.g. fast 500-950 Hz server ticks or 35-49 ms wireless stalls even when velocity is present)
+		// OR when velocity is omitted and HMD exhibits only micro-drift (< 0.5 mm, < 0.06 deg/frame):
 		// stationary playspace recenters still pass (< 10 deg body rotation), while turning stalls
 		// (HMD stalled while body rotates >= 10 deg) are caught cleanly as STALL_HOLD.
-		val isMicroDrift = !hasVel && (dp < MICRO_DRIFT_POS_M) && (dRotDeg < MICRO_DRIFT_ROT_DEG)
-		if (isMicroDrift && snapCount > 0) {
+		val preserveImuAnchor = !poseChanged || (!hasVel && (dp < MICRO_DRIFT_POS_M) && (dRotDeg < MICRO_DRIFT_ROT_DEG))
+		if (preserveImuAnchor && snapCount > 0) {
 			prevPos = pNow
 			prevRot = qNow
-			hasPrevVelSample = false
+			if (hasVel && IkMath.isFiniteVec3(vNow)) {
+				prevVel = vNow
+				hasPrevVelSample = true
+			} else {
+				hasPrevVelSample = false
+			}
 			val anchorAgeS = if (snapAnchorNs > 0L && nowNs > snapAnchorNs) (nowNs - snapAnchorNs) * 1e-9 else 0.0
 			if (anchorAgeS >= MICRO_DRIFT_ANCHOR_STEP_S) {
 				System.arraycopy(snapIds, 0, prevSnapIds, 0, snapCount)

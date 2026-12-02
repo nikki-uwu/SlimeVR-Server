@@ -12,17 +12,18 @@ import dev.slimevr.tracking.trackers.TrackerPosition
 /**
  * Error between a tracker's yaw and its neighbors' yaws.
  */
-class NeighborErrorVisitor(
+class NeighborErrorVisitor @JvmOverloads constructor(
 	val relaxedPose: RelaxedPose,
 	val errors: AngleErrors,
+	val extraYawRad: ((Tracker) -> Float)? = null,
 ) : TrackerSkeleton.TrackerVisitor {
 
 	override fun visitHeadTracker(
 		tracker: Tracker,
 		belowUpperBody: Tracker?,
 	) {
-		if (belowUpperBody != null) {
-			errors.add(trackerYaw(belowUpperBody) - trackerYaw(tracker))
+		if (belowUpperBody != null && belowUpperBody.status.sendData) {
+			errors.add(trackerYaw(belowUpperBody, extraYawRad) - trackerYaw(tracker, extraYawRad))
 		}
 	}
 
@@ -33,14 +34,15 @@ class NeighborErrorVisitor(
 	) {
 		if (
 			aboveHeadOrUpperBody != null &&
+			aboveHeadOrUpperBody.status.sendData &&
 			// Head often drags the upper body trackers off to the side, so ignore it
 			aboveHeadOrUpperBody.trackerPosition != TrackerPosition.HEAD
 		) {
-			errors.add(trackerYaw(aboveHeadOrUpperBody) - trackerYaw(tracker))
+			errors.add(trackerYaw(aboveHeadOrUpperBody, extraYawRad) - trackerYaw(tracker, extraYawRad))
 		}
 
-		if (belowUpperBody != null) {
-			errors.add(trackerYaw(belowUpperBody) - trackerYaw(tracker))
+		if (belowUpperBody != null && belowUpperBody.status.sendData) {
+			errors.add(trackerYaw(belowUpperBody, extraYawRad) - trackerYaw(tracker, extraYawRad))
 		}
 	}
 
@@ -52,27 +54,30 @@ class NeighborErrorVisitor(
 	) {
 		if (
 			aboveHeadOrUpperBody != null &&
+			aboveHeadOrUpperBody.status.sendData &&
 			// Head often drags the upper body trackers off to the side, so ignore it
 			aboveHeadOrUpperBody.trackerPosition != TrackerPosition.HEAD
 		) {
-			errors.add(trackerYaw(aboveHeadOrUpperBody) - trackerYaw(tracker))
+			errors.add(trackerYaw(aboveHeadOrUpperBody, extraYawRad) - trackerYaw(tracker, extraYawRad))
 		}
 
-		// Only consider upper leg trackers if both are available, so that the upper
+		// Only consider upper leg trackers if both are available and live, so that the upper
 		// body tracker can be balanced between both
 		if (
 			belowLeftUpperLeg != null &&
-			belowRightUpperLeg != null
+			belowLeftUpperLeg.status.sendData &&
+			belowRightUpperLeg != null &&
+			belowRightUpperLeg.status.sendData
 		) {
 			errors.add(
-				trackerYaw(belowLeftUpperLeg) -
+				trackerYaw(belowLeftUpperLeg, extraYawRad) -
 					extraYaw(Side.LEFT, relaxedPose.upperLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 			errors.add(
-				trackerYaw(belowRightUpperLeg) -
+				trackerYaw(belowRightUpperLeg, extraYawRad) -
 					extraYaw(Side.RIGHT, relaxedPose.upperLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 	}
@@ -102,20 +107,20 @@ class NeighborErrorVisitor(
 		belowLowerLeg: Tracker?,
 		oppositeUpperLeg: Tracker?,
 	) {
-		if (aboveUpperBody != null) {
+		if (aboveUpperBody != null && aboveUpperBody.status.sendData) {
 			errors.add(
-				trackerYaw(aboveUpperBody) +
+				trackerYaw(aboveUpperBody, extraYawRad) +
 					extraYaw(side, relaxedPose.upperLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 
-		if (belowLowerLeg != null) {
+		if (belowLowerLeg != null && belowLowerLeg.status.sendData) {
 			errors.add(
-				trackerYaw(belowLowerLeg) -
+				trackerYaw(belowLowerLeg, extraYawRad) -
 					extraYaw(side, relaxedPose.lowerLeg) +
 					extraYaw(side, relaxedPose.upperLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 	}
@@ -127,21 +132,21 @@ class NeighborErrorVisitor(
 		belowFoot: Tracker?,
 		oppositeLowerLeg: Tracker?,
 	) {
-		if (aboveUpperLeg != null) {
+		if (aboveUpperLeg != null && aboveUpperLeg.status.sendData) {
 			errors.add(
-				trackerYaw(aboveUpperLeg) -
+				trackerYaw(aboveUpperLeg, extraYawRad) -
 					extraYaw(side, relaxedPose.upperLeg) +
 					extraYaw(side, relaxedPose.lowerLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 
-		if (belowFoot != null) {
+		if (belowFoot != null && belowFoot.status.sendData) {
 			errors.add(
-				trackerYaw(belowFoot) -
+				trackerYaw(belowFoot, extraYawRad) -
 					extraYaw(side, relaxedPose.foot) +
 					extraYaw(side, relaxedPose.lowerLeg) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 	}
@@ -152,12 +157,12 @@ class NeighborErrorVisitor(
 		aboveLowerLeg: Tracker?,
 		oppositeFoot: Tracker?,
 	) {
-		if (aboveLowerLeg != null) {
+		if (aboveLowerLeg != null && aboveLowerLeg.status.sendData) {
 			errors.add(
-				trackerYaw(aboveLowerLeg) -
+				trackerYaw(aboveLowerLeg, extraYawRad) -
 					extraYaw(side, relaxedPose.lowerLeg) +
 					extraYaw(side, relaxedPose.foot) -
-					trackerYaw(tracker),
+					trackerYaw(tracker, extraYawRad),
 			)
 		}
 	}

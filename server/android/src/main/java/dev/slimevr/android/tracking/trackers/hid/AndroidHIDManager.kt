@@ -115,7 +115,7 @@ class AndroidHIDManager(
 				for (id in it) {
 					val device = this.devices[id]
 					for (value in device.trackers.values) {
-						if (value.status == TrackerStatus.OK) {
+						if (value.status != TrackerStatus.DISCONNECTED) {
 							value.status =
 								TrackerStatus.DISCONNECTED
 						}

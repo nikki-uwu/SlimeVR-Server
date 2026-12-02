@@ -2,6 +2,8 @@ package dev.slimevr.tracking.trackers
 
 import dev.slimevr.VRServer
 import dev.slimevr.config.TrackerConfig
+import dev.slimevr.math.Angle
+import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.stayaligned.trackers.StayAlignedTrackerState
 import dev.slimevr.tracking.trackers.TrackerPosition.Companion.getByDesignation
 import dev.slimevr.tracking.trackers.udp.IMUType
@@ -11,6 +13,7 @@ import dev.slimevr.util.InterpolationHandler
 import io.eiren.util.BufferedTimer
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.util.concurrent.locks.StampedLock
 import kotlin.properties.Delegates
 import kotlin.time.Duration.Companion.microseconds
 import kotlin.time.Duration.Companion.milliseconds
@@ -118,11 +121,60 @@ class Tracker @JvmOverloads constructor(
 	@Volatile
 	var lastDataTickNs: Long = 0L
 		private set
+
+	@Volatile
+	var nominalDataIntervalMs: Float = 0f
+		private set
+	private var prevNominalTickNs: Long = 0L
+
+	/**
+	 * Verified runtime O_24 proper rotation index applied to sensor-local [_acceleration] inside
+	 * [getAcceleration] (0 = identity fast path, 0..3 = R_z(k*90), 0..23 = full O_24 group).
+	 */
+	@Volatile
+	var accelPolarityOp: Int = 0
+
+	/**
+	 * False while a suspected sensor-local acceleration polarity anomaly is quarantined
+	 * pending 3D peer-edge verification.
+	 */
+	@Volatile
+	var accelPolarityTrusted: Boolean = true
+
+	/** Precomputed immutable classification flags for zero-overhead 200 Hz hot-path checks. */
+	@JvmField
+	val isExternal6DofOpticalFlag: Boolean = !isInternal &&
+		!isHmd &&
+		hasRotation &&
+		(hasPosition || isComputed) &&
+		!(imuType != null && trackerDataType == TrackerDataType.ROTATION)
+
+	@JvmField
+	val isPhysicalBodyImuBaseFlag: Boolean = !isInternal &&
+		!isHmd &&
+		!isComputed &&
+		!hasPosition &&
+		hasRotation &&
+		trackerDataType == TrackerDataType.ROTATION &&
+		(device == null || imuType != null)
+
+	@JvmField
+	val isPhysicalImuWithAccelFlag: Boolean = isPhysicalBodyImuBaseFlag && hasAcceleration
+
 	private var timeScheduledSleep: Long = Long.MAX_VALUE
+	private val rotWriteLock = Any()
+	private val rotLock = StampedLock()
 	private var _rotation = Quaternion.IDENTITY
+	private val physCacheLock = StampedLock()
+	private var cachedPhysRawRot: Quaternion = Quaternion.IDENTITY
+	private var cachedPhysRot: Quaternion = Quaternion.IDENTITY
+	private var cachedPhysFixStamp: Long = 0L
+	private var cachedPhysIsHmdHead: Boolean = false
 
 	// IMU: +z forward, +x left, +y up
 	// SlimeVR: +z backward, +x right, +y up
+	private val accWriteLock = Any()
+	private val accLock = StampedLock()
 	private var _acceleration = Vector3.NULL
 	private var _velocity = Vector3.NULL
 	private var _magVector = Vector3.NULL
@@ -317,10 +369,47 @@ class Tracker @JvmOverloads constructor(
 	fun dataTick() {
 		timer.update()
 		timeAtLastUpdate = System.currentTimeMillis()
-		lastDataTickNs = System.nanoTime()
+		val nowNs = System.nanoTime()
+		val prevNs = prevNominalTickNs
+		prevNominalTickNs = nowNs
+		lastDataTickNs = nowNs
+		if (prevNs > 0L) {
+			val dtMs = (nowNs - prevNs) * 1e-6f
+			// Track healthy inter-packet spacing (25..1000 Hz); ignore freeze gaps (> 40 ms) and bursts (< 1 ms)
+			if (dtMs in 1.0f..40.0f) {
+				val cur = nominalDataIntervalMs
+				nominalDataIntervalMs = if (cur <= 0f) dtMs else cur + 0.05f * (dtMs - cur)
+			}
+		}
 		if (trackRotDirection) {
 			filteringHandler.dataTick(getAdjustedRotation())
 		}
+	}
+
+	/**
+	 * Rate-adaptive soft packet-age threshold (ms): 20 ms at >= 150 Hz or mock, 44 ms at 50 Hz, cap 55 ms.
+	 */
+	fun softPacketAgeMs(): Double {
+		val dtMs = nominalDataIntervalMs.toDouble()
+		if (dtMs <= 0.0) return 20.0
+		return (1.8 * dtMs + 8.0).coerceIn(20.0, 55.0)
+	}
+
+	/**
+	 * Rate-adaptive hard packet-age threshold (ms): 50 ms at >= 100 Hz or mock, 80 ms at 50 Hz, cap 120 ms.
+	 */
+	fun hardPacketAgeMs(): Double {
+		val dtMs = nominalDataIntervalMs.toDouble()
+		if (dtMs <= 0.0) return 50.0
+		return (3.0 * dtMs + 20.0).coerceIn(50.0, 120.0)
+	}
+
+	/**
+	 * Resets runtime acceleration polarity normalization state to identity and trusted.
+	 */
+	fun resetAccelPolarity() {
+		accelPolarityOp = 0
+		accelPolarityTrusted = true
 	}
 
 	/**
@@ -328,6 +417,54 @@ class Tracker @JvmOverloads constructor(
 	 */
 	fun heartbeat() {
 		timeAtLastUpdate = System.currentTimeMillis()
+	}
+
+	private fun readRawRotation(): Quaternion {
+		var spins = 0
+		while (true) {
+			val stamp = rotLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val r = _rotation
+				if (rotLock.validate(stamp)) return r
+			}
+			if (++spins >= 64) {
+				if (spins >= 512) return readRawRotationFallback()
+				Thread.yield()
+			}
+		}
+	}
+
+	private fun readRawRotationFallback(): Quaternion {
+		val readStamp = rotLock.readLock()
+		try {
+			return _rotation
+		} finally {
+			rotLock.unlockRead(readStamp)
+		}
+	}
+
+	private fun readRawAcceleration(): Vector3 {
+		var spins = 0
+		while (true) {
+			val stamp = accLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val a = _acceleration
+				if (accLock.validate(stamp)) return a
+			}
+			if (++spins >= 64) {
+				if (spins >= 512) return readRawAccelerationFallback()
+				Thread.yield()
+			}
+		}
+	}
+
+	private fun readRawAccelerationFallback(): Vector3 {
+		val readStamp = accLock.readLock()
+		try {
+			return _acceleration
+		} finally {
+			accLock.unlockRead(readStamp)
+		}
 	}
 
 	/**
@@ -338,9 +475,9 @@ class Tracker @JvmOverloads constructor(
 	 * it too much should be avoided for performance reasons.
 	 */
 	private fun getAdjustedRotation(): Quaternion {
-		var rot = _rotation
+		var rot = readRawRotation()
 
-		if (!stayAligned.hideCorrection) {
+		if (!stayAligned.hideCorrection && stayAligned.yawCorrection != Angle.ZERO) {
 			// Yaw drift happens in the raw rotation space
 			rot = Quaternion.rotationAroundYAxis(stayAligned.yawCorrection.toRad()) * rot
 		}
@@ -360,7 +497,7 @@ class Tracker @JvmOverloads constructor(
 	 * rotation.
 	 */
 	fun getAdjustedRotationForceStayAligned(): Quaternion {
-		var rot = _rotation
+		var rot = readRawRotation()
 
 		// Yaw drift happens in the raw rotation space
 		rot = Quaternion.rotationAroundYAxis(stayAligned.yawCorrection.toRad()) * rot
@@ -413,7 +550,7 @@ class Tracker @JvmOverloads constructor(
 	 * This is used for debugging/visualizing tracker data
 	 */
 	fun getIdentityAdjustedRotation(): Quaternion {
-		var rot = _rotation
+		var rot = readRawRotation()
 
 		if (!stayAligned.hideCorrection) {
 			// Yaw drift happens in the raw rotation space
@@ -455,32 +592,124 @@ class Tracker @JvmOverloads constructor(
 	}
 
 	/**
-	 * Gets the world-adjusted acceleration
+	 * Gets the unfiltered, unsmoothed tracker rotation adjusted for resets, mounting,
+	 * and drift compensation (bypassing [filteringHandler], [yawResetSmoothing], and
+	 * [stayAligned]). Algebraically phase-locked (0.00 ms) and yaw-locked (0.00 deg)
+	 * with [TrackerResetsHandler.getWorldAdjustedAccel] applied to [getAcceleration].
 	 */
-	fun getAcceleration(): Vector3 = if (allowReset) {
-		resetsHandler.getReferenceAdjustedAccel(_rotation, _acceleration)
-	} else {
-		_acceleration
+	fun getPhysicsRotation(): Quaternion {
+		val raw = readRawRotation()
+		if (!allowReset || (isComputed && isInternal) || trackerDataType != TrackerDataType.ROTATION) {
+			return raw
+		}
+		val rh = resetsHandler
+		if (!rh.isDriftCompensationActive) {
+			val fixStamp = rh.readFixStamp()
+			if (fixStamp != 0L) {
+				val isHmdHead = isHmd && trackerPosition == TrackerPosition.HEAD
+				val cacheStamp = physCacheLock.tryOptimisticRead()
+				if (cacheStamp != 0L) {
+					val hit = fixStamp == cachedPhysFixStamp &&
+						isHmdHead == cachedPhysIsHmdHead &&
+						raw.w == cachedPhysRawRot.w &&
+						raw.x == cachedPhysRawRot.x &&
+						raw.y == cachedPhysRawRot.y &&
+						raw.z == cachedPhysRawRot.z
+					if (hit) {
+						val cached = cachedPhysRot
+						if (physCacheLock.validate(cacheStamp)) {
+							return cached
+						}
+					}
+				}
+				val computed = rh.adjustToReferenceWithHmdFlag(raw, isHmdHead)
+				if (rh.validateFixStamp(fixStamp) && !rh.isDriftCompensationActive) {
+					val wStamp = physCacheLock.tryWriteLock()
+					if (wStamp != 0L) {
+						try {
+							if (rh.validateFixStamp(fixStamp) && !rh.isDriftCompensationActive) {
+								cachedPhysRawRot = raw
+								cachedPhysFixStamp = fixStamp
+								cachedPhysIsHmdHead = isHmdHead
+								cachedPhysRot = computed
+							}
+						} finally {
+							physCacheLock.unlockWrite(wStamp)
+						}
+					}
+					return computed
+				} else if (rh.isDriftCompensationActive) {
+					return rh.getReferenceAdjustedDriftRotationFrom(raw)
+				}
+				return computed
+			}
+		}
+		return rh.getReferenceAdjustedDriftRotationFrom(raw)
 	}
+
+	/**
+	 * Gets the world-adjusted acceleration with any verified runtime O_24 polarity fix applied.
+	 */
+	fun getAcceleration(): Vector3 {
+		val acc = readRawAcceleration()
+		if (!allowReset) return acc
+		if (acc.x == 0f && acc.y == 0f && acc.z == 0f) return Vector3.NULL
+		val op = accelPolarityOp
+		val localAcc = if (op == 0) acc else IkDefaults.applyO24ToVec3(op, acc)
+		return resetsHandler.getReferenceAdjustedAccel(readRawRotation(), localAcc)
+	}
+
+	/**
+	 * Gets the reference-adjusted acceleration WITHOUT runtime polarity normalization.
+	 * Preserves raw sensor behavior for lossless forensic recordings (e.g. HighRateRecorder).
+	 */
+	fun getRawAcceleration(): Vector3 {
+		val acc = readRawAcceleration()
+		return if (allowReset) {
+			resetsHandler.getReferenceAdjustedAccel(readRawRotation(), acc)
+		} else {
+			acc
+		}
+	}
+
+	/**
+	 * Gets the raw sensor-local acceleration WITHOUT rotation or runtime polarity normalization.
+	 * Used by TrackerAccelPolarityMonitor to avoid self-feedback.
+	 */
+	fun getRawSensorAcceleration(): Vector3 = readRawAcceleration()
 
 	/**
 	 * Gets the raw (unadjusted) rotation of the tracker.
 	 * If this is an IMU, this will be the raw sensor rotation.
 	 */
-	fun getRawRotation() = _rotation
+	fun getRawRotation(): Quaternion = readRawRotation()
 
 	/**
 	 * Sets the raw (unadjusted) rotation of the tracker.
 	 */
 	fun setRotation(rotation: Quaternion) {
-		this._rotation = rotation
+		synchronized(rotWriteLock) {
+			val stamp = rotLock.writeLock()
+			try {
+				this._rotation = rotation
+			} finally {
+				rotLock.unlockWrite(stamp)
+			}
+		}
 	}
 
 	/**
 	 * Sets the raw (unadjusted) acceleration of the tracker.
 	 */
 	fun setAcceleration(vec: Vector3) {
-		this._acceleration = vec
+		synchronized(accWriteLock) {
+			val stamp = accLock.writeLock()
+			try {
+				this._acceleration = vec
+			} finally {
+				accLock.unlockWrite(stamp)
+			}
+		}
 	}
 
 	/**
@@ -511,7 +740,7 @@ class Tracker @JvmOverloads constructor(
 	 * Gets the magnetic field vector, in mGauss.
 	 */
 	fun getMagVector() = if (allowReset) {
-		resetsHandler.getReferenceAdjustedAccel(_rotation, _magVector)
+		resetsHandler.getReferenceAdjustedAccel(readRawRotation(), _magVector)
 	} else {
 		_magVector
 	}

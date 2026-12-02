@@ -227,6 +227,17 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	var pausedForCalibration: Boolean = false
 		private set
 
+	@Volatile
+	private var opticalSlotMaskBits: Int = 0
+
+	fun getOpticalSlotMask(): Int = opticalSlotMaskBits
+
+	fun setOpticalSlotMask(mask: Int) {
+		opticalSlotMaskBits = mask and ((1 shl NUM_IMUS) - 1)
+	}
+
+	private inline fun isOpticalSlot(slot: Int, mask: Int): Boolean = ((mask ushr slot) and 1) != 0
+
 	private val stateLock = Any()
 
 	// Prior normal matrix diagonal (row-major 5x5)
@@ -1024,6 +1035,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		adjUpY: DoubleArray,
 		curAppliedYawDeg: DoubleArray,
 		outDeltaAppliedDeg: DoubleArray,
+		opticalMask: Int,
 	) {
 		if (!torsoSafetyFenceEnabled || !hasWaist) {
 			resetFenceLocked()
@@ -1079,6 +1091,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		val refY = computeCircularMedian3Deg(torsoYEff[0], torsoYEff[1], torsoYEff[2])
 		val maxSlew = FENCE_SLEW_DPS * dt
 		for (k in 0 until 3) {
+			if (isOpticalSlot(k, opticalMask)) {
+				fenceExcessS[k] = 0.0
+				continue
+			}
 			val err = IkMath.wrapDeg(torsoYEff[k] - refY)
 			val absErr = abs(err)
 			if (absErr > FENCE_DEADBAND_DEG) {
@@ -1098,6 +1114,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	/**
 	 * Advances the estimator by `dtS` seconds on the hot loop with zero heap allocations.
 	 */
+	@JvmOverloads
 	fun stepTick(
 		dtS: Double,
 		seatedPosture: Boolean,
@@ -1114,7 +1131,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		adjUpY: DoubleArray,
 		curAppliedYawDeg: DoubleArray,
 		outDeltaAppliedDeg: DoubleArray,
+		opticalSlotMask: Int = opticalSlotMaskBits,
 	) {
+		val effOpticalMask = opticalSlotMask and ((1 shl NUM_IMUS) - 1)
+		opticalSlotMaskBits = effOpticalMask
 		for (k in 0 until NUM_IMUS) {
 			outDeltaAppliedDeg[k] = 0.0
 		}
@@ -1160,8 +1180,49 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 			val dtMin = dt / 60.0
 			if (runBin) {
-				val hipFresh = freshMask[0] && accNormMps2[0].isFinite()
-				val acc0 = if (hipFresh) abs(accNormMps2[0]) else 0.0
+				var hipFresh: Boolean
+				var acc0: Double
+				if (!isOpticalSlot(IkDefaults.IMU_HIP, effOpticalMask)) {
+					hipFresh = freshMask[0] && accNormMps2[0].isFinite()
+					acc0 = if (hipFresh) abs(accNormMps2[0]) else 0.0
+				} else {
+					// M1 (Vive HIP) fallback: pick first available physical IMU accel in
+					// [WAIST(1), CHEST(2), max(L_TH(3), R_TH(4))] so walking veto stays active.
+					hipFresh = false
+					acc0 = 0.0
+					if (hasWaist &&
+						!isOpticalSlot(IkDefaults.IMU_WAIST, effOpticalMask) &&
+						freshMask[IkDefaults.IMU_WAIST] &&
+						accNormMps2[IkDefaults.IMU_WAIST].isFinite()
+					) {
+						hipFresh = true
+						acc0 = abs(accNormMps2[IkDefaults.IMU_WAIST])
+					} else if (!isOpticalSlot(IkDefaults.IMU_CHEST, effOpticalMask) &&
+						freshMask[IkDefaults.IMU_CHEST] &&
+						accNormMps2[IkDefaults.IMU_CHEST].isFinite()
+					) {
+						hipFresh = true
+						acc0 = abs(accNormMps2[IkDefaults.IMU_CHEST])
+					} else {
+						var bestTh = -1.0
+						if (!isOpticalSlot(IkDefaults.IMU_L_THIGH, effOpticalMask) &&
+							freshMask[IkDefaults.IMU_L_THIGH] &&
+							accNormMps2[IkDefaults.IMU_L_THIGH].isFinite()
+						) {
+							bestTh = max(bestTh, abs(accNormMps2[IkDefaults.IMU_L_THIGH]))
+						}
+						if (!isOpticalSlot(IkDefaults.IMU_R_THIGH, effOpticalMask) &&
+							freshMask[IkDefaults.IMU_R_THIGH] &&
+							accNormMps2[IkDefaults.IMU_R_THIGH].isFinite()
+						) {
+							bestTh = max(bestTh, abs(accNormMps2[IkDefaults.IMU_R_THIGH]))
+						}
+						if (bestTh >= 0.0) {
+							hipFresh = true
+							acc0 = bestTh
+						}
+					}
+				}
 				hip5sAccSqRing[hip5sWriteIdx] = acc0 * acc0
 				hip5sFreshRing[hip5sWriteIdx] = hipFresh
 				var nextHip5Idx = hip5sWriteIdx + 1
@@ -1175,7 +1236,8 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 			val hipPhaseBase = blkSampleIdx[0]
 			for (k in 0 until NUM_IMUS) {
-				val active = isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)
+				val opticalK = isOpticalSlot(k, effOpticalMask)
+				val active = !opticalK && isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)
 				if (!active) {
 					if (prevSlotActive[k]) {
 						prevSlotActive[k] = false
@@ -1190,6 +1252,11 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					}
 					slotFreshThisTick[k] = false
 					estDriftDpm[k] = 0.0
+					if (opticalK) {
+						outDeltaAppliedDeg[k] = 0.0
+						appliedSeatedDeg[k] = 0.0
+						thetaPredDeg[k] = 0.0
+					}
 					continue
 				}
 				if (!prevSlotActive[k]) {
@@ -1319,6 +1386,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					adjUpY = adjUpY,
 					curAppliedYawDeg = curAppliedYawDeg,
 					outDeltaAppliedDeg = outDeltaAppliedDeg,
+					opticalMask = effOpticalMask,
 				)
 			}
 
@@ -1336,7 +1404,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				var hipDynCached = false
 				var hipDynOk = true
 				for (k in 0 until NUM_IMUS) {
-					if (!isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) continue
+					if (isOpticalSlot(k, effOpticalMask) || !isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) continue
 					if (blkSampleIdx[k] >= BLK_SAMPLES) {
 						if (!hipDynCached) {
 							hipDynOk = computeHipDynamicOkLocked()
@@ -1357,6 +1425,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	 * Feeds AutoHeading SVF4 room-anchored heading observations into the 5-state RLS.
 	 * Converts AutoHeading's negative-drift correction angles to unwrapped positive drift.
 	 */
+	@JvmOverloads
 	fun feedSvfAnchors(
 		svfCorObsDeg: DoubleArray,
 		svfMaskObs: BooleanArray,
@@ -1366,13 +1435,16 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		dropWaist: Boolean,
 		dropLeftArm: Boolean,
 		dropRightArm: Boolean,
+		opticalSlotMask: Int = opticalSlotMaskBits,
 	) {
 		if (!enabled || pausedForTracking || pausedForCalibration) return
 		if (!svfChInfo.isFinite() || svfChInfo < minEdgeInfo * 0.5) return
 
+		val effOpticalMask = opticalSlotMask and ((1 shl NUM_IMUS) - 1)
 		synchronized(stateLock) {
 			var anyUpdated = false
 			for (k in 0 until NUM_IMUS) {
+				if (isOpticalSlot(k, effOpticalMask)) continue
 				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
 				if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
 				if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
@@ -1460,8 +1532,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				appliedSeatedDeg[k] = 0.0
 				thetaPredDeg[k] = 0.0
 				highMotionSinceBlk5S[k] = 0.0
-				if (hasValidGpcb[k]) {
+				if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) {
 					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
+				} else {
+					estDriftDpm[k] = 0.0
 				}
 			}
 			clearAllTransientSignalsLocked()
@@ -1487,8 +1561,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			for (k in 0 until NUM_IMUS) {
 				schurResetC0(k)
 				solveRlsAndNoiseCov(k)
-				if (hasValidGpcb[k]) {
+				if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) {
 					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
+				} else {
+					estDriftDpm[k] = 0.0
 				}
 			}
 			clearAllTransientSignalsLocked()

@@ -13,17 +13,18 @@ import dev.slimevr.tracking.trackers.Tracker
  * Assumes that the body is centered around an average yaw, and returns the error of the
  * tracker with respect to that average yaw.
  */
-class CenterErrorVisitor(
+class CenterErrorVisitor @JvmOverloads constructor(
 	val centerYaw: Angle,
 	val relaxedPose: RelaxedPose,
 	val errors: AngleErrors,
+	val extraYawRad: ((Tracker) -> Float)? = null,
 ) : TrackerSkeleton.TrackerVisitor {
 
 	override fun visitHeadTracker(
 		tracker: Tracker,
 		belowUpperBody: Tracker?,
 	) {
-		errors.add(centerYaw - trackerYaw(tracker))
+		errors.add(centerYaw - trackerYaw(tracker, extraYawRad))
 	}
 
 	override fun visitUpperBodyTracker(
@@ -31,7 +32,7 @@ class CenterErrorVisitor(
 		aboveHeadOrUpperBody: Tracker?,
 		belowUpperBody: Tracker?,
 	) {
-		errors.add(centerYaw - trackerYaw(tracker))
+		errors.add(centerYaw - trackerYaw(tracker, extraYawRad))
 	}
 
 	override fun visitUpperBodyTracker(
@@ -40,7 +41,7 @@ class CenterErrorVisitor(
 		belowLeftUpperLeg: Tracker?,
 		belowRightUpperLeg: Tracker?,
 	) {
-		errors.add(centerYaw - trackerYaw(tracker))
+		errors.add(centerYaw - trackerYaw(tracker, extraYawRad))
 	}
 
 	override fun visitArmTracker(
@@ -68,7 +69,7 @@ class CenterErrorVisitor(
 		belowLowerLeg: Tracker?,
 		oppositeUpperLeg: Tracker?,
 	) {
-		errors.add(centerYaw + extraYaw(side, relaxedPose.upperLeg) - trackerYaw(tracker))
+		errors.add(centerYaw + extraYaw(side, relaxedPose.upperLeg) - trackerYaw(tracker, extraYawRad))
 	}
 
 	override fun visitLowerLegTracker(
@@ -78,7 +79,7 @@ class CenterErrorVisitor(
 		belowFoot: Tracker?,
 		oppositeLowerLeg: Tracker?,
 	) {
-		errors.add(centerYaw + extraYaw(side, relaxedPose.lowerLeg) - trackerYaw(tracker))
+		errors.add(centerYaw + extraYaw(side, relaxedPose.lowerLeg) - trackerYaw(tracker, extraYawRad))
 	}
 
 	override fun visitFootTracker(
@@ -87,6 +88,6 @@ class CenterErrorVisitor(
 		aboveLowerLeg: Tracker?,
 		oppositeFoot: Tracker?,
 	) {
-		errors.add(centerYaw + extraYaw(side, relaxedPose.foot) - trackerYaw(tracker))
+		errors.add(centerYaw + extraYaw(side, relaxedPose.foot) - trackerYaw(tracker, extraYawRad))
 	}
 }

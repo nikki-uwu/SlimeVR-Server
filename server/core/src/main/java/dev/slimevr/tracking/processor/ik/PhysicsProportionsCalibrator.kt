@@ -793,7 +793,7 @@ class PhysicsProportionsCalibrator {
 		if (capBuf.count >= MAX_FRAMES) return
 
 		val head = skeleton.headTracker ?: return
-		if (!head.hasPosition || !head.hasRotation) return
+		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
 		val hip = skeleton.hipTracker ?: skeleton.waistTracker ?: return
 		val waist = skeleton.waistTracker ?: hip
 		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return
@@ -825,19 +825,34 @@ class PhysicsProportionsCalibrator {
 			if (tr != null && tr.status.sendData) {
 				connMask = connMask or (1 shl k)
 				armsResetModes[k] = tr.resetsHandler.armsResetMode
-				val tickNs = tr.lastDataTickNs
-				if (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS) {
-					freshMask = freshMask or (1 shl k)
-				}
 				val qr = tr.getRawRotation()
 				qRawScratch[k * 4 + 0] = qr.x
 				qRawScratch[k * 4 + 1] = qr.y
 				qRawScratch[k * 4 + 2] = qr.z
 				qRawScratch[k * 4 + 3] = qr.w
-				val acc = tr.getAcceleration()
-				aRawScratch[k * 3 + 0] = acc.x
-				aRawScratch[k * 3 + 1] = acc.y
-				aRawScratch[k * 3 + 2] = acc.z
+				val isOptical = IkDefaults.isExternal6DofOptical(tr)
+				val tickNs = tr.lastDataTickNs
+				val maxAgeNs = if (isOptical) {
+					STALE_IMU_NS
+				} else {
+					max(STALE_IMU_NS, (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong())
+				}
+				if (tickNs == 0L || (nowNs - tickNs) <= maxAgeNs) {
+					freshMask = freshMask or (1 shl k)
+				}
+				val hasTrustedImuAcc = !isOptical &&
+					IkDefaults.isPhysicalImuWithAccel(tr) &&
+					tr.accelPolarityTrusted
+				if (hasTrustedImuAcc) {
+					val acc = tr.getAcceleration()
+					aRawScratch[k * 3 + 0] = acc.x
+					aRawScratch[k * 3 + 1] = acc.y
+					aRawScratch[k * 3 + 2] = acc.z
+				} else {
+					aRawScratch[k * 3 + 0] = 0f
+					aRawScratch[k * 3 + 1] = 0f
+					aRawScratch[k * 3 + 2] = 0f
+				}
 				IkMath.quatToMat3(qr, liveCurRawMatsFlat, k * 9)
 			} else {
 				qRawScratch[k * 4 + 0] = 0f
@@ -857,7 +872,7 @@ class PhysicsProportionsCalibrator {
 					6 -> rSh
 					else -> null
 				}
-				if (fb != null) {
+				if (fb != null && fb.status.sendData) {
 					IkMath.quatToMat3(fb.getRawRotation(), liveCurRawMatsFlat, k * 9)
 				} else {
 					val o = k * 9
@@ -1222,13 +1237,33 @@ class PhysicsProportionsCalibrator {
 			val mountOutcome = core.mountOutcome
 			var prop = core.proposal
 			if (runAssignedSwaps && mountOutcome != null && mountOutcome.valid) {
+				val slotMaxAbsAcc = FloatArray(NUM_TRACKERS)
+				for (i in 0 until nFrames) {
+					val validBits = connMaskArr[i] and freshMaskArr[i]
+					val aBase = i * 27
+					for (k in 0 until NUM_TRACKERS) {
+						if ((validBits and (1 shl k)) == 0) continue
+						val ak = aBase + k * 3
+						for (c in 0 until 3) {
+							val av = abs(aRawArr[ak + c])
+							if (av.isFinite() && av > slotMaxAbsAcc[k]) {
+								slotMaxAbsAcc[k] = av
+							}
+						}
+					}
+				}
+				var accValidSlotMask = 0
+				for (k in 0 until NUM_TRACKERS) {
+					if (slotMaxAbsAcc[k] >= 0.05f) accValidSlotMask = accValidSlotMask or (1 shl k)
+				}
+				val swapFreshMask = IntArray(nFrames) { i -> freshMaskArr[i] and accValidSlotMask }
 				val swapEval = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
 					n = nFrames,
 					tSec = tSec,
 					ph = hmdPosArr,
 					hmdRot = hmdRotArr,
 					connMask = connMaskArr,
-					freshMask = freshMaskArr,
+					freshMask = swapFreshMask,
 					qRaw = qRawArr,
 					aRaw = aRawArr,
 					hasHandL = hasHandLArr,
@@ -1864,81 +1899,100 @@ class PhysicsProportionsCalibrator {
 		// Stage 4: Streaming tree-ordered batch zpSVF4 warm-start (zero n*27 aWorld / zero n*81 filter allocs)
 		var solvedStrapWarmStart: Map<String, DoubleArray>? = null
 		if (mountOutcome.valid) {
-			val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
-			val shWidthFinal = proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH]?.toDouble() ?: curShWidth
-			val warmFreshMask = IntArray(nFrames)
-			var confMask = 0
-			val cosW = DoubleArray(NUM_TRACKERS)
-			val sinW = DoubleArray(NUM_TRACKERS)
-			for (k in 0 until NUM_TRACKERS) {
-				if (mountOutcome.confident[k]) confMask = confMask or (1 shl k)
-				val psi = if (mountOutcome.confident[k]) {
-					mountOutcome.hmdYawStandRad + mountOutcome.phiRad[k]
-				} else {
-					mountOutcome.hmdYawStandRad
-				}
-				cosW[k] = cos(psi)
-				sinW[k] = sin(psi)
-			}
+			val slotMaxAbsAcc = FloatArray(NUM_TRACKERS)
+			var maxAbsAcc = 0f
 			for (i in 0 until nFrames) {
-				warmFreshMask[i] = freshMaskArr[i] and confMask
-			}
-			solvedStrapWarmStart = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStartStreaming(
-				n = nFrames,
-				tSec = tSec,
-				freshMask = warmFreshMask,
-				extractTracker = { k, outR9, outA3, outFresh ->
-					val bit = 1 shl k
-					val cw = cosW[k]
-					val sw = sinW[k]
-					for (i in 0 until nFrames) {
-						val dstA = i * 3
-						val dstR = i * 9
-						var ok = (warmFreshMask[i] and bit) != 0
-						val ao = i * 27 + k * 3
-						val ax = aRawArr[ao + 0].toDouble()
-						val ay = aRawArr[ao + 1].toDouble()
-						val az = aRawArr[ao + 2].toDouble()
-						val rOff = i * 81 + k * 9
-						if (ok && (!ax.isFinite() || !ay.isFinite() || !az.isFinite())) ok = false
-						if (ok) {
-							for (m in 0 until 9) {
-								if (!rAligned[rOff + m].isFinite()) {
-									ok = false
-									break
-								}
-							}
-						}
-						outFresh[i] = ok
-						if (ok) {
-							outA3[dstA + 0] = cw * ax + sw * az
-							outA3[dstA + 1] = ay
-							outA3[dstA + 2] = -sw * ax + cw * az
-							for (m in 0 until 9) outR9[dstR + m] = rAligned[rOff + m].toDouble()
-						} else {
-							outA3[dstA + 0] = 0.0
-							outA3[dstA + 1] = 0.0
-							outA3[dstA + 2] = 0.0
-							outR9.fill(0.0, dstR, dstR + 9)
-							outR9[dstR + 0] = 1.0
-							outR9[dstR + 4] = 1.0
-							outR9[dstR + 8] = 1.0
+				val fm = freshMaskArr[i]
+				val aBase = i * 27
+				for (k in 0 until NUM_TRACKERS) {
+					if ((fm and (1 shl k)) == 0 || !mountOutcome.confident[k]) continue
+					val ak = aBase + k * 3
+					for (c in 0 until 3) {
+						val av = abs(aRawArr[ak + c])
+						if (av.isFinite()) {
+							if (av > slotMaxAbsAcc[k]) slotMaxAbsAcc[k] = av
+							if (av > maxAbsAcc) maxAbsAcc = av
 						}
 					}
-				},
-				hasWaist = mountOutcome.connected[1],
-				hasLeftArm = mountOutcome.connected[7],
-				hasRightArm = mountOutcome.connected[8],
-				upperChestLen = lbRes.newUch,
-				chestLen = lbRes.newCh,
-				waistLen = lbRes.lWa,
-				hipLen = curHip,
-				upperLegLen = lbRes.lTh,
-				lowerLegLen = lbRes.lSn,
-				upperArmLen = lUaFinal,
-				hipsWidth = lbRes.wHip,
-				shouldersWidth = shWidthFinal,
-			)
+				}
+			}
+			if (maxAbsAcc >= 0.05f) {
+				val lUaFinal = if (armRes.ok) armRes.uaCm / 100.0 else curUarm
+				val shWidthFinal = proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH]?.toDouble() ?: curShWidth
+				val warmFreshMask = IntArray(nFrames)
+				var confMask = 0
+				val cosW = DoubleArray(NUM_TRACKERS)
+				val sinW = DoubleArray(NUM_TRACKERS)
+				for (k in 0 until NUM_TRACKERS) {
+					if (mountOutcome.confident[k] && slotMaxAbsAcc[k] >= 0.05f) confMask = confMask or (1 shl k)
+					val psi = if (mountOutcome.confident[k]) {
+						mountOutcome.hmdYawStandRad + mountOutcome.phiRad[k]
+					} else {
+						mountOutcome.hmdYawStandRad
+					}
+					cosW[k] = cos(psi)
+					sinW[k] = sin(psi)
+				}
+				for (i in 0 until nFrames) {
+					warmFreshMask[i] = freshMaskArr[i] and confMask
+				}
+				solvedStrapWarmStart = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStartStreaming(
+					n = nFrames,
+					tSec = tSec,
+					freshMask = warmFreshMask,
+					extractTracker = { k, outR9, outA3, outFresh ->
+						val bit = 1 shl k
+						val cw = cosW[k]
+						val sw = sinW[k]
+						for (i in 0 until nFrames) {
+							val dstA = i * 3
+							val dstR = i * 9
+							var ok = (warmFreshMask[i] and bit) != 0
+							val ao = i * 27 + k * 3
+							val ax = aRawArr[ao + 0].toDouble()
+							val ay = aRawArr[ao + 1].toDouble()
+							val az = aRawArr[ao + 2].toDouble()
+							val rOff = i * 81 + k * 9
+							if (ok && (!ax.isFinite() || !ay.isFinite() || !az.isFinite())) ok = false
+							if (ok) {
+								for (m in 0 until 9) {
+									if (!rAligned[rOff + m].isFinite()) {
+										ok = false
+										break
+									}
+								}
+							}
+							outFresh[i] = ok
+							if (ok) {
+								outA3[dstA + 0] = cw * ax + sw * az
+								outA3[dstA + 1] = ay
+								outA3[dstA + 2] = -sw * ax + cw * az
+								for (m in 0 until 9) outR9[dstR + m] = rAligned[rOff + m].toDouble()
+							} else {
+								outA3[dstA + 0] = 0.0
+								outA3[dstA + 1] = 0.0
+								outA3[dstA + 2] = 0.0
+								outR9.fill(0.0, dstR, dstR + 9)
+								outR9[dstR + 0] = 1.0
+								outR9[dstR + 4] = 1.0
+								outR9[dstR + 8] = 1.0
+							}
+						}
+					},
+					hasWaist = mountOutcome.connected[1],
+					hasLeftArm = mountOutcome.connected[7],
+					hasRightArm = mountOutcome.connected[8],
+					upperChestLen = lbRes.newUch,
+					chestLen = lbRes.newCh,
+					waistLen = lbRes.lWa,
+					hipLen = curHip,
+					upperLegLen = lbRes.lTh,
+					lowerLegLen = lbRes.lSn,
+					upperArmLen = lUaFinal,
+					hipsWidth = lbRes.wHip,
+					shouldersWidth = shWidthFinal,
+				)
+			}
 		}
 
 		val summaryMsg = buildString {
@@ -2213,19 +2267,23 @@ class PhysicsProportionsCalibrator {
 		if (nFrames < 20) return slipBad
 		if (!mountOutcome.confident[0] || !mountOutcome.confident[3] || !mountOutcome.confident[4]) return slipBad
 
-		// Verify real non-zero IMU acceleration exists on HIP/THIGHS (synthetic zero-accel unit tests skip cleanly)
-		var maxAbsAcc = 0f
+		// Verify real non-zero IMU acceleration exists on ALL of HIP/L_TH/R_TH
+		// (synthetic zero-accel tests, optical 6-DoF, or polarity-quarantined slots skip cleanly)
+		var maxAccHip = 0f
+		var maxAccLth = 0f
+		var maxAccRth = 0f
 		for (i in 0 until nFrames) {
 			val o0 = i * 27
-			for (k in intArrayOf(0, 3, 4)) {
-				val ak = o0 + k * 3
-				for (c in 0 until 3) {
-					val v = abs(aRaw[ak + c])
-					if (v > maxAbsAcc) maxAbsAcc = v
-				}
+			for (c in 0 until 3) {
+				val v0 = abs(aRaw[o0 + 0 * 3 + c])
+				val v3 = abs(aRaw[o0 + 3 * 3 + c])
+				val v4 = abs(aRaw[o0 + 4 * 3 + c])
+				if (v0 > maxAccHip) maxAccHip = v0
+				if (v3 > maxAccLth) maxAccLth = v3
+				if (v4 > maxAccRth) maxAccRth = v4
 			}
 		}
-		if (maxAbsAcc < 0.05f) return slipBad
+		if (maxAccHip < 0.05f || maxAccLth < 0.05f || maxAccRth < 0.05f) return slipBad
 
 		val afHip = FloatArray(nFrames * 3)
 		val kfHip = FloatArray(nFrames * 9)
@@ -2425,14 +2483,22 @@ class PhysicsProportionsCalibrator {
 		val dtMed = IkMath.medianInPlace(dts, dts.size).coerceIn(0.004, 0.20)
 		val half = max(1, (0.075 / dtMed + 0.5).toInt())
 
-		val hmdSpd = DoubleArray(n)
+		val pNeckX = DoubleArray(n)
+		val pNeckZ = DoubleArray(n)
+		for (i in 0 until n) {
+			val pOff = i * 3
+			val hOff = i * 9
+			pNeckX[i] = ph[pOff + 0] + defaultHeadShift * rH[hOff + 2] - defaultNeck * rH[hOff + 1]
+			pNeckZ[i] = ph[pOff + 2] + defaultHeadShift * rH[hOff + 8] - defaultNeck * rH[hOff + 7]
+		}
+		val neckSpd = DoubleArray(n)
 		for (i in 0 until n) {
 			val i0 = max(0, i - half)
 			val i1 = min(n - 1, i + half)
 			val dtW = max(tSec[i1] - tSec[i0], 1e-3)
-			val dx = ph[i1 * 3 + 0] - ph[i0 * 3 + 0]
-			val dz = ph[i1 * 3 + 2] - ph[i0 * 3 + 2]
-			hmdSpd[i] = sqrt(dx * dx + dz * dz) / dtW
+			val dx = pNeckX[i1] - pNeckX[i0]
+			val dz = pNeckZ[i1] - pNeckZ[i0]
+			neckSpd[i] = sqrt(dx * dx + dz * dz) / dtW
 		}
 
 		val upright = BooleanArray(n)
@@ -2447,10 +2513,16 @@ class PhysicsProportionsCalibrator {
 			wC[i] = IkMath.angSpeedDegFlat(rAligned, (i - 1) * 81 + 2 * 9, rAligned, i * 81 + 2 * 9, dt)
 			wHip[i] = IkMath.angSpeedDegFlat(rAligned, (i - 1) * 81 + 0 * 9, rAligned, i * 81 + 0 * 9, dt)
 			val rOff = i * 81
+			// Allow +-4 cm prior mismatch on headShift/neckLength during fast stationary head shakes
+			// (0.04 * min(wHRad, 4.0) <= 0.16 m/s extra), while still strictly rejecting walking (>= 0.30-1.0 m/s)
+			// and single-frame recenter/teleport spikes (wH > 360 deg/s).
+			val wHRad = wH[i] * (PI / 180.0)
+			val neckSpdMax = 0.16 + 0.04 * min(wHRad, 4.0)
 			val up = rAligned[rOff + 2 * 9 + 4] > 0.94f &&
 				rAligned[rOff + 3 * 9 + 4] > 0.94f &&
 				rAligned[rOff + 4 * 9 + 4] > 0.94f &&
-				hmdSpd[i] < 0.16
+				neckSpd[i] < neckSpdMax &&
+				wH[i] <= 360.0
 			upright[i] = up
 			if (up && wH[i] > 25.0 && wC[i] < 12.0 && wHip[i] < 10.0) {
 				matchedIdx.add(i)
@@ -2719,7 +2791,10 @@ class PhysicsProportionsCalibrator {
 		for (side in 0..1) {
 			val sgn = if (side == 0) -0.5 else +0.5
 			val thBit = if (side == 0) (1 shl 3) else (1 shl 4)
+			val otherThBit = if (side == 0) (1 shl 4) else (1 shl 3)
 			val shBit = if (side == 0) (1 shl 5) else (1 shl 6)
+			val thSlot = if (side == 0) 3 else 4
+			val otherThSlot = if (side == 0) 4 else 3
 			val shSlot = if (side == 0) 5 else 6
 
 			for (i in 0 until n) {
@@ -2754,11 +2829,13 @@ class PhysicsProportionsCalibrator {
 				val rShY = rAligned[rOff + shSlot * 9 + 4].toDouble()
 				val freshOk = (freshMask[i] and requiredFresh) == requiredFresh
 				val hipOk = rAligned[rOff + 0 * 9 + 4] > -0.25f
+				val thOk = rAligned[rOff + thSlot * 9 + 4] > 0.14f &&
+					((freshMask[i] and otherThBit) == 0 || rAligned[rOff + otherThSlot * 9 + 4] > 0.0f)
 				val shOk = rShY > 0.45
 				val shinMountedOk = !skipTiltedUnmountedShin || rShY > 0.966
 				val velOk = vel[i] < 0.25
 				val flOk = abs(pf[i * 3 + 1] - yStandFoot) < 0.28
-				mask[i] = freshOk && !slipBad[i] && hipOk && shOk && shinMountedOk && velOk && flOk
+				mask[i] = freshOk && !slipBad[i] && hipOk && thOk && shOk && shinMountedOk && velOk && flOk
 			}
 
 			var i = 0

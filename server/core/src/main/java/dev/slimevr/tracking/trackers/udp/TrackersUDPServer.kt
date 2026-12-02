@@ -85,8 +85,12 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				ipAddress = addr
 				name = handshake.macString?.let { "udp://$it" }
 				descriptiveName = "udp:/$addr"
+				val prevProtocolVersion = protocolVersion
 				protocolVersion = handshake.protocolVersion
 				firmwareVersion = handshake.firmware
+				if (prevProtocolVersion != protocolVersion) {
+					trackers.values.forEach { it.resetAccelPolarity() }
+				}
 				connectionsByAddress[address] = this
 
 				val i = connections.indexOf(this)
@@ -109,8 +113,12 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				name = handshake.macString?.let { "udp://$it" }
 					?: "udp:/$addr"
 				descriptiveName = "udp:/$addr"
+				val prevProtocolVersion = protocolVersion
 				protocolVersion = handshake.protocolVersion
 				firmwareVersion = handshake.firmware
+				if (prevProtocolVersion != protocolVersion) {
+					trackers.values.forEach { it.resetAccelPolarity() }
+				}
 				val i = connections.indexOf(this)
 				LogManager
 					.info(
@@ -237,6 +245,19 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 			connection.trackers[trackerId] = imuTracker
 			trackersConsumer.accept(imuTracker)
 			LogManager.info("[TrackerServer] Added sensor $trackerId for ${connection.name}, ImuType $sensorType, DataType $trackerDataType, default TrackerPosition $trackerPosition")
+			if (connection.protocolVersion in 1..21 && trackerId >= 1) {
+				LogManager.info(
+					"[TrackerServer] Pre-protocol-22 extension sensor $trackerId on ${connection.name} " +
+						"(protocol=${connection.protocolVersion}, board=${connection.boardType}): " +
+						"wire protocol omits per-sensor IMU_ROTATION; runtime O_24 polarity verifier will validate " +
+						"acceleration frame (recommend updating tracker firmware to protocol >= 22).",
+				)
+			}
+		} else {
+			val reportedImuType = if (trackerDataType == TrackerDataType.ROTATION) sensorType else null
+			if (imuTracker.imuType != reportedImuType) {
+				imuTracker.resetAccelPolarity()
+			}
 		}
 		val status = UDPPacket15SensorInfo.getStatus(sensorStatus)
 		if (status != null) imuTracker.status = status
@@ -413,6 +434,10 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				if (packet is UDPPacket23RotationAndAcceleration) {
 					// sensorOffset is applied correctly since protocol 22
 					// See: https://github.com/SlimeVR/SlimeVR-Tracker-ESP/pull/480
+					// Keep uniform R_z(-90) for protocol < 22 (do not blindly flip sensorId > 0):
+					// < 22 omits per-sensor IMU_ROTATION on the wire and DIY/custom extensions vary,
+					// so official DEG_90 extensions (R_z(180)) and custom < 22 mismatches are normalized
+					// canonically at runtime via verified O_24 polarity estimation.
 					if (connection.protocolVersion >= 22) {
 						tracker.setAcceleration(packet.acceleration)
 					} else {
@@ -455,6 +480,7 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				}
 				// sensorOffset is applied correctly since protocol 22
 				// See: https://github.com/SlimeVR/SlimeVR-Tracker-ESP/pull/480
+				// Keep uniform R_z(-90) for protocol < 22; see UDPPacket23 comment above.
 				if (connection.protocolVersion >= 22) {
 					tracker.setAcceleration(packet.acceleration)
 				} else {
@@ -467,7 +493,9 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				if (connection.lastPingPacketId == packet.pingId) {
 					for (t in connection.trackers.values) {
 						t.ping = (System.currentTimeMillis() - connection.lastPingPacketTime).toInt() / 2
-						t.dataTick()
+						// Ping-pong only confirms link liveness; do NOT call dataTick() which
+						// spoofs IMU rotation TPS and lastDataTickNs freshness during IMU freezes.
+						t.heartbeat()
 					}
 				} else {
 					LogManager.debug(

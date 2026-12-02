@@ -1,10 +1,10 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.math.Angle
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
-import dev.slimevr.tracking.trackers.TrackerStatus
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
@@ -14,7 +14,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.expm1
-import kotlin.math.hypot
 import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
@@ -55,7 +54,6 @@ class HighDisturbanceTrackerFilter {
 
 		private const val GAP_RESET_S = 0.15
 		private const val MAX_PACKET_AGE_MS = 20.0
-		private const val HARD_STALE_AGE_MS = 50.0
 		private const val MUTE_S = 0.065
 		private const val WARMUP_S = 0.360
 		private const val C_ISO = 0.14
@@ -588,6 +586,14 @@ class HighDisturbanceTrackerFilter {
 	private val prevRmeas = DoubleArray(NUM_NODES * 9)
 	private val curFresh = BooleanArray(NUM_NODES)
 	private val curAgeMs = DoubleArray(NUM_NODES)
+	private val curSoftAgeLimitMs = DoubleArray(NUM_NODES) { MAX_PACKET_AGE_MS }
+	private val curOptical = BooleanArray(NUM_NODES)
+	private val curAccelUntrusted = BooleanArray(NUM_NODES)
+	private val slotHasDisplayOffset = BooleanArray(NUM_NODES)
+	private val curDispQx = DoubleArray(NUM_NODES)
+	private val curDispQy = DoubleArray(NUM_NODES)
+	private val curDispQz = DoubleArray(NUM_NODES)
+	private val curDispQw = DoubleArray(NUM_NODES) { 1.0 }
 	private var curHmdFresh = true
 
 	// Post-stale / reset mute state
@@ -737,6 +743,9 @@ class HighDisturbanceTrackerFilter {
 	private val tmpQ4A = DoubleArray(4)
 	private val tmpQ4B = DoubleArray(4)
 
+	private var incTableInitialized: Boolean = false
+	private var incTableSepWaist: Boolean = false
+
 	init {
 		reset()
 	}
@@ -746,6 +755,7 @@ class HighDisturbanceTrackerFilter {
 		hasResetCounter = false
 		lastResetCounter = 0
 		pendingRcReset = false
+		incTableInitialized = false
 		resetContinuousState()
 	}
 
@@ -780,6 +790,71 @@ class HighDisturbanceTrackerFilter {
 		}
 	}
 
+	/**
+	 * Clears disturbance damping, CUSUM, and mute state for a single tracker slot (e.g. when
+	 * runtime acceleration polarity quarantine starts or commits a verified O_24 fix).
+	 */
+	fun clearSlotState(slot: Int) {
+		if (slot !in 0 until NUM_NODES) return
+		val o = slot * 3
+		val mOff = slot * 9
+		for (a in 0 until 3) {
+			omTrue[o + a] = 0.0
+			phiHold[o + a] = 0.0
+			phiOsc[o + a] = 0.0
+			vOsc[o + a] = 0.0
+			phiLp[o + a] = 0.0
+			p11[o + a] = P1_MIN
+			p12[o + a] = 0.0
+			p22[o + a] = 0.0
+			rhoOsc[o + a] = 0.0
+			rhoHold[o + a] = 0.0
+			wStPrev[o + a] = 1.0
+			uAxis[o + a] = 0.0
+		}
+		inDz[slot] = true
+		curW[slot] = 1.0
+		slotDamped[slot] = false
+		nodeQDistActive[slot] = false
+		sFast[slot] = 0.0
+		sMed[slot] = 0.0
+		sAcc[slot] = 0.0
+		cMed[slot] = 0.0
+		dFastN[slot] = 0.0
+		dMedN[slot] = 0.0
+		dAccN[slot] = 0.0
+		pJump[slot] = 0.0
+		oscRatio[slot] = 0.0
+		qEstX[slot] = qMeasX[slot]
+		qEstY[slot] = qMeasY[slot]
+		qEstZ[slot] = qMeasZ[slot]
+		qEstW[slot] = qMeasW[slot]
+		System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
+		System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
+		lastBadTime[slot] = clockS
+		okMute[slot] = false
+
+		var minW = 1.0
+		var dampedCnt = 0
+		var worstSlot = -1
+		var maxPhi = -1.0
+		for (k in 0 until NUM_NODES) {
+			if (curW[k] < minW) minW = curW[k]
+			if (slotDamped[k]) {
+				dampedCnt++
+				val ko = k * 3
+				val pNorm = norm3(phiHold, ko) + norm3(phiOsc, ko)
+				if (pNorm > maxPhi) {
+					maxPhi = pNorm
+					worstSlot = k
+				}
+			}
+		}
+		latestMinW = minW
+		latestDampedCount = dampedCnt
+		latestDampedSlot = if (dampedCnt > 0) worstSlot else -1
+	}
+
 	private fun resetContinuousState() {
 		filtersInitialized = false
 		pendingRcReset = false
@@ -787,6 +862,10 @@ class HighDisturbanceTrackerFilter {
 		lastResetTime = clockS
 		okMute.fill(false)
 		okEdges.fill(false)
+		curSoftAgeLimitMs.fill(MAX_PACKET_AGE_MS)
+		curOptical.fill(false)
+		curAccelUntrusted.fill(false)
+		slotHasDisplayOffset.fill(false)
 		prevPhY = 0.0
 		prevFastVc7.fill(0.0)
 		prevMedVc7.fill(0.0)
@@ -886,14 +965,63 @@ class HighDisturbanceTrackerFilter {
 		for (k in 0 until len) dst9[k] = max(dFastN[k], dMedN[k])
 	}
 
+	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
 	fun getEffectiveSlotQuat(slot: Int): Quaternion {
 		if (slot !in 0 until NUM_NODES) return Quaternion.IDENTITY
-		return Quaternion(
-			qEstW[slot].toFloat(),
-			qEstX[slot].toFloat(),
-			qEstY[slot].toFloat(),
-			qEstZ[slot].toFloat(),
-		).unit()
+		if (!slotHasDisplayOffset[slot]) {
+			return Quaternion(
+				qEstW[slot].toFloat(),
+				qEstX[slot].toFloat(),
+				qEstY[slot].toFloat(),
+				qEstZ[slot].toFloat(),
+			).unit()
+		}
+		var ew = qEstW[slot]
+		var ex = qEstX[slot]
+		var ey = qEstY[slot]
+		var ez = qEstZ[slot]
+		val en2 = ew * ew + ex * ex + ey * ey + ez * ez
+		if (en2 > 1e-24) {
+			val invE = 1.0 / sqrt(en2)
+			ew *= invE
+			ex *= invE
+			ey *= invE
+			ez *= invE
+		} else {
+			ew = 1.0
+			ex = 0.0
+			ey = 0.0
+			ez = 0.0
+		}
+		// Apply pure disturbance residual qDelta = qEst * qMeas^-1 onto filtered qDisplay
+		val mw = qMeasW[slot]
+		val mx = -qMeasX[slot]
+		val my = -qMeasY[slot]
+		val mz = -qMeasZ[slot]
+		val dw = ew * mw - ex * mx - ey * my - ez * mz
+		val dx = ew * mx + ex * mw + ey * mz - ez * my
+		val dy = ew * my - ex * mz + ey * mw + ez * mx
+		val dz = ew * mz + ex * my - ey * mx + ez * mw
+		val fw = curDispQw[slot]
+		val fx = curDispQx[slot]
+		val fy = curDispQy[slot]
+		val fz = curDispQz[slot]
+		val ow = dw * fw - dx * fx - dy * fy - dz * fz
+		val ox = dw * fx + dx * fw + dy * fz - dz * fy
+		val oy = dw * fy - dx * fz + dy * fw + dz * fx
+		val oz = dw * fz + dx * fy - dy * fx + dz * fw
+		val on2 = ow * ow + ox * ox + oy * oy + oz * oz
+		return if (on2 > 1e-24) {
+			var invO = 1.0 / sqrt(on2)
+			if (ow * fw + ox * fx + oy * fy + oz * fz < 0.0) {
+				invO = -invO
+			}
+			Quaternion((ow * invO).toFloat(), (ox * invO).toFloat(), (oy * invO).toFloat(), (oz * invO).toFloat())
+		} else {
+			val signE = if (ew * fw + ex * fx + ey * fy + ez * fz < 0.0) -1.0 else 1.0
+			Quaternion((ew * signE).toFloat(), (ex * signE).toFloat(), (ey * signE).toFloat(), (ez * signE).toFloat())
+		}
 	}
 
 	/**
@@ -907,22 +1035,75 @@ class HighDisturbanceTrackerFilter {
 			out4[3] = 0f
 			return
 		}
-		val w = qEstW[slot].toFloat()
-		val x = qEstX[slot].toFloat()
-		val y = qEstY[slot].toFloat()
-		val z = qEstZ[slot].toFloat()
-		val n2 = w * w + x * x + y * y + z * z
-		if (n2 > 1e-24f) {
-			val inv = (1.0 / sqrt(n2.toDouble())).toFloat()
-			out4[0] = w * inv
-			out4[1] = x * inv
-			out4[2] = y * inv
-			out4[3] = z * inv
+		if (!slotHasDisplayOffset[slot]) {
+			val w = qEstW[slot].toFloat()
+			val x = qEstX[slot].toFloat()
+			val y = qEstY[slot].toFloat()
+			val z = qEstZ[slot].toFloat()
+			val n2 = w * w + x * x + y * y + z * z
+			if (n2 > 1e-24f) {
+				val inv = (1.0 / sqrt(n2.toDouble())).toFloat()
+				out4[0] = w * inv
+				out4[1] = x * inv
+				out4[2] = y * inv
+				out4[3] = z * inv
+			} else {
+				out4[0] = 1f
+				out4[1] = 0f
+				out4[2] = 0f
+				out4[3] = 0f
+			}
+			return
+		}
+		var ew = qEstW[slot]
+		var ex = qEstX[slot]
+		var ey = qEstY[slot]
+		var ez = qEstZ[slot]
+		val en2 = ew * ew + ex * ex + ey * ey + ez * ez
+		if (en2 > 1e-24) {
+			val invE = 1.0 / sqrt(en2)
+			ew *= invE
+			ex *= invE
+			ey *= invE
+			ez *= invE
 		} else {
-			out4[0] = 1f
-			out4[1] = 0f
-			out4[2] = 0f
-			out4[3] = 0f
+			ew = 1.0
+			ex = 0.0
+			ey = 0.0
+			ez = 0.0
+		}
+		val mw = qMeasW[slot]
+		val mx = -qMeasX[slot]
+		val my = -qMeasY[slot]
+		val mz = -qMeasZ[slot]
+		val dw = ew * mw - ex * mx - ey * my - ez * mz
+		val dx = ew * mx + ex * mw + ey * mz - ez * my
+		val dy = ew * my - ex * mz + ey * mw + ez * mx
+		val dz = ew * mz + ex * my - ey * mx + ez * mw
+		val fw = curDispQw[slot]
+		val fx = curDispQx[slot]
+		val fy = curDispQy[slot]
+		val fz = curDispQz[slot]
+		val ow = dw * fw - dx * fx - dy * fy - dz * fz
+		val ox = dw * fx + dx * fw + dy * fz - dz * fy
+		val oy = dw * fy - dx * fz + dy * fw + dz * fx
+		val oz = dw * fz + dx * fy - dy * fx + dz * fw
+		val on2 = ow * ow + ox * ox + oy * oy + oz * oz
+		if (on2 > 1e-24) {
+			var invO = 1.0 / sqrt(on2)
+			if (ow * fw + ox * fx + oy * fy + oz * fz < 0.0) {
+				invO = -invO
+			}
+			out4[0] = (ow * invO).toFloat()
+			out4[1] = (ox * invO).toFloat()
+			out4[2] = (oy * invO).toFloat()
+			out4[3] = (oz * invO).toFloat()
+		} else {
+			val signE = if (ew * fw + ex * fx + ey * fy + ez * fz < 0.0) -1.0 else 1.0
+			out4[0] = (ew * signE).toFloat()
+			out4[1] = (ex * signE).toFloat()
+			out4[2] = (ey * signE).toFloat()
+			out4[3] = (ez * signE).toFloat()
 		}
 	}
 
@@ -961,10 +1142,14 @@ class HighDisturbanceTrackerFilter {
 			return
 		}
 
-		val head = skeleton.headTracker
-		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker
-		val waist = skeleton.waistTracker
-		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker
+		val head = liveTracker(skeleton.headTracker)
+		val liveHip = liveTracker(skeleton.hipTracker)
+		val liveWaist = liveTracker(skeleton.waistTracker)
+		val liveChest = liveTracker(skeleton.chestTracker)
+		val liveUpperChest = liveTracker(skeleton.upperChestTracker)
+		val pelvis = liveHip ?: liveWaist ?: skeleton.hipTracker ?: skeleton.waistTracker
+		val waist = liveWaist
+		val chest = liveChest ?: liveUpperChest ?: skeleton.chestTracker ?: skeleton.upperChestTracker
 		val lTh = skeleton.leftUpperLegTracker
 		val rTh = skeleton.rightUpperLegTracker
 		val lSh = skeleton.leftLowerLegTracker
@@ -984,19 +1169,36 @@ class HighDisturbanceTrackerFilter {
 			return
 		}
 
-		val sepWaist = (skeleton.hipTracker != null && waist != null)
-		val lUa = if (!skeleton.isTrackingLeftArmFromController) skeleton.leftUpperArmTracker else null
-		val rUa = if (!skeleton.isTrackingRightArmFromController) skeleton.rightUpperArmTracker else null
+		val anyCoreLive = pelvis.status.sendData ||
+			chest.status.sendData ||
+			lTh.status.sendData ||
+			rTh.status.sendData ||
+			lSh.status.sendData ||
+			rSh.status.sendData
+		if (!anyCoreLive) {
+			if (filtersInitialized) reset()
+			return
+		}
 
-		if (pelvis.needReset ||
-			(sepWaist && waist.needReset) ||
-			chest.needReset ||
-			lTh.needReset ||
-			rTh.needReset ||
-			lSh.needReset ||
-			rSh.needReset ||
-			(lUa != null && lUa.needReset) ||
-			(rUa != null && rUa.needReset)
+		val sepWaist = (liveHip != null && liveWaist != null)
+		val lUa = if (!skeleton.isTrackingLeftArmFromController) {
+			skeleton.leftUpperArmTracker?.takeIf { it.status.sendData && !it.needReset }
+		} else {
+			null
+		}
+		val rUa = if (!skeleton.isTrackingRightArmFromController) {
+			skeleton.rightUpperArmTracker?.takeIf { it.status.sendData && !it.needReset }
+		} else {
+			null
+		}
+
+		if ((pelvis.status.sendData && !IkDefaults.isExternal6DofOptical(pelvis) && pelvis.needReset) ||
+			(sepWaist && waist != null && !IkDefaults.isExternal6DofOptical(waist) && waist.needReset) ||
+			(chest.status.sendData && !IkDefaults.isExternal6DofOptical(chest) && chest.needReset) ||
+			(lTh.status.sendData && !IkDefaults.isExternal6DofOptical(lTh) && lTh.needReset) ||
+			(rTh.status.sendData && !IkDefaults.isExternal6DofOptical(rTh) && rTh.needReset) ||
+			(lSh.status.sendData && !IkDefaults.isExternal6DofOptical(lSh) && lSh.needReset) ||
+			(rSh.status.sendData && !IkDefaults.isExternal6DofOptical(rSh) && rSh.needReset)
 		) {
 			if (filtersInitialized) reset()
 			return
@@ -1033,7 +1235,7 @@ class HighDisturbanceTrackerFilter {
 		curPh[2] = ph.z.toDouble()
 		IkMath.quatToMat3(qh, curRh, 0)
 		val neckT = skeleton.neckTracker
-		if (neckT != null && isTrackerOkWithin(neckT, nowNs, HARD_STALE_AGE_MS)) {
+		if (neckT != null && isTrackerOkWithin(neckT, nowNs, IkDefaults.hardPacketAgeMs(neckT))) {
 			val nq = neckT.getRotation()
 			if (isFiniteNonZeroQuat(nq)) {
 				IkMath.quatToMat3(nq, curRNk, 0)
@@ -1043,7 +1245,7 @@ class HighDisturbanceTrackerFilter {
 		} else {
 			System.arraycopy(curRh, 0, curRNk, 0, 9)
 		}
-		curHmdFresh = isTrackerOkWithin(head, nowNs, HARD_STALE_AGE_MS)
+		curHmdFresh = isTrackerOkWithin(head, nowNs, IkDefaults.hardPacketAgeMs(head))
 
 		packSlotFromTracker(0, pelvis, autoHeading, 0, nowNs)
 		if (hasSeparateWaist && waist != null) {
@@ -1150,6 +1352,10 @@ class HighDisturbanceTrackerFilter {
 		IkMath.quatToMat3(qHmd, curRh, 0)
 		System.arraycopy(curRh, 0, curRNk, 0, 9)
 		curHmdFresh = hmdFresh
+		curSoftAgeLimitMs.fill(MAX_PACKET_AGE_MS)
+		curOptical.fill(false)
+		curAccelUntrusted.fill(false)
+		slotHasDisplayOffset.fill(false)
 
 		for (k in 0 until NUM_NODES) {
 			val qk = qImu9[k]
@@ -1245,7 +1451,7 @@ class HighDisturbanceTrackerFilter {
 	}
 
 	private fun isTrackerOkWithin(tracker: Tracker, nowNs: Long, maxAgeMs: Double): Boolean {
-		if (tracker.status != TrackerStatus.OK) return false
+		if (!tracker.status.sendData) return false
 		val ldt = tracker.lastDataTickNs
 		return ldt <= 0L || (nowNs - ldt) * 1e-6 <= maxAgeMs
 	}
@@ -1257,12 +1463,22 @@ class HighDisturbanceTrackerFilter {
 		yawSlot: Int,
 		nowNs: Long,
 	) {
-		val statusOk = (tracker.status == TrackerStatus.OK)
+		slotHasDisplayOffset[slot] = false
+		val isOptical = IkDefaults.isExternal6DofOptical(tracker) || !IkDefaults.isPhysicalImuWithAccel(tracker)
+		val accelTrusted = tracker.accelPolarityTrusted
+		curOptical[slot] = isOptical
+		curAccelUntrusted[slot] = !accelTrusted
+
+		val softLim = IkDefaults.softPacketAgeMs(tracker)
+		val hardLim = IkDefaults.hardPacketAgeMs(tracker)
+		curSoftAgeLimitMs[slot] = softLim
+
+		val statusOk = tracker.status.sendData
 		val ldt = tracker.lastDataTickNs
 		val ageMs = if (ldt <= 0L) 0.0 else max(0.0, (nowNs - ldt) * 1e-6)
-		val f = statusOk && ageMs <= HARD_STALE_AGE_MS
+		val f = statusOk && !isOptical && accelTrusted && ageMs <= hardLim
 
-		val qBase = tracker.getRotation()
+		val qBase = tracker.getPhysicsRotation()
 		val yawRad = if (ah != null && ah.isApplyingLive()) ah.getAppliedYawRad(yawSlot) else 0f
 		val aOff = slot * 3
 		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) {
@@ -1280,9 +1496,11 @@ class HighDisturbanceTrackerFilter {
 			}
 			return
 		}
-		val qFinal = if (abs(yawRad) > 1e-5f) {
-			val h = 0.5 * yawRad
-			val qYaw = Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f)
+		val hasYaw = abs(yawRad) > 1e-5f
+		val yawCw = if (hasYaw) cos(0.5 * yawRad).toFloat() else 1f
+		val yawSy = if (hasYaw) sin(0.5 * yawRad).toFloat() else 0f
+		val qFinal = if (hasYaw) {
+			val qYaw = Quaternion(yawCw, 0f, yawSy, 0f)
 			(qYaw * qBase).unit()
 		} else {
 			qBase
@@ -1319,13 +1537,57 @@ class HighDisturbanceTrackerFilter {
 			return
 		}
 		curFresh[slot] = f
-		curAgeMs[slot] = if (statusOk) ageMs else 1e9
+		curAgeMs[slot] = if (statusOk && !isOptical && accelTrusted) ageMs else 1e9
 		val inv = 1.0 / nrm
 		qMeasX[slot] = qFinal.x.toDouble() * inv
 		qMeasY[slot] = qFinal.y.toDouble() * inv
 		qMeasZ[slot] = qFinal.z.toDouble() * inv
 		qMeasW[slot] = qFinal.w.toDouble() * inv
 		IkMath.quatToMat3(qMeasX[slot], qMeasY[slot], qMeasZ[slot], qMeasW[slot], curRmeas, slot * 9)
+
+		// Capture display quaternion only when filtering, yaw-reset smoothing, or Stay Aligned is active so
+		// K9 damp entry/exit applies as pure disturbance residual qDelta * qDisplay without snapping.
+		if (!isOptical &&
+			(
+				tracker.filteringHandler.filteringEnabled ||
+					tracker.yawResetSmoothing.remainingTime > 0f ||
+					(!tracker.stayAligned.hideCorrection && tracker.stayAligned.yawCorrection != Angle.ZERO)
+				)
+		) {
+			val qDispBase = tracker.getRotation()
+			if (isFiniteNonZeroQuat(qDispBase)) {
+				val qDispFinal = if (hasYaw) {
+					val qYaw = Quaternion(yawCw, 0f, yawSy, 0f)
+					(qYaw * qDispBase).unit()
+				} else {
+					qDispBase
+				}
+				val dnrm = sqrt(
+					qDispFinal.x.toDouble() *
+						qDispFinal.x +
+						qDispFinal.y.toDouble() *
+						qDispFinal.y +
+						qDispFinal.z.toDouble() *
+						qDispFinal.z +
+						qDispFinal.w.toDouble() *
+						qDispFinal.w,
+				)
+				if (qDispFinal.x.isFinite() &&
+					qDispFinal.y.isFinite() &&
+					qDispFinal.z.isFinite() &&
+					qDispFinal.w.isFinite() &&
+					dnrm.isFinite() &&
+					dnrm > 1e-12
+				) {
+					val dinv = 1.0 / dnrm
+					curDispQx[slot] = qDispFinal.x.toDouble() * dinv
+					curDispQy[slot] = qDispFinal.y.toDouble() * dinv
+					curDispQz[slot] = qDispFinal.z.toDouble() * dinv
+					curDispQw[slot] = qDispFinal.w.toDouble() * dinv
+					slotHasDisplayOffset[slot] = true
+				}
+			}
+		}
 
 		if (f) {
 			val aw = tracker.resetsHandler.getWorldAdjustedAccel(tracker.getAcceleration())
@@ -1339,7 +1601,7 @@ class HighDisturbanceTrackerFilter {
 				curAw[aOff + 1] = 0.0
 				curAw[aOff + 2] = 0.0
 			} else {
-				if (abs(yawRad) > 1e-5f) {
+				if (hasYaw) {
 					val c = cos(yawRad.toDouble())
 					val s = sin(yawRad.toDouble())
 					val rx = c * ax + s * az
@@ -1363,6 +1625,14 @@ class HighDisturbanceTrackerFilter {
 		qMeasY[dst] = qMeasY[src]
 		qMeasZ[dst] = qMeasZ[src]
 		qMeasW[dst] = qMeasW[src]
+		curSoftAgeLimitMs[dst] = curSoftAgeLimitMs[src]
+		curOptical[dst] = curOptical[src]
+		curAccelUntrusted[dst] = curAccelUntrusted[src]
+		slotHasDisplayOffset[dst] = slotHasDisplayOffset[src]
+		curDispQx[dst] = curDispQx[src]
+		curDispQy[dst] = curDispQy[src]
+		curDispQz[dst] = curDispQz[src]
+		curDispQw[dst] = curDispQw[src]
 		System.arraycopy(curRmeas, src * 9, curRmeas, dst * 9, 9)
 		System.arraycopy(curAw, src * 3, curAw, dst * 3, 3)
 	}
@@ -1370,6 +1640,10 @@ class HighDisturbanceTrackerFilter {
 	private fun packAbsentSlot(slot: Int, copyOrientationSlot: Int) {
 		curFresh[slot] = false
 		curAgeMs[slot] = 1e9
+		curSoftAgeLimitMs[slot] = MAX_PACKET_AGE_MS
+		curOptical[slot] = false
+		curAccelUntrusted[slot] = false
+		slotHasDisplayOffset[slot] = false
 		qMeasX[slot] = qMeasX[copyOrientationSlot]
 		qMeasY[slot] = qMeasY[copyOrientationSlot]
 		qMeasZ[slot] = qMeasZ[copyOrientationSlot]
@@ -1401,25 +1675,54 @@ class HighDisturbanceTrackerFilter {
 		val lCh = ucLen + chLen
 		val wh = 0.5 * hipsWidth
 		val ws = 0.5 * shWidth
+		var leversChanged = !incTableInitialized || (incTableSepWaist != hasSeparateWaist)
 		if (estimator != null) {
 			for (e in 0 until 8) {
 				estimator.copyEdgeUForDisturbanceFilter(e, u6Tmp)
-				System.arraycopy(u6Tmp, 0, uEdge, e * 6, 6)
+				val o = e * 6
+				for (i in 0 until 6) {
+					val v = u6Tmp[i]
+					if (uEdge[o + i] != v) {
+						uEdge[o + i] = v
+						leversChanged = true
+					}
+				}
 			}
 			val e8 = IkDefaults.EDGE_HIP_CHEST_DIRECT
+			val o8 = 8 * 6
 			if (!hasSeparateWaist || estimator.isEdgeGreen(e8)) {
 				estimator.copyEdgeUForDisturbanceFilter(e8, u6Tmp)
-				System.arraycopy(u6Tmp, 0, uEdge, 8 * 6, 6)
+				for (i in 0 until 6) {
+					val v = u6Tmp[i]
+					if (uEdge[o8 + i] != v) {
+						uEdge[o8 + i] = v
+						leversChanged = true
+					}
+				}
 			} else {
 				val o0 = 0
 				val o1 = 6
-				val o8 = 8 * 6
-				uEdge[o8 + 0] = uEdge[o0 + 0]
-				uEdge[o8 + 1] = uEdge[o0 + 1] + 0.5 * waLen
-				uEdge[o8 + 2] = uEdge[o0 + 2]
-				uEdge[o8 + 3] = uEdge[o1 + 3]
-				uEdge[o8 + 4] = uEdge[o1 + 4] - 0.5 * waLen
-				uEdge[o8 + 5] = uEdge[o1 + 5]
+				val v0 = uEdge[o0 + 0]
+				val v1 = uEdge[o0 + 1] + 0.5 * waLen
+				val v2 = uEdge[o0 + 2]
+				val v3 = uEdge[o1 + 3]
+				val v4 = uEdge[o1 + 4] - 0.5 * waLen
+				val v5 = uEdge[o1 + 5]
+				if (uEdge[o8 + 0] != v0 ||
+					uEdge[o8 + 1] != v1 ||
+					uEdge[o8 + 2] != v2 ||
+					uEdge[o8 + 3] != v3 ||
+					uEdge[o8 + 4] != v4 ||
+					uEdge[o8 + 5] != v5
+				) {
+					uEdge[o8 + 0] = v0
+					uEdge[o8 + 1] = v1
+					uEdge[o8 + 2] = v2
+					uEdge[o8 + 3] = v3
+					uEdge[o8 + 4] = v4
+					uEdge[o8 + 5] = v5
+					leversChanged = true
+				}
 			}
 		} else {
 			setNominalEdge(0, 0.0, 0.5 * hiLen, 0.0, 0.0, -0.5 * waLen, 0.0)
@@ -1439,6 +1742,7 @@ class HighDisturbanceTrackerFilter {
 				-min(0.40, 0.5 * (waLen + lCh)),
 				0.0,
 			)
+			leversChanged = true
 		}
 
 		val chUx: Double
@@ -1456,11 +1760,19 @@ class HighDisturbanceTrackerFilter {
 			chUy = uEdge[u8Off + 4] + midWaOffset
 			chUz = uEdge[u8Off + 5]
 		}
-		uChTop[0] = chUx
-		uChTop[1] = lCh + chUy
-		uChTop[2] = chUz
+		val topY = lCh + chUy
+		if (uChTop[0] != chUx || uChTop[1] != topY || uChTop[2] != chUz) {
+			uChTop[0] = chUx
+			uChTop[1] = topY
+			uChTop[2] = chUz
+			leversChanged = true
+		}
 
-		rebuildNodeIncidentTable()
+		if (leversChanged) {
+			rebuildNodeIncidentTable()
+			incTableSepWaist = hasSeparateWaist
+			incTableInitialized = true
+		}
 	}
 
 	private fun setNominalEdge(e: Int, px: Double, py: Double, pz: Double, cx: Double, cy: Double, cz: Double) {
@@ -1640,7 +1952,11 @@ class HighDisturbanceTrackerFilter {
 
 	private fun updateStaleMuteMask() {
 		for (k in 0 until NUM_NODES) {
-			val okRaw = curFresh[k] && curAgeMs[k] >= -0.5 && curAgeMs[k] <= MAX_PACKET_AGE_MS
+			val okRaw = !curOptical[k] &&
+				!curAccelUntrusted[k] &&
+				curFresh[k] &&
+				curAgeMs[k] >= -0.5 &&
+				curAgeMs[k] <= curSoftAgeLimitMs[k]
 			if (!okRaw) {
 				lastBadTime[k] = clockS
 			}
@@ -1813,6 +2129,13 @@ class HighDisturbanceTrackerFilter {
 		// 7. Leaky sub-threshold CUSUM on medium band (tau = 0.35 s) + deadzone normalization
 		val decC = exp(-dtS / 0.35)
 		for (k in 0 until NUM_NODES) {
+			if (curOptical[k] || curAccelUntrusted[k]) {
+				cMed[k] = 0.0
+				dFastN[k] = 0.0
+				dMedN[k] = 0.0
+				dAccN[k] = 0.0
+				continue
+			}
 			val dfk = sFast[k] / DEADZONE_FAST[k]
 			val dmk = sMed[k] / DEADZONE_MED[k]
 			val dak = sAcc[k] / DEADZONE_ACC[k]
@@ -1827,7 +2150,7 @@ class HighDisturbanceTrackerFilter {
 		// 8. Body-frame 3-axis directional contradiction multiplier (applied before deadzone)
 		computeAxisWeightsDual()
 		if (hasSeparateWaist) {
-			val uImp1 = hypot(
+			val uImp1 = fastHypotNonNeg(
 				max(0.0, (dFastN[1] - 1.0) / 0.45),
 				max(0.0, (dAccN[1] - 1.0) / 0.45),
 			)
@@ -1847,14 +2170,14 @@ class HighDisturbanceTrackerFilter {
 			val dak = dAccN[k]
 			for (a in 0 until 3) {
 				val am = axisMult[o + a]
-				val uImpA = hypot(
+				val uImpA = fastHypotNonNeg(
 					max(0.0, (dfk * am - 1.0) / 0.45),
 					max(0.0, (dak * (0.35 + 0.65 * am) - 1.0) / 0.45),
 				)
 				val uMedA = max(0.0, dmk * am - 1.0) / 0.38
-				var ua = hypot(uImpA, uMedA)
+				var ua = fastHypotNonNeg(uImpA, uMedA)
 				if (k == 1 && hasSeparateWaist) {
-					ua = hypot(ua, uWs)
+					ua = fastHypotNonNeg(ua, uWs)
 				}
 				uAxis[o + a] = ua * gPost
 			}
@@ -1879,6 +2202,12 @@ class HighDisturbanceTrackerFilter {
 		for (k in 0 until NUM_NODES) {
 			pJump[k] = pJumpPeak.cur[k] * (1.0 - svfHoldPeak.cur[k]) * pjGate
 		}
+	}
+
+	private fun fastHypotNonNeg(a: Double, b: Double): Double = when {
+		a <= 0.0 -> b
+		b <= 0.0 -> a
+		else -> sqrt(a * a + b * b)
 	}
 
 	private fun computeRawLyingProb(zeroAccel: Boolean): Double {
@@ -2226,17 +2555,14 @@ class HighDisturbanceTrackerFilter {
 			val k = topo[idx]
 			val mOff = k * 9
 			val o = k * 3
-			if (!inDz[k] && pLying < 0.50) {
+			if (!curOptical[k] && !inDz[k] && pLying < 0.50) {
 				// Transport R_true[k] across discrete yaw/mounting jump: (R_meas * R_meas_prev^T) * R_true
 				mulMat3ABt(curRmeas, mOff, prevRmeas, mOff, tmpM3A)
 				mulMat3(tmpM3A, 0, rTrue, mOff, tmpM3B)
 				orthonormalizeMat3Into(tmpM3B, rTrue, mOff)
 				System.arraycopy(rTrue, mOff, rEst, mOff, 9)
 				mat3ToQuatWxyz(rTrue, mOff, tmpQ4A)
-				qEstW[k] = tmpQ4A[0]
-				qEstX[k] = tmpQ4A[1]
-				qEstY[k] = tmpQ4A[2]
-				qEstZ[k] = tmpQ4A[3]
+				storeAlignedQuatEst(k, tmpQ4A)
 				for (a in 0 until 3) {
 					rhoOsc[o + a] = min(rhoOsc[o + a], 1.5)
 					rhoHold[o + a] = min(rhoHold[o + a], 1.5)
@@ -2686,7 +3012,7 @@ class HighDisturbanceTrackerFilter {
 				else -> true
 			}
 
-			if (inDz[k] && !hasQ) {
+			if (curOptical[k] || (inDz[k] && !hasQ)) {
 				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
 				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
 				qEstX[k] = qMeasX[k]
@@ -2694,6 +3020,22 @@ class HighDisturbanceTrackerFilter {
 				qEstZ[k] = qMeasZ[k]
 				qEstW[k] = qMeasW[k]
 				System.arraycopy(omCleanLp.y, o, omTrue, o, 3)
+				if (curOptical[k]) {
+					phiHold[o + 0] = 0.0
+					phiHold[o + 1] = 0.0
+					phiHold[o + 2] = 0.0
+					phiOsc[o + 0] = 0.0
+					phiOsc[o + 1] = 0.0
+					phiOsc[o + 2] = 0.0
+					vOsc[o + 0] = 0.0
+					vOsc[o + 1] = 0.0
+					vOsc[o + 2] = 0.0
+					phiLp[o + 0] = 0.0
+					phiLp[o + 1] = 0.0
+					phiLp[o + 2] = 0.0
+					inDz[k] = true
+					nodeQDistActive[k] = false
+				}
 				p11[o + 0] = P1_MIN
 				p11[o + 1] = P1_MIN
 				p11[o + 2] = P1_MIN
@@ -2864,10 +3206,7 @@ class HighDisturbanceTrackerFilter {
 				orthonormalizeMat3Into(tmpM3B, rTrue, mOff)
 				System.arraycopy(rTrue, mOff, rEst, mOff, 9)
 				mat3ToQuatWxyz(rTrue, mOff, tmpQ4A)
-				qEstW[k] = tmpQ4A[0]
-				qEstX[k] = tmpQ4A[1]
-				qEstY[k] = tmpQ4A[2]
-				qEstZ[k] = tmpQ4A[3]
+				storeAlignedQuatEst(k, tmpQ4A)
 				omTrue[o + 0] = omUpd0
 				omTrue[o + 1] = omUpd1
 				omTrue[o + 2] = omUpd2
@@ -2988,22 +3327,79 @@ class HighDisturbanceTrackerFilter {
 	}
 
 	private fun setBoneWorldRotFromSlot(bone: Bone, slot: Int, omMask: Int) {
-		var ew = qEstW[slot].toFloat()
-		var ex = qEstX[slot].toFloat()
-		var ey = qEstY[slot].toFloat()
-		var ez = qEstZ[slot].toFloat()
-		val en2 = ew * ew + ex * ex + ey * ey + ez * ez
-		if (en2 > 1e-24f) {
-			val invE = (1.0 / sqrt(en2.toDouble())).toFloat()
-			ew *= invE
-			ex *= invE
-			ey *= invE
-			ez *= invE
+		var ew: Float
+		var ex: Float
+		var ey: Float
+		var ez: Float
+		if (!slotHasDisplayOffset[slot]) {
+			ew = qEstW[slot].toFloat()
+			ex = qEstX[slot].toFloat()
+			ey = qEstY[slot].toFloat()
+			ez = qEstZ[slot].toFloat()
+			val en2 = ew * ew + ex * ex + ey * ey + ez * ez
+			if (en2 > 1e-24f) {
+				val invE = (1.0 / sqrt(en2.toDouble())).toFloat()
+				ew *= invE
+				ex *= invE
+				ey *= invE
+				ez *= invE
+			} else {
+				ew = 1f
+				ex = 0f
+				ey = 0f
+				ez = 0f
+			}
 		} else {
-			ew = 1f
-			ex = 0f
-			ey = 0f
-			ez = 0f
+			var dw0 = qEstW[slot]
+			var dx0 = qEstX[slot]
+			var dy0 = qEstY[slot]
+			var dz0 = qEstZ[slot]
+			val en2 = dw0 * dw0 + dx0 * dx0 + dy0 * dy0 + dz0 * dz0
+			if (en2 > 1e-24) {
+				val invE = 1.0 / sqrt(en2)
+				dw0 *= invE
+				dx0 *= invE
+				dy0 *= invE
+				dz0 *= invE
+			} else {
+				dw0 = 1.0
+				dx0 = 0.0
+				dy0 = 0.0
+				dz0 = 0.0
+			}
+			val mw = qMeasW[slot]
+			val mx = -qMeasX[slot]
+			val my = -qMeasY[slot]
+			val mz = -qMeasZ[slot]
+			val dw = dw0 * mw - dx0 * mx - dy0 * my - dz0 * mz
+			val dx = dw0 * mx + dx0 * mw + dy0 * mz - dz0 * my
+			val dy = dw0 * my - dx0 * mz + dy0 * mw + dz0 * mx
+			val dz = dw0 * mz + dx0 * my - dy0 * mx + dz0 * mw
+			val fw = curDispQw[slot]
+			val fx = curDispQx[slot]
+			val fy = curDispQy[slot]
+			val fz = curDispQz[slot]
+			val ow = dw * fw - dx * fx - dy * fy - dz * fz
+			val ox = dw * fx + dx * fw + dy * fz - dz * fy
+			val oy = dw * fy - dx * fz + dy * fw + dz * fx
+			val oz = dw * fz + dx * fy - dy * fx + dz * fw
+			val on2 = ow * ow + ox * ox + oy * oy + oz * oz
+			if (on2 > 1e-24) {
+				var invO = 1.0 / sqrt(on2)
+				if (ow * fw + ox * fx + oy * fy + oz * fz < 0.0) {
+					invO = -invO
+				}
+				ew = (ow * invO).toFloat()
+				ex = (ox * invO).toFloat()
+				ey = (oy * invO).toFloat()
+				ez = (oz * invO).toFloat()
+			} else {
+				val signE = if (dw0 * fw + dx0 * fx + dy0 * fy + dz0 * fz < 0.0) -1.0 else 1.0
+				ew = (dw0 * signE).toFloat()
+				ex = (dx0 * signE).toFloat()
+				ey = (dy0 * signE).toFloat()
+				ez = (dz0 * signE).toFloat()
+			}
 		}
 		// Right-multiply cached pure-Y online mounting quaternion (mw, 0, my, 0) in primitives if non-identity.
 		if (slot < OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl slot)) != 0) {
@@ -3034,27 +3430,40 @@ class HighDisturbanceTrackerFilter {
 		if (latestDampedCount == 0) return
 		val omMask = onlineMounting?.copyMountSinCos7(omScratchW7, omScratchY7) ?: 0
 
-		// 0: HIP
-		if (slotDamped[0]) {
-			setBoneWorldRotFromSlot(skeleton.hipBone, 0, omMask)
-			setBoneWorldRotFromSlot(skeleton.hipTrackerBone, 0, omMask)
-			setBoneWorldRotFromSlot(skeleton.leftHipBone, 0, omMask)
-			setBoneWorldRotFromSlot(skeleton.rightHipBone, 0, omMask)
+		val hip = skeleton.hipTracker
+		val waist = skeleton.waistTracker
+		val chest = skeleton.chestTracker
+		val upperChest = skeleton.upperChestTracker
+
+		// 0: HIP (matches HumanSkeleton.updateSpineTransforms priority: hip -> waist -> chest -> upperChest)
+		val hipOutSlot = when {
+			hip != null -> 0
+			waist != null -> 0
+			chest != null -> 2
+			upperChest != null -> 2
+			else -> -1
+		}
+		if (hipOutSlot >= 0 && slotDamped[hipOutSlot] && !curOptical[hipOutSlot]) {
+			setBoneWorldRotFromSlot(skeleton.hipBone, hipOutSlot, omMask)
+			setBoneWorldRotFromSlot(skeleton.hipTrackerBone, hipOutSlot, omMask)
+			setBoneWorldRotFromSlot(skeleton.leftHipBone, hipOutSlot, omMask)
+			setBoneWorldRotFromSlot(skeleton.rightHipBone, hipOutSlot, omMask)
 		}
 
 		// 1 & 2: WAIST and CHEST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
 		val waistSlot = when {
-			skeleton.waistTracker != null -> if (hasSeparateWaist) 1 else 0
-			skeleton.chestTracker != null -> 2
-			skeleton.hipTracker != null -> 0
-			else -> 2
+			waist != null -> if (hasSeparateWaist) 1 else 0
+			chest != null -> 2
+			hip != null -> 0
+			upperChest != null -> 2
+			else -> -1
 		}
-		if (slotDamped[waistSlot]) {
+		if (waistSlot >= 0 && slotDamped[waistSlot] && !curOptical[waistSlot]) {
 			setBoneWorldRotFromSlot(skeleton.waistBone, waistSlot, omMask)
 		}
-		if (slotDamped[2]) {
+		if ((chest != null || upperChest != null) && slotDamped[2] && !curOptical[2]) {
 			setBoneWorldRotFromSlot(skeleton.chestBone, 2, omMask)
-			val slot2DrivesUpperChest = (skeleton.upperChestTracker == null || skeleton.chestTracker == null)
+			val slot2DrivesUpperChest = (upperChest == null || chest == null)
 			if (slot2DrivesUpperChest) {
 				setBoneWorldRotFromSlot(skeleton.upperChestBone, 2, omMask)
 				setBoneWorldRotFromSlot(skeleton.chestTrackerBone, 2, omMask)
@@ -3063,13 +3472,13 @@ class HighDisturbanceTrackerFilter {
 		}
 
 		// 3, 4: L_THIGH, R_THIGH
-		if (slotDamped[3]) {
+		if (slotDamped[3] && !curOptical[3] && skeleton.leftUpperLegTracker != null) {
 			setBoneWorldRotFromSlot(skeleton.leftUpperLegBone, 3, omMask)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
 				setBoneWorldRotFromSlot(skeleton.leftKneeTrackerBone, 3, omMask)
 			}
 		}
-		if (slotDamped[4]) {
+		if (slotDamped[4] && !curOptical[4] && skeleton.rightUpperLegTracker != null) {
 			setBoneWorldRotFromSlot(skeleton.rightUpperLegBone, 4, omMask)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
 				setBoneWorldRotFromSlot(skeleton.rightKneeTrackerBone, 4, omMask)
@@ -3077,14 +3486,14 @@ class HighDisturbanceTrackerFilter {
 		}
 
 		// 5, 6: L_SHIN, R_SHIN (+ foot if no dedicated foot tracker)
-		if (slotDamped[5]) {
+		if (slotDamped[5] && !curOptical[5] && skeleton.leftLowerLegTracker != null) {
 			setBoneWorldRotFromSlot(skeleton.leftLowerLegBone, 5, omMask)
 			if (skeleton.leftFootTracker == null) {
 				setBoneWorldRotFromSlot(skeleton.leftFootBone, 5, omMask)
 				setBoneWorldRotFromSlot(skeleton.leftFootTrackerBone, 5, omMask)
 			}
 		}
-		if (slotDamped[6]) {
+		if (slotDamped[6] && !curOptical[6] && skeleton.rightLowerLegTracker != null) {
 			setBoneWorldRotFromSlot(skeleton.rightLowerLegBone, 6, omMask)
 			if (skeleton.rightFootTracker == null) {
 				setBoneWorldRotFromSlot(skeleton.rightFootBone, 6, omMask)
@@ -3093,7 +3502,7 @@ class HighDisturbanceTrackerFilter {
 		}
 
 		// 7, 8: L_UA, R_UA (match HumanSkeleton.updateArmTransforms ownership in HMD and controller modes)
-		if (slotDamped[7] && skeleton.leftUpperArmTracker != null) {
+		if (slotDamped[7] && !curOptical[7] && skeleton.leftUpperArmTracker != null) {
 			if (!skeleton.isTrackingLeftArmFromController) {
 				setBoneWorldRotFromSlot(skeleton.leftUpperArmBone, 7, 0)
 				setBoneWorldRotFromSlot(skeleton.leftElbowTrackerBone, 7, 0)
@@ -3111,7 +3520,7 @@ class HighDisturbanceTrackerFilter {
 				}
 			}
 		}
-		if (slotDamped[8] && skeleton.rightUpperArmTracker != null) {
+		if (slotDamped[8] && !curOptical[8] && skeleton.rightUpperArmTracker != null) {
 			if (!skeleton.isTrackingRightArmFromController) {
 				setBoneWorldRotFromSlot(skeleton.rightUpperArmBone, 8, 0)
 				setBoneWorldRotFromSlot(skeleton.rightElbowTrackerBone, 8, 0)
@@ -3370,6 +3779,23 @@ class HighDisturbanceTrackerFilter {
 		out[6] = m02
 		out[7] = m12
 		out[8] = m22
+	}
+
+	private fun storeAlignedQuatEst(k: Int, q4Wxyz: DoubleArray) {
+		var qw = q4Wxyz[0]
+		var qx = q4Wxyz[1]
+		var qy = q4Wxyz[2]
+		var qz = q4Wxyz[3]
+		if (qw * qMeasW[k] + qx * qMeasX[k] + qy * qMeasY[k] + qz * qMeasZ[k] < 0.0) {
+			qw = -qw
+			qx = -qx
+			qy = -qy
+			qz = -qz
+		}
+		qEstW[k] = qw
+		qEstX[k] = qx
+		qEstY[k] = qy
+		qEstZ[k] = qz
 	}
 
 	private fun orthonormalizeMat3Into(src: DoubleArray, out: DoubleArray, outOff: Int) {

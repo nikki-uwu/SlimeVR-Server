@@ -1475,4 +1475,142 @@ class SixTSpineAndConstraintParityTest {
 			}
 		}
 	}
+
+	@Test
+	fun testOppositeHemisphereExtendedSpineAndPelvisNoFlip() {
+		// Upright near-180 deg yaw pose with tiny pitch/roll noise (exact trigger for long-arc interpQ / raw sum)
+		val qChestPos = Quaternion(0.0567f, 0.0286f, 0.9880f, 0.1409f).unit()
+		val qHipNeg = Quaternion(-0.0354f, -0.0097f, -0.9972f, 0.0652f).unit()
+		assertTrue(qChestPos.dot(qHipNeg) < -0.95f, "Expected antipodal hemisphere pair")
+
+		val qLegLPos = Quaternion(0.05f, 0.03f, 0.996f, 0.06f).unit()
+		val qLegRNeg = Quaternion(-0.04f, -0.02f, -0.997f, -0.05f).unit()
+		assertTrue(qLegLPos.dot(qLegRNeg) < -0.95f, "Expected antipodal thigh pair")
+
+		fun upY(b: Bone): Float = boneWorldRot(b).sandwich(Vector3(0f, 1f, 0f)).y
+
+		// 1. 6T (CHEST + HIP, no WAIST): both pre-AH and post-AH primitive paths must keep WAIST upright
+		for (enableAhYaw in listOf(false, true)) {
+			val (_, skel, map) = makeRig(POS_6T_HIP_CHEST, enforceConstraints = false, extSpine = true, extPelvis = true)
+			try {
+				skel.ikHeadingManager.applyConfigToModules(
+					IkHeadingConfig(
+						autoHeadingEnabled = enableAhYaw,
+						onlineMountingEnabled = false,
+						rigidSpineIkEnabled = false,
+						poseDisagreementGuardEnabled = false,
+					),
+				)
+				if (enableAhYaw) {
+					skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
+						doubleArrayOf(8.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+					)
+				}
+				map[TrackerPosition.HEAD]!!.setRotation(qChestPos)
+				map[TrackerPosition.CHEST]!!.setRotation(qChestPos)
+				map[TrackerPosition.HIP]!!.setRotation(qHipNeg)
+				map[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(qLegLPos)
+				map[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(qLegRNeg)
+				skel.updatePose(120_000_000_000L)
+
+				val wUp = upY(skel.waistBone)
+				assertTrue(wUp > 0.95f, "6T ah=$enableAhYaw: WAIST flipped under antipodal CHEST/HIP! upY=$wUp")
+				val expectedWaist = boneWorldRot(skel.chestBone).interpR(boneWorldRot(skel.hipBone), 0.30f)
+				assertQuatNear(boneWorldRot(skel.waistBone), expectedWaist, 0.25, "6T ah=$enableAhYaw: WAIST must follow shortest-arc interpR")
+				assertTrue(maxBoneStretchMm(skel) < 1e-4, "6T ah=$enableAhYaw: bone stretch exceeded 1e-4 mm")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 2. 5T (CHEST + L/R legs, no WAIST, no HIP): chest+legs lerpR + interpR + extendedPelvisYawRoll twinNearest
+		val pos5T = listOf(
+			TrackerPosition.HEAD,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+		)
+		for (enableAhYaw in listOf(false, true)) {
+			val (_, skelAnti, mapAnti) = makeRig(pos5T, enforceConstraints = false, extSpine = true, extPelvis = true)
+			val (_, skelSame, mapSame) = makeRig(pos5T, enforceConstraints = false, extSpine = true, extPelvis = true)
+			try {
+				val cfg = IkHeadingConfig(
+					autoHeadingEnabled = enableAhYaw,
+					onlineMountingEnabled = false,
+					rigidSpineIkEnabled = false,
+					poseDisagreementGuardEnabled = false,
+				)
+				skelAnti.ikHeadingManager.applyConfigToModules(cfg)
+				skelSame.ikHeadingManager.applyConfigToModules(cfg)
+				if (enableAhYaw) {
+					val yaws = doubleArrayOf(0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0)
+					skelAnti.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+					skelSame.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+				}
+				for ((m, rLeg) in listOf(mapAnti to qLegRNeg, mapSame to -qLegRNeg)) {
+					m[TrackerPosition.HEAD]!!.setRotation(qChestPos)
+					m[TrackerPosition.CHEST]!!.setRotation(qChestPos)
+					m[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(qLegLPos)
+					m[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(rLeg)
+				}
+				skelAnti.updatePose(121_000_000_000L)
+				skelSame.updatePose(121_000_000_000L)
+
+				assertTrue(upY(skelAnti.waistBone) > 0.95f, "5T ah=$enableAhYaw: WAIST flipped! upY=${upY(skelAnti.waistBone)}")
+				assertTrue(upY(skelAnti.hipBone) > 0.95f, "5T ah=$enableAhYaw: HIP flipped! upY=${upY(skelAnti.hipBone)}")
+				assertQuatNear(boneWorldRot(skelAnti.waistBone), boneWorldRot(skelSame.waistBone), 0.05, "5T ah=$enableAhYaw: WAIST hemisphere invariance")
+				assertQuatNear(boneWorldRot(skelAnti.hipBone), boneWorldRot(skelSame.hipBone), 0.05, "5T ah=$enableAhYaw: HIP hemisphere invariance")
+				assertTrue(maxBoneStretchMm(skelAnti) < 1e-4, "5T ah=$enableAhYaw: bone stretch exceeded 1e-4 mm")
+			} finally {
+				skelAnti.ikHeadingManager.shutdown()
+				skelSame.ikHeadingManager.shutdown()
+			}
+		}
+
+		// 3. 6T WAIST+CHEST (no HIP): waist+legs lerpR + interpR AND isolated extendedPelvisYawRoll
+		for (extSpine in listOf(true, false)) {
+			for (enableAhYaw in listOf(false, true)) {
+				val (_, skelAnti, mapAnti) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = extSpine, extPelvis = true)
+				val (_, skelSame, mapSame) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = extSpine, extPelvis = true)
+				try {
+					val cfg = IkHeadingConfig(
+						autoHeadingEnabled = enableAhYaw,
+						onlineMountingEnabled = false,
+						rigidSpineIkEnabled = false,
+						poseDisagreementGuardEnabled = false,
+					)
+					skelAnti.ikHeadingManager.applyConfigToModules(cfg)
+					skelSame.ikHeadingManager.applyConfigToModules(cfg)
+					if (enableAhYaw) {
+						val yaws = doubleArrayOf(0.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 0.0, 0.0)
+						skelAnti.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+						skelSame.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+					}
+					for ((m, rLeg) in listOf(mapAnti to qLegRNeg, mapSame to -qLegRNeg)) {
+						m[TrackerPosition.HEAD]!!.setRotation(qChestPos)
+						m[TrackerPosition.CHEST]!!.setRotation(qChestPos)
+						m[TrackerPosition.WAIST]!!.setRotation(qHipNeg)
+						m[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(qLegLPos)
+						m[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(rLeg)
+					}
+					skelAnti.updatePose(122_000_000_000L)
+					skelSame.updatePose(122_000_000_000L)
+
+					assertTrue(upY(skelAnti.hipBone) > 0.95f, "WAIST-no-HIP extSpine=$extSpine ah=$enableAhYaw: HIP flipped! upY=${upY(skelAnti.hipBone)}")
+					assertQuatNear(
+						boneWorldRot(skelAnti.hipBone),
+						boneWorldRot(skelSame.hipBone),
+						0.05,
+						"WAIST-no-HIP extSpine=$extSpine ah=$enableAhYaw: HIP hemisphere invariance",
+					)
+					assertTrue(maxBoneStretchMm(skelAnti) < 1e-4, "WAIST-no-HIP bone stretch exceeded 1e-4 mm")
+				} finally {
+					skelAnti.ikHeadingManager.shutdown()
+					skelSame.ikHeadingManager.shutdown()
+				}
+			}
+		}
+	}
 }

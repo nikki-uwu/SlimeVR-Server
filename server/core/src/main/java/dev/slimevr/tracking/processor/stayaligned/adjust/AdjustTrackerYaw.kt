@@ -60,11 +60,13 @@ object AdjustTrackerYaw {
 	 * applying this 50 times a second, the whole body is nudged into a reasonable
 	 * alignment.
 	 */
+	@JvmOverloads
 	fun adjust(
 		tracker: Tracker,
 		trackers: TrackerSkeleton,
 		yawCorrection: Angle,
 		config: StayAlignedConfig,
+		extraYawRad: ((Tracker) -> Float)? = null,
 	) {
 		// Only IMUs can drift
 		if (!tracker.isImu()) {
@@ -84,7 +86,7 @@ object AdjustTrackerYaw {
 		val restDetector = state.restDetector
 		when (restDetector.state) {
 			RestDetector.State.MOVING ->
-				adjustMovingTracker(tracker, trackers, yawCorrection, config)
+				adjustMovingTracker(tracker, trackers, yawCorrection, config, extraYawRad)
 
 			RestDetector.State.AT_REST ->
 				adjustLockedTracker(tracker, trackers, yawCorrection)
@@ -121,16 +123,17 @@ object AdjustTrackerYaw {
 		trackers: TrackerSkeleton,
 		yawCorrection: Angle,
 		config: StayAlignedConfig,
+		extraYawRad: ((Tracker) -> Float)? = null,
 	) {
-		val centerYaw = CenterYaw.ofSkeleton(trackers) ?: return
+		val centerYaw = CenterYaw.ofSkeleton(trackers, extraYawRad) ?: return
 
 		val pose = PlayerPose.ofTrackers(trackers)
 		val relaxedPose = RelaxedPose.forPose(pose, config) ?: return
 
 		adjustByError(tracker, yawCorrection) {
 			YawErrors().also {
-				trackers.visit(tracker, CenterErrorVisitor(centerYaw, relaxedPose, it.centerError))
-				trackers.visit(tracker, NeighborErrorVisitor(relaxedPose, it.neighborError))
+				trackers.visit(tracker, CenterErrorVisitor(centerYaw, relaxedPose, it.centerError, extraYawRad))
+				trackers.visit(tracker, NeighborErrorVisitor(relaxedPose, it.neighborError, extraYawRad))
 			}
 		}
 	}

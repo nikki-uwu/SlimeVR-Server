@@ -3,6 +3,7 @@ package dev.slimevr.tracking.processor.skeleton
 import dev.slimevr.VRServer
 import dev.slimevr.config.MountingMethods
 import dev.slimevr.config.StayAlignedConfig
+import dev.slimevr.math.Angle
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.BoneType
 import dev.slimevr.tracking.processor.Constraint
@@ -253,6 +254,14 @@ class HumanSkeleton(
 	var trackerSkeleton = TrackerSkeleton(this)
 	var stayAlignedConfig = StayAlignedConfig()
 
+	// Pre-allocated zero-alloc StayAligned callbacks for per-slot SHARK ownership (0 B/tick)
+	private val sharkStayAlignedSkip: (Tracker) -> Boolean = { t -> ikHeadingManager.isTrackerControlledByShark(t) }
+	private val sharkStayAlignedExtraYawRad: (Tracker) -> Float = { t -> ikHeadingManager.getDownstreamYawRadForTracker(t) }
+
+	// Cached controller-mode arm assembly flags so live status.sendData transitions reassemble cleanly
+	private var assembledLeftArmFromController: Boolean = false
+	private var assembledRightArmFromController: Boolean = false
+
 	// Constructors
 	init {
 		assembleSkeleton()
@@ -345,7 +354,11 @@ class HumanSkeleton(
 		rightShoulderBone.attachChild(rightUpperArmBone)
 
 		// Lower arm and hand
-		if (isTrackingLeftArmFromController) {
+		val leftFromController = isTrackingLeftArmFromController
+		val rightFromController = isTrackingRightArmFromController
+		assembledLeftArmFromController = leftFromController
+		assembledRightArmFromController = rightFromController
+		if (leftFromController) {
 			leftHandTrackerBone.attachChild(leftHandBone)
 			leftHandBone.attachChild(leftLowerArmBone)
 			leftLowerArmBone.attachChild(leftElbowTrackerBone)
@@ -355,7 +368,7 @@ class HumanSkeleton(
 			leftLowerArmBone.attachChild(leftHandBone)
 			leftHandBone.attachChild(leftHandTrackerBone)
 		}
-		if (isTrackingRightArmFromController) {
+		if (rightFromController) {
 			rightHandTrackerBone.attachChild(rightHandBone)
 			rightHandBone.attachChild(rightLowerArmBone)
 			rightLowerArmBone.attachChild(rightElbowTrackerBone)
@@ -577,10 +590,26 @@ class HumanSkeleton(
 		userHeightCalibration?.tick()
 
 		if (ikHeadingManager.shouldPauseStockStayAligned()) {
-			for (t in trackerSkeleton.allTrackers) {
-				t.stayAligned.hideCorrection = true
+			val all = trackerSkeleton.allTrackers
+			for (i in 0 until all.size) {
+				val t = all[i]
+				val sa = t.stayAligned
+				if (!sa.hideCorrection || sa.yawCorrection != Angle.ZERO) {
+					if (ikHeadingManager.isTrackerControlledBySharkOperational(t)) {
+						sa.hideCorrection = true
+						sa.yawCorrection = Angle.ZERO
+					}
+				}
 			}
-		} else {
+			if (stayAlignedConfig.enabled) {
+				StayAligned.adjustNextTracker(
+					trackerSkeleton,
+					stayAlignedConfig,
+					skipTracker = sharkStayAlignedSkip,
+					extraYawRad = sharkStayAlignedExtraYawRad,
+				)
+			}
+		} else if (stayAlignedConfig.enabled) {
 			StayAligned.adjustNextTracker(trackerSkeleton, stayAlignedConfig)
 		}
 
@@ -652,6 +681,12 @@ class HumanSkeleton(
 	private fun updateTransforms() {
 		preConstraintArmSavedMask = 0
 		preConstraintSpineLowerSaved = false
+		if (assembledLeftArmFromController != isTrackingLeftArmFromController ||
+			assembledRightArmFromController != isTrackingRightArmFromController
+		) {
+			assembleSkeletonArms(true)
+			computeDependentArmOffsets()
+		}
 		// Head
 		updateHeadTransforms()
 
@@ -974,12 +1009,12 @@ class HumanSkeleton(
 						val hipRot = resolveTrackerRotWithGuards(it, 0, qHipYaw, disturbanceFilter, onlineMounting)
 
 						// Interpolate between the chest and the hip
-						waistBone.setRotation(chestRot.interpQ(hipRot, waistFromChestHipAveraging))
+						waistBone.setRotation(chestRot.interpR(hipRot, waistFromChestHipAveraging))
 					} ?: run {
 						if (hasKneeTrackers) {
 							// Calculates waist from chest + legs
 							waistBone.setRotation(
-								chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
+								chestRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
 							)
 						}
 					}
@@ -997,7 +1032,7 @@ class HumanSkeleton(
 					)
 
 					// Interpolate between the pelvis, averaged from the legs, and the waist
-					waistRot = waistRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
+					waistRot = waistRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
 
 					// Set hip rotation
 					hipBone.setRotation(waistRot)
@@ -1009,7 +1044,7 @@ class HumanSkeleton(
 						var chestRot = resolveTrackerRotWithGuards(it, 2, qChestYaw, disturbanceFilter, onlineMounting)
 
 						// Interpolate between the pelvis, averaged from the legs, and the chest
-						chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
+						chestRot = chestRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
 
 						// Set hip rotation
 						hipBone.setRotation(chestRot)
@@ -1350,11 +1385,11 @@ class HumanSkeleton(
 						val hipRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
 
 						// Interpolate between the chest and the hip
-						waistBone.setRotation(chestRot.interpQ(hipRot, waistFromChestHipAveraging))
+						waistBone.setRotation(chestRot.interpR(hipRot, waistFromChestHipAveraging))
 					} else if (hasKneeTrackers) {
 						// Calculates waist from chest + legs
 						waistBone.setRotation(
-							chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
+							chestRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), waistFromChestLegsAveraging).unit(),
 						)
 					}
 				}
@@ -1380,7 +1415,7 @@ class HumanSkeleton(
 					var waistRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
 
 					// Interpolate between the pelvis, averaged from the legs, and the waist
-					waistRot = waistRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
+					waistRot = waistRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), hipFromWaistLegsAveraging).unit()
 
 					// Set hip rotation
 					hipBone.setRotation(waistRot)
@@ -1405,7 +1440,7 @@ class HumanSkeleton(
 						var chestRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
 
 						// Interpolate between the pelvis, averaged from the legs, and the chest
-						chestRot = chestRot.interpQ(leftLegRot.lerpQ(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
+						chestRot = chestRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
 
 						// Set hip rotation
 						hipBone.setRotation(chestRot)
@@ -2029,7 +2064,7 @@ class HumanSkeleton(
 		// C = Quaternion(R.w, -R.x, 0, 0)
 		// Pelvis = Hip * R * C
 		// normalize(Pelvis)
-		val r = hip.inv() * (leftKnee + rightKnee)
+		val r = hip.inv() * (leftKnee + rightKnee.twinNearest(leftKnee))
 		val c = Quaternion(r.w, -r.x, 0f, 0f)
 		return (hip * r * c).unit()
 	}
@@ -2367,7 +2402,7 @@ class HumanSkeleton(
 	 * controller or not.
 	 */
 	val isTrackingLeftArmFromController: Boolean
-		get() = leftHandTracker != null && leftHandTracker!!.hasPosition && !forceArmsFromHMD
+		get() = leftHandTracker != null && leftHandTracker!!.hasPosition && leftHandTracker!!.status.sendData && !forceArmsFromHMD
 
 	/**
 	 * Runs checks to know if we should (and are) performing the tracking of the
@@ -2377,7 +2412,7 @@ class HumanSkeleton(
 	 * controller or not.
 	 */
 	val isTrackingRightArmFromController: Boolean
-		get() = rightHandTracker != null && rightHandTracker!!.hasPosition && !forceArmsFromHMD
+		get() = rightHandTracker != null && rightHandTracker!!.hasPosition && rightHandTracker!!.status.sendData && !forceArmsFromHMD
 
 	val trackersToReset: List<Tracker?>
 		get() = listOf(
@@ -2447,8 +2482,8 @@ class HumanSkeleton(
 
 		// Resets all axes of the trackers with the HMD as reference.
 		for (tracker in trackersToReset) {
-			// Only reset if tracker needsReset
-			if (tracker != null && (tracker.allowReset || tracker.isHmd) && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
+			// Only reset if tracker is live and allows reset
+			if (tracker != null && tracker.status.sendData && (tracker.allowReset || tracker.isHmd) && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
 				tracker.resetsHandler.resetFull(referenceRotation)
 			}
 		}
@@ -2481,8 +2516,8 @@ class HumanSkeleton(
 			referenceRotation = it.getRotation()
 		}
 		for (tracker in trackersToReset) {
-			// Only reset if tracker allowReset
-			if (tracker != null && tracker.allowReset && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
+			// Only reset if tracker is live and allowReset
+			if (tracker != null && tracker.status.sendData && tracker.allowReset && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
 				tracker.resetsHandler.resetYaw(referenceRotation)
 			}
 		}
@@ -2503,10 +2538,10 @@ class HumanSkeleton(
 
 		// TODO: PLEASE rewrite this handling at some point in the future... This is so
 		//  hacky!! Surely there's a better way to check reset status - Butterscotch
-		// If there's a server present (required for status) and any tracker reports a
+		// If there's a server present (required for status) and any live tracker reports a
 		// non-zero reset status (indicates reset required), then block mounting reset,
 		// as it requires a full reset first
-		if (humanPoseManager.server != null && trackersToReset.any { it != null && it.needReset }) {
+		if (humanPoseManager.server != null && trackersToReset.any { it != null && it.status.sendData && it.needReset }) {
 			LogManager.info("[HumanSkeleton] Reset: mounting ($resetSourceName) failed, reset required")
 			return
 		}
@@ -2515,8 +2550,8 @@ class HumanSkeleton(
 		var referenceRotation = IDENTITY
 		headTracker?.let {
 			if (bodyParts.isEmpty() || bodyParts.contains(BodyPart.HEAD)) {
-				// Only reset if head allowMounting or is computed but not HMD
-				if (it.allowMounting || (it.isComputed && !it.isHmd)) {
+				// Only reset if head allowMounting or is computed non-HMD/non-HEAD
+				if (it.allowMounting || (it.isComputed && !it.isHmd && it.trackerPosition != TrackerPosition.HEAD)) {
 					it.resetsHandler.resetMounting(referenceRotation)
 				}
 			}
@@ -2525,9 +2560,9 @@ class HumanSkeleton(
 
 		var anySharkTrackerMounted = false
 		for (tracker in trackersToReset) {
-			// Only reset if tracker needsMounting
+			// Only reset if tracker is live and needsMounting
 			val bodyPart = tracker?.trackerPosition?.bodyPart
-			if (tracker != null && tracker.allowMounting && (bodyParts.isEmpty() || bodyParts.contains(bodyPart))) {
+			if (tracker != null && tracker.status.sendData && tracker.allowMounting && (bodyParts.isEmpty() || bodyParts.contains(bodyPart))) {
 				tracker.resetsHandler.resetMounting(referenceRotation)
 				if (bodyPart != null && isSharkBodyPart(bodyPart)) {
 					anySharkTrackerMounted = true

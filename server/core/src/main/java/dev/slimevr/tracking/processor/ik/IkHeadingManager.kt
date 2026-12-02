@@ -262,6 +262,7 @@ class IkHeadingManager(
 	}
 
 	val configManager = IkHeadingConfigManager(configPath)
+	val trackerAccelPolarityMonitor = TrackerAccelPolarityMonitor()
 	val trackerPositionEstimator = OnlineTrackerPositionEstimator()
 	val autoHeading = AutoHeadingRecovery(trackerPositionEstimator)
 	val highDisturbanceFilter = HighDisturbanceTrackerFilter()
@@ -448,6 +449,89 @@ class IkHeadingManager(
 	fun shouldPauseStockStayAligned(): Boolean = autoHeading.isOperational(skeleton)
 
 	/**
+	 * Zero-allocation per-slot ownership check: true iff SHARK AutoHeading actively owns [tracker].
+	 * Non-SHARK trackers (feet, forearms, shoulders, neck, separate upper chest when chest is live,
+	 * IMU hands, inactive upper arms, and external 6-DoF optical trackers) return false so stock
+	 * StayAligned continues aligning them cleanly without conflict.
+	 */
+	fun isTrackerControlledByShark(tracker: Tracker?): Boolean {
+		if (tracker == null || !tracker.status.sendData || !shouldPauseStockStayAligned()) return false
+		return isTrackerControlledBySharkOperational(tracker)
+	}
+
+	internal fun isTrackerControlledBySharkOperational(tracker: Tracker): Boolean {
+		if (!tracker.status.sendData) return false
+		if (IkDefaults.isExternal6DofOptical(tracker)) return false
+		if (tracker === skeleton.hipTracker ||
+			tracker === skeleton.waistTracker ||
+			tracker === skeleton.chestTracker ||
+			tracker === skeleton.leftUpperLegTracker ||
+			tracker === skeleton.rightUpperLegTracker ||
+			tracker === skeleton.leftLowerLegTracker ||
+			tracker === skeleton.rightLowerLegTracker
+		) {
+			return true
+		}
+		val chestLive = skeleton.chestTracker != null && skeleton.chestTracker!!.status.sendData
+		if (!chestLive && tracker === skeleton.upperChestTracker) return true
+		if (tracker === skeleton.leftUpperArmTracker &&
+			autoHeading.hasLeftArm &&
+			!tracker.needReset
+		) {
+			return true
+		}
+		if (tracker === skeleton.rightUpperArmTracker &&
+			autoHeading.hasRightArm &&
+			!tracker.needReset
+		) {
+			return true
+		}
+		return false
+	}
+
+	/**
+	 * Zero-allocation lookup of SHARK AutoHeading's currently applied downstream bone yaw (rad)
+	 * for [tracker]'s canonical slot, or 0f if inactive or non-SHARK. Allows StayAligned on
+	 * non-SHARK child/neighbor slots (feet, neck, separate upper chest) to see SHARK-corrected
+	 * parent headings.
+	 */
+	fun getDownstreamYawRadForTracker(tracker: Tracker?): Float {
+		if (tracker == null || !tracker.status.sendData || !autoHeading.isApplyingLive()) return 0f
+		if (IkDefaults.isExternal6DofOptical(tracker)) return 0f
+		val slot = when {
+			tracker === skeleton.hipTracker -> IkDefaults.IMU_HIP
+
+			tracker === skeleton.waistTracker -> {
+				if (skeleton.hipTracker != null && skeleton.hipTracker!!.status.sendData) {
+					IkDefaults.IMU_WAIST
+				} else {
+					IkDefaults.IMU_HIP
+				}
+			}
+
+			tracker === skeleton.chestTracker -> IkDefaults.IMU_CHEST
+
+			tracker === skeleton.upperChestTracker &&
+				(skeleton.chestTracker == null || !skeleton.chestTracker!!.status.sendData) -> IkDefaults.IMU_CHEST
+
+			tracker === skeleton.leftUpperLegTracker -> IkDefaults.IMU_L_THIGH
+
+			tracker === skeleton.rightUpperLegTracker -> IkDefaults.IMU_R_THIGH
+
+			tracker === skeleton.leftLowerLegTracker -> IkDefaults.IMU_L_SHIN
+
+			tracker === skeleton.rightLowerLegTracker -> IkDefaults.IMU_R_SHIN
+
+			tracker === skeleton.leftUpperArmTracker && autoHeading.hasLeftArm -> IkDefaults.IMU_L_UA
+
+			tracker === skeleton.rightUpperArmTracker && autoHeading.hasRightArm -> IkDefaults.IMU_R_UA
+
+			else -> -1
+		}
+		return if (slot >= 0) autoHeading.getAppliedYawRad(slot) else 0f
+	}
+
+	/**
 	 * Pre-pose update called on the 200+ Hz `VRServer` loop BEFORE `updateTransforms()`:
 	 * feeds pure pre-autoheading tracker state into Track 1 SVF4, Track 2b rolling buffers,
 	 * seated/lying PCB drift estimation, session shift / live swap monitors, and setup capture.
@@ -470,6 +554,7 @@ class IkHeadingManager(
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
 			highDisturbanceFilter.reset()
+			trackerAccelPolarityMonitor.onPauseTracking()
 			autoHeading.setPausedForTrackingState(true)
 			backgroundReferenceEstimator.setPausedForTrackingState(true)
 			mounting.onTrackingPausedOrHmdOutage()
@@ -489,6 +574,7 @@ class IkHeadingManager(
 			val bodyTrackers = fillBodyTrackersScratch()
 			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
 			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				trackerAccelPolarityMonitor.onFullReset()
 				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				autoHeading.onPlayspaceYawShift()
 				backgroundReferenceEstimator.onRecenterShift()
@@ -496,10 +582,12 @@ class IkHeadingManager(
 				highDisturbanceFilter.onYawOrRecenterReset()
 				onlineMounting.onYawOrRecenterPause()
 			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
+				trackerAccelPolarityMonitor.onPauseTracking()
 				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
 				highDisturbanceFilter.onYawOrRecenterReset()
 				onlineMounting.onYawOrRecenterPause()
 			} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
+				trackerAccelPolarityMonitor.onPauseTracking()
 				highDisturbanceFilter.onYawOrRecenterReset()
 				onlineMounting.onYawOrRecenterPause()
 			}
@@ -535,6 +623,12 @@ class IkHeadingManager(
 				mounting.onTrackingPausedOrHmdOutage()
 			}
 		} else {
+			if (anyPrePoseEnabled && !hmdStabilizing && !pausedByAutoBone && !pausedByMounting && !setupCapturing) {
+				val polarityChangedMask = trackerAccelPolarityMonitor.updateFromSkeleton(skeleton, nowNs)
+				if (polarityChangedMask != 0) {
+					onAccelPolarityStateChanged(polarityChangedMask)
+				}
+			}
 			if (autoHeading.enabled) {
 				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
 			}
@@ -627,22 +721,41 @@ class IkHeadingManager(
 		}
 	}
 
+	private fun onAccelPolarityStateChanged(changedMask: Int) {
+		for (j in 0 until IkDefaults.NUM_IMUS) {
+			if ((changedMask and (1 shl j)) == 0) continue
+			trackerPositionEstimator.resetEdgesTouchingSlot(j)
+			highDisturbanceFilter.clearSlotState(j)
+		}
+		trackerPositionEstimator.bumpMountEpochForPolarityFix()
+		autoHeading.onMountingReset(yawResetIncluded = false)
+		backgroundReferenceEstimator.onMountingReset(yawResetIncluded = false)
+		liveSwapMonitor.reset()
+		onlineMounting.onYawOrRecenterPause()
+	}
+
+	private fun addLivePhysicalBodyTracker(t: Tracker?) {
+		if (t != null && t.status.sendData && !IkDefaults.isExternal6DofOptical(t)) {
+			bodyTrackersScratch.add(t)
+		}
+	}
+
 	private fun fillBodyTrackersScratch(): List<Tracker> {
 		bodyTrackersScratch.clear()
-		skeleton.hipTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.waistTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.chestTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.upperChestTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.leftUpperLegTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.rightUpperLegTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.leftLowerLegTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.rightLowerLegTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.leftFootTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.rightFootTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.leftUpperArmTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.rightUpperArmTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.leftLowerArmTracker?.let { bodyTrackersScratch.add(it) }
-		skeleton.rightLowerArmTracker?.let { bodyTrackersScratch.add(it) }
+		addLivePhysicalBodyTracker(skeleton.hipTracker)
+		addLivePhysicalBodyTracker(skeleton.waistTracker)
+		addLivePhysicalBodyTracker(skeleton.chestTracker)
+		addLivePhysicalBodyTracker(skeleton.upperChestTracker)
+		addLivePhysicalBodyTracker(skeleton.leftUpperLegTracker)
+		addLivePhysicalBodyTracker(skeleton.rightUpperLegTracker)
+		addLivePhysicalBodyTracker(skeleton.leftLowerLegTracker)
+		addLivePhysicalBodyTracker(skeleton.rightLowerLegTracker)
+		addLivePhysicalBodyTracker(skeleton.leftFootTracker)
+		addLivePhysicalBodyTracker(skeleton.rightFootTracker)
+		addLivePhysicalBodyTracker(skeleton.leftUpperArmTracker)
+		addLivePhysicalBodyTracker(skeleton.rightUpperArmTracker)
+		addLivePhysicalBodyTracker(skeleton.leftLowerArmTracker)
+		addLivePhysicalBodyTracker(skeleton.rightLowerArmTracker)
 		return bodyTrackersScratch
 	}
 
@@ -670,6 +783,7 @@ class IkHeadingManager(
 	}
 
 	fun onPauseTracking() {
+		trackerAccelPolarityMonitor.onPauseTracking()
 		autoHeading.setPausedForTrackingState(true)
 		backgroundReferenceEstimator.onPauseTracking()
 		mounting.onTrackingPausedOrHmdOutage()
@@ -678,6 +792,7 @@ class IkHeadingManager(
 	fun onUnpauseTracking() {
 		hmdRecenterGuard.reset()
 		highDisturbanceFilter.reset()
+		trackerAccelPolarityMonitor.onPauseTracking()
 		trackerPositionEstimator.onYawReset()
 		autoHeading.onUnpauseTracking()
 		backgroundReferenceEstimator.onUnpauseTracking()
@@ -741,6 +856,7 @@ class IkHeadingManager(
 	}
 
 	fun onFullReset() {
+		trackerAccelPolarityMonitor.onFullReset()
 		trackerPositionEstimator.onMountingOrFullReset(skeleton)
 		autoHeading.onFullReset()
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
@@ -764,6 +880,7 @@ class IkHeadingManager(
 	}
 
 	private fun onMountingReset(clearMountingResult: Boolean, yawResetIncluded: Boolean) {
+		trackerAccelPolarityMonitor.onFullReset()
 		trackerPositionEstimator.onMountingOrFullReset(skeleton)
 		autoHeading.onMountingReset(yawResetIncluded = yawResetIncluded)
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
@@ -799,6 +916,7 @@ class IkHeadingManager(
 	}
 
 	fun onYawReset() {
+		trackerAccelPolarityMonitor.onFullReset()
 		trackerPositionEstimator.onYawReset()
 		autoHeading.onYawReset()
 		backgroundReferenceEstimator.onYawReset()
@@ -815,6 +933,9 @@ class IkHeadingManager(
 
 	private fun syncCalibrationPause() {
 		val paused = pausedByAutoBone || pausedByMounting
+		if (paused) {
+			trackerAccelPolarityMonitor.onPauseTracking()
+		}
 		analyticalSpine.pausedForAutoBone = paused
 		autoHeading.setPausedForCalibrationState(paused)
 		backgroundReferenceEstimator.setPausedForCalibrationState(paused)
@@ -1082,7 +1203,14 @@ class IkHeadingManager(
 			val trackersArr = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
 			val trA = trackersArr[roleA]
 			val trB = trackersArr[roleB]
-			if (trA != null && trB != null && trA !== trB) {
+			if (trA != null &&
+				trB != null &&
+				trA !== trB &&
+				trA.status.sendData &&
+				trB.status.sendData &&
+				IkDefaults.isPhysicalImuWithAccel(trA) &&
+				IkDefaults.isPhysicalImuWithAccel(trB)
+			) {
 				val posA = trA.trackerPosition
 				val posB = trB.trackerPosition
 				trA.trackerPosition = posB
@@ -1113,6 +1241,7 @@ class IkHeadingManager(
 		mounting.cancel()
 		proportions.cancelCapture()
 		firstTimeSetup.shutdown()
+		trackerAccelPolarityMonitor.reset()
 		autoHeading.stopWorker()
 		backgroundReferenceEstimator.shutdown()
 		skeleton.highRateRecorder.shutdown()
@@ -1132,7 +1261,8 @@ class IkHeadingManager(
 	private fun computeFilteringWarning(): Boolean {
 		val srv = skeleton.humanPoseManager.server
 		if (srv != null) {
-			return TrackerFilters.getByConfigkey(srv.configManager.vrConfig.filters.type) != TrackerFilters.NONE
+			return TrackerFilters.getByConfigkey(srv.configManager.vrConfig.filters.type) != TrackerFilters.NONE ||
+				srv.configManager.vrConfig.resetsConfig.yawResetSmoothTime > 0.01f
 		}
 		return isTrackerFiltered(skeleton.hipTracker) ||
 			isTrackerFiltered(skeleton.waistTracker) ||
@@ -1289,7 +1419,7 @@ class IkHeadingManager(
 	 * Computes bone-local 3D learned strap offsets (relative to each bone's head joint),
 	 * exact physical PCB orientation (`pcbLocalRot` / `worldRot`), and current world pose for all 9
 	 * physical IMUs so Wave 2B's Three.js SkeletonVisualizer renders each tracker box directly on
-	 * Nikki's exact physical height, skin side, and PCB tilt/rotation at native 60 fps.
+	 * the user's exact physical height, skin side, and PCB tilt/rotation at native 60 fps.
 	 *
 	 * Keeps [OnlineTrackerPositionEstimator]'s underlying raw `u_hat` 100% untouched for physics & heading!
 	 */
@@ -1376,7 +1506,11 @@ class IkHeadingManager(
 			} else {
 				doubleArrayOf(0.0, -0.5 * chestLen, -0.100)
 			}
-			val chTracker = skeleton.chestTracker ?: skeleton.upperChestTracker
+			val chTracker = if (IkDefaults.isTrackerLive(skeleton.chestTracker)) {
+				skeleton.chestTracker
+			} else {
+				skeleton.upperChestTracker
+			}
 			out.add(
 				makeVisual(
 					"CHEST", BoneType.CHEST, skeleton.chestBone, chTracker,
@@ -1494,7 +1628,7 @@ class IkHeadingManager(
 	): TrackerVisualView {
 		val headPos = bone.getPosition()
 		val boneRot = bone.getGlobalRotation()
-		val connected = tracker != null
+		val connected = tracker != null && tracker.status.sendData
 		val pcbWorldRot: Quaternion
 		val pcbLocalRot: Quaternion
 		if (tracker != null) {

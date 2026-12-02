@@ -390,10 +390,14 @@ class SessionShiftDetector @JvmOverloads constructor(
 		scratchHmdRot4[2] = hq.z
 		scratchHmdRot4[3] = hq.w
 
-		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker
-		val waist = skeleton.waistTracker
-		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker
-		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
+		val liveHip = liveTracker(skeleton.hipTracker)
+		val liveWaist = liveTracker(skeleton.waistTracker)
+		val liveChest = liveTracker(skeleton.chestTracker)
+		val liveUpperChest = liveTracker(skeleton.upperChestTracker)
+		val pelvis = liveHip ?: liveWaist
+		val waist = liveWaist
+		val chest = liveChest ?: liveUpperChest
+		val hasSeparateWaist = (liveHip != null && liveWaist != null)
 
 		packSkeletonSlot(SLOT_HIP, pelvis, nowNs)
 		if (hasSeparateWaist) {
@@ -456,8 +460,17 @@ class SessionShiftDetector @JvmOverloads constructor(
 		)
 	}
 
+	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
 	private fun packSkeletonSlot(slot: Int, tr: Tracker?, nowNs: Long) {
-		if (tr == null || !tr.status.sendData || !tr.hasRotation || tr.needReset) {
+		if (tr == null ||
+			!tr.status.sendData ||
+			!tr.hasRotation ||
+			tr.needReset ||
+			IkDefaults.isExternal6DofOptical(tr) ||
+			!IkDefaults.isPhysicalBodyImuBase(tr) ||
+			!tr.accelPolarityTrusted
+		) {
 			markScratchSlotInvalid(slot)
 			return
 		}
@@ -466,7 +479,7 @@ class SessionShiftDetector @JvmOverloads constructor(
 			markScratchSlotInvalid(slot)
 			return
 		}
-		val q = tr.getRotation()
+		val q = tr.getPhysicsRotation()
 		val off = slot * 4
 		scratchBodyRots4[off + 0] = q.x
 		scratchBodyRots4[off + 1] = q.y

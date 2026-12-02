@@ -465,7 +465,7 @@ class AnalyticalSmoothSpine(
 	fun update(nowNs: Long = System.nanoTime()) {
 		didModifyBonesLastTick = false
 		val skel = skeleton ?: return
-		if (!enabled || pausedForAutoBone || skel.getPauseTracking()) {
+		if (!enabled || pausedForAutoBone || skel.getPauseTracking() || skel.ikHeadingManager.hmdRecenterGuard.isHmdLost) {
 			isActive = false
 			return
 		}

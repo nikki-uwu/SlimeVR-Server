@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
 import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
@@ -113,6 +114,47 @@ class HighRateRecorder(
 			}
 		}
 
+		private val NON_CONTROLLER_TOKENS = arrayOf(
+			"foot",
+			"knee",
+			"waist",
+			"hip",
+			"chest",
+			"elbow",
+			"shoulder",
+			"ankle",
+			"shin",
+			"thigh",
+			"pelvis",
+			"back",
+		)
+		private val TRACKER_PUCK_TOKENS = arrayOf(
+			"vive_tracker",
+			"vive tracker",
+			"tundra",
+			"lhr-",
+		)
+		private val CONTROLLER_ALLOW_TOKENS = arrayOf(
+			"controller",
+			"ctrl",
+			"hand",
+			"knuckles",
+			"touch",
+			"wand",
+			"quest",
+			"index",
+			"roy",
+			"oculus",
+			"pico",
+		)
+
+		private fun containsAnyToken(text: String, tokens: Array<String>): Boolean {
+			for (i in 0 until tokens.size) {
+				if (text.contains(tokens[i], ignoreCase = true)) return true
+			}
+			return false
+		}
+
 		@JvmOverloads
 		fun resolveControllerTracker(
 			skeleton: HumanSkeleton,
@@ -121,7 +163,7 @@ class HighRateRecorder(
 			allTrackersOverride: List<Tracker>? = null,
 		): Tracker? {
 			val assigned = if (wantLeft) skeleton.leftHandTracker else skeleton.rightHandTracker
-			if (assigned != null && assigned !== exclude) return assigned
+			if (assigned != null && assigned !== exclude && assigned.hasPosition && assigned.status.sendData) return assigned
 			val allTrackers = allTrackersOverride
 				?: skeleton.highRateRecorder.fallbackTrackersOverride
 				?: skeleton.humanPoseManager.server?.allTrackers
@@ -150,6 +192,15 @@ class HighRateRecorder(
 				val isSteam = (t.device?.origin == DeviceOrigin.STEAMVR)
 				val n = t.name
 				val d = t.displayName
+				if (containsAnyToken(n, NON_CONTROLLER_TOKENS) || containsAnyToken(d, NON_CONTROLLER_TOKENS)) continue
+				val hasControllerToken = containsAnyToken(n, CONTROLLER_ALLOW_TOKENS) ||
+					containsAnyToken(d, CONTROLLER_ALLOW_TOKENS)
+				if (!hasControllerToken &&
+					(containsAnyToken(n, TRACKER_PUCK_TOKENS) || containsAnyToken(d, TRACKER_PUCK_TOKENS))
+				) {
+					continue
+				}
+				if (pos != targetPos && !hasControllerToken) continue
 				val matchesOther = n.contains(otherToken, ignoreCase = true) ||
 					d.contains(otherToken, ignoreCase = true) ||
 					n.contains(otherShort, ignoreCase = true) ||
@@ -541,6 +592,7 @@ class HighRateRecorder(
 		val vrCfg = hpm.server?.configManager?.vrConfig
 		val filterType = vrCfg?.filters?.type ?: "unknown"
 		val filterAmount = vrCfg?.filters?.amount ?: 0f
+		val yawResetSmoothTime = vrCfg?.resetsConfig?.yawResetSmoothTime ?: 0f
 		val ltStrength = vrCfg?.legTweaks?.correctionStrength ?: 0.3f
 
 		val sb = StringBuilder(2048)
@@ -564,6 +616,7 @@ class HighRateRecorder(
 		sb.append("  \"config\": {\n")
 		sb.append("    \"filterType\": \"").append(jsonEscape(filterType)).append("\",\n")
 		sb.append("    \"filterAmount\": ").append(filterAmount).append(",\n")
+		sb.append("    \"yawResetSmoothTime\": ").append(yawResetSmoothTime).append(",\n")
 		sb.append("    \"legTweaksCorrectionStrength\": ").append(ltStrength).append(",\n")
 		sb.append("    \"rigidPipEnabled\": ").append(skeleton.analyticalSpine.enabled).append(",\n")
 		sb.append("    \"rigidPipActive\": ").append(skeleton.analyticalSpine.isActive).append(",\n")
@@ -605,11 +658,21 @@ class HighRateRecorder(
 		val imuTrackers = getImuTrackersSnapshot()
 		for (i in 0 until N_IMU) {
 			val tr = imuTrackers[i]
+			val dev = tr?.device
+			val udpDev = dev as? UDPDevice
 			sb.append("    {\"slot\": ").append(i)
 				.append(", \"role\": \"").append(IMU_NAMES[i]).append("\"")
 				.append(", \"name\": \"").append(jsonEscape(tr?.name ?: "")).append("\"")
 				.append(", \"displayName\": \"").append(jsonEscape(tr?.displayName ?: "")).append("\"")
 				.append(", \"imuType\": \"").append(jsonEscape(tr?.imuType?.name ?: "")).append("\"")
+				.append(", \"deviceOrigin\": \"").append(jsonEscape(dev?.origin?.name ?: "")).append("\"")
+				.append(", \"protocolVersion\": ").append(udpDev?.protocolVersion ?: 0)
+				.append(", \"firmwareVersion\": \"").append(jsonEscape(dev?.firmwareVersion ?: "")).append("\"")
+				.append(", \"boardType\": \"").append(jsonEscape(dev?.boardType?.name ?: "")).append("\"")
+				.append(", \"mcuType\": \"").append(jsonEscape(dev?.mcuType?.name ?: "")).append("\"")
+				.append(", \"trackerNum\": ").append(tr?.trackerNum ?: -1)
+				.append(", \"hasAcceleration\": ").append(tr?.hasAcceleration ?: false)
+				.append(", \"magStatus\": \"").append(jsonEscape(tr?.magStatus?.name ?: "")).append("\"")
 				.append(", \"connected\": ").append(tr != null && tr.status.sendData)
 				.append("}")
 			sb.append(if (i + 1 < N_IMU) ",\n" else "\n")
@@ -893,7 +956,7 @@ class HighRateRecorder(
 		if (t != null) {
 			writeQuatXyzw(buf, t.getRawRotation())
 			writeQuatXyzw(buf, t.getRotation())
-			writeVec3(buf, t.getAcceleration())
+			writeVec3(buf, t.getRawAcceleration())
 			buf.putFloat(packetAgeMs(t, nowNs))
 		} else {
 			buf.putFloat(0f)

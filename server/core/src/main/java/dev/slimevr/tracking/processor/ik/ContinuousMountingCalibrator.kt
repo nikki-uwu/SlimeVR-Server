@@ -15,6 +15,7 @@ import io.eiren.util.logging.LogManager
 import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -474,8 +475,10 @@ class ContinuousMountingCalibrator {
 		}
 
 		internal fun fillSkeletonTrackers(skeleton: HumanSkeleton, dst: Array<Tracker?>) {
-			dst[0] = skeleton.hipTracker
-			dst[1] = skeleton.waistTracker
+			val hip = skeleton.hipTracker
+			val waist = skeleton.waistTracker
+			dst[0] = hip ?: waist
+			dst[1] = if (hip != null) waist else null
 			dst[2] = skeleton.chestTracker ?: skeleton.upperChestTracker
 			dst[3] = skeleton.leftUpperLegTracker
 			dst[4] = skeleton.rightUpperLegTracker
@@ -486,6 +489,53 @@ class ContinuousMountingCalibrator {
 		}
 
 		internal fun getSkeletonTrackers(skeleton: HumanSkeleton): Array<Tracker?> = Array<Tracker?>(NUM_TRACKERS) { null }.also { fillSkeletonTrackers(skeleton, it) }
+
+		private fun pureYawQuat(q: Quaternion): Quaternion = EulerAngles(EulerOrder.YZX, 0f, hmdYawRad(q).toFloat(), 0f).toQuaternion()
+
+		private fun shinOrHeadYawRef(shin: Tracker?, fallbackRef: Quaternion): Quaternion {
+			if (shin != null && shin.status.sendData && shin.hasRotation) {
+				val qShin = shin.getPhysicsRotation()
+				if (IkMath.isFiniteNonZeroQuat(qShin) && qShin.sandwich(Vector3.POS_Y).y > 0.70f) {
+					return pureYawQuat(qShin)
+				}
+			}
+			return fallbackRef
+		}
+
+		private fun alignPhysicalFootTracker(foot: Tracker?, shin: Tracker?, headNowRef: Quaternion) {
+			if (foot == null ||
+				!foot.allowReset ||
+				foot.isComputed ||
+				!foot.status.sendData ||
+				IkDefaults.isExternal6DofOptical(foot)
+			) {
+				return
+			}
+			val footRef = shinOrHeadYawRef(shin, headNowRef)
+			if (foot.needReset || !foot.resetsHandler.hasResetApplied) {
+				// Levels attachmentFix/gyroFix, aligns yawFix to calibrated shin, clears needReset
+				// (clears 60-deg constraint clamp and unblocks stock FEET_MOUNTING_CALIBRATION).
+				foot.resetsHandler.resetFull(footRef)
+			} else {
+				// Preserves existing attachmentFix and mountRotFix while re-aligning yaw to calibrated shin.
+				foot.resetsHandler.resetYaw(footRef)
+			}
+		}
+
+		private fun alignExtraBodyImuTracker(extra: Tracker?, headNowRef: Quaternion) {
+			if (extra == null ||
+				!extra.allowReset ||
+				extra.isComputed ||
+				extra.hasPosition ||
+				!extra.status.sendData ||
+				IkDefaults.isExternal6DofOptical(extra)
+			) {
+				return
+			}
+			if (extra.needReset || !extra.resetsHandler.hasResetApplied) {
+				extra.resetsHandler.resetFull(headNowRef)
+			}
+		}
 
 		internal fun applyOutcomeToSkeleton(
 			outcome: SolveOutcome,
@@ -498,6 +548,7 @@ class ContinuousMountingCalibrator {
 			var actuallyApplied = 0
 			for (k in 0 until NUM_TRACKERS) {
 				val tr = trackers[k] ?: continue
+				if (!tr.status.sendData || IkDefaults.isExternal6DofOptical(tr)) continue
 				if (outcome.confident[k] && tr.allowMounting) {
 					tr.resetsHandler.applyContinuousMountingFromStand(
 						qRawStand = outcome.qRawStand[k],
@@ -506,12 +557,34 @@ class ContinuousMountingCalibrator {
 					)
 					actuallyApplied++
 				} else if (!outcome.confident[k] && tr.allowReset && tr.needReset) {
-					// Never leave a skipped unconfident tracker unreset on a mismatched heading!
+					// Never leave a skipped unconfident physical IMU unreset on a mismatched heading!
 					tr.resetsHandler.resetFull(refStand)
 				}
 			}
 
 			if (actuallyApplied > 0) {
+				// Align physical foot trackers and any un-reset extra body IMUs against current upright shin/HMD yaw
+				// (never stale refStand, and never mark feetResetMountingCompleted = true).
+				val head = skeleton.headTracker
+				val headNowRef = if (head != null && head.status.sendData && head.hasRotation) {
+					val hq = head.getRotation()
+					if (IkMath.isFiniteNonZeroQuat(hq)) pureYawQuat(hq) else refStand
+				} else {
+					refStand
+				}
+				alignPhysicalFootTracker(skeleton.leftFootTracker, skeleton.leftLowerLegTracker, headNowRef)
+				alignPhysicalFootTracker(skeleton.rightFootTracker, skeleton.rightLowerLegTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.neckTracker, headNowRef)
+				if (skeleton.chestTracker != null) {
+					alignExtraBodyImuTracker(skeleton.upperChestTracker, headNowRef)
+				}
+				alignExtraBodyImuTracker(skeleton.leftLowerArmTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.rightLowerArmTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.leftShoulderTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.rightShoulderTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.leftHandTracker, headNowRef)
+				alignExtraBodyImuTracker(skeleton.rightHandTracker, headNowRef)
+
 				if (!skeleton.localizer.getEnabled()) {
 					skeleton.legTweaks.resetFloorLevel()
 				}
@@ -1328,18 +1401,88 @@ class ContinuousMountingCalibrator {
 				if (nonWalkMask[i] && thTilt[i] > maxNonWalkTh) maxNonWalkTh = thTilt[i]
 			}
 			val squatMask = BooleanArray(n)
-			val epPeakThresh = max(10.0, 0.50 * maxNonWalkTh)
+			// When a capture includes reclined/inverted chair-sit or lie-down episodes (thTilt > 92 deg),
+			// do not let those >92 deg episodes inflate epPeakThresh or flood Stage-1 squatMask/deepMask
+			// whenever clean upright-shin forward squat episodes (<= 88 deg, shins <= 65 deg) exist.
+			// Normal captures with maxNonWalkTh <= 92 deg follow the bit-exact original path.
+			var maxCleanSquatTh = 0.0
+			val minCleanDropM = 0.15 * expectedBodyHeightM
+			val requireBilateralTh = connCopy[3] && connCopy[4]
+			if (maxNonWalkTh > 92.0) {
+				var idxScan = 0
+				while (idxScan < n) {
+					if (nonWalkMask[idxScan] && thTilt[idxScan] >= 5.0) {
+						val sScan = idxScan
+						var epPeak = 0.0
+						var epMaxShin = 0.0
+						var epMinHmdY = Double.POSITIVE_INFINITY
+						var epMaxLTh = 0.0
+						var epMaxRTh = 0.0
+						while (idxScan < n && nonWalkMask[idxScan] && thTilt[idxScan] >= 5.0) {
+							val tk = thTilt[idxScan]
+							if (tk > epPeak) epPeak = tk
+							val cm = connMask[idxScan]
+							if ((cm and (1 shl 3)) != 0 && tiltAll[3][idxScan] > epMaxLTh) epMaxLTh = tiltAll[3][idxScan]
+							if ((cm and (1 shl 4)) != 0 && tiltAll[4][idxScan] > epMaxRTh) epMaxRTh = tiltAll[4][idxScan]
+							if ((cm and (1 shl 5)) != 0 && tiltAll[5][idxScan] > epMaxShin) epMaxShin = tiltAll[5][idxScan]
+							if ((cm and (1 shl 6)) != 0 && tiltAll[6][idxScan] > epMaxShin) epMaxShin = tiltAll[6][idxScan]
+							val yj = hmdPosFilt[idxScan * 3 + 1]
+							if (yj < epMinHmdY) epMinHmdY = yj
+							idxScan++
+						}
+						val bilateralOk = !requireBilateralTh || (epMaxLTh >= 20.0 && epMaxRTh >= 20.0)
+						val cleanSquatEp = (idxScan - sScan) >= 5 &&
+							epPeak >= 25.0 &&
+							epPeak <= 88.0 &&
+							epMaxShin <= 65.0 &&
+							(yStand - epMinHmdY) >= minCleanDropM &&
+							bilateralOk
+						if (cleanSquatEp && epPeak > maxCleanSquatTh) {
+							maxCleanSquatTh = epPeak
+						}
+					} else {
+						idxScan++
+					}
+				}
+			}
+			val gateCleanSquatsOnly = maxCleanSquatTh > 0.0
+			val epPeakThresh = max(10.0, 0.50 * if (gateCleanSquatsOnly) maxCleanSquatTh else maxNonWalkTh)
 			var idxEp = 0
 			while (idxEp < n) {
 				if (nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
 					val epStart = idxEp
 					var epPeak = 0.0
+					var epMaxShin = 0.0
+					var epMinHmdY = Double.POSITIVE_INFINITY
+					var epMaxLTh = 0.0
+					var epMaxRTh = 0.0
 					while (idxEp < n && nonWalkMask[idxEp] && thTilt[idxEp] >= 5.0) {
-						if (thTilt[idxEp] > epPeak) epPeak = thTilt[idxEp]
+						val tk = thTilt[idxEp]
+						if (tk > epPeak) epPeak = tk
+						if (gateCleanSquatsOnly) {
+							val cm = connMask[idxEp]
+							if ((cm and (1 shl 3)) != 0 && tiltAll[3][idxEp] > epMaxLTh) epMaxLTh = tiltAll[3][idxEp]
+							if ((cm and (1 shl 4)) != 0 && tiltAll[4][idxEp] > epMaxRTh) epMaxRTh = tiltAll[4][idxEp]
+							if ((cm and (1 shl 5)) != 0 && tiltAll[5][idxEp] > epMaxShin) epMaxShin = tiltAll[5][idxEp]
+							if ((cm and (1 shl 6)) != 0 && tiltAll[6][idxEp] > epMaxShin) epMaxShin = tiltAll[6][idxEp]
+							val yj = hmdPosFilt[idxEp * 3 + 1]
+							if (yj < epMinHmdY) epMinHmdY = yj
+						}
 						idxEp++
 					}
 					val epEnd = idxEp
-					if (epPeak >= epPeakThresh) {
+					val acceptEp = if (gateCleanSquatsOnly) {
+						val bilateralOk = !requireBilateralTh || (epMaxLTh >= 20.0 && epMaxRTh >= 20.0)
+						(epEnd - epStart) >= 5 &&
+							epPeak >= epPeakThresh &&
+							epPeak <= 88.0 &&
+							epMaxShin <= 65.0 &&
+							(yStand - epMinHmdY) >= minCleanDropM &&
+							bilateralOk
+					} else {
+						epPeak >= epPeakThresh
+					}
+					if (acceptEp) {
 						val padL = max(0, epStart - padSamples)
 						val padR = min(n, epEnd + padSamples)
 						for (j in padL until padR) squatMask[j] = true
@@ -1524,7 +1667,9 @@ class ContinuousMountingCalibrator {
 				confident[k] = ok
 
 				val isThigh = (k == 3 || k == 4)
-				val allowBoutFallback = (k == 7 || k == 8) || (torsoAndArmBoutFallback && (k in 0..6))
+				val isShin = (k == 5 || k == 6)
+				val standaloneDeepLegRecovery = !torsoAndArmBoutFallback && (isThigh || isShin) && peakTilt[k] > 92.0
+				val allowBoutFallback = (k == 7 || k == 8) || (torsoAndArmBoutFallback && (k in 0..6)) || standaloneDeepLegRecovery
 				if (!ok && allowBoutFallback) {
 					val boutMask = BooleanArray(n)
 					val boutDeepMask = BooleanArray(n)
@@ -1547,28 +1692,108 @@ class ContinuousMountingCalibrator {
 							if (epPk >= MIN_PEAK_TILT_DEG && (eIdx - sIdx) >= 5) {
 								val padL = max(0, sIdx - padSamples)
 								val padR = min(n, eIdx + padSamples)
+								var isTransitCorridor = false
 								if (isThigh) {
-									if (epPk < 28.0 || epPk > 92.0 || (eIdx - sIdx) < minThighBoutSamples) {
+									if (epPk < 28.0 || (eIdx - sIdx) < minThighBoutSamples) {
 										continue
 									}
+									if (epPk <= 92.0) {
+										var minHmdY = Double.POSITIVE_INFINITY
+										var hySin = 0.0
+										var hyCos = 0.0
+										var otherPk = 0.0
+										var hasSqOverlap = false
+										for (j in padL until padR) {
+											val hyJ = hyArr[j]
+											hySin += sin(hyJ)
+											hyCos += cos(hyJ)
+											val yJ = hmdPosFilt[j * 3 + 1]
+											if (yJ < minHmdY) minHmdY = yJ
+											if (squatMask[j]) hasSqOverlap = true
+											if (connCopy[otherThigh] && tiltAll[otherThigh][j] > otherPk) {
+												otherPk = tiltAll[otherThigh][j]
+											}
+										}
+										if (!hasSqOverlap || (yStand - minHmdY) < 0.18 * expectedBodyHeightM) continue
+										if (connCopy[otherThigh] && otherPk < 25.0) continue
+										val hyMean = atan2(hySin, hyCos)
+										var maxYawDevDeg = 0.0
+										for (j in padL until padR) {
+											val dDeg = abs(wrapDeg((hyArr[j] - hyMean) * RAD_TO_DEG))
+											if (dDeg > maxYawDevDeg) maxYawDevDeg = dDeg
+										}
+										if (maxYawDevDeg > 28.0) continue
+
+										boutMask.fill(false)
+										boutDeepMask.fill(false)
+										val deepA = 0.70 * epPk
+										for (j in padL until padR) {
+											boutMask[j] = true
+											if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+										}
+									} else {
+										// epPk > 92 deg (e.g. squat transitioning into a chair sit/recline):
+										// extract clean bilateral upright-shin [12..70 deg] sagittal transit frames.
+										isTransitCorridor = true
+										val shK = k + 2
+										val minTransitSamples = max(5, (0.45 * fs).toInt())
+										boutMask.fill(false)
+										boutDeepMask.fill(false)
+										var nTransit = 0
+										var transitPk = 0.0
+										var maxDrop = 0.0
+										var hasSqOverlap = false
+										var hySin = 0.0
+										var hyCos = 0.0
+										for (j in padL until padR) {
+											if (!nonWalkMask[j]) continue
+											val tk = tiltAll[k][j]
+											if (tk < 12.0 || tk > 70.0) continue
+											val dropJ = yStand - hmdPosFilt[j * 3 + 1]
+											if (dropJ < 0.12 * expectedBodyHeightM) continue
+											if (connCopy[otherThigh]) {
+												val ot = tiltAll[otherThigh][j]
+												if (ot < 10.0 || ot > 85.0) continue
+											}
+											if (connCopy[shK] && tiltAll[shK][j] > 65.0) continue
+											boutMask[j] = true
+											nTransit++
+											if (tk > transitPk) transitPk = tk
+											if (dropJ > maxDrop) maxDrop = dropJ
+											if (squatMask[j]) hasSqOverlap = true
+											val hyJ = hyArr[j]
+											hySin += sin(hyJ)
+											hyCos += cos(hyJ)
+										}
+										if (nTransit < minTransitSamples) continue
+										if (transitPk < 28.0 || !(hasSqOverlap || gateCleanSquatsOnly) || maxDrop < 0.18 * expectedBodyHeightM) continue
+										val hyMean = atan2(hySin, hyCos)
+										var maxYawDevDeg = 0.0
+										for (j in padL until padR) {
+											if (!boutMask[j]) continue
+											val dDeg = abs(wrapDeg((hyArr[j] - hyMean) * RAD_TO_DEG))
+											if (dDeg > maxYawDevDeg) maxYawDevDeg = dDeg
+										}
+										if (maxYawDevDeg > 28.0) continue
+
+										val deepA = 0.70 * transitPk
+										for (j in padL until padR) {
+											if (boutMask[j] && tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+										}
+									}
+								} else if (standaloneDeepLegRecovery && isShin) {
+									if (epPk > 92.0) continue
 									var minHmdY = Double.POSITIVE_INFINITY
 									var hySin = 0.0
 									var hyCos = 0.0
-									var otherPk = 0.0
-									var hasSqOverlap = false
 									for (j in padL until padR) {
 										val hyJ = hyArr[j]
 										hySin += sin(hyJ)
 										hyCos += cos(hyJ)
 										val yJ = hmdPosFilt[j * 3 + 1]
 										if (yJ < minHmdY) minHmdY = yJ
-										if (squatMask[j]) hasSqOverlap = true
-										if (connCopy[otherThigh] && tiltAll[otherThigh][j] > otherPk) {
-											otherPk = tiltAll[otherThigh][j]
-										}
 									}
-									if (!hasSqOverlap || (yStand - minHmdY) < 0.18 * expectedBodyHeightM) continue
-									if (connCopy[otherThigh] && otherPk < 25.0) continue
+									if ((yStand - minHmdY) < 0.18 * expectedBodyHeightM) continue
 									val hyMean = atan2(hySin, hyCos)
 									var maxYawDevDeg = 0.0
 									for (j in padL until padR) {
@@ -1576,16 +1801,30 @@ class ContinuousMountingCalibrator {
 										if (dDeg > maxYawDevDeg) maxYawDevDeg = dDeg
 									}
 									if (maxYawDevDeg > 28.0) continue
-								}
-								boutMask.fill(false)
-								boutDeepMask.fill(false)
-								val deepA = 0.70 * epPk
-								for (j in padL until padR) {
-									boutMask[j] = true
-									if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+									boutMask.fill(false)
+									boutDeepMask.fill(false)
+									val deepA = 0.70 * epPk
+									for (j in padL until padR) {
+										boutMask[j] = true
+										if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+									}
+								} else {
+									boutMask.fill(false)
+									boutDeepMask.fill(false)
+									val deepA = 0.70 * epPk
+									for (j in padL until padR) {
+										boutMask[j] = true
+										if (tiltAll[k][j] >= deepA) boutDeepMask[j] = true
+									}
 								}
 								if (solveTrackerOnMask(k, boutMask, boutDeepMask, solveOut)) {
-									if (isThigh && solveOut[2] < 12.0) continue
+									val minBoutPlan = when {
+										isThigh && isTransitCorridor -> 6.0
+										isThigh -> 12.0
+										standaloneDeepLegRecovery -> 6.0
+										else -> 0.0
+									}
+									if (minBoutPlan > 0.0 && solveOut[2] < minBoutPlan) continue
 									val score = solveOut[2] * solveOut[1]
 									if (score > bestScore) {
 										bestScore = score
@@ -2553,6 +2792,7 @@ class ContinuousMountingCalibrator {
 			hipsWidth: Double,
 			shouldersWidth: Double,
 		): Map<String, DoubleArray>? {
+			val slotMaxAbsAcc = FloatArray(NUM_TRACKERS)
 			var maxAbsAcc = 0f
 			for (i in 0 until n) {
 				val cm = connMask[i]
@@ -2562,7 +2802,10 @@ class ContinuousMountingCalibrator {
 					val ak = aBase + k * 3
 					for (c in 0 until 3) {
 						val av = abs(aRaw[ak + c])
-						if (av.isFinite() && av > maxAbsAcc) maxAbsAcc = av
+						if (av.isFinite()) {
+							if (av > slotMaxAbsAcc[k]) slotMaxAbsAcc[k] = av
+							if (av > maxAbsAcc) maxAbsAcc = av
+						}
 					}
 				}
 			}
@@ -2571,7 +2814,7 @@ class ContinuousMountingCalibrator {
 			val warmFreshMask = IntArray(n)
 			var confMask = 0
 			for (k in 0 until NUM_TRACKERS) {
-				if (confident[k]) confMask = confMask or (1 shl k)
+				if (confident[k] && slotMaxAbsAcc[k] >= 0.05f) confMask = confMask or (1 shl k)
 			}
 			for (i in 0 until n) {
 				warmFreshMask[i] = connMask[i] and confMask
@@ -2988,20 +3231,38 @@ class ContinuousMountingCalibrator {
 					rHas[le] = true
 				}
 
+				val slotHasAcc = BooleanArray(NUM_TRACKERS)
+				for (i in 0 until n) {
+					val aBase = (rawOff + i) * 27
+					for (k in 0 until NUM_TRACKERS) {
+						if (slotHasAcc[k]) continue
+						val ak = aBase + k * 3
+						if (abs(aRaw[ak + 0]) >= 0.05f || abs(aRaw[ak + 1]) >= 0.05f || abs(aRaw[ak + 2]) >= 0.05f) {
+							slotHasAcc[k] = true
+						}
+					}
+				}
+
 				if (confident[0] && (confident[3] || confident[4])) {
-					filterOneTracker(0, afHip, kfHip)
-					if (confident[3]) {
+					if (slotHasAcc[0]) {
+						filterOneTracker(0, afHip, kfHip)
+					}
+					if (confident[3] && slotHasAcc[3]) {
 						filterOneTracker(3, afTh, kfTh)
-						solveOneLegEdge(0, afHip, kfHip, afTh, kfTh)
-						if (confident[5]) {
+						if (slotHasAcc[0]) {
+							solveOneLegEdge(0, afHip, kfHip, afTh, kfTh)
+						}
+						if (confident[5] && slotHasAcc[5]) {
 							filterOneTracker(5, afSh, kfSh)
 							solveOneLegEdge(2, afTh, kfTh, afSh, kfSh)
 						}
 					}
-					if (confident[4]) {
+					if (confident[4] && slotHasAcc[4]) {
 						filterOneTracker(4, afTh, kfTh)
-						solveOneLegEdge(1, afHip, kfHip, afTh, kfTh)
-						if (confident[6]) {
+						if (slotHasAcc[0]) {
+							solveOneLegEdge(1, afHip, kfHip, afTh, kfTh)
+						}
+						if (confident[6] && slotHasAcc[6]) {
 							filterOneTracker(6, afSh, kfSh)
 							solveOneLegEdge(3, afTh, kfTh, afSh, kfSh)
 						}
@@ -3179,18 +3440,19 @@ class ContinuousMountingCalibrator {
 			val fs = 1.0 / dtMed
 			val scaleFs = fs / 25.0
 
-			// Verify non-zero acceleration exists on chest/hip (synthetic zero-accel unit tests reject cleanly)
-			var maxAbsAcc = 0f
+			// Verify non-zero acceleration exists on BOTH chest and hip (zero-accel / quarantined / optical slots reject cleanly)
+			var maxHipAcc = 0f
+			var maxChestAcc = 0f
 			for (i in 0 until n) {
 				val o0 = (rawOff + i) * 27
 				for (c in 0 until 3) {
 					val aH = abs(aRaw[o0 + c])
 					val aC = abs(aRaw[o0 + 2 * 3 + c])
-					if (aH > maxAbsAcc) maxAbsAcc = aH
-					if (aC > maxAbsAcc) maxAbsAcc = aC
+					if (aH > maxHipAcc) maxHipAcc = aH
+					if (aC > maxChestAcc) maxChestAcc = aC
 				}
 			}
-			if (maxAbsAcc < 0.05f) {
+			if (maxHipAcc < 0.05f || maxChestAcc < 0.05f) {
 				return WalkPolishResult(0, false, DoubleArray(NUM_TRACKERS))
 			}
 
@@ -3779,7 +4041,7 @@ class ContinuousMountingCalibrator {
 		var mask = 0
 		for (k in 0 until NUM_TRACKERS) {
 			val tr = trackerScratch[k]
-			if (tr != null && tr.allowMounting) {
+			if (tr != null && tr.status.sendData && tr.allowMounting && !IkDefaults.isExternal6DofOptical(tr)) {
 				mask = mask or (1 shl k)
 				connectedFlags[k] = true
 				armsModePerTracker[k] = tr.resetsHandler.armsResetMode
@@ -3788,10 +4050,16 @@ class ContinuousMountingCalibrator {
 				scratchQRaw[k * 4 + 1] = q.y
 				scratchQRaw[k * 4 + 2] = q.z
 				scratchQRaw[k * 4 + 3] = q.w
-				val a = tr.getAcceleration()
-				scratchARaw[k * 3 + 0] = a.x
-				scratchARaw[k * 3 + 1] = a.y
-				scratchARaw[k * 3 + 2] = a.z
+				if (IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted) {
+					val a = tr.getAcceleration()
+					scratchARaw[k * 3 + 0] = a.x
+					scratchARaw[k * 3 + 1] = a.y
+					scratchARaw[k * 3 + 2] = a.z
+				} else {
+					scratchARaw[k * 3 + 0] = 0f
+					scratchARaw[k * 3 + 1] = 0f
+					scratchARaw[k * 3 + 2] = 0f
+				}
 			} else {
 				scratchQRaw[k * 4 + 0] = 0f
 				scratchQRaw[k * 4 + 1] = 0f

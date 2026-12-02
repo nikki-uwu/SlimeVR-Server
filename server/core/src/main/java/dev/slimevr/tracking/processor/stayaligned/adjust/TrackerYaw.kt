@@ -31,18 +31,26 @@ object TrackerYaw {
 	 *
 	 * WARNING: DO NOT USE for a tracker that is on its side. Euler YZX angles have a
 	 * singularity for a tracker that is on its side, and can yield arbitrary yaws.
-	 * For example, the Euler YZX angles (Y=0°, Z=90°, X=30°) and (Y=30°, Z=90°, X=0°)
-	 * are equivalent but yield completely different yaws.
+	 * For example, the Euler YZX angles (Y=0 deg, Z=90 deg, X=30 deg) and
+	 * (Y=30 deg, Z=90 deg, X=0 deg) are equivalent but yield completely different yaws.
 	 *
 	 * WARNING: It is possible to use another EulerOrder which does not have a
 	 * singularity for this rotation to get "some" yaw, but this yaw will be very
 	 * different from the from YZX. DO NOT ATTEMPT!
 	 */
-	fun trackerYaw(tracker: Tracker) = Angle.ofRad(
-		tracker.getAdjustedRotationForceStayAligned()
-			.toEulerAngles(EulerOrder.YZX)
-			.y,
-	)
+	@JvmOverloads
+	fun trackerYaw(
+		tracker: Tracker,
+		extraYawRad: ((Tracker) -> Float)? = null,
+	): Angle {
+		val base = Angle.ofRad(
+			tracker.getAdjustedRotationForceStayAligned()
+				.toEulerAngles(EulerOrder.YZX)
+				.y,
+		)
+		val extra = extraYawRad?.invoke(tracker) ?: 0f
+		return if (extra != 0f) base + Angle.ofRad(extra) else base
+	}
 
 	/**
 	 * Applies an extra yaw in the specified direction.

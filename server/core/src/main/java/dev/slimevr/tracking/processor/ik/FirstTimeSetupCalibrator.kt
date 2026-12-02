@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import io.github.axisangles.ktmath.Quaternion
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -38,12 +39,7 @@ class FirstTimeSetupCalibrator {
 		private const val STALE_IMU_NS = 100_000_000L
 		private const val MAX_LIVE_SCAN = 64
 
-		fun isPhysicalBodyImu(tr: Tracker): Boolean = !tr.isInternal &&
-			!tr.isHmd &&
-			!tr.isComputed &&
-			!tr.hasPosition &&
-			tr.hasRotation &&
-			tr.status.sendData
+		fun isPhysicalBodyImu(tr: Tracker): Boolean = IkDefaults.isPhysicalImuWithAccel(tr) && tr.status.sendData
 
 		fun slotForTrackerPosition(pos: TrackerPosition?, hasChestTracker: Boolean): Int = when (pos) {
 			TrackerPosition.HIP -> IkDefaults.IMU_HIP
@@ -138,8 +134,8 @@ class FirstTimeSetupCalibrator {
 	val isIdle: Boolean
 		get() = captureState == SetupState.IDLE
 
-	// Zero-alloc live IMU counting scratch
-	private val liveCountsOut3 = IntArray(3)
+	// Zero-alloc live IMU counting scratch ([0]=core+unassigned, [1]=assigned core, [2]=unassigned, [3]=assigned extra)
+	private val liveCountsOut4 = IntArray(4)
 	private val scanSeenTrackers = arrayOfNulls<Tracker>(MAX_LIVE_SCAN)
 
 	// Snapshotted trackers for the active capture/solve session
@@ -148,6 +144,7 @@ class FirstTimeSetupCalibrator {
 	private var initialSlots: IntArray = IntArray(0)
 	private var snapAssignedCount: Int = 0
 	private var snapUnassignedCount: Int = 0
+	private var snapAssignedExtraCount: Int = 0
 	private var snapshotPoolTrackers: List<Tracker> = emptyList()
 
 	// SoA capture buffers (allocated dynamically from INITIAL_CAP up to MAX_FRAMES, nulled on apply/cancel/error/shutdown)
@@ -192,14 +189,14 @@ class FirstTimeSetupCalibrator {
 		outTrackers: MutableList<Tracker>?,
 		outSlots: MutableList<Int>?,
 		outPool: MutableList<Tracker>?,
-		outCounts3: IntArray,
+		outCounts4: IntArray,
 	) {
 		val srv = skeleton.humanPoseManager.server
 		val fb = skeleton.highRateRecorder.fallbackTrackersOverride
 		val listPool = srv?.allTrackers ?: fb
 
 		var poolCount = 0
-		var hasChestPos = (skeleton.chestTracker != null)
+		var hasChestPos = (skeleton.chestTracker != null && skeleton.chestTracker!!.status.sendData)
 		if (listPool != null) {
 			val sz = listPool.size
 			for (i in 0 until sz) {
@@ -226,6 +223,7 @@ class FirstTimeSetupCalibrator {
 		var total = 0
 		var assigned = 0
 		var unassigned = 0
+		var assignedExtra = 0
 
 		for (i in 0 until poolCount) {
 			val tr = if (listPool != null) listPool[i] else skeletonTrackerAtIndex(skeleton, i)
@@ -250,7 +248,10 @@ class FirstTimeSetupCalibrator {
 				outSlots?.add(-1)
 			} else {
 				val slot = slotForTrackerPosition(pos, hasChestPos)
-				if (slot < 0) continue
+				if (slot < 0) {
+					assignedExtra++
+					continue
+				}
 				if ((usedSlotMask and (1 shl slot)) != 0) continue
 				usedSlotMask = usedSlotMask or (1 shl slot)
 				total++
@@ -263,9 +264,10 @@ class FirstTimeSetupCalibrator {
 		for (s in 0 until seenCount) {
 			scanSeenTrackers[s] = null
 		}
-		outCounts3[0] = total
-		outCounts3[1] = assigned
-		outCounts3[2] = unassigned
+		outCounts4[0] = total
+		outCounts4[1] = assigned
+		outCounts4[2] = unassigned
+		outCounts4[3] = assignedExtra
 	}
 
 	private fun releaseCaptureFrames() {
@@ -296,13 +298,14 @@ class FirstTimeSetupCalibrator {
 		val trackersList = ArrayList<Tracker>(12)
 		val slotsList = ArrayList<Int>(12)
 		val poolList = ArrayList<Tracker>(24)
-		scanPhysicalImus(skeleton, trackersList, slotsList, poolList, liveCountsOut3)
+		scanPhysicalImus(skeleton, trackersList, slotsList, poolList, liveCountsOut4)
 
 		kTotal = trackersList.size
 		capturedTrackers = trackersList.toTypedArray()
 		initialSlots = IntArray(kTotal) { slotsList[it] }
-		snapAssignedCount = liveCountsOut3[1]
-		snapUnassignedCount = liveCountsOut3[2]
+		snapAssignedCount = liveCountsOut4[1]
+		snapUnassignedCount = liveCountsOut4[2]
+		snapAssignedExtraCount = liveCountsOut4[3]
 		snapshotPoolTrackers = poolList
 
 		pendingArmsMode = skeleton.leftUpperArmTracker?.resetsHandler?.armsResetMode
@@ -339,6 +342,7 @@ class FirstTimeSetupCalibrator {
 		initialSlots = IntArray(0)
 		snapAssignedCount = 0
 		snapUnassignedCount = 0
+		snapAssignedExtraCount = 0
 		lastElapsedSec = 0.0
 		liveHeadTurnFrames = 0
 		liveSquatBendFrames = 0
@@ -397,24 +401,39 @@ class FirstTimeSetupCalibrator {
 			val tr = capturedTrackers[bi]
 			val qo = bi * 4
 			val ao = bi * 3
-			val qr = if (tr.status.sendData && tr.hasRotation) tr.getRawRotation() else Quaternion.IDENTITY
-			val acc = if (tr.status.sendData && tr.hasRotation) tr.getAcceleration() else null
-			val isOk = tr.status.sendData &&
-				tr.hasRotation &&
-				acc != null &&
+			val isOptical = IkDefaults.isExternal6DofOptical(tr)
+			val liveRot = tr.status.sendData && tr.hasRotation
+			val qr = if (liveRot) tr.getRawRotation() else Quaternion.IDENTITY
+			val hasTrustedImuAcc = liveRot &&
+				!isOptical &&
+				IkDefaults.isPhysicalImuWithAccel(tr) &&
+				tr.accelPolarityTrusted
+			val acc = if (hasTrustedImuAcc) tr.getAcceleration() else null
+			val isOk = liveRot &&
 				IkMath.isFiniteNonZeroQuat(qr) &&
-				IkMath.isFiniteXYZ(acc.x, acc.y, acc.z)
+				(acc == null || IkMath.isFiniteXYZ(acc.x, acc.y, acc.z))
 			sConn[bi] = isOk
 			if (isOk) {
 				val tickNs = tr.lastDataTickNs
-				sFresh[bi] = (tickNs == 0L || (nowNs - tickNs) <= STALE_IMU_NS)
+				val maxAgeNs = if (isOptical) {
+					STALE_IMU_NS
+				} else {
+					max(STALE_IMU_NS, (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong())
+				}
+				sFresh[bi] = tickNs == 0L || (nowNs - tickNs) <= maxAgeNs
 				sQ[qo + 0] = qr.x
 				sQ[qo + 1] = qr.y
 				sQ[qo + 2] = qr.z
 				sQ[qo + 3] = qr.w
-				sA[ao + 0] = acc.x
-				sA[ao + 1] = acc.y
-				sA[ao + 2] = acc.z
+				if (acc != null) {
+					sA[ao + 0] = acc.x
+					sA[ao + 1] = acc.y
+					sA[ao + 2] = acc.z
+				} else {
+					sA[ao + 0] = 0f
+					sA[ao + 1] = 0f
+					sA[ao + 2] = 0f
+				}
 				IkMath.quatToMat3(qr, liveCurRawMats, bi * 9)
 			} else {
 				sFresh[bi] = false
@@ -528,10 +547,37 @@ class FirstTimeSetupCalibrator {
 
 			if (snapUnassignedCount > 0) {
 				if (kTotal != 6 && kTotal != 7 && kTotal != 9) {
-					val msg = "Blind Auto-ID requires 6, 7, or 9 connected physical body IMUs (found $kTotal)."
+					val msg = if (kTotal == 8 || kTotal > 9) {
+						if (snapUnassignedCount == kTotal) {
+							"Found $kTotal unassigned IMUs. Assign Foot / extra trackers first (or turn them off during Blind Auto-ID); Blind Auto-ID identifies 6, 7, or 9 core body IMUs."
+						} else {
+							"Found $kTotal IMUs ($snapUnassignedCount unassigned). Assign Foot / extra trackers first (or turn them off during Blind Auto-ID); Blind Auto-ID identifies 6, 7, or 9 core body IMUs."
+						}
+					} else {
+						"Blind Auto-ID requires 6, 7, or 9 connected physical body IMUs (found $kTotal)."
+					}
 					return failStop(skeleton, msg)
 				}
 
+				val rawABlind = buf.aRaw!!
+				val rawFreshBlind = buf.freshPerSlot!!
+				val slotMaxAbsAcc = FloatArray(kTotal)
+				for (i in 0 until nFrames) {
+					for (bi in 0 until kTotal) {
+						val idx = i * kTotal + bi
+						if (!rawFreshBlind[idx]) continue
+						val ao = idx * 3
+						for (c in 0 until 3) {
+							val av = abs(rawABlind[ao + c])
+							if (av.isFinite() && av > slotMaxAbsAcc[bi]) {
+								slotMaxAbsAcc[bi] = av
+							}
+						}
+					}
+				}
+				val accFreshBlind = BooleanArray(nFrames * kTotal) { idx ->
+					rawFreshBlind[idx] && slotMaxAbsAcc[idx % kTotal] >= 0.05f
+				}
 				val autoId = BlindTrackerAutoId.solveFromCapture(
 					n = nFrames,
 					k = kTotal,
@@ -539,8 +585,8 @@ class FirstTimeSetupCalibrator {
 					ph = buf.hmdPos!!,
 					hmdRot = buf.hmdRot!!,
 					qBlind = buf.qRaw!!,
-					aBlind = buf.aRaw!!,
-					freshBlind = buf.freshPerSlot!!,
+					aBlind = rawABlind,
+					freshBlind = accFreshBlind,
 					hasHandL = buf.hasHandL,
 					handPosL = buf.handPosL,
 					hasHandR = buf.hasHandR,
@@ -603,7 +649,7 @@ class FirstTimeSetupCalibrator {
 				return snapshot(skeleton)
 			}
 
-			// All IMUs already assigned
+			// All IMUs already assigned (assigned feet / extra IMUs are cleanly passed through)
 			var presentMask = 0
 			for (bi in 0 until kTotal) {
 				val s = initialSlots[bi]
@@ -611,20 +657,24 @@ class FirstTimeSetupCalibrator {
 					presentMask = presentMask or (1 shl s)
 				}
 			}
-			val requiredCoreMask = (1 shl IkDefaults.IMU_HIP) or
-				(1 shl IkDefaults.IMU_CHEST) or
+			val hasHip = (presentMask and (1 shl IkDefaults.IMU_HIP)) != 0
+			val hasWaist = (presentMask and (1 shl IkDefaults.IMU_WAIST)) != 0
+			val requiredNonPelvisMask = (1 shl IkDefaults.IMU_CHEST) or
 				(1 shl IkDefaults.IMU_L_THIGH) or
 				(1 shl IkDefaults.IMU_R_THIGH) or
 				(1 shl IkDefaults.IMU_L_SHIN) or
 				(1 shl IkDefaults.IMU_R_SHIN)
-			if ((presentMask and requiredCoreMask) != requiredCoreMask) {
+			if ((!hasHip && !hasWaist) || (presentMask and requiredNonPelvisMask) != requiredNonPelvisMask) {
 				return failStop(
 					skeleton,
-					"First-Time Setup requires Hip, Chest, and all 4 leg trackers (6T/7T/9T) connected and assigned.",
+					"First-Time Setup requires Hip/Waist, Chest, and all 4 leg trackers (6T/7T/9T) connected and assigned.",
 				)
 			}
 
-			val canonicalSlots = initialSlots.copyOf()
+			val canonicalSlots = IntArray(kTotal) { bi ->
+				val s = initialSlots[bi]
+				if (!hasHip && s == IkDefaults.IMU_WAIST) IkDefaults.IMU_HIP else s
+			}
 			val usingLearnedU = (0..3).count { idx ->
 				val e = 2 + idx
 				trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted
@@ -715,6 +765,7 @@ class FirstTimeSetupCalibrator {
 				// Mixed or blind unassigned mode
 				val finalAssign = IntArray(kTotal) { -1 }
 				val occupiedByKeptPre = BooleanArray(IkDefaults.NUM_IMUS)
+				val equiv6TWaistAsHip = (kTotal == 6 && !hasPreAssignedHip())
 
 				if (doSwaps) {
 					// Apply confident pre-assigned corrections and assign unassigned trackers
@@ -739,6 +790,9 @@ class FirstTimeSetupCalibrator {
 						val s = finalAssign[bi]
 						if (initSlotKept(bi, s)) {
 							usedMask[s] = true
+							if (equiv6TWaistAsHip && s == IkDefaults.IMU_WAIST) {
+								usedMask[IkDefaults.IMU_HIP] = true
+							}
 						}
 					}
 					for (bi in 0 until kTotal) {
@@ -747,7 +801,13 @@ class FirstTimeSetupCalibrator {
 							if (s >= 0 && usedMask[s]) {
 								finalAssign[bi] = initialSlots[bi]
 							}
-							if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
+							val finalS = finalAssign[bi]
+							if (finalS >= 0) {
+								usedMask[finalS] = true
+								if (equiv6TWaistAsHip && finalS == IkDefaults.IMU_WAIST) {
+									usedMask[IkDefaults.IMU_HIP] = true
+								}
+							}
 						}
 					}
 					for (bi in 0 until kTotal) {
@@ -766,6 +826,9 @@ class FirstTimeSetupCalibrator {
 						if (initialSlots[bi] >= 0) {
 							finalAssign[bi] = initialSlots[bi]
 							usedMask[initialSlots[bi]] = true
+							if (equiv6TWaistAsHip && initialSlots[bi] == IkDefaults.IMU_WAIST) {
+								usedMask[IkDefaults.IMU_HIP] = true
+							}
 						}
 					}
 					for (bi in 0 until kTotal) {
@@ -784,6 +847,13 @@ class FirstTimeSetupCalibrator {
 					}
 				}
 
+				var finalHasHip = false
+				for (bi in 0 until kTotal) {
+					if (finalAssign[bi] == IkDefaults.IMU_HIP) {
+						finalHasHip = true
+						break
+					}
+				}
 				for (bi in 0 until kTotal) {
 					val target = finalAssign[bi]
 					val tr = capturedTrackers[bi]
@@ -791,12 +861,17 @@ class FirstTimeSetupCalibrator {
 						tr.trackerPosition = trackerPositionForSlot(target)
 						modifiedTrackers.add(tr)
 					}
-					targetSlots[bi] = if (target >= 0) target else pendingCanonicalSlots[bi]
+					val canonicalTarget = if (!finalHasHip && target == IkDefaults.IMU_WAIST) {
+						IkDefaults.IMU_HIP
+					} else {
+						target
+					}
+					targetSlots[bi] = if (canonicalTarget >= 0) canonicalTarget else pendingCanonicalSlots[bi]
 				}
 			} else {
 				// All IMUs already assigned
 				for (bi in 0 until kTotal) {
-					targetSlots[bi] = initialSlots[bi]
+					targetSlots[bi] = pendingCanonicalSlots[bi]
 				}
 				if (doSwaps && pendingSwapCandidates.isNotEmpty()) {
 					val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
@@ -946,10 +1021,10 @@ class FirstTimeSetupCalibrator {
 			assignedImus = snapAssignedCount
 			unassignedImus = snapUnassignedCount
 		} else {
-			scanPhysicalImus(skeleton, null, null, null, liveCountsOut3)
-			totalImus = liveCountsOut3[0]
-			assignedImus = liveCountsOut3[1]
-			unassignedImus = liveCountsOut3[2]
+			scanPhysicalImus(skeleton, null, null, null, liveCountsOut4)
+			totalImus = liveCountsOut4[0]
+			assignedImus = liveCountsOut4[1]
+			unassignedImus = liveCountsOut4[2]
 		}
 		val curFrames = capBuf?.count ?: 0
 		val ready = (st == SetupState.CAPTURING) &&
@@ -999,12 +1074,21 @@ class FirstTimeSetupCalibrator {
 		}
 	}
 
+	private fun hasPreAssignedHip(): Boolean {
+		for (bi in 0 until kTotal) {
+			if (initialSlots[bi] == IkDefaults.IMU_HIP) return true
+		}
+		return false
+	}
+
+	private fun isEquivalent6TWaistAsHip(initSlot: Int, predSlot: Int): Boolean = kTotal == 6 && !hasPreAssignedHip() && initSlot == IkDefaults.IMU_WAIST && predSlot == IkDefaults.IMU_HIP
+
 	private fun isConfidentRoleDisagreement(
 		initSlot: Int,
 		predSlot: Int,
 		autoId: AutoIdResult,
 	): Boolean {
-		if (initSlot == predSlot) return false
+		if (initSlot == predSlot || isEquivalent6TWaistAsHip(initSlot, predSlot)) return false
 		val initTier = BlindTrackerAutoId.roleToBoneTier(initSlot)
 		val predTier = BlindTrackerAutoId.roleToBoneTier(predSlot)
 		if (initTier != predTier || isTorsoSlot(initSlot) || isTorsoSlot(predSlot)) {
@@ -1030,7 +1114,7 @@ class FirstTimeSetupCalibrator {
 			val initR = initialSlots[bi]
 			if (initR < 0) continue
 			val predR = autoId.predictedRoles[bi]
-			if (initR == predR) continue
+			if (initR == predR || isEquivalent6TWaistAsHip(initR, predR)) continue
 			if (!isConfidentRoleDisagreement(initR, predR, autoId)) {
 				// Keep pre-assigned L/R when L/R turning confidence is below threshold
 				if (canonicalSlots[bi] != initR) {

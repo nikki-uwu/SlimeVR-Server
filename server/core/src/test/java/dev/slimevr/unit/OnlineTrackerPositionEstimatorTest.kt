@@ -912,47 +912,63 @@ class OnlineTrackerPositionEstimatorTest {
 		val snapUpdates = est.nUpdates
 		val snapTAccum = est.tAccumS
 
-		// 2. Short stale burst (2 frames = 40 ms <= MAX_DT_S) with bogus jump data must NOT touch SVF4 or CoM!
-		val staleAges = DoubleArray(9) { if (it == 2) 65.0 else 0.0 }
+		fun readGramEdge(obj: OnlineTrackerPositionEstimator, edgeIdx: Int): DoubleArray {
+			val f = OnlineTrackerPositionEstimator::class.java.getDeclaredField("gram").apply { isAccessible = true }
+			@Suppress("UNCHECKED_CAST")
+			return ((f.get(obj) as Array<DoubleArray>)[edgeIdx]).copyOf()
+		}
+
+		fun assertExactSlice(expected: DoubleArray, actual: DoubleArray, start: Int, len: Int, label: String) {
+			for (i in start until start + len) {
+				assertEquals(expected[i], actual[i], 0.0, "$label[$i] mutated by stale slot packet")
+			}
+		}
+
+		// 2a. Rig-wide stale barrier for active online core IMUs: a single stale active core tracker
+		//     (CHEST slot 2, ageMs=65 > MAX_AGE_MS) for 2 frames (40 ms <= MAX_DT_S) must hold ALL internal
+		//     SVF4 + CoM states and Gram edges bit-identically untouched (matching b6df2f9d1 phase parity)!
+		val snapGramE1 = readGramEdge(est, 1) // WAIST->CHEST (touches slot 2)
+		val snapGramE6 = readGramEdge(est, 6) // CHEST->L_UA (touches slot 2)
+		val snapGramE7 = readGramEdge(est, 7) // CHEST->R_UA (touches slot 2)
+		val snapGramE8 = readGramEdge(est, 8) // HIP->CHEST (touches slot 2)
+		val staleChestAges = DoubleArray(9) { if (it == 2) 65.0 else 0.0 }
+		val aMixed = DoubleArray(27)
+		val rMixed = DoubleArray(81)
 		for (s in 0 until 2) {
+			fillTrajectory(stepIdx * dt, aMixed, rMixed, p)
+			ref.stepDirect(dt, aMixed, rMixed, p)
+			// Inject bogus jump ONLY on stale CHEST slot 2
+			System.arraycopy(aBogus, 2 * 3, aMixed, 2 * 3, 3)
+			System.arraycopy(rBogus, 2 * 9, rMixed, 2 * 9, 9)
 			assertFalse(
-				est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = staleAges),
-				"Stale packet (ageMs=65 > MAX_AGE_MS) must return false",
+				est.stepDirect(dt, aMixed, rMixed, p, ageMs9 = staleChestAges),
+				"Single stale active online core tracker must trigger rig-wide anyStale hold",
 			)
-			assertFalse(est.svfValid, "svfValid must be false on stale frame")
-			assertFalse(est.comValid, "comValid must be false on stale frame")
+			assertFalse(est.svfValid, "svfValid must be false on active online core IMU stale packet")
+			assertEquals(0, est.svfUsableSlotMask, "svfUsableSlotMask must be 0 on rig-wide stale hold")
+			assertFalse(est.comValid, "comValid must be false while CHEST slot 2 is stale")
 			stepIdx++
 		}
-		assertExactArray(snapY1, readDoubleArrayField(est, "y1"), "y1")
-		assertExactArray(snapY2, readDoubleArrayField(est, "y2"), "y2")
-		assertExactArray(snapY3, readDoubleArrayField(est, "y3"), "y3")
-		assertExactArray(snapY4, readDoubleArrayField(est, "y4"), "y4")
-		assertExactArray(snapPy1, readDoubleArrayField(est, "py1"), "py1")
-		assertExactArray(snapPy2, readDoubleArrayField(est, "py2"), "py2")
-		assertExactArray(snapPy4, readDoubleArrayField(est, "py4"), "py4")
+		// Internal SVF4 channels, CoM state, and edges touching slot 2 must be bit-identically untouched
+		assertExactSlice(snapY1, readDoubleArrayField(est, "y1"), 24, 12, "y1[slot2]")
+		assertExactSlice(snapY2, readDoubleArrayField(est, "y2"), 24, 12, "y2[slot2]")
+		assertExactSlice(snapY3, readDoubleArrayField(est, "y3"), 24, 12, "y3[slot2]")
+		assertExactSlice(snapY4, readDoubleArrayField(est, "y4"), 24, 12, "y4[slot2]")
 		assertExactArray(snapComY1, readDoubleArrayField(est, "comY1"), "comY1")
 		assertExactArray(snapComY4, readDoubleArrayField(est, "comY4"), "comY4")
 		assertExactArray(snapComHp1, readDoubleArrayField(est, "comHp1"), "comHp1")
 		assertExactArray(snapComHp2, readDoubleArrayField(est, "comHp2"), "comHp2")
-		assertExactArray(snapAf, est.aF, "aF")
-		assertExactArray(snapKf, est.kF, "kF")
-		assertExactArray(snapAhf, est.ahF, "ahF")
-		assertExactArray(snapACom, est.aComCh, "aComCh")
-		assertExactArray(snapAhCom, est.ahCom, "ahCom")
-		assertExactArray(snapKCom, est.kComCh, "kComCh")
-		assertEquals(snapUpdates, est.nUpdates, "Stale packets must not increment nUpdates")
-		assertEquals(snapTAccum, est.tAccumS, 0.0, "Stale packets must not advance tAccumS")
+		assertExactArray(snapGramE1, readGramEdge(est, 1), "gram[E1 WAIST->CHEST]")
+		assertExactArray(snapGramE6, readGramEdge(est, 6), "gram[E6 CHEST->L_UA]")
+		assertExactArray(snapGramE7, readGramEdge(est, 7), "gram[E7 CHEST->R_UA]")
+		assertExactArray(snapGramE8, readGramEdge(est, 8), "gram[E8 HIP->CHEST]")
 
 		// Fresh recovery after short stale burst preserves variable-dt continuity without resetting warmup!
-		for (k in 0 until 2) {
-			val t = (stepIdx - 2 + k) * dt
-			fillTrajectory(t, a, r, p)
-			ref.stepDirect(dt, a, r, p)
-		}
 		fillTrajectory(stepIdx * dt, a, r, p)
 		ref.stepDirect(dt, a, r, p)
 		assertTrue(est.stepDirect(dt, a, r, p), "Short stale burst recovery (gap <= MAX_DT_S) must recover immediately")
-		assertTrue(est.svfValid, "svfValid must resume immediately after brief stale burst")
+		assertTrue(est.svfValid, "svfValid must stay true after brief stale burst")
+		assertEquals(0x3FF, est.svfUsableSlotMask, "All slots must recover immediately after short burst")
 		assertTrue(est.comValid, "comValid must resume immediately after brief stale burst")
 		for (i in est.aF.indices) {
 			assertTrue(abs(est.aF[i] - ref.aF[i]) < 0.35, "aF[$i] diverged from continuous ref: ${est.aF[i]} vs ${ref.aF[i]}")
@@ -962,7 +978,46 @@ class OnlineTrackerPositionEstimatorTest {
 		}
 		stepIdx++
 
-		// 3. Stale HMD packet in stepDirectGuarded must also hold SVF4/CoM/hmdInstOmegaDegS untouched
+		// 2b. Whole-rig stale burst (ALL core trackers stale, ageMs=65 > MAX_AGE_MS) must return false
+		//     and hold ALL internal SVF4 + CoM states and counters bit-identically untouched!
+		val snapAllY1 = readDoubleArrayField(est, "y1")
+		val snapAllY4 = readDoubleArrayField(est, "y4")
+		val snapAllPy4 = readDoubleArrayField(est, "py4")
+		val snapAllComY4 = readDoubleArrayField(est, "comY4")
+		val snapAllAf = est.aF.copyOf()
+		val snapAllKf = est.kF.copyOf()
+		val snapAllAhf = est.ahF.copyOf()
+		val snapAllUpdates = est.nUpdates
+		val snapAllTAccum = est.tAccumS
+		val allStaleAges = DoubleArray(9) { 65.0 }
+		for (s in 0 until 2) {
+			assertFalse(
+				est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = allStaleAges),
+				"All core trackers stale (ageMs=65 > MAX_AGE_MS) must return false",
+			)
+			assertFalse(est.svfValid, "svfValid must be false when all core trackers are stale")
+			assertFalse(est.comValid, "comValid must be false when all core trackers are stale")
+			assertEquals(0, est.svfUsableSlotMask, "svfUsableSlotMask must be 0 when all core trackers are stale")
+			stepIdx++
+		}
+		assertExactArray(snapAllY1, readDoubleArrayField(est, "y1"), "allStale.y1")
+		assertExactArray(snapAllY4, readDoubleArrayField(est, "y4"), "allStale.y4")
+		assertExactArray(snapAllPy4, readDoubleArrayField(est, "py4"), "allStale.py4")
+		assertExactArray(snapAllComY4, readDoubleArrayField(est, "comY4"), "allStale.comY4")
+		assertExactArray(snapAllAf, est.aF, "allStale.aF")
+		assertExactArray(snapAllKf, est.kF, "allStale.kF")
+		assertExactArray(snapAllAhf, est.ahF, "allStale.ahF")
+		assertEquals(snapAllUpdates, est.nUpdates, "Whole-rig stale packets must not increment nUpdates")
+		assertEquals(snapAllTAccum, est.tAccumS, 0.0, "Whole-rig stale packets must not advance tAccumS")
+
+		// Short whole-rig stale burst recovers cleanly on next fresh frame
+		fillTrajectory(stepIdx * dt, a, r, p)
+		assertTrue(est.stepDirect(dt, a, r, p), "Short whole-rig stale burst (<= MAX_DT_S) must recover cleanly")
+		assertTrue(est.svfValid && est.comValid)
+		stepIdx++
+
+		// 3. Stale HMD packet in stepDirectGuarded must trigger rig-wide anyStale hold while keeping
+		//    ahF, ahCom, and hmdInstOmegaDegS bit-identically untouched!
 		val guarded = OnlineTrackerPositionEstimator()
 		for (k in 0 until 125) {
 			val t = k * dt
@@ -971,29 +1026,66 @@ class OnlineTrackerPositionEstimatorTest {
 			guarded.stepDirectGuarded(dt, a, r, p, qh, hmdAgeMs = 0.0)
 		}
 		assertTrue(guarded.svfValid && guarded.comValid)
+		assertEquals(0x3FF, guarded.svfUsableSlotMask)
 		val gAhfBefore = guarded.ahF.copyOf()
 		val gAhComBefore = guarded.ahCom.copyOf()
 		val gOmegaBefore = guarded.hmdInstOmegaDegS
+		fillTrajectory(125 * dt, a, r, p)
 		assertFalse(
-			guarded.stepDirectGuarded(dt, aBogus, rBogus, pBogus, qBogus, hmdAgeMs = 80.0),
-			"Stale HMD ageMs=80 > MAX_AGE_MS must gate SVF4/CoM step",
+			guarded.stepDirectGuarded(dt, a, r, pBogus, qBogus, hmdAgeMs = 80.0),
+			"Stale live positional HMD must trigger rig-wide anyStale hold",
 		)
+		assertEquals(0, guarded.svfUsableSlotMask, "svfUsableSlotMask must be 0 on stale live HMD hold")
+		assertFalse(guarded.comValid, "Stale HMD must gate comValid")
 		assertExactArray(gAhfBefore, guarded.ahF, "guarded.ahF")
 		assertExactArray(gAhComBefore, guarded.ahCom, "guarded.ahCom")
 		assertEquals(gOmegaBefore, guarded.hmdInstOmegaDegS, 0.0, "Stale HMD must not corrupt hmdInstOmegaDegS")
+		// When BOTH HMD and all body IMUs are stale, stepDirectGuarded returns false
+		assertFalse(
+			guarded.stepDirectGuarded(dt, aBogus, rBogus, pBogus, qBogus, hmdAgeMs = 80.0, ageMs9 = allStaleAges),
+			"All trackers + HMD stale must return false",
+		)
 
-		// 4. Long Wi-Fi dropout (15 stale frames = 300 ms > MAX_DT_S) holds cleanly, resets on recovery, and warms back up
+		// 4a. Long active single-slot stale dropout (HIP slot 0 stale 15 frames = 300 ms > MAX_DT_S)
+		//     holds rig-wide and triggers clean gap-reset warmup on recovery without derivative spikes!
+		val preSingleY4 = readDoubleArrayField(est, "y4")
+		val longSingleStaleAges = DoubleArray(9) { if (it == 0) 250.0 else 0.0 }
+		for (s in 0 until 15) {
+			fillTrajectory(stepIdx * dt, aMixed, rMixed, p)
+			System.arraycopy(aBogus, 0, aMixed, 0, 3)
+			System.arraycopy(rBogus, 0, rMixed, 0, 9)
+			assertFalse(est.stepDirect(dt, aMixed, rMixed, p, ageMs9 = longSingleStaleAges))
+			assertFalse(est.svfValid)
+			assertFalse(est.comValid)
+			assertEquals(0, est.svfUsableSlotMask, "svfUsableSlotMask must stay 0 during active core stale dropout")
+			stepIdx++
+		}
+		assertExactSlice(preSingleY4, readDoubleArrayField(est, "y4"), 0, 12, "longSingleStale.y4[slot0]")
+		// First fresh frame after > MAX_DT_S gap resets warmup cleanly
+		fillTrajectory(stepIdx * dt, a, r, p)
+		assertFalse(est.stepDirect(dt, a, r, p), "First fresh frame after > MAX_DT_S stale gap must reset warmup")
+		assertEquals(0, est.svfUsableSlotMask, "svfUsableSlotMask must remain 0 during gap-reset warmup")
+		stepIdx++
+		for (k in 0 until 15) {
+			fillTrajectory(stepIdx * dt, a, r, p)
+			est.stepDirect(dt, a, r, p)
+			stepIdx++
+		}
+		assertEquals(0x3FF, est.svfUsableSlotMask, "All slots must recover cleanly after 0.25 s settle warmup")
+
+		// 4b. Long whole-rig Wi-Fi dropout (all 9 trackers stale 15 frames = 300 ms > MAX_DT_S) holds cleanly,
+		//     resets on recovery, and warms back up!
 		val preLongY4 = readDoubleArrayField(est, "y4")
 		val preLongComY4 = readDoubleArrayField(est, "comY4")
-		val longStaleAges = DoubleArray(9) { if (it == 0) 250.0 else 0.0 }
+		val longAllStaleAges = DoubleArray(9) { 250.0 }
 		for (s in 0 until 15) {
-			assertFalse(est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = longStaleAges))
+			assertFalse(est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = longAllStaleAges))
 			assertFalse(est.svfValid)
 			assertFalse(est.comValid)
 			stepIdx++
 		}
-		assertExactArray(preLongY4, readDoubleArrayField(est, "y4"), "longStale.y4")
-		assertExactArray(preLongComY4, readDoubleArrayField(est, "comY4"), "longStale.comY4")
+		assertExactArray(preLongY4, readDoubleArrayField(est, "y4"), "longAllStale.y4")
+		assertExactArray(preLongComY4, readDoubleArrayField(est, "comY4"), "longAllStale.comY4")
 
 		// First fresh frame after > MAX_DT_S dropout resets filter cleanly (no derivative spike across gap)
 		fillTrajectory(stepIdx * dt, a, r, p)
