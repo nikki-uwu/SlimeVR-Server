@@ -113,6 +113,7 @@ class HighRateRecorder(
 			}
 		}
 
+		@JvmOverloads
 		fun resolveControllerTracker(
 			skeleton: HumanSkeleton,
 			wantLeft: Boolean,
@@ -120,13 +121,14 @@ class HighRateRecorder(
 			allTrackersOverride: List<Tracker>? = null,
 		): Tracker? {
 			val assigned = if (wantLeft) skeleton.leftHandTracker else skeleton.rightHandTracker
-			if (assigned != null) return assigned
+			if (assigned != null && assigned !== exclude) return assigned
 			val allTrackers = allTrackersOverride
 				?: skeleton.highRateRecorder.fallbackTrackersOverride
 				?: skeleton.humanPoseManager.server?.allTrackers
 			return resolveFallbackController(wantLeft = wantLeft, allTrackers = allTrackers, exclude = exclude)
 		}
 
+		@JvmOverloads
 		fun resolveFallbackController(
 			wantLeft: Boolean,
 			allTrackers: List<Tracker>?,
@@ -138,8 +140,8 @@ class HighRateRecorder(
 			val shortToken = if (wantLeft) "handl" else "handr"
 			val otherToken = if (wantLeft) "right" else "left"
 			val otherShort = if (wantLeft) "handr" else "handl"
-			var firstNamedNonSteam: Tracker? = null
-			var firstUnnamedSteam: Tracker? = null
+			var firstMatchedNonSteam: Tracker? = null
+			var firstPosOnlySteam: Tracker? = null
 			for (i in 0 until allTrackers.size) {
 				val t = allTrackers[i]
 				if (t === exclude || t.isInternal || t.isHmd || !t.hasPosition || !t.status.sendData) continue
@@ -148,22 +150,26 @@ class HighRateRecorder(
 				val isSteam = (t.device?.origin == DeviceOrigin.STEAMVR)
 				val n = t.name
 				val d = t.displayName
-				val matchesSide = n.contains(sideToken, ignoreCase = true) ||
-					d.contains(sideToken, ignoreCase = true) ||
-					n.contains(shortToken, ignoreCase = true) ||
-					d.contains(shortToken, ignoreCase = true)
+				val matchesOther = n.contains(otherToken, ignoreCase = true) ||
+					d.contains(otherToken, ignoreCase = true) ||
+					n.contains(otherShort, ignoreCase = true) ||
+					d.contains(otherShort, ignoreCase = true)
+				val matchesSide = !matchesOther &&
+					(
+						n.contains(sideToken, ignoreCase = true) ||
+							d.contains(sideToken, ignoreCase = true) ||
+							n.contains(shortToken, ignoreCase = true) ||
+							d.contains(shortToken, ignoreCase = true)
+						)
 				if (matchesSide) {
 					if (isSteam) return t
-					if (firstNamedNonSteam == null) firstNamedNonSteam = t
-				} else if (isSteam && firstUnnamedSteam == null) {
-					val matchesOther = n.contains(otherToken, ignoreCase = true) ||
-						d.contains(otherToken, ignoreCase = true) ||
-						n.contains(otherShort, ignoreCase = true) ||
-						d.contains(otherShort, ignoreCase = true)
-					if (!matchesOther) firstUnnamedSteam = t
+					if (firstMatchedNonSteam == null) firstMatchedNonSteam = t
+				} else if (pos == targetPos) {
+					if (isSteam && firstPosOnlySteam == null) firstPosOnlySteam = t
+					if (!isSteam && firstMatchedNonSteam == null) firstMatchedNonSteam = t
 				}
 			}
-			return firstNamedNonSteam ?: firstUnnamedSteam
+			return firstPosOnlySteam ?: firstMatchedNonSteam
 		}
 	}
 
@@ -688,7 +694,7 @@ class HighRateRecorder(
 		// Check which of the 3 native + 9 IMU devices received a NEW packet since last emit
 		val tH = skeleton.headTracker
 		val fallbackList = fallbackTrackersOverride ?: skeleton.humanPoseManager.server?.allTrackers
-		val tLh = resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fallbackList)
+		val tLh = resolveControllerTracker(skeleton, wantLeft = true, exclude = skeleton.rightHandTracker, allTrackersOverride = fallbackList)
 		val tRh = resolveControllerTracker(skeleton, wantLeft = false, exclude = tLh, allTrackersOverride = fallbackList)
 
 		val tHip = skeleton.hipTracker

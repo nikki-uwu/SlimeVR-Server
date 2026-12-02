@@ -676,6 +676,7 @@ class AnalyticalSmoothSpine(
 			skel.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)
 		} else {
 			skel.restorePreConstraintSpineRot(0, skel.upperChestBone)
+			skel.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)
 			latestDeltasRad[3] = 0f
 			latestDeltasRad[4] = 0f
 			latestDeltasRad[5] = 0f

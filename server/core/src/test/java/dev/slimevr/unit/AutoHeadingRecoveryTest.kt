@@ -1120,7 +1120,8 @@ class AutoHeadingRecoveryTest {
 			)
 		}
 
-		// Active-walk veto HOLD on body trackers vs arm stale-target release when TinyOri returns near 0 (031027 R_UA)
+		// Active-walk veto HOLD on body trackers and clean HOLD on uncorroborated arms when TinyOri is near 0
+		// (armWalkReleaseZero removed so neutral TinyOri never erases valid seeded/controller arm offsets on walk onset).
 		val svfWalkArmNoisy = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9).apply {
 				this[7] = +20.0 * d2r // E7 CHEST->R_UA = +20 deg
@@ -1163,10 +1164,10 @@ class AutoHeadingRecoveryTest {
 			"Vetoed HIP must hold appliedYawDeg without bleeding to 0",
 		)
 		assertEquals(
-			0.0,
+			appliedHeld[8],
 			fusedVetoAndArm.fusSafeDeg[8],
 			0.0,
-			"Active-walk uncorroborated R_UA must release stale +18.0 hold when TinyOri returns near 0",
+			"Active-walk uncorroborated R_UA must HOLD appliedYawDeg[8] instead of erasing arm yaw when TinyOri is near 0",
 		)
 
 		// 2. High-conf SVF4 R_SH (k=6, inf >= 1200) recovery without TinyOri deadlock vs 230708 HIP(+8.2)/Ori(-3.4) & 105837 low-info(<1200) rejection

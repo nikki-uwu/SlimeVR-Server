@@ -1140,6 +1140,10 @@ class OnlineTrackerPositionEstimator(
 	var hasRightArm: Boolean = true
 		private set
 
+	// Per-arm RF-dropout hold/warmup tracking so an optional arm dropout isolates ONLY that arm slot (7 or 8)
+	private val armStaleHoldDtS = DoubleArray(2)
+	private val armWarmupRemainingS = DoubleArray(2)
+
 	// CHEST->HEAD 3x3 Gram for AutoHeadingRecovery room anchor
 	private val gramCh = DoubleArray(9)
 	private val rhsCh = DoubleArray(3)
@@ -1726,6 +1730,19 @@ class OnlineTrackerPositionEstimator(
 
 	fun isAllGreen(): Boolean = nGreenEdges() == activeEdgeCount()
 
+	/**
+	 * Returns true iff all active torso and leg edges (`E0..E5`, `E8` per active topology, excluding optional
+	 * upper-arm edges `E6`/`E7`) are GREEN. Used by [AutoHeadingRecovery] `strapAllGreen` so a resting or
+	 * disconnected arm tracker never degrades torso/leg heading fusion.
+	 */
+	fun isTorsoLegAllGreen(): Boolean {
+		for (e in 0 until totalEdges) {
+			if (e == 6 || e == 7) continue
+			if (isEdgeActive(e) && !edgeGreen[e]) return false
+		}
+		return true
+	}
+
 	fun isLockedGreen(): Boolean = sessionLockedGreen && isAllGreen() && !anyActiveEdgeVerifying()
 
 	internal fun getExpectedEyeHeightM(): Double = (boneUpperLegLen + boneLowerLegLen + boneHipLen + boneWaistLen + boneLCh + neckLengthM + 0.02).coerceIn(1.10, 2.20)
@@ -1748,6 +1765,10 @@ class OnlineTrackerPositionEstimator(
 		comValid = false
 		comWarmupRemainingS = COM_WARMUP_S
 		staleHoldDtS = 0.0
+		armStaleHoldDtS[0] = 0.0
+		armStaleHoldDtS[1] = 0.0
+		armWarmupRemainingS[0] = 0.0
+		armWarmupRemainingS[1] = 0.0
 		lastTickNs = 0L
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
@@ -1975,11 +1996,15 @@ class OnlineTrackerPositionEstimator(
 		val head = skeleton.headTracker
 
 		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
+		val lUaReady = (lUa != null && !lUa.needReset && lUa.status.sendData)
+		val rUaReady = (rUa != null && !rUa.needReset && rUa.status.sendData)
 		hasWaist = hasSeparateWaist
-		hasLeftArm = (lUa != null)
-		hasRightArm = (rUa != null)
+		hasLeftArm = lUaReady
+		hasRightArm = rUaReady
 
-		// Never ingest unmounted/unreset connected trackers into OnlineTrackerPositionEstimator
+		// Never ingest unmounted/unreset core trackers into OnlineTrackerPositionEstimator;
+		// optional upper-arm trackers are isolated per arm (lUaReady/rUaReady) so an unreset/disconnected
+		// arm degrades only its own edge without aborting torso/legs or the opposite arm.
 		if (!hasCleanReset ||
 			pelvis.needReset ||
 			(hasSeparateWaist && waist.needReset) ||
@@ -1987,9 +2012,7 @@ class OnlineTrackerPositionEstimator(
 			lTh.needReset ||
 			rTh.needReset ||
 			lSh.needReset ||
-			rSh.needReset ||
-			(lUa != null && lUa.needReset) ||
-			(rUa != null && rUa.needReset)
+			rSh.needReset
 		) {
 			return false
 		}
@@ -2003,7 +2026,7 @@ class OnlineTrackerPositionEstimator(
 			d
 		}
 
-		// Pack connected trackers (when WAIST absent, mirror pelvis into slot 1; absent arms get identity/0)
+		// Pack connected trackers (when WAIST absent, mirror pelvis into slot 1; absent/unreset arms get identity/0)
 		packTracker(0, pelvis, nowNs)
 		packTracker(1, if (hasSeparateWaist) waist else pelvis, nowNs)
 		packTracker(2, chest, nowNs)
@@ -2011,8 +2034,8 @@ class OnlineTrackerPositionEstimator(
 		packTracker(4, rTh, nowNs)
 		packTracker(5, lSh, nowNs)
 		packTracker(6, rSh, nowNs)
-		if (lUa != null) packTracker(7, lUa, nowNs) else packAbsentTracker(7)
-		if (rUa != null) packTracker(8, rUa, nowNs) else packAbsentTracker(8)
+		if (lUaReady) packTracker(7, lUa, nowNs) else packAbsentTracker(7)
+		if (rUaReady) packTracker(8, rUa, nowNs) else packAbsentTracker(8)
 
 		val hasPositionalHmd = (head != null && head.hasPosition && head.hasRotation)
 		var hmdAgeMs = if (hasPositionalHmd) {
@@ -2353,8 +2376,9 @@ class OnlineTrackerPositionEstimator(
 		) {
 			anyStale = true
 		}
+		val coreChCount = 7 * CHANNELS_PER_TRACKER
 		if (!anyStale) {
-			for (i in 0 until totalCh) {
+			for (i in 0 until coreChCount) {
 				if (!xNow[i].isFinite()) {
 					anyStale = true
 					break
@@ -2362,9 +2386,29 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 		if (!anyStale) {
-			for (t in 0 until NUM_TRACKERS) {
+			for (t in 0 until 7) {
 				if (!(agesMs[t] <= MAX_AGE_MS)) {
 					anyStale = true
+					break
+				}
+			}
+		}
+		var lArmFresh = hasLeftArm && (agesMs[7] <= MAX_AGE_MS)
+		if (lArmFresh) {
+			val base7 = 7 * CHANNELS_PER_TRACKER
+			for (i in base7 until base7 + CHANNELS_PER_TRACKER) {
+				if (!xNow[i].isFinite()) {
+					lArmFresh = false
+					break
+				}
+			}
+		}
+		var rArmFresh = hasRightArm && (agesMs[8] <= MAX_AGE_MS)
+		if (rArmFresh) {
+			val base8 = 8 * CHANNELS_PER_TRACKER
+			for (i in base8 until base8 + CHANNELS_PER_TRACKER) {
+				if (!xNow[i].isFinite()) {
+					rArmFresh = false
 					break
 				}
 			}
@@ -2440,44 +2484,7 @@ class OnlineTrackerPositionEstimator(
 		System.arraycopy(xNow, chBase + 3, comXNow, 6, 9)
 
 		if (resetFilter) {
-			System.arraycopy(xNow, 0, xPrev, 0, totalCh)
-			System.arraycopy(xNow, 0, y1, 0, totalCh)
-			System.arraycopy(xNow, 0, y2, 0, totalCh)
-			System.arraycopy(xNow, 0, y3, 0, totalCh)
-			System.arraycopy(xNow, 0, y4, 0, totalCh)
-			for (i in 0 until 3) {
-				val v = pHmdSvf[i]
-				phPrev[i] = v
-				py1[i] = v
-				py2[i] = v
-				py3[i] = v
-				py4[i] = v
-				ahF[i] = 0.0
-			}
-			System.arraycopy(comXNow, 0, comXPrev, 0, comChCount)
-			System.arraycopy(comXNow, 0, comY1, 0, comChCount)
-			System.arraycopy(comXNow, 0, comY2, 0, comChCount)
-			System.arraycopy(comXNow, 0, comY3, 0, comChCount)
-			System.arraycopy(comXNow, 0, comY4, 0, comChCount)
-			for (i in 0 until 3) {
-				comHp1[i] = comXNow[i]
-				comHp2[i] = 0.0
-			}
-			for (i in 3 until comChCount) {
-				comHp1[i] = 0.0
-				comHp2[i] = 0.0
-			}
-			aComCh.fill(0.0)
-			ahCom.fill(0.0)
-			kComCh.fill(0.0)
-			svfInitialized = true
-			svfValid = false
-			comValid = false
-			hasHmdVelAnchor = false
-			hmdSpdLatest = 0.0
-			hmdRotDegSLatest = 0.0
-			warmupRemainingS = if (isStaleGapReset) STALE_RECOVERY_WARMUP_S else RESET_WARMUP_S
-			comWarmupRemainingS = COM_WARMUP_S
+			resetSvfAndComState(isStaleGapReset)
 			return false
 		}
 
@@ -2487,7 +2494,7 @@ class OnlineTrackerPositionEstimator(
 		val a2 = 0.5 * a * a
 		val a3 = a2 * a / 3.0
 
-		for (i in 0 until totalCh) {
+		for (i in 0 until coreChCount) {
 			val xn = xNow[i]
 			val u = 0.5 * (xPrev[i] + xn)
 			xPrev[i] = xn
@@ -2500,6 +2507,8 @@ class OnlineTrackerPositionEstimator(
 			y3[i] = u + e * (e3 + a * e2 + a2 * e1)
 			y4[i] = u + e * (e4 + a * e3 + a2 * e2 + a3 * e1)
 		}
+		stepArmSvf4(0, lArmFresh, stepDt, a, e, a2, a3)
+		stepArmSvf4(1, rArmFresh, stepDt, a, e, a2, a3)
 
 		for (i in 0 until 3) {
 			val pn = pHmdSvf[i]
@@ -2517,51 +2526,25 @@ class OnlineTrackerPositionEstimator(
 		}
 
 		// Exact [0.25, 0.90] Hz CoM bandpass step (LP4 @ 0.90 Hz + HP2 @ 0.25 Hz, zero allocations)
-		val ac = COM_LP_WC * stepDt
-		val ec = exp(-ac)
-		val ac2 = 0.5 * ac * ac
-		val ac3 = ac2 * ac / 3.0
-		val eh = exp(-COM_HP_WC * stepDt)
-		val oneMinusEh = 1.0 - eh
-		for (i in 0 until comChCount) {
-			val xn = comXNow[i]
-			val u = 0.5 * (comXPrev[i] + xn)
-			comXPrev[i] = xn
-			val e1 = comY1[i] - u
-			val e2 = comY2[i] - u
-			val e3 = comY3[i] - u
-			val e4 = comY4[i] - u
-			val ny1 = u + ec * e1
-			val ny2 = u + ec * (e2 + ac * e1)
-			val ny3 = u + ec * (e3 + ac * e2 + ac2 * e1)
-			val ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
-			comY1[i] = ny1
-			comY2[i] = ny2
-			comY3[i] = ny3
-			comY4[i] = ny4
+		stepComBandpass(stepDt)
 
-			val hpIn = if (i < 3) ny4 else COM_LP_WC2 * (ny2 - 2.0 * ny3 + ny4)
-			val hp1 = eh * comHp1[i] + oneMinusEh * hpIn
-			val h1 = hpIn - hp1
-			val hp2 = eh * comHp2[i] + oneMinusEh * h1
-			comHp1[i] = hp1
-			comHp2[i] = hp2
-			val bp = h1 - hp2
-			when {
-				i < 3 -> aComCh[i] = bp
-				i < 6 -> ahCom[i - 3] = bp
-				else -> kComCh[i - 6] = bp
-			}
-		}
-
-		// Extract a_f and K_f
+		// Extract a_f and K_f (zero optional arm slot output when that arm is stale or recovering warmup)
+		var lArmUsable = lArmFresh && (armWarmupRemainingS[0] <= 0.0)
+		var rArmUsable = rArmFresh && (armWarmupRemainingS[1] <= 0.0)
 		for (t in 0 until NUM_TRACKERS) {
-			val base = t * CHANNELS_PER_TRACKER
 			val aOff = t * 3
+			val kOff = t * 9
+			if ((t == 7 && !lArmUsable) || (t == 8 && !rArmUsable)) {
+				aF[aOff + 0] = 0.0
+				aF[aOff + 1] = 0.0
+				aF[aOff + 2] = 0.0
+				for (m in 0 until 9) kF[kOff + m] = 0.0
+				continue
+			}
+			val base = t * CHANNELS_PER_TRACKER
 			aF[aOff + 0] = y4[base + 0]
 			aF[aOff + 1] = y4[base + 1]
 			aF[aOff + 2] = y4[base + 2]
-			val kOff = t * 9
 			for (m in 0 until 9) {
 				val c = base + 3 + m
 				kF[kOff + m] = WC2 * (y2[c] - 2.0 * y3[c] + y4[c])
@@ -2588,144 +2571,49 @@ class OnlineTrackerPositionEstimator(
 		// Upright + live-HMD guard for Gram accumulation (keeps SVF4 filter above always warm for AutoHeading!)
 		var uprightPostureOk = true
 		if (enforceLiveGuard) {
-			if (!hasHmdVelAnchor) {
-				setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
-				hmdSpdLatest = 0.0
-				hmdRotDegSLatest = 0.0
-			} else {
-				val dWin = elapsedS - hmdVelAnchorClockS
-				if (dWin >= 0.20) {
-					val dx = pHmdLatest[0] - hmdVelAnchorPos[0]
-					val dy = pHmdLatest[1] - hmdVelAnchorPos[1]
-					val dz = pHmdLatest[2] - hmdVelAnchorPos[2]
-					hmdSpdLatest = sqrt(dx * dx + dy * dy + dz * dz) / dWin
-					hmdRotDegSLatest = if (hasQHmd) {
-						IkMath.quatAngleDeg(
-							qhX,
-							qhY,
-							qhZ,
-							qhW,
-							hmdVelAnchorQ[0],
-							hmdVelAnchorQ[1],
-							hmdVelAnchorQ[2],
-							hmdVelAnchorQ[3],
-						) /
-							dWin
-					} else {
-						0.0
-					}
-					setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
-				}
-			}
-
-			val rHipY = rAdjLatest[0 * 9 + 4]
-			val rChY = rAdjLatest[2 * 9 + 4]
-			val rLthY = rAdjLatest[3 * 9 + 4]
-			val rRthY = rAdjLatest[4 * 9 + 4]
-			val rLshY = rAdjLatest[5 * 9 + 4]
-			val rRshY = rAdjLatest[6 * 9 + 4]
-			val hmdLive = (hmdAgeMs <= MAX_AGE_MS) && (hmdRotDegSLatest > 0.8 || hmdSpdLatest > 0.015)
-			val expectedEyeH = getExpectedEyeHeightM()
-			val phY = pHmdLatest[1]
-			val hmdPosValid = phY.isFinite() &&
-				(pHmdLatest[0] * pHmdLatest[0] + phY * phY + pHmdLatest[2] * pHmdLatest[2] > 1e-6) &&
-				(phY > 0.25 || hmdLive)
-			val strictUpright = (rHipY > 0.90 && rChY > 0.90 && rLthY > 0.88 && rRthY > 0.88 && rLshY > 0.80 && rRshY > 0.80)
-			val veryUpright = (rHipY > 0.92 && rChY > 0.92 && rLthY > 0.92 && rRthY > 0.92 && rLshY > 0.85 && rRshY > 0.85)
-
-			// Protected standing height reference (rate-invariant tau=15s EMA, immune to HMD-on-table collapse)
-			if (hmdLive && !externalHmdOffHead && hmdPosValid && veryUpright) {
-				if (yStandRefSamples < 50) {
-					yStandRef = if (yStandRefSamples == 0) phY else 0.9 * yStandRef + 0.1 * phY
-					yStandRefSamples++
-				} else if (phY >= yStandRef - 0.12 * expectedEyeH) {
-					val alpha = (1.0 - exp(-stepDt / 15.0)).coerceIn(0.0, 0.05)
-					yStandRef += alpha * (phY - yStandRef)
-				}
-			}
-
-			// Sustained step-shift re-anchor (e.g. mid-session +-50 cm floor jump while worn & upright)
-			if (yStandRefSamples >= 5) {
-				if (!hmdPosValid || !strictUpright || externalHmdOffHead || abs(phY - yStandRef) <= 0.12 * expectedEyeH) {
-					resetYStandStepCandidate()
-				} else if (!hmdLive) {
-					yStandStepFrozenS += stepDt
-					if (yStandStepFrozenS > 1.0) {
-						resetYStandStepCandidate()
-					}
-				} else {
-					yStandStepFrozenS = 0.0
-					if (veryUpright) {
-						if (yStandStepCount > 0 && abs(phY - yStandStepSumY / yStandStepCount) > 0.12) {
-							yStandStepDwellS = stepDt
-							yStandStepSumY = phY
-							yStandStepCount = 1
-						} else {
-							yStandStepDwellS += stepDt
-							yStandStepSumY += phY
-							yStandStepCount += 1
-						}
-						if (yStandStepDwellS >= 2.5 && yStandStepCount > 0) {
-							yStandRef = yStandStepSumY / yStandStepCount
-							yStandRefSamples = max(yStandRefSamples, 50)
-							resetYStandStepCandidate()
-						}
-					}
-				}
-			} else {
-				resetYStandStepCandidate()
-			}
-
-			if (externalE0Disturbed) {
-				e0DisturbCooldownS = E0_DISTURB_COOLDOWN_S
-			} else if (e0DisturbCooldownS > 0.0) {
-				e0DisturbCooldownS = max(0.0, e0DisturbCooldownS - stepDt)
-			}
-
-			val heightOk = (yStandRefSamples < 5) || (phY >= yStandRef - 0.16 * expectedEyeH)
-			val minUpperUp = min(min(rHipY, rChY), min(rLthY, rRthY))
-			val maxShinUp = max(rLshY, rRshY)
-			uprightPostureOk = heightOk && minUpperUp >= 0.65 && maxShinUp >= 0.45
-			if (!hmdLive) {
-				return true
-			}
-			if (!uprightPostureOk) {
-				val rWaistY = rAdjLatest[1 * 9 + 4]
-				val e0NeedsLearn = isEdgeSolved(0) &&
-					!edgeVerifying[0] &&
-					!edgeGreen[0]
-				val e0BendCrouchKneelOk = e0NeedsLearn &&
-					!externalHmdOffHead &&
-					!externalE0Disturbed &&
-					e0DisturbCooldownS <= 0.0 &&
-					rHipY >= 0.40 &&
-					rWaistY >= 0.35 &&
-					rChY >= 0.50 &&
-					(max(rLthY, rRthY) >= 0.65 || min(rLthY, rRthY) >= 0.35)
-				if (!e0BendCrouchKneelOk) {
-					return true
-				}
-			}
+			val guardMode = evaluateLiveUprightGuard(stepDt, hasQHmd, qhX, qhY, qhZ, qhW, hmdAgeMs)
+			if (guardMode == 0) return true
+			uprightPostureOk = (guardMode == 2)
 		}
 
-		// Outlier magnitude gates (packet age was already gated before stepping SVF4/CoM)
+		// Outlier magnitude gates (packet age was already gated before stepping SVF4/CoM;
+		// optional arm outliers isolate only that arm slot without aborting torso/legs).
 		for (t in 0 until NUM_TRACKERS) {
+			if ((t == 7 && !lArmUsable) || (t == 8 && !rArmUsable)) {
+				kFrob[t] = 0.0
+				continue
+			}
 			val aOff = t * 3
 			val aSq = aF[aOff] * aF[aOff] + aF[aOff + 1] * aF[aOff + 1] + aF[aOff + 2] * aF[aOff + 2]
-			if (!aSq.isFinite() || aSq > MAX_ACC_MPS2 * MAX_ACC_MPS2) return true
 			val kOff = t * 9
 			var kSq = 0.0
 			for (m in 0 until 9) {
 				val v = kF[kOff + m]
 				kSq += v * v
 			}
-			if (!kSq.isFinite() || kSq > MAX_K_FROB * MAX_K_FROB) return true
+			val badOutlier = !aSq.isFinite() ||
+				aSq > MAX_ACC_MPS2 * MAX_ACC_MPS2 ||
+				!kSq.isFinite() ||
+				kSq > MAX_K_FROB * MAX_K_FROB
+			if (badOutlier) {
+				if (t == 7) {
+					lArmUsable = false
+					kFrob[7] = 0.0
+					continue
+				} else if (t == 8) {
+					rArmUsable = false
+					kFrob[8] = 0.0
+					continue
+				}
+				return true
+			}
 			kFrob[t] = sqrt(kSq)
 		}
 
 		// Accumulate causal quiet rotational noise floor (||K_f||_F < 0.8) for online BCLS debiasing
 		if (uprightPostureOk && !allLockedNow) {
 			for (t in 0 until NUM_TRACKERS) {
+				if ((t == 7 && !lArmUsable) || (t == 8 && !rArmUsable)) continue
 				if (kFrob[t] < BCLS_QUIET_K_FROB_MAX) {
 					quietDt[t] += stepDt
 					val kOff = t * 9
@@ -2749,6 +2637,7 @@ class OnlineTrackerPositionEstimator(
 			val edgeIdx = ed.index
 			if (!uprightPostureOk && edgeIdx != 0) continue
 			if (!isEdgeSolved(edgeIdx)) continue
+			if ((edgeIdx == 6 && !lArmUsable) || (edgeIdx == 7 && !rArmUsable)) continue
 			val isReportedEdge = isEdgeActive(edgeIdx)
 			if (!isReportedEdge && allLockedNow && auxE8PostLockRemainingS <= 0.0) continue
 			val lockedEdge = edgeGreen[edgeIdx] && (edgeVerifiedLock[edgeIdx] || allLockedNow)
@@ -2778,119 +2667,7 @@ class OnlineTrackerPositionEstimator(
 
 			// Bout-local 2D yaw-invariant post-GREEN slip monitor & mounting verification
 			if (lockedEdge || edgeVerifying[edgeIdx]) {
-				if (lockedEdge && !isReportedEdge) continue
-				val y0 = aF[acOff + 0] - aF[apOff + 0]
-				val y1Raw = aF[acOff + 1] - aF[apOff + 1]
-				val y2Raw = aF[acOff + 2] - aF[apOff + 2]
-				val ySqRaw = y0 * y0 + y1Raw * y1Raw + y2Raw * y2Raw
-				if (ySqRaw >= VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 &&
-					(!lockedEdge || (elapsedS - slipLastBoutClockS[edgeIdx]) >= SLIP_BOUT_SEP_S)
-				) {
-					if (lockedEdge && slipExcS[edgeIdx] == 0.0) {
-						clearEdgeBoutStats(edgeIdx)
-					} else if (!lockedEdge && verExcS[edgeIdx] == 0.0) {
-						clearEdgeBoutStats(edgeIdx)
-					}
-					for (row in 0 until 3) {
-						val xpOff = row * 4
-						val kpRow = pOff + row * 3
-						val kcRow = cOff + row * 3
-						boutXp[xpOff + 0] = aF[apOff + row]
-						boutXp[xpOff + 1] = kF[kpRow + 0]
-						boutXp[xpOff + 2] = kF[kpRow + 1]
-						boutXp[xpOff + 3] = kF[kpRow + 2]
-						boutXc[xpOff + 0] = aF[acOff + row]
-						boutXc[xpOff + 1] = kF[kcRow + 0]
-						boutXc[xpOff + 2] = kF[kcRow + 1]
-						boutXc[xpOff + 3] = kF[kcRow + 2]
-					}
-					accumulateBoutStats(edgeIdx, stepDt)
-					if (lockedEdge) {
-						slipSumY2[edgeIdx] += stepDt * ySqRaw
-						slipExcS[edgeIdx] += stepDt
-						if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
-							slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
-							elapsedS >= verNextEigCheckS[edgeIdx]
-						) {
-							verNextEigCheckS[edgeIdx] = elapsedS + 1.0
-							if (evaluateBoutInnovation(edgeIdx, SLIP_BOUT_MIN_Y2, uCur)) {
-								val boutRelRms = boutLastRelRms
-								val boutDuM = boutLastDuM
-								slipSumY2[edgeIdx] = 0.0
-								slipExcS[edgeIdx] = 0.0
-								slipLastBoutClockS[edgeIdx] = elapsedS
-								val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
-									(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
-								if (slipBoutBad) {
-									slipBadBouts[edgeIdx]++
-									if (slipBadBouts[edgeIdx] >= SLIP_CONSECUTIVE_BOUTS) {
-										edgeSuspectedSlip[edgeIdx] = true
-										sessionLockedGreen = false
-										persistedAllGreen = false
-										slipBadBouts[edgeIdx] = 0
-										resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
-										nextSolveAtS = elapsedS + 1.0
-										LogManager.warning(
-											"[OnlineTrackerPositionEstimator] Strap slip suspected on ${ed.name} " +
-												"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
-										)
-										lastSnapshot = buildSnapshot()
-									}
-								} else {
-									slipBadBouts[edgeIdx] = 0
-								}
-							}
-						}
-					} else {
-						verSumY2[edgeIdx] += stepDt * ySqRaw
-						verExcS[edgeIdx] += stepDt
-						if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
-							verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
-							elapsedS >= verNextEigCheckS[edgeIdx]
-						) {
-							verNextEigCheckS[edgeIdx] = elapsedS + 1.0
-							if (evaluateBoutInnovation(edgeIdx, VERIFY_MIN_Y2, uCur)) {
-								val relRms = boutLastRelRms
-								val duMaxM = boutLastDuM
-								val verMinEig = boutLastMinEig
-								lastVerifyRelRms[edgeIdx] = relRms
-								lastVerifyDuM[edgeIdx] = duMaxM
-								lastVerifyMinEig[edgeIdx] = verMinEig
-								verSumY2[edgeIdx] = 0.0
-								verExcS[edgeIdx] = 0.0
-								val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
-									(relRms <= VERIFY_MAX_REL_RMS) &&
-									!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
-								if (verifyPassed) {
-									edgeVerifying[edgeIdx] = false
-									edgeVerifiedLock[edgeIdx] = true
-									edgeGreen[edgeIdx] = true
-									edgeSuspectedSlip[edgeIdx] = false
-									val eigReq = greenMinEigThresh(edgeIdx)
-									if (edgeMinEig[edgeIdx] < eigReq) edgeMinEig[edgeIdx] = eigReq
-									edgeStabCm[edgeIdx] = 0.0
-									if (isReportedEdge) {
-										LogManager.info(
-											"[OnlineTrackerPositionEstimator] Edge ${ed.name} verified unchanged " +
-												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
-										)
-									}
-								} else {
-									resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
-									if (isReportedEdge) {
-										LogManager.info(
-											"[OnlineTrackerPositionEstimator] Edge ${ed.name} strap movement detected " +
-												"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
-										)
-									}
-								}
-								if (isReportedEdge) {
-									lastSnapshot = buildSnapshot()
-								}
-							}
-						}
-					}
-				}
+				stepEdgeBoutSlipOrVerify(ed, edgeIdx, lockedEdge, isReportedEdge, pOff, cOff, apOff, acOff, uCur, stepDt)
 				continue
 			}
 
@@ -2982,6 +2759,411 @@ class OnlineTrackerPositionEstimator(
 			nextSolveAtS = elapsedS + 1.0
 		}
 		return true
+	}
+
+	private fun resetSvfAndComState(isStaleGapReset: Boolean) {
+		System.arraycopy(xNow, 0, xPrev, 0, totalCh)
+		System.arraycopy(xNow, 0, y1, 0, totalCh)
+		System.arraycopy(xNow, 0, y2, 0, totalCh)
+		System.arraycopy(xNow, 0, y3, 0, totalCh)
+		System.arraycopy(xNow, 0, y4, 0, totalCh)
+		for (i in 0 until 3) {
+			val v = pHmdSvf[i]
+			phPrev[i] = v
+			py1[i] = v
+			py2[i] = v
+			py3[i] = v
+			py4[i] = v
+			ahF[i] = 0.0
+		}
+		System.arraycopy(comXNow, 0, comXPrev, 0, comChCount)
+		System.arraycopy(comXNow, 0, comY1, 0, comChCount)
+		System.arraycopy(comXNow, 0, comY2, 0, comChCount)
+		System.arraycopy(comXNow, 0, comY3, 0, comChCount)
+		System.arraycopy(comXNow, 0, comY4, 0, comChCount)
+		for (i in 0 until 3) {
+			comHp1[i] = comXNow[i]
+			comHp2[i] = 0.0
+		}
+		for (i in 3 until comChCount) {
+			comHp1[i] = 0.0
+			comHp2[i] = 0.0
+		}
+		aComCh.fill(0.0)
+		ahCom.fill(0.0)
+		kComCh.fill(0.0)
+		svfInitialized = true
+		svfValid = false
+		comValid = false
+		hasHmdVelAnchor = false
+		hmdSpdLatest = 0.0
+		hmdRotDegSLatest = 0.0
+		warmupRemainingS = if (isStaleGapReset) STALE_RECOVERY_WARMUP_S else RESET_WARMUP_S
+		comWarmupRemainingS = COM_WARMUP_S
+		armStaleHoldDtS[0] = 0.0
+		armStaleHoldDtS[1] = 0.0
+		armWarmupRemainingS[0] = 0.0
+		armWarmupRemainingS[1] = 0.0
+	}
+
+	private fun stepArmSvf4(
+		armIdx: Int,
+		armFresh: Boolean,
+		stepDt: Double,
+		a: Double,
+		e: Double,
+		a2: Double,
+		a3: Double,
+	) {
+		val armSlot = 7 + armIdx
+		val base = armSlot * CHANNELS_PER_TRACKER
+		if (!armFresh) {
+			armStaleHoldDtS[armIdx] = min(MAX_DT_S + 1.0, armStaleHoldDtS[armIdx] + stepDt)
+			return
+		}
+		val holdDt = armStaleHoldDtS[armIdx]
+		armStaleHoldDtS[armIdx] = 0.0
+		val armDt = if (holdDt > 0.0) stepDt + holdDt else stepDt
+		if (holdDt > 0.0 && armDt > MAX_DT_S) {
+			System.arraycopy(xNow, base, xPrev, base, CHANNELS_PER_TRACKER)
+			System.arraycopy(xNow, base, y1, base, CHANNELS_PER_TRACKER)
+			System.arraycopy(xNow, base, y2, base, CHANNELS_PER_TRACKER)
+			System.arraycopy(xNow, base, y3, base, CHANNELS_PER_TRACKER)
+			System.arraycopy(xNow, base, y4, base, CHANNELS_PER_TRACKER)
+			armWarmupRemainingS[armIdx] = STALE_RECOVERY_WARMUP_S
+			return
+		}
+		val aa: Double
+		val ee: Double
+		val aa2: Double
+		val aa3: Double
+		if (holdDt > 0.0) {
+			aa = WC * armDt
+			ee = exp(-aa)
+			aa2 = 0.5 * aa * aa
+			aa3 = aa2 * aa / 3.0
+		} else {
+			aa = a
+			ee = e
+			aa2 = a2
+			aa3 = a3
+		}
+		for (i in base until base + CHANNELS_PER_TRACKER) {
+			val xn = xNow[i]
+			val u = 0.5 * (xPrev[i] + xn)
+			xPrev[i] = xn
+			val e1 = y1[i] - u
+			val e2 = y2[i] - u
+			val e3 = y3[i] - u
+			val e4 = y4[i] - u
+			y1[i] = u + ee * e1
+			y2[i] = u + ee * (e2 + aa * e1)
+			y3[i] = u + ee * (e3 + aa * e2 + aa2 * e1)
+			y4[i] = u + ee * (e4 + aa * e3 + aa2 * e2 + aa3 * e1)
+		}
+		if (armWarmupRemainingS[armIdx] > 0.0) {
+			armWarmupRemainingS[armIdx] = max(0.0, armWarmupRemainingS[armIdx] - stepDt)
+		}
+	}
+
+	private fun stepComBandpass(stepDt: Double) {
+		val ac = COM_LP_WC * stepDt
+		val ec = exp(-ac)
+		val ac2 = 0.5 * ac * ac
+		val ac3 = ac2 * ac / 3.0
+		val eh = exp(-COM_HP_WC * stepDt)
+		val oneMinusEh = 1.0 - eh
+		for (i in 0 until comChCount) {
+			val xn = comXNow[i]
+			val u = 0.5 * (comXPrev[i] + xn)
+			comXPrev[i] = xn
+			val e1 = comY1[i] - u
+			val e2 = comY2[i] - u
+			val e3 = comY3[i] - u
+			val e4 = comY4[i] - u
+			val ny1 = u + ec * e1
+			val ny2 = u + ec * (e2 + ac * e1)
+			val ny3 = u + ec * (e3 + ac * e2 + ac2 * e1)
+			val ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
+			comY1[i] = ny1
+			comY2[i] = ny2
+			comY3[i] = ny3
+			comY4[i] = ny4
+
+			val hpIn = if (i < 3) ny4 else COM_LP_WC2 * (ny2 - 2.0 * ny3 + ny4)
+			val hp1 = eh * comHp1[i] + oneMinusEh * hpIn
+			val h1 = hpIn - hp1
+			val hp2 = eh * comHp2[i] + oneMinusEh * h1
+			comHp1[i] = hp1
+			comHp2[i] = hp2
+			val bp = h1 - hp2
+			when {
+				i < 3 -> aComCh[i] = bp
+				i < 6 -> ahCom[i - 3] = bp
+				else -> kComCh[i - 6] = bp
+			}
+		}
+	}
+
+	/**
+	 * Evaluates live HMD motion, protected standing height reference, and upright posture gate.
+	 * Returns `0` to skip Gram updates on this tick, `1` for non-upright E0-only learning,
+	 * or `2` for full upright posture learning.
+	 */
+	private fun evaluateLiveUprightGuard(
+		stepDt: Double,
+		hasQHmd: Boolean,
+		qhX: Double,
+		qhY: Double,
+		qhZ: Double,
+		qhW: Double,
+		hmdAgeMs: Double,
+	): Int {
+		if (!hasHmdVelAnchor) {
+			setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
+			hmdSpdLatest = 0.0
+			hmdRotDegSLatest = 0.0
+		} else {
+			val dWin = elapsedS - hmdVelAnchorClockS
+			if (dWin >= 0.20) {
+				val dx = pHmdLatest[0] - hmdVelAnchorPos[0]
+				val dy = pHmdLatest[1] - hmdVelAnchorPos[1]
+				val dz = pHmdLatest[2] - hmdVelAnchorPos[2]
+				hmdSpdLatest = sqrt(dx * dx + dy * dy + dz * dz) / dWin
+				hmdRotDegSLatest = if (hasQHmd) {
+					IkMath.quatAngleDeg(
+						qhX,
+						qhY,
+						qhZ,
+						qhW,
+						hmdVelAnchorQ[0],
+						hmdVelAnchorQ[1],
+						hmdVelAnchorQ[2],
+						hmdVelAnchorQ[3],
+					) /
+						dWin
+				} else {
+					0.0
+				}
+				setHmdVelAnchor(hasQHmd, qhX, qhY, qhZ, qhW)
+			}
+		}
+
+		val rHipY = rAdjLatest[0 * 9 + 4]
+		val rChY = rAdjLatest[2 * 9 + 4]
+		val rLthY = rAdjLatest[3 * 9 + 4]
+		val rRthY = rAdjLatest[4 * 9 + 4]
+		val rLshY = rAdjLatest[5 * 9 + 4]
+		val rRshY = rAdjLatest[6 * 9 + 4]
+		val hmdLive = (hmdAgeMs <= MAX_AGE_MS) && (hmdRotDegSLatest > 0.8 || hmdSpdLatest > 0.015)
+		val expectedEyeH = getExpectedEyeHeightM()
+		val phY = pHmdLatest[1]
+		val hmdPosValid = phY.isFinite() &&
+			(pHmdLatest[0] * pHmdLatest[0] + phY * phY + pHmdLatest[2] * pHmdLatest[2] > 1e-6) &&
+			(phY > 0.25 || hmdLive)
+		val strictUpright = (rHipY > 0.90 && rChY > 0.90 && rLthY > 0.88 && rRthY > 0.88 && rLshY > 0.80 && rRshY > 0.80)
+		val veryUpright = (rHipY > 0.92 && rChY > 0.92 && rLthY > 0.92 && rRthY > 0.92 && rLshY > 0.85 && rRshY > 0.85)
+
+		// Protected standing height reference (rate-invariant tau=15s EMA, immune to HMD-on-table collapse)
+		if (hmdLive && !externalHmdOffHead && hmdPosValid && veryUpright) {
+			if (yStandRefSamples < 50) {
+				yStandRef = if (yStandRefSamples == 0) phY else 0.9 * yStandRef + 0.1 * phY
+				yStandRefSamples++
+			} else if (phY >= yStandRef - 0.12 * expectedEyeH) {
+				val alpha = (1.0 - exp(-stepDt / 15.0)).coerceIn(0.0, 0.05)
+				yStandRef += alpha * (phY - yStandRef)
+			}
+		}
+
+		// Sustained step-shift re-anchor (e.g. mid-session +-50 cm floor jump while worn & upright)
+		if (yStandRefSamples >= 5) {
+			if (!hmdPosValid || !strictUpright || externalHmdOffHead || abs(phY - yStandRef) <= 0.12 * expectedEyeH) {
+				resetYStandStepCandidate()
+			} else if (!hmdLive) {
+				yStandStepFrozenS += stepDt
+				if (yStandStepFrozenS > 1.0) {
+					resetYStandStepCandidate()
+				}
+			} else {
+				yStandStepFrozenS = 0.0
+				if (veryUpright) {
+					if (yStandStepCount > 0 && abs(phY - yStandStepSumY / yStandStepCount) > 0.12) {
+						yStandStepDwellS = stepDt
+						yStandStepSumY = phY
+						yStandStepCount = 1
+					} else {
+						yStandStepDwellS += stepDt
+						yStandStepSumY += phY
+						yStandStepCount += 1
+					}
+					if (yStandStepDwellS >= 2.5 && yStandStepCount > 0) {
+						yStandRef = yStandStepSumY / yStandStepCount
+						yStandRefSamples = max(yStandRefSamples, 50)
+						resetYStandStepCandidate()
+					}
+				}
+			}
+		} else {
+			resetYStandStepCandidate()
+		}
+
+		if (externalE0Disturbed) {
+			e0DisturbCooldownS = E0_DISTURB_COOLDOWN_S
+		} else if (e0DisturbCooldownS > 0.0) {
+			e0DisturbCooldownS = max(0.0, e0DisturbCooldownS - stepDt)
+		}
+
+		val heightOk = (yStandRefSamples < 5) || (phY >= yStandRef - 0.16 * expectedEyeH)
+		val minUpperUp = min(min(rHipY, rChY), min(rLthY, rRthY))
+		val maxShinUp = max(rLshY, rRshY)
+		val uprightPostureOk = heightOk && minUpperUp >= 0.65 && maxShinUp >= 0.45
+		if (!hmdLive) {
+			return 0
+		}
+		if (!uprightPostureOk) {
+			val rWaistY = rAdjLatest[1 * 9 + 4]
+			val e0NeedsLearn = isEdgeSolved(0) &&
+				!edgeVerifying[0] &&
+				!edgeGreen[0]
+			val e0BendCrouchKneelOk = e0NeedsLearn &&
+				!externalHmdOffHead &&
+				!externalE0Disturbed &&
+				e0DisturbCooldownS <= 0.0 &&
+				rHipY >= 0.40 &&
+				rWaistY >= 0.35 &&
+				rChY >= 0.50 &&
+				(max(rLthY, rRthY) >= 0.65 || min(rLthY, rRthY) >= 0.35)
+			return if (e0BendCrouchKneelOk) 1 else 0
+		}
+		return 2
+	}
+
+	private fun stepEdgeBoutSlipOrVerify(
+		ed: EdgeDef,
+		edgeIdx: Int,
+		lockedEdge: Boolean,
+		isReportedEdge: Boolean,
+		pOff: Int,
+		cOff: Int,
+		apOff: Int,
+		acOff: Int,
+		uCur: DoubleArray,
+		stepDt: Double,
+	) {
+		if (lockedEdge && !isReportedEdge) return
+		val y0 = aF[acOff + 0] - aF[apOff + 0]
+		val y1Raw = aF[acOff + 1] - aF[apOff + 1]
+		val y2Raw = aF[acOff + 2] - aF[apOff + 2]
+		val ySqRaw = y0 * y0 + y1Raw * y1Raw + y2Raw * y2Raw
+		if (ySqRaw < VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2 ||
+			(lockedEdge && (elapsedS - slipLastBoutClockS[edgeIdx]) < SLIP_BOUT_SEP_S)
+		) {
+			return
+		}
+		if (lockedEdge && slipExcS[edgeIdx] == 0.0) {
+			clearEdgeBoutStats(edgeIdx)
+		} else if (!lockedEdge && verExcS[edgeIdx] == 0.0) {
+			clearEdgeBoutStats(edgeIdx)
+		}
+		for (row in 0 until 3) {
+			val xpOff = row * 4
+			val kpRow = pOff + row * 3
+			val kcRow = cOff + row * 3
+			boutXp[xpOff + 0] = aF[apOff + row]
+			boutXp[xpOff + 1] = kF[kpRow + 0]
+			boutXp[xpOff + 2] = kF[kpRow + 1]
+			boutXp[xpOff + 3] = kF[kpRow + 2]
+			boutXc[xpOff + 0] = aF[acOff + row]
+			boutXc[xpOff + 1] = kF[kcRow + 0]
+			boutXc[xpOff + 2] = kF[kcRow + 1]
+			boutXc[xpOff + 3] = kF[kcRow + 2]
+		}
+		accumulateBoutStats(edgeIdx, stepDt)
+		if (lockedEdge) {
+			slipSumY2[edgeIdx] += stepDt * ySqRaw
+			slipExcS[edgeIdx] += stepDt
+			if (slipExcS[edgeIdx] >= SLIP_BOUT_EXC_S &&
+				slipSumY2[edgeIdx] >= SLIP_BOUT_MIN_Y2 &&
+				elapsedS >= verNextEigCheckS[edgeIdx]
+			) {
+				verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+				if (evaluateBoutInnovation(edgeIdx, SLIP_BOUT_MIN_Y2, uCur)) {
+					val boutRelRms = boutLastRelRms
+					val boutDuM = boutLastDuM
+					slipSumY2[edgeIdx] = 0.0
+					slipExcS[edgeIdx] = 0.0
+					slipLastBoutClockS[edgeIdx] = elapsedS
+					val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
+						(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
+					if (slipBoutBad) {
+						slipBadBouts[edgeIdx]++
+						if (slipBadBouts[edgeIdx] >= SLIP_CONSECUTIVE_BOUTS) {
+							edgeSuspectedSlip[edgeIdx] = true
+							sessionLockedGreen = false
+							persistedAllGreen = false
+							slipBadBouts[edgeIdx] = 0
+							resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
+							nextSolveAtS = elapsedS + 1.0
+							LogManager.warning(
+								"[OnlineTrackerPositionEstimator] Strap slip suspected on ${ed.name} " +
+									"(2 consecutive bouts relRms=${"%.3f".format(boutRelRms)}, du=${"%.1f".format(boutDuM * 100.0)} cm); re-learning from nominal",
+							)
+							lastSnapshot = buildSnapshot()
+						}
+					} else {
+						slipBadBouts[edgeIdx] = 0
+					}
+				}
+			}
+		} else {
+			verSumY2[edgeIdx] += stepDt * ySqRaw
+			verExcS[edgeIdx] += stepDt
+			if (verExcS[edgeIdx] >= VERIFY_MIN_EXC_S &&
+				verSumY2[edgeIdx] >= VERIFY_MIN_Y2 &&
+				elapsedS >= verNextEigCheckS[edgeIdx]
+			) {
+				verNextEigCheckS[edgeIdx] = elapsedS + 1.0
+				if (evaluateBoutInnovation(edgeIdx, VERIFY_MIN_Y2, uCur)) {
+					val relRms = boutLastRelRms
+					val duMaxM = boutLastDuM
+					val verMinEig = boutLastMinEig
+					lastVerifyRelRms[edgeIdx] = relRms
+					lastVerifyDuM[edgeIdx] = duMaxM
+					lastVerifyMinEig[edgeIdx] = verMinEig
+					verSumY2[edgeIdx] = 0.0
+					verExcS[edgeIdx] = 0.0
+					val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
+						(relRms <= VERIFY_MAX_REL_RMS) &&
+						!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
+					if (verifyPassed) {
+						edgeVerifying[edgeIdx] = false
+						edgeVerifiedLock[edgeIdx] = true
+						edgeGreen[edgeIdx] = true
+						edgeSuspectedSlip[edgeIdx] = false
+						val eigReq = greenMinEigThresh(edgeIdx)
+						if (edgeMinEig[edgeIdx] < eigReq) edgeMinEig[edgeIdx] = eigReq
+						edgeStabCm[edgeIdx] = 0.0
+						if (isReportedEdge) {
+							LogManager.info(
+								"[OnlineTrackerPositionEstimator] Edge ${ed.name} verified unchanged " +
+									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)})",
+							)
+						}
+					} else {
+						resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
+						if (isReportedEdge) {
+							LogManager.info(
+								"[OnlineTrackerPositionEstimator] Edge ${ed.name} strap movement detected " +
+									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
+							)
+						}
+					}
+					if (isReportedEdge) {
+						lastSnapshot = buildSnapshot()
+					}
+				}
+			}
+		}
 	}
 
 	/** Solves active and auxiliary edges via zero-alloc in-place Cholesky & cyclic Jacobi and updates GREEN flags. */

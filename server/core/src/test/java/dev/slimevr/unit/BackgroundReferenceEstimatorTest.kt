@@ -462,10 +462,10 @@ class BackgroundReferenceEstimatorTest {
 						uaPitch = -0.05 * sin(w2 * t)
 						uaRoll = sgn * 0.05 * cos(w1 * t)
 					} else {
-						// Large 3D arm tilt (35..65 deg)
+						// Large 3D arm tilt (35..70 deg) sweeping across medial/lateral elevation
 						uaYaw = 0.40 * sin(w1 * t + 0.5 * armIdx)
-						uaPitch = -0.75 - 0.35 * sin(w2 * t)
-						uaRoll = sgn * (0.45 + 0.30 * cos(w1 * t))
+						uaPitch = -0.65 - 0.55 * sin(w2 * t)
+						uaRoll = sgn * (0.35 + 0.50 * cos(w1 * t))
 					}
 					eulerYxzToMat3(uaYaw, uaPitch, uaRoll, rTrue[slot])
 
@@ -486,11 +486,11 @@ class BackgroundReferenceEstimatorTest {
 					val dst = if (armIdx == 0) pLeftHand else pRightHand
 					when (armMode) {
 						1 -> {
-							// Bent elbow (~90 deg forward + varying elevation/azimuth -> strong unimodal sphere closure)
+							// Bent elbow (~70..115 deg flexion + medial-to-lateral azimuth sweeps -> breaks (d_eff, psi) ridge)
 							val faLoc = doubleArrayOf(
-								sgn * 0.25 * sin(w2 * t),
-								0.15 * cos(w1 * t),
-								-0.95,
+								sgn * 0.65 * sin(0.55 * w2 * t),
+								0.35 * cos(0.70 * w1 * t),
+								-0.75,
 							)
 							val fn = sqrt(faLoc[0] * faLoc[0] + faLoc[1] * faLoc[1] + faLoc[2] * faLoc[2])
 							faLoc[0] /= fn
@@ -1061,7 +1061,8 @@ class BackgroundReferenceEstimatorTest {
 		val rig = SyntheticRig()
 		rig.psiDriftDeg[7] = 28.0
 		rig.psiDriftDeg[8] = -24.0
-		feedSyntheticDuration(est, rig, tStartS = 0.0, durationS = 35.0, dtS = 0.02, mode = 0, armMode = 1)
+		// 65 s (~9 independent 8 s bins at ref_v3_1 tau_corr=8 s, sigma_geom=0.04 m) meets strict G8 sig_loc <= 10 deg on cold rc=0
+		feedSyntheticDuration(est, rig, tStartS = 0.0, durationS = 65.0, dtS = 0.02, mode = 0, armMode = 1)
 		assertTrue(est.solveOnceForTest(paced = false), "Fix B positive rc=0 solve must succeed")
 		val res = est.getLatestResult()
 		val diag = est.getLastDiagSummary()
@@ -4212,5 +4213,150 @@ class BackgroundReferenceEstimatorTest {
 		} finally {
 			est.releaseBuffers()
 		}
+	}
+
+	@Test
+	fun testPerArmControllerBgFusionHandoffHoldAndSuppression() {
+		val strap = OnlineTrackerPositionEstimator()
+		val ah = AutoHeadingRecovery(strap)
+		ah.setEnabledState(true)
+		ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = true)
+
+		// Seed initial online applied yaw (like Equalize W2: L_UA = -20.0 deg, R_UA = +10.0 deg, CHEST = +5.0 deg)
+		val seedYaw = DoubleArray(9)
+		seedYaw[IkDefaults.IMU_CHEST] = 5.0
+		seedYaw[IkDefaults.IMU_L_UA] = -20.0
+		seedYaw[IkDefaults.IMU_R_UA] = 10.0
+		ah.setAppliedYawDegForTest(seedYaw)
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 0.0 })
+
+		val bgRes = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			valid = true
+			solveSeq = 1L
+			rc = ah.currentRc
+			mountEpoch = strap.currentMountEpoch
+			tPubSec = 100.0
+			tSolveSec = 105.0
+			hasLeftArm = true
+			hasRightArm = true
+			for (k in 0 until 7) {
+				psiBgDeg[k] = 25.0
+				sigmaBgDeg[k] = 2.0
+				obsState[k] = BackgroundReferenceEstimator.OBS_OBSERVED
+				lsPub9x9[k * 9 + k] = 4000.0
+			}
+			// Only L_UA (bit 0) is controller-active; R_UA stays unanchored pure-IMU; minEigBg[6,7] = 0.0!
+			armCtrlActiveMask = 1
+			psiBgDeg[IkDefaults.IMU_L_UA] = -22.0
+			sigmaBgDeg[IkDefaults.IMU_L_UA] = 4.5
+			obsState[IkDefaults.IMU_L_UA] = BackgroundReferenceEstimator.OBS_OBSERVED
+			lsPub9x9[IkDefaults.IMU_L_UA * 9 + IkDefaults.IMU_L_UA] = 160.0
+			psiBgDeg[IkDefaults.IMU_R_UA] = 30.0
+			sigmaBgDeg[IkDefaults.IMU_R_UA] = 90.0
+			obsState[IkDefaults.IMU_R_UA] = BackgroundReferenceEstimator.OBS_UNOBSERVABLE
+			for (e in 0 until 6) minEigBg[e] = 50.0
+			minEigBg[6] = 0.0
+			minEigBg[7] = 0.0
+			minEigBg[8] = 50.0
+		}
+
+		// 1. Standing (svfBandOk=false, like 023041 Equalize W2) + high svfNodeInfo[7]=500:
+		//    - L_UA anchors with bumpless conservation handoff (0.000 deg pose step)
+		//    - Body slots 0..6 stay strictly 0.000000 deg HOLD
+		//    - R_UA stays unanchored & untouched
+		val sni = DoubleArray(9) { 500.0 }
+		ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
+		val dtS = 0.02
+		val beforeL = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		assertTrue(ah.stepBackgroundHeadingFusion(bgRes, nowSec = 100.0, dtS = dtS), "L_UA controller fusion must step while standing (svfBandOk=false)")
+		val afterFirstTickL = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		assertTrue(abs(afterFirstTickL - beforeL) <= 0.02, "Bumpless conservation handoff must have zero pose jump, got $beforeL -> $afterFirstTickL")
+		assertEquals(0.0, ah.getOnlineAppliedYawDegCopyForTest()[IkDefaults.IMU_L_UA], 1e-12, "Conservation handoff must zero onlineAppliedYawDeg[L_UA]")
+		assertTrue(ah.isArmCtrlAnchoredForTest(0), "L_UA must be marked armCtrlAnchored")
+		assertFalse(ah.isArmCtrlAnchoredForTest(1), "R_UA must remain unanchored (independent)")
+		assertEquals(5.0, ah.getAppliedYawDeg(IkDefaults.IMU_CHEST), 0.0, "Standing holdGate must hold CHEST at 0.000000 deg bleed")
+		assertEquals(10.0, ah.getAppliedYawDeg(IkDefaults.IMU_R_UA), 0.0, "Unanchored R_UA must stay untouched by L_UA controller fusion")
+
+		// 2. Upright standing (svfBandOk=false) + sideways gaze (bgSidewaysGazeActive=true):
+		//    L_UA converges cleanly to 100% of -22.0 deg (bgLiveDiag[7]=0 -> zero 20-25% shrink!), while CHEST holds!
+		ah.setCouplingForBgTest(
+			svfBandOk = false,
+			pausedPosture = false,
+			svfNodeInfo9 = sni,
+			uprightFrac = 1.0,
+			seated = false,
+			sidewaysGaze = true,
+			liveSidewaysGaze = true,
+		)
+		for (step in 1 until 600) {
+			assertTrue(ah.stepBackgroundHeadingFusion(bgRes, nowSec = 100.0 + step * dtS, dtS = dtS))
+		}
+		assertEquals(-22.0, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.15, "bgLiveDiag[7]=0 must converge to full psiBgDeg=-22.0 deg during sideways gaze")
+		assertEquals(5.0, ah.getAppliedYawDeg(IkDefaults.IMU_CHEST), 0.0, "Sideways gaze holdGate must keep CHEST at 0.000000 deg bleed")
+
+		// 2b. KPI-7 non_upright_hold posture gate: seated (wasInSeatedMode=true) AND kneeling/lying (pausedPosture=true / !liveUprightNow)
+		//     must HOLD bgDeltaDeg[7..8] at exact 0.000000 deg bleed while preserving armCtrlAnchored!
+		val bgShiftNonUp = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			copyFrom(bgRes)
+			solveSeq = 10L
+			psiBgDeg[IkDefaults.IMU_L_UA] = -40.0
+		}
+		val lBeforeSeated = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		val bgBeforeSeated = ah.getBgDeltaDegCopyForTest()[IkDefaults.IMU_L_UA]
+		ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = true)
+		for (step in 0 until 150) {
+			assertFalse(
+				ah.stepBackgroundHeadingFusion(bgShiftNonUp, nowSec = 112.0 + step * dtS, dtS = dtS),
+				"Seated mode must HOLD controller arm bg fusion (KPI-7 non_upright_hold)",
+			)
+		}
+		assertEquals(bgBeforeSeated, ah.getBgDeltaDegCopyForTest()[IkDefaults.IMU_L_UA], 0.0, "Seated mode must have 0.000000 deg bgDelta bleed on L_UA")
+		assertEquals(lBeforeSeated, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "Seated mode must hold applied L_UA at 0.000000 deg bleed")
+		assertTrue(ah.isArmCtrlAnchoredForTest(0), "Seated posture HOLD must preserve armCtrlAnchored[0]")
+
+		ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = true, svfNodeInfo9 = sni, uprightFrac = 0.0, seated = false)
+		for (step in 0 until 150) {
+			assertFalse(
+				ah.stepBackgroundHeadingFusion(bgShiftNonUp, nowSec = 115.0 + step * dtS, dtS = dtS),
+				"Non-upright posture (!liveUprightNow / pausedPosture) must HOLD controller arm bg fusion",
+			)
+		}
+		assertEquals(bgBeforeSeated, ah.getBgDeltaDegCopyForTest()[IkDefaults.IMU_L_UA], 0.0, "Non-upright posture must have 0.000000 deg bgDelta bleed on L_UA")
+		assertTrue(ah.isArmCtrlAnchoredForTest(0), "Non-upright posture HOLD must preserve armCtrlAnchored[0]")
+
+		// 3. Walking (svfBandOk=true): online MHE target=0.0 must be SUPPRESSED on anchored L_UA, while unanchored R_UA still responds!
+		ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
+		val lBeforeWalk = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		val rBeforeWalk = ah.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+		for (step in 0 until 200) {
+			ah.stepMheDtForTest(dtS)
+			assertTrue(ah.stepBackgroundHeadingFusion(bgRes, nowSec = 118.0 + step * dtS, dtS = dtS))
+		}
+		assertEquals(0.0, ah.getOnlineAppliedYawDegCopyForTest()[IkDefaults.IMU_L_UA], 1e-12, "Anchored L_UA must suppress online MHE fight")
+		assertEquals(-22.0, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.10, "Anchored L_UA must hold -22.0 deg during walking with sni=500")
+		assertTrue(ah.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rBeforeWalk - 1.0, "Unanchored R_UA must continue pure-IMU MHE toward 0.0 deg")
+		assertTrue(abs(lBeforeWalk - ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)) < 0.25)
+
+		// 4. Temporary controller drop (armCtrlActiveMask 1 -> 0): L_UA must HOLD with 0.000000 deg bleed!
+		val bgDrop = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			copyFrom(bgRes)
+			solveSeq = 2L
+			armCtrlActiveMask = 0
+			psiBgDeg[IkDefaults.IMU_L_UA] = 40.0
+			lsPub9x9[IkDefaults.IMU_L_UA * 9 + IkDefaults.IMU_L_UA] = 0.0
+			obsState[IkDefaults.IMU_L_UA] = BackgroundReferenceEstimator.OBS_UNOBSERVABLE
+		}
+		val lHeld = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 35.0 })
+		for (step in 0 until 200) {
+			ah.stepMheDtForTest(dtS)
+			ah.stepBackgroundHeadingFusion(bgDrop, nowSec = 122.0 + step * dtS, dtS = dtS)
+		}
+		assertEquals(lHeld, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "Dropped controller on anchored L_UA must HOLD at 0.000000 deg bleed")
+
+		// 5. onYawReset() clears armCtrlAnchored and rejects stale rc
+		ah.onYawReset()
+		assertFalse(ah.isArmCtrlAnchoredForTest(0), "onYawReset must clear armCtrlAnchored[0]")
+		assertFalse(ah.stepBackgroundHeadingFusion(bgRes, nowSec = 126.0, dtS = dtS), "Stale rc must be rejected after onYawReset")
 	}
 }

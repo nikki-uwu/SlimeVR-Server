@@ -1512,23 +1512,34 @@ class AnalyticalSmoothSpineTest {
 			assertEquals(0.0, ah.getTargetSafeDegForTest()[k], 0.0)
 			assertEquals(0.0, ah.getAppliedYawDegCopy()[k], 0.0)
 		}
-		// Verify stale-packet Wi-Fi dropout guard (ageMs > 50 ms skips 5 Hz / 25 Hz ingestion cleanly)
+		// Verify stale-packet Wi-Fi dropout guard:
+		// (a) stale CORE tracker (> 50 ms) skips global 5 Hz / 25 Hz ingestion cleanly;
+		// (b) stale OPTIONAL arm tracker (> 50 ms) degrades only that arm while torso/legs continue ingesting.
 		val (skelWifi, tWifi) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
 		skelWifi.ikHeadingManager.trackerPositionEstimator.onMountingOrFullReset(skelWifi)
 		for (tr in tWifi.values) tr.needReset = false
 		val ahWifi = skelWifi.ikHeadingManager.autoHeading
-		// Stamp LEFT_UPPER_ARM, wait 65 ms (> 50 ms MAX_PACKET_AGE_MS), then stamp all other 9 trackers
+		// (a) Stamp core LEFT_UPPER_LEG, wait 65 ms (> 50 ms MAX_PACKET_AGE_MS), then stamp all other trackers
+		tWifi[TrackerPosition.LEFT_UPPER_LEG]!!.dataTick()
+		Thread.sleep(65L)
+		for ((pos, tr) in tWifi) {
+			if (pos != TrackerPosition.LEFT_UPPER_LEG) tr.dataTick()
+		}
+		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
+		assertEquals(0, ahWifi.getRing5CountForTest(), "Stale frozen core tracker (> 50 ms) must be skipped from AutoHeading ring!")
+		// (b) Stamp optional LEFT_UPPER_ARM, wait 65 ms, then stamp all other trackers -> core ingestion still succeeds!
 		tWifi[TrackerPosition.LEFT_UPPER_ARM]!!.dataTick()
 		Thread.sleep(65L)
 		for ((pos, tr) in tWifi) {
 			if (pos != TrackerPosition.LEFT_UPPER_ARM) tr.dataTick()
 		}
 		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
-		assertEquals(0, ahWifi.getRing5CountForTest(), "Stale frozen tracker (> 50 ms) must be skipped from AutoHeading ring!")
-		// Once fresh again (<= 50 ms), frame is ingested cleanly
+		assertEquals(1, ahWifi.getRing5CountForTest(), "Stale optional arm tracker (> 50 ms) must not stall core AutoHeading ring ingestion")
+		// (c) Wait 205 ms (>= 195 ms 5 Hz cadence), refresh all trackers -> ring ingests cleanly
+		Thread.sleep(205L)
 		for (tr in tWifi.values) tr.dataTick()
 		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
-		assertEquals(1, ahWifi.getRing5CountForTest(), "Fresh trackers (<= 50 ms) must ingest into AutoHeading ring")
+		assertEquals(2, ahWifi.getRing5CountForTest(), "Fresh trackers (<= 50 ms) must continue ingesting into AutoHeading ring")
 	}
 
 	@Test

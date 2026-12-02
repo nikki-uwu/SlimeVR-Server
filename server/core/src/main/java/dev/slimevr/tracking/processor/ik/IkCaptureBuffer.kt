@@ -288,7 +288,7 @@ internal class HandFallbackCache {
 		if (lHand == null || rHand == null) {
 			val fbList = skeleton.highRateRecorder.fallbackTrackersOverride
 			if (fbList != null) {
-				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, allTrackersOverride = fbList)
+				if (lHand == null) lHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, exclude = rHand, allTrackersOverride = fbList)
 				if (rHand == null) rHand = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand, allTrackersOverride = fbList)
 			} else {
 				if (cachedFallbackL?.status?.sendData != true) cachedFallbackL = null
@@ -296,7 +296,7 @@ internal class HandFallbackCache {
 				if (!hasCtrlLookup || (nowNs - lastCtrlLookupNs) >= FALLBACK_LOOKUP_INTERVAL_NS) {
 					lastCtrlLookupNs = nowNs
 					hasCtrlLookup = true
-					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true)
+					if (lHand == null) cachedFallbackL = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, exclude = rHand)
 					if (rHand == null) cachedFallbackR = HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = lHand ?: cachedFallbackL)
 				}
 				if (lHand == null) lHand = cachedFallbackL

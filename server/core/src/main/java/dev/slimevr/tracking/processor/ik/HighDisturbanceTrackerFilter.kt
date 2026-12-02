@@ -3092,26 +3092,40 @@ class HighDisturbanceTrackerFilter {
 			}
 		}
 
-		// 7, 8: L_UA, R_UA (only when HMD-driven upper arm IMU present)
-		if (slotDamped[7] && !skeleton.isTrackingLeftArmFromController && skeleton.leftUpperArmTracker != null) {
-			setBoneWorldRotFromSlot(skeleton.leftUpperArmBone, 7, 0)
-			setBoneWorldRotFromSlot(skeleton.leftElbowTrackerBone, 7, 0)
-			if (skeleton.leftLowerArmTracker == null) {
-				setBoneWorldRotFromSlot(skeleton.leftLowerArmBone, 7, 0)
-				if (skeleton.leftHandTracker == null) {
-					setBoneWorldRotFromSlot(skeleton.leftHandBone, 7, 0)
-					setBoneWorldRotFromSlot(skeleton.leftHandTrackerBone, 7, 0)
+		// 7, 8: L_UA, R_UA (match HumanSkeleton.updateArmTransforms ownership in HMD and controller modes)
+		if (slotDamped[7] && skeleton.leftUpperArmTracker != null) {
+			if (!skeleton.isTrackingLeftArmFromController) {
+				setBoneWorldRotFromSlot(skeleton.leftUpperArmBone, 7, 0)
+				setBoneWorldRotFromSlot(skeleton.leftElbowTrackerBone, 7, 0)
+				if (skeleton.leftLowerArmTracker == null) {
+					setBoneWorldRotFromSlot(skeleton.leftLowerArmBone, 7, 0)
+					if (skeleton.leftHandTracker == null) {
+						setBoneWorldRotFromSlot(skeleton.leftHandBone, 7, 0)
+						setBoneWorldRotFromSlot(skeleton.leftHandTrackerBone, 7, 0)
+					}
+				}
+			} else {
+				setBoneWorldRotFromSlot(skeleton.leftElbowTrackerBone, 7, 0)
+				if (skeleton.leftLowerArmTracker == null) {
+					setBoneWorldRotFromSlot(skeleton.leftLowerArmBone, 7, 0)
 				}
 			}
 		}
-		if (slotDamped[8] && !skeleton.isTrackingRightArmFromController && skeleton.rightUpperArmTracker != null) {
-			setBoneWorldRotFromSlot(skeleton.rightUpperArmBone, 8, 0)
-			setBoneWorldRotFromSlot(skeleton.rightElbowTrackerBone, 8, 0)
-			if (skeleton.rightLowerArmTracker == null) {
-				setBoneWorldRotFromSlot(skeleton.rightLowerArmBone, 8, 0)
-				if (skeleton.rightHandTracker == null) {
-					setBoneWorldRotFromSlot(skeleton.rightHandBone, 8, 0)
-					setBoneWorldRotFromSlot(skeleton.rightHandTrackerBone, 8, 0)
+		if (slotDamped[8] && skeleton.rightUpperArmTracker != null) {
+			if (!skeleton.isTrackingRightArmFromController) {
+				setBoneWorldRotFromSlot(skeleton.rightUpperArmBone, 8, 0)
+				setBoneWorldRotFromSlot(skeleton.rightElbowTrackerBone, 8, 0)
+				if (skeleton.rightLowerArmTracker == null) {
+					setBoneWorldRotFromSlot(skeleton.rightLowerArmBone, 8, 0)
+					if (skeleton.rightHandTracker == null) {
+						setBoneWorldRotFromSlot(skeleton.rightHandBone, 8, 0)
+						setBoneWorldRotFromSlot(skeleton.rightHandTrackerBone, 8, 0)
+					}
+				}
+			} else {
+				setBoneWorldRotFromSlot(skeleton.rightElbowTrackerBone, 8, 0)
+				if (skeleton.rightLowerArmTracker == null) {
+					setBoneWorldRotFromSlot(skeleton.rightLowerArmBone, 8, 0)
 				}
 			}
 		}
