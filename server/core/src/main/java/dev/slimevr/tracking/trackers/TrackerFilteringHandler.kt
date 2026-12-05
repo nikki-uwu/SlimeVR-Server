@@ -62,6 +62,8 @@ class TrackerFilteringHandler {
 	 */
 	fun getFilteredRotation() = movingAverage.filteredQuaternion
 
+	internal fun writeFilteredRotationXyzw(out: FloatArray, offset: Int) = movingAverage.writeFilteredRotationXyzw(out, offset)
+
 	/**
 	 * Get the impact filtering has on the rotation
 	 */

@@ -3,6 +3,7 @@ package dev.slimevr.tracking.trackers
 import dev.slimevr.VRServer
 import dev.slimevr.config.TrackerConfig
 import dev.slimevr.math.Angle
+import dev.slimevr.math.leftMultiplyXyzw
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.stayaligned.trackers.StayAlignedTrackerState
 import dev.slimevr.tracking.trackers.TrackerPosition.Companion.getByDesignation
@@ -578,6 +579,56 @@ class Tracker @JvmOverloads constructor(
 		}
 
 		return rot
+	}
+
+	/** The recorder's adjusted/filtered pose in xyzw order, written into caller-owned storage. */
+	internal fun writeRotationXyzw(out: FloatArray, offset: Int) {
+		if (trackRotDirection) {
+			filteringHandler.writeFilteredRotationXyzw(out, offset)
+		} else {
+			writeRawRotationXyzw(out, offset)
+			if (!stayAligned.hideCorrection && stayAligned.yawCorrection != Angle.ZERO) {
+				val half = stayAligned.yawCorrection.toRad() * 0.5f
+				leftMultiplyXyzw(out, offset, kotlin.math.cos(half), 0f, kotlin.math.sin(half), 0f)
+			}
+			if (allowReset && !(isComputed && isInternal) && trackerDataType == TrackerDataType.ROTATION) {
+				resetsHandler.applyReferenceAndDriftXyzw(out, offset, isHmd && trackerPosition == TrackerPosition.HEAD)
+			}
+		}
+		if (yawResetSmoothing.remainingTime > 0f) {
+			yawResetSmoothing.applyCurrentRotationXyzw(out, offset)
+		}
+	}
+
+	private fun writeRawRotationXyzw(out: FloatArray, offset: Int) {
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) rotLock.readLock() else rotLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				// Copy all four components under the same stamp, as in readRawRotation().
+				val x = _rotation.x
+				val y = _rotation.y
+				val z = _rotation.z
+				val w = _rotation.w
+				if (locked) rotLock.unlockRead(stamp)
+				if (locked || rotLock.validate(stamp)) {
+					out[offset] = x
+					out[offset + 1] = y
+					out[offset + 2] = z
+					out[offset + 3] = w
+					return
+				}
+			}
+			if (++spins >= 64) Thread.yield()
+		}
+	}
+
+	internal fun writePositionXyz(out: FloatArray, offset: Int) {
+		val p = position
+		out[offset] = p.x
+		out[offset + 1] = p.y
+		out[offset + 2] = p.z
 	}
 
 	/**

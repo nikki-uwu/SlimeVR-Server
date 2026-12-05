@@ -121,6 +121,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		/** Per-arm VR controller circular-HMM active bitmask at [tPubSec] (`bit 0 = L_UA`, `bit 1 = R_UA`). */
 		@JvmField var armCtrlActiveMask: Int = 0
 
+		/** A held first acquisition still has its raw HMM result; only the heading consumer receives this override. */
+		@JvmField var armGuardHeldMask: Int = 0
+
+		@JvmField var armGuardHeldYawDeg: Double = 0.0
+
+		@JvmField var armSolveEpoch: Long = -1L
+
 		/** Per-arm estimated effective forearm+grip length `d_eff` (m; index `0 = L_UA`, `1 = R_UA`). */
 		@JvmField val armCtrlDeffM = FloatArray(2)
 
@@ -152,6 +159,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			mBgDeg.fill(0.0)
 			mountFisher.fill(0.0)
 			armCtrlActiveMask = 0
+			armGuardHeldMask = 0
+			armGuardHeldYawDeg = 0.0
+			armSolveEpoch = -1L
 			armCtrlDeffM.fill(0f)
 			armCtrlSigmaDeg.fill(90f)
 		}
@@ -181,6 +191,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			System.arraycopy(src.mBgDeg, 0, mBgDeg, 0, MOUNT_SLOTS)
 			System.arraycopy(src.mountFisher, 0, mountFisher, 0, MOUNT_SLOTS)
 			armCtrlActiveMask = src.armCtrlActiveMask
+			armGuardHeldMask = src.armGuardHeldMask
+			armGuardHeldYawDeg = src.armGuardHeldYawDeg
+			armSolveEpoch = src.armSolveEpoch
 			System.arraycopy(src.armCtrlDeffM, 0, armCtrlDeffM, 0, 2)
 			System.arraycopy(src.armCtrlSigmaDeg, 0, armCtrlSigmaDeg, 0, 2)
 		}
@@ -199,7 +212,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				(6L * 8L + 36L * 8L + 6L * 8L + 1L + 8L + 1L) +
 				MOUNT_SLOTS *
 				16L +
-				20L
+				40L
 			)
 	}
 
@@ -244,6 +257,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * Allocated on first active ingest and released cleanly on `shutdown()` or disable.
 	 */
 	private class Arena {
+		init {
+			check(ArmAcquisitionGuard.SCRATCH_DOUBLES <= HMM_BIN_META_OFF)
+		}
+
 		// Lock-free SPSC ring (RING_CAP = 16,384, 280 B/frame = 4,587,520 B)
 		val ringTSec = DoubleArray(RING_CAP)
 		val ringImuQ3 = FloatArray(RING_CAP * 27)
@@ -271,6 +288,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		// 0.5 s grid arrays covering all segments in window (MAX_GRID = 610, 749,080 B)
 		val gridTG = DoubleArray(MAX_GRID)
 		val gridObs = DoubleArray(MAX_GRID * GRID_OBS_STRIDE)
+		val armGuard = ArmAcquisitionGuard(gridObs)
+		var snapHeldArmPair: Long = 0L
+		var armHoldCandidates = 0
 		val gridLocW = DoubleArray(MAX_GRID * GRID_LOCW_STRIDE)
 		val gridLf = DoubleArray(MAX_GRID * GRID_LF_STRIDE)
 		val gridVec64 = DoubleArray(MAX_GRID * GRID_VEC64_STRIDE)
@@ -504,7 +524,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				4L +
 				snapCalPriorEdgeLocked.size +
 				25L
-			return b
+			return b + 40L // dispatch snapshot, candidate mask and scalar acquisition-guard workspace
 		}
 	}
 
@@ -717,6 +737,25 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	@Volatile
 	private var solveSeqCounter: Long = 0L
+
+	@Volatile
+	private var acquiredArmEpoch = -1L
+
+	// One atomic pair across pose and solver threads. Float precision is finer than the arm pose inputs.
+	@Volatile
+	private var appliedArmPair = 0L
+
+	@Volatile
+	private var scheduledArmPair = 0L
+
+	fun setAppliedArmHeading(leftDeg: Double, rightDeg: Double) {
+		appliedArmPair = (leftDeg.toFloat().toRawBits().toLong() shl 32) or
+			(rightDeg.toFloat().toRawBits().toLong() and 0xffffffffL)
+	}
+
+	private fun heldArmYaw(pair: Long, side: Int): Double = Float.fromBits(if (side == 0) (pair ushr 32).toInt() else pair.toInt()).toDouble()
+
+	private val paceArmGuard = ::checkAbortActiveNow
 
 	@Volatile
 	private var solvesCompleted: Long = 0L
@@ -1795,6 +1834,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					lastWakeNs = nowNs
 				} else if ((nowNs - lastWakeNs) >= strideNs) {
 					lastWakeNs = nowNs
+					scheduledArmPair = appliedArmPair
 					workerWakePending.set(true)
 					workerThread?.let { LockSupport.unpark(it) }
 				}
@@ -1997,6 +2037,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		writeCommitSeq.set(seq + 1L)
 	}
 
+	@Volatile internal var opticalTask: Runnable? = null
+
+	internal fun wakeOpticalWorker() {
+		LockSupport.unpark(workerThread)
+	}
+
 	private fun workerLoop() {
 		try {
 			while (!workerStopRequested.get()) {
@@ -2006,6 +2052,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					// Runs BackgroundReferenceEstimator under OS EcoQoS / SCHED_IDLE / IDLE priority
 					IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER)
 				}
+				opticalTask?.run()
 				if (!workerWakePending.compareAndSet(true, false)) {
 					LockSupport.parkNanos(200_000_000L)
 					continue
@@ -2016,7 +2063,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				val epoch = solveEpoch.get()
 				val endSeq = writeCommitSeq.get()
 				val tNow = currentSimTimeSec()
-				executeWindowSolve(endSeq, tNow, epoch, paced = true, lagS = nominalLagS, publishDirect = true)
+				executeWindowSolve(endSeq, tNow, epoch, paced = true, lagS = nominalLagS, publishDirect = true, heldArmPair = scheduledArmPair)
 			}
 		} catch (t: Throwable) {
 			LogManager.warning("[BackgroundReferenceEstimator] Worker loop error: ${t.message}")
@@ -2070,6 +2117,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			val dst = publishSlots[nextPublishSlotIdx]
 			dst.copyFrom(pendingReplayResult)
+			markArmAcquired(dst)
 			liveResult = dst
 			nextPublishSlotIdx = 1 - nextPublishSlotIdx
 			pendingReplayValid = false
@@ -4925,6 +4973,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				startSeq = startSeq,
 			)
 			if (!dEff.isFinite()) return -1
+			val originalDeff = dEff
 
 			// Partition latest chain segments into non-overlapping dt_bin = 8.0 s bins (M <= 46)
 			var nBins = 0
@@ -5253,6 +5302,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armOutDeff[side] = dEff.toFloat()
 				a.armOutSigmaDeg[side] = pubSigLoc.toFloat()
 				a.armCandDeff[side] = dEff
+				if (a.armOutActiveMask == (1 shl side) &&
+					acquiredArmEpoch != epoch &&
+					abs(originalDeff - dEff) <= 1e-7 &&
+					holdFirstArm(a, side, nBins, lastSeg, dEff, pubThRad * RAD_TO_DEG, pubSigLoc, lUa, lLa, sgn * ws, sd)
+				) {
+					a.armHoldCandidates = a.armHoldCandidates or (1 shl side)
+				}
 			} else {
 				a.gridDiag32[gmPub * GRID_DIAG32_STRIDE + GD_SIGSM + armSlot] = 90f
 				a.gridByte[gmPub * GRID_BYTE_STRIDE + GB_OBSST + armSlot] = OBS_UNOBSERVABLE.toByte()
@@ -5388,6 +5444,140 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 		}
 		return dBest.coerceIn(dLo, dHi)
+	}
+
+	private fun selectArmBinSamples(a: Arena, q0: Int, q1: Int, lUa: Double, dEff: Double): Int {
+		// G3: Per-frame physical arm reach, bent elbow (>= 40 deg), UA tilt (>= 22 deg), span >= 0.08 m, sphere intersection
+		val dMaxReach = lUa + dEff + 0.15
+		val dMaxBend = sqrt(lUa * lUa + dEff * dEff + 2.0 * lUa * dEff * COS_40_DEG)
+		val dHiAllowed = min(dMaxBend, dMaxReach)
+		val dMinBend = max(0.10, abs(lUa - dEff) + 0.04)
+		var nPass = 0
+		for (q in q0 until q1) {
+			val o = q * ARM_PACK_STRIDE
+			val tilt = a.trkBufA[o + 4].toDouble()
+			val dSh = a.trkBufA[o + 5].toDouble()
+			val dMin = a.trkBufA[o + 10].toDouble()
+			val dMax = a.trkBufA[o + 11].toDouble()
+			if (tilt >= ARM_HMM_TILT_MIN_DEG &&
+				dSh >= dMinBend &&
+				dSh <= dHiAllowed &&
+				(dMax - dMin) >= ARM_HMM_D_SPAN_MIN_M &&
+				dMin <= dEff + ARM_HMM_D_REACH_MARGIN_M &&
+				dMax >= dEff - ARM_HMM_D_REACH_MARGIN_M
+			) {
+				nPass++
+			}
+		}
+		if (nPass < 5) return nPass
+
+		val stride = max(1, nPass / 60)
+		var nUse = 0
+		var seen = 0
+		for (q in q0 until q1) {
+			val o = q * ARM_PACK_STRIDE
+			val tilt = a.trkBufA[o + 4].toDouble()
+			val dSh = a.trkBufA[o + 5].toDouble()
+			val dMin = a.trkBufA[o + 10].toDouble()
+			val dMax = a.trkBufA[o + 11].toDouble()
+			if (tilt >= ARM_HMM_TILT_MIN_DEG &&
+				dSh >= dMinBend &&
+				dSh <= dHiAllowed &&
+				(dMax - dMin) >= ARM_HMM_D_SPAN_MIN_M &&
+				dMin <= dEff + ARM_HMM_D_REACH_MARGIN_M &&
+				dMax >= dEff - ARM_HMM_D_REACH_MARGIN_M
+			) {
+				if ((seen % stride) == 0 && nUse < HUBER_CAP) {
+					a.huberActIdx[nUse++] = q
+				}
+				seen++
+			}
+		}
+		return nPass
+	}
+
+	private fun selectedSampleCount(nPass: Int): Int {
+		val stride = max(1, nPass / 60)
+		return min(HUBER_CAP, (nPass + stride - 1) / stride)
+	}
+
+	/** G6 evidence that the measurements may straddle a grip change. */
+	private fun possibleGripSwitch(a: Arena, bins: Int): Boolean {
+		var firstClean = Double.NaN
+		var previousAbsolute = 0
+		var previousRelative = 0
+		for (i in 0 until bins) {
+			val off = HMM_BIN_META_OFF + i * HMM_BIN_META_STRIDE
+			val quality = a.gridLocW[LOCW_BIN_HAS_RES + i]
+			if (quality < 0.5 || a.gridLocW[LOCW_BIN_SWAP + i] > 0.5 || a.gridObs[off + BM_MAD_RES] > 0.015) {
+				previousAbsolute = 0
+				previousRelative = 0
+				continue
+			}
+			val med = a.gridObs[off + BM_MED_RES]
+			val failed = a.gridLocW[LOCW_BIN_MED_ABS + i] > 0.055 || quality >= 1.5
+			val absolute = excursionSign(failed, med)
+			if (absolute != 0 && absolute == previousAbsolute) return true
+			previousAbsolute = absolute
+			if (!firstClean.isFinite()) {
+				if (!failed) firstClean = med
+				continue
+			}
+			val relative = excursionSign(failed, med - firstClean)
+			if (relative != 0 && relative == previousRelative) return true
+			previousRelative = relative
+		}
+		return false
+	}
+
+	private fun excursionSign(failed: Boolean, shift: Double): Int = when {
+		!failed -> 0
+		shift > 0.05 -> 1
+		shift < -0.05 -> -1
+		else -> 0
+	}
+
+	/** Runs after this side's HMM has finished using its likelihood/forward scratch. */
+	private fun holdFirstArm(
+		a: Arena,
+		side: Int,
+		bins: Int,
+		lastSeg: Int,
+		radius: Double,
+		target: Double,
+		sigma: Double,
+		length: Double,
+		forearm: Double,
+		signedWidth: Double,
+		shoulderDistance: Double,
+	): Boolean {
+		val held = heldArmYaw(a.snapHeldArmPair, side)
+		if (!ArmAcquisitionGuard.isUnresolved(held, target, sigma) || possibleGripSwitch(a, bins)) return false
+		val guard = a.armGuard
+		guard.begin()
+		for (m in 0 until bins) {
+			val off = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+			val weight = a.gridObs[off + BM_WEFF]
+			val seg = a.gridObs[off + BM_SEG].roundToInt()
+			if (weight <= 0.0 || a.segRc[seg] != a.segRc[lastSeg]) continue
+			val q0 = a.gridObs[off + BM_Q0].roundToInt()
+			val q1 = a.gridObs[off + BM_Q1].roundToInt()
+			val passed = selectArmBinSamples(a, q0, q1, length, radius)
+			guard.addBin(
+				a.trkBufA, a.trkBufB, a.hmdAhf, ARM_CH_COL1_OFF, ARM_PACK_STRIDE, a.huberActIdx,
+				selectedSampleCount(passed), weight, signedWidth, shoulderDistance, length, held,
+			)
+		}
+		return guard.prefersHolding(
+			a.trkBufA,
+			length,
+			forearm,
+			held,
+			target,
+			ARM_HMM_CAUCHY_DELTA_M,
+			ARM_HMM_SIGMA_GEOM_M,
+			paceArmGuard,
+		)
 	}
 
 	/**
@@ -5563,53 +5753,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			qm += 12
 		}
 
-		// G3: Per-frame physical arm reach, bent elbow (>= 40 deg), UA tilt (>= 22 deg), span >= 0.08 m, sphere intersection
-		val dMaxReach = lUa + dEff + 0.15
-		val dMaxBend = sqrt(lUa * lUa + dEff * dEff + 2.0 * lUa * dEff * COS_40_DEG)
-		val dHiAllowed = min(dMaxBend, dMaxReach)
-		val dMinBend = max(0.10, abs(lUa - dEff) + 0.04)
-		var nPass = 0
-		for (q in q0 until q1) {
-			val o = q * ARM_PACK_STRIDE
-			val tilt = a.trkBufA[o + 4].toDouble()
-			val dSh = a.trkBufA[o + 5].toDouble()
-			val dMin = a.trkBufA[o + 10].toDouble()
-			val dMax = a.trkBufA[o + 11].toDouble()
-			if (tilt >= ARM_HMM_TILT_MIN_DEG &&
-				dSh >= dMinBend &&
-				dSh <= dHiAllowed &&
-				(dMax - dMin) >= ARM_HMM_D_SPAN_MIN_M &&
-				dMin <= dEff + ARM_HMM_D_REACH_MARGIN_M &&
-				dMax >= dEff - ARM_HMM_D_REACH_MARGIN_M
-			) {
-				nPass++
-			}
-		}
+		val nPass = selectArmBinSamples(a, q0, q1, lUa, dEff)
 		if (nPass < 5) return true
-
-		val stride = max(1, nPass / 60)
-		var nUse = 0
-		var seen = 0
-		for (q in q0 until q1) {
-			val o = q * ARM_PACK_STRIDE
-			val tilt = a.trkBufA[o + 4].toDouble()
-			val dSh = a.trkBufA[o + 5].toDouble()
-			val dMin = a.trkBufA[o + 10].toDouble()
-			val dMax = a.trkBufA[o + 11].toDouble()
-			if (tilt >= ARM_HMM_TILT_MIN_DEG &&
-				dSh >= dMinBend &&
-				dSh <= dHiAllowed &&
-				(dMax - dMin) >= ARM_HMM_D_SPAN_MIN_M &&
-				dMin <= dEff + ARM_HMM_D_REACH_MARGIN_M &&
-				dMax >= dEff - ARM_HMM_D_REACH_MARGIN_M
-			) {
-				if ((seen % stride) == 0 && nUse < HUBER_CAP) {
-					a.huberActIdx[nUse++] = q
-				}
-				seen++
-			}
-		}
-		if (nUse < 5) return true
+		val nUse = selectedSampleCount(nPass)
 
 		// Exact ref_v3_1 Cauchy log-likelihood across K = 180 angles (2.0 deg step)
 		val delta = ARM_HMM_CAUCHY_DELTA_M
@@ -7422,10 +7568,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	// 9x9 S^1 Forward-Backward Smoother, Fix A Chain & Solve Pipeline
 	// -------------------------------------------------------------------------
 
-	private fun snapshotPriorsForSolveLocked(epoch: Long): Arena? = synchronized(arenaLock) {
+	private fun snapshotPriorsForSolveLocked(epoch: Long, heldArmPair: Long): Arena? = synchronized(arenaLock) {
 		val a = arena ?: return@synchronized null
 		if (solveEpoch.get() != epoch || !enabled || pausedForCalibration || pausedForTracking) return@synchronized null
 		a.snapUseWarmStart = warmStartEnabled
+		a.snapHeldArmPair = heldArmPair
+		a.armHoldCandidates = 0
 		a.snapMountEpoch = currentMountEpoch
 		a.snapLastExitedTSec = lastExitedTSec
 		a.snapCausalStandHmdY = causalStandHmdY
@@ -7518,6 +7666,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		populateIdleCarryResult(
 			a, tWinEnd, tPubIdle, rcRight, snapMountEpoch, mode6T, hasLeftArm, hasRightArm, dst,
 		)
+		dst.armSolveEpoch = epoch
 		if (publishDirect) {
 			liveResult = dst
 			nextPublishSlotIdx = 1 - nextPublishSlotIdx
@@ -7646,8 +7795,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		populatePublishedResult(
 			a, nSegs, tWinEnd, lagS, snapMountEpoch, mode6T, hasLeftArm, hasRightArm, armMask, mBgOut, mFishOut, dst,
 		)
+		dst.armSolveEpoch = epoch
+		val mask = dst.armCtrlActiveMask
+		if ((mask == 1 || mask == 2) && (a.armHoldCandidates and mask) != 0 && acquiredArmEpoch != epoch) {
+			dst.armGuardHeldMask = mask
+			dst.armGuardHeldYawDeg = heldArmYaw(a.snapHeldArmPair, if (mask == 1) 0 else 1)
+		}
 		val tPub = dst.tPubSec
 		if (publishDirect) {
+			markArmAcquired(dst)
 			liveResult = dst
 			nextPublishSlotIdx = 1 - nextPublishSlotIdx
 		} else {
@@ -7666,8 +7822,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		lagS: Double,
 		publishDirect: Boolean,
 		replayPublishAtNs: Long = 0L,
+		heldArmPair: Long = appliedArmPair,
 	): Boolean {
-		val a = snapshotPriorsForSolveLocked(epoch) ?: return false
+		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair) ?: return false
 		val useWarmStart = a.snapUseWarmStart
 		val snapMountEpoch = a.snapMountEpoch
 		val snapLastExitedTSec = a.snapLastExitedTSec
@@ -9373,6 +9530,26 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	/** Lock-free read of the latest published [BackgroundReferenceResult]. */
 	fun getLatestResult(): BackgroundReferenceResult = liveResult
+
+	private fun markArmAcquired(result: BackgroundReferenceResult) {
+		if (result.armCtrlActiveMask != 0 && result.armGuardHeldMask == 0) acquiredArmEpoch = result.armSolveEpoch
+	}
+
+	fun armEpoch(): Long = solveEpoch.get()
+
+	/** Latest committed signal-health bits for relative transport, read on the ingest thread. */
+	fun armHealthMask(): Int {
+		val a = arena ?: return -1
+		val seq = writeCommitSeq.get()
+		if (seq <= validFloorSeq.get() || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) return -1
+		val flags = a.ringFlags[ringIdx(seq - 1)]
+		val common = RFLAG_NAT_OK or (1 shl 2)
+		if ((flags and common) != common || (flags and (RFLAG_PAUSE or RFLAG_BAD_BASE or RFLAG_DISCONT)) != 0) return -1
+		val left = (1 shl 7) or RFLAG_LHAND_OK or RFLAG_HAS_L_ARM
+		val right = (1 shl 8) or RFLAG_RHAND_OK or RFLAG_HAS_R_ARM
+		return (if ((flags and left) == left && (flags and RFLAG_LHAND_FROZEN) == 0) 1 else 0) or
+			(if ((flags and right) == right && (flags and RFLAG_RHAND_FROZEN) == 0) 2 else 0)
+	}
 
 	fun getCurrentRc(): Int = currentRc
 

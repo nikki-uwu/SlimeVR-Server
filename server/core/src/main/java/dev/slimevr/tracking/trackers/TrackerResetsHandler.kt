@@ -6,6 +6,8 @@ import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.config.DriftCompensationConfig
 import dev.slimevr.config.ResetsConfig
 import dev.slimevr.filtering.CircularArrayList
+import dev.slimevr.math.leftMultiplyXyzw
+import dev.slimevr.math.rightMultiplyXyzw
 import dev.slimevr.tracking.trackers.udp.TrackerDataType
 import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
@@ -452,6 +454,61 @@ class TrackerResetsHandler(val tracker: Tracker) {
 				Thread.yield()
 			}
 		}
+	}
+
+	/** Float-array version of adjustToDrift(adjustToReference(rotation)) for optical capture. */
+	internal fun applyReferenceAndDriftXyzw(out: FloatArray, i: Int, isHmdHead: Boolean) {
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) fixLock.readLock() else fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val mnt = mountingOrientation
+				val gyro = gyroFix
+				val attach = attachmentFix
+				val mount = mountRotFix
+				val tpose = tposeDownFix
+				val yaw = yawFix
+				val constraint = constraintFix
+				val enabled = driftCompensationEnabled
+				val total = totalDriftTime
+				val since = driftSince
+				val pred = driftPrediction
+				val amount = driftAmount
+				val drift = averagedDriftQuat
+				if (locked) fixLock.unlockRead(stamp)
+				if (locked || fixLock.validate(stamp)) {
+					if (!isHmdHead) rightMultiplyXyzw(out, i, mnt)
+					leftMultiplyXyzw(out, i, gyro.w, gyro.x, gyro.y, gyro.z)
+					rightMultiplyXyzw(out, i, attach)
+					rightMultiplyXyzw(out, i, mount)
+					val len = mount.lenSq()
+					leftMultiplyXyzw(out, i, mount.w / len, -mount.x / len, -mount.y / len, -mount.z / len)
+					rightMultiplyXyzw(out, i, tpose)
+					leftMultiplyXyzw(out, i, yaw.w, yaw.x, yaw.y, yaw.z)
+					leftMultiplyXyzw(out, i, constraint.w, constraint.x, constraint.y, constraint.z)
+					if (enabled && total > 0L) {
+						val elapsed = (System.currentTimeMillis() - since).toFloat() / total
+						applyDriftPower(out, i, drift, amount * if (pred) elapsed else min(1f, elapsed))
+					}
+					return
+				}
+			}
+			if (++spins >= 64) Thread.yield()
+		}
+	}
+
+	// Same log-scale-exp operation as Quaternion.pow; all intermediate axes are scalar.
+	private fun applyDriftPower(out: FloatArray, i: Int, q: Quaternion, power: Float) {
+		val v = sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+		val k = if (v == 0f) 0f else atan2(v, q.w) / v
+		val x = (if (v == 0f) q.x / q.w else k * q.x) * power
+		val y = (if (v == 0f) q.y / q.w else k * q.y) * power
+		val z = (if (v == 0f) q.z / q.w else k * q.z) * power
+		val w = exp(ln(q.len()) * power)
+		val len = sqrt(x * x + y * y + z * z)
+		val scale = if (len == 0f) w else w * sin(len) / len
+		leftMultiplyXyzw(out, i, if (len == 0f) w else w * cos(len), scale * x, scale * y, scale * z)
 	}
 
 	private fun adjustToReferenceFallback(rotation: Quaternion, isHmdHead: Boolean): Quaternion {

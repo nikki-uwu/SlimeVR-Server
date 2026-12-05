@@ -31,6 +31,14 @@ class QuaternionMovingAverage(
 	private val fpsTimer = if (VRServer.instanceInitialized) VRServer.instance.fpsTimer else NanoTimer()
 	private var timeSinceUpdate = 0f
 
+	internal fun writeFilteredRotationXyzw(out: FloatArray, offset: Int) {
+		val q = filteredQuaternion
+		out[offset] = q.x
+		out[offset + 1] = q.y
+		out[offset + 2] = q.z
+		out[offset + 3] = q.w
+	}
+
 	init {
 		// amount should range from 0 to 1.
 		// GUI should clamp it from 0.01 (1%) or 0.1 (10%)

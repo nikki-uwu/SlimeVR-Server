@@ -295,6 +295,46 @@ class IkHeadingManager(
 	val liveSwapMonitor = LiveSwapMonitor()
 	val firstTimeSetup = FirstTimeSetupCalibrator()
 	val backgroundReferenceEstimator = BackgroundReferenceEstimator(startBackgroundWorker = startBackgroundWorker)
+	private var opticalArms: OpticalArmCoordinator? = null
+
+	private fun releaseOpticalArms() {
+		backgroundReferenceEstimator.opticalTask = null
+		opticalArms = null
+	}
+
+	internal fun snapshotArmHeadingForBackground() {
+		if (backgroundReferenceEstimator.enabled && autoHeading.enabled) {
+			backgroundReferenceEstimator.setAppliedArmHeading(autoHeading.getAppliedYawDeg(7), autoHeading.getAppliedYawDeg(8))
+		}
+	}
+
+	/** Capture the same pre-heading inputs used by the high-rate recorder. Also used by replay. */
+	fun captureOpticalArmFrame(nowNs: Long) {
+		if (!sharkMasterEnabled ||
+			!autoHeading.enabled ||
+			!backgroundReferenceEstimator.enabled ||
+			skeleton.hipTracker == null ||
+			skeleton.waistTracker == null ||
+			(skeleton.leftUpperArmTracker == null && skeleton.rightUpperArmTracker == null)
+		) {
+			if (opticalArms != null) releaseOpticalArms()
+			return
+		}
+		val arms = opticalArms ?: OpticalArmCoordinator(skeleton, backgroundReferenceEstimator, autoHeading, startBackgroundWorker).also {
+			opticalArms = it
+			if (startBackgroundWorker) backgroundReferenceEstimator.opticalTask = it
+		}
+		arms.capture(nowNs)
+	}
+
+	internal fun fuseOpticalArms(res: BackgroundReferenceEstimator.BackgroundReferenceResult?, simNow: Double, dt: Double, rc: Int): Boolean {
+		val arms = opticalArms
+		return if (arms != null && res?.topologyMode6T == false) {
+			arms.fuse(res, simNow, dt, rc)
+		} else {
+			autoHeading.stepOpticalBackgroundHeadingFusion(res, simNow, dt, null, simNow, 0, backgroundReferenceEstimator.armEpoch(), rc)
+		}
+	}
 
 	@Volatile
 	var spineIkMode: String = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -363,6 +403,7 @@ class IkHeadingManager(
 	}
 
 	init {
+		autoHeading.opticalOwner = this
 		val cfg = configManager.load()
 		synchronized(trackerIdLock) {
 			trackerIdSaltCache = cfg.trackerIdSalt
@@ -521,6 +562,7 @@ class IkHeadingManager(
 		trackerAccelPolarityMonitor.enabled = master
 		val bgEffectiveEnabled = master && cfg.backgroundReferenceEstimatorEnabled && (ahEn || stEn || omEn)
 		backgroundReferenceEstimator.setEnabledState(bgEffectiveEnabled)
+		if (!bgEffectiveEnabled || !ahEn) releaseOpticalArms()
 		if (!bgEffectiveEnabled) {
 			autoHeading.clearBackgroundDelta()
 			trackerPositionEstimator.clearBackgroundState()
@@ -635,6 +677,7 @@ class IkHeadingManager(
 	 */
 	@JvmOverloads
 	fun preUpdatePose(nowNs: Long = System.nanoTime()) {
+		captureOpticalArmFrame(nowNs)
 		var tickDtS = 0.0
 		if (prevPreUpdateNs != 0L) {
 			val dtNs = nowNs - prevPreUpdateNs
@@ -1515,6 +1558,7 @@ class IkHeadingManager(
 		firstTimeSetup.shutdown()
 		trackerAccelPolarityMonitor.reset()
 		autoHeading.stopWorker()
+		releaseOpticalArms()
 		backgroundReferenceEstimator.shutdown()
 		skeleton.highRateRecorder.shutdown()
 		swapEvalExecutor?.shutdown()

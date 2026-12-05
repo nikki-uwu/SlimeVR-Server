@@ -1,5 +1,6 @@
 package dev.slimevr.util
 
+import dev.slimevr.math.leftMultiplyXyzw
 import io.eiren.math.FloatMath.animateEase
 import io.github.axisangles.ktmath.Quaternion
 
@@ -33,6 +34,11 @@ class InterpolationHandler {
 	 */
 	var curRotation = Quaternion.IDENTITY
 		private set
+
+	internal fun applyCurrentRotationXyzw(out: FloatArray, offset: Int) {
+		val q = curRotation
+		leftMultiplyXyzw(out, offset, q.w, q.x, q.y, q.z)
+	}
 
 	/**
 	 * Starts an interpolation from [start] to [end] over [interval] seconds.
