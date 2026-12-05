@@ -14,6 +14,10 @@ Integrations:
 * Use built-in VMC support for sending and receiving tracking data to and from other apps such as VSeeFace.
 * Export recordings as .BVH files to integrate motion capture data into 3d applications such as Blender.
 
+## Optical arm tracking on the SHARK alpha/v1 branch
+
+With upper-arm trackers and tracked controllers, the server checks whether the hand path supports an initial arm turn. Once an arm has a heading, revisiting a hand pose can supply a small correction between background updates. In the original elbow-pull recording this prevented an unsupported 11.11° outward turn. The observer uses the existing background worker and keeps a bounded history for each arm. [Python comparison and server validation](https://github.com/nikki-uwu/SHARK/blob/079b2bf6ba8a6833c0135f9a43b77f3ca3c7ce9d/results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
+
 ## Installing
 It's highly recommended to install using the installer downloadable here: https://github.com/SlimeVR/SlimeVR-Installer/releases/latest/download/slimevr_web_installer.exe
 
