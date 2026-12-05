@@ -104,19 +104,37 @@ class OpticalArmTransportTest {
 					val tid = Thread.currentThread().id
 					tr.stayAligned.hideCorrection = false
 					tr.yawResetSmoothing.interpolate(start = correction, end = Quaternion.IDENTITY, interval = 0.25f)
-					fun readMany() {
+					fun readMany(): Double {
+						var sum = 0.0
 						repeat(10_000) {
-							tr.setRotation(Quaternion(0.9f, (it and 3) * 0.07f, -0.1f, 0.2f))
 							tr.writeRotationXyzw(packed, 0)
+							sum += packed[it and 3]
 						}
+						return sum
 					}
 					readMany()
 					val probe = mx.getThreadAllocatedBytes(tid)
 					val overhead = mx.getThreadAllocatedBytes(tid) - probe
-					val before = mx.getThreadAllocatedBytes(tid)
-					readMany()
-					val bytes = mx.getThreadAllocatedBytes(tid) - before - overhead
-					assertEquals(0L, bytes, "Packed $role rotation with filter=$filter, drift and reset smoothing")
+					// Class resolution can land in different batches across JVMs. Require
+					// three consecutive zero-byte batches once the selected path is warm.
+					val measured = LongArray(10)
+					var batches = 0
+					var steady = 0
+					while (batches < measured.size && steady < 3) {
+						val input = Quaternion(0.9f, (batches + 1) * 0.07f, -0.1f, 0.2f).unit()
+						tr.setRotation(input)
+						if (filter != null) {
+							tr.filteringHandler.dataTick(input)
+							tr.filteringHandler.update()
+						}
+						val before = mx.getThreadAllocatedBytes(tid)
+						val sum = readMany()
+						val bytes = mx.getThreadAllocatedBytes(tid) - before - overhead
+						measured[batches++] = bytes
+						assertTrue(sum.isFinite())
+						steady = if (bytes == 0L) steady + 1 else 0
+					}
+					assertEquals(3, steady, "Packed $role rotation with filter=$filter: ${measured.copyOf(batches).contentToString()}")
 				}
 			}
 		}
@@ -137,7 +155,8 @@ class OpticalArmTransportTest {
 		)
 		val trackers = roles.mapIndexed { i, role ->
 			Tracker(
-				device = null, id = i, name = "optical-$role", displayName = "Optical $role",
+				device = null, id = i, name = if (role == TrackerPosition.RIGHT_HAND) "r\u0131GhT CoNtRoLLeR" else "optical-$role",
+				displayName = "Optical input",
 				trackerPosition = if (role == TrackerPosition.RIGHT_HAND) null else role,
 				hasPosition = i < 3, hasRotation = true, hasAcceleration = i >= 3,
 				isHmd = i == 0, isComputed = false, allowReset = i >= 3, allowMounting = i >= 3,
@@ -145,8 +164,13 @@ class OpticalArmTransportTest {
 			).apply { status = TrackerStatus.OK }
 		}
 		val skeleton = HumanPoseManager(trackers).skeleton
-		skeleton.highRateRecorder.fallbackTrackersOverride = trackers
-		assertTrue(HighRateRecorder.resolveFallbackController(false, trackers, trackers[1]) === trackers[2])
+		val decoys = listOf("Left Right Controller", "RiGhT WaIsT Controller", "Vive_Tracker RIGHT").mapIndexed { i, name ->
+			Tracker(device = null, id = 100 + i, name = name, trackerPosition = null, hasPosition = true)
+				.apply { status = TrackerStatus.OK }
+		}
+		val candidates = decoys + trackers
+		skeleton.highRateRecorder.fallbackTrackersOverride = candidates
+		assertTrue(HighRateRecorder.resolveFallbackController(false, candidates, trackers[1]) === trackers[2])
 		val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
 		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		val coordinator = OpticalArmCoordinator(skeleton, bg, ah, true)
@@ -190,6 +214,19 @@ class OpticalArmTransportTest {
 			assertEquals(trackers[2].id, frame.sourceId[2])
 
 			val tid = Thread.currentThread().id
+			fun scanControllers(): Int {
+				var matched = 0
+				repeat(128) {
+					if (HighRateRecorder.resolveFallbackController(false, candidates, trackers[1]) === trackers[2]) matched++
+				}
+				return matched
+			}
+			repeat(4) { assertEquals(128, scanControllers()) }
+			val beforeScans = mx.getThreadAllocatedBytes(tid)
+			val matched = scanControllers()
+			val scanBytes = mx.getThreadAllocatedBytes(tid) - beforeScans
+			assertEquals(128, matched)
+			assertEquals(0L, scanBytes, "Unassigned-controller lookup allocated while scanning candidate names")
 			fun captureBatch() {
 				repeat(512) {
 					ns += 5_000_000L

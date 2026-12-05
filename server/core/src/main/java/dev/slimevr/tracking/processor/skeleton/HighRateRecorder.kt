@@ -281,9 +281,21 @@ class HighRateRecorder(
 			"pico",
 		)
 
+		// Kotlin's case-insensitive contains builds an IntRange for each token search.
+		// Use the same region comparison without relying on JVM escape analysis.
+		private fun containsControllerToken(text: String, token: String): Boolean {
+			val last = text.length - token.length
+			var start = 0
+			while (start <= last) {
+				if (text.regionMatches(start, token, 0, token.length, ignoreCase = true)) return true
+				start++
+			}
+			return false
+		}
+
 		private fun containsAnyToken(text: String, tokens: Array<String>): Boolean {
 			for (i in 0 until tokens.size) {
-				if (text.contains(tokens[i], ignoreCase = true)) return true
+				if (containsControllerToken(text, tokens[i])) return true
 			}
 			return false
 		}
@@ -334,16 +346,16 @@ class HighRateRecorder(
 					continue
 				}
 				if (pos != targetPos && !hasControllerToken) continue
-				val matchesOther = n.contains(otherToken, ignoreCase = true) ||
-					d.contains(otherToken, ignoreCase = true) ||
-					n.contains(otherShort, ignoreCase = true) ||
-					d.contains(otherShort, ignoreCase = true)
+				val matchesOther = containsControllerToken(n, otherToken) ||
+					containsControllerToken(d, otherToken) ||
+					containsControllerToken(n, otherShort) ||
+					containsControllerToken(d, otherShort)
 				val matchesSide = !matchesOther &&
 					(
-						n.contains(sideToken, ignoreCase = true) ||
-							d.contains(sideToken, ignoreCase = true) ||
-							n.contains(shortToken, ignoreCase = true) ||
-							d.contains(shortToken, ignoreCase = true)
+						containsControllerToken(n, sideToken) ||
+							containsControllerToken(d, sideToken) ||
+							containsControllerToken(n, shortToken) ||
+							containsControllerToken(d, shortToken)
 						)
 				if (matchesSide) {
 					if (isSteam) return t
