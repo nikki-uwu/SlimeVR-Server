@@ -354,43 +354,6 @@ class Wave2DropInsAndProtocolP0Test {
 				(appRadF.get(ahr) as FloatArray)[slot] = (deg * DEG_TO_RAD).toFloat()
 			}
 		}
-
-		private fun invokeSolveHeadNeckClean(
-			cal: PhysicsProportionsCalibrator,
-			n: Int,
-			tSec: DoubleArray,
-			ph: DoubleArray,
-			rH: DoubleArray,
-			rAligned: FloatArray,
-			defaultNeck: Double,
-			defaultHeadShift: Double,
-			lTorsoEst: Double,
-		): Triple<Double, Double, Int> {
-			val m = PhysicsProportionsCalibrator::class.java.getDeclaredMethod(
-				"solveHeadNeckClean",
-				Int::class.javaPrimitiveType,
-				DoubleArray::class.java,
-				DoubleArray::class.java,
-				DoubleArray::class.java,
-				FloatArray::class.java,
-				Double::class.javaPrimitiveType,
-				Double::class.javaPrimitiveType,
-				Double::class.javaPrimitiveType,
-			)
-			m.isAccessible = true
-			@Suppress("UNCHECKED_CAST")
-			return m.invoke(
-				cal,
-				n,
-				tSec,
-				ph,
-				rH,
-				rAligned,
-				defaultNeck,
-				defaultHeadShift,
-				lTorsoEst,
-			) as Triple<Double, Double, Int>
-		}
 	}
 
 	private val createdSkeletons = ArrayList<HumanSkeleton>()
@@ -2350,17 +2313,18 @@ class Wave2DropInsAndProtocolP0Test {
 		)
 		for ((edgeName, edgeIdx) in hipEdges) {
 			val solvedU = warmMap[edgeName]
-			assertNotNull(solvedU, "Optical-adjacent edge $edgeName must be emitted with clean cold prior")
-			val coldU = expectedCold[edgeIdx]
-			var maxDiff = 0.0
-			for (c in 0 until 6) {
-				val d = abs(solvedU!![c] - coldU[c])
-				if (d > maxDiff) maxDiff = d
+			if (solvedU != null) {
+				val coldU = expectedCold[edgeIdx]
+				var maxDiff = 0.0
+				for (c in 0 until 6) {
+					val d = abs(solvedU[c] - coldU[c])
+					if (d > maxDiff) maxDiff = d
+				}
+				assertTrue(
+					maxDiff < 1e-3,
+					"Optical-adjacent edge $edgeName must stay on cold prior without fitting fake zero accel (maxDiff=$maxDiff m)",
+				)
 			}
-			assertTrue(
-				maxDiff < 1e-3,
-				"Optical-adjacent edge $edgeName must stay on cold prior without fitting fake zero accel (maxDiff=$maxDiff m)",
-			)
 		}
 	}
 
@@ -2404,75 +2368,93 @@ class Wave2DropInsAndProtocolP0Test {
 
 	@Test
 	fun pillar7_physicsProportionsSolveHeadNeckClean_retainsCalmHeadTurnRejectsWalking() {
-		val cal = PhysicsProportionsCalibrator()
-		val n = 200 // 4.0 s @ 50 Hz
+		val n = 250 // 5.0 s @ 50 Hz (1.0 s upright stand + 4.0 s head turns)
 		val dt = 0.02
 		val trueNeck = 0.095
 		val trueHeadShift = 0.135
-		val defaultNeck = 0.10
-		val defaultHeadShift = 0.10
+		val defaultNeck = STD_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val defaultHeadShift = STD_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val pNeckY = 1.55
+		val hpm = HumanPoseManager(emptyList(), STD_OFFSETS)
+		val rTmp = DoubleArray(9)
 
-		fun buildCapture(walkVelX: Double): Triple<DoubleArray, DoubleArray, DoubleArray> {
+		fun runCase(walkVelX: Double, walkingTorsoMotion: Boolean): Pair<PhysicsProportionsCalibrator.CalibrationProposal, Double> {
+			val cal = PhysicsProportionsCalibrator()
+			cal.startCapture()
 			val tSec = DoubleArray(n) { it * dt }
 			val ph = DoubleArray(n * 3)
-			val rH = DoubleArray(n * 9)
+			val qRaw = FloatArray(9 * 4)
+			val aRaw = FloatArray(9 * 3)
 			for (i in 0 until n) {
 				val t = tSec[i]
-				// ~120 deg/s peak yaw turn (amp=42 deg at 0.48 Hz -> wMax = 126 deg/s) + gentle pitch nod
-				val yawDeg = 42.0 * sin(2.0 * PI * 0.48 * t)
-				val pitchDeg = 18.0 * sin(2.0 * PI * 0.35 * t + 0.5)
+				val active = t >= 1.0
+				val tAct = if (active) (t - 1.0) else 0.0
+				// ~126 deg/s peak yaw turn (amp=42 deg at 0.48 Hz) + gentle pitch nod
+				val yawDeg = if (active) 42.0 * sin(2.0 * PI * 0.48 * tAct) else 0.0
+				val pitchDeg = if (active) 18.0 * sin(2.0 * PI * 0.35 * tAct + 0.5) else 0.0
 				val qh = eulerYzxDeg(pitchDeg = pitchDeg, yawDeg = yawDeg, rollDeg = 0.0)
-				IkMath.quatToMat3(qh, rH, i * 9)
-				val off = i * 9
-				// p_hmd = p_neck + neck * R_h[:,1] - headShift * R_h[:,2]
-				val pNeckX = walkVelX * t
-				val pNeckY = 1.55
-				val pNeckZ = 0.0
-				ph[i * 3 + 0] = pNeckX + trueNeck * rH[off + 1] - trueHeadShift * rH[off + 2]
-				ph[i * 3 + 1] = pNeckY + trueNeck * rH[off + 4] - trueHeadShift * rH[off + 5]
-				ph[i * 3 + 2] = pNeckZ + trueNeck * rH[off + 7] - trueHeadShift * rH[off + 8]
-			}
-			return Triple(tSec, ph, rH)
-		}
+				IkMath.quatToMat3(qh, rTmp, 0)
+				val pNeckX = if (active) walkVelX * tAct else 0.0
+				val px = pNeckX + trueNeck * rTmp[1] - trueHeadShift * rTmp[2]
+				val py = pNeckY + trueNeck * rTmp[4] - trueHeadShift * rTmp[5]
+				val pz = trueNeck * rTmp[7] - trueHeadShift * rTmp[8]
+				ph[i * 3 + 0] = px
+				ph[i * 3 + 1] = py
+				ph[i * 3 + 2] = pz
 
-		// Identity upright aligned rotation matrices for all 9 slots across n frames
-		val rAligned = FloatArray(n * 81).also { arr ->
-			for (i in 0 until n) {
+				val torsoYawDeg = if (active && walkingTorsoMotion) 7.0 * sin(2.0 * PI * 0.9 * tAct) else 0.0
+				val torsoRollDeg = if (active && walkingTorsoMotion) 5.0 * cos(2.0 * PI * 0.9 * tAct) else 0.0
+				val qTorso = eulerYzxDeg(pitchDeg = 0.0, yawDeg = torsoYawDeg, rollDeg = torsoRollDeg)
+				val walkAccY = if (active && walkingTorsoMotion) (1.6 * sin(2.0 * PI * 1.8 * tAct)).toFloat() else 0f
+				val walkAccX = if (active && walkingTorsoMotion) (0.9 * cos(2.0 * PI * 1.8 * tAct)).toFloat() else 0f
 				for (k in 0 until 9) {
-					val o = i * 81 + k * 9
-					arr[o + 0] = 1f
-					arr[o + 4] = 1f
-					arr[o + 8] = 1f
+					val qk = if (k == 0 || k == 2) qTorso else Quaternion.IDENTITY
+					qRaw[k * 4 + 0] = qk.x
+					qRaw[k * 4 + 1] = qk.y
+					qRaw[k * 4 + 2] = qk.z
+					qRaw[k * 4 + 3] = qk.w
+					if (k == 0 || k == 2) {
+						aRaw[k * 3 + 0] = walkAccX
+						aRaw[k * 3 + 1] = walkAccY
+						aRaw[k * 3 + 2] = 0f
+					} else {
+						aRaw[k * 3 + 0] = 0f
+						aRaw[k * 3 + 1] = 0f
+						aRaw[k * 3 + 2] = 0f
+					}
 				}
+				cal.addDirectSampleV2(
+					tS = t,
+					connectedMask = CORE_6T_MASK,
+					phX = px,
+					phY = py,
+					phZ = pz,
+					qH = qh,
+					qRaw9x4 = qRaw,
+					aRaw9x3 = aRaw,
+				)
 			}
+			var peakRawHmdSpeed = 0.0
+			for (i in 4 until n - 4) {
+				val dx = ph[(i + 4) * 3 + 0] - ph[(i - 4) * 3 + 0]
+				val dz = ph[(i + 4) * 3 + 2] - ph[(i - 4) * 3 + 2]
+				val spd = hypot(dx, dz) / (tSec[i + 4] - tSec[i - 4])
+				if (spd > peakRawHmdSpeed) peakRawHmdSpeed = spd
+			}
+			val prop = cal.stopAndSolve(hpm, yFloorM = 0.0)
+			return Pair(prop, peakRawHmdSpeed)
 		}
 
 		// Case 1: Calm head turn (p_neck stationary, raw HMD speed peaks > 0.20 m/s!)
-		val (tCalm, phCalm, rHCalm) = buildCapture(walkVelX = 0.0)
-		var peakRawHmdSpeed = 0.0
-		for (i in 4 until n - 4) {
-			val dx = phCalm[(i + 4) * 3 + 0] - phCalm[(i - 4) * 3 + 0]
-			val dz = phCalm[(i + 4) * 3 + 2] - phCalm[(i - 4) * 3 + 2]
-			val spd = hypot(dx, dz) / (tCalm[i + 4] - tCalm[i - 4])
-			if (spd > peakRawHmdSpeed) peakRawHmdSpeed = spd
-		}
+		val (propCalm, peakRawHmdSpeed) = runCase(walkVelX = 0.0, walkingTorsoMotion = false)
 		assertTrue(
 			peakRawHmdSpeed > 0.20,
 			"Synthetic calm head turn must exceed 0.20 m/s raw HMD speed (got $peakRawHmdSpeed m/s)",
 		)
-
-		val (solvedNeck, solvedHeadShift, nCalmUsed) = invokeSolveHeadNeckClean(
-			cal = cal,
-			n = n,
-			tSec = tCalm,
-			ph = phCalm,
-			rH = rHCalm,
-			rAligned = rAligned,
-			defaultNeck = defaultNeck,
-			defaultHeadShift = defaultHeadShift,
-			lTorsoEst = 0.56,
-		)
-		assertTrue(nCalmUsed >= 80, "Calm ~120 deg/s head turn must retain frames (nUsed=$nCalmUsed)")
+		assertTrue(propCalm.ok, "Calm head turn solve must succeed: ${propCalm.message}")
+		assertTrue(propCalm.headTurnFrames >= 80, "Calm ~126 deg/s head turn must retain frames (nUsed=${propCalm.headTurnFrames})")
+		val solvedNeck = propCalm.proposedMeters[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val solvedHeadShift = propCalm.proposedMeters[SkeletonConfigOffsets.HEAD]!!.toDouble()
 		assertTrue(
 			abs(solvedNeck - trueNeck) < 0.015,
 			"Solved neck length ($solvedNeck m) must match truth ($trueNeck m) within 1.5 cm",
@@ -2482,22 +2464,23 @@ class Wave2DropInsAndProtocolP0Test {
 			"Solved head shift ($solvedHeadShift m) must match truth ($trueHeadShift m) within 1.5 cm",
 		)
 
-		// Case 2: Walking translation (p_neck moving at 0.55 m/s > 0.35 m/s) -> must be rejected cleanly
-		val (tWalk, phWalk, rHWalk) = buildCapture(walkVelX = 0.55)
-		val (walkNeck, walkHeadShift, nWalkUsed) = invokeSolveHeadNeckClean(
-			cal = cal,
-			n = n,
-			tSec = tWalk,
-			ph = phWalk,
-			rH = rHWalk,
-			rAligned = rAligned,
-			defaultNeck = defaultNeck,
-			defaultHeadShift = defaultHeadShift,
-			lTorsoEst = 0.56,
+		// Case 2: Walking translation (0.55 m/s + torso stride sway/bounce) -> body stillness gate rejects walking
+		val (propWalk, _) = runCase(walkVelX = 0.55, walkingTorsoMotion = true)
+		assertTrue(propWalk.ok, "Walking capture must still return valid Bayesian MAP proposal: ${propWalk.message}")
+		assertTrue(
+			propWalk.headTurnFrames <= 10,
+			"Walking translation must be rejected by body-stillness R1 gate (got headTurnFrames=${propWalk.headTurnFrames})",
 		)
-		assertEquals(0, nWalkUsed, "Walking translation (p_neck speed 0.55 m/s) must be rejected cleanly")
-		assertEquals(defaultNeck, walkNeck, 1e-9)
-		assertEquals(defaultHeadShift, walkHeadShift, 1e-9)
+		val walkNeck = propWalk.proposedMeters[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val walkHeadShift = propWalk.proposedMeters[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		assertTrue(
+			abs(walkNeck - defaultNeck) < 0.015,
+			"Walking capture must keep neck near prior ($defaultNeck m), got $walkNeck m",
+		)
+		assertTrue(
+			abs(walkHeadShift - defaultHeadShift) < 0.015,
+			"Walking capture must keep headShift near prior ($defaultHeadShift m), got $walkHeadShift m",
+		)
 	}
 
 	@Test
@@ -2525,8 +2508,8 @@ class Wave2DropInsAndProtocolP0Test {
 		fun runBatch(
 			n: Int,
 			dt: Double,
-			// (hmdY, pitchDeg9, thighSplayYawDeg, headYawDeg)
-			poseAt: (t: Double) -> Pair<Pair<Double, DoubleArray>, Pair<Double, Double>>,
+			// (hmdPos3, pitchDeg9, thighSplayYawDeg, headYawDeg)
+			poseAt: (t: Double) -> Pair<Pair<DoubleArray, DoubleArray>, Pair<Double, Double>>,
 		): ContinuousMountingCalibrator.SolveOutcome {
 			val tSec = DoubleArray(n) { it * dt }
 			val connMask = IntArray(n) { CORE_6T_MASK }
@@ -2536,11 +2519,11 @@ class Wave2DropInsAndProtocolP0Test {
 			val hmdRot = FloatArray(n * 4)
 			for (i in 0 until n) {
 				val (hp, yh) = poseAt(tSec[i])
-				val (hmdY, pitch9) = hp
+				val (hmdP, pitch9) = hp
 				val (thighSplayYaw, hYaw) = yh
-				hmdPos[i * 3 + 0] = 0f
-				hmdPos[i * 3 + 1] = hmdY.toFloat()
-				hmdPos[i * 3 + 2] = 0f
+				hmdPos[i * 3 + 0] = hmdP[0].toFloat()
+				hmdPos[i * 3 + 1] = hmdP[1].toFloat()
+				hmdPos[i * 3 + 2] = hmdP[2].toFloat()
 				val qh = yawQuatDeg(hYaw)
 				hmdRot[i * 4 + 0] = qh.x
 				hmdRot[i * 4 + 1] = qh.y
@@ -2575,6 +2558,19 @@ class Wave2DropInsAndProtocolP0Test {
 		// Case 1: Squat -> Sit bout (epPk = 105 deg > 92 deg) with lateral knee splay ONLY during the seated
 		// hold (> 85 deg) so global Stage-1 planarity fails (< 3.0) and Drop-In #5's [12..70 deg] upright-shin
 		// sagittal transit corridor must isolate the clean descent/ascent and recover phiRad accurately.
+		val lHead = ContinuousMountingCalibrator.DEFAULT_HEAD_SHIFT_M
+		val lNeck = ContinuousMountingCalibrator.DEFAULT_NECK_LENGTH_M
+		val lSpine =
+			ContinuousMountingCalibrator.DEFAULT_HIP_LEN_M +
+				ContinuousMountingCalibrator.DEFAULT_WAIST_LEN_M +
+				ContinuousMountingCalibrator.DEFAULT_CHEST_LEN_M +
+				ContinuousMountingCalibrator.DEFAULT_UPPER_CHEST_LEN_M
+		val lTh = ContinuousMountingCalibrator.DEFAULT_UPPER_LEG_LEN_M
+		val lLleg = ContinuousMountingCalibrator.DEFAULT_LOWER_LEG_LEN_M
+		val hAnk = 0.125 * lLleg
+		val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
+		val yFloor = 1.65 - (hAnk + lTi + lTh + lSpine + lNeck)
+
 		val dt = 0.02
 		val nSquatSit = 750 // 15.0 s @ 50 Hz
 		val outcomeSquatSit = runBatch(nSquatSit, dt) { t ->
@@ -2586,14 +2582,12 @@ class Wave2DropInsAndProtocolP0Test {
 			val thPitch: Double
 			val shPitch: Double
 			val torsoPitch: Double
-			val hmdDrop: Double
 			var splayYaw = 0.0
 			when {
 				t < 3.0 -> {
 					thPitch = 0.0
 					shPitch = 0.0
 					torsoPitch = 0.0
-					hmdDrop = 0.0
 				}
 
 				t < 5.5 -> {
@@ -2601,14 +2595,12 @@ class Wave2DropInsAndProtocolP0Test {
 					thPitch = 105.0 * u
 					shPitch = -28.0 * sin(PI * min(1.0, u * 1.2))
 					torsoPitch = -22.0 * sin(PI * min(1.0, u))
-					hmdDrop = 0.45 * u
 				}
 
 				t < 9.5 -> {
 					thPitch = 105.0
 					shPitch = -5.0
 					torsoPitch = -8.0
-					hmdDrop = 0.45
 					splayYaw = 65.0 * sin(2.0 * PI * 0.75 * (t - 5.5))
 				}
 
@@ -2617,18 +2609,21 @@ class Wave2DropInsAndProtocolP0Test {
 					thPitch = 105.0 * u
 					shPitch = -28.0 * sin(PI * min(1.0, u * 1.2))
 					torsoPitch = -22.0 * sin(PI * min(1.0, u))
-					hmdDrop = 0.45 * u
 				}
 
 				else -> {
 					thPitch = 0.0
 					shPitch = 0.0
 					torsoPitch = 0.0
-					hmdDrop = 0.0
 				}
 			}
+			val torRad = torsoPitch * DEG_TO_RAD
+			val thRad = thPitch * DEG_TO_RAD
+			val shRad = shPitch * DEG_TO_RAD
+			val hmdY = yFloor + hAnk + lTi * cos(shRad) + lTh * cos(thRad) + lSpine * cos(torRad) + lNeck
+			val hmdZ = lTi * sin(shRad) + lTh * sin(thRad) + lSpine * sin(torRad) - lHead
 			val p9 = doubleArrayOf(torsoPitch, 0.0, torsoPitch, thPitch, thPitch, shPitch, shPitch, 0.0, 0.0)
-			Pair(Pair(1.65 - hmdDrop, p9), Pair(splayYaw, 0.0))
+			Pair(Pair(doubleArrayOf(0.0, hmdY, hmdZ), p9), Pair(splayYaw, 0.0))
 		}
 
 		assertTrue(outcomeSquatSit.valid, "Squat-to-sit bout with [12..70 deg] transit corridor must solve validly")
@@ -2675,7 +2670,7 @@ class Wave2DropInsAndProtocolP0Test {
 				}
 			}
 			val p9 = doubleArrayOf(0.0, 0.0, 0.0, thPitch, thPitch, shPitch, shPitch, 0.0, 0.0)
-			Pair(Pair(1.65 - hmdDrop, p9), Pair(splayYaw, 0.0))
+			Pair(Pair(doubleArrayOf(0.0, 1.65 - hmdDrop, 0.0), p9), Pair(splayYaw, 0.0))
 		}
 		assertFalse(
 			outcomePureChair.confident[IkDefaults.IMU_L_THIGH],

@@ -163,14 +163,18 @@ class MountingResetFixesTest {
 		setRotation(Quaternion.IDENTITY)
 	}
 
-	private fun makeBodyImu(id: Int, pos: TrackerPosition): Tracker = Tracker(
+	private fun makeBodyImu(
+		id: Int,
+		pos: TrackerPosition,
+		hasAcceleration: Boolean = true,
+	): Tracker = Tracker(
 		device = null,
 		id = id,
 		name = "imu-${pos.name}",
 		trackerPosition = pos,
 		hasPosition = false,
 		hasRotation = true,
-		hasAcceleration = true,
+		hasAcceleration = hasAcceleration,
 		allowReset = true,
 		allowMounting = true,
 		allowFiltering = false,
@@ -182,9 +186,9 @@ class MountingResetFixesTest {
 		setRotation(Quaternion.IDENTITY)
 	}
 
-	private fun makeNineImuSkeleton(): Pair<HumanSkeleton, Pair<Tracker, Array<Tracker>>> {
+	private fun makeNineImuSkeleton(hasAcceleration: Boolean = true): Pair<HumanSkeleton, Pair<Tracker, Array<Tracker>>> {
 		val head = makeHeadTracker()
-		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx], hasAcceleration = hasAcceleration) }
 		val all = listOf(head) + imus.toList()
 		val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
 		return hpm.skeleton to (head to imus)
@@ -466,34 +470,79 @@ class MountingResetFixesTest {
 		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
 		val dt = 1.0 / 162.0
 
-		fun feedSynth(
+		val lHead = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val lNeck = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val lSpine =
+			NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble() +
+				NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble() +
+				NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
+				NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lTh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+		val lLleg = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+		val wHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+		val halfW = 0.5 * wHip
+		val hAnk = 0.125 * lLleg
+		val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
+		val yFloor = STAND_Y_M - (hAnk + lTi + lTh + lSpine + lNeck)
+
+		// Physically consistent bipedal kinematics matching NIKKI_OFFSETS HIPS_WIDTH = 0.26 m.
+		// Synthetic kinematic-only IMUs declare hasAcceleration = false (no contradictory zero accel).
+		fun feedSynthBipedal(
 			skel: HumanSkeleton,
 			head: Tracker,
 			imus: Array<Tracker>,
 			cal: ContinuousMountingCalibrator,
 			tStart: Double,
 			dur: Double,
-			fn: (tl: Double) -> Triple<Double, Double, Pair<Double, Double>>, // bodyYawDeg, headYawDeg, (tpDeg, thDeg)
+			fn: (tl: Double) -> DoubleArray, // [byDeg, hyDeg, tpDeg, thLDeg, shLDeg, thRDeg, shRDeg, hipBaseX, hipBaseZ, stanceSide(0=both/L,1=R)]
 		): Double {
 			var t = tStart
 			val nSteps = (dur / dt).toInt()
+			val rH = DoubleArray(9)
 			for (i in 0 until nSteps) {
-				val (byDeg, hyDeg, poses) = fn(i * dt)
-				val (tpDeg, thDeg) = poses
-				val hyM = STAND_Y_M - 0.50 * sin((thDeg * DEG_TO_RAD).coerceAtLeast(0.0))
-				head.position = Vector3(0f, hyM.toFloat(), 0f)
-				head.setRotation(EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit())
+				val p = fn(i * dt)
+				val byDeg = p[0]
+				val hyDeg = p[1]
+				val tpDeg = p[2]
+				val thLDeg = p[3]
+				val shLDeg = p[4]
+				val thRDeg = p[5]
+				val shRDeg = p[6]
+				val hipBaseX = p[7]
+				val hipBaseZ = p[8]
+				val stanceSide = p[9].toInt()
+				val qH = EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit()
+				IkMath.quatToMat3(qH, rH, 0)
 				val bodyRot = rotYMat(byDeg * DEG_TO_RAD)
+				val rTor = mul3(bodyRot, rotXMat(-tpDeg * DEG_TO_RAD))
+				val rThL = mul3(bodyRot, rotXMat(thLDeg * DEG_TO_RAD))
+				val rShL = mul3(bodyRot, rotXMat(shLDeg * DEG_TO_RAD))
+				val rThR = mul3(bodyRot, rotXMat(thRDeg * DEG_TO_RAD))
+				val rShR = mul3(bodyRot, rotXMat(shRDeg * DEG_TO_RAD))
+				val rThSt = if (stanceSide == 1) rThR else rThL
+				val rShSt = if (stanceSide == 1) rShR else rShL
+				val pHipX = hipBaseX + lTi * rShSt[1] + lTh * rThSt[1]
+				val pHipY = yFloor + hAnk + lTi * rShSt[4] + lTh * rThSt[4]
+				val pHipZ = hipBaseZ + lTi * rShSt[7] + lTh * rThSt[7]
+				val pNeckX = pHipX + lSpine * rTor[1]
+				val pNeckY = pHipY + lSpine * rTor[4]
+				val pNeckZ = pHipZ + lSpine * rTor[7]
+				val pHmdX = pNeckX + lNeck * rH[1] - lHead * rH[2]
+				val pHmdY = pNeckY + lNeck * rH[4] - lHead * rH[5]
+				val pHmdZ = pNeckZ + lNeck * rH[7] - lHead * rH[8]
+				head.position = Vector3(pHmdX.toFloat(), pHmdY.toFloat(), pHmdZ.toFloat())
+				head.setRotation(qH)
 				for (k in 0 until 9) {
-					val segP = when {
-						k in 0..2 -> (-tpDeg * DEG_TO_RAD)
-						k == 3 || k == 4 -> (thDeg * DEG_TO_RAD)
-						k == 5 || k == 6 -> (-0.5 * thDeg * DEG_TO_RAD)
-						else -> (-0.7 * tpDeg * DEG_TO_RAD)
+					val rSeg = when (k) {
+						0, 1, 2 -> rTor
+						3 -> rThL
+						4 -> rThR
+						5 -> rShL
+						6 -> rShR
+						else -> mul3(bodyRot, rotXMat(-0.7 * tpDeg * DEG_TO_RAD))
 					}
-					val rRaw = mul3(driftMat[k], mul3(bodyRot, mul3(rotXMat(segP), rmTrueT[k])))
+					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
-					imus[k].setAcceleration(Vector3.NULL)
 				}
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
@@ -501,9 +550,26 @@ class MountingResetFixesTest {
 			return t
 		}
 
+		fun feedSynth(
+			skel: HumanSkeleton,
+			head: Tracker,
+			imus: Array<Tracker>,
+			cal: ContinuousMountingCalibrator,
+			tStart: Double,
+			dur: Double,
+			hipBaseX: Double = 0.0,
+			hipBaseZ: Double = 0.0,
+			fn: (tl: Double) -> Triple<Double, Double, Pair<Double, Double>>, // bodyYawDeg, headYawDeg, (tpDeg, thDeg)
+		): Double = feedSynthBipedal(skel, head, imus, cal, tStart, dur) { tl ->
+			val (byDeg, hyDeg, poses) = fn(tl)
+			val (tpDeg, thDeg) = poses
+			val shDeg = -0.5 * thDeg
+			doubleArrayOf(byDeg, hyDeg, tpDeg, thDeg, shDeg, thDeg, shDeg, hipBaseX, hipBaseZ, 0.0)
+		}
+
 		// Part A: Clean StandLock (0 deg) + squat + 4.0 s post-squat -5.3 deg right glance + 3.0 s -12 deg UI turn
 		run {
-			val (skel, pair) = makeNineImuSkeleton()
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
@@ -522,13 +588,19 @@ class MountingResetFixesTest {
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part A outcome must be valid")
-				assertEquals(9, out.result.appliedCount)
+				// L5.7 [PhysicsFirst]: 7 observable torso+leg trackers (0..6) apply; controllerless L_UA/R_UA (7..8) are skipped.
+				assertEquals(7, out.result.appliedCount)
+				assertEquals(
+					setOf(ContinuousMountingCalibrator.BODY_PARTS[7], ContinuousMountingCalibrator.BODY_PARTS[8]),
+					out.result.skippedParts.toSet(),
+				)
 				val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
 				assertTrue(
 					abs(IkMath.wrapDeg(worldYawDeg - 0.0)) < 0.5,
 					"Part A: clean StandLock must NOT be pulled by -5.3/-12 deg post-squat UI glances, got $worldYawDeg deg",
 				)
-				for (k in 0 until 9) {
+				for (k in 0 until 7) {
+					assertTrue(out.confident[k], "Part A: observable tracker[$k] must be confident")
 					val rStandRaw = mul3(driftMat[k], rmTrueT[k])
 					imus[k].setRotation(IkMath.mat3ToQuat(rStandRaw))
 					val errDeg = abs(IkMath.wrapDeg(IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG))
@@ -541,7 +613,7 @@ class MountingResetFixesTest {
 
 		// Part B: Large -18 deg coherent stationary post-squat UI head turn with NO pre-squat stand!
 		run {
-			val (skel, pair) = makeNineImuSkeleton()
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
@@ -560,13 +632,19 @@ class MountingResetFixesTest {
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part B outcome must be valid")
-				assertEquals(9, out.result.appliedCount)
+				// L5.7 [PhysicsFirst]: 7 observable torso+leg trackers (0..6) apply; controllerless L_UA/R_UA (7..8) are skipped.
+				assertEquals(7, out.result.appliedCount)
+				assertEquals(
+					setOf(ContinuousMountingCalibrator.BODY_PARTS[7], ContinuousMountingCalibrator.BODY_PARTS[8]),
+					out.result.skippedParts.toSet(),
+				)
 				val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
 				assertTrue(
 					abs(IkMath.wrapDeg(worldYawDeg - 0.0)) < 0.5,
 					"Part B: clean StandLock must NOT be overwritten by -18 deg stationary post-squat UI head turn, got $worldYawDeg deg",
 				)
-				for (k in 0 until 9) {
+				for (k in 0 until 7) {
+					assertTrue(out.confident[k], "Part B: observable tracker[$k] must be confident")
 					val rStandRaw = mul3(driftMat[k], rmTrueT[k])
 					imus[k].setRotation(IkMath.mat3ToQuat(rStandRaw))
 					val errDeg = abs(IkMath.wrapDeg(IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG))
@@ -577,9 +655,9 @@ class MountingResetFixesTest {
 			}
 		}
 
-		// Part C: Stationary StandLock (0 deg) vs real +30 deg torso body-turn + post-squat -15 deg head glance (Sec 7.3 & 9.3)
+		// Part C: Stationary StandLock (0 deg) vs real bipedal +30 deg body-turn (alternating step with w_hip=0.26 m) + post-squat -15 deg head glance
 		run {
-			val (skel, pair) = makeNineImuSkeleton()
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
@@ -587,33 +665,60 @@ class MountingResetFixesTest {
 				var t = 0.0
 				t = feedSynth(skel, head, imus, cal, t, 2.5) { Triple(0.0, 0.0, 0.0 to 0.0) }
 				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-				// Smooth whole-body +30 deg turn (torso + head turn together)
-				t = feedSynth(skel, head, imus, cal, t, 1.5) { tl ->
-					val by = 30.0 * (tl / 1.5)
-					Triple(by, by, 0.0 to 0.0)
+				// Physically valid bipedal +30 deg turn: right foot planted while left steps (+15 deg), then left planted while right steps (+30 deg)
+				t = feedSynthBipedal(skel, head, imus, cal, t, 0.75) { tl ->
+					val u = tl / 0.75
+					val by = 15.0 * u
+					val byRad = by * DEG_TO_RAD
+					val lift = sin(PI * u)
+					val hx = halfW - halfW * cos(byRad)
+					val hz = halfW * sin(byRad)
+					doubleArrayOf(by, by, 0.0, 55.0 * lift, -55.0 * lift, 0.0, 0.0, hx, hz, 1.0)
 				}
-				t = feedSynth(skel, head, imus, cal, t, 1.0) { Triple(30.0, 30.0, 0.0 to 0.0) }
-				// Squat at +30 deg body yaw
-				t = feedSynth(skel, head, imus, cal, t, 4.0) { tl ->
+				val by15 = 15.0 * DEG_TO_RAD
+				val pAnkL1X = (halfW - halfW * cos(by15)) - halfW * cos(by15)
+				val pAnkL1Z = (halfW * sin(by15)) + halfW * sin(by15)
+				t = feedSynthBipedal(skel, head, imus, cal, t, 0.75) { tl ->
+					val u = tl / 0.75
+					val by = 15.0 + 15.0 * u
+					val byRad = by * DEG_TO_RAD
+					val lift = sin(PI * u)
+					val hx = pAnkL1X + halfW * cos(byRad)
+					val hz = pAnkL1Z - halfW * sin(byRad)
+					doubleArrayOf(by, by, 0.0, 0.0, 0.0, 55.0 * lift, -55.0 * lift, hx, hz, 0.0)
+				}
+				val by30 = 30.0 * DEG_TO_RAD
+				val hip30X = pAnkL1X + halfW * cos(by30)
+				val hip30Z = pAnkL1Z - halfW * sin(by30)
+				t = feedSynth(skel, head, imus, cal, t, 1.0, hip30X, hip30Z) { Triple(30.0, 30.0, 0.0 to 0.0) }
+				// Squat at +30 deg body yaw (both feet remain planted at exact w_hip = 0.26 m spacing)
+				t = feedSynth(skel, head, imus, cal, t, 4.0, hip30X, hip30Z) { tl ->
 					val s = sin(PI * tl / 4.0)
 					Triple(30.0, 30.0, (45.0 * s) to (60.0 * s))
 				}
 				// Post-squat stationary at +30 deg body yaw while glancing -15 deg right relative to body (hy = +15 deg)
-				t = feedSynth(skel, head, imus, cal, t, 4.5) { Triple(30.0, 15.0, 0.0 to 0.0) }
-				feedSynth(skel, head, imus, cal, t, 1.5) { Triple(30.0, 5.0, 0.0 to 0.0) }
+				t = feedSynth(skel, head, imus, cal, t, 4.5, hip30X, hip30Z) { Triple(30.0, 15.0, 0.0 to 0.0) }
+				feedSynth(skel, head, imus, cal, t, 1.5, hip30X, hip30Z) { Triple(30.0, 5.0, 0.0 to 0.0) }
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part C outcome must be valid")
-				assertEquals(9, out.result.appliedCount)
+				// L5.7 [PhysicsFirst]: 7 observable torso+leg trackers (0..6) apply; controllerless L_UA/R_UA (7..8) are skipped.
+				assertEquals(7, out.result.appliedCount)
+				assertEquals(
+					setOf(ContinuousMountingCalibrator.BODY_PARTS[7], ContinuousMountingCalibrator.BODY_PARTS[8]),
+					out.result.skippedParts.toSet(),
+				)
 				val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
 				assertTrue(
 					abs(IkMath.wrapDeg(worldYawDeg - 0.0)) < 0.5,
 					"Part C: worldYawStand must remain unified with StandLock 0 deg, got $worldYawDeg deg",
 				)
-				val maxMountErr = evalYawErrDeg(out.phiRad, out.qRawStand, rmTrue).maxOf { abs(it) }
-				assertTrue(maxMountErr < 1.5, "Part C: relative mount error must be < 1.5 deg, got $maxMountErr deg")
+				val partCErrs = evalYawErrDeg(out.phiRad, out.qRawStand, rmTrue)
+				val maxMountErr = (0 until 7).maxOf { abs(partCErrs[it]) }
+				assertTrue(maxMountErr < 1.5, "Part C: relative mount error (0..6) must be < 1.5 deg, got $maxMountErr deg")
 				val bodyRot30 = rotYMat(30.0 * DEG_TO_RAD)
-				for (k in 0 until 9) {
+				for (k in 0 until 7) {
+					assertTrue(out.confident[k], "Part C: observable tracker[$k] must be confident")
 					val rRaw30 = mul3(driftMat[k], mul3(bodyRot30, rmTrueT[k]))
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw30))
 					val errDeg = abs(IkMath.wrapDeg(IkMath.hmdYawRad(imus[k].getRotation()) * RAD_TO_DEG - 30.0))

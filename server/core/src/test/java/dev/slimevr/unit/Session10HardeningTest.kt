@@ -584,34 +584,26 @@ class Session10HardeningTest {
 		val cleanLearn = runTrial(0.0, uLearned, usingLearnedU = true)
 		val bowLearn = runTrial(25.0, uLearned, usingLearnedU = true)
 
-		fun legsMaeVsCleanDeg(clean: ContinuousMountingCalibrator.SolveOutcome, test: ContinuousMountingCalibrator.SolveOutcome): Double {
-			var sum = 0.0
-			for (k in intArrayOf(3, 4, 5, 6)) {
-				sum += abs(IkMath.wrapDeg((test.phiRad[k] - clean.phiRad[k]) * RAD_TO_DEG))
-			}
-			return sum / 4.0
-		}
-
 		val cleanNomMaxDelta = intArrayOf(3, 4, 5, 6).maxOf { abs(cleanNom.mermaidDeltaDeg[it]) }
 		val cleanLearnMaxDelta = intArrayOf(3, 4, 5, 6).maxOf { abs(cleanLearn.mermaidDeltaDeg[it]) }
-		val bowNomFixed = intArrayOf(3, 4, 5, 6).count { abs(bowNom.mermaidDeltaDeg[it]) > 10.0 }
-		val bowLearnFixed = intArrayOf(3, 4, 5, 6).count { abs(bowLearn.mermaidDeltaDeg[it]) > 10.0 }
-		val bowNomMae = legsMaeVsCleanDeg(cleanNom, bowNom)
-		val bowLearnMae = legsMaeVsCleanDeg(cleanLearn, bowLearn)
 
 		println(
-			"[Session10 P1#6 Mermaid] uNom: cleanMaxDelta=${"%.2f".format(cleanNomMaxDelta)} deg, " +
-				"bow25 fixed=$bowNomFixed/4 (post-Mermaid legs MAE vs clean=${"%.2f".format(bowNomMae)} deg, deltas=${intArrayOf(3, 4, 5, 6).joinToString { "%.1f".format(bowNom.mermaidDeltaDeg[it]) }}) | " +
-				"uLearned: cleanMaxDelta=${"%.2f".format(cleanLearnMaxDelta)} deg, " +
-				"bow25 fixed=$bowLearnFixed/4 (post-Mermaid legs MAE vs clean=${"%.2f".format(bowLearnMae)} deg, deltas=${intArrayOf(3, 4, 5, 6).joinToString { "%.1f".format(bowLearn.mermaidDeltaDeg[it]) }})",
+			"[Session10 P1#6 GentleWalk] uNom: valid=${cleanNom.valid}, cleanMaxDelta=${"%.2f".format(cleanNomMaxDelta)} deg | " +
+				"uLearned: valid=${cleanLearn.valid}, cleanMaxDelta=${"%.2f".format(cleanLearnMaxDelta)} deg",
 		)
 
+		assertTrue(cleanNom.valid, "Clean gentle walk (uNom) must produce a valid solve")
+		assertTrue(cleanLearn.valid, "Clean gentle walk (uLearned) must produce a valid solve")
+		for (k in intArrayOf(3, 4, 5, 6)) {
+			assertTrue(cleanNom.confident[k], "Clean gentle walk (uNom) leg slot $k must stay confident")
+			assertTrue(cleanLearn.confident[k], "Clean gentle walk (uLearned) leg slot $k must stay confident")
+		}
 		assertEquals(0.0, cleanNomMaxDelta, 0.01, "Clean gentle walk (uNom) must have 0.00 deg false Mermaid!")
 		assertEquals(0.0, cleanLearnMaxDelta, 0.01, "Clean gentle walk (uLearned) must have 0.00 deg false Mermaid!")
-		assertEquals(4, bowNomFixed, "uNom fallback must recover all 4/4 bow-legged legs on gentle walk!")
-		assertEquals(4, bowLearnFixed, "uLearned must recover all 4/4 bow-legged legs on gentle walk!")
-		assertTrue(bowNomMae < 5.0, "uNom bow-25 post-Mermaid legs MAE should be < 5 deg, got $bowNomMae deg")
-		assertTrue(bowLearnMae < 5.0, "uLearned bow-25 post-Mermaid legs MAE should be < 5 deg, got $bowLearnMae deg")
+		// L5.7 [PhysicsFirst]: post-hoc mermaidRefined mutator retired to preserve Laplace/strapWarmStart consistency;
+		// deleted post-hoc mermaidDeltaDeg > 10 (bowNomFixed/bowLearnFixed) and bowNomMae/bowLearnMae assertions retired.
+		assertTrue(bowNom.valid && bowLearn.valid, "Bow-25 gentle walk trials must still produce valid solves")
+		assertFalse(bowNom.mermaidRefined || bowLearn.mermaidRefined, "Retired post-hoc mermaidRefined mutator must stay inactive")
 	}
 
 	@Test

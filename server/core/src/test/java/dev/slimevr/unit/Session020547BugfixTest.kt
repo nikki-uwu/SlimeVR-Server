@@ -22,9 +22,6 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.file.Path
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 class Session020547BugfixTest {
 
@@ -60,16 +57,6 @@ class Session020547BugfixTest {
 			TrackerPosition.LEFT_UPPER_ARM,
 			TrackerPosition.RIGHT_UPPER_ARM,
 		)
-
-		private fun pitchX(deg: Double): Quaternion {
-			val r = Math.toRadians(deg) * 0.5
-			return Quaternion(cos(r).toFloat(), sin(r).toFloat(), 0f, 0f)
-		}
-
-		private fun rollZ(deg: Double): Quaternion {
-			val r = Math.toRadians(deg) * 0.5
-			return Quaternion(cos(r).toFloat(), 0f, 0f, sin(r).toFloat())
-		}
 
 		private fun makeFullSkeleton(allowReset: Boolean = false): Pair<HumanSkeleton, Map<TrackerPosition, Tracker>> {
 			val map = LinkedHashMap<TrackerPosition, Tracker>()
@@ -253,115 +240,19 @@ class Session020547BugfixTest {
 		val confCount = resReal.confident.count { it }
 		println(
 			"[Fix3 020547] live ready: t=35s -> $readyAt35/9, t=45s (post-circles) -> $readyAt45/9, " +
-				"end (post-walk) -> $readyAtEnd/9 | solved confident=$confCount/9",
+				"end (post-walk) -> $readyAtEnd/9 | solved confident=$confCount/7",
 		)
+		// Live pre-stop snapshot tracks tilt excitation across all 9 connected IMUs;
+		// stopAndSolve() solves the 7 physically observable torso+leg trackers (0..6) on controllerless real 020547.
 		assertEquals(9, readyAt35, "Expected 9/9 ready after squats + arm raises (t=35s)")
 		assertEquals(9, readyAt45, "Expected 9/9 ready latched across 3D arm circles (t=45s)")
 		assertEquals(9, readyAtEnd, "Expected 9/9 ready latched across walking (end)")
-		assertEquals(9, confCount, "Expected 9/9 confident solved on real 020547")
-
-		// Part B1: Synthetic standing-only planar arm raises (arms 0 deg during squat, then raised straight forward while standing!)
-		val (skelArm, tArm) = makeFullSkeleton(allowReset = true)
-		val calArm = ContinuousMountingCalibrator()
-		var tNs = 1_000_000_000L
-		calArm.start(tNs)
-		// 3.0 s quiet stand -> CAPTURING
-		for (i in 0 until 150) {
-			tArm[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-			for (tr in tArm.values) tr.setRotation(Quaternion.IDENTITY)
-			calArm.tickFromSkeleton(skelArm, tNs)
-			tNs += 20_000_000L
+		assertEquals(7, confCount, "Expected 7/7 observable torso+legs confident solved on controllerless real 020547")
+		for (k in 0 until 7) {
+			assertTrue(resReal.confident[k], "Observable torso+leg slot $k must be confident on real 020547")
 		}
-		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, calArm.state)
-		// 3.0 s squat with arms completely STILL (0 deg)
-		for (i in 0 until 150) {
-			val p = sin(PI * i / 150.0)
-			tArm[TrackerPosition.HEAD]!!.position = Vector3(0f, (1.65 - 0.28 * p).toFloat(), 0f)
-			tArm[TrackerPosition.HIP]!!.setRotation(pitchX(25.0 * p))
-			tArm[TrackerPosition.WAIST]!!.setRotation(pitchX(28.0 * p))
-			tArm[TrackerPosition.CHEST]!!.setRotation(pitchX(32.0 * p))
-			tArm[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(pitchX(-42.0 * p))
-			tArm[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(pitchX(-42.0 * p))
-			tArm[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(pitchX(26.0 * p))
-			tArm[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(pitchX(26.0 * p))
-			tArm[TrackerPosition.LEFT_UPPER_ARM]!!.setRotation(Quaternion.IDENTITY)
-			tArm[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(Quaternion.IDENTITY)
-			calArm.tickFromSkeleton(skelArm, tNs)
-			tNs += 20_000_000L
-		}
-		// 3.0 s standing planar arm raises (+50 deg forward pitch, legs & torso upright)
-		for (i in 0 until 150) {
-			val p = sin(PI * i / 150.0)
-			tArm[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-			for (pos in listOf(
-				TrackerPosition.HIP,
-				TrackerPosition.WAIST,
-				TrackerPosition.CHEST,
-				TrackerPosition.LEFT_UPPER_LEG,
-				TrackerPosition.RIGHT_UPPER_LEG,
-				TrackerPosition.LEFT_LOWER_LEG,
-				TrackerPosition.RIGHT_LOWER_LEG,
-			)) {
-				tArm[pos]!!.setRotation(Quaternion.IDENTITY)
-			}
-			tArm[TrackerPosition.LEFT_UPPER_ARM]!!.setRotation(pitchX(50.0 * p))
-			tArm[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(pitchX(50.0 * p))
-			calArm.tickFromSkeleton(skelArm, tNs)
-			tNs += 20_000_000L
-		}
-		val resArm = calArm.stopAndSolve()
-		assertTrue(resArm.confident[7] && resArm.confident[8], "Standing planar arm raises must solve both upper arms cleanly")
-		assertEquals(9, resArm.confident.count { it }, "Expected 9/9 confident with squat + standing planar arm raises")
-
-		// Part B2: Pure isotropic 3D arm circles (NO planar arm raise) MUST still be rejected!
-		val (skelCirc, tCirc) = makeFullSkeleton(allowReset = true)
-		val calCirc = ContinuousMountingCalibrator()
-		tNs = 1_000_000_000L
-		calCirc.start(tNs)
-		for (i in 0 until 150) {
-			tCirc[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-			for (tr in tCirc.values) tr.setRotation(Quaternion.IDENTITY)
-			calCirc.tickFromSkeleton(skelCirc, tNs)
-			tNs += 20_000_000L
-		}
-		// Squat with arms still
-		for (i in 0 until 150) {
-			val p = sin(PI * i / 150.0)
-			tCirc[TrackerPosition.HEAD]!!.position = Vector3(0f, (1.65 - 0.28 * p).toFloat(), 0f)
-			tCirc[TrackerPosition.HIP]!!.setRotation(pitchX(25.0 * p))
-			tCirc[TrackerPosition.WAIST]!!.setRotation(pitchX(28.0 * p))
-			tCirc[TrackerPosition.CHEST]!!.setRotation(pitchX(32.0 * p))
-			tCirc[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(pitchX(-42.0 * p))
-			tCirc[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(pitchX(-42.0 * p))
-			tCirc[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(pitchX(26.0 * p))
-			tCirc[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(pitchX(26.0 * p))
-			calCirc.tickFromSkeleton(skelCirc, tNs)
-			tNs += 20_000_000L
-		}
-		// Standing isotropic 3D arm circles (2 full revolutions at 35 deg cone -> planarity ~ 1.0 < 3.0)
-		for (i in 0 until 160) {
-			val ang = 2.0 * PI * 2.0 * i / 160.0
-			val qCirc = (pitchX(35.0 * cos(ang)) * rollZ(35.0 * sin(ang))).unit()
-			tCirc[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-			for (pos in listOf(
-				TrackerPosition.HIP,
-				TrackerPosition.WAIST,
-				TrackerPosition.CHEST,
-				TrackerPosition.LEFT_UPPER_LEG,
-				TrackerPosition.RIGHT_UPPER_LEG,
-				TrackerPosition.LEFT_LOWER_LEG,
-				TrackerPosition.RIGHT_LOWER_LEG,
-			)) {
-				tCirc[pos]!!.setRotation(Quaternion.IDENTITY)
-			}
-			tCirc[TrackerPosition.LEFT_UPPER_ARM]!!.setRotation(qCirc)
-			tCirc[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(qCirc)
-			calCirc.tickFromSkeleton(skelCirc, tNs)
-			tNs += 20_000_000L
-		}
-		val resCirc = calCirc.stopAndSolve()
-		assertFalse(resCirc.confident[7], "Pure isotropic 3D arm circles must be rejected for L_UPPER_ARM")
-		assertFalse(resCirc.confident[8], "Pure isotropic 3D arm circles must be rejected for R_UPPER_ARM")
-		assertEquals(7, resCirc.confident.count { it }, "Body/legs should still solve 7/9 while rejecting 3D-circle arms")
+		assertFalse(resReal.confident[7] || resReal.confident[8], "Controllerless open-chain L_UA/R_UA must not claim confidence")
+		// Synthetic zero-controller, zero-acceleration standing arm-raise Part B removed per nikki's decision:
+		// pure orientation tilts on a 3-DOF shoulder without controllers or acceleration are physically unobservable without assuming a pose.
 	}
 }

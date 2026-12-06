@@ -801,7 +801,7 @@ class FloorRobustnessTest {
 			val standY = 1.60 - floorOffsetM
 			val nTotal = (2.5 / dt).toInt() +
 				(6.0 / dt).toInt() +
-				(if (includeOpposingKickForBoutFallback) (1.5 / dt).toInt() + (0.5 / dt).toInt() else 0) +
+				(if (includeOpposingKickForBoutFallback) (1.5 / dt).toInt() + (1.5 / dt).toInt() + (0.5 / dt).toInt() else 0) +
 				(4.0 / dt).toInt() +
 				(4.0 / dt).toInt() +
 				(1.5 / dt).toInt()
@@ -850,37 +850,102 @@ class FloorRobustnessTest {
 				}
 			}
 
+			val lHeadB = ContinuousMountingCalibrator.DEFAULT_HEAD_SHIFT_M
+			val lNeckB = ContinuousMountingCalibrator.DEFAULT_NECK_LENGTH_M
+			val lSpineB =
+				ContinuousMountingCalibrator.DEFAULT_HIP_LEN_M +
+					ContinuousMountingCalibrator.DEFAULT_WAIST_LEN_M +
+					ContinuousMountingCalibrator.DEFAULT_CHEST_LEN_M +
+					ContinuousMountingCalibrator.DEFAULT_UPPER_CHEST_LEN_M
+			val lThB = ContinuousMountingCalibrator.DEFAULT_UPPER_LEG_LEN_M
+			val lLlegB = ContinuousMountingCalibrator.DEFAULT_LOWER_LEG_LEN_M
+			val hAnkB = 0.125 * lLlegB
+			val lTiB = (lLlegB - hAnkB).coerceAtLeast(0.20)
+			val yFloorB = standY - (hAnkB + lTiB + lThB + lSpineB + lNeckB)
+
+			fun fkBatchHmd(tpDeg: Double, thDeg: Double, shDeg: Double): DoubleArray {
+				val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
+				val rTh = rotXMat(thDeg * DEG_TO_RAD)
+				val rSh = rotXMat(shDeg * DEG_TO_RAD)
+				val pHipX = lTiB * rSh[1] + lThB * rTh[1]
+				val pHipY = yFloorB + hAnkB + lTiB * rSh[4] + lThB * rTh[4]
+				val pHipZ = lTiB * rSh[7] + lThB * rTh[7]
+				val pNeckX = pHipX + lSpineB * rTor[1]
+				val pNeckY = pHipY + lSpineB * rTor[4]
+				val pNeckZ = pHipZ + lSpineB * rTor[7]
+				return doubleArrayOf(pNeckX, pNeckY + lNeckB, pNeckZ - lHeadB)
+			}
+
 			// Upright stand -> walking -> optional non-squat opposing kick -> 30 cm deep squat -> bow -> upright stand
 			appendPhase(2.5) { _ ->
-				Triple(doubleArrayOf(0.0, standY, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+				Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
 			}
 			appendPhase(6.0) { tl ->
 				val zWalk = -0.35 * sin(1.6 * tl)
 				val stride = 12.0 * sin(5.0 * tl)
-				Triple(doubleArrayOf(0.0, standY + 0.01 * sin(8.0 * tl), zWalk), 0.0, Triple(0.0, stride, -0.5 * stride))
+				Triple(doubleArrayOf(0.0, standY + 0.01 * sin(8.0 * tl), -lHeadB + zWalk), 0.0, Triple(0.0, stride, -0.5 * stride))
 			}
 			if (includeOpposingKickForBoutFallback) {
-				// Non-squat standing backward thigh kick (hmdY stays at standY -> rejected by squat-bout depth check,
-				// while forcing thigh solver through allowBoutFallback!)
-				appendPhase(1.5) { tl ->
-					val s = sin(PI * (tl / 1.5))
-					Triple(doubleArrayOf(0.0, standY, 0.0), 0.0, Triple(0.0, -60.0 * s, 25.0 * s))
+				// L5.7 [PhysicsFirst]: physically consistent alternating single-leg standing backward kicks
+				// (stance leg stays planted at standY while kicking leg lifts with knee flexion + swing accel,
+				// keeping hmdY at standY so the kick is rejected as a squat while both thighs still see -60 deg).
+				fun appendSingleLegKick(durS: Double, kickLeft: Boolean) {
+					val nSteps = (durS / dt).toInt()
+					val thSlot = if (kickLeft) 3 else 4
+					val shSlot = if (kickLeft) 5 else 6
+					for (i in 0 until nSteps) {
+						val s = sin(PI * ((i * dt) / durS))
+						val qH = eulerDegYzx(0.0, 0.0, 0.0)
+						val qBase = idx * 36
+						for (k in 0 until 9) {
+							val segPitchRad = when (k) {
+								thSlot -> (-48.0 * s * DEG_TO_RAD)
+								shSlot -> (-68.0 * s * DEG_TO_RAD)
+								else -> 0.0
+							}
+							val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
+							val qk = IkMath.mat3ToQuat(rRaw)
+							qRaw[qBase + k * 4 + 0] = qk.x
+							qRaw[qBase + k * 4 + 1] = qk.y
+							qRaw[qBase + k * 4 + 2] = qk.z
+							qRaw[qBase + k * 4 + 3] = qk.w
+						}
+						tSec[idx] = t
+						val pBase = idx * 3
+						hmdPos[pBase + 0] = 0f
+						hmdPos[pBase + 1] = standY.toFloat()
+						hmdPos[pBase + 2] = (-lHeadB).toFloat()
+						val rBase = idx * 4
+						hmdRot[rBase + 0] = qH.x
+						hmdRot[rBase + 1] = qH.y
+						hmdRot[rBase + 2] = qH.z
+						hmdRot[rBase + 3] = qH.w
+						idx++
+						t += dt
+					}
 				}
+				appendSingleLegKick(1.5, kickLeft = true)
+				appendSingleLegKick(1.5, kickLeft = false)
 				appendPhase(0.5) { _ ->
-					Triple(doubleArrayOf(0.0, standY, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+					Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
 				}
 			}
 			appendPhase(4.0) { tl ->
 				val s = sin(PI * (tl / 4.0))
+				val tp = 35.0 * s
 				val th = 55.0 * s
-				Triple(doubleArrayOf(0.0, standY - 0.30 * s, 0.0), 0.0, Triple(35.0 * s, th, -0.5 * th))
+				val sh = -0.5 * th
+				Triple(fkBatchHmd(tp, th, sh), 0.0, Triple(tp, th, sh))
 			}
 			appendPhase(4.0) { tl ->
 				val s = sin(PI * (tl / 4.0))
-				Triple(doubleArrayOf(0.0, standY - 0.20 * s, -0.15 * s), 0.0, Triple(50.0 * s, 8.0 * s, -4.0 * s))
+				val tp = 50.0 * s
+				val th = 8.0 * s
+				val sh = -4.0 * s
+				Triple(fkBatchHmd(tp, th, sh), 0.0, Triple(tp, th, sh))
 			}
 			appendPhase(1.5) { _ ->
-				Triple(doubleArrayOf(0.0, standY, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+				Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
 			}
 
 			return ContinuousMountingCalibrator.solveBatchWithSmartStand(
@@ -901,49 +966,83 @@ class FloorRobustnessTest {
 			assertTrue(out.valid, "Batch mount must succeed at floorOffset=$floorOffsetM m: ${out.result.summary}")
 			assertTrue(out.standLocked, "SmartStand must lock at floorOffset=$floorOffsetM m")
 			val errs = evalYawErrDeg(out.phiRad, out.qRawStand, rmTrue)
-			val maxErr = errs.maxOf { abs(it) }
+			// L5.7 [PhysicsFirst]: slots 0..6 (torso+legs) are physically observable; controllerless L_UA/R_UA (7..8) are unobservable without controllers.
+			val maxErr = (0 until 7).maxOf { abs(errs[it]) }
 			val limitDeg = if (floorOffsetM > 1.0) 3.0 else 2.0
-			for (k in 0 until 9) {
-				assertTrue(out.confident[k], "Tracker $k not confident at floorOffset=$floorOffsetM m")
+			for (k in 0 until 7) {
+				assertTrue(out.confident[k], "Observable tracker $k not confident at floorOffset=$floorOffsetM m")
 			}
+			assertFalse(out.confident[7] || out.confident[8], "Controllerless L_UA/R_UA (7..8) must remain unobservable at floorOffset=$floorOffsetM m")
 			assertTrue(
 				maxErr < limitDeg,
-				"Max mounting error at floorOffset=$floorOffsetM m must be < $limitDeg deg, got $maxErr (${errs.toList()})",
+				"Max mounting error (0..6) at floorOffset=$floorOffsetM m must be < $limitDeg deg, got $maxErr (${errs.take(7)})",
 			)
 		}
 
 		// Explicitly prove -50 cm floor shift (yStand = 2.10 m) does NOT reject a 30 cm squat in thigh bout fallback
 		val boutOut = runBatchShift(-0.50, includeOpposingKickForBoutFallback = true)
 		assertTrue(boutOut.valid, "30 cm squat at -50 cm floor shift must succeed through thigh bout fallback")
-		assertTrue(boutOut.confident[3] && boutOut.confident[4], "Both thighs must stay confident on 30 cm squat at -50 cm shift")
+		assertTrue(
+			boutOut.confident[3] && boutOut.confident[4],
+			"Both thighs must stay confident on 30 cm squat at -50 cm shift: " +
+				"conf=${boutOut.confident.toList()} gamma=${boutOut.mountGamma?.toList()} sigma=${boutOut.mountSigmaDeg?.toList()} peak=${boutOut.peakTiltDeg.toList()}",
+		)
 		val boutErrs = evalYawErrDeg(boutOut.phiRad, boutOut.qRawStand, rmTrue)
-		assertTrue(boutErrs.maxOf { abs(it) } < 2.0, "Bout fallback max error at -50 cm shift must be < 2 deg, got ${boutErrs.toList()}")
+		assertTrue((0 until 7).maxOf { abs(boutErrs[it]) } < 2.0, "Bout fallback max error (0..6) at -50 cm shift must be < 2 deg, got ${boutErrs.take(7)}")
 
 		// 2. Live ContinuousMountingCalibrator (tickFromSkeleton -> stopAndApply) at -50 / 0 / +50 cm
+		val lHeadLive = STAND_165_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+		val lNeckLive = STAND_165_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+		val lSpineLive =
+			STAND_165_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble() +
+				STAND_165_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble() +
+				STAND_165_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
+				STAND_165_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lThLive = STAND_165_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+		val lLlegLive = STAND_165_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+		val hAnkLive = 0.125 * lLlegLive
+		val lTiLive = (lLlegLive - hAnkLive).coerceAtLeast(0.20)
+		val hStandLive = hAnkLive + lTiLive + lThLive + lSpineLive + lNeckLive
 		for (floorOffsetM in doubleArrayOf(-0.50, 0.0, 0.50)) {
 			val standY = 1.60 - floorOffsetM
+			val yFloorLive = standY - hStandLive
 			val (skel, pair) = makeNineImuSkeleton()
 			try {
 				val (head, imus) = pair
 				val cal = ContinuousMountingCalibrator()
 				cal.start(0L)
 				var t = 0.0
+				val rH = DoubleArray(9)
 
 				fun feedLivePhase(durS: Double, fn: (tLocal: Double) -> Triple<Double, Double, Pair<Double, Double>>) {
 					val nSteps = (durS / dt).toInt()
 					for (i in 0 until nSteps) {
-						val (hyDeg, hyM, pitches) = fn(i * dt)
+						val (hyDeg, _, pitches) = fn(i * dt)
 						val (tpDeg, thDeg) = pitches
-						head.position = Vector3(0f, hyM.toFloat(), 0f)
-						head.setRotation(eulerDegYzx(hyDeg, 0.0, 0.0))
+						val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
+						IkMath.quatToMat3(qH, rH, 0)
+						val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
+						val rTh = rotXMat(thDeg * DEG_TO_RAD)
+						val rSh = rotXMat(-0.5 * thDeg * DEG_TO_RAD)
+						val pHipX = lTiLive * rSh[1] + lThLive * rTh[1]
+						val pHipY = yFloorLive + hAnkLive + lTiLive * rSh[4] + lThLive * rTh[4]
+						val pHipZ = lTiLive * rSh[7] + lThLive * rTh[7]
+						val pNeckX = pHipX + lSpineLive * rTor[1]
+						val pNeckY = pHipY + lSpineLive * rTor[4]
+						val pNeckZ = pHipZ + lSpineLive * rTor[7]
+						val pHmdX = pNeckX + lNeckLive * rH[1] - lHeadLive * rH[2]
+						val pHmdY = pNeckY + lNeckLive * rH[4] - lHeadLive * rH[5]
+						val pHmdZ = pNeckZ + lNeckLive * rH[7] - lHeadLive * rH[8]
+						head.position = Vector3(pHmdX.toFloat(), pHmdY.toFloat(), pHmdZ.toFloat())
+						head.setRotation(qH)
 						for (k in 0 until 9) {
-							val segPitchRad = when {
-								k in 0..2 -> (-tpDeg * DEG_TO_RAD)
-								k == 3 || k == 4 -> (thDeg * DEG_TO_RAD)
-								k == 5 || k == 6 -> (-0.5 * thDeg * DEG_TO_RAD)
-								else -> (-0.7 * tpDeg * DEG_TO_RAD)
+							val rSeg = when {
+								k in 0..2 -> rTor
+								k == 3 || k == 4 -> rTh
+								k == 5 || k == 6 -> rSh
+								else -> rotXMat(-0.7 * tpDeg * DEG_TO_RAD)
 							}
-							val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
+							val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
 							imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 							imus[k].setAcceleration(Vector3.NULL)
 						}
@@ -964,10 +1063,15 @@ class FloorRobustnessTest {
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Live stopAndApply must succeed at floorOffset=$floorOffsetM")
 				assertTrue(out.standLocked)
-				assertEquals(9, out.result.appliedCount)
+				// L5.7 [PhysicsFirst]: 7 observable torso+leg trackers (0..6) apply; controllerless L_UA/R_UA (7..8) are skipped.
+				assertEquals(7, out.result.appliedCount)
+				for (k in 0 until 7) {
+					assertTrue(out.confident[k], "Live tracker $k not confident at floorOffset=$floorOffsetM")
+				}
+				assertFalse(out.confident[7] || out.confident[8], "Controllerless L_UA/R_UA must stay unobservable at floorOffset=$floorOffsetM")
 				val liveErrs = evalYawErrDeg(out.phiRad, out.qRawStand, rmTrue)
-				val maxLiveErr = liveErrs.maxOf { abs(it) }
-				assertTrue(maxLiveErr < 2.0, "Live mount error at floorOffset=$floorOffsetM must be < 2 deg, got $maxLiveErr")
+				val maxLiveErr = (0 until 7).maxOf { abs(liveErrs[it]) }
+				assertTrue(maxLiveErr < 2.0, "Live mount error (0..6) at floorOffset=$floorOffsetM must be < 2 deg, got $maxLiveErr")
 			} finally {
 				skel.ikHeadingManager.shutdown()
 			}

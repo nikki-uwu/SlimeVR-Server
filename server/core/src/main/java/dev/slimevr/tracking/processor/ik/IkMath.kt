@@ -196,14 +196,15 @@ object IkMath {
 
 	/**
 	 * Frobenius-guarded vertical yaw in radians from a row-major 3x3 rotation matrix.
-	 * Returns `0.0` near 180-degree inverted singularities (`s*s + c*c < 1e-12`).
+	 * Returns `0.0` for non-finite entries or near 180-degree inverted singularities (`s*s + c*c < 1e-12`).
 	 */
 	@JvmStatic
 	@JvmOverloads
 	fun verticalYawRadFromMat3(r9: DoubleArray, off: Int = 0): Double {
 		val s = r9[off + 2] - r9[off + 6]
 		val c = r9[off + 0] + r9[off + 8]
-		return if (s * s + c * c < 1e-12) 0.0 else atan2(s, c)
+		if (!s.isFinite() || !c.isFinite() || s * s + c * c < 1e-12) return 0.0
+		return atan2(s, c)
 	}
 
 	/** Frobenius-guarded vertical yaw in degrees from a row-major 3x3 rotation matrix. */
@@ -777,6 +778,7 @@ object IkMath {
 		xOut: DoubleArray,
 		lFlat: DoubleArray,
 		regEps: Double = 1e-12,
+		strictSpd: Boolean = false,
 	): Boolean {
 		if (n <= 0 || !regEps.isFinite() || regEps <= 0.0) return false
 		if (aFlat.size < n * n || b.size < n || xOut.size < n || lFlat.size < n * n) return false
@@ -801,7 +803,7 @@ object IkMath {
 				diagSum += lIk * lIk
 			}
 			val d = aFlat[iOff + i] - diagSum
-			if (!d.isFinite()) {
+			if (!d.isFinite() || (strictSpd && d <= regEps)) {
 				xOut.fill(0.0, 0, n)
 				return false
 			}
@@ -827,6 +829,21 @@ object IkMath {
 				lFlat[jOff + i] = lJi
 			}
 		}
+		return solveFromCholeskyInPlace(n, lFlat, b, xOut)
+	}
+
+	/**
+	 * Zero-allocation forward/backward solve `L * L^T * x = b` from an already-factored
+	 * lower-triangular Cholesky matrix [lFlat].
+	 */
+	@JvmStatic
+	fun solveFromCholeskyInPlace(
+		n: Int,
+		lFlat: DoubleArray,
+		b: DoubleArray,
+		xOut: DoubleArray,
+	): Boolean {
+		if (n <= 0 || lFlat.size < n * n || b.size < n || xOut.size < n) return false
 		// Forward substitution: L * y = b (store y in xOut temporarily)
 		for (i in 0 until n) {
 			val iOff = i * n
@@ -834,7 +851,12 @@ object IkMath {
 			for (k in 0 until i) {
 				s -= lFlat[iOff + k] * xOut[k]
 			}
-			val yI = s / lFlat[iOff + i]
+			val diag = lFlat[iOff + i]
+			if (!diag.isFinite() || diag <= 0.0) {
+				xOut.fill(0.0, 0, n)
+				return false
+			}
+			val yI = s / diag
 			if (!yI.isFinite()) {
 				xOut.fill(0.0, 0, n)
 				return false
@@ -1508,5 +1530,559 @@ object IkMath {
 			c0 += dc
 		}
 		return true
+	}
+
+	/**
+	 * Zero-allocation FP64 Rodrigues exponential map `SO(3) = exp([wx, wy, wz]_x)`
+	 * writing a row-major `3x3` rotation matrix into [out9] at [outOff].
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun so3Exp(wx: Double, wy: Double, wz: Double, out9: DoubleArray, outOff: Int = 0) {
+		val th2 = wx * wx + wy * wy + wz * wz
+		if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite() || !th2.isFinite()) {
+			out9[outOff + 0] = 1.0
+			out9[outOff + 1] = 0.0
+			out9[outOff + 2] = 0.0
+			out9[outOff + 3] = 0.0
+			out9[outOff + 4] = 1.0
+			out9[outOff + 5] = 0.0
+			out9[outOff + 6] = 0.0
+			out9[outOff + 7] = 0.0
+			out9[outOff + 8] = 1.0
+			return
+		}
+		val th = sqrt(th2)
+		val a: Double
+		val b: Double
+		if (th < 1e-6) {
+			a = 1.0 - th2 / 6.0
+			b = 0.5 - th2 / 24.0
+		} else {
+			a = sin(th) / th
+			b = (1.0 - cos(th)) / th2
+		}
+		val xx = wx * wx
+		val yy = wy * wy
+		val zz = wz * wz
+		val xy = wx * wy
+		val xz = wx * wz
+		val yz = wy * wz
+		out9[outOff + 0] = 1.0 - b * (yy + zz)
+		out9[outOff + 1] = -a * wz + b * xy
+		out9[outOff + 2] = a * wy + b * xz
+		out9[outOff + 3] = a * wz + b * xy
+		out9[outOff + 4] = 1.0 - b * (xx + zz)
+		out9[outOff + 5] = -a * wx + b * yz
+		out9[outOff + 6] = -a * wy + b * xz
+		out9[outOff + 7] = a * wx + b * yz
+		out9[outOff + 8] = 1.0 - b * (xx + yy)
+	}
+
+	/**
+	 * Zero-allocation FP64 Lie-group logarithm `so(3) = log(R)` using `atan2(0.5 * wn, 0.5 * (tr - 1))`
+	 * with small-angle Taylor series and near-`pi` symmetric-eigenvector branch guards.
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun so3Log(r9: DoubleArray, rOff: Int = 0, out3: DoubleArray, outOff: Int = 0) {
+		so3LogScalars(
+			r9[rOff + 0], r9[rOff + 1], r9[rOff + 2],
+			r9[rOff + 3], r9[rOff + 4], r9[rOff + 5],
+			r9[rOff + 6], r9[rOff + 7], r9[rOff + 8],
+			out3,
+			outOff,
+		)
+	}
+
+	private fun so3LogScalars(
+		r0: Double,
+		r1: Double,
+		r2: Double,
+		r3: Double,
+		r4: Double,
+		r5: Double,
+		r6: Double,
+		r7: Double,
+		r8: Double,
+		out3: DoubleArray,
+		outOff: Int,
+	) {
+		val vx = r7 - r5
+		val vy = r2 - r6
+		val vz = r3 - r1
+		val wn = sqrt(vx * vx + vy * vy + vz * vz)
+		val tr = r0 + r4 + r8
+		val th = atan2(0.5 * wn, 0.5 * (tr - 1.0))
+		if (!th.isFinite()) {
+			out3[outOff + 0] = 0.0
+			out3[outOff + 1] = 0.0
+			out3[outOff + 2] = 0.0
+			return
+		}
+		if (th < 1e-5) {
+			val scale = 0.5 + (th * th) / 12.0
+			out3[outOff + 0] = scale * vx
+			out3[outOff + 1] = scale * vy
+			out3[outOff + 2] = scale * vz
+			return
+		}
+		if (th < PI - 1e-3 && wn > 1e-12) {
+			val scale = th / wn
+			out3[outOff + 0] = scale * vx
+			out3[outOff + 1] = scale * vy
+			out3[outOff + 2] = scale * vz
+			return
+		}
+		// Near-pi branch: extract unit axis from largest column of 0.5 * (R + R^T) + I
+		val d0 = r0 + 1.0
+		val d1 = r4 + 1.0
+		val d2 = r8 + 1.0
+		val s01 = 0.5 * (r1 + r3)
+		val s02 = 0.5 * (r2 + r6)
+		val s12 = 0.5 * (r5 + r7)
+		var ax: Double
+		var ay: Double
+		var az: Double
+		if (d0 >= d1 && d0 >= d2) {
+			ax = d0
+			ay = s01
+			az = s02
+		} else if (d1 >= d2) {
+			ax = s01
+			ay = d1
+			az = s12
+		} else {
+			ax = s02
+			ay = s12
+			az = d2
+		}
+		val an = sqrt(ax * ax + ay * ay + az * az)
+		if (an > 1e-12) {
+			ax /= an
+			ay /= an
+			az /= an
+			if (wn > 1e-12 && ax * vx + ay * vy + az * vz < 0.0) {
+				ax = -ax
+				ay = -ay
+				az = -az
+			}
+			out3[outOff + 0] = th * ax
+			out3[outOff + 1] = th * ay
+			out3[outOff + 2] = th * az
+		} else {
+			out3[outOff + 0] = 0.0
+			out3[outOff + 1] = th
+			out3[outOff + 2] = 0.0
+		}
+	}
+
+	/** Zero-allocation pure Y-axis rotation matrix `R_y(rad)` written into [out9] at [outOff]. */
+	@JvmStatic
+	@JvmOverloads
+	fun rotYMat3(rad: Double, out9: DoubleArray, outOff: Int = 0) {
+		val c = cos(rad)
+		val s = sin(rad)
+		out9[outOff + 0] = c
+		out9[outOff + 1] = 0.0
+		out9[outOff + 2] = s
+		out9[outOff + 3] = 0.0
+		out9[outOff + 4] = 1.0
+		out9[outOff + 5] = 0.0
+		out9[outOff + 6] = -s
+		out9[outOff + 7] = 0.0
+		out9[outOff + 8] = c
+	}
+
+	/**
+	 * Exact zero-allocation Y-XZ swing-twist factorization `R = R_y(gamma) * exp([d_x, 0, d_z]_x)`.
+	 * Returns `gamma` (radians) and writes `[d_x, d_z]` into [outTiltXZ2] at [outOff].
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun swingTwistYXZ(r9: DoubleArray, rOff: Int = 0, outTiltXZ2: DoubleArray, outOff: Int = 0): Double {
+		val r0 = r9[rOff + 0]
+		val r1 = r9[rOff + 1]
+		val r2 = r9[rOff + 2]
+		val r3 = r9[rOff + 3]
+		val r4 = r9[rOff + 4]
+		val r5 = r9[rOff + 5]
+		val r6 = r9[rOff + 6]
+		val r7 = r9[rOff + 7]
+		val r8 = r9[rOff + 8]
+		if (
+			!r0.isFinite() ||
+			!r1.isFinite() ||
+			!r2.isFinite() ||
+			!r3.isFinite() ||
+			!r4.isFinite() ||
+			!r5.isFinite() ||
+			!r6.isFinite() ||
+			!r7.isFinite() ||
+			!r8.isFinite()
+		) {
+			outTiltXZ2[outOff + 0] = 0.0
+			outTiltXZ2[outOff + 1] = 0.0
+			return 0.0
+		}
+		val gammaRaw = verticalYawRadFromMat3(r9, rOff)
+		val gamma = if (gammaRaw.isFinite()) gammaRaw else 0.0
+		val c = cos(gamma)
+		val s = sin(gamma)
+		// Q = R_y(-gamma) * R = exp([d_x, 0, d_z]_x)
+		val q0 = c * r0 - s * r6
+		val q1 = c * r1 - s * r7
+		val q2 = c * r2 - s * r8
+		val q6 = s * r0 + c * r6
+		val q7 = s * r1 + c * r7
+		val q8 = s * r2 + c * r8
+		val vx = q7 - r5
+		val vy = q2 - q6
+		val vz = r3 - q1
+		val wn = sqrt(vx * vx + vy * vy + vz * vz)
+		val th = atan2(0.5 * wn, 0.5 * (q0 + r4 + q8 - 1.0))
+		if (!th.isFinite()) {
+			outTiltXZ2[outOff + 0] = 0.0
+			outTiltXZ2[outOff + 1] = 0.0
+			return gamma
+		}
+		val dx: Double
+		val dz: Double
+		if (th < 1e-5) {
+			val scale = 0.5 + (th * th) / 12.0
+			dx = scale * vx
+			dz = scale * vz
+		} else if (th < PI - 1e-3 && wn > 1e-12) {
+			val scale = th / wn
+			dx = scale * vx
+			dz = scale * vz
+		} else {
+			val d0 = q0 + 1.0
+			val d1 = r4 + 1.0
+			val d2 = q8 + 1.0
+			val s01 = 0.5 * (q1 + r3)
+			val s02 = 0.5 * (q2 + q6)
+			val s12 = 0.5 * (r5 + q7)
+			var ax: Double
+			var ay: Double
+			var az: Double
+			if (d0 >= d1 && d0 >= d2) {
+				ax = d0
+				ay = s01
+				az = s02
+			} else if (d1 >= d2) {
+				ax = s01
+				ay = d1
+				az = s12
+			} else {
+				ax = s02
+				ay = s12
+				az = d2
+			}
+			val an = sqrt(ax * ax + ay * ay + az * az)
+			if (an > 1e-12) {
+				ax /= an
+				az /= an
+				if (wn > 1e-12 && ax * vx + (ay / an) * vy + az * vz < 0.0) {
+					ax = -ax
+					az = -az
+				}
+				dx = th * ax
+				dz = th * az
+			} else {
+				dx = th
+				dz = 0.0
+			}
+		}
+		outTiltXZ2[outOff + 0] = if (dx.isFinite()) dx else 0.0
+		outTiltXZ2[outOff + 1] = if (dz.isFinite()) dz else 0.0
+		return gamma
+	}
+
+	/** Zero-allocation `3x3` product `out = A * B` (safe when [out9] aliases [a] or [b]). */
+	@JvmStatic
+	@JvmOverloads
+	fun mat3Mul(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out9: DoubleArray, outOff: Int = 0) {
+		val a0 = a[aOff + 0]
+		val a1 = a[aOff + 1]
+		val a2 = a[aOff + 2]
+		val a3 = a[aOff + 3]
+		val a4 = a[aOff + 4]
+		val a5 = a[aOff + 5]
+		val a6 = a[aOff + 6]
+		val a7 = a[aOff + 7]
+		val a8 = a[aOff + 8]
+		val b0 = b[bOff + 0]
+		val b1 = b[bOff + 1]
+		val b2 = b[bOff + 2]
+		val b3 = b[bOff + 3]
+		val b4 = b[bOff + 4]
+		val b5 = b[bOff + 5]
+		val b6 = b[bOff + 6]
+		val b7 = b[bOff + 7]
+		val b8 = b[bOff + 8]
+		out9[outOff + 0] = a0 * b0 + a1 * b3 + a2 * b6
+		out9[outOff + 1] = a0 * b1 + a1 * b4 + a2 * b7
+		out9[outOff + 2] = a0 * b2 + a1 * b5 + a2 * b8
+		out9[outOff + 3] = a3 * b0 + a4 * b3 + a5 * b6
+		out9[outOff + 4] = a3 * b1 + a4 * b4 + a5 * b7
+		out9[outOff + 5] = a3 * b2 + a4 * b5 + a5 * b8
+		out9[outOff + 6] = a6 * b0 + a7 * b3 + a8 * b6
+		out9[outOff + 7] = a6 * b1 + a7 * b4 + a8 * b7
+		out9[outOff + 8] = a6 * b2 + a7 * b5 + a8 * b8
+	}
+
+	/** Zero-allocation `3x3` product `out = A^T * B` (safe when [out9] aliases [a] or [b]). */
+	@JvmStatic
+	@JvmOverloads
+	fun mat3MulTransA(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out9: DoubleArray, outOff: Int = 0) {
+		val a0 = a[aOff + 0]
+		val a1 = a[aOff + 1]
+		val a2 = a[aOff + 2]
+		val a3 = a[aOff + 3]
+		val a4 = a[aOff + 4]
+		val a5 = a[aOff + 5]
+		val a6 = a[aOff + 6]
+		val a7 = a[aOff + 7]
+		val a8 = a[aOff + 8]
+		val b0 = b[bOff + 0]
+		val b1 = b[bOff + 1]
+		val b2 = b[bOff + 2]
+		val b3 = b[bOff + 3]
+		val b4 = b[bOff + 4]
+		val b5 = b[bOff + 5]
+		val b6 = b[bOff + 6]
+		val b7 = b[bOff + 7]
+		val b8 = b[bOff + 8]
+		out9[outOff + 0] = a0 * b0 + a3 * b3 + a6 * b6
+		out9[outOff + 1] = a0 * b1 + a3 * b4 + a6 * b7
+		out9[outOff + 2] = a0 * b2 + a3 * b5 + a6 * b8
+		out9[outOff + 3] = a1 * b0 + a4 * b3 + a7 * b6
+		out9[outOff + 4] = a1 * b1 + a4 * b4 + a7 * b7
+		out9[outOff + 5] = a1 * b2 + a4 * b5 + a7 * b8
+		out9[outOff + 6] = a2 * b0 + a5 * b3 + a8 * b6
+		out9[outOff + 7] = a2 * b1 + a5 * b4 + a8 * b7
+		out9[outOff + 8] = a2 * b2 + a5 * b5 + a8 * b8
+	}
+
+	/** Zero-allocation `3x3` product `out = A * B^T` (safe when [out9] aliases [a] or [b]). */
+	@JvmStatic
+	@JvmOverloads
+	fun mat3MulTransB(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out9: DoubleArray, outOff: Int = 0) {
+		val a0 = a[aOff + 0]
+		val a1 = a[aOff + 1]
+		val a2 = a[aOff + 2]
+		val a3 = a[aOff + 3]
+		val a4 = a[aOff + 4]
+		val a5 = a[aOff + 5]
+		val a6 = a[aOff + 6]
+		val a7 = a[aOff + 7]
+		val a8 = a[aOff + 8]
+		val b0 = b[bOff + 0]
+		val b1 = b[bOff + 1]
+		val b2 = b[bOff + 2]
+		val b3 = b[bOff + 3]
+		val b4 = b[bOff + 4]
+		val b5 = b[bOff + 5]
+		val b6 = b[bOff + 6]
+		val b7 = b[bOff + 7]
+		val b8 = b[bOff + 8]
+		out9[outOff + 0] = a0 * b0 + a1 * b1 + a2 * b2
+		out9[outOff + 1] = a0 * b3 + a1 * b4 + a2 * b5
+		out9[outOff + 2] = a0 * b6 + a1 * b7 + a2 * b8
+		out9[outOff + 3] = a3 * b0 + a4 * b1 + a5 * b2
+		out9[outOff + 4] = a3 * b3 + a4 * b4 + a5 * b5
+		out9[outOff + 5] = a3 * b6 + a4 * b7 + a5 * b8
+		out9[outOff + 6] = a6 * b0 + a7 * b1 + a8 * b2
+		out9[outOff + 7] = a6 * b3 + a7 * b4 + a8 * b5
+		out9[outOff + 8] = a6 * b6 + a7 * b7 + a8 * b8
+	}
+
+	/** Zero-allocation matrix-vector product `out3 = R * v`. */
+	@JvmStatic
+	@JvmOverloads
+	fun mat3MulVec(r: DoubleArray, rOff: Int, vx: Double, vy: Double, vz: Double, out3: DoubleArray, outOff: Int = 0) {
+		out3[outOff + 0] = r[rOff + 0] * vx + r[rOff + 1] * vy + r[rOff + 2] * vz
+		out3[outOff + 1] = r[rOff + 3] * vx + r[rOff + 4] * vy + r[rOff + 5] * vz
+		out3[outOff + 2] = r[rOff + 6] * vx + r[rOff + 7] * vy + r[rOff + 8] * vz
+	}
+
+	/** Zero-allocation transpose matrix-vector product `out3 = R^T * v`. */
+	@JvmStatic
+	@JvmOverloads
+	fun mat3MulTransVec(r: DoubleArray, rOff: Int, vx: Double, vy: Double, vz: Double, out3: DoubleArray, outOff: Int = 0) {
+		out3[outOff + 0] = r[rOff + 0] * vx + r[rOff + 3] * vy + r[rOff + 6] * vz
+		out3[outOff + 1] = r[rOff + 1] * vx + r[rOff + 4] * vy + r[rOff + 7] * vz
+		out3[outOff + 2] = r[rOff + 2] * vx + r[rOff + 5] * vy + r[rOff + 8] * vz
+	}
+
+	/**
+	 * Zero-allocation FloatArray-backed hemisphere-aligned zero-phase quaternion smoothing
+	 * reusing caller-owned [scratch], [qIn4] (`>= n * 4`), and [qOut4] (`>= n * 4`).
+	 * Returns `false` if [pacer] signalled an abort.
+	 */
+	internal fun zpFiltFiltQuatFloatWithScratch(
+		qFlat: FloatArray,
+		n: Int,
+		stride: Int,
+		offset: Int,
+		t: DoubleArray,
+		tauS: Double = 1.0 / (2.0 * PI * 4.2),
+		gapResetS: Double = 0.15,
+		outQ: FloatArray,
+		outStride: Int = stride,
+		outOffset: Int = offset,
+		scratch: ZpFilterScratch,
+		qIn4: DoubleArray,
+		qOut4: DoubleArray,
+		pacer: CooperativePacer? = null,
+		paceEpoch: Long = 0L,
+	): Boolean {
+		if (n <= 0) return true
+		for (i in 0 until n) {
+			val sOff = i * stride + offset
+			var qx = qFlat[sOff + 0].toDouble()
+			var qy = qFlat[sOff + 1].toDouble()
+			var qz = qFlat[sOff + 2].toDouble()
+			var qw = qFlat[sOff + 3].toDouble()
+			val norm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+			if (norm.isFinite() && norm > 1e-12) {
+				val inv = 1.0 / norm
+				qx *= inv
+				qy *= inv
+				qz *= inv
+				qw *= inv
+			} else {
+				qx = 0.0
+				qy = 0.0
+				qz = 0.0
+				qw = 1.0
+			}
+			if (i > 0) {
+				val pOff = (i - 1) * 4
+				val dot = qIn4[pOff + 0] * qx + qIn4[pOff + 1] * qy + qIn4[pOff + 2] * qz + qIn4[pOff + 3] * qw
+				if (dot < 0.0) {
+					qx = -qx
+					qy = -qy
+					qz = -qz
+					qw = -qw
+				}
+			}
+			val dOff = i * 4
+			qIn4[dOff + 0] = qx
+			qIn4[dOff + 1] = qy
+			qIn4[dOff + 2] = qz
+			qIn4[dOff + 3] = qw
+		}
+		if (!zpFiltFiltExactWithScratch(qIn4, n, 4, t, tauS, 0.7071067811865476, gapResetS, qOut4, scratch = scratch, pacer = pacer, paceEpoch = paceEpoch)) {
+			return false
+		}
+		for (i in 0 until n) {
+			val fOff = i * 4
+			var qx = qOut4[fOff + 0]
+			var qy = qOut4[fOff + 1]
+			var qz = qOut4[fOff + 2]
+			var qw = qOut4[fOff + 3]
+			val norm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+			if (norm.isFinite() && norm > 1e-12) {
+				val inv = 1.0 / norm
+				qx *= inv
+				qy *= inv
+				qz *= inv
+				qw *= inv
+			} else {
+				qx = 0.0
+				qy = 0.0
+				qz = 0.0
+				qw = 1.0
+			}
+			val dstOff = i * outStride + outOffset
+			outQ[dstOff + 0] = qx.toFloat()
+			outQ[dstOff + 1] = qy.toFloat()
+			outQ[dstOff + 2] = qz.toFloat()
+			outQ[dstOff + 3] = qw.toFloat()
+		}
+		return true
+	}
+
+	const val O24_COUNT = 24
+	const val O24_IDX_IDENTITY = 0
+	const val O24_IDX_RX180 = 1
+	const val O24_IDX_RY180 = 2
+	const val O24_IDX_RZ180 = 3
+
+	/**
+	 * Proper chiral octahedral rotation group `O_24` (`24` row-major `3x3` matrices with `det = +1`,
+	 * flat `24 * 9 = 216` doubles). Indices `0..3` are fixed as `I`, `Rx180`, `Ry180`, `Rz180`.
+	 */
+	@JvmField
+	val OCTAHEDRAL_O24_MATS: DoubleArray = DoubleArray(O24_COUNT * 9)
+
+	/** Human-readable pure-ASCII labels matching [OCTAHEDRAL_O24_MATS]. */
+	@JvmField
+	val OCTAHEDRAL_O24_LABELS: Array<String> = Array(O24_COUNT) { "" }
+
+	init {
+		val perms = arrayOf(
+			intArrayOf(0, 1, 2),
+			intArrayOf(0, 2, 1),
+			intArrayOf(1, 0, 2),
+			intArrayOf(1, 2, 0),
+			intArrayOf(2, 0, 1),
+			intArrayOf(2, 1, 0),
+		)
+		val matList = ArrayList<DoubleArray>(O24_COUNT)
+		val lblList = ArrayList<String>(O24_COUNT)
+		val signs = doubleArrayOf(-1.0, 1.0)
+		for (p in perms) {
+			for (s0 in signs) {
+				for (s1 in signs) {
+					for (s2 in signs) {
+						val m = DoubleArray(9)
+						m[0 * 3 + p[0]] = s0
+						m[1 * 3 + p[1]] = s1
+						m[2 * 3 + p[2]] = s2
+						val det = m[0] *
+							(m[4] * m[8] - m[5] * m[7]) -
+							m[1] *
+							(m[3] * m[8] - m[5] * m[6]) +
+							m[2] *
+							(m[3] * m[7] - m[4] * m[6])
+						if (det < 0.5) continue
+						val lbl = if (p[0] == 0 && p[1] == 1 && p[2] == 2) {
+							when {
+								s0 > 0 && s1 > 0 && s2 > 0 -> "I"
+								s0 > 0 && s1 < 0 && s2 < 0 -> "Rx180"
+								s0 < 0 && s1 > 0 && s2 < 0 -> "Ry180"
+								else -> "Rz180"
+							}
+						} else {
+							val c0 = if (s0 > 0) '+' else '-'
+							val c1 = if (s1 > 0) '+' else '-'
+							val c2 = if (s2 > 0) '+' else '-'
+							"p${p[0]}${p[1]}${p[2]}s$c0$c1$c2"
+						}
+						matList.add(m)
+						lblList.add(lbl)
+					}
+				}
+			}
+		}
+		// Place I, Rx180, Ry180, Rz180 deterministically at indices 0..3
+		val pinned = arrayOf("I", "Rx180", "Ry180", "Rz180")
+		val order = IntArray(O24_COUNT)
+		var outIdx = 0
+		for (nm in pinned) {
+			val found = lblList.indexOf(nm)
+			order[outIdx++] = found
+		}
+		for (i in 0 until lblList.size) {
+			if (lblList[i] !in pinned) order[outIdx++] = i
+		}
+		for (i in 0 until O24_COUNT) {
+			val src = order[i]
+			System.arraycopy(matList[src], 0, OCTAHEDRAL_O24_MATS, i * 9, 9)
+			OCTAHEDRAL_O24_LABELS[i] = lblList[src]
+		}
 	}
 }

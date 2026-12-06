@@ -32,6 +32,10 @@ import java.io.File
 import java.lang.management.ManagementFactory
 import java.lang.management.MemoryType
 import java.util.Arrays
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,31 +63,94 @@ class BatchHeapLimit128MTest {
 		val javaBin = if (winExe.exists()) winExe.absolutePath else File(javaHome, "bin/java").absolutePath
 		val cp = System.getProperty("java.class.path")
 
-		val xmxModes = listOf("-Xmx128M")
-		for (xmxArg in xmxModes) {
-			println("=== Running Child JVM with $xmxArg ===")
-			val args = mutableListOf(javaBin, xmxArg)
-			args.addAll(listOf("-cp", cp, "dev.slimevr.unit.BatchHeapLimit128MChildRunner"))
-			val pb = ProcessBuilder(args)
-			pb.redirectErrorStream(true)
-			val proc = pb.start()
-			val outBuf = StringBuilder()
-			proc.inputStream.bufferedReader().use { reader ->
-				var line = reader.readLine()
-				while (line != null) {
-					println("[$xmxArg] $line")
-					outBuf.append(line).append('\n')
-					line = reader.readLine()
-				}
+		val xmxArg = "-Xmx128M"
+		val stages = BatchHeapLimit128MChildRunner.STAGE_NAMES
+		// Schedule longest 300 s / 23,999-frame stages first (LPT) across bounded isolated -Xmx128M child JVMs
+		val launchOrder = listOf(
+			"300s_200Hz_Compacted_PhysicsProportions_11T",
+			"300s_200Hz_Compacted_FirstTimeSetup_Unassigned",
+			"300s_200Hz_Compacted_PhysicsProportions",
+			"300s_200Hz_Compacted_ContinuousMounting",
+			"23999_FirstTimeSetup_Unassigned",
+			"23999_PhysicsProportions",
+			"120s_FirstTimeSetup_Unassigned",
+			"120s_PhysicsProportions",
+			"120s_ContinuousMounting",
+			"90s_FirstTimeSetup_Assigned",
+		)
+		val canonicalIdx = stages.withIndex().associate { (i, name) -> name to i }
+		data class ChildStageResult(
+			val stageName: String,
+			val finished: Boolean,
+			val exitCode: Int,
+			val output: String,
+		)
+
+		val poolSize = min(stages.size, Runtime.getRuntime().availableProcessors().coerceIn(4, 6))
+		val exec = Executors.newFixedThreadPool(poolSize)
+		val orderedResults = arrayOfNulls<ChildStageResult>(stages.size)
+		var completedNormally = false
+		try {
+			val futures = launchOrder.map { stageName ->
+				stageName to exec.submit(
+					Callable {
+						val args = listOf(
+							javaBin,
+							xmxArg,
+							"-cp",
+							cp,
+							"dev.slimevr.unit.BatchHeapLimit128MChildRunner",
+							stageName,
+						)
+						val pb = ProcessBuilder(args)
+						pb.redirectErrorStream(true)
+						val proc = pb.start()
+						val outBuf = StringBuilder()
+						proc.inputStream.bufferedReader().use { reader ->
+							var line = reader.readLine()
+							while (line != null) {
+								outBuf.append(line).append('\n')
+								line = reader.readLine()
+							}
+						}
+						val finished = proc.waitFor(180L, TimeUnit.SECONDS)
+						if (!finished) proc.destroyForcibly()
+						val exitCode = if (finished) proc.exitValue() else -1
+						ChildStageResult(stageName, finished, exitCode, outBuf.toString())
+					},
+				)
 			}
-			val finished = proc.waitFor(180L, TimeUnit.SECONDS)
-			if (!finished) proc.destroyForcibly()
-			assertTrue(finished, "$xmxArg child JVM timed out:\n$outBuf")
-			val exitCode = proc.exitValue()
-			val output = outBuf.toString()
-			assertFalse(output.contains("OutOfMemoryError"), "$xmxArg encountered OOM:\n$output")
-			assertEquals(0, exitCode, "$xmxArg exited with $exitCode:\n$output")
-			assertTrue(output.contains("ALL_128M_BATCH_STAGES_PASSED"))
+			for ((stageName, fut) in futures) {
+				val res = try {
+					fut.get()
+				} catch (e: ExecutionException) {
+					throw (e.cause ?: e)
+				}
+				orderedResults[canonicalIdx[stageName]!!] = res
+			}
+			completedNormally = true
+		} finally {
+			if (completedNormally) {
+				exec.shutdown()
+			} else {
+				exec.shutdownNow()
+			}
+			exec.awaitTermination(30L, TimeUnit.SECONDS)
+		}
+
+		for (i in stages.indices) {
+			val r = orderedResults[i]!!
+			println("=== Child JVM $xmxArg stage=${r.stageName} ===")
+			for (line in r.output.lineSequence()) {
+				if (line.isNotEmpty()) println("[$xmxArg:${r.stageName}] $line")
+			}
+			assertTrue(r.finished, "$xmxArg stage=${r.stageName} child JVM timed out:\n${r.output}")
+			assertFalse(r.output.contains("OutOfMemoryError"), "$xmxArg stage=${r.stageName} encountered OOM:\n${r.output}")
+			assertEquals(0, r.exitCode, "$xmxArg stage=${r.stageName} exited with ${r.exitCode}:\n${r.output}")
+			assertTrue(
+				r.output.contains("ALL_128M_BATCH_STAGES_PASSED"),
+				"$xmxArg stage=${r.stageName} missing completion marker:\n${r.output}",
+			)
 		}
 	}
 
@@ -108,96 +175,136 @@ class BatchHeapLimit128MTest {
 		)
 		assumeTrue(realWindows.all { it.first.exists() }, "Required real .slimebin captures not present")
 
-		var overallMaxDiffCm = 0.0
-		for ((file, win, label) in realWindows) {
-			val sl = Session10HardeningTest.loadSlimebinSlice(file, win.first, win.second, stride = 3)
-			val rc0 = sl.rc[0]
-			val nW = sl.t.indices.takeWhile { sl.rc[it] == rc0 }.size
-			assumeTrue(nW >= 100, "$label contiguous frames too few: $nW")
+		data class WindowParityResult(
+			val label: String,
+			val nW: Int,
+			val streamedSize: Int,
+			val refSize: Int,
+			val sessionMaxDiffCm: Double,
+			val worstEdge: String,
+		)
+		val exec = Executors.newFixedThreadPool(min(realWindows.size, Runtime.getRuntime().availableProcessors().coerceIn(4, 8)))
+		var completedNormally = false
+		val parityResults = try {
+			val futures = realWindows.map { (file, win, label) ->
+				exec.submit(
+					Callable {
+						val sl = Session10HardeningTest.loadSlimebinSlice(file, win.first, win.second, stride = 3)
+						val rc0 = sl.rc[0]
+						val nW = sl.t.indices.takeWhile { sl.rc[it] == rc0 }.size
+						if (nW < 100) {
+							return@Callable WindowParityResult(label, nW, 0, 0, 0.0, "")
+						}
+						val tW = DoubleArray(nW) { sl.t[it] - sl.t[0] }
+						val rW = DoubleArray(nW * 81)
+						val aW = DoubleArray(nW * 27)
+						val fmW = IntArray(nW) { 0x1FF }
+						for (i in 0 until nW) {
+							System.arraycopy(sl.rAdjAll[i], 0, rW, i * 81, 81)
+							System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
+						}
 
-			val tW = DoubleArray(nW) { sl.t[it] - sl.t[0] }
-			val rW = DoubleArray(nW * 81)
-			val aW = DoubleArray(nW * 27)
-			val fmW = IntArray(nW) { 0x1FF }
-			for (i in 0 until nW) {
-				System.arraycopy(sl.rAdjAll[i], 0, rW, i * 81, 81)
-				System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
+						val streamed = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+							n = nW,
+							tSec = tW,
+							rAligned = rW,
+							aWorld = aW,
+							freshMask = fmW,
+							hasWaist = true,
+							hasLeftArm = true,
+							hasRightArm = true,
+							upperChestLen = uc,
+							chestLen = ch,
+							waistLen = wa,
+							hipLen = hp,
+							upperLegLen = th,
+							lowerLegLen = sn,
+							upperArmLen = ua,
+							hipsWidth = hw,
+							shouldersWidth = sw,
+						)
+						val refDouble = referenceDoublePrecisionSolveBatchZpSvf4(
+							n = nW,
+							tSec = tW,
+							rAligned = rW,
+							aWorld = aW,
+							freshMask = fmW,
+							upperChestLen = uc,
+							chestLen = ch,
+							waistLen = wa,
+							hipLen = hp,
+							upperLegLen = th,
+							lowerLegLen = sn,
+							upperArmLen = ua,
+							hipsWidth = hw,
+							shouldersWidth = sw,
+						)
+
+						var sessionMaxDiffCm = 0.0
+						var worstEdge = ""
+						if (streamed.size == 8 && refDouble.size == 8) {
+							for (ed in OnlineTrackerPositionEstimator.EDGES) {
+								val uNew = streamed[ed.name]!!
+								val uRef = refDouble[ed.name]!!
+								val dpCm = sqrt(
+									(uNew[0] - uRef[0]) *
+										(uNew[0] - uRef[0]) +
+										(uNew[1] - uRef[1]) *
+										(uNew[1] - uRef[1]) +
+										(uNew[2] - uRef[2]) *
+										(uNew[2] - uRef[2]),
+								) *
+									100.0
+								val dcCm = sqrt(
+									(uNew[3] - uRef[3]) *
+										(uNew[3] - uRef[3]) +
+										(uNew[4] - uRef[4]) *
+										(uNew[4] - uRef[4]) +
+										(uNew[5] - uRef[5]) *
+										(uNew[5] - uRef[5]),
+								) *
+									100.0
+								val edgeMax = max(dpCm, dcCm)
+								if (edgeMax > sessionMaxDiffCm) {
+									sessionMaxDiffCm = edgeMax
+									worstEdge = ed.name
+								}
+							}
+						}
+						WindowParityResult(label, nW, streamed.size, refDouble.size, sessionMaxDiffCm, worstEdge)
+					},
+				)
 			}
-
-			val streamed = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
-				n = nW,
-				tSec = tW,
-				rAligned = rW,
-				aWorld = aW,
-				freshMask = fmW,
-				hasWaist = true,
-				hasLeftArm = true,
-				hasRightArm = true,
-				upperChestLen = uc,
-				chestLen = ch,
-				waistLen = wa,
-				hipLen = hp,
-				upperLegLen = th,
-				lowerLegLen = sn,
-				upperArmLen = ua,
-				hipsWidth = hw,
-				shouldersWidth = sw,
-			)
-			val refDouble = referenceDoublePrecisionSolveBatchZpSvf4(
-				n = nW,
-				tSec = tW,
-				rAligned = rW,
-				aWorld = aW,
-				freshMask = fmW,
-				upperChestLen = uc,
-				chestLen = ch,
-				waistLen = wa,
-				hipLen = hp,
-				upperLegLen = th,
-				lowerLegLen = sn,
-				upperArmLen = ua,
-				hipsWidth = hw,
-				shouldersWidth = sw,
-			)
-
-			assertEquals(8, streamed.size)
-			assertEquals(8, refDouble.size)
-			var sessionMaxDiffCm = 0.0
-			var worstEdge = ""
-			for (ed in OnlineTrackerPositionEstimator.EDGES) {
-				val uNew = streamed[ed.name]!!
-				val uRef = refDouble[ed.name]!!
-				val dpCm = sqrt(
-					(uNew[0] - uRef[0]) *
-						(uNew[0] - uRef[0]) +
-						(uNew[1] - uRef[1]) *
-						(uNew[1] - uRef[1]) +
-						(uNew[2] - uRef[2]) *
-						(uNew[2] - uRef[2]),
-				) *
-					100.0
-				val dcCm = sqrt(
-					(uNew[3] - uRef[3]) *
-						(uNew[3] - uRef[3]) +
-						(uNew[4] - uRef[4]) *
-						(uNew[4] - uRef[4]) +
-						(uNew[5] - uRef[5]) *
-						(uNew[5] - uRef[5]),
-				) *
-					100.0
-				val edgeMax = max(dpCm, dcCm)
-				if (edgeMax > sessionMaxDiffCm) {
-					sessionMaxDiffCm = edgeMax
-					worstEdge = ed.name
+			val out = futures.map { f ->
+				try {
+					f.get()
+				} catch (e: ExecutionException) {
+					throw (e.cause ?: e)
 				}
 			}
-			if (sessionMaxDiffCm > overallMaxDiffCm) overallMaxDiffCm = sessionMaxDiffCm
+			completedNormally = true
+			out
+		} finally {
+			if (completedNormally) {
+				exec.shutdown()
+			} else {
+				exec.shutdownNow()
+			}
+			exec.awaitTermination(30L, TimeUnit.SECONDS)
+		}
+
+		var overallMaxDiffCm = 0.0
+		for (r in parityResults) {
+			assumeTrue(r.nW >= 100, "${r.label} contiguous frames too few: ${r.nW}")
+			assertEquals(8, r.streamedSize)
+			assertEquals(8, r.refSize)
+			if (r.sessionMaxDiffCm > overallMaxDiffCm) overallMaxDiffCm = r.sessionMaxDiffCm
 			println(
-				"[SlimebinParity $label] n=$nW maxDiff=${"%.6f".format(sessionMaxDiffCm)} cm (worstEdge=$worstEdge)",
+				"[SlimebinParity ${r.label}] n=${r.nW} maxDiff=${"%.6f".format(r.sessionMaxDiffCm)} cm (worstEdge=${r.worstEdge})",
 			)
 			assertTrue(
-				sessionMaxDiffCm < 0.1,
-				"$label streaming vs d=81 Double parity exceeded 0.1 cm: $sessionMaxDiffCm cm on $worstEdge",
+				r.sessionMaxDiffCm < 0.1,
+				"${r.label} streaming vs d=81 Double parity exceeded 0.1 cm: ${r.sessionMaxDiffCm} cm on ${r.worstEdge}",
 			)
 		}
 		println("[SlimebinParity SUMMARY] overallMaxDiff=${"%.6f".format(overallMaxDiffCm)} cm (< 0.1 cm gate)")
@@ -728,6 +835,20 @@ object BatchHeapLimit128MChildRunner {
 		TrackerPosition.RIGHT_UPPER_ARM,
 	)
 
+	private val POSITIONS_11T = arrayOf(
+		TrackerPosition.HIP,
+		TrackerPosition.WAIST,
+		TrackerPosition.CHEST,
+		TrackerPosition.LEFT_UPPER_LEG,
+		TrackerPosition.RIGHT_UPPER_LEG,
+		TrackerPosition.LEFT_LOWER_LEG,
+		TrackerPosition.RIGHT_LOWER_LEG,
+		TrackerPosition.LEFT_UPPER_ARM,
+		TrackerPosition.RIGHT_UPPER_ARM,
+		TrackerPosition.LEFT_FOOT,
+		TrackerPosition.RIGHT_FOOT,
+	)
+
 	@Volatile
 	private var liveBallastRef: ByteArray? = null
 
@@ -742,10 +863,10 @@ object BatchHeapLimit128MChildRunner {
 	)
 
 	private class StreamingMotionGenerator {
-		private val mountYaws = doubleArrayOf(37.0, -142.0, 88.0, -63.0, 155.0, -118.0, 29.0, -95.0, 121.0)
-		private val mountTilts = doubleArrayOf(5.0, -7.0, 8.0, -6.0, 7.0, -5.0, 6.0, -9.0, 7.0)
-		private val mMount = Array(9) { k -> eulerDegYzx(mountYaws[k], mountTilts[k], -0.4 * mountTilts[k]) }
-		private val qPsi = Array(9) { k -> eulerDegYzx(k * 33.0 - 110.0, 0.0, 0.0) }
+		private val mountYaws = doubleArrayOf(37.0, -142.0, 88.0, -63.0, 155.0, -118.0, 29.0, -95.0, 121.0, -47.0, 64.0)
+		private val mountTilts = doubleArrayOf(5.0, -7.0, 8.0, -6.0, 7.0, -5.0, 6.0, -9.0, 7.0, 12.0, -11.0)
+		private val mMount = Array(11) { k -> eulerDegYzx(mountYaws[k], mountTilts[k], -0.4 * mountTilts[k]) }
+		private val qPsi = Array(11) { k -> eulerDegYzx(k * 33.0 - 110.0, 0.0, 0.0) }
 		private val hAnk = (0.025 * (TRUE_EYE_CM / 100.0)).coerceIn(0.032, 0.048)
 		private val lShRot = TRUE_SN - hAnk
 
@@ -753,13 +874,13 @@ object BatchHeapLimit128MChildRunner {
 		private val rSlTmp = DoubleArray(7 * 9)
 		private val out4Tmp = DoubleArray(4)
 
-		private val pImuM = DoubleArray(27)
-		private val pImuC = DoubleArray(27)
-		private val pImuP = DoubleArray(27)
-		private val qRawDummy = Array(9) { Quaternion.IDENTITY }
+		private val pImuM = DoubleArray(33)
+		private val pImuC = DoubleArray(33)
+		private val pImuP = DoubleArray(33)
+		private val qRawDummy = Array(11) { Quaternion.IDENTITY }
 
-		val qRaw = Array(9) { Quaternion.IDENTITY }
-		val aLocal = Array(9) { Vector3.NULL }
+		val qRaw = Array(11) { Quaternion.IDENTITY }
+		val aLocal = Array(11) { Vector3.NULL }
 		var pHead = Vector3.NULL
 		var qHead = Quaternion.IDENTITY
 		var pHandL = Vector3.NULL
@@ -781,6 +902,7 @@ object BatchHeapLimit128MChildRunner {
 			outPImu: DoubleArray,
 			outQRaw: Array<Quaternion>,
 			writeOutputs: Boolean,
+			includeFeet: Boolean,
 		) {
 			val t = max(0.0, tIn)
 			var hYawRel = 0.0
@@ -798,6 +920,8 @@ object BatchHeapLimit128MChildRunner {
 			var thRP = 0.0
 			var shLP = 0.0
 			var shRP = 0.0
+			var ftLP = 0.0
+			var ftRP = 0.0
 			var thRollL = 0.0
 			var thRollR = 0.0
 			var luaYaw = 0.0
@@ -884,6 +1008,8 @@ object BatchHeapLimit128MChildRunner {
 					thRollR = 5.0
 					shLP = -22.0 * bendW - 32.0 * max(0.0, sin(stepPh + 0.5))
 					shRP = -22.0 * bendW - 32.0 * max(0.0, -sin(stepPh + 0.5))
+					ftLP = 20.0 * sin(stepPh - 0.5)
+					ftRP = -20.0 * sin(stepPh - 0.5)
 					hYawRel = 22.0 * sin(2.1 * wT)
 					hPitch = 12.0 * sin(2.6 * wT)
 					luaPitch = 42.0 * sin(2.1 * wT)
@@ -958,6 +1084,13 @@ object BatchHeapLimit128MChildRunner {
 			writeImuPos(6, pKnR, qShR, 0.0, -0.24, 0.03)
 			writeImuPos(7, pShL, qUaL, -0.02, -0.15, 0.0)
 			writeImuPos(8, pShR, qUaR, 0.02, -0.15, 0.0)
+			val qFtL = if (includeFeet) eulerDegYzx(bodyYaw, ftLP, 0.0) else Quaternion.IDENTITY
+			val qFtR = if (includeFeet) eulerDegYzx(bodyYaw, ftRP, 0.0) else Quaternion.IDENTITY
+			if (includeFeet) {
+				val pAnkR = pKnR - rotV(qShR, 0.0, lShRot, 0.0)
+				writeImuPos(9, pAnkL, qFtL, 0.0, -0.02, -0.08)
+				writeImuPos(10, pAnkR, qFtR, 0.0, -0.02, -0.08)
+			}
 
 			if (writeOutputs) {
 				pHead = pNk + rotV(qNkEff, 0.0, TRUE_NECK, 0.0) + rotV(qHd, 0.0, 0.0, -TRUE_HEAD)
@@ -975,15 +1108,20 @@ object BatchHeapLimit128MChildRunner {
 				outQRaw[6] = (qPsi[6] * qShR * mMount[6]).unit()
 				outQRaw[7] = (qPsi[7] * qUaL * mMount[7]).unit()
 				outQRaw[8] = (qPsi[8] * qUaR * mMount[8]).unit()
+				if (includeFeet) {
+					outQRaw[9] = (qPsi[9] * qFtL * mMount[9]).unit()
+					outQRaw[10] = (qPsi[10] * qFtR * mMount[10]).unit()
+				}
 			}
 		}
 
-		fun stepFrame(tSec: Double) {
-			evalPoseAt(tSec - DT_S, pImuM, qRawDummy, writeOutputs = false)
-			evalPoseAt(tSec + DT_S, pImuP, qRawDummy, writeOutputs = false)
-			evalPoseAt(tSec, pImuC, qRaw, writeOutputs = true)
+		fun stepFrame(tSec: Double, nSlots: Int = 9) {
+			val includeFeet = nSlots > 9
+			evalPoseAt(tSec - DT_S, pImuM, qRawDummy, writeOutputs = false, includeFeet = includeFeet)
+			evalPoseAt(tSec + DT_S, pImuP, qRawDummy, writeOutputs = false, includeFeet = includeFeet)
+			evalPoseAt(tSec, pImuC, qRaw, writeOutputs = true, includeFeet = includeFeet)
 			val invDt2 = 1.0 / (DT_S * DT_S)
-			for (k in 0 until 9) {
+			for (k in 0 until nSlots) {
 				val o = k * 3
 				val ax = ((pImuP[o + 0] - 2.0 * pImuC[o + 0] + pImuM[o + 0]) * invDt2).toFloat()
 				val ay = ((pImuP[o + 1] - 2.0 * pImuC[o + 1] + pImuM[o + 1]) * invDt2).toFloat()
@@ -1182,14 +1320,15 @@ object BatchHeapLimit128MChildRunner {
 		rHandT: Tracker,
 		imus: Array<Tracker>,
 	) {
-		gen.stepFrame(tSec)
+		val nSlots = imus.size
+		gen.stepFrame(tSec, nSlots)
 		headT.position = gen.pHead
 		headT.setRotation(gen.qHead)
 		lHandT.position = gen.pHandL
 		lHandT.setRotation(gen.qHandL)
 		rHandT.position = gen.pHandR
 		rHandT.setRotation(gen.qHandR)
-		for (k in 0 until 9) {
+		for (k in 0 until nSlots) {
 			imus[k].setRotation(gen.qRaw[k])
 			imus[k].setAcceleration(gen.aLocal[k])
 		}
@@ -1415,11 +1554,13 @@ object BatchHeapLimit128MChildRunner {
 		dtNs: Long = DT_NS,
 		maxBufferedFrames: Int = Int.MAX_VALUE,
 		minElapsedSec: Double = 0.0,
+		includeFeet: Boolean = false,
 	) {
 		val headT = makeHeadTracker()
-		val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
-		val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
-		val imus = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val lHandT = makeHandTracker(20, TrackerPosition.LEFT_HAND)
+		val rHandT = makeHandTracker(21, TrackerPosition.RIGHT_HAND)
+		val positions = if (includeFeet) POSITIONS_11T else POSITIONS_9T
+		val imus = Array(positions.size) { idx -> makeBodyImu(idx + 1, positions[idx]) }
 		val all = listOf(headT, lHandT, rHandT) + imus.toList()
 		val hpm = HumanPoseManager(all, RAW_DEFAULT)
 		val skel = HumanSkeleton(hpm, all)
@@ -1431,10 +1572,24 @@ object BatchHeapLimit128MChildRunner {
 
 		try {
 			prop.startCapture()
+			var maxFootAccSq = 0f
 			for (i in 0 until nFrames) {
 				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				if (includeFeet) {
+					val aL = gen.aLocal[9]
+					val aR = gen.aLocal[10]
+					val lSq = aL.x * aL.x + aL.y * aL.y + aL.z * aL.z
+					val rSq = aR.x * aR.x + aR.y * aR.y + aR.z * aR.z
+					if (lSq > maxFootAccSq) maxFootAccSq = lSq
+					if (rSq > maxFootAccSq) maxFootAccSq = rSq
+				}
 				prop.captureTickFromSkeleton(skel, t0Ns + i * dtNs)
+			}
+			if (includeFeet) {
+				require(maxFootAccSq > 0.25f) {
+					"11T feet must carry non-zero 3D acceleration, maxFootAccSq=$maxFootAccSq"
+				}
 			}
 			val snap = prop.snapshot(hpm)
 			require(snap.frameCount in 1..maxBufferedFrames) {
@@ -1459,8 +1614,9 @@ object BatchHeapLimit128MChildRunner {
 			require(abs(res.eyeHeightCm - TRUE_EYE_CM) < 3.0) {
 				"Proportions eyeHeight=${res.eyeHeightCm} cm vs truth=$TRUE_EYE_CM cm"
 			}
-			require(res.mountingAvailable && res.mountingAppliedCount >= 7) {
-				"Proportions mounting=${res.mountingAppliedCount}/9"
+			val minMounted = if (includeFeet) 9 else 7
+			require(res.mountingAvailable && res.mountingAppliedCount >= minMounted) {
+				"Proportions mounting=${res.mountingAppliedCount}/${positions.size}"
 			}
 			val ws = res.solvedStrapWarmStart ?: error("Proportions warmStart is null")
 			require(ws.size == 8) { "Proportions warmStart expected 8 edges, got ${ws.size}" }
@@ -1474,6 +1630,114 @@ object BatchHeapLimit128MChildRunner {
 			}
 		} finally {
 			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	internal val STAGE_NAMES = listOf(
+		"90s_FirstTimeSetup_Assigned",
+		"120s_FirstTimeSetup_Unassigned",
+		"120s_ContinuousMounting",
+		"120s_PhysicsProportions",
+		"300s_200Hz_Compacted_FirstTimeSetup_Unassigned",
+		"300s_200Hz_Compacted_ContinuousMounting",
+		"300s_200Hz_Compacted_PhysicsProportions",
+		"300s_200Hz_Compacted_PhysicsProportions_11T",
+		"23999_FirstTimeSetup_Unassigned",
+		"23999_PhysicsProportions",
+	)
+
+	private fun runNamedStage(stageName: String) {
+		val n90 = 14_580 // 90 s @ 162 Hz
+		val n120 = 20_000 // ~123.5 s @ 162 Hz
+		val dt200S = 0.005
+		val dt200Ns = 5_000_000L
+		val n300s200Hz = 60_000 // 300 s @ 200 Hz -> compacts cleanly to <= 24,000 buffered frames
+		val nPreCompact = IkCaptureBuffer.DEFAULT_MAX_FRAMES - 1 // 23,999 frames = worst-case pre-compaction ceiling
+		when (stageName) {
+			"90s_FirstTimeSetup_Assigned" ->
+				measureStageHeap(stageName, 25.0) { runFirstTimeSetupAssignedStage(n90) }
+
+			"120s_FirstTimeSetup_Unassigned" ->
+				measureStageHeap(stageName, 28.0) { runFirstTimeSetupUnassignedStage(n120) }
+
+			"120s_ContinuousMounting" ->
+				measureStageHeap(stageName, 28.0) { runAutoMountStage(n120) }
+
+			"120s_PhysicsProportions" ->
+				measureStageHeap(stageName, 28.0) { runProportionsStage(n120) }
+
+			"300s_200Hz_Compacted_FirstTimeSetup_Unassigned" ->
+				measureStageHeap(stageName, 28.0) {
+					runFirstTimeSetupUnassignedStage(
+						nFrames = n300s200Hz,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+						minElapsedSec = 290.0,
+					)
+				}
+
+			"300s_200Hz_Compacted_ContinuousMounting" ->
+				measureStageHeap(stageName, 28.0) {
+					runAutoMountStage(
+						nFrames = n300s200Hz,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+					)
+				}
+
+			"300s_200Hz_Compacted_PhysicsProportions" ->
+				measureStageHeap(stageName, 28.0) {
+					runProportionsStage(
+						nFrames = n300s200Hz,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+						minElapsedSec = 290.0,
+					)
+				}
+
+			// Invariant: 11T (MAX_BODY_SLOTS = 11: 9T + LEFT_FOOT + RIGHT_FOOT + 2 hand controllers),
+			// 300 s @ 200 Hz (60,000 ticks compacted to <= 24,000 buffered frames) with non-zero 3D accel
+			// on all 11 IMUs completes PhysicsProportionsCalibrator.stopAndSolve + applyLastProposal +
+			// OTPE 8/8 GREEN warm-start inside an isolated -Xmx128M JVM with 45 MB live ballast.
+			// Tier 1 parallel-safe: executes in its own isolated child JVM process with zero shared state.
+			// Headroom: 30.0 MB max live delta vs ~83 MB available heap above 45 MB ballast (11T adds ~2 MB
+			// over 9T for 2 extra foot slots in filtered work buffers; keeps >= 53 MB GC headroom).
+			"300s_200Hz_Compacted_PhysicsProportions_11T" ->
+				measureStageHeap(stageName, 30.0) {
+					runProportionsStage(
+						nFrames = n300s200Hz,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+						minElapsedSec = 290.0,
+						includeFeet = true,
+					)
+				}
+
+			"23999_FirstTimeSetup_Unassigned" ->
+				measureStageHeap(stageName, 28.0) {
+					runFirstTimeSetupUnassignedStage(
+						nFrames = nPreCompact,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+					)
+				}
+
+			"23999_PhysicsProportions" ->
+				measureStageHeap(stageName, 28.0) {
+					runProportionsStage(
+						nFrames = nPreCompact,
+						dtS = dt200S,
+						dtNs = dt200Ns,
+						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
+					)
+				}
+
+			else -> throw IllegalArgumentException("Unknown 128M batch stage: $stageName")
 		}
 	}
 
@@ -1491,60 +1755,9 @@ object BatchHeapLimit128MChildRunner {
 				"ballast=${"%.2f".format(ballast.size / (1024.0 * 1024.0))} MB",
 		)
 
-		val n90 = 14_580 // 90 s @ 162 Hz
-		measureStageHeap("90s_FirstTimeSetup_Assigned", 25.0) { runFirstTimeSetupAssignedStage(n90) }
-
-		val n120 = 20_000 // ~123.5 s @ 162 Hz
-		measureStageHeap("120s_FirstTimeSetup_Unassigned", 28.0) { runFirstTimeSetupUnassignedStage(n120) }
-		measureStageHeap("120s_ContinuousMounting", 28.0) { runAutoMountStage(n120) }
-		measureStageHeap("120s_PhysicsProportions", 28.0) { runProportionsStage(n120) }
-
-		val dt200S = 0.005
-		val dt200Ns = 5_000_000L
-		val n300s200Hz = 60_000 // 300 s @ 200 Hz -> compacts cleanly to <= 24,000 buffered frames
-		measureStageHeap("300s_200Hz_Compacted_FirstTimeSetup_Unassigned", 28.0) {
-			runFirstTimeSetupUnassignedStage(
-				nFrames = n300s200Hz,
-				dtS = dt200S,
-				dtNs = dt200Ns,
-				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-				minElapsedSec = 290.0,
-			)
-		}
-		measureStageHeap("300s_200Hz_Compacted_ContinuousMounting", 28.0) {
-			runAutoMountStage(
-				nFrames = n300s200Hz,
-				dtS = dt200S,
-				dtNs = dt200Ns,
-				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-			)
-		}
-		measureStageHeap("300s_200Hz_Compacted_PhysicsProportions", 28.0) {
-			runProportionsStage(
-				nFrames = n300s200Hz,
-				dtS = dt200S,
-				dtNs = dt200Ns,
-				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-				minElapsedSec = 290.0,
-			)
-		}
-
-		val nPreCompact = IkCaptureBuffer.DEFAULT_MAX_FRAMES - 1 // 23,999 frames = worst-case pre-compaction ceiling
-		measureStageHeap("23999_FirstTimeSetup_Unassigned", 28.0) {
-			runFirstTimeSetupUnassignedStage(
-				nFrames = nPreCompact,
-				dtS = dt200S,
-				dtNs = dt200Ns,
-				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-			)
-		}
-		measureStageHeap("23999_PhysicsProportions", 28.0) {
-			runProportionsStage(
-				nFrames = nPreCompact,
-				dtS = dt200S,
-				dtNs = dt200Ns,
-				maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-			)
+		val requestedStages = if (args.isEmpty()) STAGE_NAMES else args.toList()
+		for (stage in requestedStages) {
+			runNamedStage(stage)
 		}
 
 		val ref = liveBallastRef!!

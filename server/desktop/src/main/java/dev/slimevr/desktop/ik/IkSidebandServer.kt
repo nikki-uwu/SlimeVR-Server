@@ -56,7 +56,9 @@ class IkSidebandServer @JvmOverloads constructor(
 		const val DEFAULT_PORT = 21111
 		private const val SSE_INTERVAL_MS = 250L
 		private const val DISPATCH_TIMEOUT_MS = 5000L
-		private const val CALIBRATION_DISPATCH_TIMEOUT_MS = 15000L
+
+		// Headroom for 24k-frame unified calibration batch dispatches.
+		private const val CALIBRATION_DISPATCH_TIMEOUT_MS = 60000L
 		private const val MAX_REQUEST_BYTES = 65536
 		private const val MAX_SSE_CLIENTS = 16
 	}

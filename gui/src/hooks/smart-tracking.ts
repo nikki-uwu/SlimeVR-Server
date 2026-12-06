@@ -509,7 +509,7 @@ async function postSideband(
   const timeout = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, 15000);
+  }, 60000);
   currentError = null;
   try {
     const res = await fetch(`${IK_SIDEBAND_BASE_URL}${path}`, {
@@ -546,7 +546,7 @@ async function postSideband(
     return snap;
   } catch {
     currentError = timedOut
-      ? 'Smart Tracking sideband timed out after 15s.'
+      ? 'Smart Tracking sideband timed out after 60s.'
       : 'Unable to reach Smart Tracking sideband.';
     notifyAll();
     return null;

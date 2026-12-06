@@ -6,7 +6,6 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import io.github.axisangles.ktmath.Quaternion
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -14,9 +13,9 @@ import kotlin.math.sqrt
  * Unified First-Time Setup calibrator combining:
  *  - Blind physical IMU discovery (assigned + unassigned body IMUs across 6T/7T/9T)
  *  - Zero-alloc full-rate (`200 Hz`) SoA capture of raw IMUs, HMD, and hand controllers
- *  - [BlindTrackerAutoId] automatic assignment & swap detection (`SNR_LR >= 15.0`)
+ *  - [UnifiedCalibrationSolver] single-pass blind auto-assignment & swap verification (`SNR_LR >= 15.0`)
  *  - [PhysicsProportionsCalibrator] proportions + SmartStand mounting + `zpSVF4` strap warm-start
- *  - Re-solving on `"apply"` when tracker swaps are accepted, synchronous skeleton/VRServer update
+ *  - Direct canonical apply or un-permuted mounting + filtered warm-start on `"apply"`, with synchronous skeleton/VRServer update
  */
 class FirstTimeSetupCalibrator {
 
@@ -174,9 +173,12 @@ class FirstTimeSetupCalibrator {
 	// Solve state retained between stop and apply
 	private var pendingPropCal: PhysicsProportionsCalibrator? = null
 	private var pendingProp: PhysicsProportionsCalibrator.CalibrationProposal? = null
-	private var pendingAutoId: AutoIdResult? = null
+	private var pendingBlindMode: Boolean = false
+	private var pendingLrConfident: Boolean = false
 	private var pendingSwapCandidates: List<SwapCandidate> = emptyList()
-	private var pendingCanonicalSlots: IntArray = IntArray(0)
+	private var pendingInitialCanonicalSlots: IntArray = IntArray(0)
+	private var pendingPredictedSlots: IntArray = IntArray(0)
+	private var pendingRawSlotForCanonical: IntArray = IntArray(0)
 	private var pendingArmsMode: ArmsResetModes = ArmsResetModes.BACK
 
 	@Volatile
@@ -283,9 +285,12 @@ class FirstTimeSetupCalibrator {
 	private fun clearPendingSolve() {
 		pendingPropCal = null
 		pendingProp = null
-		pendingAutoId = null
+		pendingBlindMode = false
+		pendingLrConfident = false
 		pendingSwapCandidates = emptyList()
-		pendingCanonicalSlots = IntArray(0)
+		pendingInitialCanonicalSlots = IntArray(0)
+		pendingPredictedSlots = IntArray(0)
+		pendingRawSlotForCanonical = IntArray(0)
 		snapshotPoolTrackers = emptyList()
 	}
 
@@ -563,91 +568,62 @@ class FirstTimeSetupCalibrator {
 					return failStop(skeleton, msg)
 				}
 
-				val rawABlind = buf.aRaw!!
-				val rawFreshBlind = buf.freshPerSlot!!
-				val slotMaxAbsAcc = FloatArray(kTotal)
-				for (i in 0 until nFrames) {
-					for (bi in 0 until kTotal) {
-						val idx = i * kTotal + bi
-						if (!rawFreshBlind[idx]) continue
-						val ao = idx * 3
-						for (c in 0 until 3) {
-							val av = abs(rawABlind[ao + c])
-							if (av.isFinite() && av > slotMaxAbsAcc[bi]) {
-								slotMaxAbsAcc[bi] = av
-							}
-						}
-					}
-				}
-				val accFreshBlind = BooleanArray(nFrames * kTotal) { idx ->
-					rawFreshBlind[idx] && slotMaxAbsAcc[idx % kTotal] >= 0.05f
-				}
-				val autoId = BlindTrackerAutoId.solveFromCapture(
-					n = nFrames,
-					k = kTotal,
-					tSec = tSec,
-					ph = buf.hmdPos!!,
-					hmdRot = buf.hmdRot!!,
-					qBlind = buf.qRaw!!,
-					aBlind = rawABlind,
-					freshBlind = accFreshBlind,
-					hasHandL = buf.hasHandL,
-					handPosL = buf.handPosL,
-					hasHandR = buf.hasHandR,
-					handPosR = buf.handPosR,
-					yFloorM = floorY,
-					assignedRoles = null,
-				)
-				if (!autoId.ok) {
-					val msg = autoId.promptMessage ?: "Unable to identify tracker roles from capture."
-					return failStop(skeleton, msg)
-				}
-
-				val canonicalSlots = IntArray(kTotal) { bi -> autoId.predictedRoles[bi] }
-				val swapCands = buildMixedSwapCandidates(autoId, canonicalSlots)
-
+				val seedSlots = buildBlindSeedSlots()
 				val propCal = PhysicsProportionsCalibrator()
 				val prop = solveWithSlotMapping(
 					propCal = propCal,
 					skeleton = skeleton,
-					slotMapping = canonicalSlots,
+					slotMapping = seedSlots,
 					floorY = floorY,
 					uNom = uNom,
 					usingLearnedU = false,
-					runAssignedSwaps = false,
+					runAssignedSwaps = true,
+					blindUnassignedMode = true,
 				)
+				if (!prop.ok) {
+					val msg = prop.message.ifBlank { "Unable to identify tracker roles from capture." }
+					return failStop(skeleton, msg)
+				}
 
-				val mappings = buildUnassignedMappings(autoId, assignedApplied = false)
-				val lrConf = autoId.lrConfident
+				val verifiedList = prop.verifiedRoleSlots
+				if (verifiedList == null ||
+					verifiedList.size < kTotal ||
+					(0 until kTotal).any { verifiedList[it] !in 0 until IkDefaults.NUM_IMUS }
+				) {
+					return failStop(
+						skeleton,
+						"Unable to identify all $kTotal tracker roles from capture.",
+					)
+				}
+				val predictedSlots = IntArray(kTotal) { bi -> verifiedList[bi] }
+				val snrLr = prop.swapSnrLr
+				val lrConf = prop.swapLrConfident
+				val swapCands = buildMixedSwapCandidates(predictedSlots, snrLr, lrConf)
+				val mappings = buildUnassignedMappings(predictedSlots, lrConf, assignedApplied = false)
 				val summary = buildSummaryView(
 					skeleton = skeleton,
 					prop = prop,
-					canonicalSlots = canonicalSlots,
+					canonicalSlots = predictedSlots,
 					unassignedMappings = mappings,
 					swapCandidates = swapCands,
-					snrLr = autoId.snrLr,
+					snrLr = snrLr,
 					lrConfident = lrConf,
 					extraMsg = if (!lrConf) {
-						"Low turn excitation (SNR_LR=${"%.1f".format(autoId.snrLr)}): torso confident; take 2 steps or turn slightly to confirm L/R limbs."
+						"Low turn excitation (SNR_LR=${"%.1f".format(snrLr)}): torso confident; take 2 steps or turn slightly to confirm L/R limbs."
 					} else {
 						null
 					},
 				)
 				lastSummary = summary
 
-				if (!prop.ok) {
-					lastError = prop.message
-					captureState = SetupState.ERROR
-					clearPendingSolve()
-					releaseCaptureFrames()
-					return snapshot(skeleton)
-				}
-
 				pendingPropCal = propCal
 				pendingProp = prop
-				pendingAutoId = autoId
+				pendingBlindMode = true
+				pendingLrConfident = lrConf
 				pendingSwapCandidates = swapCands
-				pendingCanonicalSlots = canonicalSlots
+				pendingInitialCanonicalSlots = seedSlots
+				pendingPredictedSlots = predictedSlots
+				pendingRawSlotForCanonical = buildOrigSlotForCanonical(seedSlots, predictedSlots)
 				lastError = null
 				captureState = SetupState.SOLVED
 				return snapshot(skeleton)
@@ -675,7 +651,7 @@ class FirstTimeSetupCalibrator {
 				)
 			}
 
-			val canonicalSlots = IntArray(kTotal) { bi ->
+			val initialCanonicalSlots = IntArray(kTotal) { bi ->
 				val s = initialSlots[bi]
 				if (!hasHip && s == IkDefaults.IMU_WAIST) IkDefaults.IMU_HIP else s
 			}
@@ -688,21 +664,31 @@ class FirstTimeSetupCalibrator {
 			val prop = solveWithSlotMapping(
 				propCal = propCal,
 				skeleton = skeleton,
-				slotMapping = canonicalSlots,
+				slotMapping = initialCanonicalSlots,
 				floorY = floorY,
 				uNom = uNom,
 				usingLearnedU = usingLearnedU,
 				runAssignedSwaps = true,
+				blindUnassignedMode = false,
 			)
 
 			val swapCands = prop.swapCandidates
 			val snrLr = prop.swapSnrLr
 			val lrConf = prop.swapLrConfident
+			val verifiedList = prop.verifiedRoleSlots
+			val predictedSlots = if (verifiedList != null &&
+				verifiedList.size >= kTotal &&
+				(0 until kTotal).all { verifiedList[it] in 0 until IkDefaults.NUM_IMUS }
+			) {
+				IntArray(kTotal) { bi -> verifiedList[bi] }
+			} else {
+				initialCanonicalSlots.copyOf()
+			}
 
 			val summary = buildSummaryView(
 				skeleton = skeleton,
 				prop = prop,
-				canonicalSlots = canonicalSlots,
+				canonicalSlots = predictedSlots,
 				unassignedMappings = emptyList(),
 				swapCandidates = swapCands,
 				snrLr = snrLr,
@@ -721,9 +707,12 @@ class FirstTimeSetupCalibrator {
 
 			pendingPropCal = propCal
 			pendingProp = prop
-			pendingAutoId = null
+			pendingBlindMode = false
+			pendingLrConfident = lrConf
 			pendingSwapCandidates = swapCands
-			pendingCanonicalSlots = canonicalSlots
+			pendingInitialCanonicalSlots = initialCanonicalSlots
+			pendingPredictedSlots = predictedSlots
+			pendingRawSlotForCanonical = buildOrigSlotForCanonical(initialCanonicalSlots, predictedSlots)
 			lastError = null
 			captureState = SetupState.SOLVED
 			return snapshot(skeleton)
@@ -761,31 +750,31 @@ class FirstTimeSetupCalibrator {
 
 		try {
 			val doSwaps = applySwaps ?: curSummary.defaultApplySwaps
-			val autoId = pendingAutoId
-			val targetSlots = pendingCanonicalSlots.copyOf()
+			val blindMode = pendingBlindMode
+			val lrConf = pendingLrConfident
+			val predictedSlots = pendingPredictedSlots
+			val targetSlots = if (blindMode) {
+				predictedSlots.copyOf()
+			} else {
+				pendingInitialCanonicalSlots.copyOf()
+			}
 			val modifiedTrackers = ArrayList<Tracker>(kTotal)
 
-			if (autoId != null) {
-				// Mixed or blind unassigned mode
+			if (blindMode) {
+				// Mixed or blind unassigned mode (solved in a single pass by UnifiedCalibrationSolver)
 				val finalAssign = IntArray(kTotal) { -1 }
-				val occupiedByKeptPre = BooleanArray(IkDefaults.NUM_IMUS)
 				val equiv6TWaistAsHip = (kTotal == 6 && !hasPreAssignedHip())
 
 				if (doSwaps) {
 					// Apply confident pre-assigned corrections and assign unassigned trackers
 					for (bi in 0 until kTotal) {
 						val initR = initialSlots[bi]
-						val predR = autoId.predictedRoles[bi]
-						val tier = autoId.boneTiers[bi]
+						val predR = predictedSlots[bi]
 						if (initR >= 0) {
-							val usePred = isConfidentRoleDisagreement(initR, predR, autoId)
+							val usePred = isConfidentRoleDisagreement(initR, predR, lrConf)
 							finalAssign[bi] = if (usePred) predR else initR
-							occupiedByKeptPre[finalAssign[bi]] = true
 						} else {
-							val canAssign = isTorsoTier(tier) || autoId.lrConfident || doSwaps
-							if (canAssign) {
-								finalAssign[bi] = predR
-							}
+							finalAssign[bi] = predR
 						}
 					}
 					// Guard against collisions if one pre-assigned tracker kept initR on non-confident L/R
@@ -818,7 +807,8 @@ class FirstTimeSetupCalibrator {
 						if (initialSlots[bi] < 0) {
 							val s = finalAssign[bi]
 							if (s >= 0 && usedMask[s]) {
-								finalAssign[bi] = findFreeRoleForTier(autoId.boneTiers[bi], usedMask)
+								val tier = BlindTrackerAutoId.roleToBoneTier(predictedSlots[bi])
+								finalAssign[bi] = findFreeRoleForTier(tier, usedMask)
 							}
 							if (finalAssign[bi] >= 0) usedMask[finalAssign[bi]] = true
 						}
@@ -837,10 +827,11 @@ class FirstTimeSetupCalibrator {
 					}
 					for (bi in 0 until kTotal) {
 						if (initialSlots[bi] < 0) {
-							val tier = autoId.boneTiers[bi]
-							val canAssign = isTorsoTier(tier) || autoId.lrConfident
+							val predR = predictedSlots[bi]
+							val tier = BlindTrackerAutoId.roleToBoneTier(predR)
+							val canAssign = isTorsoTier(tier) || lrConf
 							if (canAssign) {
-								var s = autoId.predictedRoles[bi]
+								var s = predR
 								if (usedMask[s]) {
 									s = findFreeRoleForTier(tier, usedMask)
 								}
@@ -858,6 +849,7 @@ class FirstTimeSetupCalibrator {
 						break
 					}
 				}
+				val usedTargetMask = BooleanArray(IkDefaults.NUM_IMUS)
 				for (bi in 0 until kTotal) {
 					val target = finalAssign[bi]
 					val tr = capturedTrackers[bi]
@@ -870,43 +862,82 @@ class FirstTimeSetupCalibrator {
 					} else {
 						target
 					}
-					targetSlots[bi] = if (canonicalTarget >= 0) canonicalTarget else pendingCanonicalSlots[bi]
+					if (canonicalTarget >= 0) {
+						targetSlots[bi] = canonicalTarget
+						if (canonicalTarget in usedTargetMask.indices) {
+							usedTargetMask[canonicalTarget] = true
+						}
+					} else {
+						targetSlots[bi] = -1
+					}
+				}
+				// Fill any unassigned slots without collisions so re-solve (if triggered) always sees a valid bijection
+				for (bi in 0 until kTotal) {
+					if (targetSlots[bi] >= 0) continue
+					val predR = predictedSlots[bi]
+					var fallbackSlot = if (predR in usedTargetMask.indices && !usedTargetMask[predR]) {
+						predR
+					} else {
+						findFreeRoleForTier(BlindTrackerAutoId.roleToBoneTier(predR), usedTargetMask)
+					}
+					if (fallbackSlot < 0) {
+						for (s in predictedSlots) {
+							if (s in usedTargetMask.indices && !usedTargetMask[s]) {
+								fallbackSlot = s
+								break
+							}
+						}
+					}
+					targetSlots[bi] = if (fallbackSlot >= 0) fallbackSlot else predR
+					if (targetSlots[bi] in usedTargetMask.indices) {
+						usedTargetMask[targetSlots[bi]] = true
+					}
 				}
 			} else {
 				// All IMUs already assigned
-				for (bi in 0 until kTotal) {
-					targetSlots[bi] = pendingCanonicalSlots[bi]
-				}
 				if (doSwaps && pendingSwapCandidates.isNotEmpty()) {
-					val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
-					var legHalfSwapped = false
-					for (i in 0 until pendingSwapCandidates.size) {
-						val cand = pendingSwapCandidates[i]
-						val ra = cand.roleA
-						val rb = cand.roleB
-						if (ra !in 0 until IkDefaults.NUM_IMUS || rb !in 0 until IkDefaults.NUM_IMUS) continue
-						if (swappedSlot[ra] || swappedSlot[rb]) continue
-						val isSingleLegPair = (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) ||
-							(ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN)
-						if (isSingleLegPair && legHalfSwapped && !cand.reason.startsWith("Paired full-leg")) {
-							continue
+					if (isValidSlotPermutation(predictedSlots, pendingInitialCanonicalSlots)) {
+						val origPosByCanSlot = arrayOfNulls<TrackerPosition>(IkDefaults.NUM_IMUS)
+						for (bi in 0 until kTotal) {
+							val initCan = pendingInitialCanonicalSlots[bi]
+							if (initCan in 0 until IkDefaults.NUM_IMUS) {
+								origPosByCanSlot[initCan] = capturedTrackers[bi].trackerPosition
+							}
 						}
-						val biA = targetSlots.indexOfFirst { it == ra }
-						val biB = targetSlots.indexOfFirst { it == rb }
-						if (biA < 0 || biB < 0 || biA == biB) continue
-						val trA = capturedTrackers[biA]
-						val trB = capturedTrackers[biB]
-						val posA = trA.trackerPosition
-						val posB = trB.trackerPosition
-						trA.trackerPosition = posB
-						trB.trackerPosition = posA
-						targetSlots[biA] = rb
-						targetSlots[biB] = ra
-						swappedSlot[ra] = true
-						swappedSlot[rb] = true
-						if (isSingleLegPair) legHalfSwapped = true
-						modifiedTrackers.add(trA)
-						modifiedTrackers.add(trB)
+						for (bi in 0 until kTotal) {
+							val initCan = pendingInitialCanonicalSlots[bi]
+							val predCan = predictedSlots[bi]
+							targetSlots[bi] = predCan
+							if (predCan != initCan) {
+								val tr = capturedTrackers[bi]
+								tr.trackerPosition = origPosByCanSlot[predCan] ?: trackerPositionForSlot(predCan)
+								modifiedTrackers.add(tr)
+							}
+						}
+					} else {
+						val swappedSlot = BooleanArray(IkDefaults.NUM_IMUS)
+						for (i in 0 until pendingSwapCandidates.size) {
+							val cand = pendingSwapCandidates[i]
+							val ra = cand.roleA
+							val rb = cand.roleB
+							if (ra !in 0 until IkDefaults.NUM_IMUS || rb !in 0 until IkDefaults.NUM_IMUS) continue
+							if (swappedSlot[ra] || swappedSlot[rb]) continue
+							val biA = targetSlots.indexOfFirst { it == ra }
+							val biB = targetSlots.indexOfFirst { it == rb }
+							if (biA < 0 || biB < 0 || biA == biB) continue
+							val trA = capturedTrackers[biA]
+							val trB = capturedTrackers[biB]
+							val posA = trA.trackerPosition
+							val posB = trB.trackerPosition
+							trA.trackerPosition = posB
+							trB.trackerPosition = posA
+							targetSlots[biA] = rb
+							targetSlots[biB] = ra
+							swappedSlot[ra] = true
+							swappedSlot[rb] = true
+							modifiedTrackers.add(trA)
+							modifiedTrackers.add(trB)
+						}
 					}
 				}
 			}
@@ -931,8 +962,16 @@ class FirstTimeSetupCalibrator {
 				}
 			}
 
-			// Re-solve proportions + mounting + zpSVF4 warm-start whenever slots changed from stop's canonical order
-			val needReSolve = (modifiedTrackers.isNotEmpty() && !targetSlots.contentEquals(pendingCanonicalSlots))
+			val matchesSolvedCanonical = (predictedSlots.size == kTotal) &&
+				targetSlots.contentEquals(predictedSlots)
+			val keepAssignedUnswapped = !blindMode &&
+				modifiedTrackers.isEmpty() &&
+				!matchesSolvedCanonical
+
+			// Skip duplicate re-solve when skeleton matches UCS's already-solved canonical order (Case 2)
+			// or when keeping original unswapped assigned roles with un-permuted mounting + filtered warm-start (Case 1).
+			// Re-solve only when targetSlots genuinely differs from what UCS already solved (Case 3).
+			val needReSolve = !matchesSolvedCanonical && !keepAssignedUnswapped
 			val effectiveCal: PhysicsProportionsCalibrator
 			val effectiveProp: PhysicsProportionsCalibrator.CalibrationProposal
 			if (needReSolve) {
@@ -953,6 +992,7 @@ class FirstTimeSetupCalibrator {
 					uNom = uNom,
 					usingLearnedU = false,
 					runAssignedSwaps = false,
+					blindUnassignedMode = false,
 					releaseBufAfterExtract = true,
 				)
 				if (!reProp.ok) {
@@ -961,7 +1001,7 @@ class FirstTimeSetupCalibrator {
 						skeleton = skeleton,
 						prop = reProp,
 						canonicalSlots = targetSlots,
-						unassignedMappings = buildMappingsAfterApply(autoId),
+						unassignedMappings = buildMappingsAfterApply(),
 						swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
 						snrLr = curSummary.snrLr,
 						lrConfident = curSummary.lrConfident,
@@ -977,13 +1017,26 @@ class FirstTimeSetupCalibrator {
 				effectiveProp = curProp
 			}
 
-			val warmStart = effectiveProp.solvedStrapWarmStart
-			val applied = effectiveCal.applyLastProposal(skeleton, applyMounting = applyMounting)
+			val rolesSwappedToCanonical = needReSolve || !keepAssignedUnswapped
+			val rawWarmStart = effectiveProp.solvedStrapWarmStart
+			val effectiveWarmStart = if (!needReSolve && keepAssignedUnswapped) {
+				ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(
+					rawWarmStart,
+					pendingRawSlotForCanonical,
+				)
+			} else {
+				rawWarmStart
+			}
+			val applied = effectiveCal.applyLastProposal(
+				skeleton,
+				applyMounting = applyMounting,
+				rolesSwappedToCanonical = rolesSwappedToCanonical,
+			)
 			if (applied) {
 				trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 				if (applyMounting && effectiveProp.mountingAvailable) {
-					if (warmStart != null && warmStart.isNotEmpty()) {
-						trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+					if (effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) {
+						trackerPositionEstimator.loadWarmStartDoubleArrays(effectiveWarmStart)
 						trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 					}
 					onMountingApplied()
@@ -996,11 +1049,13 @@ class FirstTimeSetupCalibrator {
 				skeleton = skeleton,
 				prop = effectiveProp,
 				canonicalSlots = targetSlots,
-				unassignedMappings = buildMappingsAfterApply(autoId),
+				unassignedMappings = buildMappingsAfterApply(),
 				swapCandidates = if (doSwaps) emptyList() else pendingSwapCandidates,
 				snrLr = curSummary.snrLr,
 				lrConfident = curSummary.lrConfident,
-				extraMsg = curSummary.message.takeIf { !curSummary.lrConfident && autoId != null && !doSwaps },
+				extraMsg = curSummary.message.takeIf { !curSummary.lrConfident && blindMode && !doSwaps },
+				useWarmStartOverride = true,
+				warmStartOverride = effectiveWarmStart,
 			)
 			lastError = null
 			captureState = SetupState.IDLE
@@ -1087,10 +1142,106 @@ class FirstTimeSetupCalibrator {
 
 	private fun isEquivalent6TWaistAsHip(initSlot: Int, predSlot: Int): Boolean = kTotal == 6 && !hasPreAssignedHip() && initSlot == IkDefaults.IMU_WAIST && predSlot == IkDefaults.IMU_HIP
 
+	private fun buildBlindSeedSlots(): IntArray {
+		val targetSet = when (kTotal) {
+			6 -> intArrayOf(
+				IkDefaults.IMU_HIP,
+				IkDefaults.IMU_CHEST,
+				IkDefaults.IMU_L_THIGH,
+				IkDefaults.IMU_R_THIGH,
+				IkDefaults.IMU_L_SHIN,
+				IkDefaults.IMU_R_SHIN,
+			)
+
+			7 -> intArrayOf(
+				IkDefaults.IMU_HIP,
+				IkDefaults.IMU_WAIST,
+				IkDefaults.IMU_CHEST,
+				IkDefaults.IMU_L_THIGH,
+				IkDefaults.IMU_R_THIGH,
+				IkDefaults.IMU_L_SHIN,
+				IkDefaults.IMU_R_SHIN,
+			)
+
+			else -> intArrayOf(
+				IkDefaults.IMU_HIP,
+				IkDefaults.IMU_WAIST,
+				IkDefaults.IMU_CHEST,
+				IkDefaults.IMU_L_THIGH,
+				IkDefaults.IMU_R_THIGH,
+				IkDefaults.IMU_L_SHIN,
+				IkDefaults.IMU_R_SHIN,
+				IkDefaults.IMU_L_UA,
+				IkDefaults.IMU_R_UA,
+			)
+		}
+		val allowed = BooleanArray(IkDefaults.NUM_IMUS)
+		for (s in targetSet) allowed[s] = true
+		val used = BooleanArray(IkDefaults.NUM_IMUS)
+		val seed = IntArray(kTotal) { -1 }
+		val equiv6TWaistAsHip = (kTotal == 6 && !hasPreAssignedHip())
+		for (bi in 0 until kTotal) {
+			val initR = initialSlots[bi]
+			if (initR < 0) continue
+			val mapped = if (equiv6TWaistAsHip && initR == IkDefaults.IMU_WAIST) IkDefaults.IMU_HIP else initR
+			if (mapped in 0 until IkDefaults.NUM_IMUS && allowed[mapped] && !used[mapped]) {
+				seed[bi] = mapped
+				used[mapped] = true
+			}
+		}
+		var nextTarget = 0
+		for (bi in 0 until kTotal) {
+			if (seed[bi] >= 0) continue
+			while (nextTarget < targetSet.size && used[targetSet[nextTarget]]) {
+				nextTarget++
+			}
+			if (nextTarget < targetSet.size) {
+				val s = targetSet[nextTarget]
+				seed[bi] = s
+				used[s] = true
+				nextTarget++
+			}
+		}
+		return seed
+	}
+
+	private fun buildOrigSlotForCanonical(
+		initCanonicalSlots: IntArray,
+		predictedSlots: IntArray,
+	): IntArray {
+		val out = IntArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS) { -1 }
+		val k = minOf(initCanonicalSlots.size, predictedSlots.size)
+		for (bi in 0 until k) {
+			val canSlot = predictedSlots[bi]
+			val origCanSlot = initCanonicalSlots[bi]
+			if (canSlot in out.indices && origCanSlot >= 0) {
+				out[canSlot] = origCanSlot
+			}
+		}
+		return out
+	}
+
+	private fun isValidSlotPermutation(predicted: IntArray, initial: IntArray): Boolean {
+		if (predicted.size != kTotal || initial.size != kTotal) return false
+		var initMask = 0
+		var predMask = 0
+		for (bi in 0 until kTotal) {
+			val ic = initial[bi]
+			val pc = predicted[bi]
+			if (ic !in 0 until IkDefaults.NUM_IMUS || pc !in 0 until IkDefaults.NUM_IMUS) return false
+			val iBit = 1 shl ic
+			val pBit = 1 shl pc
+			if ((initMask and iBit) != 0 || (predMask and pBit) != 0) return false
+			initMask = initMask or iBit
+			predMask = predMask or pBit
+		}
+		return initMask == predMask
+	}
+
 	private fun isConfidentRoleDisagreement(
 		initSlot: Int,
 		predSlot: Int,
-		autoId: AutoIdResult,
+		lrConfident: Boolean,
 	): Boolean {
 		if (initSlot == predSlot || isEquivalent6TWaistAsHip(initSlot, predSlot)) return false
 		val initTier = BlindTrackerAutoId.roleToBoneTier(initSlot)
@@ -1098,18 +1249,16 @@ class FirstTimeSetupCalibrator {
 		if (initTier != predTier || isTorsoSlot(initSlot) || isTorsoSlot(predSlot)) {
 			return true
 		}
-		if (initTier == BoneTier.THIGH || initTier == BoneTier.SHIN) {
-			return autoId.lrConfident
-		}
-		if (initTier == BoneTier.UPPER_ARM) {
-			return autoId.lrConfident || autoId.armLrConfident
+		if (initTier == BoneTier.THIGH || initTier == BoneTier.SHIN || initTier == BoneTier.UPPER_ARM) {
+			return lrConfident
 		}
 		return false
 	}
 
 	private fun buildMixedSwapCandidates(
-		autoId: AutoIdResult,
-		canonicalSlots: IntArray,
+		predictedSlots: IntArray,
+		snrLr: Double,
+		lrConfident: Boolean,
 	): List<SwapCandidate> {
 		if (snapAssignedCount == 0) return emptyList()
 		val out = ArrayList<SwapCandidate>(4)
@@ -1117,42 +1266,33 @@ class FirstTimeSetupCalibrator {
 		for (bi in 0 until kTotal) {
 			val initR = initialSlots[bi]
 			if (initR < 0) continue
-			val predR = autoId.predictedRoles[bi]
+			val predR = predictedSlots[bi]
 			if (initR == predR || isEquivalent6TWaistAsHip(initR, predR)) continue
-			if (!isConfidentRoleDisagreement(initR, predR, autoId)) {
-				// Keep pre-assigned L/R when L/R turning confidence is below threshold
-				if (canonicalSlots[bi] != initR) {
-					val partnerBi = canonicalSlots.indexOfFirst { it == initR }
-					if (partnerBi >= 0 && partnerBi != bi) {
-						canonicalSlots[partnerBi] = canonicalSlots[bi]
-						canonicalSlots[bi] = initR
-					}
-				}
-				continue
-			}
+			if (!isConfidentRoleDisagreement(initR, predR, lrConfident)) continue
 			val ra = minOf(initR, predR)
 			val rb = maxOf(initR, predR)
 			val key = (ra.toLong() shl 8) or rb.toLong()
 			if (seenPairs.contains(key)) continue
 			seenPairs.add(key)
 			val label = "${BlindTrackerAutoId.roleLabel(ra)}<->${BlindTrackerAutoId.roleLabel(rb)}"
-			val reason = "Auto-ID disagreement (snrLr=${"%.1f".format(autoId.snrLr)})"
+			val reason = "UnifiedSysID role disagreement (snrLr=${"%.1f".format(snrLr)})"
 			out.add(SwapCandidate(ra, rb, label, 1.0, reason))
 		}
 		return out
 	}
 
 	private fun buildUnassignedMappings(
-		autoId: AutoIdResult,
+		predictedSlots: IntArray,
+		lrConfident: Boolean,
 		assignedApplied: Boolean,
 	): List<IkHeadingManager.UnassignedMappingView> {
 		val list = ArrayList<IkHeadingManager.UnassignedMappingView>(kTotal)
 		for (bi in 0 until kTotal) {
 			if (initialSlots[bi] >= 0) continue
 			val tr = capturedTrackers[bi]
-			val role = autoId.predictedRoles[bi]
-			val tier = autoId.boneTiers[bi]
-			val conf = isTorsoTier(tier) || autoId.lrConfident
+			val role = predictedSlots[bi]
+			val tier = BlindTrackerAutoId.roleToBoneTier(role)
+			val conf = isTorsoTier(tier) || lrConfident
 			list.add(
 				IkHeadingManager.UnassignedMappingView(
 					trackerId = tr.id,
@@ -1169,9 +1309,9 @@ class FirstTimeSetupCalibrator {
 		return list
 	}
 
-	private fun buildMappingsAfterApply(autoId: AutoIdResult?): List<IkHeadingManager.UnassignedMappingView> {
-		if (autoId == null) return emptyList()
-		return buildUnassignedMappings(autoId, assignedApplied = true)
+	private fun buildMappingsAfterApply(): List<IkHeadingManager.UnassignedMappingView> {
+		if (!pendingBlindMode || pendingPredictedSlots.size < kTotal) return emptyList()
+		return buildUnassignedMappings(pendingPredictedSlots, pendingLrConfident, assignedApplied = true)
 	}
 
 	private fun buildUNomPriors(
@@ -1187,50 +1327,6 @@ class FirstTimeSetupCalibrator {
 		}
 	}
 
-	private fun packCanonicalFromBuffer(
-		buf: IkCaptureBuffer,
-		nFrames: Int,
-		slotMapping: IntArray,
-		connMaskArr: IntArray,
-		freshMaskArr: IntArray,
-		qCanon: FloatArray,
-		aCanon: FloatArray,
-	) {
-		val bConn = buf.connPerSlot!!
-		val bFresh = buf.freshPerSlot!!
-		val bQ = buf.qRaw!!
-		val bA = buf.aRaw!!
-		for (i in 0 until nFrames) {
-			for (s in 0 until IkDefaults.NUM_IMUS) {
-				qCanon[i * 36 + s * 4 + 3] = 1f
-			}
-			var cm = 0
-			var fm = 0
-			for (bi in 0 until kTotal) {
-				val slot = slotMapping[bi]
-				if (slot !in 0 until IkDefaults.NUM_IMUS) continue
-				val srcIdx = i * kTotal + bi
-				if (bConn[srcIdx]) {
-					cm = cm or (1 shl slot)
-					if (bFresh[srcIdx]) fm = fm or (1 shl slot)
-					val qo = srcIdx * 4
-					val dstQ = i * 36 + slot * 4
-					qCanon[dstQ + 0] = bQ[qo + 0]
-					qCanon[dstQ + 1] = bQ[qo + 1]
-					qCanon[dstQ + 2] = bQ[qo + 2]
-					qCanon[dstQ + 3] = bQ[qo + 3]
-					val ao = srcIdx * 3
-					val dstA = i * 27 + slot * 3
-					aCanon[dstA + 0] = bA[ao + 0]
-					aCanon[dstA + 1] = bA[ao + 1]
-					aCanon[dstA + 2] = bA[ao + 2]
-				}
-			}
-			connMaskArr[i] = cm
-			freshMaskArr[i] = fm
-		}
-	}
-
 	private fun solveWithSlotMapping(
 		propCal: PhysicsProportionsCalibrator,
 		skeleton: HumanSkeleton,
@@ -1239,6 +1335,7 @@ class FirstTimeSetupCalibrator {
 		uNom: Array<DoubleArray>,
 		usingLearnedU: Boolean,
 		runAssignedSwaps: Boolean,
+		blindUnassignedMode: Boolean = false,
 		releaseBufAfterExtract: Boolean = false,
 	): PhysicsProportionsCalibrator.CalibrationProposal {
 		if (!releaseBufAfterExtract && capBuf!!.count > MAX_RETAINED_SOLVE_FRAMES) {
@@ -1248,6 +1345,10 @@ class FirstTimeSetupCalibrator {
 		val tSec = capBuf!!.tSec!!
 		val hmdP = capBuf!!.hmdPos!!
 		val hmdR = capBuf!!.hmdRot!!
+		val bConn = capBuf!!.connPerSlot!!
+		val bFresh = capBuf!!.freshPerSlot!!
+		val bQ = capBuf!!.qRaw!!
+		val bA = capBuf!!.aRaw!!
 		val bHasL = capBuf!!.hasHandL!!
 		val bHasRotL = capBuf!!.hasHandRotL!!
 		val bPosL = capBuf!!.handPosL!!
@@ -1259,11 +1360,14 @@ class FirstTimeSetupCalibrator {
 		val bRotR = capBuf!!.handRotR!!
 		val bNeedR = capBuf!!.handNeedResetR!!
 
-		val connMaskArr = IntArray(nFrames)
-		val freshMaskArr = IntArray(nFrames)
-		val qCanon = FloatArray(nFrames * 36)
-		val aCanon = FloatArray(nFrames * 27)
-		packCanonicalFromBuffer(capBuf!!, nFrames, slotMapping, connMaskArr, freshMaskArr, qCanon, aCanon)
+		val isImuFlags = BooleanArray(kTotal) { bi ->
+			val tr = capturedTrackers.getOrNull(bi)
+			if (tr != null) !IkDefaults.isExternal6DofOptical(tr) && IkDefaults.isPhysicalBodyImuBase(tr) else true
+		}
+		val hasAccelFlags = BooleanArray(kTotal) { bi ->
+			val tr = capturedTrackers.getOrNull(bi)
+			if (tr != null) isImuFlags[bi] && IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted else true
+		}
 		if (releaseBufAfterExtract) {
 			releaseCaptureFrames()
 		}
@@ -1273,10 +1377,10 @@ class FirstTimeSetupCalibrator {
 			tSec = tSec,
 			hmdPosArr = hmdP,
 			hmdRotArr = hmdR,
-			connMaskArr = connMaskArr,
-			freshMaskArr = freshMaskArr,
-			qRawArr = qCanon,
-			aRawArr = aCanon,
+			connMaskArr = null,
+			freshMaskArr = null,
+			qRawArr = bQ,
+			aRawArr = bA,
 			hasHandLArr = bHasL,
 			hasHandRotLArr = bHasRotL,
 			handPosLArr = bPosL,
@@ -1295,10 +1399,17 @@ class FirstTimeSetupCalibrator {
 			liveHeadTurnCount = liveHeadTurnFrames,
 			liveSquatBendCount = liveSquatBendFrames,
 			runAssignedSwaps = runAssignedSwaps,
+			blindUnassignedMode = blindUnassignedMode,
+			kSlots = kTotal,
+			connPerSlot = bConn,
+			freshPerSlot = bFresh,
+			slotMapping = slotMapping,
+			isImuFlags = isImuFlags,
+			hasAccelerationFlags = hasAccelFlags,
 		)
 	}
 
-	private fun buildSummaryView(
+	internal fun buildSummaryView(
 		skeleton: HumanSkeleton,
 		prop: PhysicsProportionsCalibrator.CalibrationProposal,
 		canonicalSlots: IntArray,
@@ -1307,6 +1418,8 @@ class FirstTimeSetupCalibrator {
 		snrLr: Double,
 		lrConfident: Boolean,
 		extraMsg: String?,
+		useWarmStartOverride: Boolean = false,
+		warmStartOverride: Map<String, DoubleArray>? = null,
 	): IkHeadingManager.SetupSummaryView {
 		var hasWaist = false
 		var hasLeftArm = false
@@ -1320,7 +1433,7 @@ class FirstTimeSetupCalibrator {
 		}
 		val totalEdges = (if (hasWaist) 2 else 1) + 4 + (if (hasLeftArm) 1 else 0) + (if (hasRightArm) 1 else 0)
 		var readyEdges = 0
-		val warmMap = prop.solvedStrapWarmStart
+		val warmMap = if (useWarmStartOverride) warmStartOverride else prop.solvedStrapWarmStart
 		if (prop.ok && warmMap != null && warmMap.isNotEmpty()) {
 			val tmpEst = OnlineTrackerPositionEstimator()
 			val pm = prop.proposedMeters

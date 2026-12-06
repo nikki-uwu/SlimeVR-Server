@@ -28,6 +28,11 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -297,6 +302,40 @@ class OvernightUnifiedIntegrationTest {
 		private val SYNTH_26_TURN by lazy { buildSynthMotion(durS = 26.0, dt = 0.02, turning = true) }
 		private val SYNTH_24_NO_TURN by lazy { buildSynthMotion(durS = 24.0, dt = 0.02, turning = false) }
 		private val SYNTH_22_TURN by lazy { buildSynthMotion(durS = 22.0, dt = 0.02, turning = true) }
+
+		private fun <T> runParallelIndexed(
+			count: Int,
+			maxThreads: Int = Runtime.getRuntime().availableProcessors().coerceIn(4, 12),
+			task: (Int) -> T,
+		): List<T> {
+			if (count <= 1) return List(count) { task(it) }
+			val threads = min(count, maxThreads).coerceAtLeast(1)
+			val exec = Executors.newFixedThreadPool(threads)
+			var completedNormally = false
+			try {
+				val futures = ArrayList<Future<T>>(count)
+				for (i in 0 until count) {
+					futures.add(exec.submit(Callable { task(i) }))
+				}
+				val out = ArrayList<T>(count)
+				for (f in futures) {
+					try {
+						out.add(f.get())
+					} catch (e: ExecutionException) {
+						throw (e.cause ?: e)
+					}
+				}
+				completedNormally = true
+				return out
+			} finally {
+				if (completedNormally) {
+					exec.shutdown()
+				} else {
+					exec.shutdownNow()
+				}
+				exec.awaitTermination(30L, TimeUnit.SECONDS)
+			}
+		}
 	}
 
 	@Test
@@ -493,8 +532,11 @@ class OvernightUnifiedIntegrationTest {
 	fun test2_ColdWipeRegressionFixMountingProportionsAndFirstTimeSetupPersistYaml(@TempDir tmpDir: Path) {
 		val seq = SYNTH_28_TURN
 
-		// Helper to verify 9T and 6T across Auto-Mount, Proportions, and First-Time Setup
-		for (is6T in listOf(false, true)) {
+		// Run all 6 independent (topology x calibrator) flows in parallel with isolated Trackers/Skeletons/YAML files
+		val topoFlags = booleanArrayOf(false, true)
+		runParallelIndexed(6) { taskIdx ->
+			val is6T = topoFlags[taskIdx / 3]
+			val mode = taskIdx % 3
 			val slotList = if (is6T) {
 				intArrayOf(
 					IkDefaults.IMU_HIP,
@@ -509,137 +551,139 @@ class OvernightUnifiedIntegrationTest {
 			}
 			val expectedGreen = if (is6T) 5 else 8
 
-			// 2a. Everyday Auto-Mount ("stop")
-			run {
-				val cfgPath = tmpDir.resolve("cfg_mount_$is6T.yml")
-				val headT = makeHeadTracker()
-				val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
-				val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
-				val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
-				val all = listOf(headT, lHandT, rHandT) + imus
-				val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
-				val skel = HumanSkeleton(hpm, all)
-				skel.highRateRecorder.fallbackTrackersOverride = all
-				val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
-				try {
-					mgr.handleMountingAction("start")
-					val t0Ns = System.nanoTime()
-					for (i in 0 until seq.n) {
-						headT.position = seq.ph[i]
-						headT.setRotation(seq.qH[i])
-						lHandT.position = seq.pLh[i]
-						rHandT.position = seq.pRh[i]
-						for (j in slotList.indices) {
-							val s = slotList[j]
-							imus[j].setRotation(seq.qRaw[i][s])
-							imus[j].setAcceleration(seq.aLocal[i][s])
+			when (mode) {
+				// 2a. Everyday Auto-Mount ("stop")
+				0 -> {
+					val cfgPath = tmpDir.resolve("cfg_mount_$is6T.yml")
+					val headT = makeHeadTracker()
+					val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+					val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+					val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
+					val all = listOf(headT, lHandT, rHandT) + imus
+					val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+					try {
+						mgr.handleMountingAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq.n) {
+							headT.position = seq.ph[i]
+							headT.setRotation(seq.qH[i])
+							lHandT.position = seq.pLh[i]
+							rHandT.position = seq.pRh[i]
+							for (j in slotList.indices) {
+								val s = slotList[j]
+								imus[j].setRotation(seq.qRaw[i][s])
+								imus[j].setAcceleration(seq.aLocal[i][s])
+							}
+							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
 						}
-						mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+						val snap = mgr.handleMountingAction("stop")
+						assertTrue(snap.mounting.lastResult?.appliedCount ?: 0 >= expectedGreen)
+						assertTrue(mgr.trackerPositionEstimator.isAllGreen(), "Auto-Mount stop must leave all edges GREEN (is6T=$is6T)")
+						assertEquals(expectedGreen, mgr.trackerPositionEstimator.nGreenEdges())
+					} finally {
+						mgr.shutdown()
+						skel.ikHeadingManager.shutdown()
 					}
-					val snap = mgr.handleMountingAction("stop")
-					assertTrue(snap.mounting.lastResult?.appliedCount ?: 0 >= expectedGreen)
-					assertTrue(mgr.trackerPositionEstimator.isAllGreen(), "Auto-Mount stop must leave all edges GREEN (is6T=$is6T)")
-					assertEquals(expectedGreen, mgr.trackerPositionEstimator.nGreenEdges())
-				} finally {
-					mgr.shutdown()
-					skel.ikHeadingManager.shutdown()
+					val savedCfg = IkHeadingConfigManager(cfgPath).load()
+					assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Auto-Mount stop must persist warm-start offsets to YAML")
 				}
-				val savedCfg = IkHeadingConfigManager(cfgPath).load()
-				assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Auto-Mount stop must persist warm-start offsets to YAML")
-			}
 
-			// 2b. Physics Proportions ("apply" with applyMounting = true)
-			run {
-				val cfgPath = tmpDir.resolve("cfg_prop_$is6T.yml")
-				val headT = makeHeadTracker()
-				val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
-				val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
-				val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
-				val all = listOf(headT, lHandT, rHandT) + imus
-				val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
-				val skel = HumanSkeleton(hpm, all)
-				skel.highRateRecorder.fallbackTrackersOverride = all
-				val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
-				try {
-					mgr.handleProportionsAction("start")
-					val t0Ns = System.nanoTime()
-					for (i in 0 until seq.n) {
-						headT.position = seq.ph[i]
-						headT.setRotation(seq.qH[i])
-						lHandT.position = seq.pLh[i]
-						rHandT.position = seq.pRh[i]
-						for (j in slotList.indices) {
-							val s = slotList[j]
-							imus[j].setRotation(seq.qRaw[i][s])
-							imus[j].setAcceleration(seq.aLocal[i][s])
+				// 2b. Physics Proportions ("apply" with applyMounting = true)
+				1 -> {
+					val cfgPath = tmpDir.resolve("cfg_prop_$is6T.yml")
+					val headT = makeHeadTracker()
+					val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+					val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+					val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
+					val all = listOf(headT, lHandT, rHandT) + imus
+					val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+					try {
+						mgr.handleProportionsAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq.n) {
+							headT.position = seq.ph[i]
+							headT.setRotation(seq.qH[i])
+							lHandT.position = seq.pLh[i]
+							rHandT.position = seq.pRh[i]
+							for (j in slotList.indices) {
+								val s = slotList[j]
+								imus[j].setRotation(seq.qRaw[i][s])
+								imus[j].setAcceleration(seq.aLocal[i][s])
+							}
+							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
 						}
-						mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+						val solved = mgr.handleProportionsAction("stop")
+						assertTrue(
+							solved.proportions.proposal?.ok == true,
+							"Proportions solve failed (is6T=$is6T): ${solved.proportions.proposal?.message ?: solved.proportions.errorMessage}",
+						)
+						val applied = mgr.handleProportionsAction("apply", applyMounting = true)
+						assertTrue(applied.trackerPositionEstimator.allGreen, "Proportions apply must NOT cold-wipe warm-start (is6T=$is6T)")
+						assertEquals(expectedGreen, applied.trackerPositionEstimator.nGreen)
+					} finally {
+						mgr.shutdown()
+						skel.ikHeadingManager.shutdown()
 					}
-					val solved = mgr.handleProportionsAction("stop")
-					assertTrue(
-						solved.proportions.proposal?.ok == true,
-						"Proportions solve failed (is6T=$is6T): ${solved.proportions.proposal?.message ?: solved.proportions.errorMessage}",
-					)
-					val applied = mgr.handleProportionsAction("apply", applyMounting = true)
-					assertTrue(applied.trackerPositionEstimator.allGreen, "Proportions apply must NOT cold-wipe warm-start (is6T=$is6T)")
-					assertEquals(expectedGreen, applied.trackerPositionEstimator.nGreen)
-				} finally {
-					mgr.shutdown()
-					skel.ikHeadingManager.shutdown()
+					val savedCfg = IkHeadingConfigManager(cfgPath).load()
+					assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Proportions apply must persist warm-start offsets to YAML")
 				}
-				val savedCfg = IkHeadingConfigManager(cfgPath).load()
-				assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size, "Proportions apply must persist warm-start offsets to YAML")
-			}
 
-			// 2c. Unified First-Time Setup ("apply" with applyMounting = true) + reload verification
-			run {
-				val cfgPath = tmpDir.resolve("cfg_setup_$is6T.yml")
-				val headT = makeHeadTracker()
-				val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
-				val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
-				val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
-				val all = listOf(headT, lHandT, rHandT) + imus
-				val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
-				val skel = HumanSkeleton(hpm, all)
-				skel.highRateRecorder.fallbackTrackersOverride = all
-				val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
-				try {
-					mgr.handleFirstTimeSetupAction("start")
-					val t0Ns = System.nanoTime()
-					for (i in 0 until seq.n) {
-						headT.position = seq.ph[i]
-						headT.setRotation(seq.qH[i])
-						lHandT.position = seq.pLh[i]
-						rHandT.position = seq.pRh[i]
-						for (j in slotList.indices) {
-							val s = slotList[j]
-							imus[j].setRotation(seq.qRaw[i][s])
-							imus[j].setAcceleration(seq.aLocal[i][s])
+				// 2c. Unified First-Time Setup ("apply" with applyMounting = true) + reload verification
+				else -> {
+					val cfgPath = tmpDir.resolve("cfg_setup_$is6T.yml")
+					val headT = makeHeadTracker()
+					val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+					val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+					val imus = slotList.map { s -> makeBodyImu(s + 1, POSITIONS_9T[s]) }
+					val all = listOf(headT, lHandT, rHandT) + imus
+					val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+					try {
+						mgr.handleFirstTimeSetupAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq.n) {
+							headT.position = seq.ph[i]
+							headT.setRotation(seq.qH[i])
+							lHandT.position = seq.pLh[i]
+							rHandT.position = seq.pRh[i]
+							for (j in slotList.indices) {
+								val s = slotList[j]
+								imus[j].setRotation(seq.qRaw[i][s])
+								imus[j].setAcceleration(seq.aLocal[i][s])
+							}
+							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
 						}
-						mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
+						assertEquals(expectedGreen, stopSnap.firstTimeSetup.summary?.strapWarmStartReadyCount)
+						val appSnap = mgr.handleFirstTimeSetupAction("apply", applyMounting = true)
+						assertTrue(appSnap.trackerPositionEstimator.allGreen, "FirstTimeSetup apply must keep all edges GREEN (is6T=$is6T)")
+						assertEquals(expectedGreen, appSnap.trackerPositionEstimator.nGreen)
+					} finally {
+						mgr.shutdown()
 					}
-					val stopSnap = mgr.handleFirstTimeSetupAction("stop")
-					assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
-					assertEquals(expectedGreen, stopSnap.firstTimeSetup.summary?.strapWarmStartReadyCount)
-					val appSnap = mgr.handleFirstTimeSetupAction("apply", applyMounting = true)
-					assertTrue(appSnap.trackerPositionEstimator.allGreen, "FirstTimeSetup apply must keep all edges GREEN (is6T=$is6T)")
-					assertEquals(expectedGreen, appSnap.trackerPositionEstimator.nGreen)
-				} finally {
-					mgr.shutdown()
-				}
-				val savedCfg = IkHeadingConfigManager(cfgPath).load()
-				assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size)
+					val savedCfg = IkHeadingConfigManager(cfgPath).load()
+					assertEquals(expectedGreen, savedCfg.savedStrapOffsets.size)
 
-				// Reload into a fresh IkHeadingManager and verify guarded warm-start stays GREEN on reset
-				val mgrReload = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
-				try {
-					assertTrue(mgrReload.trackerPositionEstimator.warmStarted)
-					mgrReload.onMountingReset()
-					assertTrue(mgrReload.trackerPositionEstimator.isAllGreen())
-					assertEquals(expectedGreen, mgrReload.trackerPositionEstimator.nGreenEdges())
-				} finally {
-					mgrReload.shutdown()
-					skel.ikHeadingManager.shutdown()
+					// Reload into a fresh IkHeadingManager and verify guarded warm-start stays GREEN on reset
+					val mgrReload = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+					try {
+						assertTrue(mgrReload.trackerPositionEstimator.warmStarted)
+						mgrReload.onMountingReset()
+						assertTrue(mgrReload.trackerPositionEstimator.isAllGreen())
+						assertEquals(expectedGreen, mgrReload.trackerPositionEstimator.nGreenEdges())
+					} finally {
+						mgrReload.shutdown()
+						skel.ikHeadingManager.shutdown()
+					}
 				}
 			}
 		}
@@ -851,168 +895,174 @@ class OvernightUnifiedIntegrationTest {
 
 	@Test
 	fun test5_FirstTimeSetupUnassignedAutoIdAndSwapsTrueVsFalse(@TempDir tmpDir: Path) {
-		// Part A: 7 unassigned IMUs with turning + squats -> auto-assigns all 7 + 6/6 GREEN straps
-		run {
-			val seq = SYNTH_26_TURN
-			val slots7 = intArrayOf(0, 1, 2, 3, 4, 5, 6)
-			val headT = makeHeadTracker()
-			val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
-			val all = listOf(headT) + imus.toList()
-			val hpm = HumanPoseManager(all)
-			val skel = HumanSkeleton(hpm, all)
-			skel.highRateRecorder.fallbackTrackersOverride = all
-			val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_7_unassigned.yml"), startBackgroundWorker = false)
-			try {
-				mgr.handleFirstTimeSetupAction("start")
-				val t0Ns = System.nanoTime()
-				for (i in 0 until seq.n) {
-					headT.position = seq.ph[i]
-					headT.setRotation(seq.qH[i])
-					for (j in slots7.indices) {
-						val s = slots7[j]
-						imus[j].setRotation(seq.qRaw[i][s])
-						imus[j].setAcceleration(seq.aLocal[i][s])
+		// Pre-initialize shared immutable synthetic fixtures before parallel fan-out
+		val seq26 = SYNTH_26_TURN
+		val seq24 = SYNTH_24_NO_TURN
+		val seq28 = SYNTH_28_TURN
+
+		runParallelIndexed(3) { partIdx ->
+			when (partIdx) {
+				// Part A: 7 unassigned IMUs with turning + squats -> auto-assigns all 7 + 6/6 GREEN straps
+				0 -> {
+					val slots7 = intArrayOf(0, 1, 2, 3, 4, 5, 6)
+					val headT = makeHeadTracker()
+					val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
+					val all = listOf(headT) + imus.toList()
+					val hpm = HumanPoseManager(all)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_7_unassigned.yml"), startBackgroundWorker = false)
+					try {
+						mgr.handleFirstTimeSetupAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq26.n) {
+							headT.position = seq26.ph[i]
+							headT.setRotation(seq26.qH[i])
+							for (j in slots7.indices) {
+								val s = slots7[j]
+								imus[j].setRotation(seq26.qRaw[i][s])
+								imus[j].setAcceleration(seq26.aLocal[i][s])
+							}
+							mgr.preUpdatePose(t0Ns + (seq26.tSec[i] * 1e9).toLong())
+						}
+						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						val sum = stopSnap.firstTimeSetup.summary!!
+						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
+						assertEquals(7, stopSnap.firstTimeSetup.unassignedImuCount)
+						assertEquals(7, sum.unassignedDetectedCount)
+						assertEquals("HIP", sum.unassignedMappings[0].predictedRole)
+						assertEquals(0, sum.unassignedMappings[0].predictedRoleIndex)
+						assertTrue(sum.lrConfident)
+						assertTrue(sum.defaultApplySwaps)
+						assertEquals(6, sum.strapWarmStartReadyCount)
+						assertEquals(6, sum.strapWarmStartTotalCount)
+
+						val appSnap = mgr.handleFirstTimeSetupAction("apply", applyMounting = true)
+						assertEquals("IDLE", appSnap.firstTimeSetup.state)
+						assertSame(imus[0], skel.hipTracker)
+						assertSame(imus[1], skel.waistTracker)
+						assertSame(imus[2], skel.chestTracker)
+						assertSame(imus[3], skel.leftUpperLegTracker)
+						assertSame(imus[4], skel.rightUpperLegTracker)
+						assertSame(imus[5], skel.leftLowerLegTracker)
+						assertSame(imus[6], skel.rightLowerLegTracker)
+						assertTrue(appSnap.trackerPositionEstimator.allGreen)
+						assertEquals(6, appSnap.trackerPositionEstimator.nGreen)
+						for (imu in imus) assertFalse(imu.needReset)
+					} finally {
+						mgr.shutdown()
+						skel.ikHeadingManager.shutdown()
 					}
-					mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
 				}
-				val stopSnap = mgr.handleFirstTimeSetupAction("stop")
-				val sum = stopSnap.firstTimeSetup.summary!!
-				assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
-				assertEquals(7, stopSnap.firstTimeSetup.unassignedImuCount)
-				assertEquals(7, sum.unassignedDetectedCount)
-				assertEquals("HIP", sum.unassignedMappings[0].predictedRole)
-				assertEquals(0, sum.unassignedMappings[0].predictedRoleIndex)
-				assertTrue(sum.lrConfident)
-				assertTrue(sum.defaultApplySwaps)
-				assertEquals(6, sum.strapWarmStartReadyCount)
-				assertEquals(6, sum.strapWarmStartTotalCount)
 
-				val appSnap = mgr.handleFirstTimeSetupAction("apply", applyMounting = true)
-				assertEquals("IDLE", appSnap.firstTimeSetup.state)
-				assertSame(imus[0], skel.hipTracker)
-				assertSame(imus[1], skel.waistTracker)
-				assertSame(imus[2], skel.chestTracker)
-				assertSame(imus[3], skel.leftUpperLegTracker)
-				assertSame(imus[4], skel.rightUpperLegTracker)
-				assertSame(imus[5], skel.leftLowerLegTracker)
-				assertSame(imus[6], skel.rightLowerLegTracker)
-				assertTrue(appSnap.trackerPositionEstimator.allGreen)
-				assertEquals(6, appSnap.trackerPositionEstimator.nGreen)
-				for (imu in imus) assertFalse(imu.needReset)
-			} finally {
-				mgr.shutdown()
-				skel.ikHeadingManager.shutdown()
-			}
-		}
+				// Part B: 7 unassigned IMUs squats-only (turning = false, SNR_LR < 15) -> assigns torso only when applySwaps=null
+				1 -> {
+					val headT = makeHeadTracker()
+					val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
+					val all = listOf(headT) + imus.toList()
+					val hpm = HumanPoseManager(all)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_7_squat_only.yml"), startBackgroundWorker = false)
+					try {
+						mgr.handleFirstTimeSetupAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq24.n) {
+							headT.position = seq24.ph[i]
+							headT.setRotation(seq24.qH[i])
+							for (j in 0 until 7) {
+								imus[j].setRotation(seq24.qRaw[i][j])
+								imus[j].setAcceleration(seq24.aLocal[i][j])
+							}
+							mgr.preUpdatePose(t0Ns + (seq24.tSec[i] * 1e9).toLong())
+						}
+						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						val sum = stopSnap.firstTimeSetup.summary!!
+						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
+						assertFalse(sum.lrConfident, "Squats-only must NOT claim confident L/R")
+						assertFalse(sum.defaultApplySwaps)
 
-		// Part B: 7 unassigned IMUs squats-only (turning = false, SNR_LR < 15) -> assigns torso only when applySwaps=null
-		run {
-			val seqSq = SYNTH_24_NO_TURN
-			val headT = makeHeadTracker()
-			val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
-			val all = listOf(headT) + imus.toList()
-			val hpm = HumanPoseManager(all)
-			val skel = HumanSkeleton(hpm, all)
-			skel.highRateRecorder.fallbackTrackersOverride = all
-			val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_7_squat_only.yml"), startBackgroundWorker = false)
-			try {
-				mgr.handleFirstTimeSetupAction("start")
-				val t0Ns = System.nanoTime()
-				for (i in 0 until seqSq.n) {
-					headT.position = seqSq.ph[i]
-					headT.setRotation(seqSq.qH[i])
-					for (j in 0 until 7) {
-						imus[j].setRotation(seqSq.qRaw[i][j])
-						imus[j].setAcceleration(seqSq.aLocal[i][j])
+						mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = null)
+						assertNotNull(skel.hipTracker)
+						assertNotNull(skel.waistTracker)
+						assertNotNull(skel.chestTracker)
+						assertEquals(null, skel.leftUpperLegTracker)
+						assertEquals(null, skel.rightUpperLegTracker)
+					} finally {
+						mgr.shutdown()
+						skel.ikHeadingManager.shutdown()
 					}
-					mgr.preUpdatePose(t0Ns + (seqSq.tSec[i] * 1e9).toLong())
 				}
-				val stopSnap = mgr.handleFirstTimeSetupAction("stop")
-				val sum = stopSnap.firstTimeSetup.summary!!
-				assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
-				assertFalse(sum.lrConfident, "Squats-only must NOT claim confident L/R")
-				assertFalse(sum.defaultApplySwaps)
 
-				mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = null)
-				assertNotNull(skel.hipTracker)
-				assertNotNull(skel.waistTracker)
-				assertNotNull(skel.chestTracker)
-				assertEquals(null, skel.leftUpperLegTracker)
-				assertEquals(null, skel.rightUpperLegTracker)
-			} finally {
-				mgr.shutdown()
-				skel.ikHeadingManager.shutdown()
-			}
-		}
+				// Part C: 9 assigned IMUs with L_THIGH <-> R_THIGH swapped: applySwaps=false vs applySwaps=true
+				else -> {
+					val headT = makeHeadTracker()
+					val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
+					val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
+					// Tracker 3 has physical slot 3 motion but is wrongly assigned to RIGHT_UPPER_LEG, tracker 4 vice versa!
+					val assignedPos = POSITIONS_9T.copyOf()
+					assignedPos[3] = TrackerPosition.RIGHT_UPPER_LEG
+					assignedPos[4] = TrackerPosition.LEFT_UPPER_LEG
+					val imus = Array(9) { idx -> makeBodyImu(idx + 1, assignedPos[idx]) }
+					val all = listOf(headT, lHandT, rHandT) + imus.toList()
+					val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
+					val skel = HumanSkeleton(hpm, all)
+					skel.highRateRecorder.fallbackTrackersOverride = all
+					val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_9_swapped.yml"), startBackgroundWorker = false)
+					try {
+						// First pass: applySwaps = false keeps original (swapped) assignment
+						mgr.handleFirstTimeSetupAction("start")
+						val t0Ns = System.nanoTime()
+						for (i in 0 until seq28.n) {
+							headT.position = seq28.ph[i]
+							headT.setRotation(seq28.qH[i])
+							lHandT.position = seq28.pLh[i]
+							rHandT.position = seq28.pRh[i]
+							for (k in 0 until 9) {
+								imus[k].setRotation(seq28.qRaw[i][k])
+								imus[k].setAcceleration(seq28.aLocal[i][k])
+							}
+							mgr.preUpdatePose(t0Ns + (seq28.tSec[i] * 1e9).toLong())
+						}
+						val stop1 = mgr.handleFirstTimeSetupAction("stop")
+						val sum1 = stop1.firstTimeSetup.summary!!
+						assertTrue(sum1.ok)
+						assertTrue(sum1.swapDetected)
+						assertTrue(sum1.lrConfident)
+						assertTrue(sum1.defaultApplySwaps)
+						assertTrue(sum1.swapCandidates.any { it.label == "L_TH<->R_TH" })
 
-		// Part C: 9 assigned IMUs with L_THIGH <-> R_THIGH swapped: applySwaps=false vs applySwaps=true
-		run {
-			val seq = SYNTH_28_TURN
-			val headT = makeHeadTracker()
-			val lHandT = makeHandTracker(10, TrackerPosition.LEFT_HAND)
-			val rHandT = makeHandTracker(11, TrackerPosition.RIGHT_HAND)
-			// Tracker 3 has physical slot 3 motion but is wrongly assigned to RIGHT_UPPER_LEG, tracker 4 vice versa!
-			val assignedPos = POSITIONS_9T.copyOf()
-			assignedPos[3] = TrackerPosition.RIGHT_UPPER_LEG
-			assignedPos[4] = TrackerPosition.LEFT_UPPER_LEG
-			val imus = Array(9) { idx -> makeBodyImu(idx + 1, assignedPos[idx]) }
-			val all = listOf(headT, lHandT, rHandT) + imus.toList()
-			val hpm = HumanPoseManager(all, NIKKI_OFFSETS)
-			val skel = HumanSkeleton(hpm, all)
-			skel.highRateRecorder.fallbackTrackersOverride = all
-			val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("setup_9_swapped.yml"), startBackgroundWorker = false)
-			try {
-				// First pass: applySwaps = false keeps original (swapped) assignment
-				mgr.handleFirstTimeSetupAction("start")
-				val t0Ns = System.nanoTime()
-				for (i in 0 until seq.n) {
-					headT.position = seq.ph[i]
-					headT.setRotation(seq.qH[i])
-					lHandT.position = seq.pLh[i]
-					rHandT.position = seq.pRh[i]
-					for (k in 0 until 9) {
-						imus[k].setRotation(seq.qRaw[i][k])
-						imus[k].setAcceleration(seq.aLocal[i][k])
+						mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
+						assertSame(imus[4], skel.leftUpperLegTracker, "applySwaps=false must preserve existing tracker positions")
+						assertSame(imus[3], skel.rightUpperLegTracker)
+
+						// Second pass: applySwaps = true swaps them back to true legs, re-solves mounting + 8/8 GREEN straps!
+						mgr.handleFirstTimeSetupAction("start")
+						val t1Ns = System.nanoTime()
+						for (i in 0 until seq28.n) {
+							headT.position = seq28.ph[i]
+							headT.setRotation(seq28.qH[i])
+							lHandT.position = seq28.pLh[i]
+							rHandT.position = seq28.pRh[i]
+							for (k in 0 until 9) {
+								imus[k].setRotation(seq28.qRaw[i][k])
+								imus[k].setAcceleration(seq28.aLocal[i][k])
+							}
+							mgr.preUpdatePose(t1Ns + (seq28.tSec[i] * 1e9).toLong())
+						}
+						mgr.handleFirstTimeSetupAction("stop")
+						val appTrue = mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = true)
+						assertSame(imus[3], skel.leftUpperLegTracker, "applySwaps=true must fix swapped L_THIGH tracker")
+						assertSame(imus[4], skel.rightUpperLegTracker, "applySwaps=true must fix swapped R_THIGH tracker")
+						assertEquals(TrackerPosition.LEFT_UPPER_LEG, imus[3].trackerPosition)
+						assertEquals(TrackerPosition.RIGHT_UPPER_LEG, imus[4].trackerPosition)
+						assertTrue(appTrue.trackerPositionEstimator.allGreen, "Re-solved 9T straps must start at 8/8 GREEN")
+						assertEquals(8, appTrue.trackerPositionEstimator.nGreen)
+					} finally {
+						mgr.shutdown()
+						skel.ikHeadingManager.shutdown()
 					}
-					mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
 				}
-				val stop1 = mgr.handleFirstTimeSetupAction("stop")
-				val sum1 = stop1.firstTimeSetup.summary!!
-				assertTrue(sum1.ok)
-				assertTrue(sum1.swapDetected)
-				assertTrue(sum1.lrConfident)
-				assertTrue(sum1.defaultApplySwaps)
-				assertTrue(sum1.swapCandidates.any { it.label == "L_TH<->R_TH" })
-
-				mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
-				assertSame(imus[4], skel.leftUpperLegTracker, "applySwaps=false must preserve existing tracker positions")
-				assertSame(imus[3], skel.rightUpperLegTracker)
-
-				// Second pass: applySwaps = true swaps them back to true legs, re-solves mounting + 8/8 GREEN straps!
-				mgr.handleFirstTimeSetupAction("start")
-				val t1Ns = System.nanoTime()
-				for (i in 0 until seq.n) {
-					headT.position = seq.ph[i]
-					headT.setRotation(seq.qH[i])
-					lHandT.position = seq.pLh[i]
-					rHandT.position = seq.pRh[i]
-					for (k in 0 until 9) {
-						imus[k].setRotation(seq.qRaw[i][k])
-						imus[k].setAcceleration(seq.aLocal[i][k])
-					}
-					mgr.preUpdatePose(t1Ns + (seq.tSec[i] * 1e9).toLong())
-				}
-				mgr.handleFirstTimeSetupAction("stop")
-				val appTrue = mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = true)
-				assertSame(imus[3], skel.leftUpperLegTracker, "applySwaps=true must fix swapped L_THIGH tracker")
-				assertSame(imus[4], skel.rightUpperLegTracker, "applySwaps=true must fix swapped R_THIGH tracker")
-				assertEquals(TrackerPosition.LEFT_UPPER_LEG, imus[3].trackerPosition)
-				assertEquals(TrackerPosition.RIGHT_UPPER_LEG, imus[4].trackerPosition)
-				assertTrue(appTrue.trackerPositionEstimator.allGreen, "Re-solved 9T straps must start at 8/8 GREEN")
-				assertEquals(8, appTrue.trackerPositionEstimator.nGreen)
-			} finally {
-				mgr.shutdown()
-				skel.ikHeadingManager.shutdown()
 			}
 		}
 	}
@@ -1342,7 +1392,8 @@ class OvernightUnifiedIntegrationTest {
 				skel.ikHeadingManager.shutdown()
 			}
 		}
-		runApplyMountingFalseCheck(useFirstTimeSetup = false)
-		runApplyMountingFalseCheck(useFirstTimeSetup = true)
+		runParallelIndexed(2) { idx ->
+			runApplyMountingFalseCheck(useFirstTimeSetup = (idx == 1))
+		}
 	}
 }

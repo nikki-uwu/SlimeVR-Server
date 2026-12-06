@@ -1355,7 +1355,7 @@ class IkHeadingManager(
 
 			"apply" -> {
 				val prop = proportions.lastProposal
-				val warmStart = prop?.solvedStrapWarmStart
+				val warmStart = proportions.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = false)
 				val hadMount = prop?.mountingAvailable == true
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
 					propRecMeta = EMPTY_REC_META
