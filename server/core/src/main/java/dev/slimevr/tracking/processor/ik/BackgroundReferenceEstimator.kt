@@ -602,6 +602,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@Volatile
 	var solveStrideS: Double = STRIDE_S
 
+	private fun safeSolveStrideS(): Double {
+		val s = solveStrideS
+		return if (s.isFinite()) max(1.0, s) else STRIDE_S
+	}
+
 	@Volatile
 	var runMountingPass: Boolean = true
 
@@ -1994,7 +1999,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 			if (workerAnchorNs == 0L) workerAnchorNs = nowNs
 			if (startBackgroundWorker && workerRunning.get()) {
-				val minStrideNs = (max(1.0, solveStrideS) * 1e9).toLong()
+				val minStrideNs = (safeSolveStrideS() * 1e9).toLong()
 				val prevStartNs = lastSolveStartNs
 				val refNs = if (prevStartNs != 0L) prevStartNs else workerAnchorNs
 				if (refNs != 0L && (nowNs - refNs) >= minStrideNs && lastUnparkedRefNs != refNs) {
@@ -2229,17 +2234,27 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					LockSupport.parkNanos(200_000_000L)
 					continue
 				}
-				val minStrideNs = (max(1.0, solveStrideS) * 1e9).toLong()
+				val minStrideNs = (safeSolveStrideS() * 1e9).toLong()
 				val elapsedNs = nowNs - refNs
 				if (elapsedNs < minStrideNs) {
 					LockSupport.parkNanos(min(minStrideNs - elapsedNs, 200_000_000L))
 					continue
 				}
-				// Throttled free-run with minStrideS floor and ZERO catch-up: anchor to actual start timestamp.
-				lastSolveStartNs = nowNs
-				lastSolveEndSeq = endSeq
+				// Throttled free-run with minStrideS floor and ZERO catch-up: anchor inside arenaLock.
 				val tNow = currentSimTimeSec()
-				executeWindowSolve(endSeq, tNow, epoch, paced = true, lagS = nominalLagS, publishDirect = true, heldArmPair = appliedArmPair)
+				executeWindowSolve(
+					endSeq,
+					tNow,
+					epoch,
+					paced = true,
+					lagS = nominalLagS,
+					publishDirect = true,
+					heldArmPair = appliedArmPair,
+					workerStartNs = nowNs,
+				)
+				if (lastSolveStartNs == nowNs) {
+					lastSolveEndSeq = endSeq
+				}
 			}
 		} catch (t: Throwable) {
 			LogManager.warning("[BackgroundReferenceEstimator] Worker loop error: ${t.message}")
@@ -9401,16 +9416,21 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	// 9x9 S^1 Forward-Backward Smoother, Fix A Chain & Solve Pipeline
 	// -------------------------------------------------------------------------
 
-	private fun snapshotPriorsForSolveLocked(epoch: Long, heldArmPair: Long): Arena? = synchronized(arenaLock) {
+	private fun snapshotPriorsForSolveLocked(
+		epoch: Long,
+		heldArmPair: Long,
+		workerStartNs: Long = 0L,
+	): Arena? = synchronized(arenaLock) {
 		val a = arena ?: return@synchronized null
-		if (solveEpoch.get() != epoch || !enabled || pausedForCalibration || pausedForTracking) return@synchronized null
+		if (solveEpoch.get() != epoch || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) return@synchronized null
+		if (workerStartNs != 0L) lastSolveStartNs = workerStartNs
 		a.snapUseWarmStart = warmStartEnabled
 		a.snapHeldArmPair = heldArmPair
 		a.armHoldCandidates = 0
 		a.snapMountEpoch = currentMountEpoch
 		a.snapLastExitedTSec = lastExitedTSec
 		a.snapLastSolveTSec = lastSolveTSec
-		a.snapSolveStrideS = max(1.0, solveStrideS)
+		a.snapSolveStrideS = safeSolveStrideS()
 		a.snapCausalStandHmdY = causalStandHmdY
 		a.snapCausalStandCount = causalStandCount
 		a.snapYawPriorValid = yawPriorValid
@@ -9732,8 +9752,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		publishDirect: Boolean,
 		replayPublishAtNs: Long = 0L,
 		heldArmPair: Long = appliedArmPair,
+		workerStartNs: Long = 0L,
 	): Boolean {
-		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair) ?: return false
+		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair, workerStartNs) ?: return false
 		val useWarmStart = a.snapUseWarmStart
 		val effectiveCalDebias = useCalDebias && !calibratedMountingMode
 		val snapMountEpoch = a.snapMountEpoch
@@ -11694,6 +11715,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	internal fun getLastExitedTSecForTest(): Double = synchronized(arenaLock) { lastExitedTSec }
 
 	internal fun getLastSolveStartNsForTest(): Long = lastSolveStartNs
+
+	internal fun copyArmCh2MForTest(outRad2: DoubleArray, outValid2: DoubleArray, outN2: DoubleArray, outT2: DoubleArray): Boolean = synchronized(arenaLock) {
+		val a = arena ?: return@synchronized false
+		outRad2[0] = a.armCh2MRad[0]
+		outRad2[1] = a.armCh2MRad[1]
+		outValid2[0] = a.armCh2MValid[0]
+		outValid2[1] = a.armCh2MValid[1]
+		outN2[0] = a.armCh2MN[0]
+		outN2[1] = a.armCh2MN[1]
+		outT2[0] = a.armCh2MT[0]
+		outT2[1] = a.armCh2MT[1]
+		true
+	}
 
 	internal fun forceRingSeqForTest(writeStart: Long, writeCommit: Long, validFloor: Long) {
 		validFloorSeq.set(validFloor)

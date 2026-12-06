@@ -908,18 +908,18 @@ class BackgroundReferenceEstimatorTest {
 		estMount.copyMountPriorForTest(prC, prS, prF)
 		val exitFRatio = prF[2] / fWin1
 		assertTrue(
-			exitFRatio in 0.04..0.18,
-			"Exiting Fisher mount prior must hold strictly exiting slice (~10%), got ratio=$exitFRatio",
+			exitFRatio in 0.02..0.09,
+			"Exiting Fisher mount prior must hold strictly exiting slice (~5%, 15/300 s), got ratio=$exitFRatio",
 		)
 
-		// Slide 30 s -> Window 2 carries Fisher prior cleanly without double-counting
-		feedSyntheticDuration(estMount, rigBow, tStartS = 300.0, durationS = 30.0, dtS = 0.02, mode = 2)
+		// Slide 15 s (STRIDE_S) -> Window 2 carries Fisher prior cleanly without double-counting
+		feedSyntheticDuration(estMount, rigBow, tStartS = 300.0, durationS = BackgroundReferenceEstimator.STRIDE_S, dtS = 0.02, mode = 2)
 		assertTrue(estMount.solveOnceForTest(paced = false), "Cue A Window 2 solve must succeed")
 		val resM2 = estMount.getLatestResult()
 		val fGrowth = resM2.mountFisher[2] / fWin1
 		assertTrue(
-			fGrowth in 1.03..1.20,
-			"Fisher mounting info across 30 s stride must grow ~1.10x (zero double-counting), got $fGrowth",
+			fGrowth in 1.015..1.12,
+			"Fisher mounting info across 15 s stride must grow ~1.05x (zero double-counting), got $fGrowth",
 		)
 		assertTrue(abs(resM2.mBgDeg[2] - 14.0) < 3.0)
 
@@ -4401,7 +4401,7 @@ class BackgroundReferenceEstimatorTest {
 			assertEquals(0L, est.getSnapshot().solvesCompleted, "No solve may launch before minStrideS = 15.0 s floor")
 
 			// 2. Advance past 15.0 s (to 15.5 s): Solve #1 must launch and complete.
-			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 5.5, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 5.5, dtS = dtS, mode = 0, baseNs = baseNs)
 			tCurS += 5.5
 			assertTrue(waitForSolves(1L), "Solve #1 must complete once elapsed >= 15.0 s")
 			val solve1StartNs = est.getLastSolveStartNsForTest()
@@ -4416,7 +4416,7 @@ class BackgroundReferenceEstimatorTest {
 				solve2Release.await(5L, TimeUnit.SECONDS)
 			}
 			// Advance 15.5 s to t = 31.0 s -> triggers Solve #2.
-			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 15.5, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 15.5, dtS = dtS, mode = 0, baseNs = baseNs)
 			tCurS += 15.5
 			assertTrue(solve2Entered.await(3L, TimeUnit.SECONDS), "Solve #2 must launch once elapsed >= 15.0 s")
 			val solve2StartNs = est.getLastSolveStartNsForTest()
@@ -4433,7 +4433,7 @@ class BackgroundReferenceEstimatorTest {
 				durationS = 22.0,
 				dtS = dtS,
 				mode = 0,
-				baseNs = baseNs + (tCurS * 1e9).toLong(),
+				baseNs = baseNs,
 			)
 			tCurS += 22.0
 			solve2Release.countDown()
@@ -4448,7 +4448,7 @@ class BackgroundReferenceEstimatorTest {
 			)
 
 			// 4. Advance only 10.0 s after Solve #3 (t: 53.0 -> 63.0 s): ZERO catch-up burst allowed!
-			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 10.0, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 10.0, dtS = dtS, mode = 0, baseNs = baseNs)
 			tCurS += 10.0
 			Thread.sleep(80L)
 			assertEquals(
@@ -4458,7 +4458,7 @@ class BackgroundReferenceEstimatorTest {
 			)
 
 			// 5. Advance another 6.0 s (total 16.0 s >= 15.0 s since Solve #3 start): Solve #4 fires.
-			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 6.0, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 6.0, dtS = dtS, mode = 0, baseNs = baseNs)
 			assertTrue(waitForSolves(4L), "Solve #4 must launch once full 15.0 s elapses after Solve #3")
 			val solve4StartNs = est.getLastSolveStartNsForTest()
 			assertTrue(
@@ -4487,12 +4487,15 @@ class BackgroundReferenceEstimatorTest {
 		fun runSchedule(fixedStride: Boolean): Pair<BackgroundReferenceEstimator, BackgroundReferenceEstimator.BackgroundReferenceResult> {
 			val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
 			est.runMountingPass = true
-			est.runArmFixB = false
+			est.runArmFixB = true
+			est.runArmCh2 = true
 			val rig = SyntheticRig()
 			rig.psiDriftDeg[IkDefaults.IMU_HIP] = 12.0
 			rig.psiDriftDeg[IkDefaults.IMU_CHEST] = -10.0
 			rig.psiDriftDeg[IkDefaults.IMU_L_THIGH] = 8.0
 			rig.psiDriftDeg[IkDefaults.IMU_R_THIGH] = -9.0
+			rig.psiDriftDeg[IkDefaults.IMU_L_UA] = 15.0
+			rig.psiDriftDeg[IkDefaults.IMU_R_UA] = -14.0
 			val allFresh = BooleanArray(9) { true }
 
 			var tCurS = 0.0
@@ -4503,7 +4506,7 @@ class BackgroundReferenceEstimatorTest {
 			for (step in 0 until totalSteps) {
 				tCurS = step * dtS
 				val nowNs = baseNs + (tCurS * 1e9).toLong()
-				rig.sample(tCurS, mode = 0, armMode = 0)
+				rig.sample(tCurS, mode = 0, armMode = 1)
 				// Small standing height shift after t = 180 s to exercise dt-invariant causalStandHmdY EMA
 				if (tCurS >= 180.0) {
 					rig.pHmd[1] += 0.06
@@ -4516,9 +4519,13 @@ class BackgroundReferenceEstimatorTest {
 					qHmdXyzw4 = rig.qHmd,
 					fresh9 = allFresh,
 					natOk = true,
+					pLeftHand3 = rig.pLeftHand,
+					lHandOk = true,
+					pRightHand3 = rig.pRightHand,
+					rHandOk = true,
 					mode6T = false,
-					hasLeftArm = false,
-					hasRightArm = false,
+					hasLeftArm = true,
+					hasRightArm = true,
 					pauseFlag = false,
 				)
 				if (tCurS >= nextSolveS) {
@@ -4592,5 +4599,47 @@ class BackgroundReferenceEstimatorTest {
 				"Slot $k heading must stay invariant across 15 s vs 15/16/40 s CPU lag, diff=$diffDeg deg",
 			)
 		}
+
+		// Fix B (armMode = 1) cadence invariance: armCtrlDeffM, arm heading, and ch2M EMA under 15 s vs 15/16/40 s lag
+		assertEquals(3, resFixed.armCtrlActiveMask, "Fixed 15 s schedule must activate both arms under armMode=1")
+		assertEquals(3, resVar.armCtrlActiveMask, "Variable 15/16/40 s schedule must activate both arms under armMode=1")
+		val ch2RadF = DoubleArray(2)
+		val ch2ValF = DoubleArray(2)
+		val ch2NF = DoubleArray(2)
+		val ch2TF = DoubleArray(2)
+		val ch2RadV = DoubleArray(2)
+		val ch2ValV = DoubleArray(2)
+		val ch2NV = DoubleArray(2)
+		val ch2TV = DoubleArray(2)
+		assertTrue(estFixed.copyArmCh2MForTest(ch2RadF, ch2ValF, ch2NF, ch2TF))
+		assertTrue(estVar.copyArmCh2MForTest(ch2RadV, ch2ValV, ch2NV, ch2TV))
+		for (side in 0 until 2) {
+			val armSlot = 7 + side
+			val dEffDiff = abs(resFixed.armCtrlDeffM[side] - resVar.armCtrlDeffM[side])
+			assertTrue(
+				dEffDiff < 0.03f,
+				"Side $side armCtrlDeffM must stay invariant across 15 s vs 15/16/40 s lag, fixed=${resFixed.armCtrlDeffM[side]} var=${resVar.armCtrlDeffM[side]}",
+			)
+			val armYawDiff = abs(IkMath.wrapDeg(resFixed.psiBgDeg[armSlot] - resVar.psiBgDeg[armSlot]))
+			assertTrue(
+				armYawDiff < 2.5,
+				"Side $side arm yaw must stay invariant across 15 s vs 15/16/40 s lag, diff=$armYawDiff deg",
+			)
+			assertTrue(ch2RadF[side].isFinite() && ch2RadV[side].isFinite(), "Side $side ch2M must be finite")
+			if (ch2ValF[side] > 0.5 && ch2ValV[side] > 0.5) {
+				assertTrue(ch2TF[side] > 0.0 && ch2TV[side] > 0.0, "Side $side ch2M timestamp must be recorded")
+				val ch2DiffDeg = abs(IkMath.wrapRad(ch2RadF[side] - ch2RadV[side])) * RAD
+				assertTrue(
+					ch2DiffDeg < 3.0,
+					"Side $side ch2M EMA must stay invariant across 15 s vs 15/16/40 s lag, diff=$ch2DiffDeg deg",
+				)
+			}
+		}
+
+		// Sanitize NaN / sub-1.0 s solveStrideS cleanly (falls back to STRIDE_S / 1.0 s)
+		estVar.solveStrideS = Double.NaN
+		val nanNs = baseNs + ((totalDurS + 1.0) * 1e9).toLong()
+		assertTrue(estVar.solveWindowSyncForReplay(nanNs, publishDelayS = 0.0), "NaN solveStrideS must sanitize cleanly")
+		assertTrue(estVar.getLastExitedTSecForTest().isFinite(), "lastExitedTSec must stay finite under NaN solveStrideS")
 	}
 }
