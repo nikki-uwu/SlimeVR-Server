@@ -2038,9 +2038,195 @@ internal object UnifiedCalibrationSolver {
 		val l6 = DoubleArray(36)
 		val g6 = DoubleArray(6)
 		val u6 = DoubleArray(6)
+		val bestU = DoubleArray(6)
 		val ktkI = DoubleArray(9)
 		val ktkJ = DoubleArray(9)
 		val ry = DoubleArray(9)
+	}
+
+	private fun fillPairFitKtk(
+		ki: DoubleArray,
+		kj: DoubleArray,
+		m: Int,
+		zeroKj: Boolean,
+		rDiag: Double,
+		weights: DoubleArray?,
+		ktkI: DoubleArray,
+		ktkJ: DoubleArray,
+	) {
+		ktkI.fill(0.0)
+		ktkJ.fill(0.0)
+		ktkI[0] = rDiag
+		ktkI[4] = rDiag
+		ktkI[8] = rDiag
+		ktkJ[0] = rDiag
+		ktkJ[4] = rDiag
+		ktkJ[8] = rDiag
+		for (t in 0 until m) {
+			val wt = weights?.get(t) ?: 1.0
+			val o = t * 9
+			for (r in 0 until 3) {
+				val k0 = ki[o + r * 3 + 0]
+				val k1 = ki[o + r * 3 + 1]
+				val k2 = ki[o + r * 3 + 2]
+				ktkI[0] += wt * k0 * k0
+				ktkI[1] += wt * k0 * k1
+				ktkI[2] += wt * k0 * k2
+				ktkI[4] += wt * k1 * k1
+				ktkI[5] += wt * k1 * k2
+				ktkI[8] += wt * k2 * k2
+			}
+			if (!zeroKj) {
+				for (r in 0 until 3) {
+					val k0 = kj[o + r * 3 + 0]
+					val k1 = kj[o + r * 3 + 1]
+					val k2 = kj[o + r * 3 + 2]
+					ktkJ[0] += wt * k0 * k0
+					ktkJ[1] += wt * k0 * k1
+					ktkJ[2] += wt * k0 * k2
+					ktkJ[4] += wt * k1 * k1
+					ktkJ[5] += wt * k1 * k2
+					ktkJ[8] += wt * k2 * k2
+				}
+			}
+		}
+		ktkI[3] = ktkI[1]
+		ktkI[6] = ktkI[2]
+		ktkI[7] = ktkI[5]
+		ktkJ[3] = ktkJ[1]
+		ktkJ[6] = ktkJ[2]
+		ktkJ[7] = ktkJ[5]
+	}
+
+	private fun solvePairFitWeightedAtYaw(
+		ai: DoubleArray,
+		ki: DoubleArray,
+		aj: DoubleArray,
+		kj: DoubleArray,
+		m: Int,
+		zeroKj: Boolean,
+		rDiag: Double,
+		uCap: Double,
+		robustCauchy: Boolean,
+		cauchyC2: Double,
+		psi: Double,
+		weights: DoubleArray?,
+		updateKtk: Boolean,
+		sc: PairFitScratch,
+	): Double {
+		val ktkI = sc.ktkI
+		val ktkJ = sc.ktkJ
+		if (updateKtk) fillPairFitKtk(ki, kj, m, zeroKj, rDiag, weights, ktkI, ktkJ)
+		val h6 = sc.h6
+		val l6 = sc.l6
+		val g6 = sc.g6
+		val u6 = sc.u6
+		val cp = cos(psi)
+		val sp = sin(psi)
+		h6.fill(0.0)
+		g6.fill(0.0)
+		for (r in 0 until 3) {
+			for (c in 0 until 3) {
+				h6[r * 6 + c] = ktkI[r * 3 + c]
+				h6[(r + 3) * 6 + (c + 3)] = ktkJ[r * 3 + c]
+			}
+		}
+		for (t in 0 until m) {
+			val wt = weights?.get(t) ?: 1.0
+			val ao = t * 3
+			val ko = t * 9
+			val aj0 = aj[ao + 0]
+			val aj1 = aj[ao + 1]
+			val aj2 = aj[ao + 2]
+			val ajr0 = cp * aj0 + sp * aj2
+			val ajr1 = aj1
+			val ajr2 = -sp * aj0 + cp * aj2
+			val d0 = (ajr0 - ai[ao + 0]) * wt
+			val d1 = (ajr1 - ai[ao + 1]) * wt
+			val d2 = (ajr2 - ai[ao + 2]) * wt
+
+			val ki00 = ki[ko + 0]
+			val ki01 = ki[ko + 1]
+			val ki02 = ki[ko + 2]
+			val ki10 = ki[ko + 3]
+			val ki11 = ki[ko + 4]
+			val ki12 = ki[ko + 5]
+			val ki20 = ki[ko + 6]
+			val ki21 = ki[ko + 7]
+			val ki22 = ki[ko + 8]
+
+			g6[0] += ki00 * d0 + ki10 * d1 + ki20 * d2
+			g6[1] += ki01 * d0 + ki11 * d1 + ki21 * d2
+			g6[2] += ki02 * d0 + ki12 * d1 + ki22 * d2
+
+			if (!zeroKj) {
+				// Kj_r = R_y(psi) * Kj
+				val kj00 = cp * kj[ko + 0] + sp * kj[ko + 6]
+				val kj01 = cp * kj[ko + 1] + sp * kj[ko + 7]
+				val kj02 = cp * kj[ko + 2] + sp * kj[ko + 8]
+				val kj10 = kj[ko + 3]
+				val kj11 = kj[ko + 4]
+				val kj12 = kj[ko + 5]
+				val kj20 = -sp * kj[ko + 0] + cp * kj[ko + 6]
+				val kj21 = -sp * kj[ko + 1] + cp * kj[ko + 7]
+				val kj22 = -sp * kj[ko + 2] + cp * kj[ko + 8]
+
+				g6[3] -= kj00 * d0 + kj10 * d1 + kj20 * d2
+				g6[4] -= kj01 * d0 + kj11 * d1 + kj21 * d2
+				g6[5] -= kj02 * d0 + kj12 * d1 + kj22 * d2
+
+				// C = -Ki^T * Kj_r
+				h6[0 * 6 + 3] -= wt * (ki00 * kj00 + ki10 * kj10 + ki20 * kj20)
+				h6[0 * 6 + 4] -= wt * (ki00 * kj01 + ki10 * kj11 + ki20 * kj21)
+				h6[0 * 6 + 5] -= wt * (ki00 * kj02 + ki10 * kj12 + ki20 * kj22)
+				h6[1 * 6 + 3] -= wt * (ki01 * kj00 + ki11 * kj10 + ki21 * kj20)
+				h6[1 * 6 + 4] -= wt * (ki01 * kj01 + ki11 * kj11 + ki21 * kj21)
+				h6[1 * 6 + 5] -= wt * (ki01 * kj02 + ki11 * kj12 + ki21 * kj22)
+				h6[2 * 6 + 3] -= wt * (ki02 * kj00 + ki12 * kj10 + ki22 * kj20)
+				h6[2 * 6 + 4] -= wt * (ki02 * kj01 + ki12 * kj11 + ki22 * kj21)
+				h6[2 * 6 + 5] -= wt * (ki02 * kj02 + ki12 * kj12 + ki22 * kj22)
+			}
+		}
+		for (r in 0 until 3) {
+			for (c in 0 until 3) {
+				h6[(c + 3) * 6 + r] = h6[r * 6 + (c + 3)]
+			}
+		}
+		val ok = if (zeroKj) {
+			val ok3 = IkMath.solveSpdCholeskyInPlace(3, ktkI, g6, u6, l6, regEps = 1e-12)
+			u6[3] = 0.0
+			u6[4] = 0.0
+			u6[5] = 0.0
+			ok3
+		} else {
+			IkMath.solveSpdCholeskyInPlace(6, h6, g6, u6, l6, regEps = 1e-12)
+		}
+		if (!ok) return 1e18
+		for (c in 0 until 6) u6[c] = u6[c].coerceIn(-uCap, uCap)
+
+		var sumLoss = 0.0
+		val u0 = u6[0]
+		val u1 = u6[1]
+		val u2 = u6[2]
+		val u3 = u6[3]
+		val u4 = u6[4]
+		val u5 = u6[5]
+		for (t in 0 until m) {
+			val ao = t * 3
+			val ko = t * 9
+			var r0 = ai[ao + 0] + ki[ko + 0] * u0 + ki[ko + 1] * u1 + ki[ko + 2] * u2
+			var r1 = ai[ao + 1] + ki[ko + 3] * u0 + ki[ko + 4] * u1 + ki[ko + 5] * u2
+			var r2 = ai[ao + 2] + ki[ko + 6] * u0 + ki[ko + 7] * u1 + ki[ko + 8] * u2
+			val aj0 = aj[ao + 0] + if (zeroKj) 0.0 else (kj[ko + 0] * u3 + kj[ko + 1] * u4 + kj[ko + 2] * u5)
+			val aj1 = aj[ao + 1] + if (zeroKj) 0.0 else (kj[ko + 3] * u3 + kj[ko + 4] * u4 + kj[ko + 5] * u5)
+			val aj2 = aj[ao + 2] + if (zeroKj) 0.0 else (kj[ko + 6] * u3 + kj[ko + 7] * u4 + kj[ko + 8] * u5)
+			r0 -= (cp * aj0 + sp * aj2)
+			r1 -= aj1
+			r2 -= (-sp * aj0 + cp * aj2)
+			val r2t = r0 * r0 + r1 * r1 + r2 * r2
+			sumLoss += if (robustCauchy) cauchyC2 * ln1p(r2t / cauchyC2) else r2t
+		}
+		return sumLoss / m.toDouble()
 	}
 
 	private fun pairAccelFitFast(
@@ -2058,7 +2244,7 @@ internal object UnifiedCalibrationSolver {
 	): PairFitResult {
 		if (m <= 0) return PairFitResult(1e9, 0.0, DoubleArray(3), DoubleArray(3))
 		val wFrame = if (robustCauchy) DoubleArray(m) { 1.0 } else null
-		var cauchyC2 = 0.0
+		var cauchyC2Init = 0.0
 		if (robustCauchy && wFrame != null) {
 			val normMax = DoubleArray(m)
 			for (t in 0 until m) {
@@ -2072,7 +2258,7 @@ internal object UnifiedCalibrationSolver {
 			val p75 = IkMath.percentileSorted(sorted, m, 75.0)
 			val cap = max(2.5, 2.5 * p75)
 			val cCauchy = max(0.35, 1.0 * p75)
-			cauchyC2 = cCauchy * cCauchy
+			cauchyC2Init = cCauchy * cCauchy
 			for (t in 0 until m) {
 				val nm = normMax[t]
 				if (nm > cap) {
@@ -2081,191 +2267,71 @@ internal object UnifiedCalibrationSolver {
 				}
 			}
 		}
-		val ktkI = sc.ktkI
-		val ktkJ = sc.ktkJ
+		val cauchyC2 = cauchyC2Init
 		val rDiag = ridge * m
-
-		fun fillKtk(weights: DoubleArray?) {
-			ktkI.fill(0.0)
-			ktkJ.fill(0.0)
-			ktkI[0] = rDiag
-			ktkI[4] = rDiag
-			ktkI[8] = rDiag
-			ktkJ[0] = rDiag
-			ktkJ[4] = rDiag
-			ktkJ[8] = rDiag
-			for (t in 0 until m) {
-				val wt = weights?.get(t) ?: 1.0
-				val o = t * 9
-				for (r in 0 until 3) {
-					val k0 = ki[o + r * 3 + 0]
-					val k1 = ki[o + r * 3 + 1]
-					val k2 = ki[o + r * 3 + 2]
-					ktkI[0] += wt * k0 * k0
-					ktkI[1] += wt * k0 * k1
-					ktkI[2] += wt * k0 * k2
-					ktkI[4] += wt * k1 * k1
-					ktkI[5] += wt * k1 * k2
-					ktkI[8] += wt * k2 * k2
-				}
-				if (!zeroKj) {
-					for (r in 0 until 3) {
-						val k0 = kj[o + r * 3 + 0]
-						val k1 = kj[o + r * 3 + 1]
-						val k2 = kj[o + r * 3 + 2]
-						ktkJ[0] += wt * k0 * k0
-						ktkJ[1] += wt * k0 * k1
-						ktkJ[2] += wt * k0 * k2
-						ktkJ[4] += wt * k1 * k1
-						ktkJ[5] += wt * k1 * k2
-						ktkJ[8] += wt * k2 * k2
-					}
-				}
-			}
-			ktkI[3] = ktkI[1]
-			ktkI[6] = ktkI[2]
-			ktkI[7] = ktkI[5]
-			ktkJ[3] = ktkJ[1]
-			ktkJ[6] = ktkJ[2]
-			ktkJ[7] = ktkJ[5]
-		}
-		fillKtk(wFrame)
+		fillPairFitKtk(ki, kj, m, zeroKj, rDiag, wFrame, sc.ktkI, sc.ktkJ)
 
 		var bestE = 1e18
 		var bestPsi = 0.0
-		val bestU = DoubleArray(6)
-		val h6 = sc.h6
-		val l6 = sc.l6
-		val g6 = sc.g6
+		val bestU = sc.bestU
+		bestU.fill(0.0)
 		val u6 = sc.u6
 
-		fun solveWeightedAtYaw(psi: Double, weights: DoubleArray?, updateKtk: Boolean): Double {
-			if (updateKtk) fillKtk(weights)
-			val cp = cos(psi)
-			val sp = sin(psi)
-			h6.fill(0.0)
-			g6.fill(0.0)
-			for (r in 0 until 3) {
-				for (c in 0 until 3) {
-					h6[r * 6 + c] = ktkI[r * 3 + c]
-					h6[(r + 3) * 6 + (c + 3)] = ktkJ[r * 3 + c]
-				}
-			}
-			for (t in 0 until m) {
-				val wt = weights?.get(t) ?: 1.0
-				val ao = t * 3
-				val ko = t * 9
-				val aj0 = aj[ao + 0]
-				val aj1 = aj[ao + 1]
-				val aj2 = aj[ao + 2]
-				val ajr0 = cp * aj0 + sp * aj2
-				val ajr1 = aj1
-				val ajr2 = -sp * aj0 + cp * aj2
-				val d0 = (ajr0 - ai[ao + 0]) * wt
-				val d1 = (ajr1 - ai[ao + 1]) * wt
-				val d2 = (ajr2 - ai[ao + 2]) * wt
-
-				val ki00 = ki[ko + 0]
-				val ki01 = ki[ko + 1]
-				val ki02 = ki[ko + 2]
-				val ki10 = ki[ko + 3]
-				val ki11 = ki[ko + 4]
-				val ki12 = ki[ko + 5]
-				val ki20 = ki[ko + 6]
-				val ki21 = ki[ko + 7]
-				val ki22 = ki[ko + 8]
-
-				g6[0] += ki00 * d0 + ki10 * d1 + ki20 * d2
-				g6[1] += ki01 * d0 + ki11 * d1 + ki21 * d2
-				g6[2] += ki02 * d0 + ki12 * d1 + ki22 * d2
-
-				if (!zeroKj) {
-					// Kj_r = R_y(psi) * Kj
-					val kj00 = cp * kj[ko + 0] + sp * kj[ko + 6]
-					val kj01 = cp * kj[ko + 1] + sp * kj[ko + 7]
-					val kj02 = cp * kj[ko + 2] + sp * kj[ko + 8]
-					val kj10 = kj[ko + 3]
-					val kj11 = kj[ko + 4]
-					val kj12 = kj[ko + 5]
-					val kj20 = -sp * kj[ko + 0] + cp * kj[ko + 6]
-					val kj21 = -sp * kj[ko + 1] + cp * kj[ko + 7]
-					val kj22 = -sp * kj[ko + 2] + cp * kj[ko + 8]
-
-					g6[3] -= kj00 * d0 + kj10 * d1 + kj20 * d2
-					g6[4] -= kj01 * d0 + kj11 * d1 + kj21 * d2
-					g6[5] -= kj02 * d0 + kj12 * d1 + kj22 * d2
-
-					// C = -Ki^T * Kj_r
-					h6[0 * 6 + 3] -= wt * (ki00 * kj00 + ki10 * kj10 + ki20 * kj20)
-					h6[0 * 6 + 4] -= wt * (ki00 * kj01 + ki10 * kj11 + ki20 * kj21)
-					h6[0 * 6 + 5] -= wt * (ki00 * kj02 + ki10 * kj12 + ki20 * kj22)
-					h6[1 * 6 + 3] -= wt * (ki01 * kj00 + ki11 * kj10 + ki21 * kj20)
-					h6[1 * 6 + 4] -= wt * (ki01 * kj01 + ki11 * kj11 + ki21 * kj21)
-					h6[1 * 6 + 5] -= wt * (ki01 * kj02 + ki11 * kj12 + ki21 * kj22)
-					h6[2 * 6 + 3] -= wt * (ki02 * kj00 + ki12 * kj10 + ki22 * kj20)
-					h6[2 * 6 + 4] -= wt * (ki02 * kj01 + ki12 * kj11 + ki22 * kj21)
-					h6[2 * 6 + 5] -= wt * (ki02 * kj02 + ki12 * kj12 + ki22 * kj22)
-				}
-			}
-			for (r in 0 until 3) {
-				for (c in 0 until 3) {
-					h6[(c + 3) * 6 + r] = h6[r * 6 + (c + 3)]
-				}
-			}
-			val ok = if (zeroKj) {
-				val ok3 = IkMath.solveSpdCholeskyInPlace(3, ktkI, g6, u6, l6, regEps = 1e-12)
-				u6[3] = 0.0
-				u6[4] = 0.0
-				u6[5] = 0.0
-				ok3
-			} else {
-				IkMath.solveSpdCholeskyInPlace(6, h6, g6, u6, l6, regEps = 1e-12)
-			}
-			if (!ok) return 1e18
-			for (c in 0 until 6) u6[c] = u6[c].coerceIn(-uCap, uCap)
-
-			var sumLoss = 0.0
-			val u0 = u6[0]
-			val u1 = u6[1]
-			val u2 = u6[2]
-			val u3 = u6[3]
-			val u4 = u6[4]
-			val u5 = u6[5]
-			for (t in 0 until m) {
-				val ao = t * 3
-				val ko = t * 9
-				var r0 = ai[ao + 0] + ki[ko + 0] * u0 + ki[ko + 1] * u1 + ki[ko + 2] * u2
-				var r1 = ai[ao + 1] + ki[ko + 3] * u0 + ki[ko + 4] * u1 + ki[ko + 5] * u2
-				var r2 = ai[ao + 2] + ki[ko + 6] * u0 + ki[ko + 7] * u1 + ki[ko + 8] * u2
-				val aj0 = aj[ao + 0] + if (zeroKj) 0.0 else (kj[ko + 0] * u3 + kj[ko + 1] * u4 + kj[ko + 2] * u5)
-				val aj1 = aj[ao + 1] + if (zeroKj) 0.0 else (kj[ko + 3] * u3 + kj[ko + 4] * u4 + kj[ko + 5] * u5)
-				val aj2 = aj[ao + 2] + if (zeroKj) 0.0 else (kj[ko + 6] * u3 + kj[ko + 7] * u4 + kj[ko + 8] * u5)
-				r0 -= (cp * aj0 + sp * aj2)
-				r1 -= aj1
-				r2 -= (-sp * aj0 + cp * aj2)
-				val r2t = r0 * r0 + r1 * r1 + r2 * r2
-				sumLoss += if (robustCauchy) cauchyC2 * ln1p(r2t / cauchyC2) else r2t
-			}
-			return sumLoss / m.toDouble()
-		}
-
-		fun evalYaw(psi: Double) {
-			val e = solveWeightedAtYaw(psi, wFrame, updateKtk = false)
+		for (g in 0 until nYaw) {
+			val psi = -PI + 2.0 * PI * g.toDouble() / nYaw.toDouble()
+			val e = solvePairFitWeightedAtYaw(
+				ai,
+				ki,
+				aj,
+				kj,
+				m,
+				zeroKj,
+				rDiag,
+				uCap,
+				robustCauchy,
+				cauchyC2,
+				psi,
+				wFrame,
+				updateKtk = false,
+				sc = sc,
+			)
 			if (e < bestE) {
 				bestE = e
 				bestPsi = psi
 				System.arraycopy(u6, 0, bestU, 0, 6)
 			}
 		}
-
-		for (g in 0 until nYaw) {
-			evalYaw(-PI + 2.0 * PI * g.toDouble() / nYaw.toDouble())
-		}
 		val basePsi = bestPsi
-		evalYaw(IkMath.wrapRad(basePsi - 0.13))
-		evalYaw(IkMath.wrapRad(basePsi + 0.13))
-		evalYaw(IkMath.wrapRad(basePsi - 0.05))
-		evalYaw(IkMath.wrapRad(basePsi + 0.05))
+		for (stepIdx in 0 until 4) {
+			val dPsi = when (stepIdx) {
+				0 -> -0.13
+				1 -> 0.13
+				2 -> -0.05
+				else -> 0.05
+			}
+			val psi = IkMath.wrapRad(basePsi + dPsi)
+			val e = solvePairFitWeightedAtYaw(
+				ai,
+				ki,
+				aj,
+				kj,
+				m,
+				zeroKj,
+				rDiag,
+				uCap,
+				robustCauchy,
+				cauchyC2,
+				psi,
+				wFrame,
+				updateKtk = false,
+				sc = sc,
+			)
+			if (e < bestE) {
+				bestE = e
+				bestPsi = psi
+				System.arraycopy(u6, 0, bestU, 0, 6)
+			}
+		}
 
 		// 2-iteration Cauchy IRLS refinement at bestPsi so transient single-tracker impulses/belly-pinches cannot bias u or err
 		if (robustCauchy && bestE < 1e17) {
@@ -2294,7 +2360,22 @@ internal object UnifiedCalibrationSolver {
 					val r2t = r0 * r0 + r1 * r1 + r2 * r2
 					wIrls[t] = 1.0 / (1.0 + r2t / cauchyC2)
 				}
-				val eRef = solveWeightedAtYaw(bestPsi, wIrls, updateKtk = true)
+				val eRef = solvePairFitWeightedAtYaw(
+					ai,
+					ki,
+					aj,
+					kj,
+					m,
+					zeroKj,
+					rDiag,
+					uCap,
+					robustCauchy,
+					cauchyC2,
+					bestPsi,
+					wIrls,
+					updateKtk = true,
+					sc = sc,
+				)
 				if (eRef < bestE) {
 					bestE = eRef
 					System.arraycopy(u6, 0, bestU, 0, 6)
@@ -3148,8 +3229,6 @@ internal object UnifiedCalibrationSolver {
 			cAng[k] = (rmsW[k] * rmsW[k]) / (rmsW[k] * rmsW[k] + 0.12 * 0.12)
 		}
 
-		fun pairAccW(i: Int, j: Int): Double = pairAccWeight(accelOk, rmsA, i, j)
-
 		// Pairwise accel coupling matrices
 		val nres = Array(MAX_BODY_SLOTS) { DoubleArray(MAX_BODY_SLOTS) { NR_NULL_EDGE } }
 		val pairPsi = Array(MAX_BODY_SLOTS) { DoubleArray(MAX_BODY_SLOTS) }
@@ -3300,306 +3379,43 @@ internal object UnifiedCalibrationSolver {
 				}
 			}
 		}
-		val sphereCache = HashMap<Int, DoubleArray>()
 		val sphCos24 = DoubleArray(24) { cos(-PI + 2.0 * PI * it / 24.0) }
 		val sphSin24 = DoubleArray(24) { sin(-PI + 2.0 * PI * it / 24.0) }
-
-		fun computeRobustBodyHeadingForChest(rch: Int, phiCh: Double): Double {
-			val qCh = proc.qFilt[rch]!!
-			val r0Ch = stand.rRaw0[rch]
-			val rTmp = DoubleArray(9)
-			val rt = DoubleArray(9)
-			val rH = DoubleArray(9)
-			val sinList = DoubleArray(n)
-			val cosList = DoubleArray(n)
-			var upCnt = 0
-			val cp = cos(phiCh)
-			val sp = sin(phiCh)
-			for (i in 0 until n) {
-				if (!proc.hmdOk[i]) continue
-				val qo = i * 4
-				IkMath.quatToMat3(qCh[qo].toDouble(), qCh[qo + 1].toDouble(), qCh[qo + 2].toDouble(), qCh[qo + 3].toDouble(), rTmp, 0)
-				// rt[1,1] = row1(rTmp) . row1(r0Ch)
-				val rt11 = rTmp[3] * r0Ch[3] + rTmp[4] * r0Ch[4] + rTmp[5] * r0Ch[5]
-				if (rt11 <= 0.85) continue
-				IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rt, 0)
-				val r02 = cp * rt[2] + sp * rt[8]
-				val r22 = -sp * rt[2] + cp * rt[8]
-				val dpsi = IkMath.wrapRad(atan2(r02, r22) - phiCh)
-				IkMath.quatToMat3(
-					proc.hmdQuat[qo].toDouble(),
-					proc.hmdQuat[qo + 1].toDouble(),
-					proc.hmdQuat[qo + 2].toDouble(),
-					proc.hmdQuat[qo + 3].toDouble(),
-					rH,
-					0,
-				)
-				val cand = IkMath.wrapRad(atan2(rH[2], rH[8]) - dpsi)
-				sinList[upCnt] = sin(cand)
-				cosList[upCnt] = cos(cand)
-				upCnt++
-			}
-			if (upCnt < 15) return stand.psiHmd0
-			val medS = IkMath.medianInPlace(sinList, upCnt)
-			val medC = IkMath.medianInPlace(cosList, upCnt)
-			return atan2(medS, medC)
-		}
-
-		fun getSphereScores(rch: Int, sideS: Int): DoubleArray {
-			val key = rch * 2 + sideS
-			sphereCache[key]?.let { return it }
-			val scores = DoubleArray(MAX_BODY_SLOTS)
-			val sub = ctrlSub[sideS]
-			if (sub == null) {
-				sphereCache[key] = scores
-				return scores
-			}
-			val ms = sub.size
-			val phiCh = IkMath.wrapRad(-hmdPsi[rch])
-			val psiB0 = computeRobustBodyHeadingForChest(rch, phiCh)
-			val ryLeft = DoubleArray(9)
-			val ryRight = DoubleArray(9)
-			IkMath.rotYMat3(phiCh, ryLeft, 0)
-			IkMath.rotYMat3(psiB0 - phiCh, ryRight, 0)
-			val signS = if (sideS == 0) -1.0 else 1.0
-			val dpSh = DoubleArray(ms * 3)
-			val rTmp = DoubleArray(9)
-			val rtTmp = DoubleArray(9)
-			val rChW = DoubleArray(9)
-			val qCh = proc.qFilt[rch]!!
-			val r0Ch = stand.rRaw0[rch]
-			val cpArr = proc.ctrlPos[sideS]!!
-			var muDpX = 0.0
-			var muDpY = 0.0
-			var muDpZ = 0.0
-			val nullD = DoubleArray(ms)
-			var nullSum = 0.0
-			for (t in 0 until ms) {
-				val f = sub[t]
-				val qo = f * 4
-				val po = f * 3
-				IkMath.quatToMat3(
-					proc.hmdQuat[qo].toDouble(),
-					proc.hmdQuat[qo + 1].toDouble(),
-					proc.hmdQuat[qo + 2].toDouble(),
-					proc.hmdQuat[qo + 3].toDouble(),
-					rTmp,
-					0,
-				)
-				IkMath.mat3MulVec(rTmp, 0, 0.0, -0.085, 0.11, v3, 0)
-				val pnx = proc.hmdPos[po + 0].toDouble() + v3[0]
-				val pny = proc.hmdPos[po + 1].toDouble() + v3[1]
-				val pnz = proc.hmdPos[po + 2].toDouble() + v3[2]
-
-				IkMath.quatToMat3(qCh[qo].toDouble(), qCh[qo + 1].toDouble(), qCh[qo + 2].toDouble(), qCh[qo + 3].toDouble(), rTmp, 0)
-				IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rtTmp, 0)
-				IkMath.mat3Mul(ryLeft, 0, rtTmp, 0, rTmp, 0)
-				IkMath.mat3Mul(rTmp, 0, ryRight, 0, rChW, 0)
-				val psx = pnx + 0.18 * signS * rChW[0] - 0.09 * rChW[1]
-				val psy = pny + 0.18 * signS * rChW[3] - 0.09 * rChW[4]
-				val psz = pnz + 0.18 * signS * rChW[6] - 0.09 * rChW[7]
-
-				val dpx = cpArr[po + 0].toDouble() - psx
-				val dpy = cpArr[po + 1].toDouble() - psy
-				val dpz = cpArr[po + 2].toDouble() - psz
-				dpSh[t * 3 + 0] = dpx
-				dpSh[t * 3 + 1] = dpy
-				dpSh[t * 3 + 2] = dpz
-				muDpX += dpx
-				muDpY += dpy
-				muDpZ += dpz
-				val dn = sqrt(dpx * dpx + dpy * dpy + dpz * dpz)
-				nullD[t] = dn
-				nullSum += dn
-			}
-			muDpX /= ms.toDouble()
-			muDpY /= ms.toDouble()
-			muDpZ /= ms.toDouble()
-			var dpVar = 0.0
-			for (t in 0 until ms) {
-				val dx = dpSh[t * 3 + 0] - muDpX
-				val dy = dpSh[t * 3 + 1] - muDpY
-				val dz = dpSh[t * 3 + 2] - muDpZ
-				dpVar += dx * dx + dy * dy + dz * dz
-			}
-			val dpStd = sqrt(dpVar / ms.toDouble())
-			val wSph = (dpStd * dpStd) / (dpStd * dpStd + 0.12 * 0.12)
-			val nullMu = nullSum / ms.toDouble()
-			var nullVar = 0.0
-			for (t in 0 until ms) {
-				val d = nullD[t] - nullMu
-				nullVar += d * d
-			}
-			val nullErr = sqrt(nullVar / ms.toDouble()) + 0.8 * (max(0.0, 0.22 - nullMu) + max(0.0, nullMu - 0.58))
-			val denom = max(nullErr, 0.05)
-
-			val uyK = DoubleArray(ms * 3)
-			val dists = DoubleArray(ms)
-			for (k in active) {
-				val qk = proc.qFilt[k]!!
-				val r0k = stand.rRaw0[k]
-				for (t in 0 until ms) {
-					val f = sub[t]
-					val qo = f * 4
-					IkMath.quatToMat3(qk[qo].toDouble(), qk[qo + 1].toDouble(), qk[qo + 2].toDouble(), qk[qo + 3].toDouble(), rTmp, 0)
-					IkMath.mat3MulTransB(rTmp, 0, r0k, 0, rtTmp, 0)
-					uyK[t * 3 + 0] = rtTmp[1]
-					uyK[t * 3 + 1] = rtTmp[4]
-					uyK[t * 3 + 2] = rtTmp[7]
-				}
-				var bestErr = Double.POSITIVE_INFINITY
-				for (g in 0 until 24) {
-					val cg = sphCos24[g]
-					val sg = sphSin24[g]
-					var sumD = 0.0
-					for (t in 0 until ms) {
-						val u0 = uyK[t * 3 + 0]
-						val u1 = uyK[t * 3 + 1]
-						val u2 = uyK[t * 3 + 2]
-						val vx = (cg * u0 + sg * u2) * (-0.30)
-						val vy = u1 * (-0.30)
-						val vz = (-sg * u0 + cg * u2) * (-0.30)
-						val ex = dpSh[t * 3 + 0] - vx
-						val ey = dpSh[t * 3 + 1] - vy
-						val ez = dpSh[t * 3 + 2] - vz
-						val dn = sqrt(ex * ex + ey * ey + ez * ez)
-						dists[t] = dn
-						sumD += dn
-					}
-					val muD = sumD / ms.toDouble()
-					var varD = 0.0
-					for (t in 0 until ms) {
-						val d = dists[t] - muD
-						varD += d * d
-					}
-					val pen = max(0.0, 0.22 - muD) + max(0.0, muD - 0.58)
-					val errG = sqrt(varD / ms.toDouble()) + 0.8 * pen
-					if (errG < bestErr) bestErr = errG
-				}
-				val relImp = ((bestErr - nullErr) / denom).coerceIn(-0.8, 0.4)
-				scores[k] = 1.0 * wSph * relImp
-			}
-			sphereCache[key] = scores
-			return scores
-		}
-
 		val treeEdges = activeTreeEdges(active)
 		val activeSet = active.toSet()
 
-		fun scoreAssignment(assign: IntArray): Double {
-			var total = 0.0
-			if (SLOT_CHEST in activeSet) {
-				val rc = assign[SLOT_CHEST]
-				val wHc = sqrt(cAcc[rc] * cAccHmd)
-				total += 1.8 * wHc * (hmdNres[rc] - NR_NULL_EDGE)
-				val ucY = hmdU[rc][1]
-				if (ucY < -0.06) {
-					total += 0.6 * wHc * cAng[rc] * (-ucY - 0.06)
-				}
-			}
-			for ((pSlot, cSlot) in treeEdges) {
-				val rp = assign[pSlot]
-				val rc = assign[cSlot]
-				val nr = nres[rp][rc]
-				val wAccPc = pairAccW(rp, rc)
-				val wAngPc = sqrt(cAng[rp] * cAng[rc])
-				val wE = if (pSlot == SLOT_CHEST || pSlot == SLOT_WAIST || pSlot == SLOT_HIP) 1.6 else 1.4
-				if ((quarantined[rp] || quarantined[rc]) && proc.slotIsImu[rp] && proc.slotIsImu[rc]) {
-					total -= 0.35 * wE * wAngPc
-				} else {
-					total += wE * wAccPc * (nr - NR_NULL_EDGE)
-				}
-				val up = pairUi[rp][rc]
-				val uc = pairUj[rp][rc]
-				if (cSlot != SLOT_L_UA && cSlot != SLOT_R_UA) {
-					val wVert = sqrt(wAccPc * wAngPc)
-					val vertSep = uc[1] - up[1]
-					if (vertSep < -0.02) total += 2.5 * wVert * (-vertSep - 0.02)
-					if (up[1] > 0.06) total += 1.5 * wVert * (up[1] - 0.06)
-					if (uc[1] < -0.06) total += 1.5 * wVert * (-uc[1] - 0.06)
-				}
-				if ((pSlot == SLOT_L_TH && cSlot == SLOT_L_SH) || (pSlot == SLOT_R_TH && cSlot == SLOT_R_SH)) {
-					val wHinge = if (blindMode || quarantined[rp] || quarantined[rc]) wAngPc else (wAngPc * wAccPc)
-					total += 0.6 * wHinge * (hingeMat[rp][rc] - NR_NULL_HINGE)
-				}
-			}
-			if (SLOT_L_TH in activeSet && SLOT_R_TH in activeSet && SLOT_L_SH in activeSet && SLOT_R_SH in activeSet) {
-				val rlt = assign[SLOT_L_TH]
-				val rrt = assign[SLOT_R_TH]
-				val rls = assign[SLOT_L_SH]
-				val rrs = assign[SLOT_R_SH]
-				val wLegSep = sqrt(pairAccW(rlt, rls) * pairAccW(rrt, rrs))
-				val sameLeg = nres[rlt][rls] + nres[rrt][rrs]
-				val crossLeg = nres[rlt][rrs] + nres[rrt][rls]
-				total += 0.8 * wLegSep * (sameLeg - crossLeg)
-			}
-			val rchCur = if (SLOT_CHEST in activeSet) assign[SLOT_CHEST] else -1
-			if (SLOT_L_UA in activeSet && hasCtrl[0]) {
-				val rl = assign[SLOT_L_UA]
-				total += 1.2 * ctrlObsW[rl][0] * (ctrlNres[rl][0] - NR_NULL_CTRL)
-				if (hasCtrl[1]) total -= 0.4 * ctrlObsW[rl][1] * (ctrlNres[rl][1] - NR_NULL_CTRL)
-				if (rchCur >= 0 && accelOk[rchCur]) total += getSphereScores(rchCur, 0)[rl]
-			}
-			if (SLOT_R_UA in activeSet && hasCtrl[1]) {
-				val rr = assign[SLOT_R_UA]
-				total += 1.2 * ctrlObsW[rr][1] * (ctrlNres[rr][1] - NR_NULL_CTRL)
-				if (hasCtrl[0]) total -= 0.4 * ctrlObsW[rr][0] * (ctrlNres[rr][0] - NR_NULL_CTRL)
-				if (rchCur >= 0 && accelOk[rchCur]) total += getSphereScores(rchCur, 1)[rr]
-			}
-			return total
-		}
+		val roleCtx = RoleVerificationContext(
+			proc = proc,
+			stand = stand,
+			active = active,
+			activeSet = activeSet,
+			treeEdges = treeEdges,
+			idMap = idMap,
+			quarantined = quarantined,
+			accelOk = accelOk,
+			rmsA = rmsA,
+			cAcc = cAcc,
+			cAccHmd = cAccHmd,
+			cAng = cAng,
+			hmdNres = hmdNres,
+			hmdPsi = hmdPsi,
+			hmdU = hmdU,
+			hasCtrl = hasCtrl,
+			ctrlObsW = ctrlObsW,
+			ctrlNres = ctrlNres,
+			ctrlSub = ctrlSub,
+			nres = nres,
+			pairPsi = pairPsi,
+			pairUi = pairUi,
+			pairUj = pairUj,
+			hingeMat = hingeMat,
+			blindMode = blindMode,
+			sphCos24 = sphCos24,
+			sphSin24 = sphSin24,
+		)
 
-		// Signed bilateral L<->R leg chirality check (with WAIST/CHEST fallback if HIP accel is quarantined)
-		fun computeLrSigned(assign: IntArray): Double {
-			if (SLOT_HIP !in activeSet || SLOT_CHEST !in activeSet || SLOT_L_TH !in activeSet || SLOT_R_TH !in activeSet) return 0.0
-			val rhp = assign[SLOT_HIP]
-			val rch = assign[SLOT_CHEST]
-			val rlt = assign[SLOT_L_TH]
-			val rrt = assign[SLOT_R_TH]
-			if (!accelOk[rlt] || !accelOk[rrt] || !accelOk[rch]) return 0.0
-			val phiCh = IkMath.wrapRad(-hmdPsi[rch])
-			val rRef: Int
-			val phiRef: Double
-			if (accelOk[rhp]) {
-				rRef = rhp
-				phiRef = if (SLOT_WAIST in activeSet && accelOk[assign[SLOT_WAIST]]) {
-					val rwa = assign[SLOT_WAIST]
-					IkMath.wrapRad(phiCh + pairPsi[rch][rwa] + pairPsi[rwa][rhp])
-				} else {
-					IkMath.wrapRad(phiCh + pairPsi[rch][rhp])
-				}
-			} else if (SLOT_WAIST in activeSet && accelOk[assign[SLOT_WAIST]]) {
-				val rwa = assign[SLOT_WAIST]
-				rRef = rwa
-				phiRef = IkMath.wrapRad(phiCh + pairPsi[rch][rwa])
-			} else {
-				rRef = rch
-				phiRef = phiCh
-			}
-			val uRefLt = pairUi[rRef][rlt]
-			val uRefRt = pairUi[rRef][rrt]
-			val psiBodyRob = computeRobustBodyHeadingForChest(rch, phiCh)
-			val rightX = cos(psiBodyRob)
-			val rightZ = -sin(psiBodyRob)
-			val dux = uRefRt[0] - uRefLt[0]
-			val duz = uRefRt[2] - uRefLt[2]
-			val cp = cos(phiRef)
-			val sp = sin(phiRef)
-			val duVrX = cp * dux + sp * duz
-			val duVrZ = -sp * dux + cp * duz
-			val prod = cAng[rRef] * min(cAng[rlt], cAng[rrt]) * cAcc[rRef] * min(cAcc[rlt], cAcc[rrt])
-			val wLrExc = sqrt(sqrt(max(0.0, prod)))
-			return (duVrX * rightX + duVrZ * rightZ) * wLrExc
-		}
-
-		fun agreeCount(a: IntArray): Int {
-			var cnt = 0
-			for (c in active) if (a[c] == idMap[c]) cnt++
-			return cnt
-		}
-
-		val userScore = scoreAssignment(idMap)
-		val idLrSigned = computeLrSigned(idMap)
+		val userScore = scoreRoleAssignment(roleCtx, idMap)
+		val idLrSigned = computeRoleLrSigned(roleCtx, idMap)
 		var bestAssign = idMap.copyOf()
 		var bestScore = userScore
 		var bestAgree = active.size
@@ -3614,62 +3430,100 @@ internal object UnifiedCalibrationSolver {
 				val cand = idMap.copyOf()
 				cand[a] = idMap[b]
 				cand[b] = idMap[a]
-				val sc = scoreAssignment(cand)
+				val sc = scoreRoleAssignment(roleCtx, cand)
 				if (sc < bestScore - 1e-9) {
 					bestScore = sc
 					bestAssign = cand
-					bestAgree = agreeCount(cand)
+					bestAgree = roleAgreeCount(active, idMap, cand)
 				}
 			}
 		}
 
-		val bnbResult = runRoleTreeBranchAndBound(
-			slotIsImu = proc.slotIsImu,
-			active = active,
-			activeSet = activeSet,
-			treeEdges = treeEdges,
-			idMap = idMap,
-			quarantined = quarantined,
-			accelOk = accelOk,
-			rmsA = rmsA,
-			cAcc = cAcc,
-			cAccHmd = cAccHmd,
-			cAng = cAng,
-			hmdNres = hmdNres,
-			hmdU = hmdU,
-			hasCtrl = hasCtrl,
-			ctrlObsW = ctrlObsW,
-			ctrlNres = ctrlNres,
-			nres = nres,
-			pairUi = pairUi,
-			pairUj = pairUj,
-			hingeMat = hingeMat,
-			blindMode = blindMode,
+		val bnbState = runRoleTreeBranchAndBound(
+			ctx = roleCtx,
 			userScore = userScore,
 			idLrSigned = idLrSigned,
 			initBestAssign = bestAssign,
 			initBestScore = bestScore,
 			initBestAgree = bestAgree,
 			pacer = pacer,
-			getSphereScores = { rch, sideS -> getSphereScores(rch, sideS) },
 		)
-		bestAssign = bnbResult.first
-		bestScore = bnbResult.second
+		bestAssign = bnbState.bestAssign
+		bestScore = bnbState.bestScore
 
 		return resolveRoleSymmetryAndBuildResult(
-			slotIsImu = proc.slotIsImu,
-			active = active,
-			activeSet = activeSet,
-			idMap = idMap,
-			blindMode = blindMode,
+			ctx = roleCtx,
 			userScore = userScore,
 			idLrSigned = idLrSigned,
 			initBestAssign = bestAssign,
 			initBestScore = bestScore,
-			scoreAssignment = { a -> scoreAssignment(a) },
-			computeLrSigned = { a -> computeLrSigned(a) },
 		)
 	}
+
+	private class RoleVerificationContext(
+		val proc: PreprocessedStream,
+		val stand: StandAnchorResult,
+		val active: IntArray,
+		val activeSet: Set<Int>,
+		val treeEdges: List<Pair<Int, Int>>,
+		val idMap: IntArray,
+		val quarantined: BooleanArray,
+		val accelOk: BooleanArray,
+		val rmsA: DoubleArray,
+		val cAcc: DoubleArray,
+		val cAccHmd: Double,
+		val cAng: DoubleArray,
+		val hmdNres: DoubleArray,
+		val hmdPsi: DoubleArray,
+		val hmdU: Array<DoubleArray>,
+		val hasCtrl: BooleanArray,
+		val ctrlObsW: Array<DoubleArray>,
+		val ctrlNres: Array<DoubleArray>,
+		val ctrlSub: Array<IntArray?>,
+		val nres: Array<DoubleArray>,
+		val pairPsi: Array<DoubleArray>,
+		val pairUi: Array<Array<DoubleArray>>,
+		val pairUj: Array<Array<DoubleArray>>,
+		val hingeMat: Array<DoubleArray>,
+		val blindMode: Boolean,
+		val sphCos24: DoubleArray,
+		val sphSin24: DoubleArray,
+	) {
+		val sphereCache: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS * 2)
+		val v3 = DoubleArray(3)
+	}
+
+	private class RoleBnbState(
+		val ctx: RoleVerificationContext,
+		val pacer: CooperativePacer?,
+		val order: IntArray,
+		val kOrd: Int,
+		val parentDepth: IntArray,
+		val parentCanon: IntArray,
+		val unaryCost: Array<DoubleArray>,
+		val edgeCost: Array<DoubleArray>,
+		val hasSphereSide: IntArray,
+		val activeImuSlots: IntArray,
+		val minFromParent: Array<DoubleArray>,
+		val minNodeUnbound: DoubleArray,
+		val hasLegSep: Boolean,
+		val dLsh: Int,
+		val dRth: Int,
+		val dRsh: Int,
+		val legHalfLb: DoubleArray,
+		val minLegHalfLb: Double,
+		val canBreakLegSym: Boolean,
+		val curAssign: IntArray,
+		val usedRaw: BooleanArray,
+		val candRaw: Array<IntArray>,
+		val candDelta: Array<DoubleArray>,
+		var bestAssign: IntArray,
+		var bestScore: Double,
+		var bestAgree: Int,
+		var bnbCutoff: Double,
+		var nodesVisited: Int,
+		val maxBnbNodes: Int,
+	)
 
 	private fun pairAccWeight(accelOk: BooleanArray, rmsA: DoubleArray, i: Int, j: Int): Double {
 		if (!accelOk[i] || !accelOk[j]) return 0.0
@@ -3677,45 +3531,477 @@ internal object UnifiedCalibrationSolver {
 		return p2 / (p2 + 0.10 * 0.10)
 	}
 
+	private fun roleAgreeCount(active: IntArray, idMap: IntArray, a: IntArray): Int {
+		var cnt = 0
+		for (c in active) if (a[c] == idMap[c]) cnt++
+		return cnt
+	}
+
+	private fun computeRobustBodyHeadingForChest(ctx: RoleVerificationContext, rch: Int, phiCh: Double): Double {
+		val proc = ctx.proc
+		val stand = ctx.stand
+		val n = proc.n
+		val qCh = proc.qFilt[rch]!!
+		val r0Ch = stand.rRaw0[rch]
+		val rTmp = DoubleArray(9)
+		val rt = DoubleArray(9)
+		val rH = DoubleArray(9)
+		val sinList = DoubleArray(n)
+		val cosList = DoubleArray(n)
+		var upCnt = 0
+		val cp = cos(phiCh)
+		val sp = sin(phiCh)
+		for (i in 0 until n) {
+			if (!proc.hmdOk[i]) continue
+			val qo = i * 4
+			IkMath.quatToMat3(qCh[qo].toDouble(), qCh[qo + 1].toDouble(), qCh[qo + 2].toDouble(), qCh[qo + 3].toDouble(), rTmp, 0)
+			// rt[1,1] = row1(rTmp) . row1(r0Ch)
+			val rt11 = rTmp[3] * r0Ch[3] + rTmp[4] * r0Ch[4] + rTmp[5] * r0Ch[5]
+			if (rt11 <= 0.85) continue
+			IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rt, 0)
+			val r02 = cp * rt[2] + sp * rt[8]
+			val r22 = -sp * rt[2] + cp * rt[8]
+			val dpsi = IkMath.wrapRad(atan2(r02, r22) - phiCh)
+			IkMath.quatToMat3(
+				proc.hmdQuat[qo].toDouble(),
+				proc.hmdQuat[qo + 1].toDouble(),
+				proc.hmdQuat[qo + 2].toDouble(),
+				proc.hmdQuat[qo + 3].toDouble(),
+				rH,
+				0,
+			)
+			val cand = IkMath.wrapRad(atan2(rH[2], rH[8]) - dpsi)
+			sinList[upCnt] = sin(cand)
+			cosList[upCnt] = cos(cand)
+			upCnt++
+		}
+		if (upCnt < 15) return stand.psiHmd0
+		val medS = IkMath.medianInPlace(sinList, upCnt)
+		val medC = IkMath.medianInPlace(cosList, upCnt)
+		return atan2(medS, medC)
+	}
+
+	private fun getRoleSphereScores(ctx: RoleVerificationContext, rch: Int, sideS: Int): DoubleArray {
+		val key = rch * 2 + sideS
+		val cached = ctx.sphereCache[key]
+		if (cached != null) return cached
+		val scores = DoubleArray(MAX_BODY_SLOTS)
+		val sub = ctx.ctrlSub[sideS]
+		if (sub == null) {
+			ctx.sphereCache[key] = scores
+			return scores
+		}
+		val proc = ctx.proc
+		val stand = ctx.stand
+		val v3 = ctx.v3
+		val ms = sub.size
+		val phiCh = IkMath.wrapRad(-ctx.hmdPsi[rch])
+		val psiB0 = computeRobustBodyHeadingForChest(ctx, rch, phiCh)
+		val ryLeft = DoubleArray(9)
+		val ryRight = DoubleArray(9)
+		IkMath.rotYMat3(phiCh, ryLeft, 0)
+		IkMath.rotYMat3(psiB0 - phiCh, ryRight, 0)
+		val signS = if (sideS == 0) -1.0 else 1.0
+		val dpSh = DoubleArray(ms * 3)
+		val rTmp = DoubleArray(9)
+		val rtTmp = DoubleArray(9)
+		val rChW = DoubleArray(9)
+		val qCh = proc.qFilt[rch]!!
+		val r0Ch = stand.rRaw0[rch]
+		val cpArr = proc.ctrlPos[sideS]!!
+		var muDpX = 0.0
+		var muDpY = 0.0
+		var muDpZ = 0.0
+		val nullD = DoubleArray(ms)
+		var nullSum = 0.0
+		for (t in 0 until ms) {
+			val f = sub[t]
+			val qo = f * 4
+			val po = f * 3
+			IkMath.quatToMat3(
+				proc.hmdQuat[qo].toDouble(),
+				proc.hmdQuat[qo + 1].toDouble(),
+				proc.hmdQuat[qo + 2].toDouble(),
+				proc.hmdQuat[qo + 3].toDouble(),
+				rTmp,
+				0,
+			)
+			IkMath.mat3MulVec(rTmp, 0, 0.0, -0.085, 0.11, v3, 0)
+			val pnx = proc.hmdPos[po + 0].toDouble() + v3[0]
+			val pny = proc.hmdPos[po + 1].toDouble() + v3[1]
+			val pnz = proc.hmdPos[po + 2].toDouble() + v3[2]
+
+			IkMath.quatToMat3(qCh[qo].toDouble(), qCh[qo + 1].toDouble(), qCh[qo + 2].toDouble(), qCh[qo + 3].toDouble(), rTmp, 0)
+			IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rtTmp, 0)
+			IkMath.mat3Mul(ryLeft, 0, rtTmp, 0, rTmp, 0)
+			IkMath.mat3Mul(rTmp, 0, ryRight, 0, rChW, 0)
+			val psx = pnx + 0.18 * signS * rChW[0] - 0.09 * rChW[1]
+			val psy = pny + 0.18 * signS * rChW[3] - 0.09 * rChW[4]
+			val psz = pnz + 0.18 * signS * rChW[6] - 0.09 * rChW[7]
+
+			val dpx = cpArr[po + 0].toDouble() - psx
+			val dpy = cpArr[po + 1].toDouble() - psy
+			val dpz = cpArr[po + 2].toDouble() - psz
+			dpSh[t * 3 + 0] = dpx
+			dpSh[t * 3 + 1] = dpy
+			dpSh[t * 3 + 2] = dpz
+			muDpX += dpx
+			muDpY += dpy
+			muDpZ += dpz
+			val dn = sqrt(dpx * dpx + dpy * dpy + dpz * dpz)
+			nullD[t] = dn
+			nullSum += dn
+		}
+		muDpX /= ms.toDouble()
+		muDpY /= ms.toDouble()
+		muDpZ /= ms.toDouble()
+		var dpVar = 0.0
+		for (t in 0 until ms) {
+			val dx = dpSh[t * 3 + 0] - muDpX
+			val dy = dpSh[t * 3 + 1] - muDpY
+			val dz = dpSh[t * 3 + 2] - muDpZ
+			dpVar += dx * dx + dy * dy + dz * dz
+		}
+		val dpStd = sqrt(dpVar / ms.toDouble())
+		val wSph = (dpStd * dpStd) / (dpStd * dpStd + 0.12 * 0.12)
+		val nullMu = nullSum / ms.toDouble()
+		var nullVar = 0.0
+		for (t in 0 until ms) {
+			val d = nullD[t] - nullMu
+			nullVar += d * d
+		}
+		val nullErr = sqrt(nullVar / ms.toDouble()) + 0.8 * (max(0.0, 0.22 - nullMu) + max(0.0, nullMu - 0.58))
+		val denom = max(nullErr, 0.05)
+
+		val uyK = DoubleArray(ms * 3)
+		val dists = DoubleArray(ms)
+		val sphCos24 = ctx.sphCos24
+		val sphSin24 = ctx.sphSin24
+		for (k in ctx.active) {
+			val qk = proc.qFilt[k]!!
+			val r0k = stand.rRaw0[k]
+			for (t in 0 until ms) {
+				val f = sub[t]
+				val qo = f * 4
+				IkMath.quatToMat3(qk[qo].toDouble(), qk[qo + 1].toDouble(), qk[qo + 2].toDouble(), qk[qo + 3].toDouble(), rTmp, 0)
+				IkMath.mat3MulTransB(rTmp, 0, r0k, 0, rtTmp, 0)
+				uyK[t * 3 + 0] = rtTmp[1]
+				uyK[t * 3 + 1] = rtTmp[4]
+				uyK[t * 3 + 2] = rtTmp[7]
+			}
+			var bestErr = Double.POSITIVE_INFINITY
+			for (g in 0 until 24) {
+				val cg = sphCos24[g]
+				val sg = sphSin24[g]
+				var sumD = 0.0
+				for (t in 0 until ms) {
+					val u0 = uyK[t * 3 + 0]
+					val u1 = uyK[t * 3 + 1]
+					val u2 = uyK[t * 3 + 2]
+					val vx = (cg * u0 + sg * u2) * (-0.30)
+					val vy = u1 * (-0.30)
+					val vz = (-sg * u0 + cg * u2) * (-0.30)
+					val ex = dpSh[t * 3 + 0] - vx
+					val ey = dpSh[t * 3 + 1] - vy
+					val ez = dpSh[t * 3 + 2] - vz
+					val dn = sqrt(ex * ex + ey * ey + ez * ez)
+					dists[t] = dn
+					sumD += dn
+				}
+				val muD = sumD / ms.toDouble()
+				var varD = 0.0
+				for (t in 0 until ms) {
+					val d = dists[t] - muD
+					varD += d * d
+				}
+				val pen = max(0.0, 0.22 - muD) + max(0.0, muD - 0.58)
+				val errG = sqrt(varD / ms.toDouble()) + 0.8 * pen
+				if (errG < bestErr) bestErr = errG
+			}
+			val relImp = ((bestErr - nullErr) / denom).coerceIn(-0.8, 0.4)
+			scores[k] = 1.0 * wSph * relImp
+		}
+		ctx.sphereCache[key] = scores
+		return scores
+	}
+
+	private fun scoreRoleAssignment(ctx: RoleVerificationContext, assign: IntArray): Double {
+		val activeSet = ctx.activeSet
+		val accelOk = ctx.accelOk
+		val rmsA = ctx.rmsA
+		val cAcc = ctx.cAcc
+		val cAng = ctx.cAng
+		val nres = ctx.nres
+		val quarantined = ctx.quarantined
+		val slotIsImu = ctx.proc.slotIsImu
+		val hasCtrl = ctx.hasCtrl
+		val ctrlObsW = ctx.ctrlObsW
+		val ctrlNres = ctx.ctrlNres
+		var total = 0.0
+		if (SLOT_CHEST in activeSet) {
+			val rc = assign[SLOT_CHEST]
+			val wHc = sqrt(cAcc[rc] * ctx.cAccHmd)
+			total += 1.8 * wHc * (ctx.hmdNres[rc] - NR_NULL_EDGE)
+			val ucY = ctx.hmdU[rc][1]
+			if (ucY < -0.06) {
+				total += 0.6 * wHc * cAng[rc] * (-ucY - 0.06)
+			}
+		}
+		for ((pSlot, cSlot) in ctx.treeEdges) {
+			val rp = assign[pSlot]
+			val rc = assign[cSlot]
+			val nr = nres[rp][rc]
+			val wAccPc = pairAccWeight(accelOk, rmsA, rp, rc)
+			val wAngPc = sqrt(cAng[rp] * cAng[rc])
+			val wE = if (pSlot == SLOT_CHEST || pSlot == SLOT_WAIST || pSlot == SLOT_HIP) 1.6 else 1.4
+			if ((quarantined[rp] || quarantined[rc]) && slotIsImu[rp] && slotIsImu[rc]) {
+				total -= 0.35 * wE * wAngPc
+			} else {
+				total += wE * wAccPc * (nr - NR_NULL_EDGE)
+			}
+			val up = ctx.pairUi[rp][rc]
+			val uc = ctx.pairUj[rp][rc]
+			if (cSlot != SLOT_L_UA && cSlot != SLOT_R_UA) {
+				val wVert = sqrt(wAccPc * wAngPc)
+				val vertSep = uc[1] - up[1]
+				if (vertSep < -0.02) total += 2.5 * wVert * (-vertSep - 0.02)
+				if (up[1] > 0.06) total += 1.5 * wVert * (up[1] - 0.06)
+				if (uc[1] < -0.06) total += 1.5 * wVert * (-uc[1] - 0.06)
+			}
+			if ((pSlot == SLOT_L_TH && cSlot == SLOT_L_SH) || (pSlot == SLOT_R_TH && cSlot == SLOT_R_SH)) {
+				val wHinge = if (ctx.blindMode || quarantined[rp] || quarantined[rc]) wAngPc else (wAngPc * wAccPc)
+				total += 0.6 * wHinge * (ctx.hingeMat[rp][rc] - NR_NULL_HINGE)
+			}
+		}
+		if (SLOT_L_TH in activeSet && SLOT_R_TH in activeSet && SLOT_L_SH in activeSet && SLOT_R_SH in activeSet) {
+			val rlt = assign[SLOT_L_TH]
+			val rrt = assign[SLOT_R_TH]
+			val rls = assign[SLOT_L_SH]
+			val rrs = assign[SLOT_R_SH]
+			val wLegSep = sqrt(pairAccWeight(accelOk, rmsA, rlt, rls) * pairAccWeight(accelOk, rmsA, rrt, rrs))
+			val sameLeg = nres[rlt][rls] + nres[rrt][rrs]
+			val crossLeg = nres[rlt][rrs] + nres[rrt][rls]
+			total += 0.8 * wLegSep * (sameLeg - crossLeg)
+		}
+		val rchCur = if (SLOT_CHEST in activeSet) assign[SLOT_CHEST] else -1
+		if (SLOT_L_UA in activeSet && hasCtrl[0]) {
+			val rl = assign[SLOT_L_UA]
+			total += 1.2 * ctrlObsW[rl][0] * (ctrlNres[rl][0] - NR_NULL_CTRL)
+			if (hasCtrl[1]) total -= 0.4 * ctrlObsW[rl][1] * (ctrlNres[rl][1] - NR_NULL_CTRL)
+			if (rchCur >= 0 && accelOk[rchCur]) total += getRoleSphereScores(ctx, rchCur, 0)[rl]
+		}
+		if (SLOT_R_UA in activeSet && hasCtrl[1]) {
+			val rr = assign[SLOT_R_UA]
+			total += 1.2 * ctrlObsW[rr][1] * (ctrlNres[rr][1] - NR_NULL_CTRL)
+			if (hasCtrl[0]) total -= 0.4 * ctrlObsW[rr][0] * (ctrlNres[rr][0] - NR_NULL_CTRL)
+			if (rchCur >= 0 && accelOk[rchCur]) total += getRoleSphereScores(ctx, rchCur, 1)[rr]
+		}
+		return total
+	}
+
+	// Signed bilateral L<->R leg chirality check (with WAIST/CHEST fallback if HIP accel is quarantined)
+	private fun computeRoleLrSigned(ctx: RoleVerificationContext, assign: IntArray): Double {
+		val activeSet = ctx.activeSet
+		if (SLOT_HIP !in activeSet || SLOT_CHEST !in activeSet || SLOT_L_TH !in activeSet || SLOT_R_TH !in activeSet) return 0.0
+		val accelOk = ctx.accelOk
+		val rhp = assign[SLOT_HIP]
+		val rch = assign[SLOT_CHEST]
+		val rlt = assign[SLOT_L_TH]
+		val rrt = assign[SLOT_R_TH]
+		if (!accelOk[rlt] || !accelOk[rrt] || !accelOk[rch]) return 0.0
+		val phiCh = IkMath.wrapRad(-ctx.hmdPsi[rch])
+		val pairPsi = ctx.pairPsi
+		val rRef: Int
+		val phiRef: Double
+		if (accelOk[rhp]) {
+			rRef = rhp
+			phiRef = if (SLOT_WAIST in activeSet && accelOk[assign[SLOT_WAIST]]) {
+				val rwa = assign[SLOT_WAIST]
+				IkMath.wrapRad(phiCh + pairPsi[rch][rwa] + pairPsi[rwa][rhp])
+			} else {
+				IkMath.wrapRad(phiCh + pairPsi[rch][rhp])
+			}
+		} else if (SLOT_WAIST in activeSet && accelOk[assign[SLOT_WAIST]]) {
+			val rwa = assign[SLOT_WAIST]
+			rRef = rwa
+			phiRef = IkMath.wrapRad(phiCh + pairPsi[rch][rwa])
+		} else {
+			rRef = rch
+			phiRef = phiCh
+		}
+		val uRefLt = ctx.pairUi[rRef][rlt]
+		val uRefRt = ctx.pairUi[rRef][rrt]
+		val psiBodyRob = computeRobustBodyHeadingForChest(ctx, rch, phiCh)
+		val rightX = cos(psiBodyRob)
+		val rightZ = -sin(psiBodyRob)
+		val dux = uRefRt[0] - uRefLt[0]
+		val duz = uRefRt[2] - uRefLt[2]
+		val cp = cos(phiRef)
+		val sp = sin(phiRef)
+		val duVrX = cp * dux + sp * duz
+		val duVrZ = -sp * dux + cp * duz
+		val cAng = ctx.cAng
+		val cAcc = ctx.cAcc
+		val prod = cAng[rRef] * min(cAng[rlt], cAng[rrt]) * cAcc[rRef] * min(cAcc[rlt], cAcc[rrt])
+		val wLrExc = sqrt(sqrt(max(0.0, prod)))
+		return (duVrX * rightX + duVrZ * rightZ) * wLrExc
+	}
+
+	private fun dfsRoleBnb(st: RoleBnbState, d: Int, accScore: Double) {
+		if (st.nodesVisited >= st.maxBnbNodes) return
+		st.nodesVisited++
+		if ((st.nodesVisited and 4095) == 0) st.pacer?.maybeYield(0L)
+
+		val ctx = st.ctx
+		val curAssign = st.curAssign
+		if (d == st.kOrd) {
+			if (accScore < st.bestScore - 1e-9) {
+				st.bestScore = accScore
+				st.bestAssign = curAssign.copyOf()
+				st.bestAgree = roleAgreeCount(ctx.active, ctx.idMap, curAssign)
+				if (st.bestScore < st.bnbCutoff) st.bnbCutoff = st.bestScore
+			} else if (abs(accScore - st.bestScore) <= 1e-9) {
+				val ag = roleAgreeCount(ctx.active, ctx.idMap, curAssign)
+				if (ag > st.bestAgree) {
+					st.bestScore = accScore
+					st.bestAssign = curAssign.copyOf()
+					st.bestAgree = ag
+				}
+			}
+			return
+		}
+
+		// Compute exact admissible lower bound for remaining depths j in d until kOrd
+		var remLb = 0.0
+		val parentDepth = st.parentDepth
+		val parentCanon = st.parentCanon
+		val minFromParent = st.minFromParent
+		val minNodeUnbound = st.minNodeUnbound
+		for (j in d until st.kOrd) {
+			val pj = parentDepth[j]
+			remLb += if (pj in 0 until d) minFromParent[j][curAssign[parentCanon[j]]] else minNodeUnbound[j]
+		}
+		if (st.hasLegSep && d <= st.dRsh) {
+			remLb += if (d <= st.dLsh) {
+				2.0 * st.minLegHalfLb
+			} else {
+				st.legHalfLb[curAssign[SLOT_L_TH] * MAX_BODY_SLOTS + curAssign[SLOT_L_SH]] + st.minLegHalfLb
+			}
+		}
+		if (accScore + remLb > st.bnbCutoff + 1e-9) return
+
+		val cSlot = st.order[d]
+		val pSlot = parentCanon[d]
+		val rp = if (pSlot >= 0) curAssign[pSlot] else -1
+		val sphSide = st.hasSphereSide[d]
+		val accelOk = ctx.accelOk
+		val sphScores = if (sphSide >= 0) {
+			val rch = curAssign[SLOT_CHEST]
+			if (rch >= 0 && accelOk[rch]) getRoleSphereScores(ctx, rch, sphSide) else null
+		} else {
+			null
+		}
+
+		val cands = st.candRaw[d]
+		val deltas = st.candDelta[d]
+		val unaryD = st.unaryCost[d]
+		val edgeD = st.edgeCost[d]
+		val slotIsImu = ctx.proc.slotIsImu
+		val rmsA = ctx.rmsA
+		val nres = ctx.nres
+		var nCands = 0
+		if (!slotIsImu[cSlot]) {
+			val r = cSlot
+			var delta = unaryD[r]
+			if (rp >= 0) delta += edgeD[rp * MAX_BODY_SLOTS + r]
+			if (sphScores != null) delta += sphScores[r]
+			if (st.hasLegSep && d == st.dRsh) {
+				val rlt = curAssign[SLOT_L_TH]
+				val rls = curAssign[SLOT_L_SH]
+				val rrt = curAssign[SLOT_R_TH]
+				val wLeg = sqrt(pairAccWeight(accelOk, rmsA, rlt, rls) * pairAccWeight(accelOk, rmsA, rrt, r))
+				delta += 0.8 * wLeg * ((nres[rlt][rls] + nres[rrt][r]) - (nres[rlt][r] + nres[rrt][rls]))
+			}
+			cands[0] = r
+			deltas[0] = delta
+			nCands = 1
+		} else {
+			val minRth = if (st.canBreakLegSym && d == st.dRth) curAssign[SLOT_L_TH] else -1
+			val activeImuSlots = st.activeImuSlots
+			val usedRaw = st.usedRaw
+			for (idx in activeImuSlots.indices) {
+				val r = activeImuSlots[idx]
+				if (usedRaw[r] || r < minRth) continue
+				var delta = unaryD[r]
+				if (rp >= 0) delta += edgeD[rp * MAX_BODY_SLOTS + r]
+				if (sphScores != null) delta += sphScores[r]
+				if (st.hasLegSep && d == st.dRsh) {
+					val rlt = curAssign[SLOT_L_TH]
+					val rls = curAssign[SLOT_L_SH]
+					val rrt = curAssign[SLOT_R_TH]
+					val wLeg = sqrt(pairAccWeight(accelOk, rmsA, rlt, rls) * pairAccWeight(accelOk, rmsA, rrt, r))
+					delta += 0.8 * wLeg * ((nres[rlt][rls] + nres[rrt][r]) - (nres[rlt][r] + nres[rrt][rls]))
+				}
+				cands[nCands] = r
+				deltas[nCands] = delta
+				nCands++
+			}
+			// Inline insertion sort cheapest-first (nCands <= 11, zero heap alloc)
+			for (i in 1 until nCands) {
+				val rKey = cands[i]
+				val dKey = deltas[i]
+				var j = i - 1
+				while (j >= 0 && deltas[j] > dKey) {
+					cands[j + 1] = cands[j]
+					deltas[j + 1] = deltas[j]
+					j--
+				}
+				cands[j + 1] = rKey
+				deltas[j + 1] = dKey
+			}
+		}
+
+		val isImuSlot = slotIsImu[cSlot]
+		val usedRaw = st.usedRaw
+		for (ci in 0 until nCands) {
+			val r = cands[ci]
+			curAssign[cSlot] = r
+			if (isImuSlot) usedRaw[r] = true
+			dfsRoleBnb(st, d + 1, accScore + deltas[ci])
+			if (isImuSlot) usedRaw[r] = false
+			if (st.nodesVisited >= st.maxBnbNodes) return
+		}
+	}
+
 	private fun runRoleTreeBranchAndBound(
-		slotIsImu: BooleanArray,
-		active: IntArray,
-		activeSet: Set<Int>,
-		treeEdges: List<Pair<Int, Int>>,
-		idMap: IntArray,
-		quarantined: BooleanArray,
-		accelOk: BooleanArray,
-		rmsA: DoubleArray,
-		cAcc: DoubleArray,
-		cAccHmd: Double,
-		cAng: DoubleArray,
-		hmdNres: DoubleArray,
-		hmdU: Array<DoubleArray>,
-		hasCtrl: BooleanArray,
-		ctrlObsW: Array<DoubleArray>,
-		ctrlNres: Array<DoubleArray>,
-		nres: Array<DoubleArray>,
-		pairUi: Array<Array<DoubleArray>>,
-		pairUj: Array<Array<DoubleArray>>,
-		hingeMat: Array<DoubleArray>,
-		blindMode: Boolean,
+		ctx: RoleVerificationContext,
 		userScore: Double,
 		idLrSigned: Double,
 		initBestAssign: IntArray,
 		initBestScore: Double,
 		initBestAgree: Int,
 		pacer: CooperativePacer?,
-		getSphereScores: (Int, Int) -> DoubleArray,
-	): Pair<IntArray, Double> {
-		fun agreeCount(a: IntArray): Int {
-			var cnt = 0
-			for (c in active) if (a[c] == idMap[c]) cnt++
-			return cnt
-		}
-
-		var bestAssign = initBestAssign
-		var bestScore = initBestScore
-		var bestAgree = initBestAgree
+	): RoleBnbState {
+		val slotIsImu = ctx.proc.slotIsImu
+		val active = ctx.active
+		val activeSet = ctx.activeSet
+		val idMap = ctx.idMap
+		val quarantined = ctx.quarantined
+		val accelOk = ctx.accelOk
+		val rmsA = ctx.rmsA
+		val cAcc = ctx.cAcc
+		val cAccHmd = ctx.cAccHmd
+		val cAng = ctx.cAng
+		val hmdNres = ctx.hmdNres
+		val hmdU = ctx.hmdU
+		val hasCtrl = ctx.hasCtrl
+		val ctrlObsW = ctx.ctrlObsW
+		val ctrlNres = ctx.ctrlNres
+		val nres = ctx.nres
+		val pairUi = ctx.pairUi
+		val pairUj = ctx.pairUj
+		val hingeMat = ctx.hingeMat
+		val blindMode = ctx.blindMode
 
 		// Exact Tree Branch-and-Bound over ALL active IMU permutations (arbitrary cross-region recovery, pinned opticals)
 		val canonicalTreeOrder = intArrayOf(
@@ -3729,7 +4015,7 @@ internal object UnifiedCalibrationSolver {
 		for (d in 0 until kOrd) posOf[order[d]] = d
 		val parentDepth = IntArray(kOrd) { -1 }
 		val parentCanon = IntArray(kOrd) { -1 }
-		for ((pSlot, cSlot) in treeEdges) {
+		for ((pSlot, cSlot) in ctx.treeEdges) {
 			val dc = posOf[cSlot]
 			val dp = posOf[pSlot]
 			if (dc >= 0 && dp in 0 until dc) {
@@ -3738,7 +4024,7 @@ internal object UnifiedCalibrationSolver {
 			}
 		}
 
-		// Precompute exact unary & tree-edge cost tables matching scoreAssignment bit-for-bit
+		// Precompute exact unary & tree-edge cost tables matching scoreRoleAssignment bit-for-bit
 		val unaryCost = Array(kOrd) { DoubleArray(MAX_BODY_SLOTS) }
 		val edgeCost = Array(kOrd) { DoubleArray(MAX_BODY_SLOTS * MAX_BODY_SLOTS) }
 		val hasSphereSide = IntArray(kOrd) { -1 }
@@ -3881,141 +4167,59 @@ internal object UnifiedCalibrationSolver {
 		}
 		val candRaw = Array(kOrd) { IntArray(MAX_BODY_SLOTS) }
 		val candDelta = Array(kOrd) { DoubleArray(MAX_BODY_SLOTS) }
-		var bnbCutoff = if (!blindMode && idLrSigned >= -0.12) min(bestScore, userScore - 0.64) else bestScore
-		var nodesVisited = 0
-		val maxBnbNodes = 150_000
+		val bnbCutoff = if (!blindMode && idLrSigned >= -0.12) min(initBestScore, userScore - 0.64) else initBestScore
 
-		fun dfsBnb(d: Int, accScore: Double) {
-			if (nodesVisited >= maxBnbNodes) return
-			nodesVisited++
-			if ((nodesVisited and 4095) == 0) pacer?.maybeYield(0L)
-
-			if (d == kOrd) {
-				if (accScore < bestScore - 1e-9) {
-					bestScore = accScore
-					bestAssign = curAssign.copyOf()
-					bestAgree = agreeCount(curAssign)
-					if (bestScore < bnbCutoff) bnbCutoff = bestScore
-				} else if (abs(accScore - bestScore) <= 1e-9) {
-					val ag = agreeCount(curAssign)
-					if (ag > bestAgree) {
-						bestScore = accScore
-						bestAssign = curAssign.copyOf()
-						bestAgree = ag
-					}
-				}
-				return
-			}
-
-			// Compute exact admissible lower bound for remaining depths j in d until kOrd
-			var remLb = 0.0
-			for (j in d until kOrd) {
-				val pj = parentDepth[j]
-				remLb += if (pj in 0 until d) minFromParent[j][curAssign[parentCanon[j]]] else minNodeUnbound[j]
-			}
-			if (hasLegSep && d <= dRsh) {
-				remLb += if (d <= dLsh) {
-					2.0 * minLegHalfLb
-				} else {
-					legHalfLb[curAssign[SLOT_L_TH] * MAX_BODY_SLOTS + curAssign[SLOT_L_SH]] + minLegHalfLb
-				}
-			}
-			if (accScore + remLb > bnbCutoff + 1e-9) return
-
-			val cSlot = order[d]
-			val pSlot = parentCanon[d]
-			val rp = if (pSlot >= 0) curAssign[pSlot] else -1
-			val sphSide = hasSphereSide[d]
-			val sphScores = if (sphSide >= 0) {
-				val rch = curAssign[SLOT_CHEST]
-				if (rch >= 0 && accelOk[rch]) getSphereScores(rch, sphSide) else null
-			} else {
-				null
-			}
-
-			val cands = candRaw[d]
-			val deltas = candDelta[d]
-			var nCands = 0
-			if (!slotIsImu[cSlot]) {
-				val r = cSlot
-				var delta = unaryCost[d][r]
-				if (rp >= 0) delta += edgeCost[d][rp * MAX_BODY_SLOTS + r]
-				if (sphScores != null) delta += sphScores[r]
-				if (hasLegSep && d == dRsh) {
-					val rlt = curAssign[SLOT_L_TH]
-					val rls = curAssign[SLOT_L_SH]
-					val rrt = curAssign[SLOT_R_TH]
-					val wLeg = sqrt(pairAccWeight(accelOk, rmsA, rlt, rls) * pairAccWeight(accelOk, rmsA, rrt, r))
-					delta += 0.8 * wLeg * ((nres[rlt][rls] + nres[rrt][r]) - (nres[rlt][r] + nres[rrt][rls]))
-				}
-				cands[0] = r
-				deltas[0] = delta
-				nCands = 1
-			} else {
-				val minRth = if (canBreakLegSym && d == dRth) curAssign[SLOT_L_TH] else -1
-				for (idx in activeImuSlots.indices) {
-					val r = activeImuSlots[idx]
-					if (usedRaw[r] || r < minRth) continue
-					var delta = unaryCost[d][r]
-					if (rp >= 0) delta += edgeCost[d][rp * MAX_BODY_SLOTS + r]
-					if (sphScores != null) delta += sphScores[r]
-					if (hasLegSep && d == dRsh) {
-						val rlt = curAssign[SLOT_L_TH]
-						val rls = curAssign[SLOT_L_SH]
-						val rrt = curAssign[SLOT_R_TH]
-						val wLeg = sqrt(pairAccWeight(accelOk, rmsA, rlt, rls) * pairAccWeight(accelOk, rmsA, rrt, r))
-						delta += 0.8 * wLeg * ((nres[rlt][rls] + nres[rrt][r]) - (nres[rlt][r] + nres[rrt][rls]))
-					}
-					cands[nCands] = r
-					deltas[nCands] = delta
-					nCands++
-				}
-				// Inline insertion sort cheapest-first (nCands <= 11, zero heap alloc)
-				for (i in 1 until nCands) {
-					val rKey = cands[i]
-					val dKey = deltas[i]
-					var j = i - 1
-					while (j >= 0 && deltas[j] > dKey) {
-						cands[j + 1] = cands[j]
-						deltas[j + 1] = deltas[j]
-						j--
-					}
-					cands[j + 1] = rKey
-					deltas[j + 1] = dKey
-				}
-			}
-
-			val isImuSlot = slotIsImu[cSlot]
-			for (ci in 0 until nCands) {
-				val r = cands[ci]
-				curAssign[cSlot] = r
-				if (isImuSlot) usedRaw[r] = true
-				dfsBnb(d + 1, accScore + deltas[ci])
-				if (isImuSlot) usedRaw[r] = false
-				if (nodesVisited >= maxBnbNodes) return
-			}
-		}
-
-		dfsBnb(0, 0.0)
-		return bestAssign to bestScore
+		val state = RoleBnbState(
+			ctx = ctx,
+			pacer = pacer,
+			order = order,
+			kOrd = kOrd,
+			parentDepth = parentDepth,
+			parentCanon = parentCanon,
+			unaryCost = unaryCost,
+			edgeCost = edgeCost,
+			hasSphereSide = hasSphereSide,
+			activeImuSlots = activeImuSlots,
+			minFromParent = minFromParent,
+			minNodeUnbound = minNodeUnbound,
+			hasLegSep = hasLegSep,
+			dLsh = dLsh,
+			dRth = dRth,
+			dRsh = dRsh,
+			legHalfLb = legHalfLb,
+			minLegHalfLb = minLegHalfLb,
+			canBreakLegSym = canBreakLegSym,
+			curAssign = curAssign,
+			usedRaw = usedRaw,
+			candRaw = candRaw,
+			candDelta = candDelta,
+			bestAssign = initBestAssign,
+			bestScore = initBestScore,
+			bestAgree = initBestAgree,
+			bnbCutoff = bnbCutoff,
+			nodesVisited = 0,
+			maxBnbNodes = 150_000,
+		)
+		dfsRoleBnb(state, 0, 0.0)
+		return state
 	}
 
 	private fun resolveRoleSymmetryAndBuildResult(
-		slotIsImu: BooleanArray,
-		active: IntArray,
-		activeSet: Set<Int>,
-		idMap: IntArray,
-		blindMode: Boolean,
+		ctx: RoleVerificationContext,
 		userScore: Double,
 		idLrSigned: Double,
 		initBestAssign: IntArray,
 		initBestScore: Double,
-		scoreAssignment: (IntArray) -> Double,
-		computeLrSigned: (IntArray) -> Double,
 	): RoleCheckResult {
+		val slotIsImu = ctx.proc.slotIsImu
+		val active = ctx.active
+		val activeSet = ctx.activeSet
+		val idMap = ctx.idMap
+		val blindMode = ctx.blindMode
+
 		var bestAssign = initBestAssign
 		var bestScore = initBestScore
-		var lrSignedM = computeLrSigned(bestAssign)
+		var lrSignedM = computeRoleLrSigned(ctx, bestAssign)
 
 		val hasLegSep = (SLOT_L_TH in activeSet && SLOT_R_TH in activeSet && SLOT_L_SH in activeSet && SLOT_R_SH in activeSet)
 		val hasBothImuFeet = (SLOT_L_FOOT in activeSet && SLOT_R_FOOT in activeSet && slotIsImu[SLOT_L_FOOT] && slotIsImu[SLOT_R_FOOT])
@@ -4042,7 +4246,7 @@ internal object UnifiedCalibrationSolver {
 				mirror[SLOT_L_FOOT] = bestAssign[SLOT_R_FOOT]
 				mirror[SLOT_R_FOOT] = bestAssign[SLOT_L_FOOT]
 			}
-			val scMirr = scoreAssignment(mirror)
+			val scMirr = scoreRoleAssignment(ctx, mirror)
 			val lrMirr = -lrSignedM
 			var agreeBest = (if (bLt == idMap[SLOT_L_TH]) 1 else 0) +
 				(if (bRt == idMap[SLOT_R_TH]) 1 else 0) +
@@ -4076,7 +4280,7 @@ internal object UnifiedCalibrationSolver {
 			val armMirr = bestAssign.copyOf()
 			armMirr[SLOT_L_UA] = bestAssign[SLOT_R_UA]
 			armMirr[SLOT_R_UA] = bestAssign[SLOT_L_UA]
-			val scArmMirr = scoreAssignment(armMirr)
+			val scArmMirr = scoreRoleAssignment(ctx, armMirr)
 			val agCur = (if (bestAssign[SLOT_L_UA] == idMap[SLOT_L_UA]) 1 else 0) + (if (bestAssign[SLOT_R_UA] == idMap[SLOT_R_UA]) 1 else 0)
 			val agMir = (if (armMirr[SLOT_L_UA] == idMap[SLOT_L_UA]) 1 else 0) + (if (armMirr[SLOT_R_UA] == idMap[SLOT_R_UA]) 1 else 0)
 			if (abs(scArmMirr - bestScore) < 0.10 && agMir > agCur) {
@@ -4088,7 +4292,7 @@ internal object UnifiedCalibrationSolver {
 			val ftMirr = bestAssign.copyOf()
 			ftMirr[SLOT_L_FOOT] = bestAssign[SLOT_R_FOOT]
 			ftMirr[SLOT_R_FOOT] = bestAssign[SLOT_L_FOOT]
-			val scFtMirr = scoreAssignment(ftMirr)
+			val scFtMirr = scoreRoleAssignment(ctx, ftMirr)
 			val agCur = (if (bestAssign[SLOT_L_FOOT] == idMap[SLOT_L_FOOT]) 1 else 0) + (if (bestAssign[SLOT_R_FOOT] == idMap[SLOT_R_FOOT]) 1 else 0)
 			val agMir = (if (ftMirr[SLOT_L_FOOT] == idMap[SLOT_L_FOOT]) 1 else 0) + (if (ftMirr[SLOT_R_FOOT] == idMap[SLOT_R_FOOT]) 1 else 0)
 			if (abs(scFtMirr - bestScore) < 0.10 && agMir > agCur) {
@@ -4116,8 +4320,8 @@ internal object UnifiedCalibrationSolver {
 				for (cyc in cycles) {
 					val rev = bestAssign.copyOf()
 					for (s in cyc) rev[s] = idMap[s]
-					val scRev = scoreAssignment(rev)
-					val lrRev = computeLrSigned(rev)
+					val scRev = scoreRoleAssignment(ctx, rev)
+					val lrRev = computeRoleLrSigned(ctx, rev)
 					val breaksLr = (lrSignedM > 0.12 && lrRev < -0.06)
 					if (!breaksLr && scRev - bestScore < 0.40) {
 						bestAssign = rev
@@ -5409,6 +5613,98 @@ internal object UnifiedCalibrationSolver {
 		return doubleArrayOf(r2, medAcc, grid36[bestG], avgPow)
 	}
 
+	private fun isS1AccelUsable(
+		proc: PreprocessedStream,
+		coresets: ChainCoresets,
+		activeSet: Set<Int>,
+		quarantined: BooleanArray,
+		k: Int,
+	): Boolean =
+		k in activeSet && proc.slotIsImu[k] && proc.slotHasAccel[k] && !quarantined[k] && coresets.aSvf[k] != null
+
+	private fun sliceSvfPreBreak(
+		coresets: ChainCoresets,
+		mS: Int,
+		mSPre: Int,
+		firstSpliceBreakS1: Double,
+		src: DoubleArray,
+		stride: Int,
+	): DoubleArray {
+		val out = DoubleArray(mSPre * stride)
+		var dst = 0
+		for (m in 0 until mS) {
+			if (coresets.svfT[m] < firstSpliceBreakS1) {
+				System.arraycopy(src, m * stride, out, dst * stride, stride)
+				dst++
+			}
+		}
+		return out
+	}
+
+	private fun computeSvfRelYaw(
+		proc: PreprocessedStream,
+		coresets: ChainCoresets,
+		activeSet: Set<Int>,
+		quarantined: BooleanArray,
+		firstSpliceBreakS1: Double,
+		usePreBreakSvf: Boolean,
+		mSPre: Int,
+		mS: Int,
+		phiInit: DoubleArray,
+		pfScratch: PairFitScratch,
+		parentK: Int,
+		childK: Int,
+		outPhiR2: DoubleArray,
+	) {
+		if (!isS1AccelUsable(proc, coresets, activeSet, quarantined, parentK) ||
+			!isS1AccelUsable(proc, coresets, activeSet, quarantined, childK) ||
+			mS < 6
+		) {
+			outPhiR2[0] = 0.0
+			outPhiR2[1] = 0.0
+			return
+		}
+		val mUse = if (usePreBreakSvf) mSPre else mS
+		val ap = if (usePreBreakSvf) {
+			sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[parentK]!!, 3)
+		} else {
+			coresets.aSvf[parentK]!!
+		}
+		val kp = if (usePreBreakSvf) {
+			sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[parentK]!!, 9)
+		} else {
+			coresets.ktSvf[parentK]!!
+		}
+		val ac = if (usePreBreakSvf) {
+			sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[childK]!!, 3)
+		} else {
+			coresets.aSvf[childK]!!
+		}
+		val kc = if (usePreBreakSvf) {
+			sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[childK]!!, 9)
+		} else {
+			coresets.ktSvf[childK]!!
+		}
+		val pf = pairAccelFitFast(ap, kp, ac, kc, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
+		var sp2 = 0.0
+		var sc2 = 0.0
+		for (i in 0 until mUse * 3) {
+			sp2 += ap[i] * ap[i]
+			sc2 += ac[i] * ac[i]
+		}
+		val avgPow = 0.5 * (sp2 + sc2) / mUse.toDouble()
+		val r2 = if (avgPow < 0.02) 0.0 else max(0.0, 1.0 - pf.err / (avgPow + 0.01))
+		outPhiR2[0] = IkMath.wrapRad(phiInit[parentK] + pf.psi)
+		outPhiR2[1] = r2
+	}
+
+	private fun buildS1VarProFac(mL: Int, w: DoubleArray, qSide: DoubleArray): TridiagVarPro {
+		val invSig2 = 1.0 / (0.020 * 0.020)
+		val lam = DoubleArray(mL) { w[it] * invSig2 }
+		val kap = DoubleArray(max(0, mL - 1)) { 1.0 / max(qSide[it], 1e-8) }
+		return TridiagVarPro.factor(lam, kap)
+	}
+
 	private fun initTorsoAzimuthS1(
 		proc: PreprocessedStream,
 		coresets: ChainCoresets,
@@ -5434,54 +5730,8 @@ internal object UnifiedCalibrationSolver {
 		yzBuf: DoubleArray,
 		pfScratch: PairFitScratch,
 		phiInit: DoubleArray,
+		svfOut: DoubleArray,
 	): DoubleArray {
-		fun isAccOk(k: Int): Boolean =
-			k in activeSet && proc.slotIsImu[k] && proc.slotHasAccel[k] && !quarantined[k] && coresets.aSvf[k] != null
-
-		fun relSvfPair(parentK: Int, childK: Int): Pair<Double, Double> {
-			if (!isAccOk(parentK) || !isAccOk(childK) || mS < 6) return 0.0 to 0.0
-			val mUse = if (usePreBreakSvf) mSPre else mS
-			val ap: DoubleArray
-			val kp: DoubleArray
-			val ac: DoubleArray
-			val kc: DoubleArray
-			if (usePreBreakSvf) {
-				ap = DoubleArray(mSPre * 3)
-				kp = DoubleArray(mSPre * 9)
-				ac = DoubleArray(mSPre * 3)
-				kc = DoubleArray(mSPre * 9)
-				val apSrc = coresets.aSvf[parentK]!!
-				val kpSrc = coresets.ktSvf[parentK]!!
-				val acSrc = coresets.aSvf[childK]!!
-				val kcSrc = coresets.ktSvf[childK]!!
-				var dst = 0
-				for (m in 0 until mS) {
-					if (coresets.svfT[m] < firstSpliceBreakS1) {
-						System.arraycopy(apSrc, m * 3, ap, dst * 3, 3)
-						System.arraycopy(kpSrc, m * 9, kp, dst * 9, 9)
-						System.arraycopy(acSrc, m * 3, ac, dst * 3, 3)
-						System.arraycopy(kcSrc, m * 9, kc, dst * 9, 9)
-						dst++
-					}
-				}
-			} else {
-				ap = coresets.aSvf[parentK]!!
-				kp = coresets.ktSvf[parentK]!!
-				ac = coresets.aSvf[childK]!!
-				kc = coresets.ktSvf[childK]!!
-			}
-			val pf = pairAccelFitFast(ap, kp, ac, kc, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
-			var sp2 = 0.0
-			var sc2 = 0.0
-			for (i in 0 until mUse * 3) {
-				sp2 += ap[i] * ap[i]
-				sc2 += ac[i] * ac[i]
-			}
-			val avgPow = 0.5 * (sp2 + sc2) / mUse.toDouble()
-			val r2 = if (avgPow < 0.02) 0.0 else max(0.0, 1.0 - pf.err / (avgPow + 0.01))
-			return IkMath.wrapRad(phiInit[parentK] + pf.psi) to r2
-		}
-
 		// 1. CHEST phi_CH (anchored by FK + HMD->CHEST zpSVF4 gated on avgPow >= 0.02 and R^2)
 		if (SLOT_CHEST in activeSet) {
 			val rtCh = coresets.rtLower[SLOT_CHEST]!!
@@ -5504,7 +5754,7 @@ internal object UnifiedCalibrationSolver {
 			val medFk = IkMath.medianSmall(cFk, 36) + 1e-6
 			var medAcc = 1.0
 			var wAccCh = 0.0
-			if (isAccOk(SLOT_CHEST) && mS >= 6) {
+			if (isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_CHEST) && mS >= 6) {
 				val chAccStats = evalHmdToSlotAccS1(
 					aNeckS,
 					coresets.aSvf[SLOT_CHEST]!!,
@@ -5554,9 +5804,18 @@ internal object UnifiedCalibrationSolver {
 
 		// 2. WAIST phi_WA (tilt-energy gated c_ori so calm sway noise never overrides zpSVF4)
 		if (SLOT_WAIST in activeSet) {
-			val (phiWaAcc, r2Wa) = if (isAccOk(SLOT_CHEST) && isAccOk(SLOT_WAIST)) {
-				relSvfPair(SLOT_CHEST, SLOT_WAIST)
-			} else if (isAccOk(SLOT_WAIST) && mS >= 6) {
+			val phiWaAcc: Double
+			val r2Wa: Double
+			if (isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_CHEST) &&
+				isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_WAIST)
+			) {
+				computeSvfRelYaw(
+					proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+					mSPre, mS, phiInit, pfScratch, SLOT_CHEST, SLOT_WAIST, svfOut,
+				)
+				phiWaAcc = svfOut[0]
+				r2Wa = svfOut[1]
+			} else if (isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_WAIST) && mS >= 6) {
 				val tmpAcc = DoubleArray(36)
 				val st = evalHmdToSlotAccS1(
 					aNeckS,
@@ -5568,9 +5827,11 @@ internal object UnifiedCalibrationSolver {
 					grid36,
 					tmpAcc,
 				)
-				st[2] to st[0]
+				phiWaAcc = st[2]
+				r2Wa = st[0]
 			} else {
-				0.0 to 0.0
+				phiWaAcc = 0.0
+				r2Wa = 0.0
 			}
 			val rtWa = coresets.rtLower[SLOT_WAIST]!!
 			val cOri = DoubleArray(36)
@@ -5622,9 +5883,18 @@ internal object UnifiedCalibrationSolver {
 		// 3. HIP phi_HIP (tilt-energy gated c_ori + strong parent/HMD zpSVF4 anchoring)
 		if (SLOT_HIP in activeSet) {
 			val parK = if (SLOT_WAIST in activeSet) SLOT_WAIST else SLOT_CHEST
-			val (phiHpAcc, r2Hp) = if (isAccOk(parK) && isAccOk(SLOT_HIP)) {
-				relSvfPair(parK, SLOT_HIP)
-			} else if (isAccOk(SLOT_HIP) && mS >= 6) {
+			val phiHpAcc: Double
+			val r2Hp: Double
+			if (isS1AccelUsable(proc, coresets, activeSet, quarantined, parK) &&
+				isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_HIP)
+			) {
+				computeSvfRelYaw(
+					proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+					mSPre, mS, phiInit, pfScratch, parK, SLOT_HIP, svfOut,
+				)
+				phiHpAcc = svfOut[0]
+				r2Hp = svfOut[1]
+			} else if (isS1AccelUsable(proc, coresets, activeSet, quarantined, SLOT_HIP) && mS >= 6) {
 				val tmpAcc = DoubleArray(36)
 				val st = evalHmdToSlotAccS1(
 					aNeckS,
@@ -5636,9 +5906,11 @@ internal object UnifiedCalibrationSolver {
 					grid36,
 					tmpAcc,
 				)
-				st[2] to st[0]
+				phiHpAcc = st[2]
+				r2Hp = st[0]
 			} else {
-				0.0 to 0.0
+				phiHpAcc = 0.0
+				r2Hp = 0.0
 			}
 			val rtHp = coresets.rtLower[SLOT_HIP]!!
 			val uyParW = DoubleArray(mL * 3)
@@ -5755,14 +6027,7 @@ internal object UnifiedCalibrationSolver {
 		}
 		val qAny = DoubleArray(max(0, mL - 1)) { m -> min(coresets.footQL[m], coresets.footQR[m]) }
 
-		fun buildVarProFac(w: DoubleArray, qSide: DoubleArray): TridiagVarPro {
-			val invSig2 = 1.0 / (0.020 * 0.020)
-			val lam = DoubleArray(mL) { w[it] * invSig2 }
-			val kap = DoubleArray(max(0, mL - 1)) { 1.0 / max(qSide[it], 1e-8) }
-			return TridiagVarPro.factor(lam, kap)
-		}
-
-		val facAny = buildVarProFac(wPlantedAny, qAny)
+		val facAny = buildS1VarProFac(mL, wPlantedAny, qAny)
 		val pxBuf = DoubleArray(mL)
 		val pzBuf = DoubleArray(mL)
 		val cxBuf = DoubleArray(mL)
@@ -5770,8 +6035,7 @@ internal object UnifiedCalibrationSolver {
 		val yxBuf = DoubleArray(mL)
 		val yzBuf = DoubleArray(mL)
 		val pfScratch = PairFitScratch()
-
-		fun accelUsable(k: Int): Boolean = k in activeSet && proc.slotIsImu[k] && proc.slotHasAccel[k] && !quarantined[k] && coresets.aSvf[k] != null
+		val svfOut = DoubleArray(2)
 
 		val firstSpliceBreakS1 = if (config.fixedBoneLengths && proc.spliceBreakTimes.isNotEmpty()) proc.spliceBreakTimes[0] else Double.POSITIVE_INFINITY
 		var mSPreTmp = 0
@@ -5780,37 +6044,6 @@ internal object UnifiedCalibrationSolver {
 		}
 		val mSPre = mSPreTmp
 		val usePreBreakSvf = firstSpliceBreakS1.isFinite() && mSPre >= 6
-
-		fun sliceSvfPreBreak(src: DoubleArray, stride: Int): DoubleArray {
-			val out = DoubleArray(mSPre * stride)
-			var dst = 0
-			for (m in 0 until mS) {
-				if (coresets.svfT[m] < firstSpliceBreakS1) {
-					System.arraycopy(src, m * stride, out, dst * stride, stride)
-					dst++
-				}
-			}
-			return out
-		}
-
-		fun svfRelYaw(parentK: Int, childK: Int): Pair<Double, Double> {
-			if (!accelUsable(parentK) || !accelUsable(childK) || mS < 6) return 0.0 to 0.0
-			val ap = if (usePreBreakSvf) sliceSvfPreBreak(coresets.aSvf[parentK]!!, 3) else coresets.aSvf[parentK]!!
-			val kp = if (usePreBreakSvf) sliceSvfPreBreak(coresets.ktSvf[parentK]!!, 9) else coresets.ktSvf[parentK]!!
-			val ac = if (usePreBreakSvf) sliceSvfPreBreak(coresets.aSvf[childK]!!, 3) else coresets.aSvf[childK]!!
-			val kc = if (usePreBreakSvf) sliceSvfPreBreak(coresets.ktSvf[childK]!!, 9) else coresets.ktSvf[childK]!!
-			val mUse = if (usePreBreakSvf) mSPre else mS
-			val pf = pairAccelFitFast(ap, kp, ac, kc, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
-			var sp2 = 0.0
-			var sc2 = 0.0
-			for (i in 0 until mUse * 3) {
-				sp2 += ap[i] * ap[i]
-				sc2 += ac[i] * ac[i]
-			}
-			val avgPow = 0.5 * (sp2 + sc2) / mUse.toDouble()
-			val r2 = if (avgPow < 0.02) 0.0 else max(0.0, 1.0 - pf.err / (avgPow + 0.01))
-			return IkMath.wrapRad(phiInit[parentK] + pf.psi) to r2
-		}
 
 		// 1-3. CHEST, WAIST, HIP azimuth init (tilt-energy gated c_ori + HMD/parent zpSVF4 anchoring)
 		val uyChW = initTorsoAzimuthS1(
@@ -5838,6 +6071,7 @@ internal object UnifiedCalibrationSolver {
 			yzBuf = yzBuf,
 			pfScratch = pfScratch,
 			phiInit = phiInit,
+			svfOut = svfOut,
 		)
 
 		// Compute estimated p_hip trajectory on lower balls
@@ -5889,19 +6123,21 @@ internal object UnifiedCalibrationSolver {
 		}
 
 		// 4. LEGS: Exact 24x24 Joint Planted-Foot FK + zpSVF4 + Knee-Forward Sign Global Search
-		val legPairs = arrayOf(SLOT_L_TH to SLOT_L_SH, SLOT_R_TH to SLOT_R_SH)
+		val legThSlots = intArrayOf(SLOT_L_TH, SLOT_R_TH)
+		val legShSlots = intArrayOf(SLOT_L_SH, SLOT_R_SH)
 		val vThX = Array(24) { DoubleArray(mL) }
 		val vThZ = Array(24) { DoubleArray(mL) }
 		val vShX = Array(24) { DoubleArray(mL) }
 		val vShZ = Array(24) { DoubleArray(mL) }
 		val costFk2d = DoubleArray(24 * 24)
 		for (sideIdx in 0 until 2) {
-			val (thK, shK) = legPairs[sideIdx]
+			val thK = legThSlots[sideIdx]
+			val shK = legShSlots[sideIdx]
 			if (thK !in activeSet || shK !in activeSet) continue
 			val spSide = if (sideIdx == 0) coresets.lowerSpL else coresets.lowerSpR
 			val qSide = if (sideIdx == 0) coresets.footQL else coresets.footQR
 			val wS = DoubleArray(mL) { coresets.lowerW[it] * spSide[it] }
-			val facSide = buildVarProFac(wS, qSide)
+			val facSide = buildS1VarProFac(mL, wS, qSide)
 			val rtTh = coresets.rtLower[thK]!!
 			val rtSh = coresets.rtLower[shK]!!
 			for (g in 0 until 24) {
@@ -5941,14 +6177,45 @@ internal object UnifiedCalibrationSolver {
 			val medFk = IkMath.medianSmall(costFk2d, 576)
 			val denomFk = (medFk - minFk) + 1e-6
 
-			val (phiThAcc, r2Ht) = if (SLOT_HIP in activeSet) svfRelYaw(SLOT_HIP, thK) else (0.0 to 0.0)
+			val phiThAcc: Double
+			val r2Ht: Double
+			if (SLOT_HIP in activeSet) {
+				computeSvfRelYaw(
+					proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+					mSPre, mS, phiInit, pfScratch, SLOT_HIP, thK, svfOut,
+				)
+				phiThAcc = svfOut[0]
+				r2Ht = svfOut[1]
+			} else {
+				phiThAcc = 0.0
+				r2Ht = 0.0
+			}
 			var psiTs = 0.0
 			var r2Ts = 0.0
-			if (accelUsable(thK) && accelUsable(shK) && mS >= 6) {
-				val a1 = if (usePreBreakSvf) sliceSvfPreBreak(coresets.aSvf[thK]!!, 3) else coresets.aSvf[thK]!!
-				val k1 = if (usePreBreakSvf) sliceSvfPreBreak(coresets.ktSvf[thK]!!, 9) else coresets.ktSvf[thK]!!
-				val a2 = if (usePreBreakSvf) sliceSvfPreBreak(coresets.aSvf[shK]!!, 3) else coresets.aSvf[shK]!!
-				val k2 = if (usePreBreakSvf) sliceSvfPreBreak(coresets.ktSvf[shK]!!, 9) else coresets.ktSvf[shK]!!
+			if (isS1AccelUsable(proc, coresets, activeSet, quarantined, thK) &&
+				isS1AccelUsable(proc, coresets, activeSet, quarantined, shK) &&
+				mS >= 6
+			) {
+				val a1 = if (usePreBreakSvf) {
+					sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[thK]!!, 3)
+				} else {
+					coresets.aSvf[thK]!!
+				}
+				val k1 = if (usePreBreakSvf) {
+					sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[thK]!!, 9)
+				} else {
+					coresets.ktSvf[thK]!!
+				}
+				val a2 = if (usePreBreakSvf) {
+					sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[shK]!!, 3)
+				} else {
+					coresets.aSvf[shK]!!
+				}
+				val k2 = if (usePreBreakSvf) {
+					sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[shK]!!, 9)
+				} else {
+					coresets.ktSvf[shK]!!
+				}
 				val mUse = if (usePreBreakSvf) mSPre else mS
 				val pf = pairAccelFitFast(a1, k1, a2, k2, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
 				psiTs = pf.psi
@@ -5992,10 +6259,25 @@ internal object UnifiedCalibrationSolver {
 		}
 
 		// 5. Optional FEET (8T / 11T): 36-pt S^1 search combining zpSVF4 + shin angular-velocity sagittal alignment
-		val footPairs = arrayOf(SLOT_L_SH to SLOT_L_FOOT, SLOT_R_SH to SLOT_R_FOOT)
-		for ((shK, ftK) in footPairs) {
+		val footShSlots = intArrayOf(SLOT_L_SH, SLOT_R_SH)
+		val footFtSlots = intArrayOf(SLOT_L_FOOT, SLOT_R_FOOT)
+		for (sideIdx in 0 until 2) {
+			val shK = footShSlots[sideIdx]
+			val ftK = footFtSlots[sideIdx]
 			if (ftK !in activeSet) continue
-			val (phiFtAcc, r2Ft) = if (shK in activeSet) svfRelYaw(shK, ftK) else (0.0 to 0.0)
+			val phiFtAcc: Double
+			val r2Ft: Double
+			if (shK in activeSet) {
+				computeSvfRelYaw(
+					proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+					mSPre, mS, phiInit, pfScratch, shK, ftK, svfOut,
+				)
+				phiFtAcc = svfOut[0]
+				r2Ft = svfOut[1]
+			} else {
+				phiFtAcc = 0.0
+				r2Ft = 0.0
+			}
 			if (shK in activeSet) {
 				val wSh = coresets.wLower[shK]!!
 				val wFt = coresets.wLower[ftK]!!
@@ -6049,8 +6331,14 @@ internal object UnifiedCalibrationSolver {
 
 		// 7. UPPER ARMS: Exact 36-pt Forearm-Sphere Closure + 36-pt Bent-Elbow Humeral Roll (or SVF fallback)
 		initUpperArmAzimuths(
+			proc = proc,
 			coresets = coresets,
 			activeSet = activeSet,
+			quarantined = quarantined,
+			firstSpliceBreakS1 = firstSpliceBreakS1,
+			usePreBreakSvf = usePreBreakSvf,
+			mSPre = mSPre,
+			mS = mS,
 			grid36 = grid36,
 			psiBody0 = psiBody0,
 			phiInit = phiInit,
@@ -6060,7 +6348,8 @@ internal object UnifiedCalibrationSolver {
 			wShN = wShN,
 			dShN = dShN,
 			lUaN = lUaN,
-			svfRelYaw = { p, c -> svfRelYaw(p, c) },
+			pfScratch = pfScratch,
+			svfOut = svfOut,
 		)
 
 		// 8. Zero-phase 1.0 Hz Crit2 dimensionless knee-flexion damper gain on full stream
@@ -6392,8 +6681,14 @@ internal object UnifiedCalibrationSolver {
 	}
 
 	private fun initUpperArmAzimuths(
+		proc: PreprocessedStream,
 		coresets: ChainCoresets,
 		activeSet: Set<Int>,
+		quarantined: BooleanArray,
+		firstSpliceBreakS1: Double,
+		usePreBreakSvf: Boolean,
+		mSPre: Int,
+		mS: Int,
 		grid36: DoubleArray,
 		psiBody0: Double,
 		phiInit: DoubleArray,
@@ -6403,7 +6698,8 @@ internal object UnifiedCalibrationSolver {
 		wShN: Double,
 		dShN: Double,
 		lUaN: Double,
-		svfRelYaw: (Int, Int) -> Pair<Double, Double>,
+		pfScratch: PairFitScratch,
+		svfOut: DoubleArray,
 	) {
 		val armBySide = arrayOfNulls<ArmCoresetData>(2)
 		for (ad in coresets.arms) armBySide[ad.side] = ad
@@ -6538,7 +6834,11 @@ internal object UnifiedCalibrationSolver {
 					dyInit[uaK] = bestDy
 				}
 			} else if (SLOT_CHEST in activeSet) {
-				phiInit[uaK] = svfRelYaw(SLOT_CHEST, uaK).first
+				computeSvfRelYaw(
+					proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+					mSPre, mS, phiInit, pfScratch, SLOT_CHEST, uaK, svfOut,
+				)
+				phiInit[uaK] = svfOut[0]
 			}
 		}
 	}
@@ -6670,12 +6970,12 @@ internal object UnifiedCalibrationSolver {
 		if (coresets.arms.isEmpty()) return
 
 		val bonesN = config.initialBoneLengthsM
-		val lHeadN = bonesN.getOrElse(BONE_HEAD) { 0.10 }
-		val lNeckN = bonesN.getOrElse(BONE_NECK) { 0.10 }
-		val wShN = bonesN.getOrElse(BONE_SHOULDERS_WIDTH) { 0.35 }
-		val dShN = bonesN.getOrElse(BONE_SHOULDERS_DISTANCE) { 0.08 }
-		val lUaN = bonesN.getOrElse(BONE_UPPER_ARM) { 0.26 }.coerceIn(0.16, 0.44)
-		val lLaN = bonesN.getOrElse(BONE_LOWER_ARM) { 0.26 }.coerceIn(0.16, 0.44)
+		val lHeadN = finiteBone(bonesN, BONE_HEAD, 0.10)
+		val lNeckN = finiteBone(bonesN, BONE_NECK, 0.10)
+		val wShN = finiteBone(bonesN, BONE_SHOULDERS_WIDTH, 0.35)
+		val dShN = finiteBone(bonesN, BONE_SHOULDERS_DISTANCE, 0.08)
+		val lUaN = finiteBone(bonesN, BONE_UPPER_ARM, 0.26).coerceIn(0.16, 0.44)
+		val lLaN = finiteBone(bonesN, BONE_LOWER_ARM, 0.26).coerceIn(0.16, 0.44)
 		val hY = config.handOffsetY
 		val hZ = config.handOffsetZ
 		if (abs(hZ) <= 1e-6 && abs(hY) <= 1e-6) {
@@ -12471,7 +12771,7 @@ internal object UnifiedCalibrationSolver {
 	// -----------------------------------------------------------------------
 
 	private fun buildFallbackResult(config: SolveConfig, kSlots: Int, msg: String): SolveResult {
-		val bones = DoubleArray(NUM_BONES) { config.initialBoneLengthsM.getOrElse(it) { 0.1 } }
+		val bones = DoubleArray(NUM_BONES) { finiteBone(config.initialBoneLengthsM, it, 0.1) }
 		val eye = bones[BONE_NECK] +
 			bones[BONE_UPPER_CHEST] +
 			bones[BONE_CHEST] +
@@ -12661,11 +12961,11 @@ internal object UnifiedCalibrationSolver {
 			}
 			val lrSnr = abs(roleCheck.lrSignedM) / 0.004
 			val armSummary = if (armsSolved) {
-				"Arms solved (${coresets.arms.size} side(s), RMS ${"%.2f".format(mapOut.armRmsCm)} cm)"
+				"Arms solved (${coresets.arms.size} side(s), RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
 			} else if (coresets.arms.isEmpty()) {
 				"No active arm controllers"
 			} else {
-				"Arm motion insufficient for confident length solve (RMS ${"%.2f".format(mapOut.armRmsCm)} cm)"
+				"Arm motion insufficient for confident length solve (RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
 			}
 
 			return SolveResult(

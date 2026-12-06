@@ -1524,5 +1524,62 @@ class UnifiedCalibrationSolverTest {
 		)
 		assertTrue(resCalFixed.solved, "CALIBRATED fixed-bone solve with badBones failed: ${resCalFixed.message}")
 		assertTrue(resCalFixed.yFloorM.isFinite())
+
+		// 4. Arm wrist-target resolver + fallback path with NaN/Inf across arm/head/neck/shoulder bones
+		val badArmBones = badBones.copyOf()
+		badArmBones[BONE_NECK] = Double.NEGATIVE_INFINITY
+		badArmBones[BONE_SHOULDERS_DISTANCE] = Double.NaN
+		badArmBones[BONE_UPPER_ARM] = Double.NaN
+		badArmBones[BONE_LOWER_ARM] = Double.POSITIVE_INFINITY
+		val resArmBad = UnifiedCalibrationSolver.solve(
+			syn.input,
+			SolveConfig(
+				fixedBoneLengths = false,
+				initialBoneLengthsM = badArmBones,
+				handOffsetY = 0.035,
+				handOffsetZ = 0.130,
+				priorStatus = PhysicsProportionsCalibrator.ProportionsStatus.RAW_DEFAULT,
+			),
+		)
+		assertTrue(resArmBad.solved, "Arm-controller solve with NaN/Inf arm bones failed: ${resArmBad.message}")
+		assertTrue(resArmBad.armRmsCm.isFinite(), "armRmsCm must be finite")
+		for (j in 0 until NUM_BONES) {
+			assertTrue(resArmBad.boneLengthsM[j].isFinite(), "Arm-bad solved bone $j must be finite")
+		}
+		for (k in 0 until MAX_BODY_SLOTS) {
+			assertTrue(resArmBad.phiWorldRad[k].isFinite(), "phiWorldRad[$k] must be finite")
+			assertTrue(resArmBad.stanceDyRad[k].isFinite(), "stanceDyRad[$k] must be finite")
+		}
+
+		// 5. Fallback path (too-short capture) must sanitize NaN/Inf initialBoneLengthsM (zero NaN outputs)
+		val shortInput = CaptureInput(
+			nFrames = 2,
+			kSlots = MAX_BODY_SLOTS,
+			tSec = doubleArrayOf(0.0, 0.02),
+			hmdPos = FloatArray(6),
+			hmdRot = FloatArray(8) { if (it % 4 == 3) 1f else 0f },
+			connMask = IntArray(2),
+			freshMask = IntArray(2),
+			connPerSlot = null,
+			freshPerSlot = null,
+			qRaw = FloatArray(2 * MAX_BODY_SLOTS * 4),
+			aRaw = FloatArray(2 * MAX_BODY_SLOTS * 3),
+			hasHandL = null,
+			handPosL = null,
+			hasHandR = null,
+			handPosR = null,
+			isImu = BooleanArray(MAX_BODY_SLOTS) { true },
+			hasAcceleration = BooleanArray(MAX_BODY_SLOTS) { true },
+		)
+		val resFallback = UnifiedCalibrationSolver.solve(
+			shortInput,
+			SolveConfig(fixedBoneLengths = false, initialBoneLengthsM = badArmBones),
+		)
+		assertFalse(resFallback.solved, "Too-short capture must return fallback result")
+		for (j in 0 until NUM_BONES) {
+			assertTrue(resFallback.boneLengthsM[j].isFinite(), "Fallback bone $j must be finite")
+		}
+		assertTrue(resFallback.eyeHeightM.isFinite(), "Fallback eyeHeightM must be finite")
+		assertTrue(resFallback.estimatedFullHeightM.isFinite(), "Fallback estimatedFullHeightM must be finite")
 	}
 }
