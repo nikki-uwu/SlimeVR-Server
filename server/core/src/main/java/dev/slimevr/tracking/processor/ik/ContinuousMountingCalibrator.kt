@@ -589,9 +589,6 @@ class ContinuousMountingCalibrator {
 				alignExtraBodyImuTracker(skeleton.leftHandTracker, headNowRef)
 				alignExtraBodyImuTracker(skeleton.rightHandTracker, headNowRef)
 
-				if (!skeleton.localizer.getEnabled()) {
-					skeleton.legTweaks.resetFloorLevel()
-				}
 				skeleton.legTweaks.resetBuffer()
 				skeleton.localizer.reset()
 				skeleton.highRateRecorder.onResetEvent("mounting", resetSource)
