@@ -2037,12 +2037,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		writeCommitSeq.set(seq + 1L)
 	}
 
-	@Volatile internal var opticalTask: Runnable? = null
-
-	internal fun wakeOpticalWorker() {
-		LockSupport.unpark(workerThread)
-	}
-
 	private fun workerLoop() {
 		try {
 			while (!workerStopRequested.get()) {
@@ -2052,7 +2046,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					// Runs BackgroundReferenceEstimator under OS EcoQoS / SCHED_IDLE / IDLE priority
 					IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER)
 				}
-				opticalTask?.run()
 				if (!workerWakePending.compareAndSet(true, false)) {
 					LockSupport.parkNanos(200_000_000L)
 					continue
@@ -9536,20 +9529,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	fun armEpoch(): Long = solveEpoch.get()
-
-	/** Latest committed signal-health bits for relative transport, read on the ingest thread. */
-	fun armHealthMask(): Int {
-		val a = arena ?: return -1
-		val seq = writeCommitSeq.get()
-		if (seq <= validFloorSeq.get() || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) return -1
-		val flags = a.ringFlags[ringIdx(seq - 1)]
-		val common = RFLAG_NAT_OK or (1 shl 2)
-		if ((flags and common) != common || (flags and (RFLAG_PAUSE or RFLAG_BAD_BASE or RFLAG_DISCONT)) != 0) return -1
-		val left = (1 shl 7) or RFLAG_LHAND_OK or RFLAG_HAS_L_ARM
-		val right = (1 shl 8) or RFLAG_RHAND_OK or RFLAG_HAS_R_ARM
-		return (if ((flags and left) == left && (flags and RFLAG_LHAND_FROZEN) == 0) 1 else 0) or
-			(if ((flags and right) == right && (flags and RFLAG_RHAND_FROZEN) == 0) 2 else 0)
-	}
 
 	fun getCurrentRc(): Int = currentRc
 

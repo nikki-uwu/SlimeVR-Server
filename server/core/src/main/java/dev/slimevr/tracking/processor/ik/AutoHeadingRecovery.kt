@@ -2581,7 +2581,7 @@ class AutoHeadingRecovery(
 		wasInSeatedMode = inSeatedMode
 	}
 
-	internal var opticalOwner: IkHeadingManager? = null
+	internal var backgroundRefEstimator: BackgroundReferenceEstimator? = null
 
 	/**
 	 * Called from 200 Hz `HumanSkeleton.updatePose()` BEFORE any AutoHeading yaw is applied
@@ -2589,7 +2589,10 @@ class AutoHeadingRecovery(
 	 * 3D PCB drift estimation, and advances smooth <= 0.5 deg/s MHE.
 	 */
 	fun ingestPreHeadingFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
-		opticalOwner?.snapshotArmHeadingForBackground()
+		val bg = backgroundRefEstimator
+		if (bg != null && bg.enabled && enabled) {
+			bg.setAppliedArmHeading(getAppliedYawDeg(IkDefaults.IMU_L_UA), getAppliedYawDeg(IkDefaults.IMU_R_UA))
+		}
 		if (!enabled || pausedForTracking || skeleton.getPauseTracking()) {
 			liveUprightNow = false
 			bgFusionActive = false
@@ -4908,28 +4911,6 @@ class AutoHeadingRecovery(
 		dtS: Double,
 		expectedRc: Int = currentRc,
 	): Boolean {
-		val owner = opticalOwner
-		return if (owner != null) {
-			owner.fuseOpticalArms(bgRes, nowSec, dtS, expectedRc)
-		} else {
-			stepOpticalBackgroundHeadingFusion(bgRes, nowSec, dtS, null, nowSec, 0, bgRes?.armSolveEpoch ?: Long.MIN_VALUE, expectedRc)
-		}
-	}
-
-	/** Same actuator and slew limiter. The optional worker result can substitute
-	 * only the two arm target/precision diagonals; the raw publication stays intact.
-	 */
-	@JvmOverloads
-	fun stepOpticalBackgroundHeadingFusion(
-		bgRes: BackgroundReferenceEstimator.BackgroundReferenceResult?,
-		nowSec: Double,
-		dtS: Double,
-		optical: OpticalArmTargets?,
-		observationNowS: Double,
-		healthMask: Int,
-		epoch: Long,
-		expectedRc: Int = currentRc,
-	): Boolean {
 		if (bgRes == null || !bgRes.valid || !nowSec.isFinite() || !dtS.isFinite() || dtS <= 0.0) {
 			deactivateBgFusionOnHold()
 			return false
@@ -4978,19 +4959,10 @@ class AutoHeadingRecovery(
 		// Independent per-arm VR controller gate: enforces posture-upright HOLD (KPI-7 non_upright_hold)
 		// while decoupled from svfBandOk, bgSidewaysGazeActive, lastUprightFrac, and minEigBg[6,7].
 		val curChApp = appliedYawDeg[IkDefaults.IMU_CHEST]
-		val selected = optical?.select(observationNowS, epoch, healthMask, bgRes.solveSeq) ?: 0
-		val mask = bgRes.armCtrlActiveMask or selected
-		val held = if (bgRes.armSolveEpoch == epoch) bgRes.armGuardHeldMask else 0
-		val leftYaw = when {
-			selected and 1 != 0 -> optical!!.heading[0]
-			held and 1 != 0 -> bgRes.armGuardHeldYawDeg
-			else -> bgRes.psiBgDeg[IkDefaults.IMU_L_UA]
-		}
-		val rightYaw = when {
-			selected and 2 != 0 -> optical!!.heading[1]
-			held and 2 != 0 -> bgRes.armGuardHeldYawDeg
-			else -> bgRes.psiBgDeg[IkDefaults.IMU_R_UA]
-		}
+		val armEpoch = backgroundRefEstimator?.armEpoch() ?: bgRes.armSolveEpoch
+		val held = if (bgRes.armSolveEpoch == armEpoch) bgRes.armGuardHeldMask else 0
+		val leftYaw = if ((held and 1) != 0) bgRes.armGuardHeldYawDeg else bgRes.psiBgDeg[IkDefaults.IMU_L_UA]
+		val rightYaw = if ((held and 2) != 0) bgRes.armGuardHeldYawDeg else bgRes.psiBgDeg[IkDefaults.IMU_R_UA]
 		val chestReady = bgRes.obsState[IkDefaults.IMU_CHEST] != BackgroundReferenceEstimator.OBS_UNOBSERVABLE &&
 			psiCh.isFinite() &&
 			bgRes.sigmaBgDeg[IkDefaults.IMU_CHEST].isFinite() &&
@@ -5005,31 +4977,19 @@ class AutoHeadingRecovery(
 			liveUprightNow &&
 			(bodyNonUprightAccumS == 0.0) &&
 			!recentPostureHold &&
-			!coup.pausedPosture
-		val gapMask = if (selected != 0 &&
-			bgRes.obsState[IkDefaults.IMU_CHEST] == BackgroundReferenceEstimator.OBS_UNOBSERVABLE &&
-			optical!!.permitsChestGap(observationNowS, curChApp)
-		) {
-			val anchored = synchronized(applyStateLock) {
-				(if (armCtrlAnchored[0]) 1 else 0) or (if (armCtrlAnchored[1]) 2 else 0)
-			}
-			selected and bgRes.armCtrlActiveMask.inv() and anchored
-		} else {
-			0
-		}
-		val lArmDiag = if (selected and 1 != 0) optical!!.precision[0] else bgRes.lsPub9x9[IkDefaults.IMU_L_UA * NUM_IMUS + IkDefaults.IMU_L_UA]
-		val rArmDiag = if (selected and 2 != 0) optical!!.precision[1] else bgRes.lsPub9x9[IkDefaults.IMU_R_UA * NUM_IMUS + IkDefaults.IMU_R_UA]
+			!coup.pausedPosture &&
+			chestReady
+		val lArmDiag = bgRes.lsPub9x9[IkDefaults.IMU_L_UA * NUM_IMUS + IkDefaults.IMU_L_UA]
+		val rArmDiag = bgRes.lsPub9x9[IkDefaults.IMU_R_UA * NUM_IMUS + IkDefaults.IMU_R_UA]
 		val armCtrlLNow = armCtrlGlobalOk &&
-			(chestReady || gapMask and 1 != 0) &&
 			hasLeftArm &&
-			((mask and 1) != 0) &&
+			((bgRes.armCtrlActiveMask and 1) != 0) &&
 			leftYaw.isFinite() &&
 			lArmDiag.isFinite() &&
 			lArmDiag > 1e-6
 		val armCtrlRNow = armCtrlGlobalOk &&
-			(chestReady || gapMask and 2 != 0) &&
 			hasRightArm &&
-			((mask and 2) != 0) &&
+			((bgRes.armCtrlActiveMask and 2) != 0) &&
 			rightYaw.isFinite() &&
 			rArmDiag.isFinite() &&
 			rArmDiag > 1e-6
@@ -5144,8 +5104,6 @@ class AutoHeadingRecovery(
 					for (j in 0 until NUM_IMUS) {
 						if (!bgAnchored[j] || ((i >= 7 || j >= 7) && i != j)) {
 							bgLsMasked[iOff + j] = 0.0
-						} else if (i == j && i >= 7) {
-							bgLsMasked[iOff + j] = if (i == 7) lArmDiag else rArmDiag
 						} else {
 							val v1 = bgRes.lsPub9x9[iOff + j]
 							val v2 = bgRes.lsPub9x9[j * NUM_IMUS + i]

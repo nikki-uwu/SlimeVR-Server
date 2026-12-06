@@ -456,7 +456,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		}
 	}
 
-	/** Float-array version of adjustToDrift(adjustToReference(rotation)) for optical capture. */
+	/** Float-array version of adjustToDrift(adjustToReference(rotation)) for zero-allocation rotation reads. */
 	internal fun applyReferenceAndDriftXyzw(out: FloatArray, i: Int, isHmdHead: Boolean) {
 		var spins = 0
 		while (true) {

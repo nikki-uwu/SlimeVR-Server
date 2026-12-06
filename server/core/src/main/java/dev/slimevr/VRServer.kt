@@ -30,7 +30,6 @@ import dev.slimevr.setup.TapSetupHandler
 import dev.slimevr.status.StatusSystem
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.ik.IkThreadSchedulerHook
-import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.*
 import dev.slimevr.tracking.trackers.udp.TrackersUDPServer
@@ -461,10 +460,6 @@ class VRServer @JvmOverloads constructor(
 		get() = trackers.size
 	val allTrackers: List<Tracker>
 		get() = FastList(trackers)
-
-	/** The pose thread owns the tracker list. Resolve directly while retaining the public snapshot API. */
-	@VRServerThread
-	internal fun resolveFallbackControllerOnPoseThread(wantLeft: Boolean, exclude: Tracker?): Tracker? = HighRateRecorder.resolveFallbackController(wantLeft, trackers, exclude)
 
 	fun getTrackerById(id: TrackerIdT): Tracker? {
 		for (tracker in trackers) {

@@ -3,7 +3,7 @@ package dev.slimevr.math
 import io.github.axisangles.ktmath.Quaternion
 
 // Keep ktmath's Hamilton-product operation order and float precision while avoiding
-// the boxed quaternion at every return across the optical capture boundary.
+// the boxed quaternion return on zero-allocation rotation reads.
 private fun writeHamiltonProduct(
 	out: FloatArray,
 	i: Int,
