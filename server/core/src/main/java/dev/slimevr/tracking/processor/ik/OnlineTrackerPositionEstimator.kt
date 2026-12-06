@@ -123,6 +123,11 @@ class OnlineTrackerPositionEstimator(
 		const val SLIP_MIN_REL_RMS_FOR_DU = 0.30
 		const val SLIP_MAX_DU_M = 0.090
 		const val SLIP_CONSECUTIVE_BOUTS = 2
+		const val M4A_EDGE_COUNT = 6 // E0..E5 only (E6/E7 arms & E8 excluded)
+		const val M4A_SHIFT_THRESH_M = 0.050
+		const val M4A_DISJOINT_SEP_S = 300.0
+		private const val M4A_DISJOINT_TOL_S = 0.05
+		const val M4A_COS_THRESH = 0.70
 
 		val ROLE_NAMES = arrayOf(
 			"HIP",
@@ -1097,6 +1102,19 @@ class OnlineTrackerPositionEstimator(
 	private val bgFuseRhs6 = DoubleArray(6)
 	private val bgFuseSol6 = DoubleArray(6)
 	private val bgUClamped = DoubleArray(6)
+
+	// Wave 4B M4a: 2-window disjoint pure-window strap re-anchor state (`E0..E5` only, `0 B/tick`)
+	private var onlineStrapVersion: Long = 1L
+	private var lastProcessedM4aSeq: Long = -1L
+	private val m4aHasPending = BooleanArray(M4A_EDGE_COUNT)
+	private val m4aPendingT1Sec = DoubleArray(M4A_EDGE_COUNT)
+	private val m4aPendingDv = Array(M4A_EDGE_COUNT) { DoubleArray(6) }
+	private var pendingBgPriorReanchorMask: Int = 0
+
+	@Volatile
+	var m4aReanchorCount: Int = 0
+		private set
+
 	private val edgeVerifying = BooleanArray(totalEdges)
 	private val edgeVerifiedLock = BooleanArray(totalEdges)
 	private val edgeWarmTrusted = BooleanArray(totalEdges)
@@ -1399,6 +1417,7 @@ class OnlineTrackerPositionEstimator(
 		}
 		publishHeadingSnapshot()
 		if (updatedAny) {
+			onlineStrapVersion++
 			lastSnapshot = buildSnapshot()
 		}
 	}
@@ -1489,6 +1508,8 @@ class OnlineTrackerPositionEstimator(
 		}
 		warmStarted = loadedCount > 0
 		lambdaPrior = if (loadedCount > 0) WARM_LAMBDA else COLD_LAMBDA
+		clearM4aState()
+		onlineStrapVersion++
 		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
@@ -2055,6 +2076,7 @@ class OnlineTrackerPositionEstimator(
 		bgLastHasRhs.fill(false)
 		bgLastMinEig.fill(0.0)
 		bgHasPrevU.fill(false)
+		clearM4aState()
 		resetFilterState(RESET_WARMUP_S)
 		externalHmdOffHead = false
 		externalE0Disturbed = false
@@ -2210,6 +2232,7 @@ class OnlineTrackerPositionEstimator(
 		if (skeleton != null) {
 			captureCurrentMountRotFix(skeleton)
 		}
+		onlineStrapVersion++
 		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
@@ -2242,6 +2265,7 @@ class OnlineTrackerPositionEstimator(
 		bgLastHasRhs.fill(false)
 		bgLastMinEig.fill(0.0)
 		bgHasPrevU.fill(false)
+		clearM4aState()
 		if (lastAppliedBgSeq >= 0L) {
 			minAllowedBgSeq = max(minAllowedBgSeq, lastAppliedBgSeq + 1L)
 		}
@@ -2290,6 +2314,7 @@ class OnlineTrackerPositionEstimator(
 			System.arraycopy(uMinimax[7], 0, uHeadingArmHat[1], 0, 6)
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
+		onlineStrapVersion++
 		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
@@ -2343,6 +2368,7 @@ class OnlineTrackerPositionEstimator(
 			bgLastHasRhs[e] = false
 			bgLastMinEig[e] = 0.0
 			bgHasPrevU[e] = false
+			clearM4aStateForEdge(e)
 			resetSlipStateForEdge(e)
 			resetEdgeYawAlign(e)
 			System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
@@ -2363,6 +2389,7 @@ class OnlineTrackerPositionEstimator(
 		}
 		sessionLockedGreen = false
 		persistedAllGreen = false
+		onlineStrapVersion++
 		publishHeadingSnapshot()
 		lastSnapshot = buildSnapshot()
 	}
@@ -3810,6 +3837,7 @@ class OnlineTrackerPositionEstimator(
 						val eigReq = greenMinEigThresh(edgeIdx)
 						if (edgeMinEig[edgeIdx] < eigReq) edgeMinEig[edgeIdx] = eigReq
 						edgeStabCm[edgeIdx] = 0.0
+						onlineStrapVersion++
 						if (isReportedEdge) {
 							LogManager.info(
 								"[OnlineTrackerPositionEstimator] Edge ${ed.name} verified unchanged " +
@@ -3837,6 +3865,7 @@ class OnlineTrackerPositionEstimator(
 	@JvmOverloads
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
 		val allLockedNow = isLockedGreen()
+		var anyOnlineStateChanged = false
 		refreshBclsNoiseMatrices()
 		for (ed in ALL_EDGES) {
 			val e = ed.index
@@ -3857,6 +3886,7 @@ class OnlineTrackerPositionEstimator(
 			val dstOn = uOnlineHat[e]
 			System.arraycopy(if (ok) solveX6 else pr, 0, dstOn, 0, 6)
 			clampEdgeAnatomical(e, dstOn)
+			anyOnlineStateChanged = true
 			if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) {
 				val aIdx = e - 6
 				val armNom = uMinimax[e]
@@ -3950,11 +3980,13 @@ class OnlineTrackerPositionEstimator(
 			if (!edgeGreen[e] && condOk && dMaxM < STAB_THRESH_M) {
 				edgeGreen[e] = true
 				edgeSuspectedSlip[e] = false
+				anyOnlineStateChanged = true
 			}
 			if (isRep && !edgeGreen[e]) allG = false
 		}
 
 		if (allG && !anyVerifying) {
+			if (!sessionLockedGreen) anyOnlineStateChanged = true
 			sessionLockedGreen = true
 			if (!persistedAllGreen) {
 				val exported = exportOffsetsMap()
@@ -3969,6 +4001,9 @@ class OnlineTrackerPositionEstimator(
 					)
 				}
 			}
+		}
+		if (anyOnlineStateChanged) {
+			onlineStrapVersion++
 		}
 
 		if (bgHasCachedRes && bgCachedMountEpoch == currentMountEpoch) {
@@ -4049,6 +4084,7 @@ class OnlineTrackerPositionEstimator(
 					edgeGreen[e] = true
 					edgeSuspectedSlip[e] = false
 					edgeStabCm[e] = min(edgeStabCm[e], duBg * 100.0)
+					onlineStrapVersion++
 				}
 				System.arraycopy(uBgSrc, 0, bgLastPrevU[e], 0, 6)
 				bgHasPrevU[e] = true
@@ -4067,11 +4103,179 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 
+		if (evaluateM4aReanchor(bgRes)) {
+			anyUpdated = true
+		}
+
 		publishHeadingSnapshot()
 		if (anyUpdated) {
 			lastSnapshot = buildSnapshot()
 		}
 		return anyUpdated
+	}
+
+	/**
+	 * Wave 4B M4a: 2-window disjoint pure-window strap re-anchor (`E0..E5` ONLY; `E6/E7` arms and
+	 * `E8` excluded). Compares BgRef pure-window `uWinBg[e]` against frozen `uOnlineHat[e]`; two
+	 * disjoint clean windows (`>= 300 s` apart) with `>= 5.0 cm` shift on the same side (`cos >= 0.70`)
+	 * cleanly re-anchor `uOnlineHat[e]`, immediately update `uHat[e]`, and flag `gPrior[e]` reset.
+	 */
+	private fun evaluateM4aReanchor(bgRes: BackgroundReferenceEstimator.BackgroundReferenceResult): Boolean {
+		if (bgRes.solveSeq == lastProcessedM4aSeq) return false
+		lastProcessedM4aSeq = bgRes.solveSeq
+		val tEnd = if (bgRes.windowEndTSec > 0.0) bgRes.windowEndTSec else bgRes.tSolveSec
+		if (!tEnd.isFinite()) return false
+		val allLockedNow = isLockedGreen()
+		var anyReanchored = false
+
+		for (e in 0 until M4A_EDGE_COUNT) {
+			if (!isEdgeSolved(e)) {
+				clearM4aStateForEdge(e)
+				continue
+			}
+			val lockedEdge = edgeGreen[e] && !edgeVerifying[e] && (edgeVerifiedLock[e] || allLockedNow)
+			if (!lockedEdge) {
+				clearM4aStateForEdge(e)
+				continue
+			}
+			if (!bgRes.windowStrapClean[e]) continue
+			val uOff = e * 6
+			if (bgRes.uWinBg.size < uOff + 6) continue
+			var finiteWin = true
+			for (i in 0 until 6) {
+				if (!bgRes.uWinBg[uOff + i].isFinite()) {
+					finiteWin = false
+					break
+				}
+			}
+			if (!finiteWin) continue
+
+			val uOn = uOnlineHat[e]
+			val dvP0 = bgRes.uWinBg[uOff + 0] - uOn[0]
+			val dvP1 = bgRes.uWinBg[uOff + 1] - uOn[1]
+			val dvP2 = bgRes.uWinBg[uOff + 2] - uOn[2]
+			val dvC0 = bgRes.uWinBg[uOff + 3] - uOn[3]
+			val dvC1 = bgRes.uWinBg[uOff + 4] - uOn[4]
+			val dvC2 = bgRes.uWinBg[uOff + 5] - uOn[5]
+			val normP2 = sqrt(dvP0 * dvP0 + dvP1 * dvP1 + dvP2 * dvP2)
+			val normC2 = sqrt(dvC0 * dvC0 + dvC1 * dvC1 + dvC2 * dvC2)
+			val mag2 = max(normP2, normC2)
+
+			if (mag2 < M4A_SHIFT_THRESH_M) {
+				m4aHasPending[e] = false
+				continue
+			}
+			if (!m4aHasPending[e] || tEnd < m4aPendingT1Sec[e]) {
+				val dstDv = m4aPendingDv[e]
+				dstDv[0] = dvP0
+				dstDv[1] = dvP1
+				dstDv[2] = dvP2
+				dstDv[3] = dvC0
+				dstDv[4] = dvC1
+				dstDv[5] = dvC2
+				m4aPendingT1Sec[e] = tEnd
+				m4aHasPending[e] = true
+				continue
+			}
+			if (tEnd - m4aPendingT1Sec[e] < M4A_DISJOINT_SEP_S - M4A_DISJOINT_TOL_S) {
+				continue
+			}
+
+			val prevDv = m4aPendingDv[e]
+			val normP1 = sqrt(prevDv[0] * prevDv[0] + prevDv[1] * prevDv[1] + prevDv[2] * prevDv[2])
+			val normC1 = sqrt(prevDv[3] * prevDv[3] + prevDv[4] * prevDv[4] + prevDv[5] * prevDv[5])
+			val parentOk = normP1 >= M4A_SHIFT_THRESH_M &&
+				normP2 >= M4A_SHIFT_THRESH_M &&
+				((prevDv[0] * dvP0 + prevDv[1] * dvP1 + prevDv[2] * dvP2) / max(normP1 * normP2, 1e-12)) >= M4A_COS_THRESH
+			val childOk = normC1 >= M4A_SHIFT_THRESH_M &&
+				normC2 >= M4A_SHIFT_THRESH_M &&
+				((prevDv[3] * dvC0 + prevDv[4] * dvC1 + prevDv[5] * dvC2) / max(normC1 * normC2, 1e-12)) >= M4A_COS_THRESH
+
+			if (parentOk || childOk) {
+				System.arraycopy(bgRes.uWinBg, uOff, uOn, 0, 6)
+				clampEdgeAnatomical(e, uOn)
+				System.arraycopy(uOn, 0, uPrior[e], 0, 6)
+				gram[e].fill(0.0)
+				rhs[e].fill(0.0)
+				edgeWeightedDt[e] = 0.0
+				edgeLambda[e] = WARM_LAMBDA
+				edgeVerifiedLock[e] = true
+				clearEdgeBoutStats(e)
+				if (edgeOnlineMinEig[e] < SIGMA_MIN_THRESH) {
+					edgeOnlineMinEig[e] = SIGMA_MIN_THRESH
+				}
+				edgeSuspectedSlip[e] = false
+				slipBadBouts[e] = 0
+				slipExcS[e] = 0.0
+				slipSumY2[e] = 0.0
+				m4aHasPending[e] = false
+				// Clear stale pre-wipe BgRef fusion for this edge so uHat immediately tracks re-anchored uOnlineHat
+				bgLastSlipClean[e] = false
+				bgLastHasRhs[e] = false
+				bgLastMinEig[e] = 0.0
+				bgHasPrevU[e] = false
+				fuseEdgeWithCachedBg(e)
+				pendingBgPriorReanchorMask = pendingBgPriorReanchorMask or (1 shl e)
+				m4aReanchorCount++
+				onlineStrapVersion++
+				anyReanchored = true
+			} else {
+				prevDv[0] = dvP0
+				prevDv[1] = dvP1
+				prevDv[2] = dvP2
+				prevDv[3] = dvC0
+				prevDv[4] = dvC1
+				prevDv[5] = dvC2
+				m4aPendingT1Sec[e] = tEnd
+			}
+		}
+		return anyReanchored
+	}
+
+	/** Monotonic version bumped whenever frozen online strap estimates or edge lock flags change (`0 B/tick`). */
+	fun getOnlineStrapVersion(): Long = onlineStrapVersion
+
+	/**
+	 * Copies frozen `uOnlineHat` (`totalEdges * 6` doubles) into [dst54] and returns the bitmask of
+	 * locked edges (`0 B/tick`).
+	 */
+	fun copyOnlineStrapSnapshot(dst54: DoubleArray): Int {
+		val allLockedNow = isLockedGreen()
+		var lockedMask = 0
+		val n = min(totalEdges, dst54.size / 6)
+		for (e in 0 until n) {
+			System.arraycopy(uOnlineHat[e], 0, dst54, e * 6, 6)
+			if (isEdgeSolved(e) && edgeGreen[e] && !edgeVerifying[e] && (edgeVerifiedLock[e] || allLockedNow)) {
+				lockedMask = lockedMask or (1 shl e)
+			}
+		}
+		return lockedMask
+	}
+
+	/** Returns and clears the bitmask of edges (`E0..E5`) re-anchored by M4a since the last consumption. */
+	fun consumePendingBgPriorReanchorMask(): Int {
+		val m = pendingBgPriorReanchorMask
+		pendingBgPriorReanchorMask = 0
+		return m
+	}
+
+	internal fun isM4aPendingForTest(edgeIndex: Int): Boolean = edgeIndex in 0 until M4A_EDGE_COUNT && m4aHasPending[edgeIndex]
+
+	private fun clearM4aState() {
+		lastProcessedM4aSeq = -1L
+		m4aHasPending.fill(false)
+		m4aPendingT1Sec.fill(0.0)
+		for (e in 0 until M4A_EDGE_COUNT) m4aPendingDv[e].fill(0.0)
+		pendingBgPriorReanchorMask = 0
+	}
+
+	private fun clearM4aStateForEdge(e: Int) {
+		if (e in 0 until M4A_EDGE_COUNT) {
+			m4aHasPending[e] = false
+			m4aPendingT1Sec[e] = 0.0
+			m4aPendingDv[e].fill(0.0)
+			pendingBgPriorReanchorMask = pendingBgPriorReanchorMask and (1 shl e).inv()
+		}
 	}
 
 	/**
@@ -4087,6 +4291,7 @@ class OnlineTrackerPositionEstimator(
 		bgLastHasRhs.fill(false)
 		bgLastMinEig.fill(0.0)
 		bgHasPrevU.fill(false)
+		clearM4aState()
 		for (ed in ALL_EDGES) {
 			val e = ed.index
 			if (isEdgeSolved(e) && !edgeVerifying[e]) {
@@ -4311,6 +4516,7 @@ class OnlineTrackerPositionEstimator(
 		bgLastHasRhs[e] = false
 		bgLastMinEig[e] = 0.0
 		bgHasPrevU[e] = false
+		clearM4aStateForEdge(e)
 		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
@@ -4327,6 +4533,7 @@ class OnlineTrackerPositionEstimator(
 		} else {
 			resetEdgeYawAlign(e, active = true)
 		}
+		onlineStrapVersion++
 		publishHeadingSnapshot()
 	}
 

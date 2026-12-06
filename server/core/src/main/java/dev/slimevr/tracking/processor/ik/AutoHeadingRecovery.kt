@@ -262,6 +262,7 @@ class AutoHeadingRecovery(
 			infChCom: Double = 0.0,
 			rChCom: Double = 0.0,
 			chComOk: Boolean = false,
+			inCalWindow: Boolean = false,
 		): Svf4HeadingResult {
 			val nEdgeSlots = dTst.size
 			val dNet = DoubleArray(nEdgeSlots)
@@ -283,20 +284,25 @@ class AutoHeadingRecovery(
 					if (e < calEdgeInfo.size && calEdgeInfo[e].isFinite()) edgeCalCopy[e] = calEdgeInfo[e]
 				}
 				if (!isEdgeActiveForTopology(e, dropWaist, dropLeftArm, dropRightArm)) continue
-				val calYawE = if (e < calEdgeYaw.size) calEdgeYaw[e] else 0.0
-				val calInfE = if (e < calEdgeInfo.size) calEdgeInfo[e] else 0.0
-				val calOkE = !calLocked ||
-					(
-						e < calEdgeLocked.size &&
-							calEdgeLocked[e] &&
-							calYawE.isFinite() &&
-							calInfE.isFinite() &&
-							calInfE >= MIN_EDGE_INFO
-						)
+				val isArmEdge = (e == 6 || e == 7)
+				val rawCalYawE = if (e < calEdgeYaw.size) calEdgeYaw[e] else 0.0
+				val rawCalInfE = if (e < calEdgeInfo.size) calEdgeInfo[e] else 0.0
+				val hasLockedCalE = e < calEdgeLocked.size &&
+					calEdgeLocked[e] &&
+					rawCalYawE.isFinite() &&
+					rawCalInfE.isFinite() &&
+					rawCalInfE >= MIN_EDGE_INFO
+				// While inside the active [0, CAL_WINDOW_MAX_S] calibration window, skip unlocked body edges
+				// so partially-locked edges never mix calYaw = 0.0 with already-locked siblings. Once outside
+				// the cal window, body edges fall back to undebiased SVF4 (calYaw = 0.0, infC = infTstE);
+				// arm edges E6/E7 always stay gated on locked calEdgeYaw to avoid uncalibrated scapula bias.
+				val calOkE = !calLocked || hasLockedCalE || (!isArmEdge && !inCalWindow)
 				if (finiteTstE && calOkE && infTstE >= MIN_EDGE_INFO) {
-					dNet[e] = if (calLocked) IkMath.wrapRad(dTstE - calYawE) else IkMath.wrapRad(dTstE)
+					val useCalE = calLocked && hasLockedCalE
+					val effCalYawE = if (useCalE) rawCalYawE else 0.0
+					dNet[e] = IkMath.wrapRad(dTstE - effCalYawE)
 					edgeOk[e] = true
-					val infC = if (calLocked && e < calEdgeInfo.size) calInfE else infTstE
+					val infC = if (useCalE) rawCalInfE else infTstE
 					val ih = 2.0 * infTstE * infC / max(1.0, infTstE + infC)
 					infHarm[e] = ih
 					val rC = rTstE.coerceIn(0.5, 0.999)
@@ -736,7 +742,9 @@ class AutoHeadingRecovery(
 
 				val vetoedK = (recentSvfVeto != null && k < recentSvfVeto.size && recentSvfVeto[k])
 				val edgeOppK = (edgeLocalOppose != null && k < edgeLocalOppose.size && edgeLocalOppose[k])
-				val directSvfOppose = (svfEdgeValid && agreeDeg > 8.0) || edgeOppK
+				val directSvfOppose = (svfEdgeValid && agreeDeg > 8.0) ||
+					(k == IkDefaults.IMU_CHEST && svfValid[k] && svfBandOk && edgeInfo >= 60.0 && agreeDeg > 8.0) ||
+					edgeOppK
 				val quietStanding = !svfBandOk && tstAcRms < 0.20
 
 				if (svfEdgeValid && svfWeight >= 0.18) {
@@ -766,28 +774,38 @@ class AutoHeadingRecovery(
 						fusSafe[k] = holdYaw
 					}
 				} else {
-					// Block uncorroborated room/relative yaw pulls during sideways looks, quiet standing, or SVF4 disagreement.
-					if (!svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0) {
-						if (quietStanding || vetoedK || directSvfOppose) {
-							fusSafe[k] = holdYaw
-						} else {
-							val svfStrongCorroborated = svfBandOk &&
-								activeCount >= 2 &&
-								abs(svfRoomMed) >= 12.0 &&
-								(svfRoomMed * oriRoomZeroFirmDeg > 0.0)
-							val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
-							val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
-							val cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
-							val acceptCand = abs(cand) > 0.25 &&
-								(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
-								!(baseRoom == 0.0 && abs(relOnly) <= 2.5)
-							fusSafe[k] = if (acceptCand) cand else holdYaw
-						}
-					} else if (oriZeroFirmMask[k] && !vetoedK && !directSvfOppose) {
-						fusSafe[k] = oriZeroFirmDeg[k]
-					} else {
-						fusSafe[k] = holdYaw
-					}
+					val roomUncorr = !svfBandOk || !hasSvfRoom || abs(wrapDeg(oriRoomZeroFirmDeg - svfRoomMed)) > 8.0
+					val svfStrongCorroborated = svfBandOk &&
+						activeCount >= 2 &&
+						abs(svfRoomMed) >= 12.0 &&
+						(svfRoomMed * oriRoomZeroFirmDeg > 0.0)
+					val chestZfOppose = k == IkDefaults.IMU_CHEST &&
+						svfValid[k] &&
+						svfBandOk &&
+						edgeInfo >= 60.0 &&
+						abs(wrapDeg(svfYawDeg[k] - oriZeroFirmDeg[k])) > 8.0
+					val oriFiniteK = ori.corObsDeg.getOrElse(k) { Double.NaN }.isFinite()
+					fusSafe[k] = computeOriFallbackSafe(
+						k = k,
+						holdYaw = holdYaw,
+						roomUncorr = roomUncorr,
+						quietStanding = quietStanding,
+						vetoedK = vetoedK,
+						directSvfOppose = directSvfOppose,
+						chestZfOppose = chestZfOppose,
+						sidewaysGazeActive = sidewaysGazeActive,
+						svfStrongCorroborated = svfStrongCorroborated,
+						svfRoomMed = svfRoomMed,
+						oriYawK = oriYawDeg[k],
+						oriZeroFirmK = oriZeroFirmDeg[k],
+						oriZeroFirmMaskK = oriZeroFirmMask[k],
+						oriMedianZeroFirmDeg = oriMedianZeroFirmDeg,
+						oriFiniteK = oriFiniteK,
+						svfValidK = svfValid[k],
+						svfBandOk = svfBandOk,
+						nodeEdgeInfoK = edgeInfo,
+						svfYawK = svfYawDeg[k],
+					)
 				}
 				maskSafe[k] = abs(fusSafe[k]) > 0.25
 			}
@@ -840,6 +858,77 @@ class AutoHeadingRecovery(
 			val r = softRampBlendDeg(yawDeg, strongConf)
 			val holdFloor = 0.35
 			return if (abs(r) < holdFloor && abs(holdYaw) > 0.25 && !allowClearZero) holdYaw else r
+		}
+
+		private fun computeOriFallbackSafe(
+			k: Int,
+			holdYaw: Double,
+			roomUncorr: Boolean,
+			quietStanding: Boolean,
+			vetoedK: Boolean,
+			directSvfOppose: Boolean,
+			chestZfOppose: Boolean,
+			sidewaysGazeActive: Boolean,
+			svfStrongCorroborated: Boolean,
+			svfRoomMed: Double,
+			oriYawK: Double,
+			oriZeroFirmK: Double,
+			oriZeroFirmMaskK: Boolean,
+			oriMedianZeroFirmDeg: Double,
+			oriFiniteK: Boolean,
+			svfValidK: Boolean,
+			svfBandOk: Boolean,
+			nodeEdgeInfoK: Double,
+			svfYawK: Double,
+		): Double {
+			if (roomUncorr) {
+				if (quietStanding || vetoedK || directSvfOppose || (k == IkDefaults.IMU_CHEST && sidewaysGazeActive)) {
+					return holdYaw
+				}
+				val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
+				val relOnly = wrapDeg(oriZeroFirmK - oriMedianZeroFirmDeg)
+				val rawCand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
+				val cand = if (baseRoom == 0.0) {
+					if (oriZeroFirmMaskK && oriFiniteK && rawCand * oriZeroFirmK > 0.0 && rawCand * oriYawK > 0.0) {
+						val capMag = min(abs(oriZeroFirmK), abs(oriYawK))
+						if (abs(rawCand) > capMag) sign(rawCand) * capMag else rawCand
+					} else {
+						0.0
+					}
+				} else {
+					rawCand
+				}
+				val chestCandOppose = k == IkDefaults.IMU_CHEST &&
+					svfValidK &&
+					svfBandOk &&
+					nodeEdgeInfoK >= 60.0 &&
+					abs(wrapDeg(svfYawK - cand)) > 8.0
+				val acceptCand = !chestCandOppose &&
+					abs(cand) > 0.25 &&
+					(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
+					!(baseRoom == 0.0 && abs(cand) <= 2.5)
+				val antiUnwind = abs(holdYaw) > 0.25 &&
+					(cand * holdYaw <= 0.0 || abs(cand) < abs(holdYaw))
+				return if (acceptCand && !antiUnwind) cand else holdYaw
+			}
+			if (oriZeroFirmMaskK && !vetoedK && !directSvfOppose && !chestZfOppose) {
+				val candZf = oriZeroFirmK
+				val zfUnwind = abs(holdYaw) > 0.25 && (candZf * holdYaw <= 0.0 || abs(candZf) < abs(holdYaw))
+				if (!zfUnwind) return candZf
+				val oriSameSign = oriFiniteK && (oriYawK * holdYaw > 0.0)
+				val oriSupportsHold = oriSameSign && abs(oriYawK) >= abs(holdYaw) - 3.0
+				val svfSupportsHold = svfBandOk &&
+					svfValidK &&
+					nodeEdgeInfoK >= 60.0 &&
+					(svfYawK * holdYaw > 0.0) &&
+					abs(svfYawK) >= abs(holdYaw) - 3.0
+				if (oriSupportsHold || svfSupportsHold) return holdYaw
+				if (oriSameSign && abs(candZf) < abs(oriYawK) - 1.5) {
+					return sign(holdYaw) * min(abs(holdYaw), abs(oriYawK))
+				}
+				return candZf
+			}
+			return holdYaw
 		}
 
 		private fun fuseUnifiedFactorGraph(
@@ -1342,34 +1431,27 @@ class AutoHeadingRecovery(
 					svfBandOk &&
 					nodeEdgeInfo[k] >= 60.0 &&
 					abs(wrapDeg(svfYawDeg[k] - oriZeroFirmDeg[k])) > 8.0
-				val oriFallbackSafe = if (roomUncorr) {
-					if (!quietStanding && !vetoed[k] && !directSvfOppose && !(k == IkDefaults.IMU_CHEST && sidewaysGazeActive)) {
-						val baseRoom = if (svfStrongCorroborated) svfRoomMed else 0.0
-						val relOnly = wrapDeg(oriZeroFirmDeg[k] - oriMedianZeroFirmDeg)
-						val cand = if (abs(relOnly) > 0.25) wrapDeg(baseRoom + relOnly) else baseRoom
-						val chestCandOppose = k == IkDefaults.IMU_CHEST &&
-							svfValid[k] &&
-							svfBandOk &&
-							nodeEdgeInfo[k] >= 60.0 &&
-							abs(wrapDeg(svfYawDeg[k] - cand)) > 8.0
-						val acceptCand = !chestCandOppose &&
-							abs(cand) > 0.25 &&
-							(abs(relOnly) > 0.25 || abs(baseRoom) >= 3.2) &&
-							!(baseRoom == 0.0 && abs(relOnly) <= 2.5)
-						val antiUnwind = abs(holdYaw) >= 8.0 &&
-							hasSvfRoom &&
-							(svfRoomMed * holdYaw > 0.0) &&
-							abs(svfRoomMed) >= abs(holdYaw) &&
-							(cand * holdYaw <= 0.0 || abs(cand) < abs(holdYaw))
-						if (acceptCand && !antiUnwind) cand else holdYaw
-					} else {
-						holdYaw
-					}
-				} else if (oriZeroFirmMask[k] && !vetoed[k] && !directSvfOppose && !chestZfOppose) {
-					oriZeroFirmDeg[k]
-				} else {
-					holdYaw
-				}
+				val oriFallbackSafe = computeOriFallbackSafe(
+					k = k,
+					holdYaw = holdYaw,
+					roomUncorr = roomUncorr,
+					quietStanding = quietStanding,
+					vetoedK = vetoed[k],
+					directSvfOppose = directSvfOppose,
+					chestZfOppose = chestZfOppose,
+					sidewaysGazeActive = sidewaysGazeActive,
+					svfStrongCorroborated = svfStrongCorroborated,
+					svfRoomMed = svfRoomMed,
+					oriYawK = oriYawDeg[k],
+					oriZeroFirmK = oriZeroFirmDeg[k],
+					oriZeroFirmMaskK = oriZeroFirmMask[k],
+					oriMedianZeroFirmDeg = oriMedianZeroFirmDeg,
+					oriFiniteK = oriFinite[k],
+					svfValidK = svfValid[k],
+					svfBandOk = svfBandOk,
+					nodeEdgeInfoK = nodeEdgeInfo[k],
+					svfYawK = svfYawDeg[k],
+				)
 
 				if (svfEdgeValid[k]) {
 					val eInfo = nodeEdgeInfo[k]
@@ -1422,7 +1504,7 @@ class AutoHeadingRecovery(
 							cappedYawDeg
 						}
 						val r = rampOrHold(targetYaw, holdYaw, svfClearedZero, rampConf)
-						if (abs(holdYaw) >= 8.0 && !svfClearedZero && (holdYaw * svfYawDeg[k] > 0.0) && abs(svfYawDeg[k]) >= abs(holdYaw) && abs(r) < abs(holdYaw)) {
+						if (abs(holdYaw) > 0.25 && !svfClearedZero && (holdYaw * svfYawDeg[k] > 0.0) && abs(svfYawDeg[k]) >= abs(holdYaw) && abs(r) < abs(holdYaw)) {
 							holdYaw
 						} else {
 							r
@@ -1621,6 +1703,9 @@ class AutoHeadingRecovery(
 
 	@Volatile
 	private var calLockedByMountOnly: Boolean = false
+
+	@Volatile
+	private var calibratedMountingMode: Boolean = false
 
 	@Volatile
 	private var elapsedSinceResetS = 0.0
@@ -1871,6 +1956,36 @@ class AutoHeadingRecovery(
 
 	fun getLatestSeatedDriftTelemetry(): SeatedLyingDriftEstimator.SeatedDriftTelemetry = seatedLyingDrift.latestTelemetry
 
+	fun isCalibratedMountingMode(): Boolean = calibratedMountingMode
+
+	/**
+	 * Keeps AutoHeading's post-reset cal-debias policy in lockstep with
+	 * [BackgroundReferenceEstimator.setCalibratedMountingMode]: when true (SHARK calibrated
+	 * mounting), body edges lock immediately at 0.0 rad instead of learning `[0..60 s]`
+	 * `calEdgeYaw` from post-reset standing/walking stance, while arm edges `E6/E7` remain
+	 * unlocked to prevent uncalibrated scapula bias. Idempotent no-op if unchanged.
+	 */
+	fun setCalibratedMountingMode(calibrated: Boolean) {
+		if (calibratedMountingMode == calibrated) return
+		synchronized(ringLock) {
+			if (calibratedMountingMode == calibrated) return
+			calibratedMountingMode = calibrated
+			if (calibrated && enabled) {
+				lockCalibratedBodyEdgesZeroLocked()
+				publishCouplingLocked(
+					null,
+					null,
+					lastSvfBandOk,
+					calLocked,
+					pausedForCalibration || recentPostureHold || lastUprightFrac < UPRIGHT_FRAC_MIN,
+					liveCoupling.sidewaysGaze,
+					preserveInfo = true,
+				)
+			}
+		}
+		lastSnapshot = buildSnapshot()
+	}
+
 	fun setSeatedDriftEnabledState(enable: Boolean) {
 		seatedDriftEnabled = enable
 		seatedLyingDrift.enabled = enabled && enable
@@ -1985,7 +2100,25 @@ class AutoHeadingRecovery(
 		yStepDistinctMoves = 0
 	}
 
-	private fun clearAutoHeadingCoreLocked() {
+	private fun lockCalibratedBodyEdgesZeroLocked() {
+		calEdgeYaw.fill(0.0)
+		calEdgeInfo.fill(0.0)
+		calEdgeLocked.fill(false)
+		for (e in 0 until totalEdges) {
+			// Never force-lock unexcited arm edges E6/E7 to 0.0:
+			// doing so exposes raw uncalibrated scapula/protraction bias (~13-22 deg).
+			if (e == 6 || e == 7) continue
+			calEdgeInfo[e] = 1000.0
+			calEdgeLocked[e] = true
+		}
+		calChYaw = 0.0
+		calChInfo = 1000.0
+		calChLocked = true
+		calAcRms = 0.50
+		calLocked = true
+	}
+
+	private fun clearAutoHeadingCoreLocked(applyCalibratedMode: Boolean = true) {
 		ring5Write = 0
 		ring5Count = 0
 		ring5Gen++
@@ -2046,8 +2179,11 @@ class AutoHeadingRecovery(
 		lastHmdYawDeg = Double.NaN
 		lastChRawYawDeg = Double.NaN
 		standSeenClockS = Double.NaN
+		if (applyCalibratedMode && calibratedMountingMode) {
+			lockCalibratedBodyEdgesZeroLocked()
+		}
 		publishControlLocked()
-		publishCouplingLocked(null, null, false, false, false, false)
+		publishCouplingLocked(null, null, false, calLocked, false, false)
 	}
 
 	private fun clearSeatedTickClocks() {
@@ -2094,9 +2230,10 @@ class AutoHeadingRecovery(
 	 *   and starts a fresh post-reset calibration window while preserving seated 3D PCB biases.
 	 * - When [yawResetIncluded] is false (pure manual stock resetMounting / clearMounting, which
 	 *   mutates mountRotFix via conjugation without resetting yawFix), preserves total appliedYawDeg
-	 *   bumplessly at Frame 0 (folding bgDeltaDeg into onlineAppliedYawDeg), preserves calLocked /
-	 *   calEdgeYaw / elapsedSinceResetS so un-reset yaw drift is never baked into calEdgeYaw, and
-	 *   flushes rolling windows across the mount discontinuity.
+	 *   bumplessly at Frame 0 (folding bgDeltaDeg into onlineAppliedYawDeg), clears stale pre-mount
+	 *   calEdgeYaw and locks body edges 0..5, 8 at 0.0 (keeping E6/E7 unlocked and
+	 *   calLockedByMountOnly = true so un-reset yaw drift is never baked into calEdgeYaw),
+	 *   preserves elapsedSinceResetS, and flushes rolling windows across the mount discontinuity.
 	 */
 	@JvmOverloads
 	fun onMountingReset(yawResetIncluded: Boolean = true) {
@@ -2127,6 +2264,7 @@ class AutoHeadingRecovery(
 
 	private fun clearAutoHeadingForMountOnlyLocked() {
 		calLockedByMountOnly = true
+		lockCalibratedBodyEdgesZeroLocked()
 		ring5Write = 0
 		ring5Count = 0
 		ring5Gen++
@@ -2240,7 +2378,7 @@ class AutoHeadingRecovery(
 		seatedLyingDrift.enabled = enable && seatedDriftEnabled
 		if (!enable) {
 			synchronized(ringLock) {
-				clearAutoHeadingCoreLocked()
+				clearAutoHeadingCoreLocked(applyCalibratedMode = false)
 				lastWorkerInferMs = 0.0
 			}
 			seatedLyingDrift.onFullReset()
@@ -2249,6 +2387,10 @@ class AutoHeadingRecovery(
 			synchronized(ringLock) {
 				motionSinceLastInfer = true
 				hasEvaluatedSinceReset = false
+				if (calibratedMountingMode) {
+					lockCalibratedBodyEdgesZeroLocked()
+					publishCouplingLocked(null, null, false, calLocked, false, false)
+				}
 			}
 		}
 		lastSnapshot = buildSnapshot()
@@ -3879,6 +4021,7 @@ class AutoHeadingRecovery(
 			// Brief ringLock #2: lock/refine cal* baseline in [0..CAL_WINDOW_MAX_S] and snapshot scalars for off-lock solve.
 			val nowRingS: Double
 			val snapCalLocked: Boolean
+			val snapInCalWindow: Boolean
 			val snapCalChLocked: Boolean
 			val snapCalChYaw: Double
 			val snapCalChInfo: Double
@@ -3893,7 +4036,7 @@ class AutoHeadingRecovery(
 				}
 
 				nowRingS = monotonic5HzTicks * SAMPLE_DT_5
-				val inCalWindow = !calLockedByMountOnly && (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
+				val inCalWindow = !calLockedByMountOnly && !calibratedMountingMode && (elapsedSinceResetS <= CAL_WINDOW_MAX_S)
 				if (inCalWindow && rawEdge != null && tstAcRms in 0.20..1.25) {
 					if (!calLocked) {
 						if (effN25 >= 250 && upFrac >= UPRIGHT_FRAC_MIN) {
@@ -3968,6 +4111,7 @@ class AutoHeadingRecovery(
 				}
 
 				snapCalLocked = calLocked
+				snapInCalWindow = inCalWindow
 				snapCalChLocked = calChLocked
 				snapCalChYaw = calChYaw
 				snapCalChInfo = calChInfo
@@ -4005,6 +4149,7 @@ class AutoHeadingRecovery(
 					infChCom = rawCom?.inf ?: 0.0,
 					rChCom = rawCom?.r ?: 0.0,
 					chComOk = rawCom?.ok ?: false,
+					inCalWindow = snapInCalWindow,
 				)
 			} else {
 				Svf4HeadingResult(DoubleArray(NUM_IMUS), BooleanArray(NUM_IMUS), DoubleArray(NUM_IMUS), 0.0, 0.0, 0.0, 0.0)
@@ -4713,7 +4858,7 @@ class AutoHeadingRecovery(
 			wrapDeg(tgtOnI + bgRem)
 		}
 		if (!comb.isFinite()) return if (i >= 7 && armCtrlAnchored[i - 7]) bgI else tgtOnI
-		if (i < 7 && (bgActiveForSlot || abs(bgI) > 1e-6)) {
+		if (i < 7 && (bgActiveForSlot || hasBgTarget || abs(bgI) > 1e-6)) {
 			val curApp = if (appliedYawDeg[i].isFinite()) appliedYawDeg[i] else 0.0
 			if (abs(curApp) > 1.5 && abs(comb) < 0.15) {
 				comb = if (curApp >= 0.0) 0.15 else -0.15

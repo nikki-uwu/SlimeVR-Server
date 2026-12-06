@@ -1014,7 +1014,9 @@ class MountingResetFixesTest {
 
 	@Test
 	fun testLatentBugB_PureManualMountingDoesNotReopenCalLockedOrBakeDriftIntoCalEdgeYaw() {
-		// Part A: AutoHeadingRecovery preserves calLocked, calEdgeYaw, elapsedSinceResetS, monotonic5HzTicks
+		// Part A: AutoHeadingRecovery preserves calLocked, elapsedSinceResetS, monotonic5HzTicks,
+		// clears stale pre-mount calEdgeYaw to 0.0 (Wave 4 Item 3 Stage 1), locks body edges 0..5, 8
+		// at 0.0 while keeping arm edges E6/E7 unlocked and calLockedByMountOnly = true.
 		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		try {
@@ -1029,11 +1031,23 @@ class MountingResetFixesTest {
 
 			ah.onMountingReset(yawResetIncluded = false)
 			assertTrue(getPrivateField(ah, "calLocked") as Boolean, "Manual MOUNTING must NOT reopen calLocked")
+			assertTrue(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "Manual MOUNTING must set calLockedByMountOnly")
 			assertEquals(600.0, getPrivateField(ah, "elapsedSinceResetS") as Double, 1e-9, "elapsedSinceResetS must be preserved")
 			assertEquals(3000L, getPrivateField(ah, "monotonic5HzTicks") as Long, "monotonic5HzTicks must be preserved")
-			assertTrue(ah.getCalEdgeLockedForTest()[3], "calEdgeLocked[3] must remain locked")
-			assertEquals(1.25, calEdgeYaw[3], 1e-9, "calEdgeYaw[3] must not be wiped or reopened for drift baking")
-			assertEquals(-0.75, calEdgeYaw[5], 1e-9, "calEdgeYaw[5] must not be wiped or reopened for drift baking")
+			val postLocked = ah.getCalEdgeLockedForTest()
+			for (e in 0 until 9) {
+				assertEquals(
+					0.0,
+					calEdgeYaw[e],
+					1e-9,
+					"Wave 4 Item 3 Stage 1: MOUNTING_ONLY must clear stale pre-mount calEdgeYaw[$e] to 0.0",
+				)
+				if (e == 6 || e == 7) {
+					assertFalse(postLocked[e], "Arm edge E$e must stay unlocked after MOUNTING_ONLY")
+				} else {
+					assertTrue(postLocked[e], "Body edge E$e must stay locked at 0.0 after MOUNTING_ONLY")
+				}
+			}
 
 			// Contrast: yawResetIncluded = true DOES reopen calLocked and reset elapsedSinceResetS
 			ah.onMountingReset(yawResetIncluded = true)

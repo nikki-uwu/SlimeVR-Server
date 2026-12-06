@@ -39,6 +39,7 @@ data class IkHeadingConfig(
 	var sharkEnabled: Boolean = true,
 	var trackerIdSalt: String = "",
 	var trackerIdMap: MutableMap<String, String> = LinkedHashMap(),
+	var sharkMountingCalibrated: Boolean = false,
 ) {
 	companion object {
 		const val SPINE_MODE_ANALYTICAL = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -74,6 +75,7 @@ data class IkHeadingConfig(
 			sharkEnabled = sharkEnabled,
 			trackerIdSalt = trackerIdSalt,
 			trackerIdMap = trackerIdMapCopy,
+			sharkMountingCalibrated = sharkMountingCalibrated,
 		)
 	}
 }

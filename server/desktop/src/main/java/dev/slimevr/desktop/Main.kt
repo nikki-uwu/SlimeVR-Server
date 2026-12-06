@@ -84,7 +84,7 @@ fun main(args: Array<String>) {
 		exitProcess(0)
 	}
 	if (cmd.hasOption("version")) {
-		LogManager.info("SlimeVR Server $VERSION")
+		LogManager.info("SlimeVR - SHARK Edition $VERSION")
 		exitProcess(0)
 	}
 	if (cmd.hasOption("install")) {
@@ -114,7 +114,7 @@ fun main(args: Array<String>) {
 		e1.printStackTrace()
 	}
 	LogManager.info("Using log folder: $dir")
-	LogManager.info("Running version $VERSION")
+	LogManager.info("Running SlimeVR - SHARK Edition $VERSION")
 	dev.slimevr.tracking.processor.skeleton.HighRateRecorder.serverVersion = VERSION
 	if (OperatingSystem.currentPlatform == OperatingSystem.WINDOWS) {
 		dev.slimevr.desktop.platform.windows.WindowsHighResTimer.enable()

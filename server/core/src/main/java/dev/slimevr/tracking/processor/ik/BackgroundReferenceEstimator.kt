@@ -12,6 +12,7 @@ import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -76,6 +77,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		@JvmField var tSolveSec: Double = 0.0
 
+		/** End session timestamp (s) of the solved window (equal to [tSolveSec]). */
+		@JvmField var windowEndTSec: Double = 0.0
+
+		/** Effective duration (s) of the latest mounting epoch inside the solved window. */
+		@JvmField var windowDurSec: Double = 0.0
+
 		@JvmField var topologyMode6T: Boolean = false
 
 		@JvmField var hasLeftArm: Boolean = false
@@ -134,6 +141,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		/** Per-arm circular-HMM local posterior 1-sigma uncertainty at [tPubSec] (deg; index `0 = L_UA`, `1 = R_UA`). */
 		@JvmField val armCtrlSigmaDeg = FloatArray(2) { 90f }
 
+		/** Pure current-window strap lever arms (`9 edges x 6`, m; `E0..E5` populated for M4a re-anchor). */
+		@JvmField val uWinBg = DoubleArray(NUM_EDGES_TOTAL * 6)
+
+		/** True iff pure current-window strap estimate passed EIV + bounce + residual clean gate (`E0..E5`). */
+		@JvmField val windowStrapClean = BooleanArray(NUM_EDGES_TOTAL)
+
+		/** Bitmask of edges (`bit e` for `e in 0..5`) passing the M4a window strap-clean gate. */
+		@JvmField var windowStrapCleanMask: Int = 0
+
 		fun clear() {
 			valid = false
 			solveSeq = 0L
@@ -141,6 +157,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			mountEpoch = 0
 			tPubSec = 0.0
 			tSolveSec = 0.0
+			windowEndTSec = 0.0
+			windowDurSec = 0.0
 			topologyMode6T = false
 			hasLeftArm = false
 			hasRightArm = false
@@ -164,6 +182,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			armSolveEpoch = -1L
 			armCtrlDeffM.fill(0f)
 			armCtrlSigmaDeg.fill(90f)
+			uWinBg.fill(0.0)
+			windowStrapClean.fill(false)
+			windowStrapCleanMask = 0
 		}
 
 		fun copyFrom(src: BackgroundReferenceResult) {
@@ -173,6 +194,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			mountEpoch = src.mountEpoch
 			tPubSec = src.tPubSec
 			tSolveSec = src.tSolveSec
+			windowEndTSec = src.windowEndTSec
+			windowDurSec = src.windowDurSec
 			topologyMode6T = src.topologyMode6T
 			hasLeftArm = src.hasLeftArm
 			hasRightArm = src.hasRightArm
@@ -196,6 +219,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			armSolveEpoch = src.armSolveEpoch
 			System.arraycopy(src.armCtrlDeffM, 0, armCtrlDeffM, 0, 2)
 			System.arraycopy(src.armCtrlSigmaDeg, 0, armCtrlSigmaDeg, 0, 2)
+			System.arraycopy(src.uWinBg, 0, uWinBg, 0, NUM_EDGES_TOTAL * 6)
+			System.arraycopy(src.windowStrapClean, 0, windowStrapClean, 0, NUM_EDGES_TOTAL)
+			windowStrapCleanMask = src.windowStrapCleanMask
 		}
 
 		internal fun approxBytes(): Long = (
@@ -209,10 +235,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				NUM_IMUS *
 				4L +
 				NUM_EDGES_TOTAL *
-				(6L * 8L + 36L * 8L + 6L * 8L + 1L + 8L + 1L) +
+				(6L * 8L + 36L * 8L + 6L * 8L + 1L + 8L + 1L + 6L * 8L + 1L) +
 				MOUNT_SLOTS *
 				16L +
-				40L
+				80L
 			)
 	}
 
@@ -259,6 +285,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private class Arena {
 		init {
 			check(ArmAcquisitionGuard.SCRATCH_DOUBLES <= HMM_BIN_META_OFF)
+			check(LOCW_ARM_CH2_ZC + HUBER_CAP <= MAX_GRID * GRID_LOCW_STRIDE)
 		}
 
 		// Lock-free SPSC ring (RING_CAP = 16,384, 280 B/frame = 4,587,520 B)
@@ -384,6 +411,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val armPriorRc = IntArray(2) { -1 }
 		val armPriorTSec = DoubleArray(2)
 		val armDeffPrev = DoubleArray(2)
+		val armDeffAccLoss = FloatArray(2 * ARM_DEFF_GRID_MAX)
+		val armDeffAccW = DoubleArray(2)
+		val armCh2MRad = DoubleArray(2)
+		val armCh2MValid = DoubleArray(2)
+		val armCh2MN = DoubleArray(2)
+		val armCh2CandMRad = DoubleArray(2)
+		val armCh2CandMValid = DoubleArray(2)
+		val armCh2CandMN = DoubleArray(2)
+		val armCh2Stats = DoubleArray(7)
 		val armCandValid = BooleanArray(2)
 		val armCandRc = IntArray(2) { -1 }
 		val armCandTSec = DoubleArray(2)
@@ -490,6 +526,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				logPExitArm.size +
 					armPriorTSec.size +
 					armDeffPrev.size +
+					armDeffAccW.size +
+					armCh2MRad.size +
+					armCh2MValid.size +
+					armCh2MN.size +
+					armCh2CandMRad.size +
+					armCh2CandMValid.size +
+					armCh2CandMN.size +
+					armCh2Stats.size +
 					armCandTSec.size +
 					armCandDeff.size +
 					sortBuf.size
@@ -497,6 +541,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				8L +
 				(
 					armPriorRc.size +
+						armDeffAccLoss.size +
 						armCandRc.size +
 						armOutDeff.size +
 						armOutSigmaDeg.size +
@@ -558,10 +603,29 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	var runArmFixB: Boolean = true
 
 	@Volatile
+	var runArmCh2: Boolean = resolveArmCh2Enabled()
+
+	@Volatile
 	var warmStartEnabled: Boolean = true
 
 	@Volatile
 	var useCalDebias: Boolean = true
+
+	@Volatile
+	private var calibratedMountingMode: Boolean = false
+
+	fun isCalibratedMountingMode(): Boolean = calibratedMountingMode
+
+	/**
+	 * Configures whether the current mounting epoch came from SHARK mounting calibration
+	 * (`ContinuousAutoMount`, `FirstTimeSetup`, `PhysicsProportions(applyMounting=true)`, or
+	 * unified calibration). When `true`, disables `[R, R+60s]` `cal_debias` on calibrated
+	 * pure-`YAW` / mounting segments and activates Corroborated Causal Continuity Fix A.
+	 */
+	fun setCalibratedMountingMode(calibrated: Boolean) {
+		if (calibratedMountingMode == calibrated) return
+		calibratedMountingMode = calibrated
+	}
 
 	// Lock-free SPSC ring sequence counters & abort epoch
 	private val writeStartSeq = AtomicLong(0L)
@@ -705,6 +769,29 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private var lastExitedTSec: Double = -1e9
 	private var causalStandHmdY: Double = 1.55
 	private var causalStandCount: Int = 0
+
+	// Wave 4B M3/M4a: frozen online strap anchors (guarded by arenaLock), pending re-anchor mask, and
+	// solve-local EIV/bounce/residual quality accumulators (0 B Arena growth, 0 B/tick, 0 B/slice)
+	private val frozenOnlineU = DoubleArray(NUM_EDGES_TOTAL * 6)
+	private var frozenOnlineLockedMask: Int = 0
+	private var hasFrozenOnlineU: Boolean = false
+	private val snapFrozenOnlineU = DoubleArray(NUM_EDGES_TOTAL * 6)
+	private var snapFrozenOnlineLockedMask: Int = 0
+	private var snapHasFrozenOnlineU: Boolean = false
+	private val pendingStrapPriorReanchorMask = AtomicInteger(0)
+	private val winTrkBpSqSum = DoubleArray(NUM_IMUS)
+	private val winTrkLoSqSum = DoubleArray(NUM_IMUS)
+	private val winTrkKfrobSum = DoubleArray(NUM_IMUS)
+	private val winTrkUpCnt = IntArray(NUM_IMUS)
+	private val winTrkExitKfrobSum = DoubleArray(NUM_IMUS)
+	private val winTrkExitUpCnt = IntArray(NUM_IMUS)
+	private val winEdgeRelRmsNum = DoubleArray(NUM_EDGES_TOTAL)
+	private val winEdgeRelRmsDen = DoubleArray(NUM_EDGES_TOTAL)
+	private val winEdgeRelRmsCnt = IntArray(NUM_EDGES_TOTAL)
+	private val winEdgeExitGateOk = BooleanArray(NUM_EDGES_TOTAL)
+	private val winEdgeStrapClean = BooleanArray(NUM_EDGES_TOTAL)
+	private val winEdgeUWin = DoubleArray(NUM_EDGES_TOTAL * 6)
+	private var winEpochDurSec: Double = 0.0
 
 	// Double-buffered publish slots + deterministic causal replay queue
 	private val publishLock = Any()
@@ -910,6 +997,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			pendingResetTimeSlotIdx = -1
 			pendingResetTimeRc = -1
 			latestOpticalSlotMask = 0
+			pendingStrapPriorReanchorMask.set(0)
+			frozenOnlineU.fill(0.0)
+			frozenOnlineLockedMask = 0
+			hasFrozenOnlineU = false
 			clearHmdFreezeState()
 			clearHandFreezeState()
 			clearPersistentPriorsLocked()
@@ -1104,15 +1195,55 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	/** Cold strap reset ("I moved my straps"): clears strap priors & invalidates live results while preserving epochs. */
 	fun onStrapColdReset() {
 		solveEpoch.incrementAndGet()
+		pendingStrapPriorReanchorMask.set(0)
 		invalidateLiveResults()
 		synchronized(arenaLock) {
 			strapPriorHasData = false
+			frozenOnlineLockedMask = 0
+			hasFrozenOnlineU = false
+			frozenOnlineU.fill(0.0)
 			arena?.let { a ->
 				a.gPrior.fill(0.0)
 				a.rhsPrior.fill(0.0)
 			}
 		}
 		workerThread?.let { LockSupport.unpark(it) }
+	}
+
+	/**
+	 * Copies frozen causal online strap lever-arm estimates (`uOnlineHat`, 54 doubles) and locked edge
+	 * bitmask for Wave 4B M4a pure-window anchoring (`lam = 20.0` toward frozen `uOnlineHat`, `0 B/tick`).
+	 */
+	fun setFrozenOnlineStrapEstimates(uOnline54: DoubleArray, lockedMask: Int) {
+		val copyLen = min(NUM_EDGES_TOTAL * 6, uOnline54.size)
+		if (copyLen < 6) return
+		synchronized(arenaLock) {
+			for (i in 0 until copyLen) {
+				val v = uOnline54[i]
+				frozenOnlineU[i] = if (v.isFinite()) v else uNom[i]
+			}
+			for (i in copyLen until NUM_EDGES_TOTAL * 6) {
+				frozenOnlineU[i] = uNom[i]
+			}
+			frozenOnlineLockedMask = lockedMask
+			hasFrozenOnlineU = true
+		}
+	}
+
+	/**
+	 * Requests atomic per-edge `a.gPrior[e]` / `a.rhsPrior[e]` reset on the next solve snapshot or
+	 * commit after a confirmed M4a 2-window strap re-anchor (`E0..E5` only, lock-free `0 B/tick`).
+	 */
+	fun requestStrapPriorReanchor(edgeMask: Int) {
+		val cleanMask = edgeMask and M4A_EDGE_MASK
+		if (cleanMask == 0) return
+		var prev: Int
+		var next: Int
+		do {
+			prev = pendingStrapPriorReanchorMask.get()
+			next = prev or cleanMask
+			if (next == prev) return
+		} while (!pendingStrapPriorReanchorMask.compareAndSet(prev, next))
 	}
 
 	private fun invalidateLiveResults() {
@@ -1150,6 +1281,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		yawPriorMu.fill(0.0)
 		yawPriorL.fill(0.0)
 		strapPriorHasData = false
+		pendingStrapPriorReanchorMask.set(0)
+		frozenOnlineLockedMask = 0
+		hasFrozenOnlineU = false
+		frozenOnlineU.fill(0.0)
 		calPriorRc.fill(-1)
 		calPriorWriteIdx = 0
 		calPriorLastSlot = -1
@@ -1163,6 +1298,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armPriorRc.fill(-1)
 			a.armPriorTSec.fill(0.0)
 			a.armDeffPrev.fill(0.0)
+			a.armDeffAccLoss.fill(0f)
+			a.armDeffAccW.fill(0.0)
+			a.armCh2MRad.fill(0.0)
+			a.armCh2MValid.fill(0.0)
+			a.armCh2MN.fill(0.0)
 		}
 		mountPriorC.fill(0.0)
 		mountPriorS.fill(0.0)
@@ -1205,14 +1345,23 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private fun putCalPriorInSnap(a: Arena, targetRc: Int, yaw9: DoubleArray, locked9: BooleanArray) {
 		if (targetRc < 0) return
 		var slot = findCalPriorSlot(a.snapCalPriorRc, targetRc)
-		if (slot < 0) {
+		val isNewSlot = slot < 0
+		if (isNewSlot) {
 			slot = a.snapCalPriorWriteIdx % CAL_PRIOR_HIST_CAP
 			a.snapCalPriorWriteIdx = (slot + 1) % CAL_PRIOR_HIST_CAP
 			a.snapCalPriorRc[slot] = targetRc
 		}
 		val off = slot * NUM_EDGES_TOTAL
-		System.arraycopy(yaw9, 0, a.snapCalPriorEdgeYaw, off, NUM_EDGES_TOTAL)
-		System.arraycopy(locked9, 0, a.snapCalPriorEdgeLocked, off, NUM_EDGES_TOTAL)
+		if (isNewSlot) {
+			System.arraycopy(yaw9, 0, a.snapCalPriorEdgeYaw, off, NUM_EDGES_TOTAL)
+			System.arraycopy(locked9, 0, a.snapCalPriorEdgeLocked, off, NUM_EDGES_TOTAL)
+		} else {
+			for (e in 0 until NUM_EDGES_TOTAL) {
+				if (e != 6 && e != 7 && a.snapCalPriorEdgeLocked[off + e] && !locked9[e]) continue
+				a.snapCalPriorEdgeYaw[off + e] = yaw9[e]
+				a.snapCalPriorEdgeLocked[off + e] = locked9[e]
+			}
+		}
 		a.snapCalPriorLastSlot = slot
 	}
 
@@ -3215,8 +3364,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if ((fl and SFLAG_UPRIGHT_ACT) != 0) nAct++
 		}
 		if (nAct < 12) {
-			if (outG36 != null) outG36.fill(0.0, outGOff, outGOff + 36)
-			if (outRhs6 != null) outRhs6.fill(0.0, outRhsOff, outRhsOff + 6)
 			if (usePrior) {
 				for (i in 0 until 36) a.mat6A[i] = a.gRun[gPrOff + i]
 				for (i in 0 until 6) {
@@ -3376,10 +3523,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				accumulateRank1(a.mat6A, a.vec6A, a.vec6C, yz, wt)
 			}
 
-			// Save final iteration G_data and rhs_data before adding prior + ridge
-			if (it == STRAP_N_IRLS - 1) {
-				if (outG36 != null) System.arraycopy(a.mat6A, 0, outG36, outGOff, 36)
-				if (outRhs6 != null) System.arraycopy(a.vec6A, 0, outRhs6, outRhsOff, 6)
+			// Accumulate final iteration pure-window (G_data, rhs_data) before adding prior + ridge
+			val isFinalIter = (it == STRAP_N_IRLS - 1)
+			if (isFinalIter) {
+				if (outG36 != null) {
+					for (i in 0 until 36) outG36[outGOff + i] += a.mat6A[i]
+				}
+				if (outRhs6 != null) {
+					for (i in 0 until 6) outRhs6[outRhsOff + i] += a.vec6A[i]
+				}
 			}
 			for (i in 0 until 36) {
 				a.mat6C[i] = a.mat6A[i] + if (usePrior) a.gRun[gPrOff + i] else 0.0
@@ -3388,6 +3540,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			for (i in 0 until 6) {
 				a.mat6C[i * 6 + i] += STRAP_LAM
 				a.vec6D[i] = a.vec6A[i] + (if (usePrior) a.rhsRun[uPrOff + i] else 0.0) + STRAP_LAM * uNom[uPrOff + i]
+			}
+			if (isFinalIter) {
+				if (outG36 != null) {
+					for (i in 0 until 36) a.gRun[gPrOff + i] += a.mat6A[i]
+				}
+				if (outRhs6 != null) {
+					for (i in 0 until 6) a.rhsRun[uPrOff + i] += a.vec6A[i]
+				}
 			}
 			if (!IkMath.solveSpdCholeskyInPlace(6, a.mat6C, a.vec6D, a.vec6B, a.mat6B)) {
 				System.arraycopy(uNom, uPrOff, a.vec6B, 0, 6)
@@ -3533,6 +3693,397 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		for (i in 0 until 36) a.gExitNext[gOff + i] += a.mat6A[i]
 		for (i in 0 until 6) a.rhsExitNext[rOff + i] += a.vec6A[i]
 		return count
+	}
+
+	private fun resetWindowStrapQualityStats() {
+		winTrkBpSqSum.fill(0.0)
+		winTrkLoSqSum.fill(0.0)
+		winTrkKfrobSum.fill(0.0)
+		winTrkUpCnt.fill(0)
+		winTrkExitKfrobSum.fill(0.0)
+		winTrkExitUpCnt.fill(0)
+		winEdgeRelRmsNum.fill(0.0)
+		winEdgeRelRmsDen.fill(0.0)
+		winEdgeRelRmsCnt.fill(0)
+		winEdgeExitGateOk.fill(false)
+		winEdgeStrapClean.fill(false)
+	}
+
+	/** Decays body/leg strap normal matrices (`E0..E5, E8`; `E6/E7` untouched) with `< 1e-20` FTZ flush. */
+	private fun decayStrapGramBodyLegs(gArr: DoubleArray, rhsArr: DoubleArray, decay: Double) {
+		for (e in 0 until NUM_EDGES_TOTAL) {
+			if (e == 6 || e == 7) continue
+			val gOff = e * 36
+			val rOff = e * 6
+			for (i in 0 until 36) {
+				val v = gArr[gOff + i] * decay
+				gArr[gOff + i] = if (abs(v) < 1e-20) 0.0 else v
+			}
+			for (i in 0 until 6) {
+				val v = rhsArr[rOff + i] * decay
+				rhsArr[rOff + i] = if (abs(v) < 1e-20) 0.0 else v
+			}
+		}
+	}
+
+	/**
+	 * Accumulates per-tracker 25 Hz `kFrob` / low-band accel RMS (from hot `dstBuf`) and 50 Hz
+	 * `[5.0, 14.0] Hz` zero-phase Butterworth bounce power (`LP(14 Hz) - LP(5 Hz)` from `ringImuAcc`,
+	 * `0 B` Arena growth) once per active body/leg tracker (`0..6`) per segment on Pass 1.
+	 */
+	private fun accumulateTrackerQualityStatsForSeg(
+		a: Arena,
+		segOff: Int,
+		segSeq0: Long,
+		nSeg: Int,
+		nCache: Int,
+		dtMed: Double,
+		slot: Int,
+		dstBuf: FloatArray,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		if (slot !in 0 until MOUNT_SLOTS || nSeg <= 0 || nCache <= 0) return true
+		var loSq = 0.0
+		var kfSum = 0.0
+		var upCnt = 0
+		var exKfSum = 0.0
+		var exCnt = 0
+		for (j in 0 until nCache) {
+			if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val fl = a.segFlags[segOff + (j shl 1)].toInt()
+			if ((fl and SFLAG_UPRIGHT_ACT) == 0) continue
+			val bOff = j * 12
+			val ax = dstBuf[bOff + 0].toDouble()
+			val ay = dstBuf[bOff + 1].toDouble()
+			val az = dstBuf[bOff + 2].toDouble()
+			loSq += ax * ax + ay * ay + az * az
+			var kSq = 0.0
+			for (m in 3 until 12) {
+				val kv = dstBuf[bOff + m].toDouble()
+				kSq += kv * kv
+			}
+			val kf = sqrt(kSq)
+			kfSum += kf
+			upCnt++
+			if ((fl and SFLAG_EXIT_SLICE) != 0) {
+				exKfSum += kf
+				exCnt++
+			}
+		}
+		winTrkLoSqSum[slot] += loSq
+		winTrkKfrobSum[slot] += kfSum
+		winTrkUpCnt[slot] += upCnt
+		winTrkExitKfrobSum[slot] += exKfSum
+		winTrkExitUpCnt[slot] += exCnt
+
+		if (upCnt == 0 || nSeg < 8) return true
+		val tauHi = 1.0 / (2.0 * PI * BOUNCE_BP_HI_HZ)
+		val tauLo = 1.0 / (2.0 * PI * BOUNCE_BP_LO_HZ)
+		val accSlotOff = slot * 3
+		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
+		var bpSq = 0.0
+		for (c in 0 until 3) {
+			for (i in 0 until nSeg) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				a.filtFwd[i] = a.ringImuAcc[ringIdx(segSeq0 + i) * 27 + accSlotOff + c].toDouble()
+			}
+			if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tauHi, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) {
+				return false
+			}
+			var subStart = 0
+			while (subStart < nSeg) {
+				if (checkAbort(paced, epoch, startSeq)) return false
+				var subEnd = subStart + 1
+				var prevT = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
+				while (subEnd < nSeg) {
+					if ((subEnd and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					val curT = a.ringTSec[ringIdx(segSeq0 + subEnd)] - t0Abs
+					val dt = curT - prevT
+					if (dt <= 0.0 || dt > GAP_RESET_S) break
+					prevT = curT
+					subEnd++
+				}
+				val m = subEnd - subStart
+				if (m >= 8) {
+					val pad = (3.0 * tauLo / max(dtMed, 1e-4)).roundToInt().coerceIn(4, min(MAX_PAD, m - 1))
+					val nExt = m + 2 * pad
+					val tFirst = a.ringTSec[ringIdx(segSeq0 + subStart)] - t0Abs
+					val xFirst = a.ringImuAcc[ringIdx(segSeq0 + subStart) * 27 + accSlotOff + c].toDouble()
+					for (i in 0 until pad) {
+						val j = subStart + pad - i
+						val rj = ringIdx(segSeq0 + j)
+						val tj = a.ringTSec[rj] - t0Abs
+						a.filtTExt[i] = tFirst - (tj - tFirst)
+						a.filtXExt[i] = 2.0 * xFirst - a.ringImuAcc[rj * 27 + accSlotOff + c].toDouble()
+					}
+					for (i in 0 until m) {
+						if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+						val ri = ringIdx(segSeq0 + subStart + i)
+						a.filtTExt[pad + i] = a.ringTSec[ri] - t0Abs
+						a.filtXExt[pad + i] = a.ringImuAcc[ri * 27 + accSlotOff + c].toDouble()
+					}
+					val tLast = a.ringTSec[ringIdx(segSeq0 + subEnd - 1)] - t0Abs
+					val xLast = a.ringImuAcc[ringIdx(segSeq0 + subEnd - 1) * 27 + accSlotOff + c].toDouble()
+					for (i in 0 until pad) {
+						val j = subEnd - 2 - i
+						val rj = ringIdx(segSeq0 + j)
+						val tj = a.ringTSec[rj] - t0Abs
+						a.filtTExt[pad + m + i] = tLast + (tLast - tj)
+						a.filtXExt[pad + m + i] = 2.0 * xLast - a.ringImuAcc[rj * 27 + accSlotOff + c].toDouble()
+					}
+					if (!damp2ExactForwardInPlace1ChPaced(a.filtXExt, a.filtTExt, nExt, tauLo, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) {
+						return false
+					}
+					if (!damp2ExactBackwardInPlace1ChPaced(a.filtXExt, a.filtTExt, nExt, tauLo, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) {
+						return false
+					}
+					var ie = (subStart + 1) and 1.inv()
+					while (ie < subEnd) {
+						if ((ie and 127) == 0 && checkAbort(paced, epoch, startSeq)) return false
+						if ((a.segFlags[segOff + ie].toInt() and SFLAG_UPRIGHT_ACT) != 0) {
+							val bp = a.filtFwd[ie] - a.filtXExt[pad + (ie - subStart)]
+							bpSq += bp * bp
+						}
+						ie += 2
+					}
+				}
+				subStart = subEnd
+			}
+		}
+		winTrkBpSqSum[slot] += bpSq
+		return true
+	}
+
+	/**
+	 * Accumulates unweighted `w_e = dtEff * kRamp` pure-window residual `rel_rms` numerator/denominator
+	 * for `E0..E5` directly from hot `trkBufA`/`trkBufB` evaluated at the pure-window solution `uPure`
+	 * (`lam = 2.0`, unbiased by decayed `gPrior`, matching Stage D `bgref_streaming_core.py`).
+	 */
+	private fun accumulateEdgeRelRmsForSeg(
+		a: Arena,
+		edgeIdx: Int,
+		segOff: Int,
+		segSeq0: Long,
+		nSeg: Int,
+		nCache: Int,
+		mOff: Int,
+		mLen: Int,
+	): Boolean {
+		if (edgeIdx !in 0 until M4A_EDGE_COUNT || nCache < 12) return true
+		val gOff = edgeIdx * 36
+		val rOff = edgeIdx * 6
+		for (r in 0 until 6) {
+			val r6 = r * 6
+			for (c in 0 until 6) {
+				a.mat6A[r6 + c] = 0.5 * (a.gDataSeg[gOff + r6 + c] + a.gDataSeg[gOff + c * 6 + r])
+			}
+			a.mat6A[r6 + r] += M4A_FALLBACK_LAM
+			a.vec6A[r] = a.rhsDataSeg[rOff + r] + M4A_FALLBACK_LAM * uNom[rOff + r]
+		}
+		if (IkMath.solveSpdCholeskyInPlace(6, a.mat6A, a.vec6A, a.vec6B, a.mat6B)) {
+			clampEdgeAnatomical(edgeIdx, a.vec6B)
+		} else {
+			System.arraycopy(uNom, rOff, a.vec6B, 0, 6)
+		}
+		val u0 = a.vec6B[0]
+		val u1 = a.vec6B[1]
+		val u2 = a.vec6B[2]
+		val u3 = a.vec6B[3]
+		val u4 = a.vec6B[4]
+		val u5 = a.vec6B[5]
+		val p = EDGE_PARENT[edgeIdx]
+		val c = EDGE_CHILD[edgeIdx]
+		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
+		var num = 0.0
+		var den = 0.0
+		var selCnt = 0
+		for (j in 0 until nCache) {
+			if ((j and 31) == 0 && checkAbortActiveNow()) return false
+			val i50 = j shl 1
+			if ((a.segFlags[segOff + i50].toInt() and SFLAG_UPRIGHT_ACT) == 0) continue
+			val bOff = j * 12
+			val kp00 = a.trkBufA[bOff + 3].toDouble()
+			val kp01 = a.trkBufA[bOff + 4].toDouble()
+			val kp02 = a.trkBufA[bOff + 5].toDouble()
+			val kp10 = a.trkBufA[bOff + 6].toDouble()
+			val kp11 = a.trkBufA[bOff + 7].toDouble()
+			val kp12 = a.trkBufA[bOff + 8].toDouble()
+			val kp20 = a.trkBufA[bOff + 9].toDouble()
+			val kp21 = a.trkBufA[bOff + 10].toDouble()
+			val kp22 = a.trkBufA[bOff + 11].toDouble()
+			val kc00 = a.trkBufB[bOff + 3].toDouble()
+			val kc01 = a.trkBufB[bOff + 4].toDouble()
+			val kc02 = a.trkBufB[bOff + 5].toDouble()
+			val kc10 = a.trkBufB[bOff + 6].toDouble()
+			val kc11 = a.trkBufB[bOff + 7].toDouble()
+			val kc12 = a.trkBufB[bOff + 8].toDouble()
+			val kc20 = a.trkBufB[bOff + 9].toDouble()
+			val kc21 = a.trkBufB[bOff + 10].toDouble()
+			val kc22 = a.trkBufB[bOff + 11].toDouble()
+			val kpFrobSq = kp00 * kp00 + kp01 * kp01 + kp02 * kp02 + kp10 * kp10 + kp11 * kp11 + kp12 * kp12 + kp20 * kp20 + kp21 * kp21 + kp22 * kp22
+			val kcFrobSq = kc00 * kc00 + kc01 * kc01 + kc02 * kc02 + kc10 * kc10 + kc11 * kc11 + kc12 * kc12 + kc20 * kc20 + kc21 * kc21 + kc22 * kc22
+			val kMaxSq = max(kpFrobSq, kcFrobSq)
+			if (kMaxSq < 1.44) continue
+			val kRamp = if (kMaxSq >= 7.84) {
+				1.0
+			} else {
+				(sqrt(kMaxSq) - OnlineTrackerPositionEstimator.TORSO_K_FROB_MIN) /
+					(OnlineTrackerPositionEstimator.TORSO_K_FROB_FULL - OnlineTrackerPositionEstimator.TORSO_K_FROB_MIN)
+			}
+			val dtEff = cacheStepDt(a, segSeq0, nSeg, j)
+			val tRel = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
+			val thP = interpGridYawRad(a, mOff, mLen, tRel, p)
+			val thC = interpGridYawRad(a, mOff, mLen, tRel, c)
+			val cp = cos(thP)
+			val sp = sin(thP)
+			val cc = cos(thC)
+			val sc = sin(thC)
+			val apx0 = a.trkBufA[bOff + 0].toDouble()
+			val apy = a.trkBufA[bOff + 1].toDouble()
+			val apz0 = a.trkBufA[bOff + 2].toDouble()
+			val acx0 = a.trkBufB[bOff + 0].toDouble()
+			val acy = a.trkBufB[bOff + 1].toDouble()
+			val acz0 = a.trkBufB[bOff + 2].toDouble()
+			val yx = (cc * acx0 + sc * acz0) - (cp * apx0 + sp * apz0)
+			val yy = acy - apy
+			val yz = (-sc * acx0 + cc * acz0) - (-sp * apx0 + cp * apz0)
+			val a00 = cp * kp00 + sp * kp20
+			val a01 = cp * kp01 + sp * kp21
+			val a02 = cp * kp02 + sp * kp22
+			val a03 = -(cc * kc00 + sc * kc20)
+			val a04 = -(cc * kc01 + sc * kc21)
+			val a05 = -(cc * kc02 + sc * kc22)
+			val a20 = -sp * kp00 + cp * kp20
+			val a21 = -sp * kp01 + cp * kp21
+			val a22 = -sp * kp02 + cp * kp22
+			val a23 = -(-sc * kc00 + cc * kc20)
+			val a24 = -(-sc * kc01 + cc * kc21)
+			val a25 = -(-sc * kc02 + cc * kc22)
+			val rx = yx - (a00 * u0 + a01 * u1 + a02 * u2 + a03 * u3 + a04 * u4 + a05 * u5)
+			val ry = yy - (kp10 * u0 + kp11 * u1 + kp12 * u2 - kc10 * u3 - kc11 * u4 - kc12 * u5)
+			val rz = yz - (a20 * u0 + a21 * u1 + a22 * u2 + a23 * u3 + a24 * u4 + a25 * u5)
+			val w = dtEff * kRamp
+			num += w * (rx * rx + ry * ry + rz * rz)
+			den += w * (yx * yx + yy * yy + yz * yz)
+			selCnt++
+		}
+		winEdgeRelRmsNum[edgeIdx] += num
+		winEdgeRelRmsDen[edgeIdx] += den
+		winEdgeRelRmsCnt[edgeIdx] += selCnt
+		return true
+	}
+
+	/**
+	 * Finalizes per-edge M3 exiting EIV/bounce gates (`E0..E5, E8`; `E6/E7` untouched) and M4a
+	 * pure-window `uWinBg` + `windowStrapClean` (`E0..E5` ONLY) outside locks (`0 B` alloc).
+	 * Uses free scratch `a.vec9A..D` (`vec9E..J` mounting state preserved untouched).
+	 */
+	private fun finalizeWindowStrapMetricsAndM4a(
+		a: Arena,
+		winEpochDurS: Double,
+		mode6T: Boolean,
+		hasLeftArm: Boolean,
+		hasRightArm: Boolean,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		winEpochDurSec = winEpochDurS
+		for (k in 0 until NUM_IMUS) {
+			if (k < MOUNT_SLOTS && winTrkUpCnt[k] >= 12) {
+				val invN = 1.0 / winTrkUpCnt[k]
+				val bpRms = sqrt(max(0.0, winTrkBpSqSum[k] * invN))
+				val loRms = sqrt(max(0.0, winTrkLoSqSum[k] * invN))
+				a.vec9A[k] = bpRms
+				a.vec9B[k] = bpRms / max(loRms, 0.15)
+				a.vec9C[k] = winTrkKfrobSum[k] * invN
+			} else {
+				a.vec9A[k] = 0.0
+				a.vec9B[k] = 0.0
+				a.vec9C[k] = 0.0
+			}
+			a.vec9D[k] = if (k < MOUNT_SLOTS && winTrkExitUpCnt[k] >= 8) {
+				winTrkExitKfrobSum[k] / winTrkExitUpCnt[k]
+			} else {
+				0.0
+			}
+		}
+
+		for (e in 0 until NUM_EDGES_TOTAL) {
+			if (checkAbortNow(paced, epoch, startSeq)) return false
+			winEdgeExitGateOk[e] = false
+			winEdgeStrapClean[e] = false
+			System.arraycopy(uNom, e * 6, winEdgeUWin, e * 6, 6)
+			if (!isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) continue
+			if (e == 6 || e == 7) {
+				// Keep E6/E7 arms untouched for M3 exiting prior and excluded from M4a re-anchor
+				winEdgeExitGateOk[e] = true
+				continue
+			}
+			val p = EDGE_PARENT[e]
+			val c = EDGE_CHILD[e]
+			val isTorso = (e == 0 || e == 1 || e == 8)
+			val bpLim = if (isTorso) M4A_BOUNCE_RMS_TORSO_MAX else M4A_BOUNCE_RMS_LEG_MAX
+			val bpMax = max(a.vec9A[p], a.vec9A[c])
+			val brMax = max(a.vec9B[p], a.vec9B[c])
+			val bounceOk = bpMax <= bpLim && brMax <= M4A_BOUNCE_RATIO_MAX
+			val exitKfrob = 0.5 * (a.vec9D[p] + a.vec9D[c])
+			winEdgeExitGateOk[e] = bounceOk && (exitKfrob >= M4A_MIN_MEAN_KFROB)
+
+			if (e !in 0 until M4A_EDGE_COUNT) continue
+			val gOff = e * 36
+			val rOff = e * 6
+			val minEigWin = cyclicJacobi6x6Eigenvalues(a.gDataSeg, gOff, a.vec6C, a.mat6B)
+			val meanKfrob = 0.5 * (a.vec9C[p] + a.vec9C[c])
+			val relRms = if (winEdgeRelRmsCnt[e] >= 8 && winEdgeRelRmsDen[e] > 1e-9) {
+				sqrt(max(0.0, winEdgeRelRmsNum[e] / max(winEdgeRelRmsDen[e], 1e-12)))
+			} else {
+				1.0
+			}
+			val relLim = if (e == 0) M4A_MAX_REL_RMS_E0 else M4A_MAX_REL_RMS
+			val slipClean = !a.segSlipFound[p] && !a.segSlipFound[c]
+			val clean = (winEpochDurS >= M4A_MIN_WINDOW_DUR_S) &&
+				slipClean &&
+				bounceOk &&
+				(minEigWin >= M4A_MIN_EIG_WIN) &&
+				(meanKfrob >= M4A_MIN_MEAN_KFROB) &&
+				(relRms <= relLim)
+
+			// Anchor pure-window solve weakly at lam=20 toward frozen uOnlineHat when locked for this edge
+			// (exact Stage D M4a_on50); fallback to lam=2 toward uNom if edge is unlocked or no snapshot supplied yet.
+			val useFrozenAnchor = snapHasFrozenOnlineU && ((snapFrozenOnlineLockedMask and (1 shl e)) != 0)
+			val anchorArr = if (useFrozenAnchor) snapFrozenOnlineU else uNom
+			val lam = if (useFrozenAnchor) STRAP_LAM else M4A_FALLBACK_LAM
+			for (r in 0 until 6) {
+				val r6 = r * 6
+				for (col in 0 until 6) {
+					a.mat6A[r6 + col] = 0.5 * (a.gDataSeg[gOff + r6 + col] + a.gDataSeg[gOff + col * 6 + r])
+				}
+				a.mat6A[r6 + r] += lam
+				a.vec6A[r] = a.rhsDataSeg[rOff + r] + lam * anchorArr[rOff + r]
+			}
+			if (IkMath.solveSpdCholeskyInPlace(6, a.mat6A, a.vec6A, a.vec6B, a.mat6B)) {
+				var allFinite = true
+				for (i in 0 until 6) {
+					if (!a.vec6B[i].isFinite()) {
+						allFinite = false
+						break
+					}
+				}
+				if (allFinite) {
+					clampEdgeAnatomical(e, a.vec6B)
+					System.arraycopy(a.vec6B, 0, winEdgeUWin, rOff, 6)
+					winEdgeStrapClean[e] = clean
+				} else {
+					System.arraycopy(anchorArr, rOff, winEdgeUWin, rOff, 6)
+				}
+			} else {
+				System.arraycopy(anchorArr, rOff, winEdgeUWin, rOff, 6)
+			}
+		}
+		return true
 	}
 
 	/** Zero-alloc 3-DOF CHEST->HMD lever-arm solver using `trkBufA` (CHEST=2) + `hmdAhf`. */
@@ -3726,7 +4277,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		u6Off: Int,
 	) {
 		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
-		val calEndS = min(60.0, max(20.0, 0.45 * durS))
+		val calEndS = min(CAL_WINDOW_MAX_S, max(20.0, 0.45 * durS))
 		val u0 = a.uPass1[u6Off + 0]
 		val u1 = a.uPass1[u6Off + 1]
 		val u2 = a.uPass1[u6Off + 2]
@@ -3867,6 +4418,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		uArr: DoubleArray,
 		uOff: Int,
 		applyCalDebias: Boolean,
+		skipUnlockedBodyEdges: Boolean,
 	): Boolean {
 		val u0 = uArr[uOff + 0]
 		val u1 = uArr[uOff + 1]
@@ -3875,7 +4427,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val u4 = uArr[uOff + 4]
 		val u5 = uArr[uOff + 5]
 		val t0Abs = a.ringTSec[ringIdx(segSeq0)]
-		if (applyCalDebias && !a.calEdgeLocked[edgeIdx]) {
+		if (applyCalDebias && !a.calEdgeLocked[edgeIdx] && (skipUnlockedBodyEdges || edgeIdx == 6 || edgeIdx == 7)) {
 			for (lm in 0 until mLen) {
 				val oOff = (mOff + lm) * GRID_OBS_STRIDE
 				a.gridObs[oOff + GOBS_DNET + edgeIdx] = 0.0
@@ -4116,10 +4668,16 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val uChDst = if (passIdx == 0) a.uChPass0 else a.uChPass1
 		val applyCal = (passIdx == 1 && applyCalForSeg)
 		val doComputeCal = applyCal && recomputeCal
+		val skipUnlockedBodyInCalWindow = doComputeCal && (durS <= CAL_WINDOW_MAX_S)
 		var exitFrames = 0
+		var segTrkStatsMask = 0
 
 		// Group 1: parent HIP=0 in trkBufA -> E0(0,1), E2(0,3), E3(0,4), E8(0,2)
 		if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, 0, a.trkBufA, epoch, paced, startSeq)) return -1
+		if (passIdx == 1 && (segTrkStatsMask and 1) == 0) {
+			if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, 0, a.trkBufA, epoch, paced, startSeq)) return -1
+			segTrkStatsMask = segTrkStatsMask or 1
+		}
 		if (passIdx == 0) markHipWindowRmsGate(a, segOff, segSeq0, nCache, mOff, mLen)
 		for (e in GROUP1_EDGES) {
 			if (!isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) {
@@ -4128,6 +4686,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			val child = EDGE_CHILD[e]
 			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, child, a.trkBufB, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && child < MOUNT_SLOTS && (segTrkStatsMask and (1 shl child)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, child, a.trkBufB, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl child)
+			}
 			val eig = solveEdgeStrapFromCache(
 				a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 				uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
@@ -4135,6 +4697,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (eig < 0.0) return -1
 			if (passIdx == 1) {
 				a.segMinEig[e] = eig
+				if (e < M4A_EDGE_COUNT && !accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
 				if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
 				if (accumExit) {
 					val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
@@ -4142,13 +4705,21 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					exitFrames += ef
 				}
 			}
-			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal)) return -1
+			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal, skipUnlockedBodyInCalWindow)) return -1
 		}
 
 		// Group 2: E1(1,2) [skipped on 6T], then CHEST=2 in trkBufA -> E6(2,7), E7(2,8), CH->HMD
 		if (!mode6T) {
 			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, 1, a.trkBufA, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && (segTrkStatsMask and (1 shl 1)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, 1, a.trkBufA, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl 1)
+			}
 			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, 2, a.trkBufB, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && (segTrkStatsMask and (1 shl 2)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, 2, a.trkBufB, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl 2)
+			}
 			run {
 				val e = 1
 				val eig = solveEdgeStrapFromCache(
@@ -4158,6 +4729,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (eig < 0.0) return -1
 				if (passIdx == 1) {
 					a.segMinEig[e] = eig
+					if (!accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
 					if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
 					if (accumExit) {
 						val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
@@ -4165,13 +4737,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 						exitFrames += ef
 					}
 				}
-				if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal)) return -1
+				if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal, skipUnlockedBodyInCalWindow)) return -1
 			}
 			// Copy cached CHEST(2) from trkBufB into trkBufA (saves 1 full 12-ch filter pass!)
 			System.arraycopy(a.trkBufB, 0, a.trkBufA, 0, nCache * 12)
 		} else {
 			clearInactiveEdgeBuffers(a, 1, passIdx, mOff, mLen, uDst)
 			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, 2, a.trkBufA, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && (segTrkStatsMask and (1 shl 2)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, 2, a.trkBufA, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl 2)
+			}
 		}
 		for (e in GROUP2_CHEST_PARENT_EDGES) {
 			if (!isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) {
@@ -4194,7 +4770,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					exitFrames += ef
 				}
 			}
-			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal)) return -1
+			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal, skipUnlockedBodyInCalWindow)) return -1
 		}
 		// CHEST=2 is already hot in trkBufA -> solve CH->HMD right here!
 		if (passIdx == 0 && !streamHmdToCache(a, segSeq0, nSeg, dtMed, epoch, paced, startSeq)) return -1
@@ -4204,8 +4780,18 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		// Group 3 & 4: legs E4(3,5) and E5(4,6)
 		for (e in LEG_EDGES) {
-			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, EDGE_PARENT[e], a.trkBufA, epoch, paced, startSeq)) return -1
-			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, EDGE_CHILD[e], a.trkBufB, epoch, paced, startSeq)) return -1
+			val pSlot = EDGE_PARENT[e]
+			val cSlot = EDGE_CHILD[e]
+			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, pSlot, a.trkBufA, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && pSlot < MOUNT_SLOTS && (segTrkStatsMask and (1 shl pSlot)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, pSlot, a.trkBufA, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl pSlot)
+			}
+			if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, cSlot, a.trkBufB, epoch, paced, startSeq)) return -1
+			if (passIdx == 1 && cSlot < MOUNT_SLOTS && (segTrkStatsMask and (1 shl cSlot)) == 0) {
+				if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, cSlot, a.trkBufB, epoch, paced, startSeq)) return -1
+				segTrkStatsMask = segTrkStatsMask or (1 shl cSlot)
+			}
 			val eig = solveEdgeStrapFromCache(
 				a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 				uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
@@ -4213,6 +4799,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (eig < 0.0) return -1
 			if (passIdx == 1) {
 				a.segMinEig[e] = eig
+				if (!accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
 				if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
 				if (accumExit) {
 					val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
@@ -4220,7 +4807,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					exitFrames += ef
 				}
 			}
-			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal)) return -1
+			if (!extractEdgeWindowObsFromCache(a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal, skipUnlockedBodyInCalWindow)) return -1
 		}
 		return exitFrames
 	}
@@ -4396,6 +4983,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	/**
 	 * Reference v3 Fix A: Diagonal Cauchy + Bayesian-mixture continuity covariance `Q_rob`
 	 * across a pure-yaw reset boundary (`sigma_cont=0.25 deg`, `cauchy=3.0 deg`, `slip=35 deg`, `p_slip=0.04`).
+	 * On the live latest segment boundary (`isLiveLatestBoundary = true`), replaces the offline
+	 * `iPost < 10` rigid bypass with smooth Corroborated Causal Continuity (`alpha = I_post / (I_post + I_conf)`),
+	 * preventing uncorroborated pre-tap strap slips from yanking standing posture while preserving fast
+	 * continuity once walking corroborates the pre-reset state.
 	 */
 	private fun computeRobustContinuityQ(
 		a: Arena,
@@ -4407,13 +4998,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		lDiffOff: Int,
 		dtGapS: Double,
 		stepActive: Boolean,
+		isLiveLatestBoundary: Boolean,
 		outQDiagOff: Int,
 	) {
 		val qv = if (stepActive) Q_ACT_VAR else Q_DEAD_VAR
-		val dtClamped = dtGapS.coerceIn(0.0, 300.0)
+		val dtClamped = if (dtGapS.isFinite()) dtGapS.coerceIn(0.0, 300.0) else 0.0
 		val qInVar = YAW_CONT_SIGMA_RAD * YAW_CONT_SIGMA_RAD + qv * dtClamped
 		val cRad = YAW_CONT_CAUCHY_RAD
 		val slipVar = YAW_CONT_SLIP_RAD * YAW_CONT_SLIP_RAD
+		val maxQVar = max(qInVar, slipVar)
 		val logPriorOdds = ln(YAW_CONT_P_SLIP / (1.0 - YAW_CONT_P_SLIP))
 
 		// Marginal info & variance of L_pre and L_post via zero-alloc Cholesky diag inverse
@@ -4427,30 +5020,56 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 			val vPre = a.vec9A[k]
 			val vPost = a.vec9B[k]
+			if (!vPre.isFinite() || !vPost.isFinite()) {
+				a.chainQRob[outQDiagOff + k] = slipVar
+				continue
+			}
 			val iPre = max(0.0, (1.0 / max(vPre, 1e-12)) - 1e-4)
 			val iPost = max(0.0, (1.0 / max(vPost, 1e-12)) - 1e-4)
-			if (iPre < 10.0 || iPost < 10.0) {
-				a.chainQRob[outQDiagOff + k] = qInVar
+			if (!isLiveLatestBoundary) {
+				if (iPre < 10.0 || iPost < 10.0) {
+					a.chainQRob[outQDiagOff + k] = qInVar
+					continue
+				}
+			} else if (iPost <= 1e-6) {
+				a.chainQRob[outQDiagOff + k] = slipVar
 				continue
 			}
 			val predPost = IkMath.wrapRad(a.chainMuPre[muPreOff + k] - a.chainDhw[dhwOff + k])
 			val ek = IkMath.wrapRad(predPost - a.chainMuPost[muPostOff + k])
+			if (!ek.isFinite()) {
+				a.chainQRob[outQDiagOff + k] = slipVar
+				continue
+			}
 			val vComb = vPre + vPost + qInVar
 			val zK = abs(ek) / sqrt(max(vComb, 1e-12))
 			val u = ek / cRad
 			val wc = 1.0 / (1.0 + u * u)
-			val logOdds = (
-				logPriorOdds +
-					0.5 *
-					ln(vComb / (vComb + slipVar)) +
-					0.5 *
-					(ek * ek) *
-					(1.0 / vComb - 1.0 / (vComb + slipVar))
-				).coerceIn(-50.0, 50.0)
+			val rawLogOdds = logPriorOdds +
+				0.5 *
+				ln(vComb / (vComb + slipVar)) +
+				0.5 *
+				(ek * ek) *
+				(1.0 / vComb - 1.0 / (vComb + slipVar))
+			val logOdds = if (rawLogOdds.isFinite()) rawLogOdds.coerceIn(-50.0, 50.0) else 50.0
 			val pIn = 1.0 / (1.0 + exp(logOdds))
 			val wEff = if (zK > 2.2) wc * wc else wc
 			val iRob = pIn * (wEff / qInVar) + (1.0 - pIn) * (1.0 / slipVar)
-			a.chainQRob[outQDiagOff + k] = 1.0 / max(iRob, 1.0 / slipVar)
+			val qRobRaw = 1.0 / max(iRob, 1.0 / slipVar)
+			if (!qRobRaw.isFinite()) {
+				a.chainQRob[outQDiagOff + k] = slipVar
+				continue
+			}
+			if (isLiveLatestBoundary) {
+				val alpha = iPost / (iPost + YAW_CONT_CONF_INFO_RAD2)
+				val oneMinusAlpha = 1.0 - alpha
+				val qEffNum = vPre * (alpha * qRobRaw + oneMinusAlpha * slipVar) + qRobRaw * slipVar
+				val qEffDen = max(1e-12, vPre + alpha * slipVar + oneMinusAlpha * qRobRaw)
+				val qEff = qEffNum / qEffDen
+				a.chainQRob[outQDiagOff + k] = if (qEff.isFinite()) qEff.coerceIn(qInVar, maxQVar) else slipVar
+			} else {
+				a.chainQRob[outQDiagOff + k] = qRobRaw.coerceIn(qInVar, maxQVar)
+			}
 		}
 	}
 
@@ -4471,6 +5090,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.gridLocW[LOCW_ARM_SNAP_META + 5] = a.armPriorTSec[1]
 		a.gridLocW[LOCW_ARM_SNAP_META + 6] = a.armDeffPrev[0]
 		a.gridLocW[LOCW_ARM_SNAP_META + 7] = a.armDeffPrev[1]
+		for (i in 0 until 2 * ARM_DEFF_GRID_MAX) {
+			a.gridLocW[LOCW_ARM_ACC_SNAP_LOSS + i] = a.armDeffAccLoss[i].toDouble()
+		}
+		a.gridLocW[LOCW_ARM_ACC_SNAP_W + 0] = a.armDeffAccW[0]
+		a.gridLocW[LOCW_ARM_ACC_SNAP_W + 1] = a.armDeffAccW[1]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_RAD + 0] = a.armCh2MRad[0]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_RAD + 1] = a.armCh2MRad[1]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_VALID + 0] = a.armCh2MValid[0]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_VALID + 1] = a.armCh2MValid[1]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + 0] = a.armCh2MN[0]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + 1] = a.armCh2MN[1]
 		true
 	}
 
@@ -4512,6 +5142,18 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.armCandTSec[1] = 0.0
 		a.armCandDeff[0] = 0.0
 		a.armCandDeff[1] = 0.0
+		a.gridLocW[LOCW_ARM_ACC_CAND_ACT + 0] = 0.0
+		a.gridLocW[LOCW_ARM_ACC_CAND_ACT + 1] = 0.0
+		a.armCh2CandMRad[0] = 0.0
+		a.armCh2CandMRad[1] = 0.0
+		a.armCh2CandMValid[0] = 0.0
+		a.armCh2CandMValid[1] = 0.0
+		a.armCh2CandMN[0] = 0.0
+		a.armCh2CandMN[1] = 0.0
+		a.gridLocW[LOCW_ARM_PACKED_SIDE] = -1.0
+		val ch2Enabled = runArmCh2
+		if (ch2Enabled) a.armCh2Stats[0] += 1.0
+		for (i in 0 until 2 * ARM_DEFF_META_STRIDE) a.gridLocW[LOCW_ARM_DEFF_META + i] = 0.0
 		if (!runArmFixB || (!hasLeftArm && !hasRightArm)) return 0
 		if (!snapshotArmPriorsLocked(a, epoch)) return -1
 
@@ -4658,366 +5300,116 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 		}
 
-		// Strictly independent per-arm loop (side 0 = L_UA slot 7, side 1 = R_UA slot 8)
+		val dLo = max(0.05, lLa - 0.06)
+		val dHi = lLa + 0.145
+		val nGrid = min(ARM_DEFF_GRID_MAX - 1, (((dHi - dLo) / 0.01) + 1e-6).toInt() + 1)
+		val isFirstResetAnchor = a.segAtRcStart[chainHead] &&
+			(
+				a.segRstType[chainHead] == ResetType.MOUNTING.code ||
+					a.segRstType[chainHead] == ResetType.MOUNTING_ONLY.code ||
+					a.segRstType[chainHead] == ResetType.FULL.code
+				)
+
+		// Pass 1: Per-arm G2 pack, bin partition, G4/G5(b) pre-check, and streaming d_eff curves
+		var packedSide = -1
 		for (side in 0 until 2) {
 			val hasArm = if (side == 0) hasLeftArm else hasRightArm
 			val anyHand = if (side == 0) anyLeftHand else anyRightHand
 			if (!hasArm || !anyHand) continue
-
-			val armSlot = 7 + side
-			val handFlag = if (side == 0) RFLAG_LHAND_OK else RFLAG_RHAND_OK
-			val handFrozenFlag = if (side == 0) RFLAG_LHAND_FROZEN else RFLAG_RHAND_FROZEN
-			val hasArmFlag = if (side == 0) RFLAG_HAS_L_ARM else RFLAG_HAS_R_ARM
-			val handOff = side * 3
-			val otherHandFlag = if (side == 0) RFLAG_RHAND_OK else RFLAG_LHAND_OK
-			val otherHandFrozenFlag = if (side == 0) RFLAG_RHAND_FROZEN else RFLAG_LHAND_FROZEN
-			val otherHandOff = (1 - side) * 3
-			val sgn = if (side == 0) -1.0 else 1.0
-			val armFreshBit = 1 shl armSlot
-			val chFreshBit = 1 shl 2
-
+			if (!packArmGeometryAndBins(
+					a, side, chainHead, nSegs, startSeq, winEndIdx, tWinStart,
+					ws, sd, lUa, maxNeckReach, maxShReachInit, tau4, epoch, paced,
+				)
+			) {
+				return -1
+			}
+			packedSide = side
+			val metaOff = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
+			val nOk = a.gridLocW[metaOff + ADM_NOK].roundToInt()
+			val nBins = a.gridLocW[metaOff + ADM_NBINS].roundToInt()
+			val hotPlugInChain = a.gridLocW[metaOff + ADM_HOTPLUG] > 0.5
 			val snapPriorValid = a.gridLocW[LOCW_ARM_SNAP_META + side] > 0.5
 			val snapPriorRc = a.gridLocW[LOCW_ARM_SNAP_META + 2 + side].roundToInt()
-			val snapPriorTSec = a.gridLocW[LOCW_ARM_SNAP_META + 4 + side]
-			val snapDeffPrev = a.gridLocW[LOCW_ARM_SNAP_META + 6 + side]
-
-			// Gap #1: detect mid-window arm hot-plug (0 -> 1 transition of RFLAG_HAS_*_ARM)
-			var sawArmAbsent = false
-			var hotPlugTSess = -1e9
-			var hotPlugInChain = false
-			for (i in 0 until winEndIdx) {
-				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-				val rIdx = ringIdx(startSeq + i)
-				val present = (a.ringFlags[rIdx] and hasArmFlag) != 0
-				if (!present) {
-					sawArmAbsent = true
-				} else if (sawArmAbsent) {
-					val tHp = a.ringTSec[rIdx]
-					if (tHp >= a.segTSess0[chainHead]) {
-						hotPlugInChain = true
-						hotPlugTSess = tHp
-					}
-					sawArmAbsent = false
-				}
-			}
-
-			// G2: Per-segment pre-ZP despike, transition pad (+-18 frames), >=25 clean sub-seg 4 Hz ZP filter
-			var nOk = 0
-			for (s in 0 until MAX_SEGS) {
-				a.gridLocW[LOCW_SEG_OK_START + s] = 0.0
-				a.gridLocW[LOCW_SEG_OK_END + s] = 0.0
-			}
-			for (s in chainHead until nSegs) {
-				a.gridLocW[LOCW_SEG_OK_START + s] = nOk.toDouble()
-				if (!a.segValid[s]) {
-					a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
-					continue
-				}
-				val segOff = a.segStartIdx[s]
-				val segEnd = a.segEndIdx[s]
-				val nSeg = segEnd - segOff
-				if (nSeg < 25) {
-					a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
-					continue
-				}
-				val segSeq0 = startSeq + segOff
-				val dtMed = a.segDtMed[s]
-				val jStart = (segOff + 1) ushr 1
-				val jEnd = (segEnd + 1) ushr 1
-
-				// Pass A: raw valid per-sample mask into segUpY7[segOff .. segEnd)
-				for (i in 0 until nSeg) {
-					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-					val rIdx = ringIdx(segSeq0 + i)
-					val rfl = a.ringFlags[rIdx]
-					var rawOk = (rfl and handFlag) != 0 &&
-						(rfl and handFrozenFlag) == 0 &&
-						(rfl and hasArmFlag) != 0 &&
-						(rfl and RFLAG_PAUSE) == 0
-					if (rawOk) {
-						val hx = a.ringHandPos[rIdx * 6 + handOff + 0].toDouble()
-						val hy = a.ringHandPos[rIdx * 6 + handOff + 1].toDouble()
-						val hz = a.ringHandPos[rIdx * 6 + handOff + 2].toDouble()
-						val n2 = hx * hx + hy * hy + hz * hz
-						if (!n2.isFinite() || n2 <= 1e-8) rawOk = false
-					}
-					if (rawOk && hotPlugInChain && a.ringTSec[rIdx] < hotPlugTSess) rawOk = false
-					a.segUpY7[segOff + i] = if (rawOk) 1 else 0
-					a.segUpY7[MAX_WIN + segOff + i] = 0
-				}
-
-				// Pass B: detect transitions (0 <-> 1), freeze/hot-plug edges, dt gaps, and raw teleports > max(0.08, 4.5*dt)
-				for (i in 1 until nSeg) {
-					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-					val curOk = a.segUpY7[segOff + i].toInt() != 0
-					val prevOk = a.segUpY7[segOff + i - 1].toInt() != 0
-					if (curOk != prevOk) {
-						a.segUpY7[MAX_WIN + segOff + i] = 1
-					} else if (curOk) {
-						val rIdx = ringIdx(segSeq0 + i)
-						val pIdx = ringIdx(segSeq0 + i - 1)
-						val dt = a.ringTSec[rIdx] - a.ringTSec[pIdx]
-						if (dt <= 0.0 || dt > GAP_RESET_S) {
-							a.segUpY7[MAX_WIN + segOff + i] = 1
-						} else {
-							val dx = a.ringHandPos[rIdx * 6 + handOff + 0].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 0].toDouble()
-							val dy = a.ringHandPos[rIdx * 6 + handOff + 1].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 1].toDouble()
-							val dz = a.ringHandPos[rIdx * 6 + handOff + 2].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 2].toDouble()
-							val dp = sqrt(dx * dx + dy * dy + dz * dz)
-							if (dp > max(0.08, ARM_HMM_MAX_HAND_SPD_MS * dt)) {
-								a.segUpY7[MAX_WIN + segOff + i] = 1
-							}
-						}
-					}
-				}
-
-				// Pass C: pad +-18 frames (+-0.35 s) around every discontinuity
-				for (i in 0 until nSeg) {
-					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-					if (a.segUpY7[MAX_WIN + segOff + i].toInt() != 0) {
-						val lo = max(0, i - DISCONT_PAD_FRAMES)
-						val hi = min(nSeg - 1, i + DISCONT_PAD_FRAMES)
-						for (kPad in lo..hi) a.segUpY7[segOff + kPad] = 0
-					}
-				}
-
-				// Pass D: enforce clean contiguous sub-segment length >= 25 samples (0.50 s)
-				var cleanCount = 0
-				var runStart = 0
-				while (runStart < nSeg) {
-					while (runStart < nSeg && a.segUpY7[segOff + runStart].toInt() == 0) runStart++
-					if (runStart >= nSeg) break
-					var runEnd = runStart + 1
-					var prevT = a.ringTSec[ringIdx(segSeq0 + runStart)]
-					while (runEnd < nSeg && a.segUpY7[segOff + runEnd].toInt() != 0) {
-						val curT = a.ringTSec[ringIdx(segSeq0 + runEnd)]
-						val dt = curT - prevT
-						if (dt <= 0.0 || dt > GAP_RESET_S) break
-						prevT = curT
-						runEnd++
-					}
-					val runLen = runEnd - runStart
-					if (runLen < ARM_MIN_CLEAN_SUBSEG) {
-						for (kClr in runStart until runEnd) a.segUpY7[segOff + kClr] = 0
-					} else {
-						cleanCount += runLen
-					}
-					runStart = runEnd
-				}
-				if (cleanCount < ARM_MIN_CLEAN_SUBSEG) {
-					a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
-					continue
-				}
-
-				// Filter p_hand strictly per clean contiguous sub-segment -> trkBufB[ARM_PHF_OFF..]
-				for (axis in 0 until 3) {
-					for (i in 0 until nSeg) {
-						if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-						a.filtFwd[i] = if (a.segUpY7[segOff + i].toInt() != 0) {
-							a.ringHandPos[ringIdx(segSeq0 + i) * 6 + handOff + axis].toDouble()
-						} else {
-							0.0
-						}
-					}
-					if (!zpFiltFiltMasked1ChPaced(
-							a, segSeq0, nSeg, a.segUpY7, segOff, ARM_MIN_CLEAN_SUBSEG,
-							dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq,
-						)
-					) {
-						return -1
-					}
-					for (j in jStart until jEnd) {
-						if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-						a.trkBufB[ARM_PHF_OFF + j * 3 + axis] = a.filtFwd[(j shl 1) - segOff].toFloat()
-					}
-				}
-
-				// Filter raw R_ua col 1 (up-axis -> u_arm = -col1) -> trkBufB[ARM_UARM_OFF..]
-				for (axis in 0 until 3) {
-					val elem = axis * 3 + 1
-					for (i in 0 until nSeg) {
-						if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-						a.filtFwd[i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + armSlot * 3, elem)
-					}
-					if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return -1
-					for (j in jStart until jEnd) {
-						if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return -1
-						a.trkBufB[ARM_UARM_OFF + j * 3 + axis] = a.filtFwd[(j shl 1) - segOff].toFloat()
-					}
-				}
-
-				// Pack valid 25 Hz geometry into trkBufA (12 floats/sample) with initial G3 reach & filtered speed gate
-				var prevValidT = -1e9
-				var prevPhx = 0.0
-				var prevPhy = 0.0
-				var prevPhz = 0.0
-				for (j in jStart until jEnd) {
-					if ((j and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
-					val winI = j shl 1
-					if (a.segUpY7[winI].toInt() == 0) continue
-					val rIdx = ringIdx(startSeq + winI)
-					val rfl = a.ringFlags[rIdx]
-					val sfl = a.segFlags[winI].toInt()
-					if ((rfl and armFreshBit) == 0 || (rfl and chFreshBit) == 0) continue
-					if ((sfl and (SFLAG_BAD_GLOBAL or SFLAG_SIT or SFLAG_KNEEL or SFLAG_LIE)) != 0) continue
-
-					val pnkx = a.hmdAhf[j * 3 + 0].toDouble()
-					val pnky = a.hmdAhf[j * 3 + 1].toDouble()
-					val pnkz = a.hmdAhf[j * 3 + 2].toDouble()
-					val phx = a.trkBufB[ARM_PHF_OFF + j * 3 + 0].toDouble()
-					val phy = a.trkBufB[ARM_PHF_OFF + j * 3 + 1].toDouble()
-					val phz = a.trkBufB[ARM_PHF_OFF + j * 3 + 2].toDouble()
-					val dnx = phx - pnkx
-					val dny = phy - pnky
-					val dnz = phz - pnkz
-					if (sqrt(dnx * dnx + dny * dny + dnz * dnz) > maxNeckReach) continue
-
-					val pshx = pnkx + (sgn * ws) * a.trkBufB[j * 3 + 0].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 0].toDouble()
-					val pshy = pnky + (sgn * ws) * a.trkBufB[j * 3 + 1].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 1].toDouble()
-					val pshz = pnkz + (sgn * ws) * a.trkBufB[j * 3 + 2].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 2].toDouble()
-					val hrx = phx - pshx
-					val hry = phy - pshy
-					val hrz = phz - pshz
-					val dShH = sqrt(hrx * hrx + hry * hry + hrz * hrz)
-					if (dShH < 0.10 || dShH > maxShReachInit) continue
-
-					val tAbs = a.ringTSec[rIdx]
-					val dtH = tAbs - prevValidT
-					var okSpd = true
-					if (prevValidT > -1e8 && dtH > 1e-4 && dtH <= 0.25) {
-						val sdx = phx - prevPhx
-						val sdy = phy - prevPhy
-						val sdz = phz - prevPhz
-						if (sqrt(sdx * sdx + sdy * sdy + sdz * sdz) / dtH > ARM_HMM_MAX_HAND_SPD_MS) okSpd = false
-					}
-					prevValidT = tAbs
-					prevPhx = phx
-					prevPhy = phy
-					prevPhz = phz
-					if (!okSpd) continue
-
-					var ux = a.trkBufB[ARM_UARM_OFF + j * 3 + 0].toDouble()
-					var uy = a.trkBufB[ARM_UARM_OFF + j * 3 + 1].toDouble()
-					var uz = a.trkBufB[ARM_UARM_OFF + j * 3 + 2].toDouble()
-					val un = sqrt(ux * ux + uy * uy + uz * uz)
-					if (un > 1e-6) {
-						val inv = 1.0 / un
-						ux *= inv
-						uy *= inv
-						uz *= inv
-					} else {
-						ux = 0.0
-						uy = 1.0
-						uz = 0.0
-					}
-					val tiltDeg = acos(uy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-					val uax = -ux
-					val uay = -uy
-					val uaz = -uz
-					val aVal = hrx * uax + hrz * uaz
-					val bVal = hrx * uaz - hrz * uax
-					val cVal = hrx * hrx + hry * hry + hrz * hrz + lUa * lUa - 2.0 * lUa * (hry * uay)
-					val rAmp = hypot(aVal, bVal)
-					val dMin = sqrt(max(1e-12, cVal - 2.0 * lUa * rAmp))
-					val dMax = sqrt(max(1e-12, cVal + 2.0 * lUa * rAmp))
-
-					if (nOk < MAX_CACHE) {
-						val dst = nOk * ARM_PACK_STRIDE
-						a.trkBufA[dst + 0] = (tAbs - tWinStart).toFloat()
-						a.trkBufA[dst + 1] = aVal.toFloat()
-						a.trkBufA[dst + 2] = bVal.toFloat()
-						a.trkBufA[dst + 3] = cVal.toFloat()
-						a.trkBufA[dst + 4] = tiltDeg.toFloat()
-						a.trkBufA[dst + 5] = dShH.toFloat()
-						a.trkBufA[dst + 6] = phx.toFloat()
-						a.trkBufA[dst + 7] = phy.toFloat()
-						a.trkBufA[dst + 8] = phz.toFloat()
-						a.trkBufA[dst + 9] = j.toFloat()
-						a.trkBufA[dst + 10] = dMin.toFloat()
-						a.trkBufA[dst + 11] = dMax.toFloat()
-						nOk++
-					}
-				}
-				a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
-			}
-
-			val isFirstResetAnchor = a.segAtRcStart[chainHead] &&
-				(
-					a.segRstType[chainHead] == ResetType.MOUNTING.code ||
-						a.segRstType[chainHead] == ResetType.MOUNTING_ONLY.code ||
-						a.segRstType[chainHead] == ResetType.FULL.code
-					)
 			val canUseExitPrior = useWarmStart &&
 				chainHead == 0 &&
 				snapPriorValid &&
 				snapPriorRc == a.segRc[0] &&
 				!isFirstResetAnchor &&
 				!hotPlugInChain
-
-			if (nOk < 10 && !canUseExitPrior) continue
-
-			// G6: Estimate continuous per-arm d_eff in [max(0.05, L_la - 0.06), L_la + 0.145]
-			var dEff = estimateArmDeff(
-				a, 0, nOk, lUa, lLa,
-				dEffPrev = if (useWarmStart && !isFirstResetAnchor && !hotPlugInChain) snapDeffPrev else 0.0,
-				useContinuity = true,
-				epoch = epoch,
-				paced = paced,
-				startSeq = startSeq,
-			)
-			if (!dEff.isFinite()) return -1
-			val originalDeff = dEff
-
-			// Partition latest chain segments into non-overlapping dt_bin = 8.0 s bins (M <= 46)
-			var nBins = 0
-			for (s in chainHead until nSegs) {
-				if (!a.segValid[s] || nBins >= ARM_HMM_MAX_BINS) continue
-				val segT0 = a.segTSess0[s]
-				val segT1 = a.segTSess1[s]
-				val dur = max(0.0, segT1 - segT0)
-				val rawBins = max(1, ceil(max(dur, ARM_HMM_DT_BIN_S) / ARM_HMM_DT_BIN_S).toInt())
-				val nBinsSeg = min(rawBins, ARM_HMM_MAX_BINS - nBins)
-				val binW = if (dur > 1e-6) dur / nBinsSeg else ARM_HMM_DT_BIN_S
-				val sOk0 = a.gridLocW[LOCW_SEG_OK_START + s].roundToInt()
-				val sOk1 = a.gridLocW[LOCW_SEG_OK_END + s].roundToInt()
-				var qCursor = sOk0
-				for (b in 0 until nBinsSeg) {
-					val tEdgeHi = (segT0 - tWinStart) + (b + 1) * binW
-					val q0 = qCursor
-					if (b == nBinsSeg - 1) {
-						qCursor = sOk1
-					} else {
-						while (qCursor < sOk1 && a.trkBufA[qCursor * ARM_PACK_STRIDE].toDouble() < tEdgeHi) {
-							qCursor++
-						}
-					}
-					val q1 = qCursor
-					val tRelMid = (b + 0.5) * binW
-					val bmOff = HMM_BIN_META_OFF + nBins * HMM_BIN_META_STRIDE
-					a.gridObs[bmOff + BM_TSESS] = segT0 + tRelMid
-					a.gridObs[bmOff + BM_TREL] = tRelMid
-					a.gridObs[bmOff + BM_WEFF] = 0.0
-					a.gridObs[bmOff + BM_SEG] = s.toDouble()
-					a.gridObs[bmOff + BM_Q0] = q0.toDouble()
-					a.gridObs[bmOff + BM_Q1] = q1.toDouble()
-					a.gridObs[bmOff + BM_MED_RES] = 0.0
-					a.gridObs[bmOff + BM_MAD_RES] = 0.0
-					a.gridObs[bmOff + BM_THSM] = 0.0
-					a.gridObs[bmOff + BM_SIGLOC] = 90.0
-					a.gridObs[bmOff + BM_SLOC] = 0.0
-					a.gridObs[bmOff + BM_MFAR] = 0.0
-					a.gridLocW[LOCW_BIN_SWAP + nBins] = 0.0
-					a.gridLocW[LOCW_BIN_HAS_RES + nBins] = 0.0
-					a.gridLocW[LOCW_BIN_MED_ABS + nBins] = 0.0
-					nBins++
+			val snapAccW = a.gridLocW[LOCW_ARM_ACC_SNAP_W + side]
+			if (snapAccW > 0.0) {
+				val snapDLo = a.gridLocW[LOCW_ARM_ACC_SNAP_LOSS + side * ARM_DEFF_GRID_MAX + ARM_DEFF_GRID_MAX - 1]
+				val dLoMismatch = useWarmStart && !isFirstResetAnchor && (!snapDLo.isFinite() || abs(snapDLo - dLo) > 0.002)
+				if (hotPlugInChain || dLoMismatch) {
+					a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side] = -1.0
 				}
 			}
-			if (nBins == 0) continue
+			if ((nOk < 10 && !canUseExitPrior) || nBins == 0) continue
+			if (!computeArmDeffWindowCurves(
+					a, side, chainHead, nSegs, nBins, tWinStart, tNextStartSess,
+					useWarmStart, isFirstResetAnchor, hotPlugInChain,
+					lUa, lLa, dLo, dHi, nGrid, epoch, paced, startSeq,
+				)
+			) {
+				return -1
+			}
+		}
 
-			// Evaluate bin log-likelihoods with G3, G4, G5, G7
+		// Pass 2: Final d_eff (with 0.5x G45-gated L+R pooling), G3..G8 circular HMM & publication
+		val firstSide = if (packedSide == 1) 1 else 0
+		for (passIdx in 0 until 2) {
+			val side = if (passIdx == 0) firstSide else 1 - firstSide
+			val hasArm = if (side == 0) hasLeftArm else hasRightArm
+			val anyHand = if (side == 0) anyLeftHand else anyRightHand
+			if (!hasArm || !anyHand) continue
+
+			val armSlot = 7 + side
+			val otherHandFlag = if (side == 0) RFLAG_RHAND_OK else RFLAG_LHAND_OK
+			val otherHandFrozenFlag = if (side == 0) RFLAG_RHAND_FROZEN else RFLAG_LHAND_FROZEN
+			val otherHandOff = (1 - side) * 3
+			val sgn = if (side == 0) -1.0 else 1.0
+
+			val snapPriorValid = a.gridLocW[LOCW_ARM_SNAP_META + side] > 0.5
+			val snapPriorRc = a.gridLocW[LOCW_ARM_SNAP_META + 2 + side].roundToInt()
+			val snapPriorTSec = a.gridLocW[LOCW_ARM_SNAP_META + 4 + side]
+			val snapDeffPrev = a.gridLocW[LOCW_ARM_SNAP_META + 6 + side]
+
+			val metaOff = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
+			val nOk = a.gridLocW[metaOff + ADM_NOK].roundToInt()
+			val nBins = a.gridLocW[metaOff + ADM_NBINS].roundToInt()
+			val hotPlugInChain = a.gridLocW[metaOff + ADM_HOTPLUG] > 0.5
+			val canUseExitPrior = useWarmStart &&
+				chainHead == 0 &&
+				snapPriorValid &&
+				snapPriorRc == a.segRc[0] &&
+				!isFirstResetAnchor &&
+				!hotPlugInChain
+			if ((nOk < 10 && !canUseExitPrior) || nBins == 0) continue
+
+			if (side != packedSide) {
+				if (!packArmGeometryAndBins(
+						a, side, chainHead, nSegs, startSeq, winEndIdx, tWinStart,
+						ws, sd, lUa, maxNeckReach, maxShReachInit, tau4, epoch, paced,
+					)
+				) {
+					return -1
+				}
+				packedSide = side
+			}
+
+			// F4_G45_acc24_halfLR: Exact Bayes d_eff with cross-window accumulation + 0.5x G45-gated L+R pooling
+			var dEff = selectArmFinalDeff(
+				a, side, hasLeftArm, hasRightArm, useWarmStart,
+				isFirstResetAnchor, hotPlugInChain, snapDeffPrev, lLa, dLo, dHi, nGrid,
+			)
+			val originalDeff = dEff
+			a.gridLocW[metaOff + ADM_ORIG_D] = dEff
+			for (m in 0 until nBins) a.gridLocW[LOCW_ARM_DEFF_BINS + m] = dEff
+
+			// Evaluate bin log-likelihoods with G3, G5(a), G7 (G4 & G5(b) already cached in LOCW_BIN_G45_OK)
 			for (m in 0 until nBins) {
 				if (!evalArmBinLogLik(
-						a, m, startSeq, armSlot, sgn, ws, sd, lUa, dEff,
+						a, m, startSeq, sgn, ws, sd, lUa, dEff,
 						otherHandFlag, otherHandFrozenFlag, otherHandOff,
 						epoch, paced,
 					)
@@ -5115,6 +5507,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 			}
 			if (switchBin < 0) switchBin = absSwitchBin
+			var g6Switched = false
 			if (switchBin >= 0) {
 				val swQ0 = a.gridObs[HMM_BIN_META_OFF + switchBin * HMM_BIN_META_STRIDE + BM_Q0].roundToInt()
 				val dEffPost = estimateArmDeff(
@@ -5149,7 +5542,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val origPostMedAbs = if (nOrigPost >= 2) IkMath.medianInPlace(a.sortBuf, nOrigPost) else 0.0
 					for (m in switchBin until nBins) {
 						if (!evalArmBinLogLik(
-								a, m, startSeq, armSlot, sgn, ws, sd, lUa, dEffPost,
+								a, m, startSeq, sgn, ws, sd, lUa, dEffPost,
 								otherHandFlag, otherHandFrozenFlag, otherHandOff,
 								epoch, paced,
 							)
@@ -5166,10 +5559,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val postMedAbs = if (nPostRes >= 2) IkMath.medianInPlace(a.sortBuf, nPostRes) else 1.0
 					if (postMedAbs < 0.035 && postMedAbs < origPostMedAbs - 0.010) {
 						dEff = dEffPost
+						g6Switched = true
+						for (m in switchBin until nBins) a.gridLocW[LOCW_ARM_DEFF_BINS + m] = dEffPost
 						if (switchBin > 0 && abs(dEffPre - dEffOrig) > 0.015) {
 							for (m in 0 until switchBin) {
+								a.gridLocW[LOCW_ARM_DEFF_BINS + m] = dEffPre
 								if (!evalArmBinLogLik(
-										a, m, startSeq, armSlot, sgn, ws, sd, lUa, dEffPre,
+										a, m, startSeq, sgn, ws, sd, lUa, dEffPre,
 										otherHandFlag, otherHandFrozenFlag, otherHandOff,
 										epoch, paced,
 									)
@@ -5181,7 +5577,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					} else {
 						for (m in switchBin until nBins) {
 							if (!evalArmBinLogLik(
-									a, m, startSeq, armSlot, sgn, ws, sd, lUa, dEffOrig,
+									a, m, startSeq, sgn, ws, sd, lUa, dEffOrig,
 									otherHandFlag, otherHandFrozenFlag, otherHandOff,
 									epoch, paced,
 								)
@@ -5190,6 +5586,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 							}
 						}
 					}
+				}
+			}
+
+			if (ch2Enabled) {
+				if (!runArmCh2Pass(
+						a, side, armSlot, chainHead, nSegs, nBins, nOk, startSeq, sgn, ws, sd, lUa, tau4,
+						isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess,
+						otherHandFlag, otherHandFrozenFlag, epoch, paced,
+					)
+				) {
+					return -1
 				}
 			}
 
@@ -5295,6 +5702,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armOutDeff[side] = dEff.toFloat()
 				a.armOutSigmaDeg[side] = pubSigLoc.toFloat()
 				a.armCandDeff[side] = dEff
+				val exitW = a.gridLocW[metaOff + ADM_EXIT_W]
+				val accCleared = a.gridLocW[metaOff + ADM_ACC_CLEARED] > 0.5
+				if (g6Switched) {
+					a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side] = -1.0
+				} else if (useWarmStart && exitW > 0.0) {
+					val base = side * ARM_DEFF_GRID_MAX
+					val snapBase = LOCW_ARM_ACC_SNAP_LOSS + base
+					val exitBase = LOCW_ARM_EXIT_CURVE + base
+					val candBase = LOCW_ARM_ACC_CAND_LOSS + base
+					val prevW = a.gridLocW[LOCW_ARM_ACC_SNAP_W + side]
+					var nextW = prevW * ARM_DEFF_ACC_DECAY + exitW
+					for (di in 0 until nGrid) {
+						a.gridLocW[candBase + di] = a.gridLocW[snapBase + di] *
+							ARM_DEFF_ACC_DECAY +
+							exitW *
+							a.gridLocW[exitBase + di]
+					}
+					if (nextW > ARM_DEFF_ACC_W_MAX) {
+						val sc = ARM_DEFF_ACC_W_MAX / nextW
+						for (di in 0 until nGrid) a.gridLocW[candBase + di] *= sc
+						nextW = ARM_DEFF_ACC_W_MAX
+					}
+					for (di in nGrid until ARM_DEFF_GRID_MAX - 1) a.gridLocW[candBase + di] = 0.0
+					a.gridLocW[candBase + ARM_DEFF_GRID_MAX - 1] = dLo
+					a.gridLocW[LOCW_ARM_ACC_CAND_W + side] = nextW
+					a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side] = 1.0
+				} else if (accCleared) {
+					a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side] = -1.0
+				}
 				if (a.armOutActiveMask == (1 shl side) &&
 					acquiredArmEpoch != epoch &&
 					abs(originalDeff - dEff) <= 1e-7 &&
@@ -5311,7 +5747,987 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armOutSigmaDeg[side] = 90f
 			}
 		}
+		a.gridLocW[LOCW_ARM_PACKED_SIDE] = packedSide.toDouble()
 		return a.armOutActiveMask
+	}
+
+	/**
+	 * Per-arm `G2` despike/pad/4 Hz ZP filter, 25 Hz geometry pack into `trkBufA`, `8.0 s` bin
+	 * partition into `HMM_BIN_META_OFF`, and lightweight `G4` + `G5(b)` bin pre-check cached in
+	 * `LOCW_BIN_G45_OK`. Extracted from `runArmControllerHmmV31` to stay well below HotSpot C2's
+	 * `8,000 B` `HugeMethodLimit` at `0 B/slice` allocation.
+	 */
+	private fun packArmGeometryAndBins(
+		a: Arena,
+		side: Int,
+		chainHead: Int,
+		nSegs: Int,
+		startSeq: Long,
+		winEndIdx: Int,
+		tWinStart: Double,
+		ws: Double,
+		sd: Double,
+		lUa: Double,
+		maxNeckReach: Double,
+		maxShReachInit: Double,
+		tau4: Double,
+		epoch: Long,
+		paced: Boolean,
+	): Boolean {
+		val armSlot = 7 + side
+		val handFlag = if (side == 0) RFLAG_LHAND_OK else RFLAG_RHAND_OK
+		val handFrozenFlag = if (side == 0) RFLAG_LHAND_FROZEN else RFLAG_RHAND_FROZEN
+		val hasArmFlag = if (side == 0) RFLAG_HAS_L_ARM else RFLAG_HAS_R_ARM
+		val handOff = side * 3
+		val sgn = if (side == 0) -1.0 else 1.0
+		val armFreshBit = 1 shl armSlot
+		val chFreshBit = 1 shl 2
+
+		// Gap #1: detect mid-window arm hot-plug (0 -> 1 transition of RFLAG_HAS_*_ARM)
+		var sawArmAbsent = false
+		var hotPlugTSess = -1e9
+		var hotPlugInChain = false
+		for (i in 0 until winEndIdx) {
+			if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+			val rIdx = ringIdx(startSeq + i)
+			val present = (a.ringFlags[rIdx] and hasArmFlag) != 0
+			if (!present) {
+				sawArmAbsent = true
+			} else if (sawArmAbsent) {
+				val tHp = a.ringTSec[rIdx]
+				if (tHp >= a.segTSess0[chainHead]) {
+					hotPlugInChain = true
+					hotPlugTSess = tHp
+				}
+				sawArmAbsent = false
+			}
+		}
+
+		// G2: Per-segment pre-ZP despike, transition pad (+-18 frames), >=25 clean sub-seg 4 Hz ZP filter
+		var nOk = 0
+		for (s in 0 until MAX_SEGS) {
+			a.gridLocW[LOCW_SEG_OK_START + s] = 0.0
+			a.gridLocW[LOCW_SEG_OK_END + s] = 0.0
+		}
+		for (s in chainHead until nSegs) {
+			a.gridLocW[LOCW_SEG_OK_START + s] = nOk.toDouble()
+			if (!a.segValid[s]) {
+				a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
+				continue
+			}
+			val segOff = a.segStartIdx[s]
+			val segEnd = a.segEndIdx[s]
+			val nSeg = segEnd - segOff
+			if (nSeg < 25) {
+				a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
+				continue
+			}
+			val segSeq0 = startSeq + segOff
+			val dtMed = a.segDtMed[s]
+			val jStart = (segOff + 1) ushr 1
+			val jEnd = (segEnd + 1) ushr 1
+
+			// Pass A: raw valid per-sample mask into segUpY7[segOff .. segEnd)
+			for (i in 0 until nSeg) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				val rIdx = ringIdx(segSeq0 + i)
+				val rfl = a.ringFlags[rIdx]
+				var rawOk = (rfl and handFlag) != 0 &&
+					(rfl and handFrozenFlag) == 0 &&
+					(rfl and hasArmFlag) != 0 &&
+					(rfl and RFLAG_PAUSE) == 0
+				if (rawOk) {
+					val hx = a.ringHandPos[rIdx * 6 + handOff + 0].toDouble()
+					val hy = a.ringHandPos[rIdx * 6 + handOff + 1].toDouble()
+					val hz = a.ringHandPos[rIdx * 6 + handOff + 2].toDouble()
+					val n2 = hx * hx + hy * hy + hz * hz
+					if (!n2.isFinite() || n2 <= 1e-8) rawOk = false
+				}
+				if (rawOk && hotPlugInChain && a.ringTSec[rIdx] < hotPlugTSess) rawOk = false
+				a.segUpY7[segOff + i] = if (rawOk) 1 else 0
+				a.segUpY7[MAX_WIN + segOff + i] = 0
+			}
+
+			// Pass B: detect transitions (0 <-> 1), freeze/hot-plug edges, dt gaps, and raw teleports > max(0.08, 4.5*dt)
+			for (i in 1 until nSeg) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				val curOk = a.segUpY7[segOff + i].toInt() != 0
+				val prevOk = a.segUpY7[segOff + i - 1].toInt() != 0
+				if (curOk != prevOk) {
+					a.segUpY7[MAX_WIN + segOff + i] = 1
+				} else if (curOk) {
+					val rIdx = ringIdx(segSeq0 + i)
+					val pIdx = ringIdx(segSeq0 + i - 1)
+					val dt = a.ringTSec[rIdx] - a.ringTSec[pIdx]
+					if (dt <= 0.0 || dt > GAP_RESET_S) {
+						a.segUpY7[MAX_WIN + segOff + i] = 1
+					} else {
+						val dx = a.ringHandPos[rIdx * 6 + handOff + 0].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 0].toDouble()
+						val dy = a.ringHandPos[rIdx * 6 + handOff + 1].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 1].toDouble()
+						val dz = a.ringHandPos[rIdx * 6 + handOff + 2].toDouble() - a.ringHandPos[pIdx * 6 + handOff + 2].toDouble()
+						val dp = sqrt(dx * dx + dy * dy + dz * dz)
+						if (dp > max(0.08, ARM_HMM_MAX_HAND_SPD_MS * dt)) {
+							a.segUpY7[MAX_WIN + segOff + i] = 1
+						}
+					}
+				}
+			}
+
+			// Pass C: pad +-18 frames (+-0.35 s) around every discontinuity
+			for (i in 0 until nSeg) {
+				if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				if (a.segUpY7[MAX_WIN + segOff + i].toInt() != 0) {
+					val lo = max(0, i - DISCONT_PAD_FRAMES)
+					val hi = min(nSeg - 1, i + DISCONT_PAD_FRAMES)
+					for (kPad in lo..hi) a.segUpY7[segOff + kPad] = 0
+				}
+			}
+
+			// Pass D: enforce clean contiguous sub-segment length >= 25 samples (0.50 s)
+			var cleanCount = 0
+			var runStart = 0
+			while (runStart < nSeg) {
+				while (runStart < nSeg && a.segUpY7[segOff + runStart].toInt() == 0) runStart++
+				if (runStart >= nSeg) break
+				var runEnd = runStart + 1
+				var prevT = a.ringTSec[ringIdx(segSeq0 + runStart)]
+				while (runEnd < nSeg && a.segUpY7[segOff + runEnd].toInt() != 0) {
+					val curT = a.ringTSec[ringIdx(segSeq0 + runEnd)]
+					val dt = curT - prevT
+					if (dt <= 0.0 || dt > GAP_RESET_S) break
+					prevT = curT
+					runEnd++
+				}
+				val runLen = runEnd - runStart
+				if (runLen < ARM_MIN_CLEAN_SUBSEG) {
+					for (kClr in runStart until runEnd) a.segUpY7[segOff + kClr] = 0
+				} else {
+					cleanCount += runLen
+				}
+				runStart = runEnd
+			}
+			if (cleanCount < ARM_MIN_CLEAN_SUBSEG) {
+				a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
+				continue
+			}
+
+			// Filter p_hand strictly per clean contiguous sub-segment -> trkBufB[ARM_PHF_OFF..]
+			for (axis in 0 until 3) {
+				for (i in 0 until nSeg) {
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.filtFwd[i] = if (a.segUpY7[segOff + i].toInt() != 0) {
+						a.ringHandPos[ringIdx(segSeq0 + i) * 6 + handOff + axis].toDouble()
+					} else {
+						0.0
+					}
+				}
+				if (!zpFiltFiltMasked1ChPaced(
+						a, segSeq0, nSeg, a.segUpY7, segOff, ARM_MIN_CLEAN_SUBSEG,
+						dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq,
+					)
+				) {
+					return false
+				}
+				for (j in jStart until jEnd) {
+					if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.trkBufB[ARM_PHF_OFF + j * 3 + axis] = a.filtFwd[(j shl 1) - segOff].toFloat()
+				}
+			}
+
+			// Filter raw R_ua col 1 (up-axis -> u_arm = -col1) -> trkBufB[ARM_UARM_OFF..]
+			for (axis in 0 until 3) {
+				val elem = axis * 3 + 1
+				for (i in 0 until nSeg) {
+					if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.filtFwd[i] = unpackQuat3MatElem(a.ringImuQ3, ringIdx(segSeq0 + i) * 27 + armSlot * 3, elem)
+				}
+				if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return false
+				for (j in jStart until jEnd) {
+					if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					a.trkBufB[ARM_UARM_OFF + j * 3 + axis] = a.filtFwd[(j shl 1) - segOff].toFloat()
+				}
+			}
+
+			// Pack valid 25 Hz geometry into trkBufA (12 floats/sample) with initial G3 reach & filtered speed gate
+			var prevValidT = -1e9
+			var prevPhx = 0.0
+			var prevPhy = 0.0
+			var prevPhz = 0.0
+			for (j in jStart until jEnd) {
+				if ((j and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return false
+				val winI = j shl 1
+				if (a.segUpY7[winI].toInt() == 0) continue
+				val rIdx = ringIdx(startSeq + winI)
+				val rfl = a.ringFlags[rIdx]
+				val sfl = a.segFlags[winI].toInt()
+				if ((rfl and armFreshBit) == 0 || (rfl and chFreshBit) == 0) continue
+				if ((sfl and (SFLAG_BAD_GLOBAL or SFLAG_SIT or SFLAG_KNEEL or SFLAG_LIE)) != 0) continue
+
+				val pnkx = a.hmdAhf[j * 3 + 0].toDouble()
+				val pnky = a.hmdAhf[j * 3 + 1].toDouble()
+				val pnkz = a.hmdAhf[j * 3 + 2].toDouble()
+				val phx = a.trkBufB[ARM_PHF_OFF + j * 3 + 0].toDouble()
+				val phy = a.trkBufB[ARM_PHF_OFF + j * 3 + 1].toDouble()
+				val phz = a.trkBufB[ARM_PHF_OFF + j * 3 + 2].toDouble()
+				val dnx = phx - pnkx
+				val dny = phy - pnky
+				val dnz = phz - pnkz
+				if (sqrt(dnx * dnx + dny * dny + dnz * dnz) > maxNeckReach) continue
+
+				val pshx = pnkx + (sgn * ws) * a.trkBufB[j * 3 + 0].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 0].toDouble()
+				val pshy = pnky + (sgn * ws) * a.trkBufB[j * 3 + 1].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 1].toDouble()
+				val pshz = pnkz + (sgn * ws) * a.trkBufB[j * 3 + 2].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j * 3 + 2].toDouble()
+				val hrx = phx - pshx
+				val hry = phy - pshy
+				val hrz = phz - pshz
+				val dShH = sqrt(hrx * hrx + hry * hry + hrz * hrz)
+				if (dShH < 0.10 || dShH > maxShReachInit) continue
+
+				val tAbs = a.ringTSec[rIdx]
+				val dtH = tAbs - prevValidT
+				var okSpd = true
+				if (prevValidT > -1e8 && dtH > 1e-4 && dtH <= 0.25) {
+					val sdx = phx - prevPhx
+					val sdy = phy - prevPhy
+					val sdz = phz - prevPhz
+					if (sqrt(sdx * sdx + sdy * sdy + sdz * sdz) / dtH > ARM_HMM_MAX_HAND_SPD_MS) okSpd = false
+				}
+				prevValidT = tAbs
+				prevPhx = phx
+				prevPhy = phy
+				prevPhz = phz
+				if (!okSpd) continue
+
+				var ux = a.trkBufB[ARM_UARM_OFF + j * 3 + 0].toDouble()
+				var uy = a.trkBufB[ARM_UARM_OFF + j * 3 + 1].toDouble()
+				var uz = a.trkBufB[ARM_UARM_OFF + j * 3 + 2].toDouble()
+				val un = sqrt(ux * ux + uy * uy + uz * uz)
+				if (un > 1e-6) {
+					val inv = 1.0 / un
+					ux *= inv
+					uy *= inv
+					uz *= inv
+				} else {
+					ux = 0.0
+					uy = 1.0
+					uz = 0.0
+				}
+				val tiltDeg = acos(uy.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+				val uax = -ux
+				val uay = -uy
+				val uaz = -uz
+				val aVal = hrx * uax + hrz * uaz
+				val bVal = hrx * uaz - hrz * uax
+				val cVal = hrx * hrx + hry * hry + hrz * hrz + lUa * lUa - 2.0 * lUa * (hry * uay)
+				val rAmp = hypot(aVal, bVal)
+				val dMin = sqrt(max(1e-12, cVal - 2.0 * lUa * rAmp))
+				val dMax = sqrt(max(1e-12, cVal + 2.0 * lUa * rAmp))
+
+				if (nOk < MAX_CACHE) {
+					val dst = nOk * ARM_PACK_STRIDE
+					a.trkBufA[dst + 0] = (tAbs - tWinStart).toFloat()
+					a.trkBufA[dst + 1] = aVal.toFloat()
+					a.trkBufA[dst + 2] = bVal.toFloat()
+					a.trkBufA[dst + 3] = cVal.toFloat()
+					a.trkBufA[dst + 4] = tiltDeg.toFloat()
+					a.trkBufA[dst + 5] = dShH.toFloat()
+					a.trkBufA[dst + 6] = phx.toFloat()
+					a.trkBufA[dst + 7] = phy.toFloat()
+					a.trkBufA[dst + 8] = phz.toFloat()
+					a.trkBufA[dst + 9] = j.toFloat()
+					a.trkBufA[dst + 10] = dMin.toFloat()
+					a.trkBufA[dst + 11] = dMax.toFloat()
+					nOk++
+				}
+			}
+			a.gridLocW[LOCW_SEG_OK_END + s] = nOk.toDouble()
+		}
+
+		// Partition latest chain segments into non-overlapping dt_bin = 8.0 s bins (M <= 46)
+		var nBins = 0
+		for (s in chainHead until nSegs) {
+			if (!a.segValid[s] || nBins >= ARM_HMM_MAX_BINS) continue
+			val segT0 = a.segTSess0[s]
+			val segT1 = a.segTSess1[s]
+			val dur = max(0.0, segT1 - segT0)
+			val rawBins = max(1, ceil(max(dur, ARM_HMM_DT_BIN_S) / ARM_HMM_DT_BIN_S).toInt())
+			val nBinsSeg = min(rawBins, ARM_HMM_MAX_BINS - nBins)
+			val binW = if (dur > 1e-6) dur / nBinsSeg else ARM_HMM_DT_BIN_S
+			val sOk0 = a.gridLocW[LOCW_SEG_OK_START + s].roundToInt()
+			val sOk1 = a.gridLocW[LOCW_SEG_OK_END + s].roundToInt()
+			var qCursor = sOk0
+			for (b in 0 until nBinsSeg) {
+				val tEdgeHi = (segT0 - tWinStart) + (b + 1) * binW
+				val q0 = qCursor
+				if (b == nBinsSeg - 1) {
+					qCursor = sOk1
+				} else {
+					while (qCursor < sOk1 && a.trkBufA[qCursor * ARM_PACK_STRIDE].toDouble() < tEdgeHi) {
+						qCursor++
+					}
+				}
+				val q1 = qCursor
+				val tRelMid = (b + 0.5) * binW
+				val bmOff = HMM_BIN_META_OFF + nBins * HMM_BIN_META_STRIDE
+				a.gridObs[bmOff + BM_TSESS] = segT0 + tRelMid
+				a.gridObs[bmOff + BM_TREL] = tRelMid
+				a.gridObs[bmOff + BM_WEFF] = 0.0
+				a.gridObs[bmOff + BM_SEG] = s.toDouble()
+				a.gridObs[bmOff + BM_Q0] = q0.toDouble()
+				a.gridObs[bmOff + BM_Q1] = q1.toDouble()
+				a.gridObs[bmOff + BM_MED_RES] = 0.0
+				a.gridObs[bmOff + BM_MAD_RES] = 0.0
+				a.gridObs[bmOff + BM_THSM] = 0.0
+				a.gridObs[bmOff + BM_SIGLOC] = 90.0
+				a.gridObs[bmOff + BM_SLOC] = 0.0
+				a.gridObs[bmOff + BM_MFAR] = 0.0
+				a.gridLocW[LOCW_BIN_SWAP + nBins] = 0.0
+				a.gridLocW[LOCW_BIN_HAS_RES + nBins] = 0.0
+				a.gridLocW[LOCW_BIN_MED_ABS + nBins] = 0.0
+				a.gridLocW[LOCW_BIN_G45_OK + nBins] = 0.0
+				nBins++
+			}
+		}
+
+		// Lightweight G4 + G5(b) bin pre-check ONCE per bin (independent of d_eff)
+		var cleanG45Bins = 0
+		for (m in 0 until nBins) {
+			val g45 = evalArmBinG45Precheck(a, m, startSeq, armSlot, epoch, paced)
+			if (g45 < 0) return false
+			if (g45 > 0) {
+				a.gridLocW[LOCW_BIN_G45_OK + m] = 1.0
+				cleanG45Bins++
+			} else {
+				a.gridLocW[LOCW_BIN_G45_OK + m] = 0.0
+			}
+		}
+
+		val metaOff = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
+		a.gridLocW[metaOff + ADM_NOK] = nOk.toDouble()
+		a.gridLocW[metaOff + ADM_NBINS] = nBins.toDouble()
+		a.gridLocW[metaOff + ADM_HOTPLUG] = if (hotPlugInChain) 1.0 else 0.0
+		a.gridLocW[metaOff + ADM_CLEAN_G45_BINS] = cleanG45Bins.toDouble()
+		return true
+	}
+
+	/**
+	 * Lightweight `d_eff`-independent `G4` (desk/stomach rest + sub-mm lock) and `G5(b)`
+	 * (IMU-vs-controller motion coherence) bin pre-check. Returns `1` on pass, `0` on fail,
+	 * `-1` on cooperative abort.
+	 */
+	private fun evalArmBinG45Precheck(
+		a: Arena,
+		m: Int,
+		startSeq: Long,
+		armSlot: Int,
+		epoch: Long,
+		paced: Boolean,
+		minStd: Double = 0.04,
+	): Int {
+		val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+		val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+		val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+		val nRaw = q1 - q0
+		if (nRaw < 5) return 0
+
+		// G4: Desk-rest & stomach-rest rejection (std(p_hand_world) >= 0.04 && std(p_hand - p_neck) >= 0.04)
+		var mWx = 0.0
+		var mWy = 0.0
+		var mWz = 0.0
+		var mRx = 0.0
+		var mRy = 0.0
+		var mRz = 0.0
+		for (q in q0 until q1) {
+			if ((q and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
+			val o = q * ARM_PACK_STRIDE
+			val phx = a.trkBufA[o + 6].toDouble()
+			val phy = a.trkBufA[o + 7].toDouble()
+			val phz = a.trkBufA[o + 8].toDouble()
+			val j = a.trkBufA[o + 9].toInt()
+			val rx = phx - a.hmdAhf[j * 3 + 0].toDouble()
+			val ry = phy - a.hmdAhf[j * 3 + 1].toDouble()
+			val rz = phz - a.hmdAhf[j * 3 + 2].toDouble()
+			mWx += phx
+			mWy += phy
+			mWz += phz
+			mRx += rx
+			mRy += ry
+			mRz += rz
+		}
+		val invRaw = 1.0 / nRaw
+		mWx *= invRaw
+		mWy *= invRaw
+		mWz *= invRaw
+		mRx *= invRaw
+		mRy *= invRaw
+		mRz *= invRaw
+		var varW = 0.0
+		var varR = 0.0
+		for (q in q0 until q1) {
+			if ((q and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1
+			val o = q * ARM_PACK_STRIDE
+			val phx = a.trkBufA[o + 6].toDouble()
+			val phy = a.trkBufA[o + 7].toDouble()
+			val phz = a.trkBufA[o + 8].toDouble()
+			val j = a.trkBufA[o + 9].toInt()
+			val dxw = phx - mWx
+			val dyw = phy - mWy
+			val dzw = phz - mWz
+			varW += dxw * dxw + dyw * dyw + dzw * dzw
+			val dxr = (phx - a.hmdAhf[j * 3 + 0].toDouble()) - mRx
+			val dyr = (phy - a.hmdAhf[j * 3 + 1].toDouble()) - mRy
+			val dzr = (phz - a.hmdAhf[j * 3 + 2].toDouble()) - mRz
+			varR += dxr * dxr + dyr * dyr + dzr * dzr
+		}
+		if (sqrt(varW * invRaw) < minStd || sqrt(varR * invRaw) < minStd) return 0
+
+		// G4 sub-mm lock check: maxSpread(p_hand) < 0.002 m over >= 1.5 s while deltaAng(UA) > 10 deg or disp(HMD) > 0.03 m
+		var qs = q0
+		while (qs < q1) {
+			if (checkAbortNow(paced, epoch, startSeq)) return -1
+			val tS = a.trkBufA[qs * ARM_PACK_STRIDE].toDouble()
+			var qe = qs + 1
+			while (qe < q1 && (a.trkBufA[qe * ARM_PACK_STRIDE].toDouble() - tS) < 1.5) qe++
+			if (qe < q1 && (qe - qs) >= 10) {
+				var minX = 1e9
+				var maxX = -1e9
+				var minY = 1e9
+				var maxY = -1e9
+				var minZ = 1e9
+				var maxZ = -1e9
+				for (q in qs..qe) {
+					val o = q * ARM_PACK_STRIDE
+					val px = a.trkBufA[o + 6].toDouble()
+					val py = a.trkBufA[o + 7].toDouble()
+					val pz = a.trkBufA[o + 8].toDouble()
+					if (px < minX) minX = px
+					if (px > maxX) maxX = px
+					if (py < minY) minY = py
+					if (py > maxY) maxY = py
+					if (pz < minZ) minZ = pz
+					if (pz > maxZ) maxZ = pz
+				}
+				val spread = max(maxX - minX, max(maxY - minY, maxZ - minZ))
+				if (spread < 0.002) {
+					val j0 = a.trkBufA[qs * ARM_PACK_STRIDE + 9].toInt()
+					val j1 = a.trkBufA[qe * ARM_PACK_STRIDE + 9].toInt()
+					val r0 = ringIdx(startSeq + (j0 shl 1))
+					val r1 = ringIdx(startSeq + (j1 shl 1))
+					val dUa = quatAngleDegFromUnit3(a.ringImuQ3, r0 * 27 + armSlot * 3, r1 * 27 + armSlot * 3)
+					val hdx = a.ringHmdPos[r1 * 3 + 0].toDouble() - a.ringHmdPos[r0 * 3 + 0].toDouble()
+					val hdy = a.ringHmdPos[r1 * 3 + 1].toDouble() - a.ringHmdPos[r0 * 3 + 1].toDouble()
+					val hdz = a.ringHmdPos[r1 * 3 + 2].toDouble() - a.ringHmdPos[r0 * 3 + 2].toDouble()
+					if (dUa > 10.0 || sqrt(hdx * hdx + hdy * hdy + hdz * hdz) > 0.03) return 0
+				}
+			}
+			qs += 10
+		}
+
+		// G5(b): Quest Pro IMU-vs-controller motion coherence (hand translates >= 0.08 m over 2 s while UA & CHEST IMUs static)
+		var qm = q0
+		while (qm < q1) {
+			if (checkAbortNow(paced, epoch, startSeq)) return -1
+			val t0 = a.trkBufA[qm * ARM_PACK_STRIDE].toDouble()
+			var q2 = qm + 1
+			while (q2 < q1 && (a.trkBufA[q2 * ARM_PACK_STRIDE].toDouble() - t0) < 2.0) q2++
+			if (q2 < q1 && (q2 - qm) >= 8) {
+				val o0 = qm * ARM_PACK_STRIDE
+				val o1 = q2 * ARM_PACK_STRIDE
+				val j0 = a.trkBufA[o0 + 9].toInt()
+				val j1 = a.trkBufA[o1 + 9].toInt()
+				val drx = (a.trkBufA[o1 + 6] - a.hmdAhf[j1 * 3 + 0]) - (a.trkBufA[o0 + 6] - a.hmdAhf[j0 * 3 + 0])
+				val dry = (a.trkBufA[o1 + 7] - a.hmdAhf[j1 * 3 + 1]) - (a.trkBufA[o0 + 7] - a.hmdAhf[j0 * 3 + 1])
+				val drz = (a.trkBufA[o1 + 8] - a.hmdAhf[j1 * 3 + 2]) - (a.trkBufA[o0 + 8] - a.hmdAhf[j0 * 3 + 2])
+				if (sqrt((drx * drx + dry * dry + drz * drz).toDouble()) >= 0.08) {
+					val r0 = ringIdx(startSeq + (j0 shl 1))
+					val r1 = ringIdx(startSeq + (j1 shl 1))
+					val dAngUa = quatAngleDegFromUnit3(a.ringImuQ3, r0 * 27 + armSlot * 3, r1 * 27 + armSlot * 3)
+					if (dAngUa < 4.0) {
+						var maxW = 0.0
+						var qStep = qm + 1
+						while (qStep <= q2) {
+							val jP = a.trkBufA[(qStep - 1) * ARM_PACK_STRIDE + 9].toInt()
+							val jC = a.trkBufA[qStep * ARM_PACK_STRIDE + 9].toInt()
+							val rP = ringIdx(startSeq + (jP shl 1))
+							val rC = ringIdx(startSeq + (jC shl 1))
+							val dtS = a.ringTSec[rC] - a.ringTSec[rP]
+							if (dtS > 1e-4 && dtS <= 0.25) {
+								val wUa = quatAngleDegFromUnit3(a.ringImuQ3, rP * 27 + armSlot * 3, rC * 27 + armSlot * 3) / dtS
+								val wCh = quatAngleDegFromUnit3(a.ringImuQ3, rP * 27 + 2 * 3, rC * 27 + 2 * 3) / dtS
+								val wm = max(wUa, wCh)
+								if (wm > maxW) maxW = wm
+								if (maxW >= 8.0) break
+							}
+							qStep += 2
+						}
+						if (maxW < 8.0) return 0
+					}
+				}
+			}
+			qm += 12
+		}
+		return 1
+	}
+
+	/**
+	 * Evaluates exact coarse-angle `min_phi` Cauchy loss across the `1 cm` `d_eff` grid for
+	 * `a.huberActIdx[0 until nSub]`, caching `sqrt(arg)` per angle in `a.sortBuf` (21x fewer sqrts).
+	 */
+	private fun evalArmDeffSubsetCurve(
+		a: Arena,
+		nSub: Int,
+		lUa: Double,
+		dLo: Double,
+		nGrid: Int,
+		outCurveOff: Int,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		for (di in 0 until nGrid) a.gridLocW[outCurveOff + di] = 1e30
+		val delta = ARM_HMM_CAUCHY_DELTA_M
+		val d2 = delta * delta
+		val invD2 = 1.0 / d2
+		val twoLua = 2.0 * lUa
+		val invNSub = 1.0 / nSub
+		var k = 0
+		while (k < ARM_HMM_K) {
+			if (checkAbortNow(paced, epoch, startSeq)) return false
+			val cg = ARM_HMM_COS[k]
+			val sg = ARM_HMM_SIN[k]
+			for (u in 0 until nSub) {
+				val o = a.huberActIdx[u] * ARM_PACK_STRIDE
+				val arg = a.trkBufA[o + 3].toDouble() - twoLua * (a.trkBufA[o + 1].toDouble() * cg + a.trkBufA[o + 2].toDouble() * sg)
+				a.sortBuf[u] = sqrt(max(1e-12, arg))
+			}
+			for (di in 0 until nGrid) {
+				if ((di and 3) == 0 && checkAbortNow(paced, epoch, startSeq)) return false
+				val dC = dLo + di * 0.01
+				var sumRho = 0.0
+				for (u in 0 until nSub) {
+					val r = a.sortBuf[u] - dC
+					sumRho += d2 * ln1p((r * r) * invD2)
+				}
+				val meanRho = sumRho * invNSub
+				if (meanRho < a.gridLocW[outCurveOff + di]) a.gridLocW[outCurveOff + di] = meanRho
+			}
+			k += 2 // 4 deg coarse step matching ref_v3_2
+		}
+		return true
+	}
+
+	/**
+	 * Computes per-segment `min_phi` Cauchy loss curve over `G45`-passing (or all) bins with
+	 * `tMinRel <= tRel < tMaxRel`. Returns effective duration in seconds (`>= 0.0`), `-1.0` if
+	 * `< 15` samples pass, or `Double.NaN` on cooperative abort.
+	 */
+	private fun computeArmDeffCurveFromBins(
+		a: Arena,
+		chainHead: Int,
+		nSegs: Int,
+		nBins: Int,
+		onlyG45: Boolean,
+		tMinRel: Double,
+		tMaxRel: Double,
+		lUa: Double,
+		lLa: Double,
+		dLo: Double,
+		nGrid: Int,
+		outCurveOff: Int,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Double {
+		val dRef = lLa + ARM_HMM_GRIP_CTRL_M
+		val dMaxFixed = sqrt(lUa * lUa + dRef * dRef + 2.0 * lUa * dRef * COS_40_DEG)
+		val dMinFixed = max(0.10, abs(lUa - lLa) + 0.04)
+		val maxSub = min(HUBER_CAP, SORT_BUF_CAP)
+
+		var nPassTotal = 0
+		var nSegWithPass = 0
+		var lastCountedSeg = -1
+		for (m in 0 until nBins) {
+			if (onlyG45 && a.gridLocW[LOCW_BIN_G45_OK + m] < 0.5) continue
+			val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+			val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+			val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+			val bSeg = a.gridObs[bmOff + BM_SEG].roundToInt()
+			for (q in q0 until q1) {
+				if ((q and 63) == 0 && checkAbort(paced, epoch, startSeq)) return Double.NaN
+				val o = q * ARM_PACK_STRIDE
+				val tq = a.trkBufA[o + 0].toDouble()
+				if (tq < tMinRel || tq >= tMaxRel) continue
+				val tilt = a.trkBufA[o + 4].toDouble()
+				val dSh = a.trkBufA[o + 5].toDouble()
+				val dSpan = a.trkBufA[o + 11].toDouble() - a.trkBufA[o + 10].toDouble()
+				if (tilt >= ARM_HMM_TILT_MIN_DEG && dSh in dMinFixed..dMaxFixed && dSpan >= ARM_HMM_D_SPAN_MIN_M) {
+					nPassTotal++
+					if (bSeg != lastCountedSeg) {
+						nSegWithPass++
+						lastCountedSeg = bSeg
+					}
+				}
+			}
+		}
+		if (nPassTotal < 15) return -1.0
+
+		// Multi-segment chain: solve separate min_phi per rc segment to eliminate yaw-reset smearing
+		if (nSegWithPass > 1) {
+			for (di in 0 until nGrid) a.gridLocW[LOCW_ARM_SEG_ACC + di] = 0.0
+			var wTot = 0.0
+			var durTot = 0.0
+			for (s in chainHead until nSegs) {
+				var nPassSeg = 0
+				var firstTSeg = 0.0
+				var lastTSeg = 0.0
+				for (m in 0 until nBins) {
+					if (onlyG45 && a.gridLocW[LOCW_BIN_G45_OK + m] < 0.5) continue
+					val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+					if (a.gridObs[bmOff + BM_SEG].roundToInt() != s) continue
+					val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+					val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+					for (q in q0 until q1) {
+						if ((q and 63) == 0 && checkAbort(paced, epoch, startSeq)) return Double.NaN
+						val o = q * ARM_PACK_STRIDE
+						val tq = a.trkBufA[o + 0].toDouble()
+						if (tq < tMinRel || tq >= tMaxRel) continue
+						val tilt = a.trkBufA[o + 4].toDouble()
+						val dSh = a.trkBufA[o + 5].toDouble()
+						val dSpan = a.trkBufA[o + 11].toDouble() - a.trkBufA[o + 10].toDouble()
+						if (tilt >= ARM_HMM_TILT_MIN_DEG && dSh in dMinFixed..dMaxFixed && dSpan >= ARM_HMM_D_SPAN_MIN_M) {
+							if (nPassSeg == 0) firstTSeg = tq
+							lastTSeg = tq
+							nPassSeg++
+						}
+					}
+				}
+				if (nPassSeg < 10) continue
+				val stride = max(1, nPassSeg / 150)
+				var nSub = 0
+				var seen = 0
+				for (m in 0 until nBins) {
+					if (onlyG45 && a.gridLocW[LOCW_BIN_G45_OK + m] < 0.5) continue
+					val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+					if (a.gridObs[bmOff + BM_SEG].roundToInt() != s) continue
+					val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+					val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+					for (q in q0 until q1) {
+						if ((q and 63) == 0 && checkAbort(paced, epoch, startSeq)) return Double.NaN
+						val o = q * ARM_PACK_STRIDE
+						val tq = a.trkBufA[o + 0].toDouble()
+						if (tq < tMinRel || tq >= tMaxRel) continue
+						val tilt = a.trkBufA[o + 4].toDouble()
+						val dSh = a.trkBufA[o + 5].toDouble()
+						val dSpan = a.trkBufA[o + 11].toDouble() - a.trkBufA[o + 10].toDouble()
+						if (tilt >= ARM_HMM_TILT_MIN_DEG && dSh in dMinFixed..dMaxFixed && dSpan >= ARM_HMM_D_SPAN_MIN_M) {
+							if ((seen % stride) == 0 && nSub < maxSub) a.huberActIdx[nSub++] = q
+							seen++
+						}
+					}
+				}
+				if (nSub < 10) continue
+				if (!evalArmDeffSubsetCurve(a, nSub, lUa, dLo, nGrid, LOCW_ARM_SUB_CURVE, epoch, paced, startSeq)) {
+					return Double.NaN
+				}
+				val durS = max(0.0, lastTSeg - firstTSeg)
+				val wS = max(1.0, durS / 8.0)
+				for (di in 0 until nGrid) {
+					a.gridLocW[LOCW_ARM_SEG_ACC + di] += wS * a.gridLocW[LOCW_ARM_SUB_CURVE + di]
+				}
+				wTot += wS
+				durTot += durS
+			}
+			if (wTot > 0.0) {
+				val invW = 1.0 / wTot
+				for (di in 0 until nGrid) a.gridLocW[outCurveOff + di] = a.gridLocW[LOCW_ARM_SEG_ACC + di] * invW
+				return durTot
+			}
+		}
+
+		// Single segment (or fallback when every individual segment had < 10 samples)
+		val stride = max(1, nPassTotal / 150)
+		var nSub = 0
+		var seen = 0
+		var firstT = 0.0
+		var lastT = 0.0
+		for (m in 0 until nBins) {
+			if (onlyG45 && a.gridLocW[LOCW_BIN_G45_OK + m] < 0.5) continue
+			val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+			val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+			val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+			for (q in q0 until q1) {
+				if ((q and 63) == 0 && checkAbort(paced, epoch, startSeq)) return Double.NaN
+				val o = q * ARM_PACK_STRIDE
+				val tq = a.trkBufA[o + 0].toDouble()
+				if (tq < tMinRel || tq >= tMaxRel) continue
+				val tilt = a.trkBufA[o + 4].toDouble()
+				val dSh = a.trkBufA[o + 5].toDouble()
+				val dSpan = a.trkBufA[o + 11].toDouble() - a.trkBufA[o + 10].toDouble()
+				if (tilt >= ARM_HMM_TILT_MIN_DEG && dSh in dMinFixed..dMaxFixed && dSpan >= ARM_HMM_D_SPAN_MIN_M) {
+					if (seen == 0) firstT = tq
+					lastT = tq
+					if ((seen % stride) == 0 && nSub < maxSub) a.huberActIdx[nSub++] = q
+					seen++
+				}
+			}
+		}
+		if (nSub < 10) return -1.0
+		if (!evalArmDeffSubsetCurve(a, nSub, lUa, dLo, nGrid, outCurveOff, epoch, paced, startSeq)) {
+			return Double.NaN
+		}
+		return max(0.0, lastT - firstT)
+	}
+
+	private fun minimizeDeffGridParabolic(
+		buf: DoubleArray,
+		off: Int,
+		nGrid: Int,
+		dLo: Double,
+		dHi: Double,
+		scale: Double,
+	): Double {
+		var bestIdx = 0
+		var bestVal = buf[off] * scale
+		for (di in 1 until nGrid) {
+			val v = buf[off + di] * scale
+			if (v < bestVal) {
+				bestVal = v
+				bestIdx = di
+			}
+		}
+		var dBest = dLo + bestIdx * 0.01
+		if (bestIdx > 0 && bestIdx < nGrid - 1) {
+			val y0 = buf[off + bestIdx - 1] * scale
+			val y1 = buf[off + bestIdx] * scale
+			val y2 = buf[off + bestIdx + 1] * scale
+			val denom = y0 - 2.0 * y1 + y2
+			if (denom > 1e-12) {
+				dBest += (0.5 * (y0 - y2) / denom).coerceIn(-0.5, 0.5) * 0.01
+			}
+		}
+		return dBest.coerceIn(dLo, dHi)
+	}
+
+	private fun minimizeCombinedDeffWithPrior(
+		a: Arena,
+		numBufOff: Int,
+		wUse: Double,
+		addOtherCombOff: Int,
+		otherWeight: Double,
+		lLa: Double,
+		dLo: Double,
+		dHi: Double,
+		nGrid: Int,
+	): Double {
+		val sigG2 = ARM_HMM_SIGMA_GEOM_M * ARM_HMM_SIGMA_GEOM_M
+		val priorScale = 2.0 * sigG2 / max(wUse, 1.0)
+		val invW = 1.0 / max(wUse, 1e-12)
+		for (di in 0 until nGrid) {
+			val dC = dLo + di * 0.01
+			val gOff = dC - lLa
+			val zCtrl = (gOff - ARM_HMM_GRIP_CTRL_M) / ARM_HMM_GRIP_CTRL_SIG_M
+			val zHand = (gOff - ARM_HMM_GRIP_HAND_M) / ARM_HMM_GRIP_HAND_SIG_M
+			val priorPen = min(0.5 * zCtrl * zCtrl, 0.5 * zHand * zHand + 2.5) * priorScale
+			val numDi = if (addOtherCombOff >= 0) {
+				a.gridLocW[numBufOff + di] + otherWeight * a.gridLocW[addOtherCombOff + di]
+			} else {
+				a.gridLocW[numBufOff + di]
+			}
+			a.gridLocW[LOCW_DEFF_SCORES + di] = numDi * invW + priorPen
+		}
+		return minimizeDeffGridParabolic(a.gridLocW, LOCW_DEFF_SCORES, nGrid, dLo, dHi, 1.0)
+	}
+
+	/**
+	 * Wave 4A `F4_G45_acc24_halfLR` per-arm `d_eff` curve builder: evaluates `G45`-clean per-segment
+	 * `winCurve` and exiting-slice `exitCurve`, guards accumulated history against resets/hot-plugs/
+	 * `> 5.5 cm` mode switches, and computes single-arm combined curves + `singleD` into `gridLocW`.
+	 */
+	private fun computeArmDeffWindowCurves(
+		a: Arena,
+		side: Int,
+		chainHead: Int,
+		nSegs: Int,
+		nBins: Int,
+		tWinStart: Double,
+		tNextStartSess: Double,
+		useWarmStart: Boolean,
+		isFirstResetAnchor: Boolean,
+		hotPlugInChain: Boolean,
+		lUa: Double,
+		lLa: Double,
+		dLo: Double,
+		dHi: Double,
+		nGrid: Int,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Boolean {
+		val base = side * ARM_DEFF_GRID_MAX
+		val snapBase = LOCW_ARM_ACC_SNAP_LOSS + base
+		val winBase = LOCW_ARM_WIN_CURVE + base
+		val exitBase = LOCW_ARM_EXIT_CURVE + base
+		val combBase = LOCW_ARM_COMB_NUM + base
+		val metaOff = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
+		val cleanG45Bins = a.gridLocW[metaOff + ADM_CLEAN_G45_BINS].roundToInt()
+
+		// 1. Current-window per-segment curve strictly over G45-passing bins (fallback to all bins only if < 15 pass)
+		val durG45 = computeArmDeffCurveFromBins(
+			a, chainHead, nSegs, nBins, onlyG45 = true, tMinRel = 0.0, tMaxRel = Double.POSITIVE_INFINITY,
+			lUa = lUa, lLa = lLa, dLo = dLo, nGrid = nGrid, outCurveOff = winBase,
+			epoch = epoch, paced = paced, startSeq = startSeq,
+		)
+		if (durG45.isNaN()) return false
+		val hasG45Curve = durG45 >= 0.0
+		var winDur = durG45
+		var hasWinCurve = hasG45Curve
+		if (!hasG45Curve) {
+			val durAll = computeArmDeffCurveFromBins(
+				a, chainHead, nSegs, nBins, onlyG45 = false, tMinRel = 0.0, tMaxRel = Double.POSITIVE_INFINITY,
+				lUa = lUa, lLa = lLa, dLo = dLo, nGrid = nGrid, outCurveOff = winBase,
+				epoch = epoch, paced = paced, startSeq = startSeq,
+			)
+			if (durAll.isNaN()) return false
+			if (durAll >= 0.0) {
+				winDur = durAll
+				hasWinCurve = true
+			}
+		}
+
+		// 2. Exiting-slice G45 curve (snapLastExitedTSec <= t < tNextStartSess, zero double-counting across strides)
+		val snapLastExitedTSec = a.snapLastExitedTSec
+		val exitMinRel = if (snapLastExitedTSec > -1e8 && snapLastExitedTSec > tWinStart) {
+			snapLastExitedTSec - tWinStart
+		} else {
+			0.0
+		}
+		var exitW = 0.0
+		if (useWarmStart &&
+			tNextStartSess > tWinStart + 1.0 &&
+			tNextStartSess > snapLastExitedTSec + 1.0 &&
+			hasG45Curve
+		) {
+			val durEx = computeArmDeffCurveFromBins(
+				a, chainHead, nSegs, nBins, onlyG45 = true,
+				tMinRel = exitMinRel, tMaxRel = tNextStartSess - tWinStart,
+				lUa = lUa, lLa = lLa, dLo = dLo, nGrid = nGrid, outCurveOff = exitBase,
+				epoch = epoch, paced = paced, startSeq = startSeq,
+			)
+			if (durEx.isNaN()) return false
+			if (durEx >= 0.0) {
+				exitW = max(0.5, min(30.0, durEx) / 10.0)
+			}
+		}
+
+		// 3. Validate snapshotted accumulator & apply > 5.5 cm mode-switch divergence guard
+		var accW = a.gridLocW[LOCW_ARM_ACC_SNAP_W + side]
+		var accCleared = false
+		var hardClear = false
+		if (!useWarmStart || isFirstResetAnchor || hotPlugInChain) {
+			if (hotPlugInChain && accW > 0.0) {
+				accCleared = true
+				hardClear = true
+			}
+			accW = 0.0
+			for (di in 0 until nGrid) a.gridLocW[snapBase + di] = 0.0
+		} else if (accW > 0.0) {
+			val snapDLo = a.gridLocW[snapBase + ARM_DEFF_GRID_MAX - 1]
+			if (!snapDLo.isFinite() || abs(snapDLo - dLo) > 0.002) {
+				accW = 0.0
+				accCleared = true
+				hardClear = true
+				for (di in 0 until nGrid) a.gridLocW[snapBase + di] = 0.0
+			}
+		}
+
+		var winW = 0.0
+		var combW = 0.0
+		var singleD = lLa + ARM_HMM_GRIP_CTRL_M
+		var armCleanOk = false
+		if (hasWinCurve) {
+			winW = max(1.0, min(120.0, winDur) / 10.0)
+			armCleanOk = cleanG45Bins >= ARM_DEFF_LR_MIN_G45_BINS && hasG45Curve
+			if (accW > 0.5 && hasG45Curve && winW >= ARM_DEFF_DIV_GUARD_MIN_WIN_W) {
+				val dAcc = minimizeDeffGridParabolic(a.gridLocW, snapBase, nGrid, dLo, dHi, 1.0 / accW)
+				for (di in 0 until nGrid) {
+					a.gridLocW[combBase + di] = winW * a.gridLocW[winBase + di]
+				}
+				val dCurReg = minimizeCombinedDeffWithPrior(a, combBase, winW, -1, 0.0, lLa, dLo, dHi, nGrid)
+				if (abs(dCurReg - dAcc) > ARM_DEFF_DIV_GUARD_M) {
+					accW = 0.0
+					accCleared = true
+					for (di in 0 until nGrid) a.gridLocW[snapBase + di] = 0.0
+				}
+			}
+			if (accW > 0.0) {
+				for (di in 0 until nGrid) {
+					a.gridLocW[combBase + di] = a.gridLocW[snapBase + di] + winW * a.gridLocW[winBase + di]
+				}
+				combW = accW + winW
+			} else {
+				for (di in 0 until nGrid) {
+					a.gridLocW[combBase + di] = winW * a.gridLocW[winBase + di]
+				}
+				combW = winW
+			}
+			singleD = minimizeCombinedDeffWithPrior(a, combBase, combW, -1, 0.0, lLa, dLo, dHi, nGrid)
+		} else if (accW > 0.0) {
+			for (di in 0 until nGrid) a.gridLocW[combBase + di] = a.gridLocW[snapBase + di]
+			combW = accW
+			singleD = minimizeCombinedDeffWithPrior(a, combBase, combW, -1, 0.0, lLa, dLo, dHi, nGrid)
+		}
+
+		a.gridLocW[LOCW_ARM_ACC_SNAP_W + side] = accW
+		a.gridLocW[metaOff + ADM_WIN_W] = winW
+		a.gridLocW[metaOff + ADM_EXIT_W] = exitW
+		a.gridLocW[metaOff + ADM_COMB_W] = combW
+		a.gridLocW[metaOff + ADM_SINGLE_D] = singleD
+		a.gridLocW[metaOff + ADM_CLEAN_OK] = if (armCleanOk) 1.0 else 0.0
+		a.gridLocW[metaOff + ADM_ACC_CLEARED] = if (accCleared) 1.0 else 0.0
+		if (hardClear) {
+			a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side] = -1.0
+		}
+		return true
+	}
+
+	private fun selectArmFinalDeff(
+		a: Arena,
+		side: Int,
+		hasLeftArm: Boolean,
+		hasRightArm: Boolean,
+		useWarmStart: Boolean,
+		isFirstResetAnchor: Boolean,
+		hotPlugInChain: Boolean,
+		snapDeffPrev: Double,
+		lLa: Double,
+		dLo: Double,
+		dHi: Double,
+		nGrid: Int,
+	): Double {
+		val dRef = lLa + ARM_HMM_GRIP_CTRL_M
+		val metaOff = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
+		val combW = a.gridLocW[metaOff + ADM_COMB_W]
+		if (combW <= 0.0) {
+			return if (useWarmStart && !isFirstResetAnchor && !hotPlugInChain && snapDeffPrev > 0.0) {
+				snapDeffPrev.coerceIn(dLo, dHi)
+			} else {
+				dRef
+			}
+		}
+		val other = 1 - side
+		val otherMetaOff = LOCW_ARM_DEFF_META + other * ARM_DEFF_META_STRIDE
+		val useLrPool = hasLeftArm &&
+			hasRightArm &&
+			a.gridLocW[metaOff + ADM_CLEAN_OK] > 0.5 &&
+			a.gridLocW[otherMetaOff + ADM_CLEAN_OK] > 0.5 &&
+			a.gridLocW[otherMetaOff + ADM_COMB_W] >= 1.0 &&
+			abs(a.gridLocW[metaOff + ADM_SINGLE_D] - a.gridLocW[otherMetaOff + ADM_SINGLE_D]) <= ARM_DEFF_LR_GATE_M
+		val combBase = LOCW_ARM_COMB_NUM + side * ARM_DEFF_GRID_MAX
+		val otherCombBase = if (useLrPool) LOCW_ARM_COMB_NUM + other * ARM_DEFF_GRID_MAX else -1
+		val wUse = if (useLrPool) combW + ARM_DEFF_LR_WEIGHT * a.gridLocW[otherMetaOff + ADM_COMB_W] else combW
+		return minimizeCombinedDeffWithPrior(
+			a, combBase, wUse, otherCombBase, ARM_DEFF_LR_WEIGHT, lLa, dLo, dHi, nGrid,
+		)
 	}
 
 	/**
@@ -5575,15 +6991,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	/**
 	 * Evaluates one `dt_bin = 8.0 s` bin's circular Cauchy log-likelihood (`K = 180`) with full
-	 * `G3` (reach/bent/tilt/span), `G4` (world & neck-relative motion + sub-mm lock),
-	 * `G5` (best-fit residual/inlier + IMU-vs-controller motion coherence), and `G7` (swapped hand).
+	 * `G3` (reach/bent/tilt/span), `G5(a)` (best-fit residual/inlier), and `G7` (swapped hand),
+	 * reusing the `G4` + `G5(b)` bin pre-check cached in `LOCW_BIN_G45_OK`.
 	 * Returns `false` on cooperative abort.
 	 */
 	private fun evalArmBinLogLik(
 		a: Arena,
 		m: Int,
 		startSeq: Long,
-		armSlot: Int,
 		sgn: Double,
 		ws: Double,
 		sd: Double,
@@ -5605,150 +7020,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.gridLocW[LOCW_BIN_HAS_RES + m] = 0.0
 		a.gridLocW[LOCW_BIN_MED_ABS + m] = 0.0
 
+		if (a.gridLocW[LOCW_BIN_G45_OK + m] < 0.5) return true
 		val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
 		val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
-		val nRaw = q1 - q0
-		if (nRaw < 5) return true
-
-		// G4: Desk-rest & stomach-rest rejection (std(p_hand_world) >= 0.04 && std(p_hand - p_neck) >= 0.04)
-		var mWx = 0.0
-		var mWy = 0.0
-		var mWz = 0.0
-		var mRx = 0.0
-		var mRy = 0.0
-		var mRz = 0.0
-		for (q in q0 until q1) {
-			if ((q and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return false
-			val o = q * ARM_PACK_STRIDE
-			val phx = a.trkBufA[o + 6].toDouble()
-			val phy = a.trkBufA[o + 7].toDouble()
-			val phz = a.trkBufA[o + 8].toDouble()
-			val j = a.trkBufA[o + 9].toInt()
-			val rx = phx - a.hmdAhf[j * 3 + 0].toDouble()
-			val ry = phy - a.hmdAhf[j * 3 + 1].toDouble()
-			val rz = phz - a.hmdAhf[j * 3 + 2].toDouble()
-			mWx += phx
-			mWy += phy
-			mWz += phz
-			mRx += rx
-			mRy += ry
-			mRz += rz
-		}
-		val invRaw = 1.0 / nRaw
-		mWx *= invRaw
-		mWy *= invRaw
-		mWz *= invRaw
-		mRx *= invRaw
-		mRy *= invRaw
-		mRz *= invRaw
-		var varW = 0.0
-		var varR = 0.0
-		for (q in q0 until q1) {
-			val o = q * ARM_PACK_STRIDE
-			val phx = a.trkBufA[o + 6].toDouble()
-			val phy = a.trkBufA[o + 7].toDouble()
-			val phz = a.trkBufA[o + 8].toDouble()
-			val j = a.trkBufA[o + 9].toInt()
-			val dxw = phx - mWx
-			val dyw = phy - mWy
-			val dzw = phz - mWz
-			varW += dxw * dxw + dyw * dyw + dzw * dzw
-			val dxr = (phx - a.hmdAhf[j * 3 + 0].toDouble()) - mRx
-			val dyr = (phy - a.hmdAhf[j * 3 + 1].toDouble()) - mRy
-			val dzr = (phz - a.hmdAhf[j * 3 + 2].toDouble()) - mRz
-			varR += dxr * dxr + dyr * dyr + dzr * dzr
-		}
-		if (sqrt(varW * invRaw) < 0.04 || sqrt(varR * invRaw) < 0.04) return true
-
-		// G4 sub-mm lock check: maxSpread(p_hand) < 0.002 m over >= 1.5 s while deltaAng(UA) > 10 deg or disp(HMD) > 0.03 m
-		var qs = q0
-		while (qs < q1) {
-			if (checkAbortNow(paced, epoch, startSeq)) return false
-			val tS = a.trkBufA[qs * ARM_PACK_STRIDE].toDouble()
-			var qe = qs + 1
-			while (qe < q1 && (a.trkBufA[qe * ARM_PACK_STRIDE].toDouble() - tS) < 1.5) qe++
-			if (qe < q1 && (qe - qs) >= 10) {
-				var minX = 1e9
-				var maxX = -1e9
-				var minY = 1e9
-				var maxY = -1e9
-				var minZ = 1e9
-				var maxZ = -1e9
-				for (q in qs..qe) {
-					val o = q * ARM_PACK_STRIDE
-					val px = a.trkBufA[o + 6].toDouble()
-					val py = a.trkBufA[o + 7].toDouble()
-					val pz = a.trkBufA[o + 8].toDouble()
-					if (px < minX) minX = px
-					if (px > maxX) maxX = px
-					if (py < minY) minY = py
-					if (py > maxY) maxY = py
-					if (pz < minZ) minZ = pz
-					if (pz > maxZ) maxZ = pz
-				}
-				val spread = max(maxX - minX, max(maxY - minY, maxZ - minZ))
-				if (spread < 0.002) {
-					val j0 = a.trkBufA[qs * ARM_PACK_STRIDE + 9].toInt()
-					val j1 = a.trkBufA[qe * ARM_PACK_STRIDE + 9].toInt()
-					val r0 = ringIdx(startSeq + (j0 shl 1))
-					val r1 = ringIdx(startSeq + (j1 shl 1))
-					val dUa = quatAngleDegFromUnit3(a.ringImuQ3, r0 * 27 + armSlot * 3, r1 * 27 + armSlot * 3)
-					val hdx = a.ringHmdPos[r1 * 3 + 0].toDouble() - a.ringHmdPos[r0 * 3 + 0].toDouble()
-					val hdy = a.ringHmdPos[r1 * 3 + 1].toDouble() - a.ringHmdPos[r0 * 3 + 1].toDouble()
-					val hdz = a.ringHmdPos[r1 * 3 + 2].toDouble() - a.ringHmdPos[r0 * 3 + 2].toDouble()
-					if (dUa > 10.0 || sqrt(hdx * hdx + hdy * hdy + hdz * hdz) > 0.03) return true
-				}
-			}
-			qs += 10
-		}
-
-		// G5(b): Quest Pro IMU-vs-controller motion coherence (hand translates >= 0.08 m over 2 s while UA & CHEST IMUs static)
-		var qm = q0
-		while (qm < q1) {
-			if (checkAbortNow(paced, epoch, startSeq)) return false
-			val t0 = a.trkBufA[qm * ARM_PACK_STRIDE].toDouble()
-			var q2 = qm + 1
-			while (q2 < q1 && (a.trkBufA[q2 * ARM_PACK_STRIDE].toDouble() - t0) < 2.0) q2++
-			if (q2 < q1 && (q2 - qm) >= 8) {
-				val o0 = qm * ARM_PACK_STRIDE
-				val o1 = q2 * ARM_PACK_STRIDE
-				val j0 = a.trkBufA[o0 + 9].toInt()
-				val j1 = a.trkBufA[o1 + 9].toInt()
-				val drx = (a.trkBufA[o1 + 6] - a.hmdAhf[j1 * 3 + 0]) - (a.trkBufA[o0 + 6] - a.hmdAhf[j0 * 3 + 0])
-				val dry = (a.trkBufA[o1 + 7] - a.hmdAhf[j1 * 3 + 1]) - (a.trkBufA[o0 + 7] - a.hmdAhf[j0 * 3 + 1])
-				val drz = (a.trkBufA[o1 + 8] - a.hmdAhf[j1 * 3 + 2]) - (a.trkBufA[o0 + 8] - a.hmdAhf[j0 * 3 + 2])
-				if (sqrt((drx * drx + dry * dry + drz * drz).toDouble()) >= 0.08) {
-					val r0 = ringIdx(startSeq + (j0 shl 1))
-					val r1 = ringIdx(startSeq + (j1 shl 1))
-					val dAngUa = quatAngleDegFromUnit3(a.ringImuQ3, r0 * 27 + armSlot * 3, r1 * 27 + armSlot * 3)
-					if (dAngUa < 4.0) {
-						var maxW = 0.0
-						var qStep = qm + 1
-						while (qStep <= q2) {
-							val jP = a.trkBufA[(qStep - 1) * ARM_PACK_STRIDE + 9].toInt()
-							val jC = a.trkBufA[qStep * ARM_PACK_STRIDE + 9].toInt()
-							val rP = ringIdx(startSeq + (jP shl 1))
-							val rC = ringIdx(startSeq + (jC shl 1))
-							val dtS = a.ringTSec[rC] - a.ringTSec[rP]
-							if (dtS > 1e-4 && dtS <= 0.25) {
-								val wUa = quatAngleDegFromUnit3(a.ringImuQ3, rP * 27 + armSlot * 3, rC * 27 + armSlot * 3) / dtS
-								val wCh = quatAngleDegFromUnit3(a.ringImuQ3, rP * 27 + 2 * 3, rC * 27 + 2 * 3) / dtS
-								val wm = max(wUa, wCh)
-								if (wm > maxW) maxW = wm
-								if (maxW >= 8.0) break
-							}
-							qStep += 2
-						}
-						if (maxW < 8.0) return true
-					}
-				}
-			}
-			qm += 12
-		}
+		if (q1 - q0 < 5) return true
 
 		val nPass = selectArmBinSamples(a, q0, q1, lUa, dEff)
 		if (nPass < 5) return true
 		val nUse = selectedSampleCount(nPass)
+		if (nUse < 5) return true
 
 		// Exact ref_v3_1 Cauchy log-likelihood across K = 180 angles (2.0 deg step)
 		val delta = ARM_HMM_CAUCHY_DELTA_M
@@ -5932,6 +7212,506 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		for (k in 0 until ARM_HMM_K) a.gridObs[llOff + k] -= maxLL
 		a.gridObs[bmOff + BM_WEFF] = wb
 		return true
+	}
+
+	/**
+	 * Meter-space bent-elbow Channel 2 pass: Pass-1 zero-feedback Ch1-only `m_ua_eff` calibration
+	 * (`sig_cal <= 8.0 deg`, `tilt_cal < 45.0 deg`, `phi_cal >= 55.0 deg`, `near_c1 <= 60.0 s`)
+	 * followed by forward-only meter-space plane residual log-likelihood addition (`sigma_plane = 0.08 m`).
+	 * Split into private zero-alloc helpers to keep hot methods well below 8,000 B bytecode.
+	 * Returns `false` on cooperative abort.
+	 */
+	private fun runArmCh2Pass(
+		a: Arena,
+		side: Int,
+		armSlot: Int,
+		chainHead: Int,
+		nSegs: Int,
+		nBins: Int,
+		nOk: Int,
+		startSeq: Long,
+		sgn: Double,
+		ws: Double,
+		sd: Double,
+		lUa: Double,
+		tau4: Double,
+		isFirstResetAnchor: Boolean,
+		hotPlugInChain: Boolean,
+		snapPriorTSec: Double,
+		tNextStartSess: Double,
+		otherHandFlag: Int,
+		otherHandFrozenFlag: Int,
+		epoch: Long,
+		paced: Boolean,
+	): Boolean {
+		var abCh1 = 0
+		var sbCh1 = 0
+		for (m in 0 until nBins) {
+			val w1 = a.gridObs[HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE + BM_WEFF]
+			a.gridLocW[LOCW_ARM_CH1_WEFF + m] = w1
+			if (w1 > 0.0) abCh1++
+			if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) sbCh1++
+		}
+		a.armCh2Stats[5 + side] += abCh1.toDouble()
+		if (sbCh1 >= 2 || (sbCh1 >= 1 && sbCh1 >= abCh1 && abCh1 > 0)) return true
+
+		if (nOk > 0) {
+			if (!filterArmCh2Col0(a, armSlot, chainHead, nSegs, startSeq, tau4, epoch, paced)) return false
+		}
+
+		// Preserve calibrated m_ua_eff across the initial 300 s startup window; reset only on hot-plug
+		var mCur = a.gridLocW[LOCW_ARM_CH2_SNAP_M_RAD + side]
+		var mVal = a.gridLocW[LOCW_ARM_CH2_SNAP_M_VALID + side]
+		var mN = a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + side]
+		if (hotPlugInChain) {
+			mCur = 0.0
+			mVal = 0.0
+			mN = 0.0
+		}
+
+		if (abCh1 >= 2 && nOk > 0) {
+			// Pass-1 zero-feedback Ch1-only HMM (useExitPrior = false, useWarmStart = false; leaves HMM_LL_OFF intact)
+			if (!runArmCircularHmm1d(
+					a, side, armSlot, nBins, isFirstResetAnchor,
+					canUseExitPrior = false,
+					snapPriorTSec = snapPriorTSec,
+					tNextStartSess = tNextStartSess,
+					useWarmStart = false,
+					epoch = epoch,
+					paced = paced,
+					startSeq = startSeq,
+				)
+			) {
+				return false
+			}
+			for (m in 0 until nBins) {
+				a.gridLocW[LOCW_ARM_CH2_PSI_C + m] = 0.0
+				a.gridLocW[LOCW_ARM_CH2_MSK_C + m] = 0.0
+				if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) continue
+				val bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+				if (a.gridObs[bmo + BM_SIGLOC] <= ARM_CH2_SIG_CAL_MAX_DEG &&
+					a.gridObs[bmo + BM_SLOC] >= ARM_HMM_G8_SLOC_MIN &&
+					a.gridObs[bmo + BM_MFAR] >= ARM_HMM_G8_MFAR_MIN_NATS
+				) {
+					val tMm = a.gridObs[bmo + BM_TSESS]
+					var nearC1 = false
+					for (j1 in 0 until nBins) {
+						if (a.gridLocW[LOCW_ARM_CH1_WEFF + j1] > 0.0 &&
+							abs(a.gridObs[HMM_BIN_META_OFF + j1 * HMM_BIN_META_STRIDE + BM_TSESS] - tMm) <= ARM_CH2_NEAR_C1_S
+						) {
+							nearC1 = true
+							break
+						}
+					}
+					if (nearC1) {
+						a.gridLocW[LOCW_ARM_CH2_PSI_C + m] = a.gridObs[bmo + BM_THSM]
+						a.gridLocW[LOCW_ARM_CH2_MSK_C + m] = 1.0
+					}
+				}
+			}
+			val mWin = calArmCh2M(a, nBins, lUa, sgn, sgn * ws, sd, epoch, paced, startSeq)
+			if (mWin == -999.0) return false
+			if (mWin.isFinite()) {
+				if (mVal < 0.5) {
+					mCur = mWin
+					mVal = 1.0
+					mN = 1.0
+				} else {
+					val alp = 1.0 / min(mN + 1.0, 4.0)
+					mCur = IkMath.wrapRad(mCur + alp * IkMath.wrapRad(mWin - mCur))
+					if (mCur > ARM_CH2_M_CLAMP_RAD) {
+						mCur = ARM_CH2_M_CLAMP_RAD
+					} else if (mCur < -ARM_CH2_M_CLAMP_RAD) {
+						mCur = -ARM_CH2_M_CLAMP_RAD
+					}
+					mN += 1.0
+				}
+			}
+		}
+
+		a.armCh2CandMRad[side] = mCur
+		a.armCh2CandMValid[side] = mVal
+		a.armCh2CandMN[side] = mN
+
+		if (mVal > 0.5 && nOk > 0) {
+			var ch2BinsUsed = 0
+			for (m in 0 until nBins) {
+				if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) continue
+				val wbP = evalArmBinCh2LogLik(
+					a, m, startSeq, armSlot, sgn, ws, sd, lUa,
+					a.gridLocW[LOCW_ARM_DEFF_BINS + m], mCur,
+					otherHandFlag, otherHandFrozenFlag,
+					a.gridLocW[LOCW_ARM_CH1_WEFF + m] > 0.0,
+					epoch, paced,
+				)
+				if (wbP < 0.0) return false
+				if (wbP > 0.0) ch2BinsUsed++
+			}
+			if (ch2BinsUsed > 0) {
+				a.armCh2Stats[1 + side] += 1.0
+				a.armCh2Stats[3 + side] += ch2BinsUsed.toDouble()
+			}
+		}
+		return true
+	}
+
+	/**
+	 * Filters raw upper-arm `col0` at 4 Hz ZP into reused `trkBufB[ARM_PHF_OFF .. ARM_UARM_OFF)` (`MAX_CACHE * 3` floats).
+	 * Returns `false` on cooperative abort.
+	 */
+	private fun filterArmCh2Col0(
+		a: Arena,
+		armSlot: Int,
+		chainHead: Int,
+		nSegs: Int,
+		startSeq: Long,
+		tau4: Double,
+		epoch: Long,
+		paced: Boolean,
+	): Boolean {
+		a.trkBufB.fill(0f, ARM_PHF_OFF, ARM_UARM_OFF)
+		for (s in chainHead until nSegs) {
+			if (!a.segValid[s]) continue
+			val segOff = a.segStartIdx[s]
+			val segEnd = a.segEndIdx[s]
+			val nSeg = segEnd - segOff
+			if (nSeg < 25) continue
+			val segSeq0 = startSeq + segOff
+			val dtMed = a.segDtMed[s]
+			val jStart = (segOff + 1) ushr 1
+			val jEnd = (segEnd + 1) ushr 1
+			for (axis in 0 until 3) {
+				val matIdx = axis * 3
+				for (p in 0 until nSeg) {
+					if ((p and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+					val rIdx = ringIdx(segSeq0 + p)
+					a.filtFwd[p] = unpackQuat3MatElem(a.ringImuQ3, rIdx * 27 + armSlot * 3, matIdx)
+				}
+				if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, tau4, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq)) return false
+				for (j in jStart until jEnd) {
+					if (j < MAX_CACHE) {
+						a.trkBufB[ARM_PHF_OFF + j * 3 + axis] = a.filtFwd[(j shl 1) - segOff].toFloat()
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	/** Computes the 6 meter-space Channel 2 frame coefficients for packed sample `q` into `out6[0..5]` (zero alloc). */
+	private fun computeArmCh2Frame(
+		a: Arena,
+		q: Int,
+		signedWs: Double,
+		sd: Double,
+		out6: DoubleArray,
+	) {
+		val bo = q * ARM_PACK_STRIDE
+		val j = a.trkBufA[bo + 9].toInt()
+		val j3 = j * 3
+		var ux = a.trkBufB[ARM_UARM_OFF + j3 + 0].toDouble()
+		var uy = a.trkBufB[ARM_UARM_OFF + j3 + 1].toDouble()
+		var uz = a.trkBufB[ARM_UARM_OFF + j3 + 2].toDouble()
+		val un = sqrt(ux * ux + uy * uy + uz * uz)
+		if (un > 1e-6) {
+			ux /= un
+			uy /= un
+			uz /= un
+		} else {
+			ux = 0.0
+			uy = 1.0
+			uz = 0.0
+		}
+		var jx = a.trkBufB[ARM_PHF_OFF + j3 + 0].toDouble()
+		var jy = a.trkBufB[ARM_PHF_OFF + j3 + 1].toDouble()
+		var jz = a.trkBufB[ARM_PHF_OFF + j3 + 2].toDouble()
+		val duj = jx * ux + jy * uy + jz * uz
+		jx -= duj * ux
+		jy -= duj * uy
+		jz -= duj * uz
+		val jn = sqrt(jx * jx + jy * jy + jz * jz)
+		if (jn > 1e-6) {
+			jx /= jn
+			jy /= jn
+			jz /= jn
+		} else {
+			jx = 1.0
+			jy = 0.0
+			jz = 0.0
+		}
+		val fxv = uy * jz - uz * jy
+		val fyv = uz * jx - ux * jz
+		val fzv = ux * jy - uy * jx
+		val sx = a.hmdAhf[j3 + 0].toDouble() + signedWs * a.trkBufB[j3 + 0].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 0].toDouble()
+		val sy = a.hmdAhf[j3 + 1].toDouble() + signedWs * a.trkBufB[j3 + 1].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 1].toDouble()
+		val sz = a.hmdAhf[j3 + 2].toDouble() + signedWs * a.trkBufB[j3 + 2].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 2].toDouble()
+		val hrx = a.trkBufA[bo + 6].toDouble() - sx
+		val hry = a.trkBufA[bo + 7].toDouble() - sy
+		val hrz = a.trkBufA[bo + 8].toDouble() - sz
+		out6[0] = hrx * jx + hrz * jz
+		out6[1] = hrx * jz - hrz * jx
+		out6[2] = hry * jy
+		out6[3] = hrx * fxv + hrz * fzv
+		out6[4] = hrx * fzv - hrz * fxv
+		out6[5] = hry * fyv
+	}
+
+	/**
+	 * Calibrates effective upper-arm twist `m_ua_eff` (rad) from confident Ch1-only bins.
+	 * Returns calibrated `m_win` in `[-ARM_CH2_M_CLAMP_RAD, ARM_CH2_M_CLAMP_RAD]`,
+	 * `Double.NaN` if insufficient samples, or `-999.0` on cooperative abort.
+	 */
+	private fun calArmCh2M(
+		a: Arena,
+		nBins: Int,
+		lUa: Double,
+		sgn: Double,
+		signedWs: Double,
+		sd: Double,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Double {
+		var nB = 0
+		var totF = 0
+		val f6 = a.vec6A
+		for (m in 0 until nBins) {
+			if (a.gridLocW[LOCW_ARM_CH2_MSK_C + m] < 0.5) continue
+			val bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+			val q0 = a.gridObs[bmo + BM_Q0].roundToInt()
+			val q1 = a.gridObs[bmo + BM_Q1].roundToInt()
+			if (q1 - q0 < 10) continue
+			val dEff = a.gridLocW[LOCW_ARM_DEFF_BINS + m]
+			val inv2ld = 1.0 / max(1e-6, 2.0 * lUa * dEff)
+			val l2d2 = lUa * lUa + dEff * dEff
+			val psi = a.gridLocW[LOCW_ARM_CH2_PSI_C + m]
+			val cs = cos(psi)
+			val sn = sin(psi)
+			var na = 0
+			for (q in q0 until q1) {
+				if ((q and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -999.0
+				val bo = q * ARM_PACK_STRIDE
+				val tl = a.trkBufA[bo + 4].toDouble()
+				val dSh = a.trkBufA[bo + 5].toDouble()
+				val dMin = a.trkBufA[bo + 10].toDouble()
+				val dMax = a.trkBufA[bo + 11].toDouble()
+				if (tl >= ARM_CH2_TILT_CAL_MAX_DEG || dSh < 0.12 || dSh > lUa + dEff + 0.08) continue
+				if (dMin > min(0.45, dEff + 0.08) || dMax < max(0.16, dEff - 0.08)) continue
+				val cPhi = ((dSh * dSh - l2d2) * inv2ld).coerceIn(-1.0, 1.0)
+				val phi = acos(cPhi)
+				if (phi < ARM_CH2_PHI_CAL_MIN_RAD) continue
+				computeArmCh2Frame(a, q, signedWs, sd, f6)
+				val xn = f6[0] * cs + f6[1] * sn + f6[2]
+				val zn = f6[3] * cs + f6[4] * sn + f6[5]
+				if (zn <= 0.05) continue
+				val rp = hypot(xn, zn)
+				if (rp < 0.12) continue
+				val beta = sgn * ARM_CH2_BETA_EXT_RAD * max(0.0, 1.0 - phi / ARM_CH2_PHI0_RAD)
+				val xt = dEff * sin(beta)
+				val rat = (xt / rp).coerceIn(-0.90, 0.90)
+				if (na < a.filtTExt.size) {
+					a.filtTExt[na++] = IkMath.wrapRad(atan2(xn, zn) - asin(rat))
+				}
+			}
+			if (na >= 10) {
+				a.gridLocW[LOCW_ARM_CH2_BIN_MEDS + nB] = armCircMedRad(a, a.filtTExt, 0, na)
+				nB++
+				totF += na
+			}
+		}
+		if (nB < 2 && totF < 40) return Double.NaN
+		var mv = armCircMedRad(a, a.gridLocW, LOCW_ARM_CH2_BIN_MEDS, nB)
+		if (mv > ARM_CH2_M_CLAMP_RAD) {
+			mv = ARM_CH2_M_CLAMP_RAD
+		} else if (mv < -ARM_CH2_M_CLAMP_RAD) {
+			mv = -ARM_CH2_M_CLAMP_RAD
+		}
+		return mv
+	}
+
+	/**
+	 * Evaluates one bin's meter-space bent-elbow Channel 2 circular log-likelihood and adds it
+	 * onto `gridObs[HMM_LL_OFF + m * ARM_HMM_K ..]` and `BM_WEFF`.
+	 * Returns `wb_p >= 0.0`, or `-1.0` on cooperative abort.
+	 */
+	private fun evalArmBinCh2LogLik(
+		a: Arena,
+		m: Int,
+		startSeq: Long,
+		armSlot: Int,
+		sgn: Double,
+		ws: Double,
+		sd: Double,
+		lUa: Double,
+		dEff: Double,
+		mRad: Double,
+		otherHandFlag: Int,
+		otherHandFrozenFlag: Int,
+		hasCh1: Boolean,
+		epoch: Long,
+		paced: Boolean,
+	): Double {
+		val llOff = HMM_LL_OFF + m * ARM_HMM_K
+		val bmOff = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+		val q0 = a.gridObs[bmOff + BM_Q0].roundToInt()
+		val q1 = a.gridObs[bmOff + BM_Q1].roundToInt()
+		if (q1 - q0 < 5) return 0.0
+
+		val g45 = evalArmBinG45Precheck(a, m, startSeq, armSlot, epoch, paced, ARM_CH2_MIN_STD_M)
+		if (g45 < 0) return -1.0
+		if (g45 == 0) return 0.0
+
+		val inv2ld = 1.0 / max(1e-6, 2.0 * lUa * dEff)
+		val l2d2 = lUa * lUa + dEff * dEff
+		val maxReach = lUa + dEff + 0.08
+		val maxDMin = min(0.45, dEff + 0.08)
+		val minDMax = max(0.16, dEff - 0.08)
+		var nEl = 0
+		var sumWAll = 0.0
+		for (q in q0 until q1) {
+			if ((q and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1.0
+			val bo = q * ARM_PACK_STRIDE
+			val tl = a.trkBufA[bo + 4].toDouble()
+			val dSh = a.trkBufA[bo + 5].toDouble()
+			val dMin = a.trkBufA[bo + 10].toDouble()
+			val dMax = a.trkBufA[bo + 11].toDouble()
+			if (tl >= ARM_CH2_TILT_MAX_DEG || dSh < 0.12 || dSh > maxReach) continue
+			if (dMin > maxDMin || dMax < minDMax) continue
+			val cPhi = ((dSh * dSh - l2d2) * inv2ld).coerceIn(-1.0, 1.0)
+			val phi = acos(cPhi)
+			if (phi <= ARM_CH2_PHI_MIN_RAD) continue
+			val wp = armSmoothstep(phi, ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD)
+			val wt = 1.0 - armSmoothstep(tl, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG)
+			val wi = wp * wt
+			if (wi <= 0.01) continue
+			sumWAll += wi
+			nEl++
+		}
+		if (nEl < 5 || sumWAll < 8.0) return 0.0
+
+		val st = max(1, nEl / 60)
+		var nu = 0
+		var seen = 0
+		var swSub = 0.0
+		for (q in q0 until q1) {
+			val bo = q * ARM_PACK_STRIDE
+			val tl = a.trkBufA[bo + 4].toDouble()
+			val dSh = a.trkBufA[bo + 5].toDouble()
+			val dMin = a.trkBufA[bo + 10].toDouble()
+			val dMax = a.trkBufA[bo + 11].toDouble()
+			if (tl >= ARM_CH2_TILT_MAX_DEG || dSh < 0.12 || dSh > maxReach) continue
+			if (dMin > maxDMin || dMax < minDMax) continue
+			val cPhi = ((dSh * dSh - l2d2) * inv2ld).coerceIn(-1.0, 1.0)
+			val phi = acos(cPhi)
+			if (phi <= ARM_CH2_PHI_MIN_RAD) continue
+			val wp = armSmoothstep(phi, ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD)
+			val wt = 1.0 - armSmoothstep(tl, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG)
+			val wi = wp * wt
+			if (wi <= 0.01) continue
+			if ((seen % st) == 0 && nu < HUBER_CAP) {
+				val beta = sgn * ARM_CH2_BETA_EXT_RAD * max(0.0, 1.0 - phi / ARM_CH2_PHI0_RAD)
+				a.huberActIdx[nu] = q
+				a.gridLocW[LOCW_ARM_CH2_USE_W + nu] = wi
+				a.gridLocW[LOCW_ARM_CH2_USE_XT + nu] = dEff * sin(beta)
+				swSub += wi
+				nu++
+			}
+			seen++
+		}
+		if (nu < 5 || swSub <= 1e-6) return 0.0
+
+		if (!hasCh1) {
+			var ov = 0
+			var co = 0
+			val osw = -sgn * ws
+			for (i in 0 until nu) {
+				val bo = a.huberActIdx[i] * ARM_PACK_STRIDE
+				val ju = a.trkBufA[bo + 9].toInt()
+				val flr = a.ringFlags[ringIdx(startSeq + (ju shl 1))]
+				if ((flr and otherHandFlag) != 0 && (flr and otherHandFrozenFlag) == 0) {
+					ov++
+					val j3 = ju * 3
+					val sx = a.hmdAhf[j3 + 0].toDouble() + osw * a.trkBufB[j3 + 0].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 0].toDouble()
+					val sy = a.hmdAhf[j3 + 1].toDouble() + osw * a.trkBufB[j3 + 1].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 1].toDouble()
+					val sz = a.hmdAhf[j3 + 2].toDouble() + osw * a.trkBufB[j3 + 2].toDouble() - sd * a.trkBufB[ARM_CH_COL1_OFF + j3 + 2].toDouble()
+					val dx = a.trkBufA[bo + 6].toDouble() - sx
+					val dy = a.trkBufA[bo + 7].toDouble() - sy
+					val dz = a.trkBufA[bo + 8].toDouble() - sz
+					if (a.trkBufA[bo + 5].toDouble() > sqrt(dx * dx + dy * dy + dz * dz) + 0.15) co++
+				}
+			}
+			if (ov >= 5 && co * 10 >= ov * 6) {
+				a.gridLocW[LOCW_BIN_SWAP + m] = 1.0
+				return 0.0
+			}
+		}
+
+		val cm = cos(mRad)
+		val sm = sin(mRad)
+		val signedWs = sgn * ws
+		val f6 = a.vec6A
+		for (i in 0 until nu) {
+			computeArmCh2Frame(a, a.huberActIdx[i], signedWs, sd, f6)
+			a.gridLocW[LOCW_ARM_CH2_CA + i] = cm * f6[0] - sm * f6[3]
+			a.gridLocW[LOCW_ARM_CH2_CB + i] = cm * f6[1] - sm * f6[4]
+			a.gridLocW[LOCW_ARM_CH2_CC + i] = cm * f6[2] - sm * f6[5]
+			a.gridLocW[LOCW_ARM_CH2_ZA + i] = sm * f6[0] + cm * f6[3]
+			a.gridLocW[LOCW_ARM_CH2_ZB + i] = sm * f6[1] + cm * f6[4]
+			a.gridLocW[LOCW_ARM_CH2_ZC + i] = sm * f6[2] + cm * f6[5]
+		}
+
+		val dp = 1.2 * ARM_CH2_SIGMA_PLANE_M
+		val dp2 = dp * dp
+		val invDp2 = 1.0 / dp2
+		val inv2s2 = 0.5 / (ARM_CH2_SIGMA_PLANE_M * ARM_CH2_SIGMA_PLANE_M)
+		val invSw = 1.0 / swSub
+		val wbP = (ARM_HMM_DT_BIN_S / ARM_HMM_TAU_CORR_S) *
+			min(1.0, sumWAll / max(10.0, 0.35 * ARM_HMM_DT_BIN_S * 25.0))
+		var mxll = -1e30
+		for (k in 0 until ARM_HMM_K) {
+			if ((k and 31) == 0 && checkAbortNow(paced, epoch, startSeq)) return -1.0
+			val cs = ARM_HMM_COS[k]
+			val sn = ARM_HMM_SIN[k]
+			var sr = 0.0
+			for (i in 0 until nu) {
+				val xc = a.gridLocW[LOCW_ARM_CH2_CA + i] * cs + a.gridLocW[LOCW_ARM_CH2_CB + i] * sn + a.gridLocW[LOCW_ARM_CH2_CC + i]
+				val zc = a.gridLocW[LOCW_ARM_CH2_ZA + i] * cs + a.gridLocW[LOCW_ARM_CH2_ZB + i] * sn + a.gridLocW[LOCW_ARM_CH2_ZC + i]
+				val rl = xc - a.gridLocW[LOCW_ARM_CH2_USE_XT + i]
+				val rb = if (zc < 0.0) -zc else 0.0
+				sr += a.gridLocW[LOCW_ARM_CH2_USE_W + i] * dp2 * ln1p((rl * rl + rb * rb) * invDp2)
+			}
+			val llTot = a.gridObs[llOff + k] - wbP * inv2s2 * (sr * invSw)
+			a.gridObs[llOff + k] = llTot
+			if (llTot > mxll) mxll = llTot
+		}
+		for (k in 0 until ARM_HMM_K) a.gridObs[llOff + k] -= mxll
+		a.gridObs[bmOff + BM_WEFF] += wbP
+		return wbP
+	}
+
+	private fun armSmoothstep(x: Double, lo: Double, hi: Double): Double {
+		if (hi <= lo) return if (x >= hi) 1.0 else 0.0
+		val t = (x - lo) / (hi - lo)
+		if (t <= 0.0) return 0.0
+		if (t >= 1.0) return 1.0
+		return t * t * (3.0 - 2.0 * t)
+	}
+
+	private fun armCircMedRad(a: Arena, src: DoubleArray, srcOff: Int, n: Int): Double {
+		if (n <= 0) return 0.0
+		if (n == 1) return src[srcOff]
+		var sc = 0.0
+		var ss = 0.0
+		for (i in 0 until n) {
+			val ang = src[srcOff + i]
+			sc += cos(ang)
+			ss += sin(ang)
+		}
+		val mu0 = atan2(ss, sc)
+		for (i in 0 until n) {
+			a.filtXExt[i] = IkMath.wrapRad(src[srcOff + i] - mu0)
+		}
+		return IkMath.wrapRad(mu0 + IkMath.medianInPlace(a.filtXExt, n))
 	}
 
 	/**
@@ -7584,6 +9364,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.snapCalPriorLastSlot = calPriorLastSlot
 		System.arraycopy(calPriorEdgeYaw, 0, a.snapCalPriorEdgeYaw, 0, CAL_PRIOR_HIST_CAP * NUM_EDGES_TOTAL)
 		System.arraycopy(calPriorEdgeLocked, 0, a.snapCalPriorEdgeLocked, 0, CAL_PRIOR_HIST_CAP * NUM_EDGES_TOTAL)
+		val pendingReanchor = pendingStrapPriorReanchorMask.getAndSet(0)
+		if (pendingReanchor != 0) {
+			for (e in 0 until M4A_EDGE_COUNT) {
+				if ((pendingReanchor and (1 shl e)) != 0) {
+					a.gPrior.fill(0.0, e * 36, e * 36 + 36)
+					a.rhsPrior.fill(0.0, e * 6, e * 6 + 6)
+				}
+			}
+			strapPriorHasData = hasNonZeroGram(a.gPrior)
+		}
+		System.arraycopy(frozenOnlineU, 0, snapFrozenOnlineU, 0, NUM_EDGES_TOTAL * 6)
+		snapFrozenOnlineLockedMask = frozenOnlineLockedMask
+		snapHasFrozenOnlineU = hasFrozenOnlineU
 		if (a.snapUseWarmStart && strapPriorHasData) {
 			System.arraycopy(a.gPrior, 0, a.gRun, 0, NUM_EDGES_TOTAL * 36)
 			System.arraycopy(a.rhsPrior, 0, a.rhsRun, 0, NUM_EDGES_TOTAL * 6)
@@ -7626,6 +9419,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armPriorRc.fill(-1)
 			a.armPriorTSec.fill(0.0)
 			a.armDeffPrev.fill(0.0)
+			a.armDeffAccLoss.fill(0f)
+			a.armDeffAccW.fill(0.0)
+			a.armCh2MRad.fill(0.0)
+			a.armCh2MValid.fill(0.0)
+			a.armCh2MN.fill(0.0)
 			mountPriorC.fill(0.0)
 			mountPriorS.fill(0.0)
 			mountPriorF.fill(0.0)
@@ -7727,16 +9525,45 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					}
 				}
 			}
+			val pendingReanchor = pendingStrapPriorReanchorMask.getAndSet(0)
 			if (strapClearedInExit) {
 				a.gPrior.fill(0.0)
 				a.rhsPrior.fill(0.0)
+				strapPriorHasData = false
+			} else {
+				val exitDurS = if (lastExitedTSec > -1e8 && tNextStartSess > lastExitedTSec + 1e-6) {
+					tNextStartSess - lastExitedTSec
+				} else {
+					0.0
+				}
+				if (strapPriorHasData && exitDurS > 0.0) {
+					val decay = exp(-exitDurS / STRAP_PRIOR_TAU_S)
+					decayStrapGramBodyLegs(a.gPrior, a.rhsPrior, decay)
+				}
+			}
+			if (pendingReanchor != 0) {
+				for (e in 0 until M4A_EDGE_COUNT) {
+					if ((pendingReanchor and (1 shl e)) != 0) {
+						a.gPrior.fill(0.0, e * 36, e * 36 + 36)
+						a.rhsPrior.fill(0.0, e * 6, e * 6 + 6)
+					}
+				}
 			}
 			if (totalExitStrapFrames > 0) {
-				for (i in 0 until NUM_EDGES_TOTAL * 36) a.gPrior[i] += a.gExitNext[i]
-				for (i in 0 until NUM_EDGES_TOTAL * 6) a.rhsPrior[i] += a.rhsExitNext[i]
-				strapPriorHasData = true
-			} else if (strapClearedInExit) {
-				strapPriorHasData = false
+				var addedAny = false
+				for (e in 0 until NUM_EDGES_TOTAL) {
+					if ((pendingReanchor and (1 shl e)) != 0) continue
+					if (!winEdgeExitGateOk[e]) continue
+					val gOff = e * 36
+					val rOff = e * 6
+					for (i in 0 until 36) a.gPrior[gOff + i] += a.gExitNext[gOff + i]
+					for (i in 0 until 6) a.rhsPrior[rOff + i] += a.rhsExitNext[rOff + i]
+					addedAny = true
+				}
+				if (addedAny) strapPriorHasData = true
+			}
+			if (strapClearedInExit || pendingReanchor != 0) {
+				strapPriorHasData = hasNonZeroGram(a.gPrior)
 			}
 			if (mountClearedInExit) {
 				a.logPExitArm.fill(0.0)
@@ -7744,6 +9571,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armPriorRc.fill(-1)
 				a.armPriorTSec.fill(0.0)
 				a.armDeffPrev.fill(0.0)
+				a.armDeffAccLoss.fill(0f)
+				a.armDeffAccW.fill(0.0)
+				a.armCh2MRad.fill(0.0)
+				a.armCh2MValid.fill(0.0)
+				a.armCh2MN.fill(0.0)
 			}
 			for (side in 0 until 2) {
 				if (a.armCandValid[side]) {
@@ -7754,6 +9586,23 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 				if (a.armCandDeff[side] > 0.0) {
 					a.armDeffPrev[side] = a.armCandDeff[side]
+				}
+				val accAct = a.gridLocW[LOCW_ARM_ACC_CAND_ACT + side]
+				if (accAct > 0.5) {
+					val base = side * ARM_DEFF_GRID_MAX
+					for (di in 0 until ARM_DEFF_GRID_MAX) {
+						a.armDeffAccLoss[base + di] = a.gridLocW[LOCW_ARM_ACC_CAND_LOSS + base + di].toFloat()
+					}
+					a.armDeffAccW[side] = a.gridLocW[LOCW_ARM_ACC_CAND_W + side]
+				} else if (accAct < -0.5) {
+					val base = side * ARM_DEFF_GRID_MAX
+					a.armDeffAccLoss.fill(0f, base, base + ARM_DEFF_GRID_MAX)
+					a.armDeffAccW[side] = 0.0
+				}
+				if (a.armCh2CandMValid[side] > 0.5) {
+					a.armCh2MRad[side] = a.armCh2CandMRad[side]
+					a.armCh2MValid[side] = a.armCh2CandMValid[side]
+					a.armCh2MN[side] = a.armCh2CandMN[side]
 				}
 			}
 			if (tNextStartSess > lastExitedTSec) {
@@ -7819,6 +9668,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	): Boolean {
 		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair) ?: return false
 		val useWarmStart = a.snapUseWarmStart
+		val effectiveCalDebias = useCalDebias && !calibratedMountingMode
 		val snapMountEpoch = a.snapMountEpoch
 		val snapLastExitedTSec = a.snapLastExitedTSec
 		val wallStartNs = System.nanoTime()
@@ -8021,8 +9871,16 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 			// 6. Initialize intra-window exiting accumulators & solve-local candidates
 			//    (a.gRun / a.rhsRun were already snapshotted atomically from a.gPrior / a.rhsPrior under arenaLock)
+			if (useWarmStart && snapLastExitedTSec > -1e8 && tWinStart > snapLastExitedTSec + 1e-6) {
+				val priorGapS = tWinStart - snapLastExitedTSec
+				decayStrapGramBodyLegs(a.gRun, a.rhsRun, exp(-priorGapS / STRAP_PRIOR_TAU_S))
+			}
+			a.gDataSeg.fill(0.0)
+			a.rhsDataSeg.fill(0.0)
 			a.gExitNext.fill(0.0)
 			a.rhsExitNext.fill(0.0)
+			resetWindowStrapQualityStats()
+			var winEpochStartTSec = tWinStart
 			yawCandValid = false
 			yawCandRc = -1
 			yawCandSeg = -1
@@ -8046,6 +9904,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (isMountRst) {
 					a.gRun.fill(0.0)
 					a.rhsRun.fill(0.0)
+					a.gDataSeg.fill(0.0)
+					a.rhsDataSeg.fill(0.0)
+					resetWindowStrapQualityStats()
+					winEpochStartTSec = a.segTSess0[s]
 					if (a.segTSess0[s] < tNextStartSess) {
 						strapClearedInExit = true
 						a.gExitNext.fill(0.0)
@@ -8068,7 +9930,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				// Apply post-reset stance debias ONLY on segments anchored by an actual FULL/MOUNTING/YAW reset
 				// (never on mid-session START rc=0 where initial offset may be pre-existing drift).
 				var hasCalPriorForSeg = false
-				val calSlot = if (useCalDebias && useWarmStart && !isResetAnchor) {
+				val calSlot = if (effectiveCalDebias && useWarmStart && !isResetAnchor) {
 					findCalPriorSlot(a.snapCalPriorRc, a.segRc[s])
 				} else {
 					-1
@@ -8076,6 +9938,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (calSlot >= 0) {
 					val cOff = calSlot * NUM_EDGES_TOTAL
 					for (e in 0 until NUM_EDGES_TOTAL) {
+						if (e == 6 || e == 7) continue
 						if (isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm) && a.snapCalPriorEdgeLocked[cOff + e]) {
 							hasCalPriorForSeg = true
 							break
@@ -8097,7 +9960,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.calEdgeYaw.fill(0.0)
 					a.calEdgeLocked.fill(false)
 				}
-				val applyCalForSeg = useCalDebias && (isResetAnchor || hasCalPriorForSeg)
+				val applyCalForSeg = effectiveCalDebias && (isResetAnchor || hasCalPriorForSeg)
 				val recomputeCal = applyCalForSeg && !hasCalPriorForSeg
 
 				// Pass 0: unaligned strap -> spatial FG -> FB pre-alignment
@@ -8137,6 +10000,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (applyCalForSeg && useWarmStart && recomputeCal) {
 					var anyLocked = false
 					for (e in 0 until NUM_EDGES_TOTAL) {
+						if (e == 6 || e == 7) continue
 						if (isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm) && a.calEdgeLocked[e]) {
 							anyLocked = true
 							break
@@ -8177,28 +10041,22 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					return false
 				}
 				recomputeObsStateForSeg(a, mOff, mLen)
-				// Accumulate intra-window strap Gram forward across pure-yaw segments (inactive edges stay 0)
-				for (e in 0 until NUM_EDGES_TOTAL) {
-					if (!isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) continue
-					val gOff = e * 36
-					for (i in 0 until 36) a.gRun[gOff + i] += a.gDataSeg[gOff + i]
-					val rOff = e * 6
-					for (i in 0 until 6) a.rhsRun[rOff + i] += a.rhsDataSeg[rOff + i]
-				}
 				segsSolved++
 			}
 			if (segsSolved == 0) return false
 
-			// 8. Reference v3 Fix A: Multi-segment pure-yaw reset chain smoothing (when useCalDebias is disabled)
+			// 8. Reference v3 Fix A: Multi-segment pure-yaw reset chain smoothing (when cal_debias is disabled or calibrated)
 			var yawChainsSmoothed = 0
-			if (!useCalDebias) {
+			if (!effectiveCalDebias) {
+				var lastValidSeg = nSegs - 1
+				while (lastValidSeg > 0 && !a.segValid[lastValidSeg]) lastValidSeg--
 				var sHead = 0
 				while (sHead < nSegs) {
 					val cid = a.chainId[sHead]
 					var sTail = sHead + 1
 					while (sTail < nSegs && a.chainId[sTail] == cid) sTail++
 					if (sTail - sHead >= 2) {
-						smoothPureYawChainFixA(a, sHead, sTail, tNextStartSess, useWarmStart)
+						smoothPureYawChainFixA(a, sHead, sTail, lastValidSeg, tNextStartSess, useWarmStart)
 						if (checkAbortNow(paced, epoch, startSeq)) {
 							recordAbort(startSeq, epoch)
 							return false
@@ -8244,7 +10102,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				return false
 			}
 
-			// 11. Precompute final edge minEig outside locks so publishLock stays strictly O(1) arraycopy
+			// 11. Precompute final edge minEig + Wave 4B M3/M4a window strap quality outside locks
 			for (e in 0 until NUM_EDGES_TOTAL) {
 				if (checkAbortNow(paced, epoch, startSeq)) {
 					recordAbort(startSeq, epoch)
@@ -8255,6 +10113,20 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				} else {
 					0.0
 				}
+			}
+			if (!finalizeWindowStrapMetricsAndM4a(
+					a,
+					max(0.0, tWinEnd - winEpochStartTSec),
+					mode6T,
+					hasLeftArm,
+					hasRightArm,
+					epoch,
+					paced,
+					startSeq,
+				)
+			) {
+				recordAbort(startSeq, epoch)
+				return false
 			}
 
 			// 12. Final overwrite/epoch guard BEFORE atomic commit + publish
@@ -8763,6 +10635,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a: Arena,
 		sHead: Int,
 		sTail: Int,
+		lastValidSeg: Int,
 		tNextStartSess: Double,
 		useWarmStart: Boolean,
 	) {
@@ -8783,7 +10656,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.gridByte[mCurStart * GRID_BYTE_STRIDE + GB_WIN_ACT].toInt() != 0
 				computeRobustContinuityQ(
 					a, (s - 1) * NUM_IMUS, (s - 1) * 81, s * NUM_IMUS, s * 81,
-					s * NUM_IMUS, s * NUM_IMUS, dtGap, act, s * NUM_IMUS,
+					s * NUM_IMUS, s * NUM_IMUS, dtGap, act, s == lastValidSeg, s * NUM_IMUS,
 				)
 			}
 		}
@@ -8972,6 +10845,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		outRes.rc = rcRight
 		outRes.mountEpoch = mountEpoch
 		outRes.tSolveSec = tWinEnd
+		outRes.windowEndTSec = tWinEnd
+		outRes.windowDurSec = 0.0
 		outRes.tPubSec = tPub
 		outRes.topologyMode6T = mode6T
 		outRes.hasLeftArm = hasLeftArm
@@ -9026,6 +10901,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		outRes.mountEpoch = mountEpoch
 		outRes.tPubSec = tSeg0 + a.gridTG[gmPub]
 		outRes.tSolveSec = tWinEnd
+		outRes.windowEndTSec = tWinEnd
+		outRes.windowDurSec = winEpochDurSec
 		outRes.topologyMode6T = mode6T
 		outRes.hasLeftArm = hasLeftArm
 		outRes.hasRightArm = hasRightArm
@@ -9074,7 +10951,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 		zeroInactiveResultSlots(outRes, mode6T, hasLeftArm, hasRightArm)
 
-		// Publish raw unmounted r_adj strap lever arms + unbiased total Gram/RHS + precomputed GREEN minEig + slipClean
+		// Publish raw unmounted r_adj strap lever arms + unbiased total Gram/RHS + precomputed GREEN minEig + slipClean + M4a uWinBg
+		var cleanMask = 0
 		for (e in 0 until NUM_EDGES_TOTAL) {
 			if (!isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm)) {
 				System.arraycopy(uNom, e * 6, outRes.uBg[e], 0, 6)
@@ -9083,6 +10961,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				outRes.minEigBg[e] = 0.0
 				outRes.hasRhsBg[e] = false
 				outRes.slipCleanBg[e] = false
+				System.arraycopy(uNom, e * 6, outRes.uWinBg, e * 6, 6)
+				outRes.windowStrapClean[e] = false
 				continue
 			}
 			System.arraycopy(a.uPass1, e * 6, outRes.uBg[e], 0, 6)
@@ -9094,7 +10974,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val p = EDGE_PARENT[e]
 			val c = EDGE_CHILD[e]
 			outRes.slipCleanBg[e] = !a.segSlipFound[p] && !a.segSlipFound[c] && (minEig >= GREEN_MIN_EIG_BG)
+			System.arraycopy(winEdgeUWin, e * 6, outRes.uWinBg, e * 6, 6)
+			val wClean = (e in 0 until M4A_EDGE_COUNT) && winEdgeStrapClean[e]
+			outRes.windowStrapClean[e] = wClean
+			if (wClean) cleanMask = cleanMask or (1 shl e)
 		}
+		outRes.windowStrapCleanMask = cleanMask
 
 		// Publish mounting offsets (slots 0..6 ONLY)
 		for (k in 0 until MOUNT_SLOTS) {
@@ -9136,6 +11021,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				outRes.minEigBg[e] = 0.0
 				outRes.hasRhsBg[e] = false
 				outRes.slipCleanBg[e] = false
+				System.arraycopy(uNom, e * 6, outRes.uWinBg, e * 6, 6)
+				outRes.windowStrapClean[e] = false
+				outRes.windowStrapCleanMask = outRes.windowStrapCleanMask and (1 shl e).inv()
 			}
 		}
 	}
@@ -9746,6 +11634,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val MOUNT_SLOTS = 7
 		const val EDGE_HIP_CHEST_DIRECT = IkDefaults.EDGE_HIP_CHEST_DIRECT
 		const val CAL_PRIOR_HIST_CAP = 8
+		private const val CAL_WINDOW_MAX_S = 60.0
 
 		const val OBS_UNOBSERVABLE = 0
 		const val OBS_BRIDGED = 1
@@ -9809,6 +11698,27 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val ARM_HMM_G8_SIG_MAX_DEG = 10.0
 		private const val ARM_HMM_G8_MFAR_MIN_NATS = 3.0
 
+		// Meter-space bent-elbow Channel 2 arm yaw likelihood constants (exact SHARK @ c271c26 parity)
+		private const val ARM_CH2_SIGMA_PLANE_M = 0.08
+		private const val ARM_CH2_BETA_EXT_RAD = 15.0 * DEG_TO_RAD
+		private const val ARM_CH2_PHI0_RAD = 115.0 * DEG_TO_RAD
+		private const val ARM_CH2_PHI_MIN_RAD = 45.0 * DEG_TO_RAD
+		private const val ARM_CH2_PHI_FULL_RAD = 90.0 * DEG_TO_RAD
+		private const val ARM_CH2_TILT_FULL_DEG = 22.0
+		private const val ARM_CH2_TILT_MAX_DEG = 45.0
+		private const val ARM_CH2_M_CLAMP_RAD = 35.0 * DEG_TO_RAD
+		private const val ARM_CH2_MIN_STD_M = 0.015
+		private const val ARM_CH2_SIG_CAL_MAX_DEG = 8.0
+		private const val ARM_CH2_NEAR_C1_S = 60.0
+		private const val ARM_CH2_PHI_CAL_MIN_RAD = 55.0 * DEG_TO_RAD
+		private const val ARM_CH2_TILT_CAL_MAX_DEG = 45.0
+
+		private fun resolveArmCh2Enabled(): Boolean {
+			val raw = System.getProperty("shark.arm.ch2") ?: System.getenv("SHARK_ARM_CH2") ?: return true
+			val v = raw.trim().lowercase()
+			return v != "0" && v != "false" && v != "no" && v != "off"
+		}
+
 		private val ARM_HMM_PHI = DoubleArray(ARM_HMM_K)
 		private val ARM_HMM_COS = DoubleArray(ARM_HMM_K)
 		private val ARM_HMM_SIN = DoubleArray(ARM_HMM_K)
@@ -9862,6 +11772,20 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val MIN_EDGE_INFO_BG = 35.0
 		const val STRAP_LAM = 20.0
 		const val STRAP_N_IRLS = 4
+		const val STRAP_PRIOR_TAU_S = 1800.0 // Wave 4B M3: 30-min finite-horizon gPrior decay
+		const val M4A_EDGE_COUNT = 6 // E0..E5 only (E6/E7 arms & E8 excluded from M4a re-anchor)
+		private const val M4A_EDGE_MASK = 0x3F
+		const val M4A_MIN_EIG_WIN = 25.0
+		const val M4A_MIN_MEAN_KFROB = 1.2
+		const val M4A_MAX_REL_RMS = 0.35
+		const val M4A_MAX_REL_RMS_E0 = 0.55
+		const val M4A_BOUNCE_RMS_TORSO_MAX = 0.60
+		const val M4A_BOUNCE_RMS_LEG_MAX = 1.35
+		const val M4A_BOUNCE_RATIO_MAX = 0.95
+		const val M4A_MIN_WINDOW_DUR_S = 239.0
+		private const val M4A_FALLBACK_LAM = 2.0
+		private const val BOUNCE_BP_LO_HZ = 5.0
+		private const val BOUNCE_BP_HI_HZ = 14.0
 		const val GREEN_MIN_EIG_BG = 12.0
 
 		// 12 Hz 2nd-order Butterworth AA LPF precomputed constants
@@ -9880,6 +11804,29 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val YAW_CONT_CAUCHY_RAD = 3.0 * DEG_TO_RAD
 		private const val YAW_CONT_SLIP_RAD = 35.0 * DEG_TO_RAD
 		private const val YAW_CONT_P_SLIP = 0.04
+		private const val YAW_CONT_CONF_INFO_RAD2 = 1.0 / ((10.0 * DEG_TO_RAD) * (10.0 * DEG_TO_RAD))
+
+		// Wave 4A F4_G45_acc24_halfLR per-arm streaming d_eff accumulation & 0.5x L+R pooling constants
+		private const val ARM_DEFF_GRID_MAX = 25 // <=21 1-cm grid points + slot 24 dLo tag
+		private const val ARM_DEFF_ACC_W_MAX = 24.0
+		private const val ARM_DEFF_ACC_DECAY = 0.98
+		private const val ARM_DEFF_DIV_GUARD_M = 0.055
+		private const val ARM_DEFF_DIV_GUARD_MIN_WIN_W = 6.0
+		private const val ARM_DEFF_LR_GATE_M = 0.035
+		private const val ARM_DEFF_LR_MIN_G45_BINS = 4
+		private const val ARM_DEFF_LR_WEIGHT = 0.5
+		private const val ARM_DEFF_META_STRIDE = 11
+		private const val ADM_NOK = 0
+		private const val ADM_NBINS = 1
+		private const val ADM_HOTPLUG = 2
+		private const val ADM_CLEAN_G45_BINS = 3
+		private const val ADM_WIN_W = 4
+		private const val ADM_EXIT_W = 5
+		private const val ADM_COMB_W = 6
+		private const val ADM_SINGLE_D = 7
+		private const val ADM_CLEAN_OK = 8
+		private const val ADM_ACC_CLEARED = 9
+		private const val ADM_ORIG_D = 10
 
 		const val DEFAULT_HEAD_SHIFT = 0.08
 		const val DEFAULT_NECK_LENGTH = 0.145
@@ -9959,7 +11906,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val BM_SLOC = 10
 		private const val BM_MFAR = 11
 
-		// Dead gridLocW (6,100 doubles) reuse layout inside Step 10 circular-HMM arm solver (~1,080 used)
+		// Dead gridLocW (6,100 doubles) reuse layout inside Step 10 circular-HMM arm solver (~1,498 used)
 		private const val LOCW_ARM_PRIOR_SNAP = 0
 		private const val LOCW_ARM_PRIOR_CAND = 2 * ARM_HMM_K // 360
 		private const val LOCW_DEFF_SCORES = 4 * ARM_HMM_K // 720
@@ -9970,6 +11917,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val LOCW_BIN_HAS_RES = LOCW_BIN_SWAP + ARM_HMM_MAX_BINS // 1,026
 		private const val LOCW_ARM_SNAP_META = LOCW_BIN_HAS_RES + ARM_HMM_MAX_BINS // 1,072 (8 doubles)
 		private const val LOCW_BIN_MED_ABS = LOCW_ARM_SNAP_META + 8 // 1,080 (46 doubles)
+		private const val LOCW_BIN_G45_OK = LOCW_BIN_MED_ABS + ARM_HMM_MAX_BINS // 1,126 (46 doubles)
+		private const val LOCW_ARM_ACC_SNAP_LOSS = LOCW_BIN_G45_OK + ARM_HMM_MAX_BINS // 1,172 (50 doubles)
+		private const val LOCW_ARM_ACC_SNAP_W = LOCW_ARM_ACC_SNAP_LOSS + 2 * ARM_DEFF_GRID_MAX // 1,222 (2 doubles)
+		private const val LOCW_ARM_WIN_CURVE = LOCW_ARM_ACC_SNAP_W + 2 // 1,224 (50 doubles)
+		private const val LOCW_ARM_EXIT_CURVE = LOCW_ARM_WIN_CURVE + 2 * ARM_DEFF_GRID_MAX // 1,274 (50 doubles)
+		private const val LOCW_ARM_COMB_NUM = LOCW_ARM_EXIT_CURVE + 2 * ARM_DEFF_GRID_MAX // 1,324 (50 doubles)
+		private const val LOCW_ARM_ACC_CAND_LOSS = LOCW_ARM_COMB_NUM + 2 * ARM_DEFF_GRID_MAX // 1,374 (50 doubles)
+		private const val LOCW_ARM_ACC_CAND_W = LOCW_ARM_ACC_CAND_LOSS + 2 * ARM_DEFF_GRID_MAX // 1,424 (2 doubles)
+		private const val LOCW_ARM_ACC_CAND_ACT = LOCW_ARM_ACC_CAND_W + 2 // 1,426 (2 doubles)
+		private const val LOCW_ARM_DEFF_META = LOCW_ARM_ACC_CAND_ACT + 2 // 1,428 (22 doubles)
+		private const val LOCW_ARM_SEG_ACC = LOCW_ARM_DEFF_META + 2 * ARM_DEFF_META_STRIDE // 1,450 (25 doubles)
+		private const val LOCW_ARM_SUB_CURVE = LOCW_ARM_SEG_ACC + ARM_DEFF_GRID_MAX // 1,475 (25 doubles)
+		private const val LOCW_ARM_PACKED_SIDE = LOCW_ARM_SUB_CURVE + ARM_DEFF_GRID_MAX // 1,500 (1 double)
+		private const val LOCW_ARM_DEFF_BINS = LOCW_ARM_PACKED_SIDE + 1 // 1,501 (46 doubles)
+		private const val LOCW_ARM_CH1_WEFF = LOCW_ARM_DEFF_BINS + ARM_HMM_MAX_BINS // 1,547 (46 doubles)
+		private const val LOCW_ARM_CH2_PSI_C = LOCW_ARM_CH1_WEFF + ARM_HMM_MAX_BINS // 1,593 (46 doubles)
+		private const val LOCW_ARM_CH2_MSK_C = LOCW_ARM_CH2_PSI_C + ARM_HMM_MAX_BINS // 1,639 (46 doubles)
+		private const val LOCW_ARM_CH2_BIN_MEDS = LOCW_ARM_CH2_MSK_C + ARM_HMM_MAX_BINS // 1,685 (46 doubles)
+		private const val LOCW_ARM_CH2_SNAP_M_RAD = LOCW_ARM_CH2_BIN_MEDS + ARM_HMM_MAX_BINS // 1,731 (2 doubles)
+		private const val LOCW_ARM_CH2_SNAP_M_VALID = LOCW_ARM_CH2_SNAP_M_RAD + 2 // 1,733 (2 doubles)
+		private const val LOCW_ARM_CH2_SNAP_M_N = LOCW_ARM_CH2_SNAP_M_VALID + 2 // 1,735 (2 doubles)
+		private const val LOCW_ARM_CH2_USE_W = LOCW_ARM_CH2_SNAP_M_N + 2 // 1,737 (128 doubles)
+		private const val LOCW_ARM_CH2_USE_XT = LOCW_ARM_CH2_USE_W + HUBER_CAP // 1,865 (128 doubles)
+		private const val LOCW_ARM_CH2_CA = LOCW_ARM_CH2_USE_XT + HUBER_CAP // 1,993 (128 doubles)
+		private const val LOCW_ARM_CH2_CB = LOCW_ARM_CH2_CA + HUBER_CAP // 2,121 (128 doubles)
+		private const val LOCW_ARM_CH2_CC = LOCW_ARM_CH2_CB + HUBER_CAP // 2,249 (128 doubles)
+		private const val LOCW_ARM_CH2_ZA = LOCW_ARM_CH2_CC + HUBER_CAP // 2,377 (128 doubles)
+		private const val LOCW_ARM_CH2_ZB = LOCW_ARM_CH2_ZA + HUBER_CAP // 2,505 (128 doubles)
+		private const val LOCW_ARM_CH2_ZC = LOCW_ARM_CH2_ZB + HUBER_CAP // 2,633 (128 doubles; end 2,761 <= 6,100)
 
 		private const val GRID_LOCW_STRIDE = 10
 		private const val GRID_LF_STRIDE = 45

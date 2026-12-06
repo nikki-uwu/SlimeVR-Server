@@ -868,6 +868,7 @@ class HighRateRecorder(
 		sb.append("    \"legTweaksCorrectionStrength\": ").append(ltStrength).append(",\n")
 		sb.append("    \"rigidPipEnabled\": ").append(skeleton.analyticalSpine.enabled).append(",\n")
 		sb.append("    \"rigidPipActive\": ").append(skeleton.analyticalSpine.isActive).append(",\n")
+		sb.append("    \"sharkMountingCalibrated\": ").append(skeleton.ikHeadingManager.isSharkMountingCalibrated()).append(",\n")
 		sb.append("    \"toggles\": {\n")
 		val toggles = SkeletonConfigToggles.values
 		for (i in toggles.indices) {

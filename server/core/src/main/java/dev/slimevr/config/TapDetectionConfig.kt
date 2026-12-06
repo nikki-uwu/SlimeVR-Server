@@ -6,7 +6,7 @@ import dev.slimevr.tracking.trackers.TrackerPosition
 // this involves the number of taps, the delay, and whether or not the feature is enabled
 // for each reset type
 class TapDetectionConfig {
-	var yawResetDelay = 0.2f
+	var yawResetDelay = 2.0f
 	var fullResetDelay = 1.0f
 	var mountingResetDelay = 1.0f
 	var yawResetEnabled = true

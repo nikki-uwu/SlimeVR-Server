@@ -162,7 +162,7 @@ const defaultValues: SettingsForm = {
     mountingResetEnabled: false,
     yawResetEnabled: false,
     fullResetEnabled: false,
-    yawResetDelay: 0.2,
+    yawResetDelay: 2.0,
     fullResetDelay: 1.0,
     mountingResetDelay: 1.0,
     yawResetTaps: 2,
@@ -432,7 +432,7 @@ export function GeneralSettings() {
           settings.tapDetectionSettings.mountingResetEnabled ||
           defaultValues.tapDetection.mountingResetEnabled,
         yawResetDelay:
-          settings.tapDetectionSettings.yawResetDelay ||
+          settings.tapDetectionSettings.yawResetDelay ??
           defaultValues.tapDetection.yawResetDelay,
         fullResetDelay:
           settings.tapDetectionSettings.fullResetDelay ||
@@ -1368,8 +1368,8 @@ export function GeneralSettings() {
                   'settings-general-gesture_control-yawResetDelay'
                 )}
                 valueLabelFormat={(value) => secondsFormat.format(value)}
-                min={0.2}
-                max={3.0}
+                min={0.0}
+                max={5.0}
                 step={0.2}
               />
               <NumberSelector

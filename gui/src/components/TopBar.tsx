@@ -27,6 +27,8 @@ import { connectedIMUTrackersAtom } from '@/store/app-store';
 import { useElectron } from '@/hooks/electron';
 import { openUrl } from '@/hooks/crossplatform';
 
+const SHARK_REPO_URL = 'https://github.com/nikki-uwu/SHARK';
+
 export function VersionTag() {
   return (
     <div
@@ -36,11 +38,12 @@ export function VersionTag() {
         'px-3 select-text cursor-pointer'
       )}
       onClick={() => {
-        const url = `https://github.com/${GH_REPO}/releases`;
-        openUrl(url);
+        openUrl(SHARK_REPO_URL);
       }}
     >
-      {(__VERSION_TAG__ || __COMMIT_HASH__) + (__GIT_CLEAN__ ? '' : '-dirty')}
+      {(__VERSION_TAG__ || __COMMIT_HASH__) +
+        (__GIT_CLEAN__ ? '' : '-dirty') +
+        ' - SHARK Edition'}
     </div>
   );
 }
