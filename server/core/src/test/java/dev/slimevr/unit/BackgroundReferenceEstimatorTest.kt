@@ -806,7 +806,7 @@ class BackgroundReferenceEstimatorTest {
 		assertTrue(trPriorL > 50.0, "Forward-only exiting yaw prior precision trace must be > 50, got $trPriorL")
 		assertTrue(trLs1 > 50.0, "Published smoothed Ls precision trace must be > 50, got $trLs1")
 
-		// (2) Verify exiting-only strap normal matrix G_prior captures ONLY [0..30 s) (~10% of 300 s Gram, NEVER 100%!)
+		// (2) Verify exiting-only strap normal matrix G_prior captures ONLY [0..15 s) (~5% of 300 s Gram, NEVER 100%!)
 		val gPrior1 = DoubleArray(36)
 		val rhsPrior1 = DoubleArray(6)
 		assertTrue(est.copyStrapPriorForTest(2, gPrior1, rhsPrior1), "Exiting strap G_prior must be populated after 300 s window")
@@ -818,29 +818,29 @@ class BackgroundReferenceEstimatorTest {
 		}
 		val exitRatio = trExit1 / max(1e-9, trWin1)
 		assertTrue(
-			exitRatio in 0.06..0.15,
-			"Exiting strap G_prior must be ~10% (30/300 s) of Window 1 Gram, got ratio=${"%.4f".format(exitRatio)}",
+			exitRatio in 0.03..0.08,
+			"Exiting strap G_prior must be ~5% (15/300 s) of Window 1 Gram, got ratio=${"%.4f".format(exitRatio)}",
 		)
 
-		// Slide 30 s forward -> Window 2: [30..330 s] (270 s overlap with Window 1!)
-		feedSyntheticDuration(est, rig, tStartS = 300.0, durationS = 30.0, dtS = 0.02, mode = 0)
-		assertTrue(est.solveOnceForTest(paced = false), "Window 2 (30..330 s) solve must succeed")
+		// Slide 15 s (STRIDE_S) forward -> Window 2: [15..315 s] (285 s overlap with Window 1!)
+		feedSyntheticDuration(est, rig, tStartS = 300.0, durationS = BackgroundReferenceEstimator.STRIDE_S, dtS = 0.02, mode = 0)
+		assertTrue(est.solveOnceForTest(paced = false), "Window 2 (15..315 s) solve must succeed")
 		val res2 = BackgroundReferenceEstimator.BackgroundReferenceResult().apply { copyFrom(est.getLatestResult()) }
 		assertTrue(res2.valid)
 		assertTrue(abs(res2.psiBgDeg[2] - 18.0) < 2.0, "Window 2 CHEST heading must stay near +18 deg, got ${res2.psiBgDeg[2]}")
 
 		// Explicit zero-double-counting proof:
-		// Total Gram after Window 2 must equal ~1.10x (330/300 s) of Window 1 (NEVER ~1.90x from double-counting 270 s overlap!)
+		// Total Gram after Window 2 must equal ~1.05x (315/300 s) of Window 1 (NEVER ~1.95x from double-counting 285 s overlap!)
 		var trWin2 = 0.0
 		for (d in 0 until 6) trWin2 += res2.gBg[2][d * 6 + d]
 		val growthRatio = trWin2 / max(1e-9, trWin1)
 		println(
-			"[BackgroundReferenceEstimatorTest] Warm-start zero-double-counting: exitRatio=%.4f, trWin2/trWin1=%.4f (expected ~1.10, double-count would be ~1.90)"
+			"[BackgroundReferenceEstimatorTest] Warm-start zero-double-counting: exitRatio=%.4f, trWin2/trWin1=%.4f (expected ~1.05, double-count would be ~1.95)"
 				.format(exitRatio, growthRatio),
 		)
 		assertTrue(
-			growthRatio in 1.04..1.18,
-			"Strap Gram across 30 s stride must grow by ~1.10x (zero overlap double-counting), got $growthRatio",
+			growthRatio in 1.02..1.10,
+			"Strap Gram across 15 s stride must grow by ~1.05x (zero overlap double-counting), got $growthRatio",
 		)
 		assertTrue(res2.minEigBg[2] >= BackgroundReferenceEstimator.GREEN_MIN_EIG_BG, "Expected GREEN minEig on E2, got ${res2.minEigBg[2]}")
 		est.releaseBuffers()
@@ -1754,24 +1754,24 @@ class BackgroundReferenceEstimatorTest {
 		val eig300 = est162.getLatestResult().minEigBg[2]
 		assertTrue(eig300 > 100.0, "Expected strong E2 eig at 300 s, got $eig300")
 
-		feedSyntheticDuration(est162, rig162, tStartS = 300.0, durationS = 30.0, dtS = dt162, mode = 0, baseNs = baseNs)
+		feedSyntheticDuration(est162, rig162, tStartS = 300.0, durationS = BackgroundReferenceEstimator.STRIDE_S, dtS = dt162, mode = 0, baseNs = baseNs)
+		assertTrue(est162.solveOnceForTest(paced = false), "162 Hz solve at 315 s must succeed")
+		val eig315 = est162.getLatestResult().minEigBg[2]
+		val exit315 = est162.getLastDiagSummary().exitingStrapFrames
+
+		feedSyntheticDuration(est162, rig162, tStartS = 315.0, durationS = BackgroundReferenceEstimator.STRIDE_S, dtS = dt162, mode = 0, baseNs = baseNs)
 		assertTrue(est162.solveOnceForTest(paced = false), "162 Hz solve at 330 s must succeed")
 		val eig330 = est162.getLatestResult().minEigBg[2]
-		val exit330 = est162.getLastDiagSummary().exitingStrapFrames
-
-		feedSyntheticDuration(est162, rig162, tStartS = 330.0, durationS = 30.0, dtS = dt162, mode = 0, baseNs = baseNs)
-		assertTrue(est162.solveOnceForTest(paced = false), "162 Hz solve at 360 s must succeed")
-		val eig360 = est162.getLatestResult().minEigBg[2]
-		val ratio330 = eig330 / eig300
-		val ratio360 = eig360 / eig330
+		val ratio315 = eig315 / eig300
+		val ratio330 = eig330 / eig315
 		assertTrue(
-			ratio330 in 1.03..1.20 && ratio360 in 1.03..1.20,
-			"Expected ~10% per-30s Gram growth (zero overlap overcount), got ratio330=$ratio330, ratio360=$ratio360",
+			ratio315 in 1.015..1.12 && ratio330 in 1.015..1.12,
+			"Expected ~5% per-15s Gram growth (zero overlap overcount), got ratio315=$ratio315, ratio330=$ratio330",
 		)
-		// 30 s @ 40.5 Hz, stride 2, x 9 edges ~= 5468 edge-frames (old 100.5 s overcount would be ~18,300)
+		// 15 s @ 40.5 Hz, stride 2, x 9 edges ~= 2734 edge-frames (old 100.5 s overcount would be ~18,300)
 		assertTrue(
-			exit330 in 4000..7000,
-			"Expected ~30 s (~5468 edge-frames @ 40.5 Hz stride 2 x 9 edges) exiting slice at 330 s, got $exit330",
+			exit315 in 2000..3600,
+			"Expected ~15 s (~2734 edge-frames @ 40.5 Hz stride 2 x 9 edges) exiting slice at 315 s, got $exit315",
 		)
 		est162.releaseBuffers()
 
@@ -1974,9 +1974,9 @@ class BackgroundReferenceEstimatorTest {
 		println(
 			(
 				"[BackgroundReferenceEstimatorTest] Post-fix regression guards PASS: " +
-					"ratio330=%.3f, ratio360=%.3f, exit330=%d, standY=%.2f->%.2f, " +
+					"ratio315=%.3f, ratio330=%.3f, exit315=%d, standY=%.2f->%.2f, " +
 					"onlineEigReset=%.1f, mountHold=%.2f deg"
-				).format(ratio330, ratio360, exit330, standAfterUp, standAfterLie, onlineEigAfterReset, appliedM2),
+				).format(ratio315, ratio330, exit315, standAfterUp, standAfterLie, onlineEigAfterReset, appliedM2),
 		)
 	}
 
@@ -4358,5 +4358,239 @@ class BackgroundReferenceEstimatorTest {
 		ah.onYawReset()
 		assertFalse(ah.isArmCtrlAnchoredForTest(0), "onYawReset must clear armCtrlAnchored[0]")
 		assertFalse(ah.stepBackgroundHeadingFusion(bgRes, nowSec = 126.0, dtS = dtS), "Stale rc must be rejected after onYawReset")
+	}
+
+	/**
+	 * Tier 1 (parallel-safe, < 1 s): Verifies live BackgroundRef-Worker throttled free-run cadence:
+	 * - `STRIDE_S == 15.0 s` floor (no solve before 15.0 s elapsed since anchor / previous solve start),
+	 * - Under CPU lag (a paced solve lasting 22.0 s > 15.0 s), the next solve starts immediately upon
+	 *   completion anchored to the actual start timestamp (ZERO catch-up burst),
+	 * - After the lagged solve finishes, a full 15.0 s floor is enforced before the subsequent solve.
+	 */
+	@Test
+	fun testLiveWorkerThrottledFreeRunFloorAndZeroCatchUp() {
+		assertEquals(15.0, BackgroundReferenceEstimator.STRIDE_S, 1e-12, "Default minStrideS floor must be 15.0 s")
+		val est = BackgroundReferenceEstimator(
+			startBackgroundWorker = true,
+			pacerBudgetNs = 2_000_000L,
+			pacerParkNs = 500_000L,
+			pacerCheckStride = 64,
+		)
+		est.runMountingPass = false
+		est.runArmFixB = false
+		val rig = SyntheticRig()
+		val baseNs = 10_000_000_000L
+		val dtS = 0.02
+
+		fun waitForSolves(target: Long, timeoutMs: Long = 3000L): Boolean {
+			val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+			while (System.nanoTime() < deadline) {
+				if (est.getSnapshot().solvesCompleted >= target) return true
+				Thread.sleep(5L)
+			}
+			return est.getSnapshot().solvesCompleted >= target
+		}
+
+		try {
+			est.startWorker()
+			// 1. Feed 10.0 s (< 15.0 s floor): worker must stay idle (0 solves).
+			var tCurS = 0.0
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 10.0, dtS = dtS, mode = 0, baseNs = baseNs)
+			tCurS += 10.0
+			Thread.sleep(60L)
+			assertEquals(0L, est.getSnapshot().solvesCompleted, "No solve may launch before minStrideS = 15.0 s floor")
+
+			// 2. Advance past 15.0 s (to 15.5 s): Solve #1 must launch and complete.
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 5.5, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			tCurS += 5.5
+			assertTrue(waitForSolves(1L), "Solve #1 must complete once elapsed >= 15.0 s")
+			val solve1StartNs = est.getLastSolveStartNsForTest()
+			assertTrue(solve1StartNs >= baseNs + 15_000_000_000L, "Solve #1 start must be >= base + 15.0 s")
+
+			// 3. Pause Solve #2 mid-flight via onBeforePriorCommitForTest while pose thread advances 22.0 s (CPU lag).
+			val solve2Entered = CountDownLatch(1)
+			val solve2Release = CountDownLatch(1)
+			est.onBeforePriorCommitForTest = {
+				est.onBeforePriorCommitForTest = null
+				solve2Entered.countDown()
+				solve2Release.await(5L, TimeUnit.SECONDS)
+			}
+			// Advance 15.5 s to t = 31.0 s -> triggers Solve #2.
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 15.5, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			tCurS += 15.5
+			assertTrue(solve2Entered.await(3L, TimeUnit.SECONDS), "Solve #2 must launch once elapsed >= 15.0 s")
+			val solve2StartNs = est.getLastSolveStartNsForTest()
+			assertTrue(
+				solve2StartNs - solve1StartNs >= 15_000_000_000L,
+				"Solve #2 start must respect 15.0 s floor after Solve #1",
+			)
+
+			// Simulate 22.0 s of CPU lag while Solve #2 is in flight (t: 31.0 -> 53.0 s).
+			val lastLagNs = feedSyntheticDuration(
+				est,
+				rig,
+				tStartS = tCurS,
+				durationS = 22.0,
+				dtS = dtS,
+				mode = 0,
+				baseNs = baseNs + (tCurS * 1e9).toLong(),
+			)
+			tCurS += 22.0
+			solve2Release.countDown()
+
+			// Solve #2 finishes with elapsed = 22.0 s >= 15.0 s -> Solve #3 must launch immediately!
+			assertTrue(waitForSolves(3L), "Solve #3 must launch immediately after 22 s CPU-lagged Solve #2")
+			val solve3StartNs = est.getLastSolveStartNsForTest()
+			assertEquals(
+				lastLagNs,
+				solve3StartNs,
+				"Solve #3 must anchor to actual post-lag timestamp (zero catch-up)",
+			)
+
+			// 4. Advance only 10.0 s after Solve #3 (t: 53.0 -> 63.0 s): ZERO catch-up burst allowed!
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 10.0, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			tCurS += 10.0
+			Thread.sleep(80L)
+			assertEquals(
+				3L,
+				est.getSnapshot().solvesCompleted,
+				"Zero catch-up: Solve #4 must NOT fire before full 15.0 s after Solve #3 start",
+			)
+
+			// 5. Advance another 6.0 s (total 16.0 s >= 15.0 s since Solve #3 start): Solve #4 fires.
+			feedSyntheticDuration(est, rig, tStartS = tCurS, durationS = 6.0, dtS = dtS, mode = 0, baseNs = baseNs + (tCurS * 1e9).toLong())
+			assertTrue(waitForSolves(4L), "Solve #4 must launch once full 15.0 s elapses after Solve #3")
+			val solve4StartNs = est.getLastSolveStartNsForTest()
+			assertTrue(
+				solve4StartNs - solve3StartNs >= 15_000_000_000L,
+				"Solve #4 must honor >= 15.0 s floor from Solve #3 start",
+			)
+		} finally {
+			est.onBeforePriorCommitForTest = null
+			est.shutdown()
+		}
+	}
+
+	/**
+	 * Tier 1 (parallel-safe, < 2 s): Verifies variable CPU-lag cadence invariance (`15 / 16 / 40 s` gaps):
+	 * - `lastExitedTSec` advances monotonically with `t_next(k) <= t_w0(k+1)` (zero double-counting),
+	 * - `causalStandHmdY` uses true `dt`-invariant `exp(-dt / STAND_Y_TAU_S)` EMA across variable gaps,
+	 * - Zero NaNs/Infs in all published arrays and accurate upright heading agreement vs fixed 15 s cadence.
+	 */
+	@Test
+	fun testVariableCpuLagCadenceInvarianceZeroDoubleCountingAndZeroNans() {
+		val dtS = 0.02
+		val totalDurS = 380.0
+		val baseNs = 50_000_000_000L
+		val lagScheduleS = doubleArrayOf(15.0, 16.0, 40.0, 15.0, 22.0, 15.0, 40.0, 16.0)
+
+		fun runSchedule(fixedStride: Boolean): Pair<BackgroundReferenceEstimator, BackgroundReferenceEstimator.BackgroundReferenceResult> {
+			val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			est.runMountingPass = true
+			est.runArmFixB = false
+			val rig = SyntheticRig()
+			rig.psiDriftDeg[IkDefaults.IMU_HIP] = 12.0
+			rig.psiDriftDeg[IkDefaults.IMU_CHEST] = -10.0
+			rig.psiDriftDeg[IkDefaults.IMU_L_THIGH] = 8.0
+			rig.psiDriftDeg[IkDefaults.IMU_R_THIGH] = -9.0
+			val allFresh = BooleanArray(9) { true }
+
+			var tCurS = 0.0
+			var schedIdx = 0
+			var nextSolveS = BackgroundReferenceEstimator.STRIDE_S
+			var prevExitedT = -1e9
+			val totalSteps = (totalDurS / dtS).toInt()
+			for (step in 0 until totalSteps) {
+				tCurS = step * dtS
+				val nowNs = baseNs + (tCurS * 1e9).toLong()
+				rig.sample(tCurS, mode = 0, armMode = 0)
+				// Small standing height shift after t = 180 s to exercise dt-invariant causalStandHmdY EMA
+				if (tCurS >= 180.0) {
+					rig.pHmd[1] += 0.06
+				}
+				est.ingestDirect(
+					nowNs = nowNs,
+					qImuXyzw9x4 = rig.qImu,
+					aWorld9x3 = rig.aWorld,
+					pHmd3 = rig.pHmd,
+					qHmdXyzw4 = rig.qHmd,
+					fresh9 = allFresh,
+					natOk = true,
+					mode6T = false,
+					hasLeftArm = false,
+					hasRightArm = false,
+					pauseFlag = false,
+				)
+				if (tCurS >= nextSolveS) {
+					val tWinStartCur = max(0.0, tCurS - BackgroundReferenceEstimator.WINDOW_S)
+					if (prevExitedT > -1e8) {
+						assertTrue(
+							prevExitedT <= tWinStartCur + 0.05,
+							"Zero double-counting: prev lastExitedTSec=$prevExitedT must be <= next window start $tWinStartCur",
+						)
+					}
+					assertTrue(est.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Solve at t=$tCurS must succeed")
+					est.advanceReplayPublish(nowNs)
+					val exitedAfter = est.getLastExitedTSecForTest()
+					assertTrue(exitedAfter >= prevExitedT - 1e-9, "lastExitedTSec must be monotonic")
+					prevExitedT = exitedAfter
+					val gap = if (fixedStride) {
+						BackgroundReferenceEstimator.STRIDE_S
+					} else {
+						lagScheduleS[schedIdx++ % lagScheduleS.size]
+					}
+					nextSolveS = tCurS + gap
+				}
+			}
+			// Final solve at exact same end timestamp t = totalDurS for apples-to-apples comparison
+			val endNs = baseNs + (totalDurS * 1e9).toLong()
+			assertTrue(est.solveWindowSyncForReplay(endNs, publishDelayS = 0.0))
+			est.advanceReplayPublish(endNs)
+			val res = BackgroundReferenceEstimator.BackgroundReferenceResult()
+			res.copyFrom(est.getLatestResult())
+			return est to res
+		}
+
+		val (estFixed, resFixed) = runSchedule(fixedStride = true)
+		val (estVar, resVar) = runSchedule(fixedStride = false)
+
+		assertTrue(resFixed.valid && resVar.valid, "Both fixed 15 s and variable 15/16/40 s schedules must publish valid results")
+		assertTrue(
+			estFixed.totalAllocatedBytes() <= BackgroundReferenceEstimator.MAX_ARENA_BYTES,
+			"Arena + publish bytes must stay <= 6.50 MiB, got ${estFixed.totalAllocatedBytes()}",
+		)
+
+		// Zero NaNs / Infs across all published arrays
+		for (k in 0 until IkDefaults.NUM_IMUS) {
+			assertTrue(resVar.psiBgDeg[k].isFinite(), "psiBgDeg[$k] must be finite")
+			assertTrue(resVar.sigmaBgDeg[k].isFinite(), "sigmaBgDeg[$k] must be finite")
+		}
+		for (k in 0 until BackgroundReferenceEstimator.MOUNT_SLOTS) {
+			assertTrue(resVar.mBgDeg[k].isFinite(), "mBgDeg[$k] must be finite")
+			assertTrue(resVar.mountFisher[k].isFinite(), "mountFisher[$k] must be finite")
+		}
+		for (v in resVar.lsPub9x9) assertTrue(v.isFinite(), "lsPub9x9 must be finite")
+		for (edgeU in resVar.uBg) {
+			for (v in edgeU) assertTrue(v.isFinite(), "uBg must be finite")
+		}
+		for (v in resVar.uWinBg) assertTrue(v.isFinite(), "uWinBg must be finite")
+		for (v in resVar.armCtrlDeffM) assertTrue(v.isFinite(), "armCtrlDeffM must be finite")
+		for (v in resVar.armCtrlSigmaDeg) assertTrue(v.isFinite(), "armCtrlSigmaDeg must be finite")
+
+		// dt-invariant causalStandHmdY EMA must agree closely between fixed 15 s and variable 15/16/40 s lag
+		val standDiffM = abs(estFixed.getCausalStandHmdYForTest() - estVar.getCausalStandHmdYForTest())
+		assertTrue(
+			standDiffM < 0.015,
+			"dt-invariant causalStandHmdY EMA must agree across 15 s vs 15/16/40 s schedules, diff=${standDiffM} m",
+		)
+
+		// Heading agreement across all 7 body/leg slots under variable CPU lag
+		for (k in 0 until 7) {
+			val diffDeg = abs(IkMath.wrapDeg(resFixed.psiBgDeg[k] - resVar.psiBgDeg[k]))
+			assertTrue(
+				diffDeg < 1.5,
+				"Slot $k heading must stay invariant across 15 s vs 15/16/40 s CPU lag, diff=$diffDeg deg",
+			)
+		}
 	}
 }

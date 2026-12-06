@@ -416,9 +416,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val armCh2MRad = DoubleArray(2)
 		val armCh2MValid = DoubleArray(2)
 		val armCh2MN = DoubleArray(2)
+		val armCh2MT = DoubleArray(2) { -1e9 }
 		val armCh2CandMRad = DoubleArray(2)
 		val armCh2CandMValid = DoubleArray(2)
 		val armCh2CandMN = DoubleArray(2)
+		val armCh2CandMT = DoubleArray(2) { -1e9 }
 		val armCh2Stats = DoubleArray(7)
 		val armCandValid = BooleanArray(2)
 		val armCandRc = IntArray(2) { -1 }
@@ -443,6 +445,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var snapUseWarmStart: Boolean = true
 		var snapMountEpoch: Int = 0
 		var snapLastExitedTSec: Double = -1e9
+		var snapLastSolveTSec: Double = -1e9
+		var snapSolveStrideS: Double = STRIDE_S
 		var snapCausalStandHmdY: Double = 1.62
 		var snapCausalStandCount: Int = 0
 		var snapYawPriorValid: Boolean = false
@@ -530,9 +534,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					armCh2MRad.size +
 					armCh2MValid.size +
 					armCh2MN.size +
+					armCh2MT.size +
 					armCh2CandMRad.size +
 					armCh2CandMValid.size +
 					armCh2CandMN.size +
+					armCh2CandMT.size +
 					armCh2Stats.size +
 					armCandTSec.size +
 					armCandDeff.size +
@@ -568,7 +574,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				snapCalPriorRc.size *
 				4L +
 				snapCalPriorEdgeLocked.size +
-				25L
+				41L
 			return b + 40L // dispatch snapshot, candidate mask and scalar acquisition-guard workspace
 		}
 	}
@@ -686,7 +692,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private var pendingResetTimeSlotIdx: Int = -1
 	private var pendingResetTimeRc: Int = -1
 	private var lastPushNs: Long = 0L
-	private var lastWakeNs: Long = 0L
+	private var lastUnparkedRefNs: Long = -1L
+
+	@Volatile
+	private var workerAnchorNs: Long = 0L
+
+	@Volatile
+	private var lastSolveStartNs: Long = 0L
 	private var aaNeedReset: Boolean = true
 	private var lastAaDtC: Double = -1.0
 	private var cachedCEe: Double = 0.0
@@ -767,6 +779,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private val mountPriorS = DoubleArray(MOUNT_SLOTS)
 	private val mountPriorF = DoubleArray(MOUNT_SLOTS)
 	private var lastExitedTSec: Double = -1e9
+	private var lastSolveTSec: Double = -1e9
 	private var causalStandHmdY: Double = 1.55
 	private var causalStandCount: Int = 0
 
@@ -816,7 +829,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private val pacer = CooperativePacer(pacerBudgetNs, pacerParkNs, pacerCheckStride)
 	private val workerRunning = AtomicBoolean(false)
 	private val workerStopRequested = AtomicBoolean(false)
-	private val workerWakePending = AtomicBoolean(false)
 	private val workerSeenSchedGen = AtomicInteger(-1)
 
 	@Volatile
@@ -831,9 +843,6 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	// One atomic pair across pose and solver threads. Float precision is finer than the arm pose inputs.
 	@Volatile
 	private var appliedArmPair = 0L
-
-	@Volatile
-	private var scheduledArmPair = 0L
 
 	fun setAppliedArmHeading(leftDeg: Double, rightDeg: Double) {
 		appliedArmPair = (leftDeg.toFloat().toRawBits().toLong() shl 32) or
@@ -994,6 +1003,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			resetRingCount = 0
 			resetRingWriteIdx = 0
 			lastIngestNs = 0L
+			workerAnchorNs = 0L
+			lastSolveStartNs = 0L
+			lastUnparkedRefNs = -1L
 			pendingResetTimeSlotIdx = -1
 			pendingResetTimeRc = -1
 			latestOpticalSlotMask = 0
@@ -1303,11 +1315,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armCh2MRad.fill(0.0)
 			a.armCh2MValid.fill(0.0)
 			a.armCh2MN.fill(0.0)
+			a.armCh2MT.fill(-1e9)
+			a.armCh2CandMT.fill(-1e9)
 		}
 		mountPriorC.fill(0.0)
 		mountPriorS.fill(0.0)
 		mountPriorF.fill(0.0)
 		lastExitedTSec = -1e9
+		lastSolveTSec = -1e9
 	}
 
 	private fun isEdgeActiveForTopology(
@@ -1977,14 +1992,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			poolPause = false
 			pendingRcJump = false
 
+			if (workerAnchorNs == 0L) workerAnchorNs = nowNs
 			if (startBackgroundWorker && workerRunning.get()) {
-				val strideNs = (max(1.0, solveStrideS) * 1e9).toLong()
-				if (lastWakeNs == 0L) {
-					lastWakeNs = nowNs
-				} else if ((nowNs - lastWakeNs) >= strideNs) {
-					lastWakeNs = nowNs
-					scheduledArmPair = appliedArmPair
-					workerWakePending.set(true)
+				val minStrideNs = (max(1.0, solveStrideS) * 1e9).toLong()
+				val prevStartNs = lastSolveStartNs
+				val refNs = if (prevStartNs != 0L) prevStartNs else workerAnchorNs
+				if (refNs != 0L && (nowNs - refNs) >= minStrideNs && lastUnparkedRefNs != refNs) {
+					lastUnparkedRefNs = refNs
 					workerThread?.let { LockSupport.unpark(it) }
 				}
 			}
@@ -2188,6 +2202,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	private fun workerLoop() {
 		try {
+			var lastSolveEndSeq = 0L
+			var lastSolveEpoch = -1L
 			while (!workerStopRequested.get()) {
 				val curSchedGen = IkThreadSchedulerHook.configGeneration.get()
 				if (curSchedGen != workerSeenSchedGen.get()) {
@@ -2195,17 +2211,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					// Runs BackgroundReferenceEstimator under OS EcoQoS / SCHED_IDLE / IDLE priority
 					IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER)
 				}
-				if (!workerWakePending.compareAndSet(true, false)) {
+				if (!enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
 					LockSupport.parkNanos(200_000_000L)
 					continue
 				}
-				if (!enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
+				val epoch = solveEpoch.get()
+				if (epoch != lastSolveEpoch) {
+					lastSolveEpoch = epoch
+					lastSolveEndSeq = 0L
+				}
+				val endSeq = writeCommitSeq.get()
+				val floorSeq = validFloorSeq.get()
+				val nowNs = lastIngestNs
+				val prevStartNs = lastSolveStartNs
+				val refNs = if (prevStartNs != 0L) prevStartNs else workerAnchorNs
+				if (nowNs == 0L || refNs == 0L || endSeq <= lastSolveEndSeq || (endSeq - floorSeq) < 25L) {
+					LockSupport.parkNanos(200_000_000L)
 					continue
 				}
-				val epoch = solveEpoch.get()
-				val endSeq = writeCommitSeq.get()
+				val minStrideNs = (max(1.0, solveStrideS) * 1e9).toLong()
+				val elapsedNs = nowNs - refNs
+				if (elapsedNs < minStrideNs) {
+					LockSupport.parkNanos(min(minStrideNs - elapsedNs, 200_000_000L))
+					continue
+				}
+				// Throttled free-run with minStrideS floor and ZERO catch-up: anchor to actual start timestamp.
+				lastSolveStartNs = nowNs
+				lastSolveEndSeq = endSeq
 				val tNow = currentSimTimeSec()
-				executeWindowSolve(endSeq, tNow, epoch, paced = true, lagS = nominalLagS, publishDirect = true, heldArmPair = scheduledArmPair)
+				executeWindowSolve(endSeq, tNow, epoch, paced = true, lagS = nominalLagS, publishDirect = true, heldArmPair = appliedArmPair)
 			}
 		} catch (t: Throwable) {
 			LogManager.warning("[BackgroundReferenceEstimator] Worker loop error: ${t.message}")
@@ -5101,6 +5135,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.gridLocW[LOCW_ARM_CH2_SNAP_M_VALID + 1] = a.armCh2MValid[1]
 		a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + 0] = a.armCh2MN[0]
 		a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + 1] = a.armCh2MN[1]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_T + 0] = a.armCh2MT[0]
+		a.gridLocW[LOCW_ARM_CH2_SNAP_M_T + 1] = a.armCh2MT[1]
 		true
 	}
 
@@ -5150,6 +5186,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.armCh2CandMValid[1] = 0.0
 		a.armCh2CandMN[0] = 0.0
 		a.armCh2CandMN[1] = 0.0
+		a.armCh2CandMT[0] = -1e9
+		a.armCh2CandMT[1] = -1e9
 		a.gridLocW[LOCW_ARM_PACKED_SIDE] = -1.0
 		val ch2Enabled = runArmCh2
 		if (ch2Enabled) a.armCh2Stats[0] += 1.0
@@ -5592,7 +5630,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (ch2Enabled) {
 				if (!runArmCh2Pass(
 						a, side, armSlot, chainHead, nSegs, nBins, nOk, startSeq, sgn, ws, sd, lUa, tau4,
-						isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess,
+						isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess, tWinEnd,
 						otherHandFlag, otherHandFrozenFlag, epoch, paced,
 					)
 				) {
@@ -5712,10 +5750,18 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					val exitBase = LOCW_ARM_EXIT_CURVE + base
 					val candBase = LOCW_ARM_ACC_CAND_LOSS + base
 					val prevW = a.gridLocW[LOCW_ARM_ACC_SNAP_W + side]
-					var nextW = prevW * ARM_DEFF_ACC_DECAY + exitW
+					val snapExA = a.snapLastExitedTSec
+					val strideA = max(1.0, a.snapSolveStrideS)
+					val exitDtA = if (snapExA > -1e8 && tNextStartSess > snapExA + 1e-6) {
+						tNextStartSess - snapExA
+					} else {
+						strideA
+					}
+					val accDecay = exp(-exitDtA / ARM_DEFF_ACC_TAU_S)
+					var nextW = prevW * accDecay + exitW
 					for (di in 0 until nGrid) {
 						a.gridLocW[candBase + di] = a.gridLocW[snapBase + di] *
-							ARM_DEFF_ACC_DECAY +
+							accDecay +
 							exitW *
 							a.gridLocW[exitBase + di]
 					}
@@ -6615,7 +6661,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			)
 			if (durEx.isNaN()) return false
 			if (durEx >= 0.0) {
-				exitW = max(0.5, min(30.0, durEx) / 10.0)
+				val strideS = a.snapSolveStrideS
+				val minExitW = 0.5 * min(1.0, max(1.0, strideS) / 30.0)
+				exitW = max(minExitW, min(max(30.0, strideS), durEx) / 10.0)
 			}
 		}
 
@@ -7239,6 +7287,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		hotPlugInChain: Boolean,
 		snapPriorTSec: Double,
 		tNextStartSess: Double,
+		tWinEnd: Double,
 		otherHandFlag: Int,
 		otherHandFrozenFlag: Int,
 		epoch: Long,
@@ -7263,10 +7312,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		var mCur = a.gridLocW[LOCW_ARM_CH2_SNAP_M_RAD + side]
 		var mVal = a.gridLocW[LOCW_ARM_CH2_SNAP_M_VALID + side]
 		var mN = a.gridLocW[LOCW_ARM_CH2_SNAP_M_N + side]
+		var mT = a.gridLocW[LOCW_ARM_CH2_SNAP_M_T + side]
 		if (hotPlugInChain) {
 			mCur = 0.0
 			mVal = 0.0
 			mN = 0.0
+			mT = -1e9
 		}
 
 		if (abCh1 >= 2 && nOk > 0) {
@@ -7316,15 +7367,23 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					mCur = mWin
 					mVal = 1.0
 					mN = 1.0
+					mT = tWinEnd
 				} else {
-					val alp = 1.0 / min(mN + 1.0, 4.0)
-					mCur = IkMath.wrapRad(mCur + alp * IkMath.wrapRad(mWin - mCur))
-					if (mCur > ARM_CH2_M_CLAMP_RAD) {
-						mCur = ARM_CH2_M_CLAMP_RAD
-					} else if (mCur < -ARM_CH2_M_CLAMP_RAD) {
-						mCur = -ARM_CH2_M_CLAMP_RAD
+					val dtM = if (mT > -1e8) max(0.0, tWinEnd - mT) else max(1.0, a.snapSolveStrideS)
+					if (dtM > 1e-6) {
+						val dtEff = min(dtM, 30.0)
+						val dn = dtEff / 30.0
+						val alpSs = 1.0 - exp(-dtEff / ARM_CH2_M_TAU_S)
+						val alp = if (mN < 3.0) max(alpSs, dn / (mN + dn)) else alpSs
+						mCur = IkMath.wrapRad(mCur + alp * IkMath.wrapRad(mWin - mCur))
+						if (mCur > ARM_CH2_M_CLAMP_RAD) {
+							mCur = ARM_CH2_M_CLAMP_RAD
+						} else if (mCur < -ARM_CH2_M_CLAMP_RAD) {
+							mCur = -ARM_CH2_M_CLAMP_RAD
+						}
+						mN += dn
+						mT = tWinEnd
 					}
-					mN += 1.0
 				}
 			}
 		}
@@ -7332,6 +7391,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.armCh2CandMRad[side] = mCur
 		a.armCh2CandMValid[side] = mVal
 		a.armCh2CandMN[side] = mN
+		a.armCh2CandMT[side] = mT
 
 		if (mVal > 0.5 && nOk > 0) {
 			var ch2BinsUsed = 0
@@ -9349,6 +9409,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.armHoldCandidates = 0
 		a.snapMountEpoch = currentMountEpoch
 		a.snapLastExitedTSec = lastExitedTSec
+		a.snapLastSolveTSec = lastSolveTSec
+		a.snapSolveStrideS = max(1.0, solveStrideS)
 		a.snapCausalStandHmdY = causalStandHmdY
 		a.snapCausalStandCount = causalStandCount
 		a.snapYawPriorValid = yawPriorValid
@@ -9424,6 +9486,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armCh2MRad.fill(0.0)
 			a.armCh2MValid.fill(0.0)
 			a.armCh2MN.fill(0.0)
+			a.armCh2MT.fill(-1e9)
 			mountPriorC.fill(0.0)
 			mountPriorS.fill(0.0)
 			mountPriorF.fill(0.0)
@@ -9481,6 +9544,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		strapClearedInExit: Boolean,
 		totalExitStrapFrames: Int,
 		tNextStartSess: Double,
+		tWinEnd: Double,
 	): Boolean = synchronized(arenaLock) {
 		if (solveEpoch.get() != epoch ||
 			arena !== a ||
@@ -9496,6 +9560,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			causalStandHmdY = a.snapCausalStandHmdY
 			causalStandCount = a.snapCausalStandCount
 		}
+		lastSolveTSec = tWinEnd
 		if (useWarmStart) {
 			if (calPriorDirty) {
 				System.arraycopy(a.snapCalPriorRc, 0, calPriorRc, 0, CAL_PRIOR_HIST_CAP)
@@ -9576,6 +9641,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armCh2MRad.fill(0.0)
 				a.armCh2MValid.fill(0.0)
 				a.armCh2MN.fill(0.0)
+				a.armCh2MT.fill(-1e9)
 			}
 			for (side in 0 until 2) {
 				if (a.armCandValid[side]) {
@@ -9603,6 +9669,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.armCh2MRad[side] = a.armCh2CandMRad[side]
 					a.armCh2MValid[side] = a.armCh2CandMValid[side]
 					a.armCh2MN[side] = a.armCh2CandMN[side]
+					a.armCh2MT[side] = a.armCh2CandMT[side]
 				}
 			}
 			if (tNextStartSess > lastExitedTSec) {
@@ -9704,7 +9771,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 
 			val tWinStart = a.ringTSec[ringIdx(startSeq)]
-			val tNextStartSess = max(0.0, tWinEnd + solveStrideS - WINDOW_S)
+			val strideS = a.snapSolveStrideS
+			val tNextStartSess = max(0.0, tWinEnd + strideS - WINDOW_S)
 			val lastRfl = a.ringFlags[ringIdx(endSeq - 1L)]
 			val mode6T = (lastRfl and RFLAG_MODE_6T) != 0
 			val hasLeftArm = (lastRfl and RFLAG_HAS_L_ARM) != 0
@@ -9762,7 +9830,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			var standUpdated = false
 			if (standN >= 25) {
 				val estY = max(0.85, standSum / standN)
-				a.snapCausalStandHmdY = if (a.snapCausalStandCount == 0) estY else 0.7 * a.snapCausalStandHmdY + 0.3 * estY
+				if (a.snapCausalStandCount == 0) {
+					a.snapCausalStandHmdY = estY
+				} else {
+					val prevSt = a.snapLastSolveTSec
+					val dtStRaw = if (prevSt > -1e8 && tWinEnd > prevSt + 1e-6) tWinEnd - prevSt else strideS
+					val dtSt = min(120.0, max(1.0, dtStRaw))
+					val alphaSt = 1.0 - exp(-dtSt / STAND_Y_TAU_S)
+					a.snapCausalStandHmdY = (1.0 - alphaSt) * a.snapCausalStandHmdY + alphaSt * estY
+				}
 				a.snapCausalStandCount++
 				standUpdated = true
 			}
@@ -10139,7 +10215,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			// 13a. Atomic persistent prior commit under arenaLock (re-checking epoch, arena, ring & control state)
 			if (!commitFullSolvePriorsLocked(
 					a, epoch, startSeq, standUpdated, useWarmStart, calPriorDirty,
-					mountPassRan, mountClearedInExit, strapClearedInExit, totalExitStrapFrames, tNextStartSess,
+					mountPassRan, mountClearedInExit, strapClearedInExit, totalExitStrapFrames, tNextStartSess, tWinEnd,
 				)
 			) {
 				return false
@@ -11617,6 +11693,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	internal fun getLastExitedTSecForTest(): Double = synchronized(arenaLock) { lastExitedTSec }
 
+	internal fun getLastSolveStartNsForTest(): Long = lastSolveStartNs
+
 	internal fun forceRingSeqForTest(writeStart: Long, writeCommit: Long, validFloor: Long) {
 		validFloorSeq.set(validFloor)
 		writeStartSeq.set(writeStart)
@@ -11762,7 +11840,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val PUSH_INTERVAL_NS = 19_800_000L // ~50.0 Hz decimated SPSC push
 		const val DISCONT_PAD_FRAMES = 18 // +-0.35 s at 50 Hz
 		const val WINDOW_S = 300.0
-		const val STRIDE_S = 30.0
+		const val STRIDE_S = 15.0
+		private val STAND_Y_TAU_S = -30.0 / ln(0.7)
+		private val ARM_CH2_M_TAU_S = -30.0 / ln(0.75)
 		const val LAG_NOMINAL_S = 15.0
 		const val DEFAULT_REPLAY_LATENCY_S = 0.5
 		const val SVF4_FC_HZ = 4.2
@@ -11810,6 +11890,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val ARM_DEFF_GRID_MAX = 25 // <=21 1-cm grid points + slot 24 dLo tag
 		private const val ARM_DEFF_ACC_W_MAX = 24.0
 		private const val ARM_DEFF_ACC_DECAY = 0.98
+		private val ARM_DEFF_ACC_TAU_S = -30.0 / ln(ARM_DEFF_ACC_DECAY)
 		private const val ARM_DEFF_DIV_GUARD_M = 0.055
 		private const val ARM_DEFF_DIV_GUARD_MIN_WIN_W = 6.0
 		private const val ARM_DEFF_LR_GATE_M = 0.035
@@ -11938,7 +12019,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val LOCW_ARM_CH2_SNAP_M_RAD = LOCW_ARM_CH2_BIN_MEDS + ARM_HMM_MAX_BINS // 1,731 (2 doubles)
 		private const val LOCW_ARM_CH2_SNAP_M_VALID = LOCW_ARM_CH2_SNAP_M_RAD + 2 // 1,733 (2 doubles)
 		private const val LOCW_ARM_CH2_SNAP_M_N = LOCW_ARM_CH2_SNAP_M_VALID + 2 // 1,735 (2 doubles)
-		private const val LOCW_ARM_CH2_USE_W = LOCW_ARM_CH2_SNAP_M_N + 2 // 1,737 (256 doubles; HUBER_CAP = 256)
+		private const val LOCW_ARM_CH2_SNAP_M_T = LOCW_ARM_CH2_SNAP_M_N + 2 // 1,737 (2 doubles)
+		private const val LOCW_ARM_CH2_USE_W = LOCW_ARM_CH2_SNAP_M_T + 2 // 1,739 (256 doubles; HUBER_CAP = 256)
 		private const val LOCW_ARM_CH2_USE_XT = LOCW_ARM_CH2_USE_W + HUBER_CAP // 1,993 (256 doubles)
 		private const val LOCW_ARM_CH2_CA = LOCW_ARM_CH2_USE_XT + HUBER_CAP // 2,249 (256 doubles)
 		private const val LOCW_ARM_CH2_CB = LOCW_ARM_CH2_CA + HUBER_CAP // 2,505 (256 doubles)
