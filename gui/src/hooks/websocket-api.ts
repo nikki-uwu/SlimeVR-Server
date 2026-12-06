@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 
 import {
+  ChangeSettingsRequestT,
   DataFeedMessage,
   DataFeedMessageHeaderT,
   MessageBundle,
@@ -112,7 +113,31 @@ export function useProvideWebsocketApi(): WebSocketApi {
     rpcHeader.message = data;
 
     message.rpcMsgs = [rpcHeader];
-    fbb.finish(message.pack(fbb));
+    const tap =
+      type === RpcMessage.ChangeSettingsRequest &&
+      data instanceof ChangeSettingsRequestT
+        ? data.tapDetectionSettings
+        : null;
+    const prevTapPack = tap ? tap.pack : null;
+    if (tap && prevTapPack) {
+      // Force defaults on TapDetectionSettings only so an explicit 0.0 s yawResetDelay
+      // is written into the FlatBuffers vtable instead of omitted.
+      tap.pack = (builder: Builder) => {
+        builder.forceDefaults(true);
+        try {
+          return prevTapPack.call(tap, builder);
+        } finally {
+          builder.forceDefaults(false);
+        }
+      };
+    }
+    try {
+      fbb.finish(message.pack(fbb));
+    } finally {
+      if (tap && prevTapPack) {
+        tap.pack = prevTapPack;
+      }
+    }
 
     webSocketRef.current.send(fbb.asUint8Array());
 

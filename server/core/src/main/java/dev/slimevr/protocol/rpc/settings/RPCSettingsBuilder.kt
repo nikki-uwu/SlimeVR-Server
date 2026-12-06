@@ -160,24 +160,32 @@ fun createDriftCompensationSettings(
 fun createTapDetectionSettings(
 	fbb: FlatBufferBuilder,
 	tapDetectionConfig: TapDetectionConfig,
-): Int = TapDetectionSettings
-	.createTapDetectionSettings(
-		fbb,
-		tapDetectionConfig.fullResetDelay,
-		tapDetectionConfig.fullResetEnabled,
-		tapDetectionConfig.fullResetTaps,
-		tapDetectionConfig.yawResetDelay,
-		tapDetectionConfig.yawResetEnabled,
-		tapDetectionConfig.yawResetTaps,
-		tapDetectionConfig.mountingResetDelay,
-		tapDetectionConfig.mountingResetEnabled,
-		tapDetectionConfig.mountingResetTaps,
-		tapDetectionConfig.setupMode,
-		tapDetectionConfig.numberTrackersOverThreshold,
-		tapDetectionConfig.yawResetTracker.bodyPart,
-		tapDetectionConfig.fullResetTracker.bodyPart,
-		tapDetectionConfig.mountingResetTracker.bodyPart,
-	)
+): Int {
+	// Force defaults so an explicit 0.0f yawResetDelay is written to the vtable instead of omitted.
+	fbb.forceDefaults(true)
+	return try {
+		TapDetectionSettings
+			.createTapDetectionSettings(
+				fbb,
+				tapDetectionConfig.fullResetDelay,
+				tapDetectionConfig.fullResetEnabled,
+				tapDetectionConfig.fullResetTaps,
+				tapDetectionConfig.yawResetDelay,
+				tapDetectionConfig.yawResetEnabled,
+				tapDetectionConfig.yawResetTaps,
+				tapDetectionConfig.mountingResetDelay,
+				tapDetectionConfig.mountingResetEnabled,
+				tapDetectionConfig.mountingResetTaps,
+				tapDetectionConfig.setupMode,
+				tapDetectionConfig.numberTrackersOverThreshold,
+				tapDetectionConfig.yawResetTracker.bodyPart,
+				tapDetectionConfig.fullResetTracker.bodyPart,
+				tapDetectionConfig.mountingResetTracker.bodyPart,
+			)
+	} finally {
+		fbb.forceDefaults(false)
+	}
+}
 
 fun createSteamVRSettings(fbb: FlatBufferBuilder, bridge: ISteamVRBridge?): Int {
 	var steamvrTrackerSettings = 0

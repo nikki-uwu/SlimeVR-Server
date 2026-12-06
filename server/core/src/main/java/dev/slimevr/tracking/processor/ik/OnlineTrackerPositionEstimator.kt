@@ -1104,11 +1104,14 @@ class OnlineTrackerPositionEstimator(
 	private val bgUClamped = DoubleArray(6)
 
 	// Wave 4B M4a: 2-window disjoint pure-window strap re-anchor state (`E0..E5` only, `0 B/tick`)
+	@Volatile
 	private var onlineStrapVersion: Long = 1L
 	private var lastProcessedM4aSeq: Long = -1L
 	private val m4aHasPending = BooleanArray(M4A_EDGE_COUNT)
 	private val m4aPendingT1Sec = DoubleArray(M4A_EDGE_COUNT)
 	private val m4aPendingDv = Array(M4A_EDGE_COUNT) { DoubleArray(6) }
+
+	@Volatile
 	private var pendingBgPriorReanchorMask: Int = 0
 
 	@Volatile

@@ -132,6 +132,7 @@ handleIpc(IPC_CHANNELS.OPEN_URL, (e, url) => {
     /^ms-settings:network$/,
     /^https:\/\/(?:.+\.)?slimevr\.dev(?:\/.+)?$/,
     /^https:\/\/github\.com\/SlimeVR(?:\/.+)?$/,
+    /^https:\/\/github\.com\/nikki-uwu\/SHARK(?:\/.+)?$/,
     /^https:\/\/discord\.gg\/slimevr$/,
   ];
   if (allowedUrls.find((a) => url.match(a))) open(url);

@@ -18,7 +18,7 @@ class ResetTimerManager {
 fun resetTimer(resetTimerManager: ResetTimerManager, delay: Long, onTick: (progress: Int) -> Unit, onComplete: () -> Unit) {
 	resetTimerManager.cancelTimers()
 
-	if (delay == 0L) {
+	if (delay <= 0L) {
 		onComplete()
 		return
 	}

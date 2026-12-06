@@ -6095,8 +6095,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			val g45 = evalArmBinG45Precheck(a, m, startSeq, armSlot, epoch, paced)
 			if (g45 < 0) return false
 			if (g45 > 0) {
-				a.gridLocW[LOCW_BIN_G45_OK + m] = 1.0
 				cleanG45Bins++
+				a.gridLocW[LOCW_BIN_G45_OK + m] = 1.0
 			} else {
 				a.gridLocW[LOCW_BIN_G45_OK + m] = 0.0
 			}
@@ -11938,14 +11938,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val LOCW_ARM_CH2_SNAP_M_RAD = LOCW_ARM_CH2_BIN_MEDS + ARM_HMM_MAX_BINS // 1,731 (2 doubles)
 		private const val LOCW_ARM_CH2_SNAP_M_VALID = LOCW_ARM_CH2_SNAP_M_RAD + 2 // 1,733 (2 doubles)
 		private const val LOCW_ARM_CH2_SNAP_M_N = LOCW_ARM_CH2_SNAP_M_VALID + 2 // 1,735 (2 doubles)
-		private const val LOCW_ARM_CH2_USE_W = LOCW_ARM_CH2_SNAP_M_N + 2 // 1,737 (128 doubles)
-		private const val LOCW_ARM_CH2_USE_XT = LOCW_ARM_CH2_USE_W + HUBER_CAP // 1,865 (128 doubles)
-		private const val LOCW_ARM_CH2_CA = LOCW_ARM_CH2_USE_XT + HUBER_CAP // 1,993 (128 doubles)
-		private const val LOCW_ARM_CH2_CB = LOCW_ARM_CH2_CA + HUBER_CAP // 2,121 (128 doubles)
-		private const val LOCW_ARM_CH2_CC = LOCW_ARM_CH2_CB + HUBER_CAP // 2,249 (128 doubles)
-		private const val LOCW_ARM_CH2_ZA = LOCW_ARM_CH2_CC + HUBER_CAP // 2,377 (128 doubles)
-		private const val LOCW_ARM_CH2_ZB = LOCW_ARM_CH2_ZA + HUBER_CAP // 2,505 (128 doubles)
-		private const val LOCW_ARM_CH2_ZC = LOCW_ARM_CH2_ZB + HUBER_CAP // 2,633 (128 doubles; end 2,761 <= 6,100)
+		private const val LOCW_ARM_CH2_USE_W = LOCW_ARM_CH2_SNAP_M_N + 2 // 1,737 (256 doubles; HUBER_CAP = 256)
+		private const val LOCW_ARM_CH2_USE_XT = LOCW_ARM_CH2_USE_W + HUBER_CAP // 1,993 (256 doubles)
+		private const val LOCW_ARM_CH2_CA = LOCW_ARM_CH2_USE_XT + HUBER_CAP // 2,249 (256 doubles)
+		private const val LOCW_ARM_CH2_CB = LOCW_ARM_CH2_CA + HUBER_CAP // 2,505 (256 doubles)
+		private const val LOCW_ARM_CH2_CC = LOCW_ARM_CH2_CB + HUBER_CAP // 2,761 (256 doubles)
+		private const val LOCW_ARM_CH2_ZA = LOCW_ARM_CH2_CC + HUBER_CAP // 3,017 (256 doubles)
+		private const val LOCW_ARM_CH2_ZB = LOCW_ARM_CH2_ZA + HUBER_CAP // 3,273 (256 doubles)
+		private const val LOCW_ARM_CH2_ZC = LOCW_ARM_CH2_ZB + HUBER_CAP // 3,529 (256 doubles; end 3,785 <= 6,100)
 
 		private const val GRID_LOCW_STRIDE = 10
 		private const val GRID_LF_STRIDE = 45
