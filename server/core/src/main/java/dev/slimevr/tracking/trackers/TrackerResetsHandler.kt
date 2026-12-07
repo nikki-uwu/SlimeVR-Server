@@ -53,6 +53,10 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	var allowDriftCompensation = false
 	var lastResetQuaternion: Quaternion? = null
 
+	// Calibrated anatomical resting yaw offset (radians), non-zero only for Wave 3 calibrated upper arms
+	@Volatile
+	var yawResetOffsetRad: Float = 0f
+
 	val hasResetApplied: Boolean
 		get() = lastResetQuaternion != null
 
@@ -623,6 +627,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 */
 	fun resetFull(reference: Quaternion) {
 		constraintFix = Quaternion.IDENTITY
+		yawResetOffsetRad = 0f
 
 		if (tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE) {
 			tracker.trackerFlexHandler.resetMin()
@@ -734,7 +739,13 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		lastResetQuaternion = oldRot
 
 		val yawFixOld = yawFix
-		yawFix = fixYaw(tracker.getRawRotation() * mountingOrientation, reference)
+		val yrOff = yawResetOffsetRad
+		val effRef = if (yrOff.isFinite() && abs(yrOff) > 1e-6f) {
+			reference * EulerAngles(EulerOrder.YZX, 0f, yrOff, 0f).toQuaternion()
+		} else {
+			reference
+		}
+		yawFix = fixYaw(tracker.getRawRotation() * mountingOrientation, effRef)
 		tracker.yawResetSmoothing.reset()
 
 		makeIdentityAdjustmentQuatsYaw()
@@ -771,6 +782,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		}
 
 		constraintFix = Quaternion.IDENTITY
+		yawResetOffsetRad = 0f
 
 		// Get the current calibrated rotation
 		var rotBuf = adjustToDrift(tracker.getRawRotation() * mountingOrientation)
@@ -831,10 +843,12 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 *   `getWorldHeadingFix()    == Ry(hmdYawStandRad + mountPhiRad)`
 	 * regardless of the user's static [mountingOrientation] preset.
 	 */
+	@JvmOverloads
 	fun applyContinuousMountingFromStand(
 		qRawStand: Quaternion,
 		hmdYawStandRad: Float,
 		mountPhiRad: Float,
+		yawResetOffsetRad: Float = 0f,
 	) {
 		if (tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE ||
 			tracker.trackerDataType == TrackerDataType.FLEX_ANGLE
@@ -843,6 +857,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		}
 
 		constraintFix = Quaternion.IDENTITY
+		this.yawResetOffsetRad = if (yawResetOffsetRad.isFinite()) yawResetOffsetRad else 0f
 
 		// Continuous mounting always locks an upright I-pose stand reference (never T-pose down)
 		tposeDownFix = Quaternion.IDENTITY
@@ -908,6 +923,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 	fun clearMounting() {
 		mountRotFix = Quaternion.IDENTITY
+		yawResetOffsetRad = 0f
 	}
 
 	private fun fixGyroscope(sensorRotation: Quaternion): Quaternion = getYawQuaternion(sensorRotation).inv()

@@ -1116,7 +1116,9 @@ class PhysicsProportionsCalibrator {
 				diffs.add(makeDiff("upperArmLength", curUarm, solvedUarm))
 				diffs.add(makeDiff("lowerArmLength", curLarm, solvedLarm))
 				diffs.add(makeDiff("shouldersDistance", curShDist, solvedShDist))
-				if (detBefore.status != ProportionsStatus.CALIBRATED && abs(solvedShWidth - curShWidth) > 1e-4) {
+				if (!UnifiedCalibrationSolver.isCustomCalibratedShouldersWidth(detBefore.status, curShWidth) &&
+					abs(solvedShWidth - curShWidth) > 1e-4
+				) {
 					proposedMap[SkeletonConfigOffsets.SHOULDERS_WIDTH] = solvedShWidth.toFloat()
 					diffs.add(makeDiff("shouldersWidth", curShWidth, solvedShWidth))
 				}
@@ -1220,6 +1222,7 @@ class PhysicsProportionsCalibrator {
 				verifiedRoleSlots = res.predictedSlots.toList(),
 				accelPolarityFaults = polarityDiagnostics,
 				rawSlotForCanonical = rawSlotMapCopy,
+				stanceDyRad = DoubleArray(NUM_TRACKERS) { res.stanceDyRad[it] },
 			)
 
 			val boneGammaMap = LinkedHashMap<String, Double>(UnifiedCalibrationSolver.NUM_BONES)

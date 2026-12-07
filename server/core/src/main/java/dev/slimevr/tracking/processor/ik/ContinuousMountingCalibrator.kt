@@ -113,6 +113,7 @@ class ContinuousMountingCalibrator {
 		val verifiedRoleSlots: List<Int>? = null,
 		val accelPolarityFaults: List<PhysicsProportionsCalibrator.AccelPolarityDiagnostic> = emptyList(),
 		val rawSlotForCanonical: IntArray = IntArray(MAX_SLOTS) { it },
+		val stanceDyRad: DoubleArray? = null,
 	)
 
 	companion object {
@@ -441,10 +442,17 @@ class ContinuousMountingCalibrator {
 				handledPhysicalMask = handledPhysicalMask or (1 shl targetSlot)
 				if (outcome.confident[c] && tr.allowMounting) {
 					val hmdYawEff = worldYawStandRad - (outcome.endDriftRad?.getOrNull(c) ?: 0.0)
+					val armStanceDy = if (c == 7 || c == 8) {
+						val dy = outcome.stanceDyRad?.getOrNull(c)
+						if (dy != null && dy.isFinite()) dy.coerceIn(-Math.PI / 4.0, Math.PI / 4.0).toFloat() else 0f
+					} else {
+						0f
+					}
 					tr.resetsHandler.applyContinuousMountingFromStand(
 						qRawStand = outcome.qRawStand[c],
 						hmdYawStandRad = hmdYawEff.toFloat(),
 						mountPhiRad = outcome.phiRad[c].toFloat(),
+						yawResetOffsetRad = armStanceDy,
 					)
 					mountedPhysicalMask[0] = mountedPhysicalMask[0] or (1 shl targetSlot)
 					actuallyApplied++
@@ -738,6 +746,7 @@ class ContinuousMountingCalibrator {
 				verifiedRoleSlots = res.predictedSlots.toList(),
 				accelPolarityFaults = polarityDiagnostics,
 				rawSlotForCanonical = res.rawSlotForCanonical.copyOf(MAX_SLOTS),
+				stanceDyRad = DoubleArray(NUM_TRACKERS) { res.stanceDyRad[it] },
 			)
 		}
 

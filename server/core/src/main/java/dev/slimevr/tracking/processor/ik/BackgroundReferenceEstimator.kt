@@ -5660,7 +5660,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) swappedBins++
 				if (a.gridObs[HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE + BM_WEFF] > 0.0) activeBins++
 			}
-			val swappedGuardTripped = swappedBins >= 2 || (swappedBins >= 1 && swappedBins >= activeBins)
+			val swappedGuardTripped = swappedBins >= 1 && swappedBins >= activeBins
 			if (swappedGuardTripped || (activeBins == 0 && !canUseExitPrior)) continue
 
 			// G8: Exact 1D circular S^1 Forward-Backward HMM (7-tap banded conv + reset Delta_hw + exiting prior)
@@ -7317,7 +7317,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) sbCh1++
 		}
 		a.armCh2Stats[5 + side] += abCh1.toDouble()
-		if (sbCh1 >= 2 || (sbCh1 >= 1 && sbCh1 >= abCh1 && abCh1 > 0)) return true
+		if (sbCh1 >= 1 && sbCh1 >= abCh1) return true
 
 		if (nOk > 0) {
 			if (!filterArmCh2Col0(a, armSlot, chainHead, nSegs, startSeq, tau4, epoch, paced)) return false
@@ -11597,6 +11597,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	internal fun readAaYForTest(channel: Int): Double = arena?.aaY?.get(channel) ?: Double.NaN
+
+	internal fun getLastArmSwapBinCountForTest(): Int {
+		val a = arena ?: return 0
+		var cnt = 0
+		for (m in 0 until ARM_HMM_MAX_BINS) {
+			if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) cnt++
+		}
+		return cnt
+	}
 
 	internal fun runZpSvf4AndD2ForTest(
 		tSec: DoubleArray,

@@ -2,11 +2,13 @@ package dev.slimevr.tracking.processor.skeleton
 
 import dev.slimevr.VRServer
 import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerUtils
 import io.eiren.util.logging.LogManager
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.max
 
 class TapDetectionManager(
 	val server: VRServer,
@@ -34,10 +36,37 @@ class TapDetectionManager(
 		}
 	}
 
+	private fun trackerSlotIndex(tracker: Tracker): Int = when (tracker.trackerPosition) {
+		TrackerPosition.HIP -> IkDefaults.IMU_HIP
+		TrackerPosition.WAIST -> IkDefaults.IMU_WAIST
+		TrackerPosition.CHEST, TrackerPosition.UPPER_CHEST -> IkDefaults.IMU_CHEST
+		TrackerPosition.LEFT_UPPER_LEG -> IkDefaults.IMU_L_THIGH
+		TrackerPosition.RIGHT_UPPER_LEG -> IkDefaults.IMU_R_THIGH
+		TrackerPosition.LEFT_LOWER_LEG -> IkDefaults.IMU_L_SHIN
+		TrackerPosition.RIGHT_LOWER_LEG -> IkDefaults.IMU_R_SHIN
+		TrackerPosition.LEFT_UPPER_ARM -> IkDefaults.IMU_L_UA
+		TrackerPosition.RIGHT_UPPER_ARM -> IkDefaults.IMU_R_UA
+		else -> -1
+	}
+
+	private fun notifyTapImpulse(tracker: Tracker, delaySec: Float) {
+		val slot = trackerSlotIndex(tracker)
+		if (slot >= 0) {
+			val d = if (delaySec.isFinite() && delaySec > 0f) delaySec.toDouble() else 0.0
+			skeleton.ikHeadingManager.onTapImpulse(slot, max(1.5, d + 0.6))
+		}
+	}
+
 	fun registerResetsDetectors() {
 		val yawTracker = yawResetTracker
 		yawResetDetector = if (yawTracker != null && config.yawResetEnabled) {
-			TapDetection(skeleton, yawTracker, config.numberTrackersOverThreshold, config.yawResetTaps) {
+			TapDetection(
+				skeleton,
+				yawTracker,
+				config.numberTrackersOverThreshold,
+				config.yawResetTaps,
+				onTapImpulse = { notifyTapImpulse(yawTracker, config.yawResetDelay) },
+			) {
 				server.scheduleResetTrackersYaw(RESET_SOURCE_NAME, (config.yawResetDelay * 1000).toLong())
 			}
 		} else {
@@ -46,7 +75,13 @@ class TapDetectionManager(
 
 		val fullTracker = fullResetTracker
 		fullResetDetector = if (fullTracker != null && config.fullResetEnabled) {
-			TapDetection(skeleton, fullTracker, config.numberTrackersOverThreshold, config.fullResetTaps) {
+			TapDetection(
+				skeleton,
+				fullTracker,
+				config.numberTrackersOverThreshold,
+				config.fullResetTaps,
+				onTapImpulse = { notifyTapImpulse(fullTracker, config.fullResetDelay) },
+			) {
 				server.scheduleResetTrackersFull(RESET_SOURCE_NAME, (config.fullResetDelay * 1000).toLong())
 			}
 		} else {
@@ -55,7 +90,13 @@ class TapDetectionManager(
 
 		val mountingTracker = mountingResetTracker
 		mountingResetDetector = if (mountingTracker != null && config.mountingResetEnabled) {
-			TapDetection(skeleton, mountingTracker, config.numberTrackersOverThreshold, config.mountingResetTaps) {
+			TapDetection(
+				skeleton,
+				mountingTracker,
+				config.numberTrackersOverThreshold,
+				config.mountingResetTaps,
+				onTapImpulse = { notifyTapImpulse(mountingTracker, config.mountingResetDelay) },
+			) {
 				server.scheduleResetTrackersMounting(RESET_SOURCE_NAME, (config.mountingResetDelay * 1000).toLong())
 			}
 		} else {

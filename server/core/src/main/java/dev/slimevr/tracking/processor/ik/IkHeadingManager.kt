@@ -1088,6 +1088,11 @@ class IkHeadingManager(
 		latestSnapshot = buildSnapshot()
 	}
 
+	@JvmOverloads
+	fun onTapImpulse(slot: Int, holdSec: Double = 1.5) {
+		highDisturbanceFilter.onTapImpulse(slot, holdSec)
+	}
+
 	fun setPausedForAutoBone(paused: Boolean) {
 		pausedByAutoBone = paused
 		syncCalibrationPause()

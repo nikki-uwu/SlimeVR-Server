@@ -13,6 +13,7 @@ class TapDetection(
 	// before tap detection will deactivate
 	val maxAllowedMovingTrackers: Int,
 	val tapToComplete: Int,
+	val onTapImpulse: (() -> Unit)? = null,
 	val onTapCompleted: () -> Unit,
 ) {
 
@@ -45,6 +46,9 @@ class TapDetection(
 			// after a tap is added to the list, a lower acceleration
 			// is needed before another tap can be added
 			tapTimestamps.add(time)
+			if (isUserStatic(trackerToWatch)) {
+				onTapImpulse?.invoke()
+			}
 			waitForLowAccel = true
 		}
 

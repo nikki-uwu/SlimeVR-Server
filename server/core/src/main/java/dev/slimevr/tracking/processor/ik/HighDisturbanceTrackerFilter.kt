@@ -598,6 +598,7 @@ class HighDisturbanceTrackerFilter {
 
 	// Post-stale / reset mute state
 	private val lastBadTime = DoubleArray(NUM_NODES) { -1e9 }
+	private val tapSuppressUntilSec = DoubleArray(NUM_NODES) { -1e9 }
 	private var lastResetTime: Double = 0.0
 	private val okMute = BooleanArray(NUM_NODES)
 	private val okEdges = BooleanArray(NUM_VEL_EDGES)
@@ -855,10 +856,31 @@ class HighDisturbanceTrackerFilter {
 		latestDampedSlot = if (dampedCnt > 0) worstSlot else -1
 	}
 
+	/**
+	 * Clears any active disturbance hold on a tapped tracker slot and suppresses `phiHold`
+	 * latching across the tap-reset gesture window so chest/torso taps never lock false tilt.
+	 */
+	@JvmOverloads
+	fun onTapImpulse(slot: Int, holdSec: Double = 1.5) {
+		if (slot !in 0 until NUM_NODES) return
+		clearSlotState(slot)
+		if (!holdSec.isFinite()) return
+		val untilSec = clockS + holdSec.coerceIn(0.0, 10.0)
+		if (untilSec > tapSuppressUntilSec[slot]) {
+			tapSuppressUntilSec[slot] = untilSec
+		}
+	}
+
+	internal fun getTapSuppressUntilSecForTest(slot: Int): Double =
+		if (slot in 0 until NUM_NODES) tapSuppressUntilSec[slot] else -1e9
+
+	internal fun getClockSecForTest(): Double = clockS
+
 	private fun resetContinuousState() {
 		filtersInitialized = false
 		pendingRcReset = false
 		lastBadTime.fill(-1e9)
+		tapSuppressUntilSec.fill(-1e9)
 		lastResetTime = clockS
 		okMute.fill(false)
 		okEdges.fill(false)
@@ -2626,6 +2648,24 @@ class HighDisturbanceTrackerFilter {
 		for (idx in topo.indices) {
 			val k = topo[idx]
 			val o = k * 3
+			if (clockS < tapSuppressUntilSec[k]) {
+				for (a in 0 until 3) {
+					val idxA = o + a
+					rhoOsc[idxA] = 0.0
+					rhoHold[idxA] = 0.0
+					phiHold[idxA] = 0.0
+					phiOsc[idxA] = 0.0
+					vOsc[idxA] = 0.0
+					phiLp[idxA] = 0.0
+					qOscNode[idxA] = 0.0
+					qHoldNode[idxA] = 0.0
+				}
+				sNode[k] = 1.0
+				if (!inDz[k]) {
+					allClean = false
+				}
+				continue
+			}
 			val oscK = oscRatio[k]
 			val decRelOscK: Double
 			val decRelHoldK: Double
@@ -3012,7 +3052,8 @@ class HighDisturbanceTrackerFilter {
 				else -> true
 			}
 
-			if (curOptical[k] || (inDz[k] && !hasQ)) {
+			val tapSup = clockS < tapSuppressUntilSec[k]
+			if (curOptical[k] || tapSup || (inDz[k] && !hasQ)) {
 				System.arraycopy(curRmeas, mOff, rTrue, mOff, 9)
 				System.arraycopy(curRmeas, mOff, rEst, mOff, 9)
 				qEstX[k] = qMeasX[k]
@@ -3020,7 +3061,7 @@ class HighDisturbanceTrackerFilter {
 				qEstZ[k] = qMeasZ[k]
 				qEstW[k] = qMeasW[k]
 				System.arraycopy(omCleanLp.y, o, omTrue, o, 3)
-				if (curOptical[k]) {
+				if (curOptical[k] || tapSup) {
 					phiHold[o + 0] = 0.0
 					phiHold[o + 1] = 0.0
 					phiHold[o + 2] = 0.0

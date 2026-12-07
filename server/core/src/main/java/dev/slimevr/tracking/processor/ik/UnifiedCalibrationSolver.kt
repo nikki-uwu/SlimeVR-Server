@@ -98,6 +98,20 @@ internal object UnifiedCalibrationSolver {
 	const val DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
 	const val DEFAULT_SPINE_PRIOR_NEFF_NORM = true
 	const val DEFAULT_ARM_SIG_DIST_M = 0.025
+	const val STOCK_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.35
+	const val SOLVER_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.36
+	const val DEFAULT_SHOULDERS_WIDTH_TOL_M: Double = 0.002
+
+	fun isCustomCalibratedShouldersWidth(
+		status: PhysicsProportionsCalibrator.ProportionsStatus,
+		shouldersWidthM: Double?,
+	): Boolean {
+		if (shouldersWidthM == null || status != PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED) return false
+		if (!shouldersWidthM.isFinite() || shouldersWidthM <= 0.15) return false
+		if (abs(shouldersWidthM - STOCK_DEFAULT_SHOULDERS_WIDTH_M) <= DEFAULT_SHOULDERS_WIDTH_TOL_M) return false
+		if (abs(shouldersWidthM - SOLVER_DEFAULT_SHOULDERS_WIDTH_M) <= DEFAULT_SHOULDERS_WIDTH_TOL_M) return false
+		return true
+	}
 
 	data class AccelPolarityFault(
 		val slot: Int,
@@ -6954,6 +6968,533 @@ internal object UnifiedCalibrationSolver {
 		return lowerDamperGain
 	}
 
+	private class WristCand(
+		val lua: Double,
+		val lla: Double,
+		val rmsInCm: Double,
+		val svOkCond: Double,
+		val flexOk: Boolean,
+		val pwPerArm: Array<DoubleArray>,
+		val phiPerArm: DoubleArray,
+	)
+
+	private fun isWristCandGeomValid(c: WristCand): Boolean {
+		if (!c.rmsInCm.isFinite() || !c.lua.isFinite() || !c.lla.isFinite()) return false
+		for (i in c.phiPerArm.indices) {
+			if (!c.phiPerArm[i].isFinite()) return false
+		}
+		return c.rmsInCm <= 4.0 && c.lua in 0.152..0.448 && c.lla in 0.152..0.448
+	}
+
+	private fun isWristCandValid(c: WristCand): Boolean =
+		isWristCandGeomValid(c) && c.svOkCond < 1000.0 && c.flexOk
+
+	private fun areAllPwFinite(pwPerArm: Array<DoubleArray>): Boolean {
+		for (aIdx in pwPerArm.indices) {
+			val pw = pwPerArm[aIdx]
+			for (k in pw.indices) {
+				if (!pw[k].isFinite()) return false
+			}
+		}
+		return true
+	}
+
+	private fun evalArmPhiScore(
+		phiCand: Double,
+		ma: Int,
+		pw: DoubleArray,
+		pSh0: DoubleArray,
+		rChY: DoubleArray,
+		rtUaY0: DoubleArray,
+		rtUaY1: DoubleArray,
+		rtUaY2: DoubleArray,
+		w: DoubleArray,
+		sw: Double,
+		dShN: Double,
+		lUaN: Double,
+		muDMax: Double,
+		dists: DoubleArray,
+	): Double {
+		val cg = cos(phiCand)
+		val sg = sin(phiCand)
+		var muD = 0.0
+		for (m in 0 until ma) {
+			val u0 = rtUaY0[m]
+			val u1 = rtUaY1[m]
+			val u2 = rtUaY2[m]
+			val sx = pSh0[m * 3 + 0] - dShN * rChY[m * 3 + 0]
+			val sy = pSh0[m * 3 + 1] - dShN * rChY[m * 3 + 1]
+			val sz = pSh0[m * 3 + 2] - dShN * rChY[m * 3 + 2]
+			val dx = pw[m * 3 + 0] - (sx - (cg * u0 + sg * u2) * lUaN)
+			val dy = pw[m * 3 + 1] - (sy - u1 * lUaN)
+			val dz = pw[m * 3 + 2] - (sz - (-sg * u0 + cg * u2) * lUaN)
+			val dn = sqrt(dx * dx + dy * dy + dz * dz)
+			dists[m] = dn
+			muD += dn * w[m]
+		}
+		muD /= sw
+		var varD = 0.0
+		for (m in 0 until ma) {
+			val d = dists[m] - muD
+			varD += d * d * w[m]
+		}
+		varD /= sw
+		val pen = max(0.0, 0.16 - muD) * max(0.0, 0.16 - muD) + max(0.0, muD - muDMax) * max(0.0, muD - muDMax)
+		return varD + 2.0 * pen
+	}
+
+	private fun refineArmPhiForWrist(
+		ma: Int,
+		pw: DoubleArray,
+		pSh0: DoubleArray,
+		rChY: DoubleArray,
+		rtUaY0: DoubleArray,
+		rtUaY1: DoubleArray,
+		rtUaY2: DoubleArray,
+		w: DoubleArray,
+		sw: Double,
+		s1Phi: Double,
+		dShN: Double,
+		lUaN: Double,
+		muDMax: Double,
+		grid36: DoubleArray,
+	): Double {
+		val dists = DoubleArray(ma)
+		var bestPhi = s1Phi
+		var bestSc = Double.POSITIVE_INFINITY
+		for (g in 0 until 36) {
+			val dPhi = IkMath.wrapRad(grid36[g] - s1Phi)
+			val sc = evalArmPhiScore(grid36[g], ma, pw, pSh0, rChY, rtUaY0, rtUaY1, rtUaY2, w, sw, dShN, lUaN, muDMax, dists) +
+				0.002 * dPhi * dPhi
+			if (sc < bestSc) {
+				bestSc = sc
+				bestPhi = grid36[g]
+			}
+		}
+		val coarsePhi = bestPhi
+		for (df in -9..9) {
+			val candPhi = IkMath.wrapRad(coarsePhi + df * IkDefaults.DEG_TO_RAD)
+			val dPhi = IkMath.wrapRad(candPhi - s1Phi)
+			val sc = evalArmPhiScore(candPhi, ma, pw, pSh0, rChY, rtUaY0, rtUaY1, rtUaY2, w, sw, dShN, lUaN, muDMax, dists) +
+				0.002 * dPhi * dPhi
+			if (sc < bestSc) {
+				bestSc = sc
+				bestPhi = candPhi
+			}
+		}
+		return bestPhi
+	}
+
+	private fun runWristIrlsGn(
+		nG: Int,
+		totalM: Int,
+		pSh0A: DoubleArray,
+		rChYA: DoubleArray,
+		rChXA: DoubleArray,
+		rtUaY0A: DoubleArray,
+		rtUaY1A: DoubleArray,
+		rtUaY2A: DoubleArray,
+		armOfObs: IntArray,
+		pwA: DoubleArray,
+		pwPerArm: Array<DoubleArray>,
+		phiPerArm: DoubleArray,
+		lUaN: Double,
+		lLaN: Double,
+		dShN: Double,
+		wShN: Double,
+		hY: Double,
+		hZ: Double,
+		useUnprojCtrl: Boolean,
+		sigWShCm: Double,
+	): WristCand {
+		val mObs = totalM
+		val rUaYA = DoubleArray(mObs * 3)
+		var lua = lUaN
+		var lla = lLaN
+		var sd = dShN
+		var dWSh = 0.0
+		val nDim = 4 + nG
+		val hN = DoubleArray(nDim * nDim)
+		val lN = DoubleArray(nDim * nDim)
+		val gN = DoubleArray(nDim)
+		val stepN = DoubleArray(nDim)
+		val jRow = DoubleArray(nDim)
+		val cpArm = DoubleArray(nG)
+		val spArm = DoubleArray(nG)
+		val pSd = ((0.15 * mObs) / (4.5 * 4.5)) * 100.0 * 100.0
+		val pWSh = ((0.15 * mObs) / (sigWShCm * sigWShCm)) * 100.0 * 100.0
+		val resArr = DoubleArray(mObs)
+		val absResArr = DoubleArray(mObs)
+		val absScratch = DoubleArray(mObs)
+		val j0Arr = DoubleArray(mObs)
+		val j2Arr = DoubleArray(mObs)
+		val j3Arr = DoubleArray(mObs)
+		val jPhiArr = DoubleArray(mObs)
+
+		for (it in 0 until 20) {
+			for (aIdx in 0 until nG) {
+				cpArm[aIdx] = cos(phiPerArm[aIdx])
+				spArm[aIdx] = sin(phiPerArm[aIdx])
+			}
+			val dEffCur = if (useUnprojCtrl) hypot(lla + hZ, hY) else lla
+			val j1Lla = if (useUnprojCtrl) -100.0 * (lla + hZ) / max(dEffCur, 1e-6) else -100.0
+			for (i in 0 until mObs) {
+				val o = i * 3
+				val aIdx = armOfObs[i]
+				val u0 = rtUaY0A[i]
+				val u1 = rtUaY1A[i]
+				val u2 = rtUaY2A[i]
+				val ry0 = cpArm[aIdx] * u0 + spArm[aIdx] * u2
+				val ry1 = u1
+				val ry2 = -spArm[aIdx] * u0 + cpArm[aIdx] * u2
+				rUaYA[o + 0] = ry0
+				rUaYA[o + 1] = ry1
+				rUaYA[o + 2] = ry2
+				val vx = pwA[o + 0] - (pSh0A[o + 0] + dWSh * rChXA[o + 0] - sd * rChYA[o + 0] - lua * ry0)
+				val vy = pwA[o + 1] - (pSh0A[o + 1] + dWSh * rChXA[o + 1] - sd * rChYA[o + 1] - lua * ry1)
+				val vz = pwA[o + 2] - (pSh0A[o + 2] + dWSh * rChXA[o + 2] - sd * rChYA[o + 2] - lua * ry2)
+				val norm = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
+				val ux = vx / norm
+				val uy = vy / norm
+				val uz = vz / norm
+				val resCm = (norm - dEffCur) * 100.0
+				resArr[i] = resCm
+				absResArr[i] = abs(resCm)
+				j0Arr[i] = (ux * ry0 + uy * ry1 + uz * ry2) * 100.0
+				j2Arr[i] = (ux * rChYA[o + 0] + uy * rChYA[o + 1] + uz * rChYA[o + 2]) * 100.0
+				j3Arr[i] = -(ux * rChXA[o + 0] + uy * rChXA[o + 1] + uz * rChXA[o + 2]) * 100.0
+				jPhiArr[i] = lua * (ux * ry2 - uz * ry0) * 100.0
+			}
+			System.arraycopy(absResArr, 0, absScratch, 0, mObs)
+			val medAbs = IkMath.medianInPlace(absScratch, mObs)
+			val scaleC = max(2.8, 2.0 * 1.4826 * medAbs)
+			hN.fill(0.0)
+			gN.fill(0.0)
+			hN[2 * nDim + 2] = pSd
+			gN[2] = pSd * (sd - dShN)
+			hN[3 * nDim + 3] = pWSh
+			gN[3] = pWSh * dWSh
+			for (i in 0 until mObs) {
+				val r = resArr[i]
+				val wt = if (it < 4) {
+					1.0 / sqrt(1.0 + (r / 2.5) * (r / 2.5))
+				} else {
+					val u = r / scaleC
+					1.0 / (1.0 + u * u)
+				}
+				jRow.fill(0.0)
+				jRow[0] = j0Arr[i]
+				jRow[1] = j1Lla
+				jRow[2] = j2Arr[i]
+				jRow[3] = j3Arr[i]
+				jRow[4 + armOfObs[i]] = jPhiArr[i]
+				for (a in 0 until nDim) {
+					val wja = wt * jRow[a]
+					if (wja == 0.0) continue
+					gN[a] += wja * r
+					val aOff = a * nDim
+					for (b in a until nDim) {
+						val jb = jRow[b]
+						if (jb != 0.0) hN[aOff + b] += wja * jb
+					}
+				}
+			}
+			for (a in 0 until nDim) {
+				for (b in a + 1 until nDim) {
+					hN[b * nDim + a] = hN[a * nDim + b]
+				}
+			}
+			for (a in 0 until 4) hN[a * nDim + a] += 1e-2
+			for (a in 4 until nDim) hN[a * nDim + a] += 1.0
+			if (!IkMath.solveSpdCholeskyInPlace(nDim, hN, gN, stepN, lN)) break
+			val nUa = (lua - stepN[0].coerceIn(-0.04, 0.04)).coerceIn(0.15, 0.45)
+			val nLa = (lla - stepN[1].coerceIn(-0.04, 0.04)).coerceIn(0.15, 0.45)
+			val nSd = (sd - stepN[2].coerceIn(-0.04, 0.04)).coerceIn(0.04, 0.16)
+			val nDWSh = (dWSh - stepN[3].coerceIn(-0.04, 0.04)).coerceIn(0.22 - wShN, 0.55 - wShN)
+			var diff = max(max(abs(nUa - lua), abs(nLa - lla)), max(abs(nSd - sd), abs(nDWSh - dWSh)))
+			lua = nUa
+			lla = nLa
+			sd = nSd
+			dWSh = nDWSh
+			for (aIdx in 0 until nG) {
+				val dPhi = stepN[4 + aIdx].coerceIn(-0.25, 0.25)
+				phiPerArm[aIdx] = IkMath.wrapRad(phiPerArm[aIdx] - dPhi)
+				diff = max(diff, abs(dPhi) * 0.25)
+			}
+			if (diff < 1e-5) break
+		}
+
+		for (aIdx in 0 until nG) {
+			cpArm[aIdx] = cos(phiPerArm[aIdx])
+			spArm[aIdx] = sin(phiPerArm[aIdx])
+		}
+		for (i in 0 until mObs) {
+			val o = i * 3
+			val aIdx = armOfObs[i]
+			val u0 = rtUaY0A[i]
+			val u1 = rtUaY1A[i]
+			val u2 = rtUaY2A[i]
+			rUaYA[o + 0] = cpArm[aIdx] * u0 + spArm[aIdx] * u2
+			rUaYA[o + 1] = u1
+			rUaYA[o + 2] = -spArm[aIdx] * u0 + cpArm[aIdx] * u2
+		}
+
+		val dEffFin = if (useUnprojCtrl) hypot(lla + hZ, hY) else lla
+		val j1Fin = if (useUnprojCtrl) -100.0 * (lla + hZ) / max(dEffFin, 1e-6) else -100.0
+		var g00 = 0.0
+		var g01 = 0.0
+		var g11 = 0.0
+		var bentCount = 0
+		for (i in 0 until mObs) {
+			val o = i * 3
+			val vx = pwA[o + 0] - (pSh0A[o + 0] + dWSh * rChXA[o + 0] - sd * rChYA[o + 0] - lua * rUaYA[o + 0])
+			val vy = pwA[o + 1] - (pSh0A[o + 1] + dWSh * rChXA[o + 1] - sd * rChYA[o + 1] - lua * rUaYA[o + 1])
+			val vz = pwA[o + 2] - (pSh0A[o + 2] + dWSh * rChXA[o + 2] - sd * rChYA[o + 2] - lua * rUaYA[o + 2])
+			val norm = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
+			val resCm = (norm - dEffFin) * 100.0
+			resArr[i] = resCm
+			absResArr[i] = abs(resCm)
+			val dotUa = (vx * rUaYA[o + 0] + vy * rUaYA[o + 1] + vz * rUaYA[o + 2]) / norm
+			val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
+			if (flexDeg in 65.0..135.0) bentCount++
+			val j0 = dotUa * 100.0
+			val j1 = j1Fin
+			g00 += j0 * j0
+			g01 += j0 * j1
+			g11 += j1 * j1
+		}
+		val invM = 1.0 / max(1, mObs).toDouble()
+		val m00 = g00 * invM
+		val m01 = g01 * invM
+		val m11 = g11 * invM
+		val tr = m00 + m11
+		val df = m00 - m11
+		val disc = sqrt(max(0.0, df * df + 4.0 * m01 * m01))
+		val sv0 = sqrt(max(0.0, 0.5 * (tr + disc)))
+		val sv1 = sqrt(max(0.0, 0.5 * (tr - disc)))
+		val cond = if (sv1 > 1e-6) sv0 / sv1 else 999.0
+
+		System.arraycopy(absResArr, 0, absScratch, 0, mObs)
+		val medAbs = IkMath.medianInPlace(absScratch, mObs)
+		val inlierCut = max(6.0, 3.0 * medAbs)
+		var errSqIn = 0.0
+		var inCnt = 0
+		var errSqAll = 0.0
+		for (i in 0 until mObs) {
+			val e = resArr[i]
+			errSqAll += e * e
+			if (absResArr[i] <= inlierCut) {
+				errSqIn += e * e
+				inCnt++
+			}
+		}
+		val rmsInCm = if (inCnt > 0) sqrt(errSqIn / inCnt) else sqrt(errSqAll / max(1, mObs))
+		val svOkCond = if (sv1 >= 12.0 && cond <= 12.0) cond else (1000.0 + cond)
+		val reqBent = max(if (nG >= 2) 8 else 6, ceil(0.10 * mObs).toInt())
+		return WristCand(lua, lla, rmsInCm, svOkCond, bentCount >= reqBent, pwPerArm, phiPerArm)
+	}
+
+	private fun evalWristCandidate(
+		group: List<ArmCoresetData>,
+		totalM: Int,
+		pSh0PerArm: Array<DoubleArray>,
+		rChYPerArm: Array<DoubleArray>,
+		rChXPerArm: Array<DoubleArray>,
+		rtUaY0PerArm: Array<DoubleArray>,
+		rtUaY1PerArm: Array<DoubleArray>,
+		rtUaY2PerArm: Array<DoubleArray>,
+		swPerArm: DoubleArray,
+		s1PhiPerArm: DoubleArray,
+		pSh0A: DoubleArray,
+		rChYA: DoubleArray,
+		rChXA: DoubleArray,
+		rtUaY0A: DoubleArray,
+		rtUaY1A: DoubleArray,
+		rtUaY2A: DoubleArray,
+		armOfObs: IntArray,
+		grid36: DoubleArray,
+		lUaN: Double,
+		lLaN: Double,
+		dShN: Double,
+		wShN: Double,
+		hY: Double,
+		hZ: Double,
+		sigWShCm: Double,
+		flipExpectedZ: Boolean,
+		useOpticalZero: Boolean,
+		useUnprojCtrl: Boolean = false,
+	): WristCand {
+		val nG = group.size
+		val pwPerArm = Array(nG) { DoubleArray(group[it].m * 3) }
+		val phiPerArm = DoubleArray(nG)
+		val pwA = DoubleArray(totalM * 3)
+		val muDMax = if (useUnprojCtrl) 0.62 else 0.50
+		var mObs = 0
+
+		for (aIdx in 0 until nG) {
+			val ad = group[aIdx]
+			val ma = ad.m
+			val pw = pwPerArm[aIdx]
+			val rh = ad.rHand
+			val nr = ad.needReset
+			for (m in 0 until ma) {
+				val po = m * 3
+				if (useOpticalZero || useUnprojCtrl || rh == null || nr == null) {
+					pw[po + 0] = ad.pHand[po + 0]
+					pw[po + 1] = ad.pHand[po + 1]
+					pw[po + 2] = ad.pHand[po + 2]
+				} else {
+					val useNegZ = if (flipExpectedZ) !nr[m] else nr[m]
+					val oz = if (useNegZ) -hZ else +hZ
+					val ro = m * 9
+					pw[po + 0] = ad.pHand[po + 0] + rh[ro + 1] * hY + rh[ro + 2] * oz
+					pw[po + 1] = ad.pHand[po + 1] + rh[ro + 4] * hY + rh[ro + 5] * oz
+					pw[po + 2] = ad.pHand[po + 2] + rh[ro + 7] * hY + rh[ro + 8] * oz
+				}
+			}
+			phiPerArm[aIdx] = refineArmPhiForWrist(
+				ma, pw, pSh0PerArm[aIdx], rChYPerArm[aIdx],
+				rtUaY0PerArm[aIdx], rtUaY1PerArm[aIdx], rtUaY2PerArm[aIdx],
+				ad.w, swPerArm[aIdx], s1PhiPerArm[aIdx], dShN, lUaN, muDMax, grid36,
+			)
+			System.arraycopy(pw, 0, pwA, mObs * 3, ma * 3)
+			mObs += ma
+		}
+		return runWristIrlsGn(
+			nG, totalM, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs,
+			pwA, pwPerArm, phiPerArm, lUaN, lLaN, dShN, wShN, hY, hZ, useUnprojCtrl, sigWShCm,
+		)
+	}
+
+	private fun tryRefineErgonomicGripCand(
+		winner: WristCand,
+		pickedFlipZ: Boolean,
+		group: List<ArmCoresetData>,
+		totalM: Int,
+		pSh0PerArm: Array<DoubleArray>,
+		rChYPerArm: Array<DoubleArray>,
+		rtUaY0PerArm: Array<DoubleArray>,
+		rtUaY1PerArm: Array<DoubleArray>,
+		rtUaY2PerArm: Array<DoubleArray>,
+		swPerArm: DoubleArray,
+		s1PhiPerArm: DoubleArray,
+		pSh0A: DoubleArray,
+		rChYA: DoubleArray,
+		rChXA: DoubleArray,
+		rtUaY0A: DoubleArray,
+		rtUaY1A: DoubleArray,
+		rtUaY2A: DoubleArray,
+		armOfObs: IntArray,
+		grid36: DoubleArray,
+		lUaN: Double,
+		lLaN: Double,
+		dShN: Double,
+		wShN: Double,
+		hY: Double,
+		hZ: Double,
+		sigWShCm: Double,
+	): WristCand {
+		val dHand = hypot(hY, hZ)
+		if (dHand <= 1e-4) return winner
+		val nG = group.size
+		var sumU0 = 0.0
+		var sumU1 = 0.0
+		var sumU2 = 0.0
+		val wLuaInit = winner.lua
+		for (aIdx in 0 until nG) {
+			val ad = group[aIdx]
+			val rh = ad.rHand ?: continue
+			val nr = ad.needReset ?: continue
+			val ma = ad.m
+			val phiU = winner.phiPerArm[aIdx]
+			val cp = cos(phiU)
+			val sp = sin(phiU)
+			val pSh0 = pSh0PerArm[aIdx]
+			val rChY = rChYPerArm[aIdx]
+			val rtUaY0 = rtUaY0PerArm[aIdx]
+			val rtUaY1 = rtUaY1PerArm[aIdx]
+			val rtUaY2 = rtUaY2PerArm[aIdx]
+			for (m in 0 until ma) {
+				val u0 = rtUaY0[m]
+				val u1 = rtUaY1[m]
+				val u2 = rtUaY2[m]
+				val ry0 = cp * u0 + sp * u2
+				val ry1 = u1
+				val ry2 = -sp * u0 + cp * u2
+				val po = m * 3
+				val vx = (pSh0[po + 0] - dShN * rChY[po + 0] - wLuaInit * ry0) - ad.pHand[po + 0]
+				val vy = (pSh0[po + 1] - dShN * rChY[po + 1] - wLuaInit * ry1) - ad.pHand[po + 1]
+				val vz = (pSh0[po + 2] - dShN * rChY[po + 2] - wLuaInit * ry2) - ad.pHand[po + 2]
+				val vn = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
+				val ux = vx / vn
+				val uy = vy / vn
+				val uz = vz / vn
+				val ro = m * 9
+				val lx = rh[ro + 0] * ux + rh[ro + 3] * uy + rh[ro + 6] * uz
+				val ly = rh[ro + 1] * ux + rh[ro + 4] * uy + rh[ro + 7] * uz
+				val lz = rh[ro + 2] * ux + rh[ro + 5] * uy + rh[ro + 8] * uz
+				val useNegZ = if (pickedFlipZ) !nr[m] else nr[m]
+				val sgnZ = if (useNegZ) 1.0 else -1.0
+				val wm = ad.w[m]
+				sumU0 += (-ad.sign * lx) * wm
+				sumU1 += ly * wm
+				sumU2 += (sgnZ * lz) * wm
+			}
+		}
+		val uNorm = sqrt(sumU0 * sumU0 + sumU1 * sumU1 + sumU2 * sumU2)
+		if (uNorm <= 1e-6) return winner
+		val cx = sumU0 / uNorm
+		val cy = sumU1 / uNorm
+		val cz = sumU2 / uNorm
+		val cosAng = (cy * (hY / dHand) + cz * (-hZ / dHand)).coerceIn(-1.0, 1.0)
+		val angDeg = acos(cosAng) * IkDefaults.RAD_TO_DEG
+		if (angDeg !in 5.0..40.0 || cz >= -0.35) return winner
+
+		val pwAdpt = Array(nG) { DoubleArray(group[it].m * 3) }
+		val phiAdpt = DoubleArray(nG)
+		val pwAdptA = DoubleArray(totalM * 3)
+		var mObs = 0
+		for (aIdx in 0 until nG) {
+			val ad = group[aIdx]
+			val rh = ad.rHand ?: return winner
+			val nr = ad.needReset ?: return winner
+			val ma = ad.m
+			val pw = pwAdpt[aIdx]
+			val ox = -ad.sign * cx * dHand
+			val oy = cy * dHand
+			for (m in 0 until ma) {
+				val useNegZ = if (pickedFlipZ) !nr[m] else nr[m]
+				val oz = if (useNegZ) cz * dHand else -cz * dHand
+				val po = m * 3
+				val ro = m * 9
+				pw[po + 0] = ad.pHand[po + 0] + rh[ro + 0] * ox + rh[ro + 1] * oy + rh[ro + 2] * oz
+				pw[po + 1] = ad.pHand[po + 1] + rh[ro + 3] * ox + rh[ro + 4] * oy + rh[ro + 5] * oz
+				pw[po + 2] = ad.pHand[po + 2] + rh[ro + 6] * ox + rh[ro + 7] * oy + rh[ro + 8] * oz
+			}
+			phiAdpt[aIdx] = refineArmPhiForWrist(
+				ma, pw, pSh0PerArm[aIdx], rChYPerArm[aIdx],
+				rtUaY0PerArm[aIdx], rtUaY1PerArm[aIdx], rtUaY2PerArm[aIdx],
+				ad.w, swPerArm[aIdx], s1PhiPerArm[aIdx], dShN, lUaN, 0.50, grid36,
+			)
+			System.arraycopy(pw, 0, pwAdptA, mObs * 3, ma * 3)
+			mObs += ma
+		}
+		val candAdpt = runWristIrlsGn(
+			nG, totalM, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs,
+			pwAdptA, pwAdpt, phiAdpt, lUaN, lLaN, dShN, wShN, hY, hZ, useUnprojCtrl = false, sigWShCm = sigWShCm,
+		)
+		val adptRatio = candAdpt.lla / candAdpt.lua.coerceAtLeast(1e-6)
+		val adptCondOk = if (isWristCandValid(winner)) isWristCandValid(candAdpt) else isWristCandGeomValid(candAdpt)
+		if (adptCondOk &&
+			adptRatio in 0.62..1.25 &&
+			candAdpt.rmsInCm < winner.rmsInCm - 1e-4 &&
+			areAllPwFinite(candAdpt.pwPerArm)
+		) {
+			return candAdpt
+		}
+		return winner
+	}
+
 	/**
 	 * 3-candidate wrist selector (`CTRL_EXPECTED`, `CTRL_FLIPPED`, `OPTICAL_ZERO`) executed on the
 	 * compact arm coreset (`<= 160` balls/side) when optional hand rotations are supplied.
@@ -6996,26 +7537,7 @@ internal object UnifiedCalibrationSolver {
 		val ryUaL = DoubleArray(9)
 		val ryUaR = DoubleArray(9)
 		val rUaBase = DoubleArray(9)
-
-		data class WristCand(
-			val lua: Double,
-			val lla: Double,
-			val rmsInCm: Double,
-			val svOkCond: Double,
-			val flexOk: Boolean,
-			val pwPerArm: Array<DoubleArray>,
-			val phiPerArm: DoubleArray,
-		)
-
-		fun isGeomValid(c: WristCand): Boolean = c.rmsInCm.isFinite() &&
-			c.lua.isFinite() &&
-			c.lla.isFinite() &&
-			c.phiPerArm.all { it.isFinite() } &&
-			c.rmsInCm <= 4.0 &&
-			c.lua in 0.152..0.448 &&
-			c.lla in 0.152..0.448
-
-		fun isValid(c: WristCand): Boolean = isGeomValid(c) && c.svOkCond < 1000.0 && c.flexOk
+		val sigWShCm = if (isCustomCalibratedShouldersWidth(config.priorStatus, wShN)) 0.25 else 7.0
 
 		// Bilateral joint fit whenever >= 2 arms have usable hand rotations; independent per-arm fit otherwise
 		val rotArms = coresets.arms.filter { it.m >= 6 && it.handRotUsable && it.rHand != null && it.needReset != null }
@@ -7046,11 +7568,22 @@ internal object UnifiedCalibrationSolver {
 			val rtUaY2PerArm = Array(nG) { aIdx -> DoubleArray(group[aIdx].m) { group[aIdx].rtUa[it * 9 + 7] } }
 			val swPerArm = DoubleArray(nG) { group[it].w.sum() + 1e-9 }
 			val s1PhiPerArm = DoubleArray(nG) { s1Init.phiInit[group[it].slot] }
+			val pSh0A = DoubleArray(totalM * 3)
+			val rChYA = DoubleArray(totalM * 3)
+			val rChXA = DoubleArray(totalM * 3)
+			val rtUaY0A = DoubleArray(totalM)
+			val rtUaY1A = DoubleArray(totalM)
+			val rtUaY2A = DoubleArray(totalM)
+			val armOfObs = IntArray(totalM)
+			var mObsAll = 0
 			for (aIdx in 0 until nG) {
 				val ad = group[aIdx]
 				val pSh0 = pSh0PerArm[aIdx]
 				val rChY = rChYPerArm[aIdx]
 				val rChX = rChXPerArm[aIdx]
+				val rtUaY0 = rtUaY0PerArm[aIdx]
+				val rtUaY1 = rtUaY1PerArm[aIdx]
+				val rtUaY2 = rtUaY2PerArm[aIdx]
 				for (m in 0 until ad.m) {
 					IkMath.mat3Mul(ryChL, 0, ad.rtCh, m * 9, rTmp1, 0)
 					IkMath.mat3Mul(rTmp1, 0, ryChR, 0, rChA, 0)
@@ -7068,351 +7601,81 @@ internal object UnifiedCalibrationSolver {
 					rChX[m * 3 + 0] = 0.5 * ad.sign * rChA[0]
 					rChX[m * 3 + 1] = 0.5 * ad.sign * rChA[3]
 					rChX[m * 3 + 2] = 0.5 * ad.sign * rChA[6]
+					val dst = mObsAll * 3
+					pSh0A[dst + 0] = pSh0[m * 3 + 0]
+					pSh0A[dst + 1] = pSh0[m * 3 + 1]
+					pSh0A[dst + 2] = pSh0[m * 3 + 2]
+					rChYA[dst + 0] = rChY[m * 3 + 0]
+					rChYA[dst + 1] = rChY[m * 3 + 1]
+					rChYA[dst + 2] = rChY[m * 3 + 2]
+					rChXA[dst + 0] = rChX[m * 3 + 0]
+					rChXA[dst + 1] = rChX[m * 3 + 1]
+					rChXA[dst + 2] = rChX[m * 3 + 2]
+					rtUaY0A[mObsAll] = rtUaY0[m]
+					rtUaY1A[mObsAll] = rtUaY1[m]
+					rtUaY2A[mObsAll] = rtUaY2[m]
+					armOfObs[mObsAll] = aIdx
+					mObsAll++
 				}
 			}
 
-			fun evalCand(flipExpectedZ: Boolean, useOpticalZero: Boolean, useUnprojCtrl: Boolean = false): WristCand {
-				val pwPerArm = Array(nG) { DoubleArray(group[it].m * 3) }
-				val phiPerArm = DoubleArray(nG)
-				val pSh0A = DoubleArray(totalM * 3)
-				val rChYA = DoubleArray(totalM * 3)
-				val rChXA = DoubleArray(totalM * 3)
-				val rtUaY0A = DoubleArray(totalM)
-				val rtUaY1A = DoubleArray(totalM)
-				val rtUaY2A = DoubleArray(totalM)
-				val armOfObs = IntArray(totalM)
-				val rUaYA = DoubleArray(totalM * 3)
-				val pwA = DoubleArray(totalM * 3)
-				val muDMax = if (useUnprojCtrl) 0.62 else 0.50
-				var mObs = 0
-
-				for (aIdx in 0 until nG) {
-					val ad = group[aIdx]
-					val ma = ad.m
-					val pw = pwPerArm[aIdx]
-					val rh = ad.rHand
-					val nr = ad.needReset
-					for (m in 0 until ma) {
-						val po = m * 3
-						if (useOpticalZero || useUnprojCtrl || rh == null || nr == null) {
-							pw[po + 0] = ad.pHand[po + 0]
-							pw[po + 1] = ad.pHand[po + 1]
-							pw[po + 2] = ad.pHand[po + 2]
-						} else {
-							val useNegZ = if (flipExpectedZ) !nr[m] else nr[m]
-							val oz = if (useNegZ) -hZ else +hZ
-							val ro = m * 9
-							pw[po + 0] = ad.pHand[po + 0] + rh[ro + 1] * hY + rh[ro + 2] * oz
-							pw[po + 1] = ad.pHand[po + 1] + rh[ro + 4] * hY + rh[ro + 5] * oz
-							pw[po + 2] = ad.pHand[po + 2] + rh[ro + 7] * hY + rh[ro + 8] * oz
-						}
-					}
-
-					// Refine phi_UA for this candidate wrist trajectory (36-pt coarse + 1-deg fine scan)
-					val pSh0 = pSh0PerArm[aIdx]
-					val rChY = rChYPerArm[aIdx]
-					val rChX = rChXPerArm[aIdx]
-					val rtUaY0 = rtUaY0PerArm[aIdx]
-					val rtUaY1 = rtUaY1PerArm[aIdx]
-					val rtUaY2 = rtUaY2PerArm[aIdx]
-					val sw = swPerArm[aIdx]
-					val s1Phi = s1PhiPerArm[aIdx]
-					val dists = DoubleArray(ma)
-					fun evalPhiScore(phiCand: Double): Double {
-						val cg = cos(phiCand)
-						val sg = sin(phiCand)
-						var muD = 0.0
-						for (m in 0 until ma) {
-							val u0 = rtUaY0[m]
-							val u1 = rtUaY1[m]
-							val u2 = rtUaY2[m]
-							val sx = pSh0[m * 3 + 0] - dShN * rChY[m * 3 + 0]
-							val sy = pSh0[m * 3 + 1] - dShN * rChY[m * 3 + 1]
-							val sz = pSh0[m * 3 + 2] - dShN * rChY[m * 3 + 2]
-							val dx = pw[m * 3 + 0] - (sx - (cg * u0 + sg * u2) * lUaN)
-							val dy = pw[m * 3 + 1] - (sy - u1 * lUaN)
-							val dz = pw[m * 3 + 2] - (sz - (-sg * u0 + cg * u2) * lUaN)
-							val dn = sqrt(dx * dx + dy * dy + dz * dz)
-							dists[m] = dn
-							muD += dn * ad.w[m]
-						}
-						muD /= sw
-						var varD = 0.0
-						for (m in 0 until ma) {
-							val d = dists[m] - muD
-							varD += d * d * ad.w[m]
-						}
-						varD /= sw
-						val pen = max(0.0, 0.16 - muD) * max(0.0, 0.16 - muD) + max(0.0, muD - muDMax) * max(0.0, muD - muDMax)
-						return varD + 2.0 * pen
-					}
-					var bestPhi = s1Phi
-					var bestSc = Double.POSITIVE_INFINITY
-					for (g in 0 until 36) {
-						val dPhi = IkMath.wrapRad(grid36[g] - s1Phi)
-						val sc = evalPhiScore(grid36[g]) + 0.002 * dPhi * dPhi
-						if (sc < bestSc) {
-							bestSc = sc
-							bestPhi = grid36[g]
-						}
-					}
-					val coarsePhi = bestPhi
-					for (df in -9..9) {
-						val candPhi = IkMath.wrapRad(coarsePhi + df * IkDefaults.DEG_TO_RAD)
-						val dPhi = IkMath.wrapRad(candPhi - s1Phi)
-						val sc = evalPhiScore(candPhi) + 0.002 * dPhi * dPhi
-						if (sc < bestSc) {
-							bestSc = sc
-							bestPhi = candPhi
-						}
-					}
-					phiPerArm[aIdx] = bestPhi
-
-					for (m in 0 until ma) {
-						val src = m * 3
-						val dst = mObs * 3
-						pSh0A[dst + 0] = pSh0[src + 0]
-						pSh0A[dst + 1] = pSh0[src + 1]
-						pSh0A[dst + 2] = pSh0[src + 2]
-						rChYA[dst + 0] = rChY[src + 0]
-						rChYA[dst + 1] = rChY[src + 1]
-						rChYA[dst + 2] = rChY[src + 2]
-						rChXA[dst + 0] = rChX[src + 0]
-						rChXA[dst + 1] = rChX[src + 1]
-						rChXA[dst + 2] = rChX[src + 2]
-						rtUaY0A[mObs] = rtUaY0[m]
-						rtUaY1A[mObs] = rtUaY1[m]
-						rtUaY2A[mObs] = rtUaY2[m]
-						armOfObs[mObs] = aIdx
-						pwA[dst + 0] = pw[src + 0]
-						pwA[dst + 1] = pw[src + 1]
-						pwA[dst + 2] = pw[src + 2]
-						mObs++
-					}
-				}
-
-				// Jointly refine (lua, lla, sd, dWSh, phi_arm[]) for this arm group
-				var lua = lUaN
-				var lla = lLaN
-				var sd = dShN
-				var dWSh = 0.0
-				val nDim = 4 + nG
-				val hN = DoubleArray(nDim * nDim)
-				val lN = DoubleArray(nDim * nDim)
-				val gN = DoubleArray(nDim)
-				val stepN = DoubleArray(nDim)
-				val jRow = DoubleArray(nDim)
-				val cpArm = DoubleArray(nG)
-				val spArm = DoubleArray(nG)
-				val pSd = ((0.15 * mObs) / (4.5 * 4.5)) * 100.0 * 100.0
-				val sigWShCm = if (config.priorStatus == PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED) 0.25 else 7.0
-				val pWSh = ((0.15 * mObs) / (sigWShCm * sigWShCm)) * 100.0 * 100.0
-				val resArr = DoubleArray(mObs)
-				val absResArr = DoubleArray(mObs)
-				val absScratch = DoubleArray(mObs)
-				val j0Arr = DoubleArray(mObs)
-				val j2Arr = DoubleArray(mObs)
-				val j3Arr = DoubleArray(mObs)
-				val jPhiArr = DoubleArray(mObs)
-
-				for (it in 0 until 20) {
-					for (aIdx in 0 until nG) {
-						cpArm[aIdx] = cos(phiPerArm[aIdx])
-						spArm[aIdx] = sin(phiPerArm[aIdx])
-					}
-					val dEffCur = if (useUnprojCtrl) hypot(lla + hZ, hY) else lla
-					val j1Lla = if (useUnprojCtrl) -100.0 * (lla + hZ) / max(dEffCur, 1e-6) else -100.0
-					for (i in 0 until mObs) {
-						val o = i * 3
-						val aIdx = armOfObs[i]
-						val u0 = rtUaY0A[i]
-						val u1 = rtUaY1A[i]
-						val u2 = rtUaY2A[i]
-						val ry0 = cpArm[aIdx] * u0 + spArm[aIdx] * u2
-						val ry1 = u1
-						val ry2 = -spArm[aIdx] * u0 + cpArm[aIdx] * u2
-						rUaYA[o + 0] = ry0
-						rUaYA[o + 1] = ry1
-						rUaYA[o + 2] = ry2
-						val vx = pwA[o + 0] - (pSh0A[o + 0] + dWSh * rChXA[o + 0] - sd * rChYA[o + 0] - lua * ry0)
-						val vy = pwA[o + 1] - (pSh0A[o + 1] + dWSh * rChXA[o + 1] - sd * rChYA[o + 1] - lua * ry1)
-						val vz = pwA[o + 2] - (pSh0A[o + 2] + dWSh * rChXA[o + 2] - sd * rChYA[o + 2] - lua * ry2)
-						val norm = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
-						val ux = vx / norm
-						val uy = vy / norm
-						val uz = vz / norm
-						val resCm = (norm - dEffCur) * 100.0
-						resArr[i] = resCm
-						absResArr[i] = abs(resCm)
-						j0Arr[i] = (ux * ry0 + uy * ry1 + uz * ry2) * 100.0
-						j2Arr[i] = (ux * rChYA[o + 0] + uy * rChYA[o + 1] + uz * rChYA[o + 2]) * 100.0
-						j3Arr[i] = -(ux * rChXA[o + 0] + uy * rChXA[o + 1] + uz * rChXA[o + 2]) * 100.0
-						jPhiArr[i] = lua * (ux * ry2 - uz * ry0) * 100.0
-					}
-					System.arraycopy(absResArr, 0, absScratch, 0, mObs)
-					val medAbs = IkMath.medianInPlace(absScratch, mObs)
-					val scaleC = max(2.8, 2.0 * 1.4826 * medAbs)
-					hN.fill(0.0)
-					gN.fill(0.0)
-					hN[2 * nDim + 2] = pSd
-					gN[2] = pSd * (sd - dShN)
-					hN[3 * nDim + 3] = pWSh
-					gN[3] = pWSh * dWSh
-					for (i in 0 until mObs) {
-						val r = resArr[i]
-						val wt = if (it < 4) {
-							1.0 / sqrt(1.0 + (r / 2.5) * (r / 2.5))
-						} else {
-							val u = r / scaleC
-							1.0 / (1.0 + u * u)
-						}
-						jRow.fill(0.0)
-						jRow[0] = j0Arr[i]
-						jRow[1] = j1Lla
-						jRow[2] = j2Arr[i]
-						jRow[3] = j3Arr[i]
-						jRow[4 + armOfObs[i]] = jPhiArr[i]
-						for (a in 0 until nDim) {
-							val wja = wt * jRow[a]
-							if (wja == 0.0) continue
-							gN[a] += wja * r
-							val aOff = a * nDim
-							for (b in a until nDim) {
-								val jb = jRow[b]
-								if (jb != 0.0) hN[aOff + b] += wja * jb
-							}
-						}
-					}
-					for (a in 0 until nDim) {
-						for (b in a + 1 until nDim) {
-							hN[b * nDim + a] = hN[a * nDim + b]
-						}
-					}
-					for (a in 0 until 4) hN[a * nDim + a] += 1e-2
-					for (a in 4 until nDim) hN[a * nDim + a] += 1.0
-					if (!IkMath.solveSpdCholeskyInPlace(nDim, hN, gN, stepN, lN)) break
-					val nUa = (lua - stepN[0].coerceIn(-0.04, 0.04)).coerceIn(0.15, 0.45)
-					val nLa = (lla - stepN[1].coerceIn(-0.04, 0.04)).coerceIn(0.15, 0.45)
-					val nSd = (sd - stepN[2].coerceIn(-0.04, 0.04)).coerceIn(0.04, 0.16)
-					val nDWSh = (dWSh - stepN[3].coerceIn(-0.04, 0.04)).coerceIn(0.22 - wShN, 0.55 - wShN)
-					var diff = max(max(abs(nUa - lua), abs(nLa - lla)), max(abs(nSd - sd), abs(nDWSh - dWSh)))
-					lua = nUa
-					lla = nLa
-					sd = nSd
-					dWSh = nDWSh
-					for (aIdx in 0 until nG) {
-						val dPhi = stepN[4 + aIdx].coerceIn(-0.25, 0.25)
-						phiPerArm[aIdx] = IkMath.wrapRad(phiPerArm[aIdx] - dPhi)
-						diff = max(diff, abs(dPhi) * 0.25)
-					}
-					if (diff < 1e-5) break
-				}
-
-				for (aIdx in 0 until nG) {
-					cpArm[aIdx] = cos(phiPerArm[aIdx])
-					spArm[aIdx] = sin(phiPerArm[aIdx])
-				}
-				for (i in 0 until mObs) {
-					val o = i * 3
-					val aIdx = armOfObs[i]
-					val u0 = rtUaY0A[i]
-					val u1 = rtUaY1A[i]
-					val u2 = rtUaY2A[i]
-					rUaYA[o + 0] = cpArm[aIdx] * u0 + spArm[aIdx] * u2
-					rUaYA[o + 1] = u1
-					rUaYA[o + 2] = -spArm[aIdx] * u0 + cpArm[aIdx] * u2
-				}
-
-				val dEffFin = if (useUnprojCtrl) hypot(lla + hZ, hY) else lla
-				val j1Fin = if (useUnprojCtrl) -100.0 * (lla + hZ) / max(dEffFin, 1e-6) else -100.0
-				var g00 = 0.0
-				var g01 = 0.0
-				var g11 = 0.0
-				var bentCount = 0
-				for (i in 0 until mObs) {
-					val o = i * 3
-					val vx = pwA[o + 0] - (pSh0A[o + 0] + dWSh * rChXA[o + 0] - sd * rChYA[o + 0] - lua * rUaYA[o + 0])
-					val vy = pwA[o + 1] - (pSh0A[o + 1] + dWSh * rChXA[o + 1] - sd * rChYA[o + 1] - lua * rUaYA[o + 1])
-					val vz = pwA[o + 2] - (pSh0A[o + 2] + dWSh * rChXA[o + 2] - sd * rChYA[o + 2] - lua * rUaYA[o + 2])
-					val norm = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
-					val resCm = (norm - dEffFin) * 100.0
-					resArr[i] = resCm
-					absResArr[i] = abs(resCm)
-					val dotUa = (vx * rUaYA[o + 0] + vy * rUaYA[o + 1] + vz * rUaYA[o + 2]) / norm
-					val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
-					if (flexDeg in 65.0..135.0) bentCount++
-					val j0 = dotUa * 100.0
-					val j1 = j1Fin
-					g00 += j0 * j0
-					g01 += j0 * j1
-					g11 += j1 * j1
-				}
-				val invM = 1.0 / max(1, mObs).toDouble()
-				val m00 = g00 * invM
-				val m01 = g01 * invM
-				val m11 = g11 * invM
-				val tr = m00 + m11
-				val df = m00 - m11
-				val disc = sqrt(max(0.0, df * df + 4.0 * m01 * m01))
-				val sv0 = sqrt(max(0.0, 0.5 * (tr + disc)))
-				val sv1 = sqrt(max(0.0, 0.5 * (tr - disc)))
-				val cond = if (sv1 > 1e-6) sv0 / sv1 else 999.0
-
-				System.arraycopy(absResArr, 0, absScratch, 0, mObs)
-				val medAbs = IkMath.medianInPlace(absScratch, mObs)
-				val inlierCut = max(6.0, 3.0 * medAbs)
-				var errSqIn = 0.0
-				var inCnt = 0
-				var errSqAll = 0.0
-				for (i in 0 until mObs) {
-					val e = resArr[i]
-					errSqAll += e * e
-					if (absResArr[i] <= inlierCut) {
-						errSqIn += e * e
-						inCnt++
-					}
-				}
-				val rmsInCm = if (inCnt > 0) sqrt(errSqIn / inCnt) else sqrt(errSqAll / max(1, mObs))
-				val svOkCond = if (sv1 >= 12.0 && cond <= 12.0) cond else (1000.0 + cond)
-				val reqBent = max(if (nG >= 2) 8 else 6, ceil(0.10 * mObs).toInt())
-				return WristCand(lua, lla, rmsInCm, svOkCond, bentCount >= reqBent, pwPerArm, phiPerArm)
-			}
-
-			val winner: WristCand
+			var winner: WristCand
+			var pickedCtrlWithRot = false
+			var pickedFlipZ = false
 			if (!hasRot) {
-				val candOptical = evalCand(flipExpectedZ = false, useOpticalZero = true)
-				val candCtrl = evalCand(flipExpectedZ = false, useOpticalZero = false, useUnprojCtrl = true)
+				val candOptical = evalWristCandidate(
+					group, totalM, pSh0PerArm, rChYPerArm, rChXPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs, grid36,
+					lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm, flipExpectedZ = false, useOpticalZero = true,
+				)
+				val candCtrl = evalWristCandidate(
+					group, totalM, pSh0PerArm, rChYPerArm, rChXPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs, grid36,
+					lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm, flipExpectedZ = false, useOpticalZero = false, useUnprojCtrl = true,
+				)
 				val optRatio = candOptical.lla / candOptical.lua.coerceAtLeast(1e-6)
 				val ctrlRatio = candCtrl.lla / candCtrl.lua.coerceAtLeast(1e-6)
-				val pickOptical = isGeomValid(candOptical) &&
+				val pickOptical = isWristCandGeomValid(candOptical) &&
 					optRatio in 0.55..1.25 &&
 					(
-						!isGeomValid(candCtrl) ||
+						!isWristCandGeomValid(candCtrl) ||
 							(ctrlRatio !in 0.65..1.25 && candOptical.rmsInCm <= candCtrl.rmsInCm + 0.3) ||
 							candOptical.rmsInCm + 0.25 < candCtrl.rmsInCm
 						)
 				if (!pickOptical) continue
 				winner = candOptical
 			} else {
-				val candExpected = evalCand(flipExpectedZ = false, useOpticalZero = false)
-				val candFlipped = evalCand(flipExpectedZ = true, useOpticalZero = false)
+				val candExpected = evalWristCandidate(
+					group, totalM, pSh0PerArm, rChYPerArm, rChXPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs, grid36,
+					lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm, flipExpectedZ = false, useOpticalZero = false,
+				)
+				val candFlipped = evalWristCandidate(
+					group, totalM, pSh0PerArm, rChYPerArm, rChXPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs, grid36,
+					lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm, flipExpectedZ = true, useOpticalZero = false,
+				)
 				val expRatio = candExpected.lla / candExpected.lua.coerceAtLeast(1e-6)
 				val flipRatio = candFlipped.lla / candFlipped.lua.coerceAtLeast(1e-6)
-				val pickFlipped = isGeomValid(candFlipped) &&
+				val pickFlipped = isWristCandGeomValid(candFlipped) &&
 					flipRatio in 0.65..1.25 &&
 					(
-						!isGeomValid(candExpected) ||
+						!isWristCandGeomValid(candExpected) ||
 							(expRatio !in 0.60..1.25 && candFlipped.rmsInCm <= candExpected.rmsInCm + 0.3) ||
 							(candFlipped.rmsInCm + 0.25 < candExpected.rmsInCm)
 						)
 				val bestCtrl = if (pickFlipped) candFlipped else candExpected
-				val candOptical = evalCand(flipExpectedZ = false, useOpticalZero = true)
+				val candOptical = evalWristCandidate(
+					group, totalM, pSh0PerArm, rChYPerArm, rChXPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A, armOfObs, grid36,
+					lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm, flipExpectedZ = false, useOpticalZero = true,
+				)
 				val ctrlRatio = bestCtrl.lla / bestCtrl.lua.coerceAtLeast(1e-6)
 				val optRatio = candOptical.lla / candOptical.lua.coerceAtLeast(1e-6)
-				winner = if (!isGeomValid(bestCtrl)) {
-					if (isValid(candOptical) || candOptical.rmsInCm + 0.5 < bestCtrl.rmsInCm) candOptical else bestCtrl
+				winner = if (!isWristCandGeomValid(bestCtrl)) {
+					if (isWristCandValid(candOptical) || candOptical.rmsInCm + 0.5 < bestCtrl.rmsInCm) candOptical else bestCtrl
 				} else {
-					val pickOptical = isValid(candOptical) &&
+					val pickOptical = isWristCandValid(candOptical) &&
 						optRatio in 0.55..1.25 &&
 						(
 							(ctrlRatio !in 0.68..1.18 && candOptical.rmsInCm <= bestCtrl.rmsInCm + 0.3) ||
@@ -7421,21 +7684,23 @@ internal object UnifiedCalibrationSolver {
 							)
 					if (pickOptical) candOptical else bestCtrl
 				}
+				if (winner === bestCtrl) {
+					pickedCtrlWithRot = true
+					pickedFlipZ = pickFlipped
+				}
 			}
 
-			if (!isGeomValid(winner)) continue
-			var pwFinite = true
-			for (aIdx in 0 until nG) {
-				val pw = winner.pwPerArm[aIdx]
-				for (k in pw.indices) {
-					if (!pw[k].isFinite()) {
-						pwFinite = false
-						break
-					}
-				}
-				if (!pwFinite) break
+			if (!isWristCandGeomValid(winner)) continue
+			if (!areAllPwFinite(winner.pwPerArm)) continue
+
+			if (pickedCtrlWithRot) {
+				winner = tryRefineErgonomicGripCand(
+					winner, pickedFlipZ, group, totalM,
+					pSh0PerArm, rChYPerArm, rtUaY0PerArm, rtUaY1PerArm, rtUaY2PerArm,
+					swPerArm, s1PhiPerArm, pSh0A, rChYA, rChXA, rtUaY0A, rtUaY1A, rtUaY2A,
+					armOfObs, grid36, lUaN, lLaN, dShN, wShN, hY, hZ, sigWShCm,
+				)
 			}
-			if (!pwFinite) continue
 
 			// Commit winning wrist positions in place for this arm group and refresh S1 upper-arm phi / dy
 			for (aIdx in 0 until nG) {
@@ -7786,6 +8051,7 @@ internal object UnifiedCalibrationSolver {
 		val armIdx: IntArray,
 		val hDataBB: DoubleArray,
 		val hDataDispBB: DoubleArray,
+		val hDataDispLlBB: DoubleArray,
 		val hPriorBB: DoubleArray,
 		val hDataAA: DoubleArray,
 		val hDataDispAA: DoubleArray,
@@ -8707,10 +8973,8 @@ internal object UnifiedCalibrationSolver {
 		}
 		val (lb, ub) = buildMapBoxBounds(layout, quarantined, faultDetectedMask, yFloorHint, yRefKin)
 
-		val calibratedWShM = if (config.priorStatus == PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED &&
-			config.initialBoneLengthsM.size > BONE_SHOULDERS_WIDTH &&
-			config.initialBoneLengthsM[BONE_SHOULDERS_WIDTH].isFinite() &&
-			config.initialBoneLengthsM[BONE_SHOULDERS_WIDTH] > 0.15
+		val calibratedWShM = if (config.initialBoneLengthsM.size > BONE_SHOULDERS_WIDTH &&
+			isCustomCalibratedShouldersWidth(config.priorStatus, config.initialBoneLengthsM[BONE_SHOULDERS_WIDTH])
 		) {
 			config.initialBoneLengthsM[BONE_SHOULDERS_WIDTH]
 		} else {
@@ -10785,7 +11049,10 @@ internal object UnifiedCalibrationSolver {
 		return (dofScale * tQuantSq).coerceIn(1.0, 8.0)
 	}
 
-	private fun computeBlockDispersionAndAutocorr(ctx: MapSolveContext): DoubleArray {
+	private fun computeBlockDispersionAndAutocorr(
+		ctx: MapSolveContext,
+		includeR2EpisodeDof: Boolean = true,
+	): DoubleArray {
 		val r0 = ctx.r0
 		val rLayout = ctx.rLayout
 		val dofRatio = ctx.nData.toDouble() / max(1, ctx.nData - ctx.pDim).toDouble()
@@ -10848,13 +11115,13 @@ internal object UnifiedCalibrationSolver {
 			if (lenR2L > 0) {
 				val baseL = finalizeBlockInflate(accR2L, lenR2L, dofRatio)
 				for (m in 0 until mL) wBuf[m] = ctx.coresets.lowerW[m] * ctx.coresets.lowerSpL[m]
-				val epScaleL = computeEpisodeDofScale(ctx.epR2L, ctx.nEpR2L, wBuf, mL)
+				val epScaleL = if (includeR2EpisodeDof) computeEpisodeDofScale(ctx.epR2L, ctx.nEpR2L, wBuf, mL) else 1.0
 				inflate[1] = (baseL * epScaleL).coerceIn(1.0, 12.0)
 			}
 			if (lenR2R > 0) {
 				val baseR = finalizeBlockInflate(accR2R, lenR2R, dofRatio)
 				for (m in 0 until mL) wBuf[m] = ctx.coresets.lowerW[m] * ctx.coresets.lowerSpR[m]
-				val epScaleR = computeEpisodeDofScale(ctx.epR2R, ctx.nEpR2R, wBuf, mL)
+				val epScaleR = if (includeR2EpisodeDof) computeEpisodeDofScale(ctx.epR2R, ctx.nEpR2R, wBuf, mL) else 1.0
 				inflate[2] = (baseR * epScaleR).coerceIn(1.0, 12.0)
 			}
 			if (lenR6 > 0) {
@@ -11035,6 +11302,7 @@ internal object UnifiedCalibrationSolver {
 
 	private class Stage4Dispersion(
 		val blockInflate: DoubleArray,
+		val blockInflateLl: DoubleArray,
 		val svfEdgeKappa: DoubleArray,
 		val svfEdgeInflate: DoubleArray,
 	)
@@ -11381,7 +11649,8 @@ internal object UnifiedCalibrationSolver {
 		val blockBits = ctx.blockBits
 
 		evalResiduals(ctx, xEval, dataWeights = wIrlsEval, chainMask = BIT_ALL, outRes = ctx.r0, stageMode = STAGE_ALL)
-		val blockInflate = computeBlockDispersionAndAutocorr(ctx)
+		val blockInflate = computeBlockDispersionAndAutocorr(ctx, includeR2EpisodeDof = true)
+		val blockInflateLl = computeBlockDispersionAndAutocorr(ctx, includeR2EpisodeDof = false)
 		val nSvfEdges = layout.svfEdges.size
 		val svfEdgeKappa = DoubleArray(nSvfEdges)
 		svfEdgeKappa.fill(1.0)
@@ -11415,7 +11684,7 @@ internal object UnifiedCalibrationSolver {
 				}
 			}
 		}
-		return Stage4Dispersion(blockInflate, svfEdgeKappa, svfEdgeInflate)
+		return Stage4Dispersion(blockInflate, blockInflateLl, svfEdgeKappa, svfEdgeInflate)
 	}
 
 	private fun computeLaplacePrecision(
@@ -11451,6 +11720,43 @@ internal object UnifiedCalibrationSolver {
 			hTotAB = hTotAB,
 			hPriorAB = hPriorAB,
 		)
+		val hDataDispLlBB = if (rLayout.r236Len > 0 &&
+			(abs(disp.blockInflate[1] - disp.blockInflateLl[1]) > 1e-12 ||
+				abs(disp.blockInflate[2] - disp.blockInflateLl[2]) > 1e-12)
+		) {
+			val out = hDataDispBB.copyOf()
+			val mLR2 = ctx.mL
+			val r2LenSide = mLR2 * 2 + max(0, mLR2 - 1) * 2
+			var ptrR2 = rLayout.r236Start
+			val jCol = ctx.jColMajor
+			val nTot = ctx.nTot
+			val bodyIdx = layout.bodyIdx
+			for (sideI in 0 until 2) {
+				val hasLeg = if (sideI == 0) ctx.hasLegL else ctx.hasLegR
+				if (!hasLeg) continue
+				val hasFoot = if (sideI == 0) ctx.hasFootL else ctx.hasFootR
+				val deltaInf = disp.blockInflate[1 + sideI] - disp.blockInflateLl[1 + sideI]
+				if (abs(deltaInf) > 1e-12 && r2LenSide > 0) {
+					val r2End = ptrR2 + r2LenSide
+					for (bi in 0 until pB) {
+						val a = bodyIdx[bi]
+						if ((layout.paramMask[a] and BIT_R236) == 0) continue
+						val offA = a * nTot
+						for (ci in bi until pB) {
+							val c = bodyIdx[ci]
+							if ((layout.paramMask[c] and BIT_R236) == 0) continue
+							val sub = deltaInf * dotColRange(jCol, offA, c * nTot, ptrR2, r2End)
+							out[bi * pB + ci] -= sub
+							if (ci != bi) out[ci * pB + bi] -= sub
+						}
+					}
+				}
+				ptrR2 += r2LenSide + mLR2 * (if (hasFoot) 6 else 3)
+			}
+			out
+		} else {
+			hDataDispBB
+		}
 
 		val nClustB = rLayout.nClustB
 		val nClustA = rLayout.nClustA
@@ -11558,6 +11864,7 @@ internal object UnifiedCalibrationSolver {
 			armIdx = layout.armIdx,
 			hDataBB = hDataBB,
 			hDataDispBB = hDataDispBB,
+			hDataDispLlBB = hDataDispLlBB,
 			hPriorBB = hPriorBB,
 			hDataAA = hDataAA,
 			hDataDispAA = hDataDispAA,
@@ -11761,7 +12068,7 @@ internal object UnifiedCalibrationSolver {
 			for (c in 0 until pB) {
 				val zc = zBOut[c]
 				hpz += lap.hPriorBB[aOff + c] * zc
-				hdz += lap.hDataDispBB[aOff + c] * zc
+				hdz += lap.hDataDispLlBB[aOff + c] * zc
 			}
 			val za = zBOut[a]
 			priorQuad += za * hpz
