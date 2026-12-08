@@ -2377,6 +2377,7 @@ class AutoHeadingRecovery(
 		enabled = enable
 		seatedLyingDrift.enabled = enable && seatedDriftEnabled
 		if (!enable) {
+			backgroundRefEstimator?.clearAppliedArmState()
 			synchronized(ringLock) {
 				clearAutoHeadingCoreLocked(applyCalibratedMode = false)
 				lastWorkerInferMs = 0.0
@@ -2725,6 +2726,24 @@ class AutoHeadingRecovery(
 
 	internal var backgroundRefEstimator: BackgroundReferenceEstimator? = null
 
+	private fun pushAppliedArmStateToBg(bg: BackgroundReferenceEstimator) {
+		if (!isApplyingLive()) {
+			bg.setAppliedArmState(0.0, 0.0, false, false)
+			return
+		}
+		val lDeg: Double
+		val rDeg: Double
+		val lAnch: Boolean
+		val rAnch: Boolean
+		synchronized(applyStateLock) {
+			lDeg = appliedYawDeg[IkDefaults.IMU_L_UA]
+			rDeg = appliedYawDeg[IkDefaults.IMU_R_UA]
+			lAnch = armCtrlAnchored[0]
+			rAnch = armCtrlAnchored[1]
+		}
+		bg.setAppliedArmState(lDeg, rDeg, lAnch, rAnch)
+	}
+
 	/**
 	 * Called from 200 Hz `HumanSkeleton.updatePose()` BEFORE any AutoHeading yaw is applied
 	 * (strictly non-feedback!). Subsamples to 5 Hz & 25 Hz, steps HMD-independent seated/lying
@@ -2733,7 +2752,7 @@ class AutoHeadingRecovery(
 	fun ingestPreHeadingFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		val bg = backgroundRefEstimator
 		if (bg != null && bg.enabled && enabled) {
-			bg.setAppliedArmHeading(getAppliedYawDeg(IkDefaults.IMU_L_UA), getAppliedYawDeg(IkDefaults.IMU_R_UA))
+			pushAppliedArmStateToBg(bg)
 		}
 		if (!enabled || pausedForTracking || skeleton.getPauseTracking()) {
 			liveUprightNow = false

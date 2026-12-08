@@ -282,7 +282,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * Single lazily allocated primitive arena (`<= 6.50 MiB` total, zero object arrays).
 	 * Allocated on first active ingest and released cleanly on `shutdown()` or disable.
 	 */
-	private class Arena {
+	internal class Arena {
 		init {
 			check(ArmAcquisitionGuard.SCRATCH_DOUBLES <= HMM_BIN_META_OFF)
 			check(LOCW_ARM_CH2_ZC + HUBER_CAP <= MAX_GRID * GRID_LOCW_STRIDE)
@@ -317,6 +317,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val gridObs = DoubleArray(MAX_GRID * GRID_OBS_STRIDE)
 		val armGuard = ArmAcquisitionGuard(gridObs)
 		var snapHeldArmPair: Long = 0L
+		var snapArmStateFlags: Int = 0
 		var armHoldCandidates = 0
 		val gridLocW = DoubleArray(MAX_GRID * GRID_LOCW_STRIDE)
 		val gridLf = DoubleArray(MAX_GRID * GRID_LF_STRIDE)
@@ -575,7 +576,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				4L +
 				snapCalPriorEdgeLocked.size +
 				41L
-			return b + 40L // dispatch snapshot, candidate mask and scalar acquisition-guard workspace
+			return b + 44L // dispatch snapshot, arm state flags, candidate mask and scalar acquisition-guard workspace
 		}
 	}
 
@@ -849,9 +850,25 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@Volatile
 	private var appliedArmPair = 0L
 
+	@Volatile
+	private var appliedArmStateFlags = 0
+
 	fun setAppliedArmHeading(leftDeg: Double, rightDeg: Double) {
 		appliedArmPair = (leftDeg.toFloat().toRawBits().toLong() shl 32) or
 			(rightDeg.toFloat().toRawBits().toLong() and 0xffffffffL)
+	}
+
+	fun setAppliedArmState(leftDeg: Double, rightDeg: Double, leftAnchored: Boolean, rightAnchored: Boolean) {
+		appliedArmPair = (leftDeg.toFloat().toRawBits().toLong() shl 32) or
+			(rightDeg.toFloat().toRawBits().toLong() and 0xffffffffL)
+		appliedArmStateFlags = APPLIED_ARM_STATE_VALID or
+			(if (leftAnchored) 1 else 0) or
+			(if (rightAnchored) 2 else 0)
+	}
+
+	fun clearAppliedArmState() {
+		appliedArmStateFlags = 0
+		appliedArmPair = 0L
 	}
 
 	private fun heldArmYaw(pair: Long, side: Int): Double = Float.fromBits(if (side == 0) (pair ushr 32).toInt() else pair.toInt()).toDouble()
@@ -998,6 +1015,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	/** Releases the `<= 6.50 MiB` primitive arena so GC reclaims 100% when disabled or shut down. */
 	fun releaseBuffers() {
+		clearAppliedArmState()
 		solveEpoch.incrementAndGet()
 		workerThread?.let { LockSupport.unpark(it) }
 		synchronized(arenaLock) {
@@ -1136,6 +1154,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 	/** Hard split on full reset: clears yaw, strap, and mounting priors & invalidates live results. */
 	fun onFullReset() {
+		clearAppliedArmState()
 		val oldRc = currentRc
 		val newRc = oldRc + 1
 		currentRc = newRc
@@ -1160,6 +1179,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 */
 	@JvmOverloads
 	fun onMountingReset(yawResetIncluded: Boolean = true) {
+		clearAppliedArmState()
 		val oldRc = currentRc
 		val newRc = oldRc + 1
 		currentRc = newRc
@@ -1183,6 +1203,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * `G_prior` and mounting Fisher prior across the same mounting epoch!
 	 */
 	fun onYawReset() {
+		clearAppliedArmState()
 		val oldRc = currentRc
 		val newRc = oldRc + 1
 		currentRc = newRc
@@ -2242,6 +2263,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 				// Throttled free-run with minStrideS floor and ZERO catch-up: anchor inside arenaLock.
 				val tNow = currentSimTimeSec()
+				val armFlags = appliedArmStateFlags
+				val armPair = appliedArmPair
 				executeWindowSolve(
 					endSeq,
 					tNow,
@@ -2249,7 +2272,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					paced = true,
 					lagS = nominalLagS,
 					publishDirect = true,
-					heldArmPair = appliedArmPair,
+					armStateFlags = armFlags,
+					heldArmPair = armPair,
 					workerStartNs = nowNs,
 				)
 				if (lastSolveStartNs == nowNs) {
@@ -5164,7 +5188,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * `trkBufA`, `trkBufB`, `hmdAhf`, and `segUpY7` scratch at `0 B/slice` allocation.
 	 * Preserves `vec9E/F/G/I/J`, `gRun/rhsRun`, `gExitNext/rhsExitNext`, `uPass1`, and `segFlags`.
 	 */
-	private fun runArmControllerHmmV31(
+	internal fun runArmControllerHmmV31(
 		a: Arena,
 		epSegStart: Int,
 		nSegs: Int,
@@ -5642,15 +5666,22 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 			}
 
+			var abCh1 = 0
+			var sbCh1 = 0
+			for (m in 0 until nBins) {
+				val w1 = a.gridObs[HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE + BM_WEFF]
+				a.gridLocW[LOCW_ARM_CH1_WEFF + m] = w1
+				if (w1 > 0.0) abCh1++
+				if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) sbCh1++
+			}
+			var ch2BinsUsed = 0
 			if (ch2Enabled) {
-				if (!runArmCh2Pass(
-						a, side, armSlot, chainHead, nSegs, nBins, nOk, startSeq, sgn, ws, sd, lUa, tau4,
-						isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess, tWinEnd,
-						otherHandFlag, otherHandFrozenFlag, epoch, paced,
-					)
-				) {
-					return -1
-				}
+				ch2BinsUsed = runArmCh2Pass(
+					a, side, armSlot, chainHead, nSegs, nBins, nOk, startSeq, sgn, ws, sd, lUa, tau4,
+					isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess, tWinEnd,
+					otherHandFlag, otherHandFrozenFlag, abCh1, sbCh1, epoch, paced,
+				)
+				if (ch2BinsUsed < 0) return -1
 			}
 
 			// Count active passing bins and check G7 persistent swapped-hand guard
@@ -5695,16 +5726,34 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			}
 
 			val pubMetaOff = HMM_BIN_META_OFF + mPub * HMM_BIN_META_STRIDE
-			val pubSLoc = a.gridObs[pubMetaOff + BM_SLOC]
-			val pubSigLoc = a.gridObs[pubMetaOff + BM_SIGLOC]
-			val pubMFar = a.gridObs[pubMetaOff + BM_MFAR]
-			val pubWEff = a.gridObs[pubMetaOff + BM_WEFF]
-			val pubThRad = interpArmBinYawRad(a, lastSegBin0, lastSegBin1, tRelPub)
+			var pubSLoc = a.gridObs[pubMetaOff + BM_SLOC]
+			var pubSigLoc = a.gridObs[pubMetaOff + BM_SIGLOC]
+			var pubMFar = a.gridObs[pubMetaOff + BM_MFAR]
+			var pubWEff = a.gridObs[pubMetaOff + BM_WEFF]
+			var pubThRad = interpArmBinYawRad(a, lastSegBin0, lastSegBin1, tRelPub)
 
-			val pubPass = (activeBins >= 2 || canUseExitPrior) &&
+			var pubPass = (activeBins >= 2 || canUseExitPrior) &&
 				pubSLoc >= ARM_HMM_G8_SLOC_MIN &&
 				pubSigLoc <= ARM_HMM_G8_SIG_MAX_DEG &&
 				pubMFar >= ARM_HMM_G8_MFAR_MIN_NATS
+
+			val schGuardRes = maybeApplyArmCh1SchurGuard(
+				a, side, armSlot, lastSeg, nBins, abCh1, ch2BinsUsed, pubPass, pubThRad, lUa,
+				isFirstResetAnchor, canUseExitPrior, snapPriorTSec, tNextStartSess, useWarmStart,
+				epoch, paced, startSeq,
+			)
+			if (schGuardRes < 0) return -1
+			if (schGuardRes > 0) {
+				pubSLoc = a.gridObs[pubMetaOff + BM_SLOC]
+				pubSigLoc = a.gridObs[pubMetaOff + BM_SIGLOC]
+				pubMFar = a.gridObs[pubMetaOff + BM_MFAR]
+				pubWEff = a.gridObs[pubMetaOff + BM_WEFF]
+				pubThRad = interpArmBinYawRad(a, lastSegBin0, lastSegBin1, tRelPub)
+				pubPass = (activeBins >= 2 || canUseExitPrior) &&
+					pubSLoc >= ARM_HMM_G8_SLOC_MIN &&
+					pubSigLoc <= ARM_HMM_G8_SIG_MAX_DEG &&
+					pubMFar >= ARM_HMM_G8_MFAR_MIN_NATS
+			}
 
 			// Interpolate smoothed arm yaw onto lastSeg 0.5 s grid & write exact gmPub publication entry
 			for (lm in 0 until mLenPub) {
@@ -6973,6 +7022,119 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		return min(HUBER_CAP, (nPass + stride - 1) / stride)
 	}
 
+	/**
+	 * Effective 2D Fisher Schur complement `1 - I_{psi,d}^2 / (I_{psi,psi} * I_{d,d})` across
+	 * non-swapped Ch1 bins at each bin's smoothed MAP angle `BM_THSM`. Strictly `0 B/slice`.
+	 */
+	internal fun armCh1FisherSchur(a: Arena, nBins: Int, lUa: Double): Double {
+		val d2 = ARM_HMM_CAUCHY_DELTA_M * ARM_HMM_CAUCHY_DELTA_M
+		val id2 = 1.0 / d2
+		val t2u = 2.0 * lUa
+		var ipp = 0.0
+		var ipd = 0.0
+		var idd = 0.0
+		for (m in 0 until nBins) {
+			val wm = a.gridLocW[LOCW_ARM_CH1_WEFF + m]
+			if (wm <= 0.0 || a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) continue
+			val bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+			val q0 = a.gridObs[bmo + BM_Q0].roundToInt()
+			val q1 = a.gridObs[bmo + BM_Q1].roundToInt()
+			if (q1 - q0 < 5) continue
+			val dM = a.gridLocW[LOCW_ARM_DEFF_BINS + m]
+			val nPass = selectArmBinSamples(a, q0, q1, lUa, dM)
+			if (nPass < 5) continue
+			val nUse = selectedSampleCount(nPass)
+			if (nUse < 5) continue
+			val psiM = a.gridObs[bmo + BM_THSM]
+			val ca = cos(psiM)
+			val sa = sin(psiM)
+			val sc = wm / nUse.toDouble()
+			for (i in 0 until nUse) {
+				val bo = a.huberActIdx[i] * ARM_PACK_STRIDE
+				val av = a.trkBufA[bo + 1].toDouble()
+				val bv = a.trkBufA[bo + 2].toDouble()
+				val cv = a.trkBufA[bo + 3].toDouble()
+				val r = sqrt(max(1e-12, cv - t2u * (av * ca + bv * sa)))
+				val g = lUa * (av * sa - bv * ca) / r
+				val res = r - dM
+				val wc = 1.0 / (1.0 + res * res * id2)
+				val w = sc * wc
+				ipp += w * g * g
+				ipd -= w * g
+				idd += w
+			}
+		}
+		if (ipp > 1e-18 && idd > 1e-18) {
+			val v = 1.0 - (ipd * ipd) / (ipp * idd)
+			return if (v > 0.0) v else 0.0
+		}
+		return 1.0
+	}
+
+	/**
+	 * Event B (`V_SCH25_SCL`) 2D collinearity + magnitude cold-arm Ch1 guard.
+	 * Scales non-swapped Ch1 bin log-likelihoods by `schG` and re-runs `runArmCircularHmm1d`
+	 * when Ch2 contributed 0 bins, an unanchored arm proposes a `< 10 deg` step, and Ch1
+	 * `(psi, d_eff)` Schur complement is `< 0.25`.
+	 * Returns `1` if re-ran, `0` if untouched, `-1` on cooperative abort.
+	 */
+	internal fun maybeApplyArmCh1SchurGuard(
+		a: Arena,
+		side: Int,
+		armSlot: Int,
+		lastSeg: Int,
+		nBins: Int,
+		abCh1: Int,
+		ch2BinsUsed: Int,
+		pubPass: Boolean,
+		pubThRad: Double,
+		lUa: Double,
+		isFirstResetAnchor: Boolean,
+		canUseExitPrior: Boolean,
+		snapPriorTSec: Double,
+		tNextStartSess: Double,
+		useWarmStart: Boolean,
+		epoch: Long,
+		paced: Boolean,
+		startSeq: Long,
+	): Int {
+		if (ch2BinsUsed != 0 || abCh1 < 1 || !pubPass) return 0
+		val psiPrevDeg: Double
+		val isAnch: Boolean
+		if ((a.snapArmStateFlags and APPLIED_ARM_STATE_VALID) != 0) {
+			psiPrevDeg = heldArmYaw(a.snapHeldArmPair, side)
+			isAnch = (a.snapArmStateFlags and (1 shl side)) != 0
+		} else {
+			val pub = liveResult
+			val pubHas = pub.valid &&
+				pub.rc == a.segRc[lastSeg] &&
+				((pub.armCtrlActiveMask and (1 shl side)) != 0 || pub.obsState[armSlot] != OBS_UNOBSERVABLE)
+			psiPrevDeg = if (pubHas) pub.psiBgDeg[armSlot] else 0.0
+			isAnch = pubHas
+		}
+		if (isAnch) return 0
+		val psiCandDeg = IkMath.wrapDeg(pubThRad * RAD_TO_DEG)
+		if (abs(IkMath.wrapDeg(psiCandDeg - psiPrevDeg)) >= ARM_CH1_SCHUR_GUARD_DPSI_DEG) return 0
+		val schG = armCh1FisherSchur(a, nBins, lUa)
+		if (schG >= ARM_CH1_SCHUR_GUARD_MAX) return 0
+		for (m in 0 until nBins) {
+			if (a.gridLocW[LOCW_ARM_CH1_WEFF + m] > 0.0 && a.gridLocW[LOCW_BIN_SWAP + m] < 0.5) {
+				val lloM = HMM_LL_OFF + m * ARM_HMM_K
+				for (kk in 0 until ARM_HMM_K) {
+					a.gridObs[lloM + kk] *= schG
+				}
+			}
+		}
+		if (!runArmCircularHmm1d(
+				a, side, armSlot, nBins, isFirstResetAnchor, canUseExitPrior,
+				snapPriorTSec, tNextStartSess, useWarmStart, epoch, paced, startSeq,
+			)
+		) {
+			return -1
+		}
+		return 1
+	}
+
 	/** G6 evidence that the measurements may straddle a grip change. */
 	private fun possibleGripSwitch(a: Arena, bins: Int): Boolean {
 		var firstClean = Double.NaN
@@ -7282,7 +7444,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * (`sig_cal <= 8.0 deg`, `tilt_cal < 45.0 deg`, `phi_cal >= 55.0 deg`, `near_c1 <= 60.0 s`)
 	 * followed by forward-only meter-space plane residual log-likelihood addition (`sigma_plane = 0.08 m`).
 	 * Split into private zero-alloc helpers to keep hot methods well below 8,000 B bytecode.
-	 * Returns `false` on cooperative abort.
+	 * Returns `ch2BinsUsed >= 0`, or `-1` on cooperative abort.
 	 */
 	private fun runArmCh2Pass(
 		a: Arena,
@@ -7305,22 +7467,16 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		tWinEnd: Double,
 		otherHandFlag: Int,
 		otherHandFrozenFlag: Int,
+		abCh1: Int,
+		sbCh1: Int,
 		epoch: Long,
 		paced: Boolean,
-	): Boolean {
-		var abCh1 = 0
-		var sbCh1 = 0
-		for (m in 0 until nBins) {
-			val w1 = a.gridObs[HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE + BM_WEFF]
-			a.gridLocW[LOCW_ARM_CH1_WEFF + m] = w1
-			if (w1 > 0.0) abCh1++
-			if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) sbCh1++
-		}
+	): Int {
 		a.armCh2Stats[5 + side] += abCh1.toDouble()
-		if (sbCh1 >= 1 && sbCh1 >= abCh1) return true
+		if (sbCh1 >= 1 && sbCh1 >= abCh1) return 0
 
 		if (nOk > 0) {
-			if (!filterArmCh2Col0(a, armSlot, chainHead, nSegs, startSeq, tau4, epoch, paced)) return false
+			if (!filterArmCh2Col0(a, armSlot, chainHead, nSegs, startSeq, tau4, epoch, paced)) return -1
 		}
 
 		// Preserve calibrated m_ua_eff across the initial 300 s startup window; reset only on hot-plug
@@ -7348,7 +7504,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					startSeq = startSeq,
 				)
 			) {
-				return false
+				return -1
 			}
 			for (m in 0 until nBins) {
 				a.gridLocW[LOCW_ARM_CH2_PSI_C + m] = 0.0
@@ -7376,7 +7532,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				}
 			}
 			val mWin = calArmCh2M(a, nBins, lUa, sgn, sgn * ws, sd, epoch, paced, startSeq)
-			if (mWin == -999.0) return false
+			if (mWin == -999.0) return -1
 			if (mWin.isFinite()) {
 				if (mVal < 0.5) {
 					mCur = mWin
@@ -7408,8 +7564,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.armCh2CandMN[side] = mN
 		a.armCh2CandMT[side] = mT
 
+		var ch2BinsUsed = 0
 		if (mVal > 0.5 && nOk > 0) {
-			var ch2BinsUsed = 0
 			for (m in 0 until nBins) {
 				if (a.gridLocW[LOCW_BIN_SWAP + m] > 0.5) continue
 				val wbP = evalArmBinCh2LogLik(
@@ -7419,7 +7575,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.gridLocW[LOCW_ARM_CH1_WEFF + m] > 0.0,
 					epoch, paced,
 				)
-				if (wbP < 0.0) return false
+				if (wbP < 0.0) return -1
 				if (wbP > 0.0) ch2BinsUsed++
 			}
 			if (ch2BinsUsed > 0) {
@@ -7427,7 +7583,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				a.armCh2Stats[3 + side] += ch2BinsUsed.toDouble()
 			}
 		}
-		return true
+		return ch2BinsUsed
 	}
 
 	/**
@@ -7794,7 +7950,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	 * pure-yaw `Delta_hw` reset boundaries, and zero-double-counting forward exiting prior capture).
 	 * Returns `false` on cooperative abort.
 	 */
-	private fun runArmCircularHmm1d(
+	internal fun runArmCircularHmm1d(
 		a: Arena,
 		side: Int,
 		armSlot: Int,
@@ -8019,7 +8175,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		return true
 	}
 
-	private fun interpArmBinYawRad(a: Arena, bin0: Int, bin1: Int, tRel: Double): Double {
+	internal fun interpArmBinYawRad(a: Arena, bin0: Int, bin1: Int, tRel: Double): Double {
 		if (bin1 <= bin0) return 0.0
 		if (bin1 - bin0 == 1) return a.gridObs[HMM_BIN_META_OFF + bin0 * HMM_BIN_META_STRIDE + BM_THSM]
 		var lo = bin0
@@ -9419,6 +9575,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private fun snapshotPriorsForSolveLocked(
 		epoch: Long,
 		heldArmPair: Long,
+		armStateFlags: Int,
 		workerStartNs: Long = 0L,
 	): Arena? = synchronized(arenaLock) {
 		val a = arena ?: return@synchronized null
@@ -9426,6 +9583,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (workerStartNs != 0L) lastSolveStartNs = workerStartNs
 		a.snapUseWarmStart = warmStartEnabled
 		a.snapHeldArmPair = heldArmPair
+		a.snapArmStateFlags = armStateFlags
 		a.armHoldCandidates = 0
 		a.snapMountEpoch = currentMountEpoch
 		a.snapLastExitedTSec = lastExitedTSec
@@ -9751,10 +9909,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		lagS: Double,
 		publishDirect: Boolean,
 		replayPublishAtNs: Long = 0L,
+		armStateFlags: Int = appliedArmStateFlags,
 		heldArmPair: Long = appliedArmPair,
 		workerStartNs: Long = 0L,
 	): Boolean {
-		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair, workerStartNs) ?: return false
+		val a = snapshotPriorsForSolveLocked(epoch, heldArmPair, armStateFlags, workerStartNs) ?: return false
 		val useWarmStart = a.snapUseWarmStart
 		val effectiveCalDebias = useCalDebias && !calibratedMountingMode
 		val snapMountEpoch = a.snapMountEpoch
@@ -11445,7 +11604,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		return lo
 	}
 
-	private fun nearestGridLocal(a: Arena, mOff: Int, mLen: Int, tRel: Double): Int {
+	internal fun nearestGridLocal(a: Arena, mOff: Int, mLen: Int, tRel: Double): Int {
 		if (mLen <= 1) return 0
 		var lo = 0
 		var hi = mLen - 1
@@ -11749,6 +11908,47 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		System.arraycopy(uNom, edgeIdx * 6, out6, 0, 6)
 	}
 
+	internal fun getAppliedArmStateForTest(outDeg2: DoubleArray): Int {
+		val flags = appliedArmStateFlags
+		val pair = appliedArmPair
+		if (outDeg2.size >= 2) {
+			outDeg2[0] = heldArmYaw(pair, 0)
+			outDeg2[1] = heldArmYaw(pair, 1)
+		}
+		return flags
+	}
+
+	internal fun prepareArenaForTest(useAppliedArmState: Boolean = true): Arena {
+		ensureBuffersAllocated()
+		val a = arena!!
+		curSolveEpoch = solveEpoch.get()
+		curSolveStartSeq = 0L
+		curSolvePaced = false
+		if (useAppliedArmState) {
+			val flags = appliedArmStateFlags
+			val pair = appliedArmPair
+			a.snapArmStateFlags = flags
+			a.snapHeldArmPair = pair
+		} else {
+			a.snapArmStateFlags = 0
+			a.snapHeldArmPair = 0L
+		}
+		return a
+	}
+
+	internal fun setLiveResultForTest(valid: Boolean, rc: Int, armSlot: Int, obsState: Int, armMask: Int, psiDeg: Double) {
+		val dst = publishSlots[0]
+		dst.clear()
+		dst.valid = valid
+		dst.rc = rc
+		if (armSlot in 0 until NUM_IMUS) {
+			dst.obsState[armSlot] = obsState
+			dst.psiBgDeg[armSlot] = psiDeg
+		}
+		dst.armCtrlActiveMask = armMask
+		liveResult = dst
+	}
+
 	companion object {
 		const val NUM_IMUS = IkDefaults.NUM_IMUS
 		const val NUM_EDGES_TOTAL = IkDefaults.TOTAL_EDGE_SLOTS
@@ -11791,13 +11991,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val HAND_FREEZE_STREAK_STATIC = 25 // 0.50 s @ 50 Hz
 		private const val HAND_FREEZE_STREAK_MOVING = 10 // 0.20 s @ 50 Hz while UA or HMD moves
 		private const val ARM_MIN_CLEAN_SUBSEG = 25 // 0.50 s @ 50 Hz
-		private const val ARM_PACK_STRIDE = 12
-		private const val ARM_HMM_DT_BIN_S = 8.0
+		internal const val ARM_PACK_STRIDE = 12
+		internal const val ARM_HMM_DT_BIN_S = 8.0
 		private const val ARM_HMM_TILT_MIN_DEG = 22.0
 		private const val ARM_HMM_D_SPAN_MIN_M = 0.08
 		private const val ARM_HMM_D_REACH_MARGIN_M = 0.03
-		private const val ARM_HMM_CAUCHY_DELTA_M = 0.055
-		private const val ARM_HMM_SIGMA_GEOM_M = 0.040
+		internal const val ARM_HMM_CAUCHY_DELTA_M = 0.055
+		internal const val ARM_HMM_SIGMA_GEOM_M = 0.040
 		private const val ARM_HMM_TAU_CORR_S = 8.0
 		private const val ARM_HMM_Q_DEG_RT_S = 0.30
 		private const val ARM_HMM_RST_CONT_SIG_DEG = 0.50
@@ -11815,9 +12015,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val ARM_HMM_UNIF_SLIP = 1e-4
 		private const val ARM_HMM_LOC_HALF_CELLS = 15 // +-30 deg @ 2.0 deg/cell
 		private const val ARM_HMM_FAR_CELLS = 22 // > 45 deg @ 2.0 deg/cell (23 * 2 = 46 deg)
-		private const val ARM_HMM_G8_SLOC_MIN = 0.85
-		private const val ARM_HMM_G8_SIG_MAX_DEG = 10.0
-		private const val ARM_HMM_G8_MFAR_MIN_NATS = 3.0
+		internal const val ARM_HMM_G8_SLOC_MIN = 0.85
+		internal const val ARM_HMM_G8_SIG_MAX_DEG = 10.0
+		internal const val ARM_HMM_G8_MFAR_MIN_NATS = 3.0
 
 		// Meter-space bent-elbow Channel 2 arm yaw likelihood constants (exact SHARK @ c271c26 parity)
 		private const val ARM_CH2_SIGMA_PLANE_M = 0.08
@@ -11833,6 +12033,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val ARM_CH2_NEAR_C1_S = 60.0
 		private const val ARM_CH2_PHI_CAL_MIN_RAD = 55.0 * DEG_TO_RAD
 		private const val ARM_CH2_TILT_CAL_MAX_DEG = 45.0
+		internal const val ARM_CH1_SCHUR_GUARD_MAX = 0.25
+		internal const val ARM_CH1_SCHUR_GUARD_DPSI_DEG = 10.0
+		private const val APPLIED_ARM_STATE_VALID = 1 shl 2
 
 		private fun resolveArmCh2Enabled(): Boolean {
 			val raw = System.getProperty("shark.arm.ch2") ?: System.getenv("SHARK_ARM_CH2") ?: return true
@@ -11841,8 +12044,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		}
 
 		private val ARM_HMM_PHI = DoubleArray(ARM_HMM_K)
-		private val ARM_HMM_COS = DoubleArray(ARM_HMM_K)
-		private val ARM_HMM_SIN = DoubleArray(ARM_HMM_K)
+		internal val ARM_HMM_COS = DoubleArray(ARM_HMM_K)
+		internal val ARM_HMM_SIN = DoubleArray(ARM_HMM_K)
 		private val ARM_HMM_LP_RST = DoubleArray(ARM_HMM_K)
 		private val ARM_HMM_K7_STEP = DoubleArray(7)
 
@@ -11979,13 +12182,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		// Ring flag bits (bits 0..8 = IMU fresh mask)
 		private const val RFLAG_NAT_OK = 1 shl 9
 		private const val RFLAG_LHAND_OK = 1 shl 10
-		private const val RFLAG_RHAND_OK = 1 shl 11
+		internal const val RFLAG_RHAND_OK = 1 shl 11
 		private const val RFLAG_BAD_BASE = 1 shl 12
 		private const val RFLAG_DISCONT = 1 shl 13
 		private const val RFLAG_PAUSE = 1 shl 14
 		private const val RFLAG_MODE_6T = 1 shl 15
 		private const val RFLAG_HAS_L_ARM = 1 shl 16
-		private const val RFLAG_HAS_R_ARM = 1 shl 17
+		internal const val RFLAG_HAS_R_ARM = 1 shl 17
 		private const val RFLAG_LHAND_FROZEN = 1 shl 18
 		private const val RFLAG_RHAND_FROZEN = 1 shl 19
 
@@ -12009,35 +12212,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val GOBS_RCH = 29
 
 		// Dead gridObs (18,300 doubles) reuse layout inside Step 10 circular-HMM arm solver (17,832 used)
-		private const val HMM_LL_OFF = 0
+		internal const val HMM_LL_OFF = 0
 		private const val HMM_ALPHA_OFF = ARM_HMM_MAX_BINS * ARM_HMM_K // 8,280
 		private const val HMM_BETA_CUR_OFF = 2 * ARM_HMM_MAX_BINS * ARM_HMM_K // 16,560
 		private const val HMM_BETA_NEXT_OFF = HMM_BETA_CUR_OFF + ARM_HMM_K // 16,740
 		private const val HMM_WORK_A_OFF = HMM_BETA_NEXT_OFF + ARM_HMM_K // 16,920
 		private const val HMM_WORK_B_OFF = HMM_WORK_A_OFF + ARM_HMM_K // 17,100
-		private const val HMM_BIN_META_OFF = HMM_WORK_B_OFF + ARM_HMM_K // 17,280
-		private const val HMM_BIN_META_STRIDE = 12
-		private const val BM_TSESS = 0
-		private const val BM_TREL = 1
-		private const val BM_WEFF = 2
-		private const val BM_SEG = 3
-		private const val BM_Q0 = 4
-		private const val BM_Q1 = 5
+		internal const val HMM_BIN_META_OFF = HMM_WORK_B_OFF + ARM_HMM_K // 17,280
+		internal const val HMM_BIN_META_STRIDE = 12
+		internal const val BM_TSESS = 0
+		internal const val BM_TREL = 1
+		internal const val BM_WEFF = 2
+		internal const val BM_SEG = 3
+		internal const val BM_Q0 = 4
+		internal const val BM_Q1 = 5
 		private const val BM_MED_RES = 6
 		private const val BM_MAD_RES = 7
-		private const val BM_THSM = 8
-		private const val BM_SIGLOC = 9
-		private const val BM_SLOC = 10
-		private const val BM_MFAR = 11
+		internal const val BM_THSM = 8
+		internal const val BM_SIGLOC = 9
+		internal const val BM_SLOC = 10
+		internal const val BM_MFAR = 11
 
 		// Dead gridLocW (6,100 doubles) reuse layout inside Step 10 circular-HMM arm solver (~1,498 used)
 		private const val LOCW_ARM_PRIOR_SNAP = 0
-		private const val LOCW_ARM_PRIOR_CAND = 2 * ARM_HMM_K // 360
+		internal const val LOCW_ARM_PRIOR_CAND = 2 * ARM_HMM_K // 360
 		private const val LOCW_DEFF_SCORES = 4 * ARM_HMM_K // 720
 		private const val LOCW_KERN_WORK = LOCW_DEFF_SCORES + 64 // 784
 		private const val LOCW_SEG_OK_START = LOCW_KERN_WORK + ARM_HMM_K // 964
 		private const val LOCW_SEG_OK_END = LOCW_SEG_OK_START + MAX_SEGS // 972
-		private const val LOCW_BIN_SWAP = LOCW_SEG_OK_END + MAX_SEGS // 980
+		internal const val LOCW_BIN_SWAP = LOCW_SEG_OK_END + MAX_SEGS // 980
 		private const val LOCW_BIN_HAS_RES = LOCW_BIN_SWAP + ARM_HMM_MAX_BINS // 1,026
 		private const val LOCW_ARM_SNAP_META = LOCW_BIN_HAS_RES + ARM_HMM_MAX_BINS // 1,072 (8 doubles)
 		private const val LOCW_BIN_MED_ABS = LOCW_ARM_SNAP_META + 8 // 1,080 (46 doubles)
@@ -12054,8 +12257,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		private const val LOCW_ARM_SEG_ACC = LOCW_ARM_DEFF_META + 2 * ARM_DEFF_META_STRIDE // 1,450 (25 doubles)
 		private const val LOCW_ARM_SUB_CURVE = LOCW_ARM_SEG_ACC + ARM_DEFF_GRID_MAX // 1,475 (25 doubles)
 		private const val LOCW_ARM_PACKED_SIDE = LOCW_ARM_SUB_CURVE + ARM_DEFF_GRID_MAX // 1,500 (1 double)
-		private const val LOCW_ARM_DEFF_BINS = LOCW_ARM_PACKED_SIDE + 1 // 1,501 (46 doubles)
-		private const val LOCW_ARM_CH1_WEFF = LOCW_ARM_DEFF_BINS + ARM_HMM_MAX_BINS // 1,547 (46 doubles)
+		internal const val LOCW_ARM_DEFF_BINS = LOCW_ARM_PACKED_SIDE + 1 // 1,501 (46 doubles)
+		internal const val LOCW_ARM_CH1_WEFF = LOCW_ARM_DEFF_BINS + ARM_HMM_MAX_BINS // 1,547 (46 doubles)
 		private const val LOCW_ARM_CH2_PSI_C = LOCW_ARM_CH1_WEFF + ARM_HMM_MAX_BINS // 1,593 (46 doubles)
 		private const val LOCW_ARM_CH2_MSK_C = LOCW_ARM_CH2_PSI_C + ARM_HMM_MAX_BINS // 1,639 (46 doubles)
 		private const val LOCW_ARM_CH2_BIN_MEDS = LOCW_ARM_CH2_MSK_C + ARM_HMM_MAX_BINS // 1,685 (46 doubles)
@@ -12074,27 +12277,27 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		private const val GRID_LOCW_STRIDE = 10
 		private const val GRID_LF_STRIDE = 45
-		private const val GRID_VEC64_STRIDE = 36
+		internal const val GRID_VEC64_STRIDE = 36
 		private const val GV_THLOC = 0
 		private const val GV_MUF = 9
-		private const val GV_THSM = 18
+		internal const val GV_THSM = 18
 		private const val GV_QDIAG = 27
-		private const val GRID_DIAG32_STRIDE = 58
+		internal const val GRID_DIAG32_STRIDE = 58
 		private const val GD_MUFP = 0
 		private const val GD_MUBP = 9
 		private const val GD_PFD = 18
 		private const val GD_PBD = 27
-		private const val GD_SIGSM = 27 // shares slot with PBD after slip pass finishes!
+		internal const val GD_SIGSM = 27 // shares slot with PBD after slip pass finishes!
 		private const val GD_LFPD = 36
 		private const val GD_LBPD = 45
 		private const val GD_UP_F = 54
 		private const val GD_SIT_F = 55
 		private const val GD_KNEEL_F = 56
 		private const val GD_LIE_F = 57
-		private const val GRID_BYTE_STRIDE = 20
+		internal const val GRID_BYTE_STRIDE = 20
 		private const val GB_WIN_ACT = 0
 		private const val GB_OBSLOC = 1
-		private const val GB_OBSST = 10
+		internal const val GB_OBSST = 10
 		private const val GB_HIP_OK = 19
 
 		// Buffer-reuse offsets inside trkBufA / trkBufB (90,000 floats each)
