@@ -680,7 +680,7 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 				solveSpatialFactorGraph(a, mOff + lm, calArmL = false, calArmR = false, mode6T = mode6T, hasLeftArm = hasLeftArm, hasRightArm = hasRightArm)
 			}
 			buildBaseQStepsForSeg(a, mOff, mLen)
-			runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = false, captureExitPrior = false, tNextStartSess = tNextStartSess)
+			runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = false, captureExitPrior = false, tNextStartSess = tNextStartSess, mode6T = mode6T)
 			if (checkAbortNow(paced, epoch, startSeq)) {
 				recordAbort(startSeq, epoch)
 				return false
@@ -721,7 +721,7 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 				solveSpatialFactorGraph(a, mOff + lm, calArmL = calArmL, calArmR = calArmR, mode6T = mode6T, hasLeftArm = hasLeftArm, hasRightArm = hasRightArm)
 			}
 			buildBaseQStepsForSeg(a, mOff, mLen)
-			runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = true, captureExitPrior = false, tNextStartSess = tNextStartSess)
+			runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = true, captureExitPrior = false, tNextStartSess = tNextStartSess, mode6T = mode6T)
 			if (checkAbortNow(paced, epoch, startSeq)) {
 				recordAbort(startSeq, epoch)
 				return false
@@ -732,7 +732,7 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 			totalSlips += nSlipsSeg
 			totalBumps += nBumpsSeg
 			if (nSlipsSeg > 0 || nBumpsSeg > 0) {
-				runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = false, captureExitPrior = useWarmStart, tNextStartSess = tNextStartSess)
+				runFbPassesSingleSeg(a, s, isResetAnchor, useYawPrior, saveDiag = false, captureExitPrior = useWarmStart, tNextStartSess = tNextStartSess, mode6T = mode6T)
 			} else {
 				runBackwardFuseOnlyForSeg(a, s, captureExitPrior = useWarmStart, tNextStartSess = tNextStartSess)
 			}
@@ -1089,6 +1089,7 @@ internal fun BackgroundReferenceEstimator.runFbPassesSingleSeg(
 	saveDiag: Boolean,
 	captureExitPrior: Boolean,
 	tNextStartSess: Double,
+	mode6T: Boolean,
 ) {
 	val mOff = a.segGridOff[segIdx]
 	val mLen = a.segGridLen[segIdx]
@@ -1120,7 +1121,7 @@ internal fun BackgroundReferenceEstimator.runFbPassesSingleSeg(
 		}
 		if (saveDiag) {
 			val dOff = gm * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
-			marginalVar9x9(curL, 0, a.vec9C, a.mat9B, a.mat9C, a.vec9D)
+			marginalRelVar9x9(curL, 0, mode6T, a.vec9C, a.mat9B, a.mat9C, a.mat9D, a.vec9D)
 			for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
 				a.gridDiag32[dOff + BackgroundReferenceEstimator.GD_MUFP + k] = curMu[k].toFloat()
 				a.gridDiag32[dOff + BackgroundReferenceEstimator.GD_PFD + k] = a.vec9C[k].toFloat()
@@ -1157,7 +1158,7 @@ internal fun BackgroundReferenceEstimator.runFbPassesSingleSeg(
 		}
 		if (saveDiag) {
 			val dOff = gm * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
-			marginalVar9x9(curL, 0, a.vec9C, a.mat9B, a.mat9C, a.vec9D)
+			marginalRelVar9x9(curL, 0, mode6T, a.vec9C, a.mat9B, a.mat9C, a.mat9D, a.vec9D)
 			for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
 				a.gridDiag32[dOff + BackgroundReferenceEstimator.GD_MUBP + k] = curMu[k].toFloat()
 				a.gridDiag32[dOff + BackgroundReferenceEstimator.GD_PBD + k] = a.vec9C[k].toFloat()
@@ -1191,26 +1192,56 @@ internal fun BackgroundReferenceEstimator.detectSlipsAndBumpsAndInflateQ(
 	var nSlips = 0
 	var nBumps = 0
 
+	val coreBuf = a.vec9A
 	for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
 		if ((mode6T && k == 1) || (k == 7 && !calArmL) || (k == 8 && !calArmR)) continue
+		val p = slipRefNode(k, mode6T)
 		var nCand = 0
 		for (lm in 0 until mLen) {
 			val ml = mOff + max(0, lm - kSep)
 			val mr = mOff + min(mLen - 1, lm + kSep)
 			val dL = ml * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
 			val dR = mr * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
-			if (a.gridDiag32[dL + BackgroundReferenceEstimator.GD_LFPD + k] > 35.0f && a.gridDiag32[dR + BackgroundReferenceEstimator.GD_LBPD + k] > 35.0f) {
+			if (
+				a.gridDiag32[dL + BackgroundReferenceEstimator.GD_LFPD + k] > 35.0f &&
+				a.gridDiag32[dR + BackgroundReferenceEstimator.GD_LBPD + k] > 35.0f &&
+				a.gridDiag32[dL + BackgroundReferenceEstimator.GD_LFPD + p] > 35.0f &&
+				a.gridDiag32[dR + BackgroundReferenceEstimator.GD_LBPD + p] > 35.0f
+			) {
 				val dtSpan = max(0.0, a.gridTG[mr] - a.gridTG[ml])
-				val diff = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + k] - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + k]) * BackgroundReferenceEstimator.RAD_TO_DEG)
-				val sigSum = sqrt(a.gridDiag32[dL + BackgroundReferenceEstimator.GD_PFD + k] + a.gridDiag32[dR + BackgroundReferenceEstimator.GD_PBD + k] + BackgroundReferenceEstimator.Q_ACT_VAR * dtSpan) * BackgroundReferenceEstimator.RAD_TO_DEG
-				val z = abs(diff) / max(2.0, sigSum)
-				if (z >= 2.15 && abs(diff) >= 4.5) {
-					a.slipCandIdx[nCand++] = lm
+				val daK = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + k].toDouble() - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + k].toDouble()) * BackgroundReferenceEstimator.RAD_TO_DEG)
+				val daP = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + p].toDouble() - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + p].toDouble()) * BackgroundReferenceEstimator.RAD_TO_DEG)
+				val diffRel = IkMath.wrapDeg(daK - daP)
+				val sigRel = sqrt(max(0.0, a.gridDiag32[dL + BackgroundReferenceEstimator.GD_PFD + k].toDouble() + a.gridDiag32[dR + BackgroundReferenceEstimator.GD_PBD + k].toDouble() + 2.0 * BackgroundReferenceEstimator.Q_ACT_VAR * dtSpan)) * BackgroundReferenceEstimator.RAD_TO_DEG
+				val ad = abs(diffRel)
+				val zRel = ad / max(2.0, sigRel)
+				if (zRel >= 2.15 && ad >= 4.5) {
+					var nCore = 0
+					for (j in 0 until 7) {
+						if (mode6T && j == 1) continue
+						if (a.gridDiag32[dL + BackgroundReferenceEstimator.GD_LFPD + j] > 35.0f && a.gridDiag32[dR + BackgroundReferenceEstimator.GD_LBPD + j] > 35.0f) {
+							val daJ = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + j].toDouble() - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + j].toDouble()) * BackgroundReferenceEstimator.RAD_TO_DEG)
+							coreBuf[nCore++] = IkMath.wrapDeg(daJ - daP)
+						}
+					}
+					val dbP: Double
+					val dbK: Double
+					if (nCore >= 3) {
+						val dMedRelP = IkMath.medianInPlace(coreBuf, nCore)
+						dbP = IkMath.wrapDeg(-dMedRelP)
+						dbK = IkMath.wrapDeg(diffRel - dMedRelP)
+					} else {
+						dbP = daP
+						dbK = daK
+					}
+					if (dbK * diffRel > 0.0 && abs(dbK) >= abs(dbP)) {
+						a.slipCandIdx[nCand++] = lm
+					}
 				}
 			}
 		}
 		a.slipUsed.fill(false, 0, mLen)
-		// Greedy peak picking by |diff| * z
+		// Greedy peak picking by |diff_rel| * z_rel
 		for (pass in 0 until nCand) {
 			var bestP = -1
 			var bestScore = -1.0
@@ -1223,13 +1254,16 @@ internal fun BackgroundReferenceEstimator.detectSlipsAndBumpsAndInflateQ(
 				val dL = ml * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
 				val dR = mr * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
 				val dtSpan = max(0.0, a.gridTG[mr] - a.gridTG[ml])
-				val diff = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + k] - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + k]) * BackgroundReferenceEstimator.RAD_TO_DEG)
-				val sigSum = sqrt(a.gridDiag32[dL + BackgroundReferenceEstimator.GD_PFD + k] + a.gridDiag32[dR + BackgroundReferenceEstimator.GD_PBD + k] + BackgroundReferenceEstimator.Q_ACT_VAR * dtSpan) * BackgroundReferenceEstimator.RAD_TO_DEG
-				val sc = abs(diff) * (abs(diff) / max(2.0, sigSum))
+				val daK = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + k].toDouble() - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + k].toDouble()) * BackgroundReferenceEstimator.RAD_TO_DEG)
+				val daP = IkMath.wrapDeg((a.gridDiag32[dR + BackgroundReferenceEstimator.GD_MUBP + p].toDouble() - a.gridDiag32[dL + BackgroundReferenceEstimator.GD_MUFP + p].toDouble()) * BackgroundReferenceEstimator.RAD_TO_DEG)
+				val diffRel = IkMath.wrapDeg(daK - daP)
+				val sigRel = sqrt(max(0.0, a.gridDiag32[dL + BackgroundReferenceEstimator.GD_PFD + k].toDouble() + a.gridDiag32[dR + BackgroundReferenceEstimator.GD_PBD + k].toDouble() + 2.0 * BackgroundReferenceEstimator.Q_ACT_VAR * dtSpan)) * BackgroundReferenceEstimator.RAD_TO_DEG
+				val ad = abs(diffRel)
+				val sc = ad * (ad / max(2.0, sigRel))
 				if (sc > bestScore) {
 					bestScore = sc
 					bestP = lm
-					bestDiff = diff
+					bestDiff = diffRel
 				}
 			}
 			if (bestP < 0) break
@@ -1243,13 +1277,15 @@ internal fun BackgroundReferenceEstimator.detectSlipsAndBumpsAndInflateQ(
 			for (lm2 in 0 until mLen) {
 				if ((lm2 and 63) == 0 && checkAbortActive()) return 0
 				val gm2 = mOff + lm2
-				if (a.gridByte[gm2 * BackgroundReferenceEstimator.GRID_BYTE_STRIDE + BackgroundReferenceEstimator.GB_OBSLOC + k].toInt() == 0) continue
+				val bOff2 = gm2 * BackgroundReferenceEstimator.GRID_BYTE_STRIDE + BackgroundReferenceEstimator.GB_OBSLOC
+				if (a.gridByte[bOff2 + k].toInt() == 0 || a.gridByte[bOff2 + p].toInt() == 0) continue
 				val dt2 = a.gridTG[gm2] - tc
-				val thDeg = IkMath.wrapDeg(a.gridVec64[gm2 * BackgroundReferenceEstimator.GRID_VEC64_STRIDE + BackgroundReferenceEstimator.GV_THLOC + k] * BackgroundReferenceEstimator.RAD_TO_DEG)
+				val vOff2 = gm2 * BackgroundReferenceEstimator.GRID_VEC64_STRIDE + BackgroundReferenceEstimator.GV_THLOC
+				val thRelDeg = IkMath.wrapDeg((a.gridVec64[vOff2 + k] - a.gridVec64[vOff2 + p]) * BackgroundReferenceEstimator.RAD_TO_DEG)
 				if (dt2 in -14.0..-3.0 && nPre < BackgroundReferenceEstimator.SORT_BUF_CAP) {
-					a.sortBuf[nPre++] = thDeg
+					a.sortBuf[nPre++] = thRelDeg
 				} else if (dt2 in 3.0..14.0 && nPst < BackgroundReferenceEstimator.HUBER_CAP) {
-					a.huberTx[nPst++] = thDeg
+					a.huberTx[nPst++] = thRelDeg
 				}
 			}
 			if (nPre >= 3 && nPst >= 3) {
@@ -1934,6 +1970,65 @@ internal fun BackgroundReferenceEstimator.marginalVar9x9(
 		IkMath.invertSpdDiagFromCholesky(9, work81L, outVar9, scratch9)
 	} else {
 		outVar9.fill(1e4)
+	}
+}
+
+internal fun slipRefNode(k: Int, mode6T: Boolean): Int = when (k) {
+	0 -> if (mode6T) 2 else 1
+	1 -> 2
+	2 -> if (mode6T) 0 else 1
+	3, 4 -> 0
+	5 -> 3
+	6 -> 4
+	else -> 2
+}
+
+internal fun BackgroundReferenceEstimator.marginalRelVar9x9(
+	lArr: DoubleArray,
+	lOff: Int,
+	mode6T: Boolean,
+	outRelVar9: DoubleArray,
+	work81A: DoubleArray,
+	work81L: DoubleArray,
+	work81Inv: DoubleArray,
+	scratch9: DoubleArray,
+) {
+	for (i in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
+		val iOff = i * 9
+		for (j in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
+			work81A[iOff + j] = 0.5 * (lArr[lOff + iOff + j] + lArr[lOff + j * 9 + i])
+		}
+	}
+	for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) work81A[k * 9 + k] += 1e-4
+	scratch9.fill(0.0)
+	if (!IkMath.solveSpdCholeskyInPlace(9, work81A, scratch9, outRelVar9, work81L)) {
+		outRelVar9.fill(1e4)
+		return
+	}
+	// Invert lower-triangular Cholesky factor L_chol: column k stored at work81Inv[k * 9 + i]
+	for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
+		val colOff = k * 9
+		for (i in 0 until k) work81Inv[colOff + i] = 0.0
+		for (i in k until BackgroundReferenceEstimator.NUM_IMUS) {
+			val iOff = i * 9
+			var rhs = if (i == k) 1.0 else 0.0
+			for (m in k until i) {
+				rhs -= work81L[iOff + m] * work81Inv[colOff + m]
+			}
+			work81Inv[colOff + i] = rhs / work81L[iOff + i]
+		}
+	}
+	for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
+		val p = slipRefNode(k, mode6T)
+		val kOff = k * 9
+		val pOff = p * 9
+		val iStart = if (k < p) k else p
+		var sumSq = 0.0
+		for (i in iStart until BackgroundReferenceEstimator.NUM_IMUS) {
+			val d = work81Inv[kOff + i] - work81Inv[pOff + i]
+			sumSq += d * d
+		}
+		outRelVar9[k] = sumSq
 	}
 }
 

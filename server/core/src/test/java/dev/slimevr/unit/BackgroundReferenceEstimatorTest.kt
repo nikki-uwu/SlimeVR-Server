@@ -12,6 +12,11 @@ import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.detectSlipsAndBumpsAndInflateQ
+import dev.slimevr.tracking.processor.ik.marginalRelVar9x9
+import dev.slimevr.tracking.processor.ik.marginalVar9x9
+import dev.slimevr.tracking.processor.ik.runFbPassesSingleSeg
+import dev.slimevr.tracking.processor.ik.slipRefNode
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -4641,5 +4646,260 @@ class BackgroundReferenceEstimatorTest {
 		val nanNs = baseNs + ((totalDurS + 1.0) * 1e9).toLong()
 		assertTrue(estVar.solveWindowSyncForReplay(nanNs, publishDelayS = 0.0), "NaN solveStrideS must sanitize cleanly")
 		assertTrue(estVar.getLastExitedTSecForTest().isFinite(), "lastExitedTSec must stay finite under NaN solveStrideS")
+	}
+
+	/**
+	 * Fix #3 Relative-to-Parent `z_fb` Slip Check: exact relative variance identity.
+	 * Invariant: `marginalRelVar9x9` matches `(e_k - e_p)^T (sym(L) + 1e-4 I)^-1 (e_k - e_p)` to `< 1e-6`
+	 * across both 9T and 6T, and stays tight under weak room-anchor precision.
+	 * Tier 1 (pure logic, parallel-safe, zero shared state; 1 core, < 16 MB RAM).
+	 */
+	@Test
+	fun testRelativeVarianceIdentityAndWeakAnchorInvariance() {
+		val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
+		val workA = DoubleArray(81)
+		val workL = DoubleArray(81)
+		val workInv = DoubleArray(81)
+		val scratch9 = DoubleArray(9)
+		val outRel = DoubleArray(9)
+		val outAbs = DoubleArray(9)
+
+		// Deterministic pseudo-random dense SPD matrix with mild asymmetry
+		val rng = java.util.Random(20261208L)
+		val r = DoubleArray(81) { rng.nextGaussian() }
+		val lDense = DoubleArray(81)
+		for (i in 0 until 9) {
+			for (j in 0 until 9) {
+				var s = if (i == j) 2.5 else 0.0
+				for (k in 0 until 9) s += r[k * 9 + i] * r[k * 9 + j]
+				lDense[i * 9 + j] = s + 1e-6 * (rng.nextGaussian() - 0.5)
+			}
+		}
+
+		fun exactRelVarRef(lArr: DoubleArray, k: Int, p: Int): Double {
+			val aSym = DoubleArray(81)
+			for (i in 0 until 9) {
+				for (j in 0 until 9) {
+					aSym[i * 9 + j] = 0.5 * (lArr[i * 9 + j] + lArr[j * 9 + i])
+				}
+				aSym[i * 9 + i] += 1e-4
+			}
+			val rhs = DoubleArray(9)
+			rhs[k] = 1.0
+			rhs[p] = -1.0
+			val sol = DoubleArray(9)
+			val chol = DoubleArray(81)
+			assertTrue(IkMath.solveSpdCholeskyInPlace(9, aSym, rhs, sol, chol))
+			return sol[k] - sol[p]
+		}
+
+		for (mode6T in booleanArrayOf(false, true)) {
+			est.marginalRelVar9x9(lDense, 0, mode6T, outRel, workA, workL, workInv, scratch9)
+			for (k in 0 until 9) {
+				val p = slipRefNode(k, mode6T)
+				val ref = exactRelVarRef(lDense, k, p)
+				assertTrue(abs(outRel[k] - ref) < 1e-6, "mode6T=$mode6T k=$k got=${outRel[k]} ref=$ref")
+				assertTrue(outRel[k] >= 0.0, "relative variance must be non-negative")
+			}
+
+			// Weak room anchor on CHEST(2) + strong internal edges
+			val lChain = DoubleArray(81)
+			lChain[2 * 9 + 2] += 1.0
+			val activeEdges = if (mode6T) intArrayOf(2, 3, 4, 5, 8) else intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8)
+			for (e in activeEdges) {
+				val u = BackgroundReferenceEstimator.EDGE_PARENT[e]
+				val v = BackgroundReferenceEstimator.EDGE_CHILD[e]
+				lChain[u * 9 + u] += 200.0
+				lChain[v * 9 + v] += 200.0
+				lChain[u * 9 + v] -= 200.0
+				lChain[v * 9 + u] -= 200.0
+			}
+			est.marginalRelVar9x9(lChain, 0, mode6T, outRel, workA, workL, workInv, scratch9)
+			est.marginalVar9x9(lChain, 0, outAbs, workA, workL, scratch9)
+			val activeSlots = if (mode6T) intArrayOf(0, 2, 3, 4, 5, 6) else intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8)
+			for (k in activeSlots) {
+				val p = slipRefNode(k, mode6T)
+				val ref = exactRelVarRef(lChain, k, p)
+				assertTrue(abs(outRel[k] - ref) < 1e-6, "chain mode6T=$mode6T k=$k got=${outRel[k]} ref=$ref")
+				assertTrue(outAbs[k] > 0.5, "expected large absolute var under weak anchor, got ${outAbs[k]}")
+				assertTrue(outRel[k] < 0.02, "expected tight relative var, got ${outRel[k]}")
+			}
+		}
+	}
+
+	/**
+	 * Fix #3 Relative-to-Parent `z_fb` Slip Check: common-mode swing immunity & strict single-tracker attribution.
+	 * Invariant:
+	 *  - Common-mode `-12 deg` HMD->CHEST swing applied rigidly across all body trackers yields `slipCount == 0`
+	 *    in both 6T and 9T (smoother grid + end-to-end synthetic rig).
+	 *  - Single-tracker `+18 deg` slip on CHEST(2), HIP(0), R_TH(4), L_SH(5) (both with `0 deg` and `-12 deg`
+	 *    common-mode swing) sets `segSlipFound[k] == true` strictly on the slipped tracker (`0` collateral triggers).
+	 *  - Wrap-around (`+/-180 deg`) attribution and `step_persist_rel` transient veto match Python 1-to-1.
+	 * Tier 1 (pure logic, parallel-safe, zero shared state; <= 6 worker threads, < 64 MB RAM).
+	 */
+	@Test
+	fun testRelativeSlipCheckCommonModeImmunityAndStrictSingleTrackerBlame() {
+		fun runSmootherGridCase(
+			mode6T: Boolean,
+			commonDeg: Double,
+			slipSlot: Int = -1,
+			slipDeg: Double = 0.0,
+			transientRevertKnots: Int = 0,
+			baseDeg: Double = 0.0,
+		): Pair<Int, BooleanArray> {
+			val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			val a = est.prepareArenaForTest(useAppliedArmState = false)
+			val mLen = 120
+			val stepKnot = 60
+			a.segValid[0] = true
+			a.segGridOff[0] = 0
+			a.segGridLen[0] = mLen
+			a.segTSess0[0] = 0.0
+			a.segRc[0] = 0
+			a.segRstType[0] = BackgroundReferenceEstimator.ResetType.START.code
+			a.segAtRcStart[0] = false
+			a.segSlipFound.fill(false)
+
+			val activeSlots = if (mode6T) intArrayOf(0, 2, 3, 4, 5, 6) else intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8)
+			val activeEdges = if (mode6T) intArrayOf(2, 3, 4, 5, 8) else intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8)
+			val qStep = BackgroundReferenceEstimator.Q_ACT_VAR * BackgroundReferenceEstimator.GRID_STEP_S
+
+			for (lm in 0 until mLen) {
+				a.gridTG[lm] = (0.5 + lm) * BackgroundReferenceEstimator.GRID_STEP_S
+				val wo = lm * BackgroundReferenceEstimator.GRID_LOCW_STRIDE
+				for (i in 0 until BackgroundReferenceEstimator.GRID_LOCW_STRIDE) a.gridLocW[wo + i] = 0.0
+				a.gridLocW[wo] = 120.0
+				for (e in activeEdges) a.gridLocW[wo + 1 + e] = 180.0
+				val bo = lm * BackgroundReferenceEstimator.GRID_BYTE_STRIDE
+				for (i in 0 until BackgroundReferenceEstimator.GRID_BYTE_STRIDE) a.gridByte[bo + i] = 0
+				a.gridByte[bo + BackgroundReferenceEstimator.GB_WIN_ACT] = 1
+				for (k in activeSlots) a.gridByte[bo + BackgroundReferenceEstimator.GB_OBSLOC + k] = 1
+				val vo = lm * BackgroundReferenceEstimator.GRID_VEC64_STRIDE
+				val inStep = lm >= stepKnot && (transientRevertKnots <= 0 || lm < stepKnot + transientRevertKnots)
+				for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
+					a.gridVec64[vo + BackgroundReferenceEstimator.GV_QDIAG + k] = qStep
+					var deg = baseDeg
+					if (inStep) {
+						deg += commonDeg
+						if (k == slipSlot) deg += slipDeg
+					}
+					a.gridVec64[vo + BackgroundReferenceEstimator.GV_THLOC + k] = IkMath.wrapRad(deg * DEG)
+				}
+			}
+
+			est.runFbPassesSingleSeg(
+				a,
+				segIdx = 0,
+				isResetAnchor = false,
+				useYawPrior = false,
+				saveDiag = true,
+				captureExitPrior = false,
+				tNextStartSess = 1e9,
+				mode6T = mode6T,
+			)
+			val packed = est.detectSlipsAndBumpsAndInflateQ(
+				a,
+				mOff = 0,
+				mLen = mLen,
+				calArmL = !mode6T,
+				calArmR = !mode6T,
+				mode6T = mode6T,
+			)
+			return (packed ushr 16) to a.segSlipFound.copyOf()
+		}
+
+		// 1. Common-mode -12 deg swing -> 0 slips in both 9T and 6T
+		for (mode6T in booleanArrayOf(false, true)) {
+			val (nSlips, slipMask) = runSmootherGridCase(mode6T = mode6T, commonDeg = -12.0)
+			assertEquals(0, nSlips, "mode6T=$mode6T: rigid -12 deg common-mode swing must produce 0 slips")
+			for (k in 0 until 9) assertFalse(slipMask[k], "mode6T=$mode6T: slot $k must not be flagged as slipped")
+		}
+
+		// 2. Single-tracker +18 deg slip on CHEST(2), HIP(0), R_TH(4), L_SH(5) with 0 deg and -12 deg common-mode
+		val slipSlots = intArrayOf(2, 0, 4, 5)
+		val commonLevels = doubleArrayOf(0.0, -12.0)
+		for (mode6T in booleanArrayOf(false, true)) {
+			for (commonDeg in commonLevels) {
+				for (slipSlot in slipSlots) {
+					val (nSlips, slipMask) = runSmootherGridCase(
+						mode6T = mode6T,
+						commonDeg = commonDeg,
+						slipSlot = slipSlot,
+						slipDeg = 18.0,
+					)
+					assertTrue(nSlips >= 1, "mode6T=$mode6T common=$commonDeg slot=$slipSlot: expected slip detection")
+					for (k in 0 until 9) {
+						assertEquals(
+							k == slipSlot,
+							slipMask[k],
+							"mode6T=$mode6T common=$commonDeg slot=$slipSlot: collateral mismatch at k=$k",
+						)
+					}
+				}
+			}
+		}
+
+		// 3. Wrap-around (+/-180 deg) attribution and step_persist_rel transient veto
+		val (nSlipsWrap, slipWrap) = runSmootherGridCase(
+			mode6T = false,
+			commonDeg = 0.0,
+			slipSlot = 4,
+			slipDeg = 18.0,
+			baseDeg = 172.0,
+		)
+		assertTrue(nSlipsWrap >= 1, "wrap-around +18 deg slip on R_TH must be detected")
+		for (k in 0 until 9) assertEquals(k == 4, slipWrap[k], "wrap-around mismatch at k=$k")
+
+		val (nSlipsTrans, slipTrans) = runSmootherGridCase(
+			mode6T = false,
+			commonDeg = 0.0,
+			slipSlot = 4,
+			slipDeg = 18.0,
+			transientRevertKnots = 4,
+		)
+		assertEquals(0, nSlipsTrans, "transient 2 s spike must be vetoed by step_persist_rel")
+		for (k in 0 until 9) assertFalse(slipTrans[k], "transient spike must not set segSlipFound[$k]")
+
+		// 4. End-to-end SyntheticRig full-pipeline check (parallelized deterministically by index):
+		//    common-mode -12 deg swing in 9T & 6T produces slipCount == 0
+		data class RigSpec(val mode6T: Boolean, val commonDeg: Double)
+		val rigSpecs = listOf(RigSpec(false, -12.0), RigSpec(true, -12.0))
+		val nWorkers = kotlin.math.min(rigSpecs.size, kotlin.math.max(1, Runtime.getRuntime().availableProcessors() - 2))
+		val pool = java.util.concurrent.Executors.newFixedThreadPool(nWorkers)
+		try {
+			val futures = rigSpecs.map { spec ->
+				pool.submit<Int> {
+					val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
+					est.runMountingPass = false
+					est.runArmFixB = false
+					est.warmStartEnabled = false
+					est.useCalDebias = false
+					val rig = SyntheticRig()
+					rig.rigidWaist6T = spec.mode6T
+					val baseNs = 1_000_000_000L
+					feedSyntheticDuration(
+						est, rig, tStartS = 0.0, durationS = 30.0, dtS = 0.02, mode = 0,
+						baseNs = baseNs, mode6T = spec.mode6T, hasLeftArm = !spec.mode6T, hasRightArm = !spec.mode6T,
+					)
+					for (k in 0 until 9) rig.psiDriftDeg[k] = spec.commonDeg
+					val endNs = feedSyntheticDuration(
+						est, rig, tStartS = 30.0, durationS = 30.0, dtS = 0.02, mode = 0,
+						baseNs = baseNs, mode6T = spec.mode6T, hasLeftArm = !spec.mode6T, hasRightArm = !spec.mode6T,
+					)
+					assertTrue(est.solveWindowSyncForReplay(endNs, publishDelayS = 0.0), "mode6T=${spec.mode6T} solve must succeed")
+					est.getLastDiagSummary().slipCount
+				}
+			}
+			for (i in rigSpecs.indices) {
+				val slipCount = futures[i].get()
+				assertEquals(
+					0,
+					slipCount,
+					"End-to-end SyntheticRig mode6T=${rigSpecs[i].mode6T} common-mode -12 deg swing must produce slipCount == 0",
+				)
+			}
+		} finally {
+			pool.shutdownNow()
+		}
 	}
 }
