@@ -1,4 +1,15 @@
 # SlimeVR Server
+
+<br>
+
+> **SHARK Edition by nikki**
+>
+> **Unofficial custom fork of SlimeVR Server integrating SHARK. Feel free to read the [SHARK repository](https://github.com/nikki-uwu/SHARK) for full details and documentation.**
+
+<br>
+
+---
+
 Server app for SlimeVR ecosystem
 
 Server orchestrates communication between multiple sensors and integrations, like SteamVR.
