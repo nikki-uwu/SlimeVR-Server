@@ -124,6 +124,12 @@ export interface CalibrationProposal {
   armSummary?: string;
   floorMismatchDetected?: boolean;
   estimatedFloorOffsetCm?: number;
+  swapDetected?: boolean;
+  swapCount?: number;
+  swapSnrLr?: number;
+  swapLrConfident?: boolean;
+  defaultApplySwaps?: boolean;
+  swapCandidates?: SwapCandidateView[];
   diffs: OffsetDiff[];
   proposedMeters: Record<string, number>;
 }
@@ -168,6 +174,12 @@ export interface MountingResult {
   skippedParts: string[];
   mermaidRefined: boolean;
   summary: string;
+  swapDetected?: boolean;
+  swapCount?: number;
+  swapSnrLr?: number;
+  swapLrConfident?: boolean;
+  defaultApplySwaps?: boolean;
+  swapCandidates?: SwapCandidateView[];
 }
 
 export interface MountingStatus extends SavedRecordingMeta {
@@ -309,7 +321,7 @@ export interface IkStatusSnapshot {
 export type IkConfigPatch = Partial<IkConfigView>;
 export type ProportionsAction = 'start' | 'stop' | 'cancel' | 'apply' | 'dismiss';
 export type RecorderAction = 'start' | 'stop';
-export type MountingAction = 'start' | 'stop' | 'cancel';
+export type MountingAction = 'start' | 'stop' | 'cancel' | 'apply';
 export type FirstTimeSetupAction = 'start' | 'stop' | 'cancel' | 'apply';
 export type AlertDismissTarget = 'shift' | 'swap' | 'all';
 
@@ -636,10 +648,17 @@ export function useSmartTracking() {
   }, []);
 
   const proportionsAction = useCallback(
-    async (action: ProportionsAction, applyMounting?: boolean) => {
+    async (
+      action: ProportionsAction,
+      applyMounting?: boolean,
+      applySwaps?: boolean
+    ) => {
       const payload: Record<string, unknown> = { action };
       if (applyMounting !== undefined) {
         payload.applyMounting = applyMounting;
+      }
+      if (applySwaps !== undefined) {
+        payload.applySwaps = applySwaps;
       }
       return postSideband('/api/ik/proportions/calibrate', payload);
     },
@@ -650,12 +669,26 @@ export function useSmartTracking() {
     return postSideband('/api/ik/recorder', { action });
   }, []);
 
-  const mountingAction = useCallback(async (action: MountingAction) => {
-    return postSideband('/api/ik/mounting', { action });
-  }, []);
+  const mountingAction = useCallback(
+    async (action: MountingAction, applySwaps?: boolean) => {
+      const payload: Record<string, unknown> = { action };
+      if (applySwaps !== undefined) {
+        payload.applySwaps = applySwaps;
+      }
+      return postSideband('/api/ik/mounting', payload);
+    },
+    []
+  );
 
   const startAutoMount = useCallback(() => mountingAction('start'), [mountingAction]);
-  const stopAutoMount = useCallback(() => mountingAction('stop'), [mountingAction]);
+  const stopAutoMount = useCallback(
+    (applySwaps?: boolean) => mountingAction('stop', applySwaps),
+    [mountingAction]
+  );
+  const applyAutoMountSwaps = useCallback(
+    (applySwaps: boolean) => mountingAction('apply', applySwaps),
+    [mountingAction]
+  );
   const cancelAutoMount = useCallback(() => mountingAction('cancel'), [mountingAction]);
 
   const setupAction = useCallback(
@@ -697,6 +730,7 @@ export function useSmartTracking() {
     recorderAction,
     startAutoMount,
     stopAutoMount,
+    applyAutoMountSwaps,
     cancelAutoMount,
     setupAction,
     dismissAlert,

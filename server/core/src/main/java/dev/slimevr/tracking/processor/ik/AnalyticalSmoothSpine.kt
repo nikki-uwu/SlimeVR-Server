@@ -459,6 +459,17 @@ class AnalyticalSmoothSpine(
 		return latestDeltasRad
 	}
 
+	private fun live(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
+	private fun holdInactive() {
+		if (isActive || wSm != 0.0 || lastUpdateNs != 0L || hasHmdMotionAnchor) {
+			reset()
+		} else {
+			isActive = false
+			didModifyBonesLastTick = false
+		}
+	}
+
 	/**
 	 * Live 200+ Hz update called from `HumanSkeleton.updatePose()` right after `updateBones()`
 	 * and BEFORE `updateComputedTrackers()` (only when `!pauseTracking`).
@@ -466,20 +477,30 @@ class AnalyticalSmoothSpine(
 	fun update(nowNs: Long = System.nanoTime()) {
 		didModifyBonesLastTick = false
 		val skel = skeleton ?: return
-		if (!enabled || pausedForAutoBone || skel.getPauseTracking() || skel.ikHeadingManager.hmdRecenterGuard.isHmdLost) {
+		if (!enabled || pausedForAutoBone || skel.getPauseTracking()) {
 			isActive = false
 			return
 		}
+		val hmdGuard = skel.ikHeadingManager.hmdRecenterGuard
+		if (hmdGuard.isHmdLost || hmdGuard.isStabilizing) {
+			holdInactive()
+			return
+		}
 
-		val head = skel.headTracker
-		val pelvis = skel.hipTracker ?: skel.waistTracker
-		val hasWaistTracker = (skel.waistTracker != null)
-		val waist = skel.waistTracker ?: pelvis
-		val chest = skel.chestTracker ?: skel.upperChestTracker
-		val lTh = skel.leftUpperLegTracker
-		val rTh = skel.rightUpperLegTracker
-		val lSh = skel.leftLowerLegTracker
-		val rSh = skel.rightLowerLegTracker
+		val head = live(skel.headTracker)
+		val hipLive = live(skel.hipTracker)
+		val waistLive = live(skel.waistTracker)
+		val chestLive = live(skel.chestTracker)
+		val upperChestLive = live(skel.upperChestTracker)
+		val neckLive = live(skel.neckTracker)
+		val pelvis = hipLive ?: waistLive
+		val hasSeparateWaist = (hipLive != null && waistLive != null)
+		val waist = waistLive ?: pelvis
+		val chest = chestLive ?: upperChestLive
+		val lTh = live(skel.leftUpperLegTracker)
+		val rTh = live(skel.rightUpperLegTracker)
+		val lSh = live(skel.leftLowerLegTracker)
+		val rSh = live(skel.rightLowerLegTracker)
 
 		if (head == null ||
 			!head.hasPosition ||
@@ -492,7 +513,7 @@ class AnalyticalSmoothSpine(
 			lSh == null ||
 			rSh == null
 		) {
-			isActive = false
+			holdInactive()
 			return
 		}
 
@@ -510,7 +531,6 @@ class AnalyticalSmoothSpine(
 			latestDeltasRad.fill(0f)
 			return
 		}
-		val hasSeparateWaist = (skel.hipTracker != null && skel.waistTracker != null)
 		val waistSlot = if (hasSeparateWaist) 1 else 0
 		val allSlotsValid = packImu7Rot(0, pelvis, ah, om, 0, pg, 0, qHpYawScratch4) &&
 			packImu7Rot(1, waist, ah, om, waistSlot, pg, waistSlot, null) &&
@@ -612,7 +632,7 @@ class AnalyticalSmoothSpine(
 		val qWakx: Double
 		val qWaky: Double
 		val qWakz: Double
-		if (hasWaistTracker) {
+		if (hasSeparateWaist) {
 			normQuat(
 				qWaW,
 				qWaX,
@@ -642,8 +662,8 @@ class AnalyticalSmoothSpine(
 
 		solveM2cTangents(wC, qWakw, qWakx, qWaky, qWakz)
 
-		val hasDedicatedNeck = (skel.neckTracker != null)
-		val hasDedicatedUpperChest = (skel.upperChestTracker != null && skel.chestTracker != null)
+		val hasDedicatedNeck = (neckLive != null)
+		val hasDedicatedUpperChest = (upperChestLive != null && chestLive != null)
 
 		if (!hasDedicatedNeck) {
 			solveBoneTargetAndDelta(

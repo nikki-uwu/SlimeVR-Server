@@ -22,6 +22,7 @@ export function PhysicsProportionsModal({
   const { sendRPCPacket } = useWebsocketAPI();
   const [busy, setBusy] = useState(false);
   const [applyMounting, setApplyMounting] = useState(true);
+  const [applySwaps, setApplySwaps] = useState(false);
   const prevCaptureStateRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
@@ -36,19 +37,30 @@ export function PhysicsProportionsModal({
   const captureState = status?.proportions.captureState ?? 'IDLE';
   const proposal = status?.proportions.proposal ?? null;
   const mountAvail = Boolean(proposal?.mountingAvailable);
+  const swapCandidates = proposal?.swapCandidates ?? [];
+  const hasSwaps = Boolean(proposal?.swapDetected || swapCandidates.length > 0);
+  const defaultApplySwaps = Boolean(proposal?.defaultApplySwaps);
 
-  // Sync applyMounting on entry to SOLVED (including 5:00 SSE auto-stop)
+  // Sync applyMounting & applySwaps on entry to SOLVED (including 5:00 SSE auto-stop)
   useEffect(() => {
     if (!hasStatus) return;
     if (captureState === 'SOLVED') {
       if (proposal && prevCaptureStateRef.current !== 'SOLVED') {
         setApplyMounting(mountAvail);
+        setApplySwaps(hasSwaps && defaultApplySwaps);
         prevCaptureStateRef.current = 'SOLVED';
       }
     } else {
       prevCaptureStateRef.current = captureState;
     }
-  }, [hasStatus, captureState, proposal, mountAvail]);
+  }, [
+    hasStatus,
+    captureState,
+    proposal,
+    mountAvail,
+    hasSwaps,
+    defaultApplySwaps,
+  ]);
 
   if (!status) return null;
 
@@ -66,7 +78,8 @@ export function PhysicsProportionsModal({
     try {
       if (action === 'apply') {
         const mountOpt = mountAvail && applyMounting;
-        await proportionsAction('apply', mountOpt);
+        const swapOpt = hasSwaps && applySwaps;
+        await proportionsAction('apply', mountOpt, swapOpt);
         if (!mountedRef.current) return;
         sendRPCPacket(
           RpcMessage.SkeletonConfigRequest,
@@ -77,8 +90,14 @@ export function PhysicsProportionsModal({
         const next = await proportionsAction(action);
         if (!mountedRef.current) return;
         if (action === 'stop') {
-          setApplyMounting(
-            Boolean(next?.proportions?.proposal?.mountingAvailable ?? true)
+          const nextProp = next?.proportions?.proposal;
+          setApplyMounting(Boolean(nextProp?.mountingAvailable ?? true));
+          const nextHasSwaps = Boolean(
+            nextProp?.swapDetected ||
+            (nextProp?.swapCandidates?.length ?? 0) > 0
+          );
+          setApplySwaps(
+            nextHasSwaps && Boolean(nextProp?.defaultApplySwaps ?? false)
           );
         }
       }
@@ -229,6 +248,40 @@ export function PhysicsProportionsModal({
                 <Typography color="secondary">
                   {`Floor-height offset detected (${(proposal.estimatedFloorOffsetCm ?? 0) >= 0 ? '+' : ''}${(proposal.estimatedFloorOffsetCm ?? 0).toFixed(1)} cm) - ignored cleanly so leg/torso lengths stayed immune.`}
                 </Typography>
+              </div>
+            )}
+
+            {hasSwaps && (
+              <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-60 rounded-md p-3 flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Typography bold>
+                    {`Swap Detected (${swapCandidates.length})`}
+                  </Typography>
+                  <Typography color="secondary">
+                    {`SNR_LR ${fmtNum(proposal.swapSnrLr, 1)} (${proposal.swapLrConfident ? 'Confident' : 'Low turn'})`}
+                  </Typography>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {swapCandidates.map((cand, idx) => (
+                    <div
+                      key={`${cand.roleA}-${cand.roleB}-${idx}`}
+                      className="bg-background-70 rounded px-2.5 py-1 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <Typography bold>{cand.label}</Typography>
+                      <Typography color="secondary">{cand.reason}</Typography>
+                    </div>
+                  ))}
+                </div>
+                <CheckboxInternal
+                  name="smartTracking.proportionsApplySwaps"
+                  variant="checkbox"
+                  outlined
+                  color="secondary"
+                  checked={applySwaps}
+                  disabled={busy}
+                  label="Fix detected tracker swaps (uncheck to ignore)"
+                  onChange={(e) => setApplySwaps(e.currentTarget.checked)}
+                />
               </div>
             )}
 

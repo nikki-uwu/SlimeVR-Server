@@ -396,8 +396,9 @@ class IkSidebandServer @JvmOverloads constructor(
 				return
 			}
 			val applyMounting = optBool(body, "applyMounting") ?: true
+			val applySwaps = optBool(body, "applySwaps") ?: false
 			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
-				managerProvider().handleProportionsAction(action, applyMounting)
+				managerProvider().handleProportionsAction(action, applyMounting, applySwaps)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
@@ -440,14 +441,15 @@ class IkSidebandServer @JvmOverloads constructor(
 			}
 			val body = readBodyJson(ex)
 			val action = optText(body, "action")?.lowercase() ?: ""
-			if (action != "start" && action != "stop" && action != "cancel") {
-				sendError(ex, 400, "Invalid action (expected start|stop|cancel)")
+			if (action != "start" && action != "stop" && action != "cancel" && action != "apply") {
+				sendError(ex, 400, "Invalid action (expected start|stop|cancel|apply)")
 				return
 			}
+			val applySwaps = optBool(body, "applySwaps") ?: false
 			// Precondition: production callers provide a VRServer pose-thread taskDispatcher so
 			// handleMountingAction / onMountingReset never races ingestFromSkeleton.
 			val snap = runOnServerThread(calibrationDispatchTimeoutMs) {
-				managerProvider().handleMountingAction(action)
+				managerProvider().handleMountingAction(action, applySwaps)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {

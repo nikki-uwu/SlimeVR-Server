@@ -56,6 +56,7 @@ export function SmartTrackingBar() {
     recorderAction,
     startAutoMount,
     stopAutoMount,
+    applyAutoMountSwaps,
     cancelAutoMount,
   } = useSmartTracking();
 
@@ -291,6 +292,15 @@ export function SmartTrackingBar() {
     setBusyKey('mounting');
     try {
       await cancelAutoMount();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAutoMountSwaps = async (applySwaps: boolean) => {
+    setBusyKey('mounting');
+    try {
+      await applyAutoMountSwaps(applySwaps);
     } finally {
       setBusyKey(null);
     }
@@ -623,6 +633,43 @@ export function SmartTrackingBar() {
             bytes={mounting.savedRecordingBytes}
             autoStoppedAtLimit={mounting.autoStoppedAtLimit}
           />
+          {(mounting.lastResult.swapDetected ||
+            (mounting.lastResult.swapCandidates?.length ?? 0) > 0) && (
+            <div className="mt-1 bg-status-warning bg-opacity-15 border border-status-warning border-opacity-60 rounded-md px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col min-w-0">
+                <Typography bold>
+                  {`Swap Detected: ${(mounting.lastResult.swapCandidates ?? []).map((c) => c.label).join(', ')}`}
+                </Typography>
+                <Typography color="secondary">
+                  {mounting.lastResult.defaultApplySwaps
+                    ? 'Apply to fix tracker role assignments and remount.'
+                    : 'Low turn confidence - verify before applying or ignore.'}
+                </Typography>
+              </div>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <Button
+                  variant={
+                    mounting.lastResult.defaultApplySwaps
+                      ? 'primary'
+                      : 'secondary'
+                  }
+                  className="py-1 px-2.5"
+                  disabled={busyKey === 'mounting'}
+                  onClick={() => handleAutoMountSwaps(true)}
+                >
+                  Apply Swap
+                </Button>
+                <Button
+                  variant="tertiary"
+                  className="py-1 px-2.5"
+                  disabled={busyKey === 'mounting'}
+                  onClick={() => handleAutoMountSwaps(false)}
+                >
+                  Ignore
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

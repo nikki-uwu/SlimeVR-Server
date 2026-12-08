@@ -1208,6 +1208,7 @@ class AnalyticalSmoothSpineTest {
 				if (!inSeed && !inBend && !inFloorRise) continue
 				if (prevSec > 0.0 && (tSec - prevSec) > 0.5) {
 					skel214.analyticalSpine.reset()
+					skel214.ikHeadingManager.hmdRecenterGuard.reset()
 				}
 				prevSec = tSec
 

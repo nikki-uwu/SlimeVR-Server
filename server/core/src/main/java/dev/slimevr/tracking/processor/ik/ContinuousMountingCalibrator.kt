@@ -64,6 +64,12 @@ class ContinuousMountingCalibrator {
 		val skippedParts: List<String>,
 		val mermaidRefined: Boolean,
 		val summary: String,
+		val swapDetected: Boolean = false,
+		val swapCount: Int = 0,
+		val swapSnrLr: Double = 0.0,
+		val swapLrConfident: Boolean = false,
+		val defaultApplySwaps: Boolean = false,
+		val swapCandidates: List<SwapCandidate> = emptyList(),
 	)
 
 	data class MountingSnapshot(
@@ -115,6 +121,9 @@ class ContinuousMountingCalibrator {
 		val accelPolarityFaults: List<PhysicsProportionsCalibrator.AccelPolarityDiagnostic> = emptyList(),
 		val rawSlotForCanonical: IntArray = IntArray(MAX_SLOTS) { it },
 		val stanceDyRad: DoubleArray? = null,
+		val swapSnrLr: Double = 0.0,
+		val swapLrConfident: Boolean = false,
+		val defaultApplySwaps: Boolean = false,
 	)
 
 	companion object {
@@ -360,6 +369,84 @@ class ContinuousMountingCalibrator {
 				}
 			}
 			return if (filtered.isEmpty()) null else filtered
+		}
+
+		@JvmStatic
+		@JvmOverloads
+		fun buildAllowKeepMask(
+			rawSlotForCanonical: IntArray,
+			@Suppress("UNUSED_PARAMETER") rolesSwappedToCanonical: Boolean = false,
+			accelPolarityQuarantinedMask: Int = 0,
+		): BooleanArray = BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
+			val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
+			val childUnmoved = ed.child in rawSlotForCanonical.indices && rawSlotForCanonical[ed.child] == ed.child
+			val parentUnmoved = ed.parent < 0 || (ed.parent in rawSlotForCanonical.indices && rawSlotForCanonical[ed.parent] == ed.parent)
+			val childClean = (accelPolarityQuarantinedMask and (1 shl ed.child)) == 0
+			val parentClean = ed.parent < 0 || (accelPolarityQuarantinedMask and (1 shl ed.parent)) == 0
+			childUnmoved && parentUnmoved && childClean && parentClean
+		}
+
+		private val DEFAULT_POS_11 = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+			TrackerPosition.LEFT_FOOT,
+			TrackerPosition.RIGHT_FOOT,
+		)
+
+		@JvmStatic
+		@JvmOverloads
+		fun applyCanonicalRolePermutationToSkeleton(
+			skeleton: HumanSkeleton,
+			rawSlotForCanonical: IntArray,
+			maxSlots: Int = MAX_SLOTS,
+		): Boolean {
+			val lim = min(min(maxSlots, MAX_SLOTS), rawSlotForCanonical.size)
+			val trackers11 = arrayOfNulls<Tracker>(MAX_SLOTS).also { fillSkeletonTrackers11(skeleton, it) }
+			val origPos = Array<TrackerPosition?>(MAX_SLOTS) { k -> trackers11[k]?.trackerPosition }
+			val seenRaw = BooleanArray(MAX_SLOTS)
+			var anyDiff = false
+			for (c in 0 until lim) {
+				val r = rawSlotForCanonical[c]
+				if (r !in 0 until MAX_SLOTS) continue
+				if (trackers11[r] == null) continue
+				if (seenRaw[r]) return false
+				seenRaw[r] = true
+				if (r != c) anyDiff = true
+			}
+			if (!anyDiff) return false
+			val modified = ArrayList<Tracker>(lim)
+			for (c in 0 until lim) {
+				val r = rawSlotForCanonical[c]
+				if (r !in 0 until MAX_SLOTS || r == c) continue
+				val tr = trackers11[r] ?: continue
+				tr.trackerPosition = origPos[c] ?: DEFAULT_POS_11[c]
+				modified.add(tr)
+			}
+			if (modified.isEmpty()) return false
+			val srv = skeleton.humanPoseManager.server
+			val fb = skeleton.highRateRecorder.fallbackTrackersOverride
+			val syncList = srv?.allTrackers
+				?: fb
+				?: FirstTimeSetupCalibrator.collectAllTrackersForSync(skeleton, modified)
+			skeleton.setTrackersFromList(syncList)
+			if (srv != null) {
+				for (i in 0 until modified.size) {
+					val tr = modified[i]
+					srv.humanPoseManager.trackerUpdated(tr)
+					srv.configManager.vrConfig.writeTrackerConfig(tr)
+				}
+				srv.refreshTrackersDriftCompensationEnabled()
+				srv.configManager.saveConfig()
+				srv.updateSkeletonModel()
+			}
+			return true
 		}
 
 		private fun applyFootMountingToTrackers11(
@@ -716,12 +803,22 @@ class ContinuousMountingCalibrator {
 				)
 			}
 
+			val swCands = res.swapCandidates
+			val swSnr = res.swapSnrLr
+			val swLrc = res.swapLrConfident
+			val swDef = BlindTrackerAutoId.defaultApplySwapsForCandidates(swCands, swSnr, hasUnassigned = false)
 			val mntResult = MountingResult(
 				appliedCount = appliedCount,
 				totalCount = totalCount,
 				skippedParts = skippedParts,
 				mermaidRefined = res.mermaidRefined,
 				summary = summary,
+				swapDetected = swCands.isNotEmpty(),
+				swapCount = swCands.size,
+				swapSnrLr = swSnr,
+				swapLrConfident = swLrc,
+				defaultApplySwaps = swDef,
+				swapCandidates = swCands,
 			)
 			return SolveOutcome(
 				valid = valid,
@@ -744,11 +841,14 @@ class ContinuousMountingCalibrator {
 				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
 				mountSigmaDeg = DoubleArray(NUM_TRACKERS) { res.mountSigmaDeg[it] },
 				mountGamma = DoubleArray(NUM_TRACKERS) { res.mountGamma[it] },
-				swapCandidates = res.swapCandidates,
+				swapCandidates = swCands,
 				verifiedRoleSlots = res.predictedSlots.toList(),
 				accelPolarityFaults = polarityDiagnostics,
 				rawSlotForCanonical = res.rawSlotForCanonical.copyOf(MAX_SLOTS),
 				stanceDyRad = DoubleArray(NUM_TRACKERS) { res.stanceDyRad[it] },
+				swapSnrLr = swSnr,
+				swapLrConfident = swLrc,
+				defaultApplySwaps = swDef,
 			)
 		}
 
@@ -994,6 +1094,7 @@ class ContinuousMountingCalibrator {
 		private set
 
 	private var lastOutcome: SolveOutcome? = null
+	private var lastCanonicalOutcome: SolveOutcome? = null
 
 	val bufferedFrameCount: Int
 		get() = capBuf.count + standCount
@@ -1055,12 +1156,14 @@ class ContinuousMountingCalibrator {
 	fun clearLastResult() {
 		lastResult = null
 		lastOutcome = null
+		lastCanonicalOutcome = null
 	}
 
 	@Synchronized
 	fun syncAppliedResult(result: MountingResult) {
 		lastResult = result
 		lastOutcome = null
+		lastCanonicalOutcome = null
 	}
 
 	@Synchronized
@@ -1070,6 +1173,7 @@ class ContinuousMountingCalibrator {
 		capBuf.ensureAllocated()
 		lastResult = null
 		lastOutcome = null
+		lastCanonicalOutcome = null
 		state = State.SETTLING
 		startNs = nowNs
 		standingStartNs = 0L
@@ -1097,6 +1201,7 @@ class ContinuousMountingCalibrator {
 		standLocked = false
 		lastElapsedSec = 0.0
 		lastOutcome = null
+		lastCanonicalOutcome = null
 		slotIsImuFlags.fill(true)
 		slotHasAccelFlags.fill(true)
 		slotAllowMountingFlags.fill(true)
@@ -2194,11 +2299,40 @@ class ContinuousMountingCalibrator {
 	 * and applies the exact 1-click continuous mounting + upright stand reset directly to each
 	 * confident tracker (including `8T` feet) on [skeleton] without changing any bone length.
 	 */
+	private fun mergeOtpeWarmStart(
+		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+		skeleton: HumanSkeleton,
+		outcome: SolveOutcome,
+		warmStart: Map<String, DoubleArray>?,
+		rolesSwappedToCanonical: Boolean,
+	) {
+		if (trackerPositionEstimator == null || (warmStart == null && outcome.solvedStrapGamma == null)) return
+		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
+		val keepMask = buildAllowKeepMask(
+			rawSlotForCanonical = outcome.rawSlotForCanonical,
+			rolesSwappedToCanonical = rolesSwappedToCanonical,
+			accelPolarityQuarantinedMask = outcome.accelPolarityQuarantinedMask,
+		)
+		val gam = outcome.solvedStrapGamma
+		if (gam != null) {
+			trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+				savedOffsets = warmStart,
+				strapGamma = gam,
+				skeleton = skeleton,
+				allowKeepMask = keepMask,
+			)
+		} else if (warmStart != null) {
+			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+		}
+	}
+
 	@Synchronized
 	@JvmOverloads
 	fun stopAndApply(
 		skeleton: HumanSkeleton,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
+		applySwaps: Boolean = false,
 	): SolveOutcome {
 		if (state == State.IDLE) {
 			return lastOutcome ?: makeInvalidOutcome(lastResult ?: MountingResult(0, 0, emptyList(), false, "Auto-Mount is not active"))
@@ -2270,47 +2404,106 @@ class ContinuousMountingCalibrator {
 			return outcome
 		}
 
+		lastCanonicalOutcome = outcome
+		val didSwap = applySwaps &&
+			outcome.swapCandidates.isNotEmpty() &&
+			applyCanonicalRolePermutationToSkeleton(skeleton, outcome.rawSlotForCanonical)
 		val actuallyApplied = applyOutcomeToSkeleton(
 			outcome = outcome,
 			skeleton = skeleton,
 			resetSource = "ContinuousAutoMount",
-			rolesSwappedToCanonical = false,
+			rolesSwappedToCanonical = didSwap,
 		)
-		val warmStart = filterStrapWarmStartForUnswapped(
-			outcome.solvedStrapWarmStart,
-			outcome.rawSlotForCanonical,
-		)
-		if (trackerPositionEstimator != null && (warmStart != null || outcome.solvedStrapGamma != null)) {
-			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-			val rawArr = outcome.rawSlotForCanonical
-			val keepMask = BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
-				val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
-				val childOk = ed.child in rawArr.indices && rawArr[ed.child] == ed.child
-				val parentOk = ed.parent < 0 || (ed.parent in rawArr.indices && rawArr[ed.parent] == ed.parent)
-				childOk && parentOk
-			}
-			val gam = outcome.solvedStrapGamma
-			if (gam != null) {
-				trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
-					savedOffsets = warmStart,
-					strapGamma = gam,
-					skeleton = skeleton,
-					allowKeepMask = keepMask,
-				)
-			} else if (warmStart != null) {
-				trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-				trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
-			}
+		val warmStart = if (didSwap) {
+			outcome.solvedStrapWarmStart
+		} else {
+			filterStrapWarmStartForUnswapped(
+				outcome.solvedStrapWarmStart,
+				outcome.rawSlotForCanonical,
+			)
 		}
-		val appliedOutcome = if (warmStart !== outcome.solvedStrapWarmStart) {
+		mergeOtpeWarmStart(trackerPositionEstimator, skeleton, outcome, warmStart, didSwap)
+		val appliedOutcome = if (didSwap) {
+			val clearedRes = outcome.result.copy(
+				swapDetected = false,
+				swapCount = 0,
+				defaultApplySwaps = false,
+				swapCandidates = emptyList(),
+			)
+			lastResult = clearedRes
+			lastCanonicalOutcome = null
+			outcome.copy(
+				result = clearedRes,
+				swapCandidates = emptyList(),
+				defaultApplySwaps = false,
+				solvedStrapWarmStart = warmStart,
+			).also { lastOutcome = it }
+		} else if (warmStart !== outcome.solvedStrapWarmStart) {
 			outcome.copy(solvedStrapWarmStart = warmStart).also { lastOutcome = it }
 		} else {
 			outcome
 		}
 		LogManager.info(
-			"[ContinuousMount] ${appliedOutcome.result.summary} (actuallyApplied=$actuallyApplied, walkFwd=${appliedOutcome.walkFwdSamples}, mermaid=${appliedOutcome.mermaidRefined})",
+			"[ContinuousMount] ${appliedOutcome.result.summary} (actuallyApplied=$actuallyApplied, didSwap=$didSwap, walkFwd=${appliedOutcome.walkFwdSamples}, mermaid=${appliedOutcome.mermaidRefined})",
 		)
 		return appliedOutcome
+	}
+
+	@Synchronized
+	@JvmOverloads
+	fun applyLastOutcomeSwaps(
+		skeleton: HumanSkeleton,
+		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
+		applySwaps: Boolean = true,
+	): SolveOutcome? {
+		val canon = lastCanonicalOutcome ?: lastOutcome ?: return null
+		if (!canon.valid) return canon
+		if (!applySwaps) {
+			val clearedRes = canon.result.copy(
+				swapDetected = false,
+				swapCount = 0,
+				defaultApplySwaps = false,
+				swapCandidates = emptyList(),
+			)
+			val baseOut = lastOutcome ?: canon
+			val updated = baseOut.copy(
+				result = clearedRes,
+				swapCandidates = emptyList(),
+				defaultApplySwaps = false,
+			)
+			lastResult = clearedRes
+			lastOutcome = updated
+			lastCanonicalOutcome = null
+			return updated
+		}
+		if (canon.swapCandidates.isEmpty()) return null
+		val didSwap = applyCanonicalRolePermutationToSkeleton(skeleton, canon.rawSlotForCanonical)
+		if (!didSwap) return null
+		val actuallyApplied = applyOutcomeToSkeleton(
+			outcome = canon,
+			skeleton = skeleton,
+			resetSource = "ContinuousAutoMount",
+			rolesSwappedToCanonical = true,
+		)
+		val warmStart = canon.solvedStrapWarmStart
+		mergeOtpeWarmStart(trackerPositionEstimator, skeleton, canon, warmStart, true)
+		val clearedRes = canon.result.copy(
+			swapDetected = false,
+			swapCount = 0,
+			defaultApplySwaps = false,
+			swapCandidates = emptyList(),
+		)
+		val updated = canon.copy(
+			result = clearedRes,
+			swapCandidates = emptyList(),
+			defaultApplySwaps = false,
+			solvedStrapWarmStart = warmStart,
+		)
+		lastResult = clearedRes
+		lastOutcome = updated
+		lastCanonicalOutcome = null
+		LogManager.info("[ContinuousMount] Applied detected swaps & remounted (actuallyApplied=$actuallyApplied, didSwap=$didSwap)")
+		return updated
 	}
 
 	@Synchronized

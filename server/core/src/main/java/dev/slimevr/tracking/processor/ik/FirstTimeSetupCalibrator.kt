@@ -621,14 +621,17 @@ class FirstTimeSetupCalibrator {
 				)
 				lastSummary = summary
 
+				val origAssignedCanon = IntArray(kTotal) { bi ->
+					if (initialSlots[bi] >= 0) seedSlots[bi] else -1
+				}
 				pendingPropCal = propCal
 				pendingProp = prop
 				pendingBlindMode = true
 				pendingLrConfident = lrConf
 				pendingSwapCandidates = swapCands
-				pendingInitialCanonicalSlots = seedSlots
+				pendingInitialCanonicalSlots = origAssignedCanon
 				pendingPredictedSlots = predictedSlots
-				pendingRawSlotForCanonical = buildOrigSlotForCanonical(seedSlots, predictedSlots)
+				pendingRawSlotForCanonical = buildOrigSlotForCanonical(origAssignedCanon, predictedSlots)
 				lastError = null
 				captureState = SetupState.SOLVED
 				return snapshot(skeleton)
@@ -1042,17 +1045,17 @@ class FirstTimeSetupCalibrator {
 					val effGam = effectiveProp.solvedStrapGamma
 					lastAppliedStrapGamma = effGam?.copyOf()
 					if ((effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) || effGam != null) {
-						val keepMask = if (!needReSolve && keepAssignedUnswapped) {
-							val rawArr = pendingRawSlotForCanonical
-							BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
-								val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
-								val childOk = ed.child in rawArr.indices && rawArr[ed.child] == ed.child
-								val parentOk = ed.parent < 0 || (ed.parent in rawArr.indices && rawArr[ed.parent] == ed.parent)
-								childOk && parentOk
-							}
+						val qMask = effectiveProp.accelPolarityQuarantinedMask
+						val origForKeep = if (needReSolve) {
+							buildOrigSlotForCanonical(pendingInitialCanonicalSlots, targetSlots)
 						} else {
-							null
+							pendingRawSlotForCanonical
 						}
+						val keepMask = ContinuousMountingCalibrator.buildAllowKeepMask(
+							rawSlotForCanonical = origForKeep,
+							rolesSwappedToCanonical = rolesSwappedToCanonical,
+							accelPolarityQuarantinedMask = qMask,
+						)
 						if (effGam != null) {
 							trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 								savedOffsets = effectiveWarmStart,
@@ -1502,7 +1505,11 @@ class FirstTimeSetupCalibrator {
 			swapDetected = swapCandidates.isNotEmpty(),
 			snrLr = snrLr,
 			lrConfident = lrConfident,
-			defaultApplySwaps = (snrLr >= SNR_LR_CONFIDENT),
+			defaultApplySwaps = BlindTrackerAutoId.defaultApplySwapsForCandidates(
+				candidates = swapCandidates,
+				snrLr = snrLr,
+				hasUnassigned = unassignedMappings.isNotEmpty(),
+			),
 			swapCandidates = swapCandidates,
 			diffs = prop.diffs,
 		)

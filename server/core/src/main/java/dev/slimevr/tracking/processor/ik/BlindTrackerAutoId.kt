@@ -226,6 +226,43 @@ class BlindTrackerAutoId {
 			Topology.T9 -> SLOTS_9T.copyOf()
 		}
 
+		@JvmStatic
+		fun isLeftSlot(slot: Int): Boolean = slot == IkDefaults.IMU_L_THIGH ||
+			slot == IkDefaults.IMU_L_SHIN ||
+			slot == IkDefaults.IMU_L_UA ||
+			slot == UnifiedCalibrationSolver.SLOT_L_FOOT
+
+		@JvmStatic
+		fun isRightSlot(slot: Int): Boolean = slot == IkDefaults.IMU_R_THIGH ||
+			slot == IkDefaults.IMU_R_SHIN ||
+			slot == IkDefaults.IMU_R_UA ||
+			slot == UnifiedCalibrationSolver.SLOT_R_FOOT
+
+		@JvmStatic
+		fun hasLrMirrorSwap(candidates: List<SwapCandidate>): Boolean {
+			for (i in 0 until candidates.size) {
+				val c = candidates[i]
+				val aL = isLeftSlot(c.roleA)
+				val aR = isRightSlot(c.roleA)
+				val bL = isLeftSlot(c.roleB)
+				val bR = isRightSlot(c.roleB)
+				if ((aL && bR) || (aR && bL)) return true
+			}
+			return false
+		}
+
+		@JvmStatic
+		@JvmOverloads
+		fun defaultApplySwapsForCandidates(
+			candidates: List<SwapCandidate>,
+			snrLr: Double,
+			hasUnassigned: Boolean = false,
+		): Boolean {
+			if (hasUnassigned) return snrLr >= SNR_LR_CONFIDENT
+			if (candidates.isEmpty()) return false
+			return (snrLr >= SNR_LR_CONFIDENT) || !hasLrMirrorSwap(candidates)
+		}
+
 		/**
 		 * Reusable evaluation scratch workspace owned by [LiveSwapMonitor] under `evalLock`.
 		 *
@@ -252,6 +289,7 @@ class BlindTrackerAutoId {
 			var ivScratch = IntArray(0)
 			var idxBuf = IntArray(0)
 			var polBackupSlotA = FloatArray(0)
+			var polBackupSlotQ = FloatArray(0)
 
 			// Subsampled ns-length HMD and tracker arrays
 			var ts = DoubleArray(0)
@@ -355,6 +393,7 @@ class BlindTrackerAutoId {
 				if (ivScratch.size < cap) ivScratch = IntArray(cap)
 				if (idxBuf.size < cap) idxBuf = IntArray(cap)
 				if (polBackupSlotA.size < n3) polBackupSlotA = FloatArray(n3)
+				if (polBackupSlotQ.size < n3) polBackupSlotQ = FloatArray(n3)
 			}
 
 			fun ensureSubsampledHmd(ns: Int) {
@@ -2148,43 +2187,158 @@ class BlindTrackerAutoId {
 				(invAssigned[lthL] == bestAssign[lthL] && invAssigned[rthL] == bestAssign[rthL]) ||
 					(invAssigned[lthL] == bestAssign[rthL] && invAssigned[rthL] == bestAssign[lthL])
 				)
+			val sameShinPair = (
+				(invAssigned[lshL] == bestAssign[lshL] && invAssigned[rshL] == bestAssign[rshL]) ||
+					(invAssigned[lshL] == bestAssign[rshL] && invAssigned[rshL] == bestAssign[lshL])
+				)
 			val sameArmPair = hasArms &&
 				(
 					(invAssigned[luaL] == bestAssign[luaL] && invAssigned[ruaL] == bestAssign[ruaL]) ||
 						(invAssigned[luaL] == bestAssign[ruaL] && invAssigned[ruaL] == bestAssign[luaL])
 					)
 
-			val checkRoleA = IntArray(8)
-			val checkRoleB = IntArray(8)
+			// Decompose DFS permutation (invAssigned -> bestAssign) into disjoint cycles so cross-body
+			// 2-cycles (e.g. CHEST<->L_SH) are tested directly while >=3-cycles never emit bogus pairs.
+			val localToRole = IntArray(k) { -1 }
+			for (r in 0 until IkDefaults.NUM_IMUS) {
+				val rl = roleToLocal[r]
+				if (rl in 0 until k) localToRole[rl] = r
+			}
+			val bestRlForB = IntArray(k) { -1 }
+			for (rl in 0 until k) {
+				val b = bestAssign[rl]
+				if (b in 0 until k) bestRlForB[b] = rl
+			}
+			val permRl = IntArray(k) { rl ->
+				val b = invAssigned[rl]
+				if (b in 0 until k) bestRlForB[b] else -1
+			}
+			val inMultiCycle = BooleanArray(k)
+			val visited = BooleanArray(k)
+			val checkRoleA = IntArray(16)
+			val checkRoleB = IntArray(16)
 			var nCheckRoles = 0
-			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_THIGH
-			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_THIGH
-			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_SHIN
-			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_SHIN
-			checkRoleA[nCheckRoles] = IkDefaults.IMU_HIP
-			checkRoleB[nCheckRoles++] = IkDefaults.IMU_CHEST
-			if (waL >= 0) {
-				checkRoleA[nCheckRoles] = IkDefaults.IMU_HIP
-				checkRoleB[nCheckRoles++] = IkDefaults.IMU_WAIST
-				checkRoleA[nCheckRoles] = IkDefaults.IMU_WAIST
-				checkRoleB[nCheckRoles++] = IkDefaults.IMU_CHEST
+			fun addCheckPair(r0: Int, r1: Int) {
+				if (r0 < 0 || r1 < 0 || r0 == r1) return
+				val ra = min(r0, r1)
+				val rb = max(r0, r1)
+				for (i in 0 until nCheckRoles) {
+					if (checkRoleA[i] == ra && checkRoleB[i] == rb) return
+				}
+				if (nCheckRoles < checkRoleA.size) {
+					checkRoleA[nCheckRoles] = ra
+					checkRoleB[nCheckRoles] = rb
+					nCheckRoles++
+				}
 			}
-			if (hasArms) {
-				checkRoleA[nCheckRoles] = IkDefaults.IMU_L_UA
-				checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_UA
+			val cycBuf = IntArray(k)
+			for (rl in 0 until k) {
+				if (visited[rl]) continue
+				var cycLen = 0
+				var cur = rl
+				while (cur in 0 until k && !visited[cur]) {
+					visited[cur] = true
+					cycBuf[cycLen++] = cur
+					cur = permRl[cur]
+				}
+				if (cycLen == 2) {
+					addCheckPair(localToRole[cycBuf[0]], localToRole[cycBuf[1]])
+				} else if (cycLen >= 3) {
+					for (ci in 0 until cycLen) inMultiCycle[cycBuf[ci]] = true
+				}
 			}
-			checkRoleA[nCheckRoles] = IkDefaults.IMU_L_THIGH
-			checkRoleB[nCheckRoles++] = IkDefaults.IMU_L_SHIN
-			checkRoleA[nCheckRoles] = IkDefaults.IMU_R_THIGH
-			checkRoleB[nCheckRoles++] = IkDefaults.IMU_R_SHIN
+			val legsMulti = inMultiCycle[lthL] || inMultiCycle[rthL] || inMultiCycle[lshL] || inMultiCycle[rshL]
+			if (sameThighPair && sameShinPair && !legsMulti) {
+				addCheckPair(IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+				addCheckPair(IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_SHIN)
+			}
+			if (sameArmPair && !(inMultiCycle[luaL] || inMultiCycle[ruaL])) {
+				addCheckPair(IkDefaults.IMU_L_UA, IkDefaults.IMU_R_UA)
+			}
+			val sameHipWaist = waL >= 0 &&
+				(
+					(invAssigned[hpL] == bestAssign[hpL] && invAssigned[waL] == bestAssign[waL]) ||
+						(invAssigned[hpL] == bestAssign[waL] && invAssigned[waL] == bestAssign[hpL])
+					)
+			if (sameHipWaist && !(inMultiCycle[hpL] || inMultiCycle[waL])) {
+				addCheckPair(IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST)
+			}
+			// Keep (L_TH, R_TH) before (L_SH, R_SH) when both are present for paired full-leg swap ordering.
+			var idxThPair = -1
+			var idxShPair = -1
+			for (i in 0 until nCheckRoles) {
+				if (checkRoleA[i] == IkDefaults.IMU_L_THIGH && checkRoleB[i] == IkDefaults.IMU_R_THIGH) idxThPair = i
+				if (checkRoleA[i] == IkDefaults.IMU_L_SHIN && checkRoleB[i] == IkDefaults.IMU_R_SHIN) idxShPair = i
+			}
+			if (idxThPair >= 0 && idxShPair >= 0 && idxThPair > idxShPair) {
+				val ta = checkRoleA[idxShPair]
+				val tb = checkRoleB[idxShPair]
+				checkRoleA[idxShPair] = checkRoleA[idxThPair]
+				checkRoleB[idxShPair] = checkRoleB[idxThPair]
+				checkRoleA[idxThPair] = ta
+				checkRoleB[idxThPair] = tb
+			}
 
 			var bestReportedGap = outMetrics7[0]
 			var bestReportedNormResDrop = outMetrics7[1]
 			var lthRthTriggered = false
+			val thighConfirmedSwapped = (reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM)
 			val thighConfirmedRight = (reportedSnrLr >= SNR_LR_CONFIDENT && reportedWSignedCm > SWAP_W_SIGNED_MIN_CM)
 			val shoulderConfirmedRight = (reportedSnrUa >= 12.0 && reportedWUaCm > SWAP_W_UA_MIN_CM)
 			val shinsMatchBest = (invAssigned[lshL] == bestAssign[lshL] && invAssigned[rshL] == bestAssign[rshL])
 			val candWork = invAssigned.copyOf()
+			var kneeCrossAmbig = false
+			if (sameThighPair && sameShinPair && !legsMulti) {
+				System.arraycopy(invAssigned, 0, candWork, 0, k)
+				candWork[lthL] = invAssigned[rthL]
+				candWork[rthL] = invAssigned[lthL]
+				val gapThPre = physTreeScore(
+					aByRl = candWork,
+					k = k,
+					chL = chL,
+					hasArms = hasArms,
+					luaL = luaL,
+					ruaL = ruaL,
+					hasLhExc = hasLhExc,
+					hasRhExc = hasRhExc,
+					nTreeEdges = nTreeEdges,
+					treeEdgeU = treeEdgeU,
+					treeEdgeV = treeEdgeV,
+					treeEdgeGrav = treeEdgeGrav,
+					hmdCosts = hmdCosts,
+					costMat = costMat,
+					uDotG = uDotG,
+					lhFits = lhFits,
+					rhFits = rhFits,
+				) -
+					scAssigned
+				System.arraycopy(invAssigned, 0, candWork, 0, k)
+				candWork[lshL] = invAssigned[rshL]
+				candWork[rshL] = invAssigned[lshL]
+				val gapShPre = physTreeScore(
+					aByRl = candWork,
+					k = k,
+					chL = chL,
+					hasArms = hasArms,
+					luaL = luaL,
+					ruaL = ruaL,
+					hasLhExc = hasLhExc,
+					hasRhExc = hasRhExc,
+					nTreeEdges = nTreeEdges,
+					treeEdgeU = treeEdgeU,
+					treeEdgeV = treeEdgeV,
+					treeEdgeGrav = treeEdgeGrav,
+					hmdCosts = hmdCosts,
+					costMat = costMat,
+					uDotG = uDotG,
+					lhFits = lhFits,
+					rhFits = rhFits,
+				) -
+					scAssigned
+				kneeCrossAmbig = gapThPre >= SWAP_TREE_GAP_MIN &&
+					gapShPre >= SWAP_TREE_GAP_MIN &&
+					abs(gapThPre - gapShPre) < 0.15
+			}
 			for (ci in 0 until nCheckRoles) {
 				val ra0 = checkRoleA[ci]
 				val rb0 = checkRoleB[ci]
@@ -2231,45 +2385,58 @@ class BlindTrackerAutoId {
 					hmdFits = hmdFits,
 					normResMat = normResMat,
 				)
-				if (gap > bestReportedGap) {
-					bestReportedGap = gap
-					bestReportedNormResDrop = normResDrop
-				}
 
+				var suppressedAmbig = false
 				val label = "${roleLabel(ra)}<->${roleLabel(rb)}"
 				if (ra == IkDefaults.IMU_L_THIGH && rb == IkDefaults.IMU_R_THIGH) {
 					val lrLock = sameThighPair &&
-						reportedSnrLr >= SNR_LR_CONFIDENT &&
-						reportedWSignedCm < -SWAP_W_SIGNED_MIN_CM &&
+						thighConfirmedSwapped &&
 						gap >= SWAP_TURN_TREE_GAP_FLOOR
-					// Suppress pure thigh tree-swap if turning physics already confirmed thighs are right and shins are mismatched.
-					val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
-						normResDrop >= SWAP_NORM_RES_DROP_MIN &&
-						!(thighConfirmedRight && !shinsMatchBest)
-					if (lrLock || treeSwap) {
-						lthRthTriggered = true
-						val reason = if (lrLock) {
-							"Turning L/R lock (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
+					if (kneeCrossAmbig) {
+						if (lrLock) {
+							lthRthTriggered = true
+							val reason = "Turning L/R lock (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
+							outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
 						} else {
-							"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+							suppressedAmbig = true
 						}
-						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					} else {
+						val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+							normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+							!(thighConfirmedRight && !shinsMatchBest)
+						if (lrLock || treeSwap) {
+							lthRthTriggered = true
+							val reason = if (lrLock) {
+								"Turning L/R lock (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
+							} else {
+								"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+							}
+							outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+						}
 					}
 				} else if (ra == IkDefaults.IMU_L_SHIN && rb == IkDefaults.IMU_R_SHIN) {
 					val pairedFullLegSwap = lthRthTriggered &&
 						invAssigned[lshL] == bestAssign[rshL] &&
 						invAssigned[rshL] == bestAssign[lshL]
-					// Suppress spurious shin tree-swap when L_TH<->R_TH already triggered and shins match bestAssign.
-					val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
-						normResDrop >= SWAP_NORM_RES_DROP_MIN &&
-						!(lthRthTriggered && shinsMatchBest)
-					if (treeSwap || pairedFullLegSwap) {
-						val reason = if (pairedFullLegSwap) {
-							"Paired full-leg L/R swap with thighs (snrLr=${"%.1f".format(reportedSnrLr)})"
+					if (kneeCrossAmbig) {
+						if (thighConfirmedRight && gap >= SWAP_TREE_GAP_MIN && normResDrop >= SWAP_NORM_RES_DROP_MIN) {
+							val reason = "Turning-verified shin swap (snrLr=${"%.1f".format(reportedSnrLr)}, wSigned=${"%.1f".format(reportedWSignedCm)} cm, treeGap=${"%.2f".format(gap)})"
+							outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
 						} else {
-							"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+							suppressedAmbig = true
 						}
-						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+					} else {
+						val treeSwap = gap >= SWAP_TREE_GAP_MIN &&
+							normResDrop >= SWAP_NORM_RES_DROP_MIN &&
+							!(lthRthTriggered && shinsMatchBest)
+						if (treeSwap || pairedFullLegSwap) {
+							val reason = if (pairedFullLegSwap) {
+								"Paired full-leg L/R swap with thighs (snrLr=${"%.1f".format(reportedSnrLr)})"
+							} else {
+								"Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
+							}
+							outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
+						}
 					}
 				} else if (ra == IkDefaults.IMU_L_UA && rb == IkDefaults.IMU_R_UA) {
 					val shoulderLock = sameArmPair &&
@@ -2324,6 +2491,10 @@ class BlindTrackerAutoId {
 						val reason = "Kinematic tree gap=${"%.2f".format(gap)}, normResDrop=${"%.2f".format(normResDrop)}"
 						outSwapCandidates.add(SwapCandidate(ra, rb, label, gap, reason))
 					}
+				}
+				if (!suppressedAmbig && gap > bestReportedGap) {
+					bestReportedGap = gap
+					bestReportedNormResDrop = normResDrop
 				}
 			}
 
@@ -4045,30 +4216,22 @@ class LiveSwapMonitor(
 				) {
 					if (!tr.accelPolarityTrusted) {
 						qMask = qMask or (1 shl k)
-						scratchQRaw36[qOff + 0] = 0f
-						scratchQRaw36[qOff + 1] = 0f
-						scratchQRaw36[qOff + 2] = 0f
-						scratchQRaw36[qOff + 3] = 1f
-						scratchARaw27[aOff + 0] = 0f
-						scratchARaw27[aOff + 1] = 0f
-						scratchARaw27[aOff + 2] = 0f
-					} else {
-						connMask = connMask or (1 shl k)
-						val tickNs = tr.lastDataTickNs
-						val maxAgeNs = max(STALE_IMU_NS, (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong())
-						if (tickNs == 0L || (nowNs - tickNs) <= maxAgeNs) {
-							freshMask = freshMask or (1 shl k)
-						}
-						val qr = tr.getRawRotation()
-						scratchQRaw36[qOff + 0] = qr.x
-						scratchQRaw36[qOff + 1] = qr.y
-						scratchQRaw36[qOff + 2] = qr.z
-						scratchQRaw36[qOff + 3] = qr.w
-						val acc = tr.getAcceleration()
-						scratchARaw27[aOff + 0] = acc.x
-						scratchARaw27[aOff + 1] = acc.y
-						scratchARaw27[aOff + 2] = acc.z
 					}
+					connMask = connMask or (1 shl k)
+					val tickNs = tr.lastDataTickNs
+					val maxAgeNs = max(STALE_IMU_NS, (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong())
+					if (tickNs == 0L || (nowNs - tickNs) <= maxAgeNs) {
+						freshMask = freshMask or (1 shl k)
+					}
+					val qr = tr.getRawRotation()
+					scratchQRaw36[qOff + 0] = qr.x
+					scratchQRaw36[qOff + 1] = qr.y
+					scratchQRaw36[qOff + 2] = qr.z
+					scratchQRaw36[qOff + 3] = qr.w
+					val acc = tr.getAcceleration()
+					scratchARaw27[aOff + 0] = acc.x
+					scratchARaw27[aOff + 1] = acc.y
+					scratchARaw27[aOff + 2] = acc.z
 				} else {
 					scratchQRaw36[qOff + 0] = 0f
 					scratchQRaw36[qOff + 1] = 0f
@@ -4158,7 +4321,7 @@ class LiveSwapMonitor(
 					return null
 				}
 				qMaskSnapshot = quarantinedSlotMask
-				if ((qMaskSnapshot and CORE_MASK_6T) != 0) {
+				if ((qMaskSnapshot and (qMaskSnapshot - 1)) != 0) {
 					activeAlert = null
 					lastEvalS = nowS
 					return null
@@ -4217,26 +4380,126 @@ class LiveSwapMonitor(
 			var candidateAlert: SwapAlert? = null
 			var detailed: BlindTrackerAutoId.SwapEvalResult? = null
 			var aborted = false
+			var qSlot = -1
+			if (qMaskSnapshot != 0 && (qMaskSnapshot and (qMaskSnapshot - 1)) == 0) {
+				for (s in 0 until NUM_TRACKERS) {
+					if ((qMaskSnapshot and (1 shl s)) != 0) {
+						qSlot = s
+						break
+					}
+				}
+			}
+			var qBackedUp = false
 			try {
-				detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
-					n = n,
-					tSec = evalTSec,
-					ph = evalPh,
-					hmdRot = evalHmdRot,
-					connMask = evalConnMask,
-					freshMask = evalFreshMask,
-					qRaw = evalQRaw,
-					aRaw = evalARaw,
-					hasHandL = evalHasHandL,
-					handPosL = evalHandPosL,
-					hasHandR = evalHasHandR,
-					handPosR = evalHandPosR,
-					yFloorM = yFloorM,
-					workspace = ws,
-					pacer = pacer,
-					paceEpoch = epoch,
-					paceEpochSource = if (pacer != null) stateGenAtomic else null,
-				)
+				if (qSlot >= 0) {
+					ws.ensureFull(n)
+					val qBak = ws.polBackupSlotQ
+					for (i in 0 until n) {
+						val src = i * 27 + qSlot * 3
+						val dst = i * 3
+						qBak[dst + 0] = evalARaw[src + 0]
+						qBak[dst + 1] = evalARaw[src + 1]
+						qBak[dst + 2] = evalARaw[src + 2]
+					}
+					qBackedUp = true
+					var bestDet = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+						n = n,
+						tSec = evalTSec,
+						ph = evalPh,
+						hmdRot = evalHmdRot,
+						connMask = evalConnMask,
+						freshMask = evalFreshMask,
+						qRaw = evalQRaw,
+						aRaw = evalARaw,
+						hasHandL = evalHasHandL,
+						handPosL = evalHandPosL,
+						hasHandR = evalHasHandR,
+						handPosR = evalHandPosR,
+						yFloorM = yFloorM,
+						workspace = ws,
+						pacer = pacer,
+						paceEpoch = epoch,
+						paceEpochSource = if (pacer != null) stateGenAtomic else null,
+					)
+					var bestOp = 0
+					var bestTreeSc = if (bestDet != null && bestDet.autoId.ok && bestDet.autoId.treeScore.isFinite()) {
+						bestDet.autoId.treeScore
+					} else {
+						-1e18
+					}
+					for (opIdx in 0..2) {
+						if (pacer != null && pacer.shouldAbort(stateGenAtomic)) {
+							bestDet = null
+							break
+						}
+						val op = when (opIdx) {
+							0 -> IkDefaults.O24_RZ_180
+							1 -> IkDefaults.O24_RZ_90
+							else -> IkDefaults.O24_RZ_270
+						}
+						applyInPlaceSlotRzOp(n, qSlot, op, qBak)
+						val altDet = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+							n = n,
+							tSec = evalTSec,
+							ph = evalPh,
+							hmdRot = evalHmdRot,
+							connMask = evalConnMask,
+							freshMask = evalFreshMask,
+							qRaw = evalQRaw,
+							aRaw = evalARaw,
+							hasHandL = evalHasHandL,
+							handPosL = evalHandPosL,
+							hasHandR = evalHasHandR,
+							handPosR = evalHandPosR,
+							yFloorM = yFloorM,
+							workspace = ws,
+							pacer = pacer,
+							paceEpoch = epoch,
+							paceEpochSource = if (pacer != null) stateGenAtomic else null,
+						)
+						if (altDet == null) {
+							bestDet = null
+							break
+						}
+						if (altDet.autoId.ok && altDet.autoId.treeScore.isFinite() && altDet.autoId.treeScore > bestTreeSc + 0.15) {
+							bestTreeSc = altDet.autoId.treeScore
+							bestOp = op
+							bestDet = altDet
+						}
+					}
+					if (bestOp == 0) {
+						for (i in 0 until n) {
+							val src = i * 3
+							val dst = i * 27 + qSlot * 3
+							evalARaw[dst + 0] = qBak[src + 0]
+							evalARaw[dst + 1] = qBak[src + 1]
+							evalARaw[dst + 2] = qBak[src + 2]
+						}
+					} else {
+						applyInPlaceSlotRzOp(n, qSlot, bestOp, qBak)
+					}
+					detailed = bestDet
+				} else {
+					detailed = BlindTrackerAutoId.checkAssignedSwapsFromSoaDetailed(
+						n = n,
+						tSec = evalTSec,
+						ph = evalPh,
+						hmdRot = evalHmdRot,
+						connMask = evalConnMask,
+						freshMask = evalFreshMask,
+						qRaw = evalQRaw,
+						aRaw = evalARaw,
+						hasHandL = evalHasHandL,
+						handPosL = evalHandPosL,
+						hasHandR = evalHasHandR,
+						handPosR = evalHandPosR,
+						yFloorM = yFloorM,
+						workspace = ws,
+						pacer = pacer,
+						paceEpoch = epoch,
+						paceEpochSource = if (pacer != null) stateGenAtomic else null,
+					)
+				}
 				aborted = pacer != null && pacer.shouldAbort(stateGenAtomic)
 				val det = detailed
 				if (det != null && !aborted) {
@@ -4255,8 +4518,9 @@ class LiveSwapMonitor(
 						val uaSwapFlag = res.snrUa >= SNR_UA_ALERT &&
 							res.wUaCm < -W_UA_ALERT_CM &&
 							filteredCands.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA }
-						val treeSwapFlag = (det.bestTreeGap >= TREE_GAP_ALERT && det.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
-							(det.bestTreeGap >= STRONG_TREE_GAP_ALERT && det.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
+						val effGap = if (qMaskSnapshot != 0) filteredCands[0].gapScore else det.bestTreeGap
+						val treeSwapFlag = (effGap >= TREE_GAP_ALERT && det.bestNormResDrop >= NORM_RES_DROP_ALERT) ||
+							(effGap >= STRONG_TREE_GAP_ALERT && det.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT)
 						val handArmSwap = filteredCands.any { it.roleA == IkDefaults.IMU_L_UA && it.roleB == IkDefaults.IMU_R_UA } &&
 							res.snrLr >= 12.0 &&
 							det.bestNormResDrop >= STRONG_NORM_RES_DROP_ALERT
@@ -4291,13 +4555,23 @@ class LiveSwapMonitor(
 									wSignedCm = res.wSignedCm,
 									snrUa = res.snrUa,
 									wUaCm = res.wUaCm,
-									treeGapScore = det.bestTreeGap,
+									treeGapScore = effGap,
 								)
 							}
 						}
 					}
 				}
 			} finally {
+				if (qBackedUp && qSlot >= 0) {
+					val qBak = ws.polBackupSlotQ
+					for (i in 0 until n) {
+						val src = i * 3
+						val dst = i * 27 + qSlot * 3
+						evalARaw[dst + 0] = qBak[src + 0]
+						evalARaw[dst + 1] = qBak[src + 1]
+						evalARaw[dst + 2] = qBak[src + 2]
+					}
+				}
 				pacer?.endPass()
 			}
 

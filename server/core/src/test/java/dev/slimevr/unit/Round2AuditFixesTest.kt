@@ -419,6 +419,8 @@ class Round2AuditFixesTest {
 		assertTrue(standingGain > 0.95f, "Standing gain should be ~1.0, got $standingGain")
 
 		// Drop HMD by 0.50 m (1.45 -> 0.95 m; < old 0.55 m threshold, > new 0.4785 m scaled threshold!) with bent knees
+		// Reset HmdRecenterGuard across the synthetic instantaneous 0.50 m test teleport so isStabilizing does not hold spine inactive.
+		skelShort.ikHeadingManager.hmdRecenterGuard.reset()
 		headShort.position = Vector3(0f, 0.95f, 0f)
 		mapShort[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(pitchQ(-70.0))
 		mapShort[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(pitchQ(-70.0))

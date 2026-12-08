@@ -1439,7 +1439,11 @@ class IkHeadingManager(
 	}
 
 	@JvmOverloads
-	fun handleProportionsAction(action: String, applyMounting: Boolean = true): IkStatusSnapshot {
+	fun handleProportionsAction(
+		action: String,
+		applyMounting: Boolean = true,
+		applySwaps: Boolean = false,
+	): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
 				cancelOtherCalibrations("proportions")
@@ -1460,23 +1464,25 @@ class IkHeadingManager(
 
 			"apply" -> {
 				val prop = proportions.lastProposal
-				val warmStart = proportions.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = false)
+				val doSwaps = applySwaps && (prop?.swapCandidates?.isNotEmpty() == true)
+				val warmStart = proportions.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = doSwaps)
 				val strapGamma = proportions.getLastSolvedStrapGamma()
 				val rawSlotMap = proportions.getLastRawSlotForCanonical()
+				val qMask = proportions.getLastAccelPolarityQuarantinedMask()
 				val hadMount = prop?.mountingAvailable == true
-				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
+				val preSlots = if (doSwaps) ContinuousMountingCalibrator.getSkeletonTrackers(skeleton) else null
+				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting, applySwaps = doSwaps)) {
 					propRecMeta = EMPTY_REC_META
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 					if (applyMounting && hadMount) {
 						if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
 							if (strapGamma != null) {
-								val keepMask = BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
-									val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
-									val childOk = ed.child in rawSlotMap.indices && rawSlotMap[ed.child] == ed.child
-									val parentOk = ed.parent < 0 || (ed.parent in rawSlotMap.indices && rawSlotMap[ed.parent] == ed.parent)
-									childOk && parentOk
-								}
+								val keepMask = ContinuousMountingCalibrator.buildAllowKeepMask(
+									rawSlotForCanonical = rawSlotMap,
+									rolesSwappedToCanonical = doSwaps,
+									accelPolarityQuarantinedMask = qMask,
+								)
 								trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 									savedOffsets = warmStart,
 									strapGamma = strapGamma,
@@ -1493,6 +1499,16 @@ class IkHeadingManager(
 						if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
 							persistWarmStartOffsetsAsync(strapGamma)
 						}
+					} else if (doSwaps) {
+						if (preSlots != null) {
+							val postSlots = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
+							for (k in preSlots.indices) {
+								if (preSlots[k] !== postSlots[k]) {
+									trackerPositionEstimator.resetEdgesTouchingSlot(k)
+								}
+							}
+						}
+						onMountingReset(clearMountingResult = true, yawResetIncluded = true, sharkCalibrated = false)
 					} else {
 						analyticalSpine.reset()
 					}
@@ -1514,13 +1530,13 @@ class IkHeadingManager(
 		return forceRefreshSnapshot()
 	}
 
-	private fun stopMountingInternal(autoStopped: Boolean) {
+	private fun stopMountingInternal(autoStopped: Boolean, applySwaps: Boolean = false) {
 		if (!mounting.isActive) return
 		val recInfo = stopAndFlushAutoCalib()
 		mountRecMeta = toCalibRecMeta(recInfo, autoStopped)
 		var appliedValid = false
 		val outcome = try {
-			val res = mounting.stopAndApply(skeleton, trackerPositionEstimator)
+			val res = mounting.stopAndApply(skeleton, trackerPositionEstimator, applySwaps = applySwaps)
 			if (res.valid) {
 				// Reset SHARK modules strictly BEFORE unpausing calibration so no pre-reset tick
 				// or worker wake runs between apply and reset, and BgRef records the mount split cleanly.
@@ -1545,7 +1561,8 @@ class IkHeadingManager(
 		}
 	}
 
-	fun handleMountingAction(action: String): IkStatusSnapshot {
+	@JvmOverloads
+	fun handleMountingAction(action: String, applySwaps: Boolean = false): IkStatusSnapshot {
 		when (action.lowercase()) {
 			"start" -> {
 				cancelOtherCalibrations("mounting")
@@ -1555,7 +1572,20 @@ class IkHeadingManager(
 				startAutoCalibTracking("mounting")
 			}
 
-			"stop" -> stopMountingInternal(autoStopped = false)
+			"stop" -> stopMountingInternal(autoStopped = false, applySwaps = applySwaps)
+
+			"apply" -> {
+				val res = mounting.applyLastOutcomeSwaps(skeleton, trackerPositionEstimator, applySwaps = applySwaps)
+				if (applySwaps && res != null && res.valid) {
+					onMountingReset(clearMountingResult = false, yawResetIncluded = true, sharkCalibrated = true)
+					sessionShiftDetector.markCalibratedThisSession()
+					val warmStart = res.solvedStrapWarmStart
+					val strapGamma = res.solvedStrapGamma
+					if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
+						persistWarmStartOffsetsAsync(strapGamma)
+					}
+				}
+			}
 
 			"cancel" -> {
 				stopAndFlushAutoCalib()
@@ -1605,6 +1635,7 @@ class IkHeadingManager(
 			}
 
 			"apply" -> {
+				val preSlots = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
 				firstTimeSetup.apply(
 					skeleton = skeleton,
 					trackerPositionEstimator = trackerPositionEstimator,
@@ -1616,11 +1647,23 @@ class IkHeadingManager(
 						persistWarmStartOffsetsAsync(firstTimeSetup.lastAppliedStrapGamma)
 					},
 					onNoMountingApplied = {
-						liveSwapMonitor.reset()
-						liveSwapDismissed = false
-						lastSwapDispatchNs = 0L
-						analyticalSpine.reset()
-						backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
+						val postSlots = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
+						var rolesChanged = false
+						for (k in preSlots.indices) {
+							if (preSlots[k] !== postSlots[k]) {
+								rolesChanged = true
+								trackerPositionEstimator.resetEdgesTouchingSlot(k)
+							}
+						}
+						if (rolesChanged) {
+							onMountingReset(clearMountingResult = true, yawResetIncluded = true, sharkCalibrated = false)
+						} else {
+							liveSwapMonitor.reset()
+							liveSwapDismissed = false
+							lastSwapDispatchNs = 0L
+							analyticalSpine.reset()
+							backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
+						}
 					},
 				)
 				if (firstTimeSetup.isIdle) setupRecMeta = EMPTY_REC_META

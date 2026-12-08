@@ -56,6 +56,7 @@ class TrackerAccelPolarityMonitor {
 		private const val MAX_A_SENS_MPS2 = 40.0
 		private const val MAG_GATE_MPS2 = 0.20
 		private const val MIN_MAG_FRAMES = 50
+		private const val MIN_MAG_RATIO = 0.25
 		private const val MIN_CORR_MAG = 0.35
 		private const val MIN_EXC_FRAMES = 100 // 2.0 s excited @ 50 Hz
 		private const val MIN_BOUTS = 2
@@ -98,6 +99,10 @@ class TrackerAccelPolarityMonitor {
 		private const val STAGE2_MIN_FRAMES = 100 // 2.0 s excited @ 50 Hz
 		private const val STAGE2_MAX_FRAMES = 300 // 6.0 s timeout
 		private const val STAGE2_MIN_PEER_EXC = 0.50
+		private const val STAGE2_MIN_EXC = 0.20
+		private const val STAGE2_RATIO_MIN = 0.40
+		private const val STAGE2_RATIO_MAX = 2.50
+		private const val STAGE2_REPROBE_COOLDOWN_S = 10.0
 		private const val STAGE2_MIN_R3D = 0.65
 		private const val STAGE2_MIN_R3D_GAIN = 0.40
 		private const val STAGE2_MIN_RMS_DROP = 0.35
@@ -169,6 +174,7 @@ class TrackerAccelPolarityMonitor {
 	private val slotTrusted = BooleanArray(NUM_SLOTS) { true }
 	private val lastR0 = DoubleArray(NUM_SLOTS) { Double.NaN }
 	private val lastRBest = DoubleArray(NUM_SLOTS) { Double.NaN }
+	private val s2RetryAfterS = DoubleArray(NUM_SLOTS)
 
 	// HMD SVF4 + HPF state (3 channels: cervical p_neck)
 	private var hmdSvfInit: Boolean = false
@@ -311,6 +317,11 @@ class TrackerAccelPolarityMonitor {
 	 */
 	fun onFullReset() {
 		clearSvfContinuity()
+		for (j in 0 until NUM_SLOTS) {
+			if (slotStage[j] == STAGE_UNRESOLVABLE) {
+				s2RetryAfterS[j] = simTimeS
+			}
+		}
 		if (activeStage2Slot >= 0) {
 			clearStage2Accumulators()
 		}
@@ -331,6 +342,7 @@ class TrackerAccelPolarityMonitor {
 			slotTrusted[j] = true
 			lastR0[j] = Double.NaN
 			lastRBest[j] = Double.NaN
+			s2RetryAfterS[j] = 0.0
 			clearSlotStage1Stats(j)
 		}
 		activeStage2Slot = -1
@@ -439,6 +451,17 @@ class TrackerAccelPolarityMonitor {
 				if (r < bestR0) {
 					bestR0 = r
 					bestSlot = j
+				}
+			}
+		}
+		if (bestSlot < 0) {
+			var bestRetryS = Double.POSITIVE_INFINITY
+			for (j in 0 until NUM_SLOTS) {
+				if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0 && simTimeS >= s2RetryAfterS[j]) {
+					if (s2RetryAfterS[j] < bestRetryS) {
+						bestRetryS = s2RetryAfterS[j]
+						bestSlot = j
+					}
 				}
 			}
 		}
@@ -599,6 +622,7 @@ class TrackerAccelPolarityMonitor {
 		slotWorldWarmupS[slot] = SVF_WARMUP_S
 		lastR0[slot] = Double.NaN
 		lastRBest[slot] = Double.NaN
+		s2RetryAfterS[slot] = 0.0
 		if (tr == null) {
 			resolvedOp[slot] = 0
 			candidateOp[slot] = 0
@@ -649,6 +673,7 @@ class TrackerAccelPolarityMonitor {
 		slotTrusted[slot] = true
 		lastR0[slot] = Double.NaN
 		lastRBest[slot] = Double.NaN
+		s2RetryAfterS[slot] = 0.0
 		if (activeStage2Slot == slot) {
 			selectNextStage2Slot()
 		}
@@ -1089,6 +1114,8 @@ class TrackerAccelPolarityMonitor {
 		val jcz = s2CandBp[2]
 		val nJ0 = j0x * j0x + j0y * j0y + j0z * j0z
 		val nJC = jcx * jcx + jcy * jcy + jcz * jcz
+		val nJ = max(nJ0, nJC)
+		val minExc2 = STAGE2_MIN_EXC * STAGE2_MIN_EXC
 
 		val activeWorldMask = slotWarmedMask and worldFixMask
 		val neighbors = PEER_NEIGHBORS[slot]
@@ -1102,15 +1129,22 @@ class TrackerAccelPolarityMonitor {
 			val pz = sBpOut[pBase + 2] + sBpOut[pBase + 8]
 			val nP = px * px + py * py + pz * pz
 			if (nP < STAGE2_MIN_PEER_EXC * STAGE2_MIN_PEER_EXC && abs(ayHmd) <= EXC_AY_HMD_MIN) continue
+			if (nP < minExc2 || nJ < minExc2) continue
+			val ratio = sqrt(nJ / nP)
+			if (ratio < STAGE2_RATIO_MIN || ratio > STAGE2_RATIO_MAX) continue
 			accumulateStage2Peer(pi, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, nP)
 		}
 
 		// Peer index 4: HMD cervical-neck fallback when all body neighbors are quarantined
-		if (mHmd >= EXC_AY_HMD_MIN) {
-			val px = aHmdBp[0]
-			val py = aHmdBp[1]
-			val pz = aHmdBp[2]
-			accumulateStage2Peer(MAX_NEIGHBORS, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, mHmd * mHmd)
+		if (mHmd >= EXC_AY_HMD_MIN && nJ >= minExc2) {
+			val nH = mHmd * mHmd
+			val ratioH = sqrt(nJ / nH)
+			if (ratioH in STAGE2_RATIO_MIN..STAGE2_RATIO_MAX) {
+				val px = aHmdBp[0]
+				val py = aHmdBp[1]
+				val pz = aHmdBp[2]
+				accumulateStage2Peer(MAX_NEIGHBORS, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, nH)
+			}
 		}
 	}
 
@@ -1247,8 +1281,15 @@ class TrackerAccelPolarityMonitor {
 		}
 		if (nPeel > 0) {
 			rebuildTrustedMask()
-			if (activeStage2Slot < 0) {
+			if (activeStage2Slot < 0 || slotStage[activeStage2Slot] == STAGE_UNRESOLVABLE) {
 				selectNextStage2Slot()
+			}
+		} else if (activeStage2Slot < 0) {
+			for (j in 0 until NUM_SLOTS) {
+				if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0 && simTimeS >= s2RetryAfterS[j]) {
+					selectNextStage2Slot()
+					break
+				}
 			}
 		}
 
@@ -1393,15 +1434,18 @@ class TrackerAccelPolarityMonitor {
 				candidateOp[slot] = 0
 				slotTrusted[slot] = true
 				slotStage[slot] = STAGE_MONITORING
+				s2RetryAfterS[slot] = 0.0
 				clearSlotStage1Stats(slot)
 				rebuildTrustedMask()
 				selectNextStage2Slot()
 				return 1 shl slot
 			}
-			// Confirmed unresolvable accel anomaly -> keep quarantined, advance peeling to remaining slots.
+			// Keep quarantined in STAGE_UNRESOLVABLE, advance peeling to remaining slots, and allow
+			// cooldown-paced Stage-2 re-probing when fresh coupled motion (e.g. upright walking) arrives.
 			resolvedOp[slot] = 0
 			slotTrusted[slot] = false
 			slotStage[slot] = STAGE_UNRESOLVABLE
+			s2RetryAfterS[slot] = simTimeS + STAGE2_REPROBE_COOLDOWN_S
 			rebuildTrustedMask()
 			selectNextStage2Slot()
 		}
@@ -1863,6 +1907,7 @@ class TrackerAccelPolarityMonitor {
 		val invN = 1.0 / n
 		val meanH = magSumH[slot] * invN
 		val meanS = magSumS[slot] * invN
+		if (meanS < MAG_GATE_MPS2 || meanS < MIN_MAG_RATIO * meanH) return 0.0
 		val varH = magSumHH[slot] - n * meanH * meanH
 		val varS = magSumSS[slot] - n * meanS * meanS
 		if (varH <= 1e-12 || varS <= 1e-12) return 0.0

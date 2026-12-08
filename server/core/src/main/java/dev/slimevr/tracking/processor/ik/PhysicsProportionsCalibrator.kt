@@ -112,6 +112,14 @@ class PhysicsProportionsCalibrator {
 		val mountGamma: Map<String, Double>? = null,
 		val mountSigmaDeg: Map<String, Double>? = null,
 		val verifiedRoleSlots: List<Int>? = null,
+		val swapDetected: Boolean = swapCandidates.isNotEmpty(),
+		val swapCount: Int = swapCandidates.size,
+		val defaultApplySwaps: Boolean = BlindTrackerAutoId.defaultApplySwapsForCandidates(
+			candidates = swapCandidates,
+			snrLr = swapSnrLr,
+			hasUnassigned = false,
+		),
+		val accelPolarityQuarantinedMask: Int = 0,
 	)
 
 	data class CalibratorSnapshot(
@@ -1303,6 +1311,14 @@ class PhysicsProportionsCalibrator {
 				mountGamma = mountGammaMap,
 				mountSigmaDeg = mountSigmaDegMap,
 				verifiedRoleSlots = res.predictedSlots.toList(),
+				swapDetected = res.swapCandidates.isNotEmpty(),
+				swapCount = res.swapCandidates.size,
+				defaultApplySwaps = BlindTrackerAutoId.defaultApplySwapsForCandidates(
+					candidates = res.swapCandidates,
+					snrLr = res.swapSnrLr,
+					hasUnassigned = false,
+				),
+				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
 			)
 
 			pendingMountingOutcome = mountOutcome
@@ -1366,11 +1382,17 @@ class PhysicsProportionsCalibrator {
 	}
 
 	@Synchronized
+	fun getLastAccelPolarityQuarantinedMask(): Int = pendingMountingOutcome?.accelPolarityQuarantinedMask
+		?: lastProposal?.accelPolarityQuarantinedMask
+		?: 0
+
+	@Synchronized
 	fun applyLastProposal(hpm: HumanPoseManager): Boolean = applyLastProposalInternal(
 		hpm,
 		hpm.skeleton,
 		applyMounting = true,
 		rolesSwappedToCanonical = false,
+		applySwaps = false,
 	)
 
 	@JvmOverloads
@@ -1379,11 +1401,13 @@ class PhysicsProportionsCalibrator {
 		skeleton: HumanSkeleton,
 		applyMounting: Boolean = true,
 		rolesSwappedToCanonical: Boolean = false,
+		applySwaps: Boolean = false,
 	): Boolean = applyLastProposalInternal(
 		skeleton.humanPoseManager,
 		skeleton,
 		applyMounting = applyMounting,
 		rolesSwappedToCanonical = rolesSwappedToCanonical,
+		applySwaps = applySwaps,
 	)
 
 	private fun applyLastProposalInternal(
@@ -1391,6 +1415,7 @@ class PhysicsProportionsCalibrator {
 		skeleton: HumanSkeleton?,
 		applyMounting: Boolean,
 		rolesSwappedToCanonical: Boolean,
+		applySwaps: Boolean,
 	): Boolean {
 		val prop = lastProposal ?: return false
 		if (!prop.ok || prop.proposedMeters.isEmpty()) return false
@@ -1413,13 +1438,28 @@ class PhysicsProportionsCalibrator {
 		val mntOutcome = pendingMountingOutcome
 		pendingMountingOutcome = null
 		val rawMap = mntOutcome?.rawSlotForCanonical ?: lastRawSlotForCanonical
-		if (!rolesSwappedToCanonical && prop.solvedStrapWarmStart != null) {
+		var effectiveRolesSwapped = rolesSwappedToCanonical
+		var updatedProp = prop
+		if (applySwaps && !effectiveRolesSwapped && skeleton != null && prop.swapCandidates.isNotEmpty()) {
+			if (ContinuousMountingCalibrator.applyCanonicalRolePermutationToSkeleton(skeleton, rawMap)) {
+				effectiveRolesSwapped = true
+				lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
+				updatedProp = prop.copy(
+					swapCandidates = emptyList(),
+					swapDetected = false,
+					swapCount = 0,
+					defaultApplySwaps = false,
+				)
+				lastProposal = updatedProp
+			}
+		}
+		if (!effectiveRolesSwapped && updatedProp.solvedStrapWarmStart != null) {
 			val filteredWs = ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(
-				prop.solvedStrapWarmStart,
+				updatedProp.solvedStrapWarmStart,
 				rawMap,
 			)
-			if (filteredWs !== prop.solvedStrapWarmStart) {
-				lastProposal = prop.copy(solvedStrapWarmStart = filteredWs)
+			if (filteredWs !== updatedProp.solvedStrapWarmStart) {
+				lastProposal = updatedProp.copy(solvedStrapWarmStart = filteredWs)
 			}
 		}
 		if (skeleton != null) {
@@ -1428,7 +1468,7 @@ class PhysicsProportionsCalibrator {
 					outcome = mntOutcome,
 					skeleton = skeleton,
 					resetSource = "PhysicsProportionsV2",
-					rolesSwappedToCanonical = rolesSwappedToCanonical,
+					rolesSwappedToCanonical = effectiveRolesSwapped,
 				)
 			} else {
 				if (!skeleton.localizer.getEnabled()) {
