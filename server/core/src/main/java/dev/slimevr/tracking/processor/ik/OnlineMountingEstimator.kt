@@ -146,6 +146,7 @@ class OnlineMountingEstimator {
 	private val stateVar = DoubleArray(NUM_SLOTS) { INIT_VAR }
 	private val mOnlineHat = DoubleArray(NUM_SLOTS)
 	private val mHat = DoubleArray(NUM_SLOTS)
+	private val yawComp = DoubleArray(NUM_SLOTS)
 	private val evidenceS = DoubleArray(NUM_SLOTS)
 
 	@Volatile
@@ -305,6 +306,36 @@ class OnlineMountingEstimator {
 	private val cachedMountRad = FloatArray(NUM_SLOTS) { Float.NaN }
 	private val cachedMountW = FloatArray(NUM_SLOTS) { 1f }
 	private val cachedMountY = FloatArray(NUM_SLOTS) { 0f }
+	private val cachedCompRad = FloatArray(NUM_SLOTS) { Float.NaN }
+	private val cachedCompW = FloatArray(NUM_SLOTS) { 1f }
+	private val cachedCompY = FloatArray(NUM_SLOTS) { 0f }
+
+	@Synchronized
+	fun getAppliedMountOffsetDeg(slot: Int): Double {
+		if (!enabled || slot !in 0 until NUM_SLOTS || slotOptical[slot]) return 0.0
+		return mHat[slot] * RAD_TO_DEG
+	}
+
+	@Synchronized
+	fun getYawCompRad(slot: Int): Float {
+		if (!enabled || slot !in 0 until NUM_SLOTS || slotOptical[slot]) return 0f
+		val yc = yawComp[slot]
+		return if (abs(yc) > 1e-5) yc.toFloat() else 0f
+	}
+
+	@Synchronized
+	internal fun copyYawCompRad7(outRad7: FloatArray): Int {
+		var mask = 0
+		for (s in 0 until NUM_SLOTS) {
+			if (enabled && !slotOptical[s] && abs(yawComp[s]) > 1e-5) {
+				outRad7[s] = yawComp[s].toFloat()
+				mask = mask or (1 shl s)
+			} else {
+				outRad7[s] = 0f
+			}
+		}
+		return mask
+	}
 
 	@Synchronized
 	fun copyOffsetsDeg(dst: FloatArray) {
@@ -348,9 +379,13 @@ class OnlineMountingEstimator {
 			evidenceS[k] = if (abs(clamped) > 1e-3) 1.0 else 0.0
 			lastPersistedDeg[k] = clamped
 			cachedMountRad[k] = Float.NaN
+			yawComp[k] = 0.0
+			cachedCompRad[k] = Float.NaN
 		}
 		cachedMountW.fill(1f)
 		cachedMountY.fill(0f)
+		cachedCompW.fill(1f)
+		cachedCompY.fill(0f)
 		hasBgMountActive = false
 		bgMountHasApplied.fill(false)
 		lastPersistSec = Double.NEGATIVE_INFINITY
@@ -372,6 +407,7 @@ class OnlineMountingEstimator {
 		stateVar.fill(INIT_VAR)
 		mOnlineHat.fill(0.0)
 		mHat.fill(0.0)
+		yawComp.fill(0.0)
 		evidenceS.fill(0.0)
 		slipAccumS.fill(0.0)
 		slipDir.fill(0.0)
@@ -380,6 +416,9 @@ class OnlineMountingEstimator {
 		cachedMountRad.fill(Float.NaN)
 		cachedMountW.fill(1f)
 		cachedMountY.fill(0f)
+		cachedCompRad.fill(Float.NaN)
+		cachedCompW.fill(1f)
+		cachedCompY.fill(0f)
 		lastPersistedDeg.fill(0.0)
 		lastPersistSec = Double.NEGATIVE_INFINITY
 
@@ -400,8 +439,8 @@ class OnlineMountingEstimator {
 	}
 
 	/**
-	 * Yaw reset or HMD playspace recenter pause: clears transient rolling windows and applies
-	 * a `0.8 s` cooldown while preserving learned `m_hat` and Kalman state.
+	 * HMD playspace recenter / tracking pause: clears transient rolling windows and applies
+	 * a `0.8 s` cooldown while preserving learned `m_hat`, `yawComp`, and Kalman state.
 	 */
 	@Synchronized
 	fun onYawOrRecenterPause() {
@@ -411,6 +450,26 @@ class OnlineMountingEstimator {
 		yStepSumY = 0.0
 		yStepCount = 0
 		clearSignalBuffers()
+	}
+
+	/**
+	 * User yaw reset (`resetTrackersYaw`): pauses transient rolling windows and, when
+	 * [latchYawComp] is true (uncalibrated mode where `resetYaw` did not inject `mHat`
+	 * into `yawFix`), latches `yawComp[k] = mHat[k]` so downstream left/right conjugation
+	 * `q_y(+yawComp) * q_bone * q_y(-mHat)` keeps standing yaw aligned with HMD while
+	 * preserving sensor-axis mounting correction.
+	 */
+	@JvmOverloads
+	@Synchronized
+	fun onYawReset(latchYawComp: Boolean = true) {
+		onYawOrRecenterPause()
+		for (k in 0 until NUM_SLOTS) {
+			val mh = mHat[k]
+			yawComp[k] = if (latchYawComp && enabled && !slotOptical[k] && abs(mh) > 1e-5) mh else 0.0
+			cachedCompRad[k] = Float.NaN
+			cachedCompW[k] = 1f
+			cachedCompY[k] = 0f
+		}
 	}
 
 	private fun clearCouplingState() {
@@ -653,6 +712,10 @@ class OnlineMountingEstimator {
 			mEst[slot] = 0.0
 			evidenceS[slot] = 0.0
 			cachedMountRad[slot] = Float.NaN
+			yawComp[slot] = 0.0
+			cachedCompRad[slot] = Float.NaN
+			cachedCompW[slot] = 1f
+			cachedCompY[slot] = 0f
 		}
 
 		val maxAgeMs = IkDefaults.hardPacketAgeMs(tr)
@@ -1237,8 +1300,8 @@ class OnlineMountingEstimator {
 			(is6T || (tkOk[SLOT_WAIST] && ry[SLOT_WAIST] < COS_WA)) &&
 			(ry[SLOT_CHEST] < COS_CH)
 		if (torsoOk && strictBent) {
-			val azCh = IkMath.wrapRad(atan2(-uxW[SLOT_CHEST], -uzW[SLOT_CHEST]) + ahAppliedYawDeg9[SLOT_CHEST] * DEG_TO_RAD)
-			val azHp = IkMath.wrapRad(atan2(-uxW[SLOT_HIP], -uzW[SLOT_HIP]) + ahAppliedYawDeg9[SLOT_HIP] * DEG_TO_RAD)
+			val azCh = IkMath.wrapRad(atan2(-uxW[SLOT_CHEST], -uzW[SLOT_CHEST]) + ahAppliedYawDeg9[SLOT_CHEST] * DEG_TO_RAD + yawComp[SLOT_CHEST])
+			val azHp = IkMath.wrapRad(atan2(-uxW[SLOT_HIP], -uzW[SLOT_HIP]) + ahAppliedYawDeg9[SLOT_HIP] * DEG_TO_RAD + yawComp[SLOT_HIP])
 			val chHpAligned = abs(IkMath.wrapRad(azCh - azHp) * RAD_TO_DEG) <= 12.0
 			val chHmdAligned = abs(IkMath.wrapRad(azCh - hy) * RAD_TO_DEG) <= 12.0
 			val hpHmdAligned = abs(IkMath.wrapRad(azHp - hy) * RAD_TO_DEG) <= 12.0
@@ -1255,7 +1318,7 @@ class OnlineMountingEstimator {
 					val azLimDeg = if (k == SLOT_WAIST) 20.0 else 12.0
 					if (tkOk[k] && pokeCooldownS[k] <= 0.0 && omMagDeg[k] <= 150.0 && edgeDiffDeg[k] <= 55.0) {
 						if (ry[k] > COS_82 && ry[k] < thresh) {
-							val azK = IkMath.wrapRad(atan2(-uxW[k], -uzW[k]) + ahAppliedYawDeg9[k] * DEG_TO_RAD)
+							val azK = IkMath.wrapRad(atan2(-uxW[k], -uzW[k]) + ahAppliedYawDeg9[k] * DEG_TO_RAD + yawComp[k])
 							if (abs(IkMath.wrapRad(azK - hy) * RAD_TO_DEG) <= azLimDeg) {
 								val idx = aSlotBase + k
 								aVx[idx] = vOwnX[k]
@@ -1315,8 +1378,8 @@ class OnlineMountingEstimator {
 				(ahSvfNodeInfo9[k] >= minInfo) &&
 				(abs(IkMath.wrapDeg(ahSvfObsDeg9[k] - ahAppliedYawDeg9[k])) <= TORSO_WALK_SVF_GAP_MAX_DEG)
 			if (walkTorsoBase && walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S && pokeCooldownS[k] <= 0.0 && svfSettled) {
-				val resApp = IkMath.wrapRad(oy[k] + ahAppliedYawDeg9[k] * DEG_TO_RAD - hy)
-				val resSvf = IkMath.wrapRad(oy[k] + ahSvfObsDeg9[k] * DEG_TO_RAD - hy)
+				val resApp = IkMath.wrapRad(oy[k] + ahAppliedYawDeg9[k] * DEG_TO_RAD + yawComp[k] - hy)
+				val resSvf = IkMath.wrapRad(oy[k] + ahSvfObsDeg9[k] * DEG_TO_RAD + yawComp[k] - hy)
 				if (abs(resApp) <= 35.0 * DEG_TO_RAD && abs(resSvf) <= 35.0 * DEG_TO_RAD) {
 					// Take the conservative common-sign magnitude between post-applied and post-SVF residuals
 					// so sub-ramp (< 3.5 deg) world gyro drift not yet applied by AutoHeading never leaks into mounting.
@@ -1645,6 +1708,10 @@ class OnlineMountingEstimator {
 				mHat[k] = 0.0
 				evidenceS[k] = 0.0
 				cachedMountRad[k] = Float.NaN
+				yawComp[k] = 0.0
+				cachedCompRad[k] = Float.NaN
+				cachedCompW[k] = 1f
+				cachedCompY[k] = 0f
 				continue
 			}
 			if (!slotAccelTrusted[k]) continue
@@ -1867,6 +1934,10 @@ class OnlineMountingEstimator {
 				mOnlineHat[k] = 0.0
 				mHat[k] = 0.0
 				cachedMountRad[k] = Float.NaN
+				yawComp[k] = 0.0
+				cachedCompRad[k] = Float.NaN
+				cachedCompW[k] = 1f
+				cachedCompY[k] = 0f
 				continue
 			}
 			if (!slotAccelTrusted[k]) continue
@@ -1961,9 +2032,23 @@ class OnlineMountingEstimator {
 		return nonZeroMask
 	}
 
+	@Synchronized
+	fun getCompQuat(slot: Int): Quaternion {
+		if (!enabled || slot !in 0 until NUM_SLOTS || slotOptical[slot]) return Quaternion.IDENTITY
+		val rad = yawComp[slot].toFloat()
+		if (abs(rad) <= 1e-5f) return Quaternion.IDENTITY
+		if (rad != cachedCompRad[slot]) {
+			cachedCompRad[slot] = rad
+			val h = 0.5 * rad
+			cachedCompW[slot] = cos(h).toFloat()
+			cachedCompY[slot] = sin(h).toFloat()
+		}
+		return Quaternion(cachedCompW[slot], 0f, cachedCompY[slot], 0f)
+	}
+
 	/**
-	 * Strictly downstream right-side local-Y application onto direct tracker-driven bones
-	 * (`q_out = q_bone * q_y(-m_hat)`), using `Bone.setRotationRaw` only (`0.000000 mm` bone stretch).
+	 * Strictly downstream left/right local-Y application onto direct tracker-driven bones
+	 * (`q_out = q_y(+yawComp) * q_bone * q_y(-m_hat)`), using `Bone.setRotationRaw` only (`0.000000 mm` bone stretch).
 	 * Called AFTER `AutoHeadingRecovery.applyDownstreamBonesOnly` and BEFORE
 	 * `HighDisturbanceTrackerFilter.update` and `HumanSkeleton.recomputeExtendedModelsPostAutoHeading`.
 	 */
@@ -1972,7 +2057,7 @@ class OnlineMountingEstimator {
 		if (!enabled || skeleton.getPauseTracking()) return false
 		var anyNonZero = false
 		for (k in 0 until NUM_SLOTS) {
-			if (!slotOptical[k] && abs(mHat[k]) > 1e-5) {
+			if (!slotOptical[k] && (abs(mHat[k]) > 1e-5 || abs(yawComp[k]) > 1e-5)) {
 				anyNonZero = true
 				break
 			}
@@ -1994,16 +2079,14 @@ class OnlineMountingEstimator {
 			upperChest != null -> SLOT_CHEST
 			else -> -1
 		}
-		val qHip = if (hipOutSlot >= 0 && hipDriver != null && !IkDefaults.isExternal6DofOptical(hipDriver)) {
-			getMountQuat(hipOutSlot)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qHip != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.hipBone, qHip)
-			rotateBoneLocalY(skeleton.hipTrackerBone, qHip)
-			rotateBoneLocalY(skeleton.leftHipBone, qHip)
-			rotateBoneLocalY(skeleton.rightHipBone, qHip)
+		val hipOk = hipOutSlot >= 0 && hipDriver != null && !IkDefaults.isExternal6DofOptical(hipDriver)
+		val qHipR = if (hipOk) getMountQuat(hipOutSlot) else Quaternion.IDENTITY
+		val qHipL = if (hipOk) getCompQuat(hipOutSlot) else Quaternion.IDENTITY
+		if (qHipL != Quaternion.IDENTITY || qHipR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.hipBone, qHipL, qHipR)
+			rotateBoneLeftRightY(skeleton.hipTrackerBone, qHipL, qHipR)
+			rotateBoneLeftRightY(skeleton.leftHipBone, qHipL, qHipR)
+			rotateBoneLeftRightY(skeleton.rightHipBone, qHipL, qHipR)
 		}
 
 		// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
@@ -2016,94 +2099,92 @@ class OnlineMountingEstimator {
 			upperChest != null -> SLOT_CHEST
 			else -> -1
 		}
-		val qWaist = if (waistSlot >= 0 && waistDriver != null && !IkDefaults.isExternal6DofOptical(waistDriver)) {
-			getMountQuat(waistSlot)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qWaist != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.waistBone, qWaist)
+		val waistOk = waistSlot >= 0 && waistDriver != null && !IkDefaults.isExternal6DofOptical(waistDriver)
+		val qWaistR = if (waistOk) getMountQuat(waistSlot) else Quaternion.IDENTITY
+		val qWaistL = if (waistOk) getCompQuat(waistSlot) else Quaternion.IDENTITY
+		if (qWaistL != Quaternion.IDENTITY || qWaistR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.waistBone, qWaistL, qWaistR)
 		}
 
 		// 2: CHEST / UPPER CHEST
 		val chestDriver = chest ?: upperChest
-		val qChest = if (chestDriver != null && !IkDefaults.isExternal6DofOptical(chestDriver)) {
-			getMountQuat(SLOT_CHEST)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qChest != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.chestBone, qChest)
+		val chestOk = chestDriver != null && !IkDefaults.isExternal6DofOptical(chestDriver)
+		val qChestR = if (chestOk) getMountQuat(SLOT_CHEST) else Quaternion.IDENTITY
+		val qChestL = if (chestOk) getCompQuat(SLOT_CHEST) else Quaternion.IDENTITY
+		if (qChestL != Quaternion.IDENTITY || qChestR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.chestBone, qChestL, qChestR)
 			val slot2DrivesUpperChest = (upperChest == null || chest == null)
 			if (slot2DrivesUpperChest) {
-				rotateBoneLocalY(skeleton.upperChestBone, qChest)
-				rotateBoneLocalY(skeleton.chestTrackerBone, qChest)
+				rotateBoneLeftRightY(skeleton.upperChestBone, qChestL, qChestR)
+				rotateBoneLeftRightY(skeleton.chestTrackerBone, qChestL, qChestR)
 				skeleton.syncUpperChestDerivedArmBonesFromUpperChest()
 			}
 		}
 
 		// 3, 4: L_TH, R_TH
 		val lTh = skeleton.leftUpperLegTracker
-		val qLth = if (lTh != null && !IkDefaults.isExternal6DofOptical(lTh)) {
-			getMountQuat(SLOT_L_TH)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qLth != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.leftUpperLegBone, qLth)
+		val lThOk = lTh != null && !IkDefaults.isExternal6DofOptical(lTh)
+		val qLthR = if (lThOk) getMountQuat(SLOT_L_TH) else Quaternion.IDENTITY
+		val qLthL = if (lThOk) getCompQuat(SLOT_L_TH) else Quaternion.IDENTITY
+		if (qLthL != Quaternion.IDENTITY || qLthR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.leftUpperLegBone, qLthL, qLthR)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = true)) {
-				rotateBoneLocalY(skeleton.leftKneeTrackerBone, qLth)
+				rotateBoneLeftRightY(skeleton.leftKneeTrackerBone, qLthL, qLthR)
 			}
 		}
 		val rTh = skeleton.rightUpperLegTracker
-		val qRth = if (rTh != null && !IkDefaults.isExternal6DofOptical(rTh)) {
-			getMountQuat(SLOT_R_TH)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qRth != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.rightUpperLegBone, qRth)
+		val rThOk = rTh != null && !IkDefaults.isExternal6DofOptical(rTh)
+		val qRthR = if (rThOk) getMountQuat(SLOT_R_TH) else Quaternion.IDENTITY
+		val qRthL = if (rThOk) getCompQuat(SLOT_R_TH) else Quaternion.IDENTITY
+		if (qRthL != Quaternion.IDENTITY || qRthR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.rightUpperLegBone, qRthL, qRthR)
 			if (!skeleton.isExtendedKneeActiveForLeg(isLeft = false)) {
-				rotateBoneLocalY(skeleton.rightKneeTrackerBone, qRth)
+				rotateBoneLeftRightY(skeleton.rightKneeTrackerBone, qRthL, qRthR)
 			}
 		}
 
 		// 5, 6: L_SH, R_SH (+ foot when no dedicated foot tracker)
 		val lSh = skeleton.leftLowerLegTracker
-		val qLsh = if (lSh != null && !IkDefaults.isExternal6DofOptical(lSh)) {
-			getMountQuat(SLOT_L_SH)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qLsh != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.leftLowerLegBone, qLsh)
+		val lShOk = lSh != null && !IkDefaults.isExternal6DofOptical(lSh)
+		val qLshR = if (lShOk) getMountQuat(SLOT_L_SH) else Quaternion.IDENTITY
+		val qLshL = if (lShOk) getCompQuat(SLOT_L_SH) else Quaternion.IDENTITY
+		if (qLshL != Quaternion.IDENTITY || qLshR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.leftLowerLegBone, qLshL, qLshR)
 			if (skeleton.leftFootTracker == null) {
-				rotateBoneLocalY(skeleton.leftFootBone, qLsh)
-				rotateBoneLocalY(skeleton.leftFootTrackerBone, qLsh)
+				rotateBoneLeftRightY(skeleton.leftFootBone, qLshL, qLshR)
+				rotateBoneLeftRightY(skeleton.leftFootTrackerBone, qLshL, qLshR)
 			}
 		}
 		val rSh = skeleton.rightLowerLegTracker
-		val qRsh = if (rSh != null && !IkDefaults.isExternal6DofOptical(rSh)) {
-			getMountQuat(SLOT_R_SH)
-		} else {
-			Quaternion.IDENTITY
-		}
-		if (qRsh != Quaternion.IDENTITY) {
-			rotateBoneLocalY(skeleton.rightLowerLegBone, qRsh)
+		val rShOk = rSh != null && !IkDefaults.isExternal6DofOptical(rSh)
+		val qRshR = if (rShOk) getMountQuat(SLOT_R_SH) else Quaternion.IDENTITY
+		val qRshL = if (rShOk) getCompQuat(SLOT_R_SH) else Quaternion.IDENTITY
+		if (qRshL != Quaternion.IDENTITY || qRshR != Quaternion.IDENTITY) {
+			rotateBoneLeftRightY(skeleton.rightLowerLegBone, qRshL, qRshR)
 			if (skeleton.rightFootTracker == null) {
-				rotateBoneLocalY(skeleton.rightFootBone, qRsh)
-				rotateBoneLocalY(skeleton.rightFootTrackerBone, qRsh)
+				rotateBoneLeftRightY(skeleton.rightFootBone, qRshL, qRshR)
+				rotateBoneLeftRightY(skeleton.rightFootTrackerBone, qRshL, qRshR)
 			}
 		}
 
 		return true
 	}
 
-	private fun rotateBoneLocalY(bone: Bone, qMount: Quaternion) {
-		val rotOff = bone.rotationOffset
+	private fun rotateBoneLeftRightY(bone: Bone, qLeft: Quaternion, qRight: Quaternion) {
+		val hasL = qLeft != Quaternion.IDENTITY
+		val hasR = qRight != Quaternion.IDENTITY
+		if (!hasL && !hasR) return
 		val qLocal = bone.getLocalRotation()
+		if (!hasR) {
+			bone.setRotationRaw((qLeft * qLocal).unit())
+			return
+		}
+		val rotOff = bone.rotationOffset
 		val qWorld = if (rotOff == Quaternion.IDENTITY) qLocal else (qLocal * rotOff.inv()).unit()
-		val qCorrected = (qWorld * qMount).unit()
+		var qCorrected = (qWorld * qRight).unit()
+		if (hasL) {
+			qCorrected = (qLeft * qCorrected).unit()
+		}
 		val qOut = if (rotOff == Quaternion.IDENTITY) qCorrected else (qCorrected * rotOff).unit()
 		bone.setRotationRaw(qOut)
 	}
@@ -2118,6 +2199,10 @@ class OnlineMountingEstimator {
 			mOnlineHat[k] = rad
 			mEst[k] = rad
 			cachedMountRad[k] = Float.NaN
+			yawComp[k] = 0.0
+			cachedCompRad[k] = Float.NaN
+			cachedCompW[k] = 1f
+			cachedCompY[k] = 0f
 		}
 	}
 

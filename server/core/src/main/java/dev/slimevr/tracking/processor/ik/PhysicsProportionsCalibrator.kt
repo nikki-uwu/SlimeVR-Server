@@ -99,6 +99,7 @@ class PhysicsProportionsCalibrator {
 		val diffs: List<OffsetDiff>,
 		val proposedMeters: Map<SkeletonConfigOffsets, Float>,
 		val solvedStrapWarmStart: Map<String, DoubleArray>? = null,
+		val solvedStrapGamma: DoubleArray? = null,
 		val swapCandidates: List<SwapCandidate> = emptyList(),
 		val swapSnrLr: Double = 0.0,
 		val swapLrConfident: Boolean = false,
@@ -333,6 +334,7 @@ class PhysicsProportionsCalibrator {
 
 	private var pendingMountingOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
 	private var lastCanonicalStrapWarmStart: Map<String, DoubleArray>? = null
+	private var lastCanonicalStrapGamma: DoubleArray? = null
 	private var lastRawSlotForCanonical: IntArray = IntArray(MAX_SLOTS) { it }
 
 	private var startNs: Long = 0L
@@ -375,6 +377,7 @@ class PhysicsProportionsCalibrator {
 		slotAllowMountingFlags.fill(true)
 		pendingMountingOutcome = null
 		lastCanonicalStrapWarmStart = null
+		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
 		lastProposal = null
 		lastError = null
@@ -398,6 +401,7 @@ class PhysicsProportionsCalibrator {
 		armsResetModes.fill(ArmsResetModes.BACK)
 		pendingMountingOutcome = null
 		lastCanonicalStrapWarmStart = null
+		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
 		lastProposal = null
 		captureState = CaptureState.IDLE
@@ -1213,6 +1217,7 @@ class PhysicsProportionsCalibrator {
 				walkFwdSamples = res.walkFwdSamples,
 				result = mountResult,
 				solvedStrapWarmStart = res.strapWarmStart,
+				solvedStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS),
 				endDriftRad = DoubleArray(NUM_TRACKERS) { res.endDriftRad[it] },
 				footOutcomes = if (footOutcomes.isNotEmpty()) footOutcomes else null,
 				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
@@ -1285,6 +1290,7 @@ class PhysicsProportionsCalibrator {
 				diffs = diffs,
 				proposedMeters = proposedMap,
 				solvedStrapWarmStart = res.strapWarmStart,
+				solvedStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS),
 				swapCandidates = res.swapCandidates,
 				swapSnrLr = res.swapSnrLr,
 				swapLrConfident = res.swapLrConfident,
@@ -1301,6 +1307,7 @@ class PhysicsProportionsCalibrator {
 
 			pendingMountingOutcome = mountOutcome
 			lastCanonicalStrapWarmStart = res.strapWarmStart
+			lastCanonicalStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS)
 			lastRawSlotForCanonical = rawSlotMapCopy
 			lastProposal = prop
 			captureState = CaptureState.SOLVED
@@ -1317,6 +1324,7 @@ class PhysicsProportionsCalibrator {
 				lastProposal = null
 				pendingMountingOutcome = null
 				lastCanonicalStrapWarmStart = null
+				lastCanonicalStrapGamma = null
 				lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
 			}
 			releaseCaptureFrames()
@@ -1340,6 +1348,21 @@ class PhysicsProportionsCalibrator {
 		if (rolesSwappedToCanonical) return rawWarmStart
 		val rawMap = pendingMountingOutcome?.rawSlotForCanonical ?: lastRawSlotForCanonical
 		return ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(rawWarmStart, rawMap)
+	}
+
+	@Synchronized
+	fun getLastSolvedStrapGamma(): DoubleArray? {
+		val gam = pendingMountingOutcome?.solvedStrapGamma
+			?: lastCanonicalStrapGamma
+			?: lastProposal?.solvedStrapGamma
+			?: return null
+		return gam.copyOf()
+	}
+
+	@Synchronized
+	fun getLastRawSlotForCanonical(): IntArray {
+		val rawMap = pendingMountingOutcome?.rawSlotForCanonical ?: lastRawSlotForCanonical
+		return rawMap.copyOf()
 	}
 
 	@Synchronized
@@ -1480,6 +1503,7 @@ class PhysicsProportionsCalibrator {
 		lastProposal = null
 		pendingMountingOutcome = null
 		lastCanonicalStrapWarmStart = null
+		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
 		releaseCaptureFrames()
 		return failedProposal(reason, headUsed)

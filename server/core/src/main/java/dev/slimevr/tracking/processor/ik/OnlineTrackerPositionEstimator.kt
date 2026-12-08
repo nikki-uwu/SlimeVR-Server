@@ -114,7 +114,8 @@ class OnlineTrackerPositionEstimator(
 		const val VERIFY_MAX_REL_RMS = 0.95
 		const val VERIFY_MAX_DU_M = 0.065
 		const val MOUNT_ROT_APPLY_MIN_DEG = 0.5
-		const val MOUNT_ROT_INVALIDATE_DEG = 25.0
+		const val MOUNT_ROT_INVALIDATE_DEG = 75.0
+		const val STRAP_GAMMA_OVERWRITE_THRESH = 0.65
 		const val VERIFY_REL_DU_GATE_M = 0.055
 		const val SLIP_BOUT_EXC_S = 3.0
 		const val SLIP_BOUT_MIN_Y2 = 1.5
@@ -279,7 +280,7 @@ class OnlineTrackerPositionEstimator(
 			else -> false
 		}
 
-		private fun isValidSingleEdgeGeometry(
+		internal fun isValidSingleEdgeGeometry(
 			e: Int,
 			v0: Double,
 			v1: Double,
@@ -1121,6 +1122,7 @@ class OnlineTrackerPositionEstimator(
 	private val edgeVerifying = BooleanArray(totalEdges)
 	private val edgeVerifiedLock = BooleanArray(totalEdges)
 	private val edgeWarmTrusted = BooleanArray(totalEdges)
+	private val edgeKeptInLastMerge = BooleanArray(totalEdges)
 	private val verSumY2 = DoubleArray(totalEdges)
 	private val verExcS = DoubleArray(totalEdges)
 	private val verNextEigCheckS = DoubleArray(totalEdges)
@@ -1203,6 +1205,7 @@ class OnlineTrackerPositionEstimator(
 	private val mountDeltaMat9 = DoubleArray(NUM_TRACKERS * 9)
 	private val mountDeltaDeg = DoubleArray(NUM_TRACKERS)
 	private val mountDeltaValid = BooleanArray(NUM_TRACKERS)
+	private val rightMountTmpQ4 = DoubleArray(4)
 
 	// 1 Hz stability ring buffer (16 snapshots x 9*6 doubles)
 	private val histTime = DoubleArray(HIST_CAP) { -1e9 }
@@ -1435,27 +1438,43 @@ class OnlineTrackerPositionEstimator(
 		v5: Double,
 	): Boolean {
 		val nom = uNominal[e]
-		val dp = sqrt(
-			(v0 - nom[0]) *
-				(v0 - nom[0]) +
-				(v1 - nom[1]) *
-				(v1 - nom[1]) +
-				(v2 - nom[2]) *
-				(v2 - nom[2]),
-		)
-		val dc = sqrt(
-			(v3 - nom[3]) *
-				(v3 - nom[3]) +
-				(v4 - nom[4]) *
-				(v4 - nom[4]) +
-				(v5 - nom[5]) *
-				(v5 - nom[5]),
-		)
-		// CH->L/R_UA parent endpoint spans front-chest strap to shoulder joint (allow MAX_SAVED_RADIAL_M = 0.30 m);
-		// WAIST->CHEST and direct HIP->CHEST child endpoints span front sternum (allow 0.24 m).
-		val maxDevP = if (e == 6 || e == 7) IkHeadingConfigManager.MAX_SAVED_RADIAL_M else 0.16
-		val maxDevC = if (e == 1 || e == IkDefaults.EDGE_HIP_CHEST_DIRECT) 0.24 else 0.16
-		return dp <= maxDevP && dc <= maxDevC
+		// Check radial (XZ) and axial (Y) deviations separately so realistic straps anywhere along
+		// [0.10*L, 0.95*L] are accepted while radial YAML outliers are still rejected.
+		val dradP = hypot(v0 - nom[0], v2 - nom[2])
+		val dradC = hypot(v3 - nom[3], v5 - nom[5])
+		val daxP = abs(v1 - nom[1])
+		val daxC = abs(v4 - nom[4])
+		val maxRadP = if (e == 6 || e == 7) IkHeadingConfigManager.MAX_SAVED_RADIAL_M else 0.16
+		val maxRadC = if (e == 1 || e == IkDefaults.EDGE_HIP_CHEST_DIRECT) 0.24 else 0.16
+		val maxAxP: Double
+		val maxAxC: Double
+		when (e) {
+			4, 5 -> {
+				maxAxP = max(0.24, 0.65 * boneUpperLegLen)
+				maxAxC = max(0.24, 0.65 * boneLowerLegLen)
+			}
+
+			2, 3 -> {
+				maxAxP = 0.24
+				maxAxC = max(0.24, 0.65 * boneUpperLegLen)
+			}
+
+			6, 7 -> {
+				maxAxP = max(0.24, 0.65 * boneLCh)
+				maxAxC = max(0.24, 0.65 * boneUpperArmLen)
+			}
+
+			1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> {
+				maxAxP = 0.24
+				maxAxC = max(0.26, 0.65 * boneLCh)
+			}
+
+			else -> {
+				maxAxP = 0.24
+				maxAxC = 0.24
+			}
+		}
+		return dradP <= maxRadP && dradC <= maxRadC && daxP <= maxAxP && daxC <= maxAxC
 	}
 
 	private fun applyWarmStartEdges(
@@ -1464,6 +1483,7 @@ class OnlineTrackerPositionEstimator(
 		loadedCount: Int,
 	) {
 		edgeWarmTrusted.fill(false)
+		edgeKeptInLastMerge.fill(false)
 		for (ed in ALL_EDGES) {
 			val e = ed.index
 			val vals = if (edgeOk[e]) savedOffsets[ed.name] else null
@@ -1566,6 +1586,192 @@ class OnlineTrackerPositionEstimator(
 			asLists[k] = v.toList()
 		}
 		return loadWarmStartPerEdgeGuarded(asLists)
+	}
+
+	/**
+	 * Per-edge guarded warm-start merge gated by Wave 3 [strapGamma].
+	 *
+	 * When [strapGamma] is supplied, any edge that is already GREEN or warm-trusted in OTPE
+	 * with `strapGamma[e] < STRAP_GAMMA_OVERWRITE_THRESH` (0.65) keeps its existing learned strap
+	 * (transported by `R_new^-1 * R_old` when [skeleton] is supplied) and arms `edgeVerifying`
+	 * instead of being overwritten by a weak Auto-Mount solve.
+	 */
+	@JvmOverloads
+	fun mergeWarmStartPerEdgeGuarded(
+		savedOffsets: Map<String, DoubleArray>?,
+		strapGamma: DoubleArray?,
+		skeleton: HumanSkeleton? = null,
+		allowKeepMask: BooleanArray? = null,
+	): Int {
+		if (strapGamma == null) {
+			return loadWarmStartDoubleArrays(savedOffsets ?: emptyMap())
+		}
+		edgeKeptInLastMerge.fill(false)
+		if (skeleton != null) {
+			computeMountRotFixDeltas(skeleton)
+		} else {
+			mountDeltaDeg.fill(0.0)
+			mountDeltaValid.fill(false)
+		}
+
+		val t6 = DoubleArray(6)
+		val a6 = DoubleArray(6)
+		var loadedCount = 0
+		var anyKept = false
+
+		for (ed in ALL_EDGES) {
+			val e = ed.index
+			val ps = ed.parent
+			val cs = ed.child
+			val wasTrusted = edgeGreen[e] || edgeWarmTrusted[e]
+			val canKeep = if (allowKeepMask != null && e < allowKeepMask.size) allowKeepMask[e] else true
+			val gamE = if (e < strapGamma.size && strapGamma[e].isFinite()) strapGamma[e] else 0.0
+
+			var kept = false
+			if (wasTrusted && canKeep && gamE < STRAP_GAMMA_OVERWRITE_THRESH) {
+				val dp = if (skeleton != null && mountDeltaValid[ps]) mountDeltaDeg[ps] else 0.0
+				val dc = if (skeleton != null && mountDeltaValid[cs]) mountDeltaDeg[cs] else 0.0
+				val maxD = max(dp, dc)
+				val okKeep = when {
+					maxD <= MOUNT_ROT_APPLY_MIN_DEG -> {
+						System.arraycopy(uHat[e], 0, t6, 0, 6)
+						isValidSingleEdgeGeometry(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5])
+					}
+
+					maxD <= MOUNT_ROT_INVALIDATE_DEG -> {
+						System.arraycopy(uHat[e], 0, t6, 0, 6)
+						if (dp > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, ps * 9, t6, 0)
+						if (dc > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, cs * 9, t6, 3)
+						isValidSingleEdgeGeometry(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5]) &&
+							isEdgeWithinNominalDev(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5])
+					}
+
+					else -> false
+				}
+				if (okKeep) {
+					kept = true
+					anyKept = true
+					edgeKeptInLastMerge[e] = true
+					loadedCount++
+					System.arraycopy(t6, 0, uPrior[e], 0, 6)
+					System.arraycopy(t6, 0, uOnlineHat[e], 0, 6)
+					System.arraycopy(t6, 0, uHat[e], 0, 6)
+					if (e == 6 || e == 7) {
+						val aIdx = e - 6
+						if (edgeWarmTrusted[e] || maxD <= MOUNT_ROT_APPLY_MIN_DEG) {
+							System.arraycopy(t6, 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+							System.arraycopy(t6, 0, uHeadingArmHat[aIdx], 0, 6)
+						} else {
+							System.arraycopy(uHeadingArmHat[aIdx], 0, a6, 0, 6)
+							if (dp > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, ps * 9, a6, 0)
+							if (dc > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, cs * 9, a6, 3)
+							if (isValidSingleEdgeGeometry(e, a6[0], a6[1], a6[2], a6[3], a6[4], a6[5]) &&
+								isEdgeWithinNominalDev(e, a6[0], a6[1], a6[2], a6[3], a6[4], a6[5])
+							) {
+								System.arraycopy(a6, 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+								System.arraycopy(a6, 0, uHeadingArmHat[aIdx], 0, 6)
+							} else {
+								System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+								System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+							}
+						}
+						armGram[aIdx].fill(0.0)
+						armRhs[aIdx].fill(0.0)
+						armWeightedDt[aIdx] = 0.0
+					}
+					gram[e].fill(0.0)
+					rhs[e].fill(0.0)
+					edgeWeightedDt[e] = 0.0
+					edgeLambda[e] = WARM_LAMBDA
+					edgeStabCm[e] = 0.0
+					val meVal = max(edgeOnlineMinEig[e], greenMinEigThresh(e))
+					edgeOnlineMinEig[e] = meVal
+					edgeMinEig[e] = meVal
+					edgeWarmTrusted[e] = true
+					edgeGreen[e] = true
+					edgeVerifying[e] = true
+					edgeVerifiedLock[e] = false
+					verSumY2[e] = 0.0
+					verExcS[e] = 0.0
+					verNextEigCheckS[e] = 0.0
+					lastVerifyRelRms[e] = Double.NaN
+					lastVerifyDuM[e] = Double.NaN
+					lastVerifyMinEig[e] = Double.NaN
+					resetSlipStateForEdge(e)
+					resetEdgeYawAlign(e)
+				}
+			}
+
+			if (kept) continue
+
+			val vals = savedOffsets?.get(ed.name)
+			val useV = vals != null &&
+				vals.size == 6 &&
+				isValidSingleEdgeGeometry(e, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]) &&
+				isEdgeWithinNominalDev(e, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+			if (useV) {
+				System.arraycopy(vals, 0, uPrior[e], 0, 6)
+				System.arraycopy(vals, 0, uOnlineHat[e], 0, 6)
+				System.arraycopy(vals, 0, uHat[e], 0, 6)
+				edgeLambda[e] = WARM_LAMBDA
+				edgeWarmTrusted[e] = true
+				loadedCount++
+			} else {
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+				edgeLambda[e] = COLD_LAMBDA
+				edgeWarmTrusted[e] = false
+			}
+			if (e == 6 || e == 7) {
+				val aIdx = e - 6
+				val srcArm = if (useV) uHat[e] else uMinimax[e]
+				System.arraycopy(srcArm, 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+				System.arraycopy(srcArm, 0, uHeadingArmHat[aIdx], 0, 6)
+				armGram[aIdx].fill(0.0)
+				armRhs[aIdx].fill(0.0)
+				armWeightedDt[aIdx] = 0.0
+			}
+			gram[e].fill(0.0)
+			rhs[e].fill(0.0)
+			edgeWeightedDt[e] = 0.0
+			edgeGreen[e] = false
+			edgeVerifying[e] = false
+			edgeVerifiedLock[e] = false
+			verSumY2[e] = 0.0
+			verExcS[e] = 0.0
+			verNextEigCheckS[e] = 0.0
+			lastVerifyRelRms[e] = Double.NaN
+			lastVerifyDuM[e] = Double.NaN
+			lastVerifyMinEig[e] = Double.NaN
+			resetSlipStateForEdge(e)
+			resetEdgeYawAlign(e)
+		}
+
+		if (skeleton != null) {
+			val chD = if (mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
+			if (anyKept && chD > MOUNT_ROT_APPLY_MIN_DEG) {
+				gramCh.fill(0.0)
+				rhsCh.fill(0.0)
+				System.arraycopy(uChHat, 0, solveX3, 0, 3)
+				rotateVec3InPlace(mountDeltaMat9, 2 * 9, solveX3, 0)
+				val chNorm = sqrt(solveX3[0] * solveX3[0] + solveX3[1] * solveX3[1] + solveX3[2] * solveX3[2])
+				if (chD <= MOUNT_ROT_INVALIDATE_DEG && chNorm.isFinite() && chNorm <= MAX_LEVER_M && solveX3[1] >= 0.05) {
+					System.arraycopy(solveX3, 0, uChHat, 0, 3)
+				} else {
+					System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+				}
+			}
+			captureCurrentMountRotFix(skeleton)
+		}
+
+		warmStarted = loadedCount > 0
+		lambdaPrior = if (loadedCount > 0) WARM_LAMBDA else COLD_LAMBDA
+		clearM4aState()
+		onlineStrapVersion++
+		publishHeadingSnapshot()
+		lastSnapshot = buildSnapshot()
+		return loadedCount
 	}
 
 	fun exportOffsetsMap(): Map<String, List<Double>> {
@@ -1739,6 +1945,8 @@ class OnlineTrackerPositionEstimator(
 
 	fun isEdgeWarmTrusted(edgeIndex: Int): Boolean = edgeWarmTrusted[edgeIndex]
 
+	internal fun isEdgeKeptInLastMerge(edgeIndex: Int): Boolean = edgeKeptInLastMerge[edgeIndex]
+
 	fun isEdgeVerifying(edgeIndex: Int): Boolean = edgeVerifying[edgeIndex]
 
 	fun getLastVerifyRelRms(edgeIndex: Int): Double = lastVerifyRelRms[edgeIndex]
@@ -1894,23 +2102,13 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	private fun captureSlotMountRotFix(slot: Int, tr: dev.slimevr.tracking.trackers.Tracker) {
-		val rh = tr.resetsHandler
-		val qm = rh.mountRotFix
-		val qt = rh.tposeDownFix
-		// Effective right-side bone-space transform P = (mountRotFix * tposeDownFix).unit(),
-		// computed in pure primitives (0 B boxing) for ArmsResetModes.TPOSE_DOWN exactness.
-		val mx = qm.x.toDouble()
-		val my = qm.y.toDouble()
-		val mz = qm.z.toDouble()
-		val mw = qm.w.toDouble()
-		val tx = qt.x.toDouble()
-		val ty = qt.y.toDouble()
-		val tz = qt.z.toDouble()
-		val tw = qt.w.toDouble()
-		var qx = mw * tx + mx * tw + my * tz - mz * ty
-		var qy = mw * ty - mx * tz + my * tw + mz * tx
-		var qz = mw * tz + mx * ty - my * tx + mz * tw
-		var qw = mw * tw - mx * tx - my * ty - mz * tz
+		// Full right-side sensor-to-bone frame R_right = mountingOrientation * attachmentFix * mountRotFix * tposeDownFix.
+		// Composed in FP64 to avoid float intermediate rounding and eliminate gyroFix room-turn leak.
+		tr.resetsHandler.copyRightMountRotD(rightMountTmpQ4)
+		var qx = rightMountTmpQ4[0]
+		var qy = rightMountTmpQ4[1]
+		var qz = rightMountTmpQ4[2]
+		var qw = rightMountTmpQ4[3]
 		val n2 = qx * qx + qy * qy + qz * qz + qw * qw
 		if (!n2.isFinite() || n2 < 1e-12) {
 			qx = 0.0
@@ -1973,21 +2171,11 @@ class OnlineTrackerPositionEstimator(
 		for (k in 0 until NUM_TRACKERS) {
 			if (!hasLastMountRotFix[k]) continue
 			val tr = resolveSlotTracker(skeleton, k) ?: continue
-			val rh = tr.resetsHandler
-			val qm = rh.mountRotFix
-			val qt = rh.tposeDownFix
-			val mx = qm.x.toDouble()
-			val my = qm.y.toDouble()
-			val mz = qm.z.toDouble()
-			val mw = qm.w.toDouble()
-			val tx = qt.x.toDouble()
-			val ty = qt.y.toDouble()
-			val tz = qt.z.toDouble()
-			val tw = qt.w.toDouble()
-			var nx = mw * tx + mx * tw + my * tz - mz * ty
-			var ny = mw * ty - mx * tz + my * tw + mz * tx
-			var nz = mw * tz + mx * ty - my * tx + mz * tw
-			var nw = mw * tw - mx * tx - my * ty - mz * tz
+			tr.resetsHandler.copyRightMountRotD(rightMountTmpQ4)
+			var nx = rightMountTmpQ4[0]
+			var ny = rightMountTmpQ4[1]
+			var nz = rightMountTmpQ4[2]
+			var nw = rightMountTmpQ4[3]
 			val nn2 = nx * nx + ny * ny + nz * nz + nw * nw
 			if (!nn2.isFinite() || nn2 < 1e-12) {
 				nx = 0.0
@@ -2006,8 +2194,8 @@ class OnlineTrackerPositionEstimator(
 			val oy = lastMountRotFixQ4[qOff + 1]
 			val oz = lastMountRotFixQ4[qOff + 2]
 			val ow = lastMountRotFixQ4[qOff + 3]
-			// Rigid-body invariance under P_old -> P_new (P = mountRotFix * tposeDownFix) requires
-			// P_new * u_new == P_old * u_old, so dM = qNew.inv() * qOld and u_new = R(dM) * u_old.
+			// Rigid-body invariance under R_old -> R_new (R_right = mount_ori * attach_fix * mount_fix * tpose_fix)
+			// requires R_new * u_new == R_old * u_old, so dM = R_new.inv() * R_old and u_new = R(dM) * u_old.
 			val ix = -nx
 			val iy = -ny
 			val iz = -nz
@@ -2283,6 +2471,7 @@ class OnlineTrackerPositionEstimator(
 			edgeVerifying[e] = false
 			edgeVerifiedLock[e] = false
 			edgeWarmTrusted[e] = false
+			edgeKeptInLastMerge[e] = false
 			verSumY2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
@@ -2358,6 +2547,7 @@ class OnlineTrackerPositionEstimator(
 			edgeVerifying[e] = false
 			edgeVerifiedLock[e] = false
 			edgeWarmTrusted[e] = false
+			edgeKeptInLastMerge[e] = false
 			verSumY2[e] = 0.0
 			verExcS[e] = 0.0
 			verNextEigCheckS[e] = 0.0
@@ -4510,6 +4700,7 @@ class OnlineTrackerPositionEstimator(
 		edgeVerifiedLock[e] = false
 		edgeGreen[e] = false
 		edgeWarmTrusted[e] = false
+		edgeKeptInLastMerge[e] = false
 		edgeOnlineMinEig[e] = 0.0
 		edgeMinEig[e] = 0.0
 		edgeStabCm[e] = 999.0

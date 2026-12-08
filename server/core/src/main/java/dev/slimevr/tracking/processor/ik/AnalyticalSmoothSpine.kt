@@ -42,6 +42,7 @@ class AnalyticalSmoothSpine(
 	private val skeleton: HumanSkeleton?,
 	private val autoHeadingProvider: (() -> AutoHeadingRecovery?)? = null,
 	private val disturbanceFilterProvider: (() -> HighDisturbanceTrackerFilter?)? = null,
+	private val onlineMountingProvider: (() -> OnlineMountingEstimator?)? = null,
 ) {
 
 	companion object {
@@ -497,6 +498,7 @@ class AnalyticalSmoothSpine(
 
 		val ah = autoHeadingProvider?.invoke()
 		val pg = disturbanceFilterProvider?.invoke()
+		val om = onlineMountingProvider?.invoke() ?: skel.ikHeadingManager.onlineMounting
 		val ph = head.position
 		val qHead = head.getRotation()
 		if (!ph.x.isFinite() ||
@@ -510,13 +512,13 @@ class AnalyticalSmoothSpine(
 		}
 		val hasSeparateWaist = (skel.hipTracker != null && skel.waistTracker != null)
 		val waistSlot = if (hasSeparateWaist) 1 else 0
-		val allSlotsValid = packImu7Rot(0, pelvis, ah, 0, pg, 0, qHpYawScratch4) &&
-			packImu7Rot(1, waist, ah, waistSlot, pg, waistSlot, null) &&
-			packImu7Rot(2, chest, ah, 2, pg, 2, qChYawScratch4) &&
-			packImu7Rot(3, lTh, ah, 3, pg, 3, null) &&
-			packImu7Rot(4, rTh, ah, 4, pg, 4, null) &&
-			packImu7Rot(5, lSh, ah, 5, pg, 5, null) &&
-			packImu7Rot(6, rSh, ah, 6, pg, 6, null)
+		val allSlotsValid = packImu7Rot(0, pelvis, ah, om, 0, pg, 0, qHpYawScratch4) &&
+			packImu7Rot(1, waist, ah, om, waistSlot, pg, waistSlot, null) &&
+			packImu7Rot(2, chest, ah, om, 2, pg, 2, qChYawScratch4) &&
+			packImu7Rot(3, lTh, ah, om, 3, pg, 3, null) &&
+			packImu7Rot(4, rTh, ah, om, 4, pg, 4, null) &&
+			packImu7Rot(5, lSh, ah, om, 5, pg, 5, null) &&
+			packImu7Rot(6, rSh, ah, om, 6, pg, 6, null)
 		if (!allSlotsValid) {
 			isActive = false
 			latestDeltasRad.fill(0f)
@@ -1403,6 +1405,7 @@ class AnalyticalSmoothSpine(
 		idx: Int,
 		tracker: Tracker,
 		ah: AutoHeadingRecovery?,
+		om: OnlineMountingEstimator?,
 		yawSlot: Int,
 		pg: HighDisturbanceTrackerFilter?,
 		guardSlot: Int,
@@ -1419,7 +1422,13 @@ class AnalyticalSmoothSpine(
 			}
 			return true
 		}
-		val yawRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
+		val ahYaw = ah?.getAppliedYawRad(yawSlot) ?: 0f
+		val omYaw = if (om != null && yawSlot in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+			om.getYawCompRad(yawSlot)
+		} else {
+			0f
+		}
+		val yawRad = ahYaw + omYaw
 		val qBase = tracker.getRotation()
 		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) return false
 		if (yawRad != 0f) {

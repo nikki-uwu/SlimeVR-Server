@@ -23,6 +23,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -286,6 +287,7 @@ class IkHeadingManager(
 		skeleton,
 		autoHeadingProvider = { autoHeading },
 		disturbanceFilterProvider = { highDisturbanceFilter },
+		onlineMountingProvider = { onlineMounting },
 	)
 	val hmdRecenterGuard = HmdRecenterGuard()
 	val proportions = PhysicsProportionsCalibrator()
@@ -494,13 +496,69 @@ class IkHeadingManager(
 		}
 	}
 
-	private fun persistWarmStartOffsetsAsync() {
+	/**
+	 * Selective persistence of warm-start strap offsets to `ik_heading_config.yml`.
+	 * When [strapGamma] is provided, only edges with strong Wave 3 observability
+	 * (`strapGamma[e] >= STRAP_GAMMA_OVERWRITE_THRESH`) OR edges that OTPE explicitly kept
+	 * from an already-trusted learned state during the last guarded merge
+	 * (`isEdgeKeptInLastMerge(e)`) may overwrite existing saved disk straps; weak Auto-Mount
+	 * edges (`strapGamma[e] < 0.65`) on cold or overwritten edges NEVER overwrite existing
+	 * saved disk straps (even after [onMountingReset] promotes `edgeWarmTrusted` to
+	 * `edgeGreen` in memory), and only seed edges that have no saved entry on disk yet.
+	 */
+	internal fun persistWarmStartOffsetsAsync(strapGamma: DoubleArray? = null) {
 		val offsetsMap = trackerPositionEstimator.exportOffsetsMap()
-		if (!IkHeadingConfigManager.isValidSavedStrapOffsets(offsetsMap)) return
-		persistOffsetsMapAsync(
-			offsetsMap,
-			"[OnlineTrackerPositionEstimator] Persisted warm-start strap offsets to ik_heading_config.yml",
-		)
+		if (strapGamma == null) {
+			if (!IkHeadingConfigManager.isValidSavedStrapOffsets(offsetsMap)) return
+			persistOffsetsMapAsync(
+				offsetsMap,
+				"[OnlineTrackerPositionEstimator] Persisted warm-start strap offsets to ik_heading_config.yml",
+			)
+			return
+		}
+		val overwriteCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
+		val seedIfMissingCopy = LinkedHashMap<String, List<Double>>(offsetsMap.size)
+		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
+			val vals = offsetsMap[ed.name] ?: continue
+			val e = ed.index
+			val gam = if (e < strapGamma.size && strapGamma[e].isFinite()) strapGamma[e] else 0.0
+			val keptTrusted = trackerPositionEstimator.isEdgeKeptInLastMerge(e)
+			if (gam >= OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH || keptTrusted) {
+				overwriteCopy[ed.name] = vals.toList()
+			} else if (trackerPositionEstimator.isEdgeWarmTrusted(e) || trackerPositionEstimator.isEdgeGreen(e)) {
+				seedIfMissingCopy[ed.name] = vals.toList()
+			}
+		}
+		if (overwriteCopy.isEmpty() && seedIfMissingCopy.isEmpty()) return
+		val savedAtMs = System.currentTimeMillis()
+		val gen = strapResetGen
+		try {
+			persistExecutor.execute {
+				if (strapResetGen != gen) return@execute
+				updateConfig { cfg ->
+					if (strapResetGen != gen) return@updateConfig
+					val merged = LinkedHashMap<String, List<Double>>(cfg.savedStrapOffsets)
+					var changed = false
+					for ((k, v) in overwriteCopy) {
+						merged[k] = v
+						changed = true
+					}
+					for ((k, v) in seedIfMissingCopy) {
+						if (!merged.containsKey(k)) {
+							merged[k] = v
+							changed = true
+						}
+					}
+					if (changed && IkHeadingConfigManager.isValidSavedStrapOffsets(merged)) {
+						cfg.savedStrapOffsets = merged
+						cfg.savedStrapTimestampMs = savedAtMs
+					}
+				}
+				LogManager.info("[OnlineTrackerPositionEstimator] Selectively persisted warm-start strap offsets to ik_heading_config.yml")
+			}
+		} catch (_: RejectedExecutionException) {
+			// Shutdown already in progress; ignore late persistence request cleanly.
+		}
 	}
 
 	private fun forEachLiveTracker(action: (Tracker) -> Unit) {
@@ -508,7 +566,7 @@ class IkHeadingManager(
 		fillBodyTrackersScratch().forEach(action)
 	}
 
-	private fun syncCalibratedMountingMode(calibrated: Boolean) {
+	internal fun syncCalibratedMountingMode(calibrated: Boolean) {
 		sharkMountingCalibrated = calibrated
 		autoHeading.setCalibratedMountingMode(calibrated)
 		backgroundReferenceEstimator.setCalibratedMountingMode(calibrated)
@@ -603,13 +661,52 @@ class IkHeadingManager(
 	}
 
 	/**
-	 * Zero-allocation lookup of SHARK AutoHeading's currently applied downstream bone yaw (rad)
-	 * for [tracker]'s canonical slot, or 0f if inactive or non-SHARK. Allows StayAligned on
-	 * non-SHARK child/neighbor slots (feet, neck, separate upper chest) to see SHARK-corrected
-	 * parent headings.
+	 * Zero-allocation lookup of [OnlineMountingEstimator]'s currently applied mounting yaw offset
+	 * (rad) for [tracker]'s canonical slot `0..6`, used during calibrated `resetTrackersYaw` so
+	 * `resetYaw` injects `mHat` into `yawFix` without mutating `yawResetOffsetRad`.
+	 */
+	fun getOnlineMountYawResetOffsetRad(tracker: Tracker?): Float {
+		if (!sharkMasterEnabled || tracker == null || !tracker.status.sendData || !onlineMounting.enabled) return 0f
+		if (IkDefaults.isExternal6DofOptical(tracker)) return 0f
+		val slot = when {
+			tracker === skeleton.hipTracker -> IkDefaults.IMU_HIP
+
+			tracker === skeleton.waistTracker -> {
+				if (skeleton.hipTracker != null && skeleton.hipTracker!!.status.sendData) {
+					IkDefaults.IMU_WAIST
+				} else {
+					IkDefaults.IMU_HIP
+				}
+			}
+
+			tracker === skeleton.chestTracker -> IkDefaults.IMU_CHEST
+
+			tracker === skeleton.upperChestTracker &&
+				(skeleton.chestTracker == null || !skeleton.chestTracker!!.status.sendData) -> IkDefaults.IMU_CHEST
+
+			tracker === skeleton.leftUpperLegTracker -> IkDefaults.IMU_L_THIGH
+
+			tracker === skeleton.rightUpperLegTracker -> IkDefaults.IMU_R_THIGH
+
+			tracker === skeleton.leftLowerLegTracker -> IkDefaults.IMU_L_SHIN
+
+			tracker === skeleton.rightLowerLegTracker -> IkDefaults.IMU_R_SHIN
+
+			else -> -1
+		}
+		if (slot < 0) return 0f
+		val rad = (onlineMounting.getAppliedMountOffsetDeg(slot) * IkDefaults.DEG_TO_RAD).toFloat()
+		return if (abs(rad) > 1e-5f) rad else 0f
+	}
+
+	/**
+	 * Zero-allocation lookup of SHARK AutoHeading + OnlineMounting yaw-compensation currently
+	 * applied downstream bone yaw (rad) for [tracker]'s canonical slot, or 0f if inactive or
+	 * non-SHARK. Allows StayAligned on non-SHARK child/neighbor slots (feet, neck, separate
+	 * upper chest) to see SHARK-corrected parent headings.
 	 */
 	fun getDownstreamYawRadForTracker(tracker: Tracker?): Float {
-		if (!sharkMasterEnabled || tracker == null || !tracker.status.sendData || !autoHeading.isApplyingLive()) return 0f
+		if (!sharkMasterEnabled || tracker == null || !tracker.status.sendData) return 0f
 		if (IkDefaults.isExternal6DofOptical(tracker)) return 0f
 		val slot = when {
 			tracker === skeleton.hipTracker -> IkDefaults.IMU_HIP
@@ -641,7 +738,10 @@ class IkHeadingManager(
 
 			else -> -1
 		}
-		return if (slot >= 0) autoHeading.getAppliedYawRad(slot) else 0f
+		if (slot < 0) return 0f
+		val ahRad = if (autoHeading.isApplyingLive()) autoHeading.getAppliedYawRad(slot) else 0f
+		val omRad = if (slot < OnlineMountingEstimator.NUM_SLOTS) onlineMounting.getYawCompRad(slot) else 0f
+		return ahRad + omRad
 	}
 
 	/**
@@ -1084,7 +1184,7 @@ class IkHeadingManager(
 		backgroundReferenceEstimator.onYawReset()
 		sessionShiftDetector.onYawReset()
 		highDisturbanceFilter.onYawOrRecenterReset()
-		onlineMounting.onYawOrRecenterPause()
+		onlineMounting.onYawReset(latchYawComp = !sharkMountingCalibrated)
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -1314,14 +1414,14 @@ class IkHeadingManager(
 		try {
 			// Ignore stale pre-reset legTweaks.floorLevel (from uncalibrated feet); VR floor is 0.0 (matches FirstTimeSetupCalibrator)
 			val floorY = 0.0
-			var learnedLegCount = 0
-			val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
+			var learnedCount = 0
+			val uNom = Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
 				DoubleArray(6).also { dst ->
-					val useLearned = (e in 2..5) &&
-						(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
+					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
+						trackerPositionEstimator.isEdgeWarmTrusted(e)
 					if (useLearned) {
 						trackerPositionEstimator.copyEdgeU(e, dst)
-						learnedLegCount++
+						learnedCount++
 					} else {
 						trackerPositionEstimator.copyEdgePrior(e, dst)
 					}
@@ -1331,7 +1431,7 @@ class IkHeadingManager(
 				hpm = skeleton.humanPoseManager,
 				yFloorM = floorY,
 				uNomPriors = uNom,
-				usingLearnedU = (learnedLegCount == 4),
+				usingLearnedU = (learnedCount > 0),
 			)
 		} finally {
 			setPausedForAutoBone(false)
@@ -1361,20 +1461,37 @@ class IkHeadingManager(
 			"apply" -> {
 				val prop = proportions.lastProposal
 				val warmStart = proportions.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = false)
+				val strapGamma = proportions.getLastSolvedStrapGamma()
+				val rawSlotMap = proportions.getLastRawSlotForCanonical()
 				val hadMount = prop?.mountingAvailable == true
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting)) {
 					propRecMeta = EMPTY_REC_META
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 					if (applyMounting && hadMount) {
-						if (warmStart != null && warmStart.isNotEmpty()) {
-							trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-							trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+						if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
+							if (strapGamma != null) {
+								val keepMask = BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
+									val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
+									val childOk = ed.child in rawSlotMap.indices && rawSlotMap[ed.child] == ed.child
+									val parentOk = ed.parent < 0 || (ed.parent in rawSlotMap.indices && rawSlotMap[ed.parent] == ed.parent)
+									childOk && parentOk
+								}
+								trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+									savedOffsets = warmStart,
+									strapGamma = strapGamma,
+									skeleton = skeleton,
+									allowKeepMask = keepMask,
+								)
+							} else if (warmStart != null && warmStart.isNotEmpty()) {
+								trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+								trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+							}
 						}
 						onMountingReset(clearMountingResult = true, yawResetIncluded = true, sharkCalibrated = true)
 						sessionShiftDetector.markCalibratedThisSession()
-						if (warmStart != null && warmStart.isNotEmpty()) {
-							persistWarmStartOffsetsAsync()
+						if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
+							persistWarmStartOffsetsAsync(strapGamma)
 						}
 					} else {
 						analyticalSpine.reset()
@@ -1421,8 +1538,9 @@ class IkHeadingManager(
 		}
 		if (outcome.valid) {
 			val warmStart = outcome.solvedStrapWarmStart
-			if (warmStart != null && warmStart.isNotEmpty()) {
-				persistWarmStartOffsetsAsync()
+			val strapGamma = outcome.solvedStrapGamma
+			if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
+				persistWarmStartOffsetsAsync(strapGamma)
 			}
 		}
 	}
@@ -1495,7 +1613,7 @@ class IkHeadingManager(
 					onMountingApplied = {
 						onMountingReset(clearMountingResult = false, yawResetIncluded = true, sharkCalibrated = true)
 						sessionShiftDetector.markCalibratedThisSession()
-						persistWarmStartOffsetsAsync()
+						persistWarmStartOffsetsAsync(firstTimeSetup.lastAppliedStrapGamma)
 					},
 					onNoMountingApplied = {
 						liveSwapMonitor.reset()
@@ -1769,17 +1887,14 @@ class IkHeadingManager(
 		val lSn = hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble()
 		val lUa = hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM).toDouble()
 		val wh = 0.5 * hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
-		val warm = trackerPositionEstimator.warmStarted
 
 		val out = ArrayList<TrackerVisualView>(9)
 
 		// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST; fallback to E0 only if neither thigh edge is learned)
 		run {
-			val gW = trackerPositionEstimator.isEdgeGreen(0)
-			val gL = trackerPositionEstimator.isEdgeGreen(2)
-			val gR = trackerPositionEstimator.isEdgeGreen(3)
-			val useL = gL || warm
-			val useR = gR || warm
+			val gW = trackerPositionEstimator.isEdgeGreen(0) || trackerPositionEstimator.isEdgeWarmTrusted(0)
+			val useL = trackerPositionEstimator.isEdgeGreen(2) || trackerPositionEstimator.isEdgeWarmTrusted(2)
+			val useR = trackerPositionEstimator.isEdgeGreen(3) || trackerPositionEstimator.isEdgeWarmTrusted(3)
 			val learned = useL || useR || gW
 			val rawLoc = if (useL || useR) {
 				var sx = 0.0
@@ -1818,7 +1933,7 @@ class IkHeadingManager(
 
 		// 1: WAIST (bone head = WAIST->CHEST joint -> localOffset = -u_p(edge 1))
 		run {
-			val learned = trackerPositionEstimator.isEdgeGreen(1) || warm
+			val learned = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
 			val rawLoc = if (learned) {
 				trackerPositionEstimator.copyEdgeU(1, u6Scratch)
 				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
@@ -1836,7 +1951,7 @@ class IkHeadingManager(
 
 		// 2: CHEST (chestBone head is chestLen above WAIST->CHEST joint -> localOffset = [0,-chestLen,0] - u_c(edge 1))
 		run {
-			val learned = trackerPositionEstimator.isEdgeGreen(1) || warm
+			val learned = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
 			val rawLoc = if (learned) {
 				trackerPositionEstimator.copyEdgeU(1, u6Scratch)
 				doubleArrayOf(-u6Scratch[3], -chestLen - u6Scratch[4], -u6Scratch[5])
@@ -1861,7 +1976,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"LEFT_UPPER_LEG", BoneType.LEFT_UPPER_LEG, skeleton.leftUpperLegBone,
-				skeleton.leftUpperLegTracker, 2, warm,
+				skeleton.leftUpperLegTracker, 2,
 				doubleArrayOf(0.0, -0.5 * lTh, -0.055),
 				rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
 				ahSnap.appliedYawDeg[3],
@@ -1872,7 +1987,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"RIGHT_UPPER_LEG", BoneType.RIGHT_UPPER_LEG, skeleton.rightUpperLegBone,
-				skeleton.rightUpperLegTracker, 3, warm,
+				skeleton.rightUpperLegTracker, 3,
 				doubleArrayOf(0.0, -0.5 * lTh, -0.055),
 				rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
 				ahSnap.appliedYawDeg[4],
@@ -1883,7 +1998,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"LEFT_LOWER_LEG", BoneType.LEFT_LOWER_LEG, skeleton.leftLowerLegBone,
-				skeleton.leftLowerLegTracker, 4, warm,
+				skeleton.leftLowerLegTracker, 4,
 				doubleArrayOf(0.0, -0.5 * lSn, -0.035),
 				rMin = 0.025, rDefault = 0.035, rMax = 0.065, nomZ = -0.035,
 				ahSnap.appliedYawDeg[5],
@@ -1894,7 +2009,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"RIGHT_LOWER_LEG", BoneType.RIGHT_LOWER_LEG, skeleton.rightLowerLegBone,
-				skeleton.rightLowerLegTracker, 5, warm,
+				skeleton.rightLowerLegTracker, 5,
 				doubleArrayOf(0.0, -0.5 * lSn, -0.035),
 				rMin = 0.025, rDefault = 0.035, rMax = 0.065, nomZ = -0.035,
 				ahSnap.appliedYawDeg[6],
@@ -1905,7 +2020,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"LEFT_UPPER_ARM", BoneType.LEFT_UPPER_ARM, skeleton.leftUpperArmBone,
-				skeleton.leftUpperArmTracker, 6, warm,
+				skeleton.leftUpperArmTracker, 6,
 				doubleArrayOf(-0.065, -0.45 * lUa, 0.0),
 				rMin = 0.035, rDefault = 0.065, rMax = 0.095, nomZ = +0.065,
 				ahSnap.appliedYawDeg[7],
@@ -1916,7 +2031,7 @@ class IkHeadingManager(
 		out.add(
 			makeChildEdgeVisual(
 				"RIGHT_UPPER_ARM", BoneType.RIGHT_UPPER_ARM, skeleton.rightUpperArmBone,
-				skeleton.rightUpperArmTracker, 7, warm,
+				skeleton.rightUpperArmTracker, 7,
 				doubleArrayOf(+0.065, -0.45 * lUa, 0.0),
 				rMin = 0.035, rDefault = 0.065, rMax = 0.095, nomZ = +0.065,
 				ahSnap.appliedYawDeg[8],
@@ -1932,7 +2047,6 @@ class IkHeadingManager(
 		bone: Bone,
 		tracker: dev.slimevr.tracking.trackers.Tracker?,
 		edgeIndex: Int,
-		warm: Boolean,
 		nominal: DoubleArray,
 		rMin: Double,
 		rDefault: Double,
@@ -1940,7 +2054,8 @@ class IkHeadingManager(
 		nomZ: Double,
 		appliedYawDeg: Double,
 	): TrackerVisualView {
-		val learned = trackerPositionEstimator.isEdgeGreen(edgeIndex) || warm
+		val learned = trackerPositionEstimator.isEdgeGreen(edgeIndex) ||
+			trackerPositionEstimator.isEdgeWarmTrusted(edgeIndex)
 		val rawLoc = if (learned) {
 			trackerPositionEstimator.copyEdgeU(edgeIndex, u6Scratch)
 			doubleArrayOf(-u6Scratch[3], -u6Scratch[4], -u6Scratch[5])

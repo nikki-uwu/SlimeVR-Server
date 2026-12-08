@@ -128,6 +128,10 @@ class FirstTimeSetupCalibrator {
 	var captureState: SetupState = SetupState.IDLE
 		private set
 
+	@Volatile
+	var lastAppliedStrapGamma: DoubleArray? = null
+		private set
+
 	val isCapturing: Boolean
 		get() = captureState == SetupState.CAPTURING
 
@@ -298,6 +302,7 @@ class FirstTimeSetupCalibrator {
 	fun start(skeleton: HumanSkeleton) {
 		releaseCaptureFrames()
 		clearPendingSolve()
+		lastAppliedStrapGamma = null
 		lastSummary = null
 		lastError = null
 
@@ -655,10 +660,9 @@ class FirstTimeSetupCalibrator {
 				val s = initialSlots[bi]
 				if (!hasHip && s == IkDefaults.IMU_WAIST) IkDefaults.IMU_HIP else s
 			}
-			val usingLearnedU = (0..3).count { idx ->
-				val e = 2 + idx
-				trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted
-			} == 4
+			val usingLearnedU = (0 until IkDefaults.TOTAL_EDGE_SLOTS).any { e ->
+				trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.isEdgeWarmTrusted(e)
+			}
 
 			val propCal = PhysicsProportionsCalibrator()
 			val prop = solveWithSlotMapping(
@@ -1035,12 +1039,35 @@ class FirstTimeSetupCalibrator {
 			if (applied) {
 				trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 				if (applyMounting && effectiveProp.mountingAvailable) {
-					if (effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) {
-						trackerPositionEstimator.loadWarmStartDoubleArrays(effectiveWarmStart)
-						trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+					val effGam = effectiveProp.solvedStrapGamma
+					lastAppliedStrapGamma = effGam?.copyOf()
+					if ((effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) || effGam != null) {
+						val keepMask = if (!needReSolve && keepAssignedUnswapped) {
+							val rawArr = pendingRawSlotForCanonical
+							BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
+								val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
+								val childOk = ed.child in rawArr.indices && rawArr[ed.child] == ed.child
+								val parentOk = ed.parent < 0 || (ed.parent in rawArr.indices && rawArr[ed.parent] == ed.parent)
+								childOk && parentOk
+							}
+						} else {
+							null
+						}
+						if (effGam != null) {
+							trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+								savedOffsets = effectiveWarmStart,
+								strapGamma = effGam,
+								skeleton = skeleton,
+								allowKeepMask = keepMask,
+							)
+						} else if (effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) {
+							trackerPositionEstimator.loadWarmStartDoubleArrays(effectiveWarmStart)
+							trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+						}
 					}
 					onMountingApplied()
 				} else {
+					lastAppliedStrapGamma = null
 					onNoMountingApplied()
 				}
 			}
@@ -1317,9 +1344,9 @@ class FirstTimeSetupCalibrator {
 	private fun buildUNomPriors(
 		est: OnlineTrackerPositionEstimator,
 		useLearned: Boolean,
-	): Array<DoubleArray> = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
+	): Array<DoubleArray> = Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
 		DoubleArray(6).also { dst ->
-			if (useLearned && (e in 2..5) && (est.isEdgeGreen(e) || est.warmStarted)) {
+			if (useLearned && (est.isEdgeGreen(e) || est.isEdgeWarmTrusted(e))) {
 				est.copyEdgeU(e, dst)
 			} else {
 				est.copyEdgePrior(e, dst)

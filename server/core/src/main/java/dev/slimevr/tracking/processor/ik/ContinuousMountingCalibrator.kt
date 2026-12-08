@@ -104,6 +104,7 @@ class ContinuousMountingCalibrator {
 		val walkFwdSamples: Int,
 		val result: MountingResult,
 		val solvedStrapWarmStart: Map<String, DoubleArray>? = null,
+		val solvedStrapGamma: DoubleArray? = null,
 		val endDriftRad: DoubleArray? = null,
 		val footOutcomes: Map<TrackerPosition, FootMountOutcome>? = null,
 		val accelPolarityQuarantinedMask: Int = 0,
@@ -737,6 +738,7 @@ class ContinuousMountingCalibrator {
 				walkFwdSamples = res.walkFwdSamples,
 				result = mntResult,
 				solvedStrapWarmStart = res.strapWarmStart,
+				solvedStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS),
 				endDriftRad = DoubleArray(NUM_TRACKERS) { res.endDriftRad[it] },
 				footOutcomes = if (footOutcomes.isNotEmpty()) footOutcomes else null,
 				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
@@ -2227,27 +2229,27 @@ class ContinuousMountingCalibrator {
 			lowerLegLen = lowerLegLen,
 		)
 
-		var learnedLegCount = 0
-		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e ->
-			DoubleArray(6).also { dst ->
-				if (trackerPositionEstimator != null) {
-					val useLearned = (e in 2..5) &&
-						(trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.warmStarted)
+		var learnedCount = 0
+		val uNom: Array<DoubleArray>? = if (trackerPositionEstimator != null) {
+			Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
+				DoubleArray(6).also { dst ->
+					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
+						trackerPositionEstimator.isEdgeWarmTrusted(e)
 					if (useLearned) {
 						trackerPositionEstimator.copyEdgeU(e, dst)
-						learnedLegCount++
+						learnedCount++
 					} else {
 						trackerPositionEstimator.copyEdgePrior(e, dst)
 					}
-				} else {
-					defaultLegPrior(e, dst)
 				}
 			}
+		} else {
+			null
 		}
 		val priorStatus = PhysicsProportionsCalibrator.detectStatus(hpm).status
 		val outcome = stopAndSolve(
 			uNomPriors = uNom,
-			usingLearnedU = (learnedLegCount == 4),
+			usingLearnedU = (learnedCount > 0),
 			headShift = headShift,
 			neckLength = neckLength,
 			shouldersWidth = shouldersWidth,
@@ -2278,10 +2280,27 @@ class ContinuousMountingCalibrator {
 			outcome.solvedStrapWarmStart,
 			outcome.rawSlotForCanonical,
 		)
-		if (warmStart != null && trackerPositionEstimator != null) {
+		if (trackerPositionEstimator != null && (warmStart != null || outcome.solvedStrapGamma != null)) {
 			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+			val rawArr = outcome.rawSlotForCanonical
+			val keepMask = BooleanArray(OnlineTrackerPositionEstimator.ALL_EDGES.size) { idx ->
+				val ed = OnlineTrackerPositionEstimator.ALL_EDGES[idx]
+				val childOk = ed.child in rawArr.indices && rawArr[ed.child] == ed.child
+				val parentOk = ed.parent < 0 || (ed.parent in rawArr.indices && rawArr[ed.parent] == ed.parent)
+				childOk && parentOk
+			}
+			val gam = outcome.solvedStrapGamma
+			if (gam != null) {
+				trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+					savedOffsets = warmStart,
+					strapGamma = gam,
+					skeleton = skeleton,
+					allowKeepMask = keepMask,
+				)
+			} else if (warmStart != null) {
+				trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+				trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+			}
 		}
 		val appliedOutcome = if (warmStart !== outcome.solvedStrapWarmStart) {
 			outcome.copy(solvedStrapWarmStart = warmStart).also { lastOutcome = it }

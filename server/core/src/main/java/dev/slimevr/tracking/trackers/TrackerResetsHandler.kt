@@ -421,6 +421,129 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	}
 
 	/**
+	 * Full right-side sensor-to-bone frame `R_right` matching [adjustToReferenceWithHmdFlag]:
+	 * `R_right = mountingOrientation * attachmentFix * mountRotFix * tposeDownFix`
+	 * (omitting `mountingOrientation` for HMD head). Eliminates `gyroFix` room-turn leak
+	 * because `q_phys = L_world * q_raw * R_right`.
+	 */
+	fun getRightMountRot(): Quaternion {
+		if (!tracker.allowReset ||
+			(tracker.isComputed && tracker.isInternal) ||
+			tracker.trackerDataType != TrackerDataType.ROTATION
+		) {
+			return Quaternion.IDENTITY
+		}
+		val isHmdHead = tracker.isHmd && tracker.trackerPosition == TrackerPosition.HEAD
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) fixLock.readLock() else fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val mntOri = mountingOrientation
+				val aFix = attachmentFix
+				val mRotFix = mountRotFix
+				val tpFix = tposeDownFix
+				if (locked) fixLock.unlockRead(stamp)
+				if (locked || fixLock.validate(stamp)) {
+					val base = if (!isHmdHead) mntOri * aFix else aFix
+					return (base * mRotFix * tpFix).unit()
+				}
+			}
+			if (++spins >= 64) Thread.yield()
+		}
+	}
+
+	/**
+	 * Copies the full right-side sensor-to-bone frame `R_right` in FP64 (`[x, y, z, w]`) into [out4]
+	 * without FP32 intermediate quaternion multiplication rounding.
+	 */
+	fun copyRightMountRotD(out4: DoubleArray) {
+		if (!tracker.allowReset ||
+			(tracker.isComputed && tracker.isInternal) ||
+			tracker.trackerDataType != TrackerDataType.ROTATION
+		) {
+			out4[0] = 0.0
+			out4[1] = 0.0
+			out4[2] = 0.0
+			out4[3] = 1.0
+			return
+		}
+		val isHmdHead = tracker.isHmd && tracker.trackerPosition == TrackerPosition.HEAD
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) fixLock.readLock() else fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val mntOri = mountingOrientation
+				val aFix = attachmentFix
+				val mRotFix = mountRotFix
+				val tpFix = tposeDownFix
+				if (locked) fixLock.unlockRead(stamp)
+				if (locked || fixLock.validate(stamp)) {
+					val rx: Double
+					val ry: Double
+					val rz: Double
+					val rw: Double
+					if (!isHmdHead) {
+						val ax = mntOri.x.toDouble()
+						val ay = mntOri.y.toDouble()
+						val az = mntOri.z.toDouble()
+						val aw = mntOri.w.toDouble()
+						val bx = aFix.x.toDouble()
+						val by = aFix.y.toDouble()
+						val bz = aFix.z.toDouble()
+						val bw = aFix.w.toDouble()
+						rx = aw * bx + ax * bw + ay * bz - az * by
+						ry = aw * by - ax * bz + ay * bw + az * bx
+						rz = aw * bz + ax * by - ay * bx + az * bw
+						rw = aw * bw - ax * bx - ay * by - az * bz
+					} else {
+						rx = aFix.x.toDouble()
+						ry = aFix.y.toDouble()
+						rz = aFix.z.toDouble()
+						rw = aFix.w.toDouble()
+					}
+					val mx = mRotFix.x.toDouble()
+					val my = mRotFix.y.toDouble()
+					val mz = mRotFix.z.toDouble()
+					val mw = mRotFix.w.toDouble()
+					val cx = rw * mx + rx * mw + ry * mz - rz * my
+					val cy = rw * my - rx * mz + ry * mw + rz * mx
+					val cz = rw * mz + rx * my - ry * mx + rz * mw
+					val cw = rw * mw - rx * mx - ry * my - rz * mz
+					val tx = tpFix.x.toDouble()
+					val ty = tpFix.y.toDouble()
+					val tz = tpFix.z.toDouble()
+					val tw = tpFix.w.toDouble()
+					var qx = cw * tx + cx * tw + cy * tz - cz * ty
+					var qy = cw * ty - cx * tz + cy * tw + cz * tx
+					var qz = cw * tz + cx * ty - cy * tx + cz * tw
+					var qw = cw * tw - cx * tx - cy * ty - cz * tz
+					val n2 = qx * qx + qy * qy + qz * qz + qw * qw
+					if (!n2.isFinite() || n2 < 1e-12) {
+						qx = 0.0
+						qy = 0.0
+						qz = 0.0
+						qw = 1.0
+					} else {
+						val inv = 1.0 / sqrt(n2)
+						qx *= inv
+						qy *= inv
+						qz *= inv
+						qw *= inv
+					}
+					out4[0] = qx
+					out4[1] = qy
+					out4[2] = qz
+					out4[3] = qw
+					return
+				}
+			}
+			if (++spins >= 64) Thread.yield()
+		}
+	}
+
+	/**
 	 * Converts raw or filtered rotation into reference- and
 	 * mounting-reset-adjusted by applying quaternions produced after
 	 * full reset, yaw rest and mounting reset
@@ -722,7 +845,8 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * should still report yaw as if it was mounted facing HMD, mounting
 	 * position should be corrected in the source.
 	 */
-	fun resetYaw(reference: Quaternion) {
+	@JvmOverloads
+	fun resetYaw(reference: Quaternion, extraYawOffsetRad: Float = 0f) {
 		// TODO HMD doesn't get yaw reset, which makes it so tracker.resetFilteringQuats() doesn't get called
 
 		constraintFix = Quaternion.IDENTITY
@@ -739,7 +863,8 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		lastResetQuaternion = oldRot
 
 		val yawFixOld = yawFix
-		val yrOff = yawResetOffsetRad
+		val extraOff = if (extraYawOffsetRad.isFinite()) extraYawOffsetRad else 0f
+		val yrOff = yawResetOffsetRad + extraOff
 		val effRef = if (yrOff.isFinite() && abs(yrOff) > 1e-6f) {
 			reference * EulerAngles(EulerOrder.YZX, 0f, yrOff, 0f).toQuaternion()
 		} else {

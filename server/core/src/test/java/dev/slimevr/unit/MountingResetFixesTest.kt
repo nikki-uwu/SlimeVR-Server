@@ -1358,25 +1358,25 @@ class MountingResetFixesTest {
 			assertEquals(0.0, gramCh.maxOf { abs(it) }, 1e-12, "gramCh must be zeroed when CHEST mountRotFix changes")
 			assertEquals(0.0, rhsCh.maxOf { abs(it) }, 1e-12, "rhsCh must be zeroed when CHEST mountRotFix changes")
 
-			// Part B1: Large +60 deg mountRotFix change (> 25 deg) unlocks/invalidates stale GREEN edges to cold re-learn
-			setMountRotFixByYawDeg(imus[4], 85.0) // +60 deg jump from 25 deg!
+			// Part B1: Large +85 deg mountRotFix change (> 75 deg; Track A raised MOUNT_ROT_INVALIDATE_DEG from 25 to 75 deg) unlocks/invalidates stale GREEN edges to cold re-learn
+			setMountRotFixByYawDeg(imus[4], 110.0) // +85 deg jump from 25 deg!
 			strap.onMountingOrFullReset(skel)
-			assertFalse(strap.isEdgeGreen(3), "E3 must unlock GREEN on +60 deg mountRotFix jump")
-			assertFalse(strap.isEdgeWarmTrusted(3), "E3 must drop warm trust on +60 deg mountRotFix jump")
-			assertFalse(strap.isEdgeGreen(5), "E5 must unlock GREEN on +60 deg mountRotFix jump")
+			assertFalse(strap.isEdgeGreen(3), "E3 must unlock GREEN on +85 deg mountRotFix jump")
+			assertFalse(strap.isEdgeWarmTrusted(3), "E3 must drop warm trust on +85 deg mountRotFix jump")
+			assertFalse(strap.isEdgeGreen(5), "E5 must unlock GREEN on +85 deg mountRotFix jump")
 			assertTrue(strap.isEdgeGreen(2), "Unchanged L_TH edge E2 must remain GREEN")
 
-			// Part B2: clearTrackersMounting back to IDENTITY from 45 deg mountRotFix unlocks GREEN
+			// Part B2: clearTrackersMounting back to IDENTITY from 85 deg mountRotFix (> 75 deg) unlocks GREEN
 			assertEquals(8, strap.loadWarmStartDoubleArrays(baseWarm))
-			setMountRotFixByYawDeg(imus[3], 45.0)
+			setMountRotFixByYawDeg(imus[3], 85.0)
 			strap.captureCurrentMountRotFix(skel)
 			strap.onMountingOrFullReset(skel)
-			assertTrue(strap.isEdgeGreen(2), "Warm-start at captured 45 deg mount must enter GREEN on reset")
-			assertTrue(strap.isEdgeWarmTrusted(2), "Warm-start at captured 45 deg mount must stay warm-trusted")
-			imus[3].resetsHandler.clearMounting() // 45 deg -> 0 deg (> 25 deg!)
+			assertTrue(strap.isEdgeGreen(2), "Warm-start at captured 85 deg mount must enter GREEN on reset")
+			assertTrue(strap.isEdgeWarmTrusted(2), "Warm-start at captured 85 deg mount must stay warm-trusted")
+			imus[3].resetsHandler.clearMounting() // 85 deg -> 0 deg (> 75 deg!)
 			strap.onMountingOrFullReset(skel)
-			assertFalse(strap.isEdgeGreen(2), "clearMounting from 45 deg must unlock stale GREEN on E2")
-			assertFalse(strap.isEdgeWarmTrusted(2), "clearMounting from 45 deg must clear warm trust on E2")
+			assertFalse(strap.isEdgeGreen(2), "clearMounting from 85 deg must unlock stale GREEN on E2")
+			assertFalse(strap.isEdgeWarmTrusted(2), "clearMounting from 85 deg must clear warm trust on E2")
 
 			// Part C: Fresh warm-start load + captureCurrentMountRotFix must NOT double-rotate uHat
 			setMountRotFixByYawDeg(imus[4], 15.0)

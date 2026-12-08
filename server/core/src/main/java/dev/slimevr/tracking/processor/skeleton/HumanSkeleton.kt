@@ -2515,10 +2515,12 @@ class HumanSkeleton(
 			}
 			referenceRotation = it.getRotation()
 		}
+		val calMode = ikHeadingManager.isSharkMountingCalibrated()
 		for (tracker in trackersToReset) {
 			// Only reset if tracker is live and allowReset
 			if (tracker != null && tracker.status.sendData && tracker.allowReset && (bodyParts.isEmpty() || bodyParts.contains(tracker.trackerPosition?.bodyPart))) {
-				tracker.resetsHandler.resetYaw(referenceRotation)
+				val extraYaw = if (calMode) ikHeadingManager.getOnlineMountYawResetOffsetRad(tracker) else 0f
+				tracker.resetsHandler.resetYaw(referenceRotation, extraYaw)
 			}
 		}
 		ikHeadingManager.onYawReset()

@@ -871,8 +871,7 @@ class HighDisturbanceTrackerFilter {
 		}
 	}
 
-	internal fun getTapSuppressUntilSecForTest(slot: Int): Double =
-		if (slot in 0 until NUM_NODES) tapSuppressUntilSec[slot] else -1e9
+	internal fun getTapSuppressUntilSecForTest(slot: Int): Double = if (slot in 0 until NUM_NODES) tapSuppressUntilSec[slot] else -1e9
 
 	internal fun getClockSecForTest(): Double = clockS
 
@@ -1129,14 +1128,26 @@ class HighDisturbanceTrackerFilter {
 		}
 	}
 
-	fun getResolvedSlotRotation(slot: Int, fallbackTracker: Tracker?, ah: AutoHeadingRecovery?): Quaternion {
+	@JvmOverloads
+	fun getResolvedSlotRotation(
+		slot: Int,
+		fallbackTracker: Tracker?,
+		ah: AutoHeadingRecovery?,
+		om: OnlineMountingEstimator? = null,
+	): Quaternion {
 		if (slot in 0 until NUM_NODES && isSlotDamped(slot)) {
 			return getEffectiveSlotQuat(slot)
 		}
 		if (fallbackTracker == null) return Quaternion.IDENTITY
 		val base = fallbackTracker.getRotation()
 		val yawSlot = if (slot == 1 && !hasSeparateWaist) 0 else slot
-		val yawRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
+		val ahRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
+		val omRad = if (om != null && yawSlot in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+			om.getYawCompRad(yawSlot)
+		} else {
+			0f
+		}
+		val yawRad = ahRad + omRad
 		return if (abs(yawRad) > 1e-5f) {
 			val h = 0.5 * yawRad
 			val qYaw = Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f)
@@ -1269,26 +1280,26 @@ class HighDisturbanceTrackerFilter {
 		}
 		curHmdFresh = isTrackerOkWithin(head, nowNs, IkDefaults.hardPacketAgeMs(head))
 
-		packSlotFromTracker(0, pelvis, autoHeading, 0, nowNs)
+		packSlotFromTracker(0, pelvis, autoHeading, onlineMounting, 0, nowNs)
 		if (hasSeparateWaist && waist != null) {
-			packSlotFromTracker(1, waist, autoHeading, 1, nowNs)
+			packSlotFromTracker(1, waist, autoHeading, onlineMounting, 1, nowNs)
 		} else {
 			copySlotFrom(1, 0)
 			curFresh[1] = false
 			curAgeMs[1] = 1e9
 		}
-		packSlotFromTracker(2, chest, autoHeading, 2, nowNs)
-		packSlotFromTracker(3, lTh, autoHeading, 3, nowNs)
-		packSlotFromTracker(4, rTh, autoHeading, 4, nowNs)
-		packSlotFromTracker(5, lSh, autoHeading, 5, nowNs)
-		packSlotFromTracker(6, rSh, autoHeading, 6, nowNs)
+		packSlotFromTracker(2, chest, autoHeading, onlineMounting, 2, nowNs)
+		packSlotFromTracker(3, lTh, autoHeading, onlineMounting, 3, nowNs)
+		packSlotFromTracker(4, rTh, autoHeading, onlineMounting, 4, nowNs)
+		packSlotFromTracker(5, lSh, autoHeading, onlineMounting, 5, nowNs)
+		packSlotFromTracker(6, rSh, autoHeading, onlineMounting, 6, nowNs)
 		if (lUa != null) {
-			packSlotFromTracker(7, lUa, autoHeading, 7, nowNs)
+			packSlotFromTracker(7, lUa, autoHeading, onlineMounting, 7, nowNs)
 		} else {
 			packAbsentSlot(7, copyOrientationSlot = 2)
 		}
 		if (rUa != null) {
-			packSlotFromTracker(8, rUa, autoHeading, 8, nowNs)
+			packSlotFromTracker(8, rUa, autoHeading, onlineMounting, 8, nowNs)
 		} else {
 			packAbsentSlot(8, copyOrientationSlot = 2)
 		}
@@ -1482,6 +1493,7 @@ class HighDisturbanceTrackerFilter {
 		slot: Int,
 		tracker: Tracker,
 		ah: AutoHeadingRecovery?,
+		om: OnlineMountingEstimator?,
 		yawSlot: Int,
 		nowNs: Long,
 	) {
@@ -1501,7 +1513,13 @@ class HighDisturbanceTrackerFilter {
 		val f = statusOk && !isOptical && accelTrusted && ageMs <= hardLim
 
 		val qBase = tracker.getPhysicsRotation()
-		val yawRad = if (ah != null && ah.isApplyingLive()) ah.getAppliedYawRad(yawSlot) else 0f
+		val ahYaw = if (ah != null && ah.isApplyingLive()) ah.getAppliedYawRad(yawSlot) else 0f
+		val omYaw = if (om != null && yawSlot in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+			om.getYawCompRad(yawSlot)
+		} else {
+			0f
+		}
+		val yawRad = ahYaw + omYaw
 		val aOff = slot * 3
 		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) {
 			curFresh[slot] = false

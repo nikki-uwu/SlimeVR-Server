@@ -5556,12 +5556,31 @@ class AutoHeadingRecovery(
 		}
 		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
 			val useAh = ahApplied && isApplyingLive()
-			if (useAh) {
-				val hasSeparateWaistAssigned = skeleton.hipTracker != null && skeleton.waistTracker != null
-				copyYawSinCos7(hasSeparateWaistAssigned, downstreamYawW7, downstreamYawY7)
+			val hasSeparateWaistAssigned = skeleton.hipTracker != null && skeleton.waistTracker != null
+			var omYcNz = false
+			if (useAh || onlineMounting != null) {
+				for (i in 0 until 7) {
+					val s = if (i == 1 && !hasSeparateWaistAssigned) 0 else i
+					var rad = if (useAh) getAppliedYawRad(s).toDouble() else 0.0
+					if (onlineMounting != null) {
+						val yc = onlineMounting.getYawCompRad(s).toDouble()
+						if (abs(yc) > 1e-5) {
+							rad += yc
+							omYcNz = true
+						}
+					}
+					if (rad != 0.0) {
+						val h = 0.5 * rad
+						downstreamYawW7[i] = cos(h).toFloat()
+						downstreamYawY7[i] = sin(h).toFloat()
+					} else {
+						downstreamYawW7[i] = 1f
+						downstreamYawY7[i] = 0f
+					}
+				}
 			}
 			skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
-				useAhYaw = useAh,
+				useAhYaw = useAh || omYcNz,
 				yawW7 = downstreamYawW7,
 				yawY7 = downstreamYawY7,
 				disturbanceFilter = if (disturbanceFilter.latestDampedCount > 0) disturbanceFilter else null,
