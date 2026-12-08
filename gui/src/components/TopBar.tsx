@@ -4,7 +4,6 @@ import {
   RpcMessage,
   ServerInfosRequestT,
   ServerInfosResponseT,
-  TrackerStatus,
 } from 'solarxr-protocol';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
 import { CloseIcon } from './commons/icon/CloseIcon';
@@ -23,7 +22,7 @@ import { TrackersStillOnModal } from './TrackersStillOnModal';
 import { useConfig } from '@/hooks/config';
 import { TrayOrExitModal } from './TrayOrExitModal';
 import { useAtomValue } from 'jotai';
-import { connectedIMUTrackersAtom } from '@/store/app-store';
+import { hasActiveConnectedIMUTrackersAtom } from '@/store/app-store';
 import { useElectron } from '@/hooks/electron';
 import { openUrl } from '@/hooks/crossplatform';
 
@@ -57,7 +56,9 @@ export function TopBar({
   const electron = useElectron();
   const { isMobile } = useBreakpoint('mobile');
   const { useRPCPacket, sendRPCPacket } = useWebsocketAPI();
-  const connectedIMUTrackers = useAtomValue(connectedIMUTrackersAtom);
+  const hasActiveConnectedIMUTrackers = useAtomValue(
+    hasActiveConnectedIMUTrackersAtom
+  );
   const { config, setConfig, saveConfig } = useConfig();
   const version = useContext(VersionContext);
   const [localIp, setLocalIp] = useState<string | null>(null);
@@ -87,9 +88,7 @@ export function TopBar({
       electron.api.hide();
     } else if (
       config?.connectedTrackersWarning &&
-      connectedIMUTrackers.filter(
-        (t) => t.tracker.status !== TrackerStatus.TIMED_OUT
-      ).length > 0
+      hasActiveConnectedIMUTrackers
     ) {
       setConnectedTrackerWarning(true);
     } else {
@@ -270,9 +269,7 @@ export function TopBar({
               // await invoke('update_tray_text');
             } else if (
               config?.connectedTrackersWarning &&
-              connectedIMUTrackers.filter(
-                (t) => t.tracker.status !== TrackerStatus.TIMED_OUT
-              ).length > 0
+              hasActiveConnectedIMUTrackers
             ) {
               setConnectedTrackerWarning(true);
             } else {

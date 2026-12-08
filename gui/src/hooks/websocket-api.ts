@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
 import {
   ChangeSettingsRequestT,
@@ -46,33 +54,27 @@ export function useProvideWebsocketApi(): WebSocketApi {
   const [timedOut, setTimedOut] = useState(false);
   const [isConnected, setConnected] = useState(false);
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const targetIp = urlParams.get('ip') ?? 'localhost';
-  const targetPort = urlParams.get('port') ?? '21110';
+  const { targetIp, targetPort } = useMemo(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    return {
+      targetIp: urlParams.get('ip') ?? 'localhost',
+      targetPort: urlParams.get('port') ?? '21110',
+    };
+  }, []);
 
-  useInterval(() => {
-    if (webSocketRef.current && !isConnected) {
-      log('Attempting to reconnect');
-      reconnect();
-    }
-  }, 3000);
-
-  const onConnected = () => {
+  const onConnected = useCallback(() => {
     if (!webSocketRef.current) return;
     setFirstConnection(false);
     setTimedOut(false);
     setConnected(true);
-  };
+  }, []);
 
-  const onConnectionClose = () => {
+  const onConnectionClose = useCallback(() => {
     setConnected(false);
     rpcPacketCounterRef.current = 0;
-  };
+  }, []);
 
-  const onMessage = async (event: { data: Blob }) => {
-    if (!event.data.arrayBuffer) return;
-    const buffer = await event.data.arrayBuffer();
-
+  const dispatchMessageBuffer = useCallback((buffer: ArrayBuffer) => {
     const fbb = new ByteBuffer(new Uint8Array(buffer));
 
     const message = MessageBundle.getRootAsMessageBundle(fbb).unpack();
@@ -100,9 +102,22 @@ export function useProvideWebsocketApi(): WebSocketApi {
         })
       );
     });
-  };
+  }, []);
 
-  const sendRPCPacket = (type: RpcMessage, data: RPCPacketType): void => {
+  const onMessage = useCallback(
+    async (event: { data: ArrayBuffer | Blob }) => {
+      if (event.data instanceof ArrayBuffer) {
+        dispatchMessageBuffer(event.data);
+        return;
+      }
+      if (!event.data?.arrayBuffer) return;
+      const buffer = await event.data.arrayBuffer();
+      dispatchMessageBuffer(buffer);
+    },
+    [dispatchMessageBuffer]
+  );
+
+  const sendRPCPacket = useCallback((type: RpcMessage, data: RPCPacketType): void => {
     if (webSocketRef?.current?.readyState !== WebSocket.OPEN) return;
     const fbb = new Builder(1);
 
@@ -142,67 +157,81 @@ export function useProvideWebsocketApi(): WebSocketApi {
     webSocketRef.current.send(fbb.asUint8Array());
 
     rpcPacketCounterRef.current++;
-  };
+  }, []);
 
-  const sendDataFeedPacket = (
-    type: DataFeedMessage,
-    data: DataFeedPacketType
-  ): void => {
-    if (webSocketRef?.current?.readyState !== WebSocket.OPEN) return;
-    const fbb = new Builder(1);
+  const sendDataFeedPacket = useCallback(
+    (type: DataFeedMessage, data: DataFeedPacketType): void => {
+      if (webSocketRef?.current?.readyState !== WebSocket.OPEN) return;
+      const fbb = new Builder(1);
 
-    const message = new MessageBundleT();
+      const message = new MessageBundleT();
 
-    const datafeedHeader = new DataFeedMessageHeaderT();
-    datafeedHeader.messageType = type;
-    datafeedHeader.message = data;
+      const datafeedHeader = new DataFeedMessageHeaderT();
+      datafeedHeader.messageType = type;
+      datafeedHeader.message = data;
 
-    message.dataFeedMsgs = [datafeedHeader];
-    fbb.finish(message.pack(fbb));
+      message.dataFeedMsgs = [datafeedHeader];
+      fbb.finish(message.pack(fbb));
 
-    webSocketRef.current.send(fbb.asUint8Array());
-  };
+      webSocketRef.current.send(fbb.asUint8Array());
+    },
+    []
+  );
 
-  const sendPubSubPacket = (type: PubSubUnion, data: PubSubPacketType): void => {
-    if (webSocketRef?.current?.readyState !== WebSocket.OPEN) return;
-    const fbb = new Builder(1);
+  const sendPubSubPacket = useCallback(
+    (type: PubSubUnion, data: PubSubPacketType): void => {
+      if (webSocketRef?.current?.readyState !== WebSocket.OPEN) return;
+      const fbb = new Builder(1);
 
-    const message = new MessageBundleT();
+      const message = new MessageBundleT();
 
-    const pubSubHeader = new PubSubHeaderT();
-    pubSubHeader.uType = type;
-    pubSubHeader.u = data;
+      const pubSubHeader = new PubSubHeaderT();
+      pubSubHeader.uType = type;
+      pubSubHeader.u = data;
 
-    message.pubSubMsgs = [pubSubHeader];
-    fbb.finish(message.pack(fbb));
+      message.pubSubMsgs = [pubSubHeader];
+      fbb.finish(message.pack(fbb));
 
-    webSocketRef.current.send(fbb.asUint8Array());
-  };
+      webSocketRef.current.send(fbb.asUint8Array());
+    },
+    []
+  );
 
-  const connect = () => {
-    webSocketRef.current = new WebSocket(`ws://${targetIp}:${targetPort}`);
+  const connect = useCallback(() => {
+    const ws = new WebSocket(`ws://${targetIp}:${targetPort}`);
+    // SHARK: Receive ArrayBuffer directly to avoid per-packet Blob + async arrayBuffer() churn
+    ws.binaryType = 'arraybuffer';
+    webSocketRef.current = ws;
 
     // Connection opened
-    webSocketRef.current.addEventListener('open', onConnected);
-    webSocketRef.current.addEventListener('close', onConnectionClose);
-    webSocketRef.current.addEventListener('message', onMessage);
-  };
+    ws.addEventListener('open', onConnected);
+    ws.addEventListener('close', onConnectionClose);
+    ws.addEventListener('message', onMessage);
+  }, [targetIp, targetPort, onConnected, onConnectionClose, onMessage]);
 
-  const disconnect = () => {
-    if (!webSocketRef.current) return;
+  const disconnect = useCallback(() => {
+    const ws = webSocketRef.current;
+    if (!ws) return;
 
-    webSocketRef.current.removeEventListener('open', onConnected);
-    webSocketRef.current.removeEventListener('close', onConnectionClose);
-    webSocketRef.current.removeEventListener('message', onMessage);
-    webSocketRef.current.close();
+    ws.removeEventListener('open', onConnected);
+    ws.removeEventListener('close', onConnectionClose);
+    ws.removeEventListener('message', onMessage);
+    ws.close();
     webSocketRef.current = null;
     setConnected(false);
-  };
+  }, [onConnected, onConnectionClose, onMessage]);
 
-  const reconnect = () => {
+  const reconnect = useCallback(() => {
     disconnect();
     connect();
-  };
+  }, [disconnect, connect]);
+
+  useInterval(() => {
+    if (webSocketRef.current && !isConnected) {
+      log('Attempting to reconnect');
+      reconnect();
+    }
+  }, 3000);
 
   useTimeout(() => {
     if (!isConnected && isFirstConnection) {
@@ -217,51 +246,86 @@ export function useProvideWebsocketApi(): WebSocketApi {
     };
   }, []);
 
-  return {
-    isConnected,
-    isFirstConnection,
-    timedOut,
-    reconnect,
-    useDataFeedPacket: <T>(type: DataFeedMessage, callback: (packet: T) => void) => {
+  const useDataFeedPacket = useCallback(
+    <T>(type: DataFeedMessage, callback: (packet: T) => void) => {
+      const cbRef = useRef(callback);
+      cbRef.current = callback;
       useEffect(() => {
         const onEvent = (event: CustomEventInit) => {
-          callback(event.detail);
+          cbRef.current(event.detail);
         };
-        datafeedlistenerRef.current.addEventListener(DataFeedMessage[type], onEvent);
+        const target = datafeedlistenerRef.current;
+        target.addEventListener(DataFeedMessage[type], onEvent);
         return () => {
-          datafeedlistenerRef.current.removeEventListener(
-            DataFeedMessage[type],
-            onEvent
-          );
+          target.removeEventListener(DataFeedMessage[type], onEvent);
         };
-      }, [callback, type]);
+      }, [type]);
     },
-    useRPCPacket: <T>(type: RpcMessage, callback: (packet: T) => void) => {
+    []
+  );
+
+  const useRPCPacket = useCallback(
+    <T>(type: RpcMessage, callback: (packet: T) => void) => {
+      const cbRef = useRef(callback);
+      cbRef.current = callback;
       useEffect(() => {
         const onEvent = (event: CustomEventInit) => {
-          callback(event.detail);
+          cbRef.current(event.detail);
         };
-        rpclistenerRef.current.addEventListener(RpcMessage[type], onEvent);
+        const target = rpclistenerRef.current;
+        target.addEventListener(RpcMessage[type], onEvent);
         return () => {
-          rpclistenerRef.current.removeEventListener(RpcMessage[type], onEvent);
+          target.removeEventListener(RpcMessage[type], onEvent);
         };
-      }, [callback, type]);
+      }, [type]);
     },
-    usePubSubPacket: <T>(type: PubSubUnion, callback: (packet: T) => void) => {
+    []
+  );
+
+  const usePubSubPacket = useCallback(
+    <T>(type: PubSubUnion, callback: (packet: T) => void) => {
+      const cbRef = useRef(callback);
+      cbRef.current = callback;
       useEffect(() => {
         const onEvent = (event: CustomEventInit) => {
-          callback(event.detail);
+          cbRef.current(event.detail);
         };
-        pubsublistenerRef.current.addEventListener(PubSubUnion[type], onEvent);
+        const target = pubsublistenerRef.current;
+        target.addEventListener(PubSubUnion[type], onEvent);
         return () => {
-          pubsublistenerRef.current.removeEventListener(PubSubUnion[type], onEvent);
+          target.removeEventListener(PubSubUnion[type], onEvent);
         };
-      }, [callback, type]);
+      }, [type]);
     },
-    sendRPCPacket,
-    sendDataFeedPacket,
-    sendPubSubPacket,
-  };
+    []
+  );
+
+  return useMemo(
+    () => ({
+      isConnected,
+      isFirstConnection,
+      timedOut,
+      reconnect,
+      useDataFeedPacket,
+      useRPCPacket,
+      usePubSubPacket,
+      sendRPCPacket,
+      sendDataFeedPacket,
+      sendPubSubPacket,
+    }),
+    [
+      isConnected,
+      isFirstConnection,
+      timedOut,
+      reconnect,
+      useDataFeedPacket,
+      useRPCPacket,
+      usePubSubPacket,
+      sendRPCPacket,
+      sendDataFeedPacket,
+      sendPubSubPacket,
+    ]
+  );
 }
 
 export function useWebsocketAPI(): WebSocketApi {

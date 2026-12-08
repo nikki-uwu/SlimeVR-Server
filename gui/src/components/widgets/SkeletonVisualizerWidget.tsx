@@ -1,6 +1,6 @@
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
 
-import { useMemo, useEffect, useState, useRef, useLayoutEffect } from 'react';
+import { useEffect, useState, useRef, useLayoutEffect } from 'react';
 import {
   BoneKind,
   createChildren,
@@ -35,8 +35,7 @@ import { useLocalization } from '@fluent/react';
 import { ErrorBoundary } from 'react-error-boundary';
 import { Typography } from '@/components/commons/Typography';
 import { useAtomValue } from 'jotai';
-import { bonesAtom } from '@/store/app-store';
-import { useConfig } from '@/hooks/config';
+import { subscribeBonesFrame } from '@/store/app-store';
 import {
   showLearnedTrackersAtom,
   smartTrackingStatusAtom,
@@ -90,7 +89,9 @@ function initializePreview(
   skeleton: (BoneKind | Bone)[]
 ) {
   let lastRenderTimeRef = 0;
-  let frameInterval = 0;
+  let frameInterval = 1000 / TARGET_FRAMERATE;
+  let renderingPaused =
+    typeof document !== 'undefined' ? document.hidden : false;
 
   const views: SkeletonPreviewView[] = [];
 
@@ -364,11 +365,14 @@ function initializePreview(
     });
   };
 
-  let animationFrameId: number;
+  let animationFrameId: number | null = null;
+  let destroyed = false;
   const animate = (currentTime: number) => {
+    animationFrameId = null;
+    if (destroyed || document.hidden || renderingPaused) return;
     animationFrameId = requestAnimationFrame(animate);
 
-    if (document.hidden || resolution.x < 2 || resolution.y < 2) return;
+    if (resolution.x < 2 || resolution.y < 2) return;
     const now = performance.now();
     const elapsed = now - lastRenderTimeRef;
     if (elapsed < frameInterval) return;
@@ -376,7 +380,19 @@ function initializePreview(
     lastRenderTimeRef = now - (elapsed % frameInterval);
   };
 
-  animationFrameId = requestAnimationFrame(animate);
+  const ensureAnimationRunning = () => {
+    if (
+      destroyed ||
+      renderingPaused ||
+      document.hidden ||
+      animationFrameId !== null
+    ) {
+      return;
+    }
+    animationFrameId = requestAnimationFrame(animate);
+  };
+
+  ensureAnimationRunning();
 
   // Make sure orbit controls works only on the current view
   const onPointerMove = (event: PointerEvent) => {
@@ -406,6 +422,18 @@ function initializePreview(
     },
     setFrameInterval: (interval: number) => {
       frameInterval = interval;
+    },
+    setPaused: (paused: boolean) => {
+      renderingPaused = paused;
+      if (paused) {
+        if (animationFrameId !== null) {
+          cancelAnimationFrame(animationFrameId);
+          animationFrameId = null;
+        }
+      } else {
+        lastRenderTimeRef = 0;
+        ensureAnimationRunning();
+      }
     },
     rebuildSkeleton,
     updatesBones: (bones: Map<BodyPart, BoneT>) => {
@@ -438,7 +466,11 @@ function initializePreview(
       syncTrackerOverlays();
     },
     destroy: () => {
-      cancelAnimationFrame(animationFrameId);
+      destroyed = true;
+      if (animationFrameId !== null) {
+        cancelAnimationFrame(animationFrameId);
+        animationFrameId = null;
+      }
       canvas.removeEventListener('pointermove', onPointerMove);
       views.forEach((v) => v.controls.dispose());
       skeletonHelper.dispose();
@@ -492,8 +524,8 @@ function initializePreview(
         .onUpdate(() => {
           camera.position.copy(position);
         })
-        .onStart(() => (frameInterval = 0))
-        .onComplete(() => (frameInterval = 1000 / LOW_FRAMERATE));
+        .onStart(() => (frameInterval = 1000 / TARGET_FRAMERATE))
+        .onComplete(() => (frameInterval = 1000 / TARGET_FRAMERATE));
 
       camera.position.copy(position);
 
@@ -516,8 +548,11 @@ function initializePreview(
   };
 }
 
-const BASE_FRAMERATE = 60;
-const LOW_FRAMERATE = 30;
+// SHARK: Smooth 60 FPS 3D skeleton preview when active (61 Hz threshold avoids
+// 60 Hz vsync boundary frame skips), light 15 FPS when visible-but-unfocused
+// (for VR overlays / 2nd monitor), and rAF stopped completely when document.hidden.
+const TARGET_FRAMERATE = 61;
+const BACKGROUND_FRAMERATE = 15;
 
 type PreviewContext = ReturnType<typeof initializePreview>;
 
@@ -528,92 +563,123 @@ function SkeletonVisualizer({
   onInit: (context: PreviewContext) => void;
   disabled?: boolean;
 }) {
-  const { config } = useConfig();
-
   const previewContext = useRef<PreviewContext | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const resizeObserver = useRef(new ResizeObserver(([e]) => onResize(e)));
-  const _bones = useAtomValue(bonesAtom);
   useSmartTrackingSubscription();
   const smartStatus = useAtomValue(smartTrackingStatusAtom);
   const showLearnedTrackers = useAtomValue(showLearnedTrackersAtom);
 
-  const bones = useMemo(() => {
-    return new Map(_bones.map((b) => [b.bodyPart, b]));
-  }, [_bones]);
-
-  useEffect(() => {
-    if (bones.size === 0) return;
-    const context = previewContext.current;
-    if (!context || disabled) return;
-    context.rebuildSkeleton(createChildren(bones, BoneKind.root), bones);
-  }, [bones.size, disabled]);
-
   useEffect(() => {
     const context = previewContext.current;
-    if (!context || disabled) return;
-    context.updatesBones(bones);
-  }, [bones, disabled]);
-
-  useEffect(() => {
-    const context = previewContext.current;
-    if (!context || disabled) return;
+    if (!context || disabled || document.hidden) return;
     context.updateTrackerVisuals(
       smartStatus?.trackerVisuals ?? [],
       showLearnedTrackers
     );
   }, [smartStatus?.trackerVisuals, showLearnedTrackers, disabled]);
 
-  const onResize = (e: ResizeObserverEntry) => {
-    const context = previewContext.current;
-    if (!context || !containerRef.current || !canvasRef.current) return;
-    context.resize(e.contentRect.width, e.contentRect.height);
-  };
-
-  const onEnter = () => {
-    if (config?.devSettings.fastDataFeed) return;
-    const context = previewContext.current;
-    if (!context) return;
-    context.setFrameInterval(1000 / BASE_FRAMERATE);
-  };
-
-  const onLeave = () => {
-    if (config?.devSettings.fastDataFeed) return;
-    const context = previewContext.current;
-    if (!context) return;
-    context.setFrameInterval(1000 / LOW_FRAMERATE);
-  };
-
   useLayoutEffect(() => {
     if (disabled) return;
-    if (!canvasRef.current || !containerRef.current)
-      throw 'invalid state - no canvas or container';
-    resizeObserver.current.observe(containerRef.current);
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) throw 'invalid state - no canvas or container';
 
-    previewContext.current = initializePreview(
-      canvasRef.current,
-      createChildren(bones, BoneKind.root)
+    const boneMap = new Map<BodyPart, BoneT>();
+    const fillBoneMap = (arr: BoneT[]) => {
+      boneMap.clear();
+      for (let i = 0; i < arr.length; i++) {
+        boneMap.set(arr[i].bodyPart, arr[i]);
+      }
+    };
+    let lastBoneCount = 0;
+
+    const context = initializePreview(
+      canvas,
+      createChildren(boneMap, BoneKind.root)
     );
-    if (!config?.devSettings.fastDataFeed)
-      previewContext.current.setFrameInterval(1000 / LOW_FRAMERATE);
+    previewContext.current = context;
+    context.setFrameInterval(1000 / TARGET_FRAMERATE);
 
-    const rect = containerRef.current.getBoundingClientRect();
-    previewContext.current.resize(rect.width, rect.height);
+    let focused = document.hasFocus();
+    let hovered = false;
+    const syncActivity = () => {
+      if (document.hidden) {
+        context.setPaused(true);
+        return;
+      }
+      context.setFrameInterval(
+        1000 / (focused || hovered ? TARGET_FRAMERATE : BACKGROUND_FRAMERATE)
+      );
+      context.setPaused(false);
+    };
+    syncActivity();
 
-    containerRef.current.addEventListener('mouseenter', onEnter);
-    containerRef.current.addEventListener('mouseleave', onLeave);
+    const observer = new ResizeObserver(([e]) => {
+      if (!e) return;
+      context.resize(e.contentRect.width, e.contentRect.height);
+    });
+    observer.observe(container);
 
-    onInit(previewContext.current);
+    const rect = container.getBoundingClientRect();
+    context.resize(rect.width, rect.height);
+
+    const onEnter = () => {
+      hovered = true;
+      syncActivity();
+    };
+    const onLeave = () => {
+      hovered = false;
+      syncActivity();
+    };
+    const onFocus = () => {
+      focused = true;
+      syncActivity();
+    };
+    const onBlur = () => {
+      focused = false;
+      syncActivity();
+    };
+    const onVisibility = () => {
+      if (document.hidden) hovered = false;
+      syncActivity();
+    };
+
+    container.addEventListener('mouseenter', onEnter);
+    container.addEventListener('mouseleave', onLeave);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    // Register caller camera views BEFORE subscribing so initial bone height/yaw apply to views.
+    onInit(context);
+
+    // Decoupled zero-React bones subscription: updates Three.js skeleton directly
+    const unsubBones = subscribeBonesFrame((rawBones) => {
+      if (document.hidden) return;
+      fillBoneMap(rawBones);
+      if (boneMap.size === 0) return;
+      if (boneMap.size !== lastBoneCount) {
+        lastBoneCount = boneMap.size;
+        context.rebuildSkeleton(
+          createChildren(boneMap, BoneKind.root),
+          boneMap
+        );
+      }
+      context.updatesBones(boneMap);
+    });
 
     return () => {
-      if (!previewContext.current || !containerRef.current) return;
-      resizeObserver.current.unobserve(containerRef.current);
-      previewContext.current.destroy();
+      unsubBones();
+      observer.disconnect();
+      context.destroy();
       previewContext.current = null;
 
-      containerRef.current.removeEventListener('mouseenter', onEnter);
-      containerRef.current.removeEventListener('mouseleave', onLeave);
+      container.removeEventListener('mouseenter', onEnter);
+      container.removeEventListener('mouseleave', onLeave);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [disabled]);
 

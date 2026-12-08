@@ -41,8 +41,10 @@ export function useDataFeedConfig() {
 export function useBonesDataFeedConfig() {
   const { config } = useConfig();
 
+  // SHARK: Preserve developer fastDataFeed (90 Hz) while lifting default bones stream
+  // to 60 Hz for smooth 60 FPS 3D preview (decoupled from React re-renders).
   const fastDataFeed = config?.debug && config?.devSettings?.fastDataFeed;
-  const feedMaxTps = fastDataFeed ? 90 : 40;
+  const feedMaxTps = fastDataFeed ? 90 : 60;
 
   const dataFeedConfig = new DataFeedConfigT();
   dataFeedConfig.boneMask = true;

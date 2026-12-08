@@ -187,7 +187,7 @@ export function SmartTrackingBar() {
     }
     if (autoHeading.state === 'WARMING') {
       return {
-        dot: 'bg-status-warning animate-pulse',
+        dot: 'bg-status-warning',
         text: l10n.getString('home-smart_tracking-status-warming'),
       };
     }
@@ -352,18 +352,22 @@ export function SmartTrackingBar() {
 
   return (
     <div className="flex flex-col gap-2 pt-2">
-      <SmartTrackingSettingsModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        onOpenProportions={() => {
-          setSettingsOpen(false);
-          setProportionsOpen(true);
-        }}
-      />
-      <PhysicsProportionsModal
-        isOpen={proportionsOpen}
-        onClose={() => setProportionsOpen(false)}
-      />
+      {settingsOpen && (
+        <SmartTrackingSettingsModal
+          isOpen={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          onOpenProportions={() => {
+            setSettingsOpen(false);
+            setProportionsOpen(true);
+          }}
+        />
+      )}
+      {proportionsOpen && (
+        <PhysicsProportionsModal
+          isOpen={proportionsOpen}
+          onClose={() => setProportionsOpen(false)}
+        />
+      )}
 
       {/* Section divider header matching Home.tsx "Assigned trackers" */}
       <div className="flex w-full gap-2 items-center px-4 h-6">
@@ -779,7 +783,7 @@ export function SmartTrackingBar() {
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full bg-status-warning animate-pulse flex-shrink-0" />
+                  <div className="w-2 h-2 rounded-full bg-status-warning flex-shrink-0" />
                   <Typography color="secondary" truncate>
                     {l10n.getString('home-smart_tracking-status-learning', {
                       pct: strapPct,

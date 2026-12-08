@@ -41,7 +41,8 @@ import { FirmwareToolSettings } from './components/firmware-tool/FirmwareTool';
 import { AppLayout } from './AppLayout';
 import { Preload } from './components/Preload';
 import { UnknownDeviceModal } from './components/UnknownDeviceModal';
-import { useDiscordPresence } from './hooks/discord-presence';
+// SHARK: Disabled Discord presence (commented out - subscribed root Layout to tracker stream)
+// import { useDiscordPresence } from './hooks/discord-presence';
 import { withSentryReactRouterV6Routing } from '@sentry/react';
 import { ScaledProportionsPage } from './components/onboarding/pages/body-proportions/ScaledProportions';
 import { AdvancedSettings } from './components/settings/pages/AdvancedSettings';
@@ -71,7 +72,8 @@ const SentryRoutes = withSentryReactRouterV6Routing(Routes);
 
 function Layout() {
   const { isMobile } = useBreakpoint('mobile');
-  useDiscordPresence();
+  // SHARK: Disabled Discord presence (commented out - caused root-level full-app re-renders)
+  // useDiscordPresence();
 
   return (
     <>

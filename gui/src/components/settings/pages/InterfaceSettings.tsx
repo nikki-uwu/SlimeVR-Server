@@ -301,6 +301,7 @@ export function InterfaceSettings() {
                 </>
               )}
 
+              {/* SHARK: Discord presence disabled (commented out)
               <Typography variant="section-title">
                 {l10n.getString('settings-general-interface-discord_presence')}
               </Typography>
@@ -322,6 +323,7 @@ export function InterfaceSettings() {
                   )}
                 />
               </div>
+              */}
 
               <Typography variant="section-title">
                 {l10n.getString('settings-general-interface-dev_mode')}

@@ -1,11 +1,16 @@
+// SHARK: Discord presence disabled (commented out) - subscribing root Layout to
+// connectedIMUTrackersAtom caused full-app React re-renders on every DataFeed packet.
+/*
 import { useEffect, useMemo } from 'react';
 import { useConfig } from './config';
 import { useLocalization } from '@fluent/react';
 import { connectedIMUTrackersAtom } from '@/store/app-store';
 import { useAtomValue } from 'jotai';
 import { useElectron } from './electron';
+*/
 
 export function useDiscordPresence() {
+  /*
   const electron = useElectron();
   if (!electron.isElectron) return;
 
@@ -28,4 +33,5 @@ export function useDiscordPresence() {
       iconText: (__VERSION_TAG__ || __COMMIT_HASH__) + (__GIT_CLEAN__ ? '' : '-dirty'),
     });
   }, [config?.discordPresence, imuTrackersCount]);
+  */
 }

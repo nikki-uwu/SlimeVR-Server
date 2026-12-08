@@ -31,7 +31,8 @@ import { initStores } from './store';
 import { closeLogger, logger } from './logger';
 
 import { spawn } from 'node:child_process';
-import { discordPresence } from './presence';
+// SHARK: Disabled Discord presence (commented out)
+// import { discordPresence } from './presence';
 import { options } from './cli';
 import { ServerStatusEvent } from 'electron/preload/interface';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -155,13 +156,16 @@ handleIpc(IPC_CHANNELS.STORAGE, async (e, { type, method, key, value }) => {
   }
 });
 
-handleIpc(IPC_CHANNELS.DISCORD_PRESENCE, async (e, options) => {
+handleIpc(IPC_CHANNELS.DISCORD_PRESENCE, async () => {
+  // SHARK: Disabled Discord presence (commented out)
+  /*
   if (options.enable) {
     if (!discordPresence.state.ready) await discordPresence.connect();
     discordPresence.updateActivity(options.activity, options.iconText);
   } else if (discordPresence.state.ready) {
     discordPresence.destroy();
   }
+  */
 });
 
 handleIpc(IPC_CHANNELS.OPEN_FILE, (e, folder) => {
@@ -515,7 +519,8 @@ app.whenReady().then(async () => {
     await server?.waitForExit();
     await stores.settings.save();
     await stores.cache.save();
-    discordPresence.destroy();
+    // SHARK: Disabled Discord presence (commented out)
+    // discordPresence.destroy();
     await saveWindowState();
     await closeLogger();
     app.exit(0);

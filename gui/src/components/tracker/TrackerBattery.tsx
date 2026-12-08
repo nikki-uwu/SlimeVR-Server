@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useConfig } from '@/hooks/config';
 import { useLocaleConfig } from '@/i18n/config';
 import { BatteryIcon } from '@/components/commons/icon/BatteryIcon';
@@ -26,13 +27,18 @@ export function TrackerBattery({
 }) {
   const { currentLocales } = useLocaleConfig();
   const { config } = useConfig();
-  const percentFormatter = new Intl.NumberFormat(currentLocales, {
-    style: 'percent',
-  });
-  const voltageFormatter = new Intl.NumberFormat(currentLocales, {
-    maximumFractionDigits: 2,
-    minimumFractionDigits: 2,
-  });
+  const { percentFormatter, voltageFormatter } = useMemo(
+    () => ({
+      percentFormatter: new Intl.NumberFormat(currentLocales, {
+        style: 'percent',
+      }),
+      voltageFormatter: new Intl.NumberFormat(currentLocales, {
+        maximumFractionDigits: 2,
+        minimumFractionDigits: 2,
+      }),
+    }),
+    [currentLocales]
+  );
 
   const charging = (voltage || 0) > 4.3;
   const debug = config?.debug || config?.devSettings.moreInfo;

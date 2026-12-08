@@ -138,21 +138,20 @@ function Cell({
   last?: boolean;
   show?: boolean;
 }) {
-  const { tracker } = useContext(TrackerRowProvider);
-  const { useVelocity } = useTracker(tracker);
-
-  const velocity = useVelocity();
+  const { shadowPx } = useContext(TrackerRowProvider);
 
   return (
     <div
       className={classNames('py-2 group overflow-hidden', { hidden: !show })}
     >
       <div
-        style={{
-          boxShadow: `0px 0px ${Math.floor(velocity * 8)}px ${Math.floor(
-            velocity * 8
-          )}px rgb(var(--accent-background-30))`,
-        }}
+        style={
+          shadowPx > 0
+            ? {
+                boxShadow: `0px 0px ${shadowPx}px ${shadowPx}px rgb(var(--accent-background-30))`,
+              }
+            : undefined
+        }
         className={classNames(
           { 'rounded-l-md ml-3': first, 'rounded-r-md mr-3': last },
           'bg-background-60 group-hover:bg-background-50 hover:cursor-pointer p-2 h-[50px] flex items-center'
@@ -164,7 +163,14 @@ function Cell({
   );
 }
 
-const TrackerRowProvider = createContext<FlatDeviceTracker>(undefined as never);
+interface TrackerRowContextValue {
+  data: FlatDeviceTracker;
+  shadowPx: number;
+}
+
+const TrackerRowProvider = createContext<TrackerRowContextValue>(
+  undefined as never
+);
 
 function Row({
   data,
@@ -182,6 +188,11 @@ function Row({
   const moreInfo = config?.devSettings?.moreInfo;
 
   const { tracker, device } = data;
+  // SHARK: Compute velocity once per row instead of 7-11 times across every Cell
+  const { useVelocity } = useTracker(tracker);
+  const velocity = useVelocity();
+  const shadowPx = Math.floor(velocity * 8);
+  const rowCtx = useMemo(() => ({ data, shadowPx }), [data, shadowPx]);
 
   const warning =
     !!highlightedTrackers?.trackers.find(
@@ -191,7 +202,7 @@ function Row({
     ) && highlightedTrackers.step;
 
   return (
-    <TrackerRowProvider.Provider value={data}>
+    <TrackerRowProvider.Provider value={rowCtx}>
       <div className="relative z-10">
         <div className="absolute top-2 left-5">
           <FirmwareIcon tracker={tracker} device={device} />

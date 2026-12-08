@@ -1,19 +1,28 @@
-import { Bone, Color, Matrix4, Object3D, Vector2, Vector3 } from 'three';
+import {
+  Bone,
+  Color,
+  InterleavedBufferAttribute,
+  Matrix4,
+  Object3D,
+  Quaternion,
+  Vector2,
+  Vector3,
+} from 'three';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { BodyPart, BoneT } from 'solarxr-protocol';
-import { Vector3FromVec3fT } from '@/maths/vector3';
-import { QuaternionFromQuatT } from '@/maths/quaternion';
 
 const _vector = new Vector3();
 const _boneMatrix = new Matrix4();
 const _matrixWorldInv = new Matrix4();
+const _quatScratch = new Quaternion();
 
 export class BasedSkeletonHelper extends LineSegments2 {
   isSkeletonHelper: boolean;
   root: Object3D;
   bones: Bone[];
+  private vertexBuffer: Float32Array;
   readonly type = 'SkeletonHelper';
 
   get resolution() {
@@ -28,8 +37,16 @@ export class BasedSkeletonHelper extends LineSegments2 {
 
     const geometry = new LineSegmentsGeometry();
 
-    const vertices = [];
-    const colors = [];
+    let segCount = 0;
+    for (let i = 0; i < bones.length; i++) {
+      const bone = bones[i];
+      if (bone.parent && (bone.parent as Bone).isBone) {
+        segCount++;
+      }
+    }
+
+    const vertexBuffer = new Float32Array(Math.max(1, segCount) * 6);
+    const colors: number[] = [];
 
     const color1 = new Color(0, 0, 1);
     const color2 = new Color(0, 1, 0);
@@ -38,8 +55,6 @@ export class BasedSkeletonHelper extends LineSegments2 {
       const bone = bones[i];
 
       if (bone.parent && (bone.parent as Bone).isBone) {
-        vertices.push(0, 0, 0);
-        vertices.push(0, 0, 0);
         if (bone.parent instanceof BoneKind) {
           const color = bone.parent.boneColor;
           colors.push(color.r, color.g, color.b);
@@ -50,8 +65,11 @@ export class BasedSkeletonHelper extends LineSegments2 {
         }
       }
     }
+    if (segCount === 0) {
+      colors.push(0, 0, 0, 0, 0, 0);
+    }
 
-    geometry.setPositions(vertices);
+    geometry.setPositions(vertexBuffer);
     geometry.setColors(colors);
 
     const material = new LineMaterial({
@@ -69,16 +87,25 @@ export class BasedSkeletonHelper extends LineSegments2 {
 
     this.root = object;
     this.bones = bones;
+    this.vertexBuffer = vertexBuffer;
 
     this.matrix = object.matrixWorld;
     this.matrixAutoUpdate = false;
+    // SHARK: Vertex positions are updated in-place from zero-initialized buffer;
+    // disable frustum culling so zooming in on legs/feet never hides the skeleton.
+    this.frustumCulled = false;
   }
 
   updateMatrixWorld(force: boolean) {
     const bones = this.bones;
-
-    const geometry = this.geometry;
-    const vertices = [];
+    const startAttr = this.geometry.getAttribute('instanceStart') as
+      | InterleavedBufferAttribute
+      | undefined;
+    const buf =
+      startAttr?.data?.array instanceof Float32Array
+        ? startAttr.data.array
+        : this.vertexBuffer;
+    let offset = 0;
 
     _matrixWorldInv.copy(this.root.matrixWorld).invert();
 
@@ -88,15 +115,23 @@ export class BasedSkeletonHelper extends LineSegments2 {
       if (bone.parent && (bone.parent as Bone).isBone) {
         _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.parent.matrixWorld);
         _vector.setFromMatrixPosition(_boneMatrix);
-        vertices.push(_vector.x, _vector.y, _vector.z);
+        buf[offset++] = _vector.x;
+        buf[offset++] = _vector.y;
+        buf[offset++] = _vector.z;
 
         _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.matrixWorld);
         _vector.setFromMatrixPosition(_boneMatrix);
-        vertices.push(_vector.x, _vector.y, _vector.z);
+        buf[offset++] = _vector.x;
+        buf[offset++] = _vector.y;
+        buf[offset++] = _vector.z;
       }
     }
 
-    geometry.setPositions(vertices);
+    // SHARK: Update existing InterleavedBuffer in-place to prevent per-frame
+    // WebGLBuffer creation / orphan leaks inside LineSegmentsGeometry.setPositions().
+    if (startAttr?.data) {
+      startAttr.data.needsUpdate = true;
+    }
 
     super.updateMatrixWorld(force);
   }
@@ -151,36 +186,20 @@ export class BoneKind extends Bone {
     }
 
     if (!this.tail) {
-      const localPosition = Vector3FromVec3fT(this.boneT.headPositionG).sub(
-        Vector3FromVec3fT(
-          parentBone === undefined
-            ? new Vector3(0, 0, 0)
-            : Vector3FromVec3fT(parentBone.headPositionG)
-        )
-      );
-      this.position.copy(localPosition);
+      const hx = this.boneT.headPositionG?.x ?? 0;
+      const hy = this.boneT.headPositionG?.y ?? 0;
+      const hz = this.boneT.headPositionG?.z ?? 0;
+      const px = parentBone?.headPositionG?.x ?? 0;
+      const py = parentBone?.headPositionG?.y ?? 0;
+      const pz = parentBone?.headPositionG?.z ?? 0;
+      this.position.set(hx - px, hy - py, hz - pz);
       return;
     }
 
-    const quat = QuaternionFromQuatT(this.boneT.rotationG)
-      // .normalize()
-      // .multiply(
-      //   parentBone === undefined
-      //     ? new Quaternion().identity()
-      //     : QuaternionFromQuatT(parentBone.rotationG).normalize().invert().normalize()
-      // )
-      .normalize();
-
-    // console.log(this.quaternion);
-    // console.log(
-    //   parentBone === undefined
-    //     ? new Vector3(0, 0, 0)
-    //     : Vector3FromVec3fT(parentBone.headPositionG),
-    //   Vector3FromVec3fT(this.boneT.headPositionG)
-    // );
+    const r = this.boneT.rotationG;
+    _quatScratch.set(r?.x ?? 0, r?.y ?? 0, r?.z ?? 0, r?.w ?? 1).normalize();
     this.position.set(0, -this.boneT.boneLength, 0);
-    this.position.applyQuaternion(quat);
-    // console.log(this.position);
+    this.position.applyQuaternion(_quatScratch);
   }
 
   get boneColor(): Color {

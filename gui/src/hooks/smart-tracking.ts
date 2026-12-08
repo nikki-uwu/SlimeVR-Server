@@ -431,7 +431,14 @@ function scheduleReconnect() {
 }
 
 function startStream() {
-  if (listeners.size === 0 || eventSource !== null || probeAbort !== null) return;
+  if (
+    listeners.size === 0 ||
+    eventSource !== null ||
+    probeAbort !== null ||
+    (typeof document !== 'undefined' && document.hidden)
+  ) {
+    return;
+  }
 
   // Probe /api/ik/status first with a short fetch so stock slimevr.jar stays silent and clean
   const myController = new AbortController();
@@ -600,6 +607,16 @@ export async function fetchSupportSummary(): Promise<string> {
   }
 }
 
+let visibilityListenerBound = false;
+function handleVisibilityChange() {
+  if (typeof document === 'undefined') return;
+  if (document.hidden) {
+    stopStream();
+  } else if (listeners.size > 0) {
+    startStream();
+  }
+}
+
 export function useSmartTrackingSubscription() {
   const setStatus = useSetAtom(smartTrackingStatusAtom);
   const setAvailable = useSetAtom(smartTrackingAvailableAtom);
@@ -612,6 +629,10 @@ export function useSmartTrackingSubscription() {
       setError(err);
     };
     listeners.add(listener);
+    if (!visibilityListenerBound && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      visibilityListenerBound = true;
+    }
     // Sync immediately with any cached snapshot
     if (currentSnap || currentAvailable || currentError) {
       listener(currentSnap, currentAvailable, currentError);
@@ -621,6 +642,10 @@ export function useSmartTrackingSubscription() {
       listeners.delete(listener);
       if (listeners.size === 0) {
         stopStream();
+        if (visibilityListenerBound && typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+          visibilityListenerBound = false;
+        }
       }
     };
   }, [setStatus, setAvailable, setError]);

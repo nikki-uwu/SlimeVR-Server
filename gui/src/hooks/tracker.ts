@@ -38,45 +38,58 @@ export function useTracker(tracker: TrackerDataT) {
         [tracker.rotationIdentityAdjusted]
       ),
     useVelocity: () => {
-      const previousRot = useRef<Quaternion>(QuaternionFromQuatT(tracker.rotation));
-      const previousAcc = useRef<Vector3>(
-        Vector3FromVec3fT(tracker.linearAcceleration)
-      );
+      // SHARK: Lazy-init refs and reuse scratch objects to avoid per-render Quaternion/Vector3 churn
+      const previousRot = useRef<Quaternion | null>(null);
+      const previousAcc = useRef<Vector3 | null>(null);
+      const scratchRot = useRef<Quaternion | null>(null);
+      const scratchPrevInv = useRef<Quaternion | null>(null);
+      const scratchAcc = useRef<Vector3 | null>(null);
       const [velocity, setVelocity] = useState<number>(0);
-      const [deltas] = useState<number[]>([]);
+      const deltasRef = useRef<number[]>([]);
 
       useEffect(() => {
         if (tracker.rotation) {
-          const rot = QuaternionFromQuatT(tracker.rotation).multiply(
-            previousRot.current.clone().invert()
-          );
-          const acc = Vector3FromVec3fT(tracker.linearAcceleration).sub(
-            previousAcc.current
-          );
+          if (!previousRot.current) {
+            previousRot.current = QuaternionFromQuatT(tracker.rotation);
+            previousAcc.current = Vector3FromVec3fT(tracker.linearAcceleration);
+            scratchRot.current = new Quaternion();
+            scratchPrevInv.current = new Quaternion();
+            scratchAcc.current = new Vector3();
+            return;
+          }
+          const q = tracker.rotation;
+          const rot = scratchRot.current!.set(q.x, q.y, q.z, q.w);
+          const prevInv = scratchPrevInv.current!.copy(previousRot.current).invert();
+          rot.multiply(prevInv);
+
+          const a = tracker.linearAcceleration;
+          const acc = scratchAcc
+            .current!.set(a?.x ?? 0, a?.y ?? 0, a?.z ?? 0)
+            .sub(previousAcc.current!);
+
           const dif = Math.min(
             1,
             (rot.x ** 2 + rot.y ** 2 + rot.z ** 2) * 50 +
               (acc.x ** 2 + acc.y ** 2 + acc.z ** 2) / 1000
           );
-          // Use sum of the rotation and acceleration delta vector lengths over 0.3sec
-          // for smoother movement and better detection of slow movement.
-          if (deltas.length >= 0.5 * feedMaxTps) {
+          // Cap window length using decoupled UI commit rate (<= 30 Hz) so glow stays consistent
+          const effectiveTps = Math.min(feedMaxTps, 30);
+          const deltas = deltasRef.current;
+          while (deltas.length >= Math.max(1, Math.round(0.5 * effectiveTps))) {
             deltas.shift();
           }
           deltas.push(dif);
-          setVelocity(
-            Math.min(
-              1,
-              Math.max(
-                0,
-                deltas.reduce((a, b) => a + b)
-              )
-            )
+          let sum = 0;
+          for (let i = 0; i < deltas.length; i++) sum += deltas[i];
+          const nextVel = Math.min(1, Math.max(0, sum));
+          // Quantize state updates so stationary/micro-jitter trackers skip redundant re-renders
+          setVelocity((prev) =>
+            Math.floor(prev * 8) === Math.floor(nextVel * 8) ? prev : nextVel
           );
-          previousRot.current = QuaternionFromQuatT(tracker.rotation);
-          previousAcc.current = Vector3FromVec3fT(tracker.linearAcceleration);
+          previousRot.current.set(q.x, q.y, q.z, q.w);
+          previousAcc.current!.set(a?.x ?? 0, a?.y ?? 0, a?.z ?? 0);
         }
-      }, [tracker.rotation]);
+      }, [tracker.rotation, tracker.linearAcceleration, feedMaxTps]);
 
       return velocity;
     },

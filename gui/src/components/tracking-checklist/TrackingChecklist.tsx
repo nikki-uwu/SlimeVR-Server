@@ -88,8 +88,7 @@ function Step({
               className={classNames(
                 'h-[12px] w-[12px] rounded-full',
                 optional && 'bg-background-40',
-                !optional &&
-                  'bg-accent-background-10 animate-pulse brightness-75'
+                !optional && 'bg-accent-background-10 brightness-75'
               )}
             />
           )}
@@ -600,9 +599,8 @@ export function TrackingChecklist({
               <div
                 className={classNames('h-[12px] w-[12px] rounded-full', {
                   'bg-status-success': completion === 'complete',
-                  'bg-status-critical animate-pulse':
-                    completion === 'incomplete',
-                  'bg-status-warning animate-pulse': completion === 'partial',
+                  'bg-status-critical': completion === 'incomplete',
+                  'bg-status-warning': completion === 'partial',
                 })}
               />
             </div>
