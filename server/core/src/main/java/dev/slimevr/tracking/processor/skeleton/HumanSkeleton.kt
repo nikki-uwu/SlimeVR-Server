@@ -1025,7 +1025,7 @@ class HumanSkeleton(
 					// Calculates hip from waist + legs
 					var waistRot = resolveTrackerRotWithGuards(
 						it,
-						if (hipTracker != null) 1 else 0,
+						0,
 						qWaistYaw,
 						disturbanceFilter,
 						onlineMounting,

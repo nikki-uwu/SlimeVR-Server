@@ -152,6 +152,34 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 
 		/**
+		 * Extracts unit world-up vector in PCB frame directly from quaternion `(x, y, z, w)`
+		 * using the exact FP64 row-1 arithmetic of `IkMath.quatToMat3` + `computeGpcbFromMat3`,
+		 * skipping the 6 unused elements on non-bin 200 Hz ticks.
+		 */
+		fun computeGpcbFromQuat(x: Double, y: Double, z: Double, w: Double, outG3: DoubleArray) {
+			val n = sqrt(x * x + y * y + z * z + w * w)
+			val inv = if (n > 1e-12) 1.0 / n else 1.0
+			val qx = x * inv
+			val qy = y * inv
+			val qz = z * inv
+			val qw = w * inv
+			val xx = qx * qx
+			val zz = qz * qz
+			val xy = qx * qy
+			val yz = qy * qz
+			val xw = qx * qw
+			val zw = qz * qw
+			val gx = 2.0 * (xy + zw)
+			val gy = 1.0 - 2.0 * (xx + zz)
+			val gz = 2.0 * (yz - xw)
+			val norm = max(sqrt(gx * gx + gy * gy + gz * gz), 1e-12)
+			val invG = 1.0 / norm
+			outG3[0] = gx * invG
+			outG3[1] = gy * invG
+			outG3[2] = gz * invG
+		}
+
+		/**
 		 * Vertical yaw in degrees from a row-major 3x3 rotation matrix.
 		 */
 		@JvmOverloads
@@ -1280,12 +1308,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 				if (freshK || !hasValidGpcb[k]) {
 					if (quatFinite) {
-						IkMath.quatToMat3(qx, qy, qz, qw, rCurScratch, 0)
-						computeGpcbFromMat3(rCurScratch, gScratch)
 						val gSlot = latestGPcb[k]
-						gSlot[0] = gScratch[0]
-						gSlot[1] = gScratch[1]
-						gSlot[2] = gScratch[2]
+						if (runBin && freshK) {
+							IkMath.quatToMat3(qx, qy, qz, qw, rCurScratch, 0)
+							computeGpcbFromMat3(rCurScratch, gSlot)
+						} else {
+							computeGpcbFromQuat(qx, qy, qz, qw, gSlot)
+						}
 						hasValidGpcb[k] = true
 					}
 				}
@@ -1324,7 +1353,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					blkDtSum[k] += binDt
 					blkSampleIdx[k]++
 					if (freshK) {
-						IkMath.quatToMat3(qx, qy, qz, qw, rCurScratch, 0)
+						// rCurScratch and latestGPcb[k] were already populated above when runBin && freshK.
 						if (!hasPrevBinR[k]) {
 							System.arraycopy(rCurScratch, 0, prevBinR[k], 0, 9)
 							hasPrevBinR[k] = true
@@ -1350,17 +1379,17 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 								if (accNormMps2[k].isFinite()) {
 									val accK = accNormMps2[k]
-									computeGpcbFromMat3(rCurScratch, gScratch)
+									val gSlot = latestGPcb[k]
 									val nF = blkFreshCount[k]
 									if (nF < BLK_SAMPLES) {
 										val idx = k * BLK_SAMPLES + nF
-										blkGxBuf[idx] = gScratch[0]
-										blkGyBuf[idx] = gScratch[1]
-										blkGzBuf[idx] = gScratch[2]
+										blkGxBuf[idx] = gSlot[0]
+										blkGyBuf[idx] = gSlot[1]
+										blkGzBuf[idx] = gSlot[2]
 										val gOff = k * 3
-										blkGsum[gOff] += gScratch[0]
-										blkGsum[gOff + 1] += gScratch[1]
-										blkGsum[gOff + 2] += gScratch[2]
+										blkGsum[gOff] += gSlot[0]
+										blkGsum[gOff + 1] += gSlot[1]
+										blkGsum[gOff + 2] += gSlot[2]
 										blkFreshCount[k] = nF + 1
 										blkWySum[k] += wyDpm * omegaDt
 										blkValidDtSum[k] += omegaDt

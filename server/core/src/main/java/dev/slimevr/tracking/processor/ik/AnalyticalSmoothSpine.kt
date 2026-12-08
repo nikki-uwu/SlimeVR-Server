@@ -43,6 +43,7 @@ class AnalyticalSmoothSpine(
 	private val autoHeadingProvider: (() -> AutoHeadingRecovery?)? = null,
 	private val disturbanceFilterProvider: (() -> HighDisturbanceTrackerFilter?)? = null,
 	private val onlineMountingProvider: (() -> OnlineMountingEstimator?)? = null,
+	private val postureStateProvider: (() -> PostureAndStandingState?)? = null,
 ) {
 
 	companion object {
@@ -1276,142 +1277,156 @@ class AnalyticalSmoothSpine(
 	): Float {
 		clockS += dtS
 		damperClockS += dtS.toFloat()
-		if (!hasHmdMotionAnchor) {
-			hmdAnchorPos[0] = phx
-			hmdAnchorPos[1] = phy
-			hmdAnchorPos[2] = phz
-			System.arraycopy(rHmd, 0, hmdAnchorR, 0, 9)
-			hmdAnchorTimeS = clockS
-			hasHmdMotionAnchor = true
-			hmdSpeedLatest = 0f
-			hmdAngSpeedLatest = 0f
+
+		val sp = postureStateProvider?.invoke()
+		val meanCosKnee: Double
+		val refStandY: Float
+		val hasRefStandY: Boolean
+		if (sp != null && sp.stepSeq > 0L) {
+			meanCosKnee = sp.meanCosKnee
+			lastMeanCosKnee = meanCosKnee
+			standingHmdY = sp.yStandM.toFloat()
+			standingHmdYSamples = sp.yStandSamples
+			refStandY = if (sp.yStandValid) sp.yStandM.toFloat() else fallbackStandY
+			hasRefStandY = sp.yStandValid || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
 		} else {
-			val dtAnchor = (clockS - hmdAnchorTimeS).toFloat()
-			if (dtAnchor >= 0.18f) {
-				val dx = phx - hmdAnchorPos[0]
-				val dy = phy - hmdAnchorPos[1]
-				val dz = phz - hmdAnchorPos[2]
-				hmdSpeedLatest = sqrt(dx * dx + dy * dy + dz * dz) / dtAnchor
-				var tr = 0.0
-				for (m in 0 until 9) tr += hmdAnchorR[m] * rHmd[m]
-				val angRad = acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)).toFloat()
-				hmdAngSpeedLatest = angRad / dtAnchor
+			if (!hasHmdMotionAnchor) {
 				hmdAnchorPos[0] = phx
 				hmdAnchorPos[1] = phy
 				hmdAnchorPos[2] = phz
 				System.arraycopy(rHmd, 0, hmdAnchorR, 0, 9)
 				hmdAnchorTimeS = clockS
-			}
-		}
-
-		val rHipY = rSl[0 * 9 + 4]
-		val rChY = rSl[2 * 9 + 4]
-		val rLthY = rSl[3 * 9 + 4]
-		val rRthY = rSl[4 * 9 + 4]
-		val cosKneeL =
-			rSl[3 * 9 + 1] *
-				rSl[5 * 9 + 1] +
-				rSl[3 * 9 + 4] *
-				rSl[5 * 9 + 4] +
-				rSl[3 * 9 + 7] *
-				rSl[5 * 9 + 7]
-		val cosKneeR =
-			rSl[4 * 9 + 1] *
-				rSl[6 * 9 + 1] +
-				rSl[4 * 9 + 4] *
-				rSl[6 * 9 + 4] +
-				rSl[4 * 9 + 7] *
-				rSl[6 * 9 + 7]
-		val meanCosKnee = 0.5 * (cosKneeL + cosKneeR)
-		lastMeanCosKnee = meanCosKnee
-		val hmdMoving = (hmdSpeedLatest > 0.015f) || (hmdAngSpeedLatest > 0.04f)
-		if (hmdMoving) {
-			lastHmdMoveClockS = damperClockS
-		}
-		val hmdMovingRecently = (damperClockS - lastHmdMoveClockS) <= 0.60f
-
-		val phyOk = phy.isFinite() && (phx * phx + phy * phy + phz * phz > 1e-6f)
-		if (phyOk && (phy > 0.25f || hmdMoving) && rChY > 0.90 && rHipY > 0.90 && rLthY > 0.90 && rRthY > 0.90 && meanCosKnee > 0.85) {
-			if (standingHmdYSamples < 40) {
-				if (standingHmdYSamples < 5 || (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM)) {
-					standingHmdY = if (standingHmdYSamples == 0) phy else 0.9f * standingHmdY + 0.1f * phy
-					standingHmdYSamples++
+				hasHmdMotionAnchor = true
+				hmdSpeedLatest = 0f
+				hmdAngSpeedLatest = 0f
+			} else {
+				val dtAnchor = (clockS - hmdAnchorTimeS).toFloat()
+				if (dtAnchor >= 0.18f) {
+					val dx = phx - hmdAnchorPos[0]
+					val dy = phy - hmdAnchorPos[1]
+					val dz = phz - hmdAnchorPos[2]
+					hmdSpeedLatest = sqrt(dx * dx + dy * dy + dz * dz) / dtAnchor
+					var tr = 0.0
+					for (m in 0 until 9) tr += hmdAnchorR[m] * rHmd[m]
+					val angRad = acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)).toFloat()
+					hmdAngSpeedLatest = angRad / dtAnchor
+					hmdAnchorPos[0] = phx
+					hmdAnchorPos[1] = phy
+					hmdAnchorPos[2] = phz
+					System.arraycopy(rHmd, 0, hmdAnchorR, 0, 9)
+					hmdAnchorTimeS = clockS
 				}
-			} else if (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM) {
-				val yAlpha = (1.0 - exp(-(dtS / 4.0))).toFloat().coerceIn(0.0005f, 0.02f)
-				standingHmdY += yAlpha * (phy - standingHmdY)
 			}
-		}
 
-		// Sustained step-shift re-anchor (mid-session playspace floor jump)
-		if (standingHmdYSamples >= 5 && abs(phy - standingHmdY) > 0.12f * expectedBodyHeightM) {
-			val rLshY = rSl[5 * 9 + 4]
-			val rRshY = rSl[6 * 9 + 4]
-			val strictUpright = rChY > 0.88 &&
-				rHipY > 0.88 &&
-				rLthY > 0.85 &&
-				rRthY > 0.85 &&
-				rLshY > 0.78 &&
-				rRshY > 0.78 &&
-				meanCosKnee > 0.80
-			val veryUpright = rChY > 0.90 &&
-				rHipY > 0.90 &&
-				rLthY > 0.90 &&
-				rRthY > 0.90 &&
-				rLshY > 0.85 &&
-				rRshY > 0.85 &&
-				meanCosKnee > 0.85
-			if (!strictUpright || cachedAhOffHead || !phyOk) {
-				yStepDwellS = 0f
-				yStepFrozenS = 0f
-				yStepSumY = 0f
-				yStepCount = 0
-			} else if (!hmdMovingRecently) {
-				yStepFrozenS += dtS.toFloat()
-				if (yStepFrozenS > 1.0f) {
+			val rHipY = rSl[0 * 9 + 4]
+			val rChY = rSl[2 * 9 + 4]
+			val rLthY = rSl[3 * 9 + 4]
+			val rRthY = rSl[4 * 9 + 4]
+			val cosKneeL =
+				rSl[3 * 9 + 1] *
+					rSl[5 * 9 + 1] +
+					rSl[3 * 9 + 4] *
+					rSl[5 * 9 + 4] +
+					rSl[3 * 9 + 7] *
+					rSl[5 * 9 + 7]
+			val cosKneeR =
+				rSl[4 * 9 + 1] *
+					rSl[6 * 9 + 1] +
+					rSl[4 * 9 + 4] *
+					rSl[6 * 9 + 4] +
+					rSl[4 * 9 + 7] *
+					rSl[6 * 9 + 7]
+			meanCosKnee = 0.5 * (cosKneeL + cosKneeR)
+			lastMeanCosKnee = meanCosKnee
+			val hmdMoving = (hmdSpeedLatest > 0.015f) || (hmdAngSpeedLatest > 0.04f)
+			if (hmdMoving) {
+				lastHmdMoveClockS = damperClockS
+			}
+			val hmdMovingRecently = (damperClockS - lastHmdMoveClockS) <= 0.60f
+
+			val phyOk = phy.isFinite() && (phx * phx + phy * phy + phz * phz > 1e-6f)
+			if (phyOk && (phy > 0.25f || hmdMoving) && rChY > 0.90 && rHipY > 0.90 && rLthY > 0.90 && rRthY > 0.90 && meanCosKnee > 0.85) {
+				if (standingHmdYSamples < 40) {
+					if (standingHmdYSamples < 5 || (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM)) {
+						standingHmdY = if (standingHmdYSamples == 0) phy else 0.9f * standingHmdY + 0.1f * phy
+						standingHmdYSamples++
+					}
+				} else if (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM) {
+					val yAlpha = (1.0 - exp(-(dtS / 4.0))).toFloat().coerceIn(0.0005f, 0.02f)
+					standingHmdY += yAlpha * (phy - standingHmdY)
+				}
+			}
+
+			// Sustained step-shift re-anchor (mid-session playspace floor jump)
+			if (standingHmdYSamples >= 5 && abs(phy - standingHmdY) > 0.12f * expectedBodyHeightM) {
+				val rLshY = rSl[5 * 9 + 4]
+				val rRshY = rSl[6 * 9 + 4]
+				val strictUpright = rChY > 0.88 &&
+					rHipY > 0.88 &&
+					rLthY > 0.85 &&
+					rRthY > 0.85 &&
+					rLshY > 0.78 &&
+					rRshY > 0.78 &&
+					meanCosKnee > 0.80
+				val veryUpright = rChY > 0.90 &&
+					rHipY > 0.90 &&
+					rLthY > 0.90 &&
+					rRthY > 0.90 &&
+					rLshY > 0.85 &&
+					rRshY > 0.85 &&
+					meanCosKnee > 0.85
+				if (!strictUpright || cachedAhOffHead || !phyOk) {
 					yStepDwellS = 0f
 					yStepFrozenS = 0f
 					yStepSumY = 0f
 					yStepCount = 0
-				}
-			} else {
-				yStepFrozenS = 0f
-				if (veryUpright) {
-					if (yStepCount > 0) {
-						val yStepMean = yStepSumY / yStepCount
-						if (abs(phy - yStepMean) <= 0.12f) {
-							yStepSumY += phy
-							yStepCount++
-							yStepDwellS += dtS.toFloat()
-						} else {
-							yStepSumY = phy
-							yStepCount = 1
-							yStepDwellS = dtS.toFloat()
-						}
-					} else {
-						yStepSumY = phy
-						yStepCount = 1
-						yStepDwellS = dtS.toFloat()
-					}
-					if (yStepDwellS >= 2.5f && yStepCount > 0) {
-						standingHmdY = yStepSumY / yStepCount
-						standingHmdYSamples = max(standingHmdYSamples, 40)
+				} else if (!hmdMovingRecently) {
+					yStepFrozenS += dtS.toFloat()
+					if (yStepFrozenS > 1.0f) {
 						yStepDwellS = 0f
 						yStepFrozenS = 0f
 						yStepSumY = 0f
 						yStepCount = 0
 					}
+				} else {
+					yStepFrozenS = 0f
+					if (veryUpright) {
+						if (yStepCount > 0) {
+							val yStepMean = yStepSumY / yStepCount
+							if (abs(phy - yStepMean) <= 0.12f) {
+								yStepSumY += phy
+								yStepCount++
+								yStepDwellS += dtS.toFloat()
+							} else {
+								yStepSumY = phy
+								yStepCount = 1
+								yStepDwellS = dtS.toFloat()
+							}
+						} else {
+							yStepSumY = phy
+							yStepCount = 1
+							yStepDwellS = dtS.toFloat()
+						}
+						if (yStepDwellS >= 2.5f && yStepCount > 0) {
+							standingHmdY = yStepSumY / yStepCount
+							standingHmdYSamples = max(standingHmdYSamples, 40)
+							yStepDwellS = 0f
+							yStepFrozenS = 0f
+							yStepSumY = 0f
+							yStepCount = 0
+						}
+					}
 				}
+			} else {
+				yStepDwellS = 0f
+				yStepFrozenS = 0f
+				yStepSumY = 0f
+				yStepCount = 0
 			}
-		} else {
-			yStepDwellS = 0f
-			yStepFrozenS = 0f
-			yStepSumY = 0f
-			yStepCount = 0
-		}
 
-		val refStandY = if (standingHmdYSamples >= 5) standingHmdY else fallbackStandY
-		val hasRefStandY = (standingHmdYSamples >= 5) || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
+			refStandY = if (standingHmdYSamples >= 5) standingHmdY else fallbackStandY
+			hasRefStandY = (standingHmdYSamples >= 5) || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
+		}
 		val floorDropThresh = (0.305f * expectedBodyHeightM).coerceIn(0.42f, 0.58f)
 		val deepFloorPose = hasRefStandY && (refStandY - phy) > floorDropThresh && meanCosKnee < 0.72f
 		val targetGain = if (deepFloorPose) 0.25f else 1.0f

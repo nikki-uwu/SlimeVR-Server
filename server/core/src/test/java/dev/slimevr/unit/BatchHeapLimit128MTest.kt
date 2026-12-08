@@ -11,6 +11,7 @@ import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.OtpeLegacyBatchWarmStart
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -204,7 +205,7 @@ class BatchHeapLimit128MTest {
 							System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
 						}
 
-						val streamed = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+						val streamed = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 							n = nW,
 							tSec = tW,
 							rAligned = rW,

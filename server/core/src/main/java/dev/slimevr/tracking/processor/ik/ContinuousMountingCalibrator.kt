@@ -151,14 +151,7 @@ class ContinuousMountingCalibrator {
 		const val MIN_PEAK_TILT_DEG = 15.0
 		const val MIN_PLANARITY = 3.0
 		const val ACTIVE_TILT_DEG = 3.0
-		const val MERMAID_MIN_FWD_SEC = 3.0
-		const val MERMAID_MIN_FWD_SAMPLES = 75
-		const val ORIENT_FILT_FC_HZ = 4.0
 		const val SVF_FC_HZ = 4.5
-		const val SVF_WARMUP_SEC = 0.35
-		const val GAP_RESET_SEC = 0.15
-		const val MIN_EDGE_INFO_25HZ = 180.0
-		const val NONSQUAT_MIN_EDGE_INFO_25HZ = 400.0
 
 		const val DEFAULT_HEAD_SHIFT_M = 0.10
 		const val DEFAULT_NECK_LENGTH_M = 0.10
@@ -223,38 +216,6 @@ class ContinuousMountingCalibrator {
 		}
 
 		private fun isValidHmdPos(px: Double, py: Double, pz: Double): Boolean = px.isFinite() && py.isFinite() && pz.isFinite() && (px * px + py * py + pz * pz) > 1e-8
-
-		/**
-		 * SlimeVR physical sign convention for mounting azimuth `phi` (radians),
-		 * matching both `eval_continuous_mounting.py` and `TrackerResetsHandler.resetMounting`.
-		 */
-		fun phiFromTiltVec(
-			vx: Double,
-			vz: Double,
-			roleIdx: Int,
-			armsResetMode: ArmsResetModes = ArmsResetModes.BACK,
-		): Double {
-			var yawAngle = atan2(vx, vz)
-			val isLeftArm = roleIdx == 7
-			val isRightArm = roleIdx == 8
-			val isThigh = roleIdx == 3 || roleIdx == 4
-
-			if ((isLeftArm && armsResetMode == ArmsResetModes.TPOSE_DOWN) ||
-				(isRightArm && armsResetMode == ArmsResetModes.TPOSE_UP)
-			) {
-				yawAngle -= 0.5 * PI
-			}
-			if ((isLeftArm && armsResetMode == ArmsResetModes.TPOSE_UP) ||
-				(isRightArm && armsResetMode == ArmsResetModes.TPOSE_DOWN)
-			) {
-				yawAngle += 0.5 * PI
-			}
-			val isArmForward = armsResetMode == ArmsResetModes.FORWARD && (isLeftArm || isRightArm)
-			if (!isThigh && !isArmForward) {
-				yawAngle -= PI
-			}
-			return wrapRad(-yawAngle)
-		}
 
 		internal fun fillSkeletonTrackers(skeleton: HumanSkeleton, dst: Array<Tracker?>) {
 			val hip = skeleton.hipTracker
@@ -492,16 +453,6 @@ class ContinuousMountingCalibrator {
 				}
 			}
 			return applied
-		}
-
-		internal fun applyFootMountingToSkeleton(
-			outcome: SolveOutcome,
-			skeleton: HumanSkeleton,
-			refStand: Quaternion,
-			rolesSwappedToCanonical: Boolean = false,
-		): Int {
-			val trackers11 = arrayOfNulls<Tracker>(MAX_SLOTS).also { fillSkeletonTrackers11(skeleton, it) }
-			return applyFootMountingToTrackers11(outcome, trackers11, rolesSwappedToCanonical, null)
 		}
 
 		@JvmStatic
@@ -974,33 +925,6 @@ class ContinuousMountingCalibrator {
 				slotMountableFlags = isImu,
 			)
 		}
-
-		internal fun defaultLegPrior(edgeIndex: Int, dst6: DoubleArray) {
-			dst6.fill(0.0)
-			when (edgeIndex) {
-				2 -> {
-					dst6[0] = -0.13
-					dst6[1] = -0.02
-					dst6[4] = +0.21
-				}
-
-				3 -> {
-					dst6[0] = +0.13
-					dst6[1] = -0.02
-					dst6[4] = +0.21
-				}
-
-				4 -> {
-					dst6[1] = -0.21
-					dst6[4] = +0.25
-				}
-
-				5 -> {
-					dst6[1] = -0.21
-					dst6[4] = +0.25
-				}
-			}
-		}
 	}
 
 	@Volatile
@@ -1155,13 +1079,6 @@ class ContinuousMountingCalibrator {
 	@Synchronized
 	fun clearLastResult() {
 		lastResult = null
-		lastOutcome = null
-		lastCanonicalOutcome = null
-	}
-
-	@Synchronized
-	fun syncAppliedResult(result: MountingResult) {
-		lastResult = result
 		lastOutcome = null
 		lastCanonicalOutcome = null
 	}

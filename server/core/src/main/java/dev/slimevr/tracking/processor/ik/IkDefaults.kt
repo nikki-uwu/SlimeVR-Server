@@ -3,6 +3,9 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 /** Shared slot indices, O_24 polarity group helpers, tracker predicates, and tuning constants for the Pure-Kotlin IK & Auto-Heading stack. */
 object IkDefaults {
@@ -224,6 +227,88 @@ object IkDefaults {
 	/** True iff [t] is non-null and actively sending live tracking data (`OK` or `BUSY`). */
 	@JvmStatic
 	fun isTrackerLive(t: Tracker?): Boolean = t != null && t.status.sendData
+
+	/** Returns [t] when actively sending live tracking data (`OK` or `BUSY`), else `null`. */
+	inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+
+	/**
+	 * True when edge [e] (`0..8`) is active for the given tracker topology.
+	 * When [includeLoopChord] is `true`, `EDGE_HIP_CHEST_DIRECT` (`E8`) stays active alongside `E0/E1`
+	 * in `7T`/`9T` topologies; when `false`, `E8` is active only when `!hasWaist` (`6T`).
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun isEdgeActiveForTopology(
+		e: Int,
+		hasWaist: Boolean,
+		hasLeftArm: Boolean,
+		hasRightArm: Boolean,
+		includeLoopChord: Boolean = true,
+	): Boolean = when (e) {
+		0, 1 -> hasWaist
+		2, 3, 4, 5 -> true
+		6 -> hasLeftArm
+		7 -> hasRightArm
+		EDGE_HIP_CHEST_DIRECT -> includeLoopChord || !hasWaist
+		else -> false
+	}
+
+	/** Zero-allocation in-place 3-vector norm clamp `||v[off..+2]|| <= maxNorm`. */
+	@JvmStatic
+	fun clampVec3Norm(v: DoubleArray, off: Int, maxNorm: Double) {
+		val n = sqrt(v[off] * v[off] + v[off + 1] * v[off + 1] + v[off + 2] * v[off + 2])
+		if (n > maxNorm && n > 1e-12) {
+			val s = maxNorm / n
+			v[off] *= s
+			v[off + 1] *= s
+			v[off + 2] *= s
+		}
+	}
+
+	/**
+	 * Enforces anatomical axial bounds and spherical norm ceiling [maxLeverM] on a 6-element
+	 * `[u_p(0..2), u_c(3..5)]` edge lever-arm vector in place.
+	 */
+	@JvmStatic
+	@JvmOverloads
+	fun clampEdgeAnatomical(
+		e: Int,
+		u6: DoubleArray,
+		boneHipLen: Double,
+		boneLCh: Double,
+		boneUpperLegLen: Double,
+		boneLowerLegLen: Double,
+		boneUpperArmLen: Double,
+		maxLeverM: Double = 0.35,
+		anatAxialFrac: Double = 0.15,
+	) {
+		when (e) {
+			0 -> {
+				u6[1] = u6[1].coerceIn(-0.02, boneHipLen)
+				u6[4] = min(u6[4], 0.02)
+			}
+
+			1, EDGE_HIP_CHEST_DIRECT -> {
+				u6[1] = max(u6[1], -0.02)
+				u6[4] = min(u6[4], -anatAxialFrac * boneLCh)
+			}
+
+			2, 3 -> {
+				u6[4] = max(u6[4], anatAxialFrac * boneUpperLegLen)
+			}
+
+			4, 5 -> {
+				u6[1] = min(u6[1], -anatAxialFrac * boneUpperLegLen)
+				u6[4] = max(u6[4], anatAxialFrac * boneLowerLegLen)
+			}
+
+			6, 7 -> {
+				u6[4] = max(u6[4], anatAxialFrac * boneUpperArmLen)
+			}
+		}
+		clampVec3Norm(u6, 0, maxLeverM)
+		clampVec3Norm(u6, 3, maxLeverM)
+	}
 
 	/**
 	 * True for external 6-DoF optical/computed body trackers (SteamVR Vive/Tundra, VRC/OSC 6-DoF,

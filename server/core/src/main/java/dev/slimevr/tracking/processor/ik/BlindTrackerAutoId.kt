@@ -494,18 +494,6 @@ class BlindTrackerAutoId {
 			pacer.maybeYield(paceEpoch)
 		}
 
-		private fun paceShouldAbort(
-			pacer: CooperativePacer?,
-			paceEpoch: Long,
-			paceEpochSource: AtomicLong?,
-		): Boolean = if (pacer == null) {
-			false
-		} else if (paceEpochSource != null) {
-			pacer.shouldAbort(paceEpochSource)
-		} else {
-			pacer.shouldAbort(paceEpoch)
-		}
-
 		private class PreparedHmdSubsampled(
 			val ns: Int,
 			val idxList: IntArray,
@@ -640,114 +628,6 @@ class BlindTrackerAutoId {
 				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
 				handPosRFloat = handPosR,
 				handPosRDouble = null,
-				assignedRoles = assignedRoles,
-			)?.autoId ?: failResult(topology, "Solve aborted")
-		}
-
-		@JvmOverloads
-		fun solveFromCaptureRotMats(
-			n: Int,
-			k: Int,
-			tSec: DoubleArray,
-			ph: DoubleArray,
-			rh: DoubleArray,
-			rBlind: DoubleArray,
-			aBlind: DoubleArray,
-			freshBlind: BooleanArray,
-			hasHandL: BooleanArray? = null,
-			handPosL: DoubleArray? = null,
-			hasHandR: BooleanArray? = null,
-			handPosR: DoubleArray? = null,
-			yFloorM: Double = 0.0,
-			assignedRoles: IntArray? = null,
-		): AutoIdResult {
-			val topology = topologyForCount(k) ?: return failResult(Topology.T7, "Unsupported tracker count: $k")
-			if (n < 25 ||
-				tSec.size < n ||
-				ph.size < n * 3 ||
-				rh.size < n * 9 ||
-				rBlind.size < n * k * 9 ||
-				aBlind.size < n * k * 3 ||
-				freshBlind.size < n * k
-			) {
-				return failResult(topology, "Insufficient capture frames: $n")
-			}
-			return solveCore(
-				n = n,
-				k = k,
-				topology = topology,
-				tSec = tSec,
-				extractHmd = { phOut, rhOut, hmdValidOut ->
-					for (i in 0 until n) {
-						val po = i * 3
-						val ro = i * 9
-						var ok = ph[po + 0].isFinite() && ph[po + 1].isFinite() && ph[po + 2].isFinite()
-						if (ok) {
-							for (c in 0 until 9) {
-								if (!rh[ro + c].isFinite()) {
-									ok = false
-									break
-								}
-							}
-						}
-						hmdValidOut[i] = ok
-						if (ok) {
-							System.arraycopy(ph, po, phOut, po, 3)
-							System.arraycopy(rh, ro, rhOut, ro, 9)
-						} else {
-							phOut[po + 0] = 0.0
-							phOut[po + 1] = 0.0
-							phOut[po + 2] = 0.0
-							rhOut.fill(0.0, ro, ro + 9)
-							rhOut[ro + 0] = 1.0
-							rhOut[ro + 4] = 1.0
-							rhOut[ro + 8] = 1.0
-						}
-					}
-				},
-				extractTracker = { bi, outR9, outA3, outFresh ->
-					var allFresh = true
-					for (i in 0 until n) {
-						val idx = i * k + bi
-						val ao = idx * 3
-						val ro = idx * 9
-						var ok = freshBlind[idx] &&
-							aBlind[ao + 0].isFinite() &&
-							aBlind[ao + 1].isFinite() &&
-							aBlind[ao + 2].isFinite()
-						if (ok) {
-							for (c in 0 until 9) {
-								if (!rBlind[ro + c].isFinite()) {
-									ok = false
-									break
-								}
-							}
-						}
-						outFresh[i] = ok
-						val dstR = i * 9
-						val dstA = i * 3
-						if (ok) {
-							System.arraycopy(rBlind, ro, outR9, dstR, 9)
-							System.arraycopy(aBlind, ao, outA3, dstA, 3)
-						} else {
-							allFresh = false
-							outR9.fill(0.0, dstR, dstR + 9)
-							outR9[dstR + 0] = 1.0
-							outR9[dstR + 4] = 1.0
-							outR9[dstR + 8] = 1.0
-							outA3[dstA + 0] = 0.0
-							outA3[dstA + 1] = 0.0
-							outA3[dstA + 2] = 0.0
-						}
-					}
-					allFresh
-				},
-				hasHandL = if (hasHandL != null && handPosL != null && hasHandL.size >= n && handPosL.size >= n * 3) hasHandL else null,
-				handPosLFloat = null,
-				handPosLDouble = handPosL,
-				hasHandR = if (hasHandR != null && handPosR != null && hasHandR.size >= n && handPosR.size >= n * 3) hasHandR else null,
-				handPosRFloat = null,
-				handPosRDouble = handPosR,
 				assignedRoles = assignedRoles,
 			)?.autoId ?: failResult(topology, "Solve aborted")
 		}
@@ -3853,13 +3733,6 @@ class LiveSwapMonitor(
 		private const val HIP_WAIST_GAP_ALERT = 0.35
 		private const val SNR_UA_ALERT = 20.0
 		private const val W_UA_ALERT_CM = 12.0
-		private const val CORE_MASK_6T =
-			(1 shl IkDefaults.IMU_HIP) or
-				(1 shl IkDefaults.IMU_CHEST) or
-				(1 shl IkDefaults.IMU_L_THIGH) or
-				(1 shl IkDefaults.IMU_R_THIGH) or
-				(1 shl IkDefaults.IMU_L_SHIN) or
-				(1 shl IkDefaults.IMU_R_SHIN)
 	}
 
 	// Fixed-capacity ~40 Hz ring buffers
@@ -4620,11 +4493,37 @@ class LiveSwapMonitor(
 		}
 	}
 
+	private inline fun withTemporaryPolarityOverride(
+		n: Int,
+		slot: Int,
+		backup: FloatArray,
+		block: () -> Unit,
+	) {
+		for (i in 0 until n) {
+			val src = i * 27 + slot * 3
+			val dst = i * 3
+			backup[dst + 0] = evalARaw[src + 0]
+			backup[dst + 1] = evalARaw[src + 1]
+			backup[dst + 2] = evalARaw[src + 2]
+		}
+		try {
+			block()
+		} finally {
+			for (i in 0 until n) {
+				val src = i * 3
+				val dst = i * 27 + slot * 3
+				evalARaw[dst + 0] = backup[src + 0]
+				evalARaw[dst + 1] = backup[src + 1]
+				evalARaw[dst + 2] = backup[src + 2]
+			}
+		}
+	}
+
 	/**
 	 * Tests whether rotating sensor-local acceleration of [primary.roleA] or [primary.roleB]
 	 * in-place by `R_z(k*90)` (`k = 2, 1, 3`) WITHOUT swapping body slots eliminates the swap
 	 * candidate while strongly improving the unswapped kinematic tree fit above the putative swap.
-	 * Uses pre-allocated [ws.polBackupSlotA] and restores [evalARaw] cleanly in a `finally` block.
+	 * Uses pre-allocated [ws.polBackupSlotA] via [withTemporaryPolarityOverride] for zero-alloc restore.
 	 */
 	private fun isExplainedByInPlaceAccelPolarity(
 		n: Int,
@@ -4649,14 +4548,7 @@ class LiveSwapMonitor(
 		for (slotIdx in 0..1) {
 			val slot = if (slotIdx == 0) roleA else roleB
 			if (slotIdx == 1 && slot == roleA) continue
-			for (i in 0 until n) {
-				val src = i * 27 + slot * 3
-				val dst = i * 3
-				backup[dst + 0] = evalARaw[src + 0]
-				backup[dst + 1] = evalARaw[src + 1]
-				backup[dst + 2] = evalARaw[src + 2]
-			}
-			try {
+			withTemporaryPolarityOverride(n, slot, backup) {
 				for (opIdx in 0..2) {
 					val op = when (opIdx) {
 						0 -> IkDefaults.O24_RZ_180
@@ -4703,14 +4595,6 @@ class LiveSwapMonitor(
 						continue
 					}
 					return true
-				}
-			} finally {
-				for (i in 0 until n) {
-					val src = i * 3
-					val dst = i * 27 + slot * 3
-					evalARaw[dst + 0] = backup[src + 0]
-					evalARaw[dst + 1] = backup[src + 1]
-					evalARaw[dst + 2] = backup[src + 2]
 				}
 			}
 		}

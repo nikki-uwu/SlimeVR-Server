@@ -120,10 +120,14 @@ class Dec7LiveBugfixesTest {
 
 		private fun quatAngleDegWxyz(a: FloatArray, b: FloatArray): Double {
 			val d = abs(
-				a[0].toDouble() * b[0].toDouble() +
-					a[1].toDouble() * b[1].toDouble() +
-					a[2].toDouble() * b[2].toDouble() +
-					a[3].toDouble() * b[3].toDouble(),
+				a[0].toDouble() *
+					b[0].toDouble() +
+					a[1].toDouble() *
+					b[1].toDouble() +
+					a[2].toDouble() *
+					b[2].toDouble() +
+					a[3].toDouble() *
+					b[3].toDouble(),
 			)
 			return Math.toDegrees(2.0 * acos(min(1.0, d)))
 		}
@@ -980,7 +984,8 @@ class Dec7LiveBugfixesTest {
 		val llErrCm = abs(
 			res.boneLengthsM[UnifiedCalibrationSolver.BONE_LOWER_LEG] -
 				capSquat.truthBones13[UnifiedCalibrationSolver.BONE_LOWER_LEG],
-		) * 100.0
+		) *
+			100.0
 		assertTrue(llGamma > 0.15, "Single-block planted deep squat falsely clamped llGamma=$llGamma")
 		assertTrue(llErrCm < 3.0, "Single-block deep squat lowerLeg error too large: $llErrCm cm")
 

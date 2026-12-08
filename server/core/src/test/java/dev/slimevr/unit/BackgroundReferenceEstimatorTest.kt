@@ -4588,7 +4588,7 @@ class BackgroundReferenceEstimatorTest {
 		val standDiffM = abs(estFixed.getCausalStandHmdYForTest() - estVar.getCausalStandHmdYForTest())
 		assertTrue(
 			standDiffM < 0.015,
-			"dt-invariant causalStandHmdY EMA must agree across 15 s vs 15/16/40 s schedules, diff=${standDiffM} m",
+			"dt-invariant causalStandHmdY EMA must agree across 15 s vs 15/16/40 s schedules, diff=$standDiffM m",
 		)
 
 		// Heading agreement across all 7 body/leg slots under variable CPU lag

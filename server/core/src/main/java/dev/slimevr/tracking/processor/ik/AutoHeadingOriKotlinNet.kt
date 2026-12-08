@@ -364,7 +364,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 					if (!qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()) {
 						return invalidZeroResult()
 					}
-					quatToMat3(qx, qy, qz, qw, mImuScr, mOff)
+					IkMath.quatToMat3(qx, qy, qz, qw, mImuScr, mOff)
 				}
 			}
 			for (n in 0 until 3) {
@@ -390,7 +390,7 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 					if (!qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()) {
 						return invalidZeroResult()
 					}
-					quatToMat3(qx, qy, qz, qw, mNat, (t * 3 + n) * 9)
+					IkMath.quatToMat3(qx, qy, qz, qw, mNat, (t * 3 + n) * 9)
 				}
 			}
 		}
@@ -1295,33 +1295,6 @@ class AutoHeadingOriKotlinNet private constructor(private val w: FloatArray) {
 	}
 
 	private fun silu(x: Float): Float = x / (1f + fastExp(-x))
-
-	private fun quatToMat3(x: Float, y: Float, z: Float, wq: Float, out: FloatArray, off: Int) {
-		val n = sqrt((x * x + y * y + z * z + wq * wq).toDouble()).toFloat()
-		val inv = if (n > 1e-8f) 1f / n else 1f
-		val qx = x * inv
-		val qy = y * inv
-		val qz = z * inv
-		val qw = wq * inv
-		val xx = qx * qx
-		val yy = qy * qy
-		val zz = qz * qz
-		val xy = qx * qy
-		val xz = qx * qz
-		val yz = qy * qz
-		val xw = qx * qw
-		val yw = qy * qw
-		val zw = qz * qw
-		out[off + 0] = 1f - 2f * (yy + zz)
-		out[off + 1] = 2f * (xy - zw)
-		out[off + 2] = 2f * (xz + yw)
-		out[off + 3] = 2f * (xy + zw)
-		out[off + 4] = 1f - 2f * (xx + zz)
-		out[off + 5] = 2f * (yz - xw)
-		out[off + 6] = 2f * (xz - yw)
-		out[off + 7] = 2f * (yz + xw)
-		out[off + 8] = 1f - 2f * (xx + yy)
-	}
 
 	private fun computeHalfSkewDeltaR(
 		mCur: FloatArray,

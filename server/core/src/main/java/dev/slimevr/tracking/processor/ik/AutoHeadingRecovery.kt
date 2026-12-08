@@ -135,7 +135,6 @@ class AutoHeadingRecovery(
 		const val BG_SIGMA_FLOOR_DEG = 15.0
 		private const val BG_L_FLOOR = 1.0 / ((BG_SIGMA_FLOOR_DEG * DEG_TO_RAD) * (BG_SIGMA_FLOOR_DEG * DEG_TO_RAD))
 		const val BG_C_SNI = 0.15
-		const val BG_SIGMA_ANCHOR_MAX_DEG = 25.0
 		const val BG_SLEW_MAX_DEG_S = 0.5
 		const val BG_GAZE_THRESH_DEG = 18.0
 		const val BG_GAZE_HOLD_S = 0.40
@@ -150,14 +149,7 @@ class AutoHeadingRecovery(
 			null
 		}
 
-		internal fun isEdgeActiveForTopology(e: Int, dropWaist: Boolean, dropLeftArm: Boolean, dropRightArm: Boolean): Boolean = when (e) {
-			0, 1 -> !dropWaist
-			2, 3, 4, 5 -> true
-			6 -> !dropLeftArm
-			7 -> !dropRightArm
-			IkDefaults.EDGE_HIP_CHEST_DIRECT -> true
-			else -> false
-		}
+		internal fun isEdgeActiveForTopology(e: Int, dropWaist: Boolean, dropLeftArm: Boolean, dropRightArm: Boolean): Boolean = IkDefaults.isEdgeActiveForTopology(e, !dropWaist, !dropLeftArm, !dropRightArm, includeLoopChord = true)
 
 		private fun isReportedMeanEdge(e: Int, dropWaist: Boolean, dropLeftArm: Boolean, dropRightArm: Boolean): Boolean = when (e) {
 			0, 1 -> !dropWaist
@@ -185,55 +177,6 @@ class AutoHeadingRecovery(
 			val r = num / (sqrt(na2) * sqrt(nb2) + 1e-12)
 			return if (r.isFinite()) r else 0.0
 		}
-
-		/**
-		 * Compatibility alias delegating directly to [buildFactorGraphSvf4Result].
-		 */
-		internal fun buildPathPropSvf4Result(
-			dTst: DoubleArray,
-			infTst: DoubleArray,
-			rTst: DoubleArray,
-			dChTst: Double,
-			infChTst: Double,
-			calLocked: Boolean,
-			calEdgeLocked: BooleanArray,
-			calEdgeYaw: DoubleArray,
-			calEdgeInfo: DoubleArray,
-			calChLocked: Boolean,
-			calChYaw: Double,
-			calChInfo: Double,
-			upFrac: Double,
-			tstAcRms: Double,
-			dropWaist: Boolean = false,
-			dropLeftArm: Boolean = false,
-			dropRightArm: Boolean = false,
-			dChComRad: Double = 0.0,
-			infChCom: Double = 0.0,
-			rChCom: Double = 0.0,
-			chComOk: Boolean = false,
-		): Svf4HeadingResult = buildFactorGraphSvf4Result(
-			dTst = dTst,
-			infTst = infTst,
-			rTst = rTst,
-			dChTst = dChTst,
-			infChTst = infChTst,
-			calLocked = calLocked,
-			calEdgeLocked = calEdgeLocked,
-			calEdgeYaw = calEdgeYaw,
-			calEdgeInfo = calEdgeInfo,
-			calChLocked = calChLocked,
-			calChYaw = calChYaw,
-			calChInfo = calChInfo,
-			upFrac = upFrac,
-			tstAcRms = tstAcRms,
-			dropWaist = dropWaist,
-			dropLeftArm = dropLeftArm,
-			dropRightArm = dropRightArm,
-			dChComRad = dChComRad,
-			infChCom = infChCom,
-			rChCom = rChCom,
-			chComOk = chComOk,
-		)
 
 		/**
 		 * Circular Weighted Least-Squares / Cauchy-IRLS Gauss-Newton SVF4 Solver on S^1.
@@ -931,6 +874,8 @@ class AutoHeadingRecovery(
 			return holdYaw
 		}
 
+		private inline fun isSlotBitActive(activeSlotMask: Int, k: Int): Boolean = (activeSlotMask and (1 shl k)) != 0
+
 		private fun fuseUnifiedFactorGraph(
 			svf: Svf4HeadingResult,
 			ori: AutoHeadingOriKotlinNet.InferenceResult,
@@ -961,6 +906,11 @@ class AutoHeadingRecovery(
 			strapAllGreen: Boolean,
 			isSlotActive: (Int) -> Boolean,
 		): FusedHeadingResult {
+			var activeSlotMask = 0
+			for (k in 0 until NUM_IMUS) {
+				if (isSlotActive(k)) activeSlotMask = activeSlotMask or (1 shl k)
+			}
+
 			val quietStanding = !svfBandOk && tstAcRms < 0.20
 			val svfStrongCorroborated = svfBandOk &&
 				activeCount >= 2 &&
@@ -1108,7 +1058,7 @@ class AutoHeadingRecovery(
 					tInfo >= POST_SIT_MIN_INFO &&
 					abs(svfYawDeg[k]) >= POST_SIT_MIN_DRIFT_DEG
 
-				if (!isSlotActive(k)) {
+				if (!isSlotBitActive(activeSlotMask, k)) {
 					zeroPriorW[k] = 1.0
 					continue
 				}
@@ -1202,6 +1152,143 @@ class AutoHeadingRecovery(
 				}
 			}
 
+			val oriRelW = DoubleArray(NUM_IMUS)
+			val oriRelTarget = DoubleArray(NUM_IMUS)
+			buildTinyOriFactorWeights(
+				activeSlotMask = activeSlotMask,
+				nOriRoomSvfNodes = nOriRoomSvfNodes,
+				svfChActive = svfChActive,
+				svfChW = svfChW,
+				nEdges = nEdges,
+				svfEdgeW = svfEdgeW,
+				svfEdgeValid = svfEdgeValid,
+				svfValid = svfValid,
+				nodeEdgeInfo = nodeEdgeInfo,
+				svfStrongConf = svfStrongConf,
+				svfYawDeg = svfYawDeg,
+				oriYawDeg = oriYawDeg,
+				oriZeroFirmDeg = oriZeroFirmDeg,
+				oriZeroFirmMask = oriZeroFirmMask,
+				oriFinite = oriFinite,
+				oriRelSigSafe = oriRelSigSafe,
+				oriAgrees = oriAgrees,
+				sameSignMin4 = sameSignMin4,
+				agreeDeg = agreeDeg,
+				vetoed = vetoed,
+				edgeOpp = edgeOpp,
+				isPostSitRescue = isPostSitRescue,
+				roomSigEff = roomSigEff,
+				svfBandOk = svfBandOk,
+				quietStanding = quietStanding,
+				tstAcRms = tstAcRms,
+				sidewaysGazeActive = sidewaysGazeActive,
+				strapAllGreen = strapAllGreen,
+				oriRoomW = oriRoomW,
+				oriRelW = oriRelW,
+				oriRelTarget = oriRelTarget,
+			)
+
+			val theta = DoubleArray(NUM_IMUS) { k ->
+				when {
+					!isSlotBitActive(activeSlotMask, k) -> 0.0
+					svfBandOk && svf.maskObs[k] -> svfYawDeg[k]
+					oriRoomW[k] > 0.0 -> oriRoomTarget[k]
+					else -> 0.0
+				}
+			}
+			solveCircularFactorGraphIrls(
+				activeSlotMask = activeSlotMask,
+				zeroPriorW = zeroPriorW,
+				svfChActive = svfChActive,
+				svfChW = svfChW,
+				svfYawDeg = svfYawDeg,
+				svfValid = svfValid,
+				nEdges = nEdges,
+				svfEdgeW = svfEdgeW,
+				svfEdgeDeg = svfEdgeDeg,
+				oriRoomW = oriRoomW,
+				oriRoomTarget = oriRoomTarget,
+				oriAgrees = oriAgrees,
+				oriRelW = oriRelW,
+				oriRelTarget = oriRelTarget,
+				dropWaist = dropWaist,
+				outTheta = theta,
+			)
+
+			val fusObs = DoubleArray(NUM_IMUS) { k -> theta[k] }
+			val fusSafe = DoubleArray(NUM_IMUS)
+			val maskSafe = BooleanArray(NUM_IMUS)
+			applyPostGraphSafetyEnvelope(
+				fusObs = fusObs,
+				svfYawDeg = svfYawDeg,
+				svfValid = svfValid,
+				svfEdgeValid = svfEdgeValid,
+				nodeEdgeInfo = nodeEdgeInfo,
+				nodeTestInfo = nodeTestInfo,
+				svfStrongConf = svfStrongConf,
+				oriYawDeg = oriYawDeg,
+				oriZeroFirmDeg = oriZeroFirmDeg,
+				oriZeroFirmMask = oriZeroFirmMask,
+				oriSigmaDeg = oriSigmaDeg,
+				oriMedianZeroFirmDeg = oriMedianZeroFirmDeg,
+				oriFinite = oriFinite,
+				oriAgrees = oriAgrees,
+				sameSign = sameSign,
+				agreeDeg = agreeDeg,
+				vetoed = vetoed,
+				edgeOpp = edgeOpp,
+				isPostSitRescue = isPostSitRescue,
+				appliedYawDeg = appliedYawDeg,
+				roomUncorr = roomUncorr,
+				quietStanding = quietStanding,
+				svfBandOk = svfBandOk,
+				svfStrongCorroborated = svfStrongCorroborated,
+				svfRoomMed = svfRoomMed,
+				timeSinceUprightS = timeSinceUprightS,
+				sidewaysGazeActive = sidewaysGazeActive,
+				strapAllGreen = strapAllGreen,
+				dropWaist = dropWaist,
+				dropLeftArm = dropLeftArm,
+				dropRightArm = dropRightArm,
+				outFusSafe = fusSafe,
+				outMaskSafe = maskSafe,
+			)
+			return FusedHeadingResult(fusObs, fusSafe, maskSafe, svfBandOk)
+		}
+
+		private fun buildTinyOriFactorWeights(
+			activeSlotMask: Int,
+			nOriRoomSvfNodes: Int,
+			svfChActive: Boolean,
+			svfChW: Double,
+			nEdges: Int,
+			svfEdgeW: DoubleArray,
+			svfEdgeValid: BooleanArray,
+			svfValid: BooleanArray,
+			nodeEdgeInfo: DoubleArray,
+			svfStrongConf: DoubleArray,
+			svfYawDeg: DoubleArray,
+			oriYawDeg: DoubleArray,
+			oriZeroFirmDeg: DoubleArray,
+			oriZeroFirmMask: BooleanArray,
+			oriFinite: BooleanArray,
+			oriRelSigSafe: DoubleArray,
+			oriAgrees: BooleanArray,
+			sameSignMin4: BooleanArray,
+			agreeDeg: DoubleArray,
+			vetoed: BooleanArray,
+			edgeOpp: BooleanArray,
+			isPostSitRescue: BooleanArray,
+			roomSigEff: Double,
+			svfBandOk: Boolean,
+			quietStanding: Boolean,
+			tstAcRms: Double,
+			sidewaysGazeActive: Boolean,
+			strapAllGreen: Boolean,
+			oriRoomW: DoubleArray,
+			oriRelW: DoubleArray,
+			oriRelTarget: DoubleArray,
+		) {
 			// Normalize correlated TinyOri unary room weights separately on torso+legs (0..6) vs arms (7..8),
 			// then attenuate TinyOri unary pull whenever physical SVF4 has strong locked walk excitation & coherence.
 			if (nOriRoomSvfNodes > 0) {
@@ -1263,12 +1350,10 @@ class AutoHeadingRecovery(
 			}
 
 			// Safety-gated & correlation-normalized TinyOri relative-to-HIP factors (j in 1..8)
-			val oriRelW = DoubleArray(NUM_IMUS)
-			val oriRelTarget = DoubleArray(NUM_IMUS)
 			if (!quietStanding) {
 				var sumRelW = 0.0
 				for (j in 1 until NUM_IMUS) {
-					if (!isSlotActive(j) || vetoed[j] || vetoed[0] || edgeOpp[j] || isPostSitRescue[j] || isPostSitRescue[0]) continue
+					if (!isSlotBitActive(activeSlotMask, j) || vetoed[j] || vetoed[0] || edgeOpp[j] || isPostSitRescue[j] || isPostSitRescue[0]) continue
 					if (!oriFinite[j] || !oriFinite[0]) continue
 					val relOri = wrapDeg(oriYawDeg[j] - oriYawDeg[0])
 					if (svfBandOk) {
@@ -1314,16 +1399,27 @@ class AutoHeadingRecovery(
 					}
 				}
 			}
+		}
 
+		private fun solveCircularFactorGraphIrls(
+			activeSlotMask: Int,
+			zeroPriorW: DoubleArray,
+			svfChActive: Boolean,
+			svfChW: Double,
+			svfYawDeg: DoubleArray,
+			svfValid: BooleanArray,
+			nEdges: Int,
+			svfEdgeW: DoubleArray,
+			svfEdgeDeg: DoubleArray,
+			oriRoomW: DoubleArray,
+			oriRoomTarget: DoubleArray,
+			oriAgrees: BooleanArray,
+			oriRelW: DoubleArray,
+			oriRelTarget: DoubleArray,
+			dropWaist: Boolean,
+			outTheta: DoubleArray,
+		) {
 			// Solve Unified 9-Variable Circular Factor Graph on S^1 (6 Cauchy-IRLS Gauss-Newton steps)
-			val theta = DoubleArray(NUM_IMUS) { k ->
-				when {
-					!isSlotActive(k) -> 0.0
-					svfBandOk && svf.maskObs[k] -> svfYawDeg[k]
-					oriRoomW[k] > 0.0 -> oriRoomTarget[k]
-					else -> 0.0
-				}
-			}
 			val hMat = DoubleArray(NUM_IMUS * NUM_IMUS)
 			val lMat = DoubleArray(NUM_IMUS * NUM_IMUS)
 			val rhsVec = DoubleArray(NUM_IMUS)
@@ -1335,11 +1431,11 @@ class AutoHeadingRecovery(
 
 				// Weak gauge & dropped-slot constraints
 				for (k in 0 until NUM_IMUS) {
-					if (!isSlotActive(k)) {
+					if (!isSlotBitActive(activeSlotMask, k)) {
 						hMat[k * NUM_IMUS + k] = 1.0
 					} else {
 						val wz = zeroPriorW[k]
-						val rz = wrapDeg(theta[k])
+						val rz = wrapDeg(outTheta[k])
 						hMat[k * NUM_IMUS + k] += wz
 						rhsVec[k] -= wz * rz
 					}
@@ -1347,7 +1443,7 @@ class AutoHeadingRecovery(
 
 				// 1. SVF4 dual-band CHEST(2) -> HMD anchor factor
 				if (svfChActive) {
-					val r = wrapDeg(theta[IkDefaults.IMU_CHEST] - svfYawDeg[IkDefaults.IMU_CHEST])
+					val r = wrapDeg(outTheta[IkDefaults.IMU_CHEST] - svfYawDeg[IkDefaults.IMU_CHEST])
 					val w = svfChW / (1.0 + (r / 8.0) * (r / 8.0))
 					hMat[IkDefaults.IMU_CHEST * NUM_IMUS + IkDefaults.IMU_CHEST] += w
 					rhsVec[IkDefaults.IMU_CHEST] -= w * r
@@ -1359,8 +1455,8 @@ class AutoHeadingRecovery(
 					if (e >= nEdges || svfEdgeW[e] <= 0.0) continue
 					val p = ed.parent
 					val c = ed.child
-					if (!isSlotActive(p) || !isSlotActive(c) || !svfValid[p] || !svfValid[c]) continue
-					val r = wrapDeg(theta[c] - theta[p] - svfEdgeDeg[e])
+					if (!isSlotBitActive(activeSlotMask, p) || !isSlotBitActive(activeSlotMask, c) || !svfValid[p] || !svfValid[c]) continue
+					val r = wrapDeg(outTheta[c] - outTheta[p] - svfEdgeDeg[e])
 					val w = svfEdgeW[e] / (1.0 + (r / 6.0) * (r / 6.0))
 					hMat[c * NUM_IMUS + c] += w
 					hMat[p * NUM_IMUS + p] += w
@@ -1373,8 +1469,8 @@ class AutoHeadingRecovery(
 				// 3. Safety-gated TinyOri unary room factors (wider Cauchy window on corroborated CHEST/arms for linear blending)
 				for (k in 0 until NUM_IMUS) {
 					val baseW = oriRoomW[k]
-					if (baseW <= 0.0 || !isSlotActive(k)) continue
-					val r = wrapDeg(theta[k] - oriRoomTarget[k])
+					if (baseW <= 0.0 || !isSlotBitActive(activeSlotMask, k)) continue
+					val r = wrapDeg(outTheta[k] - oriRoomTarget[k])
 					val oriScale = if ((k == IkDefaults.IMU_CHEST || k >= 7) && oriAgrees[k]) 16.0 else 8.0
 					val w = baseW / (1.0 + (r / oriScale) * (r / oriScale))
 					hMat[k * NUM_IMUS + k] += w
@@ -1384,8 +1480,8 @@ class AutoHeadingRecovery(
 				// 4. Safety-gated TinyOri relative-to-HIP factors
 				for (j in 1 until NUM_IMUS) {
 					val baseW = oriRelW[j]
-					if (baseW <= 0.0 || !isSlotActive(j) || !isSlotActive(0)) continue
-					val r = wrapDeg(theta[j] - theta[0] - oriRelTarget[j])
+					if (baseW <= 0.0 || !isSlotBitActive(activeSlotMask, j) || !isSlotBitActive(activeSlotMask, 0)) continue
+					val r = wrapDeg(outTheta[j] - outTheta[0] - oriRelTarget[j])
 					val w = baseW / (1.0 + (r / 6.0) * (r / 6.0))
 					hMat[j * NUM_IMUS + j] += w
 					hMat[0] += w
@@ -1398,9 +1494,9 @@ class AutoHeadingRecovery(
 				if (!IkMath.solveSpdCholeskyInPlace(NUM_IMUS, hMat, rhsVec, dxVec, lMat, regEps = 1e-9)) break
 				var maxStep = 0.0
 				for (k in 0 until NUM_IMUS) {
-					if (isSlotActive(k)) {
+					if (isSlotBitActive(activeSlotMask, k)) {
 						val d = dxVec[k].coerceIn(-20.0, 20.0)
-						theta[k] = wrapDeg(theta[k] + d)
+						outTheta[k] = wrapDeg(outTheta[k] + d)
 						maxStep = max(maxStep, abs(d))
 					}
 				}
@@ -1408,13 +1504,45 @@ class AutoHeadingRecovery(
 			}
 
 			if (dropWaist) {
-				theta[IkDefaults.IMU_WAIST] = theta[IkDefaults.IMU_HIP]
+				outTheta[IkDefaults.IMU_WAIST] = outTheta[IkDefaults.IMU_HIP]
 			}
+		}
 
-			val fusObs = DoubleArray(NUM_IMUS) { k -> theta[k] }
-			val fusSafe = DoubleArray(NUM_IMUS)
-			val maskSafe = BooleanArray(NUM_IMUS)
-
+		private fun applyPostGraphSafetyEnvelope(
+			fusObs: DoubleArray,
+			svfYawDeg: DoubleArray,
+			svfValid: BooleanArray,
+			svfEdgeValid: BooleanArray,
+			nodeEdgeInfo: DoubleArray,
+			nodeTestInfo: DoubleArray,
+			svfStrongConf: DoubleArray,
+			oriYawDeg: DoubleArray,
+			oriZeroFirmDeg: DoubleArray,
+			oriZeroFirmMask: BooleanArray,
+			oriSigmaDeg: DoubleArray,
+			oriMedianZeroFirmDeg: Double,
+			oriFinite: BooleanArray,
+			oriAgrees: BooleanArray,
+			sameSign: BooleanArray,
+			agreeDeg: DoubleArray,
+			vetoed: BooleanArray,
+			edgeOpp: BooleanArray,
+			isPostSitRescue: BooleanArray,
+			appliedYawDeg: DoubleArray?,
+			roomUncorr: Boolean,
+			quietStanding: Boolean,
+			svfBandOk: Boolean,
+			svfStrongCorroborated: Boolean,
+			svfRoomMed: Double,
+			timeSinceUprightS: Double,
+			sidewaysGazeActive: Boolean,
+			strapAllGreen: Boolean,
+			dropWaist: Boolean,
+			dropLeftArm: Boolean,
+			dropRightArm: Boolean,
+			outFusSafe: DoubleArray,
+			outMaskSafe: BooleanArray,
+		) {
 			// Post-graph C1-continuous safety & deadband envelope (HOLD appliedYawDeg instead of bleeding to 0.0!)
 			for (k in 0 until NUM_IMUS) {
 				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
@@ -1512,25 +1640,24 @@ class AutoHeadingRecovery(
 					} else {
 						if (svfClearedZero) 0.0 else holdYaw
 					}
-					fusSafe[k] = (1.0 - svfConf) * oriFallbackSafe + svfConf * svfSafeK
+					outFusSafe[k] = (1.0 - svfConf) * oriFallbackSafe + svfConf * svfSafeK
 				} else {
-					fusSafe[k] = oriFallbackSafe
+					outFusSafe[k] = oriFallbackSafe
 				}
 			}
 
 			if (dropWaist) {
 				fusObs[IkDefaults.IMU_WAIST] = fusObs[IkDefaults.IMU_HIP]
-				fusSafe[IkDefaults.IMU_WAIST] = fusSafe[IkDefaults.IMU_HIP]
+				outFusSafe[IkDefaults.IMU_WAIST] = outFusSafe[IkDefaults.IMU_HIP]
 			}
 			for (k in 0 until NUM_IMUS) {
 				if (!fusObs[k].isFinite()) fusObs[k] = 0.0
-				if (!fusSafe[k].isFinite()) {
+				if (!outFusSafe[k].isFinite()) {
 					val raw = if (appliedYawDeg != null && k < appliedYawDeg.size) appliedYawDeg[k] else 0.0
-					fusSafe[k] = if (raw.isFinite()) raw else 0.0
+					outFusSafe[k] = if (raw.isFinite()) raw else 0.0
 				}
-				maskSafe[k] = abs(fusSafe[k]) > 0.25
+				outMaskSafe[k] = abs(outFusSafe[k]) > 0.25
 			}
-			return FusedHeadingResult(fusObs, fusSafe, maskSafe, svfBandOk)
 		}
 	}
 
@@ -1837,7 +1964,7 @@ class AutoHeadingRecovery(
 
 	fun isApplyingLive(): Boolean = enabled && !pausedForCalibration && net != null
 
-	private fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+	private inline fun liveTracker(t: Tracker?): Tracker? = IkDefaults.liveTracker(t)
 
 	/**
 	 * True when minimum 6 live core trackers (`CHEST`, `HIP`/`WAIST`, `L/R_THIGH`, `L/R_SHIN`)
@@ -1937,8 +2064,6 @@ class AutoHeadingRecovery(
 	fun getSvfObsDeg(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfObsDeg[slot] else 0.0
 
 	fun getSvfNodeInfo(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfNodeInfo[slot] else 0.0
-
-	fun getSvfTestNodeInfo(slot: Int): Double = if (enabled && !pausedForCalibration && slot in 0 until NUM_IMUS) liveCoupling.svfTestNodeInfo[slot] else 0.0
 
 	fun isSvfBandOk(): Boolean = enabled && !pausedForCalibration && liveCoupling.svfBandOk
 
@@ -2549,12 +2674,9 @@ class AutoHeadingRecovery(
 		return bothLegs || oneLegStance
 	}
 
-	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
-		val n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-		return q.x.isFinite() && q.y.isFinite() && q.z.isFinite() && q.w.isFinite() && n2.isFinite() && n2 > 1e-12f
-	}
+	private inline fun isFiniteNonZeroQuat(q: Quaternion): Boolean = IkMath.isFiniteNonZeroQuat(q, 1e-12)
 
-	private fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+	private inline fun isFiniteVec3(v: Vector3): Boolean = IkMath.isFiniteVec3(v)
 
 	private fun packSeatedBodySlotFromTracker(slot: Int, tracker: Tracker?, nowNs: Long, useRAdjLatest: Boolean) {
 		if (tracker == null) {
@@ -2749,7 +2871,12 @@ class AutoHeadingRecovery(
 	 * (strictly non-feedback!). Subsamples to 5 Hz & 25 Hz, steps HMD-independent seated/lying
 	 * 3D PCB drift estimation, and advances smooth <= 0.5 deg/s MHE.
 	 */
-	fun ingestPreHeadingFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
+	@JvmOverloads
+	fun ingestPreHeadingFromSkeleton(
+		skeleton: HumanSkeleton,
+		nowNs: Long = System.nanoTime(),
+		sharedPosture: PostureAndStandingState? = null,
+	) {
 		val bg = backgroundRefEstimator
 		if (bg != null && bg.enabled && enabled) {
 			pushAppliedArmStateToBg(bg)
@@ -2761,8 +2888,10 @@ class AutoHeadingRecovery(
 			lastSeatedTickNs = 0L
 			return
 		}
-		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return
-		val waist = skeleton.waistTracker
+		val hipLive = liveTracker(skeleton.hipTracker)
+		val waistLive = liveTracker(skeleton.waistTracker)
+		val pelvis = hipLive ?: waistLive ?: skeleton.hipTracker ?: skeleton.waistTracker ?: return
+		val waist = if (hipLive != null) waistLive else null
 		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return
 		val lTh = skeleton.leftUpperLegTracker ?: return
 		val rTh = skeleton.rightUpperLegTracker ?: return
@@ -2772,13 +2901,13 @@ class AutoHeadingRecovery(
 		val rUa = skeleton.rightUpperArmTracker
 		val head = skeleton.headTracker
 
-		val hasSeparateWaist = (skeleton.hipTracker != null && waist != null)
+		val hasSeparateWaist = (hipLive != null && waistLive != null)
 		val hasL = (lUa != null && !lUa.needReset && lUa.status.sendData)
 		val hasR = (rUa != null && !rUa.needReset && rUa.status.sendData)
 
 		var optMask = 0
 		if (IkDefaults.isExternal6DofOptical(pelvis)) optMask = optMask or (1 shl IkDefaults.IMU_HIP)
-		if (hasSeparateWaist) {
+		if (hasSeparateWaist && waist != null) {
 			if (IkDefaults.isExternal6DofOptical(waist)) optMask = optMask or (1 shl IkDefaults.IMU_WAIST)
 		} else if ((optMask and (1 shl IkDefaults.IMU_HIP)) != 0) {
 			optMask = optMask or (1 shl IkDefaults.IMU_WAIST)
@@ -2801,8 +2930,17 @@ class AutoHeadingRecovery(
 				hasWaist = hasSeparateWaist
 				hasLeftArm = hasL
 				hasRightArm = hasR
-				if (optMaskChanged || !hasL || !hasR) {
+				if (optMaskChanged || !hasSeparateWaist || !hasL || !hasR) {
 					var targetCleared = false
+					if (!hasSeparateWaist &&
+						(
+							targetSafeDeg[IkDefaults.IMU_WAIST] != targetSafeDeg[IkDefaults.IMU_HIP] ||
+								liveControl.targetSafeDeg[IkDefaults.IMU_WAIST] != liveControl.targetSafeDeg[IkDefaults.IMU_HIP]
+							)
+					) {
+						targetSafeDeg[IkDefaults.IMU_WAIST] = targetSafeDeg[IkDefaults.IMU_HIP]
+						targetCleared = true
+					}
 					if (!hasL && (targetSafeDeg[IkDefaults.IMU_L_UA] != 0.0 || liveControl.targetSafeDeg[IkDefaults.IMU_L_UA] != 0.0)) {
 						targetSafeDeg[IkDefaults.IMU_L_UA] = 0.0
 						targetCleared = true
@@ -2815,6 +2953,13 @@ class AutoHeadingRecovery(
 						publishControlLocked()
 					}
 					synchronized(applyStateLock) {
+						if (!hasSeparateWaist) {
+							onlineAppliedYawDeg[IkDefaults.IMU_WAIST] = onlineAppliedYawDeg[IkDefaults.IMU_HIP]
+							lastOnlineStepDeg[IkDefaults.IMU_WAIST] = lastOnlineStepDeg[IkDefaults.IMU_HIP]
+							bgDeltaDeg[IkDefaults.IMU_WAIST] = bgDeltaDeg[IkDefaults.IMU_HIP]
+							bgDeltaTargetDeg[IkDefaults.IMU_WAIST] = bgDeltaTargetDeg[IkDefaults.IMU_HIP]
+							bgAnchored[IkDefaults.IMU_WAIST] = bgAnchored[IkDefaults.IMU_HIP]
+						}
 						if (!hasL) {
 							armCtrlAnchored[0] = false
 							onlineAppliedYawDeg[IkDefaults.IMU_L_UA] = 0.0
@@ -2844,7 +2989,7 @@ class AutoHeadingRecovery(
 		// Optional upper-arm trackers are isolated per arm (hasL/hasR) so an unreset/disconnected arm never stalls torso/legs.
 		if (!trackerPositionEstimator.hasCleanReset ||
 			(pelvis.status.sendData && !IkDefaults.isExternal6DofOptical(pelvis) && pelvis.needReset) ||
-			(hasSeparateWaist && waist.status.sendData && !IkDefaults.isExternal6DofOptical(waist) && waist.needReset) ||
+			(hasSeparateWaist && waist != null && waist.status.sendData && !IkDefaults.isExternal6DofOptical(waist) && waist.needReset) ||
 			(chest.status.sendData && !IkDefaults.isExternal6DofOptical(chest) && chest.needReset) ||
 			(lTh.status.sendData && !IkDefaults.isExternal6DofOptical(lTh) && lTh.needReset) ||
 			(rTh.status.sendData && !IkDefaults.isExternal6DofOptical(rTh) && rTh.needReset) ||
@@ -2907,7 +3052,7 @@ class AutoHeadingRecovery(
 			(rAdjLatest[2] != 0.0 || rAdjLatest[5] != 0.0 || rAdjLatest[8] != 0.0)
 
 		packSeatedBodySlotFromTracker(0, pelvis, nowNs, useRAdjLatest)
-		packSeatedBodySlotFromTracker(1, if (hasSeparateWaist) waist else pelvis, nowNs, useRAdjLatest)
+		packSeatedBodySlotFromTracker(1, if (hasSeparateWaist && waist != null) waist else pelvis, nowNs, useRAdjLatest)
 		packSeatedBodySlotFromTracker(2, chest, nowNs, useRAdjLatest)
 		packSeatedBodySlotFromTracker(3, lTh, nowNs, useRAdjLatest)
 		packSeatedBodySlotFromTracker(4, rTh, nowNs, useRAdjLatest)
@@ -3050,14 +3195,23 @@ class AutoHeadingRecovery(
 			d.coerceIn(0.0, 0.25)
 		}
 		if (!pausedForCalibration) elapsedSinceResetS += dtStand
-		updateStandingHmdY(phX, phY, phZ, qhX, qhY, qhZ, qhW, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
-		liveUprightNow = isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+		val useSharedPosture = sharedPosture != null && sharedPosture.stepSeq > 0L
+		if (useSharedPosture) {
+			yStandM = sharedPosture.yStandM
+			yStandSamples = sharedPosture.yStandSamples
+			hmdMoveClockS = sharedPosture.hmdMoveClockS
+			lastHmdMoveClockS = sharedPosture.lastHmdMoveClockS
+			liveUprightNow = sharedPosture.uprightAhr
+		} else {
+			updateStandingHmdY(phX, phY, phZ, qhX, qhY, qhZ, qhW, rHipY, rChY, rLthY, rRthY, rLshY, rRshY, dtStand)
+			liveUprightNow = isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+		}
 
 		// 5 Hz orientation buffer capture (explicit non-null branches avoid nullable value-class boxing)
 		if (last5HzNs == 0L || (nowNs - last5HzNs) >= 195_000_000L) {
 			last5HzNs = nowNs
 			val qPelvis = pelvis.getPhysicsRotation()
-			val qWaist = if (hasSeparateWaist) waist.getPhysicsRotation() else qPelvis
+			val qWaist = if (hasSeparateWaist && waist != null) waist.getPhysicsRotation() else qPelvis
 			val qLUa = if (hasL) {
 				val q = lUa.getPhysicsRotation()
 				if (isFiniteNonZeroQuat(q)) q else Quaternion.IDENTITY
@@ -3125,12 +3279,17 @@ class AutoHeadingRecovery(
 			val acz = trackerPositionEstimator.aF[2 * 3 + 2]
 			if (acx.isFinite() && acy.isFinite() && acz.isFinite()) {
 				val acMag = sqrt(acx * acx + acy * acy + acz * acz)
-				val upright = isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY) &&
+				val uprightBase = if (useSharedPosture) {
+					sharedPosture.uprightAhr
+				} else {
+					isUprightPosture(phY.toDouble(), rChY, rHipY, rLthY, rRthY, rLshY, rRshY)
+				}
+				val upright = uprightBase &&
 					(acMag <= 3.2) &&
 					(abs(acy) <= 2.8)
 				var untrustedMask = 0
 				if (!pelvis.accelPolarityTrusted) untrustedMask = untrustedMask or (1 shl IkDefaults.IMU_HIP)
-				if (hasSeparateWaist) {
+				if (hasSeparateWaist && waist != null) {
 					if (!waist.accelPolarityTrusted) untrustedMask = untrustedMask or (1 shl IkDefaults.IMU_WAIST)
 				} else if (!pelvis.accelPolarityTrusted) {
 					untrustedMask = untrustedMask or (1 shl IkDefaults.IMU_WAIST)
@@ -3793,6 +3952,7 @@ class AutoHeadingRecovery(
 			val tLen: Int
 			val genStart: Int
 			val n25: Int
+			val tailUpFracSnap: Double
 			val hadMotion: Boolean
 			val evalDoneSnap: Boolean
 			val nowRingSnapS: Double
@@ -3823,9 +3983,34 @@ class AutoHeadingRecovery(
 					System.arraycopy(ringV5, s * 21, wsV, i * 21, 21)
 				}
 
-				n25 = ring25Count
-				val start25 = (ring25Write - n25 + RING_25HZ_CAP * 16) % RING_25HZ_CAP
-				for (i in 0 until n25) {
+				nowRingSnapS = monotonic5HzTicks * SAMPLE_DT_5
+				standSeenSnapS = standSeenClockS
+				val timeSinceUpSnapS = if (!standSeenSnapS.isNaN()) max(0.0, nowRingSnapS - standSeenSnapS) else 999.0
+				// Post-sit fast SVF4 tail mode: right after standing up (<= 30 s while sitting frames remain in ring),
+				// once >= 6 s of upright frames exist, slice only the post-sit suffix directly out of the 25 Hz ring
+				// (eliminating the full-ring copy + shift-left double-copy while staying strictly byte-exact).
+				val fullN25 = ring25Count
+				var copyN25 = fullN25
+				var preCroppedUpFrac = Double.NaN
+				if (!standSeenSnapS.isNaN() && timeSinceUpSnapS <= 30.0 && fullN25 >= POST_SIT_MIN_25HZ_FRAMES) {
+					val postLen25 = min(fullN25, ((timeSinceUpSnapS + 2.0) * SAMPLE_HZ_25).toInt())
+					if (postLen25 in POST_SIT_MIN_25HZ_FRAMES until fullN25) {
+						val tailStart25 = (ring25Write - postLen25 + RING_25HZ_CAP * 16) % RING_25HZ_CAP
+						var nUpTail = 0
+						for (i in 0 until postLen25) {
+							if (ringUp[(tailStart25 + i) % RING_25HZ_CAP]) nUpTail++
+						}
+						val tailUpFrac = nUpTail.toDouble() / postLen25
+						if (tailUpFrac >= 0.70) {
+							copyN25 = postLen25
+							preCroppedUpFrac = tailUpFrac
+						}
+					}
+				}
+				n25 = copyN25
+				tailUpFracSnap = preCroppedUpFrac
+				val start25 = (ring25Write - copyN25 + RING_25HZ_CAP * 16) % RING_25HZ_CAP
+				for (i in 0 until copyN25) {
 					val s = (start25 + i) % RING_25HZ_CAP
 					System.arraycopy(ringAf, s * 27, wsAf, i * 27, 27)
 					System.arraycopy(ringKf, s * 81, wsKf, i * 81, 81)
@@ -3841,8 +4026,6 @@ class AutoHeadingRecovery(
 				}
 				hadMotion = motionSinceLastInfer
 				evalDoneSnap = hasEvaluatedSinceReset
-				nowRingSnapS = monotonic5HzTicks * SAMPLE_DT_5
-				standSeenSnapS = standSeenClockS
 				lastNonUpSnapS = lastNonUpDurS
 				dropWaistSnap = !hasWaist
 				dropLeftArmSnap = !hasLeftArm
@@ -3853,41 +4036,15 @@ class AutoHeadingRecovery(
 			val timeSinceUprightS = if (!standSeenSnapS.isNaN()) max(0.0, nowRingSnapS - standSeenSnapS) else 999.0
 
 			// Pre-inference fast upright gate (< 0.02 ms): non-upright postures HOLD appliedYawDeg (zero slew)!
-			var effN25 = n25
-			var upFrac = if (n25 >= 25) {
+			val effN25 = n25
+			val upFrac = if (!tailUpFracSnap.isNaN()) {
+				tailUpFracSnap
+			} else if (n25 >= 25) {
 				var nUp25 = 0
 				for (i in 0 until n25) if (wsUp[i]) nUp25++
 				nUp25.toDouble() / n25
 			} else {
 				estimateUprightFrom5Hz(wsQ, wsV, tLen)
-			}
-
-			// Post-sit fast SVF4 tail mode: right after standing up (<= 30 s while sitting frames remain in ring),
-			// once >= 6 s of upright frames exist, crop sitting frames out of the 25 Hz ring unconditionally so
-			// sitting dilution never suppresses SVF4!
-			if (!standSeenSnapS.isNaN() && timeSinceUprightS <= 30.0 && n25 >= POST_SIT_MIN_25HZ_FRAMES) {
-				val postLen25 = min(n25, ((timeSinceUprightS + 2.0) * SAMPLE_HZ_25).toInt())
-				if (postLen25 in POST_SIT_MIN_25HZ_FRAMES until n25) {
-					val off25 = n25 - postLen25
-					var nUpTail = 0
-					for (i in off25 until n25) if (wsUp[i]) nUpTail++
-					val tailUpFrac = nUpTail.toDouble() / postLen25
-					if (tailUpFrac >= 0.70) {
-						System.arraycopy(wsAf, off25 * 27, wsAf, 0, postLen25 * 27)
-						System.arraycopy(wsKf, off25 * 81, wsKf, 0, postLen25 * 81)
-						System.arraycopy(wsFwd25, off25 * 4, wsFwd25, 0, postLen25 * 4)
-						System.arraycopy(wsAhf, off25 * 3, wsAhf, 0, postLen25 * 3)
-						System.arraycopy(wsAComCh, off25 * 3, wsAComCh, 0, postLen25 * 3)
-						System.arraycopy(wsKComCh, off25 * 9, wsKComCh, 0, postLen25 * 9)
-						System.arraycopy(wsAhCom, off25 * 3, wsAhCom, 0, postLen25 * 3)
-						System.arraycopy(wsUp, off25, wsUp, 0, postLen25)
-						System.arraycopy(wsWh, off25, wsWh, 0, postLen25)
-						System.arraycopy(wsComOk, off25, wsComOk, 0, postLen25)
-						System.arraycopy(wsSlotMask, off25, wsSlotMask, 0, postLen25)
-						effN25 = postLen25
-						upFrac = tailUpFrac
-					}
-				}
 			}
 
 			val recent2sUpFrac = if (effN25 >= RECENT_POSTURE_25HZ_FRAMES) {
@@ -4005,6 +4162,20 @@ class AutoHeadingRecovery(
 			)
 			if (ring5Gen != genStart || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
 				return lastSnapshot
+			}
+
+			// Fast early exit before 3x 750-frame SVF4/CoM ring passes when posture hold is already active,
+			// strictly preserving the exact lastHmdOffHead = false side effect under ringLock.
+			if (recentPostureHold) {
+				synchronized(ringLock) {
+					if (genStart != ring5Gen || !enabled || pausedForCalibration || pausedForTracking || hmdStabilizing) {
+						return lastSnapshot
+					}
+					lastHmdOffHead = false
+					if (recentPostureHold) {
+						return lastSnapshot
+					}
+				}
 			}
 
 			val tstAcRms: Double
@@ -4977,12 +5148,6 @@ class AutoHeadingRecovery(
 			lastSvfVetoClockS[idx] = clockS
 		}
 	}
-	internal fun getTimeSinceUprightForTest(): Double {
-		synchronized(ringLock) {
-			val nowS = monotonic5HzTicks * SAMPLE_DT_5
-			return if (!standSeenClockS.isNaN()) max(0.0, nowS - standSeenClockS) else 999.0
-		}
-	}
 
 	private fun recomputeCombinedAppliedLocked() {
 		val tgtOnArr = liveControl.targetSafeDeg
@@ -5542,7 +5707,7 @@ class AutoHeadingRecovery(
 	 */
 	fun applyDownstreamToSkeleton(skeleton: HumanSkeleton) {
 		if (!applyDownstreamBonesOnly(skeleton)) return
-		val hasSeparateWaistAssigned = skeleton.hipTracker != null && skeleton.waistTracker != null
+		val hasSeparateWaistAssigned = liveTracker(skeleton.hipTracker) != null && liveTracker(skeleton.waistTracker) != null
 		copyYawSinCos7(hasSeparateWaistAssigned, downstreamYawW7, downstreamYawY7)
 		skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
 			useAhYaw = true,
@@ -5575,7 +5740,7 @@ class AutoHeadingRecovery(
 		}
 		if (ahApplied || omApplied || disturbanceFilter.latestDampedCount > 0) {
 			val useAh = ahApplied && isApplyingLive()
-			val hasSeparateWaistAssigned = skeleton.hipTracker != null && skeleton.waistTracker != null
+			val hasSeparateWaistAssigned = liveTracker(skeleton.hipTracker) != null && liveTracker(skeleton.waistTracker) != null
 			var omYcNz = false
 			if (useAh || onlineMounting != null) {
 				for (i in 0 until 7) {
@@ -5656,8 +5821,9 @@ class AutoHeadingRecovery(
 			rotateBoneYaw(skeleton.rightHipBone, hipOutSlot)
 
 			// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
+			val hasSeparateWaist = (liveTracker(hip) != null && liveTracker(waist) != null)
 			val waistSlot = when {
-				waist != null -> if (hip != null) 1 else 0
+				waist != null -> if (hasSeparateWaist) 1 else 0
 				chest != null -> 2
 				hip != null -> 0
 				upperChest != null -> 2

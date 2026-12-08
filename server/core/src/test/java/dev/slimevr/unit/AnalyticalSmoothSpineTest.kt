@@ -1356,7 +1356,7 @@ class AnalyticalSmoothSpineTest {
 			3.0 * deg2rad, // 7: CHEST->R_UA
 		)
 		val infA = doubleArrayOf(500.0, 500.0, 40.0, 500.0, 500.0, 500.0, 500.0, 500.0)
-		val resA = AutoHeadingRecovery.buildPathPropSvf4Result(
+		val resA = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = dTstA,
 			infTst = infA,
 			rTst = rAll,
@@ -1385,7 +1385,7 @@ class AnalyticalSmoothSpineTest {
 		// Case B: Broken WST->CHS (edge 1 low info=60, matching 230708 seg rc=3):
 		// CHEST(2) and arms(7,8) stay anchored; WAIST(1), HIP(0), and ALL legs(3,4,5,6) are masked off (`chInfo = 0.0`)!
 		val infB = doubleArrayOf(500.0, 60.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0)
-		val resB = AutoHeadingRecovery.buildPathPropSvf4Result(
+		val resB = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = dTstA,
 			infTst = infB,
 			rTst = rAll,
@@ -1409,7 +1409,7 @@ class AnalyticalSmoothSpineTest {
 		}
 
 		// Case C: !chOk (`infChTst = 30 < 90`): NEVER emit hip-relative yaw as room yaw!
-		val resC = AutoHeadingRecovery.buildPathPropSvf4Result(
+		val resC = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = dTstA,
 			infTst = DoubleArray(8) { 500.0 },
 			rTst = rAll,
@@ -1946,7 +1946,7 @@ class AnalyticalSmoothSpineTest {
 			this[4] = 500.0
 			this[5] = 500.0
 		}
-		val res6 = AutoHeadingRecovery.buildPathPropSvf4Result(
+		val res6 = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = dTst9,
 			infTst = infTst9,
 			rTst = DoubleArray(9) { 0.96 },

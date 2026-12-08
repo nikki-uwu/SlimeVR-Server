@@ -30,6 +30,17 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	private val fixWriteLock = Any()
 	private val fixLock = StampedLock()
 
+	private inline fun writeFixLock(block: () -> Unit) {
+		synchronized(fixWriteLock) {
+			val stamp = fixLock.writeLock()
+			try {
+				block()
+			} finally {
+				fixLock.unlockWrite(stamp)
+			}
+		}
+	}
+
 	private var driftAmount = 0f
 	private var averagedDriftQuat = Quaternion.IDENTITY
 	private var rotationSinceReset = Quaternion.IDENTITY
@@ -63,13 +74,13 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	// Manual mounting orientation
 	var mountingOrientation = HalfHorizontal
 		set(value) {
+			// Hold the reentrant monitor fixWriteLock across both the field write and clearMounting()
+			// so manual orientation + mounting reset stay atomic to other writers, while releasing
+			// the non-reentrant StampedLock fixLock before clearMounting() re-enters writeFixLock.
 			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
+				writeFixLock {
 					field = value
 					referenceFixGeneration++
-				} finally {
-					fixLock.unlockWrite(stamp)
 				}
 				// Clear the mounting reset now that it's been set manually
 				clearMounting()
@@ -87,16 +98,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * correct for the same rotation.
 	 */
 	private var gyroFix = Quaternion.IDENTITY
-		set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					updateCachedLeftFixUnderWriteLock()
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		set(value) = writeFixLock {
+			field = value
+			updateCachedLeftFixUnderWriteLock()
 		}
 
 	/**
@@ -108,16 +112,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * zero-reference in the x and z axes.
 	 */
 	private var attachmentFix = Quaternion.IDENTITY
-		set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					referenceFixGeneration++
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		set(value) = writeFixLock {
+			field = value
+			referenceFixGeneration++
 		}
 
 	/**
@@ -133,16 +130,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * [mountingOrientation] will apply.
 	 */
 	var mountRotFix = Quaternion.IDENTITY
-		private set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					updateCachedLeftFixUnderWriteLock()
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		private set(value) = writeFixLock {
+			field = value
+			updateCachedLeftFixUnderWriteLock()
 		}
 
 	/**
@@ -154,16 +144,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * rotation.
 	 */
 	private var yawFix = Quaternion.IDENTITY
-		set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					updateCachedLeftFixUnderWriteLock()
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		set(value) = writeFixLock {
+			field = value
+			updateCachedLeftFixUnderWriteLock()
 		}
 
 	/**
@@ -172,16 +155,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * does not affect the axes of rotation.
 	 */
 	private var constraintFix = Quaternion.IDENTITY
-		set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					updateCachedLeftFixUnderWriteLock()
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		set(value) = writeFixLock {
+			field = value
+			updateCachedLeftFixUnderWriteLock()
 		}
 
 	// Zero-reference/identity adjustment quats for IMU debugging
@@ -195,16 +171,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	 * This is a global offset in rotation and affects the axes of rotation.
 	 */
 	var tposeDownFix = Quaternion.IDENTITY
-		private set(value) {
-			synchronized(fixWriteLock) {
-				val stamp = fixLock.writeLock()
-				try {
-					field = value
-					referenceFixGeneration++
-				} finally {
-					fixLock.unlockWrite(stamp)
-				}
-			}
+		private set(value) = writeFixLock {
+			field = value
+			referenceFixGeneration++
 		}
 
 	// Precomputed composite left reference fix for O(1) hot-path getWorldHeadingFix and getWorldAdjustedAccel

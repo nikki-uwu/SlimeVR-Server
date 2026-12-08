@@ -168,6 +168,7 @@ class OnlineMountingEstimator {
 	private var lastStepSec = 0.0
 	private var hasStandY = false
 	private var yStandEma = 0.0
+	private var tickSharedPosture: PostureAndStandingState? = null
 	private var expectedBodyHeightM: Double = 1.60
 	private var standInitSamples: Int = 0
 	private var hasHmdMoveAnchor: Boolean = false
@@ -591,7 +592,7 @@ class OnlineMountingEstimator {
 		lastSlotMountActive.fill(false)
 	}
 
-	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+	private inline fun liveTracker(t: Tracker?): Tracker? = IkDefaults.liveTracker(t)
 
 	/**
 	 * Live skeleton ingestion called in `IkHeadingManager.preUpdatePose()` BEFORE `updateTransforms()`.
@@ -605,6 +606,7 @@ class OnlineMountingEstimator {
 		autoHeading: AutoHeadingRecovery? = null,
 		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator? = null,
+		sharedPosture: PostureAndStandingState? = null,
 	) {
 		if (!enabled) return
 		if (skeleton.getPauseTracking()) {
@@ -686,17 +688,22 @@ class OnlineMountingEstimator {
 		packTrackerSlot(6, rSh, nowNs)
 
 		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
-		stepPreHeadingInternal(
-			nowSec = nowSec,
-			hmdPos = scratchHmdPos3,
-			hmdRot = scratchHmdRot4,
-			hmdValid = hmdValid,
-			bodyRots9 = scratchBodyRots9,
-			bodyAccs9 = scratchBodyAccs9,
-			bodyAgesMs9 = scratchBodyAges9,
-			bodyValid9 = scratchBodyValid9,
-			is6T = is6T,
-		)
+		tickSharedPosture = if (sharedPosture != null && sharedPosture.stepSeq > 0L) sharedPosture else null
+		try {
+			stepPreHeadingInternal(
+				nowSec = nowSec,
+				hmdPos = scratchHmdPos3,
+				hmdRot = scratchHmdRot4,
+				hmdValid = hmdValid,
+				bodyRots9 = scratchBodyRots9,
+				bodyAccs9 = scratchBodyAccs9,
+				bodyAgesMs9 = scratchBodyAges9,
+				bodyValid9 = scratchBodyValid9,
+				is6T = is6T,
+			)
+		} finally {
+			tickSharedPosture = null
+		}
 	}
 
 	private fun packTrackerSlot(slot: Int, tr: Tracker, nowNs: Long) {
@@ -771,6 +778,7 @@ class OnlineMountingEstimator {
 		is6T: Boolean,
 	) {
 		clearCouplingState()
+		tickSharedPosture = null
 		slotOptical.fill(false)
 		slotAccelTrusted.fill(true)
 		slotMaxAgeMs.fill(50.0)
@@ -807,6 +815,7 @@ class OnlineMountingEstimator {
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
 	) {
 		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
+		tickSharedPosture = null
 		slotOptical.fill(false)
 		slotAccelTrusted.fill(true)
 		slotMaxAgeMs.fill(50.0)
@@ -873,6 +882,27 @@ class OnlineMountingEstimator {
 		)
 	}
 
+	// Per-tick scalar scratch bridging the 5 stepAt50Hz helpers (0 B/tick, 0 Ref$* boxes)
+	private var tickHy = 0.0
+	private var tickPhX = 0.0
+	private var tickPhY = 0.0
+	private var tickPhZ = 0.0
+	private var tickHmdMovingNow = false
+	private var tickAcChY = 0.0
+	private var tickAcChMag = 0.0
+	private var tickVyH = 0.0
+	private var tickWHyDeg = 0.0
+	private var tickWHpDeg = 0.0
+	private var tickSpd = 0.0
+	private var tickWdir = 0.0
+	private var tickRecentlyUpright = false
+	private var tickDwFwd = 0.0
+	private var tickWalkTorsoBase = false
+	private var tickASlotBase = 0
+	private var tickTwSlotBase = 0
+	private var tickLatestAPtr = 0
+	private var tickLatestTwPtr = 0
+
 	private fun stepAt50Hz(
 		tCur: Double,
 		dt: Double,
@@ -889,7 +919,7 @@ class OnlineMountingEstimator {
 			resetCooldownS = max(0.0, resetCooldownS - dt)
 		}
 
-		val hmdPosOk = hmdValid &&
+		val hmdOk = hmdValid &&
 			hmdPos[0].isFinite() &&
 			hmdPos[1].isFinite() &&
 			hmdPos[2].isFinite() &&
@@ -897,7 +927,37 @@ class OnlineMountingEstimator {
 			hmdRot[1].isFinite() &&
 			hmdRot[2].isFinite() &&
 			hmdRot[3].isFinite()
-		val hmdOk = hmdPosOk
+
+		step50HzSlotRotsAndSvf4(
+			tCur = tCur,
+			dt = dt,
+			hmdPos = hmdPos,
+			hmdRot = hmdRot,
+			hmdOk = hmdOk,
+			bodyRots9 = bodyRots9,
+			bodyAccs9 = bodyAccs9,
+			bodyAgesMs9 = bodyAgesMs9,
+			bodyValid9 = bodyValid9,
+			is6T = is6T,
+		)
+		step50HzOmegaLagAndCooldown(tCur = tCur, dt = dt, hmdOk = hmdOk, is6T = is6T)
+		val hRatio = step50HzStandingHeightAndStepReanchor(tCur = tCur, dt = dt, hmdOk = hmdOk, is6T = is6T)
+		step50HzZone1Torso(tCur = tCur, dt = dt, hmdOk = hmdOk, hRatio = hRatio, is6T = is6T)
+		step50HzZones23LegsAndEmaCommit(tCur = tCur, dt = dt, hmdOk = hmdOk, hRatio = hRatio, is6T = is6T)
+	}
+
+	private fun step50HzSlotRotsAndSvf4(
+		tCur: Double,
+		dt: Double,
+		hmdPos: FloatArray,
+		hmdRot: FloatArray,
+		hmdOk: Boolean,
+		bodyRots9: FloatArray,
+		bodyAccs9: FloatArray,
+		bodyAgesMs9: FloatArray,
+		bodyValid9: BooleanArray,
+		is6T: Boolean,
+	) {
 		var hy = 0.0
 		if (hmdOk) {
 			IkMath.quatToMat3(
@@ -910,6 +970,7 @@ class OnlineMountingEstimator {
 			)
 			hy = hmdYawRadFromMat3(curRh)
 		}
+		tickHy = hy
 
 		for (k in 0 until NUM_SLOTS) {
 			val age = bodyAgesMs9[k].toDouble()
@@ -930,16 +991,7 @@ class OnlineMountingEstimator {
 			} else if (prevRiValid) {
 				System.arraycopy(prevRi, k * 9, curRi, k * 9, 9)
 			} else {
-				val mOff = k * 9
-				curRi[mOff + 0] = 1.0
-				curRi[mOff + 1] = 0.0
-				curRi[mOff + 2] = 0.0
-				curRi[mOff + 3] = 0.0
-				curRi[mOff + 4] = 1.0
-				curRi[mOff + 5] = 0.0
-				curRi[mOff + 6] = 0.0
-				curRi[mOff + 7] = 0.0
-				curRi[mOff + 8] = 1.0
+				IkMath.setIdentityMat3(curRi, k * 9)
 			}
 			val mOff = k * 9
 			val sOy0 = curRi[mOff + 2] - curRi[mOff + 6]
@@ -974,6 +1026,9 @@ class OnlineMountingEstimator {
 		val phX = if (hmdOk) hmdPos[0].toDouble() else 0.0
 		val phY = if (hmdOk) hmdPos[1].toDouble() else 0.0
 		val phZ = if (hmdOk) hmdPos[2].toDouble() else 0.0
+		tickPhX = phX
+		tickPhY = phY
+		tickPhZ = phZ
 
 		if (!svfInit) {
 			svfInit = true
@@ -1040,10 +1095,13 @@ class OnlineMountingEstimator {
 				System.arraycopy(curRh, 0, hmdAnchorR, 0, 9)
 			}
 		}
-		val hmdMovingNow = hasHmdMoveAnchor && (tCur - lastHmdMoveSec) <= 0.60
-		val acChY = abs(chAccF[1])
-		val acChMag = sqrt(chAccF[0] * chAccF[0] + chAccF[1] * chAccF[1] + chAccF[2] * chAccF[2])
+		tickHmdMovingNow = hasHmdMoveAnchor && (tCur - lastHmdMoveSec) <= 0.60
+		tickAcChY = abs(chAccF[1])
+		tickAcChMag = sqrt(chAccF[0] * chAccF[0] + chAccF[1] * chAccF[1] + chAccF[2] * chAccF[2])
+	}
 
+	private fun step50HzOmegaLagAndCooldown(tCur: Double, dt: Double, hmdOk: Boolean, is6T: Boolean) {
+		val hy = tickHy
 		// Angular velocities om_loc, om_w, om_ema, om_hf_deg, edge_diff_deg
 		if (!prevRiValid) {
 			prevRiValid = true
@@ -1132,8 +1190,11 @@ class OnlineMountingEstimator {
 			if (lagCount < LAG_CAP) lagCount++
 		}
 
-		val spd = hypot(vx, vz)
-		val wdir = atan2(-vx, -vz)
+		tickVyH = vyH
+		tickWHyDeg = wHyDeg
+		tickWHpDeg = wHpDeg
+		tickSpd = hypot(vx, vz)
+		tickWdir = atan2(-vx, -vz)
 
 		// Per-tracker poke / disturbance / dropout cooldown (individual slot muting)
 		for (k in 0 until NUM_SLOTS) {
@@ -1151,6 +1212,14 @@ class OnlineMountingEstimator {
 				pokeCooldownS[k] = max(0.0, pokeCooldownS[k] - dt)
 			}
 		}
+	}
+
+	private fun step50HzStandingHeightAndStepReanchor(tCur: Double, dt: Double, hmdOk: Boolean, is6T: Boolean): Double {
+		val phX = tickPhX
+		val phY = tickPhY
+		val phZ = tickPhZ
+		val hmdMovingNow = tickHmdMovingNow
+		val spd = tickSpd
 
 		// Strict upright standing height EMA
 		var coreTrackersOk = true
@@ -1166,97 +1235,109 @@ class OnlineMountingEstimator {
 			if (omMagDeg[k] > maxOmAll) maxOmAll = omMagDeg[k]
 		}
 		val allOk = hmdOk && (resetCooldownS <= 0.0) && coreTrackersOk
-		if (allOk && minRyAll > 0.86 && maxOmAll < 60.0) {
-			if (!hasStandY) {
-				if (phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6) && (phY > 0.25 || hmdMovingNow)) {
-					yStandEma = phY
-					hasStandY = true
-					standInitSamples = 1
-					lastUprightSec = tCur
-				}
-			} else if (phY >= yStandEma - 0.18 * expectedBodyHeightM) {
-				if (!ahOffHead) {
-					lastUprightSec = tCur
-				}
-				if (standInitSamples < 5 || (hmdMovingNow && !ahOffHead)) {
-					val alphaY = 1.0 - exp(-dt / if (phY > yStandEma) 5.0 else 30.0)
-					yStandEma += alphaY * (phY - yStandEma)
-					if (standInitSamples < 1000) standInitSamples++
+		val sp = tickSharedPosture
+		val hRatio: Double
+		if (sp != null && sp.stepSeq > 0L) {
+			yStandEma = sp.yStandM
+			hasStandY = sp.yStandValid
+			standInitSamples = sp.yStandSamples
+			if (allOk && minRyAll > 0.86 && maxOmAll < 60.0 && hasStandY && !ahOffHead && phY >= yStandEma - 0.18 * expectedBodyHeightM) {
+				lastUprightSec = tCur
+			}
+			hRatio = if (hasStandY) sp.hmdHeightRatio else 0.0
+		} else {
+			if (allOk && minRyAll > 0.86 && maxOmAll < 60.0) {
+				if (!hasStandY) {
+					if (phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6) && (phY > 0.25 || hmdMovingNow)) {
+						yStandEma = phY
+						hasStandY = true
+						standInitSamples = 1
+						lastUprightSec = tCur
+					}
+				} else if (phY >= yStandEma - 0.18 * expectedBodyHeightM) {
+					if (!ahOffHead) {
+						lastUprightSec = tCur
+					}
+					if (standInitSamples < 5 || (hmdMovingNow && !ahOffHead)) {
+						val alphaY = 1.0 - exp(-dt / if (phY > yStandEma) 5.0 else 30.0)
+						yStandEma += alphaY * (phY - yStandEma)
+						if (standInitSamples < 1000) standInitSamples++
+					}
 				}
 			}
-		}
 
-		// Sustained step-shift re-anchor (mid-session playspace floor jump)
-		if (hasStandY && abs(phY - yStandEma) > 0.18 * expectedBodyHeightM) {
-			val strictUpright = coreTrackersOk &&
-				ry[SLOT_HIP] > 0.88 &&
-				ry[SLOT_CHEST] > 0.88 &&
-				ry[SLOT_L_TH] > 0.85 &&
-				ry[SLOT_R_TH] > 0.85 &&
-				ry[SLOT_L_SH] > 0.78 &&
-				ry[SLOT_R_SH] > 0.78
-			val veryUpright = coreTrackersOk &&
-				ry[SLOT_HIP] > 0.90 &&
-				ry[SLOT_CHEST] > 0.90 &&
-				(is6T || ry[SLOT_WAIST] > 0.90) &&
-				ry[SLOT_L_TH] > 0.90 &&
-				ry[SLOT_R_TH] > 0.90 &&
-				ry[SLOT_L_SH] > 0.85 &&
-				ry[SLOT_R_SH] > 0.85 &&
-				maxOmAll < 60.0
-			val phyOk = phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6)
-			if (!strictUpright || ahOffHead || !hmdOk || resetCooldownS > 0.0 || !phyOk) {
-				yStepDwellS = 0.0
-				yStepFrozenS = 0.0
-				yStepSumY = 0.0
-				yStepCount = 0
-			} else if (!hmdMovingNow) {
-				yStepFrozenS += dt
-				if (yStepFrozenS > 1.0) {
+			// Sustained step-shift re-anchor (mid-session playspace floor jump)
+			if (hasStandY && abs(phY - yStandEma) > 0.18 * expectedBodyHeightM) {
+				val strictUpright = coreTrackersOk &&
+					ry[SLOT_HIP] > 0.88 &&
+					ry[SLOT_CHEST] > 0.88 &&
+					ry[SLOT_L_TH] > 0.85 &&
+					ry[SLOT_R_TH] > 0.85 &&
+					ry[SLOT_L_SH] > 0.78 &&
+					ry[SLOT_R_SH] > 0.78
+				val veryUpright = coreTrackersOk &&
+					ry[SLOT_HIP] > 0.90 &&
+					ry[SLOT_CHEST] > 0.90 &&
+					(is6T || ry[SLOT_WAIST] > 0.90) &&
+					ry[SLOT_L_TH] > 0.90 &&
+					ry[SLOT_R_TH] > 0.90 &&
+					ry[SLOT_L_SH] > 0.85 &&
+					ry[SLOT_R_SH] > 0.85 &&
+					maxOmAll < 60.0
+				val phyOk = phY.isFinite() && (phX * phX + phY * phY + phZ * phZ > 1e-6)
+				if (!strictUpright || ahOffHead || !hmdOk || resetCooldownS > 0.0 || !phyOk) {
 					yStepDwellS = 0.0
 					yStepFrozenS = 0.0
 					yStepSumY = 0.0
 					yStepCount = 0
-				}
-			} else {
-				yStepFrozenS = 0.0
-				if (veryUpright) {
-					if (yStepCount > 0) {
-						val yStepMean = yStepSumY / yStepCount
-						if (abs(phY - yStepMean) <= 0.12) {
-							yStepSumY += phY
-							yStepCount++
-							yStepDwellS += dt
-						} else {
-							yStepSumY = phY
-							yStepCount = 1
-							yStepDwellS = dt
-						}
-					} else {
-						yStepSumY = phY
-						yStepCount = 1
-						yStepDwellS = dt
-					}
-					if (yStepDwellS >= 2.5 && yStepCount > 0) {
-						yStandEma = yStepSumY / yStepCount
-						standInitSamples = max(standInitSamples, 10)
-						lastUprightSec = tCur
+				} else if (!hmdMovingNow) {
+					yStepFrozenS += dt
+					if (yStepFrozenS > 1.0) {
 						yStepDwellS = 0.0
 						yStepFrozenS = 0.0
 						yStepSumY = 0.0
 						yStepCount = 0
 					}
+				} else {
+					yStepFrozenS = 0.0
+					if (veryUpright) {
+						if (yStepCount > 0) {
+							val yStepMean = yStepSumY / yStepCount
+							if (abs(phY - yStepMean) <= 0.12) {
+								yStepSumY += phY
+								yStepCount++
+								yStepDwellS += dt
+							} else {
+								yStepSumY = phY
+								yStepCount = 1
+								yStepDwellS = dt
+							}
+						} else {
+							yStepSumY = phY
+							yStepCount = 1
+							yStepDwellS = dt
+						}
+						if (yStepDwellS >= 2.5 && yStepCount > 0) {
+							yStandEma = yStepSumY / yStepCount
+							standInitSamples = max(standInitSamples, 10)
+							lastUprightSec = tCur
+							yStepDwellS = 0.0
+							yStepFrozenS = 0.0
+							yStepSumY = 0.0
+							yStepCount = 0
+						}
+					}
 				}
+			} else {
+				yStepDwellS = 0.0
+				yStepFrozenS = 0.0
+				yStepSumY = 0.0
+				yStepCount = 0
 			}
-		} else {
-			yStepDwellS = 0.0
-			yStepFrozenS = 0.0
-			yStepSumY = 0.0
-			yStepCount = 0
-		}
 
-		val hRatio = if (hasStandY) 1.0 - (yStandEma - phY) / expectedBodyHeightM else 0.0
-		val recentlyUpright = (tCur - lastUprightSec) <= 5.0
+			hRatio = if (hasStandY) 1.0 - (yStandEma - phY) / expectedBodyHeightM else 0.0
+		}
+		tickRecentlyUpright = (tCur - lastUprightSec) <= 5.0
 
 		var minRyTorsoTh = 1.0
 		for (k in 0..4) {
@@ -1272,10 +1353,19 @@ class OnlineMountingEstimator {
 		) {
 			activeStandingSec += dt
 		}
+		return hRatio
+	}
+
+	private fun step50HzZone1Torso(tCur: Double, dt: Double, hmdOk: Boolean, hRatio: Double, is6T: Boolean) {
+		val hy = tickHy
+		val vyH = tickVyH
+		val whAbs = abs(tickWHyDeg)
+		val whpAbs = abs(tickWHpDeg)
+		val spd = tickSpd
+		val wdir = tickWdir
+		val recentlyUpright = tickRecentlyUpright
 
 		// --- ZONE 1A: Strict Torso Forward Bend (HMD <-> CHEST <-> WAIST <-> HIP) ---
-		val whAbs = abs(wHyDeg)
-		val whpAbs = abs(wHpDeg)
 		val shUpright = tkOk[SLOT_L_SH] && tkOk[SLOT_R_SH] && ry[SLOT_L_SH] > 0.84 && ry[SLOT_R_SH] > 0.84
 		val thNotSeated = tkOk[SLOT_L_TH] && tkOk[SLOT_R_TH] && ry[SLOT_L_TH] > 0.45 && ry[SLOT_R_TH] > 0.45
 		aTime[aPtr] = tCur
@@ -1331,7 +1421,8 @@ class OnlineMountingEstimator {
 				}
 			}
 		}
-		val latestAPtr = aPtr
+		tickASlotBase = aSlotBase
+		tickLatestAPtr = aPtr
 		aPtr = (aPtr + 1) % WIN_A_CAP
 		if (aCount < WIN_A_CAP) aCount++
 
@@ -1397,12 +1488,27 @@ class OnlineMountingEstimator {
 				twValid[twSlotBase + k] = false
 			}
 		}
-		val latestTwPtr = twPtr
+		tickDwFwd = dwFwd
+		tickWalkTorsoBase = walkTorsoBase
+		tickTwSlotBase = twSlotBase
+		tickLatestTwPtr = twPtr
 		twPtr = (twPtr + 1) % WIN_TW_CAP
 		if (twCount < WIN_TW_CAP) twCount++
+	}
+
+	private fun step50HzZones23LegsAndEmaCommit(tCur: Double, dt: Double, hmdOk: Boolean, hRatio: Double, is6T: Boolean) {
+		val acChY = tickAcChY
+		val acChMag = tickAcChMag
+		val vyH = tickVyH
+		val whAbs = abs(tickWHyDeg)
+		val whpAbs = abs(tickWHpDeg)
+		val spd = tickSpd
+		val wdir = tickWdir
+		val dwHy = tickDwFwd
+		val aSlotBase = tickASlotBase
+		val twSlotBase = tickTwSlotBase
 
 		// --- ZONES 2 & 3: Decoupled Normal Indoor Walk Leg Pairs ---
-		val dwHy = dwFwd
 		val svfBand = (acChXzEma in 0.12..1.35) && (acChY <= 2.8) && (acChMag <= 3.5)
 		val sharedWalkOk = hmdOk &&
 			hasStandY &&
@@ -1478,7 +1584,7 @@ class OnlineMountingEstimator {
 		bPtr = (bPtr + 1) % WIN_B_CAP
 		if (bCount < WIN_B_CAP) bCount++
 
-		val walkTorsoActive = walkTorsoBase && (walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S)
+		val walkTorsoActive = tickWalkTorsoBase && (walkTorsoStreak >= TORSO_WALK_STREAK_MIN_S)
 		for (k in 0..2) {
 			lastSlotMountActive[k] = !(is6T && k == SLOT_WAIST) &&
 				!slotOptical[k] &&
@@ -1516,7 +1622,7 @@ class OnlineMountingEstimator {
 		if (tickDt >= DT_UPDATE_S - 1e-6) {
 			val dtUpd = tickDt
 			tickDt = 0.0
-			runWindowUpdate(tCur, dtUpd, latestAPtr, latestTwPtr, wdir, is6T)
+			runWindowUpdate(tCur, dtUpd, tickLatestAPtr, tickLatestTwPtr, wdir, is6T)
 		}
 	}
 
@@ -2068,10 +2174,12 @@ class OnlineMountingEstimator {
 		val waist = skeleton.waistTracker
 		val chest = skeleton.chestTracker
 		val upperChest = skeleton.upperChestTracker
-		val hasSeparateWaist = (hip != null && waist != null)
+		val hipLive = IkDefaults.liveTracker(hip)
+		val waistLive = IkDefaults.liveTracker(waist)
+		val hasSeparateWaist = (hipLive != null && waistLive != null)
 
 		// 0: HIP / pelvis (matches HumanSkeleton.updateSpineTransforms priority: hip -> waist -> chest -> upperChest)
-		val hipDriver = hip ?: waist ?: chest ?: upperChest
+		val hipDriver = hipLive ?: waistLive ?: hip ?: waist ?: chest ?: upperChest
 		val hipOutSlot = when {
 			hip != null -> SLOT_HIP
 			waist != null -> SLOT_HIP
@@ -2090,7 +2198,7 @@ class OnlineMountingEstimator {
 		}
 
 		// 1: WAIST (matches HumanSkeleton.updateSpineTransforms priority: waist -> chest -> hip -> upperChest)
-		val waistDriver = waist ?: chest ?: hip ?: upperChest
+		val waistDriver = if (hasSeparateWaist) waist else (hipLive ?: waist ?: chest ?: hip ?: upperChest)
 		val waistSlot = when {
 			hasSeparateWaist -> SLOT_WAIST
 			waist != null -> SLOT_HIP
@@ -2307,37 +2415,7 @@ class OnlineMountingEstimator {
 
 	internal fun hmdYawRadFromMat3(r: DoubleArray): Double = IkMath.hmdYawRadFromMat3(r, 0)
 
-	private fun svd2x2Axis(sxx: Double, sxz: Double, szz: Double, out4: DoubleArray) {
-		val tr = sxx + szz
-		val diff = sxx - szz
-		val disc = hypot(0.5 * diff, sxz)
-		val l1 = 0.5 * tr + disc
-		val l2 = max(1e-12, 0.5 * tr - disc)
-		var vx = 1.0
-		var vz = 0.0
-		if (abs(sxz) > 1e-12 || abs(sxx - l1) > 1e-12) {
-			val tx = sxz
-			val tz = l1 - sxx
-			val nrm = hypot(tx, tz)
-			if (nrm > 1e-12) {
-				vx = tx / nrm
-				vz = tz / nrm
-			}
-		}
-		val plan = if (l1 > 1e-12) sqrt(max(l1, 0.0) / l2) else 0.0
-		out4[0] = vx
-		out4[1] = vz
-		out4[2] = plan
-		out4[3] = l1
-	}
+	private fun svd2x2Axis(sxx: Double, sxz: Double, szz: Double, out4: DoubleArray) = IkMath.svd2x2MountAxisInto(sxx, sxz, szz, out4)
 
-	private fun rampDeadbandRad(mRaw: Double, dbDeg: Double, widthDeg: Double = DEADBAND_RAMP_DEG): Double {
-		if (dbDeg <= 0.0) return mRaw
-		val aDeg = abs(mRaw * RAD_TO_DEG)
-		if (aDeg <= dbDeg) return 0.0
-		if (aDeg >= dbDeg + widthDeg) return mRaw
-		val s = (aDeg - dbDeg) / widthDeg
-		val mag = (aDeg * s) * DEG_TO_RAD
-		return if (mRaw >= 0.0) mag else -mag
-	}
+	private fun rampDeadbandRad(mRaw: Double, dbDeg: Double, widthDeg: Double = DEADBAND_RAMP_DEG): Double = IkMath.rampDeadbandRad(mRaw, dbDeg, widthDeg)
 }

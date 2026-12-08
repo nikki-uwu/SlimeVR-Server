@@ -7,6 +7,7 @@ import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.OtpeLegacyBatchWarmStart
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -925,13 +926,13 @@ class OnlineTrackerPositionEstimatorTest {
 		}
 
 		// 2a. Rig-wide stale barrier for active online core IMUs: a single stale active core tracker
-		//     (CHEST slot 2, ageMs=65 > MAX_AGE_MS) for 2 frames (40 ms <= MAX_DT_S) must hold ALL internal
+		//     (CHEST slot 2, ageMs=95 > 80 ms rate-adaptive 50 Hz ceiling) for 2 frames (40 ms <= MAX_DT_S) must hold ALL internal
 		//     SVF4 + CoM states and Gram edges bit-identically untouched (matching b6df2f9d1 phase parity)!
 		val snapGramE1 = readGramEdge(est, 1) // WAIST->CHEST (touches slot 2)
 		val snapGramE6 = readGramEdge(est, 6) // CHEST->L_UA (touches slot 2)
 		val snapGramE7 = readGramEdge(est, 7) // CHEST->R_UA (touches slot 2)
 		val snapGramE8 = readGramEdge(est, 8) // HIP->CHEST (touches slot 2)
-		val staleChestAges = DoubleArray(9) { if (it == 2) 65.0 else 0.0 }
+		val staleChestAges = DoubleArray(9) { if (it == 2) 95.0 else 0.0 }
 		val aMixed = DoubleArray(27)
 		val rMixed = DoubleArray(81)
 		for (s in 0 until 2) {
@@ -978,7 +979,7 @@ class OnlineTrackerPositionEstimatorTest {
 		}
 		stepIdx++
 
-		// 2b. Whole-rig stale burst (ALL core trackers stale, ageMs=65 > MAX_AGE_MS) must return false
+		// 2b. Whole-rig stale burst (ALL core trackers stale, ageMs=95 > 80 ms rate-adaptive 50 Hz ceiling) must return false
 		//     and hold ALL internal SVF4 + CoM states and counters bit-identically untouched!
 		val snapAllY1 = readDoubleArrayField(est, "y1")
 		val snapAllY4 = readDoubleArrayField(est, "y4")
@@ -989,11 +990,11 @@ class OnlineTrackerPositionEstimatorTest {
 		val snapAllAhf = est.ahF.copyOf()
 		val snapAllUpdates = est.nUpdates
 		val snapAllTAccum = est.tAccumS
-		val allStaleAges = DoubleArray(9) { 65.0 }
+		val allStaleAges = DoubleArray(9) { 95.0 }
 		for (s in 0 until 2) {
 			assertFalse(
 				est.stepDirect(dt, aBogus, rBogus, pBogus, ageMs9 = allStaleAges),
-				"All core trackers stale (ageMs=65 > MAX_AGE_MS) must return false",
+				"All core trackers stale (ageMs=95 > 80 ms) must return false",
 			)
 			assertFalse(est.svfValid, "svfValid must be false when all core trackers are stale")
 			assertFalse(est.comValid, "comValid must be false when all core trackers are stale")
@@ -1032,7 +1033,7 @@ class OnlineTrackerPositionEstimatorTest {
 		val gOmegaBefore = guarded.hmdInstOmegaDegS
 		fillTrajectory(125 * dt, a, r, p)
 		assertFalse(
-			guarded.stepDirectGuarded(dt, a, r, pBogus, qBogus, hmdAgeMs = 80.0),
+			guarded.stepDirectGuarded(dt, a, r, pBogus, qBogus, hmdAgeMs = 95.0),
 			"Stale live positional HMD must trigger rig-wide anyStale hold",
 		)
 		assertEquals(0, guarded.svfUsableSlotMask, "svfUsableSlotMask must be 0 on stale live HMD hold")
@@ -1042,7 +1043,7 @@ class OnlineTrackerPositionEstimatorTest {
 		assertEquals(gOmegaBefore, guarded.hmdInstOmegaDegS, 0.0, "Stale HMD must not corrupt hmdInstOmegaDegS")
 		// When BOTH HMD and all body IMUs are stale, stepDirectGuarded returns false
 		assertFalse(
-			guarded.stepDirectGuarded(dt, aBogus, rBogus, pBogus, qBogus, hmdAgeMs = 80.0, ageMs9 = allStaleAges),
+			guarded.stepDirectGuarded(dt, aBogus, rBogus, pBogus, qBogus, hmdAgeMs = 95.0, ageMs9 = allStaleAges),
 			"All trackers + HMD stale must return false",
 		)
 
@@ -1557,7 +1558,7 @@ class OnlineTrackerPositionEstimatorTest {
 			aSyn[badIdx * 27 + 7 * 3 + 0] = 999.0
 		}
 
-		val batchSyn9 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val batchSyn9 = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nSyn, tSec = tSyn, rAligned = rSyn, aWorld = aSyn, freshMask = freshSyn,
 			hasWaist = true, hasLeftArm = true, hasRightArm = true,
 			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
@@ -1586,7 +1587,7 @@ class OnlineTrackerPositionEstimatorTest {
 		estSyn9.onMountingOrFullReset()
 		assertEquals(8, estSyn9.nGreenEdges())
 
-		val batchSyn6 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val batchSyn6 = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nSyn, tSec = tSyn, rAligned = rSyn, aWorld = aSyn, freshMask = freshSyn,
 			hasWaist = false, hasLeftArm = false, hasRightArm = false,
 			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
@@ -1619,7 +1620,7 @@ class OnlineTrackerPositionEstimatorTest {
 			System.arraycopy(sl.aWorldAll[i], 0, aReal, i * 27, 27)
 		}
 
-		val batch9 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val batch9 = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
 			hasWaist = true, hasLeftArm = true, hasRightArm = true,
 			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
@@ -1637,7 +1638,7 @@ class OnlineTrackerPositionEstimatorTest {
 		est9.onMountingOrFullReset()
 		assertEquals(8, est9.nGreenEdges(), "105837 9T batch warm-start must start at 8/8 GREEN")
 
-		val batch7 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val batch7 = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
 			hasWaist = true, hasLeftArm = false, hasRightArm = false,
 			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
@@ -1655,7 +1656,7 @@ class OnlineTrackerPositionEstimatorTest {
 		est7.onMountingOrFullReset()
 		assertEquals(6, est7.nGreenEdges(), "105837 7T batch warm-start must start at 6/6 GREEN")
 
-		val batch6 = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val batch6 = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nReal, tSec = tReal, rAligned = rReal, aWorld = aReal, freshMask = freshReal,
 			hasWaist = false, hasLeftArm = false, hasRightArm = false,
 			upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,
@@ -1993,7 +1994,7 @@ class OnlineTrackerPositionEstimatorTest {
 				aSyn[i * 27 + m] = (pAll[i + 1][m] - 2.0 * pAll[i][m] + pAll[i - 1][m]) * invDt2
 			}
 		}
-		val wsSquat = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+		val wsSquat = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 			n = nSyn,
 			tSec = tSyn,
 			rAligned = rSyn,
@@ -2063,7 +2064,7 @@ class OnlineTrackerPositionEstimatorTest {
 				System.arraycopy(sl.rAdjAll[i], 0, rW, i * 81, 81)
 				System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
 			}
-			val ws = OnlineTrackerPositionEstimator.solveBatchZpSvf4WarmStart(
+			val ws = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
 				n = nW, tSec = tW, rAligned = rW, aWorld = aW, freshMask = fmW,
 				hasWaist = true, hasLeftArm = true, hasRightArm = true,
 				upperChestLen = uc, chestLen = ch, waistLen = wa, hipLen = hp,

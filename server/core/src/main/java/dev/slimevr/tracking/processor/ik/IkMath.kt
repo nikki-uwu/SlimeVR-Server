@@ -79,6 +79,36 @@ object IkMath {
 		out[off + 8] = 1.0 - 2.0 * (xx + yy)
 	}
 
+	/** Zero-allocation Float32 quaternion-to-3x3 rotation matrix (row-major). */
+	@JvmStatic
+	@JvmOverloads
+	fun quatToMat3(x: Float, y: Float, z: Float, wq: Float, out: FloatArray, off: Int = 0) {
+		val n = sqrt((x * x + y * y + z * z + wq * wq).toDouble()).toFloat()
+		val inv = if (n > 1e-8f) 1f / n else 1f
+		val qx = x * inv
+		val qy = y * inv
+		val qz = z * inv
+		val qw = wq * inv
+		val xx = qx * qx
+		val yy = qy * qy
+		val zz = qz * qz
+		val xy = qx * qy
+		val xz = qx * qz
+		val yz = qy * qz
+		val xw = qx * qw
+		val yw = qy * qw
+		val zw = qz * qw
+		out[off + 0] = 1f - 2f * (yy + zz)
+		out[off + 1] = 2f * (xy - zw)
+		out[off + 2] = 2f * (xz + yw)
+		out[off + 3] = 2f * (xy + zw)
+		out[off + 4] = 1f - 2f * (xx + zz)
+		out[off + 5] = 2f * (yz - xw)
+		out[off + 6] = 2f * (xz - yw)
+		out[off + 7] = 2f * (yz + xw)
+		out[off + 8] = 1f - 2f * (xx + yy)
+	}
+
 	@JvmStatic
 	fun mat3ToQuat(m: DoubleArray): Quaternion = mat3ToQuat(m, 0)
 
@@ -233,6 +263,71 @@ object IkMath {
 		svd2x2ScatterInto(sxx, sxz, szz, out4)
 		val planarity = if (out4[2] > 1e-12) sqrt(out4[2]) / max(sqrt(out4[3]), 1e-6) else 0.0
 		return doubleArrayOf(out4[0], out4[1], planarity)
+	}
+
+	/**
+	 * Zero-allocation 2x2 symmetric scatter dominant-axis SVD for mounting estimation,
+	 * writing `[vx, vz, planarity, l1]` into [out4].
+	 */
+	@JvmStatic
+	fun svd2x2MountAxisInto(sxx: Double, sxz: Double, szz: Double, out4: DoubleArray) {
+		val tr = sxx + szz
+		val diff = sxx - szz
+		val disc = hypot(0.5 * diff, sxz)
+		val l1 = 0.5 * tr + disc
+		val l2 = max(1e-12, 0.5 * tr - disc)
+		var vx = 1.0
+		var vz = 0.0
+		if (abs(sxz) > 1e-12 || abs(sxx - l1) > 1e-12) {
+			val tx = sxz
+			val tz = l1 - sxx
+			val nrm = hypot(tx, tz)
+			if (nrm > 1e-12) {
+				vx = tx / nrm
+				vz = tz / nrm
+			}
+		}
+		out4[0] = vx
+		out4[1] = vz
+		out4[2] = if (l1 > 1e-12) sqrt(max(l1, 0.0) / l2) else 0.0
+		out4[3] = l1
+	}
+
+	/** C1-smooth cubic step clamped on `[0, 1]`. */
+	@JvmStatic
+	fun smoothstep(u: Double): Double {
+		val c = if (u <= 0.0) 0.0 else (if (u >= 1.0) 1.0 else u)
+		return c * c * (3.0 - 2.0 * c)
+	}
+
+	/** C0 linear-ramp deadband in radians with deadband [dbDeg] and transition width [widthDeg]. */
+	@JvmStatic
+	fun rampDeadbandRad(mRaw: Double, dbDeg: Double, widthDeg: Double): Double {
+		if (dbDeg <= 0.0) return mRaw
+		val aDeg = abs(mRaw * IkDefaults.RAD_TO_DEG)
+		if (aDeg <= dbDeg) return 0.0
+		if (aDeg >= dbDeg + widthDeg) return mRaw
+		val s = (aDeg - dbDeg) / widthDeg
+		val mag = (aDeg * s) * IkDefaults.DEG_TO_RAD
+		return if (mRaw >= 0.0) mag else -mag
+	}
+
+	/** Fast branchless-guard Euclidean norm for non-negative scalars `(a, b)`. */
+	@JvmStatic
+	fun fastHypotNonNeg(a: Double, b: Double): Double = when {
+		a <= 0.0 -> b
+		b <= 0.0 -> a
+		else -> sqrt(a * a + b * b)
+	}
+
+	/** Euclidean norm of a 3-element slice in [arr] starting at [off]. */
+	@JvmStatic
+	@JvmOverloads
+	fun norm3(arr: DoubleArray, off: Int = 0): Double {
+		val x = arr[off + 0]
+		val y = arr[off + 1]
+		val z = arr[off + 2]
+		return sqrt(x * x + y * y + z * z)
 	}
 
 	/** Zero-allocation in-place ascending sort (insertion sort for `<= 64`, in-place heapsort for `> 64`). */
@@ -408,6 +503,61 @@ object IkMath {
 		val w = q.w.toDouble()
 		val n2 = x * x + y * y + z * z + w * w
 		return n2.isFinite() && n2 > minNormSq
+	}
+
+	@JvmStatic
+	@JvmOverloads
+	fun isFiniteNonZeroQuat4(arr: DoubleArray, off: Int = 0, minNormSq: Double = 1e-12): Boolean {
+		if (off + 3 >= arr.size) return false
+		val x = arr[off + 0]
+		val y = arr[off + 1]
+		val z = arr[off + 2]
+		val w = arr[off + 3]
+		val n2 = x * x + y * y + z * z + w * w
+		return x.isFinite() && y.isFinite() && z.isFinite() && w.isFinite() && n2.isFinite() && n2 > minNormSq
+	}
+
+	@JvmStatic
+	@JvmOverloads
+	fun isFiniteVec3Arr(arr: DoubleArray, off: Int = 0): Boolean {
+		if (off + 2 >= arr.size) return false
+		return arr[off + 0].isFinite() && arr[off + 1].isFinite() && arr[off + 2].isFinite()
+	}
+
+	/** Zero-allocation vector rotation by a unit quaternion `(qx, qy, qz, qw)` into [out] (`length >= 3`). */
+	@JvmStatic
+	fun rotateVecByQuatInto(
+		qx: Double,
+		qy: Double,
+		qz: Double,
+		qw: Double,
+		vx: Double,
+		vy: Double,
+		vz: Double,
+		out: DoubleArray,
+	) {
+		val tx = 2.0 * (qy * vz - qz * vy)
+		val ty = 2.0 * (qz * vx - qx * vz)
+		val tz = 2.0 * (qx * vy - qy * vx)
+		out[0] = vx + qw * tx + (qy * tz - qz * ty)
+		out[1] = vy + qw * ty + (qz * tx - qx * tz)
+		out[2] = vz + qw * tz + (qx * ty - qy * tx)
+	}
+
+	/** Zero-allocation vector rotation by an unnormalized quaternion `(qxIn, qyIn, qzIn, qwIn)` into [out]. */
+	@JvmStatic
+	fun rotateVecByQuatNormInto(
+		qxIn: Double,
+		qyIn: Double,
+		qzIn: Double,
+		qwIn: Double,
+		vx: Double,
+		vy: Double,
+		vz: Double,
+		out: DoubleArray,
+	) {
+		val inv = 1.0 / sqrt(qxIn * qxIn + qyIn * qyIn + qzIn * qzIn + qwIn * qwIn)
+		rotateVecByQuatInto(qxIn * inv, qyIn * inv, qzIn * inv, qwIn * inv, vx, vy, vz, out)
 	}
 
 	@JvmStatic
@@ -1914,6 +2064,254 @@ object IkMath {
 		out3[outOff + 0] = r[rOff + 0] * vx + r[rOff + 3] * vy + r[rOff + 6] * vz
 		out3[outOff + 1] = r[rOff + 1] * vx + r[rOff + 4] * vy + r[rOff + 7] * vz
 		out3[outOff + 2] = r[rOff + 2] * vx + r[rOff + 5] * vy + r[rOff + 8] * vz
+	}
+
+	/** Zero-allocation in-place 3x3 rotation of a 3-vector `vec[vecOff..+2] = mat9 * vec[vecOff..+2]`. */
+	@JvmStatic
+	fun rotateVec3InPlace(mat9: DoubleArray, matOff: Int, vec: DoubleArray, vecOff: Int) {
+		val x = vec[vecOff + 0]
+		val y = vec[vecOff + 1]
+		val z = vec[vecOff + 2]
+		vec[vecOff + 0] = mat9[matOff + 0] * x + mat9[matOff + 1] * y + mat9[matOff + 2] * z
+		vec[vecOff + 1] = mat9[matOff + 3] * x + mat9[matOff + 4] * y + mat9[matOff + 5] * z
+		vec[vecOff + 2] = mat9[matOff + 6] * x + mat9[matOff + 7] * y + mat9[matOff + 8] * z
+	}
+
+	/** Returns `(A^T * B)[r, c]` for row-major 3x3 matrices [a9] and [b9]. */
+	@JvmStatic
+	fun mat3TransMulElem(a9: DoubleArray, b9: DoubleArray, r: Int, c: Int): Double = a9[0 * 3 + r] * b9[0 * 3 + c] + a9[1 * 3 + r] * b9[1 * 3 + c] + a9[2 * 3 + r] * b9[2 * 3 + c]
+
+	/** Allocates a fresh row-major 3x3 identity matrix. */
+	@JvmStatic
+	fun identityMat3(): DoubleArray = doubleArrayOf(
+		1.0, 0.0, 0.0,
+		0.0, 1.0, 0.0,
+		0.0, 0.0, 1.0,
+	)
+
+	/** Writes a row-major 3x3 identity matrix into [dst] starting at [off]. */
+	@JvmStatic
+	@JvmOverloads
+	fun setIdentityMat3(dst: DoubleArray, off: Int = 0) {
+		dst[off + 0] = 1.0
+		dst[off + 1] = 0.0
+		dst[off + 2] = 0.0
+		dst[off + 3] = 0.0
+		dst[off + 4] = 1.0
+		dst[off + 5] = 0.0
+		dst[off + 6] = 0.0
+		dst[off + 7] = 0.0
+		dst[off + 8] = 1.0
+	}
+
+	/** Zero-allocation SO(3) geodesic SLERP between two row-major 3x3 matrices [r0] and [r1]. */
+	@JvmStatic
+	fun slerpMat3(
+		r0: DoubleArray,
+		r0Off: Int,
+		r1: DoubleArray,
+		r1Off: Int,
+		alpha: Double,
+		out9: DoubleArray,
+		outOff: Int,
+		work9: DoubleArray,
+		work3: DoubleArray,
+	) {
+		mat3MulTransA(r0, r0Off, r1, r1Off, work9, 0)
+		so3Log(work9, 0, work3, 0)
+		so3Exp(work3[0] * alpha, work3[1] * alpha, work3[2] * alpha, work9, 0)
+		mat3Mul(r0, r0Off, work9, 0, out9, outOff)
+	}
+
+	/**
+	 * Zero-allocation clamped FP64 `so(3) = log(R)` matching `HighDisturbanceTrackerFilter` (`K9_Final`)
+	 * with `th < 1e-7` Taylor branch, `sn > 1e-8` branch, and `max(0, 0.5*(r_ii + 1))` near-pi axis recovery.
+	 */
+	@JvmStatic
+	fun so3LogClampedInto(r: DoubleArray, out: DoubleArray) {
+		val r00 = r[0]
+		val r01 = r[1]
+		val r02 = r[2]
+		val r10 = r[3]
+		val r11 = r[4]
+		val r12 = r[5]
+		val r20 = r[6]
+		val r21 = r[7]
+		val r22 = r[8]
+		val tr = r00 + r11 + r22
+		val vx = r21 - r12
+		val vy = r02 - r20
+		val vz = r10 - r01
+		val sn = sqrt(vx * vx + vy * vy + vz * vz) * 0.5
+		val cs = (0.5 * (tr - 1.0)).coerceIn(-1.0, 1.0)
+		val th = atan2(sn, cs)
+		if (th < 1e-7) {
+			val sc = 0.5 * (1.0 + th * th / 6.0)
+			out[0] = sc * vx
+			out[1] = sc * vy
+			out[2] = sc * vz
+			return
+		}
+		if (sn > 1e-8) {
+			val sc = th / (2.0 * sn)
+			out[0] = sc * vx
+			out[1] = sc * vy
+			out[2] = sc * vz
+			return
+		}
+		val d0 = max(0.0, 0.5 * (r00 + 1.0))
+		val d1 = max(0.0, 0.5 * (r11 + 1.0))
+		val d2 = max(0.0, 0.5 * (r22 + 1.0))
+		val ax: Double
+		val ay: Double
+		val az: Double
+		if (d0 >= d1 && d0 >= d2) {
+			ax = sqrt(d0)
+			val inv = 0.5 / max(ax, 1e-8)
+			ay = (r01 + r10) * inv
+			az = (r02 + r20) * inv
+		} else if (d1 >= d2) {
+			ay = sqrt(d1)
+			val inv = 0.5 / max(ay, 1e-8)
+			ax = (r01 + r10) * inv
+			az = (r12 + r21) * inv
+		} else {
+			az = sqrt(d2)
+			val inv = 0.5 / max(az, 1e-8)
+			ax = (r02 + r20) * inv
+			ay = (r12 + r21) * inv
+		}
+		val nrm = sqrt(ax * ax + ay * ay + az * az)
+		if (nrm < 1e-12) {
+			out[0] = 0.0
+			out[1] = 0.0
+			out[2] = 0.0
+			return
+		}
+		val sc = th / nrm
+		out[0] = sc * ax
+		out[1] = sc * ay
+		out[2] = sc * az
+	}
+
+	/** Zero-allocation symmetric world covariance transform `out = R * diag(g0, g1, g2) * R^T`. */
+	@JvmStatic
+	fun rotDiagWorldInto(r: DoubleArray, rOff: Int, g0: Double, g1: Double, g2: Double, out: DoubleArray) {
+		val r00 = r[rOff + 0]
+		val r01 = r[rOff + 1]
+		val r02 = r[rOff + 2]
+		val r10 = r[rOff + 3]
+		val r11 = r[rOff + 4]
+		val r12 = r[rOff + 5]
+		val r20 = r[rOff + 6]
+		val r21 = r[rOff + 7]
+		val r22 = r[rOff + 8]
+		val m00 = g0 * r00 * r00 + g1 * r01 * r01 + g2 * r02 * r02
+		val m01 = g0 * r00 * r10 + g1 * r01 * r11 + g2 * r02 * r12
+		val m02 = g0 * r00 * r20 + g1 * r01 * r21 + g2 * r02 * r22
+		val m11 = g0 * r10 * r10 + g1 * r11 * r11 + g2 * r12 * r12
+		val m12 = g0 * r10 * r20 + g1 * r11 * r21 + g2 * r12 * r22
+		val m22 = g0 * r20 * r20 + g1 * r21 * r21 + g2 * r22 * r22
+		out[0] = m00
+		out[1] = m01
+		out[2] = m02
+		out[3] = m01
+		out[4] = m11
+		out[5] = m12
+		out[6] = m02
+		out[7] = m12
+		out[8] = m22
+	}
+
+	/** Zero-allocation FP64 rotation-matrix-to-quaternion writing `[qw, qx, qy, qz]` into [out4Wxyz]. */
+	@JvmStatic
+	fun mat3ToQuatWxyz(m: DoubleArray, o: Int, out4Wxyz: DoubleArray) {
+		val m00 = m[o + 0]
+		val m11 = m[o + 4]
+		val m22 = m[o + 8]
+		val tr = m00 + m11 + m22
+		val qw: Double
+		val qx: Double
+		val qy: Double
+		val qz: Double
+		if (tr > 0.0) {
+			val s = sqrt(max(1e-12, tr + 1.0)) * 2.0
+			qw = 0.25 * s
+			qx = (m[o + 7] - m[o + 5]) / s
+			qy = (m[o + 2] - m[o + 6]) / s
+			qz = (m[o + 3] - m[o + 1]) / s
+		} else if (m00 >= m11 && m00 >= m22) {
+			val s = sqrt(max(1e-12, 1.0 + m00 - m11 - m22)) * 2.0
+			qw = (m[o + 7] - m[o + 5]) / s
+			qx = 0.25 * s
+			qy = (m[o + 1] + m[o + 3]) / s
+			qz = (m[o + 2] + m[o + 6]) / s
+		} else if (m11 >= m22) {
+			val s = sqrt(max(1e-12, 1.0 + m11 - m00 - m22)) * 2.0
+			qw = (m[o + 2] - m[o + 6]) / s
+			qx = (m[o + 1] + m[o + 3]) / s
+			qy = 0.25 * s
+			qz = (m[o + 5] + m[o + 7]) / s
+		} else {
+			val s = sqrt(max(1e-12, 1.0 + m22 - m00 - m11)) * 2.0
+			qw = (m[o + 3] - m[o + 1]) / s
+			qx = (m[o + 2] + m[o + 6]) / s
+			qy = (m[o + 5] + m[o + 7]) / s
+			qz = 0.25 * s
+		}
+		val inv = 1.0 / max(sqrt(qw * qw + qx * qx + qy * qy + qz * qz), 1e-12)
+		out4Wxyz[0] = qw * inv
+		out4Wxyz[1] = qx * inv
+		out4Wxyz[2] = qy * inv
+		out4Wxyz[3] = qz * inv
+	}
+
+	/** Zero-allocation shortest-arc FP64 quaternion SLERP writing `[qw, qx, qy, qz]` into [out4Wxyz]. */
+	@JvmStatic
+	fun slerpQuatsWxyzInto(
+		aw: Double,
+		ax: Double,
+		ay: Double,
+		az: Double,
+		bwIn: Double,
+		bxIn: Double,
+		byIn: Double,
+		bzIn: Double,
+		t: Double,
+		out4Wxyz: DoubleArray,
+	) {
+		var bw = bwIn
+		var bx = bxIn
+		var by = byIn
+		var bz = bzIn
+		var dot = aw * bw + ax * bx + ay * by + az * bz
+		if (dot < 0.0) {
+			bw = -bw
+			bx = -bx
+			by = -by
+			bz = -bz
+			dot = -dot
+		}
+		val s0: Double
+		val s1: Double
+		if (dot > 0.9999995) {
+			s0 = 1.0 - t
+			s1 = t
+		} else {
+			val th = acos(dot.coerceIn(-1.0, 1.0))
+			val sinTh = sqrt(max(1.0 - dot * dot, 1e-24))
+			s0 = sin((1.0 - t) * th) / sinTh
+			s1 = sin(t * th) / sinTh
+		}
+		val ow = s0 * aw + s1 * bw
+		val ox = s0 * ax + s1 * bx
+		val oy = s0 * ay + s1 * by
+		val oz = s0 * az + s1 * bz
+		val invO = 1.0 / max(sqrt(ow * ow + ox * ox + oy * oy + oz * oz), 1e-12)
+		out4Wxyz[0] = ow * invO
+		out4Wxyz[1] = ox * invO
+		out4Wxyz[2] = oy * invO
+		out4Wxyz[3] = oz * invO
 	}
 
 	/**

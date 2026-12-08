@@ -121,384 +121,6 @@ class HighDisturbanceTrackerFilter {
 		private const val DEF_UL_LEN = 0.41781
 		private const val DEF_LL_LEN = 0.50828
 		private const val DEF_UA_LEN = 0.31701
-
-		// Flush decaying IIR states below 1e-20 to 0.0 so quiet sitting/lying periods never enter
-		// IEEE-754 subnormal (denormal) range (~1e-308), which triggers ~10x x86 FPU microcode stalls.
-		// 1e-20 is 12+ orders of magnitude below physical sensor noise and changes outputs by < 1e-18.
-		private const val DENORMAL_FLUSH_THRESH = 1e-20
-
-		private fun flushDenormal(v: Double): Double = if (abs(v) < DENORMAL_FLUSH_THRESH) 0.0 else v
-	}
-
-	/** Zero-alloc variable-dt Crit2 filter bank with bumpless secant span-boot init. */
-	private class Crit2Bank(
-		private val nCh: Int,
-		fcHz: Double,
-		private val bootS: Double,
-		private val zeroMode: Boolean,
-	) {
-		private val wn = 2.0 * PI * fcHz
-		private val wn2 = wn * wn
-		private val lag = 2.0 / wn
-
-		private val xPrev = DoubleArray(nCh)
-		private val xB0 = DoubleArray(nCh)
-		private val xMid = DoubleArray(nCh)
-		val y = DoubleArray(nCh)
-		val v = DoubleArray(nCh)
-		val aOut = DoubleArray(nCh)
-
-		private var tB0 = 0.0
-		private var tMid = 0.0
-		private var hasMid = false
-		private var booting = true
-
-		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
-			System.arraycopy(x, xOff, xPrev, 0, nCh)
-			System.arraycopy(x, xOff, xB0, 0, nCh)
-			if (zeroMode) {
-				y.fill(0.0)
-			} else {
-				System.arraycopy(x, xOff, y, 0, nCh)
-			}
-			v.fill(0.0)
-			aOut.fill(0.0)
-			tB0 = tS
-			tMid = tS
-			hasMid = false
-			booting = true
-		}
-
-		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
-			val ds = tS - tB0
-			if (booting) {
-				if (!hasMid && ds >= 0.5 * bootS) {
-					System.arraycopy(x, xOff, xMid, 0, nCh)
-					tMid = tS
-					hasMid = true
-				}
-				if (ds >= bootS && hasMid) {
-					if (zeroMode) {
-						y.fill(0.0)
-						v.fill(0.0)
-					} else {
-						val dt1 = max(tMid - tB0, 1e-4)
-						val dt2 = max(tS - tMid, 1e-4)
-						val inv1 = 1.0 / dt1
-						val inv2 = 1.0 / dt2
-						val extScale = (0.5 * dt2) / max(0.5 * (dt1 + dt2), 1e-4)
-						for (c in 0 until nCh) {
-							val xc = x[xOff + c]
-							val xm = xMid[c]
-							val vm1 = (xm - xB0[c]) * inv1
-							val vm2 = (xc - xm) * inv2
-							val ve = vm2 + (vm2 - vm1) * extScale
-							y[c] = xc - lag * ve
-							v[c] = ve
-						}
-					}
-					aOut.fill(0.0)
-					booting = false
-					System.arraycopy(x, xOff, xPrev, 0, nCh)
-					return
-				}
-				if (zeroMode) {
-					System.arraycopy(x, xOff, xPrev, 0, nCh)
-					return
-				}
-			}
-
-			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
-			val wnDt = wn * dtC
-			val ex = exp(-wnDt)
-			val cEe = ex * (1.0 + wnDt)
-			val cEv = ex * dtC
-			val cVe = ex * (-wn2 * dtC)
-			val cVv = ex * (1.0 - wnDt)
-
-			for (c in 0 until nCh) {
-				val xn = x[xOff + c]
-				val u = 0.5 * (xPrev[c] + xn)
-				xPrev[c] = xn
-				val e = y[c] - u
-				val vc = v[c]
-				val yn = flushDenormal(u + cEe * e + cEv * vc)
-				val vn = flushDenormal(cVe * e + cVv * vc)
-				y[c] = yn
-				v[c] = vn
-				aOut[c] = flushDenormal(wn2 * (u - yn) - 2.0 * wn * vn)
-			}
-		}
-	}
-
-	/** Zero-alloc variable-dt 4th-order SVF bank with bumpless secant span-boot init. */
-	private class Svf4Bank(
-		private val nCh: Int,
-		fcHz: Double,
-		private val bootS: Double,
-		private val zeroMode: Boolean,
-	) {
-		private val wn = 2.0 * PI * fcHz
-		private val wn2 = wn * wn
-		private val lag1 = 2.0 / wn
-
-		private val xPrev = DoubleArray(nCh)
-		private val xB0 = DoubleArray(nCh)
-		private val xMid = DoubleArray(nCh)
-		private val y1 = DoubleArray(nCh)
-		private val v1 = DoubleArray(nCh)
-		val y2 = DoubleArray(nCh)
-		val v2 = DoubleArray(nCh)
-		val a2Out = DoubleArray(nCh)
-
-		private var tB0 = 0.0
-		private var tMid = 0.0
-		private var hasMid = false
-		private var booting = true
-
-		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
-			System.arraycopy(x, xOff, xPrev, 0, nCh)
-			System.arraycopy(x, xOff, xB0, 0, nCh)
-			if (zeroMode) {
-				y1.fill(0.0)
-				y2.fill(0.0)
-			} else {
-				System.arraycopy(x, xOff, y1, 0, nCh)
-				System.arraycopy(x, xOff, y2, 0, nCh)
-			}
-			v1.fill(0.0)
-			v2.fill(0.0)
-			a2Out.fill(0.0)
-			tB0 = tS
-			tMid = tS
-			hasMid = false
-			booting = true
-		}
-
-		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
-			val ds = tS - tB0
-			if (booting) {
-				if (!hasMid && ds >= 0.5 * bootS) {
-					System.arraycopy(x, xOff, xMid, 0, nCh)
-					tMid = tS
-					hasMid = true
-				}
-				if (ds >= bootS && hasMid) {
-					if (zeroMode) {
-						y1.fill(0.0)
-						v1.fill(0.0)
-						y2.fill(0.0)
-						v2.fill(0.0)
-					} else {
-						val dt1 = max(tMid - tB0, 1e-4)
-						val dt2 = max(tS - tMid, 1e-4)
-						val inv1 = 1.0 / dt1
-						val inv2 = 1.0 / dt2
-						val extScale = (0.5 * dt2) / max(0.5 * (dt1 + dt2), 1e-4)
-						for (c in 0 until nCh) {
-							val xc = x[xOff + c]
-							val xm = xMid[c]
-							val vm1 = (xm - xB0[c]) * inv1
-							val vm2 = (xc - xm) * inv2
-							val ve = vm2 + (vm2 - vm1) * extScale
-							y1[c] = xc - lag1 * ve
-							v1[c] = ve
-							y2[c] = xc - 2.0 * lag1 * ve
-							v2[c] = ve
-						}
-					}
-					a2Out.fill(0.0)
-					booting = false
-					System.arraycopy(x, xOff, xPrev, 0, nCh)
-					return
-				}
-				if (zeroMode) {
-					System.arraycopy(x, xOff, xPrev, 0, nCh)
-					return
-				}
-			}
-
-			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
-			val wnDt = wn * dtC
-			val ex = exp(-wnDt)
-			val cEe = ex * (1.0 + wnDt)
-			val cEv = ex * dtC
-			val cVe = ex * (-wn2 * dtC)
-			val cVv = ex * (1.0 - wnDt)
-
-			for (c in 0 until nCh) {
-				val xn = x[xOff + c]
-				val u1 = 0.5 * (xPrev[c] + xn)
-				xPrev[c] = xn
-
-				val y1p = y1[c]
-				val e1 = y1p - u1
-				val v1c = v1[c]
-				val y1n = flushDenormal(u1 + cEe * e1 + cEv * v1c)
-				v1[c] = flushDenormal(cVe * e1 + cVv * v1c)
-				y1[c] = y1n
-
-				val u2 = 0.5 * (y1p + y1n)
-				val e2 = y2[c] - u2
-				val v2c = v2[c]
-				val y2n = flushDenormal(u2 + cEe * e2 + cEv * v2c)
-				val v2n = flushDenormal(cVe * e2 + cVv * v2c)
-				y2[c] = y2n
-				v2[c] = v2n
-				a2Out[c] = flushDenormal(wn2 * (y1n - y2n) - 2.0 * wn * v2n)
-			}
-		}
-	}
-
-	/** Zero-alloc first-order causal LP1 tracking input directly during span boot. */
-	private class Lp1Bank(
-		private val nCh: Int,
-		private val tauS: Double,
-		private val bootS: Double,
-	) {
-		private val xPrev = DoubleArray(nCh)
-		val y = DoubleArray(nCh)
-		private var tStart = 0.0
-
-		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
-			System.arraycopy(x, xOff, xPrev, 0, nCh)
-			System.arraycopy(x, xOff, y, 0, nCh)
-			tStart = tS
-		}
-
-		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
-			if ((tS - tStart) <= bootS) {
-				System.arraycopy(x, xOff, y, 0, nCh)
-				System.arraycopy(x, xOff, xPrev, 0, nCh)
-				return
-			}
-			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
-			val al = 1.0 - exp(-dtC / max(tauS, 1e-4))
-			for (c in 0 until nCh) {
-				val xn = x[xOff + c]
-				val mid = 0.5 * (xPrev[c] + xn)
-				xPrev[c] = xn
-				y[c] = flushDenormal(y[c] + al * (mid - y[c]))
-			}
-		}
-	}
-
-	/** Zero-alloc causal leaky velocity integrator holding 0 during span boot. */
-	private class LeakyIntBank(
-		private val nCh: Int,
-		private val tauS: Double,
-		private val bootS: Double,
-	) {
-		private val xPrev = DoubleArray(nCh)
-		val y = DoubleArray(nCh)
-		private var tStart = 0.0
-
-		fun resetSpan(x: DoubleArray, xOff: Int, tS: Double) {
-			System.arraycopy(x, xOff, xPrev, 0, nCh)
-			y.fill(0.0)
-			tStart = tS
-		}
-
-		fun step(x: DoubleArray, xOff: Int, tS: Double, dtS: Double) {
-			if ((tS - tStart) <= bootS) {
-				y.fill(0.0)
-				System.arraycopy(x, xOff, xPrev, 0, nCh)
-				return
-			}
-			val dtC = dtS.coerceIn(1e-6, GAP_RESET_S)
-			val dec = exp(-dtC / tauS)
-			val gain = (-expm1(-dtC / tauS)) * tauS
-			for (c in 0 until nCh) {
-				val xn = x[xOff + c]
-				val mid = 0.5 * (xPrev[c] + xn)
-				xPrev[c] = xn
-				y[c] = flushDenormal(dec * y[c] + gain * mid)
-			}
-		}
-	}
-
-	/** Zero-alloc causal sliding-window maximum deque bank with fixed circular rings. */
-	private class SlidingMaxBank(
-		private val nCh: Int,
-		private val holdS: Double,
-		private val cap: Int = 512,
-	) {
-		private val mask = cap - 1
-		private val ringT = DoubleArray(nCh * cap)
-		private val ringV = DoubleArray(nCh * cap)
-		private val head = IntArray(nCh)
-		private val tail = IntArray(nCh)
-		private val count = IntArray(nCh)
-		val out = DoubleArray(nCh)
-
-		fun clearAll() {
-			head.fill(0)
-			tail.fill(0)
-			count.fill(0)
-			out.fill(0.0)
-		}
-
-		fun push(ch: Int, tS: Double, v: Double): Double {
-			val base = ch * cap
-			var h = head[ch]
-			var tl = tail[ch]
-			var cnt = count[ch]
-
-			while (cnt > 0) {
-				val lastIdx = (tl - 1) and mask
-				if (ringV[base + lastIdx] <= v) {
-					tl = lastIdx
-					cnt--
-				} else {
-					break
-				}
-			}
-			if (cnt == cap) {
-				h = (h + 1) and mask
-				cnt--
-			}
-			ringT[base + tl] = tS
-			ringV[base + tl] = v
-			tl = (tl + 1) and mask
-			cnt++
-
-			val cut = tS - holdS
-			while (cnt > 0 && ringT[base + h] < cut) {
-				h = (h + 1) and mask
-				cnt--
-			}
-
-			head[ch] = h
-			tail[ch] = tl
-			count[ch] = cnt
-			val res = if (cnt > 0) ringV[base + h] else v
-			out[ch] = res
-			return res
-		}
-	}
-
-	/** Zero-alloc causal exponential peak-hold envelope bank. */
-	private class PeakHoldBank(
-		private val nCh: Int,
-		private val tauDecS: Double,
-	) {
-		val cur = DoubleArray(nCh)
-
-		fun resetTo(x: DoubleArray) {
-			System.arraycopy(x, 0, cur, 0, nCh)
-		}
-
-		fun step(x: DoubleArray, dtS: Double) {
-			if (dtS >= 0.14) {
-				System.arraycopy(x, 0, cur, 0, nCh)
-				return
-			}
-			val dtC = dtS.coerceIn(1e-4, 0.15)
-			val dec = exp(-dtC / max(tauDecS, 1e-4))
-			for (c in 0 until nCh) {
-				cur[c] = flushDenormal(max(x[c], cur[c] * dec))
-			}
-		}
 	}
 
 	@Volatile
@@ -604,48 +226,48 @@ class HighDisturbanceTrackerFilter {
 	private val okEdges = BooleanArray(NUM_VEL_EDGES)
 
 	// Dual-band + SVF4 causal filter banks (allocated once)
-	private val fastAw = Crit2Bank(NUM_NODES * 3, 14.0, 0.05, zeroMode = true)
-	private val fastVi = LeakyIntBank(NUM_NODES * 3, 0.060, 0.14)
-	private val fastR = Crit2Bank(NUM_NODES * 9, 14.0, 0.05, zeroMode = false)
-	private val fastDrLp = Lp1Bank(NUM_NODES * 9, 0.060, 0.14)
-	private val fastC7 = Crit2Bank(3, 14.0, 0.05, zeroMode = false)
-	private val fastVc7Lp = Lp1Bank(3, 0.060, 0.14)
-	private val fastMax = SlidingMaxBank(20, 0.140)
+	private val fastAw = K9Crit2Bank(NUM_NODES * 3, 14.0, 0.05, zeroMode = true)
+	private val fastVi = K9LeakyIntBank(NUM_NODES * 3, 0.060, 0.14)
+	private val fastR = K9Crit2Bank(NUM_NODES * 9, 14.0, 0.05, zeroMode = false)
+	private val fastDrLp = K9Lp1Bank(NUM_NODES * 9, 0.060, 0.14)
+	private val fastC7 = K9Crit2Bank(3, 14.0, 0.05, zeroMode = false)
+	private val fastVc7Lp = K9Lp1Bank(3, 0.060, 0.14)
+	private val fastMax = K9SlidingMaxBank(20, 0.140)
 	private val prevFastVc7 = DoubleArray(3)
 
-	private val medAw = Crit2Bank(NUM_NODES * 3, 8.0, 0.05, zeroMode = true)
-	private val medVi = LeakyIntBank(NUM_NODES * 3, 0.300, 0.14)
-	private val medR = Crit2Bank(NUM_NODES * 9, 8.0, 0.05, zeroMode = false)
-	private val medDrLp = Lp1Bank(NUM_NODES * 9, 0.300, 0.14)
-	private val medC7 = Crit2Bank(3, 8.0, 0.05, zeroMode = false)
-	private val medVc7Lp = Lp1Bank(3, 0.300, 0.14)
-	private val medMax = SlidingMaxBank(20, 0.300)
+	private val medAw = K9Crit2Bank(NUM_NODES * 3, 8.0, 0.05, zeroMode = true)
+	private val medVi = K9LeakyIntBank(NUM_NODES * 3, 0.300, 0.14)
+	private val medR = K9Crit2Bank(NUM_NODES * 9, 8.0, 0.05, zeroMode = false)
+	private val medDrLp = K9Lp1Bank(NUM_NODES * 9, 0.300, 0.14)
+	private val medC7 = K9Crit2Bank(3, 8.0, 0.05, zeroMode = false)
+	private val medVc7Lp = K9Lp1Bank(3, 0.300, 0.14)
+	private val medMax = K9SlidingMaxBank(20, 0.300)
 	private val prevMedVc7 = DoubleArray(3)
 
-	private val svfAw = Svf4Bank(NUM_NODES * 3, 3.0, 0.05, zeroMode = true)
-	private val svfR = Svf4Bank(NUM_NODES * 9, 3.0, 0.05, zeroMode = false)
-	private val svfC7 = Svf4Bank(3, 3.0, 0.05, zeroMode = false)
-	private val svfMax = SlidingMaxBank(10, 0.140)
+	private val svfAw = K9Svf4Bank(NUM_NODES * 3, 3.0, 0.05, zeroMode = true)
+	private val svfR = K9Svf4Bank(NUM_NODES * 9, 3.0, 0.05, zeroMode = false)
+	private val svfC7 = K9Svf4Bank(3, 3.0, 0.05, zeroMode = false)
+	private val svfMax = K9SlidingMaxBank(10, 0.140)
 
 	// Angular velocity & oscillator filters
 	private val om14 = DoubleArray(NUM_NODES * 3)
-	private val omCleanLp = Lp1Bank(NUM_NODES * 3, 0.035, 0.06)
-	private val omLfCrit2 = Crit2Bank(NUM_NODES * 3, 2.2, 0.06, zeroMode = false)
+	private val omCleanLp = K9Lp1Bank(NUM_NODES * 3, 0.035, 0.06)
+	private val omLfCrit2 = K9Crit2Bank(NUM_NODES * 3, 2.2, 0.06, zeroMode = false)
 	private val arc14Norm = DoubleArray(NUM_NODES)
-	private val arc14Lp = Lp1Bank(NUM_NODES, 0.140, 0.06)
-	private val net14Lp = Lp1Bank(NUM_NODES * 3, 0.140, 0.06)
+	private val arc14Lp = K9Lp1Bank(NUM_NODES, 0.140, 0.06)
+	private val net14Lp = K9Lp1Bank(NUM_NODES * 3, 0.140, 0.06)
 
 	// Lying & jump gates
-	private val pLyingLp = Lp1Bank(1, 0.20, 0.05)
+	private val pLyingLp = K9Lp1Bank(1, 0.20, 0.05)
 	private val pLyingBuf = DoubleArray(1)
 	private val aNormBuf = DoubleArray(NUM_NODES)
-	private val aLpBank = Lp1Bank(NUM_NODES, 0.08, 0.05)
+	private val aLpBank = K9Lp1Bank(NUM_NODES, 0.08, 0.05)
 	private val vyRawBuf = DoubleArray(1)
-	private val vyLpBank = Lp1Bank(1, 0.08, 0.05)
+	private val vyLpBank = K9Lp1Bank(1, 0.08, 0.05)
 	private val pJumpRaw = DoubleArray(NUM_NODES)
 	private val svfRaw = DoubleArray(NUM_NODES)
-	private val pJumpPeak = PeakHoldBank(NUM_NODES, 0.35)
-	private val svfHoldPeak = PeakHoldBank(NUM_NODES, 1.20)
+	private val pJumpPeak = K9PeakHoldBank(NUM_NODES, 0.35)
+	private val svfHoldPeak = K9PeakHoldBank(NUM_NODES, 1.20)
 
 	// Edge residuals, star-graph blame, directional weights, & gates
 	private val fastDrHp = DoubleArray(NUM_NODES * 9)
@@ -746,6 +368,13 @@ class HighDisturbanceTrackerFilter {
 
 	private var incTableInitialized: Boolean = false
 	private var incTableSepWaist: Boolean = false
+	private var dtNomS: Double = 0.0
+	private var imuMaxNomDtS: Double = 0.0
+	private var lastDtEffS: Double = 0.0
+
+	internal fun getLastDtEffSForTest(): Double = lastDtEffS
+
+	internal fun getFastEffectiveFcHzForTest(): Double = fastAw.effectiveFcHz(lastDtEffS)
 
 	init {
 		reset()
@@ -757,6 +386,9 @@ class HighDisturbanceTrackerFilter {
 		lastResetCounter = 0
 		pendingRcReset = false
 		incTableInitialized = false
+		dtNomS = 0.0
+		imuMaxNomDtS = 0.0
+		lastDtEffS = 0.0
 		resetContinuousState()
 	}
 
@@ -887,6 +519,7 @@ class HighDisturbanceTrackerFilter {
 		curOptical.fill(false)
 		curAccelUntrusted.fill(false)
 		slotHasDisplayOffset.fill(false)
+		imuMaxNomDtS = 0.0
 		prevPhY = 0.0
 		prevFastVc7.fill(0.0)
 		prevMedVc7.fill(0.0)
@@ -977,16 +610,7 @@ class HighDisturbanceTrackerFilter {
 		0.0
 	}
 
-	fun copyDisturbanceScores(dst9: DoubleArray) {
-		val len = min(NUM_NODES, dst9.size)
-		if (!enabled || pausedForCalibration) {
-			for (k in 0 until len) dst9[k] = 0.0
-			return
-		}
-		for (k in 0 until len) dst9[k] = max(dFastN[k], dMedN[k])
-	}
-
-	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
+	private inline fun liveTracker(t: Tracker?): Tracker? = IkDefaults.liveTracker(t)
 
 	fun getEffectiveSlotQuat(slot: Int): Quaternion {
 		if (slot !in 0 until NUM_NODES) return Quaternion.IDENTITY
@@ -1125,35 +749,6 @@ class HighDisturbanceTrackerFilter {
 			out4[1] = (ex * signE).toFloat()
 			out4[2] = (ey * signE).toFloat()
 			out4[3] = (ez * signE).toFloat()
-		}
-	}
-
-	@JvmOverloads
-	fun getResolvedSlotRotation(
-		slot: Int,
-		fallbackTracker: Tracker?,
-		ah: AutoHeadingRecovery?,
-		om: OnlineMountingEstimator? = null,
-	): Quaternion {
-		if (slot in 0 until NUM_NODES && isSlotDamped(slot)) {
-			return getEffectiveSlotQuat(slot)
-		}
-		if (fallbackTracker == null) return Quaternion.IDENTITY
-		val base = fallbackTracker.getRotation()
-		val yawSlot = if (slot == 1 && !hasSeparateWaist) 0 else slot
-		val ahRad = ah?.getAppliedYawRad(yawSlot) ?: 0f
-		val omRad = if (om != null && yawSlot in 0 until OnlineMountingEstimator.NUM_SLOTS) {
-			om.getYawCompRad(yawSlot)
-		} else {
-			0f
-		}
-		val yawRad = ahRad + omRad
-		return if (abs(yawRad) > 1e-5f) {
-			val h = 0.5 * yawRad
-			val qYaw = Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f)
-			(qYaw * base).unit()
-		} else {
-			base
 		}
 	}
 
@@ -1304,6 +899,18 @@ class HighDisturbanceTrackerFilter {
 			packAbsentSlot(8, copyOrientationSlot = 2)
 		}
 
+		var maxImuNomDt = 0.0
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(pelvis))
+		if (hasSeparateWaist && waist != null) {
+			maxImuNomDt = max(maxImuNomDt, trackerNomDtS(waist))
+		}
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(chest))
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(lTh))
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(rTh))
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(lSh))
+		maxImuNomDt = max(maxImuNomDt, trackerNomDtS(rSh))
+		imuMaxNomDtS = maxImuNomDt
+
 		stepCore(dtS = if (isGap) 0.0 else dtS, isGap = isGap, isRc = isRc)
 		isActive = true
 		applyToSkeletonBones(skeleton, onlineMounting)
@@ -1389,6 +996,7 @@ class HighDisturbanceTrackerFilter {
 		curOptical.fill(false)
 		curAccelUntrusted.fill(false)
 		slotHasDisplayOffset.fill(false)
+		imuMaxNomDtS = 0.0
 
 		for (k in 0 until NUM_NODES) {
 			val qk = qImu9[k]
@@ -1453,16 +1061,9 @@ class HighDisturbanceTrackerFilter {
 		isActive = true
 	}
 
-	private fun isFiniteVec3(v: Vector3): Boolean = v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+	private inline fun isFiniteVec3(v: Vector3): Boolean = IkMath.isFiniteVec3(v)
 
-	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean {
-		val x = q.x.toDouble()
-		val y = q.y.toDouble()
-		val z = q.z.toDouble()
-		val w = q.w.toDouble()
-		val n2 = x * x + y * y + z * z + w * w
-		return n2.isFinite() && n2 > 1e-24
-	}
+	private inline fun isFiniteNonZeroQuat(q: Quaternion): Boolean = IkMath.isFiniteNonZeroQuat(q)
 
 	private fun advanceClockAndCheckDt(nowNs: Long): Double {
 		if (lastUpdateNs == 0L) {
@@ -1487,6 +1088,15 @@ class HighDisturbanceTrackerFilter {
 		if (!tracker.status.sendData) return false
 		val ldt = tracker.lastDataTickNs
 		return ldt <= 0L || (nowNs - ldt) * 1e-6 <= maxAgeMs
+	}
+
+	private fun trackerNomDtS(tracker: Tracker): Double {
+		if (!tracker.status.sendData) return 0.0
+		val nomMs = tracker.nominalDataIntervalMs.toDouble()
+		if (nomMs.isFinite() && nomMs > 0.0) return nomMs * 1e-3
+		val tps = tracker.tps.toDouble()
+		if (tps.isFinite() && tps > 1.0) return 1.0 / tps
+		return 0.0
 	}
 
 	private fun packSlotFromTracker(
@@ -2019,16 +1629,26 @@ class HighDisturbanceTrackerFilter {
 
 	private fun stepFrontend(dtS: Double) {
 		val dtC = dtS.coerceIn(1e-4, GAP_RESET_S)
+		if (dtS in 0.0005..0.10) {
+			if (dtNomS <= 0.0) {
+				dtNomS = dtS.coerceIn(0.001, 0.05)
+			} else {
+				val alphaNom = 1.0 - exp(-dtC / 0.50)
+				dtNomS = (dtNomS + alphaNom * (dtS - dtNomS)).coerceIn(0.001, 0.05)
+			}
+		}
+		val dtEffS = max(dtNomS, imuMaxNomDtS)
+		lastDtEffS = dtEffS
 
-		// 1. Fast Band (14 Hz, 60 ms)
-		fastAw.step(curAw, 0, clockS, dtS)
+		// 1. Fast Band (14 Hz, 60 ms; Nyquist-adapted via dtEffS when < 63.6 Hz)
+		fastAw.step(curAw, 0, clockS, dtS, dtEffS)
 		fastVi.step(fastAw.y, 0, clockS, dtS)
-		fastR.step(curRmeas, 0, clockS, dtS)
+		fastR.step(curRmeas, 0, clockS, dtS, dtEffS)
 		fastDrLp.step(fastR.v, 0, clockS, dtS)
 		for (i in 0 until NUM_NODES * 9) {
 			fastDrHp[i] = fastR.v[i] - fastDrLp.y[i]
 		}
-		fastC7.step(curPc7, 0, clockS, dtS)
+		fastC7.step(curPc7, 0, clockS, dtS, dtEffS)
 		fastVc7Lp.step(fastC7.v, 0, clockS, dtS)
 		for (c in 0 until 3) {
 			fastVc7Hp[c] = fastC7.v[c] - fastVc7Lp.y[c]
@@ -2083,15 +1703,15 @@ class HighDisturbanceTrackerFilter {
 			oscRatio[k] = (rev * smoothstep((arc - 1.20) / 1.00)).coerceIn(0.0, 1.0)
 		}
 
-		// 2. Medium Band (8 Hz, 300 ms)
-		medAw.step(curAw, 0, clockS, dtS)
+		// 2. Medium Band (8 Hz, 300 ms; Nyquist-adapted via dtEffS when < 36.4 Hz)
+		medAw.step(curAw, 0, clockS, dtS, dtEffS)
 		medVi.step(medAw.y, 0, clockS, dtS)
-		medR.step(curRmeas, 0, clockS, dtS)
+		medR.step(curRmeas, 0, clockS, dtS, dtEffS)
 		medDrLp.step(medR.v, 0, clockS, dtS)
 		for (i in 0 until NUM_NODES * 9) {
 			medDrHp[i] = medR.v[i] - medDrLp.y[i]
 		}
-		medC7.step(curPc7, 0, clockS, dtS)
+		medC7.step(curPc7, 0, clockS, dtS, dtEffS)
 		medVc7Lp.step(medC7.v, 0, clockS, dtS)
 		for (c in 0 until 3) {
 			medVc7Hp[c] = medC7.v[c] - medVc7Lp.y[c]
@@ -2244,23 +1864,18 @@ class HighDisturbanceTrackerFilter {
 		}
 	}
 
-	private fun fastHypotNonNeg(a: Double, b: Double): Double = when {
-		a <= 0.0 -> b
-		b <= 0.0 -> a
-		else -> sqrt(a * a + b * b)
-	}
+	private inline fun fastHypotNonNeg(a: Double, b: Double): Double = IkMath.fastHypotNonNeg(a, b)
 
 	private fun computeRawLyingProb(zeroAccel: Boolean): Double {
-		val hpY = abs(curRmeas[0 * 9 + 4])
-		val chY = abs(curRmeas[2 * 9 + 4])
-		val thY = 0.5 * (abs(curRmeas[3 * 9 + 4]) + abs(curRmeas[4 * 9 + 4]))
-		val hHip = smoothstep((0.55 - hpY) / 0.25)
-		val hCh = smoothstep((0.80 - chY) / 0.35)
-		val hLegs = smoothstep((0.68 - thY) / 0.28)
-		val upVeto = smoothstep((hpY - 0.65) / 0.15) * smoothstep((thY - 0.65) / 0.15)
+		val pOrient = PostureAndStandingState.computePLyingOrient(
+			rHipY = curRmeas[0 * 9 + 4],
+			rChY = curRmeas[2 * 9 + 4],
+			rLthY = curRmeas[3 * 9 + 4],
+			rRthY = curRmeas[4 * 9 + 4],
+		)
 		val aTorso = if (zeroAccel) 0.0 else 0.5 * (norm3(svfAw.y2, 0) + norm3(svfAw.y2, 6))
 		val ratio = aTorso / 4.5
-		return hHip * max(hCh, 0.85 * hLegs) * (1.0 - upVeto) * exp(-(ratio * ratio))
+		return pOrient * exp(-(ratio * ratio))
 	}
 
 	private fun computeVelBandEdges(
@@ -2655,6 +2270,13 @@ class HighDisturbanceTrackerFilter {
 		val parMap = if (hasSeparateWaist) TREE_PAR_9T else TREE_PAR_6T
 		val edgeMap = if (hasSeparateWaist) TREE_EDGE_9T else TREE_EDGE_6T
 
+		if (stepDobEnvelopesAndCleanShortcut(dtS, topo)) return
+		buildDobTreeInformation(dtS, topo, parMap, edgeMap)
+		solveDobTreeSchurPass(topo, parMap)
+		retractDobAndUpdateCov(dtS, topo)
+	}
+
+	private fun stepDobEnvelopesAndCleanShortcut(dtS: Double, topo: IntArray): Boolean {
 		// 1. Update per-axis asymmetric disturbance envelopes rhoOsc & rhoHold
 		val decAtt = exp(-dtS / TAU_ATT)
 		val tauRelOscBase = max(0.05, TAU_REL_OSC * tauScaleLie)
@@ -2757,9 +2379,12 @@ class HighDisturbanceTrackerFilter {
 			latestMinW = 1.0
 			latestDampedCount = 0
 			latestDampedSlot = -1
-			return
+			return true
 		}
+		return false
+	}
 
+	private fun buildDobTreeInformation(dtS: Double, topo: IntArray, parMap: IntArray, edgeMap: IntArray) {
 		// 2. Predict states & build 3x3 tree information system (schurA, schurB)
 		val edOsc = exp(-ALP_OSC * dtS)
 		val csOsc = cos(WD_OSC * dtS)
@@ -2980,7 +2605,9 @@ class HighDisturbanceTrackerFilter {
 			schurB[o + 1] = lamP * dpY + tmpLam[3] * et0 + tmpLam[4] * et1 + tmpLam[5] * et2
 			schurB[o + 2] = lamP * dpZ + tmpLam[6] * et0 + tmpLam[7] * et1 + tmpLam[8] * et2
 		}
+	}
 
+	private fun solveDobTreeSchurPass(topo: IntArray, parMap: IntArray) {
 		// 3. Single-pass O(N) coupled 3x3 SPD tree elimination (Leaf->Root & Root->Leaf)
 		for (ti in 1 until topo.size) {
 			val c = topo[ti]
@@ -3047,7 +2674,9 @@ class HighDisturbanceTrackerFilter {
 				schurMMsg[mcOff + 8] *
 				xp2
 		}
+	}
 
+	private fun retractDobAndUpdateCov(dtS: Double, topo: IntArray) {
 		// 4. C^1 velocity smoothing, retraction, disturbance split & covariance update
 		val invDt = 1.0 / max(dtS, 1e-4)
 		val alHp = 1.0 - exp(-dtS / 0.22)
@@ -3599,246 +3228,25 @@ class HighDisturbanceTrackerFilter {
 		}
 	}
 
-	// --- Pure Double Vector & SO(3) Primitive Math Helpers (zero allocation) ---
+	// --- Pure Double Vector & SO(3) Primitive Math Delegates (zero allocation, canonical in IkMath) ---
 
-	private fun smoothstep(u: Double): Double {
-		val c = if (u <= 0.0) 0.0 else (if (u >= 1.0) 1.0 else u)
-		return c * c * (3.0 - 2.0 * c)
-	}
+	private inline fun smoothstep(u: Double): Double = IkMath.smoothstep(u)
 
-	private fun norm3(arr: DoubleArray, off: Int): Double {
-		val x = arr[off + 0]
-		val y = arr[off + 1]
-		val z = arr[off + 2]
-		return sqrt(x * x + y * y + z * z)
-	}
+	private inline fun norm3(arr: DoubleArray, off: Int): Double = IkMath.norm3(arr, off)
 
-	private fun setIdentityMat3(dst: DoubleArray, off: Int) {
-		dst[off + 0] = 1.0
-		dst[off + 1] = 0.0
-		dst[off + 2] = 0.0
-		dst[off + 3] = 0.0
-		dst[off + 4] = 1.0
-		dst[off + 5] = 0.0
-		dst[off + 6] = 0.0
-		dst[off + 7] = 0.0
-		dst[off + 8] = 1.0
-	}
+	private inline fun setIdentityMat3(dst: DoubleArray, off: Int) = IkMath.setIdentityMat3(dst, off)
 
-	private fun expSo3Into(vx: Double, vy: Double, vz: Double, out: DoubleArray) {
-		val th2 = vx * vx + vy * vy + vz * vz
-		val a: Double
-		val b: Double
-		if (th2 < 1e-12) {
-			a = 1.0 - th2 / 6.0
-			b = 0.5 - th2 / 24.0
-		} else {
-			val th = sqrt(th2)
-			a = sin(th) / th
-			b = (1.0 - cos(th)) / th2
-		}
-		val xx = vx * vx
-		val yy = vy * vy
-		val zz = vz * vz
-		val xy = vx * vy
-		val xz = vx * vz
-		val yz = vy * vz
-		val ax = a * vx
-		val ay = a * vy
-		val az = a * vz
-		out[0] = 1.0 - b * (yy + zz)
-		out[1] = b * xy - az
-		out[2] = b * xz + ay
-		out[3] = b * xy + az
-		out[4] = 1.0 - b * (xx + zz)
-		out[5] = b * yz - ax
-		out[6] = b * xz - ay
-		out[7] = b * yz + ax
-		out[8] = 1.0 - b * (xx + yy)
-	}
+	private inline fun expSo3Into(vx: Double, vy: Double, vz: Double, out: DoubleArray) = IkMath.so3Exp(vx, vy, vz, out, 0)
 
-	private fun mulMat3(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray, outOff: Int = 0) {
-		val a00 = a[aOff + 0]
-		val a01 = a[aOff + 1]
-		val a02 = a[aOff + 2]
-		val a10 = a[aOff + 3]
-		val a11 = a[aOff + 4]
-		val a12 = a[aOff + 5]
-		val a20 = a[aOff + 6]
-		val a21 = a[aOff + 7]
-		val a22 = a[aOff + 8]
-		val b00 = b[bOff + 0]
-		val b01 = b[bOff + 1]
-		val b02 = b[bOff + 2]
-		val b10 = b[bOff + 3]
-		val b11 = b[bOff + 4]
-		val b12 = b[bOff + 5]
-		val b20 = b[bOff + 6]
-		val b21 = b[bOff + 7]
-		val b22 = b[bOff + 8]
-		out[outOff + 0] = a00 * b00 + a01 * b10 + a02 * b20
-		out[outOff + 1] = a00 * b01 + a01 * b11 + a02 * b21
-		out[outOff + 2] = a00 * b02 + a01 * b12 + a02 * b22
-		out[outOff + 3] = a10 * b00 + a11 * b10 + a12 * b20
-		out[outOff + 4] = a10 * b01 + a11 * b11 + a12 * b21
-		out[outOff + 5] = a10 * b02 + a11 * b12 + a12 * b22
-		out[outOff + 6] = a20 * b00 + a21 * b10 + a22 * b20
-		out[outOff + 7] = a20 * b01 + a21 * b11 + a22 * b21
-		out[outOff + 8] = a20 * b02 + a21 * b12 + a22 * b22
-	}
+	private inline fun mulMat3(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray, outOff: Int = 0) = IkMath.mat3Mul(a, aOff, b, bOff, out, outOff)
 
-	private fun mulMat3ABt(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) {
-		val a00 = a[aOff + 0]
-		val a01 = a[aOff + 1]
-		val a02 = a[aOff + 2]
-		val a10 = a[aOff + 3]
-		val a11 = a[aOff + 4]
-		val a12 = a[aOff + 5]
-		val a20 = a[aOff + 6]
-		val a21 = a[aOff + 7]
-		val a22 = a[aOff + 8]
-		val b00 = b[bOff + 0]
-		val b01 = b[bOff + 1]
-		val b02 = b[bOff + 2]
-		val b10 = b[bOff + 3]
-		val b11 = b[bOff + 4]
-		val b12 = b[bOff + 5]
-		val b20 = b[bOff + 6]
-		val b21 = b[bOff + 7]
-		val b22 = b[bOff + 8]
-		out[0] = a00 * b00 + a01 * b01 + a02 * b02
-		out[1] = a00 * b10 + a01 * b11 + a02 * b12
-		out[2] = a00 * b20 + a01 * b21 + a02 * b22
-		out[3] = a10 * b00 + a11 * b01 + a12 * b02
-		out[4] = a10 * b10 + a11 * b11 + a12 * b12
-		out[5] = a10 * b20 + a11 * b21 + a12 * b22
-		out[6] = a20 * b00 + a21 * b01 + a22 * b02
-		out[7] = a20 * b10 + a21 * b11 + a22 * b12
-		out[8] = a20 * b20 + a21 * b21 + a22 * b22
-	}
+	private inline fun mulMat3ABt(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) = IkMath.mat3MulTransB(a, aOff, b, bOff, out, 0)
 
-	private fun mulMat3AtB(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) {
-		val a00 = a[aOff + 0]
-		val a01 = a[aOff + 1]
-		val a02 = a[aOff + 2]
-		val a10 = a[aOff + 3]
-		val a11 = a[aOff + 4]
-		val a12 = a[aOff + 5]
-		val a20 = a[aOff + 6]
-		val a21 = a[aOff + 7]
-		val a22 = a[aOff + 8]
-		val b00 = b[bOff + 0]
-		val b01 = b[bOff + 1]
-		val b02 = b[bOff + 2]
-		val b10 = b[bOff + 3]
-		val b11 = b[bOff + 4]
-		val b12 = b[bOff + 5]
-		val b20 = b[bOff + 6]
-		val b21 = b[bOff + 7]
-		val b22 = b[bOff + 8]
-		out[0] = a00 * b00 + a10 * b10 + a20 * b20
-		out[1] = a00 * b01 + a10 * b11 + a20 * b21
-		out[2] = a00 * b02 + a10 * b12 + a20 * b22
-		out[3] = a01 * b00 + a11 * b10 + a21 * b20
-		out[4] = a01 * b01 + a11 * b11 + a21 * b21
-		out[5] = a01 * b02 + a11 * b12 + a21 * b22
-		out[6] = a02 * b00 + a12 * b10 + a22 * b20
-		out[7] = a02 * b01 + a12 * b11 + a22 * b21
-		out[8] = a02 * b02 + a12 * b12 + a22 * b22
-	}
+	private inline fun mulMat3AtB(a: DoubleArray, aOff: Int, b: DoubleArray, bOff: Int, out: DoubleArray) = IkMath.mat3MulTransA(a, aOff, b, bOff, out, 0)
 
-	private fun logSo3Into(r: DoubleArray, out: DoubleArray) {
-		val r00 = r[0]
-		val r01 = r[1]
-		val r02 = r[2]
-		val r10 = r[3]
-		val r11 = r[4]
-		val r12 = r[5]
-		val r20 = r[6]
-		val r21 = r[7]
-		val r22 = r[8]
-		val tr = r00 + r11 + r22
-		val vx = r21 - r12
-		val vy = r02 - r20
-		val vz = r10 - r01
-		val sn = sqrt(vx * vx + vy * vy + vz * vz) * 0.5
-		val cs = (0.5 * (tr - 1.0)).coerceIn(-1.0, 1.0)
-		val th = atan2(sn, cs)
-		if (th < 1e-7) {
-			val sc = 0.5 * (1.0 + th * th / 6.0)
-			out[0] = sc * vx
-			out[1] = sc * vy
-			out[2] = sc * vz
-			return
-		}
-		if (sn > 1e-8) {
-			val sc = th / (2.0 * sn)
-			out[0] = sc * vx
-			out[1] = sc * vy
-			out[2] = sc * vz
-			return
-		}
-		val d0 = max(0.0, 0.5 * (r00 + 1.0))
-		val d1 = max(0.0, 0.5 * (r11 + 1.0))
-		val d2 = max(0.0, 0.5 * (r22 + 1.0))
-		val ax: Double
-		val ay: Double
-		val az: Double
-		if (d0 >= d1 && d0 >= d2) {
-			ax = sqrt(d0)
-			val inv = 0.5 / max(ax, 1e-8)
-			ay = (r01 + r10) * inv
-			az = (r02 + r20) * inv
-		} else if (d1 >= d2) {
-			ay = sqrt(d1)
-			val inv = 0.5 / max(ay, 1e-8)
-			ax = (r01 + r10) * inv
-			az = (r12 + r21) * inv
-		} else {
-			az = sqrt(d2)
-			val inv = 0.5 / max(az, 1e-8)
-			ax = (r02 + r20) * inv
-			ay = (r12 + r21) * inv
-		}
-		val nrm = sqrt(ax * ax + ay * ay + az * az)
-		if (nrm < 1e-12) {
-			out[0] = 0.0
-			out[1] = 0.0
-			out[2] = 0.0
-			return
-		}
-		val sc = th / nrm
-		out[0] = sc * ax
-		out[1] = sc * ay
-		out[2] = sc * az
-	}
+	private inline fun logSo3Into(r: DoubleArray, out: DoubleArray) = IkMath.so3LogClampedInto(r, out)
 
-	private fun rotDiagWorldInto(r: DoubleArray, rOff: Int, g0: Double, g1: Double, g2: Double, out: DoubleArray) {
-		val r00 = r[rOff + 0]
-		val r01 = r[rOff + 1]
-		val r02 = r[rOff + 2]
-		val r10 = r[rOff + 3]
-		val r11 = r[rOff + 4]
-		val r12 = r[rOff + 5]
-		val r20 = r[rOff + 6]
-		val r21 = r[rOff + 7]
-		val r22 = r[rOff + 8]
-		val m00 = g0 * r00 * r00 + g1 * r01 * r01 + g2 * r02 * r02
-		val m01 = g0 * r00 * r10 + g1 * r01 * r11 + g2 * r02 * r12
-		val m02 = g0 * r00 * r20 + g1 * r01 * r21 + g2 * r02 * r22
-		val m11 = g0 * r10 * r10 + g1 * r11 * r11 + g2 * r12 * r12
-		val m12 = g0 * r10 * r20 + g1 * r11 * r21 + g2 * r12 * r22
-		val m22 = g0 * r20 * r20 + g1 * r21 * r21 + g2 * r22 * r22
-		out[0] = m00
-		out[1] = m01
-		out[2] = m02
-		out[3] = m01
-		out[4] = m11
-		out[5] = m12
-		out[6] = m02
-		out[7] = m12
-		out[8] = m22
-	}
+	private inline fun rotDiagWorldInto(r: DoubleArray, rOff: Int, g0: Double, g1: Double, g2: Double, out: DoubleArray) = IkMath.rotDiagWorldInto(r, rOff, g0, g1, g2, out)
 
 	private fun storeAlignedQuatEst(k: Int, q4Wxyz: DoubleArray) {
 		var qw = q4Wxyz[0]
@@ -3862,48 +3270,9 @@ class HighDisturbanceTrackerFilter {
 		IkMath.quatToMat3(tmpQ4B[1], tmpQ4B[2], tmpQ4B[3], tmpQ4B[0], out, outOff)
 	}
 
-	private fun mat3ToQuatWxyz(m: DoubleArray, o: Int, out4Wxyz: DoubleArray) {
-		val m00 = m[o + 0]
-		val m11 = m[o + 4]
-		val m22 = m[o + 8]
-		val tr = m00 + m11 + m22
-		val qw: Double
-		val qx: Double
-		val qy: Double
-		val qz: Double
-		if (tr > 0.0) {
-			val s = sqrt(max(1e-12, tr + 1.0)) * 2.0
-			qw = 0.25 * s
-			qx = (m[o + 7] - m[o + 5]) / s
-			qy = (m[o + 2] - m[o + 6]) / s
-			qz = (m[o + 3] - m[o + 1]) / s
-		} else if (m00 >= m11 && m00 >= m22) {
-			val s = sqrt(max(1e-12, 1.0 + m00 - m11 - m22)) * 2.0
-			qw = (m[o + 7] - m[o + 5]) / s
-			qx = 0.25 * s
-			qy = (m[o + 1] + m[o + 3]) / s
-			qz = (m[o + 2] + m[o + 6]) / s
-		} else if (m11 >= m22) {
-			val s = sqrt(max(1e-12, 1.0 + m11 - m00 - m22)) * 2.0
-			qw = (m[o + 2] - m[o + 6]) / s
-			qx = (m[o + 1] + m[o + 3]) / s
-			qy = 0.25 * s
-			qz = (m[o + 5] + m[o + 7]) / s
-		} else {
-			val s = sqrt(max(1e-12, 1.0 + m22 - m00 - m11)) * 2.0
-			qw = (m[o + 3] - m[o + 1]) / s
-			qx = (m[o + 2] + m[o + 6]) / s
-			qy = (m[o + 5] + m[o + 7]) / s
-			qz = 0.25 * s
-		}
-		val inv = 1.0 / max(sqrt(qw * qw + qx * qx + qy * qy + qz * qz), 1e-12)
-		out4Wxyz[0] = qw * inv
-		out4Wxyz[1] = qx * inv
-		out4Wxyz[2] = qy * inv
-		out4Wxyz[3] = qz * inv
-	}
+	private inline fun mat3ToQuatWxyz(m: DoubleArray, o: Int, out4Wxyz: DoubleArray) = IkMath.mat3ToQuatWxyz(m, o, out4Wxyz)
 
-	private fun slerpQuatsInto(
+	private inline fun slerpQuatsInto(
 		aw: Double,
 		ax: Double,
 		ay: Double,
@@ -3914,38 +3283,5 @@ class HighDisturbanceTrackerFilter {
 		bzIn: Double,
 		t: Double,
 		out4Wxyz: DoubleArray,
-	) {
-		var bw = bwIn
-		var bx = bxIn
-		var by = byIn
-		var bz = bzIn
-		var dot = aw * bw + ax * bx + ay * by + az * bz
-		if (dot < 0.0) {
-			bw = -bw
-			bx = -bx
-			by = -by
-			bz = -bz
-			dot = -dot
-		}
-		val s0: Double
-		val s1: Double
-		if (dot > 0.9999995) {
-			s0 = 1.0 - t
-			s1 = t
-		} else {
-			val th = acos(dot.coerceIn(-1.0, 1.0))
-			val sinTh = sqrt(max(1.0 - dot * dot, 1e-24))
-			s0 = sin((1.0 - t) * th) / sinTh
-			s1 = sin(t * th) / sinTh
-		}
-		val ow = s0 * aw + s1 * bw
-		val ox = s0 * ax + s1 * bx
-		val oy = s0 * ay + s1 * by
-		val oz = s0 * az + s1 * bz
-		val invO = 1.0 / max(sqrt(ow * ow + ox * ox + oy * oy + oz * oz), 1e-12)
-		out4Wxyz[0] = ow * invO
-		out4Wxyz[1] = ox * invO
-		out4Wxyz[2] = oy * invO
-		out4Wxyz[3] = oz * invO
-	}
+	) = IkMath.slerpQuatsWxyzInto(aw, ax, ay, az, bwIn, bxIn, byIn, bzIn, t, out4Wxyz)
 }
