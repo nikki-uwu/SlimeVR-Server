@@ -1,6 +1,24 @@
+import { useMemo } from 'react';
 import { Typography } from '@/components/commons/Typography';
 import { useLocaleConfig } from '@/i18n/config';
 import { TrackerDataT } from 'solarxr-protocol';
+
+let cachedLocaleKey = '';
+let cachedDegreeFormat: Intl.NumberFormat | null = null;
+
+function getDegreeFormat(locales: string[]): Intl.NumberFormat {
+  const key = locales.join(',');
+  if (!cachedDegreeFormat || cachedLocaleKey !== key) {
+    cachedLocaleKey = key;
+    cachedDegreeFormat = new Intl.NumberFormat(locales, {
+      style: 'unit',
+      unit: 'degree',
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    });
+  }
+  return cachedDegreeFormat;
+}
 
 export function StayAlignedInfo({
   color,
@@ -10,12 +28,10 @@ export function StayAlignedInfo({
   tracker: TrackerDataT;
 }) {
   const { currentLocales } = useLocaleConfig();
-  const degreeFormat = new Intl.NumberFormat(currentLocales, {
-    style: 'unit',
-    unit: 'degree',
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
-  });
+  const degreeFormat = useMemo(
+    () => getDegreeFormat(currentLocales),
+    [currentLocales]
+  );
 
   const stayAligned = tracker.stayAligned;
   if (!stayAligned) {

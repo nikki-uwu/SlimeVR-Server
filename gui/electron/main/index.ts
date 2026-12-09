@@ -65,6 +65,69 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let mainWindowHidden = false;
+let lastSentWindowHidden: boolean | null = null;
+
+const MAX_PENDING_SERVER_LOGS = 200;
+const pendingServerLogs: ServerStatusEvent[] = [];
+let droppedServerLogs = 0;
+
+const isMainWindowHidden = () =>
+  !mainWindow || mainWindow.isDestroyed() || mainWindowHidden;
+
+const canSendServerLogs = () =>
+  !isMainWindowHidden() &&
+  !!mainWindow &&
+  !mainWindow.isDestroyed() &&
+  !mainWindow.webContents.isDestroyed() &&
+  !mainWindow.webContents.isLoadingMainFrame();
+
+const emitWindowVisibility = (hidden: boolean) => {
+  if (lastSentWindowHidden === hidden) return;
+  lastSentWindowHidden = hidden;
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed()
+  ) {
+    mainWindow.webContents.send(IPC_CHANNELS.WINDOW_VISIBILITY, hidden);
+  }
+};
+
+const flushPendingServerLogs = () => {
+  if (!canSendServerLogs() || !mainWindow) {
+    return;
+  }
+  if (droppedServerLogs > 0) {
+    mainWindow.webContents.send(IPC_CHANNELS.SERVER_STATUS, {
+      type: 'other',
+      message: `Skipped ${droppedServerLogs} server log chunks while minimized/hidden (see logs folder for full output).`,
+    } satisfies ServerStatusEvent);
+    droppedServerLogs = 0;
+  }
+  if (pendingServerLogs.length === 0) return;
+  const queued = pendingServerLogs.splice(0, pendingServerLogs.length);
+  for (const ev of queued) {
+    if (!canSendServerLogs() || !mainWindow) {
+      break;
+    }
+    mainWindow.webContents.send(IPC_CHANNELS.SERVER_STATUS, ev);
+  }
+};
+
+const sendServerStatus = (event: ServerStatusEvent) => {
+  if (!canSendServerLogs() || !mainWindow) {
+    if (pendingServerLogs.length >= MAX_PENDING_SERVER_LOGS) {
+      pendingServerLogs.shift();
+      droppedServerLogs++;
+    }
+    pendingServerLogs.push(event);
+    return;
+  }
+  flushPendingServerLogs();
+  mainWindow.webContents.send(IPC_CHANNELS.SERVER_STATUS, event);
+};
 
 handleIpc(IPC_CHANNELS.GH_FETCH, async (e, options) => {
   if (options.type === 'fw-releases') {
@@ -201,6 +264,10 @@ handleIpc(IPC_CHANNELS.IS_STEAM, () => {
   return options.steam;
 });
 
+handleIpc(IPC_CHANNELS.IS_WINDOW_HIDDEN, () => {
+  return isMainWindowHidden();
+});
+
 const defaultWindowState: {
   width: number;
   height: number;
@@ -279,6 +346,9 @@ function createWindow() {
     },
   });
 
+  mainWindowHidden = false;
+  lastSentWindowHidden = null;
+
   if (process.env.ELECTRON_RENDERER_URL) {
     mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
     mainWindow.webContents.openDevTools();
@@ -288,6 +358,8 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    mainWindowHidden = true;
+    lastSentWindowHidden = null;
   });
 
   handleIpc('window-actions', (e, action) => {
@@ -312,20 +384,24 @@ function createWindow() {
   handleIpc('open-dialog', (e, options) => dialog.showOpenDialog(options));
   handleIpc('save-dialog', (e, options) => dialog.showSaveDialog(options));
 
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+  }
+  const showMainWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+  };
   const icon = nativeImage.createFromPath(
     getPlatform() === 'macos' ? appleTrayIcon : trayIcon
   );
-  const tray = new Tray(icon);
+  tray = new Tray(icon);
   tray.setToolTip('SlimeVR');
-  tray.on('click', () => {
-    mainWindow?.show();
-  });
+  tray.on('click', showMainWindow);
   const contextMenu = Menu.buildFromTemplate([
     {
       label: 'Show',
-      click: () => {
-        mainWindow?.show();
-      },
+      click: showMainWindow,
     },
     {
       label: 'Hide',
@@ -350,10 +426,48 @@ function createWindow() {
     }
   };
 
+  const syncWindowVisibility = () => {
+    const hidden =
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      mainWindow.isMinimized() ||
+      !mainWindow.isVisible();
+    mainWindowHidden = hidden;
+    emitWindowVisibility(hidden);
+    if (!hidden) flushPendingServerLogs();
+  };
+
   mainWindow.on('move', updateWindowState);
   mainWindow.on('resize', updateWindowState);
-  mainWindow.on('minimize', updateWindowState);
-  mainWindow.on('maximize', updateWindowState);
+  mainWindow.on('minimize', () => {
+    updateWindowState();
+    mainWindowHidden = true;
+    emitWindowVisibility(true);
+  });
+  mainWindow.on('hide', () => {
+    mainWindowHidden = true;
+    emitWindowVisibility(true);
+  });
+  mainWindow.on('restore', syncWindowVisibility);
+  mainWindow.on('show', syncWindowVisibility);
+  mainWindow.on('maximize', () => {
+    updateWindowState();
+    syncWindowVisibility();
+  });
+  mainWindow.on('focus', () => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+    // On Wayland, focus with isVisible() guarantees the window is unhidden even if restore never fired.
+    mainWindowHidden = false;
+    emitWindowVisibility(false);
+    flushPendingServerLogs();
+  });
+  mainWindow.webContents.on('did-finish-load', () => {
+    lastSentWindowHidden = null;
+    syncWindowVisibility();
+  });
+  mainWindow.webContents.on('did-stop-loading', () => {
+    flushPendingServerLogs();
+  });
 
   mainWindow.webContents.on('context-menu', (event, params) => {
     const menu = new Menu();
@@ -440,18 +554,12 @@ const spawnServer = async () => {
         : undefined,
   });
 
-  const sendToWindow = (event: ServerStatusEvent) => {
-    if (mainWindow && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send(IPC_CHANNELS.SERVER_STATUS, event);
-    }
-  };
-
   serverProcess.stdout?.on('data', (message) => {
-    sendToWindow({ message: message.toString(), type: 'stdout' });
+    sendServerStatus({ message: message.toString(), type: 'stdout' });
   });
 
   serverProcess.stderr?.on('data', (message) => {
-    sendToWindow({ message: message.toString(), type: 'stderr' });
+    sendServerStatus({ message: message.toString(), type: 'stderr' });
   });
 
   serverProcess.on('error', (err) => {
@@ -521,6 +629,12 @@ app.whenReady().then(async () => {
     await stores.cache.save();
     // SHARK: Disabled Discord presence (commented out)
     // discordPresence.destroy();
+    pendingServerLogs.length = 0;
+    droppedServerLogs = 0;
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy();
+    }
+    tray = null;
     await saveWindowState();
     await closeLogger();
     app.exit(0);

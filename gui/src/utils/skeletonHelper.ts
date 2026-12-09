@@ -23,6 +23,7 @@ export class BasedSkeletonHelper extends LineSegments2 {
   root: Object3D;
   bones: Bone[];
   private vertexBuffer: Float32Array;
+  private bonesDirty = true;
   readonly type = 'SkeletonHelper';
 
   get resolution() {
@@ -96,41 +97,49 @@ export class BasedSkeletonHelper extends LineSegments2 {
     this.frustumCulled = false;
   }
 
+  markBonesDirty() {
+    this.bonesDirty = true;
+  }
+
   updateMatrixWorld(force: boolean) {
-    const bones = this.bones;
-    const startAttr = this.geometry.getAttribute('instanceStart') as
-      | InterleavedBufferAttribute
-      | undefined;
-    const buf =
-      startAttr?.data?.array instanceof Float32Array
-        ? startAttr.data.array
-        : this.vertexBuffer;
-    let offset = 0;
+    if (this.bonesDirty) {
+      this.bonesDirty = false;
+      this.root.updateMatrixWorld(true);
+      const bones = this.bones;
+      const startAttr = this.geometry.getAttribute('instanceStart') as
+        | InterleavedBufferAttribute
+        | undefined;
+      const buf =
+        startAttr?.data?.array instanceof Float32Array
+          ? startAttr.data.array
+          : this.vertexBuffer;
+      let offset = 0;
 
-    _matrixWorldInv.copy(this.root.matrixWorld).invert();
+      _matrixWorldInv.copy(this.root.matrixWorld).invert();
 
-    for (let i = 0; i < bones.length; i++) {
-      const bone = bones[i];
+      for (let i = 0; i < bones.length; i++) {
+        const bone = bones[i];
 
-      if (bone.parent && (bone.parent as Bone).isBone) {
-        _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.parent.matrixWorld);
-        _vector.setFromMatrixPosition(_boneMatrix);
-        buf[offset++] = _vector.x;
-        buf[offset++] = _vector.y;
-        buf[offset++] = _vector.z;
+        if (bone.parent && (bone.parent as Bone).isBone) {
+          _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.parent.matrixWorld);
+          _vector.setFromMatrixPosition(_boneMatrix);
+          buf[offset++] = _vector.x;
+          buf[offset++] = _vector.y;
+          buf[offset++] = _vector.z;
 
-        _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.matrixWorld);
-        _vector.setFromMatrixPosition(_boneMatrix);
-        buf[offset++] = _vector.x;
-        buf[offset++] = _vector.y;
-        buf[offset++] = _vector.z;
+          _boneMatrix.multiplyMatrices(_matrixWorldInv, bone.matrixWorld);
+          _vector.setFromMatrixPosition(_boneMatrix);
+          buf[offset++] = _vector.x;
+          buf[offset++] = _vector.y;
+          buf[offset++] = _vector.z;
+        }
       }
-    }
 
-    // SHARK: Update existing InterleavedBuffer in-place to prevent per-frame
-    // WebGLBuffer creation / orphan leaks inside LineSegmentsGeometry.setPositions().
-    if (startAttr?.data) {
-      startAttr.data.needsUpdate = true;
+      // SHARK: Update existing InterleavedBuffer in-place only when bones changed
+      // to prevent per-frame WebGLBuffer leaks and redundant GPU uploads.
+      if (startAttr?.data) {
+        startAttr.data.needsUpdate = true;
+      }
     }
 
     super.updateMatrixWorld(force);

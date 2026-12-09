@@ -1,5 +1,6 @@
 import { atom, useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useCallback, useEffect } from 'react';
+import { isWindowHidden, subscribeWindowVisibility } from '@/utils/window-visibility';
 
 export const IK_SIDEBAND_BASE_URL = 'http://127.0.0.1:21111';
 
@@ -435,7 +436,7 @@ function startStream() {
     listeners.size === 0 ||
     eventSource !== null ||
     probeAbort !== null ||
-    (typeof document !== 'undefined' && document.hidden)
+    isWindowHidden()
   ) {
     return;
   }
@@ -607,10 +608,9 @@ export async function fetchSupportSummary(): Promise<string> {
   }
 }
 
-let visibilityListenerBound = false;
-function handleVisibilityChange() {
-  if (typeof document === 'undefined') return;
-  if (document.hidden) {
+let unsubVisibility: (() => void) | null = null;
+function handleVisibilityChange(hidden: boolean) {
+  if (hidden) {
     stopStream();
   } else if (listeners.size > 0) {
     startStream();
@@ -629,9 +629,8 @@ export function useSmartTrackingSubscription() {
       setError(err);
     };
     listeners.add(listener);
-    if (!visibilityListenerBound && typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-      visibilityListenerBound = true;
+    if (!unsubVisibility) {
+      unsubVisibility = subscribeWindowVisibility(handleVisibilityChange);
     }
     // Sync immediately with any cached snapshot
     if (currentSnap || currentAvailable || currentError) {
@@ -642,9 +641,9 @@ export function useSmartTrackingSubscription() {
       listeners.delete(listener);
       if (listeners.size === 0) {
         stopStream();
-        if (visibilityListenerBound && typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', handleVisibilityChange);
-          visibilityListenerBound = false;
+        if (unsubVisibility) {
+          unsubVisibility();
+          unsubVisibility = null;
         }
       }
     };

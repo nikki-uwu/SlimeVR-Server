@@ -40,6 +40,8 @@ export type DiscordPresence =
 
 export interface IElectronAPI {
   onServerStatus: (cb: (data: ServerStatusEvent) => void) => () => void;
+  onWindowVisibility: (cb: (hidden: boolean) => void) => () => void;
+  isWindowHidden: () => Promise<boolean>;
   openUrl: (url: string) => Promise<void>;
   osStats: () => Promise<OSStats>;
   openLogsFolder: () => Promise<void>;

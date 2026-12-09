@@ -1,18 +1,11 @@
 import { Typography } from './commons/Typography';
 import classNames from 'classnames';
 import { ResetType } from 'solarxr-protocol';
-import {
-  BODY_PARTS_GROUPS,
-  MountingResetGroup,
-  ResetBtnStatus,
-  useReset,
-  UseResetOptions,
-} from '@/hooks/reset';
+import { ResetBtnStatus, useReset, UseResetOptions } from '@/hooks/reset';
 import { Tooltip } from './commons/Tooltip';
 import { useAtomValue } from 'jotai';
-import { assignedTrackersAtom } from '@/store/app-store';
+import { fingerAssignedTrackers } from '@/store/app-store';
 import { useBreakpoint } from '@/hooks/breakpoint';
-import { useMemo } from 'react';
 import { ResetButtonIcon } from './home/ResetButton';
 
 const MAINBUTTON_CLASSES = ({ disabled }: { disabled: boolean }) =>
@@ -143,30 +136,8 @@ function BasicResetButton(options: UseResetOptions & { customName?: string }) {
 }
 
 export function Toolbar() {
-  const assignedTrackers = useAtomValue(assignedTrackersAtom);
-
-  const { visibleGroups, groupVisibility } = useMemo(() => {
-    const groupVisibility = Object.keys(BODY_PARTS_GROUPS)
-      .filter((k) => ['fingers'].includes(k))
-      .reduce(
-        (curr, key) => {
-          const group = key as MountingResetGroup;
-          curr[group] = assignedTrackers.some(
-            ({ tracker }) =>
-              tracker.info?.bodyPart &&
-              BODY_PARTS_GROUPS[group].includes(tracker.info?.bodyPart)
-          );
-
-          return curr;
-        },
-        {} as Record<MountingResetGroup, boolean>
-      );
-
-    return {
-      groupVisibility,
-      visibleGroups: Object.values(groupVisibility).filter((v) => v).length,
-    };
-  }, [assignedTrackers]);
+  const hasFingerTrackers = useAtomValue(fingerAssignedTrackers);
+  const visibleGroups = hasFingerTrackers ? 1 : 0;
 
   return (
     <>
@@ -200,7 +171,7 @@ export function Toolbar() {
                 group={'feet'}
                 customName="toolbar-mounting_calibration-feet"
               />
-              {groupVisibility['fingers'] && (
+              {hasFingerTrackers && (
                 <BasicResetButton
                   type={ResetType.Mounting}
                   group={'fingers'}

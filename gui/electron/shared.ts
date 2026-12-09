@@ -21,6 +21,8 @@ export const IPC_CHANNELS = {
   GH_FETCH: 'gh-fetch',
   DISCORD_PRESENCE: 'discord-presence',
   IS_STEAM: 'is-steam',
+  WINDOW_VISIBILITY: 'window-visibility',
+  IS_WINDOW_HIDDEN: 'is-window-hidden',
 } as const;
 
 export interface IpcInvokeMap {
@@ -50,4 +52,5 @@ export interface IpcInvokeMap {
   ) => Promise<GHReturn[T['type']]>;
   [IPC_CHANNELS.DISCORD_PRESENCE]: (options: DiscordPresence) => void;
   [IPC_CHANNELS.IS_STEAM]: () => boolean;
+  [IPC_CHANNELS.IS_WINDOW_HIDDEN]: () => boolean;
 }

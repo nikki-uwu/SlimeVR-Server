@@ -24,6 +24,7 @@ import { datafeedAtom, pushBonesFrame } from '@/store/app-store';
 import { getSentryOrCompute, updateSentryContext } from '@/utils/sentry';
 import { fetchCurrentFirmwareRelease, FirmwareRelease } from './firmware-update';
 import { DEFAULT_LOCALE, LangContext } from '@/i18n/config';
+import { isWindowHidden, subscribeWindowVisibility } from '@/utils/window-visibility';
 
 const isSteam = window.electronAPI ? await window.electronAPI.isSteam() : false;
 
@@ -44,7 +45,7 @@ export interface AppContext {
 
 function getInitialActivityMode(): WindowActivityMode {
   if (typeof document === 'undefined') return 'active';
-  if (document.hidden) return 'hidden';
+  if (isWindowHidden()) return 'hidden';
   return document.hasFocus() ? 'active' : 'background';
 }
 
@@ -76,7 +77,7 @@ export function useProvideAppContext(): AppContext {
     let focused = typeof document !== 'undefined' ? document.hasFocus() : true;
 
     const recompute = () => {
-      if (document.hidden) {
+      if (isWindowHidden()) {
         hovered = false;
         pendingDatafeedRef.current = null;
         if (rafFlushIdRef.current !== null) {
@@ -91,7 +92,7 @@ export function useProvideAppContext(): AppContext {
       }
     };
 
-    const onVisibility = () => recompute();
+    const unsubVisibility = subscribeWindowVisibility(() => recompute());
     const onFocus = () => {
       focused = true;
       recompute();
@@ -113,13 +114,13 @@ export function useProvideAppContext(): AppContext {
       }
     };
 
-    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
     document.documentElement.addEventListener('pointerenter', onPointerEnter);
     document.documentElement.addEventListener('pointerleave', onPointerLeave);
+    recompute();
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      unsubVisibility();
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
       document.documentElement.removeEventListener('pointerenter', onPointerEnter);

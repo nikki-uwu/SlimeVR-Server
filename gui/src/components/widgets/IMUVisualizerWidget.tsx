@@ -10,12 +10,15 @@ import {
   Color,
   DoubleSide,
   Group,
+  Material,
   Mesh,
   MeshBasicMaterial,
+  Object3D,
   PerspectiveCamera,
   PlaneGeometry,
   Scene,
   SpotLight,
+  Texture,
   Vector3,
   WebGLRenderer,
 } from 'three';
@@ -23,13 +26,43 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader';
 import { Button } from '@/components/commons/Button';
 import { QuatObject } from '@/maths/quaternion';
 import { useLocalization } from '@fluent/react';
-import { Vector3Object, Vector3FromVec3fT } from '@/maths/vector3';
+import { Vector3Object } from '@/maths/vector3';
 import { ErrorBoundary } from 'react-error-boundary';
 import { StayAlignedInfo } from '@/components/stay-aligned/StayAlignedInfo';
+import {
+  isWindowHidden,
+  subscribeWindowVisibility,
+} from '@/utils/window-visibility';
 
 const GROUND_COLOR = '#4444aa';
 const MODEL_SCALE = 6.5;
 const CANVAS_HEIGHT = 200;
+const ACTIVE_FRAMERATE = 61;
+const BACKGROUND_FRAMERATE = 15;
+
+function disposeMaterial(material: Material) {
+  for (const value of Object.values(material)) {
+    if (value instanceof Texture) {
+      value.dispose();
+    }
+  }
+  material.dispose();
+}
+
+function disposeObject3D(root: Object3D) {
+  root.traverse((obj) => {
+    const meshLike = obj as {
+      geometry?: { dispose?: () => void };
+      material?: Material | Material[];
+    };
+    meshLike.geometry?.dispose?.();
+    if (Array.isArray(meshLike.material)) {
+      meshLike.material.forEach(disposeMaterial);
+    } else if (meshLike.material) {
+      disposeMaterial(meshLike.material);
+    }
+  });
+}
 
 // Three.js context - isolated from React
 type IMUVisualizerContext = {
@@ -39,7 +72,6 @@ type IMUVisualizerContext = {
   trackerGroup: Group;
   accelArrow: ArrowHelper;
   magArrow: ArrowHelper;
-  animationId: number | null;
   update: (quat: QuatObject, vec: Vector3Object, mag: Vector3Object) => void;
   dispose: () => void;
 };
@@ -74,11 +106,19 @@ async function initializeIMUVisualizer(
   scene.add(trackerGroup);
 
   const loader = new GLTFLoader();
-  const gltf = await loader.loadAsync(modelPath);
+  let gltfScene: Object3D | null = null;
+  try {
+    const gltf = await loader.loadAsync(modelPath);
+    gltfScene = gltf.scene;
+  } catch (err) {
+    renderer.dispose();
+    scene.clear();
+    throw err;
+  }
   const modelGroup = new Group();
   modelGroup.scale.setScalar(MODEL_SCALE);
   modelGroup.rotation.x = Math.PI / 2;
-  modelGroup.add(gltf.scene);
+  modelGroup.add(gltfScene);
   trackerGroup.add(modelGroup);
 
   const axesHelper = new AxesHelper(10);
@@ -113,46 +153,198 @@ async function initializeIMUVisualizer(
   ground.rotation.x = -Math.PI / 2;
   scene.add(ground);
 
+  // Reusable scratch vectors to avoid per-packet allocations
+  const _accelVec = new Vector3();
+  const _magVec = new Vector3();
+  const _magPos = new Vector3();
+
   let animationId: number | null = null;
-  const animate = () => {
-    animationId = requestAnimationFrame(animate);
-    renderer.render(scene, camera);
+  let throttleTimerId: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let contextLost = false;
+  let dirty = true;
+  let lastRenderTime = 0;
+  let focused = typeof document !== 'undefined' ? document.hasFocus() : true;
+  let hovered = false;
+  let frameInterval =
+    1000 / (focused || hovered ? ACTIVE_FRAMERATE : BACKGROUND_FRAMERATE);
+
+  const cancelScheduled = () => {
+    if (animationId !== null) {
+      cancelAnimationFrame(animationId);
+      animationId = null;
+    }
+    if (throttleTimerId !== null) {
+      clearTimeout(throttleTimerId);
+      throttleTimerId = null;
+    }
   };
-  animate();
+
+  const renderFrame = () => {
+    animationId = null;
+    if (disposed || contextLost || isWindowHidden()) return;
+    const now = performance.now();
+    const elapsed = now - lastRenderTime;
+    const minInterval =
+      frameInterval <= 20 ? frameInterval - 1.5 : frameInterval;
+    if (lastRenderTime > 0 && elapsed < minInterval) {
+      const remaining = frameInterval - elapsed;
+      if (remaining > 8) {
+        throttleTimerId = setTimeout(
+          () => {
+            throttleTimerId = null;
+            scheduleRender();
+          },
+          Math.floor(remaining - 4)
+        );
+      } else {
+        animationId = requestAnimationFrame(renderFrame);
+      }
+      return;
+    }
+    dirty = false;
+    lastRenderTime =
+      lastRenderTime > 0 &&
+      elapsed >= frameInterval &&
+      elapsed <= frameInterval * 2
+        ? now - (elapsed % frameInterval)
+        : now;
+    renderer.render(scene, camera);
+    if (dirty) {
+      scheduleRender();
+    }
+  };
+
+  const scheduleRender = () => {
+    if (disposed || contextLost || isWindowHidden()) {
+      cancelScheduled();
+      return;
+    }
+    if (!dirty || animationId !== null || throttleTimerId !== null) return;
+    const elapsed = performance.now() - lastRenderTime;
+    if (elapsed >= frameInterval || frameInterval <= 20) {
+      animationId = requestAnimationFrame(renderFrame);
+    } else {
+      const waitMs = Math.max(1, Math.ceil(frameInterval - elapsed));
+      throttleTimerId = setTimeout(() => {
+        throttleTimerId = null;
+        if (
+          !disposed &&
+          !contextLost &&
+          !isWindowHidden() &&
+          dirty &&
+          animationId === null
+        ) {
+          animationId = requestAnimationFrame(renderFrame);
+        }
+      }, waitMs);
+    }
+  };
+
+  const syncActivity = () => {
+    if (isWindowHidden()) {
+      hovered = false;
+      cancelScheduled();
+      return;
+    }
+    frameInterval =
+      1000 / (focused || hovered ? ACTIVE_FRAMERATE : BACKGROUND_FRAMERATE);
+    if (throttleTimerId !== null) {
+      clearTimeout(throttleTimerId);
+      throttleTimerId = null;
+    }
+    dirty = true;
+    scheduleRender();
+  };
+
+  const onFocus = () => {
+    focused = true;
+    syncActivity();
+  };
+  const onBlur = () => {
+    focused = false;
+    syncActivity();
+  };
+  const onEnter = () => {
+    hovered = true;
+    syncActivity();
+  };
+  const onLeave = () => {
+    hovered = false;
+    syncActivity();
+  };
+  const onContextLost = (event: Event) => {
+    event.preventDefault();
+    contextLost = true;
+    cancelScheduled();
+  };
+  const onContextRestored = () => {
+    contextLost = false;
+    lastRenderTime = 0;
+    dirty = true;
+    scheduleRender();
+  };
+
+  const unsubVisibility = subscribeWindowVisibility(() => syncActivity());
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('blur', onBlur);
+  canvas.addEventListener('mouseenter', onEnter);
+  canvas.addEventListener('mouseleave', onLeave);
+  canvas.addEventListener('webglcontextlost', onContextLost);
+  canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+  scheduleRender();
 
   const update = (quat: QuatObject, vec: Vector3Object, mag: Vector3Object) => {
     trackerGroup.quaternion.set(quat.x, quat.y, quat.z, quat.w);
 
-    const accelVec = Vector3FromVec3fT(vec);
-    const accelLength = accelVec.length();
+    _accelVec.set(vec.x, vec.y, vec.z);
+    const accelLength = _accelVec.length();
     if (accelLength > 0) {
-      accelArrow.setDirection(accelVec.normalize());
+      accelArrow.setDirection(_accelVec.divideScalar(accelLength));
       accelArrow.setLength(Math.sqrt(accelLength) * 2);
     }
 
-    const magVec = Vector3FromVec3fT(mag);
-    const magLen = magVec.length();
+    _magVec.set(mag.x, mag.y, mag.z);
+    const magLen = _magVec.length();
     const magMag = Math.sqrt(magLen / 100);
     if (magLen > 0) {
       if (magArrow.parent === null) scene.add(magArrow);
 
-      const magDir = magVec.clone().normalize();
-      magArrow.position.copy(magDir.clone().multiplyScalar(-magMag));
-      magArrow.setDirection(magDir);
+      _magVec.divideScalar(magLen);
+      _magPos.copy(_magVec).multiplyScalar(-magMag);
+      magArrow.position.copy(_magPos);
+      magArrow.setDirection(_magVec);
       magArrow.setLength(2 * magMag);
     } else {
       magArrow.removeFromParent();
     }
+
+    dirty = true;
+    scheduleRender();
   };
 
   const dispose = () => {
-    if (animationId !== null) {
-      cancelAnimationFrame(animationId);
+    disposed = true;
+    cancelScheduled();
+    unsubVisibility();
+    window.removeEventListener('focus', onFocus);
+    window.removeEventListener('blur', onBlur);
+    canvas.removeEventListener('mouseenter', onEnter);
+    canvas.removeEventListener('mouseleave', onLeave);
+    canvas.removeEventListener('webglcontextlost', onContextLost);
+    canvas.removeEventListener('webglcontextrestored', onContextRestored);
+    if (gltfScene) {
+      disposeObject3D(gltfScene);
+      gltfScene = null;
     }
-    renderer.dispose();
+    axesHelper.dispose();
+    accelArrow.dispose();
+    magArrow.dispose();
     groundGeometry.dispose();
     groundMaterial.dispose();
     scene.clear();
+    renderer.dispose();
   };
 
   return {
@@ -162,7 +354,6 @@ async function initializeIMUVisualizer(
     trackerGroup,
     accelArrow,
     magArrow,
-    animationId,
     update,
     dispose,
   };
@@ -181,6 +372,8 @@ function IMUVisualizerCanvas({
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const contextRef = useRef<IMUVisualizerContext | null>(null);
+  const latestPropsRef = useRef({ quat, vec, mag });
+  latestPropsRef.current = { quat, vec, mag };
   const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
@@ -192,7 +385,8 @@ function IMUVisualizerCanvas({
       .then((ctx) => {
         if (mounted) {
           contextRef.current = ctx;
-          ctx.update(quat, vec, mag);
+          const latest = latestPropsRef.current;
+          ctx.update(latest.quat, latest.vec, latest.mag);
         } else {
           ctx.dispose();
         }

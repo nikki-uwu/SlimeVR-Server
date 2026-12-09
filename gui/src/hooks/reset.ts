@@ -8,8 +8,12 @@ import {
   RpcMessage,
 } from 'solarxr-protocol';
 import { useWebsocketAPI } from './websocket-api';
-import { useAtomValue } from 'jotai';
-import { assignedTrackersAtom, serverGuardsAtom } from '@/store/app-store';
+import { atom, useAtomValue } from 'jotai';
+import {
+  feetAssignedTrackers,
+  fingerAssignedTrackers,
+  serverGuardsAtom,
+} from '@/store/app-store';
 import { FEET_BODY_PARTS, FINGER_BODY_PARTS } from './body-parts';
 import { useLocaleConfig } from '@/i18n/config';
 import * as Sentry from '@sentry/react';
@@ -26,6 +30,8 @@ export const BODY_PARTS_GROUPS: Record<MountingResetGroup, BodyPart[]> = {
   feet: FEET_BODY_PARTS,
   fingers: FINGER_BODY_PARTS,
 };
+
+const alwaysTrueAtom = atom(true);
 
 export function useReset(
   options: UseResetOptions,
@@ -125,18 +131,18 @@ export function useReset(
     }
   }, [options.type]);
 
+  const groupAssignedAtom =
+    options.type === ResetType.Mounting && options.group === 'feet'
+      ? feetAssignedTrackers
+      : options.type === ResetType.Mounting && options.group === 'fingers'
+        ? fingerAssignedTrackers
+        : alwaysTrueAtom;
+  const hasGroupTrackers = useAtomValue(groupAssignedAtom);
+
   let disabled = status === 'counting';
   let error = null;
   if (options.type === ResetType.Mounting && options.group !== 'default') {
-    const assignedTrackers = useAtomValue(assignedTrackersAtom);
-
-    if (
-      !assignedTrackers.some(
-        ({ tracker }) =>
-          tracker.info?.bodyPart &&
-          BODY_PARTS_GROUPS[options.group].includes(tracker.info?.bodyPart)
-      )
-    ) {
+    if (!hasGroupTrackers) {
       disabled = true;
       error = `reset-error-no_${options.group}_tracker`;
     }

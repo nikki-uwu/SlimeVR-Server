@@ -464,7 +464,7 @@ export function SmartTrackingBar() {
             )}
           >
             {recorder.recording ? (
-              <span className="w-2 h-2 rounded-full bg-status-critical animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-status-critical" />
             ) : (
               <span className="fill-current flex items-center">
                 <RecordIcon width={12} />

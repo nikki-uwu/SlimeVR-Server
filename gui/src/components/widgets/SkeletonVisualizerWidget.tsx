@@ -35,7 +35,11 @@ import { useLocalization } from '@fluent/react';
 import { ErrorBoundary } from 'react-error-boundary';
 import { Typography } from '@/components/commons/Typography';
 import { useAtomValue } from 'jotai';
-import { subscribeBonesFrame } from '@/store/app-store';
+import { getLatestBonesFrame, subscribeBonesFrame } from '@/store/app-store';
+import {
+  isWindowHidden,
+  subscribeWindowVisibility,
+} from '@/utils/window-visibility';
 import {
   showLearnedTrackersAtom,
   smartTrackingStatusAtom,
@@ -90,8 +94,7 @@ function initializePreview(
 ) {
   let lastRenderTimeRef = 0;
   let frameInterval = 1000 / TARGET_FRAMERATE;
-  let renderingPaused =
-    typeof document !== 'undefined' ? document.hidden : false;
+  let renderingPaused = isWindowHidden();
 
   const views: SkeletonPreviewView[] = [];
 
@@ -179,6 +182,8 @@ function initializePreview(
   const _boneAnchor = new Vector3();
   const _boneQuat = new Quaternion();
   const _pcbQuat = new Quaternion();
+  const _prevCamPos = new Vector3();
+  const _prevCamQuat = new Quaternion();
 
   let latestBones: Map<BodyPart, BoneT> = new Map();
   let latestTrackerVisuals: TrackerVisualView[] = [];
@@ -316,6 +321,7 @@ function initializePreview(
     const yawReset = new Quaternion(vec.x, vec.y, vec.z, quat.w).normalize();
 
     skeletonGroup.rotation.setFromQuaternion(yawReset);
+    markDirty();
   };
 
   const computeUserHeight = (bones: Map<BodyPart, BoneT>) => {
@@ -342,60 +348,157 @@ function initializePreview(
     return (yLength as BoneT[]).reduce((prev, cur) => prev + cur.boneLength, 0);
   };
 
-  const render = (delta: number) => {
+  const render = (delta: number): boolean => {
+    let keepAnimating = false;
     views.forEach((v) => {
-      if (v.hidden || !renderer) return;
+      if (!renderer) return;
+      v.tween.update();
+      if (v.hidden) return;
+      _prevCamPos.copy(v.camera.position);
+      _prevCamQuat.copy(v.camera.quaternion);
       v.controls.update(delta);
+      if (
+        v.camera.position.distanceToSquared(_prevCamPos) > 1e-10 ||
+        Math.abs(v.camera.quaternion.dot(_prevCamQuat)) < 1 - 1e-8
+      ) {
+        keepAnimating = true;
+      }
 
       const left = Math.floor(resolution.x * v.left);
       const bottom = Math.floor(resolution.y * v.bottom);
       const width = Math.floor(resolution.x * v.width);
       const height = Math.floor(resolution.y * v.height);
+      if (width < 1 || height < 1) return;
 
       renderer.setViewport(left, bottom, width, height);
       renderer.setScissor(left, bottom, width, height);
       renderer.setScissorTest(true);
-
-      v.tween.update();
 
       v.camera.aspect = width / height;
       v.camera.updateProjectionMatrix();
 
       renderer.render(scene, v.camera);
     });
+    return keepAnimating;
   };
 
   let animationFrameId: number | null = null;
+  let throttleTimerId: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
-  const animate = (currentTime: number) => {
-    animationFrameId = null;
-    if (destroyed || document.hidden || renderingPaused) return;
-    animationFrameId = requestAnimationFrame(animate);
+  let contextLost = false;
+  let dirty = true;
+  let activeTweens = 0;
+  let controlsInteracting = false;
+  const cleanupCallbacks: (() => void)[] = [];
 
-    if (resolution.x < 2 || resolution.y < 2) return;
-    const now = performance.now();
-    const elapsed = now - lastRenderTimeRef;
-    if (elapsed < frameInterval) return;
-    render(currentTime);
-    lastRenderTimeRef = now - (elapsed % frameInterval);
+  const cancelScheduledFrame = () => {
+    if (animationFrameId !== null) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = null;
+    }
+    if (throttleTimerId !== null) {
+      clearTimeout(throttleTimerId);
+      throttleTimerId = null;
+    }
   };
 
-  const ensureAnimationRunning = () => {
-    if (
-      destroyed ||
-      renderingPaused ||
-      document.hidden ||
-      animationFrameId !== null
-    ) {
+  const canRender = () =>
+    !destroyed &&
+    !contextLost &&
+    !renderingPaused &&
+    !isWindowHidden() &&
+    resolution.x >= 2 &&
+    resolution.y >= 2;
+
+  const scheduleRender = () => {
+    if (!canRender()) {
+      cancelScheduledFrame();
       return;
     }
-    animationFrameId = requestAnimationFrame(animate);
+    if (!dirty && activeTweens === 0 && !controlsInteracting) return;
+    if (animationFrameId !== null || throttleTimerId !== null) return;
+
+    const now = performance.now();
+    const elapsed = now - lastRenderTimeRef;
+    if (elapsed >= frameInterval || frameInterval <= 20) {
+      animationFrameId = requestAnimationFrame(animate);
+    } else {
+      const waitMs = Math.max(1, Math.ceil(frameInterval - elapsed));
+      throttleTimerId = setTimeout(() => {
+        throttleTimerId = null;
+        if (
+          canRender() &&
+          (dirty || activeTweens > 0 || controlsInteracting) &&
+          animationFrameId === null
+        ) {
+          animationFrameId = requestAnimationFrame(animate);
+        }
+      }, waitMs);
+    }
   };
 
-  ensureAnimationRunning();
+  const markDirty = () => {
+    dirty = true;
+    scheduleRender();
+  };
+
+  const animate = (currentTime: number) => {
+    animationFrameId = null;
+    if (!canRender()) return;
+
+    const now = performance.now();
+    const elapsed = now - lastRenderTimeRef;
+    const minInterval =
+      frameInterval <= 20 ? frameInterval - 1.5 : frameInterval;
+    if (lastRenderTimeRef > 0 && elapsed < minInterval) {
+      const remaining = frameInterval - elapsed;
+      if (remaining > 8) {
+        throttleTimerId = setTimeout(
+          () => {
+            throttleTimerId = null;
+            scheduleRender();
+          },
+          Math.floor(remaining - 4)
+        );
+      } else {
+        animationFrameId = requestAnimationFrame(animate);
+      }
+      return;
+    }
+
+    dirty = false;
+    const keepAnimating = render(currentTime);
+    lastRenderTimeRef =
+      lastRenderTimeRef > 0 &&
+      elapsed >= frameInterval &&
+      elapsed <= frameInterval * 2
+        ? now - (elapsed % frameInterval)
+        : now;
+    if (keepAnimating || dirty || activeTweens > 0 || controlsInteracting) {
+      scheduleRender();
+    }
+  };
+
+  const onContextLost = (event: Event) => {
+    event.preventDefault();
+    contextLost = true;
+    cancelScheduledFrame();
+  };
+  const onContextRestored = () => {
+    contextLost = false;
+    skeletonHelper.markBonesDirty();
+    tetherAttr.needsUpdate = true;
+    lastRenderTimeRef = 0;
+    markDirty();
+  };
+  canvas.addEventListener('webglcontextlost', onContextLost);
+  canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+  scheduleRender();
 
   // Make sure orbit controls works only on the current view
   const onPointerMove = (event: PointerEvent) => {
+    if (resolution.x < 1 || resolution.y < 1) return;
     const x = event.offsetX / resolution.x;
     const y = 1 - event.offsetY / resolution.y;
     views.forEach((v) => {
@@ -417,22 +520,30 @@ function initializePreview(
     resize: (width: number, height: number) => {
       resolution.set(width, height);
       skeletonHelper.resolution.copy(resolution);
-      if (!renderer) return;
-      renderer.setSize(width, height);
+      if (renderer) {
+        renderer.setSize(width, height);
+      }
+      if (width < 2 || height < 2) {
+        cancelScheduledFrame();
+      } else {
+        markDirty();
+      }
     },
     setFrameInterval: (interval: number) => {
       frameInterval = interval;
+      if (throttleTimerId !== null) {
+        clearTimeout(throttleTimerId);
+        throttleTimerId = null;
+        scheduleRender();
+      }
     },
     setPaused: (paused: boolean) => {
       renderingPaused = paused;
       if (paused) {
-        if (animationFrameId !== null) {
-          cancelAnimationFrame(animationFrameId);
-          animationFrameId = null;
-        }
+        cancelScheduledFrame();
       } else {
         lastRenderTimeRef = 0;
-        ensureAnimationRunning();
+        markDirty();
       }
     },
     rebuildSkeleton,
@@ -441,6 +552,7 @@ function initializePreview(
       skeleton.forEach(
         (bone) => bone instanceof BoneKind && bone.updateData(bones)
       );
+      skeletonHelper.markBonesDirty();
       const newHeight = computeUserHeight(bones);
       if (newHeight !== heightOffset) {
         heightOffset = newHeight;
@@ -456,6 +568,7 @@ function initializePreview(
       }
 
       syncTrackerOverlays();
+      markDirty();
     },
     updateTrackerVisuals: (
       visuals: TrackerVisualView[],
@@ -464,15 +577,21 @@ function initializePreview(
       latestTrackerVisuals = visuals;
       showTrackersEnabled = showTrackers;
       syncTrackerOverlays();
+      markDirty();
     },
     destroy: () => {
       destroyed = true;
-      if (animationFrameId !== null) {
-        cancelAnimationFrame(animationFrameId);
-        animationFrameId = null;
-      }
+      cancelScheduledFrame();
       canvas.removeEventListener('pointermove', onPointerMove);
-      views.forEach((v) => v.controls.dispose());
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      cleanupCallbacks.forEach((fn) => fn());
+      cleanupCallbacks.length = 0;
+      views.forEach((v) => {
+        v.tween.stop();
+        v.controls.dispose();
+      });
+      grid.dispose();
       skeletonHelper.dispose();
       trackerBodyGeo.dispose();
       trackerFrontGeo.dispose();
@@ -520,14 +639,23 @@ function initializePreview(
       controls.dampingFactor = 0.2;
       controls.enableDamping = true;
 
-      const tween = new Tween(position)
-        .onUpdate(() => {
-          camera.position.copy(position);
-        })
-        .onStart(() => (frameInterval = 1000 / TARGET_FRAMERATE))
-        .onComplete(() => (frameInterval = 1000 / TARGET_FRAMERATE));
-
-      camera.position.copy(position);
+      const onControlsChange = () => markDirty();
+      const onControlsStart = () => {
+        controlsInteracting = true;
+        markDirty();
+      };
+      const onControlsEnd = () => {
+        controlsInteracting = false;
+        markDirty();
+      };
+      controls.addEventListener('change', onControlsChange);
+      controls.addEventListener('start', onControlsStart);
+      controls.addEventListener('end', onControlsEnd);
+      cleanupCallbacks.push(() => {
+        controls.removeEventListener('change', onControlsChange);
+        controls.removeEventListener('start', onControlsStart);
+        controls.removeEventListener('end', onControlsEnd);
+      });
 
       const view: SkeletonPreviewView = {
         camera,
@@ -536,12 +664,49 @@ function initializePreview(
         width,
         height,
         controls,
-        tween,
+        tween: undefined as unknown as Tween<Vector3>,
         hidden,
         onHeightChange,
       };
 
+      let viewTweenRunning = false;
+      const setTweenRunning = (running: boolean) => {
+        if (viewTweenRunning === running) return;
+        viewTweenRunning = running;
+        activeTweens += running ? 1 : -1;
+        if (running || !view.hidden) {
+          markDirty();
+        }
+      };
+
+      const tween = new Tween(position)
+        .onUpdate(() => {
+          camera.position.copy(position);
+          if (!view.hidden) {
+            markDirty();
+          }
+        })
+        .onStart(() => setTweenRunning(true))
+        .onComplete(() => setTweenRunning(false))
+        .onStop(() => setTweenRunning(false));
+
+      const origStart = tween.start.bind(tween);
+      tween.start = ((time?: number, overrideStartingValues?: boolean) => {
+        const res = origStart(time, overrideStartingValues);
+        if (tween.isPlaying()) {
+          setTweenRunning(true);
+        }
+        return res;
+      }) as typeof tween.start;
+
+      view.tween = tween;
+      camera.position.copy(position);
+
       views.push(view);
+      if (heightOffset !== 0) {
+        view.onHeightChange(view, heightOffset);
+      }
+      markDirty();
 
       return view;
     },
@@ -559,25 +724,40 @@ type PreviewContext = ReturnType<typeof initializePreview>;
 function SkeletonVisualizer({
   onInit,
   disabled = false,
+  paused = false,
 }: {
   onInit: (context: PreviewContext) => void;
   disabled?: boolean;
+  paused?: boolean;
 }) {
   const previewContext = useRef<PreviewContext | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const syncActivityRef = useRef<(() => void) | null>(null);
   useSmartTrackingSubscription();
   const smartStatus = useAtomValue(smartTrackingStatusAtom);
   const showLearnedTrackers = useAtomValue(showLearnedTrackersAtom);
+  const latestTrackerVisualsRef = useRef<TrackerVisualView[]>(
+    smartStatus?.trackerVisuals ?? []
+  );
+  latestTrackerVisualsRef.current = smartStatus?.trackerVisuals ?? [];
+  const showLearnedTrackersRef = useRef(showLearnedTrackers);
+  showLearnedTrackersRef.current = showLearnedTrackers;
+
+  useEffect(() => {
+    syncActivityRef.current?.();
+  }, [paused]);
 
   useEffect(() => {
     const context = previewContext.current;
-    if (!context || disabled || document.hidden) return;
+    if (!context || disabled || paused || isWindowHidden()) return;
     context.updateTrackerVisuals(
       smartStatus?.trackerVisuals ?? [],
       showLearnedTrackers
     );
-  }, [smartStatus?.trackerVisuals, showLearnedTrackers, disabled]);
+  }, [smartStatus?.trackerVisuals, showLearnedTrackers, disabled, paused]);
 
   useLayoutEffect(() => {
     if (disabled) return;
@@ -601,19 +781,18 @@ function SkeletonVisualizer({
     previewContext.current = context;
     context.setFrameInterval(1000 / TARGET_FRAMERATE);
 
-    let focused = document.hasFocus();
-    let hovered = false;
-    const syncActivity = () => {
-      if (document.hidden) {
-        context.setPaused(true);
-        return;
+    const applyBones = (rawBones: BoneT[]) => {
+      fillBoneMap(rawBones);
+      if (boneMap.size === 0) return;
+      if (boneMap.size !== lastBoneCount) {
+        lastBoneCount = boneMap.size;
+        context.rebuildSkeleton(
+          createChildren(boneMap, BoneKind.root),
+          boneMap
+        );
       }
-      context.setFrameInterval(
-        1000 / (focused || hovered ? TARGET_FRAMERATE : BACKGROUND_FRAMERATE)
-      );
-      context.setPaused(false);
+      context.updatesBones(boneMap);
     };
-    syncActivity();
 
     const observer = new ResizeObserver(([e]) => {
       if (!e) return;
@@ -623,6 +802,38 @@ function SkeletonVisualizer({
 
     const rect = container.getBoundingClientRect();
     context.resize(rect.width, rect.height);
+
+    // Register caller camera views BEFORE syncing initial bones so height/yaw apply to views.
+    onInit(context);
+
+    let focused = document.hasFocus();
+    let hovered = false;
+    let wasPaused = true;
+    const syncActivity = () => {
+      if (isWindowHidden() || pausedRef.current) {
+        hovered = false;
+        wasPaused = true;
+        context.setPaused(true);
+        return;
+      }
+      context.setFrameInterval(
+        1000 / (focused || hovered ? TARGET_FRAMERATE : BACKGROUND_FRAMERATE)
+      );
+      if (wasPaused) {
+        wasPaused = false;
+        const latest = getLatestBonesFrame();
+        if (latest.length > 0) {
+          applyBones(latest);
+        }
+        context.updateTrackerVisuals(
+          latestTrackerVisualsRef.current,
+          showLearnedTrackersRef.current
+        );
+      }
+      context.setPaused(false);
+    };
+    syncActivityRef.current = syncActivity;
+    syncActivity();
 
     const onEnter = () => {
       hovered = true;
@@ -640,37 +851,25 @@ function SkeletonVisualizer({
       focused = false;
       syncActivity();
     };
-    const onVisibility = () => {
-      if (document.hidden) hovered = false;
+    const unsubVisibility = subscribeWindowVisibility(() => {
       syncActivity();
-    };
+    });
 
     container.addEventListener('mouseenter', onEnter);
     container.addEventListener('mouseleave', onLeave);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
-    document.addEventListener('visibilitychange', onVisibility);
-
-    // Register caller camera views BEFORE subscribing so initial bone height/yaw apply to views.
-    onInit(context);
 
     // Decoupled zero-React bones subscription: updates Three.js skeleton directly
     const unsubBones = subscribeBonesFrame((rawBones) => {
-      if (document.hidden) return;
-      fillBoneMap(rawBones);
-      if (boneMap.size === 0) return;
-      if (boneMap.size !== lastBoneCount) {
-        lastBoneCount = boneMap.size;
-        context.rebuildSkeleton(
-          createChildren(boneMap, BoneKind.root),
-          boneMap
-        );
-      }
-      context.updatesBones(boneMap);
+      if (isWindowHidden() || pausedRef.current) return;
+      applyBones(rawBones);
     });
 
     return () => {
+      syncActivityRef.current = null;
       unsubBones();
+      unsubVisibility();
       observer.disconnect();
       context.destroy();
       previewContext.current = null;
@@ -679,7 +878,6 @@ function SkeletonVisualizer({
       container.removeEventListener('mouseleave', onLeave);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
-      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [disabled]);
 
@@ -706,10 +904,12 @@ export function SkeletonVisualizerWidget({
     });
   },
   disabled = false,
+  paused = false,
   toggleDisabled,
 }: {
   onInit?: (context: PreviewContext) => void;
   disabled?: boolean;
+  paused?: boolean;
   toggleDisabled?: () => void;
 }) {
   const { l10n } = useLocalization();
@@ -723,7 +923,11 @@ export function SkeletonVisualizerWidget({
         })}
       >
         <ErrorBoundary onError={() => setError(true)} fallback={<></>}>
-          <SkeletonVisualizer onInit={onInit} disabled={disabled} />
+          <SkeletonVisualizer
+            onInit={onInit}
+            disabled={disabled}
+            paused={paused}
+          />
         </ErrorBoundary>
       </div>
       <div

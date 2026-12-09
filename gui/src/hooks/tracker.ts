@@ -37,7 +37,7 @@ export function useTracker(tracker: TrackerDataT) {
           QuaternionToEulerDegrees(tracker?.rotationIdentityAdjusted),
         [tracker.rotationIdentityAdjusted]
       ),
-    useVelocity: () => {
+    useVelocity: (enabled = true) => {
       // SHARK: Lazy-init refs and reuse scratch objects to avoid per-render Quaternion/Vector3 churn
       const previousRot = useRef<Quaternion | null>(null);
       const previousAcc = useRef<Vector3 | null>(null);
@@ -48,6 +48,13 @@ export function useTracker(tracker: TrackerDataT) {
       const deltasRef = useRef<number[]>([]);
 
       useEffect(() => {
+        if (!enabled) {
+          previousRot.current = null;
+          previousAcc.current = null;
+          deltasRef.current.length = 0;
+          setVelocity((prev) => (prev === 0 ? prev : 0));
+          return;
+        }
         if (tracker.rotation) {
           if (!previousRot.current) {
             previousRot.current = QuaternionFromQuatT(tracker.rotation);
@@ -89,9 +96,9 @@ export function useTracker(tracker: TrackerDataT) {
           previousRot.current.set(q.x, q.y, q.z, q.w);
           previousAcc.current!.set(a?.x ?? 0, a?.y ?? 0, a?.z ?? 0);
         }
-      }, [tracker.rotation, tracker.linearAcceleration, feedMaxTps]);
+      }, [enabled, tracker.rotation, tracker.linearAcceleration, feedMaxTps]);
 
-      return velocity;
+      return enabled ? velocity : 0;
     },
   };
 }

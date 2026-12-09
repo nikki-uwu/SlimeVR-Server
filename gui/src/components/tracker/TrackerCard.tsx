@@ -166,26 +166,25 @@ export function TrackerCard({
   showUpdates?: boolean;
 }) {
   const { useVelocity } = useTracker(tracker);
-  const velocity = useVelocity();
+  const velocity = useVelocity(shakeHighlight);
+  const shadowPx = shakeHighlight ? Math.floor(velocity * 8) : 0;
 
   return (
     <div className="relative">
       <div
         onClick={onClick}
         className={classNames(
-          'rounded-lg overflow-hidden transition-[box-shadow] duration-200 ease-linear',
+          'rounded-lg overflow-hidden',
           interactable && 'hover:bg-background-50 cursor-pointer',
           outlined && 'outline outline-2 outline-accent-background-40',
           bg
         )}
         style={
-          shakeHighlight
+          shadowPx > 0
             ? {
-                boxShadow: `0px 0px ${Math.floor(velocity * 8)}px ${Math.floor(
-                  velocity * 8
-                )}px rgb(var(--accent-background-30))`,
+                boxShadow: `0px 0px ${shadowPx}px ${shadowPx}px rgb(var(--accent-background-30))`,
               }
-            : {}
+            : undefined
         }
       >
         {smol && (

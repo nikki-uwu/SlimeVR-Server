@@ -9,6 +9,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on(IPC_CHANNELS.SERVER_STATUS, subscription);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.SERVER_STATUS, subscription);
   },
+  onWindowVisibility: (callback) => {
+    const subscription = (_event: IpcRendererEvent, hidden: boolean) =>
+      callback(hidden);
+    ipcRenderer.on(IPC_CHANNELS.WINDOW_VISIBILITY, subscription);
+    return () =>
+      ipcRenderer.removeListener(IPC_CHANNELS.WINDOW_VISIBILITY, subscription);
+  },
+  isWindowHidden: () => ipcRenderer.invoke(IPC_CHANNELS.IS_WINDOW_HIDDEN),
   openUrl: (url) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_URL, url),
   osStats: () => ipcRenderer.invoke(IPC_CHANNELS.OS_STATS),
   close: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_ACTIONS, 'close'),

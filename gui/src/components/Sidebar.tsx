@@ -114,7 +114,7 @@ export function PreviewControls({ open }: { open: boolean }) {
               >
                 {bvhState === 'idle' && <RecordIcon width={20} />}
                 {bvhState !== 'idle' && (
-                  <div className="w-5 h-5 rounded-full bg-status-critical animate-pulse" />
+                  <div className="w-5 h-5 rounded-full bg-status-critical" />
                 )}
               </div>
             </Tooltip>
@@ -388,6 +388,7 @@ function PreviewSection({ open }: { open: boolean }) {
     >
       <SkeletonVisualizerWidget
         disabled={disabledRender}
+        paused={!open}
         toggleDisabled={() => toggleRender()}
         onInit={(context) => {
           context.addView({
