@@ -27,6 +27,12 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 	val dShF = bF[10]
 	val lUaF = bF[11]
 	val phiChF = xOpt[layout.phiStart + iChF]
+	val iHpF = ctx.slotPos[SLOT_HIP]
+	val iWaF = ctx.slotPos[SLOT_WAIST]
+	val w6tF = xOpt[layout.idxW6t]
+	val kStaF = if (layout.idxArmKsta >= 0) xOpt[layout.idxArmKsta] else 1.0
+	val phiHpF = if (iHpF >= 0) xOpt[layout.phiStart + iHpF] else 0.0
+	val phiWaF = if (iWaF >= 0) xOpt[layout.phiStart + iWaF] else 0.0
 	var totalArmBalls = 0
 	var bentCount = 0
 	var g00 = 0.0
@@ -42,6 +48,14 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 		val phiUa = xOpt[layout.phiStart + iUa]
 		evalDriftForSlot(ctx, iChF, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmCh)
 		evalDriftForSlot(ctx, iUa, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmUa)
+		val useCs = ad.hasRtHip && ad.rtHip != null && iHpF >= 0
+		val useWaCs = useCs && layout.hasWaist && ad.hasRtWa && ad.rtWa != null && iWaF >= 0
+		if (useCs) {
+			evalDriftForSlot(ctx, iHpF, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmHp)
+			if (useWaCs) {
+				evalDriftForSlot(ctx, iWaF, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmWa)
+			}
+		}
 		val halfWSh = 0.5 * ad.sign * wShF
 		var mux = 0.0
 		var muy = 0.0
@@ -54,20 +68,33 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 			IkMath.mat3Mul(ad.rtCh, m * 9, ctx.rRight, iChF * 9, ctx.mTmp1, 0)
 			IkMath.rotYMat3(phiChF - ctx.dpsiArmCh[m], ctx.ryTmp, 0)
 			IkMath.mat3Mul(ctx.ryTmp, 0, ctx.mTmp1, 0, ctx.mTmp2, 0)
-			IkMath.mat3MulVec(ad.rHmd, m * 9, 0.0, -lNeckF, lHeadF, ctx.v3Tmp, 0)
-			val pnx = ad.pHmd[m * 3 + 0] + ctx.v3Tmp[0]
-			val pny = ad.pHmd[m * 3 + 1] + ctx.v3Tmp[1]
-			val pnz = ad.pHmd[m * 3 + 2] + ctx.v3Tmp[2]
-			val pshx = pnx + halfWSh * ctx.mTmp2[0] - dShF * ctx.mTmp2[1]
-			val pshy = pny + halfWSh * ctx.mTmp2[3] - dShF * ctx.mTmp2[4]
-			val pshz = pnz + halfWSh * ctx.mTmp2[6] - dShF * ctx.mTmp2[7]
+			evalCurvedSpineArmShoulderInto(
+				ctx = ctx,
+				ad = ad,
+				m = m,
+				useCs = useCs,
+				useWaCs = useWaCs,
+				iHp = iHpF,
+				iWa = iWaF,
+				phiHp = phiHpF,
+				phiWa = phiWaF,
+				w6t = w6tF,
+				lHead = lHeadF,
+				lNeck = lNeckF,
+				halfWSh = halfWSh,
+				dSh = dShF,
+				rChIn = ctx.mTmp2,
+				outPSh3 = ctx.armPShOut,
+				outUcy3 = ctx.armUcyOut,
+			)
 
 			IkMath.mat3Mul(ad.rtUa, m * 9, ctx.rRight, iUa * 9, ctx.mTmp1, 0)
 			IkMath.rotYMat3(phiUa - ctx.dpsiArmUa[m], ctx.ryTmp, 0)
-			IkMath.mat3Mul(ctx.ryTmp, 0, ctx.mTmp1, 0, ctx.mTmp2, 0)
-			val ux = ctx.mTmp2[1]
-			val uy = ctx.mTmp2[4]
-			val uz = ctx.mTmp2[7]
+			IkMath.mat3Mul(ctx.ryTmp, 0, ctx.mTmp1, 0, ctx.rUaArmTmp, 0)
+			applyArmKstaLagInto(ctx.rUaArmTmp, ctx.armUcyOut, kStaF, ctx.armUaOut)
+			val ux = ctx.armUaOut[0]
+			val uy = ctx.armUaOut[1]
+			val uz = ctx.armUaOut[2]
 			rUaYArr[m * 3 + 0] = ux
 			rUaYArr[m * 3 + 1] = uy
 			rUaYArr[m * 3 + 2] = uz
@@ -81,9 +108,9 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 			mpy += hy
 			mpz += hz
 
-			val vfx = hx - (pshx - lUaF * ux)
-			val vfy = hy - (pshy - lUaF * uy)
-			val vfz = hz - (pshz - lUaF * uz)
+			val vfx = hx - (ctx.armPShOut[0] - lUaF * ux)
+			val vfy = hy - (ctx.armPShOut[1] - lUaF * uy)
+			val vfz = hz - (ctx.armPShOut[2] - lUaF * uz)
 			val faD = sqrt(vfx * vfx + vfy * vfy + vfz * vfz).coerceAtLeast(1e-6)
 			val dotUa = (vfx * ux + vfy * uy + vfz * uz) / faD
 			val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
@@ -2035,10 +2062,10 @@ private fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 				// kPRr = ktP[m] * rRight[ip], kCRr = ktC[m] * rRight[ic]
 				for (r in 0 until 3) {
 					val kr = ko + r * 3
-					val k0 = ktP!![kr + 0]
+					val k0 = ktP[kr + 0]
 					val k1 = ktP[kr + 1]
 					val k2 = ktP[kr + 2]
-					val c0 = ktC!![kr + 0]
+					val c0 = ktC[kr + 0]
 					val c1 = ktC[kr + 1]
 					val c2 = ktC[kr + 2]
 					val ro = r * 3
@@ -2069,10 +2096,10 @@ private fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 					aCMat[3 + c] = kCRr[3 + c]
 					aCMat[6 + c] = -sc * kCRr[c] + cc * kCRr[6 + c]
 				}
-				val ap0 = cp * aP!![ao + 0] + sp * aP[ao + 2]
+				val ap0 = cp * aP[ao + 0] + sp * aP[ao + 2]
 				val ap1 = aP[ao + 1]
 				val ap2 = -sp * aP[ao + 0] + cp * aP[ao + 2]
-				val ac0 = cc * aC!![ao + 0] + sc * aC[ao + 2]
+				val ac0 = cc * aC[ao + 0] + sc * aC[ao + 2]
 				val ac1 = aC[ao + 1]
 				val ac2 = -sc * aC[ao + 0] + cc * aC[ao + 2]
 				yRow[0] = ac0 - ap0
@@ -2440,7 +2467,7 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 	}
 	val dmDeg = DoubleArray(9)
 	val useTransport = priorHasMnt != null && priorRRightOldQ4 != null
-	if (useTransport && priorHasMnt != null && priorRRightOldQ4 != null) {
+	if (useTransport) {
 		val rOld9 = DoubleArray(9)
 		val nSlots = min(9, priorHasMnt.size)
 		for (k in 0 until nSlots) {

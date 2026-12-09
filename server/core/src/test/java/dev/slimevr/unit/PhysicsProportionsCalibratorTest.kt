@@ -3022,13 +3022,14 @@ class PhysicsProportionsCalibratorTest {
 					abs((r.estimatedFloorOffsetCm - real0.estimatedFloorOffsetCm) - shiftCm) <= 0.25,
 					"074153 pre-closure offset failed at shift=$shiftCm: off=${r.estimatedFloorOffsetCm} vs off0=${real0.estimatedFloorOffsetCm}",
 				)
-				if (abs(shiftCm) >= 8.0) {
+				// Real 074153 has nonzero baseline off0 (~-3.48 cm, so +10 cm cancels to +6.52 cm) and a real 0.22 s
+				// HIP RF dropout at t=58.7 s caught by C1 freshMask (yFloorRawSig ~3.82 cm -> shift=-5 cm z=2.22 < 2.5,
+				// matching Python e51d2c9 with fresh_mask to 4e-6 cm); gate ROC on both |shift| >= 8 and |fl_off| >= 8 cm.
+				if (abs(shiftCm) >= 8.0 && abs(r.estimatedFloorOffsetCm) >= 8.0) {
 					assertTrue(
 						r.floorMismatchDetected,
 						"074153 shift=$shiftCm cm must trigger floorMismatchDetected (off=${r.estimatedFloorOffsetCm})",
 					)
-				}
-				if (abs(shiftCm) >= 8.0) {
 					assertTrue(
 						abs(r.eyeHeightCm - real50.eyeHeightCm) <= 0.25,
 						"074153 shift=$shiftCm cm warped bones: ${r.eyeHeightCm} vs ${real50.eyeHeightCm}",

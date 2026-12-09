@@ -120,6 +120,9 @@ class PhysicsProportionsCalibrator {
 			hasUnassigned = false,
 		),
 		val accelPolarityQuarantinedMask: Int = 0,
+		val strapVerifiedMask: Int = 0,
+		val strapShiftedMask: Int = 0,
+		val strapFitReport: StrapPriorFitReport? = null,
 	)
 
 	data class CalibratorSnapshot(
@@ -302,7 +305,7 @@ class PhysicsProportionsCalibrator {
 	}
 
 	// Zero-GC 11-slot SoA capture buffers (allocated lazily and grown dynamically from INITIAL_CAP up to MAX_FRAMES; nulled immediately on release)
-	private val capBuf = IkCaptureBuffer(
+	internal val capBuf = IkCaptureBuffer(
 		kSlots = MAX_SLOTS,
 		useBitmasks = true,
 		trackFreshMask = true,
@@ -310,7 +313,7 @@ class PhysicsProportionsCalibrator {
 		initialCap = INITIAL_CAP,
 		maxFrames = MAX_FRAMES,
 	)
-	private val captureHelper = IkSkeletonCaptureHelper(MAX_SLOTS)
+	internal val captureHelper = IkSkeletonCaptureHelper(MAX_SLOTS)
 
 	private val armsResetModes = Array(MAX_SLOTS) { ArmsResetModes.BACK }
 	private val slotIsImuFlags = BooleanArray(MAX_SLOTS) { true }
@@ -324,7 +327,8 @@ class PhysicsProportionsCalibrator {
 	private val liveRawRefMatsFlat = DoubleArray(NUM_TRACKERS * 9)
 	private val liveCurHmdMat = DoubleArray(9)
 	private val livePrevHmdMat = DoubleArray(9)
-	private var hasLivePrev: Boolean = false
+	internal var hasLivePrev: Boolean = false
+		private set
 	private var hasLiveRawRef: Boolean = false
 	private var prevLiveTSec: Double = 0.0
 
@@ -341,6 +345,7 @@ class PhysicsProportionsCalibrator {
 		private set
 
 	private var pendingMountingOutcome: ContinuousMountingCalibrator.SolveOutcome? = null
+	private var lastMountOutcomeForMerge: ContinuousMountingCalibrator.SolveOutcome? = null
 	private var lastCanonicalStrapWarmStart: Map<String, DoubleArray>? = null
 	private var lastCanonicalStrapGamma: DoubleArray? = null
 	private var lastRawSlotForCanonical: IntArray = IntArray(MAX_SLOTS) { it }
@@ -384,6 +389,7 @@ class PhysicsProportionsCalibrator {
 		slotHasAccelFlags.fill(true)
 		slotAllowMountingFlags.fill(true)
 		pendingMountingOutcome = null
+		lastMountOutcomeForMerge = null
 		lastCanonicalStrapWarmStart = null
 		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
@@ -408,6 +414,7 @@ class PhysicsProportionsCalibrator {
 		slotAllowMountingFlags.fill(true)
 		armsResetModes.fill(ArmsResetModes.BACK)
 		pendingMountingOutcome = null
+		lastMountOutcomeForMerge = null
 		lastCanonicalStrapWarmStart = null
 		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
@@ -417,13 +424,40 @@ class PhysicsProportionsCalibrator {
 		startNs = 0L
 	}
 
+	@Synchronized
+	fun onTrackingPausedOrHmdOutage() {
+		if (captureState == CaptureState.CAPTURING) {
+			captureHelper.clearTickTiming()
+			hasLivePrev = false
+		}
+	}
+
 	@JvmOverloads
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != CaptureState.CAPTURING) return
+		if (skeleton.getPauseTracking()) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
 
-		val head = skeleton.headTracker ?: return
-		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
+		val head = skeleton.headTracker
+		val headTickNs = head?.lastDataTickNs ?: 0L
+		if (head == null ||
+			!head.status.sendData ||
+			!head.hasPosition ||
+			!head.hasRotation ||
+			(headTickNs > 0L && (nowNs - headTickNs) > STALE_IMU_NS)
+		) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
+		val ph = head.position
+		val qh = head.getRotation()
+		if (!IkMath.isFiniteXYZ(ph.x, ph.y, ph.z) || !IkMath.isFiniteNonZeroQuat(qh, 1e-24)) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
 		val hip = skeleton.hipTracker ?: skeleton.waistTracker ?: return
 		val waist = skeleton.waistTracker ?: hip
 		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return
@@ -532,8 +566,6 @@ class PhysicsProportionsCalibrator {
 			}
 		}
 
-		val ph = head.position
-		val qh = head.getRotation()
 		hmdPosScratch[0] = ph.x
 		hmdPosScratch[1] = ph.y
 		hmdPosScratch[2] = ph.z
@@ -871,6 +903,9 @@ class PhysicsProportionsCalibrator {
 		uNomPriors: Array<DoubleArray>? = null,
 		usingLearnedU: Boolean = false,
 		blindUnassignedMode: Boolean = false,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
 	): CalibrationProposal {
 		if (captureState != CaptureState.CAPTURING) {
 			lastProposal?.let { return it }
@@ -913,6 +948,9 @@ class PhysicsProportionsCalibrator {
 			blindUnassignedMode = blindUnassignedMode,
 			slotMapping = null,
 			slotMountableFlags = mountableFlagsCopy,
+			priorValidMask = priorValidMask,
+			priorRRightOldQ4 = priorRRightOldQ4,
+			priorHasMnt = priorHasMnt,
 		)
 	}
 
@@ -951,6 +989,9 @@ class PhysicsProportionsCalibrator {
 		isImuFlags: BooleanArray? = null,
 		hasAccelerationFlags: BooleanArray? = null,
 		blindUnassignedMode: Boolean = false,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
 	): CalibrationProposal {
 		val totalDurS = if (nFrames >= 2) (tSec[nFrames - 1] - tSec[0]) else 0.0
 		if (nFrames < 8 || totalDurS < 0.25) {
@@ -1001,6 +1042,9 @@ class PhysicsProportionsCalibrator {
 			blindUnassignedMode = blindUnassignedMode,
 			slotMapping = slotMapping,
 			slotMountableFlags = isImuFlags,
+			priorValidMask = priorValidMask,
+			priorRRightOldQ4 = priorRRightOldQ4,
+			priorHasMnt = priorHasMnt,
 		)
 	}
 
@@ -1018,6 +1062,9 @@ class PhysicsProportionsCalibrator {
 		blindUnassignedMode: Boolean,
 		slotMapping: IntArray?,
 		slotMountableFlags: BooleanArray?,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
 	): CalibrationProposal {
 		pendingMountingOutcome = null
 		liveHeadTurnFrames = liveHeadTurnCount
@@ -1079,7 +1126,21 @@ class PhysicsProportionsCalibrator {
 				handOffsetZ = handOffsetZ,
 			)
 
-			val res = UnifiedCalibrationSolver.solve(takeCaptureInput(inputBox), solveConfig)
+			val effPriorMask = if (priorValidMask != 0) {
+				priorValidMask
+			} else if (usingLearnedU && uNomPriors != null) {
+				ContinuousMountingCalibrator.computePriorValidMask(uNomPriors)
+			} else {
+				0
+			}
+			val (res, fitReport) = UnifiedCalibrationSolver.solveWithStrapFit(
+				input = takeCaptureInput(inputBox),
+				config = solveConfig,
+				priorUInBnew = if (effPriorMask != 0) uNomPriors else null,
+				priorValidMask = effPriorMask,
+				priorRRightOldQ4 = priorRRightOldQ4,
+				priorHasMnt = priorHasMnt,
+			)
 			if (!res.solved) {
 				solvedCleanly = true
 				return failSolve(res.message)
@@ -1236,6 +1297,10 @@ class PhysicsProportionsCalibrator {
 				accelPolarityFaults = polarityDiagnostics,
 				rawSlotForCanonical = rawSlotMapCopy,
 				stanceDyRad = DoubleArray(NUM_TRACKERS) { res.stanceDyRad[it] },
+				strapFitStatus = fitReport.statusCode.copyOf(),
+				strapVerifiedMask = fitReport.verifiedMask,
+				strapShiftedMask = fitReport.shiftedMask,
+				strapFitReport = fitReport,
 			)
 
 			val boneGammaMap = LinkedHashMap<String, Double>(UnifiedCalibrationSolver.NUM_BONES)
@@ -1319,9 +1384,13 @@ class PhysicsProportionsCalibrator {
 					hasUnassigned = false,
 				),
 				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
+				strapVerifiedMask = fitReport.verifiedMask,
+				strapShiftedMask = fitReport.shiftedMask,
+				strapFitReport = fitReport,
 			)
 
 			pendingMountingOutcome = mountOutcome
+			lastMountOutcomeForMerge = mountOutcome
 			lastCanonicalStrapWarmStart = res.strapWarmStart
 			lastCanonicalStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS)
 			lastRawSlotForCanonical = rawSlotMapCopy
@@ -1339,6 +1408,7 @@ class PhysicsProportionsCalibrator {
 				lastError = lastError ?: "Proportions calibration failed unexpectedly."
 				lastProposal = null
 				pendingMountingOutcome = null
+				lastMountOutcomeForMerge = null
 				lastCanonicalStrapWarmStart = null
 				lastCanonicalStrapGamma = null
 				lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
@@ -1385,6 +1455,9 @@ class PhysicsProportionsCalibrator {
 	fun getLastAccelPolarityQuarantinedMask(): Int = pendingMountingOutcome?.accelPolarityQuarantinedMask
 		?: lastProposal?.accelPolarityQuarantinedMask
 		?: 0
+
+	@Synchronized
+	fun getLastMountingOutcomeForMerge(): ContinuousMountingCalibrator.SolveOutcome? = lastMountOutcomeForMerge
 
 	@Synchronized
 	fun applyLastProposal(hpm: HumanPoseManager): Boolean = applyLastProposalInternal(
@@ -1542,6 +1615,7 @@ class PhysicsProportionsCalibrator {
 		lastError = reason
 		lastProposal = null
 		pendingMountingOutcome = null
+		lastMountOutcomeForMerge = null
 		lastCanonicalStrapWarmStart = null
 		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }

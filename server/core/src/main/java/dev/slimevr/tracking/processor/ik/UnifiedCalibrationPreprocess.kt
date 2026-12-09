@@ -26,6 +26,55 @@ internal fun UnifiedCalibrationSolver.isSlotConnectedRaw(input: CaptureInput, fr
 	return true
 }
 
+internal fun UnifiedCalibrationSolver.shouldUseFreshMask(input: CaptureInput): Boolean {
+	val fm = input.freshMask
+	val fp = input.freshPerSlot
+	if (fm == null && fp == null) return false
+	val nRaw = input.nFrames
+	val kSlots = input.kSlots
+	var anyConn = false
+	var anyFresh = false
+	for (ri in 0 until nRaw) {
+		for (bi in 0 until kSlots) {
+			if (!anyConn && isSlotConnectedRaw(input, ri, bi)) anyConn = true
+			if (!anyFresh) {
+				val isFr = when {
+					fm != null -> ri < fm.size && ((fm[ri] and (1 shl bi)) != 0)
+
+					fp != null -> {
+						val idx = ri * kSlots + bi
+						idx < fp.size && fp[idx]
+					}
+
+					else -> true
+				}
+				if (isFr) anyFresh = true
+			}
+			if (anyConn && anyFresh) return true
+		}
+	}
+	// Guard synthetic inputs with all-False freshMask/freshPerSlot when conn has true entries
+	return !anyConn
+}
+
+internal fun UnifiedCalibrationSolver.isSlotFreshAndConnectedRaw(
+	input: CaptureInput,
+	frame: Int,
+	rawSlot: Int,
+	useFresh: Boolean,
+): Boolean {
+	if (!isSlotConnectedRaw(input, frame, rawSlot)) return false
+	if (!useFresh) return true
+	val fm = input.freshMask
+	if (fm != null) return frame < fm.size && ((fm[frame] and (1 shl rawSlot)) != 0)
+	val fp = input.freshPerSlot
+	if (fp != null) {
+		val idx = frame * input.kSlots + rawSlot
+		return idx < fp.size && fp[idx]
+	}
+	return true
+}
+
 internal fun UnifiedCalibrationSolver.computeMaxHmdNorm(input: CaptureInput): Double {
 	var maxNorm2 = 0.0
 	for (i in 0 until input.nFrames) {
@@ -407,10 +456,16 @@ internal fun UnifiedCalibrationSolver.prepCtrlPosImpl(
 		val dpPrev = sqrt(dxPrev * dxPrev + dyPrev * dyPrev + dzPrev * dzPrev)
 		if (u > 0 && dpPrev < 1e-7) runFreeze++ else runFreeze = 0
 		val frozen = runFreeze >= 3
+		if (runFreeze == 3) {
+			val fbLo = max(0, u - 2)
+			for (fb in fbLo until u) {
+				validU[fb] = false
+			}
+		}
 		var jump = false
 		if (lastGoodU >= 0) {
 			val dtGood = tU[u] - tU[lastGoodU]
-			if (dtGood > 0.0 && dtGood <= 0.30) {
+			if (dtGood > 0.0) {
 				val gx = work3A[u * 3 + 0] - work3A[lastGoodU * 3 + 0]
 				val gy = work3A[u * 3 + 1] - work3A[lastGoodU * 3 + 1]
 				val gz = work3A[u * 3 + 2] - work3A[lastGoodU * 3 + 2]
@@ -475,7 +530,8 @@ internal fun UnifiedCalibrationSolver.prepCtrlPosImpl(
 	System.arraycopy(validU, 0, coresetValidU, 0, nU)
 	val padSamples = max(3, (0.125 * fsWork).roundToInt())
 	for (idx in 0 until nU) {
-		if (jumpU[idx] && !filtValidU[idx]) {
+		val isEdge = idx > 0 && (filtValidU[idx] != filtValidU[idx - 1])
+		if ((jumpU[idx] && !filtValidU[idx]) || isEdge) {
 			val lo = max(0, idx - padSamples)
 			val hi = min(nU - 1, idx + padSamples)
 			for (g in lo..hi) coresetValidU[g] = false
@@ -728,6 +784,7 @@ internal fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 	alphaFilt: Array<FloatArray?>,
 	imuOkOut: Array<BooleanArray?>,
 	trackerPosOpt: Array<FloatArray?>,
+	useFresh: Boolean = false,
 ) {
 	val nU = tU.size
 	val okU = BooleanArray(nU)
@@ -739,7 +796,7 @@ internal fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 		val qOkU = BooleanArray(nU)
 		for (u in 0 until nU) {
 			val ri = nearIdx[u]
-			okU[u] = gapOk[u] && !uninitImuMask[ri] && isSlotConnectedRaw(input, ri, bi)
+			okU[u] = gapOk[u] && !uninitImuMask[ri] && isSlotFreshAndConnectedRaw(input, ri, bi, useFresh)
 			val qOff = ri * qStride + bi * 4
 			var qx = input.qRaw[qOff + 0].toDouble()
 			var qy = input.qRaw[qOff + 1].toDouble()
@@ -835,6 +892,7 @@ internal fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 				var szClamped = 0.0
 				var nClamped = 0
 				for (ri in b0 until b1) {
+					if (!isSlotFreshAndConnectedRaw(input, ri, bi, useFresh)) continue
 					val aOff = ri * aStride + bi * 3
 					val ax = input.aRaw[aOff + 0].toDouble()
 					val ay = input.aRaw[aOff + 1].toDouble()
@@ -973,6 +1031,7 @@ internal fun UnifiedCalibrationSolver.preprocessCaptureImpl(input: CaptureInput,
 	val slotIsImu = BooleanArray(MAX_BODY_SLOTS) { true }
 	val slotHasAccel = BooleanArray(MAX_BODY_SLOTS) { true }
 	val activeList = ArrayList<Int>(MAX_BODY_SLOTS)
+	val useFresh = shouldUseFreshMask(input)
 	for (bi in 0 until kIn) {
 		val canSlot = if (input.slotMapping != null && bi < input.slotMapping.size) {
 			input.slotMapping[bi]
@@ -983,7 +1042,7 @@ internal fun UnifiedCalibrationSolver.preprocessCaptureImpl(input: CaptureInput,
 		if (rawIdxForSlot[canSlot] >= 0) continue
 		var connCnt = 0
 		for (u in 0 until nU) {
-			if (isSlotConnectedRaw(input, nearIdx[u], bi)) connCnt++
+			if (isSlotFreshAndConnectedRaw(input, nearIdx[u], bi, useFresh)) connCnt++
 		}
 		if (connCnt.toDouble() / nU.toDouble() > 0.5) {
 			rawIdxForSlot[canSlot] = bi
@@ -1246,6 +1305,7 @@ internal fun UnifiedCalibrationSolver.preprocessCaptureImpl(input: CaptureInput,
 		alphaFilt = alphaFilt,
 		imuOkOut = imuOkOut,
 		trackerPosOpt = trackerPosOpt,
+		useFresh = useFresh,
 	)
 
 	val armsModesOut = Array(MAX_BODY_SLOTS) { k ->

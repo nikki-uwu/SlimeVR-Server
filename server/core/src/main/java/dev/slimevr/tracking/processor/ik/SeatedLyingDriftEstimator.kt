@@ -73,6 +73,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val SIGMA_PRIOR_WALK_DPM = 6.0
 		const val LAM_C0 = 1e-4
 		const val TAU_FORGET_S = 3600.0
+		const val PHI_SVF_SPAN_MAX_MIN = 6.0
+		const val SVF_RW_VAR_DEG2_PER_MIN = 2.25
+		const val SVF_HUBER_DELTA_DEG = 6.0
+		const val YAW_RESET_A_OBS_TRACE_CAP = 15.0
 
 		const val SIGMA_BLK_DPM = 2.5
 		const val HUBER_DELTA_BLK_DPM = 3.5
@@ -650,7 +654,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		return count
 	}
 
-	private fun schurResetC0(slot: Int) {
+	private fun schurMarginalizeC0Only(slot: Int) {
 		val a = aFlat[slot]
 		val c = cVec[slot]
 		val aCC = max(a[4 * RLS_DIM + 4], 1e-9)
@@ -675,6 +679,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		p[1] = 0.0
 		p[2] = 0.0
 		phiWalk[slot] = 0.0
+	}
+
+	private fun schurResetC0(slot: Int) {
+		schurMarginalizeC0Only(slot)
 		hasLastSvfObs[slot] = false
 		lastSvfUnwrappedDeg[slot] = 0.0
 		lastSvfAnchorTimeS[slot] = Double.NEGATIVE_INFINITY
@@ -715,16 +723,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		val cg1 = cov[3] * g3[0] + cov[4] * g3[1] + cov[5] * g3[2]
 		val cg2 = cov[6] * g3[0] + cov[7] * g3[1] + cov[8] * g3[2]
 		val varNoise = g3[0] * cg0 + g3[1] * cg1 + g3[2] * cg2
-		// Include posterior A^-1 variance before any static blk5 anchor to suppress collinear upright phi_pcb <-> phi_walk modes.
-		val varR = if (blk5AdmittedCount[slot] == 0L) {
-			val ag0 = aInv[0] * g3[0] + aInv[1] * g3[1] + aInv[2] * g3[2]
-			val ag1 = aInv[RLS_DIM] * g3[0] + aInv[RLS_DIM + 1] * g3[1] + aInv[RLS_DIM + 2] * g3[2]
-			val ag2 = aInv[2 * RLS_DIM] * g3[0] + aInv[2 * RLS_DIM + 1] * g3[1] + aInv[2 * RLS_DIM + 2] * g3[2]
-			val varPost = g3[0] * ag0 + g3[1] * ag1 + g3[2] * ag2
-			max(varNoise, varPost)
-		} else {
-			varNoise
-		}
+		// Always include posterior A^-1 variance so unobserved orthogonal b_perp axes retain true prior uncertainty even when blk5 >= 1.
+		val ag0 = aInv[0] * g3[0] + aInv[1] * g3[1] + aInv[2] * g3[2]
+		val ag1 = aInv[RLS_DIM] * g3[0] + aInv[RLS_DIM + 1] * g3[1] + aInv[RLS_DIM + 2] * g3[2]
+		val ag2 = aInv[2 * RLS_DIM] * g3[0] + aInv[2 * RLS_DIM + 1] * g3[1] + aInv[2 * RLS_DIM + 2] * g3[2]
+		val varPost = g3[0] * ag0 + g3[1] * ag1 + g3[2] * ag2
+		val varR = max(varNoise, varPost)
 		if (!rRaw.isFinite() || !varR.isFinite()) return 0.0
 		val sigR = sqrt(max(0.0, varR))
 		val dbEff = max(DB_FLOOR_DPM, Z_DB * sigR)
@@ -1497,8 +1501,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 				if (totalTimeS - lastSvfAnchorTimeS[k] < MIN_SVF_ANCHOR_SPACING_S) continue
 
+				val hadSvf = hasLastSvfObs[k]
 				val obsPos = -corDeg
-				val ySvf = if (!hasLastSvfObs[k]) {
+				val ySvf = if (!hadSvf) {
 					hasLastSvfObs[k] = true
 					obsPos
 				} else {
@@ -1514,7 +1519,16 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					else -> SIGMA_SVF_ARM_DEG
 				}
 				val sigEff = baseSvfSigma * max(1.0, sqrt(300.0 / infK))
-				val wSvf = 1.0 / (sigEff * sigEff)
+				val varEff = sigEff * sigEff + SVF_RW_VAR_DEG2_PER_MIN * max(pNorm, 1.0)
+				var huber = 1.0
+				if (hadSvf) {
+					val x = xCur[k]
+					val absRes = abs(ySvf - (p[0] * x[0] + p[1] * x[1] + p[2] * x[2] + phiWalk[k] * x[3] + x[4]))
+					if (absRes > SVF_HUBER_DELTA_DEG) {
+						huber = SVF_HUBER_DELTA_DEG / absRes
+					}
+				}
+				val wSvf = huber / varEff
 
 				val h = hSvfScratch
 				h[0] = p[0]
@@ -1532,6 +1546,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					for (j in 0 until RLS_DIM) {
 						a[iOff + j] += wSvf * hi * h[j]
 					}
+				}
+
+				if (pNorm >= PHI_SVF_SPAN_MAX_MIN) {
+					schurMarginalizeC0Only(k)
+					val w0 = huber / (sigEff * sigEff)
+					a[4 * RLS_DIM + 4] += w0
+					c[4] += w0 * ySvf
 				}
 
 				anyDataObserved[k] = true
@@ -1557,6 +1578,20 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			for (k in 0 until NUM_IMUS) {
 				schurResetC0(k)
 				schurMarginalizeBWalk(k)
+				val a = aFlat[k]
+				val c = cVec[k]
+				val trObs = (a[0] - aPriorFlat[0]) + (a[6] - aPriorFlat[6]) + (a[12] - aPriorFlat[12])
+				if (trObs.isFinite() && trObs > YAW_RESET_A_OBS_TRACE_CAP) {
+					val sc = YAW_RESET_A_OBS_TRACE_CAP / trObs
+					for (rI in 0 until 3) {
+						c[rI] *= sc
+						val rOff = rI * RLS_DIM
+						for (cJ in 0 until 3) {
+							val idxIJ = rOff + cJ
+							a[idxIJ] = aPriorFlat[idxIJ] + sc * (a[idxIJ] - aPriorFlat[idxIJ])
+						}
+					}
+				}
 				solveRlsAndNoiseCov(k)
 				appliedSeatedDeg[k] = 0.0
 				thetaPredDeg[k] = 0.0
@@ -1797,6 +1832,82 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		if (slot !in 0 until NUM_IMUS) return DoubleArray(9)
 		synchronized(stateLock) {
 			return covBNoise[slot].copyOf()
+		}
+	}
+
+	internal fun getAObs3x3ForTest(slot: Int): DoubleArray {
+		if (slot !in 0 until NUM_IMUS) return DoubleArray(9)
+		synchronized(stateLock) {
+			val src = aObsFlat[slot]
+			val out = DoubleArray(9)
+			for (r in 0 until 3) {
+				for (c in 0 until 3) {
+					out[r * 3 + c] = src[r * RLS_DIM + c]
+				}
+			}
+			return out
+		}
+	}
+
+	internal fun getPhiPcbNormForTest(slot: Int): Double {
+		if (slot !in 0 until NUM_IMUS) return 0.0
+		synchronized(stateLock) {
+			val p = phiPcb[slot]
+			return sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+		}
+	}
+
+	internal fun hasLastSvfObsForTest(slot: Int): Boolean {
+		if (slot !in 0 until NUM_IMUS) return false
+		synchronized(stateLock) {
+			return hasLastSvfObs[slot]
+		}
+	}
+
+	internal fun getLastSvfAnchorTimeSForTest(slot: Int): Double {
+		if (slot !in 0 until NUM_IMUS) return Double.NEGATIVE_INFINITY
+		synchronized(stateLock) {
+			return lastSvfAnchorTimeS[slot]
+		}
+	}
+
+	internal fun injectRlsDiagForTest(
+		slot: Int,
+		resetToPrior: Boolean,
+		addA0: Double,
+		addA6: Double,
+		addA12: Double,
+		addC0: Double,
+		addC1: Double,
+		addC2: Double,
+		setBlk5Count: Long = -1L,
+	) {
+		if (slot !in 0 until NUM_IMUS) return
+		synchronized(stateLock) {
+			val a = aFlat[slot]
+			val c = cVec[slot]
+			if (resetToPrior) {
+				System.arraycopy(aPriorFlat, 0, a, 0, RLS_MAT_SIZE)
+				c.fill(0.0)
+			}
+			a[0] += addA0
+			a[6] += addA6
+			a[12] += addA12
+			c[0] += addC0
+			c[1] += addC1
+			c[2] += addC2
+			if (setBlk5Count >= 0L) {
+				blk5AdmittedCount[slot] = setBlk5Count
+			}
+			solveRlsAndNoiseCov(slot)
+			publishTelemetryLocked()
+		}
+	}
+
+	internal fun evalShrinkageForTest(slot: Int, gx: Double, gy: Double, gz: Double): Double {
+		if (slot !in 0 until NUM_IMUS) return 0.0
+		synchronized(stateLock) {
+			return evalShrinkageLocked(slot, doubleArrayOf(gx, gy, gz))
 		}
 	}
 }

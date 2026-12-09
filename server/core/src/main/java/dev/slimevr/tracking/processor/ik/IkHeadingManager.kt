@@ -704,6 +704,8 @@ class IkHeadingManager(
 			autoHeading.setPausedForTrackingState(true)
 			backgroundReferenceEstimator.setPausedForTrackingState(true)
 			mounting.onTrackingPausedOrHmdOutage()
+			proportions.onTrackingPausedOrHmdOutage()
+			firstTimeSetup.onTrackingPausedOrHmdOutage()
 			return
 		}
 		if (autoHeading.pausedForTracking) {
@@ -776,14 +778,15 @@ class IkHeadingManager(
 		autoHeading.onHmdStabilizing(hmdStabilizing)
 		backgroundReferenceEstimator.setHmdStabilizingState(hmdStabilizing)
 
+		val head = skeleton.headTracker
+		val hmdLiveOk = !hmdStabilizing &&
+			head != null &&
+			head.status.sendData &&
+			head.hasPosition &&
+			head.hasRotation &&
+			(head.lastDataTickNs <= 0L || (nowNs - head.lastDataTickNs) * 1e-6 <= 100.0)
 		if (mounting.isActive) {
-			val head = skeleton.headTracker
-			val hmdLiveOk = head != null &&
-				head.status.sendData &&
-				head.hasPosition &&
-				head.hasRotation &&
-				(head.lastDataTickNs <= 0L || (nowNs - head.lastDataTickNs) * 1e-6 <= 100.0)
-			if (!hmdStabilizing && hmdLiveOk) {
+			if (hmdLiveOk) {
 				mounting.tickFromSkeleton(skeleton, nowNs)
 			} else {
 				mounting.onTrackingPausedOrHmdOutage()
@@ -915,11 +918,19 @@ class IkHeadingManager(
 				}
 			}
 		}
-		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING && !hmdStabilizing) {
-			proportions.captureTickFromSkeleton(skeleton, nowNs)
+		if (proportions.captureState == PhysicsProportionsCalibrator.CaptureState.CAPTURING) {
+			if (hmdLiveOk) {
+				proportions.captureTickFromSkeleton(skeleton, nowNs)
+			} else {
+				proportions.onTrackingPausedOrHmdOutage()
+			}
 		}
-		if (setupCapturing && !hmdStabilizing) {
-			firstTimeSetup.captureTickFromSkeleton(skeleton, nowNs)
+		if (setupCapturing) {
+			if (hmdLiveOk) {
+				firstTimeSetup.captureTickFromSkeleton(skeleton, nowNs)
+			} else {
+				firstTimeSetup.onTrackingPausedOrHmdOutage()
+			}
 		}
 	}
 
@@ -1003,6 +1014,8 @@ class IkHeadingManager(
 		autoHeading.setPausedForTrackingState(true)
 		backgroundReferenceEstimator.onPauseTracking()
 		mounting.onTrackingPausedOrHmdOutage()
+		proportions.onTrackingPausedOrHmdOutage()
+		firstTimeSetup.onTrackingPausedOrHmdOutage()
 	}
 
 	fun onUnpauseTracking() {
@@ -1018,6 +1031,8 @@ class IkHeadingManager(
 		liveSwapMonitor.onUnpauseTracking()
 		onlineMounting.onYawOrRecenterPause()
 		mounting.onTrackingPausedOrHmdOutage()
+		proportions.onTrackingPausedOrHmdOutage()
+		firstTimeSetup.onTrackingPausedOrHmdOutage()
 	}
 
 	@JvmOverloads
@@ -1407,24 +1422,15 @@ class IkHeadingManager(
 		try {
 			// Ignore stale pre-reset legTweaks.floorLevel (from uncalibrated feet); VR floor is 0.0 (matches FirstTimeSetupCalibrator)
 			val floorY = 0.0
-			var learnedCount = 0
-			val uNom = Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
-				DoubleArray(6).also { dst ->
-					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
-						trackerPositionEstimator.isEdgeWarmTrusted(e)
-					if (useLearned) {
-						trackerPositionEstimator.copyEdgeU(e, dst)
-						learnedCount++
-					} else {
-						trackerPositionEstimator.copyEdgePrior(e, dst)
-					}
-				}
-			}
+			val otpeCtx = ContinuousMountingCalibrator.extractOtpePriorContext(trackerPositionEstimator)
 			proportions.stopAndSolve(
 				hpm = skeleton.humanPoseManager,
 				yFloorM = floorY,
-				uNomPriors = uNom,
-				usingLearnedU = (learnedCount > 0),
+				uNomPriors = otpeCtx.uNomPriors,
+				usingLearnedU = otpeCtx.usingLearnedU,
+				priorValidMask = otpeCtx.priorValidMask,
+				priorRRightOldQ4 = otpeCtx.priorRRightOldQ4,
+				priorHasMnt = otpeCtx.priorHasMnt,
 			)
 		} finally {
 			setPausedForAutoBone(false)
@@ -1469,7 +1475,8 @@ class IkHeadingManager(
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 					if (applyMounting && hadMount) {
-						applySolvedStrapWarmStartAndPersist(warmStart, strapGamma, rawSlotMap, doSwaps, qMask)
+						val mntOut = proportions.getLastMountingOutcomeForMerge()
+						applySolvedStrapWarmStartAndPersist(warmStart, strapGamma, rawSlotMap, doSwaps, qMask, mntOut)
 					} else if (doSwaps) {
 						if (preSlots != null) {
 							val postSlots = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)

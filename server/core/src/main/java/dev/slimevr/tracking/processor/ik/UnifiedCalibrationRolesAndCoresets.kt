@@ -1803,6 +1803,12 @@ internal class ArmCoresetData(
 	val needReset: BooleanArray? = null, // m optional controller needReset
 	val handRotUsable: Boolean = false,
 	var usesWristPos: Boolean = false,
+	val armIdx: IntArray? = null, // m frame indices into proc
+	val hasRtHip: Boolean = false,
+	val rtHip: DoubleArray? = null, // m * 9
+	val hasRtWa: Boolean = false,
+	val rtWa: DoubleArray? = null, // m * 9
+	var damperGain: DoubleArray? = null, // m (updated by computeKneeFlexionDamperGain)
 )
 
 internal class ChainCoresets(
@@ -1848,6 +1854,9 @@ internal class ChainCoresets(
 	val tiltSignCancelled: BooleanArray,
 	val walkFwdSamples: Int,
 	val robustPsiBody0ForChest: Double?, // computed across all upright frames once phi_CH known
+	val headT: DoubleArray = DoubleArray(0),
+	val hasRtHead: BooleanArray = BooleanArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS),
+	val rtHead: Array<DoubleArray?> = arrayOfNulls(UnifiedCalibrationSolver.MAX_BODY_SLOTS),
 )
 
 internal fun UnifiedCalibrationSolver.computeSlotRt11(
@@ -2019,6 +2028,9 @@ internal class HeadCoresetBundle(
 	val pHmdHead: DoubleArray,
 	val rHmdHead: DoubleArray,
 	val headTurnFrames: Int,
+	val headT: DoubleArray,
+	val hasRtHead: BooleanArray,
+	val rtHead: Array<DoubleArray?>,
 )
 
 internal class LowerDiagnosticsBundle(
@@ -2068,6 +2080,7 @@ internal class SvfCoresetBundle(
 internal fun UnifiedCalibrationSolver.buildHeadNeckCoreset(
 	proc: PreprocessedStream,
 	stand: StandAnchorResult,
+	activeSet: Set<Int>,
 	uniformSampling: Boolean,
 	rTmp: DoubleArray,
 	rtTmp: DoubleArray,
@@ -2149,6 +2162,34 @@ internal fun UnifiedCalibrationSolver.buildHeadNeckCoreset(
 			m * 9,
 		)
 	}
+	val headT = DoubleArray(mHead) { proc.tSec[headFps.idx[it]] }
+	val hasRtHead = BooleanArray(MAX_BODY_SLOTS)
+	val rtHead = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
+	if (mHead > 0) {
+		val torsoSlots = intArrayOf(SLOT_HIP, SLOT_WAIST, SLOT_CHEST)
+		for (k in torsoSlots) {
+			val qf = if (k in activeSet) proc.qFilt[k] else null
+			if (qf != null) {
+				val rtk = DoubleArray(mHead * 9)
+				val r0 = stand.rRaw0[k]
+				for (m in 0 until mHead) {
+					val f = headFps.idx[m]
+					val qo = f * 4
+					IkMath.quatToMat3(
+						qf[qo].toDouble(),
+						qf[qo + 1].toDouble(),
+						qf[qo + 2].toDouble(),
+						qf[qo + 3].toDouble(),
+						rTmp,
+						0,
+					)
+					IkMath.mat3MulTransB(rTmp, 0, r0, 0, rtk, m * 9)
+				}
+				rtHead[k] = rtk
+				hasRtHead[k] = true
+			}
+		}
+	}
 	return HeadCoresetBundle(
 		mHead = mHead,
 		headW = headFps.w,
@@ -2156,6 +2197,9 @@ internal fun UnifiedCalibrationSolver.buildHeadNeckCoreset(
 		pHmdHead = pHmdHead,
 		rHmdHead = rHmdHead,
 		headTurnFrames = headTurnFrames,
+		headT = headT,
+		hasRtHead = hasRtHead,
+		rtHead = rtHead,
 	)
 }
 
@@ -2618,6 +2662,14 @@ internal fun UnifiedCalibrationSolver.buildArmCoresets(
 		val pHandA = DoubleArray(ma * 3)
 		val rtChA = DoubleArray(ma * 9)
 		val rtUaA = DoubleArray(ma * 9)
+		val qHpA = if (SLOT_HIP in activeSet) proc.qFilt[SLOT_HIP] else null
+		val hasRtHipA = qHpA != null
+		val rtHipA = if (hasRtHipA) DoubleArray(ma * 9) else null
+		val r0HpA = if (hasRtHipA) stand.rRaw0[SLOT_HIP] else null
+		val qWaA = if (SLOT_WAIST in activeSet) proc.qFilt[SLOT_WAIST] else null
+		val hasRtWaA = qWaA != null
+		val rtWaA = if (hasRtWaA) DoubleArray(ma * 9) else null
+		val r0WaA = if (hasRtWaA) stand.rRaw0[SLOT_WAIST] else null
 		val rotUsable = proc.hasHandRotInput && proc.ctrlRotUsable[sideIdx] && proc.ctrlRot[sideIdx] != null
 		val rHandA = if (rotUsable) DoubleArray(ma * 9) else null
 		val nrA = if (rotUsable) BooleanArray(ma) else null
@@ -2646,6 +2698,14 @@ internal fun UnifiedCalibrationSolver.buildArmCoresets(
 			IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rtChA, m * 9)
 			IkMath.quatToMat3(qUa[qo].toDouble(), qUa[qo + 1].toDouble(), qUa[qo + 2].toDouble(), qUa[qo + 3].toDouble(), rTmp, 0)
 			IkMath.mat3MulTransB(rTmp, 0, r0Ua, 0, rtUaA, m * 9)
+			if (rtHipA != null && qHpA != null && r0HpA != null) {
+				IkMath.quatToMat3(qHpA[qo].toDouble(), qHpA[qo + 1].toDouble(), qHpA[qo + 2].toDouble(), qHpA[qo + 3].toDouble(), rTmp, 0)
+				IkMath.mat3MulTransB(rTmp, 0, r0HpA, 0, rtHipA, m * 9)
+			}
+			if (rtWaA != null && qWaA != null && r0WaA != null) {
+				IkMath.quatToMat3(qWaA[qo].toDouble(), qWaA[qo + 1].toDouble(), qWaA[qo + 2].toDouble(), qWaA[qo + 3].toDouble(), rTmp, 0)
+				IkMath.mat3MulTransB(rTmp, 0, r0WaA, 0, rtWaA, m * 9)
+			}
 			if (rHandA != null && cRot != null && nrA != null) {
 				IkMath.quatToMat3(
 					cRot[qo + 0].toDouble(),
@@ -2675,6 +2735,12 @@ internal fun UnifiedCalibrationSolver.buildArmCoresets(
 				needReset = nrA,
 				handRotUsable = rotUsable,
 				usesWristPos = false,
+				armIdx = aFps.idx.copyOf(),
+				hasRtHip = hasRtHipA,
+				rtHip = rtHipA,
+				hasRtWa = hasRtWaA,
+				rtWa = rtWaA,
+				damperGain = DoubleArray(ma) { 1.0 },
 			),
 		)
 	}
@@ -2809,7 +2875,7 @@ internal fun UnifiedCalibrationSolver.buildChainCoresets(
 	val rTmp = DoubleArray(9)
 	val rtTmp = DoubleArray(9)
 
-	val head = buildHeadNeckCoreset(proc, stand, uniformSampling, rTmp, rtTmp)
+	val head = buildHeadNeckCoreset(proc, stand, activeSet, uniformSampling, rTmp, rtTmp)
 	val lower = buildLowerBodyCoreset(proc, stand, activeSet, uniformSampling, excludeMask, rTmp, rtTmp)
 	val arm = buildArmCoresets(proc, stand, activeSet, uniformSampling, rTmp)
 	val svf = buildSvfExcitedCoreset(proc, stand, lower.diag.thTiltAvg, uniformSampling, pacer, excludeMask)
@@ -2852,5 +2918,8 @@ internal fun UnifiedCalibrationSolver.buildChainCoresets(
 		tiltSignCancelled = lower.diag.tiltSignCancelled,
 		walkFwdSamples = lower.diag.walkFwdSamples,
 		robustPsiBody0ForChest = null,
+		headT = head.headT,
+		hasRtHead = head.hasRtHead,
+		rtHead = head.rtHead,
 	)
 }

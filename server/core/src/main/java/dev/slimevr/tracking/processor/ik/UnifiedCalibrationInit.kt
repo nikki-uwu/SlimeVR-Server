@@ -1416,6 +1416,18 @@ internal fun UnifiedCalibrationSolver.computeKneeFlexionDamperGain(
 		val g = if (idx in 0 until nFull) smoothDamper[idx] else 1.0
 		lowerDamperGain[m] = if (g.isFinite()) g.coerceIn(gMin, 1.0) else 1.0
 	}
+	for (ad in coresets.arms) {
+		val aIdxArr = ad.armIdx
+		if (aIdxArr != null && ad.m > 0) {
+			val dgA = DoubleArray(ad.m) { 1.0 }
+			for (m in 0 until ad.m) {
+				val idx = aIdxArr[m]
+				val g = if (idx in 0 until nFull) smoothDamper[idx] else 1.0
+				dgA[m] = if (g.isFinite()) g.coerceIn(gMin, 1.0) else 1.0
+			}
+			ad.damperGain = dgA
+		}
+	}
 	return lowerDamperGain
 }
 
@@ -1949,6 +1961,113 @@ internal fun UnifiedCalibrationSolver.tryRefineErgonomicGripCand(
 	return winner
 }
 
+/** Precomputes curved-spine shoulder pivot and chest frame axes for wrist-target selection. */
+internal fun UnifiedCalibrationSolver.precomputeArmShoulderForWrist(
+	ad: ArmCoresetData,
+	s1Init: S1InitResult,
+	lNeckN: Double,
+	lHeadN: Double,
+	wShN: Double,
+	ryChL: DoubleArray,
+	ryChR: DoubleArray,
+	outPSh0: DoubleArray,
+	outRChY: DoubleArray,
+	outRChX: DoubleArray,
+) {
+	val ma = ad.m
+	if (ma <= 0) return
+	val rTmp1 = DoubleArray(9)
+	val rChA = DoubleArray(9)
+	val v3 = DoubleArray(3)
+	val rtHp = ad.rtHip
+	val useCs = ad.hasRtHip && rtHp != null
+	val rtWa = ad.rtWa
+	val useWaCs = useCs && ad.hasRtWa && rtWa != null
+	val ryHpL = if (useCs) DoubleArray(9) else null
+	val ryHpR = if (useCs) DoubleArray(9) else null
+	val ryWaL = if (useWaCs) DoubleArray(9) else null
+	val ryWaR = if (useWaCs) DoubleArray(9) else null
+	val rHpA = if (useCs) DoubleArray(9) else null
+	val rWaA = if (useCs) DoubleArray(9) else null
+	val rh9 = if (useCs) DoubleArray(9) else null
+	val rsl63 = if (useCs) DoubleArray(63) else null
+	val out4 = if (useCs) DoubleArray(4) else null
+	if (useCs && ryHpL != null && ryHpR != null) {
+		val psi0 = s1Init.psiBody0
+		val phiHp = s1Init.phiInit[SLOT_HIP]
+		IkMath.rotYMat3(phiHp, ryHpL, 0)
+		IkMath.rotYMat3(psi0 - phiHp, ryHpR, 0)
+		if (useWaCs && ryWaL != null && ryWaR != null) {
+			val phiWa = s1Init.phiInit[SLOT_WAIST]
+			IkMath.rotYMat3(phiWa, ryWaL, 0)
+			IkMath.rotYMat3(psi0 - phiWa, ryWaR, 0)
+		}
+	}
+	val dgArr = ad.damperGain
+	val hw = 0.5 * ad.sign * wShN
+	val hs = 0.5 * ad.sign
+	for (m in 0 until ma) {
+		val mo = m * 9
+		val po = m * 3
+		IkMath.mat3Mul(ryChL, 0, ad.rtCh, mo, rTmp1, 0)
+		IkMath.mat3Mul(rTmp1, 0, ryChR, 0, rChA, 0)
+		val pnx: Double
+		val pny: Double
+		val pnz: Double
+		val col1x: Double
+		val col1y: Double
+		val col1z: Double
+		if (useCs && ryHpL != null && ryHpR != null && rHpA != null && rWaA != null && rh9 != null && rsl63 != null && out4 != null) {
+			IkMath.mat3Mul(ryHpL, 0, rtHp, mo, rTmp1, 0)
+			IkMath.mat3Mul(rTmp1, 0, ryHpR, 0, rHpA, 0)
+			if (useWaCs && ryWaL != null && ryWaR != null) {
+				IkMath.mat3Mul(ryWaL, 0, rtWa, mo, rTmp1, 0)
+				IkMath.mat3Mul(rTmp1, 0, ryWaR, 0, rWaA, 0)
+			} else {
+				IkMath.slerpMat3(rHpA, 0, rChA, 0, 0.68, rWaA, 0, rTmp1, v3)
+			}
+			System.arraycopy(ad.rHmd, mo, rh9, 0, 9)
+			System.arraycopy(rHpA, 0, rsl63, 0, 9)
+			System.arraycopy(rWaA, 0, rsl63, 9, 9)
+			System.arraycopy(rChA, 0, rsl63, 18, 9)
+			AnalyticalSmoothSpine.computeRawDeltasRad(rh9, rsl63, out4)
+			val dg = if (dgArr != null && m < dgArr.size) dgArr[m] else 1.0
+			val dn = out4[0] * dg
+			val dc = out4[2] * dg
+			val cn = cos(dn)
+			val sn = sin(dn)
+			val cc = cos(dc)
+			val sc = sin(dc)
+			val nkY0 = rh9[1] * cn + rh9[2] * sn
+			val nkY1 = rh9[4] * cn + rh9[5] * sn
+			val nkY2 = rh9[7] * cn + rh9[8] * sn
+			pnx = ad.pHmd[po + 0] + lHeadN * rh9[2] - lNeckN * nkY0
+			pny = ad.pHmd[po + 1] + lHeadN * rh9[5] - lNeckN * nkY1
+			pnz = ad.pHmd[po + 2] + lHeadN * rh9[8] - lNeckN * nkY2
+			col1x = rChA[1] * cc + rChA[2] * sc
+			col1y = rChA[4] * cc + rChA[5] * sc
+			col1z = rChA[7] * cc + rChA[8] * sc
+		} else {
+			IkMath.mat3MulVec(ad.rHmd, mo, 0.0, -lNeckN, lHeadN, v3, 0)
+			pnx = ad.pHmd[po + 0] + v3[0]
+			pny = ad.pHmd[po + 1] + v3[1]
+			pnz = ad.pHmd[po + 2] + v3[2]
+			col1x = rChA[1]
+			col1y = rChA[4]
+			col1z = rChA[7]
+		}
+		outPSh0[po + 0] = pnx + hw * rChA[0]
+		outPSh0[po + 1] = pny + hw * rChA[3]
+		outPSh0[po + 2] = pnz + hw * rChA[6]
+		outRChY[po + 0] = col1x
+		outRChY[po + 1] = col1y
+		outRChY[po + 2] = col1z
+		outRChX[po + 0] = hs * rChA[0]
+		outRChX[po + 1] = hs * rChA[3]
+		outRChX[po + 2] = hs * rChA[6]
+	}
+}
+
 /**
  * 3-candidate wrist selector (`CTRL_EXPECTED`, `CTRL_FLIPPED`, `OPTICAL_ZERO`) executed on the
  * compact arm coreset (`<= 160` balls/side) when optional hand rotations are supplied.
@@ -1982,8 +2101,6 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 
 	val ryChL = DoubleArray(9)
 	val ryChR = DoubleArray(9)
-	val rTmp1 = DoubleArray(9)
-	val rChA = DoubleArray(9)
 	val v3 = DoubleArray(3)
 	IkMath.rotYMat3(phiCh, ryChL, 0)
 	IkMath.rotYMat3(psiBody0 - phiCh, ryChR, 0)
@@ -2038,23 +2155,8 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 			val rtUaY0 = rtUaY0PerArm[aIdx]
 			val rtUaY1 = rtUaY1PerArm[aIdx]
 			val rtUaY2 = rtUaY2PerArm[aIdx]
+			precomputeArmShoulderForWrist(ad, s1Init, lNeckN, lHeadN, wShN, ryChL, ryChR, pSh0, rChY, rChX)
 			for (m in 0 until ad.m) {
-				IkMath.mat3Mul(ryChL, 0, ad.rtCh, m * 9, rTmp1, 0)
-				IkMath.mat3Mul(rTmp1, 0, ryChR, 0, rChA, 0)
-				IkMath.mat3MulVec(ad.rHmd, m * 9, 0.0, -lNeckN, lHeadN, v3, 0)
-				val pnx = ad.pHmd[m * 3 + 0] + v3[0]
-				val pny = ad.pHmd[m * 3 + 1] + v3[1]
-				val pnz = ad.pHmd[m * 3 + 2] + v3[2]
-				val hw = 0.5 * ad.sign * wShN
-				pSh0[m * 3 + 0] = pnx + hw * rChA[0]
-				pSh0[m * 3 + 1] = pny + hw * rChA[3]
-				pSh0[m * 3 + 2] = pnz + hw * rChA[6]
-				rChY[m * 3 + 0] = rChA[1]
-				rChY[m * 3 + 1] = rChA[4]
-				rChY[m * 3 + 2] = rChA[7]
-				rChX[m * 3 + 0] = 0.5 * ad.sign * rChA[0]
-				rChX[m * 3 + 1] = 0.5 * ad.sign * rChA[3]
-				rChX[m * 3 + 2] = 0.5 * ad.sign * rChA[6]
 				val dst = mObsAll * 3
 				pSh0A[dst + 0] = pSh0[m * 3 + 0]
 				pSh0A[dst + 1] = pSh0[m * 3 + 1]

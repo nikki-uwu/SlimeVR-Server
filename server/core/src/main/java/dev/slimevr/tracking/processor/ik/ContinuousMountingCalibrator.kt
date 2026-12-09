@@ -909,7 +909,165 @@ class ContinuousMountingCalibrator {
 			)
 		}
 
-		private fun computePriorValidMask(uArr: Array<DoubleArray>?): Int {
+		internal data class OtpePriorContext(
+			val uNomPriors: Array<DoubleArray>?,
+			val usingLearnedU: Boolean,
+			val priorValidMask: Int,
+			val priorRRightOldQ4: DoubleArray?,
+			val priorHasMnt: BooleanArray?,
+		)
+
+		internal fun extractOtpePriorContext(
+			trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+		): OtpePriorContext {
+			if (trackerPositionEstimator == null) {
+				return OtpePriorContext(null, false, 0, null, null)
+			}
+			var learnedCount = 0
+			var priorValidMask = 0
+			val uNom = Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
+				DoubleArray(6).also { dst ->
+					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
+						trackerPositionEstimator.isEdgeWarmTrusted(e)
+					if (useLearned) {
+						trackerPositionEstimator.copyEdgeU(e, dst)
+						learnedCount++
+						priorValidMask = priorValidMask or (1 shl e)
+					} else {
+						trackerPositionEstimator.copyEdgePrior(e, dst)
+					}
+				}
+			}
+			val priorRRightOldQ4 = DoubleArray(NUM_TRACKERS * 4).also {
+				trackerPositionEstimator.copyLastMountRotQ4(it)
+			}
+			val priorHasMnt = BooleanArray(NUM_TRACKERS).also {
+				trackerPositionEstimator.copyHasMountFlags(it)
+			}
+			return OtpePriorContext(
+				uNomPriors = uNom,
+				usingLearnedU = (learnedCount > 0),
+				priorValidMask = priorValidMask,
+				priorRRightOldQ4 = priorRRightOldQ4,
+				priorHasMnt = priorHasMnt,
+			)
+		}
+
+		internal fun mergeOtpeWarmStartFromOutcome(
+			trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+			skeleton: HumanSkeleton,
+			outcome: SolveOutcome,
+			warmStart: Map<String, DoubleArray>?,
+			rolesSwappedToCanonical: Boolean,
+			preserveColdWarmStart: Boolean = false,
+		) {
+			if (trackerPositionEstimator == null || (warmStart == null && outcome.solvedStrapGamma == null)) return
+			trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
+			val keepMask = buildAllowKeepMask(
+				rawSlotForCanonical = outcome.rawSlotForCanonical,
+				rolesSwappedToCanonical = rolesSwappedToCanonical,
+				accelPolarityQuarantinedMask = outcome.accelPolarityQuarantinedMask,
+			)
+			var effWarm: LinkedHashMap<String, DoubleArray>? = warmStart?.let { LinkedHashMap(it) }
+			val effGam: DoubleArray? = outcome.solvedStrapGamma?.copyOf()
+			var effVmask = 0
+			var effSmask = 0
+			val fitRep = outcome.strapFitReport
+			val qMask = outcome.accelPolarityQuarantinedMask
+			val rawMap = outcome.rawSlotForCanonical
+			for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
+				val e = ed.index
+				val ps = ed.parent
+				val cs = ed.child
+				val mntOk = ps < outcome.confident.size &&
+					cs < outcome.confident.size &&
+					outcome.confident[ps] &&
+					outcome.confident[cs]
+				if (!mntOk) {
+					effWarm?.remove(ed.name)
+					if (effGam != null && e < effGam.size) effGam[e] = 0.0
+					continue
+				}
+				if (fitRep == null) continue
+				if ((qMask and ((1 shl ps) or (1 shl cs))) != 0) continue
+				val unmoved = ps < rawMap.size && cs < rawMap.size && rawMap[ps] == ps && rawMap[cs] == cs
+				val stE = fitRep.statusCode[e]
+				val canKeep = if (e < keepMask.size) keepMask[e] else true
+				when (stE) {
+					StrapFitCode.CONVERGED_SOLVE.code -> {
+						val uRes = fitRep.uResolved[ed.name]
+						if ((rolesSwappedToCanonical || unmoved) && uRes != null) {
+							if (effWarm == null) effWarm = LinkedHashMap()
+							effWarm[ed.name] = uRes
+							effVmask = effVmask or (1 shl e)
+						}
+					}
+
+					StrapFitCode.VERIFIED_PRIOR.code -> {
+						val uRes = fitRep.uResolved[ed.name]
+						if (canKeep && unmoved && uRes != null) {
+							if (effWarm == null) effWarm = LinkedHashMap()
+							effWarm[ed.name] = uRes
+							effVmask = effVmask or (1 shl e)
+						}
+					}
+
+					StrapFitCode.PRIOR_MISMATCH_SHIFTED.code -> {
+						if (canKeep && unmoved) {
+							effSmask = effSmask or (1 shl e)
+							effWarm?.remove(ed.name)
+						}
+					}
+
+					StrapFitCode.REUSED_UNVERIFIED.code -> {
+						if (effGam != null && e < effGam.size) effGam[e] = 0.0
+						val uRes = fitRep.uResolved[ed.name]
+						if (canKeep && unmoved) {
+							if (uRes != null) {
+								if (effWarm == null) effWarm = LinkedHashMap()
+								effWarm[ed.name] = uRes
+							} else {
+								effWarm?.remove(ed.name)
+							}
+						} else {
+							effWarm?.remove(ed.name)
+						}
+					}
+
+					StrapFitCode.COLD_UNOBSERVED.code -> {
+						val estWasTrusted = trackerPositionEstimator.isEdgeGreen(e) ||
+							trackerPositionEstimator.isEdgeWarmTrusted(e)
+						if (!preserveColdWarmStart || (estWasTrusted && canKeep)) {
+							effWarm?.remove(ed.name)
+							if (effGam != null && e < effGam.size) effGam[e] = 0.0
+						}
+					}
+				}
+			}
+
+			if (effGam != null) {
+				trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+					savedOffsets = effWarm,
+					strapGamma = effGam,
+					skeleton = skeleton,
+					allowKeepMask = keepMask,
+					verifiedMask = effVmask,
+					shiftedMask = effSmask,
+				)
+			} else if (effWarm != null) {
+				trackerPositionEstimator.loadWarmStartDoubleArrays(
+					savedOffsets = effWarm,
+					strapGamma = null,
+					skeleton = skeleton,
+					allowKeepMask = keepMask,
+					verifiedMask = effVmask,
+					shiftedMask = effSmask,
+				)
+				trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
+			}
+		}
+
+		internal fun computePriorValidMask(uArr: Array<DoubleArray>?): Int {
 			if (uArr == null) return 0
 			var mask = 0
 			val nRows = min(IkDefaults.TOTAL_EDGE_SLOTS, uArr.size)
@@ -1256,7 +1414,8 @@ class ContinuousMountingCalibrator {
 	private var stHmdYaw: DoubleArray? = null
 	private var stHmdY: DoubleArray? = null
 	private var standHead: Int = 0
-	private var standCount: Int = 0
+	internal var standCount: Int = 0
+		private set
 	private var stillStartSec: Double = -1.0
 	private var stillStartHmdY: Double = 0.0
 
@@ -1272,7 +1431,7 @@ class ContinuousMountingCalibrator {
 
 	// Preallocated tick scratch (0 heap allocs during tickFromSkeleton)
 	private val trackerScratch = arrayOfNulls<Tracker>(MAX_SLOTS)
-	private val captureHelper = IkSkeletonCaptureHelper(MAX_SLOTS)
+	internal val captureHelper = IkSkeletonCaptureHelper(MAX_SLOTS)
 	private var directSampleStride: Int = 1
 	private var directSampleIndex: Long = 0L
 
@@ -1439,7 +1598,7 @@ class ContinuousMountingCalibrator {
 	@Synchronized
 	fun onTrackingPausedOrHmdOutage() {
 		if (state == State.IDLE) return
-		captureHelper.resetTickStampsOnly()
+		captureHelper.clearTickTiming()
 		stillStartSec = -1.0
 	}
 
@@ -1456,20 +1615,19 @@ class ContinuousMountingCalibrator {
 			return
 		}
 		val head = skeleton.headTracker
-		if (head == null || !head.status.sendData || !head.hasPosition || !head.hasRotation) {
+		val headTickNs = head?.lastDataTickNs ?: 0L
+		if (head == null ||
+			!head.status.sendData ||
+			!head.hasPosition ||
+			!head.hasRotation ||
+			(headTickNs > 0L && (nowNs - headTickNs) > STALE_IMU_NS)
+		) {
 			onTrackingPausedOrHmdOutage()
 			return
 		}
 		val hpHead = head.position
 		val hqHead = head.getRotation()
-		if (!hpHead.x.isFinite() ||
-			!hpHead.y.isFinite() ||
-			!hpHead.z.isFinite() ||
-			!hqHead.x.isFinite() ||
-			!hqHead.y.isFinite() ||
-			!hqHead.z.isFinite() ||
-			!hqHead.w.isFinite()
-		) {
+		if (!IkMath.isFiniteXYZ(hpHead.x, hpHead.y, hpHead.z) || !IkMath.isFiniteNonZeroQuat(hqHead, 1e-24)) {
 			onTrackingPausedOrHmdOutage()
 			return
 		}
@@ -2537,106 +2695,14 @@ class ContinuousMountingCalibrator {
 		warmStart: Map<String, DoubleArray>?,
 		rolesSwappedToCanonical: Boolean,
 	) {
-		if (trackerPositionEstimator == null || (warmStart == null && outcome.solvedStrapGamma == null)) return
-		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-		val keepMask = buildAllowKeepMask(
-			rawSlotForCanonical = outcome.rawSlotForCanonical,
+		mergeOtpeWarmStartFromOutcome(
+			trackerPositionEstimator = trackerPositionEstimator,
+			skeleton = skeleton,
+			outcome = outcome,
+			warmStart = warmStart,
 			rolesSwappedToCanonical = rolesSwappedToCanonical,
-			accelPolarityQuarantinedMask = outcome.accelPolarityQuarantinedMask,
+			preserveColdWarmStart = false,
 		)
-		var effWarm: LinkedHashMap<String, DoubleArray>? = warmStart?.let { LinkedHashMap(it) }
-		val effGam: DoubleArray? = outcome.solvedStrapGamma?.copyOf()
-		var effVmask = 0
-		var effSmask = 0
-		val fitRep = outcome.strapFitReport
-		val qMask = outcome.accelPolarityQuarantinedMask
-		val rawMap = outcome.rawSlotForCanonical
-		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
-			val e = ed.index
-			val ps = ed.parent
-			val cs = ed.child
-			val mntOk = ps < outcome.confident.size &&
-				cs < outcome.confident.size &&
-				outcome.confident[ps] &&
-				outcome.confident[cs]
-			if (!mntOk) {
-				effWarm?.remove(ed.name)
-				if (effGam != null && e < effGam.size) effGam[e] = 0.0
-				continue
-			}
-			if (fitRep == null) continue
-			if ((qMask and ((1 shl ps) or (1 shl cs))) != 0) continue
-			val unmoved = ps < rawMap.size && cs < rawMap.size && rawMap[ps] == ps && rawMap[cs] == cs
-			val stE = fitRep.statusCode[e]
-			val canKeep = if (e < keepMask.size) keepMask[e] else true
-			when (stE) {
-				StrapFitCode.CONVERGED_SOLVE.code -> {
-					val uRes = fitRep.uResolved[ed.name]
-					if ((rolesSwappedToCanonical || unmoved) && uRes != null) {
-						if (effWarm == null) effWarm = LinkedHashMap()
-						effWarm[ed.name] = uRes
-						effVmask = effVmask or (1 shl e)
-					}
-				}
-
-				StrapFitCode.VERIFIED_PRIOR.code -> {
-					val uRes = fitRep.uResolved[ed.name]
-					if (canKeep && unmoved && uRes != null) {
-						if (effWarm == null) effWarm = LinkedHashMap()
-						effWarm[ed.name] = uRes
-						effVmask = effVmask or (1 shl e)
-					}
-				}
-
-				StrapFitCode.PRIOR_MISMATCH_SHIFTED.code -> {
-					if (canKeep && unmoved) {
-						effSmask = effSmask or (1 shl e)
-						effWarm?.remove(ed.name)
-					}
-				}
-
-				StrapFitCode.REUSED_UNVERIFIED.code -> {
-					if (effGam != null && e < effGam.size) effGam[e] = 0.0
-					val uRes = fitRep.uResolved[ed.name]
-					if (canKeep && unmoved) {
-						if (uRes != null) {
-							if (effWarm == null) effWarm = LinkedHashMap()
-							effWarm[ed.name] = uRes
-						} else {
-							effWarm?.remove(ed.name)
-						}
-					} else {
-						effWarm?.remove(ed.name)
-					}
-				}
-
-				StrapFitCode.COLD_UNOBSERVED.code -> {
-					effWarm?.remove(ed.name)
-					if (effGam != null && e < effGam.size) effGam[e] = 0.0
-				}
-			}
-		}
-
-		if (effGam != null) {
-			trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
-				savedOffsets = effWarm,
-				strapGamma = effGam,
-				skeleton = skeleton,
-				allowKeepMask = keepMask,
-				verifiedMask = effVmask,
-				shiftedMask = effSmask,
-			)
-		} else if (effWarm != null) {
-			trackerPositionEstimator.loadWarmStartDoubleArrays(
-				savedOffsets = effWarm,
-				strapGamma = null,
-				skeleton = skeleton,
-				allowKeepMask = keepMask,
-				verifiedMask = effVmask,
-				shiftedMask = effSmask,
-			)
-			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
-		}
 	}
 
 	@Synchronized
@@ -2675,33 +2741,11 @@ class ContinuousMountingCalibrator {
 			lowerLegLen = lowerLegLen,
 		)
 
-		var learnedCount = 0
-		var priorValidMask = 0
-		var priorRRightOldQ4: DoubleArray? = null
-		var priorHasMnt: BooleanArray? = null
-		val uNom: Array<DoubleArray>? = if (trackerPositionEstimator != null) {
-			priorRRightOldQ4 = DoubleArray(NUM_TRACKERS * 4).also { trackerPositionEstimator.copyLastMountRotQ4(it) }
-			priorHasMnt = BooleanArray(NUM_TRACKERS).also { trackerPositionEstimator.copyHasMountFlags(it) }
-			Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
-				DoubleArray(6).also { dst ->
-					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
-						trackerPositionEstimator.isEdgeWarmTrusted(e)
-					if (useLearned) {
-						trackerPositionEstimator.copyEdgeU(e, dst)
-						learnedCount++
-						priorValidMask = priorValidMask or (1 shl e)
-					} else {
-						trackerPositionEstimator.copyEdgePrior(e, dst)
-					}
-				}
-			}
-		} else {
-			null
-		}
+		val otpeCtx = extractOtpePriorContext(trackerPositionEstimator)
 		val priorStatus = PhysicsProportionsCalibrator.detectStatus(hpm).status
 		val outcome = stopAndSolve(
-			uNomPriors = uNom,
-			usingLearnedU = (learnedCount > 0),
+			uNomPriors = otpeCtx.uNomPriors,
+			usingLearnedU = otpeCtx.usingLearnedU,
 			headShift = headShift,
 			neckLength = neckLength,
 			shouldersWidth = shouldersWidth,
@@ -2716,9 +2760,9 @@ class ContinuousMountingCalibrator {
 			lowerLegLen = lowerLegLen,
 			hipsWidth = hipsWidth,
 			priorStatus = priorStatus,
-			priorValidMask = priorValidMask,
-			priorRRightOldQ4 = priorRRightOldQ4,
-			priorHasMnt = priorHasMnt,
+			priorValidMask = otpeCtx.priorValidMask,
+			priorRRightOldQ4 = otpeCtx.priorRRightOldQ4,
+			priorHasMnt = otpeCtx.priorHasMnt,
 		)
 		if (!outcome.valid) {
 			LogManager.info("[ContinuousMount] Stop: ${outcome.result.summary}")

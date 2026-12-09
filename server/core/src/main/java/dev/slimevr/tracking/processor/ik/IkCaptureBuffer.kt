@@ -391,7 +391,8 @@ internal class IkSkeletonCaptureHelper(initialMaxTrackers: Int = IkDefaults.NUM_
 		private set
 	var lastSampleNs: Long = 0L
 		private set
-	private var hasLastSample: Boolean = false
+	var hasLastSample: Boolean = false
+		private set
 	val handCache = HandFallbackCache()
 	val scratchHmdPos3 = FloatArray(3)
 	val scratchHmdRot4 = floatArrayOf(0f, 0f, 0f, 1f)
@@ -430,12 +431,16 @@ internal class IkSkeletonCaptureHelper(initialMaxTrackers: Int = IkDefaults.NUM_
 		prevHandRTickNs = 0L
 	}
 
-	fun resetTiming() {
+	fun clearTickTiming() {
 		resetTickStampsOnly()
-		minSampleIntervalNs = DEFAULT_MIN_SAMPLE_INTERVAL_NS
 		handCache.clear()
 		resolvedHandL = null
 		resolvedHandR = null
+	}
+
+	fun resetTiming() {
+		clearTickTiming()
+		minSampleIntervalNs = DEFAULT_MIN_SAMPLE_INTERVAL_NS
 	}
 
 	fun doubleSampleInterval(): Long {

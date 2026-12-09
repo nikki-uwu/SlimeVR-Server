@@ -717,11 +717,14 @@ class SeatedLyingDriftEstimatorTest {
 		assertTrue(tel0.blk5AdmittedCount[2] >= 100, "0 dpm breathing blocks=${tel0.blk5AdmittedCount[2]}")
 		assertTrue(abs(tel0.appliedSeatedDeg[2]) < 1.5, "0 dpm collider residual=${tel0.appliedSeatedDeg[2]} deg >= 1.5 deg")
 
-		// 3b. At +4.5 dpm true drift over 10 min (45 deg total drift) -> residual < 4.0 deg
+		// 3b. At +4.5 dpm true drift over 10 min (45 deg total drift): B2 always-on varPost retains true
+		// posterior uncertainty during early blocks (~4.10 deg cold-start ramp residual = 90.9% suppression,
+		// matching Python 072b293 to 6e-7 deg and LESSONS_LEARNED Sec 8.1 3.13-4.22 deg; steady-state ~4.36 dpm).
 		val tel45 = runBreathingCollider(4.5)
 		val residual45 = abs(45.0 + tel45.appliedSeatedDeg[2])
 		assertTrue(tel45.blk5AdmittedCount[2] >= 100, "+4.5 dpm breathing blocks=${tel45.blk5AdmittedCount[2]}")
-		assertTrue(residual45 < 4.0, "+4.5 dpm collider residual=$residual45 deg (applied=${tel45.appliedSeatedDeg[2]}) >= 4.0 deg")
+		assertTrue(residual45 < 4.5, "+4.5 dpm collider residual=$residual45 deg (applied=${tel45.appliedSeatedDeg[2]}) >= 4.5 deg")
+		assertTrue(tel45.estDriftDpm[2] > 4.2, "+4.5 dpm steady-state estDriftDpm=${tel45.estDriftDpm[2]} <= 4.2 dpm")
 	}
 
 	@Test

@@ -152,8 +152,9 @@ class FirstTimeSetupCalibrator {
 	private var snapshotPoolTrackers: List<Tracker> = emptyList()
 
 	// SoA capture buffers (allocated dynamically from INITIAL_CAP up to MAX_FRAMES, nulled on apply/cancel/error/shutdown)
-	private var capBuf: IkCaptureBuffer? = null
-	private val captureHelper = IkSkeletonCaptureHelper(IkDefaults.NUM_IMUS)
+	internal var capBuf: IkCaptureBuffer? = null
+		private set
+	internal val captureHelper = IkSkeletonCaptureHelper(IkDefaults.NUM_IMUS)
 
 	// Preallocated capture tick scratch (zero allocation per tick)
 	private var liveCurRawMats: DoubleArray = DoubleArray(0)
@@ -162,7 +163,8 @@ class FirstTimeSetupCalibrator {
 	private val liveCurHmdMat = DoubleArray(9)
 	private val livePrevHmdMat = DoubleArray(9)
 	private val livePrevHmdPos = FloatArray(3)
-	private var hasLivePrev: Boolean = false
+	internal var hasLivePrev: Boolean = false
+		private set
 	private var hasLiveRef: Boolean = false
 	private var prevLiveTSec: Double = 0.0
 	private var standYRef: Double = 0.0
@@ -368,23 +370,46 @@ class FirstTimeSetupCalibrator {
 		cancel()
 	}
 
+	@Synchronized
+	fun onTrackingPausedOrHmdOutage() {
+		if (captureState == SetupState.CAPTURING) {
+			captureHelper.clearTickTiming()
+			hasLivePrev = false
+		}
+	}
+
 	@JvmOverloads
 	@Synchronized
 	fun captureTickFromSkeleton(skeleton: HumanSkeleton, nowNs: Long = System.nanoTime()) {
 		if (captureState != SetupState.CAPTURING) return
 		val buf = capBuf ?: return
+		if (skeleton.getPauseTracking()) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
 
-		val head = skeleton.headTracker ?: return
-		if (!head.status.sendData || !head.hasPosition || !head.hasRotation) return
+		val head = skeleton.headTracker
+		val headTickNs = head?.lastDataTickNs ?: 0L
+		if (head == null ||
+			!head.status.sendData ||
+			!head.hasPosition ||
+			!head.hasRotation ||
+			(headTickNs > 0L && (nowNs - headTickNs) > STALE_IMU_NS)
+		) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
+		val ph = head.position
+		val qh = head.getRotation()
+		if (!IkMath.isFiniteXYZ(ph.x, ph.y, ph.z) || !IkMath.isFiniteNonZeroQuat(qh, 1e-24)) {
+			onTrackingPausedOrHmdOutage()
+			return
+		}
 		if (!captureHelper.isTickReady200Hz(nowNs, capturedTrackers, kTotal, head)) return
 
 		captureHelper.resolveHands(skeleton, nowNs)
 		val lHand = captureHelper.resolvedHandL
 		val rHand = captureHelper.resolvedHandR
-
-		val ph = head.position
-		val qh = head.getRotation()
-		if (!IkMath.isFiniteXYZ(ph.x, ph.y, ph.z) || !IkMath.isFiniteNonZeroQuat(qh)) return
 
 		captureHelper.recordTickTimestamps(capturedTrackers, kTotal, head, lHand, rHand, nowNs)
 
@@ -663,10 +688,7 @@ class FirstTimeSetupCalibrator {
 				val s = initialSlots[bi]
 				if (!hasHip && s == IkDefaults.IMU_WAIST) IkDefaults.IMU_HIP else s
 			}
-			val usingLearnedU = (0 until IkDefaults.TOTAL_EDGE_SLOTS).any { e ->
-				trackerPositionEstimator.isEdgeGreen(e) || trackerPositionEstimator.isEdgeWarmTrusted(e)
-			}
-
+			val otpeCtx = ContinuousMountingCalibrator.extractOtpePriorContext(trackerPositionEstimator)
 			val propCal = PhysicsProportionsCalibrator()
 			val prop = solveWithSlotMapping(
 				propCal = propCal,
@@ -674,9 +696,12 @@ class FirstTimeSetupCalibrator {
 				slotMapping = initialCanonicalSlots,
 				floorY = floorY,
 				uNom = uNom,
-				usingLearnedU = usingLearnedU,
+				usingLearnedU = otpeCtx.usingLearnedU,
 				runAssignedSwaps = true,
 				blindUnassignedMode = false,
+				priorValidMask = otpeCtx.priorValidMask,
+				priorRRightOldQ4 = otpeCtx.priorRRightOldQ4,
+				priorHasMnt = otpeCtx.priorHasMnt,
 			)
 
 			val swapCands = prop.swapCandidates
@@ -1044,7 +1069,23 @@ class FirstTimeSetupCalibrator {
 				if (applyMounting && effectiveProp.mountingAvailable) {
 					val effGam = effectiveProp.solvedStrapGamma
 					lastAppliedStrapGamma = effGam?.copyOf()
-					if ((effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) || effGam != null) {
+					val mntOut = effectiveCal.getLastMountingOutcomeForMerge()
+					if (mntOut != null) {
+						val origForKeep = if (needReSolve) {
+							buildOrigSlotForCanonical(pendingInitialCanonicalSlots, targetSlots)
+						} else {
+							pendingRawSlotForCanonical
+						}
+						val mntOutEff = mntOut.copy(rawSlotForCanonical = origForKeep.copyOf())
+						ContinuousMountingCalibrator.mergeOtpeWarmStartFromOutcome(
+							trackerPositionEstimator = trackerPositionEstimator,
+							skeleton = skeleton,
+							outcome = mntOutEff,
+							warmStart = effectiveWarmStart,
+							rolesSwappedToCanonical = rolesSwappedToCanonical,
+							preserveColdWarmStart = true,
+						)
+					} else if ((effectiveWarmStart != null && effectiveWarmStart.isNotEmpty()) || effGam != null) {
 						val qMask = effectiveProp.accelPolarityQuarantinedMask
 						val origForKeep = if (needReSolve) {
 							buildOrigSlotForCanonical(pendingInitialCanonicalSlots, targetSlots)
@@ -1367,6 +1408,9 @@ class FirstTimeSetupCalibrator {
 		runAssignedSwaps: Boolean,
 		blindUnassignedMode: Boolean = false,
 		releaseBufAfterExtract: Boolean = false,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
 	): PhysicsProportionsCalibrator.CalibrationProposal {
 		if (!releaseBufAfterExtract && capBuf!!.count > MAX_RETAINED_SOLVE_FRAMES) {
 			capBuf!!.compactHalfInPlace()
@@ -1436,6 +1480,9 @@ class FirstTimeSetupCalibrator {
 			slotMapping = slotMapping,
 			isImuFlags = isImuFlags,
 			hasAccelerationFlags = hasAccelFlags,
+			priorValidMask = priorValidMask,
+			priorRRightOldQ4 = priorRRightOldQ4,
+			priorHasMnt = priorHasMnt,
 		)
 	}
 

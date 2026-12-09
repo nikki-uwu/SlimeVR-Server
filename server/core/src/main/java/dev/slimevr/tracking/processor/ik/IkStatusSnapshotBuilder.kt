@@ -121,8 +121,18 @@ internal fun IkHeadingManager.applySolvedStrapWarmStartAndPersist(
 	rawSlotMap: IntArray,
 	doSwaps: Boolean,
 	qMask: Int,
+	mountOutcome: ContinuousMountingCalibrator.SolveOutcome? = null,
 ) {
-	if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
+	if (mountOutcome != null) {
+		ContinuousMountingCalibrator.mergeOtpeWarmStartFromOutcome(
+			trackerPositionEstimator = trackerPositionEstimator,
+			skeleton = skeleton,
+			outcome = mountOutcome,
+			warmStart = warmStart,
+			rolesSwappedToCanonical = doSwaps,
+			preserveColdWarmStart = true,
+		)
+	} else if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
 		if (strapGamma != null) {
 			val keepMask = ContinuousMountingCalibrator.buildAllowKeepMask(
 				rawSlotForCanonical = rawSlotMap,

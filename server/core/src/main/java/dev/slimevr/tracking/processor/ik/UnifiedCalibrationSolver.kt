@@ -128,6 +128,10 @@ internal object UnifiedCalibrationSolver {
 	const val DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
 	const val DEFAULT_SPINE_PRIOR_NEFF_NORM = true
 	const val DEFAULT_ARM_SIG_DIST_M = 0.025
+	const val ARM_KSTA_PRIOR_MU: Double = 0.955
+	const val ARM_KSTA_PRIOR_SIG: Double = 0.025
+	const val ARM_KSTA_LB: Double = 0.91
+	const val ARM_KSTA_UB: Double = 1.04
 	const val STOCK_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.35
 	const val SOLVER_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.36
 	const val DEFAULT_SHOULDERS_WIDTH_TOL_M: Double = 0.002
