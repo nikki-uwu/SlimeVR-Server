@@ -162,6 +162,7 @@ class OvernightUnifiedIntegrationTest {
 			turning: Boolean = true,
 			mountYaws: DoubleArray = doubleArrayOf(35.0, -70.0, 110.0, -45.0, 80.0, -120.0, 50.0, -90.0, 140.0),
 			mountTilts: DoubleArray = doubleArrayOf(4.0, -5.0, 6.0, -4.0, 5.0, -3.0, 4.0, -5.0, 5.0),
+			torso3d: Boolean = false,
 		): MotionSample {
 			val lNeck = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
 			val lHead = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
@@ -213,9 +214,20 @@ class OvernightUnifiedIntegrationTest {
 				val stepPh = if (isTurnWalk) 4.2 * walkT else 0.0
 				val rollWave = if (turning && !isStand) sin(2.0 * activeT) else 0.0
 
-				val qHip = eulerYzxDeg(bodyYaw, -18.0 * sq, 2.0 * rollWave)
-				val qWa = eulerYzxDeg(bodyYaw, -30.0 * sq, 3.0 * rollWave)
-				val qCh = eulerYzxDeg(bodyYaw, -40.0 * sq, 4.0 * rollWave)
+				val qHip: Quaternion
+				val qWa: Quaternion
+				val qCh: Quaternion
+				if (torso3d && isTurnWalk) {
+					val tw = sin(2.6 * walkT)
+					val rl = sin(2.3 * walkT)
+					qHip = eulerYzxDeg(bodyYaw + 10.0 * tw, -18.0 * sq + 10.0 * sin(3.1 * walkT), 12.0 * rl)
+					qWa = eulerYzxDeg(bodyYaw + 20.0 * tw, -30.0 * sq + 14.0 * sin(2.9 * walkT), 18.0 * rl)
+					qCh = eulerYzxDeg(bodyYaw + 30.0 * tw, -40.0 * sq + 16.0 * sin(2.7 * walkT), 24.0 * rl)
+				} else {
+					qHip = eulerYzxDeg(bodyYaw, -18.0 * sq, 2.0 * rollWave)
+					qWa = eulerYzxDeg(bodyYaw, -30.0 * sq, 3.0 * rollWave)
+					qCh = eulerYzxDeg(bodyYaw, -40.0 * sq, 4.0 * rollWave)
+				}
 				val stepL = if (isTurnWalk) 30.0 * max(-0.3, sin(stepPh)) else 0.0
 				val stepR = if (isTurnWalk) 30.0 * max(-0.3, -sin(stepPh)) else 0.0
 				val qThL = eulerYzxDeg(bodyYaw, 55.0 * sq + stepL, 0.0)
@@ -299,6 +311,7 @@ class OvernightUnifiedIntegrationTest {
 		}
 
 		private val SYNTH_28_TURN by lazy { buildSynthMotion(durS = 28.0, dt = 0.02, turning = true) }
+		private val SYNTH_28_TURN_TORSO3D by lazy { buildSynthMotion(durS = 28.0, dt = 0.02, turning = true, torso3d = true) }
 		private val SYNTH_26_TURN by lazy { buildSynthMotion(durS = 26.0, dt = 0.02, turning = true) }
 		private val SYNTH_24_NO_TURN by lazy { buildSynthMotion(durS = 24.0, dt = 0.02, turning = false) }
 		private val SYNTH_22_TURN by lazy { buildSynthMotion(durS = 22.0, dt = 0.02, turning = true) }
@@ -531,6 +544,9 @@ class OvernightUnifiedIntegrationTest {
 	@Test
 	fun test2_ColdWipeRegressionFixMountingProportionsAndFirstTimeSetupPersistYaml(@TempDir tmpDir: Path) {
 		val seq = SYNTH_28_TURN
+		// Everyday Auto-Mount gates cold strap locks on dispersion-calibrated Rao observability
+		// (strapGamma >= 0.65, minCompGamma >= 0.35), so torso edges require genuine 3D torso twist/roll.
+		val seqMount = SYNTH_28_TURN_TORSO3D
 
 		// Run all 6 independent (topology x calibrator) flows in parallel with isolated Trackers/Skeletons/YAML files
 		val topoFlags = booleanArrayOf(false, true)
@@ -567,17 +583,17 @@ class OvernightUnifiedIntegrationTest {
 					try {
 						mgr.handleMountingAction("start")
 						val t0Ns = System.nanoTime()
-						for (i in 0 until seq.n) {
-							headT.position = seq.ph[i]
-							headT.setRotation(seq.qH[i])
-							lHandT.position = seq.pLh[i]
-							rHandT.position = seq.pRh[i]
+						for (i in 0 until seqMount.n) {
+							headT.position = seqMount.ph[i]
+							headT.setRotation(seqMount.qH[i])
+							lHandT.position = seqMount.pLh[i]
+							rHandT.position = seqMount.pRh[i]
 							for (j in slotList.indices) {
 								val s = slotList[j]
-								imus[j].setRotation(seq.qRaw[i][s])
-								imus[j].setAcceleration(seq.aLocal[i][s])
+								imus[j].setRotation(seqMount.qRaw[i][s])
+								imus[j].setAcceleration(seqMount.aLocal[i][s])
 							}
-							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+							mgr.preUpdatePose(t0Ns + (seqMount.tSec[i] * 1e9).toLong())
 						}
 						val snap = mgr.handleMountingAction("stop")
 						assertTrue(snap.mounting.lastResult?.appliedCount ?: 0 >= expectedGreen)

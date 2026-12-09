@@ -312,6 +312,26 @@ internal fun UnifiedCalibrationSolver.finalizeBlockInflate(acc4: DoubleArray, le
 	return max(1.0, msB * dofRatio * bartlett).coerceIn(1.0, 12.0)
 }
 
+internal fun UnifiedCalibrationSolver.finalizeEdgeRaoDispersion(
+	acc4: DoubleArray,
+	lenB: Int,
+	dofRatio: Double,
+	sumWEff: Double = 0.0,
+): Double {
+	if (lenB <= 0 || acc4[3] < 6.0) return 1.0
+	val denom = acc4[0]
+	if (denom <= 1e-12) return 1.0
+	val nEff = if (sumWEff >= 6.0) sumWEff else acc4[3]
+	val msB = denom / nEff
+	val rho1 = acc4[1] / (denom + 1e-12)
+	val rho2 = acc4[2] / (denom + 1e-12)
+	val r1Pos = if (rho1 > 0.0) rho1 else 0.0
+	val r2Pos = if (rho2 > 0.0) rho2 else 0.0
+	val bartlett = (1.0 + 2.0 * ((2.0 / 3.0) * r1Pos + (1.0 / 3.0) * r2Pos)).coerceIn(1.0, 4.0)
+	// Physical soft-tissue + IMU SVF4 floor: sigma_min = 0.70 * sqrt(0.50) ~= 0.495 m/s^2
+	return (msB * dofRatio * bartlett).coerceIn(0.50, 12.0)
+}
+
 // Exact nonlinear curvature ratio kappa_e = max(0, crossE_e) / selfE_e and per-edge Newey-West
 // dispersion inflation for R5 (zpSVF4) edges. In 0.5*||R_y(phi_p)*a_p - R_y(phi_c)*a_c||^2,
 // Gauss-Newton J^T J uses self-energy ||a_c||^2 (inflating curvature from uncorrelated noise!),
@@ -1748,6 +1768,7 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 	bonesOut: DoubleArray,
 	lap: LaplaceState,
 	strapGamma: DoubleArray,
+	minCompGamma: DoubleArray? = null,
 ): Map<String, DoubleArray>? {
 	val layout = ctx.layout
 	if (!ctx.config.computeStrapWarmStart || layout.svfEdges.isEmpty()) return null
@@ -1768,12 +1789,14 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 		val uc1 = xOpt[uPtr + 4]
 		val uc2 = xOpt[uPtr + 5]
 		var gSum = 0.0
+		var gMin = 1.0
 		for (c in 0 until 6) {
 			qSlot.fill(0.0)
 			qSlot[uPtr + c] = 1.0
 			val gVal = queryLaplaceObs(lap, ctx.solveBones, qSlot, condOnHeight = false, ctx.zPost, ctx.zPrior)
 				.second.coerceIn(0.0, 1.0)
 			gSum += gVal
+			if (gVal < gMin) gMin = gVal
 		}
 		val edgeGam = gSum / 6.0
 		uPtr += 6
@@ -1799,9 +1822,711 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 			raw6[5] = uc2
 		}
 		strapGamma[eIdx] = edgeGam
+		if (minCompGamma != null && eIdx < minCompGamma.size) {
+			minCompGamma[eIdx] = gMin
+		}
 		map[OnlineTrackerPositionEstimator.ALL_EDGES[eIdx].name] = projectStrapEdgeWarmStart(eIdx, raw6, bonesOut)
 	}
 	return if (map.isNotEmpty()) map else null
+}
+
+private val RAO_LAMBDA_PRIOR_DIAG = doubleArrayOf(
+	1.0 / (0.07 * 0.07),
+	1.0 / (0.20 * 0.20),
+	1.0 / (0.09 * 0.09),
+	1.0 / (0.07 * 0.07),
+	1.0 / (0.20 * 0.20),
+	1.0 / (0.09 * 0.09),
+)
+
+private val RAO_PERM_SWAP = intArrayOf(3, 4, 5, 0, 1, 2)
+
+private class RaoEdgeNormalEq(
+	val gMat: DoubleArray,
+	val bVec: DoubleArray,
+	val y2: Double,
+	val inflRao: Double,
+	val uOptOtpe: DoubleArray,
+)
+
+internal class UnifiedMapInternalBundle(
+	val ctx: MapSolveContext,
+	val stage3: Stage3Result,
+	val lap: LaplaceState,
+	val mapOut: MapSolveOutput,
+	val minCompGamma: DoubleArray,
+)
+
+internal fun UnifiedCalibrationSolver.buildEmptyStrapFitReport(
+	strapGamma: DoubleArray? = null,
+	minCompGamma: DoubleArray? = null,
+): StrapPriorFitReport {
+	val sg = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	if (strapGamma != null) {
+		val nC = min(IkDefaults.TOTAL_EDGE_SLOTS, strapGamma.size)
+		System.arraycopy(strapGamma, 0, sg, 0, nC)
+	}
+	val mcg = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	if (minCompGamma != null) {
+		val nC = min(IkDefaults.TOTAL_EDGE_SLOTS, minCompGamma.size)
+		System.arraycopy(minCompGamma, 0, mcg, 0, nC)
+	}
+	return StrapPriorFitReport(
+		statusCode = IntArray(IkDefaults.TOTAL_EDGE_SLOTS) { StrapFitCode.COLD_UNOBSERVED.code },
+		strapGamma = sg,
+		minCompGamma = mcg,
+		dEff = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		relRmsPrior = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		relRmsMap = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		duMaxM = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		t2Score = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		t2Crit = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+		verifiedMask = 0,
+		shiftedMask = 0,
+		uResolved = emptyMap(),
+	)
+}
+
+private fun unpackPriorRRightOldMat3(priorRRightOld: DoubleArray, slot: Int, outMat9: DoubleArray) {
+	if (priorRRightOld.size == 81 && slot in 0 until 9) {
+		System.arraycopy(priorRRightOld, slot * 9, outMat9, 0, 9)
+		return
+	}
+	val off = slot * 4
+	if (off + 3 < priorRRightOld.size) {
+		val x = priorRRightOld[off + 0]
+		val y = priorRRightOld[off + 1]
+		val z = priorRRightOld[off + 2]
+		val w = priorRRightOld[off + 3]
+		val n2 = x * x + y * y + z * z + w * w
+		if (n2.isFinite() && n2 >= 1e-12) {
+			val inv = 1.0 / sqrt(n2)
+			IkMath.quatToMat3(x * inv, y * inv, z * inv, w * inv, outMat9, 0)
+			return
+		}
+	}
+	outMat9.fill(0.0)
+	outMat9[0] = 1.0
+	outMat9[4] = 1.0
+	outMat9[8] = 1.0
+}
+
+private fun isAllFinite6(v: DoubleArray): Boolean = v.size >= 6 &&
+	v[0].isFinite() &&
+	v[1].isFinite() &&
+	v[2].isFinite() &&
+	v[3].isFinite() &&
+	v[4].isFinite() &&
+	v[5].isFinite()
+
+private fun dot6(a: DoubleArray, b: DoubleArray): Double = a[0] *
+	b[0] +
+	a[1] *
+	b[1] +
+	a[2] *
+	b[2] +
+	a[3] *
+	b[3] +
+	a[4] *
+	b[4] +
+	a[5] *
+	b[5]
+
+private fun quadForm6(u: DoubleArray, gMat: DoubleArray): Double {
+	var total = 0.0
+	for (r in 0 until 6) {
+		val rOff = r * 6
+		val ur = u[r]
+		var s = 0.0
+		for (c in 0 until 6) s += gMat[rOff + c] * u[c]
+		total += ur * s
+	}
+	return total
+}
+
+private fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
+	ctx: MapSolveContext,
+	stage3: Stage3Result,
+): Array<RaoEdgeNormalEq?> {
+	val out = arrayOfNulls<RaoEdgeNormalEq>(IkDefaults.TOTAL_EDGE_SLOTS)
+	val layout = ctx.layout
+	val rLayout = ctx.rLayout
+	val coresets = ctx.coresets
+	val xOpt = stage3.xOpt
+	val wIrls = stage3.wIrlsOpt
+	val mS = ctx.mS
+	if (mS <= 0 || rLayout.r5Len <= 0 || layout.svfEdges.isEmpty()) return out
+
+	computeSlotRRight(ctx, xOpt)
+	for (i in 0 until ctx.k) {
+		evalDriftForSlot(ctx, i, ctx.bS, mS, xOpt, ctx.dpsiSBuf)
+		val phi = xOpt[layout.phiStart + i]
+		val cc = ctx.rySvfCos[i]
+		val ss = ctx.rySvfSin[i]
+		for (m in 0 until mS) {
+			val ang = phi - ctx.dpsiSBuf[m]
+			cc[m] = cos(ang)
+			ss[m] = sin(ang)
+		}
+	}
+
+	val dofRatio = ctx.nData.toDouble() / max(1, ctx.nData - ctx.pDim).toDouble()
+	val accDisp = DoubleArray(4)
+	val kPRr = DoubleArray(9)
+	val kCRr = DoubleArray(9)
+	val aPMat = DoubleArray(9)
+	val aCMat = DoubleArray(9)
+	val row6 = DoubleArray(6)
+	val yRow = DoubleArray(3)
+	var uPtr = layout.uEdgesStart
+	var rPtr = rLayout.r5Start
+
+	for ((pK, cK) in layout.svfEdges) {
+		if (pK == SLOT_HMD) {
+			uPtr += 3
+			rPtr += mS * 3
+			continue
+		}
+		val eIdx = svfEdgeToOtpeIndex(pK, cK)
+		if (eIdx < 0) {
+			uPtr += 6
+			rPtr += mS * 3
+			continue
+		}
+		val aP = coresets.aSvf[pK]
+		val ktP = coresets.ktSvf[pK]
+		val aC = coresets.aSvf[cK]
+		val ktC = coresets.ktSvf[cK]
+		val hasData = aP != null &&
+			ktP != null &&
+			aC != null &&
+			ktC != null &&
+			ctx.slotIsImu[pK] &&
+			ctx.slotHasAccel[pK] &&
+			ctx.slotIsImu[cK] &&
+			ctx.slotHasAccel[cK] &&
+			((ctx.faultDetectedMask and (1 shl pK)) == 0) &&
+			((ctx.faultDetectedMask and (1 shl cK)) == 0)
+
+		if (hasData) {
+			val ip = ctx.slotPos[pK]
+			val ic = ctx.slotPos[cK]
+			val pCos = ctx.rySvfCos[ip]
+			val pSin = ctx.rySvfSin[ip]
+			val cCos = ctx.rySvfCos[ic]
+			val cSin = ctx.rySvfSin[ic]
+			val rOffP = ip * 9
+			val rOffC = ic * 9
+
+			accDisp.fill(0.0)
+			accSeriesDispAndAutocorr(ctx.r0, rPtr, mS, 3, accDisp)
+
+			val gRaw = DoubleArray(36)
+			val bRaw = DoubleArray(6)
+			var y2Val = 0.0
+			var sumWEff = 0.0
+
+			for (m in 0 until mS) {
+				val ao = m * 3
+				val ko = m * 9
+				val wBase = ctx.swS[m]
+				val svfWEst = (wBase * 0.70) * (wBase * 0.70)
+
+				// kPRr = ktP[m] * rRight[ip], kCRr = ktC[m] * rRight[ic]
+				for (r in 0 until 3) {
+					val kr = ko + r * 3
+					val k0 = ktP!![kr + 0]
+					val k1 = ktP[kr + 1]
+					val k2 = ktP[kr + 2]
+					val c0 = ktC!![kr + 0]
+					val c1 = ktC[kr + 1]
+					val c2 = ktC[kr + 2]
+					val ro = r * 3
+					for (c in 0 until 3) {
+						kPRr[ro + c] = k0 *
+							ctx.rRight[rOffP + c] +
+							k1 *
+							ctx.rRight[rOffP + 3 + c] +
+							k2 *
+							ctx.rRight[rOffP + 6 + c]
+						kCRr[ro + c] = c0 *
+							ctx.rRight[rOffC + c] +
+							c1 *
+							ctx.rRight[rOffC + 3 + c] +
+							c2 *
+							ctx.rRight[rOffC + 6 + c]
+					}
+				}
+				val cp = pCos[m]
+				val sp = pSin[m]
+				val cc = cCos[m]
+				val sc = cSin[m]
+				for (c in 0 until 3) {
+					aPMat[c] = cp * kPRr[c] + sp * kPRr[6 + c]
+					aPMat[3 + c] = kPRr[3 + c]
+					aPMat[6 + c] = -sp * kPRr[c] + cp * kPRr[6 + c]
+					aCMat[c] = cc * kCRr[c] + sc * kCRr[6 + c]
+					aCMat[3 + c] = kCRr[3 + c]
+					aCMat[6 + c] = -sc * kCRr[c] + cc * kCRr[6 + c]
+				}
+				val ap0 = cp * aP!![ao + 0] + sp * aP[ao + 2]
+				val ap1 = aP[ao + 1]
+				val ap2 = -sp * aP[ao + 0] + cp * aP[ao + 2]
+				val ac0 = cc * aC!![ao + 0] + sc * aC[ao + 2]
+				val ac1 = aC[ao + 1]
+				val ac2 = -sc * aC[ao + 0] + cc * aC[ao + 2]
+				yRow[0] = ac0 - ap0
+				yRow[1] = ac1 - ap1
+				yRow[2] = ac2 - ap2
+
+				val wOff = rPtr + m * 3
+				for (r in 0 until 3) {
+					val wEdge = wIrls[wOff + r]
+					sumWEff += svfWEst * (wEdge * wEdge)
+					val wTot = wBase * wEdge
+					val ro = r * 3
+					row6[0] = aPMat[ro + 0] * wTot
+					row6[1] = aPMat[ro + 1] * wTot
+					row6[2] = aPMat[ro + 2] * wTot
+					row6[3] = -aCMat[ro + 0] * wTot
+					row6[4] = -aCMat[ro + 1] * wTot
+					row6[5] = -aCMat[ro + 2] * wTot
+					val yr = yRow[r] * wTot
+					y2Val += yr * yr
+					for (a in 0 until 6) {
+						val ra = row6[a]
+						bRaw[a] += ra * yr
+						val gOff = a * 6
+						for (b in a until 6) {
+							gRaw[gOff + b] += ra * row6[b]
+						}
+					}
+				}
+			}
+			for (a in 0 until 6) {
+				for (b in (a + 1) until 6) {
+					gRaw[b * 6 + a] = gRaw[a * 6 + b]
+				}
+			}
+			val inflRao = finalizeEdgeRaoDispersion(accDisp, mS * 3, dofRatio, sumWEff)
+			val swapPc = svfEdgeSwapsPc(pK, cK)
+			val gMat = DoubleArray(36)
+			val bVec = DoubleArray(6)
+			val uOptOtpe = DoubleArray(6)
+			if (swapPc) {
+				for (a in 0 until 6) {
+					val pa = RAO_PERM_SWAP[a]
+					bVec[a] = bRaw[pa]
+					uOptOtpe[a] = xOpt[uPtr + pa]
+					for (b in 0 until 6) {
+						val pb = RAO_PERM_SWAP[b]
+						gMat[a * 6 + b] = 0.5 * (gRaw[pa * 6 + pb] + gRaw[pb * 6 + pa])
+					}
+				}
+			} else {
+				for (a in 0 until 6) {
+					bVec[a] = bRaw[a]
+					uOptOtpe[a] = xOpt[uPtr + a]
+					for (b in 0 until 6) {
+						gMat[a * 6 + b] = 0.5 * (gRaw[a * 6 + b] + gRaw[b * 6 + a])
+					}
+				}
+			}
+			out[eIdx] = RaoEdgeNormalEq(gMat, bVec, y2Val, inflRao, uOptOtpe)
+		}
+		uPtr += 6
+		rPtr += mS * 3
+	}
+	return out
+}
+
+private fun UnifiedCalibrationSolver.classifySingleEdgeStrapFit(
+	ctx: MapSolveContext,
+	ed: OnlineTrackerPositionEstimator.EdgeDef,
+	rec: RaoEdgeNormalEq?,
+	bonesOut: DoubleArray,
+	uAnatAll: Array<DoubleArray>,
+	strapWarmStart: Map<String, DoubleArray>?,
+	rawSlotForCanonical: IntArray,
+	mountConfident: BooleanArray?,
+	priorArr: Array<DoubleArray>?,
+	effPriorMask: Int,
+	useTransport: Boolean,
+	dmSlot9: DoubleArray,
+	dmDeg: DoubleArray,
+	sgOut: DoubleArray,
+	mcgOut: DoubleArray,
+	statusCode: IntArray,
+	dEffArr: DoubleArray,
+	relRmsPriorArr: DoubleArray,
+	relRmsMapArr: DoubleArray,
+	duMaxArr: DoubleArray,
+	t2ScoreArr: DoubleArray,
+	t2CritArr: DoubleArray,
+	uResolved: LinkedHashMap<String, DoubleArray>,
+): Int {
+	val eIdx = ed.index
+	val ps = ed.parent
+	val cs = ed.child
+	val edgeName = ed.name
+
+	var hasValidPrior = priorArr != null && ((effPriorMask and (1 shl eIdx)) != 0)
+	if (hasValidPrior) {
+		if ((ctx.faultDetectedMask and ((1 shl ps) or (1 shl cs))) != 0) {
+			hasValidPrior = false
+		} else if (ps < rawSlotForCanonical.size &&
+			cs < rawSlotForCanonical.size &&
+			(rawSlotForCanonical[ps] != ps || rawSlotForCanonical[cs] != cs)
+		) {
+			hasValidPrior = false
+		}
+	}
+
+	var uPriorE: DoubleArray? = null
+	if (hasValidPrior && priorArr != null) {
+		if (useTransport && max(dmDeg[ps], dmDeg[cs]) > OnlineTrackerPositionEstimator.MOUNT_ROT_INVALIDATE_DEG) {
+			hasValidPrior = false
+		} else {
+			val upRaw = priorArr[eIdx]
+			val uCand = DoubleArray(6)
+			if (useTransport) {
+				IkMath.mat3MulVec(dmSlot9, ps * 9, upRaw[0], upRaw[1], upRaw[2], uCand, 0)
+				IkMath.mat3MulVec(dmSlot9, cs * 9, upRaw[3], upRaw[4], upRaw[5], uCand, 3)
+			} else {
+				System.arraycopy(upRaw, 0, uCand, 0, 6)
+			}
+			val normSq = dot6(uCand, uCand)
+			if (isAllFinite6(uCand) &&
+				normSq > 1e-8 &&
+				OnlineTrackerPositionEstimator.isValidSingleEdgeGeometry(eIdx, uCand[0], uCand[1], uCand[2], uCand[3], uCand[4], uCand[5])
+			) {
+				uPriorE = uCand
+			} else {
+				hasValidPrior = false
+			}
+		}
+	}
+
+	if (rec == null) {
+		if (hasValidPrior && uPriorE != null) {
+			statusCode[eIdx] = StrapFitCode.REUSED_UNVERIFIED.code
+			uResolved[edgeName] = uPriorE
+		}
+		return 0
+	}
+
+	val gMat = rec.gMat
+	val bVec = rec.bVec
+	val y2E = rec.y2
+	val inflRao = rec.inflRao
+	val uOptOtpe = rec.uOptOtpe
+
+	val hEff = DoubleArray(36)
+	val aSys = DoubleArray(36)
+	val gPlusLam = DoubleArray(36)
+	for (r in 0 until 6) {
+		val rOff = r * 6
+		for (c in 0 until 6) {
+			val gRc = gMat[rOff + c]
+			val hRc = gRc / inflRao
+			hEff[rOff + c] = hRc
+			val diagAdd = if (r == c) RAO_LAMBDA_PRIOR_DIAG[r] else 0.0
+			aSys[rOff + c] = hRc + diagAdd
+			gPlusLam[rOff + c] = gRc + diagAdd
+		}
+	}
+
+	val lSys = DoubleArray(36)
+	val colB = DoubleArray(6)
+	val xCol = DoubleArray(6)
+	var dEffE = 0.0
+	var sysFactorOk = false
+	for (r in 0 until 6) colB[r] = hEff[r * 6]
+	if (IkMath.solveSpdCholeskyInPlace(6, aSys, colB, xCol, lSys, 1e-12, strictSpd = true)) {
+		sysFactorOk = true
+		var trM = xCol[0]
+		for (j in 1 until 6) {
+			for (r in 0 until 6) colB[r] = hEff[r * 6 + j]
+			if (!IkMath.solveFromCholeskyInPlace(6, lSys, colB, xCol)) {
+				sysFactorOk = false
+				break
+			}
+			trM += xCol[j]
+		}
+		dEffE = if (sysFactorOk && trM.isFinite()) max(0.0, trM) else 0.0
+	}
+	dEffArr[eIdx] = dEffE
+
+	val rssMap = max(0.0, quadForm6(uOptOtpe, gMat) - 2.0 * dot6(bVec, uOptOtpe) + y2E)
+	val relRmsMapE = if (y2E > 1e-12) sqrt(rssMap / max(1e-12, y2E)) else 0.0
+	relRmsMapArr[eIdx] = relRmsMapE
+
+	val t2CritE = dEffE + 3.5 * sqrt(2.0 * max(dEffE, 1e-6))
+	t2CritArr[eIdx] = t2CritE
+
+	var fitOk = true
+	val lMap = DoubleArray(36)
+	if (hasValidPrior && uPriorE != null) {
+		val gradRaw = DoubleArray(6)
+		val gEffE = DoubleArray(6)
+		for (r in 0 until 6) {
+			val rOff = r * 6
+			var gu = 0.0
+			for (c in 0 until 6) gu += gMat[rOff + c] * uPriorE[c]
+			val gr = bVec[r] - gu
+			gradRaw[r] = gr
+			gEffE[r] = gr / inflRao
+		}
+		val duRaoE = DoubleArray(6)
+		if (!sysFactorOk || !IkMath.solveFromCholeskyInPlace(6, lSys, gEffE, duRaoE)) {
+			duRaoE.fill(0.0)
+		}
+		val duMapE = DoubleArray(6)
+		if (!IkMath.solveSpdCholeskyInPlace(6, gPlusLam, gradRaw, duMapE, lMap, 1e-12, strictSpd = true)) {
+			duMapE.fill(0.0)
+		}
+		val duP = sqrt(duMapE[0] * duMapE[0] + duMapE[1] * duMapE[1] + duMapE[2] * duMapE[2])
+		val duC = sqrt(duMapE[3] * duMapE[3] + duMapE[4] * duMapE[4] + duMapE[5] * duMapE[5])
+		val duMaxE = max(duP, duC)
+		val t2ScoreE = max(0.0, dot6(gEffE, duRaoE))
+		val rssPrior = max(0.0, quadForm6(uPriorE, gMat) - 2.0 * dot6(bVec, uPriorE) + y2E)
+		val relRmsPriorE = if (y2E > 1e-12) sqrt(rssPrior / max(1e-12, y2E)) else 0.0
+
+		duMaxArr[eIdx] = duMaxE
+		t2ScoreArr[eIdx] = t2ScoreE
+		relRmsPriorArr[eIdx] = relRmsPriorE
+		val statFail = t2ScoreE > t2CritE
+		val physFail = (duMaxE > 0.055) || (relRmsPriorE > max(0.65, relRmsMapE + 0.12))
+		fitOk = !(statFail && physFail)
+	}
+
+	val y2Ok = y2E >= 3.0
+	val allAxesVerified = mcgOut[eIdx] >= 0.50 && dEffE >= 3.0 && y2Ok
+	val partialAxesTestable = dEffE >= 1.5 && y2Ok
+
+	val uMapProj = strapWarmStart?.get(edgeName) ?: projectStrapEdgeWarmStart(eIdx, uOptOtpe, bonesOut)
+	val validUMap = isAllFinite6(uMapProj) &&
+		OnlineTrackerPositionEstimator.isValidSingleEdgeGeometry(
+			eIdx,
+			uMapProj[0],
+			uMapProj[1],
+			uMapProj[2],
+			uMapProj[3],
+			uMapProj[4],
+			uMapProj[5],
+		)
+
+	var mountOk = true
+	if (mountConfident != null) {
+		if (ps < mountConfident.size && !mountConfident[ps]) mountOk = false
+		if (cs < mountConfident.size && !mountConfident[cs]) mountOk = false
+	}
+
+	// 5-way mutually exclusive classification
+	return when {
+		mountOk &&
+			sgOut[eIdx] >= OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH &&
+			mcgOut[eIdx] >= 0.35 &&
+			y2Ok &&
+			validUMap -> {
+			statusCode[eIdx] = StrapFitCode.CONVERGED_SOLVE.code
+			val needColdRefit = (hasValidPrior && !fitOk) ||
+				(!hasValidPrior && ctx.config.usingLearnedU && ctx.config.uNomPriors != null)
+			val needTransportRefit = hasValidPrior &&
+				fitOk &&
+				useTransport &&
+				uPriorE != null &&
+				max(dmDeg[ps], dmDeg[cs]) > 1.0
+			if (needColdRefit || needTransportRefit) {
+				val uRefPrior = if (needColdRefit) uAnatAll[eIdx] else uPriorE!!
+				val rRefit = DoubleArray(6) { a -> bVec[a] + RAO_LAMBDA_PRIOR_DIAG[a] * uRefPrior[a] }
+				val uClean = DoubleArray(6)
+				if (IkMath.solveSpdCholeskyInPlace(6, gPlusLam, rRefit, uClean, lMap, 1e-12, strictSpd = false) &&
+					isAllFinite6(uClean)
+				) {
+					uResolved[edgeName] = projectStrapEdgeWarmStart(eIdx, uClean, bonesOut)
+				} else {
+					uResolved[edgeName] = uMapProj.copyOf()
+				}
+			} else {
+				uResolved[edgeName] = uMapProj.copyOf()
+			}
+			1
+		}
+
+		mountOk && hasValidPrior && uPriorE != null && allAxesVerified && fitOk -> {
+			statusCode[eIdx] = StrapFitCode.VERIFIED_PRIOR.code
+			uResolved[edgeName] = uPriorE.copyOf()
+			1
+		}
+
+		mountOk && hasValidPrior && uPriorE != null && partialAxesTestable && !fitOk -> {
+			statusCode[eIdx] = StrapFitCode.PRIOR_MISMATCH_SHIFTED.code
+			2
+		}
+
+		hasValidPrior && uPriorE != null && (!mountOk || (!allAxesVerified && (!partialAxesTestable || fitOk))) -> {
+			statusCode[eIdx] = StrapFitCode.REUSED_UNVERIFIED.code
+			uResolved[edgeName] = uPriorE.copyOf()
+			0
+		}
+
+		else -> {
+			statusCode[eIdx] = StrapFitCode.COLD_UNOBSERVED.code
+			0
+		}
+	}
+}
+
+internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
+	ctx: MapSolveContext,
+	stage3: Stage3Result,
+	bonesOut: DoubleArray,
+	strapGamma: DoubleArray,
+	minCompGamma: DoubleArray,
+	strapWarmStart: Map<String, DoubleArray>?,
+	rSensorToBone: Array<DoubleArray>,
+	rawSlotForCanonical: IntArray,
+	mountConfident: BooleanArray? = null,
+	priorUInBnew: Array<DoubleArray>? = null,
+	priorUInBnewMap: Map<String, DoubleArray>? = null,
+	priorValidMask: Int = 0,
+	priorRRightOldQ4: DoubleArray? = null,
+	priorHasMnt: BooleanArray? = null,
+): StrapPriorFitReport {
+	val statusCode = IntArray(IkDefaults.TOTAL_EDGE_SLOTS) { StrapFitCode.COLD_UNOBSERVED.code }
+	val sgOut = strapGamma.copyOf()
+	val mcgOut = minCompGamma.copyOf()
+	val dEffArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val relRmsPriorArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val relRmsMapArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val duMaxArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val t2ScoreArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val t2CritArr = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val uResolved = LinkedHashMap<String, DoubleArray>()
+
+	// Normalize prior strap input into a (9 x 6) array
+	var priorArr: Array<DoubleArray>? = null
+	var effPriorMask = priorValidMask
+	if (priorUInBnewMap != null) {
+		val arr = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
+		var dictMask = 0
+		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
+			val v = priorUInBnewMap[ed.name] ?: continue
+			if (v.size == 6 && isAllFinite6(v) && dot6(v, v) > 1e-8) {
+				System.arraycopy(v, 0, arr[ed.index], 0, 6)
+				dictMask = dictMask or (1 shl ed.index)
+			}
+		}
+		priorArr = arr
+		effPriorMask = if (effPriorMask == 0) dictMask else (effPriorMask and dictMask)
+	} else if (priorUInBnew != null && priorUInBnew.isNotEmpty()) {
+		val arr = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
+		val nCopy = min(IkDefaults.TOTAL_EDGE_SLOTS, priorUInBnew.size)
+		for (e in 0 until nCopy) {
+			val row = priorUInBnew[e]
+			if (row.size >= 6) System.arraycopy(row, 0, arr[e], 0, 6)
+		}
+		priorArr = arr
+	}
+
+	// Build per-slot transport dM_k = R_right_new^T * R_right_old when priorHasMnt is supplied.
+	// Unconfident trackers stay on R_right_old during applyOutcomeToSkeleton, so keep dM_k = I, dmDeg = 0.0.
+	val dmSlot9 = DoubleArray(9 * 9)
+	for (k in 0 until 9) {
+		dmSlot9[k * 9 + 0] = 1.0
+		dmSlot9[k * 9 + 4] = 1.0
+		dmSlot9[k * 9 + 8] = 1.0
+	}
+	val dmDeg = DoubleArray(9)
+	val useTransport = priorHasMnt != null && priorRRightOldQ4 != null
+	if (useTransport && priorHasMnt != null && priorRRightOldQ4 != null) {
+		val rOld9 = DoubleArray(9)
+		val nSlots = min(9, priorHasMnt.size)
+		for (k in 0 until nSlots) {
+			if (mountConfident != null && k < mountConfident.size && !mountConfident[k]) continue
+			if (!priorHasMnt[k]) continue
+			unpackPriorRRightOldMat3(priorRRightOldQ4, k, rOld9)
+			val rNew = rSensorToBone[k]
+			val off = k * 9
+			for (r in 0 until 3) {
+				for (c in 0 until 3) {
+					dmSlot9[off + r * 3 + c] = rNew[r] *
+						rOld9[c] +
+						rNew[3 + r] *
+						rOld9[3 + c] +
+						rNew[6 + r] *
+						rOld9[6 + c]
+				}
+			}
+			val tr = dmSlot9[off + 0] + dmSlot9[off + 4] + dmSlot9[off + 8]
+			val trVal = (0.5 * (tr - 1.0)).coerceIn(-1.0, 1.0)
+			dmDeg[k] = acos(trVal) * IkDefaults.RAD_TO_DEG
+		}
+	}
+
+	val uAnatAll = OnlineTrackerPositionEstimator.buildAnatColdPriors(
+		upperChestLen = bonesOut[BONE_UPPER_CHEST],
+		chestLen = bonesOut[BONE_CHEST],
+		waistLen = bonesOut[BONE_WAIST],
+		hipLen = bonesOut[BONE_HIP],
+		upperLegLen = bonesOut[BONE_UPPER_LEG],
+		lowerLegLen = bonesOut[BONE_LOWER_LEG],
+		upperArmLen = bonesOut[BONE_UPPER_ARM],
+		hipsWidth = bonesOut[BONE_HIPS_WIDTH],
+		shouldersWidth = bonesOut[BONE_SHOULDERS_WIDTH],
+	)
+
+	val edgeData = buildRaoEdgeNormalEqs(ctx, stage3)
+	var verifiedMask = 0
+	var shiftedMask = 0
+	for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
+		val flag = classifySingleEdgeStrapFit(
+			ctx = ctx,
+			ed = ed,
+			rec = edgeData[ed.index],
+			bonesOut = bonesOut,
+			uAnatAll = uAnatAll,
+			strapWarmStart = strapWarmStart,
+			rawSlotForCanonical = rawSlotForCanonical,
+			mountConfident = mountConfident,
+			priorArr = priorArr,
+			effPriorMask = effPriorMask,
+			useTransport = useTransport,
+			dmSlot9 = dmSlot9,
+			dmDeg = dmDeg,
+			sgOut = sgOut,
+			mcgOut = mcgOut,
+			statusCode = statusCode,
+			dEffArr = dEffArr,
+			relRmsPriorArr = relRmsPriorArr,
+			relRmsMapArr = relRmsMapArr,
+			duMaxArr = duMaxArr,
+			t2ScoreArr = t2ScoreArr,
+			t2CritArr = t2CritArr,
+			uResolved = uResolved,
+		)
+		if (flag == 1) {
+			verifiedMask = verifiedMask or (1 shl ed.index)
+		} else if (flag == 2) {
+			shiftedMask = shiftedMask or (1 shl ed.index)
+		}
+	}
+
+	return StrapPriorFitReport(
+		statusCode = statusCode,
+		strapGamma = sgOut,
+		minCompGamma = mcgOut,
+		dEff = dEffArr,
+		relRmsPrior = relRmsPriorArr,
+		relRmsMap = relRmsMapArr,
+		duMaxM = duMaxArr,
+		t2Score = t2ScoreArr,
+		t2Crit = t2CritArr,
+		verifiedMask = verifiedMask,
+		shiftedMask = shiftedMask,
+		uResolved = uResolved,
+	)
 }
 
 // Exogenous 1-step dispersion-corrected Kalman floor tie-in gated by Tukey Biweight (z_c = 2.5).
@@ -2013,6 +2738,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	stage3: Stage3Result,
 	gLl: Double,
 	lap: LaplaceState,
+	minCompGammaOut: DoubleArray? = null,
 ): MapSolveOutput {
 	val layout = ctx.layout
 	val xOpt = stage3.xOpt
@@ -2119,7 +2845,25 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 			ctx.fullDriftC.fill(0.0)
 			val base = layout.driftStart + dsi * ctx.nFreeK
 			for (c in 0 until ctx.nFreeK) ctx.fullDriftC[ctx.freeCols[c]] = xOpt[base + c]
-			endDrift[slot] = ctx.fullDriftC[layout.nKnots - 1]
+			var edVal = ctx.fullDriftC[layout.nKnots - 1]
+			if (!edVal.isFinite()) {
+				edVal = 0.0
+			} else {
+				var anyBreak = false
+				for (bk in ctx.driftIsBreak) {
+					if (bk) {
+						anyBreak = true
+						break
+					}
+				}
+				if (!anyBreak) {
+					val dtEnd = abs(layout.knotT[layout.nKnots - 1] - layout.knotT[layout.fixedKnotIdx])
+					val useTightArmBound = ctx.config.fixedBoneLengths && (slot == SLOT_L_UA || slot == SLOT_R_UA)
+					val limEnd = maxPhysicalDriftRad(dtEnd, useTightArmBound)
+					edVal = edVal.coerceIn(-limEnd, limEnd)
+				}
+			}
+			endDrift[slot] = edVal
 		}
 		// Gauge-invariant sensor-to-bone mounting azimuth alphaMount = psi0 + dy_i - phi_i
 		// Compare posterior variance against operational 35 deg reference scale (never 143 deg stabilizer).
@@ -2135,7 +2879,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	applySubtreeZ2AmbiguityCheck(ctx, xOpt, chi2PerDof, mountSigmaDeg, mountGamma)
 
 	val strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
-	val strapWarmStart = buildStrapWarmStart(ctx, xOpt, bonesOut, lap, strapGamma)
+	val strapWarmStart = buildStrapWarmStart(ctx, xOpt, bonesOut, lap, strapGamma, minCompGammaOut)
 
 	return MapSolveOutput(
 		bones13 = bonesOut,
@@ -2169,7 +2913,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	)
 }
 
-internal fun UnifiedCalibrationSolver.solveUnifiedMap(
+internal fun UnifiedCalibrationSolver.solveUnifiedMapInternal(
 	activeSlots: IntArray,
 	slotIsImu: BooleanArray,
 	slotHasAccel: BooleanArray,
@@ -2183,7 +2927,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	coresets: ChainCoresets,
 	s1Init: S1InitResult,
 	config: SolveConfig,
-): MapSolveOutput {
+): UnifiedMapInternalBundle {
 	val ctx = buildMapSolveContext(
 		activeSlots = activeSlots,
 		slotIsImu = slotIsImu,
@@ -2208,8 +2952,40 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 		factorEyeCond = true,
 	)
 	val gLl = computeLowerLegObsFromLaplace(ctx, lap)
-	return assembleMapSolveOutput(ctx, stage3, gLl, lap)
+	val minCompGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma)
+	return UnifiedMapInternalBundle(ctx, stage3, lap, mapOut, minCompGamma)
 }
+
+internal fun UnifiedCalibrationSolver.solveUnifiedMap(
+	activeSlots: IntArray,
+	slotIsImu: BooleanArray,
+	slotHasAccel: BooleanArray,
+	quarantined: BooleanArray,
+	faultDetectedMask: Int,
+	durSec: Double,
+	tStartSec: Double,
+	tEndSec: Double,
+	spliceBreakTimes: DoubleArray,
+	stand: StandAnchorResult,
+	coresets: ChainCoresets,
+	s1Init: S1InitResult,
+	config: SolveConfig,
+): MapSolveOutput = solveUnifiedMapInternal(
+	activeSlots = activeSlots,
+	slotIsImu = slotIsImu,
+	slotHasAccel = slotHasAccel,
+	quarantined = quarantined,
+	faultDetectedMask = faultDetectedMask,
+	durSec = durSec,
+	tStartSec = tStartSec,
+	tEndSec = tEndSec,
+	spliceBreakTimes = spliceBreakTimes,
+	stand = stand,
+	coresets = coresets,
+	s1Init = s1Init,
+	config = config,
+).mapOut
 
 internal fun UnifiedCalibrationSolver.computeFootSlideCm(
 	res: DoubleArray,

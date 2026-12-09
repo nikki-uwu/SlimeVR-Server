@@ -1336,7 +1336,7 @@ class BackgroundReferenceEstimatorTest {
 		bgRes.mBgDeg[0] = 12.0
 		bgRes.mountFisher[0] = 0.0
 
-		// (a) Active upright svfBandOk=true motion: fuses smoothly with <= 0.5 deg/s slew & no double-counting
+		// (a) Active upright svfBandOk=true motion: fuses smoothly with C^1 slew in [0.50, 1.75] deg/s & no double-counting
 		val sni = DoubleArray(9) { 100.0 }
 		ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
 		val dtS = 0.02
@@ -1351,8 +1351,8 @@ class BackgroundReferenceEstimatorTest {
 			prevChest = cur
 		}
 		val fusedAfter16s = ah.getAppliedYawDeg(2)
-		assertTrue(maxStepDegPerS <= 0.501, "Background heading slew must stay <= 0.5 deg/s, got $maxStepDegPerS deg/s")
-		assertTrue(fusedAfter16s in 5.0..14.8, "Expected precision-weighted CHEST pull in [5..14.8] deg, got $fusedAfter16s")
+		assertTrue(maxStepDegPerS in 0.50..1.751, "Background heading C^1 slew must stay in [0.50, 1.75] deg/s, got $maxStepDegPerS deg/s")
+		assertTrue(fusedAfter16s in 5.0..15.0, "Expected precision-weighted CHEST pull in [5..15.0] deg, got $fusedAfter16s")
 		// Repeated publication of the same bgRes must converge asymptotically without double-counting overshoot
 		val fusedBeforeRepeat = fusedAfter16s
 		for (step in 800 until 1050) {
@@ -2311,7 +2311,7 @@ class BackgroundReferenceEstimatorTest {
 		assertTrue(resumed, "Fusion must resume cleanly after 0.40 s gaze hold-off expires")
 		assertTrue(ah1b.getBgDeltaDegCopyForTest()[2] > 0.05, "CHEST bgDeltaDeg must advance after hold-off")
 
-		// Combined net slew cap: onlineStep = +0.5 deg/s AND bgTarget = +10.0 deg simultaneously -> net <= 0.5001 deg/s
+		// Combined net slew cap: onlineStep = +0.5 deg/s AND bgTarget = +10.0 deg simultaneously -> net <= 1.7501 deg/s (low-conf <= 0.5001 deg/s)
 		val strapCap = OnlineTrackerPositionEstimator()
 		val ahCap = AutoHeadingRecovery(strapCap)
 		ahCap.setEnabledState(true)
@@ -2333,8 +2333,34 @@ class BackgroundReferenceEstimatorTest {
 			prevApp2 = curApp2
 		}
 		assertTrue(
-			maxNetRateDegS <= 0.5001,
-			"Combined online + bg net slew must NEVER exceed 0.50 deg/s non-burst, got $maxNetRateDegS deg/s",
+			maxNetRateDegS <= 1.7501,
+			"Combined online + bg net C^1 slew must NEVER exceed 1.75 deg/s ceiling (no online+bg stacking), got $maxNetRateDegS deg/s",
+		)
+		// Low-confidence BgRef (sigma >= 5.0 deg -> conf_k == 0.0): combined online + bg net slew stays <= 0.5001 deg/s
+		val strapCapLo = OnlineTrackerPositionEstimator()
+		val ahCapLo = AutoHeadingRecovery(strapCapLo)
+		ahCapLo.setEnabledState(true)
+		ahCapLo.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
+		ahCapLo.setTargetSafeDegForTest(DoubleArray(9) { 20.0 })
+		val bgCapLo = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			copyFrom(bg1b)
+			rc = ahCapLo.currentRc
+			mountEpoch = strapCapLo.currentMountEpoch
+			for (k in 0 until 9) sigmaBgDeg[k] = 6.0
+		}
+		var maxNetRateLoDegS = 0.0
+		var prevAppLo2 = ahCapLo.getAppliedYawDeg(2)
+		for (step in 0 until 50) {
+			ahCapLo.stepMheDtForTest(dtS)
+			assertTrue(ahCapLo.stepBackgroundHeadingFusion(bgCapLo, nowSec = 10.0 + step * dtS, dtS = dtS))
+			val curApp2 = ahCapLo.getAppliedYawDeg(2)
+			val rate = abs(curApp2 - prevAppLo2) / dtS
+			if (rate > maxNetRateLoDegS) maxNetRateLoDegS = rate
+			prevAppLo2 = curApp2
+		}
+		assertTrue(
+			maxNetRateLoDegS <= 0.5001,
+			"Combined online + low-conf bg net slew must stay <= 0.50 deg/s, got $maxNetRateLoDegS deg/s",
 		)
 
 		// --- Cluster 2: Default live bgMountFusionEnabled == false (0.000 deg pull), opt-in true works ---
@@ -2827,7 +2853,7 @@ class BackgroundReferenceEstimatorTest {
 		)
 		est3Quiet.releaseBuffers()
 
-		// --- Fix #4: POST_SIT_BURST skips bg slew + computeCombinedTargetLocked anti-zero-bleed + pre-bg gaze ---
+		// --- Fix #4: Retired POST_SIT_BURST bg-skip -> C^1 combined net slew cap + computeCombinedTargetLocked anti-zero-bleed + pre-bg gaze ---
 		val strap4 = OnlineTrackerPositionEstimator()
 		val ah4 = AutoHeadingRecovery(strap4)
 		ah4.setEnabledState(true)
@@ -2850,17 +2876,27 @@ class BackgroundReferenceEstimatorTest {
 				lsPub9x9[k * 9 + k] = 400.0
 			}
 		}
+		var maxCombRate4 = 0.0
+		var prevApp4 = ah4.getAppliedYawDegCopy()
 		for (step in 0 until 50) {
 			ah4.stepMheDtForTest(dtS)
 			assertTrue(ah4.stepBackgroundHeadingFusion(bg4, nowSec = 10.0 + step * dtS, dtS = dtS))
+			val curApp4 = ah4.getAppliedYawDegCopy()
+			for (k in 0 until 7) {
+				val r = abs(curApp4[k] - prevApp4[k]) / dtS
+				if (r > maxCombRate4) maxCombRate4 = r
+			}
+			prevApp4 = curApp4
 		}
+		assertTrue(
+			maxCombRate4 <= 1.7501,
+			"Fix #4a: combined online + bg net slew under C^1 slew must stay <= 1.75 deg/s (zero stacking), got $maxCombRate4 deg/s",
+		)
 		val bgDuringBurst = ah4.getBgDeltaDegCopyForTest()
 		for (k in 0 until 7) {
-			assertEquals(
-				0.0,
-				bgDuringBurst[k],
-				0.0,
-				"Fix #4a: POST_SIT_BURST slot $k must skip bg slew (0.000000 deg), got ${bgDuringBurst[k]}",
+			assertTrue(
+				bgDuringBurst[k].isFinite() && bgDuringBurst[k] in 0.0..1.76,
+				"Fix #4a: C^1 bgDeltaDeg[$k] must remain bounded within net slew budget over 1.0 s, got ${bgDuringBurst[k]}",
 			)
 		}
 
@@ -2963,8 +2999,11 @@ class BackgroundReferenceEstimatorTest {
 			}
 		}
 		// Slew bgDeltaDeg[R_SH] to ~ -6.0 deg while onlineAppliedYawDeg stays 0.0
+		var stepCountA = 0
 		for (step in 0 until 600) {
 			assertTrue(ahA.stepBackgroundHeadingFusion(bgA, nowSec = 10.0 + step * dtS, dtS = dtS))
+			stepCountA = step + 1
+			if (ahA.getBgDeltaDegCopyForTest()[IkDefaults.IMU_R_SHIN] <= -6.0) break
 		}
 		val bgBeforeGaze = ahA.getBgDeltaDegCopyForTest()[IkDefaults.IMU_R_SHIN]
 		assertTrue(bgBeforeGaze in -6.5..-5.5, "Precondition: expected bgDelta ~-6.0 deg, got $bgBeforeGaze")
@@ -2977,7 +3016,7 @@ class BackgroundReferenceEstimatorTest {
 			seated = false,
 			liveSidewaysGaze = true,
 		)
-		assertFalse(ahA.stepBackgroundHeadingFusion(bgA, nowSec = 22.0, dtS = dtS))
+		assertFalse(ahA.stepBackgroundHeadingFusion(bgA, nowSec = 10.0 + stepCountA * dtS, dtS = dtS))
 		ahA.setTargetSafeDegForTest(DoubleArray(9) { -6.5 })
 		val combGaze = ahA.getCombinedTargetYawDegCopy()[IkDefaults.IMU_R_SHIN]
 		assertEquals(
@@ -3016,17 +3055,15 @@ class BackgroundReferenceEstimatorTest {
 			1e-6,
 			"Polish 2A: smaller same-sign tgtOn must preserve existing bgBeforeGaze without overshoot",
 		)
-		// Verify POST_SIT_BURST with active bgFusion uses handoff target (no overshoot on 065729)
+		// Verify active bgFusion reports precision-weighted BgRef target without online+bg double-counting even when postSitBurst is set
 		ahA.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 0.0 }, uprightFrac = 1.0, seated = false, liveSidewaysGaze = false)
 		assertTrue(ahA.stepBackgroundHeadingFusion(bgA, nowSec = 30.0, dtS = dtS))
-		val appBeforeBurst = ahA.getAppliedYawDeg(IkDefaults.IMU_R_SHIN)
 		ahA.setPostSitBurstForTest(BooleanArray(9) { true })
 		ahA.setTargetSafeDegForTest(DoubleArray(9) { -5.0 })
-		assertEquals(
-			appBeforeBurst,
-			ahA.getCombinedTargetYawDegCopy()[IkDefaults.IMU_R_SHIN],
-			1e-6,
-			"Polish 2A: POST_SIT_BURST slot skipped by bgFusion must report conserved handoff target",
+		val combActiveBg = ahA.getCombinedTargetYawDegCopy()[IkDefaults.IMU_R_SHIN]
+		assertTrue(
+			combActiveBg in -8.05..-7.0,
+			"Polish 2A: active bgFusion must report precision-weighted BgRef target (~-8.0 deg, no double-counting), got $combActiveBg",
 		)
 		// Verify bgDelta == 0 path stays exact (bit-exact online MHE slew)
 		val strapZero = OnlineTrackerPositionEstimator()
@@ -4342,7 +4379,10 @@ class BackgroundReferenceEstimatorTest {
 		assertTrue(ah.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rBeforeWalk - 1.0, "Unanchored R_UA must continue pure-IMU MHE toward 0.0 deg")
 		assertTrue(abs(lBeforeWalk - ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)) < 0.25)
 
-		// 4. Temporary controller drop (armCtrlActiveMask 1 -> 0): L_UA must HOLD with 0.000000 deg bleed!
+		// 4. Temporary controller drop (armCtrlActiveMask 1 -> 0):
+		//    (a) While CHEST remains credible (!chestLost), Subsystem 1 continuous persistence coasts toward the
+		//        established -22.0 deg target and ignores dropped bgDrop.psi=+40.0 and online target=+35.0 (0 bleed).
+		//    (b) Once CHEST loses credibility (sigmaBgDeg[CHEST] > 15.0 -> chestLost), persistence clears and L_UA holds at exact 0.000000 deg bleed!
 		val bgDrop = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
 			copyFrom(bgRes)
 			solveSeq = 2L
@@ -4357,7 +4397,21 @@ class BackgroundReferenceEstimatorTest {
 			ah.stepMheDtForTest(dtS)
 			ah.stepBackgroundHeadingFusion(bgDrop, nowSec = 122.0 + step * dtS, dtS = dtS)
 		}
-		assertEquals(lHeld, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "Dropped controller on anchored L_UA must HOLD at 0.000000 deg bleed")
+		val lAfterPersist = ah.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+		assertTrue(
+			lAfterPersist in -22.05..lHeld,
+			"Dropped controller with credible CHEST must persist toward -22.0 deg with zero bleed toward +40/+35/0, before=$lHeld after=$lAfterPersist",
+		)
+		val bgChestLost = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			copyFrom(bgDrop)
+			solveSeq = 3L
+			sigmaBgDeg[IkDefaults.IMU_CHEST] = 20.0
+		}
+		for (step in 0 until 100) {
+			ah.stepMheDtForTest(dtS)
+			ah.stepBackgroundHeadingFusion(bgChestLost, nowSec = 126.0 + step * dtS, dtS = dtS)
+		}
+		assertEquals(lAfterPersist, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "Dropped controller after CHEST loss must HOLD at exact 0.000000 deg bleed")
 
 		// 5. onYawReset() clears armCtrlAnchored and rejects stale rc
 		ah.onYawReset()

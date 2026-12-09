@@ -355,10 +355,20 @@ class Session10HardeningTest {
 		val resVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuiet, oriDuck, 0.98, 0.55, 0.08, calLocked = false, recentSvfVeto = veto)
 		assertEquals(0.0, resVeto.fusSafeDeg[6], 0.0, "Recent SVF4 veto must suppress quiet-stand duck-foot pull")
 
-		// High-impact active motion (tstAcRms > 1.25, no recent veto) MUST still recover real relative drift!
+		// High-impact active motion (tstAcRms > 1.25, no recent veto): uncorroborated leg R_SH(6) with !svfEdgeValid holds at 0.0,
+		// while torso WAIST(1) relative high-impact recovery stays intact!
 		val svfHighImpact = svfQuiet.copy(tstAcRms = 1.45)
-		val resImpact = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfHighImpact, oriDuck, 0.98, 0.55, 1.45, calLocked = true)
-		assertTrue(abs(resImpact.fusSafeDeg[6]) > 10.0, "High-impact active drift recovery must stay intact (got ${resImpact.fusSafeDeg[6]})")
+		val resImpactLeg = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfHighImpact, oriDuck, 0.98, 0.55, 1.45, calLocked = true)
+		assertEquals(0.0, resImpactLeg.fusSafeDeg[6], 1e-9, "Uncorroborated leg R_SH(6) without SVF4 observability must HOLD at 0.0 deg (got ${resImpactLeg.fusSafeDeg[6]})")
+		val oriHighImpactWaist = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 1) 15.5 else 0.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 1) 15.0 else 0.0 },
+			maskZfirm = BooleanArray(9) { it == 1 },
+			relSigDeg = DoubleArray(8) { 2.5 },
+			roomSigDeg = 2.5,
+		)
+		val resImpactWaist = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfHighImpact, oriHighImpactWaist, 0.98, 0.55, 1.45, calLocked = true)
+		assertTrue(abs(resImpactWaist.fusSafeDeg[1]) > 10.0, "High-impact active torso WAIST(1) drift recovery must stay intact (got ${resImpactWaist.fusSafeDeg[1]})")
 
 		// 2. Real Session 10 replay (6470..6622 s: walking locks SVF4 baseline -> quiet duck-foot stands at 6505..6558 & 6599..6621 s!)
 		assumeTrue(REAL_SLIMEBIN_230708.exists(), "Local recording not present: ${REAL_SLIMEBIN_230708.path}")

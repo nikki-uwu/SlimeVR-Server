@@ -215,9 +215,14 @@ internal fun BackgroundReferenceEstimator.extractChestWindowObsFromCache(
 		}
 		a.gridByte[bOff + BackgroundReferenceEstimator.GB_WIN_ACT] = 1
 		val tc = a.gridTG[gm]
+		val jStart = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - BackgroundReferenceEstimator.WIN_HALF_S)
 		var cnt = 0
-		var j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - BackgroundReferenceEstimator.WIN_HALF_S)
-		while (j < nCache && cnt < BackgroundReferenceEstimator.HUBER_CAP) {
+		var nv = 0
+		var sv2 = 0.0
+		var swh2 = 0.0
+		var swc2 = 0.0
+		var j = jStart
+		while (j < nCache) {
 			if ((j and 63) == 0 && checkAbortActive()) return false
 			val i50 = j shl 1
 			val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
@@ -225,27 +230,37 @@ internal fun BackgroundReferenceEstimator.extractChestWindowObsFromCache(
 			if ((a.segFlags[segOff + i50].toInt() and BackgroundReferenceEstimator.SFLAG_UPRIGHT_ACT) != 0 &&
 				a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + j] <= 180.0f
 			) {
-				val cOff = j * 12
-				a.huberTx[cnt] = a.hmdAhf[j * 3 + 0].toDouble()
-				a.huberTz[cnt] = a.hmdAhf[j * 3 + 2].toDouble()
-				a.huberSx[cnt] = a.trkBufA[cOff + 0].toDouble() +
-					a.trkBufA[cOff + 3] *
-					u0 +
-					a.trkBufA[cOff + 4] *
-					u1 +
-					a.trkBufA[cOff + 5] *
-					u2
-				a.huberSz[cnt] = a.trkBufA[cOff + 2].toDouble() +
-					a.trkBufA[cOff + 9] *
-					u0 +
-					a.trkBufA[cOff + 10] *
-					u1 +
-					a.trkBufA[cOff + 11] *
-					u2
-				cnt++
+				nv++
+				val vn = a.trkBufB[BackgroundReferenceEstimator.COM_VNECK_OFF + j].toDouble()
+				val wh = a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + j].toDouble() * BackgroundReferenceEstimator.DEG_TO_RAD
+				val wc = a.trkBufB[BackgroundReferenceEstimator.COM_WCH_OFF + j].toDouble() * BackgroundReferenceEstimator.DEG_TO_RAD
+				sv2 += vn * vn
+				swh2 += wh * wh
+				swc2 += wc * wc
+				if (cnt < BackgroundReferenceEstimator.HUBER_CAP) {
+					val cOff = j * 12
+					a.huberTx[cnt] = a.hmdAhf[j * 3 + 0].toDouble()
+					a.huberTz[cnt] = a.hmdAhf[j * 3 + 2].toDouble()
+					a.huberSx[cnt] = a.trkBufA[cOff + 0].toDouble() +
+						a.trkBufA[cOff + 3] *
+						u0 +
+						a.trkBufA[cOff + 4] *
+						u1 +
+						a.trkBufA[cOff + 5] *
+						u2
+					a.huberSz[cnt] = a.trkBufA[cOff + 2].toDouble() +
+						a.trkBufA[cOff + 9] *
+						u0 +
+						a.trkBufA[cOff + 10] *
+						u1 +
+						a.trkBufA[cOff + 11] *
+						u2
+					cnt++
+				}
 			}
 			j++
 		}
+		val jEnd = j
 		var effD = 0.0
 		var effI = 0.0
 		var effR = 0.0
@@ -259,27 +274,38 @@ internal fun BackgroundReferenceEstimator.extractChestWindowObsFromCache(
 			val rch = a.vec9A[2]
 			// CoM [0.25, 0.90] Hz anchor fusion from trkBufB
 			var cntC = 0
-			j = findCacheStartIdx(a, segSeq0, nCache, t0Abs, tc - BackgroundReferenceEstimator.WIN_HALF_S)
-			while (j < nCache && cntC < BackgroundReferenceEstimator.HUBER_CAP) {
-				if ((j and 63) == 0 && checkAbortActive()) return false
-				val i50 = j shl 1
-				val tr = a.ringTSec[ringIdx(segSeq0 + i50)] - t0Abs
-				if (tr > tc + BackgroundReferenceEstimator.WIN_HALF_S) break
+			for (jc in jStart until jEnd) {
+				if ((jc and 63) == 0 && checkAbortActive()) return false
+				val i50 = jc shl 1
 				if ((a.segFlags[segOff + i50].toInt() and BackgroundReferenceEstimator.SFLAG_UPRIGHT_ACT) != 0 &&
-					a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + j] <= 180.0f
+					a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + jc] <= 180.0f
 				) {
-					a.huberTx[cntC] = a.trkBufB[j * 3 + 0].toDouble()
-					a.huberTz[cntC] = a.trkBufB[j * 3 + 2].toDouble()
-					a.huberSx[cntC] = a.trkBufB[BackgroundReferenceEstimator.COM_ACH_OFF + j * 3 + 0].toDouble()
-					a.huberSz[cntC] = a.trkBufB[BackgroundReferenceEstimator.COM_ACH_OFF + j * 3 + 2].toDouble()
+					a.huberTx[cntC] = a.trkBufB[jc * 3 + 0].toDouble()
+					a.huberTz[cntC] = a.trkBufB[jc * 3 + 2].toDouble()
+					a.huberSx[cntC] = a.trkBufB[BackgroundReferenceEstimator.COM_ACH_OFF + jc * 3 + 0].toDouble()
+					a.huberSz[cntC] = a.trkBufB[BackgroundReferenceEstimator.COM_ACH_OFF + jc * 3 + 2].toDouble()
 					cntC++
+					if (cntC >= BackgroundReferenceEstimator.HUBER_CAP) break
 				}
-				j++
 			}
 			BackgroundReferenceEstimator.huber2dYawAlign3Out(
 				a.huberTx, a.huberTz, a.huberSx, a.huberSz, cntC,
 				a.huberActIdx, a.huberW, 0.15, 6, 0.10, 1.0, a.vec9B,
 			)
+			val invNv: Double
+			val vDen: Double
+			val rho: Double
+			if (nv > 0) {
+				invNv = 1.0 / nv.toDouble()
+				vDen = max(sqrt(sv2 * invNv), BackgroundReferenceEstimator.CH_VNECK_FLOOR_MS)
+				val whRms = sqrt(swh2 * invNv)
+				val wcRms = sqrt(swc2 * invNv)
+				rho = (BackgroundReferenceEstimator.CH_LEV_ERR_HMD_M * whRms + BackgroundReferenceEstimator.CH_LEV_ERR_CHEST_M * wcRms) / vDen
+			} else {
+				invNv = 0.0
+				vDen = BackgroundReferenceEstimator.CH_VNECK_FLOOR_MS
+				rho = 1e9
+			}
 			val dcom = a.vec9B[0]
 			val icom = a.vec9B[1]
 			val rcom = a.vec9B[2]
@@ -287,18 +313,42 @@ internal fun BackgroundReferenceEstimator.extractChestWindowObsFromCache(
 			effI = ich
 			effR = rch
 			if (icom >= 15.0 && rcom >= 0.90) {
-				val wl = 2.0 * icom
+				val rhoComR = rho / BackgroundReferenceEstimator.CH_COM_RHO_HALF
+				val wl = (2.0 * icom) / (1.0 + rhoComR * rhoComR)
+				val df = IkMath.wrapRad(dcom - dch)
 				if (ich >= 0.5 * BackgroundReferenceEstimator.MIN_EDGE_INFO_BG) {
-					val diffDeg = abs(IkMath.wrapDeg((dcom - dch) * BackgroundReferenceEstimator.RAD_TO_DEG))
+					val diffDeg = abs(IkMath.wrapDeg(df * BackgroundReferenceEstimator.RAD_TO_DEG))
 					if (diffDeg <= 12.0) {
-						effD = IkMath.wrapRad(dch + (wl / (ich + wl)) * IkMath.wrapRad(dcom - dch))
+						effD = IkMath.wrapRad(dch + (wl / max(ich + wl, 1e-12)) * df)
 						effI = ich + wl
 					}
-				} else if (rcom >= 0.94 && icom >= 25.0) {
+				} else if (rcom >= 0.94 && icom >= 25.0 && rho < BackgroundReferenceEstimator.CH_COM_SOLO_MAX_RHO) {
 					effD = dcom
 					effI = wl
 					effR = rcom
 				}
+			}
+			if (effI < 0.5 * BackgroundReferenceEstimator.MIN_EDGE_INFO_BG || effR < 0.72 || nv <= 0) {
+				effI = 0.0
+			} else {
+				var ssin2 = 0.0
+				for (jg in jStart until jEnd) {
+					val i50 = jg shl 1
+					if ((a.segFlags[segOff + i50].toInt() and BackgroundReferenceEstimator.SFLAG_UPRIGHT_ACT) != 0 &&
+						a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + jg] <= 180.0f
+					) {
+						val sg = sin(IkMath.wrapRad(a.trkBufB[BackgroundReferenceEstimator.COM_GAZE_OFF + jg].toDouble() - effD))
+						ssin2 += sg * sg
+					}
+				}
+				val sin2Gaze = ssin2 * invNv
+				val rRatio = rho / BackgroundReferenceEstimator.CH_RHO_REF
+				val sigRotDeg = BackgroundReferenceEstimator.CH_SIG_ROT_REF_DEG * (rRatio * rRatio * rRatio)
+				val eta = (BackgroundReferenceEstimator.CH_TRANS_ETA_V_MS * (1.0 + BackgroundReferenceEstimator.CH_GAZE_COUPLE_GAIN * sin2Gaze)) / vDen
+				val sigTransDeg = BackgroundReferenceEstimator.CH_SIG_TRANS_REF_DEG * (eta * eta)
+				val sigSysSq = sigRotDeg * sigRotDeg + sigTransDeg * sigTransDeg
+				val rf = max(0.15, (min(0.999, effR) - 0.50) / 0.50)
+				effI = 1.0 / (1.0 / max(effI, 1e-6) + (rf * rf * sigSysSq) / 871.2)
 			}
 		}
 		a.gridObs[oOff + BackgroundReferenceEstimator.GOBS_DCH] = effD
@@ -326,6 +376,8 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 	epoch: Long,
 	paced: Boolean,
 	startSeq: Long,
+	inCurEp: Boolean = false,
+	ycSlot: Int = -1,
 ): Int {
 	val segOff = a.segStartIdx[segIdx]
 	val segEnd = a.segEndIdx[segIdx]
@@ -342,6 +394,7 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 	val applyCal = (passIdx == 1 && applyCalForSeg)
 	val doComputeCal = applyCal && recomputeCal
 	val skipUnlockedBodyInCalWindow = doComputeCal && (durS <= BackgroundReferenceEstimator.CAL_WINDOW_MAX_S)
+	val canUseFrzEp = inCurEp && snapHasFrozenOnlineU
 	var exitFrames = 0
 	var segTrkStatsMask = 0
 
@@ -363,15 +416,17 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 			if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, child, a.trkBufB, epoch, paced, startSeq)) return -1
 			segTrkStatsMask = segTrkStatsMask or (1 shl child)
 		}
+		val useFrzCand = canUseFrzEp && ((snapFrozenOnlineLockedMask and (1 shl e)) != 0)
 		val eig = solveEdgeStrapFromCache(
 			a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 			uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
+			useFrozenAnchor = useFrzCand,
 		)
 		if (eig < 0.0) return -1
 		if (passIdx == 1) {
 			a.segMinEig[e] = eig
 			if (e < BackgroundReferenceEstimator.M4A_EDGE_COUNT && !accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
-			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
+			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6, computeEdgeOmYawCompDelta(e, ycSlot))
 			if (accumExit) {
 				val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
 				if (ef < 0) return -1
@@ -395,15 +450,17 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 		}
 		run {
 			val e = 1
+			val useFrzCand = canUseFrzEp && ((snapFrozenOnlineLockedMask and (1 shl e)) != 0)
 			val eig = solveEdgeStrapFromCache(
 				a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 				uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
+				useFrozenAnchor = useFrzCand,
 			)
 			if (eig < 0.0) return -1
 			if (passIdx == 1) {
 				a.segMinEig[e] = eig
 				if (!accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
-				if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
+				if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6, computeEdgeOmYawCompDelta(e, ycSlot))
 				if (accumExit) {
 					val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
 					if (ef < 0) return -1
@@ -429,14 +486,16 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 		}
 		val child = BackgroundReferenceEstimator.EDGE_CHILD[e]
 		if (!streamTrackerToCache(a, segSeq0, nSeg, dtMed, child, a.trkBufB, epoch, paced, startSeq)) return -1
+		val useFrzCand = canUseFrzEp && ((snapFrozenOnlineLockedMask and (1 shl e)) != 0)
 		val eig = solveEdgeStrapFromCache(
 			a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 			uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
+			useFrozenAnchor = useFrzCand,
 		)
 		if (eig < 0.0) return -1
 		if (passIdx == 1) {
 			a.segMinEig[e] = eig
-			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
+			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6, computeEdgeOmYawCompDelta(e, ycSlot))
 			if (accumExit) {
 				val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
 				if (ef < 0) return -1
@@ -465,15 +524,17 @@ internal fun BackgroundReferenceEstimator.runEdgeGroupsForPass(
 			if (!accumulateTrackerQualityStatsForSeg(a, segOff, segSeq0, nSeg, nCache, dtMed, cSlot, a.trkBufB, epoch, paced, startSeq)) return -1
 			segTrkStatsMask = segTrkStatsMask or (1 shl cSlot)
 		}
+		val useFrzCand = canUseFrzEp && ((snapFrozenOnlineLockedMask and (1 shl e)) != 0)
 		val eig = solveEdgeStrapFromCache(
 			a, e, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen, usePrior,
 			uDst, e * 6, if (passIdx == 1) a.gDataSeg else null, e * 36, if (passIdx == 1) a.rhsDataSeg else null, e * 6,
+			useFrozenAnchor = useFrzCand,
 		)
 		if (eig < 0.0) return -1
 		if (passIdx == 1) {
 			a.segMinEig[e] = eig
 			if (!accumulateEdgeRelRmsForSeg(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen)) return -1
-			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6)
+			if (doComputeCal) computeCalEdgeYawFromCache(a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6, computeEdgeOmYawCompDelta(e, ycSlot))
 			if (accumExit) {
 				val ef = accumulateExitingEdgeGram(a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6)
 				if (ef < 0) return -1
@@ -514,13 +575,13 @@ internal fun BackgroundReferenceEstimator.solveSpatialFactorGraph(
 	val infCh = a.gridObs[oOff + BackgroundReferenceEstimator.GOBS_INFCH]
 	val rCh = a.gridObs[oOff + BackgroundReferenceEstimator.GOBS_RCH]
 	val dChNet = a.gridObs[oOff + BackgroundReferenceEstimator.GOBS_DCH]
-	if (infCh < 0.5 * BackgroundReferenceEstimator.MIN_EDGE_INFO_BG || rCh < 0.72) return
+	if (infCh <= 0.0 || rCh < 0.72) return
 
 	val qCh = max(0.15, (min(0.999, rCh) - 0.50) / 0.50)
 	val varCh = (
 		(1.5 * BackgroundReferenceEstimator.DEG_TO_RAD) *
 			(1.5 * BackgroundReferenceEstimator.DEG_TO_RAD) +
-			(180.0 / max(infCh, 1.0)) *
+			(180.0 / max(infCh, 1e-4)) *
 			(2.2 * BackgroundReferenceEstimator.DEG_TO_RAD) *
 			(2.2 * BackgroundReferenceEstimator.DEG_TO_RAD)
 		) /
@@ -636,7 +697,8 @@ internal fun BackgroundReferenceEstimator.solveSpatialFactorGraph(
 	// Store final thetaLoc and exact 10 Cauchy weights
 	for (k in 0 until BackgroundReferenceEstimator.NUM_IMUS) {
 		a.gridVec64[vOff + BackgroundReferenceEstimator.GV_THLOC + k] = th[k]
-		a.gridByte[bOff + BackgroundReferenceEstimator.GB_OBSLOC + k] = if ((nodeOkMask and (1 shl k)) != 0) 1 else 0
+		a.gridByte[bOff + BackgroundReferenceEstimator.GB_OBSLOC + k] =
+			if ((nodeOkMask and (1 shl k)) != 0 && infCh >= BackgroundReferenceEstimator.CH_OBS_MIN_EQUIV) 1 else 0
 	}
 	val resChF = IkMath.wrapRad(th[2] - dChNet)
 	val uChF = resChF * invChScale
@@ -755,6 +817,7 @@ internal fun BackgroundReferenceEstimator.snapshotArmPriorsLocked(a: Arena, epoc
 		return@synchronized false
 	}
 	System.arraycopy(a.logPExitArm, 0, a.gridLocW, BackgroundReferenceEstimator.LOCW_ARM_PRIOR_SNAP, 2 * BackgroundReferenceEstimator.ARM_HMM_K)
+	System.arraycopy(a.logPExitArmCh1, 0, a.gridLocW, BackgroundReferenceEstimator.LOCW_ARM_SNAP_LOGP_CH1, 2 * BackgroundReferenceEstimator.ARM_HMM_K)
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 0] = if (a.armPriorValid[0]) 1.0 else 0.0
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 1] = if (a.armPriorValid[1]) 1.0 else 0.0
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 2] = a.armPriorRc[0].toDouble()
@@ -763,6 +826,12 @@ internal fun BackgroundReferenceEstimator.snapshotArmPriorsLocked(a: Arena, epoc
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 5] = a.armPriorTSec[1]
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 6] = a.armDeffPrev[0]
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 7] = a.armDeffPrev[1]
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 0] = if (a.armPriorValidCh1[0]) 1.0 else 0.0
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 1] = if (a.armPriorValidCh1[1]) 1.0 else 0.0
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 2] = a.armPriorRcCh1[0].toDouble()
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 3] = a.armPriorRcCh1[1].toDouble()
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 4] = a.armPriorTSecCh1[0]
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 5] = a.armPriorTSecCh1[1]
 	for (i in 0 until 2 * BackgroundReferenceEstimator.ARM_DEFF_GRID_MAX) {
 		a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_ACC_SNAP_LOSS + i] = a.armDeffAccLoss[i].toDouble()
 	}
@@ -777,6 +846,40 @@ internal fun BackgroundReferenceEstimator.snapshotArmPriorsLocked(a: Arena, epoc
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_SNAP_M_T + 0] = a.armCh2MT[0]
 	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_SNAP_M_T + 1] = a.armCh2MT[1]
 	true
+}
+
+private fun resetArmSolveCandidates(a: Arena) {
+	a.armOutActiveMask = 0
+	a.armOutDeff[0] = 0f
+	a.armOutDeff[1] = 0f
+	a.armOutSigmaDeg[0] = 90f
+	a.armOutSigmaDeg[1] = 90f
+	a.armCandValid[0] = false
+	a.armCandValid[1] = false
+	a.armCandRc[0] = -1
+	a.armCandRc[1] = -1
+	a.armCandTSec[0] = 0.0
+	a.armCandTSec[1] = 0.0
+	a.armCandValidCh1[0] = false
+	a.armCandValidCh1[1] = false
+	a.armCandRcCh1[0] = -1
+	a.armCandRcCh1[1] = -1
+	a.armCandTSecCh1[0] = 0.0
+	a.armCandTSecCh1[1] = 0.0
+	a.armCandDeff[0] = 0.0
+	a.armCandDeff[1] = 0.0
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_ACC_CAND_ACT + 0] = 0.0
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_ACC_CAND_ACT + 1] = 0.0
+	a.armCh2CandMRad[0] = 0.0
+	a.armCh2CandMRad[1] = 0.0
+	a.armCh2CandMValid[0] = 0.0
+	a.armCh2CandMValid[1] = 0.0
+	a.armCh2CandMN[0] = 0.0
+	a.armCh2CandMN[1] = 0.0
+	a.armCh2CandMT[0] = -1e9
+	a.armCh2CandMT[1] = -1e9
+	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_PACKED_SIDE] = -1.0
+	for (i in 0 until 2 * BackgroundReferenceEstimator.ARM_DEFF_META_STRIDE) a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_DEFF_META + i] = 0.0
 }
 
 /**
@@ -804,33 +907,9 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 	epoch: Long,
 	paced: Boolean,
 ): Int {
-	a.armOutActiveMask = 0
-	a.armOutDeff[0] = 0f
-	a.armOutDeff[1] = 0f
-	a.armOutSigmaDeg[0] = 90f
-	a.armOutSigmaDeg[1] = 90f
-	a.armCandValid[0] = false
-	a.armCandValid[1] = false
-	a.armCandRc[0] = -1
-	a.armCandRc[1] = -1
-	a.armCandTSec[0] = 0.0
-	a.armCandTSec[1] = 0.0
-	a.armCandDeff[0] = 0.0
-	a.armCandDeff[1] = 0.0
-	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_ACC_CAND_ACT + 0] = 0.0
-	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_ACC_CAND_ACT + 1] = 0.0
-	a.armCh2CandMRad[0] = 0.0
-	a.armCh2CandMRad[1] = 0.0
-	a.armCh2CandMValid[0] = 0.0
-	a.armCh2CandMValid[1] = 0.0
-	a.armCh2CandMN[0] = 0.0
-	a.armCh2CandMN[1] = 0.0
-	a.armCh2CandMT[0] = -1e9
-	a.armCh2CandMT[1] = -1e9
-	a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_PACKED_SIDE] = -1.0
+	resetArmSolveCandidates(a)
 	val ch2Enabled = runArmCh2
 	if (ch2Enabled) a.armCh2Stats[0] += 1.0
-	for (i in 0 until 2 * BackgroundReferenceEstimator.ARM_DEFF_META_STRIDE) a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_DEFF_META + i] = 0.0
 	if (!runArmFixB || (!hasLeftArm && !hasRightArm)) return 0
 	if (!snapshotArmPriorsLocked(a, epoch)) return -1
 
@@ -1050,6 +1129,9 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 		val snapPriorRc = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 2 + side].roundToInt()
 		val snapPriorTSec = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 4 + side]
 		val snapDeffPrev = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META + 6 + side]
+		val snapPriorValidCh1 = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + side] > 0.5
+		val snapPriorRcCh1 = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 2 + side].roundToInt()
+		val snapPriorTSecCh1 = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_SNAP_META_CH1 + 4 + side]
 
 		val metaOff = BackgroundReferenceEstimator.LOCW_ARM_DEFF_META + side * BackgroundReferenceEstimator.ARM_DEFF_META_STRIDE
 		val nOk = a.gridLocW[metaOff + BackgroundReferenceEstimator.ADM_NOK].roundToInt()
@@ -1061,7 +1143,13 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 			snapPriorRc == a.segRc[0] &&
 			!isFirstResetAnchor &&
 			!hotPlugInChain
-		if ((nOk < 10 && !canUseExitPrior) || nBins == 0) continue
+		val canUseExitPriorCh1 = useWarmStart &&
+			chainHead == 0 &&
+			snapPriorValidCh1 &&
+			snapPriorRcCh1 == a.segRc[0] &&
+			!isFirstResetAnchor &&
+			!hotPlugInChain
+		if ((nOk < 10 && !canUseExitPrior && !canUseExitPriorCh1) || nBins == 0) continue
 
 		if (side != packedSide) {
 			if (!packArmGeometryAndBins(
@@ -1278,7 +1366,8 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 		if (ch2Enabled) {
 			ch2BinsUsed = runArmCh2Pass(
 				a, side, armSlot, chainHead, nSegs, nBins, nOk, startSeq, sgn, ws, sd, lUa, tau4,
-				isFirstResetAnchor, hotPlugInChain, snapPriorTSec, tNextStartSess, tWinEnd,
+				isFirstResetAnchor, hotPlugInChain, canUseExitPriorCh1, snapPriorTSecCh1, useWarmStart,
+				tNextStartSess, tWinEnd,
 				otherHandFlag, otherHandFrozenFlag, abCh1, sbCh1, epoch, paced,
 			)
 			if (ch2BinsUsed < 0) return -1
@@ -1291,8 +1380,13 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 			if (a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + m] > 0.5) swappedBins++
 			if (a.gridObs[BackgroundReferenceEstimator.HMM_BIN_META_OFF + m * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE + BackgroundReferenceEstimator.BM_WEFF] > 0.0) activeBins++
 		}
-		val swappedGuardTripped = swappedBins >= 1 && swappedBins >= activeBins
-		if (swappedGuardTripped || (activeBins == 0 && !canUseExitPrior)) continue
+		if (swappedBins >= 1 && swappedBins >= activeBins) {
+			a.armCandValidCh1[side] = false
+			a.armCandRcCh1[side] = -1
+			a.armCandTSecCh1[side] = 0.0
+			continue
+		}
+		if (activeBins == 0 && !canUseExitPrior) continue
 
 		// G8: Exact 1D circular S^1 Forward-Backward HMM (7-tap banded conv + reset Delta_hw + exiting prior)
 		if (!runArmCircularHmm1d(
@@ -3062,7 +3156,9 @@ internal fun BackgroundReferenceEstimator.runArmCh2Pass(
 	tau4: Double,
 	isFirstResetAnchor: Boolean,
 	hotPlugInChain: Boolean,
-	snapPriorTSec: Double,
+	canUseExitPriorCh1: Boolean,
+	snapPriorTSecCh1: Double,
+	useWarmStart: Boolean,
 	tNextStartSess: Double,
 	tWinEnd: Double,
 	otherHandFlag: Int,
@@ -3091,69 +3187,76 @@ internal fun BackgroundReferenceEstimator.runArmCh2Pass(
 		mT = -1e9
 	}
 
-	if (abCh1 >= 2 && nOk > 0) {
-		// Pass-1 zero-feedback Ch1-only HMM (useExitPrior = false, useWarmStart = false; leaves HMM_LL_OFF intact)
+	if (abCh1 >= (if (canUseExitPriorCh1) 0 else 2)) {
+		// Pass-1 dedicated pure-Ch1 HMM (zero Ch2 self-feedback; leaves HMM_LL_OFF intact)
 		if (!runArmCircularHmm1d(
 				a, side, armSlot, nBins, isFirstResetAnchor,
-				canUseExitPrior = false,
-				snapPriorTSec = snapPriorTSec,
+				canUseExitPrior = canUseExitPriorCh1,
+				snapPriorTSec = snapPriorTSecCh1,
 				tNextStartSess = tNextStartSess,
-				useWarmStart = false,
+				useWarmStart = useWarmStart,
 				epoch = epoch,
 				paced = paced,
 				startSeq = startSeq,
+				snapOff = BackgroundReferenceEstimator.LOCW_ARM_SNAP_LOGP_CH1,
+				candOff = BackgroundReferenceEstimator.LOCW_ARM_CAND_LOGP_CH1,
+				candValid = a.armCandValidCh1,
+				candRc = a.armCandRcCh1,
+				candTSec = a.armCandTSecCh1,
 			)
 		) {
 			return -1
 		}
-		for (m in 0 until nBins) {
-			a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_PSI_C + m] = 0.0
-			a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_MSK_C + m] = 0.0
-			if (a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + m] > 0.5) continue
-			val bmo = BackgroundReferenceEstimator.HMM_BIN_META_OFF + m * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE
-			if (a.gridObs[bmo + BackgroundReferenceEstimator.BM_SIGLOC] <= BackgroundReferenceEstimator.ARM_CH2_SIG_CAL_MAX_DEG &&
-				a.gridObs[bmo + BackgroundReferenceEstimator.BM_SLOC] >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
-				a.gridObs[bmo + BackgroundReferenceEstimator.BM_MFAR] >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
-			) {
-				val tMm = a.gridObs[bmo + BackgroundReferenceEstimator.BM_TSESS]
-				var nearC1 = false
-				for (j1 in 0 until nBins) {
-					if (a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH1_WEFF + j1] > 0.0 &&
-						abs(a.gridObs[BackgroundReferenceEstimator.HMM_BIN_META_OFF + j1 * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE + BackgroundReferenceEstimator.BM_TSESS] - tMm) <= BackgroundReferenceEstimator.ARM_CH2_NEAR_C1_S
-					) {
-						nearC1 = true
-						break
+		if (abCh1 >= 1) {
+			for (m in 0 until nBins) {
+				a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_PSI_C + m] = 0.0
+				a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_MSK_C + m] = 0.0
+				if (a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + m] > 0.5) continue
+				val bmo = BackgroundReferenceEstimator.HMM_BIN_META_OFF + m * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE
+				if (a.gridObs[bmo + BackgroundReferenceEstimator.BM_SIGLOC] <= BackgroundReferenceEstimator.ARM_CH2_SIG_CAL_MAX_DEG &&
+					a.gridObs[bmo + BackgroundReferenceEstimator.BM_SLOC] >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
+					a.gridObs[bmo + BackgroundReferenceEstimator.BM_MFAR] >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
+				) {
+					val tMm = a.gridObs[bmo + BackgroundReferenceEstimator.BM_TSESS]
+					var nearC1 = false
+					for (j1 in 0 until nBins) {
+						if (a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH1_WEFF + j1] > 0.0 &&
+							abs(a.gridObs[BackgroundReferenceEstimator.HMM_BIN_META_OFF + j1 * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE + BackgroundReferenceEstimator.BM_TSESS] - tMm) <= BackgroundReferenceEstimator.ARM_CH2_NEAR_C1_S
+						) {
+							nearC1 = true
+							break
+						}
 					}
-				}
-				if (nearC1) {
-					a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_PSI_C + m] = a.gridObs[bmo + BackgroundReferenceEstimator.BM_THSM]
-					a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_MSK_C + m] = 1.0
+					if (nearC1) {
+						a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_PSI_C + m] = a.gridObs[bmo + BackgroundReferenceEstimator.BM_THSM]
+						a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH2_MSK_C + m] = 1.0
+					}
 				}
 			}
-		}
-		val mWin = calArmCh2M(a, nBins, lUa, sgn, sgn * ws, sd, epoch, paced, startSeq)
-		if (mWin == -999.0) return -1
-		if (mWin.isFinite()) {
-			if (mVal < 0.5) {
-				mCur = mWin
-				mVal = 1.0
-				mN = 1.0
-				mT = tWinEnd
-			} else {
-				val dtM = if (mT > -1e8) max(0.0, tWinEnd - mT) else max(1.0, a.snapSolveStrideS)
-				if (dtM > 1e-6) {
-					val dtEff = min(dtM, 30.0)
-					val dn = dtEff / 30.0
-					val alpSs = 1.0 - exp(-dtEff / BackgroundReferenceEstimator.ARM_CH2_M_TAU_S)
-					val alp = if (mN < 3.0) max(alpSs, dn / (mN + dn)) else alpSs
-					mCur = IkMath.wrapRad(mCur + alp * IkMath.wrapRad(mWin - mCur))
-					if (mCur > BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD) {
-						mCur = BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD
-					} else if (mCur < -BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD) {
-						mCur = -BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD
-					}
-					mN += dn
+			val mWin = calArmCh2M(a, nBins, lUa, sgn, sgn * ws, sd, epoch, paced, startSeq)
+			if (mWin == -999.0) return -1
+			if (mWin.isFinite()) {
+				if (mVal < 0.5) {
+					mCur = mWin
+					mVal = 1.0
+					mN = 1.0
 					mT = tWinEnd
+				} else {
+					val dtM = if (mT > -1e8) max(0.0, tWinEnd - mT) else max(1.0, a.snapSolveStrideS)
+					if (dtM > 1e-6) {
+						val dtEff = min(dtM, 30.0)
+						val dn = dtEff / 30.0
+						val alpSs = 1.0 - exp(-dtEff / BackgroundReferenceEstimator.ARM_CH2_M_TAU_S)
+						val alp = if (mN < 3.0) max(alpSs, dn / (mN + dn)) else alpSs
+						mCur = IkMath.wrapRad(mCur + alp * IkMath.wrapRad(mWin - mCur))
+						if (mCur > BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD) {
+							mCur = BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD
+						} else if (mCur < -BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD) {
+							mCur = -BackgroundReferenceEstimator.ARM_CH2_M_CLAMP_RAD
+						}
+						mN += dn
+						mT = tWinEnd
+					}
 				}
 			}
 		}
@@ -3563,6 +3666,11 @@ internal fun BackgroundReferenceEstimator.runArmCircularHmm1dImpl(
 	epoch: Long,
 	paced: Boolean,
 	startSeq: Long,
+	snapOff: Int = BackgroundReferenceEstimator.LOCW_ARM_PRIOR_SNAP,
+	candOff: Int = BackgroundReferenceEstimator.LOCW_ARM_PRIOR_CAND,
+	candValid: BooleanArray = a.armCandValid,
+	candRc: IntArray = a.armCandRc,
+	candTSec: DoubleArray = a.armCandTSec,
 ): Boolean {
 	val qRad = BackgroundReferenceEstimator.ARM_HMM_Q_DEG_RT_S * BackgroundReferenceEstimator.DEG_TO_RAD
 	val slipSigRad = BackgroundReferenceEstimator.ARM_HMM_RST_SLIP_SIG_DEG * BackgroundReferenceEstimator.DEG_TO_RAD
@@ -3582,7 +3690,7 @@ internal fun BackgroundReferenceEstimator.runArmCircularHmm1dImpl(
 			if (canUseExitPrior) {
 				val dtGap = max(0.0, a.gridObs[bmOff + BackgroundReferenceEstimator.BM_TSESS] - snapPriorTSec)
 				val sigGap = qRad * sqrt(min(300.0, max(dtGap, 0.1)))
-				for (k in 0 until BackgroundReferenceEstimator.ARM_HMM_K) a.gridObs[workB + k] = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_PRIOR_SNAP + side * BackgroundReferenceEstimator.ARM_HMM_K + k]
+				for (k in 0 until BackgroundReferenceEstimator.ARM_HMM_K) a.gridObs[workB + k] = a.gridLocW[snapOff + side * BackgroundReferenceEstimator.ARM_HMM_K + k]
 				if (dtGap <= 0.1) {
 					for (k in 0 until BackgroundReferenceEstimator.ARM_HMM_K) a.gridObs[workA + k] = a.gridObs[workB + k]
 				} else if (sigGap <= 2.5 * BackgroundReferenceEstimator.DEG_TO_RAD) {
@@ -3661,10 +3769,10 @@ internal fun BackgroundReferenceEstimator.runArmCircularHmm1dImpl(
 					exitT = a.segTSess0[nextSeg]
 				}
 			}
-			System.arraycopy(a.gridObs, workA, a.gridLocW, BackgroundReferenceEstimator.LOCW_ARM_PRIOR_CAND + side * BackgroundReferenceEstimator.ARM_HMM_K, BackgroundReferenceEstimator.ARM_HMM_K)
-			a.armCandValid[side] = true
-			a.armCandRc[side] = a.segRc[exitSeg]
-			a.armCandTSec[side] = exitT
+			System.arraycopy(a.gridObs, workA, a.gridLocW, candOff + side * BackgroundReferenceEstimator.ARM_HMM_K, BackgroundReferenceEstimator.ARM_HMM_K)
+			candValid[side] = true
+			candRc[side] = a.segRc[exitSeg]
+			candTSec[side] = exitT
 		}
 	}
 

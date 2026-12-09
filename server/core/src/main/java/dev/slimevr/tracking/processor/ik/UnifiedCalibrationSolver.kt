@@ -2,12 +2,38 @@ package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.config.ArmsResetModes
 import io.github.axisangles.ktmath.Quaternion
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+
+/** Mutually exclusive 5-way per-edge saved-strap fit verification code. */
+enum class StrapFitCode(val code: Int) {
+	COLD_UNOBSERVED(0),
+	REUSED_UNVERIFIED(1),
+	VERIFIED_PRIOR(2),
+	CONVERGED_SOLVE(3),
+	PRIOR_MISMATCH_SHIFTED(4),
+}
+
+/** Dispersion-calibrated Rao-score saved-strap fit verification report (sidecar to SolveResult). */
+data class StrapPriorFitReport(
+	val statusCode: IntArray,
+	val strapGamma: DoubleArray,
+	val minCompGamma: DoubleArray,
+	val dEff: DoubleArray,
+	val relRmsPrior: DoubleArray,
+	val relRmsMap: DoubleArray,
+	val duMaxM: DoubleArray,
+	val t2Score: DoubleArray,
+	val t2Crit: DoubleArray,
+	val verifiedMask: Int,
+	val shiftedMask: Int,
+	val uResolved: Map<String, DoubleArray>,
+)
 
 /**
  * Unified Continuous Full-Body System Identification (SysID) calibration engine.
@@ -77,20 +103,50 @@ internal object UnifiedCalibrationSolver {
 	internal const val STAGE_BODY = 1
 	internal const val STAGE_ARM = 2
 
+	// Physical duration-scaled MEMS yaw-drift guards (non-spliced continuous captures):
+	// - Upper-arm drift splines are unobservable on < 60 s Auto-Mount captures and collinear with
+	//   3-6 cm scapula protraction between early arm swings and late resting/Stop-click poses.
+	// - Body/leg closed-chain slots allow up to 45 deg/min + 5 deg floor.
+	// - Arm slots (when enabled on >= 60 s Auto-Mount captures) allow up to 15 deg/min + 3 deg floor.
+	const val DRIFT_BOUND_RAD = 1.2
+	const val SHORT_CAPTURE_ARM_DRIFT_MIN_SEC = 60.0
+	const val DRIFT_BODY_FLOOR_DEG = 5.0
+	const val DRIFT_BODY_MAX_RATE_DPM = 45.0
+	const val DRIFT_ARM_FLOOR_DEG = 3.0
+	const val DRIFT_ARM_MAX_RATE_DPM = 15.0
+
 	// Card-6 defaults (runtime-parameterized via SolveConfig)
-	// Unified consumer-MEMS R8 (Student-t(1) redescending, 4.2 deg/min scale, 0.06 deg/s/sqrt(s) BI),
-	// unified sagittal-squat coplanarity sigma (0.065 rad = 3.72 deg, matching chest sag-roll) with
-	// squat-gated correlated-episode N_eff normalization, and 2.5 cm rigid-shoulder arm compliance.
+	// Stage 3A closed-chain body/leg slots retain heavy-tailed Student-t(1) (4.2 deg/min scale,
+	// 0.06 deg/s/sqrt(s) BI) paired with duration-scaled box bounds; Stage 3B open-chain floating
+	// upper-arm slots default to strictly convex Pseudo-Huber (r8ArmUsePseudoHuber = true, d = 3.0)
+	// to eliminate redescending Cauchy cliff runaway under unmodeled scapula protraction.
 	const val DEFAULT_R8_SIGMA_BIAS_DEG = 0.07
 	const val DEFAULT_R8_Q_BI_DEG = 0.06
 	const val DEFAULT_R8_USE_PSEUDO_HUBER = false
-	const val DEFAULT_R8_PSEUDO_HUBER_D = 1.0
+	const val DEFAULT_R8_ARM_USE_PSEUDO_HUBER = true
+	const val DEFAULT_R8_PSEUDO_HUBER_D = 3.0
 	const val DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
 	const val DEFAULT_SPINE_PRIOR_NEFF_NORM = true
 	const val DEFAULT_ARM_SIG_DIST_M = 0.025
 	const val STOCK_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.35
 	const val SOLVER_DEFAULT_SHOULDERS_WIDTH_M: Double = 0.36
 	const val DEFAULT_SHOULDERS_WIDTH_TOL_M: Double = 0.002
+
+	fun maxPhysicalDriftRad(dtSec: Double, isArm: Boolean): Double {
+		val dtPos = if (dtSec.isFinite()) max(0.0, dtSec) else 0.0
+		val limDeg = if (isArm) {
+			DRIFT_ARM_FLOOR_DEG + DRIFT_ARM_MAX_RATE_DPM * (dtPos / 60.0)
+		} else {
+			DRIFT_BODY_FLOOR_DEG + DRIFT_BODY_MAX_RATE_DPM * (dtPos / 60.0)
+		}
+		return min(DRIFT_BOUND_RAD, limDeg * (PI / 180.0))
+	}
+
+	internal data class SolveWithStrapFitOutcome(
+		val result: SolveResult,
+		val fitReport: StrapPriorFitReport,
+		val hasSpliceBreaks: Boolean,
+	)
 
 	fun isCustomCalibratedShouldersWidth(
 		status: PhysicsProportionsCalibrator.ProportionsStatus,
@@ -177,6 +233,7 @@ internal object UnifiedCalibrationSolver {
 		val spineCoplSigmaRad: Double = DEFAULT_SPINE_COPL_SIGMA_RAD,
 		val spinePriorNeffNorm: Boolean = DEFAULT_SPINE_PRIOR_NEFF_NORM,
 		val armSigDistM: Double = DEFAULT_ARM_SIG_DIST_M,
+		val r8ArmUsePseudoHuber: Boolean = DEFAULT_R8_ARM_USE_PSEUDO_HUBER,
 	)
 
 	data class SolveResult(
@@ -898,12 +955,54 @@ internal object UnifiedCalibrationSolver {
 		)
 	}
 
-	fun solve(input: CaptureInput, config: SolveConfig): SolveResult {
+	fun solve(input: CaptureInput, config: SolveConfig): SolveResult = solveWithStrapFitAndSpliceFlag(
+		input = input,
+		config = config,
+		computeFitReport = false,
+	).result
+
+	@JvmOverloads
+	fun solveWithStrapFit(
+		input: CaptureInput,
+		config: SolveConfig,
+		priorUInBnew: Array<DoubleArray>? = null,
+		priorUInBnewMap: Map<String, DoubleArray>? = null,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
+	): Pair<SolveResult, StrapPriorFitReport> {
+		val out = solveWithStrapFitAndSpliceFlag(
+			input = input,
+			config = config,
+			computeFitReport = true,
+			priorUInBnew = priorUInBnew,
+			priorUInBnewMap = priorUInBnewMap,
+			priorValidMask = priorValidMask,
+			priorRRightOldQ4 = priorRRightOldQ4,
+			priorHasMnt = priorHasMnt,
+		)
+		return out.result to out.fitReport
+	}
+
+	internal fun solveWithStrapFitAndSpliceFlag(
+		input: CaptureInput,
+		config: SolveConfig,
+		computeFitReport: Boolean = true,
+		priorUInBnew: Array<DoubleArray>? = null,
+		priorUInBnewMap: Map<String, DoubleArray>? = null,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
+	): SolveWithStrapFitOutcome {
 		var proc: PreprocessedStream? = null
 		try {
 			// Stage 0A: Zero-phase 40 Hz streaming preprocessing
 			proc = preprocessCapture(input, config)
-				?: return buildFallbackResult(config, input.kSlots, "Capture too short or no connected body trackers")
+				?: return SolveWithStrapFitOutcome(
+					result = buildFallbackResult(config, input.kSlots, "Capture too short or no connected body trackers"),
+					fitReport = buildEmptyStrapFitReport(),
+					hasSpliceBreaks = false,
+				)
 
 			// Stage 0B: O_24 accel polarity verification via iterative sparse peeling (IMU slots only!)
 			val polMode = if (config.enableO24PolarityCheck) config.polarityMode else "off"
@@ -940,6 +1039,7 @@ internal object UnifiedCalibrationSolver {
 			val tStartSec = proc.tSec[0]
 			val tEndSec = proc.tSec[proc.n - 1]
 			val spliceBreakTimes = proc.spliceBreakTimes.copyOf()
+			val hasSpliceBreaks = spliceBreakTimes.isNotEmpty()
 			proc.release()
 			proc = null
 
@@ -954,7 +1054,7 @@ internal object UnifiedCalibrationSolver {
 			}
 
 			// Stage 3 & 4: Unified Lie-Group MAP Bundle Adjustment + Huber-White Sandwich Laplace Covariance
-			val mapOut = solveUnifiedMap(
+			val mapBundle = solveUnifiedMapInternal(
 				activeSlots = activeSlots,
 				slotIsImu = slotIsImu,
 				slotHasAccel = slotHasAccel,
@@ -969,6 +1069,7 @@ internal object UnifiedCalibrationSolver {
 				s1Init = s1Init,
 				config = config,
 			)
+			val mapOut = mapBundle.mapOut
 
 			// Assemble exact SO(3) mounting matrices and StandLock-compatible qRawStandEff / alphaRad
 			val connected = BooleanArray(MAX_BODY_SLOTS)
@@ -1027,7 +1128,7 @@ internal object UnifiedCalibrationSolver {
 				"Arm motion insufficient for confident length solve (RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
 			}
 
-			return SolveResult(
+			val solveRes = SolveResult(
 				solved = true,
 				message = "Unified SysID converged (${mapOut.lmIterations} LM iters, branch=${mapOut.floorBranch})",
 				boneLengthsM = mapOut.bones13,
@@ -1085,6 +1186,31 @@ internal object UnifiedCalibrationSolver {
 				lmIterations = mapOut.lmIterations,
 				rawFloorOffsetM = mapOut.rawFloorOffsetM,
 				rawSlotForCanonical = rawSlotForCanonical,
+			)
+			val fitReport = if (computeFitReport) {
+				evaluateStrapPriorFitReport(
+					ctx = mapBundle.ctx,
+					stage3 = mapBundle.stage3,
+					bonesOut = mapOut.bones13,
+					strapGamma = mapOut.strapGamma,
+					minCompGamma = mapBundle.minCompGamma,
+					strapWarmStart = mapOut.strapWarmStart,
+					rSensorToBone = rSensorToBone,
+					rawSlotForCanonical = rawSlotForCanonical,
+					mountConfident = mountConfident,
+					priorUInBnew = priorUInBnew,
+					priorUInBnewMap = priorUInBnewMap,
+					priorValidMask = priorValidMask,
+					priorRRightOldQ4 = priorRRightOldQ4,
+					priorHasMnt = priorHasMnt,
+				)
+			} else {
+				buildEmptyStrapFitReport(mapOut.strapGamma, mapBundle.minCompGamma)
+			}
+			return SolveWithStrapFitOutcome(
+				result = solveRes,
+				fitReport = fitReport,
+				hasSpliceBreaks = hasSpliceBreaks,
 			)
 		} finally {
 			proc?.release()

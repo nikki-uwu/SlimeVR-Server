@@ -384,6 +384,7 @@ internal class MapSolveContext(
 	val driftInvQBi: Double,
 	val driftInvSigJump: Double,
 	val r8UsePseudoHuber: Boolean,
+	val r8ArmUsePseudoHuber: Boolean,
 	val r8PseudoHuberD: Double,
 	val epR2L: IntArray,
 	val nEpR2L: Int,
@@ -596,9 +597,15 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 		}
 	}
 	val driftSlotIndex = IntArray(k) { -1 }
+	val suppressShortArmDrift = config.fixedBoneLengths &&
+		spliceBreakTimes.isEmpty() &&
+		durSec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC
 	var nDriftSlots = 0
 	for (i in 0 until k) {
-		if (slotIsImu[activeSlots[i]]) driftSlotIndex[i] = nDriftSlots++
+		val sl = activeSlots[i]
+		if (!slotIsImu[sl]) continue
+		if (suppressShortArmDrift && (sl == SLOT_L_UA || sl == SLOT_R_UA)) continue
+		driftSlotIndex[i] = nDriftSlots++
 	}
 
 	return StateLayout(
@@ -945,6 +952,8 @@ internal fun UnifiedCalibrationSolver.buildMapBoxBounds(
 	faultDetectedMask: Int,
 	yFloorHint: Double,
 	yRefKin: Double,
+	hasSpliceBreaks: Boolean = false,
+	fixedBoneLengths: Boolean = true,
 ): Pair<DoubleArray, DoubleArray> {
 	val pDim = layout.nParams
 	val lb = DoubleArray(pDim) { -1e9 }
@@ -978,8 +987,31 @@ internal fun UnifiedCalibrationSolver.buildMapBoxBounds(
 		ub[j] = 0.45
 	}
 	for (j in layout.driftStart until pDim) {
-		lb[j] = -1.2
-		ub[j] = 1.2
+		lb[j] = -DRIFT_BOUND_RAD
+		ub[j] = DRIFT_BOUND_RAD
+	}
+	if (!hasSpliceBreaks && layout.enableDrift && layout.nFreeKnots > 0) {
+		val freeCols = IntArray(layout.nFreeKnots)
+		var fp = 0
+		for (j in 0 until layout.nKnots) {
+			if (j != layout.fixedKnotIdx && fp < layout.nFreeKnots) {
+				freeCols[fp++] = j
+			}
+		}
+		val tFixed = layout.knotT[layout.fixedKnotIdx]
+		for (i in 0 until layout.k) {
+			val dsi = layout.driftSlotIndex[i]
+			if (dsi < 0) continue
+			val sl = layout.activeSlots[i]
+			val useTightArmBound = fixedBoneLengths && (sl == SLOT_L_UA || sl == SLOT_R_UA)
+			val base = layout.driftStart + dsi * layout.nFreeKnots
+			for (c in 0 until layout.nFreeKnots) {
+				val dtK = abs(layout.knotT[freeCols[c]] - tFixed)
+				val limD = maxPhysicalDriftRad(dtK, useTightArmBound)
+				lb[base + c] = -limD
+				ub[base + c] = +limD
+			}
+		}
 	}
 	return lb to ub
 }
@@ -1209,7 +1241,15 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 
 		else -> stand.yStandHmd - 1.62
 	}
-	val (lb, ub) = buildMapBoxBounds(layout, quarantined, faultDetectedMask, yFloorHint, yRefKin)
+	val (lb, ub) = buildMapBoxBounds(
+		layout = layout,
+		quarantined = quarantined,
+		faultDetectedMask = faultDetectedMask,
+		yFloorHint = yFloorHint,
+		yRefKin = yRefKin,
+		hasSpliceBreaks = config.fixedBoneLengths && spliceBreakTimes.isNotEmpty(),
+		fixedBoneLengths = config.fixedBoneLengths,
+	)
 
 	val calibratedWShM = if (config.initialBoneLengthsM.size > BONE_SHOULDERS_WIDTH &&
 		isCustomCalibratedShouldersWidth(config.priorStatus, config.initialBoneLengthsM[BONE_SHOULDERS_WIDTH])
@@ -1333,6 +1373,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		driftInvQBi = driftInvQBi,
 		driftInvSigJump = driftInvSigJump,
 		r8UsePseudoHuber = r8UsePseudoHuber,
+		r8ArmUsePseudoHuber = config.r8ArmUsePseudoHuber,
 		r8PseudoHuberD = r8PseudoHuberD,
 		epR2L = epR2L,
 		nEpR2L = nEpR2L,
@@ -2597,7 +2638,7 @@ internal fun UnifiedCalibrationSolver.evalPriorResiduals(
 					val segEnd = j
 					val segDur = max(knotT[segEnd] - knotT[segStart], 1.0)
 					val zRate = ((ctx.fullDriftC[segEnd] - ctx.fullDriftC[segStart]) / segDur) * invSigBias
-					outRes[ptr++] = if (ctx.r8UsePseudoHuber) {
+					outRes[ptr++] = if (ctx.r8UsePseudoHuber || (isArmDrift && ctx.r8ArmUsePseudoHuber)) {
 						pseudoHuberResidual(zRate, ctx.r8PseudoHuberD)
 					} else {
 						studentT1Residual(zRate, 1.0)

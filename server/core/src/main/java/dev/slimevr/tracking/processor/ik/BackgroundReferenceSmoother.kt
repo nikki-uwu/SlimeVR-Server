@@ -61,6 +61,11 @@ internal fun BackgroundReferenceEstimator.snapshotPriorsForSolveLocked(
 	System.arraycopy(frozenOnlineU, 0, snapFrozenOnlineU, 0, BackgroundReferenceEstimator.NUM_EDGES_TOTAL * 6)
 	snapFrozenOnlineLockedMask = frozenOnlineLockedMask
 	snapHasFrozenOnlineU = hasFrozenOnlineU
+	snapHasOmYawComp = hasOmYawComp
+	if (snapHasOmYawComp) {
+		System.arraycopy(omYcRc, 0, snapOmYcRc, 0, BackgroundReferenceEstimator.CAL_PRIOR_HIST_CAP)
+		System.arraycopy(omYcRad, 0, snapOmYcRad, 0, BackgroundReferenceEstimator.CAL_PRIOR_HIST_CAP * BackgroundReferenceEstimator.MOUNT_SLOTS)
+	}
 	if (a.snapUseWarmStart && strapPriorHasData) {
 		System.arraycopy(a.gPrior, 0, a.gRun, 0, BackgroundReferenceEstimator.NUM_EDGES_TOTAL * 36)
 		System.arraycopy(a.rhsPrior, 0, a.rhsRun, 0, BackgroundReferenceEstimator.NUM_EDGES_TOTAL * 6)
@@ -102,6 +107,10 @@ internal fun BackgroundReferenceEstimator.commitIdlePriorsLocked(
 		a.armPriorValid.fill(false)
 		a.armPriorRc.fill(-1)
 		a.armPriorTSec.fill(0.0)
+		a.logPExitArmCh1.fill(0.0)
+		a.armPriorValidCh1.fill(false)
+		a.armPriorRcCh1.fill(-1)
+		a.armPriorTSecCh1.fill(0.0)
 		a.armDeffPrev.fill(0.0)
 		a.armDeffAccLoss.fill(0f)
 		a.armDeffAccW.fill(0.0)
@@ -257,6 +266,10 @@ internal fun BackgroundReferenceEstimator.commitFullSolvePriorsLocked(
 			a.armPriorValid.fill(false)
 			a.armPriorRc.fill(-1)
 			a.armPriorTSec.fill(0.0)
+			a.logPExitArmCh1.fill(0.0)
+			a.armPriorValidCh1.fill(false)
+			a.armPriorRcCh1.fill(-1)
+			a.armPriorTSecCh1.fill(0.0)
 			a.armDeffPrev.fill(0.0)
 			a.armDeffAccLoss.fill(0f)
 			a.armDeffAccW.fill(0.0)
@@ -271,6 +284,18 @@ internal fun BackgroundReferenceEstimator.commitFullSolvePriorsLocked(
 				a.armPriorValid[side] = true
 				a.armPriorRc[side] = a.armCandRc[side]
 				a.armPriorTSec[side] = a.armCandTSec[side]
+			}
+			if (a.armCandValidCh1[side]) {
+				System.arraycopy(a.gridLocW, BackgroundReferenceEstimator.LOCW_ARM_CAND_LOGP_CH1 + side * BackgroundReferenceEstimator.ARM_HMM_K, a.logPExitArmCh1, side * BackgroundReferenceEstimator.ARM_HMM_K, BackgroundReferenceEstimator.ARM_HMM_K)
+				a.armPriorValidCh1[side] = true
+				a.armPriorRcCh1[side] = a.armCandRcCh1[side]
+				a.armPriorTSecCh1[side] = a.armCandTSecCh1[side]
+			} else if (a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_DEFF_META + side * BackgroundReferenceEstimator.ARM_DEFF_META_STRIDE + BackgroundReferenceEstimator.ADM_HOTPLUG] > 0.5) {
+				val base = side * BackgroundReferenceEstimator.ARM_HMM_K
+				a.logPExitArmCh1.fill(0.0, base, base + BackgroundReferenceEstimator.ARM_HMM_K)
+				a.armPriorValidCh1[side] = false
+				a.armPriorRcCh1[side] = -1
+				a.armPriorTSecCh1[side] = 0.0
 			}
 			if (a.armCandDeff[side] > 0.0) {
 				a.armDeffPrev[side] = a.armCandDeff[side]
@@ -594,6 +619,17 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 		a.segSlipFound.fill(false)
 
 		// 7. Per-segment Pass 0 + Pass 1 strap + spatial FG + single-seg FB + slip/bump detection
+		var epSegStart = nSegs - 1
+		while (epSegStart > 0) {
+			val isMr = a.segAtRcStart[epSegStart] &&
+				(
+					a.segRstType[epSegStart] == ResetType.MOUNTING.code ||
+						a.segRstType[epSegStart] == ResetType.MOUNTING_ONLY.code ||
+						a.segRstType[epSegStart] == ResetType.FULL.code
+					)
+			if (isMr) break
+			epSegStart--
+		}
 		for (s in 0 until nSegs) {
 			val isMountRst = a.segAtRcStart[s] &&
 				(
@@ -607,12 +643,19 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 				a.gDataSeg.fill(0.0)
 				a.rhsDataSeg.fill(0.0)
 				resetWindowStrapQualityStats()
+				a.segSlipFound.fill(false)
 				winEpochStartTSec = a.segTSess0[s]
 				if (a.segTSess0[s] < tNextStartSess) {
 					strapClearedInExit = true
 					a.gExitNext.fill(0.0)
 					a.rhsExitNext.fill(0.0)
 				}
+			} else if (s > 0 &&
+				(a.ringFlags[ringIdx(startSeq + a.segStartIdx[s])] and BackgroundReferenceEstimator.RFLAG_PAUSE) != 0 &&
+				(a.segTSess0[s] - a.segTSess1[s - 1]) > 30.0
+			) {
+				applyLongPauseStrapDecay(a, s, tNextStartSess)
+				winEpochStartTSec = a.segTSess0[s]
 			}
 			if (!a.segValid[s]) continue
 			val mOff = a.segGridOff[s]
@@ -662,11 +705,14 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 			}
 			val applyCalForSeg = effectiveCalDebias && (isResetAnchor || hasCalPriorForSeg)
 			val recomputeCal = applyCalForSeg && !hasCalPriorForSeg
+			val inCurEp = s >= epSegStart
+			val ycSlot = if (snapHasOmYawComp && recomputeCal) findCalPriorSlot(snapOmYcRc, a.segRc[s]) else -1
 
 			// Pass 0: unaligned strap -> spatial FG -> FB pre-alignment
 			if (runEdgeGroupsForPass(
 					a, s, 0, useStrapPrior, false, false, false,
 					mode6T, hasLeftArm, hasRightArm, epoch, paced, startSeq,
+					inCurEp = inCurEp, ycSlot = -1,
 				) < 0
 			) {
 				recordAbort(startSeq, epoch)
@@ -691,6 +737,7 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 			val exF = runEdgeGroupsForPass(
 				a, s, 1, useStrapPrior, accumExit, applyCalForSeg, recomputeCal,
 				mode6T, hasLeftArm, hasRightArm, epoch, paced, startSeq,
+				inCurEp = inCurEp, ycSlot = ycSlot,
 			)
 			if (exF < 0) {
 				recordAbort(startSeq, epoch)
@@ -769,17 +816,6 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 
 		// 9. Mounting Pass on latest mounting epoch (Cue A + Cue C + Cue B + Fisher prior; NO knee-hinge!)
 		//    Runs BEFORE Step 10 so VR controller arm shoulder geometry p_sh uses post-mount CHEST.
-		var epSegStart = nSegs - 1
-		while (epSegStart > 0) {
-			val isMr = a.segAtRcStart[epSegStart] &&
-				(
-					a.segRstType[epSegStart] == ResetType.MOUNTING.code ||
-						a.segRstType[epSegStart] == ResetType.MOUNTING_ONLY.code ||
-						a.segRstType[epSegStart] == ResetType.FULL.code
-					)
-			if (isMr) break
-			epSegStart--
-		}
 		val mBgOut = a.vec9I
 		val mFishOut = a.vec9J
 		val mountPassRes = runMountingPassForLatestEpoch(
@@ -870,6 +906,19 @@ internal fun BackgroundReferenceEstimator.executeWindowSolve(
 	}
 }
 
+internal fun BackgroundReferenceEstimator.applyLongPauseStrapDecay(a: Arena, s: Int, tNextStartSess: Double) {
+	a.gDataSeg.fill(0.0)
+	a.rhsDataSeg.fill(0.0)
+	val pDecay = exp(-(a.segTSess0[s] - a.segTSess1[s - 1]) / BackgroundReferenceEstimator.STRAP_PRIOR_TAU_S)
+	decayStrapGramBodyLegs(a.gRun, a.rhsRun, pDecay)
+	if (a.segTSess0[s] < tNextStartSess) {
+		decayStrapGramBodyLegs(a.gExitNext, a.rhsExitNext, pDecay)
+		resetWindowStrapQualityStats()
+	} else {
+		resetNonExitWindowStrapQualityStats()
+	}
+}
+
 internal fun BackgroundReferenceEstimator.splitWindowSegments(a: Arena, startSeq: Long, nWin: Int): Int {
 	var nSegs = 0
 	var s0 = 0
@@ -877,12 +926,22 @@ internal fun BackgroundReferenceEstimator.splitWindowSegments(a: Arena, startSeq
 		if (checkAbortActiveNow()) return 0
 		val rcVal = a.ringRc[ringIdx(startSeq + s0)]
 		var s1 = s0 + 1
-		while (s1 < nWin && a.ringRc[ringIdx(startSeq + s1)] == rcVal) {
-			if ((s1 and 63) == 0 && checkAbortActive()) return 0
-			s1++
+		if (nSegs == BackgroundReferenceEstimator.MAX_SEGS - 1) {
+			s1 = nWin
+		} else {
+			while (s1 < nWin) {
+				if ((s1 and 63) == 0 && checkAbortActive()) return 0
+				val riCur = ringIdx(startSeq + s1)
+				if (a.ringRc[riCur] != rcVal) break
+				val riPrv = ringIdx(startSeq + s1 - 1)
+				if ((a.ringFlags[riCur] and BackgroundReferenceEstimator.RFLAG_PAUSE) != 0 &&
+					(a.ringTSec[riCur] - a.ringTSec[riPrv]) > 30.0
+				) {
+					break
+				}
+				s1++
+			}
 		}
-		// If we hit MAX_SEGS - 1, merge remaining frames into the last segment boundary
-		if (nSegs == BackgroundReferenceEstimator.MAX_SEGS - 1) s1 = nWin
 		a.segStartIdx[nSegs] = s0
 		a.segEndIdx[nSegs] = s1
 		a.segRc[nSegs] = rcVal
@@ -1235,20 +1294,20 @@ internal fun BackgroundReferenceEstimator.detectSlipsAndBumpsAndInflateQ(
 						dbK = daK
 					}
 					if (dbK * diffRel > 0.0 && abs(dbK) >= abs(dbP)) {
-						a.slipCandIdx[nCand++] = lm
+						a.filtTExt[nCand++] = lm.toDouble()
 					}
 				}
 			}
 		}
-		a.slipUsed.fill(false, 0, mLen)
-		// Greedy peak picking by |diff_rel| * z_rel
+		a.filtFwd.fill(0.0, 0, mLen)
+		// Greedy peak picking by |diff_rel| * z_rel (reusing dead filtTExt/filtFwd to reclaim 3,050 B)
 		for (pass in 0 until nCand) {
 			var bestP = -1
 			var bestScore = -1.0
 			var bestDiff = 0.0
 			for (ci in 0 until nCand) {
-				val lm = a.slipCandIdx[ci]
-				if (a.slipUsed[lm]) continue
+				val lm = a.filtTExt[ci].toInt()
+				if (a.filtFwd[lm] != 0.0) continue
 				val ml = mOff + max(0, lm - kSep)
 				val mr = mOff + min(mLen - 1, lm + kSep)
 				val dL = ml * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
@@ -1269,7 +1328,7 @@ internal fun BackgroundReferenceEstimator.detectSlipsAndBumpsAndInflateQ(
 			if (bestP < 0) break
 			val uLo = max(0, bestP - sep)
 			val uHi = min(mLen - 1, bestP + sep)
-			for (u in uLo..uHi) a.slipUsed[u] = true
+			for (u in uLo..uHi) a.filtFwd[u] = 1.0
 
 			val tc = a.gridTG[mOff + bestP]
 			var nPre = 0
@@ -1704,12 +1763,20 @@ internal fun BackgroundReferenceEstimator.populatePublishedResult(
 		System.arraycopy(a.uPass1, e * 6, outRes.uBg[e], 0, 6)
 		System.arraycopy(a.gRun, e * 36, outRes.gBg[e], 0, 36)
 		System.arraycopy(a.rhsRun, e * 6, outRes.rhsBg[e], 0, 6)
-		val minEig = a.segMinEig[e]
-		outRes.minEigBg[e] = minEig
-		outRes.hasRhsBg[e] = (minEig >= BackgroundReferenceEstimator.GREEN_MIN_EIG_BG)
 		val p = BackgroundReferenceEstimator.EDGE_PARENT[e]
 		val c = BackgroundReferenceEstimator.EDGE_CHILD[e]
-		outRes.slipCleanBg[e] = !a.segSlipFound[p] && !a.segSlipFound[c] && (minEig >= BackgroundReferenceEstimator.GREEN_MIN_EIG_BG)
+		val noSlip = !a.segSlipFound[p] && !a.segSlipFound[c]
+		var minEig = a.segMinEig[e]
+		if (snapHasFrozenOnlineU &&
+			((snapFrozenOnlineLockedMask and (1 shl e)) != 0) &&
+			noSlip &&
+			minEig < BackgroundReferenceEstimator.GREEN_MIN_EIG_BG
+		) {
+			minEig = BackgroundReferenceEstimator.GREEN_MIN_EIG_BG
+		}
+		outRes.minEigBg[e] = minEig
+		outRes.hasRhsBg[e] = (minEig >= BackgroundReferenceEstimator.GREEN_MIN_EIG_BG)
+		outRes.slipCleanBg[e] = noSlip && (minEig >= BackgroundReferenceEstimator.GREEN_MIN_EIG_BG)
 		System.arraycopy(winEdgeUWin, e * 6, outRes.uWinBg, e * 6, 6)
 		val wClean = (e in 0 until BackgroundReferenceEstimator.M4A_EDGE_COUNT) && winEdgeStrapClean[e]
 		outRes.windowStrapClean[e] = wClean

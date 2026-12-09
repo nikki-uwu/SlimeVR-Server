@@ -269,15 +269,26 @@ class Round2AuditFixesTest {
 		ah.ingestPreHeadingFromSkeleton(skel, nowNs + 305_000_000L)
 		assertEquals(appAfterFresh, ah.getAppliedYawDegCopy()[0], 1e-9, "Stale trackers must NEVER slew MHE")
 
-		// 2. Per-tracker postSitBurst: CHEST (k=2) burst=true slews <= 1.5 deg/s while L_UA (k=7) burst=false stays <= 0.5 deg/s!
+		// 2. Per-tracker C^1 confidence-gated slew: low-info burst stays <= 0.5 deg/s, while high-info CHEST (k=2) burst slews ~1.5 deg/s and non-burst L_UA (k=7) stays <= 0.5 deg/s!
 		val ahBurst = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		ahBurst.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
 		ahBurst.setTargetSafeDegForTest(DoubleArray(9) { 25.0 })
 		val burstMask = BooleanArray(9).apply { this[2] = true } // ONLY CHEST allowed burst
 		ahBurst.setPostSitBurstForTest(burstMask)
-		repeat(100) { ahBurst.stepMheDtForTest(0.01) } // 1.0 s
+		repeat(100) { ahBurst.stepMheDtForTest(0.01) } // 1.0 s with zero SVF info -> stays <= 0.5 deg/s
+		val appBurstLowInfo = ahBurst.getAppliedYawDegCopy()
+		assertTrue(appBurstLowInfo[2] <= 0.501, "Low-info burst CHEST must remain <= 0.5 deg/s under C^1 slew, got ${appBurstLowInfo[2]}")
+		ahBurst.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
+		ahBurst.setCouplingForBgTest(
+			svfBandOk = true,
+			pausedPosture = false,
+			svfNodeInfo9 = DoubleArray(9) { 500.0 },
+			uprightFrac = 1.0,
+			seated = false,
+		)
+		repeat(100) { ahBurst.stepMheDtForTest(0.01) } // 1.0 s with high SVF info (500 >= 440)
 		val appBurst = ahBurst.getAppliedYawDegCopy()
-		assertTrue(appBurst[2] > 1.0 && appBurst[2] <= 1.51, "Burst-eligible CHEST should slew at ~1.5 deg/s, got ${appBurst[2]}")
+		assertTrue(appBurst[2] > 1.0 && appBurst[2] <= 1.51, "High-info burst-eligible CHEST should slew at ~1.5 deg/s, got ${appBurst[2]}")
 		assertTrue(appBurst[7] <= 0.501, "Non-burst L_UA must remain strictly capped at <= 0.5 deg/s, got ${appBurst[7]}")
 
 		// 3. whCalm (< 25 calm frames with wHmd <= 180 deg/s) must skip dCh (infCh = 0.0) instead of accepting violent spins!

@@ -6,6 +6,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -727,6 +728,50 @@ internal fun BackgroundReferenceEstimator.zpSvf41ChPaced(
 }
 
 /**
+ * Non-uniform 1st derivative of `a.filtFwd[0..nSeg-1]` written into `a.filtXExt[0..nSeg-1]`,
+ * respecting `gapResetS = 0.15 s` (exact 1-to-1 with Python `_central_d1_1ch`).
+ */
+internal fun BackgroundReferenceEstimator.centralD1NonUniform1Ch(a: Arena, segSeq0: Long, nSeg: Int, gapResetS: Double) {
+	if (nSeg < 2) {
+		a.filtXExt.fill(0.0, 0, nSeg)
+		return
+	}
+	var st = 0
+	while (st < nSeg) {
+		var en = st + 1
+		var prevT = a.ringTSec[ringIdx(segSeq0 + st)]
+		while (en < nSeg) {
+			if (curSolvePaced && (en and 63) == 0 && checkAbortActive()) return
+			val curT = a.ringTSec[ringIdx(segSeq0 + en)]
+			val dt = curT - prevT
+			if (dt <= 0.0 || dt > gapResetS) break
+			prevT = curT
+			en++
+		}
+		val m = en - st
+		if (m < 2) {
+			a.filtXExt.fill(0.0, st, en)
+		} else if (m == 2) {
+			val dt = max(1e-4, a.ringTSec[ringIdx(segSeq0 + st + 1)] - a.ringTSec[ringIdx(segSeq0 + st)])
+			val v = (a.filtFwd[st + 1] - a.filtFwd[st]) / dt
+			a.filtXExt[st] = v
+			a.filtXExt[st + 1] = v
+		} else {
+			for (k in (st + 1) until (en - 1)) {
+				if (curSolvePaced && (k and 63) == 0 && checkAbortActive()) return
+				val h = max(1e-4, a.ringTSec[ringIdx(segSeq0 + k + 1)] - a.ringTSec[ringIdx(segSeq0 + k - 1)])
+				a.filtXExt[k] = (a.filtFwd[k + 1] - a.filtFwd[k - 1]) / h
+			}
+			val dt0 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + st + 1)] - a.ringTSec[ringIdx(segSeq0 + st)])
+			a.filtXExt[st] = (a.filtFwd[st + 1] - a.filtFwd[st]) / dt0
+			val dt1 = max(1e-4, a.ringTSec[ringIdx(segSeq0 + en - 1)] - a.ringTSec[ringIdx(segSeq0 + en - 2)])
+			a.filtXExt[en - 1] = (a.filtFwd[en - 1] - a.filtFwd[en - 2]) / dt1
+		}
+		st = en
+	}
+}
+
+/**
  * Non-uniform 3-point central 2nd derivative of `a.filtFwd[0..nSeg-1]` written into `a.filtXExt[0..nSeg-1]`,
  * respecting `gapResetS = 0.15 s` with endpoint replication matching `forensic_reconstruct.py`.
  */
@@ -954,8 +999,9 @@ internal fun BackgroundReferenceEstimator.streamComAndWhmdToBufB(
 
 	// Zero ach_com accumulator region
 	a.trkBufB.fill(0f, BackgroundReferenceEstimator.COM_ACH_OFF, BackgroundReferenceEstimator.COM_ACH_OFF + nCache * 3)
+	if (nSeg <= 0) return true
 
-	// 1. ah_com[0..2] from p_nk -> zpSVF4(4.2) -> (LP0.90 - LP0.25) -> d2
+	// 1. ah_com[0..2] from p_nk -> zpSVF4(4.2) -> v_neck_xz (d1) + (LP0.90 - LP0.25) -> d2
 	for (axis in 0 until 3) {
 		val rCol2 = axis * 3 + 2
 		val rCol1 = axis * 3 + 1
@@ -969,6 +1015,20 @@ internal fun BackgroundReferenceEstimator.streamComAndWhmdToBufB(
 				unpackQuat3MatElem(a.ringHmdQ3, rIdx * 3, rCol1)
 		}
 		if (!zpSvf41ChPaced(a, segSeq0, nSeg, dtMed, BackgroundReferenceEstimator.SVF4_FC_HZ, BackgroundReferenceEstimator.GAP_RESET_S, epoch, paced, startSeq)) return false
+		if (axis == 0) {
+			centralD1NonUniform1Ch(a, segSeq0, nSeg, BackgroundReferenceEstimator.GAP_RESET_S)
+			for (j in 0 until nCache) {
+				if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				a.trkBufB[BackgroundReferenceEstimator.COM_VNECK_OFF + j] = a.filtXExt[j shl 1].toFloat()
+			}
+		} else if (axis == 2) {
+			centralD1NonUniform1Ch(a, segSeq0, nSeg, BackgroundReferenceEstimator.GAP_RESET_S)
+			for (j in 0 until nCache) {
+				if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+				a.trkBufB[BackgroundReferenceEstimator.COM_VNECK_OFF + j] =
+					hypot(a.trkBufB[BackgroundReferenceEstimator.COM_VNECK_OFF + j].toDouble(), a.filtXExt[j shl 1]).toFloat()
+			}
+		}
 		if (!bandpass09Minus025InPlace(a, segSeq0, nSeg, dtMed, tau09, tau025, epoch, paced, startSeq)) return false
 		centralD2NonUniform1Ch(a, segSeq0, nSeg, BackgroundReferenceEstimator.GAP_RESET_S)
 		for (j in 0 until nCache) {
@@ -1028,6 +1088,34 @@ internal fun BackgroundReferenceEstimator.streamComAndWhmdToBufB(
 		if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
 		a.trkBufB[BackgroundReferenceEstimator.COM_WHMD_OFF + j] = a.filtFwd[j shl 1].toFloat()
 	}
+
+	// 5. w_ch_f (3.0 Hz ZP Butterworth of CHEST angular speed deg/s) -> trkBufB[COM_WCH_OFF..]
+	a.filtFwd[0] = 0.0
+	for (i in 1 until nSeg) {
+		if ((i and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+		val rCur = ringIdx(segSeq0 + i)
+		val rPrv = ringIdx(segSeq0 + i - 1)
+		val dt = (a.ringTSec[rCur] - a.ringTSec[rPrv]).coerceIn(1e-4, 0.25)
+		val dq = quatAngleDegFromUnit3(a.ringImuQ3, rCur * 27 + chQOff, rPrv * 27 + chQOff)
+		a.filtFwd[i] = dq / dt
+	}
+	if (!zpFiltFilt1ChPaced(a, segSeq0, nSeg, dtMed, 1.0 / (2.0 * PI * 3.0), BackgroundReferenceEstimator.Z_BUTTER, BackgroundReferenceEstimator.GAP_RESET_S, epoch, paced, startSeq)) {
+		return false
+	}
+	for (j in 0 until nCache) {
+		if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+		a.trkBufB[BackgroundReferenceEstimator.COM_WCH_OFF + j] = a.filtFwd[j shl 1].toFloat()
+	}
+
+	// 6. gaze = wrapRad(hmdYaw - chestYaw) -> trkBufB[COM_GAZE_OFF..] (reusing dead vec9A/vec9B)
+	for (j in 0 until nCache) {
+		if ((j and 63) == 0 && checkAbort(paced, epoch, startSeq)) return false
+		val rIdx = ringIdx(segSeq0 + (j shl 1))
+		unpackQuat3ToMat3(a.ringHmdQ3, rIdx * 3, a.vec9A, 0)
+		unpackQuat3ToMat3(a.ringImuQ3, rIdx * 27 + chQOff, a.vec9B, 0)
+		a.trkBufB[BackgroundReferenceEstimator.COM_GAZE_OFF + j] =
+			IkMath.wrapRad(IkMath.hmdYawRadFromMat3(a.vec9A, 0) - IkMath.hmdYawRadFromMat3(a.vec9B, 0)).toFloat()
+	}
 	return true
 }
 
@@ -1084,6 +1172,7 @@ internal fun BackgroundReferenceEstimator.solveEdgeStrapFromCache(
 	outGOff: Int,
 	outRhs6: DoubleArray?,
 	outRhsOff: Int,
+	useFrozenAnchor: Boolean = false,
 ): Double {
 	val uPrOff = edgeIdx * 6
 	val gPrOff = edgeIdx * 36
@@ -1097,28 +1186,36 @@ internal fun BackgroundReferenceEstimator.solveEdgeStrapFromCache(
 		val fl = a.segFlags[segOff + (j shl 1)].toInt()
 		if ((fl and BackgroundReferenceEstimator.SFLAG_UPRIGHT_ACT) != 0) nAct++
 	}
+	var uAnc = uNom
+	var lamE = BackgroundReferenceEstimator.STRAP_LAM
+	if (useFrozenAnchor &&
+		BackgroundReferenceEstimator.cyclicJacobi6x6Eigenvalues(a.gRun, gPrOff, a.vec6C, a.mat6C) < BackgroundReferenceEstimator.GREEN_MIN_EIG_BG
+	) {
+		uAnc = snapFrozenOnlineU
+		lamE = BackgroundReferenceEstimator.STRAP_WARM_LAM
+	}
 	if (nAct < 12) {
 		if (usePrior) {
 			for (i in 0 until 36) a.mat6A[i] = a.gRun[gPrOff + i]
 			for (i in 0 until 6) {
-				a.mat6A[i * 6 + i] += BackgroundReferenceEstimator.STRAP_LAM
-				a.vec6A[i] = a.rhsRun[uPrOff + i] + BackgroundReferenceEstimator.STRAP_LAM * uNom[uPrOff + i]
+				a.mat6A[i * 6 + i] += lamE
+				a.vec6A[i] = a.rhsRun[uPrOff + i] + lamE * uAnc[uPrOff + i]
 			}
 			if (IkMath.solveSpdCholeskyInPlace(6, a.mat6A, a.vec6A, a.vec6B, a.mat6B)) {
 				clampEdgeAnatomical(edgeIdx, a.vec6B)
 				System.arraycopy(a.vec6B, 0, outU6, outUOff, 6)
 			} else {
-				System.arraycopy(uNom, uPrOff, outU6, outUOff, 6)
+				System.arraycopy(uAnc, uPrOff, outU6, outUOff, 6)
 			}
 			return BackgroundReferenceEstimator.cyclicJacobi6x6Eigenvalues(a.gRun, gPrOff, a.vec6C, a.mat6C)
 		} else {
-			System.arraycopy(uNom, uPrOff, outU6, outUOff, 6)
+			System.arraycopy(uAnc, uPrOff, outU6, outUOff, 6)
 			return 0.0
 		}
 	}
 
-	// Initialize u from nominal prior
-	for (i in 0 until 6) a.vec6B[i] = uNom[uPrOff + i]
+	// Initialize u from active ridge anchor (uNom or current-epoch frozen online strap)
+	for (i in 0 until 6) a.vec6B[i] = uAnc[uPrOff + i]
 	val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 
 	for (it in 0 until BackgroundReferenceEstimator.STRAP_N_IRLS) {
@@ -1272,8 +1369,8 @@ internal fun BackgroundReferenceEstimator.solveEdgeStrapFromCache(
 		}
 		System.arraycopy(a.mat6C, 0, a.mat6D, 0, 36)
 		for (i in 0 until 6) {
-			a.mat6C[i * 6 + i] += BackgroundReferenceEstimator.STRAP_LAM
-			a.vec6D[i] = a.vec6A[i] + (if (usePrior) a.rhsRun[uPrOff + i] else 0.0) + BackgroundReferenceEstimator.STRAP_LAM * uNom[uPrOff + i]
+			a.mat6C[i * 6 + i] += lamE
+			a.vec6D[i] = a.vec6A[i] + (if (usePrior) a.rhsRun[uPrOff + i] else 0.0) + lamE * uAnc[uPrOff + i]
 		}
 		if (isFinalIter) {
 			if (outG36 != null) {
@@ -1284,7 +1381,7 @@ internal fun BackgroundReferenceEstimator.solveEdgeStrapFromCache(
 			}
 		}
 		if (!IkMath.solveSpdCholeskyInPlace(6, a.mat6C, a.vec6D, a.vec6B, a.mat6B)) {
-			System.arraycopy(uNom, uPrOff, a.vec6B, 0, 6)
+			System.arraycopy(uAnc, uPrOff, a.vec6B, 0, 6)
 			break
 		}
 	}
@@ -1441,6 +1538,17 @@ internal fun BackgroundReferenceEstimator.resetWindowStrapQualityStats() {
 	winEdgeRelRmsCnt.fill(0)
 	winEdgeExitGateOk.fill(false)
 	winEdgeStrapClean.fill(false)
+}
+
+/** Clears only non-exiting window strap quality accumulators (preserves pre-pause exiting slice stats). */
+internal fun BackgroundReferenceEstimator.resetNonExitWindowStrapQualityStats() {
+	winTrkBpSqSum.fill(0.0)
+	winTrkLoSqSum.fill(0.0)
+	winTrkKfrobSum.fill(0.0)
+	winTrkUpCnt.fill(0)
+	winEdgeRelRmsNum.fill(0.0)
+	winEdgeRelRmsDen.fill(0.0)
+	winEdgeRelRmsCnt.fill(0)
 }
 
 /** Decays body/leg strap normal matrices (`E0..E5, E8`; `E6/E7` untouched) with `< 1e-20` FTZ flush. */
@@ -1987,6 +2095,26 @@ internal fun BackgroundReferenceEstimator.cacheStepDt(a: Arena, segSeq0: Long, n
 	return dt.coerceIn(1e-4, 0.25)
 }
 
+internal fun BackgroundReferenceEstimator.computeEdgeOmYawCompDelta(edgeIdx: Int, ycSlot: Int): Double {
+	if (ycSlot < 0) return 0.0
+	val base = ycSlot * BackgroundReferenceEstimator.MOUNT_SLOTS
+	val p = BackgroundReferenceEstimator.EDGE_PARENT[edgeIdx]
+	val c = BackgroundReferenceEstimator.EDGE_CHILD[edgeIdx]
+	val yp = if (p < BackgroundReferenceEstimator.MOUNT_SLOTS) {
+		val v = snapOmYcRad[base + p]
+		if (v.isFinite()) v else 0.0
+	} else {
+		0.0
+	}
+	val yc = if (c < BackgroundReferenceEstimator.MOUNT_SLOTS) {
+		val v = snapOmYcRad[base + c]
+		if (v.isFinite()) v else 0.0
+	} else {
+		0.0
+	}
+	return yc - yp
+}
+
 /** Optional quality-gated `cal_edge_yaw` extraction on an already-cached edge pair. */
 internal fun BackgroundReferenceEstimator.computeCalEdgeYawFromCache(
 	a: Arena,
@@ -1997,6 +2125,7 @@ internal fun BackgroundReferenceEstimator.computeCalEdgeYawFromCache(
 	nCache: Int,
 	durS: Double,
 	u6Off: Int,
+	dycE: Double = 0.0,
 ) {
 	val t0Abs = a.ringTSec[ringIdx(segSeq0)]
 	val calEndS = min(BackgroundReferenceEstimator.CAL_WINDOW_MAX_S, max(20.0, 0.45 * durS))
@@ -2063,7 +2192,7 @@ internal fun BackgroundReferenceEstimator.computeCalEdgeYawFromCache(
 	)
 	val minCalInf = (12.0 * (nCal / 25.0)).coerceIn(120.0, 180.0)
 	if (a.vec9A[1] >= minCalInf && a.vec9A[2] >= 0.80) {
-		a.calEdgeYaw[edgeIdx] = a.vec9A[0]
+		a.calEdgeYaw[edgeIdx] = IkMath.wrapRad(a.vec9A[0] - dycE)
 		a.calEdgeLocked[edgeIdx] = true
 	}
 }

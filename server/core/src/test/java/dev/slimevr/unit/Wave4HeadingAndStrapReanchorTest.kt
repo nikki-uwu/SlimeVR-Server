@@ -959,7 +959,8 @@ class Wave4HeadingAndStrapReanchorTest {
 					"R_SH=${res.fusSafeDeg[6]} (expected -14.4, not -1.3)",
 				)
 			},
-			// 6. !roomUncorr partial zfirm floor: raw ori (-8.0) > shrunken zfirm (-1.3) floors unwind at -8.0
+			// 6. !roomUncorr partial zfirm floor on torso WAIST(1): raw ori (-8.0) > shrunken zfirm (-1.3) floors unwind at -8.0,
+			//    while unobservable leg R_SH(6) (nodeInfo == 0) holds at -14.4 deg!
 			Callable {
 				val svf = makeSvf(
 					corObs = doubleArrayOf(-14.0, -14.0, -14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
@@ -967,16 +968,16 @@ class Wave4HeadingAndStrapReanchorTest {
 					chInfo = 150.0,
 				)
 				val ori = makeOri(
-					corObs = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -8.0, -14.0, -14.0),
-					corZfirm = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -1.3, -14.0, -14.0),
+					corObs = doubleArrayOf(-14.0, -8.0, -14.0, -14.0, -14.0, -14.0, -8.0, -14.0, -14.0),
+					corZfirm = doubleArrayOf(-14.0, -1.3, -14.0, -14.0, -14.0, -14.0, -1.3, -14.0, -14.0),
 					maskZfirm = BooleanArray(9) { true },
 				)
-				val hold = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -14.4, -14.0, -14.0)
+				val hold = doubleArrayOf(-14.0, -14.4, -14.0, -14.0, -14.0, -14.0, -14.4, -14.0, -14.0)
 				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
 					"zfirm_partial_floor",
-					abs(res.fusSafeDeg[6] - (-8.0)) < 1e-6,
-					"R_SH=${res.fusSafeDeg[6]} (expected -8.0 floor)",
+					abs(res.fusSafeDeg[1] - (-8.0)) < 1e-6 && abs(res.fusSafeDeg[6] - (-14.4)) < 1e-6,
+					"WAIST=${res.fusSafeDeg[1]} (expected -8.0 floor), R_SH=${res.fusSafeDeg[6]} (expected -14.4 leg hold)",
 				)
 			},
 			// 7. Legacy scalar sibling (graphSolved = false) parity on opposite-sign drift & median contagion
@@ -1486,10 +1487,10 @@ class Wave4HeadingAndStrapReanchorTest {
 			val maxStepJumpRDeg: Double,
 		)
 
-		fun runClip(name: String, file: File, tStartS: Double, tEndS: Double): ClipSummary {
+		fun runClip(name: String, file: File, tStartS: Double, tEndS: Double, strideS: Double = 60.0): ClipSummary {
 			val metaFile = File(file.parentFile, file.nameWithoutExtension + ".meta.json")
 			val lLa = if (metaFile.isFile) parseMetaDouble(metaFile.readText(Charsets.UTF_8), "lowerArmLength", 0.25) else 0.25
-			val solves = replaySlimebinIntoBgRef(file, tStartS, tEndS, strideS = 60.0, armFixB = true)
+			val solves = replaySlimebinIntoBgRef(file, tStartS, tEndS, strideS = strideS, armFixB = true)
 			val dLo = max(0.05, lLa - 0.06)
 			val dHi = lLa + 0.145
 			val lDeffs = ArrayList<Double>()
@@ -1551,8 +1552,9 @@ class Wave4HeadingAndStrapReanchorTest {
 
 		val summaries = runParallelOrdered(
 			listOf(
-				Callable { runClip("234953", f234953, 0.0, 1300.0) },
-				Callable { runClip("065729", f065729, 0.0, 2230.0) },
+				Callable { runClip("234953", f234953, 0.0, 1300.0, strideS = 60.0) },
+				// 065729 is predominantly lying; strideS=30 s (2x coarser than production 15 s) avoids straddling its brief [855..885 s] upright window
+				Callable { runClip("065729", f065729, 0.0, 2230.0, strideS = 30.0) },
 			),
 		)
 

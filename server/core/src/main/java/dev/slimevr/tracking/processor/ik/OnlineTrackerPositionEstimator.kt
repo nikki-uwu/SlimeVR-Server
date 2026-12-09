@@ -80,6 +80,7 @@ class OnlineTrackerPositionEstimator(
 		const val MAX_ACC_MPS2 = 35.0
 		const val MAX_K_FROB = 250.0
 		const val MIN_EDGE_K_FROB = 4.0
+		const val BATCH_MIN_K_FROB = 2.0
 		const val TORSO_K_FROB_MIN = 1.2
 		const val TORSO_CO_MOVE_K_MIN = 0.85
 		const val TORSO_K_FROB_FULL = 2.8
@@ -351,6 +352,9 @@ class OnlineTrackerPositionEstimator(
 
 	private var lambdaPrior: Double = COLD_LAMBDA
 	private var sessionLockedGreen: Boolean = false
+
+	@Volatile
+	private var autocalVerifiedMask: Int = 0
 	private var persistedAllGreen: Boolean = false
 	private var loggedPersistReject: Boolean = false
 
@@ -917,6 +921,8 @@ class OnlineTrackerPositionEstimator(
 		}
 		warmStarted = loadedCount > 0
 		lambdaPrior = if (loadedCount > 0) WARM_LAMBDA else COLD_LAMBDA
+		sessionLockedGreen = false
+		autocalVerifiedMask = 0
 		clearM4aState()
 		onlineStrapVersion++
 		publishHeadingSnapshot()
@@ -966,7 +972,25 @@ class OnlineTrackerPositionEstimator(
 		return loadedCount
 	}
 
-	fun loadWarmStartDoubleArrays(savedOffsets: Map<String, DoubleArray>): Int {
+	@JvmOverloads
+	fun loadWarmStartDoubleArrays(
+		savedOffsets: Map<String, DoubleArray>,
+		strapGamma: DoubleArray? = null,
+		skeleton: HumanSkeleton? = null,
+		allowKeepMask: BooleanArray? = null,
+		verifiedMask: Int = 0,
+		shiftedMask: Int = 0,
+	): Int {
+		if (strapGamma != null || verifiedMask != 0 || shiftedMask != 0) {
+			return mergeWarmStartPerEdgeGuarded(
+				savedOffsets = savedOffsets,
+				strapGamma = strapGamma,
+				skeleton = skeleton,
+				allowKeepMask = allowKeepMask,
+				verifiedMask = verifiedMask,
+				shiftedMask = shiftedMask,
+			)
+		}
 		val asLists = LinkedHashMap<String, List<Double>>(savedOffsets.size)
 		for ((k, v) in savedOffsets) {
 			asLists[k] = v.toList()
@@ -974,13 +998,94 @@ class OnlineTrackerPositionEstimator(
 		return loadWarmStartPerEdgeGuarded(asLists)
 	}
 
+	private fun resetEdgeCold(e: Int) {
+		gram[e].fill(0.0)
+		rhs[e].fill(0.0)
+		edgeWeightedDt[e] = 0.0
+		edgeLambda[e] = COLD_LAMBDA
+		edgeGreen[e] = false
+		edgeVerifying[e] = false
+		edgeVerifiedLock[e] = false
+		edgeWarmTrusted[e] = false
+		edgeKeptInLastMerge[e] = false
+		edgeOnlineMinEig[e] = 0.0
+		edgeMinEig[e] = 0.0
+		edgeStabCm[e] = 999.0
+		bgLastSlipClean[e] = false
+		bgLastHasRhs[e] = false
+		bgLastMinEig[e] = 0.0
+		bgHasPrevU[e] = false
+		if (e in 0 until M4A_EDGE_COUNT) {
+			m4aHasPending[e] = false
+			m4aPendingT1Sec[e] = 0.0
+			m4aPendingDv[e].fill(0.0)
+		}
+		verSumY2[e] = 0.0
+		verExcS[e] = 0.0
+		verNextEigCheckS[e] = 0.0
+		lastVerifyRelRms[e] = Double.NaN
+		lastVerifyDuM[e] = Double.NaN
+		lastVerifyMinEig[e] = Double.NaN
+		resetSlipStateForEdge(e)
+		resetEdgeYawAlign(e)
+		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+		System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
+		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+		if (e == 6 || e == 7) {
+			val aIdx = e - 6
+			armGram[aIdx].fill(0.0)
+			armRhs[aIdx].fill(0.0)
+			armWeightedDt[aIdx] = 0.0
+			System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+			System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+		}
+	}
+
+	private fun applyVerifiedEdgeInMerge(e: Int, t6: DoubleArray) {
+		edgeKeptInLastMerge[e] = true
+		System.arraycopy(t6, 0, uPrior[e], 0, 6)
+		System.arraycopy(t6, 0, uOnlineHat[e], 0, 6)
+		System.arraycopy(t6, 0, uHat[e], 0, 6)
+		if (e == 6 || e == 7) {
+			val aIdx = e - 6
+			System.arraycopy(t6, 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+			System.arraycopy(t6, 0, uHeadingArmHat[aIdx], 0, 6)
+			armGram[aIdx].fill(0.0)
+			armRhs[aIdx].fill(0.0)
+			armWeightedDt[aIdx] = 0.0
+		}
+		gram[e].fill(0.0)
+		rhs[e].fill(0.0)
+		edgeWeightedDt[e] = 0.0
+		edgeLambda[e] = WARM_LAMBDA
+		edgeStabCm[e] = 0.0
+		val meVal = max(edgeOnlineMinEig[e], greenMinEigThresh(e))
+		edgeOnlineMinEig[e] = meVal
+		edgeMinEig[e] = meVal
+		edgeWarmTrusted[e] = true
+		edgeGreen[e] = true
+		edgeVerifying[e] = false
+		edgeVerifiedLock[e] = true
+		verSumY2[e] = 0.0
+		verExcS[e] = 0.0
+		verNextEigCheckS[e] = 0.0
+		lastVerifyRelRms[e] = Double.NaN
+		lastVerifyDuM[e] = Double.NaN
+		lastVerifyMinEig[e] = Double.NaN
+		resetSlipStateForEdge(e)
+		resetEdgeYawAlign(e)
+	}
+
 	/**
-	 * Per-edge guarded warm-start merge gated by Wave 3 [strapGamma].
+	 * Per-edge guarded warm-start merge gated by Wave 3 [strapGamma] and Rao-score verification masks.
 	 *
-	 * When [strapGamma] is supplied, any edge that is already GREEN or warm-trusted in OTPE
-	 * with `strapGamma[e] < STRAP_GAMMA_OVERWRITE_THRESH` (0.65) keeps its existing learned strap
-	 * (transported by `R_new^-1 * R_old` when [skeleton] is supplied) and arms `edgeVerifying`
-	 * instead of being overwritten by a weak Auto-Mount solve.
+	 * - Edges in [shiftedMask] (and not in [verifiedMask]) reject stale priors and reset cold.
+	 * - Edges in [verifiedMask] load resolved (or transported trusted) straps, lock GREEN with
+	 *   `edgeVerifying = false` / `edgeVerifiedLock = true`, and latch into `autocalVerifiedMask`
+	 *   for one-shot preservation across the immediately following [onMountingOrFullReset].
+	 * - Other trusted edges with `strapGamma[e] < STRAP_GAMMA_OVERWRITE_THRESH` (0.65) keep their
+	 *   existing learned strap (transported by `R_new^-1 * R_old` when [skeleton] has mounted `R_right`)
+	 *   and arm `edgeVerifying` instead of being overwritten by a weak Auto-Mount solve.
 	 */
 	@JvmOverloads
 	fun mergeWarmStartPerEdgeGuarded(
@@ -988,8 +1093,10 @@ class OnlineTrackerPositionEstimator(
 		strapGamma: DoubleArray?,
 		skeleton: HumanSkeleton? = null,
 		allowKeepMask: BooleanArray? = null,
+		verifiedMask: Int = 0,
+		shiftedMask: Int = 0,
 	): Int {
-		if (strapGamma == null) {
+		if (strapGamma == null && verifiedMask == 0 && shiftedMask == 0) {
 			return loadWarmStartDoubleArrays(savedOffsets ?: emptyMap())
 		}
 		edgeKeptInLastMerge.fill(false)
@@ -1004,6 +1111,7 @@ class OnlineTrackerPositionEstimator(
 		val a6 = DoubleArray(6)
 		var loadedCount = 0
 		var anyKept = false
+		var latchedVmask = 0
 
 		for (ed in ALL_EDGES) {
 			val e = ed.index
@@ -1011,7 +1119,49 @@ class OnlineTrackerPositionEstimator(
 			val cs = ed.child
 			val wasTrusted = edgeGreen[e] || edgeWarmTrusted[e]
 			val canKeep = if (allowKeepMask != null && e < allowKeepMask.size) allowKeepMask[e] else true
-			val gamE = if (e < strapGamma.size && strapGamma[e].isFinite()) strapGamma[e] else 0.0
+			val gamE = if (strapGamma != null && e < strapGamma.size && strapGamma[e].isFinite()) strapGamma[e] else 0.0
+			val isVer = (verifiedMask and (1 shl e)) != 0
+			val isShf = ((shiftedMask and (1 shl e)) != 0) && !isVer
+
+			if (isShf) {
+				resetEdgeCold(e)
+				continue
+			}
+
+			if (isVer) {
+				val vCand = savedOffsets?.get(ed.name)
+				var okVer = false
+				if (vCand != null &&
+					vCand.size == 6 &&
+					isValidSingleEdgeGeometry(e, vCand[0], vCand[1], vCand[2], vCand[3], vCand[4], vCand[5]) &&
+					isEdgeWithinNominalDev(e, vCand[0], vCand[1], vCand[2], vCand[3], vCand[4], vCand[5])
+				) {
+					System.arraycopy(vCand, 0, t6, 0, 6)
+					okVer = true
+				}
+				if (!okVer && wasTrusted && canKeep) {
+					val dp = if (skeleton != null && mountDeltaValid[ps]) mountDeltaDeg[ps] else 0.0
+					val dc = if (skeleton != null && mountDeltaValid[cs]) mountDeltaDeg[cs] else 0.0
+					val maxD = max(dp, dc)
+					if (maxD <= MOUNT_ROT_APPLY_MIN_DEG) {
+						System.arraycopy(uHat[e], 0, t6, 0, 6)
+						okVer = isValidSingleEdgeGeometry(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5])
+					} else if (maxD <= MOUNT_ROT_INVALIDATE_DEG) {
+						System.arraycopy(uHat[e], 0, t6, 0, 6)
+						if (dp > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, ps * 9, t6, 0)
+						if (dc > MOUNT_ROT_APPLY_MIN_DEG) rotateVec3InPlace(mountDeltaMat9, cs * 9, t6, 3)
+						okVer = isValidSingleEdgeGeometry(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5]) &&
+							isEdgeWithinNominalDev(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5])
+					}
+				}
+				if (okVer) {
+					anyKept = true
+					loadedCount++
+					latchedVmask = latchedVmask or (1 shl e)
+					applyVerifiedEdgeInMerge(e, t6)
+					continue
+				}
+			}
 
 			var kept = false
 			if (wasTrusted && canKeep && gamE < STRAP_GAMMA_OVERWRITE_THRESH) {
@@ -1132,6 +1282,24 @@ class OnlineTrackerPositionEstimator(
 			lastVerifyMinEig[e] = Double.NaN
 			resetSlipStateForEdge(e)
 			resetEdgeYawAlign(e)
+		}
+
+		autocalVerifiedMask = latchedVmask
+		if (latchedVmask != 0) {
+			var allVerLocked = true
+			var anyActive = false
+			for (e in 0 until totalEdges) {
+				if (isEdgeActive(e)) {
+					anyActive = true
+					if (!(edgeGreen[e] && !edgeVerifying[e] && edgeVerifiedLock[e])) {
+						allVerLocked = false
+						break
+					}
+				}
+			}
+			sessionLockedGreen = anyActive && allVerLocked
+		} else {
+			sessionLockedGreen = false
 		}
 
 		if (skeleton != null) {
@@ -1343,6 +1511,37 @@ class OnlineTrackerPositionEstimator(
 
 	fun isEdgeSuspectedSlip(edgeIndex: Int): Boolean = edgeSuspectedSlip[edgeIndex]
 
+	fun getEdgeMinEig(edgeIndex: Int): Double = edgeMinEig[edgeIndex]
+
+	/**
+	 * Zero-allocation copy of per-edge fused min eigenvalue for edges that are GREEN and not
+	 * suspected-slip (`0.0` otherwise), used by [AutoHeadingRecovery] `effMe` strap certainty gating.
+	 */
+	fun copyOnlineGreenMinEig9(dst9: DoubleArray) {
+		val n = min(dst9.size, totalEdges)
+		for (e in 0 until n) {
+			dst9[e] = if (edgeGreen[e] && !edgeSuspectedSlip[e]) edgeMinEig[e] else 0.0
+		}
+	}
+
+	fun getAutoCalVerifiedMask(): Int = autocalVerifiedMask
+
+	/**
+	 * Zero-allocation copy of cached `R_right` mount quaternions (`[qx, qy, qz, qw]` per slot, 36 doubles).
+	 */
+	fun copyLastMountRotQ4(dst36: DoubleArray) {
+		val n = min(dst36.size, lastMountRotFixQ4.size)
+		System.arraycopy(lastMountRotFixQ4, 0, dst36, 0, n)
+	}
+
+	/**
+	 * Zero-allocation copy of per-slot `hasLastMountRotFix` flags (9 booleans).
+	 */
+	fun copyHasMountFlags(dst9: BooleanArray) {
+		val n = min(dst9.size, hasLastMountRotFix.size)
+		System.arraycopy(hasLastMountRotFix, 0, dst9, 0, n)
+	}
+
 	fun anyActiveEdgeVerifying(): Boolean {
 		for (e in 0 until totalEdges) {
 			if (isEdgeActive(e) && edgeVerifying[e]) return true
@@ -1527,13 +1726,19 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	/**
-	 * Snapshots each connected tracker's current [TrackerResetsHandler.mountRotFix] so freshly loaded
+	 * Snapshots each mounted/connected tracker's current right-side mount rotation so freshly loaded
 	 * warm-starts are never double-rotated by a subsequent [onMountingOrFullReset] call.
+	 *
+	 * On cold boot (`!hasCleanReset`), trackers with `!resetsHandler.hasResetApplied` are masked out
+	 * (holding `dM = I`) so Day-2 Auto-Mount never computes a bogus delta against random power-on
+	 * VQF yaw and wipes valid saved straps. Once a clean reset has run in the session, same-day
+	 * room-turn and mount transport remains active for all connected trackers.
 	 */
 	fun captureCurrentMountRotFix(skeleton: HumanSkeleton) {
+		val hasClean = hasCleanReset
 		for (k in 0 until NUM_TRACKERS) {
 			val tr = resolveSlotTracker(skeleton, k)
-			if (tr != null) {
+			if (tr != null && (hasClean || tr.resetsHandler.hasResetApplied)) {
 				captureSlotMountRotFix(k, tr)
 			} else {
 				hasLastMountRotFix[k] = false
@@ -1642,6 +1847,8 @@ class OnlineTrackerPositionEstimator(
 	fun onMountingOrFullReset(skeleton: HumanSkeleton? = null) {
 		val hadCleanReset = hasCleanReset
 		hasCleanReset = true
+		val vmask = autocalVerifiedMask
+		autocalVerifiedMask = 0
 		currentMountEpoch++
 		lastAppliedBgSeq = -1L
 		bgHasCachedRes = false
@@ -1748,7 +1955,17 @@ class OnlineTrackerPositionEstimator(
 				System.arraycopy(uHat[e], 0, uOnlineHat[e], 0, 6)
 				edgeLambda[e] = WARM_LAMBDA
 				edgeGreen[e] = true
-				edgeVerifying[e] = true
+				val verEdge = ((vmask and (1 shl e)) != 0) && (maxMountDeg <= MOUNT_ROT_APPLY_MIN_DEG)
+				if (verEdge) {
+					edgeVerifying[e] = false
+					edgeVerifiedLock[e] = true
+					edgeSuspectedSlip[e] = false
+					slipBadBouts[e] = 0
+					slipLastBoutClockS[e] = -SLIP_BOUT_SEP_S
+				} else {
+					edgeVerifiedLock[e] = false
+					edgeVerifying[e] = true
+				}
 				val eigReq = greenMinEigThresh(e)
 				if (edgeOnlineMinEig[e] < eigReq) edgeOnlineMinEig[e] = eigReq
 				edgeMinEig[e] = edgeOnlineMinEig[e]
@@ -1768,6 +1985,23 @@ class OnlineTrackerPositionEstimator(
 					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
 					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
 				}
+			}
+		}
+
+		if (vmask != 0) {
+			var allVerLocked = true
+			var anyActive = false
+			for (e in 0 until totalEdges) {
+				if (isEdgeActive(e)) {
+					anyActive = true
+					if (!(edgeGreen[e] && !edgeVerifying[e] && edgeVerifiedLock[e])) {
+						allVerLocked = false
+						break
+					}
+				}
+			}
+			if (anyActive && allVerLocked) {
+				sessionLockedGreen = true
 			}
 		}
 
@@ -1831,6 +2065,7 @@ class OnlineTrackerPositionEstimator(
 		histCount = 0
 		histWrite = 0
 		sessionLockedGreen = false
+		autocalVerifiedMask = 0
 		persistedAllGreen = false
 		loggedPersistReject = false
 		bgHasCachedRes = false
@@ -2778,12 +3013,16 @@ class OnlineTrackerPositionEstimator(
 			val kMax = max(kp, kc)
 			val kMin = min(kp, kc)
 			val torsoLearning = !lockedEdge && !edgeVerifying[edgeIdx] && isTorsoEdge(edgeIdx)
+			val torsoVerifying = !lockedEdge && edgeVerifying[edgeIdx] && isTorsoEdge(edgeIdx)
 			val snrWeight: Double
 			if (torsoLearning) {
 				// Require co-moving parent+child torso segments to reject single-strap hand pokes while accepting gentle walking/bending
 				if (kMin < TORSO_CO_MOVE_K_MIN || kMax < TORSO_K_FROB_MIN) continue
 				val uRamp = ((kMax - TORSO_K_FROB_MIN) / (TORSO_K_FROB_FULL - TORSO_K_FROB_MIN)).coerceIn(0.0, 1.0)
 				snrWeight = uRamp * uRamp
+			} else if (torsoVerifying) {
+				if (kMin < TORSO_CO_MOVE_K_MIN || kMax < BATCH_MIN_K_FROB) continue
+				snrWeight = 1.0
 			} else {
 				if (kMax < MIN_EDGE_K_FROB) continue
 				// Require child rotational excitation on thigh/shin edges so quiet planted-foot squats

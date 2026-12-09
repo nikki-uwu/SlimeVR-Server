@@ -280,7 +280,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	internal class Arena {
 		init {
 			check(ArmAcquisitionGuard.SCRATCH_DOUBLES <= HMM_BIN_META_OFF)
-			check(LOCW_ARM_CH2_ZC + HUBER_CAP <= MAX_GRID * GRID_LOCW_STRIDE)
+			check(LOCW_ARM_SNAP_META_CH1 + 6 <= MAX_GRID * GRID_LOCW_STRIDE)
 		}
 
 		// Lock-free SPSC ring (RING_CAP = 16,384, 280 B/frame = 4,587,520 B)
@@ -401,11 +401,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val chainMuPost = DoubleArray(MAX_SEGS * NUM_IMUS)
 		val chainLPost = DoubleArray(MAX_SEGS * 81)
 
-		// Reference v3.1 circular-HMM exiting priors, solve-local outputs & sort/slip scratch (~4.1 KB)
+		// Reference v3.1 circular-HMM exiting priors, solve-local outputs & sort scratch (~4.0 KB)
 		val logPExitArm = DoubleArray(2 * ARM_HMM_K)
 		val armPriorValid = BooleanArray(2)
 		val armPriorRc = IntArray(2) { -1 }
 		val armPriorTSec = DoubleArray(2)
+		val logPExitArmCh1 = DoubleArray(2 * ARM_HMM_K)
+		val armPriorValidCh1 = BooleanArray(2)
+		val armPriorRcCh1 = IntArray(2) { -1 }
+		val armPriorTSecCh1 = DoubleArray(2)
 		val armDeffPrev = DoubleArray(2)
 		val armDeffAccLoss = FloatArray(2 * ARM_DEFF_GRID_MAX)
 		val armDeffAccW = DoubleArray(2)
@@ -421,13 +425,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val armCandValid = BooleanArray(2)
 		val armCandRc = IntArray(2) { -1 }
 		val armCandTSec = DoubleArray(2)
+		val armCandValidCh1 = BooleanArray(2)
+		val armCandRcCh1 = IntArray(2) { -1 }
+		val armCandTSecCh1 = DoubleArray(2)
 		val armCandDeff = DoubleArray(2)
 		val armOutDeff = FloatArray(2)
 		val armOutSigmaDeg = FloatArray(2)
 		var armOutActiveMask: Int = 0
 		val sortBuf = DoubleArray(SORT_BUF_CAP)
-		val slipCandIdx = IntArray(MAX_GRID)
-		val slipUsed = BooleanArray(MAX_GRID)
 
 		// ResetEventRing (32 recent reset transitions for exact Fix A Delta_hw, ~5.2 KB)
 		val rstRcOld = IntArray(RESET_RING_CAP)
@@ -525,6 +530,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			b += (
 				logPExitArm.size +
 					armPriorTSec.size +
+					logPExitArmCh1.size +
+					armPriorTSecCh1.size +
 					armDeffPrev.size +
 					armDeffAccW.size +
 					armCh2MRad.size +
@@ -537,23 +544,26 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					armCh2CandMT.size +
 					armCh2Stats.size +
 					armCandTSec.size +
+					armCandTSecCh1.size +
 					armCandDeff.size +
 					sortBuf.size
 				) *
 				8L +
 				(
 					armPriorRc.size +
+						armPriorRcCh1.size +
 						armDeffAccLoss.size +
 						armCandRc.size +
+						armCandRcCh1.size +
 						armOutDeff.size +
 						armOutSigmaDeg.size +
-						slipCandIdx.size +
 						1
 					) *
 				4L +
 				armPriorValid.size +
+				armPriorValidCh1.size +
 				armCandValid.size +
-				slipUsed.size
+				armCandValidCh1.size
 			b += (rstRcOld.size + rstRcNew.size + rstType.size) *
 				4L +
 				(rstTSec.size + rstDeltaHw.size + rstLDiff.size) *
@@ -795,6 +805,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	internal val snapFrozenOnlineU = DoubleArray(NUM_EDGES_TOTAL * 6)
 	internal var snapFrozenOnlineLockedMask: Int = 0
 	internal var snapHasFrozenOnlineU: Boolean = false
+	internal val omYcRc = IntArray(CAL_PRIOR_HIST_CAP) { -1 }
+	internal val omYcRad = DoubleArray(CAL_PRIOR_HIST_CAP * MOUNT_SLOTS)
+	internal var omYcWriteIdx: Int = 0
+
+	@Volatile
+	internal var hasOmYawComp: Boolean = false
+	internal val snapOmYcRc = IntArray(CAL_PRIOR_HIST_CAP) { -1 }
+	internal val snapOmYcRad = DoubleArray(CAL_PRIOR_HIST_CAP * MOUNT_SLOTS)
+	internal var snapHasOmYawComp: Boolean = false
 	internal val pendingStrapPriorReanchorMask = AtomicInteger(0)
 	internal val winTrkBpSqSum = DoubleArray(NUM_IMUS)
 	internal val winTrkLoSqSum = DoubleArray(NUM_IMUS)
@@ -1150,6 +1169,87 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		clearHandFreezeState()
 	}
 
+	/**
+	 * Records or clears latched per-`rc` `OnlineMountingEstimator` `om_yaw_comp` (rad, slots `0..6`)
+	 * for `Event C` `calEdgeYaw` parity (`0 B` Arena growth, `0 B/tick` primitive copy).
+	 * Pass `rc < 0` and `yc7 == null` to clear the entire ring; pass `rc >= 0` and `yc7 == null`
+	 * (or all `|v| <= 1e-9`) to clear only that `rc` entry.
+	 */
+	fun setOmYawCompRad7(rc: Int, yc7: DoubleArray?) {
+		synchronized(arenaLock) {
+			if (rc < 0) {
+				if (yc7 == null) clearOmYawCompLocked()
+				return
+			}
+			var slot = -1
+			for (i in 0 until CAL_PRIOR_HIST_CAP) {
+				if (omYcRc[i] == rc) {
+					slot = i
+					break
+				}
+			}
+			if (yc7 == null) {
+				if (slot >= 0) {
+					omYcRc[slot] = -1
+					omYcRad.fill(0.0, slot * MOUNT_SLOTS, (slot + 1) * MOUNT_SLOTS)
+					recomputeHasOmYawCompLocked()
+				}
+				return
+			}
+			var anyNz = false
+			val n = min(MOUNT_SLOTS, yc7.size)
+			for (k in 0 until n) {
+				val v = yc7[k]
+				if (v.isFinite() && abs(v) > 1e-9) {
+					anyNz = true
+					break
+				}
+			}
+			if (!anyNz) {
+				if (slot >= 0) {
+					omYcRc[slot] = -1
+					omYcRad.fill(0.0, slot * MOUNT_SLOTS, (slot + 1) * MOUNT_SLOTS)
+					recomputeHasOmYawCompLocked()
+				}
+				return
+			}
+			if (slot < 0) {
+				slot = omYcWriteIdx % CAL_PRIOR_HIST_CAP
+				omYcWriteIdx = (slot + 1) % CAL_PRIOR_HIST_CAP
+			}
+			omYcRc[slot] = rc
+			val base = slot * MOUNT_SLOTS
+			for (k in 0 until MOUNT_SLOTS) {
+				val v = if (k < n) yc7[k] else 0.0
+				omYcRad[base + k] = if (v.isFinite() && abs(v) > 1e-9) v else 0.0
+			}
+			hasOmYawComp = true
+		}
+	}
+
+	/** Convenience overload recording `om_yaw_comp` (rad, slots `0..6`) for [currentRc]. */
+	fun setOmYawCompRad7(yc7: DoubleArray?) {
+		setOmYawCompRad7(currentRc, yc7)
+	}
+
+	internal fun clearOmYawCompLocked() {
+		omYcRc.fill(-1)
+		omYcRad.fill(0.0)
+		omYcWriteIdx = 0
+		hasOmYawComp = false
+	}
+
+	private fun recomputeHasOmYawCompLocked() {
+		var any = false
+		for (i in 0 until CAL_PRIOR_HIST_CAP) {
+			if (omYcRc[i] >= 0) {
+				any = true
+				break
+			}
+		}
+		hasOmYawComp = any
+	}
+
 	/** Hard split on full reset: clears yaw, strap, and mounting priors & invalidates live results. */
 	fun onFullReset() {
 		clearAppliedArmState()
@@ -1326,6 +1426,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		calPriorLastSlot = -1
 		calPriorEdgeYaw.fill(0.0)
 		calPriorEdgeLocked.fill(false)
+		clearOmYawCompLocked()
 		arena?.let { a ->
 			a.gPrior.fill(0.0)
 			a.rhsPrior.fill(0.0)
@@ -1333,6 +1434,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armPriorValid.fill(false)
 			a.armPriorRc.fill(-1)
 			a.armPriorTSec.fill(0.0)
+			a.logPExitArmCh1.fill(0.0)
+			a.armPriorValidCh1.fill(false)
+			a.armPriorRcCh1.fill(-1)
+			a.armPriorTSecCh1.fill(0.0)
 			a.armDeffPrev.fill(0.0)
 			a.armDeffAccLoss.fill(0f)
 			a.armDeffAccW.fill(0.0)
@@ -2402,9 +2507,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		epoch: Long,
 		paced: Boolean,
 		startSeq: Long,
+		snapOff: Int = LOCW_ARM_PRIOR_SNAP,
+		candOff: Int = LOCW_ARM_PRIOR_CAND,
+		candValid: BooleanArray = a.armCandValid,
+		candRc: IntArray = a.armCandRc,
+		candTSec: DoubleArray = a.armCandTSec,
 	): Boolean = runArmCircularHmm1dImpl(
 		a, side, armSlot, nBins, isFirstResetAnchor, canUseExitPrior,
 		snapPriorTSec, tNextStartSess, useWarmStart, epoch, paced, startSeq,
+		snapOff, candOff, candValid, candRc, candTSec,
 	)
 
 	internal fun interpArmBinYawRad(a: Arena, bin0: Int, bin1: Int, tRel: Double): Double = interpArmBinYawRadImpl(a, bin0, bin1, tRel)
@@ -2845,7 +2956,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val OVERLAP_DIV = 8.0
 		const val MIN_EDGE_INFO_BG = 35.0
 		const val STRAP_LAM = 20.0
+		const val STRAP_WARM_LAM = 150.0
 		const val STRAP_N_IRLS = 4
+		internal const val CH_LEV_ERR_HMD_M = 0.030
+		internal const val CH_LEV_ERR_CHEST_M = 0.030
+		internal const val CH_VNECK_FLOOR_MS = 0.030
+		internal const val CH_OBS_MIN_EQUIV = 5.0
+		internal const val CH_COM_RHO_HALF = 0.15
+		internal const val CH_COM_SOLO_MAX_RHO = 0.18
+		internal const val CH_SIG_ROT_REF_DEG = 5.0
+		internal const val CH_RHO_REF = 0.20
+		internal const val CH_TRANS_ETA_V_MS = 0.100
+		internal const val CH_GAZE_COUPLE_GAIN = 2.0
+		internal const val CH_SIG_TRANS_REF_DEG = 4.0
 		const val STRAP_PRIOR_TAU_S = 1800.0 // Wave 4B M3: 30-min finite-horizon gPrior decay
 		const val M4A_EDGE_COUNT = 6 // E0..E5 only (E6/E7 arms & E8 excluded from M4a re-anchor)
 		internal const val M4A_EDGE_MASK = 0x3F
@@ -3010,6 +3133,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		internal const val LOCW_ARM_CH2_ZA = LOCW_ARM_CH2_CC + HUBER_CAP // 3,017 (256 doubles)
 		internal const val LOCW_ARM_CH2_ZB = LOCW_ARM_CH2_ZA + HUBER_CAP // 3,273 (256 doubles)
 		internal const val LOCW_ARM_CH2_ZC = LOCW_ARM_CH2_ZB + HUBER_CAP // 3,529 (256 doubles; end 3,785 <= 6,100)
+		internal const val LOCW_ARM_SNAP_LOGP_CH1 = LOCW_ARM_CH2_ZC + HUBER_CAP // 3,785 (360 doubles)
+		internal const val LOCW_ARM_CAND_LOGP_CH1 = LOCW_ARM_SNAP_LOGP_CH1 + 2 * ARM_HMM_K // 4,145 (360 doubles)
+		internal const val LOCW_ARM_SNAP_META_CH1 = LOCW_ARM_CAND_LOGP_CH1 + 2 * ARM_HMM_K // 4,505 (6 doubles; end 4,511 <= 6,100)
 
 		internal const val GRID_LOCW_STRIDE = 10
 		internal const val GRID_LF_STRIDE = 45
@@ -3040,6 +3166,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		internal const val COM_ACH_OFF = 22_500
 		internal const val COM_WHMD_OFF = 45_000
 		internal const val COM_SPARE_OFF = 52_500
+		internal const val COM_VNECK_OFF = 67_500
+		internal const val COM_WCH_OFF = 75_000
+		internal const val COM_GAZE_OFF = 82_500
 		internal const val ARM_CH_COL1_OFF = 22_500
 		internal const val ARM_PHF_OFF = 45_000
 		internal const val ARM_UARM_OFF = 67_500

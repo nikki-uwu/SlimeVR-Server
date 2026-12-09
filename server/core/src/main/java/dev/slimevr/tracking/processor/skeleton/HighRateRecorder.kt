@@ -76,6 +76,37 @@ class HighRateRecorder(
 		var startWallMs: Long = 0L
 		var startDroppedFrames: Int = 0
 		var lastFlushNs: Long = 0L
+
+		@Volatile
+		var nativeEverConnMask: Int = 0
+
+		@Volatile
+		var nativeEverHasPosMask: Int = 0
+
+		@Volatile
+		var nativeModel0: String = ""
+
+		@Volatile
+		var nativeModel1: String = ""
+
+		@Volatile
+		var nativeModel2: String = ""
+
+		fun getNativeModel(slot: Int): String = when (slot) {
+			0 -> nativeModel0
+			1 -> nativeModel1
+			2 -> nativeModel2
+			else -> ""
+		}
+
+		fun setNativeModelIfEmpty(slot: Int, model: String) {
+			if (model.isEmpty()) return
+			when (slot) {
+				0 -> if (nativeModel0.isEmpty()) nativeModel0 = model
+				1 -> if (nativeModel1.isEmpty()) nativeModel1 = model
+				2 -> if (nativeModel2.isEmpty()) nativeModel2 = model
+			}
+		}
 	}
 
 	companion object {
@@ -669,6 +700,11 @@ class HighRateRecorder(
 			sink.resetsFile = resetsFile
 			sink.binOut = bos
 			sink.resetsOut = rw
+			sink.nativeEverConnMask = 0
+			sink.nativeEverHasPosMask = 0
+			sink.nativeModel0 = ""
+			sink.nativeModel1 = ""
+			sink.nativeModel2 = ""
 
 			writeMetadataJson(sink, metaFile, binFile.name, resetsFile.name, finished = false)
 		} catch (t: Throwable) {
@@ -895,9 +931,20 @@ class HighRateRecorder(
 		val nativeTrackers = arrayOf(skeleton.headTracker, tLh, tRh)
 		for (i in 0 until N_NATIVE) {
 			val tr = nativeTrackers[i]?.takeIf { it.status.sendData }
-			val connected = tr != null
-			val hasPos = tr?.hasPosition == true
-			val deviceModel = if (tr == null) "" else classifyDeviceModel(tr.displayName, tr.name, tr.device?.name, tr.device?.manufacturer)
+			val bit = 1 shl i
+			var deviceModel = ""
+			if (tr != null) {
+				deviceModel = classifyDeviceModel(tr.displayName, tr.name, tr.device?.name, tr.device?.manufacturer)
+				sink.setNativeModelIfEmpty(i, deviceModel)
+				sink.nativeEverConnMask = sink.nativeEverConnMask or bit
+				if (tr.hasPosition) {
+					sink.nativeEverHasPosMask = sink.nativeEverHasPosMask or bit
+				}
+			} else {
+				deviceModel = sink.getNativeModel(i)
+			}
+			val connected = (tr != null) || ((sink.nativeEverConnMask and bit) != 0)
+			val hasPos = (tr?.hasPosition == true) || ((sink.nativeEverHasPosMask and bit) != 0)
 			sb.append("    {\"slot\": ").append(i)
 				.append(", \"role\": \"").append(NATIVE_NAMES[i]).append("\"")
 				.append(", \"connected\": ").append(connected)
@@ -1008,6 +1055,32 @@ class HighRateRecorder(
 		prePosZ[slot] = v.z
 	}
 
+	private fun latchNativeDevices(
+		sink: RecordingSink,
+		connMask: Int,
+		posMask: Int,
+		tH: Tracker?,
+		tLh: Tracker?,
+		tRh: Tracker?,
+	) {
+		val prevConn = sink.nativeEverConnMask
+		val prevPos = sink.nativeEverHasPosMask
+		val newConn = connMask and prevConn.inv()
+		val newPos = posMask and prevPos.inv()
+		if (newConn == 0 && newPos == 0) return
+		if ((newConn and 1) != 0 && tH != null && sink.nativeModel0.isEmpty()) {
+			sink.setNativeModelIfEmpty(0, classifyDeviceModel(tH.displayName, tH.name, tH.device?.name, tH.device?.manufacturer))
+		}
+		if ((newConn and 2) != 0 && tLh != null && sink.nativeModel1.isEmpty()) {
+			sink.setNativeModelIfEmpty(1, classifyDeviceModel(tLh.displayName, tLh.name, tLh.device?.name, tLh.device?.manufacturer))
+		}
+		if ((newConn and 4) != 0 && tRh != null && sink.nativeModel2.isEmpty()) {
+			sink.setNativeModelIfEmpty(2, classifyDeviceModel(tRh.displayName, tRh.name, tRh.device?.name, tRh.device?.manufacturer))
+		}
+		sink.nativeEverConnMask = prevConn or connMask
+		sink.nativeEverHasPosMask = prevPos or posMask
+	}
+
 	/**
 	 * Event-driven zero-GC capture at the END of `HumanSkeleton.updatePose()` (after `rigidPip`,
 	 * `updateComputedTrackers`, and `legTweaks`).
@@ -1025,6 +1098,29 @@ class HighRateRecorder(
 		val fallbackList = fallbackTrackersOverride ?: skeleton.humanPoseManager.server?.allTrackers
 		val tLh = resolveControllerTracker(skeleton, wantLeft = true, exclude = skeleton.rightHandTracker, allTrackersOverride = fallbackList)
 		val tRh = resolveControllerTracker(skeleton, wantLeft = false, exclude = tLh, allTrackersOverride = fallbackList)
+
+		var liveNativeConnMask = 0
+		var liveNativePosMask = 0
+		if (tH != null && tH.status.sendData) {
+			liveNativeConnMask = liveNativeConnMask or 1
+			if (tH.hasPosition) liveNativePosMask = liveNativePosMask or 1
+		}
+		if (tLh != null && tLh.status.sendData) {
+			liveNativeConnMask = liveNativeConnMask or 2
+			if (tLh.hasPosition) liveNativePosMask = liveNativePosMask or 2
+		}
+		if (tRh != null && tRh.status.sendData) {
+			liveNativeConnMask = liveNativeConnMask or 4
+			if (tRh.hasPosition) liveNativePosMask = liveNativePosMask or 4
+		}
+		if (liveNativeConnMask != 0) {
+			if (manualSession.active) {
+				latchNativeDevices(manualSession, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
+			}
+			if (calibSession.active) {
+				latchNativeDevices(calibSession, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
+			}
+		}
 
 		val tHip = skeleton.hipTracker
 		val tWai = skeleton.waistTracker

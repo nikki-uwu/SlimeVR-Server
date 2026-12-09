@@ -799,4 +799,98 @@ class HighRateRecorderTest {
 		helper.resetTiming()
 		assertEquals(5_000_000L, helper.minSampleIntervalNs)
 	}
+
+	/**
+	 * Invariant: HighRateRecorder latches native device connection/position/model (`nativeEverConn`)
+	 * so closing SteamVR (`status.sendData = false`) before stopping still preserves `connected: true`,
+	 * `hasPosition: true`, and `deviceModel` in `.meta.json`, and resets cleanly on a fresh session.
+	 * Tier: Tier 1 (parallel-safe, isolated @TempDir, zero shared mutable state).
+	 * Headroom budget: 1 core, < 64 MB RAM.
+	 */
+	@Test
+	fun testNativeEverConnLatchSurvivesSteamVrDisconnectAndResetsOnNewSession(@TempDir tempDir: File) {
+		val head = makeNative(1, "Quest Pro HMD", TrackerPosition.HEAD, isHmd = true)
+		val lHand = makeNative(2, "Quest Pro Left Controller", TrackerPosition.LEFT_HAND)
+		val rHand = makeNative(3, "Quest Pro Right Controller", TrackerPosition.RIGHT_HAND)
+		val hip = makeImu(4, "test:hip", TrackerPosition.HIP)
+		val waist = makeImu(5, "test:waist", TrackerPosition.WAIST)
+		val chest = makeImu(6, "test:chest", TrackerPosition.CHEST)
+		val lul = makeImu(7, "test:lul", TrackerPosition.LEFT_UPPER_LEG)
+		val rul = makeImu(8, "test:rul", TrackerPosition.RIGHT_UPPER_LEG)
+		val lll = makeImu(9, "test:lll", TrackerPosition.LEFT_LOWER_LEG)
+		val rll = makeImu(10, "test:rll", TrackerPosition.RIGHT_LOWER_LEG)
+		val all = listOf(head, lHand, rHand, hip, waist, chest, lul, rul, lll, rll)
+		val hpm = HumanPoseManager(all, emptyMap())
+		val sk = hpm.skeleton
+		val rec = sk.highRateRecorder
+
+		// Session 1: rHand starts disconnected, connects mid-session (exercising latchNativeDevices()
+		// inside capturePostPose()), then SteamVR disconnects all 3 native devices before stop.
+		val dir1 = File(tempDir, "sess1").apply { mkdirs() }
+		rHand.status = TrackerStatus.DISCONNECTED
+		assertFalse(rHand.status.sendData)
+		rec.startSession(dir1)
+		val meta1 = rec.currentMetaFile!!
+		head.position = Vector3(0f, 1.65f, 0f)
+		head.setRotation(Quaternion.IDENTITY)
+		head.dataTick()
+		lHand.position = Vector3(-0.3f, 1.1f, -0.3f)
+		lHand.setRotation(Quaternion.IDENTITY)
+		lHand.dataTick()
+		hip.setRotation(Quaternion.IDENTITY)
+		hip.dataTick()
+
+		// Frame 1: head + lHand connected, rHand still disconnected.
+		rec.capturePrePip()
+		assertTrue(rec.capturePostPose(nowNsOverride = 1_000_000_000L, forceEmit = true))
+
+		// Frame 2: rHand connects mid-session -> latchNativeDevices() in capturePostPose() latches it.
+		rHand.status = TrackerStatus.OK
+		rHand.position = Vector3(0.3f, 1.1f, -0.3f)
+		rHand.setRotation(Quaternion.IDENTITY)
+		rHand.dataTick()
+		rec.capturePrePip()
+		assertTrue(rec.capturePostPose(nowNsOverride = 1_010_000_000L, forceEmit = true))
+
+		// Simulate SteamVR shutting down before the user stops recording, with a post-disconnect frame.
+		head.status = TrackerStatus.DISCONNECTED
+		lHand.status = TrackerStatus.DISCONNECTED
+		rHand.status = TrackerStatus.DISCONNECTED
+		assertFalse(head.status.sendData)
+		assertFalse(lHand.status.sendData)
+		assertFalse(rHand.status.sendData)
+		hip.dataTick()
+		rec.capturePrePip()
+		assertTrue(rec.capturePostPose(nowNsOverride = 1_020_000_000L, forceEmit = true))
+
+		rec.stopSession()
+		val json1 = meta1.readText()
+		val nativeBlock1 = json1.substringAfter("\"nativeDevices\":").substringBefore("\"imuTrackers\":")
+		for (role in listOf("HEAD", "LEFT_HAND", "RIGHT_HAND")) {
+			val entry = nativeBlock1.lineSequence().firstOrNull { it.contains("\"role\": \"$role\"") }
+			assertNotNull(entry, "Session 1 missing nativeDevices entry for $role")
+			assertTrue(entry!!.contains("\"connected\": true"), "Session 1 $role should stay connected=true: $entry")
+			assertTrue(entry.contains("\"hasPosition\": true"), "Session 1 $role should stay hasPosition=true: $entry")
+			assertTrue(entry.contains("\"deviceModel\": \"Quest Pro\""), "Session 1 $role should preserve Quest Pro model: $entry")
+		}
+
+		// Session 2: fresh session while all 3 native devices are disconnected must reset latch cleanly.
+		val dir2 = File(tempDir, "sess2").apply { mkdirs() }
+		rec.startSession(dir2)
+		val meta2 = rec.currentMetaFile!!
+		hip.dataTick()
+		rec.capturePrePip()
+		assertTrue(rec.capturePostPose(nowNsOverride = 2_000_000_000L, forceEmit = true))
+		rec.stopSession()
+
+		val json2 = meta2.readText()
+		val nativeBlock2 = json2.substringAfter("\"nativeDevices\":").substringBefore("\"imuTrackers\":")
+		for (role in listOf("HEAD", "LEFT_HAND", "RIGHT_HAND")) {
+			val entry = nativeBlock2.lineSequence().firstOrNull { it.contains("\"role\": \"$role\"") }
+			assertNotNull(entry, "Session 2 missing nativeDevices entry for $role")
+			assertTrue(entry!!.contains("\"connected\": false"), "Session 2 $role must reset to connected=false: $entry")
+			assertTrue(entry.contains("\"hasPosition\": false"), "Session 2 $role must reset to hasPosition=false: $entry")
+			assertTrue(entry.contains("\"deviceModel\": \"\""), "Session 2 $role must reset deviceModel to empty: $entry")
+		}
+	}
 }

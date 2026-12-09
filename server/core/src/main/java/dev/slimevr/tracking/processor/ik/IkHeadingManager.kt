@@ -245,6 +245,9 @@ class IkHeadingManager(
 	private var prevPreUpdateNs: Long = 0L
 	internal var emaTickDtNs: Long = 0L
 	private val otpeOnlineUHatBuf = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS * 6)
+	private val omYcFloatScratch7 = FloatArray(OnlineMountingEstimator.NUM_SLOTS)
+	private val omYcScratch7 = DoubleArray(OnlineMountingEstimator.NUM_SLOTS)
+	private val otpeGreenMinEigScratch9 = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
 	private var lastSyncedOnlineStrapVer: Long = -1L
 	internal var preUpdateTickSamples: Int = 0
 	private var lastSwapDispatchNs: Long = 0L
@@ -471,6 +474,27 @@ class IkHeadingManager(
 		backgroundReferenceEstimator.setCalibratedMountingMode(calibrated)
 	}
 
+	private fun syncOnlineMountingEnableState() {
+		if (!onlineMounting.enabled) {
+			if (autoHeading.hasOmYawComp()) {
+				autoHeading.setOmYawCompRad7(null)
+			}
+			if (backgroundReferenceEstimator.hasOmYawComp) {
+				backgroundReferenceEstimator.setOmYawCompRad7(-1, null)
+			}
+		}
+	}
+
+	private fun copyOmYcToScratch7(): DoubleArray? {
+		if (!onlineMounting.enabled) return null
+		val mask = onlineMounting.copyYawCompRad7(omYcFloatScratch7)
+		if (mask == 0) return null
+		for (k in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+			omYcScratch7[k] = if ((mask and (1 shl k)) != 0) omYcFloatScratch7[k].toDouble() else 0.0
+		}
+		return omYcScratch7
+	}
+
 	fun applyConfigToModules(cfg: IkHeadingConfig) {
 		IkThreadSchedulerHook.setLowImpactEnabled(cfg.lowImpactScheduling)
 		val master = cfg.sharkEnabled
@@ -489,6 +513,10 @@ class IkHeadingManager(
 		analyticalSpine.enabled = master && cfg.rigidSpineIkEnabled
 		highDisturbanceFilter.enabled = master && cfg.poseDisagreementGuardEnabled
 		onlineMounting.enabled = omEn
+		if (!omEn) {
+			autoHeading.setOmYawCompRad7(null)
+			backgroundReferenceEstimator.setOmYawCompRad7(-1, null)
+		}
 		trackerAccelPolarityMonitor.enabled = master
 		val bgEffectiveEnabled = master && cfg.backgroundReferenceEstimatorEnabled && (ahEn || stEn || omEn)
 		backgroundReferenceEstimator.setEnabledState(bgEffectiveEnabled)
@@ -664,6 +692,7 @@ class IkHeadingManager(
 			}
 		}
 		prevPreUpdateNs = nowNs
+		syncOnlineMountingEnableState()
 
 		if (skeleton.getPauseTracking()) {
 			hmdRecenterGuard.reset()
@@ -671,6 +700,7 @@ class IkHeadingManager(
 			frontEndBus.resetContinuity()
 			postureState.onPauseOrRecenter()
 			trackerAccelPolarityMonitor.onPauseTracking()
+			liveSwapMonitor.setPausedForTracking(true)
 			autoHeading.setPausedForTrackingState(true)
 			backgroundReferenceEstimator.setPausedForTrackingState(true)
 			mounting.onTrackingPausedOrHmdOutage()
@@ -826,10 +856,13 @@ class IkHeadingManager(
 							}
 						}
 						if (autoHeading.enabled && tickDtS > 0.0) {
+							trackerPositionEstimator.copyOnlineGreenMinEig9(otpeGreenMinEigScratch9)
 							autoHeading.stepBackgroundHeadingFusion(
 								bgRes = bgRes,
 								nowSec = backgroundReferenceEstimator.getSimTimeSec(nowNs),
 								dtS = tickDtS,
+								otpeGreenMinEig = otpeGreenMinEigScratch9,
+								omYcRad7 = copyOmYcToScratch7(),
 							)
 						}
 						if (onlineMounting.enabled && tickDtS > 0.0) {
@@ -966,6 +999,7 @@ class IkHeadingManager(
 		frontEndBus.resetContinuity()
 		postureState.onPauseOrRecenter()
 		trackerAccelPolarityMonitor.onPauseTracking()
+		liveSwapMonitor.setPausedForTracking(true)
 		autoHeading.setPausedForTrackingState(true)
 		backgroundReferenceEstimator.onPauseTracking()
 		mounting.onTrackingPausedOrHmdOutage()
@@ -981,6 +1015,7 @@ class IkHeadingManager(
 		autoHeading.onUnpauseTracking()
 		backgroundReferenceEstimator.onUnpauseTracking()
 		sessionShiftDetector.onUnpauseTracking()
+		liveSwapMonitor.onUnpauseTracking()
 		onlineMounting.onYawOrRecenterPause()
 		mounting.onTrackingPausedOrHmdOutage()
 	}
@@ -1130,6 +1165,9 @@ class IkHeadingManager(
 		sessionShiftDetector.onYawReset()
 		highDisturbanceFilter.onYawOrRecenterReset()
 		onlineMounting.onYawReset(latchYawComp = !sharkMountingCalibrated)
+		val yc7 = copyOmYcToScratch7()
+		autoHeading.setOmYawCompRad7(yc7)
+		backgroundReferenceEstimator.setOmYawCompRad7(backgroundReferenceEstimator.currentRc, yc7)
 		latestSnapshot = buildSnapshot()
 	}
 

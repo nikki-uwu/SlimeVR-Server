@@ -1962,7 +1962,8 @@ class AutoHeadingRecoveryTest {
 			calLocked = false,
 		)
 		assertTrue(fused.fusSafeDeg[2] > 5.0, "CHEST(2) room recovery must remain active without HIP(0), got ${fused.fusSafeDeg[2]}")
-		assertTrue(fused.fusSafeDeg[3] > 5.0, "Room corroboration via CHEST(2) fallback must allow TinyOri room recovery without HIP(0), got ${fused.fusSafeDeg[3]}")
+		assertTrue(fused.fusSafeDeg[1] > 5.0, "Room corroboration via CHEST(2) fallback must allow TinyOri room recovery on WAIST(1) without HIP(0), got ${fused.fusSafeDeg[1]}")
+		assertEquals(0.0, fused.fusSafeDeg[3], 1e-9, "Uncorroborated leg L_TH(3) with sni==0 must HOLD at 0.0 deg, got ${fused.fusSafeDeg[3]}")
 	}
 
 	@Test
@@ -2240,13 +2241,53 @@ class AutoHeadingRecoveryTest {
 			appliedYawDeg = DoubleArray(9),
 			sidewaysGazeActive = true,
 		)
-		assertTrue(noGazeFallback.fusSafeDeg[2] > 10.0, "Baseline without gaze/SVF oppose should accept relative chest candidate")
+		assertEquals(0.0, noGazeFallback.fusSafeDeg[2], 1e-9, "Uncorroborated CHEST (baseRoom==0) must HOLD at 0.0 deg even without sideways gaze, got ${noGazeFallback.fusSafeDeg[2]}")
 		assertEquals(
 			0.0,
 			blockedByGaze.fusSafeDeg[2],
 			1e-9,
 			"sidewaysGazeActive must block false roomUncorr CHEST jump, got ${blockedByGaze.fusSafeDeg[2]}",
 		)
+
+		// Part A3: when baseRoom != 0 (svfStrongCorroborated), baseline without gaze accepts CHEST while sidewaysGazeActive blocks it to 0.0.
+		val svfStrongCorrobNoCh = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = DoubleArray(9) { if (it in 3..4) 15.0 else 0.0 },
+			maskObs = BooleanArray(9) { it in 3..4 },
+			nodeInfo = DoubleArray(9) { if (it in 3..4) 500.0 else 0.0 },
+			chInfo = 0.0,
+			uprightFrac = 1.0,
+			meanEdgeR = 0.94,
+			tstAcRms = 0.45,
+		)
+		val oriCorrobChest = AutoHeadingOriKotlinNet.InferenceResult(
+			corObsDeg = DoubleArray(9) { if (it == 0 || it == 2) 28.0 else 15.0 },
+			corZfirmDeg = DoubleArray(9) { if (it == 0 || it == 2) 28.0 else 15.0 },
+			maskZfirm = BooleanArray(9) { true },
+			relSigDeg = DoubleArray(8) { 3.0 },
+			roomSigDeg = 3.0,
+		)
+		val corrobNoGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfStrongCorrobNoCh,
+			ori = oriCorrobChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = DoubleArray(9),
+			sidewaysGazeActive = false,
+		)
+		val corrobBlockedByGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			svf = svfStrongCorrobNoCh,
+			ori = oriCorrobChest,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = DoubleArray(9),
+			sidewaysGazeActive = true,
+		)
+		assertTrue(corrobNoGaze.fusSafeDeg[2] > 10.0, "Corroborated baseRoom!=0 baseline without gaze must accept CHEST candidate, got ${corrobNoGaze.fusSafeDeg[2]}")
+		assertEquals(0.0, corrobBlockedByGaze.fusSafeDeg[2], 1e-9, "sidewaysGazeActive must block corroborated roomUncorr CHEST candidate, got ${corrobBlockedByGaze.fusSafeDeg[2]}")
 
 		// Part B: gaze-immune unwind - strong SVF4 seeing zero still clears held CHEST yaw during a sideways head glance.
 		val strongInfo = DoubleArray(9) { 800.0 }

@@ -2168,10 +2168,24 @@ class ContinuousMountingCalibratorTest {
 			assertNotNull(ws, "solvedStrapWarmStart must be exported when capture has real motion")
 			assertEquals(expectedEdges, ws!!.size, "Expected $expectedEdges active edges in solvedStrapWarmStart")
 
-			// Calling onMountingOrFullReset() must immediately mark all active edges GREEN (8/8 or 6/6)
+			// Calling onMountingOrFullReset() must immediately mark all confident mounted edges GREEN.
+			// With hands disconnected, 7T (no arms) locks all 6/6 active edges GREEN; 9T leaves
+			// unmounted arm edges E6/E7 cold (not falsely promoted GREEN in the wrong frame) while
+			// locking all 6 confident body+leg edges E0..E5 immediately GREEN.
 			strap.onMountingOrFullReset(skel)
-			assertEquals(expectedEdges, strap.nGreenEdges(), "Expected immediate $expectedEdges/$expectedEdges GREEN after onMountingOrFullReset()")
-			assertTrue(strap.isAllGreen())
+			assertEquals(6, strap.nGreenEdges(), "Expected immediate 6 confident body+leg edges GREEN after onMountingOrFullReset()")
+			for (e in 0 until 6) {
+				assertTrue(strap.isEdgeGreen(e), "Body+leg edge $e must be immediately GREEN after onMountingOrFullReset()")
+			}
+			if (is7Tracker6Edge) {
+				assertTrue(strap.isAllGreen(), "7T (6 active confident edges) must be immediately all GREEN")
+			} else {
+				assertFalse(outcome.confident[7], "L_UA must stay unconfident without hand controllers")
+				assertFalse(outcome.confident[8], "R_UA must stay unconfident without hand controllers")
+				assertFalse(strap.isEdgeGreen(6), "Unmounted L_UA edge E6 must not be promoted GREEN")
+				assertFalse(strap.isEdgeGreen(7), "Unmounted R_UA edge E7 must not be promoted GREEN")
+				assertFalse(strap.isAllGreen(), "9T without hand controllers must not report all GREEN")
+			}
 
 			// Also verify post-mounting walk frames verify cleanly without dropping GREEN
 			for (idx in walkIdx.take(1500)) {
@@ -2191,7 +2205,13 @@ class ContinuousMountingCalibratorTest {
 				strap.updateFromSkeleton(skel, tNs)
 				tNs += stepNs
 			}
-			assertEquals(expectedEdges, strap.nGreenEdges(), "Post-mounting verification must keep all $expectedEdges/$expectedEdges GREEN")
+			for (e in 0 until 6) {
+				assertTrue(strap.isEdgeGreen(e), "Post-mounting verification must keep body+leg edge $e GREEN")
+			}
+			if (is7Tracker6Edge) {
+				assertEquals(6, strap.nGreenEdges(), "Post-mounting verification must keep all 6/6 GREEN in 7T")
+				assertTrue(strap.isAllGreen(), "Post-mounting verification must keep 7T all GREEN")
+			}
 		}
 	}
 

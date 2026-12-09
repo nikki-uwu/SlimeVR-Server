@@ -3875,11 +3875,38 @@ class LiveSwapMonitor(
 		handCache.clear()
 	}
 
+	private fun flushRingLocked() {
+		stateGenAtomic.incrementAndGet()
+		ringSeq++
+		head = 0
+		count = 0
+		motionCount = 0
+		quarantinedSlotMask = 0
+		lastSkeletonIngestNs = 0L
+		lastIngestS = -1e9
+		hasPrevMotionSample = false
+	}
+
 	fun reset() {
 		synchronized(ringLock) {
 			resetStateLocked()
 		}
 		tryReleaseWorkspaceNonBlocking()
+	}
+
+	fun onPauseTracking() {
+		synchronized(ringLock) {
+			flushRingLocked()
+			handCache.clear()
+		}
+	}
+
+	fun setPausedForTracking(paused: Boolean) {
+		onPauseTracking()
+	}
+
+	fun onUnpauseTracking() {
+		onPauseTracking()
 	}
 
 	fun dismiss() {
@@ -3965,6 +3992,8 @@ class LiveSwapMonitor(
 		if (count > 0) {
 			if (tSec < lastIngestS - 0.1) {
 				resetStateLocked()
+			} else if ((tSec - lastIngestS) > 5.0) {
+				flushRingLocked()
 			} else if ((tSec - lastIngestS) < minDtS) {
 				return false
 			}
@@ -4072,7 +4101,6 @@ class LiveSwapMonitor(
 			val rHand = handCache.resolvedR
 
 			if (startNs == 0L) startNs = nowNs
-			lastSkeletonIngestNs = nowNs
 			val tS = (nowNs - startNs) * 1e-9
 
 			var connMask = 0
@@ -4148,7 +4176,7 @@ class LiveSwapMonitor(
 				rhZ = 0f
 			}
 
-			return ingestSampleLocked(
+			val ok = ingestSampleLocked(
 				tSec = tS,
 				phX = ph.x,
 				phY = ph.y,
@@ -4170,6 +4198,10 @@ class LiveSwapMonitor(
 				rhY = rhY,
 				rhZ = rhZ,
 			)
+			if (ok) {
+				lastSkeletonIngestNs = nowNs
+			}
+			return ok
 		}
 	}
 

@@ -70,6 +70,13 @@ class ContinuousMountingCalibrator {
 		val swapLrConfident: Boolean = false,
 		val defaultApplySwaps: Boolean = false,
 		val swapCandidates: List<SwapCandidate> = emptyList(),
+		val strapLockedCount: Int = 0,
+		val strapTotalCount: Int = 0,
+		val strapShiftedEdges: List<String> = emptyList(),
+		val unverifiedEdges: List<String> = emptyList(),
+		val missingMotionHints: List<String> = emptyList(),
+		val armsSolved: Boolean = false,
+		val armRmsCm: Double = 0.0,
 	)
 
 	data class MountingSnapshot(
@@ -124,6 +131,15 @@ class ContinuousMountingCalibrator {
 		val swapSnrLr: Double = 0.0,
 		val swapLrConfident: Boolean = false,
 		val defaultApplySwaps: Boolean = false,
+		val captureDurationSec: Double = 0.0,
+		val hasSpliceBreaks: Boolean = false,
+		val strapFitStatus: IntArray? = null,
+		val strapVerifiedMask: Int = 0,
+		val strapShiftedMask: Int = 0,
+		val strapFitReport: StrapPriorFitReport? = null,
+		val armsSolved: Boolean = false,
+		val armRmsCm: Double = 0.0,
+		val squatBendFrames: Int = 0,
 	)
 
 	companion object {
@@ -410,6 +426,30 @@ class ContinuousMountingCalibrator {
 			return true
 		}
 
+		@JvmStatic
+		@JvmOverloads
+		fun clampEndDriftRad(
+			driftRad: Double,
+			slot: Int,
+			captureDurationSec: Double = 0.0,
+			hasSpliceBreaks: Boolean = false,
+		): Double {
+			if (!driftRad.isFinite()) return 0.0
+			if (hasSpliceBreaks) {
+				return driftRad.coerceIn(-UnifiedCalibrationSolver.DRIFT_BOUND_RAD, UnifiedCalibrationSolver.DRIFT_BOUND_RAD)
+			}
+			val isArm = slot == UnifiedCalibrationSolver.SLOT_L_UA || slot == UnifiedCalibrationSolver.SLOT_R_UA
+			val lim = if (captureDurationSec.isFinite() && captureDurationSec > 0.0) {
+				if (isArm && captureDurationSec < UnifiedCalibrationSolver.SHORT_CAPTURE_ARM_DRIFT_MIN_SEC) {
+					return 0.0
+				}
+				UnifiedCalibrationSolver.maxPhysicalDriftRad(captureDurationSec, isArm)
+			} else {
+				UnifiedCalibrationSolver.DRIFT_BOUND_RAD
+			}
+			return driftRad.coerceIn(-lim, lim)
+		}
+
 		private fun applyFootMountingToTrackers11(
 			outcome: SolveOutcome,
 			trackers11: Array<Tracker?>,
@@ -419,6 +459,8 @@ class ContinuousMountingCalibrator {
 			val footMap = outcome.footOutcomes ?: return 0
 			if (footMap.isEmpty()) return 0
 			val worldYawStandRad = outcome.hmdYawStandRad
+			val capDur = outcome.captureDurationSec
+			val hasSplice = outcome.hasSpliceBreaks
 			var applied = 0
 			val slots = intArrayOf(
 				UnifiedCalibrationSolver.SLOT_L_FOOT,
@@ -440,7 +482,8 @@ class ContinuousMountingCalibrator {
 				val tr = trackers11[targetSlot] ?: continue
 				if (!tr.status.sendData || !tr.allowMounting || IkDefaults.isExternal6DofOptical(tr)) continue
 				if (fo.confident) {
-					val hmdYawEff = worldYawStandRad - fo.endDriftRad
+					val driftF = clampEndDriftRad(fo.endDriftRad, canSlot, capDur, hasSplice)
+					val hmdYawEff = worldYawStandRad - driftF
 					tr.resetsHandler.applyContinuousMountingFromStand(
 						qRawStand = fo.qRawStand,
 						hmdYawStandRad = hmdYawEff.toFloat(),
@@ -480,7 +523,9 @@ class ContinuousMountingCalibrator {
 				if (!tr.status.sendData || IkDefaults.isExternal6DofOptical(tr)) continue
 				handledPhysicalMask = handledPhysicalMask or (1 shl targetSlot)
 				if (outcome.confident[c] && tr.allowMounting) {
-					val hmdYawEff = worldYawStandRad - (outcome.endDriftRad?.getOrNull(c) ?: 0.0)
+					val rawDriftC = outcome.endDriftRad?.getOrNull(c) ?: 0.0
+					val driftC = clampEndDriftRad(rawDriftC, c, outcome.captureDurationSec, outcome.hasSpliceBreaks)
+					val hmdYawEff = worldYawStandRad - driftC
 					val armStanceDy = if (c == 7 || c == 8) {
 						val dy = outcome.stanceDyRad?.getOrNull(c)
 						if (dy != null && dy.isFinite()) dy.coerceIn(-Math.PI / 4.0, Math.PI / 4.0).toFloat() else 0f
@@ -562,6 +607,7 @@ class ContinuousMountingCalibrator {
 			connCopy: BooleanArray,
 			reason: String,
 			slotMountableFlags: BooleanArray? = null,
+			standLocked: Boolean = false,
 		): SolveOutcome {
 			val conn9 = BooleanArray(NUM_TRACKERS) { k -> connCopy.getOrElse(k) { false } }
 			val mountableIndices = connCopy.indices.filter { k ->
@@ -569,10 +615,11 @@ class ContinuousMountingCalibrator {
 			}
 			val totalConnected = mountableIndices.size
 			val skipped = mountableIndices.map { BODY_PARTS_11.getOrElse(it) { "SLOT_$it" } }
-			val res = MountingResult(0, totalConnected, skipped, false, reason)
+			val hints = if (!standLocked) listOf("Stand still for 2-3 seconds at the start") else emptyList()
+			val res = MountingResult(0, totalConnected, skipped, false, reason, missingMotionHints = hints)
 			return SolveOutcome(
 				valid = false,
-				standLocked = false,
+				standLocked = standLocked,
 				qRawStand = Array(NUM_TRACKERS) { Quaternion.IDENTITY },
 				hmdYawStandRad = 0.0,
 				phiRad = DoubleArray(NUM_TRACKERS),
@@ -685,14 +732,223 @@ class ContinuousMountingCalibrator {
 			}
 		}
 
+		private class StrapMotionDiagnostics(
+			val strapLockedCount: Int,
+			val strapTotalCount: Int,
+			val strapShiftedEdges: List<String>,
+			val unverifiedEdges: List<String>,
+			val missingMotionHints: List<String>,
+		)
+
+		private fun isSlotEligibleForMotionHints(
+			res: UnifiedCalibrationSolver.SolveResult,
+			slotMountableFlags: BooleanArray?,
+			qMask: Int,
+			s: Int,
+		): Boolean {
+			if (!res.connected[s]) return false
+			if ((qMask and (1 shl s)) != 0) return false
+			val rawS = if (s < res.rawSlotForCanonical.size) res.rawSlotForCanonical[s] else s
+			if (slotMountableFlags != null && rawS in slotMountableFlags.indices && !slotMountableFlags[rawS]) {
+				return false
+			}
+			return true
+		}
+
+		private fun buildStrapAndMotionDiagnostics(
+			res: UnifiedCalibrationSolver.SolveResult,
+			fitRep: StrapPriorFitReport,
+			standLockedEff: Boolean,
+			slotMountableFlags: BooleanArray?,
+		): StrapMotionDiagnostics {
+			val stArr = fitRep.statusCode
+			val sgArr = fitRep.strapGamma
+			val mcgArr = fitRep.minCompGamma
+			val vMask = fitRep.verifiedMask
+			val qMask = res.accelPolarityQuarantinedMask
+
+			val hasHip = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 0)
+			val hasWaist = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 1)
+			val hasChest = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 2)
+			val hasLth = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 3)
+			val hasRth = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 4)
+			val hasLsh = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 5)
+			val hasRsh = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, 6)
+			val hasLua = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, UnifiedCalibrationSolver.SLOT_L_UA)
+			val hasRua = isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, UnifiedCalibrationSolver.SLOT_R_UA)
+
+			val activeEdges = ArrayList<Int>(8)
+			when {
+				hasHip && hasWaist && hasChest -> {
+					activeEdges.add(0)
+					activeEdges.add(1)
+				}
+
+				hasWaist && hasChest -> activeEdges.add(1)
+
+				hasHip && hasChest -> activeEdges.add(8)
+
+				hasHip && hasWaist -> activeEdges.add(0)
+			}
+			if (hasHip && hasLth) activeEdges.add(2)
+			if (hasHip && hasRth) activeEdges.add(3)
+			if (hasLth && hasLsh) activeEdges.add(4)
+			if (hasRth && hasRsh) activeEdges.add(5)
+			if (hasChest && hasLua) activeEdges.add(6)
+			if (hasChest && hasRua) activeEdges.add(7)
+
+			var strapLockedCnt = 0
+			val strapShiftedEdges = ArrayList<String>(activeEdges.size)
+			val unverifiedEdges = ArrayList<String>(activeEdges.size)
+			for (e in activeEdges) {
+				if ((vMask and (1 shl e)) != 0) {
+					strapLockedCnt++
+				} else {
+					unverifiedEdges.add(OnlineTrackerPositionEstimator.ALL_EDGES[e].name)
+				}
+				if (stArr[e] == StrapFitCode.PRIOR_MISMATCH_SHIFTED.code) {
+					strapShiftedEdges.add(OnlineTrackerPositionEstimator.ALL_EDGES[e].name)
+				}
+			}
+
+			val missingHints = ArrayList<String>(6)
+			if (qMask != 0) {
+				val faultNames = ArrayList<String>(4)
+				for (s in 0 until NUM_TRACKERS) {
+					if ((qMask and (1 shl s)) != 0 && res.connected[s]) faultNames.add(BODY_PARTS_11[s])
+				}
+				if (faultNames.isEmpty()) {
+					for (s in BODY_PARTS_11.indices) {
+						if ((qMask and (1 shl s)) != 0) faultNames.add(BODY_PARTS_11[s])
+					}
+				}
+				val partsStr = if (faultNames.isNotEmpty()) {
+					faultNames.joinToString(", ")
+				} else {
+					"mask=0x${qMask.toString(16)}"
+				}
+				missingHints.add("Accelerometer polarity/sensor fault detected on $partsStr - update firmware or check tracker orientation")
+			}
+			if (!standLockedEff) {
+				missingHints.add("Stand still for 2-3 seconds at the start")
+			}
+			if (hasChest && (hasHip || hasWaist)) {
+				var torsoWeak = false
+				for (e in activeEdges) {
+					if (e == 0 || e == 1 || e == 8) {
+						if ((vMask and (1 shl e)) == 0 &&
+							(mcgArr[e] < 0.35 || sgArr[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+						) {
+							torsoWeak = true
+							break
+						}
+					}
+				}
+				var torsoUnconf = false
+				for (s in 0..2) {
+					if (isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, s) && !res.mountConfident[s]) {
+						torsoUnconf = true
+						break
+					}
+				}
+				if (res.squatBendFrames < 15 || torsoWeak || torsoUnconf) {
+					missingHints.add("Add a squat/forward bow with a gentle torso twist")
+				}
+			}
+			var hasLegEdges = false
+			var legWeak = false
+			for (e in activeEdges) {
+				if (e in 2..5) {
+					hasLegEdges = true
+					if ((vMask and (1 shl e)) == 0 &&
+						(mcgArr[e] < 0.35 || sgArr[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+					) {
+						legWeak = true
+					}
+				}
+			}
+			var legUnconf = false
+			for (s in 3..6) {
+				if (isSlotEligibleForMotionHints(res, slotMountableFlags, qMask, s) && !res.mountConfident[s]) {
+					legUnconf = true
+					break
+				}
+			}
+			if ((hasLegEdges && legWeak) || legUnconf) {
+				missingHints.add("Take 2-4 steps with a turn or knee raise")
+			}
+			if (hasLua || hasRua) {
+				var hasArmEdges = false
+				var armWeak = false
+				for (e in activeEdges) {
+					if (e == 6 || e == 7) {
+						hasArmEdges = true
+						if ((vMask and (1 shl e)) == 0 &&
+							(mcgArr[e] < 0.35 || sgArr[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+						) {
+							armWeak = true
+						}
+					}
+				}
+				val armUnconf = (hasLua && !res.mountConfident[UnifiedCalibrationSolver.SLOT_L_UA]) ||
+					(hasRua && !res.mountConfident[UnifiedCalibrationSolver.SLOT_R_UA])
+				val hasArmHandObs = res.armFrames > 0
+				if ((hasArmHandObs && !res.armsSolved) || (hasArmEdges && armWeak) || armUnconf) {
+					missingHints.add("Sweep bent elbows (70-130 deg) with a raised arc and bicep curl")
+				}
+			}
+			if (strapShiftedEdges.isNotEmpty()) {
+				missingHints.add("Shifted strap detected on ${strapShiftedEdges.joinToString(", ")} - re-run with full movement to lock")
+			}
+			return StrapMotionDiagnostics(
+				strapLockedCount = strapLockedCnt,
+				strapTotalCount = activeEdges.size,
+				strapShiftedEdges = strapShiftedEdges,
+				unverifiedEdges = unverifiedEdges,
+				missingMotionHints = missingHints,
+			)
+		}
+
+		private fun computePriorValidMask(uArr: Array<DoubleArray>?): Int {
+			if (uArr == null) return 0
+			var mask = 0
+			val nRows = min(IkDefaults.TOTAL_EDGE_SLOTS, uArr.size)
+			for (eIdx in 0 until nRows) {
+				val r = uArr[eIdx]
+				if (r.size < 6) continue
+				val v0 = r[0]
+				val v1 = r[1]
+				val v2 = r[2]
+				val v3 = r[3]
+				val v4 = r[4]
+				val v5 = r[5]
+				val normSq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5
+				if (normSq.isFinite() &&
+					normSq > 1e-8 &&
+					OnlineTrackerPositionEstimator.isValidSingleEdgeGeometry(eIdx, v0, v1, v2, v3, v4, v5)
+				) {
+					mask = mask or (1 shl eIdx)
+				}
+			}
+			return mask
+		}
+
 		private fun buildOutcomeFromUnified(
 			res: UnifiedCalibrationSolver.SolveResult,
 			connHint: BooleanArray,
 			standLockedOverride: Boolean,
 			slotMountableFlags: BooleanArray? = null,
+			captureDurationSec: Double = 0.0,
+			hasSpliceBreaks: Boolean = false,
+			strapFitReport: StrapPriorFitReport? = null,
 		): SolveOutcome {
 			if (!res.solved) {
-				return invalidOutcome(connHint, res.message, slotMountableFlags)
+				return invalidOutcome(
+					connCopy = connHint,
+					reason = res.message,
+					slotMountableFlags = slotMountableFlags,
+					standLocked = standLockedOverride && res.standLocked,
+				)
 			}
 			var appliedCount = 0
 			var totalCount = 0
@@ -729,7 +985,7 @@ class ContinuousMountingCalibrator {
 				footOutcomes[TrackerPosition.LEFT_FOOT] = FootMountOutcome(
 					qRawStand = res.qRawStandEff[k],
 					phiRad = -res.alphaRad[k],
-					endDriftRad = res.endDriftRad[k],
+					endDriftRad = clampEndDriftRad(res.endDriftRad[k], k, captureDurationSec, hasSpliceBreaks),
 					confident = res.mountConfident[k],
 				)
 			}
@@ -738,7 +994,7 @@ class ContinuousMountingCalibrator {
 				footOutcomes[TrackerPosition.RIGHT_FOOT] = FootMountOutcome(
 					qRawStand = res.qRawStandEff[k],
 					phiRad = -res.alphaRad[k],
-					endDriftRad = res.endDriftRad[k],
+					endDriftRad = clampEndDriftRad(res.endDriftRad[k], k, captureDurationSec, hasSpliceBreaks),
 					confident = res.mountConfident[k],
 				)
 			}
@@ -758,6 +1014,9 @@ class ContinuousMountingCalibrator {
 			val swSnr = res.swapSnrLr
 			val swLrc = res.swapLrConfident
 			val swDef = BlindTrackerAutoId.defaultApplySwapsForCandidates(swCands, swSnr, hasUnassigned = false)
+			val fitRep = strapFitReport ?: UnifiedCalibrationSolver.buildEmptyStrapFitReport(res.strapGamma)
+			val standLockedEff = standLockedOverride && res.standLocked
+			val diag = buildStrapAndMotionDiagnostics(res, fitRep, standLockedEff, slotMountableFlags)
 			val mntResult = MountingResult(
 				appliedCount = appliedCount,
 				totalCount = totalCount,
@@ -770,10 +1029,18 @@ class ContinuousMountingCalibrator {
 				swapLrConfident = swLrc,
 				defaultApplySwaps = swDef,
 				swapCandidates = swCands,
+				strapLockedCount = diag.strapLockedCount,
+				strapTotalCount = diag.strapTotalCount,
+				strapShiftedEdges = diag.strapShiftedEdges,
+				unverifiedEdges = diag.unverifiedEdges,
+				missingMotionHints = diag.missingMotionHints,
+				armsSolved = res.armsSolved,
+				armRmsCm = res.armRmsCm,
 			)
+			val cleanCapDur = if (captureDurationSec.isFinite()) captureDurationSec else 0.0
 			return SolveOutcome(
 				valid = valid,
-				standLocked = standLockedOverride && res.standLocked,
+				standLocked = standLockedEff,
 				qRawStand = Array(NUM_TRACKERS) { res.qRawStandEff[it] },
 				hmdYawStandRad = res.worldYawStandRad,
 				phiRad = DoubleArray(NUM_TRACKERS) { -res.alphaRad[it] },
@@ -787,7 +1054,9 @@ class ContinuousMountingCalibrator {
 				result = mntResult,
 				solvedStrapWarmStart = res.strapWarmStart,
 				solvedStrapGamma = res.strapGamma.copyOf(IkDefaults.TOTAL_EDGE_SLOTS),
-				endDriftRad = DoubleArray(NUM_TRACKERS) { res.endDriftRad[it] },
+				endDriftRad = DoubleArray(NUM_TRACKERS) { k ->
+					clampEndDriftRad(res.endDriftRad[k], k, captureDurationSec, hasSpliceBreaks)
+				},
 				footOutcomes = if (footOutcomes.isNotEmpty()) footOutcomes else null,
 				accelPolarityQuarantinedMask = res.accelPolarityQuarantinedMask,
 				mountSigmaDeg = DoubleArray(NUM_TRACKERS) { res.mountSigmaDeg[it] },
@@ -800,6 +1069,15 @@ class ContinuousMountingCalibrator {
 				swapSnrLr = swSnr,
 				swapLrConfident = swLrc,
 				defaultApplySwaps = swDef,
+				captureDurationSec = cleanCapDur,
+				hasSpliceBreaks = hasSpliceBreaks,
+				strapFitStatus = fitRep.statusCode.copyOf(),
+				strapVerifiedMask = fitRep.verifiedMask,
+				strapShiftedMask = fitRep.shiftedMask,
+				strapFitReport = fitRep,
+				armsSolved = res.armsSolved,
+				armRmsCm = res.armRmsCm,
+				squatBendFrames = res.squatBendFrames,
 			)
 		}
 
@@ -917,12 +1195,23 @@ class ContinuousMountingCalibrator {
 				handOffsetY = handOffsetY,
 				handOffsetZ = handOffsetZ,
 			)
-			val res = UnifiedCalibrationSolver.solve(captureInput, solveConfig)
+			val effPriorMask = if (usingLearnedU && uNomPriors != null) computePriorValidMask(uNomPriors) else 0
+			val bundle = UnifiedCalibrationSolver.solveWithStrapFitAndSpliceFlag(
+				input = captureInput,
+				config = solveConfig,
+				computeFitReport = true,
+				priorUInBnew = if (effPriorMask != 0) uNomPriors else null,
+				priorValidMask = effPriorMask,
+			)
+			val capDur = if (nTotal >= 2) tSec[nTotal - 1] - tSec[0] else 0.0
 			return buildOutcomeFromUnified(
-				res = res,
+				res = bundle.result,
 				connHint = connCopy,
-				standLockedOverride = res.standLocked,
+				standLockedOverride = bundle.result.standLocked,
 				slotMountableFlags = isImu,
+				captureDurationSec = capDur,
+				hasSpliceBreaks = bundle.hasSpliceBreaks,
+				strapFitReport = bundle.fitReport,
 			)
 		}
 	}
@@ -2105,6 +2394,9 @@ class ContinuousMountingCalibrator {
 		lowerLegLen: Double = DEFAULT_LOWER_LEG_LEN_M,
 		hipsWidth: Double = DEFAULT_HIPS_WIDTH_M,
 		priorStatus: PhysicsProportionsCalibrator.ProportionsStatus? = null,
+		priorValidMask: Int = 0,
+		priorRRightOldQ4: DoubleArray? = null,
+		priorHasMnt: BooleanArray? = null,
 	): SolveOutcome {
 		if (state == State.IDLE) {
 			return lastOutcome ?: makeInvalidOutcome(lastResult ?: MountingResult(0, 0, emptyList(), false, "Auto-Mount is not active"))
@@ -2140,6 +2432,7 @@ class ContinuousMountingCalibrator {
 					skippedParts = skipped,
 					mermaidRefined = false,
 					summary = if (!wasLocked) "Stand pose not locked" else "Not enough squat frames captured",
+					missingMotionHints = if (!wasLocked) listOf("Stand still for 2-3 seconds at the start") else emptyList(),
 				)
 				lastResult = res
 				return makeInvalidOutcome(
@@ -2187,12 +2480,33 @@ class ContinuousMountingCalibrator {
 				handOffsetY = handOffY,
 				handOffsetZ = handOffZ,
 			)
-			val res = UnifiedCalibrationSolver.solve(takeCaptureInput(inputBox), solveConfig)
+			val capDur = inputBox[0]?.let { ci ->
+				if (ci.nFrames >= 2) ci.tSec[ci.nFrames - 1] - ci.tSec[0] else 0.0
+			} ?: 0.0
+			val effPriorMask = if (priorValidMask != 0) {
+				priorValidMask
+			} else if (usingLearnedU && uNomPriors != null) {
+				computePriorValidMask(uNomPriors)
+			} else {
+				0
+			}
+			val bundle = UnifiedCalibrationSolver.solveWithStrapFitAndSpliceFlag(
+				input = takeCaptureInput(inputBox),
+				config = solveConfig,
+				computeFitReport = true,
+				priorUInBnew = if (effPriorMask != 0) uNomPriors else null,
+				priorValidMask = effPriorMask,
+				priorRRightOldQ4 = priorRRightOldQ4,
+				priorHasMnt = priorHasMnt,
+			)
 			val outcome = buildOutcomeFromUnified(
-				res = res,
+				res = bundle.result,
 				connHint = connCopy,
 				standLockedOverride = wasLocked,
 				slotMountableFlags = mountableCopy,
+				captureDurationSec = capDur,
+				hasSpliceBreaks = bundle.hasSpliceBreaks,
+				strapFitReport = bundle.fitReport,
 			)
 			lastResult = outcome.result
 			lastOutcome = outcome
@@ -2230,16 +2544,97 @@ class ContinuousMountingCalibrator {
 			rolesSwappedToCanonical = rolesSwappedToCanonical,
 			accelPolarityQuarantinedMask = outcome.accelPolarityQuarantinedMask,
 		)
-		val gam = outcome.solvedStrapGamma
-		if (gam != null) {
+		var effWarm: LinkedHashMap<String, DoubleArray>? = warmStart?.let { LinkedHashMap(it) }
+		val effGam: DoubleArray? = outcome.solvedStrapGamma?.copyOf()
+		var effVmask = 0
+		var effSmask = 0
+		val fitRep = outcome.strapFitReport
+		val qMask = outcome.accelPolarityQuarantinedMask
+		val rawMap = outcome.rawSlotForCanonical
+		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
+			val e = ed.index
+			val ps = ed.parent
+			val cs = ed.child
+			val mntOk = ps < outcome.confident.size &&
+				cs < outcome.confident.size &&
+				outcome.confident[ps] &&
+				outcome.confident[cs]
+			if (!mntOk) {
+				effWarm?.remove(ed.name)
+				if (effGam != null && e < effGam.size) effGam[e] = 0.0
+				continue
+			}
+			if (fitRep == null) continue
+			if ((qMask and ((1 shl ps) or (1 shl cs))) != 0) continue
+			val unmoved = ps < rawMap.size && cs < rawMap.size && rawMap[ps] == ps && rawMap[cs] == cs
+			val stE = fitRep.statusCode[e]
+			val canKeep = if (e < keepMask.size) keepMask[e] else true
+			when (stE) {
+				StrapFitCode.CONVERGED_SOLVE.code -> {
+					val uRes = fitRep.uResolved[ed.name]
+					if ((rolesSwappedToCanonical || unmoved) && uRes != null) {
+						if (effWarm == null) effWarm = LinkedHashMap()
+						effWarm[ed.name] = uRes
+						effVmask = effVmask or (1 shl e)
+					}
+				}
+
+				StrapFitCode.VERIFIED_PRIOR.code -> {
+					val uRes = fitRep.uResolved[ed.name]
+					if (canKeep && unmoved && uRes != null) {
+						if (effWarm == null) effWarm = LinkedHashMap()
+						effWarm[ed.name] = uRes
+						effVmask = effVmask or (1 shl e)
+					}
+				}
+
+				StrapFitCode.PRIOR_MISMATCH_SHIFTED.code -> {
+					if (canKeep && unmoved) {
+						effSmask = effSmask or (1 shl e)
+						effWarm?.remove(ed.name)
+					}
+				}
+
+				StrapFitCode.REUSED_UNVERIFIED.code -> {
+					if (effGam != null && e < effGam.size) effGam[e] = 0.0
+					val uRes = fitRep.uResolved[ed.name]
+					if (canKeep && unmoved) {
+						if (uRes != null) {
+							if (effWarm == null) effWarm = LinkedHashMap()
+							effWarm[ed.name] = uRes
+						} else {
+							effWarm?.remove(ed.name)
+						}
+					} else {
+						effWarm?.remove(ed.name)
+					}
+				}
+
+				StrapFitCode.COLD_UNOBSERVED.code -> {
+					effWarm?.remove(ed.name)
+					if (effGam != null && e < effGam.size) effGam[e] = 0.0
+				}
+			}
+		}
+
+		if (effGam != null) {
 			trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
-				savedOffsets = warmStart,
-				strapGamma = gam,
+				savedOffsets = effWarm,
+				strapGamma = effGam,
 				skeleton = skeleton,
 				allowKeepMask = keepMask,
+				verifiedMask = effVmask,
+				shiftedMask = effSmask,
 			)
-		} else if (warmStart != null) {
-			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
+		} else if (effWarm != null) {
+			trackerPositionEstimator.loadWarmStartDoubleArrays(
+				savedOffsets = effWarm,
+				strapGamma = null,
+				skeleton = skeleton,
+				allowKeepMask = keepMask,
+				verifiedMask = effVmask,
+				shiftedMask = effSmask,
+			)
 			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
 		}
 	}
@@ -2281,7 +2676,12 @@ class ContinuousMountingCalibrator {
 		)
 
 		var learnedCount = 0
+		var priorValidMask = 0
+		var priorRRightOldQ4: DoubleArray? = null
+		var priorHasMnt: BooleanArray? = null
 		val uNom: Array<DoubleArray>? = if (trackerPositionEstimator != null) {
+			priorRRightOldQ4 = DoubleArray(NUM_TRACKERS * 4).also { trackerPositionEstimator.copyLastMountRotQ4(it) }
+			priorHasMnt = BooleanArray(NUM_TRACKERS).also { trackerPositionEstimator.copyHasMountFlags(it) }
 			Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
 				DoubleArray(6).also { dst ->
 					val useLearned = trackerPositionEstimator.isEdgeGreen(e) ||
@@ -2289,6 +2689,7 @@ class ContinuousMountingCalibrator {
 					if (useLearned) {
 						trackerPositionEstimator.copyEdgeU(e, dst)
 						learnedCount++
+						priorValidMask = priorValidMask or (1 shl e)
 					} else {
 						trackerPositionEstimator.copyEdgePrior(e, dst)
 					}
@@ -2315,6 +2716,9 @@ class ContinuousMountingCalibrator {
 			lowerLegLen = lowerLegLen,
 			hipsWidth = hipsWidth,
 			priorStatus = priorStatus,
+			priorValidMask = priorValidMask,
+			priorRRightOldQ4 = priorRRightOldQ4,
+			priorHasMnt = priorHasMnt,
 		)
 		if (!outcome.valid) {
 			LogManager.info("[ContinuousMount] Stop: ${outcome.result.summary}")
