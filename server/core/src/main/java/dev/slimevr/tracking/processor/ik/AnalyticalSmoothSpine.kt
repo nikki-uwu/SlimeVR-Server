@@ -234,6 +234,8 @@ class AnalyticalSmoothSpine(
 	private var hmdAngSpeedLatest: Float = 0f
 	private var expectedBodyHeightM: Float = 1.60f
 	private var cachedAhOffHead: Boolean = false
+
+	internal fun getCachedAhOffHeadForTest(): Boolean = cachedAhOffHead
 	private var damperClockS: Float = 0f
 	private var lastHmdMoveClockS: Float = -1e9f
 	private var yStepDwellS: Float = 0f
@@ -572,7 +574,8 @@ class AnalyticalSmoothSpine(
 		} else {
 			((spineLen / 0.66f) * 1.60f).coerceIn(1.10f, 2.20f)
 		}
-		cachedAhOffHead = (ah?.isHmdOffHeadLatest() == true)
+		val ps = postureStateProvider?.invoke()
+		cachedAhOffHead = if (ps != null && ps.stepSeq > 0L) ps.hmdOffHead else (ah?.isHmdOffHeadLatest() == true)
 
 		val fallbackStandY = ah?.lastSnapshot?.standingHmdY?.toFloat() ?: 0f
 		val wC = stepGateAndDamper(

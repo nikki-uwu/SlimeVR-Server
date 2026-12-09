@@ -1,7 +1,6 @@
 package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
@@ -179,8 +178,9 @@ class PostEtalonProposalsTest {
 	}
 
 	@Test
-	fun testP2_OriZeroFirmClampIn3p2To4p0BandAndPreResetQuietStandGate() {
-		// 1. 3.2 <= |svfYawDeg| < 4.0 with huge +86.8 deg TinyOri outlier MUST NOT emit +86.8 deg!
+	fun testP2_PurePhysicsSoftRampIn3p2To4p0BandAndPreResetQuietStandGate() {
+		// 1. 3.2 <= |svfYawDeg| < 4.0 must stay soft-ramped (CHEST high-conf softRampHcDeg(3.8) = 0.667 < 0.70,
+		//    other body/legs softRampDeg(3.8) = 0.208 < 0.50, upper arms strictly 0.0).
 		val svfBand = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { 3.8 },
 			maskObs = BooleanArray(9) { true },
@@ -189,30 +189,29 @@ class PostEtalonProposalsTest {
 			uprightFrac = 0.95,
 			meanEdgeR = 0.94,
 			tstAcRms = 0.50,
+			graphSolved = true,
 		)
-		val oriSpike = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 86.8 },
-			corZfirmDeg = DoubleArray(9) { 86.8 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val fusedClamp = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedClamp = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfBand,
-			ori = oriSpike,
 			upFrac = 0.95,
 			calAcRms = 0.50,
 			tstAcRms = 0.50,
 			calLocked = true,
 		)
-		for (k in 0 until 9) {
+		assertTrue(
+			abs(fusedClamp.fusSafeDeg[2]) < 0.70,
+			"CHEST(2) under chInfo=600 high-conf ramp at 3.8 deg must stay < 0.70 deg, got ${fusedClamp.fusSafeDeg[2]}",
+		)
+		for (k in intArrayOf(0, 1, 3, 4, 5, 6)) {
 			assertTrue(
-				abs(fusedClamp.fusSafeDeg[k]) < 0.5,
-				"Slot $k in [3.2, 4.0) must clamp +86.8 deg spike to soft-ramped <= 0.5 deg, got ${fusedClamp.fusSafeDeg[k]}",
+				abs(fusedClamp.fusSafeDeg[k]) < 0.50,
+				"Slot $k in [3.2, 4.0) must stay soft-ramped < 0.50 deg, got ${fusedClamp.fusSafeDeg[k]}",
 			)
 		}
+		assertEquals(0.0, fusedClamp.fusSafeDeg[7], 0.0, "L_UA (7) must strictly HOLD at 0.0 deg")
+		assertEquals(0.0, fusedClamp.fusSafeDeg[8], 0.0, "R_UA (8) must strictly HOLD at 0.0 deg")
 
-		// 2. Quiet standing BEFORE calLocked (calLocked = false) must NEVER slew on uncorroborated TinyOri!
+		// 2. Quiet standing BEFORE calLocked (calLocked = false) must output exact 0.0 deg!
 		val svfQuiet = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { 0.0 },
 			maskObs = BooleanArray(9) { false },
@@ -221,17 +220,10 @@ class PostEtalonProposalsTest {
 			uprightFrac = 0.98,
 			meanEdgeR = 0.0,
 			tstAcRms = 0.05,
+			graphSolved = true,
 		)
-		val oriQuietPull = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 0) 175.0 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 0) 175.0 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 0 },
-			relSigDeg = DoubleArray(8) { 2.0 },
-			roomSigDeg = 2.0,
-		)
-		val fusedQuietPreCal = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedQuietPreCal = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfQuiet,
-			ori = oriQuietPull,
 			upFrac = 0.98,
 			calAcRms = 0.05,
 			tstAcRms = 0.05,

@@ -373,6 +373,12 @@ class OnlineTrackerPositionEstimator(
 	@Volatile
 	private var externalE0Disturbed: Boolean = false
 	private var e0DisturbCooldownS: Double = 0.0
+
+	internal fun getExternalHmdOffHeadForTest(): Boolean = externalHmdOffHead
+
+	internal fun getExternalE0DisturbedForTest(): Boolean = externalE0Disturbed
+
+	internal fun getE0DisturbCooldownSForTest(): Double = e0DisturbCooldownS
 	private var hasHmdVelAnchor: Boolean = false
 	private val hmdVelAnchorPos = DoubleArray(3)
 	private val hmdVelAnchorQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
@@ -580,6 +586,7 @@ class OnlineTrackerPositionEstimator(
 	private val headingSnapshotLock = Any()
 	private val headingEdgesSnap = Array(totalEdges) { DoubleArray(6) }
 	private val uChSnap = doubleArrayOf(0.0, 0.329, 0.0)
+	private val snapshotEdgeMinEigIfNotSlip = DoubleArray(totalEdges)
 
 	// Per-slot last observed TrackerResetsHandler.mountRotFix quaternion (x,y,z,w) for frame-exact uHat transport
 	private val lastMountRotFixQ4 = DoubleArray(NUM_TRACKERS * 4).apply {
@@ -1472,6 +1479,8 @@ class OnlineTrackerPositionEstimator(
 			for (e in 0 until totalEdges) {
 				val src = if ((e == 6 || e == 7) && !edgeWarmTrusted[e]) uHeadingArmHat[e - 6] else uHat[e]
 				System.arraycopy(src, 0, headingEdgesSnap[e], 0, 6)
+				val me = edgeMinEig[e]
+				snapshotEdgeMinEigIfNotSlip[e] = if (edgeSuspectedSlip[e] || !me.isFinite() || me <= 0.0) 0.0 else me
 			}
 			System.arraycopy(uChHat, 0, uChSnap, 0, 3)
 		}
@@ -1487,6 +1496,22 @@ class OnlineTrackerPositionEstimator(
 			val chLen = min(dstUCh3.size, 3)
 			if (chLen > 0) {
 				System.arraycopy(uChSnap, 0, dstUCh3, 0, chLen)
+			}
+		}
+	}
+
+	/**
+	 * Thread-safe, zero-allocation copy of per-edge `edgeMinEig` (`0.0` when suspected-slip,
+	 * non-finite, or `<= 0.0`) captured atomically under [headingSnapshotLock].
+	 */
+	fun copyEdgeMinEigIfNotSlipSnapshot(out: DoubleArray) {
+		synchronized(headingSnapshotLock) {
+			val n = min(out.size, snapshotEdgeMinEigIfNotSlip.size)
+			if (n > 0) {
+				System.arraycopy(snapshotEdgeMinEigIfNotSlip, 0, out, 0, n)
+			}
+			for (e in n until out.size) {
+				out[e] = 0.0
 			}
 		}
 	}
@@ -2378,7 +2403,7 @@ class OnlineTrackerPositionEstimator(
 			d
 		}
 
-		externalHmdOffHead = skeleton.ikHeadingManager.autoHeading.isHmdOffHeadLatest()
+		externalHmdOffHead = activeSharedPosture?.hmdOffHead ?: skeleton.ikHeadingManager.autoHeading.isHmdOffHeadLatest()
 		val hd = skeleton.ikHeadingManager.highDisturbanceFilter
 		externalE0Disturbed = hd.enabled &&
 			!hd.pausedForCalibration &&
@@ -2653,20 +2678,23 @@ class OnlineTrackerPositionEstimator(
 	 * Deterministic offline/test tick taking world-frame linear accelerations `aWorld9x3` (27),
 	 * bone-aligned rotation matrices `rAdj9x9` (81), HMD position `pHmd3` (3), and optional packet ages `ageMs9` (9).
 	 */
+	@JvmOverloads
 	fun stepDirect(
 		dt: Double,
 		aWorld9x3: DoubleArray,
 		rAdj9x9: DoubleArray,
 		pHmd3: DoubleArray? = null,
 		ageMs9: DoubleArray? = null,
+		extHmdOffHead: Boolean = false,
+		extE0Disturbed: Boolean = false,
 	): Boolean {
 		activeSharedPosture = null
 		val effMaxAgeMs = rateAdaptiveHardAgeMs(dt)
 		slotMaxAgeMs.fill(effMaxAgeMs)
 		slotExcludedFromRigStale.fill(false)
 		hmdMaxAgeMs = effMaxAgeMs
-		externalHmdOffHead = false
-		externalE0Disturbed = false
+		externalHmdOffHead = extHmdOffHead
+		externalE0Disturbed = extE0Disturbed
 		var hasInvalid = false
 		if (pHmd3 != null && (!pHmd3[0].isFinite() || !pHmd3[1].isFinite() || !pHmd3[2].isFinite())) {
 			hasInvalid = true
@@ -2746,6 +2774,7 @@ class OnlineTrackerPositionEstimator(
 	/**
 	 * Deterministic offline/test tick with the full live upright + active-HMD Gram guard enabled.
 	 */
+	@JvmOverloads
 	fun stepDirectGuarded(
 		dt: Double,
 		aWorld9x3: DoubleArray,
@@ -2754,14 +2783,16 @@ class OnlineTrackerPositionEstimator(
 		qHmd: Quaternion,
 		hmdAgeMs: Double = 0.0,
 		ageMs9: DoubleArray? = null,
+		extHmdOffHead: Boolean = false,
+		extE0Disturbed: Boolean = false,
 	): Boolean {
 		activeSharedPosture = null
 		val effMaxAgeMs = rateAdaptiveHardAgeMs(dt)
 		slotMaxAgeMs.fill(effMaxAgeMs)
 		slotExcludedFromRigStale.fill(false)
 		hmdMaxAgeMs = effMaxAgeMs
-		externalHmdOffHead = false
-		externalE0Disturbed = false
+		externalHmdOffHead = extHmdOffHead
+		externalE0Disturbed = extE0Disturbed
 		var hasInvalid = !IkMath.isFiniteNonZeroQuat(qHmd) ||
 			!pHmd3[0].isFinite() ||
 			!pHmd3[1].isFinite() ||
@@ -3945,6 +3976,7 @@ class OnlineTrackerPositionEstimator(
 						if (edgeMinEig[edgeIdx] < eigReq) edgeMinEig[edgeIdx] = eigReq
 						edgeStabCm[edgeIdx] = 0.0
 						onlineStrapVersion++
+						publishHeadingSnapshot()
 						if (isReportedEdge) {
 							LogManager.info(
 								"[OnlineTrackerPositionEstimator] Edge ${ed.name} verified unchanged " +
@@ -4119,9 +4151,7 @@ class OnlineTrackerPositionEstimator(
 			onlineStrapVersion++
 		}
 
-		if (bgHasCachedRes && bgCachedMountEpoch == currentMountEpoch) {
-			publishHeadingSnapshot()
-		}
+		publishHeadingSnapshot()
 
 		val snap = buildSnapshot()
 		lastSnapshot = snap

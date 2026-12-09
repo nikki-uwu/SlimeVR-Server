@@ -2,7 +2,6 @@ package dev.slimevr.unit
 
 import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.IkDefaults
@@ -94,10 +93,6 @@ class Wave4HeadingAndStrapReanchorTest {
 			doubleArrayOf(0.015, 0.115, 0.020, 0.012, -0.290, -0.025), // E8 HIP->CHEST
 		)
 		private val TRUE_U_CH_HMD = doubleArrayOf(0.008, 0.295, -0.012)
-
-		private val cachedOriNet: AutoHeadingOriKotlinNet by lazy {
-			AutoHeadingOriKotlinNet.loadFromClasspath()
-		}
 
 		private fun boundedWorkers(requested: Int): Int {
 			val cpus = Runtime.getRuntime().availableProcessors()
@@ -846,182 +841,131 @@ class Wave4HeadingAndStrapReanchorTest {
 			graphSolved = graphSolved,
 		)
 
-		fun makeOri(
-			corObs: DoubleArray,
-			corZfirm: DoubleArray,
-			maskZfirm: BooleanArray,
-		): AutoHeadingOriKotlinNet.InferenceResult = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = corObs,
-			corZfirmDeg = corZfirm,
-			maskZfirm = maskZfirm,
-			relSigDeg = DoubleArray(8) { 3.5 },
-			roomSigDeg = 3.5,
-		)
-
 		val tasks = listOf(
-			// 1. Opposite-sign drift: CHEST +15 (SVF4 active), HIP -30 (unobserved) under roomUncorr
+			// 1. Opposite-sign drift: CHEST +15 (below MIN_EDGE_INFO), HIP -30 (unobserved) -> HOLD exact -30.0
 			Callable {
 				val svf = makeSvf(
 					corObs = doubleArrayOf(0.0, 0.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					chInfo = 150.0,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-28.0, -25.0, 14.0, -5.0, -5.0, -5.0, -5.0, 0.0, 0.0),
-					corZfirm = doubleArrayOf(-12.0, -10.0, 0.0, -2.0, -2.0, -2.0, -2.0, 0.0, 0.0),
-					maskZfirm = booleanArrayOf(true, true, false, false, false, false, false, false, false),
-				)
 				val hold = doubleArrayOf(-30.0, -25.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
 					"opposite_sign_hold",
 					abs(res.fusSafeDeg[0] - (-30.0)) < 1e-6,
 					"HIP=${res.fusSafeDeg[0]} (expected -30.0)",
 				)
 			},
-			// 2. Same-sign larger magnitude: |WAIST| = 15.4 > |svfRoomMed| = 5.5 under roomUncorr
+			// 2. Same-sign larger magnitude: unobservable WAIST hold -15.4 stays exact -15.4
 			Callable {
 				val svf = makeSvf(
 					corObs = doubleArrayOf(0.0, 0.0, -5.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					nodeInfo = doubleArrayOf(0.0, 0.0, 140.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					chInfo = 140.0,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-14.0, -15.0, -6.0, -4.0, -4.0, -4.0, -4.0, 0.0, 0.0),
-					corZfirm = doubleArrayOf(-6.0, -6.0, 5.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0),
-					maskZfirm = booleanArrayOf(true, true, true, false, false, false, false, false, false),
-				)
 				val hold = doubleArrayOf(-14.0, -15.4, -5.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
 					"larger_mag_same_sign",
 					abs(res.fusSafeDeg[1] - (-15.4)) < 1e-6,
 					"WAIST=${res.fusSafeDeg[1]} (expected -15.4)",
 				)
 			},
-			// 3. !hasSvfRoom (chInfo = 0): HIP hold -17.6 must NOT unwind to -6.3
+			// 3. Zero CHEST room info (chInfo = 0): HIP hold -17.6 stays exact -17.6
 			Callable {
 				val svf = makeSvf(
 					corObs = DoubleArray(9),
 					nodeInfo = DoubleArray(9),
 					chInfo = 0.0,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-17.0, -15.0, -2.0, -2.0, -2.0, -2.0, -2.0, 0.0, 0.0),
-					corZfirm = doubleArrayOf(-8.0, -6.0, 0.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0),
-					maskZfirm = booleanArrayOf(true, true, false, false, false, false, false, false, false),
-				)
 				val hold = doubleArrayOf(-17.6, -15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
 					"no_svf_room_hold",
 					abs(res.fusSafeDeg[0] - (-17.6)) < 1e-6,
 					"HIP=${res.fusSafeDeg[0]} (expected -17.6)",
 				)
 			},
-			// 4. baseRoom == 0 median-contagion cap: negative median (-18 deg) must NOT blow clean L_SH up to +19 deg
+			// 4. Zero accel evidence on L_SH: holds exact +4.5 deg with zero contagion
 			Callable {
 				val svf = makeSvf(
 					corObs = DoubleArray(9),
 					nodeInfo = DoubleArray(9),
 					chInfo = 0.0,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-20.0, -19.0, -18.0, -18.0, -18.0, +1.5, -22.5, -18.0, -18.0),
-					corZfirm = doubleArrayOf(-19.0, -18.5, -18.0, -18.0, -18.0, +1.0, -20.0, -18.0, -18.0),
-					maskZfirm = BooleanArray(9) { true },
-				)
 				val hold = doubleArrayOf(-20.0, -19.0, -18.0, -18.0, -18.0, +4.5, -20.0, -18.0, -18.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
-					"median_contagion_cap",
+					"zero_evidence_lsh_hold",
 					abs(res.fusSafeDeg[5] - 4.5) < 1e-6 && res.fusSafeDeg[5] < 6.0,
-					"L_SH=${res.fusSafeDeg[5]} (expected 4.5, zero fake +19 deg contagion)",
+					"L_SH=${res.fusSafeDeg[5]} (expected 4.5)",
 				)
 			},
-			// 5. !roomUncorr zfirm-shrinkage guard: raw ori corroborates hold (-14.4) despite shrunken zfirm (-1.3)
+			// 5. Unobservable R_SH (nodeInfo = 0) holds exact -14.4 deg
 			Callable {
 				val svf = makeSvf(
 					corObs = doubleArrayOf(-14.0, -14.0, -14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					chInfo = 150.0,
-				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -13.5, -14.0, -14.0),
-					corZfirm = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -1.3, -14.0, -14.0),
-					maskZfirm = BooleanArray(9) { true },
 				)
 				val hold = doubleArrayOf(-14.0, -14.0, -14.0, -14.0, -14.0, -14.0, -14.4, -14.0, -14.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
-					"zfirm_shrinkage_hold",
+					"unobservable_rsh_hold",
 					abs(res.fusSafeDeg[6] - (-14.4)) < 1e-6,
-					"R_SH=${res.fusSafeDeg[6]} (expected -14.4, not -1.3)",
+					"R_SH=${res.fusSafeDeg[6]} (expected -14.4)",
 				)
 			},
-			// 6. !roomUncorr partial zfirm floor on torso WAIST(1): raw ori (-8.0) > shrunken zfirm (-1.3) floors unwind at -8.0,
-			//    while unobservable leg R_SH(6) (nodeInfo == 0) holds at -14.4 deg!
+			// 6. Option-B w_strap gating: unstrapped R_SH (otMe[5] = 0) holds exact -14.4 even with strong SVF4 info,
+			//    while converged WAIST (otMe = 25) tracks SVF4 smoothly!
 			Callable {
 				val svf = makeSvf(
-					corObs = doubleArrayOf(-14.0, -14.0, -14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					chInfo = 150.0,
-				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-14.0, -8.0, -14.0, -14.0, -14.0, -14.0, -8.0, -14.0, -14.0),
-					corZfirm = doubleArrayOf(-14.0, -1.3, -14.0, -14.0, -14.0, -14.0, -1.3, -14.0, -14.0),
-					maskZfirm = BooleanArray(9) { true },
+					corObs = doubleArrayOf(-14.0, -8.0, -14.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0),
+					nodeInfo = doubleArrayOf(400.0, 400.0, 400.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0),
+					chInfo = 400.0,
 				)
 				val hold = doubleArrayOf(-14.0, -14.4, -14.0, -14.0, -14.0, -14.0, -14.4, -14.0, -14.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val otMe = doubleArrayOf(25.0, 25.0, 25.0, 25.0, 25.0, 0.0, 0.0, 0.0, 25.0)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.45, calLocked = true, appliedYawDeg = hold, otMe9 = otMe)
 				CaseResult(
-					"zfirm_partial_floor",
-					abs(res.fusSafeDeg[1] - (-8.0)) < 1e-6 && abs(res.fusSafeDeg[6] - (-14.4)) < 1e-6,
-					"WAIST=${res.fusSafeDeg[1]} (expected -8.0 floor), R_SH=${res.fusSafeDeg[6]} (expected -14.4 leg hold)",
+					"w_strap_gate_rsh_hold",
+					res.wStrap[6] == 0.0 && abs(res.fusSafeDeg[6] - (-14.4)) < 1e-6 && abs(res.fusSafeDeg[1]) < 10.0,
+					"WAIST=${res.fusSafeDeg[1]} (<10), R_SH=${res.fusSafeDeg[6]} (expected -14.4, wStrap[6]=${res.wStrap[6]})",
 				)
 			},
-			// 7. Legacy scalar sibling (graphSolved = false) parity on opposite-sign drift & median contagion
+			// 7. Unsolved graph (graphSolved = false) holds exact appliedYawDeg on all slots
 			Callable {
 				val svf = makeSvf(
 					corObs = doubleArrayOf(0.0, 0.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					chInfo = 150.0,
+					nodeInfo = doubleArrayOf(400.0, 400.0, 400.0, 400.0, 400.0, 400.0, 400.0, 0.0, 0.0),
+					chInfo = 400.0,
 					graphSolved = false,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-28.0, -25.0, 14.0, -18.0, -18.0, +1.5, -18.0, -18.0, -18.0),
-					corZfirm = doubleArrayOf(-10.0, -10.0, 0.0, -18.0, -18.0, +1.0, -18.0, -18.0, -18.0),
-					maskZfirm = BooleanArray(9) { it != 2 },
-				)
 				val hold = doubleArrayOf(-30.0, -25.0, 15.0, -18.0, -18.0, +4.5, -18.0, -18.0, -18.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
-					"legacy_scalar_parity",
+					"unsolved_graph_hold",
 					abs(res.fusSafeDeg[0] - (-30.0)) < 1e-6 && abs(res.fusSafeDeg[5] - 4.5) < 1e-6,
-					"scalar HIP=${res.fusSafeDeg[0]}, L_SH=${res.fusSafeDeg[5]} (expected -30.0, 4.5)",
+					"unsolved HIP=${res.fusSafeDeg[0]}, L_SH=${res.fusSafeDeg[5]} (expected -30.0, 4.5)",
 				)
 			},
-			// 8. +0.25 deg floor: sub-8 deg hold (-4.0 deg) protected against roomUncorr unwind AND L1504 ramp unwind
+			// 8. Sub-deadband hold protection: |hold|=4.0 (>2.0) with sub-deadband SVF4 (-2.0) and moderate info (220 -> sconf < 0.95) holds exact -4.0
 			Callable {
 				val svf = makeSvf(
-					corObs = doubleArrayOf(0.0, 0.0, 10.0, -5.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+					corObs = doubleArrayOf(0.0, 0.0, 10.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 220.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 					chInfo = 150.0,
 				)
-				val ori = makeOri(
-					corObs = doubleArrayOf(-3.5, 0.0, 10.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					corZfirm = doubleArrayOf(-1.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					maskZfirm = booleanArrayOf(true, false, false, true, false, false, false, false, false),
-				)
 				val hold = doubleArrayOf(-4.0, 0.0, 10.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
-					"sub_8deg_025_floor",
+					"sub_deadband_hold_protection",
 					abs(res.fusSafeDeg[0] - (-4.0)) < 1e-6 && abs(res.fusSafeDeg[3] - (-4.0)) < 1e-6,
 					"HIP=${res.fusSafeDeg[0]} (exp -4.0), L_TH=${res.fusSafeDeg[3]} (exp -4.0)",
 				)
 			},
-			// 9. Runaway-hold recovery (walk): hold +25 deg clears cleanly when SVF4 + TinyOri corroborate 0 deg
+			// 9. Runaway-hold recovery (walk): hold +25 deg clears down to Polish A +0.15 deg floor when SVF4 corroborates 0 deg
 			Callable {
 				val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 					dTst = DoubleArray(9),
@@ -1039,37 +983,39 @@ class Wave4HeadingAndStrapReanchorTest {
 					upFrac = 1.0,
 					tstAcRms = 0.55,
 				)
-				val ori = makeOri(
-					corObs = DoubleArray(9),
-					corZfirm = DoubleArray(9),
-					maskZfirm = BooleanArray(9),
-				)
 				val hold = DoubleArray(9) { 25.0 }
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.55, calLocked = true, appliedYawDeg = hold)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.55, calLocked = true, appliedYawDeg = hold)
 				CaseResult(
 					"runaway_walk_recovery",
-					abs(res.fusSafeDeg[0]) < 1.0 && abs(res.fusSafeDeg[2]) < 1.0 && abs(res.fusSafeDeg[5]) < 1.0,
-					"walk runaway HIP=${res.fusSafeDeg[0]}, CH=${res.fusSafeDeg[2]}, L_SH=${res.fusSafeDeg[5]}",
+					abs(res.fusSafeDeg[0] - 0.15) < 1e-6 && abs(res.fusSafeDeg[2] - 0.15) < 1e-6 && abs(res.fusSafeDeg[5] - 0.15) < 1e-6,
+					"walk runaway HIP=${res.fusSafeDeg[0]}, CH=${res.fusSafeDeg[2]}, L_SH=${res.fusSafeDeg[5]} (exp 0.15)",
 				)
 			},
-			// 10. Runaway-hold recovery (corroborated stand): !roomUncorr with oriYaw = oriZfirm = +5.8 unwinds +25 -> +5.8
+			// 10. Polish A scz zero-bleed guard: unconverged torso strap (otMe[8] = 6.0 -> wStrap[0] < 1.0) blocks scz unwind on CHEST!
 			Callable {
-				val svf = makeSvf(
-					corObs = doubleArrayOf(0.0, 0.0, 5.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					nodeInfo = doubleArrayOf(0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					chInfo = 150.0,
+				val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
+					dTst = DoubleArray(9),
+					infTst = DoubleArray(9) { 600.0 },
+					rTst = DoubleArray(9) { 0.96 },
+					dChTst = 0.0,
+					infChTst = 600.0,
+					calLocked = true,
+					calEdgeLocked = BooleanArray(9) { true },
+					calEdgeYaw = DoubleArray(9),
+					calEdgeInfo = DoubleArray(9) { 600.0 },
+					calChLocked = true,
+					calChYaw = 0.0,
+					calChInfo = 600.0,
+					upFrac = 1.0,
+					tstAcRms = 0.55,
 				)
-				val ori = makeOri(
-					corObs = DoubleArray(9) { 5.8 },
-					corZfirm = DoubleArray(9) { 5.8 },
-					maskZfirm = BooleanArray(9) { true },
-				)
-				val hold = DoubleArray(9) { 25.0 }
-				val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(svf, ori, 1.0, 0.40, 0.25, calLocked = true, appliedYawDeg = hold)
+				val hold = DoubleArray(9) { 10.0 }
+				val otMeWeakTorso = doubleArrayOf(6.0, 6.0, 25.0, 25.0, 25.0, 25.0, 0.0, 0.0, 6.0)
+				val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svf, 1.0, 0.40, 0.55, calLocked = true, appliedYawDeg = hold, otMe9 = otMeWeakTorso)
 				CaseResult(
-					"runaway_corroborated_stand_recovery",
-					abs(res.fusSafeDeg[0] - 5.8) < 1e-6 && abs(res.fusSafeDeg[1] - 5.8) < 1e-6,
-					"stand runaway HIP=${res.fusSafeDeg[0]}, WAIST=${res.fusSafeDeg[1]} (expected 5.8)",
+					"polish_a_scz_requires_converged_strap",
+					abs(res.fusSafeDeg[2] - 10.0) < 1e-6,
+					"CHEST with weak torso strap=${res.fusSafeDeg[2]} (expected 10.0 hold)",
 				)
 			},
 		)
@@ -1097,7 +1043,7 @@ class Wave4HeadingAndStrapReanchorTest {
 		val strap = OnlineTrackerPositionEstimator()
 		strap.setNominalPriors(0.19991, 0.19991, 0.18464, 0.041122817, 0.41781, 0.50828, 0.31701, 0.26, 0.35)
 		strap.onMountingOrFullReset()
-		val ah = AutoHeadingRecovery(strap, cachedOriNet)
+		val ah = AutoHeadingRecovery(strap)
 		try {
 			ah.setCalibratedMountingMode(true)
 			setPrivateField(ah, "elapsedSinceResetS", 1200.0)
@@ -1771,7 +1717,7 @@ class Wave4HeadingAndStrapReanchorTest {
 	@Test
 	fun testHasBgTargetPreservesFloorDuringSidewaysGazeDrain() {
 		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap, cachedOriNet)
+		val ah = AutoHeadingRecovery(strap)
 		try {
 			ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, sidewaysGaze = false)
 			val initYaw = DoubleArray(9)

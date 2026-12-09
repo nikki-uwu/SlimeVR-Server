@@ -251,15 +251,21 @@ class PerformanceAndLeakSoakTest {
 	}
 
 	@Test
-	fun testAutoHeadingInstantZeroMsSkipAndCooperativePacing() {
+	fun testAutoHeadingInstantZeroMsSkipAndPurePhysicsCycle() {
 		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
-		val qRows = AutoHeadingRecoveryTest.cachedFixture.qRows
-		val vRows = AutoHeadingRecoveryTest.cachedFixture.vRows
+		val aZero = DoubleArray(27)
+		val rEye = DoubleArray(81) { i ->
+			val r = i % 9
+			if (r == 0 || r == 4 || r == 8) 1.0 else 0.0
+		}
+		val pSit = doubleArrayOf(0.0, 0.50, 0.0)
+		val pStand = doubleArrayOf(0.0, 1.60, 0.0)
 
-		// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip neural net in ~0.0 ms!
+		// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip in 0.0 ms!
 		val qImu = Array(9) { Quaternion.IDENTITY }
-		for (step in 0 until 150) {
+		for (step in 0 until 200) {
+			strap.stepDirect(0.04, aZero, rEye, pSit)
 			ah.ingestDirect5HzAnd25Hz(
 				qImu9 = qImu,
 				pHmd = Vector3(0f, 0.50f, 0f),
@@ -268,20 +274,22 @@ class PerformanceAndLeakSoakTest {
 				qLHand = Quaternion.IDENTITY,
 				pRHand = Vector3(0.2f, 0.45f, 0f),
 				qRHand = Quaternion.IDENTITY,
-				push5Hz = true,
-				push25Hz = false,
-				dtS = 0.2,
+				push5Hz = (step % 5 == 0),
+				push25Hz = true,
+				dtS = 0.04,
 			)
 		}
 		val tSkip0 = System.nanoTime()
 		val nonUprightSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
 		val skipMs = (System.nanoTime() - tSkip0) * 1e-6
-		assertEquals(0.0, nonUprightSnap.lastInferMs, 0.0, "Non-upright posture must skip inference cleanly")
+		assertEquals(0.0, nonUprightSnap.lastInferMs, 0.0, "Non-upright posture must skip cleanly in 0.0 ms")
 		assertTrue(skipMs < 5.0, "Non-upright skip took $skipMs ms (expected < 5 ms)")
 
-		// 2. Stationary standing: first pass evaluates, subsequent stationary pass skips in 0.0 ms!
+		// 2. Stationary standing: first pass evaluates pure-physics SVF4, subsequent stationary pass skips in 0.0 ms!
 		ah.onUserReset()
-		for (step in 0 until 150) {
+		strap.resetCold()
+		for (step in 0 until 200) {
+			strap.stepDirect(0.04, aZero, rEye, pStand)
 			ah.ingestDirect5HzAnd25Hz(
 				qImu9 = qImu,
 				pHmd = Vector3(0f, 1.60f, 0f),
@@ -290,42 +298,27 @@ class PerformanceAndLeakSoakTest {
 				qLHand = Quaternion.IDENTITY,
 				pRHand = Vector3(0.2f, 1.10f, 0f),
 				qRHand = Quaternion.IDENTITY,
-				push5Hz = true,
-				push25Hz = false,
-				dtS = 0.2,
+				push5Hz = (step % 5 == 0),
+				push25Hz = true,
+				dtS = 0.04,
 			)
 		}
 		val firstStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = true)
 		assertTrue(firstStatSnap.lastInferMs > 0.0, "First stationary standing cycle should run once")
+		assertEquals(9, firstStatSnap.oriObsDeg.size, "HeadingSnapshot.oriObsDeg must keep 9-element compat array")
+		for (k in 0 until 9) {
+			assertEquals(0.0, firstStatSnap.oriObsDeg[k], 0.0, "oriObsDeg[$k] must be 0.0 after TinyOri retirement")
+		}
 		val tStatSkip0 = System.nanoTime()
 		val secondStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
 		val statSkipMs = (System.nanoTime() - tStatSkip0) * 1e-6
 		assertEquals(0.0, secondStatSnap.lastInferMs, 0.0, "Unchanged stationary cycle must skip in 0.0 ms")
 		assertTrue(statSkipMs < 5.0, "Stationary skip took $statSkipMs ms (expected < 5 ms)")
-
-		// 3. Cooperative pacing spreads T=599 inference smoothly over ~140-260 ms instead of a single CPU spike
-		val net = AutoHeadingRecoveryTest.cachedOriNet
-		val tBench = 599
-		val qBench = FloatArray(tBench * 36)
-		val vBench = FloatArray(tBench * 21)
-		for (i in 0 until tBench) {
-			val src = i % qRows.size
-			System.arraycopy(qRows[src], 0, qBench, i * 36, 36)
-			System.arraycopy(vRows[src], 0, vBench, i * 21, 21)
-		}
-		val unpaced = net.infer(qBench, vBench, tBench, maskHmd = false, paceSliceNs = 0L)
-		val tPace0 = System.nanoTime()
-		val paced = net.infer(qBench, vBench, tBench, maskHmd = false, paceSliceNs = 15_000_000L)
-		val pacedWallMs = (System.nanoTime() - tPace0) * 1e-6
-		for (k in 0 until 9) {
-			assertEquals(unpaced.corObsDeg[k], paced.corObsDeg[k], 1e-9, "Pacing must preserve bit-exact output")
-		}
 		println(
 			"[PerformanceAndLeakSoakTest] Non-upright skip=${"%.3f".format(skipMs)} ms | " +
-				"Stationary skip=${"%.3f".format(statSkipMs)} ms | " +
-				"Paced T=599 spread=${"%.1f".format(pacedWallMs)} ms (8 slices x 15ms)",
+				"First SVF4=${"%.3f".format(firstStatSnap.lastInferMs)} ms | " +
+				"Stationary skip=${"%.3f".format(statSkipMs)} ms",
 		)
-		assertTrue(pacedWallMs in 110.0..450.0, "Expected cooperative paced spread ~150-250 ms, got $pacedWallMs ms")
 	}
 
 	@Test

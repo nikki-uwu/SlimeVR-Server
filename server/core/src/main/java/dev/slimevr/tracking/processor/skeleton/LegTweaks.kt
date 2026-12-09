@@ -560,9 +560,16 @@ class LegTweaks(private val skeleton: HumanSkeleton) {
 		}
 		val hmdFrozenWhileBodyMoves = (hmdTableStillS >= HMD_TABLE_MIN_STILL_S) && (bodyTurnWhileHmdFrozenDeg > BODY_ROT_WHILE_HMD_FROZEN_DEG)
 
-		// Check ONLY isHmdOffHeadLatest(), not isPausedPosture(), so -50/-77 cm floor drops do not deadlock
-		val ah = skeleton.ikHeadingManager.autoHeading
-		val ahOffHead = ah.enabled && ah.isHmdOffHeadLatest()
+		// Check ONLY PostureAndStandingState.hmdOffHead (or AHR fallback), not isPausedPosture(),
+		// so -50/-77 cm floor drops do not deadlock; works acyclically even when autoHeading.enabled == false.
+		val ik = skeleton.ikHeadingManager
+		val ps = ik.postureState
+		val ahOffHead = if (ps.stepSeq > 0L) {
+			ik.isSharkMasterEnabled() && ps.hmdOffHead
+		} else {
+			val ah = ik.autoHeading
+			ah.enabled && ah.isHmdOffHeadLatest()
+		}
 		val hmdValidForRecovery = !ahOffHead && !hmdFrozenWhileBodyMoves
 
 		val minFootY = min(leftFootPosition.y, rightFootPosition.y)

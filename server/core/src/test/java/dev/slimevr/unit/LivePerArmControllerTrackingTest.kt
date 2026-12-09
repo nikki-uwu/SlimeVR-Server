@@ -4,7 +4,6 @@ import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.CooperativePacer
@@ -882,7 +881,7 @@ class LivePerArmControllerTrackingTest {
 				// Controllerless arm responds to pure-IMU MHE target +18 deg (not frozen and not erased)
 				assertTrue(ah.getAppliedYawDeg(passiveSlot) > 16.5, "Controllerless arm must track pure-IMU MHE toward +18 deg, got ${ah.getAppliedYawDeg(passiveSlot)}")
 
-				// Explicitly verify fuseSvf4AndTinyOri does NOT trigger old armWalkReleaseZero erase on controllerless arm
+				// Explicitly verify arbitrateSvf4PurePhysics holds controllerless arm without erasing applied yaw
 				val svfWalk = AutoHeadingRecovery.Svf4HeadingResult(
 					corObsDeg = DoubleArray(9) { if (it == passiveSlot) 16.0 else 0.0 },
 					maskObs = BooleanArray(9) { it < 7 },
@@ -891,17 +890,10 @@ class LivePerArmControllerTrackingTest {
 					uprightFrac = 0.98,
 					meanEdgeR = 0.94,
 					tstAcRms = 0.65,
+					graphSolved = true,
 				)
-				val oriZeroArm = AutoHeadingOriKotlinNet.InferenceResult(
-					corObsDeg = DoubleArray(9) { 0.0 },
-					corZfirmDeg = DoubleArray(9) { 0.0 },
-					maskZfirm = BooleanArray(9) { false },
-					relSigDeg = DoubleArray(8) { 10.0 },
-					roomSigDeg = 10.0,
-				)
-				val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+				val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 					svf = svfWalk,
-					ori = oriZeroArm,
 					upFrac = 0.98,
 					calAcRms = 0.65,
 					tstAcRms = 0.65,
@@ -1170,72 +1162,29 @@ class LivePerArmControllerTrackingTest {
 	}
 
 	// =========================================================================
-	// 7. TinyOri single-hand NaN isolation
+	// 7. Single-hand NaN isolation in compact 5 Hz gaze ring
 	// =========================================================================
 
 	@Test
-	fun testTinyOriSingleHandNanIsolation() {
-		val fx = AutoHeadingRecoveryTest.cachedFixture
-		val qRows = fx.qRows
-		val vRows = fx.vRows
-		val tLen = qRows.size
-		assertTrue(tLen >= 100, "Fixture must have >= 100 5 Hz frames")
-
-		// Build two AutoHeadingRecovery instances fed identical CMU 5 Hz frames,
-		// except the second injects NaN on L_HAND position & quaternion on every tick!
-		val ahClean = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		val ahNan = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		ahClean.setEnabledState(true)
-		ahNan.setEnabledState(true)
-
+	fun testSingleHandNanIsolationInGazeRing() {
 		val nanVec = Vector3(Float.NaN, Float.NaN, Float.NaN)
 		val nanQuat = Quaternion(Float.NaN, Float.NaN, Float.NaN, Float.NaN)
-
-		for (i in 0 until tLen) {
-			val qr = qRows[i]
-			val vr = vRows[i]
-			val qImu = Array(9) { k -> Quaternion(qr[k * 4 + 3], qr[k * 4 + 0], qr[k * 4 + 1], qr[k * 4 + 2]) }
-			val pH = Vector3(vr[0], vr[1], vr[2])
-			val qH = Quaternion(vr[6], vr[3], vr[4], vr[5])
-			val pL = Vector3(vr[7], vr[8], vr[9])
-			val qL = Quaternion(vr[13], vr[10], vr[11], vr[12])
-			val pR = Vector3(vr[14], vr[15], vr[16])
-			val qR = Quaternion(vr[20], vr[17], vr[18], vr[19])
-
-			ahClean.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu, pHmd = pH, qHmd = qH, pLHand = pL, qLHand = qL, pRHand = pR, qRHand = qR,
-				push5Hz = true, push25Hz = false, dtS = 0.2,
-			)
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		val pH = Vector3(0f, 1.65f, 0f)
+		val ahNan = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		ahNan.setEnabledState(true)
+		for (i in 0 until 20) {
 			ahNan.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu, pHmd = pH, qHmd = qH, pLHand = nanVec, qLHand = nanQuat, pRHand = pR, qRHand = qR,
+				qImu9 = qImu, pHmd = pH, qHmd = Quaternion.IDENTITY,
+				pLHand = nanVec, qLHand = nanQuat, pRHand = pH, qRHand = Quaternion.IDENTITY,
 				push5Hz = true, push25Hz = false, dtS = 0.2,
 			)
 		}
+		assertEquals(20, ahNan.getRing5CountForTest(), "All 5 Hz frames must be accepted despite L_HAND NaN")
+		val gazeCopy = ahNan.getRingGaze5CopyForTest()
+		for (v in gazeCopy) assertTrue(v.isFinite(), "Compact ringGaze5 must contain zero NaNs")
 
-		assertEquals(tLen, ahNan.getRing5CountForTest(), "All 5 Hz frames must be accepted despite L_HAND NaN")
-
-		// Extract ringQ5 and ringV5 from ahNan and run AutoHeadingOriKotlinNet.infer directly
-		val ringQFld = AutoHeadingRecovery::class.java.getDeclaredField("ringQ5").apply { isAccessible = true }
-		val ringVFld = AutoHeadingRecovery::class.java.getDeclaredField("ringV5").apply { isAccessible = true }
-		val qBufNan = (ringQFld.get(ahNan) as FloatArray).copyOf(tLen * 36)
-		val vBufNan = (ringVFld.get(ahNan) as FloatArray).copyOf(tLen * 21)
-		for (v in vBufNan) assertTrue(v.isFinite(), "Sanitized ringV5 must contain zero NaNs")
-
-		val resNan = AutoHeadingRecoveryTest.cachedOriNet.infer(qBufNan, vBufNan, tLen, maskHmd = false)
-		var maxAbsObs = 0.0
-		var nonZeroCount = 0
-		for (k in 0 until 9) {
-			assertTrue(resNan.corObsDeg[k].isFinite(), "corObsDeg[$k] must be finite")
-			assertTrue(resNan.corZfirmDeg[k].isFinite(), "corZfirmDeg[$k] must be finite")
-			val a = abs(resNan.corObsDeg[k])
-			if (a > maxAbsObs) maxAbsObs = a
-			if (a > 0.05) nonZeroCount++
-		}
-		assertTrue(nonZeroCount >= 7, "L_HAND NaN must NOT cause TinyOri to zero all 9 slots (nonZero=$nonZeroCount)")
-		assertTrue(maxAbsObs > 1.0, "Expected non-trivial TinyOri output with L_HAND sanitized, got maxAbs=$maxAbsObs deg")
-		assertTrue(resNan.roomSigDeg < 90.0, "Sanitized TinyOri roomSigDeg must stay informative (< 90 deg), got ${resNan.roomSigDeg}")
-
-		// Also verify updateFromSkeleton sanitizes NaN L_HAND tracker pose without rejecting the 5 Hz push
+		// Also verify ingestPreHeadingFromSkeleton ignores NaN L_HAND tracker pose without rejecting the 5 Hz push
 		val positions = listOf(
 			TrackerPosition.HEAD,
 			TrackerPosition.HIP,
@@ -1270,9 +1219,9 @@ class LivePerArmControllerTrackingTest {
 			tMap[TrackerPosition.LEFT_HAND]!!.position = nanVec
 			tMap[TrackerPosition.LEFT_HAND]!!.setRotation(nanQuat)
 			ahSkel.ingestPreHeadingFromSkeleton(skel, nowNs)
-			assertEquals(1, ahSkel.getRing5CountForTest(), "ingestPreHeadingFromSkeleton must sanitize L_HAND NaN and push 5 Hz frame")
-			val vSkel = ringVFld.get(ahSkel) as FloatArray
-			for (j in 0 until 21) assertTrue(vSkel[j].isFinite(), "updateFromSkeleton ringV5[$j] must be finite")
+			assertEquals(1, ahSkel.getRing5CountForTest(), "ingestPreHeadingFromSkeleton must ignore L_HAND NaN and push 5 Hz frame")
+			val gSkel = ahSkel.getRingGaze5CopyForTest()
+			for (j in 0 until 8) assertTrue(gSkel[j].isFinite(), "ingestPreHeadingFromSkeleton ringGaze5[$j] must be finite")
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}

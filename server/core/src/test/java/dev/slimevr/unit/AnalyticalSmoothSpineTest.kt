@@ -3,7 +3,6 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
@@ -1430,25 +1429,15 @@ class AnalyticalSmoothSpineTest {
 			assertEquals(0.0, resC.corObsDeg[k], 0.0)
 		}
 
-		// Case D: EdgeLocalVeto protects child behind broken spine edge (e.g., R_SHIN=6 on 032604!)
-		val oriPull = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 14.0, 0.0, 0.0),
-			corZfirmDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 14.0, 0.0, 0.0),
-			maskZfirm = booleanArrayOf(false, false, false, false, false, false, true, false, false),
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val edgeOpp = BooleanArray(9).apply { this[6] = true }
-		val fusedVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		// Case D: Pure-physics arbiter holds 0.0 on unobservable child behind broken spine edge (e.g., R_SHIN=6 on 032604!)
+		val fusedVeto = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = resB,
-			ori = oriPull,
 			upFrac = 0.95,
 			calAcRms = 0.55,
 			tstAcRms = 0.55,
 			calLocked = true,
-			edgeLocalOppose = edgeOpp,
 		)
-		assertEquals(0.0, fusedVeto.fusSafeDeg[6], 0.0, "EdgeLocalVeto must block TinyOri false pull behind broken spine edge")
+		assertEquals(0.0, fusedVeto.fusSafeDeg[6], 0.0, "Pure-physics arbiter must hold 0.0 behind broken spine edge")
 	}
 
 	@Test
@@ -1456,9 +1445,16 @@ class AnalyticalSmoothSpineTest {
 		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
 		val q9 = Array(9) { Quaternion.IDENTITY }
+		val aZero = DoubleArray(27)
+		val rEye = DoubleArray(81) { i ->
+			val r = i % 9
+			if (r == 0 || r == 4 || r == 8) 1.0 else 0.0
+		}
+		val pStand = doubleArrayOf(0.0, 1.65, 0.0)
 
-		// Feed 105 stationary upright 5 Hz frames (>= MIN_5HZ_FRAMES=100) so stationary skip is eligible
-		for (i in 0 until 105) {
+		// Feed 525 stationary upright 25 Hz ticks (= 105 5 Hz frames, >= MIN_25HZ_WARM_FRAMES=25)
+		for (i in 0 until 525) {
+			strap.stepDirect(0.04, aZero, rEye, pStand)
 			ah.ingestDirect5HzAnd25Hz(
 				qImu9 = q9,
 				pHmd = Vector3(0f, 1.65f, 0f),
@@ -1467,9 +1463,9 @@ class AnalyticalSmoothSpineTest {
 				qLHand = Quaternion.IDENTITY,
 				pRHand = Vector3(0.2f, 1.1f, 0f),
 				qRHand = Quaternion.IDENTITY,
-				push5Hz = true,
-				push25Hz = false,
-				dtS = 0.2,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = 0.04,
 			)
 		}
 		// Run one real cycle to set hasEvaluatedSinceReset = true and clear motionSinceLastInfer = false
@@ -1587,9 +1583,9 @@ class AnalyticalSmoothSpineTest {
 		skel9.ikHeadingManager.updateConfigPatch(autoHeadingEnabled = false)
 		assertFalse(skel9.ikHeadingManager.shouldPauseStockStayAligned())
 
-		// 4. 9-tracker setup with UNAVAILABLE weights (net == null) -> NOT operational!
-		val ahNoNet = AutoHeadingRecovery(OnlineTrackerPositionEstimator(), net = null)
-		assertFalse(ahNoNet.isOperational(skel9), "P3: AutoHeading with net=null must NOT report operational")
+		// 4. Pure-physics AutoHeading has zero external weight dependency and reports operational on 9T!
+		val ahPure = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		assertTrue(ahPure.isOperational(skel9), "P3: Pure-physics AutoHeading must report operational on 9T")
 	}
 
 	@Test
@@ -1977,7 +1973,7 @@ class AnalyticalSmoothSpineTest {
 		assertEquals(0.0, res6.corObsDeg[7], 0.0)
 		assertEquals(0.0, res6.corObsDeg[8], 0.0)
 
-		// 4. Manager 2's 1-line `agree <= 8.0` sideways-look fix: when oriMzf==false AND |ka|<3.2, fuse MUST output 0.0000 deg!
+		// 4. Pure-physics deadband: when |corObsDeg|=1.5 (<3.2), arbiter MUST output exact 0.0000 deg!
 		val svfSideways = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { 1.5 },
 			maskObs = BooleanArray(9) { true },
@@ -1986,17 +1982,10 @@ class AnalyticalSmoothSpineTest {
 			uprightFrac = 0.96,
 			meanEdgeR = 0.95,
 			tstAcRms = 0.55,
+			graphSolved = true,
 		)
-		val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 5.0 },
-			corZfirmDeg = DoubleArray(9) { 0.0 },
-			maskZfirm = BooleanArray(9) { false },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val fusedSideways = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedSideways = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfSideways,
-			ori = oriSideways,
 			upFrac = 0.96,
 			calAcRms = 0.55,
 			tstAcRms = 0.55,
@@ -2007,7 +1996,7 @@ class AnalyticalSmoothSpineTest {
 				0.0,
 				fusedSideways.fusSafeDeg[k],
 				0.0,
-				"agree<=8 sideways-look fix: |ka|=1.5 (<3.2) with !oriMzf must output exact 0.0000 deg on IMU $k!",
+				"Pure-physics deadband: |corObsDeg|=1.5 (<3.2) must output exact 0.0000 deg on IMU $k!",
 			)
 		}
 

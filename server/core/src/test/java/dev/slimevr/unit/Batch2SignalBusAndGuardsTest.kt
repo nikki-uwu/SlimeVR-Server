@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkDefaults
+import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.K9Crit2Bank
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
@@ -1068,5 +1069,288 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		}
 		assertFalse(ps.hmdMovedRecently, "Stationary post-gap ticks must not pulse hmdMovedRecently")
 		assertEquals(yBeforeGap, ps.yStandM, 0.0, "Stationary post-gap HMD-on-table must not drift yStandM")
+	}
+
+	/**
+	 * Invariant (Tier A acyclic off-head): PostureAndStandingState detects HMD-on-desk natively via
+	 * FrontEndSignalBus with zero AutoHeadingRecovery dependency, preserves hysteresis across 24 fresh
+	 * on-head 5 Hz ticks, clears once the on-head window matures, and flushes all off-head state and
+	 * accumulators immediately when dtS > 0.5 s.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
+	@Test
+	fun postureStateDetectsHmdOffHeadNativelyViaBusAndFlushesOnLargeDtGap() {
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState()
+		val dt = 0.005
+		val aW = DoubleArray(27)
+		val rAdj = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
+		val ages = DoubleArray(9)
+		val pTable = doubleArrayOf(0.0, 0.85, 0.0)
+		val qId = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+		val w = 2.0 * PI * 1.2
+
+		for (k in 0 until 1400) {
+			val t = k * dt
+			aW[2 * 3 + 0] = 1.5 * sin(w * t)
+			aW[2 * 3 + 1] = 1.2 * cos(w * t)
+			val qCh = eulerYzxDeg(0.0, 25.0 * sin(w * t), 0.0)
+			IkMath.quatToMat3(qCh, rAdj, 2 * 9)
+			bus.stepDirect(
+				dt = if (k > 0) dt else 0.0,
+				aWorld9x3 = aW,
+				rAdj9x9 = rAdj,
+				pHmd3 = pTable,
+				qHmd4 = qId,
+				hmdFreshIn = true,
+				ageMs9 = ages,
+				hmdAgeMsIn = 0.0,
+			)
+			ps.stepFromRAdjAndBus(
+				dtS = dt,
+				phX = 0.0,
+				phY = 0.85,
+				phZ = 0.0,
+				hasQHmd = true,
+				qhX = 0.0,
+				qhY = 0.0,
+				qhZ = 0.0,
+				qhW = 1.0,
+				hmdAgeOk = true,
+				rAdj81 = rAdj,
+				hasWaist = true,
+				sharedBus = bus,
+			)
+		}
+		assertTrue(ps.hmdOffHead, "PostureAndStandingState must detect HMD-on-desk natively via FrontEndSignalBus")
+		assertTrue(ps.getOh5HzWForTest() > 0, "5 Hz off-head write cursor must advance")
+		assertTrue(ps.getOh25HzWForTest() > 0, "25 Hz off-head write cursor must advance")
+
+		// Gap dtS > 0.5 s must flush off-head accumulators, cursors, and latched flag
+		val flushed = ps.stepOffHead(
+			dtS = 0.60,
+			phX = 0.0,
+			phY = 0.85,
+			phZ = 0.0,
+			hasQHmd = true,
+			qhX = 0.0,
+			qhY = 0.0,
+			qhZ = 0.0,
+			qhW = 1.0,
+			hmdAgeOk = true,
+			rAdj81 = rAdj,
+			aF27 = bus.aF,
+			ahF3 = bus.ahF,
+			chUsable = bus.slotUsable[2],
+			hmdUsable = bus.hmdSvfUsable,
+		)
+		assertFalse(flushed, "dtS > 0.5 s must return false")
+		assertFalse(ps.hmdOffHead, "dtS > 0.5 s must clear hmdOffHead")
+		assertEquals(0, ps.getOh5HzWForTest(), "dtS > 0.5 s must reset oh5HzW")
+		assertEquals(0, ps.getOh25HzWForTest(), "dtS > 0.5 s must reset oh25HzW")
+		assertEquals(0.0, ps.getOh5HzAccSForTest(), 0.0, "dtS > 0.5 s must reset oh5HzAccS")
+		assertEquals(0.0, ps.getOh25HzAccSForTest(), 0.0, "dtS > 0.5 s must reset oh25HzAccS")
+	}
+
+	/**
+	 * Invariant (Tier A acyclic consumers): With AutoHeadingRecovery disabled, PostureAndStandingState
+	 * detects HMD-on-desk natively and propagates hmdOffHead acyclically to OTPE, AnalyticalSmoothSpine,
+	 * OnlineMountingEstimator (including syncCouplingFromModules with autoHeading == null), and LegTweaks.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
+	@Test
+	fun acyclicOffHeadPropagatesToAllConsumersWithAutoHeadingDisabled() {
+		// 1. Direct OnlineMountingEstimator.syncCouplingFromModules with autoHeading == null
+		val psDirect = PostureAndStandingState()
+		psDirect.stepDirect(0.005, 0.0, 1.60, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, true)
+		assertTrue(psDirect.stepSeq > 0L && psDirect.hmdOffHead)
+		val omDirect = OnlineMountingEstimator()
+		omDirect.syncCouplingFromModules(null, null, null, sharedPosture = psDirect)
+		assertTrue(omDirect.getAhOffHeadForTest(), "OME must propagate ps.hmdOffHead when autoHeading == null")
+		psDirect.setHmdOffHead(false)
+		omDirect.syncCouplingFromModules(null, null, null, sharedPosture = psDirect)
+		assertFalse(omDirect.getAhOffHeadForTest(), "OME must clear ahOffHead when ps.hmdOffHead clears")
+
+		// 2. Live coupled IkHeadingManager with autoHeading.enabled == false
+		val rig = make9TrackerRig()
+		val skel = makeSkeleton(rig.values.toList())
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.onFullReset()
+			mgr.autoHeading.setEnabledState(false)
+			mgr.trackerPositionEstimator.enabled = true
+			mgr.onlineMounting.enabled = true
+			mgr.analyticalSpine.enabled = true
+			assertFalse(mgr.autoHeading.enabled, "AutoHeadingRecovery must be disabled for acyclic test")
+
+			val head = rig[TrackerPosition.HEAD]!!
+			var nowNs = 15_000_000_000L
+			val dt = 0.02
+			val dtNs = 20_000_000L
+
+			// Establish standing baseline (3.0 s)
+			for (k in 0 until 150) {
+				nowNs += dtNs
+				val t = k * dt
+				head.position = Vector3((0.02 * sin(2.0 * t)).toFloat(), 1.65f, 0f)
+				head.setRotation(yawQuatDeg(3.0 * sin(2.0 * t)))
+				setLastDataTickNs(head, nowNs)
+				for ((pos, tr) in rig) {
+					if (pos == TrackerPosition.HEAD) continue
+					tr.setRotation(Quaternion.IDENTITY)
+					tr.setAcceleration(Vector3.NULL)
+					setLastDataTickNs(tr, nowNs)
+				}
+				mgr.preUpdatePose(nowNs)
+				mgr.applySpineIk(nowNs)
+			}
+			assertFalse(mgr.postureState.hmdOffHead, "On-head baseline must keep hmdOffHead == false")
+
+			// Place HMD statically on desk at 0.85 m while body rotates and accelerates (16.5 s)
+			val pTable = Vector3(0.3f, 0.85f, -0.5f)
+			for (k in 0 until 825) {
+				nowNs += dtNs
+				val t = k * dt
+				head.position = pTable
+				head.setRotation(Quaternion.IDENTITY)
+				setLastDataTickNs(head, nowNs)
+				val qBody = yawQuatDeg(25.0 * sin(1.8 * t))
+				for ((pos, tr) in rig) {
+					if (pos == TrackerPosition.HEAD) continue
+					tr.setRotation(qBody)
+					if (pos == TrackerPosition.CHEST) {
+						tr.setAcceleration(Vector3((1.2 * sin(4.5 * t)).toFloat(), 0f, 0f))
+					} else {
+						tr.setAcceleration(Vector3.NULL)
+					}
+					setLastDataTickNs(tr, nowNs)
+				}
+				mgr.preUpdatePose(nowNs)
+				mgr.applySpineIk(nowNs)
+			}
+
+			assertTrue(mgr.postureState.hmdOffHead, "PostureAndStandingState must latch hmdOffHead with AHR disabled")
+			assertTrue(mgr.trackerPositionEstimator.getExternalHmdOffHeadForTest(), "OTPE must see hmdOffHead with AHR disabled")
+			assertTrue(mgr.onlineMounting.getAhOffHeadForTest(), "OME must see hmdOffHead with AHR disabled")
+			assertTrue(mgr.analyticalSpine.getCachedAhOffHeadForTest(), "AnalyticalSmoothSpine must see hmdOffHead with AHR disabled")
+			assertTrue(mgr.postureState.yStandM >= 1.55, "yStandM must not drift to desk height when AHR disabled")
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (Live Bug #1): OTPE stepDirectGuarded preserves real extHmdOffHead and extE0Disturbed
+	 * flags and latches e0DisturbCooldownS > 0.0 when disturbed.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
+	@Test
+	fun liveBug1OtpeStepDirectGuardedPreservesExtFlagsAndLatchesE0Cooldown() {
+		val otpe = OnlineTrackerPositionEstimator()
+		otpe.enabled = true
+		val a27 = DoubleArray(27)
+		val r81 = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
+		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
+		val ages = DoubleArray(9)
+		for (k in 0 until 350) {
+			otpe.stepDirectGuarded(
+				dt = 0.005,
+				aWorld9x3 = a27,
+				rAdj9x9 = r81,
+				pHmd3 = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				hmdAgeMs = 0.0,
+				ageMs9 = ages,
+				extHmdOffHead = true,
+				extE0Disturbed = true,
+			)
+		}
+		assertTrue(otpe.getExternalHmdOffHeadForTest(), "stepDirectGuarded must preserve extHmdOffHead = true")
+		assertTrue(otpe.getExternalE0DisturbedForTest(), "stepDirectGuarded must preserve extE0Disturbed = true")
+		assertTrue(otpe.getE0DisturbCooldownSForTest() > 0.0, "stepDirectGuarded must latch e0DisturbCooldownS > 0.0")
+	}
+
+	/**
+	 * Invariant (Live Bug #2): On a 6T skeleton (no separate WAIST tracker), a HIP (slot 0) accel-polarity
+	 * state change in IkHeadingManager resets BOTH slot 0 AND mirrored slot 1 on FrontEndSignalBus.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
+	@Test
+	fun liveBug2SixTPolarityChangeResetsBothSlot0AndMirroredSlot1OnBus() {
+		val trackers6T = listOf(
+			makeHmd(0),
+			makePhysicalImu(1, TrackerPosition.HIP),
+			makePhysicalImu(2, TrackerPosition.CHEST),
+			makePhysicalImu(3, TrackerPosition.LEFT_UPPER_LEG),
+			makePhysicalImu(4, TrackerPosition.RIGHT_UPPER_LEG),
+			makePhysicalImu(5, TrackerPosition.LEFT_LOWER_LEG),
+			makePhysicalImu(6, TrackerPosition.RIGHT_LOWER_LEG),
+		)
+		val skel = makeSkeleton(trackers6T)
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.frontEndBus.slotUsable[0] = true
+			mgr.frontEndBus.slotUsable[1] = true
+			mgr.frontEndBus.slotUsable[2] = true
+			mgr.onAccelPolarityStateChanged(1 shl 0)
+			assertFalse(mgr.frontEndBus.slotUsable[0], "Slot 0 must be reset on HIP polarity change")
+			assertFalse(mgr.frontEndBus.slotUsable[1], "Mirrored slot 1 must also be reset on 6T HIP polarity change")
+			assertTrue(mgr.frontEndBus.slotUsable[2], "Unrelated CHEST slot 2 must remain intact")
+		} finally {
+			mgr.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (PR Review P2): Calling IkHeadingManager.applyConfigToModules with sharkEnabled=true
+	 * and all 4 pre-pose modules disabled resets frontEndBus continuity and postureState
+	 * (stepSeq == 0L, hmdOffHead == false) so LegTweaks and AnalyticalSmoothSpine never consume
+	 * stale frozen posture state.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU core, < 128 MB RAM.
+	 */
+	@Test
+	fun applyConfigDisablingAllFourPrePoseModulesWithSharkOnResetsPostureState() {
+		val rig = make9TrackerRig()
+		val skel = makeSkeleton(rig.values.toList())
+		val mgr = skel.ikHeadingManager
+		try {
+			mgr.onFullReset()
+			var nowNs = 20_000_000_000L
+			val head = rig[TrackerPosition.HEAD]!!
+			for (k in 0 until 10) {
+				nowNs += 5_000_000L
+				head.position = Vector3((0.01 * sin(k * 0.2)).toFloat(), 1.65f, 0f)
+				head.setRotation(Quaternion.IDENTITY)
+				setLastDataTickNs(head, nowNs)
+				for ((pos, tr) in rig) {
+					if (pos == TrackerPosition.HEAD) continue
+					tr.setRotation(Quaternion.IDENTITY)
+					tr.setAcceleration(Vector3.NULL)
+					setLastDataTickNs(tr, nowNs)
+				}
+				mgr.preUpdatePose(nowNs)
+			}
+			mgr.postureState.setHmdOffHead(true)
+			assertTrue(mgr.postureState.stepSeq > 0L, "Expected non-zero postureState.stepSeq before disable")
+			assertTrue(mgr.postureState.hmdOffHead, "Expected hmdOffHead == true before disable")
+			assertTrue(mgr.frontEndBus.stepSeq > 0L, "Expected non-zero frontEndBus.stepSeq before disable")
+
+			mgr.applyConfigToModules(
+				IkHeadingConfig(
+					sharkEnabled = true,
+					autoHeadingEnabled = false,
+					strapAdaptationEnabled = false,
+					onlineMountingEnabled = false,
+					poseDisagreementGuardEnabled = false,
+				),
+			)
+
+			assertEquals(0L, mgr.postureState.stepSeq, "postureState.stepSeq must reset to 0L when all 4 pre-pose modules are disabled")
+			assertFalse(mgr.postureState.hmdOffHead, "postureState.hmdOffHead must reset to false")
+			assertEquals(0L, mgr.frontEndBus.stepSeq, "frontEndBus.stepSeq must reset to 0L")
+		} finally {
+			mgr.shutdown()
+		}
 	}
 }

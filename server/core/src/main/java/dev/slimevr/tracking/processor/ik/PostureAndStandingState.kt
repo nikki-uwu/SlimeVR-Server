@@ -4,6 +4,7 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import io.github.axisangles.ktmath.Quaternion
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -37,6 +38,10 @@ class PostureAndStandingState {
 		const val Y_STEP_DWELL_S = 2.5
 		const val Y_STEP_MIN_MOVES = 2
 		const val VERY_UPRIGHT_THRESH = 0.93
+		const val OH_5HZ_CAP = 75
+		const val OH_25HZ_CAP = 375
+		const val OH_5HZ_DT_S = 0.195
+		const val OH_25HZ_DT_S = 0.039
 
 		@JvmStatic
 		fun smoothstep(t: Double): Double {
@@ -110,6 +115,8 @@ class PostureAndStandingState {
 		private set
 	var hmdMovedRecently: Boolean = false
 		private set
+
+	@Volatile
 	var hmdOffHead: Boolean = false
 		private set
 
@@ -152,6 +159,24 @@ class PostureAndStandingState {
 	// Scratch rotation matrices for knee cosine (0 allocations)
 	private val rScratch = DoubleArray(9 * 4)
 
+	// Native 0-alloc off-head ring buffers (5 Hz pose + 25 Hz bus SVF4 -> 1 Hz evaluator)
+	private val oh5HzP = DoubleArray(OH_5HZ_CAP * 3)
+	private val oh5HzQh = DoubleArray(OH_5HZ_CAP * 4)
+	private val oh5HzRb = DoubleArray(OH_5HZ_CAP * 4 * 9)
+	private val oh25HzA2 = DoubleArray(OH_25HZ_CAP * 2)
+	private var oh5HzAccS: Double = 0.0
+	private var oh25HzAccS: Double = 0.0
+	private var oh5HzW: Int = 0
+	private var oh25HzW: Int = 0
+
+	internal fun getOh5HzWForTest(): Int = oh5HzW
+
+	internal fun getOh25HzWForTest(): Int = oh25HzW
+
+	internal fun getOh5HzAccSForTest(): Double = oh5HzAccS
+
+	internal fun getOh25HzAccSForTest(): Double = oh25HzAccS
+
 	fun setExpectedEyeHeightM(eyeHM: Double) {
 		if (eyeHM.isFinite() && eyeHM > 0.5) {
 			expectedEyeHM = eyeHM.coerceIn(1.10, 2.20)
@@ -175,7 +200,12 @@ class PostureAndStandingState {
 		hasHmdVelAnchor = false
 		hmdSpdLatest = 0.0
 		hmdRotDegSLatest = 0.0
+		oh5HzAccS = 0.0
+		oh25HzAccS = 0.0
+		oh5HzW = 0
+		oh25HzW = 0
 		hmdLive = false
+		hmdOffHead = false
 		resetYStepCandidate()
 	}
 
@@ -217,12 +247,12 @@ class PostureAndStandingState {
 	fun updateFromSkeleton(
 		skeleton: HumanSkeleton,
 		nowNs: Long = System.nanoTime(),
-		hmdOffHeadIn: Boolean = hmdOffHead,
+		hmdOffHeadIn: Boolean? = null,
 		sharedBus: FrontEndSignalBus? = null,
 	): Boolean {
 		if (skeleton.getPauseTracking()) return false
 		setExpectedEyeHeightM(expectedEyeHeightFromSkeleton(skeleton))
-		hmdOffHead = hmdOffHeadIn
+		var offH = hmdOffHeadIn ?: hmdOffHead
 
 		val dt = if (lastTickNs == 0L) {
 			lastTickNs = nowNs
@@ -343,6 +373,26 @@ class PostureAndStandingState {
 			cosKnee = computeMeanCosKneeFromTrackers(lTh, rTh, lSh, rSh)
 		}
 
+		if (hmdOffHeadIn == null && useBusR) {
+			offH = stepOffHead(
+				dtS = dt,
+				phX = phX,
+				phY = phY,
+				phZ = phZ,
+				hasQHmd = hasQHmd,
+				qhX = qhX,
+				qhY = qhY,
+				qhZ = qhZ,
+				qhW = qhW,
+				hmdAgeOk = hmdAgeOk,
+				rAdj81 = sharedBus.rAdjLatest,
+				aF27 = sharedBus.aF,
+				ahF3 = sharedBus.ahF,
+				chUsable = sharedBus.slotUsable[2],
+				hmdUsable = sharedBus.hmdSvfUsable,
+			)
+		}
+
 		stepDirect(
 			dtS = dt,
 			phX = phX,
@@ -362,9 +412,257 @@ class PostureAndStandingState {
 			rLshY = rLshY,
 			rRshY = rRshY,
 			meanCosKneeIn = cosKnee,
-			hmdOffHeadIn = hmdOffHeadIn,
+			hmdOffHeadIn = offH,
 		)
 		return true
+	}
+
+	private fun rot3AngDeg(buf: DoubleArray, offA: Int, offB: Int): Double {
+		var tr = 0.0
+		for (m in 0 until 9) {
+			tr += buf[offA + m] * buf[offB + m]
+		}
+		val c = (0.5 * (tr - 1.0)).coerceIn(-1.0, 1.0)
+		return acos(c) * IkDefaults.RAD_TO_DEG
+	}
+
+	/**
+	 * Native acyclic front-end HMD off-head detector (5 Hz pose + 25 Hz bus SVF4 -> 1 Hz eval).
+	 * Strictly 0 B/tick heap allocations and flushed automatically when `dtS > 0.5 s` or non-finite.
+	 */
+	fun stepOffHead(
+		dtS: Double,
+		phX: Double,
+		phY: Double,
+		phZ: Double,
+		hasQHmd: Boolean,
+		qhX: Double,
+		qhY: Double,
+		qhZ: Double,
+		qhW: Double,
+		hmdAgeOk: Boolean,
+		rAdj81: DoubleArray,
+		aF27: DoubleArray,
+		ahF3: DoubleArray,
+		chUsable: Boolean,
+		hmdUsable: Boolean,
+	): Boolean {
+		if (!dtS.isFinite() || dtS < 0.0 || dtS > 0.5) {
+			oh5HzAccS = 0.0
+			oh25HzAccS = 0.0
+			oh5HzW = 0
+			oh25HzW = 0
+			hmdOffHead = false
+			return false
+		}
+		val dt = dtS.coerceIn(0.0, 0.5)
+		oh5HzAccS += dt
+		oh25HzAccS += dt
+
+		if (chUsable && hmdUsable) {
+			val w25 = oh25HzW
+			if (w25 == 0 || oh25HzAccS >= OH_25HZ_DT_S) {
+				val cx = aF27[6]
+				val cy = aF27[7]
+				val cz = aF27[8]
+				val hx = ahF3[0]
+				val hy = ahF3[1]
+				val hz = ahF3[2]
+				if ((cx + cy + cz + hx + hy + hz).isFinite()) {
+					oh25HzAccS = 0.0
+					val sl25 = w25 % OH_25HZ_CAP
+					oh25HzA2[sl25 * 2 + 0] = cx * cx + cy * cy + cz * cz
+					oh25HzA2[sl25 * 2 + 1] = hx * hx + hy * hy + hz * hz
+					oh25HzW = w25 + 1
+				}
+			}
+		}
+
+		val qn2 = qhX * qhX + qhY * qhY + qhZ * qhZ + qhW * qhW
+		val hmdOk = hmdAgeOk &&
+			hasQHmd &&
+			(phX + phY + phZ + qhX + qhY + qhZ + qhW).isFinite() &&
+			qn2.isFinite() &&
+			qn2 > 1e-12
+		if (hmdOk) {
+			val w5 = oh5HzW
+			if (w5 == 0 || oh5HzAccS >= OH_5HZ_DT_S) {
+				var rOk = true
+				for (bi in 0 until 4) {
+					val slB = if (bi == 0) 0 else (bi + 1)
+					val ro = slB * 9
+					var s2 = 0.0
+					for (m in 0 until 9) {
+						val v = rAdj81[ro + m]
+						if (!v.isFinite()) {
+							rOk = false
+							break
+						}
+						s2 += v * v
+					}
+					if (!rOk || s2 < 1.0) {
+						rOk = false
+						break
+					}
+				}
+				if (rOk) {
+					oh5HzAccS = 0.0
+					val sl5 = w5 % OH_5HZ_CAP
+					val pOff = sl5 * 3
+					oh5HzP[pOff + 0] = phX
+					oh5HzP[pOff + 1] = phY
+					oh5HzP[pOff + 2] = phZ
+					val invQ = 1.0 / sqrt(qn2)
+					val qOff = sl5 * 4
+					oh5HzQh[qOff + 0] = qhX * invQ
+					oh5HzQh[qOff + 1] = qhY * invQ
+					oh5HzQh[qOff + 2] = qhZ * invQ
+					oh5HzQh[qOff + 3] = qhW * invQ
+					for (bi in 0 until 4) {
+						val slB = if (bi == 0) 0 else (bi + 1)
+						val ro = slB * 9
+						val dst = (sl5 * 4 + bi) * 9
+						for (m in 0 until 9) {
+							oh5HzRb[dst + m] = rAdj81[ro + m]
+						}
+					}
+					val w5Next = w5 + 1
+					oh5HzW = w5Next
+					if (w5Next >= 25 && (w5Next % 5) == 0) {
+						val n5 = if (w5Next < OH_5HZ_CAP) w5Next else OH_5HZ_CAP
+						val r0 = (w5Next - n5) % OH_5HZ_CAP
+						val p0Off = r0 * 3
+						val px0 = oh5HzP[p0Off + 0]
+						val py0 = oh5HzP[p0Off + 1]
+						val pz0 = oh5HzP[p0Off + 2]
+						val q0Off = r0 * 4
+						val qh0x = oh5HzQh[q0Off + 0]
+						val qh0y = oh5HzQh[q0Off + 1]
+						val qh0z = oh5HzQh[q0Off + 2]
+						val qh0w = oh5HzQh[q0Off + 3]
+						var hd = 0.0
+						var hr = 0.0
+						var br = 0.0
+						for (i in 1 until n5) {
+							var r = r0 + i
+							if (r >= OH_5HZ_CAP) r -= OH_5HZ_CAP
+							val prOff = r * 3
+							val dx = oh5HzP[prOff + 0] - px0
+							val dy = oh5HzP[prOff + 1] - py0
+							val dz = oh5HzP[prOff + 2] - pz0
+							val dH = sqrt(dx * dx + dy * dy + dz * dz)
+							if (dH > hd) hd = dH
+							val qrOff = r * 4
+							val aH = IkMath.quatAngleDeg(
+								qh0x,
+								qh0y,
+								qh0z,
+								qh0w,
+								oh5HzQh[qrOff + 0],
+								oh5HzQh[qrOff + 1],
+								oh5HzQh[qrOff + 2],
+								oh5HzQh[qrOff + 3],
+							)
+							if (aH > hr) hr = aH
+							for (bi in 0 until 4) {
+								val aB = rot3AngDeg(oh5HzRb, (r0 * 4 + bi) * 9, (r * 4 + bi) * 9)
+								if (aB > br) br = aB
+							}
+						}
+						val w25Tot = oh25HzW
+						val n25 = if (w25Tot < OH_25HZ_CAP) w25Tot else OH_25HZ_CAP
+						val cRms: Double
+						val aRms: Double
+						if (n25 >= 25) {
+							val s25 = (w25Tot - n25) % OH_25HZ_CAP
+							var scSq = 0.0
+							var saSq = 0.0
+							for (j in 0 until n25) {
+								var rj = s25 + j
+								if (rj >= OH_25HZ_CAP) rj -= OH_25HZ_CAP
+								scSq += oh25HzA2[rj * 2 + 0]
+								saSq += oh25HzA2[rj * 2 + 1]
+							}
+							cRms = sqrt(scSq / n25.toDouble())
+							aRms = sqrt(saSq / n25.toDouble())
+						} else {
+							cRms = 0.0
+							aRms = 0.0
+						}
+						hmdOffHead = (hd < 0.03 && hr < 2.0 && (cRms >= 0.18 || br > 12.0)) ||
+							(n25 >= 25 && cRms >= 0.25 && aRms < 0.04)
+					}
+				}
+			}
+		}
+		return hmdOffHead
+	}
+
+	/**
+	 * Deterministic acyclic direct step reading body `rAdj81` and `FrontEndSignalBus` SVF4 outputs.
+	 */
+	fun stepFromRAdjAndBus(
+		dtS: Double,
+		phX: Double,
+		phY: Double,
+		phZ: Double,
+		hasQHmd: Boolean,
+		qhX: Double,
+		qhY: Double,
+		qhZ: Double,
+		qhW: Double,
+		hmdAgeOk: Boolean,
+		rAdj81: DoubleArray,
+		hasWaist: Boolean,
+		sharedBus: FrontEndSignalBus,
+	) {
+		val offH = stepOffHead(
+			dtS = dtS,
+			phX = phX,
+			phY = phY,
+			phZ = phZ,
+			hasQHmd = hasQHmd,
+			qhX = qhX,
+			qhY = qhY,
+			qhZ = qhZ,
+			qhW = qhW,
+			hmdAgeOk = hmdAgeOk,
+			rAdj81 = rAdj81,
+			aF27 = sharedBus.aF,
+			ahF3 = sharedBus.ahF,
+			chUsable = sharedBus.slotUsable[2],
+			hmdUsable = sharedBus.hmdSvfUsable,
+		)
+		val rHipY = rAdj81[4]
+		val rWaistY = if (hasWaist) rAdj81[13] else rHipY
+		val rChY = rAdj81[22]
+		val rLthY = rAdj81[31]
+		val rRthY = rAdj81[40]
+		val rLshY = rAdj81[49]
+		val rRshY = rAdj81[58]
+		val cosL = rAdj81[28] * rAdj81[46] + rAdj81[31] * rAdj81[49] + rAdj81[34] * rAdj81[52]
+		val cosR = rAdj81[37] * rAdj81[55] + rAdj81[40] * rAdj81[58] + rAdj81[43] * rAdj81[61]
+		stepDirect(
+			dtS = dtS,
+			phX = phX,
+			phY = phY,
+			phZ = phZ,
+			hasQHmd = hasQHmd,
+			qhX = qhX,
+			qhY = qhY,
+			qhZ = qhZ,
+			qhW = qhW,
+			hmdAgeOk = hmdAgeOk,
+			rHipY = rHipY,
+			rWaistY = rWaistY,
+			rChY = rChY,
+			rLthY = rLthY,
+			rRthY = rRthY,
+			rLshY = rLshY,
+			rRshY = rRshY,
+			meanCosKneeIn = 0.5 * (cosL + cosR),
+			hmdOffHeadIn = offH,
+		)
 	}
 
 	private fun computeMeanCosKneeFromTrackers(

@@ -9,10 +9,13 @@ import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.BlindTrackerAutoId
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.IkDefaults
+import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.Topology
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.processor.skeleton.LegTweaksBuffer
@@ -93,6 +96,8 @@ class FloorRobustnessTest {
 	)
 
 	private class LiveHarness(
+		val bus: FrontEndSignalBus,
+		val ps: PostureAndStandingState,
 		val est: OnlineTrackerPositionEstimator,
 		val ome: OnlineMountingEstimator,
 		val ah: AutoHeadingRecovery,
@@ -106,6 +111,10 @@ class FloorRobustnessTest {
 	companion object {
 		private const val DEG_TO_RAD = PI / 180.0
 		private const val RAD_TO_DEG = 180.0 / PI
+
+		private val AH_LAST_OFF_HEAD_FIELD = AutoHeadingRecovery::class.java
+			.getDeclaredField("lastHmdOffHead")
+			.apply { isAccessible = true }
 
 		// Heights in HEIGHT_OFFSETS sum to exact 1.65 m standing HMD eye height
 		private val STAND_165_OFFSETS = mapOf(
@@ -622,6 +631,10 @@ class FloorRobustnessTest {
 
 	private fun createLiveHarness(): LiveHarness {
 		val legRig = makeLegRig()
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState().apply {
+			setExpectedEyeHeightM(1.65)
+		}
 		val est = OnlineTrackerPositionEstimator().apply {
 			setNominalPriors(
 				0.21,
@@ -640,7 +653,7 @@ class FloorRobustnessTest {
 		val ome = OnlineMountingEstimator()
 		val ah = AutoHeadingRecovery(est).apply { setSeatedDriftEnabledState(false) }
 		val spine = AnalyticalSmoothSpine(skeleton = null)
-		return LiveHarness(est, ome, ah, spine, legRig)
+		return LiveHarness(bus, ps, est, ome, ah, spine, legRig)
 	}
 
 	private fun stepFiveModules(
@@ -654,6 +667,8 @@ class FloorRobustnessTest {
 		val aWorld27 = DoubleArray(27)
 		val rAdj81 = DoubleArray(81)
 		val pHmd3 = DoubleArray(3)
+		val qHmd4 = DoubleArray(4)
+		val ages9 = DoubleArray(9)
 		val hmdPosF = FloatArray(3)
 		val hmdRotF = FloatArray(4)
 		val bodyRots9 = FloatArray(36)
@@ -699,7 +714,44 @@ class FloorRobustnessTest {
 			}
 			for (k in 0 until 7) qImu7[k] = pose.qImu9[k]
 
-			h.est.stepDirectGuarded(dt, aWorld27, rAdj81, pHmd3, qh, hmdAgeMs = 0.0)
+			qHmd4[0] = qh.x.toDouble()
+			qHmd4[1] = qh.y.toDouble()
+			qHmd4[2] = qh.z.toDouble()
+			qHmd4[3] = qh.w.toDouble()
+			h.bus.stepDirect(
+				dt = if (h.tLiveSec == 0.0 && step == 0) 0.0 else dt,
+				aWorld9x3 = aWorld27,
+				rAdj9x9 = rAdj81,
+				pHmd3 = pHmd3,
+				qHmd4 = qHmd4,
+				hmdFreshIn = true,
+				ageMs9 = ages9,
+				hmdAgeMsIn = 0.0,
+			)
+			h.ps.stepFromRAdjAndBus(
+				dtS = dt,
+				phX = pHmd3[0],
+				phY = pHmd3[1],
+				phZ = pHmd3[2],
+				hasQHmd = true,
+				qhX = qHmd4[0],
+				qhY = qHmd4[1],
+				qhZ = qHmd4[2],
+				qhW = qHmd4[3],
+				hmdAgeOk = true,
+				rAdj81 = rAdj81,
+				hasWaist = true,
+				sharedBus = h.bus,
+			)
+			h.est.stepDirectGuarded(
+				dt = dt,
+				aWorld9x3 = aWorld27,
+				rAdj9x9 = rAdj81,
+				pHmd3 = pHmd3,
+				qHmd = qh,
+				hmdAgeMs = 0.0,
+				extHmdOffHead = h.ps.hmdOffHead,
+			)
 			val tickIdx = (tAbs / dt + 0.5).toInt()
 			val push5 = (tickIdx % 10) == 0
 			val push25 = (tickIdx % 2) == 0
@@ -716,12 +768,13 @@ class FloorRobustnessTest {
 				dtS = dt,
 				aWorld27 = aWorld27,
 			)
+			AH_LAST_OFF_HEAD_FIELD.setBoolean(h.ah, h.ps.hmdOffHead)
 			if (tickIdx > 0 && (tickIdx % 175) == 0 && h.ah.getRing5CountForTest() >= AutoHeadingRecovery.MIN_5HZ_FRAMES) {
 				h.ah.runInferenceCycleOnce()
 			}
-			// Wire live AutoHeading isHmdOffHeadLatest() into coupled OME ingestion;
-			// est.stepDirectGuarded, spine.stepDirect, and standalone legRig are exercised
-			// with full isHmdOffHeadLatest() coupling in testCoupledIkHeadingManagerAndHumanSkeletonFloorRobustness().
+			// Wire acyclic PostureAndStandingState.hmdOffHead into coupled OME ingestion;
+			// est, spine, and legRig are exercised with full coupled IkHeadingManager wiring
+			// in testCoupledIkHeadingManagerAndHumanSkeletonFloorRobustness().
 			h.ome.ingestPreHeadingCoupled(
 				nowSec = tAbs,
 				hmdPos = hmdPosF,
@@ -735,6 +788,7 @@ class FloorRobustnessTest {
 				autoHeading = h.ah,
 				disturbanceFilter = null,
 				trackerPositionEstimator = null,
+				sharedPosture = h.ps,
 			)
 			h.spine.stepDirect(
 				pHmd = ph,
@@ -1310,6 +1364,7 @@ class FloorRobustnessTest {
 					assertFalse(lt.isStandingActiveForTest(), "$label: LegTweaks must deactivate standing")
 				}
 				if (expectAhOffHeadPause) {
+					assertTrue(h.ps.hmdOffHead, "$label: PostureAndStandingState must flag hmdOffHead")
 					assertTrue(h.ah.isHmdOffHeadLatest(), "$label: AutoHeading must flag isHmdOffHeadLatest()")
 					assertEquals("PAUSED_POSTURE", snap.state, "$label: AutoHeading must enter PAUSED_POSTURE")
 				}
@@ -1662,6 +1717,7 @@ class FloorRobustnessTest {
 				LivePose(pTableStatic, Quaternion.IDENTITY, Array(9) { qBody }, acc)
 			}
 			val snapOffPre = ah.runInferenceCycleOnce()
+			assertTrue(ikm.postureState.hmdOffHead, "Coupled PostureAndStandingState must flag hmdOffHead on table")
 			assertTrue(ah.isHmdOffHeadLatest(), "Coupled AH must flag isHmdOffHeadLatest() on table")
 			assertEquals("PAUSED_POSTURE", snapOffPre.state)
 
@@ -1673,6 +1729,7 @@ class FloorRobustnessTest {
 				LivePose(Vector3(0.3f, 0.85f + dy, -0.5f), Quaternion.IDENTITY, Array(9) { qBody }, acc)
 			}
 			val snapOffPost = ah.runInferenceCycleOnce()
+			assertTrue(ikm.postureState.hmdOffHead, "Live jittering table HMD must keep postureState.hmdOffHead = true")
 			assertTrue(ah.isHmdOffHeadLatest(), "Live jittering table HMD must keep isHmdOffHeadLatest() = true")
 			assertTrue(est.getYStandRefForTest() >= 1.48, "EST bypassed isHmdOffHeadLatest() block: ${est.getYStandRefForTest()}")
 			assertTrue(ome.getYStandEmaForTest() >= 1.48, "OME bypassed isHmdOffHeadLatest() block: ${ome.getYStandEmaForTest()}")
@@ -1846,6 +1903,9 @@ class FloorRobustnessTest {
 		try {
 			val ikm = rig.skel.ikHeadingManager
 			val lt = rig.skel.legTweaks
+			// Disable SHARK master so PostureAndStandingState's 5.0 s native hmdOffHead detector does not mask
+			// LegTweaks's own bodyTurnWhileHmdFrozenDeg > 10.0 deg frozen-table-HMD guard.
+			ikm.applyConfigToModules(IkHeadingConfig(sharkEnabled = false))
 			rig.hpm.setToggle(SkeletonConfigToggles.FLOOR_CLIP, true)
 			rig.hpm.setToggle(SkeletonConfigToggles.SKATING_CORRECTION, true)
 
@@ -1887,13 +1947,77 @@ class FloorRobustnessTest {
 			ikm.autoHeading.runInferenceCycleOnce()
 
 			assertFalse(
+				ikm.postureState.hmdOffHead,
+				"SHARK master disabled -> PostureAndStandingState off-head guard stays false so LegTweaks table guard is tested directly",
+			)
+			assertFalse(
 				ikm.autoHeading.isHmdOffHeadLatest(),
-				"AH off-head guard should remain false within < 15 s window so LegTweaks table guard is tested directly",
+				"SHARK master disabled -> AH off-head guard stays false so LegTweaks table guard is tested directly",
 			)
 			assertTrue(
 				lt.floorLevel in -0.05f..0.05f,
 				"Slow 5 deg/s @ 200 Hz torso turn on frozen table HMD must block false -73 cm recovery, got ${lt.floorLevel}",
 			)
+			assertTrue(rig.maxStretchMm <= 0.001, "Bone stretch exceeded 0.001 mm: ${rig.maxStretchMm} mm")
+		} finally {
+			rig.skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (Tier A acyclic off-head): With AutoHeadingRecovery disabled, PostureAndStandingState
+	 * detects a table HMD natively and blocks false downward floor/yStand re-anchoring across OTPE,
+	 * OME, AnalyticalSmoothSpine, and LegTweaks.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
+	@Test
+	fun testAcyclicOffHeadBlocksFloorReanchorWhenAutoHeadingDisabled() {
+		val rig = createCoupledSkeletonRig(scale = 1.0f)
+		try {
+			val ikm = rig.skel.ikHeadingManager
+			val est = ikm.trackerPositionEstimator
+			val ome = ikm.onlineMounting
+			val spine = ikm.analyticalSpine
+			val lt = rig.skel.legTweaks
+
+			rig.hpm.setToggle(SkeletonConfigToggles.FLOOR_CLIP, true)
+			rig.hpm.setToggle(SkeletonConfigToggles.SKATING_CORRECTION, true)
+			ikm.autoHeading.setEnabledState(false)
+			assertFalse(ikm.autoHeading.enabled, "AutoHeadingRecovery must be disabled")
+
+			rig.head.position = Vector3(0f, 1.58f, 0f)
+			rig.skel.updatePose(rig.simNowNs)
+			rig.skel.resetTrackersFull("acyclic-offhead-baseline")
+
+			// Establish 1.58 m standing baseline
+			stepCoupledSkeleton(rig, 4.0) { _, tAbs -> naturalSwayPose(1.58, tAbs) }
+			assertTrue(ikm.postureState.yStandM in 1.48..1.68)
+			assertTrue(lt.floorLevel in -0.05f..0.05f)
+			assertFalse(ikm.postureState.hmdOffHead)
+
+			// 16.5 s static table pose latches postureState.hmdOffHead = true without AHR
+			val pTableStatic = Vector3(0.3f, 0.85f, -0.5f)
+			stepCoupledSkeleton(rig, 16.5) { _, tAbs ->
+				val qBody = yawY(25.0 * sin(1.8 * tAbs))
+				val acc = DoubleArray(27)
+				acc[2 * 3 + 0] = 0.55 * sin(4.5 * tAbs)
+				LivePose(pTableStatic, Quaternion.IDENTITY, Array(9) { qBody }, acc)
+			}
+			assertTrue(ikm.postureState.hmdOffHead, "PostureAndStandingState must flag hmdOffHead with AHR disabled")
+
+			// 4.0 s micro-jittering table HMD (> 2.5 s dwell): all 4 consumers must stay blocked
+			stepCoupledSkeleton(rig, 4.0) { tl, tAbs ->
+				val qBody = yawY(25.0 * sin(1.8 * tAbs))
+				val acc = DoubleArray(27)
+				acc[2 * 3 + 0] = 0.55 * sin(4.5 * tAbs)
+				val dy = (0.010 * sin(2.5 * tl)).toFloat()
+				LivePose(Vector3(0.3f, 0.85f + dy, -0.5f), Quaternion.IDENTITY, Array(9) { qBody }, acc)
+			}
+			assertTrue(ikm.postureState.hmdOffHead, "Jittering table HMD must keep postureState.hmdOffHead = true with AHR disabled")
+			assertTrue(est.getYStandRefForTest() >= 1.48, "OTPE bypassed acyclic hmdOffHead block: ${est.getYStandRefForTest()}")
+			assertTrue(ome.getYStandEmaForTest() >= 1.48, "OME bypassed acyclic hmdOffHead block: ${ome.getYStandEmaForTest()}")
+			assertTrue(spine.getStandingHmdYForTest() >= 1.48f, "Spine bypassed acyclic hmdOffHead block: ${spine.getStandingHmdYForTest()}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks bypassed acyclic hmdOffHead block: ${lt.floorLevel}")
 			assertTrue(rig.maxStretchMm <= 0.001, "Bone stretch exceeded 0.001 mm: ${rig.maxStretchMm} mm")
 		} finally {
 			rig.skel.ikHeadingManager.shutdown()

@@ -3003,22 +3003,21 @@ class BackgroundReferenceEstimatorTest {
 			"Fix #4b: when bgDelta == 0 and inactive, combined target must pass through bit-exact 0.0",
 		)
 
-		// Fix #4c: Pre-bg onlineAppliedYawDeg[CHEST] is unaffected by +30 deg bgDeltaDeg in hasSidewaysGazeInWindow
-		val qStraight = FloatArray(10 * IkDefaults.NUM_IMUS * 4) // 10 frames x 9 IMUs x xyzw = identity
-		val vStraight = FloatArray(10 * 21) // 10 frames x 21 floats (HMD xyzw at +3..+6)
+		// Fix #4c: Pre-bg onlineAppliedYawDeg[CHEST] is unaffected by +30 deg bgDeltaDeg in hasSidewaysGazeRing
+		val gazeStraight = FloatArray(125 * 8) // 8 floats/frame: [qH.x, qH.y, qH.z, qH.w, qCh.x, qCh.y, qCh.z, qCh.w]
 		for (f in 0 until 10) {
-			for (j in 0 until IkDefaults.NUM_IMUS) qStraight[(f * IkDefaults.NUM_IMUS + j) * 4 + 3] = 1f
-			vStraight[f * 21 + 6] = 1f // HMD qw = 1
+			gazeStraight[f * 8 + 3] = 1f // HMD qw = 1
+			gazeStraight[f * 8 + 7] = 1f // CHEST qw = 1
 		}
 		// Pre-bg onlineAppliedYawDeg[CHEST] = 0.0 -> NOT sideways gaze (even if bgDeltaDeg[CHEST] were +30 deg!)
 		assertFalse(
-			ah1.hasSidewaysGazeInWindow(qStraight, vStraight, 10, ah1.getOnlineAppliedYawDeg(IkDefaults.IMU_CHEST)),
+			ah1.hasSidewaysGazeRing(gazeStraight, 0, 10, ah1.getOnlineAppliedYawDeg(IkDefaults.IMU_CHEST)),
 			"Fix #4c: pre-bg onlineAppliedYawDeg[CHEST]=0.0 must NOT trigger sideways gaze",
 		)
-		// Sanity: if post-bg +30 deg were mistakenly passed, hasSidewaysGazeInWindow WOULD falsely trip!
+		// Sanity: if post-bg +30 deg were mistakenly passed, hasSidewaysGazeRing WOULD falsely trip!
 		assertTrue(
-			ah1.hasSidewaysGazeInWindow(qStraight, vStraight, 10, 30.0),
-			"Fix #4c sanity: +30 deg chest shift DOES trigger hasSidewaysGazeInWindow (proving why pre-bg is required)",
+			ah1.hasSidewaysGazeRing(gazeStraight, 0, 10, 30.0),
+			"Fix #4c sanity: +30 deg chest shift DOES trigger hasSidewaysGazeRing (proving why pre-bg is required)",
 		)
 	}
 

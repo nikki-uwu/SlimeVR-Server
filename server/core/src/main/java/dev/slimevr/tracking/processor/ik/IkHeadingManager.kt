@@ -210,6 +210,8 @@ class IkHeadingManager(
 	@Volatile
 	private var sharkMasterEnabled: Boolean = true
 
+	fun isSharkMasterEnabled(): Boolean = sharkMasterEnabled
+
 	@Volatile
 	private var sharkMountingCalibrated: Boolean = false
 
@@ -539,6 +541,9 @@ class IkHeadingManager(
 				t.resetAccelPolarity()
 				t.stayAligned.hideCorrection = hide
 			}
+		} else if (!(ahEn || stEn || omEn || cfg.poseDisagreementGuardEnabled)) {
+			frontEndBus.resetContinuity()
+			postureState.reset()
 		}
 	}
 
@@ -798,7 +803,7 @@ class IkHeadingManager(
 					postureState.updateFromSkeleton(
 						skeleton = skeleton,
 						nowNs = nowNs,
-						hmdOffHeadIn = autoHeading.isHmdOffHeadLatest(),
+						hmdOffHeadIn = null,
 						sharedBus = frontEndBus,
 					)
 				}
@@ -874,7 +879,11 @@ class IkHeadingManager(
 					}
 				}
 			} else if (autoHeading.enabled) {
-				autoHeading.ingestPreHeadingFromSkeleton(skeleton, nowNs)
+				autoHeading.ingestPreHeadingFromSkeleton(
+					skeleton = skeleton,
+					nowNs = nowNs,
+					sharedPosture = postureState,
+				)
 			}
 			if (anyPrePoseEnabled && !pausedByAutoBone && !pausedByMounting && !setupCapturing) {
 				val setupState = firstTimeSetup.captureState
@@ -943,10 +952,15 @@ class IkHeadingManager(
 		}
 	}
 
-	private fun onAccelPolarityStateChanged(changedMask: Int) {
+	internal fun onAccelPolarityStateChanged(changedMask: Int) {
+		val sepWaist = IkDefaults.liveTracker(skeleton.hipTracker) != null &&
+			IkDefaults.liveTracker(skeleton.waistTracker) != null
 		for (j in 0 until IkDefaults.NUM_IMUS) {
 			if ((changedMask and (1 shl j)) == 0) continue
 			frontEndBus.resetSlot(j)
+			if (j == 0 && !sepWaist) {
+				frontEndBus.resetSlot(1)
+			}
 			trackerPositionEstimator.resetEdgesTouchingSlot(j, preservePrior = true)
 			highDisturbanceFilter.clearSlotState(j)
 		}

@@ -269,15 +269,15 @@ class WaveB1OvernightParityTest {
 	}
 
 	// =========================================================================
-	// 2. AutoHeadingRecovery: TinyOri hold, upright EMA, C^1 slew, arm persist, omYc
+	// 2. AutoHeadingRecovery: Pure-physics zero-evidence hold, upright EMA, C^1 slew, arm persist, omYc
 	// =========================================================================
 
 	@Test
-	fun testAhrUncorroboratedTinyOriHoldUnificationAcrossChestLegsArms() {
+	fun testAhrUncorroboratedPurePhysicsHoldUnificationAcrossChestLegsArms() {
 		val applied = doubleArrayOf(6.0, 5.0, 9.0, 11.0, -8.5, 13.0, -12.0, 14.5, -16.0)
-		// Zero SVF4 acceleration evidence everywhere (uncorroborated TinyOri only).
+		// Zero SVF4 acceleration evidence everywhere -> pure-physics arbiter must hold all slots.
 		val svf = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = DoubleArray(9),
+			corObsDeg = doubleArrayOf(2.0, 2.0, -18.0, -20.0, 22.0, -25.0, 24.0, -30.0, 32.0),
 			maskObs = BooleanArray(9) { false },
 			nodeInfo = DoubleArray(9),
 			chInfo = 0.0,
@@ -286,30 +286,19 @@ class WaveB1OvernightParityTest {
 			tstAcRms = 0.25,
 			graphSolved = true,
 		)
-		// Strong TinyOri predictions trying to drag chest, legs, and arms away from held yaw.
-		val ori = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = doubleArrayOf(2.0, 2.0, -18.0, -20.0, 22.0, -25.0, 24.0, -30.0, 32.0),
-			corZfirmDeg = doubleArrayOf(2.0, 2.0, -18.0, -20.0, 22.0, -25.0, 24.0, -30.0, 32.0),
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(9) { 4.0 },
-			roomSigDeg = 4.0,
-			activeMask = BooleanArray(9) { true },
-		)
 
-		val res = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svf,
-			ori = ori,
 			upFrac = 1.0,
 			calAcRms = 0.25,
 			tstAcRms = 0.25,
 			calLocked = true,
 			appliedYawDeg = applied,
 			sidewaysGazeActive = false,
-			strapAllGreen = true,
 		)
 
-		// Chest (k==2, baseRoom==0), legs (3..6), and arms (7..8) must ALL hold applied yaw cleanly.
-		assertEquals(applied[2], res.fusSafeDeg[2], 1e-9, "Chest (k==2, baseRoom==0) must hold when uncorroborated")
+		// Chest (k==2), legs (3..6), and arms (7..8) must ALL hold applied yaw cleanly.
+		assertEquals(applied[2], res.fusSafeDeg[2], 1e-9, "Chest (k==2) must hold when uncorroborated")
 		for (k in 3..8) {
 			assertEquals(applied[k], res.fusSafeDeg[k], 1e-9, "Slot $k must hold applied yaw on zero accel evidence")
 		}

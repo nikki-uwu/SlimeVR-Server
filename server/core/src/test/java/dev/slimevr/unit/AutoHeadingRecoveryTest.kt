@@ -1,17 +1,17 @@
 package dev.slimevr.unit
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -22,144 +22,55 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 class AutoHeadingRecoveryTest {
 
-	companion object {
-		internal class ParityFixtureData(
-			val qRows: List<FloatArray>,
-			val vRows: List<FloatArray>,
-			val expOriObs9t: DoubleArray,
-			val expOriZfirm9t: DoubleArray,
-			val expOriZfirm6t: DoubleArray,
-		)
-
-		internal val cachedOriNet: AutoHeadingOriKotlinNet by lazy {
-			AutoHeadingOriKotlinNet.loadFromClasspath()
-		}
-
-		internal val cachedFixture: ParityFixtureData by lazy {
-			val stream = AutoHeadingRecoveryTest::class.java.getResourceAsStream("/auto_heading_parity_fixture.tsv.gz")
-				?: error("Missing /auto_heading_parity_fixture.tsv.gz")
-			val mapper = ObjectMapper()
-			var expOriObs9t = DoubleArray(9)
-			var expOriZfirm9t = DoubleArray(9)
-			var expOriZfirm6t = DoubleArray(9)
-			val qRows = ArrayList<FloatArray>()
-			val vRows = ArrayList<FloatArray>()
-			BufferedReader(InputStreamReader(GZIPInputStream(stream))).use { br ->
-				var line = br.readLine()
-				while (line != null) {
-					if (line.startsWith("#")) {
-						when {
-							line.startsWith("# expected_ori_obs_9t_deg = ") -> {
-								expOriObs9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-							}
-
-							line.startsWith("# expected_ori_zfirm_9t_deg = ") -> {
-								expOriZfirm9t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-							}
-
-							line.startsWith("# expected_ori_zfirm_6t_deg = ") -> {
-								expOriZfirm6t = mapper.readValue(line.substringAfter("= "), DoubleArray::class.java)
-							}
-						}
-					} else if (line.isNotBlank()) {
-						val parts = line.split('\t')
-						qRows.add(FloatArray(36) { i -> parts[2 + i].toFloat() })
-						vRows.add(FloatArray(21) { i -> parts[38 + i].toFloat() })
-					}
-					line = br.readLine()
-				}
-			}
-			ParityFixtureData(qRows, vRows, expOriObs9t, expOriZfirm9t, expOriZfirm6t)
-		}
-	}
-
+	/**
+	 * Invariant: Retired TinyOri weights binary is absent from classpath, compact 25 s
+	 * ringGaze5 (125 * 8 floats) and 1 s MIN_25HZ_WARM_FRAMES (25) constants hold, and
+	 * HeadingSnapshot.oriObsDeg remains length-9 all-zero for API/JSON compatibility.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
 	@Test
-	fun testKotlinVsPythonParityUnder0p01DegAndCpuLatencyUnder50Ms() {
-		val net = cachedOriNet
-		val fx = cachedFixture
-		val expOriObs9t = fx.expOriObs9t
-		val expOriZfirm9t = fx.expOriZfirm9t
-		val expOriZfirm6t = fx.expOriZfirm6t
-		val qRows = fx.qRows
-		val vRows = fx.vRows
-
-		val tLen = qRows.size
-		assertTrue(tLen >= 100, "Expected >=100 fixture frames, got $tLen")
-		val qFlat = FloatArray(tLen * 36)
-		val vFlat = FloatArray(tLen * 21)
-		for (i in 0 until tLen) {
-			System.arraycopy(qRows[i], 0, qFlat, i * 36, 36)
-			System.arraycopy(vRows[i], 0, vFlat, i * 21, 21)
-		}
-
-		val res9t = net.infer(qFlat, vFlat, tLen, maskHmd = false)
-		val drop6t = booleanArrayOf(false, false, false, false, false, false, false, true, true)
-		val res6t = net.infer(qFlat, vFlat, tLen, maskHmd = false, imuDropMask = drop6t, dropWaist = true)
-
-		var maxObs9tErr = 0.0
-		var maxZfirm9tErr = 0.0
-		var maxZfirm6tErr = 0.0
-		for (i in 0 until 9) {
-			maxObs9tErr = max(maxObs9tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res9t.corObsDeg[i] - expOriObs9t[i])))
-			maxZfirm9tErr = max(maxZfirm9tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res9t.corZfirmDeg[i] - expOriZfirm9t[i])))
-			maxZfirm6tErr = max(maxZfirm6tErr, abs(AutoHeadingOriKotlinNet.wrapDeg(res6t.corZfirmDeg[i] - expOriZfirm6t[i])))
-		}
-
-		// Benchmark single-thread JVM latency on full 120s window (T=599 @ 5Hz)
-		val tBench = 599
-		val qBench = FloatArray(tBench * 36)
-		val vBench = FloatArray(tBench * 21)
-		for (i in 0 until tBench) {
-			val src = i % tLen
-			System.arraycopy(qRows[src], 0, qBench, i * 36, 36)
-			System.arraycopy(vRows[src], 0, vBench, i * 21, 21)
-		}
-		// JIT warmup + median of 11 runs (robust against occasional OS preemption spikes)
-		repeat(8) { net.infer(qBench, vBench, tBench, maskHmd = false) }
-		val nRuns = 11
-		val runMs = DoubleArray(nRuns)
-		for (r in 0 until nRuns) {
-			val t0 = System.nanoTime()
-			net.infer(qBench, vBench, tBench, maskHmd = false)
-			runMs[r] = (System.nanoTime() - t0) * 1e-6
-		}
-		runMs.sort()
-		val bestMs = runMs[0]
-		val medMs = runMs[nRuns / 2]
-
-		println(
-			"[AutoHeadingRecoveryTest] CMU 9t+6t Parity PASSED: max_obs_9t=${"%.6f".format(maxObs9tErr)} deg, " +
-				"max_zfirm_9t=${"%.6f".format(maxZfirm9tErr)} deg, max_zfirm_6t=${"%.6f".format(maxZfirm6tErr)} deg | " +
-				"JVM 1-thread latency (T=599 @ 5Hz) best=${"%.2f".format(bestMs)} ms, med=${"%.2f".format(medMs)} ms",
+	fun testTinyOriRetiredResourceAbsentSnapshotAndConstants() {
+		assertNull(
+			AutoHeadingRecovery::class.java.getResourceAsStream("/ik/auto_heading_ori_weights.bin"),
+			"Retired TinyOri weights resource /ik/auto_heading_ori_weights.bin must not exist on classpath",
 		)
+		assertEquals(125, AutoHeadingRecovery.RING_GAZE5_CAP)
+		assertEquals(125, AutoHeadingRecovery.RING_5HZ_CAP)
+		assertEquals(25, AutoHeadingRecovery.MIN_25HZ_WARM_FRAMES)
 
-		assertTrue(maxObs9tErr < 0.01, "9t ori_obs parity error $maxObs9tErr deg >= 0.01 deg")
-		assertTrue(maxZfirm9tErr < 0.01, "9t ori_zfirm parity error $maxZfirm9tErr deg >= 0.01 deg")
-		assertTrue(maxZfirm6tErr < 0.01, "6t ori_zfirm parity error $maxZfirm6tErr deg >= 0.01 deg")
-		assertTrue(bestMs < 65.0 && medMs < 100.0, "JVM 1-thread latency best=$bestMs ms, med=$medMs ms exceeded budget")
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		assertEquals(AutoHeadingRecovery.RING_GAZE5_CAP * 8, ah.getRingGaze5CopyForTest().size)
+		val snap = ah.refreshSnapshot()
+		assertTrue(snap.enabled)
+		assertTrue(snap.active)
+		assertEquals("WARMING", snap.state)
+		assertEquals(9, snap.oriObsDeg.size)
+		for (k in 0 until 9) {
+			assertEquals(0.0, snap.oriObsDeg[k], 0.0, "HeadingSnapshot.oriObsDeg[$k] must stay 0.0")
+		}
 	}
 
 	@Test
@@ -172,30 +83,38 @@ class AutoHeadingRecoveryTest {
 			uprightFrac = 0.30,
 			meanEdgeR = 0.95,
 			tstAcRms = 0.60,
+			graphSolved = true,
 		)
-		val dummyOri = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 25.0 },
-			corZfirmDeg = DoubleArray(9) { 25.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 2.0 },
-			roomSigDeg = 2.0,
-		)
-		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = dummySvf,
-			ori = dummyOri,
 			upFrac = 0.30,
 			calAcRms = 0.60,
 			tstAcRms = 0.60,
 		)
+		assertFalse(fused.svfBandOk)
 		for (i in 0 until 9) {
-			assertEquals(0.0, fused.fusSafeDeg[i], 0.0, "Non-upright safety gate MUST output exact 0.00 deg!")
+			assertEquals(0.0, fused.fusSafeDeg[i], 0.0, "Non-upright safety gate MUST output exact 0.00 deg when appliedYaw=0!")
 			assertEquals(0.0, fused.fusObsDeg[i], 0.0)
 		}
 
+		// Non-upright posture with existing appliedYawDeg MUST hold exact appliedYawDeg with svfBandOk=false
+		val heldYaw = doubleArrayOf(5.0, -4.0, 8.5, -7.0, 6.25, -3.5, 9.0, -11.0, 12.0)
+		val nonUprightHold = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = dummySvf,
+			upFrac = 0.20,
+			calAcRms = 0.60,
+			tstAcRms = 0.60,
+			appliedYawDeg = heldYaw,
+		)
+		assertFalse(nonUprightHold.svfBandOk)
+		for (i in 0 until 9) {
+			assertEquals(heldYaw[i], nonUprightHold.fusSafeDeg[i], 0.0, "Non-upright posture HOLD must preserve appliedYawDeg[$i]")
+			assertEquals(0.0, nonUprightHold.fusObsDeg[i], 0.0)
+		}
+
 		// Quiet standing (acRms < 0.20) must NOT trust SVF4 accel band
-		val quietFused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val quietFused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = dummySvf.copy(uprightFrac = 0.95, tstAcRms = 0.05),
-			ori = dummyOri.copy(corZfirmDeg = DoubleArray(9) { 0.0 }, maskZfirm = BooleanArray(9) { false }),
 			upFrac = 0.95,
 			calAcRms = 0.05,
 			tstAcRms = 0.05,
@@ -216,109 +135,54 @@ class AutoHeadingRecoveryTest {
 
 	@Test
 	fun testFusSafeV2SidewaysHeadLookProducesZeroFalseRoomDrift() {
-		// 1. Direct adversarial test: TinyOri outputs spurious +19 deg (45 deg look) and +56 deg (90 deg look)
-		//    while SVF4 is either quiet (!svfBandOk) OR active with tiny +0.4 deg noise (v1 bug!).
-		for (spuriousRoomDeg in doubleArrayOf(19.08, -19.08, 56.07, -56.07)) {
-			val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { spuriousRoomDeg },
-				corZfirmDeg = DoubleArray(9) { spuriousRoomDeg },
-				maskZfirm = BooleanArray(9) { true },
-				relSigDeg = DoubleArray(8) { 4.0 },
-				roomSigDeg = 4.0,
-			)
+		// Pure-physics SVF4 arbiter: quiet (!svfBandOk) OR active sub-deadband (+/-0.40 deg) noise
+		// must output exact 0.000 deg regardless of sideways gaze state.
+		for (signVal in doubleArrayOf(1.0, -1.0)) {
 			val svfQuiet = AutoHeadingRecovery.Svf4HeadingResult(
-				corObsDeg = DoubleArray(9) { 0.35 },
+				corObsDeg = DoubleArray(9) { 0.35 * signVal },
 				maskObs = BooleanArray(9) { true },
 				nodeInfo = DoubleArray(9) { 120.0 },
 				chInfo = 60.0,
 				uprightFrac = 0.95,
 				meanEdgeR = 0.70,
 				tstAcRms = 0.12,
+				graphSolved = true,
 			)
-			val resQuiet = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuiet, oriSideways, 0.95, 0.55, 0.12)
-			for (k in 0 until 9) {
-				assertEquals(0.0, resQuiet.fusSafeDeg[k], 0.0, "Quiet SVF4 must reject sideways head-look room drift ($spuriousRoomDeg deg)")
+			for (gaze in booleanArrayOf(false, true)) {
+				val resQuiet = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+					svf = svfQuiet,
+					upFrac = 0.95,
+					calAcRms = 0.55,
+					tstAcRms = 0.12,
+					sidewaysGazeActive = gaze,
+				)
+				for (k in 0 until 9) {
+					assertEquals(0.0, resQuiet.fusSafeDeg[k], 0.0, "Quiet SVF4 must reject sideways head-look room drift (gaze=$gaze)")
+				}
 			}
 
 			val svfActiveNoisy = AutoHeadingRecovery.Svf4HeadingResult(
-				corObsDeg = DoubleArray(9) { if (spuriousRoomDeg > 0) 0.40 else -0.40 },
+				corObsDeg = DoubleArray(9) { 0.40 * signVal },
 				maskObs = BooleanArray(9) { true },
 				nodeInfo = DoubleArray(9) { 600.0 },
 				chInfo = 600.0,
 				uprightFrac = 0.95,
 				meanEdgeR = 0.94,
 				tstAcRms = 0.55,
+				graphSolved = true,
 			)
-			val resActive = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfActiveNoisy, oriSideways, 0.95, 0.55, 0.55)
-			for (k in 0 until 9) {
-				assertEquals(0.0, resActive.fusSafeDeg[k], 0.0, "Active SVF4 with 0.4 deg noise must NOT sign-confirm sideways look ($spuriousRoomDeg deg)")
+			for (gaze in booleanArrayOf(false, true)) {
+				val resActive = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+					svf = svfActiveNoisy,
+					upFrac = 0.95,
+					calAcRms = 0.55,
+					tstAcRms = 0.55,
+					sidewaysGazeActive = gaze,
+				)
+				for (k in 0 until 9) {
+					assertEquals(0.0, resActive.fusSafeDeg[k], 0.0, "Active SVF4 with 0.4 deg noise must stay exact 0.0 (gaze=$gaze)")
+				}
 			}
-		}
-
-		// 2. Real TinyOri weights + clean unscrambled walking fixture with synthetic +-45 deg & +-90 deg HMD yaw
-		val net = cachedOriNet
-		val injectDeg = doubleArrayOf(15.0, -25.0, 10.0, -35.0, 40.0, -20.0, 30.0, -45.0, 25.0)
-		val qRows = cachedFixture.qRows
-		val vRows = cachedFixture.vRows
-		val tLen = qRows.size
-		val qClean = FloatArray(tLen * 36)
-		val vBase = FloatArray(tLen * 21)
-		for (t in 0 until tLen) {
-			System.arraycopy(qRows[t], 0, qClean, t * 36, 36)
-			System.arraycopy(vRows[t], 0, vBase, t * 21, 21)
-			// Undo fixture's synthetic scramble Ry(+injectDeg) -> Ry(-injectDeg) * q_i so all 9 IMUs have 0.0 deg error
-			for (i in 0 until 9) {
-				val half = Math.toRadians(-injectDeg[i]) * 0.5
-				val rw = kotlin.math.cos(half).toFloat()
-				val ry = kotlin.math.sin(half).toFloat()
-				val off = t * 36 + i * 4
-				val qx = qClean[off + 0]
-				val qy = qClean[off + 1]
-				val qz = qClean[off + 2]
-				val qw = qClean[off + 3]
-				qClean[off + 0] = rw * qx + ry * qz
-				qClean[off + 1] = rw * qy + ry * qw
-				qClean[off + 2] = rw * qz - ry * qx
-				qClean[off + 3] = rw * qw - ry * qy
-			}
-		}
-
-		val svfZeroNoise = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = DoubleArray(9) { 0.35 },
-			maskObs = BooleanArray(9) { true },
-			nodeInfo = DoubleArray(9) { 500.0 },
-			chInfo = 500.0,
-			uprightFrac = 0.95,
-			meanEdgeR = 0.95,
-			tstAcRms = 0.55,
-		)
-		for (lookDeg in doubleArrayOf(45.0, -45.0, 90.0, -90.0)) {
-			val vRot = vBase.copyOf()
-			val half = Math.toRadians(lookDeg) * 0.5
-			val rw = kotlin.math.cos(half).toFloat()
-			val ry = kotlin.math.sin(half).toFloat()
-			for (t in 0 until tLen) {
-				val off = t * 21 + 3 // HMD qx, qy, qz, qw
-				val qx = vRot[off + 0]
-				val qy = vRot[off + 1]
-				val qz = vRot[off + 2]
-				val qw = vRot[off + 3]
-				// q_new = q_y(lookDeg) * q_hmd
-				vRot[off + 0] = rw * qx + ry * qz
-				vRot[off + 1] = rw * qy + ry * qw
-				vRot[off + 2] = rw * qz - ry * qx
-				vRot[off + 3] = rw * qw - ry * qy
-			}
-			val ori = net.infer(qClean, vRot, tLen, maskHmd = false)
-			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfZeroNoise, ori, 0.95, 0.55, 0.55)
-			var maxSafe = 0.0
-			for (k in 0 until 9) maxSafe = max(maxSafe, abs(fused.fusSafeDeg[k]))
-			assertEquals(
-				0.0,
-				maxSafe,
-				0.01,
-				"Sideways head-look ($lookDeg deg) leaked false room drift: maxSafe=$maxSafe deg (oriObs[0]=${ori.corObsDeg[0]})",
-			)
 		}
 	}
 
@@ -452,20 +316,14 @@ class AutoHeadingRecoveryTest {
 		val svfNoisyRoom = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = doubleArrayOf(8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03, 8.03),
 			maskObs = BooleanArray(9) { true },
-			nodeInfo = DoubleArray(9) { 120.0 }, // weak on body nodes (wAcc < 0.18)
-			chInfo = 110.0, // just above 90 -> hasSvfRoom = true
+			nodeInfo = DoubleArray(9) { 120.0 }, // below MIN_EDGE_INFO = 180.0
+			chInfo = 110.0, // below MIN_EDGE_INFO = 180.0
 			uprightFrac = 0.95,
 			meanEdgeR = 0.90,
 			tstAcRms = 0.50,
+			graphSolved = true,
 		)
-		val oriCleanZero = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 0.1 },
-			corZfirmDeg = DoubleArray(9) { 0.0 },
-			maskZfirm = BooleanArray(9) { false },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfNoisyRoom, oriCleanZero, 0.95, 0.50, 0.50)
+		val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svfNoisyRoom, 0.95, 0.50, 0.50)
 		for (k in 0 until 9) {
 			assertEquals(0.0, fused.fusSafeDeg[k], 0.0, "Uncorroborated svfRoomMed=+8.03 leaked to IMU $k!")
 		}
@@ -961,13 +819,13 @@ class AutoHeadingRecoveryTest {
 	}
 
 	@Test
-	fun testSidewaysGazeShieldsSingleCycleTinyOriVsSvfVetoAndReplays234658() {
-		// 1. Unit verification of 25 s sideways gaze window & instantaneous forward-look overhang (e.g. 234658 t=217 s)
+	fun testSidewaysGazeRingDetectionAndReplays234658() {
+		// 1. Unit verification of compact 25 s sideways gaze ring & instantaneous forward-look overhang (e.g. 234658 t=217 s)
 		val strap = OnlineTrackerPositionEstimator()
 		val ah = AutoHeadingRecovery(strap)
-		val tLen = 125 // 25 s @ 5 Hz
-		val qCopy = FloatArray(tLen * 9 * 4)
-		val vCopy = FloatArray(tLen * 21)
+		val tLen = AutoHeadingRecovery.RING_GAZE5_CAP // 125 frames = 25 s @ 5 Hz
+		val ringGaze = FloatArray(tLen * 8)
+		val ringAllForward = FloatArray(tLen * 8)
 		fun putQ(arr: FloatArray, off: Int, q: Quaternion) {
 			arr[off + 0] = q.x
 			arr[off + 1] = q.y
@@ -977,26 +835,26 @@ class AutoHeadingRecoveryTest {
 		val qForward = Quaternion.IDENTITY
 		val qLookSide = EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(-45.0).toFloat(), 0f).toQuaternion().unit()
 		for (i in 0 until tLen) {
-			putQ(vCopy, i * 21 + 3, if (i in 40..70) qLookSide else qForward)
-			for (j in 0 until 9) putQ(qCopy, (i * 9 + j) * 4, qForward)
+			putQ(ringGaze, i * 8 + 0, if (i in 40..70) qLookSide else qForward)
+			putQ(ringGaze, i * 8 + 4, qForward)
+			putQ(ringAllForward, i * 8 + 0, qForward)
+			putQ(ringAllForward, i * 8 + 4, qForward)
 		}
 		assertTrue(
-			ah.hasSidewaysGazeInWindow(qCopy, vCopy, tLen, 0.0),
+			ah.hasSidewaysGazeRing(ringGaze, 0, tLen, 0.0),
 			"31/125 frames (24.8% >= 15%) at -45 deg gaze must keep sideways shield active even after snapping forward",
 		)
-		// If CHEST has +45 deg appliedYaw compensating raw forward, HMD - CHEST_eff is -45 deg -> must also trigger sideways!
-		val vAllZero = FloatArray(tLen * 21)
-		for (i in 0 until tLen) putQ(vAllZero, i * 21 + 3, qForward)
+		// If CHEST has -45 deg appliedYaw compensating raw forward, HMD - CHEST_eff is +45 deg -> must also trigger sideways!
 		assertTrue(
-			ah.hasSidewaysGazeInWindow(qCopy, vAllZero, tLen, -45.0),
+			ah.hasSidewaysGazeRing(ringAllForward, 0, tLen, -45.0),
 			"CHEST appliedYaw offset must count toward effective |HMD - CHEST| sideways gaze check",
 		)
 		assertFalse(
-			ah.hasSidewaysGazeInWindow(qCopy, vAllZero, tLen, 0.0),
+			ah.hasSidewaysGazeRing(ringAllForward, 0, tLen, 0.0),
 			"Pure forward gaze (0 deg) must NOT enable sideways shield",
 		)
 
-		// 2. Real 234658 replay: sustained -30..-69 deg monitor gaze must produce 0 false 90s vetoes on L_UA (idx=7)
+		// 2. Real 234658 replay: sustained -30..-69 deg monitor gaze runs cleanly in pure-physics mode with finite outputs & zero online arm pull
 		val f2346 = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-26_234658.slimebin")
 		assumeTrue(f2346.exists(), "Local recording not present: ${f2346.path}")
 		val sl = Session10HardeningTest.loadSlimebinSlice(f2346, 0.0, 243.4, stride = 3)
@@ -1014,8 +872,7 @@ class AutoHeadingRecoveryTest {
 		val learned2346 = strapLive.exportOffsetsMap()
 		strapLive.loadWarmStart(learned2346)
 		strapLive.onMountingOrFullReset()
-		val net = cachedOriNet
-		val ahLive = AutoHeadingRecovery(strapLive, net)
+		val ahLive = AutoHeadingRecovery(strapLive)
 		val calYField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeYaw").apply { isAccessible = true }
 		val calIField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeInfo").apply { isAccessible = true }
 		val calLField = AutoHeadingRecovery::class.java.getDeclaredField("calEdgeLocked").apply { isAccessible = true }
@@ -1039,12 +896,15 @@ class AutoHeadingRecoveryTest {
 		calLkField.setBoolean(ahLive, true)
 		calAcField.setDouble(ahLive, 0.438)
 		elRField.setDouble(ahLive, 1947.0)
-		ahLive.setAppliedYawDegForTest(doubleArrayOf(-17.5, -23.3, +9.2, -18.2, -9.3, +7.8, 0.0, -5.0, -15.0))
+		val initApp = doubleArrayOf(-17.5, -23.3, +9.2, -18.2, -9.3, +7.8, 0.0, -5.0, -15.0)
+		ahLive.setAppliedYawDegForTest(initApp)
+		ahLive.setTargetSafeDegForTest(initApp)
 
 		var last5 = -1e9
 		var last25 = -1e9
 		var nextInfer = sl.t[0] + 3.5
-		var maxLUaVetoClock = -1e9
+		var sawSidewaysGaze = false
+		var inferCycles = 0
 		for (k in 1 until sl.t.size) {
 			val dt = (sl.t[k] - sl.t[k - 1]).coerceIn(0.002, 0.10)
 			val ph = sl.pHmd[k]
@@ -1063,11 +923,22 @@ class AutoHeadingRecoveryTest {
 			ahLive.ingestDirect5HzAnd25Hz(qArr, ph, sl.qHmd[k], sl.pLHand[k], sl.qLHand[k], sl.pRHand[k], sl.qRHand[k], push5, push25, dt)
 			if (sl.t[k] >= nextInfer) {
 				nextInfer += 3.5
-				ahLive.runInferenceCycleOnce(0L, true)
-				maxLUaVetoClock = max(maxLUaVetoClock, ahLive.getLastSvfVetoClockSForTest()[7])
+				val snap = ahLive.runInferenceCycleOnce(0L, true)
+				inferCycles++
+				if (ahLive.isSidewaysGaze()) sawSidewaysGaze = true
+				for (i in 0 until 9) {
+					assertTrue(snap.appliedYawDeg[i].isFinite(), "Non-finite appliedYawDeg[$i] on 234658")
+					assertTrue(snap.targetSafeDeg[i].isFinite(), "Non-finite targetSafeDeg[$i] on 234658")
+					assertTrue(snap.svfObsDeg[i].isFinite(), "Non-finite svfObsDeg[$i] on 234658")
+					assertEquals(0.0, snap.oriObsDeg[i], 0.0, "Retired oriObsDeg[$i] must remain 0.0")
+				}
 			}
 		}
-		assertTrue(maxLUaVetoClock < 0.0, "234658 sustained sideways monitor gaze must NEVER fire 90 s L_UA veto (got vClk=$maxLUaVetoClock)")
+		assertTrue(inferCycles >= 10, "Expected >= 10 inference cycles over 234658 slice, got $inferCycles")
+		assertTrue(sawSidewaysGaze, "Expected sustained sideways monitor gaze detection on 234658")
+		val finalApp = ahLive.getAppliedYawDegCopy()
+		assertEquals(-5.0, finalApp[7], 1e-6, "Online SVF4 must HOLD L_UA (7) cleanly on 234658")
+		assertEquals(-15.0, finalApp[8], 1e-6, "Online SVF4 must HOLD R_UA (8) cleanly on 234658")
 	}
 
 	@Test
@@ -1076,7 +947,7 @@ class AutoHeadingRecoveryTest {
 		val fullCalEdgeInfo = DoubleArray(9) { 500.0 }
 		val fullCalLocked = BooleanArray(9) { true }
 
-		// 1. Upright quietStanding (!svfBandOk, tstAcRms=0.08) & recentSvfVeto HOLD appliedYawDeg with 0.000 deg bleed
+		// 1. Upright quietStanding (!svfBandOk, tstAcRms=0.08) HOLDS appliedYawDeg with 0.000 deg bleed
 		val appliedHeld = doubleArrayOf(-12.5, -9.3, -21.8, -21.7, +14.0, -8.0, -13.2, -10.5, +18.0)
 		val svfQuiet = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9),
@@ -1094,21 +965,12 @@ class AutoHeadingRecoveryTest {
 			upFrac = 0.96,
 			tstAcRms = 0.08,
 		)
-		val oriNearZero = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 0.2 },
-			corZfirmDeg = DoubleArray(9),
-			maskZfirm = BooleanArray(9),
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val fusedQuietHold = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedQuietHold = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfQuiet,
-			ori = oriNearZero,
 			upFrac = 0.96,
 			calAcRms = 0.45,
 			tstAcRms = 0.08,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
 			appliedYawDeg = appliedHeld,
 		)
 		for (k in 0 until 9) {
@@ -1120,16 +982,15 @@ class AutoHeadingRecoveryTest {
 			)
 		}
 
-		// Active-walk veto HOLD on body trackers and clean HOLD on uncorroborated arms when TinyOri is near 0
-		// (armWalkReleaseZero removed so neutral TinyOri never erases valid seeded/controller arm offsets on walk onset).
+		// Active-walk unobservable HIP (E0/E8 below MIN_EDGE_INFO) and upper arms (k >= 7) strictly HOLD appliedYawDeg
 		val svfWalkArmNoisy = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9).apply {
 				this[7] = +20.0 * d2r // E7 CHEST->R_UA = +20 deg
-				this[8] = +15.0 * d2r // E8 HIP->CHEST = +15 deg -> HIP = -15 deg (opposing ori=+0.2, vetoed)
+				this[8] = +15.0 * d2r
 			},
 			infTst = DoubleArray(9).apply {
 				fill(500.0)
-				this[0] = 100.0 // weak E0/E8 so HIP stays below svfStrongConf/bypass and tests veto HOLD
+				this[0] = 100.0 // weak E0/E8 so HIP stays unobservable (< 180) and tests pure-physics HOLD
 				this[8] = 100.0
 			},
 			rTst = DoubleArray(9) { 0.96 },
@@ -1145,36 +1006,38 @@ class AutoHeadingRecoveryTest {
 			upFrac = 0.96,
 			tstAcRms = 0.55,
 		)
-		val vetoHip = BooleanArray(9) { it == 0 }
-		val fusedVetoAndArm = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedUnobsAndArm = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfWalkArmNoisy,
-			ori = oriNearZero,
 			upFrac = 0.96,
 			calAcRms = 0.45,
 			tstAcRms = 0.55,
 			calLocked = true,
-			recentSvfVeto = vetoHip,
-			timeSinceUprightS = 120.0,
 			appliedYawDeg = appliedHeld,
 		)
 		assertEquals(
 			appliedHeld[0],
-			fusedVetoAndArm.fusSafeDeg[0],
+			fusedUnobsAndArm.fusSafeDeg[0],
 			0.0,
-			"Vetoed HIP must hold appliedYawDeg without bleeding to 0",
+			"Unobservable HIP must hold appliedYawDeg without bleeding to 0",
+		)
+		assertEquals(
+			appliedHeld[7],
+			fusedUnobsAndArm.fusSafeDeg[7],
+			0.0,
+			"Active-walk L_UA (k=7) must HOLD appliedYawDeg[7] for BgRef 6-DoF HMM",
 		)
 		assertEquals(
 			appliedHeld[8],
-			fusedVetoAndArm.fusSafeDeg[8],
+			fusedUnobsAndArm.fusSafeDeg[8],
 			0.0,
-			"Active-walk uncorroborated R_UA must HOLD appliedYawDeg[8] instead of erasing arm yaw when TinyOri is near 0",
+			"Active-walk R_UA (k=8) must HOLD appliedYawDeg[8] for BgRef 6-DoF HMM",
 		)
 
-		// 2. High-conf SVF4 R_SH (k=6, inf >= 1200) recovery without TinyOri deadlock vs 230708 HIP(+8.2)/Ori(-3.4) & 105837 low-info(<1200) rejection
+		// 2. High-conf SVF4 R_SH (k=6, -13.8 deg, inf=2000) recovers cleanly when strapped, holds when unstrapped or low-info
 		val dHighConfRsh = DoubleArray(9).apply {
 			this[3] = -8.2 * d2r // keeps R_TH at 0.0 deg when HIP = +8.2 deg
-			this[5] = -13.8 * d2r // E5 R_TH->R_SH = -13.8 deg (R_SH = -13.8 deg, |svf| >= 10.0)
-			this[8] = -8.2 * d2r // E8 HIP->CHEST = -8.2 deg -> HIP = +8.2 deg (< 10.0)
+			this[5] = -13.8 * d2r // E5 R_TH->R_SH = -13.8 deg
+			this[8] = -8.2 * d2r // E8 HIP->CHEST = -8.2 deg -> HIP = +8.2 deg
 			this[0] = -8.2 * d2r
 		}
 		val infHighRsh = DoubleArray(9) { if (it == 5) 2000.0 else 520.0 }
@@ -1196,89 +1059,37 @@ class AutoHeadingRecoveryTest {
 		)
 		assertEquals(+8.2, svfRshAndHip.corObsDeg[0], 0.1)
 		assertEquals(-13.8, svfRshAndHip.corObsDeg[6], 0.1)
-		val oriRshDeadlockTest = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9).apply {
-				this[0] = -3.4 // 230708 E096 HIP signature: |ori| > 2.5 vs |svf|=8.2 < 10.0
-				this[6] = +0.5 // 031059 R_SH signature: |ori| <= 2.5 vs |svf|=13.8 >= 10.0
-			},
-			corZfirmDeg = DoubleArray(9).apply {
-				this[0] = -3.0
-			},
-			maskZfirm = BooleanArray(9) { it == 0 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val fusedRsh = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedRsh = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfRshAndHip,
-			ori = oriRshDeadlockTest,
 			upFrac = 0.96,
 			calAcRms = 0.45,
 			tstAcRms = 0.55,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-			timeSinceUprightS = 999.0,
+			otMe9 = DoubleArray(9) { 25.0 },
 		)
 		assertTrue(
 			fusedRsh.fusSafeDeg[6] < -10.0,
-			"High-conf SVF4 R_SH (-13.8 deg, inf=2000) must recover without TinyOri deadlock (got ${fusedRsh.fusSafeDeg[6]})",
+			"High-conf SVF4 R_SH (-13.8 deg, inf=2000, converged straps) must recover cleanly (got ${fusedRsh.fusSafeDeg[6]})",
 		)
-		assertEquals(
-			0.0,
-			fusedRsh.fusSafeDeg[0],
-			0.0,
-			"230708 E096 HIP (svf=+8.2 < 10.0, ori=-3.4 > 2.5) must NOT trip L1310 bypass",
-		)
-		val svfModInfRsh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = dHighConfRsh,
-			infTst = DoubleArray(9) { if (it == 5) 700.0 else 520.0 },
-			rTst = DoubleArray(9) { 0.96 },
-			dChTst = 0.0,
-			infChTst = 520.0,
-			calLocked = true,
-			calEdgeLocked = fullCalLocked,
-			calEdgeYaw = DoubleArray(9),
-			calEdgeInfo = fullCalEdgeInfo,
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 520.0,
-			upFrac = 0.96,
-			tstAcRms = 0.55,
-		)
-		val fusedModInfRsh = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfModInfRsh,
-			ori = oriRshDeadlockTest,
-			upFrac = 0.96,
-			calAcRms = 0.45,
-			tstAcRms = 0.55,
-			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-			timeSinceUprightS = 999.0,
-		)
-		assertEquals(
-			0.0,
-			fusedModInfRsh.fusSafeDeg[6],
-			0.0,
-			"105837 E068 moderate-info SVF4 R_SH (inf=700 < 1500) must NOT override TinyOri near 0",
-		)
-		val fusedPostLieSub15 = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val otUnstrappedRsh = DoubleArray(9) { if (it == 5) 0.0 else 25.0 }
+		val fusedUnstrappedRsh = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfRshAndHip,
-			ori = oriRshDeadlockTest,
 			upFrac = 0.96,
 			calAcRms = 0.45,
 			tstAcRms = 0.55,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-			timeSinceUprightS = 9.0,
+			appliedYawDeg = appliedHeld,
+			otMe9 = otUnstrappedRsh,
 		)
 		assertEquals(
+			appliedHeld[6],
+			fusedUnstrappedRsh.fusSafeDeg[6],
 			0.0,
-			fusedPostLieSub15.fusSafeDeg[6],
-			0.0,
-			"105837 E068 post-lie standup (< 60s, |svf| < 15 deg) must NOT trip L1310 bypass",
+			"Unstrapped R_SH (otMe[5]=0 -> wStrap[6]=0) must HOLD appliedYawDeg[6] despite inf=2000",
 		)
 
-		// 3. Graph-solved 032604 BUG-A2b (svf6=-25 vs oriZf6=+16.4) & 8/8 sideways looks exact 0.000 deg
-		val infBugA2b = DoubleArray(9) { if (it == 5) 205.0 else 500.0 }
+		// 3. Unstrapped/low-info BUG-A2b hold & 8x sideways safety (sub-deadband 0.35 deg -> exact 0.000 deg)
+		val infBugA2b = DoubleArray(9) { if (it == 5) 150.0 else 500.0 }
 		val dBugA2b = DoubleArray(9).apply { this[5] = -25.0 * d2r }
 		val svfBugA2b = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = dBugA2b,
@@ -1296,27 +1107,18 @@ class AutoHeadingRecoveryTest {
 			upFrac = 0.72,
 			tstAcRms = 0.24,
 		)
-		val oriDuck = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 6) 16.8 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 6) 16.4 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 6 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val fusedA2bZero = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedA2bZero = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfBugA2b,
-			ori = oriDuck,
 			upFrac = 0.72,
 			calAcRms = 0.45,
 			tstAcRms = 0.24,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
 		)
 		assertEquals(
 			0.0,
 			fusedA2bZero.fusSafeDeg[6],
 			0.0,
-			"Graph-solved 032604 BUG-A2b must output exact 0.000 deg on R_SHIN",
+			"Low-info R_SH (inf=150 < MIN_EDGE_INFO) must output exact 0.000 deg",
 		)
 
 		val svfSidewaysActive = AutoHeadingRecovery.buildFactorGraphSvf4Result(
@@ -1335,43 +1137,35 @@ class AutoHeadingRecoveryTest {
 			upFrac = 0.96,
 			tstAcRms = 0.55,
 		)
-		val sidewaysAngles = doubleArrayOf(30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 90.0, -90.0)
-		for (lookDeg in sidewaysAngles) {
-			val oriSideways = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { lookDeg },
-				corZfirmDeg = DoubleArray(9) { lookDeg },
-				maskZfirm = BooleanArray(9) { true },
-				relSigDeg = DoubleArray(8) { 4.0 },
-				roomSigDeg = 4.0,
-			)
-			val fusedActiveLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		for (gaze in booleanArrayOf(false, true)) {
+			val fusedActiveLook = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 				svf = svfSidewaysActive,
-				ori = oriSideways,
 				upFrac = 0.96,
 				calAcRms = 0.55,
 				tstAcRms = 0.55,
 				calLocked = true,
+				sidewaysGazeActive = gaze,
 			)
-			val fusedQuietLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			val fusedQuietLook = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 				svf = svfQuiet,
-				ori = oriSideways,
 				upFrac = 0.96,
 				calAcRms = 0.55,
 				tstAcRms = 0.08,
 				calLocked = true,
+				sidewaysGazeActive = gaze,
 			)
 			for (k in 0 until 9) {
 				assertEquals(
 					0.0,
 					fusedActiveLook.fusSafeDeg[k],
 					0.0,
-					"Active sideways look ($lookDeg deg) leaked on IMU $k",
+					"Active sub-deadband look (gaze=$gaze) leaked on IMU $k",
 				)
 				assertEquals(
 					0.0,
 					fusedQuietLook.fusSafeDeg[k],
 					0.0,
-					"Quiet sideways look ($lookDeg deg) leaked on IMU $k",
+					"Quiet look (gaze=$gaze) leaked on IMU $k",
 				)
 			}
 		}
@@ -1474,35 +1268,8 @@ class AutoHeadingRecoveryTest {
 	}
 
 	@Test
-	fun testNonFiniteInputImmunityAcrossNetAndAutoHeadingRecovery() {
-		val net = cachedOriNet
-		val tLen = 100
-		val qBad = FloatArray(tLen * 36)
-		val vBad = FloatArray(tLen * 21)
-		for (t in 0 until tLen) {
-			for (i in 0 until 9) qBad[(t * 9 + i) * 4 + 3] = 1f
-			vBad[t * 21 + 1] = 1.60f
-			for (h in 0 until 3) vBad[t * 21 + h * 7 + 6] = 1f
-		}
-		qBad[5 * 36 + 0] = Float.NaN
-		val resNaNQ = net.infer(qBad, vBad, tLen, maskHmd = false)
-		for (k in 0 until 9) {
-			assertTrue(resNaNQ.corObsDeg[k].isFinite(), "NaN qIn produced non-finite corObsDeg[$k]")
-			assertTrue(resNaNQ.corZfirmDeg[k].isFinite(), "NaN qIn produced non-finite corZfirmDeg[$k]")
-			assertFalse(resNaNQ.activeMask[k], "NaN qIn must return inactive mask[$k]")
-		}
-		assertTrue(resNaNQ.roomSigDeg.isFinite())
-		for (k in 0 until 8) assertTrue(resNaNQ.relSigDeg[k].isFinite())
-
-		qBad[5 * 36 + 0] = 0f
-		vBad[10 * 21 + 1] = Float.POSITIVE_INFINITY
-		val resInfV = net.infer(qBad, vBad, tLen, maskHmd = false)
-		for (k in 0 until 9) {
-			assertTrue(resInfV.corObsDeg[k].isFinite())
-			assertTrue(resInfV.corZfirmDeg[k].isFinite())
-		}
-
-		// Non-finite values inside Svf4HeadingResult / InferenceResult / upFrac passed to fuseSvf4AndTinyOri
+	fun testNonFiniteInputImmunityAcrossAutoHeadingRecovery() {
+		// Non-finite values inside Svf4HeadingResult / upFrac / otMe9 / appliedYawDeg passed to arbitrateSvf4PurePhysics
 		val svfBad = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { if (it == 2) Double.NaN else 10.0 },
 			maskObs = BooleanArray(9) { true },
@@ -1513,23 +1280,41 @@ class AutoHeadingRecoveryTest {
 			tstAcRms = 0.55,
 			graphSolved = true,
 		)
-		val oriBad = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 6) Double.NaN else 10.0 },
-			corZfirmDeg = DoubleArray(9) { 10.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = Double.NaN,
+		val otMeBad = DoubleArray(9) {
+			when (it) {
+				0 -> Double.NaN
+				2 -> Double.POSITIVE_INFINITY
+				4 -> -5.0
+				else -> 25.0
+			}
+		}
+		val appBad = DoubleArray(9) { if (it == 1) Double.NaN else 3.0 }
+		val fusedSafe = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfBad,
+			upFrac = 0.95,
+			calAcRms = 0.55,
+			tstAcRms = 0.55,
+			appliedYawDeg = appBad,
+			otMe9 = otMeBad,
 		)
-		val fusedSafe = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfBad, oriBad, 0.95, 0.55, 0.55)
-		val fusedBadUp = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfBad, oriBad, Double.NaN, 0.55, 0.55)
+		val fusedBadUp = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfBad,
+			upFrac = Double.NaN,
+			calAcRms = 0.55,
+			tstAcRms = 0.55,
+			appliedYawDeg = appBad,
+			otMe9 = otMeBad,
+		)
 		for (k in 0 until 9) {
 			assertTrue(fusedSafe.fusObsDeg[k].isFinite())
 			assertTrue(fusedSafe.fusSafeDeg[k].isFinite())
+			assertTrue(fusedSafe.wStrap[k].isFinite())
 			assertTrue(fusedBadUp.fusSafeDeg[k].isFinite())
+			assertTrue(fusedBadUp.wStrap[k].isFinite())
 		}
 
 		// Direct ingestion + MHE step with NaN & zero quaternion
-		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator(), net)
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
 		val qZero = Quaternion(0f, 0f, 0f, 0f)
 		val qNaN = Quaternion(0f, Float.NaN, 0f, 1f)
 		val qImu = Array(9) { Quaternion.IDENTITY }
@@ -1680,22 +1465,12 @@ class AutoHeadingRecoveryTest {
 		)
 		assertTrue(svfModestChest.chInfo < 180.0)
 
-		// Agreeing TinyOri (oriZf0 = 0 so roomUncorr triggers on leg median > 8 deg, while CHEST agrees within 1 deg)
-		val oriWalking = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = doubleArrayOf(2.12, -32.71, 9.10, -3.13, 6.57, 10.02, 8.01, -10.52, -0.45),
-			corZfirmDeg = doubleArrayOf(0.0, -34.83, 2.07, 0.0, 0.0, 0.20, 0.0, -0.11, 0.0),
-			maskZfirm = booleanArrayOf(false, true, true, false, false, false, false, false, false),
-			relSigDeg = DoubleArray(8) { 3.5 },
-			roomSigDeg = 3.56,
-		)
-		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfModestChest,
-			ori = oriWalking,
 			upFrac = 1.0,
 			calAcRms = 0.407,
 			tstAcRms = 0.220,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
 			appliedYawDeg = doubleArrayOf(0.0, -29.04, 4.06, -1.75, 1.88, 7.19, 1.15, -0.50, 0.0),
 		)
 		assertTrue(
@@ -1711,8 +1486,9 @@ class AutoHeadingRecoveryTest {
 			"R_SH must recover cleanly without CHEST/HIP zero-prior stall (safe=${fused.fusSafeDeg[6]})",
 		)
 
-		// Verify scalar fallback (graphSolved=false) also evaluates HIP against nodeInfo[0] rather than chInfo
-		val svfFallback = AutoHeadingRecovery.Svf4HeadingResult(
+		// Verify HIP evaluates nodeInfo[0] >= 180 when chInfo = 133 >= 90 and graphSolved = true,
+		// while graphSolved = false strictly HOLDs appliedYawDeg.
+		val svfSolvedHip = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { if (it == 0) 8.5 else 0.0 },
 			maskObs = BooleanArray(9) { true },
 			nodeInfo = DoubleArray(9) { if (it == 0) 310.0 else 500.0 },
@@ -1720,53 +1496,37 @@ class AutoHeadingRecoveryTest {
 			uprightFrac = 1.0,
 			meanEdgeR = 0.95,
 			tstAcRms = 0.30,
-			graphSolved = false,
+			graphSolved = true,
 		)
-		val oriFallbackHip = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 0) 8.0 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 0) 8.0 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 0 },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val fusedFallback = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfFallback,
-			ori = oriFallbackHip,
+		val fusedHipOk = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfSolvedHip,
 			upFrac = 1.0,
 			calAcRms = 0.40,
 			tstAcRms = 0.30,
 			calLocked = true,
 		)
 		assertTrue(
-			fusedFallback.fusSafeDeg[0] > 4.0,
-			"Fallback path must use nodeInfo[0]=310 for HIP while chInfo=133>=90 (got ${fusedFallback.fusSafeDeg[0]})",
+			fusedHipOk.fusSafeDeg[0] > 4.0,
+			"Pure-physics arbiter must use nodeInfo[0]=310 for HIP while chInfo=133>=90 (got ${fusedHipOk.fusSafeDeg[0]})",
 		)
-
-		// Uncorroborated CHEST (ori disagrees) in 90..180 chInfo keeps zeroPriorW[CHEST]=0.80 shrink protection
-		val oriUncorrChest = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 0.0 },
-			corZfirmDeg = DoubleArray(9),
-			maskZfirm = BooleanArray(9),
-			relSigDeg = DoubleArray(8) { 3.5 },
-			roomSigDeg = 3.5,
-		)
-		val fusedUncorrChest = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfModestChest,
-			ori = oriUncorrChest,
+		val fusedUnsolved = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfSolvedHip.copy(graphSolved = false),
 			upFrac = 1.0,
-			calAcRms = 0.407,
-			tstAcRms = 0.220,
+			calAcRms = 0.40,
+			tstAcRms = 0.30,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
+			appliedYawDeg = DoubleArray(9) { 3.25 },
 		)
-		assertTrue(
-			fusedUncorrChest.fusObsDeg[2] < 6.0,
-			"Uncorroborated CHEST (chInfo=133, ori=0) must remain shrunk by zeroPriorW (got ${fusedUncorrChest.fusObsDeg[2]})",
+		assertEquals(
+			3.25,
+			fusedUnsolved.fusSafeDeg[0],
+			0.0,
+			"graphSolved=false must strictly HOLD appliedYawDeg[0]",
 		)
 
-		// Torso-to-room anchor < 90.0 (weak HMD->CHEST) + sideways look MUST keep 0.000 deg output across all 9 IMUs
+		// Torso-to-room anchor < 90.0 (weak HMD->CHEST) MUST hold HIP at appliedYawDeg[0] even with strong HIP nodeInfo
 		val svfWeakRoom = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = DoubleArray(9),
+			dTst = DoubleArray(9).apply { this[8] = -15.0 * d2r },
 			infTst = DoubleArray(9) { 400.0 },
 			rTst = DoubleArray(9) { 0.95 },
 			dChTst = 0.0,
@@ -1781,24 +1541,20 @@ class AutoHeadingRecoveryTest {
 			upFrac = 1.0,
 			tstAcRms = 0.35,
 		)
-		val oriLook = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 45.0 },
-			corZfirmDeg = DoubleArray(9) { 45.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 3.5 },
-			roomSigDeg = 3.5,
-		)
-		val fusedWeakRoomLook = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedWeakRoom = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfWeakRoom,
-			ori = oriLook,
 			upFrac = 1.0,
 			calAcRms = 0.40,
 			tstAcRms = 0.35,
 			calLocked = true,
+			appliedYawDeg = DoubleArray(9) { 2.5 },
 		)
-		for (k in 0 until 9) {
-			assertEquals(0.0, fusedWeakRoomLook.fusSafeDeg[k], 0.0, "Weak room anchor + sideways look leaked on IMU $k")
-		}
+		assertEquals(
+			2.5,
+			fusedWeakRoom.fusSafeDeg[0],
+			0.0,
+			"Weak room anchor (chInfo=60 < 90) must strictly HOLD HIP at appliedYawDeg[0]",
+		)
 	}
 
 	@Test
@@ -1807,7 +1563,7 @@ class AutoHeadingRecoveryTest {
 		val calLockedArr = BooleanArray(9) { true }
 		val calEdgeInfo = DoubleArray(9) { 500.0 }
 
-		fun evalLegAndArm(legInf: Double, armInf: Double): Pair<Double, Double> {
+		fun evalLegAndArm(legInf: Double, armInf: Double, heldArm: Double = 0.0): Pair<Double, Double> {
 			val dTst = DoubleArray(9).apply {
 				this[3] = 8.0 * d2r // E3 -> R_TH = +8.0 deg
 				this[7] = 8.0 * d2r // E7 -> R_UA = +8.0 deg
@@ -1832,37 +1588,30 @@ class AutoHeadingRecoveryTest {
 				upFrac = 1.0,
 				tstAcRms = 0.45,
 			)
-			val ori = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { if (it == 4 || it == 8) 8.0 else 0.0 },
-				corZfirmDeg = DoubleArray(9),
-				maskZfirm = BooleanArray(9),
-				relSigDeg = DoubleArray(8) { 3.0 },
-				roomSigDeg = 3.0,
-			)
-			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 				svf = svf,
-				ori = ori,
 				upFrac = 1.0,
 				calAcRms = 0.45,
 				tstAcRms = 0.45,
 				calLocked = true,
-				recentSvfVeto = BooleanArray(9),
+				appliedYawDeg = DoubleArray(9) { if (it == 8) heldArm else 0.0 },
 			)
 			return fused.fusSafeDeg[4] to fused.fusSafeDeg[8]
 		}
 
-		val (rTh180, rUa180) = evalLegAndArm(180.0, 180.0)
+		val (rTh180, rUa180) = evalLegAndArm(180.0, 180.0, heldArm = 4.25)
 		val (rTh205, _) = evalLegAndArm(205.0, 180.0)
-		val (rTh247, rUa225) = evalLegAndArm(247.4, 225.4)
+		val (rTh247, rUa225) = evalLegAndArm(247.4, 225.4, heldArm = 4.25)
 		val (rTh251, _) = evalLegAndArm(250.6, 180.0)
-		val (rTh281, rUa281) = evalLegAndArm(281.25, 281.25)
+		val (rTh281, rUa281) = evalLegAndArm(281.25, 281.25, heldArm = 4.25)
 
 		assertEquals(0.0, rTh180, 1e-9, "Leg svfConf at MIN_EDGE_INFO=180.0 must be 0.0")
-		assertEquals(0.0, rUa180, 1e-9, "Arm svfConf at MIN_EDGE_INFO=180.0 must be 0.0")
 		assertTrue(rTh205 > 1.0, "Leg at inf=205 must not be muted by old 250 deadzone (got $rTh205)")
 		assertTrue(rTh247 > rTh205 && rTh251 > rTh247 && rTh281 > rTh251, "Leg svfConf ramp must rise monotonically on 180..281.25")
-		assertTrue(rUa225 > 0.25 && rUa225 < rTh247 * 0.5, "Arm at inf=225.4 must unmute smoothly without linear gesture spikes (got $rUa225)")
-		assertTrue(rUa281 > 6.0, "Arm reaches full confidence at 281.25 (got $rUa281)")
+		// Upper arms (k >= 7) are owned exclusively by BgRef 6-DoF HMM and always HOLD in online SVF4.
+		assertEquals(4.25, rUa180, 0.0, "R_UA must strictly HOLD appliedYawDeg at inf=180")
+		assertEquals(4.25, rUa225, 0.0, "R_UA must strictly HOLD appliedYawDeg at inf=225.4")
+		assertEquals(4.25, rUa281, 0.0, "R_UA must strictly HOLD appliedYawDeg at inf=281.25")
 
 		val held = doubleArrayOf(1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0)
 		val svfQuiet = AutoHeadingRecovery.buildFactorGraphSvf4Result(
@@ -1881,15 +1630,8 @@ class AutoHeadingRecoveryTest {
 			upFrac = 0.96,
 			tstAcRms = 0.08,
 		)
-		val fusedQuiet = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedQuiet = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfQuiet,
-			ori = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { 45.0 },
-				corZfirmDeg = DoubleArray(9) { 45.0 },
-				maskZfirm = BooleanArray(9) { true },
-				relSigDeg = DoubleArray(8) { 3.0 },
-				roomSigDeg = 3.0,
-			),
 			upFrac = 0.96,
 			calAcRms = 0.45,
 			tstAcRms = 0.08,
@@ -1929,7 +1671,22 @@ class AutoHeadingRecoveryTest {
 		assertEquals(0.0, svf.chInfo, 0.0, "chInfo must stay 0.0 when HIP(0) has no path to CHEST(2)")
 		assertEquals(500.0, svf.nodeInfo[2], 1e-9, "nodeInfo[CHEST(2)] must preserve HMD->CHEST anchor info")
 
-		// Even when activeCount == 0 (90 <= nodeInfo[2] < 180) and HIP(0) is invalid, CHEST(2) fallback keeps hasSvfRoom true and svfRoomMed == 14 deg.
+		val fusedStrongCh = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svf,
+			upFrac = 0.90,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = false,
+		)
+		assertTrue(
+			fusedStrongCh.fusSafeDeg[2] > 10.0,
+			"CHEST(2) room recovery must remain active without HIP(0) when nodeInfo[2]=500, got ${fusedStrongCh.fusSafeDeg[2]}",
+		)
+		assertEquals(0.0, fusedStrongCh.fusSafeDeg[0], 1e-9, "Disconnected HIP(0) must HOLD at 0.0 deg")
+		assertEquals(0.0, fusedStrongCh.fusSafeDeg[1], 1e-9, "Disconnected WAIST(1) must HOLD at 0.0 deg")
+		assertEquals(0.0, fusedStrongCh.fusSafeDeg[3], 1e-9, "Disconnected L_TH(3) must HOLD at 0.0 deg")
+
+		// Below MIN_EDGE_INFO (150 < 180), pure-physics arbiter holds CHEST(2) cleanly without uncorroborated drift.
 		val svfMidCh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9),
 			infTst = DoubleArray(9),
@@ -1947,23 +1704,16 @@ class AutoHeadingRecoveryTest {
 			tstAcRms = 0.45,
 		)
 		assertEquals(150.0, svfMidCh.nodeInfo[2], 1e-9)
-		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fusedMidCh = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfMidCh,
-			ori = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { 14.0 },
-				corZfirmDeg = DoubleArray(9) { 14.0 },
-				maskZfirm = BooleanArray(9) { true },
-				relSigDeg = DoubleArray(8) { 3.0 },
-				roomSigDeg = 3.0,
-			),
 			upFrac = 0.90,
 			calAcRms = 0.45,
 			tstAcRms = 0.45,
 			calLocked = false,
+			appliedYawDeg = DoubleArray(9) { if (it == 2) 3.5 else 0.0 },
 		)
-		assertTrue(fused.fusSafeDeg[2] > 5.0, "CHEST(2) room recovery must remain active without HIP(0), got ${fused.fusSafeDeg[2]}")
-		assertTrue(fused.fusSafeDeg[1] > 5.0, "Room corroboration via CHEST(2) fallback must allow TinyOri room recovery on WAIST(1) without HIP(0), got ${fused.fusSafeDeg[1]}")
-		assertEquals(0.0, fused.fusSafeDeg[3], 1e-9, "Uncorroborated leg L_TH(3) with sni==0 must HOLD at 0.0 deg, got ${fused.fusSafeDeg[3]}")
+		assertEquals(3.5, fusedMidCh.fusSafeDeg[2], 1e-9, "CHEST(2) with inf=150 < MIN_EDGE_INFO must HOLD appliedYawDeg[2]")
+		assertEquals(0.0, fusedMidCh.fusSafeDeg[3], 1e-9, "Uncorroborated leg L_TH(3) must HOLD at 0.0 deg")
 	}
 
 	@Test
@@ -2070,100 +1820,61 @@ class AutoHeadingRecoveryTest {
 		assertEquals(0.5 * walkInf[5], midInf[5], walkInf[5] * 0.02, "Mid-sagittal eFwd=0.18 must yield ~0.5x shin info (R)")
 	}
 
+	/**
+	 * Invariant: computeOnlineStrapWeights implements smoothstep(3.0, 12.0, nodeMe) with
+	 * CHEST = 1.0, upper arms (7..8) = 0.0, parent-child min chain on thighs/shins, and
+	 * 6T dropWaist mirroring HIP -> WAIST.
+	 * Tier: Tier 1 (pure logic/math, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
 	@Test
-	fun testPreCalibrationStrapGuardPreservesTinyOriOnHipAndThighs() {
-		val d2r = PI / 180.0
-		val calLockedArr = BooleanArray(9) { true }
-		val strongInfo = DoubleArray(9) { 1200.0 }
-		val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = DoubleArray(9),
-			infTst = strongInfo,
-			rTst = DoubleArray(9) { 0.96 },
-			dChTst = 10.0 * d2r,
-			infChTst = 1200.0,
-			calLocked = true,
-			calEdgeLocked = calLockedArr,
-			calEdgeYaw = DoubleArray(9),
-			calEdgeInfo = strongInfo,
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 1200.0,
-			upFrac = 1.0,
-			tstAcRms = 0.45,
-		)
-		// TinyOri agrees within 8 deg (4.0 vs 10.0) and reports smaller offset than SVF4.
-		val ori = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { 4.0 },
-			corZfirmDeg = DoubleArray(9) { 4.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-
-		val preCal = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svf,
-			ori = ori,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			strapAllGreen = false,
-		)
-		val allGreen = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svf,
-			ori = ori,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			strapAllGreen = true,
-		)
-
-		for (k in intArrayOf(0, 3, 4)) {
-			assertTrue(
-				preCal.fusObsDeg[k] < allGreen.fusObsDeg[k] - 0.3,
-				"Pre-cal strap guard must keep TinyOri pull on IMU $k: preCal=${preCal.fusObsDeg[k]}, green=${allGreen.fusObsDeg[k]}",
-			)
-			assertTrue(
-				preCal.fusSafeDeg[k] < allGreen.fusSafeDeg[k] - 0.8,
-				"Pre-cal strap guard must not apply high-conf SVF4 override on IMU $k: preCal=${preCal.fusSafeDeg[k]}, green=${allGreen.fusSafeDeg[k]}",
-			)
+	fun testComputeOnlineStrapWeightsSmoothstepAndParentChildChainMonotonicity() {
+		// All-zero straps: CHEST=1.0, all other body/legs/arms = 0.0
+		val wZero = AutoHeadingRecovery.computeOnlineStrapWeights(DoubleArray(9))
+		assertEquals(1.0, wZero[2], 0.0)
+		for (k in intArrayOf(0, 1, 3, 4, 5, 6, 7, 8)) {
+			assertEquals(0.0, wZero[k], 0.0, "Zero otMe must yield wStrap[$k] == 0.0")
 		}
 
-		// Under recentSvfVeto, pre-calibration still allows TinyOri temperingTowardZero while locked straps block it.
-		val vetoAll = BooleanArray(9) { true }
-		val preCalVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svf,
-			ori = ori,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			recentSvfVeto = vetoAll,
-			strapAllGreen = false,
-		)
-		val greenVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svf,
-			ori = ori,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			recentSvfVeto = vetoAll,
-			strapAllGreen = true,
-		)
+		// Converged straps: body/legs = 1.0, upper arms strictly 0.0
+		val wFull = AutoHeadingRecovery.computeOnlineStrapWeights(DoubleArray(9) { 100.0 })
+		for (k in 0..6) assertEquals(1.0, wFull[k], 0.0, "Converged otMe must yield wStrap[$k] == 1.0")
+		assertEquals(0.0, wFull[7], 0.0, "L_UA wStrap must always be 0.0")
+		assertEquals(0.0, wFull[8], 0.0, "R_UA wStrap must always be 0.0")
 
-		for (k in intArrayOf(0, 3, 4)) {
-			assertTrue(
-				preCalVeto.fusObsDeg[k] < greenVeto.fusObsDeg[k] - 0.3,
-				"Pre-cal veto temperingTowardZero must temper IMU $k toward TinyOri: preCal=${preCalVeto.fusObsDeg[k]}, green=${greenVeto.fusObsDeg[k]}",
-			)
-		}
+		// null otMe defaults to converged body/legs and 0.0 arms
+		val wNull = AutoHeadingRecovery.computeOnlineStrapWeights(null)
+		for (k in 0..6) assertEquals(1.0, wNull[k], 0.0)
+		assertEquals(0.0, wNull[7], 0.0)
+		assertEquals(0.0, wNull[8], 0.0)
+
+		// Exact smoothstep(3.0, 12.0, x) boundaries & parent-child min on shins:
+		// hipMe = 25.0, L_TH edge E2 = 7.5 (exact midpoint -> 0.5), L_SH edge E4 = 25.0 -> L_SH clamped by parent L_TH to 0.5.
+		// R_TH edge E3 = 25.0 -> 1.0, R_SH edge E5 = 3.0 -> 0.0.
+		val otChain = doubleArrayOf(25.0, 25.0, 7.5, 25.0, 25.0, 3.0, 25.0, 25.0, 25.0)
+		val wChain = AutoHeadingRecovery.computeOnlineStrapWeights(otChain)
+		assertEquals(1.0, wChain[0], 1e-12)
+		assertEquals(1.0, wChain[1], 1e-12)
+		assertEquals(1.0, wChain[2], 1e-12)
+		assertEquals(0.5, wChain[3], 1e-12, "L_TH at me=7.5 must sit at smoothstep midpoint 0.5")
+		assertEquals(0.5, wChain[5], 1e-12, "L_SH must inherit parent-child min(E2=7.5, E4=25.0) -> 0.5")
+		assertEquals(1.0, wChain[4], 1e-12, "R_TH at me=25.0 must be 1.0")
+		assertEquals(0.0, wChain[6], 1e-12, "R_SH at me=3.0 must be 0.0")
+		assertEquals(0.0, wChain[7], 0.0)
+		assertEquals(0.0, wChain[8], 0.0)
+
+		// 6T (dropWaist = true) uses E8 for both HIP and WAIST and ignores E0/E1
+		val ot6t = doubleArrayOf(25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 0.0, 0.0, 7.5)
+		val w6t = AutoHeadingRecovery.computeOnlineStrapWeights(ot6t, dropWaist = true)
+		assertEquals(0.5, w6t[0], 1e-12, "6T HIP must read E8=7.5 -> 0.5")
+		assertEquals(0.5, w6t[1], 1e-12, "6T WAIST must mirror HIP -> 0.5")
+		assertEquals(0.5, w6t[3], 1e-12, "6T L_TH must be bounded by hipMe=7.5 -> 0.5")
+		assertEquals(0.5, w6t[5], 1e-12, "6T L_SH must be bounded by hipMe=7.5 -> 0.5")
 	}
 
 	@Test
-	fun testChestOpposeGuardBlocksFalseJumpWhileGazeImmuneUnwindClearsZero() {
-		// Part A1: directSvfOppose / chestCandOppose blocks false roomUncorr CHEST jump when SVF4 sees 0 deg with info >= 60.
+	fun testPurePhysicsChestHoldOnWeakOrMissingAnchorAndGazeImmuneUnwind() {
+		// Part A1: weak CHEST (infChTst=120 < MIN_EDGE_INFO=180) holds appliedYawDeg cleanly.
 		val svfMidChZero = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9),
 			infTst = DoubleArray(9),
@@ -2180,31 +1891,24 @@ class AutoHeadingRecoveryTest {
 			upFrac = 1.0,
 			tstAcRms = 0.45,
 		)
-		val oriFalseChest = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 2) 28.0 else 15.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 2) 28.0 else 15.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val blockedByOppose = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val heldChest = DoubleArray(9) { if (it == 2) 12.0 else 0.0 }
+		val blockedWeakCh = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfMidChZero,
-			ori = oriFalseChest,
 			upFrac = 1.0,
 			calAcRms = 0.45,
 			tstAcRms = 0.45,
 			calLocked = true,
-			appliedYawDeg = DoubleArray(9),
+			appliedYawDeg = heldChest,
 			sidewaysGazeActive = false,
 		)
 		assertEquals(
-			0.0,
-			blockedByOppose.fusSafeDeg[2],
+			12.0,
+			blockedWeakCh.fusSafeDeg[2],
 			1e-9,
-			"CHEST directSvfOppose/chestCandOppose must block false roomUncorr jump, got ${blockedByOppose.fusSafeDeg[2]}",
+			"Weak CHEST (inf=120 < MIN_EDGE_INFO) must HOLD appliedYawDeg[2], got ${blockedWeakCh.fusSafeDeg[2]}",
 		)
 
-		// Part A2: even without SVF4 CHEST info, sidewaysGazeActive blocks false roomUncorr CHEST jump.
+		// Part A2: missing CHEST anchor (infChTst=0) holds regardless of sidewaysGazeActive.
 		val svfNoCh = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9),
 			infTst = DoubleArray(9),
@@ -2221,75 +1925,27 @@ class AutoHeadingRecoveryTest {
 			upFrac = 1.0,
 			tstAcRms = 0.45,
 		)
-		val noGazeFallback = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfNoCh,
-			ori = oriFalseChest,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			appliedYawDeg = DoubleArray(9),
-			sidewaysGazeActive = false,
-		)
-		val blockedByGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfNoCh,
-			ori = oriFalseChest,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			appliedYawDeg = DoubleArray(9),
-			sidewaysGazeActive = true,
-		)
-		assertEquals(0.0, noGazeFallback.fusSafeDeg[2], 1e-9, "Uncorroborated CHEST (baseRoom==0) must HOLD at 0.0 deg even without sideways gaze, got ${noGazeFallback.fusSafeDeg[2]}")
-		assertEquals(
-			0.0,
-			blockedByGaze.fusSafeDeg[2],
-			1e-9,
-			"sidewaysGazeActive must block false roomUncorr CHEST jump, got ${blockedByGaze.fusSafeDeg[2]}",
-		)
+		for (gaze in booleanArrayOf(false, true)) {
+			val noChRes = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+				svf = svfNoCh,
+				upFrac = 1.0,
+				calAcRms = 0.45,
+				tstAcRms = 0.45,
+				calLocked = true,
+				appliedYawDeg = heldChest,
+				sidewaysGazeActive = gaze,
+			)
+			assertEquals(
+				12.0,
+				noChRes.fusSafeDeg[2],
+				1e-9,
+				"Uncorroborated CHEST (inf=0, gaze=$gaze) must HOLD exact appliedYawDeg[2], got ${noChRes.fusSafeDeg[2]}",
+			)
+		}
 
-		// Part A3: when baseRoom != 0 (svfStrongCorroborated), baseline without gaze accepts CHEST while sidewaysGazeActive blocks it to 0.0.
-		val svfStrongCorrobNoCh = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = DoubleArray(9) { if (it in 3..4) 15.0 else 0.0 },
-			maskObs = BooleanArray(9) { it in 3..4 },
-			nodeInfo = DoubleArray(9) { if (it in 3..4) 500.0 else 0.0 },
-			chInfo = 0.0,
-			uprightFrac = 1.0,
-			meanEdgeR = 0.94,
-			tstAcRms = 0.45,
-		)
-		val oriCorrobChest = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 0 || it == 2) 28.0 else 15.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 0 || it == 2) 28.0 else 15.0 },
-			maskZfirm = BooleanArray(9) { true },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val corrobNoGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfStrongCorrobNoCh,
-			ori = oriCorrobChest,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			appliedYawDeg = DoubleArray(9),
-			sidewaysGazeActive = false,
-		)
-		val corrobBlockedByGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfStrongCorrobNoCh,
-			ori = oriCorrobChest,
-			upFrac = 1.0,
-			calAcRms = 0.45,
-			tstAcRms = 0.45,
-			calLocked = true,
-			appliedYawDeg = DoubleArray(9),
-			sidewaysGazeActive = true,
-		)
-		assertTrue(corrobNoGaze.fusSafeDeg[2] > 10.0, "Corroborated baseRoom!=0 baseline without gaze must accept CHEST candidate, got ${corrobNoGaze.fusSafeDeg[2]}")
-		assertEquals(0.0, corrobBlockedByGaze.fusSafeDeg[2], 1e-9, "sidewaysGazeActive must block corroborated roomUncorr CHEST candidate, got ${corrobBlockedByGaze.fusSafeDeg[2]}")
-
-		// Part B: gaze-immune unwind - strong SVF4 seeing zero still clears held CHEST yaw during a sideways head glance.
+		// Part B: gaze-immune unwind via Polish A scz - strong SVF4 seeing 0.0 deg during sideways head glance
+		// unwinds held CHEST to +0.15 deg floor when |hold| > 2.0 and straps converged, exact 0.0 when |hold| <= 2.0,
+		// and holds 12.0 when torso straps are not yet converged (wStrap[0] < 1.0).
 		val strongInfo = DoubleArray(9) { 800.0 }
 		val svfStrongZero = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 			dTst = DoubleArray(9),
@@ -2307,39 +1963,76 @@ class AutoHeadingRecoveryTest {
 			upFrac = 1.0,
 			tstAcRms = 0.45,
 		)
-		val heldChest = DoubleArray(9) { if (it == 2) 12.0 else 0.0 }
-		val oriStaleChest = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 2) 12.0 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 2) 12.0 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 2 },
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-		)
-		val unwindDuringGaze = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val unwindDuringGaze = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfStrongZero,
-			ori = oriStaleChest,
 			upFrac = 1.0,
 			calAcRms = 0.45,
 			tstAcRms = 0.45,
 			calLocked = true,
 			appliedYawDeg = heldChest,
 			sidewaysGazeActive = true,
+			otMe9 = DoubleArray(9) { 25.0 },
+		)
+		assertEquals(
+			0.15,
+			unwindDuringGaze.fusSafeDeg[2],
+			1e-9,
+			"Polish A scz must unwind held CHEST=12.0 to +0.15 deg zero-bleed floor during sideways gaze, got ${unwindDuringGaze.fusSafeDeg[2]}",
+		)
+		val smallHeldChest = DoubleArray(9) { if (it == 2) 1.5 else 0.0 }
+		val unwindSmallDuringGaze = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfStrongZero,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = smallHeldChest,
+			sidewaysGazeActive = true,
+			otMe9 = DoubleArray(9) { 25.0 },
 		)
 		assertEquals(
 			0.0,
-			unwindDuringGaze.fusSafeDeg[2],
+			unwindSmallDuringGaze.fusSafeDeg[2],
 			1e-9,
-			"svfClearedZero must unwind CHEST cleanly to 0 deg during sideways head glance, got ${unwindDuringGaze.fusSafeDeg[2]}",
+			"Polish A scz must clear small |hold|<=2.0 CHEST cleanly to 0.0 deg during sideways gaze",
+		)
+		val holdUnstrappedChest = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfStrongZero,
+			upFrac = 1.0,
+			calAcRms = 0.45,
+			tstAcRms = 0.45,
+			calLocked = true,
+			appliedYawDeg = heldChest,
+			sidewaysGazeActive = true,
+			otMe9 = DoubleArray(9) { 6.0 },
+		)
+		assertEquals(
+			12.0,
+			holdUnstrappedChest.fusSafeDeg[2],
+			1e-9,
+			"Polish A scz must NOT zero-bleed CHEST while torso strap wStrap[0] < 1.0",
 		)
 	}
 
+	/**
+	 * Invariant: Polish A scz zero-bleed (|hold| <= 2.0 vs |hold| > 2.0 with +/-0.15 deg floor and
+	 * wStrap >= 1.0 requirement), 3.0 deg high-conf deadzone, 0.35 deg holdFloor, and high-conf ramp
+	 * match canonical SHARK pure-physics arbitration.
+	 * Tier: Tier 1 (pure logic/math, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
 	@Test
-	fun testHighConfDeadzoneAndUnconditionalHoldFloorClearZeroBand() {
+	fun testHighConfDeadzonePolishASczZeroBleedAndHoldFloor() {
 		val d2r = PI / 180.0
 		val calLockedArr = BooleanArray(9) { true }
 		val strongInfo = DoubleArray(9) { 1200.0 }
 
-		fun evalHip(yawDeg: Double, holdYawDeg: Double, strapAllGreen: Boolean): Double {
+		fun evalHip(
+			yawDeg: Double,
+			holdYawDeg: Double,
+			otMeVal: Double = 25.0,
+			sidewaysGaze: Boolean = false,
+		): Double {
 			val svf = AutoHeadingRecovery.buildFactorGraphSvf4Result(
 				dTst = DoubleArray(9),
 				infTst = strongInfo,
@@ -2356,75 +2049,740 @@ class AutoHeadingRecoveryTest {
 				upFrac = 1.0,
 				tstAcRms = 0.45,
 			)
-			val ori = AutoHeadingOriKotlinNet.InferenceResult(
-				corObsDeg = DoubleArray(9) { yawDeg },
-				corZfirmDeg = DoubleArray(9) { yawDeg },
-				maskZfirm = BooleanArray(9) { true },
-				relSigDeg = DoubleArray(8) { 3.0 },
-				roomSigDeg = 3.0,
-			)
-			val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+			val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 				svf = svf,
-				ori = ori,
 				upFrac = 1.0,
 				calAcRms = 0.45,
 				tstAcRms = 0.45,
 				calLocked = true,
 				appliedYawDeg = DoubleArray(9) { holdYawDeg },
-				strapAllGreen = strapAllGreen,
+				sidewaysGazeActive = sidewaysGaze,
+				otMe9 = DoubleArray(9) { otMeVal },
 			)
 			return fused.fusSafeDeg[0]
 		}
 
-		// 1. Inside 2.5 deg svfClearedZero band (2.4 deg) with rampConf == 1.0 (holdYaw = 2.0 <= 3.0):
-		//    3.0 deg high-conf deadzone strictly encloses 2.5 deg band so svfClearedZero clears cleanly to 0.0.
+		// 1. Polish A |hold| <= 2.0: 2.4 deg inside 2.5 deg scz band clears cleanly to 0.0 when straps converged.
 		assertEquals(
 			0.0,
-			evalHip(yawDeg = 2.4, holdYawDeg = 2.0, strapAllGreen = true),
+			evalHip(yawDeg = 2.4, holdYawDeg = 2.0),
 			1e-9,
-			"2.4 deg inside svfClearedZero band must clear to 0.0 with 3.0 deg high-conf deadzone",
-		)
-		assertEquals(
-			0.0,
-			evalHip(yawDeg = 2.4, holdYawDeg = 8.0, strapAllGreen = true),
-			1e-9,
-			"2.4 deg inside svfClearedZero band must unwind held 8.0 deg cleanly to 0.0",
+			"2.4 deg inside |hold|<=2.0 scz band must clear to 0.0",
 		)
 
-		// 2. Above 2.5 deg zero-clear band but inside 3.0 deg high-conf deadzone (2.8 deg): must hold without snapping.
+		// 2. Polish A |hold| > 2.0:
+		//    - Same-sign 2.4 deg > 2.0 deg tightened band: MUST hold 8.0 deg (prevents premature zero-bleed).
+		//    - Same-sign 1.8 deg <= 2.0 deg: unwinds to syK = 1.8 deg (since |syK| >= 0.15).
+		//    - Tiny 0.05 deg < 0.15 deg: clamps at +/-0.15 deg floor with sign of hold!
+		//    - Opposite-sign -2.5 deg <= 2.8 deg: unwinds to syK = -2.5 deg.
+		//    - Unconverged strap (otMe=7.5 -> wStrap=0.5 < 1.0): scz disabled -> holds exact 8.0 deg.
+		assertEquals(
+			8.0,
+			evalHip(yawDeg = 2.4, holdYawDeg = 8.0),
+			1e-9,
+			"Polish A |hold|>2.0 must reject same-sign 2.4 deg (> 2.0) and HOLD 8.0 deg",
+		)
+		assertEquals(
+			1.8,
+			evalHip(yawDeg = 1.8, holdYawDeg = 8.0),
+			1e-9,
+			"Polish A |hold|>2.0 scz at syK=1.8 (>=0.15) must return syK=1.8 deg",
+		)
+		assertEquals(
+			0.15,
+			evalHip(yawDeg = 0.05, holdYawDeg = 8.0),
+			1e-9,
+			"Polish A |hold|>2.0 scz at |syK|<0.15 must enforce +0.15 deg floor for positive hold",
+		)
+		assertEquals(
+			-0.15,
+			evalHip(yawDeg = -0.05, holdYawDeg = -8.0),
+			1e-9,
+			"Polish A |hold|>2.0 scz at |syK|<0.15 must enforce -0.15 deg floor for negative hold",
+		)
+		assertEquals(
+			-2.5,
+			evalHip(yawDeg = -2.5, holdYawDeg = 8.0),
+			1e-9,
+			"Polish A |hold|>2.0 opposite-sign syK=-2.5 (<=2.8) must unwind to -2.5 deg",
+		)
+		assertEquals(
+			8.0,
+			evalHip(yawDeg = 1.8, holdYawDeg = 8.0, otMeVal = 7.5),
+			1e-9,
+			"Polish A scz must require converged wStrap >= 1.0 (hold 8.0 when otMe=7.5)",
+		)
+
+		// 3. Above 2.5 deg zero-clear band but inside 3.0 deg high-conf deadzone (2.8 deg): must hold without snapping.
 		assertEquals(
 			2.0,
-			evalHip(yawDeg = 2.8, holdYawDeg = 2.0, strapAllGreen = true),
+			evalHip(yawDeg = 2.8, holdYawDeg = 2.0),
 			1e-9,
-			"2.8 deg outside svfClearedZero band must preserve holdYaw under 3.0 deg deadzone",
+			"2.8 deg outside scz band must preserve holdYaw under 3.0 deg deadzone",
 		)
 		assertEquals(
 			0.0,
-			evalHip(yawDeg = 3.0, holdYawDeg = 0.0, strapAllGreen = true),
+			evalHip(yawDeg = 3.0, holdYawDeg = 0.0),
 			1e-9,
 			"High-conf ramp must stay 0.0 at 3.0 deg deadzone edge",
 		)
 
-		// 3. Unconditional holdFloor = 0.35 prevents micro-ramp sag at 3.5 deg:
+		// 4. Unconditional holdFloor = 0.35 prevents micro-ramp sag at 3.5 deg:
 		//    softRampHighConfDeg(3.5) ~= 0.259 deg < 0.35 (with rampConf == 1.0, holdYaw = 2.0)
-		//    softRampDeg(3.5) ~= 0.079 deg < 0.35 (with rampConf == 0.0, holdYaw = 6.0).
+		//    softRampDeg(3.5) ~= 0.079 deg < 0.35 (with ptz -> rampConf == 0.0, holdYaw = 6.0).
 		assertEquals(
 			2.0,
-			evalHip(yawDeg = 3.5, holdYawDeg = 2.0, strapAllGreen = true),
+			evalHip(yawDeg = 3.5, holdYawDeg = 2.0),
 			1e-9,
 			"Unconditional holdFloor=0.35 must preserve holdYaw when high-conf ramp output (~0.26 deg) < 0.35",
 		)
 		assertEquals(
 			6.0,
-			evalHip(yawDeg = 3.5, holdYawDeg = 6.0, strapAllGreen = false),
+			evalHip(yawDeg = 3.5, holdYawDeg = 6.0),
 			1e-9,
 			"Unconditional holdFloor=0.35 must preserve holdYaw when standard ramp output (~0.08 deg) < 0.35",
 		)
 
-		// 4. Above 3.0 deg deadzone (4.5 deg), high-conf ramp yields 2.25 deg vs standard ramp (~0.71 deg).
-		val highAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, strapAllGreen = true)
-		val lowAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, strapAllGreen = false)
+		// 5. Above 3.0 deg deadzone (4.5 deg), high-conf ramp yields 2.25 deg vs standard ramp (~0.71 deg when gaze disables rc).
+		val highAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, sidewaysGaze = false)
+		val lowAt45 = evalHip(yawDeg = 4.5, holdYawDeg = 0.0, sidewaysGaze = true)
 		assertEquals(2.25, highAt45, 0.05, "High-conf ramp at 4.5 deg must reach smoothstep midpoint 2.25 deg, got $highAt45")
 		assertTrue(lowAt45 < 1.0, "Standard ramp at 4.5 deg must stay below 1.0 deg, got $lowAt45")
+	}
+
+	/**
+	 * Invariant: Compact 25 s ringGaze5 (125 * 8 floats) matches a 600-slot reference ring identically
+	 * across 700 ticks (wrap > 125 and > 600) for chApp in {0, 15, -20}, yaw reset, pause/unpause,
+	 * and direct physQ9 / HMD position motion detection.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testRingGaze5WrapAround700TicksResetPauseAndPhysQ9MotionDetection() {
+		fun yawQuat(deg: Double): Quaternion {
+			val half = Math.toRadians(deg) * 0.5
+			return Quaternion(cos(half).toFloat(), 0f, sin(half).toFloat(), 0f)
+		}
+
+		fun refHasSidewaysGaze600(
+			refQ5: FloatArray,
+			refV5: FloatArray,
+			s5: Int,
+			tLen: Int,
+			chApp: Double,
+		): Boolean {
+			var vc = 0
+			var sc = 0
+			var lg = 0.0
+			val iStart = if (tLen < 125) 0 else tLen - 125
+			for (i in iStart until tLen) {
+				val r = ((s5 + i) % 600 + 600) % 600
+				val vOff = r * 21
+				val qOff = r * 36
+				val hx = refV5[vOff + 3].toDouble()
+				val hy = refV5[vOff + 4].toDouble()
+				val hz = refV5[vOff + 5].toDouble()
+				val hw = refV5[vOff + 6].toDouble()
+				val cx = refQ5[qOff + 8].toDouble()
+				val cy = refQ5[qOff + 9].toDouble()
+				val cz = refQ5[qOff + 10].toDouble()
+				val cw = refQ5[qOff + 11].toDouble()
+				val hfx = -2.0 * (hx * hz + hw * hy)
+				val hfz = -(1.0 - 2.0 * (hx * hx + hy * hy))
+				val cfx = -2.0 * (cx * cz + cw * cy)
+				val cfz = -(1.0 - 2.0 * (cx * cx + cy * cy))
+				if (hfx * hfx + hfz * hfz >= 0.03 && cfx * cfx + cfz * cfz >= 0.03) {
+					var diff = (atan2(-hfx, -hfz) * (180.0 / PI)) - (atan2(-cfx, -cfz) * (180.0 / PI) + chApp)
+					while (diff > 180.0) diff -= 360.0
+					while (diff <= -180.0) diff += 360.0
+					lg = abs(diff)
+					vc++
+					if (lg > 25.0) sc++
+				}
+			}
+			return vc > 0 && (lg > 25.0 || (sc.toDouble() / vc) >= 0.15)
+		}
+
+		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		val ring5GenField = AutoHeadingRecovery::class.java.getDeclaredField("ring5Gen").apply { isAccessible = true }
+		val refQ5 = FloatArray(600 * 36)
+		val refV5 = FloatArray(600 * 21)
+		var refW = 0
+		var refN = 0
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		val pHmd = Vector3(0f, 1.65f, 0f)
+		val chAppList = doubleArrayOf(0.0, 15.0, -20.0)
+
+		for (tick in 0 until 700) {
+			val chestDeg = 10.0 * sin(0.03 * tick)
+			val hmdDeg = when (tick) {
+				in 200..225 -> chestDeg + 40.0
+				in 371..380 -> chestDeg + 35.0
+				in 610..635 -> chestDeg - 32.0
+				else -> chestDeg + 5.0
+			}
+			val qChest = yawQuat(chestDeg)
+			val qHmd = yawQuat(hmdDeg)
+			for (j in 0 until 9) qImu[j] = Quaternion.IDENTITY
+			qImu[2] = qChest
+
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = qHmd,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = true,
+				push25Hz = false,
+				dtS = 0.2,
+			)
+
+			val rSlot = refW % 600
+			refQ5[rSlot * 36 + 8] = qChest.x
+			refQ5[rSlot * 36 + 9] = qChest.y
+			refQ5[rSlot * 36 + 10] = qChest.z
+			refQ5[rSlot * 36 + 11] = qChest.w
+			refV5[rSlot * 21 + 3] = qHmd.x
+			refV5[rSlot * 21 + 4] = qHmd.y
+			refV5[rSlot * 21 + 5] = qHmd.z
+			refV5[rSlot * 21 + 6] = qHmd.w
+			refW++
+			refN = min(refN + 1, 600)
+
+			val w5 = ah.getRing5WriteForTest()
+			val tLen = ah.getRing5CountForTest()
+			assertEquals(tick + 1, w5)
+			assertEquals(min(tick + 1, AutoHeadingRecovery.RING_GAZE5_CAP), tLen)
+			assertEquals((tick + 1) * AutoHeadingRecovery.SAMPLE_DT_5, ah.getMonotonicClockSForTest(), 1e-9)
+
+			val s5New = ((w5 - tLen) % AutoHeadingRecovery.RING_GAZE5_CAP + AutoHeadingRecovery.RING_GAZE5_CAP) % AutoHeadingRecovery.RING_GAZE5_CAP
+			val s5Ref = ((refW - refN) % 600 + 600) % 600
+			val gazeCopy = ah.getRingGaze5CopyForTest()
+			for (chApp in chAppList) {
+				val got = ah.hasSidewaysGazeRing(gazeCopy, s5New, tLen, chApp)
+				val exp = refHasSidewaysGaze600(refQ5, refV5, s5Ref, refN, chApp)
+				assertEquals(exp, got, "ringGaze5 mismatch at tick=$tick, chApp=$chApp")
+			}
+		}
+
+		// Yaw reset & pause/unpause ring flush parity
+		val genBefore = ring5GenField.getInt(ah)
+		ah.onYawReset()
+		assertEquals(0, ah.getRing5CountForTest())
+		assertEquals(0, ah.getRing5WriteForTest())
+		assertEquals(genBefore + 1, ring5GenField.getInt(ah))
+
+		repeat(5) {
+			ah.ingestDirect5HzAnd25Hz(qImu, pHmd, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		}
+		assertEquals(5, ah.getRing5CountForTest())
+		val genPrePause = ring5GenField.getInt(ah)
+		ah.setPausedForTrackingState(true)
+		assertEquals(genPrePause + 1, ring5GenField.getInt(ah))
+		ah.onUnpauseTracking()
+		assertEquals(0, ah.getRing5CountForTest())
+		assertEquals(0, ah.getRing5WriteForTest())
+
+		// Direct physQ9 & HMD position motion detection parity
+		val ahMot = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
+		val qId = Array(9) { Quaternion.IDENTITY }
+		ahMot.setMotionSinceLastInferForTest(false)
+		ahMot.ingestDirect5HzAnd25Hz(qId, pHmd, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		assertTrue(ahMot.getMotionSinceLastInferForTest(), "First 5 Hz tick must set motionSinceLastInfer=true")
+
+		ahMot.setMotionSinceLastInferForTest(false)
+		ahMot.ingestDirect5HzAnd25Hz(qId, pHmd, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		assertFalse(ahMot.getMotionSinceLastInferForTest(), "Identical 5 Hz tick must leave motionSinceLastInfer=false")
+
+		qId[5] = yawQuat(1.0)
+		ahMot.setMotionSinceLastInferForTest(false)
+		ahMot.ingestDirect5HzAnd25Hz(qId, pHmd, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		assertTrue(ahMot.getMotionSinceLastInferForTest(), "1 deg rotation on slot 5 must set motionSinceLastInfer=true")
+
+		ahMot.setMotionSinceLastInferForTest(false)
+		ahMot.ingestDirect5HzAnd25Hz(qId, pHmd, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		assertFalse(ahMot.getMotionSinceLastInferForTest(), "Repeated identical pose must leave motionSinceLastInfer=false")
+
+		ahMot.setMotionSinceLastInferForTest(false)
+		ahMot.ingestDirect5HzAnd25Hz(qId, Vector3(0.006f, 1.65f, 0f), Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, Vector3.NULL, Quaternion.IDENTITY, true, false, 0.2)
+		assertTrue(ahMot.getMotionSinceLastInferForTest(), "6 mm HMD translation must set motionSinceLastInfer=true")
+	}
+
+	/**
+	 * Invariant: arbitrateSvf4PurePhysics holds exact appliedYawDeg on unobservable legs,
+	 * unstrapped legs, uncorroborated CHEST/HIP, upper arms (k >= 7), and posture HOLD, while
+	 * recovering observable strapped R_TH cleanly.
+	 * Tier: Tier 1 (pure logic/math, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testArbitrateSvf4PurePhysicsHoldsUnobservableUnstrappedUncorroboratedAndArms() {
+		val svfCor = DoubleArray(9) { 22.0 }
+		val svfMask = BooleanArray(9) { true }
+		val svfEok = BooleanArray(9) { true }
+		val svfEcal = DoubleArray(9) { 400.0 }
+		val svfEr = DoubleArray(9) { 0.96 }
+		val appYaw = doubleArrayOf(4.5, -3.0, 7.25, -8.5, 5.0, 6.25, -9.75, 11.0, -12.0)
+		val otMeAll = DoubleArray(9) { 25.0 }
+
+		fun mkSvf(ni: DoubleArray, chInfo: Double): AutoHeadingRecovery.Svf4HeadingResult = AutoHeadingRecovery.Svf4HeadingResult(
+			corObsDeg = svfCor,
+			maskObs = svfMask,
+			nodeInfo = ni,
+			chInfo = chInfo,
+			uprightFrac = 1.0,
+			meanEdgeR = 0.96,
+			tstAcRms = 0.60,
+			testNodeInfo = ni,
+			edgeOk = svfEok,
+			edgeCalInfo = svfEcal,
+			edgeR = svfEr,
+			graphSolved = true,
+		)
+
+		// (a) All-unobservable legs (svfNi[3..6] = 0.0) hold exact appYaw[3..6].
+		val resA = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = mkSvf(doubleArrayOf(450.0, 450.0, 450.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 450.0),
+			upFrac = 1.0,
+			calAcRms = 0.60,
+			tstAcRms = 0.60,
+			calLocked = true,
+			appliedYawDeg = appYaw,
+			otMe9 = otMeAll,
+		)
+		assertTrue(resA.svfBandOk)
+		for (k in 3..6) {
+			assertEquals(appYaw[k], resA.fusSafeDeg[k], 1e-12, "Unobservable leg $k drifted")
+		}
+
+		// (b) Observable R_TH (svfNi[4]=450, E3=25) recovers while unobservable L_TH (svfNi[3]=0)
+		//     and unstrapped R_SH (otMe[5]=0 -> wStrap[6]=0) hold exact appYaw.
+		val otMeB = doubleArrayOf(25.0, 25.0, 25.0, 25.0, 25.0, 0.0, 0.0, 0.0, 25.0)
+		val resB = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = mkSvf(doubleArrayOf(450.0, 450.0, 450.0, 0.0, 450.0, 0.0, 450.0, 500.0, 500.0), 450.0),
+			upFrac = 1.0,
+			calAcRms = 0.60,
+			tstAcRms = 0.60,
+			calLocked = true,
+			appliedYawDeg = appYaw,
+			otMe9 = otMeB,
+		)
+		assertTrue(resB.svfBandOk)
+		assertEquals(1.0, resB.wStrap[4], 1e-12)
+		assertEquals(0.0, resB.wStrap[6], 0.0)
+		assertEquals(0.0, resB.wStrap[7], 0.0)
+		assertEquals(0.0, resB.wStrap[8], 0.0)
+		assertTrue(resB.fusSafeDeg[4] > appYaw[4] + 10.0, "Observable R_TH did not recover: ${resB.fusSafeDeg[4]}")
+		assertEquals(appYaw[3], resB.fusSafeDeg[3], 1e-12)
+		assertEquals(appYaw[5], resB.fusSafeDeg[5], 1e-12)
+		assertEquals(appYaw[6], resB.fusSafeDeg[6], 1e-12)
+		assertEquals(appYaw[7], resB.fusSafeDeg[7], 1e-12, "L_UA must always hold exact appYaw[7]")
+		assertEquals(appYaw[8], resB.fusSafeDeg[8], 1e-12, "R_UA must always hold exact appYaw[8]")
+
+		// (c) Uncorroborated CHEST/HIP (chInfo = 0, svfNi[2] = 0) hold exact appYaw[0], appYaw[2].
+		val resC = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = mkSvf(doubleArrayOf(450.0, 450.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0),
+			upFrac = 1.0,
+			calAcRms = 0.60,
+			tstAcRms = 0.60,
+			calLocked = true,
+			appliedYawDeg = appYaw,
+			otMe9 = otMeAll,
+		)
+		assertTrue(resC.svfBandOk)
+		assertEquals(appYaw[0], resC.fusSafeDeg[0], 1e-12, "Uncorroborated HIP drifted: ${resC.fusSafeDeg[0]}")
+		assertEquals(appYaw[2], resC.fusSafeDeg[2], 1e-12, "Uncorroborated CHEST drifted: ${resC.fusSafeDeg[2]}")
+	}
+
+	/**
+	 * Invariant: Pre-first-eval (!hasEvaluatedSinceReset) walking activates BgRef bodyAllowed via
+	 * isPrewarmLiveMotionOk(), whereas post-first-eval (hasEvaluatedSinceReset && !lastSvfBandOk)
+	 * quiet standing strictly HOLDs (stepBackgroundHeadingFusion returns false) even while ring5Count < 100.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testWarmupDecouplingPreFirstEvalWalkingVsPostFirstEvalQuietStandHold() {
+		val strap = OnlineTrackerPositionEstimator()
+		val ah = AutoHeadingRecovery(strap)
+		val rA = DoubleArray(81) { idx -> if (idx % 9 == 0 || idx % 9 == 4 || idx % 9 == 8) 1.0 else 0.0 }
+		val pH = doubleArrayOf(0.0, 1.65, 0.0)
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		val pHmd = Vector3(0f, 1.65f, 0f)
+		val aWalk = DoubleArray(27)
+		val aZero = DoubleArray(27)
+		val dt = 0.04
+		var tSec = 0.0
+
+		// Warm SVF4 (1.5 s) + push ~62 upright walking 25 Hz frames (~0.36 m/s^2 filtered) BEFORE any eval
+		// so ring25Write == 60 updates lastUprightFrac = 1.0 while ring5Count stays < MIN_5HZ_FRAMES (100).
+		for (i in 0 until 100) {
+			val ax = 0.45 * sin(2.0 * PI * 1.0 * tSec)
+			val az = 0.45 * cos(2.0 * PI * 1.0 * tSec)
+			for (s in 0 until 9) {
+				aWalk[s * 3 + 0] = ax
+				aWalk[s * 3 + 2] = az
+			}
+			strap.stepDirect(dt, aWalk, rA, pH)
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = dt,
+			)
+			tSec += dt
+		}
+		assertTrue(strap.svfValid, "Expected SVF4 valid after 3.0 s")
+		assertTrue(ah.getRing5CountForTest() < AutoHeadingRecovery.MIN_5HZ_FRAMES)
+
+		val bgRes = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+			valid = true
+			solveSeq = 1L
+			rc = 0
+			tPubSec = 2.0
+			tSolveSec = 3.0
+			windowEndTSec = 3.0
+			windowDurSec = 3.0
+			hasLeftArm = true
+			hasRightArm = true
+			for (k in 0 until 7) {
+				psiBgDeg[k] = 10.0
+				sigmaBgDeg[k] = 4.0
+				obsState[k] = BackgroundReferenceEstimator.OBS_OBSERVED
+				lsPub9x9[k * 9 + k] = 50.0
+			}
+		}
+		val otMeFull = DoubleArray(9) { 25.0 }
+		val preEvalAllowed = ah.stepBackgroundHeadingFusion(
+			bgRes = bgRes,
+			nowSec = 4.0,
+			dtS = 0.02,
+			expectedRc = 0,
+			otpeGreenMinEig = otMeFull,
+		)
+		assertTrue(
+			preEvalAllowed,
+			"Pre-first-eval walking must activate BgRef bodyAllowed via !hasEvaluatedSinceReset",
+		)
+
+		// Transition to quiet standing (8.0 s = 200 ticks @ 25 Hz of zero accel -> tstAcRms < 0.15 < 0.20)
+		// and run first evaluation -> sets hasEvaluatedSinceReset = true, lastSvfBandOk = false.
+		for (i in 0 until 200) {
+			strap.stepDirect(dt, aZero, rA, pH)
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = dt,
+			)
+			tSec += dt
+		}
+		val quietSnap = ah.runInferenceCycleOnce(0L, false)
+		assertFalse(quietSnap.svfBandOk, "Quiet standing evaluation must report svfBandOk = false")
+		assertTrue(
+			ah.getRing5CountForTest() < AutoHeadingRecovery.MIN_5HZ_FRAMES,
+			"ring5Count must still be < 100 to verify !hasEvaluatedSinceReset replaced ring5Count < MIN_5HZ_FRAMES",
+		)
+
+		// Even with fresh walking samples in ringAf before the next eval, post-eval !lastSvfBandOk strictly HOLDs.
+		for (i in 0 until 25) {
+			val ax = 0.45 * sin(2.0 * PI * 1.0 * tSec)
+			val az = 0.45 * cos(2.0 * PI * 1.0 * tSec)
+			for (s in 0 until 9) {
+				aWalk[s * 3 + 0] = ax
+				aWalk[s * 3 + 2] = az
+			}
+			strap.stepDirect(dt, aWalk, rA, pH)
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = dt,
+			)
+			tSec += dt
+		}
+		val postEvalQuietHold = ah.stepBackgroundHeadingFusion(
+			bgRes = bgRes,
+			nowSec = 12.0,
+			dtS = 0.02,
+			expectedRc = 0,
+			otpeGreenMinEig = otMeFull,
+		)
+		assertFalse(
+			postEvalQuietHold,
+			"Post-first-eval (!lastSvfBandOk) must strictly HOLD BgRef bodyAllowed instead of re-entering prewarm",
+		)
+	}
+
+	/**
+	 * Invariant (PR Review P1): AutoHeadingRecovery.runInferenceCycleOnce never clobbers
+	 * lastHmdOffHead=true back to false across posture-hold, stationary-skip, or commit paths,
+	 * holds targetSafeDeg == onlineAppliedYawDeg with svfBandOk=false and pausedPosture=true
+	 * when off-head, and ingestPreHeadingFromSkeleton syncs sharedPosture.hmdOffHead before the
+	 * !hmdLive / !allBodyFresh early return.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testRunInferenceCycleOncePreservesHmdOffHeadAndHoldsTargetSafeDeg() {
+		val strap = OnlineTrackerPositionEstimator()
+		val ah = AutoHeadingRecovery(strap)
+		val rA = DoubleArray(81) { idx -> if (idx % 9 == 0 || idx % 9 == 4 || idx % 9 == 8) 1.0 else 0.0 }
+		val pH = doubleArrayOf(0.0, 1.65, 0.0)
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		val pHmd = Vector3(0f, 1.65f, 0f)
+		val aWalk = DoubleArray(27)
+		val dt = 0.04
+		var tSec = 0.0
+
+		for (i in 0 until 100) {
+			val ax = 0.45 * sin(2.0 * PI * 1.0 * tSec)
+			val az = 0.45 * cos(2.0 * PI * 1.0 * tSec)
+			for (s in 0 until 9) {
+				aWalk[s * 3 + 0] = ax
+				aWalk[s * 3 + 2] = az
+			}
+			strap.stepDirect(dt, aWalk, rA, pH)
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = dt,
+			)
+			tSec += dt
+		}
+
+		// Seed non-zero onlineAppliedYawDeg and perturb targetSafeDeg to a distinct value
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 6.0 })
+		ah.stepMheDtForTest(2.0)
+		val heldYaw = ah.getOnlineAppliedYawDegCopyForTest()
+		assertTrue(heldYaw[2] > 0.5, "Expected non-zero onlineAppliedYawDeg[2], got ${heldYaw[2]}")
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 18.0 })
+
+		// 1. Off-head at inference start must preserve lastHmdOffHead=true and hold targetSafeDeg
+		ah.setHmdOffHeadForTest(true)
+		val snapOff = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = false)
+		assertTrue(ah.isHmdOffHeadLatest(), "runInferenceCycleOnce must never clobber lastHmdOffHead=true")
+		assertFalse(snapOff.svfBandOk, "Off-head inference must report svfBandOk=false")
+		assertEquals(0.0, snapOff.uprightFrac, 0.0, "Off-head inference must report uprightFrac=0.0")
+		assertTrue(ah.isPausedPosture(), "Off-head inference must publish pausedPosture=true")
+		val tgtAfterOff = ah.getTargetSafeDegForTest()
+		for (k in 0 until 9) {
+			assertEquals(heldYaw[k], tgtAfterOff[k], 1e-9, "targetSafeDeg[$k] must hold onlineAppliedYawDeg while off-head")
+		}
+
+		// 2. Stationary-skip path must also preserve lastHmdOffHead=true
+		ah.setMotionSinceLastInferForTest(false)
+		ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = true)
+		assertTrue(ah.isHmdOffHeadLatest(), "Stationary skip must never clobber lastHmdOffHead=true")
+
+		// 3. ingestPreHeadingFromSkeleton must sync sharedPosture.hmdOffHead BEFORE !hmdLive early return
+		val headTr = Tracker(
+			device = null,
+			id = 1,
+			name = "hmd",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isHmd = true,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.DISCONNECTED
+			position = Vector3(0f, 1.65f, 0f)
+			setRotation(Quaternion.IDENTITY)
+		}
+		val bodyPositions = listOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+		)
+		val trackers = ArrayList<Tracker>(1 + bodyPositions.size)
+		trackers.add(headTr)
+		for ((idx, pos) in bodyPositions.withIndex()) {
+			trackers.add(
+				Tracker(
+					device = null,
+					id = 10 + idx,
+					name = "tr-${pos.name}",
+					trackerPosition = pos,
+					hasRotation = true,
+					allowReset = true,
+					allowMounting = true,
+					trackRotDirection = false,
+				).apply {
+					status = TrackerStatus.OK
+					needReset = false
+					setRotation(Quaternion.IDENTITY)
+				},
+			)
+		}
+		val hpm = HumanPoseManager(trackers)
+		val skel = HumanSkeleton(hpm, trackers)
+		try {
+			val strapLive = OnlineTrackerPositionEstimator()
+			strapLive.onMountingOrFullReset(skel)
+			val ahLive = AutoHeadingRecovery(strapLive)
+			ahLive.setEnabledState(true)
+			val ps = PostureAndStandingState()
+			ps.stepDirect(0.005, 0.0, 1.60, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, true)
+			assertTrue(ps.stepSeq > 0L && ps.hmdOffHead)
+			ahLive.setHmdOffHeadForTest(false)
+			ahLive.ingestPreHeadingFromSkeleton(skel, nowNs = 10_000_000_000L, sharedPosture = ps)
+			assertTrue(
+				ahLive.isHmdOffHeadLatest(),
+				"ingestPreHeadingFromSkeleton must sync sharedPosture.hmdOffHead even when !hmdLive returns early",
+			)
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (PR Review P2): OnlineTrackerPositionEstimator.copyEdgeMinEigIfNotSlipSnapshot
+	 * atomically copies finite positive unslipped edgeMinEig, zeroes suspected-slip / non-finite /
+	 * non-positive edges and trailing output entries, and resetCold() zeroes the published snapshot.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testOtpeCopyEdgeMinEigIfNotSlipSnapshotZeroesSlippedAndPreservesUnslipped() {
+		val otpe = OnlineTrackerPositionEstimator()
+		val meField = OnlineTrackerPositionEstimator::class.java.getDeclaredField("edgeMinEig")
+		meField.isAccessible = true
+		val slipField = OnlineTrackerPositionEstimator::class.java.getDeclaredField("edgeSuspectedSlip")
+		slipField.isAccessible = true
+		val pubMethod = OnlineTrackerPositionEstimator::class.java.getDeclaredMethod("publishHeadingSnapshot")
+		pubMethod.isAccessible = true
+
+		val meArr = meField.get(otpe) as DoubleArray
+		val slipArr = slipField.get(otpe) as BooleanArray
+		val seeded = doubleArrayOf(22.5, 18.0, 45.0, 50.0, 42.0, 0.0, Double.NaN, -3.0, 28.0)
+		for (e in seeded.indices) meArr[e] = seeded[e]
+		slipArr[3] = true
+		pubMethod.invoke(otpe)
+
+		val out = DoubleArray(12) { 99.0 }
+		otpe.copyEdgeMinEigIfNotSlipSnapshot(out)
+		assertEquals(22.5, out[0], 0.0)
+		assertEquals(18.0, out[1], 0.0)
+		assertEquals(45.0, out[2], 0.0)
+		assertEquals(0.0, out[3], 0.0, "Suspected-slip edge 3 must be zeroed")
+		assertEquals(42.0, out[4], 0.0)
+		assertEquals(0.0, out[5], 0.0)
+		assertEquals(0.0, out[6], 0.0, "NaN edgeMinEig must be zeroed")
+		assertEquals(0.0, out[7], 0.0, "Negative edgeMinEig must be zeroed")
+		assertEquals(28.0, out[8], 0.0)
+		for (e in 9 until out.size) {
+			assertEquals(0.0, out[e], 0.0, "Trailing output slot $e must be zeroed")
+		}
+
+		// resetCold() must clear snapshotEdgeMinEigIfNotSlip under headingSnapshotLock
+		otpe.resetCold()
+		out.fill(77.0)
+		otpe.copyEdgeMinEigIfNotSlipSnapshot(out)
+		for (e in out.indices) {
+			assertEquals(0.0, out[e], 0.0, "resetCold() must clear snapshot slot $e to 0.0")
+		}
+	}
+
+	/**
+	 * Invariant (PR Re-Review P2): A mid-solve flip of lastHmdOffHead to true arriving at
+	 * ringLock #2 inside <= 60 s CAL_WINDOW_MAX_S must abort early without force-locking
+	 * calLocked / calEdgeLocked / calChLocked, hold targetSafeDeg == onlineAppliedYawDeg,
+	 * preserve lastHmdOffHead == true, and publish pausedPosture == true and svfBandOk == false.
+	 * Tier: Tier 1 (pure logic/state, parallel-safe, zero shared mutable state).
+	 * Headroom budget: 1 CPU thread, < 64 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testMidSolveOffHeadFlipAtRingLock2DoesNotForceLockCalAndHoldsTargetSafeDeg() {
+		val strap = OnlineTrackerPositionEstimator()
+		val ah = AutoHeadingRecovery(strap)
+		val rA = DoubleArray(81) { idx -> if (idx % 9 == 0 || idx % 9 == 4 || idx % 9 == 8) 1.0 else 0.0 }
+		val pH = doubleArrayOf(0.0, 1.65, 0.0)
+		val qImu = Array(9) { Quaternion.IDENTITY }
+		val pHmd = Vector3(0f, 1.65f, 0f)
+		val aWalk = DoubleArray(27)
+		val dt = 0.04
+		var tSec = 0.0
+
+		for (i in 0 until 100) {
+			val ax = 0.45 * sin(2.0 * PI * 1.0 * tSec)
+			val az = 0.45 * cos(2.0 * PI * 1.0 * tSec)
+			for (s in 0 until 9) {
+				aWalk[s * 3 + 0] = ax
+				aWalk[s * 3 + 2] = az
+			}
+			strap.stepDirect(dt, aWalk, rA, pH)
+			ah.ingestDirect5HzAnd25Hz(
+				qImu9 = qImu,
+				pHmd = pHmd,
+				qHmd = Quaternion.IDENTITY,
+				pLHand = Vector3.NULL,
+				qLHand = Quaternion.IDENTITY,
+				pRHand = Vector3.NULL,
+				qRHand = Quaternion.IDENTITY,
+				push5Hz = (i % 5 == 0),
+				push25Hz = true,
+				dtS = dt,
+			)
+			tSec += dt
+		}
+
+		// Seed non-zero onlineAppliedYawDeg, perturb targetSafeDeg, start solve on-head, then flip off-head at ringLock #2
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 6.0 })
+		ah.stepMheDtForTest(2.0)
+		val heldYaw = ah.getOnlineAppliedYawDegCopyForTest()
+		assertTrue(heldYaw[2] > 0.5, "Expected non-zero onlineAppliedYawDeg[2], got ${heldYaw[2]}")
+		ah.setTargetSafeDegForTest(DoubleArray(9) { 18.0 })
+		ah.setHmdOffHeadForTest(false)
+		assertFalse(ah.isCalLocked(), "Precondition: calLocked must start false inside <= 60 s window")
+
+		ah.testFlipOffHeadAtRingLock2 = true
+		val snapMid = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = false)
+
+		assertFalse(ah.isCalLocked(), "Mid-solve off-head flip at ringLock #2 must NOT force-lock calLocked=true")
+		assertFalse(ah.isCalChLockedForTest(), "Mid-solve off-head flip must NOT force-lock calChLocked=true")
+		assertTrue(
+			ah.getCalEdgeLockedForTest().none { it },
+			"Mid-solve off-head flip must NOT force-lock any calEdgeLocked entries",
+		)
+		assertTrue(ah.isHmdOffHeadLatest(), "lastHmdOffHead must remain true after mid-solve abort")
+		assertFalse(snapMid.svfBandOk, "Mid-solve off-head abort must report svfBandOk=false")
+		assertEquals(0.0, snapMid.uprightFrac, 0.0, "Mid-solve off-head abort must report uprightFrac=0.0")
+		assertTrue(ah.isPausedPosture(), "Mid-solve off-head abort must publish pausedPosture=true")
+		val tgtAfter = ah.getTargetSafeDegForTest()
+		for (k in 0 until 9) {
+			assertEquals(heldYaw[k], tgtAfter[k], 1e-9, "targetSafeDeg[$k] must hold onlineAppliedYawDeg")
+		}
 	}
 }

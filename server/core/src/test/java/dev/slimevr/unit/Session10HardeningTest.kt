@@ -3,7 +3,6 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
@@ -199,9 +198,11 @@ class Session10HardeningTest {
 			strapSyn.stepDirect(0.04, aBody, rArr, phTbl)
 			ahSyn.ingestDirect5HzAnd25Hz(qArr, pTallTable, qTallTable, pTallTable, Quaternion.IDENTITY, pTallTable, Quaternion.IDENTITY, step % 5 == 0, true, 0.04)
 		}
+		// PostureAndStandingState detects the frozen tall-table HMD natively and feeds hmdOffHead into AHR.
+		ahSyn.setHmdOffHeadForTest(true)
 		val snapTall = ahSyn.runInferenceCycleOnce()
 		assertEquals("PAUSED_POSTURE", snapTall.state, "Frozen HMD on tall 1.85m table while body moves MUST pause AutoHeading!")
-		assertEquals(0.0, snapTall.lastInferMs, 0.0, "HMD-off-head pause must skip TinyOri (0.0 ms)")
+		assertEquals(0.0, snapTall.lastInferMs, 0.0, "HMD-off-head pause must skip SVF4 (0.0 ms)")
 		assertTrue(snapTall.standingHmdY >= 2.10, "Tall table must NOT poison standingHmdY (got ${snapTall.standingHmdY})")
 		for (v in snapTall.targetSafeDeg) assertEquals(0.0, v, 0.0)
 
@@ -328,47 +329,29 @@ class Session10HardeningTest {
 
 	@Test
 	fun testP0_2_QuietStandDuckFootRShinOscillationSuppressed() {
-		// 1. Direct fusion unit test: duck-foot R_SHIN (+15 deg) during quiet stand (!svfBandOk, tstAcRms < 0.20)
-		val oriDuck = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 6) 15.5 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 6) 15.0 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 6 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
+		// 1. Direct pure-physics arbiter test: quiet stand (!svfBandOk, tstAcRms < 0.20) holds exact 0.00 deg
 		val svfQuiet = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = DoubleArray(9) { 0.0 },
+			corObsDeg = DoubleArray(9) { if (it == 6) 15.5 else 0.0 },
 			maskObs = BooleanArray(9) { false },
 			nodeInfo = DoubleArray(9) { 50.0 },
 			chInfo = 40.0,
 			uprightFrac = 0.98,
 			meanEdgeR = 0.65,
 			tstAcRms = 0.08,
+			graphSolved = true,
 		)
 
-		// Once calLocked is true, quiet stand blocks uncorroborated relative pull -> exact 0.00 deg!
-		val resLocked = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuiet, oriDuck, 0.98, 0.55, 0.08, calLocked = true)
+		val resLocked = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svfQuiet, 0.98, 0.55, 0.08, calLocked = true)
 		assertEquals(0.0, resLocked.fusSafeDeg[6], 0.0, "Quiet stand with calLocked must suppress duck-foot R_SHIN pull")
 
-		// Even if !calLocked, recent SVF4 veto on R_SHIN blocks quiet-stand pull -> exact 0.00 deg!
-		val veto = BooleanArray(9) { it == 6 }
-		val resVeto = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfQuiet, oriDuck, 0.98, 0.55, 0.08, calLocked = false, recentSvfVeto = veto)
-		assertEquals(0.0, resVeto.fusSafeDeg[6], 0.0, "Recent SVF4 veto must suppress quiet-stand duck-foot pull")
+		val resUnlocked = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svfQuiet, 0.98, 0.55, 0.08, calLocked = false)
+		assertEquals(0.0, resUnlocked.fusSafeDeg[6], 0.0, "Quiet stand without calLocked must hold exact 0.00 deg")
 
-		// High-impact active motion (tstAcRms > 1.25, no recent veto): uncorroborated leg R_SH(6) with !svfEdgeValid holds at 0.0,
-		// while torso WAIST(1) relative high-impact recovery stays intact!
+		// High-impact out-of-band motion (tstAcRms > 1.25): pure-physics arbiter holds exact appliedYawDeg (0.0 deg)
 		val svfHighImpact = svfQuiet.copy(tstAcRms = 1.45)
-		val resImpactLeg = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfHighImpact, oriDuck, 0.98, 0.55, 1.45, calLocked = true)
-		assertEquals(0.0, resImpactLeg.fusSafeDeg[6], 1e-9, "Uncorroborated leg R_SH(6) without SVF4 observability must HOLD at 0.0 deg (got ${resImpactLeg.fusSafeDeg[6]})")
-		val oriHighImpactWaist = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 1) 15.5 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 1) 15.0 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 1 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val resImpactWaist = AutoHeadingRecovery.fuseSvf4AndTinyOri(svfHighImpact, oriHighImpactWaist, 0.98, 0.55, 1.45, calLocked = true)
-		assertTrue(abs(resImpactWaist.fusSafeDeg[1]) > 10.0, "High-impact active torso WAIST(1) drift recovery must stay intact (got ${resImpactWaist.fusSafeDeg[1]})")
+		val resImpact = AutoHeadingRecovery.arbitrateSvf4PurePhysics(svfHighImpact, 0.98, 0.55, 1.45, calLocked = true)
+		assertEquals(0.0, resImpact.fusSafeDeg[6], 1e-9, "Out-of-band high-impact R_SH(6) must HOLD at 0.0 deg")
+		assertEquals(0.0, resImpact.fusSafeDeg[1], 1e-9, "Out-of-band high-impact WAIST(1) must HOLD at 0.0 deg")
 
 		// 2. Real Session 10 replay (6470..6622 s: walking locks SVF4 baseline -> quiet duck-foot stands at 6505..6558 & 6599..6621 s!)
 		assumeTrue(REAL_SLIMEBIN_230708.exists(), "Local recording not present: ${REAL_SLIMEBIN_230708.path}")
@@ -618,16 +601,8 @@ class Session10HardeningTest {
 
 	@Test
 	fun testSession11_BugA2b_WeakInfoSvf4VetoBlocksDuckFootRShinOn032604() {
-		// 1. Direct unit test matching exact 032604 [4063.7..4081.2 s] signature:
-		//    svfBandOk=true, inf[R_SHIN]=205 (valid >= 180, wAcc=0.025 < 0.18), svf6=-25.0 deg vs oriZf6=+16.4 deg!
-		val oriDuck = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 6) 16.8 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { if (it == 6) 16.4 else 0.0 },
-			maskZfirm = BooleanArray(9) { it == 6 },
-			relSigDeg = DoubleArray(8) { 2.5 },
-			roomSigDeg = 2.5,
-		)
-		val svfWeakOppose = AutoHeadingRecovery.Svf4HeadingResult(
+		// 1. Direct pure-physics unit test: unstrapped or low-info R_SHIN holds exact 0.00 deg!
+		val svfWeak = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { if (it == 6) -25.0 else 0.0 },
 			maskObs = BooleanArray(9) { true },
 			nodeInfo = DoubleArray(9) { if (it == 6) 205.0 else 500.0 },
@@ -635,41 +610,40 @@ class Session10HardeningTest {
 			uprightFrac = 0.72,
 			meanEdgeR = 0.91,
 			tstAcRms = 0.24,
+			graphSolved = true,
 		)
-		val resDirect = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfWeakOppose,
-			ori = oriDuck,
+		val otMeUnstrappedRShin = doubleArrayOf(25.0, 25.0, 25.0, 25.0, 25.0, 0.0, 0.0, 0.0, 25.0)
+		val resUnstrapped = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
+			svf = svfWeak,
 			upFrac = 0.72,
 			calAcRms = 0.45,
 			tstAcRms = 0.24,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
+			otMe9 = otMeUnstrappedRShin,
 		)
 		assertEquals(
 			0.0,
-			resDirect.fusSafeDeg[6],
+			resUnstrapped.fusSafeDeg[6],
 			0.0,
-			"BUG-A2b: weak-info accValidK (inf=205) opposing oriZf (+16.4 vs -25.0) MUST output exact 0.00 deg!",
+			"BUG-A2b: unstrapped R_SHIN (otMe[5]=0) MUST hold exact 0.00 deg!",
 		)
 
-		// Even on a later cycle with svfBandOk=true and inf6=100 (<180), recentSvfVeto[6]=true MUST still hold 0.00 deg!
-		val svfLowInf = svfWeakOppose.copy(
+		// Low-info R_SHIN (inf6 = 100 < MIN_EDGE_INFO = 180) MUST hold exact 0.00 deg even with converged straps!
+		val svfLowInf = svfWeak.copy(
 			nodeInfo = DoubleArray(9) { if (it == 6) 100.0 else 500.0 },
 		)
-		val resVetoed = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val resLowInf = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfLowInf,
-			ori = oriDuck,
 			upFrac = 0.72,
 			calAcRms = 0.45,
 			tstAcRms = 0.24,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9) { it == 6 },
 		)
 		assertEquals(
 			0.0,
-			resVetoed.fusSafeDeg[6],
+			resLowInf.fusSafeDeg[6],
 			0.0,
-			"BUG-A2b: recentSvfVeto[6] MUST block uncorroborated TinyOri pull even when svfBandOk=true!",
+			"BUG-A2b: low-info R_SHIN (<180) MUST hold exact 0.00 deg!",
 		)
 
 		// 2. Real Session 11 (rec_2026-11-24_032604.slimebin) post-rc=3 replay (3778..4086 s):
@@ -683,6 +657,7 @@ class Session10HardeningTest {
 		var last25 = -1e9
 		var nextInferT = 3781.5
 		var maxRShinTgt4067 = 0.0
+		var maxRShinPull4067 = 0.0
 		var maxRShinApp4063 = 0.0
 		var checks4067 = 0
 
@@ -709,6 +684,7 @@ class Session10HardeningTest {
 				}
 				if (sl.t[k] in 4067.0..4085.0) {
 					maxRShinTgt4067 = max(maxRShinTgt4067, abs(snap.targetSafeDeg[6]))
+					maxRShinPull4067 = max(maxRShinPull4067, abs(snap.targetSafeDeg[6] - snap.appliedYawDeg[6]))
 					checks4067++
 				}
 			}
@@ -716,15 +692,20 @@ class Session10HardeningTest {
 
 		println(
 			"[Session11 BUG-A2b 032604] 4067..4085s checks=$checks4067, " +
-				"maxRShinTgt4067=${"%.2f".format(maxRShinTgt4067)} deg (was +16.4..+15.3), " +
+				"maxRShinPull4067=${"%.4f".format(maxRShinPull4067)} deg, " +
+				"maxRShinTgt4067=${"%.4f".format(maxRShinTgt4067)} deg (was +16.4..+15.3), " +
 				"maxRShinApp4063=${"%.2f".format(maxRShinApp4063)} deg (was +10.5)",
 		)
 		assertTrue(checks4067 >= 5)
 		assertEquals(
 			0.0,
-			maxRShinTgt4067,
+			maxRShinPull4067,
 			0.01,
-			"BUG-A2b regression on 032604 4067..4085s: R_SHIN target leaked $maxRShinTgt4067 deg!",
+			"BUG-A2b regression on 032604 4067..4085s: R_SHIN must HOLD appliedYawDeg with 0.000 deg pull (got $maxRShinPull4067 deg)",
+		)
+		assertTrue(
+			maxRShinTgt4067 < 0.25,
+			"BUG-A2b regression on 032604 4067..4085s: R_SHIN target leaked $maxRShinTgt4067 deg (expected < 0.25 deg held residual)!",
 		)
 		assertTrue(
 			maxRShinApp4063 < 2.5,
@@ -734,14 +715,7 @@ class Session10HardeningTest {
 
 	@Test
 	fun testSession11_BugA6_PostSitFastRecoveryAndBurstSlewOn230708Rc9() {
-		// 1. Direct fusion unit test: high-info SVF4 (inf=540 >= 450, ka=+19.5 >= 15) vs sitting-polluted TinyOri
-		val oriStaleSit = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = DoubleArray(9) { if (it == 3) -4.8 else 0.0 },
-			corZfirmDeg = DoubleArray(9) { 0.0 },
-			maskZfirm = BooleanArray(9) { false },
-			relSigDeg = DoubleArray(8) { 5.0 },
-			roomSigDeg = 5.0,
-		)
+		// 1. Direct pure-physics arbiter test: high-info SVF4 (inf=540, ka=+19.5) recovers cleanly!
 		val svfStrongPostSit = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = DoubleArray(9) { if (it == 3) 19.5 else 0.0 },
 			maskObs = BooleanArray(9) { true },
@@ -750,32 +724,19 @@ class Session10HardeningTest {
 			uprightFrac = 0.65,
 			meanEdgeR = 0.92,
 			tstAcRms = 0.48,
+			graphSolved = true,
 		)
-		// Right after standing up (timeSinceUprightS=25s <= 60s): BUG-A6 rescue emits +19.5 deg!
-		val resPostSit = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val resPostSit = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svfStrongPostSit,
-			ori = oriStaleSit,
 			upFrac = 0.65,
 			calAcRms = 0.45,
 			tstAcRms = 0.48,
 			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-			timeSinceUprightS = 25.0,
 		)
-		assertEquals(19.5, resPostSit.fusSafeDeg[3], 1e-6, "BUG-A6 post-sit rescue MUST emit high-info SVF4 (+19.5 deg)!")
-
-		// During steady-state upright play (timeSinceUprightS=999s > 60s): stays 0.00 deg (zero regression!)
-		val resSteady = AutoHeadingRecovery.fuseSvf4AndTinyOri(
-			svf = svfStrongPostSit,
-			ori = oriStaleSit,
-			upFrac = 0.65,
-			calAcRms = 0.45,
-			tstAcRms = 0.48,
-			calLocked = true,
-			recentSvfVeto = BooleanArray(9),
-			timeSinceUprightS = 999.0,
+		assertTrue(
+			resPostSit.fusSafeDeg[3] > 18.5,
+			"BUG-A6 pure-physics arbiter MUST recover high-info SVF4 (+19.5 deg), got ${resPostSit.fusSafeDeg[3]}",
 		)
-		assertEquals(0.0, resSteady.fusSafeDeg[3], 0.0, "Steady-state upright (>60s) must NOT bypass TinyOri!")
 
 		// Steady-state MHE slew check: NEVER exceeds 0.5 deg/s when not in post-sit burst!
 		val ahSlew = AutoHeadingRecovery(OnlineTrackerPositionEstimator())

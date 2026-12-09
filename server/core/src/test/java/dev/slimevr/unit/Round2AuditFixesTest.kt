@@ -4,7 +4,6 @@ import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
@@ -225,8 +224,7 @@ class Round2AuditFixesTest {
 			)
 		}
 		assertEquals(120.0, ah.getMonotonicClockSForTest(), 1e-6)
-		// Record a veto at t = 120.0 s and set distinct applied vs pre-recenter target
-		ah.setLastSvfVetoClockSForTest(5, 120.0)
+		// Set distinct applied vs pre-recenter target
 		ah.setAppliedYawDegForTest(DoubleArray(9) { 6.0 })
 		ah.setTargetSafeDegForTest(DoubleArray(9) { 25.0 })
 
@@ -237,15 +235,14 @@ class Round2AuditFixesTest {
 		// Target must HOLD at appliedYawDeg (6.0 deg), NOT stale pre-recenter 25.0 deg!
 		assertEquals(6.0, ah.getTargetSafeDegForTest()[0], 1e-6, "onPlayspaceYawShift must HOLD targetSafeDeg == appliedYawDeg")
 
-		// Advance 95 s (475 ticks @ 5 Hz) -> monotonicClockS = 215.0 s -> 215 - 120 = 95 s > 90 s (veto expired cleanly!)
+		// Advance 95 s (475 ticks @ 5 Hz) -> monotonicClockS = 215.0 s (strictly monotonic post-recenter)
 		repeat(475) {
 			ah.ingestDirect5HzAnd25Hz(
 				q9, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY,
 				push5Hz = true, push25Hz = false, dtS = 0.2,
 			)
 		}
-		val elapsedSinceVeto = ah.getMonotonicClockSForTest() - ah.getLastSvfVetoClockSForTest()[5]
-		assertEquals(95.0, elapsedSinceVeto, 1e-6, "90 s veto must expire cleanly after recenter without ghost lockout")
+		assertEquals(215.0, ah.getMonotonicClockSForTest(), 1e-6, "monotonicClockS must advance cleanly after recenter")
 	}
 
 	@Test
@@ -349,9 +346,7 @@ class Round2AuditFixesTest {
 		strap6Reload.onMountingOrFullReset()
 		assertEquals(5, strap6Reload.nGreenEdges(), "All 5 active 6-tracker edges must start GREEN pending verification")
 
-		// 2. No HIP double-counting in activeCount & active-only oriMedZf on 6-tracker rig
-		// Set ONLY HIP (k=0) and mirrored WAIST (k=1) active in SVF4, with chInfo = 50 (< 90 so hasSvfRoom requires activeCount >= 2!).
-		// If WAIST were double-counted, activeCount would become 2 -> hasSvfRoom=true! With fix, activeCount=1 -> hasSvfRoom=false!
+		// 2. Pure-physics 6-tracker topology: uncorroborated CHEST/HIP/legs hold exact 0.0 when chInfo < 90
 		val svf = AutoHeadingRecovery.Svf4HeadingResult(
 			corObsDeg = doubleArrayOf(20.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 			maskObs = booleanArrayOf(true, true, false, false, false, false, false, false, false),
@@ -360,22 +355,10 @@ class Round2AuditFixesTest {
 			meanEdgeR = 0.95,
 			tstAcRms = 0.60,
 			uprightFrac = 1.0,
+			graphSolved = true,
 		)
-		// Active 6 trackers all have oriZf = +12.0 deg, while dropped arms (7,8) have 0.0 and mirrored WAIST (1) has 0.0.
-		// Active-only median of [+12, +12, +12, +12, +12, +12] = +12.0 -> relOnly = 0.0 on all active trackers!
-		// (With old 9-slot median including 3 zeros, median could shift or leak false relative pulls!)
-		val active6Mask = booleanArrayOf(true, false, true, true, true, true, true, false, false)
-		val ori = AutoHeadingOriKotlinNet.InferenceResult(
-			corObsDeg = doubleArrayOf(12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0),
-			corZfirmDeg = doubleArrayOf(12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0),
-			maskZfirm = booleanArrayOf(true, false, true, true, true, true, true, false, false),
-			relSigDeg = DoubleArray(8) { 3.0 },
-			roomSigDeg = 3.0,
-			activeMask = active6Mask,
-		)
-		val fused = AutoHeadingRecovery.fuseSvf4AndTinyOri(
+		val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
 			svf = svf,
-			ori = ori,
 			upFrac = 1.0,
 			calAcRms = 0.60,
 			tstAcRms = 0.60,
@@ -384,10 +367,11 @@ class Round2AuditFixesTest {
 			dropLeftArm = true,
 			dropRightArm = true,
 		)
-		// Because chInfo=50 < 90 and mirrored WAIST is excluded, activeCount=0 -> hasSvfRoom=false,
-		// AND because active-only oriMedZf = 12.0 -> relOnly = 0.0, uncorroborated room drift must NOT leak!
-		assertEquals(0.0, fused.fusSafeDeg[2], 1e-6, "Uncorroborated CHEST must stay 0.0 without HIP double-counting")
-		assertEquals(0.0, fused.fusSafeDeg[3], 1e-6, "Uncorroborated L_TH must stay 0.0 with active-only oriMedZf")
+		// Because chInfo=50 < 90 and mirrored WAIST is dropped, HIP/WAIST/CHEST/L_TH must all stay 0.0!
+		assertEquals(0.0, fused.fusSafeDeg[0], 1e-6, "Uncorroborated HIP must stay 0.0 when chInfo < 90")
+		assertEquals(0.0, fused.fusSafeDeg[1], 1e-6, "Mirrored WAIST must match HIP 0.0 on 6T")
+		assertEquals(0.0, fused.fusSafeDeg[2], 1e-6, "Uncorroborated CHEST must stay 0.0")
+		assertEquals(0.0, fused.fusSafeDeg[3], 1e-6, "Uncorroborated L_TH must stay 0.0")
 	}
 
 	@Test

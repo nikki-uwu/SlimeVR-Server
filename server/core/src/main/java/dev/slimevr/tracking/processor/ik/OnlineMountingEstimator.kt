@@ -490,10 +490,11 @@ class OnlineMountingEstimator {
 		strapEdgeSolved9.fill(false)
 	}
 
-	private fun syncCouplingFromModules(
+	internal fun syncCouplingFromModules(
 		autoHeading: AutoHeadingRecovery?,
 		disturbanceFilter: HighDisturbanceTrackerFilter?,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+		sharedPosture: PostureAndStandingState? = null,
 	) {
 		val posEst = trackerPositionEstimator
 		val expEyeH = if (posEst != null) posEst.getExpectedEyeHeightM() else Double.NaN
@@ -501,13 +502,14 @@ class OnlineMountingEstimator {
 			expectedBodyHeightM = expEyeH
 		}
 
-		if (autoHeading != null && autoHeading.enabled && !autoHeading.pausedForCalibration) {
+		val useSp = sharedPosture != null && sharedPosture.stepSeq > 0L
+		val ahOn = autoHeading != null && autoHeading.enabled && !autoHeading.pausedForCalibration
+		if (ahOn) {
 			ahCouplingActive = true
-			ahCalLocked = autoHeading.isCalLocked()
+			ahCalLocked = autoHeading!!.isCalLocked()
 			ahSvfBandOk = autoHeading.isSvfBandOk()
 			ahPausedPosture = autoHeading.isPausedPosture()
 			ahSidewaysGaze = autoHeading.isSidewaysGaze()
-			ahOffHead = autoHeading.isHmdOffHeadLatest()
 			for (k in 0 until IkDefaults.NUM_IMUS) {
 				ahAppliedYawDeg9[k] = autoHeading.getOnlineAppliedYawDeg(k)
 				ahSvfObsDeg9[k] = autoHeading.getSvfObsDeg(k)
@@ -519,10 +521,16 @@ class OnlineMountingEstimator {
 			ahSvfBandOk = false
 			ahPausedPosture = false
 			ahSidewaysGaze = false
-			ahOffHead = false
 			ahAppliedYawDeg9.fill(0.0)
 			ahSvfObsDeg9.fill(0.0)
 			ahSvfNodeInfo9.fill(0.0)
+		}
+		ahOffHead = if (useSp) {
+			sharedPosture!!.hmdOffHead
+		} else if (ahOn) {
+			autoHeading!!.isHmdOffHeadLatest()
+		} else {
+			false
 		}
 
 		if (disturbanceFilter != null && disturbanceFilter.enabled && !disturbanceFilter.pausedForCalibration) {
@@ -687,7 +695,7 @@ class OnlineMountingEstimator {
 		packTrackerSlot(5, lSh, nowNs)
 		packTrackerSlot(6, rSh, nowNs)
 
-		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
+		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator, sharedPosture)
 		tickSharedPosture = if (sharedPosture != null && sharedPosture.stepSeq > 0L) sharedPosture else null
 		try {
 			stepPreHeadingInternal(
@@ -799,6 +807,7 @@ class OnlineMountingEstimator {
 	 * Coupled pre-heading ingestion for integrated replay/pipeline verification with live
 	 * [AutoHeadingRecovery], [HighDisturbanceTrackerFilter], and [OnlineTrackerPositionEstimator].
 	 */
+	@JvmOverloads
 	@Synchronized
 	fun ingestPreHeadingCoupled(
 		nowSec: Double,
@@ -813,23 +822,28 @@ class OnlineMountingEstimator {
 		autoHeading: AutoHeadingRecovery?,
 		disturbanceFilter: HighDisturbanceTrackerFilter?,
 		trackerPositionEstimator: OnlineTrackerPositionEstimator?,
+		sharedPosture: PostureAndStandingState? = null,
 	) {
-		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator)
-		tickSharedPosture = null
+		syncCouplingFromModules(autoHeading, disturbanceFilter, trackerPositionEstimator, sharedPosture)
+		tickSharedPosture = if (sharedPosture != null && sharedPosture.stepSeq > 0L) sharedPosture else null
 		slotOptical.fill(false)
 		slotAccelTrusted.fill(true)
 		slotMaxAgeMs.fill(50.0)
-		stepPreHeadingInternal(
-			nowSec = nowSec,
-			hmdPos = hmdPos,
-			hmdRot = hmdRot,
-			hmdValid = hmdValid,
-			bodyRots9 = bodyRots9,
-			bodyAccs9 = bodyAccs9,
-			bodyAgesMs9 = bodyAgesMs9,
-			bodyValid9 = bodyValid9,
-			is6T = is6T,
-		)
+		try {
+			stepPreHeadingInternal(
+				nowSec = nowSec,
+				hmdPos = hmdPos,
+				hmdRot = hmdRot,
+				hmdValid = hmdValid,
+				bodyRots9 = bodyRots9,
+				bodyAccs9 = bodyAccs9,
+				bodyAgesMs9 = bodyAgesMs9,
+				bodyValid9 = bodyValid9,
+				is6T = is6T,
+			)
+		} finally {
+			tickSharedPosture = null
+		}
 	}
 
 	private fun stepPreHeadingInternal(
@@ -2298,6 +2312,8 @@ class OnlineMountingEstimator {
 	}
 
 	internal fun getYStandEmaForTest(): Double = yStandEma
+
+	internal fun getAhOffHeadForTest(): Boolean = ahOffHead
 
 	internal fun setOffsetsDegForTest(deg7: FloatArray) {
 		val n = min(NUM_SLOTS, deg7.size)
