@@ -139,6 +139,7 @@ class AutoHeadingRecovery(
 		const val BG_GAZE_THRESH_DEG = 18.0
 		const val BG_GAZE_HOLD_S = 0.40
 		const val BG_TAU_BLEND_S = 2.0
+		const val BG_STRAP_ME_LO = 3.0
 		const val NON_UPRIGHT_MHE_FREEZE_S = 0.15 // 150 ms hysteresis before freezing MHE slew on sit/lie onset
 		private const val BG_SOLVE_INTERVAL_S = 0.019 // <= 50 Hz 9x9 Woodbury solve cadence; smooth slew every tick
 
@@ -1799,6 +1800,7 @@ class AutoHeadingRecovery(
 	private val bgOnlineSnap = DoubleArray(NUM_IMUS)
 	private val wsOtMe9 = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
 	private val bgEffMe9 = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+	private val bgWStrap9 = DoubleArray(NUM_IMUS)
 	private val bgYcSnap7 = DoubleArray(7)
 	private var armTgtTpubL: Double = Double.NaN
 	private var armTgtTpubR: Double = Double.NaN
@@ -5306,6 +5308,12 @@ class AutoHeadingRecovery(
 
 	internal fun getBgDeltaDegCopyForTest(): DoubleArray = synchronized(applyStateLock) { bgDeltaDeg.copyOf() }
 
+	internal fun getBgDeltaTargetDegCopyForTest(): DoubleArray = synchronized(applyStateLock) { bgDeltaTargetDeg.copyOf() }
+
+	internal fun getBgAnchoredCopyForTest(): BooleanArray = bgAnchored.copyOf()
+
+	internal fun getBgLsMaskedCopyForTest(): DoubleArray = bgLsMasked.copyOf()
+
 	internal fun getOnlineAppliedYawDegCopyForTest(): DoubleArray = synchronized(applyStateLock) { onlineAppliedYawDeg.copyOf() }
 
 	internal fun isArmCtrlAnchoredForTest(side: Int): Boolean = synchronized(applyStateLock) { armCtrlAnchored[side] }
@@ -5557,6 +5565,7 @@ class AutoHeadingRecovery(
 			}
 		}
 		val torsoEigMax = max(bgEffMe9[0], max(bgEffMe9[1], bgEffMe9[IkDefaults.EDGE_HIP_CHEST_DIRECT]))
+		bgWStrap9.fill(1.0)
 		var anyAnchored = false
 		for (k in 0 until NUM_IMUS) {
 			val ok = if ((optMask and (1 shl k)) != 0) {
@@ -5566,34 +5575,23 @@ class AutoHeadingRecovery(
 					false
 				} else {
 					val activeSlot = if (k == IkDefaults.IMU_WAIST) hasWaist else true
-					val strapReady = if (!anyStrapEig) {
-						true
-					} else {
-						val minEigReq = BackgroundReferenceEstimator.GREEN_MIN_EIG_BG
-						when (k) {
-							IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST, IkDefaults.IMU_CHEST ->
-								torsoEigMax >= minEigReq
-
-							IkDefaults.IMU_L_THIGH ->
-								bgEffMe9[2] >= minEigReq
-
-							IkDefaults.IMU_R_THIGH ->
-								bgEffMe9[3] >= minEigReq
-
-							IkDefaults.IMU_L_SHIN ->
-								bgEffMe9[2] >= minEigReq && bgEffMe9[4] >= minEigReq
-
-							IkDefaults.IMU_R_SHIN ->
-								bgEffMe9[3] >= minEigReq && bgEffMe9[5] >= minEigReq
-
-							else -> false
+					if (anyStrapEig) {
+						val nodeMe = when (k) {
+							IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST, IkDefaults.IMU_CHEST -> torsoEigMax
+							IkDefaults.IMU_L_THIGH -> bgEffMe9[2]
+							IkDefaults.IMU_R_THIGH -> bgEffMe9[3]
+							IkDefaults.IMU_L_SHIN -> min(bgEffMe9[2], bgEffMe9[4])
+							IkDefaults.IMU_R_SHIN -> min(bgEffMe9[3], bgEffMe9[5])
+							else -> 0.0
 						}
+						bgWStrap9[k] = smoothstep(BG_STRAP_ME_LO, BackgroundReferenceEstimator.GREEN_MIN_EIG_BG, nodeMe)
 					}
+					val wk = bgWStrap9[k]
 					val sig = bgRes.sigmaBgDeg[k]
 					val psi = bgRes.psiBgDeg[k]
 					val obsOk = (bgRes.obsState[k] == BackgroundReferenceEstimator.OBS_OBSERVED) ||
-						(bgRes.obsState[k] == BackgroundReferenceEstimator.OBS_BRIDGED && sig.isFinite() && sig <= 12.0)
-					activeSlot && strapReady && psi.isFinite() && obsOk
+						(wk >= 1.0 && bgRes.obsState[k] == BackgroundReferenceEstimator.OBS_BRIDGED && sig.isFinite() && sig <= 12.0)
+					activeSlot && (wk > 1e-6) && psi.isFinite() && obsOk
 				}
 			} else if (k == IkDefaults.IMU_L_UA) {
 				armCtrlLNow
@@ -5620,13 +5618,14 @@ class AutoHeadingRecovery(
 			if (!bgAnchored[i]) {
 				for (j in 0 until NUM_IMUS) bgLsMasked[iOff + j] = 0.0
 			} else {
+				val si = sqrt(bgWStrap9[i])
 				for (j in 0 until NUM_IMUS) {
 					if (!bgAnchored[j] || ((i >= 7 || j >= 7) && i != j)) {
 						bgLsMasked[iOff + j] = 0.0
 					} else {
 						val v1 = bgRes.lsPub9x9[iOff + j]
 						val v2 = bgRes.lsPub9x9[j * NUM_IMUS + i]
-						bgLsMasked[iOff + j] = if (v1.isFinite() && v2.isFinite()) 0.5 * (v1 + v2) else 0.0
+						bgLsMasked[iOff + j] = if (v1.isFinite() && v2.isFinite()) si * sqrt(bgWStrap9[j]) * 0.5 * (v1 + v2) else 0.0
 					}
 				}
 			}
@@ -5727,7 +5726,8 @@ class AutoHeadingRecovery(
 					val fusedTgt = wrapDeg(onK + rawBgDeltaTgt)
 					if (k < 7 && abs(curApp) > 1.5 && abs(fusedTgt) < 0.15) {
 						val sigK = bgRes.sigmaBgDeg[k]
-						if (bgRes.obsState[k] != BackgroundReferenceEstimator.OBS_OBSERVED ||
+						if (bgWStrap9[k] < 1.0 ||
+							bgRes.obsState[k] != BackgroundReferenceEstimator.OBS_OBSERVED ||
 							!sigK.isFinite() ||
 							sigK > 4.0
 						) {

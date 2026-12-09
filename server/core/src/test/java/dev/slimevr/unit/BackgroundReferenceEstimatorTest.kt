@@ -2482,7 +2482,7 @@ class BackgroundReferenceEstimatorTest {
 			)
 		}
 
-		// --- Cluster 4A: Core 0..6 only + synchronized torso/leg minEig >= 12.0 + parent-child leg sync ---
+		// --- Cluster 4A: Core 0..6 only + smooth [3.0, 12.0] torso/leg strap-confidence ramp + parent-child leg sync ---
 		val strap4 = OnlineTrackerPositionEstimator()
 		val ah4 = AutoHeadingRecovery(strap4)
 		ah4.setEnabledState(true)
@@ -2496,8 +2496,8 @@ class BackgroundReferenceEstimatorTest {
 			tSolveSec = 10.0
 			hasLeftArm = true
 			hasRightArm = true
-			// E2=8.0 (< 12.0) blocks BOTH L_TH(3) and child L_SH(5) even though E4=50.0 >= 12.0!
-			val eigs = doubleArrayOf(25.0, 25.0, 8.0, 20.0, 50.0, 20.0, 100.0, 100.0, 25.0)
+			// E2=2.5 (<= BG_STRAP_ME_LO=3.0) blocks BOTH L_TH(3) and child L_SH(5) even though E4=50.0 >= 12.0!
+			val eigs = doubleArrayOf(25.0, 25.0, 2.5, 20.0, 50.0, 20.0, 100.0, 100.0, 25.0)
 			for (e in 0 until 9) minEigBg[e] = eigs[e]
 			for (k in 0 until 9) {
 				psiBgDeg[k] = 10.0
@@ -2512,10 +2512,39 @@ class BackgroundReferenceEstimatorTest {
 		val d4 = ah4.getBgDeltaDegCopyForTest()
 		assertEquals(0.0, d4[IkDefaults.IMU_L_UA], 0.0, "Cluster 4A: L_UA(7) must remain 0.000000 deg")
 		assertEquals(0.0, d4[IkDefaults.IMU_R_UA], 0.0, "Cluster 4A: R_UA(8) must remain 0.000000 deg")
-		assertEquals(0.0, d4[IkDefaults.IMU_L_THIGH], 0.0, "Cluster 4A: L_TH(3) eig=8 < 12 must remain 0.000000 deg")
-		assertEquals(0.0, d4[IkDefaults.IMU_L_SHIN], 0.0, "Cluster 4A: L_SH(5) with parent E2=8 < 12 must remain 0.000000 deg")
+		assertEquals(0.0, d4[IkDefaults.IMU_L_THIGH], 0.0, "Cluster 4A: L_TH(3) eig=2.5 <= BG_STRAP_ME_LO(3.0) must remain 0.000000 deg")
+		assertEquals(0.0, d4[IkDefaults.IMU_L_SHIN], 0.0, "Cluster 4A: L_SH(5) with parent E2=2.5 <= 3.0 must remain 0.000000 deg")
 		assertTrue(d4[IkDefaults.IMU_HIP] > 0.5 && d4[IkDefaults.IMU_WAIST] > 0.5 && d4[IkDefaults.IMU_CHEST] > 0.5)
 		assertTrue(d4[IkDefaults.IMU_R_THIGH] > 0.5 && d4[IkDefaults.IMU_R_SHIN] > 0.5, "Matched torso/leg 12.0 gate must unlock R_TH/R_SH at eig=20")
+
+		// Mid-ramp check: E2=8.0 in (3.0, 12.0) smoothly ramps L_TH(3) and parent-coupled L_SH(5) strictly between 0 and full eig>=12
+		val strap4Mid = OnlineTrackerPositionEstimator()
+		val ah4Mid = AutoHeadingRecovery(strap4Mid)
+		try {
+			ah4Mid.setEnabledState(true)
+			ah4Mid.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
+			val bg4Mid = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+				copyFrom(bg4)
+				rc = ah4Mid.currentRc
+				mountEpoch = strap4Mid.currentMountEpoch
+				minEigBg[2] = 8.0
+			}
+			for (step in 0 until 150) {
+				assertTrue(ah4Mid.stepBackgroundHeadingFusion(bg4Mid, nowSec = 10.0 + step * dtS, dtS = dtS))
+			}
+			val d4Mid = ah4Mid.getBgDeltaDegCopyForTest()
+			val t4Mid = ah4Mid.getBgDeltaTargetDegCopyForTest()
+			assertTrue(
+				d4Mid[IkDefaults.IMU_L_THIGH] > 0.1 && t4Mid[IkDefaults.IMU_L_THIGH] < t4Mid[IkDefaults.IMU_R_THIGH],
+				"Cluster 4A: L_TH(3) at eig=8.0 must smoothly ramp between 0 and full eig>=12 (d=${d4Mid[IkDefaults.IMU_L_THIGH]}, tgt=${t4Mid[IkDefaults.IMU_L_THIGH]} vs ${t4Mid[IkDefaults.IMU_R_THIGH]})",
+			)
+			assertTrue(
+				d4Mid[IkDefaults.IMU_L_SHIN] > 0.1 && t4Mid[IkDefaults.IMU_L_SHIN] < t4Mid[IkDefaults.IMU_R_SHIN],
+				"Cluster 4A: L_SH(5) with parent E2=8.0 (min(E2,E4)=8.0) must smoothly ramp between 0 and full eig>=12 (d=${d4Mid[IkDefaults.IMU_L_SHIN]}, tgt=${t4Mid[IkDefaults.IMU_L_SHIN]} vs ${t4Mid[IkDefaults.IMU_R_SHIN]})",
+			)
+		} finally {
+			ah4Mid.stopWorker()
+		}
 
 		// 095645-style zero-excitation straps [1, 1, ..., 1] -> CHEST(2) stays 0.000000 deg
 		val strapZeroEx = OnlineTrackerPositionEstimator()
@@ -2715,7 +2744,7 @@ class BackgroundReferenceEstimatorTest {
 			)
 		}
 
-		// --- Fix #2: Synchronized 12.0 torso/leg heading gate + parent-child sync + conservative leg-strap bgScale ---
+		// --- Fix #2: Smooth [3.0, 12.0] torso/leg heading ramp + parent-child sync + conservative leg-strap bgScale ---
 		val strap2 = OnlineTrackerPositionEstimator()
 		val ah2 = AutoHeadingRecovery(strap2)
 		ah2.setEnabledState(true)
@@ -2730,8 +2759,8 @@ class BackgroundReferenceEstimatorTest {
 			hasLeftArm = true
 			hasRightArm = true
 			// E0=18, E2=18, E4=18 (all >= 12 -> HIP/WAIST/CHEST/L_TH/L_SH unlock together!),
-			// E3=18 (>= 12 -> R_TH unlocks), E5=9 (< 12 -> R_SH stays blocked)
-			val eigs = doubleArrayOf(18.0, 18.0, 18.0, 18.0, 18.0, 9.0, 100.0, 100.0, 18.0)
+			// E3=18 (>= 12 -> R_TH unlocks), E5=3.0 (<= BG_STRAP_ME_LO=3.0 -> R_SH stays strictly blocked)
+			val eigs = doubleArrayOf(18.0, 18.0, 18.0, 18.0, 18.0, AutoHeadingRecovery.BG_STRAP_ME_LO, 100.0, 100.0, 18.0)
 			for (e in 0 until 9) minEigBg[e] = eigs[e]
 			for (k in 0 until 7) {
 				psiBgDeg[k] = 12.0
@@ -2747,7 +2776,32 @@ class BackgroundReferenceEstimatorTest {
 		for (slot in intArrayOf(IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST, IkDefaults.IMU_CHEST, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_THIGH)) {
 			assertTrue(d2[slot] > 0.5, "Fix #2: slot $slot must unlock synchronously at eig=18 >= 12, got ${d2[slot]}")
 		}
-		assertEquals(0.0, d2[IkDefaults.IMU_R_SHIN], 0.0, "Fix #2: R_SH with E5=9 < 12 must stay 0.000000 deg")
+		assertEquals(0.0, d2[IkDefaults.IMU_R_SHIN], 0.0, "Fix #2: R_SH with E5=3.0 <= BG_STRAP_ME_LO(3.0) must stay 0.000000 deg")
+
+		// Mid-ramp check: E5=9.0 in (3.0, 12.0) smoothly ramps R_SH(6) strictly between 0 and full eig=18.0 (L_SH)
+		val strap2Mid = OnlineTrackerPositionEstimator()
+		val ah2Mid = AutoHeadingRecovery(strap2Mid)
+		try {
+			ah2Mid.setEnabledState(true)
+			ah2Mid.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = sni, uprightFrac = 1.0, seated = false)
+			val bg2Mid = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
+				copyFrom(bg2)
+				rc = ah2Mid.currentRc
+				mountEpoch = strap2Mid.currentMountEpoch
+				minEigBg[5] = 9.0
+			}
+			for (step in 0 until 150) {
+				assertTrue(ah2Mid.stepBackgroundHeadingFusion(bg2Mid, nowSec = 10.0 + step * dtS, dtS = dtS))
+			}
+			val d2Mid = ah2Mid.getBgDeltaDegCopyForTest()
+			val t2Mid = ah2Mid.getBgDeltaTargetDegCopyForTest()
+			assertTrue(
+				d2Mid[IkDefaults.IMU_R_SHIN] > 0.1 && t2Mid[IkDefaults.IMU_R_SHIN] < t2Mid[IkDefaults.IMU_L_SHIN],
+				"Fix #2: R_SH with E5=9.0 must smoothly ramp between 0 and full eig>=12 (d=${d2Mid[IkDefaults.IMU_R_SHIN]}, tgt=${t2Mid[IkDefaults.IMU_R_SHIN]} vs ${t2Mid[IkDefaults.IMU_L_SHIN]})",
+			)
+		} finally {
+			ah2Mid.stopWorker()
+		}
 
 		// Conservative leg-strap bgScale tempering: drive online strap2 E2 past GREEN (eigLv >= 40),
 		// then feed high-count bg Gram (minEigBg=400 >> eigLv) shifted by +4 cm -> bgScale must cap pull <= 50%!

@@ -1583,13 +1583,14 @@ class OnlineTrackerPositionEstimator(
 
 	/**
 	 * Returns true iff all active torso and leg edges (`E0..E5`, `E8` per active topology, excluding optional
-	 * upper-arm edges `E6`/`E7`) are GREEN. Used by [AutoHeadingRecovery] `strapAllGreen` so a resting or
-	 * disconnected arm tracker never degrades torso/leg heading fusion.
+	 * upper-arm edges `E6`/`E7`) are GREEN and not currently pending verification (`!edgeVerifying`).
+	 * Used by [AutoHeadingRecovery] `strapAllGreen` so a resting or disconnected arm tracker never degrades
+	 * torso/leg heading fusion while unverified polarity/re-mount priors do not suppress `TinyOri`.
 	 */
 	fun isTorsoLegAllGreen(): Boolean {
 		for (e in 0 until totalEdges) {
 			if (e == 6 || e == 7) continue
-			if (isEdgeActive(e) && !edgeGreen[e]) return false
+			if (isEdgeActive(e) && (!edgeGreen[e] || edgeVerifying[e])) return false
 		}
 		return true
 	}
@@ -1601,6 +1602,52 @@ class OnlineTrackerPositionEstimator(
 	internal fun getYStandRefForTest(): Double = yStandRef
 
 	internal fun getEdgeOnlineMinEigForTest(edgeIndex: Int): Double = edgeOnlineMinEig[edgeIndex]
+
+	internal fun isEdgeVerifiedLockForTest(edgeIndex: Int): Boolean = edgeVerifiedLock[edgeIndex]
+
+	internal fun isColdYawAlignActiveForTest(edgeIndex: Int): Boolean = coldYawAlignActive[edgeIndex]
+
+	internal fun getEdgeWeightedDtForTest(edgeIndex: Int): Double = edgeWeightedDt[edgeIndex]
+
+	internal fun getEdgeGramMaxAbsForTest(edgeIndex: Int): Double {
+		var m = 0.0
+		for (v in gram[edgeIndex]) {
+			val a = abs(v)
+			if (a > m) m = a
+		}
+		return m
+	}
+
+	internal fun getEdgeRhsMaxAbsForTest(edgeIndex: Int): Double {
+		var m = 0.0
+		for (v in rhs[edgeIndex]) {
+			val a = abs(v)
+			if (a > m) m = a
+		}
+		return m
+	}
+
+	internal fun getBgLastHasRhsForTest(edgeIndex: Int): Boolean = bgLastHasRhs[edgeIndex]
+
+	internal fun copyNominalUForTest(edgeIndex: Int, dst6: DoubleArray) {
+		System.arraycopy(uNominal[edgeIndex], 0, dst6, 0, 6)
+	}
+
+	internal fun seedDirtyEdgeAccumForTest(edgeIndex: Int, gramVal: Double, rhsVal: Double, wdtVal: Double, bgDirty: Boolean) {
+		gram[edgeIndex].fill(gramVal)
+		rhs[edgeIndex].fill(rhsVal)
+		edgeWeightedDt[edgeIndex] = wdtVal
+		bgLastSlipClean[edgeIndex] = bgDirty
+		bgLastHasRhs[edgeIndex] = bgDirty
+		bgHasPrevU[edgeIndex] = bgDirty
+	}
+
+	internal fun evalBoutInnovationForTest(e: Int, minY2: Double, bPpp16: DoubleArray, bPcc16: DoubleArray): Double {
+		clearEdgeBoutStats(e)
+		System.arraycopy(bPpp16, 0, boutPpp[e], 0, 16)
+		System.arraycopy(bPcc16, 0, boutPcc[e], 0, 16)
+		return if (evaluateBoutInnovation(e, minY2, uHat[e])) boutLastRelRms else Double.NaN
+	}
 
 	private fun resetYStandStepCandidate() {
 		yStandStepDwellS = 0.0
@@ -2132,9 +2179,15 @@ class OnlineTrackerPositionEstimator(
 	/**
 	 * Resets ONLY SVF4 filter state, quiet BCLS floor, and learned edge Gram/GREEN state touching
 	 * [slot] (used when [TrackerAccelPolarityMonitor] quarantines or commits a polarity fix on a
-	 * single tracker without discarding healthy unrelated edges).
+	 * single tracker without discarding healthy unrelated edges, or when role swaps move [slot]).
+	 *
+	 * When [preservePrior] is true (polarity fix on the same physical strap), clean warm/verified
+	 * edges keep their prior into verification (`edgeVerifying = true`, `edgeVerifiedLock = false`)
+	 * while clearing all corrupted Gram/RHS/BgRef/bout accumulations. Swap callers leave
+	 * [preservePrior] at `false` to hard-wipe moved edges to nominal.
 	 */
-	fun resetEdgesTouchingSlot(slot: Int) {
+	@JvmOverloads
+	fun resetEdgesTouchingSlot(slot: Int, preservePrior: Boolean = false) {
 		if (slot !in 0 until NUM_TRACKERS) return
 		slotInitialized[slot] = false
 		slotStaleHoldDtS[slot] = 0.0
@@ -2146,50 +2199,102 @@ class OnlineTrackerPositionEstimator(
 		kF.fill(0.0, slot * 9, (slot + 1) * 9)
 		quietDt[slot] = 0.0
 		quietKtk[slot].fill(0.0)
+		val hadClean = hasCleanReset
 		for (ed in ALL_EDGES) {
 			if (ed.parent != slot && ed.child != slot) continue
 			val e = ed.index
-			gram[e].fill(0.0)
-			rhs[e].fill(0.0)
-			edgeWeightedDt[e] = 0.0
-			if (e == 6 || e == 7) {
-				val aIdx = e - 6
-				armGram[aIdx].fill(0.0)
-				armRhs[aIdx].fill(0.0)
-				armWeightedDt[aIdx] = 0.0
-				System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
-				System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+			val uS = if (edgeVerifying[e] || (edgeWarmTrusted[e] && !edgeVerifiedLock[e])) uPrior[e] else uHat[e]
+			val canPreserve = preservePrior &&
+				(
+					edgeWarmTrusted[e] ||
+						(hadClean && edgeGreen[e] && (edgeVerifiedLock[e] || edgeVerifying[e]) && edgeOnlineMinEig[e] >= greenMinEigThresh(e))
+					) &&
+				isValidSingleEdgeGeometry(e, uS[0], uS[1], uS[2], uS[3], uS[4], uS[5]) &&
+				isEdgeWithinNominalDev(e, uS[0], uS[1], uS[2], uS[3], uS[4], uS[5])
+			if (canPreserve) {
+				gram[e].fill(0.0)
+				rhs[e].fill(0.0)
+				edgeWeightedDt[e] = 0.0
+				if (e == 6 || e == 7) {
+					val aIdx = e - 6
+					armGram[aIdx].fill(0.0)
+					armRhs[aIdx].fill(0.0)
+					armWeightedDt[aIdx] = 0.0
+				}
+				bgLastSlipClean[e] = false
+				bgLastHasRhs[e] = false
+				bgLastMinEig[e] = 0.0
+				bgHasPrevU[e] = false
+				clearM4aStateForEdge(e)
+				verSumY2[e] = 0.0
+				verExcS[e] = 0.0
+				verNextEigCheckS[e] = 0.0
+				lastVerifyRelRms[e] = Double.NaN
+				lastVerifyDuM[e] = Double.NaN
+				lastVerifyMinEig[e] = Double.NaN
+				resetSlipStateForEdge(e)
+				resetEdgeYawAlign(e)
+				if (uPrior[e] !== uS) System.arraycopy(uS, 0, uPrior[e], 0, 6)
+				System.arraycopy(uS, 0, uOnlineHat[e], 0, 6)
+				if (uHat[e] !== uS) System.arraycopy(uS, 0, uHat[e], 0, 6)
+				edgeLambda[e] = WARM_LAMBDA
+				edgeStabCm[e] = 0.0
+				edgeGreen[e] = true
+				edgeVerifying[e] = true
+				edgeVerifiedLock[e] = false
+				edgeSuspectedSlip[e] = false
+				val meVal = max(edgeOnlineMinEig[e], greenMinEigThresh(e))
+				edgeOnlineMinEig[e] = meVal
+				edgeMinEig[e] = meVal
+			} else {
+				gram[e].fill(0.0)
+				rhs[e].fill(0.0)
+				edgeWeightedDt[e] = 0.0
+				if (e == 6 || e == 7) {
+					val aIdx = e - 6
+					armGram[aIdx].fill(0.0)
+					armRhs[aIdx].fill(0.0)
+					armWeightedDt[aIdx] = 0.0
+					System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
+					System.arraycopy(uMinimax[e], 0, uHeadingArmHat[aIdx], 0, 6)
+				}
+				edgeLambda[e] = COLD_LAMBDA
+				edgeGreen[e] = false
+				edgeVerifying[e] = false
+				edgeVerifiedLock[e] = false
+				edgeWarmTrusted[e] = false
+				edgeKeptInLastMerge[e] = false
+				verSumY2[e] = 0.0
+				verExcS[e] = 0.0
+				verNextEigCheckS[e] = 0.0
+				lastVerifyRelRms[e] = Double.NaN
+				lastVerifyDuM[e] = Double.NaN
+				lastVerifyMinEig[e] = Double.NaN
+				edgeOnlineMinEig[e] = 0.0
+				edgeMinEig[e] = 0.0
+				edgeStabCm[e] = 999.0
+				bgLastSlipClean[e] = false
+				bgLastHasRhs[e] = false
+				bgLastMinEig[e] = 0.0
+				bgHasPrevU[e] = false
+				clearM4aStateForEdge(e)
+				resetSlipStateForEdge(e)
+				resetEdgeYawAlign(e)
+				System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
+				System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 			}
-			edgeLambda[e] = COLD_LAMBDA
-			edgeGreen[e] = false
-			edgeVerifying[e] = false
-			edgeVerifiedLock[e] = false
-			edgeWarmTrusted[e] = false
-			edgeKeptInLastMerge[e] = false
-			verSumY2[e] = 0.0
-			verExcS[e] = 0.0
-			verNextEigCheckS[e] = 0.0
-			lastVerifyRelRms[e] = Double.NaN
-			lastVerifyDuM[e] = Double.NaN
-			lastVerifyMinEig[e] = Double.NaN
-			edgeOnlineMinEig[e] = 0.0
-			edgeMinEig[e] = 0.0
-			edgeStabCm[e] = 999.0
-			bgLastSlipClean[e] = false
-			bgLastHasRhs[e] = false
-			bgLastMinEig[e] = 0.0
-			bgHasPrevU[e] = false
-			clearM4aStateForEdge(e)
-			resetSlipStateForEdge(e)
-			resetEdgeYawAlign(e)
-			System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
-			System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
-			System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
 		}
 		if (slot == 2) {
 			gramCh.fill(0.0)
 			rhsCh.fill(0.0)
-			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+			val c0 = uChHat[0]
+			val c1 = uChHat[1]
+			val c2 = uChHat[2]
+			val cn = sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+			if (!(preservePrior && warmStarted && cn.isFinite() && cn <= MAX_LEVER_M && c1 >= 0.05)) {
+				System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+			}
 			comInitialized = false
 			comValid = false
 			comStaleHoldDtS = 0.0
@@ -3781,6 +3886,7 @@ class OnlineTrackerPositionEstimator(
 					slipSumY2[edgeIdx] = 0.0
 					slipExcS[edgeIdx] = 0.0
 					slipLastBoutClockS[edgeIdx] = elapsedS
+					var relearned = false
 					val slipBoutBad = (boutRelRms >= SLIP_MIN_REL_RMS_FOR_DU && boutDuM > SLIP_MAX_DU_M) ||
 						(boutRelRms > SLIP_MAX_REL_RMS && boutDuM > VERIFY_MAX_DU_M)
 					if (slipBoutBad) {
@@ -3790,6 +3896,7 @@ class OnlineTrackerPositionEstimator(
 							sessionLockedGreen = false
 							persistedAllGreen = false
 							slipBadBouts[edgeIdx] = 0
+							relearned = true
 							resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
 							nextSolveAtS = elapsedS + 1.0
 							LogManager.warning(
@@ -3800,6 +3907,11 @@ class OnlineTrackerPositionEstimator(
 						}
 					} else {
 						slipBadBouts[edgeIdx] = 0
+					}
+					if (!relearned) {
+						gram[edgeIdx].fill(0.0)
+						rhs[edgeIdx].fill(0.0)
+						edgeWeightedDt[edgeIdx] = 0.0
 					}
 				}
 			}
@@ -3820,6 +3932,7 @@ class OnlineTrackerPositionEstimator(
 					lastVerifyMinEig[edgeIdx] = verMinEig
 					verSumY2[edgeIdx] = 0.0
 					verExcS[edgeIdx] = 0.0
+					var relearned = false
 					val verifyPassed = (duMaxM <= VERIFY_MAX_DU_M) &&
 						(relRms <= VERIFY_MAX_REL_RMS) &&
 						!(relRms > SLIP_MAX_REL_RMS && duMaxM > VERIFY_REL_DU_GATE_M)
@@ -3839,6 +3952,7 @@ class OnlineTrackerPositionEstimator(
 							)
 						}
 					} else {
+						relearned = true
 						resetEdgeForYawAlignedRelearn(edgeIdx, boutLastCos, boutLastSin)
 						if (isReportedEdge) {
 							LogManager.info(
@@ -3846,6 +3960,11 @@ class OnlineTrackerPositionEstimator(
 									"(relRms=${"%.3f".format(relRms)}, du=${"%.1f".format(duMaxM * 100.0)} cm, minEig=${"%.1f".format(verMinEig)}); re-learning from nominal",
 							)
 						}
+					}
+					if (!relearned) {
+						gram[edgeIdx].fill(0.0)
+						rhs[edgeIdx].fill(0.0)
+						edgeWeightedDt[edgeIdx] = 0.0
 					}
 					if (isReportedEdge) {
 						lastSnapshot = buildSnapshot()
@@ -4482,25 +4601,58 @@ class OnlineTrackerPositionEstimator(
 		if (minEig < VERIFY_MIN_EIG) return false
 		val alignedR2 = evalAlignedR2(e, cHat, sHat, uCur)
 		boutLastRelRms = sqrt(alignedR2 / alignedY2)
-		buildAlignedInnovRhs6(e, cHat, sHat, uCur, boutB6)
+		buildAlignedColdRhs6(e, cHat, sHat, boutB6)
 		for (i in 0 until 6) {
 			val rowOff = i * 6
+			var gu = 0.0
 			for (j in 0 until 6) {
-				solveMat6Flat[rowOff + j] = boutG6[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
+				val gij = boutG6[rowOff + j]
+				solveMat6Flat[rowOff + j] = gij + if (i == j) COLD_LAMBDA else 0.0
+				gu += gij * uCur[j]
 			}
+			solveRhs6[i] = boutB6[i] - gu
 		}
 		// solveSpdCholeskyInPlace zeroes solveX6 on failure, matching the zero6 fallback.
-		IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, boutB6, solveX6, solveL6Flat)
+		IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, solveX6, solveL6Flat)
 		val duP = sqrt(solveX6[0] * solveX6[0] + solveX6[1] * solveX6[1] + solveX6[2] * solveX6[2])
 		val duC = sqrt(solveX6[3] * solveX6[3] + solveX6[4] * solveX6[4] + solveX6[5] * solveX6[5])
 		boutLastDuM = max(duP, duC)
 		boutLastMinEig = minEig
 		boutLastCos = cHat
 		boutLastSin = sHat
+		val uNomE = uNominal[e]
+		for (i in 0 until 6) {
+			val rowOff = i * 6
+			for (j in 0 until 6) {
+				solveMat6Flat[rowOff + j] = boutG6[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
+			}
+			solveRhs6[i] = boutB6[i] + COLD_LAMBDA * uNomE[i]
+		}
+		var rrBu = 999.0
+		if (IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, boutU6, solveL6Flat) &&
+			boutU6[0].isFinite() &&
+			boutU6[1].isFinite() &&
+			boutU6[2].isFinite() &&
+			boutU6[3].isFinite() &&
+			boutU6[4].isFinite() &&
+			boutU6[5].isFinite()
+		) {
+			clampEdgeAnatomical(e, boutU6)
+			rrBu = sqrt(evalAlignedR2(e, cHat, sHat, boutU6) / alignedY2)
+		}
 		clearEdgeBoutStats(e)
-		gram[e].fill(0.0)
-		rhs[e].fill(0.0)
-		edgeWeightedDt[e] = 0.0
+		val gE = gram[e]
+		val rE = rhs[e]
+		if (rrBu <= VERIFY_MAX_REL_RMS) {
+			val scG = min(1.0, VERIFY_MIN_EIG / max(minEig, VERIFY_MIN_EIG))
+			for (i in 0 until 36) gE[i] = scG * boutG6[i]
+			for (i in 0 until 6) rE[i] = scG * boutB6[i]
+			edgeWeightedDt[e] = VERIFY_MIN_EXC_S
+		} else {
+			gE.fill(0.0)
+			rE.fill(0.0)
+			edgeWeightedDt[e] = 0.0
+		}
 		return true
 	}
 
@@ -4514,7 +4666,6 @@ class OnlineTrackerPositionEstimator(
 		edgeMinEig[e] = 0.0
 		edgeStabCm[e] = 999.0
 		edgeLambda[e] = COLD_LAMBDA
-		edgeWeightedDt[e] = 0.0
 		bgLastSlipClean[e] = false
 		bgLastHasRhs[e] = false
 		bgLastMinEig[e] = 0.0
@@ -4523,6 +4674,34 @@ class OnlineTrackerPositionEstimator(
 		System.arraycopy(uNominal[e], 0, uPrior[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uOnlineHat[e], 0, 6)
 		System.arraycopy(uNominal[e], 0, uHat[e], 0, 6)
+		if (edgeWeightedDt[e] > 0.0) {
+			val gE = gram[e]
+			val rE = rhs[e]
+			val uNomE = uNominal[e]
+			for (i in 0 until 6) {
+				val rowOff = i * 6
+				for (j in 0 until 6) {
+					solveMat6Flat[rowOff + j] = gE[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
+				}
+				solveRhs6[i] = rE[i] + COLD_LAMBDA * uNomE[i]
+			}
+			if (IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, solveX6, solveL6Flat) &&
+				solveX6[0].isFinite() &&
+				solveX6[1].isFinite() &&
+				solveX6[2].isFinite() &&
+				solveX6[3].isFinite() &&
+				solveX6[4].isFinite() &&
+				solveX6[5].isFinite()
+			) {
+				clampEdgeAnatomical(e, solveX6)
+				System.arraycopy(solveX6, 0, uOnlineHat[e], 0, 6)
+				System.arraycopy(solveX6, 0, uHat[e], 0, 6)
+			} else {
+				gE.fill(0.0)
+				rE.fill(0.0)
+				edgeWeightedDt[e] = 0.0
+			}
+		}
 		if (e == 6 || e == 7) {
 			val aIdx = e - 6
 			System.arraycopy(uMinimax[e], 0, uHeadingArmOnlineHat[aIdx], 0, 6)
@@ -4639,17 +4818,6 @@ class OnlineTrackerPositionEstimator(
 			rOut[a] = (by[pIdx] + c * bxz[pIdx] + s * bjxz[pIdx]) - ppp[pIdx]
 			val cIdx = a + 1
 			rOut[3 + a] = (by[cIdx] + c * bxz[cIdx] + s * bjxz[cIdx]) - pcc[cIdx]
-		}
-	}
-
-	private fun buildAlignedInnovRhs6(e: Int, c: Double, s: Double, u: DoubleArray, rOut: DoubleArray) {
-		buildAlignedColdRhs6(e, c, s, rOut)
-		for (i in 0 until 6) {
-			var gu = 0.0
-			for (j in 0 until 6) {
-				gu += boutG6[i * 6 + j] * u[j]
-			}
-			rOut[i] -= gu
 		}
 	}
 

@@ -936,7 +936,7 @@ class IkHeadingManager(
 		for (j in 0 until IkDefaults.NUM_IMUS) {
 			if ((changedMask and (1 shl j)) == 0) continue
 			frontEndBus.resetSlot(j)
-			trackerPositionEstimator.resetEdgesTouchingSlot(j)
+			trackerPositionEstimator.resetEdgesTouchingSlot(j, preservePrior = true)
 			highDisturbanceFilter.clearSlotState(j)
 		}
 		trackerPositionEstimator.bumpMountEpochForPolarityFix()
