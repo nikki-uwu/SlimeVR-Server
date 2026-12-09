@@ -1426,15 +1426,11 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 		var pubWEff = a.gridObs[pubMetaOff + BackgroundReferenceEstimator.BM_WEFF]
 		var pubThRad = interpArmBinYawRad(a, lastSegBin0, lastSegBin1, tRelPub)
 
-		var pubPass = (activeBins >= 2 || canUseExitPrior) &&
-			pubSLoc >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
-			pubSigLoc <= BackgroundReferenceEstimator.ARM_HMM_G8_SIG_MAX_DEG &&
-			pubMFar >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
-
-		val schGuardRes = maybeApplyArmCh1SchurGuard(
-			a, side, armSlot, lastSeg, nBins, abCh1, ch2BinsUsed, pubPass, pubThRad, lUa,
+		val schGuardRes = prepareArmCh1SchurAndMirageGuardImpl(
+			a, side, armSlot, lastSeg, nBins, activeBins, swappedBins, abCh1, ch2BinsUsed,
+			pubSLoc, pubSigLoc, pubMFar, pubThRad, lUa,
 			isFirstResetAnchor, canUseExitPrior, snapPriorTSec, tNextStartSess, useWarmStart,
-			epoch, paced, startSeq,
+			epoch, paced, startSeq, a.vec6C,
 		)
 		if (schGuardRes < 0) return -1
 		if (schGuardRes > 0) {
@@ -1443,11 +1439,14 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 			pubMFar = a.gridObs[pubMetaOff + BackgroundReferenceEstimator.BM_MFAR]
 			pubWEff = a.gridObs[pubMetaOff + BackgroundReferenceEstimator.BM_WEFF]
 			pubThRad = interpArmBinYawRad(a, lastSegBin0, lastSegBin1, tRelPub)
-			pubPass = (activeBins >= 2 || canUseExitPrior) &&
-				pubSLoc >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
-				pubSigLoc <= BackgroundReferenceEstimator.ARM_HMM_G8_SIG_MAX_DEG &&
-				pubMFar >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
 		}
+		val schGCur = a.vec6C[0]
+		val schBlkCur = a.vec6C[1]
+		val medResCur = a.vec6C[2]
+		val pubPass = armG8GatePassesImpl(
+			activeBins, canUseExitPrior, ch2BinsUsed, swappedBins,
+			pubSLoc, pubSigLoc, pubMFar, schGCur, schBlkCur, medResCur,
+		)
 
 		// Interpolate smoothed arm yaw onto lastSeg 0.5 s grid & write exact gmPub publication entry
 		for (lm in 0 until mLenPub) {
@@ -1465,10 +1464,13 @@ internal fun BackgroundReferenceEstimator.runArmControllerHmmV31Impl(
 				}
 			}
 			val nOff = BackgroundReferenceEstimator.HMM_BIN_META_OFF + nearM * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE
-			val nPass = (activeBins >= 2 || canUseExitPrior) &&
-				a.gridObs[nOff + BackgroundReferenceEstimator.BM_SLOC] >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
-				a.gridObs[nOff + BackgroundReferenceEstimator.BM_SIGLOC] <= BackgroundReferenceEstimator.ARM_HMM_G8_SIG_MAX_DEG &&
-				a.gridObs[nOff + BackgroundReferenceEstimator.BM_MFAR] >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
+			val nPass = armG8GatePassesImpl(
+				activeBins, canUseExitPrior, ch2BinsUsed, swappedBins,
+				a.gridObs[nOff + BackgroundReferenceEstimator.BM_SLOC],
+				a.gridObs[nOff + BackgroundReferenceEstimator.BM_SIGLOC],
+				a.gridObs[nOff + BackgroundReferenceEstimator.BM_MFAR],
+				schGCur, schBlkCur, medResCur,
+			)
 			val vOff = gm * BackgroundReferenceEstimator.GRID_VEC64_STRIDE
 			val dOff = gm * BackgroundReferenceEstimator.GRID_DIAG32_STRIDE
 			val bOff = gm * BackgroundReferenceEstimator.GRID_BYTE_STRIDE
@@ -2717,52 +2719,292 @@ internal fun BackgroundReferenceEstimator.selectedSampleCount(nPass: Int): Int {
 }
 
 /**
- * Effective 2D Fisher Schur complement `1 - I_{psi,d}^2 / (I_{psi,psi} * I_{d,d})` across
- * non-swapped Ch1 bins at each bin's smoothed MAP angle `BM_THSM`. Strictly `0 B/slice`.
+ * Global 2x2 Schur fraction `sch_g = 1 - I_{psi,d}^2 / (I_{psi,psi} * I_{d,d})` (`out2[0]`) and
+ * exact `(M+1)x(M+1)` block-Schur fraction `sch_blk = sum_m(I_{pp,m} - I_{pd,m}^2 / I_{dd,m}) / I_{pp}`
+ * (`out2[1]`) across non-swapped Ch1 bins at each bin's smoothed MAP angle `BM_THSM`.
+ * Strictly `0 B` Arena growth and `0 B/slice` allocation; returns `false` on cooperative abort.
  */
-internal fun BackgroundReferenceEstimator.armCh1FisherSchurImpl(a: Arena, nBins: Int, lUa: Double): Double {
+internal fun BackgroundReferenceEstimator.armCh1FisherSchurPairPacedImpl(
+	a: Arena,
+	nBins: Int,
+	lUa: Double,
+	out2: DoubleArray,
+	epoch: Long,
+	paced: Boolean,
+	startSeq: Long,
+): Boolean {
+	if (!lUa.isFinite()) {
+		out2[0] = 1.0
+		out2[1] = 1.0
+		return true
+	}
 	val d2 = BackgroundReferenceEstimator.ARM_HMM_CAUCHY_DELTA_M * BackgroundReferenceEstimator.ARM_HMM_CAUCHY_DELTA_M
 	val id2 = 1.0 / d2
 	val t2u = 2.0 * lUa
 	var ipp = 0.0
 	var ipd = 0.0
 	var idd = 0.0
+	var ippBlk = 0.0
 	for (m in 0 until nBins) {
+		if (checkAbortNow(paced, epoch, startSeq)) return false
 		val wm = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH1_WEFF + m]
-		if (wm <= 0.0 || a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + m] > 0.5) continue
+		if (!(wm.isFinite() && wm > 0.0) || a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + m] > 0.5) continue
 		val bmo = BackgroundReferenceEstimator.HMM_BIN_META_OFF + m * BackgroundReferenceEstimator.HMM_BIN_META_STRIDE
-		val q0 = a.gridObs[bmo + BackgroundReferenceEstimator.BM_Q0].roundToInt()
-		val q1 = a.gridObs[bmo + BackgroundReferenceEstimator.BM_Q1].roundToInt()
+		val q0d = a.gridObs[bmo + BackgroundReferenceEstimator.BM_Q0]
+		val q1d = a.gridObs[bmo + BackgroundReferenceEstimator.BM_Q1]
+		if (!(q0d.isFinite() && q1d.isFinite())) continue
+		val q0 = q0d.roundToInt()
+		val q1 = q1d.roundToInt()
 		if (q1 - q0 < 5) continue
 		val dM = a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_DEFF_BINS + m]
+		val psiM = a.gridObs[bmo + BackgroundReferenceEstimator.BM_THSM]
+		if (!(dM.isFinite() && psiM.isFinite())) continue
 		val nPass = selectArmBinSamples(a, q0, q1, lUa, dM)
 		if (nPass < 5) continue
 		val nUse = selectedSampleCount(nPass)
 		if (nUse < 5) continue
-		val psiM = a.gridObs[bmo + BackgroundReferenceEstimator.BM_THSM]
 		val ca = cos(psiM)
 		val sa = sin(psiM)
 		val sc = wm / nUse.toDouble()
+		var bIpp = 0.0
+		var bIpd = 0.0
+		var bIdd = 0.0
 		for (i in 0 until nUse) {
 			val bo = a.huberActIdx[i] * BackgroundReferenceEstimator.ARM_PACK_STRIDE
 			val av = a.trkBufA[bo + 1].toDouble()
 			val bv = a.trkBufA[bo + 2].toDouble()
 			val cv = a.trkBufA[bo + 3].toDouble()
+			if (!(av.isFinite() && bv.isFinite() && cv.isFinite())) continue
 			val r = sqrt(max(1e-12, cv - t2u * (av * ca + bv * sa)))
 			val g = lUa * (av * sa - bv * ca) / r
 			val res = r - dM
 			val wc = 1.0 / (1.0 + res * res * id2)
 			val w = sc * wc
-			ipp += w * g * g
-			ipd -= w * g
-			idd += w
+			bIpp += w * g * g
+			bIpd -= w * g
+			bIdd += w
+		}
+		if (bIpp.isFinite() && bIpd.isFinite() && bIdd.isFinite()) {
+			ipp += bIpp
+			ipd += bIpd
+			idd += bIdd
+			if (bIpp > 1e-12 && bIdd > 1e-12) {
+				val bEff = bIpp - (bIpd * bIpd) / bIdd
+				if (bEff.isFinite() && bEff > 0.0) {
+					ippBlk += bEff
+				}
+			}
 		}
 	}
-	if (ipp > 1e-18 && idd > 1e-18) {
-		val v = 1.0 - (ipd * ipd) / (ipp * idd)
-		return if (v > 0.0) v else 0.0
+	if (ipp.isFinite() && ipd.isFinite() && idd.isFinite() && ippBlk.isFinite() && ipp > 1e-12 && idd > 1e-12) {
+		val sg = 1.0 - (ipd * ipd) / (ipp * idd)
+		out2[0] = if (sg > 1.0) {
+			1.0
+		} else if (sg > 0.0) {
+			sg
+		} else {
+			0.0
+		}
+		val sb = ippBlk / ipp
+		out2[1] = if (sb > 1.0) {
+			1.0
+		} else if (sb > 0.0) {
+			sb
+		} else {
+			0.0
+		}
+		return true
 	}
-	return 1.0
+	out2[0] = 1.0
+	out2[1] = 1.0
+	return true
+}
+
+internal fun BackgroundReferenceEstimator.armCh1FisherSchurPairImpl(
+	a: Arena,
+	nBins: Int,
+	lUa: Double,
+	out2: DoubleArray,
+) {
+	armCh1FisherSchurPairPacedImpl(a, nBins, lUa, out2, 0L, false, 0L)
+}
+
+/**
+ * Backward-compatible global 2D Fisher Schur complement scalar wrapper (`sch_g`).
+ * Strictly `0 B/slice` via `a.vec6B`.
+ */
+internal fun BackgroundReferenceEstimator.armCh1FisherSchurImpl(a: Arena, nBins: Int, lUa: Double): Double {
+	armCh1FisherSchurPairImpl(a, nBins, lUa, a.vec6B)
+	return a.vec6B[0]
+}
+
+/**
+ * Unified G8 arm publication gate combining standard `G8` (`sig <= 10.0 deg`) and Ch1-only
+ * non-collinear `G8_NC` (`sig <= 13.0 deg`). All NaN inputs fail closed.
+ */
+internal fun armG8GatePassesImpl(
+	ab: Int,
+	useEp: Boolean,
+	ch2BinsUsed: Int,
+	sb: Int,
+	sloc: Double,
+	sg: Double,
+	mfar: Double,
+	schG: Double,
+	schBlk: Double,
+	medRes: Double,
+): Boolean {
+	if ((ab >= 2 || useEp) &&
+		sloc >= BackgroundReferenceEstimator.ARM_HMM_G8_SLOC_MIN &&
+		sg <= BackgroundReferenceEstimator.ARM_HMM_G8_SIG_MAX_DEG &&
+		mfar >= BackgroundReferenceEstimator.ARM_HMM_G8_MFAR_MIN_NATS
+	) {
+		return true
+	}
+	return ch2BinsUsed == 0 &&
+		sb * 4 < ab &&
+		ab >= BackgroundReferenceEstimator.ARM_G8_NC_AB_MIN &&
+		schG >= BackgroundReferenceEstimator.ARM_G8_NC_SCH_G_MIN &&
+		schBlk >= BackgroundReferenceEstimator.ARM_G8_NC_SCH_BLK_MIN &&
+		medRes <= BackgroundReferenceEstimator.ARM_G8_NC_MED_RES_MAX_M &&
+		sloc >= BackgroundReferenceEstimator.ARM_G8_NC_SLOC_MIN &&
+		sg <= BackgroundReferenceEstimator.ARM_G8_NC_SIG_MAX_DEG &&
+		mfar >= BackgroundReferenceEstimator.ARM_G8_NC_MFAR_MIN_NATS
+}
+
+/**
+ * Unified V2_MIRAGE Cold Ch1 Block-Schur Mirage Guard + `V_SCH25_SCL` collinearity guard +
+ * `G8_NC` Schur pair & median-residual preparation. Writes `[schGCur, schBlkCur, medResCur]`
+ * into [out3] (`0 B` Arena growth, `0 B/slice` alloc).
+ * Returns `1` if HMM re-ran, `0` if untouched, `-1` on cooperative abort.
+ */
+internal fun BackgroundReferenceEstimator.prepareArmCh1SchurAndMirageGuardImpl(
+	a: Arena,
+	side: Int,
+	armSlot: Int,
+	lastSeg: Int,
+	nBins: Int,
+	activeBins: Int,
+	swappedBins: Int,
+	abCh1: Int,
+	ch2BinsUsed: Int,
+	pubSLoc: Double,
+	pubSigLoc: Double,
+	pubMFar: Double,
+	pubThRad: Double,
+	lUa: Double,
+	isFirstResetAnchor: Boolean,
+	canUseExitPrior: Boolean,
+	snapPriorTSec: Double,
+	tNextStartSess: Double,
+	useWarmStart: Boolean,
+	epoch: Long,
+	paced: Boolean,
+	startSeq: Long,
+	out3: DoubleArray,
+): Int {
+	var schComputed = false
+	var schGCur = 1.0
+	var schBlkCur = 1.0
+	var medResCur = 1.0
+	if (ch2BinsUsed == 0 && swappedBins * 4 < activeBins && abCh1 >= BackgroundReferenceEstimator.ARM_G8_NC_AB_MIN) {
+		var nMr = 0
+		for (mm in 0 until nBins) {
+			if (a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH1_WEFF + mm] > 0.0 &&
+				a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + mm] < 0.5 &&
+				nMr < BackgroundReferenceEstimator.SORT_BUF_CAP
+			) {
+				a.sortBuf[nMr++] = a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_MED_ABS + mm]
+			}
+		}
+		if (nMr >= 1) {
+			medResCur = IkMath.medianInPlace(a.sortBuf, nMr)
+		}
+	}
+	var reran = 0
+	if (ch2BinsUsed == 0 && abCh1 >= 1) {
+		val psiPrevDeg: Double
+		val isAnch: Boolean
+		if ((a.snapArmStateFlags and BackgroundReferenceEstimator.APPLIED_ARM_STATE_VALID) != 0) {
+			psiPrevDeg = heldArmYaw(a.snapHeldArmPair, side)
+			isAnch = (a.snapArmStateFlags and (1 shl side)) != 0
+		} else {
+			val pub = liveResult
+			val pubHas = pub.valid &&
+				pub.rc == a.segRc[lastSeg] &&
+				((pub.armCtrlActiveMask and (1 shl side)) != 0 || pub.obsState[armSlot] != BackgroundReferenceEstimator.OBS_UNOBSERVABLE)
+			psiPrevDeg = if (pubHas) pub.psiBgDeg[armSlot] else 0.0
+			isAnch = pubHas
+		}
+		if (!isAnch) {
+			val stdOkP = armG8GatePassesImpl(
+				activeBins, canUseExitPrior, ch2BinsUsed, swappedBins,
+				pubSLoc, pubSigLoc, pubMFar, 0.0, 0.0, 1.0,
+			)
+			if (armG8GatePassesImpl(
+					activeBins, canUseExitPrior, ch2BinsUsed, swappedBins,
+					pubSLoc, pubSigLoc, pubMFar, 1.0, 1.0, medResCur,
+				)
+			) {
+				if (!armCh1FisherSchurPairPacedImpl(a, nBins, lUa, a.vec6B, epoch, paced, startSeq)) return -1
+				schGCur = a.vec6B[0]
+				schBlkCur = a.vec6B[1]
+				schComputed = true
+				var sclUse = 1.0
+				if (schGCur >= BackgroundReferenceEstimator.ARM_CH1_MIRAGE_SCH_G_MIN &&
+					schBlkCur < BackgroundReferenceEstimator.ARM_CH1_MIRAGE_SCH_BLK_MAX
+				) {
+					sclUse = schBlkCur
+				} else if (stdOkP) {
+					val psiCandDeg = IkMath.wrapDeg(pubThRad * BackgroundReferenceEstimator.RAD_TO_DEG)
+					if (abs(IkMath.wrapDeg(psiCandDeg - psiPrevDeg)) < BackgroundReferenceEstimator.ARM_CH1_SCHUR_GUARD_DPSI_DEG &&
+						schGCur < BackgroundReferenceEstimator.ARM_CH1_SCHUR_GUARD_MAX
+					) {
+						sclUse = schGCur
+					}
+				}
+				if (sclUse < 1.0) {
+					for (mm in 0 until nBins) {
+						if (a.gridLocW[BackgroundReferenceEstimator.LOCW_ARM_CH1_WEFF + mm] > 0.0 &&
+							a.gridLocW[BackgroundReferenceEstimator.LOCW_BIN_SWAP + mm] < 0.5
+						) {
+							val lloM = BackgroundReferenceEstimator.HMM_LL_OFF + mm * BackgroundReferenceEstimator.ARM_HMM_K
+							for (kk in 0 until BackgroundReferenceEstimator.ARM_HMM_K) {
+								a.gridObs[lloM + kk] *= sclUse
+							}
+						}
+					}
+					if (!runArmCircularHmm1d(
+							a, side, armSlot, nBins, isFirstResetAnchor, canUseExitPrior,
+							snapPriorTSec, tNextStartSess, useWarmStart, epoch, paced, startSeq,
+						)
+					) {
+						return -1
+					}
+					schComputed = false
+					reran = 1
+				}
+			}
+		}
+	}
+	if (ch2BinsUsed == 0 &&
+		swappedBins * 4 < activeBins &&
+		abCh1 >= BackgroundReferenceEstimator.ARM_G8_NC_AB_MIN &&
+		medResCur <= BackgroundReferenceEstimator.ARM_G8_NC_MED_RES_MAX_M
+	) {
+		if (!schComputed) {
+			if (!armCh1FisherSchurPairPacedImpl(a, nBins, lUa, a.vec6B, epoch, paced, startSeq)) return -1
+			schGCur = a.vec6B[0]
+			schBlkCur = a.vec6B[1]
+		}
+	} else {
+		schGCur = 0.0
+		schBlkCur = 0.0
+	}
+	out3[0] = schGCur
+	out3[1] = schBlkCur
+	out3[2] = medResCur
+	return reran
 }
 
 /**

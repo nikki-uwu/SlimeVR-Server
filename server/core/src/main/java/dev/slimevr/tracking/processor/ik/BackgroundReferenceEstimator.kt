@@ -2467,7 +2467,22 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		useWarmStart, hasLeftArm, hasRightArm, mBgOut, mFishOut, epoch, paced,
 	)
 
+	internal fun armCh1FisherSchurPair(a: Arena, nBins: Int, lUa: Double, out2: DoubleArray) = armCh1FisherSchurPairImpl(a, nBins, lUa, out2)
+
 	internal fun armCh1FisherSchur(a: Arena, nBins: Int, lUa: Double): Double = armCh1FisherSchurImpl(a, nBins, lUa)
+
+	internal fun armG8GatePasses(
+		ab: Int,
+		useEp: Boolean,
+		ch2BinsUsed: Int,
+		sb: Int,
+		sloc: Double,
+		sg: Double,
+		mfar: Double,
+		schG: Double,
+		schBlk: Double,
+		medRes: Double,
+	): Boolean = armG8GatePassesImpl(ab, useEp, ch2BinsUsed, sb, sloc, sg, mfar, schG, schBlk, medRes)
 
 	internal fun maybeApplyArmCh1SchurGuard(
 		a: Arena,
@@ -2894,6 +2909,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		internal const val ARM_CH2_TILT_CAL_MAX_DEG = 45.0
 		internal const val ARM_CH1_SCHUR_GUARD_MAX = 0.25
 		internal const val ARM_CH1_SCHUR_GUARD_DPSI_DEG = 10.0
+
+		// Exact (M+1)x(M+1) block-Schur mirage guard and non-collinear Ch1-only G8_NC publish thresholds
+		internal const val ARM_CH1_MIRAGE_SCH_G_MIN = 0.45
+		internal const val ARM_CH1_MIRAGE_SCH_BLK_MAX = 0.095
+		internal const val ARM_G8_NC_SIG_MAX_DEG = 13.0
+		internal const val ARM_G8_NC_SCH_G_MIN = 0.45
+		internal const val ARM_G8_NC_SCH_BLK_MIN = 0.095
+		internal const val ARM_G8_NC_SLOC_MIN = 0.92
+		internal const val ARM_G8_NC_MFAR_MIN_NATS = 3.5
+		internal const val ARM_G8_NC_AB_MIN = 4
+		internal const val ARM_G8_NC_MED_RES_MAX_M = 0.025
 		internal const val APPLIED_ARM_STATE_VALID = 1 shl 2
 
 		internal fun resolveArmCh2Enabled(): Boolean {
