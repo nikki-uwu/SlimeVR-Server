@@ -82,5 +82,53 @@ okay with this and that you are authorized to provide the above licenses.
 [LICENSE-APACHE]: LICENSE-APACHE
 [TRADEMARK]: TRADEMARK.md
 
+---
+
+## Building & Running SHARK Edition (`alpha/v1`) on Linux
+
+### Prerequisites
+- **Git**
+- **JDK 17** (Temurin / OpenJDK 17 - do not use JDK 21+ with this Gradle build; verify with `java -version`)
+- **Node.js 20+** and **pnpm** (`corepack enable` or `npm install -g pnpm`)
+
+### 1. Clone (with submodules)
+```bash
+git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
+cd SlimeVR-Server
+```
+*(If you already cloned without `--recursive`, run `git submodule update --init --recursive`.)*
+
+### 2. Build the Java server (`slimevr.jar`)
+```bash
+./gradlew :server:desktop:shadowJar
+```
+The compiled server JAR is written to `server/desktop/build/libs/slimevr.jar`.
+
+### 3. Build & run the Electron GUI
+```bash
+pnpm install
+pnpm run update-solarxr
+pnpm run build
+```
+To launch the desktop GUI + server directly during development:
+```bash
+pnpm run gui
+```
+Or package a standalone Linux desktop build:
+```bash
+cd gui && pnpm run package:build
+```
+*(Packaged artifacts appear under `gui/dist/`.)*
+
+### 4. Linux Notes & Troubleshooting
+- **Recommended setting:** Keep tracker **Filtering = OFF (`none / 0%`)** in SlimeVR so orientation and linear acceleration stay phase-locked for SHARK.
+- **NVIDIA + Wayland blank window (Electron 40 / drivers >= 580):** If the GUI opens blank on Wayland, launch with X11 Ozone fallback:
+  ```bash
+  ELECTRON_OZONE_PLATFORM_HINT=x11 pnpm run gui
+  ```
+- **Running headless server only:**
+  ```bash
+  java -Xmx128M -jar server/desktop/build/libs/slimevr.jar run
+  ```
 
 *if you read this, u cute*
