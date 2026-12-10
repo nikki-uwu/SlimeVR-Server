@@ -361,10 +361,25 @@ class PostEtalonProposalsTest {
 			assertEquals(HmdRecenterGuard.Event.NONE, guardQuiet.update(hmd, listOf(chest), tQ))
 			tQ += dtNs
 		}
-		// User presses Meta/SteamVR Recenter (+45 deg) while standing still!
+		// User presses Meta/SteamVR Recenter (+45 deg) while standing still -> STALL_HOLD on cut, commits at >= 90 ms!
 		hmd.position = Vector3(0.25f, 1.65f, 0f)
 		hmd.setRotation(yawQ(hYawQ + 45.0))
-		val evRec = guardQuiet.update(hmd, listOf(chest), tQ)
+		assertEquals(
+			HmdRecenterGuard.Event.STALL_HOLD,
+			guardQuiet.update(hmd, listOf(chest), tQ),
+			"Quiet standing recenter cut must enter STALL_HOLD pending 90 ms SE(2) settlement",
+		)
+		var evRec = HmdRecenterGuard.Event.NONE
+		for (k in 1..20) {
+			tQ += dtNs
+			hmd.position = Vector3(if (k % 2 == 0) 0.2501f else 0.25f, 1.65f, 0f)
+			val stepEv = guardQuiet.update(hmd, listOf(chest), tQ)
+			if (stepEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				evRec = stepEv
+				break
+			}
+			assertEquals(HmdRecenterGuard.Event.NONE, stepEv)
+		}
 		assertEquals(
 			HmdRecenterGuard.Event.RECENTER_SHIFT,
 			evRec,

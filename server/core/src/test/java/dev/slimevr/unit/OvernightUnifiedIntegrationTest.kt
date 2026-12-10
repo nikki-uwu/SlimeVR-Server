@@ -892,13 +892,23 @@ class OvernightUnifiedIntegrationTest {
 			}
 			assertFalse(mgr.hmdRecenterGuard.isStabilizing, "Guard must release after debounce")
 
-			// Clean recenter jump > 15 deg while IMUs are still
+			// Clean recenter jump > 15 deg while IMUs are still -> STALL_HOLD on cut, commits at >= 90 ms
 			val bPcbBeforeRecenter = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
 			headT.setRotation(yawQuat(50.0))
 			nowNs += dtNs
 			mgr.preUpdatePose(nowNs)
+			assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
 
-			assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, mgr.hmdRecenterGuard.lastEvent)
+			var committed = false
+			repeat(4) { s ->
+				nowNs += dtNs
+				headT.position = Vector3((0.0005 * sin((s + 1) * 1.1)).toFloat(), 1.60f, 0f)
+				mgr.preUpdatePose(nowNs)
+				if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+					committed = true
+				}
+			}
+			assertTrue(committed, "RECENTER_SHIFT must commit after 90 ms settlement")
 			val bPcbAfterRecenter = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
 			for (c in 0 until 3) {
 				assertEquals(bPcbBeforeRecenter[c], bPcbAfterRecenter[c], 1e-6, "RECENTER_SHIFT must preserve b_pcb[$c]")

@@ -590,11 +590,33 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 		head.setRotation((head.getRotation() * yawQuatDeg(90.0)).unit())
 		setLastDataTickNs(head, nowNs)
 		bodyImus.forEach { setLastDataTickNs(it, nowNs) }
-		val jumpEv = guard.update(head, bodyImus, nowNs)
+		val cutEv = guard.update(head, bodyImus, nowNs)
+		assertEquals(
+			HmdRecenterGuard.Event.STALL_HOLD,
+			cutEv,
+			"Preserved IMU anchor must admit body-still recenter into 90 ms settlement after 500 Hz plateau",
+		)
+		assertTrue(guard.isPendingRecenter)
+		var jumpEv = HmdRecenterGuard.Event.NONE
+		for (k in 1..60) {
+			nowNs += dtNs500Hz
+			if (k % 5 == 0) {
+				head.position = head.position + Vector3(if (k % 10 == 0) 0.0003f else -0.0003f, 0f, 0f)
+				head.setVelocity(Vector3(if (k % 10 == 0) 0.01f else -0.01f, 0f, 0f))
+			}
+			setLastDataTickNs(head, nowNs)
+			bodyImus.forEach { setLastDataTickNs(it, nowNs) }
+			val stepEv = guard.update(head, bodyImus, nowNs)
+			if (stepEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				jumpEv = stepEv
+				break
+			}
+			assertEquals(HmdRecenterGuard.Event.NONE, stepEv)
+		}
 		assertEquals(
 			HmdRecenterGuard.Event.RECENTER_SHIFT,
 			jumpEv,
-			"Preserved IMU anchor must cleanly classify a body-still recenter after 500 Hz plateau",
+			"Preserved IMU anchor must cleanly commit a body-still recenter after 500 Hz plateau and 90 ms settlement",
 		)
 	}
 

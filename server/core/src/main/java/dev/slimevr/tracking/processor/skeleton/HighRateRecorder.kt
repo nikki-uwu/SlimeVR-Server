@@ -134,8 +134,8 @@ class HighRateRecorder(
 		val DEFAULT_OUTPUT_DIR = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate")
 
 		private val SEMVER_REGEX = Regex("^v?(\\d+\\.\\d+\\.\\d+)$")
-		private val RESET_SOURCE_ALLOWLIST = setOf("WebSocketAPI", "TapDetection", "ContinuousAutoMount", "PhysicsProportionsV2", "ClearMounting", "TrackerServer", "Keybinding", "WebSocketVRBridge", "ProtobufBridge")
-		private val RESET_TYPE_ALLOWLIST = setOf("full", "yaw", "mounting")
+		private val RESET_SOURCE_ALLOWLIST = setOf("WebSocketAPI", "TapDetection", "ContinuousAutoMount", "PhysicsProportionsV2", "ClearMounting", "TrackerServer", "Keybinding", "WebSocketVRBridge", "ProtobufBridge", "HmdRecenterGuard")
+		private val RESET_TYPE_ALLOWLIST = setOf("full", "yaw", "mounting", "recenter_shift")
 		private val FILTER_TYPE_ALLOWLIST = setOf("none", "smoothing", "prediction", "unknown")
 
 		/** Resolves the recorder output directory from [envValue], falling back to [DEFAULT_OUTPUT_DIR]. */
@@ -1016,18 +1016,59 @@ class HighRateRecorder(
 
 	/**
 	 * Records a reset event (`full`, `mounting`, `yaw`) with zero blocking on `VRServer`.
+	 * Calling with `"recenter_shift"` delegates to [onRecenterShiftEvent] without bumping [resetCounter].
 	 */
 	fun onResetEvent(type: String, source: String?) {
+		val safeType = sanitizeResetType(type)
+		if (safeType == "recenter_shift") {
+			onRecenterShiftEvent(deltaYawDeg = 0.0, source = source)
+			return
+		}
 		val count = resetCounter.incrementAndGet()
 		if (!anySessionActive) return
 		forceNextFrame = true
 		val nowNs = System.nanoTime()
 		val wallMs = System.currentTimeMillis()
-		val safeType = sanitizeResetType(type)
 		val safeSrc = sanitizeResetSource(source)
 		resetQueue.offer(
 			"{\"nanoTime\":$nowNs,\"wallMs\":$wallMs,\"resetCounter\":$count,\"type\":\"$safeType\",\"source\":\"$safeSrc\"}",
 		)
+	}
+
+	/**
+	 * Records a zero-PII playspace `"recenter_shift"` event in `_resets.jsonl` without incrementing
+	 * [resetCounter] (keeping `.slimebin` `reset_counter` indexing dedicated to user/calibrator resets).
+	 */
+	@JvmOverloads
+	fun onRecenterShiftEvent(
+		deltaYawDeg: Double,
+		dpM: Double = Double.NaN,
+		dRotDeg: Double = Double.NaN,
+		shiftedImuCount: Int = 0,
+		source: String? = "HmdRecenterGuard",
+	) {
+		if (!anySessionActive) return
+		forceNextFrame = true
+		val nowNs = System.nanoTime()
+		val wallMs = System.currentTimeMillis()
+		val safeSrc = sanitizeResetSource(source)
+		val safeDyaw = if (deltaYawDeg.isFinite()) deltaYawDeg else 0.0
+		val sb = StringBuilder(160)
+		sb.append("{\"nanoTime\":").append(nowNs)
+			.append(",\"wallMs\":").append(wallMs)
+			.append(",\"type\":\"recenter_shift\",\"source\":\"").append(safeSrc).append('"')
+			.append(",\"deltaYawDeg\":").append(String.format(Locale.US, "%.4f", safeDyaw))
+		if (dpM.isFinite()) {
+			sb.append(",\"dpM\":").append(String.format(Locale.US, "%.4f", dpM))
+		}
+		if (dRotDeg.isFinite()) {
+			sb.append(",\"dRotDeg\":").append(String.format(Locale.US, "%.3f", dRotDeg))
+		}
+		if (shiftedImuCount > 0) {
+			sb.append(",\"shiftedImuCount\":").append(shiftedImuCount)
+		}
+		sb.append('}')
+		resetQueue.offer(sb.toString())
 	}
 
 	/**

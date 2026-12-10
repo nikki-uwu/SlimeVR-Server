@@ -167,8 +167,27 @@ class HmdRecenterGuardTest {
 				hmd.setRotation((qExpectedShift * hmd.getRotation()).unit())
 				hmd.setVelocity(Vector3(0.015f, -0.002f, 0.003f))
 
-				val ev = guard.update(hmd, imus, tNs)
-				assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, ev, "Expected RECENTER_SHIFT for $shiftDeg deg")
+				val evCut = guard.update(hmd, imus, tNs)
+				assertEquals(HmdRecenterGuard.Event.STALL_HOLD, evCut, "Cut tick must enter STALL_HOLD pending 90 ms SE(2) settlement")
+				assertTrue(guard.isPendingRecenter, "Pending recenter must be active during 90 ms settlement")
+				assertTrue(guard.isStabilizing, "Pending recenter must engage stabilization hold")
+
+				// Settle calmly for >= 90 ms (CONFIRM_WINDOW_S) before committing yawFix
+				var ev = HmdRecenterGuard.Event.NONE
+				for (k in 1..12) {
+					tNs += 10_000_000L
+					val s = k * 0.01
+					hmd.position = hmd.position + Vector3((0.0003 * sin(s * 9.0)).toFloat(), 0f, 0f)
+					hmd.setVelocity(Vector3((0.015 + 0.001 * k).toFloat(), -0.002f, 0.003f))
+					val stepEv = guard.update(hmd, imus, tNs)
+					if (stepEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+						ev = stepEv
+						break
+					}
+					assertEquals(HmdRecenterGuard.Event.NONE, stepEv)
+				}
+				assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, ev, "Expected RECENTER_SHIFT for $shiftDeg deg after 90 ms settlement")
+				assertFalse(guard.isPendingRecenter)
 				assertTrue(guard.isStabilizing, "Recenter must engage 0.25 s stabilization hold")
 				assertEquals(shiftDeg, guard.lastDeltaYawRad * RAD_TO_DEG, 1e-4, "Extracted deltaYaw mismatch")
 
@@ -221,13 +240,14 @@ class HmdRecenterGuardTest {
 		}
 		val preRot0 = imus[0].getRotation()
 
-		// Cut 1: +30 deg + 0.25 m
+		// Cut 1: +30 deg + 0.25 m -> enters STALL_HOLD pending settlement
 		hmd.position = hmd.position + Vector3(0.25f, 0f, 0f)
 		hmd.setRotation((yawQ(30.0) * hmd.getRotation()).unit())
 		hmd.setVelocity(Vector3(0.03f, 0f, 0f))
-		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, guard.update(hmd, imus, tNs))
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs))
+		assertTrue(guard.isPendingRecenter)
 
-		// 50 ms of live ticks, then Cut 2: +20 deg + 0.25 m
+		// 50 ms of live ticks, then Cut 2: +20 deg + 0.25 m -> composes into single pending +50 deg
 		for (i in 1..4) {
 			tNs += 10_000_000L
 			hmd.position = hmd.position + Vector3(0.0005f, 0f, 0f)
@@ -238,11 +258,28 @@ class HmdRecenterGuardTest {
 		hmd.position = hmd.position + Vector3(0f, 0f, 0.25f)
 		hmd.setRotation((yawQ(20.0) * hmd.getRotation()).unit())
 		hmd.setVelocity(Vector3(0.045f, 0f, 0f))
-		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, guard.update(hmd, imus, tNs))
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs))
+		assertTrue(guard.isPendingRecenter)
+
+		// Settle >= 90 ms -> commits single exact +50.0 deg shift!
+		var commitEv = HmdRecenterGuard.Event.NONE
+		for (i in 1..12) {
+			tNs += 10_000_000L
+			hmd.position = hmd.position + Vector3((if (i % 2 == 0) 0.0005f else -0.0005f), 0f, 0f)
+			hmd.setVelocity(Vector3(0.045f + i * 0.002f, 0f, 0f))
+			val stepEv = guard.update(hmd, imus, tNs)
+			if (stepEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				commitEv = stepEv
+				break
+			}
+			assertEquals(HmdRecenterGuard.Event.NONE, stepEv)
+		}
+		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, commitEv)
 
 		val errDeg = IkMath.quatAngleDeg((yawQ(50.0) * preRot0).unit(), imus[0].getRotation())
 		assertTrue(errDeg < 1e-3, "Double-cut cumulative error $errDeg deg >= 1e-3 deg")
-		assertEquals(2L, guard.recenterCount)
+		assertEquals(1L, guard.recenterCount)
+		assertEquals(50.0, guard.totalShiftDeg, 1e-3)
 	}
 
 	@Test
@@ -446,16 +483,35 @@ class HmdRecenterGuardTest {
 		val appliedBefore = mgr.autoHeading.getAppliedYawDegCopy()[0]
 		assertTrue(appliedBefore > 3.0, "Expected non-zero live appliedYawDeg before recenter, got $appliedBefore")
 
-		// Inject abrupt +90 deg + 0.50 m playspace recenter!
+		// Inject abrupt +90 deg + 0.50 m playspace recenter -> STALL_HOLD on cut tick, commits at >= 90 ms!
 		hmd.position = hmd.position + Vector3(0.50f, 0.0f, 0.0f)
 		hmd.setRotation((yawQ(90.0) * hmd.getRotation()).unit())
 		hmd.setVelocity(Vector3(0.08f, -0.02f, 0.03f))
 		hmd.dataTick()
 		mgr.preUpdatePose(tNs)
 
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
+		assertTrue(mgr.hmdRecenterGuard.isStabilizing)
+		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must reset cleanly on recenter cut so no 1000 m/s^2 spike enters Gram")
+
+		// Step calmly through the 90 ms settlement window until RECENTER_SHIFT commits
+		var committed = false
+		for (i in 1..12) {
+			tNs += 10_000_000L
+			hmd.position = hmd.position + Vector3((if (i % 2 == 0) 0.0005f else -0.0005f), 0f, 0f)
+			hmd.setVelocity(Vector3(0.08f + i * 0.001f, -0.02f, 0.03f))
+			hmd.dataTick()
+			for (imu in imus) imu.dataTick()
+			mgr.preUpdatePose(tNs)
+			if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				committed = true
+				break
+			}
+		}
+		assertTrue(committed, "Expected RECENTER_SHIFT commit after 90 ms settlement")
 		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, mgr.hmdRecenterGuard.lastEvent)
 		assertTrue(mgr.hmdRecenterGuard.isStabilizing)
-		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must reset cleanly on recenter so no 1000 m/s^2 spike enters Gram")
+		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must remain reset on recenter commit")
 		assertEquals(0, mgr.autoHeading.getRing5CountForTest(), "AutoHeading ring5 must flush step discontinuity")
 		// Live appliedYawDeg stays intact across the recenter (zero avatar snap!)
 		assertEquals(appliedBefore, mgr.autoHeading.getAppliedYawDegCopy()[0], 1e-6)
@@ -537,6 +593,714 @@ class HmdRecenterGuardTest {
 				guard.recenterCount,
 				"Expected EXACT 0 false recenter triggers across real capture ${file.name}, got ${guard.recenterCount}!",
 			)
+		}
+	}
+
+	private fun makeController(id: Int, pos: Vector3, yawDeg: Double = 0.0): Tracker = Tracker(
+		device = null,
+		id = id,
+		name = "sim_ctrl_$id",
+		displayName = "Sim Ctrl $id",
+		trackerPosition = if (id == 50) TrackerPosition.LEFT_HAND else TrackerPosition.RIGHT_HAND,
+		hasPosition = true,
+		hasRotation = true,
+		hasAcceleration = false,
+		isComputed = true,
+		allowReset = false,
+		allowVelocity = false,
+		isHmd = false,
+		trackRotDirection = false,
+	).apply {
+		status = TrackerStatus.OK
+		position = pos
+		setRotation(yawQ(yawDeg))
+	}
+
+	private fun rotYVec(v: Vector3, rad: Double): Vector3 {
+		val c = cos(rad)
+		val s = sin(rad)
+		return Vector3(
+			(c * v.x + s * v.z).toFloat(),
+			v.y,
+			(-s * v.x + c * v.z).toFloat(),
+		)
+	}
+
+	/**
+	 * Invariant: A 172 ms VRLink 6-DoF constant-screw linear dead-reckoning streak followed by a
+	 * +19.8 deg catch-up snap (with still body IMUs, hasVel=false) must yield 0 RECENTER_SHIFT
+	 * triggers both WITH and WITHOUT controllers.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testConstantScrew6DofLinearDeadReckoning172MsHitchRejectedWithAndWithoutControllers() {
+		for (withCtrl in listOf(false, true)) {
+			val guard = HmdRecenterGuard()
+			val hmd = makeHmd(allowVelocity = false)
+			val imus = makeBodyImus(trackRotDirection = false)
+			val lh = if (withCtrl) makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 10.0) else null
+			val rh = if (withCtrl) makeController(51, Vector3(0.25f, 1.10f, -0.35f), -10.0) else null
+			val dtNs = 6_160_000L // ~162 Hz
+			var tNs = 1_000_000_000L
+
+			// 15 normal live ticks with non-screw motion
+			for (k in 0 until 15) {
+				val s = k * 0.00616
+				hmd.position = Vector3((0.002 * sin(s * 9.0)).toFloat(), (1.65 + 0.001 * cos(s * 7.0)).toFloat(), (0.001 * sin(s * 5.0)).toFloat())
+				hmd.setRotation(yawQ(0.4 * sin(s * 8.0)))
+				lh?.let { it.position = Vector3((-0.25 + 0.001 * sin(s * 6.0)).toFloat(), 1.10f, -0.35f) }
+				rh?.let { it.position = Vector3((0.25 + 0.001 * cos(s * 6.0)).toFloat(), 1.10f, -0.35f) }
+				assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+				tNs += dtNs
+			}
+
+			// 28 frames (~172.5 ms) of 6-DoF constant-screw linear dead-reckoning (exact VRLink 055701 signature)
+			val stepPos = Vector3(0.0012f, -0.0003f, 0.0008f)
+			val stepRot = EulerAngles(
+				EulerOrder.YZX,
+				Math.toRadians(0.05).toFloat(),
+				Math.toRadians(0.35).toFloat(),
+				Math.toRadians(-0.02).toFloat(),
+			).toQuaternion().unit()
+			for (k in 0 until 28) {
+				if (k != 16) { // include realistic 1-frame 6 ms bit-freeze dip mid-DR
+					hmd.position = hmd.position + stepPos
+					hmd.setRotation((stepRot * hmd.getRotation()).unit())
+				}
+				lh?.let { it.position = it.position + Vector3(0.0002f, 0f, 0f) }
+				rh?.let { it.position = it.position + Vector3(-0.0002f, 0f, 0f) }
+				assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+				tNs += dtNs
+			}
+
+			val preRots = imus.map { it.getRotation() }
+			// Catch-up snap (+19.83 deg, 4.11 cm) while body IMUs are completely still
+			hmd.position = hmd.position + Vector3(0.035f, 0.005f, -0.021f)
+			hmd.setRotation((yawQ(19.83) * hmd.getRotation()).unit())
+			val evSnap = guard.update(hmd, imus, tNs, lh, rh)
+			assertEquals(
+				HmdRecenterGuard.Event.STALL_HOLD,
+				evSnap,
+				"172 ms 6-DoF constant-screw DR catch-up must be STALL_HOLD (withCtrl=$withCtrl)",
+			)
+			assertFalse(guard.isPendingRecenter, "DR catch-up must NEVER enter pending recenter (withCtrl=$withCtrl)")
+			assertEquals(0L, guard.recenterCount)
+
+			// Advance 25 calm frames to verify zero delayed trigger
+			for (k in 0 until 25) {
+				tNs += dtNs
+				hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+				guard.update(hmd, imus, tNs, lh, rh)
+			}
+			assertEquals(0L, guard.recenterCount, "Zero false recenters expected after 172 ms DR hitch (withCtrl=$withCtrl)")
+			for (idx in imus.indices) {
+				assertEquals(0.0, IkMath.quatAngleDeg(preRots[idx], imus[idx].getRotation()), 1e-6)
+			}
+		}
+	}
+
+	/**
+	 * Invariant: Non-rigid optical constellation violation (LH/RH disagreeing with HMD SE(2) step)
+	 * must abort pending recenter as STALL_HOLD with 0 yawFix shifts.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testNonRigidControllerSe2ViolationRejectsFalseRecenter() {
+		val guard = HmdRecenterGuard()
+		val hmd = makeHmd(allowVelocity = false)
+		val imus = makeBodyImus(trackRotDirection = false)
+		val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 5.0)
+		val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), -5.0)
+		var tNs = 1_000_000_000L
+
+		for (k in 0 until 20) {
+			val s = k * 0.01
+			hmd.position = Vector3((0.002 * sin(s * 7.0)).toFloat(), 1.65f, 0f)
+			hmd.setRotation(yawQ(0.2 * cos(s * 6.0)))
+			lh.position = Vector3((-0.25 + 0.001 * sin(s * 5.0)).toFloat(), 1.10f, -0.35f)
+			rh.position = Vector3((0.25 + 0.001 * cos(s * 5.0)).toFloat(), 1.10f, -0.35f)
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+			tNs += 10_000_000L
+		}
+
+		// HMD jumps +20 deg, but LH jumps -20 deg (opposite sign) and RH jumps +50 deg -> non-rigid!
+		hmd.position = hmd.position + Vector3(0.05f, 0f, 0f)
+		hmd.setRotation((yawQ(20.0) * hmd.getRotation()).unit())
+		lh.setRotation((yawQ(-20.0) * lh.getRotation()).unit())
+		rh.setRotation((yawQ(50.0) * rh.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+		assertTrue(guard.isPendingRecenter)
+
+		var aborted = false
+		for (k in 1..15) {
+			tNs += 10_000_000L
+			hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+			val ev = guard.update(hmd, imus, tNs, lh, rh)
+			if (ev == HmdRecenterGuard.Event.STALL_HOLD) {
+				aborted = true
+				break
+			}
+		}
+		assertTrue(aborted, "Non-rigid controller SE(2) violation must abort after 25 ms pipe-stagger grace")
+		assertFalse(guard.isPendingRecenter)
+		assertEquals(0L, guard.recenterCount)
+	}
+
+	/**
+	 * Invariant: A G1 bit-identical frozen controller (>= 0.10 s) is excluded cleanly from SE(2)
+	 * checking so a genuine playspace recenter with one live controller still commits exact yaw.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testG1FrozenControllerIgnoredCleanlySoRealRecenterSucceeds() {
+		val guard = HmdRecenterGuard()
+		val hmd = makeHmd(allowVelocity = false)
+		val imus = makeBodyImus(trackRotDirection = false)
+		val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 0.0)
+		val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), 0.0)
+		var tNs = 1_000_000_000L
+
+		for (k in 0 until 25) {
+			hmd.position = Vector3((0.001f * (k % 3)), 1.65f, 0f)
+			// lh stays bit-identical for 0.25 s (>= 0.10 s CTRL_G1_FREEZE_S)
+			rh.position = Vector3((0.25f + 0.001f * (k % 3)), 1.10f, -0.35f)
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+			tNs += 10_000_000L
+		}
+
+		// Real +60 deg recenter moves HMD and live RH; G1-frozen LH stays stuck at old coords
+		val rad = Math.toRadians(60.0)
+		val qRy = yawQ(60.0)
+		hmd.position = rotYVec(hmd.position, rad)
+		hmd.setRotation((qRy * hmd.getRotation()).unit())
+		rh.position = rotYVec(rh.position, rad)
+		rh.setRotation((qRy * rh.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+
+		var committed = false
+		for (k in 1..12) {
+			tNs += 10_000_000L
+			hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0005f else -0.0005f), 0f, 0f)
+			rh.position = rh.position + Vector3((if (k % 2 == 0) 0.0005f else -0.0005f), 0f, 0f)
+			if (guard.update(hmd, imus, tNs, lh, rh) == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				committed = true
+				break
+			}
+		}
+		assertTrue(committed, "Real recenter with 1 G1-frozen + 1 live controller must succeed")
+		assertEquals(1L, guard.recenterCount)
+		assertEquals(60.0, guard.totalShiftDeg, 1e-3)
+	}
+
+	/**
+	 * Invariant: Even with 0 controllers and 0 pre-DR, a high-rate optical snapback (-5.17 deg @ 709 deg/s
+	 * at ~45 ms post-cut) must abort pending recenter as GLITCH_HOLD with 0 triggers.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testPostCutSnapbackHighRateImpulseRejectedAsGlitchHold() {
+		val guard = HmdRecenterGuard()
+		val hmd = makeHmd(allowVelocity = false)
+		val imus = makeBodyImus(trackRotDirection = false)
+		val dtNs = 7_300_000L // ~137 Hz -> -5.17 deg / 7.3 ms = 708.2 deg/s
+		var tNs = 1_000_000_000L
+
+		for (k in 0 until 20) {
+			val s = k * 0.0073
+			hmd.position = Vector3((0.002 * sin(s * 9.0)).toFloat(), (1.65 + 0.001 * cos(s * 7.0)).toFloat(), 0f)
+			hmd.setRotation(yawQ(0.4 * sin(s * 8.0)))
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs))
+			tNs += dtNs
+		}
+
+		// Abrupt +20 deg jump (no DR, no controllers) -> STALL_HOLD pending
+		hmd.position = Vector3(0.04f, 1.65f, 0.01f)
+		hmd.setRotation((yawQ(20.0) * hmd.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs))
+		assertTrue(guard.isPendingRecenter)
+
+		// 5 calm frames (~36.5 ms), then -5.17 deg snapback at ~43.8 ms (~708 deg/s > 250 deg/s) -> GLITCH_HOLD!
+		for (k in 0 until 5) {
+			tNs += dtNs
+			hmd.position = hmd.position + Vector3(0.0005f, 0f, 0f)
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs))
+		}
+		tNs += dtNs
+		hmd.setRotation((yawQ(-5.17) * hmd.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.GLITCH_HOLD, guard.update(hmd, imus, tNs))
+		assertFalse(guard.isPendingRecenter)
+		assertEquals(0L, guard.recenterCount)
+	}
+
+	/**
+	 * Invariant: Real playspace recenters after >= 0.50 s quiet standing succeed across 0/1/2 controllers
+	 * and both hasVel=true/false, committing exact delta-yaw after the 90 ms settlement window.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testRealRecenterMatrixZeroOneTwoControllersVelAndQuietStanding() {
+		val shifts = listOf(16.91, -78.18, 45.0, -110.0)
+		for (shiftDeg in shifts) {
+			for (nCtrl in 0..2) {
+				for (hasVel in listOf(false, true)) {
+					val guard = HmdRecenterGuard()
+					val hmd = makeHmd(allowVelocity = hasVel)
+					val imus = makeBodyImus(trackRotDirection = false)
+					val lh = if (nCtrl >= 1) makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 15.0) else null
+					val rh = if (nCtrl >= 2) makeController(51, Vector3(0.28f, 1.05f, -0.32f), -20.0) else null
+					var tNs = 1_000_000_000L
+
+					// 0.55 s quiet standing with micro-noise before recenter
+					for (k in 0 until 55) {
+						val s = k * 0.01
+						hmd.position = Vector3((0.0004 * sin(s * 13.0)).toFloat(), (1.65 + 0.0003 * cos(s * 11.0)).toFloat(), (0.0004 * sin(s * 7.0)).toFloat())
+						hmd.setRotation(yawQ(0.08 * sin(s * 9.0)))
+						if (hasVel) {
+							hmd.setVelocity(Vector3((0.01 + 0.002 * cos(s * 13.0)).toFloat(), (0.001 * sin(s * 11.0)).toFloat(), -0.002f))
+						}
+						lh?.let { it.position = Vector3((-0.25 + 0.0002 * sin(s * 8.0)).toFloat(), 1.10f, -0.35f) }
+						rh?.let { it.position = Vector3((0.28 + 0.0002 * cos(s * 8.0)).toFloat(), 1.05f, -0.32f) }
+						assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+						tNs += 10_000_000L
+					}
+
+					// Apply rigid SE(2) playspace recenter to HMD + live controllers (IMUs unchanged)
+					val rad = Math.toRadians(shiftDeg)
+					val qRy = yawQ(shiftDeg)
+					val tShift = Vector3(0.30f, 0f, -0.20f)
+					hmd.position = rotYVec(hmd.position, rad) + tShift
+					hmd.setRotation((qRy * hmd.getRotation()).unit())
+					lh?.let {
+						it.position = rotYVec(it.position, rad) + tShift
+						it.setRotation((qRy * it.getRotation()).unit())
+					}
+					rh?.let {
+						it.position = rotYVec(it.position, rad) + tShift
+						it.setRotation((qRy * it.getRotation()).unit())
+					}
+					assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+
+					var committed = false
+					for (k in 1..12) {
+						tNs += 10_000_000L
+						hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0003f else -0.0003f), 0f, 0f)
+						if (hasVel) hmd.setVelocity(Vector3((0.01 + 0.001 * k).toFloat(), 0f, 0f))
+						lh?.let { it.position = it.position + Vector3((if (k % 2 == 0) 0.0002f else -0.0002f), 0f, 0f) }
+						rh?.let { it.position = it.position + Vector3((if (k % 2 == 0) 0.0002f else -0.0002f), 0f, 0f) }
+						if (guard.update(hmd, imus, tNs, lh, rh) == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+							committed = true
+							break
+						}
+					}
+					assertTrue(committed, "Expected commit for shift=$shiftDeg nCtrl=$nCtrl hasVel=$hasVel")
+					assertEquals(1L, guard.recenterCount)
+					assertEquals(shiftDeg, guard.totalShiftDeg, 0.5, "Shift mismatch for shift=$shiftDeg nCtrl=$nCtrl hasVel=$hasVel")
+				}
+			}
+		}
+	}
+
+	/**
+	 * Invariant: 500 Hz server polling 90 Hz HMD with 2-tick (4 ms <= 25 ms) controller pipe stagger
+	 * commits exact +45.0 deg playspace recenter after 90 ms settlement.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun test500HzServerWith90HzHmdRecenterAndPipeStagger() {
+		val guard = HmdRecenterGuard()
+		val hmd = makeHmd(allowVelocity = false)
+		val imus = makeBodyImus(trackRotDirection = false)
+		val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 0.0)
+		val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), 0.0)
+		var tNs = 1_000_000_000L
+
+		for (k in 0 until 200) {
+			tNs += 2_000_000L
+			if (k % 5 == 0) {
+				val s = k * 0.002
+				hmd.position = Vector3((0.001 * sin(s * 11.0)).toFloat(), (1.65 + 0.0005 * cos(s * 9.0)).toFloat(), 0f)
+				hmd.setRotation(yawQ(0.15 * sin(s * 7.0)))
+				lh.position = Vector3((-0.25 + 0.001 * cos(s * 8.0)).toFloat(), 1.10f, -0.35f)
+				rh.position = Vector3((0.25 + 0.001 * sin(s * 8.0)).toFloat(), 1.10f, -0.35f)
+			}
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+		}
+
+		// HMD recenters +45 deg on tick 0; controllers receive the transform 2 ticks (4 ms) later
+		val rad = Math.toRadians(45.0)
+		val qRy = yawQ(45.0)
+		tNs += 2_000_000L
+		hmd.position = rotYVec(hmd.position, rad)
+		hmd.setRotation((qRy * hmd.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+
+		var committed = false
+		for (k in 1..60) {
+			tNs += 2_000_000L
+			if (k == 2) {
+				lh.position = rotYVec(lh.position, rad)
+				lh.setRotation((qRy * lh.getRotation()).unit())
+				rh.position = rotYVec(rh.position, rad)
+				rh.setRotation((qRy * rh.getRotation()).unit())
+			} else if (k % 5 == 0) {
+				hmd.position = hmd.position + Vector3((if (k % 10 == 0) 0.0003f else -0.0003f), 0f, 0f)
+				lh.position = lh.position + Vector3((if (k % 10 == 0) 0.0003f else -0.0003f), 0f, 0f)
+				rh.position = rh.position + Vector3((if (k % 10 == 0) 0.0003f else -0.0003f), 0f, 0f)
+			}
+			if (guard.update(hmd, imus, tNs, lh, rh) == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+				committed = true
+				break
+			}
+		}
+		assertTrue(committed, "500 Hz server + 90 Hz HMD + 4 ms pipe stagger must commit recenter")
+		assertEquals(1L, guard.recenterCount)
+		assertEquals(45.0, guard.totalShiftDeg, 0.5)
+	}
+
+	/**
+	 * Invariant: A cut-tick controller dropout (preMask != 0, ctrlMaskNow == 0) must NOT vacuously
+	 * pass SE(2); if controllers fail to recover rigidly within CTRL_STAGGER_S (25 ms), pending
+	 * recenter aborts to STALL_HOLD with 0 recenters.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testCutTickControllerDropoutFollowedByNonRigidRecoveryAbortsToStallHold() {
+		for (recoverNonRigid in listOf(true, false)) {
+			val guard = HmdRecenterGuard()
+			val hmd = makeHmd(allowVelocity = false)
+			val imus = makeBodyImus(trackRotDirection = false)
+			val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 0.0)
+			val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), 0.0)
+			var tNs = 1_000_000_000L
+
+			for (k in 0 until 20) {
+				val s = k * 0.01
+				hmd.position = Vector3((0.002 * sin(s * 7.0)).toFloat(), 1.65f, 0f)
+				hmd.setRotation(yawQ(0.2 * cos(s * 6.0)))
+				lh.position = Vector3((-0.25 + 0.001 * sin(s * 5.0)).toFloat(), 1.10f, -0.35f)
+				rh.position = Vector3((0.25 + 0.001 * cos(s * 5.0)).toFloat(), 1.10f, -0.35f)
+				assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+				tNs += 10_000_000L
+			}
+
+			// Cut tick (+30 deg HMD jump) while BOTH controllers drop out (ctrlMaskNow == 0)
+			hmd.position = hmd.position + Vector3(0.20f, 0f, 0f)
+			hmd.setRotation((yawQ(30.0) * hmd.getRotation()).unit())
+			lh.status = TrackerStatus.DISCONNECTED
+			rh.status = TrackerStatus.DISCONNECTED
+			assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+			assertTrue(guard.isPendingRecenter)
+
+			var aborted = false
+			for (k in 1..15) {
+				tNs += 10_000_000L
+				if (recoverNonRigid && k == 1) {
+					lh.status = TrackerStatus.OK
+					rh.status = TrackerStatus.OK
+					// Non-rigid return: LH rotates opposite sign, RH jumps +20 cm off rigid SE(2)
+					lh.setRotation((yawQ(-15.0) * lh.getRotation()).unit())
+					rh.position = rh.position + Vector3(0.20f, 0f, 0f)
+				}
+				hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+				val ev = guard.update(hmd, imus, tNs, lh, rh)
+				if (ev == HmdRecenterGuard.Event.STALL_HOLD) {
+					aborted = true
+					break
+				}
+			}
+			assertTrue(aborted, "Cut-tick controller dropout (recoverNonRigid=$recoverNonRigid) must abort to STALL_HOLD")
+			assertFalse(guard.isPendingRecenter)
+			assertEquals(0L, guard.recenterCount)
+		}
+	}
+
+	/**
+	 * Invariant: A second jump cut arriving within CTRL_STAGGER_S while the first cut's controllers
+	 * are still unverified (!pendCtrlOk) must abort cleanly to STALL_HOLD (never compose unverified yaw).
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun testSub25MsDoubleCutWhilePendingCtrlUnverifiedAbortsToStallHold() {
+		val guard = HmdRecenterGuard()
+		val hmd = makeHmd(allowVelocity = false)
+		val imus = makeBodyImus(trackRotDirection = false)
+		val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 0.0)
+		val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), 0.0)
+		var tNs = 1_000_000_000L
+
+		for (k in 0 until 20) {
+			val s = k * 0.01
+			hmd.position = Vector3((0.002 * sin(s * 7.0)).toFloat(), 1.65f, 0f)
+			hmd.setRotation(yawQ(0.2 * cos(s * 6.0)))
+			lh.position = Vector3((-0.25 + 0.001 * sin(s * 5.0)).toFloat(), 1.10f, -0.35f)
+			rh.position = Vector3((0.25 + 0.001 * cos(s * 5.0)).toFloat(), 1.10f, -0.35f)
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+			tNs += 10_000_000L
+		}
+
+		// Cut 1 (+25 deg HMD jump), controllers do NOT follow -> !pendCtrlOk
+		hmd.position = hmd.position + Vector3(0.18f, 0f, 0f)
+		hmd.setRotation((yawQ(25.0) * hmd.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+		assertTrue(guard.isPendingRecenter)
+
+		// 10 ms later (< 25 ms CTRL_STAGGER_S), Cut 2 (+20 deg HMD jump) arrives while !pendCtrlOk -> abort!
+		tNs += 10_000_000L
+		hmd.position = hmd.position + Vector3(0.18f, 0f, 0f)
+		hmd.setRotation((yawQ(20.0) * hmd.getRotation()).unit())
+		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+		assertFalse(guard.isPendingRecenter, "Double-cut while !pendCtrlOk must abort pending recenter")
+		assertEquals(0L, guard.recenterCount)
+
+		// Advance 120 ms calm frames to confirm zero delayed commit
+		for (k in 1..12) {
+			tNs += 10_000_000L
+			hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+			assertEquals(HmdRecenterGuard.Event.NONE, guard.update(hmd, imus, tNs, lh, rh))
+		}
+		assertEquals(0L, guard.recenterCount)
+	}
+
+	/**
+	 * Invariant: Both 50 Hz (20 ms) and 1000 Hz (1 ms) server ticks polling a 90 Hz HMD preserve
+	 * stability (0 false triggers) and commit exact +45 deg rigid playspace recenters after 90 ms.
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 16 MB RAM.
+	 */
+	@Test
+	fun test50HzAnd1000HzServerTicksWith90HzHmd() {
+		for (serverHz in listOf(50, 1000)) {
+			val dtNs = 1_000_000_000L / serverHz
+			val guard = HmdRecenterGuard()
+			val hmd = makeHmd(allowVelocity = false)
+			val imus = makeBodyImus(trackRotDirection = false)
+			val lh = makeController(50, Vector3(-0.25f, 1.10f, -0.35f), 0.0)
+			val rh = makeController(51, Vector3(0.25f, 1.10f, -0.35f), 0.0)
+			var tNs = 1_000_000_000L
+			var lastHmdFrame = -1
+			val warmTicks = (0.40 * serverHz).toInt()
+
+			for (k in 0 until warmTicks) {
+				tNs += dtNs
+				val hmdFrame = ((k * 1.0 / serverHz) * 90.0).toInt()
+				if (hmdFrame != lastHmdFrame) {
+					lastHmdFrame = hmdFrame
+					val s = hmdFrame / 90.0
+					hmd.position = Vector3((0.001 * sin(s * 11.0)).toFloat(), (1.65 + 0.0005 * cos(s * 9.0)).toFloat(), 0f)
+					hmd.setRotation(yawQ(0.15 * sin(s * 7.0)))
+					lh.position = Vector3((-0.25 + 0.001 * cos(s * 8.0)).toFloat(), 1.10f, -0.35f)
+					rh.position = Vector3((0.25 + 0.001 * sin(s * 8.0)).toFloat(), 1.10f, -0.35f)
+				}
+				assertEquals(
+					HmdRecenterGuard.Event.NONE,
+					guard.update(hmd, imus, tNs, lh, rh),
+					"No false trigger at serverHz=$serverHz tick=$k",
+				)
+			}
+
+			// Rigid +45 deg playspace recenter (with 1-tick stagger at 1000 Hz)
+			val rad = Math.toRadians(45.0)
+			val qRy = yawQ(45.0)
+			tNs += dtNs
+			hmd.position = rotYVec(hmd.position, rad)
+			hmd.setRotation((qRy * hmd.getRotation()).unit())
+			if (serverHz == 50) {
+				lh.position = rotYVec(lh.position, rad)
+				lh.setRotation((qRy * lh.getRotation()).unit())
+				rh.position = rotYVec(rh.position, rad)
+				rh.setRotation((qRy * rh.getRotation()).unit())
+			}
+			assertEquals(HmdRecenterGuard.Event.STALL_HOLD, guard.update(hmd, imus, tNs, lh, rh))
+			assertTrue(guard.isPendingRecenter)
+
+			var committed = false
+			val settleTicks = (0.14 * serverHz).toInt()
+			for (k in 1..settleTicks) {
+				tNs += dtNs
+				if (serverHz == 1000 && k == 3) {
+					lh.position = rotYVec(lh.position, rad)
+					lh.setRotation((qRy * lh.getRotation()).unit())
+					rh.position = rotYVec(rh.position, rad)
+					rh.setRotation((qRy * rh.getRotation()).unit())
+				} else {
+					val hmdFrame = (((warmTicks + k) * 1.0 / serverHz) * 90.0).toInt()
+					if (hmdFrame != lastHmdFrame) {
+						lastHmdFrame = hmdFrame
+						val d = if (hmdFrame % 2 == 0) 0.0003f else -0.0003f
+						hmd.position = hmd.position + Vector3(d, 0f, 0f)
+						lh.position = lh.position + Vector3(d, 0f, 0f)
+						rh.position = rh.position + Vector3(d, 0f, 0f)
+					}
+				}
+				if (guard.update(hmd, imus, tNs, lh, rh) == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+					committed = true
+					break
+				}
+			}
+			assertTrue(committed, "Recenter must commit cleanly at serverHz=$serverHz")
+			assertEquals(1L, guard.recenterCount)
+			assertEquals(45.0, guard.totalShiftDeg, 0.5, "Shift mismatch at serverHz=$serverHz")
+		}
+	}
+
+	/**
+	 * Invariant: IkHeadingManager.preUpdatePose wires both assigned (leftHandTracker/rightHandTracker)
+	 * and unassigned (fallbackTrackersOverride) controllers into HmdRecenterGuard, aborting non-rigid
+	 * +25 deg HMD snaps to 0 recenters, and clearing fallbackTrackersOverride (with server == null)
+	 * clears cached hands so a subsequent HMD-only +25 deg recenter commits cleanly (recenterCount == 1).
+	 * Tier: Tier 1 (pure data/logic, parallel-safe). Headroom: 1 core, < 32 MB RAM.
+	 */
+	@Test
+	fun testIkHeadingManagerControllerWiringAssignedAndUnassignedFallbackCacheClear() {
+		fun makeNamedCtrl(id: Int, name: String, pos: Vector3, tp: TrackerPosition?): Tracker = Tracker(
+			device = null,
+			id = id,
+			name = name,
+			displayName = name,
+			trackerPosition = tp,
+			hasPosition = true,
+			hasRotation = true,
+			hasAcceleration = false,
+			isComputed = true,
+			allowReset = false,
+			allowVelocity = false,
+			isHmd = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+			position = pos
+			setRotation(Quaternion.IDENTITY)
+		}
+
+		// Part A: Assigned leftHandTracker/rightHandTracker -> non-rigid +25 deg HMD snap aborts to 0 recenters
+		run {
+			val hmd = makeHmd(allowVelocity = false)
+			val imus = makeBodyImus(trackRotDirection = false)
+			val lh = makeNamedCtrl(50, "steam_ctrl_left", Vector3(-0.25f, 1.10f, -0.35f), TrackerPosition.LEFT_HAND)
+			val rh = makeNamedCtrl(51, "steam_ctrl_right", Vector3(0.25f, 1.10f, -0.35f), TrackerPosition.RIGHT_HAND)
+			val all = ArrayList<Tracker>().apply {
+				add(hmd)
+				add(lh)
+				add(rh)
+				addAll(imus)
+			}
+			val hpm = HumanPoseManager(all)
+			val skel = HumanSkeleton(hpm, all)
+			val mgr = skel.ikHeadingManager
+			try {
+				var tNs = 1_000_000_000L
+				for (k in 0 until 20) {
+					val s = k * 0.01
+					hmd.position = Vector3((0.002 * sin(s * 7.0)).toFloat(), 1.65f, 0f)
+					hmd.setRotation(yawQ(0.2 * cos(s * 6.0)))
+					lh.position = Vector3((-0.25 + 0.001 * sin(s * 5.0)).toFloat(), 1.10f, -0.35f)
+					rh.position = Vector3((0.25 + 0.001 * cos(s * 5.0)).toFloat(), 1.10f, -0.35f)
+					mgr.preUpdatePose(tNs)
+					tNs += 10_000_000L
+				}
+				// Non-rigid +25 deg HMD snap while assigned controllers stay stationary
+				hmd.position = hmd.position + Vector3(0.18f, 0f, 0f)
+				hmd.setRotation((yawQ(25.0) * hmd.getRotation()).unit())
+				mgr.preUpdatePose(tNs)
+				assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
+				assertTrue(mgr.hmdRecenterGuard.isPendingRecenter)
+
+				var aborted = false
+				for (k in 1..12) {
+					tNs += 10_000_000L
+					hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+					mgr.preUpdatePose(tNs)
+					if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.STALL_HOLD) {
+						aborted = true
+						break
+					}
+				}
+				assertTrue(aborted, "Assigned controllers staying stationary must abort non-rigid HMD snap")
+				assertFalse(mgr.hmdRecenterGuard.isPendingRecenter)
+				assertEquals(0L, mgr.hmdRecenterGuard.recenterCount)
+			} finally {
+				mgr.shutdown()
+			}
+		}
+
+		// Part B: Unassigned fallbackTrackersOverride -> non-rigid snap aborts; clearing override clears cache
+		run {
+			val hmd = makeHmd(allowVelocity = false)
+			val imus = makeBodyImus(trackRotDirection = false)
+			val lh = makeNamedCtrl(50, "steam_ctrl_left", Vector3(-0.25f, 1.10f, -0.35f), null)
+			val rh = makeNamedCtrl(51, "steam_ctrl_right", Vector3(0.25f, 1.10f, -0.35f), null)
+			val all = ArrayList<Tracker>().apply {
+				add(hmd)
+				addAll(imus)
+			}
+			val hpm = HumanPoseManager(all)
+			val skel = HumanSkeleton(hpm, all)
+			val mgr = skel.ikHeadingManager
+			try {
+				skel.highRateRecorder.fallbackTrackersOverride = listOf(lh, rh)
+				var tNs = 2_000_000_000L
+				for (k in 0 until 20) {
+					val s = k * 0.01
+					hmd.position = Vector3((0.002 * sin(s * 7.0)).toFloat(), 1.65f, 0f)
+					hmd.setRotation(yawQ(0.2 * cos(s * 6.0)))
+					lh.position = Vector3((-0.25 + 0.001 * sin(s * 5.0)).toFloat(), 1.10f, -0.35f)
+					rh.position = Vector3((0.25 + 0.001 * cos(s * 5.0)).toFloat(), 1.10f, -0.35f)
+					mgr.preUpdatePose(tNs)
+					tNs += 10_000_000L
+				}
+				// Non-rigid +25 deg HMD snap while unassigned fallback controllers stay stationary -> aborts!
+				hmd.position = hmd.position + Vector3(0.18f, 0f, 0f)
+				hmd.setRotation((yawQ(25.0) * hmd.getRotation()).unit())
+				mgr.preUpdatePose(tNs)
+				assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
+				assertTrue(mgr.hmdRecenterGuard.isPendingRecenter)
+
+				var aborted = false
+				for (k in 1..12) {
+					tNs += 10_000_000L
+					hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+					mgr.preUpdatePose(tNs)
+					if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.STALL_HOLD) {
+						aborted = true
+						break
+					}
+				}
+				assertTrue(aborted, "Unassigned fallback controllers staying stationary must abort non-rigid HMD snap")
+				assertFalse(mgr.hmdRecenterGuard.isPendingRecenter)
+				assertEquals(0L, mgr.hmdRecenterGuard.recenterCount)
+
+				// Clear fallbackTrackersOverride (server == null) -> cached hands must clear!
+				skel.highRateRecorder.fallbackTrackersOverride = null
+				for (k in 1..30) {
+					tNs += 10_000_000L
+					val s = k * 0.01
+					hmd.position = hmd.position + Vector3((0.0005 * sin(s * 9.0)).toFloat(), 0f, 0f)
+					mgr.preUpdatePose(tNs)
+				}
+				assertFalse(mgr.hmdRecenterGuard.isStabilizing)
+
+				// Now a rigid HMD-only +25 deg recenter (with old lh/rh still stationary) must commit cleanly!
+				hmd.position = hmd.position + Vector3(0.20f, 0f, 0f)
+				hmd.setRotation((yawQ(25.0) * hmd.getRotation()).unit())
+				mgr.preUpdatePose(tNs)
+				assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
+				assertTrue(mgr.hmdRecenterGuard.isPendingRecenter)
+
+				var committed = false
+				for (k in 1..12) {
+					tNs += 10_000_000L
+					hmd.position = hmd.position + Vector3((if (k % 2 == 0) 0.0004f else -0.0004f), 0f, 0f)
+					mgr.preUpdatePose(tNs)
+					if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+						committed = true
+						break
+					}
+				}
+				assertTrue(committed, "Clearing fallbackTrackersOverride must clear cached hands so HMD-only recenter commits")
+				assertEquals(1L, mgr.hmdRecenterGuard.recenterCount)
+				assertEquals(25.0, mgr.hmdRecenterGuard.totalShiftDeg, 0.5)
+			} finally {
+				mgr.shutdown()
+			}
 		}
 	}
 }

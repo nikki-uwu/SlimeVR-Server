@@ -94,7 +94,7 @@ class LegTweaksSeatedKneeTest {
 					hasRotation = true,
 					hasAcceleration = !isHmd,
 					isHmd = isHmd,
-					isComputed = false,
+					isComputed = isHmd,
 					allowReset = !preAdjustedReplay,
 					allowMounting = false,
 					trackRotDirection = false,

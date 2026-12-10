@@ -189,6 +189,10 @@ class IkHeadingManager(
 		postureStateProvider = { postureState },
 	)
 	val hmdRecenterGuard = HmdRecenterGuard()
+	private var hrgCachedLeftHand: Tracker? = null
+	private var hrgCachedRightHand: Tracker? = null
+	private var hrgLastCtrlResolveNs: Long = 0L
+	private var hrgLastFallbackRef: List<Tracker>? = null
 	val proportions = PhysicsProportionsCalibrator()
 	val mounting = ContinuousMountingCalibrator()
 	val onlineMounting = OnlineMountingEstimator()
@@ -726,34 +730,7 @@ class IkHeadingManager(
 					onlineMounting.enabled
 				)
 		if (anyPrePoseEnabled) {
-			hmdGuardResetClean = false
-			val wasStabilizing = hmdRecenterGuard.isStabilizing
-			val bodyTrackers = fillBodyTrackersScratch()
-			val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs)
-			if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
-				frontEndBus.resetContinuity()
-				postureState.onPauseOrRecenter()
-				trackerAccelPolarityMonitor.onFullReset()
-				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
-				autoHeading.onPlayspaceYawShift()
-				backgroundReferenceEstimator.onRecenterShift()
-				sessionShiftDetector.onPlayspaceYawShift()
-				highDisturbanceFilter.onYawOrRecenterReset()
-				onlineMounting.onYawOrRecenterPause()
-			} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
-				frontEndBus.resetContinuity()
-				postureState.onPauseOrRecenter()
-				trackerAccelPolarityMonitor.onPauseTracking()
-				trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
-				highDisturbanceFilter.onYawOrRecenterReset()
-				onlineMounting.onYawOrRecenterPause()
-			} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
-				frontEndBus.resetContinuity()
-				postureState.onPauseOrRecenter()
-				trackerAccelPolarityMonitor.onPauseTracking()
-				highDisturbanceFilter.onYawOrRecenterReset()
-				onlineMounting.onYawOrRecenterPause()
-			}
+			stepHmdRecenterGuard(nowNs)
 		} else {
 			if (!hmdGuardResetClean) {
 				hmdRecenterGuard.reset()
@@ -970,6 +947,76 @@ class IkHeadingManager(
 		lastSyncedOnlineStrapVer = -1L
 		liveSwapMonitor.reset()
 		onlineMounting.onYawOrRecenterPause()
+	}
+
+	private fun stepHmdRecenterGuard(nowNs: Long) {
+		hmdGuardResetClean = false
+		val wasStabilizing = hmdRecenterGuard.isStabilizing
+		val bodyTrackers = fillBodyTrackersScratch()
+		var hrgLHand = skeleton.leftHandTracker
+		var hrgRHand = skeleton.rightHandTracker
+		if (hrgCachedLeftHand?.status?.sendData != true) hrgCachedLeftHand = null
+		if (hrgCachedRightHand?.status?.sendData != true) hrgCachedRightHand = null
+		val fbRef = skeleton.highRateRecorder.fallbackTrackersOverride
+		val needResolve = (hrgLHand == null || hrgRHand == null) &&
+			(fbRef !== hrgLastFallbackRef || hrgLastCtrlResolveNs == 0L || nowNs < hrgLastCtrlResolveNs || (nowNs - hrgLastCtrlResolveNs) >= 1_000_000_000L)
+		if (needResolve) {
+			hrgLastFallbackRef = fbRef
+			hrgLastCtrlResolveNs = nowNs
+			if (fbRef != null || skeleton.humanPoseManager.server != null) {
+				val resolvedL = if (hrgLHand == null) {
+					HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = true, exclude = hrgRHand)
+				} else {
+					null
+				}
+				hrgCachedLeftHand = resolvedL
+				val resolvedR = if (hrgRHand == null) {
+					HighRateRecorder.resolveControllerTracker(skeleton, wantLeft = false, exclude = hrgLHand ?: resolvedL)
+				} else {
+					null
+				}
+				hrgCachedRightHand = resolvedR
+			} else {
+				hrgCachedLeftHand = null
+				hrgCachedRightHand = null
+			}
+		}
+		if (hrgLHand == null) hrgLHand = hrgCachedLeftHand
+		if (hrgRHand == null) hrgRHand = hrgCachedRightHand
+		if (hrgLHand != null && hrgLHand === hrgRHand) hrgRHand = null
+
+		val recenterEv = hmdRecenterGuard.update(skeleton.headTracker, bodyTrackers, nowNs, hrgLHand, hrgRHand)
+		if (recenterEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+			skeleton.highRateRecorder.onRecenterShiftEvent(
+				deltaYawDeg = hmdRecenterGuard.lastDeltaYawRad * (180.0 / PI),
+				dpM = hmdRecenterGuard.lastCommitDpM,
+				dRotDeg = hmdRecenterGuard.lastCommitDRotDeg,
+				shiftedImuCount = hmdRecenterGuard.lastCommitShiftedCount,
+				source = "HmdRecenterGuard",
+			)
+			frontEndBus.resetContinuity()
+			postureState.onPauseOrRecenter()
+			trackerAccelPolarityMonitor.onFullReset()
+			trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+			autoHeading.onPlayspaceYawShift()
+			backgroundReferenceEstimator.onRecenterShift()
+			sessionShiftDetector.onPlayspaceYawShift()
+			highDisturbanceFilter.onYawOrRecenterReset()
+			onlineMounting.onYawOrRecenterPause()
+		} else if (recenterEv != HmdRecenterGuard.Event.NONE && !wasStabilizing) {
+			frontEndBus.resetContinuity()
+			postureState.onPauseOrRecenter()
+			trackerAccelPolarityMonitor.onPauseTracking()
+			trackerPositionEstimator.onYawReset(warmupS = HmdRecenterGuard.RETURN_DEBOUNCE_S)
+			highDisturbanceFilter.onYawOrRecenterReset()
+			onlineMounting.onYawOrRecenterPause()
+		} else if (hmdRecenterGuard.isStabilizing && !wasStabilizing) {
+			frontEndBus.resetContinuity()
+			postureState.onPauseOrRecenter()
+			trackerAccelPolarityMonitor.onPauseTracking()
+			highDisturbanceFilter.onYawOrRecenterReset()
+			onlineMounting.onYawOrRecenterPause()
+		}
 	}
 
 	private fun addLivePhysicalBodyTracker(t: Tracker?) {

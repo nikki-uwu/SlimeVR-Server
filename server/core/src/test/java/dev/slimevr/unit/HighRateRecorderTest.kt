@@ -502,6 +502,15 @@ class HighRateRecorderTest {
 		assertTrue(rec1.capturePostPose(nowNsOverride = 1_000_000_000L, forceEmit = true))
 		rec1.onResetEvent("full", "secret_custom_script")
 		rec1.onResetEvent("yaw", "TapDetection")
+		rec1.onRecenterShiftEvent(
+			deltaYawDeg = 45.25,
+			dpM = 0.32,
+			dRotDeg = 45.3,
+			shiftedImuCount = 9,
+			source = "HmdRecenterGuard",
+		)
+		rec1.onResetEvent("recenter_shift", "secret_custom_script")
+		rec1.onResetEvent("mounting", "ContinuousAutoMount")
 		assertEquals(1L, rec1.stopSession())
 
 		val metaText1 = meta1.readText(Charsets.UTF_8)
@@ -548,6 +557,23 @@ class HighRateRecorderTest {
 
 		assertTrue(resetsText1.contains("\"type\":\"full\",\"source\":\"Other\""))
 		assertTrue(resetsText1.contains("\"type\":\"yaw\",\"source\":\"TapDetection\""))
+		assertTrue(
+			resetsText1.contains(
+				"\"type\":\"recenter_shift\",\"source\":\"HmdRecenterGuard\",\"deltaYawDeg\":45.2500,\"dpM\":0.3200,\"dRotDeg\":45.300,\"shiftedImuCount\":9",
+			),
+		)
+		assertTrue(resetsText1.contains("\"type\":\"recenter_shift\",\"source\":\"Other\",\"deltaYawDeg\":0.0000"))
+		val recenterLines = resetsText1.lines().filter { it.contains("\"type\":\"recenter_shift\"") }
+		assertEquals(2, recenterLines.size)
+		for (rl in recenterLines) {
+			assertFalse(rl.contains("\"resetCounter\""), "recenter_shift entries must omit resetCounter so offline reset_counter maps stay clean: $rl")
+		}
+		assertEquals("recenter_shift", HighRateRecorder.sanitizeResetType("recenter_shift"))
+		assertEquals("HmdRecenterGuard", HighRateRecorder.sanitizeResetSource("HmdRecenterGuard"))
+		assertTrue(
+			resetsText1.contains("\"resetCounter\":3,\"type\":\"mounting\",\"source\":\"ContinuousAutoMount\""),
+			"recenter_shift events must not increment resetCounter (expected mounting to be resetCounter=3)",
+		)
 
 		// Reload config from disk, swap HIP <-> CHEST slots, and confirm T1 / T2 remain stable
 		val reloadedCfg = IkHeadingConfigManager(cfgFile).load()
