@@ -226,8 +226,13 @@ jobs:
           mkdir -p "$DEST_DIR"
 
           if [ "${{ matrix.platform }}" == "windows" ]; then
-            [[ "${{ matrix.os }}" == *"arm"* ]] && SUFFIX="win-aarch64" || SUFFIX="win64"
-            cp "$SRC_DIR"/win/*.zip "$DEST_DIR/SlimeVR-$SUFFIX.zip"
+            if [[ "${{ matrix.os }}" == *"arm"* ]]; then
+              cp "$SRC_DIR"/win/*.zip "$DEST_DIR/SlimeVR-win-aarch64.zip"
+            else
+              OUT_ZIP=$(cygpath -w "$DEST_DIR/SlimeVR-SHARK-Windows-ZeroTrace-Portable.zip")
+              SCRIPT_PS1=$(cygpath -w "${{ github.workspace }}/portable/windows/package_portable.ps1")
+              powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$SCRIPT_PS1" -OutZip "$OUT_ZIP"
+            fi
 
           elif [ "${{ matrix.platform }}" == "linux" ]; then
             for f in "$SRC_DIR"/linux/*; do

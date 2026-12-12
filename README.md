@@ -10,13 +10,13 @@
 
 ## Download Portable (`alpha/v1`)
 
-Prebuilt Windows (`SlimeVR-win64.zip`) and Linux (`SlimeVR-amd64.AppImage`) portable builds are available on **[GitHub Releases](https://github.com/nikki-uwu/SlimeVR-Server/releases/latest)**.
+Download **`SlimeVR-SHARK-Windows-ZeroTrace-Portable.zip`** (unzip and double-click `Start_SlimeVR_Beta.cmd` - zero-trace, leaves stock SlimeVR and `%APPDATA%` untouched) or Linux (`SlimeVR-amd64.AppImage`) from **[GitHub Releases](https://github.com/nikki-uwu/SlimeVR-Server/releases/latest)**.
 
 ## Build Portable (`alpha/v1`)
 
 **Needs:** Git, **JDK 17** (set `JAVA_HOME` on Windows; don't use JDK 21+ to build), Node.js 22+, and pnpm (`npm i -g pnpm`).
 
-### Windows (Command Prompt)
+### Windows (Zero-Trace Portable - Command Prompt)
 ```bat
 git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
 cd SlimeVR-Server
@@ -24,9 +24,11 @@ cd SlimeVR-Server
 pnpm i
 cd gui
 pnpm build
-pnpm exec electron-builder --win zip --publish never
+pnpm exec electron-builder --win --dir --publish never
+cd ..
+.\portable\windows\package_portable.cmd
 ```
-Output: `gui/dist/artifacts/win/SlimeVR-win-x64.zip` (or `win-unpacked/SlimeVR.exe`).
+Output: `dist/SlimeVR-SHARK-Windows-ZeroTrace-Portable.zip` (unzip and run `Start_SlimeVR_Beta.cmd`).
 
 ### Linux
 ```bash
