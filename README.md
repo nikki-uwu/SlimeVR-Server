@@ -8,41 +8,40 @@
 
 <br>
 
-## Download Portable (`alpha/v1`)
+## Download Zero-Trace Portables (`alpha/v1`)
 
-Download **`SlimeVR-SHARK-Windows-ZeroTrace-Portable.zip`** (unzip and double-click `Start_SlimeVR_Beta.cmd` - zero-trace, leaves stock SlimeVR and `%APPDATA%` untouched) or Linux (`SlimeVR-amd64.AppImage`) from **[GitHub Releases](https://github.com/nikki-uwu/SlimeVR-Server/releases/latest)**.
+Download from **[GitHub Releases](https://github.com/nikki-uwu/SlimeVR-Server/releases/latest)**:
 
-## Build Portable (`alpha/v1`)
+- **Windows:** **`SlimeVR-SHARK-Windows-Portable.zip`** - unzip anywhere and double-click `Start_SlimeVR_Beta.cmd`. Reuses your installed stock SlimeVR's signed Electron and Java 17 runtime read-only; zero-trace isolation (`portable.mjs` + `--user-data-dir`) leaves your stock SlimeVR install and `%APPDATA%` 100% untouched. Delete the folder when done.
+- **Linux x64:** **`SlimeVR-SHARK-Linux-x64-Portable.tar.gz`** - extract and run `./Start_SlimeVR_Beta.sh` (or `./Start_Server_Headless.sh`). Requires Java 17+ (e.g. `sudo pacman -S jre17-openjdk` or `sudo apt install openjdk-17-jre`); bundles official Electron `linux-x64` and isolates all data inside `./data/`.
 
-**Needs:** Git, **JDK 17** (set `JAVA_HOME` on Windows; don't use JDK 21+ to build), Node.js 22+, and pnpm (`npm i -g pnpm`).
+*(Recommended SHARK setting: keep tracker **Filtering = OFF (`none / 0%`)** - auto-applied on the isolated portable clone. On Linux NVIDIA + Wayland blank window, launch with `SLIMEVR_OZONE_PLATFORM=x11 ./Start_SlimeVR_Beta.sh`.)*
 
-### Windows (Zero-Trace Portable - Command Prompt)
-```bat
-git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
-cd SlimeVR-Server
-.\gradlew.bat :server:desktop:shadowJar
-pnpm i
-cd gui
-pnpm build
-pnpm exec electron-builder --win --dir --publish never
-cd ..
-.\portable\windows\package_portable.cmd
-```
-Output: `dist/SlimeVR-SHARK-Windows-ZeroTrace-Portable.zip` (unzip and run `Start_SlimeVR_Beta.cmd`).
+## Build Portables Locally (`alpha/v1`)
 
-### Linux
+**Prerequisites:** Git, **JDK 17** (set `JAVA_HOME` on Windows; do not use JDK 21+ to build), Node.js 22+, pnpm (`npm i -g pnpm`), and Python 3.
+
 ```bash
 git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
 cd SlimeVR-Server
-./gradlew :server:desktop:shadowJar
-pnpm i
-cd gui
-pnpm build
-pnpm exec electron-builder --linux tar.gz --publish never
-```
-Output: `gui/dist/artifacts/linux/SlimeVR-x86_64.tar.gz` (or `linux-unpacked/slimevr`; swap `tar.gz` for `AppImage` if preferred).
 
-*(Keep SlimeVR **Filtering = OFF (`none / 0%`)** for SHARK. On Linux NVIDIA + Wayland blank window, launch with `ELECTRON_OZONE_PLATFORM_HINT=x11`.)*
+# 1. Build the Java server JAR -> server/desktop/build/libs/slimevr.jar
+./gradlew :server:desktop:shadowJar
+
+# 2. Build the Electron GUI frontend -> gui/out/
+pnpm install
+pnpm run update-solarxr
+pnpm run build
+
+# 3. Package zero-trace portables -> dist/
+python3 portable/build_portables.py --target all
+```
+
+*(On Windows Command Prompt, use `.\gradlew.bat :server:desktop:shadowJar` and `python portable\build_portables.py --target all` - or `--target windows` / `--target linux`.)*
+
+Outputs in `dist/`:
+- `dist/SlimeVR-SHARK-Windows-Portable.zip`
+- `dist/SlimeVR-SHARK-Linux-x64-Portable.tar.gz`
 
 ---
 
