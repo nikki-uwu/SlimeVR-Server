@@ -8,6 +8,36 @@
 
 <br>
 
+## Build Portable (`alpha/v1`)
+
+**Needs:** Git, **JDK 17** (set `JAVA_HOME` on Windows; don't use JDK 21+ to build), Node.js 22+, and pnpm (`npm i -g pnpm`).
+
+### Windows (Command Prompt)
+```bat
+git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
+cd SlimeVR-Server
+.\gradlew.bat :server:desktop:shadowJar
+pnpm i
+cd gui
+pnpm build
+pnpm exec electron-builder --win zip --publish never
+```
+Output: `gui/dist/artifacts/win/SlimeVR-win-x64.zip` (or `win-unpacked/SlimeVR.exe`).
+
+### Linux
+```bash
+git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
+cd SlimeVR-Server
+./gradlew :server:desktop:shadowJar
+pnpm i
+cd gui
+pnpm build
+pnpm exec electron-builder --linux tar.gz --publish never
+```
+Output: `gui/dist/artifacts/linux/SlimeVR-x86_64.tar.gz` (or `linux-unpacked/slimevr`; swap `tar.gz` for `AppImage` if preferred).
+
+*(Keep SlimeVR **Filtering = OFF (`none / 0%`)** for SHARK. On Linux NVIDIA + Wayland blank window, launch with `ELECTRON_OZONE_PLATFORM_HINT=x11`.)*
+
 ---
 
 Server app for SlimeVR ecosystem
@@ -83,52 +113,5 @@ okay with this and that you are authorized to provide the above licenses.
 [TRADEMARK]: TRADEMARK.md
 
 ---
-
-## Building & Running SHARK Edition (`alpha/v1`) on Linux
-
-### Prerequisites
-- **Git**
-- **JDK 17** (Temurin / OpenJDK 17 - do not use JDK 21+ with this Gradle build; verify with `java -version`)
-- **Node.js 20+** and **pnpm** (`corepack enable` or `npm install -g pnpm`)
-
-### 1. Clone (with submodules)
-```bash
-git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
-cd SlimeVR-Server
-```
-*(If you already cloned without `--recursive`, run `git submodule update --init --recursive`.)*
-
-### 2. Build the Java server (`slimevr.jar`)
-```bash
-./gradlew :server:desktop:shadowJar
-```
-The compiled server JAR is written to `server/desktop/build/libs/slimevr.jar`.
-
-### 3. Build & run the Electron GUI
-```bash
-pnpm install
-pnpm run update-solarxr
-pnpm run build
-```
-To launch the desktop GUI + server directly during development:
-```bash
-pnpm run gui
-```
-Or package a standalone Linux desktop build:
-```bash
-cd gui && pnpm run package:build
-```
-*(Packaged artifacts appear under `gui/dist/`.)*
-
-### 4. Linux Notes & Troubleshooting
-- **Recommended setting:** Keep tracker **Filtering = OFF (`none / 0%`)** in SlimeVR so orientation and linear acceleration stay phase-locked for SHARK.
-- **NVIDIA + Wayland blank window (Electron 40 / drivers >= 580):** If the GUI opens blank on Wayland, launch with X11 Ozone fallback:
-  ```bash
-  ELECTRON_OZONE_PLATFORM_HINT=x11 pnpm run gui
-  ```
-- **Running headless server only:**
-  ```bash
-  java -Xmx128M -jar server/desktop/build/libs/slimevr.jar run
-  ```
 
 *if you read this, u cute*
