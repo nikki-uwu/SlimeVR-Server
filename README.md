@@ -8,6 +8,10 @@
 
 <br>
 
+## Download Portable (`alpha/v1`)
+
+Prebuilt Windows (`SlimeVR-win64.zip`) and Linux (`SlimeVR-amd64.AppImage`) portable builds are available on **[GitHub Releases](https://github.com/nikki-uwu/SlimeVR-Server/releases/latest)**.
+
 ## Build Portable (`alpha/v1`)
 
 **Needs:** Git, **JDK 17** (set `JAVA_HOME` on Windows; don't use JDK 21+ to build), Node.js 22+, and pnpm (`npm i -g pnpm`).
