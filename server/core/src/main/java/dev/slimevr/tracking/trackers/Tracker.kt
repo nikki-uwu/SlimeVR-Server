@@ -14,6 +14,7 @@ import dev.slimevr.util.InterpolationHandler
 import io.eiren.util.BufferedTimer
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 import kotlin.properties.Delegates
 import kotlin.time.Duration.Companion.microseconds
@@ -141,6 +142,20 @@ class Tracker @JvmOverloads constructor(
 	 */
 	@Volatile
 	var accelPolarityTrusted: Boolean = true
+
+	/**
+	 * True when [accelPolarityTrusted] is false due to a confirmed unresolvable/reflection
+	 * (`det = -1`) quarantine that must follow the physical tracker across manual role
+	 * reassignments and mounting resets (as opposed to a transient Stage-1 candidate).
+	 */
+	@Volatile
+	var accelPolarityConfirmedQuarantine: Boolean = false
+
+	private val accelPolarityHwGenCounter = AtomicLong(0L)
+
+	/** Monotonic hardware/polarity reset generation bumped on every [resetAccelPolarity] call. */
+	val accelPolarityHwGen: Long
+		get() = accelPolarityHwGenCounter.get()
 
 	/** Precomputed immutable classification flags for zero-overhead 200 Hz hot-path checks. */
 	@JvmField
@@ -411,6 +426,8 @@ class Tracker @JvmOverloads constructor(
 	fun resetAccelPolarity() {
 		accelPolarityOp = 0
 		accelPolarityTrusted = true
+		accelPolarityConfirmedQuarantine = false
+		accelPolarityHwGenCounter.incrementAndGet()
 	}
 
 	/**

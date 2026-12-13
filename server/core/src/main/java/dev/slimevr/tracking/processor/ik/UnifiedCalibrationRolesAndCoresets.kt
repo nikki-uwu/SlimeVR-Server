@@ -1580,6 +1580,8 @@ internal fun UnifiedCalibrationSolver.applyRolePermutationInPlace(
 	val origHasAcc = proc.slotHasAccel.copyOf()
 	val origRawIdx = proc.rawIdxForSlot.copyOf()
 	val origArmsModes = proc.armsResetModes.copyOf()
+	val origPriorO24 = proc.priorPolarityO24Idx.copyOf()
+	val origPriorQuar = proc.priorPolarityQuarantined.copyOf()
 	val origR0 = stand.rRaw0.copyOf()
 	val origQuar = pol.quarantinedForSolver.copyOf()
 	val origO24 = pol.o24Idx.copyOf()
@@ -1599,6 +1601,8 @@ internal fun UnifiedCalibrationSolver.applyRolePermutationInPlace(
 		proc.slotHasAccel[c] = origHasAcc[r]
 		proc.rawIdxForSlot[c] = origRawIdx[r]
 		proc.armsResetModes[c] = origArmsModes[r]
+		proc.priorPolarityO24Idx[c] = origPriorO24[r]
+		proc.priorPolarityQuarantined[c] = origPriorQuar[r]
 		stand.rRaw0[c] = origR0[r]
 		pol.quarantinedForSolver[c] = origQuar[r]
 		pol.o24Idx[c] = origO24[r]

@@ -61,6 +61,7 @@ class UDPDevice(
 	var protocol: NetworkProtocol? = null
 
 	@JvmField
+	@Volatile
 	var protocolVersion = 0
 
 	@JvmField

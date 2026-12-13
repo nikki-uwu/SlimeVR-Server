@@ -7,6 +7,7 @@ import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import io.github.axisangles.ktmath.Quaternion
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
@@ -152,6 +153,10 @@ class FirstTimeSetupCalibrator {
 	var lastAppliedPolarityRolesSwapped: Boolean = false
 		private set
 
+	@Volatile
+	var lastAppliedPolarityBindingSnapshot: PolarityBindingSnapshot? = null
+		private set
+
 	val isCapturing: Boolean
 		get() = captureState == SetupState.CAPTURING
 
@@ -206,6 +211,7 @@ class FirstTimeSetupCalibrator {
 	private var pendingPredictedSlots: IntArray = IntArray(0)
 	private var pendingRawSlotForCanonical: IntArray = IntArray(0)
 	private var pendingArmsMode: ArmsResetModes = ArmsResetModes.BACK
+	private var polaritySnapshot: PolarityBindingSnapshot? = null
 
 	@Volatile
 	private var lastSummary: IkHeadingManager.SetupSummaryView? = null
@@ -317,6 +323,7 @@ class FirstTimeSetupCalibrator {
 		pendingInitialCanonicalSlots = IntArray(0)
 		pendingPredictedSlots = IntArray(0)
 		pendingRawSlotForCanonical = IntArray(0)
+		polaritySnapshot = null
 		snapshotPoolTrackers = emptyList()
 	}
 
@@ -336,6 +343,8 @@ class FirstTimeSetupCalibrator {
 		kTotal = trackersList.size
 		capturedTrackers = trackersList.toTypedArray()
 		initialSlots = IntArray(kTotal) { slotsList[it] }
+		polaritySnapshot = snapshotPriorPolarity(capturedTrackers)
+		lastAppliedPolarityBindingSnapshot = null
 		snapAssignedCount = liveCountsOut4[1]
 		snapUnassignedCount = liveCountsOut4[2]
 		snapAssignedExtraCount = liveCountsOut4[3]
@@ -1093,6 +1102,24 @@ class FirstTimeSetupCalibrator {
 					pendingRawSlotForCanonical.copyOf()
 				}
 				lastAppliedPolarityRolesSwapped = rolesSwappedToCanonical
+				var handoffSnap: PolarityBindingSnapshot? = null
+				val srcSnap = polaritySnapshot
+				if (srcSnap != null) {
+					val hs = makeEmptyPolaritySnapshot(UnifiedCalibrationSolver.MAX_BODY_SLOTS)
+					val lim = min(srcSnap.trackers.size, targetSlots.size)
+					for (bi in 0 until lim) {
+						val dstS = targetSlots[bi]
+						if (dstS in 0 until UnifiedCalibrationSolver.MAX_BODY_SLOTS) {
+							hs.trackers[dstS] = srcSnap.trackers[bi]
+							hs.hwGen[dstS] = srcSnap.hwGen[bi]
+							hs.protoVer[dstS] = srcSnap.protoVer[bi]
+							hs.priorO24IkMath[dstS] = srcSnap.priorO24IkMath[bi]
+							hs.priorConfirmedQuar[dstS] = srcSnap.priorConfirmedQuar[bi]
+						}
+					}
+					handoffSnap = hs
+				}
+				lastAppliedPolarityBindingSnapshot = handoffSnap
 				trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 				if (applyMounting && effectiveProp.mountingAvailable) {
 					val effGam = effectiveProp.solvedStrapGamma
@@ -1474,6 +1501,15 @@ class FirstTimeSetupCalibrator {
 			releaseCaptureFrames()
 		}
 
+		var priorO24: IntArray? = null
+		var priorQuar: BooleanArray? = null
+		val snap = polaritySnapshot
+		if (snap != null) {
+			revalidatePolaritySnapshotInPlace(snap, capturedTrackers)
+			priorO24 = snap.priorO24IkMath.copyOf()
+			priorQuar = snap.priorConfirmedQuar.copyOf()
+		}
+
 		return propCal.solveFromCanonicalArrays(
 			nFrames = nFrames,
 			tSec = tSec,
@@ -1511,6 +1547,9 @@ class FirstTimeSetupCalibrator {
 			priorValidMask = priorValidMask,
 			priorRRightOldQ4 = priorRRightOldQ4,
 			priorHasMnt = priorHasMnt,
+			priorPolarityO24Idx = priorO24,
+			priorPolarityQuarantined = priorQuar,
+			polarityBindingSnapshot = snap,
 		)
 	}
 

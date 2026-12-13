@@ -161,6 +161,14 @@ object IkDefaults {
 	@JvmStatic
 	fun ikMathO24ToIkDefaultsO24(idx: Int): Int = if (idx in 0 until O24_COUNT) IKMATH_O24_TO_IKDEFAULTS_O24[idx] else O24_IDENTITY
 
+	@JvmField
+	val IKDEFAULTS_O24_TO_IKMATH_O24: IntArray = intArrayOf(
+		0, 9, 3, 10, 1, 2, 15, 14, 13, 12, 19, 18, 17, 16, 11, 8, 6, 7, 5, 4, 23, 21, 22, 20,
+	)
+
+	@JvmStatic
+	fun ikDefaultsO24ToIkMathO24(idx: Int): Int = if (idx in 0 until O24_COUNT) IKDEFAULTS_O24_TO_IKMATH_O24[idx] else O24_IDENTITY
+
 	@JvmStatic
 	fun o24Label(op: Int): String = if (op in 0 until O24_COUNT) O24_LABELS[op] else "I"
 

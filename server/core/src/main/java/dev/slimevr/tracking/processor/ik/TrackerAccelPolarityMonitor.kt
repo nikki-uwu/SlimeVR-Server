@@ -155,6 +155,7 @@ class TrackerAccelPolarityMonitor {
 	// Per-slot lifecycle & identity tracking (live skeleton mode)
 	private val boundTracker = arrayOfNulls<Tracker>(NUM_SLOTS)
 	private val boundProtoVer = IntArray(NUM_SLOTS) { -1 }
+	private val boundHwGen = LongArray(NUM_SLOTS) { -1L }
 	private val resolvedOp = IntArray(NUM_SLOTS)
 	private val candidateOp = IntArray(NUM_SLOTS)
 	private val slotStage = IntArray(NUM_SLOTS)
@@ -349,11 +350,17 @@ class TrackerAccelPolarityMonitor {
 			if (tr !== boundTracker[j]) {
 				syncChangedMask = syncChangedMask or onSlotTrackerBound(j, tr)
 			} else if (tr != null) {
+				val hwGen = tr.accelPolarityHwGen
 				val udp = tr.device as? UDPDevice
 				val proto = udp?.protocolVersion ?: -1
-				if (boundProtoVer[j] > 0 && proto > 0 && boundProtoVer[j] != proto) {
-					boundProtoVer[j] = proto
-					tr.resetAccelPolarity()
+				val protoChanged = boundProtoVer[j] > 0 && proto > 0 && boundProtoVer[j] != proto
+				val hwGenChanged = boundHwGen[j] != hwGen
+				if (protoChanged || hwGenChanged) {
+					if (protoChanged && !hwGenChanged) {
+						tr.resetAccelPolarity()
+					}
+					boundProtoVer[j] = if (proto > 0) proto else -1
+					boundHwGen[j] = tr.accelPolarityHwGen
 					resetSingleSlot(j)
 					syncChangedMask = syncChangedMask or (1 shl j)
 				} else if (boundProtoVer[j] <= 0 && proto > 0) {
@@ -440,6 +447,12 @@ class TrackerAccelPolarityMonitor {
 				val trusted = slotTrusted[j]
 				if (tr.accelPolarityOp != op) tr.accelPolarityOp = op
 				if (tr.accelPolarityTrusted != trusted) tr.accelPolarityTrusted = trusted
+				if ((stepChanged and (1 shl j)) != 0) {
+					val st = slotStage[j]
+					if ((st == STAGE_CONFIRMED || st == STAGE_MONITORING) && tr.accelPolarityConfirmedQuarantine) {
+						tr.accelPolarityConfirmedQuarantine = false
+					}
+				}
 			}
 		}
 		return totalChanged
@@ -1719,6 +1732,7 @@ class TrackerAccelPolarityMonitor {
 	) {
 		if (slot !in 0 until NUM_SLOTS || !evaluated || tracker == null) return
 		boundTracker[slot] = tracker
+		boundHwGen[slot] = tracker.accelPolarityHwGen
 		val udp = tracker.device as? UDPDevice
 		boundProtoVer[slot] = udp?.protocolVersion ?: -1
 		clearSlotStage1Stats(slot)
@@ -1732,6 +1746,7 @@ class TrackerAccelPolarityMonitor {
 		if (quarantined) {
 			tracker.accelPolarityOp = IkDefaults.O24_IDENTITY
 			tracker.accelPolarityTrusted = false
+			tracker.accelPolarityConfirmedQuarantine = true
 			resolvedOp[slot] = IkDefaults.O24_IDENTITY
 			candidateOp[slot] = 0
 			slotStage[slot] = STAGE_UNRESOLVABLE
@@ -1739,6 +1754,7 @@ class TrackerAccelPolarityMonitor {
 		} else if (ikDefaultsOp in 1 until IkDefaults.O24_COUNT) {
 			tracker.accelPolarityOp = ikDefaultsOp
 			tracker.accelPolarityTrusted = true
+			tracker.accelPolarityConfirmedQuarantine = false
 			resolvedOp[slot] = ikDefaultsOp
 			candidateOp[slot] = ikDefaultsOp
 			slotStage[slot] = STAGE_CONFIRMED
@@ -1746,6 +1762,7 @@ class TrackerAccelPolarityMonitor {
 		} else {
 			tracker.accelPolarityOp = IkDefaults.O24_IDENTITY
 			tracker.accelPolarityTrusted = true
+			tracker.accelPolarityConfirmedQuarantine = false
 			resolvedOp[slot] = IkDefaults.O24_IDENTITY
 			candidateOp[slot] = 0
 			slotStage[slot] = STAGE_MONITORING
@@ -1773,6 +1790,34 @@ class TrackerAccelPolarityMonitor {
 		}
 	}
 
+	/**
+	 * Immediately synchronizes per-slot tracker bindings from [skeleton] without stepping filters,
+	 * ensuring role-swapped slots drop stale polarity state from trackers that moved away even if
+	 * Stage 0B left a slot inconclusive (`evaluated == false`).
+	 */
+	fun syncBindingsFromSkeleton(skeleton: HumanSkeleton): Int {
+		if (!enabled) return 0
+		val hip = livePhysicalImu(skeleton.hipTracker)
+		val waist = livePhysicalImu(skeleton.waistTracker)
+		liveTrackers[0] = hip ?: waist
+		liveTrackers[1] = if (hip != null) waist else null
+		liveTrackers[2] = livePhysicalImu(skeleton.chestTracker) ?: livePhysicalImu(skeleton.upperChestTracker)
+		liveTrackers[3] = livePhysicalImu(skeleton.leftUpperLegTracker)
+		liveTrackers[4] = livePhysicalImu(skeleton.rightUpperLegTracker)
+		liveTrackers[5] = livePhysicalImu(skeleton.leftLowerLegTracker)
+		liveTrackers[6] = livePhysicalImu(skeleton.rightLowerLegTracker)
+		liveTrackers[7] = livePhysicalImu(skeleton.leftUpperArmTracker)
+		liveTrackers[8] = livePhysicalImu(skeleton.rightUpperArmTracker)
+		var changed = 0
+		for (j in 0 until NUM_SLOTS) {
+			val tr = liveTrackers[j]
+			if (tr !== boundTracker[j]) {
+				changed = changed or onSlotTrackerBound(j, tr)
+			}
+		}
+		return changed
+	}
+
 	/** Full cold reset of all polarity monitor state (returns all slots to identity and trusted). */
 	fun reset() {
 		lastStepNs = 0L
@@ -1782,6 +1827,7 @@ class TrackerAccelPolarityMonitor {
 		for (j in 0 until NUM_SLOTS) {
 			boundTracker[j] = null
 			boundProtoVer[j] = -1
+			boundHwGen[j] = -1L
 			resolvedOp[j] = 0
 			candidateOp[j] = 0
 			slotStage[j] = STAGE_MONITORING
@@ -1799,7 +1845,10 @@ class TrackerAccelPolarityMonitor {
 	private fun livePhysicalImu(t: Tracker?): Tracker? = if (t != null && t.status.sendData && IkDefaults.isPhysicalImuWithAccel(t)) t else null
 
 	private fun onSlotTrackerBound(slot: Int, tr: Tracker?): Int {
+		val prevOp = resolvedOp[slot]
+		val prevTrusted = slotTrusted[slot]
 		boundTracker[slot] = tr
+		boundHwGen[slot] = tr?.accelPolarityHwGen ?: -1L
 		val udp = tr?.device as? UDPDevice
 		boundProtoVer[slot] = udp?.protocolVersion ?: -1
 		clearSlotStage1Stats(slot)
@@ -1819,33 +1868,41 @@ class TrackerAccelPolarityMonitor {
 				selectNextStage2Slot()
 			}
 			rebuildTrustedMask()
-			return 0
+			return if (prevOp != 0 || !prevTrusted) (1 shl slot) else 0
 		}
 		val op = if (tr.accelPolarityOp in 0 until IkDefaults.O24_COUNT) tr.accelPolarityOp else 0
 		val trusted = tr.accelPolarityTrusted
-		if (op == 0 && !trusted) {
-			// Unconfirmed quarantine rebind after brief timeout: restore trusted monitoring so
+		val confirmedQuar = tr.accelPolarityConfirmedQuarantine
+		if (confirmedQuar) {
+			// Confirmed improper reflection (det = -1) quarantine follows the physical tracker
+			// across manual role reassignment and mounting resets (never reprobed by 4-op Stage 2).
+			resolvedOp[slot] = 0
+			candidateOp[slot] = 0
+			slotStage[slot] = STAGE_UNRESOLVABLE
+			slotTrusted[slot] = false
+			if (tr.accelPolarityOp != 0) tr.accelPolarityOp = 0
+			if (tr.accelPolarityTrusted) tr.accelPolarityTrusted = false
+		} else if (op == 0 && !trusted) {
+			// Unconfirmed transient Stage-1 quarantine rebind: restore trusted monitoring so
 			// downstream modules resync and Stage 1 can re-detect cleanly.
 			resolvedOp[slot] = 0
 			candidateOp[slot] = 0
 			slotStage[slot] = STAGE_MONITORING
 			slotTrusted[slot] = true
 			tr.accelPolarityTrusted = true
-			if (activeStage2Slot == slot) {
-				selectNextStage2Slot()
-			}
-			rebuildTrustedMask()
-			return 1 shl slot
+		} else {
+			val effTrusted = (op != 0) || trusted
+			resolvedOp[slot] = op
+			candidateOp[slot] = op
+			slotTrusted[slot] = effTrusted
+			slotStage[slot] = if (op != 0) STAGE_CONFIRMED else STAGE_MONITORING
+			if (op != 0 && !trusted) tr.accelPolarityTrusted = true
 		}
-		resolvedOp[slot] = op
-		candidateOp[slot] = op
-		slotTrusted[slot] = trusted
-		slotStage[slot] = if (op != 0) STAGE_CONFIRMED else STAGE_MONITORING
 		if (activeStage2Slot == slot) {
 			selectNextStage2Slot()
 		}
 		rebuildTrustedMask()
-		return 0
+		return if (prevOp != resolvedOp[slot] || prevTrusted != slotTrusted[slot]) (1 shl slot) else 0
 	}
 
 	private fun resetSingleSlot(slot: Int) {

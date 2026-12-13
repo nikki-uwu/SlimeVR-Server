@@ -58,6 +58,12 @@ import kotlin.math.sin
  *    joints (including front and back `CHEST`), `6T HIP+CHEST` (`E8`) and `6T WAIST+CHEST`
  *    (slot 0) `learned == true`, and thigh knee-edge `E4`/`E5` axial fallback (`-lTh - u_p.y`)
  *    when `E2`/`E3` is unlearned/quarantined.
+ * 6. WP1 repeat-calibration polarity survival (`134508` full -> 35 s / 48 s across Auto-Mount,
+ *    Proportions, and First-Time Setup), affirmative identity recovery vs prior reflection
+ *    quarantine survival, confirmed reflection quarantine surviving manual role reassignment
+ *    (`HIP <-> CHEST`) vs transient Stage-1 candidate reset, same-object `resetAccelPolarity()`
+ *    `hwGen` invalidation + stale handoff rejection, and master `sharkEnabled == false` bypass
+ *    isolation (including `TIMED_OUT` trackers and vanilla `Tracker.getAcceleration()`).
  *
  * Tier: Tier 1 (parallel-safe, zero shared mutable state; internal synthetic torture sweep
  * parallelized deterministically by index with `ExecutorService` bounded to
@@ -839,6 +845,11 @@ class CalibrationAndMountingAntiFlipTest {
 				"ikMathO24ToIkDefaultsO24($idx) collided on $mapped (not a bijection)",
 			)
 			seen[mapped] = true
+			assertEquals(
+				idx,
+				IkDefaults.ikDefaultsO24ToIkMathO24(mapped),
+				"ikDefaultsO24ToIkMathO24($mapped) must invert ikMathO24ToIkDefaultsO24($idx)",
+			)
 
 			for (v in testVecs) {
 				IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, idx * 9, v[0], v[1], v[2], expected3, 0)
@@ -861,12 +872,18 @@ class CalibrationAndMountingAntiFlipTest {
 		}
 		assertEquals(IkDefaults.O24_IDENTITY, IkDefaults.ikMathO24ToIkDefaultsO24(IkMath.O24_IDX_IDENTITY))
 		assertEquals(IkDefaults.O24_RZ_180, IkDefaults.ikMathO24ToIkDefaultsO24(IkMath.O24_IDX_RZ180))
+		assertEquals(IkMath.O24_IDX_IDENTITY, IkDefaults.ikDefaultsO24ToIkMathO24(IkDefaults.O24_IDENTITY))
+		assertEquals(IkMath.O24_IDX_RZ180, IkDefaults.ikDefaultsO24ToIkMathO24(IkDefaults.O24_RZ_180))
 
 		// Out-of-range safety guards
 		assertEquals(IkDefaults.O24_IDENTITY, IkDefaults.ikMathO24ToIkDefaultsO24(-1))
 		assertEquals(IkDefaults.O24_IDENTITY, IkDefaults.ikMathO24ToIkDefaultsO24(24))
 		assertEquals(IkDefaults.O24_IDENTITY, IkDefaults.ikMathO24ToIkDefaultsO24(Int.MIN_VALUE))
 		assertEquals(IkDefaults.O24_IDENTITY, IkDefaults.ikMathO24ToIkDefaultsO24(99))
+		assertEquals(IkMath.O24_IDX_IDENTITY, IkDefaults.ikDefaultsO24ToIkMathO24(-1))
+		assertEquals(IkMath.O24_IDX_IDENTITY, IkDefaults.ikDefaultsO24ToIkMathO24(24))
+		assertEquals(IkMath.O24_IDX_IDENTITY, IkDefaults.ikDefaultsO24ToIkMathO24(Int.MIN_VALUE))
+		assertEquals(IkMath.O24_IDX_IDENTITY, IkDefaults.ikDefaultsO24ToIkMathO24(99))
 	}
 
 	// =========================================================================
@@ -2112,6 +2129,676 @@ class CalibrationAndMountingAntiFlipTest {
 			assertTrue(mgr.trackerPositionEstimator.isEdgeWarmTrusted(5), "Untouched E5 warm-start must stay intact")
 			assertFalse(mgr.trackerPositionEstimator.isEdgeVerifying(4), "Untouched E4 must not be reset")
 			assertFalse(mgr.trackerPositionEstimator.isEdgeVerifying(5), "Untouched E5 must not be reset")
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	// =========================================================================
+	// 8. WP1: Repeat-Calibration Rz180 Survival on Real 134508 (35 s & 48 s)
+	// =========================================================================
+
+	@Test
+	fun testFullToShort134508RecalibrationPreservesConfirmedRz180AcrossAllThreeCalibrators() {
+		// Invariant: Full 134508 confirmation of HIP=Rz180 followed by inconclusive 35 s / 48 s
+		// recaptures across Auto-Mount, Proportions, and First-Time Setup preserves HIP=Rz180
+		// live (and on post-repeat preUpdatePose ticks) and applies Rz180 exactly 1x in batch.
+		// Tier 1 (parallel-safe, <= 4 workers / < 512 MB heap).
+		val file134508 = findCaptureFile("shark.test.134508.bin", "user1_2026-12-12_134508.slimebin")
+		Assumptions.assumeTrue(
+			file134508 != null,
+			"user1_2026-12-12_134508.slimebin is required for repeat-calibration survival test",
+		)
+		val slFull = SlimebinTestCache.loadSlice(file134508!!, tStartS = 0.0, tEndS = 1000.0, stride = 2)
+		val t0Full = slFull.t[0]
+		val cfgFixed = UnifiedCalibrationSolver.SolveConfig(
+			fixedBoneLengths = true,
+			initialBoneLengthsM = DEFAULT_INIT_BONES_13,
+			enableO24PolarityCheck = true,
+			enableRoleVerification = true,
+			computeStrapWarmStart = true,
+			polarityMode = "auto",
+		)
+
+		// Batch-level exact 1x control on 35 s and 48 s prefixes
+		val priorArr = IntArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS).apply {
+			this[UnifiedCalibrationSolver.SLOT_HIP] = IkMath.O24_IDX_RZ180
+		}
+		val rz180Off = IkMath.O24_IDX_RZ180 * 9
+		for (prefS in doubleArrayOf(35.0, 48.0)) {
+			val slP = SlimebinTestCache.loadSlice(file134508, tStartS = 0.0, tEndS = prefS, stride = 1)
+			val baseIn = sliceToCaptureInput6T(slP)
+			val cinPrior = UnifiedCalibrationSolver.CaptureInput(
+				nFrames = baseIn.nFrames,
+				kSlots = baseIn.kSlots,
+				tSec = baseIn.tSec,
+				hmdPos = baseIn.hmdPos,
+				hmdRot = baseIn.hmdRot,
+				connMask = baseIn.connMask,
+				freshMask = baseIn.freshMask,
+				connPerSlot = baseIn.connPerSlot,
+				freshPerSlot = baseIn.freshPerSlot,
+				qRaw = baseIn.qRaw,
+				aRaw = baseIn.aRaw,
+				isImu = baseIn.isImu,
+				hasAcceleration = baseIn.hasAcceleration,
+				priorPolarityO24Idx = priorArr,
+			)
+			val resPrior = UnifiedCalibrationSolver.solve(cinPrior, cfgFixed)
+			assertTrue(resPrior.solved, "134508 ${prefS}s prior solve failed: ${resPrior.message}")
+			assertEquals(
+				IkMath.O24_IDX_RZ180,
+				resPrior.accelPolarityO24Idx[UnifiedCalibrationSolver.SLOT_HIP],
+				"134508 ${prefS}s must preserve HIP=Rz180 in batch",
+			)
+			assertEquals(0, resPrior.accelPolarityQuarantinedMask, "134508 ${prefS}s must not quarantine HIP")
+			assertTrue(
+				(resPrior.accelPolarityFaultMask and 1) != 0,
+				"134508 ${prefS}s fault mask must include surviving HIP prior",
+			)
+			assertEquals(
+				0,
+				resPrior.accelPolarityEvaluatedMask and 1,
+				"134508 ${prefS}s inconclusive HIP must keep evaluatedMask bit 0 == 0",
+			)
+			val wsPrior = resPrior.strapWarmStart
+			assertNotNull(wsPrior, "134508 ${prefS}s strapWarmStart null")
+			val uPrior = wsPrior!!["HIP->L_TH"]
+			assertNotNull(uPrior, "134508 ${prefS}s missing HIP->L_TH")
+
+			// Control: manually pre-apply Rz180 to HIP raw stream with zero prior
+			val aCorr = baseIn.aRaw.copyOf()
+			val rMat = DoubleArray(9)
+			val vPcb = DoubleArray(3)
+			val vRot = DoubleArray(3)
+			val vW = DoubleArray(3)
+			val kSlots = baseIn.kSlots
+			for (i in 0 until baseIn.nFrames) {
+				val qOff = (i * kSlots + UnifiedCalibrationSolver.SLOT_HIP) * 4
+				val aOff = (i * kSlots + UnifiedCalibrationSolver.SLOT_HIP) * 3
+				IkMath.quatToMat3(
+					baseIn.qRaw[qOff + 0].toDouble(),
+					baseIn.qRaw[qOff + 1].toDouble(),
+					baseIn.qRaw[qOff + 2].toDouble(),
+					baseIn.qRaw[qOff + 3].toDouble(),
+					rMat,
+					0,
+				)
+				IkMath.mat3MulTransVec(
+					rMat,
+					0,
+					aCorr[aOff + 0].toDouble(),
+					aCorr[aOff + 1].toDouble(),
+					aCorr[aOff + 2].toDouble(),
+					vPcb,
+					0,
+				)
+				IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, rz180Off, vPcb[0], vPcb[1], vPcb[2], vRot, 0)
+				IkMath.mat3MulVec(rMat, 0, vRot[0], vRot[1], vRot[2], vW, 0)
+				aCorr[aOff + 0] = vW[0].toFloat()
+				aCorr[aOff + 1] = vW[1].toFloat()
+				aCorr[aOff + 2] = vW[2].toFloat()
+			}
+			val cinCtrl = UnifiedCalibrationSolver.CaptureInput(
+				nFrames = baseIn.nFrames,
+				kSlots = baseIn.kSlots,
+				tSec = baseIn.tSec,
+				hmdPos = baseIn.hmdPos,
+				hmdRot = baseIn.hmdRot,
+				connMask = baseIn.connMask,
+				freshMask = baseIn.freshMask,
+				connPerSlot = baseIn.connPerSlot,
+				freshPerSlot = baseIn.freshPerSlot,
+				qRaw = baseIn.qRaw,
+				aRaw = aCorr,
+				isImu = baseIn.isImu,
+				hasAcceleration = baseIn.hasAcceleration,
+			)
+			val resCtrl = UnifiedCalibrationSolver.solve(cinCtrl, cfgFixed)
+			assertTrue(resCtrl.solved, "134508 ${prefS}s control solve failed")
+			val uCtrl = resCtrl.strapWarmStart?.get("HIP->L_TH")
+			assertNotNull(uCtrl, "134508 ${prefS}s control missing HIP->L_TH")
+			for (d in 0 until 6) {
+				assertEquals(
+					uCtrl!![d],
+					uPrior!![d],
+					1e-3,
+					"134508 ${prefS}s HIP->L_TH[$d] diverged from 1x-corrected control",
+				)
+			}
+		}
+
+		// End-to-end live manager across all 6 combinations: {mount, proportions, setup} x {35 s, 48 s}
+		val combos = ArrayList<Pair<String, Double>>(6)
+		for (prefS in doubleArrayOf(35.0, 48.0)) {
+			for (mode in arrayOf("mount", "proportions", "setup")) {
+				combos.add(mode to prefS)
+			}
+		}
+		runParallelIndexed(combos.size) { idx ->
+			val (mode, prefS) = combos[idx]
+			var idxCut = slFull.t.size
+			for (i in slFull.t.indices) {
+				if (slFull.t[i] > t0Full + prefS) {
+					idxCut = i
+					break
+				}
+			}
+			val (skel, head, imus) = buildRig(SLOTS_6T)
+			try {
+				val mgr = skel.ikHeadingManager
+				val hipTr = imus[UnifiedCalibrationSolver.SLOT_HIP]!!
+
+				// Step 1: Full 134508 Auto-Mount confirms HIP = Rz180
+				mgr.handleMountingAction("start")
+				val baseNs = System.nanoTime() + 2_000_000_000L
+				for (i in slFull.t.indices) {
+					val nowNs = baseNs + ((slFull.t[i] - t0Full) * 1e9).toLong()
+					feedSliceFrame6T(slFull, i, head, imus, nowNs)
+					mgr.mounting.tickFromSkeleton(skel, nowNs)
+				}
+				mgr.handleMountingAction("stop", applySwaps = false)
+				assertEquals(IkDefaults.O24_RZ_180, hipTr.accelPolarityOp, "$mode/${prefS}s: initial full mount failed to seed HIP Rz180")
+				assertTrue(hipTr.accelPolarityTrusted)
+				assertEquals(IkDefaults.O24_RZ_180, mgr.trackerAccelPolarityMonitor.getResolvedOp(0))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mgr.trackerAccelPolarityMonitor.getStage(0))
+
+				// Step 2: Short inconclusive repeat on exact same rig + Tracker objects
+				when (mode) {
+					"mount" -> mgr.handleMountingAction("start")
+					"proportions" -> mgr.handleProportionsAction("start")
+					else -> mgr.handleFirstTimeSetupAction("start")
+				}
+				val repBaseNs = baseNs + 200_000_000_000L
+				for (i in 0 until idxCut) {
+					val nowNs = repBaseNs + ((slFull.t[i] - t0Full) * 1e9).toLong()
+					feedSliceFrame6T(slFull, i, head, imus, nowNs)
+					when (mode) {
+						"mount" -> mgr.mounting.tickFromSkeleton(skel, nowNs)
+						"proportions" -> mgr.proportions.captureTickFromSkeleton(skel, nowNs)
+						else -> mgr.firstTimeSetup.captureTickFromSkeleton(skel, nowNs)
+					}
+				}
+				when (mode) {
+					"mount" -> {
+						mgr.handleMountingAction("stop", applySwaps = false)
+						assertNotNull(mgr.mounting.lastResult, "$mode/${prefS}s: mount result null")
+						assertTrue(mgr.mounting.lastResult!!.appliedCount > 0, "$mode/${prefS}s: mount appliedCount == 0")
+					}
+
+					"proportions" -> {
+						mgr.handleProportionsAction("stop")
+						val prop = mgr.proportions.lastProposal
+						assertNotNull(prop, "$mode/${prefS}s: proposal null")
+						assertTrue(prop!!.ok, "$mode/${prefS}s: proposal not ok: ${prop.message}")
+						assertEquals(0, mgr.proportions.getLastAccelPolarityQuarantinedMask(), "$mode/${prefS}s: quarantined mask != 0")
+						mgr.handleProportionsAction("apply", applyMounting = false, applySwaps = false)
+					}
+
+					else -> {
+						val snapStop = mgr.handleFirstTimeSetupAction("stop")
+						assertNotNull(snapStop.firstTimeSetup.summary, "$mode/${prefS}s: setup summary null")
+						assertTrue(snapStop.firstTimeSetup.summary!!.ok, "$mode/${prefS}s: setup summary not ok")
+						mgr.handleFirstTimeSetupAction("apply", applyMounting = false, applySwaps = false)
+					}
+				}
+
+				assertEquals(IkDefaults.O24_RZ_180, hipTr.accelPolarityOp, "$mode/${prefS}s: lost HIP Rz180 op")
+				assertTrue(hipTr.accelPolarityTrusted, "$mode/${prefS}s: lost HIP trusted")
+				assertEquals(IkDefaults.O24_RZ_180, mgr.trackerAccelPolarityMonitor.getResolvedOp(0), "$mode/${prefS}s: lost monitor op")
+				assertEquals(
+					TrackerAccelPolarityMonitor.STAGE_CONFIRMED,
+					mgr.trackerAccelPolarityMonitor.getStage(0),
+					"$mode/${prefS}s: lost STAGE_CONFIRMED",
+				)
+				assertTrue(mgr.trackerAccelPolarityMonitor.isSlotTrusted(0), "$mode/${prefS}s: monitor not trusted")
+
+				// Step 3: Post-repeat live preUpdatePose ticks keep Rz180 100% intact
+				val postBaseNs = repBaseNs + (prefS * 1e9).toLong() + 50_000_000L
+				for (i in idxCut until slFull.t.size step 2) {
+					val nowNs = postBaseNs + ((slFull.t[i] - (t0Full + prefS)) * 1e9).toLong()
+					feedSliceFrame6T(slFull, i, head, imus, nowNs)
+					mgr.preUpdatePose(nowNs)
+					assertEquals(IkDefaults.O24_RZ_180, hipTr.accelPolarityOp, "$mode/${prefS}s: post-repeat tick lost HIP op")
+					assertEquals(IkDefaults.O24_RZ_180, mgr.trackerAccelPolarityMonitor.getResolvedOp(0), "$mode/${prefS}s: post-repeat monitor lost op")
+				}
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
+	// =========================================================================
+	// 9. WP1: Positive Identity Recovery & Prior Reflection Quarantine Survival
+	// =========================================================================
+
+	@Test
+	fun testPositiveIdentityRecoveryRetiresPriorOpAndPriorReflectionQuarantine() {
+		// Invariant: Energetic clean 3D identity capture retires prior Rz180 and prior confirmed
+		// reflection quarantine back to (op=0, trusted=true, confirmedQuar=false, STAGE_MONITORING);
+		// weak/inconclusive capture preserves prior confirmed reflection quarantine in batch & live.
+		// Tier 1 (parallel-safe, 1 core / < 256 MB heap).
+		val cleanStream = generateSyntheticStream(
+			seed = 901L,
+			activeSlots = SLOTS_9T,
+			durSec = 26.0,
+			fsHz = 50.0,
+		)
+
+		// Cases A (retire prior Rz180), B (retire prior confirmed reflection quarantine), D (healthy control)
+		for (caseName in arrayOf("retire_rz180", "retire_confirmed_quar", "healthy_control")) {
+			val (skel, head, imus) = buildRig(SLOTS_9T)
+			try {
+				val mgr = skel.ikHeadingManager
+				val hipTr = imus[UnifiedCalibrationSolver.SLOT_HIP]!!
+				when (caseName) {
+					"retire_rz180" -> {
+						mgr.trackerAccelPolarityMonitor.seedCalibratedPolarity(0, hipTr, IkDefaults.O24_RZ_180, quarantined = false, evaluated = true)
+						assertEquals(IkDefaults.O24_RZ_180, hipTr.accelPolarityOp)
+					}
+
+					"retire_confirmed_quar" -> {
+						mgr.trackerAccelPolarityMonitor.seedCalibratedPolarity(0, hipTr, 0, quarantined = true, evaluated = true)
+						assertTrue(hipTr.accelPolarityConfirmedQuarantine)
+						assertFalse(hipTr.accelPolarityTrusted)
+					}
+				}
+
+				mgr.handleMountingAction("start")
+				val baseNs = System.nanoTime() + 2_000_000_000L
+				for (i in 0 until cleanStream.n) {
+					val nowNs = baseNs + (cleanStream.tSec[i] * 1e9).toLong()
+					feedSyntheticFrame(cleanStream, i, head, imus, nowNs)
+					mgr.mounting.tickFromSkeleton(skel, nowNs)
+				}
+				mgr.handleMountingAction("stop", applySwaps = false)
+				assertNotNull(mgr.mounting.lastResult, "$caseName: mount result null")
+				assertTrue(mgr.mounting.lastResult!!.appliedCount > 0, "$caseName: mount did not apply")
+				assertEquals(IkDefaults.O24_IDENTITY, hipTr.accelPolarityOp, "$caseName: HIP op must retire to 0")
+				assertTrue(hipTr.accelPolarityTrusted, "$caseName: HIP must be trusted")
+				assertFalse(hipTr.accelPolarityConfirmedQuarantine, "$caseName: HIP confirmedQuarantine must clear")
+				assertEquals(IkDefaults.O24_IDENTITY, mgr.trackerAccelPolarityMonitor.getResolvedOp(0))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgr.trackerAccelPolarityMonitor.getStage(0))
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
+		}
+
+		// Case C: Prior confirmed reflection quarantine + weak/inconclusive HIP capture stays quarantined
+		val weakBase = generateSyntheticStream(
+			seed = 902L,
+			activeSlots = SLOTS_9T,
+			durSec = 18.0,
+			fsHz = 50.0,
+		)
+		val kSlots = UnifiedCalibrationSolver.MAX_BODY_SLOTS
+		val weakAPcb = weakBase.aPcbBug.copyOf()
+		val weakAWorld = weakBase.aRawWorld.copyOf()
+		for (i in 0 until weakBase.n) {
+			val off = (i * kSlots + UnifiedCalibrationSolver.SLOT_HIP) * 3
+			weakAPcb[off + 0] *= 0.05f
+			weakAPcb[off + 1] *= 0.05f
+			weakAPcb[off + 2] *= 0.05f
+			weakAWorld[off + 0] *= 0.05f
+			weakAWorld[off + 1] *= 0.05f
+			weakAWorld[off + 2] *= 0.05f
+		}
+		val priorQuar = BooleanArray(kSlots).apply { this[UnifiedCalibrationSolver.SLOT_HIP] = true }
+		val cinQuar = UnifiedCalibrationSolver.CaptureInput(
+			nFrames = weakBase.n,
+			kSlots = kSlots,
+			tSec = weakBase.tSec,
+			hmdPos = weakBase.hmdPos,
+			hmdRot = weakBase.hmdRot,
+			connMask = weakBase.input.connMask,
+			freshMask = weakBase.input.freshMask,
+			connPerSlot = null,
+			freshPerSlot = null,
+			qRaw = weakBase.qRaw,
+			aRaw = weakAWorld,
+			isImu = weakBase.input.isImu,
+			hasAcceleration = weakBase.input.hasAcceleration,
+			priorPolarityQuarantined = priorQuar,
+		)
+		val resQuar = UnifiedCalibrationSolver.solve(
+			cinQuar,
+			UnifiedCalibrationSolver.SolveConfig(
+				fixedBoneLengths = true,
+				initialBoneLengthsM = DEFAULT_INIT_BONES_13,
+				enableRoleVerification = false,
+				enableO24PolarityCheck = true,
+				computeStrapWarmStart = true,
+			),
+		)
+		assertTrue(resQuar.solved, "Weak quarantined batch solve failed: ${resQuar.message}")
+		assertTrue((resQuar.accelPolarityQuarantinedMask and 1) != 0, "Weak capture must preserve HIP quarantine in batch")
+		assertEquals(0, resQuar.accelPolarityEvaluatedMask and 1, "Weak capture HIP must stay unevaluated")
+		assertTrue((resQuar.accelPolarityFaultMask and 1) != 0, "Weak capture HIP fault mask must stay set")
+		val wsQuar = resQuar.strapWarmStart
+		assertNotNull(wsQuar)
+		for (forbidden in arrayOf("HIP->WAIST", "HIP->L_TH", "HIP->R_TH", "HIP->CHEST")) {
+			assertFalse(wsQuar!!.containsKey(forbidden), "Quarantined HIP edge $forbidden must be excluded from strapWarmStart")
+		}
+		assertTrue(wsQuar!!.containsKey("L_TH->L_SH"), "Healthy L_TH->L_SH must remain in strapWarmStart")
+		assertTrue(wsQuar.containsKey("R_TH->R_SH"), "Healthy R_TH->R_SH must remain in strapWarmStart")
+
+		// Live Auto-Mount on weak capture preserves physical HIP confirmed reflection quarantine
+		val weakStream = SyntheticStream(
+			n = weakBase.n,
+			tSec = weakBase.tSec,
+			hmdPos = weakBase.hmdPos,
+			hmdRot = weakBase.hmdRot,
+			qRaw = weakBase.qRaw,
+			aPcbBug = weakAPcb,
+			aRawWorld = weakAWorld,
+			activeSlots = weakBase.activeSlots,
+			input = cinQuar,
+		)
+		val (skelQ, headQ, imusQ) = buildRig(SLOTS_9T)
+		try {
+			val mgrQ = skelQ.ikHeadingManager
+			val hipQ = imusQ[UnifiedCalibrationSolver.SLOT_HIP]!!
+			mgrQ.trackerAccelPolarityMonitor.seedCalibratedPolarity(0, hipQ, 0, quarantined = true, evaluated = true)
+			mgrQ.handleMountingAction("start")
+			val baseNs = System.nanoTime() + 2_000_000_000L
+			for (i in 0 until weakStream.n) {
+				val nowNs = baseNs + (weakStream.tSec[i] * 1e9).toLong()
+				feedSyntheticFrame(weakStream, i, headQ, imusQ, nowNs)
+				mgrQ.mounting.tickFromSkeleton(skelQ, nowNs)
+			}
+			mgrQ.handleMountingAction("stop", applySwaps = false)
+			assertEquals(IkDefaults.O24_IDENTITY, hipQ.accelPolarityOp)
+			assertFalse(hipQ.accelPolarityTrusted, "Weak recapture must preserve HIP untrusted")
+			assertTrue(hipQ.accelPolarityConfirmedQuarantine, "Weak recapture must preserve HIP confirmedQuarantine")
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_UNRESOLVABLE, mgrQ.trackerAccelPolarityMonitor.getStage(0))
+			assertFalse(mgrQ.trackerAccelPolarityMonitor.isSlotTrusted(0))
+		} finally {
+			skelQ.ikHeadingManager.shutdown()
+		}
+	}
+
+	// =========================================================================
+	// 10. WP1: Confirmed Reflection Quarantine Survives Manual Reassignment
+	// =========================================================================
+
+	@Test
+	fun testConfirmedReflectionQuarantineSurvivesManualRoleReassignmentWhileTransientResets() {
+		// Invariant: Confirmed reflection quarantine (accelPolarityConfirmedQuarantine == true)
+		// and confirmed non-R_z op=12 follow physical trackers across manual HIP <-> CHEST role
+		// swaps and onFullReset(), while transient untrusted Stage-1 candidates reset cleanly.
+		// Tier 1 (parallel-safe, 1 core / < 64 MB heap).
+		val (skel, head, imus) = buildRig(SLOTS_9T)
+		try {
+			val mon = TrackerAccelPolarityMonitor()
+			val hip = imus[UnifiedCalibrationSolver.SLOT_HIP]!!
+			val chest = imus[UnifiedCalibrationSolver.SLOT_CHEST]!!
+			val lth = imus[UnifiedCalibrationSolver.SLOT_L_TH]!!
+			val rth = imus[UnifiedCalibrationSolver.SLOT_R_TH]!!
+
+			mon.seedCalibratedPolarity(0, hip, 0, quarantined = true, evaluated = true)
+			mon.seedCalibratedPolarity(2, chest, 12, quarantined = false, evaluated = true)
+			assertTrue(hip.accelPolarityConfirmedQuarantine)
+			assertFalse(hip.accelPolarityTrusted)
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_UNRESOLVABLE, mon.getStage(0))
+			assertEquals(12, chest.accelPolarityOp)
+			assertFalse(chest.accelPolarityConfirmedQuarantine)
+
+			mon.onFullReset()
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_UNRESOLVABLE, mon.getStage(0))
+			assertFalse(mon.isSlotTrusted(0))
+			assertEquals(12, mon.getResolvedOp(2))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mon.getStage(2))
+
+			// Transient unconfirmed Stage-1 candidate on L_TH (op=0, trusted=false, confirmedQuar=false)
+			lth.accelPolarityOp = 0
+			lth.accelPolarityTrusted = false
+			lth.accelPolarityConfirmedQuarantine = false
+
+			// Manual role reassignment: HIP <-> CHEST and L_TH <-> R_TH
+			hip.trackerPosition = TrackerPosition.CHEST
+			chest.trackerPosition = TrackerPosition.HIP
+			lth.trackerPosition = TrackerPosition.RIGHT_UPPER_LEG
+			rth.trackerPosition = TrackerPosition.LEFT_UPPER_LEG
+			val allTr = ArrayList<Tracker>(10).apply {
+				add(head)
+				for (t in imus) if (t != null) add(t)
+			}
+			skel.setTrackersFromList(allTr)
+
+			val chg = mon.updateFromSkeleton(skel, 1_000_000_000L)
+			assertTrue((chg and (1 shl 0)) != 0, "HIP slot change bit must be set")
+			assertTrue((chg and (1 shl 2)) != 0, "CHEST slot change bit must be set")
+
+			// Former HIP (now CHEST slot 2) preserves confirmed reflection quarantine
+			assertEquals(0, hip.accelPolarityOp)
+			assertFalse(hip.accelPolarityTrusted)
+			assertTrue(hip.accelPolarityConfirmedQuarantine)
+			assertEquals(0, mon.getResolvedOp(2))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_UNRESOLVABLE, mon.getStage(2))
+			assertFalse(mon.isSlotTrusted(2))
+
+			// Former CHEST (now HIP slot 0) preserves confirmed op=12
+			assertEquals(12, chest.accelPolarityOp)
+			assertTrue(chest.accelPolarityTrusted)
+			assertFalse(chest.accelPolarityConfirmedQuarantine)
+			assertEquals(12, mon.getResolvedOp(0))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mon.getStage(0))
+			assertTrue(mon.isSlotTrusted(0))
+
+			// Former transient untrusted L_TH (now R_TH slot 4) resets cleanly to STAGE_MONITORING
+			assertEquals(0, lth.accelPolarityOp)
+			assertTrue(lth.accelPolarityTrusted)
+			assertFalse(lth.accelPolarityConfirmedQuarantine)
+			assertEquals(0, mon.getResolvedOp(4))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(4))
+			assertTrue(mon.isSlotTrusted(4))
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	// =========================================================================
+	// 11. WP1: Same-Object resetAccelPolarity() hwGen & Stale Handoff Guard
+	// =========================================================================
+
+	@Test
+	fun testSameObjectResetAccelPolarityInvalidatesBoundMonitorAndStaleCalibHandoff() {
+		// Invariant: Calling Tracker.resetAccelPolarity() on a bound same-object tracker increments
+		// accelPolarityHwGen, clears accelPolarityConfirmedQuarantine, invalidates bound monitor
+		// slots with change-mask bits set, and rejects stale pre-reset calibration handoff.
+		// Tier 1 (parallel-safe, 1 core / < 256 MB heap).
+		val (skel, _, imus) = buildRig(SLOTS_9T)
+		try {
+			val mon = TrackerAccelPolarityMonitor()
+			val hip = imus[UnifiedCalibrationSolver.SLOT_HIP]!!
+			val chest = imus[UnifiedCalibrationSolver.SLOT_CHEST]!!
+
+			mon.seedCalibratedPolarity(2, chest, 12, quarantined = false, evaluated = true)
+			mon.seedCalibratedPolarity(0, hip, 0, quarantined = true, evaluated = true)
+			val g0Ch = chest.accelPolarityHwGen
+			val g0Hip = hip.accelPolarityHwGen
+
+			// Same-object hardware reset (simulates TrackersUDPServer IMU type change)
+			chest.resetAccelPolarity()
+			hip.resetAccelPolarity()
+			assertEquals(g0Ch + 1L, chest.accelPolarityHwGen)
+			assertEquals(g0Hip + 1L, hip.accelPolarityHwGen)
+			assertFalse(hip.accelPolarityConfirmedQuarantine)
+
+			val chg = mon.updateFromSkeleton(skel, 1_000_000_000L)
+			assertTrue((chg and (1 shl 2)) != 0, "CHEST hwGen change bit must be set")
+			assertTrue((chg and (1 shl 0)) != 0, "HIP hwGen change bit must be set")
+			for ((slotI, tr) in arrayOf(2 to chest, 0 to hip)) {
+				assertEquals(0, tr.accelPolarityOp)
+				assertTrue(tr.accelPolarityTrusted)
+				assertFalse(tr.accelPolarityConfirmedQuarantine)
+				assertEquals(0, mon.getResolvedOp(slotI))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(slotI))
+				assertTrue(mon.isSlotTrusted(slotI))
+			}
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+
+		// Stale handoff rejection on Proportions and First-Time Setup
+		val rzStream = generateSyntheticStream(
+			seed = 913L,
+			activeSlots = SLOTS_9T,
+			durSec = 24.0,
+			fsHz = 50.0,
+			properFixMathIdxBySlot = mapOf(UnifiedCalibrationSolver.SLOT_HIP to IkMath.O24_IDX_RZ180),
+		)
+		for (mode in arrayOf("proportions", "setup")) {
+			val (skelS, headS, imusS) = buildRig(SLOTS_9T)
+			try {
+				val mgrS = skelS.ikHeadingManager
+				val hipS = imusS[UnifiedCalibrationSolver.SLOT_HIP]!!
+				if (mode == "proportions") {
+					mgrS.handleProportionsAction("start")
+				} else {
+					mgrS.handleFirstTimeSetupAction("start")
+				}
+				val baseNs = System.nanoTime() + 2_000_000_000L
+				for (i in 0 until rzStream.n) {
+					val nowNs = baseNs + (rzStream.tSec[i] * 1e9).toLong()
+					feedSyntheticFrame(rzStream, i, headS, imusS, nowNs)
+					if (mode == "proportions") {
+						mgrS.proportions.captureTickFromSkeleton(skelS, nowNs)
+					} else {
+						mgrS.firstTimeSetup.captureTickFromSkeleton(skelS, nowNs)
+					}
+				}
+				if (mode == "proportions") {
+					mgrS.handleProportionsAction("stop")
+					assertTrue(mgrS.proportions.lastProposal?.ok == true, "proportions solve must succeed")
+				} else {
+					val snapStop = mgrS.handleFirstTimeSetupAction("stop")
+					assertTrue(snapStop.firstTimeSetup.summary?.ok == true, "setup solve must succeed")
+				}
+
+				// Hardware reset occurs between solve and apply
+				hipS.resetAccelPolarity()
+				if (mode == "proportions") {
+					mgrS.handleProportionsAction("apply", applyMounting = true, applySwaps = false)
+				} else {
+					mgrS.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
+				}
+
+				assertEquals(0, hipS.accelPolarityOp, "$mode: stale Rz180 leaked after hwGen reset")
+				assertTrue(hipS.accelPolarityTrusted)
+				assertEquals(0, mgrS.trackerAccelPolarityMonitor.getResolvedOp(0))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgrS.trackerAccelPolarityMonitor.getStage(0))
+			} finally {
+				skelS.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
+	// =========================================================================
+	// 12. WP1: Master sharkEnabled == false Bypass Isolation
+	// =========================================================================
+
+	@Test
+	fun testMasterSharkBypassBlocksLivePolaritySeedingAndKeepsVanillaAcceleration() {
+		// Invariant: Disabling Master SHARK bypass clears live and momentarily TIMED_OUT tracker
+		// polarity, blocks live seeding across Auto-Mount / Proportions / First-Time Setup, and
+		// keeps Tracker.getAcceleration() identical to vanilla Tracker.getRawAcceleration().
+		// Tier 1 (parallel-safe, 1 core / < 256 MB heap, zero global static flags).
+		val rzStream = generateSyntheticStream(
+			seed = 921L,
+			activeSlots = SLOTS_9T,
+			durSec = 24.0,
+			fsHz = 50.0,
+			properFixMathIdxBySlot = mapOf(UnifiedCalibrationSolver.SLOT_HIP to IkMath.O24_IDX_RZ180),
+		)
+		val (skel, head, imus) = buildRig(SLOTS_9T)
+		try {
+			val mgr = skel.ikHeadingManager
+			val hip = imus[UnifiedCalibrationSolver.SLOT_HIP]!!
+			val lsh = imus[UnifiedCalibrationSolver.SLOT_L_SH]!!
+
+			mgr.trackerAccelPolarityMonitor.seedCalibratedPolarity(0, hip, IkDefaults.O24_RZ_180, quarantined = false, evaluated = true)
+			lsh.accelPolarityOp = 4
+			lsh.accelPolarityConfirmedQuarantine = true
+			lsh.status = TrackerStatus.TIMED_OUT
+
+			// Confirm active Rz180 mutates getAcceleration() when enabled
+			feedSyntheticFrame(rzStream, 200, head, imus, 1_000_000_000L)
+			hip.setAcceleration(Vector3(1.5f, 0.2f, -0.8f))
+			val aPolBefore = hip.getAcceleration()
+			val aRawBefore = hip.getRawAcceleration()
+			val diffBefore = abs(aPolBefore.x - aRawBefore.x) + abs(aPolBefore.y - aRawBefore.y) + abs(aPolBefore.z - aRawBefore.z)
+			assertTrue(diffBefore > 1e-3f, "Active Rz180 must transform getAcceleration() when enabled")
+
+			// Disable Master SHARK bypass (via applyConfigToModules to avoid touching temp disk)
+			mgr.applyConfigToModules(
+				IkHeadingConfig(
+					sharkEnabled = false,
+					autoHeadingEnabled = false,
+					onlineMountingEnabled = false,
+					rigidSpineIkEnabled = false,
+					poseDisagreementGuardEnabled = false,
+					seatedDriftEnabled = false,
+					backgroundReferenceEstimatorEnabled = false,
+				),
+			)
+			assertEquals(0, hip.accelPolarityOp)
+			assertTrue(hip.accelPolarityTrusted)
+			assertFalse(hip.accelPolarityConfirmedQuarantine)
+			assertEquals(0, lsh.accelPolarityOp, "TIMED_OUT tracker must also clear polarity on bypass OFF")
+			assertFalse(lsh.accelPolarityConfirmedQuarantine)
+			assertEquals(0, mgr.trackerAccelPolarityMonitor.getResolvedOp(0))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgr.trackerAccelPolarityMonitor.getStage(0))
+			val aPolOff = hip.getAcceleration()
+			val aRawOff = hip.getRawAcceleration()
+			assertEquals(aRawOff.x, aPolOff.x, 1e-6f)
+			assertEquals(aRawOff.y, aPolOff.y, 1e-6f)
+			assertEquals(aRawOff.z, aPolOff.z, 1e-6f)
+
+			// Restore L_SH OK and run all 3 calibrators while sharkEnabled == false
+			lsh.status = TrackerStatus.OK
+			for (mode in arrayOf("mount", "proportions", "setup")) {
+				when (mode) {
+					"mount" -> mgr.handleMountingAction("start")
+					"proportions" -> mgr.handleProportionsAction("start")
+					else -> mgr.handleFirstTimeSetupAction("start")
+				}
+				val baseNs = System.nanoTime() + 2_000_000_000L
+				for (i in 0 until rzStream.n) {
+					val nowNs = baseNs + (rzStream.tSec[i] * 1e9).toLong()
+					feedSyntheticFrame(rzStream, i, head, imus, nowNs)
+					when (mode) {
+						"mount" -> mgr.mounting.tickFromSkeleton(skel, nowNs)
+						"proportions" -> mgr.proportions.captureTickFromSkeleton(skel, nowNs)
+						else -> mgr.firstTimeSetup.captureTickFromSkeleton(skel, nowNs)
+					}
+				}
+				when (mode) {
+					"mount" -> mgr.handleMountingAction("stop", applySwaps = false)
+
+					"proportions" -> {
+						mgr.handleProportionsAction("stop")
+						mgr.handleProportionsAction("apply", applyMounting = true, applySwaps = false)
+					}
+
+					else -> {
+						mgr.handleFirstTimeSetupAction("stop")
+						mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
+					}
+				}
+
+				assertEquals(0, hip.accelPolarityOp, "$mode: bypass leaked accelPolarityOp")
+				assertTrue(hip.accelPolarityTrusted)
+				assertFalse(hip.accelPolarityConfirmedQuarantine)
+				assertEquals(0, mgr.trackerAccelPolarityMonitor.getResolvedOp(0))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgr.trackerAccelPolarityMonitor.getStage(0))
+				hip.setAcceleration(Vector3(1.5f, 0.2f, -0.8f))
+				val aPolAfter = hip.getAcceleration()
+				val aRawAfter = hip.getRawAcceleration()
+				assertEquals(aRawAfter.x, aPolAfter.x, 1e-6f, "$mode: bypass mutated vanilla accel.x")
+				assertEquals(aRawAfter.y, aPolAfter.y, 1e-6f, "$mode: bypass mutated vanilla accel.y")
+				assertEquals(aRawAfter.z, aPolAfter.z, 1e-6f, "$mode: bypass mutated vanilla accel.z")
+			}
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}

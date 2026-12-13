@@ -145,6 +145,7 @@ class ContinuousMountingCalibrator {
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
 		val rolesSwappedToCanonical: Boolean = false,
+		val polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	)
 
 	companion object {
@@ -1120,6 +1121,7 @@ class ContinuousMountingCalibrator {
 			hasSpliceBreaks: Boolean = false,
 			strapFitReport: StrapPriorFitReport? = null,
 			torsoYawTravelDeg: Double = 0.0,
+			polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 		): SolveOutcome {
 			if (!res.solved) {
 				return invalidOutcome(
@@ -1262,6 +1264,7 @@ class ContinuousMountingCalibrator {
 				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
 				accelPolarityFaultMask = res.accelPolarityFaultMask,
 				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
+				polarityBindingSnapshot = polarityBindingSnapshot,
 			)
 		}
 
@@ -1494,6 +1497,7 @@ class ContinuousMountingCalibrator {
 
 	private var lastOutcome: SolveOutcome? = null
 	private var lastCanonicalOutcome: SolveOutcome? = null
+	private var polaritySnapshot: PolarityBindingSnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 
 	val bufferedFrameCount: Int
 		get() = capBuf.count + standCount
@@ -1579,6 +1583,7 @@ class ContinuousMountingCalibrator {
 		slotIsImuFlags.fill(true)
 		slotHasAccelFlags.fill(true)
 		slotAllowMountingFlags.fill(true)
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 		cachedHandOffsetY = 0.035
 		cachedHandOffsetZ = 0.13
 		captureHelper.resetTiming()
@@ -1597,6 +1602,7 @@ class ContinuousMountingCalibrator {
 		slotIsImuFlags.fill(true)
 		slotHasAccelFlags.fill(true)
 		slotAllowMountingFlags.fill(true)
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 		captureHelper.resetTiming()
 		resetLiveTelemetry()
 		LogManager.info("[ContinuousMount] Cancelled; buffers cleared")
@@ -1714,6 +1720,7 @@ class ContinuousMountingCalibrator {
 				scratchQRaw[k * 4 + 2] = q.z
 				scratchQRaw[k * 4 + 3] = q.w
 				if (hasImuAcc) {
+					recordPolaritySnapshotSlot(polaritySnapshot, k, tr)
 					val a = tr.getRawAcceleration()
 					scratchARaw[k * 3 + 0] = a.x
 					scratchARaw[k * 3 + 1] = a.y
@@ -2485,6 +2492,8 @@ class ContinuousMountingCalibrator {
 		armsCopy: Array<ArmsResetModes>,
 		imuFlagsCopy: BooleanArray,
 		hasAccFlagsCopy: BooleanArray,
+		priorO24Copy: IntArray? = null,
+		priorQuarCopy: BooleanArray? = null,
 	): Array<UnifiedCalibrationSolver.CaptureInput?>? {
 		val nCap = capBuf.count
 		val bufKSlots = capBuf.kSlots
@@ -2543,6 +2552,8 @@ class ContinuousMountingCalibrator {
 				slotMapping = null,
 				isImu = imuFlagsCopy,
 				hasAcceleration = hasAccFlagsCopy,
+				priorPolarityO24Idx = priorO24Copy,
+				priorPolarityQuarantined = priorQuarCopy,
 			),
 		)
 	}
@@ -2582,6 +2593,7 @@ class ContinuousMountingCalibrator {
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
+		currentTrackers: Array<Tracker?>? = null,
 	): SolveOutcome {
 		if (state == State.IDLE) {
 			return lastOutcome ?: makeInvalidOutcome(lastResult ?: MountingResult(0, 0, emptyList(), false, "Auto-Mount is not active"))
@@ -2597,10 +2609,17 @@ class ContinuousMountingCalibrator {
 		val mountableCopy = BooleanArray(MAX_SLOTS) { k -> slotIsImuFlags[k] && slotAllowMountingFlags[k] }
 		val handOffY = cachedHandOffsetY
 		val handOffZ = cachedHandOffsetZ
+		val polSnap = polaritySnapshot
+		revalidatePolaritySnapshotInPlace(polSnap, currentTrackers)
+		val hasSnap = polSnap.trackers.any { it != null }
+		val priorO24Copy = if (hasSnap) polSnap.priorO24IkMath.copyOf() else null
+		val priorQuarCopy = if (hasSnap) polSnap.priorConfirmedQuar.copyOf() else null
+		val snapOut = if (hasSnap) polSnap else null
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 
 		// Detach capture arrays into a single releasable box and immediately release capBuf so no
 		// duplicate array references remain pinned on this stack frame during UnifiedCalibrationSolver.solve().
-		val inputBox = detachCaptureInputBox(armsCopy, imuFlagsCopy, hasAccFlagsCopy)
+		val inputBox = detachCaptureInputBox(armsCopy, imuFlagsCopy, hasAccFlagsCopy, priorO24Copy, priorQuarCopy)
 		state = State.IDLE
 		standLocked = false
 		lastElapsedSec = 0.0
@@ -2693,6 +2712,7 @@ class ContinuousMountingCalibrator {
 				hasSpliceBreaks = bundle.hasSpliceBreaks,
 				strapFitReport = bundle.fitReport,
 				torsoYawTravelDeg = bundle.torsoYawTravelDeg,
+				polarityBindingSnapshot = snapOut,
 			)
 			lastResult = outcome.result
 			lastOutcome = outcome
@@ -2771,6 +2791,7 @@ class ContinuousMountingCalibrator {
 
 		val otpeCtx = extractOtpePriorContext(trackerPositionEstimator)
 		val priorStatus = PhysicsProportionsCalibrator.detectStatus(hpm).status
+		val curT11 = getSkeletonTrackers11(skeleton)
 		val outcome = stopAndSolve(
 			uNomPriors = otpeCtx.uNomPriors,
 			usingLearnedU = otpeCtx.usingLearnedU,
@@ -2791,6 +2812,7 @@ class ContinuousMountingCalibrator {
 			priorValidMask = otpeCtx.priorValidMask,
 			priorRRightOldQ4 = otpeCtx.priorRRightOldQ4,
 			priorHasMnt = otpeCtx.priorHasMnt,
+			currentTrackers = curT11,
 		)
 		if (!outcome.valid) {
 			LogManager.info("[ContinuousMount] Stop: ${outcome.result.summary}")

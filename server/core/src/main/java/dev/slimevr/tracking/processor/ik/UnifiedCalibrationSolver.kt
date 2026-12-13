@@ -1,6 +1,8 @@
 package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.config.ArmsResetModes
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.github.axisangles.ktmath.Quaternion
 import kotlin.math.PI
 import kotlin.math.abs
@@ -34,6 +36,91 @@ data class StrapPriorFitReport(
 	val shiftedMask: Int,
 	val uResolved: Map<String, DoubleArray>,
 )
+
+/** Frozen physical-tracker & hardware-generation snapshot for calibration handoff. */
+class PolarityBindingSnapshot(
+	val trackers: Array<Tracker?>,
+	val hwGen: LongArray,
+	val protoVer: IntArray,
+	val priorO24IkMath: IntArray,
+	val priorConfirmedQuar: BooleanArray,
+)
+
+internal fun trackerProtocolVersion(tr: Tracker?): Int = (tr?.device as? UDPDevice)?.protocolVersion ?: -1
+
+internal fun makeEmptyPolaritySnapshot(kSlots: Int): PolarityBindingSnapshot {
+	val k = max(0, kSlots)
+	return PolarityBindingSnapshot(
+		trackers = arrayOfNulls(k),
+		hwGen = LongArray(k) { -1L },
+		protoVer = IntArray(k) { -1 },
+		priorO24IkMath = IntArray(k),
+		priorConfirmedQuar = BooleanArray(k),
+	)
+}
+
+internal fun recordPolaritySnapshotSlot(snap: PolarityBindingSnapshot, bi: Int, tr: Tracker?) {
+	if (bi !in snap.trackers.indices) return
+	if (tr == null || !IkDefaults.isPhysicalImuWithAccel(tr)) return
+	val prevTr = snap.trackers[bi]
+	if (prevTr == null) {
+		var g0 = tr.accelPolarityHwGen
+		var pv = trackerProtocolVersion(tr)
+		var quar = tr.accelPolarityConfirmedQuarantine
+		val trusted = tr.accelPolarityTrusted
+		val rawOp = tr.accelPolarityOp
+		var opM = if (!quar && trusted && rawOp in 1 until IkDefaults.O24_COUNT) {
+			IkDefaults.ikDefaultsO24ToIkMathO24(rawOp)
+		} else {
+			0
+		}
+		val g1 = tr.accelPolarityHwGen
+		if (g1 != g0) {
+			g0 = g1
+			pv = trackerProtocolVersion(tr)
+			quar = false
+			opM = 0
+		}
+		snap.trackers[bi] = tr
+		snap.hwGen[bi] = g0
+		snap.protoVer[bi] = pv
+		snap.priorO24IkMath[bi] = opM
+		snap.priorConfirmedQuar[bi] = quar
+	} else if (
+		prevTr !== tr ||
+		tr.accelPolarityHwGen != snap.hwGen[bi] ||
+		trackerProtocolVersion(tr) != snap.protoVer[bi]
+	) {
+		snap.priorO24IkMath[bi] = 0
+		snap.priorConfirmedQuar[bi] = false
+	}
+}
+
+internal fun snapshotPriorPolarity(trackers: Array<out Tracker?>): PolarityBindingSnapshot {
+	val snap = makeEmptyPolaritySnapshot(trackers.size)
+	for (bi in trackers.indices) {
+		recordPolaritySnapshotSlot(snap, bi, trackers[bi])
+	}
+	return snap
+}
+
+internal fun revalidatePolaritySnapshotInPlace(
+	snap: PolarityBindingSnapshot,
+	currentTrackers: Array<out Tracker?>? = null,
+) {
+	for (bi in snap.trackers.indices) {
+		val snapTr = snap.trackers[bi] ?: continue
+		val curTr = if (currentTrackers == null || bi !in currentTrackers.indices) snapTr else currentTrackers[bi]
+		if (
+			curTr !== snapTr ||
+			curTr.accelPolarityHwGen != snap.hwGen[bi] ||
+			trackerProtocolVersion(curTr) != snap.protoVer[bi]
+		) {
+			snap.priorO24IkMath[bi] = 0
+			snap.priorConfirmedQuar[bi] = false
+		}
+	}
+}
 
 /**
  * Unified Continuous Full-Body System Identification (SysID) calibration engine.
@@ -210,6 +297,8 @@ internal object UnifiedCalibrationSolver {
 		val hasAcceleration: BooleanArray? = null,
 		val trackerWorldPos: FloatArray? = null,
 		val hasTrackerWorldPos: BooleanArray? = null,
+		val priorPolarityO24Idx: IntArray? = null,
+		val priorPolarityQuarantined: BooleanArray? = null,
 	)
 
 	data class SolveConfig(
@@ -786,6 +875,8 @@ internal object UnifiedCalibrationSolver {
 		val trackerPosOpt: Array<FloatArray?>, // MAX_BODY_SLOTS x (n * 3) optional 6-DoF optical world pos
 		val armsResetModes: Array<ArmsResetModes> = Array(MAX_BODY_SLOTS) { ArmsResetModes.BACK },
 		val spliceBreakTimes: DoubleArray = DoubleArray(0),
+		val priorPolarityO24Idx: IntArray = IntArray(MAX_BODY_SLOTS),
+		val priorPolarityQuarantined: BooleanArray = BooleanArray(MAX_BODY_SLOTS),
 	) {
 		fun release() {
 			for (k in 0 until MAX_BODY_SLOTS) {

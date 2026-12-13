@@ -126,6 +126,7 @@ class PhysicsProportionsCalibrator {
 		val accelPolarityO24Idx: IntArray = IntArray(ContinuousMountingCalibrator.MAX_SLOTS),
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
+		val polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	)
 
 	data class CalibratorSnapshot(
@@ -352,6 +353,7 @@ class PhysicsProportionsCalibrator {
 	private var lastCanonicalStrapWarmStart: Map<String, DoubleArray>? = null
 	private var lastCanonicalStrapGamma: DoubleArray? = null
 	private var lastRawSlotForCanonical: IntArray = IntArray(MAX_SLOTS) { it }
+	private var polaritySnapshot: PolarityBindingSnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 
 	private var startNs: Long = 0L
 	private var liveHeadTurnFrames: Int = 0
@@ -396,6 +398,7 @@ class PhysicsProportionsCalibrator {
 		lastCanonicalStrapWarmStart = null
 		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 		lastProposal = null
 		lastError = null
 		startNs = 0L
@@ -421,6 +424,7 @@ class PhysicsProportionsCalibrator {
 		lastCanonicalStrapWarmStart = null
 		lastCanonicalStrapGamma = null
 		lastRawSlotForCanonical = IntArray(MAX_SLOTS) { it }
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 		lastProposal = null
 		captureState = CaptureState.IDLE
 		lastError = null
@@ -525,6 +529,7 @@ class PhysicsProportionsCalibrator {
 				qRawScratch[k * 4 + 2] = qr.z
 				qRawScratch[k * 4 + 3] = qr.w
 				if (hasImuAcc) {
+					recordPolaritySnapshotSlot(polaritySnapshot, k, tr)
 					val acc = tr.getRawAcceleration()
 					aRawScratch[k * 3 + 0] = acc.x
 					aRawScratch[k * 3 + 1] = acc.y
@@ -818,6 +823,8 @@ class PhysicsProportionsCalibrator {
 		armsCopy: Array<ArmsResetModes>,
 		imuFlagsCopy: BooleanArray,
 		hasAccFlagsCopy: BooleanArray,
+		priorO24Copy: IntArray? = null,
+		priorQuarCopy: BooleanArray? = null,
 	): Array<UnifiedCalibrationSolver.CaptureInput?>? {
 		val nFrames = capBuf.count
 		val bufKSlots = capBuf.kSlots
@@ -886,6 +893,8 @@ class PhysicsProportionsCalibrator {
 				slotMapping = null,
 				isImu = imuFlagsCopy,
 				hasAcceleration = hasAccFlagsCopy,
+				priorPolarityO24Idx = priorO24Copy,
+				priorPolarityQuarantined = priorQuarCopy,
 			),
 		)
 	}
@@ -909,6 +918,9 @@ class PhysicsProportionsCalibrator {
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
+		priorPolarityO24Idx: IntArray? = null,
+		priorPolarityQuarantined: BooleanArray? = null,
+		polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	): CalibrationProposal {
 		if (captureState != CaptureState.CAPTURING) {
 			lastProposal?.let { return it }
@@ -929,10 +941,18 @@ class PhysicsProportionsCalibrator {
 		val mountableFlagsCopy = BooleanArray(MAX_SLOTS) { k -> slotIsImuFlags[k] && slotAllowMountingFlags[k] }
 		val headUsedCount = liveHeadTurnFrames
 		val squatUsedCount = liveSquatBendFrames
+		val polSnap = polaritySnapshot
+		val curT11 = ContinuousMountingCalibrator.getSkeletonTrackers11(hpm.skeleton)
+		revalidatePolaritySnapshotInPlace(polSnap, curT11)
+		val hasSnap = polSnap.trackers.any { it != null }
+		val priorO24Copy = if (hasSnap) polSnap.priorO24IkMath.copyOf() else null
+		val priorQuarCopy = if (hasSnap) polSnap.priorConfirmedQuar.copyOf() else null
+		val snapOut = if (hasSnap) polSnap else null
+		polaritySnapshot = makeEmptyPolaritySnapshot(MAX_SLOTS)
 
 		// Detach capture arrays into a single releasable box and immediately clear capBuf so no
 		// duplicate array references remain pinned on this stack frame during UnifiedCalibrationSolver.solve().
-		val inputBox = detachCaptureInputBox(armsCopy, imuFlagsCopy, hasAccFlagsCopy)
+		val inputBox = detachCaptureInputBox(armsCopy, imuFlagsCopy, hasAccFlagsCopy, priorO24Copy, priorQuarCopy)
 			?: return failSolve(
 				"Not enough frames captured ($nFrames). Record at least 1 second of motion.",
 			)
@@ -954,6 +974,7 @@ class PhysicsProportionsCalibrator {
 			priorValidMask = priorValidMask,
 			priorRRightOldQ4 = priorRRightOldQ4,
 			priorHasMnt = priorHasMnt,
+			polarityBindingSnapshot = snapOut,
 		)
 	}
 
@@ -995,6 +1016,9 @@ class PhysicsProportionsCalibrator {
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
+		priorPolarityO24Idx: IntArray? = null,
+		priorPolarityQuarantined: BooleanArray? = null,
+		polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	): CalibrationProposal {
 		val totalDurS = if (nFrames >= 2) (tSec[nFrames - 1] - tSec[0]) else 0.0
 		if (nFrames < 8 || totalDurS < 0.25) {
@@ -1029,6 +1053,8 @@ class PhysicsProportionsCalibrator {
 				slotMapping = slotMapping,
 				isImu = isImuFlags,
 				hasAcceleration = hasAccelerationFlags,
+				priorPolarityO24Idx = priorPolarityO24Idx,
+				priorPolarityQuarantined = priorPolarityQuarantined,
 			),
 		)
 		return solveFromCaptureInputBox(
@@ -1048,6 +1074,7 @@ class PhysicsProportionsCalibrator {
 			priorValidMask = priorValidMask,
 			priorRRightOldQ4 = priorRRightOldQ4,
 			priorHasMnt = priorHasMnt,
+			polarityBindingSnapshot = polarityBindingSnapshot,
 		)
 	}
 
@@ -1068,6 +1095,7 @@ class PhysicsProportionsCalibrator {
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
+		polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	): CalibrationProposal {
 		pendingMountingOutcome = null
 		liveHeadTurnFrames = liveHeadTurnCount
@@ -1307,6 +1335,7 @@ class PhysicsProportionsCalibrator {
 				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
 				accelPolarityFaultMask = res.accelPolarityFaultMask,
 				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
+				polarityBindingSnapshot = polarityBindingSnapshot,
 			)
 
 			val boneGammaMap = LinkedHashMap<String, Double>(UnifiedCalibrationSolver.NUM_BONES)
@@ -1396,6 +1425,7 @@ class PhysicsProportionsCalibrator {
 				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
 				accelPolarityFaultMask = res.accelPolarityFaultMask,
 				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
+				polarityBindingSnapshot = polarityBindingSnapshot,
 			)
 
 			pendingMountingOutcome = mountOutcome
@@ -1464,6 +1494,10 @@ class PhysicsProportionsCalibrator {
 	fun getLastAccelPolarityQuarantinedMask(): Int = pendingMountingOutcome?.accelPolarityQuarantinedMask
 		?: lastProposal?.accelPolarityQuarantinedMask
 		?: 0
+
+	@Synchronized
+	fun getLastPolarityBindingSnapshot(): PolarityBindingSnapshot? = pendingMountingOutcome?.polarityBindingSnapshot
+		?: lastProposal?.polarityBindingSnapshot
 
 	@Volatile
 	var lastAppliedRolesSwapped: Boolean = false
