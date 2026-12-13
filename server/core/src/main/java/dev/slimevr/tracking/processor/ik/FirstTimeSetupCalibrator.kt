@@ -29,24 +29,13 @@ class FirstTimeSetupCalibrator {
 		private set
 
 	@Volatile
-	var lastAppliedPolarityO24Idx: IntArray? = null
-		private set
+	private var lastPolarity = CalibPolarityHandoff()
 
-	@Volatile
-	var lastAppliedPolarityQuarantinedMask: Int = 0
-		private set
-
-	@Volatile
-	var lastAppliedPolarityEvaluatedMask: Int = 0
-		private set
-
-	@Volatile
-	var lastAppliedPolarityRawSlotForCanonical: IntArray? = null
-		private set
-
-	@Volatile
-	var lastAppliedPolarityRolesSwapped: Boolean = false
-		private set
+	val lastAppliedPolarityO24Idx: IntArray? get() = lastPolarity.o24Idx
+	val lastAppliedPolarityQuarantinedMask: Int get() = lastPolarity.quarantinedMask
+	val lastAppliedPolarityEvaluatedMask: Int get() = lastPolarity.evaluatedMask
+	val lastAppliedPolarityRawSlotForCanonical: IntArray? get() = lastPolarity.rawSlotForCanonical
+	val lastAppliedPolarityRolesSwapped: Boolean get() = lastPolarity.rolesSwappedToCanonical
 
 	private var sensors = emptyArray<Tracker>()
 	private var original = IntArray(0)
@@ -178,7 +167,7 @@ class FirstTimeSetupCalibrator {
 			p.mountingAppliedCount, p.mountingTotalCount, p.mountingSummary, ready, edges.size,
 			p.armsSolved, p.armSummary, p.floorMismatchDetected, p.estimatedFloorOffsetCm,
 			mappings.size, mappings, swaps.isNotEmpty(), p.swapSnrLr, known,
-			if (blind) known else TrackerRoles.defaultApplySwapsForCandidates(swaps, p.swapSnrLr), swaps, p.diffs,
+			if (blind) known else TrackerRoles.defaultApplySwapsForCandidates(swaps, p.swapSnrLr, lrConfident = p.swapLrConfident), swaps, p.diffs,
 		)
 		pending = value
 		captureState = SetupState.SOLVED
@@ -227,11 +216,8 @@ class FirstTimeSetupCalibrator {
 			Mount.applyOutcomeToSkeleton(m.copy(rawSlotForCanonical = finalByRole), skeleton, "PhysicsProportionsV2") > 0
 		PhysicsProportionsCalibrator.applyLengths(skeleton, p, mounted)
 		val allAtCanonical = predicted.all { finalByRole[it] == it }
-		lastAppliedPolarityO24Idx = m.accelPolarityO24Idx.copyOf()
-		lastAppliedPolarityQuarantinedMask = m.accelPolarityQuarantinedMask
-		lastAppliedPolarityEvaluatedMask = m.accelPolarityEvaluatedMask
-		lastAppliedPolarityRawSlotForCanonical = if (allAtCanonical) null else finalByRole.copyOf()
-		lastAppliedPolarityRolesSwapped = allAtCanonical
+		val polarity = CalibPolarityHandoff.fromOutcome(m, allAtCanonical, if (allAtCanonical) null else finalByRole)
+		lastPolarity = polarity
 		est.setNominalPriorsFromSkeleton(skeleton)
 		if (mounted) {
 			val warm = Mount.filterStrapWarmStartForUnswapped(m.solvedStrapWarmStart, finalByRole)
@@ -255,7 +241,7 @@ class FirstTimeSetupCalibrator {
 		captureState = SetupState.IDLE
 		sensors = emptyArray()
 		original = IntArray(0)
-		return CalibCommit(mounted, changes.isNotEmpty(), m.solvedStrapGamma)
+		return CalibCommit(mounted, changes.isNotEmpty(), m.solvedStrapGamma, polarity)
 	}
 
 	fun apply(

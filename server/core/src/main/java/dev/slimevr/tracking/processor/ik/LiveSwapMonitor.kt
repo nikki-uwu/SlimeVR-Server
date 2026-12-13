@@ -45,7 +45,12 @@ internal object TrackerRoles {
 		it.roleA >= 3 && it.roleB >= 3 && (it.roleA xor it.roleB) and 1 != 0
 	}
 
-	fun defaultApplySwapsForCandidates(candidates: List<SwapCandidate>, snrLr: Double, hasUnassigned: Boolean = false): Boolean = if (hasUnassigned) snrLr >= 15.0 else candidates.isNotEmpty() && (snrLr >= 15.0 || !hasLrMirrorSwap(candidates))
+	fun defaultApplySwapsForCandidates(
+		candidates: List<SwapCandidate>,
+		snrLr: Double,
+		hasUnassigned: Boolean = false,
+		lrConfident: Boolean = snrLr >= LR_SIDE_MIN_SNR,
+	): Boolean = if (hasUnassigned) lrConfident else candidates.isNotEmpty() && (lrConfident || !hasLrMirrorSwap(candidates))
 }
 
 /** One worker-owned snapshot of the shared 50 Hz ring. No pose thread ever waits for inference. */
@@ -103,7 +108,7 @@ internal class SwapSnapshot {
 			n, IkDefaults.NUM_IMUS, t, head, rotation, conn, fresh, CaptureFloats(q), CaptureFloats(a),
 			hasHandL = leftOk, handPosL = left, hasHandR = rightOk, handPosR = right,
 		)
-		val proc = Solver.preprocessCapture(input, pace, workspace) ?: return null
+		val proc = Solver.preprocessCapture(input, pace, workspace, bridgeFlickerRuns = false) ?: return null
 		// In live VR only a complete lower body has enough redundancy for an automatic warning.
 		val required = 0x7d
 		if ((fresh[n - 1] and required) != required || (conn[n - 1] and required) != required) return null
@@ -142,6 +147,8 @@ class LiveSwapMonitor @JvmOverloads constructor(private val sharedRing: SharedRa
 
 	@Volatile private var snapshot: SwapSnapshot? = null
 
+	@Volatile private var releaseGen = 0L
+
 	@Volatile private var published: SwapAlert? = null
 
 	@Volatile var isDismissed = false
@@ -156,9 +163,13 @@ class LiveSwapMonitor @JvmOverloads constructor(private val sharedRing: SharedRa
 	private var lastEvalS = Double.NEGATIVE_INFINITY
 	private var lastEpoch = -1L
 	private var lastSeq = -1L
+	private var evalStartReleaseGen = 0L
 
 	fun releaseWorkspace() {
-		snapshot = null
+		synchronized(sharedRing.rawRingLock) {
+			releaseGen++
+			snapshot = null
+		}
 	}
 
 	internal fun hasAllocatedWorkspace() = snapshot != null
@@ -201,12 +212,14 @@ class LiveSwapMonitor @JvmOverloads constructor(private val sharedRing: SharedRa
 				val current = sharedRing.swapEpochAtomic.get()
 				if (sampleCount < minMotionFrames || motionSampleCount < minMotionFrames) return activeAlert
 				if (lastEpoch == current && (nowS - lastEvalS < minEvalIntervalS || lastSeq == sharedRing.totalWritten)) return activeAlert
+				evalStartReleaseGen = releaseGen
 				current
 			}
+			val startReleaseGen = evalStartReleaseGen
 			// Allocate outside the ring lock. Never re-publish a released workspace from a stale pass.
 			val ws = snapshot ?: SwapSnapshot()
 			synchronized(sharedRing.rawRingLock) {
-				if (sharedRing.swapEpochAtomic.get() != epoch || isDismissed || !ws.capture(sharedRing, minMotionFrames)) return null
+				if (releaseGen != startReleaseGen || sharedRing.swapEpochAtomic.get() != epoch || isDismissed || !ws.capture(sharedRing, minMotionFrames)) return null
 				snapshot = ws
 				lastEvalS = nowS
 				lastEpoch = epoch

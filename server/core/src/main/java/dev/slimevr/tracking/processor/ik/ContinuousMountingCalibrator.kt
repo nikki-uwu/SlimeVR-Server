@@ -286,22 +286,21 @@ class ContinuousMountingCalibrator {
 		internal fun extractOtpePriorContext(est: OnlineTrackerPositionEstimator?, useLearned: Boolean = true): OtpePriorContext {
 			if (est == null) return OtpePriorContext()
 			var measured = 0
-			val u = Array(IkDefaults.TOTAL_EDGE_SLOTS) { e ->
-				DoubleArray(6).also { v ->
-					if (useLearned && (est.isEdgeGreen(e) || est.isEdgeWarmTrusted(e))) {
-						est.copyEdgeU(e, v)
-						measured = measured or (1 shl e)
-					} else {
-						est.copyEdgePrior(e, v)
-					}
+			val u = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
+			for (e in u.indices) {
+				val v = u[e]
+				if (useLearned && (est.isEdgeGreen(e) || est.isEdgeWarmTrusted(e))) {
+					est.copyEdgeU(e, v)
+					measured = measured or (1 shl e)
+				} else {
+					est.copyEdgePrior(e, v)
 				}
 			}
-			return OtpePriorContext(
-				u,
-				measured,
-				DoubleArray(NUM_TRACKERS * 4).also { est.copyLastMountRotQ4(it) },
-				BooleanArray(NUM_TRACKERS).also { est.copyHasMountFlags(it) },
-			)
+			val lastMount = DoubleArray(NUM_TRACKERS * 4)
+			est.copyLastMountRotQ4(lastMount)
+			val hasMount = BooleanArray(NUM_TRACKERS)
+			est.copyHasMountFlags(hasMount)
+			return OtpePriorContext(u, measured, lastMount, hasMount)
 		}
 
 		/** A moved sensor cannot keep the old limb's geometry. A weak fit cannot overwrite a measured prior. */
@@ -362,6 +361,24 @@ class ContinuousMountingCalibrator {
 			MountingResult(0, 0, emptyList(), message),
 		)
 
+		private fun buildMissingMotionHints(
+			r: Solver.SolveResult,
+			eligible: List<Int>,
+			uncertain: List<OnlineTrackerPositionEstimator.EdgeDef>,
+			shifted: List<String>,
+			fit: StrapPriorFitReport,
+		): List<String> {
+			val hints = ArrayList<String>()
+			fun weak(slots: IntRange, group: IntRange) = slots.any { it in eligible && !r.mountConfident[it] } ||
+				uncertain.any { it.index in group && (fit.minCompGamma[it.index] < 0.35 || fit.strapGamma[it.index] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH) }
+			if (r.accelPolarityQuarantinedMask != 0) hints.add("Check tracker orientation and accelerometer firmware")
+			if (weak(0..2, 0..1) || weak(0..2, 8..8) || r.squatBendFrames < 15) hints.add("Add a squat or forward bow with a gentle torso twist")
+			if (weak(3..6, 2..5)) hints.add("Take 2-4 steps with a turn or knee raise")
+			if (weak(7..8, 6..7) || (r.armFrames > 0 && !r.armsSolved)) hints.add("Sweep bent elbows (70-130 deg) with a raised arc and bicep curl")
+			if (shifted.isNotEmpty()) hints.add("Shifted strap detected on ${shifted.joinToString()} - re-run with full movement to lock")
+			return hints
+		}
+
 		internal fun outcome(
 			r: Solver.SolveResult,
 			mountable: BooleanArray,
@@ -383,14 +400,7 @@ class ContinuousMountingCalibrator {
 			}
 			val shifted = edges.filter { fit.shiftedMask and (1 shl it.index) != 0 }.map { it.name }
 			val uncertain = edges.filter { fit.verifiedMask and (1 shl it.index) == 0 }
-			val hints = ArrayList<String>()
-			fun weak(slots: IntRange, group: IntRange) = slots.any { it in eligible && !r.mountConfident[it] } ||
-				uncertain.any { it.index in group && (fit.minCompGamma[it.index] < 0.35 || fit.strapGamma[it.index] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH) }
-			if (r.accelPolarityQuarantinedMask != 0) hints.add("Check tracker orientation and accelerometer firmware")
-			if (weak(0..2, 0..1) || weak(0..2, 8..8) || r.squatBendFrames < 15) hints.add("Add a squat or forward bow with a gentle torso twist")
-			if (weak(3..6, 2..5)) hints.add("Take 2-4 steps with a turn or knee raise")
-			if (weak(7..8, 6..7) || (r.armFrames > 0 && !r.armsSolved)) hints.add("Sweep bent elbows (70-130 deg) with a raised arc and bicep curl")
-			if (shifted.isNotEmpty()) hints.add("Shifted strap detected on ${shifted.joinToString()} - re-run with full movement to lock")
+			val hints = buildMissingMotionHints(r, eligible, uncertain, shifted, fit)
 			val result = MountingResult(
 				appliedCount = count,
 				totalCount = eligible.size,
@@ -400,7 +410,7 @@ class ContinuousMountingCalibrator {
 				swapCount = swaps.size,
 				swapSnrLr = r.swapSnrLr,
 				swapLrConfident = r.swapLrConfident,
-				defaultApplySwaps = TrackerRoles.defaultApplySwapsForCandidates(swaps, r.swapSnrLr),
+				defaultApplySwaps = TrackerRoles.defaultApplySwapsForCandidates(swaps, r.swapSnrLr, lrConfident = r.swapLrConfident),
 				swapCandidates = swaps,
 				strapLockedCount = edges.size - uncertain.size,
 				strapTotalCount = edges.size,

@@ -414,4 +414,137 @@ class Brick2CleanRoomTest {
 		assertFalse(writer.isAlive, "Concurrent writer thread deadlocked!")
 		assertEquals(null, err.get(), "Concurrent evalLock -> rawRingLock threw: ${err.get()}")
 	}
+
+	/**
+	 * Bonus #2 regression test (`LiveSwapMonitor.releaseWorkspace()` `releaseGen` race guard).
+	 * Invariant: calling `releaseWorkspace()` clears `snapshot` and prevents an in-flight
+	 * `evaluateIfDue()` (allocating `SwapSnapshot` outside `rawRingLock`) from re-publishing
+	 * `snapshot` after release.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB heap.
+	 */
+	@Test
+	fun liveSwapMonitorReleaseWorkspacePreventsInFlightSnapshotRepublish() {
+		val ring = SharedRawPoseRing()
+		val mon = LiveSwapMonitor(ring)
+		val qRaw36 = FloatArray(36).apply { for (s in 0 until 9) this[s * 4 + 3] = 1f }
+		val aRaw27 = FloatArray(27).apply {
+			for (s in 0 until 9) this[s * 3 + 0] = 1.5f
+		}
+		val qPhys28 = FloatArray(28).apply { for (s in 0 until 7) this[s * 4 + 3] = 1f }
+		var nowNs = 10_000_000_000L
+		for (i in 0 until 120) {
+			val x = 0.05f * sin(0.25 * i).toFloat()
+			ring.ingestDirect(nowNs, x, 1.65f, 0f, 1f, 0f, 0f, 0f, true, true, 0x1FF, 0x1FF, qRaw36, aRaw27, qPhys28)
+			nowNs += 20_000_000L
+		}
+		assertTrue(mon.motionSampleCount >= 50, "Expected >= 50 motion frames, got ${mon.motionSampleCount}")
+
+		// 1. Direct release clears allocated snapshot.
+		mon.evaluateIfDue(nowS = 10.0, minEvalIntervalS = 0.0, minMotionFrames = 50, paceEnabled = false)
+		assertTrue(mon.hasAllocatedWorkspace(), "evaluateIfDue must allocate snapshot workspace")
+		mon.releaseWorkspace()
+		assertFalse(mon.hasAllocatedWorkspace(), "releaseWorkspace must clear snapshot workspace")
+
+		// 2. Deterministic in-flight race window: bump releaseGen via releaseWorkspace() after
+		// evaluateIfDue() exits rawRingLock block #1 (observed via evalStartReleaseGen) and
+		// before it enters rawRingLock block #2 to publish `snapshot = ws`.
+		val evalStartGenField = LiveSwapMonitor::class.java.getDeclaredField("evalStartReleaseGen").apply {
+			isAccessible = true
+		}
+		val releaseGenField = LiveSwapMonitor::class.java.getDeclaredField("releaseGen").apply {
+			isAccessible = true
+		}
+		var caughtInFlightWindow = false
+		for (attempt in 0 until 20) {
+			mon.releaseWorkspace()
+			val targetGen = releaseGenField.getLong(mon)
+			val evalErr = AtomicReference<Throwable?>(null)
+			val evalResult = AtomicReference<SwapAlert?>(null)
+			val started = CountDownLatch(1)
+			// Ensure ring totalWritten advances so evaluateIfDue does not short-circuit on lastSeq.
+			ring.ingestDirect(nowNs, 0.02f * attempt, 1.65f, 0f, 1f, 0f, 0f, 0f, true, true, 0x1FF, 0x1FF, qRaw36, aRaw27, qPhys28)
+			nowNs += 20_000_000L
+			val worker = Thread {
+				try {
+					started.countDown()
+					evalResult.set(
+						mon.evaluateIfDue(
+							nowS = 100.0 + attempt * 10.0,
+							minEvalIntervalS = 0.0,
+							minMotionFrames = 50,
+							paceEnabled = false,
+						),
+					)
+				} catch (t: Throwable) {
+					evalErr.compareAndSet(null, t)
+				}
+			}
+			worker.start()
+			assertTrue(started.await(5, TimeUnit.SECONDS))
+			val deadlineNs = System.nanoTime() + 5_000_000_000L
+			while (System.nanoTime() < deadlineNs) {
+				var donePolling = false
+				synchronized(ring.rawRingLock) {
+					val seenStartGen = evalStartGenField.getLong(mon)
+					if (seenStartGen == targetGen) {
+						if (!mon.hasAllocatedWorkspace()) {
+							// Exact lock-free allocation window caught: release while holding rawRingLock!
+							mon.releaseWorkspace()
+							caughtInFlightWindow = true
+						}
+						donePolling = true
+					}
+				}
+				if (donePolling) break
+				Thread.onSpinWait()
+			}
+			worker.join(10_000L)
+			assertFalse(worker.isAlive, "evaluateIfDue worker thread deadlocked!")
+			assertEquals(null, evalErr.get(), "evaluateIfDue threw: ${evalErr.get()}")
+			if (caughtInFlightWindow) {
+				assertEquals(null, evalResult.get(), "Stale evaluateIfDue aborted by releaseGen must return null")
+				assertFalse(
+					mon.hasAllocatedWorkspace(),
+					"In-flight evaluateIfDue must NOT re-publish snapshot after releaseWorkspace()",
+				)
+				break
+			}
+		}
+		assertTrue(caughtInFlightWindow, "Expected to intercept in-flight SwapSnapshot allocation window deterministically")
+	}
+
+	/**
+	 * P1 regression test (`TrackerRoles.defaultApplySwapsForCandidates` `lrConfident` propagation).
+	 * Invariant: an L/R leg mirror candidate (`L_TH <-> R_TH`) at `snrLr = 10.0` (below
+	 * `LR_SIDE_MIN_SNR = 15.0`) defaults to `false` on the backward-compatible 3-arg call,
+	 * returns `true` when `lrConfident = true` (batch `corroboratedLegCross`), and returns `false`
+	 * when `lrConfident = false`.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 64 MB heap.
+	 */
+	@Test
+	fun defaultApplySwapsForCandidatesRespectsLrConfidentOverride() {
+		val lthRth = listOf(SwapCandidate(3, 4, "L_TH<->R_TH", 1.2, "Measured joint motion"))
+		assertFalse(
+			TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 10.0, hasUnassigned = false),
+			"Default 3-arg call at snrLr=10.0 (< 15.0) must remain false for L/R mirror swap",
+		)
+		assertTrue(
+			TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 10.0, hasUnassigned = false, lrConfident = true),
+			"Explicit lrConfident=true (batch corroboratedLegCross) must return true at snrLr=10.0",
+		)
+		assertFalse(
+			TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 10.0, hasUnassigned = false, lrConfident = false),
+			"Explicit lrConfident=false must return false for L/R mirror swap at snrLr=10.0",
+		)
+		assertFalse(
+			TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 20.0, hasUnassigned = false, lrConfident = false),
+			"Explicit lrConfident=false must govern even when snrLr >= 15.0",
+		)
+		assertTrue(
+			TrackerRoles.defaultApplySwapsForCandidates(emptyList(), snrLr = 10.0, hasUnassigned = true, lrConfident = true),
+			"Explicit lrConfident=true must govern when hasUnassigned=true",
+		)
+	}
 }

@@ -2,6 +2,7 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.CalibResult
 import dev.slimevr.tracking.processor.ik.CalibrationSig28
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.DspFilters
@@ -15,6 +16,7 @@ import dev.slimevr.tracking.processor.ik.SwapCandidate
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
 import dev.slimevr.tracking.processor.ik.captured
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.processor.skeleton.LegTweaks
 import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
@@ -3661,13 +3663,21 @@ class PhysicsProportionsCalibratorTest {
 			val k = baseIn.kSlots
 			val qOut = FloatArray(baseIn.qRaw.size)
 			val aOut = FloatArray(baseIn.aRaw.size)
+			val baseConn = baseIn.connMask
+			val baseFresh = baseIn.freshMask
+			val connOut = if (baseConn != null) IntArray(n) else null
+			val freshOut = if (baseFresh != null) IntArray(n) else null
 			val rOrig = DoubleArray(9)
 			val rNew = DoubleArray(9)
 			val aPcb = DoubleArray(3)
 			val aW = DoubleArray(3)
 			for (i in 0 until n) {
+				var cm = 0
+				var fm = 0
 				for (rSlot in 0 until k) {
 					val pSlot = physForRaw[rSlot]
+					if (baseConn != null && (baseConn[i] and (1 shl pSlot)) != 0) cm = cm or (1 shl rSlot)
+					if (baseFresh != null && (baseFresh[i] and (1 shl pSlot)) != 0) fm = fm or (1 shl rSlot)
 					val qSrc = (i * k + pSlot) * 4
 					val qDst = (i * k + rSlot) * 4
 					val aSrc = (i * k + pSlot) * 3
@@ -3702,6 +3712,8 @@ class PhysicsProportionsCalibratorTest {
 						aOut[aDst + 2] = az.toFloat()
 					}
 				}
+				if (connOut != null) connOut[i] = cm
+				if (freshOut != null) freshOut[i] = fm
 			}
 
 			val scramIn = UnifiedCalibrationSolver.CaptureInput(
@@ -3710,8 +3722,8 @@ class PhysicsProportionsCalibratorTest {
 				tSec = baseIn.tSec,
 				hmdPos = baseIn.hmdPos,
 				hmdRot = baseIn.hmdRot,
-				connMask = baseIn.connMask,
-				freshMask = baseIn.freshMask,
+				connMask = connOut,
+				freshMask = freshOut,
 				qRaw = qOut.captured(),
 				aRaw = aOut.captured(),
 				hasHandL = baseIn.hasHandL,
@@ -4130,6 +4142,145 @@ class PhysicsProportionsCalibratorTest {
 			assertEquals("IDLE", cal.snapshot(hpm).captureState)
 		} finally {
 			hpm.skeleton.ikHeadingManager.shutdown()
+		}
+	}
+
+	/**
+	 * Bonus #1 regression test (floor-level reset ownership across Proportions/Setup vs Auto-Mount).
+	 * Invariant: PhysicsProportionsCalibrator.applyLastProposal(skel, applyMounting = true) (and
+	 * applyLengths(..., hasMount = true) shared with FirstTimeSetupCalibrator) MUST call
+	 * legTweaks.resetFloorLevel() when !localizer.getEnabled() so a stale non-zero floorLevel
+	 * resets to ~0.0f, while ContinuousMountingCalibrator.applyOutcomeToSkeleton() MUST preserve
+	 * non-zero floorLevel.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB heap.
+	 */
+	@Test
+	fun testProportionsApplyWithMountingResetsFloorLevelWhileAutoMountPreservesIt() {
+		val roles = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+		val tHead = Tracker(
+			device = null,
+			id = 9000,
+			name = "fl_hmd",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isComputed = true,
+			isHmd = true,
+		).apply { status = TrackerStatus.OK }
+		val imus = Array(9) { idx ->
+			Tracker(
+				device = null,
+				id = 9001 + idx,
+				name = "fl_imu_$idx",
+				trackerPosition = roles[idx],
+				hasRotation = true,
+				hasAcceleration = true,
+				allowReset = true,
+				allowMounting = true,
+			).apply {
+				status = TrackerStatus.OK
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val allTrackers = listOf(tHead) + imus.toList()
+		val hpm = HumanPoseManager(allTrackers, RAW_DEFAULT)
+		val skel = hpm.skeleton
+		try {
+			val standY = hpm.userHeightFromConfig
+			tHead.position = Vector3(0f, standY, 0f)
+			tHead.setRotation(Quaternion.IDENTITY)
+
+			val lt = skel.legTweaks
+			assertFalse(skel.localizer.getEnabled(), "Test requires localizer disabled")
+			val initField = lt.javaClass.getDeclaredField("initialized").apply { isAccessible = true }
+			val floorField = lt.javaClass.getDeclaredField("floorLevel").apply { isAccessible = true }
+			initField.setBoolean(lt, true)
+			floorField.setFloat(lt, -0.35f)
+
+			val outcome = ContinuousMountingCalibrator.SolveOutcome(
+				valid = true,
+				standLocked = true,
+				qRawStand = Array(ContinuousMountingCalibrator.MAX_SLOTS) { Quaternion.IDENTITY },
+				hmdYawStandRad = 0.0,
+				phiRad = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS),
+				peakTiltDeg = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS) { 45.0 },
+				planarity = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS) { 0.99 },
+				confident = BooleanArray(ContinuousMountingCalibrator.MAX_SLOTS) { it < 9 },
+				connected = BooleanArray(ContinuousMountingCalibrator.MAX_SLOTS) { it < 9 },
+				walkFwdSamples = 0,
+				result = ContinuousMountingCalibrator.MountingResult(
+					appliedCount = 9,
+					totalCount = 9,
+					skippedParts = emptyList(),
+					summary = "ok",
+				),
+			)
+
+			// 1. ContinuousMountingCalibrator.applyOutcomeToSkeleton MUST preserve non-zero floorLevel
+			val autoMounted = ContinuousMountingCalibrator.applyOutcomeToSkeleton(outcome, skel, "UnitTest")
+			assertEquals(9, autoMounted, "Auto-Mount should apply to all 9 IMUs")
+			assertTrue(initField.getBoolean(lt), "Auto-Mount must NOT call legTweaks.resetFloorLevel()")
+			assertEquals(-0.35f, lt.floorLevel, 1e-6f, "Auto-Mount must preserve stale floorLevel")
+
+			// 2. PhysicsProportionsCalibrator.applyLastProposal(applyMounting = true) MUST reset floorLevel
+			val proposal = PhysicsProportionsCalibrator.CalibrationProposal(
+				ok = true,
+				message = "ok",
+				hmdHeightCm = standY * 100.0,
+				eyeHeightCm = standY * 100.0,
+				estimatedFullHeightCm = standY * 100.0 / PhysicsProportionsCalibrator.EYE_HEIGHT_TO_FULL_RATIO,
+				footSlideOldCm = 0.0,
+				footSlideNewCm = 0.0,
+				headTurnFrames = 40,
+				squatBendFrames = 40,
+				mountingAvailable = true,
+				mountingAppliedCount = 9,
+				mountingTotalCount = 9,
+				mountingSkippedParts = emptyList(),
+				mountingSummary = "ok",
+				armsSolved = false,
+				armFrames = 0,
+				armSphereRmsCm = 0.0,
+				armSummary = "",
+				floorMismatchDetected = false,
+				estimatedFloorOffsetCm = 0.0,
+				diffs = emptyList(),
+				proposedMeters = RAW_DEFAULT,
+			)
+			val cal = PhysicsProportionsCalibrator()
+			cal.finish(CalibResult(outcome, proposal))
+			assertTrue(cal.applyLastProposal(skel, applyMounting = true), "applyLastProposal(applyMounting=true) must succeed")
+			assertFalse(
+				initField.getBoolean(lt),
+				"PhysicsProportionsCalibrator.applyLastProposal(applyMounting=true) MUST reset legTweaks floor initialization",
+			)
+			skel.updatePose()
+			assertTrue(initField.getBoolean(lt), "LegTweaks must re-initialize floor on next pose tick")
+			assertEquals(
+				LegTweaks.FLOOR_CALIBRATION_OFFSET,
+				lt.floorLevel,
+				0.02f,
+				"Re-initialized floorLevel must snap from -0.35f back near 0.0f",
+			)
+
+			// 3. Direct applyLengths(..., hasMount = true) path (shared with FirstTimeSetupCalibrator)
+			initField.setBoolean(lt, true)
+			floorField.setFloat(lt, -0.35f)
+			PhysicsProportionsCalibrator.applyLengths(skel, proposal, hasMount = true)
+			assertFalse(initField.getBoolean(lt), "applyLengths(hasMount=true) MUST reset legTweaks floor initialization")
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 }

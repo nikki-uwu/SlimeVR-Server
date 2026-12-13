@@ -159,6 +159,19 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 		return job?.result != null
 	}
 
+	private fun complete(applied: CalibCommit, changed: Int) {
+		val pol = applied.polarity
+		manager.completeCalibration(
+			applied = applied,
+			changed = changed,
+			polarityO24Idx = pol?.o24Idx,
+			polarityQuarantinedMask = pol?.quarantinedMask ?: 0,
+			polarityEvaluatedMask = pol?.evaluatedMask ?: 0,
+			polarityRawSlotForCanonical = pol?.rawSlotForCanonical,
+			polarityRolesSwappedToCanonical = pol?.rolesSwappedToCanonical == true,
+		)
+	}
+
 	/** Consume a completed transfer at most once. Never wait, even if a task is being cancelled. */
 	fun poll() {
 		val request = job ?: return
@@ -180,15 +193,9 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 				Mode.MOUNTING -> {
 					val out = manager.mounting.apply(value.mount, s, manager.trackerPositionEstimator, request.swaps)
 					if (out.valid) {
-						val changed = binding!!.changedSlots()
-						manager.completeCalibration(
-							applied = CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma),
-							changed = changed,
-							polarityO24Idx = out.accelPolarityO24Idx,
-							polarityQuarantinedMask = out.accelPolarityQuarantinedMask,
-							polarityEvaluatedMask = out.accelPolarityEvaluatedMask,
-							polarityRawSlotForCanonical = out.rawSlotForCanonical,
-							polarityRolesSwappedToCanonical = out.rolesSwappedToCanonical,
+						complete(
+							CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma, CalibPolarityHandoff.fromOutcome(out)),
+							binding!!.changedSlots(),
 						)
 						binding = if (out.swapCandidates.isEmpty()) null else CalibBindings(s)
 					} else {
@@ -226,60 +233,23 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 				if (needPause) pause(true)
 				try {
 					val est = manager.trackerPositionEstimator
-					var applied: CalibCommit? = null
-					var polO24: IntArray? = null
-					var polQuarMask = 0
-					var polEvalMask = 0
-					var polRawSlot: IntArray? = null
-					var polSwapped = false
-					when (mode) {
-						Mode.SETUP -> {
-							applied = manager.firstTimeSetup.commit(s, est, mounts, swaps)
-							if (applied != null) {
-								polO24 = manager.firstTimeSetup.lastAppliedPolarityO24Idx
-								polQuarMask = manager.firstTimeSetup.lastAppliedPolarityQuarantinedMask
-								polEvalMask = manager.firstTimeSetup.lastAppliedPolarityEvaluatedMask
-								polRawSlot = manager.firstTimeSetup.lastAppliedPolarityRawSlotForCanonical
-								polSwapped = manager.firstTimeSetup.lastAppliedPolarityRolesSwapped
-							}
-						}
+					val applied = when (mode) {
+						Mode.SETUP -> manager.firstTimeSetup.commit(s, est, mounts, swaps)
 
-						Mode.PROPORTIONS -> {
-							applied = manager.proportions.commit(s, est, mounts, swaps == true)
-							if (applied != null) {
-								polO24 = manager.proportions.lastAppliedPolarityO24Idx
-								polQuarMask = manager.proportions.lastAppliedPolarityQuarantinedMask
-								polEvalMask = manager.proportions.lastAppliedPolarityEvaluatedMask
-								polRawSlot = manager.proportions.lastAppliedPolarityRawSlotForCanonical
-								polSwapped = manager.proportions.lastAppliedRolesSwapped
-							}
-						}
+						Mode.PROPORTIONS -> manager.proportions.commit(s, est, mounts, swaps == true)
 
 						Mode.MOUNTING -> {
 							val out = manager.mounting.applyLastOutcomeSwaps(s, est, swaps == true)
 							if (swaps == true && out != null && out.valid) {
-								polO24 = out.accelPolarityO24Idx
-								polQuarMask = out.accelPolarityQuarantinedMask
-								polEvalMask = out.accelPolarityEvaluatedMask
-								polRawSlot = out.rawSlotForCanonical
-								polSwapped = out.rolesSwappedToCanonical
-								applied = CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma)
-							} else if (swaps != true && out != null) {
-								binding = null
+								CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma, CalibPolarityHandoff.fromOutcome(out))
+							} else {
+								if (swaps != true && out != null) binding = null
+								null
 							}
 						}
 					}
 					if (applied != null) {
-						val changed = binding!!.changedSlots()
-						manager.completeCalibration(
-							applied = applied,
-							changed = changed,
-							polarityO24Idx = polO24,
-							polarityQuarantinedMask = polQuarMask,
-							polarityEvaluatedMask = polEvalMask,
-							polarityRawSlotForCanonical = polRawSlot,
-							polarityRolesSwappedToCanonical = polSwapped,
-						)
+						complete(applied, binding!!.changedSlots())
 						binding = null
 					}
 				} finally {

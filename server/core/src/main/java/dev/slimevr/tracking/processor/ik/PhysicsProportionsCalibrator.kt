@@ -95,6 +95,7 @@ class PhysicsProportionsCalibrator {
 			candidates = swapCandidates,
 			snrLr = swapSnrLr,
 			hasUnassigned = false,
+			lrConfident = swapLrConfident,
 		),
 		val accelPolarityQuarantinedMask: Int = 0,
 		val strapVerifiedMask: Int = 0,
@@ -226,8 +227,8 @@ class PhysicsProportionsCalibrator {
 				hpm.saveConfig()
 				server.configManager.saveConfig()
 			}
+			if (!s.localizer.getEnabled()) s.legTweaks.resetFloorLevel()
 			if (!hasMount) {
-				if (!s.localizer.getEnabled()) s.legTweaks.resetFloorLevel()
 				s.legTweaks.resetBuffer()
 				s.localizer.reset()
 			}
@@ -242,24 +243,13 @@ class PhysicsProportionsCalibrator {
 		private set
 
 	@Volatile
-	var lastAppliedRolesSwapped: Boolean = false
-		private set
+	private var lastPolarity = CalibPolarityHandoff()
 
-	@Volatile
-	var lastAppliedPolarityO24Idx: IntArray? = null
-		private set
-
-	@Volatile
-	var lastAppliedPolarityQuarantinedMask: Int = 0
-		private set
-
-	@Volatile
-	var lastAppliedPolarityEvaluatedMask: Int = 0
-		private set
-
-	@Volatile
-	var lastAppliedPolarityRawSlotForCanonical: IntArray? = null
-		private set
+	val lastAppliedRolesSwapped: Boolean get() = lastPolarity.rolesSwappedToCanonical
+	val lastAppliedPolarityO24Idx: IntArray? get() = lastPolarity.o24Idx
+	val lastAppliedPolarityQuarantinedMask: Int get() = lastPolarity.quarantinedMask
+	val lastAppliedPolarityEvaluatedMask: Int get() = lastPolarity.evaluatedMask
+	val lastAppliedPolarityRawSlotForCanonical: IntArray? get() = lastPolarity.rawSlotForCanonical
 
 	private val slots = arrayOfNulls<Tracker>(Mount.MAX_SLOTS)
 	internal var frames: IkCaptureBuffer? = null
@@ -335,14 +325,11 @@ class PhysicsProportionsCalibrator {
 		applyLengths(skeleton, p, mounted)
 		val warm = if (swapped) m.solvedStrapWarmStart else Mount.filterStrapWarmStartForUnswapped(m.solvedStrapWarmStart, m.rawSlotForCanonical)
 		if (est != null && mounted) Mount.mergeOtpeWarmStartFromOutcome(est, skeleton, m, warm, swapped, true)
-		lastAppliedRolesSwapped = swapped
-		lastAppliedPolarityO24Idx = m.accelPolarityO24Idx.copyOf()
-		lastAppliedPolarityQuarantinedMask = m.accelPolarityQuarantinedMask
-		lastAppliedPolarityEvaluatedMask = m.accelPolarityEvaluatedMask
-		lastAppliedPolarityRawSlotForCanonical = if (swapped) null else m.rawSlotForCanonical.copyOf()
+		val polarity = CalibPolarityHandoff.fromOutcome(m, swapped, if (swapped) null else m.rawSlotForCanonical)
+		lastPolarity = polarity
 		lastProposal = p.copy(solvedStrapWarmStart = warm, swapCandidates = emptyList(), swapDetected = false, swapCount = 0, defaultApplySwaps = false)
 		captureState = CaptureState.IDLE
-		return CalibCommit(mounted, swapped, m.solvedStrapGamma)
+		return CalibCommit(mounted, swapped, m.solvedStrapGamma, polarity)
 	}
 
 	fun snapshot(hpm: HumanPoseManager): CalibratorSnapshot {

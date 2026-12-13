@@ -41,6 +41,16 @@ object IkMath {
 	@JvmOverloads
 	fun quatToMat3(q: Quaternion, out: DoubleArray, off: Int = 0) = quatToMat3(q.x.toDouble(), q.y.toDouble(), q.z.toDouble(), q.w.toDouble(), out, off)
 
+	/** FloatArray convenience overload matching [quatToMat3] row-major layout (`x, y, z, w`). */
+	internal fun quatToMat3F(q: FloatArray, off: Int, out: DoubleArray, outOff: Int = 0) = quatToMat3(
+		q[off].toDouble(),
+		q[off + 1].toDouble(),
+		q[off + 2].toDouble(),
+		q[off + 3].toDouble(),
+		out,
+		outOff,
+	)
+
 	@JvmStatic
 	@JvmOverloads
 	fun quatToMat3(x: Double, y: Double, z: Double, w: Double, out: DoubleArray, off: Int = 0) {
@@ -793,7 +803,7 @@ object IkMath {
 		return out9
 	}
 
-	private fun choleskyFactorSpdInPlace(
+	internal fun choleskyFactorSpdInPlace(
 		n: Int,
 		a: DoubleArray,
 		l: DoubleArray,
@@ -1369,7 +1379,11 @@ object IkMath {
 
 	/** Human-readable pure-ASCII labels matching [OCTAHEDRAL_O24_MATS]. */
 	@JvmField
-	val OCTAHEDRAL_O24_LABELS: Array<String> = Array(O24_COUNT) { "" }
+	val OCTAHEDRAL_O24_LABELS: Array<String> = arrayOf(
+		"", "", "", "", "", "", "", "",
+		"", "", "", "", "", "", "", "",
+		"", "", "", "", "", "", "", "",
+	)
 
 	init {
 		val perms = arrayOf(

@@ -6,7 +6,34 @@ import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.udp.UDPDevice
 
-internal data class CalibCommit(val mounted: Boolean, val reassigned: Boolean, val gamma: DoubleArray?)
+internal data class CalibPolarityHandoff(
+	val o24Idx: IntArray? = null,
+	val quarantinedMask: Int = 0,
+	val evaluatedMask: Int = 0,
+	val rawSlotForCanonical: IntArray? = null,
+	val rolesSwappedToCanonical: Boolean = false,
+) {
+	companion object {
+		fun fromOutcome(
+			outcome: ContinuousMountingCalibrator.SolveOutcome,
+			rolesSwapped: Boolean = outcome.rolesSwappedToCanonical,
+			rawSlotForCanonical: IntArray? = outcome.rawSlotForCanonical,
+		) = CalibPolarityHandoff(
+			o24Idx = outcome.accelPolarityO24Idx.copyOf(),
+			quarantinedMask = outcome.accelPolarityQuarantinedMask,
+			evaluatedMask = outcome.accelPolarityEvaluatedMask,
+			rawSlotForCanonical = rawSlotForCanonical?.copyOf(),
+			rolesSwappedToCanonical = rolesSwapped,
+		)
+	}
+}
+
+internal data class CalibCommit(
+	val mounted: Boolean,
+	val reassigned: Boolean,
+	val gamma: DoubleArray?,
+	val polarity: CalibPolarityHandoff? = null,
+)
 
 /** Role changes are a complete permutation, never a sequence of guessed pair swaps. */
 internal object CalibRoles {

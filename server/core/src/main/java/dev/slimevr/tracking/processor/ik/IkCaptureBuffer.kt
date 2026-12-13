@@ -54,44 +54,72 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 	}
 
 	class Hand {
-		val present = BooleanArray(DEFAULT_MAX_FRAMES)
-		val position = FloatArray(DEFAULT_MAX_FRAMES * 3)
-		val rotated = BooleanArray(DEFAULT_MAX_FRAMES)
-		val rotation = FloatArray(DEFAULT_MAX_FRAMES * 4)
-		val needReset = BooleanArray(DEFAULT_MAX_FRAMES)
+		private var _present: BooleanArray? = null
+		private var _position: FloatArray? = null
+		private var _rotated: BooleanArray? = null
+		private var _rotation: FloatArray? = null
+		private var _needReset: BooleanArray? = null
+
+		val present: BooleanArray get() = _present ?: BooleanArray(DEFAULT_MAX_FRAMES).also { _present = it }
+		val position: FloatArray get() = _position ?: FloatArray(DEFAULT_MAX_FRAMES * 3).also { _position = it }
+		val rotated: BooleanArray get() = _rotated ?: BooleanArray(DEFAULT_MAX_FRAMES).also { _rotated = it }
+		val rotation: FloatArray get() = _rotation ?: FloatArray(DEFAULT_MAX_FRAMES * 4).also { _rotation = it }
+		val needReset: BooleanArray get() = _needReset ?: BooleanArray(DEFAULT_MAX_FRAMES) { true }.also { _needReset = it }
+
+		internal fun presentOrNull(): BooleanArray? = _present
+		internal fun positionOrNull(): FloatArray? = _position
+		internal fun rotatedOrNull(): BooleanArray? = _rotated
+		internal fun rotationOrNull(): FloatArray? = _rotation
+		internal fun needResetOrNull(): BooleanArray? = _needReset
 
 		fun move(from: Int, to: Int) {
-			present[to] = present[from]
-			rotated[to] = rotated[from]
-			needReset[to] = needReset[from]
-			position.copyInto(position, to * 3, from * 3, from * 3 + 3)
-			rotation.copyInto(rotation, to * 4, from * 4, from * 4 + 4)
+			_present?.let { it[to] = it[from] }
+			_rotated?.let { it[to] = it[from] }
+			_needReset?.let { it[to] = it[from] }
+			_position?.let { it.copyInto(it, to * 3, from * 3, from * 3 + 3) }
+			_rotation?.let { it.copyInto(it, to * 4, from * 4, from * 4 + 4) }
 		}
 
 		fun read(i: Int, tr: Tracker?, fromController: Boolean, now: Long) {
-			present[i] = false
-			rotated[i] = false
-			needReset[i] = true
-			if (tr == null || !tr.status.sendData || !tr.hasPosition) return
+			if (tr == null || !tr.status.sendData || !tr.hasPosition) {
+				_present?.set(i, false)
+				_rotated?.set(i, false)
+				_needReset?.set(i, true)
+				return
+			}
 			val stamp = tr.lastDataTickNs
-			if (stamp <= 0L || now - stamp > CAPTURE_AGE_NS) return
+			if (stamp <= 0L || now - stamp > CAPTURE_AGE_NS) {
+				_present?.set(i, false)
+				_rotated?.set(i, false)
+				_needReset?.set(i, true)
+				return
+			}
 			val p = tr.position
-			if (!IkMath.isFiniteVec3(p)) return
+			if (!IkMath.isFiniteVec3(p)) {
+				_present?.set(i, false)
+				_rotated?.set(i, false)
+				_needReset?.set(i, true)
+				return
+			}
 			present[i] = true
-			position[i * 3] = p.x
-			position[i * 3 + 1] = p.y
-			position[i * 3 + 2] = p.z
+			val pos = position
+			pos[i * 3] = p.x
+			pos[i * 3 + 1] = p.y
+			pos[i * 3 + 2] = p.z
 			needReset[i] = tr.needReset || !fromController
 			if (tr.hasRotation) {
 				val q = tr.getRotation()
 				if (IkMath.isFiniteNonZeroQuat(q)) {
 					rotated[i] = true
-					rotation[i * 4] = q.x
-					rotation[i * 4 + 1] = q.y
-					rotation[i * 4 + 2] = q.z
-					rotation[i * 4 + 3] = q.w
+					val rot = rotation
+					rot[i * 4] = q.x
+					rot[i * 4 + 1] = q.y
+					rot[i * 4 + 2] = q.z
+					rot[i * 4 + 3] = q.w
+					return
 				}
 			}
+			_rotated?.set(i, false)
 		}
 	}
 
@@ -354,8 +382,8 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 
 	fun input(mapping: IntArray?) = UnifiedCalibrationSolver.CaptureInput(
 		count, slots, t, hPos, hRot, valid, null, q, a,
-		left.present, left.position, left.rotated, left.rotation, left.needReset,
-		right.present, right.position, right.rotated, right.rotation, right.needReset,
+		left.presentOrNull(), left.positionOrNull(), left.rotatedOrNull(), left.rotationOrNull(), left.needResetOrNull(),
+		right.presentOrNull(), right.positionOrNull(), right.rotatedOrNull(), right.rotationOrNull(), right.needResetOrNull(),
 		arms, mapping, isImu, hasAcceleration,
 		priorPolarityO24Idx = priorPolarityO24Idx,
 		priorPolarityQuarantined = priorPolarityQuarantined,

@@ -383,48 +383,6 @@ internal object UnifiedCalibrationSolver {
 		return if (z >= 0.0) mag else -mag
 	}
 
-	internal fun buildKWorldOnMat3(
-		r: DoubleArray,
-		rOff: Int,
-		wx: Double,
-		wy: Double,
-		wz: Double,
-		ax: Double,
-		ay: Double,
-		az: Double,
-		out9: DoubleArray,
-		outOff: Int,
-	) {
-		// K_w = [alpha]_x + [omega]_x^2
-		val kw0 = -(wy * wy + wz * wz)
-		val kw1 = -az + wx * wy
-		val kw2 = ay + wx * wz
-		val kw3 = az + wx * wy
-		val kw4 = -(wx * wx + wz * wz)
-		val kw5 = -ax + wy * wz
-		val kw6 = -ay + wx * wz
-		val kw7 = ax + wy * wz
-		val kw8 = -(wx * wx + wy * wy)
-		val r0 = r[rOff + 0]
-		val r1 = r[rOff + 1]
-		val r2 = r[rOff + 2]
-		val r3 = r[rOff + 3]
-		val r4 = r[rOff + 4]
-		val r5 = r[rOff + 5]
-		val r6 = r[rOff + 6]
-		val r7 = r[rOff + 7]
-		val r8 = r[rOff + 8]
-		out9[outOff + 0] = kw0 * r0 + kw1 * r3 + kw2 * r6
-		out9[outOff + 1] = kw0 * r1 + kw1 * r4 + kw2 * r7
-		out9[outOff + 2] = kw0 * r2 + kw1 * r5 + kw2 * r8
-		out9[outOff + 3] = kw3 * r0 + kw4 * r3 + kw5 * r6
-		out9[outOff + 4] = kw3 * r1 + kw4 * r4 + kw5 * r7
-		out9[outOff + 5] = kw3 * r2 + kw4 * r5 + kw5 * r8
-		out9[outOff + 6] = kw6 * r0 + kw7 * r3 + kw8 * r6
-		out9[outOff + 7] = kw6 * r1 + kw7 * r4 + kw8 * r7
-		out9[outOff + 8] = kw6 * r2 + kw7 * r5 + kw8 * r8
-	}
-
 	internal fun rollingMeanSame(src: DoubleArray, win: Int, out: DoubleArray, n: Int = src.size, psum: DoubleArray = DoubleArray(n + 1)) {
 		if (n == 0) return
 		val w = max(1, win)
@@ -444,188 +402,6 @@ internal object UnifiedCalibrationSolver {
 		val tmp = src.copyOf()
 		IkMath.sortInPlace(tmp, tmp.size)
 		return IkMath.percentileSorted(tmp, tmp.size, pct)
-	}
-
-	internal fun zeroPhaseFilterChunks(
-		x: DoubleArray,
-		n: Int,
-		d: Int,
-		t: DoubleArray,
-		valid: BooleanArray,
-		tauS: Double,
-		scratch: ZpFilterScratch,
-		out: DoubleArray,
-		chunkIn: DoubleArray,
-		chunkOut: DoubleArray,
-		chunkT: DoubleArray,
-		pacer: CooperativePacer?,
-	) {
-		if (x !== out) System.arraycopy(x, 0, out, 0, n * d)
-		var i = 0
-		while (i < n) {
-			if (!valid[i]) {
-				i++
-				continue
-			}
-			var j = i
-			while (j < n && valid[j]) j++
-			val len = j - i
-			if (len >= 12) {
-				System.arraycopy(t, i, chunkT, 0, len)
-				System.arraycopy(x, i * d, chunkIn, 0, len * d)
-				if (!DspFilters.zpFiltFiltExact(
-						x = chunkIn,
-						n = len,
-						d = d,
-						t = chunkT,
-						tauS = tauS,
-						zeta = 0.7071067811865476,
-						gapResetS = GAP_RESET_S,
-						out = chunkOut,
-						scratch = scratch,
-						pacer = pacer,
-					)
-				) {
-					throw java.util.concurrent.CancellationException()
-				}
-				System.arraycopy(chunkOut, 0, out, i * d, len * d)
-			}
-			i = j
-		}
-	}
-
-	// Central differences inside a run, one-sided at its two ends. A singleton
-	// contributes no derivative. Never cross an invalid sample to find a neighbor.
-	private inline fun differentiate(n: Int, valid: BooleanArray, dt: Double, emit: (Int, Int, Int, Double) -> Unit) {
-		val rate = 1.0 / dt
-		for (i in 0 until n) {
-			if (!valid[i]) continue
-			val left = if (i > 0 && valid[i - 1]) i - 1 else i
-			val right = if (i + 1 < n && valid[i + 1]) i + 1 else i
-			if (right > left) emit(i, left, right, rate / (right - left))
-		}
-	}
-
-	internal fun omegaWorldFromQuats(q: DoubleArray, n: Int, dt: Double, out: DoubleArray, valid: BooleanArray) {
-		out.fill(0.0, 0, n * 3)
-		val a = DoubleArray(9)
-		val b = DoubleArray(9)
-		val rotation = DoubleArray(9)
-		val vector = DoubleArray(3)
-		differentiate(n, valid, dt) { i, left, right, scale ->
-			val l = left * 4
-			val r = right * 4
-			IkMath.quatToMat3(q[l], q[l + 1], q[l + 2], q[l + 3], a, 0)
-			IkMath.quatToMat3(q[r], q[r + 1], q[r + 2], q[r + 3], b, 0)
-			IkMath.mat3MulTransB(b, 0, a, 0, rotation, 0)
-			IkMath.so3Log(rotation, 0, vector, 0)
-			for (j in 0..2) out[3 * i + j] = vector[j] * scale
-		}
-	}
-
-	internal fun uniformGrad(src: DoubleArray, n: Int, d: Int, dt: Double, out: DoubleArray, valid: BooleanArray) {
-		out.fill(0.0, 0, n * d)
-		differentiate(n, valid, dt) { i, left, right, scale ->
-			for (j in 0 until d) out[i * d + j] = (src[right * d + j] - src[left * d + j]) * scale
-		}
-	}
-
-	// -----------------------------------------------------------------------
-	// O(M) Thomas Tridiagonal VarPro foot-anchor elimination
-	// -----------------------------------------------------------------------
-
-	internal class TridiagVarPro(
-		val m: Int,
-		val lam: DoubleArray,
-		val sqrtLam: DoubleArray,
-		val kap: DoubleArray,
-		val sqrtKap: DoubleArray,
-		val off: DoubleArray,
-		val invD: DoubleArray,
-		val cp: DoubleArray,
-	) {
-		fun solveXZ(px: DoubleArray, pz: DoubleArray, cxOut: DoubleArray, czOut: DoubleArray, yxWork: DoubleArray, yzWork: DoubleArray) {
-			if (m <= 0) return
-			if (m == 1) {
-				cxOut[0] = px[0]
-				czOut[0] = pz[0]
-				return
-			}
-			yxWork[0] = lam[0] * px[0] * invD[0]
-			yzWork[0] = lam[0] * pz[0] * invD[0]
-			for (i in 1 until m) {
-				val o = off[i - 1]
-				val id = invD[i]
-				yxWork[i] = (lam[i] * px[i] - o * yxWork[i - 1]) * id
-				yzWork[i] = (lam[i] * pz[i] - o * yzWork[i - 1]) * id
-			}
-			cxOut[m - 1] = yxWork[m - 1]
-			czOut[m - 1] = yzWork[m - 1]
-			for (i in m - 2 downTo 0) {
-				val cpi = cp[i]
-				cxOut[i] = yxWork[i] - cpi * cxOut[i + 1]
-				czOut[i] = yzWork[i] - cpi * czOut[i + 1]
-			}
-		}
-
-		fun evalCostXZ(px: DoubleArray, pz: DoubleArray, cx: DoubleArray, cz: DoubleArray, yx: DoubleArray, yz: DoubleArray): Double {
-			if (m <= 0) return 0.0
-			solveXZ(px, pz, cx, cz, yx, yz)
-			var cost = 0.0
-			var totW = 1e-9
-			for (i in 0 until m) {
-				val dx = px[i] - cx[i]
-				val dz = pz[i] - cz[i]
-				val li = lam[i]
-				cost += li * (dx * dx + dz * dz)
-				totW += li
-			}
-			for (i in 0 until m - 1) {
-				val dx = cx[i + 1] - cx[i]
-				val dz = cz[i + 1] - cz[i]
-				cost += kap[i] * (dx * dx + dz * dz)
-			}
-			return cost / totW
-		}
-
-		companion object {
-			fun factor(lamIn: DoubleArray, kapIn: DoubleArray): TridiagVarPro {
-				val m = lamIn.size
-				val lam = DoubleArray(m) { max(0.0, lamIn[it]) }
-				val sqrtLam = DoubleArray(m) { sqrt(lam[it]) }
-				val kapLen = max(0, m - 1)
-				val kap = DoubleArray(kapLen) { max(1e-9, kapIn[it]) }
-				val sqrtKap = DoubleArray(kapLen) { sqrt(kap[it]) }
-				if (m <= 1) {
-					return TridiagVarPro(
-						m = m,
-						lam = lam,
-						sqrtLam = sqrtLam,
-						kap = kap,
-						sqrtKap = sqrtKap,
-						off = DoubleArray(0),
-						invD = DoubleArray(m) { 1.0 },
-						cp = DoubleArray(0),
-					)
-				}
-				val d = DoubleArray(m) { lam[it] + 1e-9 }
-				for (i in 0 until m - 1) {
-					d[i] += kap[i]
-					d[i + 1] += kap[i]
-				}
-				val off = DoubleArray(m - 1) { -kap[it] }
-				val invD = DoubleArray(m)
-				val cp = DoubleArray(m - 1)
-				invD[0] = 1.0 / d[0]
-				cp[0] = off[0] * invD[0]
-				for (i in 1 until m) {
-					val denom = d[i] - off[i - 1] * cp[i - 1]
-					invD[i] = 1.0 / max(denom, 1e-12)
-					if (i < m - 1) cp[i] = off[i] * invD[i]
-				}
-				return TridiagVarPro(m, lam, sqrtLam, kap, sqrtKap, off, invD, cp)
-			}
-		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -667,22 +443,16 @@ internal object UnifiedCalibrationSolver {
 		val priorPolarityQuarantined: BooleanArray = BooleanArray(MAX_BODY_SLOTS),
 	) {
 		fun release() {
-			for (k in 0 until MAX_BODY_SLOTS) {
-				qFilt[k] = null
-				aFilt[k] = null
-				wFilt[k] = null
-				alphaFilt[k] = null
-				imuOk[k] = null
-				accelOk[k] = null
-			}
-			ctrlPos[0] = null
-			ctrlPos[1] = null
-			ctrlAcc[0] = null
-			ctrlAcc[1] = null
-			ctrlRot[0] = null
-			ctrlRot[1] = null
-			ctrlNeedReset[0] = null
-			ctrlNeedReset[1] = null
+			qFilt.fill(null)
+			aFilt.fill(null)
+			wFilt.fill(null)
+			alphaFilt.fill(null)
+			imuOk.fill(null)
+			accelOk.fill(null)
+			ctrlPos.fill(null)
+			ctrlAcc.fill(null)
+			ctrlRot.fill(null)
+			ctrlNeedReset.fill(null)
 		}
 	}
 
@@ -731,6 +501,18 @@ internal object UnifiedCalibrationSolver {
 	// Public Entry Point
 	// -----------------------------------------------------------------------
 
+	private class PostSwapPolarityMasks(
+		val quarantinedMask: Int,
+		val faultMask: Int,
+		val evaluatedMask: Int,
+	)
+
+	private class AssembledSolveOutput(
+		val result: SolveResult,
+		val rSensorToBone: Array<DoubleArray>,
+		val mountConfident: BooleanArray,
+	)
+
 	private fun buildFallbackResult(config: SolveConfig, kSlots: Int, msg: String): SolveResult {
 		val bones = DoubleArray(NUM_BONES) { finiteBone(config.initialBoneLengthsM, it, 0.1) }
 		val eye = bones[BONE_NECK] +
@@ -741,63 +523,165 @@ internal object UnifiedCalibrationSolver {
 			bones[BONE_UPPER_LEG] +
 			bones[BONE_LOWER_LEG]
 		return SolveResult(
-			solved = false,
-			message = msg,
-			boneLengthsM = bones,
-			boneSigmaM = DoubleArray(NUM_BONES) { 0.10 },
-			boneGamma = DoubleArray(NUM_BONES),
-			eyeHeightM = eye,
-			eyeHeightSigmaM = 0.25,
-			eyeHeightGamma = 0.0,
-			estimatedFullHeightM = eye / EYE_TO_FULL_RATIO,
-			hmdStandYM = eye,
-			yFloorM = config.yFloorHintM,
-			yFloorSigmaM = 0.70,
-			zFloor = 0.0,
-			floorMismatchDetected = false,
-			footSlideOldCm = 0.0,
-			footSlideNewCm = 0.0,
-			floorBranch = "fallback",
-			w6t = 0.70,
-			standLocked = false,
-			standRefIdx = 0,
-			worldYawStandRad = 0.0,
+			solved = false, message = msg,
+			boneLengthsM = bones, boneSigmaM = DoubleArray(NUM_BONES) { 0.10 }, boneGamma = DoubleArray(NUM_BONES),
+			eyeHeightM = eye, eyeHeightSigmaM = 0.25, eyeHeightGamma = 0.0,
+			estimatedFullHeightM = eye / EYE_TO_FULL_RATIO, hmdStandYM = eye,
+			yFloorM = config.yFloorHintM, yFloorSigmaM = 0.70, zFloor = 0.0, floorMismatchDetected = false,
+			footSlideOldCm = 0.0, footSlideNewCm = 0.0, floorBranch = "fallback", w6t = 0.70,
+			standLocked = false, standRefIdx = 0, worldYawStandRad = 0.0,
 			qRawStandEff = Array(MAX_BODY_SLOTS) { Quaternion.IDENTITY },
 			rSensorToBone = Array(MAX_BODY_SLOTS) { IkMath.identityMat3() },
-			alphaRad = DoubleArray(MAX_BODY_SLOTS),
-			phiWorldRad = DoubleArray(MAX_BODY_SLOTS),
-			stanceDyRad = DoubleArray(MAX_BODY_SLOTS),
-			slouchXZRad = DoubleArray(MAX_BODY_SLOTS * 2),
-			endDriftRad = DoubleArray(MAX_BODY_SLOTS),
-			mountSigmaDeg = DoubleArray(MAX_BODY_SLOTS) { 180.0 },
-			mountGamma = DoubleArray(MAX_BODY_SLOTS),
-			mountConfident = BooleanArray(MAX_BODY_SLOTS),
-			connected = BooleanArray(MAX_BODY_SLOTS),
-			peakTiltDeg = DoubleArray(MAX_BODY_SLOTS),
-			planarity = DoubleArray(MAX_BODY_SLOTS),
-			walkFwdSamples = 0,
-			armsSolved = false,
-			armFrames = 0,
-			armRmsCm = 0.0,
-			armSummary = "No arm data",
-			headTurnFrames = 0,
-			squatBendFrames = 0,
-			strapWarmStart = null,
-			strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
-			accelPolarityO24Idx = IntArray(MAX_BODY_SLOTS),
-			accelPolarityQuarantinedMask = 0,
-			accelPolarityFaults = emptyList(),
-			predictedSlots = IntArray(kSlots) { -1 },
-			swapCandidates = emptyList(),
-			swapSnrLr = 0.0,
-			swapLrConfident = false,
-			armSidesKnown = false,
-			swapBayesLogFactor = 0.0,
-			chi2PerDof = 0.0,
-			lmIterations = 0,
+			alphaRad = DoubleArray(MAX_BODY_SLOTS), phiWorldRad = DoubleArray(MAX_BODY_SLOTS),
+			stanceDyRad = DoubleArray(MAX_BODY_SLOTS), slouchXZRad = DoubleArray(MAX_BODY_SLOTS * 2),
+			endDriftRad = DoubleArray(MAX_BODY_SLOTS), mountSigmaDeg = DoubleArray(MAX_BODY_SLOTS) { 180.0 },
+			mountGamma = DoubleArray(MAX_BODY_SLOTS), mountConfident = BooleanArray(MAX_BODY_SLOTS),
+			connected = BooleanArray(MAX_BODY_SLOTS), peakTiltDeg = DoubleArray(MAX_BODY_SLOTS),
+			planarity = DoubleArray(MAX_BODY_SLOTS), walkFwdSamples = 0,
+			armsSolved = false, armFrames = 0, armRmsCm = 0.0, armSummary = "No arm data",
+			headTurnFrames = 0, squatBendFrames = 0,
+			strapWarmStart = null, strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS),
+			accelPolarityO24Idx = IntArray(MAX_BODY_SLOTS), accelPolarityQuarantinedMask = 0,
+			accelPolarityFaults = emptyList(), predictedSlots = IntArray(kSlots) { -1 },
+			swapCandidates = emptyList(), swapSnrLr = 0.0, swapLrConfident = false,
+			armSidesKnown = false, swapBayesLogFactor = 0.0, chi2PerDof = 0.0, lmIterations = 0,
 			rawSlotForCanonical = IntArray(MAX_BODY_SLOTS) { -1 },
-			accelPolarityFaultMask = 0,
-			accelPolarityEvaluatedMask = 0,
+			accelPolarityFaultMask = 0, accelPolarityEvaluatedMask = 0,
+		)
+	}
+
+	private fun buildPostSwapPolarityMasks(activeSlots: IntArray, pol: PolarityReport): PostSwapPolarityMasks {
+		var quarantinedMask = 0
+		var faultMask = 0
+		var evaluatedMask = 0
+		for (k in activeSlots) {
+			val bit = 1 shl k
+			if (pol.quarantinedForSolver[k]) {
+				quarantinedMask = quarantinedMask or bit
+				faultMask = faultMask or bit
+			} else if (pol.o24Idx[k] != IkMath.O24_IDX_IDENTITY) {
+				faultMask = faultMask or bit
+			}
+			if (pol.evaluatedForSlot[k]) {
+				evaluatedMask = evaluatedMask or bit
+			}
+		}
+		return PostSwapPolarityMasks(quarantinedMask, faultMask, evaluatedMask)
+	}
+
+	private fun assembleMountAndSolveResult(
+		kSlots: Int,
+		activeSlots: IntArray,
+		rawIdxForSlot: IntArray,
+		stand: StandAnchorResult,
+		coresets: ChainCoresets,
+		roleCheck: RoleCheckResult,
+		pol: PolarityReport,
+		polMasks: PostSwapPolarityMasks,
+		mapOut: MapSolveOutput,
+		fixedBoneLengths: Boolean,
+		torsoYawTravelDeg: Double,
+	): AssembledSolveOutput {
+		val connected = BooleanArray(MAX_BODY_SLOTS)
+		val rSensorToBone = Array(MAX_BODY_SLOTS) { IkMath.identityMat3() }
+		val qRawStandEff = Array(MAX_BODY_SLOTS) { Quaternion.IDENTITY }
+		val alphaRad = DoubleArray(MAX_BODY_SLOTS)
+		val mountConfident = BooleanArray(MAX_BODY_SLOTS)
+		val rStandEff9 = DoubleArray(9)
+		for (k in activeSlots) {
+			connected[k] = true
+			alphaRad[k] = computeStandCanonicalMount(
+				stand.rRaw0[k],
+				mapOut.psiBody0,
+				mapOut.phiWorld[k],
+				mapOut.stanceDy[k],
+				mapOut.slouchXZ[k * 2 + 0],
+				mapOut.slouchXZ[k * 2 + 1],
+				rSensorToBone[k],
+				rStandEff9,
+			)
+			qRawStandEff[k] = IkMath.mat3ToQuat(rStandEff9, 0)
+			val gammaK = mapOut.mountGamma[k]
+			val sigmaDegK = mapOut.mountSigmaDeg[k]
+			mountConfident[k] = gammaK.isFinite() &&
+				sigmaDegK.isFinite() &&
+				gammaK >= 0.35 &&
+				sigmaDegK >= 0.0 &&
+				sigmaDegK <= 20.0
+		}
+		val armGammaMin = min(mapOut.bonesGamma13[BONE_UPPER_ARM], mapOut.bonesGamma13[BONE_LOWER_ARM])
+		val armsSolved = coresets.arms.isNotEmpty() &&
+			(fixedBoneLengths || armGammaMin >= 0.25) &&
+			mapOut.armRmsCm <= 5.0 &&
+			mapOut.armBentElbowOk
+		val zFloorRaw = abs(mapOut.rawFloorOffsetM) / max(mapOut.yFloorRawSigmaM, 1e-4)
+		val floorMismatch = abs(mapOut.rawFloorOffsetM) >= 0.05 && zFloorRaw >= 2.5
+		val predictedSlots = IntArray(kSlots) { -1 }
+		val rawSlotForCanonical = IntArray(MAX_BODY_SLOTS) { -1 }
+		for (canSlot in activeSlots) {
+			val origRaw = rawIdxForSlot[canSlot]
+			if (origRaw in 0 until kSlots) {
+				predictedSlots[origRaw] = canSlot
+				rawSlotForCanonical[canSlot] = origRaw
+			}
+		}
+		val armSummary = when {
+			armsSolved -> "Arms solved (${coresets.arms.size} side(s), RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
+			coresets.arms.isEmpty() -> "No active arm controllers"
+			else -> "Arm motion insufficient for confident length solve (RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
+		}
+		val solveRes = SolveResult(
+			solved = true, message = "Unified SysID converged (${mapOut.lmIterations} LM iters, branch=${mapOut.floorBranch})",
+			boneLengthsM = mapOut.bones13, boneSigmaM = mapOut.bonesSigma13, boneGamma = mapOut.bonesGamma13,
+			eyeHeightM = mapOut.eyeHeightM, eyeHeightSigmaM = mapOut.eyeHeightSigmaM, eyeHeightGamma = mapOut.eyeHeightGamma,
+			estimatedFullHeightM = mapOut.eyeHeightM / EYE_TO_FULL_RATIO, hmdStandYM = stand.yStandHmd,
+			yFloorM = mapOut.yFloorM, yFloorSigmaM = mapOut.yFloorSigmaM, zFloor = mapOut.zFloor,
+			floorMismatchDetected = floorMismatch, footSlideOldCm = mapOut.footSlideOldCm, footSlideNewCm = mapOut.footSlideNewCm,
+			floorBranch = mapOut.floorBranch, w6t = mapOut.w6t,
+			standLocked = true, standRefIdx = stand.i0, worldYawStandRad = mapOut.psiBody0,
+			qRawStandEff = qRawStandEff, rSensorToBone = rSensorToBone, alphaRad = alphaRad,
+			phiWorldRad = mapOut.phiWorld, stanceDyRad = mapOut.stanceDy, slouchXZRad = mapOut.slouchXZ,
+			endDriftRad = mapOut.endDrift, mountSigmaDeg = mapOut.mountSigmaDeg, mountGamma = mapOut.mountGamma,
+			mountConfident = mountConfident, connected = connected,
+			peakTiltDeg = coresets.peakTiltDeg, planarity = coresets.planarity, walkFwdSamples = coresets.walkFwdSamples,
+			armsSolved = armsSolved, armFrames = coresets.totalArmFrames, armRmsCm = mapOut.armRmsCm, armSummary = armSummary,
+			headTurnFrames = coresets.headTurnFrames, squatBendFrames = coresets.squatBendFrames,
+			strapWarmStart = mapOut.strapWarmStart, strapGamma = mapOut.strapGamma,
+			accelPolarityO24Idx = pol.o24Idx, accelPolarityQuarantinedMask = polMasks.quarantinedMask,
+			accelPolarityFaults = pol.faults, predictedSlots = predictedSlots,
+			swapCandidates = roleCheck.swapCandidates, swapSnrLr = roleCheck.snrLr, swapLrConfident = roleCheck.lrConfident,
+			armSidesKnown = roleCheck.armKnown, swapBayesLogFactor = roleCheck.margin,
+			chi2PerDof = mapOut.chi2PerDof, lmIterations = mapOut.lmIterations,
+			rawFloorOffsetM = mapOut.rawFloorOffsetM, rawSlotForCanonical = rawSlotForCanonical,
+			accelPolarityFaultMask = polMasks.faultMask, accelPolarityEvaluatedMask = polMasks.evaluatedMask,
+			torsoYawTravelDeg = torsoYawTravelDeg,
+		)
+		return AssembledSolveOutput(solveRes, rSensorToBone, mountConfident)
+	}
+
+	private fun runRoleVerificationScoped(
+		proc: PreprocessedStream,
+		stand: StandAnchorResult,
+		quarantined: BooleanArray,
+		enable: Boolean,
+		blindMode: Boolean,
+	): RoleCheckResult {
+		if (!enable || proc.activeSlots.size < 4) {
+			val idMap = IntArray(MAX_BODY_SLOTS) { -1 }
+			for (k in proc.activeSlots) idMap[k] = k
+			return RoleCheckResult(false, idMap, 0.0, 0.0, emptyList())
+		}
+		// Memory Barrier #1: scope ~10.1 MiB RoleScratch inside this helper so it is
+		// 100% unreachable and GC-eligible before Stage 2 buildChainCoresets allocates.
+		val roleWork = RoleScratch(proc.n)
+		return verifyAndReassignRoles(
+			proc = proc,
+			stand = stand,
+			quarantined = quarantined,
+			blindMode = blindMode,
+			pacer = null,
+			work = roleWork,
+			enable = true,
 		)
 	}
 
@@ -830,18 +714,20 @@ internal object UnifiedCalibrationSolver {
 			val pol = detectAndHandleAccelPolarity(proc, mode = config.polarityMode)
 
 			// Stage 1A: Floor-invariant stand anchor t_0 (or external StandLock passthrough)
-			val work = RoleScratch(proc.n)
-			val stand = selectStandAnchor(proc, config.standAnchor, work)
+			var stand = selectStandAnchor(
+				proc = proc,
+				standAnchor = config.standAnchor,
+				work = StandAnchorScratch(proc.n),
+				useAllSlotsForCore = config.blindUnassignedMode,
+			)
 
 			// Stage 1B: Centered Bayes-factor role verification + forearm-sphere constancy
-			val roleCheck = verifyAndReassignRoles(
+			val roleCheck = runRoleVerificationScoped(
 				proc = proc,
 				stand = stand,
 				quarantined = pol.quarantinedForSolver,
 				enable = config.enableRoleVerification,
-				work = work,
 				blindMode = config.blindUnassignedMode,
-				pacer = null,
 			)
 			if (config.blindUnassignedMode && !roleCheck.identified) {
 				return SolveWithStrapFitOutcome(
@@ -852,6 +738,10 @@ internal object UnifiedCalibrationSolver {
 			}
 			if (roleCheck.swapped) {
 				applyRolePermutationInPlace(proc, stand, pol, roleCheck.permToCanonical)
+				if (config.standAnchor == null) {
+					// Re-anchor stand on now-canonical core slots (0..6) for exact permutation invariance.
+					stand = selectStandAnchor(proc, null, StandAnchorScratch(proc.n), useAllSlotsForCore = false)
+				}
 			}
 
 			// Stage 2: Independent per-chain pose-space FPS coresets ("white balls on water")
@@ -878,32 +768,14 @@ internal object UnifiedCalibrationSolver {
 				resolveArmWristTargets(coresets, s1Init, config)
 			}
 
-			// Remap polarity masks to post-swap canonical slots:
-			// - postQuarantinedMask: strictly uncompensated/unresolvable slots excluded from solver/straps
-			// - postFaultMask: diagnostic mask of all slots with detected polarity fault (compensated or quarantined)
-			// - postEvaluatedMask: slots evaluated with sufficient accel excitation in Stage 0B
-			var postQuarantinedMask = 0
-			var postFaultMask = 0
-			var postEvaluatedMask = 0
-			for (k in activeSlots) {
-				val bit = 1 shl k
-				if (pol.quarantinedForSolver[k]) {
-					postQuarantinedMask = postQuarantinedMask or bit
-					postFaultMask = postFaultMask or bit
-				} else if (pol.o24Idx[k] != IkMath.O24_IDX_IDENTITY) {
-					postFaultMask = postFaultMask or bit
-				}
-				if (pol.evaluatedForSlot[k]) {
-					postEvaluatedMask = postEvaluatedMask or bit
-				}
-			}
+			val polMasks = buildPostSwapPolarityMasks(activeSlots, pol)
 
 			// Prior rows belong to old *roles*, not the discovery order of a capture.
 			// Exclude moved and quarantined endpoints before the fit, not only
 			// during verification. Missing rows use the anatomical cold prior.
 			val oldRoles = roleCheck.permToCanonical
-			val fitConfig = if (config.uNomPriors != null && (roleCheck.swapped || postQuarantinedMask != 0)) {
-				val keep = ContinuousMountingCalibrator.buildAllowKeepMask(oldRoles, postQuarantinedMask)
+			val fitConfig = if (config.uNomPriors != null && (roleCheck.swapped || polMasks.quarantinedMask != 0)) {
+				val keep = ContinuousMountingCalibrator.buildAllowKeepMask(oldRoles, polMasks.quarantinedMask)
 				val prior = config.uNomPriors.copyOf()
 				for (e in keep.indices) if (!keep[e] && e < prior.size) prior[e] = DoubleArray(0)
 				config.copy(uNomPriors = prior)
@@ -917,7 +789,7 @@ internal object UnifiedCalibrationSolver {
 				slotIsImu = slotIsImu,
 				slotHasAccel = slotHasAccel,
 				quarantined = pol.quarantinedForSolver,
-				quarantinedMask = postQuarantinedMask,
+				quarantinedMask = polMasks.quarantinedMask,
 				durSec = durSec,
 				tStartSec = tStartSec,
 				tEndSec = tEndSec,
@@ -929,123 +801,17 @@ internal object UnifiedCalibrationSolver {
 				torsoYawTravelDeg = torsoYawTravelDeg,
 			)
 			val mapOut = mapBundle.mapOut
-
-			// Assemble exact SO(3) mounting matrices and StandLock-compatible qRawStandEff / alphaRad
-			val connected = BooleanArray(MAX_BODY_SLOTS)
-			val rSensorToBone = Array(MAX_BODY_SLOTS) { IkMath.identityMat3() }
-			val qRawStandEff = Array(MAX_BODY_SLOTS) { Quaternion.IDENTITY }
-			val alphaRad = DoubleArray(MAX_BODY_SLOTS)
-			val mountConfident = BooleanArray(MAX_BODY_SLOTS)
-			val rStandEff9 = DoubleArray(9)
-			for (k in activeSlots) {
-				connected[k] = true
-				alphaRad[k] = computeStandCanonicalMount(
-					rRaw0 = stand.rRaw0[k],
-					psiBody0 = mapOut.psiBody0,
-					phiWorld = mapOut.phiWorld[k],
-					stanceDy = mapOut.stanceDy[k],
-					slouchDx = mapOut.slouchXZ[k * 2 + 0],
-					slouchDz = mapOut.slouchXZ[k * 2 + 1],
-					outRSensorToBone9 = rSensorToBone[k],
-					outRRawStandEff9 = rStandEff9,
-				)
-				qRawStandEff[k] = IkMath.mat3ToQuat(rStandEff9, 0)
-				val gammaK = mapOut.mountGamma[k]
-				val sigmaDegK = mapOut.mountSigmaDeg[k]
-				mountConfident[k] = connected[k] &&
-					gammaK.isFinite() &&
-					sigmaDegK.isFinite() &&
-					gammaK >= 0.35 &&
-					sigmaDegK >= 0.0 &&
-					sigmaDegK <= 20.0
-			}
-
-			val armGammaMin = min(mapOut.bonesGamma13[BONE_UPPER_ARM], mapOut.bonesGamma13[BONE_LOWER_ARM])
-			val armsSolved = coresets.arms.isNotEmpty() &&
-				(if (config.fixedBoneLengths) true else armGammaMin >= 0.25) &&
-				mapOut.armRmsCm <= 5.0 &&
-				mapOut.armBentElbowOk
-			val zFloorRaw = abs(mapOut.rawFloorOffsetM) / max(mapOut.yFloorRawSigmaM, 1e-4)
-			val floorMismatch = abs(mapOut.rawFloorOffsetM) >= 0.05 && zFloorRaw >= 2.5
-
-			// Map raw input tracker index <-> predicted canonical slot
-			val predictedSlots = IntArray(input.kSlots) { -1 }
-			val rawSlotForCanonical = IntArray(MAX_BODY_SLOTS) { -1 }
-			for (canSlot in activeSlots) {
-				val origRaw = rawIdxForSlot[canSlot]
-				if (origRaw in 0 until input.kSlots) {
-					predictedSlots[origRaw] = canSlot
-					rawSlotForCanonical[canSlot] = origRaw
-				}
-			}
-			val lrSnr = roleCheck.snrLr
-			val armSummary = if (armsSolved) {
-				"Arms solved (${coresets.arms.size} side(s), RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
-			} else if (coresets.arms.isEmpty()) {
-				"No active arm controllers"
-			} else {
-				"Arm motion insufficient for confident length solve (RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
-			}
-
-			val solveRes = SolveResult(
-				solved = true,
-				message = "Unified SysID converged (${mapOut.lmIterations} LM iters, branch=${mapOut.floorBranch})",
-				boneLengthsM = mapOut.bones13,
-				boneSigmaM = mapOut.bonesSigma13,
-				boneGamma = mapOut.bonesGamma13,
-				eyeHeightM = mapOut.eyeHeightM,
-				eyeHeightSigmaM = mapOut.eyeHeightSigmaM,
-				eyeHeightGamma = mapOut.eyeHeightGamma,
-				estimatedFullHeightM = mapOut.eyeHeightM / EYE_TO_FULL_RATIO,
-				hmdStandYM = stand.yStandHmd,
-				yFloorM = mapOut.yFloorM,
-				yFloorSigmaM = mapOut.yFloorSigmaM,
-				zFloor = mapOut.zFloor,
-				floorMismatchDetected = floorMismatch,
-				footSlideOldCm = mapOut.footSlideOldCm,
-				footSlideNewCm = mapOut.footSlideNewCm,
-				floorBranch = mapOut.floorBranch,
-				w6t = mapOut.w6t,
-				standLocked = true,
-				standRefIdx = stand.i0,
-				worldYawStandRad = mapOut.psiBody0,
-				qRawStandEff = qRawStandEff,
-				rSensorToBone = rSensorToBone,
-				alphaRad = alphaRad,
-				phiWorldRad = mapOut.phiWorld,
-				stanceDyRad = mapOut.stanceDy,
-				slouchXZRad = mapOut.slouchXZ,
-				endDriftRad = mapOut.endDrift,
-				mountSigmaDeg = mapOut.mountSigmaDeg,
-				mountGamma = mapOut.mountGamma,
-				mountConfident = mountConfident,
-				connected = connected,
-				peakTiltDeg = coresets.peakTiltDeg,
-				planarity = coresets.planarity,
-				walkFwdSamples = coresets.walkFwdSamples,
-				armsSolved = armsSolved,
-				armFrames = coresets.totalArmFrames,
-				armRmsCm = mapOut.armRmsCm,
-				armSummary = armSummary,
-				headTurnFrames = coresets.headTurnFrames,
-				squatBendFrames = coresets.squatBendFrames,
-				strapWarmStart = mapOut.strapWarmStart,
-				strapGamma = mapOut.strapGamma,
-				accelPolarityO24Idx = pol.o24Idx,
-				accelPolarityQuarantinedMask = postQuarantinedMask,
-				accelPolarityFaults = pol.faults,
-				predictedSlots = predictedSlots,
-				swapCandidates = roleCheck.swapCandidates,
-				swapSnrLr = lrSnr,
-				swapLrConfident = abs(roleCheck.lrSignedM) > 0.06 && lrSnr >= 15.0,
-				armSidesKnown = roleCheck.armKnown,
-				swapBayesLogFactor = roleCheck.margin,
-				chi2PerDof = mapOut.chi2PerDof,
-				lmIterations = mapOut.lmIterations,
-				rawFloorOffsetM = mapOut.rawFloorOffsetM,
-				rawSlotForCanonical = rawSlotForCanonical,
-				accelPolarityFaultMask = postFaultMask,
-				accelPolarityEvaluatedMask = postEvaluatedMask,
+			val assembled = assembleMountAndSolveResult(
+				kSlots = input.kSlots,
+				activeSlots = activeSlots,
+				rawIdxForSlot = rawIdxForSlot,
+				stand = stand,
+				coresets = coresets,
+				roleCheck = roleCheck,
+				pol = pol,
+				polMasks = polMasks,
+				mapOut = mapOut,
+				fixedBoneLengths = config.fixedBoneLengths,
 				torsoYawTravelDeg = torsoYawTravelDeg,
 			)
 			val fitReport = if (computeFitReport) {
@@ -1056,9 +822,9 @@ internal object UnifiedCalibrationSolver {
 					strapGamma = mapOut.strapGamma,
 					minCompGamma = mapBundle.minCompGamma,
 					strapWarmStart = mapOut.strapWarmStart,
-					rSensorToBone = rSensorToBone,
+					rSensorToBone = assembled.rSensorToBone,
 					priorRoles = oldRoles,
-					mountConfident = mountConfident,
+					mountConfident = assembled.mountConfident,
 					priorUInBnew = priorUInBnew,
 					priorValidMask = priorValidMask,
 					priorRRightOldQ4 = priorRRightOldQ4,
@@ -1068,7 +834,7 @@ internal object UnifiedCalibrationSolver {
 				buildEmptyStrapFitReport(mapOut.strapGamma, mapBundle.minCompGamma)
 			}
 			return SolveWithStrapFitOutcome(
-				result = solveRes,
+				result = assembled.result,
 				fitReport = fitReport,
 				hasSpliceBreaks = hasSpliceBreaks,
 				torsoYawTravelDeg = torsoYawTravelDeg,
