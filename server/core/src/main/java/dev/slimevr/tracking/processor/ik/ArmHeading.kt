@@ -46,6 +46,8 @@ internal class ArmPrior {
 	var calibrationTime = Double.NEGATIVE_INFINITY
 	var support = 0.0
 	var lastEvidence = Double.NEGATIVE_INFINITY
+	var retiredSeq = 0L
+	var gauge = -1
 
 	val payloadBytes get() = distance.mass.payloadBytes + combined.mass.payloadBytes + gripLoss.payloadBytes
 
@@ -59,6 +61,7 @@ internal class ArmPrior {
 		calibrationTime = Double.NEGATIVE_INFINITY
 		support = 0.0
 		lastEvidence = Double.NEGATIVE_INFINITY
+		gauge = -1
 	}
 
 	fun copyFrom(src: ArmPrior) {
@@ -71,6 +74,8 @@ internal class ArmPrior {
 		calibrationTime = src.calibrationTime
 		support = src.support
 		lastEvidence = src.lastEvidence
+		retiredSeq = src.retiredSeq
+		gauge = src.gauge
 	}
 }
 

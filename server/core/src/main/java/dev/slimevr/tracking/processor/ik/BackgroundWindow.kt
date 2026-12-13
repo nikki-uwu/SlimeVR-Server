@@ -85,6 +85,7 @@ internal class BgHistory {
 		retire(511)
 		shoulderSince = -1.0
 		body.gauge = -1
+		for (arm in arms) arm.retiredSeq = 0L
 		for (c in calibration) c.id = -1
 		until = 0.0
 		stand = 0.0
@@ -177,6 +178,7 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	private val posture = ShortArray(MAX_FRAMES)
 	private var lowerBound = 0L
 	private var dropPrior = false
+	private var snapChestChanged = -1.0
 
 	// Fixed-size worker arrays are allocated once, together with the window.
 	val allocatedBytes = ring.payloadBytes +
@@ -218,7 +220,8 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		lag = if (delay.isFinite()) delay.coerceIn(0.0, WINDOW_S) else 15.0
 		calibrated = fixed
 		paced = pacing
-		next.chestShift(ring.chestChanged)
+		snapChestChanged = ring.chestChanged
+		next.chestShift(snapChestChanged)
 		chestMount = ring.chestMount
 		result.mountObserved = chestMount.isFinite()
 		revision = geometryRevision
@@ -343,7 +346,21 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		}
 		start = hi
 		n = (end - start).toInt()
-		if (dropPrior) next.clear()
+		if (dropPrior) {
+			val prevShoulder = next.shoulderSince
+			val rs0 = next.arms[0].retiredSeq
+			val rs1 = next.arms[1].retiredSeq
+			val le0 = next.arms[0].lastEvidence
+			val le1 = next.arms[1].lastEvidence
+			next.clear()
+			next.chestShift(max(prevShoulder, snapChestChanged))
+			next.arms[0].retiredSeq = rs0
+			next.arms[1].retiredSeq = rs1
+			if (snapChestChanged <= prevShoulder) {
+				if (maxOf(retired[2], retired[7], retired[10]) <= rs0) next.arms[0].lastEvidence = le0
+				if (maxOf(retired[2], retired[8], retired[11]) <= rs1) next.arms[1].lastEvidence = le1
+			}
+		}
 		var cursor = 0
 		var lo = 0
 		for (s in 0 until spans / 2) {
@@ -401,12 +418,19 @@ internal class BgWindow(private val epoch: AtomicLong) {
 			}
 			if (i < 0) continue
 			for (k in 0..11) {
-				if (i + start < retired[k]) mask = mask and (1 shl k).inv()
+				if (i + start < retired[k]) {
+					mask = mask and (1 shl k).inv()
+					if (k < 7) mask = mask and (1 shl (ACC + k)).inv()
+				}
 			}
 			status[i] = status[i] or mask
 		}
 		for (side in 0..1) {
-			if (retired[10 + side] > start) next.arms[side].clear()
+			val cutoff = maxOf(retired[2], retired[7 + side], retired[10 + side])
+			if (cutoff > next.arms[side].retiredSeq) {
+				next.arms[side].clear()
+				next.arms[side].retiredSeq = cutoff
+			}
 		}
 		var sum = 0.0
 		var count = 0

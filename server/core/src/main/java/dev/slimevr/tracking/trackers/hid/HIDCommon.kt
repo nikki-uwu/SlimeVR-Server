@@ -384,34 +384,31 @@ class HIDCommon {
 			}
 
 			// Assign rotation and acceleration
-			if (packetType == 1 || packetType == 4) {
-				// The data comes in the same order as in the UDP protocol
-				// x y z w -> w x y z
-				var rot = Quaternion(q[3].toFloat(), q[0].toFloat(), q[1].toFloat(), q[2].toFloat())
-				val scaleRot = 1 / (1 shl 15).toFloat() // compile time evaluation
-				rot = AXES_OFFSET.times(scaleRot).times(rot) // no division
-				tracker.setRotation(rot)
-			}
-			if (packetType == 2 || packetType == 7) {
-				val v = floatArrayOf(q[0].toFloat(), q[1].toFloat(), q[2].toFloat()) // used q array for quantized data
-				v[0] /= (1 shl 10).toFloat()
-				v[1] /= (1 shl 11).toFloat()
-				v[2] /= (1 shl 11).toFloat()
-				for (i in 0..2) {
-					v[i] = v[i] * 2 - 1
-				}
-				// http://marc-b-reynolds.github.io/quaternions/2017/05/02/QuatQuantPart1.html#fnref:pos:3
-				// https://github.com/Marc-B-Reynolds/Stand-alone-junk/blob/559bd78893a3a95cdee1845834c632141b945a45/src/Posts/quatquant0.c#L898
-				val d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
-				val invSqrtD = 1 / sqrt(d + 1e-6f)
-				val a = (PI.toFloat() / 2) * d * invSqrtD
-				val s = sin(a)
-				val k = s * invSqrtD
-				var rot = Quaternion(cos(a), k * v[0], k * v[1], k * v[2])
-				rot = AXES_OFFSET.times(rot) // no division
-				tracker.setRotation(rot)
-			}
 			if (packetType == 1 || packetType == 2 || packetType == 7) {
+				val rot = if (packetType == 1) {
+					// The data comes in the same order as in the UDP protocol
+					// x y z w -> w x y z
+					val raw = Quaternion(q[3].toFloat(), q[0].toFloat(), q[1].toFloat(), q[2].toFloat())
+					val scaleRot = 1 / (1 shl 15).toFloat() // compile time evaluation
+					AXES_OFFSET.times(scaleRot).times(raw) // no division
+				} else {
+					val v = floatArrayOf(q[0].toFloat(), q[1].toFloat(), q[2].toFloat()) // used q array for quantized data
+					v[0] /= (1 shl 10).toFloat()
+					v[1] /= (1 shl 11).toFloat()
+					v[2] /= (1 shl 11).toFloat()
+					for (j in 0..2) {
+						v[j] = v[j] * 2 - 1
+					}
+					// http://marc-b-reynolds.github.io/quaternions/2017/05/02/QuatQuantPart1.html#fnref:pos:3
+					// https://github.com/Marc-B-Reynolds/Stand-alone-junk/blob/559bd78893a3a95cdee1845834c632141b945a45/src/Posts/quatquant0.c#L898
+					val d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+					val invSqrtD = 1 / sqrt(d + 1e-6f)
+					val ang = (PI.toFloat() / 2) * d * invSqrtD
+					val s = sin(ang)
+					val k = s * invSqrtD
+					val raw = Quaternion(cos(ang), k * v[0], k * v[1], k * v[2])
+					AXES_OFFSET.times(raw) // no division
+				}
 				// Acceleration is in local device frame
 				// On flat surface / face up:
 				// Right side of the device is +X
@@ -421,9 +418,14 @@ class HIDCommon {
 				// Front side (facing out) is +Z
 				val scaleAccel = 1 / (1 shl 7).toFloat() // compile time evaluation
 				val acceleration = Vector3(a[0].toFloat(), a[1].toFloat(), a[2].toFloat()).times(scaleAccel) // no division
-				tracker.setAcceleration(acceleration)
-			}
-			if (packetType == 4) {
+				tracker.setRotationAndAcceleration(rot, acceleration)
+				tracker.dataTick(hasAccel = true)
+			} else if (packetType == 4) {
+				// The data comes in the same order as in the UDP protocol
+				// x y z w -> w x y z
+				val raw = Quaternion(q[3].toFloat(), q[0].toFloat(), q[1].toFloat(), q[2].toFloat())
+				val scaleRot = 1 / (1 shl 15).toFloat() // compile time evaluation
+				val rot = AXES_OFFSET.times(scaleRot).times(raw) // no division
 				// Magnetometer is in local device frame
 				// On flat surface / face up:
 				// Right side of the device is +X
@@ -433,10 +435,9 @@ class HIDCommon {
 				// Front side (facing out) is +Z
 				val scaleMag = 1000 / (1 shl 10).toFloat() // compile time evaluation, and change gauss to milligauss
 				val magnetometer = Vector3(m[0].toFloat(), m[1].toFloat(), m[2].toFloat()).times(scaleMag) // no division
+				tracker.setRotation(rot)
 				tracker.setMagVector(magnetometer)
-			}
-			if (packetType == 1 || packetType == 2 || packetType == 4 || packetType == 7) {
-				tracker.dataTick() // only data tick if there is rotation data
+				tracker.dataTick() // rotation + mag only (no accel)
 			} else {
 				tracker.heartbeat() // else, something received
 			}

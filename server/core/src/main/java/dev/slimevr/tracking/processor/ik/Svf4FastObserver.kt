@@ -38,6 +38,22 @@ internal class Svf4FastObserver {
 		private const val TORSO_INFO_SCALE = 1.45
 		private const val TORSO_KNEE_GAIN = (MIN_EDGE_INFO * TORSO_INFO_SCALE - MIN_EDGE_INFO) / (FULL_EDGE_INFO - MIN_EDGE_INFO)
 		private const val SETTLE_NS = (OnlineTrackerPositionEstimator.RESET_WARMUP_S * 1e9).toLong()
+		internal const val MAX_CAL_PAUSE_S = 10.0
+
+		internal fun torsoLoopSupport(
+			roomInfo: Double,
+			direct: Double,
+			viaWaist: Double,
+			closureRad: Double,
+			consistency: Double,
+			scaleRad: Double,
+		): Double {
+			if (!(min(direct, viaWaist) > 0.0) || !closureRad.isFinite() || !(scaleRad > 0.0) || !scaleRad.isFinite()) return 0.0
+			val closure = closureRad / scaleRad
+			val agreementSupport = ramp(0.85, 0.95, consistency) / (1.0 + closure * closure)
+			val yawInfo = min(roomInfo, min(direct, viaWaist))
+			return agreementSupport * ramp(MIN_EDGE_INFO, FULL_EDGE_INFO, yawInfo)
+		}
 
 		// A resolved joint can use partial neck translation. Keep torso slots
 		// continuous across MIN_EDGE_INFO by ramping 0 -> C5(180) over [135, 180]
@@ -130,6 +146,8 @@ internal class Svf4FastObserver {
 	private var nextNs = 0L
 	private var firstNs = 0L
 	private var resetNs = 0L
+	private var alignWallNs = 0L
+	private var pausedDuringCalNs = 0L
 	private var lastActiveNs = 0L
 	private var pauseShiftPending = false
 	private var lastMotionNs = 0L
@@ -183,6 +201,8 @@ internal class Svf4FastObserver {
 		seen.fill(0L)
 		if (reset) {
 			resetNs = 0L
+			alignWallNs = 0L
+			pausedDuringCalNs = 0L
 			lastActiveNs = 0L
 			pauseShiftPending = false
 			prevSlipMask = 0
@@ -231,10 +251,14 @@ internal class Svf4FastObserver {
 		observeStrapState(otpe)
 		if (resetNs == 0L) {
 			resetNs = now
+			alignWallNs = now
+			pausedDuringCalNs = 0L
 			lastActiveNs = now
 			pauseShiftPending = false
 		} else if (pauseShiftPending) {
-			if (now > lastActiveNs) resetNs += now - lastActiveNs
+			val gapNs = if (now > lastActiveNs) now - lastActiveNs else 0L
+			resetNs += gapNs
+			pausedDuringCalNs += gapNs
 			lastActiveNs = now
 			pauseShiftPending = false
 		} else if (now > lastActiveNs) {
@@ -373,6 +397,8 @@ internal class Svf4FastObserver {
 	private var n = 0
 	private var startOfWalk = 0L
 	private var elapsed = 0.0
+	private var wallElapsed = 0.0
+	private var pausedDuringCalS = 0.0
 	private var stationary = false
 
 	@Synchronized
@@ -385,6 +411,8 @@ internal class Svf4FastObserver {
 		stationary = lastSolvedNs > 0L && lastMotionNs <= lastSolvedNs
 		startOfWalk = standNs
 		elapsed = (now - resetNs) * 1e-9
+		wallElapsed = (now - alignWallNs) * 1e-9
+		pausedDuringCalS = pausedDuringCalNs * 1e-9
 		val result = Result(generation, now, hasWaist)
 		result.reference.copyFrom(reference)
 		return result
@@ -610,6 +638,11 @@ internal class Svf4FastObserver {
 		}
 	}
 
+	private fun canCalibrate(ref: Reference): Boolean = !ref.fixed &&
+		elapsed <= HeadingActuator.CAL_WINDOW_MAX_S &&
+		wallElapsed <= HeadingActuator.CAL_WINDOW_MAX_S &&
+		pausedDuringCalS <= MAX_CAL_PAUSE_S
+
 	/**
 	 * While the window grows from reset, the robust circular fit already
 	 * includes earlier samples. Replace the reference rather than summing
@@ -617,8 +650,8 @@ internal class Svf4FastObserver {
 	 * A late first observation may lock during the original reset interval.
 	 */
 	private fun updateReference(ref: Reference) {
-		if (ref.fixed || elapsed > HeadingActuator.CAL_WINDOW_MAX_S || elapsed < 10.0) return
-		val refine = ramp(35.0, 25.0, elapsed)
+		if (!canCalibrate(ref) || elapsed < 10.0) return
+		val refine = ramp(35.0, 25.0, wallElapsed)
 		for (e in edges) {
 			if (rawInfo[e] < MIN_EDGE_INFO || !rawInfo[e].isFinite() || !fit.delta[e].isFinite()) continue
 			val old = ref.support[e]
@@ -667,7 +700,7 @@ internal class Svf4FastObserver {
 			val r = correlation[e]
 			if (!r.isFinite() || info < MIN_EDGE_INFO || !info.isFinite() || r < 0.70) continue
 			val calibrated = ref.support[e] >= MIN_EDGE_INFO
-			if (ref.locked && !calibrated && elapsed <= HeadingActuator.CAL_WINDOW_MAX_S) continue
+			if (ref.locked && !calibrated && canCalibrate(ref)) continue
 			val baseline = if (calibrated) ref.support[e] else info
 			fit.delta[e] = wrapRad(fit.delta[e] - ref.relative[e])
 			fit.info[e] = 2.0 * info * baseline / (info + baseline)
@@ -684,9 +717,14 @@ internal class Svf4FastObserver {
 		// Require both routes, penalize disagreement on the fit's Cauchy
 		// scale and retain only the better of these correlated supports.
 		if (min(direct, viaWaist) > 0.0) {
-			val closure = wrapRad(fit.delta[0] + fit.delta[1] - fit.delta[8]) / scale
-			val consistency = min(agreement(8), min(agreement(0), agreement(1)))
-			out.torsoSupport = ramp(0.85, 0.95, consistency) / (1.0 + closure * closure)
+			out.torsoSupport = torsoLoopSupport(
+				roomInfo = roomInfo,
+				direct = direct,
+				viaWaist = viaWaist,
+				closureRad = wrapRad(fit.delta[0] + fit.delta[1] - fit.delta[8]),
+				consistency = min(agreement(8), min(agreement(0), agreement(1))),
+				scaleRad = scale,
+			)
 		}
 		BodyHeading.strapWeights(strength, out.hasWaist, straps, out.torsoSupport)
 		val hip = max(direct, viaWaist) + 0.5 * min(direct, viaWaist)

@@ -282,9 +282,7 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 	val wh = 0.5 * hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
 
 	val out = ArrayList<TrackerVisualView>(9)
-	val hasLiveHip = IkDefaults.isTrackerLive(skeleton.hipTracker)
-	val hasLiveWaist = IkDefaults.isTrackerLive(skeleton.waistTracker)
-	val isWaistInPelvisSlot0 = !hasLiveHip && hasLiveWaist
+	val isWaistInPelvisSlot0 = skeleton.hipTracker == null && skeleton.waistTracker != null
 	val gE8 = trackerPositionEstimator.isEdgeGreen(IkDefaults.EDGE_HIP_CHEST_DIRECT) ||
 		trackerPositionEstimator.isEdgeWarmTrusted(IkDefaults.EDGE_HIP_CHEST_DIRECT)
 
@@ -401,11 +399,7 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 		} else {
 			doubleArrayOf(0.0, -0.5 * chestLen, -0.100)
 		}
-		val chTracker = if (IkDefaults.isTrackerLive(skeleton.chestTracker)) {
-			skeleton.chestTracker
-		} else {
-			skeleton.upperChestTracker
-		}
+		val chTracker = IkDefaults.sensor(skeleton, IkDefaults.IMU_CHEST)
 		out.add(
 			makeVisual(
 				"CHEST", BoneType.CHEST, skeleton.chestBone, chTracker,

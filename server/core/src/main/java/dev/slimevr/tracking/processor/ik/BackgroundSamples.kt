@@ -233,6 +233,8 @@ internal class BgSamples {
 
 	fun reset(kind: BgReset, counter: Int) {
 		if (kind != BgReset.YAW) discard()
+		receipts[1][10] = -2L
+		receipts[1][11] = -2L
 		gauge = counter
 		val event = gauges[counter and (MAX_SEGMENTS - 1)]
 		event.type = kind
@@ -251,6 +253,8 @@ internal class BgSamples {
 		if (mask and 4 != 0) {
 			for (side in 0..1) retired[10 + side] = end
 		}
+		if (mask and (4 or 128) != 0) receipts[1][10] = -2L
+		if (mask and (4 or 256) != 0) receipts[1][11] = -2L
 	}
 
 	fun setCompensation(yc: DoubleArray) {
@@ -360,20 +364,28 @@ internal class BgSamples {
 		}
 		lastValid = valid
 		x.copyInto(previous)
+		val slip = mounting.chestSlipping
+		if (slip) {
+			chestChanged = time
+			retired[10] = end
+			retired[11] = end
+			receipts[1][10] = -2L
+			receipts[1][11] = -2L
+			if (!chestSlip) retiredEvent = retiredEvent or ARM_RETIRED_CHEST_SLIP
+		}
+		chestSlip = slip
 		if (now >= nextNs) {
 			stampReset(bus, time, valid)
-			val slip = mounting.chestSlipping
-			if (slip) chestChanged = time
-			if (slip && !chestSlip) {
-				retired[10] = end
-				retired[11] = end
-				retiredEvent = retiredEvent or ARM_RETIRED_CHEST_SLIP
-			}
-			chestSlip = slip
 			chestMount = mounting.supportedChestMountRad
 			optical = bus.slotOpticalMask
 			recordSupport(bus, valid)
 			push(time, valid, bus.hasWaist)
+			if (slip) {
+				retired[10] = end
+				retired[11] = end
+				receipts[1][10] = -2L
+				receipts[1][11] = -2L
+			}
 			nextNs = DspFilters.nextDeadlineNs(now, nextNs, 20_000_000L)
 			bad = 0
 			interrupted = false

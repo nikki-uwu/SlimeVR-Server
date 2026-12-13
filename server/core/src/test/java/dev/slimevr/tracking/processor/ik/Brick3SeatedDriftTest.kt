@@ -29,8 +29,10 @@ import kotlin.math.tan
  *    to `< 1e-14`, preserves DC steady state, and flushes `< 1e-20` subnormals to `0.0`.
  * 4. `DspFilters.initRadix2FftTables` / `makeHannWindow` / `radix2FftInPlace` match direct
  *    DFT to `< 1e-11` and preserve exact Hann window symmetry.
- * 5. A two-boundary `(40, 50] ms` bracketed hitch pushes at most one hip, STFT, and `g_pcb`
- *    sample from the single late packet while preserving 5 s block rate parity.
+ * 5. A two-boundary `(40, 50] ms` bracketed hitch advances the time-weighted hip and STFT
+ *    25 Hz grids once per completed 40 ms bin (2 bins) while recording discrete `g_pcb`
+ *    once at the final crossed boundary (`blkGCount` +1), preserving exact 125 hip bins
+ *    at 5 s and 500 STFT samples + slow-turn veto at 20 s.
  * 6. A delayed tick (`dt > 40 ms`) where all previously active slots fail receipt gating and
  *    only a newly reconnected slot (`hasPrevBinQ = false`) is fresh restarts the staggered grid.
  *
@@ -378,8 +380,9 @@ class Brick3SeatedDriftTest {
 
 	/**
 	 * Invariant: A single late packet `dt in (40, 50] ms` straddling two `40 ms` boundaries
-	 * must not double-push identical hip, STFT, or `g_pcb` samples while still preserving
-	 * exact 5 s block admission and signed yaw-drift rate parity.
+	 * advances the time-weighted hip and STFT 25 Hz grids once per completed 40 ms bin
+	 * while recording discrete `g_pcb` once at the final crossed boundary (`blkGCount` +1),
+	 * preserving exact 5 s block admission and signed yaw-drift rate parity.
 	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
 	 */
 	@Test
@@ -468,10 +471,10 @@ class Brick3SeatedDriftTest {
 
 		sample(0.042)
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
-		assertEquals(0, est.debugHip5sWriteIdx(), "Hip 5 s ring must advance once (124 -> 0), not twice")
-		assertEquals(125 % 25, est.debugHipWalkRingIdx(), "Hip walk ring must advance once, not twice")
-		assertEquals(125, est.debugStftCount(2), "STFT ring must advance once (124 -> 125), not twice")
-		assertEquals(0, est.debugBlkGCount(2), "Second crossed boundary must not push a duplicate g_pcb sample into block 2")
+		assertEquals(1, est.debugHip5sWriteIdx(), "Hip 5 s ring must advance twice (124 -> 0 -> 1) across two completed 40 ms bins")
+		assertEquals(1, est.debugHipWalkRingIdx(), "Hip walk ring must advance twice (24 -> 0 -> 1) across two completed 40 ms bins")
+		assertEquals(126, est.debugStftCount(2), "STFT ring must advance twice (124 -> 125 -> 126) on the uniform 25 Hz grid")
+		assertEquals(1, est.debugBlkGCount(2), "Discrete g_pcb must be recorded once at the final crossed boundary")
 		assertEquals(1, est.debugBlkFreshCount(2))
 		assertEquals(1, est.debugBlkSampleIdx(2))
 
@@ -491,18 +494,83 @@ class Brick3SeatedDriftTest {
 		val freshBefore = est.debugBlkFreshCount(2)
 
 		sample(0.042)
-		assertEquals((hipIdxBefore + 1) % SeatedLyingDriftEstimator.BLK_SAMPLES, est.debugHip5sWriteIdx())
-		assertEquals((walkIdxBefore + 1) % 25, est.debugHipWalkRingIdx())
-		assertEquals(stftBefore + 1, est.debugStftCount(2))
+		assertEquals((hipIdxBefore + 2) % SeatedLyingDriftEstimator.BLK_SAMPLES, est.debugHip5sWriteIdx())
+		assertEquals((walkIdxBefore + 2) % 25, est.debugHipWalkRingIdx())
+		assertEquals(stftBefore + 2, est.debugStftCount(2))
 		assertEquals(gCountBefore + 1, est.debugBlkGCount(2))
 		assertEquals(freshBefore + 2, est.debugBlkFreshCount(2))
 	}
 
 	/**
+	 * Invariant: Mid-block two-boundary 42 ms hitches at t = 2.039 s and t = 17.039 s
+	 * preserve exact 125 hip bins at 5.0 s (admitting block 1) and exact 500 STFT samples
+	 * at 20.0 s (triggering the slow-turn veto on block 4 without dropping to 498/499).
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
+	 */
+	@Test
+	fun testTwoBoundaryHitchPreservesExact125HipAt5sAnd500StftAt20s() {
+		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+		val rawQx = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQy = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQz = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+		val acc = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 0.01 }
+		val fresh = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { true }
+		val adjYaw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val adjUpY = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+		val curApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val deltaApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+
+		var yawDeg = 0.0
+		fun sample(dt: Double, rateDpm: Double) {
+			yawDeg += (rateDpm / 60.0) * dt
+			val half = 0.5 * yawDeg * DEG_TO_RAD
+			rawQy[2] = sin(half)
+			rawQw[2] = cos(half)
+			est.stepTick(
+				dt, false, true, true, true,
+				rawQx, rawQy, rawQz, rawQw, acc, fresh, adjYaw, adjUpY, curApplied, deltaApplied,
+			)
+		}
+
+		// Seed at t = 0.000 s, then run 5.000 s with a two-boundary 42 ms hitch at t = 2.039 -> 2.081 s.
+		sample(0.005, 0.0)
+		repeat(50) { sample(0.04, 3.0) }
+		sample(0.039, 3.0)
+		sample(0.042, 3.0)
+		assertEquals(52, est.debugHip5sWriteIdx(), "Hitch at t = 2.039 s must advance hip ring by 2 bins")
+		assertEquals(52, est.debugStftCount(2), "Hitch at t = 2.039 s must advance STFT ring by 2 bins")
+		assertEquals(51, est.debugBlkGCount(2), "Hitch at t = 2.039 s must record discrete g_pcb once")
+		sample(0.039, 3.0)
+		repeat(72) { sample(0.04, 3.0) }
+
+		assertEquals(0, est.debugHip5sWriteIdx(), "Exact 125 hip bins at 5.0 s must wrap hip write index to 0")
+		assertEquals(125, est.debugStftCount(2), "Exact 125 STFT samples at 5.0 s")
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2], "Block 1 must admit cleanly at 5.0 s with 125 hip bins")
+
+		// Run 5.0 -> 10.0 s at 0.0 dpm, then 10.0 -> 20.0 s at +12.0 dpm slow turn with a second 42 ms hitch at t = 17.039 -> 17.081 s.
+		repeat(125) { sample(0.04, 0.0) }
+		repeat(125) { sample(0.04, 12.0) }
+		val blkBefore20s = est.latestTelemetry.blk5AdmittedCount[2]
+		val vetoBefore20s = est.latestTelemetry.stftVetoCount[2]
+		repeat(50) { sample(0.04, 12.0) }
+		sample(0.039, 12.0)
+		sample(0.042, 12.0)
+		assertEquals(427, est.debugStftCount(2), "Hitch at t = 17.039 s must advance STFT ring by 2 bins")
+		sample(0.039, 12.0)
+		repeat(72) { sample(0.04, 12.0) }
+
+		assertEquals(500, est.debugStftCount(2), "Exact 500 STFT samples at 20.0 s despite two 42 ms hitches")
+		assertEquals(0, est.debugHip5sWriteIdx(), "Exact 500 hip bins at 20.0 s must wrap hip write index to 0")
+		assertEquals(vetoBefore20s + 1L, est.latestTelemetry.stftVetoCount[2], "Slow-turn STFT veto must fire at 20.0 s (500 samples)")
+		assertEquals(blkBefore20s, est.latestTelemetry.blk5AdmittedCount[2], "Vetoed slow-turn block 4 must not admit")
+	}
+
+	/**
 	 * Invariant: On a delayed tick (`dt > 40 ms`) where all previously active slots fail receipt
 	 * checks and only a newly reconnected slot (`hasPrevBinQ = false`) is fresh, zero chips span
-	 * the hitch (`intervalSupported.none { it }`), so the staggered grid must restart at the next
-	 * seed instead of advancing the old grid phase.
+	 * the hitch (no slot has `intervalOmegaSupported`), so the staggered grid must restart at
+	 * the next seed instead of advancing the old grid phase.
 	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
 	 */
 	@Test

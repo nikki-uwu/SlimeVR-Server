@@ -2628,4 +2628,307 @@ class SeatedLyingDriftEstimatorTest {
 		val rotY30 = doubleArrayOf(cos(30.0 * DEG_TO_RAD), 0.0, sin(30.0 * DEG_TO_RAD), 0.0, 1.0, 0.0, -sin(30.0 * DEG_TO_RAD), 0.0, cos(30.0 * DEG_TO_RAD))
 		assertEquals(30.0, IkMath.verticalYawDegFromMat3(rotY30), 1e-9)
 	}
+
+	/**
+	 * Invariant: Active arm angular swinging (> 10 deg/s for > 20 s) with untrusted NaN
+	 * acceleration must still accumulate highMotionSinceBlk5S from quaternion deltas and
+	 * cut off seated extrapolation without admitting quiet blocks, and an unsupported delayed
+	 * tick (dt > 40 ms with zero spanning slots) must reset the grid with 0.0 deg ghost step.
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
+	 */
+	@Test
+	fun testArmHighMotionCutoffWorksWithUntrustedNanAccel() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val arm = IkDefaults.IMU_L_UA
+		val est = SeatedLyingDriftEstimator()
+		val buf = StepBuffers()
+		var yawDeg = 0.0
+
+		// Phase 1: Learn static bias calmly for 55 s seated (>= 8 quiet blk5 blocks on L_UA).
+		for (i in 0 until (55 * 25)) {
+			yawDeg += (4.5 / 60.0) * dt
+			buf.setAllQuat(yawQuat(yawDeg))
+			buf.accNorm.fill(0.02)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+		}
+		val telLearned = est.getTelemetry()
+		assertTrue(telLearned.blk5AdmittedCount[arm] >= 8L, "Expected >= 8 calm arm blocks, got ${telLearned.blk5AdmittedCount[arm]}")
+		assertTrue(telLearned.estDriftDpm[arm] > 3.0, "Expected learned arm drift > 3.0 dpm, got ${telLearned.estDriftDpm[arm]}")
+
+		// Phase 2: Swing L_UA actively (> 10 deg/s) while its accelerometer is untrusted (NaN).
+		val blkBeforeSwing = telLearned.blk5AdmittedCount[arm]
+		val appliedBeforeSwing = telLearned.appliedSeatedDeg[arm]
+		for (i in 0 until (60 * 25)) {
+			val t = i * dt
+			buf.setAllQuat(Quaternion.IDENTITY)
+			buf.setSlotQuat(arm, eulerQuatDeg(25.0 * sin(2.0 * PI * 0.4 * t), 0.0, 0.0))
+			buf.accNorm.fill(0.02)
+			buf.accNorm[arm] = Double.NaN
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+			if (i >= 30 * 25) {
+				assertEquals(
+					0.0,
+					buf.deltaApplied[arm],
+					0.0,
+					"Active arm swing with NaN accel must cut off seated extrapolation after 20 s (tick $i)",
+				)
+			}
+		}
+		val telAfterSwing = est.getTelemetry()
+		assertEquals(blkBeforeSwing, telAfterSwing.blk5AdmittedCount[arm], "Untrusted NaN accel must never admit a quiet blk5 block")
+		val swingExtrap = abs(telAfterSwing.appliedSeatedDeg[arm] - appliedBeforeSwing)
+		assertTrue(swingExtrap < 2.5, "Active 60 s NaN-accel arm swing extrapolated $swingExtrap deg >= 2.5 deg")
+
+		// Phase 3: Unsupported delayed tick (dt > 40 ms, zero spanning slots) must not emit a ghost seated step.
+		val estDelay = SeatedLyingDriftEstimator()
+		val bufDelay = StepBuffers()
+		val chest = IkDefaults.IMU_CHEST
+		var delayYaw = 0.0
+		for (i in 0 until (55 * 25)) {
+			delayYaw += (4.5 / 60.0) * dt
+			bufDelay.setAllQuat(yawQuat(delayYaw))
+			bufDelay.accNorm.fill(0.02)
+			bufDelay.fresh.fill(true)
+			estDelay.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = bufDelay.rawQx,
+				rawQy = bufDelay.rawQy,
+				rawQz = bufDelay.rawQz,
+				rawQw = bufDelay.rawQw,
+				accNormMps2 = bufDelay.accNorm,
+				freshMask = bufDelay.fresh,
+				adjYawDeg = bufDelay.adjYawDeg,
+				adjUpY = bufDelay.adjUpY,
+				curAppliedYawDeg = bufDelay.curApplied,
+				outDeltaAppliedDeg = bufDelay.deltaApplied,
+			)
+		}
+		assertTrue(estDelay.getTelemetry().estDriftDpm[chest] > 3.0)
+		// Drop all slots for one tick so no slot has a spanning previous quaternion.
+		bufDelay.fresh.fill(false)
+		estDelay.stepTick(
+			dtS = dt,
+			seatedPosture = true,
+			hasWaist = true,
+			hasLeftArm = true,
+			hasRightArm = true,
+			rawQx = bufDelay.rawQx,
+			rawQy = bufDelay.rawQy,
+			rawQz = bufDelay.rawQz,
+			rawQw = bufDelay.rawQw,
+			accNormMps2 = bufDelay.accNorm,
+			freshMask = bufDelay.fresh,
+			adjYawDeg = bufDelay.adjYawDeg,
+			adjUpY = bufDelay.adjUpY,
+			curAppliedYawDeg = bufDelay.curApplied,
+			outDeltaAppliedDeg = bufDelay.deltaApplied,
+		)
+		val appliedBeforeDelay = estDelay.getTelemetry().appliedSeatedDeg[chest]
+		val thetaBeforeDelay = estDelay.getThetaPredDeg(chest)
+		// Delayed tick (> 40 ms) with CHEST fresh for the first time (zero spanning slots).
+		bufDelay.fresh.fill(false)
+		bufDelay.fresh[chest] = true
+		estDelay.stepTick(
+			dtS = 0.055,
+			seatedPosture = true,
+			hasWaist = true,
+			hasLeftArm = true,
+			hasRightArm = true,
+			rawQx = bufDelay.rawQx,
+			rawQy = bufDelay.rawQy,
+			rawQz = bufDelay.rawQz,
+			rawQw = bufDelay.rawQw,
+			accNormMps2 = bufDelay.accNorm,
+			freshMask = bufDelay.fresh,
+			adjYawDeg = bufDelay.adjYawDeg,
+			adjUpY = bufDelay.adjUpY,
+			curAppliedYawDeg = bufDelay.curApplied,
+			outDeltaAppliedDeg = bufDelay.deltaApplied,
+		)
+		assertEquals(0.0, bufDelay.deltaApplied[chest], 0.0, "Unsupported delayed tick must not emit a ghost seated step")
+		assertEquals(appliedBeforeDelay, estDelay.getTelemetry().appliedSeatedDeg[chest], 0.0)
+		assertEquals(thetaBeforeDelay, estDelay.getThetaPredDeg(chest), 0.0)
+	}
+
+	/**
+	 * Invariant: Calling onYawReset() while an arm's high-motion cutoff is active must
+	 * preserve the cutoff across the yaw reset (0.0 deg seated extrapolation while swinging)
+	 * until the arm rests long enough to admit a new qualified quiet blk5 block.
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
+	 */
+	@Test
+	fun testYawResetPreservesArmHighMotionCutoffUntilQuietBlock() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val arm = IkDefaults.IMU_L_UA
+		val est = SeatedLyingDriftEstimator()
+		val buf = StepBuffers()
+		var yawDeg = 0.0
+
+		// Phase 1: Learn static bias calmly for 55 s seated (>= 8 quiet blk5 blocks on L_UA).
+		for (i in 0 until (55 * 25)) {
+			yawDeg += (4.5 / 60.0) * dt
+			buf.setAllQuat(yawQuat(yawDeg))
+			buf.accNorm.fill(0.02)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+		}
+		assertTrue(est.getTelemetry().blk5AdmittedCount[arm] >= 8L)
+		assertTrue(est.getTelemetry().estDriftDpm[arm] > 3.0)
+
+		// Phase 2: Swing L_UA actively for 30 s to engage the 20 s high-motion cutoff.
+		for (i in 0 until (30 * 25)) {
+			val t = i * dt
+			buf.setAllQuat(Quaternion.IDENTITY)
+			buf.setSlotQuat(arm, eulerQuatDeg(25.0 * sin(2.0 * PI * 0.4 * t), 0.0, 0.0))
+			buf.accNorm.fill(0.02)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+		}
+		assertEquals(0.0, buf.deltaApplied[arm], 0.0, "High-motion cutoff must be active after 30 s swing")
+
+		// Phase 3: Yaw-only reset while swinging must preserve cutoff (zero extrapolation for 30 s).
+		est.onYawReset()
+		val telAfterReset = est.getTelemetry()
+		assertEquals(0.0, telAfterReset.appliedSeatedDeg[arm], 0.0)
+		assertTrue(telAfterReset.estDriftDpm[arm] > 3.0, "Yaw reset must preserve learned arm b_pcb")
+		val blkAfterReset = telAfterReset.blk5AdmittedCount[arm]
+
+		for (i in 0 until (30 * 25)) {
+			val t = i * dt
+			buf.setAllQuat(Quaternion.IDENTITY)
+			buf.setSlotQuat(arm, eulerQuatDeg(25.0 * sin(2.0 * PI * 0.4 * t), 0.0, 0.0))
+			buf.accNorm.fill(0.02)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+			assertEquals(
+				0.0,
+				buf.deltaApplied[arm],
+				0.0,
+				"Yaw reset must preserve active arm high-motion cutoff while arm keeps swinging (tick $i)",
+			)
+		}
+		assertEquals(0.0, est.getTelemetry().appliedSeatedDeg[arm], 0.0)
+		assertEquals(blkAfterReset, est.getTelemetry().blk5AdmittedCount[arm])
+
+		// Phase 4: Return to calm stillness for 20 s -> admits new quiet blk5 and resumes seated compensation.
+		var calmYaw = 0.0
+		for (i in 0 until (20 * 25)) {
+			calmYaw += (4.5 / 60.0) * dt
+			buf.setAllQuat(yawQuat(calmYaw))
+			buf.accNorm.fill(0.02)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+		}
+		val telResumed = est.getTelemetry()
+		assertTrue(
+			telResumed.blk5AdmittedCount[arm] > blkAfterReset,
+			"Calm stillness after yaw reset must admit a new quiet blk5 block",
+		)
+		assertTrue(
+			telResumed.appliedSeatedDeg[arm] < -0.4,
+			"Seated arm compensation must resume after a new quiet blk5 block admits (got ${telResumed.appliedSeatedDeg[arm]})",
+		)
+	}
 }

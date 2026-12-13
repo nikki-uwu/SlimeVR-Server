@@ -712,7 +712,7 @@ class IkHeadingManager(
 			liveSwapMonitor.setPausedForTracking(true)
 			autoHeading.onPauseTrackingChanged(true)
 			backgroundReferenceEstimator.setPausedForTrackingState(true)
-			calibration.gap()
+			calibration.tick(nowNs, false)
 			return
 		}
 		if (autoHeading.pausedForTracking) {

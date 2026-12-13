@@ -56,7 +56,7 @@ class HeadingActuator @JvmOverloads constructor(
 		const val SVF_DISPATCH_INTERVAL_NS = 3_500_000_000L
 		private const val GAZE_DEBOUNCE_S = 0.40
 		private const val GAZE_THRESH_DEG = 18.0
-		private const val SHOULDER_LOSS_RETIRE_S = 0.25
+		private const val SHOULDER_LOSS_DEBOUNCE_S = 0.25
 		private const val FAST_LIFETIME_NS = SVF_DISPATCH_INTERVAL_NS + 400_000_000L
 		private const val CONTROL_NOISE_SQ = 0.70 * 0.70
 		private const val LIVE_CAP = 1.0 / (6.0 * DEG_TO_RAD * 6.0 * DEG_TO_RAD)
@@ -187,6 +187,7 @@ class HeadingActuator @JvmOverloads constructor(
 		var acquired = false
 		var evidence = Double.NEGATIVE_INFINITY
 		var acceleration = 0.0
+		var epoch = 0L
 		private var sequence = -1L
 		private var active = false
 
@@ -199,18 +200,22 @@ class HeadingActuator @JvmOverloads constructor(
 			active = false
 		}
 
+		fun retire(seq: Long) {
+			active = false
+			if (seq > 0L) sequence = seq
+		}
+
 		fun accepts(side: Int, r: BackgroundReferenceResult?, now: Double): Boolean {
 			if (r == null) {
 				active = false
 				return false
 			}
 			if (sequence == r.solveSeq) return active
-			sequence = r.solveSeq
 			val bit = 1 shl side
 			val k = 7 + side
 			val source = r.armEvidenceSec[side]
 			val precision = r.armDiagPrec[side]
-			active = r.armCtrlActiveMask and bit != 0 &&
+			val structurallyValid = r.armCtrlActiveMask and bit != 0 &&
 				r.armGuardHeldMask and bit == 0 &&
 				(r.obsState[k] == OBS_OBSERVED || r.obsState[k] == OBS_BRIDGED) &&
 				precision.isFinite() &&
@@ -218,10 +223,16 @@ class HeadingActuator @JvmOverloads constructor(
 				r.psiBgDeg[k].isFinite() &&
 				r.sigmaBgDeg[k] >= 0.0 &&
 				r.sigmaBgDeg[k] <= 15.0 &&
+				source.isFinite() &&
 				source >= 0.0 &&
 				source > evidence &&
-				source <= r.windowEndTSec &&
-				source <= now
+				source <= r.windowEndTSec
+			if (structurallyValid && source > now) {
+				active = false
+				return false
+			}
+			sequence = r.solveSeq
+			active = structurallyValid
 			if (active) evidence = source
 			return active
 		}
@@ -328,8 +339,8 @@ class HeadingActuator @JvmOverloads constructor(
 		for (arm in arms) arm.reset(retainAcquisition)
 	}
 
-	private fun interrupt(resetChipClock: Boolean = true) {
-		forgetCommands()
+	private fun interrupt(resetChipClock: Boolean = true, retainAcquisition: Boolean = false) {
+		forgetCommands(retainAcquisition = retainAcquisition)
 		fast.flush()
 		onlineGlance = 0.0
 		displayGlance = 0.0
@@ -374,7 +385,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (pausedForCalibration == paused) return
 		pausedForCalibration = paused
 		seated.setPausedForCalibration(paused)
-		interrupt()
+		interrupt(retainAcquisition = true)
 		refreshSnapshot()
 	}
 
@@ -383,7 +394,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (pausedForTracking == paused) return
 		pausedForTracking = paused
 		if (paused) seated.setPausedForTracking(true) else seated.onUnpauseTracking()
-		interrupt()
+		interrupt(retainAcquisition = true)
 		refreshSnapshot()
 	}
 
@@ -391,12 +402,12 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onHmdStabilizing(isStabilizing: Boolean) {
 		if (stabilizing == isStabilizing) return
 		stabilizing = isStabilizing
-		interrupt(resetChipClock = false)
+		interrupt(resetChipClock = false, retainAcquisition = true)
 	}
 
 	@Synchronized
 	fun onHmdRecenterShift() {
-		interrupt()
+		interrupt(retainAcquisition = true)
 		seated.onRecenterShift()
 	}
 
@@ -426,12 +437,12 @@ class HeadingActuator @JvmOverloads constructor(
 		reset(clearYaw = yawResetIncluded, fixed = calibratedMountingMode || !yawResetIncluded)
 	}
 
-	private fun reset(clearYaw: Boolean, fixed: Boolean) {
+	private fun reset(clearYaw: Boolean, fixed: Boolean, resetChipClock: Boolean = true) {
 		if (clearYaw) {
 			applied.fill(0.0)
 			online.fill(0.0)
 		}
-		interrupt()
+		interrupt(resetChipClock = resetChipClock)
 		fast.flush(reset = true, fixed = fixed)
 		offHead = false
 		cacheAngles()
@@ -530,7 +541,7 @@ class HeadingActuator @JvmOverloads constructor(
 			lastChipTickNs = 0L
 			return
 		}
-		if (poseDt <= 0.0 || dt <= 0.0) return
+		if (dt <= 0.0) return
 		lastChipTickNs = now
 		for (k in 0..8) {
 			val tracker = bus.sensor(k)
@@ -583,7 +594,10 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onSensorBindingsChanged(changed: Int) {
 		currentRc++
 		clearReassignedAngles(changed)
-		reset(clearYaw = false, fixed = true)
+		for (k in 0..8) {
+			if (changed and (1 shl k) != 0) chipReceipt[k] = 0L
+		}
+		reset(clearYaw = false, fixed = true, resetChipClock = false)
 	}
 
 	private fun clearReassignedAngles(changed: Int) {
@@ -607,7 +621,7 @@ class HeadingActuator @JvmOverloads constructor(
 		val elapsed = (nowNs - lastNs) * 1e-9
 		val worn = !stabilizing && bus.hmdFresh && bus.hasQHmd && !posture.hmdOffHead
 		if ((!worn) != offHead || (lastNs != 0L && (elapsed < 0.0 || elapsed > FrontEndSignalBus.MAX_DT_S))) {
-			interrupt(resetChipClock = false)
+			interrupt(resetChipClock = false, retainAcquisition = true)
 			offHead = !worn
 		}
 		val dt = if (lastNs == 0L) 0.0 else elapsed
@@ -731,8 +745,7 @@ class HeadingActuator @JvmOverloads constructor(
 				strength[e] = max(strength[e], w)
 			}
 		}
-		val loop = if (allowed and 7 == 7) observation?.torsoSupport ?: 0.0 else 0.0
-		BodyHeading.strapWeights(strength, hasWaist, strapWeight, loop)
+		BodyHeading.strapWeights(strength, hasWaist, strapWeight)
 		var anchors = 0
 		for (k in 0..6) {
 			val bit = 1 shl k
@@ -980,20 +993,27 @@ class HeadingActuator @JvmOverloads constructor(
 			}
 		}
 		var used = fusionMask != 0
-		val shoulderReady = credible && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
+		syncArmEpochs()
+		val shoulderReady = credible && (usableMask and 4 != 0) && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
 		shoulderLossDuration = when {
-			!rChestValid -> SHOULDER_LOSS_RETIRE_S
+			!rChestValid -> SHOULDER_LOSS_DEBOUNCE_S
 			shoulderReady -> 0.0
 			else -> shoulderLossDuration + dtS
 		}
-		val armResult = if (rChestValid && shoulderLossDuration < SHOULDER_LOSS_RETIRE_S) r else null
+		val shoulderRetired = !rChestValid || shoulderLossDuration >= SHOULDER_LOSS_DEBOUNCE_S
 		for (side in 0..1) {
 			// A later withdrawal retires the command even during a glance.
 			val arm = arms[side]
-			if (!arm.accepts(side, armResult, nowSec) || armResult == null || !shoulderReady) continue
+			val sideResult = if (r != null && (bg == null || r.armEpoch[side] == arm.epoch)) r else null
+			if (shoulderRetired) {
+				arm.retire(sideResult?.solveSeq ?: 0L)
+				continue
+			}
+			if (!shoulderReady) continue
+			if (!arm.accepts(side, sideResult, nowSec) || sideResult == null) continue
 			val required = 4 or (128 shl side)
 			if (!pose || displayGlance > 0.0 || usableMask and required != required || !(motion || arm.acceleration >= 0.20)) continue
-			if (advanceArm(side, armResult, nowSec, dtS)) used = true
+			if (advanceArm(side, sideResult, nowSec, dtS)) used = true
 		}
 		if (used && countedSolve != newestSolve) {
 			bgApplied++
@@ -1003,7 +1023,20 @@ class HeadingActuator @JvmOverloads constructor(
 		return used
 	}
 
+	private fun syncArmEpochs() {
+		val b = bg ?: return
+		for (side in 0..1) {
+			val gen = b.getArmEpoch(side)
+			val arm = arms[side]
+			if (arm.epoch != gen) {
+				arm.reset(retainAcquisition = false)
+				arm.epoch = gen
+			}
+		}
+	}
+
 	private fun cacheAngles() {
+		syncArmEpochs()
 		if (!hasWaist) {
 			applied[1] = applied[0]
 			target[1] = target[0]

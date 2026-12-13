@@ -1078,4 +1078,321 @@ class Wave25SupportAndAutoCalibTest {
 			}
 		}
 	}
+
+	/**
+	 * Invariant: IkStatusSnapshotBuilder resolves tracker visual slot ownership structurally
+	 * (matching IkDefaults.sensor) while computing per-tracker live connectivity independently.
+	 * On 9T HIP RF dropout (TIMED_OUT), HIP reports connected = false without losing its own
+	 * learned offset/yaw, WAIST keeps connected = true with its own E1 offset and appliedYawDeg[1]
+	 * (no slot-0 leak), and CHEST E8 vertical shift stays unchanged; on 10T dual-chest chestTracker
+	 * dropout, CHEST reports connected = false instead of borrowing upperChestTracker; and on 6T
+	 * WAIST+CHEST (hipTracker == null), WAIST remains in pelvis slot 0 with chestE8ShiftY == 0.
+	 * Tier: Tier 1 (parallel-safe, isolated @TempDir, zero shared mutable state).
+	 * Headroom budget: 1 core, < 32 MB RAM.
+	 */
+	@Test
+	fun testStatusSnapshotHipDropoutOn9TDoesNotLeakSlot0IntoWaistAndDualChestDropoutDoesNotBorrowUpperChest(@TempDir tempDir: File) {
+		val chestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble()
+		val lWa = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble()
+		val lHi = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
+
+		fun makeEdgeOffsets(includeE1: Boolean): Array<DoubleArray> = arrayOf(
+			doubleArrayOf(0.01, 0.02, -0.05, 0.00, -0.05, -0.05), // E0 HIP->WAIST
+			if (includeE1) doubleArrayOf(0.00, -0.11, -0.06, 0.00, -0.08, 0.09) else DoubleArray(0), // E1 WAIST->CHEST
+			doubleArrayOf(-0.13, -0.01, -0.055, 0.00, 0.20, 0.055), // E2 HIP->L_TH
+			doubleArrayOf(+0.13, -0.01, -0.055, 0.00, 0.20, 0.055), // E3 HIP->R_TH
+			doubleArrayOf(0.00, -0.21, 0.055, 0.00, 0.24, 0.035), // E4 L_TH->L_SH
+			doubleArrayOf(0.00, -0.21, 0.055, 0.00, 0.24, 0.035), // E5 R_TH->R_SH
+			doubleArrayOf(-0.17, 0.02, -0.08, 0.00, 0.14, 0.05), // E6 CHEST->L_UA
+			doubleArrayOf(+0.17, 0.02, -0.08, 0.00, 0.14, 0.05), // E7 CHEST->R_UA
+			doubleArrayOf(0.00, 0.04, -0.055, 0.00, -0.07, 0.095), // E8 HIP->CHEST
+		)
+
+		// Part 1: 9T topology with HIP TIMED_OUT dropout
+		val rig9 = buildNineImuRig(tempDir.toPath().resolve("snap_9t.yml"))
+		try {
+			rig9.skeleton.updateBones()
+			rig9.mgr.trackerPositionEstimator.resetCold(rig9.skeleton)
+			rig9.mgr.trackerPositionEstimator.seedConvergedStrapsForReplay(
+				makeEdgeOffsets(includeE1 = true),
+				DoubleArray(9) { 60.0 },
+				doubleArrayOf(0.0, 0.0, 0.0),
+			)
+			rig9.mgr.autoHeading.seedRefEqualizeState(
+				doubleArrayOf(12.5, -6.25, 3.75, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5),
+				isUprightStart = true,
+			)
+
+			val snapOk = rig9.mgr.forceRefreshSnapshot()
+			val hipOk = snapOk.trackerVisuals.first { it.bodyPart == "HIP" }
+			val waistOk = snapOk.trackerVisuals.first { it.bodyPart == "WAIST" }
+			assertTrue(hipOk.connected)
+			assertTrue(hipOk.learned)
+			assertEquals(12.5, hipOk.appliedYawDeg, 1e-9)
+			assertTrue(waistOk.connected)
+			assertTrue(waistOk.learned)
+			assertEquals(-6.25, waistOk.appliedYawDeg, 1e-9)
+			assertEquals(0.11, waistOk.localOffsetMeters[1], 1e-9)
+
+			// Drop HIP tracker: HIP must keep learned offset/yaw with connected=false; WAIST must not borrow slot 0
+			rig9.imus[IkDefaults.IMU_HIP].status = TrackerStatus.TIMED_OUT
+			val snapHipDrop = rig9.mgr.forceRefreshSnapshot()
+			val hipDrop = snapHipDrop.trackerVisuals.first { it.bodyPart == "HIP" }
+			val waistDrop = snapHipDrop.trackerVisuals.first { it.bodyPart == "WAIST" }
+			assertFalse(hipDrop.connected, "Timed-out HIP must report connected = false")
+			assertTrue(hipDrop.learned, "Timed-out HIP must keep its own learned strap flag")
+			assertEquals(12.5, hipDrop.appliedYawDeg, 1e-9)
+			assertEquals(hipOk.localOffsetMeters[1], hipDrop.localOffsetMeters[1], 1e-9)
+			assertTrue(waistDrop.connected, "Online WAIST must remain connected = true during HIP dropout")
+			assertTrue(waistDrop.learned, "WAIST must keep its own E1 learned flag during HIP dropout")
+			assertEquals(-6.25, waistDrop.appliedYawDeg, 1e-9, "WAIST must keep appliedYawDeg[1] without slot-0 leak")
+			assertEquals(waistOk.localOffsetMeters[1], waistDrop.localOffsetMeters[1], 1e-9, "WAIST must keep E1 offset without slot-0 E2/E3 leak")
+
+			// Verify CHEST E8 vertical shift stays unchanged (chestE8ShiftY == 0.5 * lWa) on HIP dropout when E1 is unlearned
+			rig9.imus[IkDefaults.IMU_HIP].status = TrackerStatus.OK
+			rig9.mgr.trackerPositionEstimator.resetCold(rig9.skeleton)
+			rig9.mgr.trackerPositionEstimator.seedConvergedStrapsForReplay(
+				makeEdgeOffsets(includeE1 = false),
+				DoubleArray(9) { 60.0 },
+				doubleArrayOf(0.0, 0.0, 0.0),
+			)
+			val chestE8Ok = rig9.mgr.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == "CHEST" }
+			assertEquals(-chestLen - 0.5 * lWa - (-0.07), chestE8Ok.localOffsetMeters[1], 1e-9)
+			rig9.imus[IkDefaults.IMU_HIP].status = TrackerStatus.TIMED_OUT
+			val chestE8Drop = rig9.mgr.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == "CHEST" }
+			assertEquals(
+				chestE8Ok.localOffsetMeters[1],
+				chestE8Drop.localOffsetMeters[1],
+				1e-9,
+				"CHEST E8 shift must not jump by 0.5 * lWa on 9T HIP dropout",
+			)
+		} finally {
+			rig9.shutdown()
+		}
+
+		// Part 2: 10T dual-chest dropout (chestTracker TIMED_OUT must not borrow live upperChestTracker)
+		val head10 = makeHead()
+		val imus10 = Array(9) { idx -> makeBodyImu(idx + 1, POSITIONS_9T[idx]) }
+		val upperChest10 = makeBodyImu(10, TrackerPosition.UPPER_CHEST)
+		val all10 = listOf(head10) + imus10.toList() + listOf(upperChest10)
+		val hpm10 = HumanPoseManager(all10, NIKKI_OFFSETS)
+		val skel10 = HumanSkeleton(hpm10, all10)
+		val mgr10 = IkHeadingManager(skel10, configPath = tempDir.toPath().resolve("snap_10t.yml"), startBackgroundWorker = false)
+		try {
+			assertNotNull(skel10.chestTracker)
+			assertNotNull(skel10.upperChestTracker)
+			assertTrue(mgr10.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == "CHEST" }.connected)
+			imus10[IkDefaults.IMU_CHEST].status = TrackerStatus.TIMED_OUT
+			val chestAfterDrop = mgr10.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == "CHEST" }
+			assertFalse(chestAfterDrop.connected, "Dual-chest CHEST dropout must report connected = false instead of borrowing upperChestTracker")
+		} finally {
+			mgr10.shutdown()
+			if (skel10.ikHeadingManager !== mgr10) skel10.ikHeadingManager.shutdown()
+		}
+
+		// Part 3: 6T WAIST+CHEST (hipTracker == null) parity
+		val head6 = makeHead()
+		val waist6 = makeBodyImu(1, TrackerPosition.WAIST)
+		val chest6 = makeBodyImu(2, TrackerPosition.CHEST)
+		val lul6 = makeBodyImu(3, TrackerPosition.LEFT_UPPER_LEG)
+		val rul6 = makeBodyImu(4, TrackerPosition.RIGHT_UPPER_LEG)
+		val lll6 = makeBodyImu(5, TrackerPosition.LEFT_LOWER_LEG)
+		val rll6 = makeBodyImu(6, TrackerPosition.RIGHT_LOWER_LEG)
+		val all6 = listOf(head6, waist6, chest6, lul6, rul6, lll6, rll6)
+		val hpm6 = HumanPoseManager(all6, NIKKI_OFFSETS)
+		val skel6 = HumanSkeleton(hpm6, all6)
+		val mgr6 = IkHeadingManager(skel6, configPath = tempDir.toPath().resolve("snap_6t.yml"), startBackgroundWorker = false)
+		try {
+			assertNull(skel6.hipTracker)
+			assertNotNull(skel6.waistTracker)
+			skel6.updateBones()
+			mgr6.trackerPositionEstimator.resetCold(skel6)
+			val edges6 = makeEdgeOffsets(includeE1 = false)
+			edges6[0] = DoubleArray(0)
+			edges6[6] = DoubleArray(0)
+			edges6[7] = DoubleArray(0)
+			mgr6.trackerPositionEstimator.seedConvergedStrapsForReplay(
+				edges6,
+				DoubleArray(9) { 60.0 },
+				doubleArrayOf(0.0, 0.0, 0.0),
+			)
+			mgr6.autoHeading.seedRefEqualizeState(
+				doubleArrayOf(9.25, -4.5, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+				isUprightStart = true,
+			)
+			val snap6 = mgr6.forceRefreshSnapshot()
+			val hip6 = snap6.trackerVisuals.first { it.bodyPart == "HIP" }
+			val waist6Vis = snap6.trackerVisuals.first { it.bodyPart == "WAIST" }
+			val chest6Vis = snap6.trackerVisuals.first { it.bodyPart == "CHEST" }
+			assertFalse(hip6.connected)
+			assertFalse(hip6.learned)
+			assertTrue(waist6Vis.connected)
+			assertTrue(waist6Vis.learned)
+			assertEquals(9.25, waist6Vis.appliedYawDeg, 1e-9, "6T WAIST+CHEST must read slot-0 appliedYawDeg[0]")
+			assertEquals(-(lWa + lHi) - (-0.01), waist6Vis.localOffsetMeters[1], 1e-9, "6T WAIST+CHEST must use pelvis-slot E2/E3 offset")
+			assertTrue(chest6Vis.connected)
+			assertTrue(chest6Vis.learned)
+			assertEquals(-chestLen - (-0.07), chest6Vis.localOffsetMeters[1], 1e-9, "6T WAIST+CHEST CHEST E8 shift must be 0.0")
+		} finally {
+			mgr6.shutdown()
+			if (skel6.ikHeadingManager !== mgr6) skel6.ikHeadingManager.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: While skeleton.getPauseTracking() is true, preUpdatePose() still advances the
+	 * 300 s (MAX_CALIB_DURATION_NS) calibration auto-stop deadline via calibration.tick(nowNs, false),
+	 * closes autocalib_* and transitions to SOLVING at 300 s without ingesting any paused frames,
+	 * defers committing solved mutations until unpause, and completes cleanly on awaitCalibration().
+	 * Tier: Tier 1 (parallel-safe, isolated @TempDir, zero shared mutable state).
+	 * Headroom budget: 1 core + 1 bounded CALIB_SOLVER thread, < 32 MB RAM.
+	 */
+	@Test
+	fun testHardFiveMinuteAutoStopDuringPauseTrackingWithoutIngestingPausedFrames(@TempDir tempDir: File) {
+		val cfgPath = tempDir.toPath().resolve("pause_autostop_cfg.yml")
+		val rig = buildNineImuRig(cfgPath)
+		val mgr = rig.mgr
+		val rec = rig.skeleton.highRateRecorder
+
+		try {
+			val calibDir = File(tempDir, "pause_autocalib")
+
+			// Part A: Proportions calibration auto-stops at 300 s during pauseTracking with 0 paused frames ingested
+			val t0 = System.nanoTime() + 10_000_000L
+			mgr.handleProportionsAction("start")
+			rec.startCalibRecording("proportions", calibDir)
+			assertTrue(rec.isCalibRecording)
+			for (i in 0 until 5) {
+				val tickNs = t0 + i * 20_000_000L
+				rig.skeleton.stampSyntheticPackets(tickNs)
+				mgr.preUpdatePose(tickNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				assertTrue(rec.capturePostPose(nowNsOverride = tickNs, forceEmit = true))
+			}
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
+			val unpausedPropFrames = mgr.proportions.snapshot(rig.hpm).frameCount
+			assertEquals(5, unpausedPropFrames, "Expected 5 unpaused Proportions frames before pauseTracking")
+
+			// Enable pauseTracking and feed changing poses up to t0 + 299.999 s
+			rig.skeleton.setPauseTracking(true, "unit-test")
+			mgr.onPauseTracking()
+			assertTrue(rig.skeleton.getPauseTracking())
+			for (step in 1..5) {
+				val pausedNs = t0 + step * 50_000_000_000L
+				rig.head.position = Vector3(0f, (1.65 - 0.12 * step).toFloat(), 0f)
+				rig.imus[IkDefaults.IMU_CHEST].setRotation(eulerDegYzx(15.0 * step, -10.0 * step, 0.0))
+				rig.skeleton.stampSyntheticPackets(pausedNs)
+				mgr.preUpdatePose(pausedNs)
+			}
+			val justBeforeLimitNs = t0 + 299_999_999_999L
+			rig.skeleton.stampSyntheticPackets(justBeforeLimitNs)
+			mgr.preUpdatePose(justBeforeLimitNs)
+			assertTrue(rec.isCalibRecording, "Calibration recording must stay active before 300 s limit")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
+			assertEquals(
+				unpausedPropFrames,
+				mgr.proportions.snapshot(rig.hpm).frameCount,
+				"Zero paused frames may be ingested into Proportions while pauseTracking is active",
+			)
+
+			// Advance to 300 s while STILL paused -> auto-stop closes autocalib_* and enters SOLVING without committing yet
+			val atLimitNs = t0 + 300_000_000_000L
+			rig.skeleton.stampSyntheticPackets(atLimitNs)
+			mgr.preUpdatePose(atLimitNs)
+			assertTrue(rig.skeleton.getPauseTracking())
+			assertFalse(rec.isCalibRecording, "300 s auto-stop during pauseTracking must close calibration recording")
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVING, mgr.proportions.captureState)
+
+			// Extra tick while still paused must keep solve commit deferred
+			mgr.preUpdatePose(atLimitNs + 50_000_000L)
+			val pausedPropSnap = mgr.forceRefreshSnapshot()
+			assertTrue(pausedPropSnap.proportions.autoStoppedAtLimit)
+			assertNotNull(pausedPropSnap.proportions.savedRecordingName)
+			assertTrue(pausedPropSnap.proportions.savedRecordingName!!.startsWith("autocalib_proportions_"))
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVING.name, pausedPropSnap.proportions.captureState)
+
+			// Unpause and verify awaitCalibration() publishes cleanly (ERROR since only 5 unpaused frames existed)
+			rig.skeleton.setPauseTracking(false, "unit-test")
+			mgr.onUnpauseTracking()
+			val propDoneSnap = mgr.awaitCalibration()
+			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, mgr.proportions.captureState)
+			assertTrue(propDoneSnap.proportions.autoStoppedAtLimit)
+			assertNotNull(propDoneSnap.proportions.savedRecordingPath)
+			val propBin = File(propDoneSnap.proportions.savedRecordingPath!!)
+			assertTrue(propBin.isFile)
+			assertEquals(propBin.length(), propDoneSnap.proportions.savedRecordingBytes)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, propBin.length())
+
+			// Part B: Auto-Mount calibration auto-stops at 300 s during pauseTracking with 0 paused frames ingested
+			rig.head.position = Vector3(0f, 1.65f, 0f)
+			rig.head.setRotation(Quaternion.IDENTITY)
+			for (k in 0 until 9) rig.imus[k].setRotation(Quaternion.IDENTITY)
+			mgr.hmdRecenterGuard.reset()
+
+			val t1 = t0 + 301_000_000_000L
+			mgr.handleMountingAction("start")
+			rec.startCalibRecording("mounting", calibDir)
+			assertTrue(mgr.mounting.isActive)
+			assertTrue(rec.isCalibRecording)
+			for (i in 0 until 6) {
+				val tickNs = t1 + i * 20_000_000L
+				rig.skeleton.stampSyntheticPackets(tickNs)
+				mgr.preUpdatePose(tickNs)
+				rig.skeleton.updateBones()
+				rec.capturePrePip()
+				assertTrue(rec.capturePostPose(nowNsOverride = tickNs, forceEmit = true))
+			}
+			val mountBeforePause = mgr.mounting.snapshot()
+			assertEquals(ContinuousMountingCalibrator.State.STANDING.name, mountBeforePause.state)
+			assertTrue(mountBeforePause.elapsedSec > 0.0)
+
+			rig.skeleton.setPauseTracking(true, "unit-test")
+			mgr.onPauseTracking()
+			for (step in 1..4) {
+				val pausedNs = t1 + step * 60_000_000_000L
+				rig.head.position = Vector3(0f, 1.05f, 0f)
+				for (k in 0 until 9) rig.imus[k].setRotation(eulerDegYzx(0.0, 50.0, 0.0))
+				rig.skeleton.stampSyntheticPackets(pausedNs)
+				mgr.preUpdatePose(pausedNs)
+			}
+			val mountBeforeLimitNs = t1 + 299_999_999_999L
+			rig.skeleton.stampSyntheticPackets(mountBeforeLimitNs)
+			mgr.preUpdatePose(mountBeforeLimitNs)
+			assertTrue(rec.isCalibRecording)
+			assertTrue(mgr.mounting.isActive)
+			val mountStillPaused = mgr.mounting.snapshot()
+			assertEquals(ContinuousMountingCalibrator.State.STANDING.name, mountStillPaused.state)
+			assertFalse(mountStillPaused.standLocked)
+			assertEquals(mountBeforePause.elapsedSec, mountStillPaused.elapsedSec, 1e-9, "Zero paused frames may advance Auto-Mount elapsedSec")
+			assertEquals(mountBeforePause.squatPeakDeg, mountStillPaused.squatPeakDeg, 1e-9, "Zero paused frames may update Auto-Mount squatPeakDeg")
+
+			val mountAtLimitNs = t1 + 300_000_000_000L
+			rig.skeleton.stampSyntheticPackets(mountAtLimitNs)
+			mgr.preUpdatePose(mountAtLimitNs)
+			assertFalse(rec.isCalibRecording, "Auto-Mount 300 s auto-stop during pauseTracking must close calibration recording")
+			assertEquals(ContinuousMountingCalibrator.State.SOLVING, mgr.mounting.state)
+			mgr.preUpdatePose(mountAtLimitNs + 50_000_000L)
+			val pausedMountSnap = mgr.forceRefreshSnapshot()
+			assertEquals(ContinuousMountingCalibrator.State.SOLVING.name, pausedMountSnap.mounting.state)
+			assertTrue(pausedMountSnap.mounting.autoStoppedAtLimit)
+			assertNotNull(pausedMountSnap.mounting.savedRecordingName)
+			assertTrue(pausedMountSnap.mounting.savedRecordingName!!.startsWith("autocalib_mounting_"))
+
+			rig.skeleton.setPauseTracking(false, "unit-test")
+			mgr.onUnpauseTracking()
+			val mountDoneSnap = mgr.awaitCalibration()
+			assertFalse(mgr.mounting.isActive)
+			assertTrue(mountDoneSnap.mounting.autoStoppedAtLimit)
+			assertNotNull(mountDoneSnap.mounting.lastResult)
+			assertNotNull(mountDoneSnap.mounting.savedRecordingPath)
+			val mountBin = File(mountDoneSnap.mounting.savedRecordingPath!!)
+			assertTrue(mountBin.isFile)
+			assertEquals(mountBin.length(), mountDoneSnap.mounting.savedRecordingBytes)
+			assertEquals(HighRateRecorder.HEADER_BYTES + 6L * HighRateRecorder.RECORD_BYTES, mountBin.length())
+		} finally {
+			rig.skeleton.setPauseTracking(false, "unit-test-cleanup")
+			rig.shutdown()
+		}
+	}
 }

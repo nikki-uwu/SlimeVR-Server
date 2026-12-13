@@ -108,6 +108,8 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 	val mountable = BooleanArray(slots) { true }
 	private val hands = HandFallbackCache()
 	private val lastStamp = LongArray(slots)
+	private val lastAccelStamp = LongArray(slots)
+	private val sample7 = FloatArray(7)
 	private var lastHead = 0L
 	private var lastNs = Long.MIN_VALUE
 	private var nextNs = Long.MIN_VALUE
@@ -184,7 +186,9 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		var advanced = headStamp > lastHead
 		for (k in 0 until slots) {
 			val tr = sources[k] ?: continue
-			if (tr.status.sendData && tr.lastDataTickNs > lastStamp[k]) advanced = true
+			if (tr.status.sendData && (tr.lastDataTickNs > lastStamp[k] || tr.accelReceiptTickNs() > lastAccelStamp[k])) {
+				advanced = true
+			}
 		}
 		if (!advanced) return false
 		lastHead = headStamp
@@ -210,27 +214,31 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 			val limit = if (imu) max(CAPTURE_AGE_NS, (IkDefaults.hardPacketAgeMs(tr) * 1e6).toLong()) else CAPTURE_AGE_NS
 			if (stamp <= 0L || stamp < lastStamp[k] || now - stamp > limit) continue
 			lastStamp[k] = stamp
-			val qr = tr.getRawRotation()
-			if (!IkMath.isFiniteNonZeroQuat(qr)) continue
+			val hasAcc = imu && IkDefaults.isPhysicalImuWithAccel(tr)
+			var accelFresh = false
+			if (hasAcc) {
+				val accStamp = tr.accelReceiptTickNs()
+				if (accStamp > 0L && accStamp >= lastAccelStamp[k] && (now - accStamp) <= limit) {
+					lastAccelStamp[k] = accStamp
+					accelFresh = true
+				}
+			}
+			val flags = tr.writeRawRotationAndRawWorldAccel(sample7, 0, accelFresh, sample7, 4)
+			if ((flags and 1) == 0) continue
 			mask = mask or (1 shl k)
 			val o = i * slots + k
-			q[o * 4] = qr.x
-			q[o * 4 + 1] = qr.y
-			q[o * 4 + 2] = qr.z
-			q[o * 4 + 3] = qr.w
+			q[o * 4] = sample7[0]
+			q[o * 4 + 1] = sample7[1]
+			q[o * 4 + 2] = sample7[2]
+			q[o * 4 + 3] = sample7[3]
 			isImu[k] = imu
 			mountable[k] = imu && tr.allowMounting
 			arms[k] = tr.resetsHandler.armsResetMode
-			hasAcceleration[k] = imu && IkDefaults.isPhysicalImuWithAccel(tr)
-			if (hasAcceleration[k]) {
-				val acc = tr.getRawAcceleration()
-				if (IkMath.isFiniteXYZ(acc.x, acc.y, acc.z)) {
-					a[o * 3] = acc.x
-					a[o * 3 + 1] = acc.y
-					a[o * 3 + 2] = acc.z
-				} else {
-					for (j in 0..2) a[o * 3 + j] = Float.NaN
-				}
+			hasAcceleration[k] = hasAcc
+			if (accelFresh && (flags and 2) != 0) {
+				a[o * 3] = sample7[4]
+				a[o * 3 + 1] = sample7[5]
+				a[o * 3 + 2] = sample7[6]
 			} else {
 				for (j in 0..2) a[o * 3 + j] = Float.NaN
 			}

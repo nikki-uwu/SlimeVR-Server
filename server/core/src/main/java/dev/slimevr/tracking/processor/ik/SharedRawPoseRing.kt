@@ -140,23 +140,21 @@ class SharedRawPoseRing @JvmOverloads constructor(val minDtS: Double = DEFAULT_M
 			val aOff = k * 3
 			var ok = false
 			if (tr != null && tr.status.sendData && IkDefaults.isPhysicalBodyImuBase(tr)) {
-				val qr = tr.getRawRotation()
-				val acc = tr.getAcceleration()
-				if (IkMath.isFiniteNonZeroQuat(qr)) {
+				val tickNs = tr.lastDataTickNs
+				val maxAgeNs = (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong()
+				val accTickNs = tr.accelReceiptTickNs()
+				val accelFresh = tr.hasAcceleration && tr.accelPolarityTrusted && accTickNs > 0L && (nowNs - accTickNs) <= maxAgeNs
+				val flags = tr.writeRawRotationAndCanonicalAccel(scratchQRaw36, qOff, accelFresh, scratchARaw27, aOff)
+				if ((flags and 1) != 0) {
 					ok = true
 					conn = conn or (1 shl k)
 					if (tr.hasAcceleration && !tr.accelPolarityTrusted) qMask = qMask or (1 shl k)
-					val tickNs = tr.lastDataTickNs
-					val maxAgeNs = (IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0).toLong()
 					if (tickNs > 0L && (nowNs - tickNs) <= maxAgeNs) fresh = fresh or (1 shl k)
-					scratchQRaw36[qOff] = qr.x
-					scratchQRaw36[qOff + 1] = qr.y
-					scratchQRaw36[qOff + 2] = qr.z
-					scratchQRaw36[qOff + 3] = qr.w
-					val validAcceleration = tr.hasAcceleration && tr.accelPolarityTrusted && IkMath.isFiniteVec3(acc)
-					scratchARaw27[aOff] = if (validAcceleration) acc.x else Float.NaN
-					scratchARaw27[aOff + 1] = if (validAcceleration) acc.y else Float.NaN
-					scratchARaw27[aOff + 2] = if (validAcceleration) acc.z else Float.NaN
+					if (!accelFresh || (flags and 2) == 0) {
+						scratchARaw27[aOff] = Float.NaN
+						scratchARaw27[aOff + 1] = Float.NaN
+						scratchARaw27[aOff + 2] = Float.NaN
+					}
 					if (k < CORE_SLOTS && (tr.needReset || !tr.writePhysicsRotationXyzw(scratchQPhys28, qOff))) {
 						zeroQuat(scratchQPhys28, qOff)
 					}

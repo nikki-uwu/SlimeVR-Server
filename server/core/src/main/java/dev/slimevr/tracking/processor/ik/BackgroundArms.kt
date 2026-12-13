@@ -176,7 +176,7 @@ internal class BackgroundArms(val w: BgWindow) {
 	private fun evidenceTime(j: Int): Double {
 		val i = j * 2
 		val seq = w.start + i - 1L
-		return if (seq >= 0L && w.measured(i, HAND_CARRIED shl side)) {
+		return if (i > 0 && w.measured(i, HAND_CARRIED shl side)) {
 			w.ring.t[index(seq)]
 		} else {
 			w.time(i)
@@ -315,7 +315,9 @@ internal class BackgroundArms(val w: BgWindow) {
 		while (head > 0 && w.span[head].yaw && w.span[head].transport and mask != 0) head--
 		item.head = head
 		val prior = w.next.arms[side]
-		if (head > 0) prior.clear()
+		val headGauge = w.span[head].gauge
+		if (head > 0 && prior.gauge != headGauge) prior.clear()
+		prior.gauge = headGauge
 		eligible.fill(false)
 		for (s in head until w.spans) {
 			val p = w.span[s]
@@ -357,7 +359,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (i and 255 == 0) w.check()
 			val bits = w.status[i] and OK.inv()
 			val ok = bits and valid == valid && bits and (FROZEN shl side) == 0 && w.time(i) > w.next.shoulderSince
-			if (i > p.lo && (prev != ok || bits and ((JUMP shl side) or CUT) != 0)) {
+			if ((i > p.lo && prev != ok) || bits and ((JUMP shl side) or CUT) != 0) {
 				for (j in max(p.lo, i - EDGE_PAD) until i) w.status[j] = w.status[j] and OK.inv()
 				spoiled = i + EDGE_PAD
 			}
@@ -1169,18 +1171,14 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (bins[m].swap) swaps++
 		}
 		if (swaps > 0 && swaps >= ranges) return
+		val cold = w.anchored and (1 shl side) == 0
+		val planeTwist = history.twist
 		val inferred = pure != null || ranges >= 2
 		pureOut.gauge = -1
 		fusedOut.gauge = -1
 		if (inferred) {
 			heading.infer(bins, size, side, pure, pureOut)
-			if (ranges > 0) {
-				// A tight global distance fit can result from opposing shoulder shifts.
-				// Do not use this unresolved first fit to train the plane that checks it.
-				val cold = w.anchored and (1 shl side) == 0
-				if (cold) leverage()
-				if (!cold || !mirage()) calibrate(history, cold && weakTurn())
-			}
+			if (!cold && ranges > 0) calibrate(history, false)
 		}
 		var active = 0
 		var planes = 0
@@ -1190,7 +1188,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		swaps = 0
 		for (m in 0 until size) {
 			val b = bins[m]
-			if (history.twist.isFinite()) plane(m, history.twist)
+			if (planeTwist.isFinite()) plane(m, planeTwist)
 			if (b.swap) swaps++
 			if (b.weight > 0.0) active++
 			if (b.planeWeight > 0.0) planes++
@@ -1212,13 +1210,16 @@ internal class BackgroundArms(val w: BgWindow) {
 
 		val angle = candidate(r.tPubSec)
 		val bit = 1 shl side
-		if (w.anchored and bit == 0 &&
+		if (cold &&
 			!switched &&
 			!possible &&
 			guard.hold(bins, size, w.applied[side] * DEG_TO_RAD, angle, nearest.sigma)
 		) {
 			r.armGuardHeldMask = r.armGuardHeldMask or bit
 			return
+		}
+		if (cold && !planeTwist.isFinite() && inferred && ranges > 0 && !mirage()) {
+			calibrate(history, weakTurn())
 		}
 		val k = side + 7
 		history.lastEvidence = newest

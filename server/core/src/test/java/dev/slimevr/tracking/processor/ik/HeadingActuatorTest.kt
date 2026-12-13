@@ -60,6 +60,7 @@ class HeadingActuatorTest {
 		val posture = PostureAndStandingState()
 		val ledger = YawGaugeLedger()
 		val otpe = OnlineTrackerPositionEstimator()
+		val seated = SeatedLyingDriftEstimator()
 		val bgRef: BackgroundReferenceEstimator? = if (attachBg) {
 			BackgroundReferenceEstimator(startBackgroundWorker = false)
 		} else {
@@ -122,7 +123,7 @@ class HeadingActuatorTest {
 				it.setEnabledState(true)
 				it.setBoneOffsetsFromSkeleton(skeleton)
 			}
-			actuator = HeadingActuator(otpe, ledger, null, bgRef)
+			actuator = HeadingActuator(otpe, ledger, seated, bgRef)
 			actuator.setEnabledState(true)
 		}
 
@@ -298,6 +299,7 @@ class HeadingActuatorTest {
 			psiArmL: Double = 0.0,
 			psiArmR: Double = 0.0,
 			armDiagPrec: Double = 400.0,
+			minEigBg: DoubleArray? = null,
 		) {
 			val bg = bgRef ?: error("bgRef not attached")
 			val res = BackgroundReferenceEstimator.BackgroundReferenceResult()
@@ -305,6 +307,8 @@ class HeadingActuatorTest {
 			res.solveSeq = (publication?.solveSeq ?: 0L) + 1L
 			res.rc = actuator.currentRc
 			res.mountEpoch = bg.getCurrentMountEpoch()
+			res.armEpoch[0] = bg.getArmEpoch(0)
+			res.armEpoch[1] = bg.getArmEpoch(1)
 			res.tPubSec = sessionStartS + (timeNs - 1_000_000_000L) * 1e-9
 			res.tSolveSec = res.tPubSec
 			res.windowEndTSec = res.tPubSec
@@ -313,6 +317,10 @@ class HeadingActuatorTest {
 			res.hasLeftArm = hasLeft
 			res.hasRightArm = hasRight
 			res.lsPub7x7.fill(0.0)
+			if (minEigBg != null) {
+				minEigBg.copyInto(res.minEigBg, 0, 0, minOf(minEigBg.size, res.minEigBg.size))
+				res.slipCleanBg.fill(true)
+			}
 			for (k in 0 until 7) {
 				res.psiBgDeg[k] = psiBodyDeg[k]
 				res.obsState[k] = obsBody[k]
@@ -943,43 +951,183 @@ class HeadingActuatorTest {
 		}
 	}
 
+	/**
+	 * Invariant: BodyHeading.strapWeights loop ramp uses C^1 smoothstep(0.0, 1.5, min(E0, E1, E8)),
+	 * returning 0.0 at 0.0, < 1e-5 at 0.001 noise, smoothstep(0.05/1.5) at 0.05, 0.5*torsoSupport
+	 * at 0.75, full torsoSupport at >= 1.5, and 0.0 on NaN.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
 	@Test
 	fun testBodyHeadingStrapWeightsMinEigFloor() {
-		// Invariant: BodyHeading.strapWeights loop bypass requires minEig >= 3.0 on all three
-		// torso loop edges (E0, E1, E8), matching w_strap = smoothstep(3.0, 12.0, minEig).
-		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
 		val out = DoubleArray(7)
-		val tiny = DoubleArray(9) { 0.05 }
-		BodyHeading.strapWeights(tiny, hasWaist = true, out = out, torsoSupport = 1.0)
+		val zero = DoubleArray(9) { 0.0 }
+		BodyHeading.strapWeights(zero, hasWaist = true, out = out, torsoSupport = 1.0)
 		assertEquals(1.0, out[IkDefaults.IMU_CHEST], 1e-12)
-		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12, "Unconverged minEig < 3.0 must not unlock HIP strapWeight")
-		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12, "Unconverged minEig < 3.0 must not unlock WAIST strapWeight")
+		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12, "Zero minEig must give 0.0 HIP strapWeight")
+		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12, "Zero minEig must give 0.0 WAIST strapWeight")
 		for (k in 3..6) assertEquals(0.0, out[k], 1e-12, "Leg slot $k must inherit 0.0 torso strapWeight")
 
-		val belowFloor = doubleArrayOf(2.99, 12.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 2.99)
-		BodyHeading.strapWeights(belowFloor, hasWaist = true, out = out, torsoSupport = 1.0)
-		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12)
-		assertEquals(1.0, out[IkDefaults.IMU_WAIST], 1e-12)
+		val noise = DoubleArray(9) { 0.001 }
+		BodyHeading.strapWeights(noise, hasWaist = true, out = out, torsoSupport = 1.0)
+		assertTrue(out[IkDefaults.IMU_HIP] > 0.0 && out[IkDefaults.IMU_HIP] < 1e-5, "0.001 noise must be < 1e-5, got ${out[IkDefaults.IMU_HIP]}")
+		assertTrue(out[IkDefaults.IMU_WAIST] > 0.0 && out[IkDefaults.IMU_WAIST] < 1e-5, "0.001 noise must be < 1e-5, got ${out[IkDefaults.IMU_WAIST]}")
 
-		val atFloor = doubleArrayOf(3.0, 3.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 3.0)
-		BodyHeading.strapWeights(atFloor, hasWaist = true, out = out, torsoSupport = 0.85)
+		val low = DoubleArray(9) { 0.05 }
+		BodyHeading.strapWeights(low, hasWaist = true, out = out, torsoSupport = 1.0)
+		val expectLow = PostureAndStandingState.smoothstep(0.05 / BodyHeading.LOOP_STRAP_EIG_HI)
+		assertEquals(expectLow, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(expectLow, out[IkDefaults.IMU_WAIST], 1e-12)
+
+		val mid = doubleArrayOf(0.75, 0.75, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 0.75)
+		BodyHeading.strapWeights(mid, hasWaist = true, out = out, torsoSupport = 0.85)
+		assertEquals(0.5 * 0.85, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(0.5 * 0.85, out[IkDefaults.IMU_WAIST], 1e-12)
+		assertEquals(0.5 * 0.85, out[IkDefaults.IMU_L_THIGH], 1e-12)
+
+		val atHi = doubleArrayOf(1.5, 1.5, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 1.5)
+		BodyHeading.strapWeights(atHi, hasWaist = true, out = out, torsoSupport = 0.85)
 		assertEquals(0.85, out[IkDefaults.IMU_HIP], 1e-12)
 		assertEquals(0.85, out[IkDefaults.IMU_WAIST], 1e-12)
 		assertEquals(0.85, out[IkDefaults.IMU_L_THIGH], 1e-12)
+
+		val aboveHi = doubleArrayOf(2.99, 12.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 2.99)
+		BodyHeading.strapWeights(aboveHi, hasWaist = true, out = out, torsoSupport = 0.85)
+		assertEquals(0.85, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(1.0, out[IkDefaults.IMU_WAIST], 1e-12)
 
 		val withNan = doubleArrayOf(Double.NaN, 5.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 5.0)
 		BodyHeading.strapWeights(withNan, hasWaist = true, out = out, torsoSupport = 1.0)
 		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12)
 		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12)
+
+		BodyHeading.strapWeights(atHi, hasWaist = true, out = out, torsoSupport = Double.NaN)
+		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12)
 	}
 
+	/**
+	 * Invariant: HeadingActuator.blendBody is decoupled from fast Svf4FastObserver.torsoSupport,
+	 * so OBS_BRIDGED and isReducing are not unlocked on unconverged torso (minEig < 3.0 / < 12.0)
+	 * even when fast torsoSupport is near 1.0.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testBlendBodyDecoupledFromFastTorsoSupport() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = true)
+		try {
+			rig.otpe.onMountingOrFullReset()
+			rig.ampScale = 0.10
+			val seeded = doubleArrayOf(12.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+			rig.yawDriftDeg[IkDefaults.IMU_HIP] = 12.0
+			rig.yawDriftDeg[IkDefaults.IMU_WAIST] = 12.0
+			rig.actuator.seedRefEqualizeState(seeded, isUprightStart = true)
+			rig.stepTicks(count = 4000, dtS = 0.005, runObserverEvery = 1000)
+			rig.stepTicks(count = 1, dtS = 0.005)
+
+			val obsField = HeadingActuator::class.java.getDeclaredField("observation").apply { isAccessible = true }
+			val obs = obsField.get(rig.actuator) as? Svf4FastObserver.Result
+			assertTrue(obs != null && obs.torsoSupport > 0.9, "Expected strong fast torsoSupport > 0.9, got ${obs?.torsoSupport}")
+
+			val onlineEig = DoubleArray(9)
+			rig.otpe.copyOnlineGreenMinEig9(onlineEig)
+			assertEquals(0.0, onlineEig[0], 1e-9, "E0 must remain unconverged online")
+			assertEquals(0.0, onlineEig[1], 1e-9, "E1 must remain unconverged online")
+			assertEquals(0.0, onlineEig[8], 1e-9, "E8 must remain unconverged online")
+
+			// Case A: OBS_BRIDGED at +25 deg with minEigBg = 2.0 (< 3.0, >= 1.5) must NOT unlock HIP/WAIST.
+			val eigUnconverged = doubleArrayOf(2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0)
+			rig.publishSyntheticBg(
+				psiBodyDeg = doubleArrayOf(25.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+				obsBody = intArrayOf(
+					BackgroundReferenceEstimator.OBS_BRIDGED,
+					BackgroundReferenceEstimator.OBS_BRIDGED,
+					BackgroundReferenceEstimator.OBS_OBSERVED,
+					0,
+					0,
+					0,
+					0,
+				),
+				sigmaBodyDeg = 2.0,
+				bodyDiagPrec = 4000.0,
+				minEigBg = eigUnconverged,
+			)
+			rig.stepTicks(count = 400, dtS = 0.005)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_HIP) < 13.0,
+				"OBS_BRIDGED must not unlock unconverged HIP via fast torsoSupport, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_HIP)}",
+			)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_WAIST) < 13.0,
+				"OBS_BRIDGED must not unlock unconverged WAIST via fast torsoSupport, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_WAIST)}",
+			)
+
+			// Case B: isReducing OBS_OBSERVED toward 0 deg with minEigBg = 4.0 (strap < 1.0) must NOT unlock reduction.
+			val eigPartial = doubleArrayOf(4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0)
+			rig.publishSyntheticBg(
+				psiBodyDeg = DoubleArray(7),
+				obsBody = intArrayOf(
+					BackgroundReferenceEstimator.OBS_OBSERVED,
+					BackgroundReferenceEstimator.OBS_OBSERVED,
+					BackgroundReferenceEstimator.OBS_OBSERVED,
+					0,
+					0,
+					0,
+					0,
+				),
+				sigmaBodyDeg = 2.0,
+				bodyDiagPrec = 4000.0,
+				minEigBg = eigPartial,
+			)
+			rig.stepTicks(count = 400, dtS = 0.005)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_HIP) > 11.0,
+				"isReducing must not unlock partially converged HIP via fast torsoSupport, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_HIP)}",
+			)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_WAIST) > 11.0,
+				"isReducing must not unlock partially converged WAIST via fast torsoSupport, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_WAIST)}",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: Svf4FastObserver torsoSupport is gated by min(roomInfo, E8, min(E0, E1)) over
+	 * [MIN_EDGE_INFO = 180.0, FULL_EDGE_INFO = 281.25], returning 0.0 at <= 180.0, 0.5 at 230.625,
+	 * and 1.0 at >= 281.25 for ideal closure and consistency.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testSvf4FastObserverYawInfoGate() {
+		val scale = 6.0 * IkDefaults.DEG_TO_RAD
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(180.0, 400.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(400.0, 180.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(400.0, 400.0, 180.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(120.0, 400.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.5, Svf4FastObserver.torsoLoopSupport(230.625, 400.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.5, Svf4FastObserver.torsoLoopSupport(400.0, 230.625, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.5, Svf4FastObserver.torsoLoopSupport(400.0, 400.0, 230.625, 0.0, 0.98, scale), 1e-12)
+		assertEquals(1.0, Svf4FastObserver.torsoLoopSupport(281.25, 400.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(1.0, Svf4FastObserver.torsoLoopSupport(500.0, 500.0, 500.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.25, Svf4FastObserver.torsoLoopSupport(230.625, 400.0, 400.0, scale, 0.98, scale), 1e-12)
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(Double.NaN, 400.0, 400.0, 0.0, 0.98, scale), 1e-12)
+		assertEquals(0.0, Svf4FastObserver.torsoLoopSupport(400.0, 0.0, 400.0, 0.0, 0.98, scale), 1e-12)
+	}
+
+	/**
+	 * Invariant: (1) CHEST/HIP gain ramps smoothly from 0.0 at local=135.0 to 0.80 at
+	 * local=180.0 with zero discontinuity across 180.0 and exact C5 gain for local>=180.0;
+	 * (2) brief pause (5 s <= MAX_CAL_PAUSE_S = 10 s) freezes active integration and still
+	 * calibrates within 60 s wall age, while long pause (70 s > 10 s) rejects stale baseline writes.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
 	@Test
 	fun testSvf4FastObserverSmoothGainRampAndPauseFrozenCalWindow() {
-		// Invariant: (1) CHEST/HIP gain ramps smoothly from 0.0 at local=135.0 to 0.80 at
-		// local=180.0 with zero discontinuity across 180.0 and exact C5 gain for local>=180.0,
-		// while preserving weak-room protection (gain==0 for local<=135.0); (2) paused wall
-		// time does not expire CAL_WINDOW_MAX_S (60 s).
-		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
 		for (slot in intArrayOf(IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST)) {
 			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 90.0, 90.0, 1.0), 1e-12)
 			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 134.99, 250.0, 1.0), 1e-12)
@@ -1011,22 +1159,403 @@ class HeadingActuatorTest {
 		val limbPartial = Svf4FastObserver.nodeGain(IkDefaults.IMU_L_SHIN, 300.0, 150.0, 1.0)
 		assertTrue(limbPartial > 0.1 && limbPartial < 0.5, "Limb partial-room cap out of range: $limbPartial")
 
-		// Pause for 70 s (> CAL_WINDOW_MAX_S = 60 s) after 5 s active: active elapsed stays < 60 s so cal locks.
+		// (a) Brief pause (5 s <= MAX_CAL_PAUSE_S = 10 s) after 5 s active: freezes integration
+		// and still calibrates once active elapsed reaches >= 10 s within 60 s wall age.
+		val briefRig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = false)
+		try {
+			briefRig.seedConvergedStraps()
+			briefRig.ampScale = 0.08
+			briefRig.yawDriftDeg.fill(10.0)
+			briefRig.actuator.onFullReset(headingAligned = true)
+			briefRig.stepTicks(count = 1000, dtS = 0.005)
+			briefRig.actuator.onPauseTrackingChanged(true)
+			briefRig.timeNs += 5_000_000_000L
+			briefRig.actuator.onPauseTrackingChanged(false)
+			// Only 3 s active after unpause (8 s total active < 10 s, 13 s wall): must NOT lock yet.
+			briefRig.stepTicks(count = 600, dtS = 0.005, runObserverEvery = 600)
+			briefRig.stepTicks(count = 1, dtS = 0.005)
+			assertFalse(briefRig.actuator.isCalLocked(), "Brief pause must freeze active elapsed below 10 s")
+			// Add 6 s more active (14 s total active >= 10 s, 19 s wall <= 60 s): must lock cleanly.
+			briefRig.stepTicks(count = 1200, dtS = 0.005, runObserverEvery = 600)
+			briefRig.stepTicks(count = 1, dtS = 0.005)
+			assertTrue(briefRig.actuator.isCalLocked(), "Brief 5 s pause within 60 s wall age must still calibrate")
+		} finally {
+			briefRig.shutdown()
+		}
+
+		// (b) Long pause (70 s > MAX_CAL_PAUSE_S = 10 s) after 5 s active: rejects stale baseline writes.
+		val longRig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = false)
+		try {
+			longRig.seedConvergedStraps()
+			longRig.ampScale = 0.08
+			longRig.yawDriftDeg.fill(10.0)
+			longRig.actuator.onFullReset(headingAligned = true)
+			longRig.stepTicks(count = 1000, dtS = 0.005)
+			longRig.actuator.onPauseTrackingChanged(true)
+			longRig.timeNs += 70_000_000_000L
+			longRig.actuator.onPauseTrackingChanged(false)
+			longRig.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 700)
+			longRig.stepTicks(count = 1, dtS = 0.005)
+			assertFalse(longRig.actuator.isCalLocked(), "Long 70 s pause must reject stale baseline zero writes")
+		} finally {
+			longRig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (134932 regression): an edge unseen before a 70 s pause must NOT adopt its
+	 * post-pause drifted angle as a zero reference baseline once it becomes observed.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testLongPauseBlocksUnseenEdgeZeroBaselineAdoption() {
 		val rig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = false)
 		try {
 			rig.seedConvergedStraps()
-			rig.ampScale = 0.08
-			rig.yawDriftDeg.fill(10.0)
+			rig.ampScale = 0.10
+			rig.yawDriftDeg.fill(0.0)
+			rig.bodyTrackers[IkDefaults.IMU_R_SHIN]!!.status = TrackerStatus.TIMED_OUT
 			rig.actuator.onFullReset(headingAligned = true)
-			rig.stepTicks(count = 1000, dtS = 0.005)
+			rig.stepTicks(count = 3600, dtS = 0.005, runObserverEvery = 900)
+			rig.stepTicks(count = 1, dtS = 0.005)
+			assertTrue(rig.actuator.isCalLocked(), "Healthy edges must calibrate while R_SHIN is unseen")
+
+			// 70 s pause: physical wall age exceeds CAL_WINDOW_MAX_S and MAX_CAL_PAUSE_S.
 			rig.actuator.onPauseTrackingChanged(true)
 			rig.timeNs += 70_000_000_000L
 			rig.actuator.onPauseTrackingChanged(false)
-			rig.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 700)
+
+			// Unseen R_SHIN returns with +18 deg drift: must NOT be adopted as zero baseline.
+			rig.bodyTrackers[IkDefaults.IMU_R_SHIN]!!.status = TrackerStatus.OK
+			rig.yawDriftDeg[IkDefaults.IMU_R_SHIN] = 18.0
+			rig.stepTicks(count = 3600, dtS = 0.005, runObserverEvery = 900)
 			rig.stepTicks(count = 1, dtS = 0.005)
-			assertTrue(rig.actuator.isCalLocked(), "Paused wall time must not expire CAL_WINDOW_MAX_S")
+			assertTrue(
+				rig.actuator.getSvfObsDeg(IkDefaults.IMU_R_SHIN) > 12.0,
+				"Unseen edge after 70 s pause must not adopt +18 deg drift as zero, got obs=${rig.actuator.getSvfObsDeg(IkDefaults.IMU_R_SHIN)}",
+			)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN) > 2.0,
+				"Unseen edge after 70 s pause must recover drift, got applied=${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN)}",
+			)
 		} finally {
 			rig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: onSensorBindingsChanged preserves the shared chip clock and unchanged slot receipts
+	 * while clearing only changed slot receipts, so (a) a 300 ms gap after replacing R_UA triggers
+	 * onClockGap on HIP with 0 block admissions, and (b) normal 5 ms / delayed 45 ms ticks keep
+	 * unchanged CHEST/HIP continuous while rejecting only replaced R_UA's stale receipt.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testSensorBindingChangePreservesSharedChipClockAndUnchangedReceipts() {
+		// (a) Replacing R_UA + 300 ms gap triggers onClockGap on HIP with 0 block admissions.
+		val gapRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = false)
+		try {
+			gapRig.seedConvergedStraps()
+			gapRig.ampScale = 0.0
+			gapRig.stepTicks(count = 600, dtS = 0.005) // 3.0 s quiet accumulation
+			assertTrue(gapRig.seated.debugStftCount(IkDefaults.IMU_HIP) > 50)
+			assertTrue(gapRig.seated.debugBlkFreshCount(IkDefaults.IMU_HIP) > 50)
+
+			gapRig.actuator.onSensorBindingsChanged(1 shl IkDefaults.IMU_R_UA)
+			gapRig.timeNs += 295_000_000L // +5 ms inside stepTicks = 300 ms > MAX_STEP_DT_S (250 ms)
+			gapRig.stepTicks(count = 1, dtS = 0.005)
+			assertEquals(0, gapRig.seated.debugStftCount(IkDefaults.IMU_HIP), "300 ms gap after binding change must fire onClockGap")
+			assertEquals(0, gapRig.seated.debugBlkFreshCount(IkDefaults.IMU_HIP), "300 ms gap must clear partial HIP block")
+			assertEquals(0L, gapRig.seated.getTelemetry().blk5AdmittedCount[IkDefaults.IMU_HIP], "0 block admissions on 300 ms gap")
+		} finally {
+			gapRig.shutdown()
+		}
+
+		// (b) Replacing R_UA + normal 5 ms ticks keeps unchanged CHEST/HIP continuous while clearing only R_UA receipt.
+		val contRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = false)
+		try {
+			contRig.seedConvergedStraps()
+			contRig.ampScale = 0.0
+			contRig.stepTicks(count = 200, dtS = 0.005) // 1.0 s: HIP=25, CHEST=53, R_UA=12 (well away from 125 wrap)
+			val hipBlkBefore = contRig.seated.debugBlkFreshCount(IkDefaults.IMU_HIP)
+			val chestBlkBefore = contRig.seated.debugBlkFreshCount(IkDefaults.IMU_CHEST)
+			val armBlkBefore = contRig.seated.debugBlkFreshCount(IkDefaults.IMU_R_UA)
+			val hipStftBefore = contRig.seated.debugStftCount(IkDefaults.IMU_HIP)
+
+			// Delayed 45 ms tick (> SAMPLE_DT_S = 40 ms, < hardPacketAgeMs = 50 ms) checks preserved chipReceipt.
+			contRig.actuator.onSensorBindingsChanged(1 shl IkDefaults.IMU_R_UA)
+			contRig.stepTicks(count = 1, dtS = 0.045)
+			assertTrue(
+				contRig.seated.debugBlkFreshCount(IkDefaults.IMU_HIP) > hipBlkBefore,
+				"Unchanged HIP receipt must stay valid across R_UA binding change",
+			)
+			assertTrue(
+				contRig.seated.debugBlkFreshCount(IkDefaults.IMU_CHEST) > chestBlkBefore,
+				"Unchanged CHEST receipt must stay valid across R_UA binding change",
+			)
+			assertEquals(
+				armBlkBefore,
+				contRig.seated.debugBlkFreshCount(IkDefaults.IMU_R_UA),
+				"Cleared R_UA receipt must block stale interpolation on the first post-change tick",
+			)
+			assertTrue(
+				contRig.seated.debugStftCount(IkDefaults.IMU_HIP) > hipStftBefore,
+				"Shared chip clock must stay continuous on valid post-change tick",
+			)
+
+			// Normal 5 ms ticks right after a binding change continue smoothly to admit a complete 5 s block.
+			// Slot 2 (CHEST) starts staggered at bin 28 (3.88 s initial partial + 5.00 s full = 8.88 s).
+			contRig.actuator.onSensorBindingsChanged(1 shl IkDefaults.IMU_R_UA)
+			val hipStftMid = contRig.seated.debugStftCount(IkDefaults.IMU_HIP)
+			contRig.stepTicks(count = 1, dtS = 0.005)
+			assertTrue(contRig.seated.debugStftCount(IkDefaults.IMU_HIP) >= hipStftMid, "5 ms tick must preserve continuity")
+			contRig.stepTicks(count = 1650, dtS = 0.005)
+			val tel = contRig.seated.getTelemetry()
+			assertTrue(tel.blk5AdmittedCount[IkDefaults.IMU_HIP] >= 1L, "Continuous HIP must admit 5 s block")
+			assertTrue(tel.blk5AdmittedCount[IkDefaults.IMU_CHEST] >= 1L, "Continuous CHEST must admit 5 s block")
+		} finally {
+			contRig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant (59.600 s pause bug): pause/unpause, calibration pause, and HMD stabilization retain
+	 * arm.evidence and arm.acquired in the same sensor frame so a post-pause publication carrying the
+	 * exact same armEvidenceSec is rejected, while genuinely newer evidence is accepted.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testPauseRetainsArmEvidenceAndBlocksStaleReconsumption() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.sessionStartS = 57.1
+			rig.stepTicks(count = 500, dtS = 0.005) // nowSec = 59.600 s
+			rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			val staleEvidence = rig.publication!!.armEvidenceSec[1]
+			assertEquals(59.600, staleEvidence, 1e-6)
+			rig.stepTicks(count = 60, dtS = 0.005)
+			val reached = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(reached > 0.2, "R_UA should advance before pause, got $reached")
+
+			// Tracking pause + unpause must retain arm.evidence (59.600 s).
+			rig.actuator.onPauseTrackingChanged(true)
+			rig.stepTicks(count = 20, dtS = 0.005)
+			rig.actuator.onPauseTrackingChanged(false)
+			rig.stepTicks(count = 100, dtS = 0.005)
+
+			// New solveSeq carrying the exact same 59.600 s armEvidenceSec must be rejected.
+			rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 25.0)
+			rig.publication!!.armEvidenceSec[1] = staleEvidence
+			rig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(
+				reached,
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Tracking pause must not allow stale 59.600 s arm evidence reconsumption",
+			)
+
+			// Calibration pause and HMD stabilizing must also retain arm.evidence.
+			rig.actuator.setPausedForCalibrationState(true)
+			rig.actuator.setPausedForCalibrationState(false)
+			rig.actuator.onHmdStabilizing(true)
+			rig.actuator.onHmdStabilizing(false)
+			rig.stepTicks(count = 100, dtS = 0.005)
+			rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 25.0)
+			rig.publication!!.armEvidenceSec[1] = staleEvidence
+			rig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(
+				reached,
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Calibration pause / HMD stabilizing must retain arm.evidence",
+			)
+
+			// Genuinely fresher evidence (> 59.600 s) is accepted cleanly.
+			rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 25.0)
+			rig.stepTicks(count = 100, dtS = 0.005)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > reached + 0.2,
+				"Fresher arm evidence after pause must resume advancing",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: bumping Left armEpoch in BackgroundReferenceEstimator withdraws ONLY the Left arm
+	 * and clears Left acquired state without mutating the already-published result, while body (0..6)
+	 * and Right arm continue slewing cleanly.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testSelectiveLeftArmEpochRetirementLeavesBodyAndRightArmActive() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.stepTicks(count = 500, dtS = 0.005)
+			rig.publishSyntheticBg(
+				psiBodyDeg = DoubleArray(7) { 15.0 },
+				armMask = 3,
+				psiArmL = 18.0,
+				psiArmR = -18.0,
+			)
+			rig.stepTicks(count = 80, dtS = 0.005)
+
+			val chestBefore = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST)
+			val leftBefore = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rightBefore = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(chestBefore > 0.2, "CHEST should advance before Left epoch bump")
+			assertTrue(leftBefore > 0.2, "L_UA should advance before Left epoch bump")
+			assertTrue(rightBefore < -0.2, "R_UA should advance before Left epoch bump")
+
+			val bg = rig.bgRef!!
+			val pub = rig.publication!!
+			val leftEpochField = BackgroundReferenceEstimator::class.java.getDeclaredField("armEpochLeft").apply { isAccessible = true }
+			val armMaskField = BackgroundReferenceEstimator::class.java.getDeclaredField("armMask").apply { isAccessible = true }
+			assertEquals(3, armMaskField.getInt(bg), "Both arms should be acquired before Left epoch bump")
+
+			// Bump ONLY Left armEpoch without mutating already-published latest result.
+			leftEpochField.setLong(bg, 1L)
+			assertEquals(0L, pub.armEpoch[0], "Published result must remain unmutated")
+			rig.stepTicks(count = 100, dtS = 0.005)
+
+			assertEquals(leftBefore, rig.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Retired Left arm must hold")
+			assertEquals(2, armMaskField.getInt(bg), "Left acquired must clear while Right acquired stays set")
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST) > chestBefore + 0.1,
+				"Body CHEST must continue slewing when Left arm retires",
+			)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rightBefore - 0.1,
+				"Right arm must continue slewing when Left arm retires",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: shoulder 0.25 s debounce (1) resumes cleanly after a 5 ms live chest RF flicker,
+	 * (2) permanently retires an already-accepted solveSeq after a 500 ms live chest RF timeout, and
+	 * (3) permanently retires an unaccepted solveSeq (coldStart(false)) after 500 ms of angular
+	 * disagreement or missing live chest RF without poisoning arm.evidence.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testShoulderDebounceCountsLiveChestTimeoutAndRetiresUnacceptedSolveSeq() {
+		// Part 1 & 2: 5 ms live chest RF flicker resumes; 500 ms live chest RF timeout retires accepted solveSeq.
+		val liveRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			liveRig.seedConvergedStraps()
+			liveRig.ampScale = 0.08
+			liveRig.stepTicks(count = 500, dtS = 0.005)
+			liveRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			liveRig.stepTicks(count = 80, dtS = 0.005)
+			val beforeFlicker = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(beforeFlicker > 0.2, "R_UA should advance before RF flicker")
+
+			// 5 ms (1-tick) live chest RF flicker: holds on flicker tick, resumes on same solveSeq
+			// once the 0.40 s missing-gaze debounce clears.
+			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
+			liveRig.stepTicks(count = 1, dtS = 0.005)
+			assertEquals(beforeFlicker, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
+			liveRig.stepTicks(count = 160, dtS = 0.005)
+			val afterFlicker = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(afterFlicker > beforeFlicker + 0.1, "5 ms live chest flicker must resume cleanly")
+
+			// 500 ms (100 ticks >= 0.25 s) live chest RF timeout: permanently retires accepted solveSeq.
+			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
+			liveRig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(afterFlicker, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
+			liveRig.stepTicks(count = 160, dtS = 0.005)
+			assertEquals(
+				afterFlicker,
+				liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"500 ms live chest RF timeout must retire accepted solveSeq permanently",
+			)
+		} finally {
+			liveRig.shutdown()
+		}
+
+		// Part 3a: 500 ms pre-acceptance angular disagreement retires unaccepted solveSeq permanently (coldStart(false)).
+		val coldAngleRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			coldAngleRig.seedConvergedStraps()
+			coldAngleRig.ampScale = 0.08
+			coldAngleRig.stepTicks(count = 500, dtS = 0.005)
+			coldAngleRig.publishSyntheticBg(
+				psiBodyDeg = doubleArrayOf(0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0),
+				armMask = 2,
+				psiArmR = 18.0,
+			)
+			val retiredEvidence = coldAngleRig.publication!!.armEvidenceSec[1]
+			coldAngleRig.stepTicks(count = 100, dtS = 0.005) // 500 ms pre-acceptance angular disagreement
+			assertEquals(0.0, coldAngleRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+
+			// Recovery on the exact same solveSeq MUST NOT wake it up.
+			coldAngleRig.publication!!.psiBgDeg[IkDefaults.IMU_CHEST] = 0.0
+			coldAngleRig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(
+				0.0,
+				coldAngleRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Pre-acceptance 500 ms angular disagreement must permanently retire solveSeq",
+			)
+
+			// A new solveSeq even with the same evidence timestamp must succeed because retirement did not poison evidence.
+			coldAngleRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			coldAngleRig.publication!!.armEvidenceSec[1] = retiredEvidence
+			coldAngleRig.stepTicks(count = 80, dtS = 0.005)
+			assertTrue(
+				coldAngleRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > 0.2,
+				"Fresh solveSeq after pre-acceptance retirement must accept cleanly",
+			)
+		} finally {
+			coldAngleRig.shutdown()
+		}
+
+		// Part 3b: 500 ms pre-acceptance missing live chest RF retires unaccepted solveSeq permanently.
+		val coldRfRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			coldRfRig.seedConvergedStraps()
+			coldRfRig.ampScale = 0.08
+			coldRfRig.stepTicks(count = 500, dtS = 0.005)
+			coldRfRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
+			coldRfRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			coldRfRig.stepTicks(count = 100, dtS = 0.005) // 500 ms missing live chest RF
+			assertEquals(0.0, coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+
+			// Live chest RF returns on same solveSeq: MUST stay permanently retired well past 0.40 s gaze debounce.
+			coldRfRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
+			coldRfRig.stepTicks(count = 160, dtS = 0.005)
+			assertEquals(
+				0.0,
+				coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Pre-acceptance 500 ms missing live chest RF must permanently retire solveSeq",
+			)
+
+			// Fresh solveSeq activates cleanly.
+			coldRfRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			coldRfRig.stepTicks(count = 160, dtS = 0.005)
+			assertTrue(
+				coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > 0.2,
+				"Fresh solveSeq after pre-acceptance RF retirement must accept cleanly",
+			)
+		} finally {
+			coldRfRig.shutdown()
 		}
 	}
 }

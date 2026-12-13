@@ -13,6 +13,7 @@ import kotlin.math.min
 internal class BodyHeading {
 	companion object {
 		private const val MIN_STRAP_EIG = 3.0
+		internal const val LOOP_STRAP_EIG_HI = 1.5
 		val edges = intArrayOf(0, 1, 2, 3, 4, 5, IkDefaults.EDGE_HIP_CHEST_DIRECT)
 		val parent = intArrayOf(0, 1, 0, 0, 3, 4, -1, -1, 0)
 		val child = intArrayOf(1, 2, 3, 4, 5, 6, -1, -1, 2)
@@ -23,7 +24,11 @@ internal class BodyHeading {
 		fun strapWeights(strength: DoubleArray, hasWaist: Boolean, out: DoubleArray, torsoSupport: Double = 0.0) {
 			val hip = if (hasWaist) max(strength[8], min(strength[0], strength[1])) else strength[8]
 			val waist = if (hasWaist) max(strength[1], min(strength[8], strength[0])) else 0.0
-			val loop = if (hasWaist && min(strength[8], min(strength[0], strength[1])) >= MIN_STRAP_EIG) torsoSupport else 0.0
+			val loop = if (hasWaist && torsoSupport.isFinite() && torsoSupport > 0.0) {
+				torsoSupport * ramp(0.0, LOOP_STRAP_EIG_HI, min(strength[8], min(strength[0], strength[1])))
+			} else {
+				0.0
+			}
 			out[2] = 1.0
 			out[0] = max(strap(hip), loop)
 			out[1] = max(strap(waist), loop)

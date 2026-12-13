@@ -27,8 +27,11 @@ import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Full-Rate (~200 Hz) Zero-GC Incoming-Data Binary Recorder + Offline Replay Tap.
@@ -495,8 +498,11 @@ class HighRateRecorder(
 	private var preClock: StreamClock? = null
 
 	@Volatile
+	internal var shutdownJoinTimeoutNs: Long = SHUTDOWN_JOIN_TIMEOUT_NS
+
+	@Volatile
 	private var ioThread: Thread? = null
-	private val sessionLock = Any()
+	private val sessionLock = ReentrantLock()
 
 	init {
 		repeat(POOL_SIZE) {
@@ -528,6 +534,7 @@ class HighRateRecorder(
 	fun shutdown() {
 		// The JVM hook and manager can arrive together. Queue the last close before
 		// asking the writer to exit. Only shutdown ever waits for that writer.
+		val deadlineNs = System.nanoTime() + shutdownJoinTimeoutNs
 		val writer = synchronized(this) {
 			if (!shutdownRequested) {
 				stopCalibRecording()
@@ -535,10 +542,9 @@ class HighRateRecorder(
 			}
 			ioThread
 		}
+		var interrupted = false
 		if (writer != null && writer !== Thread.currentThread()) {
 			LockSupport.unpark(writer)
-			val deadlineNs = System.nanoTime() + SHUTDOWN_JOIN_TIMEOUT_NS
-			var interrupted = false
 			while (writer.isAlive) {
 				val remainingNs = deadlineNs - System.nanoTime()
 				if (remainingNs <= 0L) break
@@ -549,14 +555,37 @@ class HighRateRecorder(
 					interrupted = true
 				}
 			}
-			if (writer.isAlive) {
-				writer.interrupt()
+		}
+		if (writer != null && writer !== Thread.currentThread() && writer.isAlive) {
+			writer.interrupt()
+			synchronized(routeLock) {
+				detach(manualSession)
+				isRecording = false
 			}
-			if (interrupted) Thread.currentThread().interrupt()
+			LogManager.warning("[HighRateRecorder] Writer thread did not exit within shutdown timeout; detached manual session without blocking on sessionLock")
+		} else {
+			val rem = (deadlineNs - System.nanoTime()).coerceAtLeast(0L)
+			val locked = try {
+				sessionLock.tryLock(rem, TimeUnit.NANOSECONDS)
+			} catch (_: InterruptedException) {
+				interrupted = true
+				false
+			}
+			if (locked) {
+				try {
+					closeManual()
+				} finally {
+					sessionLock.unlock()
+				}
+			} else {
+				synchronized(routeLock) {
+					detach(manualSession)
+					isRecording = false
+				}
+				LogManager.warning("[HighRateRecorder] Timed out waiting for sessionLock during shutdown; detached manual session")
+			}
 		}
-		synchronized(sessionLock) {
-			closeManual()
-		}
+		if (interrupted) Thread.currentThread().interrupt()
 	}
 
 	private fun triggerPresent(): Boolean {
@@ -580,7 +609,7 @@ class HighRateRecorder(
 				if (nowMs - lastPollMs >= TRIGGER_POLL_MS) {
 					lastPollMs = nowMs
 					// Serialize the trigger check with UI Stop deleting the file.
-					synchronized(sessionLock) {
+					sessionLock.withLock {
 						val wantRecord = !shutdownRequested && (apiRecordingRequested || triggerPresent())
 						if (wantRecord && !manualSession.active) openManual(outputDir)
 						if (!wantRecord && manualSession.active) closeManual()
@@ -592,20 +621,32 @@ class HighRateRecorder(
 				finishPendingSaves()
 				val calibration = calibSession
 				if (calibration.active) drain(calibration)
-				if (manualSession.active) synchronized(sessionLock) { drain(manualSession) }
+				if (manualSession.active) sessionLock.withLock { drain(manualSession) }
 				LockSupport.parkNanos(if (route.active) 20_000_000L else 50_000_000L)
 			} catch (e: Exception) {
 				LogManager.severe("[HighRateRecorder] Writer loop error: ${e.message}")
 			}
 		}
 		finishPendingSaves()
+		sessionLock.withLock {
+			val sink = manualSession
+			if (sink.active) {
+				closeManual()
+			} else if (sink.binOut != null || sink.resetsOut != null) {
+				runCatching { sink.binOut?.close() }
+				sink.binOut = null
+				runCatching { sink.resetsOut?.close() }
+				sink.resetsOut = null
+				isRecording = false
+			}
+		}
 	}
 
 	/**
 	 * Starts a recording session directly (used by unit tests or programmatic callers).
 	 */
 	fun startSession(targetDir: File = outputDir): File {
-		synchronized(sessionLock) {
+		sessionLock.withLock {
 			check(!shutdownRequested)
 			if (manualSession.active) closeManual()
 			return openManual(targetDir)
@@ -615,7 +656,7 @@ class HighRateRecorder(
 	/**
 	 * Flushes all queued frames & resets and closes the active manual recording cleanly.
 	 */
-	fun stopSession(): Long = synchronized(sessionLock) {
+	fun stopSession(): Long = sessionLock.withLock {
 		closeManual()
 	}
 
@@ -623,7 +664,7 @@ class HighRateRecorder(
 	 * Starts high-rate recording via UI/sideband API (compatible with Start/Stop .cmd scripts).
 	 */
 	fun startRecording(targetDir: File = outputDir): File {
-		synchronized(sessionLock) {
+		sessionLock.withLock {
 			check(!shutdownRequested)
 			apiRecordingRequested = true
 			return if (manualSession.active) manualSession.binFile!! else openManual(targetDir)
@@ -634,7 +675,7 @@ class HighRateRecorder(
 	 * Stops high-rate recording via UI/sideband API and removes any active trigger file.
 	 */
 	fun stopRecording(): Long {
-		synchronized(sessionLock) {
+		sessionLock.withLock {
 			apiRecordingRequested = false
 			try {
 				File(outputDir, "RECORD_ACTIVE").delete()
@@ -709,8 +750,22 @@ class HighRateRecorder(
 	private fun openManual(targetDir: File): File {
 		val sink = RecordingSink()
 		openSink(sink, targetDir, "rec")
-		attach(sink, manual = true)
-		isRecording = true
+		val attached = synchronized(routeLock) {
+			if (shutdownRequested) {
+				isRecording = false
+				false
+			} else {
+				attach(sink, manual = true)
+				isRecording = true
+				true
+			}
+		}
+		if (!attached) {
+			runCatching { sink.binOut?.close() }
+			sink.binOut = null
+			runCatching { sink.resetsOut?.close() }
+			sink.resetsOut = null
+		}
 		return checkNotNull(sink.binFile)
 	}
 
@@ -1348,7 +1403,7 @@ class HighRateRecorder(
 		val writer = ioThread
 		if (writer == null) {
 			// A direct recorder without a watcher writes inline on its caller.
-			if (manual.active) synchronized(sessionLock) { drain(manual) }
+			if (manual.active) sessionLock.withLock { drain(manual) }
 			if (calibration.active) drain(calibration)
 		} else {
 			LockSupport.unpark(writer)

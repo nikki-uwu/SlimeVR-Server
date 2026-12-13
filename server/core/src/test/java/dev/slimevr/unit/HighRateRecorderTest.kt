@@ -32,6 +32,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.abs
 
 class HighRateRecorderTest {
@@ -912,6 +915,64 @@ class HighRateRecorderTest {
 			assertTrue(entry!!.contains("\"connected\": false"), "Session 2 $role must reset to connected=false: $entry")
 			assertTrue(entry.contains("\"hasPosition\": false"), "Session 2 $role must reset to hasPosition=false: $entry")
 			assertTrue(entry.contains("\"deviceModel\": \"\""), "Session 2 $role must reset deviceModel to empty: $entry")
+		}
+	}
+
+	/**
+	 * Invariant: HighRateRecorder.shutdown() never blocks indefinitely on sessionLock when
+	 * the writer thread is stalled inside openManual() (uninterruptible-style wait), returns
+	 * cleanly within shutdownJoinTimeoutNs + grace with isRecording == false, and once the
+	 * writer unblocks it exits cleanly without resurrecting isRecording = true.
+	 * Tier: Tier 1 (parallel-safe, isolated @TempDir, zero shared mutable state).
+	 * Headroom budget: 1 core + 1 daemon writer thread, < 16 MB RAM.
+	 */
+	@Test
+	fun testShutdownReturnsWithinBoundWhenWriterHoldsSessionLock(@TempDir tempDir: File) {
+		val (hpm, _) = buildRig()
+		val rec = HighRateRecorder(hpm.skeleton, outputDir = tempDir, autoWatchTrigger = true)
+		rec.shutdownJoinTimeoutNs = 250_000_000L
+		val caller = Thread.currentThread()
+		val entered = CountDownLatch(1)
+		val released = AtomicBoolean(false)
+		val writerRef = AtomicReference<Thread?>(null)
+
+		try {
+			rec.trackerIdResolver = {
+				if (Thread.currentThread() !== caller) {
+					writerRef.compareAndSet(null, Thread.currentThread())
+					entered.countDown()
+					while (!released.get()) {
+						LockSupport.parkNanos(1_000_000L)
+					}
+				}
+				"T1"
+			}
+
+			File(tempDir, "RECORD_ACTIVE").writeText("start")
+			assertTrue(entered.await(5, TimeUnit.SECONDS), "Writer thread must enter openManual() while holding sessionLock")
+			val writer = checkNotNull(writerRef.get())
+
+			val t0 = System.nanoTime()
+			rec.shutdown()
+			val elapsedNs = System.nanoTime() - t0
+
+			val maxAllowedNs = rec.shutdownJoinTimeoutNs + 1_000_000_000L
+			assertTrue(
+				elapsedNs < maxAllowedNs,
+				"shutdown() must return within bounded timeout (elapsed=${elapsedNs / 1_000_000L} ms, bound=${maxAllowedNs / 1_000_000L} ms)",
+			)
+			assertFalse(rec.isRecording, "isRecording must be false immediately after bounded shutdown")
+			assertTrue(writer.isAlive, "Stalled writer should still be alive until unblocked so timeout path is exercised")
+
+			released.set(true)
+			LockSupport.unpark(writer)
+			writer.join(5_000L)
+			assertFalse(writer.isAlive, "Writer thread must exit cleanly after unblocking")
+			assertFalse(rec.isRecording, "Late-unblocking openManual() must not resurrect isRecording = true after shutdown")
+		} finally {
+			released.set(true)
+			writerRef.get()?.let { LockSupport.unpark(it) }
+			rec.shutdown()
 		}
 	}
 }
