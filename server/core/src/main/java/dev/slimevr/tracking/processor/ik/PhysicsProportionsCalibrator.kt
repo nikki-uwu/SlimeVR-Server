@@ -918,9 +918,6 @@ class PhysicsProportionsCalibrator {
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
-		priorPolarityO24Idx: IntArray? = null,
-		priorPolarityQuarantined: BooleanArray? = null,
-		polarityBindingSnapshot: PolarityBindingSnapshot? = null,
 	): CalibrationProposal {
 		if (captureState != CaptureState.CAPTURING) {
 			lastProposal?.let { return it }
