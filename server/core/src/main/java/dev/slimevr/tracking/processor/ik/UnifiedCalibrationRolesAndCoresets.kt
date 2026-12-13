@@ -1369,6 +1369,8 @@ internal fun Solver.applyRolePermutationInPlace(
 	val origHasAcc = proc.slotHasAccel.copyOf()
 	val origRawIdx = proc.rawIdxForSlot.copyOf()
 	val origArmsModes = proc.armsResetModes.copyOf()
+	val origPriorO24 = proc.priorPolarityO24Idx.copyOf()
+	val origPriorQuar = proc.priorPolarityQuarantined.copyOf()
 	val origR0 = stand.rRaw0.copyOf()
 	val origQuar = pol.quarantinedForSolver.copyOf()
 	val origO24 = pol.o24Idx.copyOf()
@@ -1388,6 +1390,8 @@ internal fun Solver.applyRolePermutationInPlace(
 		proc.slotHasAccel[c] = origHasAcc[r]
 		proc.rawIdxForSlot[c] = origRawIdx[r]
 		proc.armsResetModes[c] = origArmsModes[r]
+		proc.priorPolarityO24Idx[c] = origPriorO24[r]
+		proc.priorPolarityQuarantined[c] = origPriorQuar[r]
 		stand.rRaw0[c] = origR0[r]
 		pol.quarantinedForSolver[c] = origQuar[r]
 		pol.o24Idx[c] = origO24[r]
@@ -2377,7 +2381,16 @@ internal fun Solver.buildArmCoresets(
 			zArm.axis[4][i] = dy * invS2
 			zArm.axis[5][i] = dz * invS2
 		}
-		val aFps = fpsWhiteBalls(zArm, cv, h = 0.14, maxBalls = 160)
+		val aFpsRaw = fpsWhiteBalls(zArm, cv, h = 0.14, maxBalls = 160)
+		val aFps = stratifyArmFpsIfSaturated(
+			aFpsRaw = aFpsRaw,
+			zArm = zArm,
+			n = n,
+			cv = cv,
+			cp = cp,
+			hmdPos = proc.hmdPos,
+			yStandHmd = stand.yStandHmd,
+		)
 		val ma = aFps.idx.size
 		val tArm = DoubleArray(ma)
 		val pHmdA = DoubleArray(ma * 3)
@@ -2471,6 +2484,104 @@ internal fun Solver.buildArmCoresets(
 		arms = arms,
 		totalArmFrames = totalArmFrames,
 	)
+}
+
+private fun Solver.stratifyArmFpsIfSaturated(
+	aFpsRaw: FpsResult,
+	zArm: PoseCloud,
+	n: Int,
+	cv: DoubleArray,
+	cp: FloatArray,
+	hmdPos: FloatArray,
+	yStandHmd: Double,
+): FpsResult {
+	val aIdx = aFpsRaw.idx
+	if (aIdx.size < 160) return aFpsRaw
+	val standH = max(1.10, yStandHmd)
+	val bentMask = BooleanArray(n)
+	var nBentAll = 0
+	var nRestAll = 0
+	for (i in 0 until n) {
+		if (cv[i] <= 0.0) continue
+		val po = i * 3
+		val dxSh = cp[po + 0].toDouble() - hmdPos[po + 0].toDouble()
+		val dySh = cp[po + 1].toDouble() - (hmdPos[po + 1].toDouble() - 0.14 * standH)
+		val dzSh = cp[po + 2].toDouble() - hmdPos[po + 2].toDouble()
+		val dRel = sqrt(dxSh * dxSh + dySh * dySh + dzSh * dzSh) / standH
+		if (dRel < 0.38) {
+			bentMask[i] = true
+			nBentAll++
+		} else {
+			nRestAll++
+		}
+	}
+	var nBentSel = 0
+	for (k in aIdx.indices) {
+		if (bentMask[aIdx[k]]) nBentSel++
+	}
+	if (nBentSel >= 32 || nBentAll <= 0 || nRestAll <= 0) return aFpsRaw
+	val cvBent = DoubleArray(n)
+	val cvRest = DoubleArray(n)
+	for (i in 0 until n) {
+		if (cv[i] > 0.0) {
+			if (bentMask[i]) cvBent[i] = 1.0 else cvRest[i] = 1.0
+		}
+	}
+	val fpsB = fpsWhiteBalls(zArm, cvBent, h = 0.14, maxBalls = 40)
+	val remBalls = max(1, 160 - fpsB.idx.size)
+	val fpsR = fpsWhiteBalls(zArm, cvRest, h = 0.14, maxBalls = remBalls)
+	val nB = fpsB.idx.size
+	val nR = fpsR.idx.size
+	val tot = nB + nR
+	val mergedIdx = IntArray(tot)
+	val mergedW = DoubleArray(tot)
+	System.arraycopy(fpsB.idx, 0, mergedIdx, 0, nB)
+	System.arraycopy(fpsR.idx, 0, mergedIdx, nB, nR)
+	System.arraycopy(fpsB.w, 0, mergedW, 0, nB)
+	System.arraycopy(fpsR.w, 0, mergedW, nB, nR)
+	for (i in 1 until tot) {
+		val keyIdx = mergedIdx[i]
+		val keyW = mergedW[i]
+		var j = i - 1
+		while (j >= 0 && mergedIdx[j] > keyIdx) {
+			mergedIdx[j + 1] = mergedIdx[j]
+			mergedW[j + 1] = mergedW[j]
+			j--
+		}
+		mergedIdx[j + 1] = keyIdx
+		mergedW[j + 1] = keyW
+	}
+	return FpsResult(mergedIdx, mergedW, fpsB.nEff + fpsR.nEff)
+}
+
+internal fun Solver.computeTorsoYawTravelDeg(proc: PreprocessedStream): Double {
+	val n = proc.n
+	if (n < 2) return 0.0
+	var wArr: FloatArray? = null
+	var okArr: BooleanArray? = null
+	val candidates = intArrayOf(SLOT_CHEST, SLOT_HIP, SLOT_WAIST)
+	for (sl in candidates) {
+		val wf = proc.wFilt[sl]
+		val ok = proc.imuOk[sl]
+		if (wf != null && ok != null) {
+			wArr = wf
+			okArr = ok
+			break
+		}
+	}
+	val wUse = wArr ?: proc.hmdW
+	val okUse = okArr ?: proc.hmdOk
+	val tSec = proc.tSec
+	var sumRad = 0.0
+	for (i in 1 until n) {
+		if (!okUse[i - 1] || !okUse[i]) continue
+		val dt = tSec[i] - tSec[i - 1]
+		if (!dt.isFinite() || dt <= 0.0 || dt > 0.15) continue
+		val wy = wUse[i * 3 + 1].toDouble()
+		if (!wy.isFinite()) continue
+		sumRad += abs(wy) * dt
+	}
+	return sumRad * IkDefaults.RAD_TO_DEG
 }
 
 internal fun Solver.buildSvfExcitedCoreset(

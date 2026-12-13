@@ -574,27 +574,19 @@ class FrontEndSignalBus {
 		val limit = IkDefaults.hardPacketAgeMs(tracker)
 		slotMaxAgeMs[idx] = limit
 		if (rotAge > limit) return
-		var accelAge = 1e9
-		var accelFresh = false
-		if (trusted) {
-			val accelStamp = tracker.accelReceiptTickNs()
-			if (accelStamp > 0L && accelStamp >= slotAccelSampleNs[idx]) {
-				slotAccelSampleNs[idx] = accelStamp
-				val aAge = max(0.0, (nowNs - accelStamp) * 1e-6)
-				if (aAge <= limit) {
-					accelAge = aAge
-					accelFresh = true
-				}
-			}
-		}
-		val base = idx * CHANNELS_PER_SLOT
-		val flags = tracker.writePhysicsRotationAndWorldAccel(rotation, 0, accelFresh, xNow, base)
-		if ((flags and 1) == 0) return
+		if (!tracker.writePhysicsRotationXyzw(rotation, 0)) return
 		val qOff = idx * 4
 		for (j in 0..3) qAdjLatest[qOff + j] = rotation[j].toDouble()
 		IkMath.quatToMat3(qAdjLatest[qOff], qAdjLatest[qOff + 1], qAdjLatest[qOff + 2], qAdjLatest[qOff + 3], rAdjLatest, off)
 		orientationFreshMask = orientationFreshMask or bit
-		if (!accelFresh || (flags and 2) == 0) return
+		if (!trusted) return
+		val accelStamp = tracker.accelReceiptTickNs()
+		if (accelStamp <= 0L || accelStamp < slotAccelSampleNs[idx]) return
+		slotAccelSampleNs[idx] = accelStamp
+		val accelAge = max(0.0, (nowNs - accelStamp) * 1e-6)
+		if (accelAge > limit) return
+		val base = idx * CHANNELS_PER_SLOT
+		if (!tracker.writeWorldAcceleration(xNow, base)) return
 		slotAgeMs[idx] = max(rotAge, accelAge)
 		System.arraycopy(rAdjLatest, off, xNow, base + 3, 9)
 	}

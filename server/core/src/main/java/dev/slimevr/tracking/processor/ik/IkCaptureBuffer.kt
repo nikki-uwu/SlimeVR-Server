@@ -4,6 +4,7 @@ import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 import kotlin.math.max
 import kotlin.math.min
 
@@ -106,10 +107,14 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 	val isImu = BooleanArray(slots) { true }
 	val hasAcceleration = BooleanArray(slots) { true }
 	val mountable = BooleanArray(slots) { true }
+	val priorPolarityO24Idx = IntArray(slots)
+	val priorPolarityQuarantined = BooleanArray(slots)
+	private val priorCaptured = BooleanArray(slots)
+	private val priorHwGen = LongArray(slots) { -1L }
+	private val priorProtoVer = IntArray(slots) { -1 }
 	private val hands = HandFallbackCache()
 	private val lastStamp = LongArray(slots)
 	private val lastAccelStamp = LongArray(slots)
-	private val sample7 = FloatArray(7)
 	private var lastHead = 0L
 	private var lastNs = Long.MIN_VALUE
 	private var nextNs = Long.MIN_VALUE
@@ -214,6 +219,8 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 			val limit = if (imu) max(CAPTURE_AGE_NS, (IkDefaults.hardPacketAgeMs(tr) * 1e6).toLong()) else CAPTURE_AGE_NS
 			if (stamp <= 0L || stamp < lastStamp[k] || now - stamp > limit) continue
 			lastStamp[k] = stamp
+			val qr = tr.getRawRotation()
+			if (!IkMath.isFiniteNonZeroQuat(qr)) continue
 			val hasAcc = imu && IkDefaults.isPhysicalImuWithAccel(tr)
 			var accelFresh = false
 			if (hasAcc) {
@@ -223,22 +230,57 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 					accelFresh = true
 				}
 			}
-			val flags = tr.writeRawRotationAndRawWorldAccel(sample7, 0, accelFresh, sample7, 4)
-			if ((flags and 1) == 0) continue
 			mask = mask or (1 shl k)
 			val o = i * slots + k
-			q[o * 4] = sample7[0]
-			q[o * 4 + 1] = sample7[1]
-			q[o * 4 + 2] = sample7[2]
-			q[o * 4 + 3] = sample7[3]
+			q[o * 4] = qr.x
+			q[o * 4 + 1] = qr.y
+			q[o * 4 + 2] = qr.z
+			q[o * 4 + 3] = qr.w
 			isImu[k] = imu
 			mountable[k] = imu && tr.allowMounting
 			arms[k] = tr.resetsHandler.armsResetMode
 			hasAcceleration[k] = hasAcc
-			if (accelFresh && (flags and 2) != 0) {
-				a[o * 3] = sample7[4]
-				a[o * 3 + 1] = sample7[5]
-				a[o * 3 + 2] = sample7[6]
+			if (hasAcc) {
+				val g0 = tr.accelPolarityHwGen
+				val proto = (tr.device as? UDPDevice)?.protocolVersion ?: -1
+				if (!priorCaptured[k]) {
+					val quar = tr.accelPolarityConfirmedQuarantine
+					val rawOp = if (!quar && tr.accelPolarityTrusted && tr.accelPolarityOp in 1 until IkDefaults.O24_COUNT) {
+						IkDefaults.ikDefaultsO24ToIkMathO24(tr.accelPolarityOp)
+					} else {
+						0
+					}
+					val g1 = tr.accelPolarityHwGen
+					if (g1 == g0) {
+						priorPolarityO24Idx[k] = rawOp
+						priorPolarityQuarantined[k] = quar
+						priorHwGen[k] = g0
+					} else {
+						priorPolarityO24Idx[k] = 0
+						priorPolarityQuarantined[k] = false
+						priorHwGen[k] = g1
+					}
+					priorProtoVer[k] = proto
+					priorCaptured[k] = true
+				} else if (g0 != priorHwGen[k] || proto != priorProtoVer[k]) {
+					priorPolarityO24Idx[k] = 0
+					priorPolarityQuarantined[k] = false
+					priorHwGen[k] = g0
+					priorProtoVer[k] = proto
+				}
+			} else {
+				priorPolarityO24Idx[k] = 0
+				priorPolarityQuarantined[k] = false
+			}
+			if (accelFresh) {
+				val acc = tr.getRawAcceleration()
+				if (IkMath.isFiniteXYZ(acc.x, acc.y, acc.z)) {
+					a[o * 3] = acc.x
+					a[o * 3 + 1] = acc.y
+					a[o * 3 + 2] = acc.z
+				} else {
+					for (j in 0..2) a[o * 3 + j] = Float.NaN
+				}
 			} else {
 				for (j in 0..2) a[o * 3 + j] = Float.NaN
 			}
@@ -315,6 +357,8 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		left.present, left.position, left.rotated, left.rotation, left.needReset,
 		right.present, right.position, right.rotated, right.rotation, right.needReset,
 		arms, mapping, isImu, hasAcceleration,
+		priorPolarityO24Idx = priorPolarityO24Idx,
+		priorPolarityQuarantined = priorPolarityQuarantined,
 	)
 }
 

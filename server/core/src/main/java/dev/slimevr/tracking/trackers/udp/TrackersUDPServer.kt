@@ -430,6 +430,7 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				if (tracker.status == TrackerStatus.DISCONNECTED || tracker.status == TrackerStatus.TIMED_OUT) {
 					tracker.status = TrackerStatus.OK
 				}
+				tracker.setRotation(rot)
 				if (packet is UDPPacket23RotationAndAcceleration) {
 					// sensorOffset is applied correctly since protocol 22
 					// See: https://github.com/SlimeVR/SlimeVR-Tracker-ESP/pull/480
@@ -437,17 +438,13 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 					// < 22 omits per-sensor IMU_ROTATION on the wire and DIY/custom extensions vary,
 					// so official DEG_90 extensions (R_z(180)) and custom < 22 mismatches are normalized
 					// canonically at runtime via verified Rz polarity estimation.
-					val accel = if (connection.protocolVersion >= 22) {
-						packet.acceleration
+					if (connection.protocolVersion >= 22) {
+						tracker.setAcceleration(packet.acceleration)
 					} else {
-						SENSOR_OFFSET_CORRECTION.sandwich(packet.acceleration)
+						tracker.setAcceleration(SENSOR_OFFSET_CORRECTION.sandwich(packet.acceleration))
 					}
-					tracker.setRotationAndAcceleration(rot, accel)
-					tracker.dataTick(hasAccel = true)
-				} else {
-					tracker.setRotation(rot)
-					tracker.dataTick()
 				}
+				tracker.dataTick(hasAccel = packet is UDPPacket23RotationAndAcceleration)
 			}
 
 			is UDPPacket17RotationData -> {

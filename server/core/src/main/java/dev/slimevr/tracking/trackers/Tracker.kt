@@ -15,6 +15,7 @@ import dev.slimevr.util.InterpolationHandler
 import io.eiren.util.BufferedTimer
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 import kotlin.properties.Delegates
 import kotlin.time.Duration.Companion.microseconds
@@ -132,6 +133,9 @@ class Tracker @JvmOverloads constructor(
 	private var lastDataTickWallNs: Long = 0L
 
 	@Volatile
+	private var prevDataTickWallNs: Long = 0L
+
+	@Volatile
 	private var lastAccelTickWallNs: Long = 0L
 
 	@Volatile
@@ -152,6 +156,20 @@ class Tracker @JvmOverloads constructor(
 	 */
 	@Volatile
 	var accelPolarityTrusted: Boolean = true
+
+	/**
+	 * True when [accelPolarityTrusted] is false due to a confirmed unresolvable/reflection
+	 * (`det = -1`) quarantine that must follow the physical tracker across manual role
+	 * reassignments and mounting resets (as opposed to a transient Stage-1 candidate).
+	 */
+	@Volatile
+	var accelPolarityConfirmedQuarantine: Boolean = false
+
+	private val accelPolarityHwGenCounter = AtomicLong(0L)
+
+	/** Monotonic hardware/polarity reset generation bumped on every [resetAccelPolarity] call. */
+	val accelPolarityHwGen: Long
+		get() = accelPolarityHwGenCounter.get()
 
 	/** Precomputed immutable classification flags for zero-overhead 200 Hz hot-path checks. */
 	@JvmField
@@ -174,8 +192,8 @@ class Tracker @JvmOverloads constructor(
 	val isPhysicalImuWithAccelFlag: Boolean = isPhysicalBodyImuBaseFlag && hasAcceleration
 
 	private var timeScheduledSleep: Long = Long.MAX_VALUE
-	private val poseWriteLock = Any()
-	private val poseLock = StampedLock()
+	private val rotWriteLock = Any()
+	private val rotLock = StampedLock()
 	private var _rotation = Quaternion.IDENTITY
 	private val physCacheLock = StampedLock()
 	private var cachedPhysRawRot: Quaternion = Quaternion.IDENTITY
@@ -185,6 +203,8 @@ class Tracker @JvmOverloads constructor(
 
 	// IMU: +z forward, +x left, +y up
 	// SlimeVR: +z backward, +x right, +y up
+	private val accWriteLock = Any()
+	private val accLock = StampedLock()
 	private var _acceleration = Vector3.NULL
 	private var _velocity = Vector3.NULL
 	private var _magVector = Vector3.NULL
@@ -387,6 +407,7 @@ class Tracker @JvmOverloads constructor(
 			lastAccelTickWallNs = nowNs
 			lastAccelTickNs = nowNs
 		}
+		prevDataTickWallNs = lastDataTickWallNs
 		lastDataTickWallNs = nowNs
 		lastDataTickNs = nowNs
 		if (prevNs > 0L) {
@@ -421,12 +442,16 @@ class Tracker @JvmOverloads constructor(
 	fun accelReceiptTickNs(): Long {
 		val rotNs = lastDataTickNs
 		val accNs = lastAccelTickNs
-		if (rotNs > 0L && rotNs == lastDataTickWallNs) return accNs
+		val wallNs = lastDataTickWallNs
+		if (rotNs > 0L && (rotNs == wallNs || rotNs == prevDataTickWallNs)) return accNs
+		val rotNs2 = lastDataTickNs
+		if (rotNs2 > 0L && (rotNs2 != rotNs || rotNs2 == wallNs || rotNs2 == prevDataTickWallNs)) return accNs
 		if (accNs != lastAccelTickWallNs) return accNs
 		return rotNs
 	}
 
 	internal fun stampSyntheticReceiptNs(rotNs: Long, accelNs: Long) {
+		prevDataTickWallNs = Long.MIN_VALUE
 		lastDataTickWallNs = Long.MIN_VALUE
 		lastAccelTickWallNs = Long.MIN_VALUE
 		lastAccelTickNs = accelNs
@@ -457,6 +482,8 @@ class Tracker @JvmOverloads constructor(
 	fun resetAccelPolarity() {
 		accelPolarityOp = 0
 		accelPolarityTrusted = true
+		accelPolarityConfirmedQuarantine = false
+		accelPolarityHwGenCounter.incrementAndGet()
 	}
 
 	/**
@@ -469,10 +496,10 @@ class Tracker @JvmOverloads constructor(
 	private fun readRawRotation(): Quaternion {
 		var spins = 0
 		while (true) {
-			val stamp = poseLock.tryOptimisticRead()
+			val stamp = rotLock.tryOptimisticRead()
 			if (stamp != 0L) {
 				val r = _rotation
-				if (poseLock.validate(stamp)) return r
+				if (rotLock.validate(stamp)) return r
 			}
 			if (++spins >= 64) {
 				if (spins >= 512) return readRawRotationFallback()
@@ -482,21 +509,21 @@ class Tracker @JvmOverloads constructor(
 	}
 
 	private fun readRawRotationFallback(): Quaternion {
-		val readStamp = poseLock.readLock()
+		val readStamp = rotLock.readLock()
 		try {
 			return _rotation
 		} finally {
-			poseLock.unlockRead(readStamp)
+			rotLock.unlockRead(readStamp)
 		}
 	}
 
 	private fun readRawAcceleration(): Vector3 {
 		var spins = 0
 		while (true) {
-			val stamp = poseLock.tryOptimisticRead()
+			val stamp = accLock.tryOptimisticRead()
 			if (stamp != 0L) {
 				val a = _acceleration
-				if (poseLock.validate(stamp)) return a
+				if (accLock.validate(stamp)) return a
 			}
 			if (++spins >= 64) {
 				if (spins >= 512) return readRawAccelerationFallback()
@@ -506,11 +533,11 @@ class Tracker @JvmOverloads constructor(
 	}
 
 	private fun readRawAccelerationFallback(): Vector3 {
-		val readStamp = poseLock.readLock()
+		val readStamp = accLock.readLock()
 		try {
 			return _acceleration
 		} finally {
-			poseLock.unlockRead(readStamp)
+			accLock.unlockRead(readStamp)
 		}
 	}
 
@@ -661,15 +688,15 @@ class Tracker @JvmOverloads constructor(
 		var spins = 0
 		while (true) {
 			val locked = spins >= 512
-			val stamp = if (locked) poseLock.readLock() else poseLock.tryOptimisticRead()
+			val stamp = if (locked) rotLock.readLock() else rotLock.tryOptimisticRead()
 			if (stamp != 0L) {
 				// Copy all four components under the same stamp, as in readRawRotation().
 				val x = _rotation.x
 				val y = _rotation.y
 				val z = _rotation.z
 				val w = _rotation.w
-				if (locked) poseLock.unlockRead(stamp)
-				if (locked || poseLock.validate(stamp)) {
+				if (locked) rotLock.unlockRead(stamp)
+				if (locked || rotLock.validate(stamp)) {
 					out[offset] = x
 					out[offset + 1] = y
 					out[offset + 2] = z
@@ -679,215 +706,6 @@ class Tracker @JvmOverloads constructor(
 			}
 			if (++spins >= 64) Thread.yield()
 		}
-	}
-
-	private fun isFiniteNonZeroQuat(x: Float, y: Float, z: Float, w: Float): Boolean {
-		val dx = x.toDouble()
-		val dy = y.toDouble()
-		val dz = z.toDouble()
-		val dw = w.toDouble()
-		val n2 = dx * dx + dy * dy + dz * dz + dw * dw
-		return dx.isFinite() && dy.isFinite() && dz.isFinite() && dw.isFinite() && n2.isFinite() && n2 > 1e-24
-	}
-
-	private fun selectAxis(axis: Int, x: Float, y: Float, z: Float): Float = when (axis) {
-		0 -> x
-		1 -> y
-		else -> z
-	}
-
-	/**
-	 * Atomically snapshots raw rotation and sensor-local acceleration under one [poseLock] stamp,
-	 * writes unfiltered physics rotation (`xyzw`) into [rotOut] and, when [writeWorldAccel] is true,
-	 * writes canonicalized (O_24 + world-heading) world acceleration into [accelOut].
-	 * Returns bit 0 = finite non-zero physics rotation written, bit 1 = finite world accel written.
-	 */
-	internal fun writePhysicsRotationAndWorldAccel(
-		rotOut: FloatArray,
-		rotOffset: Int,
-		writeWorldAccel: Boolean,
-		accelOut: DoubleArray,
-		accelOffset: Int,
-	): Int {
-		var spins = 0
-		var rx: Float
-		var ry: Float
-		var rz: Float
-		var rw: Float
-		var ax: Float
-		var ay: Float
-		var az: Float
-		while (true) {
-			val locked = spins >= 512
-			val stamp = if (locked) poseLock.readLock() else poseLock.tryOptimisticRead()
-			if (stamp != 0L) {
-				rx = _rotation.x
-				ry = _rotation.y
-				rz = _rotation.z
-				rw = _rotation.w
-				ax = _acceleration.x
-				ay = _acceleration.y
-				az = _acceleration.z
-				if (locked) poseLock.unlockRead(stamp)
-				if (locked || poseLock.validate(stamp)) break
-			}
-			if (++spins >= 64) Thread.yield()
-		}
-		rotOut[rotOffset] = rx
-		rotOut[rotOffset + 1] = ry
-		rotOut[rotOffset + 2] = rz
-		rotOut[rotOffset + 3] = rw
-		applyRotationFixes(rotOut, rotOffset)
-		if (!isFiniteNonZeroQuat(rotOut[rotOffset], rotOut[rotOffset + 1], rotOut[rotOffset + 2], rotOut[rotOffset + 3])) {
-			return 0
-		}
-		if (!writeWorldAccel) return 1
-		val refX: Float
-		val refY: Float
-		val refZ: Float
-		if (!allowReset) {
-			refX = ax
-			refY = ay
-			refZ = az
-		} else if (ax == 0f && ay == 0f && az == 0f) {
-			accelOut[accelOffset] = 0.0
-			accelOut[accelOffset + 1] = 0.0
-			accelOut[accelOffset + 2] = 0.0
-			return 3
-		} else {
-			var lx = ax
-			var ly = ay
-			var lz = az
-			val op = accelPolarityOp
-			if (op in 1 until IkDefaults.O24_COUNT) {
-				val base = op * 3
-				lx = selectAxis(IkDefaults.O24_PERM[base], ax, ay, az) * IkDefaults.O24_SIGN[base]
-				ly = selectAxis(IkDefaults.O24_PERM[base + 1], ax, ay, az) * IkDefaults.O24_SIGN[base + 1]
-				lz = selectAxis(IkDefaults.O24_PERM[base + 2], ax, ay, az) * IkDefaults.O24_SIGN[base + 2]
-			}
-			val lenSq = rw * rw + rx * rx + ry * ry + rz * rz
-			val pw = -rx * lx - ry * ly - rz * lz
-			val px = rw * lx - rz * ly + ry * lz
-			val py = rz * lx + rw * ly - rx * lz
-			val pz = -ry * lx + rx * ly + rw * lz
-			val iw = rw / lenSq
-			val ix = -rx / lenSq
-			val iy = -ry / lenSq
-			val iz = -rz / lenSq
-			refX = px * iw + pw * ix - pz * iy + py * iz
-			refY = py * iw + pz * ix + pw * iy - px * iz
-			refZ = pz * iw - py * ix + px * iy + pw * iz
-		}
-		if (!IkMath.isFiniteXYZ(refX, refY, refZ)) return 1
-		return if (resetsHandler.writeWorldAdjustedAccel(Vector3(refX, refY, refZ), accelOut, accelOffset)) 3 else 1
-	}
-
-	/**
-	 * Atomically snapshots raw rotation (`xyzw`) and raw world-frame acceleration (`rawRot.sandwich(rawAcc)`,
-	 * without O_24 polarity normalization or world heading fix) for lossless batch capture.
-	 * Returns bit 0 = finite non-zero raw rotation written, bit 1 = finite raw world accel written.
-	 */
-	internal fun writeRawRotationAndRawWorldAccel(
-		rotOut: FloatArray,
-		rotOffset: Int,
-		writeRawWorldAccel: Boolean,
-		accelOut: FloatArray,
-		accelOffset: Int,
-	): Int = writeRawRotationAndAccel(rotOut, rotOffset, writeRawWorldAccel, applyO24 = false, accelOut, accelOffset)
-
-	/**
-	 * Atomically snapshots raw rotation (`xyzw`) and canonicalized acceleration (`rawRot.sandwich(O24(rawAcc))`,
-	 * without world heading fix) for shared raw pose rings.
-	 * Returns bit 0 = finite non-zero raw rotation written, bit 1 = finite canonical accel written.
-	 */
-	internal fun writeRawRotationAndCanonicalAccel(
-		rotOut: FloatArray,
-		rotOffset: Int,
-		writeAccel: Boolean,
-		accelOut: FloatArray,
-		accelOffset: Int,
-	): Int = writeRawRotationAndAccel(rotOut, rotOffset, writeAccel, applyO24 = true, accelOut, accelOffset)
-
-	private fun writeRawRotationAndAccel(
-		rotOut: FloatArray,
-		rotOffset: Int,
-		writeAccel: Boolean,
-		applyO24: Boolean,
-		accelOut: FloatArray,
-		accelOffset: Int,
-	): Int {
-		var spins = 0
-		var rx: Float
-		var ry: Float
-		var rz: Float
-		var rw: Float
-		var ax: Float
-		var ay: Float
-		var az: Float
-		while (true) {
-			val locked = spins >= 512
-			val stamp = if (locked) poseLock.readLock() else poseLock.tryOptimisticRead()
-			if (stamp != 0L) {
-				rx = _rotation.x
-				ry = _rotation.y
-				rz = _rotation.z
-				rw = _rotation.w
-				ax = _acceleration.x
-				ay = _acceleration.y
-				az = _acceleration.z
-				if (locked) poseLock.unlockRead(stamp)
-				if (locked || poseLock.validate(stamp)) break
-			}
-			if (++spins >= 64) Thread.yield()
-		}
-		if (!isFiniteNonZeroQuat(rx, ry, rz, rw)) return 0
-		rotOut[rotOffset] = rx
-		rotOut[rotOffset + 1] = ry
-		rotOut[rotOffset + 2] = rz
-		rotOut[rotOffset + 3] = rw
-		if (!writeAccel) return 1
-		val wx: Float
-		val wy: Float
-		val wz: Float
-		if (!allowReset) {
-			wx = ax
-			wy = ay
-			wz = az
-		} else if (ax == 0f && ay == 0f && az == 0f) {
-			wx = 0f
-			wy = 0f
-			wz = 0f
-		} else {
-			var lx = ax
-			var ly = ay
-			var lz = az
-			if (applyO24) {
-				val op = accelPolarityOp
-				if (op in 1 until IkDefaults.O24_COUNT) {
-					val base = op * 3
-					lx = selectAxis(IkDefaults.O24_PERM[base], ax, ay, az) * IkDefaults.O24_SIGN[base]
-					ly = selectAxis(IkDefaults.O24_PERM[base + 1], ax, ay, az) * IkDefaults.O24_SIGN[base + 1]
-					lz = selectAxis(IkDefaults.O24_PERM[base + 2], ax, ay, az) * IkDefaults.O24_SIGN[base + 2]
-				}
-			}
-			val lenSq = rw * rw + rx * rx + ry * ry + rz * rz
-			val pw = -rx * lx - ry * ly - rz * lz
-			val px = rw * lx - rz * ly + ry * lz
-			val py = rz * lx + rw * ly - rx * lz
-			val pz = -ry * lx + rx * ly + rw * lz
-			val iw = rw / lenSq
-			val ix = -rx / lenSq
-			val iy = -ry / lenSq
-			val iz = -rz / lenSq
-			wx = px * iw + pw * ix - pz * iy + py * iz
-			wy = py * iw + pz * ix + pw * iy - px * iz
-			wz = pz * iw - py * ix + px * iy + pw * iz
-		}
-		if (!IkMath.isFiniteXYZ(wx, wy, wz)) return 1
-		accelOut[accelOffset] = wx
-		accelOut[accelOffset + 1] = wy
-		accelOut[accelOffset + 2] = wz
-		return 3
 	}
 
 	internal fun writePositionXyz(out: FloatArray, offset: Int) {
@@ -972,25 +790,12 @@ class Tracker @JvmOverloads constructor(
 	internal fun writeWorldAcceleration(out: DoubleArray, offset: Int): Boolean = withAcceleration { accel -> resetsHandler.writeWorldAdjustedAccel(accel, out, offset) }
 
 	private inline fun <T> withAcceleration(result: (Vector3) -> T): T {
-		var spins = 0
-		var rot: Quaternion
-		var acc: Vector3
-		while (true) {
-			val locked = spins >= 512
-			val stamp = if (locked) poseLock.readLock() else poseLock.tryOptimisticRead()
-			if (stamp != 0L) {
-				rot = _rotation
-				acc = _acceleration
-				if (locked) poseLock.unlockRead(stamp)
-				if (locked || poseLock.validate(stamp)) break
-			}
-			if (++spins >= 64) Thread.yield()
-		}
+		val acc = readRawAcceleration()
 		if (!allowReset) return result(acc)
 		if (acc.x == 0f && acc.y == 0f && acc.z == 0f) return result(Vector3.NULL)
 		val op = accelPolarityOp
 		val localAcc = if (op == 0) acc else IkDefaults.applyO24ToVec3(op, acc)
-		return result(resetsHandler.getReferenceAdjustedAccel(rot, localAcc))
+		return result(resetsHandler.getReferenceAdjustedAccel(readRawRotation(), localAcc))
 	}
 
 	/**
@@ -998,22 +803,9 @@ class Tracker @JvmOverloads constructor(
 	 * Preserves raw sensor behavior for lossless forensic recordings (e.g. HighRateRecorder).
 	 */
 	fun getRawAcceleration(): Vector3 {
-		var spins = 0
-		var rot: Quaternion
-		var acc: Vector3
-		while (true) {
-			val locked = spins >= 512
-			val stamp = if (locked) poseLock.readLock() else poseLock.tryOptimisticRead()
-			if (stamp != 0L) {
-				rot = _rotation
-				acc = _acceleration
-				if (locked) poseLock.unlockRead(stamp)
-				if (locked || poseLock.validate(stamp)) break
-			}
-			if (++spins >= 64) Thread.yield()
-		}
+		val acc = readRawAcceleration()
 		return if (allowReset) {
-			resetsHandler.getReferenceAdjustedAccel(rot, acc)
+			resetsHandler.getReferenceAdjustedAccel(readRawRotation(), acc)
 		} else {
 			acc
 		}
@@ -1035,12 +827,12 @@ class Tracker @JvmOverloads constructor(
 	 * Sets the raw (unadjusted) rotation of the tracker.
 	 */
 	fun setRotation(rotation: Quaternion) {
-		synchronized(poseWriteLock) {
-			val stamp = poseLock.writeLock()
+		synchronized(rotWriteLock) {
+			val stamp = rotLock.writeLock()
 			try {
 				this._rotation = rotation
 			} finally {
-				poseLock.unlockWrite(stamp)
+				rotLock.unlockWrite(stamp)
 			}
 		}
 	}
@@ -1049,31 +841,12 @@ class Tracker @JvmOverloads constructor(
 	 * Sets the raw (unadjusted) acceleration of the tracker.
 	 */
 	fun setAcceleration(vec: Vector3) {
-		synchronized(poseWriteLock) {
-			val stamp = poseLock.writeLock()
+		synchronized(accWriteLock) {
+			val stamp = accLock.writeLock()
 			try {
 				this._acceleration = vec
 			} finally {
-				poseLock.unlockWrite(stamp)
-			}
-		}
-		val nowNs = System.nanoTime()
-		lastAccelTickWallNs = nowNs
-		lastAccelTickNs = nowNs
-	}
-
-	/**
-	 * Sets raw rotation and sensor-local acceleration atomically under one pose write lock
-	 * so combined packet streams and paired readers never observe torn (q, a) pairs.
-	 */
-	fun setRotationAndAcceleration(rotation: Quaternion, acceleration: Vector3) {
-		synchronized(poseWriteLock) {
-			val stamp = poseLock.writeLock()
-			try {
-				this._rotation = rotation
-				this._acceleration = acceleration
-			} finally {
-				poseLock.unlockWrite(stamp)
+				accLock.unlockWrite(stamp)
 			}
 		}
 		val nowNs = System.nanoTime()

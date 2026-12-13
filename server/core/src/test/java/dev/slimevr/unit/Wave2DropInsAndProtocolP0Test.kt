@@ -738,16 +738,17 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 	}
 
 	// =========================================================================
-	// Pillar 3: Independent Accel-Receipt Freshness & Paired (q, a) Snapshots
+	// Pillar 3: Independent Accel-Receipt Freshness & JMM Visibility
 	// =========================================================================
 
 	/**
 	 * Invariant: Rotation-only packets must expire stale linear acceleration while retaining
 	 * fresh orientation across FrontEndSignalBus, IkCaptureBuffer, and SharedRawPoseRing;
-	 * paired setRotationAndAcceleration writes must never yield torn (q_i, a_j) reads; and
-	 * legacy reflection-based synthetic-clock tests must remain backward-compatible.
+	 * concurrent rotation-only dataTick() loops must never expose fresh lastDataTickNs through
+	 * accelReceiptTickNs(); and legacy reflection-based synthetic-clock tests must remain
+	 * backward-compatible.
 	 * Tier: Tier 1 data/logic (parallel-safe, zero shared mutable state).
-	 * Headroom budget: 3 short-lived stress threads (< 1 s), < 4 MiB heap.
+	 * Headroom budget: 2 short-lived stress threads (< 1 s), < 4 MiB heap.
 	 */
 	@Test
 	fun pillar3_rotationOnlyPacketsExpireStaleAccelWhileRetainingOrientationAcrossBusCaptureAndRing() {
@@ -760,48 +761,11 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		val chestSlot = IkDefaults.IMU_CHEST
 		val chestBit = 1 shl chestSlot
 
-		// Verify algebraic equivalence of paired snapshot writers (identity & Rz180 polarity)
-		val qProbe = eulerYzxDeg(pitchDeg = -14.0, yawDeg = 63.0, rollDeg = 9.0)
-		val aProbe = Vector3(1.8f, -2.4f, 0.9f)
-		val rot4 = FloatArray(4)
-		val accWorldD = DoubleArray(3)
-		val accRawF = FloatArray(3)
-		val accCanonF = FloatArray(3)
-		for (op in intArrayOf(IkDefaults.O24_IDENTITY, IkDefaults.RZ_180)) {
-			chest.accelPolarityOp = op
-			chest.setRotationAndAcceleration(qProbe, aProbe)
-			val fPhys = chest.writePhysicsRotationAndWorldAccel(rot4, 0, true, accWorldD, 0)
-			assertEquals(3, fPhys)
-			val qPhysExpected = chest.getPhysicsRotation()
-			val qPhysRead = Quaternion(rot4[3], rot4[0], rot4[1], rot4[2])
-			assertTrue(quatAngleDeg(qPhysRead, qPhysExpected) < 1e-4, "Paired phys rot mismatch for op=$op")
-			val aWorldExpected = chest.resetsHandler.getWorldAdjustedAccel(chest.getAcceleration())
-			assertEquals(aWorldExpected.x.toDouble(), accWorldD[0], 1e-4)
-			assertEquals(aWorldExpected.y.toDouble(), accWorldD[1], 1e-4)
-			assertEquals(aWorldExpected.z.toDouble(), accWorldD[2], 1e-4)
-
-			val fRaw = chest.writeRawRotationAndRawWorldAccel(rot4, 0, true, accRawF, 0)
-			assertEquals(3, fRaw)
-			assertTrue(quatAngleDeg(Quaternion(rot4[3], rot4[0], rot4[1], rot4[2]), qProbe) < 1e-4)
-			val aRawExpected = chest.getRawAcceleration()
-			assertEquals(aRawExpected.x, accRawF[0], 1e-4f)
-			assertEquals(aRawExpected.y, accRawF[1], 1e-4f)
-			assertEquals(aRawExpected.z, accRawF[2], 1e-4f)
-
-			val fCanon = chest.writeRawRotationAndCanonicalAccel(rot4, 0, true, accCanonF, 0)
-			assertEquals(3, fCanon)
-			assertTrue(quatAngleDeg(Quaternion(rot4[3], rot4[0], rot4[1], rot4[2]), qProbe) < 1e-4)
-			val aCanonExpected = chest.getAcceleration()
-			assertEquals(aCanonExpected.x, accCanonF[0], 1e-4f)
-			assertEquals(aCanonExpected.y, accCanonF[1], 1e-4f)
-			assertEquals(aCanonExpected.z, accCanonF[2], 1e-4f)
-		}
-		chest.resetAccelPolarity()
-
 		// Verify real wall-clock receipt isolation: dataTick(hasAccel=true) vs dataTick() vs accelTick()
 		val qA = eulerYzxDeg(pitchDeg = 6.0, yawDeg = 15.0, rollDeg = -4.0)
 		val qB = eulerYzxDeg(pitchDeg = -9.0, yawDeg = 50.0, rollDeg = 7.0)
-		chest.setRotationAndAcceleration(qA, Vector3(0.6f, -0.4f, 0.5f))
+		chest.setRotation(qA)
+		chest.setAcceleration(Vector3(0.6f, -0.4f, 0.5f))
 		chest.dataTick(hasAccel = true)
 		val rotTick1 = chest.lastDataTickNs
 		val accTick1 = chest.lastAccelTickNs
@@ -831,7 +795,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		var tNs = 5_000_000_000L
 		for (step in 0 until 35) {
 			head.stampSyntheticReceiptNs(tNs, tNs)
-			chest.setRotationAndAcceleration(qA, Vector3(0.4f, 0.1f, -0.3f))
+			chest.setRotation(qA)
+			chest.setAcceleration(Vector3(0.4f, 0.1f, -0.3f))
 			chest.stampSyntheticReceiptNs(tNs, tNs)
 			bus.updateFromSkeleton(skel, tNs)
 			tNs += dtNs
@@ -879,7 +844,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		sources[chestSlot] = chest
 		val tCap0 = 20_000_000_000L
 		head.stampSyntheticReceiptNs(tCap0, tCap0)
-		chest.setRotationAndAcceleration(qA, Vector3(0.5f, -0.3f, 0.8f))
+		chest.setRotation(qA)
+		chest.setAcceleration(Vector3(0.5f, -0.3f, 0.8f))
 		chest.stampSyntheticReceiptNs(tCap0, tCap0)
 		assertTrue(cap.read(skel, sources, tCap0))
 		val cIdx0 = cap.count - 1
@@ -913,7 +879,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		val ring = SharedRawPoseRing()
 		val tRing0 = 30_000_000_000L
 		head.stampSyntheticReceiptNs(tRing0, tRing0)
-		chest.setRotationAndAcceleration(qA, Vector3(0.4f, 0.6f, -0.2f))
+		chest.setRotation(qA)
+		chest.setAcceleration(Vector3(0.4f, 0.6f, -0.2f))
 		chest.stampSyntheticReceiptNs(tRing0, tRing0)
 		assertTrue(ring.ingestFromSkeleton(skel, tRing0))
 		val rIdx0 = ring.ringIdx(ring.totalWritten - 1L)
@@ -946,47 +913,15 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			)
 		}
 
-		// (d) Paired setRotationAndAcceleration concurrent stress: zero torn (q_i, a_j) pairs
+		// (d) Concurrent rotation-only JMM stress: accelReceiptTickNs() must never observe fresh lastDataTickNs
 		val stressTr = makePhysicalImu(id = 48, pos = TrackerPosition.CHEST).apply {
-			setRotation(eulerYzxDeg(pitchDeg = 10.0, yawDeg = 35.0, rollDeg = -7.0))
-			resetsHandler.resetFull(yawQuatDeg(22.0))
+			setRotation(qA)
+			setAcceleration(Vector3(0.3f, -0.5f, 0.2f))
+			dataTick(hasAccel = true)
 		}
-		val qPool = Array(16) { i ->
-			eulerYzxDeg(
-				pitchDeg = -35.0 + (i % 4) * 23.0,
-				yawDeg = -150.0 + i * 21.0,
-				rollDeg = -25.0 + (i / 4) * 18.0,
-			)
-		}
-		val aPool = Array(16) { i ->
-			Vector3(
-				1.0f + i * 0.35f,
-				-0.8f + (i % 4) * 0.55f,
-				0.4f - (i / 4) * 0.65f,
-			)
-		}
-		val expPhysQ = Array(16) { Quaternion.IDENTITY }
-		val expWorldA = DoubleArray(16 * 3)
-		val expRawQ = Array(16) { Quaternion.IDENTITY }
-		val expRawWorldA = FloatArray(16 * 3)
-		val tmpRot = FloatArray(4)
-		val tmpAccD = DoubleArray(3)
-		val tmpAccF = FloatArray(3)
-		for (i in 0 until 16) {
-			stressTr.setRotationAndAcceleration(qPool[i], aPool[i])
-			assertEquals(3, stressTr.writePhysicsRotationAndWorldAccel(tmpRot, 0, true, tmpAccD, 0))
-			expPhysQ[i] = Quaternion(tmpRot[3], tmpRot[0], tmpRot[1], tmpRot[2])
-			expWorldA[i * 3] = tmpAccD[0]
-			expWorldA[i * 3 + 1] = tmpAccD[1]
-			expWorldA[i * 3 + 2] = tmpAccD[2]
-
-			assertEquals(3, stressTr.writeRawRotationAndRawWorldAccel(tmpRot, 0, true, tmpAccF, 0))
-			expRawQ[i] = Quaternion(tmpRot[3], tmpRot[0], tmpRot[1], tmpRot[2])
-			expRawWorldA[i * 3] = tmpAccF[0]
-			expRawWorldA[i * 3 + 1] = tmpAccF[1]
-			expRawWorldA[i * 3 + 2] = tmpAccF[2]
-		}
-		stressTr.setRotationAndAcceleration(qPool[0], aPool[0])
+		val staleAccNs = stressTr.lastAccelTickNs
+		assertTrue(staleAccNs > 0L)
+		while (System.nanoTime() == staleAccNs) Thread.yield()
 
 		val startLatch = CountDownLatch(1)
 		val done = AtomicBoolean(false)
@@ -997,119 +932,52 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			{
 				try {
 					startLatch.await()
-					for (iter in 0 until 120_000) {
-						val idx = iter and 15
-						stressTr.setRotationAndAcceleration(qPool[idx], aPool[idx])
+					for (iter in 0 until 80_000) {
+						stressTr.setRotation(if ((iter and 1) == 0) qA else qB)
+						stressTr.dataTick()
 					}
 				} catch (t: Throwable) {
-					failure.compareAndSet(null, "Paired writer threw ${t.javaClass.simpleName}: ${t.message}")
+					failure.compareAndSet(null, "Rotation writer threw ${t.javaClass.simpleName}: ${t.message}")
 				} finally {
 					done.set(true)
 				}
 			},
-			"paired-pose-writer",
+			"rot-only-receipt-writer",
 		)
 
-		val physReader = Thread(
+		val reader = Thread(
 			{
 				try {
 					startLatch.await()
-					val rBuf = FloatArray(4)
-					val aBuf = DoubleArray(3)
 					var reads = 0
 					while (!done.get() || reads < 10_000) {
-						val f = stressTr.writePhysicsRotationAndWorldAccel(rBuf, 0, true, aBuf, 0)
-						if (f != 3) {
-							failure.compareAndSet(null, "Phys reader got flags=$f")
-							break
-						}
-						val qRead = Quaternion(rBuf[3], rBuf[0], rBuf[1], rBuf[2])
-						var bestIdx = -1
-						var bestErr = Double.POSITIVE_INFINITY
-						for (j in 0 until 16) {
-							val err = quatAngleDeg(qRead, expPhysQ[j])
-							if (err < bestErr) {
-								bestErr = err
-								bestIdx = j
-							}
-						}
-						if (bestErr > 1e-2) {
-							failure.compareAndSet(null, "Phys reader observed torn quat (minErr=$bestErr deg)")
-							break
-						}
-						val dx = abs(aBuf[0] - expWorldA[bestIdx * 3])
-						val dy = abs(aBuf[1] - expWorldA[bestIdx * 3 + 1])
-						val dz = abs(aBuf[2] - expWorldA[bestIdx * 3 + 2])
-						if (dx > 1e-3 || dy > 1e-3 || dz > 1e-3) {
-							failure.compareAndSet(null, "Phys reader observed torn (q_$bestIdx, a) pair: d=($dx,$dy,$dz)")
+						val observed = stressTr.accelReceiptTickNs()
+						if (observed != staleAccNs) {
+							failure.compareAndSet(
+								null,
+								"accelReceiptTickNs() observed $observed != staleAccNs=$staleAccNs (lastDataTickNs=${stressTr.lastDataTickNs})",
+							)
 							break
 						}
 						reads++
 					}
 					totalReads.addAndGet(reads)
 				} catch (t: Throwable) {
-					failure.compareAndSet(null, "Phys reader threw ${t.javaClass.simpleName}: ${t.message}")
+					failure.compareAndSet(null, "Receipt reader threw ${t.javaClass.simpleName}: ${t.message}")
 				}
 			},
-			"paired-phys-reader",
-		)
-
-		val rawReader = Thread(
-			{
-				try {
-					startLatch.await()
-					val rBuf = FloatArray(4)
-					val aBuf = FloatArray(3)
-					var reads = 0
-					while (!done.get() || reads < 10_000) {
-						val f = stressTr.writeRawRotationAndRawWorldAccel(rBuf, 0, true, aBuf, 0)
-						if (f != 3) {
-							failure.compareAndSet(null, "Raw reader got flags=$f")
-							break
-						}
-						val qRead = Quaternion(rBuf[3], rBuf[0], rBuf[1], rBuf[2])
-						var bestIdx = -1
-						var bestErr = Double.POSITIVE_INFINITY
-						for (j in 0 until 16) {
-							val err = quatAngleDeg(qRead, expRawQ[j])
-							if (err < bestErr) {
-								bestErr = err
-								bestIdx = j
-							}
-						}
-						if (bestErr > 1e-2) {
-							failure.compareAndSet(null, "Raw reader observed torn quat (minErr=$bestErr deg)")
-							break
-						}
-						val dx = abs(aBuf[0] - expRawWorldA[bestIdx * 3])
-						val dy = abs(aBuf[1] - expRawWorldA[bestIdx * 3 + 1])
-						val dz = abs(aBuf[2] - expRawWorldA[bestIdx * 3 + 2])
-						if (dx > 1e-3f || dy > 1e-3f || dz > 1e-3f) {
-							failure.compareAndSet(null, "Raw reader observed torn (q_$bestIdx, a) pair: d=($dx,$dy,$dz)")
-							break
-						}
-						reads++
-					}
-					totalReads.addAndGet(reads)
-				} catch (t: Throwable) {
-					failure.compareAndSet(null, "Raw reader threw ${t.javaClass.simpleName}: ${t.message}")
-				}
-			},
-			"paired-raw-reader",
+			"rot-only-receipt-reader",
 		)
 
 		writer.start()
-		physReader.start()
-		rawReader.start()
+		reader.start()
 		startLatch.countDown()
 		writer.join(5_000L)
-		physReader.join(5_000L)
-		rawReader.join(5_000L)
-		assertFalse(writer.isAlive, "Paired writer thread must terminate cleanly")
-		assertFalse(physReader.isAlive, "Paired phys reader thread must terminate cleanly")
-		assertFalse(rawReader.isAlive, "Paired raw reader thread must terminate cleanly")
-		assertNull(failure.get(), failure.get() ?: "Concurrent paired pose stress must have 0 failures")
-		assertTrue(totalReads.get() >= 20_000, "Stress test must verify >= 20000 concurrent paired reads")
+		reader.join(5_000L)
+		assertFalse(writer.isAlive, "Rotation writer thread must terminate cleanly")
+		assertFalse(reader.isAlive, "Receipt reader thread must terminate cleanly")
+		assertNull(failure.get(), failure.get() ?: "Concurrent accelReceiptTickNs() JMM stress must have 0 failures")
+		assertTrue(totalReads.get() >= 10_000, "Stress test must verify >= 10000 concurrent receipt reads")
 
 		// (e) Legacy reflection synthetic-clock backward compatibility
 		val legacyWithDataTick = makePhysicalImu(id = 49, pos = TrackerPosition.HIP)

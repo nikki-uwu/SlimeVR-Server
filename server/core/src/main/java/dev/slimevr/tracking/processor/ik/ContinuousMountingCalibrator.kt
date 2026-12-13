@@ -68,6 +68,7 @@ class ContinuousMountingCalibrator {
 		val defaultApplySwaps: Boolean = false,
 		val captureDurationSec: Double = 0.0,
 		val hasSpliceBreaks: Boolean = false,
+		val torsoYawTravelDeg: Double = 0.0,
 		val strapFitStatus: IntArray? = null,
 		val strapVerifiedMask: Int = 0,
 		val strapShiftedMask: Int = 0,
@@ -181,12 +182,22 @@ class ContinuousMountingCalibrator {
 			}
 		}
 
-		fun clampEndDriftRad(driftRad: Double, slot: Int, captureDurationSec: Double, hasSpliceBreaks: Boolean): Double {
+		@JvmOverloads
+		fun clampEndDriftRad(
+			driftRad: Double,
+			slot: Int,
+			captureDurationSec: Double = 0.0,
+			hasSpliceBreaks: Boolean = false,
+			torsoYawTravelDeg: Double = 0.0,
+		): Double {
 			if (!driftRad.isFinite()) return 0.0
 			val arm = slot == 7 || slot == 8
+			val shortCaptureArmSuppressed = arm &&
+				captureDurationSec < Solver.SHORT_CAPTURE_ARM_DRIFT_MIN_SEC &&
+				(!torsoYawTravelDeg.isFinite() || torsoYawTravelDeg < Solver.SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG)
 			val limit = when {
 				hasSpliceBreaks || !captureDurationSec.isFinite() || captureDurationSec <= 0.0 -> Solver.DRIFT_BOUND_RAD
-				arm && captureDurationSec < Solver.SHORT_CAPTURE_ARM_DRIFT_MIN_SEC -> 0.0
+				shortCaptureArmSuppressed -> 0.0
 				else -> Solver.maxPhysicalDriftRad(captureDurationSec, arm)
 			}
 			return driftRad.coerceIn(-limit, limit)
@@ -215,7 +226,13 @@ class ContinuousMountingCalibrator {
 				val tr = slots.getOrNull(target) ?: continue
 				if (!tr.status.sendData || !tr.allowMounting || !IkDefaults.isPhysicalBodyImuBase(tr)) continue
 				if (outcome.confident.getOrNull(k) != true) continue
-				val drift = clampEndDriftRad(outcome.endDriftRad?.getOrNull(k) ?: 0.0, k, outcome.captureDurationSec, outcome.hasSpliceBreaks)
+				val drift = clampEndDriftRad(
+					outcome.endDriftRad?.getOrNull(k) ?: 0.0,
+					k,
+					outcome.captureDurationSec,
+					outcome.hasSpliceBreaks,
+					outcome.torsoYawTravelDeg,
+				)
 				val stance = if (k in 7..8) outcome.stanceDyRad?.getOrNull(k) ?: 0.0 else 0.0
 				tr.resetsHandler.applyContinuousMountingFromStand(
 					qRawStand = outcome.qRawStand[k],
@@ -393,11 +410,12 @@ class ContinuousMountingCalibrator {
 				armsSolved = r.armsSolved,
 				armRmsCm = r.armRmsCm,
 			)
+			val cleanTorsoTrav = if (r.torsoYawTravelDeg.isFinite()) r.torsoYawTravelDeg else 0.0
 			return SolveOutcome(
 				count > 0, r.standLocked, r.qRawStandEff, r.worldYawStandRad,
 				DoubleArray(MAX_SLOTS) { -r.alphaRad[it] }, r.peakTiltDeg, r.planarity, r.mountConfident,
 				r.connected, r.walkFwdSamples, result, r.strapWarmStart, r.strapGamma,
-				endDriftRad = DoubleArray(MAX_SLOTS) { clampEndDriftRad(r.endDriftRad[it], it, duration, spliced) },
+				endDriftRad = DoubleArray(MAX_SLOTS) { clampEndDriftRad(r.endDriftRad[it], it, duration, spliced, cleanTorsoTrav) },
 				accelPolarityQuarantinedMask = r.accelPolarityQuarantinedMask,
 				mountSigmaDeg = r.mountSigmaDeg, mountGamma = r.mountGamma, swapCandidates = swaps,
 				verifiedRoleSlots = r.predictedSlots.toList(),
@@ -406,7 +424,7 @@ class ContinuousMountingCalibrator {
 				},
 				rawSlotForCanonical = raw, stanceDyRad = r.stanceDyRad, swapSnrLr = r.swapSnrLr,
 				swapLrConfident = r.swapLrConfident, defaultApplySwaps = result.defaultApplySwaps,
-				captureDurationSec = duration, hasSpliceBreaks = spliced,
+				captureDurationSec = duration, hasSpliceBreaks = spliced, torsoYawTravelDeg = cleanTorsoTrav,
 				strapFitStatus = fit.statusCode, strapVerifiedMask = fit.verifiedMask, strapShiftedMask = fit.shiftedMask,
 				strapFitReport = fit, armsSolved = r.armsSolved, armRmsCm = r.armRmsCm, squatBendFrames = r.squatBendFrames,
 				accelPolarityO24Idx = r.accelPolarityO24Idx.copyOf(MAX_SLOTS),

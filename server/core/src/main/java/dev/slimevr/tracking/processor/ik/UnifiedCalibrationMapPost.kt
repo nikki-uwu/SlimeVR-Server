@@ -34,6 +34,7 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 	val phiHpF = if (iHpF >= 0) xOpt[layout.phiStart + iHpF] else 0.0
 	val phiWaF = if (iWaF >= 0) xOpt[layout.phiStart + iWaF] else 0.0
 	var totalArmBalls = 0
+	var nActiveArms = 0
 	var bentCount = 0
 	var g00 = 0.0
 	var g01 = 0.0
@@ -44,7 +45,8 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 		val ad = ctx.activeArms[aIdx]
 		val ma = ad.m
 		val iUa = ctx.slotPos[ad.slot]
-		if (iUa < 0) continue
+		if (iUa < 0 || ma <= 0) continue
+		nActiveArms++
 		val phiUa = xOpt[layout.phiStart + iUa]
 		evalDriftForSlot(ctx, iChF, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmCh)
 		evalDriftForSlot(ctx, iUa, ctx.bArms[aIdx], ma, xOpt, ctx.dpsiArmUa)
@@ -163,7 +165,8 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 	val sv0 = sqrt(max(0.0, 0.5 * (tr + disc)))
 	val sv1 = sqrt(max(0.0, 0.5 * (tr - disc)))
 	val cond = if (sv1 > 1e-6) sv0 / sv1 else 999.0
-	val reqBent = max(8, ceil(0.10 * totalArmBalls).toInt())
+	val capBent = if (nActiveArms >= 2) 12 else 8
+	val reqBent = min(capBent, max(8, ceil(0.10 * totalArmBalls).toInt()))
 	return bentCount >= reqBent && sv1 >= 12.0 && cond <= 12.0
 }
 
@@ -2936,6 +2939,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	coresets: ChainCoresets,
 	s1Init: S1InitResult,
 	config: SolveConfig,
+	torsoYawTravelDeg: Double = 0.0,
 ): UnifiedMapInternalBundle {
 	val ctx = buildMapSolveContext(
 		activeSlots = activeSlots,
@@ -2951,6 +2955,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 		coresets = coresets,
 		s1Init = s1Init,
 		config = config,
+		torsoYawTravelDeg = torsoYawTravelDeg,
 	)
 	val stage3 = runStage3FloorFree(ctx)
 	updateFrozenWeights(ctx, stage3.xOpt, updateR3Roll = true)

@@ -4,6 +4,7 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.processor.stayaligned.trackers.TrackerSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.udp.UDPDevice
 
 internal data class CalibCommit(val mounted: Boolean, val reassigned: Boolean, val gamma: DoubleArray?)
 
@@ -63,6 +64,10 @@ internal class CalibBindings(private val skeleton: HumanSkeleton) {
 	private val connected = BooleanArray(physical.size) { physical[it].status.sendData }
 	private val reset = BooleanArray(physical.size) { physical[it].needReset }
 	private val polarity = IntArray(physical.size) { physical[it].accelPolarityOp }
+	private val trusted = BooleanArray(physical.size) { physical[it].accelPolarityTrusted }
+	private val confirmedQuarantine = BooleanArray(physical.size) { physical[it].accelPolarityConfirmedQuarantine }
+	private val hwGen = LongArray(physical.size) { physical[it].accelPolarityHwGen }
+	private val protoVer = IntArray(physical.size) { (physical[it].device as? UDPDevice)?.protocolVersion ?: -1 }
 	private val scratch = DoubleArray(4)
 	private val slots = arrayOfNulls<Tracker>(sensors.size)
 
@@ -80,7 +85,16 @@ internal class CalibBindings(private val skeleton: HumanSkeleton) {
 		for (i in physical.indices) {
 			val tr = physical[i]
 			if (committing && connected[i] && !tr.status.sendData) return false
-			if (tr.trackerPosition != positions[i] || tr.needReset != reset[i] || tr.accelPolarityOp != polarity[i]) return false
+			if (tr.trackerPosition != positions[i] ||
+				tr.needReset != reset[i] ||
+				tr.accelPolarityOp != polarity[i] ||
+				tr.accelPolarityTrusted != trusted[i] ||
+				tr.accelPolarityConfirmedQuarantine != confirmedQuarantine[i] ||
+				tr.accelPolarityHwGen != hwGen[i] ||
+				((tr.device as? UDPDevice)?.protocolVersion ?: -1) != protoVer[i]
+			) {
+				return false
+			}
 			if (pool != null && !pool.contains(tr)) return false
 			tr.resetsHandler.copyRightMountRotD(scratch)
 			if (!right[i].contentEquals(scratch)) return false

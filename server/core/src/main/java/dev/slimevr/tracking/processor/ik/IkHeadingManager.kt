@@ -16,6 +16,7 @@ import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import java.nio.ByteBuffer
 import java.nio.file.Path
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
@@ -482,6 +483,43 @@ class IkHeadingManager(
 		fillBodyTrackersScratch().forEach(action)
 	}
 
+	private fun resetAllKnownTrackersAccelPolarity(
+		restoreStayAligned: Boolean,
+		hideStayAligned: Boolean = false,
+	) {
+		val seen = IdentityHashMap<Tracker, Boolean>()
+		fun handle(t: Tracker?) {
+			if (t == null || seen.put(t, java.lang.Boolean.TRUE) != null) return
+			if (t.accelPolarityOp != 0 || !t.accelPolarityTrusted || t.accelPolarityConfirmedQuarantine) {
+				t.resetAccelPolarity()
+			}
+			if (restoreStayAligned) {
+				t.stayAligned.hideCorrection = hideStayAligned
+			}
+		}
+		skeleton.humanPoseManager.server?.allTrackers?.forEach { handle(it) }
+		skeleton.highRateRecorder.fallbackTrackersOverride?.forEach { handle(it) }
+		handle(skeleton.hipTracker)
+		handle(skeleton.waistTracker)
+		handle(skeleton.chestTracker)
+		handle(skeleton.upperChestTracker)
+		handle(skeleton.leftUpperLegTracker)
+		handle(skeleton.rightUpperLegTracker)
+		handle(skeleton.leftLowerLegTracker)
+		handle(skeleton.rightLowerLegTracker)
+		handle(skeleton.leftFootTracker)
+		handle(skeleton.rightFootTracker)
+		handle(skeleton.leftUpperArmTracker)
+		handle(skeleton.rightUpperArmTracker)
+		handle(skeleton.leftLowerArmTracker)
+		handle(skeleton.rightLowerArmTracker)
+		handle(skeleton.leftShoulderTracker)
+		handle(skeleton.rightShoulderTracker)
+		handle(skeleton.neckTracker)
+		handle(skeleton.leftHandTracker)
+		handle(skeleton.rightHandTracker)
+	}
+
 	internal fun syncCalibratedMountingMode(calibrated: Boolean) {
 		sharkMountingCalibrated = calibrated
 		yawGaugeLedger.setCalibratedMode(calibrated)
@@ -539,10 +577,7 @@ class IkHeadingManager(
 			hmdRecenterGuard.reset()
 			trackerAccelPolarityMonitor.reset()
 			val hide = skeleton.humanPoseManager.server?.configManager?.vrConfig?.stayAlignedConfig?.hideYawCorrection ?: false
-			forEachLiveTracker { t ->
-				t.resetAccelPolarity()
-				t.stayAligned.hideCorrection = hide
-			}
+			resetAllKnownTrackersAccelPolarity(restoreStayAligned = true, hideStayAligned = hide)
 		} else if (!(ahEn || stEn || omEn)) {
 			frontEndBus.resetContinuity()
 			sharedRawPoseRing.onPauseOrUnpause()
@@ -1321,7 +1356,7 @@ class IkHeadingManager(
 		frontEndBus.reset()
 		postureState.reset()
 		trackerAccelPolarityMonitor.reset()
-		forEachLiveTracker { it.resetAccelPolarity() }
+		resetAllKnownTrackersAccelPolarity(restoreStayAligned = false)
 		return forceRefreshSnapshot()
 	}
 
@@ -1394,11 +1429,16 @@ class IkHeadingManager(
 		rawSlotForCanonical: IntArray?,
 		rolesSwappedToCanonical: Boolean,
 	): Int {
-		if (o24Idx == null || evaluatedMask == 0) return 0
+		if (!sharkMasterEnabled) return 0
+		var changedMask = if (rolesSwappedToCanonical) {
+			trackerAccelPolarityMonitor.syncBindingsFromSkeleton(skeleton)
+		} else {
+			0
+		}
+		if (o24Idx == null || evaluatedMask == 0) return changedMask
 		val skelTrackers = arrayOfNulls<Tracker>(ContinuousMountingCalibrator.MAX_SLOTS)
 		ContinuousMountingCalibrator.fillSkeletonTrackers11(skeleton, skelTrackers)
 		val maxC = min(o24Idx.size, skelTrackers.size)
-		var changedMask = 0
 		for (c in 0 until maxC) {
 			val bit = 1 shl c
 			if ((evaluatedMask and bit) == 0) continue
@@ -1414,6 +1454,7 @@ class IkHeadingManager(
 			val ikDefaultsOp = if (isQuar) IkDefaults.O24_IDENTITY else IkDefaults.ikMathO24ToIkDefaultsO24(o24Idx[c])
 			val prevOp = tr.accelPolarityOp
 			val prevTrusted = tr.accelPolarityTrusted
+			val prevCQuar = tr.accelPolarityConfirmedQuarantine
 			if (targetSlot < IkDefaults.NUM_IMUS) {
 				trackerAccelPolarityMonitor.seedCalibratedPolarity(
 					slot = targetSlot,
@@ -1422,12 +1463,16 @@ class IkHeadingManager(
 					quarantined = isQuar,
 					evaluated = true,
 				)
-				if (tr.accelPolarityOp != prevOp || tr.accelPolarityTrusted != prevTrusted) {
+				if (tr.accelPolarityOp != prevOp ||
+					tr.accelPolarityTrusted != prevTrusted ||
+					tr.accelPolarityConfirmedQuarantine != prevCQuar
+				) {
 					changedMask = changedMask or (1 shl targetSlot)
 				}
 			} else {
 				tr.accelPolarityOp = ikDefaultsOp
 				tr.accelPolarityTrusted = !isQuar
+				tr.accelPolarityConfirmedQuarantine = isQuar
 			}
 		}
 		return changedMask
@@ -1493,7 +1538,12 @@ class IkHeadingManager(
 			backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 			analyticalSpine.reset()
 		}
-		val polChangedMask = applyCalibAccelPolarityHandoff(
+		val syncChangedMask = if (sharkMasterEnabled && (applied.reassigned || changed != 0) && !polarityRolesSwappedToCanonical) {
+			trackerAccelPolarityMonitor.syncBindingsFromSkeleton(skeleton)
+		} else {
+			0
+		}
+		val polChangedMask = syncChangedMask or applyCalibAccelPolarityHandoff(
 			o24Idx = polarityO24Idx,
 			quarantinedMask = polarityQuarantinedMask,
 			evaluatedMask = polarityEvaluatedMask,
