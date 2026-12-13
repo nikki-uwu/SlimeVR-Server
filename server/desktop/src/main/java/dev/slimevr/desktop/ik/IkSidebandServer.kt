@@ -348,13 +348,12 @@ class IkSidebandServer @JvmOverloads constructor(
 			val dp = optBool(body, "proportionsPromptDismissed")
 			val li = optBool(body, "lowImpactScheduling")
 			val sm = optText(body, "spineIkMode")
-			val pd = optBool(body, "poseDisagreementGuardEnabled")
 			val om = optBool(body, "onlineMountingEnabled")
 			val sd = optBool(body, "seatedDriftEnabled")
 			val bg = optBool(body, "backgroundReferenceEstimatorEnabled")
 			val sh = optBool(body, "sharkEnabled")
 			val snap = runOnServerThread {
-				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, pd, om, sd, bg, sh)
+				managerProvider().updateConfigPatch(ah, st, sp, ws, dp, li, sm, om, sd, bg, sh)
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {
@@ -600,7 +599,6 @@ private val FALLBACK_HTML = """
   <button onclick="toggle('autoHeadingEnabled')">Toggle Auto-Heading</button>
   <button onclick="toggle('strapAdaptationEnabled')">Toggle Tracker Position Estimator</button>
   <button onclick="toggle('rigidSpineIkEnabled')">Toggle Rigid Spine IK</button>
-  <button onclick="toggle('poseDisagreementGuardEnabled')">Toggle High-Disturbance Tracker Filter</button>
   <button onclick="toggle('onlineMountingEnabled')">Toggle Online Mounting Adaptation</button>
   <button onclick="toggle('seatedDriftEnabled')">Toggle Seated Drift Pre-Comp</button>
   <button class="sec" onclick="post('/api/ik/strap/reset',{})">I Moved My Straps</button>

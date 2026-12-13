@@ -12,7 +12,6 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
 import dev.slimevr.tracking.processor.config.SkeletonConfigValues
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.stayaligned.StayAligned
@@ -960,14 +959,9 @@ class HumanSkeleton(
 		tracker: Tracker?,
 		slot: Int,
 		qYaw: Quaternion,
-		disturbanceFilter: HighDisturbanceTrackerFilter?,
 		onlineMounting: OnlineMountingEstimator? = null,
 	): Quaternion {
 		val qMount = onlineMounting?.getMountQuat(slot) ?: IDENTITY
-		if (disturbanceFilter != null && disturbanceFilter.isSlotDamped(slot)) {
-			val qEst = disturbanceFilter.getEffectiveSlotQuat(slot)
-			return if (qMount == IDENTITY) qEst else (qEst * qMount).unit()
-		}
 		var raw = tracker?.getRotation() ?: return IDENTITY
 		if (qMount != IDENTITY) {
 			raw = (raw * qMount).unit()
@@ -982,16 +976,15 @@ class HumanSkeleton(
 		qLeftThighYaw: Quaternion,
 		qRightThighYaw: Quaternion,
 		fromPreAutoHeading: Boolean,
-		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		val leftLegRot = if (leftUpperLegTracker != null) {
-			resolveTrackerRotWithGuards(leftUpperLegTracker, 3, qLeftThighYaw, disturbanceFilter, onlineMounting)
+			resolveTrackerRotWithGuards(leftUpperLegTracker, 3, qLeftThighYaw, onlineMounting)
 		} else {
 			IDENTITY
 		}
 		val rightLegRot = if (rightUpperLegTracker != null) {
-			resolveTrackerRotWithGuards(rightUpperLegTracker, 4, qRightThighYaw, disturbanceFilter, onlineMounting)
+			resolveTrackerRotWithGuards(rightUpperLegTracker, 4, qRightThighYaw, onlineMounting)
 		} else {
 			IDENTITY
 		}
@@ -1003,10 +996,10 @@ class HumanSkeleton(
 			// Tries to guess missing lower spine trackers by interpolating rotations
 			if (waistTracker == null) {
 				getFirstAvailableTracker(chestTracker, upperChestTracker)?.let { chest ->
-					val chestRot = resolveTrackerRotWithGuards(chest, 2, qChestYaw, disturbanceFilter, onlineMounting)
+					val chestRot = resolveTrackerRotWithGuards(chest, 2, qChestYaw, onlineMounting)
 					hipTracker?.let {
 						// Calculates waist from chest + hip
-						val hipRot = resolveTrackerRotWithGuards(it, 0, qHipYaw, disturbanceFilter, onlineMounting)
+						val hipRot = resolveTrackerRotWithGuards(it, 0, qHipYaw, onlineMounting)
 
 						// Interpolate between the chest and the hip
 						waistBone.setRotation(chestRot.interpR(hipRot, waistFromChestHipAveraging))
@@ -1027,7 +1020,6 @@ class HumanSkeleton(
 						it,
 						0,
 						qWaistYaw,
-						disturbanceFilter,
 						onlineMounting,
 					)
 
@@ -1041,7 +1033,7 @@ class HumanSkeleton(
 				} ?: run {
 					getFirstAvailableTracker(chestTracker, upperChestTracker)?.let {
 						// Calculates hip from chest + legs
-						var chestRot = resolveTrackerRotWithGuards(it, 2, qChestYaw, disturbanceFilter, onlineMounting)
+						var chestRot = resolveTrackerRotWithGuards(it, 2, qChestYaw, onlineMounting)
 
 						// Interpolate between the pelvis, averaged from the legs, and the chest
 						chestRot = chestRot.interpR(leftLegRot.lerpR(rightLegRot, 0.5f), hipFromChestLegsAveraging).unit()
@@ -1069,7 +1061,7 @@ class HumanSkeleton(
 					val isWaist = (baseTr === waistTracker)
 					val baseYaw = if (isWaist) qWaistYaw else qChestYaw
 					val baseSlot = if (isWaist) (if (hipTracker != null) 1 else 0) else 2
-					resolveTrackerRotWithGuards(baseTr, baseSlot, baseYaw, disturbanceFilter, onlineMounting)
+					resolveTrackerRotWithGuards(baseTr, baseSlot, baseYaw, onlineMounting)
 				} else {
 					(hipBone.getLocalRotation() * hipBone.rotationOffset.inv()).unit()
 				}
@@ -1106,42 +1098,27 @@ class HumanSkeleton(
 		onlyIfRotated: Boolean = false,
 		upperSlot: Int = -1,
 		lowerSlot: Int = -1,
-		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (!extendedKneeModel) return
-		val upperDamped = disturbanceFilter?.isSlotDamped(upperSlot) == true
-		val lowerDamped = disturbanceFilter?.isSlotDamped(lowerSlot) == true
 		val qUpperMount = onlineMounting?.getMountQuat(upperSlot) ?: IDENTITY
 		val qLowerMount = onlineMounting?.getMountQuat(lowerSlot) ?: IDENTITY
 		if (onlyIfRotated &&
 			qUpperYaw == IDENTITY &&
 			qLowerYaw == IDENTITY &&
 			qUpperMount == IDENTITY &&
-			qLowerMount == IDENTITY &&
-			!upperDamped &&
-			!lowerDamped
+			qLowerMount == IDENTITY
 		) {
 			return
 		}
 		val upper = upperLegTracker ?: return
 		val lower = lowerLegTracker ?: return
-		val upperRot = if (upperDamped) {
-			val qEst = disturbanceFilter.getEffectiveSlotQuat(upperSlot)
-			if (qUpperMount == IDENTITY) qEst else (qEst * qUpperMount).unit()
-		} else {
-			var upperRaw = upper.getRotation()
-			if (qUpperMount != IDENTITY) upperRaw = (upperRaw * qUpperMount).unit()
-			if (qUpperYaw == IDENTITY) upperRaw else (qUpperYaw * upperRaw).unit()
-		}
-		val lowerRot = if (lowerDamped) {
-			val qEst = disturbanceFilter.getEffectiveSlotQuat(lowerSlot)
-			if (qLowerMount == IDENTITY) qEst else (qEst * qLowerMount).unit()
-		} else {
-			var lowerRaw = lower.getRotation()
-			if (qLowerMount != IDENTITY) lowerRaw = (lowerRaw * qLowerMount).unit()
-			if (qLowerYaw == IDENTITY) lowerRaw else (qLowerYaw * lowerRaw).unit()
-		}
+		var upperRaw = upper.getRotation()
+		if (qUpperMount != IDENTITY) upperRaw = (upperRaw * qUpperMount).unit()
+		val upperRot = if (qUpperYaw == IDENTITY) upperRaw else (qUpperYaw * upperRaw).unit()
+		var lowerRaw = lower.getRotation()
+		if (qLowerMount != IDENTITY) lowerRaw = (lowerRaw * qLowerMount).unit()
+		val lowerRot = if (qLowerYaw == IDENTITY) lowerRaw else (qLowerYaw * lowerRaw).unit()
 		val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
 
 		upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
@@ -1162,7 +1139,6 @@ class HumanSkeleton(
 		qRightThighYaw: Quaternion,
 		qLeftShinYaw: Quaternion,
 		qRightShinYaw: Quaternion,
-		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (pauseTracking) return
@@ -1180,15 +1156,7 @@ class HumanSkeleton(
 						onlineMounting.getMountQuat(3) != IDENTITY ||
 						onlineMounting.getMountQuat(4) != IDENTITY
 					)
-			val anySpineOrThighDamped = disturbanceFilter != null &&
-				(
-					disturbanceFilter.isSlotDamped(0) ||
-						disturbanceFilter.isSlotDamped(1) ||
-						disturbanceFilter.isSlotDamped(2) ||
-						disturbanceFilter.isSlotDamped(3) ||
-						disturbanceFilter.isSlotDamped(4)
-					)
-			if (anySpineOrThighYaw || anySpineOrThighMount || anySpineOrThighDamped) {
+			if (anySpineOrThighYaw || anySpineOrThighMount) {
 				applyExtendedSpineAndPelvis(
 					qHipYaw = qHipYaw,
 					qWaistYaw = qWaistYaw,
@@ -1196,7 +1164,6 @@ class HumanSkeleton(
 					qLeftThighYaw = qLeftThighYaw,
 					qRightThighYaw = qRightThighYaw,
 					fromPreAutoHeading = false,
-					disturbanceFilter = disturbanceFilter,
 					onlineMounting = onlineMounting,
 				)
 			}
@@ -1211,7 +1178,6 @@ class HumanSkeleton(
 			onlyIfRotated = true,
 			upperSlot = 3,
 			lowerSlot = 5,
-			disturbanceFilter = disturbanceFilter,
 			onlineMounting = onlineMounting,
 		)
 		applyExtendedKneeLeg(
@@ -1224,7 +1190,6 @@ class HumanSkeleton(
 			onlyIfRotated = true,
 			upperSlot = 4,
 			lowerSlot = 6,
-			disturbanceFilter = disturbanceFilter,
 			onlineMounting = onlineMounting,
 		)
 	}
@@ -1239,27 +1204,13 @@ class HumanSkeleton(
 		yawW7: FloatArray,
 		yawY7: FloatArray,
 		omMask: Int,
-		damped: Boolean,
-		disturbanceFilter: HighDisturbanceTrackerFilter?,
 		out4: FloatArray,
 	) {
-		var w: Float
-		var x: Float
-		var y: Float
-		var z: Float
-		if (damped && disturbanceFilter != null) {
-			disturbanceFilter.copyEffectiveSlotQuatWxyz(slot, out4)
-			w = out4[0]
-			x = out4[1]
-			y = out4[2]
-			z = out4[3]
-		} else {
-			val raw = tracker.getRotation()
-			w = raw.w
-			x = raw.x
-			y = raw.y
-			z = raw.z
-		}
+		val raw = tracker.getRotation()
+		var w = raw.w
+		var x = raw.x
+		var y = raw.y
+		var z = raw.z
 		// Right-multiply cached pure-Y online mounting quaternion (mw, 0, my, 0) in primitives when active
 		if (slot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl slot)) != 0) {
 			val mw = extOmW7[slot]
@@ -1275,8 +1226,8 @@ class HumanSkeleton(
 			y = ty * inv
 			z = tz * inv
 		}
-		// Left-multiply cached pure-Y AutoHeading yaw quaternion (yw, 0, yy, 0) when undamped and non-identity
-		if (!damped && useAhYaw && hasNonIdentityYaw(yawW7, yawY7, yawSlot)) {
+		// Left-multiply cached pure-Y AutoHeading yaw quaternion (yw, 0, yy, 0) when non-identity
+		if (useAhYaw && hasNonIdentityYaw(yawW7, yawY7, yawSlot)) {
 			val yw = yawW7[yawSlot]
 			val yy = yawY7[yawSlot]
 			val tw = yw * w - yy * y
@@ -1307,7 +1258,6 @@ class HumanSkeleton(
 		yawW7: FloatArray,
 		yawY7: FloatArray,
 		omMask: Int,
-		disturbanceFilter: HighDisturbanceTrackerFilter?,
 	) {
 		val lTr = leftUpperLegTracker
 		val leftLegRot = if (lTr != null) {
@@ -1319,8 +1269,6 @@ class HumanSkeleton(
 				yawW7 = yawW7,
 				yawY7 = yawY7,
 				omMask = omMask,
-				damped = disturbanceFilter?.isSlotDamped(3) == true,
-				disturbanceFilter = disturbanceFilter,
 				out4 = extHdQ4,
 			)
 			Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1337,8 +1285,6 @@ class HumanSkeleton(
 				yawW7 = yawW7,
 				yawY7 = yawY7,
 				omMask = omMask,
-				damped = disturbanceFilter?.isSlotDamped(4) == true,
-				disturbanceFilter = disturbanceFilter,
 				out4 = extHdQ4,
 			)
 			Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1362,8 +1308,6 @@ class HumanSkeleton(
 						yawW7 = yawW7,
 						yawY7 = yawY7,
 						omMask = omMask,
-						damped = disturbanceFilter?.isSlotDamped(2) == true,
-						disturbanceFilter = disturbanceFilter,
 						out4 = extHdQ4,
 					)
 					val chestRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1378,8 +1322,6 @@ class HumanSkeleton(
 							yawW7 = yawW7,
 							yawY7 = yawY7,
 							omMask = omMask,
-							damped = disturbanceFilter?.isSlotDamped(0) == true,
-							disturbanceFilter = disturbanceFilter,
 							out4 = extHdQ4,
 						)
 						val hipRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1398,7 +1340,7 @@ class HumanSkeleton(
 				val waist = waistTracker
 				if (waist != null) {
 					// Calculates hip from waist + legs. When hipTracker is null, waist drives
-					// pelvis slot 0 for disturbance/mounting while its AutoHeading yaw stays in yawSlot 1.
+					// pelvis slot 0 for mounting while its AutoHeading yaw stays in yawSlot 1.
 					val waistSlot = if (hipTracker != null) 1 else 0
 					resolveSlotWxyz(
 						waist,
@@ -1408,8 +1350,6 @@ class HumanSkeleton(
 						yawW7 = yawW7,
 						yawY7 = yawY7,
 						omMask = omMask,
-						damped = disturbanceFilter?.isSlotDamped(waistSlot) == true,
-						disturbanceFilter = disturbanceFilter,
 						out4 = extHdQ4,
 					)
 					var waistRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1433,8 +1373,6 @@ class HumanSkeleton(
 							yawW7 = yawW7,
 							yawY7 = yawY7,
 							omMask = omMask,
-							damped = disturbanceFilter?.isSlotDamped(2) == true,
-							disturbanceFilter = disturbanceFilter,
 							out4 = extHdQ4,
 						)
 						var chestRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1469,8 +1407,6 @@ class HumanSkeleton(
 						yawW7 = yawW7,
 						yawY7 = yawY7,
 						omMask = omMask,
-						damped = disturbanceFilter?.isSlotDamped(baseSlot) == true,
-						disturbanceFilter = disturbanceFilter,
 						out4 = extHdQ4,
 					)
 					Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1511,11 +1447,8 @@ class HumanSkeleton(
 		omMask: Int,
 		upperSlot: Int,
 		lowerSlot: Int,
-		disturbanceFilter: HighDisturbanceTrackerFilter?,
 	) {
 		if (!extendedKneeModel) return
-		val upperDamped = disturbanceFilter?.isSlotDamped(upperSlot) == true
-		val lowerDamped = disturbanceFilter?.isSlotDamped(lowerSlot) == true
 		val hasUpperYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, upperSlot)
 		val hasLowerYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, lowerSlot)
 		val hasUpperMount = upperSlot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl upperSlot)) != 0
@@ -1523,9 +1456,7 @@ class HumanSkeleton(
 		if (!hasUpperYaw &&
 			!hasLowerYaw &&
 			!hasUpperMount &&
-			!hasLowerMount &&
-			!upperDamped &&
-			!lowerDamped
+			!hasLowerMount
 		) {
 			return
 		}
@@ -1539,8 +1470,6 @@ class HumanSkeleton(
 			yawW7,
 			yawY7,
 			omMask,
-			upperDamped,
-			disturbanceFilter,
 			extHdQ4,
 		)
 		val upperRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1552,8 +1481,6 @@ class HumanSkeleton(
 			yawW7,
 			yawY7,
 			omMask,
-			lowerDamped,
-			disturbanceFilter,
 			extHdQ4,
 		)
 		val lowerRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
@@ -1573,7 +1500,6 @@ class HumanSkeleton(
 		useAhYaw: Boolean,
 		yawW7: FloatArray,
 		yawY7: FloatArray,
-		disturbanceFilter: HighDisturbanceTrackerFilter? = null,
 		onlineMounting: OnlineMountingEstimator? = null,
 	) {
 		if (pauseTracking) return
@@ -1591,21 +1517,12 @@ class HumanSkeleton(
 						hasNonIdentityYaw(yawW7, yawY7, 4)
 					)
 			val anySpineOrThighMount = (omMask and 0x1F) != 0
-			val anySpineOrThighDamped = disturbanceFilter != null &&
-				(
-					disturbanceFilter.isSlotDamped(0) ||
-						disturbanceFilter.isSlotDamped(1) ||
-						disturbanceFilter.isSlotDamped(2) ||
-						disturbanceFilter.isSlotDamped(3) ||
-						disturbanceFilter.isSlotDamped(4)
-					)
-			if (anySpineOrThighYaw || anySpineOrThighMount || anySpineOrThighDamped) {
+			if (anySpineOrThighYaw || anySpineOrThighMount) {
 				applyExtendedSpineAndPelvisPrimitive(
 					useAhYaw = useAhYaw,
 					yawW7 = yawW7,
 					yawY7 = yawY7,
 					omMask = omMask,
-					disturbanceFilter = disturbanceFilter,
 				)
 			}
 		}
@@ -1620,7 +1537,6 @@ class HumanSkeleton(
 			omMask = omMask,
 			upperSlot = 3,
 			lowerSlot = 5,
-			disturbanceFilter = disturbanceFilter,
 		)
 		applyExtendedKneeLegPrimitive(
 			rightUpperLegBone,
@@ -1633,7 +1549,6 @@ class HumanSkeleton(
 			omMask = omMask,
 			upperSlot = 4,
 			lowerSlot = 6,
-			disturbanceFilter = disturbanceFilter,
 		)
 	}
 

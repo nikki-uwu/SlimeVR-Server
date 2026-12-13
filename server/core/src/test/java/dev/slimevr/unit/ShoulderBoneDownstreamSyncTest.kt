@@ -202,18 +202,18 @@ class ShoulderBoneDownstreamSyncTest {
 			}
 
 			skelAh.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+			skelAh.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 			skelAh.updatePose()
 
 			skelRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelRef.updatePose()
 
 			skelRaw.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelRaw.updatePose()
 
@@ -277,13 +277,13 @@ class ShoulderBoneDownstreamSyncTest {
 				}
 
 				skelAh.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 				)
-				skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+				skelAh.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 				skelAh.updatePose()
 
 				skelRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skelRef.updatePose()
 
@@ -333,9 +333,9 @@ class ShoulderBoneDownstreamSyncTest {
 			mapH[TrackerPosition.CHEST]!!.setRotation(qChest)
 			mapH[TrackerPosition.LEFT_HAND]!!.setRotation(qLHand)
 			skelH.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			skelH.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
+			skelH.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
 			skelH.updatePose()
 
 			assertQuatNear(boneWorldRot(skelH.leftHandBone), qLHand, 0.01, "7T+IMU L_HAND preserved")
@@ -377,13 +377,13 @@ class ShoulderBoneDownstreamSyncTest {
 			mapBothRef[TrackerPosition.RIGHT_SHOULDER]!!.setRotation(qRShTrk)
 
 			skelBoth.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			skelBoth.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
+			skelBoth.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
 			skelBoth.updatePose()
 
 			skelBothRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelBothRef.updatePose()
 
@@ -413,13 +413,13 @@ class ShoulderBoneDownstreamSyncTest {
 			mapAsymRef[TrackerPosition.LEFT_SHOULDER]!!.setRotation(qLShTrk)
 
 			skelAsym.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			skelAsym.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
+			skelAsym.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
 			skelAsym.updatePose()
 
 			skelAsymRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelAsymRef.updatePose()
 
@@ -472,15 +472,10 @@ class ShoulderBoneDownstreamSyncTest {
 					autoHeadingEnabled = true,
 					onlineMountingEnabled = true,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 				),
 			)
-			skelCtrl.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-				doubleArrayOf(0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 15.0, -12.0),
-			)
-			skelCtrl.ikHeadingManager.onlineMounting.setOffsetsDegForTest(
-				floatArrayOf(0f, 0f, 18f, 0f, 0f, 0f, 0f),
-			)
+			skelCtrl.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 15.0, -12.0), isUprightStart = true)
+			assertTrue(skelCtrl.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0)))
 
 			var nowNs = 1_000_000_000L
 			skelCtrl.updatePose(nowNs)
@@ -537,9 +532,9 @@ class ShoulderBoneDownstreamSyncTest {
 			val qChest = eulerDeg(-12.0, 10.0, 2.0)
 			mapAc[TrackerPosition.CHEST]!!.setRotation(qChest)
 			skelAc.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			skelAc.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
+			skelAc.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
 			val lShBefore = skelAc.leftShoulderBone.getLocalRotation()
 			skelAc.updatePose()
 			assertQuatNear(skelAc.leftShoulderBone.getLocalRotation(), lShBefore, 1e-4, "Asym ctrl: L_SHOULDER untouched")
@@ -578,11 +573,10 @@ class ShoulderBoneDownstreamSyncTest {
 					autoHeadingEnabled = true,
 					onlineMountingEnabled = true,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 				),
 			)
-			skelDual.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
-			skelDual.ikHeadingManager.onlineMounting.setOffsetsDegForTest(floatArrayOf(0f, 0f, 18f, 0f, 0f, 0f, 0f))
+			skelDual.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
+			assertTrue(skelDual.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0)))
 			skelDual.updatePose()
 
 			// chestBone receives slot 2 yaw + mount (-mHat), while upperChestBone, chestTrackerBone & shoulders stay on dedicated UPPER_CHEST
@@ -613,15 +607,14 @@ class ShoulderBoneDownstreamSyncTest {
 					autoHeadingEnabled = true,
 					onlineMountingEnabled = true,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 				),
 			)
-			skelUch.ikHeadingManager.autoHeading.setAppliedYawDegForTest(DoubleArray(9).apply { this[2] = 20.0 })
-			skelUch.ikHeadingManager.onlineMounting.setOffsetsDegForTest(floatArrayOf(0f, 0f, 18f, 0f, 0f, 0f, 0f))
+			skelUch.ikHeadingManager.autoHeading.seedRefEqualizeState(DoubleArray(9).apply { this[2] = 20.0 }, isUprightStart = true)
+			assertTrue(skelUch.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0)))
 			skelUch.updatePose()
 
 			skelUchRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelUchRef.updatePose()
 
@@ -638,7 +631,7 @@ class ShoulderBoneDownstreamSyncTest {
 	}
 
 	@Test
-	fun testSiblingModulesOnlineMountingDisturbanceFilterSmoothSpineAndPauseTracking() {
+	fun testSiblingModulesOnlineMountingSmoothSpineAndPauseTracking() {
 		val pos9 = listOf(
 			TrackerPosition.HEAD,
 			TrackerPosition.HIP,
@@ -667,16 +660,13 @@ class ShoulderBoneDownstreamSyncTest {
 						autoHeadingEnabled = false,
 						onlineMountingEnabled = true,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					),
 				)
-				skelOm.ikHeadingManager.onlineMounting.setOffsetsDegForTest(
-					floatArrayOf(0f, 0f, mountDeg.toFloat(), 0f, 0f, 0f, 0f),
-				)
+				assertTrue(skelOm.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(0.0, 0.0, mountDeg, 0.0, 0.0, 0.0, 0.0)))
 				skelOm.updatePose()
 
 				skelRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skelRef.updatePose()
 
@@ -701,59 +691,7 @@ class ShoulderBoneDownstreamSyncTest {
 			}
 		}
 
-		// 2. HighDisturbanceTrackerFilter +55 deg chest poke damping syncs shoulders to damped upperChest
-		run {
-			val (_, skelDf, mapDf) = makeRig(pos9, enforceConstraints = false)
-			try {
-				skelDf.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(
-						autoHeadingEnabled = false,
-						onlineMountingEnabled = false,
-						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = true,
-					),
-				)
-				val dtNs = 5_000_000L // 200 Hz
-				var nowNs = 10_000_000_000L
-				// Clean 1.0 s warmup so K9_Final V2 filters boot past 0.36 s span-boot warmup
-				for (i in 0 until 200) {
-					mapDf[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-					for (p in pos9) {
-						mapDf[p]!!.setRotation(Quaternion.IDENTITY)
-						if (p != TrackerPosition.HEAD) mapDf[p]!!.setAcceleration(Vector3.NULL)
-					}
-					skelDf.updatePose(nowNs)
-					nowNs += dtNs
-				}
-				// Inject abrupt +55 deg chest poke (isolated to CHEST tracker while WAIST/HIP/HMD stay still)
-				var dampedObserved = false
-				for (i in 0 until 20) {
-					val frac = ((i + 1) / 4.0).coerceAtMost(1.0)
-					val pokeDeg = 55.0 * frac
-					mapDf[TrackerPosition.CHEST]!!.setRotation(eulerDeg(pokeDeg * 0.5, pokeDeg, pokeDeg * 0.3))
-					mapDf[TrackerPosition.CHEST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-					skelDf.updatePose(nowNs)
-					nowNs += dtNs
-					if (skelDf.ikHeadingManager.highDisturbanceFilter.isSlotDamped(2)) {
-						val qUch = boneWorldRot(skelDf.upperChestBone)
-						val rawDiffDeg = IkMath.quatAngleDeg(qUch, mapDf[TrackerPosition.CHEST]!!.getRotation())
-						if (rawDiffDeg > 5.0) {
-							dampedObserved = true
-							assertQuatNear(boneWorldRot(skelDf.leftUpperShoulderBone), qUch, 0.01, "DisturbanceFilter L_UPPER_SHOULDER")
-							assertQuatNear(boneWorldRot(skelDf.rightUpperShoulderBone), qUch, 0.01, "DisturbanceFilter R_UPPER_SHOULDER")
-							assertQuatNear(boneWorldRot(skelDf.leftShoulderBone), qUch, 0.01, "DisturbanceFilter L_SHOULDER")
-							assertQuatNear(boneWorldRot(skelDf.rightShoulderBone), qUch, 0.01, "DisturbanceFilter R_SHOULDER")
-							assertTrue(maxBoneStretchMm(skelDf) < 1e-4, "DisturbanceFilter bone stretch: ${maxBoneStretchMm(skelDf)} mm")
-						}
-					}
-				}
-				assertTrue(dampedObserved, "Expected HighDisturbanceTrackerFilter to damp +55 deg chest poke (>5 deg attenuation)")
-			} finally {
-				skelDf.ikHeadingManager.shutdown()
-			}
-		}
-
-		// 3. AnalyticalSmoothSpine deep forward bend syncs shoulders to Cosserat-smoothed upperChest
+		// 2. AnalyticalSmoothSpine deep forward bend syncs shoulders to Cosserat-smoothed upperChest
 		run {
 			val (_, skelSp, mapSp) = makeRig(pos9, enforceConstraints = false)
 			try {
@@ -762,7 +700,6 @@ class ShoulderBoneDownstreamSyncTest {
 						autoHeadingEnabled = false,
 						onlineMountingEnabled = false,
 						rigidSpineIkEnabled = true,
-						poseDisagreementGuardEnabled = false,
 					),
 				)
 				val dtNs = 20_000_000L
@@ -816,15 +753,10 @@ class ShoulderBoneDownstreamSyncTest {
 						autoHeadingEnabled = true,
 						onlineMountingEnabled = true,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					),
 				)
-				skelPause.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-					doubleArrayOf(0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 15.0, -12.0),
-				)
-				skelPause.ikHeadingManager.onlineMounting.setOffsetsDegForTest(
-					floatArrayOf(0f, 0f, 15f, 0f, 0f, 0f, 0f),
-				)
+				skelPause.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 15.0, -12.0), isUprightStart = true)
+				assertTrue(skelPause.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(0.0, 0.0, 15.0, 0.0, 0.0, 0.0, 0.0)))
 				var nowNs = 30_000_000_000L
 				skelPause.updatePose(nowNs)
 
@@ -889,7 +821,6 @@ class ShoulderBoneDownstreamSyncTest {
 				autoHeadingEnabled = false,
 				onlineMountingEnabled = false,
 				rigidSpineIkEnabled = true,
-				poseDisagreementGuardEnabled = false,
 			)
 			skel.ikHeadingManager.applyConfigToModules(cfg)
 			skelSinglePass.ikHeadingManager.applyConfigToModules(cfg)

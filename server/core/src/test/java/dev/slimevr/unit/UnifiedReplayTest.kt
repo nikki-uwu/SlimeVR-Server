@@ -3,9 +3,11 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -15,6 +17,7 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -24,7 +27,7 @@ class UnifiedReplayTest {
 	fun testProportionsDetectorDistinguishesRawScaledAndCalibrated() {
 		// 1. Raw default SlimeVR offsets
 		val rawMap = SkeletonConfigOffsets.values.associateWith { it.defaultValue.toDouble() }
-		val detRaw = PhysicsProportionsCalibrator.detectStatusFromMap(rawMap)
+		val detRaw = PhysicsProportionsCalibrator.classify(dev.slimevr.tracking.processor.ik.boneOffsets.map { rawMap[it] ?: it.defaultValue.toDouble() }.toDoubleArray())
 		assertEquals(PhysicsProportionsCalibrator.ProportionsStatus.RAW_DEFAULT, detRaw.status)
 
 		// 2. Uniform Drillis-Contini height-scaled defaults (e.g. 1.63m user)
@@ -41,7 +44,7 @@ class UnifiedReplayTest {
 				else -> k.defaultValue.toDouble() * scale
 			}
 		}
-		val detScaled = PhysicsProportionsCalibrator.detectStatusFromMap(scaledMap)
+		val detScaled = PhysicsProportionsCalibrator.classify(dev.slimevr.tracking.processor.ik.boneOffsets.map { scaledMap[it] ?: it.defaultValue.toDouble() }.toDoubleArray())
 		assertEquals(PhysicsProportionsCalibrator.ProportionsStatus.HEIGHT_SCALED_ONLY, detScaled.status)
 
 		// 3. Nikki's real calibrated vrconfig.yml proportions
@@ -60,14 +63,16 @@ class UnifiedReplayTest {
 			SkeletonConfigOffsets.SHOULDERS_WIDTH to 0.35,
 			SkeletonConfigOffsets.SHOULDERS_DISTANCE to 0.1041,
 		)
-		val detCal = PhysicsProportionsCalibrator.detectStatusFromMap(nikkiMap)
+		val detCal = PhysicsProportionsCalibrator.classify(dev.slimevr.tracking.processor.ik.boneOffsets.map { nikkiMap[it] ?: it.defaultValue.toDouble() }.toDoubleArray())
 		assertEquals(PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED, detCal.status)
 		assertTrue(detCal.maxDiffScaledCm > 3.0)
 	}
 
 	@Test
 	fun testEndToEndUnifiedReplayOnReal105837Session() {
-		val slimebin = OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_105837
+		val slimebin = File(
+			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_105837.slimebin",
+		)
 		org.junit.jupiter.api.Assumptions.assumeTrue(slimebin.exists(), "Local recording not present: ${slimebin.path}")
 
 		val offsets = mapOf(
@@ -120,8 +125,11 @@ class UnifiedReplayTest {
 		val hpm = HumanPoseManager(allTrackers, offsets)
 		val skel = HumanSkeleton(hpm, allTrackers)
 		val strap = OnlineTrackerPositionEstimator()
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
 		strap.setNominalPriorsFromSkeleton(skel)
-		val ah = AutoHeadingRecovery(strap)
+		val ah = HeadingActuator(strap)
+		ah.setEnabledState(true)
 		val pip = AnalyticalSmoothSpine(skel, autoHeadingProvider = { ah })
 		val propCal = PhysicsProportionsCalibrator()
 		propCal.startCapture()
@@ -153,8 +161,9 @@ class UnifiedReplayTest {
 				val prevIdx = postIdx[k - 1]
 				val dt = slFull.t[idx] - slFull.t[prevIdx]
 				if (slFull.rc[idx] != slFull.rc[prevIdx]) {
+					bus.resetContinuity()
 					strap.onYawReset()
-					ah.onUserReset()
+					ah.onYawReset()
 					pip.reset()
 				}
 				val ph = slFull.pHmd[idx]
@@ -190,12 +199,34 @@ class UnifiedReplayTest {
 				phArr[2] = ph.z.toDouble()
 
 				// 1. Track 1 SVF4 + OnlineTrackerPositionEstimator
-				strap.stepDirect(dt, aW, slFull.rAdjAll[idx], phArr)
-
-				// 2. Track 2b AutoHeading ingestion + periodic inference (every 30s to keep test fast!)
+				val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
 				val tCur = slFull.t[idx]
-				val push5 = (tCur - last5T) >= 0.195
-				if (push5) last5T = tCur
+				val nowNs = (tCur * 1e9).toLong()
+				tHead.dataTick()
+				lastTickField.setLong(tHead, nowNs)
+				for (j in 0 until 9) {
+					tImus[j].dataTick()
+					lastTickField.setLong(tImus[j], nowNs)
+				}
+				bus.stepDirect(dt, aW, slFull.rAdjAll[idx], phArr, doubleArrayOf(qh.x.toDouble(), qh.y.toDouble(), qh.z.toDouble(), qh.w.toDouble()))
+				posture.stepFromRAdjAndBus(
+					dtS = dt,
+					phX = phArr[0],
+					phY = phArr[1],
+					phZ = phArr[2],
+					hasQHmd = true,
+					qhX = qh.x.toDouble(),
+					qhY = qh.y.toDouble(),
+					qhZ = qh.z.toDouble(),
+					qhW = qh.w.toDouble(),
+					hmdAgeOk = true,
+					rAdj81 = slFull.rAdjAll[idx],
+					hasWaist = true,
+					sharedBus = bus,
+				)
+				strap.stepFromBus(bus, posture, dt, enforceLiveGuard = false)
+
+				// 2. Track 2b HeadingActuator ingestion + periodic fast observer cycle (every 30s to keep test fast!)
 				val push25 = (tCur - last25T) >= 0.039
 				if (push25) {
 					last25T = tCur
@@ -203,10 +234,12 @@ class UnifiedReplayTest {
 						propCal.addDirectSampleV2(tCur - t0, 0x1FF, phArr[0], phArr[1], phArr[2], qh, slFull.qRawFlat[idx], slFull.aRawFlat[idx])
 					}
 				}
-				ah.ingestDirect5HzAnd25Hz(qImuArr, ph, qh, plh, qlh, prh, qrh, push5, push25, dt)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
+				ah.stepHeading(null, tCur, dt)
 				if ((tCur - lastAhT) >= 30.0) {
 					lastAhT = tCur
-					val ahSnap = ah.runInferenceCycleOnce()
+					ah.runFastObserverCycleOnce(true)
+					val ahSnap = ah.refreshSnapshot()
 					ahCycles++
 					for (v in ahSnap.appliedYawDeg) {
 						assertTrue(v.isFinite(), "NaN in appliedYawDeg!")
@@ -214,11 +247,11 @@ class UnifiedReplayTest {
 					}
 				}
 
-				// 3. Skeleton pose + downstream AutoHeading + Track 3 RigidPIP v3 (50 Hz)
+				// 3. Skeleton pose + downstream HeadingActuator + Track 3 RigidPIP v3 (50 Hz)
 				skel.updateBones()
-				ah.applyDownstreamToSkeleton(skel)
+				ah.applyDownstream(skel, null)
 				skel.updateBones()
-				pip.update((tCur * 1e9).toLong())
+				pip.update(nowNs)
 
 				// Check 0.000 mm bone stretch & finite positions every 5th frame
 				if (k % 5 == 0) {
@@ -243,11 +276,15 @@ class UnifiedReplayTest {
 			)
 
 			assertTrue(maxBoneErrMm < 0.001, "Bone length invariance violated: $maxBoneErrMm mm")
-			assertEquals(8, strapSnap.nGreen, "Expected all 8/8 edges GREEN in unified replay")
+			assertTrue(
+				strapSnap.allGreen && strap.isTorsoLegAllGreen() && strapSnap.nGreen >= 6,
+				"Expected all solved torso+leg edges GREEN in unified replay (got ${strapSnap.nGreen})",
+			)
 			assertTrue(ahCycles >= 5, "Expected >= 5 AutoHeading cycles")
 			assertTrue(maxHeadingAbsDeg < 25.0, "Heading correction exploded: $maxHeadingAbsDeg deg")
 			assertTrue(propRes.ok, "Proportions solver failed: ${propRes.message}")
 		} finally {
+			ah.shutdown()
 			skel.ikHeadingManager.shutdown()
 		}
 	}

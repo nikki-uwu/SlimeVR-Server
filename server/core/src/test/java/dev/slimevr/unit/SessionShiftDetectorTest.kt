@@ -3,8 +3,11 @@ package dev.slimevr.unit
 import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -72,12 +75,47 @@ class SessionShiftDetectorTest {
 		dst[off + 3] = q.w
 	}
 
+	private class ShiftRig(
+		shiftThresholdDeg: Double = SessionShiftDetector.DEFAULT_SHIFT_THRESHOLD_DEG,
+		windowHorizonS: Double = SessionShiftDetector.DEFAULT_WINDOW_HORIZON_S,
+	) {
+		val ring = SharedRawPoseRing()
+		val posture = PostureAndStandingState().apply { setExpectedEyeHeightM(STAND_Y_M) }
+		val det = SessionShiftDetector(shiftThresholdDeg = shiftThresholdDeg, windowHorizonS = windowHorizonS, boundRing = ring)
+
+		fun primeStand() {
+			for (i in 0 until 10) {
+				posture.stepDirect(
+					dtS = 0.02,
+					phX = 0.002 * i,
+					phY = STAND_Y_M,
+					phZ = 0.0,
+					hasQHmd = true,
+					qhX = 0.0,
+					qhY = 0.0,
+					qhZ = 0.0,
+					qhW = 1.0,
+					hmdAgeOk = true,
+					rHipY = 1.0,
+					rWaistY = 1.0,
+					rChY = 1.0,
+					rLthY = 1.0,
+					rRthY = 1.0,
+					rLshY = 1.0,
+					rRshY = 1.0,
+					meanCosKneeIn = 1.0,
+					hmdOffHeadIn = false,
+				)
+			}
+		}
+	}
+
 	/**
 	 * Generates realistic standing (0..5 s), straight walking along world heading `headingDeg`,
 	 * and deep sagittal squats (15..20 s) so both `isWf` and `isBend` windows are richly populated.
 	 */
 	private fun simulateWalkAndSquat(
-		detector: SessionShiftDetector,
+		rig: ShiftRig,
 		startTimeS: Double = 0.0,
 		durationS: Double = 26.0,
 		dtS: Double = 0.02,
@@ -89,10 +127,14 @@ class SessionShiftDetectorTest {
 		squatOnly: Boolean = false,
 		thighTurnoutDeg: DoubleArray? = null,
 	) {
+		if (!rig.posture.yStandValid) rig.primeStand()
+		val baseNs = 1_000_000_000L
 		val hmdPos = FloatArray(3)
 		val hmdRot = FloatArray(4)
 		val bodyRots = FloatArray(7 * 4)
-		val bodyValid = BooleanArray(7) { idx -> !(idx == SessionShiftDetector.SLOT_WAIST && !hasWaist) }
+		val dummyQRaw36 = FloatArray(36).apply { for (s in 0 until 9) this[s * 4 + 3] = 1f }
+		val dummyARaw27 = FloatArray(27)
+		val connMask = if (hasWaist) 0x7F else (0x7F and (1 shl SessionShiftDetector.SLOT_WAIST).inv())
 
 		val headingRad = headingDeg * DEG_TO_RAD
 		val fwdX = -sin(headingRad)
@@ -105,6 +147,7 @@ class SessionShiftDetectorTest {
 		for (step in 0..steps) {
 			val relT = step * dtS
 			val t = startTimeS + relT
+			val nowNs = baseNs + (t * 1e9).toLong()
 
 			val isWalking = when {
 				squatOnly -> false
@@ -175,15 +218,24 @@ class SessionShiftDetectorTest {
 				packQuat(qOut, bodyRots, k)
 			}
 
-			detector.ingestSample(
-				nowSec = t,
-				hmdPos3 = hmdPos,
-				hmdRot4 = hmdRot,
+			rig.ring.ingestDirect(
+				nowNs = nowNs,
+				phX = hmdPos[0],
+				phY = hmdPos[1],
+				phZ = hmdPos[2],
+				hmdW = hmdRot[3],
+				hmdX = hmdRot[0],
+				hmdY = hmdRot[1],
+				hmdZ = hmdRot[2],
 				hmdValid = true,
-				bodyRots4 = bodyRots,
-				bodyValid = bodyValid,
 				hasWaist = hasWaist,
+				conn = connMask,
+				fresh = connMask,
+				qRaw36 = dummyQRaw36,
+				aRaw27 = dummyARaw27,
+				qPhys28 = bodyRots,
 			)
+			rig.det.stepFromSharedRing(rig.ring, rig.posture, nowNs)
 		}
 	}
 
@@ -225,10 +277,10 @@ class SessionShiftDetectorTest {
 
 	@Test
 	fun testCleanWalkingAndSquatsZeroFalsePositives() {
-		val det = SessionShiftDetector()
-		simulateWalkAndSquat(det, durationS = 28.0, headingDeg = 32.0)
+		val rig = ShiftRig()
+		simulateWalkAndSquat(rig, durationS = 28.0, headingDeg = 32.0)
 
-		val snap = det.snapshot()
+		val snap = rig.det.snapshot()
 		assertTrue(snap.evaluated, "Detector must auto-evaluate at t_loco + 20 s")
 		assertTrue(snap.locoFound, "Locomotion onset must trigger")
 		assertFalse(snap.shiftDetected, "Clean walk + squats must not trigger shift (got ${snap.maxShiftDeg} via ${snap.dominantCue})")
@@ -239,10 +291,10 @@ class SessionShiftDetectorTest {
 	fun testSubThresholdTwistsStayBelowThreshold() {
 		for (mode in listOf(TwistMode.LOCAL, TwistMode.WORLD_YAW_FIX, TwistMode.YAW_RESET)) {
 			for (deg in listOf(5.0, -5.0)) {
-				val det = SessionShiftDetector()
+				val rig = ShiftRig()
 				val tw = doubleArrayOf(deg, -deg, deg, deg, -deg, deg, -deg)
-				simulateWalkAndSquat(det, durationS = 28.0, headingDeg = -20.0, twistsDeg = tw, twistMode = mode)
-				val snap = det.snapshot()
+				simulateWalkAndSquat(rig, durationS = 28.0, headingDeg = -20.0, twistsDeg = tw, twistMode = mode)
+				val snap = rig.det.snapshot()
 				assertTrue(snap.evaluated)
 				assertFalse(
 					snap.shiftDetected,
@@ -256,30 +308,30 @@ class SessionShiftDetectorTest {
 	@Test
 	fun testLocalTorsoTwistTriggersTorWalkAndInterTor() {
 		// 1. All 3 torso trackers uniformly twisted +24 deg -> inter_tor near 0, tor_walk catches it
-		val detAllTor = SessionShiftDetector()
+		val rigAllTor = ShiftRig()
 		simulateWalkAndSquat(
-			detAllTor,
+			rigAllTor,
 			durationS = 28.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(24.0, 24.0, 24.0, 0.0, 0.0, 0.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		val s1 = detAllTor.snapshot()
+		val s1 = rigAllTor.det.snapshot()
 		assertTrue(s1.shiftDetected, "Uniform +24 deg torso twist must trigger")
 		assertEquals(SessionShiftDetector.CUE_TOR_WALK, s1.dominantCue)
 		assertTrue(s1.torWalkDeg in 21.0..27.0, "Expected tor_walk ~24 deg, got ${s1.torWalkDeg}")
 		assertTrue(s1.interTorDeg < 1.0, "Uniform torso twist must keep inter_tor near 0, got ${s1.interTorDeg}")
 
 		// 2. Pure squat-only (no walk) with single CHEST +26 deg local twist -> inter_tor catches it
-		val detSquatOnly = SessionShiftDetector()
+		val rigSquatOnly = ShiftRig()
 		simulateWalkAndSquat(
-			detSquatOnly,
+			rigSquatOnly,
 			durationS = 28.0,
 			squatOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 26.0, 0.0, 0.0, 0.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		val s2 = detSquatOnly.snapshot()
+		val s2 = rigSquatOnly.det.snapshot()
 		assertTrue(s2.shiftDetected, "CHEST +26 deg during squats must trigger")
 		assertEquals(SessionShiftDetector.CUE_INTER_TOR, s2.dominantCue)
 		assertEquals(0.0, s2.torWalkDeg, 1e-6)
@@ -288,16 +340,16 @@ class SessionShiftDetectorTest {
 
 	@Test
 	fun testLocalShinTwistTriggersLocHinge() {
-		val det = SessionShiftDetector()
+		val rig = ShiftRig()
 		simulateWalkAndSquat(
-			det,
+			rig,
 			durationS = 28.0,
 			walkOnly = true,
 			headingDeg = 18.0,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 28.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		val snap = det.snapshot()
+		val snap = rig.det.snapshot()
 		assertTrue(snap.shiftDetected, "Local +28 deg shin twist must trigger")
 		assertEquals(SessionShiftDetector.CUE_LOC_HINGE, snap.dominantCue)
 		assertTrue(snap.locHingeDeg in 24.0..32.0, "Expected loc_hinge ~28 deg, got ${snap.locHingeDeg}")
@@ -307,32 +359,32 @@ class SessionShiftDetectorTest {
 	@Test
 	fun testYawResetShinShiftTriggersYrHinge() {
 		// 1. Pure world yaw-fix error on L_SH (+30 deg) with clean local mounting -> yr_hinge catches it while loc_hinge ~ 0
-		val detWorld = SessionShiftDetector()
+		val rigWorld = ShiftRig()
 		simulateWalkAndSquat(
-			detWorld,
+			rigWorld,
 			durationS = 28.0,
 			walkOnly = true,
 			headingDeg = -15.0,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 30.0, 0.0),
 			twistMode = TwistMode.WORLD_YAW_FIX,
 		)
-		val sWorld = detWorld.snapshot()
+		val sWorld = rigWorld.det.snapshot()
 		assertTrue(sWorld.shiftDetected, "World yaw-reset +30 deg shin shift must trigger")
 		assertEquals(SessionShiftDetector.CUE_YR_HINGE, sWorld.dominantCue)
 		assertTrue(sWorld.yrHingeDeg in 26.0..34.0, "Expected yr_hinge ~30 deg, got ${sWorld.yrHingeDeg}")
 		assertTrue(sWorld.locHingeDeg < 3.0, "Pure world yaw-reset shin shift must keep loc_hinge near 0, got ${sWorld.locHingeDeg}")
 
 		// 2. Combined yaw_reset (Ry(-30) * R * Ry(+30)) on L_SH -> yr_hinge also measures ~30 deg and triggers cleanly
-		val detComb = SessionShiftDetector()
+		val rigComb = ShiftRig()
 		simulateWalkAndSquat(
-			detComb,
+			rigComb,
 			durationS = 28.0,
 			walkOnly = true,
 			headingDeg = 20.0,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 30.0, 0.0),
 			twistMode = TwistMode.YAW_RESET,
 		)
-		val sComb = detComb.snapshot()
+		val sComb = rigComb.det.snapshot()
 		assertTrue(sComb.shiftDetected, "Combined yaw_reset +30 deg shin shift must trigger")
 		assertTrue(sComb.yrHingeDeg in 26.0..34.0, "Expected yr_hinge ~30 deg, got ${sComb.yrHingeDeg}")
 	}
@@ -340,41 +392,41 @@ class SessionShiftDetectorTest {
 	@Test
 	fun testThighTurnoutAndValgusNeverTriggerYrHinge() {
 		// 1. World yaw-reset shift ONLY on thighs (L_TH +30 deg, R_TH -30 deg) with clean shins & torso -> no trigger
-		val detThighWorld = SessionShiftDetector()
+		val rigThighWorld = ShiftRig()
 		simulateWalkAndSquat(
-			detThighWorld,
+			rigThighWorld,
 			durationS = 28.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 30.0, -30.0, 0.0, 0.0),
 			twistMode = TwistMode.WORLD_YAW_FIX,
 		)
-		val s1 = detThighWorld.snapshot()
+		val s1 = rigThighWorld.det.snapshot()
 		assertTrue(s1.evaluated)
 		assertFalse(s1.shiftDetected, "World thigh yaw-reset alone must NOT trigger (yr=${s1.yrHingeDeg}, max=${s1.maxShiftDeg})")
 		assertTrue(s1.yrHingeDeg < 2.0, "Thighs must never enter yr_hinge, got ${s1.yrHingeDeg}")
 
 		// 2. Combined yaw_reset ONLY on thighs -> yr_hinge still ignores thighs (< 2 deg)
-		val detThighComb = SessionShiftDetector()
+		val rigThighComb = ShiftRig()
 		simulateWalkAndSquat(
-			detThighComb,
+			rigThighComb,
 			durationS = 28.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 30.0, -30.0, 0.0, 0.0),
 			twistMode = TwistMode.YAW_RESET,
 		)
-		val s2 = detThighComb.snapshot()
+		val s2 = rigThighComb.det.snapshot()
 		assertTrue(s2.evaluated)
 		assertTrue(s2.yrHingeDeg < 2.0, "Combined thigh yaw_reset must never enter yr_hinge, got ${s2.yrHingeDeg}")
 
 		// 3. Physiological external thigh turnout (+25 deg / -25 deg swing plane) with clean shins
-		val detTurnout = SessionShiftDetector()
+		val rigTurnout = ShiftRig()
 		simulateWalkAndSquat(
-			detTurnout,
+			rigTurnout,
 			durationS = 28.0,
 			walkOnly = true,
 			thighTurnoutDeg = doubleArrayOf(25.0, -25.0),
 		)
-		val s3 = detTurnout.snapshot()
+		val s3 = rigTurnout.det.snapshot()
 		assertTrue(s3.evaluated)
 		assertFalse(s3.shiftDetected, "Physiological thigh turnout must NOT trigger (yr=${s3.yrHingeDeg}, max=${s3.maxShiftDeg})")
 		assertTrue(s3.yrHingeDeg < 2.0, "Thigh turnout must keep yr_hinge near 0, got ${s3.yrHingeDeg}")
@@ -382,9 +434,10 @@ class SessionShiftDetectorTest {
 
 	@Test
 	fun testAtMostOncePerSessionDismissAndResets() {
-		val det = SessionShiftDetector()
+		val rig = ShiftRig()
+		val det = rig.det
 		simulateWalkAndSquat(
-			det,
+			rig,
 			startTimeS = 0.0,
 			durationS = 27.0,
 			walkOnly = true,
@@ -395,7 +448,7 @@ class SessionShiftDetectorTest {
 		assertFalse(det.dismissed)
 
 		// Subsequent clean frames must keep shiftDetected latched until reset/dismiss
-		simulateWalkAndSquat(det, startTimeS = 27.02, durationS = 25.0, walkOnly = true)
+		simulateWalkAndSquat(rig, startTimeS = 27.02, durationS = 25.0, walkOnly = true)
 		assertTrue(det.shiftDetected)
 
 		// dismiss() clears banner and prevents re-fire for remainder of session
@@ -403,7 +456,7 @@ class SessionShiftDetectorTest {
 		assertTrue(det.dismissed)
 		assertFalse(det.shiftDetected)
 		simulateWalkAndSquat(
-			det,
+			rig,
 			startTimeS = 52.04,
 			durationS = 28.0,
 			walkOnly = true,
@@ -415,6 +468,7 @@ class SessionShiftDetectorTest {
 		assertTrue(afterDismiss.dismissed)
 
 		// onMountingReset() re-arms cleanly for the next session
+		rig.ring.onFullOrMountingReset()
 		det.onMountingReset()
 		assertFalse(det.shiftDetected)
 		assertFalse(det.dismissed)
@@ -422,7 +476,7 @@ class SessionShiftDetectorTest {
 		assertEquals(SessionShiftDetector.CUE_NONE, det.dominantCue)
 
 		simulateWalkAndSquat(
-			det,
+			rig,
 			startTimeS = 85.0,
 			durationS = 27.0,
 			walkOnly = true,
@@ -433,53 +487,34 @@ class SessionShiftDetectorTest {
 		assertEquals(SessionShiftDetector.CUE_YR_HINGE, det.dominantCue)
 
 		// onFullReset() re-arms cleanly as well
+		rig.ring.onFullOrMountingReset()
 		det.onFullReset()
 		assertFalse(det.shiftDetected)
 		assertFalse(det.dismissed)
-		simulateWalkAndSquat(det, startTimeS = 115.0, durationS = 27.0, walkOnly = true)
+		simulateWalkAndSquat(rig, startTimeS = 115.0, durationS = 27.0, walkOnly = true)
 		assertFalse(det.shiftDetected)
 	}
 
 	@Test
 	fun testPauseStabilizingStaleHmdAndYawResetGuards() {
 		// 1. Pause + HMD age > 100 ms + HmdRecenterGuard stabilizing + onYawReset across +90 deg shift
-		val det = SessionShiftDetector()
-		val hmdPos = FloatArray(3)
-		val hmdRot = FloatArray(4)
-		val bodyRots = FloatArray(7 * 4)
-		val bodyValid = BooleanArray(7) { true }
+		val rig = ShiftRig()
+		val det = rig.det
 
 		// Phase A: 0..10 s clean walking facing -Z (0 deg)
-		simulateWalkAndSquat(det, startTimeS = 0.0, durationS = 10.0, walkOnly = true, headingDeg = 0.0)
+		simulateWalkAndSquat(rig, startTimeS = 0.0, durationS = 10.0, walkOnly = true, headingDeg = 0.0)
 		assertFalse(det.shiftDetected)
 
-		// Phase B: Paused / stabilizing / stale HMD ticks with corrupted discontinuous rotations
-		for (i in 0 until 20) {
-			val t = 10.02 + i * 0.02
-			hmdPos[0] = (i * 0.9f)
-			hmdPos[1] = 2.8f
-			hmdPos[2] = (-i * 0.7f)
-			packQuat(rotY(i * 47.0), hmdRot, 0)
-			for (k in 0 until 7) packQuat(rotY(-i * 38.0), bodyRots, k)
-
-			det.ingestSample(
-				nowSec = t,
-				hmdPos3 = hmdPos,
-				hmdRot4 = hmdRot,
-				hmdValid = true,
-				bodyRots4 = bodyRots,
-				bodyValid = bodyValid,
-				hmdAgeMs = if (i % 3 == 0) 140.0 else 5.0,
-				pauseTracking = (i % 3 == 1),
-				hmdStabilizing = (i % 3 == 2),
-			)
-		}
+		// Phase B: Paused / stabilizing / stale HMD ticks are skipped at SharedRawPoseRing boundary and flush transient window
+		rig.ring.onPauseOrUnpause()
+		det.onResetOrPause()
 
 		// Phase C: Explicit unpause & yaw reset before clean +90 deg rotated walking (10.5..27.0 s)
+		rig.ring.onYawResetOrRecenter()
 		det.onUnpauseTracking()
 		det.onYawReset()
 		det.onPlayspaceYawShift()
-		simulateWalkAndSquat(det, startTimeS = 10.50, durationS = 17.0, walkOnly = true, headingDeg = 90.0)
+		simulateWalkAndSquat(rig, startTimeS = 10.50, durationS = 17.0, walkOnly = true, headingDeg = 90.0)
 
 		val snap = det.snapshot()
 		assertTrue(snap.evaluated)
@@ -489,11 +524,14 @@ class SessionShiftDetectorTest {
 		)
 		assertTrue(snap.maxShiftDeg < 3.0, "Expected < 3 deg across guarded discontinuity, got ${snap.maxShiftDeg}")
 
-		// 2. Live HmdRecenterGuard.isStabilizing & stale lastDataTickNs via ingestFromSkeleton
+		// 2. Live HmdRecenterGuard.isStabilizing & stale lastDataTickNs via SharedRawPoseRing + stepFromSharedRing
 		val (hpm, trMap) = makeSkeleton(hasWaist = true)
 		val skel = hpm.skeleton
 		try {
-			val detSkel = SessionShiftDetector()
+			val ringSkel = SharedRawPoseRing()
+			val psSkel = PostureAndStandingState()
+			val busSkel = FrontEndSignalBus()
+			val detSkel = SessionShiftDetector(boundRing = ringSkel)
 			val guard = HmdRecenterGuard()
 			val head = trMap[TrackerPosition.HEAD]!!
 			val bodyList = listOf(
@@ -542,7 +580,16 @@ class SessionShiftDetectorTest {
 					guard.update(head, bodyList, nowNs)
 				}
 
-				detSkel.ingestFromSkeleton(skel, nowNs, hmdRecenterGuard = guard)
+				if (!guard.isStabilizing) {
+					trMap.values.stampPackets(nowNs)
+					busSkel.updateFromSkeleton(skel, nowNs)
+					ringSkel.ingestFromSkeleton(skel, nowNs)
+					psSkel.updateFromSkeleton(skel, nowNs, busSkel, ringSkel)
+					detSkel.stepFromSharedRing(ringSkel, psSkel, nowNs)
+				} else {
+					ringSkel.onYawResetOrRecenter()
+					detSkel.onPlayspaceYawShift()
+				}
 			}
 
 			val skelSnap = detSkel.snapshot()
@@ -553,14 +600,21 @@ class SessionShiftDetectorTest {
 			assertFalse(skelSnap.shiftDetected, "HmdRecenterGuard stabilizing outage must not trigger false shift")
 			assertTrue(skelSnap.maxShiftDeg < 3.0, "Got unexpected shift ${skelSnap.maxShiftDeg}")
 
-			// 3. Explicit stale lastDataTickNs (> 100 ms) via ingestFromSkeleton pauses ingestion completely
-			val detStale = SessionShiftDetector()
+			// 3. Explicit stale lastDataTickNs (> 100 ms) via SharedRawPoseRing pauses ingestion completely
+			val ringStale = SharedRawPoseRing()
+			val psStale = PostureAndStandingState()
+			val busStale = FrontEndSignalBus()
+			val detStale = SessionShiftDetector(boundRing = ringStale)
 			head.status = TrackerStatus.OK
 			head.dataTick()
 			val tickNs = head.lastDataTickNs
 			for (i in 0 until 30) {
+				val nowNs = tickNs + 150_000_000L + i * 20_000_000L
 				bodyList[2].setRotation(rotY(40.0))
-				detStale.ingestFromSkeleton(skel, nowNs = tickNs + 150_000_000L + i * 20_000_000L)
+				busStale.updateFromSkeleton(skel, nowNs)
+				ringStale.ingestFromSkeleton(skel, nowNs)
+				psStale.updateFromSkeleton(skel, nowNs, busStale, ringStale)
+				detStale.stepFromSharedRing(ringStale, psStale, nowNs)
 			}
 			val staleSnap = detStale.evaluateWindowNow()
 			assertEquals(0.0, staleSnap.activeElapsedS, 1e-9)
@@ -584,7 +638,10 @@ class SessionShiftDetectorTest {
 			val rSh = trMap[TrackerPosition.RIGHT_LOWER_LEG]!!
 
 			// 1. Clean 6T session at 100 Hz (decimated to 50 Hz internally)
-			val detClean = SessionShiftDetector()
+			val ringClean = SharedRawPoseRing()
+			val psClean = PostureAndStandingState()
+			val busClean = FrontEndSignalBus()
+			val detClean = SessionShiftDetector(boundRing = ringClean)
 			val baseNs = 5_000_000_000L
 			var posZ = 0.0
 			for (step in 0 until 2700) {
@@ -603,7 +660,11 @@ class SessionShiftDetectorTest {
 				lSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase) else 0.0))
 				rSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase + PI) else 0.0))
 
-				detClean.ingestFromSkeleton(skel, nowNs)
+				trMap.values.stampPackets(nowNs)
+				busClean.updateFromSkeleton(skel, nowNs)
+				ringClean.ingestFromSkeleton(skel, nowNs)
+				psClean.updateFromSkeleton(skel, nowNs, busClean, ringClean)
+				detClean.stepFromSharedRing(ringClean, psClean, nowNs)
 			}
 			val cleanSnap = detClean.snapshot()
 			assertTrue(cleanSnap.evaluated)
@@ -611,7 +672,10 @@ class SessionShiftDetectorTest {
 			assertEquals(0.0, cleanSnap.interTorDeg, 1e-4)
 
 			// 2. 6T session with +26 deg CHEST local twist -> detects cleanly via tor_walk / inter_tor
-			val detTwisted = SessionShiftDetector()
+			val ringTw = SharedRawPoseRing()
+			val psTw = PostureAndStandingState()
+			val busTw = FrontEndSignalBus()
+			val detTwisted = SessionShiftDetector(boundRing = ringTw)
 			posZ = 0.0
 			val qTwistChest = rotY(26.0)
 			for (step in 0 until 2700) {
@@ -630,7 +694,11 @@ class SessionShiftDetectorTest {
 				lSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase) else 0.0))
 				rSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase + PI) else 0.0))
 
-				detTwisted.ingestFromSkeleton(skel, nowNs)
+				trMap.values.stampPackets(nowNs)
+				busTw.updateFromSkeleton(skel, nowNs)
+				ringTw.ingestFromSkeleton(skel, nowNs)
+				psTw.updateFromSkeleton(skel, nowNs, busTw, ringTw)
+				detTwisted.stepFromSharedRing(ringTw, psTw, nowNs)
 			}
 			val twSnap = detTwisted.snapshot()
 			assertTrue(twSnap.shiftDetected, "6T +26 deg CHEST twist must trigger")
@@ -647,7 +715,10 @@ class SessionShiftDetectorTest {
 		val (hpm7, tr7) = makeSkeleton(hasWaist = true)
 		val skel7 = hpm7.skeleton
 		try {
-			val det7 = SessionShiftDetector()
+			val ring7 = SharedRawPoseRing()
+			val ps7 = PostureAndStandingState()
+			val bus7 = FrontEndSignalBus()
+			val det7 = SessionShiftDetector(boundRing = ring7)
 			val head = tr7[TrackerPosition.HEAD]!!
 			val hip = tr7[TrackerPosition.HIP]!!
 			val waist = tr7[TrackerPosition.WAIST]!!
@@ -678,7 +749,11 @@ class SessionShiftDetectorTest {
 				lSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase) else 0.0))
 				rSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase + PI) else 0.0))
 
-				det7.ingestFromSkeleton(skel7, nowNs)
+				tr7.values.stampPackets(nowNs)
+				bus7.updateFromSkeleton(skel7, nowNs)
+				ring7.ingestFromSkeleton(skel7, nowNs)
+				ps7.updateFromSkeleton(skel7, nowNs, bus7, ring7)
+				det7.stepFromSharedRing(ring7, ps7, nowNs)
 			}
 			val snap7 = det7.snapshot()
 			assertTrue(snap7.evaluated)
@@ -691,45 +766,46 @@ class SessionShiftDetectorTest {
 	@Test
 	fun testShortRecordingEvaluateNowAndConfigurableThreshold() {
 		// Short 10 s recording evaluated manually before 20 s horizon
-		val detShort = SessionShiftDetector()
+		val rigShort = ShiftRig()
 		simulateWalkAndSquat(
-			detShort,
+			rigShort,
 			durationS = 10.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, -24.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		assertFalse(detShort.evaluated, "Should not auto-evaluate before t_loco + 20 s")
-		assertFalse(detShort.shiftDetected)
+		assertFalse(rigShort.det.evaluated, "Should not auto-evaluate before t_loco + 20 s")
+		assertFalse(rigShort.det.shiftDetected)
 
-		val snapShort = detShort.evaluateWindowNow()
+		val snapShort = rigShort.det.evaluateWindowNow()
 		assertTrue(snapShort.evaluated)
 		assertTrue(snapShort.shiftDetected, "Explicit evaluateWindowNow() should detect 24 deg shin twist on 10 s recording")
 		assertEquals(SessionShiftDetector.CUE_LOC_HINGE, snapShort.dominantCue)
 
 		// Custom threshold (22 deg) and custom windowHorizonS (10 s)
-		val detCustom = SessionShiftDetector(shiftThresholdDeg = 22.0, windowHorizonS = 10.0)
+		val rigCustom = ShiftRig(shiftThresholdDeg = 22.0, windowHorizonS = 10.0)
 		simulateWalkAndSquat(
-			detCustom,
+			rigCustom,
 			durationS = 16.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		val snap18 = detCustom.snapshot()
+		val snap18 = rigCustom.det.snapshot()
 		assertTrue(snap18.evaluated, "Must auto-evaluate at t_loco + 10 s")
 		assertFalse(snap18.shiftDetected, "18 deg twist must remain below custom 22 deg threshold")
 
-		detCustom.resetSession()
+		rigCustom.ring.onFullOrMountingReset()
+		rigCustom.det.resetSession()
 		simulateWalkAndSquat(
-			detCustom,
+			rigCustom,
 			startTimeS = 20.0,
 			durationS = 16.0,
 			walkOnly = true,
 			twistsDeg = doubleArrayOf(0.0, 0.0, 26.0, 0.0, 0.0, 0.0, 0.0),
 			twistMode = TwistMode.LOCAL,
 		)
-		assertTrue(detCustom.shiftDetected, "26 deg twist must trigger custom 22 deg threshold")
+		assertTrue(rigCustom.det.shiftDetected, "26 deg twist must trigger custom 22 deg threshold")
 	}
 
 	@Test
@@ -738,12 +814,17 @@ class SessionShiftDetectorTest {
 		if (!bean.isThreadAllocatedMemorySupported) return
 		if (!bean.isThreadAllocatedMemoryEnabled) bean.isThreadAllocatedMemoryEnabled = true
 
-		val det = SessionShiftDetector()
+		val rig = ShiftRig()
+		rig.primeStand()
+		val det = rig.det
+		val ring = rig.ring
+		val posture = rig.posture
+		val baseNs = 1_000_000_000L
 		val nSteps = 1500 // 30 s @ 50 Hz, crosses t_loco + 20 s auto-evaluation
 		val hmdPosFrames = Array(nSteps) { FloatArray(3) }
 		val bodyRotFrames = Array(nSteps) { FloatArray(7 * 4) }
-		val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
-		val bodyValid = BooleanArray(7) { true }
+		val dummyQRaw36 = FloatArray(36).apply { for (s in 0 until 9) this[s * 4 + 3] = 1f }
+		val dummyARaw27 = FloatArray(27)
 		for (step in 0 until nSteps) {
 			val t = step * 0.02
 			val isWalk = t >= 4.0
@@ -767,23 +848,35 @@ class SessionShiftDetectorTest {
 
 		// Warm up JIT across multiple full 30 s cycles (including auto-evaluation at t_loco + 20 s)
 		repeat(5) {
+			ring.onFullOrMountingReset()
 			det.resetSession()
 			for (step in 0 until nSteps) {
-				det.ingestSample(step * 0.02, hmdPosFrames[step], hmdRot, true, bodyRotFrames[step], bodyValid, true)
+				val nowNs = baseNs + step * 20_000_000L
+				val hp = hmdPosFrames[step]
+				ring.ingestDirect(nowNs, hp[0], hp[1], hp[2], 1f, 0f, 0f, 0f, true, true, 0x7F, 0x7F, dummyQRaw36, dummyARaw27, bodyRotFrames[step])
+				det.stepFromSharedRing(ring, posture, nowNs)
 			}
 			assertTrue(det.evaluated)
 		}
+		ring.onFullOrMountingReset()
 		det.resetSession()
 
 		val tid = Thread.currentThread().id
 		val bytesBefore = bean.getThreadAllocatedBytes(tid)
 		for (step in 0 until nSteps) {
-			det.ingestSample(step * 0.02, hmdPosFrames[step], hmdRot, true, bodyRotFrames[step], bodyValid, true)
+			val nowNs = baseNs + step * 20_000_000L
+			val hp = hmdPosFrames[step]
+			ring.ingestDirect(nowNs, hp[0], hp[1], hp[2], 1f, 0f, 0f, 0f, true, true, 0x7F, 0x7F, dummyQRaw36, dummyARaw27, bodyRotFrames[step])
+			det.stepFromSharedRing(ring, posture, nowNs)
 		}
 		val bytesMid = bean.getThreadAllocatedBytes(tid)
+		ring.onFullOrMountingReset()
 		det.resetSession()
 		for (step in 0 until nSteps) {
-			det.ingestSample(step * 0.02, hmdPosFrames[step], hmdRot, true, bodyRotFrames[step], bodyValid, true)
+			val nowNs = baseNs + step * 20_000_000L
+			val hp = hmdPosFrames[step]
+			ring.ingestDirect(nowNs, hp[0], hp[1], hp[2], 1f, 0f, 0f, 0f, true, true, 0x7F, 0x7F, dummyQRaw36, dummyARaw27, bodyRotFrames[step])
+			det.stepFromSharedRing(ring, posture, nowNs)
 		}
 		val bytesAfter = bean.getThreadAllocatedBytes(tid)
 		val alloc1 = bytesMid - bytesBefore
@@ -801,7 +894,7 @@ class SessionShiftDetectorTest {
 			trackerPosition = pos,
 			hasPosition = hasPos,
 			hasRotation = true,
-			hasAcceleration = false,
+			hasAcceleration = !hasPos,
 			isHmd = hasPos,
 			allowReset = false,
 			allowMounting = false,
@@ -826,8 +919,14 @@ class SessionShiftDetectorTest {
 		val hpm = HumanPoseManager(all, BENCH_OFFSETS)
 		val skel = HumanSkeleton(hpm, all)
 		try {
-			val det200 = SessionShiftDetector()
-			val det50 = SessionShiftDetector()
+			val ring200 = SharedRawPoseRing()
+			val ps200 = PostureAndStandingState()
+			val bus200 = FrontEndSignalBus()
+			val det200 = SessionShiftDetector(boundRing = ring200)
+			val ring50 = SharedRawPoseRing()
+			val ps50 = PostureAndStandingState()
+			val bus50 = FrontEndSignalBus()
+			val det50 = SessionShiftDetector(boundRing = ring50)
 			val twistChest = rotY(26.0)
 			val t0Ns = 10_000_000_000L
 			val n200 = 26 * 200 // 26 s @ 200 Hz
@@ -845,9 +944,16 @@ class SessionShiftDetectorTest {
 				lSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase) else 0.0))
 				rSh.setRotation(rotX(if (isWalk) -0.62 * sin(phase + PI) else 0.0))
 
-				det200.ingestFromSkeleton(skel, nowNs)
+				all.stampPackets(nowNs)
+				bus200.updateFromSkeleton(skel, nowNs)
+				ring200.ingestFromSkeleton(skel, nowNs)
+				ps200.updateFromSkeleton(skel, nowNs, bus200, ring200)
+				det200.stepFromSharedRing(ring200, ps200, nowNs)
 				if (step % 4 == 0) {
-					det50.ingestFromSkeleton(skel, nowNs)
+					bus50.updateFromSkeleton(skel, nowNs)
+					ring50.ingestFromSkeleton(skel, nowNs)
+					ps50.updateFromSkeleton(skel, nowNs, bus50, ring50)
+					det50.stepFromSharedRing(ring50, ps50, nowNs)
 				}
 			}
 
@@ -866,18 +972,28 @@ class SessionShiftDetectorTest {
 				val tid = Thread.currentThread().id
 				// Warm up both accepted and early-skip decimation paths once before measuring
 				val warmBaseNs = t0Ns + n200 * 5_000_000L + 20_000_000L
-				det200.ingestFromSkeleton(skel, warmBaseNs)
-				for (k in 1..3) det200.ingestFromSkeleton(skel, warmBaseNs + k * 5_000_000L)
+				all.stampPackets(warmBaseNs)
+				ring200.ingestFromSkeleton(skel, warmBaseNs)
+				det200.stepFromSharedRing(ring200, ps200, warmBaseNs)
+				for (k in 1..3) {
+					val ns = warmBaseNs + k * 5_000_000L
+					ring200.ingestFromSkeleton(skel, ns)
+					det200.stepFromSharedRing(ring200, ps200, ns)
+				}
 
 				val skipBaseNs = warmBaseNs + 20_000_000L
-				det200.ingestFromSkeleton(skel, skipBaseNs)
+				all.stampPackets(skipBaseNs)
+				ring200.ingestFromSkeleton(skel, skipBaseNs)
+				det200.stepFromSharedRing(ring200, ps200, skipBaseNs)
 				val alloc0 = bean.getThreadAllocatedBytes(tid)
 				// 3 sub-20ms ticks hit the early decimation gate (zero getter allocations)
 				for (k in 1..3) {
-					det200.ingestFromSkeleton(skel, skipBaseNs + k * 5_000_000L)
+					val ns = skipBaseNs + k * 5_000_000L
+					ring200.ingestFromSkeleton(skel, ns)
+					det200.stepFromSharedRing(ring200, ps200, ns)
 				}
 				val alloc1 = bean.getThreadAllocatedBytes(tid)
-				assertEquals(0L, alloc1 - alloc0, "Sub-50Hz skipped ingestFromSkeleton ticks must allocate 0 bytes")
+				assertEquals(0L, alloc1 - alloc0, "Sub-50Hz skipped ticks must allocate 0 bytes")
 			}
 		} finally {
 			skel.ikHeadingManager.shutdown()
@@ -920,7 +1036,10 @@ class SessionShiftDetectorTest {
 			val hpm = HumanPoseManager(all, BENCH_OFFSETS)
 			val skel = HumanSkeleton(hpm, all)
 			try {
-				val det = SessionShiftDetector(windowHorizonS = 6.0)
+				val ring = SharedRawPoseRing()
+				val ps = PostureAndStandingState()
+				val bus = FrontEndSignalBus()
+				val det = SessionShiftDetector(windowHorizonS = 6.0, boundRing = ring)
 				val t0Ns = 20_000_000_000L
 				val yawRad = yawDeg * DEG_TO_RAD
 				val bodyQ = EulerAngles(EulerOrder.YZX, 0f, yawRad.toFloat(), 0f).toQuaternion().unit()
@@ -944,7 +1063,11 @@ class SessionShiftDetectorTest {
 					val px = -dist * sin(yawRad)
 					head.position = Vector3(px.toFloat(), STAND_Y_M.toFloat(), pz.toFloat())
 					head.setRotation(qH)
-					det.ingestFromSkeleton(skel, nowNs)
+					all.stampPackets(nowNs)
+					bus.updateFromSkeleton(skel, nowNs)
+					ring.ingestFromSkeleton(skel, nowNs)
+					ps.updateFromSkeleton(skel, nowNs, bus, ring)
+					det.stepFromSharedRing(ring, ps, nowNs)
 				}
 				return det.snapshot()
 			} finally {
@@ -972,14 +1095,15 @@ class SessionShiftDetectorTest {
 
 	@Test
 	fun testMarkCalibratedThisSessionSilencesDetection() {
-		val det = SessionShiftDetector()
+		val rig = ShiftRig()
+		val det = rig.det
 		det.markCalibratedThisSession()
 		assertFalse(det.shiftDetected)
 		assertTrue(det.dismissed)
 		assertTrue(det.evaluated)
 
 		simulateWalkAndSquat(
-			det,
+			rig,
 			startTimeS = 0.0,
 			durationS = 27.0,
 			walkOnly = true,

@@ -13,7 +13,6 @@ export interface IkConfigView {
   warmStartStraps: boolean;
   proportionsPromptDismissed: boolean;
   lowImpactScheduling: boolean;
-  poseDisagreementGuardEnabled?: boolean;
   onlineMountingEnabled?: boolean;
   seatedDriftEnabled?: boolean;
   backgroundReferenceEstimatorEnabled?: boolean;
@@ -32,14 +31,6 @@ export interface OnlineMountingView {
   acceptedSec: number;
   maxOffsetDeg: number;
   offsetsDeg: number[];
-}
-
-export interface HighDisturbanceTrackerFilterView {
-  enabled: boolean;
-  active: boolean;
-  minW: number;
-  dampedCount: number;
-  dampedNode?: string | null;
 }
 
 export interface AutoHeadingSnapshot {
@@ -61,7 +52,6 @@ export interface AutoHeadingSnapshot {
   maxAppliedDeg: number;
   appliedYawDeg: number[];
   targetSafeDeg: number[];
-  oriObsDeg: number[];
   svfObsDeg: number[];
   standingHmdY: number;
 }
@@ -117,7 +107,6 @@ export interface CalibrationProposal {
   mountingAppliedCount?: number;
   mountingTotalCount?: number;
   mountingSkippedParts?: string[];
-  mountingMermaidRefined?: boolean;
   mountingSummary?: string;
   armsSolved?: boolean;
   armFrames?: number;
@@ -138,7 +127,7 @@ export interface CalibrationProposal {
 export interface ProportionsView extends SavedRecordingMeta {
   status: 'RAW_DEFAULT' | 'HEIGHT_SCALED_ONLY' | 'CALIBRATED' | string;
   shouldPrompt: boolean;
-  captureState: 'IDLE' | 'CAPTURING' | 'SOLVED' | 'ERROR' | string;
+  captureState: 'IDLE' | 'CAPTURING' | 'SOLVING' | 'SOLVED' | 'ERROR' | string;
   maxDiffRawCm: number;
   maxDiffScaledCm: number;
   currentHeightCm: number;
@@ -160,20 +149,12 @@ export interface RecorderView {
   lastFileName: string | null;
 }
 
-export type MountingState = 'IDLE' | 'SETTLING' | 'STANDING' | 'CAPTURING';
-
-export interface TrackerMountStatus {
-  bodyPart: string;
-  peakTiltDeg: number;
-  planarity: number;
-  confident: boolean;
-}
+export type MountingState = 'IDLE' | 'SETTLING' | 'STANDING' | 'CAPTURING' | 'SOLVING';
 
 export interface MountingResult {
   appliedCount: number;
   totalCount: number;
   skippedParts: string[];
-  mermaidRefined: boolean;
   summary: string;
   swapDetected?: boolean;
   swapCount?: number;
@@ -188,10 +169,7 @@ export interface MountingStatus extends SavedRecordingMeta {
   elapsedSec: number;
   standLocked: boolean;
   squatPeakDeg: number;
-  walkFwdSamples: number;
-  confidentCount: number;
   totalConnected: number;
-  perTracker: TrackerMountStatus[];
   lastResult: MountingResult | null;
 }
 
@@ -284,7 +262,7 @@ export interface FirstTimeSetupSummary {
 }
 
 export interface FirstTimeSetupView extends SavedRecordingMeta {
-  state: 'IDLE' | 'CAPTURING' | 'SOLVED' | 'ERROR' | string;
+  state: 'IDLE' | 'CAPTURING' | 'SOLVING' | 'SOLVED' | 'ERROR' | string;
   connectedImuCount: number;
   assignedImuCount: number;
   unassignedImuCount: number;
@@ -306,7 +284,6 @@ export interface IkStatusSnapshot {
   autoHeading: AutoHeadingSnapshot;
   strapSelfId: TrackerPositionSnapshot;
   rigidSpineIk: RigidSpineView;
-  poseDisagreementGuard?: HighDisturbanceTrackerFilterView;
   proportions: ProportionsView;
   recorder: RecorderView;
   mounting?: MountingStatus;

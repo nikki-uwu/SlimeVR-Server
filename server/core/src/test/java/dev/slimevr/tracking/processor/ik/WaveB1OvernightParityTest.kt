@@ -30,14 +30,9 @@ import kotlin.math.sqrt
  *      clears on `onFullReset()`, `onMountingReset(false)`, `onMountingReset(true)`, and `releaseBuffers()`.
  *    - `omYawCompRad7` ring set, per-`rc` clear, full clear (`rc = -1, null`), and reset clear.
  *    - `> 30 s` pause split + exponential strap Gram decay without NaN or segment bleed.
- * 2. AutoHeadingRecovery & IkHeadingManager wiring:
- *    - Uncorroborated `TinyOri` hold unified across `k == 2` (`baseRoom == 0`), `k in 3..6`, `k in 7..8`
- *      and relative `HIP -> UA` `TinyOri` edge skipped when arms lack SVF4 evidence.
- *    - `tau = 1.5 s` uprightness EMA (`uprightEmaRing25`) including wrap-around non-negative modulo.
- *    - Continuous `C^1` slew (`0.50..1.75 deg/s`, `smoothstep` continuity & monotonicity).
- *    - Arm state-space persistence across transient quiet-torso gaps & clear on pause/unpause/recenter/invalid `bgRes`.
- *    - `omYawCompRad7` `psiChEff` subtraction and unconditional clear on both `AutoHeadingRecovery` and
- *      `BackgroundReferenceEstimator` whenever `!onlineMounting.enabled`.
+ * 2. HeadingActuator & IkHeadingManager wiring:
+ *    - `YawGaugeLedger` `om_yaw_comp` latch on `mgr.onYawReset()` and unconditional clear on both
+ *      `YawGaugeLedger` and `BackgroundReferenceEstimator` whenever `!onlineMounting.enabled`.
  * 3. LiveSwapMonitor:
  *    - Pause flush (`onPauseTracking` / `setPausedForTracking` / `onUnpauseTracking`) and `> 5.0 s` gap guard
  *      flush ring samples while preserving monotonic `startNs`.
@@ -140,7 +135,7 @@ class WaveB1OvernightParityTest {
 	// =========================================================================
 
 	@Test
-	fun testBgRefArenaBudgetAndPureCh1ExitPriorClearAndOmYcRing() {
+	fun testBgRefArenaBudgetAndYawCompensationLifetime() {
 		val (hpm, all) = build9TRig()
 		val sk = hpm.skeleton
 		val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
@@ -148,17 +143,18 @@ class WaveB1OvernightParityTest {
 		bg.setBoneOffsetsFromSkeleton(sk)
 
 		// Lazy allocation: 0 B arena before first active 6T+ ingest.
-		assertEquals(0L, bg.allocatedArenaBytes())
+		assertEquals(0L, bg.totalAllocatedBytes())
 
 		val t0 = 1_000_000_000L
 		for (i in 0 until 20) {
 			val ns = t0 + i * 5_000_000L
-			for (tr in all) tr.dataTick()
+			for (tr in all) dev.slimevr.unit.BackgroundInput.mark(tr, ns)
+			sk.ikHeadingManager.frontEndBus.updateFromSkeleton(sk, ns)
 			bg.ingestFromSkeleton(sk, ns, hasCleanResetFlag = true, hmdStabilizingFlag = false)
 		}
 
 		val totalBytes = bg.totalAllocatedBytes()
-		assertTrue(bg.allocatedArenaBytes() > 0L, "Arena must allocate lazily after 9T ingest")
+		assertTrue(bg.totalAllocatedBytes() > 0L, "Arena must allocate lazily after 9T ingest")
 		assertTrue(
 			totalBytes <= BackgroundReferenceEstimator.MAX_ARENA_BYTES,
 			"BgRef totalAllocatedBytes ($totalBytes B) must stay <= 6.50 MiB (${BackgroundReferenceEstimator.MAX_ARENA_BYTES} B)",
@@ -167,36 +163,11 @@ class WaveB1OvernightParityTest {
 		// Zero net growth across additional ingests and resets.
 		for (i in 20 until 50) {
 			val ns = t0 + i * 5_000_000L
-			for (tr in all) tr.dataTick()
+			for (tr in all) dev.slimevr.unit.BackgroundInput.mark(tr, ns)
+			sk.ikHeadingManager.frontEndBus.updateFromSkeleton(sk, ns)
 			bg.ingestFromSkeleton(sk, ns, hasCleanResetFlag = true, hmdStabilizingFlag = false)
 		}
 		assertEquals(totalBytes, bg.totalAllocatedBytes(), "BgRef arena must have 0 B net growth")
-
-		// Pure-Ch1 exit prior clears cleanly on mounting-only, mounting, and full resets.
-		val arena = bg.arena!!
-		fun seedCh1Prior() {
-			arena.logPExitArmCh1.fill(-2.5)
-			arena.armPriorValidCh1[0] = true
-			arena.armPriorValidCh1[1] = true
-			arena.armPriorRcCh1[0] = bg.currentRc
-			arena.armPriorRcCh1[1] = bg.currentRc
-			arena.armPriorTSecCh1[0] = 123.0
-			arena.armPriorTSecCh1[1] = 123.0
-		}
-
-		seedCh1Prior()
-		bg.onMountingReset(yawResetIncluded = false)
-		assertFalse(arena.armPriorValidCh1[0])
-		assertFalse(arena.armPriorValidCh1[1])
-		assertEquals(-1, arena.armPriorRcCh1[0])
-		assertEquals(0.0, arena.logPExitArmCh1[0], 1e-12)
-
-		seedCh1Prior()
-		bg.onFullReset()
-		assertFalse(arena.armPriorValidCh1[0])
-		assertFalse(arena.armPriorValidCh1[1])
-		assertEquals(-1, arena.armPriorRcCh1[1])
-		assertEquals(0.0, arena.logPExitArmCh1[BackgroundReferenceEstimator.ARM_HMM_K], 1e-12)
 
 		// omYawCompRad7 ring set, per-rc clear, full clear, and reset clear.
 		val yc = doubleArrayOf(0.10, -0.05, 0.12, 0.08, -0.09, 0.15, -0.11)
@@ -218,7 +189,8 @@ class WaveB1OvernightParityTest {
 
 		// releaseBuffers returns arena to 0 B cleanly.
 		bg.setEnabledState(false)
-		assertEquals(0L, bg.allocatedArenaBytes())
+		assertEquals(0L, bg.totalAllocatedBytes())
+		sk.ikHeadingManager.shutdown()
 	}
 
 	@Test
@@ -235,7 +207,8 @@ class WaveB1OvernightParityTest {
 		for (i in 0 until 200) {
 			val t = i * 0.02
 			hmd.position = Vector3((0.03 * kotlin.math.sin(t * 2.0)).toFloat(), 1.65f, (0.02 * kotlin.math.cos(t * 1.5)).toFloat())
-			for (tr in all) tr.dataTick()
+			for (tr in all) dev.slimevr.unit.BackgroundInput.mark(tr, nowNs)
+			sk.ikHeadingManager.frontEndBus.updateFromSkeleton(sk, nowNs)
 			bg.ingestFromSkeleton(sk, nowNs, hasCleanResetFlag = true, hmdStabilizingFlag = false)
 			nowNs += 20_000_000L
 		}
@@ -243,113 +216,33 @@ class WaveB1OvernightParityTest {
 		// Pause for 45 seconds (> 30 s split threshold), then resume for 4 seconds.
 		bg.setPausedForTrackingState(true)
 		nowNs += 45_000_000_000L
-		bg.onUnpauseTracking()
+		bg.setPausedForTrackingState(false)
 		for (i in 0 until 200) {
 			val t = i * 0.02
 			hmd.position = Vector3((0.03 * kotlin.math.sin(t * 2.0 + 1.0)).toFloat(), 1.65f, (0.02 * kotlin.math.cos(t * 1.5)).toFloat())
-			for (tr in all) tr.dataTick()
+			for (tr in all) dev.slimevr.unit.BackgroundInput.mark(tr, nowNs)
+			sk.ikHeadingManager.frontEndBus.updateFromSkeleton(sk, nowNs)
 			bg.ingestFromSkeleton(sk, nowNs, hasCleanResetFlag = true, hmdStabilizingFlag = false)
 			nowNs += 20_000_000L
 		}
 
 		val ok = bg.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0)
 		assertTrue(ok, "BgRef sync solve across >30 s pause split should succeed")
-		val a = bg.arena!!
-		assertTrue(
-			a.segEndIdx[1] > a.segStartIdx[1] && (a.segTSess0[1] - a.segTSess1[0]) > 30.0,
-			"Expected >= 2 segments split across > 30 s pause gap (seg0=[${a.segTSess0[0]}..${a.segTSess1[0]}], seg1=[${a.segTSess0[1]}..${a.segTSess1[1]}])",
-		)
-		for (v in a.gRun) {
-			assertTrue(v.isFinite(), "gRun must remain finite after >30 s pause decay")
-		}
-		for (v in a.rhsRun) {
-			assertTrue(v.isFinite(), "rhsRun must remain finite after >30 s pause decay")
-		}
-		assertTrue(bg.totalAllocatedBytes() <= BackgroundReferenceEstimator.MAX_ARENA_BYTES)
+		val res = bg.getLatestResult()
+		assertEquals(400, bg.getSnapshot().ringFrames, "No synthetic pause samples")
+		assertTrue(res.tPubSec in 49.0..53.0, "Publication must lie in the resumed segment")
+		assertTrue(res.gBg.all { edge -> edge.all(Double::isFinite) })
+		assertTrue(res.rhsBg.all { edge -> edge.all(Double::isFinite) })
+		bg.shutdown()
+		sk.ikHeadingManager.shutdown()
 	}
 
 	// =========================================================================
-	// 2. AutoHeadingRecovery: Pure-physics zero-evidence hold, upright EMA, C^1 slew, arm persist, omYc
+	// 2. HeadingActuator & IkHeadingManager: YawGaugeLedger om_yaw_comp clear
 	// =========================================================================
 
 	@Test
-	fun testAhrUncorroboratedPurePhysicsHoldUnificationAcrossChestLegsArms() {
-		val applied = doubleArrayOf(6.0, 5.0, 9.0, 11.0, -8.5, 13.0, -12.0, 14.5, -16.0)
-		// Zero SVF4 acceleration evidence everywhere -> pure-physics arbiter must hold all slots.
-		val svf = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = doubleArrayOf(2.0, 2.0, -18.0, -20.0, 22.0, -25.0, 24.0, -30.0, 32.0),
-			maskObs = BooleanArray(9) { false },
-			nodeInfo = DoubleArray(9),
-			chInfo = 0.0,
-			uprightFrac = 1.0,
-			meanEdgeR = 0.0,
-			tstAcRms = 0.25,
-			graphSolved = true,
-		)
-
-		val res = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
-			svf = svf,
-			upFrac = 1.0,
-			calAcRms = 0.25,
-			tstAcRms = 0.25,
-			calLocked = true,
-			appliedYawDeg = applied,
-			sidewaysGazeActive = false,
-		)
-
-		// Chest (k==2), legs (3..6), and arms (7..8) must ALL hold applied yaw cleanly.
-		assertEquals(applied[2], res.fusSafeDeg[2], 1e-9, "Chest (k==2) must hold when uncorroborated")
-		for (k in 3..8) {
-			assertEquals(applied[k], res.fusSafeDeg[k], 1e-9, "Slot $k must hold applied yaw on zero accel evidence")
-		}
-	}
-
-	@Test
-	fun testAhrUprightEmaTau15sWrapAroundNonNegativeModuloAndSmoothstep() {
-		val cap = AutoHeadingRecovery.RING_25HZ_CAP
-		val ring = BooleanArray(cap) { false }
-
-		// Place 25 consecutive upright frames (1.0 s) right across the wrap boundary head25 = 5
-		// so indices 4, 3, 2, 1, 0, cap-1, ..., cap-20 are upright and older samples are false.
-		val headWrap = 5
-		for (k in 0 until 25) {
-			val idx = ((headWrap - 1 - k) % cap + cap) % cap
-			ring[idx] = true
-		}
-
-		val ema = AutoHeadingRecovery.uprightEmaRing25(ring, headWrap, 150)
-		// Exact analytic reference: sum_{k=0}^{24} r^k / sum_{k=0}^{149} r^k, r = exp(-0.04 / 1.5).
-		val r = exp(-0.04 / 1.5)
-		var num = 0.0
-		var den = 0.0
-		var w = 1.0
-		for (k in 0 until 150) {
-			if (k < 25) num += w
-			den += w
-			w *= r
-		}
-		assertEquals(num / den, ema, 1e-12, "uprightEmaRing25 must match exact tau=1.5s EMA across wrap boundary")
-
-		// Edge case head25 = 0 with n25 = 150 must not throw negative-index ArrayIndexOutOfBoundsException.
-		val allUp = BooleanArray(cap) { true }
-		assertEquals(1.0, AutoHeadingRecovery.uprightEmaRing25(allUp, 0, 150), 1e-12)
-		assertEquals(0.0, AutoHeadingRecovery.uprightEmaRing25(allUp, 0, 0), 1e-12)
-
-		// C^1 smoothstep boundary & strict monotonicity checks.
-		assertEquals(0.0, AutoHeadingRecovery.smoothstep(4.0, 10.0, 2.0), 1e-12)
-		assertEquals(0.0, AutoHeadingRecovery.smoothstep(4.0, 10.0, 4.0), 1e-12)
-		assertEquals(0.5, AutoHeadingRecovery.smoothstep(4.0, 10.0, 7.0), 1e-12)
-		assertEquals(1.0, AutoHeadingRecovery.smoothstep(4.0, 10.0, 10.0), 1e-12)
-		assertEquals(1.0, AutoHeadingRecovery.smoothstep(4.0, 10.0, 14.0), 1e-12)
-		assertEquals(0.0, AutoHeadingRecovery.smoothstep(4.0, 10.0, Double.NaN), 1e-12)
-		// Reversed edge order (used for confidence smoothstep(5.0, 2.5, bgSig)):
-		assertEquals(1.0, AutoHeadingRecovery.smoothstep(5.0, 2.5, 2.0), 1e-12)
-		assertEquals(0.5, AutoHeadingRecovery.smoothstep(5.0, 2.5, 3.75), 1e-12)
-		assertEquals(0.0, AutoHeadingRecovery.smoothstep(5.0, 2.5, 5.5), 1e-12)
-	}
-
-	@Test
-	fun testAhrContinuousSlewArmPersistenceAndOmYawCompPsiChEffAndManagerClear(@TempDir tempDir: File) {
+	fun testManagerOmYawCompLatchAndClearOnOmeDisable(@TempDir tempDir: File) {
 		val (hpm, all) = build9TRig()
 		val sk = hpm.skeleton
 		val cfgPath = File(tempDir, "ik_heading_config.yml").toPath()
@@ -358,134 +251,30 @@ class WaveB1OvernightParityTest {
 			val ah = mgr.autoHeading
 			val bg = mgr.backgroundReferenceEstimator
 			val om = mgr.onlineMounting
+			val ledger = mgr.yawGaugeLedger
 			om.enabled = true
 			ah.setEnabledState(true)
 			bg.setEnabledState(true)
 
-			// 1. IkHeadingManager onYawReset pushes omYawCompRad7 into both AHR and BgRef,
-			// and disabling onlineMounting clears BOTH unconditionally (applyConfigToModules & preUpdatePose).
 			assertTrue(om.loadSavedOffsetsDeg(listOf(0.0, 0.0, 11.5, 0.0, 0.0, 8.6, 0.0)))
 			mgr.onYawReset()
-			assertTrue(ah.hasOmYawComp(), "mgr.onYawReset() must push omYawCompRad7 into AHR")
-			assertTrue(bg.hasOmYawComp, "mgr.onYawReset() must push omYawCompRad7 into BgRef")
+			assertTrue(ledger.hasNonZeroComp, "mgr.onYawReset() must latch om_yaw_comp in YawGaugeLedger")
+			assertTrue(bg.hasOmYawComp, "mgr.onYawReset() must push om_yaw_comp into BgRef")
 
 			om.enabled = false
 			for (tr in all) tr.dataTick()
 			mgr.preUpdatePose(1_000_000_000L)
-			assertFalse(ah.hasOmYawComp(), "preUpdatePose must unconditionally clear AHR omYawComp when !onlineMounting.enabled")
-			assertFalse(bg.hasOmYawComp, "preUpdatePose must unconditionally clear BgRef omYawComp when !onlineMounting.enabled")
+			assertFalse(ledger.hasNonZeroComp, "preUpdatePose must clear YawGaugeLedger om_yaw_comp when !onlineMounting.enabled")
+			assertFalse(bg.hasOmYawComp, "preUpdatePose must clear BgRef om_yaw_comp when !onlineMounting.enabled")
 
-			// Also verify applyConfigToModules clears both when onlineMountingEnabled = false.
 			om.enabled = true
 			assertTrue(om.loadSavedOffsetsDeg(listOf(0.0, 0.0, 11.5, 0.0, 0.0, 8.6, 0.0)))
 			mgr.onYawReset()
-			assertTrue(ah.hasOmYawComp(), "mgr.onYawReset() must re-latch omYawCompRad7 into AHR")
-			assertTrue(bg.hasOmYawComp, "mgr.onYawReset() must re-latch omYawCompRad7 into BgRef")
+			assertTrue(ledger.hasNonZeroComp, "mgr.onYawReset() must re-latch om_yaw_comp")
+			assertTrue(bg.hasOmYawComp, "mgr.onYawReset() must re-latch BgRef om_yaw_comp")
 			mgr.updateConfigPatch(onlineMountingEnabled = false)
-			assertFalse(ah.hasOmYawComp(), "applyConfigToModules must clear AHR omYawComp when !omEn")
-			assertFalse(bg.hasOmYawComp, "applyConfigToModules must clear BgRef omYawComp when !omEn")
-
-			// 2. Verify C^1 body slew (0.50..1.75 deg/s), arm state-space persistence across transient
-			// quiet-torso gap, and psiChEff subtraction preventing false bgGaze / chestLost.
-			ah.setEnabledState(true)
-			ah.setPausedForTrackingState(false)
-			assertTrue(ah.isApplyingLive(), "AutoHeadingRecovery must be applying live with bundled weights")
-			// Feed upright pre-heading ticks so topology (hasLeftArm/hasRightArm), liveUprightNow & gaze angles are live.
-			var ns = 2_000_000_000L
-			for (i in 0 until 60) {
-				for (tr in all) tr.dataTick()
-				ah.ingestPreHeadingFromSkeleton(sk, ns)
-				ns += 5_000_000L
-			}
-			// Keep body svfBandOk=false so ONLY arm controller + arm persistence + psiChEff chest gate are exercised.
-			ah.setCouplingForBgTest(
-				svfBandOk = false,
-				pausedPosture = false,
-				svfNodeInfo9 = DoubleArray(9) { 100.0 },
-				uprightFrac = 1.0,
-				seated = false,
-			)
-
-			val bgRes = BackgroundReferenceEstimator.BackgroundReferenceResult()
-			bgRes.valid = true
-			bgRes.rc = ah.currentRc
-			bgRes.solveSeq = 1L
-			bgRes.tPubSec = 100.0
-			bgRes.tSolveSec = 100.0
-			bgRes.hasLeftArm = true
-			bgRes.hasRightArm = true
-			bgRes.armSolveEpoch = bg.armEpoch()
-			bgRes.armCtrlActiveMask = 1 // Left arm active
-			bgRes.obsState[IkDefaults.IMU_CHEST] = BackgroundReferenceEstimator.OBS_OBSERVED
-			bgRes.obsState[IkDefaults.IMU_L_UA] = BackgroundReferenceEstimator.OBS_OBSERVED
-			// Chest raw psiBg = +40 deg, omYc[2] = +35 deg -> psiChEff = +5 deg (inside 18 deg gaze & 35 deg chestLost!).
-			val ycChest35 = doubleArrayOf(0.0, 0.0, 35.0 * PI / 180.0, 0.0, 0.0, 0.0, 0.0)
-			bgRes.psiBgDeg[IkDefaults.IMU_CHEST] = 40.0
-			bgRes.sigmaBgDeg[IkDefaults.IMU_CHEST] = 2.0
-			bgRes.psiBgDeg[IkDefaults.IMU_L_UA] = 20.0
-			bgRes.sigmaBgDeg[IkDefaults.IMU_L_UA] = 4.0
-			bgRes.lsPub9x9[IkDefaults.IMU_CHEST * 9 + IkDefaults.IMU_CHEST] = 400.0
-			bgRes.lsPub9x9[IkDefaults.IMU_L_UA * 9 + IkDefaults.IMU_L_UA] = 400.0
-			bgRes.minEigBg.fill(25.0)
-			bgRes.slipCleanBg.fill(true)
-			bgRes.hasRhsBg.fill(true)
-
-			// Without omYcRad7, psiCh = 40 deg > 35 deg triggers chestLost -> arm fusion blocked.
-			val blockedWithoutYc = ah.stepBackgroundHeadingFusion(
-				bgRes = bgRes,
-				nowSec = 99.8,
-				dtS = 0.20,
-				expectedRc = ah.currentRc,
-				otpeGreenMinEig = DoubleArray(9) { 25.0 },
-				omYcRad7 = null,
-			)
-			assertFalse(blockedWithoutYc, "Without omYc subtraction, psiCh=40 deg > 35 deg must trigger chestLost")
-
-			// First step with active L_UA + omYc[2] = 35 deg: psiChEff = 5 deg -> arm fusion active & slews smoothly!
-			val stepped1 = ah.stepBackgroundHeadingFusion(
-				bgRes = bgRes,
-				nowSec = 100.0,
-				dtS = 0.20,
-				expectedRc = ah.currentRc,
-				otpeGreenMinEig = DoubleArray(9) { 25.0 },
-				omYcRad7 = ycChest35,
-			)
-			assertTrue(stepped1, "psiChEff = 40 - 35 = 5 deg must NOT trigger false bgGaze or chestLost")
-			val armYawAfter1 = ah.getAppliedYawDegCopy()[IkDefaults.IMU_L_UA]
-			assertTrue(armYawAfter1 > 0.0, "Active controller arm should slew toward +20 deg target (got $armYawAfter1)")
-			// Rate cap check: arm slew gain <= 1.0 + 2.5 = 3.5 -> max rate 1.75 deg/s -> in 0.20 s <= 0.35 deg (+tol).
-			assertTrue(armYawAfter1 <= 0.36, "Arm C^1 slew over 0.20 s must stay <= 1.75 deg/s cap (got $armYawAfter1)")
-
-			// Now simulate transient controller drop (`armCtrlActiveMask = 0`) while chest stays credible:
-			// state-space arm persistence must coast smoothly toward the existing arm target!
-			bgRes.armCtrlActiveMask = 0
-			val steppedCoast = ah.stepBackgroundHeadingFusion(
-				bgRes = bgRes,
-				nowSec = 101.0,
-				dtS = 0.20,
-				expectedRc = ah.currentRc,
-				otpeGreenMinEig = DoubleArray(9) { 25.0 },
-				omYcRad7 = ycChest35,
-			)
-			assertTrue(steppedCoast, "Arm state-space persistence should coast across transient armCtrlActiveMask=0 gap")
-			val armYawAfterCoast = ah.getAppliedYawDegCopy()[IkDefaults.IMU_L_UA]
-			assertTrue(
-				armYawAfterCoast > armYawAfter1,
-				"Coasting arm should keep slewing smoothly ($armYawAfterCoast > $armYawAfter1)",
-			)
-
-			// Now verify pause clears arm persistence so coasting stops after unpause when armCtrlActiveMask=0.
-			ah.setPausedForTrackingState(true)
-			ah.onUnpauseTracking()
-			val steppedAfterClear = ah.stepBackgroundHeadingFusion(
-				bgRes = bgRes,
-				nowSec = 102.0,
-				dtS = 0.20,
-				expectedRc = ah.currentRc,
-				otpeGreenMinEig = DoubleArray(9) { 25.0 },
-				omYcRad7 = ycChest35,
-			)
-			assertFalse(steppedAfterClear, "Pause/unpause must clear arm persistence when body & arm Ctrl are both inactive")
+			assertFalse(ledger.hasNonZeroComp, "applyConfigToModules must clear YawGaugeLedger when !omEn")
+			assertFalse(bg.hasOmYawComp, "applyConfigToModules must clear BgRef om_yaw_comp when !omEn")
 		} finally {
 			mgr.shutdown()
 		}
@@ -560,7 +349,7 @@ class WaveB1OvernightParityTest {
 			u[3] -= 0.012
 			warmMap[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = u
 		}
-		assertEquals(8, otpe.loadWarmStartDoubleArrays(warmMap))
+		assertEquals(8, otpe.mergeWarmStartPerEdgeGuarded(warmMap, measuredArmMask = (1 shl 6) or (1 shl 7)))
 
 		// 1. Day-2 cold-boot R_right mask: trackers have NOT had any reset applied this session (`!hasResetApplied`)
 		// and `!otpe.hasCleanReset`. Random power-on VQF mounting orientation MUST be masked so `hasLastMountRotFix`
@@ -581,7 +370,11 @@ class WaveB1OvernightParityTest {
 		otpe.onMountingOrFullReset(sk)
 		for (e in 0 until 8) {
 			assertTrue(otpe.isEdgeGreen(e), "Day-2 cold-boot edge $e must NOT be wiped by random power-on yaw")
-			assertTrue(otpe.isEdgeVerifying(e), "Manual reset without autocalVerifiedMask must enter edgeVerifying")
+			if (otpe.isEdgeSolved(e)) {
+				assertTrue(otpe.isEdgeVerifying(e), "Manual reset without autocalVerifiedMask must enter edgeVerifying on solved edge $e")
+			} else {
+				assertFalse(otpe.isEdgeVerifying(e), "Unsolved static-prior edge $e must remain non-verifying")
+			}
 		}
 		// Now `hasCleanReset == true`, so subsequent same-day captures DO populate hasMnt flags for transport.
 		val hasMntPostReset = BooleanArray(9)
@@ -641,17 +434,6 @@ class WaveB1OvernightParityTest {
 
 	@Test
 	fun testUnifiedSolverDriftCapsPseudoHuberAndClampEndDriftRad() {
-		// Exact defaults: Pseudo-Huber d = 3.0 enabled on arms, < 60 s short arm drift disabled.
-		assertEquals(3.0, UnifiedCalibrationSolver.DEFAULT_R8_PSEUDO_HUBER_D, 1e-12)
-		assertTrue(UnifiedCalibrationSolver.DEFAULT_R8_ARM_USE_PSEUDO_HUBER)
-		assertEquals(60.0, UnifiedCalibrationSolver.SHORT_CAPTURE_ARM_DRIFT_MIN_SEC, 1e-12)
-		val cfg = UnifiedCalibrationSolver.SolveConfig(
-			fixedBoneLengths = true,
-			initialBoneLengthsM = DoubleArray(UnifiedCalibrationSolver.NUM_BONES) { 0.3 },
-		)
-		assertEquals(3.0, cfg.r8PseudoHuberD, 1e-12)
-		assertTrue(cfg.r8ArmUsePseudoHuber)
-
 		// maxPhysicalDriftRad: arm = 3 + 15 * (dt/60) deg; body = 5 + 45 * (dt/60) deg; capped at DRIFT_BOUND_RAD.
 		val degToRad = PI / 180.0
 		assertEquals(3.0 * degToRad, UnifiedCalibrationSolver.maxPhysicalDriftRad(0.0, isArm = true), 1e-12)

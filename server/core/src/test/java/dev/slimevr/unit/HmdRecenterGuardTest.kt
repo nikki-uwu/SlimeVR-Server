@@ -462,25 +462,26 @@ class HmdRecenterGuardTest {
 		val skel = HumanSkeleton(hpm, all)
 		val mgr = skel.ikHeadingManager
 		mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
-		mgr.autoHeading.setAppliedYawDegForTest(DoubleArray(9) { 4.5 })
+		mgr.autoHeading.seedRefEqualizeState(DoubleArray(9) { 4.5 }, isUprightStart = true)
 
 		var tNs = 1_000_000_000L
-		// Feed 1.5 s of smooth live frames so SVF4 is warmed up and ring5 has entries
-		for (i in 0 until 150) {
+		// Feed two seconds including the full 1.5 s post-reset settling interval.
+		for (i in 0 until 200) {
 			val s = i * 0.01
 			hmd.position = Vector3((0.05 * sin(s * 2.0)).toFloat(), (1.65 + 0.02 * cos(s * 3.0)).toFloat(), (0.04 * sin(s * 1.5)).toFloat())
 			hmd.setRotation(yawQ(10.0 * sin(s)))
 			hmd.setVelocity(Vector3((0.10 * cos(s * 2.0)).toFloat(), (-0.06 * sin(s * 3.0)).toFloat(), (0.06 * cos(s * 1.5)).toFloat()))
 			hmd.dataTick()
 			for (imu in imus) imu.dataTick()
-			mgr.preUpdatePose(tNs)
+			mgr.feedPackets(all, tNs)
 			tNs += 10_000_000L
 		}
-		assertTrue(mgr.autoHeading.getRing5CountForTest() > 0, "Expected ring5 populated before recenter")
+		mgr.autoHeading.refreshSnapshot()
+		assertTrue(mgr.autoHeading.lastSnapshot.bufferFillSec > 0.0, "Expected 25 Hz ring populated before recenter")
 
 		// Snapshot u_hat and appliedYawDeg right before abrupt +90 deg + 0.50 m playspace recenter
 		val uBefore = mgr.trackerPositionEstimator.exportOffsetsMap()
-		val appliedBefore = mgr.autoHeading.getAppliedYawDegCopy()[0]
+		val appliedBefore = mgr.autoHeading.getAppliedYawDeg(0)
 		assertTrue(appliedBefore > 3.0, "Expected non-zero live appliedYawDeg before recenter, got $appliedBefore")
 
 		// Inject abrupt +90 deg + 0.50 m playspace recenter -> STALL_HOLD on cut tick, commits at >= 90 ms!
@@ -488,11 +489,11 @@ class HmdRecenterGuardTest {
 		hmd.setRotation((yawQ(90.0) * hmd.getRotation()).unit())
 		hmd.setVelocity(Vector3(0.08f, -0.02f, 0.03f))
 		hmd.dataTick()
-		mgr.preUpdatePose(tNs)
+		mgr.feedPackets(all, tNs)
 
 		assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
 		assertTrue(mgr.hmdRecenterGuard.isStabilizing)
-		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must reset cleanly on recenter cut so no 1000 m/s^2 spike enters Gram")
+		assertFalse(mgr.frontEndBus.hmdSvfUsable, "SVF4 must reset cleanly on recenter cut so no 1000 m/s^2 spike enters Gram")
 
 		// Step calmly through the 90 ms settlement window until RECENTER_SHIFT commits
 		var committed = false
@@ -502,7 +503,7 @@ class HmdRecenterGuardTest {
 			hmd.setVelocity(Vector3(0.08f + i * 0.001f, -0.02f, 0.03f))
 			hmd.dataTick()
 			for (imu in imus) imu.dataTick()
-			mgr.preUpdatePose(tNs)
+			mgr.feedPackets(all, tNs)
 			if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.RECENTER_SHIFT) {
 				committed = true
 				break
@@ -511,10 +512,11 @@ class HmdRecenterGuardTest {
 		assertTrue(committed, "Expected RECENTER_SHIFT commit after 90 ms settlement")
 		assertEquals(HmdRecenterGuard.Event.RECENTER_SHIFT, mgr.hmdRecenterGuard.lastEvent)
 		assertTrue(mgr.hmdRecenterGuard.isStabilizing)
-		assertFalse(mgr.trackerPositionEstimator.svfValid, "SVF4 must remain reset on recenter commit")
-		assertEquals(0, mgr.autoHeading.getRing5CountForTest(), "AutoHeading ring5 must flush step discontinuity")
+		assertFalse(mgr.frontEndBus.hmdSvfUsable, "SVF4 must remain reset on recenter commit")
+		mgr.autoHeading.refreshSnapshot()
+		assertEquals(0.0, mgr.autoHeading.lastSnapshot.bufferFillSec, 1e-9, "HeadingActuator 25 Hz ring must flush step discontinuity")
 		// Live appliedYawDeg stays intact across the recenter (zero avatar snap!)
-		assertEquals(appliedBefore, mgr.autoHeading.getAppliedYawDegCopy()[0], 1e-6)
+		assertEquals(appliedBefore, mgr.autoHeading.getAppliedYawDeg(0), 1e-6)
 
 		// Run 20 ticks inside stabilization hold -> u_hat remains 100% uncorrupted (0.0000 mm diff)!
 		for (i in 1..20) {
@@ -523,7 +525,7 @@ class HmdRecenterGuardTest {
 			hmd.setVelocity(Vector3(0.08f + i * 0.001f, 0f, 0f))
 			hmd.dataTick()
 			for (imu in imus) imu.dataTick()
-			mgr.preUpdatePose(tNs)
+			mgr.feedPackets(all, tNs)
 		}
 		val uAfter = mgr.trackerPositionEstimator.exportOffsetsMap()
 		assertEquals(uBefore.keys, uAfter.keys)

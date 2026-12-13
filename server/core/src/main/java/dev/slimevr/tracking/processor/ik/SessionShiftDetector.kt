@@ -1,7 +1,5 @@
 package dev.slimevr.tracking.processor.ik
 
-import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
-import dev.slimevr.tracking.trackers.Tracker
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -11,22 +9,23 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Causal active-motion session-shift detector over `[0 .. t_loco + windowHorizonS]` (`20 s` default).
+ * Clean-room causal active-motion session-shift detector backed directly by [SharedRawPoseRing]
+ * and [PostureAndStandingState] (zero private derived ring arrays, zero private `yStand`).
  *
- * Evaluates four independent physical cues at decimated `~50 Hz` frames (`CAP = 2048`):
- *  - `tor_walk`: straight-walk torso forward (`-R[:, 2]_{xz}`) vs smoothed HMD walk direction.
- *  - `inter_tor`: pairwise horizontal forward disagreement across active torso trackers.
- *  - `loc_hinge`: bone-local `[wx, wz]` hinge axis scatter SVD vs anatomical `+X` flexion axis.
- *  - `yr_hinge`: world `[wx, wz]` hinge axis on shins (`5, 6`) and torso (`0..2`) vs walk/HMD right
- *    axis plus bilateral shin consistency (thighs `3, 4` excluded to ignore turnout/valgus).
+ * Phase 1 evaluates four physical cues over `[0 .. t_loco + windowHorizonS]` (`20 s`):
+ * `tor_walk`, `inter_tor`, `loc_hinge`, and `yr_hinge` (plus bilateral shin consistency).
+ * Phase 2 monitors upright forward walking (`isWf && yStandValid && yStandM - py < 0.15 m`)
+ * every `5.0 s` strictly on yaw-drift-invariant Cue 3 (`loc_hinge`) over legs (`L_TH..R_SH`).
  *
- * Strictly zero heap allocations on hot ingestion paths and automatic evaluation; Android API 26 safe.
+ * Strictly zero heap allocations on hot ticks and evaluations; Android API 26 safe.
  */
 class SessionShiftDetector @JvmOverloads constructor(
 	shiftThresholdDeg: Double = DEFAULT_SHIFT_THRESHOLD_DEG,
 	windowHorizonS: Double = DEFAULT_WINDOW_HORIZON_S,
+	private val boundRing: SharedRawPoseRing? = null,
 ) {
 	data class ShiftSnapshot(
 		val shiftDetected: Boolean,
@@ -45,8 +44,112 @@ class SessionShiftDetector @JvmOverloads constructor(
 		val windowHorizonS: Double,
 	)
 
+	private class HmdWalkState {
+		var smInit: Boolean = false
+		var smX: Double = 0.0
+		var smY: Double = 0.0
+		var smZ: Double = 0.0
+		var hasPrevYaw: Boolean = false
+		var prevYawRad: Double = 0.0
+		val lagT = DoubleArray(VH_LAG)
+		val lagX = DoubleArray(VH_LAG)
+		val lagZ = DoubleArray(VH_LAG)
+		var lagWrite: Int = 0
+		var lagCount: Int = 0
+		var spd: Double = 0.0
+		var vwUx: Double = 0.0
+		var vwUz: Double = 0.0
+		var fwdX: Double = 0.0
+		var fwdZ: Double = 0.0
+		var wyDegS: Double = 0.0
+
+		fun reset() {
+			smInit = false
+			hasPrevYaw = false
+			lagWrite = 0
+			lagCount = 0
+			spd = 0.0
+			vwUx = 0.0
+			vwUz = 0.0
+			fwdX = 0.0
+			fwdZ = 0.0
+			wyDegS = 0.0
+		}
+
+		fun step(
+			activeT: Double,
+			dt: Double,
+			isDiffValid: Boolean,
+			px: Double,
+			py: Double,
+			pz: Double,
+			hqx: Double,
+			hqy: Double,
+			hqz: Double,
+			hqw: Double,
+			tmpR9: DoubleArray,
+		) {
+			if (!smInit) {
+				smX = px
+				smY = py
+				smZ = pz
+				smInit = true
+			} else {
+				val alpha = dt / (EMA_TAU_S + dt)
+				smX += alpha * (px - smX)
+				smY += alpha * (py - smY)
+				smZ += alpha * (pz - smZ)
+			}
+			if (lagCount == VH_LAG) {
+				val dtSpan = max(activeT - lagT[lagWrite], 1e-3)
+				val vhX = (smX - lagX[lagWrite]) / dtSpan
+				val vhZ = (smZ - lagZ[lagWrite]) / dtSpan
+				spd = hypot(vhX, vhZ)
+				val invSpd = 1.0 / max(spd, 1e-6)
+				vwUx = vhX * invSpd
+				vwUz = vhZ * invSpd
+			} else {
+				spd = 0.0
+				vwUx = 0.0
+				vwUz = 0.0
+			}
+			lagT[lagWrite] = activeT
+			lagX[lagWrite] = smX
+			lagZ[lagWrite] = smZ
+			lagWrite = (lagWrite + 1) % VH_LAG
+			if (lagCount < VH_LAG) lagCount++
+
+			IkMath.quatToMat3(hqx, hqy, hqz, hqw, tmpR9, 0)
+			val hfxRaw = -tmpR9[2]
+			val hfzRaw = -tmpR9[8]
+			val fx: Double
+			val fz: Double
+			if (hypot(hfxRaw, hfzRaw) >= 0.25) {
+				fx = hfxRaw
+				fz = hfzRaw
+			} else if (-tmpR9[5] > 0.0) {
+				fx = -tmpR9[1]
+				fz = -tmpR9[7]
+			} else {
+				fx = tmpR9[1]
+				fz = tmpR9[7]
+			}
+			val hfNorm = max(hypot(fx, fz), 1e-12)
+			fwdX = fx / hfNorm
+			fwdZ = fz / hfNorm
+			val yawRad = atan2(fwdX, fwdZ)
+			wyDegS = if (isDiffValid && hasPrevYaw) {
+				abs(IkMath.wrapDeg((yawRad - prevYawRad) * RAD_TO_DEG)) / max(dt, 1e-4)
+			} else {
+				0.0
+			}
+			prevYawRad = yawRad
+			hasPrevYaw = true
+		}
+	}
+
 	companion object {
-		const val NUM_SLOTS = 7
+		const val NUM_SLOTS = SharedRawPoseRing.CORE_SLOTS
 		const val SLOT_HIP = IkDefaults.IMU_HIP
 		const val SLOT_WAIST = IkDefaults.IMU_WAIST
 		const val SLOT_CHEST = IkDefaults.IMU_CHEST
@@ -55,12 +158,10 @@ class SessionShiftDetector @JvmOverloads constructor(
 		const val SLOT_L_SH = IkDefaults.IMU_L_SHIN
 		const val SLOT_R_SH = IkDefaults.IMU_R_SHIN
 
-		const val CAP = 2048
-		const val MIN_DT_S = 0.019
+		const val CAP = SharedRawPoseRing.CAP
+		const val MIN_DT_S = SharedRawPoseRing.DEFAULT_MIN_DT_S
 		const val NOMINAL_DT_S = 0.020
-		const val GAP_DT_S = 0.10
-		const val MAX_AGE_MS = 100.0
-
+		const val GAP_DT_S = SharedRawPoseRing.GAP_DT_S
 		const val DEFAULT_SHIFT_THRESHOLD_DEG = 16.0
 		const val DEFAULT_WINDOW_HORIZON_S = 20.0
 
@@ -72,11 +173,8 @@ class SessionShiftDetector @JvmOverloads constructor(
 
 		private const val DEG_TO_RAD = PI / 180.0
 		private const val RAD_TO_DEG = 180.0 / PI
-
 		private const val EMA_TAU_S = 0.15
 		private const val VH_LAG = 8
-		private const val Y_STAND_CAP = 250
-		private const val Y_STAND_PCT = 0.88
 		private const val DT_HIST_CAP = 64
 
 		private const val WF_MIN_SPD = 0.38
@@ -115,6 +213,11 @@ class SessionShiftDetector @JvmOverloads constructor(
 		private const val MID_SESSION_LOC_THRESHOLD_DEG = 30.0
 		private const val MID_SESSION_LOC_GROSS_DEG = 45.0
 		private const val MID_SESSION_CONFIRM_MAX_AGE_S = 120.0
+
+		private const val FRAME_VALID = 1
+		private const val FRAME_DIFF_VALID = 2
+		private const val FRAME_IS_WF = 4
+		private const val FRAME_IS_LOCO = 8
 	}
 
 	@Volatile
@@ -155,7 +258,11 @@ class SessionShiftDetector @JvmOverloads constructor(
 	private var locHingeDeg: Double = 0.0
 	private var yrHingeDeg: Double = 0.0
 
-	// Active clock, decimation, and onset tracking
+	private var lastRing: SharedRawPoseRing? = boundRing
+	private var lastPosture: PostureAndStandingState? = null
+	private var lastProcessedSeq: Long = boundRing?.totalWritten ?: 0L
+	private var winStartSeq: Long = Long.MAX_VALUE
+	private var hasAcceptedAnyFrame: Boolean = false
 	private var hasLastAcceptedWall: Boolean = false
 	private var lastAcceptedWallSec: Double = 0.0
 	private var hasPrevFrame: Boolean = false
@@ -164,68 +271,37 @@ class SessionShiftDetector @JvmOverloads constructor(
 	private var tLocoS: Double = 0.0
 	private var locoConsecCount: Int = 0
 
-	// Causal HMD EMA, 8-sample velocity lag, yaw rate, and standing height baseline
-	private var phSmInitialized: Boolean = false
-	private var phSmX: Double = 0.0
-	private var phSmY: Double = 0.0
-	private var phSmZ: Double = 0.0
-	private var prevHmdYawRad: Double = 0.0
-
-	private val vhLagT = DoubleArray(VH_LAG)
-	private val vhLagX = DoubleArray(VH_LAG)
-	private val vhLagZ = DoubleArray(VH_LAG)
-	private var vhLagWrite: Int = 0
-	private var vhLagCount: Int = 0
-
-	private val yStandSamples = DoubleArray(Y_STAND_CAP)
-	private val yStandScratch = DoubleArray(Y_STAND_CAP)
-	private var yStandCount: Int = 0
-	private var yStand: Double = 0.0
-
+	// Compact per-ring-slot onset metadata indexed by sharedRing.ringIdx(seq) (18 KiB total)
+	private val bufActiveT = DoubleArray(CAP)
+	private val bufFrameFlags = ByteArray(CAP)
 	private val dtHist = DoubleArray(DT_HIST_CAP)
 	private val dtScratch = DoubleArray(DT_HIST_CAP)
 	private var dtHistWrite: Int = 0
 	private var dtHistCount: Int = 0
 
-	// Pre-allocated SoA ring buffer (CAP = 2048 frames)
-	private val bufActiveT = DoubleArray(CAP)
-	private val bufPhY = DoubleArray(CAP)
-	private val bufHmdWyDegS = DoubleArray(CAP)
-	private val bufHmdFwdX = DoubleArray(CAP)
-	private val bufHmdFwdZ = DoubleArray(CAP)
-	private val bufVwUx = DoubleArray(CAP)
-	private val bufVwUz = DoubleArray(CAP)
-	private val bufIsWf = BooleanArray(CAP)
-	private val bufIsLocoRaw = BooleanArray(CAP)
+	private val onlineHmd = HmdWalkState()
+	private val evalHmd = HmdWalkState()
+	private var evalDt: Double = NOMINAL_DT_S
 
-	private val bufTorFx = DoubleArray(CAP * 3)
-	private val bufTorFz = DoubleArray(CAP * 3)
-	private val bufSlotValid = BooleanArray(CAP * NUM_SLOTS)
-	private val bufSlotDiffValid = BooleanArray(CAP * NUM_SLOTS)
-	private val bufWLocX = DoubleArray(CAP * NUM_SLOTS)
-	private val bufWLocZ = DoubleArray(CAP * NUM_SLOTS)
-	private val bufWWorldX = DoubleArray(CAP * NUM_SLOTS)
-	private val bufWWorldZ = DoubleArray(CAP * NUM_SLOTS)
-	private val bufWMag = DoubleArray(CAP * NUM_SLOTS)
-
-	private var bufHead: Int = 0
-	private var bufCount: Int = 0
-
-	// Previous frame rotation state for finite-difference angular velocity
-	private val prevSlotValid = BooleanArray(NUM_SLOTS)
-	private val prevSlotR = DoubleArray(NUM_SLOTS * 9)
-	private val curSlotValid = BooleanArray(NUM_SLOTS)
-	private val curSlotR = DoubleArray(NUM_SLOTS * 9)
-	private val curHmdR = DoubleArray(9)
-
-	// Pre-allocated skeleton extraction & solver scratch arrays (zero heap allocations)
-	private val scratchHmdPos3 = FloatArray(3)
-	private val scratchHmdRot4 = FloatArray(4)
-	private val scratchBodyRots4 = FloatArray(NUM_SLOTS * 4)
-	private val scratchBodyAgesMs = FloatArray(NUM_SLOTS)
-	private val scratchBodyValid = BooleanArray(NUM_SLOTS)
+	// Zero-allocation evaluation scratch buffers
 	private val scratchAngDeg = DoubleArray(CAP)
+	private val tmpHmdR9 = DoubleArray(9)
+	private val tmpCurR9 = DoubleArray(9)
+	private val tmpPrevR9 = DoubleArray(9)
 	private val svdOut4 = DoubleArray(4)
+	private val scatterLoc = DoubleArray(NUM_SLOTS * 3)
+	private val cntLoc7 = IntArray(NUM_SLOTS)
+	private val scatterYr = DoubleArray(NUM_SLOTS * 3)
+	private val cntYr7 = IntArray(NUM_SLOTS)
+	private val scatterBilat = DoubleArray(6)
+
+	private var torFxOut: Double = 0.0
+	private var torFzOut: Double = 0.0
+	private var omegaWxOut: Double = 0.0
+	private var omegaWzOut: Double = 0.0
+	private var omegaMagOut: Double = 0.0
+	private var omegaLxOut: Double = 0.0
+	private var omegaLzOut: Double = 0.0
 	private var svdOutX: Double = 0.0
 	private var svdOutZ: Double = 0.0
 	private var svdOut2X: Double = 0.0
@@ -241,6 +317,27 @@ class SessionShiftDetector @JvmOverloads constructor(
 	}
 
 	@Synchronized
+	fun reset() = resetSession()
+
+	@Synchronized
+	fun onResetOrPause() = flushTransientWindow()
+
+	@Synchronized
+	fun onUnpauseTracking() = flushTransientWindow()
+
+	@Synchronized
+	fun onYawReset() = flushTransientWindow()
+
+	@Synchronized
+	fun onPlayspaceYawShift() = flushTransientWindow()
+
+	@Synchronized
+	fun onFullReset() = resetSession()
+
+	@Synchronized
+	fun onMountingReset() = resetSession()
+
+	@Synchronized
 	fun resetSession() {
 		shiftDetected = false
 		dismissed = false
@@ -249,52 +346,18 @@ class SessionShiftDetector @JvmOverloads constructor(
 		nextPeriodicEvalClockS = Double.POSITIVE_INFINITY
 		firstMidHitClockS = Double.NaN
 		firstMidHitSlot = -1
-		maxShiftDeg = 0.0
-		dominantCue = CUE_NONE
-		torWalkDeg = 0.0
-		interTorDeg = 0.0
-		locHingeDeg = 0.0
-		yrHingeDeg = 0.0
-
+		clearCueScores()
+		lastProcessedSeq = (boundRing ?: lastRing)?.totalWritten ?: 0L
+		winStartSeq = Long.MAX_VALUE
+		hasAcceptedAnyFrame = false
 		hasLastAcceptedWall = false
 		lastAcceptedWallSec = 0.0
 		activeClockS = 0.0
 		locoFound = false
 		tLocoS = 0.0
-
-		yStandCount = 0
-		yStand = 0.0
 		dtHistWrite = 0
 		dtHistCount = 0
-		bufHead = 0
-		bufCount = 0
-
 		flushTransientWindow()
-	}
-
-	@Synchronized
-	fun onUnpauseTracking() {
-		flushTransientWindow()
-	}
-
-	@Synchronized
-	fun onYawReset() {
-		flushTransientWindow()
-	}
-
-	@Synchronized
-	fun onPlayspaceYawShift() {
-		flushTransientWindow()
-	}
-
-	@Synchronized
-	fun onFullReset() {
-		resetSession()
-	}
-
-	@Synchronized
-	fun onMountingReset() {
-		resetSession()
 	}
 
 	@Synchronized
@@ -323,14 +386,19 @@ class SessionShiftDetector @JvmOverloads constructor(
 		windowHorizonS = windowHorizonS,
 	)
 
-	/**
-	 * Evaluates currently buffered frames (`[0 .. min(last, tLocoS + windowHorizonS)]`),
-	 * useful for short recordings that finish before `tLocoS + windowHorizonS`.
-	 */
+	/** Evaluates currently buffered frames (`[0 .. min(last, tLocoS + windowHorizonS)]`). */
+	@JvmOverloads
 	@Synchronized
-	fun evaluateWindowNow(): ShiftSnapshot {
+	fun evaluateWindowNow(
+		sharedRing: SharedRawPoseRing? = lastRing ?: boundRing,
+		posture: PostureAndStandingState? = lastPosture,
+	): ShiftSnapshot {
 		if (!dismissed && !shiftDetected && !autoEvaluated) {
-			evaluateWindowInternal()
+			if (sharedRing != null && posture != null) {
+				evaluateWindowInternal(sharedRing, posture, sharedRing.totalWritten)
+			} else {
+				clearCueScores()
+			}
 			evaluated = true
 			if (maxShiftDeg >= max(0.0, shiftThresholdDeg)) {
 				shiftDetected = true
@@ -341,498 +409,170 @@ class SessionShiftDetector @JvmOverloads constructor(
 	}
 
 	/**
-	 * Live skeleton ingestion called before `updateTransforms()`. Zero heap allocations.
+	 * Advances onset tracking and triggers Phase-1 (`1x`) and Phase-2 (`every 5.0 s`) shift checks
+	 * directly from [sharedRing] and [posture] on the pose thread. Zero heap allocations.
 	 */
 	@JvmOverloads
 	@Synchronized
-	fun ingestFromSkeleton(
-		skeleton: HumanSkeleton,
+	fun stepFromSharedRing(
+		sharedRing: SharedRawPoseRing,
+		posture: PostureAndStandingState,
 		nowNs: Long = System.nanoTime(),
-		hmdRecenterGuard: HmdRecenterGuard? = null,
 	) {
+		lastRing = sharedRing
+		lastPosture = posture
 		if (!enabled || shiftDetected || dismissed) return
 
-		val guard = hmdRecenterGuard ?: skeleton.ikHeadingManager.hmdRecenterGuard
-		val head = skeleton.headTracker
-		if (skeleton.getPauseTracking() ||
-			guard.isStabilizing ||
-			head == null ||
-			!head.status.sendData ||
-			!head.hasPosition ||
-			!head.hasRotation
-		) {
+		val curTotal = sharedRing.totalWritten
+		val minAllowed = max(sharedRing.oldestSeq(), sharedRing.shiftMinSeq)
+		if (curTotal < lastProcessedSeq) {
+			lastProcessedSeq = minAllowed
+			winStartSeq = Long.MAX_VALUE
+			hasAcceptedAnyFrame = false
 			flushTransientWindow()
-			return
 		}
-
-		val hmdAgeMs = if (head.lastDataTickNs > 0L) max(0.0, (nowNs - head.lastDataTickNs) * 1e-6) else 0.0
-		if (hmdAgeMs > MAX_AGE_MS) {
+		if (minAllowed > lastProcessedSeq) {
+			lastProcessedSeq = minAllowed
 			flushTransientWindow()
-			return
 		}
-
-		val nowSec = nowNs * 1e-9
-		// Early 50 Hz decimation check before reading boxed Quaternion/Vector3 getters
-		if (hasLastAcceptedWall) {
-			val rawDt = nowSec - lastAcceptedWallSec
-			if (rawDt >= -0.5 && rawDt < MIN_DT_S) {
-				return
-			}
+		if (winStartSeq != Long.MAX_VALUE && minAllowed > winStartSeq) {
+			winStartSeq = minAllowed
 		}
+		if (curTotal <= lastProcessedSeq) return
 
-		val hp = head.position
-		val hq = head.getRotation()
-		scratchHmdPos3[0] = hp.x
-		scratchHmdPos3[1] = hp.y
-		scratchHmdPos3[2] = hp.z
-		scratchHmdRot4[0] = hq.x
-		scratchHmdRot4[1] = hq.y
-		scratchHmdRot4[2] = hq.z
-		scratchHmdRot4[3] = hq.w
-
-		val liveHip = liveTracker(skeleton.hipTracker)
-		val liveWaist = liveTracker(skeleton.waistTracker)
-		val liveChest = liveTracker(skeleton.chestTracker)
-		val liveUpperChest = liveTracker(skeleton.upperChestTracker)
-		val pelvis = liveHip ?: liveWaist
-		val waist = liveWaist
-		val chest = liveChest ?: liveUpperChest
-		val hasSeparateWaist = (liveHip != null && liveWaist != null)
-
-		packSkeletonSlot(SLOT_HIP, pelvis, nowNs)
-		if (hasSeparateWaist) {
-			packSkeletonSlot(SLOT_WAIST, waist, nowNs)
-		} else {
-			markScratchSlotInvalid(SLOT_WAIST)
+		var seq = lastProcessedSeq
+		while (seq < curTotal) {
+			processSingleRingFrame(sharedRing, posture, seq)
+			seq++
+			if (shiftDetected || dismissed) break
 		}
-		packSkeletonSlot(SLOT_CHEST, chest, nowNs)
-		packSkeletonSlot(SLOT_L_TH, skeleton.leftUpperLegTracker, nowNs)
-		packSkeletonSlot(SLOT_R_TH, skeleton.rightUpperLegTracker, nowNs)
-		packSkeletonSlot(SLOT_L_SH, skeleton.leftLowerLegTracker, nowNs)
-		packSkeletonSlot(SLOT_R_SH, skeleton.rightLowerLegTracker, nowNs)
-
-		stepSampleInternal(
-			nowSec = nowSec,
-			hmdPos3 = scratchHmdPos3,
-			hmdRot4 = scratchHmdRot4,
-			hmdValid = true,
-			bodyRots4 = scratchBodyRots4,
-			bodyValid = scratchBodyValid,
-			hasWaist = hasSeparateWaist,
-			hmdAgeMs = hmdAgeMs,
-			bodyAgesMs = scratchBodyAgesMs,
-			pauseTracking = false,
-			hmdStabilizing = false,
-		)
-	}
-
-	/**
-	 * Direct zero-allocation sample ingestion for offline replay and deterministic tests.
-	 */
-	@JvmOverloads
-	@Synchronized
-	fun ingestSample(
-		nowSec: Double,
-		hmdPos3: FloatArray,
-		hmdRot4: FloatArray,
-		hmdValid: Boolean,
-		bodyRots4: FloatArray,
-		bodyValid: BooleanArray,
-		hasWaist: Boolean = bodyValid.size > SLOT_WAIST && bodyValid[SLOT_WAIST],
-		hmdAgeMs: Double = 0.0,
-		bodyAgesMs: FloatArray? = null,
-		pauseTracking: Boolean = false,
-		hmdStabilizing: Boolean = false,
-	) {
-		if (!enabled || shiftDetected || dismissed) return
-		stepSampleInternal(
-			nowSec = nowSec,
-			hmdPos3 = hmdPos3,
-			hmdRot4 = hmdRot4,
-			hmdValid = hmdValid,
-			bodyRots4 = bodyRots4,
-			bodyValid = bodyValid,
-			hasWaist = hasWaist,
-			hmdAgeMs = hmdAgeMs,
-			bodyAgesMs = bodyAgesMs,
-			pauseTracking = pauseTracking,
-			hmdStabilizing = hmdStabilizing,
-		)
-	}
-
-	private inline fun liveTracker(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
-
-	private fun packSkeletonSlot(slot: Int, tr: Tracker?, nowNs: Long) {
-		if (tr == null ||
-			!tr.status.sendData ||
-			!tr.hasRotation ||
-			tr.needReset ||
-			IkDefaults.isExternal6DofOptical(tr) ||
-			!IkDefaults.isPhysicalBodyImuBase(tr) ||
-			!tr.accelPolarityTrusted
-		) {
-			markScratchSlotInvalid(slot)
-			return
-		}
-		val ageMs = if (tr.lastDataTickNs > 0L) max(0.0, (nowNs - tr.lastDataTickNs) * 1e-6) else 0.0
-		if (ageMs > MAX_AGE_MS) {
-			markScratchSlotInvalid(slot)
-			return
-		}
-		val q = tr.getPhysicsRotation()
-		val off = slot * 4
-		scratchBodyRots4[off + 0] = q.x
-		scratchBodyRots4[off + 1] = q.y
-		scratchBodyRots4[off + 2] = q.z
-		scratchBodyRots4[off + 3] = q.w
-		scratchBodyAgesMs[slot] = ageMs.toFloat()
-		scratchBodyValid[slot] = true
-	}
-
-	private fun markScratchSlotInvalid(slot: Int) {
-		scratchBodyValid[slot] = false
-		scratchBodyAgesMs[slot] = 1e9f
-		val off = slot * 4
-		scratchBodyRots4[off + 0] = 0f
-		scratchBodyRots4[off + 1] = 0f
-		scratchBodyRots4[off + 2] = 0f
-		scratchBodyRots4[off + 3] = 1f
+		lastProcessedSeq = curTotal
 	}
 
 	private fun flushTransientWindow() {
 		hasPrevFrame = false
-		phSmInitialized = false
-		vhLagWrite = 0
-		vhLagCount = 0
+		onlineHmd.reset()
 		locoConsecCount = 0
-		prevSlotValid.fill(false)
 	}
 
-	private fun stepSampleInternal(
-		nowSec: Double,
-		hmdPos3: FloatArray,
-		hmdRot4: FloatArray,
-		hmdValid: Boolean,
-		bodyRots4: FloatArray,
-		bodyValid: BooleanArray,
-		hasWaist: Boolean,
-		hmdAgeMs: Double,
-		bodyAgesMs: FloatArray?,
-		pauseTracking: Boolean,
-		hmdStabilizing: Boolean,
-	) {
-		if (!nowSec.isFinite() ||
-			pauseTracking ||
-			hmdStabilizing ||
-			!hmdValid ||
-			!hmdAgeMs.isFinite() ||
-			hmdAgeMs > MAX_AGE_MS ||
-			hmdPos3.size < 3 ||
-			hmdRot4.size < 4
-		) {
+	private fun clearCueScores() {
+		torWalkDeg = 0.0
+		interTorDeg = 0.0
+		locHingeDeg = 0.0
+		yrHingeDeg = 0.0
+		maxShiftDeg = 0.0
+		dominantCue = CUE_NONE
+	}
+
+	private fun processSingleRingFrame(ring: SharedRawPoseRing, posture: PostureAndStandingState, seq: Long) {
+		val idx = ring.ringIdx(seq)
+		val f = ring.flags[idx].toInt()
+		if ((f and SharedRawPoseRing.FLAG_HMD_VALID.toInt()) == 0) {
+			bufFrameFlags[idx] = 0
 			flushTransientWindow()
 			return
 		}
 
-		val px = hmdPos3[0].toDouble()
-		val py = hmdPos3[1].toDouble()
-		val pz = hmdPos3[2].toDouble()
-		val hqx = hmdRot4[0].toDouble()
-		val hqy = hmdRot4[1].toDouble()
-		val hqz = hmdRot4[2].toDouble()
-		val hqw = hmdRot4[3].toDouble()
-		if (!px.isFinite() ||
+		val nowSec = ring.tSec[idx]
+		val pOff = idx * 3
+		val px = ring.ph[pOff].toDouble()
+		val py = ring.ph[pOff + 1].toDouble()
+		val pz = ring.ph[pOff + 2].toDouble()
+		val qOff = idx * 4
+		val hqx = ring.hmdRot[qOff].toDouble()
+		val hqy = ring.hmdRot[qOff + 1].toDouble()
+		val hqz = ring.hmdRot[qOff + 2].toDouble()
+		val hqw = ring.hmdRot[qOff + 3].toDouble()
+		if (!nowSec.isFinite() ||
+			!px.isFinite() ||
 			!py.isFinite() ||
 			!pz.isFinite() ||
 			!hqx.isFinite() ||
 			!hqy.isFinite() ||
 			!hqz.isFinite() ||
-			!hqw.isFinite()
+			!hqw.isFinite() ||
+			(hqx * hqx + hqy * hqy + hqz * hqz + hqw * hqw) <= 1e-8
 		) {
-			flushTransientWindow()
-			return
-		}
-		val hqNorm2 = hqx * hqx + hqy * hqy + hqz * hqz + hqw * hqw
-		if (hqNorm2 <= 1e-8) {
+			bufFrameFlags[idx] = 0
 			flushTransientWindow()
 			return
 		}
 
-		// Decimate incoming ticks to ~50 Hz (minDtS = 0.019) and isolate gaps > 0.10 s
-		var isGapOrFlush = !hasPrevFrame
+		val flagGap = (f and SharedRawPoseRing.FLAG_GAP_BEFORE.toInt()) != 0
+		val isDiffValid: Boolean
 		val dt: Double
-		if (!hasLastAcceptedWall) {
-			hasLastAcceptedWall = true
-			lastAcceptedWallSec = nowSec
+		if (!hasLastAcceptedWall || !hasPrevFrame || flagGap) {
+			flushTransientWindow()
 			dt = NOMINAL_DT_S
-			isGapOrFlush = true
+			isDiffValid = false
 		} else {
 			val rawDt = nowSec - lastAcceptedWallSec
-			if (rawDt < -0.5) {
+			if (rawDt < -0.5 || rawDt > GAP_DT_S || rawDt <= 1e-6) {
 				flushTransientWindow()
-				lastAcceptedWallSec = nowSec
 				dt = NOMINAL_DT_S
-				isGapOrFlush = true
-			} else if (rawDt < MIN_DT_S) {
-				return
-			} else if (rawDt > GAP_DT_S) {
-				flushTransientWindow()
-				lastAcceptedWallSec = nowSec
-				dt = NOMINAL_DT_S
-				isGapOrFlush = true
+				isDiffValid = false
 			} else {
-				lastAcceptedWallSec = nowSec
-				if (!hasPrevFrame) {
-					dt = NOMINAL_DT_S
-					isGapOrFlush = true
-				} else {
-					dt = rawDt
-				}
+				dt = rawDt
+				isDiffValid = true
 			}
 		}
+		hasLastAcceptedWall = true
+		lastAcceptedWallSec = nowSec
 
-		val isDiffValid = !isGapOrFlush
-		if (bufCount == 0 && !hasPrevFrame) {
+		if (!hasAcceptedAnyFrame) {
+			hasAcceptedAnyFrame = true
 			activeClockS = 0.0
-		} else if (isDiffValid) {
-			activeClockS += dt
+			winStartSeq = seq
 		} else {
-			activeClockS += NOMINAL_DT_S
+			activeClockS += if (isDiffValid) dt else NOMINAL_DT_S
 		}
-
 		if (isDiffValid) {
 			dtHist[dtHistWrite] = dt
 			dtHistWrite = (dtHistWrite + 1) % DT_HIST_CAP
 			if (dtHistCount < DT_HIST_CAP) dtHistCount++
 		}
 
-		// Causal HMD EMA & 8-sample (~0.16 s) horizontal velocity
-		if (!phSmInitialized) {
-			phSmX = px
-			phSmY = py
-			phSmZ = pz
-			phSmInitialized = true
-		} else {
-			val alpha = dt / (EMA_TAU_S + dt)
-			phSmX += alpha * (px - phSmX)
-			phSmY += alpha * (py - phSmY)
-			phSmZ += alpha * (pz - phSmZ)
-		}
-
-		var vwUx = 0.0
-		var vwUz = 0.0
-		var spd = 0.0
-		if (vhLagCount == VH_LAG) {
-			val dtSpan = max(activeClockS - vhLagT[vhLagWrite], 1e-3)
-			val vhX = (phSmX - vhLagX[vhLagWrite]) / dtSpan
-			val vhZ = (phSmZ - vhLagZ[vhLagWrite]) / dtSpan
-			spd = hypot(vhX, vhZ)
-			val invSpd = 1.0 / max(spd, 1e-6)
-			vwUx = vhX * invSpd
-			vwUz = vhZ * invSpd
-		}
-		vhLagT[vhLagWrite] = activeClockS
-		vhLagX[vhLagWrite] = phSmX
-		vhLagZ[vhLagWrite] = phSmZ
-		vhLagWrite = (vhLagWrite + 1) % VH_LAG
-		if (vhLagCount < VH_LAG) vhLagCount++
-
-		// HMD forward (-Rh[:, 2]_{xz}) and yaw rate
-		IkMath.quatToMat3(hqx, hqy, hqz, hqw, curHmdR, 0)
-		val hfxRaw = -curHmdR[2]
-		val hfzRaw = -curHmdR[8]
-		val hn = hypot(hfxRaw, hfzRaw)
-		val fx: Double
-		val fz: Double
-		if (hn >= 0.25) {
-			fx = hfxRaw
-			fz = hfzRaw
-		} else if (-curHmdR[5] > 0.0) {
-			fx = -curHmdR[1]
-			fz = -curHmdR[7]
-		} else {
-			fx = curHmdR[1]
-			fz = curHmdR[7]
-		}
-		val hfNorm = max(hypot(fx, fz), 1e-12)
-		val hmdFwdX = fx / hfNorm
-		val hmdFwdZ = fz / hfNorm
-		val hmdYawRad = atan2(hmdFwdX, hmdFwdZ)
-		val hmdWyDegS = if (isDiffValid) {
-			abs(IkMath.wrapDeg((hmdYawRad - prevHmdYawRad) * RAD_TO_DEG)) / max(dt, 1e-4)
-		} else {
-			0.0
-		}
-		prevHmdYawRad = hmdYawRad
-
-		// Early standing baseline yStand (88th percentile over first 250 frames)
-		if (yStandCount < Y_STAND_CAP) {
-			yStandSamples[yStandCount++] = py
-			yStand = computePercentile88(yStandSamples, yStandCount)
-		}
-
-		val isWf = (spd >= WF_MIN_SPD) &&
-			((vwUx * hmdFwdX + vwUz * hmdFwdZ) > WF_MIN_DOT) &&
-			(hmdWyDegS < WF_MAX_HMD_WY_DEG_S)
-		val isBend = ((yStand - py) >= BEND_MIN_DROP_M) && (hmdWyDegS < BEND_MAX_HMD_WY_DEG_S)
-		val isLoco = isWf || isBend
-
-		// Append frame to pre-allocated SoA ring buffer
-		val writeSlot: Int
-		if (bufCount == CAP) {
-			writeSlot = bufHead
-			bufHead = (bufHead + 1) % CAP
-		} else {
-			writeSlot = (bufHead + bufCount) % CAP
-			bufCount += 1
-		}
-
-		bufActiveT[writeSlot] = activeClockS
-		bufPhY[writeSlot] = py
-		bufHmdWyDegS[writeSlot] = hmdWyDegS
-		bufHmdFwdX[writeSlot] = hmdFwdX
-		bufHmdFwdZ[writeSlot] = hmdFwdZ
-		bufVwUx[writeSlot] = vwUx
-		bufVwUz[writeSlot] = vwUz
-		bufIsWf[writeSlot] = isWf
-		bufIsLocoRaw[writeSlot] = isLoco
-
-		val invTwoDt = if (isDiffValid) 0.5 / max(dt, 1e-4) else 0.0
-		val torOff = writeSlot * 3
-		val slotBase = writeSlot * NUM_SLOTS
-
-		for (k in 0 until NUM_SLOTS) {
-			val qOff = k * 4
-			val ageOk = bodyAgesMs == null ||
-				(k < bodyAgesMs.size && bodyAgesMs[k].isFinite() && bodyAgesMs[k] <= MAX_AGE_MS)
-			var ok = !(k == SLOT_WAIST && !hasWaist) &&
-				k < bodyValid.size &&
-				bodyValid[k] &&
-				(qOff + 3 < bodyRots4.size) &&
-				ageOk
-
-			var qx = 0.0
-			var qy = 0.0
-			var qz = 0.0
-			var qw = 1.0
-			if (ok) {
-				qx = bodyRots4[qOff + 0].toDouble()
-				qy = bodyRots4[qOff + 1].toDouble()
-				qz = bodyRots4[qOff + 2].toDouble()
-				qw = bodyRots4[qOff + 3].toDouble()
-				if (!qx.isFinite() ||
-					!qy.isFinite() ||
-					!qz.isFinite() ||
-					!qw.isFinite() ||
-					(qx * qx + qy * qy + qz * qz + qw * qw) <= 1e-8
-				) {
-					ok = false
-				}
-			}
-
-			curSlotValid[k] = ok
-			val outIdx = slotBase + k
-			bufSlotValid[outIdx] = ok
-
-			if (!ok) {
-				bufSlotDiffValid[outIdx] = false
-				bufWLocX[outIdx] = 0.0
-				bufWLocZ[outIdx] = 0.0
-				bufWWorldX[outIdx] = 0.0
-				bufWWorldZ[outIdx] = 0.0
-				bufWMag[outIdx] = 0.0
-				if (k < 3) {
-					bufTorFx[torOff + k] = 0.0
-					bufTorFz[torOff + k] = 0.0
-				}
-				continue
-			}
-
-			val rOff = k * 9
-			IkMath.quatToMat3(qx, qy, qz, qw, curSlotR, rOff)
-			if (k < 3) {
-				val fx = -curSlotR[rOff + 2]
-				val fz = -curSlotR[rOff + 8]
-				val fn = max(hypot(fx, fz), 1e-6)
-				bufTorFx[torOff + k] = fx / fn
-				bufTorFz[torOff + k] = fz / fn
-			}
-
-			val diffOk = isDiffValid && prevSlotValid[k]
-			bufSlotDiffValid[outIdx] = diffOk
-			if (diffOk) {
-				// dR = R_t * R_{t-1}^T skew-symmetric extraction -> w_world & w_loc = R_t^T * w_world
-				val r00 = curSlotR[rOff + 0]
-				val r01 = curSlotR[rOff + 1]
-				val r02 = curSlotR[rOff + 2]
-				val r10 = curSlotR[rOff + 3]
-				val r11 = curSlotR[rOff + 4]
-				val r12 = curSlotR[rOff + 5]
-				val r20 = curSlotR[rOff + 6]
-				val r21 = curSlotR[rOff + 7]
-				val r22 = curSlotR[rOff + 8]
-
-				val p00 = prevSlotR[rOff + 0]
-				val p01 = prevSlotR[rOff + 1]
-				val p02 = prevSlotR[rOff + 2]
-				val p10 = prevSlotR[rOff + 3]
-				val p11 = prevSlotR[rOff + 4]
-				val p12 = prevSlotR[rOff + 5]
-				val p20 = prevSlotR[rOff + 6]
-				val p21 = prevSlotR[rOff + 7]
-				val p22 = prevSlotR[rOff + 8]
-
-				val dR21 = r20 * p10 + r21 * p11 + r22 * p12
-				val dR12 = r10 * p20 + r11 * p21 + r12 * p22
-				val dR02 = r00 * p20 + r01 * p21 + r02 * p22
-				val dR20 = r20 * p00 + r21 * p01 + r22 * p02
-				val dR10 = r10 * p00 + r11 * p01 + r12 * p02
-				val dR01 = r00 * p10 + r01 * p11 + r02 * p12
-
-				val wx = (dR21 - dR12) * invTwoDt
-				val wy = (dR02 - dR20) * invTwoDt
-				val wz = (dR10 - dR01) * invTwoDt
-
-				bufWWorldX[outIdx] = wx
-				bufWWorldZ[outIdx] = wz
-				bufWMag[outIdx] = hypot(wx, wz)
-				bufWLocX[outIdx] = r00 * wx + r10 * wy + r20 * wz
-				bufWLocZ[outIdx] = r02 * wx + r12 * wy + r22 * wz
-			} else {
-				bufWWorldX[outIdx] = 0.0
-				bufWWorldZ[outIdx] = 0.0
-				bufWMag[outIdx] = 0.0
-				bufWLocX[outIdx] = 0.0
-				bufWLocZ[outIdx] = 0.0
-			}
-		}
-
-		System.arraycopy(curSlotValid, 0, prevSlotValid, 0, NUM_SLOTS)
-		System.arraycopy(curSlotR, 0, prevSlotR, 0, NUM_SLOTS * 9)
+		onlineHmd.step(activeClockS, dt, isDiffValid, px, py, pz, hqx, hqy, hqz, hqw, tmpHmdR9)
 		hasPrevFrame = true
 
-		// Causal locomotion/bend onset t_loco
+		val yStandOk = posture.yStandValid && posture.yStandM.isFinite()
+		val isWf = (onlineHmd.spd >= WF_MIN_SPD) &&
+			((onlineHmd.vwUx * onlineHmd.fwdX + onlineHmd.vwUz * onlineHmd.fwdZ) > WF_MIN_DOT) &&
+			(onlineHmd.wyDegS < WF_MAX_HMD_WY_DEG_S)
+		val isBend = yStandOk &&
+			((posture.yStandM - py) >= BEND_MIN_DROP_M) &&
+			(onlineHmd.wyDegS < BEND_MAX_HMD_WY_DEG_S)
+		val isLoco = isWf || isBend
+
+		var frameFlags = FRAME_VALID
+		if (isDiffValid) frameFlags = frameFlags or FRAME_DIFF_VALID
+		if (isWf) frameFlags = frameFlags or FRAME_IS_WF
+		if (isLoco) frameFlags = frameFlags or FRAME_IS_LOCO
+		bufActiveT[idx] = activeClockS
+		bufFrameFlags[idx] = frameFlags.toByte()
+
 		locoConsecCount = min(CAP, locoConsecCount + 1)
 		if (!locoFound) {
-			val dtMed = computeDtMedian()
-			val kW = max(5, (LOCO_WIN_S / max(dtMed, 1e-4)).roundToInt()).coerceAtMost(CAP)
-			if (locoConsecCount >= kW && bufCount >= kW) {
+			val floorSeq = max(ring.oldestSeq(), max(ring.shiftMinSeq, winStartSeq))
+			val availCount = (seq - floorSeq + 1L).coerceAtMost(CAP.toLong()).toInt()
+			val kW = max(5, (LOCO_WIN_S / max(computeDtMedian(), 1e-4)).roundToInt()).coerceAtMost(CAP)
+			if (locoConsecCount >= kW && availCount >= kW) {
 				var locoHits = 0
-				val startRel = bufCount - kW
-				for (i in startRel until bufCount) {
-					val idx = (bufHead + i) % CAP
-					if (bufIsLocoRaw[idx]) locoHits++
+				val onsetSeq = seq - kW + 1L
+				var s = onsetSeq
+				while (s <= seq) {
+					if ((bufFrameFlags[ring.ringIdx(s)].toInt() and FRAME_IS_LOCO) != 0) locoHits++
+					s++
 				}
 				if (locoHits >= (LOCO_MIN_FRAC * kW).toInt()) {
 					locoFound = true
-					val onsetIdx = (bufHead + startRel) % CAP
-					tLocoS = bufActiveT[onsetIdx]
+					tLocoS = bufActiveT[ring.ringIdx(onsetSeq)]
 				}
 			}
 		}
 
 		if (locoFound && !autoEvaluated && activeClockS >= tLocoS + windowHorizonS - 1e-9) {
-			evaluateWindowInternal()
+			evaluateWindowInternal(ring, posture, seq + 1L)
 			evaluated = true
 			autoEvaluated = true
 			if (!dismissed && maxShiftDeg >= max(0.0, shiftThresholdDeg)) {
@@ -844,49 +584,288 @@ class SessionShiftDetector @JvmOverloads constructor(
 			}
 		} else if (autoEvaluated && !shiftDetected && !dismissed && activeClockS >= nextPeriodicEvalClockS - 1e-9) {
 			nextPeriodicEvalClockS = activeClockS + PERIODIC_EVAL_INTERVAL_S
-			evaluateMidSessionLocHingeInternal()
+			evaluateMidSessionLocHingeInternal(ring, posture, seq + 1L)
 		}
 	}
 
-	/**
-	 * Phase 2 mid-session sliding monitor using strictly yaw-drift-invariant Cue 3 (`loc_hinge`,
-	 * `w_loc = R_adj^T * w_world`) on leg trackers (`L_TH..R_SH`) during upright straight forward
-	 * walking (`isWf && yStand - phY < 0.15 m`). Excludes low-HMD bends/sitting/lying and torso
-	 * gait roll to hold `0 / 28` corpus false alarms while catching short mid-session leg strap
-	 * spins (`>= 12` frames, `ratio >= 10.0`, `>= 45 deg` gross or disjoint `>= 20 s` `>= 30 deg`).
-	 * Zero heap allocations.
-	 */
-	private fun evaluateMidSessionLocHingeInternal() {
-		if (bufCount <= 0) return
+	private fun evaluateWindowInternal(ring: SharedRawPoseRing, posture: PostureAndStandingState, curEndSeq: Long) {
+		if (!hasAcceptedAnyFrame || winStartSeq == Long.MAX_VALUE) {
+			clearCueScores()
+			return
+		}
+		val evalStart = max(ring.oldestSeq(), max(ring.shiftMinSeq, winStartSeq))
+		val tLim = if (locoFound) tLocoS + windowHorizonS + 1e-9 else Double.POSITIVE_INFINITY
+		var evalEnd = evalStart
+		var validCount = 0
+		var wfTotal = 0
+		var s = evalStart
+		while (s < curEndSeq) {
+			val idx = ring.ringIdx(s)
+			val ff = bufFrameFlags[idx].toInt()
+			if ((ff and FRAME_VALID) != 0) {
+				if (bufActiveT[idx] > tLim) break
+				validCount++
+				if ((ff and FRAME_IS_WF) != 0) wfTotal++
+			}
+			s++
+			evalEnd = s
+		}
+		if (validCount <= 0 || evalEnd <= evalStart) {
+			clearCueScores()
+			return
+		}
+
+		torWalkDeg = if (wfTotal >= CUE1_MIN_WF_FRAMES) evalCue1TorWalk(ring, evalStart, evalEnd) else 0.0
+		interTorDeg = max(
+			evalInterTorsoPair(ring, evalStart, evalEnd, SLOT_HIP, SLOT_CHEST),
+			max(
+				evalInterTorsoPair(ring, evalStart, evalEnd, SLOT_WAIST, SLOT_CHEST),
+				evalInterTorsoPair(ring, evalStart, evalEnd, SLOT_HIP, SLOT_WAIST),
+			),
+		)
+		evalCue3And4Hinges(ring, posture, evalStart, evalEnd)
+
+		var bestDeg = torWalkDeg
+		var bestCue = CUE_TOR_WALK
+		if (interTorDeg > bestDeg) {
+			bestDeg = interTorDeg
+			bestCue = CUE_INTER_TOR
+		}
+		if (locHingeDeg > bestDeg) {
+			bestDeg = locHingeDeg
+			bestCue = CUE_LOC_HINGE
+		}
+		if (yrHingeDeg > bestDeg) {
+			bestDeg = yrHingeDeg
+			bestCue = CUE_YR_HINGE
+		}
+		maxShiftDeg = bestDeg
+		dominantCue = if (bestDeg > 0.0) bestCue else CUE_NONE
+	}
+
+	private fun evalCue1TorWalk(ring: SharedRawPoseRing, evalStart: Long, evalEnd: Long): Double {
+		var maxTorWalk = 0.0
+		for (k in 0..2) {
+			evalHmd.reset()
+			var cnt = 0
+			var s = evalStart
+			while (s < evalEnd) {
+				val idx = ring.ringIdx(s)
+				if (stepEvalHmd(ring, s, evalStart) &&
+					evalHmd.lagCount == VH_LAG &&
+					(bufFrameFlags[idx].toInt() and FRAME_IS_WF) != 0 &&
+					isSlotValid(ring, idx, k)
+				) {
+					computeTorsoFwd(ring, idx, k)
+					val fx = torFxOut
+					val fz = torFzOut
+					val vx = evalHmd.vwUx
+					val vz = evalHmd.vwUz
+					scratchAngDeg[cnt++] = atan2(fx * vz - fz * vx, fx * vx + fz * vz) * RAD_TO_DEG
+				}
+				s++
+			}
+			if (cnt >= CUE1_MIN_WF_FRAMES) {
+				maxTorWalk = max(maxTorWalk, abs(circMedDeg(scratchAngDeg, cnt)))
+			}
+		}
+		return maxTorWalk
+	}
+
+	private fun evalInterTorsoPair(ring: SharedRawPoseRing, evalStart: Long, evalEnd: Long, slotA: Int, slotB: Int): Double {
+		var cnt = 0
+		var s = evalStart
+		while (s < evalEnd) {
+			val idx = ring.ringIdx(s)
+			if ((bufFrameFlags[idx].toInt() and FRAME_VALID) != 0 &&
+				isSlotValid(ring, idx, slotA) &&
+				isSlotValid(ring, idx, slotB)
+			) {
+				computeTorsoFwd(ring, idx, slotA)
+				val fax = torFxOut
+				val faz = torFzOut
+				computeTorsoFwd(ring, idx, slotB)
+				val fbx = torFxOut
+				val fbz = torFzOut
+				scratchAngDeg[cnt++] = atan2(fax * fbz - faz * fbx, fax * fbx + faz * fbz) * RAD_TO_DEG
+			}
+			s++
+		}
+		return if (cnt > 0) abs(circMedDeg(scratchAngDeg, cnt)) else 0.0
+	}
+
+	private fun evalCue3And4Hinges(
+		ring: SharedRawPoseRing,
+		posture: PostureAndStandingState,
+		evalStart: Long,
+		evalEnd: Long,
+	) {
+		scatterLoc.fill(0.0)
+		cntLoc7.fill(0)
+		scatterYr.fill(0.0)
+		cntYr7.fill(0)
+		scatterBilat.fill(0.0)
+		var cntBilat = 0
+
+		val yStandOk = posture.yStandValid && posture.yStandM.isFinite()
+		val yStand = if (yStandOk) posture.yStandM else 0.0
+
+		evalHmd.reset()
+		var s = evalStart
+		while (s < evalEnd) {
+			val idx = ring.ringIdx(s)
+			if (!stepEvalHmd(ring, s, evalStart) || s <= evalStart || (bufFrameFlags[idx].toInt() and FRAME_DIFF_VALID) == 0) {
+				s++
+				continue
+			}
+			val prevIdx = ring.ringIdx(s - 1L)
+			if ((bufFrameFlags[prevIdx].toInt() and FRAME_VALID) == 0) {
+				s++
+				continue
+			}
+
+			val isWf = (bufFrameFlags[idx].toInt() and FRAME_IS_WF) != 0
+			val py = ring.ph[idx * 3 + 1].toDouble()
+			val isBend = yStandOk && ((yStand - py) >= BEND_MIN_DROP_M) && (evalHmd.wyDegS < BEND_MAX_HMD_WY_DEG_S)
+			val isLoco = isWf || isBend
+			if (!isLoco) {
+				s++
+				continue
+			}
+
+			val invTwoDt = 0.5 / max(evalDt, 1e-4)
+			val vwReady = evalHmd.lagCount == VH_LAG
+			var hasLSh = false
+			var wLx = 0.0
+			var wLz = 0.0
+			var wmL = 0.0
+
+			for (k in 0 until NUM_SLOTS) {
+				if (!isSlotValid(ring, idx, k) || !isSlotValid(ring, prevIdx, k)) continue
+				computeOmegaAtFrame(ring, idx, prevIdx, k, invTwoDt)
+				val wx = omegaWxOut
+				val wz = omegaWzOut
+				val wm = omegaMagOut
+
+				val wThrLoc = if (k >= 5) {
+					CUE3_W_SHIN
+				} else if (k >= 3) {
+					CUE3_W_THIGH
+				} else {
+					CUE3_W_TORSO
+				}
+				if ((if (k >= 3) isLoco else isBend) && wm >= wThrLoc) {
+					accumScatter(scatterLoc, k * 3, wm, omegaLxOut, omegaLzOut)
+					cntLoc7[k]++
+				}
+
+				if ((k == SLOT_L_SH || k == SLOT_R_SH) && isWf && vwReady && wm >= CUE4_SHIN_W_MIN) {
+					val fx = evalHmd.vwUx
+					val fz = evalHmd.vwUz
+					accumScatter(scatterYr, k * 3, wm, -wx * fz + wz * fx, wx * fx + wz * fz)
+					cntYr7[k]++
+				} else if (k < 3 && isBend && wm >= CUE4_TORSO_W_MIN) {
+					val fx = evalHmd.fwdX
+					val fz = evalHmd.fwdZ
+					accumScatter(scatterYr, k * 3, wm, -wx * fz + wz * fx, wx * fx + wz * fz)
+					cntYr7[k]++
+				}
+
+				if (k == SLOT_L_SH && isWf && vwReady && wm >= CUE4_BILAT_W_MIN) {
+					hasLSh = true
+					wLx = wx
+					wLz = wz
+					wmL = wm
+				} else if (k == SLOT_R_SH && isWf && vwReady && hasLSh && wm >= CUE4_BILAT_W_MIN) {
+					val fx = evalHmd.vwUx
+					val fz = evalHmd.vwUz
+					accumScatter(scatterBilat, 0, wmL, -wLx * fz + wLz * fx, wLx * fx + wLz * fz)
+					accumScatter(scatterBilat, 3, wm, -wx * fz + wz * fx, wx * fx + wz * fz)
+					cntBilat++
+				}
+			}
+			s++
+		}
+
+		var maxLocHinge = 0.0
+		var maxYrHinge = 0.0
+		for (k in 0 until NUM_SLOTS) {
+			val off = k * 3
+			if (cntLoc7[k] >= CUE3_MIN_FRAMES &&
+				solve2x2MajorAxis(scatterLoc[off], scatterLoc[off + 1], scatterLoc[off + 2], CUE3_MIN_RATIO, primary = true)
+			) {
+				maxLocHinge = max(maxLocHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
+			}
+			if ((k == SLOT_L_SH || k == SLOT_R_SH) &&
+				cntYr7[k] >= CUE4_SHIN_MIN_FRAMES &&
+				solve2x2MajorAxis(scatterYr[off], scatterYr[off + 1], scatterYr[off + 2], CUE4_SHIN_MIN_RATIO, primary = true)
+			) {
+				maxYrHinge = max(maxYrHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
+			} else if (k < 3 &&
+				cntYr7[k] >= CUE4_TORSO_MIN_FRAMES &&
+				solve2x2MajorAxis(scatterYr[off], scatterYr[off + 1], scatterYr[off + 2], CUE4_TORSO_MIN_RATIO, primary = true)
+			) {
+				maxYrHinge = max(maxYrHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
+			}
+		}
+		if (cntBilat >= CUE4_BILAT_MIN_FRAMES &&
+			solve2x2MajorAxis(scatterBilat[0], scatterBilat[1], scatterBilat[2], CUE4_BILAT_MIN_RATIO, primary = true) &&
+			solve2x2MajorAxis(scatterBilat[3], scatterBilat[4], scatterBilat[5], CUE4_BILAT_MIN_RATIO, primary = false)
+		) {
+			maxYrHinge = max(maxYrHinge, CUE4_BILAT_SCALE * axialDeg(svdOutX, svdOutZ, svdOut2X, svdOut2Z))
+		}
+		locHingeDeg = maxLocHinge
+		yrHingeDeg = maxYrHinge
+	}
+
+	/** Phase 2 sliding monitor: upright forward-walk `loc_hinge` on legs (`L_TH..R_SH`). */
+	private fun evaluateMidSessionLocHingeInternal(ring: SharedRawPoseRing, posture: PostureAndStandingState, curEndSeq: Long) {
+		if (!posture.yStandValid || !posture.yStandM.isFinite() || !hasAcceptedAnyFrame || winStartSeq == Long.MAX_VALUE) return
+		val evalStart = max(ring.oldestSeq(), max(ring.shiftMinSeq, winStartSeq))
+		if (evalStart + 1L >= curEndSeq) return
+
+		val yStand = posture.yStandM
 		val tMin = activeClockS - windowHorizonS - 1e-9
+		val reqFlags = FRAME_VALID or FRAME_DIFF_VALID or FRAME_IS_WF
 		var bestMid = 0.0
 		var bestMidSlot = -1
 		var bestGross = 0.0
 		var anyMidQualified = false
+
 		for (k in SLOT_L_TH..SLOT_R_SH) {
 			var sxxLoc = 0.0
 			var sxzLoc = 0.0
 			var szzLoc = 0.0
 			var cntLoc = 0
-
-			for (i in 0 until bufCount) {
-				val idx = (bufHead + i) % CAP
-				if (bufActiveT[idx] < tMin) continue
-				if (!bufIsWf[idx]) continue
-				if ((yStand - bufPhY[idx]) >= MID_SESSION_MAX_DROP_M) continue
-				val outIdx = idx * NUM_SLOTS + k
-				if (!bufSlotDiffValid[outIdx]) continue
-				val wm = bufWMag[outIdx]
-				if (wm >= MID_SESSION_LOC_W_LEG) {
-					val lx = bufWLocX[outIdx]
-					val lz = bufWLocZ[outIdx]
-					sxxLoc += wm * lx * lx
-					sxzLoc += wm * lx * lz
-					szzLoc += wm * lz * lz
-					cntLoc++
+			var s = evalStart + 1L
+			while (s < curEndSeq) {
+				val idx = ring.ringIdx(s)
+				if ((bufFrameFlags[idx].toInt() and reqFlags) == reqFlags && bufActiveT[idx] >= tMin) {
+					val py = ring.ph[idx * 3 + 1].toDouble()
+					if (py.isFinite() && (yStand - py) < MID_SESSION_MAX_DROP_M) {
+						val prevIdx = ring.ringIdx(s - 1L)
+						if ((bufFrameFlags[prevIdx].toInt() and FRAME_VALID) != 0 &&
+							isSlotValid(ring, idx, k) &&
+							isSlotValid(ring, prevIdx, k)
+						) {
+							val dt = bufActiveT[idx] - bufActiveT[prevIdx]
+							if (dt > 1e-4 && dt <= GAP_DT_S + 1e-6) {
+								computeOmegaAtFrame(ring, idx, prevIdx, k, 0.5 / dt)
+								val wm = omegaMagOut
+								if (wm >= MID_SESSION_LOC_W_LEG) {
+									val lx = omegaLxOut
+									val lz = omegaLzOut
+									sxxLoc += wm * lx * lx
+									sxzLoc += wm * lx * lz
+									szzLoc += wm * lz * lz
+									cntLoc++
+								}
+							}
+						}
+					}
 				}
+				s++
 			}
-
 			if (cntLoc >= MID_SESSION_LOC_GROSS_MIN_FRAMES) {
 				if (solve2x2MajorAxis(sxxLoc, sxzLoc, szzLoc, MID_SESSION_LOC_GROSS_MIN_RATIO, primary = true)) {
 					val deg = axialDeg(svdOutX, svdOutZ, 1.0, 0.0)
@@ -945,262 +924,113 @@ class SessionShiftDetector @JvmOverloads constructor(
 		}
 	}
 
+	private fun stepEvalHmd(ring: SharedRawPoseRing, seq: Long, evalStart: Long): Boolean {
+		val idx = ring.ringIdx(seq)
+		val ff = bufFrameFlags[idx].toInt()
+		if ((ff and FRAME_VALID) == 0) {
+			evalHmd.reset()
+			return false
+		}
+		var isDiff = seq > evalStart && (ff and FRAME_DIFF_VALID) != 0
+		val dt: Double
+		if (!isDiff) {
+			evalHmd.reset()
+			dt = NOMINAL_DT_S
+		} else {
+			val prevIdx = ring.ringIdx(seq - 1L)
+			val d = bufActiveT[idx] - bufActiveT[prevIdx]
+			if ((bufFrameFlags[prevIdx].toInt() and FRAME_VALID) == 0 || d <= 1e-4 || d > GAP_DT_S + 1e-6) {
+				evalHmd.reset()
+				dt = NOMINAL_DT_S
+				isDiff = false
+			} else {
+				dt = d
+			}
+		}
+		evalDt = dt
+		val pOff = idx * 3
+		val qOff = idx * 4
+		evalHmd.step(
+			bufActiveT[idx],
+			dt,
+			isDiff,
+			ring.ph[pOff].toDouble(),
+			ring.ph[pOff + 1].toDouble(),
+			ring.ph[pOff + 2].toDouble(),
+			ring.hmdRot[qOff].toDouble(),
+			ring.hmdRot[qOff + 1].toDouble(),
+			ring.hmdRot[qOff + 2].toDouble(),
+			ring.hmdRot[qOff + 3].toDouble(),
+			tmpHmdR9,
+		)
+		return true
+	}
+
+	private fun isSlotValid(ring: SharedRawPoseRing, idx: Int, k: Int): Boolean {
+		if (k == SLOT_WAIST && (ring.flags[idx].toInt() and SharedRawPoseRing.FLAG_HAS_WAIST.toInt()) == 0) return false
+		val bit = 1 shl k
+		if ((ring.connMask[idx] and bit) == 0 || (ring.freshMask[idx] and bit) == 0) return false
+		if ((ring.quarantinedSlotMask and bit) != 0) return false
+		val qOff = idx * (NUM_SLOTS * 4) + k * 4
+		val qx = ring.qPhys7[qOff].toDouble()
+		val qy = ring.qPhys7[qOff + 1].toDouble()
+		val qz = ring.qPhys7[qOff + 2].toDouble()
+		val qw = ring.qPhys7[qOff + 3].toDouble()
+		val n2 = qx * qx + qy * qy + qz * qz + qw * qw
+		return n2.isFinite() && n2 > 1e-8
+	}
+
+	private fun computeTorsoFwd(ring: SharedRawPoseRing, idx: Int, k: Int) {
+		val qOff = idx * (NUM_SLOTS * 4) + k * 4
+		val rx = ring.qPhys7[qOff].toDouble()
+		val ry = ring.qPhys7[qOff + 1].toDouble()
+		val rz = ring.qPhys7[qOff + 2].toDouble()
+		val rw = ring.qPhys7[qOff + 3].toDouble()
+		val inv = 1.0 / sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+		val qx = rx * inv
+		val qy = ry * inv
+		val qz = rz * inv
+		val qw = rw * inv
+		val fx = -2.0 * (qx * qz + qy * qw)
+		val fz = -(1.0 - 2.0 * (qx * qx + qy * qy))
+		val fn = max(hypot(fx, fz), 1e-6)
+		torFxOut = fx / fn
+		torFzOut = fz / fn
+	}
+
+	private fun computeOmegaAtFrame(ring: SharedRawPoseRing, idx: Int, prevIdx: Int, k: Int, invTwoDt: Double) {
+		val cOff = idx * (NUM_SLOTS * 4) + k * 4
+		val pOff = prevIdx * (NUM_SLOTS * 4) + k * 4
+		val r = tmpCurR9
+		val p = tmpPrevR9
+		IkMath.quatToMat3(ring.qPhys7[cOff].toDouble(), ring.qPhys7[cOff + 1].toDouble(), ring.qPhys7[cOff + 2].toDouble(), ring.qPhys7[cOff + 3].toDouble(), r, 0)
+		IkMath.quatToMat3(ring.qPhys7[pOff].toDouble(), ring.qPhys7[pOff + 1].toDouble(), ring.qPhys7[pOff + 2].toDouble(), ring.qPhys7[pOff + 3].toDouble(), p, 0)
+		val dR21 = r[6] * p[3] + r[7] * p[4] + r[8] * p[5]
+		val dR12 = r[3] * p[6] + r[4] * p[7] + r[5] * p[8]
+		val dR02 = r[0] * p[6] + r[1] * p[7] + r[2] * p[8]
+		val dR20 = r[6] * p[0] + r[7] * p[1] + r[8] * p[2]
+		val dR10 = r[3] * p[0] + r[4] * p[1] + r[5] * p[2]
+		val dR01 = r[0] * p[3] + r[1] * p[4] + r[2] * p[5]
+		val wx = (dR21 - dR12) * invTwoDt
+		val wy = (dR02 - dR20) * invTwoDt
+		val wz = (dR10 - dR01) * invTwoDt
+		omegaWxOut = wx
+		omegaWzOut = wz
+		omegaMagOut = hypot(wx, wz)
+		omegaLxOut = r[0] * wx + r[3] * wy + r[6] * wz
+		omegaLzOut = r[2] * wx + r[5] * wy + r[8] * wz
+	}
+
+	private fun accumScatter(buf: DoubleArray, off: Int, w: Double, x: Double, z: Double) {
+		buf[off] += w * x * x
+		buf[off + 1] += w * x * z
+		buf[off + 2] += w * z * z
+	}
+
 	private fun computeDtMedian(): Double {
 		if (dtHistCount <= 0) return NOMINAL_DT_S
 		System.arraycopy(dtHist, 0, dtScratch, 0, dtHistCount)
 		return IkMath.medianInPlace(dtScratch, dtHistCount)
-	}
-
-	private fun computePercentile88(src: DoubleArray, count: Int): Double {
-		if (count <= 0) return 0.0
-		if (count == 1) return src[0]
-		System.arraycopy(src, 0, yStandScratch, 0, count)
-		IkMath.sortInPlace(yStandScratch, count)
-		return IkMath.percentileSorted(yStandScratch, count, Y_STAND_PCT * 100.0)
-	}
-
-	private fun evaluateWindowInternal() {
-		if (bufCount <= 0) {
-			torWalkDeg = 0.0
-			interTorDeg = 0.0
-			locHingeDeg = 0.0
-			yrHingeDeg = 0.0
-			maxShiftDeg = 0.0
-			dominantCue = CUE_NONE
-			return
-		}
-
-		val tLim = if (locoFound) tLocoS + windowHorizonS + 1e-9 else Double.POSITIVE_INFINITY
-		var winCount = 0
-		for (i in 0 until bufCount) {
-			val idx = (bufHead + i) % CAP
-			if (bufActiveT[idx] <= tLim) {
-				winCount++
-			} else {
-				break
-			}
-		}
-		if (winCount <= 0) {
-			torWalkDeg = 0.0
-			interTorDeg = 0.0
-			locHingeDeg = 0.0
-			yrHingeDeg = 0.0
-			maxShiftDeg = 0.0
-			dominantCue = CUE_NONE
-			return
-		}
-
-		// Cue 1: Straight-walk torso forward (-R[:,2]_{xz}) vs smoothed walk direction vwU
-		var maxTorWalk = 0.0
-		var wfTotal = 0
-		for (i in 0 until winCount) {
-			val idx = (bufHead + i) % CAP
-			if (bufIsWf[idx]) wfTotal++
-		}
-		if (wfTotal >= CUE1_MIN_WF_FRAMES) {
-			for (k in 0..2) {
-				var cnt = 0
-				for (i in 0 until winCount) {
-					val idx = (bufHead + i) % CAP
-					if (!bufIsWf[idx]) continue
-					if (!bufSlotValid[idx * NUM_SLOTS + k]) continue
-					val torIdx = idx * 3 + k
-					val fx = bufTorFx[torIdx]
-					val fz = bufTorFz[torIdx]
-					val vx = bufVwUx[idx]
-					val vz = bufVwUz[idx]
-					scratchAngDeg[cnt++] = atan2(fx * vz - fz * vx, fx * vx + fz * vz) * RAD_TO_DEG
-				}
-				if (cnt >= CUE1_MIN_WF_FRAMES) {
-					maxTorWalk = max(maxTorWalk, abs(circMedDeg(scratchAngDeg, cnt)))
-				}
-			}
-		}
-
-		// Cue 2: Inter-torso pairwise agreement across active torso pairs (skipping slot 1 in 6T)
-		var maxInterTor = 0.0
-		maxInterTor = max(maxInterTor, evalInterTorsoPair(winCount, SLOT_HIP, SLOT_CHEST))
-		maxInterTor = max(maxInterTor, evalInterTorsoPair(winCount, SLOT_WAIST, SLOT_CHEST))
-		maxInterTor = max(maxInterTor, evalInterTorsoPair(winCount, SLOT_HIP, SLOT_WAIST))
-
-		// Cue 3 (loc_hinge) and Cue 4 (yr_hinge)
-		var maxLocHinge = 0.0
-		var maxYrHinge = 0.0
-
-		for (k in 0 until NUM_SLOTS) {
-			val wThrLoc = if (k >= 5) {
-				CUE3_W_SHIN
-			} else if (k >= 3) {
-				CUE3_W_THIGH
-			} else {
-				CUE3_W_TORSO
-			}
-			var sxxLoc = 0.0
-			var sxzLoc = 0.0
-			var szzLoc = 0.0
-			var cntLoc = 0
-
-			var sxxYr = 0.0
-			var sxzYr = 0.0
-			var szzYr = 0.0
-			var cntYr = 0
-
-			val isShin = (k == SLOT_L_SH || k == SLOT_R_SH)
-			val isTorso = (k < 3)
-
-			for (i in 0 until winCount) {
-				val idx = (bufHead + i) % CAP
-				val outIdx = idx * NUM_SLOTS + k
-				if (!bufSlotDiffValid[outIdx]) continue
-
-				val isWf = bufIsWf[idx]
-				val isBend = ((yStand - bufPhY[idx]) >= BEND_MIN_DROP_M) &&
-					(bufHmdWyDegS[idx] < BEND_MAX_HMD_WY_DEG_S)
-				val isLoco = isWf || isBend
-				val wm = bufWMag[outIdx]
-
-				val activeLoc = if (k >= 3) isLoco else isBend
-				if (activeLoc && wm >= wThrLoc) {
-					val lx = bufWLocX[outIdx]
-					val lz = bufWLocZ[outIdx]
-					sxxLoc += wm * lx * lx
-					sxzLoc += wm * lx * lz
-					szzLoc += wm * lz * lz
-					cntLoc++
-				}
-
-				if (isShin && isWf && wm >= CUE4_SHIN_W_MIN) {
-					val wx = bufWWorldX[outIdx]
-					val wz = bufWWorldZ[outIdx]
-					val fx = bufVwUx[idx]
-					val fz = bufVwUz[idx]
-					val rx = -fz
-					val rz = fx
-					val pR = wx * rx + wz * rz
-					val pF = wx * fx + wz * fz
-					sxxYr += wm * pR * pR
-					sxzYr += wm * pR * pF
-					szzYr += wm * pF * pF
-					cntYr++
-				} else if (isTorso && isBend && wm >= CUE4_TORSO_W_MIN) {
-					val wx = bufWWorldX[outIdx]
-					val wz = bufWWorldZ[outIdx]
-					val fx = bufHmdFwdX[idx]
-					val fz = bufHmdFwdZ[idx]
-					val rx = -fz
-					val rz = fx
-					val pR = wx * rx + wz * rz
-					val pF = wx * fx + wz * fz
-					sxxYr += wm * pR * pR
-					sxzYr += wm * pR * pF
-					szzYr += wm * pF * pF
-					cntYr++
-				}
-			}
-
-			if (cntLoc >= CUE3_MIN_FRAMES && solve2x2MajorAxis(sxxLoc, sxzLoc, szzLoc, CUE3_MIN_RATIO, primary = true)) {
-				maxLocHinge = max(maxLocHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
-			}
-
-			if (isShin &&
-				cntYr >= CUE4_SHIN_MIN_FRAMES &&
-				solve2x2MajorAxis(sxxYr, sxzYr, szzYr, CUE4_SHIN_MIN_RATIO, primary = true)
-			) {
-				maxYrHinge = max(maxYrHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
-			} else if (isTorso &&
-				cntYr >= CUE4_TORSO_MIN_FRAMES &&
-				solve2x2MajorAxis(sxxYr, sxzYr, szzYr, CUE4_TORSO_MIN_RATIO, primary = true)
-			) {
-				maxYrHinge = max(maxYrHinge, axialDeg(svdOutX, svdOutZ, 1.0, 0.0))
-			}
-		}
-
-		// Bilateral shin-vs-shin (5, 6) world hinge consistency during straight walk
-		var sxxL = 0.0
-		var sxzL = 0.0
-		var szzL = 0.0
-		var sxxR = 0.0
-		var sxzR = 0.0
-		var szzR = 0.0
-		var cntBilat = 0
-		for (i in 0 until winCount) {
-			val idx = (bufHead + i) % CAP
-			if (!bufIsWf[idx]) continue
-			val outL = idx * NUM_SLOTS + SLOT_L_SH
-			val outR = idx * NUM_SLOTS + SLOT_R_SH
-			if (!bufSlotDiffValid[outL] || !bufSlotDiffValid[outR]) continue
-			val wmL = bufWMag[outL]
-			val wmR = bufWMag[outR]
-			if (wmL < CUE4_BILAT_W_MIN || wmR < CUE4_BILAT_W_MIN) continue
-
-			val fx = bufVwUx[idx]
-			val fz = bufVwUz[idx]
-			val rx = -fz
-			val rz = fx
-
-			val wLx = bufWWorldX[outL]
-			val wLz = bufWWorldZ[outL]
-			val lR = wLx * rx + wLz * rz
-			val lF = wLx * fx + wLz * fz
-			sxxL += wmL * lR * lR
-			sxzL += wmL * lR * lF
-			szzL += wmL * lF * lF
-
-			val wRx = bufWWorldX[outR]
-			val wRz = bufWWorldZ[outR]
-			val rR = wRx * rx + wRz * rz
-			val rF = wRx * fx + wRz * fz
-			sxxR += wmR * rR * rR
-			sxzR += wmR * rR * rF
-			szzR += wmR * rF * rF
-
-			cntBilat++
-		}
-		if (cntBilat >= CUE4_BILAT_MIN_FRAMES &&
-			solve2x2MajorAxis(sxxL, sxzL, szzL, CUE4_BILAT_MIN_RATIO, primary = true) &&
-			solve2x2MajorAxis(sxxR, sxzR, szzR, CUE4_BILAT_MIN_RATIO, primary = false)
-		) {
-			maxYrHinge = max(maxYrHinge, CUE4_BILAT_SCALE * axialDeg(svdOutX, svdOutZ, svdOut2X, svdOut2Z))
-		}
-
-		torWalkDeg = maxTorWalk
-		interTorDeg = maxInterTor
-		locHingeDeg = maxLocHinge
-		yrHingeDeg = maxYrHinge
-
-		var bestDeg = maxTorWalk
-		var bestCue = CUE_TOR_WALK
-		if (maxInterTor > bestDeg) {
-			bestDeg = maxInterTor
-			bestCue = CUE_INTER_TOR
-		}
-		if (maxLocHinge > bestDeg) {
-			bestDeg = maxLocHinge
-			bestCue = CUE_LOC_HINGE
-		}
-		if (maxYrHinge > bestDeg) {
-			bestDeg = maxYrHinge
-			bestCue = CUE_YR_HINGE
-		}
-		maxShiftDeg = bestDeg
-		dominantCue = if (bestDeg > 0.0) bestCue else CUE_NONE
-	}
-
-	private fun evalInterTorsoPair(winCount: Int, slotA: Int, slotB: Int): Double {
-		var cnt = 0
-		for (i in 0 until winCount) {
-			val idx = (bufHead + i) % CAP
-			val base = idx * NUM_SLOTS
-			if (!bufSlotValid[base + slotA] || !bufSlotValid[base + slotB]) continue
-			val torBase = idx * 3
-			val fax = bufTorFx[torBase + slotA]
-			val faz = bufTorFz[torBase + slotA]
-			val fbx = bufTorFx[torBase + slotB]
-			val fbz = bufTorFz[torBase + slotB]
-			scratchAngDeg[cnt++] = atan2(fax * fbz - faz * fbx, fax * fbx + faz * fbz) * RAD_TO_DEG
-		}
-		if (cnt <= 0) return 0.0
-		return abs(circMedDeg(scratchAngDeg, cnt))
 	}
 
 	private fun circMedDeg(angDeg: DoubleArray, count: Int): Double {
@@ -1216,31 +1046,20 @@ class SessionShiftDetector @JvmOverloads constructor(
 		for (i in 0 until count) {
 			angDeg[i] = IkMath.wrapDeg(angDeg[i] - c0Deg)
 		}
-		val medRel = IkMath.medianInPlace(angDeg, count)
-		return IkMath.wrapDeg(c0Deg + medRel)
+		return IkMath.wrapDeg(c0Deg + IkMath.medianInPlace(angDeg, count))
 	}
 
-	private fun solve2x2MajorAxis(
-		sxx: Double,
-		sxz: Double,
-		szz: Double,
-		minRatio: Double,
-		primary: Boolean,
-	): Boolean {
+	private fun solve2x2MajorAxis(sxx: Double, sxz: Double, szz: Double, minRatio: Double, primary: Boolean): Boolean {
 		IkMath.svd2x2ScatterInto(sxx, sxz, szz, svdOut4)
-		val ux = svdOut4[0]
-		val uz = svdOut4[1]
 		val lam1 = svdOut4[2]
 		val lam0 = svdOut4[3]
-		if (lam1 <= 1e-6 || lam1 / max(lam0, 1e-8) < minRatio) {
-			return false
-		}
+		if (lam1 <= 1e-6 || lam1 / max(lam0, 1e-8) < minRatio) return false
 		if (primary) {
-			svdOutX = ux
-			svdOutZ = uz
+			svdOutX = svdOut4[0]
+			svdOutZ = svdOut4[1]
 		} else {
-			svdOut2X = ux
-			svdOut2Z = uz
+			svdOut2X = svdOut4[0]
+			svdOut2Z = svdOut4[1]
 		}
 		return true
 	}

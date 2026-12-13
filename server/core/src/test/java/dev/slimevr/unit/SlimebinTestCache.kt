@@ -33,6 +33,8 @@ object SlimebinTestCache {
 		val pHmd: Array<Vector3>,
 		val qHmd: Array<Quaternion>,
 		val hmdAgeMs: FloatArray,
+		val leftAgeMs: FloatArray,
+		val rightAgeMs: FloatArray,
 		val pLHand: Array<Vector3>,
 		val qLHand: Array<Quaternion>,
 		val pRHand: Array<Vector3>,
@@ -216,6 +218,8 @@ object SlimebinTestCache {
 			pHmd = Array(n) { src.pHmd[keep[it]] },
 			qHmd = Array(n) { src.qHmd[keep[it]] },
 			hmdAgeMs = FloatArray(n) { src.hmdAgeMs[keep[it]] },
+			leftAgeMs = FloatArray(n) { src.leftAgeMs[keep[it]] },
+			rightAgeMs = FloatArray(n) { src.rightAgeMs[keep[it]] },
 			pLHand = Array(n) { src.pLHand[keep[it]] },
 			qLHand = Array(n) { src.qLHand[keep[it]] },
 			pRHand = Array(n) { src.pRHand[keep[it]] },
@@ -247,6 +251,8 @@ object SlimebinTestCache {
 					pHmd = emptyArray(),
 					qHmd = emptyArray(),
 					hmdAgeMs = FloatArray(0),
+					leftAgeMs = FloatArray(0),
+					rightAgeMs = FloatArray(0),
 					pLHand = emptyArray(),
 					qLHand = emptyArray(),
 					pRHand = emptyArray(),
@@ -301,6 +307,8 @@ object SlimebinTestCache {
 			val phList = ArrayList<Vector3>(estCount)
 			val qhList = ArrayList<Quaternion>(estCount)
 			val hmdAgeList = ArrayList<Float>(estCount)
+			val leftAges = ArrayList<Float>(estCount)
+			val rightAges = ArrayList<Float>(estCount)
 			val plhList = ArrayList<Vector3>(estCount)
 			val qlhList = ArrayList<Quaternion>(estCount)
 			val prhList = ArrayList<Vector3>(estCount)
@@ -351,6 +359,8 @@ object SlimebinTestCache {
 				phList.add(Vector3(chunkBb.getFloat(base + 24), chunkBb.getFloat(base + 28), chunkBb.getFloat(base + 32)))
 				qhList.add(Quaternion(chunkBb.getFloat(base + 48), chunkBb.getFloat(base + 36), chunkBb.getFloat(base + 40), chunkBb.getFloat(base + 44)).unit())
 				hmdAgeList.add(chunkBb.getFloat(base + 52))
+				leftAges.add(chunkBb.getFloat(base + 84))
+				rightAges.add(chunkBb.getFloat(base + 116))
 				plhList.add(Vector3(chunkBb.getFloat(base + 56), chunkBb.getFloat(base + 60), chunkBb.getFloat(base + 64)))
 				qlhList.add(Quaternion(chunkBb.getFloat(base + 80), chunkBb.getFloat(base + 68), chunkBb.getFloat(base + 72), chunkBb.getFloat(base + 76)).unit())
 				prhList.add(Vector3(chunkBb.getFloat(base + 88), chunkBb.getFloat(base + 92), chunkBb.getFloat(base + 96)))
@@ -391,6 +401,8 @@ object SlimebinTestCache {
 				pHmd = phList.toTypedArray(),
 				qHmd = qhList.toTypedArray(),
 				hmdAgeMs = hmdAgeList.toFloatArray(),
+				leftAgeMs = leftAges.toFloatArray(),
+				rightAgeMs = rightAges.toFloatArray(),
 				pLHand = plhList.toTypedArray(),
 				qLHand = qlhList.toTypedArray(),
 				pRHand = prhList.toTypedArray(),

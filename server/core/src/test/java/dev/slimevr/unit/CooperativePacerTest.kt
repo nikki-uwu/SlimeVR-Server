@@ -364,8 +364,10 @@ class CooperativePacerTest {
 		val realPacer = CooperativePacer(budgetNs = 50_000L, parkNs = 1_000L, checkStride = 32)
 		val epochSource = AtomicLong(11L)
 
-		// 1. Warm up HotSpot C2 across all 4 hot overloads using zero-sleep FakePacerHooks
-		for (pass in 0 until 200) {
+		// This checks steady allocation. Exercise both overloads and counters
+		// before sampling so the first compiled calls stay in warmup.
+		// Tier 2, one worker, under 128 MiB. No change to measured slices.
+		for (pass in 0 until 2000) {
 			fakePacer.beginPass(11L)
 			for (i in 0 until 40) {
 				fakeHooks.nowNs += 500L
@@ -378,6 +380,7 @@ class CooperativePacerTest {
 			fakePacer.yieldNow(11L)
 			fakePacer.yieldNow(epochSource)
 			fakePacer.endPass()
+			check(fakePacer.slices > fakePacer.yieldCount)
 		}
 
 		// 2. Small real SystemPacerHooks warmup (~6 real LockSupport.parkNanos calls)

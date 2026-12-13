@@ -369,7 +369,6 @@ class OvernightUnifiedIntegrationTest {
 					seatedDriftEnabled = true,
 					strapAdaptationEnabled = true,
 					rigidSpineIkEnabled = true,
-					poseDisagreementGuardEnabled = true,
 					onlineMountingEnabled = false,
 				),
 			)
@@ -404,7 +403,6 @@ class OvernightUnifiedIntegrationTest {
 			bPcbTrue[4][2] = -5.0
 
 			val driftDeg = DoubleArray(9)
-			val matTmp = DoubleArray(9)
 			val gTmp = DoubleArray(3)
 			val pImu = Array(9) { Vector3.NULL }
 			val pPrev = Array(9) { Vector3.NULL }
@@ -494,8 +492,14 @@ class OvernightUnifiedIntegrationTest {
 				val expectedRaw = Array(9) { Quaternion.IDENTITY }
 				val expectedAcc = Array(9) { Vector3.NULL }
 				for (k in 0 until 9) {
-					IkMath.quatToMat3(qImu[k], matTmp, 0)
-					SeatedLyingDriftEstimator.computeGpcbFromMat3(matTmp, gTmp)
+					val qk = qImu[k]
+					IkMath.computeGpcbFromQuat(
+						qk.x.toDouble(),
+						qk.y.toDouble(),
+						qk.z.toDouble(),
+						qk.w.toDouble(),
+						gTmp,
+					)
 					val rateDpm = gTmp[0] * bPcbTrue[k][0] + gTmp[1] * bPcbTrue[k][1] + gTmp[2] * bPcbTrue[k][2]
 					driftDeg[k] += (rateDpm / 60.0) * dt
 					val qDrifted = (yawQuat(driftDeg[k]) * qImu[k]).unit()
@@ -507,9 +511,10 @@ class OvernightUnifiedIntegrationTest {
 					imus[k].setAcceleration(aLoc)
 				}
 
+				all.stampPackets(nowNs)
 				skel.updatePose(nowNs)
 				if (step % 175 == 0) {
-					mgr.autoHeading.runInferenceCycleOnce()
+					mgr.autoHeading.runFastObserverCycleOnce(true)
 				}
 
 				// Zero upstream feedback invariant: raw rotation and raw accel untouched!
@@ -593,9 +598,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[j].setRotation(seqMount.qRaw[i][s])
 								imus[j].setAcceleration(seqMount.aLocal[i][s])
 							}
-							mgr.preUpdatePose(t0Ns + (seqMount.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seqMount.tSec[i] * 1e9).toLong())
 						}
-						val snap = mgr.handleMountingAction("stop")
+						mgr.handleMountingAction("stop")
+						val snap = mgr.awaitCalibration()
 						assertTrue(snap.mounting.lastResult?.appliedCount ?: 0 >= expectedGreen)
 						assertTrue(mgr.trackerPositionEstimator.isAllGreen(), "Auto-Mount stop must leave all edges GREEN (is6T=$is6T)")
 						assertEquals(expectedGreen, mgr.trackerPositionEstimator.nGreenEdges())
@@ -632,9 +638,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[j].setRotation(seq.qRaw[i][s])
 								imus[j].setAcceleration(seq.aLocal[i][s])
 							}
-							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seq.tSec[i] * 1e9).toLong())
 						}
-						val solved = mgr.handleProportionsAction("stop")
+						mgr.handleProportionsAction("stop")
+						val solved = mgr.awaitCalibration()
 						assertTrue(
 							solved.proportions.proposal?.ok == true,
 							"Proportions solve failed (is6T=$is6T): ${solved.proportions.proposal?.message ?: solved.proportions.errorMessage}",
@@ -675,9 +682,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[j].setRotation(seq.qRaw[i][s])
 								imus[j].setAcceleration(seq.aLocal[i][s])
 							}
-							mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seq.tSec[i] * 1e9).toLong())
 						}
-						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						mgr.handleFirstTimeSetupAction("stop")
+						val stopSnap = mgr.awaitCalibration()
 						assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
 						assertEquals(expectedGreen, stopSnap.firstTimeSetup.summary?.strapWarmStartReadyCount)
 						val appSnap = mgr.handleFirstTimeSetupAction("apply", applyMounting = true)
@@ -720,7 +728,6 @@ class OvernightUnifiedIntegrationTest {
 				seatedDriftEnabled = true,
 				strapAdaptationEnabled = false,
 				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = false,
 				onlineMountingEnabled = false,
 			)
 			skel.resetTrackersFull("test3")
@@ -748,34 +755,34 @@ class OvernightUnifiedIntegrationTest {
 					imus[k].setRotation(q)
 					imus[k].setAcceleration(Vector3.NULL)
 				}
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 
-			val bPcbLearned = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
+			val bPcbLearned = mgr.seatedLyingDrift.getEstimatedBpcb(2)
 			val normLearned = sqrt(bPcbLearned[0] * bPcbLearned[0] + bPcbLearned[1] * bPcbLearned[1] + bPcbLearned[2] * bPcbLearned[2])
 			assertTrue(normLearned > 1.5, "Expected learned ||b_pcb|| > 1.5 dpm on CHEST, got $normLearned")
-			assertTrue(mgr.autoHeading.getSeatedDriftTelemetry().learnedAxisCount[2] >= 1)
+			assertTrue(mgr.seatedLyingDrift.getTelemetry().learnedAxisCount[2] >= 1)
 
 			// 1. onYawReset preserves b_pcb while clearing applied seated yaw
 			mgr.onYawReset()
-			val bAfterYaw = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
+			val bAfterYaw = mgr.seatedLyingDrift.getEstimatedBpcb(2)
 			for (c in 0 until 3) {
 				assertEquals(bPcbLearned[c], bAfterYaw[c], 1e-6, "onYawReset must preserve b_pcb[$c]")
 			}
 			assertEquals(0.0, mgr.autoHeading.getAppliedYawDeg(2), 0.0)
-			assertEquals(0.0, mgr.autoHeading.getSeatedDriftTelemetry().appliedSeatedDeg[2], 0.0)
+			assertEquals(0.0, mgr.seatedLyingDrift.getTelemetry().appliedSeatedDeg[2], 0.0)
 
 			// 2. onMountingReset preserves b_pcb
 			mgr.onMountingReset()
-			val bAfterMount = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
+			val bAfterMount = mgr.seatedLyingDrift.getEstimatedBpcb(2)
 			for (c in 0 until 3) {
 				assertEquals(bPcbLearned[c], bAfterMount[c], 1e-6, "onMountingReset must preserve b_pcb[$c]")
 			}
 
 			// 3. onFullReset clears b_pcb back to 0.0 and learnedAxisCount to 0
 			mgr.onFullReset()
-			val bAfterFull = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
-			val telFull = mgr.autoHeading.getSeatedDriftTelemetry()
+			val bAfterFull = mgr.seatedLyingDrift.getEstimatedBpcb(2)
+			val telFull = mgr.seatedLyingDrift.getTelemetry()
 			assertEquals(0, telFull.learnedAxisCount[2])
 			for (c in 0 until 3) {
 				assertEquals(0.0, bAfterFull[c], 0.0, "onFullReset must wipe b_pcb[$c]")
@@ -801,7 +808,6 @@ class OvernightUnifiedIntegrationTest {
 				seatedDriftEnabled = true,
 				strapAdaptationEnabled = true,
 				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = false,
 				onlineMountingEnabled = false,
 			)
 			skel.resetTrackersFull("test4")
@@ -819,7 +825,7 @@ class OvernightUnifiedIntegrationTest {
 			repeat(20) { s ->
 				nowNs += dtNs
 				headT.position = Vector3((0.002 * sin(s * 0.4)).toFloat(), 1.60f, 0f)
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 
 			// Enter seated posture and train blk5 for 45 s so b_pcb > 1.5 dpm
@@ -838,13 +844,13 @@ class OvernightUnifiedIntegrationTest {
 					}
 					imus[k].setRotation(q)
 				}
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 
 			val tAccumBeforeOutage = mgr.trackerPositionEstimator.tAccumS
 			val swapCountBeforeOutage = mgr.liveSwapMonitor.sampleCount
-			val blk5BeforeOutage = mgr.autoHeading.getSeatedDriftTelemetry().blk5AdmittedCount[2]
-			val appliedBeforeOutage = mgr.autoHeading.getSeatedDriftTelemetry().appliedSeatedDeg[2]
+			val blk5BeforeOutage = mgr.seatedLyingDrift.getTelemetry().blk5AdmittedCount[2]
+			val appliedBeforeOutage = mgr.seatedLyingDrift.getTelemetry().appliedSeatedDeg[2]
 
 			// Disconnect HMD -> HmdRecenterGuard enters isStabilizing = true
 			headT.status = TrackerStatus.DISCONNECTED
@@ -860,15 +866,15 @@ class OvernightUnifiedIntegrationTest {
 					}
 					imus[k].setRotation(q)
 				}
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 
 			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "HMD disconnect must hold isStabilizing = true")
-			assertTrue(mgr.autoHeading.hmdStabilizing, "AutoHeading must observe hmdStabilizing = true")
 			assertEquals(tAccumBeforeOutage, mgr.trackerPositionEstimator.tAccumS, 1e-9, "SVF4 must pause during isStabilizing")
-			assertEquals(swapCountBeforeOutage, mgr.liveSwapMonitor.sampleCount, "LiveSwapMonitor must pause during isStabilizing")
+			assertTrue(swapCountBeforeOutage > 0)
+			assertEquals(0, mgr.liveSwapMonitor.sampleCount, "An HMD outage invalidates swap history and must not admit new samples")
 
-			val telDuringOutage = mgr.autoHeading.getSeatedDriftTelemetry()
+			val telDuringOutage = mgr.seatedLyingDrift.getTelemetry()
 			assertTrue(
 				telDuringOutage.blk5AdmittedCount[2] > blk5BeforeOutage,
 				"blk5 must continue admitting HMD-independently during outage (${telDuringOutage.blk5AdmittedCount[2]} vs $blk5BeforeOutage)",
@@ -888,28 +894,28 @@ class OvernightUnifiedIntegrationTest {
 			repeat(20) { s ->
 				nowNs += dtNs
 				headT.position = Vector3((0.002 * sin((s + 1) * 0.5)).toFloat(), 1.60f, 0f)
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 			assertFalse(mgr.hmdRecenterGuard.isStabilizing, "Guard must release after debounce")
 
 			// Clean recenter jump > 15 deg while IMUs are still -> STALL_HOLD on cut, commits at >= 90 ms
-			val bPcbBeforeRecenter = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
+			val bPcbBeforeRecenter = mgr.seatedLyingDrift.getEstimatedBpcb(2)
 			headT.setRotation(yawQuat(50.0))
 			nowNs += dtNs
-			mgr.preUpdatePose(nowNs)
+			mgr.feedPackets(all, nowNs)
 			assertEquals(HmdRecenterGuard.Event.STALL_HOLD, mgr.hmdRecenterGuard.lastEvent)
 
 			var committed = false
 			repeat(4) { s ->
 				nowNs += dtNs
 				headT.position = Vector3((0.0005 * sin((s + 1) * 1.1)).toFloat(), 1.60f, 0f)
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 				if (mgr.hmdRecenterGuard.lastEvent == HmdRecenterGuard.Event.RECENTER_SHIFT) {
 					committed = true
 				}
 			}
 			assertTrue(committed, "RECENTER_SHIFT must commit after 90 ms settlement")
-			val bPcbAfterRecenter = mgr.autoHeading.seatedLyingDrift.getEstimatedBpcb(2)
+			val bPcbAfterRecenter = mgr.seatedLyingDrift.getEstimatedBpcb(2)
 			for (c in 0 until 3) {
 				assertEquals(bPcbBeforeRecenter[c], bPcbAfterRecenter[c], 1e-6, "RECENTER_SHIFT must preserve b_pcb[$c]")
 			}
@@ -949,9 +955,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[j].setRotation(seq26.qRaw[i][s])
 								imus[j].setAcceleration(seq26.aLocal[i][s])
 							}
-							mgr.preUpdatePose(t0Ns + (seq26.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seq26.tSec[i] * 1e9).toLong())
 						}
-						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						mgr.handleFirstTimeSetupAction("stop")
+						val stopSnap = mgr.awaitCalibration()
 						val sum = stopSnap.firstTimeSetup.summary!!
 						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
 						assertEquals(7, stopSnap.firstTimeSetup.unassignedImuCount)
@@ -1000,9 +1007,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[j].setRotation(seq24.qRaw[i][j])
 								imus[j].setAcceleration(seq24.aLocal[i][j])
 							}
-							mgr.preUpdatePose(t0Ns + (seq24.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seq24.tSec[i] * 1e9).toLong())
 						}
-						val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+						mgr.handleFirstTimeSetupAction("stop")
+						val stopSnap = mgr.awaitCalibration()
 						val sum = stopSnap.firstTimeSetup.summary!!
 						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
 						assertFalse(sum.lrConfident, "Squats-only must NOT claim confident L/R")
@@ -1048,9 +1056,10 @@ class OvernightUnifiedIntegrationTest {
 								imus[k].setRotation(seq28.qRaw[i][k])
 								imus[k].setAcceleration(seq28.aLocal[i][k])
 							}
-							mgr.preUpdatePose(t0Ns + (seq28.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t0Ns + (seq28.tSec[i] * 1e9).toLong())
 						}
-						val stop1 = mgr.handleFirstTimeSetupAction("stop")
+						mgr.handleFirstTimeSetupAction("stop")
+						val stop1 = mgr.awaitCalibration()
 						val sum1 = stop1.firstTimeSetup.summary!!
 						assertTrue(sum1.ok)
 						assertTrue(sum1.swapDetected)
@@ -1064,7 +1073,7 @@ class OvernightUnifiedIntegrationTest {
 
 						// Second pass: applySwaps = true swaps them back to true legs, re-solves mounting + 8/8 GREEN straps!
 						mgr.handleFirstTimeSetupAction("start")
-						val t1Ns = System.nanoTime()
+						val t1Ns = t0Ns + 30_000_000_000L
 						for (i in 0 until seq28.n) {
 							headT.position = seq28.ph[i]
 							headT.setRotation(seq28.qH[i])
@@ -1074,9 +1083,12 @@ class OvernightUnifiedIntegrationTest {
 								imus[k].setRotation(seq28.qRaw[i][k])
 								imus[k].setAcceleration(seq28.aLocal[i][k])
 							}
-							mgr.preUpdatePose(t1Ns + (seq28.tSec[i] * 1e9).toLong())
+							mgr.feedPackets(all, t1Ns + (seq28.tSec[i] * 1e9).toLong())
 						}
 						mgr.handleFirstTimeSetupAction("stop")
+						val stop2 = mgr.awaitCalibration()
+						assertEquals("SOLVED", stop2.firstTimeSetup.state, stop2.firstTimeSetup.errorMessage)
+						assertTrue(stop2.firstTimeSetup.summary!!.swapDetected, "Second capture must identify the thigh swap, got ${stop2.firstTimeSetup.summary}")
 						val appTrue = mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = true)
 						assertSame(imus[3], skel.leftUpperLegTracker, "applySwaps=true must fix swapped L_THIGH tracker")
 						assertSame(imus[4], skel.rightUpperLegTracker, "applySwaps=true must fix swapped R_THIGH tracker")
@@ -1140,9 +1152,7 @@ class OvernightUnifiedIntegrationTest {
 				imus[4].setRotation(eulerYzxDeg(0.0, if (isWalk) 28.0 * sin(phase + PI) else 0.0, 0.0))
 				imus[5].setRotation(eulerYzxDeg(0.0, if (isWalk) -35.0 * sin(phase) else 0.0, 0.0))
 				imus[6].setRotation(eulerYzxDeg(0.0, if (isWalk) -35.0 * sin(phase + PI) else 0.0, 0.0))
-				headT.dataTick()
-				for (imu in imus) imu.dataTick()
-				mgr.preUpdatePose(nowNs)
+				mgr.feedPackets(all, nowNs)
 			}
 			val shiftSnap = mgr.forceRefreshSnapshot()
 			assertTrue(shiftSnap.sessionShift.shiftDetected, "Expected SessionShiftDetector to trigger on +26 deg CHEST twist")
@@ -1167,13 +1177,11 @@ class OvernightUnifiedIntegrationTest {
 			for (i in 0 until seq.n) {
 				headT.position = seq.ph[i]
 				headT.setRotation(seq.qH[i])
-				headT.dataTick()
 				for (k in 0 until 9) {
 					imus[k].setRotation(seq.qRaw[i][k])
 					imus[k].setAcceleration(seq.aLocal[i][k])
-					imus[k].dataTick()
 				}
-				mgr.preUpdatePose(tSwapNs + (seq.tSec[i] * 1e9).toLong())
+				mgr.feedPackets(all, tSwapNs + (seq.tSec[i] * 1e9).toLong())
 			}
 
 			val swapSnap = mgr.forceRefreshSnapshot()
@@ -1193,17 +1201,20 @@ class OvernightUnifiedIntegrationTest {
 			for (i in 0 until seq.n) {
 				headT.position = seq.ph[i]
 				headT.setRotation(seq.qH[i])
-				headT.dataTick()
 				for (k in 0 until 9) {
 					imus[k].setRotation(seq.qRaw[i][k])
 					imus[k].setAcceleration(seq.aLocal[i][k])
-					imus[k].dataTick()
 				}
-				mgr.preUpdatePose(tFixNs + (seq.tSec[i] * 1e9).toLong())
+				mgr.feedPackets(all, tFixNs + (seq.tSec[i] * 1e9).toLong())
 			}
 			assertTrue(mgr.evaluateLiveAlertsNow().liveSwap.active)
 			val fixedSnap = mgr.applyLiveSwapFix()
 			assertFalse(fixedSnap.liveSwap.active)
+			assertEquals(mgr.autoHeading.currentRc, mgr.backgroundReferenceEstimator.currentRc)
+			assertEquals(mgr.trackerPositionEstimator.currentMountEpoch, mgr.backgroundReferenceEstimator.getCurrentMountEpoch())
+			val afterSwap = mgr.autoHeading.currentRc
+			mgr.feedPackets(all, tFixNs + 26_000_000_000L)
+			assertEquals(afterSwap, mgr.autoHeading.currentRc, "The next frame must not repeat the swap reset")
 			assertSame(imus[3], skel.leftUpperLegTracker, "applyLiveSwapFix must restore imus[3] to LEFT_UPPER_LEG")
 			assertSame(imus[4], skel.rightUpperLegTracker, "applyLiveSwapFix must restore imus[4] to RIGHT_UPPER_LEG")
 			assertEquals(TrackerPosition.LEFT_UPPER_LEG, imus[3].trackerPosition)
@@ -1241,9 +1252,10 @@ class OvernightUnifiedIntegrationTest {
 					imus[k].setRotation(seq.qRaw[i][k])
 					imus[k].setAcceleration(seq.aLocal[i][k])
 				}
-				mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+				mgr.feedPackets(all, t0Ns + (seq.tSec[i] * 1e9).toLong())
 			}
-			val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+			mgr.handleFirstTimeSetupAction("stop")
+			val stopSnap = mgr.awaitCalibration()
 			assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
 			assertTrue(stopSnap.firstTimeSetup.elapsedSec > 0.0)
 			assertEquals("SOLVED", stopSnap.firstTimeSetup.state)
@@ -1255,7 +1267,7 @@ class OvernightUnifiedIntegrationTest {
 
 			// Switching to proportions calibration when firstTimeSetup is SOLVED cancels firstTimeSetup back to IDLE
 			mgr.handleProportionsAction("start")
-			assertTrue(mgr.firstTimeSetup.isIdle, "Starting proportions while setup is SOLVED must cancel setup to IDLE")
+			assertTrue(mgr.firstTimeSetup.captureState.name == "IDLE", "Starting proportions while setup is SOLVED must cancel setup to IDLE")
 			mgr.handleProportionsAction("cancel")
 
 			// No-op AutoHeading config patch must not wipe state
@@ -1268,7 +1280,9 @@ class OvernightUnifiedIntegrationTest {
 
 			// clearTrackersMounting on HumanSkeleton resets IK liveSwap/strap/mounting/shift state
 			mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
-			mgr.liveSwapMonitor.ingestFromSkeleton(skel, t0Ns + 30_000_000_000L)
+			val now = t0Ns + 30_000_000_000L
+			all.stampPackets(now)
+			mgr.liveSwapMonitor.ingestFromSkeleton(skel, now)
 			assertEquals(1, mgr.liveSwapMonitor.sampleCount)
 			skel.clearTrackersMounting("phase2-clear-mounting-test")
 			assertEquals(0, mgr.liveSwapMonitor.sampleCount, "clearTrackersMounting must reset LiveSwapMonitor via ikHeadingManager")
@@ -1277,9 +1291,9 @@ class OvernightUnifiedIntegrationTest {
 
 			// Switching out of active CAPTURING FirstTimeSetup via proportions start cleans up buffers to IDLE
 			mgrIso.handleFirstTimeSetupAction("start")
-			assertFalse(mgrIso.firstTimeSetup.isIdle)
+			assertFalse(mgrIso.firstTimeSetup.captureState.name == "IDLE")
 			mgrIso.handleProportionsAction("start")
-			assertTrue(mgrIso.firstTimeSetup.isIdle)
+			assertTrue(mgrIso.firstTimeSetup.captureState.name == "IDLE")
 			assertEquals(0, mgrIso.firstTimeSetup.snapshot(skel).frameCount)
 			mgrIso.handleProportionsAction("cancel")
 		} finally {
@@ -1319,7 +1333,9 @@ class OvernightUnifiedIntegrationTest {
 				waist.setRotation(qWaist)
 				val t0Ns = 10_000_000_000L
 				for (step in 0 until 25) {
-					skel.updatePose(t0Ns + step * 5_000_000L)
+					val now = t0Ns + step * 5_000_000L
+					all.stampPackets(now)
+					skel.updatePose(now)
 				}
 				assertTrue(skel.analyticalSpine.isActive, "AnalyticalSmoothSpine must engage during crouched forward lean")
 				val chChangeDeg = IkMath.quatAngleDeg(skel.chestBone.getLocalRotation(), qChest)
@@ -1376,19 +1392,21 @@ class OvernightUnifiedIntegrationTest {
 						imus[k].setRotation(seq.qRaw[i][k])
 						imus[k].setAcceleration(seq.aLocal[i][k])
 					}
-					mgr.preUpdatePose(t0Ns + (seq.tSec[i] * 1e9).toLong())
+					mgr.feedPackets(all, t0Ns + (seq.tSec[i] * 1e9).toLong())
 				}
 				if (useFirstTimeSetup) {
-					val stopSnap = mgr.handleFirstTimeSetupAction("stop")
+					mgr.handleFirstTimeSetupAction("stop")
+					val stopSnap = mgr.awaitCalibration()
 					assertTrue(stopSnap.firstTimeSetup.summary?.ok == true)
 					assertTrue((stopSnap.firstTimeSetup.summary?.strapWarmStartReadyCount ?: 0) > 0)
 				} else {
-					val stopSnap = mgr.handleProportionsAction("stop")
+					mgr.handleProportionsAction("stop")
+					val stopSnap = mgr.awaitCalibration()
 					assertTrue(stopSnap.proportions.proposal?.ok == true)
 					assertTrue(stopSnap.proportions.proposal?.mountingAvailable == true)
 				}
 				// Prime a pre-existing warm-started + GREEN edge state in the old mount frame
-				assertEquals(8, mgr.trackerPositionEstimator.loadWarmStartPerEdgeGuarded(sentinelOffsets))
+				assertEquals(8, mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(sentinelOffsets.mapValues { it.value.toDoubleArray() }))
 				mgr.trackerPositionEstimator.onMountingOrFullReset(skel)
 				assertTrue(mgr.trackerPositionEstimator.isEdgeGreen(2))
 				val beforeU = DoubleArray(6)

@@ -3,15 +3,13 @@ package dev.slimevr.unit
 import com.sun.management.GarbageCollectionNotificationInfo
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
+import dev.slimevr.tracking.processor.ik.CalibrationSig28
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
 import dev.slimevr.tracking.processor.ik.IkCaptureBuffer
 import dev.slimevr.tracking.processor.ik.IkDefaults
-import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
-import dev.slimevr.tracking.processor.ik.OtpeLegacyBatchWarmStart
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -21,13 +19,10 @@ import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
-import org.apache.commons.math3.linear.Array2DRowRealMatrix
-import org.apache.commons.math3.linear.EigenDecomposition
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.lang.management.ManagementFactory
@@ -152,621 +147,6 @@ class BatchHeapLimit128MTest {
 				r.output.contains("ALL_128M_BATCH_STAGES_PASSED"),
 				"$xmxArg stage=${r.stageName} missing completion marker:\n${r.output}",
 			)
-		}
-	}
-
-	@Test
-	fun testRealSlimebinBatchWarmStartDoubleParityBelowOneMillimeter() {
-		val uc = 0.19991
-		val ch = 0.19991
-		val wa = 0.18464
-		val hp = 0.041122817
-		val th = 0.41781
-		val sn = 0.50828
-		val ua = 0.31701
-		val hw = 0.26
-		val sw = 0.35
-
-		val realWindows = listOf(
-			Triple(OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_105837, 144.0 to 260.0, "105837"),
-			Triple(OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_060149, 0.0 to 30.0, "060149"),
-			Triple(OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_075537, 0.0 to 30.0, "075537"),
-			Triple(OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_231106, 617.0 to 652.8, "231106"),
-			Triple(OnlineTrackerPositionEstimatorTest.REAL_SLIMEBIN_120851, 24.7 to 48.9, "120851"),
-		)
-		assumeTrue(realWindows.all { it.first.exists() }, "Required real .slimebin captures not present")
-
-		data class WindowParityResult(
-			val label: String,
-			val nW: Int,
-			val streamedSize: Int,
-			val refSize: Int,
-			val sessionMaxDiffCm: Double,
-			val worstEdge: String,
-		)
-		val exec = Executors.newFixedThreadPool(min(realWindows.size, Runtime.getRuntime().availableProcessors().coerceIn(4, 8)))
-		var completedNormally = false
-		val parityResults = try {
-			val futures = realWindows.map { (file, win, label) ->
-				exec.submit(
-					Callable {
-						val sl = Session10HardeningTest.loadSlimebinSlice(file, win.first, win.second, stride = 3)
-						val rc0 = sl.rc[0]
-						val nW = sl.t.indices.takeWhile { sl.rc[it] == rc0 }.size
-						if (nW < 100) {
-							return@Callable WindowParityResult(label, nW, 0, 0, 0.0, "")
-						}
-						val tW = DoubleArray(nW) { sl.t[it] - sl.t[0] }
-						val rW = DoubleArray(nW * 81)
-						val aW = DoubleArray(nW * 27)
-						val fmW = IntArray(nW) { 0x1FF }
-						for (i in 0 until nW) {
-							System.arraycopy(sl.rAdjAll[i], 0, rW, i * 81, 81)
-							System.arraycopy(sl.aWorldAll[i], 0, aW, i * 27, 27)
-						}
-
-						val streamed = OtpeLegacyBatchWarmStart.solveBatchZpSvf4WarmStart(
-							n = nW,
-							tSec = tW,
-							rAligned = rW,
-							aWorld = aW,
-							freshMask = fmW,
-							hasWaist = true,
-							hasLeftArm = true,
-							hasRightArm = true,
-							upperChestLen = uc,
-							chestLen = ch,
-							waistLen = wa,
-							hipLen = hp,
-							upperLegLen = th,
-							lowerLegLen = sn,
-							upperArmLen = ua,
-							hipsWidth = hw,
-							shouldersWidth = sw,
-						)
-						val refDouble = referenceDoublePrecisionSolveBatchZpSvf4(
-							n = nW,
-							tSec = tW,
-							rAligned = rW,
-							aWorld = aW,
-							freshMask = fmW,
-							upperChestLen = uc,
-							chestLen = ch,
-							waistLen = wa,
-							hipLen = hp,
-							upperLegLen = th,
-							lowerLegLen = sn,
-							upperArmLen = ua,
-							hipsWidth = hw,
-							shouldersWidth = sw,
-						)
-
-						var sessionMaxDiffCm = 0.0
-						var worstEdge = ""
-						if (streamed.size == 8 && refDouble.size == 8) {
-							for (ed in OnlineTrackerPositionEstimator.EDGES) {
-								val uNew = streamed[ed.name]!!
-								val uRef = refDouble[ed.name]!!
-								val dpCm = sqrt(
-									(uNew[0] - uRef[0]) *
-										(uNew[0] - uRef[0]) +
-										(uNew[1] - uRef[1]) *
-										(uNew[1] - uRef[1]) +
-										(uNew[2] - uRef[2]) *
-										(uNew[2] - uRef[2]),
-								) *
-									100.0
-								val dcCm = sqrt(
-									(uNew[3] - uRef[3]) *
-										(uNew[3] - uRef[3]) +
-										(uNew[4] - uRef[4]) *
-										(uNew[4] - uRef[4]) +
-										(uNew[5] - uRef[5]) *
-										(uNew[5] - uRef[5]),
-								) *
-									100.0
-								val edgeMax = max(dpCm, dcCm)
-								if (edgeMax > sessionMaxDiffCm) {
-									sessionMaxDiffCm = edgeMax
-									worstEdge = ed.name
-								}
-							}
-						}
-						WindowParityResult(label, nW, streamed.size, refDouble.size, sessionMaxDiffCm, worstEdge)
-					},
-				)
-			}
-			val out = futures.map { f ->
-				try {
-					f.get()
-				} catch (e: ExecutionException) {
-					throw (e.cause ?: e)
-				}
-			}
-			completedNormally = true
-			out
-		} finally {
-			if (completedNormally) {
-				exec.shutdown()
-			} else {
-				exec.shutdownNow()
-			}
-			exec.awaitTermination(30L, TimeUnit.SECONDS)
-		}
-
-		var overallMaxDiffCm = 0.0
-		for (r in parityResults) {
-			assumeTrue(r.nW >= 100, "${r.label} contiguous frames too few: ${r.nW}")
-			assertEquals(8, r.streamedSize)
-			assertEquals(8, r.refSize)
-			if (r.sessionMaxDiffCm > overallMaxDiffCm) overallMaxDiffCm = r.sessionMaxDiffCm
-			println(
-				"[SlimebinParity ${r.label}] n=${r.nW} maxDiff=${"%.6f".format(r.sessionMaxDiffCm)} cm (worstEdge=${r.worstEdge})",
-			)
-			assertTrue(
-				r.sessionMaxDiffCm < 0.1,
-				"${r.label} streaming vs d=81 Double parity exceeded 0.1 cm: ${r.sessionMaxDiffCm} cm on ${r.worstEdge}",
-			)
-		}
-		println("[SlimebinParity SUMMARY] overallMaxDiff=${"%.6f".format(overallMaxDiffCm)} cm (< 0.1 cm gate)")
-	}
-
-	companion object {
-		private fun clampVec3Ref(u: DoubleArray, off: Int, maxM: Double) {
-			val n2 = u[off] * u[off] + u[off + 1] * u[off + 1] + u[off + 2] * u[off + 2]
-			if (!n2.isFinite()) {
-				u[off] = 0.0
-				u[off + 1] = 0.0
-				u[off + 2] = 0.0
-				return
-			}
-			if (n2 > maxM * maxM) {
-				val s = maxM / sqrt(n2)
-				u[off] *= s
-				u[off + 1] *= s
-				u[off + 2] *= s
-			}
-		}
-
-		private fun clampRadialAndNormRef(u: DoubleArray, off: Int, maxRad: Double, maxNorm: Double) {
-			clampVec3Ref(u, off, maxNorm)
-			val rx = u[off]
-			val rz = u[off + 2]
-			val r2 = rx * rx + rz * rz
-			if (r2 > maxRad * maxRad && r2 > 1e-18) {
-				val s = maxRad / sqrt(r2)
-				u[off] = rx * s
-				u[off + 2] = rz * s
-			}
-			clampVec3Ref(u, off, maxNorm)
-		}
-
-		private fun clampEndpointDeviationRef(u: DoubleArray, off: Int, nom: DoubleArray, maxDev: Double) {
-			val dx = u[off] - nom[off]
-			val dy = u[off + 1] - nom[off + 1]
-			val dz = u[off + 2] - nom[off + 2]
-			val d2 = dx * dx + dy * dy + dz * dz
-			if (!d2.isFinite()) {
-				u[off] = nom[off]
-				u[off + 1] = nom[off + 1]
-				u[off + 2] = nom[off + 2]
-				return
-			}
-			if (d2 > maxDev * maxDev) {
-				val s = maxDev / sqrt(d2)
-				u[off] = nom[off] + dx * s
-				u[off + 1] = nom[off + 1] + dy * s
-				u[off + 2] = nom[off + 2] + dz * s
-			}
-		}
-
-		private fun maxRadialRef(e: Int, isChild: Boolean): Double = when (e) {
-			0 -> 0.13
-			1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> if (isChild) 0.22 else 0.14
-			2, 3 -> if (isChild) 0.13 else 0.295
-			4, 5 -> if (isChild) 0.11 else 0.13
-			6, 7 -> if (isChild) 0.13 else 0.295
-			else -> 0.295
-		}
-
-		private fun isValidSingleEdgeGeometryRef(
-			e: Int,
-			v0: Double,
-			v1: Double,
-			v2: Double,
-			v3: Double,
-			v4: Double,
-			v5: Double,
-		): Boolean {
-			if (!v0.isFinite() || !v1.isFinite() || !v2.isFinite() || !v3.isFinite() || !v4.isFinite() || !v5.isFinite()) {
-				return false
-			}
-			val normP = sqrt(v0 * v0 + v1 * v1 + v2 * v2)
-			val normC = sqrt(v3 * v3 + v4 * v4 + v5 * v5)
-			val radP = hypot(v0, v2)
-			val radC = hypot(v3, v5)
-			if (normP > IkHeadingConfigManager.MAX_SAVED_LEVER_NORM_M ||
-				normC > IkHeadingConfigManager.MAX_SAVED_LEVER_NORM_M ||
-				radP > IkHeadingConfigManager.MAX_SAVED_RADIAL_M ||
-				radC > IkHeadingConfigManager.MAX_SAVED_RADIAL_M
-			) {
-				return false
-			}
-			when (e) {
-				1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> if (v4 >= 0.0) return false
-				2, 3 -> if (v4 <= 0.0) return false
-				4, 5 -> if (v1 >= 0.0 || v4 <= 0.0) return false
-				6, 7 -> if (v4 <= 0.0) return false
-			}
-			return true
-		}
-
-		/**
-		 * Exact full-width d=81 / d=27 Double-precision baseline reference matching HEAD before
-		 * memory-bounded Float32 tree streaming.
-		 */
-		private fun referenceDoublePrecisionSolveBatchZpSvf4(
-			n: Int,
-			tSec: DoubleArray,
-			rAligned: DoubleArray,
-			aWorld: DoubleArray,
-			freshMask: IntArray,
-			upperChestLen: Double,
-			chestLen: Double,
-			waistLen: Double,
-			hipLen: Double,
-			upperLegLen: Double,
-			lowerLegLen: Double,
-			upperArmLen: Double,
-			hipsWidth: Double,
-			shouldersWidth: Double,
-		): Map<String, DoubleArray> {
-			val anatCold = OnlineTrackerPositionEstimator.buildAnatColdPriors(
-				upperChestLen,
-				chestLen,
-				waistLen,
-				hipLen,
-				upperLegLen,
-				lowerLegLen,
-				upperArmLen,
-				hipsWidth,
-				shouldersWidth,
-			)
-			val lHp = max(0.02, hipLen)
-			val lCh = max(0.10, upperChestLen + chestLen)
-			val lTh = max(0.10, upperLegLen)
-			val lSn = max(0.10, lowerLegLen)
-			val lUa = max(0.10, upperArmLen)
-
-			val rIn = DoubleArray(n * 81)
-			val aIn = DoubleArray(n * 27)
-			val cleanFresh = IntArray(n)
-			for (i in 0 until n) {
-				val mask = freshMask[i]
-				var cm = 0
-				val aBase = i * 27
-				val rBase = i * 81
-				for (k in 0 until 9) {
-					val aOff = aBase + k * 3
-					val rOff = rBase + k * 9
-					var ok = (mask and (1 shl k)) != 0
-					if (ok) {
-						for (m in 0 until 3) if (!aWorld[aOff + m].isFinite()) ok = false
-						for (m in 0 until 9) if (!rAligned[rOff + m].isFinite()) ok = false
-					}
-					if (ok) {
-						aIn[aOff + 0] = aWorld[aOff + 0]
-						aIn[aOff + 1] = aWorld[aOff + 1]
-						aIn[aOff + 2] = aWorld[aOff + 2]
-						System.arraycopy(rAligned, rOff, rIn, rOff, 9)
-						cm = cm or (1 shl k)
-					} else {
-						rIn[rOff + 0] = 1.0
-						rIn[rOff + 4] = 1.0
-						rIn[rOff + 8] = 1.0
-					}
-				}
-				cleanFresh[i] = cm
-			}
-
-			val aF = DoubleArray(n * 27)
-			val aD2 = DoubleArray(n * 27)
-			val rF = DoubleArray(n * 81)
-			val kF = DoubleArray(n * 81)
-			IkMath.zpSvf4AndAccel(aIn, n, 27, tSec, 4.5, OnlineTrackerPositionEstimator.MAX_DT_S, aF, aD2)
-			IkMath.zpSvf4AndAccel(rIn, n, 81, tSec, 4.5, OnlineTrackerPositionEstimator.MAX_DT_S, rF, kF)
-
-			val dtV = DoubleArray(n)
-			val dt0 = if (n >= 2) tSec[1] - tSec[0] else 0.006
-			dtV[0] = if (dt0.isFinite()) dt0.coerceIn(0.0, OnlineTrackerPositionEstimator.MAX_DT_S) else 0.0
-			for (i in 1 until n) {
-				val d = tSec[i] - tSec[i - 1]
-				dtV[i] = if (d.isFinite()) d.coerceIn(0.0, OnlineTrackerPositionEstimator.MAX_DT_S) else 0.0
-			}
-			val tStart = tSec[0]
-			val tEnd = tSec[n - 1]
-			val interior = BooleanArray(n)
-			var interiorCount = 0
-			for (i in 0 until n) {
-				val inWin = (tSec[i] - tStart >= 0.35) && (tEnd - tSec[i] >= 0.35)
-				interior[i] = inWin
-				if (inWin) interiorCount++
-			}
-			if (interiorCount < 30) interior.fill(true)
-
-			val sigK = Array(9) { DoubleArray(9) }
-			val quietSq = OnlineTrackerPositionEstimator.BCLS_QUIET_K_FROB_MAX * OnlineTrackerPositionEstimator.BCLS_QUIET_K_FROB_MAX
-			for (k in 0 until 9) {
-				var qDtSum = 0.0
-				val sig = sigK[k]
-				val bit = 1 shl k
-				for (i in 0 until n) {
-					if (!interior[i] || (cleanFresh[i] and bit) == 0) continue
-					val kOff = i * 81 + k * 9
-					var kSq = 0.0
-					for (m in 0 until 9) {
-						val kv = kF[kOff + m]
-						kSq += kv * kv
-					}
-					if (!kSq.isFinite() || kSq >= quietSq) continue
-					val dt = dtV[i]
-					if (dt <= 0.0) continue
-					qDtSum += dt
-					for (r in 0 until 3) {
-						val k0r = kF[kOff + r]
-						val k1r = kF[kOff + 3 + r]
-						val k2r = kF[kOff + 6 + r]
-						for (c in r until 3) {
-							val v = dt * (k0r * kF[kOff + c] + k1r * kF[kOff + 3 + c] + k2r * kF[kOff + 6 + c])
-							sig[r * 3 + c] += v
-							if (c != r) sig[c * 3 + r] += v
-						}
-					}
-				}
-				if (qDtSum >= OnlineTrackerPositionEstimator.BCLS_MIN_QUIET_DT_S) {
-					val inv = 1.0 / qDtSum
-					for (m in 0 until 9) sig[m] *= inv
-				} else {
-					sig.fill(0.0)
-					sig[0] = OnlineTrackerPositionEstimator.BCLS_DEFAULT_SIGMA_K
-					sig[4] = OnlineTrackerPositionEstimator.BCLS_DEFAULT_SIGMA_K
-					sig[8] = OnlineTrackerPositionEstimator.BCLS_DEFAULT_SIGMA_K
-				}
-			}
-
-			val charLens = doubleArrayOf(0.24, 0.32, 0.42, 0.42, 0.46, 0.46, 0.30, 0.30, 0.56)
-			val lam = OnlineTrackerPositionEstimator.COLD_LAMBDA
-			val out = LinkedHashMap<String, DoubleArray>(8)
-			for (ed in OnlineTrackerPositionEstimator.EDGES) {
-				val e = ed.index
-				val p = ed.parent
-				val c = ed.child
-				val nom = anatCold[e]
-				val reqMask = (1 shl p) or (1 shl c)
-				var vc = 0
-				for (i in 0 until n) if (interior[i] && (cleanFresh[i] and reqMask) == reqMask) vc++
-				if (vc < 25) {
-					out[ed.name] = nom.copyOf()
-					continue
-				}
-				val uPr = nom.copyOf()
-				val uCur = nom.copyOf()
-				val gRaw = DoubleArray(36)
-				val rhsE = DoubleArray(6)
-				val bias6 = DoubleArray(36)
-				val matRaw = Array(6) { DoubleArray(6) }
-				val matBias = Array(6) { DoubleArray(6) }
-				val matDiff = Array(6) { DoubleArray(6) }
-				val matDeb = Array(6) { DoubleArray(6) }
-				val rhsDeb = DoubleArray(6)
-				val aMat = DoubleArray(18)
-				val yVec = DoubleArray(3)
-				val ebFl = DoubleArray(6)
-				val lamMode = DoubleArray(6)
-				val dBase = max(
-					OnlineTrackerPositionEstimator.CAUCHY_FLOOR_MPS2,
-					OnlineTrackerPositionEstimator.CAUCHY_EDGE_LEN_COEFF * charLens[e],
-				)
-				for (iter in 0 until 4) {
-					gRaw.fill(0.0)
-					rhsE.fill(0.0)
-					var wDtSum = 0.0
-					for (i in 0 until n) {
-						if (!interior[i] || (cleanFresh[i] and reqMask) != reqMask) continue
-						val dt = dtV[i]
-						if (dt <= 0.0) continue
-						val pKOff = i * 81 + p * 9
-						val cKOff = i * 81 + c * 9
-						val pAOff = i * 27 + p * 3
-						val cAOff = i * 27 + c * 3
-						var apSq = 0.0
-						var acSq = 0.0
-						for (m in 0 until 3) {
-							val ap = aF[pAOff + m]
-							val ac = aF[cAOff + m]
-							apSq += ap * ap
-							acSq += ac * ac
-						}
-						if (!apSq.isFinite() || !acSq.isFinite() || apSq > 35.0 * 35.0 || acSq > 35.0 * 35.0) continue
-						var kpSq = 0.0
-						var kcSq = 0.0
-						for (m in 0 until 9) {
-							val kpVal = kF[pKOff + m]
-							val kcVal = kF[cKOff + m]
-							kpSq += kpVal * kpVal
-							kcSq += kcVal * kcVal
-						}
-						if (!kpSq.isFinite() || !kcSq.isFinite() || kpSq > 250.0 * 250.0 || kcSq > 250.0 * 250.0) continue
-						val kp = sqrt(kpSq)
-						val kc = sqrt(kcSq)
-						if (max(kp, kc) < 2.0) continue
-						if (e in 2..5 && kc < 2.0) continue
-						var rSq = 0.0
-						var ySq = 0.0
-						for (row in 0 until 3) {
-							val pRow = pKOff + row * 3
-							val cRow = cKOff + row * 3
-							val aRow = row * 6
-							aMat[aRow + 0] = kF[pRow + 0]
-							aMat[aRow + 1] = kF[pRow + 1]
-							aMat[aRow + 2] = kF[pRow + 2]
-							aMat[aRow + 3] = -kF[cRow + 0]
-							aMat[aRow + 4] = -kF[cRow + 1]
-							aMat[aRow + 5] = -kF[cRow + 2]
-							val yVal = aF[cAOff + row] - aF[pAOff + row]
-							yVec[row] = yVal
-							ySq += yVal * yVal
-							val pred = aMat[aRow + 0] *
-								uCur[0] +
-								aMat[aRow + 1] *
-								uCur[1] +
-								aMat[aRow + 2] *
-								uCur[2] +
-								aMat[aRow + 3] *
-								uCur[3] +
-								aMat[aRow + 4] *
-								uCur[4] +
-								aMat[aRow + 5] *
-								uCur[5]
-							val res = yVal - pred
-							rSq += res * res
-						}
-						if (!rSq.isFinite() || !ySq.isFinite()) continue
-						val dSc = dBase + OnlineTrackerPositionEstimator.CAUCHY_Y_ALPHA * sqrt(ySq)
-						val ratioSq = rSq / (dSc * dSc)
-						val dtC = dt / (1.0 + ratioSq * ratioSq)
-						wDtSum += dtC
-						for (a in 0 until 6) {
-							val a0 = aMat[a]
-							val a1 = aMat[6 + a]
-							val a2 = aMat[12 + a]
-							rhsE[a] += dtC * (a0 * yVec[0] + a1 * yVec[1] + a2 * yVec[2])
-							for (b in a until 6) {
-								val v = dtC * (a0 * aMat[b] + a1 * aMat[6 + b] + a2 * aMat[12 + b])
-								gRaw[a * 6 + b] += v
-								if (b != a) gRaw[b * 6 + a] += v
-							}
-						}
-					}
-					bias6.fill(0.0)
-					for (r in 0 until 3) {
-						for (col in 0 until 3) {
-							bias6[r * 6 + col] = wDtSum * sigK[p][r * 3 + col]
-							bias6[(3 + r) * 6 + (3 + col)] = wDtSum * sigK[c][r * 3 + col]
-						}
-					}
-					for (r in 0 until 6) for (col in 0 until 6) matRaw[r][col] = gRaw[r * 6 + col]
-					val decRaw = EigenDecomposition(Array2DRowRealMatrix(matRaw, false))
-					val eigsRaw = decRaw.realEigenvalues
-					val vRaw = decRaw.v
-					for (k in 0 until 6) {
-						val rawD = max(0.0, eigsRaw[k])
-						var bD = 0.0
-						for (r in 0 until 6) {
-							val vr = vRaw.getEntry(r, k)
-							var bvc = 0.0
-							for (col in 0 until 6) bvc += bias6[r * 6 + col] * vRaw.getEntry(col, k)
-							bD += vr * bvc
-						}
-						val bPos = max(0.0, bD)
-						val debD = if (wDtSum > 1e-6 && rawD > 2.5 * bPos && rawD >= 12.0) {
-							max(rawD - bPos, 0.35 * rawD)
-						} else {
-							rawD
-						}
-						ebFl[k] = debD
-						lamMode[k] = if (debD < 25.0) {
-							min(lam * 100.0, lam * (25.0 / max(debD, 0.5)).pow(1.5))
-						} else {
-							lam
-						}
-					}
-					for (r in 0 until 6) {
-						for (col in r until 6) {
-							var sumA = 0.0
-							var sumL = 0.0
-							for (k in 0 until 6) {
-								val vr = vRaw.getEntry(r, k)
-								val vc = vRaw.getEntry(col, k)
-								val lK = lamMode[k]
-								sumA += (ebFl[k] + lK) * vr * vc
-								sumL += lK * vr * vc
-							}
-							matDeb[r][col] = sumA
-							matDeb[col][r] = sumA
-							matBias[r][col] = sumL
-							matBias[col][r] = sumL
-						}
-					}
-					for (r in 0 until 6) {
-						var lp = 0.0
-						for (col in 0 until 6) lp += matBias[r][col] * uPr[col]
-						rhsDeb[r] = rhsE[r] + lp
-					}
-					val sol = IkMath.solveLinearSystem(matDeb, rhsDeb, uPr)
-					System.arraycopy(sol, 0, uCur, 0, 6)
-					when (e) {
-						0 -> {
-							uCur[1] = uCur[1].coerceIn(-0.02, lHp)
-							uCur[4] = min(uCur[4], 0.02)
-						}
-
-						1, IkDefaults.EDGE_HIP_CHEST_DIRECT -> {
-							uCur[1] = max(uCur[1], -0.02)
-							uCur[4] = min(uCur[4], -OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lCh)
-						}
-
-						2, 3 -> {
-							uCur[4] = max(uCur[4], OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lTh)
-						}
-
-						4, 5 -> {
-							uCur[1] = min(uCur[1], -OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lTh)
-							uCur[4] = max(uCur[4], OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lSn)
-						}
-
-						6, 7 -> {
-							uCur[4] = max(uCur[4], OnlineTrackerPositionEstimator.ANAT_AXIAL_FRAC * lUa)
-						}
-					}
-					clampVec3Ref(uCur, 0, OnlineTrackerPositionEstimator.MAX_LEVER_M)
-					clampVec3Ref(uCur, 3, OnlineTrackerPositionEstimator.MAX_LEVER_M)
-				}
-				for (r in 0 until 6) for (col in 0 until 6) matDiff[r][col] = gRaw[r * 6 + col] - bias6[r * 6 + col]
-				val decFinal = EigenDecomposition(Array2DRowRealMatrix(matDiff, false))
-				val eigsFinal = decFinal.realEigenvalues
-				val vFinal = decFinal.v
-				var minEig = Double.POSITIVE_INFINITY
-				for (k in 0 until 6) {
-					var rawD = 0.0
-					for (r in 0 until 6) {
-						val vr = vFinal.getEntry(r, k)
-						var gvc = 0.0
-						for (col in 0 until 6) gvc += gRaw[r * 6 + col] * vFinal.getEntry(col, k)
-						rawD += vr * gvc
-					}
-					val chk = eigsFinal[k].coerceIn(0.0, max(0.0, rawD))
-					if (chk < minEig) minEig = chk
-				}
-				if (!minEig.isFinite() || minEig < 2.0 || uCur.any { !it.isFinite() }) {
-					System.arraycopy(nom, 0, uCur, 0, 6)
-				}
-				val maxP = if (e == 6 || e == 7) 0.28 else 0.15
-				val maxC = if (e == 1) 0.23 else 0.15
-				val maxRadP = maxRadialRef(e, false)
-				val maxRadC = maxRadialRef(e, true)
-				clampRadialAndNormRef(uCur, 0, maxRadP, 0.445)
-				clampRadialAndNormRef(uCur, 3, maxRadC, 0.445)
-				clampEndpointDeviationRef(uCur, 0, nom, maxP)
-				clampEndpointDeviationRef(uCur, 3, nom, maxC)
-				clampRadialAndNormRef(uCur, 0, maxRadP, 0.445)
-				clampRadialAndNormRef(uCur, 3, maxRadC, 0.445)
-				if (!isValidSingleEdgeGeometryRef(e, uCur[0], uCur[1], uCur[2], uCur[3], uCur[4], uCur[5])) {
-					System.arraycopy(nom, 0, uCur, 0, 6)
-				}
-				out[ed.name] = uCur.copyOf()
-			}
-			return out
 		}
 	}
 }
@@ -1045,7 +425,7 @@ object BatchHeapLimit128MChildRunner {
 			IkMath.quatToMat3(qThR, rSlTmp, 4 * 9)
 			IkMath.quatToMat3(qShL, rSlTmp, 5 * 9)
 			IkMath.quatToMat3(qShR, rSlTmp, 6 * 9)
-			AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+			CalibrationSig28.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
 			val qNkEff = (qHd * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
 			val qChEff = (qCh * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
 			val qWaEff = (qWa * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
@@ -1360,6 +740,7 @@ object BatchHeapLimit128MChildRunner {
 			for (i in 0 until nFrames) {
 				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				all.stampPackets(t0Ns + i * dtNs)
 				setup.captureTickFromSkeleton(skel, t0Ns + i * dtNs)
 			}
 			val capSnap = setup.snapshot(skel)
@@ -1383,15 +764,7 @@ object BatchHeapLimit128MChildRunner {
 			val stopView = setup.stopAndSolve(skel, est)
 			val sum = stopView.summary ?: error("FirstTimeSetup stopAndSolve produced null summary: ${stopView.errorMessage}")
 			require(sum.ok) { "FirstTimeSetup unassigned solve failed: ${sum.message}" }
-			val expectedStopFrames = if (capSnap.frameCount > 16_000) (capSnap.frameCount + 1) / 2 else capSnap.frameCount
-			require(stopView.frameCount == expectedStopFrames) {
-				"Expected $expectedStopFrames post-solve frames, got ${stopView.frameCount}"
-			}
-			if (nFrames > maxBufferedFrames) {
-				require(stopView.frameCount in (maxBufferedFrames / 2)..maxBufferedFrames) {
-					"Compacted stopView.frameCount=${stopView.frameCount} outside ${maxBufferedFrames / 2}..$maxBufferedFrames"
-				}
-			}
+			require(stopView.frameCount == 0) { "A solved role proposal must release its capture" }
 			if (minElapsedSec > 0.0) {
 				require(stopView.elapsedSec >= minElapsedSec) {
 					"FirstTimeSetup stopView.elapsedSec=${stopView.elapsedSec} < $minElapsedSec"
@@ -1416,7 +789,7 @@ object BatchHeapLimit128MChildRunner {
 				onNoMountingApplied = {},
 			)
 			require(mountingCallbackFired) { "FirstTimeSetup apply did not fire onMountingApplied" }
-			require(setup.isIdle) { "FirstTimeSetup must return to IDLE after apply" }
+			require(setup.captureState.name == "IDLE") { "FirstTimeSetup must return to IDLE after apply" }
 			for (k in 0 until 9) {
 				require(imus[k].trackerPosition == POSITIONS_9T[k]) {
 					"Tracker $k assigned to ${imus[k].trackerPosition} instead of ${POSITIONS_9T[k]}"
@@ -1455,6 +828,7 @@ object BatchHeapLimit128MChildRunner {
 			for (i in 0 until nFrames) {
 				val tSec = i * DT_S
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				all.stampPackets(t0Ns + i * DT_NS)
 				setup.captureTickFromSkeleton(skel, t0Ns + i * DT_NS)
 			}
 			val stopView = setup.stopAndSolve(skel, est)
@@ -1484,7 +858,7 @@ object BatchHeapLimit128MChildRunner {
 				onNoMountingApplied = {},
 			)
 			require(mountingCallbackFired) { "FirstTimeSetup assigned apply did not fire onMountingApplied" }
-			require(setup.isIdle) { "FirstTimeSetup assigned must return to IDLE after apply" }
+			require(setup.captureState.name == "IDLE") { "FirstTimeSetup assigned must return to IDLE after apply" }
 			require(est.warmStarted && est.nGreenEdges() == 8 && est.isAllGreen()) {
 				"Expected 8/8 GREEN warm-started edges in assigned mode, got ${est.nGreenEdges()}"
 			}
@@ -1517,6 +891,7 @@ object BatchHeapLimit128MChildRunner {
 			for (i in 0 until nFrames) {
 				val tSec = i * dtS
 				pushSynthToTrackers(gen, tSec, headT, lHandT, rHandT, imus)
+				all.stampPackets(t0Ns + i * dtNs)
 				mounting.tickFromSkeleton(skel, t0Ns + i * dtNs)
 			}
 			val buffered = mounting.bufferedFrameCount
@@ -1585,6 +960,7 @@ object BatchHeapLimit128MChildRunner {
 					if (lSq > maxFootAccSq) maxFootAccSq = lSq
 					if (rSq > maxFootAccSq) maxFootAccSq = rSq
 				}
+				all.stampPackets(t0Ns + i * dtNs)
 				prop.captureTickFromSkeleton(skel, t0Ns + i * dtNs)
 			}
 			if (includeFeet) {
@@ -1624,7 +1000,7 @@ object BatchHeapLimit128MChildRunner {
 			require(prop.applyLastProposal(skel, applyMounting = true)) { "Proportions applyLastProposal returned false" }
 
 			est.setNominalPriorsFromSkeleton(skel)
-			val loaded = est.loadWarmStartDoubleArrays(ws)
+			val loaded = est.mergeWarmStartPerEdgeGuarded(ws, strapGamma = res.solvedStrapGamma)
 			est.onMountingOrFullReset(skel)
 			require(loaded == 8 && est.nGreenEdges() == 8 && est.isAllGreen()) {
 				"Proportions warmStart failed to load 8/8 GREEN edges: loaded=$loaded nGreen=${est.nGreenEdges()}"

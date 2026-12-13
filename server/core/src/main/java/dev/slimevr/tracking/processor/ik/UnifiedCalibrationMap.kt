@@ -396,9 +396,6 @@ internal class MapSolveContext(
 	val driftInvSigBias: Double,
 	val driftInvQBi: Double,
 	val driftInvSigJump: Double,
-	val r8UsePseudoHuber: Boolean,
-	val r8ArmUsePseudoHuber: Boolean,
-	val r8PseudoHuberD: Double,
 	val epR2L: IntArray,
 	val nEpR2L: Int,
 	val epR2R: IntArray,
@@ -499,7 +496,9 @@ internal class MapSolveContext(
 	val rPert: DoubleArray = DoubleArray(nTot)
 	val rTrial: DoubleArray = DoubleArray(nTot)
 	val wLoss: DoubleArray = DoubleArray(nTot)
-	val jColMajor: DoubleArray = DoubleArray(pDim * nTot)
+
+	// Separate columns keep the full Jacobian off the G1 humongous allocation path.
+	val jColMajor = Array(pDim) { DoubleArray(nTot) }
 	val hMat: DoubleArray = DoubleArray(pDim * pDim)
 	val hDataDisp: DoubleArray = DoubleArray(pDim * pDim)
 	val aMat: DoubleArray = DoubleArray(pDim * pDim)
@@ -591,16 +590,10 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 	// Drift spline knots (~18 s spacing, pinned at knot nearest t_0); optical slots get 0 drift knots.
 	// In fixedBoneLengths mode, decouple drift across detected non-physical teleport/splice breaks so
 	// multi-minute gaps spliced into 1 tick do not drag t_0 mountings.
-	val baseKnots = if (config.enableDriftSplines) (durSec / 18.0).roundToInt().plus(1).coerceIn(2, 7) else 1
+	val baseKnots = ((durSec / 18.0).roundToInt() + 1).coerceIn(2, 7)
 	val knotList = ArrayList<Double>(9)
-	if (baseKnots <= 1) {
-		knotList.add(tStartSec)
-	} else {
-		for (j in 0 until baseKnots) {
-			knotList.add(tStartSec + (tEndSec - tStartSec) * j.toDouble() / (baseKnots - 1).toDouble())
-		}
-	}
-	if (config.fixedBoneLengths && config.enableDriftSplines && spliceBreakTimes.isNotEmpty() && durSec > 1.0) {
+	for (j in 0 until baseKnots) knotList.add(tStartSec + (tEndSec - tStartSec) * j / (baseKnots - 1))
+	if (config.fixedBoneLengths && spliceBreakTimes.isNotEmpty() && durSec > 1.0) {
 		for (tb in spliceBreakTimes) {
 			if (tb <= tStartSec + 0.5 || tb >= tEndSec - 0.5) continue
 			knotList.removeAll { it > tStartSec + 0.01 && it < tEndSec - 0.01 && abs(it - tb) < 1.0 }
@@ -642,7 +635,7 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 		nKnots = nKnots,
 		knotT = knotT,
 		fixedKnotIdx = fixedK,
-		enableDrift = config.enableDriftSplines && nDriftSlots > 0,
+		enableDrift = nDriftSlots > 0,
 		solveBones = solveBones,
 		driftSlotIndex = driftSlotIndex,
 		nDriftSlots = nDriftSlots,
@@ -1169,11 +1162,11 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		0
 	}
 	// Card-6 Part A: unified spineCopl sigma + N_eff normalization on squat-gated priors
-	val invCoplSig = 1.0 / max(1e-6, config.spineCoplSigmaRad)
+	val invCoplSig = 1.0 / DEFAULT_SPINE_COPL_SIGMA_RAD
 	val coplNormInv = doubleArrayOf(1.0, 1.0)
 	val twistNormInv = 1.0
 	var sagRollNormInv = 1.0
-	if (config.spinePriorNeffNorm && mL > 0 && hasChestLower) {
+	if (mL > 0 && hasChestLower) {
 		val rtCh0 = coresets.rtLower[SLOT_CHEST]
 		if (rtCh0 != null) {
 			var sagNeff = 0.0
@@ -1344,14 +1337,12 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	val driftIsBreak = BooleanArray(nDriftSegs) { j ->
 		config.fixedBoneLengths && (layout.knotT[j + 1] - layout.knotT[j]) <= 0.01
 	}
-	// Card-6 unified physical MEMS yaw-drift prior (runtime-parameterized via SolveConfig)
-	val sigmaBiasDeg = max(1e-6, config.r8SigmaBiasDeg)
-	val qBiDeg = max(1e-6, config.r8QBiDeg)
+	// Card-6 unified physical MEMS yaw-drift prior
+	val sigmaBiasDeg = DEFAULT_R8_SIGMA_BIAS_DEG
+	val qBiDeg = DEFAULT_R8_Q_BI_DEG
 	val driftInvSigBias = 1.0 / (sigmaBiasDeg * IkDefaults.DEG_TO_RAD)
 	val driftInvQBi = 1.0 / (qBiDeg * IkDefaults.DEG_TO_RAD)
 	val driftInvSigJump = 1.0 / (25.0 * IkDefaults.DEG_TO_RAD)
-	val r8UsePseudoHuber = config.r8UsePseudoHuber
-	val r8PseudoHuberD = max(1e-6, config.r8PseudoHuberD)
 	val uEdgePrior = buildUEdgePriorVec(layout, config.initialBoneLengthsM, config.uNomPriors)
 
 	val ctx = MapSolveContext(
@@ -1410,9 +1401,6 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		driftInvSigBias = driftInvSigBias,
 		driftInvQBi = driftInvQBi,
 		driftInvSigJump = driftInvSigJump,
-		r8UsePseudoHuber = r8UsePseudoHuber,
-		r8ArmUsePseudoHuber = config.r8ArmUsePseudoHuber,
-		r8PseudoHuberD = r8PseudoHuberD,
 		epR2L = epR2L,
 		nEpR2L = nEpR2L,
 		epR2R = epR2R,
@@ -1424,7 +1412,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 
 	val sigCtrlOff = hypot(0.35 * config.handOffsetZ, 0.60 * config.handOffsetY)
 	val sigCtrlAng = sigCtrlOff / 0.30
-	val sigDistBase = max(1e-6, config.armSigDistM)
+	val sigDistBase = DEFAULT_ARM_SIG_DIST_M
 	for (aIdx in ctx.activeArms.indices) {
 		val ad = ctx.activeArms[aIdx]
 		ctx.bArms[aIdx] = buildSplineBasis(ad.tSec, layout.knotT, layout.fixedKnotIdx)
@@ -1438,7 +1426,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	return ctx
 }
 
-internal fun UnifiedCalibrationSolver.sanitizeInternalBonesToBoundsImpl(
+internal fun UnifiedCalibrationSolver.sanitizeInternalBonesToBounds(
 	bf: DoubleArray,
 	lb: DoubleArray,
 	ub: DoubleArray,
@@ -1666,7 +1654,7 @@ internal fun UnifiedCalibrationSolver.evalCurvedSpineArmShoulderInto(
 		System.arraycopy(ctx.rHpArmTmp, 0, ctx.rSlSpineTmp, 0, 9)
 		System.arraycopy(ctx.rWaArmTmp, 0, ctx.rSlSpineTmp, 9, 9)
 		System.arraycopy(rChIn, 0, ctx.rSlSpineTmp, 18, 9)
-		AnalyticalSmoothSpine.computeRawDeltasRad(ctx.rHmdSpineTmp, ctx.rSlSpineTmp, ctx.spineOut4Tmp)
+		CalibrationSig28.computeRawDeltasRad(ctx.rHmdSpineTmp, ctx.rSlSpineTmp, ctx.spineOut4Tmp)
 		val dgArr = ad.damperGain
 		val dg = if (dgArr != null && m < dgArr.size) dgArr[m] else 1.0
 		val dn = ctx.spineOut4Tmp[0] * dg
@@ -2063,7 +2051,7 @@ internal fun UnifiedCalibrationSolver.evalTorsoLegKinematicsResiduals(
 			if (rRtOpt != null) System.arraycopy(rRtOpt, ro, ctx.rSlSpineTmp, 4 * 9, 9) else System.arraycopy(rHp, ro, ctx.rSlSpineTmp, 4 * 9, 9)
 			if (rLsOpt != null) System.arraycopy(rLsOpt, ro, ctx.rSlSpineTmp, 5 * 9, 9) else System.arraycopy(rHp, ro, ctx.rSlSpineTmp, 5 * 9, 9)
 			if (rRsOpt != null) System.arraycopy(rRsOpt, ro, ctx.rSlSpineTmp, 6 * 9, 9) else System.arraycopy(rHp, ro, ctx.rSlSpineTmp, 6 * 9, 9)
-			AnalyticalSmoothSpine.computeRawDeltasRad(ctx.rHmdSpineTmp, ctx.rSlSpineTmp, ctx.spineOut4Tmp)
+			CalibrationSig28.computeRawDeltasRad(ctx.rHmdSpineTmp, ctx.rSlSpineTmp, ctx.spineOut4Tmp)
 			val dg = damperGains[m]
 			val dNk = ctx.spineOut4Tmp[0] * dg
 			val dCh = ctx.spineOut4Tmp[2] * dg
@@ -2474,7 +2462,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 				val cs = cSin[m]
 				val ajc0 = cc * cr0 + cs * cr2
 				val ajc2 = -cs * cr0 + cc * cr2
-				val w = ctx.swS[m]
+				val w = if (coresets.observed(m, pK, cK)) ctx.swS[m] else 0.0
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 0] - ajc0) * w
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 1] - cr1) * w
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 2] - ajc2) * w
@@ -2508,7 +2496,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 				val ajc0 = cc * cr0 + cs * cr2
 				val ajc2 = -cs * cr0 + cc * cr2
 
-				val w = ctx.swS[m]
+				val w = if (coresets.observed(m, pK, cK)) ctx.swS[m] else 0.0
 				outRes[ptr++] = (ajp0 - ajc0) * w
 				outRes[ptr++] = (pr1 - cr1) * w
 				outRes[ptr++] = (ajp2 - ajc2) * w
@@ -2909,8 +2897,8 @@ internal fun UnifiedCalibrationSolver.evalPriorResiduals(
 					val segEnd = j
 					val segDur = max(knotT[segEnd] - knotT[segStart], 1.0)
 					val zRate = ((ctx.fullDriftC[segEnd] - ctx.fullDriftC[segStart]) / segDur) * invSigBias
-					outRes[ptr++] = if (ctx.r8UsePseudoHuber || (isArmDrift && ctx.r8ArmUsePseudoHuber)) {
-						pseudoHuberResidual(zRate, ctx.r8PseudoHuberD)
+					outRes[ptr++] = if (isArmDrift) {
+						pseudoHuberResidual(zRate, DEFAULT_R8_PSEUDO_HUBER_D)
 					} else {
 						studentT1Residual(zRate, 1.0)
 					}
@@ -3086,12 +3074,11 @@ internal fun UnifiedCalibrationSolver.computeForwardJacobianAndNormalEq(
 		if (xj + hStep > ctx.ub[j]) hStep = -hStep
 		val xNext = (xj + hStep).coerceIn(ctx.lb[j], ctx.ub[j])
 		val actualH = xNext - xj
-		val colOff = j * nTot
 		val maskJ = layout.paramMask[j] and stageBlockMask
 		if (abs(actualH) < 1e-12) {
 			for (b in 0 until 5) {
 				if ((maskJ and blockBits[b]) != 0 && blockLens[b] > 0) {
-					jColMajor.fill(0.0, colOff + blockStarts[b], colOff + blockStarts[b] + blockLens[b])
+					jColMajor[j].fill(0.0, blockStarts[b], blockStarts[b] + blockLens[b])
 				}
 			}
 			continue
@@ -3105,7 +3092,7 @@ internal fun UnifiedCalibrationSolver.computeForwardJacobianAndNormalEq(
 				val st = blockStarts[b]
 				val en = st + blockLens[b]
 				for (i in st until en) {
-					jColMajor[colOff + i] = (rPert[i] - r0[i]) * invH
+					jColMajor[j][i] = (rPert[i] - r0[i]) * invH
 				}
 			}
 		}
@@ -3123,13 +3110,12 @@ internal fun UnifiedCalibrationSolver.computeForwardJacobianAndNormalEq(
 			continue
 		}
 		val maskA = layout.paramMask[a] and stageBlockMask
-		val offA = a * nTot
 		var ga = 0.0
 		for (b in 0 until 5) {
 			if ((maskA and blockBits[b]) != 0) {
 				val st = blockStarts[b]
 				val en = st + blockLens[b]
-				for (i in st until en) ga += jColMajor[offA + i] * wLoss[i] * r0[i]
+				for (i in st until en) ga += jColMajor[a][i] * wLoss[i] * r0[i]
 			}
 		}
 		gVec[a] = ga
@@ -3141,13 +3127,12 @@ internal fun UnifiedCalibrationSolver.computeForwardJacobianAndNormalEq(
 			}
 			val shared = maskA and layout.paramMask[c]
 			if (shared == 0) continue
-			val offC = c * nTot
 			var s = 0.0
 			for (b in 0 until 5) {
 				if ((shared and blockBits[b]) != 0) {
 					val st = blockStarts[b]
 					val en = st + blockLens[b]
-					for (i in st until en) s += jColMajor[offA + i] * wLoss[i] * jColMajor[offC + i]
+					for (i in st until en) s += jColMajor[a][i] * wLoss[i] * jColMajor[c][i]
 				}
 			}
 			hMat[a * pDim + c] = s
@@ -3182,7 +3167,7 @@ internal fun UnifiedCalibrationSolver.runBoxLm(
 	var lam = 1e-3
 
 	for (iter in 0 until maxIter) {
-		ctx.config.pacer?.maybeYield(0L)
+		checkCalculation()
 		ctx.totalLmIters++
 		computeForwardJacobianAndNormalEq(ctx, x, dataWeights, huberK, stageMode)
 

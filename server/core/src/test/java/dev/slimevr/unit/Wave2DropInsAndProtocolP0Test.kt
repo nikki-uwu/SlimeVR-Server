@@ -5,11 +5,12 @@ import dev.slimevr.config.ConfigManager
 import dev.slimevr.config.FiltersConfig
 import dev.slimevr.filtering.TrackerFilters
 import dev.slimevr.math.Angle
-import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.BgSamples
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.TrackerAccelPolarityMonitor
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
@@ -35,17 +36,17 @@ import kotlin.math.sqrt
 
 /**
  * Wave 2 regression suite (Pillars 1-2):
- *  1. Runtime O_24 accelerometer polarity verifier, quarantine, and LiveSwapMonitor gating.
+ *  1. Runtime Rz accelerometer polarity verifier, quarantine, and LiveSwapMonitor gating.
  *  2. Unfiltered Tracker.getPhysicsRotation() under SMOOTHING/PREDICTION/yawResetSmoothing + warning.
  */
 class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 
 	// =========================================================================
-	// Pillar 1: O_24 Accel Polarity Verifier & Quarantine
+	// Pillar 1: Rz Accel Polarity Verifier & Quarantine
 	// =========================================================================
 
 	@Test
-	fun pillar1_o24PolarityVerifier_chestRz180QuarantineBlocksLiveSwapThenConfirmsAndRestoresCanonicalAccel() {
+	fun pillar1_rzPolarityVerifier_chestRz180QuarantineBlocksLiveSwapThenConfirmsAndRestoresCanonicalAccel() {
 		val head = makeHmd(0)
 		val imus = CORE_6T_POSITIONS.mapIndexed { idx, pos ->
 			makePhysicalImu(id = idx + 1, pos = pos).apply {
@@ -132,7 +133,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 				val aSensTrue = qFull.inv().sandwich(aWorld)
 				// user1 hash_A signature: CHEST has R_z(180) = diag(-1, -1, +1) inverted sensor-local accel
 				val aSensWire = if (tr === chest) {
-					IkDefaults.applyO24ToVec3(IkDefaults.O24_RZ_180, aSensTrue)
+					IkDefaults.applyRz(IkDefaults.RZ_180, aSensTrue)
 				} else {
 					aSensTrue
 				}
@@ -140,7 +141,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 				setLastDataTickNs(tr, nowNs)
 			}
 
-			monitor.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			monitor.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 
 			if (quarantinedTick < 0 && monitor.getStage(IkDefaults.IMU_CHEST) == TrackerAccelPolarityMonitor.STAGE_QUARANTINED) {
 				quarantinedTick = step
@@ -168,8 +170,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		assertTrue(quarantinedTick >= 0, "CHEST with R_z(180) accel must enter Stage-1 quarantine first")
 		assertTrue(checkedLiveSwapDuringQuarantine, "Must observe quarantined state before Stage-2 confirmation")
 		assertTrue(confirmedTick > quarantinedTick, "CHEST must advance from Stage-1 quarantine to Stage-2 confirmed")
-		assertEquals(IkDefaults.O24_RZ_180, chest.accelPolarityOp, "CHEST must resolve exact R_z(180) op")
-		assertEquals(IkDefaults.O24_RZ_180, monitor.getResolvedOp(IkDefaults.IMU_CHEST))
+		assertEquals(IkDefaults.RZ_180, chest.accelPolarityOp, "CHEST must resolve exact R_z(180) op")
+		assertEquals(IkDefaults.RZ_180, monitor.getResolvedOp(IkDefaults.IMU_CHEST))
 		assertTrue(chest.accelPolarityTrusted, "CHEST trust must be restored after Stage-2 confirmation")
 		assertNotEquals(0, monitor.accelTrustedMask and (1 shl IkDefaults.IMU_CHEST))
 
@@ -178,7 +180,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		val qChestRaw = chest.getRawRotation()
 		val qChestFull = (chest.resetsHandler.getWorldHeadingFix() * qChestRaw).unit()
 		val probeSensTrue = qChestFull.inv().sandwich(probeWorldAcc)
-		val probeSensInv = IkDefaults.applyO24ToVec3(IkDefaults.O24_RZ_180, probeSensTrue)
+		val probeSensInv = IkDefaults.applyRz(IkDefaults.RZ_180, probeSensTrue)
 		chest.setAcceleration(probeSensInv)
 
 		val worldCorrected = chest.resetsHandler.getWorldAdjustedAccel(chest.getAcceleration())
@@ -205,7 +207,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 	}
 
 	@Test
-	fun pillar1_o24PolarityVerifier_hipRz180ConfirmsAndHealthyRigHasZeroFalsePositives() {
+	fun pillar1_rzPolarityVerifier_hipRz180ConfirmsAndHealthyRigHasZeroFalsePositives() {
 		val head = makeHmd(10)
 		val imus = CORE_6T_POSITIONS.mapIndexed { idx, pos ->
 			makePhysicalImu(id = 11 + idx, pos = pos).apply {
@@ -239,15 +241,16 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 				val tr = imus[i]
 				tr.setRotation(baseRaw[i])
 				val aSensTrue = (baseWorldFixes[i] * baseRaw[i]).unit().inv().sandwich(aWorld)
-				tr.setAcceleration(if (tr === hip) IkDefaults.applyO24ToVec3(IkDefaults.O24_RZ_180, aSensTrue) else aSensTrue)
+				tr.setAcceleration(if (tr === hip) IkDefaults.applyRz(IkDefaults.RZ_180, aSensTrue) else aSensTrue)
 				setLastDataTickNs(tr, nowNs)
 			}
-			monitorHip.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			monitorHip.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 			if (monitorHip.getStage(IkDefaults.IMU_HIP) == TrackerAccelPolarityMonitor.STAGE_CONFIRMED) break
 			nowNs += dtNs
 		}
 		assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, monitorHip.getStage(IkDefaults.IMU_HIP))
-		assertEquals(IkDefaults.O24_RZ_180, hip.accelPolarityOp)
+		assertEquals(IkDefaults.RZ_180, hip.accelPolarityOp)
 		assertTrue(hip.accelPolarityTrusted)
 
 		// Part B: Reset polarity and feed completely healthy 6T rig -> strictly 0 false positives
@@ -272,7 +275,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 				tr.setAcceleration(aSensTrue)
 				setLastDataTickNs(tr, nowNs)
 			}
-			monitorClean.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			monitorClean.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 			nowNs += dtNs
 		}
 		for (slot in intArrayOf(0, 2, 3, 4, 5, 6)) {
@@ -283,7 +287,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 	}
 
 	@Test
-	fun pillar1_o24PolarityVerifier_briefTimeoutRebindDoesNotStrandQuarantinedTracker() {
+	fun pillar1_rzPolarityVerifier_briefTimeoutRebindDoesNotStrandQuarantinedTracker() {
 		val head = makeHmd(15)
 		val imus = CORE_6T_POSITIONS.mapIndexed { idx, pos ->
 			makePhysicalImu(id = 16 + idx, pos = pos).apply {
@@ -337,7 +341,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 				val qFull = (baseWorldFixes[i] * qRaw).unit()
 				val aSensTrue = qFull.inv().sandwich(aWorld)
 				val aSensWire = if (tr === chest) {
-					IkDefaults.applyO24ToVec3(IkDefaults.O24_RZ_180, aSensTrue)
+					IkDefaults.applyRz(IkDefaults.RZ_180, aSensTrue)
 				} else {
 					aSensTrue
 				}
@@ -346,7 +350,8 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 					setLastDataTickNs(tr, nowNs)
 				}
 			}
-			monitor.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			monitor.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 			nowNs += dtNs
 		}
 
@@ -382,7 +387,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			}
 		}
 		assertTrue(confirmed, "Quarantined CHEST must recover and reach STAGE_CONFIRMED after brief timeout rebind")
-		assertEquals(IkDefaults.O24_RZ_180, chest.accelPolarityOp, "CHEST must confirm exact R_z(180) op after rebind")
+		assertEquals(IkDefaults.RZ_180, chest.accelPolarityOp, "CHEST must confirm exact R_z(180) op after rebind")
 		assertTrue(chest.accelPolarityTrusted, "CHEST accelPolarityTrusted must be restored after confirmation")
 		assertNotEquals(0, monitor.accelTrustedMask and (1 shl IkDefaults.IMU_CHEST))
 		for (slot in intArrayOf(0, 3, 4, 5, 6)) {
@@ -467,7 +472,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 	}
 
 	@Test
-	fun pillar2_k9OtpeBgRefConsumePhysicsRotationAndK9DampEntryZeroSnap() {
+	fun pillar2_otpeAndBgRefConsumePhysicsRotation() {
 		val head = makeHmd(30)
 		val imus = CORE_6T_POSITIONS.mapIndexed { idx, pos ->
 			makePhysicalImu(
@@ -489,14 +494,14 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 		}
 		val skel = makeSkeleton(listOf(head) + imus)
 		val otpe = OnlineTrackerPositionEstimator().apply { onMountingOrFullReset(skel) }
-		val bgRef = BackgroundReferenceEstimator(startBackgroundWorker = false)
-		val k9 = HighDisturbanceTrackerFilter()
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
+		val samples = BgSamples()
 
 		val dtNs = 5_000_000L // 200 Hz
 		var nowNs = 10_000_000_000L
 
-		// 1. Warm up OTPE (> 1.5 s RESET_WARMUP_S), BgRef, K9 under smooth whole-body yaw turn
-		var lastEffectiveChestBeforeDamp = Quaternion.IDENTITY
+		// 1. Warm up OTPE (> 1.5 s RESET_WARMUP_S) and BgRef under smooth whole-body yaw turn
 		var maxLagSeenDeg = 0.0
 		for (step in 0 until 360) {
 			val t = step * 0.005
@@ -516,29 +521,33 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			val lagDeg = quatAngleDeg(chestTr.getRotation(), chestTr.getPhysicsRotation())
 			if (lagDeg > maxLagSeenDeg) maxLagSeenDeg = lagDeg
 
-			otpe.updateFromSkeleton(skel, nowNs)
-			bgRef.ingestFromSkeleton(skel, nowNs)
-			k9.update(skel, otpe, null, nowNs)
-			lastEffectiveChestBeforeDamp = k9.getEffectiveSlotQuat(IkDefaults.IMU_CHEST)
+			bus.updateFromSkeleton(skel, nowNs)
+			posture.updateFromSkeleton(skel, nowNs, bus)
+			otpe.updateFromSkeleton(skel, nowNs, bus, posture)
+			samples.ingest(skel, bus, nowNs, t, skel.ikHeadingManager.onlineMounting)
 			nowNs += dtNs
 		}
 
 		assertTrue(maxLagSeenDeg > 2.0, "SMOOTHING must create measurable display-vs-physics lag (got $maxLagSeenDeg deg)")
 		assertTrue(
-			(otpe.svfUsableSlotMask and CORE_6T_MASK) == CORE_6T_MASK,
-			"OTPE must remain usable under SMOOTHING using unfiltered physics rotation",
-		)
-		assertFalse(
-			k9.isSlotDamped(IkDefaults.IMU_CHEST),
-			"Calm smoothed motion must not false-damp K9",
+			(bus.svfUsableSlotMask and CORE_6T_MASK) == CORE_6T_MASK,
+			"FrontEndSignalBus must remain usable under SMOOTHING using unfiltered physics rotation",
 		)
 
 		// Verify BgRef recorded unfiltered physics rotation (not lagged display rotation) in live state and ring
 		val chestTr = imus[1]
 		val qChestPhysNow = chestTr.getPhysicsRotation()
 		val qChestDispNow = chestTr.getRotation()
-		val qBgLastFreshChest = readBgRefLastFreshQuat(bgRef, IkDefaults.IMU_CHEST)
-		val qBgRingChest = readBgRefLatestRingQuat(bgRef, IkDefaults.IMU_CHEST)
+		val o = IkDefaults.IMU_CHEST * 4
+		val q = bus.qAdjLatest
+		val qBgLastFreshChest = Quaternion(q[o + 3].toFloat(), q[o].toFloat(), q[o + 1].toFloat(), q[o + 2].toFloat())
+		assertTrue(samples.end > 0L)
+		val at = (samples.end.toInt() - 1) * 3
+		val packed = samples.q[IkDefaults.IMU_CHEST]
+		val x = packed[at]
+		val y = packed[at + 1]
+		val z = packed[at + 2]
+		val qBgRingChest = Quaternion(sqrt((1f - x * x - y * y - z * z).coerceAtLeast(0f)), x, y, z)
 		val bgLiveErrDeg = quatAngleDeg(qBgLastFreshChest, qChestPhysNow)
 		val bgRingVsPhysDeg = quatAngleDeg(qBgRingChest, qChestPhysNow)
 		val bgRingVsDispDeg = quatAngleDeg(qBgRingChest, qChestDispNow)
@@ -554,66 +563,7 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			bgRingVsDispDeg > 10.0 && bgRingVsPhysDeg < bgRingVsDispDeg,
 			"BgRef recorded ring sample must diverge from lagged qChestDispNow (ringVsPhys=$bgRingVsPhysDeg deg, ringVsDisp=$bgRingVsDispDeg deg)",
 		)
-		assertTrue(
-			quatAngleDeg(lastEffectiveChestBeforeDamp, qChestDispNow) < 0.25,
-			"Undamped K9 effective slot quat must track display rotation without snapping to physics rotation",
-		)
-
-		// 2. Inject a sharp disturbance oscillation on CHEST while SMOOTHING keeps a > 3 deg display yaw offset
-		var dampEntered = false
-		var entrySnapDeg = Double.NaN
-		var entryDispYawDiffDeg = Double.NaN
-		var entryPhysVsDispYawDeg = Double.NaN
-		var prevOutQ = lastEffectiveChestBeforeDamp
-		for (step in 0 until 80) {
-			val t = (360 + step) * 0.005
-			val baseYaw = 35.0 * sin(2.0 * PI * 0.75 * t)
-			val qBody = yawQuatDeg(baseYaw)
-			head.setRotation(qBody)
-			setLastDataTickNs(head, nowNs)
-			for (tr in imus) {
-				if (tr === chestTr) {
-					val distPitch = 10.0 * sin(2.0 * PI * 9.0 * (step * 0.005))
-					tr.setRotation((qBody * eulerYzxDeg(distPitch, 0.0, 0.0)).unit())
-					tr.setAcceleration(Vector3(0f, (18.0 * sin(2.0 * PI * 9.0 * (step * 0.005))).toFloat(), 0f))
-				} else {
-					tr.setRotation(qBody)
-					tr.setAcceleration(Vector3.NULL)
-				}
-				tr.dataTick()
-				tr.tick(0.005f)
-				setLastDataTickNs(tr, nowNs)
-			}
-			k9.update(skel, otpe, null, nowNs)
-			val curOutQ = k9.getEffectiveSlotQuat(IkDefaults.IMU_CHEST)
-			if (!dampEntered && k9.isSlotDamped(IkDefaults.IMU_CHEST)) {
-				dampEntered = true
-				// On exact damp-entry tick, residual qDelta is applied onto display quat -> no jump to physics quat
-				entrySnapDeg = quatAngleDeg(prevOutQ, curOutQ)
-				val qDispEntry = chestTr.getRotation()
-				val qPhysEntry = chestTr.getPhysicsRotation()
-				entryDispYawDiffDeg = abs(wrapDeg(yawOfDeg(curOutQ) - yawOfDeg(qDispEntry)))
-				entryPhysVsDispYawDeg = abs(wrapDeg(yawOfDeg(qPhysEntry) - yawOfDeg(qDispEntry)))
-				break
-			}
-			prevOutQ = curOutQ
-			nowNs += dtNs
-		}
-
-		assertTrue(dampEntered, "Injected CHEST oscillation must trigger K9 damping")
-		assertTrue(
-			entrySnapDeg < 5.0,
-			"K9 damp entry must transition smoothly against display rotation without snapping (step=$entrySnapDeg deg)",
-		)
-		assertTrue(
-			entryPhysVsDispYawDeg > 3.0,
-			"SMOOTHING must maintain measurable display-vs-physics yaw offset at damp entry (got $entryPhysVsDispYawDeg deg)",
-		)
-		assertTrue(
-			entryDispYawDiffDeg < 2.0,
-			"K9 damp entry must preserve display yaw instead of snapping to physics yaw (diff=$entryDispYawDiffDeg deg)",
-		)
-		// Double-check qChestPhysNow was distinct from qChestDispNow before disturbance
+		// Double-check qChestPhysNow was distinct from qChestDispNow
 		assertTrue(quatAngleDeg(qChestPhysNow, qChestDispNow) > 0.5)
 	}
 

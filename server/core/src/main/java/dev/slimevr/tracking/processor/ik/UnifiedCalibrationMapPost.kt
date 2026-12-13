@@ -447,6 +447,7 @@ internal fun UnifiedCalibrationSolver.computeSvfEdgeCurvatureAndInflate(
 		for (m in 0 until mS) {
 			val ao = m * 3
 			val ko = m * 9
+			if (!coresets.observed(m, pK, cK)) continue
 			val w = ctx.swS[m]
 			val wx = w * wIrlsEval[rPtr + m * 3 + 0]
 			val wz = w * wIrlsEval[rPtr + m * 3 + 2]
@@ -491,22 +492,22 @@ internal class Stage4Dispersion(
 )
 
 internal fun UnifiedCalibrationSolver.dotColRange(
-	jColMajor: DoubleArray,
-	offA: Int,
-	offC: Int,
+	jColMajor: Array<DoubleArray>,
+	colA: Int,
+	colC: Int,
 	st: Int,
 	en: Int,
 ): Double {
 	var s = 0.0
-	for (i in st until en) s += jColMajor[offA + i] * jColMajor[offC + i]
+	for (i in st until en) s += jColMajor[colA][i] * jColMajor[colC][i]
 	return s
 }
 
 internal fun UnifiedCalibrationSolver.accR236SubBlockDots(
 	ctx: MapSolveContext,
-	jColMajor: DoubleArray,
-	offA: Int,
-	offC: Int,
+	jColMajor: Array<DoubleArray>,
+	colA: Int,
+	colC: Int,
 	blockInflate: DoubleArray,
 	outSd2: DoubleArray,
 ) {
@@ -516,29 +517,29 @@ internal fun UnifiedCalibrationSolver.accR236SubBlockDots(
 	var sd = 0.0
 	var sdDisp = 0.0
 	if (ctx.hasLegL) {
-		val sR2L = dotColRange(jColMajor, offA, offC, ptr, ptr + r2Len)
+		val sR2L = dotColRange(jColMajor, colA, colC, ptr, ptr + r2Len)
 		sd += sR2L
 		sdDisp += blockInflate[1] * sR2L
 		ptr += r2Len
 		val r6LenL = mL * 3 + (if (ctx.hasFootL) mL * 3 else 0)
-		val sR6L = dotColRange(jColMajor, offA, offC, ptr, ptr + r6LenL)
+		val sR6L = dotColRange(jColMajor, colA, colC, ptr, ptr + r6LenL)
 		sd += sR6L
 		sdDisp += blockInflate[3] * sR6L
 		ptr += r6LenL
 	}
 	if (ctx.hasLegR) {
-		val sR2R = dotColRange(jColMajor, offA, offC, ptr, ptr + r2Len)
+		val sR2R = dotColRange(jColMajor, colA, colC, ptr, ptr + r2Len)
 		sd += sR2R
 		sdDisp += blockInflate[2] * sR2R
 		ptr += r2Len
 		val r6LenR = mL * 3 + (if (ctx.hasFootR) mL * 3 else 0)
-		val sR6R = dotColRange(jColMajor, offA, offC, ptr, ptr + r6LenR)
+		val sR6R = dotColRange(jColMajor, colA, colC, ptr, ptr + r6LenR)
 		sd += sR6R
 		sdDisp += blockInflate[3] * sR6R
 		ptr += r6LenR
 	}
 	if (ctx.hasLegL || ctx.hasLegR) {
-		val sR3 = dotColRange(jColMajor, offA, offC, ptr, ptr + mL)
+		val sR3 = dotColRange(jColMajor, colA, colC, ptr, ptr + mL)
 		sd += sR3
 		sdDisp += blockInflate[4] * sR3
 	}
@@ -581,21 +582,21 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 	for (bi in 0 until pB) {
 		val a = bodyIdx[bi]
 		val maskA = layout.paramMask[a]
-		val offA = a * nTot
+		val colA = a
 		for (ci in bi until pB) {
 			val c = bodyIdx[ci]
 			val shared = maskA and layout.paramMask[c]
 			if (shared == 0) continue
-			val offC = c * nTot
+			val colC = c
 			var sd = 0.0
 			var sdDisp = 0.0
 			if ((shared and BIT_R1) != 0 && blockLens[0] > 0) {
-				val sb = dotColRange(jCol, offA, offC, blockStarts[0], blockStarts[0] + blockLens[0])
+				val sb = dotColRange(jCol, colA, colC, blockStarts[0], blockStarts[0] + blockLens[0])
 				sd += sb
 				sdDisp += blockInflate[0] * sb
 			}
 			if ((shared and BIT_R236) != 0 && blockLens[1] > 0) {
-				accR236SubBlockDots(ctx, jCol, offA, offC, blockInflate, dot2)
+				accR236SubBlockDots(ctx, jCol, colA, colC, blockInflate, dot2)
 				sd += dot2[0]
 				sdDisp += dot2[1]
 			}
@@ -606,7 +607,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 					for (e in 0 until nSvfEdges) {
 						if (layout.svfEdgeIsArm[e]) continue
 						val eSt = st + e * mS * 3
-						val se = dotColRange(jCol, offA, offC, eSt, eSt + mS * 3)
+						val se = dotColRange(jCol, colA, colC, eSt, eSt + mS * 3)
 						sd += svfEdgeKappa[e] * se
 						sdDisp += svfEdgeInflate[e] * se
 					}
@@ -614,7 +615,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 				if (ctx.hasHipWidthR5) {
 					val hwIdx = st + nSvfEdges * mS * 3
 					if (hwIdx < en) {
-						val shw = jCol[offA + hwIdx] * jCol[offC + hwIdx]
+						val shw = jCol[colA][hwIdx] * jCol[colC][hwIdx]
 						sd += shw
 						sdDisp += shw
 					}
@@ -625,8 +626,8 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 			hDataDispBB[bi * pB + ci] = sdDisp
 			hDataDispBB[ci * pB + bi] = sdDisp
 			if ((shared and BIT_PRIOR) != 0) {
-				var sp = dotColRange(jCol, offA, offC, nData, armBonePriorStart)
-				if (armBonePriorEnd < nTot) sp += dotColRange(jCol, offA, offC, armBonePriorEnd, nTot)
+				var sp = dotColRange(jCol, colA, colC, nData, armBonePriorStart)
+				if (armBonePriorEnd < nTot) sp += dotColRange(jCol, colA, colC, armBonePriorEnd, nTot)
 				hPriorBB[bi * pB + ci] = sp
 				hPriorBB[ci * pB + bi] = sp
 			}
@@ -637,16 +638,16 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 	for (ai in 0 until pA) {
 		val a = armIdx[ai]
 		val maskA = layout.paramMask[a]
-		val offA = a * nTot
+		val colA = a
 		for (ci in ai until pA) {
 			val c = armIdx[ci]
 			val shared = maskA and layout.paramMask[c]
 			if (shared == 0) continue
-			val offC = c * nTot
+			val colC = c
 			var sd = 0.0
 			var sdDisp = 0.0
 			if ((shared and BIT_R4) != 0 && blockLens[2] > 0) {
-				val sb = dotColRange(jCol, offA, offC, blockStarts[2], blockStarts[2] + blockLens[2])
+				val sb = dotColRange(jCol, colA, colC, blockStarts[2], blockStarts[2] + blockLens[2])
 				sd += sb
 				sdDisp += blockInflate[5] * sb
 			}
@@ -655,7 +656,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 				for (e in 0 until nSvfEdges) {
 					if (!layout.svfEdgeIsArm[e]) continue
 					val eSt = st + e * mS * 3
-					val se = dotColRange(jCol, offA, offC, eSt, eSt + mS * 3)
+					val se = dotColRange(jCol, colA, colC, eSt, eSt + mS * 3)
 					sd += svfEdgeKappa[e] * se
 					sdDisp += svfEdgeInflate[e] * se
 				}
@@ -665,7 +666,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 			hDataDispAA[ai * pA + ci] = sdDisp
 			hDataDispAA[ci * pA + ai] = sdDisp
 			if ((shared and BIT_PRIOR) != 0) {
-				val sp = dotColRange(jCol, offA, offC, nData, nTot)
+				val sp = dotColRange(jCol, colA, colC, nData, nTot)
 				hPriorAA[ai * pA + ci] = sp
 				hPriorAA[ci * pA + ai] = sp
 			}
@@ -676,26 +677,26 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledHessians(
 	for (ai in 0 until pA) {
 		val a = armIdx[ai]
 		val maskA = layout.paramMask[a]
-		val offA = a * nTot
+		val colA = a
 		for (bi in 0 until pB) {
 			val c = bodyIdx[bi]
 			val shared = maskA and layout.paramMask[c]
 			if (shared == 0) continue
-			val offC = c * nTot
+			val colC = c
 			var sd = 0.0
 			if ((shared and BIT_R4) != 0 && blockLens[2] > 0) {
-				sd += dotColRange(jCol, offA, offC, blockStarts[2], blockStarts[2] + blockLens[2])
+				sd += dotColRange(jCol, colA, colC, blockStarts[2], blockStarts[2] + blockLens[2])
 			}
 			if ((shared and BIT_R5) != 0 && blockLens[3] > 0 && nSvfEdges > 0 && mS > 0) {
 				val st = blockStarts[3]
 				for (e in 0 until nSvfEdges) {
 					if (!layout.svfEdgeIsArm[e]) continue
 					val eSt = st + e * mS * 3
-					sd += svfEdgeKappa[e] * dotColRange(jCol, offA, offC, eSt, eSt + mS * 3)
+					sd += svfEdgeKappa[e] * dotColRange(jCol, colA, colC, eSt, eSt + mS * 3)
 				}
 			}
 			val sp = if (ctx.solveBones && (shared and BIT_PRIOR) != 0) {
-				dotColRange(jCol, offA, offC, armBonePriorStart, armBonePriorEnd)
+				dotColRange(jCol, colA, colC, armBonePriorStart, armBonePriorEnd)
 			} else {
 				0.0
 			}
@@ -728,14 +729,13 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledClusterScores(
 	for (bi in 0 until pB) {
 		val j = bodyIdx[bi]
 		val maskJ = layout.paramMask[j]
-		val colOff = j * nTot
 		for (b in 0 until 2) {
 			if ((maskJ and blockBits[b]) != 0) {
 				val st = blockStarts[b]
 				val en = st + blockLens[b]
 				for (i in st until en) {
 					val lid = rLayout.clusterLocalId[rLayout.clusterIds[i]]
-					gClusterB[lid][bi] += jCol[colOff + i] * r0[i]
+					gClusterB[lid][bi] += jCol[j][i] * r0[i]
 				}
 			}
 		}
@@ -749,7 +749,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledClusterScores(
 					val eEn = eSt + mS * 3
 					for (i in eSt until eEn) {
 						val lid = rLayout.clusterLocalId[rLayout.clusterIds[i]]
-						gClusterB[lid][bi] += jCol[colOff + i] * r0[i]
+						gClusterB[lid][bi] += jCol[j][i] * r0[i]
 					}
 				}
 			}
@@ -757,7 +757,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledClusterScores(
 				val hwIdx = st + nSvfEdges * mS * 3
 				if (hwIdx < en) {
 					val lid = rLayout.clusterLocalId[rLayout.clusterIds[hwIdx]]
-					gClusterB[lid][bi] += jCol[colOff + hwIdx] * r0[hwIdx]
+					gClusterB[lid][bi] += jCol[j][hwIdx] * r0[hwIdx]
 				}
 			}
 		}
@@ -766,13 +766,12 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledClusterScores(
 	for (ai in 0 until pA) {
 		val j = armIdx[ai]
 		val maskJ = layout.paramMask[j]
-		val colOff = j * nTot
 		if ((maskJ and BIT_R4) != 0 && blockLens[2] > 0) {
 			val st = blockStarts[2]
 			val en = st + blockLens[2]
 			for (i in st until en) {
 				val lid = rLayout.clusterLocalId[rLayout.clusterIds[i]]
-				gClusterA[lid][ai] += jCol[colOff + i] * r0[i]
+				gClusterA[lid][ai] += jCol[j][i] * r0[i]
 			}
 		}
 		if ((maskJ and BIT_R5) != 0 && blockLens[3] > 0 && nSvfEdges > 0 && mS > 0) {
@@ -783,7 +782,7 @@ internal fun UnifiedCalibrationSolver.accumulateDecoupledClusterScores(
 				val eEn = eSt + mS * 3
 				for (i in eSt until eEn) {
 					val lid = rLayout.clusterLocalId[rLayout.clusterIds[i]]
-					gClusterA[lid][ai] += jCol[colOff + i] * r0[i]
+					gClusterA[lid][ai] += jCol[j][i] * r0[i]
 				}
 			}
 		}
@@ -840,9 +839,9 @@ internal fun UnifiedCalibrationSolver.computeCentralDiffJacobianAndHessians(
 	val svfEdgeInflate = DoubleArray(nSvfEdges)
 	svfEdgeInflate.fill(1.0)
 	computeSvfEdgeCurvatureAndInflate(ctx, xEval, wIrlsEval, svfEdgeKappa, svfEdgeInflate)
-	ctx.jColMajor.fill(0.0)
+	for (column in ctx.jColMajor) column.fill(0.0)
 	for (j in 0 until pDim) {
-		ctx.config.pacer?.maybeYield(0L)
+		checkCalculation()
 		val eps = if ((ctx.solveBones && j < 14) || j == layout.idxFloor) 1e-5 else 1e-4
 		val xj = xEval[j]
 		val xp = min(ctx.ub[j], xj + eps)
@@ -856,13 +855,12 @@ internal fun UnifiedCalibrationSolver.computeCentralDiffJacobianAndHessians(
 		evalResiduals(ctx, xEval, dataWeights = wIrlsEval, chainMask = maskJ, outRes = ctx.rTrial, stageMode = STAGE_ALL)
 		xEval[j] = xj
 		val invStep = 1.0 / step
-		val colOff = j * nTot
 		for (b in 0 until 5) {
 			if ((maskJ and blockBits[b]) != 0) {
 				val st = blockStarts[b]
 				val en = st + blockLens[b]
 				for (i in st until en) {
-					ctx.jColMajor[colOff + i] = (ctx.rPert[i] - ctx.rTrial[i]) * invStep
+					ctx.jColMajor[j][i] = (ctx.rPert[i] - ctx.rTrial[i]) * invStep
 				}
 			}
 		}
@@ -926,11 +924,11 @@ internal fun UnifiedCalibrationSolver.computeLaplacePrecision(
 				for (bi in 0 until pB) {
 					val a = bodyIdx[bi]
 					if ((layout.paramMask[a] and BIT_R236) == 0) continue
-					val offA = a * nTot
+					val colA = a
 					for (ci in bi until pB) {
 						val c = bodyIdx[ci]
 						if ((layout.paramMask[c] and BIT_R236) == 0) continue
-						val sub = deltaInf * dotColRange(jCol, offA, c * nTot, ptrR2, r2End)
+						val sub = deltaInf * dotColRange(jCol, colA, c, ptrR2, r2End)
 						out[bi * pB + ci] -= sub
 						if (ci != bi) out[ci * pB + bi] -= sub
 					}
@@ -1707,7 +1705,7 @@ internal fun UnifiedCalibrationSolver.clampStrapRadial(
 	}
 }
 
-internal fun UnifiedCalibrationSolver.projectStrapEdgeWarmStartImpl(
+internal fun UnifiedCalibrationSolver.projectStrapEdgeWarmStart(
 	eIdx: Int,
 	raw6: DoubleArray,
 	bonesOut: DoubleArray,
@@ -1798,7 +1796,7 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 	minCompGamma: DoubleArray? = null,
 ): Map<String, DoubleArray>? {
 	val layout = ctx.layout
-	if (!ctx.config.computeStrapWarmStart || layout.svfEdges.isEmpty()) return null
+	if (layout.svfEdges.isEmpty()) return null
 
 	val map = LinkedHashMap<String, DoubleArray>()
 	val qSlot = DoubleArray(ctx.pDim)
@@ -1879,7 +1877,6 @@ private class RaoEdgeNormalEq(
 internal class UnifiedMapInternalBundle(
 	val ctx: MapSolveContext,
 	val stage3: Stage3Result,
-	val lap: LaplaceState,
 	val mapOut: MapSolveOutput,
 	val minCompGamma: DoubleArray,
 )
@@ -2056,6 +2053,7 @@ private fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 			for (m in 0 until mS) {
 				val ao = m * 3
 				val ko = m * 9
+				if (!coresets.observed(m, pK, cK)) continue
 				val wBase = ctx.swS[m]
 				val svfWEst = (wBase * 0.70) * (wBase * 0.70)
 
@@ -2174,7 +2172,7 @@ private fun UnifiedCalibrationSolver.classifySingleEdgeStrapFit(
 	bonesOut: DoubleArray,
 	uAnatAll: Array<DoubleArray>,
 	strapWarmStart: Map<String, DoubleArray>?,
-	rawSlotForCanonical: IntArray,
+	priorRoles: IntArray,
 	mountConfident: BooleanArray?,
 	priorArr: Array<DoubleArray>?,
 	effPriorMask: Int,
@@ -2201,10 +2199,7 @@ private fun UnifiedCalibrationSolver.classifySingleEdgeStrapFit(
 	if (hasValidPrior) {
 		if ((ctx.quarantinedMask and ((1 shl ps) or (1 shl cs))) != 0) {
 			hasValidPrior = false
-		} else if (ps < rawSlotForCanonical.size &&
-			cs < rawSlotForCanonical.size &&
-			(rawSlotForCanonical[ps] != ps || rawSlotForCanonical[cs] != cs)
-		) {
+		} else if (priorRoles.getOrNull(ps) != ps || priorRoles.getOrNull(cs) != cs) {
 			hasValidPrior = false
 		}
 	}
@@ -2413,10 +2408,9 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 	minCompGamma: DoubleArray,
 	strapWarmStart: Map<String, DoubleArray>?,
 	rSensorToBone: Array<DoubleArray>,
-	rawSlotForCanonical: IntArray,
+	priorRoles: IntArray,
 	mountConfident: BooleanArray? = null,
 	priorUInBnew: Array<DoubleArray>? = null,
-	priorUInBnewMap: Map<String, DoubleArray>? = null,
 	priorValidMask: Int = 0,
 	priorRRightOldQ4: DoubleArray? = null,
 	priorHasMnt: BooleanArray? = null,
@@ -2434,20 +2428,8 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 
 	// Normalize prior strap input into a (9 x 6) array
 	var priorArr: Array<DoubleArray>? = null
-	var effPriorMask = priorValidMask
-	if (priorUInBnewMap != null) {
-		val arr = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
-		var dictMask = 0
-		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
-			val v = priorUInBnewMap[ed.name] ?: continue
-			if (v.size == 6 && isAllFinite6(v) && dot6(v, v) > 1e-8) {
-				System.arraycopy(v, 0, arr[ed.index], 0, 6)
-				dictMask = dictMask or (1 shl ed.index)
-			}
-		}
-		priorArr = arr
-		effPriorMask = if (effPriorMask == 0) dictMask else (effPriorMask and dictMask)
-	} else if (priorUInBnew != null && priorUInBnew.isNotEmpty()) {
+	val effPriorMask = priorValidMask
+	if (priorUInBnew != null && priorUInBnew.isNotEmpty()) {
 		val arr = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
 		val nCopy = min(IkDefaults.TOTAL_EDGE_SLOTS, priorUInBnew.size)
 		for (e in 0 until nCopy) {
@@ -2515,7 +2497,7 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 			bonesOut = bonesOut,
 			uAnatAll = uAnatAll,
 			strapWarmStart = strapWarmStart,
-			rawSlotForCanonical = rawSlotForCanonical,
+			priorRoles = priorRoles,
 			mountConfident = mountConfident,
 			priorArr = priorArr,
 			effPriorMask = effPriorMask,
@@ -2940,7 +2922,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	)
 }
 
-internal fun UnifiedCalibrationSolver.solveUnifiedMapInternal(
+internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	activeSlots: IntArray,
 	slotIsImu: BooleanArray,
 	slotHasAccel: BooleanArray,
@@ -2981,38 +2963,8 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMapInternal(
 	val gLl = computeLowerLegObsFromLaplace(ctx, lap)
 	val minCompGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
 	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma)
-	return UnifiedMapInternalBundle(ctx, stage3, lap, mapOut, minCompGamma)
+	return UnifiedMapInternalBundle(ctx, stage3, mapOut, minCompGamma)
 }
-
-internal fun UnifiedCalibrationSolver.solveUnifiedMap(
-	activeSlots: IntArray,
-	slotIsImu: BooleanArray,
-	slotHasAccel: BooleanArray,
-	quarantined: BooleanArray,
-	quarantinedMask: Int,
-	durSec: Double,
-	tStartSec: Double,
-	tEndSec: Double,
-	spliceBreakTimes: DoubleArray,
-	stand: StandAnchorResult,
-	coresets: ChainCoresets,
-	s1Init: S1InitResult,
-	config: SolveConfig,
-): MapSolveOutput = solveUnifiedMapInternal(
-	activeSlots = activeSlots,
-	slotIsImu = slotIsImu,
-	slotHasAccel = slotHasAccel,
-	quarantined = quarantined,
-	quarantinedMask = quarantinedMask,
-	durSec = durSec,
-	tStartSec = tStartSec,
-	tEndSec = tEndSec,
-	spliceBreakTimes = spliceBreakTimes,
-	stand = stand,
-	coresets = coresets,
-	s1Init = s1Init,
-	config = config,
-).mapOut
 
 internal fun UnifiedCalibrationSolver.computeFootSlideCm(
 	res: DoubleArray,

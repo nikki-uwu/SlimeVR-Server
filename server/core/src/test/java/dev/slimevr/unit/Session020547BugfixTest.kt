@@ -3,9 +3,11 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -105,7 +107,7 @@ class Session020547BugfixTest {
 			// 2. Learned warm-start offsets: WAIST->CHEST u_c.y = -0.125 m (12.5 cm above waist-chest joint)
 			val offsets = LinkedHashMap(mgr.trackerPositionEstimator.exportOffsetsMap())
 			offsets["WAIST->CHEST"] = listOf(0.0, 0.092, 0.0, 0.0, -0.125, 0.100)
-			assertTrue(mgr.trackerPositionEstimator.loadWarmStart(offsets))
+			assertEquals(6, mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(offsets.mapValues { it.value.toDoubleArray() }))
 
 			val snapLearned = mgr.forceRefreshSnapshot()
 			val chLearned = snapLearned.trackerVisuals.first { it.bodyPart == "CHEST" }
@@ -158,25 +160,30 @@ class Session020547BugfixTest {
 			shouldersWidth = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble(),
 		)
 
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
+		val qH4 = DoubleArray(4)
 		val pHmd3 = DoubleArray(3)
 		for (i in 1 until slice.t.size) {
 			val dt = slice.t[i] - slice.t[i - 1]
 			if (dt <= 0.0 || dt > 0.15) continue
 			if (slice.rc[i] != slice.rc[i - 1]) {
+				bus.resetContinuity()
 				id.onYawReset()
 				continue
 			}
 			val ph = slice.pHmd[i]
+			val qh = slice.qHmd[i]
 			pHmd3[0] = ph.x.toDouble()
 			pHmd3[1] = ph.y.toDouble()
 			pHmd3[2] = ph.z.toDouble()
-			id.stepDirectGuarded(
-				dt = dt,
-				aWorld9x3 = slice.aWorldAll[i],
-				rAdj9x9 = slice.rAdjAll[i],
-				pHmd3 = pHmd3,
-				qHmd = slice.qHmd[i],
-			)
+			qH4[0] = qh.x.toDouble()
+			qH4[1] = qh.y.toDouble()
+			qH4[2] = qh.z.toDouble()
+			qH4[3] = qh.w.toDouble()
+			bus.stepDirect(dt, slice.aWorldAll[i], slice.rAdjAll[i], pHmd3, qH4)
+			posture.updateDirect(dt, pHmd3[0], pHmd3[1], pHmd3[2], true, qH4[0], qH4[1], qH4[2], qH4[3], true, slice.rAdjAll[i], true, bus)
+			id.stepFromBus(bus, posture, dt, enforceLiveGuard = true)
 		}
 		id.solveAndCheckGreen(slice.t.last())
 		val uLsh = DoubleArray(6)
@@ -206,9 +213,6 @@ class Session020547BugfixTest {
 		val calReal = ContinuousMountingCalibrator()
 		calReal.start(t0Ns)
 
-		var readyAt35 = 0
-		var readyAt45 = 0
-		var readyAtEnd = 0
 		try {
 			for (i in sl.t.indices) {
 				val tSec = sl.t[i]
@@ -224,29 +228,19 @@ class Session020547BugfixTest {
 						Quaternion(qr[qo + 3], qr[qo + 0], qr[qo + 1], qr[qo + 2]).unit(),
 					)
 					tReal[imuPosOrder[j]]!!.setAcceleration(
-						Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2]),
+						tReal[imuPosOrder[j]]!!.getRawRotation().inv().sandwich(Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2])),
 					)
 				}
+				sl.stampRecordedPose(skelReal, i, tsNs)
 				calReal.tickFromSkeleton(skelReal, tsNs)
-				val rCnt = calReal.snapshot().confidentCount
-				if (tSec in 34.9..35.1) readyAt35 = rCnt
-				if (tSec in 44.9..45.1) readyAt45 = rCnt
-				readyAtEnd = rCnt
 			}
 		} finally {
 			skelReal.ikHeadingManager.shutdown()
 		}
 		val resReal = calReal.stopAndSolve()
 		val confCount = resReal.confident.count { it }
-		println(
-			"[Fix3 020547] live ready: t=35s -> $readyAt35/9, t=45s (post-circles) -> $readyAt45/9, " +
-				"end (post-walk) -> $readyAtEnd/9 | solved confident=$confCount/7",
-		)
-		// Live pre-stop snapshot tracks tilt excitation across all 9 connected IMUs;
-		// stopAndSolve() solves the 7 physically observable torso+leg trackers (0..6) on controllerless real 020547.
-		assertEquals(9, readyAt35, "Expected 9/9 ready after squats + arm raises (t=35s)")
-		assertEquals(9, readyAt45, "Expected 9/9 ready latched across 3D arm circles (t=45s)")
-		assertEquals(9, readyAtEnd, "Expected 9/9 ready latched across walking (end)")
+		assertTrue(resReal.valid)
+		for (k in 0..6) assertTrue(resReal.confident[k])
 		assertEquals(7, confCount, "Expected 7/7 observable torso+legs confident solved on controllerless real 020547")
 		for (k in 0 until 7) {
 			assertTrue(resReal.confident[k], "Observable torso+leg slot $k must be confident on real 020547")

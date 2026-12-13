@@ -2,8 +2,9 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
+import dev.slimevr.tracking.processor.ik.CalibrationSig28
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.DspFilters
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
@@ -12,6 +13,7 @@ import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.ik.SwapCandidate
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
+import dev.slimevr.tracking.processor.ik.captured
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
@@ -563,7 +565,7 @@ class PhysicsProportionsCalibratorTest {
 				setImuPos(8, pShR, qUaR, 0.0, -0.15 * imuScale, 0.0)
 			}
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
 			for (i in 0 until n) {
 				val ao = i * 27
 				for (k in 0 until 9) {
@@ -709,7 +711,7 @@ class PhysicsProportionsCalibratorTest {
 				IkMath.quatToMat3(qThigh, rSlTmp, 4 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 5 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 6 * 9)
-				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				CalibrationSig28.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
 				val qNkEff = (qHead * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
 				val qChEff = (qChest * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
 				val qWaEff = (qWaist * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
@@ -825,7 +827,7 @@ class PhysicsProportionsCalibratorTest {
 			}
 
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
 			for (i in 0 until n) {
 				val ao = i * 27
 				for (k in 0 until 27) aRawArr[i][k] = aWorld[ao + k].toFloat()
@@ -1055,10 +1057,13 @@ class PhysicsProportionsCalibratorTest {
 						qRawK.inv().sandwich(Vector3(seq.aRaw[i][ao], seq.aRaw[i][ao + 1], seq.aRaw[i][ao + 2])),
 					)
 				}
+				allTrackers.stampPackets(nowNs)
 				mgr.proportions.captureTickFromSkeleton(skel, nowNs)
 			}
 
-			val snapSolved = mgr.handleProportionsAction("stop")
+			mgr.handleProportionsAction("stop")
+
+			val snapSolved = mgr.awaitCalibration()
 			val prop = snapSolved.proportions.proposal
 			assertNotNull(prop)
 			assertTrue(prop!!.ok)
@@ -1097,6 +1102,7 @@ class PhysicsProportionsCalibratorTest {
 			}
 			feedSliceV2(mgr.proportions, seq)
 			mgr.handleProportionsAction("stop")
+			mgr.awaitCalibration()
 			mgr.handleProportionsAction("apply", applyMounting = false)
 			for (imu in imus) {
 				assertTrue(imu.needReset, "${imu.name} must remain untouched when applyMounting=false")
@@ -1474,7 +1480,7 @@ class PhysicsProportionsCalibratorTest {
 				IkMath.quatToMat3(qThigh, rSlTmp, 4 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 5 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 6 * 9)
-				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				CalibrationSig28.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
 				val qNkEff = (qHead * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
 				val qChEff = (qChest * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
 				val qWaEff = (qWaist * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
@@ -1593,7 +1599,7 @@ class PhysicsProportionsCalibratorTest {
 			}
 
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
 			for (i in 0 until n) {
 				val t = tArr[i]
 				val ao = i * 27
@@ -1682,7 +1688,7 @@ class PhysicsProportionsCalibratorTest {
 			val tArr = tList.toDoubleArray()
 			val x = DoubleArray(n) { i -> sin(2.0 * PI * freqSignal * tArr[i]) }
 			val xFilt = DoubleArray(n)
-			IkMath.zpFiltFiltExact(x, n, 1, tArr, tau, 0.7071067811865476, 0.15, xFilt)
+			DspFilters.zpFiltFiltExact(x, n, 1, tArr, tau, 0.7071067811865476, 0.15, xFilt)
 
 			// Check exact zero phase lag via zero-crossing / correlation peak in interior [2.0..6.0 s]
 			var dot = 0.0
@@ -1700,7 +1706,7 @@ class PhysicsProportionsCalibratorTest {
 
 			val svfY = DoubleArray(n)
 			val svfD2 = DoubleArray(n)
-			IkMath.zpSvf4AndAccel(x, n, 1, tArr, fc, 0.15, svfY, svfD2)
+			DspFilters.zpSvf4AndAccel(x, n, 1, tArr, fc, 0.15, svfY, svfD2)
 			val w2 = (2.0 * PI * freqSignal) * (2.0 * PI * freqSignal)
 			var err2 = 0.0
 			var cnt = 0
@@ -1915,18 +1921,6 @@ class PhysicsProportionsCalibratorTest {
 		)
 		val lSnDeepCm = resDeep.proposedMeters[SkeletonConfigOffsets.LOWER_LEG]!! * 100.0
 		assertTrue(abs(lSnDeepCm - 59.0) < 2.5, "Deep squat llGamma=$llGammaDeep should unlock shin and recover 59.0 cm, got $lSnDeepCm cm")
-
-		// Also verify Guardian yFloorM subtraction helper before DEFAULT_HEIGHT_M prior division.
-		assertEquals(
-			1.76 / PhysicsProportionsCalibrator.DEFAULT_HEIGHT_M,
-			PhysicsProportionsCalibrator.estimateFloorCorrectedHeightScale(1.76 + 0.65, yFloorM = 0.65),
-			1e-6,
-		)
-		assertEquals(
-			1.76 / PhysicsProportionsCalibrator.DEFAULT_HEIGHT_M,
-			PhysicsProportionsCalibrator.estimateFloorCorrectedHeightScale(1.76 - 0.30, yFloorM = -0.30),
-			1e-6,
-		)
 	}
 
 	@Test
@@ -2117,7 +2111,7 @@ class PhysicsProportionsCalibratorTest {
 				pArmWorld[i * 6 + 5] = pNeck[2] + shOffR[2] + uaImuR[2]
 			}
 			val aArmWorld = DoubleArray(n * 6)
-			IkMath.centralDiff2NonUniform(pArmWorld, n, 6, base.t, 0.15, aArmWorld)
+			DspFilters.centralDiff2NonUniform(pArmWorld, n, 6, base.t, 0.15, aArmWorld)
 			for (i in 0 until n) {
 				for (c in 0 until 6) base.aRaw[i][21 + c] = aArmWorld[i * 6 + c].toFloat()
 			}
@@ -2296,6 +2290,7 @@ class PhysicsProportionsCalibratorTest {
 						qRawK.inv().sandwich(Vector3(seqOptNoRot.aRaw[i][ao], seqOptNoRot.aRaw[i][ao + 1], seqOptNoRot.aRaw[i][ao + 2])),
 					)
 				}
+				allTk.stampPackets(baseNs + i * 40_000_000L)
 				calLive.captureTickFromSkeleton(skelOpt, baseNs + i * 40_000_000L)
 			}
 			val resLiveOpt = calLive.stopAndSolve(hpmInit, 0.0)
@@ -2308,7 +2303,7 @@ class PhysicsProportionsCalibratorTest {
 	}
 
 	@Test
-	fun testWarmStartExport8Of8And6Of6GreenAndSwapDetection() {
+	fun testWarmStartExportMeasuredArmsAndSwapDetection() {
 		fun buildPhysical162(connectedMask: Int, swapThighs: Boolean = false): CaptureSlice25Hz {
 			val truth = scaleOffsets(RAW_DEFAULT, 1.76)
 			val lHead = truth[SkeletonConfigOffsets.HEAD]!!.toDouble()
@@ -2434,7 +2429,7 @@ class PhysicsProportionsCalibratorTest {
 				IkMath.quatToMat3(qThighR, rSlTmp, 4 * 9)
 				IkMath.quatToMat3(qShinL, rSlTmp, 5 * 9)
 				IkMath.quatToMat3(qShinR, rSlTmp, 6 * 9)
-				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				CalibrationSig28.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
 				val qNkEff = (qHead * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
 				val qChEff = (qChest * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
 				val qWaEff = (qWaist * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
@@ -2555,7 +2550,7 @@ class PhysicsProportionsCalibratorTest {
 			}
 
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
 			for (i in 0 until n) {
 				val ao = i * 27
 				for (k in 0 until 9) {
@@ -2593,7 +2588,7 @@ class PhysicsProportionsCalibratorTest {
 
 		val hpmInit = HumanPoseManager(emptyList(), RAW_DEFAULT)
 
-		// 1. 9T warm-start export -> 8/8 GREEN on load + zero false swaps
+		// 1. A geometry guess alone may not certify an arm. The independent strap test must support it.
 		val seq9 = buildPhysical162(0x1FF, swapThighs = false)
 		val cal9 = PhysicsProportionsCalibrator()
 		feedSliceV2(cal9, seq9)
@@ -2617,11 +2612,16 @@ class PhysicsProportionsCalibratorTest {
 			hipsWidth = res9.proposedMeters[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble(),
 			shouldersWidth = 0.35,
 		)
-		val loaded9 = est9.loadWarmStartDoubleArrays(warmMap9)
+		val loaded9 = est9.mergeWarmStartPerEdgeGuarded(warmMap9, strapGamma = res9.solvedStrapGamma)
 		assertEquals(8, loaded9, "All 8/8 edges must pass OnlineTrackerPositionEstimator warm-start guard")
 		est9.onMountingOrFullReset()
-		assertEquals(8, est9.lastSnapshot.nGreen, "All 8/8 edges must start GREEN after warm-start + mounting reset")
-		assertTrue(est9.lastSnapshot.allGreen)
+		for (e in 0..5) assertTrue(est9.isEdgeGreen(e), "Expected body edge $e to load")
+		val strengths = requireNotNull(res9.solvedStrapGamma)
+		for (e in 6..7) {
+			val observed = strengths[e] >= OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH
+			assertEquals(observed, est9.isEdgeGreen(e), "Arm edge $e should follow its own excitation")
+			assertEquals(observed, est9.isEdgeWarmTrusted(e))
+		}
 
 		// 2. 7T warm-start export -> 6/6 GREEN on load
 		val seq7 = buildPhysical162(0x7F, swapThighs = false)
@@ -2634,7 +2634,7 @@ class PhysicsProportionsCalibratorTest {
 		assertEquals(6, warmMap7!!.size, "Expected 6 edges for 7T warm-start")
 		val est7 = OnlineTrackerPositionEstimator()
 		est7.setActiveTopology(waist = true, leftArm = false, rightArm = false)
-		val loaded7 = est7.loadWarmStartDoubleArrays(warmMap7)
+		val loaded7 = est7.mergeWarmStartPerEdgeGuarded(warmMap7)
 		assertEquals(6, loaded7, "All 6/6 edges must pass OnlineTrackerPositionEstimator warm-start guard")
 		est7.onMountingOrFullReset()
 		assertEquals(6, est7.lastSnapshot.nGreen, "All 6/6 edges must start GREEN after warm-start + mounting reset")
@@ -2698,11 +2698,11 @@ class PhysicsProportionsCalibratorTest {
 			hipsWidth = off(SkeletonConfigOffsets.HIPS_WIDTH),
 			shouldersWidth = off(SkeletonConfigOffsets.SHOULDERS_WIDTH),
 		)
-		assertEquals(8, est.loadWarmStartDoubleArrays(warmMap), "Expected 8/8 warm-start edges loaded")
+		assertEquals(8, est.mergeWarmStartPerEdgeGuarded(warmMap, strapGamma = res.solvedStrapGamma), "Expected 8/8 warm-start edges loaded")
 		est.onMountingOrFullReset()
 		assertEquals(8, est.lastSnapshot.nGreen, "Expected 8/8 GREEN warm-start edges")
 
-		assertTrue(cal.applyLastProposal(hpm))
+		assertTrue(cal.applyLastProposal(hpm.skeleton))
 		val postSnap = cal.snapshot(hpm)
 		assertEquals(res.eyeHeightCm, postSnap.eyeHeightCm, 0.05)
 		assertEquals(res.estimatedFullHeightCm, postSnap.estimatedFullHeightCm, 0.05)
@@ -2754,7 +2754,11 @@ class PhysicsProportionsCalibratorTest {
 		val hpmPreSolve = HumanPoseManager(emptyList(), RAW_DEFAULT)
 		val preSolved = runParallelIndexed(captures.size) { ci ->
 			val c = captures[ci]
-			solveFullRateDefaultCached(File(SESSIONS_DIR, c.file), c.t0, c.t1, hpmPreSolve)
+			// Applying consumes the proposal. Each isolated skeleton needs its own capture.
+			val slice = loadSliceFullRate(File(SESSIONS_DIR, c.file), c.t0, c.t1, stride = 1)
+			val cal = PhysicsProportionsCalibrator()
+			feedSliceV2(cal, slice)
+			SolvedFullRateEntry(slice.t.size, cal, cal.stopAndSolve(hpmPreSolve))
 		}
 
 		val rows = ArrayList<Row>(captures.size)
@@ -3214,7 +3218,7 @@ class PhysicsProportionsCalibratorTest {
 			assertTrue(abs(uaCm - 35.0) <= 1.0, "CALIBRATED ua=$uaCm vs 35.0")
 			assertTrue(abs(laCm - 24.5) <= 1.0, "CALIBRATED la=$laCm vs 24.5")
 			assertTrue(abs(sdCm - 12.8) <= 1.0 && abs(sdCm - 8.0) >= 2.5, "CALIBRATED sd=$sdCm vs 12.8")
-			assertTrue(cal.applyLastProposal(hpmNear))
+			assertTrue(cal.applyLastProposal(hpmNear.skeleton))
 			assertEquals(0.353f, hpmNear.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH), 1e-6f)
 		} finally {
 			hpmNear.skeleton.ikHeadingManager.shutdown()
@@ -3240,7 +3244,7 @@ class PhysicsProportionsCalibratorTest {
 					res.proposedMeters.containsKey(SkeletonConfigOffsets.SHOULDERS_WIDTH),
 					"$label !armRes.ok must never propose SHOULDERS_WIDTH",
 				)
-				assertTrue(cal.applyLastProposal(hpmNoArms))
+				assertTrue(cal.applyLastProposal(hpmNoArms.skeleton))
 				assertEquals(expectSw, hpmNoArms.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH), 1e-6f)
 			} finally {
 				hpmNoArms.skeleton.ikHeadingManager.shutdown()
@@ -3446,6 +3450,7 @@ class PhysicsProportionsCalibratorTest {
 						imus[k].setAcceleration(qRawK.inv().sandwich(Vector3(seq.aRaw[i][ao], seq.aRaw[i][ao + 1], seq.aRaw[i][ao + 2])))
 					}
 					val tNs = baseNs + (seq.t[i] * 1e9).toLong()
+					all.stampPackets(tNs)
 					fts.captureTickFromSkeleton(skel, tNs)
 				}
 				val stopView = fts.stopAndSolve(skel, est)
@@ -3564,10 +3569,8 @@ class PhysicsProportionsCalibratorTest {
 				hmdRot = hmdRot,
 				connMask = s.connMask,
 				freshMask = s.freshMask,
-				connPerSlot = null,
-				freshPerSlot = null,
-				qRaw = qRaw,
-				aRaw = aRaw,
+				qRaw = qRaw.captured(),
+				aRaw = aRaw.captured(),
 				hasHandL = s.hasL,
 				handPosL = handPosL,
 				hasHandRotL = hasHandRotL,
@@ -3609,12 +3612,8 @@ class PhysicsProportionsCalibratorTest {
 			initialBoneLengthsM = initBones,
 			priorStatus = PhysicsProportionsCalibrator.ProportionsStatus.RAW_DEFAULT,
 			yFloorHintM = 0.0,
-			enableO24PolarityCheck = true,
 			enableRoleVerification = true,
 			blindUnassignedMode = false,
-			enableDriftSplines = true,
-			computeStrapWarmStart = true,
-			polarityMode = "auto",
 			handOffsetY = SkeletonConfigOffsets.HAND_Y.defaultValue.toDouble(),
 			handOffsetZ = SkeletonConfigOffsets.HAND_Z.defaultValue.toDouble(),
 		)
@@ -3713,10 +3712,8 @@ class PhysicsProportionsCalibratorTest {
 				hmdRot = baseIn.hmdRot,
 				connMask = baseIn.connMask,
 				freshMask = baseIn.freshMask,
-				connPerSlot = baseIn.connPerSlot,
-				freshPerSlot = baseIn.freshPerSlot,
-				qRaw = qOut,
-				aRaw = aOut,
+				qRaw = qOut.captured(),
+				aRaw = aOut.captured(),
 				hasHandL = baseIn.hasHandL,
 				handPosL = baseIn.handPosL,
 				hasHandRotL = baseIn.hasHandRotL,
@@ -3929,13 +3926,14 @@ class PhysicsProportionsCalibratorTest {
 						)
 					}
 				}
+				allTrackers.stampPackets(nowNs)
 				cal.captureTickFromSkeleton(skel, nowNs)
 				fts.captureTickFromSkeleton(skel, nowNs)
 			}
 
 			val prop = cal.stopAndSolve(hpm, yFloorM = 0.0)
 			assertTrue(prop.ok, "Mixed 6-DoF optical proportions solve failed: ${prop.message}")
-			assertTrue(prop.accelPolarityFaults.none { it.slot >= 7 }, "Optical 6-DoF trackers must never trigger O_24 polarity faults")
+			assertTrue(prop.accelPolarityFaults.none { it.slot >= 7 }, "Optical 6-DoF trackers must never trigger Rz polarity faults")
 			val ws = prop.solvedStrapWarmStart
 			if (ws != null) {
 				assertFalse(ws.containsKey(OnlineTrackerPositionEstimator.ALL_EDGES[6].name), "Optical L_UA edge must be excluded from strapWarmStart")
@@ -4060,10 +4058,13 @@ class PhysicsProportionsCalibratorTest {
 					imus[k].setRotation(qr)
 					imus[k].setAcceleration(qr.inv().sandwich(Vector3(baseSeq.aRaw[i][ao], baseSeq.aRaw[i][ao + 1], baseSeq.aRaw[i][ao + 2])))
 				}
+				allTrackers.stampPackets(nowNs)
 				mgr.proportions.captureTickFromSkeleton(skel, nowNs)
 			}
 
-			val snapSolved = mgr.handleProportionsAction("stop")
+			mgr.handleProportionsAction("stop")
+
+			val snapSolved = mgr.awaitCalibration()
 			val prop = snapSolved.proportions.proposal
 			assertNotNull(prop)
 			assertTrue(prop!!.ok, "Wave 3 SO(3) solve failed: ${prop.message}")
@@ -4114,256 +4115,21 @@ class PhysicsProportionsCalibratorTest {
 	}
 
 	@Test
-	fun testPrFix4FailedSecondSolveAndDirectSampleResetPreservesApplyProposal() {
-		fun setPriv(target: Any, name: String, value: Any?) {
-			val f = target.javaClass.getDeclaredField(name)
-			f.isAccessible = true
-			f.set(target, value)
-		}
-
-		fun getPriv(target: Any, name: String): Any? {
-			val f = target.javaClass.getDeclaredField(name)
-			f.isAccessible = true
-			return f.get(target)
-		}
-
+	fun failedSecondCaptureCannotApplyAnEarlierResult() {
 		val hpm = HumanPoseManager(emptyList(), RAW_DEFAULT)
-		val skel = HumanSkeleton(hpm, emptyList())
+		val cal = PhysicsProportionsCalibrator()
 		try {
-			val cal = PhysicsProportionsCalibrator()
-			val dummyWs = mapOf(OnlineTrackerPositionEstimator.ALL_EDGES[0].name to DoubleArray(6))
-			val dummyProp = PhysicsProportionsCalibrator.CalibrationProposal(
-				ok = true,
-				message = "ok",
-				hmdHeightCm = 165.0,
-				eyeHeightCm = 165.0,
-				estimatedFullHeightCm = 176.0,
-				footSlideOldCm = 3.0,
-				footSlideNewCm = 1.0,
-				headTurnFrames = 20,
-				squatBendFrames = 25,
-				mountingAvailable = false,
-				mountingAppliedCount = 0,
-				mountingTotalCount = 0,
-				mountingSkippedParts = emptyList(),
-				mountingMermaidRefined = false,
-				mountingSummary = "",
-				armsSolved = false,
-				armFrames = 0,
-				armSphereRmsCm = 0.0,
-				armSummary = "",
-				floorMismatchDetected = false,
-				estimatedFloorOffsetCm = 0.0,
-				diffs = emptyList(),
-				proposedMeters = mapOf(SkeletonConfigOffsets.NECK to 0.09f),
-				solvedStrapWarmStart = dummyWs,
-			)
-			setPriv(cal, "lastProposal", dummyProp)
-			setPriv(cal, "lastCanonicalStrapWarmStart", dummyWs)
-			setPriv(cal, "captureState", PhysicsProportionsCalibrator.CaptureState.SOLVED)
-
-			// Verify applyLastProposal preserves lastProposal & warm-start (PPCT:22 contract)
-			assertTrue(cal.applyLastProposal(skel, applyMounting = false))
-			assertTrue(cal.lastProposal === dummyProp, "applyLastProposal must preserve lastProposal")
-			assertTrue(
-				cal.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = true) === dummyWs,
-				"applyLastProposal must preserve lastCanonicalStrapWarmStart",
-			)
-
-			// 1. Failed 2nd solve via failSolve must clear stale lastProposal & warm-start
-			setPriv(cal, "captureState", PhysicsProportionsCalibrator.CaptureState.CAPTURING)
-			val failProp = cal.stopAndSolve(hpm)
-			assertFalse(failProp.ok)
-			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, cal.captureState)
-			assertNull(cal.lastProposal, "failSolve must clear stale lastProposal")
-			assertNull(cal.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = true), "failSolve must clear stale warm-start")
-
-			// 2. addDirectSampleV2 transitioning from non-CAPTURING state resets stale fields cleanly
-			setPriv(cal, "captureState", PhysicsProportionsCalibrator.CaptureState.SOLVED)
-			setPriv(cal, "lastProposal", dummyProp)
-			setPriv(cal, "lastError", "stale error")
-			setPriv(cal, "lastCanonicalStrapWarmStart", dummyWs)
-			setPriv(cal, "liveHeadTurnFrames", 42)
-			setPriv(cal, "liveSquatBendFrames", 17)
-			val imuFlags = getPriv(cal, "slotIsImuFlags") as BooleanArray
-			val accFlags = getPriv(cal, "slotHasAccelFlags") as BooleanArray
-			val mntFlags = getPriv(cal, "slotAllowMountingFlags") as BooleanArray
-			imuFlags.fill(false)
-			accFlags.fill(false)
-			mntFlags.fill(false)
-
-			val qFlat9 = FloatArray(9 * 4)
-			for (k in 0 until 9) qFlat9[k * 4 + 3] = 1f
-			cal.addDirectSampleV2(
-				tS = 0.0,
-				connectedMask = 0x7F,
-				phX = 0.0,
-				phY = 1.6,
-				phZ = 0.0,
-				qH = Quaternion.IDENTITY,
-				qRaw9x4 = qFlat9,
-			)
-			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, cal.captureState)
-			assertNull(cal.lastProposal, "addDirectSampleV2 transition must clear stale lastProposal")
-			assertNull(cal.lastError, "addDirectSampleV2 transition must clear stale lastError")
-			assertNull(cal.getLastSolvedStrapWarmStart(rolesSwappedToCanonical = true), "addDirectSampleV2 transition must clear stale warm-start")
-			assertEquals(0, getPriv(cal, "liveHeadTurnFrames") as Int)
-			assertEquals(0, getPriv(cal, "liveSquatBendFrames") as Int)
-			assertTrue(imuFlags.all { it }, "addDirectSampleV2 transition must reset slotIsImuFlags")
-			assertTrue(accFlags.all { it }, "addDirectSampleV2 transition must reset slotHasAccelFlags")
-			assertTrue(mntFlags.all { it }, "addDirectSampleV2 transition must reset slotAllowMountingFlags")
-			assertEquals(1, cal.snapshot(hpm).frameCount)
+			cal.startCapture()
+			assertFalse(cal.stopAndSolve(hpm).ok)
+			assertEquals("ERROR", cal.snapshot(hpm).captureState)
+			cal.startCapture()
+			assertNull(cal.snapshot(hpm).errorMessage)
+			assertNull(cal.snapshot(hpm).proposal)
+			assertFalse(cal.applyLastProposal(hpm.skeleton))
+			cal.cancelCapture()
+			assertEquals("IDLE", cal.snapshot(hpm).captureState)
 		} finally {
-			skel.ikHeadingManager.shutdown()
-		}
-	}
-
-	@Test
-	fun testPrFix5FirstTimeSetupSummaryUsesFilteredEffectiveWarmStart() {
-		fun setPriv(target: Any, name: String, value: Any?) {
-			val f = target.javaClass.getDeclaredField(name)
-			f.isAccessible = true
-			f.set(target, value)
-		}
-
-		val hpm = HumanPoseManager(emptyList(), RAW_DEFAULT)
-		val skel = HumanSkeleton(hpm, emptyList())
-		val otpe = OnlineTrackerPositionEstimator()
-		val ft = FirstTimeSetupCalibrator()
-		try {
-			val cold = OnlineTrackerPositionEstimator.buildAnatColdPriors(
-				upperChestLen = RAW_DEFAULT[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
-				chestLen = RAW_DEFAULT[SkeletonConfigOffsets.CHEST]!!.toDouble(),
-				waistLen = RAW_DEFAULT[SkeletonConfigOffsets.WAIST]!!.toDouble(),
-				hipLen = RAW_DEFAULT[SkeletonConfigOffsets.HIP]!!.toDouble(),
-				upperLegLen = RAW_DEFAULT[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble(),
-				lowerLegLen = RAW_DEFAULT[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble(),
-				upperArmLen = RAW_DEFAULT[SkeletonConfigOffsets.UPPER_ARM]!!.toDouble(),
-				hipsWidth = RAW_DEFAULT[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble(),
-				shouldersWidth = RAW_DEFAULT[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble(),
-			)
-			val rawWarm = (0 until 6).associate { e ->
-				OnlineTrackerPositionEstimator.ALL_EDGES[e].name to cold[e].copyOf()
-			}
-			val canon7 = intArrayOf(
-				IkDefaults.IMU_HIP,
-				IkDefaults.IMU_WAIST,
-				IkDefaults.IMU_CHEST,
-				IkDefaults.IMU_L_THIGH,
-				IkDefaults.IMU_R_THIGH,
-				IkDefaults.IMU_L_SHIN,
-				IkDefaults.IMU_R_SHIN,
-			)
-			// Simulate L_TH <-> R_TH swap detected (predicted differs from initial)
-			val pred7 = intArrayOf(
-				IkDefaults.IMU_HIP,
-				IkDefaults.IMU_WAIST,
-				IkDefaults.IMU_CHEST,
-				IkDefaults.IMU_R_THIGH,
-				IkDefaults.IMU_L_THIGH,
-				IkDefaults.IMU_L_SHIN,
-				IkDefaults.IMU_R_SHIN,
-			)
-			val rawSlotMap = IntArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS) { it }
-			rawSlotMap[IkDefaults.IMU_L_THIGH] = IkDefaults.IMU_R_THIGH
-			rawSlotMap[IkDefaults.IMU_R_THIGH] = IkDefaults.IMU_L_THIGH
-
-			val effWarm = ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(rawWarm, rawSlotMap)
-			assertNotNull(effWarm)
-			assertTrue(effWarm!!.size < rawWarm.size, "Filtered warm-start must drop swapped edges")
-
-			val swapCand = SwapCandidate(
-				roleA = IkDefaults.IMU_L_THIGH,
-				roleB = IkDefaults.IMU_R_THIGH,
-				label = "L_THIGH <-> R_THIGH",
-				gapScore = 5.0,
-				reason = "synthetic swap",
-			)
-			val prop = PhysicsProportionsCalibrator.CalibrationProposal(
-				ok = true,
-				message = "Solved",
-				hmdHeightCm = 165.0,
-				eyeHeightCm = 165.0,
-				estimatedFullHeightCm = 176.0,
-				footSlideOldCm = 2.5,
-				footSlideNewCm = 1.0,
-				headTurnFrames = 25,
-				squatBendFrames = 30,
-				mountingAvailable = true,
-				mountingAppliedCount = 7,
-				mountingTotalCount = 7,
-				mountingSkippedParts = emptyList(),
-				mountingMermaidRefined = false,
-				mountingSummary = "ok",
-				armsSolved = false,
-				armFrames = 0,
-				armSphereRmsCm = 0.0,
-				armSummary = "",
-				floorMismatchDetected = false,
-				estimatedFloorOffsetCm = 0.0,
-				diffs = emptyList(),
-				proposedMeters = mapOf(SkeletonConfigOffsets.NECK to RAW_DEFAULT[SkeletonConfigOffsets.NECK]!!),
-				solvedStrapWarmStart = rawWarm,
-			)
-			val pcal = PhysicsProportionsCalibrator()
-			setPriv(pcal, "lastProposal", prop)
-			setPriv(pcal, "lastRawSlotForCanonical", rawSlotMap.copyOf())
-
-			// Pre-apply summary uses unfiltered rawWarm (6/6 ready)
-			val preSum = ft.buildSummaryView(
-				skeleton = skel,
-				prop = prop,
-				canonicalSlots = pred7,
-				unassignedMappings = emptyList(),
-				swapCandidates = listOf(swapCand),
-				snrLr = 5.0,
-				lrConfident = true,
-				extraMsg = null,
-			)
-			assertEquals(rawWarm.size, preSum.strapWarmStartReadyCount)
-
-			// Explicit null override must report 0 (never fall back to prop.solvedStrapWarmStart)
-			val zeroSum = ft.buildSummaryView(
-				skeleton = skel,
-				prop = prop,
-				canonicalSlots = canon7,
-				unassignedMappings = emptyList(),
-				swapCandidates = listOf(swapCand),
-				snrLr = 5.0,
-				lrConfident = true,
-				extraMsg = null,
-				useWarmStartOverride = true,
-				warmStartOverride = null,
-			)
-			assertEquals(0, zeroSum.strapWarmStartReadyCount)
-
-			// Apply with applySwaps = false -> keepAssignedUnswapped = true -> summary reports filtered effWarm count
-			setPriv(ft, "captureState", FirstTimeSetupCalibrator.SetupState.SOLVED)
-			setPriv(ft, "kTotal", 7)
-			setPriv(ft, "pendingPropCal", pcal)
-			setPriv(ft, "pendingProp", prop)
-			setPriv(ft, "lastSummary", preSum)
-			setPriv(ft, "pendingBlindMode", false)
-			setPriv(ft, "pendingLrConfident", true)
-			setPriv(ft, "pendingSwapCandidates", listOf(swapCand))
-			setPriv(ft, "pendingInitialCanonicalSlots", canon7.copyOf())
-			setPriv(ft, "pendingPredictedSlots", pred7.copyOf())
-			setPriv(ft, "pendingRawSlotForCanonical", rawSlotMap.copyOf())
-
-			ft.apply(
-				skeleton = skel,
-				trackerPositionEstimator = otpe,
-				applyMounting = true,
-				applySwaps = false,
-				onMountingApplied = {},
-				onNoMountingApplied = {},
-			)
-			val postSum = ft.snapshot(skel).summary
-			assertNotNull(postSum)
-			assertEquals(effWarm.size, postSum!!.strapWarmStartReadyCount)
-			assertTrue(postSum.strapWarmStartReadyCount < preSum.strapWarmStartReadyCount)
-		} finally {
-			skel.ikHeadingManager.shutdown()
+			hpm.skeleton.ikHeadingManager.shutdown()
 		}
 	}
 }

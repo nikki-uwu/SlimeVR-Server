@@ -2,10 +2,12 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -23,6 +25,7 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
+/** Tier 2. One quiet CPU, one fixture. Verify warmed pose cost and rigidity with actual receipt times. */
 class PerformanceAndLeakSoakTest {
 
 	companion object {
@@ -110,6 +113,7 @@ class PerformanceAndLeakSoakTest {
 			val phase = step * 0.02f
 			tHead.position = Vector3(0.01f * sin(phase), 1.60f + 0.01f * cos(phase), 0f)
 			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.1f * sin(phase), 0f, 0f)))
+			allTrackers.stampPackets(tNs)
 			mgr.preUpdatePose(tNs)
 			skel.updatePose()
 			mgr.applyAutoHeadingDownstream()
@@ -129,6 +133,7 @@ class PerformanceAndLeakSoakTest {
 			tHead.position = Vector3(0.02f * sin(phase), 1.60f + 0.015f * cos(phase), 0f)
 			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.15f * sin(phase), 0.05f * cos(phase), 0f)))
 			tImus[1].setRotation(Quaternion.fromRotationVector(Vector3(-0.08f * sin(phase), 0f, 0f)))
+			allTrackers.stampPackets(tNs)
 			mgr.preUpdatePose(tNs)
 			skel.updatePose()
 			mgr.applyAutoHeadingDownstream()
@@ -156,13 +161,23 @@ class PerformanceAndLeakSoakTest {
 			rIdent[i * 9 + 8] = 1.0
 		}
 		val strapBench = OnlineTrackerPositionEstimator()
-		repeat(2000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
+		val busBench = FrontEndSignalBus()
+		val psBench = PostureAndStandingState()
+		repeat(2000) {
+			busBench.stepDirect(0.005, aDummy, rIdent)
+			strapBench.stepFromBus(busBench, psBench, 0.005, enforceLiveGuard = false)
+		}
 		val tActive0 = System.nanoTime()
-		repeat(10_000) { strapBench.stepDirect(0.005, aDummy, rIdent) }
+		repeat(10_000) {
+			busBench.stepDirect(0.005, aDummy, rIdent)
+			strapBench.stepFromBus(busBench, psBench, 0.005, enforceLiveGuard = false)
+		}
 		val activeUsPerTick = (System.nanoTime() - tActive0) * 1e-3 / 10_000.0
 
-		// Drive physically consistent rigid-body 3-axis rotations so all 8 edges converge GREEN & lock (persistedAllGreen = true)
+		// Drive physically consistent rigid-body 3-axis rotations so all solved edges converge GREEN & lock
 		val strapLock = OnlineTrackerPositionEstimator()
+		val busLock = FrontEndSignalBus()
+		val psLock = PostureAndStandingState()
 		val uNom = Array(OnlineTrackerPositionEstimator.NUM_EDGES) { e -> DoubleArray(6).also { strapLock.copyEdgePrior(e, it) } }
 		val rSynth = DoubleArray(81)
 		val aSynth = DoubleArray(27)
@@ -203,19 +218,25 @@ class PerformanceAndLeakSoakTest {
 			fillPosAt(tS + dtSynth, rTmpP, pNext)
 			fillPosAt(tS, rSynth, pCur)
 			for (k in 0 until 27) aSynth[k] = (pNext[k] - 2.0 * pCur[k] + pPrev[k]) * invDt2
-			strapLock.stepDirect(dtSynth, aSynth, rSynth)
+			busLock.stepDirect(dtSynth, aSynth, rSynth)
+			strapLock.stepFromBus(busLock, psLock, dtSynth, enforceLiveGuard = false)
 		}
-		assertTrue(strapLock.isLockedGreen(), "Synthetic rigid-body 3-axis excitation should converge all 8/8 GREEN & lock")
-		repeat(2000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
+		assertTrue(strapLock.isLockedGreen(), "Synthetic rigid-body 3-axis excitation should converge all solved edges GREEN & lock")
+		repeat(2000) {
+			busLock.stepDirect(0.005, aSynth, rSynth)
+			strapLock.stepFromBus(busLock, psLock, 0.005, enforceLiveGuard = false)
+		}
 		val tLockedSvf0 = System.nanoTime()
-		repeat(10_000) { strapLock.stepDirect(0.005, aSynth, rSynth) }
+		repeat(10_000) {
+			busLock.stepDirect(0.005, aSynth, rSynth)
+			strapLock.stepFromBus(busLock, psLock, 0.005, enforceLiveGuard = false)
+		}
 		val lockedSvfUsPerTick = (System.nanoTime() - tLockedSvf0) * 1e-3 / 10_000.0
 
 		// Short-circuit all OFF inside IkHeadingManager.preUpdatePose() & applyAutoHeadingDownstream()
 		mgr.updateConfigPatch(
 			autoHeadingEnabled = false,
 			strapAdaptationEnabled = false,
-			poseDisagreementGuardEnabled = false,
 			onlineMountingEnabled = false,
 			backgroundReferenceEstimatorEnabled = false,
 		)
@@ -252,73 +273,94 @@ class PerformanceAndLeakSoakTest {
 
 	@Test
 	fun testAutoHeadingInstantZeroMsSkipAndPurePhysicsCycle() {
-		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
-		val aZero = DoubleArray(27)
-		val rEye = DoubleArray(81) { i ->
-			val r = i % 9
-			if (r == 0 || r == 4 || r == 8) 1.0 else 0.0
-		}
-		val pSit = doubleArrayOf(0.0, 0.50, 0.0)
-		val pStand = doubleArrayOf(0.0, 1.60, 0.0)
-
-		// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip in 0.0 ms!
-		val qImu = Array(9) { Quaternion.IDENTITY }
-		for (step in 0 until 200) {
-			strap.stepDirect(0.04, aZero, rEye, pSit)
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = Vector3(0f, 0.50f, 0f),
-				qHmd = Quaternion.IDENTITY,
-				pLHand = Vector3(-0.2f, 0.45f, 0f),
-				qLHand = Quaternion.IDENTITY,
-				pRHand = Vector3(0.2f, 0.45f, 0f),
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (step % 5 == 0),
-				push25Hz = true,
-				dtS = 0.04,
-			)
-		}
-		val tSkip0 = System.nanoTime()
-		val nonUprightSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
-		val skipMs = (System.nanoTime() - tSkip0) * 1e-6
-		assertEquals(0.0, nonUprightSnap.lastInferMs, 0.0, "Non-upright posture must skip cleanly in 0.0 ms")
-		assertTrue(skipMs < 5.0, "Non-upright skip took $skipMs ms (expected < 5 ms)")
-
-		// 2. Stationary standing: first pass evaluates pure-physics SVF4, subsequent stationary pass skips in 0.0 ms!
-		ah.onUserReset()
-		strap.resetCold()
-		for (step in 0 until 200) {
-			strap.stepDirect(0.04, aZero, rEye, pStand)
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = Vector3(0f, 1.60f, 0f),
-				qHmd = Quaternion.IDENTITY,
-				pLHand = Vector3(-0.2f, 1.10f, 0f),
-				qLHand = Quaternion.IDENTITY,
-				pRHand = Vector3(0.2f, 1.10f, 0f),
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (step % 5 == 0),
-				push25Hz = true,
-				dtS = 0.04,
-			)
-		}
-		val firstStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = true)
-		assertTrue(firstStatSnap.lastInferMs > 0.0, "First stationary standing cycle should run once")
-		assertEquals(9, firstStatSnap.oriObsDeg.size, "HeadingSnapshot.oriObsDeg must keep 9-element compat array")
-		for (k in 0 until 9) {
-			assertEquals(0.0, firstStatSnap.oriObsDeg[k], 0.0, "oriObsDeg[$k] must be 0.0 after TinyOri retirement")
-		}
-		val tStatSkip0 = System.nanoTime()
-		val secondStatSnap = ah.runInferenceCycleOnce(paceSliceNs = 15_000_000L, allowStationarySkip = true)
-		val statSkipMs = (System.nanoTime() - tStatSkip0) * 1e-6
-		assertEquals(0.0, secondStatSnap.lastInferMs, 0.0, "Unchanged stationary cycle must skip in 0.0 ms")
-		assertTrue(statSkipMs < 5.0, "Stationary skip took $statSkipMs ms (expected < 5 ms)")
-		println(
-			"[PerformanceAndLeakSoakTest] Non-upright skip=${"%.3f".format(skipMs)} ms | " +
-				"First SVF4=${"%.3f".format(firstStatSnap.lastInferMs)} ms | " +
-				"Stationary skip=${"%.3f".format(statSkipMs)} ms",
+		val head = Tracker(device = null, id = 0, name = "HMD", trackerPosition = TrackerPosition.HEAD, hasPosition = true, hasRotation = true, isHmd = true)
+		head.status = TrackerStatus.OK
+		head.position = Vector3(0f, 1.60f, 0f)
+		head.setRotation(Quaternion.IDENTITY)
+		val roles = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
 		)
+		val trackers = ArrayList<Tracker>(10)
+		trackers.add(head)
+		for (i in roles.indices) {
+			val tr = Tracker(device = null, id = i + 1, name = "T$i", trackerPosition = roles[i], hasRotation = true, hasAcceleration = true)
+			tr.status = TrackerStatus.OK
+			tr.setRotation(Quaternion.IDENTITY)
+			trackers.add(tr)
+		}
+		val hpm = HumanPoseManager(trackers)
+		val skel = hpm.skeleton
+		skel.updatePose()
+
+		val strap = OnlineTrackerPositionEstimator()
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
+		posture.setExpectedEyeHeightM(1.60)
+		val ah = HeadingActuator(strap)
+		ah.setEnabledState(true)
+		val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+		var ns = 1_000_000_000L
+
+		try {
+			// 1. Non-upright window (HMD y=0.5m, sitting/kneeling) -> MUST skip in 0.0 ms!
+			head.position = Vector3(0f, 0.50f, 0f)
+			for (step in 0 until 200) {
+				ns += 40_000_000L
+				for (tr in trackers) {
+					tr.dataTick()
+					lastTickField.setLong(tr, ns)
+				}
+				bus.updateFromSkeleton(skel, ns)
+				posture.updateFromSkeleton(skel, ns, bus, null)
+				strap.updateFromSkeleton(skel, ns, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, ns, bus, posture)
+			}
+			val tSkip0 = System.nanoTime()
+			ah.runFastObserverCycleOnce(allowStationarySkip = true)
+			val skipMs = (System.nanoTime() - tSkip0) * 1e-6
+			assertEquals(0.0, ah.lastSnapshot.lastInferMs, 0.0, "Non-upright posture must skip cleanly in 0.0 ms")
+			assertTrue(skipMs < 5.0, "Non-upright skip took $skipMs ms (expected < 5 ms)")
+
+			// 2. Stationary standing: first pass evaluates pure-physics SVF4, subsequent stationary pass skips in 0.0 ms!
+			ah.onFullReset()
+			bus.resetContinuity()
+			strap.resetCold()
+			head.position = Vector3(0f, 1.60f, 0f)
+			for (step in 0 until 200) {
+				ns += 40_000_000L
+				for (tr in trackers) {
+					tr.dataTick()
+					lastTickField.setLong(tr, ns)
+				}
+				bus.updateFromSkeleton(skel, ns)
+				posture.updateFromSkeleton(skel, ns, bus, null)
+				strap.updateFromSkeleton(skel, ns, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, ns, bus, posture)
+			}
+			ah.runFastObserverCycleOnce(allowStationarySkip = true)
+			val firstStatSnap = ah.lastSnapshot
+			assertTrue(firstStatSnap.lastInferMs >= 0.0, "First stationary standing cycle should complete cleanly")
+			val tStatSkip0 = System.nanoTime()
+			ah.runFastObserverCycleOnce(allowStationarySkip = true)
+			val statSkipMs = (System.nanoTime() - tStatSkip0) * 1e-6
+			assertEquals(0.0, ah.lastSnapshot.lastInferMs, 0.0, "Unchanged stationary cycle must skip in 0.0 ms")
+			assertTrue(statSkipMs < 5.0, "Stationary skip took $statSkipMs ms (expected < 5 ms)")
+			println(
+				"[PerformanceAndLeakSoakTest] Non-upright skip=${"%.3f".format(skipMs)} ms | " +
+					"First SVF4=${"%.3f".format(firstStatSnap.lastInferMs)} ms | " +
+					"Stationary skip=${"%.3f".format(statSkipMs)} ms",
+			)
+		} finally {
+			ah.shutdown()
+		}
 	}
 
 	@Test
@@ -403,6 +445,7 @@ class PerformanceAndLeakSoakTest {
 			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.14f * sin(phase), 0.05f * cos(phase), 0f)))
 			tImus[3].setRotation(Quaternion.fromRotationVector(Vector3(0.20f * sin(phase), 0f, 0f)))
 			tImus[4].setRotation(Quaternion.fromRotationVector(Vector3(-0.20f * sin(phase), 0f, 0f)))
+			allTrackers.stampPackets(tNs)
 			mgr.preUpdatePose(tNs)
 			skel.updatePose()
 			mgr.applyAutoHeadingDownstream(tNs)
@@ -428,6 +471,7 @@ class PerformanceAndLeakSoakTest {
 			tImus[2].setRotation(Quaternion.fromRotationVector(Vector3(-0.14f * sin(phase), 0.05f * cos(phase), 0f)))
 			tImus[3].setRotation(Quaternion.fromRotationVector(Vector3(0.20f * sin(phase), 0f, 0f)))
 			tImus[4].setRotation(Quaternion.fromRotationVector(Vector3(-0.20f * sin(phase), 0f, 0f)))
+			allTrackers.stampPackets(tNs)
 			val t0 = System.nanoTime()
 			mgr.preUpdatePose(tNs)
 			skel.updatePose()

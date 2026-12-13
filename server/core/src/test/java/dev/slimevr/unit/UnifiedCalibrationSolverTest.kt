@@ -1,6 +1,7 @@
 package dev.slimevr.unit
 
 import dev.slimevr.config.ArmsResetModes
+import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
@@ -32,6 +33,10 @@ import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_R_TH
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_R_UA
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_WAIST
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SolveConfig
+import dev.slimevr.tracking.processor.ik.captured
+import dev.slimevr.tracking.processor.ik.prepCtrlPos
+import dev.slimevr.tracking.processor.ik.sanitizeInternalBonesToBounds
+import dev.slimevr.tracking.processor.ik.selectStandAnchor
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
@@ -62,7 +67,7 @@ import kotlin.math.sqrt
 
 /**
  * Comprehensive unit test suite for [IkMath] Lie-group additions and [UnifiedCalibrationSolver]
- * (Stages 0..4: O_24 sparse peeling, centered Bayes-factor role verification, pose-space FPS,
+ * (Stages 0..4: Rz sparse peeling, centered Bayes-factor role verification, pose-space FPS,
  * Tridiagonal VarPro, Lie-group MAP LM, Huber-White sandwich Laplace, mixed 6-DoF optical gates,
  * Fixed-Bone Auto-Mount invariance, 6T/8T/9T/0-ctrl topologies, and 300 s streaming memory).
  */
@@ -536,10 +541,8 @@ class UnifiedCalibrationSolverTest {
 			hmdRot = hmdRot,
 			connMask = connMask,
 			freshMask = connMask,
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = qRaw,
-			aRaw = aRaw,
+			qRaw = qRaw.captured(),
+			aRaw = aRaw.captured(),
 			hasHandL = hasHandL,
 			handPosL = handPosL,
 			hasHandR = hasHandR,
@@ -579,14 +582,10 @@ class UnifiedCalibrationSolverTest {
 		}
 		assertEquals(24, seenKeys.size)
 
-		// 2. Verify so3Exp / so3Log roundtrip across small, general, and near-pi angles + swingTwistYXZ
+		// 2. Verify so3Exp / so3Log roundtrip across small, general, and near-pi angles
 		val rng = Random(2026L)
-		val rExp = DoubleArray(9)
 		val rRec = DoubleArray(9)
 		val logV = DoubleArray(3)
-		val tiltXZ = DoubleArray(2)
-		val ryG = DoubleArray(9)
-		val qExp = DoubleArray(9)
 		for (trial in 0 until 50) {
 			val rTrue = when (trial) {
 				0 -> rotX(1e-7)
@@ -598,15 +597,6 @@ class UnifiedCalibrationSolverTest {
 			IkMath.so3Log(rTrue, 0, logV, 0)
 			IkMath.so3Exp(logV[0], logV[1], logV[2], rRec, 0)
 			assertTrue(mat3MaxAbsDiff(rTrue, rRec) < 1e-12, "so3Log/Exp trial $trial err=${mat3MaxAbsDiff(rTrue, rRec)}")
-
-			// Verify swingTwistYXZ exact factorization R == Ry(gamma) * exp([dx, 0, dz]) for non-180-deg tilts
-			if (rTrue[4] > -0.95) {
-				val gamma = IkMath.swingTwistYXZ(rTrue, 0, tiltXZ, 0)
-				IkMath.rotYMat3(gamma, ryG, 0)
-				IkMath.so3Exp(tiltXZ[0], 0.0, tiltXZ[1], qExp, 0)
-				IkMath.mat3Mul(ryG, 0, qExp, 0, rExp, 0)
-				assertTrue(mat3MaxAbsDiff(rTrue, rExp) < 1e-12, "swingTwistYXZ trial $trial err=${mat3MaxAbsDiff(rTrue, rExp)}")
-			}
 		}
 
 		// 3. Verify strictSpd Cholesky rejects indefinite matrix while default mode stays backward-compatible
@@ -616,43 +606,6 @@ class UnifiedCalibrationSolverTest {
 		val lOut2 = DoubleArray(4)
 		assertFalse(IkMath.solveSpdCholeskyInPlace(2, indef, rhs2, xOut2, lOut2, regEps = 1e-12, strictSpd = true))
 		assertTrue(IkMath.solveSpdCholeskyInPlace(2, indef, rhs2, xOut2, lOut2, regEps = 1e-12, strictSpd = false))
-
-		// 3b. Verify FloatArray-backed zpFiltFiltQuatFloatWithScratch handles hemisphere sign flips cleanly
-		val nQ = 64
-		val tQ = DoubleArray(nQ) { it * 0.025 }
-		val qInF = FloatArray(nQ * 4)
-		val qOutF = FloatArray(nQ * 4)
-		for (i in 0 until nQ) {
-			val ang = 0.3 * sin(2.0 * PI * tQ[i] / 2.0)
-			val sgn = if (i % 2 == 0) 1.0 else -1.0
-			qInF[i * 4 + 1] = (sgn * sin(0.5 * ang)).toFloat()
-			qInF[i * 4 + 3] = (sgn * cos(0.5 * ang)).toFloat()
-		}
-		val okZp = IkMath.zpFiltFiltQuatFloatWithScratch(
-			qFlat = qInF,
-			n = nQ,
-			stride = 4,
-			offset = 0,
-			t = tQ,
-			outQ = qOutF,
-			scratch = IkMath.ZpFilterScratch(),
-			qIn4 = DoubleArray(nQ * 4),
-			qOut4 = DoubleArray(nQ * 4),
-		)
-		assertTrue(okZp)
-		for (i in 0 until nQ) {
-			val norm = sqrt(
-				qOutF[i * 4 + 0] *
-					qOutF[i * 4 + 0] +
-					qOutF[i * 4 + 1] *
-					qOutF[i * 4 + 1] +
-					qOutF[i * 4 + 2] *
-					qOutF[i * 4 + 2] +
-					qOutF[i * 4 + 3] *
-					qOutF[i * 4 + 3],
-			)
-			assertEquals(1.0f, norm, 1e-5f)
-		}
 
 		// 4. Verify exact < 1e-12 FP64 algebraic collapse across 100 Haar SO(3) + slouch + stance yaw + drift!
 		val rSb = DoubleArray(9)
@@ -1212,10 +1165,8 @@ class UnifiedCalibrationSolverTest {
 			hmdRot = hmdRot,
 			connMask = connMask,
 			freshMask = connMask,
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = qRaw,
-			aRaw = aRaw,
+			qRaw = qRaw.captured(),
+			aRaw = aRaw.captured(),
 			hasHandL = hasHandL,
 			handPosL = handPosL,
 			hasHandR = hasHandR,
@@ -1251,19 +1202,6 @@ class UnifiedCalibrationSolverTest {
 
 	@Test
 	fun testCard6DefaultsAndResidualKernels() {
-		val cfg = SolveConfig(
-			fixedBoneLengths = false,
-			initialBoneLengthsM = DEFAULT_INIT_BONES,
-		)
-		assertEquals(0.07, cfg.r8SigmaBiasDeg, 1e-12)
-		assertEquals(0.06, cfg.r8QBiDeg, 1e-12)
-		assertFalse(cfg.r8UsePseudoHuber)
-		assertTrue(cfg.r8ArmUsePseudoHuber)
-		assertEquals(3.0, cfg.r8PseudoHuberD, 1e-12)
-		assertEquals(0.065, cfg.spineCoplSigmaRad, 1e-12)
-		assertTrue(cfg.spinePriorNeffNorm)
-		assertEquals(0.025, cfg.armSigDistM, 1e-12)
-
 		// Small-|z| Gaussian slope r'(0) = 1 and sign symmetry
 		assertEquals(1e-7, UnifiedCalibrationSolver.pseudoHuberResidual(1e-7, 1.0), 1e-15)
 		assertEquals(-1e-7, UnifiedCalibrationSolver.pseudoHuberResidual(-1e-7, 1.0), 1e-15)
@@ -1280,7 +1218,7 @@ class UnifiedCalibrationSolverTest {
 		assertEquals(expectedT1, UnifiedCalibrationSolver.studentT1Residual(z, 1.0), 1e-12)
 		assertEquals(-expectedT1, UnifiedCalibrationSolver.studentT1Residual(-z, 1.0), 1e-12)
 
-		// Runtime-parameterized Pseudo-Huber R8 branch solves cleanly
+		// Drift with the physical arm and body losses solves cleanly
 		val syn = generateSyntheticCapture(
 			seed = 1001L,
 			durSec = 24.0,
@@ -1293,8 +1231,6 @@ class UnifiedCalibrationSolverTest {
 			SolveConfig(
 				fixedBoneLengths = false,
 				initialBoneLengthsM = DEFAULT_INIT_BONES,
-				r8UsePseudoHuber = true,
-				r8PseudoHuberD = 1.25,
 			),
 		)
 		assertTrue(resPh.solved, "Pseudo-Huber Card-6 solve failed: ${resPh.message}")
@@ -1450,7 +1386,7 @@ class UnifiedCalibrationSolverTest {
 				wFilt = wFilt,
 				alphaFilt = alphaFilt,
 				imuOk = imuOk,
-				trackerPosOpt = arrayOfNulls(MAX_BODY_SLOTS),
+				accelOk = arrayOfNulls(MAX_BODY_SLOTS),
 				armsResetModes = Array(MAX_BODY_SLOTS) { ArmsResetModes.BACK },
 				spliceBreakTimes = DoubleArray(0),
 			)
@@ -1579,10 +1515,8 @@ class UnifiedCalibrationSolverTest {
 			hmdRot = FloatArray(8) { if (it % 4 == 3) 1f else 0f },
 			connMask = IntArray(2),
 			freshMask = IntArray(2),
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = FloatArray(2 * MAX_BODY_SLOTS * 4),
-			aRaw = FloatArray(2 * MAX_BODY_SLOTS * 3),
+			qRaw = FloatArray(2 * MAX_BODY_SLOTS * 4).captured(),
+			aRaw = FloatArray(2 * MAX_BODY_SLOTS * 3).captured(),
 			hasHandL = null,
 			handPosL = null,
 			hasHandR = null,

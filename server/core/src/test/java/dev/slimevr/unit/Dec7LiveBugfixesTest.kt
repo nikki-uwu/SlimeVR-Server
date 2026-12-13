@@ -2,17 +2,17 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
+import dev.slimevr.tracking.processor.ik.CalibrationSig28
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.DspFilters
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
+import dev.slimevr.tracking.processor.ik.captured
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
-import dev.slimevr.tracking.processor.skeleton.TapDetection
 import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
 import dev.slimevr.tracking.trackers.Tracker
@@ -53,9 +53,8 @@ import kotlin.math.sqrt
  *           shouldersDistance bias, while standard SteamVR Vive wands stay untouched.
  *  - Bug 4: Single continuous planted deep squat block unlocks positive llGamma (> 0.15)
  *           while stand-only stays < 0.01.
- *  - Bug 5 + Bug 6: Chained live seam: Wave 3 mounting (per-arm stance_dy) -> chest-tap
- *           impulse with K9 HDTF ON (including is_rc survival, NaN/Inf guard, and live
- *           TapDetection callback) -> resetTrackersYaw() preserves calibrated arm stance_dy
+ *  - Bug 6: Chained live seam: Wave 3 mounting (per-arm stance_dy) ->
+ *           resetTrackersYaw() preserves calibrated arm stance_dy
  *           within < 1 deg and resetFull / clearMounting / resetMounting clear it to 0.
  *
  * Tier 1 (parallel-safe), pure ASCII, zero external dependencies.
@@ -168,10 +167,8 @@ class Dec7LiveBugfixesTest {
 				hmdRot = hmdRot,
 				connMask = connMask,
 				freshMask = freshMask,
-				connPerSlot = null,
-				freshPerSlot = null,
-				qRaw = qRaw,
-				aRaw = aRaw,
+				qRaw = qRaw.captured(),
+				aRaw = aRaw.captured(),
 				hasHandL = hasHandL,
 				handPosL = handPosL,
 				hasHandRotL = hasHandRotL,
@@ -318,7 +315,7 @@ class Dec7LiveBugfixesTest {
 				IkMath.quatToMat3(qThigh, rSlTmp, 4 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 5 * 9)
 				IkMath.quatToMat3(qShin, rSlTmp, 6 * 9)
-				AnalyticalSmoothSpine.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
+				CalibrationSig28.computeRawDeltasRad(rHTmp, rSlTmp, out4Tmp)
 				val qNkEff = (qHead * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[0]), 0.0)).unit()
 				val qChEff = (qChest * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[2]), 0.0)).unit()
 				val qWaEff = (qWaist * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
@@ -441,7 +438,7 @@ class Dec7LiveBugfixesTest {
 			}
 
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tArr, 0.15, aWorld)
 			for (i in 0 until n * 27) aRaw[i] = aWorld[i].toFloat()
 
 			val truth13 = doubleArrayOf(lHead, lNeck, lUch, lCh, lWa, lHi, lTh, lSn, wHip, shW, shD, lUa, lLa)
@@ -616,8 +613,6 @@ class Dec7LiveBugfixesTest {
 
 		private data class BgSwapOut(
 			val valid: Boolean,
-			val swapBinsLast: Int,
-			val armFixBActiveMask: Int,
 			val armCtrlActiveMask: Int,
 			val obs7: Int,
 			val obs8: Int,
@@ -645,29 +640,22 @@ class Dec7LiveBugfixesTest {
 			val t0Ns = 100_000_000_000L
 
 			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			val input = BackgroundInput(
+				offsets = RAW_DEFAULT +
+					mapOf(
+						SkeletonConfigOffsets.NECK to neckLength.toFloat(),
+						SkeletonConfigOffsets.SHOULDERS_WIDTH to (2 * ws).toFloat(),
+						SkeletonConfigOffsets.SHOULDERS_DISTANCE to sd.toFloat(),
+						SkeletonConfigOffsets.UPPER_ARM to lUa.toFloat(),
+						SkeletonConfigOffsets.LOWER_ARM to lLa.toFloat(),
+					),
+			)
 			try {
-				bg.setEnabledState(true)
-				bg.nominalLagS = BackgroundReferenceEstimator.LAG_NOMINAL_S
-				bg.setBoneOffsets(
-					headShift = headShift,
-					neckLength = neckLength,
-					upperChestLen = 0.16,
-					chestLen = 0.16,
-					waistLen = 0.20,
-					hipLen = 0.04,
-					hipsWidth = 0.26,
-					upperLegLen = 0.42,
-					lowerLegLen = 0.50,
-					shouldersWidth = 0.36,
-					shouldersDistance = sd,
-					upperArmLen = lUa,
-					lowerArmLen = lLa,
-				)
+				bg.setBoneOffsetsFromSkeleton(input.skeleton)
 				bg.onFullReset()
 
 				val qImu = DoubleArray(36)
 				val aWorld = DoubleArray(27)
-				val fresh = BooleanArray(9) { true }
 				val qHmd = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 				val pHmd = DoubleArray(3)
 				val pLh = DoubleArray(3)
@@ -761,23 +749,7 @@ class Dec7LiveBugfixesTest {
 					qImu[8 * 4 + 2] = qUaRMeas.z.toDouble()
 					qImu[8 * 4 + 3] = qUaRMeas.w.toDouble()
 
-					bg.ingestDirect(
-						nowNs = nowNs,
-						qImuXyzw9x4 = qImu,
-						aWorld9x3 = aWorld,
-						pHmd3 = pHmd,
-						qHmdXyzw4 = qHmd,
-						fresh9 = fresh,
-						natOk = true,
-						pLeftHand3 = pLh,
-						lHandOk = true,
-						pRightHand3 = pRh,
-						rHandOk = true,
-						mode6T = false,
-						hasLeftArm = true,
-						hasRightArm = true,
-						pauseFlag = false,
-					)
+					check(input.send(bg, nowNs, qImu, aWorld, pHmd, qHmd, pLh, pRh))
 				}
 
 				val tEndNs = t0Ns + (n - 1) * dtNs
@@ -785,12 +757,8 @@ class Dec7LiveBugfixesTest {
 				assertTrue(solved, "BgRef replay solve failed")
 				bg.advanceReplayPublish(tEndNs)
 				val res = bg.getLatestResult()
-				val diag = bg.getLastDiagSummary()
-				val sbLast = bg.getLastArmSwapBinCountForTest()
 				return BgSwapOut(
 					valid = res.valid,
-					swapBinsLast = sbLast,
-					armFixBActiveMask = diag.armFixBActiveMask,
 					armCtrlActiveMask = res.armCtrlActiveMask,
 					obs7 = res.obsState[7],
 					obs8 = res.obsState[8],
@@ -799,6 +767,7 @@ class Dec7LiveBugfixesTest {
 				)
 			} finally {
 				bg.shutdown()
+				input.close()
 			}
 		}
 	}
@@ -808,8 +777,6 @@ class Dec7LiveBugfixesTest {
 		// Case A: 36 s transient swap episode (>= 2 swap bins) followed by clean curls -> arms MUST unlock and recover yaw
 		val tr = runSyntheticBgRefArmSwap(12.0, 48.0)
 		assertTrue(tr.valid, "Transient swap BgRef result must be valid")
-		assertTrue(tr.swapBinsLast >= 2, "Expected >= 2 swap bins flagged to exercise Bug 1 path, got sb=${tr.swapBinsLast}")
-		assertTrue(tr.armFixBActiveMask != 0, "Transient 36 s swap wrongly killed arm solves (sb=${tr.swapBinsLast})")
 		assertTrue(
 			tr.armCtrlActiveMask != 0 && tr.obs7 > 0 && tr.obs8 > 0,
 			"Arm slots not observed: armCtrlActiveMask=0x${tr.armCtrlActiveMask.toString(16)}, obs=(${tr.obs7}, ${tr.obs8})",
@@ -823,8 +790,6 @@ class Dec7LiveBugfixesTest {
 
 		// Case B: Persistent full-window swap (majority swap sb >= ab) -> arms MUST remain blocked
 		val maj = runSyntheticBgRefArmSwap(0.0, 110.0)
-		assertTrue(maj.swapBinsLast >= 2, "Expected swap bins flagged in full-swap case, got sb=${maj.swapBinsLast}")
-		assertEquals(0, maj.armFixBActiveMask, "Majority swap must still block arm solves")
 		assertTrue(
 			maj.armCtrlActiveMask == 0 && maj.obs7 == 0 && maj.obs8 == 0,
 			"Majority swap leaked arm solve: armCtrlActiveMask=0x${maj.armCtrlActiveMask.toString(16)}, obs=(${maj.obs7}, ${maj.obs8})",
@@ -878,9 +843,10 @@ class Dec7LiveBugfixesTest {
 				lh.setRotation(Quaternion(cap.handRotL[i * 4 + 3], cap.handRotL[i * 4 + 0], cap.handRotL[i * 4 + 1], cap.handRotL[i * 4 + 2]))
 				rh.position = Vector3(cap.handPosR[i * 3 + 0], cap.handPosR[i * 3 + 1], cap.handPosR[i * 3 + 2])
 				rh.setRotation(Quaternion(cap.handRotR[i * 4 + 3], cap.handRotR[i * 4 + 0], cap.handRotR[i * 4 + 1], cap.handRotR[i * 4 + 2]))
+				skel.stampSyntheticPackets(nowNs)
 				cal.captureTickFromSkeleton(skel, nowNs)
 			}
-			return cal.stopAndSolve(hpm, 0.0, null, false)
+			return cal.stopAndSolve(hpm, 0.0)
 		}
 
 		// Case A: CALIBRATED skeleton with untouched stock 0.35 m -> must unpin and update toward 31.5 cm
@@ -1012,11 +978,9 @@ class Dec7LiveBugfixesTest {
 	}
 
 	@Test
-	fun testBug5AndBug6Wave3MountingChestTapHdtfAndYawResetSeam(@TempDir tmpDir: Path) {
+	fun testBug6Wave3MountingAndYawResetSeam(@TempDir tmpDir: Path) {
 		val (_, skel, head, body) = makeLive9TSkeleton()
 		val ikm = IkHeadingManager(skel, configPath = tmpDir.resolve("ik_cfg.yml"), startBackgroundWorker = false)
-		ikm.highDisturbanceFilter.enabled = true
-		val hdf = ikm.highDisturbanceFilter
 
 		try {
 			// 1. Apply Wave 3 mounting SolveOutcome carrying realistic anatomical arm stance_dy
@@ -1042,14 +1006,11 @@ class Dec7LiveBugfixesTest {
 				planarity = DoubleArray(9) { 0.9 },
 				confident = BooleanArray(9) { true },
 				connected = BooleanArray(9) { true },
-				mermaidRefined = false,
-				mermaidDeltaDeg = DoubleArray(9),
 				walkFwdSamples = 0,
 				result = ContinuousMountingCalibrator.MountingResult(
 					appliedCount = 9,
 					totalCount = 9,
 					skippedParts = emptyList(),
-					mermaidRefined = false,
 					summary = "ok",
 				),
 				endDriftRad = DoubleArray(9),
@@ -1061,90 +1022,7 @@ class Dec7LiveBugfixesTest {
 			assertEquals(rStanceDeg, Math.toDegrees(body[8].resetsHandler.yawResetOffsetRad.toDouble()), 1e-4)
 			assertEquals(0.0, body[2].resetsHandler.yawResetOffsetRad.toDouble(), 1e-7)
 
-			// 2. Control verification: un-suppressed chest-tap knock excites K9 HDTF detector
-			val hdfCtrl = HighDisturbanceTrackerFilter().apply { enabled = true }
-			val qId = Quaternion.IDENTITY
-			val qId9 = Array(9) { qId }
-			val pHmd = Vector3(0f, 1.65f, 0f)
-			val a0 = DoubleArray(27)
-			val fr9 = BooleanArray(9) { true }
-			val ag9 = DoubleArray(9) { 2.0 }
-			repeat(60) {
-				hdfCtrl.stepDirect(0.01, pHmd, qId, qId9, a0, fr9, true, true, true, true, null, null, ag9, 0)
-			}
-			val qKnock9 = Array(9) { qId }
-			val qChestKnock = EulerAngles(
-				EulerOrder.YZX,
-				Math.toRadians(22.0).toFloat(),
-				0f,
-				Math.toRadians(-12.0).toFloat(),
-			).toQuaternion().unit()
-			qKnock9[2] = qChestKnock
-			val aKnock = DoubleArray(27)
-			aKnock[2 * 3 + 0] = 15.0
-			aKnock[2 * 3 + 1] = -45.0
-			aKnock[2 * 3 + 2] = 30.0
-			var ctrlMaxDist = 0.0
-			repeat(12) {
-				hdfCtrl.stepDirect(0.01, pHmd, qId, qKnock9, aKnock, fr9, true, true, true, true, null, null, ag9, 0)
-				val sc = hdfCtrl.getSlotDisturbanceScore(2)
-				if (sc > ctrlMaxDist) ctrlMaxDist = sc
-			}
-			assertTrue(ctrlMaxDist > 0.25, "Control knock failed to excite K9 detector (score=$ctrlMaxDist)")
-
-			// 3. Bug 5: Fire ikm.onTapImpulse(CHEST, 1.5) -> ZERO tilt latch across tap AND across is_rc yaw reset
-			repeat(60) {
-				hdf.stepDirect(0.01, pHmd, qId, qId9, a0, fr9, true, true, true, true, null, null, ag9, 0)
-			}
-			ikm.onTapImpulse(IkDefaults.IMU_CHEST, 1.5)
-			val out4 = FloatArray(4)
-			val qMeasArr = floatArrayOf(qChestKnock.w, qChestKnock.x, qChestKnock.y, qChestKnock.z)
-			val qIdArr = floatArrayOf(1f, 0f, 0f, 0f)
-			repeat(12) {
-				hdf.stepDirect(0.01, pHmd, qId, qKnock9, aKnock, fr9, true, true, true, true, null, null, ag9, 0)
-				assertFalse(hdf.isSlotDamped(2), "Tap-suppressed CHEST slot must NOT be damped")
-				hdf.copyEffectiveSlotQuatWxyz(2, out4)
-				assertTrue(quatAngleDegWxyz(out4, qMeasArr) < 0.5, "Tap-suppressed CHEST leaked phiHold tilt offset")
-			}
-
-			// Non-finite holdSec guard (NaN / +Inf must not poison tapSuppressUntilSec)
-			ikm.onTapImpulse(IkDefaults.IMU_CHEST, Double.NaN)
-			ikm.onTapImpulse(IkDefaults.IMU_CHEST, Double.POSITIVE_INFINITY)
-			val supUntil = hdf.getTapSuppressUntilSecForTest(2)
-			assertTrue(supUntil.isFinite() && supUntil <= hdf.getClockSecForTest() + 10.1)
-
-			// Yaw reset (rc: 0 -> 1) inside 1.5 s window + follow-through chest knock: suppression MUST survive isRc!
-			hdf.stepDirect(0.01, pHmd, qId, qId9, a0, fr9, true, true, true, true, null, null, ag9, 1)
-			repeat(10) {
-				hdf.stepDirect(0.01, pHmd, qId, qKnock9, aKnock, fr9, true, true, true, true, null, null, ag9, 1)
-				assertFalse(hdf.isSlotDamped(2), "Tap suppression was wiped by isRc yaw reset")
-				hdf.copyEffectiveSlotQuatWxyz(2, out4)
-				assertTrue(quatAngleDegWxyz(out4, qMeasArr) < 0.5, "Post-rc follow-through knock leaked phiHold tilt")
-			}
-			repeat(20) {
-				hdf.stepDirect(0.01, pHmd, qId, qId9, a0, fr9, true, true, true, true, null, null, ag9, 1)
-			}
-			hdf.copyEffectiveSlotQuatWxyz(2, out4)
-			assertFalse(hdf.isSlotDamped(2))
-			assertTrue(quatAngleDegWxyz(out4, qIdArr) < 0.5, "Residual torso tilt latched after chest tap")
-
-			// Verify TapDetection onTapImpulse callback fires on static single chest tap impulse
-			var impulseCount = 0
-			val td = TapDetection(
-				skeleton = skel,
-				trackerToWatch = body[2],
-				maxAllowedMovingTrackers = 1,
-				tapToComplete = 3,
-				onTapImpulse = { impulseCount++ },
-			) {}
-			for (tr in body) tr.setAcceleration(Vector3.NULL)
-			td.update()
-			body[2].setAcceleration(Vector3(0f, 12f, 0f))
-			td.update()
-			assertEquals(1, impulseCount, "TapDetection must fire onTapImpulse on first static tap impulse")
-			body[2].setAcceleration(Vector3.NULL)
-
-			// 4. Bug 6: Inject gyro yaw drift on upper arms + chest, run resetTrackersYaw -> preserves arm stance_dy
+			// 2. Bug 6: Inject gyro yaw drift on upper arms + chest, run resetTrackersYaw -> preserves arm stance_dy
 			head.setRotation(Quaternion.IDENTITY)
 			for (k in 0 until 9) body[k].setRotation(qStand[k])
 			body[7].setRotation((rotY(Math.toRadians(12.0)) * qStand[7]).unit())

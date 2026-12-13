@@ -243,16 +243,10 @@ class OptionACalibFixesTest {
 			hmdRot = hmdRot,
 			connMask = connMask,
 			freshMask = freshMask,
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = qRaw,
-			aRaw = aRaw,
+			qRaw = qRaw.captured(),
+			aRaw = aRaw.captured(),
 		)
-		val cfg = UnifiedCalibrationSolver.SolveConfig(
-			fixedBoneLengths = true,
-			initialBoneLengthsM = DEFAULT_INIT_BONES_13.copyOf(),
-		)
-		val proc = UnifiedCalibrationSolver.preprocessCapture(cap, cfg)
+		val proc = UnifiedCalibrationSolver.preprocessCapture(cap)
 		assertNotNull(proc, "preprocessCapture must succeed on 30 s capture")
 		val ok5 = proc!!.imuOk[5]
 		val ok6 = proc.imuOk[6]
@@ -388,21 +382,11 @@ class OptionACalibFixesTest {
 			pcal.captureTickFromSkeleton(sk, nsLive)
 			fts.captureTickFromSkeleton(sk, nsLive)
 			mcal.tickFromSkeleton(sk, nsLive)
-			assertEquals(1, pcal.capBuf.count)
-			assertEquals(1, fts.capBuf?.count)
-			assertEquals(1, mcal.standCount)
-			assertTrue(pcal.hasLivePrev)
-			assertTrue(pcal.captureHelper.hasLastSample)
-			assertTrue(fts.captureHelper.hasLastSample)
-			assertTrue(mcal.captureHelper.hasLastSample)
+			assertEquals(1, pcal.snapshot(hpm).frameCount)
+			assertEquals(1, fts.snapshot(sk).frameCount)
+			assertEquals(1, mcal.bufferedFrameCount)
 
 			// Simulate prior 100 Hz compaction (minSampleIntervalNs = 10 ms) before pause
-			pcal.captureHelper.doubleSampleInterval()
-			fts.captureHelper.doubleSampleInterval()
-			mcal.captureHelper.doubleSampleInterval()
-			assertEquals(10_000_000L, pcal.captureHelper.minSampleIntervalNs)
-			assertEquals(10_000_000L, fts.captureHelper.minSampleIntervalNs)
-			assertEquals(10_000_000L, mcal.captureHelper.minSampleIntervalNs)
 
 			// 2) pauseTracking=true dropped cleanly, clears tick state, preserves compacted interval
 			val ns1 = nsLive + 25_000_000L
@@ -411,17 +395,9 @@ class OptionACalibFixesTest {
 			pcal.captureTickFromSkeleton(sk, ns1)
 			fts.captureTickFromSkeleton(sk, ns1)
 			mcal.tickFromSkeleton(sk, ns1)
-			assertEquals(1, pcal.capBuf.count)
-			assertEquals(1, fts.capBuf?.count)
-			assertEquals(1, mcal.standCount)
-			assertFalse(pcal.hasLivePrev)
-			assertFalse(pcal.captureHelper.hasLastSample)
-			assertFalse(fts.hasLivePrev)
-			assertFalse(fts.captureHelper.hasLastSample)
-			assertFalse(mcal.captureHelper.hasLastSample)
-			assertEquals(10_000_000L, pcal.captureHelper.minSampleIntervalNs)
-			assertEquals(10_000_000L, fts.captureHelper.minSampleIntervalNs)
-			assertEquals(10_000_000L, mcal.captureHelper.minSampleIntervalNs)
+			assertEquals(1, pcal.snapshot(hpm).frameCount)
+			assertEquals(1, fts.snapshot(sk).frameCount)
+			assertEquals(1, mcal.bufferedFrameCount)
 
 			// 3) Stale HMD (> 100 ms age) dropped cleanly across all 3 calibrators
 			sk.setPauseTracking(false, "test")
@@ -430,9 +406,9 @@ class OptionACalibFixesTest {
 			pcal.captureTickFromSkeleton(sk, ns2)
 			fts.captureTickFromSkeleton(sk, ns2)
 			mcal.tickFromSkeleton(sk, ns2)
-			assertEquals(1, pcal.capBuf.count)
-			assertEquals(1, fts.capBuf?.count)
-			assertEquals(1, mcal.standCount)
+			assertEquals(1, pcal.snapshot(hpm).frameCount)
+			assertEquals(1, fts.snapshot(sk).frameCount)
+			assertEquals(1, mcal.bufferedFrameCount)
 
 			// 4) Degenerate zero-norm HMD quaternion dropped cleanly across all 3 calibrators
 			val ns2b = ns2 + 25_000_000L
@@ -440,9 +416,9 @@ class OptionACalibFixesTest {
 			pcal.captureTickFromSkeleton(sk, ns2b)
 			fts.captureTickFromSkeleton(sk, ns2b)
 			mcal.tickFromSkeleton(sk, ns2b)
-			assertEquals(1, pcal.capBuf.count)
-			assertEquals(1, fts.capBuf?.count)
-			assertEquals(1, mcal.standCount)
+			assertEquals(1, pcal.snapshot(hpm).frameCount)
+			assertEquals(1, fts.snapshot(sk).frameCount)
+			assertEquals(1, mcal.bufferedFrameCount)
 
 			// 5) Fresh live HMD resumes capture cleanly
 			val ns3 = ns2b + 25_000_000L
@@ -451,55 +427,21 @@ class OptionACalibFixesTest {
 			pcal.captureTickFromSkeleton(sk, ns3)
 			fts.captureTickFromSkeleton(sk, ns3)
 			mcal.tickFromSkeleton(sk, ns3)
-			assertEquals(2, pcal.capBuf.count)
-			assertEquals(2, fts.capBuf?.count)
-			assertEquals(2, mcal.standCount)
+			assertEquals(2, pcal.snapshot(hpm).frameCount)
+			assertEquals(2, fts.snapshot(sk).frameCount)
+			assertEquals(2, mcal.bufferedFrameCount)
 
-			// 6) IkHeadingManager.preUpdatePose routes stale HMD & pause cleanly to all 3 calibrators
-			val nsM0 = ns3 + 100_000_000L
-			setHeadPose(head, 0f, 1.60f, 0f, Quaternion.IDENTITY, 0.0, nsM0)
-			for (imu in imus) setImuPose(imu, Quaternion.IDENTITY, nsM0)
-			mgr.mounting.start(nsM0)
-			mgr.proportions.startCapture()
-			mgr.firstTimeSetup.start(sk)
-
-			val nsM1 = nsM0 + 1_100_000_000L
-			setHeadPose(head, 0f, 1.60f, 0f, Quaternion.IDENTITY, 0.0, nsM1)
-			for (imu in imus) setImuPose(imu, Quaternion.IDENTITY, nsM1)
-			mgr.preUpdatePose(nsM1) // transitions mounting SETTLING -> STANDING
-
-			val nsM2 = nsM1 + 25_000_000L
-			setHeadPose(head, 0f, 1.60f, 0f, Quaternion.IDENTITY, 0.0, nsM2)
-			for (imu in imus) setImuPose(imu, Quaternion.IDENTITY, nsM2)
-			mgr.preUpdatePose(nsM2)
-			val mCnt = mgr.mounting.standCount
-			val pCnt = mgr.proportions.capBuf.count
-			val fCnt = mgr.firstTimeSetup.capBuf?.count ?: 0
-			assertTrue(mCnt >= 1 && pCnt >= 1 && fCnt >= 1, "Expected >=1 ticks across all 3: m=$mCnt p=$pCnt f=$fCnt")
-
-			// Stale HMD through preUpdatePose triggers outage on all 3 without ingesting
-			val nsM3 = nsM2 + 25_000_000L
-			setHeadPose(head, 0f, 1.60f, 0f, Quaternion.IDENTITY, 150.0, nsM3)
-			mgr.preUpdatePose(nsM3)
-			assertEquals(mCnt, mgr.mounting.standCount)
-			assertEquals(pCnt, mgr.proportions.capBuf.count)
-			assertEquals(fCnt, mgr.firstTimeSetup.capBuf?.count)
-			assertFalse(mgr.proportions.hasLivePrev)
-			assertFalse(mgr.proportions.captureHelper.hasLastSample)
-			assertFalse(mgr.firstTimeSetup.hasLivePrev)
-			assertFalse(mgr.mounting.captureHelper.hasLastSample)
-
-			// Pause through setPauseTracking + onPauseTracking drops ticks cleanly
+			// Starting a different calibration discards the previous transaction.
+			mgr.handleFirstTimeSetupAction("start")
+			mgr.preUpdatePose(ns3)
+			mgr.handleProportionsAction("start")
+			assertEquals("IDLE", mgr.firstTimeSetup.snapshot(sk).state)
+			mgr.preUpdatePose(ns3)
+			assertEquals(1, mgr.proportions.snapshot(hpm).frameCount)
 			sk.setPauseTracking(true, "test")
-			mgr.onPauseTracking()
-			val nsM4 = nsM3 + 25_000_000L
-			setHeadPose(head, 0f, 1.60f, 0f, Quaternion.IDENTITY, 0.0, nsM4)
-			mgr.preUpdatePose(nsM4)
-			assertEquals(mCnt, mgr.mounting.standCount)
-			assertEquals(pCnt, mgr.proportions.capBuf.count)
-			assertEquals(fCnt, mgr.firstTimeSetup.capBuf?.count)
+			mgr.preUpdatePose(ns3 + 50_000_000L)
+			assertEquals(1, mgr.proportions.snapshot(hpm).frameCount)
 			sk.setPauseTracking(false, "test")
-			mgr.onUnpauseTracking()
 		} finally {
 			mgr.shutdown()
 			sk.ikHeadingManager.shutdown()
@@ -542,14 +484,11 @@ class OptionACalibFixesTest {
 					planarity = DoubleArray(9) { 1.0 },
 					confident = confArr,
 					connected = BooleanArray(9) { true },
-					mermaidRefined = false,
-					mermaidDeltaDeg = DoubleArray(9),
 					walkFwdSamples = 0,
 					result = ContinuousMountingCalibrator.MountingResult(
 						appliedCount = 8,
 						totalCount = 9,
 						skippedParts = listOf("RIGHT_LOWER_LEG"),
-						mermaidRefined = false,
 						summary = "test",
 					),
 					solvedStrapWarmStart = uResMap,
@@ -576,7 +515,7 @@ class OptionACalibFixesTest {
 				st[e] = StrapFitCode.CONVERGED_SOLVE.code
 				gam[e] = 0.85
 				uRes[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = DoubleArray(6).also {
-					otpe.copyNominalUForTest(e, it)
+					otpe.copyEdgePrior(e, it)
 				}
 			}
 			val out = mkOutcome(conf, st, gam, uRes, vmaskIn = 0x3F)
@@ -595,7 +534,7 @@ class OptionACalibFixesTest {
 			val otpeCold = OnlineTrackerPositionEstimator()
 			otpeCold.setActiveTopology(waist = true, leftArm = true, rightArm = true)
 			otpeCold.setNominalPriorsFromSkeleton(sk)
-			val uColdE0 = DoubleArray(6).also { otpeCold.copyNominalUForTest(0, it) }
+			val uColdE0 = DoubleArray(6).also { otpeCold.copyEdgePrior(0, it) }
 			uColdE0[0] += 0.015
 			uColdE0[2] += 0.010
 			val stCold = IntArray(9) { StrapFitCode.COLD_UNOBSERVED.code }
@@ -622,11 +561,12 @@ class OptionACalibFixesTest {
 			val otpeGreen = OnlineTrackerPositionEstimator()
 			otpeGreen.setActiveTopology(waist = true, leftArm = true, rightArm = true)
 			otpeGreen.setNominalPriorsFromSkeleton(sk)
-			val uTrustedE0 = DoubleArray(6).also { otpeGreen.copyNominalUForTest(0, it) }
+			val uNomE0 = DoubleArray(6).also { otpeGreen.copyEdgePrior(0, it) }
+			val uTrustedE0 = uNomE0.copyOf()
 			uTrustedE0[0] += 0.012
 			uTrustedE0[2] -= 0.011
 			val seedMap = mapOf(OnlineTrackerPositionEstimator.ALL_EDGES[0].name to uTrustedE0.copyOf())
-			otpeGreen.loadWarmStartDoubleArrays(seedMap)
+			otpeGreen.mergeWarmStartPerEdgeGuarded(seedMap)
 			otpeGreen.mergeWarmStartPerEdgeGuarded(
 				savedOffsets = seedMap,
 				strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS) { 0.90 },
@@ -638,7 +578,7 @@ class OptionACalibFixesTest {
 			otpeGreen.onMountingOrFullReset(sk)
 			assertTrue(otpeGreen.isEdgeGreen(0), "Seeded E0 must be EB_GREEN before merge")
 
-			val uNoisyE0 = DoubleArray(6).also { otpeGreen.copyNominalUForTest(0, it) }
+			val uNoisyE0 = uNomE0.copyOf()
 			uNoisyE0[0] -= 0.020
 			uNoisyE0[2] += 0.022
 			val stUnobs = IntArray(9) { StrapFitCode.COLD_UNOBSERVED.code }
@@ -1035,10 +975,8 @@ class OptionACalibFixesTest {
 			hmdRot = hmdRot,
 			connMask = connMask,
 			freshMask = null,
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = qRaw,
-			aRaw = aRaw,
+			qRaw = qRaw.captured(),
+			aRaw = aRaw.captured(),
 			hasHandL = hasHandL,
 			handPosL = handPosL,
 			hasHandR = hasHandR,

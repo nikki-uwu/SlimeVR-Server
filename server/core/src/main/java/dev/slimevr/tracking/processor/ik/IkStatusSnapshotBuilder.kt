@@ -20,7 +20,6 @@ data class ConfigView(
 	val warmStartStraps: Boolean,
 	val proportionsPromptDismissed: Boolean,
 	val lowImpactScheduling: Boolean,
-	val poseDisagreementGuardEnabled: Boolean = false,
 	val onlineMountingEnabled: Boolean = true,
 	val seatedDriftEnabled: Boolean = true,
 	val backgroundReferenceEstimatorEnabled: Boolean = true,
@@ -54,14 +53,6 @@ data class OnlineMountingView(
 	val acceptedSec: Double,
 	val maxOffsetDeg: Double,
 	val offsetsDeg: FloatArray,
-)
-
-data class HighDisturbanceTrackerFilterView(
-	val enabled: Boolean,
-	val active: Boolean,
-	val minW: Double,
-	val dampedCount: Int,
-	val dampedNode: String?,
 )
 
 data class RigidSpineView(
@@ -115,48 +106,6 @@ data class TrackerVisualView(
 	val appliedYawDeg: Double,
 )
 
-internal fun IkHeadingManager.applySolvedStrapWarmStartAndPersist(
-	warmStart: Map<String, DoubleArray>?,
-	strapGamma: DoubleArray?,
-	rawSlotMap: IntArray,
-	doSwaps: Boolean,
-	qMask: Int,
-	mountOutcome: ContinuousMountingCalibrator.SolveOutcome? = null,
-) {
-	if (mountOutcome != null) {
-		ContinuousMountingCalibrator.mergeOtpeWarmStartFromOutcome(
-			trackerPositionEstimator = trackerPositionEstimator,
-			skeleton = skeleton,
-			outcome = mountOutcome,
-			warmStart = warmStart,
-			rolesSwappedToCanonical = doSwaps,
-			preserveColdWarmStart = true,
-		)
-	} else if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
-		if (strapGamma != null) {
-			val keepMask = ContinuousMountingCalibrator.buildAllowKeepMask(
-				rawSlotForCanonical = rawSlotMap,
-				rolesSwappedToCanonical = doSwaps,
-				accelPolarityQuarantinedMask = qMask,
-			)
-			trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
-				savedOffsets = warmStart,
-				strapGamma = strapGamma,
-				skeleton = skeleton,
-				allowKeepMask = keepMask,
-			)
-		} else if (warmStart != null && warmStart.isNotEmpty()) {
-			trackerPositionEstimator.loadWarmStartDoubleArrays(warmStart)
-			trackerPositionEstimator.captureCurrentMountRotFix(skeleton)
-		}
-	}
-	onMountingReset(clearMountingResult = true, yawResetIncluded = true, sharkCalibrated = true)
-	sessionShiftDetector.markCalibratedThisSession()
-	if ((warmStart != null && warmStart.isNotEmpty()) || strapGamma != null) {
-		persistWarmStartOffsetsAsync(strapGamma)
-	}
-}
-
 private fun IkHeadingManager.isTrackerFiltered(tr: Tracker?): Boolean = tr != null && tr.allowFiltering && tr.filteringHandler.filteringEnabled
 
 internal fun IkHeadingManager.computeFilteringWarning(): Boolean {
@@ -198,19 +147,17 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 		200.0
 	}
 	val rec = skeleton.highRateRecorder
-	val pgSlot = highDisturbanceFilter.latestDampedSlot
-	val pgActive = highDisturbanceFilter.enabled &&
-		!highDisturbanceFilter.pausedForCalibration &&
-		highDisturbanceFilter.latestDampedCount > 0 &&
-		highDisturbanceFilter.latestMinW < 0.999
-	val pgNode = if (pgSlot in IkHeadingManager.FILTER_NODE_LABELS.indices) IkHeadingManager.FILTER_NODE_LABELS[pgSlot] else null
-	val seatedTel = autoHeading.getSeatedDriftTelemetry()
+	val seatedTel = seatedLyingDrift.getTelemetry()
 	val shiftSnap = sessionShiftDetector.snapshot()
 	val swapAlert = liveSwapMonitor.activeAlert
 	val swapPrim = swapAlert?.primary
 	val prm = propRecMeta
 	val mrm = mountRecMeta
 	val srm = setupRecMeta
+	// Read each result once. A late save cannot change another capture's banner.
+	val propFile = prm.info
+	val mountFile = mrm.info
+	val setupFile = srm.info
 	return IkHeadingManager.IkStatusSnapshot(
 		schemaVersion = 1,
 		serverVersion = HighRateRecorder.serverVersion,
@@ -223,7 +170,6 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 			warmStartStraps = cfg.warmStartStraps,
 			proportionsPromptDismissed = cfg.proportionsPromptDismissed,
 			lowImpactScheduling = cfg.lowImpactScheduling,
-			poseDisagreementGuardEnabled = cfg.poseDisagreementGuardEnabled,
 			onlineMountingEnabled = cfg.onlineMountingEnabled,
 			seatedDriftEnabled = cfg.seatedDriftEnabled,
 			backgroundReferenceEstimatorEnabled = cfg.backgroundReferenceEstimatorEnabled,
@@ -239,13 +185,6 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 			lastStepMs = analyticalSpine.lastStepMs,
 			fsHz = measuredFs,
 			latestDeltasDeg = deltasDeg,
-		),
-		highDisturbanceFilter = HighDisturbanceTrackerFilterView(
-			enabled = highDisturbanceFilter.enabled,
-			active = pgActive,
-			minW = highDisturbanceFilter.latestMinW,
-			dampedCount = highDisturbanceFilter.latestDampedCount,
-			dampedNode = pgNode,
 		),
 		proportions = ProportionsView(
 			status = propSnap.status,
@@ -263,9 +202,9 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 			readyToSolve = propSnap.readyToSolve,
 			proposal = propSnap.proposal,
 			errorMessage = propSnap.errorMessage,
-			savedRecordingPath = prm.path,
-			savedRecordingName = prm.name,
-			savedRecordingBytes = prm.bytes,
+			savedRecordingPath = propFile?.path,
+			savedRecordingName = propFile?.fileName,
+			savedRecordingBytes = propFile?.bytes ?: 0L,
 			autoStoppedAtLimit = prm.autoStopped,
 		),
 		recorder = RecorderView(
@@ -274,7 +213,7 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 			framesWritten = rec.getFramesWritten(),
 			lastFileName = rec.getLastFileName(),
 		),
-		mounting = mounting.snapshot().copy(savedRecordingPath = mrm.path, savedRecordingName = mrm.name, savedRecordingBytes = mrm.bytes, autoStoppedAtLimit = mrm.autoStopped),
+		mounting = mounting.snapshot().copy(savedRecordingPath = mountFile?.path, savedRecordingName = mountFile?.fileName, savedRecordingBytes = mountFile?.bytes ?: 0L, autoStoppedAtLimit = mrm.autoStopped),
 		onlineMounting = run {
 			val offs = onlineMounting.offsetsDeg
 			val maxDeg = onlineMounting.maxOffsetDeg()
@@ -318,7 +257,7 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 			treeGapScore = swapAlert?.treeGapScore ?: 0.0,
 			candidates = swapAlert?.candidates ?: emptyList(),
 		),
-		firstTimeSetup = firstTimeSetup.snapshot(skeleton).copy(savedRecordingPath = srm.path, savedRecordingName = srm.name, savedRecordingBytes = srm.bytes, autoStoppedAtLimit = srm.autoStopped),
+		firstTimeSetup = firstTimeSetup.snapshot(skeleton).copy(savedRecordingPath = setupFile?.path, savedRecordingName = setupFile?.fileName, savedRecordingBytes = setupFile?.bytes ?: 0L, autoStoppedAtLimit = srm.autoStopped),
 		backgroundReference = backgroundReferenceEstimator.getSnapshot(),
 		filteringWarning = computeFilteringWarning(),
 	)
@@ -332,7 +271,7 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
  *
  * Keeps [OnlineTrackerPositionEstimator]'s underlying raw `u_hat` 100% untouched for physics & heading!
  */
-private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.HeadingSnapshot): List<TrackerVisualView> {
+private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.HeadingSnapshot): List<TrackerVisualView> {
 	val hpm = skeleton.humanPoseManager
 	val chestLen = hpm.getOffset(SkeletonConfigOffsets.CHEST).toDouble()
 	val lWa = hpm.getOffset(SkeletonConfigOffsets.WAIST).toDouble()

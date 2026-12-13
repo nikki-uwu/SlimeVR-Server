@@ -3,9 +3,13 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
+import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -177,7 +181,7 @@ class ResetYawOnlineMountingTest {
 
 			// Use the skeleton's own IkHeadingManager (which is wired to resetTrackersYaw)
 			val mgr = skel.ikHeadingManager
-			mgr.autoHeading.stopWorker()
+			mgr.autoHeading.shutdown()
 			mgr.backgroundReferenceEstimator.shutdown()
 			return Rig(skel, mgr, head, slotMap)
 		}
@@ -230,7 +234,7 @@ class ResetYawOnlineMountingTest {
 
 				setPhysicalPose(rig.head, rig.slotMap, 0.0, mountErr, zero7, zero7, nowNs)
 				rig.skel.resetTrackersFull("test")
-				rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+				assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 
 				val cases = arrayOf(
 					35.0 to doubleArrayOf(6.0, -5.0, 8.0, -12.0, 14.0, -9.0, 16.0),
@@ -283,7 +287,7 @@ class ResetYawOnlineMountingTest {
 			setPhysicalPose(rig.head, rig.slotMap, 0.0, mountErr, zero7, zero7, nowNs)
 			rig.skel.resetTrackersFull("test")
 			rig.mgr.syncCalibratedMountingMode(true)
-			rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 
 			val cases = arrayOf(
 				25.0 to doubleArrayOf(5.0, -4.0, 7.0, -10.0, 11.0, -8.0, 15.0),
@@ -333,7 +337,7 @@ class ResetYawOnlineMountingTest {
 
 			setPhysicalPose(rig.head, rig.slotMap, 0.0, mountErr, zero7, zero7, nowNs)
 			rig.skel.resetTrackersFull("test")
-			rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 			rig.skel.resetTrackersYaw("test")
 
 			for (s in 0 until 7) {
@@ -344,10 +348,12 @@ class ResetYawOnlineMountingTest {
 			rig.mgr.onlineMounting.onYawOrRecenterPause()
 			rig.mgr.onUnpauseTracking()
 			rig.skel.setPauseTracking(true, "test")
-			rig.mgr.onlineMounting.ingestFromSkeleton(rig.skel, nowNs + 50_000_000L)
+			rig.mgr.preUpdatePose(nowNs + 50_000_000L)
 			rig.skel.setPauseTracking(false, "test")
 			rig.slotMap[0]!!.needReset = true
-			rig.mgr.onlineMounting.ingestFromSkeleton(rig.skel, nowNs + 100_000_000L)
+			rig.mgr.frontEndBus.updateFromSkeleton(rig.skel, nowNs + 100_000_000L)
+			rig.mgr.postureState.updateFromSkeleton(rig.skel, nowNs + 100_000_000L, rig.mgr.frontEndBus)
+			rig.mgr.onlineMounting.stepFromBus(nowNs + 100_000_000L, rig.mgr.frontEndBus, rig.mgr.postureState)
 			rig.slotMap[0]!!.needReset = false
 
 			for (s in 0 until 7) {
@@ -356,10 +362,7 @@ class ResetYawOnlineMountingTest {
 
 			// Disabling OM removes both mHat and yawComp downstream
 			rig.mgr.onlineMounting.enabled = false
-			val out7 = FloatArray(7) { 1f }
-			assertEquals(0, rig.mgr.onlineMounting.copyYawCompRad7(out7))
 			for (s in 0 until 7) {
-				assertEquals(0f, out7[s], 1e-7f)
 				assertEquals(0f, rig.mgr.onlineMounting.getYawCompRad(s), 1e-7f)
 				assertEquals(0.0, rig.mgr.onlineMounting.getAppliedMountOffsetDeg(s), 1e-9)
 				assertEquals(0f, rig.mgr.getDownstreamYawRadForTracker(rig.slotMap[s]), 1e-7f)
@@ -374,7 +377,7 @@ class ResetYawOnlineMountingTest {
 			}
 
 			// Latch again and verify full reset clears both
-			rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 			rig.skel.resetTrackersYaw("test")
 			assertEquals(17.85, rig.mgr.onlineMounting.getYawCompRad(6) * RAD_TO_DEG, 1e-4)
 			rig.mgr.onFullReset()
@@ -384,7 +387,7 @@ class ResetYawOnlineMountingTest {
 			}
 
 			// Latch again and verify loadSavedOffsetsDeg clears yawComp
-			rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 			rig.skel.resetTrackersYaw("test")
 			assertEquals(17.85, rig.mgr.onlineMounting.getYawCompRad(6) * RAD_TO_DEG, 1e-4)
 			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
@@ -406,19 +409,11 @@ class ResetYawOnlineMountingTest {
 
 			setPhysicalPose(rig.head, rig.slotMap, 20.0, mountErr, zero7, zero7, nowNs)
 			rig.skel.resetTrackersFull("test")
-			rig.mgr.onlineMounting.setOffsetsDegForTest(FloatArray(7) { mountErr[it].toFloat() })
+			assertTrue(rig.mgr.onlineMounting.loadSavedOffsetsDeg(mountErr.toList()))
 			rig.skel.resetTrackersYaw("test")
 
 			val ahrDeg = 5.0
-			val appDegField = rig.mgr.autoHeading.javaClass.getDeclaredField("appliedYawDeg")
-			appDegField.isAccessible = true
-			val appRadField = rig.mgr.autoHeading.javaClass.getDeclaredField("appliedYawRad")
-			appRadField.isAccessible = true
-			val appDegArr = appDegField.get(rig.mgr.autoHeading) as DoubleArray
-			val appRadArr = appRadField.get(rig.mgr.autoHeading) as FloatArray
-			appDegArr.fill(ahrDeg)
-			appRadArr.fill((ahrDeg * DEG_TO_RAD).toFloat())
-			rig.mgr.highDisturbanceFilter.enabled = true
+			rig.mgr.autoHeading.seedRefEqualizeState(DoubleArray(9) { ahrDeg }, isUprightStart = true)
 
 			val driftPost = DoubleArray(7) { ahrDeg }
 			val pitches = doubleArrayOf(0.0, 0.0, 0.0, 45.0, 40.0, -55.0, -50.0)
@@ -448,56 +443,79 @@ class ResetYawOnlineMountingTest {
 	fun testZone1BTorsoObservationKeepsMHatAfterYawReset() {
 		val om = OnlineMountingEstimator()
 		val mDeg = floatArrayOf(12f, 0f, 14f, 0f, 0f, 0f, 0f)
-		om.setOffsetsDegForTest(mDeg)
+		assertTrue(om.loadSavedOffsetsDeg(mDeg.map { it.toDouble() }))
 		om.onYawReset(latchYawComp = true)
 		assertEquals(12.0, om.getYawCompRad(0) * RAD_TO_DEG, 1e-4)
 		assertEquals(14.0, om.getYawCompRad(2) * RAD_TO_DEG, 1e-4)
 
-		val cls = om.javaClass
-		fun setBool(name: String, v: Boolean) {
-			cls.getDeclaredField(name).apply { isAccessible = true }.setBoolean(om, v)
+		val twValidArr = om.javaClass.getDeclaredField("twValid").apply { isAccessible = true }.get(om) as BooleanArray
+		// Verify OME Zone 1B yawCompRad preservation by injecting settled coupling fields on OME
+		// cleanly without white-box HeadingActuator test hooks.
+		val omCls = om.javaClass
+		fun setOmBool(name: String, v: Boolean) {
+			omCls.getDeclaredField(name).apply { isAccessible = true }.setBoolean(om, v)
 		}
-		val ahInfoArr = cls.getDeclaredField("ahSvfNodeInfo9").apply { isAccessible = true }.get(om) as DoubleArray
-		val ahYawArr = cls.getDeclaredField("ahAppliedYawDeg9").apply { isAccessible = true }.get(om) as DoubleArray
-		val ahSvfArr = cls.getDeclaredField("ahSvfObsDeg9").apply { isAccessible = true }.get(om) as DoubleArray
-		val twValidArr = cls.getDeclaredField("twValid").apply { isAccessible = true }.get(om) as BooleanArray
-
-		val bodyRots = FloatArray(36) { idx -> if (idx % 4 == 3) 1f else 0f }
-		val bodyAccs = FloatArray(27)
-		val bodyAges = FloatArray(9)
-		val bodyValid = BooleanArray(9) { true }
-		val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
-		val hmdPos = FloatArray(3)
-
-		// Step at 50 Hz walking straight forward (-Z) at 0.6 m/s with ahYaw == ahSvf == 0
-		val stepMethod = cls.getDeclaredMethod(
-			"stepPreHeadingInternal",
+		val ahNodeInfoArr = omCls.getDeclaredField("ahSvfNodeInfo9").apply { isAccessible = true }.get(om) as DoubleArray
+		val stepAt50HzM = omCls.getDeclaredMethod(
+			"stepAt50Hz",
 			Double::class.javaPrimitiveType,
-			FloatArray::class.java,
-			FloatArray::class.java,
-			Boolean::class.javaPrimitiveType,
-			FloatArray::class.java,
-			FloatArray::class.java,
-			FloatArray::class.java,
-			BooleanArray::class.java,
-			Boolean::class.javaPrimitiveType,
+			Double::class.javaPrimitiveType,
+			FrontEndSignalBus::class.java,
+			PostureAndStandingState::class.java,
 		).apply { isAccessible = true }
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState()
+		ps.setExpectedEyeHeightM(1.60)
+		val rAdj = DoubleArray(81) { idx ->
+			val m = idx % 9
+			if (m == 0 || m == 4 || m == 8) 1.0 else 0.0
+		}
+		val aWorld = DoubleArray(27)
+		val ages = DoubleArray(9)
+		val pHmd = DoubleArray(3)
+		val qHmd = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 
+		setOmBool("ahCouplingActive", true)
+		setOmBool("ahCalLocked", true)
+		setOmBool("ahSvfBandOk", true)
+		setOmBool("ahPausedPosture", false)
+		setOmBool("ahSidewaysGaze", false)
+		ahNodeInfoArr.fill(250.0)
+
+		// Step at 50 Hz walking straight forward (-Z) at 0.6 m/s with ahYaw == ahSvf == 0 (6T topology)
 		for (i in 0 until 260) {
 			val t = i * 0.02
-			hmdPos[0] = 0f
-			hmdPos[1] = 1.60f
-			hmdPos[2] = (-0.60 * t).toFloat()
-			setBool("ahCouplingActive", true)
-			setBool("ahCalLocked", true)
-			setBool("ahSvfBandOk", true)
-			setBool("ahPausedPosture", false)
-			setBool("ahSidewaysGaze", false)
-			setBool("ahOffHead", false)
-			ahYawArr.fill(0.0)
-			ahSvfArr.fill(0.0)
-			ahInfoArr.fill(250.0)
-			stepMethod.invoke(om, t, hmdPos, hmdRot, true, bodyRots, bodyAccs, bodyAges, bodyValid, true)
+			val dt = if (i == 0) 0.0 else 0.02
+			pHmd[0] = 0.0
+			pHmd[1] = 1.60
+			pHmd[2] = -0.60 * t
+			bus.stepDirect(
+				dt = dt,
+				aWorld9x3 = aWorld,
+				rAdj9x9 = rAdj,
+				pHmd3 = pHmd,
+				qHmd4 = qHmd,
+				hmdFreshIn = true,
+				ageMs9 = ages,
+				hmdAgeMsIn = 0.0,
+				hasWaistIn = false,
+			)
+			ps.stepFromRAdjAndBus(
+				dtS = dt,
+				phX = pHmd[0],
+				phY = pHmd[1],
+				phZ = pHmd[2],
+				hasQHmd = true,
+				qhX = 0.0,
+				qhY = 0.0,
+				qhZ = 0.0,
+				qhW = 1.0,
+				hmdAgeOk = true,
+				rAdj81 = rAdj,
+				hasWaist = false,
+				sharedBus = bus,
+			)
+			stepAt50HzM.invoke(om, 1.0 + t, if (i == 0) 0.02 else dt, bus, ps)
 		}
 
 		// Confirm Zone 1B fired and did NOT decay hip (12 deg) or chest (14 deg) toward 0

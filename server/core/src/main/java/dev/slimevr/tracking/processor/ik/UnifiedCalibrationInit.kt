@@ -30,7 +30,8 @@ internal class S1InitResult(
 internal fun UnifiedCalibrationSolver.evalHmdToSlotAccS1(
 	aNeckS: DoubleArray,
 	aSlot: DoubleArray,
-	svfT: DoubleArray,
+	coresets: ChainCoresets,
+	slot: Int,
 	mS: Int,
 	usePreBreakSvf: Boolean,
 	firstSpliceBreakS1: Double,
@@ -41,7 +42,7 @@ internal fun UnifiedCalibrationSolver.evalHmdToSlotAccS1(
 	var sSl2 = 0.0
 	var mUse = 0
 	for (m in 0 until mS) {
-		if (usePreBreakSvf && svfT[m] >= firstSpliceBreakS1) continue
+		if (!coresets.observed(m, SLOT_HMD, slot) || (usePreBreakSvf && coresets.svfT[m] >= firstSpliceBreakS1)) continue
 		val o = m * 3
 		sHmd2 += aNeckS[o] * aNeckS[o] + aNeckS[o + 1] * aNeckS[o + 1] + aNeckS[o + 2] * aNeckS[o + 2]
 		sSl2 += aSlot[o] * aSlot[o] + aSlot[o + 1] * aSlot[o + 1] + aSlot[o + 2] * aSlot[o + 2]
@@ -60,7 +61,7 @@ internal fun UnifiedCalibrationSolver.evalHmdToSlotAccS1(
 		val sg = sin(grid36[g])
 		var s = 0.0
 		for (m in 0 until mS) {
-			if (usePreBreakSvf && svfT[m] >= firstSpliceBreakS1) continue
+			if (!coresets.observed(m, SLOT_HMD, slot) || (usePreBreakSvf && coresets.svfT[m] >= firstSpliceBreakS1)) continue
 			val o = m * 3
 			val dx = (cg * aSlot[o] + sg * aSlot[o + 2]) - aNeckS[o]
 			val dy = aSlot[o + 1] - aNeckS[o + 1]
@@ -87,25 +88,6 @@ internal fun UnifiedCalibrationSolver.isS1AccelUsable(
 	k: Int,
 ): Boolean = k in activeSet && proc.slotIsImu[k] && proc.slotHasAccel[k] && !quarantined[k] && coresets.aSvf[k] != null
 
-internal fun UnifiedCalibrationSolver.sliceSvfPreBreak(
-	coresets: ChainCoresets,
-	mS: Int,
-	mSPre: Int,
-	firstSpliceBreakS1: Double,
-	src: DoubleArray,
-	stride: Int,
-): DoubleArray {
-	val out = DoubleArray(mSPre * stride)
-	var dst = 0
-	for (m in 0 until mS) {
-		if (coresets.svfT[m] < firstSpliceBreakS1) {
-			System.arraycopy(src, m * stride, out, dst * stride, stride)
-			dst++
-		}
-	}
-	return out
-}
-
 internal fun UnifiedCalibrationSolver.computeSvfRelYaw(
 	proc: PreprocessedStream,
 	coresets: ChainCoresets,
@@ -113,7 +95,6 @@ internal fun UnifiedCalibrationSolver.computeSvfRelYaw(
 	quarantined: BooleanArray,
 	firstSpliceBreakS1: Double,
 	usePreBreakSvf: Boolean,
-	mSPre: Int,
 	mS: Int,
 	phiInit: DoubleArray,
 	pfScratch: PairFitScratch,
@@ -129,27 +110,26 @@ internal fun UnifiedCalibrationSolver.computeSvfRelYaw(
 		outPhiR2[1] = 0.0
 		return
 	}
-	val mUse = if (usePreBreakSvf) mSPre else mS
-	val ap = if (usePreBreakSvf) {
-		sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[parentK]!!, 3)
-	} else {
-		coresets.aSvf[parentK]!!
+	val rows = IntArray(mS)
+	var mUse = 0
+	for (i in 0 until mS) {
+		if (usePreBreakSvf && coresets.svfT[i] >= firstSpliceBreakS1) continue
+		if (coresets.observed(i, parentK, childK)) rows[mUse++] = i
 	}
-	val kp = if (usePreBreakSvf) {
-		sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[parentK]!!, 9)
-	} else {
-		coresets.ktSvf[parentK]!!
+	if (mUse < 6) {
+		outPhiR2.fill(0.0)
+		return
 	}
-	val ac = if (usePreBreakSvf) {
-		sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[childK]!!, 3)
-	} else {
-		coresets.aSvf[childK]!!
+	fun selected(src: DoubleArray, stride: Int): DoubleArray {
+		if (mUse == mS) return src
+		val out = DoubleArray(mUse * stride)
+		for (i in 0 until mUse) System.arraycopy(src, rows[i] * stride, out, i * stride, stride)
+		return out
 	}
-	val kc = if (usePreBreakSvf) {
-		sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[childK]!!, 9)
-	} else {
-		coresets.ktSvf[childK]!!
-	}
+	val ap = selected(coresets.aSvf[parentK]!!, 3)
+	val kp = selected(coresets.ktSvf[parentK]!!, 9)
+	val ac = selected(coresets.aSvf[childK]!!, 3)
+	val kc = selected(coresets.ktSvf[childK]!!, 9)
 	val pf = pairAccelFitFast(ap, kp, ac, kc, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
 	var sp2 = 0.0
 	var sc2 = 0.0
@@ -177,7 +157,6 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 	quarantined: BooleanArray,
 	firstSpliceBreakS1: Double,
 	usePreBreakSvf: Boolean,
-	mSPre: Int,
 	mL: Int,
 	mS: Int,
 	lSpN: Double,
@@ -223,7 +202,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 			val chAccStats = evalHmdToSlotAccS1(
 				aNeckS,
 				coresets.aSvf[SLOT_CHEST]!!,
-				coresets.svfT,
+				coresets, SLOT_CHEST,
 				mS,
 				usePreBreakSvf,
 				firstSpliceBreakS1,
@@ -276,7 +255,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 		) {
 			computeSvfRelYaw(
 				proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
-				mSPre, mS, phiInit, pfScratch, SLOT_CHEST, SLOT_WAIST, svfOut,
+				mS, phiInit, pfScratch, SLOT_CHEST, SLOT_WAIST, svfOut,
 			)
 			phiWaAcc = svfOut[0]
 			r2Wa = svfOut[1]
@@ -285,7 +264,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 			val st = evalHmdToSlotAccS1(
 				aNeckS,
 				coresets.aSvf[SLOT_WAIST]!!,
-				coresets.svfT,
+				coresets, SLOT_WAIST,
 				mS,
 				usePreBreakSvf,
 				firstSpliceBreakS1,
@@ -355,7 +334,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 		) {
 			computeSvfRelYaw(
 				proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
-				mSPre, mS, phiInit, pfScratch, parK, SLOT_HIP, svfOut,
+				mS, phiInit, pfScratch, parK, SLOT_HIP, svfOut,
 			)
 			phiHpAcc = svfOut[0]
 			r2Hp = svfOut[1]
@@ -364,7 +343,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 			val st = evalHmdToSlotAccS1(
 				aNeckS,
 				coresets.aSvf[SLOT_HIP]!!,
-				coresets.svfT,
+				coresets, SLOT_HIP,
 				mS,
 				usePreBreakSvf,
 				firstSpliceBreakS1,
@@ -518,7 +497,6 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		quarantined = quarantined,
 		firstSpliceBreakS1 = firstSpliceBreakS1,
 		usePreBreakSvf = usePreBreakSvf,
-		mSPre = mSPre,
 		mL = mL,
 		mS = mS,
 		lSpN = lSpN,
@@ -647,7 +625,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		if (SLOT_HIP in activeSet) {
 			computeSvfRelYaw(
 				proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
-				mSPre, mS, phiInit, pfScratch, SLOT_HIP, thK, svfOut,
+				mS, phiInit, pfScratch, SLOT_HIP, thK, svfOut,
 			)
 			phiThAcc = svfOut[0]
 			r2Ht = svfOut[1]
@@ -655,44 +633,12 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 			phiThAcc = 0.0
 			r2Ht = 0.0
 		}
-		var psiTs = 0.0
-		var r2Ts = 0.0
-		if (isS1AccelUsable(proc, coresets, activeSet, quarantined, thK) &&
-			isS1AccelUsable(proc, coresets, activeSet, quarantined, shK) &&
-			mS >= 6
-		) {
-			val a1 = if (usePreBreakSvf) {
-				sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[thK]!!, 3)
-			} else {
-				coresets.aSvf[thK]!!
-			}
-			val k1 = if (usePreBreakSvf) {
-				sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[thK]!!, 9)
-			} else {
-				coresets.ktSvf[thK]!!
-			}
-			val a2 = if (usePreBreakSvf) {
-				sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.aSvf[shK]!!, 3)
-			} else {
-				coresets.aSvf[shK]!!
-			}
-			val k2 = if (usePreBreakSvf) {
-				sliceSvfPreBreak(coresets, mS, mSPre, firstSpliceBreakS1, coresets.ktSvf[shK]!!, 9)
-			} else {
-				coresets.ktSvf[shK]!!
-			}
-			val mUse = if (usePreBreakSvf) mSPre else mS
-			val pf = pairAccelFitFast(a1, k1, a2, k2, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
-			psiTs = pf.psi
-			var s1 = 0.0
-			var s2 = 0.0
-			for (i in 0 until mUse * 3) {
-				s1 += a1[i] * a1[i]
-				s2 += a2[i] * a2[i]
-			}
-			val avgPowTs = 0.5 * (s1 + s2) / mUse.toDouble()
-			r2Ts = if (avgPowTs < 0.02) 0.0 else max(0.0, 1.0 - pf.err / (avgPowTs + 0.01))
-		}
+		computeSvfRelYaw(
+			proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
+			mS, phiInit, pfScratch, thK, shK, svfOut,
+		)
+		val psiTs = IkMath.wrapRad(svfOut[0] - phiInit[thK])
+		val r2Ts = svfOut[1]
 
 		val invDotDenom = 1.0 / (mL.toDouble() * lThN * lTiN + 1e-9)
 		var bestGTh = 0
@@ -735,7 +681,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		if (shK in activeSet) {
 			computeSvfRelYaw(
 				proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
-				mSPre, mS, phiInit, pfScratch, shK, ftK, svfOut,
+				mS, phiInit, pfScratch, shK, ftK, svfOut,
 			)
 			phiFtAcc = svfOut[0]
 			r2Ft = svfOut[1]
@@ -802,7 +748,6 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		quarantined = quarantined,
 		firstSpliceBreakS1 = firstSpliceBreakS1,
 		usePreBreakSvf = usePreBreakSvf,
-		mSPre = mSPre,
 		mS = mS,
 		grid36 = grid36,
 		psiBody0 = psiBody0,
@@ -1167,7 +1112,6 @@ internal fun UnifiedCalibrationSolver.initUpperArmAzimuths(
 	quarantined: BooleanArray,
 	firstSpliceBreakS1: Double,
 	usePreBreakSvf: Boolean,
-	mSPre: Int,
 	mS: Int,
 	grid36: DoubleArray,
 	psiBody0: Double,
@@ -1316,7 +1260,7 @@ internal fun UnifiedCalibrationSolver.initUpperArmAzimuths(
 		} else if (SLOT_CHEST in activeSet) {
 			computeSvfRelYaw(
 				proc, coresets, activeSet, quarantined, firstSpliceBreakS1, usePreBreakSvf,
-				mSPre, mS, phiInit, pfScratch, SLOT_CHEST, uaK, svfOut,
+				mS, phiInit, pfScratch, SLOT_CHEST, uaK, svfOut,
 			)
 			phiInit[uaK] = svfOut[0]
 		}
@@ -1416,7 +1360,7 @@ internal fun UnifiedCalibrationSolver.computeKneeFlexionDamperGain(
 		}
 	}
 	val damperTauS = 1.0 / (2.0 * PI * 1.0)
-	IkMath.zpFiltFiltExact(
+	DspFilters.zpFiltFiltExact(
 		x = rawDamper,
 		n = nFull,
 		d = 1,
@@ -2045,7 +1989,7 @@ internal fun UnifiedCalibrationSolver.precomputeArmShoulderForWrist(
 			System.arraycopy(rHpA, 0, rsl63, 0, 9)
 			System.arraycopy(rWaA, 0, rsl63, 9, 9)
 			System.arraycopy(rChA, 0, rsl63, 18, 9)
-			AnalyticalSmoothSpine.computeRawDeltasRad(rh9, rsl63, out4)
+			CalibrationSig28.computeRawDeltasRad(rh9, rsl63, out4)
 			val dg = if (dgArr != null && m < dgArr.size) dgArr[m] else 1.0
 			val dn = out4[0] * dg
 			val dc = out4[2] * dg

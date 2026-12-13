@@ -2,9 +2,7 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
-import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -18,10 +16,8 @@ import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.AfterEach
-import org.junit.jupiter.api.Assertions.assertTrue
 import kotlin.math.PI
 import kotlin.math.atan2
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -40,7 +36,6 @@ abstract class Wave2ProtocolTestBase {
 				(1 shl IkDefaults.IMU_R_THIGH) or
 				(1 shl IkDefaults.IMU_L_SHIN) or
 				(1 shl IkDefaults.IMU_R_SHIN)
-		internal const val RFLAG_BAD_BASE = 1 shl 12
 
 		internal val STD_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.12f,
@@ -222,54 +217,6 @@ abstract class Wave2ProtocolTestBase {
 			f.setFloat(tracker, intervalMs)
 		}
 
-		internal fun readBgRefRingFlags(bgRef: BackgroundReferenceEstimator): IntArray {
-			val arenaF = BackgroundReferenceEstimator::class.java.getDeclaredField("arena")
-			arenaF.isAccessible = true
-			val arena = arenaF.get(bgRef) ?: return IntArray(0)
-			val commitF = BackgroundReferenceEstimator::class.java.getDeclaredField("writeCommitSeq")
-			commitF.isAccessible = true
-			val seq = (commitF.get(bgRef) as java.util.concurrent.atomic.AtomicLong).get().toInt()
-			val flagsF = arena.javaClass.getDeclaredField("ringFlags")
-			flagsF.isAccessible = true
-			val arr = flagsF.get(arena) as IntArray
-			val count = min(seq, arr.size)
-			return IntArray(count) { i -> arr[i] }
-		}
-
-		internal fun readBgRefLastFreshQuat(bgRef: BackgroundReferenceEstimator, slot: Int): Quaternion {
-			val q4F = BackgroundReferenceEstimator::class.java.getDeclaredField("lastFreshQ4")
-			q4F.isAccessible = true
-			val q4 = q4F.get(bgRef) as DoubleArray
-			val base = slot * 4
-			return Quaternion(
-				q4[base + 3].toFloat(),
-				q4[base + 0].toFloat(),
-				q4[base + 1].toFloat(),
-				q4[base + 2].toFloat(),
-			).unit()
-		}
-
-		internal fun readBgRefLatestRingQuat(bgRef: BackgroundReferenceEstimator, slot: Int): Quaternion {
-			val arenaF = BackgroundReferenceEstimator::class.java.getDeclaredField("arena")
-			arenaF.isAccessible = true
-			val arena = arenaF.get(bgRef) ?: error("BgRef arena not allocated")
-			val commitF = BackgroundReferenceEstimator::class.java.getDeclaredField("writeCommitSeq")
-			commitF.isAccessible = true
-			val seq = (commitF.get(bgRef) as java.util.concurrent.atomic.AtomicLong).get()
-			assertTrue(seq > 0L, "BgRef ring must contain at least one committed frame")
-			val q3F = arena.javaClass.getDeclaredField("ringImuQ3")
-			q3F.isAccessible = true
-			val q3 = q3F.get(arena) as FloatArray
-			val ringCap = q3.size / 27
-			val idx = ((seq - 1L) and (ringCap - 1).toLong()).toInt()
-			val base = idx * 27 + slot * 3
-			val qx = q3[base + 0]
-			val qy = q3[base + 1]
-			val qz = q3[base + 2]
-			val qw = sqrt(max(0.0, 1.0 - (qx.toDouble() * qx + qy.toDouble() * qy + qz.toDouble() * qz))).toFloat()
-			return Quaternion(qw, qx, qy, qz).unit()
-		}
-
 		internal fun readOmeAcChXzEma(ome: OnlineMountingEstimator): Double {
 			val f = OnlineMountingEstimator::class.java.getDeclaredField("acChXzEma")
 			f.isAccessible = true
@@ -282,27 +229,11 @@ abstract class Wave2ProtocolTestBase {
 			return (f.get(ome) as DoubleArray)[slot]
 		}
 
-		internal fun readK9OkMute(k9: HighDisturbanceTrackerFilter, slot: Int): Boolean {
-			val f = HighDisturbanceTrackerFilter::class.java.getDeclaredField("okMute")
-			f.isAccessible = true
-			return (f.get(k9) as BooleanArray)[slot]
-		}
-
-		internal fun setAhrAppliedYawForTest(ahr: AutoHeadingRecovery, slot: Int, deg: Double) {
-			val lockF = AutoHeadingRecovery::class.java.getDeclaredField("applyStateLock")
-			lockF.isAccessible = true
-			val lock = lockF.get(ahr)
-			val onF = AutoHeadingRecovery::class.java.getDeclaredField("onlineAppliedYawDeg")
-			onF.isAccessible = true
-			val appDegF = AutoHeadingRecovery::class.java.getDeclaredField("appliedYawDeg")
-			appDegF.isAccessible = true
-			val appRadF = AutoHeadingRecovery::class.java.getDeclaredField("appliedYawRad")
-			appRadF.isAccessible = true
-			synchronized(lock) {
-				(onF.get(ahr) as DoubleArray)[slot] = deg
-				(appDegF.get(ahr) as DoubleArray)[slot] = deg
-				(appRadF.get(ahr) as FloatArray)[slot] = (deg * DEG_TO_RAD).toFloat()
-			}
+		internal fun setAhrAppliedYawForTest(ahr: HeadingActuator, slot: Int, deg: Double) {
+			val cur = DoubleArray(9)
+			ahr.getAppliedYawDegCopy(cur)
+			cur[slot] = deg
+			ahr.seedRefEqualizeState(cur, isUprightStart = true)
 		}
 	}
 

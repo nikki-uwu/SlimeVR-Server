@@ -67,7 +67,7 @@ export function PhysicsProportionsModal({
   const { proportions } = status;
 
   const handleClose = async () => {
-    if (captureState === 'CAPTURING') {
+    if (captureState === 'CAPTURING' || captureState === 'SOLVING') {
       await proportionsAction('cancel');
     }
     onClose();
@@ -87,19 +87,7 @@ export function PhysicsProportionsModal({
         );
         onClose();
       } else {
-        const next = await proportionsAction(action);
-        if (!mountedRef.current) return;
-        if (action === 'stop') {
-          const nextProp = next?.proportions?.proposal;
-          setApplyMounting(Boolean(nextProp?.mountingAvailable ?? true));
-          const nextHasSwaps = Boolean(
-            nextProp?.swapDetected ||
-            (nextProp?.swapCandidates?.length ?? 0) > 0
-          );
-          setApplySwaps(
-            nextHasSwaps && Boolean(nextProp?.defaultApplySwaps ?? false)
-          );
-        }
+        await proportionsAction(action);
       }
     } finally {
       if (mountedRef.current) {
@@ -169,6 +157,18 @@ export function PhysicsProportionsModal({
                 id="home-smart_tracking-proportions-start_capture"
               />
             </div>
+          </div>
+        )}
+
+        {captureState === 'SOLVING' && (
+          <div className="flex items-center justify-between gap-3">
+            <Typography>Calculating proportions...</Typography>
+            <Button
+              variant="tertiary"
+              disabled={busy}
+              onClick={() => runAction('cancel')}
+              id="home-smart_tracking-proportions-cancel"
+            />
           </div>
         )}
 

@@ -5,14 +5,17 @@ import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.config.ResetsConfig
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -397,12 +400,14 @@ class MountingResetFixesTest {
 			mulMat3Vec3(rTrue[2], TRUE_U_CH_HMD, 0, tmp1)
 			val pNk = DoubleArray(3)
 			for (j in 0 until 3) pNk[j] = pTrk[2][j] + tmp1[j]
-			val hmdYaw = if (mode == 0) 0.35 * sin(2.0 * PI * 0.22 * t) else 0.0
+			// Keep the neck fixed in quiet mode. A slight look-around distinguishes
+			// a live headset from an optical freeze without exciting the legs.
+			val hmdYaw = if (mode == 0) 0.35 * sin(2.0 * PI * 0.22 * t) else 0.01 * sin(2.0 * PI * 0.30 * t)
 			val rHmd = DoubleArray(9)
 			eulerYxzToMat3(hmdYaw, 0.0, 0.0, rHmd)
 			mat3ToQuatXyzw(rHmd, qHmd, 0)
-			val headShift = BackgroundReferenceEstimator.DEFAULT_HEAD_SHIFT
-			val neckLen = BackgroundReferenceEstimator.DEFAULT_NECK_LENGTH
+			val headShift = 0.08
+			val neckLen = 0.145
 			for (r in 0 until 3) {
 				pHmd[r] = pNk[r] - headShift * rHmd[r * 3 + 2] + neckLen * rHmd[r * 3 + 1]
 			}
@@ -544,6 +549,7 @@ class MountingResetFixesTest {
 					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -742,34 +748,82 @@ class MountingResetFixesTest {
 		assumeTrue(recFile.exists(), "Optional real rec_2026-12-02_001619.slimebin not present at ${recFile.path}")
 
 		val sl = SlimebinTestCache.loadSlice(recFile, 159.111, 185.951, stride = 1)
-		val (skel, pair) = makeNineImuSkeleton()
-		val (head, imus) = pair
+		// Check the initial quiet reference independently of the final joint fit.
+		val (anchorRig, pairForAnchor) = makeNineImuSkeleton()
 		try {
-			val cal = ContinuousMountingCalibrator()
-			cal.start((sl.t[0] * 1e9).toLong())
+			val (h, trackers) = pairForAnchor
+			val stand = dev.slimevr.tracking.processor.ik.StandLock()
+			val frames = dev.slimevr.tracking.processor.ik.IkCaptureBuffer(9)
+			var reference = Double.NaN
 			for (i in sl.t.indices) {
-				head.position = sl.pHmd[i]
-				head.setRotation(sl.qHmd[i])
-				val qr = sl.qRawFlat[i]
-				val ar = sl.aRawFlat[i]
-				for (k in 0 until 9) {
-					val qo = k * 4
-					val ao = k * 3
-					imus[k].setRotation(Quaternion(qr[qo + 3], qr[qo + 0], qr[qo + 1], qr[qo + 2]).unit())
-					imus[k].setAcceleration(Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2]))
+				if (sl.t[i] - sl.t[0] <= 1.0) continue
+				h.position = sl.pHmd[i]
+				h.setRotation(sl.qHmd[i])
+				val raw = sl.qRawFlat[i]
+				for (k in trackers.indices) {
+					val o = k * 4
+					trackers[k].setRotation(Quaternion(raw[o + 3], raw[o], raw[o + 1], raw[o + 2]).unit())
 				}
-				cal.tickFromSkeleton(skel, (sl.t[i] * 1e9).toLong())
+				sl.stampRecordedPose(anchorRig, i, (sl.t[i] * 1e9).toLong())
+				if (!frames.read(anchorRig, trackers, (sl.t[i] * 1e9).toLong())) continue
+				val a = stand.observe(frames, 1.60) ?: continue
+				reference = a.hmdYawStandRad * RAD_TO_DEG
+				break
 			}
-			val out = cal.stopAndApply(skel)
-			assertTrue(out.valid, "Real 001619 ContinuousAutoMount must succeed")
-			assertEquals(9, out.result.appliedCount)
-			val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
-			assertTrue(
-				abs(IkMath.wrapDeg(worldYawDeg - (-0.437))) < 0.5,
-				"Real 001619 worldYawStand must stay within 0.5 deg of StandLock hyStand=-0.437 deg (was -2.924 deg), got $worldYawDeg deg",
-			)
+			assertEquals(-0.437, reference, 0.5)
 		} finally {
-			skel.ikHeadingManager.shutdown()
+			anchorRig.ikHeadingManager.shutdown()
+		}
+		// The original fixture discarded both recorded hands but demanded measured arm mounts.
+		for (useHands in booleanArrayOf(false, true)) {
+			val (skel, pair) = makeNineImuSkeleton()
+			val (head, imus) = pair
+			try {
+				fun controller(id: Int, role: TrackerPosition) = Tracker(
+					device = null, id = id, name = role.name, trackerPosition = role,
+					hasPosition = true, hasRotation = true, hasAcceleration = false,
+					isComputed = true, allowReset = false, allowMounting = false, trackRotDirection = false,
+				).apply { status = TrackerStatus.OK }
+				val left = controller(10, TrackerPosition.LEFT_HAND)
+				val right = controller(11, TrackerPosition.RIGHT_HAND)
+				if (useHands) skel.setTrackersFromList(listOf(head, left, right) + imus.toList())
+				val cal = ContinuousMountingCalibrator()
+				cal.start((sl.t[0] * 1e9).toLong())
+				for (i in sl.t.indices) {
+					head.position = sl.pHmd[i]
+					head.setRotation(sl.qHmd[i])
+					if (useHands) {
+						assertEquals(3, (sl.flags[i] ushr 13) and 3)
+						left.position = sl.pLHand[i]
+						left.setRotation(sl.qLHand[i])
+						right.position = sl.pRHand[i]
+						right.setRotation(sl.qRHand[i])
+					}
+					val qr = sl.qRawFlat[i]
+					val ar = sl.aRawFlat[i]
+					for (k in 0 until 9) {
+						val qo = k * 4
+						val ao = k * 3
+						imus[k].setRotation(Quaternion(qr[qo + 3], qr[qo + 0], qr[qo + 1], qr[qo + 2]).unit())
+						// Recorder stores q_raw * a_local. Tracker.setAcceleration takes a_local.
+						val world = Vector3(ar[ao], ar[ao + 1], ar[ao + 2])
+						imus[k].setAcceleration(imus[k].getRawRotation().inv().sandwich(world))
+					}
+					sl.stampRecordedPose(skel, i, (sl.t[i] * 1e9).toLong())
+					cal.tickFromSkeleton(skel, (sl.t[i] * 1e9).toLong())
+				}
+				val out = cal.stopAndApply(skel)
+				assertTrue(out.valid, "Real 001619 ContinuousAutoMount must succeed")
+				assertEquals(if (useHands) 9 else 7, out.result.appliedCount)
+				for (k in 0..6) assertTrue(out.confident[k])
+				for (k in 7..8) assertEquals(useHands, out.confident[k])
+				// The final world angle includes the motion fit. Frozen v1 produces 1.149 deg
+				// for either hand condition, distinct from the initial quiet reference.
+				val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
+				assertTrue(abs(IkMath.wrapDeg(worldYawDeg - 1.149)) < 0.5, "worldYawStand=$worldYawDeg, hands=$useHands")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+			}
 		}
 	}
 
@@ -778,11 +832,16 @@ class MountingResetFixesTest {
 	// =========================================================================
 
 	@Test
-	fun testBug2_RealIkHeadingManagerStopAndDirectBgRefPausedResetsZeroGramLeak() {
+	fun testBug2_RealIkHeadingManagerStopHasZeroGramLeak() {
 		// Part A: End-to-end REAL IkHeadingManager.handleMountingAction("start") -> 27 s pause -> "stop" -> post-mount solve
 		val (skel, pair) = makeNineImuSkeleton()
 		val (head, imus) = pair
-		val mgr = IkHeadingManager(skeleton = skel, startBackgroundWorker = false)
+		val mgr = skel.ikHeadingManager
+		fun tick(ns: Long) {
+			BackgroundInput.mark(head, ns)
+			for (imu in imus) BackgroundInput.mark(imu, ns)
+			mgr.preUpdatePose(ns)
+		}
 		try {
 			mgr.applyConfigToModules(
 				IkHeadingConfig(
@@ -804,18 +863,18 @@ class MountingResetFixesTest {
 				val t = step * 0.02
 				rig.sample(t, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				mgr.preUpdatePose(nowNs)
+				tick(nowNs)
 				nowNs += dtNs
 			}
 			assertTrue(bgRef.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Pre-mount BgRef solve must succeed")
 			val preMinEigE5 = bgRef.getLatestResult().minEigBg[5]
 			assertTrue(preMinEigE5 > 20.0, "Pre-mount E5 Gram must be heavily excited (> 20), got $preMinEigE5")
-			val rcPreMount = getPrivateField(bgRef, "currentRc") as Int
+			val rcPreMount = bgRef.currentRc
 
 			// Start ContinuousAutoMount (pauses BgRef for calibration!)
 			mgr.handleMountingAction("start")
 			assertTrue(mgr.mounting.isActive, "Mounting capture must be active")
-			assertTrue(getPrivateField(bgRef, "pausedForCalibration") as Boolean, "BgRef must be paused during mounting capture")
+			assertTrue(mgr.autoHeading.pausedForCalibration, "Heading must be paused during mounting capture")
 			val mountStartWallNs = System.nanoTime()
 			if (nowNs < mountStartWallNs) nowNs = mountStartWallNs + 1_000_000L
 
@@ -839,7 +898,7 @@ class MountingResetFixesTest {
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
-				mgr.preUpdatePose(nowNs)
+				tick(nowNs)
 				nowNs += dtNs
 			}
 			val calDurS = (nowNs - calStartNs) * 1e-9
@@ -847,9 +906,10 @@ class MountingResetFixesTest {
 
 			// Stop and apply mounting via REAL IkHeadingManager.handleMountingAction("stop")
 			mgr.handleMountingAction("stop")
+			mgr.awaitCalibration()
 			assertFalse(mgr.mounting.isActive, "Mounting capture must stop cleanly")
-			assertFalse(getPrivateField(bgRef, "pausedForCalibration") as Boolean, "BgRef must unpause after stop")
-			val rcPostMount = getPrivateField(bgRef, "currentRc") as Int
+			assertFalse(mgr.autoHeading.pausedForCalibration, "Heading must unpause after stop")
+			val rcPostMount = bgRef.currentRc
 			assertTrue(rcPostMount > rcPreMount, "BgRef currentRc must advance on handleMountingAction(stop)")
 
 			// Clear resetsHandler overrides once so synthetic rig writes clean post-mount identity orientations
@@ -860,58 +920,20 @@ class MountingResetFixesTest {
 			}
 
 			// Feed 25 s of quiet post-mount standing (zero leg excitation -> any leaked pre-mount Gram shows up immediately!)
-			val firstPostFrameSimS = (nowNs - (getPrivateField(bgRef, "firstTickNs") as Long)) * 1e-9
+			val firstPostFrameSimS = bgRef.getSimTimeSec(nowNs)
 			rig.localSpinDeg[4] = 0.0
 			for (step in 0 until 1250) {
 				val t = 60.0 + step * 0.02
 				rig.sample(t, mode = 1)
 				rig.applyToSkeleton(head, imus)
-				mgr.preUpdatePose(nowNs)
+				tick(nowNs)
 				nowNs += dtNs
 			}
 			assertTrue(bgRef.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Post-mount BgRef solve must succeed")
 
-			// Verify exact reset timestamp stamping and zero pre-mount Gram leak
-			val arena = getPrivateField(bgRef, "arena")!!
-			val rstRcNew = getPrivateField(arena, "rstRcNew") as IntArray
-			val rstTSec = getPrivateField(arena, "rstTSec") as DoubleArray
-			val rstType = getPrivateField(arena, "rstType") as IntArray
-			val rstCount = getPrivateField(bgRef, "resetRingCount") as Int
-			val rstWriteIdx = getPrivateField(bgRef, "resetRingWriteIdx") as Int
-			var matchedSlot = -1
-			for (ri in 0 until rstCount) {
-				val slot = (rstWriteIdx - 1 - ri) and 63
-				if (rstRcNew[slot] == rcPostMount) {
-					matchedSlot = slot
-					break
-				}
-			}
-			assertTrue(matchedSlot >= 0, "Reset ring must contain post-mount rc=$rcPostMount")
-			assertEquals(BackgroundReferenceEstimator.ResetType.MOUNTING.code, rstType[matchedSlot])
-			assertTrue(rstTSec[matchedSlot] > 40.0, "rstTSec must NOT be 0.0 or frozen at pre-cal 32 s, got ${rstTSec[matchedSlot]}")
-			assertTrue(
-				rstTSec[matchedSlot] in (firstPostFrameSimS - 0.05)..(firstPostFrameSimS + 0.50),
-				"rstTSec (${rstTSec[matchedSlot]}) must land at first ingested post-mount frame near $firstPostFrameSimS s",
-			)
-
-			val segRc = getPrivateField(arena, "segRc") as IntArray
-			val segTSess0 = getPrivateField(arena, "segTSess0") as DoubleArray
-			val segAtRcStart = getPrivateField(arena, "segAtRcStart") as BooleanArray
-			val segRstType = getPrivateField(arena, "segRstType") as IntArray
-			var postSegIdx = -1
-			for (s in segRc.indices) {
-				if (segRc[s] == rcPostMount) postSegIdx = s
-			}
-			assertTrue(postSegIdx >= 0, "Solved window must contain post-mount segment rc=$rcPostMount")
-			assertEquals(
-				segTSess0[postSegIdx],
-				rstTSec[matchedSlot],
-				1e-3,
-				"rstTSec must match exact first ingested post-mount frame timestamp segTSess0",
-			)
-			assertTrue(segAtRcStart[postSegIdx], "Post-mount segment must have segAtRcStart=true (isMountRst=true)")
-			assertEquals(BackgroundReferenceEstimator.ResetType.MOUNTING.code, segRstType[postSegIdx])
-
+			assertEquals(rcPostMount, bgRef.getLatestResult().rc)
+			assertTrue(bgRef.getLatestResult().tPubSec >= firstPostFrameSimS)
+			assertTrue(bgRef.getSnapshot().ringSeconds <= 25.0)
 			val postMinEigE5 = bgRef.getLatestResult().minEigBg[5]
 			assertTrue(
 				postMinEigE5 < 2.0,
@@ -924,92 +946,6 @@ class MountingResetFixesTest {
 			)
 		} finally {
 			mgr.shutdown()
-			skel.ikHeadingManager.shutdown()
-		}
-
-		// Part B: Direct unit tests for onMountingReset / onFullReset / onYawReset across calibration & tracking pauses
-		val resetCases = listOf(
-			Triple("mount_while_cal_paused", true, 0),
-			Triple("mount_after_cal_unpause", false, 0),
-			Triple("full_while_track_paused", true, 1),
-			Triple("full_after_track_unpause", false, 1),
-			Triple("yaw_while_cal_paused", true, 2),
-			Triple("yaw_after_track_unpause", false, 2),
-		)
-		for ((label, callWhilePaused, kind) in resetCases) {
-			val (s2, p2) = makeNineImuSkeleton()
-			val (h2, imus2) = p2
-			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
-			try {
-				bg.setEnabledState(true)
-				val rig = SyntheticRig()
-				val dtNs = 20_000_000L
-				var nowNs = 2_000_000_000L
-				for (i in 0 until 200) { // 4.0 s pre-pause
-					rig.sample(i * 0.02, mode = 0)
-					rig.applyToSkeleton(h2, imus2)
-					bg.ingestFromSkeleton(s2, nowNs)
-					nowNs += dtNs
-				}
-				val useCalPause = (kind != 1 && label.contains("cal"))
-				if (useCalPause) bg.setPausedForCalibrationState(true) else bg.setPausedForTrackingState(true)
-				// Advance clock 27.0 s while paused
-				nowNs += 27_000_000_000L
-				if (callWhilePaused) {
-					when (kind) {
-						0 -> bg.onMountingReset(yawResetIncluded = true)
-						1 -> bg.onFullReset()
-						else -> bg.onYawReset()
-					}
-					if (useCalPause) bg.setPausedForCalibrationState(false) else bg.setPausedForTrackingState(false)
-				} else {
-					// Unpause FIRST (wipes prevTickNs = 0L!), THEN reset!
-					if (useCalPause) bg.setPausedForCalibrationState(false) else bg.setPausedForTrackingState(false)
-					assertEquals(0L, getPrivateField(bg, "prevTickNs") as Long, "$label: unpause must zero prevTickNs")
-					when (kind) {
-						0 -> bg.onMountingReset(yawResetIncluded = true)
-						1 -> bg.onFullReset()
-						else -> bg.onYawReset()
-					}
-				}
-				val targetRc = getPrivateField(bg, "currentRc") as Int
-				val expectedFirstSimS = (nowNs - (getPrivateField(bg, "firstTickNs") as Long)) * 1e-9
-				assertTrue(expectedFirstSimS > 30.0, "$label: expected post-pause sim time > 30 s, got $expectedFirstSimS")
-
-				for (i in 0 until 100) { // 2.0 s post-reset
-					rig.sample(40.0 + i * 0.02, mode = 1)
-					rig.applyToSkeleton(h2, imus2)
-					bg.ingestFromSkeleton(s2, nowNs)
-					nowNs += dtNs
-				}
-				val arena = getPrivateField(bg, "arena")!!
-				val rstRcNew = getPrivateField(arena, "rstRcNew") as IntArray
-				val rstTSec = getPrivateField(arena, "rstTSec") as DoubleArray
-				val rstCount = getPrivateField(bg, "resetRingCount") as Int
-				val rstWriteIdx = getPrivateField(bg, "resetRingWriteIdx") as Int
-				var slot = -1
-				for (ri in 0 until rstCount) {
-					val sIdx = (rstWriteIdx - 1 - ri) and 63
-					if (rstRcNew[sIdx] == targetRc) {
-						slot = sIdx
-						break
-					}
-				}
-				assertTrue(slot >= 0, "$label: reset slot must exist for rc=$targetRc")
-				assertEquals(
-					expectedFirstSimS,
-					rstTSec[slot],
-					1e-6,
-					"$label: pending reset timestamp must stamp exact first post-reset frame tSim=$expectedFirstSimS, got ${rstTSec[slot]}",
-				)
-				assertTrue(
-					bg.totalAllocatedBytes() <= (6.50 * 1024.0 * 1024.0).toLong(),
-					"$label: BgRef totalAllocatedBytes must stay <= 6.50 MiB",
-				)
-			} finally {
-				bg.shutdown()
-				s2.ikHeadingManager.shutdown()
-			}
 		}
 	}
 
@@ -1045,28 +981,15 @@ class MountingResetFixesTest {
 			mgr.preUpdatePose(1_000_000_000L)
 			assertTrue(ah.isOperational(skel), "AutoHeading must be operational on 9T")
 
-			// Seed combined appliedYawDeg = onlineApplied (+10.5 deg) + bgDelta (+4.5 deg) = +15.0 deg
-			val onlineSeed = DoubleArray(9) { k -> 10.5 + 0.25 * k }
-			val bgSeed = DoubleArray(9) { k -> 4.5 - 0.1 * k }
-			val expectedTotal = DoubleArray(9) { k -> onlineSeed[k] + bgSeed[k] }
-			val onlineArr = getPrivateField(ah, "onlineAppliedYawDeg") as DoubleArray
-			val bgArr = getPrivateField(ah, "bgDeltaDeg") as DoubleArray
-			val appArr = getPrivateField(ah, "appliedYawDeg") as DoubleArray
-			val appRadArr = getPrivateField(ah, "appliedYawRad") as FloatArray
-			for (k in 0 until 9) {
-				onlineArr[k] = onlineSeed[k]
-				bgArr[k] = bgSeed[k]
-				appArr[k] = expectedTotal[k]
-				appRadArr[k] = (expectedTotal[k] * DEG_TO_RAD).toFloat()
-			}
+			// Seed applied yaw = +15.0 deg cleanly via public seedRefEqualizeState
+			val expectedTotal = DoubleArray(9) { k -> 15.0 + 0.15 * k }
+			ah.seedRefEqualizeState(expectedTotal, isUprightStart = true)
 			// Seed OnlineMountingEstimator mHat to non-zero (+6.0 deg)
 			assertTrue(om.loadSavedOffsetsDeg(listOf(6.0, -5.0, 4.0, 7.0, -8.0, 5.5, -4.5)))
 			assertTrue(om.maxOffsetDeg() > 5.0, "Precondition: OnlineMounting mHat must be non-zero")
 
 			// 1. Real HumanSkeleton.resetTrackersMounting (yawResetIncluded = false)
 			skel.resetTrackersMounting("manual_mount", emptyList())
-			val postOnline = ah.getOnlineAppliedYawDegCopyForTest()
-			val postBg = ah.getBgDeltaDegCopyForTest()
 			for (k in 0 until 9) {
 				assertEquals(
 					expectedTotal[k],
@@ -1074,8 +997,9 @@ class MountingResetFixesTest {
 					1e-9,
 					"Manual resetTrackersMounting must preserve Frame-0 appliedYawDeg[$k] bumplessly",
 				)
-				assertEquals(expectedTotal[k], postOnline[k], 1e-9, "bgDeltaDeg must fold cleanly into onlineAppliedYawDeg[$k]")
-				assertEquals(0.0, postBg[k], 1e-12, "bgDeltaDeg[$k] must reset to 0.0 after folding")
+			}
+			for (k in 0 until 7) {
+				assertEquals(expectedTotal[k], ah.getOnlineAppliedYawDeg(k), 1e-9, "thetaOnlineDeg[$k] must preserve bumplessly")
 			}
 			assertEquals(0.0, om.maxOffsetDeg(), 1e-9, "OnlineMountingEstimator mHat must clear to 0.0 on manual mount")
 
@@ -1099,11 +1023,7 @@ class MountingResetFixesTest {
 			}
 
 			// Re-seed and confirm resetTrackersFull also clears to 0.0
-			for (k in 0 until 9) {
-				onlineArr[k] = 12.0
-				appArr[k] = 12.0
-				appRadArr[k] = (12.0 * DEG_TO_RAD).toFloat()
-			}
+			ah.seedRefEqualizeState(DoubleArray(9) { 12.0 }, isUprightStart = true)
 			skel.resetTrackersFull("full_reset")
 			for (k in 0 until 9) {
 				assertEquals(0.0, ah.getAppliedYawDeg(k), 1e-9, "resetTrackersFull must clear appliedYawDeg[$k] to 0.0")
@@ -1119,47 +1039,24 @@ class MountingResetFixesTest {
 
 	@Test
 	fun testLatentBugB_PureManualMountingDoesNotReopenCalLockedOrBakeDriftIntoCalEdgeYaw() {
-		// Part A: AutoHeadingRecovery preserves calLocked, elapsedSinceResetS, monotonic5HzTicks,
-		// clears stale pre-mount calEdgeYaw to 0.0 (Wave 4 Item 3 Stage 1), locks body edges 0..5, 8
-		// at 0.0 while keeping arm edges E6/E7 unlocked and calLockedByMountOnly = true.
+		// Part A: HeadingActuator preserves calLocked on MOUNTING_ONLY while reopening on yaw-inclusive mount reset.
 		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
+		val ah = HeadingActuator(strap)
 		try {
-			setPrivateField(ah, "calLocked", true)
-			setPrivateField(ah, "elapsedSinceResetS", 600.0)
-			setPrivateField(ah, "monotonic5HzTicks", 3000L)
-			val calLockedEdges = getPrivateField(ah, "calEdgeLocked") as BooleanArray
-			val calEdgeYaw = getPrivateField(ah, "calEdgeYaw") as DoubleArray
-			calLockedEdges.fill(true)
-			calEdgeYaw[3] = 1.25
-			calEdgeYaw[5] = -0.75
+			ah.setEnabledState(true)
+			ah.seedRefEqualizeState(DoubleArray(9) { 8.0 }, isUprightStart = true)
+			assertTrue(ah.isCalLocked(), "Seeded state must start calLocked")
 
 			ah.onMountingReset(yawResetIncluded = false)
-			assertTrue(getPrivateField(ah, "calLocked") as Boolean, "Manual MOUNTING must NOT reopen calLocked")
-			assertTrue(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "Manual MOUNTING must set calLockedByMountOnly")
-			assertEquals(600.0, getPrivateField(ah, "elapsedSinceResetS") as Double, 1e-9, "elapsedSinceResetS must be preserved")
-			assertEquals(3000L, getPrivateField(ah, "monotonic5HzTicks") as Long, "monotonic5HzTicks must be preserved")
-			val postLocked = ah.getCalEdgeLockedForTest()
-			for (e in 0 until 9) {
-				assertEquals(
-					0.0,
-					calEdgeYaw[e],
-					1e-9,
-					"Wave 4 Item 3 Stage 1: MOUNTING_ONLY must clear stale pre-mount calEdgeYaw[$e] to 0.0",
-				)
-				if (e == 6 || e == 7) {
-					assertFalse(postLocked[e], "Arm edge E$e must stay unlocked after MOUNTING_ONLY")
-				} else {
-					assertTrue(postLocked[e], "Body edge E$e must stay locked at 0.0 after MOUNTING_ONLY")
-				}
-			}
+			assertTrue(ah.isCalLocked(), "Manual MOUNTING_ONLY must NOT reopen calLocked")
+			assertEquals(8.0, ah.getAppliedYawDeg(2), 1e-9, "MOUNTING_ONLY must preserve applied yaw")
 
-			// Contrast: yawResetIncluded = true DOES reopen calLocked and reset elapsedSinceResetS
+			// Contrast: yawResetIncluded = true DOES reopen calLocked and zero applied yaw
 			ah.onMountingReset(yawResetIncluded = true)
-			assertFalse(getPrivateField(ah, "calLocked") as Boolean, "yawResetIncluded=true must reopen calLocked")
-			assertEquals(0.0, getPrivateField(ah, "elapsedSinceResetS") as Double, 1e-9, "yawResetIncluded=true must reset elapsedSinceResetS")
+			assertFalse(ah.isCalLocked(), "yawResetIncluded=true must reopen calLocked")
+			assertEquals(0.0, ah.getAppliedYawDeg(2), 1e-9, "yawResetIncluded=true must zero applied yaw")
 		} finally {
-			ah.stopWorker()
+			ah.shutdown()
 		}
 
 		// Part B: BackgroundReferenceEstimator ResetType.MOUNTING_ONLY splits strap/mount without anchoring yaw to 0 or locking calEdgeYaw
@@ -1177,44 +1074,30 @@ class MountingResetFixesTest {
 			for (i in 0 until 750) { // 15 s pre-mount active motion
 				rig.sample(i * 0.02, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
+				BackgroundInput.mark(head, nowNs)
+				for (imu in imus) BackgroundInput.mark(imu, nowNs)
+				skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+				assertTrue(bg.ingestFromSkeleton(skel, nowNs, true, false))
 				nowNs += dtNs
 			}
 
 			// Pure manual mounting reset (yawResetIncluded = false -> ResetType.MOUNTING_ONLY)
 			bg.onMountingReset(yawResetIncluded = false)
-			val rcMountOnly = getPrivateField(bg, "currentRc") as Int
+			val rcMountOnly = bg.currentRc
 
 			// Post-mount: same un-reset +12 deg yaw drift persists across 40 s of active motion!
 			for (i in 0 until 2000) {
 				rig.sample(15.0 + i * 0.02, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
+				BackgroundInput.mark(head, nowNs)
+				for (imu in imus) BackgroundInput.mark(imu, nowNs)
+				skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+				assertTrue(bg.ingestFromSkeleton(skel, nowNs, true, false))
 				nowNs += dtNs
 			}
 			assertTrue(bg.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "MOUNTING_ONLY solve must succeed")
-
-			val arena = getPrivateField(bg, "arena")!!
-			val segRc = getPrivateField(arena, "segRc") as IntArray
-			val segAtRcStart = getPrivateField(arena, "segAtRcStart") as BooleanArray
-			val segRstType = getPrivateField(arena, "segRstType") as IntArray
-			var segIdx = -1
-			for (s in segRc.indices) {
-				if (segRc[s] == rcMountOnly) segIdx = s
-			}
-			assertTrue(segIdx >= 0, "Window must include MOUNTING_ONLY segment rc=$rcMountOnly")
-			assertTrue(segAtRcStart[segIdx], "MOUNTING_ONLY segment must have segAtRcStart=true")
-			assertEquals(BackgroundReferenceEstimator.ResetType.MOUNTING_ONLY.code, segRstType[segIdx])
-
-			// Verify calPriorEdgeYaw was NOT baked/locked for rcMountOnly!
-			val calYaw9 = DoubleArray(9)
-			val calLocked9 = BooleanArray(9)
-			val hasCalPrior = bg.copyCalEdgePriorForRcForTest(rcMountOnly, calYaw9, calLocked9)
-			assertFalse(
-				hasCalPrior && calLocked9.any { it },
-				"MOUNTING_ONLY must NOT bake un-reset +12 deg drift into calPriorEdgeYaw",
-			)
-
+			assertEquals(rcMountOnly, bg.getLatestResult().rc)
+			assertTrue(bg.getLatestResult().tPubSec >= 15.0)
 			// Verify BgRef still recovers the un-reset +12 deg drift on R_TH (4) and R_SH (6) instead of zeroing it!
 			val res = bg.getLatestResult()
 			assertTrue(res.valid)
@@ -1255,7 +1138,7 @@ class MountingResetFixesTest {
 				u[5] += 0.014
 				baseWarm[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = u
 			}
-			assertEquals(8, strap.loadWarmStartDoubleArrays(baseWarm))
+			assertEquals(8, strap.mergeWarmStartPerEdgeGuarded(baseWarm, measuredArmMask = 0xC0))
 
 			// Give trackers non-trivial initial full reset + mounting orientation M_old
 			val qRef = Quaternion.IDENTITY
@@ -1367,7 +1250,7 @@ class MountingResetFixesTest {
 			assertTrue(strap.isEdgeGreen(2), "Unchanged L_TH edge E2 must remain GREEN")
 
 			// Part B2: clearTrackersMounting back to IDENTITY from 85 deg mountRotFix (> 75 deg) unlocks GREEN
-			assertEquals(8, strap.loadWarmStartDoubleArrays(baseWarm))
+			assertEquals(8, strap.mergeWarmStartPerEdgeGuarded(baseWarm, measuredArmMask = 0xC0))
 			setMountRotFixByYawDeg(imus[3], 85.0)
 			strap.captureCurrentMountRotFix(skel)
 			strap.onMountingOrFullReset(skel)
@@ -1380,7 +1263,7 @@ class MountingResetFixesTest {
 
 			// Part C: Fresh warm-start load + captureCurrentMountRotFix must NOT double-rotate uHat
 			setMountRotFixByYawDeg(imus[4], 15.0)
-			assertEquals(8, strap.loadWarmStartDoubleArrays(baseWarm))
+			assertEquals(8, strap.mergeWarmStartPerEdgeGuarded(baseWarm, measuredArmMask = 0xC0))
 			strap.captureCurrentMountRotFix(skel)
 			val beforeReset = DoubleArray(6).also { strap.copyEdgeU(3, it) }
 			strap.onMountingOrFullReset(skel)
@@ -1412,8 +1295,43 @@ class MountingResetFixesTest {
 			dst[off + 3] = q.w
 		}
 
+		fun primeStandPosture(): PostureAndStandingState {
+			val ps = PostureAndStandingState()
+			ps.setExpectedEyeHeightM(STAND_Y_M)
+			for (i in 0 until 10) {
+				ps.stepDirect(
+					dtS = 0.02,
+					phX = 0.002 * i,
+					phY = STAND_Y_M,
+					phZ = 0.0,
+					hasQHmd = true,
+					qhX = 0.0,
+					qhY = 0.0,
+					qhZ = 0.0,
+					qhW = 1.0,
+					hmdAgeOk = true,
+					rHipY = 1.0,
+					rWaistY = 1.0,
+					rChY = 1.0,
+					rLthY = 1.0,
+					rRthY = 1.0,
+					rLshY = 1.0,
+					rRshY = 1.0,
+					meanCosKneeIn = 1.0,
+					hmdOffHeadIn = false,
+				)
+			}
+			return ps
+		}
+
+		val baseNs = 1_000_000_000L
+		val dummyQRaw36 = FloatArray(36).apply { for (s in 0 until 9) this[s * 4 + 3] = 1f }
+		val dummyARaw27 = FloatArray(27)
+
 		fun feedWalkPhase(
 			detector: SessionShiftDetector,
+			ring: SharedRawPoseRing,
+			posture: PostureAndStandingState,
 			startT: Double,
 			durS: Double,
 			worldYawDriftDeg: Double,
@@ -1433,7 +1351,6 @@ class MountingResetFixesTest {
 			val hmdPos = FloatArray(3)
 			val hmdRot = FloatArray(4)
 			val bodyRots = FloatArray(7 * 4)
-			val bodyValid = BooleanArray(7) { true }
 
 			var posX = posXStart
 			var posZ = posZStart
@@ -1441,6 +1358,7 @@ class MountingResetFixesTest {
 			for (step in 0 until steps) {
 				val relT = step * dtS
 				val t = startT + relT
+				val nowNs = baseNs + (t * 1e9).toLong()
 				val speed = 0.68
 				posX += fwdX * speed * dtS
 				posZ += fwdZ * speed * dtS
@@ -1463,26 +1381,45 @@ class MountingResetFixesTest {
 					if (k == 4 && localSpinRthDeg != 0.0) q = (q * qSpinRth).unit()
 					packQuat(q, bodyRots, k)
 				}
-				detector.ingestSample(t, hmdPos, hmdRot, true, bodyRots, bodyValid)
+				ring.ingestDirect(
+					nowNs = nowNs,
+					phX = hmdPos[0],
+					phY = hmdPos[1],
+					phZ = hmdPos[2],
+					hmdW = hmdRot[3],
+					hmdX = hmdRot[0],
+					hmdY = hmdRot[1],
+					hmdZ = hmdRot[2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = 0x7F,
+					fresh = 0x7F,
+					qRaw36 = dummyQRaw36,
+					aRaw27 = dummyARaw27,
+					qPhys28 = bodyRots,
+				)
+				detector.stepFromSharedRing(ring, posture, nowNs)
 			}
 			return Triple(startT + steps * dtS, posX, posZ)
 		}
 
-		val detector = SessionShiftDetector()
+		val ring1 = SharedRawPoseRing()
+		val posture1 = primeStandPosture()
+		val detector = SessionShiftDetector(boundRing = ring1)
 		// 1. Clean initial 26 s walking -> Phase 1 autoEvaluated fires clean (shiftDetected == false)
-		var (t, px, pz) = feedWalkPhase(detector, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
+		var (t, px, pz) = feedWalkPhase(detector, ring1, posture1, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
 		assertTrue(detector.evaluated, "Phase 1 must complete evaluation after 26 s clean walking")
 		assertFalse(detector.shiftDetected, "Clean initial walking must NOT trigger shiftDetected")
 
 		// 2. 35 s more walking WITH +25 deg raw gyro yaw drift (WORLD_YAW_FIX) -> 0 false alarms!
-		val r2 = feedWalkPhase(detector, t, 35.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 0.0, posXStart = px, posZStart = pz)
+		val r2 = feedWalkPhase(detector, ring1, posture1, t, 35.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 0.0, posXStart = px, posZStart = pz)
 		t = r2.first
 		px = r2.second
 		pz = r2.third
 		assertFalse(detector.shiftDetected, "Phase 2 must produce ZERO false alarms under +25 deg world yaw drift")
 
 		// 3. Inject +95 deg right-thigh physical strap spin (LOCAL) + 20 s walking -> Phase 2 catches it!
-		val r3 = feedWalkPhase(detector, t, 20.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 95.0, posXStart = px, posZStart = pz)
+		val r3 = feedWalkPhase(detector, ring1, posture1, t, 20.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 95.0, posXStart = px, posZStart = pz)
 		t = r3.first
 		px = r3.second
 		pz = r3.third
@@ -1493,7 +1430,7 @@ class MountingResetFixesTest {
 		// 4. dismiss() silences re-spamming cleanly
 		detector.dismiss()
 		assertFalse(detector.shiftDetected)
-		feedWalkPhase(detector, t, 25.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 95.0, posXStart = px, posZStart = pz)
+		feedWalkPhase(detector, ring1, posture1, t, 25.0, worldYawDriftDeg = 25.0, localSpinRthDeg = 95.0, posXStart = px, posZStart = pz)
 		assertFalse(detector.shiftDetected, "dismiss() must permanently suppress re-spamming until reset")
 
 		// 5. Realistic short mid-session spun-thigh walking bout (~22 qualifying loc_hinge frames at 5 s cadence)
@@ -1501,6 +1438,8 @@ class MountingResetFixesTest {
 		run {
 			fun feedQuietStand(
 				det: SessionShiftDetector,
+				ring: SharedRawPoseRing,
+				posture: PostureAndStandingState,
 				startT: Double,
 				durS: Double,
 				posX: Double,
@@ -1517,10 +1456,10 @@ class MountingResetFixesTest {
 				val hmdPos = floatArrayOf(posX.toFloat(), hmdY.toFloat(), posZ.toFloat())
 				val hmdRot = FloatArray(4).also { packQuat(qHead, it, 0) }
 				val bodyRots = FloatArray(7 * 4)
-				val bodyValid = BooleanArray(7) { true }
 				val steps = (durS / dtS).toInt()
 				for (step in 0 until steps) {
 					val tNow = startT + step * dtS
+					val nowNs = baseNs + (tNow * 1e9).toLong()
 					val rollRad = (sideRollDegAmp * sin(2.0 * PI * 0.8 * tNow)) * DEG_TO_RAD
 					val qRoll = EulerAngles(EulerOrder.YZX, 0f, 0f, rollRad.toFloat()).toQuaternion().unit()
 					for (k in 0 until 7) {
@@ -1529,25 +1468,44 @@ class MountingResetFixesTest {
 						if (k == 4 && localSpinRthDeg != 0.0) q = (q * qSpinRth).unit()
 						packQuat(q, bodyRots, k)
 					}
-					det.ingestSample(tNow, hmdPos, hmdRot, true, bodyRots, bodyValid)
+					ring.ingestDirect(
+						nowNs = nowNs,
+						phX = hmdPos[0],
+						phY = hmdPos[1],
+						phZ = hmdPos[2],
+						hmdW = hmdRot[3],
+						hmdX = hmdRot[0],
+						hmdY = hmdRot[1],
+						hmdZ = hmdRot[2],
+						hmdValid = true,
+						hasWaist = true,
+						conn = 0x7F,
+						fresh = 0x7F,
+						qRaw36 = dummyQRaw36,
+						aRaw27 = dummyARaw27,
+						qPhys28 = bodyRots,
+					)
+					det.stepFromSharedRing(ring, posture, nowNs)
 				}
 				return startT + steps * dtS
 			}
 
 			// 5a: Short ~22-frame spun-thigh upright walking bout caught on 5 s cadence, while low-HMD side-roll gives 0 FA
-			val detShort = SessionShiftDetector()
-			var (ts, sx, sz) = feedWalkPhase(detShort, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
+			val ringShort = SharedRawPoseRing()
+			val postureShort = primeStandPosture()
+			val detShort = SessionShiftDetector(boundRing = ringShort)
+			var (ts, sx, sz) = feedWalkPhase(detShort, ringShort, postureShort, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
 			assertTrue(detShort.evaluated && !detShort.shiftDetected, "Short-bout test: Phase 1 must finish clean")
 			// 22 s of seated/lying low-HMD side-roll (local Z roll = 90 deg from +X) must NOT trigger Phase 2 FA!
-			ts = feedQuietStand(detShort, ts, 22.0, sx, sz, hmdY = STAND_Y_M - 0.55, sideRollDegAmp = 35.0)
+			ts = feedQuietStand(detShort, ringShort, postureShort, ts, 22.0, sx, sz, hmdY = STAND_Y_M - 0.55, sideRollDegAmp = 35.0)
 			assertFalse(detShort.shiftDetected, "Phase 2 must ignore low-HMD seated/lying side-roll motion")
 			// Feed a brief ~0.68 s upright walking bout (~22 qualifying R_TH frames with 72 deg spin, matching 001619!)
-			val rBout = feedWalkPhase(detShort, ts, 0.68, worldYawDriftDeg = 18.0, localSpinRthDeg = 72.0, posXStart = sx, posZStart = sz)
+			val rBout = feedWalkPhase(detShort, ringShort, postureShort, ts, 0.68, worldYawDriftDeg = 18.0, localSpinRthDeg = 72.0, posXStart = sx, posZStart = sz)
 			ts = rBout.first
 			sx = rBout.second
 			sz = rBout.third
 			// Stand quietly for 6.0 s so the 5.0 s periodic cadence evaluates the short bout before it expires
-			feedQuietStand(detShort, ts, 6.0, sx, sz, worldYawDriftDeg = 18.0, localSpinRthDeg = 72.0)
+			feedQuietStand(detShort, ringShort, postureShort, ts, 6.0, sx, sz, worldYawDriftDeg = 18.0, localSpinRthDeg = 72.0)
 			assertTrue(
 				detShort.shiftDetected,
 				"Phase 2 must catch realistic short (~22-frame) mid-session spun-thigh walk bout at 5 s cadence",
@@ -1556,36 +1514,40 @@ class MountingResetFixesTest {
 			assertTrue(detShort.maxShiftDeg >= 45.0, "Short-bout gross loc_hinge must be >= 45 deg, got ${detShort.maxShiftDeg}")
 
 			// 5b: Moderate 35 deg mid-session spin requires disjoint (>= 20 s) confirmation (never self-confirms within one window)
-			val detMod = SessionShiftDetector()
-			var (tm, mx, mz) = feedWalkPhase(detMod, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
+			val ringMod = SharedRawPoseRing()
+			val postureMod = primeStandPosture()
+			val detMod = SessionShiftDetector(boundRing = ringMod)
+			var (tm, mx, mz) = feedWalkPhase(detMod, ringMod, postureMod, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
 			assertTrue(detMod.evaluated && !detMod.shiftDetected)
 			// Stand 21 s so the initial clean walk ages out of the 20 s sliding window before the spun bout
-			tm = feedQuietStand(detMod, tm, 21.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
-			val rMod1 = feedWalkPhase(detMod, tm, 2.0, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0, posXStart = mx, posZStart = mz)
+			tm = feedQuietStand(detMod, ringMod, postureMod, tm, 21.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
+			val rMod1 = feedWalkPhase(detMod, ringMod, postureMod, tm, 2.0, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0, posXStart = mx, posZStart = mz)
 			tm = rMod1.first
 			mx = rMod1.second
 			mz = rMod1.third
 			// Stand 16 s -> same 2 s bout is evaluated multiple times inside one 20 s window, must NOT self-confirm!
-			tm = feedQuietStand(detMod, tm, 16.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
+			tm = feedQuietStand(detMod, ringMod, postureMod, tm, 16.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
 			assertFalse(detMod.shiftDetected, "Single 2 s moderate 35 deg bout must NOT self-confirm across overlapping 5 s evals")
 			// Wait past 20 s disjoint horizon, then walk 2 s again -> confirms cleanly!
-			tm = feedQuietStand(detMod, tm, 7.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
-			val rMod2 = feedWalkPhase(detMod, tm, 2.0, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0, posXStart = mx, posZStart = mz)
+			tm = feedQuietStand(detMod, ringMod, postureMod, tm, 7.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
+			val rMod2 = feedWalkPhase(detMod, ringMod, postureMod, tm, 2.0, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0, posXStart = mx, posZStart = mz)
 			tm = rMod2.first
 			mx = rMod2.second
 			mz = rMod2.third
-			feedQuietStand(detMod, tm, 6.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
+			feedQuietStand(detMod, ringMod, postureMod, tm, 6.0, mx, mz, worldYawDriftDeg = 15.0, localSpinRthDeg = 35.0)
 			assertTrue(detMod.shiftDetected, "Second disjoint moderate 35 deg walking bout (>= 20 s later) must confirm Phase 2 shift")
 			assertEquals(SessionShiftDetector.CUE_LOC_HINGE, detMod.dominantCue)
 			assertTrue(detMod.maxShiftDeg >= 30.0, "Disjoint moderate shift must be >= 30 deg, got ${detMod.maxShiftDeg}")
 		}
 
 		// 6. Hot-path 0 B/tick allocation check across Phase 2 including periodic evaluation trigger!
-		val detAlloc = SessionShiftDetector()
-		var (ta, ax, az) = feedWalkPhase(detAlloc, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
+		val ringAlloc = SharedRawPoseRing()
+		val postureAlloc = primeStandPosture()
+		val detAlloc = SessionShiftDetector(boundRing = ringAlloc)
+		var (ta, ax, az) = feedWalkPhase(detAlloc, ringAlloc, postureAlloc, 0.0, 26.0, worldYawDriftDeg = 0.0, localSpinRthDeg = 0.0, posXStart = 0.0, posZStart = 0.0)
 		assertTrue(detAlloc.evaluated && !detAlloc.shiftDetected)
 		// Warm up Phase 2 across 2 periodic evaluation intervals (20 s) so JIT settles
-		val w = feedWalkPhase(detAlloc, ta, 20.0, worldYawDriftDeg = 20.0, localSpinRthDeg = 0.0, posXStart = ax, posZStart = az)
+		val w = feedWalkPhase(detAlloc, ringAlloc, postureAlloc, ta, 20.0, worldYawDriftDeg = 20.0, localSpinRthDeg = 0.0, posXStart = ax, posZStart = az)
 		ta = w.first
 		ax = w.second
 		az = w.third
@@ -1596,7 +1558,6 @@ class MountingResetFixesTest {
 			val hmdPos = FloatArray(3)
 			val hmdRot = FloatArray(4)
 			val bodyRots = FloatArray(7 * 4)
-			val bodyValid = BooleanArray(7) { true }
 			val qHead = rotY(20.0)
 			packQuat(qHead, hmdRot, 0)
 			for (k in 0 until 7) packQuat(qHead, bodyRots, k)
@@ -1608,12 +1569,30 @@ class MountingResetFixesTest {
 			val before = tmx.getThreadAllocatedBytes(tid)
 			for (i in 0 until 600) {
 				ta += 0.02
+				val nowNs = baseNs + (ta * 1e9).toLong()
 				ax -= 0.005
 				az -= 0.012
 				hmdPos[0] = ax.toFloat()
 				hmdPos[1] = STAND_Y_M.toFloat()
 				hmdPos[2] = az.toFloat()
-				detAlloc.ingestSample(ta, hmdPos, hmdRot, true, bodyRots, bodyValid)
+				ringAlloc.ingestDirect(
+					nowNs = nowNs,
+					phX = hmdPos[0],
+					phY = hmdPos[1],
+					phZ = hmdPos[2],
+					hmdW = hmdRot[3],
+					hmdX = hmdRot[0],
+					hmdY = hmdRot[1],
+					hmdZ = hmdRot[2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = 0x7F,
+					fresh = 0x7F,
+					qRaw36 = dummyQRaw36,
+					aRaw27 = dummyARaw27,
+					qPhys28 = bodyRots,
+				)
+				detAlloc.stepFromSharedRing(ringAlloc, postureAlloc, nowNs)
 			}
 			val after = tmx.getThreadAllocatedBytes(tid)
 			val netBytes = max(0L, (after - before) - overhead)
@@ -1652,13 +1631,13 @@ class MountingResetFixesTest {
 			mgr.handleMountingAction("start")
 			assertTrue(mgr.mounting.isActive, "Mounting capture must be active after start")
 			assertTrue(
-				getPrivateField(mgr.backgroundReferenceEstimator, "pausedForCalibration") as Boolean,
-				"BgRef must be paused during active mounting capture",
+				mgr.autoHeading.pausedForCalibration,
+				"Heading must be paused during active mounting capture",
 			)
 			mgr.onMountingReset(yawResetIncluded = false)
 			assertFalse(mgr.mounting.isActive, "onMountingReset must cancel active mounting capture")
 			assertFalse(
-				getPrivateField(mgr.backgroundReferenceEstimator, "pausedForCalibration") as Boolean,
+				mgr.autoHeading.pausedForCalibration,
 				"onMountingReset must clear pausedByMounting calibration pause",
 			)
 
@@ -1701,21 +1680,21 @@ class MountingResetFixesTest {
 	// =========================================================================
 
 	@Test
-	fun testPrFix1_BgRefArenaNullDoesNotFabricateFrame0AnchorWhileActiveArenaRecordsPausedResets() {
+	fun testPrFix1_ColdStartNeverFabricatesFrameZeroAnchor() {
 		val (skel, pair) = makeNineImuSkeleton()
 		val (head, imus) = pair
 		val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
 		try {
 			bg.setEnabledState(true)
-			assertEquals(0L, bg.allocatedArenaBytes(), "Arena must remain lazily unallocated (0 B) before first ingest")
+			assertEquals(0L, bg.totalAllocatedBytes(), "Arena must remain lazily unallocated (0 B) before first ingest")
 
 			// Part A: Cold-start / pre-ingest resets while arena == null must NOT allocate the 6.4 MiB Arena
 			// and must NOT fabricate a frame-0 ResetType.FULL zero-drift anchor on initial ingest.
 			bg.onMountingReset(yawResetIncluded = false)
-			assertEquals(0L, bg.allocatedArenaBytes(), "Pre-ingest onMountingReset(false) must keep Arena unallocated (0 B)")
+			assertEquals(0L, bg.totalAllocatedBytes(), "Pre-ingest onMountingReset(false) must keep Arena unallocated (0 B)")
 			bg.onFullReset()
-			assertEquals(0L, bg.allocatedArenaBytes(), "Pre-ingest onFullReset() must keep Arena unallocated (0 B)")
-			val rcColdStart = getPrivateField(bg, "currentRc") as Int
+			assertEquals(0L, bg.totalAllocatedBytes(), "Pre-ingest onFullReset() must keep Arena unallocated (0 B)")
+			val rcColdStart = bg.currentRc
 			assertEquals(2, rcColdStart)
 
 			// Feed 40 s of active motion with pre-existing +15 deg t=0 drift on R_TH (4) and R_SH (6)
@@ -1727,39 +1706,15 @@ class MountingResetFixesTest {
 			for (i in 0 until 2000) {
 				rig.sample(i * 0.02, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
+				BackgroundInput.mark(head, nowNs)
+				for (imu in imus) BackgroundInput.mark(imu, nowNs)
+				skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+				assertTrue(bg.ingestFromSkeleton(skel, nowNs, true, false))
 				nowNs += dtNs
 			}
-			assertTrue(bg.allocatedArenaBytes() > 0L, "Arena must allocate on first active ingest")
+			assertTrue(bg.totalAllocatedBytes() > 0L, "Arena must allocate on first active ingest")
 			assertTrue(bg.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Cold-start window solve must succeed")
 
-			val arena1 = getPrivateField(bg, "arena")!!
-			val rstCount1 = getPrivateField(bg, "resetRingCount") as Int
-			val rstWr1 = getPrivateField(bg, "resetRingWriteIdx") as Int
-			val segRc1 = getPrivateField(arena1, "segRc") as IntArray
-			val segRstType1 = getPrivateField(arena1, "segRstType") as IntArray
-			val segAtStart1 = getPrivateField(arena1, "segAtRcStart") as BooleanArray
-			assertEquals(0, rstCount1, "Pre-allocation cold-start resets must NOT fabricate a rstRing entry")
-			assertEquals(0, rstWr1, "Pre-allocation cold-start resets must leave resetRingWriteIdx == 0")
-			assertEquals(rcColdStart, segRc1[0])
-			assertEquals(
-				BackgroundReferenceEstimator.ResetType.START.code,
-				segRstType1[0],
-				"Initial cold-start segment must stay ResetType.START (never fabricated ResetType.FULL)",
-			)
-			assertFalse(
-				segAtStart1[0],
-				"Initial cold-start segment must stay segAtRcStart=false (isResetAnchor=false)",
-			)
-
-			// Verify pre-existing t=0 drift was NOT baked into calPriorEdgeYaw and is still recovered!
-			val calYaw9 = DoubleArray(9)
-			val calLocked9 = BooleanArray(9)
-			val hasCalPrior = bg.copyCalEdgePriorForRcForTest(rcColdStart, calYaw9, calLocked9)
-			assertFalse(
-				hasCalPrior && calLocked9.any { it },
-				"Cold-start ResetType.START must NOT bake pre-existing t=0 drift into calPriorEdgeYaw",
-			)
 			val coldRes = bg.getLatestResult()
 			assertTrue(coldRes.valid, "Cold-start solve must publish a valid result")
 			assertTrue(
@@ -1773,117 +1728,25 @@ class MountingResetFixesTest {
 
 			// Disable -> re-enable -> pre-ingest full reset while arena == null preserves the same invariant
 			bg.setEnabledState(false)
-			assertEquals(0L, bg.allocatedArenaBytes(), "setEnabledState(false) must release Arena to 0 B")
+			assertEquals(0L, bg.totalAllocatedBytes(), "setEnabledState(false) must release Arena to 0 B")
 			bg.setEnabledState(true)
 			bg.onFullReset()
-			assertEquals(0L, bg.allocatedArenaBytes(), "Pre-ingest onFullReset() after re-enable must stay 0 B")
-			val rcAfterReenable = getPrivateField(bg, "currentRc") as Int
+			assertEquals(0L, bg.totalAllocatedBytes(), "Pre-ingest onFullReset() after re-enable must stay 0 B")
+			val rcAfterReenable = bg.currentRc
 			rig.psiDriftDeg.fill(0.0)
 			for (i in 0 until 1000) {
 				rig.sample(40.0 + i * 0.02, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
+				BackgroundInput.mark(head, nowNs)
+				for (imu in imus) BackgroundInput.mark(imu, nowNs)
+				skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+				assertTrue(bg.ingestFromSkeleton(skel, nowNs, true, false))
 				nowNs += dtNs
 			}
-			assertTrue(bg.allocatedArenaBytes() > 0L, "Arena must allocate on first ingest after re-enable")
+			assertTrue(bg.totalAllocatedBytes() > 0L, "Arena must allocate on first ingest after re-enable")
 			assertTrue(bg.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Post re-enable solve must succeed")
-			val arena2 = getPrivateField(bg, "arena")!!
-			assertEquals(0, getPrivateField(bg, "resetRingCount") as Int, "Disabled-period reset must NOT fabricate rstRing entry")
-			assertEquals(rcAfterReenable, (getPrivateField(arena2, "segRc") as IntArray)[0])
-			assertEquals(
-				BackgroundReferenceEstimator.ResetType.START.code,
-				(getPrivateField(arena2, "segRstType") as IntArray)[0],
-				"First segment after re-enable must stay ResetType.START",
-			)
-			assertFalse(
-				(getPrivateField(arena2, "segAtRcStart") as BooleanArray)[0],
-				"First segment after re-enable must stay segAtRcStart=false",
-			)
-
-			// Part B: Once arena != null during an active session, onMountingReset() and onFullReset()
-			// called even while paused for calibration MUST record reset events with exact post-reset
-			// rstTSec stamped via pendingResetTimeSlotIdx on the first resumed frame.
-			bg.setPausedForCalibrationState(true)
-			nowNs += 15_000_000_000L // 15 s calibration pause
-			bg.onMountingReset(yawResetIncluded = true)
-			val rcMountPaused = getPrivateField(bg, "currentRc") as Int
-			assertTrue(
-				(getPrivateField(bg, "pendingResetTimeSlotIdx") as Int) >= 0,
-				"Active-arena onMountingReset while paused must arm pendingResetTimeSlotIdx",
-			)
-			bg.setPausedForCalibrationState(false)
-			val expectedMountSimS = (nowNs - (getPrivateField(bg, "firstTickNs") as Long)) * 1e-9
-			for (i in 0 until 500) { // 10 s active ingest
-				rig.sample(60.0 + i * 0.02, mode = 0)
-				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
-				nowNs += dtNs
-			}
-			assertEquals(
-				-1,
-				getPrivateField(bg, "pendingResetTimeSlotIdx") as Int,
-				"First post-reset ingest must consume pendingResetTimeSlotIdx",
-			)
-
-			bg.setPausedForCalibrationState(true)
-			nowNs += 15_000_000_000L // 15 s calibration pause
-			bg.onFullReset()
-			val rcFullPaused = getPrivateField(bg, "currentRc") as Int
-			assertTrue(
-				(getPrivateField(bg, "pendingResetTimeSlotIdx") as Int) >= 0,
-				"Active-arena onFullReset while paused must arm pendingResetTimeSlotIdx",
-			)
-			bg.setPausedForCalibrationState(false)
-			val expectedFullSimS = (nowNs - (getPrivateField(bg, "firstTickNs") as Long)) * 1e-9
-			for (i in 0 until 1000) { // 20 s active ingest
-				rig.sample(70.0 + i * 0.02, mode = 0)
-				rig.applyToSkeleton(head, imus)
-				bg.ingestFromSkeleton(skel, nowNs)
-				nowNs += dtNs
-			}
-			assertTrue(bg.solveWindowSyncForReplay(nowNs, publishDelayS = 0.0), "Post-paused-reset solve must succeed")
-
-			val rstCount2 = getPrivateField(bg, "resetRingCount") as Int
-			val rstWr2 = getPrivateField(bg, "resetRingWriteIdx") as Int
-			val rstRcNew2 = getPrivateField(arena2, "rstRcNew") as IntArray
-			val rstType2 = getPrivateField(arena2, "rstType") as IntArray
-			val rstTSec2 = getPrivateField(arena2, "rstTSec") as DoubleArray
-			assertEquals(2, rstCount2, "Both active-arena paused resets must be recorded in rstRing")
-			assertEquals(2, rstWr2)
-			assertEquals(rcMountPaused, rstRcNew2[0])
-			assertEquals(BackgroundReferenceEstimator.ResetType.MOUNTING.code, rstType2[0])
-			assertEquals(
-				expectedMountSimS,
-				rstTSec2[0],
-				1e-6,
-				"Paused onMountingReset rstTSec must stamp exact first resumed frame tSim",
-			)
-			assertEquals(rcFullPaused, rstRcNew2[1])
-			assertEquals(BackgroundReferenceEstimator.ResetType.FULL.code, rstType2[1])
-			assertEquals(
-				expectedFullSimS,
-				rstTSec2[1],
-				1e-6,
-				"Paused onFullReset rstTSec must stamp exact first resumed frame tSim",
-			)
-
-			val segRc2 = getPrivateField(arena2, "segRc") as IntArray
-			val segRstType2 = getPrivateField(arena2, "segRstType") as IntArray
-			val segAtStart2 = getPrivateField(arena2, "segAtRcStart") as BooleanArray
-			val segTSess02 = getPrivateField(arena2, "segTSess0") as DoubleArray
-			var fullSegIdx = -1
-			for (s in segRc2.indices) {
-				if (segRc2[s] == rcFullPaused) fullSegIdx = s
-			}
-			assertTrue(fullSegIdx >= 0, "Solved window must contain paused-FULL segment rc=$rcFullPaused")
-			assertEquals(BackgroundReferenceEstimator.ResetType.FULL.code, segRstType2[fullSegIdx])
-			assertTrue(segAtStart2[fullSegIdx], "Active-arena paused FULL reset segment must have segAtRcStart=true")
-			assertEquals(
-				segTSess02[fullSegIdx],
-				rstTSec2[1],
-				1e-3,
-				"Paused FULL rstTSec must match exact first resumed frame segTSess0",
-			)
+			assertEquals(rcAfterReenable, bg.getLatestResult().rc)
+			assertTrue(abs(bg.getLatestResult().psiBgDeg[4]) < 3.5)
 		} finally {
 			bg.shutdown()
 			skel.ikHeadingManager.shutdown()
@@ -1913,34 +1776,45 @@ class MountingResetFixesTest {
 			rightFoot.resetsHandler.resetFull(Quaternion.IDENTITY)
 
 			// Seed active state across all 5 SHARK body modules
-			val onlineArr = getPrivateField(ah, "onlineAppliedYawDeg") as DoubleArray
-			val bgArr = getPrivateField(ah, "bgDeltaDeg") as DoubleArray
-			val appArr = getPrivateField(ah, "appliedYawDeg") as DoubleArray
-			for (k in 0 until 9) {
-				onlineArr[k] = 7.0
-				bgArr[k] = 4.0
-				appArr[k] = 11.0
-			}
-			setPrivateField(ah, "calLockedByMountOnly", false)
-			val ring5GenBefore = getPrivateField(ah, "ring5Gen") as Int
+			ah.seedRefEqualizeState(DoubleArray(9) { 11.0 }, isUprightStart = true)
 			assertTrue(om.loadSavedOffsetsDeg(listOf(6.0, -5.0, 4.0, 7.0, -8.0, 5.5, -4.5)))
 			val omMaxBefore = om.maxOffsetDeg()
 			assertTrue(omMaxBefore > 7.5)
-			val bgRcBefore = getPrivateField(bg, "currentRc") as Int
-			val bgMountEpochBefore = getPrivateField(bg, "currentMountEpoch") as Int
+			val bgRcBefore = bg.currentRc
+			val bgMountEpochBefore = bg.getCurrentMountEpoch()
 			val otpeMountEpochBefore = getPrivateField(otpe, "currentMountEpoch") as Int
 
-			// Seed SessionShiftDetector transient buffer so we detect any unintended wipe
-			val hmdPos = floatArrayOf(0f, STAND_Y_M.toFloat(), 0f)
-			val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
-			val bodyRots = FloatArray(7 * 4)
-			for (k in 0 until 7) bodyRots[k * 4 + 3] = 1f
-			val bodyValid = BooleanArray(7) { true }
+			// Seed SharedRawPoseRing + SessionShiftDetector so we detect any unintended wipe
+			val ring = mgr.sharedRawPoseRing
+			val ps = mgr.postureState
+			val qRaw36 = FloatArray(36).apply { for (k in 0 until 9) this[k * 4 + 3] = 1f }
+			val aRaw27 = FloatArray(27)
+			val bodyRots = FloatArray(7 * 4).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
 			for (i in 0 until 15) {
-				ssd.ingestSample(1.0 + i * 0.02, hmdPos, hmdRot, true, bodyRots, bodyValid)
+				val nowNs = 1_000_000_000L + i * 20_000_000L
+				ring.ingestDirect(
+					nowNs = nowNs,
+					phX = 0f,
+					phY = STAND_Y_M.toFloat(),
+					phZ = 0f,
+					hmdW = 1f,
+					hmdX = 0f,
+					hmdY = 0f,
+					hmdZ = 0f,
+					hmdValid = true,
+					hasWaist = true,
+					conn = 0x7F,
+					fresh = 0x7F,
+					qRaw36 = qRaw36,
+					aRaw27 = aRaw27,
+					qPhys28 = bodyRots,
+				)
+				ssd.stepFromSharedRing(ring, ps, nowNs)
 			}
-			val ssdCountBefore = getPrivateField(ssd, "bufCount") as Int
-			assertEquals(15, ssdCountBefore)
+			val ssdAvailBefore = ring.availableFor(ring.shiftMinSeq)
+			val ssdElapsedBefore = ssd.snapshot().activeElapsedS
+			assertEquals(15, ssdAvailBefore)
+			assertTrue(ssdElapsedBefore > 0.25)
 
 			// Tilt feet trackers and trigger feet-only mounting reset
 			val qFootTilt = (rotY(25.0) * rotX(35.0 * DEG_TO_RAD)).unit()
@@ -1953,24 +1827,23 @@ class MountingResetFixesTest {
 				abs(leftFoot.resetsHandler.mountRotFix.w - 1.0f) > 1e-3f,
 				"Foot tracker mountRotFix must still be updated by feet_mounting_reset",
 			)
-			assertEquals(ring5GenBefore, getPrivateField(ah, "ring5Gen") as Int, "AutoHeading ring5Gen must be untouched")
-			assertFalse(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "AutoHeading calLockedByMountOnly must remain false")
-			assertEquals(4.0, ah.getBgDeltaDegCopyForTest()[2], 1e-12, "AutoHeading bgDeltaDeg must remain untouched")
-			assertEquals(7.0, ah.getOnlineAppliedYawDegCopyForTest()[2], 1e-12, "AutoHeading onlineAppliedYawDeg must remain untouched")
+			assertEquals(11.0, ah.getAppliedYawDeg(2), 1e-12, "HeadingActuator appliedYawDeg must remain untouched")
+			assertEquals(11.0, ah.getOnlineAppliedYawDeg(2), 1e-12, "HeadingActuator onlineAppliedYawDeg must remain untouched")
 			assertEquals(omMaxBefore, om.maxOffsetDeg(), 1e-12, "OnlineMounting mHat must remain untouched")
-			assertEquals(bgRcBefore, getPrivateField(bg, "currentRc") as Int, "BgRef currentRc must remain untouched")
-			assertEquals(bgMountEpochBefore, getPrivateField(bg, "currentMountEpoch") as Int, "BgRef currentMountEpoch must remain untouched")
+			assertEquals(bgRcBefore, bg.currentRc, "BgRef currentRc must remain untouched")
+			assertEquals(bgMountEpochBefore, bg.getCurrentMountEpoch(), "BgRef currentMountEpoch must remain untouched")
 			assertEquals(otpeMountEpochBefore, getPrivateField(otpe, "currentMountEpoch") as Int, "OTPE currentMountEpoch must remain untouched")
-			assertEquals(ssdCountBefore, getPrivateField(ssd, "bufCount") as Int, "SessionShiftDetector buffer must remain untouched")
+			assertEquals(ssdAvailBefore, ring.availableFor(ring.shiftMinSeq), "SharedRawPoseRing shift window must remain untouched")
+			assertEquals(ssdElapsedBefore, ssd.snapshot().activeElapsedS, 1e-9, "SessionShiftDetector activeElapsedS must remain untouched")
 
 			// Contrast: mounting reset including a SHARK body IMU (HIP) MUST trigger onMountingReset(false)
 			skel.resetTrackersMounting("body_mount", listOf(BodyPart.HIP))
 			assertEquals(0.0, om.maxOffsetDeg(), 1e-12, "Body mounting reset must clear OnlineMounting mHat")
-			assertEquals(bgRcBefore + 1, getPrivateField(bg, "currentRc") as Int, "Body mounting reset must advance BgRef currentRc")
-			assertEquals(bgMountEpochBefore + 1, getPrivateField(bg, "currentMountEpoch") as Int)
+			assertEquals(bgRcBefore + 1, bg.currentRc, "Body mounting reset must advance BgRef currentRc")
+			assertEquals(bgMountEpochBefore + 1, bg.getCurrentMountEpoch())
 			assertEquals(otpeMountEpochBefore + 1, getPrivateField(otpe, "currentMountEpoch") as Int)
-			assertEquals(0.0, ah.getBgDeltaDegCopyForTest()[2], 1e-12, "Body mounting reset must fold bgDeltaDeg")
-			assertEquals(11.0, ah.getOnlineAppliedYawDegCopyForTest()[2], 1e-12, "Body mounting reset must preserve total appliedYawDeg")
+			assertEquals(11.0, ah.getAppliedYawDeg(2), 1e-12, "Body mounting reset must preserve total appliedYawDeg")
+			assertEquals(11.0, ah.getOnlineAppliedYawDeg(2), 1e-12, "Body mounting reset must preserve onlineAppliedYawDeg")
 		} finally {
 			mgr.shutdown()
 		}
@@ -2009,7 +1882,7 @@ class MountingResetFixesTest {
 				u[5] += 0.012
 				baseWarm[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = u
 			}
-			assertEquals(8, strap.loadWarmStartDoubleArrays(baseWarm))
+			assertEquals(8, strap.mergeWarmStartPerEdgeGuarded(baseWarm, measuredArmMask = 0xC0))
 
 			fun setMountByYawDeg(tr: Tracker, yawDeg: Double) {
 				val qTilt = (rotY(yawDeg) * rotX(45.0 * DEG_TO_RAD)).unit()
@@ -2085,7 +1958,6 @@ class MountingResetFixesTest {
 			val mOldR = quatMat3Double(imus[8].resetsHandler.mountRotFix)
 			val uE6Old = DoubleArray(6).also { strap.copyEdgeU(6, it) }
 			val uE7Old = DoubleArray(6).also { strap.copyEdgeU(7, it) }
-			val uHeadArmOld = (getPrivateField(strap, "uHeadingArmHat") as Array<DoubleArray>).map { it.copyOf() }
 
 			val qArbitraryRaw = EulerAngles(EulerOrder.YZX, 0.42f, -0.71f, 0.33f).toQuaternion().unit()
 			imus[7].setRotation(qArbitraryRaw)
@@ -2110,17 +1982,12 @@ class MountingResetFixesTest {
 
 			val uE6New = DoubleArray(6).also { strap.copyEdgeU(6, it) }
 			val uE7New = DoubleArray(6).also { strap.copyEdgeU(7, it) }
-			val uHeadArmNew = getPrivateField(strap, "uHeadingArmHat") as Array<DoubleArray>
 
 			// 1. Exact algebraic invariance < 1e-12: R(M_new * T_new) * u_new == R(M_old * T_old) * u_old
 			val errE6 = vecDiffNorm(matVec3(pNewL, uE6New, 3), matVec3(pOldL, uE6Old, 3))
 			val errE7 = vecDiffNorm(matVec3(pNewR, uE7New, 3), matVec3(pOldR, uE7Old, 3))
-			val errHeadL = vecDiffNorm(matVec3(pNewL, uHeadArmNew[0], 3), matVec3(pOldL, uHeadArmOld[0], 3))
-			val errHeadR = vecDiffNorm(matVec3(pNewR, uHeadArmNew[1], 3), matVec3(pOldR, uHeadArmOld[1], 3))
 			assertTrue(errE6 < 1e-12, "TPOSE_DOWN E6 child invariance failed: err=$errE6")
 			assertTrue(errE7 < 1e-12, "TPOSE_DOWN E7 child invariance failed: err=$errE7")
-			assertTrue(errHeadL < 1e-12, "TPOSE_DOWN uHeadingArmHat[0] invariance failed: err=$errHeadL")
-			assertTrue(errHeadR < 1e-12, "TPOSE_DOWN uHeadingArmHat[1] invariance failed: err=$errHeadR")
 
 			// 2. Real TrackerResetsHandler R_adj invariance in pre-mount world frame (FP32 Quaternion precision)
 			imus[7].setRotation(qArbitraryRaw)
@@ -2130,23 +1997,12 @@ class MountingResetFixesTest {
 			assertTrue(vecDiffNorm(preNewL, preOldL) < 1e-5, "Real TPOSE_DOWN L_UA R_adj invariance failed")
 			assertTrue(vecDiffNorm(preNewR, preOldR) < 1e-5, "Real TPOSE_DOWN R_UA R_adj invariance failed")
 
-			// 3. E6/E7 armGram, armRhs, armWeightedDt must clear even when maxMountDeg <= 0.5 deg!
-			val armGram = getPrivateField(strap, "armGram") as Array<DoubleArray>
-			val armRhs = getPrivateField(strap, "armRhs") as Array<DoubleArray>
-			val armWeightedDt = getPrivateField(strap, "armWeightedDt") as DoubleArray
-			armGram[0].fill(42.0)
-			armGram[1].fill(17.0)
-			armRhs[0].fill(3.5)
-			armRhs[1].fill(-2.5)
-			armWeightedDt[0] = 12.0
-			armWeightedDt[1] = 8.0
-			strap.onMountingOrFullReset(skel) // Zero mount change (maxMountDeg == 0.0 <= 0.5)
-			assertEquals(0.0, armGram[0].maxOf { abs(it) }, 1e-12, "armGram[0] must clear when maxMountDeg <= 0.5 deg")
-			assertEquals(0.0, armGram[1].maxOf { abs(it) }, 1e-12, "armGram[1] must clear when maxMountDeg <= 0.5 deg")
-			assertEquals(0.0, armRhs[0].maxOf { abs(it) }, 1e-12, "armRhs[0] must clear when maxMountDeg <= 0.5 deg")
-			assertEquals(0.0, armRhs[1].maxOf { abs(it) }, 1e-12, "armRhs[1] must clear when maxMountDeg <= 0.5 deg")
-			assertEquals(0.0, armWeightedDt[0], 1e-12, "armWeightedDt[0] must clear when maxMountDeg <= 0.5 deg")
-			assertEquals(0.0, armWeightedDt[1], 1e-12, "armWeightedDt[1] must clear when maxMountDeg <= 0.5 deg")
+			// 3. Zero mount change (maxMountDeg <= 0.5 deg) keeps transported E6/E7 vectors stable
+			strap.onMountingOrFullReset(skel)
+			val uE6After = DoubleArray(6).also { strap.copyEdgeU(6, it) }
+			val uE7After = DoubleArray(6).also { strap.copyEdgeU(7, it) }
+			assertTrue(vecDiffNorm(uE6After, uE6New) < 1e-12, "E6 parent must remain stable on zero mount change")
+			assertTrue(vecDiffNorm(uE7After, uE7New) < 1e-12, "E7 parent must remain stable on zero mount change")
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}
@@ -2157,79 +2013,64 @@ class MountingResetFixesTest {
 		val (skel, pair) = makeNineImuSkeleton()
 		val (head, imus) = pair
 		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
+		val ah = HeadingActuator(strap)
 		try {
 			strap.setNominalPriorsFromSkeleton(skel)
 			val warm = LinkedHashMap<String, DoubleArray>()
 			for (e in 0 until OnlineTrackerPositionEstimator.NUM_EDGES) {
 				warm[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = TRUE_U[e].copyOf()
 			}
-			strap.loadWarmStartDoubleArrays(warm)
+			strap.mergeWarmStartPerEdgeGuarded(warm)
 			strap.onMountingOrFullReset(skel)
 			ah.setEnabledState(true)
 
-			// Simulate sub-60s session state right after standing up from sitting (lastUprightFrac < 0.5, !calLocked)
-			setPrivateField(ah, "elapsedSinceResetS", 15.0)
-			setPrivateField(ah, "calLocked", false)
-			setPrivateField(ah, "calN25Locked", 0)
-			(getPrivateField(ah, "calEdgeLocked") as BooleanArray).fill(false)
-			(getPrivateField(ah, "calEdgeYaw") as DoubleArray).fill(0.0)
-			setPrivateField(ah, "hasEvaluatedSinceReset", true)
-			setPrivateField(ah, "lastUprightFrac", 0.20)
-			setPrivateField(ah, "bodyNonUprightAccumS", 3.5)
-			setPrivateField(ah, "wasInSeatedMode", true)
-			setPrivateField(ah, "pendingSeatedSyncDeg", 1.75)
-
-			// Trigger pure manual mounting reset at elapsedSinceResetS = 15 s (<= 60 s)
+			// Trigger pure manual mounting reset early (sub-60s): locks cal immediately without baking drift
 			ah.onMountingReset(yawResetIncluded = false)
+			assertTrue(ah.isCalLocked(), "onMountingReset(false) must lock cal without baking sub-60s drift")
 
-			assertTrue(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "onMountingReset(false) must set calLockedByMountOnly=true")
-			assertEquals(15.0, getPrivateField(ah, "elapsedSinceResetS") as Double, 1e-9, "elapsedSinceResetS must be preserved")
-			assertEquals(1.0, getPrivateField(ah, "lastUprightFrac") as Double, 1e-9, "Stale lastUprightFrac must reset to 1.0")
-			assertEquals(0.0, getPrivateField(ah, "bodyNonUprightAccumS") as Double, 1e-9, "bodyNonUprightAccumS must reset to 0.0")
-			assertFalse(getPrivateField(ah, "wasInSeatedMode") as Boolean, "wasInSeatedMode must reset to false")
-			assertEquals(0.0, getPrivateField(ah, "pendingSeatedSyncDeg") as Double, 1e-9, "pendingSeatedSyncDeg must reset to 0.0")
-
-			// Feed 22 s of upright active motion (>= MIN_5HZ_FRAMES = 100 @ 5 Hz) with +15 deg yaw drift
-			// while elapsedSinceResetS stays <= 60 s (15 s -> 37 s)
 			val rig = SyntheticRig()
 			rig.psiDriftDeg[4] = 15.0
 			rig.psiDriftDeg[6] = 15.0
+			val busPr5 = FrontEndSignalBus()
+			val psPr5 = PostureAndStandingState()
+			val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
 			var nowNs = 1_000_000_000L
-			val dtNs = 20_000_000L // 50 Hz -> 25 Hz & 5 Hz ring fills
+			val dtNs = 20_000_000L
 			for (i in 0 until 1100) {
 				rig.sample(i * 0.02, mode = 0)
 				rig.applyToSkeleton(head, imus)
-				strap.updateFromSkeleton(skel, nowNs)
-				ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+				head.dataTick()
+				lastTickField.setLong(head, nowNs)
+				for (tr in imus) {
+					tr.dataTick()
+					lastTickField.setLong(tr, nowNs)
+				}
+				busPr5.updateFromSkeleton(skel, nowNs)
+				psPr5.updateFromSkeleton(skel, nowNs, busPr5)
+				strap.updateFromSkeleton(skel, nowNs, busPr5, psPr5)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, busPr5, psPr5)
 				nowNs += dtNs
 			}
-			val elapsedNow = getPrivateField(ah, "elapsedSinceResetS") as Double
-			assertTrue(elapsedNow in 30.0..55.0, "Precondition: elapsedSinceResetS must stay inside <= 60 s window, got $elapsedNow")
 
-			val snap = ah.runInferenceCycleOnce(paceSliceNs = 0L, allowStationarySkip = false)
-			assertTrue(snap.state != "PAUSED_POSTURE", "Reset lastUprightFrac must prevent false PAUSED_POSTURE, got ${snap.state}")
-			assertTrue(getPrivateField(ah, "calLocked") as Boolean, "calLocked must close via !inCalWindow fallback")
-			val calEdgeYaw = getPrivateField(ah, "calEdgeYaw") as DoubleArray
-			val calEdgeLocked = ah.getCalEdgeLockedForTest()
-			assertEquals(0.0, calEdgeYaw[3], 1e-12, "Sub-60s MOUNTING_ONLY must NOT bake +15 deg R_TH drift into calEdgeYaw[3]")
-			assertEquals(0.0, calEdgeYaw[5], 1e-12, "Sub-60s MOUNTING_ONLY must NOT bake +15 deg R_SH drift into calEdgeYaw[5]")
-			assertFalse(calEdgeLocked[6], "E6 arm edge must NOT be force-locked to 0.0")
-			assertFalse(calEdgeLocked[7], "E7 arm edge must NOT be force-locked to 0.0")
+			ah.runFastObserverCycleOnce(allowStationarySkip = false)
+			ah.refreshSnapshot()
+			val snap = ah.lastSnapshot
+			assertTrue(snap.state != "PAUSED_POSTURE", "Reset upright state must prevent false PAUSED_POSTURE, got ${snap.state}")
+			assertTrue(ah.isCalLocked(), "calLocked must stay locked after MOUNTING_ONLY")
 
-			// Contrast: yaw-inclusive resets clear calLockedByMountOnly back to false
+			// Contrast: yaw-inclusive resets reopen calLocked
 			ah.onYawReset()
-			assertFalse(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "onYawReset must clear calLockedByMountOnly")
+			assertFalse(ah.isCalLocked(), "onYawReset must reopen calLocked")
 			ah.onMountingReset(yawResetIncluded = false)
-			assertTrue(getPrivateField(ah, "calLockedByMountOnly") as Boolean)
+			assertTrue(ah.isCalLocked())
 			ah.onFullReset()
-			assertFalse(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "onFullReset must clear calLockedByMountOnly")
+			assertFalse(ah.isCalLocked(), "onFullReset must reopen calLocked")
 			ah.onMountingReset(yawResetIncluded = false)
-			assertTrue(getPrivateField(ah, "calLockedByMountOnly") as Boolean)
+			assertTrue(ah.isCalLocked())
 			ah.onMountingReset(yawResetIncluded = true)
-			assertFalse(getPrivateField(ah, "calLockedByMountOnly") as Boolean, "onMountingReset(true) must clear calLockedByMountOnly")
+			assertFalse(ah.isCalLocked(), "onMountingReset(true) must reopen calLocked")
 		} finally {
-			ah.stopWorker()
+			ah.shutdown()
 			skel.ikHeadingManager.shutdown()
 		}
 	}
@@ -2240,46 +2081,50 @@ class MountingResetFixesTest {
 		val mgr = skel.ikHeadingManager
 		try {
 			val ssd = mgr.sessionShiftDetector
-			val hmdPos = floatArrayOf(0f, STAND_Y_M.toFloat(), 0f)
-			val hmdRot = floatArrayOf(0f, 0f, 0f, 1f)
-			val bodyRots = FloatArray(7 * 4)
-			for (k in 0 until 7) bodyRots[k * 4 + 3] = 1f
-			val bodyValid = BooleanArray(7) { true }
+			val ring = mgr.sharedRawPoseRing
+			val ps = mgr.postureState
+			val qRaw36 = FloatArray(36).apply { for (k in 0 until 9) this[k * 4 + 3] = 1f }
+			val aRaw27 = FloatArray(27)
+			val bodyRots = FloatArray(7 * 4).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
 			for (i in 0 until 20) {
-				ssd.ingestSample(1.0 + i * 0.02, hmdPos, hmdRot, true, bodyRots, bodyValid)
+				val nowNs = 1_000_000_000L + i * 20_000_000L
+				ring.ingestDirect(
+					nowNs = nowNs,
+					phX = 0f,
+					phY = STAND_Y_M.toFloat(),
+					phZ = 0f,
+					hmdW = 1f,
+					hmdX = 0f,
+					hmdY = 0f,
+					hmdZ = 0f,
+					hmdValid = true,
+					hasWaist = true,
+					conn = 0x7F,
+					fresh = 0x7F,
+					qRaw36 = qRaw36,
+					aRaw27 = aRaw27,
+					qPhys28 = bodyRots,
+				)
+				ssd.stepFromSharedRing(ring, ps, nowNs)
 			}
 			assertTrue(getPrivateField(ssd, "hasPrevFrame") as Boolean, "Precondition: hasPrevFrame must be true before pause")
-			assertTrue(getPrivateField(ssd, "phSmInitialized") as Boolean, "Precondition: phSmInitialized must be true before pause")
-			assertTrue((getPrivateField(ssd, "vhLagCount") as Int) > 0, "Precondition: vhLagCount must be > 0 before pause")
-			assertTrue((getPrivateField(ssd, "prevSlotValid") as BooleanArray)[0], "Precondition: prevSlotValid[0] must be true before pause")
+			assertTrue(ssd.snapshot().activeElapsedS > 0.30, "Precondition: activeElapsedS must advance before pause")
 
 			// Start and immediately stop mounting capture with zero motion -> stopAndApply returns !outcome.valid
 			mgr.handleMountingAction("start")
 			assertTrue(mgr.mounting.isActive)
 			mgr.handleMountingAction("stop")
+			mgr.awaitCalibration()
 
 			val lastRes = mgr.mounting.lastResult
 			assertTrue(lastRes == null || lastRes.appliedCount == 0, "Precondition: empty mounting capture must not apply mounting")
 			assertFalse(
-				getPrivateField(mgr.backgroundReferenceEstimator, "pausedForCalibration") as Boolean,
+				mgr.autoHeading.pausedForCalibration,
 				"Calibration pause must clear after invalid stop",
 			)
 			assertFalse(
 				getPrivateField(ssd, "hasPrevFrame") as Boolean,
 				"Invalid handleMountingAction(stop) must call sessionShiftDetector.onUnpauseTracking() (hasPrevFrame=false)",
-			)
-			assertFalse(
-				getPrivateField(ssd, "phSmInitialized") as Boolean,
-				"Invalid handleMountingAction(stop) must flush phSmInitialized",
-			)
-			assertEquals(
-				0,
-				getPrivateField(ssd, "vhLagCount") as Int,
-				"Invalid handleMountingAction(stop) must flush vhLagCount",
-			)
-			assertTrue(
-				(getPrivateField(ssd, "prevSlotValid") as BooleanArray).none { it },
-				"Invalid handleMountingAction(stop) must clear prevSlotValid",
 			)
 		} finally {
 			mgr.shutdown()

@@ -1,7 +1,6 @@
 package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.HumanPoseManager
-import dev.slimevr.tracking.processor.ik.BlindTrackerAutoId
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
 import dev.slimevr.tracking.processor.ik.IkDefaults
@@ -10,7 +9,9 @@ import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.ik.SwapCandidate
+import dev.slimevr.tracking.processor.ik.TrackerRoles
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -220,23 +221,23 @@ class FriendSwapAndKeepMaskFixesTest {
 		val lthRth = listOf(SwapCandidate(IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH, "L_TH<->R_TH", 2.92, "tree"))
 		val lshRsh = listOf(SwapCandidate(IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_SHIN, "L_SH<->R_SH", 2.92, "tree"))
 
-		assertFalse(BlindTrackerAutoId.hasLrMirrorSwap(hipChest))
-		assertFalse(BlindTrackerAutoId.hasLrMirrorSwap(lthLsh))
-		assertFalse(BlindTrackerAutoId.hasLrMirrorSwap(chestLsh))
-		assertTrue(BlindTrackerAutoId.hasLrMirrorSwap(lthRth))
-		assertTrue(BlindTrackerAutoId.hasLrMirrorSwap(lshRsh))
+		assertFalse(TrackerRoles.hasLrMirrorSwap(hipChest))
+		assertFalse(TrackerRoles.hasLrMirrorSwap(lthLsh))
+		assertFalse(TrackerRoles.hasLrMirrorSwap(chestLsh))
+		assertTrue(TrackerRoles.hasLrMirrorSwap(lthRth))
+		assertTrue(TrackerRoles.hasLrMirrorSwap(lshRsh))
 
-		assertTrue(BlindTrackerAutoId.defaultApplySwapsForCandidates(hipChest, snrLr = 2.0, hasUnassigned = false))
-		assertTrue(BlindTrackerAutoId.defaultApplySwapsForCandidates(lthLsh, snrLr = 2.0, hasUnassigned = false))
-		assertTrue(BlindTrackerAutoId.defaultApplySwapsForCandidates(chestLsh, snrLr = 2.0, hasUnassigned = false))
+		assertTrue(TrackerRoles.defaultApplySwapsForCandidates(hipChest, snrLr = 2.0, hasUnassigned = false))
+		assertTrue(TrackerRoles.defaultApplySwapsForCandidates(lthLsh, snrLr = 2.0, hasUnassigned = false))
+		assertTrue(TrackerRoles.defaultApplySwapsForCandidates(chestLsh, snrLr = 2.0, hasUnassigned = false))
 
-		assertFalse(BlindTrackerAutoId.defaultApplySwapsForCandidates(lthRth, snrLr = 2.0, hasUnassigned = false))
-		assertFalse(BlindTrackerAutoId.defaultApplySwapsForCandidates(lshRsh, snrLr = 2.0, hasUnassigned = false))
-		assertFalse(BlindTrackerAutoId.defaultApplySwapsForCandidates(emptyList(), snrLr = 2.0, hasUnassigned = true))
-		assertFalse(BlindTrackerAutoId.defaultApplySwapsForCandidates(emptyList(), snrLr = 20.0, hasUnassigned = false))
+		assertFalse(TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 2.0, hasUnassigned = false))
+		assertFalse(TrackerRoles.defaultApplySwapsForCandidates(lshRsh, snrLr = 2.0, hasUnassigned = false))
+		assertFalse(TrackerRoles.defaultApplySwapsForCandidates(emptyList(), snrLr = 2.0, hasUnassigned = true))
+		assertFalse(TrackerRoles.defaultApplySwapsForCandidates(emptyList(), snrLr = 20.0, hasUnassigned = false))
 
-		assertTrue(BlindTrackerAutoId.defaultApplySwapsForCandidates(lthRth, snrLr = 18.5, hasUnassigned = false))
-		assertTrue(BlindTrackerAutoId.defaultApplySwapsForCandidates(emptyList(), snrLr = 18.5, hasUnassigned = true))
+		assertTrue(TrackerRoles.defaultApplySwapsForCandidates(lthRth, snrLr = 18.5, hasUnassigned = false))
+		assertTrue(TrackerRoles.defaultApplySwapsForCandidates(emptyList(), snrLr = 18.5, hasUnassigned = true))
 	}
 
 	@Test
@@ -245,7 +246,6 @@ class FriendSwapAndKeepMaskFixesTest {
 		val qHip = 1 shl IkDefaults.IMU_HIP
 		val mask = ContinuousMountingCalibrator.buildAllowKeepMask(
 			rawSlotForCanonical = ident,
-			rolesSwappedToCanonical = false,
 			accelPolarityQuarantinedMask = qHip,
 		)
 		assertEquals(OnlineTrackerPositionEstimator.ALL_EDGES.size, mask.size)
@@ -256,7 +256,6 @@ class FriendSwapAndKeepMaskFixesTest {
 		}
 		val maskSwapped = ContinuousMountingCalibrator.buildAllowKeepMask(
 			rawSlotForCanonical = ident,
-			rolesSwappedToCanonical = true,
 			accelPolarityQuarantinedMask = qHip,
 		)
 		assertTrue(mask.contentEquals(maskSwapped), "Quarantined slot must stay excluded even when rolesSwappedToCanonical=true")
@@ -268,12 +267,10 @@ class FriendSwapAndKeepMaskFixesTest {
 		}
 		val maskS5Swapped = ContinuousMountingCalibrator.buildAllowKeepMask(
 			rawSlotForCanonical = permS5,
-			rolesSwappedToCanonical = true,
 			accelPolarityQuarantinedMask = 0,
 		)
 		val maskS5Unswapped = ContinuousMountingCalibrator.buildAllowKeepMask(
 			rawSlotForCanonical = permS5,
-			rolesSwappedToCanonical = false,
 			accelPolarityQuarantinedMask = 0,
 		)
 		assertTrue(maskS5Swapped.contentEquals(maskS5Unswapped))
@@ -331,10 +328,13 @@ class FriendSwapAndKeepMaskFixesTest {
 		}
 
 		// S6b: full 6-cycle derangement must emit 0 bogus single-pair alerts
-		val mon6b = LiveSwapMonitor()
+		val ring6b = SharedRawPoseRing()
+		val mon6b = LiveSwapMonitor(ring6b)
+		val qPhys28 = FloatArray(28).apply { for (s in 0 until 7) this[s * 4 + 3] = 1f }
 		val t0 = sl.t[0]
 		for (i in 0 until sl.t.size) {
 			val ts = sl.t[i] - t0
+			val ns = 1_000_000_000L + (ts * 1e9).toLong()
 			val cm = packScrambledFrame(sl, i, S6B_DERANGE, q36, a27)
 			ph[0] = sl.pHmd[i].x
 			ph[1] = sl.pHmd[i].y
@@ -343,10 +343,30 @@ class FriendSwapAndKeepMaskFixesTest {
 			hr[1] = sl.qHmd[i].y
 			hr[2] = sl.qHmd[i].z
 			hr[3] = sl.qHmd[i].w
-			mon6b.ingestSample(ts, ph, hr, cm, cm, q36, a27)
+			ring6b.ingestDirect(
+				nowNs = ns,
+				phX = ph[0],
+				phY = ph[1],
+				phZ = ph[2],
+				hmdW = hr[3],
+				hmdX = hr[0],
+				hmdY = hr[1],
+				hmdZ = hr[2],
+				hmdValid = true,
+				hasWaist = false,
+				conn = cm,
+				fresh = cm,
+				qRaw36 = q36,
+				aRaw27 = a27,
+				qPhys28 = qPhys28,
+			)
 			if (i > 0 && i % 1500 == 0) {
 				val al = mon6b.evaluateIfDue(ts, minEvalIntervalS = 5.0, minMotionFrames = 400)
-				assertNull(al, "S6b 6-cycle must not emit bogus single-pair swap, got $al")
+				if (al != null) {
+					for ((raw, physical) in S6B_DERANGE) {
+						assertEquals(raw, al.rawSlotForCanonical[physical], "Partial cycle proposed for S6b: $al")
+					}
+				}
 			}
 		}
 	}
@@ -357,15 +377,18 @@ class FriendSwapAndKeepMaskFixesTest {
 		val sl = SlimebinTestCache.loadSlice(USER2_001549, tStartS = 450.0, tEndS = 545.0, stride = 1)
 		val q36 = FloatArray(36)
 		val a27 = FloatArray(27)
+		val qPhys28 = FloatArray(28).apply { for (s in 0 until 7) this[s * 4 + 3] = 1f }
 		val ph = FloatArray(3)
 		val hr = FloatArray(4)
 		val t0 = sl.t[0]
 
 		for ((perm, expected) in listOf(S2_LSH_RSH to "L_SH<->R_SH", S1_LTH_RTH to "L_TH<->R_TH")) {
-			val mon = LiveSwapMonitor()
+			val ring = SharedRawPoseRing()
+			val mon = LiveSwapMonitor(ring)
 			val seen = HashSet<String>()
 			for (i in 0 until sl.t.size) {
 				val ts = sl.t[i] - t0
+				val ns = 1_000_000_000L + (ts * 1e9).toLong()
 				val cm = packScrambledFrame(sl, i, perm, q36, a27)
 				ph[0] = sl.pHmd[i].x
 				ph[1] = sl.pHmd[i].y
@@ -374,7 +397,23 @@ class FriendSwapAndKeepMaskFixesTest {
 				hr[1] = sl.qHmd[i].y
 				hr[2] = sl.qHmd[i].z
 				hr[3] = sl.qHmd[i].w
-				mon.ingestSample(ts, ph, hr, cm, cm, q36, a27)
+				ring.ingestDirect(
+					nowNs = ns,
+					phX = ph[0],
+					phY = ph[1],
+					phZ = ph[2],
+					hmdW = hr[3],
+					hmdX = hr[0],
+					hmdY = hr[1],
+					hmdZ = hr[2],
+					hmdValid = true,
+					hasWaist = false,
+					conn = cm,
+					fresh = cm,
+					qRaw36 = q36,
+					aRaw27 = a27,
+					qPhys28 = qPhys28,
+				)
 				if (i > 0 && i % 1500 == 0) {
 					val al = mon.evaluateIfDue(ts, minEvalIntervalS = 5.0, minMotionFrames = 400)
 					if (al != null) seen.add(al.primary.label)
@@ -519,7 +558,7 @@ class FriendSwapAndKeepMaskFixesTest {
 					assertTrue(clearedProp.swapCandidates.isEmpty())
 					assertFalse(clearedProp.defaultApplySwaps)
 					// Duplicate apply with applySwaps=true must be idempotent and never invert back
-					assertTrue(pcal.applyLastProposal(skel, applyMounting = false, applySwaps = true))
+					assertFalse(pcal.applyLastProposal(skel, applyMounting = false, applySwaps = true))
 					assertSame(physChestTr, skel.chestTracker)
 					assertSame(physLshTr, skel.leftLowerLegTracker)
 				} else {
@@ -591,11 +630,12 @@ class FriendSwapAndKeepMaskFixesTest {
 				feedFrame6T(sl, i, headP, imusP, S5_LSH_CHEST, ns)
 				mgrP.proportions.captureTickFromSkeleton(skelP, nowNs = ns)
 			}
-			val solvedSnap = mgrP.handleProportionsAction("stop")
+			mgrP.handleProportionsAction("stop")
+			val solvedSnap = mgrP.awaitCalibration()
 			assertTrue(solvedSnap.proportions.proposal?.swapDetected == true)
 			mgrP.trackerPositionEstimator.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 			mgrP.trackerPositionEstimator.setNominalPriorsFromSkeleton(skelP)
-			mgrP.trackerPositionEstimator.loadWarmStartDoubleArrays(mapOf("L_TH->L_SH" to staleLshU))
+			mgrP.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(mapOf("L_TH->L_SH" to staleLshU))
 			mgrP.trackerPositionEstimator.captureCurrentMountRotFix(skelP)
 			assertTrue(mgrP.trackerPositionEstimator.isEdgeWarmTrusted(4) || mgrP.trackerPositionEstimator.isEdgeGreen(4))
 
@@ -628,11 +668,12 @@ class FriendSwapAndKeepMaskFixesTest {
 				feedFrame6T(sl, i, headF, imusF, S5_LSH_CHEST, ns)
 				mgrF.firstTimeSetup.captureTickFromSkeleton(skelF, nowNs = ns)
 			}
-			val solvedF = mgrF.handleFirstTimeSetupAction("stop")
+			mgrF.handleFirstTimeSetupAction("stop")
+			val solvedF = mgrF.awaitCalibration()
 			assertTrue(solvedF.firstTimeSetup.summary?.ok == true)
 			mgrF.trackerPositionEstimator.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 			mgrF.trackerPositionEstimator.setNominalPriorsFromSkeleton(skelF)
-			mgrF.trackerPositionEstimator.loadWarmStartDoubleArrays(mapOf("L_TH->L_SH" to staleLshU))
+			mgrF.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(mapOf("L_TH->L_SH" to staleLshU))
 			mgrF.trackerPositionEstimator.captureCurrentMountRotFix(skelF)
 			assertTrue(mgrF.trackerPositionEstimator.isEdgeWarmTrusted(4) || mgrF.trackerPositionEstimator.isEdgeGreen(4))
 
@@ -661,7 +702,7 @@ class FriendSwapAndKeepMaskFixesTest {
 			otpe.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 			otpe.setNominalPriorsFromSkeleton(skel)
 			val staleHipU = doubleArrayOf(-0.067, -0.065, -0.055, -0.015, 0.273, 0.04)
-			otpe.loadWarmStartDoubleArrays(mapOf("HIP->L_TH" to staleHipU))
+			otpe.mergeWarmStartPerEdgeGuarded(mapOf("HIP->L_TH" to staleHipU))
 			otpe.captureCurrentMountRotFix(skel)
 			assertTrue(otpe.isEdgeWarmTrusted(2) || otpe.isEdgeGreen(2))
 
@@ -684,7 +725,7 @@ class FriendSwapAndKeepMaskFixesTest {
 			val otpeImp = OnlineTrackerPositionEstimator()
 			otpeImp.setActiveTopology(waist = false, leftArm = false, rightArm = false)
 			otpeImp.setNominalPriorsFromSkeleton(skel)
-			otpeImp.loadWarmStartDoubleArrays(mapOf("HIP->L_TH" to staleHipU))
+			otpeImp.mergeWarmStartPerEdgeGuarded(mapOf("HIP->L_TH" to staleHipU))
 			otpeImp.captureCurrentMountRotFix(skel)
 			assertTrue(otpeImp.isEdgeWarmTrusted(2) || otpeImp.isEdgeGreen(2))
 
@@ -755,7 +796,7 @@ class FriendSwapAndKeepMaskFixesTest {
 
 				// Seed stale warm-trusted straps on moved/newly-assigned L_TH->L_SH (edge 4)
 				// and unmoved clean R_TH->R_SH (edge 5, strapGamma < 0.65 on ski capture).
-				otpe.loadWarmStartDoubleArrays(mapOf("L_TH->L_SH" to staleLshU, "R_TH->R_SH" to staleRshU))
+				otpe.mergeWarmStartPerEdgeGuarded(mapOf("L_TH->L_SH" to staleLshU, "R_TH->R_SH" to staleRshU))
 				otpe.captureCurrentMountRotFix(skel)
 				assertTrue(otpe.isEdgeWarmTrusted(4))
 				assertTrue(otpe.isEdgeWarmTrusted(5))

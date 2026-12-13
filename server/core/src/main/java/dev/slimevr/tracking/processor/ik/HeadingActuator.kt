@@ -1,0 +1,1133 @@
+package dev.slimevr.tracking.processor.ik
+
+import dev.slimevr.tracking.processor.Bone
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.BackgroundReferenceResult
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_BRIDGED
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_OBSERVED
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_UNOBSERVABLE
+import dev.slimevr.tracking.processor.ik.BodyHeading.Companion.ramp
+import dev.slimevr.tracking.processor.ik.IkDefaults.DEG_TO_RAD
+import dev.slimevr.tracking.processor.ik.IkDefaults.MAX_SLEW_DEG_PER_S
+import dev.slimevr.tracking.processor.ik.IkDefaults.MIN_EDGE_INFO
+import dev.slimevr.tracking.processor.ik.IkDefaults.RAD_TO_DEG
+import dev.slimevr.tracking.processor.ik.IkMath.sq
+import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
+import dev.slimevr.tracking.processor.ik.Svf4FastObserver.Result
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
+import io.github.axisangles.ktmath.Quaternion
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * The pose thread owns two trajectories. Online mounting reads the causal
+ * trajectory only. The skeleton reads the displayed trajectory only.
+ * A completed worker observation is consumed once before either can move.
+ */
+class HeadingActuator @JvmOverloads constructor(
+	private val strapEstimator: OnlineTrackerPositionEstimator,
+	val yawGaugeLedger: YawGaugeLedger? = null,
+	seatedDriftEstimator: SeatedLyingDriftEstimator? = null,
+	backgroundRef: BackgroundReferenceEstimator? = null,
+) {
+	data class HeadingSnapshot(
+		val enabled: Boolean,
+		val active: Boolean,
+		val state: String,
+		val uprightFrac: Double,
+		val svfBandOk: Boolean,
+		val bufferFillSec: Double,
+		val lastInferMs: Double,
+		val maxAppliedDeg: Double,
+		val appliedYawDeg: DoubleArray,
+		val targetSafeDeg: DoubleArray,
+		val svfObsDeg: DoubleArray,
+		val standingHmdY: Double,
+	)
+
+	companion object {
+		const val CAL_WINDOW_MAX_S = 60.0
+		const val SVF_DISPATCH_INTERVAL_NS = 3_500_000_000L
+		private const val GAZE_DEBOUNCE_S = 0.40
+		private const val GAZE_THRESH_DEG = 18.0
+		private const val FAST_LIFETIME_NS = SVF_DISPATCH_INTERVAL_NS + 400_000_000L
+		private const val CONTROL_NOISE_SQ = 0.70 * 0.70
+		private const val LIVE_CAP = 1.0 / (6.0 * DEG_TO_RAD * 6.0 * DEG_TO_RAD)
+		private const val LIVE_FLOOR = 1.0 / (15.0 * DEG_TO_RAD * 15.0 * DEG_TO_RAD)
+
+		private fun boundedStep(current: Double, error: Double, gain: Double, limit: Double): Double {
+			if (error == 0.0 || !(error + gain + limit).isFinite() || limit <= 0.0) return current
+			return wrapDeg(current + (gain * error).coerceIn(-limit, limit))
+		}
+
+		/** A sign change through the +/-180 cut is not a reduction through zero. */
+		private fun reducing(hold: Double, step: Double) = hold * step < 0.0
+
+		// Shape the noisy acquisition first. Check the actual proposed path,
+		// including supported sign crossings, against the state that would move.
+		internal fun fastTarget(hold: Double, observed: Double, support: Double, unwind: Double, strong: Double): Double {
+			if (!(observed + support + unwind + strong).isFinite() || support <= 0.0) return hold
+			val magnitude = abs(observed)
+			val low = ((magnitude - 3.2) / 4.5).coerceIn(0.0, 1.0)
+			val small = (magnitude - 2.4 * (1.0 - 0.5 * low)) * low
+			val base = small + ramp(13.5, 20.5, magnitude) * (magnitude - small)
+			val shaped = base + strong * (magnitude * ramp(3.0, 6.0, magnitude) - base)
+			val step = wrapDeg((if (observed >= 0.0) shaped else -shaped) - hold)
+			if (!reducing(hold, step)) return wrapDeg(hold + support * step)
+			val confidence = support * unwind
+			if (confidence <= 0.0) return hold
+			return wrapDeg(hold + step * confidence / (confidence + 0.20))
+		}
+
+		private fun fastStep(hold: Double, target: Double, boost: Double, dt: Double): Double {
+			val error = wrapDeg(target - hold)
+			val speed = MAX_SLEW_DEG_PER_S + boost * ramp(8.0, 15.0, abs(error)) * ramp(10.0, 15.0, abs(target))
+			return boundedStep(hold, error, IkDefaults.MHE_GAIN * dt, speed * dt)
+		}
+
+		private fun projectedYaw(matrix: DoubleArray, offset: Int): Double {
+			val x = matrix[offset + 2]
+			val z = matrix[offset + 8]
+			return if (x * x + z * z >= 0.03) atan2(x, z) * RAD_TO_DEG else Double.NaN
+		}
+	}
+
+	private val fast = Svf4FastObserver()
+	private val seated = seatedDriftEstimator ?: SeatedLyingDriftEstimator()
+	private val bg = backgroundRef
+	private val applied = DoubleArray(9)
+	private val target = DoubleArray(9)
+	private val online = DoubleArray(7)
+	private val onlineTarget = DoubleArray(7)
+	private var observation: Result? = null
+	private var displayFastMask = 0
+	private val fastTarget = DoubleArray(7)
+	private var usableMask = 0
+	private var roomMask = 0
+	private var hasWaist = true
+	private var optical = 0
+	private var offHead = false
+	private var upright = false
+	private var lastStandingY = 1.60
+	private var lastNs = 0L
+	private var pendingTick = false
+	private var inSeat = false
+	private var tiltDuration = 0.0
+	private var seatedEnabled = true
+	private var relativeGaze = Double.NaN
+	private var onlineGlance = 0.0
+	private var displayGlance = 0.0
+	var calibratedMountingMode = false
+		private set
+	private var bgApplied = 0L
+
+	@Volatile
+	var enabled = true
+		private set
+
+	@Volatile
+	var pausedForCalibration = false
+		private set
+
+	@Volatile
+	var pausedForTracking = false
+		private set
+
+	@Volatile
+	var currentRc = 0
+		private set
+
+	@Volatile
+	private var stabilizing = false
+
+	var hasLeftArm = true
+		private set
+	var hasRightArm = true
+		private set
+
+	// Body information prediction and servo scratch.
+	private val compensation = DoubleArray(7)
+	private val strength = DoubleArray(9)
+	private val strapWeight = DoubleArray(7)
+	private val q = DoubleArray(7)
+	private val liveMean = DoubleArray(7)
+	private val liveWeight = DoubleArray(7)
+	private val agreement = DoubleArray(7)
+	private val residual = DoubleArray(7)
+	private val rhs = DoubleArray(7)
+	private val delta = DoubleArray(7)
+	private val fused = DoubleArray(7)
+	private val matrix = DoubleArray(49)
+	private val predicted = DoubleArray(49)
+	private val work = DoubleArray(49)
+	private val chol = DoubleArray(49)
+	private val y = DoubleArray(49)
+	private var fusionMask = 0
+	private var previousAllowed = 0
+	private var previousSolve = -1L
+	private var previousFast = -1L
+	private var previousRevision = -1L
+	private var refreshAt = 0.0
+	private var invalidThrough = -1L
+	private var newestSolve = -1L
+	private var countedSolve = -1L
+
+	// Only the current optical publication owns an angle. Remember which
+	// evidence we have seen, and whether we actually used an anchor.
+	private class Arm {
+		var acquired = false
+		var evidence = Double.NEGATIVE_INFINITY
+		var acceleration = 0.0
+		private var sequence = -1L
+		private var active = false
+
+		fun reset(retainAcquisition: Boolean = false) {
+			if (!retainAcquisition) {
+				acquired = false
+				evidence = Double.NEGATIVE_INFINITY
+			}
+			sequence = -1L
+			active = false
+		}
+
+		fun accepts(side: Int, r: BackgroundReferenceResult?, now: Double): Boolean {
+			if (r == null) {
+				active = false
+				return false
+			}
+			if (sequence == r.solveSeq) return active
+			sequence = r.solveSeq
+			val bit = 1 shl side
+			val k = 7 + side
+			val source = r.armEvidenceSec[side]
+			val precision = r.armDiagPrec[side]
+			active = r.armCtrlActiveMask and bit != 0 &&
+				r.armGuardHeldMask and bit == 0 &&
+				(r.obsState[k] == OBS_OBSERVED || r.obsState[k] == OBS_BRIDGED) &&
+				precision.isFinite() &&
+				precision > 0.0 &&
+				r.psiBgDeg[k].isFinite() &&
+				r.sigmaBgDeg[k] >= 0.0 &&
+				r.sigmaBgDeg[k] <= 15.0 &&
+				source >= 0.0 &&
+				source > evidence &&
+				source <= r.windowEndTSec &&
+				source <= now
+			if (active) evidence = source
+			return active
+		}
+	}
+
+	private val arms = Array(2) { Arm() }
+	private val yawRad = FloatArray(9)
+	private val yawW = FloatArray(9) { 1f }
+	private val yawY = FloatArray(9)
+	private val downstreamW = FloatArray(7)
+	private val downstreamY = FloatArray(7)
+	private var rotated = 0
+
+	@Volatile
+	var lastSnapshot = buildSnapshot()
+		private set
+
+	fun isApplyingLive() = enabled && !pausedForCalibration
+
+	// Assignment defines the supported rig. A packet loss cannot turn unrelated legs off.
+	fun isOperational(skeleton: HumanSkeleton): Boolean {
+		if (!isApplyingLive()) return false
+		val head = IkDefaults.liveTracker(skeleton.headTracker) ?: return false
+		if (!head.hasPosition || !head.hasRotation) return false
+		val pelvis = skeleton.hipTracker ?: skeleton.waistTracker ?: return false
+		val chest = skeleton.chestTracker ?: skeleton.upperChestTracker ?: return false
+		val lt = skeleton.leftUpperLegTracker ?: return false
+		val rt = skeleton.rightUpperLegTracker ?: return false
+		val ls = skeleton.leftLowerLegTracker ?: return false
+		val rs = skeleton.rightLowerLegTracker ?: return false
+		return !(
+			IkDefaults.isExternal6DofOptical(pelvis) &&
+				IkDefaults.isExternal6DofOptical(chest) &&
+				IkDefaults.isExternal6DofOptical(lt) &&
+				IkDefaults.isExternal6DofOptical(rt) &&
+				IkDefaults.isExternal6DofOptical(ls) &&
+				IkDefaults.isExternal6DofOptical(rs)
+			)
+	}
+
+	fun isCalLocked() = isApplyingLive() && fast.locked
+
+	fun isSvfBandOk() = isApplyingLive() && !offHead && observation?.motion == true
+
+	fun isSidewaysGaze() = isApplyingLive() && onlineGlance > 0.0
+
+	fun isPausedPosture() = !isApplyingLive() || pausedForTracking || fast.seated || inSeat
+
+	fun isInSeatedMode() = inSeat
+
+	fun getSvfObsDeg(slot: Int): Double {
+		val result = observation ?: return 0.0
+		return if (slot in 0..6 && roomMask and (1 shl slot) != 0) result.angle[slot] else 0.0
+	}
+
+	fun getSvfNodeInfo(slot: Int): Double {
+		val result = observation ?: return 0.0
+		return if (slot in 0..6 && roomMask and (1 shl slot) != 0) result.info[slot] else 0.0
+	}
+
+	fun getSvfUpdates() = fast.updates
+
+	fun getBgSolvesApplied() = bgApplied
+
+	fun getMeanEdgeR() = observation?.meanR ?: 0.0
+
+	fun getAppliedYawDeg(slot: Int) = if (isApplyingLive() && slot in 0..8) applied[slot] else 0.0
+
+	fun getAppliedYawRad(slot: Int) = if (isApplyingLive() && slot in 0..8) yawRad[slot].toDouble() else 0.0
+
+	fun getOnlineAppliedYawDeg(slot: Int) = if (isApplyingLive() && slot in 0..6) online[slot] else 0.0
+
+	fun getAppliedYawDegCopy(out9: DoubleArray) = System.arraycopy(applied, 0, out9, 0, min(9, out9.size))
+
+	fun getOnlineAppliedYawDegCopy(out9: DoubleArray) {
+		val n = min(7, out9.size)
+		System.arraycopy(online, 0, out9, 0, n)
+		out9.fill(0.0, n, out9.size)
+	}
+
+	fun getTargetYawDegCopy(out9: DoubleArray) = System.arraycopy(target, 0, out9, 0, min(9, out9.size))
+
+	fun copyHighConfSlewFlags(out7: BooleanArray) {
+		val result = observation
+		for (k in out7.indices) out7[k] = k < 7 && result != null && result.boost[k] > 0.0
+	}
+
+	// Reset commands separately from angles. A mount-only change never trains
+	// the online state from the displayed one.
+	private fun forgetCommands(retainAcquisition: Boolean = false) {
+		observation = null
+		displayFastMask = 0
+		roomMask = 0
+		fusionMask = 0
+		previousAllowed = 0
+		previousSolve = -1L
+		invalidThrough = max(invalidThrough, newestSolve)
+		pendingTick = false
+		online.copyInto(onlineTarget)
+		applied.copyInto(target)
+		for (arm in arms) arm.reset(retainAcquisition)
+	}
+
+	private fun interrupt() {
+		forgetCommands()
+		fast.flush()
+		onlineGlance = 0.0
+		displayGlance = 0.0
+		lastNs = 0L
+		upright = false
+		inSeat = false
+		tiltDuration = 0.0
+	}
+
+	@Synchronized
+	fun setCalibratedMountingMode(value: Boolean) {
+		if (calibratedMountingMode == value) return
+		calibratedMountingMode = value
+		forgetCommands()
+		fast.flush(reset = true, fixed = calibratedMountingMode)
+	}
+
+	fun setSeatedDriftEnabledState(enable: Boolean) {
+		seatedEnabled = enable
+		seated.enabled = enabled && enable
+		if (!enable) inSeat = false
+	}
+
+	@Synchronized
+	fun setEnabledState(enable: Boolean) {
+		seated.enabled = enable && seatedEnabled
+		if (enabled == enable) return
+		enabled = enable
+		if (!enable) {
+			seated.onFullReset()
+			bg?.clearAppliedArmState()
+		}
+		reset(clearYaw = true, fixed = calibratedMountingMode)
+	}
+
+	@Synchronized
+	fun setPausedForCalibrationState(paused: Boolean) {
+		if (pausedForCalibration == paused) return
+		pausedForCalibration = paused
+		seated.setPausedForCalibration(paused)
+		interrupt()
+		refreshSnapshot()
+	}
+
+	@Synchronized
+	fun onPauseTrackingChanged(paused: Boolean) {
+		if (pausedForTracking == paused) return
+		pausedForTracking = paused
+		if (paused) seated.setPausedForTracking(true) else seated.onUnpauseTracking()
+		interrupt()
+		refreshSnapshot()
+	}
+
+	@Synchronized
+	fun onHmdStabilizing(isStabilizing: Boolean) {
+		if (stabilizing == isStabilizing) return
+		stabilizing = isStabilizing
+		interrupt()
+	}
+
+	@Synchronized
+	fun onHmdRecenterShift() {
+		interrupt()
+		seated.onRecenterShift()
+	}
+
+	// Clearing learned state or opening a stream changes the generation,
+	// but only a real alignment can establish a reset-relative baseline.
+	@JvmOverloads
+	@Synchronized
+	fun onFullReset(headingAligned: Boolean = true) {
+		currentRc++
+		seated.onFullReset()
+		reset(clearYaw = true, fixed = calibratedMountingMode || !headingAligned)
+	}
+
+	@Synchronized
+	fun onYawReset() {
+		currentRc++
+		seated.onYawReset()
+		reset(clearYaw = true, fixed = calibratedMountingMode)
+	}
+
+	@JvmOverloads
+	@Synchronized
+	fun onMountingReset(yawResetIncluded: Boolean = true, changedSlots: Int = 0) {
+		currentRc++
+		if (!yawResetIncluded) clearReassignedAngles(changedSlots)
+		if (yawResetIncluded) seated.onMountingReset() else seated.onRecenterShift()
+		reset(clearYaw = yawResetIncluded, fixed = calibratedMountingMode || !yawResetIncluded)
+	}
+
+	private fun reset(clearYaw: Boolean, fixed: Boolean) {
+		if (clearYaw) {
+			applied.fill(0.0)
+			online.fill(0.0)
+		}
+		interrupt()
+		fast.flush(reset = true, fixed = fixed)
+		offHead = false
+		cacheAngles()
+		refreshSnapshot()
+	}
+
+	@Synchronized
+	fun clearBackgroundDelta() {
+		online.copyInto(applied)
+		applied.fill(0.0, 7, 9)
+		forgetCommands()
+		bg?.clearAppliedArmState()
+		cacheAngles()
+	}
+
+	fun shutdown() = fast.flush()
+
+	@Synchronized
+	fun seedRefEqualizeState(yawDriftDeg9: DoubleArray, isUprightStart: Boolean, calElapsedS: Double = CAL_WINDOW_MAX_S + 10.0) {
+		require(calElapsedS > CAL_WINDOW_MAX_S)
+		for (i in 0..8) {
+			val d = yawDriftDeg9[i]
+			applied[i] = if (d.isFinite() && optical and (1 shl i) == 0) wrapDeg(d) else 0.0
+		}
+		applied.copyInto(online, 0, 0, 7)
+		forgetCommands()
+		fast.flush(reset = true, fixed = true, initialUpright = isUprightStart)
+		upright = isUprightStart
+		cacheAngles()
+		refreshSnapshot()
+	}
+
+	// Seated drift is an incremental chip prediction, not a room measurement.
+	private val rawX = DoubleArray(9)
+	private val rawY = DoubleArray(9)
+	private val rawZ = DoubleArray(9)
+	private val rawW = DoubleArray(9)
+	private val acc = DoubleArray(9)
+	private val fresh = BooleanArray(9)
+	private val chipReceipt = LongArray(9)
+	private var lastChipTickNs = 0L
+	private val yaw = DoubleArray(9)
+	private val up = DoubleArray(9)
+	private val rawMatrix = DoubleArray(9)
+	private val outageRotation = FloatArray(4)
+	private val prior = DoubleArray(9)
+	private val prediction = DoubleArray(9)
+	private val anchorMask = BooleanArray(9)
+
+	private fun readChip(t: Tracker?, k: Int, now: Long, bus: FrontEndSignalBus, outage: Boolean) {
+		fresh[k] = false
+		acc[k] = Double.NaN
+		up[k] = Double.NaN
+		if (t == null || !t.status.sendData || !t.hasRotation || t.needReset || IkDefaults.isExternal6DofOptical(t)) return
+		val matrix: DoubleArray
+		val off: Int
+		if (!outage) {
+			if (usableMask and (1 shl k) == 0) return
+			matrix = bus.rAdjLatest
+			off = 9 * k
+			if (bus.slotFresh[k]) {
+				val j = 12 * k
+				val a = bus.xNow
+				acc[k] = sqrt(a[j] * a[j] + a[j + 1] * a[j + 1] + a[j + 2] * a[j + 2])
+			}
+		} else {
+			// During HMD stabilization the front-end is intentionally not advanced.
+			val stamp = t.lastDataTickNs
+			if (stamp <= 0L || (now - stamp) * 1e-6 > IkDefaults.hardPacketAgeMs(t)) return
+			val q = outageRotation
+			if (!t.writePhysicsRotationXyzw(q, 0)) return
+			IkMath.quatToMat3(q[0].toDouble(), q[1].toDouble(), q[2].toDouble(), q[3].toDouble(), rawMatrix)
+			matrix = rawMatrix
+			off = 0
+			if (IkDefaults.isPhysicalImuWithAccel(t) && t.accelPolarityTrusted) acc[k] = t.getAcceleration().len().toDouble()
+		}
+		val qRaw = t.getRawRotation()
+		if (!IkMath.isFiniteNonZeroQuat(qRaw)) return
+		rawX[k] = qRaw.x.toDouble()
+		rawY[k] = qRaw.y.toDouble()
+		rawZ[k] = qRaw.z.toDouble()
+		rawW[k] = qRaw.w.toDouble()
+		up[k] = matrix[off + 4]
+		yaw[k] = IkMath.verticalYawDegFromMat3(matrix, off)
+		fresh[k] = true
+	}
+
+	private fun predictSeated(poseDt: Double, now: Long, bus: FrontEndSignalBus, roomLive: Boolean) {
+		if (!seatedEnabled) return
+		// The headset can reset the pose clock before this call. The chip
+		// interval still starts at the last reading that reached the estimator.
+		val dt = if (lastChipTickNs == 0L) poseDt else (now - lastChipTickNs) * 1e-9
+		if (dt < 0.0 || dt > SeatedLyingDriftEstimator.MAX_STEP_DT_S) {
+			seated.onClockGap(dt)
+			chipReceipt.fill(0L)
+			lastChipTickNs = 0L
+			return
+		}
+		if (poseDt <= 0.0 || dt <= 0.0) return
+		lastChipTickNs = now
+		for (k in 0..8) {
+			val tracker = bus.sensor(k)
+			readChip(tracker, k, now, bus, stabilizing)
+			val stamp = if (stabilizing) tracker?.lastDataTickNs ?: 0L else bus.slotSampleNs[k]
+			val previous = chipReceipt[k]
+			chipReceipt[k] = if (fresh[k]) stamp else 0L
+			// A delayed pose can straddle two grid lines. Interpolate only
+			// between distinct receipts within this sensor's freshness limit.
+			if (dt > SeatedLyingDriftEstimator.SAMPLE_DT_S && fresh[k]) {
+				val limit = IkDefaults.hardPacketAgeMs(tracker)
+				fresh[k] = previous > 0L &&
+					stamp > previous &&
+					(stamp - previous) * 1e-6 <= limit &&
+					dt * 1000.0 <= limit
+			}
+		}
+		val tilted = fresh[0] &&
+			fresh[2] &&
+			(up[0] < 0.78 || up[2] < 0.78 || (fresh[3] && fresh[4] && max(up[3], up[4]) < 0.65))
+		tiltDuration = if (tilted) tiltDuration + dt else 0.0
+		val predict = if (roomLive) fast.seated else tiltDuration >= 2.0
+		if (inSeat != predict) forgetCommands(retainAcquisition = true)
+		inSeat = predict
+		online.copyInto(prior)
+		prior[7] = applied[7]
+		prior[8] = applied[8]
+		seated.stepTick(
+			dt, predict, hasWaist, hasLeftArm, hasRightArm,
+			rawX, rawY, rawZ, rawW, acc, fresh, yaw, up, prior, prediction, optical,
+		)
+		if (!predict) return
+		for (k in 0..8) {
+			val d = prediction[k]
+			if (!fresh[k] || !d.isFinite() || d == 0.0) continue
+			applied[k] = wrapDeg(applied[k] + d)
+			target[k] = applied[k]
+			if (k < 7) online[k] = wrapDeg(online[k] + d)
+		}
+		cacheAngles()
+	}
+
+	private fun glance(previous: Double, chest: Double, dt: Double): Double = if (!relativeGaze.isFinite() || abs(wrapDeg(relativeGaze - chest)) > GAZE_THRESH_DEG) {
+		GAZE_DEBOUNCE_S
+	} else {
+		max(0.0, previous - dt)
+	}
+
+	@Synchronized
+	fun onSensorBindingsChanged(changed: Int) {
+		currentRc++
+		clearReassignedAngles(changed)
+		reset(clearYaw = false, fixed = true)
+	}
+
+	private fun clearReassignedAngles(changed: Int) {
+		for (k in 0..8) {
+			if (changed and (1 shl k) == 0) continue
+			applied[k] = 0.0
+			if (k < 7) online[k] = 0.0
+		}
+	}
+
+	@Synchronized
+	fun ingestPreHeadingFromSkeleton(
+		skeleton: HumanSkeleton,
+		nowNs: Long,
+		bus: FrontEndSignalBus,
+		posture: PostureAndStandingState,
+	) {
+		pendingTick = false
+		if (!isApplyingLive() || pausedForTracking || skeleton.getPauseTracking()) return
+		if (lastNs == nowNs) return
+		val elapsed = (nowNs - lastNs) * 1e-9
+		val worn = !stabilizing && bus.hmdFresh && bus.hasQHmd && !posture.hmdOffHead
+		if ((!worn) != offHead || (lastNs != 0L && (elapsed < 0.0 || elapsed > FrontEndSignalBus.MAX_DT_S))) {
+			interrupt()
+			offHead = !worn
+		}
+		val dt = if (lastNs == 0L) 0.0 else elapsed
+		lastNs = nowNs
+		if (!stabilizing) {
+			hasWaist = bus.hasWaist
+			hasLeftArm = bus.hasLeftArm
+			hasRightArm = bus.hasRightArm
+			usableMask = bus.orientationFreshMask and bus.slotOpticalMask.inv()
+			// A wearer may move one arm while the torso stays still. Its
+			// own 3 Hz acceleration can clear the same 0.20 m/s^2 motion
+			// floor as the chest. It never supplies a heading or a vote for
+			// the opposite arm.
+			for (side in 0..1) {
+				val k = 7 + side
+				val j = 3 * k
+				val a = bus.aF
+				arms[side].acceleration = if (bus.slotUsable[k]) sqrt(sq(a[j]) + sq(a[j + 1]) + sq(a[j + 2])) else 0.0
+			}
+			val excluded = bus.slotOpticalMask or (if (hasLeftArm) 0 else 128) or (if (hasRightArm) 0 else 256)
+			if (optical != excluded) {
+				optical = excluded
+				seated.setOpticalSlotMask(optical)
+				for (k in 0..8) {
+					if (optical and (1 shl k) == 0) continue
+					applied[k] = 0.0
+					if (k < 7) online[k] = 0.0 else arms[k - 7].reset()
+				}
+				cacheAngles()
+			}
+		}
+		if (!strapEstimator.hasCleanReset) return
+		if (worn) {
+			lastStandingY = posture.yStandM
+			relativeGaze = projectedYaw(bus.rHmd, 0) - projectedYaw(bus.rAdjLatest, 18)
+			upright = posture.uprightAhr
+			val valid = bus.svfUsableSlotMask and optical.inv()
+			fast.sample(nowNs, bus, posture, strapEstimator, valid)
+			// A gap may suspend a branch without assigning its parent to the missing slot.
+			roomMask = if (valid and 0x204 == 0x204) valid and 0x7f else 0
+			if (roomMask and 1 == 0) roomMask = roomMask and 6
+			if (roomMask and 8 == 0) roomMask = roomMask and 32.inv()
+			if (roomMask and 16 == 0) roomMask = roomMask and 64.inv()
+		}
+		predictSeated(dt, nowNs, bus, worn)
+		if (!worn || inSeat) {
+			applied.copyInto(target)
+			return
+		}
+		val obs = observation
+		if (obs != null && (nowNs - obs.sampleNs > FAST_LIFETIME_NS || fast.seated)) {
+			observation = null
+			displayFastMask = 0
+		} else if (obs != null) {
+			// A broken path needs a new measurement before it can command
+			// the display or contradict a later historical correction.
+			displayFastMask = displayFastMask and roomMask
+			for (k in 0..6) if (roomMask and (1 shl k) == 0) anchorMask[k] = false
+		}
+		val result = fast.take(nowNs)
+		onlineGlance = glance(onlineGlance, chestReference(result ?: observation), dt)
+		if (result != null) acceptFast(result)
+		if (upright && !fast.seated && !isSidewaysGaze() && observation != null) {
+			for (k in 0..6) {
+				if (roomMask and (1 shl k) == 0) continue
+				online[k] = fastStep(online[k], onlineTarget[k], observation!!.boost[k], dt)
+			}
+		}
+		pendingTick = dt > 0.0
+	}
+
+	// Neck translation measures the chest in the room. Comparing gaze
+	// against a rate-limited correction instead can misread the entire
+	// acquisition interval as a glance, preventing that very correction.
+	private fun chestReference(obs: Result?): Double = if (obs != null && obs.accepted[2] && roomMask and 4 != 0) obs.angle[2] else online[2]
+
+	@JvmOverloads
+	fun runFastObserverCycleOnce(allowStationarySkip: Boolean = true): Boolean = isApplyingLive() &&
+		!pausedForTracking &&
+		!stabilizing &&
+		!offHead &&
+		fast.solve(strapEstimator, yawGaugeLedger, allowStationarySkip)
+
+	private fun proposal(result: Result, k: Int, hold: Double): Double {
+		val strong = if (k <= 4 && result.info[k] >= 600.0) ((result.unwind[k] - 0.45) / 0.55).coerceIn(0.0, 1.0) else 0.0
+		return fastTarget(hold, result.angle[k], result.gain[k], result.unwind[k], strong)
+	}
+
+	private fun acceptFast(result: Result) {
+		observation = result
+		displayFastMask = 0
+		anchorMask.fill(false)
+		for (k in 0..6) {
+			val bit = 1 shl k
+			val valid = result.accepted[k] && roomMask and bit != 0
+			onlineTarget[k] = if (valid) proposal(result, k, online[k]) else online[k]
+			if (valid) {
+				fastTarget[k] = proposal(result, k, applied[k])
+				displayFastMask = displayFastMask or bit
+				anchorMask[k] = true
+			}
+		}
+		if (seatedEnabled && upright && !isSidewaysGaze() && result.reference.locked && displayFastMask != 0) {
+			seated.feedSvfAnchors(result.angle, anchorMask, result.info, result.info[2], MIN_EDGE_INFO, !hasWaist, true, true, optical)
+		}
+	}
+
+	/**
+	 * Blend against the live measurement, not against the speed of
+	 * its servo. Use the causal trajectory as a weak prior. The two
+	 * fits share sensor history, so these weights are control gains.
+	 */
+	private fun blendBody(r: BackgroundReferenceResult, allowed: Int, age: Double): Int {
+		strapEstimator.copyOnlineGreenMinEig9(strength)
+		for (e in BodyHeading.edges) {
+			val w = r.minEigBg[e]
+			if (strapEstimator.isEdgeSuspectedSlip(e)) {
+				strength[e] = 0.0
+			} else if (w.isFinite() && w > 0.0 && r.slipCleanBg[e]) {
+				strength[e] = max(strength[e], w)
+			}
+		}
+		val loop = if (allowed and 7 == 7) observation?.torsoSupport ?: 0.0 else 0.0
+		BodyHeading.strapWeights(strength, hasWaist, strapWeight, loop)
+		var anchors = 0
+		for (k in 0..6) {
+			val bit = 1 shl k
+			val w = strapWeight[k]
+			val sigma = r.sigmaBgDeg[k]
+			if (allowed and bit == 0 || !r.psiBgDeg[k].isFinite() || !(sigma >= 0.0 && sigma <= 15.0) || w <= 0.0) continue
+			val supported = r.obsState[k] == OBS_OBSERVED || (r.obsState[k] == OBS_BRIDGED && w >= 1.0 && sigma <= 12.0)
+			val precision = r.lsPub7x7[k * 7 + k]
+			if (supported && precision > 0.0 && precision.isFinite()) anchors = anchors or bit
+		}
+		if (anchors == 0) return 0
+		matrix.fill(0.0)
+		residual.fill(0.0)
+		for (i in 0..6) {
+			if (anchors and (1 shl i) == 0) continue
+			val obs = observation
+			val support = if (obs != null && anchorMask[i]) 0.15 * obs.gain[i] * obs.info[i] else 0.0
+			val weight = LIVE_FLOOR + support
+			liveWeight[i] = LIVE_CAP * weight / (LIVE_CAP + weight)
+			liveMean[i] = online[i]
+			val historical = r.psiBgDeg[i] - compensation[i] * RAD_TO_DEG
+			agreement[i] = 0.0
+			if (support > 0.0 && obs != null) {
+				liveMean[i] += support / weight * wrapDeg(obs.angle[i] - online[i])
+				// Only corroborate a direction shared by both physical fits.
+				val fastStep = wrapDeg(obs.angle[i] - applied[i])
+				val slowStep = wrapDeg(historical - applied[i])
+				if (fastStep * slowStep > 0.0) {
+					agreement[i] = obs.gain[i] * ramp(10.0, 4.0, abs(wrapDeg(historical - obs.angle[i])))
+				}
+			}
+			residual[i] = wrapDeg(historical - liveMean[i]) * DEG_TO_RAD
+			for (j in 0..i) {
+				if (anchors and (1 shl j) == 0) continue
+				val value = 0.5 * (r.lsPub7x7[i * 7 + j] + r.lsPub7x7[j * 7 + i]) * sqrt(strapWeight[i] * strapWeight[j])
+				if (!value.isFinite()) return 0
+				matrix[i * 7 + j] = value
+				matrix[j * 7 + i] = value
+			}
+		}
+		q.fill(CONTROL_NOISE_SQ * DEG_TO_RAD * DEG_TO_RAD * age)
+		if (!IkMath.woodburyInfoPredictInPlace(7, matrix, q, predicted, work, chol, y)) return 0
+		for (i in 0..6) {
+			val priorWeight = if (anchors and (1 shl i) != 0) liveWeight[i] else LIVE_FLOOR
+			var sum = 0.0
+			for (j in 0..6) {
+				val v = 0.5 * (predicted[i * 7 + j] + predicted[j * 7 + i])
+				matrix[i * 7 + j] = v
+				sum += v * residual[j]
+			}
+			matrix[i * 7 + i] += priorWeight
+			rhs[i] = sum
+		}
+		if (!IkMath.solveSpdCholeskyInPlace(7, matrix, rhs, delta, chol)) return 0
+		for (k in 0..6) {
+			val bit = 1 shl k
+			if (anchors and bit == 0) continue
+			val change = wrapDeg(liveMean[k] + delta[k] * RAD_TO_DEG - applied[k])
+			if (!change.isFinite()) {
+				anchors = anchors and bit.inv()
+				continue
+			}
+			// A directional change towards zero needs a measured angle and
+			// a supported attachment. Taper between strong observations and
+			// the usable body uncertainty limit, including elapsed time.
+			val confidence = if (reducing(applied[k], change)) {
+				val sigma = r.sigmaBgDeg[k]
+				val sigmaNow = sqrt(sigma * sigma + CONTROL_NOISE_SQ * age)
+				// Compare the actual signed proposal after fusion. A missing
+				// fast measurement has no vote against an observed reduction.
+				val obs = observation
+				val opposed = obs != null && anchorMask[k] && change * wrapDeg(obs.angle[k] - applied[k]) < 0.0
+				val measured = when {
+					opposed -> 0.0
+					r.obsState[k] == OBS_OBSERVED -> 1.0
+					else -> agreement[k]
+				}
+				if (strapWeight[k] < 1.0) 0.0 else measured * ramp(12.0, 4.0, sigmaNow)
+			} else {
+				1.0
+			}
+			if (confidence == 0.0) anchors = anchors and bit.inv()
+			fused[k] = wrapDeg(applied[k] + confidence * change)
+		}
+		return anchors
+	}
+
+	private fun eligible(r: BackgroundReferenceResult?, now: Double): Boolean {
+		if (r == null ||
+			!r.valid ||
+			r.rc != currentRc ||
+			r.topologyMode6T == hasWaist ||
+			r.solveSeq <= invalidThrough ||
+			r.solveSeq < newestSolve ||
+			!now.isFinite() ||
+			!r.tPubSec.isFinite() ||
+			r.tPubSec > now
+		) {
+			return false
+		}
+		if (bg != null && (!bg.enabled || r.solveEpoch != bg.solveEpoch() || r.mountEpoch != bg.getCurrentMountEpoch())) return false
+		newestSolve = r.solveSeq
+		return true
+	}
+
+	private fun chooseBackground(r: BackgroundReferenceResult?, allowed: Int, now: Double) {
+		val revision = strapEstimator.headingRevision
+		val sequence = r?.solveSeq ?: -1L
+		val sample = observation?.sampleNs ?: 0L
+		if (sequence == previousSolve &&
+			allowed == previousAllowed &&
+			sample == previousFast &&
+			revision == previousRevision &&
+			now < refreshAt
+		) {
+			return
+		}
+		previousSolve = sequence
+		previousAllowed = allowed
+		previousFast = sample
+		previousRevision = revision
+		refreshAt = now + 1.0
+		fusionMask = if (r != null && allowed != 0) blendBody(r, allowed, now - r.tPubSec) else 0
+		// Once a slot has moved under a newer source the old fast proposal
+		// is spent. The next accepted fast result may take over immediately.
+		displayFastMask = displayFastMask and fusionMask.inv()
+	}
+
+	private fun backgroundStep(r: BackgroundReferenceResult, k: Int, dt: Double, gain: Double) {
+		val current = applied[k]
+		target[k] = fused[k]
+		val error = wrapDeg(fused[k] - current)
+		val magnitude = abs(error)
+		val sigma = r.sigmaBgDeg[k]
+		// During a short bridge the historical fit alone cannot earn a
+		// faster step. Check the current fast fit of joint motion
+		// against it without adding their overlapping information.
+		val measured = if (r.obsState[k] == OBS_OBSERVED) ramp(5.0, 2.5, sigma) else 0.0
+		// Prefer a coherent acquisition when both fits resolve a large
+		// error. Double the 1.75 deg/s ceiling only at full agreement
+		// (0.0175 deg per 5 ms). No additional statistical weight.
+		val speed = max(1.25 * measured, 3.0 * agreement[k])
+		val boost = speed * ramp(4.0, 10.0, magnitude) * ramp(2.0, 4.0, magnitude / max(sigma, 1.0))
+		val next = boundedStep(current, error, gain, dt * (MAX_SLEW_DEG_PER_S + boost))
+		// A cached reduction can reach the fast observation before the
+		// next fusion. Spend only the part both fits still support.
+		val obs = observation
+		if (obs != null && anchorMask[k] && reducing(current, error)) {
+			val remaining = wrapDeg(obs.angle[k] - current)
+			val step = wrapDeg(next - current)
+			if (step * remaining <= 0.0 || abs(step) >= abs(remaining)) {
+				target[k] = if (step * remaining > 0.0) obs.angle[k] else current
+				fused[k] = target[k]
+				applied[k] = target[k]
+				return
+			}
+		}
+		applied[k] = next
+	}
+
+	private fun advanceArm(side: Int, r: BackgroundReferenceResult, now: Double, dt: Double): Boolean {
+		val arm = arms[side]
+		val k = 7 + side
+		val age = now - r.tPubSec
+		val unsupported = now - arm.evidence
+		val variance = sq(max(r.sigmaBgDeg[k], 3.5))
+		// Both the estimate and its supporting hand observation must stay
+		// within the admission uncertainty. Do not add overlapping ages.
+		if (variance + CONTROL_NOISE_SQ * max(age, unsupported) > sq(15.0)) return false
+		val sigma = sqrt(variance + CONTROL_NOISE_SQ * age)
+		val current = applied[k]
+		val angle = wrapDeg(r.psiBgDeg[k])
+		val error = wrapDeg(angle - current)
+		val persistence = 144.0 / (144.0 + CONTROL_NOISE_SQ * unsupported)
+		val z = abs(error) / sigma
+		val speed = persistence + 2.5 * ramp(10.0, 4.5, sigma) * ramp(2.0, 5.0, z)
+		// During a clear arm swing, allow the same 3.5 deg/s display
+		// ceiling as the body. Scale the extra rate by the fraction of
+		// squared innovation relative to innovation plus uncertainty.
+		// No optical confidence is gained from acceleration.
+		val swing = ramp(0.20, 0.37, arm.acceleration)
+		val activeRate = persistence * (MAX_SLEW_DEG_PER_S + 3.0 * swing * sq(z) / (1.0 + sq(z)))
+		val limit = max(MAX_SLEW_DEG_PER_S * speed, activeRate)
+		val gain = 1.0 - exp(-dt * max(1.0, speed) / 2.0)
+		arm.acquired = true
+		target[k] = angle
+		applied[k] = boundedStep(current, error, gain, limit * dt)
+		return applied[k] != current
+	}
+
+	/** One display decision per tick, including ticks without a background publication. */
+	@Synchronized
+	fun stepHeading(bgRes: BackgroundReferenceResult?, nowSec: Double, dtS: Double): Boolean {
+		if (!pendingTick) return false
+		pendingTick = false
+		applied.copyInto(target)
+		if (!(dtS > 0.0 && dtS <= FrontEndSignalBus.MAX_DT_S) || !isApplyingLive() || pausedForTracking || stabilizing || offHead || inSeat) return false
+		val r = if (eligible(bgRes, nowSec)) bgRes else null
+		if (yawGaugeLedger != null) yawGaugeLedger.copyOmYawCompRad(compensation)
+		val chestYaw = if (r != null) wrapDeg(r.psiBgDeg[2] - compensation[2] * RAD_TO_DEG) else Double.NaN
+		val credible = r != null &&
+			r.obsState[2] != OBS_UNOBSERVABLE &&
+			r.sigmaBgDeg[2] >= 0.0 &&
+			r.sigmaBgDeg[2] <= 15.0 &&
+			chestYaw.isFinite() &&
+			abs(wrapDeg(chestYaw - chestReference(observation))) <= 35.0
+		displayGlance = if (credible) glance(displayGlance, chestYaw, dtS) else onlineGlance
+		val pose = upright && !fast.seated
+		val obs = observation
+		// A short walk can resume an existing, qualified historical
+		// estimate before there is enough data for a new fast estimate.
+		val motion = obs?.motion == true || (fast.moving && (!fast.evaluated || obs?.weakMotion == true))
+		val allowed = if (pose && motion && displayGlance == 0.0) roomMask else 0
+		chooseBackground(r, if (credible) allowed else 0, nowSec)
+		val gain = if (fusionMask == 0) 0.0 else 1.0 - exp(-dtS / 2.0)
+		for (k in 0..6) {
+			val bit = 1 shl k
+			if (allowed and bit == 0) continue
+			if (fusionMask and bit != 0 && r != null) {
+				backgroundStep(r, k, dtS, gain)
+			} else if (obs != null && displayFastMask and bit != 0 && !isSidewaysGaze()) {
+				target[k] = fastTarget[k]
+				// Reserve the higher display slew for active motion and
+				// a fit strong enough to reverse a correction. Keep the
+				// causal mounting trajectory on its own slower response.
+				val boost = if (fast.moving) obs.boost[k] * (1.0 + 2.0 * obs.unwind[k]) else obs.boost[k]
+				applied[k] = fastStep(applied[k], target[k], boost, dtS)
+			}
+		}
+		var used = fusionMask != 0
+		val shoulderReady = credible && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
+		val armResult = if (shoulderReady) r else null
+		for (side in 0..1) {
+			// A later withdrawal retires the command even during a glance.
+			val arm = arms[side]
+			if (!arm.accepts(side, armResult, nowSec) || armResult == null) continue
+			val required = 4 or (128 shl side)
+			if (!pose || displayGlance > 0.0 || usableMask and required != required || !(motion || arm.acceleration >= 0.20)) continue
+			if (advanceArm(side, armResult, nowSec, dtS)) used = true
+		}
+		if (used && countedSolve != newestSolve) {
+			bgApplied++
+			countedSolve = newestSolve
+		}
+		cacheAngles()
+		return used
+	}
+
+	private fun cacheAngles() {
+		if (!hasWaist) {
+			applied[1] = applied[0]
+			target[1] = target[0]
+			online[1] = online[0]
+		}
+		rotated = 0
+		for (k in 0..8) {
+			val angle = (applied[k] * DEG_TO_RAD).toFloat()
+			if (abs(angle) > 1e-5f) rotated = rotated or (1 shl k)
+			if (yawRad[k] == angle) continue
+			yawRad[k] = angle
+			yawW[k] = cos(0.5 * angle).toFloat()
+			yawY[k] = sin(0.5 * angle).toFloat()
+		}
+		if (bg != null && bg.enabled && isApplyingLive()) {
+			bg.setAppliedArmState(applied[7], applied[8], arms[0].acquired, arms[1].acquired)
+		}
+	}
+
+	// Apply the correction of the source used by stock FK. Rendering cannot
+	// acquire a measurement or move the servo.
+	fun applyDownstream(skeleton: HumanSkeleton, onlineMounting: OnlineMountingEstimator?) {
+		if (skeleton.getPauseTracking()) return
+		val useYaw = isApplyingLive() && rotated != 0
+		if (useYaw) rotateBones(skeleton)
+		val mounted = onlineMounting?.applyDownstreamToBones(skeleton) ?: false
+		if (!useYaw && !mounted) return
+		val separateWaist = skeleton.hipTracker != null && skeleton.waistTracker != null
+		var compensated = false
+		for (k in 0..6) {
+			val slot = if (k == 1 && !separateWaist) 0 else k
+			val yc = onlineMounting?.getYawCompRad(slot) ?: 0f
+			if (abs(yc) > 1e-5f) {
+				compensated = true
+				val half = 0.5 * (yc.toDouble() + if (useYaw) yawRad[slot].toDouble() else 0.0)
+				downstreamW[k] = cos(half).toFloat()
+				downstreamY[k] = sin(half).toFloat()
+			} else {
+				downstreamW[k] = if (useYaw) yawW[slot] else 1f
+				downstreamY[k] = if (useYaw) yawY[slot] else 0f
+			}
+		}
+		skeleton.recomputeExtendedModelsPostAutoHeadingPrimitive(
+			useAhYaw = useYaw || compensated,
+			yawW7 = downstreamW,
+			yawY7 = downstreamY,
+			onlineMounting = if (mounted) onlineMounting else null,
+		)
+	}
+
+	private fun rotateBones(s: HumanSkeleton) {
+		// Follow the assigned source even when FK holds its last reading.
+		// Only the hip explicitly switches to the live waist on dropout.
+		val hip = s.hipTracker
+		val waist = s.waistTracker
+		val chest = s.chestTracker
+		val upper = s.upperChestTracker
+		val waistSlot = if (s.hipTracker != null) 1 else 0
+		// In a dual-chest rig the dedicated upper tracker is not a second
+		// copy of slot 2. A temporarily missing chest cannot transfer its yaw.
+		val upperSlot = if (s.chestTracker == null) 2 else -1
+		val hipOut = when {
+			hip?.status?.sendData == false && waist?.status?.sendData == true -> waistSlot
+			hip != null -> 0
+			waist != null -> waistSlot
+			chest != null -> 2
+			else -> upperSlot
+		}
+		val waistOut = when {
+			waist != null -> waistSlot
+			chest != null -> 2
+			hip != null -> 0
+			else -> upperSlot
+		}
+		val chestOut = when {
+			chest != null -> 2
+			upper != null -> upperSlot
+			waist != null -> waistSlot
+			else -> hipOut
+		}
+		val upperOut = if (upper != null) upperSlot else chestOut
+		rotate(s.hipBone, hipOut)
+		rotate(s.hipTrackerBone, hipOut)
+		rotate(s.leftHipBone, hipOut)
+		rotate(s.rightHipBone, hipOut)
+		rotate(s.waistBone, waistOut)
+		rotate(s.chestBone, chestOut)
+		if (rotate(s.upperChestBone, upperOut)) {
+			rotate(s.chestTrackerBone, upperOut)
+			s.syncUpperChestDerivedArmBonesFromUpperChest()
+		}
+		for (side in 0..1) {
+			val left = side == 0
+			val thigh = if (left) s.leftUpperLegTracker else s.rightUpperLegTracker
+			val shin = if (left) s.leftLowerLegTracker else s.rightLowerLegTracker
+			val foot = if (left) s.leftFootTracker else s.rightFootTracker
+			val thighSlot = if (thigh != null) 3 + side else hipOut
+			val shinSlot = if (shin != null) 5 + side else thighSlot
+			rotate(if (left) s.leftUpperLegBone else s.rightUpperLegBone, thighSlot)
+			if (!s.isExtendedKneeActiveForLeg(left)) rotate(if (left) s.leftKneeTrackerBone else s.rightKneeTrackerBone, thighSlot)
+			rotate(if (left) s.leftLowerLegBone else s.rightLowerLegBone, shinSlot)
+			if (foot == null) {
+				rotate(if (left) s.leftFootBone else s.rightFootBone, shinSlot)
+				rotate(if (left) s.leftFootTrackerBone else s.rightFootTrackerBone, shinSlot)
+			}
+
+			val arm = (if (left) s.leftUpperArmTracker else s.rightUpperArmTracker) ?: continue
+			if (arm.needReset) continue
+			val slot = 7 + side
+			val controller = if (left) s.isTrackingLeftArmFromController else s.isTrackingRightArmFromController
+			if (!controller) rotate(if (left) s.leftUpperArmBone else s.rightUpperArmBone, slot)
+			rotate(if (left) s.leftElbowTrackerBone else s.rightElbowTrackerBone, slot)
+			if ((if (left) s.leftLowerArmTracker else s.rightLowerArmTracker) == null) {
+				rotate(if (left) s.leftLowerArmBone else s.rightLowerArmBone, slot)
+				if (!controller && (if (left) s.leftHandTracker else s.rightHandTracker) == null) {
+					rotate(if (left) s.leftHandBone else s.rightHandBone, slot)
+					rotate(if (left) s.leftHandTrackerBone else s.rightHandTrackerBone, slot)
+				}
+			}
+		}
+	}
+
+	private fun rotate(bone: Bone, slot: Int): Boolean {
+		if (slot < 0 || rotated and (1 shl slot) == 0) return false
+		val rotation = Quaternion(yawW[slot], 0f, yawY[slot], 0f)
+		// getLocalRotation already includes the bone's rotationOffset.
+		bone.setRotationRaw((rotation * bone.getLocalRotation()).unit())
+		return true
+	}
+
+	@Synchronized
+	fun refreshSnapshot(): HeadingSnapshot {
+		lastSnapshot = buildSnapshot()
+		return lastSnapshot
+	}
+
+	private fun buildSnapshot(): HeadingSnapshot {
+		val result = observation
+		var maximum = 0.0
+		var correcting = false
+		for (k in 0..8) {
+			maximum = max(maximum, abs(applied[k]))
+			if (abs(wrapDeg(target[k] - applied[k])) > 0.5) correcting = true
+		}
+		val state = when {
+			!enabled -> "OFF"
+			pausedForCalibration -> "PAUSED_CALIB"
+			pausedForTracking -> "PAUSED_TRACKING"
+			offHead || fast.seated -> "PAUSED_POSTURE"
+			fast.fillSec < 1.0 -> "WARMING"
+			correcting -> "CORRECTING"
+			else -> "MONITORING"
+		}
+		return HeadingSnapshot(
+			enabled, isApplyingLive(), state, fast.uprightFraction, isSvfBandOk(), fast.fillSec,
+			result?.computeMs ?: 0.0, maximum, applied.copyOf(), target.copyOf(),
+			result?.angle?.copyOf() ?: DoubleArray(9), lastStandingY,
+		)
+	}
+}

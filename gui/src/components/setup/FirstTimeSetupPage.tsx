@@ -89,7 +89,7 @@ export function FirstTimeSetupPage() {
   const [applySwaps, setApplySwaps] = useState(false);
   const [showBoneDiffs, setShowBoneDiffs] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const lastSummaryRef = useRef<unknown>(null);
+  const lastStateRef = useRef<string | null>(null);
   const wasCapturingRef = useRef(false);
   const hasSyncedInitialSolvedRef = useRef(false);
   const mountedRef = useRef(true);
@@ -108,7 +108,7 @@ export function FirstTimeSetupPage() {
   // Keep wizard step in sync if user enters while capturing, already solved, or just finished solving
   useEffect(() => {
     if (!fts) return;
-    if (fts.state === 'CAPTURING') {
+    if (fts.state === 'CAPTURING' || fts.state === 'SOLVING') {
       hasSyncedInitialSolvedRef.current = true;
       wasCapturingRef.current = true;
       if (step !== 3) {
@@ -133,12 +133,12 @@ export function FirstTimeSetupPage() {
 
   // Initialize swap checkbox from backend confidence default whenever a new summary arrives
   useEffect(() => {
-    if (summary && summary !== lastSummaryRef.current) {
-      lastSummaryRef.current = summary;
+    if (summary && ftsState === 'SOLVED' && lastStateRef.current !== ftsState) {
       setApplySwaps(Boolean(summary.defaultApplySwaps));
       setShowBoneDiffs(false);
     }
-  }, [summary]);
+    lastStateRef.current = ftsState;
+  }, [ftsState, summary]);
 
   const connectedAssignedFallback = assignedTrackers.filter(
     ({ tracker }) =>
@@ -155,6 +155,7 @@ export function FirstTimeSetupPage() {
     fts?.unassignedImuCount ?? connectedUnassignedFallback;
 
   const isCapturing = ftsState === 'CAPTURING';
+  const isSolving = ftsState === 'SOLVING';
   const isSolved = ftsState === 'SOLVED' && summary !== null;
   const isError = ftsState === 'ERROR';
 
@@ -517,7 +518,9 @@ export function FirstTimeSetupPage() {
                           })
                         : isError
                           ? 'Capture error'
-                          : 'Ready to start capture'}
+                          : isSolving
+                            ? 'Calculating tracker assignments and proportions...'
+                            : 'Ready to start capture'}
                     </Typography>
                   </div>
                   {isCapturing && (
@@ -602,7 +605,7 @@ export function FirstTimeSetupPage() {
           </div>
 
           <div className="flex flex-wrap justify-between gap-2 pt-2">
-            {!isCapturing ? (
+            {!isCapturing && !isSolving ? (
               <Button
                 variant="tertiary"
                 disabled={busy}
@@ -619,7 +622,7 @@ export function FirstTimeSetupPage() {
             )}
 
             <div className="flex gap-2">
-              {!isCapturing ? (
+              {!isCapturing && !isSolving ? (
                 <Button
                   variant="primary"
                   disabled={busy}
@@ -630,8 +633,8 @@ export function FirstTimeSetupPage() {
               ) : (
                 <Button
                   variant="primary"
-                  disabled={busy || !fts?.readyToSolve}
-                  loading={busy}
+                  disabled={busy || isSolving || !fts?.readyToSolve}
+                  loading={busy || isSolving}
                   onClick={handleStopAndSolve}
                   id="first_time_setup-step_3-stop_solve"
                 />

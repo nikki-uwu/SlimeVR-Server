@@ -25,9 +25,10 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Full-Rate (~200 Hz) Zero-GC Incoming-Data Binary Recorder + Offline Replay Tap.
@@ -35,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Captures every incoming tracker & native HMD/controller packet arrival directly from
  * `HumanSkeleton.updatePose()` with ZERO heap allocation and ZERO disk I/O on the
  * 1000 Hz `VRServer` thread:
- *   - Pre-allocated pool of 512 little-endian 776-byte `ByteBuffer`s (`freePool` <-> `writeQueue`).
+ *   - Pre-allocated pool of 512 little-endian 776-byte `ByteBuffer`s shared between sinks.
  *   - Single background daemon thread (`HighRateRecorder-IO`) streams records concurrently to
  *     independent manual (`rec_...`) and calibration (`autocalib_...`) sinks with 2 s flushes.
  *   - Event-driven capture: emits whenever ANY tracked IMU or native device has a new
@@ -49,7 +50,17 @@ class HighRateRecorder(
 ) {
 	data class CalibRecordingInfo(val path: String, val fileName: String, val bytes: Long)
 
+	// A frame is packed once. Both sinks may own it until their independent writes finish.
+	private class Frame {
+		val bytes = ByteBuffer.allocate(RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+		val readers = AtomicInteger()
+	}
+
 	private class RecordingSink {
+		val frames = ArrayBlockingQueue<Frame>(POOL_SIZE)
+		val resets = ConcurrentLinkedQueue<String>()
+		var failed = false
+
 		@Volatile
 		var active: Boolean = false
 
@@ -400,15 +411,50 @@ class HighRateRecorder(
 		}
 	}
 
-	private val freePool = ArrayBlockingQueue<ByteBuffer>(POOL_SIZE)
-	private val writeQueue = ArrayBlockingQueue<ByteBuffer>(POOL_SIZE)
-	private val resetQueue = ConcurrentLinkedQueue<String>()
+	private class PendingSave(
+		val sink: RecordingSink,
+		val stoppedNs: Long,
+		val dropped: Int,
+		val settings: String?,
+	) {
+		val result = CompletableFuture<CalibRecordingInfo?>()
+	}
 
-	private val manualSession = RecordingSink()
-	private val calibSession = RecordingSink()
+	private val freePool = ArrayBlockingQueue<Frame>(POOL_SIZE)
+
+	// Bound queued file buffers by the byte budget of the frame pool, in addition
+	// to the file the writer is currently closing. Start reserves a slot for Stop.
+	private val closing = ArrayBlockingQueue<PendingSave>(POOL_SIZE * RECORD_BYTES / IO_BUF_BYTES)
+
+	// Simultaneous recordings share one stream. A new stream gets its own
+	// counters, so a late packet from the previous stream cannot reset them.
+	private class StreamClock {
+		val lastSeenTickNs = LongArray(N_NATIVE + N_IMU)
+		var pendingUpdateMask = 0
+		var lastEmitNs = 0L
+		var seqNum = 0
+		val resetCounter = AtomicInteger()
+
+		@Volatile
+		var droppedFrames = 0
+	}
+
+	// Snapshot membership once, before reading any sensor or reset event.
+	// An old sink can be detached but is never reactivated.
+	private class Route(val manual: RecordingSink, val calibration: RecordingSink, val clock: StreamClock) {
+		val active get() = manual.active || calibration.active
+
+		@Volatile
+		var forceNextFrame = true
+	}
 
 	@Volatile
-	private var anySessionActive: Boolean = false
+	private var route = Route(RecordingSink(), RecordingSink(), StreamClock())
+	private val manualSession get() = route.manual
+	private val calibSession get() = route.calibration
+
+	// Only queue routing and detachment. No disk, metadata or draining under this lock.
+	private val routeLock = Any()
 
 	@Volatile
 	private var apiRecordingRequested: Boolean = false
@@ -423,8 +469,10 @@ class HighRateRecorder(
 	private var fallbackIdSalt: String = ""
 	private val fallbackIdMap = LinkedHashMap<String, String>()
 
-	val isRecording: Boolean
-		get() = manualSession.active
+	/** Manual Stop is complete only after the file and final metadata are closed. */
+	@Volatile
+	var isRecording = false
+		private set
 
 	val isCalibRecording: Boolean
 		get() = calibSession.active
@@ -442,26 +490,15 @@ class HighRateRecorder(
 	private val prePosX = FloatArray(N_OUT_JOINTS)
 	private val prePosY = FloatArray(N_OUT_JOINTS)
 	private val prePosZ = FloatArray(N_OUT_JOINTS)
-	private var hasPreSnapshot: Boolean = false
-
-	private val lastSeenTickNs = LongArray(N_NATIVE + N_IMU)
-	private var pendingUpdateMask: Int = 0
-	private var lastEmitNs: Long = 0L
-	private var seqNum: Int = 0
+	private var preClock: StreamClock? = null
 
 	@Volatile
-	private var droppedFrames: Int = 0
-
-	@Volatile
-	private var forceNextFrame: Boolean = true
-	private val resetCounter = AtomicInteger(0)
-
 	private var ioThread: Thread? = null
 	private val sessionLock = Any()
 
 	init {
 		repeat(POOL_SIZE) {
-			freePool.offer(ByteBuffer.allocate(RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN))
+			freePool.offer(Frame())
 		}
 		if (autoWatchTrigger) {
 			startWatcherThread()
@@ -487,12 +524,29 @@ class HighRateRecorder(
 	}
 
 	fun shutdown() {
-		shutdownRequested = true
-		ioThread?.interrupt()
-		ioThread = null
+		// The JVM hook and manager can arrive together. Queue the last close before
+		// asking the writer to exit. Only shutdown ever waits for that writer.
+		val writer = synchronized(this) {
+			if (!shutdownRequested) {
+				stopCalibRecording()
+				shutdownRequested = true
+			}
+			ioThread
+		}
+		if (writer != null && writer !== Thread.currentThread()) {
+			LockSupport.unpark(writer)
+			var interrupted = false
+			while (writer.isAlive) {
+				try {
+					writer.join()
+				} catch (_: InterruptedException) {
+					interrupted = true
+				}
+			}
+			if (interrupted) Thread.currentThread().interrupt()
+		}
 		synchronized(sessionLock) {
-			closeSinkLocked(manualSession)
-			closeSinkLocked(calibSession)
+			closeManual()
 		}
 	}
 
@@ -516,49 +570,26 @@ class HighRateRecorder(
 				val nowMs = System.currentTimeMillis()
 				if (nowMs - lastPollMs >= TRIGGER_POLL_MS) {
 					lastPollMs = nowMs
-					val wantRecord = apiRecordingRequested || triggerPresent()
-					if (wantRecord && !manualSession.active) {
-						synchronized(sessionLock) {
-							if (!manualSession.active) openSinkLocked(manualSession, outputDir, "rec")
-						}
-					} else if (!wantRecord && manualSession.active) {
-						synchronized(sessionLock) {
-							if (manualSession.active) closeSinkLocked(manualSession)
-						}
+					// Serialize the trigger check with UI Stop deleting the file.
+					synchronized(sessionLock) {
+						val wantRecord = !shutdownRequested && (apiRecordingRequested || triggerPresent())
+						if (wantRecord && !manualSession.active) openManual(outputDir)
+						if (!wantRecord && manualSession.active) closeManual()
 					}
 				}
 
-				if (anySessionActive) {
-					val buf = writeQueue.poll(20L, TimeUnit.MILLISECONDS)
-					synchronized(sessionLock) {
-						if (buf != null) {
-							writeBufferToActiveSinksLocked(buf)
-						}
-						drainQueuesLocked()
-						maybeFlushActiveSinksLocked(System.nanoTime())
-					}
-				} else {
-					Thread.sleep(50L)
-				}
-			} catch (e: InterruptedException) {
-				break
-			} catch (e: Throwable) {
+				// Calibration I/O never takes the manual session lock. A detached
+				// sink stays writer-owned even after the next capture starts.
+				finishPendingSaves()
+				val calibration = calibSession
+				if (calibration.active) drain(calibration)
+				if (manualSession.active) synchronized(sessionLock) { drain(manualSession) }
+				LockSupport.parkNanos(if (route.active) 20_000_000L else 50_000_000L)
+			} catch (e: Exception) {
 				LogManager.severe("[HighRateRecorder] Writer loop error: ${e.message}")
-				synchronized(sessionLock) {
-					closeSinkLocked(manualSession)
-					closeSinkLocked(calibSession)
-				}
-				try {
-					Thread.sleep(500L)
-				} catch (_: InterruptedException) {
-					break
-				}
 			}
 		}
-		synchronized(sessionLock) {
-			closeSinkLocked(manualSession)
-			closeSinkLocked(calibSession)
-		}
+		finishPendingSaves()
 	}
 
 	/**
@@ -566,9 +597,9 @@ class HighRateRecorder(
 	 */
 	fun startSession(targetDir: File = outputDir): File {
 		synchronized(sessionLock) {
-			if (manualSession.active) closeSinkLocked(manualSession)
-			openSinkLocked(manualSession, targetDir, "rec")
-			return manualSession.binFile!!
+			check(!shutdownRequested)
+			if (manualSession.active) closeManual()
+			return openManual(targetDir)
 		}
 	}
 
@@ -576,7 +607,7 @@ class HighRateRecorder(
 	 * Flushes all queued frames & resets and closes the active manual recording cleanly.
 	 */
 	fun stopSession(): Long = synchronized(sessionLock) {
-		closeSinkLocked(manualSession)
+		closeManual()
 	}
 
 	/**
@@ -584,11 +615,9 @@ class HighRateRecorder(
 	 */
 	fun startRecording(targetDir: File = outputDir): File {
 		synchronized(sessionLock) {
+			check(!shutdownRequested)
 			apiRecordingRequested = true
-			if (!manualSession.active) {
-				openSinkLocked(manualSession, targetDir, "rec")
-			}
-			return manualSession.binFile!!
+			return if (manualSession.active) manualSession.binFile!! else openManual(targetDir)
 		}
 	}
 
@@ -603,33 +632,64 @@ class HighRateRecorder(
 				File(outputDir, "RECORD_START").delete()
 			} catch (_: Exception) {
 			}
-			return closeSinkLocked(manualSession)
+			return closeManual()
 		}
 	}
 
-	fun startCalibRecording(kind: String, targetDir: File = outputDir): File? = synchronized(sessionLock) {
-		try {
-			if (calibSession.active) closeSinkLocked(calibSession)
-			openSinkLocked(calibSession, targetDir, "autocalib_${sanitizeCalibKind(kind)}")
-			calibSession.binFile
+	@Synchronized
+	fun startCalibRecording(kind: String, targetDir: File = outputDir): File? {
+		if (shutdownRequested) return null
+		stopCalibRecording()
+		if (closing.remainingCapacity() == 0) {
+			LogManager.warning("[HighRateRecorder] Writer backlog full. Continuing calibration without recording.")
+			return null
+		}
+		return try {
+			val sink = RecordingSink()
+			openSink(sink, targetDir, "autocalib_${sanitizeCalibKind(kind)}")
+			attach(sink, manual = false)
+			sink.binFile
 		} catch (e: Exception) {
 			LogManager.warning("[HighRateRecorder] Failed to start calibration recording: ${e.message}")
 			null
 		}
 	}
 
-	fun stopCalibRecording(): CalibRecordingInfo? {
-		synchronized(sessionLock) {
-			if (!calibSession.active) return null
-			val bin = calibSession.binFile
-			closeSinkLocked(calibSession)
-			return if (bin == null || !bin.isFile) null else CalibRecordingInfo(bin.absolutePath, bin.name, bin.length())
+	/** Freeze membership and settings at Stop. The future belongs to this capture alone. */
+	@Synchronized
+	fun stopCalibRecording(): CompletableFuture<CalibRecordingInfo?>? {
+		val sink = calibSession
+		if (!sink.active) return null
+		val dropped = detach(sink)
+		val stopped = System.nanoTime()
+		val settings = runCatching { snapshotSettings(sink) }.getOrNull()
+		val save = PendingSave(sink, stopped, dropped, settings)
+		closing.add(save)
+		val writer = ioThread
+		if (writer == null) finishPendingSaves() else LockSupport.unpark(writer)
+		return save.result
+	}
+
+	private fun finishPendingSaves() {
+		while (true) {
+			val save = closing.poll() ?: return
+			val sink = save.sink
+			val bin = sink.binFile
+			val completed = try {
+				finishSink(sink, save.stoppedNs, save.dropped, save.settings)
+				if (sink.failed || bin == null || !bin.isFile) null else CalibRecordingInfo(bin.absolutePath, bin.name, bin.length())
+			} catch (e: Exception) {
+				LogManager.warning("[HighRateRecorder] Failed to finish calibration recording: ${e.message}")
+				null
+			}
+			save.result.complete(completed)
 		}
 	}
 
 	fun getElapsedSec(): Double {
-		val startNs = manualSession.startNs
-		if (!manualSession.active || startNs == 0L) return 0.0
+		val sink = manualSession
+		val startNs = sink.startNs
+		if (!sink.active || startNs == 0L) return 0.0
 		return ((System.nanoTime() - startNs) * 1e-9).coerceAtLeast(0.0)
 	}
 
@@ -637,26 +697,28 @@ class HighRateRecorder(
 
 	fun getLastFileName(): String? = manualSession.binFile?.name ?: manualSession.lastCompletedFileName
 
-	private fun openSinkLocked(sink: RecordingSink, targetDir: File, prefix: String) {
-		val hadActiveSink = manualSession.active || calibSession.active
-		if (hadActiveSink) {
-			// Flush pre-open frames only into the already-active sink so none bleed into the new sink
-			drainQueuesLocked()
-		} else {
-			var stale = writeQueue.poll()
-			while (stale != null) {
-				freePool.offer(stale)
-				stale = writeQueue.poll()
-			}
-			resetQueue.clear()
-			lastSeenTickNs.fill(0L)
-			pendingUpdateMask = 0
-			lastEmitNs = 0L
-			seqNum = 0
-			droppedFrames = 0
-			resetCounter.set(0)
-		}
+	private fun openManual(targetDir: File): File {
+		val sink = RecordingSink()
+		openSink(sink, targetDir, "rec")
+		attach(sink, manual = true)
+		isRecording = true
+		return checkNotNull(sink.binFile)
+	}
 
+	private fun attach(sink: RecordingSink, manual: Boolean) = synchronized(routeLock) {
+		val previous = route
+		val clock = if (previous.active) previous.clock else StreamClock()
+		sink.startDroppedFrames = clock.droppedFrames
+		sink.active = true
+		route = if (manual) Route(sink, previous.calibration, clock) else Route(previous.manual, sink, clock)
+	}
+
+	private fun detach(sink: RecordingSink): Int = synchronized(routeLock) {
+		sink.active = false
+		(route.clock.droppedFrames - sink.startDroppedFrames).coerceAtLeast(0)
+	}
+
+	private fun openSink(sink: RecordingSink, targetDir: File, prefix: String) {
 		if (!targetDir.exists()) {
 			targetDir.mkdirs()
 		}
@@ -693,7 +755,6 @@ class HighRateRecorder(
 			sink.startNs = nowNs
 			sink.startWallMs = System.currentTimeMillis()
 			sink.framesWritten = 0L
-			sink.startDroppedFrames = droppedFrames
 			sink.lastFlushNs = nowNs
 			sink.binFile = binFile
 			sink.metaFile = metaFile
@@ -719,132 +780,101 @@ class HighRateRecorder(
 			throw t
 		}
 
-		forceNextFrame = true
-		sink.active = true
-		anySessionActive = true
 		LogManager.info("[HighRateRecorder] Recording started: ${binFile.absolutePath}")
 	}
 
-	private fun writeBufferToActiveSinksLocked(buf: ByteBuffer) {
-		try {
-			val arr = buf.array()
-			if (manualSession.active) {
-				manualSession.binOut?.let {
-					it.write(arr, 0, RECORD_BYTES)
-					manualSession.framesWritten++
-				}
-			}
-			if (calibSession.active) {
-				calibSession.binOut?.let {
-					it.write(arr, 0, RECORD_BYTES)
-					calibSession.framesWritten++
-				}
-			}
-		} finally {
-			freePool.offer(buf)
+	private fun enqueueReset(targets: Route, line: String) {
+		synchronized(routeLock) {
+			if (targets.manual.active) targets.manual.resets.offer(line)
+			if (targets.calibration.active) targets.calibration.resets.offer(line)
 		}
 	}
 
-	private fun drainResetsLocked() {
-		val mOut = if (manualSession.active) manualSession.resetsOut else null
-		val cOut = if (calibSession.active) calibSession.resetsOut else null
-		if (mOut == null && cOut == null) return
-		var wroteAny = false
-		var line = resetQueue.poll()
-		while (line != null) {
-			if (mOut != null) {
-				mOut.write(line)
-				mOut.newLine()
-			}
-			if (cOut != null) {
-				cOut.write(line)
-				cOut.newLine()
-			}
-			wroteAny = true
-			line = resetQueue.poll()
+	private fun enqueueFrame(frame: Frame, targets: Route): Boolean = synchronized(routeLock) {
+		val manual = targets.manual.active
+		val calibrating = targets.calibration.active
+		if (!manual && !calibrating) {
+			freePool.offer(frame)
+			return false
 		}
-		if (wroteAny) {
-			mOut?.flush()
-			cOut?.flush()
-		}
+		frame.readers.set(if (manual && calibrating) 2 else 1)
+		// Each queue has as many slots as there are frames in the entire pool.
+		if (manual) targets.manual.frames.add(frame)
+		if (calibrating) targets.calibration.frames.add(frame)
+		true
 	}
 
-	private fun drainQueuesLocked() {
-		var next = writeQueue.poll()
-		while (next != null) {
-			writeBufferToActiveSinksLocked(next)
-			next = writeQueue.poll()
-		}
-		drainResetsLocked()
-	}
-
-	private fun maybeFlushActiveSinksLocked(nowNs: Long) {
-		if (manualSession.active && nowNs - manualSession.lastFlushNs >= FLUSH_INTERVAL_NS) {
-			manualSession.binOut?.flush()
-			manualSession.resetsOut?.flush()
-			manualSession.lastFlushNs = nowNs
-		}
-		if (calibSession.active && nowNs - calibSession.lastFlushNs >= FLUSH_INTERVAL_NS) {
-			calibSession.binOut?.flush()
-			calibSession.resetsOut?.flush()
-			calibSession.lastFlushNs = nowNs
-		}
-	}
-
-	private fun closeSinkLocked(sink: RecordingSink): Long {
-		val wasActive = sink.active
-		if (wasActive) {
-			drainQueuesLocked()
-		}
-		sink.active = false
-		anySessionActive = manualSession.active || calibSession.active
-
-		val written = sink.framesWritten
-		val durS = if (sink.startNs > 0L) maxOf(1e-6, (System.nanoTime() - sink.startNs) * 1e-9) else 0.0
-		val effHz = if (durS > 0.0) written / durS else 0.0
-		val sinkDropped = (droppedFrames - sink.startDroppedFrames).coerceAtLeast(0)
-
-		try {
-			sink.binOut?.flush()
-			sink.binOut?.close()
-		} catch (_: Throwable) {
-		}
-		sink.binOut = null
-
-		try {
-			sink.resetsOut?.flush()
-			sink.resetsOut?.close()
-		} catch (_: Throwable) {
-		}
-		sink.resetsOut = null
-
-		val meta = sink.metaFile
-		val bin = sink.binFile
-		val resets = sink.resetsFile
-		if (bin != null) {
-			sink.lastCompletedFileName = bin.name
-		}
-		if (wasActive && meta != null && bin != null && resets != null) {
+	private fun drain(sink: RecordingSink) {
+		val now = System.nanoTime()
+		val flush = now - sink.lastFlushNs >= FLUSH_INTERVAL_NS
+		while (true) {
+			val frame = sink.frames.poll() ?: break
 			try {
-				writeMetadataJson(
-					sink = sink,
-					metaFile = meta,
-					binName = bin.name,
-					resetsName = resets.name,
-					finished = true,
-					framesWritten = written,
-					droppedInSink = sinkDropped,
-					durationS = durS,
-					effectiveHz = effHz,
-				)
-			} catch (_: Throwable) {
+				if (!sink.failed) {
+					checkNotNull(sink.binOut).write(frame.bytes.array(), 0, RECORD_BYTES)
+					sink.framesWritten++
+				}
+			} catch (e: Exception) {
+				sink.failed = true
+				LogManager.warning("[HighRateRecorder] Frame write failed: ${e.message}")
+			} finally {
+				if (frame.readers.decrementAndGet() == 0) freePool.offer(frame)
 			}
-			LogManager.info(
-				"[HighRateRecorder] Recording stopped: %d frames, %.2f s, %.1f Hz (dropped=%d) -> %s"
-					.format(Locale.US, written, durS, effHz, sinkDropped, bin.absolutePath),
-			)
 		}
-		return if (wasActive) written else 0L
+		try {
+			val writer = sink.resetsOut ?: return
+			val hasResets = sink.resets.isNotEmpty()
+			while (true) {
+				writer.write(sink.resets.poll() ?: break)
+				writer.newLine()
+			}
+			if (flush || hasResets) writer.flush()
+			if (flush) {
+				sink.binOut?.flush()
+				sink.lastFlushNs = now
+			}
+		} catch (e: Exception) {
+			sink.failed = true
+			LogManager.warning("[HighRateRecorder] Flush failed: ${e.message}")
+		}
+	}
+
+	private fun closeManual(): Long {
+		val sink = manualSession
+		if (!sink.active) return 0L
+		val dropped = detach(sink)
+		try {
+			finishSink(sink, System.nanoTime(), dropped, runCatching { snapshotSettings(sink) }.getOrNull())
+			return sink.framesWritten
+		} finally {
+			isRecording = false
+		}
+	}
+
+	/** No active producer can append to a detached sink. */
+	private fun finishSink(sink: RecordingSink, stopped: Long, dropped: Int, settings: String?) {
+		drain(sink)
+		runCatching { sink.binOut?.close() }.onFailure { sink.failed = true }
+		sink.binOut = null
+		runCatching { sink.resetsOut?.close() }.onFailure { sink.failed = true }
+		sink.resetsOut = null
+		val bin = checkNotNull(sink.binFile)
+		val duration = maxOf(1e-6, (stopped - sink.startNs) * 1e-9)
+		val hz = sink.framesWritten / duration
+		try {
+			writeMetadataJson(
+				sink, checkNotNull(sink.metaFile), bin.name, checkNotNull(sink.resetsFile).name,
+				!sink.failed, sink.framesWritten, dropped, duration, hz, checkNotNull(settings),
+			)
+		} catch (e: Exception) {
+			sink.failed = true
+			LogManager.warning("[HighRateRecorder] Metadata write failed: ${e.message}")
+		}
+		if (!sink.failed) sink.lastCompletedFileName = bin.name
+		LogManager.info(
+			"[HighRateRecorder] Recording stopped: %d frames, %.2f s, %.1f Hz (dropped=%d) -> %s"
+				.format(Locale.US, sink.framesWritten, duration, hz, dropped, bin.absolutePath),
+		)
 	}
 
 	private fun resolveLocalFallbackTrackerId(tr: Tracker): String {
@@ -868,15 +898,8 @@ class HighRateRecorder(
 		droppedInSink: Int = 0,
 		durationS: Double = 0.0,
 		effectiveHz: Double = 0.0,
+		settings: String = snapshotSettings(sink),
 	) {
-		val hpm = skeleton.humanPoseManager
-		val vrCfg = hpm.server?.configManager?.vrConfig
-		val rawFilterType = vrCfg?.filters?.type ?: "unknown"
-		val filterType = if (rawFilterType in FILTER_TYPE_ALLOWLIST) rawFilterType else "other"
-		val filterAmount = vrCfg?.filters?.amount ?: 0f
-		val yawResetSmoothTime = vrCfg?.resetsConfig?.yawResetSmoothTime ?: 0f
-		val ltStrength = vrCfg?.legTweaks?.correctionStrength ?: 0.3f
-
 		val sb = StringBuilder(2048)
 		sb.append("{\n")
 		sb.append("  \"format\": \"").append(MAGIC).append("\",\n")
@@ -897,6 +920,20 @@ class HighRateRecorder(
 		sb.append("  \"durationS\": ").append("%.6f".format(Locale.US, durationS)).append(",\n")
 		sb.append("  \"effectiveHz\": ").append("%.3f".format(Locale.US, effectiveHz)).append(",\n")
 
+		metaFile.writeText(sb.append(settings).toString(), Charsets.UTF_8)
+	}
+
+	/** Snapshot only the allowlisted fields before a new calibration can change the rig. */
+	private fun snapshotSettings(sink: RecordingSink): String {
+		val hpm = skeleton.humanPoseManager
+		val vrCfg = hpm.server?.configManager?.vrConfig
+		val rawFilterType = vrCfg?.filters?.type ?: "unknown"
+		val filterType = if (rawFilterType in FILTER_TYPE_ALLOWLIST) rawFilterType else "other"
+		val filterAmount = vrCfg?.filters?.amount ?: 0f
+		val yawResetSmoothTime = vrCfg?.resetsConfig?.yawResetSmoothTime ?: 0f
+		val ltStrength = vrCfg?.legTweaks?.correctionStrength ?: 0.3f
+
+		val sb = StringBuilder(2048)
 		sb.append("  \"config\": {\n")
 		sb.append("    \"filterType\": \"").append(jsonEscape(filterType)).append("\",\n")
 		sb.append("    \"filterAmount\": ").append(filterAmount).append(",\n")
@@ -999,7 +1036,7 @@ class HighRateRecorder(
 		sb.append("]\n")
 		sb.append("}\n")
 
-		metaFile.writeText(sb.toString(), Charsets.UTF_8)
+		return sb.toString()
 	}
 
 	private fun getImuTrackersSnapshot(): Array<Tracker?> = arrayOf(
@@ -1016,28 +1053,30 @@ class HighRateRecorder(
 
 	/**
 	 * Records a reset event (`full`, `mounting`, `yaw`) with zero blocking on `VRServer`.
-	 * Calling with `"recenter_shift"` delegates to [onRecenterShiftEvent] without bumping [resetCounter].
+	 * Calling with `"recenter_shift"` delegates to [onRecenterShiftEvent] without bumping the reset counter.
 	 */
 	fun onResetEvent(type: String, source: String?) {
+		val targets = route
+		if (!targets.active) return
 		val safeType = sanitizeResetType(type)
 		if (safeType == "recenter_shift") {
-			onRecenterShiftEvent(deltaYawDeg = 0.0, source = source)
+			recordRecenter(targets, 0.0, Double.NaN, Double.NaN, 0, source)
 			return
 		}
-		val count = resetCounter.incrementAndGet()
-		if (!anySessionActive) return
-		forceNextFrame = true
+		val count = targets.clock.resetCounter.incrementAndGet()
+		targets.forceNextFrame = true
 		val nowNs = System.nanoTime()
 		val wallMs = System.currentTimeMillis()
 		val safeSrc = sanitizeResetSource(source)
-		resetQueue.offer(
+		enqueueReset(
+			targets,
 			"{\"nanoTime\":$nowNs,\"wallMs\":$wallMs,\"resetCounter\":$count,\"type\":\"$safeType\",\"source\":\"$safeSrc\"}",
 		)
 	}
 
 	/**
 	 * Records a zero-PII playspace `"recenter_shift"` event in `_resets.jsonl` without incrementing
-	 * [resetCounter] (keeping `.slimebin` `reset_counter` indexing dedicated to user/calibrator resets).
+	 * the reset counter (keeping `.slimebin` `reset_counter` indexing dedicated to user/calibrator resets).
 	 */
 	@JvmOverloads
 	fun onRecenterShiftEvent(
@@ -1047,8 +1086,12 @@ class HighRateRecorder(
 		shiftedImuCount: Int = 0,
 		source: String? = "HmdRecenterGuard",
 	) {
-		if (!anySessionActive) return
-		forceNextFrame = true
+		val targets = route
+		if (targets.active) recordRecenter(targets, deltaYawDeg, dpM, dRotDeg, shiftedImuCount, source)
+	}
+
+	private fun recordRecenter(targets: Route, deltaYawDeg: Double, dpM: Double, dRotDeg: Double, shiftedImuCount: Int, source: String?) {
+		targets.forceNextFrame = true
 		val nowNs = System.nanoTime()
 		val wallMs = System.currentTimeMillis()
 		val safeSrc = sanitizeResetSource(source)
@@ -1068,7 +1111,7 @@ class HighRateRecorder(
 			sb.append(",\"shiftedImuCount\":").append(shiftedImuCount)
 		}
 		sb.append('}')
-		resetQueue.offer(sb.toString())
+		enqueueReset(targets, sb.toString())
 	}
 
 	/**
@@ -1076,8 +1119,9 @@ class HighRateRecorder(
 	 * Zero heap allocation! Single volatile boolean check when idle.
 	 */
 	fun capturePrePip() {
-		if (!anySessionActive) {
-			hasPreSnapshot = false
+		val targets = route
+		if (!targets.active) {
+			preClock = null
 			return
 		}
 		storePre(0, skeleton.chestBone.getTailPosition())
@@ -1087,7 +1131,7 @@ class HighRateRecorder(
 		storePre(4, skeleton.rightUpperLegBone.getTailPosition())
 		storePre(5, skeleton.leftFootBone.getTailPosition())
 		storePre(6, skeleton.rightFootBone.getTailPosition())
-		hasPreSnapshot = true
+		preClock = targets.clock
 	}
 
 	private fun storePre(slot: Int, v: Vector3) {
@@ -1130,7 +1174,11 @@ class HighRateRecorder(
 	 * @param forceEmit When true, bypasses the 5 ms throttle and emits immediately.
 	 */
 	fun capturePostPose(nowNsOverride: Long? = null, forceEmit: Boolean = false): Boolean {
-		if (!anySessionActive) return false
+		val targets = route
+		if (!targets.active) return false
+		val clock = targets.clock
+		val manual = targets.manual
+		val calibration = targets.calibration
 
 		val nowNs = nowNsOverride ?: System.nanoTime()
 
@@ -1155,11 +1203,11 @@ class HighRateRecorder(
 			if (tRh.hasPosition) liveNativePosMask = liveNativePosMask or 4
 		}
 		if (liveNativeConnMask != 0) {
-			if (manualSession.active) {
-				latchNativeDevices(manualSession, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
+			if (manual.active) {
+				latchNativeDevices(manual, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
 			}
-			if (calibSession.active) {
-				latchNativeDevices(calibSession, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
+			if (calibration.active) {
+				latchNativeDevices(calibration, liveNativeConnMask, liveNativePosMask, tH, tLh, tRh)
 			}
 		}
 
@@ -1174,50 +1222,51 @@ class HighRateRecorder(
 		val tRua = skeleton.rightUpperArmTracker
 
 		var newMask = 0
-		if (hasNewTick(0, tH)) newMask = newMask or (1 shl 0)
-		if (hasNewTick(1, tLh)) newMask = newMask or (1 shl 1)
-		if (hasNewTick(2, tRh)) newMask = newMask or (1 shl 2)
-		if (hasNewTick(3, tHip)) newMask = newMask or (1 shl 3)
-		if (hasNewTick(4, tWai)) newMask = newMask or (1 shl 4)
-		if (hasNewTick(5, tCh)) newMask = newMask or (1 shl 5)
-		if (hasNewTick(6, tLul)) newMask = newMask or (1 shl 6)
-		if (hasNewTick(7, tRul)) newMask = newMask or (1 shl 7)
-		if (hasNewTick(8, tLll)) newMask = newMask or (1 shl 8)
-		if (hasNewTick(9, tRll)) newMask = newMask or (1 shl 9)
-		if (hasNewTick(10, tLua)) newMask = newMask or (1 shl 10)
-		if (hasNewTick(11, tRua)) newMask = newMask or (1 shl 11)
+		if (clock.hasNewTick(0, tH)) newMask = newMask or (1 shl 0)
+		if (clock.hasNewTick(1, tLh)) newMask = newMask or (1 shl 1)
+		if (clock.hasNewTick(2, tRh)) newMask = newMask or (1 shl 2)
+		if (clock.hasNewTick(3, tHip)) newMask = newMask or (1 shl 3)
+		if (clock.hasNewTick(4, tWai)) newMask = newMask or (1 shl 4)
+		if (clock.hasNewTick(5, tCh)) newMask = newMask or (1 shl 5)
+		if (clock.hasNewTick(6, tLul)) newMask = newMask or (1 shl 6)
+		if (clock.hasNewTick(7, tRul)) newMask = newMask or (1 shl 7)
+		if (clock.hasNewTick(8, tLll)) newMask = newMask or (1 shl 8)
+		if (clock.hasNewTick(9, tRll)) newMask = newMask or (1 shl 9)
+		if (clock.hasNewTick(10, tLua)) newMask = newMask or (1 shl 10)
+		if (clock.hasNewTick(11, tRua)) newMask = newMask or (1 shl 11)
 
-		pendingUpdateMask = pendingUpdateMask or newMask
+		clock.pendingUpdateMask = clock.pendingUpdateMask or newMask
 
-		val elapsedNs = if (lastEmitNs == 0L) Long.MAX_VALUE else (nowNs - lastEmitNs)
+		val elapsedNs = if (clock.lastEmitNs == 0L) Long.MAX_VALUE else (nowNs - clock.lastEmitNs)
 		val shouldEmit = forceEmit ||
-			forceNextFrame ||
-			(pendingUpdateMask != 0 && elapsedNs >= MIN_EMIT_INTERVAL_NS) ||
+			targets.forceNextFrame ||
+			(clock.pendingUpdateMask != 0 && elapsedNs >= MIN_EMIT_INTERVAL_NS) ||
 			(elapsedNs >= MAX_IDLE_INTERVAL_NS)
 
 		if (!shouldEmit) return false
 
-		val buf = freePool.poll()
-		if (buf == null) {
-			droppedFrames++
+		val frame = freePool.poll()
+		if (frame == null) {
+			clock.droppedFrames++
 			return false
 		}
+		val buf = frame.bytes
 
 		// Commit seen timestamps
-		commitTick(0, tH)
-		commitTick(1, tLh)
-		commitTick(2, tRh)
-		commitTick(3, tHip)
-		commitTick(4, tWai)
-		commitTick(5, tCh)
-		commitTick(6, tLul)
-		commitTick(7, tRul)
-		commitTick(8, tLll)
-		commitTick(9, tRll)
-		commitTick(10, tLua)
-		commitTick(11, tRua)
+		clock.commitTick(0, tH)
+		clock.commitTick(1, tLh)
+		clock.commitTick(2, tRh)
+		clock.commitTick(3, tHip)
+		clock.commitTick(4, tWai)
+		clock.commitTick(5, tCh)
+		clock.commitTick(6, tLul)
+		clock.commitTick(7, tRul)
+		clock.commitTick(8, tLll)
+		clock.commitTick(9, tRll)
+		clock.commitTick(10, tLua)
+		clock.commitTick(11, tRua)
 
-		var flags = pendingUpdateMask and 0xFFF
+		var flags = clock.pendingUpdateMask and 0xFFF
 		if (tH != null && tH.status.sendData && tH.hasPosition) flags = flags or (1 shl 12)
 		if (tLh != null && tLh.status.sendData && tLh.hasPosition) flags = flags or (1 shl 13)
 		if (tRh != null && tRh.status.sendData && tRh.hasPosition) flags = flags or (1 shl 14)
@@ -1233,16 +1282,16 @@ class HighRateRecorder(
 		if (skeleton.ikHeadingManager.isSpineIkActive()) flags = flags or (1 shl 24)
 		if (skeleton.getPauseTracking()) flags = flags or (1 shl 25)
 
-		pendingUpdateMask = 0
-		lastEmitNs = nowNs
-		forceNextFrame = false
+		clock.pendingUpdateMask = 0
+		clock.lastEmitNs = nowNs
+		targets.forceNextFrame = false
 
 		buf.clear()
 		// 1. Timing & Flags (24 B)
 		buf.putLong(nowNs)
 		buf.putLong(System.currentTimeMillis())
 		buf.putInt(flags)
-		buf.putInt(resetCounter.get())
+		buf.putInt(clock.resetCounter.get())
 
 		// 2. 3 Native 6-DoF Devices (3 * 32 = 96 B)
 		writeNative(buf, tH, nowNs)
@@ -1261,7 +1310,7 @@ class HighRateRecorder(
 		writeImu(buf, tRua, nowNs)
 
 		// 4. Pre-RigidPIP Raw Open-Chain FK Snapshot (7 * 12 = 84 B)
-		if (!hasPreSnapshot) {
+		if (preClock !== clock) {
 			capturePrePip()
 		}
 		for (i in 0 until N_OUT_JOINTS) {
@@ -1283,21 +1332,17 @@ class HighRateRecorder(
 		skeleton.ikHeadingManager.writeActiveSpineDeltasTo(buf)
 
 		// 7. Sequence & drop counters (8 B) -> Total = 776 B
-		buf.putInt(seqNum++)
-		buf.putInt(droppedFrames)
+		buf.putInt(clock.seqNum++)
+		buf.putInt(clock.droppedFrames)
 
-		if (ioThread != null) {
-			if (!writeQueue.offer(buf)) {
-				freePool.offer(buf)
-				droppedFrames++
-				return false
-			}
+		if (!enqueueFrame(frame, targets)) return false
+		val writer = ioThread
+		if (writer == null) {
+			// A direct recorder without a watcher writes inline on its caller.
+			if (manual.active) synchronized(sessionLock) { drain(manual) }
+			if (calibration.active) drain(calibration)
 		} else {
-			// Synchronous flush path for unit tests when no background watcher thread is running
-			synchronized(sessionLock) {
-				writeBufferToActiveSinksLocked(buf)
-				maybeFlushActiveSinksLocked(nowNs)
-			}
+			LockSupport.unpark(writer)
 		}
 		return true
 	}
@@ -1306,13 +1351,13 @@ class HighRateRecorder(
 	@Volatile
 	var fallbackTrackersOverride: List<Tracker>? = null
 
-	private fun hasNewTick(slot: Int, t: Tracker?): Boolean {
+	private fun StreamClock.hasNewTick(slot: Int, t: Tracker?): Boolean {
 		if (t == null) return false
 		val tick = t.lastDataTickNs
 		return tick != 0L && tick != lastSeenTickNs[slot]
 	}
 
-	private fun commitTick(slot: Int, t: Tracker?) {
+	private fun StreamClock.commitTick(slot: Int, t: Tracker?) {
 		if (t != null) {
 			val tick = t.lastDataTickNs
 			if (tick != 0L) lastSeenTickNs[slot] = tick

@@ -38,6 +38,21 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 class IkSidebandServerTest {
+	private val packetTime = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+
+	private fun stampPackets(all: List<Tracker>, now: Long) {
+		for (sensor in all) if (sensor.status.sendData) packetTime.setLong(sensor, now)
+	}
+
+	private fun awaitSolver(mgr: IkHeadingManager, now: Long = System.nanoTime()) {
+		val limit = System.nanoTime() + 30_000_000_000L
+		while (mgr.autoHeading.pausedForCalibration) {
+			check(System.nanoTime() < limit)
+			Thread.sleep(2)
+			mgr.preUpdatePose(now)
+		}
+		mgr.forceRefreshSnapshot()
+	}
 
 	private val mapper = ObjectMapper()
 
@@ -84,7 +99,6 @@ class IkSidebandServerTest {
 			assertTrue(node.get("config").get("sharkEnabled").asBoolean())
 			assertTrue(node.get("config").get("autoHeadingEnabled").asBoolean())
 			assertTrue(node.get("config").get("rigidSpineIkEnabled").asBoolean())
-			assertFalse(node.get("config").get("poseDisagreementGuardEnabled").asBoolean())
 			assertTrue(node.get("config").get("seatedDriftEnabled").asBoolean())
 			assertTrue(node.get("seatedDrift").get("enabled").asBoolean())
 			assertEquals(9, node.get("seatedDrift").get("estDriftDpm").size())
@@ -94,10 +108,6 @@ class IkSidebandServerTest {
 			assertEquals(-1, node.get("liveSwap").get("roleB").asInt())
 			assertEquals("IDLE", node.get("firstTimeSetup").get("state").asText())
 			assertFalse(node.get("filteringWarning").asBoolean())
-			assertFalse(node.get("poseDisagreementGuard").get("enabled").asBoolean())
-			assertFalse(node.get("poseDisagreementGuard").get("active").asBoolean())
-			assertEquals(1.0, node.get("poseDisagreementGuard").get("minW").asDouble(), 1e-6)
-			assertEquals(0, node.get("poseDisagreementGuard").get("dampedCount").asInt())
 			assertEquals("RAW_DEFAULT", node.get("proportions").get("status").asText())
 			assertTrue(node.get("proportions").get("eyeHeightCm").asDouble() > 140.0)
 			assertTrue(node.get("proportions").get("estimatedFullHeightCm").asDouble() > 150.0)
@@ -115,28 +125,24 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"poseDisagreementGuardEnabled":true,"seatedDriftEnabled":false,"proportionsPromptDismissed":true}""",
+				"""{"autoHeadingEnabled":false,"rigidSpineIkEnabled":false,"seatedDriftEnabled":false,"proportionsPromptDismissed":true}""",
 			)
 			assertEquals(200, cCfg)
 			val cfgNode = mapper.readTree(cfgResp)
 			assertFalse(cfgNode.get("config").get("autoHeadingEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("rigidSpineIkEnabled").asBoolean())
-			assertTrue(cfgNode.get("config").get("poseDisagreementGuardEnabled").asBoolean())
 			assertFalse(cfgNode.get("config").get("seatedDriftEnabled").asBoolean())
 			assertFalse(cfgNode.get("seatedDrift").get("enabled").asBoolean())
-			assertTrue(cfgNode.get("poseDisagreementGuard").get("enabled").asBoolean())
 			assertFalse(cfgNode.get("proportions").get("shouldPrompt").asBoolean())
 			assertFalse(mgr.autoHeading.enabled)
-			assertFalse(mgr.autoHeading.seatedDriftEnabled)
+			assertFalse(mgr.seatedLyingDrift.enabled)
 			assertFalse(mgr.analyticalSpine.enabled)
-			assertTrue(mgr.highDisturbanceFilter.enabled)
 			assertTrue(Files.exists(cfgPath), "ik_heading_config.yml must be saved atomically")
 
 			// Verify reload roundtrip from disk
 			val mgrReloaded = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
 			assertFalse(mgrReloaded.configManager.config.autoHeadingEnabled)
 			assertFalse(mgrReloaded.configManager.config.rigidSpineIkEnabled)
-			assertTrue(mgrReloaded.configManager.config.poseDisagreementGuardEnabled)
 			assertFalse(mgrReloaded.configManager.config.seatedDriftEnabled)
 			assertTrue(mgrReloaded.configManager.config.proportionsPromptDismissed)
 			mgrReloaded.shutdown()
@@ -163,9 +169,6 @@ class IkSidebandServerTest {
 			val mntInit = node.get("mounting")
 			assertEquals("IDLE", mntInit.get("state").asText())
 			assertFalse(mntInit.get("standLocked").asBoolean())
-			assertEquals(0, mntInit.get("walkFwdSamples").asInt())
-			assertEquals(0, mntInit.get("confidentCount").asInt())
-			assertTrue(mntInit.get("perTracker").isArray)
 
 			val (cM1, m1Resp) = request(port, "POST", "/api/ik/mounting", """{"action":"start"}""")
 			assertEquals(200, cM1)
@@ -182,7 +185,9 @@ class IkSidebandServerTest {
 			assertEquals(200, cM3)
 			val (cM4, m4Resp) = request(port, "POST", "/api/ik/mounting", """{"action":"stop"}""")
 			assertEquals(200, cM4)
-			val m4Node = mapper.readTree(m4Resp).get("mounting")
+			assertEquals("SOLVING", mapper.readTree(m4Resp).get("mounting").get("state").asText())
+			awaitSolver(mgr)
+			val m4Node = mapper.readTree(request(port, "GET", "/api/ik/status").second).get("mounting")
 			assertEquals("IDLE", m4Node.get("state").asText())
 			assertFalse(mgr.autoHeading.pausedForCalibration)
 			assertTrue(m4Node.get("lastResult").has("summary"))
@@ -474,6 +479,7 @@ class IkSidebandServerTest {
 			var nowNs = 1_000_000_000L
 			val dt162Ns = 6_172_840L
 			repeat(40) {
+				stampPackets(all, nowNs)
 				mgr.preUpdatePose(nowNs)
 				nowNs += dt162Ns
 			}
@@ -483,7 +489,9 @@ class IkSidebandServerTest {
 			// 2. Create stale failed mounting result ("Stand pose not locked")
 			request(port, "POST", "/api/ik/mounting", """{"action":"start"}""")
 			val (_, mFailJson) = request(port, "POST", "/api/ik/mounting", """{"action":"stop"}""")
-			assertEquals("Stand pose not locked", mapper.readTree(mFailJson).get("mounting").get("lastResult").get("summary").asText())
+			assertEquals("SOLVING", mapper.readTree(mFailJson).get("mounting").get("state").asText())
+			awaitSolver(mgr, nowNs)
+			assertEquals("Stand pose not locked", mgr.mounting.lastResult?.summary)
 
 			// 3. Test mutual exclusion between mounting and proportions
 			request(port, "POST", "/api/ik/mounting", """{"action":"start"}""")
@@ -494,8 +502,6 @@ class IkSidebandServerTest {
 			assertEquals(0, mgr.mounting.bufferedFrameCount)
 
 			// 4. Feed valid squat sequence into Proportions, stop & apply(applyMounting=true) -> clears stale mounting.lastResult!
-			val qZero = FloatArray(36)
-			val aZero = FloatArray(27)
 			val rm = EulerAngles(EulerOrder.YZX, 0f, Math.toRadians(35.0).toFloat(), 0f).toQuaternion().unit()
 			for (i in 0 until 450) { // 18 s @ 25 Hz
 				val t = i * 0.04
@@ -511,16 +517,19 @@ class IkSidebandServerTest {
 				val bq = arrayOf(qHip, qWa, qCh, qTh, qTh, qSh, qSh, Quaternion.IDENTITY, Quaternion.IDENTITY)
 				for (k in 0 until 9) {
 					val qr = (bq[k] * rm).unit()
-					qZero[k * 4 + 0] = qr.x
-					qZero[k * 4 + 1] = qr.y
-					qZero[k * 4 + 2] = qr.z
-					qZero[k * 4 + 3] = qr.w
+					imus[k].setRotation(qr)
 				}
-				mgr.proportions.addDirectSampleV2(t, 0x7F, headP.x.toDouble(), headP.y.toDouble(), headP.z.toDouble(), qH, qZero, aZero)
+				tHead.setRotation(qH)
+				tHead.position = headP
+				nowNs += 40_000_000
+				stampPackets(all, nowNs)
+				mgr.proportions.captureTickFromSkeleton(skel, nowNs)
 			}
 			val (cStop, stopResp) = request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"stop"}""")
 			assertEquals(200, cStop)
-			assertTrue(mapper.readTree(stopResp).get("proportions").get("proposal").get("ok").asBoolean())
+			assertEquals("SOLVING", mapper.readTree(stopResp).get("proportions").get("captureState").asText())
+			awaitSolver(mgr, nowNs)
+			assertTrue(mgr.latestSnapshot.proportions.proposal?.ok == true)
 
 			val (cApp, appResp) = request(port, "POST", "/api/ik/proportions/calibrate", """{"action":"apply","applyMounting":true}""")
 			assertEquals(200, cApp)
@@ -687,12 +696,15 @@ class IkSidebandServerTest {
 					unassignedImus[k].setRotation(qr)
 					unassignedImus[k].setAcceleration(aLocal)
 				}
+				stampPackets(all, t0Ns + (t * 1e9).toLong())
 				mgr.preUpdatePose(t0Ns + (t * 1e9).toLong())
 			}
 
 			val (cStop, stopBody) = request(port, "POST", "/api/ik/setup", """{"action":"stop"}""")
 			assertEquals(200, cStop)
-			val stopNode = mapper.readTree(stopBody).get("firstTimeSetup")
+			assertEquals("SOLVING", mapper.readTree(stopBody).get("firstTimeSetup").get("state").asText())
+			awaitSolver(mgr)
+			val stopNode = mapper.readTree(request(port, "GET", "/api/ik/status").second).get("firstTimeSetup")
 			assertEquals("SOLVED", stopNode.get("state").asText())
 			assertTrue(stopNode.get("summary").get("ok").asBoolean())
 			assertEquals(7, stopNode.get("summary").get("unassignedDetectedCount").asInt())
@@ -731,7 +743,7 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":false,"strapAdaptationEnabled":false,"rigidSpineIkEnabled":false,"warmStartStraps":false,"lowImpactScheduling":true,"spineIkMode":"analytical","poseDisagreementGuardEnabled":false,"onlineMountingEnabled":false,"seatedDriftEnabled":false}""",
+				"""{"autoHeadingEnabled":false,"strapAdaptationEnabled":false,"rigidSpineIkEnabled":false,"warmStartStraps":false,"lowImpactScheduling":true,"spineIkMode":"analytical","onlineMountingEnabled":false,"seatedDriftEnabled":false}""",
 			)
 			assertEquals(200, cSet)
 
@@ -740,7 +752,7 @@ class IkSidebandServerTest {
 				port,
 				"POST",
 				"/api/ik/config",
-				"""{"autoHeadingEnabled":null,"strapAdaptationEnabled":null,"rigidSpineIkEnabled":null,"warmStartStraps":null,"proportionsPromptDismissed":true,"lowImpactScheduling":null,"spineIkMode":null,"poseDisagreementGuardEnabled":null,"onlineMountingEnabled":null,"seatedDriftEnabled":null}""",
+				"""{"autoHeadingEnabled":null,"strapAdaptationEnabled":null,"rigidSpineIkEnabled":null,"warmStartStraps":null,"proportionsPromptDismissed":true,"lowImpactScheduling":null,"spineIkMode":null,"onlineMountingEnabled":null,"seatedDriftEnabled":null}""",
 			)
 			assertEquals(200, cNull)
 			val cfg = mapper.readTree(nullResp).get("config")
@@ -751,7 +763,6 @@ class IkSidebandServerTest {
 			assertTrue(cfg.get("proportionsPromptDismissed").asBoolean())
 			assertTrue(cfg.get("lowImpactScheduling").asBoolean())
 			assertEquals("ANALYTICAL", cfg.get("spineIkMode").asText())
-			assertFalse(cfg.get("poseDisagreementGuardEnabled").asBoolean())
 			assertFalse(cfg.get("onlineMountingEnabled").asBoolean())
 			assertFalse(cfg.get("seatedDriftEnabled").asBoolean())
 		} finally {

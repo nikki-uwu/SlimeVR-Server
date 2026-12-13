@@ -349,38 +349,33 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	/**
 	 * Returns linear acceleration rotated into SteamVR world coordinates.
 	 */
-	fun getWorldAdjustedAccel(accel: Vector3): Vector3 {
-		if (accel.x == 0f && accel.y == 0f && accel.z == 0f) return Vector3.NULL
-		var spins = 0
-		while (true) {
-			val stamp = fixLock.tryOptimisticRead()
-			if (stamp != 0L) {
-				val isId = cachedLeftIsIdentity
-				val left = if (isId) Quaternion.IDENTITY else cachedLeftFix
-				if (fixLock.validate(stamp)) {
-					if (isId && !isDriftCompensationActive) return accel
-					return adjustToDrift(left).sandwich(accel)
-				}
-			}
-			if (++spins >= 64) {
-				if (spins >= 512) return getWorldAdjustedAccelFallback(accel)
-				Thread.yield()
-			}
-		}
+	fun getWorldAdjustedAccel(accel: Vector3): Vector3 = withWorldAdjustedAccel(accel) { it }
+
+	/** Fill the live sensor bus without returning a boxed Vector3 from the stamped read. */
+	internal fun writeWorldAdjustedAccel(accel: Vector3, out: DoubleArray, offset: Int): Boolean = withWorldAdjustedAccel(accel) { value ->
+		out[offset] = value.x.toDouble()
+		out[offset + 1] = value.y.toDouble()
+		out[offset + 2] = value.z.toDouble()
+		value.x.isFinite() && value.y.isFinite() && value.z.isFinite()
 	}
 
-	private fun getWorldAdjustedAccelFallback(accel: Vector3): Vector3 {
-		val readStamp = fixLock.readLock()
-		val isId: Boolean
-		val left: Quaternion
-		try {
-			isId = cachedLeftIsIdentity
-			left = if (isId) Quaternion.IDENTITY else cachedLeftFix
-		} finally {
-			fixLock.unlockRead(readStamp)
+	private inline fun <T> withWorldAdjustedAccel(accel: Vector3, result: (Vector3) -> T): T {
+		if (accel.x == 0f && accel.y == 0f && accel.z == 0f) return result(Vector3.NULL)
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) fixLock.readLock() else fixLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val isId = cachedLeftIsIdentity
+				val left = cachedLeftFix
+				if (locked) fixLock.unlockRead(stamp)
+				if (locked || fixLock.validate(stamp)) {
+					if (isId && !isDriftCompensationActive) return result(accel)
+					return result(adjustToDrift(left).sandwich(accel))
+				}
+			}
+			if (++spins >= 64) Thread.yield()
 		}
-		if (isId && !isDriftCompensationActive) return accel
-		return adjustToDrift(left).sandwich(accel)
 	}
 
 	/**

@@ -8,6 +8,7 @@ import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
 import dev.slimevr.unit.SlimebinTestCache
+import dev.slimevr.unit.awaitCalibration
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -299,7 +300,6 @@ class CalibrationAndMountingAntiFlipTest {
 					autoHeadingEnabled = false,
 					onlineMountingEnabled = false,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 					seatedDriftEnabled = false,
 					backgroundReferenceEstimatorEnabled = false,
 				),
@@ -360,10 +360,8 @@ class CalibrationAndMountingAntiFlipTest {
 				hmdRot = hmdRot,
 				connMask = connMask,
 				freshMask = null,
-				connPerSlot = null,
-				freshPerSlot = null,
-				qRaw = qRaw,
-				aRaw = aRaw,
+				qRaw = qRaw.captured(),
+				aRaw = aRaw.captured(),
 				isImu = isImu,
 				hasAcceleration = hasAccel,
 			)
@@ -748,10 +746,8 @@ class CalibrationAndMountingAntiFlipTest {
 			hmdRot = hmdRot,
 			connMask = connMask,
 			freshMask = null,
-			connPerSlot = null,
-			freshPerSlot = null,
-			qRaw = qRaw,
-			aRaw = aRawWorld,
+			qRaw = qRaw.captured(),
+			aRaw = aRawWorld.captured(),
 			isImu = isImu,
 			hasAcceleration = hasAccel,
 		)
@@ -891,9 +887,7 @@ class CalibrationAndMountingAntiFlipTest {
 			val cfg = UnifiedCalibrationSolver.SolveConfig(
 				fixedBoneLengths = false,
 				initialBoneLengthsM = DEFAULT_INIT_BONES_13,
-				enableO24PolarityCheck = true,
 				enableRoleVerification = true,
-				computeStrapWarmStart = true,
 				polarityMode = "auto",
 			)
 			val res = UnifiedCalibrationSolver.solve(capIn, cfg)
@@ -928,6 +922,7 @@ class CalibrationAndMountingAntiFlipTest {
 					mgr.firstTimeSetup.captureTickFromSkeleton(skel, nowNs)
 				}
 				mgr.handleFirstTimeSetupAction("stop")
+				mgr.awaitCalibration()
 				mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
 
 				val appliedO24 = mgr.firstTimeSetup.lastAppliedPolarityO24Idx
@@ -1009,6 +1004,7 @@ class CalibrationAndMountingAntiFlipTest {
 					mgr.mounting.tickFromSkeleton(skel, nowNs)
 				}
 				mgr.handleMountingAction("stop", applySwaps = false)
+				mgr.awaitCalibration()
 				assertNotNull(mgr.mounting.lastResult, "$label ContinuousMounting lastResult null")
 				assertEquals(
 					IkDefaults.O24_RZ_180,
@@ -1193,9 +1189,7 @@ class CalibrationAndMountingAntiFlipTest {
 				UnifiedCalibrationSolver.SolveConfig(
 					fixedBoneLengths = true,
 					initialBoneLengthsM = TRUE_BONES_13,
-					enableO24PolarityCheck = true,
 					enableRoleVerification = tc.roleSwapPair != null,
-					computeStrapWarmStart = true,
 					polarityMode = "auto",
 				),
 			)
@@ -1285,6 +1279,7 @@ class CalibrationAndMountingAntiFlipTest {
 						mgr.mounting.tickFromSkeleton(skel, nowNs)
 					}
 					mgr.handleMountingAction("stop", applySwaps = applySwaps)
+					mgr.awaitCalibration()
 				}
 
 				runMountingPass(applySwaps = false)
@@ -1351,7 +1346,8 @@ class CalibrationAndMountingAntiFlipTest {
 					val freshMon = TrackerAccelPolarityMonitor()
 					val rebindNs = System.nanoTime() + 50_000_000L
 					feedSyntheticFrame(st, 0, head, imus, rebindNs)
-					freshMon.updateFromSkeleton(skel, rebindNs)
+					mgr.frontEndBus.updateFromSkeleton(skel, rebindNs)
+					freshMon.updateFromSkeleton(skel, rebindNs, mgr.frontEndBus)
 					if (freshMon.getResolvedOp(activeSlot) != tc.expectedIkDefaultsOp ||
 						!freshMon.isSlotTrusted(activeSlot)
 					) {
@@ -1513,8 +1509,8 @@ class CalibrationAndMountingAntiFlipTest {
 				aFilt = aFilt,
 				wFilt = wFilt,
 				alphaFilt = alphaFilt,
+				accelOk = arrayOfNulls(kSlots),
 				imuOk = imuOk,
-				trackerPosOpt = arrayOfNulls(kSlots),
 			)
 			val rHmd0 = DoubleArray(9)
 			IkMath.rotYMat3(psiTrue + Math.toRadians(10.0), rHmd0, 0)
@@ -1587,6 +1583,8 @@ class CalibrationAndMountingAntiFlipTest {
 				}
 				val qFilt = arrayOfNulls<FloatArray>(kSlots)
 				qFilt[UnifiedCalibrationSolver.SLOT_CHEST] = qCh
+				val imuOk = arrayOfNulls<BooleanArray>(kSlots)
+				imuOk[UnifiedCalibrationSolver.SLOT_CHEST] = BooleanArray(n) { true }
 				val rRaw0 = Array(kSlots) {
 					DoubleArray(9).also { m ->
 						m[0] = 1.0
@@ -1622,8 +1620,8 @@ class CalibrationAndMountingAntiFlipTest {
 					aFilt = arrayOfNulls(kSlots),
 					wFilt = arrayOfNulls(kSlots),
 					alphaFilt = arrayOfNulls(kSlots),
-					imuOk = arrayOfNulls(kSlots),
-					trackerPosOpt = arrayOfNulls(kSlots),
+					accelOk = arrayOfNulls(kSlots),
+					imuOk = imuOk,
 				)
 				val stand = UnifiedCalibrationSolver.StandAnchorResult(
 					i0 = 0,
@@ -1635,6 +1633,8 @@ class CalibrationAndMountingAntiFlipTest {
 					rRaw0 = rRaw0,
 				)
 				val ctx = RoleVerificationContext(
+					work = RoleScratch(n),
+					pacer = null,
 					proc = proc,
 					stand = stand,
 					active = intArrayOf(UnifiedCalibrationSolver.SLOT_CHEST),
@@ -1694,9 +1694,7 @@ class CalibrationAndMountingAntiFlipTest {
 			val cfg = UnifiedCalibrationSolver.SolveConfig(
 				fixedBoneLengths = false,
 				initialBoneLengthsM = DEFAULT_INIT_BONES_13,
-				enableO24PolarityCheck = true,
 				enableRoleVerification = false,
-				computeStrapWarmStart = true,
 				polarityMode = "auto",
 			)
 			val r0 = UnifiedCalibrationSolver.solve(base.input, cfg)
@@ -1856,7 +1854,11 @@ class CalibrationAndMountingAntiFlipTest {
 						),
 					)
 					mgr.trackerPositionEstimator.setNominalPriorsFromSkeleton(skel)
-					val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(ws, skeleton = skel)
+					val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+						ws,
+						skeleton = skel,
+						measuredArmMask = (1 shl 6) or (1 shl 7),
+					)
 					assertEquals(8, loaded, "All 8 9T edges should load cleanly")
 
 					skel.updatePose(nowNs)
@@ -1909,7 +1911,7 @@ class CalibrationAndMountingAntiFlipTest {
 				}
 				mgr.trackerPositionEstimator.setNominalPriorsFromSkeleton(skel)
 				val uChY = -0.11
-				val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(
+				val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 					mapOf("HIP->CHEST" to doubleArrayOf(0.0, 0.14, -0.075, 0.0, uChY, 0.085)),
 					skeleton = skel,
 				)
@@ -1947,7 +1949,7 @@ class CalibrationAndMountingAntiFlipTest {
 				mgr.trackerPositionEstimator.setNominalPriorsFromSkeleton(skel)
 				val uWaY = 0.10
 				val uChY = -0.10
-				val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(
+				val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 					mapOf("HIP->CHEST" to doubleArrayOf(0.0, uWaY, -0.070, 0.0, uChY, 0.085)),
 					skeleton = skel,
 				)
@@ -1993,7 +1995,7 @@ class CalibrationAndMountingAntiFlipTest {
 				// u_p.y = -0.14 -> expected thigh axial y = -lTh - (-0.14) = -0.28 (distinct from midpoint -0.21)
 				val uPyL = -0.14
 				val uPyR = -0.12
-				val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(
+				val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 					mapOf(
 						"L_TH->L_SH" to doubleArrayOf(0.055, uPyL, 0.015, 0.040, 0.22, 0.010),
 						"R_TH->R_SH" to doubleArrayOf(-0.055, uPyR, 0.015, -0.040, 0.22, 0.010),
@@ -2044,7 +2046,7 @@ class CalibrationAndMountingAntiFlipTest {
 			val e8Prior = doubleArrayOf(0.0, 0.14, -0.075, 0.0, -0.11, 0.085)
 			val e4Prior = doubleArrayOf(0.055, -0.14, 0.015, 0.040, 0.22, 0.010)
 			val e5Prior = doubleArrayOf(-0.055, -0.12, 0.015, -0.040, 0.22, 0.010)
-			val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(
+			val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
 				mapOf(
 					"HIP->CHEST" to e8Prior,
 					"L_TH->L_SH" to e4Prior,
@@ -2062,6 +2064,7 @@ class CalibrationAndMountingAntiFlipTest {
 				mgr.firstTimeSetup.captureTickFromSkeleton(skel, nowNs)
 			}
 			mgr.handleFirstTimeSetupAction("stop")
+			mgr.awaitCalibration()
 
 			// Step live ticks while unpaused before Apply so frontEndBus is initialized on all 6T slots
 			val tLive0Ns = t0Ns + ((st.tSec[st.n - 1] + 0.05) * 1e9).toLong()

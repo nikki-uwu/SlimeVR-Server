@@ -3,11 +3,13 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -125,6 +127,7 @@ class ContinuousMountingCalibratorTest {
 	}
 
 	private class Slimebin50Hz(
+		val recorded: SlimebinTestCache.SlimebinSlice,
 		val t: DoubleArray,
 		val rc: IntArray,
 		val qRaw: Array<FloatArray>, // [n][9*4]
@@ -144,7 +147,7 @@ class ContinuousMountingCalibratorTest {
 			val q = s.qHmd[i]
 			floatArrayOf(q.x, q.y, q.z, q.w)
 		}
-		return Slimebin50Hz(s.t, s.rc, s.qRawFlat, s.qAdjFlat, s.aRawFlat, hmdPos, hmdRot)
+		return Slimebin50Hz(s, s.t, s.rc, s.qRawFlat, s.qAdjFlat, s.aRawFlat, hmdPos, hmdRot)
 	}
 
 	private fun loadSlimebin50Hz(file: File): Slimebin50Hz = toSlimebin50Hz(
@@ -256,9 +259,18 @@ class ContinuousMountingCalibratorTest {
 				val rm = mul3(mul3(transpose3(rRawMats[m][j]), yInv), rAdjMats[m][j])
 				rmList.add(rm)
 			}
-			rmGt[j] = IkMath.meanRotationSo3(rmList)
+			rmGt[j] = meanRotationSo3(rmList)
 		}
 		return rmGt
+	}
+
+	private fun meanRotationSo3(mats: List<DoubleArray>): DoubleArray {
+		if (mats.isEmpty()) return IkMath.identityMat3()
+		val sum = DoubleArray(9)
+		for (m in mats) {
+			for (i in 0 until 9) sum[i] += m[i]
+		}
+		return IkMath.projectToSo3(sum)
 	}
 
 	private fun evalYawErrDeg(
@@ -399,7 +411,6 @@ class ContinuousMountingCalibratorTest {
 			val fileName: String,
 			val snapState: String,
 			val snapStandLocked: Boolean,
-			val snapConfidentCount: Int,
 			val snapSquatPeakDeg: Double,
 			val outcome: ContinuousMountingCalibrator.SolveOutcome,
 			val postState: ContinuousMountingCalibrator.State,
@@ -447,6 +458,7 @@ class ContinuousMountingCalibratorTest {
 					val aWorld = Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2])
 					imus[k].setAcceleration(qRawK.inv().sandwich(aWorld))
 				}
+				sess.recorded.stampRecordedPose(skel, i, (ts * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
 			}
 
@@ -508,7 +520,6 @@ class ContinuousMountingCalibratorTest {
 				fileName = file.name,
 				snapState = snapBeforeStop.state,
 				snapStandLocked = snapBeforeStop.standLocked,
-				snapConfidentCount = snapBeforeStop.confidentCount,
 				snapSquatPeakDeg = snapBeforeStop.squatPeakDeg,
 				outcome = outcome,
 				postState = postState,
@@ -524,7 +535,6 @@ class ContinuousMountingCalibratorTest {
 		for (r in clipResults) {
 			assertEquals("CAPTURING", r.snapState, "Should have auto-locked standing and entered CAPTURING on ${r.fileName}")
 			assertTrue(r.snapStandLocked)
-			assertEquals(9, r.snapConfidentCount, "All 9 trackers must reach confident state on ${r.fileName}")
 			assertTrue(r.snapSquatPeakDeg > 45.0, "Expected squatPeakDeg > 45, got ${r.snapSquatPeakDeg}")
 
 			assertTrue(r.outcome.valid)
@@ -593,7 +603,7 @@ class ContinuousMountingCalibratorTest {
 		// Find exact standing R_stand to compute true thigh tilt so we feed ONLY shallow frames (th_tilt <= 25 deg)!
 		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
 		val rStand = Array(9) { k ->
-			IkMath.meanRotationSo3(
+			meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
@@ -689,7 +699,7 @@ class ContinuousMountingCalibratorTest {
 	}
 
 	@Test
-	fun testBowLeggedSquatPlusWalkMermaidRefinementAndCleanWalkZeroHarm() {
+	fun testBowLeggedSquatPlusWalkAndCleanWalkZeroHarm() {
 		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
 		val sess = loadSlimebin50Hz(REAL_SLIMEBIN_105837)
 		val rmGt = extractGroundTruthRMount(sess, 143.12, 3)
@@ -702,7 +712,7 @@ class ContinuousMountingCalibratorTest {
 		// (ZERO yaw reset between squat and walk; mean_leg_r ~ 0.876 >= 0.85 -> svf_band_ok = true)
 		val standIdx = sess.t.indices.filter { sess.t[it] in 137.4..138.8 }
 		val rStandGt = Array(9) { k ->
-			IkMath.meanRotationSo3(
+			meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
@@ -782,32 +792,16 @@ class ContinuousMountingCalibratorTest {
 		// Case A: Clean 0 deg squat + 30 s walk -> MUST have 0.00 deg thigh change & zero harm!
 		val cleanOut = walkOutcomes[0]
 		val cleanErrs = evalYawErrDeg(cleanOut.phiRad, cleanOut.qRawStand, rmGt)
-		val cleanThighDelta = abs(cleanOut.mermaidDeltaDeg[3]) + abs(cleanOut.mermaidDeltaDeg[4])
 		val cleanLegsMae = intArrayOf(3, 4, 5, 6).map { abs(cleanErrs[it]) }.average()
-		val cleanThighMae = 0.5 * (abs(cleanErrs[3]) + abs(cleanErrs[4]))
-		println(
-			"[ContinuousMount WalkClean] walkFwd=${cleanOut.walkFwdSamples}, mermaid=${cleanOut.mermaidRefined}, " +
-				"thighDelta=${"%.2f".format(cleanThighDelta)} deg, thighsMAE=${"%.2f".format(cleanThighMae)} deg, " +
-				"legsMAE=${"%.2f".format(cleanLegsMae)} deg, deltaLegs=${intArrayOf(3, 4, 5, 6).joinToString { "%.2f".format(cleanOut.mermaidDeltaDeg[it]) }}",
-		)
 		assertTrue(cleanOut.valid, "Clean squat+walk solve must be valid")
 		for (k in 0 until 7) {
 			assertTrue(cleanOut.confident[k], "Clean squat+walk observable tracker $k must be confident")
 		}
 		assertTrue(cleanOut.walkFwdSamples >= 150, "Expected >= 150 forward walk samples")
-		assertEquals(0.0, cleanThighDelta, 1e-6, "Clean 0 deg walk must apply 0.00 deg thigh Mermaid-Legs correction (zero harm!)")
 		assertTrue(cleanLegsMae < 1.5, "Clean 0 deg walk legs MAE must stay < 1.5 deg, got $cleanLegsMae")
 
-		// Case B: L5.7 [PhysicsFirst]: post-hoc mermaidRefined mutator retired to preserve Laplace/strapWarmStart consistency.
 		val bowOut = walkOutcomes[1]
-		val bowMaxDelta = intArrayOf(3, 4, 5, 6).maxOf { abs(bowOut.mermaidDeltaDeg[it]) }
-		println(
-			"[ContinuousMount WalkBow25] valid=${bowOut.valid}, walkFwd=${bowOut.walkFwdSamples}, " +
-				"mermaid=${bowOut.mermaidRefined}, maxDelta=${"%.2f".format(bowMaxDelta)} deg",
-		)
 		assertTrue(bowOut.valid, "Bow-legged squat + 30 s walk must still produce a valid solve")
-		assertFalse(bowOut.mermaidRefined, "Retired post-hoc mermaidRefined mutator must stay inactive")
-		assertEquals(0.0, bowMaxDelta, 1e-6, "Retired post-hoc mermaidDeltaDeg must remain 0.0")
 	}
 
 	@Test
@@ -902,7 +896,7 @@ class ContinuousMountingCalibratorTest {
 	)
 
 	@Test
-	fun testFullRate162Hz105837CleanAndBow25MermaidPlusZeroBufferRetention() {
+	fun testFullRate162Hz105837CleanAndBow25AndZeroBufferRetention() {
 		org.junit.jupiter.api.Assumptions.assumeTrue(REAL_SLIMEBIN_105837.exists(), "Local recording not present: ${REAL_SLIMEBIN_105837.path}")
 		val fullAll = loadSlimebinFullRateSlice(REAL_SLIMEBIN_105837, 136.0, 260.0, stride = 1)
 		val sess50 = loadSlimebin50Hz(REAL_SLIMEBIN_105837)
@@ -914,7 +908,7 @@ class ContinuousMountingCalibratorTest {
 
 		val standIdx = fullAll.t.indices.filter { fullAll.t[it] in 137.4..138.8 }
 		val rStandGt = Array(9) { k ->
-			IkMath.meanRotationSo3(
+			meanRotationSo3(
 				standIdx.map { idx ->
 					DoubleArray(9).also {
 						val o = k * 4
@@ -990,24 +984,16 @@ class ContinuousMountingCalibratorTest {
 		}
 		val cleanOut = outcomes162[0]
 		val cleanErrs = evalYawErrDeg(cleanOut.phiRad, cleanOut.qRawStand, rmGt)
-		val cleanThighDelta = abs(cleanOut.mermaidDeltaDeg[3]) + abs(cleanOut.mermaidDeltaDeg[4])
 		val cleanLegsMae = intArrayOf(3, 4, 5, 6).map { abs(cleanErrs[it]) }.average()
-		println("[ContinuousMount 162Hz Clean] walkFwd=${cleanOut.walkFwdSamples}, thighDelta=${"%.2f".format(cleanThighDelta)}, legsMAE=${"%.2f".format(cleanLegsMae)}")
 		assertTrue(cleanOut.valid)
 		for (k in 0 until 7) {
 			assertTrue(cleanOut.confident[k], "Clean 162 Hz observable tracker $k must be confident")
 		}
 		assertTrue(cleanOut.walkFwdSamples >= 150)
-		assertEquals(0.0, cleanThighDelta, 1e-6)
 		assertTrue(cleanLegsMae < 1.5)
 
-		// L5.7 [PhysicsFirst]: post-hoc mermaidRefined mutator retired to preserve Laplace/strapWarmStart consistency.
 		val bowOut = outcomes162[1]
-		val bowMaxDelta = intArrayOf(3, 4, 5, 6).maxOf { abs(bowOut.mermaidDeltaDeg[it]) }
-		println("[ContinuousMount 162Hz Bow25] valid=${bowOut.valid}, walkFwd=${bowOut.walkFwdSamples}, merm=${bowOut.mermaidRefined}, maxDelta=${"%.2f".format(bowMaxDelta)}")
 		assertTrue(bowOut.valid)
-		assertFalse(bowOut.mermaidRefined)
-		assertEquals(0.0, bowMaxDelta, 1e-6)
 	}
 
 	@Test
@@ -1040,6 +1026,7 @@ class ContinuousMountingCalibratorTest {
 						imus[k].dataTick()
 					}
 					// Keep timestamps deterministic at true recorded spacing (~6.2 ms >= 5 ms)
+					slWalk.recorded.stampRecordedPose(skel, i, nowNs)
 					cal.tickFromSkeleton(skel, nowNs)
 				}
 				cal.stopAndApply(skel, strap) to cal.bufferedFrameCount
@@ -1082,10 +1069,7 @@ class ContinuousMountingCalibratorTest {
 		val out105837 = pureWalkOuts[0].first
 		println("[NonSquatWalk 105837] valid=${out105837.valid}, summary=${out105837.result.summary}, walkFwd=${out105837.walkFwdSamples}")
 		assertTrue(out105837.valid)
-		assertTrue(
-			out105837.result.summary.contains("Unified Auto-Mount"),
-			"Expected Unified Auto-Mount pure walk summary: ${out105837.result.summary}",
-		)
+		assertTrue(out105837.result.appliedCount >= 7)
 		// Core torso + legs (HIP, WAIST, CHEST, L/R THIGH, L/R SHIN) should lock cleanly
 		for (k in intArrayOf(0, 1, 2, 3, 4, 5, 6)) {
 			assertTrue(out105837.confident[k], "Expected ${ContinuousMountingCalibrator.BODY_PARTS[k]} locked via pure walk chaining")
@@ -1298,6 +1282,7 @@ class ContinuousMountingCalibratorTest {
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -1410,6 +1395,7 @@ class ContinuousMountingCalibratorTest {
 					imusTurn[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imusTurn[k].setAcceleration(Vector3.NULL)
 				}
+				skelTurn.stampSyntheticPackets((t * 1e9).toLong())
 				calTurn.tickFromSkeleton(skelTurn, (t * 1e9).toLong())
 				t += dt
 			}
@@ -1500,6 +1486,7 @@ class ContinuousMountingCalibratorTest {
 				val aWorld = Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2])
 				imus[k].setAcceleration(qRawK.inv().sandwich(aWorld))
 			}
+			sess.recorded.stampRecordedPose(skel, i, (sess.t[i] * 1e9).toLong())
 			cal.tickFromSkeleton(skel, (sess.t[i] * 1e9).toLong())
 		}
 
@@ -1792,6 +1779,7 @@ class ContinuousMountingCalibratorTest {
 					imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k]!!.setAcceleration(Vector3.NULL)
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -1899,6 +1887,7 @@ class ContinuousMountingCalibratorTest {
 				imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 				imus[k]!!.setAcceleration(Vector3.NULL)
 			}
+			skel.stampSyntheticPackets((t * 1e9).toLong())
 			cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 			t += dt
 		}
@@ -1971,6 +1960,7 @@ class ContinuousMountingCalibratorTest {
 					imus[k]!!.setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k]!!.setAcceleration(Vector3.NULL)
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -2064,6 +2054,7 @@ class ContinuousMountingCalibratorTest {
 					val aWorld = Vector3(ar[ao + 0], ar[ao + 1], ar[ao + 2])
 					imus[k]!!.setAcceleration(qRawK.inv().sandwich(aWorld))
 				}
+				slFull.stampRecordedPose(skel, i, (ts * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
 			}
 			val realOut = cal.stopAndApply(skel)
@@ -2146,6 +2137,7 @@ class ContinuousMountingCalibratorTest {
 					tr.setAcceleration(qRawK.inv().sandwich(aWorld))
 					tr.dataTick()
 				}
+				fullAll.recorded.stampRecordedPose(skel, idx, tNs)
 				cal.tickFromSkeleton(skel, tNs)
 				tNs += stepNs
 			}
@@ -2184,10 +2176,12 @@ class ContinuousMountingCalibratorTest {
 				assertFalse(outcome.confident[8], "R_UA must stay unconfident without hand controllers")
 				assertFalse(strap.isEdgeGreen(6), "Unmounted L_UA edge E6 must not be promoted GREEN")
 				assertFalse(strap.isEdgeGreen(7), "Unmounted R_UA edge E7 must not be promoted GREEN")
-				assertFalse(strap.isAllGreen(), "9T without hand controllers must not report all GREEN")
+				assertTrue(strap.isAllGreen(), "9T solved torso+leg edges E0..E5 must report isAllGreen=true (E6/E7 static priors)")
 			}
 
 			// Also verify post-mounting walk frames verify cleanly without dropping GREEN
+			val busPostMnt = FrontEndSignalBus()
+			val psPostMnt = PostureAndStandingState()
 			for (idx in walkIdx.take(1500)) {
 				head.position = Vector3(fullAll.hmdPos[idx][0], fullAll.hmdPos[idx][1], fullAll.hmdPos[idx][2])
 				head.setRotation(Quaternion(fullAll.hmdRot[idx][3], fullAll.hmdRot[idx][0], fullAll.hmdRot[idx][1], fullAll.hmdRot[idx][2]).unit())
@@ -2202,7 +2196,9 @@ class ContinuousMountingCalibratorTest {
 					tr.setAcceleration(qRawK.inv().sandwich(aWorld))
 					tr.dataTick()
 				}
-				strap.updateFromSkeleton(skel, tNs)
+				busPostMnt.updateFromSkeleton(skel, tNs)
+				psPostMnt.updateFromSkeleton(skel, tNs, busPostMnt)
+				strap.updateFromSkeleton(skel, tNs, busPostMnt, psPostMnt)
 				tNs += stepNs
 			}
 			for (e in 0 until 6) {
@@ -2267,6 +2263,7 @@ class ContinuousMountingCalibratorTest {
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -2329,6 +2326,7 @@ class ContinuousMountingCalibratorTest {
 					val aWorld = Vector3(sl.aRaw[i][ao], sl.aRaw[i][ao + 1], sl.aRaw[i][ao + 2])
 					i02[k].setAcceleration(qRawK.inv().sandwich(aWorld))
 				}
+				sl.recorded.stampRecordedPose(s02, i, (sl.t[i] * 1e9).toLong())
 				cal02.tickFromSkeleton(s02, (sl.t[i] * 1e9).toLong())
 				if (!sawStandLock && cal02.state == ContinuousMountingCalibrator.State.CAPTURING) {
 					tStand = sl.t[i]
@@ -2447,6 +2445,7 @@ class ContinuousMountingCalibratorTest {
 					imusS[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imusS[k].setAcceleration(Vector3.NULL)
 				}
+				skelS.stampSyntheticPackets((ts * 1e9).toLong())
 				calS.tickFromSkeleton(skelS, (ts * 1e9).toLong())
 				ts += dt
 			}
@@ -2497,6 +2496,7 @@ class ContinuousMountingCalibratorTest {
 				val aWorld = Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2])
 				imus12[k].setAcceleration(qRawK.inv().sandwich(aWorld))
 			}
+			sess.recorded.stampRecordedPose(skel12, i, (sess.t[i] * 1e9).toLong())
 			cal12.tickFromSkeleton(skel12, (sess.t[i] * 1e9).toLong())
 		}
 		val out12 = cal12.stopAndApply(skel12)
@@ -2583,6 +2583,7 @@ class ContinuousMountingCalibratorTest {
 					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					imus[k].setAcceleration(Vector3.NULL)
 				}
+				skel.stampSyntheticPackets((t * 1e9).toLong())
 				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 				t += dt
 			}
@@ -2758,6 +2759,7 @@ class ContinuousMountingCalibratorTest {
 				imus[k].setAcceleration(Vector3.NULL)
 				imus[k].dataTick()
 			}
+			skel.stampSyntheticPackets((t * 1e9).toLong())
 			cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 			t += dt
 		}
@@ -2949,6 +2951,7 @@ class ContinuousMountingCalibratorTest {
 						imus[k].setAcceleration(Vector3.NULL)
 						imus[k].dataTick()
 					}
+					skel.stampSyntheticPackets((t * 1e9).toLong())
 					cal.tickFromSkeleton(skel, (t * 1e9).toLong())
 					t += 0.02
 				}
@@ -3004,6 +3007,7 @@ class ContinuousMountingCalibratorTest {
 						val aWorld = Vector3(sess.aRaw[i][ao], sess.aRaw[i][ao + 1], sess.aRaw[i][ao + 2])
 						imus[k].setAcceleration(qRawK.inv().sandwich(aWorld))
 					}
+					sess.recorded.stampRecordedPose(skel, i, (ts * 1e9).toLong())
 					cal.tickFromSkeleton(skel, (ts * 1e9).toLong())
 				}
 				val out = cal.stopAndApply(skel, strap)
@@ -3073,23 +3077,14 @@ class ContinuousMountingCalibratorTest {
 				cal.ingestDirectSample(simT + (tArr[i] - t0), 511, qFrames[i], aFrames[i], hp, hr)
 			}
 			return cal.stopAndSolve(
-				headShift = 0.14266,
-				neckLength = 0.07949,
-				shouldersWidth = 0.35,
-				shouldersDistance = 0.08,
-				upperArmLength = 0.31701,
-				lowerArmLength = 0.29422,
-				upperChestLen = 0.19991,
-				chestLen = 0.19991,
-				waistLen = 0.18464,
-				hipLen = 0.041122817,
-				upperLegLen = 0.41781,
-				lowerLegLen = 0.50828,
-				hipsWidth = 0.26,
+				bones = doubleArrayOf(
+					0.14266, 0.07949, 0.19991, 0.19991, 0.18464, 0.041122817,
+					0.41781, 0.50828, 0.26, 0.35, 0.08, 0.31701, 0.29422,
+				),
 			)
 		}
 
-		// Worst-case asymmetric + Haar-uniform 3D SO(3) mounting on all 9 raw slots + O_24 Rz(180) on physical HIP
+		// Worst-case asymmetric + Haar-uniform 3D SO(3) mounting on all 9 raw slots + Rz Rz(180) on physical HIP
 		val rng = Random(4242L)
 		val rRand = Array(9) { s ->
 			DoubleArray(9).also { m ->
@@ -3452,20 +3447,15 @@ class ContinuousMountingCalibratorTest {
 					trs8[idx].setAcceleration(qRawK.inv().sandwich(aWorld))
 					trs8[idx].dataTick()
 				}
+				skel8.stampSyntheticPackets((t * 1e9).toLong())
 				cal8.tickFromSkeleton(skel8, (t * 1e9).toLong())
 			}
 			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal8.state)
 
 			val out8 = cal8.stopAndApply(skel8)
 			assertTrue(out8.valid, "8T (6T + 2 feet) Auto-Mount must solve cleanly")
-			assertNotNull(out8.footOutcomes, "8T footOutcomes must be populated")
-			val footOutcomes8 = requireNotNull(out8.footOutcomes)
-			val lFo = footOutcomes8[TrackerPosition.LEFT_FOOT]
-			val rFo = footOutcomes8[TrackerPosition.RIGHT_FOOT]
-			assertNotNull(lFo, "LEFT_FOOT outcome expected")
-			assertNotNull(rFo, "RIGHT_FOOT outcome expected")
-			assertTrue(lFo!!.confident, "LEFT_FOOT must reach confident state")
-			assertTrue(rFo!!.confident, "RIGHT_FOOT must reach confident state")
+			assertTrue(out8.connected[9] && out8.confident[9])
+			assertTrue(out8.connected[10] && out8.confident[10])
 			assertEquals(8, out8.result.appliedCount, "All 8 trackers (6 core + 2 feet) must apply")
 			assertFalse(trs8[6].needReset, "LEFT_FOOT needReset must clear after applyOutcomeToSkeleton")
 			assertFalse(trs8[7].needReset, "RIGHT_FOOT needReset must clear after applyOutcomeToSkeleton")
@@ -3524,9 +3514,9 @@ class ContinuousMountingCalibratorTest {
 					setRotation(Quaternion.IDENTITY)
 				}
 			}
-			assertTrue(PhysicsProportionsCalibrator.isOpticalSafeImu(body9[0]), "IMU slot 0 must classify as optical-safe IMU")
-			assertFalse(PhysicsProportionsCalibrator.isOpticalSafeImu(body9[7]), "Optical 6-DoF L_UA must NOT classify as IMU")
-			assertFalse(PhysicsProportionsCalibrator.isOpticalSafeImu(body9[8]), "Optical 6-DoF R_UA must NOT classify as IMU")
+			assertTrue(dev.slimevr.tracking.processor.ik.IkDefaults.isPhysicalBodyImuBase(body9[0]), "IMU slot 0 must classify as optical-safe IMU")
+			assertFalse(dev.slimevr.tracking.processor.ik.IkDefaults.isPhysicalBodyImuBase(body9[7]), "Optical 6-DoF L_UA must NOT classify as IMU")
+			assertFalse(dev.slimevr.tracking.processor.ik.IkDefaults.isPhysicalBodyImuBase(body9[8]), "Optical 6-DoF R_UA must NOT classify as IMU")
 			assertTrue(IkDefaults.isExternal6DofOptical(body9[7]), "Optical 6-DoF L_UA must classify as external 6-DoF optical")
 			assertTrue(IkDefaults.isExternal6DofOptical(body9[8]), "Optical 6-DoF R_UA must classify as external 6-DoF optical")
 			assertFalse(body9[7].allowMounting, "External 6-DoF optical L_UA matches real Vive/Tundra with allowMounting=false")
@@ -3596,6 +3586,7 @@ class ContinuousMountingCalibratorTest {
 					}
 					body9[k].dataTick()
 				}
+				skel9.stampSyntheticPackets((t * 1e9).toLong())
 				calMix.tickFromSkeleton(skel9, (t * 1e9).toLong())
 				t += dt
 			}
@@ -3617,7 +3608,7 @@ class ContinuousMountingCalibratorTest {
 			assertEquals(optMountBefore8, body9[8].resetsHandler.mountRotFix, "Optical R_UA mountRotFix must never be mutated")
 			assertTrue(
 				outMix.accelPolarityFaults.none { it.slot == 7 || it.slot == 8 },
-				"Optical 6-DoF trackers must never trigger O_24 polarity faults",
+				"Optical 6-DoF trackers must never trigger Rz polarity faults",
 			)
 			assertEquals(
 				0,
@@ -3665,14 +3656,11 @@ class ContinuousMountingCalibratorTest {
 				planarity = DoubleArray(9) { 0.99 },
 				confident = BooleanArray(9) { it < 7 },
 				connected = BooleanArray(9) { it < 7 },
-				mermaidRefined = false,
-				mermaidDeltaDeg = DoubleArray(9),
 				walkFwdSamples = 0,
 				result = ContinuousMountingCalibrator.MountingResult(
 					appliedCount = 7,
 					totalCount = 7,
 					skippedParts = emptyList(),
-					mermaidRefined = false,
 					summary = "ok",
 				),
 			)

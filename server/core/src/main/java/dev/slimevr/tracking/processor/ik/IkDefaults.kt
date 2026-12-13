@@ -1,5 +1,6 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Vector3
 import kotlin.math.PI
@@ -7,8 +8,22 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** Shared slot indices, O_24 polarity group helpers, tracker predicates, and tuning constants for the Pure-Kotlin IK & Auto-Heading stack. */
+/** Shared slot indices, Rz polarity group helpers, tracker predicates, and tuning constants for the Pure-Kotlin IK & Auto-Heading stack. */
 object IkDefaults {
+	/** Assignment is stable during RF loss. Only a genuinely single pelvis tracker occupies slot zero alone. */
+	internal fun sensor(s: HumanSkeleton, slot: Int): Tracker? = when (slot) {
+		0 -> s.hipTracker ?: s.waistTracker
+		1 -> if (s.hipTracker == null) null else s.waistTracker
+		2 -> s.chestTracker ?: s.upperChestTracker
+		3 -> s.leftUpperLegTracker
+		4 -> s.rightUpperLegTracker
+		5 -> s.leftLowerLegTracker
+		6 -> s.rightLowerLegTracker
+		7 -> s.leftUpperArmTracker
+		8 -> s.rightUpperArmTracker
+		else -> null
+	}
+
 	const val IMU_HIP = 0
 	const val IMU_WAIST = 1
 	const val IMU_CHEST = 2
@@ -54,6 +69,13 @@ object IkDefaults {
 	const val O24_RZ_90 = 1
 	const val O24_RZ_180 = 2
 	const val O24_RZ_270 = 3
+
+	/** Quarter turns around PCB Z (aliases for indices 0..3 of O_24). */
+	const val RZ_IDENTITY = O24_IDENTITY
+	const val RZ_90 = O24_RZ_90
+	const val RZ_180 = O24_RZ_180
+	const val RZ_270 = O24_RZ_270
+	const val RZ_OP_COUNT = 4
 
 	@JvmField
 	val O24_PERM: IntArray = intArrayOf(
@@ -230,6 +252,38 @@ object IkDefaults {
 			else -> az
 		} *
 			O24_SIGN[base + 2]
+	}
+
+	@JvmStatic
+	fun rzLabel(op: Int) = when (op) {
+		RZ_90 -> "Rz90"
+		RZ_180 -> "Rz180"
+		RZ_270 -> "Rz270"
+		else -> "I"
+	}
+
+	fun applyRz(op: Int, v: Vector3): Vector3 = when (op) {
+		RZ_90 -> Vector3(-v.y, v.x, v.z)
+		RZ_180 -> Vector3(-v.x, -v.y, v.z)
+		RZ_270 -> Vector3(v.y, -v.x, v.z)
+		else -> v
+	}
+
+	@JvmStatic
+	fun applyRzInto(op: Int, x: Double, y: Double, z: Double, out: DoubleArray, off: Int) {
+		out[off] = when (op) {
+			RZ_90 -> -y
+			RZ_180 -> -x
+			RZ_270 -> y
+			else -> x
+		}
+		out[off + 1] = when (op) {
+			RZ_90 -> x
+			RZ_180 -> -y
+			RZ_270 -> -x
+			else -> y
+		}
+		out[off + 2] = z
 	}
 
 	/** True iff [t] is non-null and actively sending live tracking data (`OK` or `BUSY`). */

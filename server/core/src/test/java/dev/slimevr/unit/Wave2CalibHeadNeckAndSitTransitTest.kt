@@ -204,7 +204,7 @@ class Wave2CalibHeadNeckAndSitTransitTest : Wave2ProtocolTestBase() {
 					qRaw[qo + 3] = qr.w
 				}
 			}
-			return ContinuousMountingCalibrator.solveBatchWithSmartStand(
+			return batchMount(
 				nTotal = n,
 				tSec = tSec,
 				connMask = connMask,
@@ -212,7 +212,6 @@ class Wave2CalibHeadNeckAndSitTransitTest : Wave2ProtocolTestBase() {
 				aRaw = aRaw,
 				hmdPos = hmdPos,
 				hmdRot = hmdRot,
-				connCopy = connCopy,
 				armsCopy = armsCopy,
 			)
 		}
@@ -220,15 +219,15 @@ class Wave2CalibHeadNeckAndSitTransitTest : Wave2ProtocolTestBase() {
 		// Case 1: Squat -> Sit bout (epPk = 105 deg > 92 deg) with lateral knee splay ONLY during the seated
 		// hold (> 85 deg) so global Stage-1 planarity fails (< 3.0) and Drop-In #5's [12..70 deg] upright-shin
 		// sagittal transit corridor must isolate the clean descent/ascent and recover phiRad accurately.
-		val lHead = ContinuousMountingCalibrator.DEFAULT_HEAD_SHIFT_M
-		val lNeck = ContinuousMountingCalibrator.DEFAULT_NECK_LENGTH_M
+		val lHead = 0.10
+		val lNeck = 0.10
 		val lSpine =
-			ContinuousMountingCalibrator.DEFAULT_HIP_LEN_M +
-				ContinuousMountingCalibrator.DEFAULT_WAIST_LEN_M +
-				ContinuousMountingCalibrator.DEFAULT_CHEST_LEN_M +
-				ContinuousMountingCalibrator.DEFAULT_UPPER_CHEST_LEN_M
-		val lTh = ContinuousMountingCalibrator.DEFAULT_UPPER_LEG_LEN_M
-		val lLleg = ContinuousMountingCalibrator.DEFAULT_LOWER_LEG_LEN_M
+			0.04 +
+				0.20 +
+				0.16 +
+				0.16
+		val lTh = 0.42
+		val lLleg = 0.50
 		val hAnk = 0.125 * lLleg
 		val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
 		val yFloor = 1.65 - (hAnk + lTi + lTh + lSpine + lNeck)

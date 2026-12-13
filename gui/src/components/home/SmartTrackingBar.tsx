@@ -11,7 +11,6 @@ import { FullResetIcon } from '@/components/commons/icon/ResetIcon';
 import { RecordIcon } from '@/components/commons/icon/RecordIcon';
 import { SkiIcon } from '@/components/commons/icon/SkiIcon';
 import { CloseIcon } from '@/components/commons/icon/CloseIcon';
-import { CheckIcon } from '@/components/commons/icon/CheckIcon';
 import {
   useSmartTracking,
   TrackerPositionSnapshot,
@@ -128,6 +127,7 @@ export function SmartTrackingBar() {
   const sharkBypassed = config.sharkEnabled === false;
   const cardToggleDisabled = sharkBypassed;
 
+  const solving = mounting?.state === 'SOLVING';
   const mountingActive = !!mounting && mounting.state !== 'IDLE';
   const mountResultKey = mounting?.lastResult
     ? `${mounting.lastResult.summary}|${mounting.savedRecordingName ?? ''}`
@@ -306,16 +306,6 @@ export function SmartTrackingBar() {
     }
   };
 
-  const mountPerTrackerTooltip =
-    mounting && mounting.perTracker && mounting.perTracker.length > 0
-      ? mounting.perTracker
-          .map(
-            (t) =>
-              `${t.bodyPart}: ${Math.round(t.peakTiltDeg)} deg${t.confident ? ' OK' : ''}`
-          )
-          .join(' | ')
-      : '';
-
   const bypassedTooltipText = l10n.getString(
     'home-smart_tracking-settings-master_shark_off_note'
   );
@@ -391,7 +381,7 @@ export function SmartTrackingBar() {
             >
               <button
                 type="button"
-                disabled={busyKey === 'mounting'}
+                disabled={busyKey === 'mounting' || solving}
                 onClick={handleAutoMountPrimary}
                 className={classNames(
                   'flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-standard-bold transition-colors cursor-pointer',
@@ -408,11 +398,13 @@ export function SmartTrackingBar() {
                   </span>
                 )}
                 <span>
-                  {mountingActive
-                    ? l10n.getString(
-                        'home-smart_tracking-auto_mount-stop_apply'
-                      )
-                    : l10n.getString('home-smart_tracking-auto_mount')}
+                  {solving
+                    ? 'Calculating mounts...'
+                    : mountingActive
+                      ? l10n.getString(
+                          'home-smart_tracking-auto_mount-stop_apply'
+                        )
+                      : l10n.getString('home-smart_tracking-auto_mount')}
                 </span>
               </button>
             </Tooltip>
@@ -494,76 +486,29 @@ export function SmartTrackingBar() {
 
       {/* Slim 1-line Auto Mount live status banner (only while active) */}
       {mountingActive && mounting && (
-        <Tooltip
-          preferedDirection="bottom"
-          disabled={!mountPerTrackerTooltip}
-          content={<Typography>{mountPerTrackerTooltip}</Typography>}
-        >
-          <div className="mx-5 bg-background-60 rounded-lg px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 border border-accent-background-20 border-opacity-50">
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={classNames(
-                  'w-2 h-2 rounded-full flex-shrink-0',
-                  mounting.state === 'CAPTURING' || mounting.state === 'MOVING'
-                    ? 'bg-status-success animate-pulse'
-                    : 'bg-status-warning animate-pulse'
-                )}
-              />
-              <Typography truncate>
-                {mounting.state === 'SETTLING'
-                  ? l10n.getString('home-smart_tracking-auto_mount-settling')
-                  : mounting.state === 'STANDING' ||
-                      mounting.state === 'STAND_LOCK'
-                    ? l10n.getString('home-smart_tracking-auto_mount-standing')
-                    : l10n.getString(
-                        'home-smart_tracking-auto_mount-capturing'
-                      )}
-              </Typography>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
-              <Typography color="secondary">
-                {`${formatDuration(mounting.elapsedSec)} / 05:00`}
-              </Typography>
-              {(mounting.state === 'CAPTURING' ||
-                mounting.state === 'MOVING') && (
-                <>
-                  <Typography color="secondary">|</Typography>
-                  <Typography color="secondary" bold>
-                    {l10n.getString('home-smart_tracking-auto_mount-peak', {
-                      deg: Math.round(
-                        Number.isFinite(mounting.squatPeakDeg)
-                          ? mounting.squatPeakDeg
-                          : 0
-                      ),
-                    })}
-                  </Typography>
-                  <Typography color="secondary">|</Typography>
-                  <Typography color="secondary" bold>
-                    {l10n.getString(
-                      'home-smart_tracking-auto_mount-ready_count',
-                      {
-                        ready: mounting.confidentCount,
-                        total: mounting.totalConnected,
-                      }
-                    )}
-                  </Typography>
-                  {mounting.walkFwdSamples >= 150 && (
-                    <span className="inline-flex items-center gap-1 text-standard-bold text-status-success bg-status-success bg-opacity-20 rounded-md px-2 py-0.5">
-                      <span className="fill-status-success flex items-center">
-                        <CheckIcon size={10} />
-                      </span>
-                      <span>
-                        {l10n.getString(
-                          'home-smart_tracking-auto_mount-walk_polish_ready'
-                        )}
-                      </span>
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        </Tooltip>
+        <div className="mx-5 bg-background-60 rounded-lg px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 border border-accent-background-20 border-opacity-50">
+          <Typography truncate>
+            {solving
+              ? 'Keep your trackers in place while the calculation finishes.'
+              : mounting.state === 'SETTLING'
+                ? l10n.getString('home-smart_tracking-auto_mount-settling')
+                : mounting.state === 'STANDING'
+                  ? l10n.getString('home-smart_tracking-auto_mount-standing')
+                  : l10n.getString('home-smart_tracking-auto_mount-capturing')}
+          </Typography>
+          {!solving && (
+            <Typography color="secondary">
+              {`${formatDuration(mounting.elapsedSec)} / 05:00`}
+            </Typography>
+          )}
+          {mounting.standLocked && !solving && (
+            <Typography color="secondary" bold>
+              {l10n.getString('home-smart_tracking-auto_mount-peak', {
+                deg: Math.round(mounting.squatPeakDeg),
+              })}
+            </Typography>
+          )}
+        </div>
       )}
 
       {/* Slim dismissible Auto Mount result chip after Stop & Apply */}
@@ -596,17 +541,10 @@ export function SmartTrackingBar() {
                 <Typography truncate>
                   {mounting.lastResult.skippedParts.length === 0 &&
                   mounting.lastResult.appliedCount > 0
-                    ? `${l10n.getString(
-                        'home-smart_tracking-auto_mount-applied',
-                        {
-                          applied: mounting.lastResult.appliedCount,
-                          total: mounting.lastResult.totalCount,
-                        }
-                      )}${
-                        mounting.lastResult.mermaidRefined
-                          ? ` ${l10n.getString('home-smart_tracking-auto_mount-mermaid_polish')}`
-                          : ''
-                      }`
+                    ? l10n.getString('home-smart_tracking-auto_mount-applied', {
+                        applied: mounting.lastResult.appliedCount,
+                        total: mounting.lastResult.totalCount,
+                      })
                     : mounting.lastResult.skippedParts.length > 0
                       ? l10n.getString(
                           'home-smart_tracking-auto_mount-applied_partial',

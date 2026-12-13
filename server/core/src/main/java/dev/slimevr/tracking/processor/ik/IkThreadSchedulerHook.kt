@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object IkThreadSchedulerHook {
 	enum class ThreadRole {
+		CALIB_SOLVER,
 		AUTO_HEADING_WORKER,
 		BACKGROUND_IO,
 		LATENCY_CRITICAL_SERVER,

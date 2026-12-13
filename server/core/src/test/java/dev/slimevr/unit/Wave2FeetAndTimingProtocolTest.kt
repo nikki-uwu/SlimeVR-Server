@@ -5,14 +5,16 @@ import dev.slimevr.VRServer
 import dev.slimevr.config.ConfigManager
 import dev.slimevr.config.MountingMethods
 import dev.slimevr.math.Angle
-import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
+import dev.slimevr.tracking.processor.ik.BgSamples
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HMD
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.processor.stayaligned.StayAligned
 import dev.slimevr.tracking.processor.stayaligned.adjust.TrackerYaw
@@ -125,10 +127,8 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 				planarity = plan9,
 				confident = conf9,
 				connected = conn9,
-				mermaidRefined = false,
-				mermaidDeltaDeg = DoubleArray(ContinuousMountingCalibrator.NUM_TRACKERS),
 				walkFwdSamples = 0,
-				result = ContinuousMountingCalibrator.MountingResult(6, 6, emptyList(), false, "ok"),
+				result = ContinuousMountingCalibrator.MountingResult(6, 6, emptyList(), "ok"),
 			)
 
 			val applied = ContinuousMountingCalibrator.applyOutcomeToSkeleton(
@@ -462,84 +462,31 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 	// =========================================================================
 
 	@Test
-	fun pillar4_bgRef500HzWith90HzHmd_neverFalseLatchesAndLatchesAfter65msFreeze() {
-		val bgRef = BackgroundReferenceEstimator(startBackgroundWorker = false)
-		val qImu36 = DoubleArray(36).also { arr ->
-			for (k in 0 until 9) arr[k * 4 + 3] = 1.0
-		}
-		val aWorld27 = DoubleArray(27)
-		val pHmd3 = doubleArrayOf(0.0, 1.65, 0.0)
-		val qHmd4 = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
-		val fresh9 = BooleanArray(9) { true }
-
-		val dtNs500Hz = 2_000_000L // 500 Hz (2 ms)
-		var nowNs = 1_000_000_000L
-
-		// Phase 1: 3.0 s @ 500 Hz (1500 ticks) with 90 Hz HMD updates (5-6 identical ticks between updates)
-		var lastHmdStep = -1
-		for (tick in 0 until 1500) {
-			val tS = tick * 0.002
-			val hmdFrame = (tS * 90.0).toInt()
-			if (hmdFrame != lastHmdStep) {
-				lastHmdStep = hmdFrame
-				val th = hmdFrame / 90.0
-				pHmd3[0] = 0.06 * sin(2.0 * PI * 0.7 * th)
-				pHmd3[1] = 1.65 + 0.03 * sin(2.0 * PI * 1.1 * th)
-				pHmd3[2] = 0.04 * cos(2.0 * PI * 0.5 * th)
-				val qh = eulerYzxDeg(4.0 * sin(th), 18.0 * sin(0.8 * th), 0.0)
-				qHmd4[0] = qh.x.toDouble()
-				qHmd4[1] = qh.y.toDouble()
-				qHmd4[2] = qh.z.toDouble()
-				qHmd4[3] = qh.w.toDouble()
+	fun pillar4_bgRef500HzWith90HzHmdDropsOnlyActualHolds() {
+		val head = makeHmd(75)
+		val sensors = CORE_6T_POSITIONS.mapIndexed { i, position -> makePhysicalImu(76 + i, position) }
+		val skeleton = makeSkeleton(listOf(head) + sensors)
+		val manager = skeleton.ikHeadingManager
+		val bus = manager.frontEndBus
+		val samples = BgSamples()
+		// 90 Hz display sampled by a 500 Hz server, then repeated packets for 120 ms.
+		for (tick in 0 until 1620) {
+			val now = 1_000_000_000L + tick * 2_000_000L
+			val frame = tick * 90 / 500
+			if (tick !in 1500 until 1560) {
+				val t = frame / 90.0
+				head.position = Vector3((0.06 * sin(4.4 * t)).toFloat(), 1.65f, (0.04 * cos(3.1 * t)).toFloat())
+				head.setRotation(eulerYzxDeg(4.0 * sin(t), 18.0 * sin(0.8 * t), 0.0))
 			}
-			bgRef.ingestDirect(
-				nowNs = nowNs,
-				qImuXyzw9x4 = qImu36,
-				aWorld9x3 = aWorld27,
-				pHmd3 = pHmd3,
-				qHmdXyzw4 = qHmd4,
-				fresh9 = fresh9,
-				natOk = true,
-			)
-			nowNs += dtNs500Hz
+			setLastDataTickNs(head, now)
+			for (sensor in sensors) setLastDataTickNs(sensor, now)
+			bus.updateFromSkeleton(skeleton, now)
+			samples.ingest(skeleton, bus, now, tick * 0.002, manager.onlineMounting)
 		}
-
-		val flagsPhase1 = readBgRefRingFlags(bgRef)
-		assertTrue(flagsPhase1.size >= 100, "50 Hz ring must receive >= 100 decimated frames over 3 s (got ${flagsPhase1.size})")
-		var badBaseCountPhase1 = 0
-		for (fl in flagsPhase1) {
-			if ((fl and RFLAG_BAD_BASE) != 0) badBaseCountPhase1++
-		}
-		assertEquals(
-			0,
-			badBaseCountPhase1,
-			"RFLAG_BAD_BASE must NEVER false-latch at 500 Hz with 90 Hz HMD (5-6 identical ticks)",
-		)
-
-		// Phase 2: Hold HMD bit-identical for 0.12 s (60 ticks @ 500 Hz, well past 0.065 s freeze threshold)
-		val countBeforeFreeze = flagsPhase1.size
-		for (tick in 0 until 60) {
-			bgRef.ingestDirect(
-				nowNs = nowNs,
-				qImuXyzw9x4 = qImu36,
-				aWorld9x3 = aWorld27,
-				pHmd3 = pHmd3,
-				qHmdXyzw4 = qHmd4,
-				fresh9 = fresh9,
-				natOk = true,
-			)
-			nowNs += dtNs500Hz
-		}
-
-		val flagsPhase2 = readBgRefRingFlags(bgRef)
-		var latchedFreezeFrames = 0
-		for (i in countBeforeFreeze until flagsPhase2.size) {
-			if ((flagsPhase2[i] and RFLAG_BAD_BASE) != 0) latchedFreezeFrames++
-		}
-		assertTrue(
-			latchedFreezeFrames >= 1,
-			"Holding HMD bit-identical for >= 0.065 s must cleanly latch RFLAG_BAD_BASE",
-		)
+		assertEquals(162L, samples.end)
+		for (i in 0 until 150) assertTrue(samples.flags[i] and HMD != 0, "Unexpected freeze at $i")
+		assertTrue(samples.flags[155] and HMD == 0, "Fresh identical packets cannot conceal a freeze")
+		assertTrue(samples.flags[161] and HMD != 0, "Live motion must recover")
 	}
 
 	@Test
@@ -696,7 +643,8 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 		val rShin = imus[5]
 		val skel = makeSkeleton(listOf(head) + imus)
 		val otpe = OnlineTrackerPositionEstimator().apply { onMountingOrFullReset(skel) }
-		val k9 = HighDisturbanceTrackerFilter()
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
 
 		val dtNs = 5_000_000L // 200 Hz server loop
 		var nowNs = 20_000_000_000L
@@ -718,20 +666,17 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 				tr.setAcceleration(Vector3.NULL)
 				setLastDataTickNs(tr, lastImuTickNs)
 			}
-			otpe.updateFromSkeleton(skel, nowNs)
-			k9.update(skel, otpe, null, nowNs)
+			bus.updateFromSkeleton(skel, nowNs)
+			posture.updateFromSkeleton(skel, nowNs, bus)
+			otpe.updateFromSkeleton(skel, nowNs, bus, posture)
 			nowNs += dtNs
 		}
 
-		// All 6 core 50 Hz trackers must stay unmuted in K9 and usable in OTPE
-		for (slot in intArrayOf(0, 2, 3, 4, 5, 6)) {
-			assertTrue(readK9OkMute(k9, slot), "50 Hz tracker slot $slot must remain unmuted in K9")
-			assertFalse(k9.isSlotDamped(slot), "Healthy 50 Hz tracker slot $slot must not be damped")
-		}
+		// All 6 core 50 Hz trackers must stay usable on FrontEndSignalBus
 		assertEquals(
 			CORE_6T_MASK,
-			otpe.svfUsableSlotMask and CORE_6T_MASK,
-			"All 6 core 50 Hz slots must be usable in OTPE svfUsableSlotMask",
+			bus.svfUsableSlotMask and CORE_6T_MASK,
+			"All 6 core 50 Hz slots must be usable in FrontEndSignalBus svfUsableSlotMask",
 		)
 
 		// Phase 2: Power off / disconnect ONLY LEFT_LOWER_LEG (slot 5) at a held pose.
@@ -764,8 +709,9 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 					}
 				}
 				skel.updatePose()
-				otpe.updateFromSkeleton(skel, nowNs)
-				k9.update(skel, otpe, null, nowNs)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				otpe.updateFromSkeleton(skel, nowNs, bus, posture)
 				nowNs += dtNs
 			}
 
@@ -785,23 +731,17 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 				"Live R_SHIN must continue tracking anatomical -25 deg bend normally when L_SHIN is $deadStatus (angleRShin=$angleRShin)",
 			)
 
-			// 2. K9 mutes ONLY slot 5 (L_SHIN); all other 5 core slots stay unmuted
-			assertFalse(readK9OkMute(k9, IkDefaults.IMU_L_SHIN), "K9 must mute $deadStatus L_SHIN")
-			for (slot in intArrayOf(0, 2, 3, 4, 6)) {
-				assertTrue(readK9OkMute(k9, slot), "K9 must keep healthy slot $slot unmuted when L_SHIN is $deadStatus")
-			}
-
-			// 3. OTPE drops ONLY bit 5 (L_SHIN) while keeping all 5 healthy core slots in svfUsableSlotMask
+			// 2. FrontEndSignalBus drops ONLY bit 5 (L_SHIN) while keeping all 5 healthy core slots in svfUsableSlotMask
 			val expectedHealthyMask = CORE_6T_MASK and (1 shl IkDefaults.IMU_L_SHIN).inv()
 			assertEquals(
 				0,
-				otpe.svfUsableSlotMask and (1 shl IkDefaults.IMU_L_SHIN),
-				"OTPE must clear L_SHIN bit in svfUsableSlotMask under $deadStatus",
+				bus.svfUsableSlotMask and (1 shl IkDefaults.IMU_L_SHIN),
+				"FrontEndSignalBus must clear L_SHIN bit in svfUsableSlotMask under $deadStatus",
 			)
 			assertEquals(
 				expectedHealthyMask,
-				otpe.svfUsableSlotMask and CORE_6T_MASK,
-				"OTPE must preserve all 5 healthy core slots in svfUsableSlotMask under $deadStatus",
+				bus.svfUsableSlotMask and CORE_6T_MASK,
+				"FrontEndSignalBus must preserve all 5 healthy core slots in svfUsableSlotMask under $deadStatus",
 			)
 
 			// 4. resetTrackersMounting must NOT be deadlocked by offline L_SHIN having needReset=true

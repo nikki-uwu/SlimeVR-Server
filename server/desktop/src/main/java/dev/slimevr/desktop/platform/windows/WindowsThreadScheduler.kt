@@ -171,9 +171,14 @@ object WindowsThreadScheduler {
 			}
 			val mapped = when (role) {
 				IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER -> ThreadRole.AUTO_HEADING_WORKER
+
 				IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO -> ThreadRole.BACKGROUND_IO
+
 				IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER -> ThreadRole.LATENCY_CRITICAL_SERVER
-				IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER -> ThreadRole.BACKGROUND_SMOOTHER
+
+				IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER,
+				IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER,
+				-> ThreadRole.BACKGROUND_SMOOTHER
 			}
 			applyToCurrentThread(mapped)
 		}

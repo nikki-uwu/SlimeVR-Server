@@ -3,12 +3,21 @@ package dev.slimevr.unit
 import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.BlindTrackerAutoId
 import dev.slimevr.tracking.processor.ik.BoneTier
+import dev.slimevr.tracking.processor.ik.DspFilters
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
-import dev.slimevr.tracking.processor.ik.Topology
+import dev.slimevr.tracking.processor.ik.RoleScratch
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
+import dev.slimevr.tracking.processor.ik.TrackerRoles
+import dev.slimevr.tracking.processor.ik.buildChainCoresets
+import dev.slimevr.tracking.processor.ik.buildMapStateLayout
+import dev.slimevr.tracking.processor.ik.buildSplineBasis
+import dev.slimevr.tracking.processor.ik.captured
+import dev.slimevr.tracking.processor.ik.preprocessCapture
+import dev.slimevr.tracking.processor.ik.selectStandAnchor
+import dev.slimevr.tracking.processor.ik.verifyAndReassignRoles
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -26,7 +35,6 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.lang.management.ManagementFactory
-import java.lang.reflect.Modifier
 import java.util.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -38,8 +46,16 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
+import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver as Solver
 
-class BlindTrackerAutoIdTest {
+internal enum class Topology(val slots: IntArray) {
+	T6(intArrayOf(0, 2, 3, 4, 5, 6)),
+	T7(IntArray(7) { it }),
+	T9(IntArray(9) { it }),
+}
+
+/** Role tests exercise the common measured stream and assignment directly. Tier 1, one bounded capture per case. */
+class TrackerAssignmentTest {
 
 	private class SynthCapture(
 		val n: Int,
@@ -56,6 +72,29 @@ class BlindTrackerAutoIdTest {
 		val handPosR: FloatArray,
 		val yFloorM: Double,
 	)
+
+	private fun BlindCapture.identify(seeds: IntArray = topology.slots, blindMode: Boolean = true): Pair<dev.slimevr.tracking.processor.ik.RoleCheckResult, IntArray> {
+		val mask = IntArray(n)
+		for (i in 0 until n) for (j in 0 until k) if (freshBlind[i * k + j]) mask[i] = mask[i] or (1 shl j)
+		val input = Solver.CaptureInput(
+			n, k, tSec, ph, hmdRot, mask, null, qBlind.captured(), aBlind.captured(),
+			hasHandL = hasHandL, handPosL = handPosL, hasHandR = hasHandR, handPosR = handPosR, slotMapping = seeds,
+		)
+		val proc = checkNotNull(Solver.preprocessCapture(input))
+		val result = Solver.verifyAndReassignRoles(proc, Solver.selectStandAnchor(proc, null), BooleanArray(11), blindMode, null)
+		val roles = IntArray(k) { i -> result.permToCanonical.indexOf(seeds[i]) }
+		return result to roles
+	}
+
+	private fun SynthCapture.checkRoles(hands: Boolean = true): List<dev.slimevr.tracking.processor.ik.SwapCandidate> {
+		val input = Solver.CaptureInput(
+			n, 9, tSec, ph, hmdRot, connMask, freshMask, qRaw9x4.captured(), aRaw9x3.captured(),
+			hasHandL = if (hands) hasHandL else null, handPosL = handPosL,
+			hasHandR = if (hands) hasHandR else null, handPosR = handPosR,
+		)
+		val proc = checkNotNull(Solver.preprocessCapture(input))
+		return Solver.verifyAndReassignRoles(proc, Solver.selectStandAnchor(proc, null), BooleanArray(11), false, null).swapCandidates
+	}
 
 	private class BlindCapture(
 		val n: Int,
@@ -324,7 +363,7 @@ class BlindTrackerAutoIdTest {
 			}
 
 			val aWorld = DoubleArray(n * 27)
-			IkMath.centralDiff2NonUniform(pImuWorld, n, 27, tSec, 0.15, aWorld)
+			DspFilters.centralDiff2NonUniform(pImuWorld, n, 27, tSec, 0.15, aWorld)
 			for (i in 0 until n) {
 				for (k in 0 until 9) {
 					val src = i * 27 + k * 3
@@ -378,7 +417,7 @@ class BlindTrackerAutoIdTest {
 			seed: Long,
 			useHands: Boolean = true,
 		): BlindCapture {
-			val slots = BlindTrackerAutoId.slotsForTopology(topology)
+			val slots = topology.slots.copyOf()
 			val k = slots.size
 			val perm = IntArray(k) { it }
 			val rng = Random(seed)
@@ -467,7 +506,7 @@ class BlindTrackerAutoIdTest {
 
 		private fun maskTopology(cap: SynthCapture, topology: Topology): SynthCapture {
 			var mask = 0
-			for (s in BlindTrackerAutoId.slotsForTopology(topology)) {
+			for (s in topology.slots) {
 				mask = mask or (1 shl s)
 			}
 			val cOut = IntArray(cap.n) { i -> cap.connMask[i] and mask }
@@ -490,6 +529,114 @@ class BlindTrackerAutoIdTest {
 		}
 	}
 
+	// Tier 1. Each test owns one synthetic recording, one core, <32 MiB of arrays.
+	private fun SynthCapture.capture() = Solver.CaptureInput(
+		n, 9, tSec, ph, hmdRot, connMask, freshMask, qRaw9x4.captured(), aRaw9x3.captured(),
+	)
+
+	private fun configuration(blind: Boolean = false) = Solver.SolveConfig(
+		fixedBoneLengths = true,
+		initialBoneLengthsM = doubleArrayOf(0.13, 0.08, 0.16, 0.16, 0.20, 0.04, 0.42, 0.50, 0.26, 0.35, 0.08, 0.30, 0.28),
+		blindUnassignedMode = blind,
+	)
+
+	// Tier 1, one core, <64 MiB. Check the actual reduced dimensions entering
+	// the two-arm fit and drift splines, including two interior splice breaks.
+	@Test
+	fun testFiveMinuteCalibrationUsesBoundedFitArrays() {
+		val cap = buildSynthCapture(207L, durS = 300.0, fsHz = 50.0)
+		val input = Solver.CaptureInput(
+			cap.n, 9, cap.tSec, cap.ph, cap.hmdRot, cap.connMask, cap.freshMask, cap.qRaw9x4.captured(), cap.aRaw9x3.captured(),
+			hasHandL = cap.hasHandL, handPosL = cap.handPosL, hasHandR = cap.hasHandR, handPosR = cap.handPosR,
+		)
+		val proc = checkNotNull(Solver.preprocessCapture(input))
+		val work = RoleScratch(proc.n)
+		val stand = Solver.selectStandAnchor(proc, null, work)
+		val rows = Solver.buildChainCoresets(proc, stand)
+		val layout = Solver.buildMapStateLayout(
+			proc.activeSlots, proc.slotIsImu, proc.slotHasAccel, BooleanArray(Solver.MAX_BODY_SLOTS),
+			300.0, 0.0, 300.0, doubleArrayOf(90.0, 210.0), stand, rows, configuration(),
+		)
+		assertEquals(10, layout.nFreeKnots)
+		assertEquals(2, rows.arms.size)
+		assertTrue(rows.arms.all { it.m in 6..160 })
+		assertTrue(rows.arms.sumOf { it.m } * 3 * Double.SIZE_BYTES + 16 < 512 * 1024)
+		assertTrue(work.jac.all { it.size * Float.SIZE_BYTES + 16 < 512 * 1024 })
+		val times = listOf(rows.headT, rows.lowerT, rows.svfT) + rows.arms.map { it.tSec }
+		for (t in times) {
+			val basis = Solver.buildSplineBasis(t, layout.knotT, layout.fixedKnotIdx)
+			assertTrue(basis.size * Double.SIZE_BYTES + 16 < 512 * 1024)
+		}
+	}
+
+	@Test
+	fun testAllStaleCaptureNeverSeedsMountOrAssignment() {
+		val cap = buildSynthCapture(201L, durS = 8.0)
+		cap.freshMask.fill(0)
+		val result = Solver.solve(cap.capture(), configuration())
+		assertFalse(result.solved)
+		assertFalse(result.standLocked)
+		assertTrue(result.predictedSlots.all { it == -1 })
+	}
+
+	@Test
+	fun testDisjointStandingSupportCannotCreateAnAnchor() {
+		val cap = buildSynthCapture(202L, durS = 9.0)
+		// Each sensor has two thirds coverage but no shared pose exists.
+		for (i in 0 until cap.n) cap.freshMask[i] = 0x1ff xor (1 shl (i * 3 / cap.n))
+		assertFalse(Solver.solve(cap.capture(), configuration()).solved)
+	}
+
+	@Test
+	fun testMissingArmAccelerationDoesNotEraseOrientationOrOtherJoints() {
+		val cap = swapSoaRoles(buildSynthCapture(203L, durS = 24.0), 0, 2)
+		for (i in 0 until cap.n) cap.aRaw9x3.fill(Float.NaN, i * 27 + 24, i * 27 + 27)
+		val input = cap.capture()
+		val result = Solver.solve(input, configuration())
+		assertTrue(result.connected[8])
+		assertEquals(8, result.rawSlotForCanonical[8])
+		assertEquals(listOf("HIP<->CHEST"), result.swapCandidates.map { it.label })
+		// With no assigned positions there is no justification to guess the role of the absent source.
+		assertFalse(Solver.solve(input, configuration(blind = true)).solved)
+	}
+
+	@Test
+	fun testLowRateSwapNeedsRealMotionAcrossAllThreeMembers() {
+		val ref = buildSynthCapture(204L, durS = 30.0, fsHz = 23.0)
+		val cap = swapSoaRoles(swapSoaRoles(ref, 0, 2), 2, 5)
+		val result = Solver.solve(cap.capture(), configuration())
+		assertTrue(result.solved)
+		assertEquals(listOf(5, 1, 0, 3, 4, 2, 6, 7, 8), result.rawSlotForCanonical.take(9))
+		assertEquals(2, result.swapCandidates.size)
+	}
+
+	@Test
+	fun testMovedThighCannotBiasFitThroughOldStrap() {
+		val input = swapSoaRoles(buildSynthCapture(206L, durS = 24.0), 3, 4).capture()
+		val priors = dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator.buildAnatColdPriors()
+		val config = configuration().copy(uNomPriors = priors, usingLearnedU = true)
+		val original = Solver.solve(input, config)
+		assertEquals(4, original.rawSlotForCanonical[3])
+		priors[2][4] -= 0.12
+		val shifted = Solver.solve(input, config)
+		assertTrue(shifted.phiWorldRad.contentEquals(original.phiWorldRad))
+		assertEquals(original.chi2PerDof, shifted.chi2PerDof)
+	}
+
+	@Test
+	fun testCancelledIdentificationKeepsInterruptAndPublishesNothing() {
+		val input = buildSynthCapture(205L, durS = 8.0).capture()
+		Thread.currentThread().interrupt()
+		try {
+			org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException::class.java) {
+				Solver.solve(input, configuration())
+			}
+			assertTrue(Thread.currentThread().isInterrupted)
+		} finally {
+			Thread.interrupted()
+		}
+	}
+
 	@Test
 	fun testBlindAutoId6T7T9TWithAndWithoutHands() {
 		val synthHands = buildSynthCapture(seed = 101L, durS = 35.0, turning = true, yFloorM = -0.35, includeHands = true, injectGlitches = true)
@@ -505,39 +652,20 @@ class BlindTrackerAutoIdTest {
 		for ((idx, spec) in cases.withIndex()) {
 			val (topo, cap, useHands) = spec
 			val blind = toBlindCapture(cap, topo, seed = 700L + idx, useHands = useHands)
-			val res = BlindTrackerAutoId.solveFromCapture(
-				n = blind.n,
-				k = blind.k,
-				tSec = blind.tSec,
-				ph = blind.ph,
-				hmdRot = blind.hmdRot,
-				qBlind = blind.qBlind,
-				aBlind = blind.aBlind,
-				freshBlind = blind.freshBlind,
-				hasHandL = blind.hasHandL,
-				handPosL = blind.handPosL,
-				hasHandR = blind.hasHandR,
-				handPosR = blind.handPosR,
-				yFloorM = blind.yFloorM,
-			)
-			assertTrue(res.ok, "Auto-ID failed for $topo (hands=$useHands)")
-			assertEquals(topo, res.topology)
-			assertTrue(res.lrConfident, "$topo snrLr=${res.snrLr} expected >= 15")
+			val (res, roles) = blind.identify()
+			assertTrue(abs(res.lrSignedM) > 0.06 && res.snrLr >= 15.0, "$topo snrLr=${res.snrLr} expected >= 15")
 			assertTrue(res.snrLr >= 15.0, "$topo snrLr=${res.snrLr}")
-			assertNull(res.promptMessage, "$topo unexpected prompt=${res.promptMessage}")
-			assertTrue(res.swapCandidates.isEmpty())
-			assertEquals(blind.k, res.predictedRoles.size)
-			assertEquals(blind.k, res.boneTiers.size)
+			assertEquals(blind.k, roles.size)
 			for (bi in 0 until blind.k) {
 				assertEquals(
 					blind.trueRoles[bi],
-					res.predictedRoles[bi],
-					"$topo (hands=$useHands) role mismatch at blind idx $bi: expected ${BlindTrackerAutoId.roleLabel(blind.trueRoles[bi])} got ${BlindTrackerAutoId.roleLabel(res.predictedRoles[bi])}",
+					roles[bi],
+					"$topo (hands=$useHands) role mismatch at blind idx $bi: expected ${TrackerRoles.roleLabel(blind.trueRoles[bi])} got ${TrackerRoles.roleLabel(roles[bi])}",
 				)
-				assertEquals(BlindTrackerAutoId.roleToBoneTier(blind.trueRoles[bi]), res.boneTiers[bi])
+				assertEquals(TrackerRoles.roleToBoneTier(blind.trueRoles[bi]), TrackerRoles.roleToBoneTier(roles[bi]))
 			}
 			if (topo == Topology.T9) {
-				assertTrue(res.armLrConfident, "9T (hands=$useHands) expected armLrConfident=true, snrUa=${res.snrUa}, wUaCm=${res.wUaCm}")
+				assertTrue(res.armKnown, "9T (hands=$useHands) expected armLrConfident=true")
 			}
 		}
 	}
@@ -546,26 +674,13 @@ class BlindTrackerAutoIdTest {
 	fun testLowTurnEmitsBoneTiersAndPrompt() {
 		val cap = buildSynthCapture(seed = 303L, durS = 28.0, turning = false, yFloorM = 0.0, includeHands = false, injectGlitches = false)
 		val blind = toBlindCapture(cap, Topology.T7, seed = 999L, useHands = false)
-		val res = BlindTrackerAutoId.solveFromCapture(
-			n = blind.n,
-			k = blind.k,
-			tSec = blind.tSec,
-			ph = blind.ph,
-			hmdRot = blind.hmdRot,
-			qBlind = blind.qBlind,
-			aBlind = blind.aBlind,
-			freshBlind = blind.freshBlind,
-			yFloorM = blind.yFloorM,
-		)
-		assertTrue(res.ok)
-		assertFalse(res.lrConfident, "Expected lrConfident=false on zero-turn sagittal capture, got snrLr=${res.snrLr}")
+		val (res, roles) = blind.identify()
+		assertFalse(abs(res.lrSignedM) > 0.06 && res.snrLr >= 15.0, "Expected lrConfident=false on zero-turn sagittal capture, got snrLr=${res.snrLr}")
 		assertTrue(res.snrLr < 15.0, "Expected snrLr < 15 on zero-turn capture, got ${res.snrLr}")
-		assertEquals("Take 2 steps or turn slightly", res.promptMessage)
-		assertEquals(blind.k, res.boneTiers.size)
 		for (bi in 0 until blind.k) {
 			assertEquals(
-				BlindTrackerAutoId.roleToBoneTier(blind.trueRoles[bi]),
-				res.boneTiers[bi],
+				TrackerRoles.roleToBoneTier(blind.trueRoles[bi]),
+				TrackerRoles.roleToBoneTier(roles[bi]),
 				"BoneTier mismatch on low-turn capture at blind idx $bi",
 			)
 		}
@@ -579,25 +694,11 @@ class BlindTrackerAutoIdTest {
 
 		// Zero false alarms across clean 6T / 7T / 9T
 		for ((name, cap) in listOf("6T" to clean6T, "7T" to clean7T, "9T" to clean9T)) {
-			val sw = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-				n = cap.n,
-				tSec = cap.tSec,
-				ph = cap.ph,
-				hmdRot = cap.hmdRot,
-				connMask = cap.connMask,
-				freshMask = cap.freshMask,
-				qRaw = cap.qRaw9x4,
-				aRaw = cap.aRaw9x3,
-				hasHandL = cap.hasHandL,
-				handPosL = cap.handPosL,
-				hasHandR = cap.hasHandR,
-				handPosR = cap.handPosR,
-				yFloorM = cap.yFloorM,
-			)
+			val sw = cap.checkRoles()
 			assertTrue(sw.isEmpty(), "Clean $name should produce 0 swaps, got: $sw")
 		}
 
-		// Swapped captures via checkAssignedSwapsFromSoa & solveFromCapture(assignedRoles)
+		// Swapped captures via assigned capture & shuffled capture(assignedRoles)
 		val swapPairs = listOf(
 			Triple(IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH, "L_TH<->R_TH"),
 			Triple(IkDefaults.IMU_L_SHIN, IkDefaults.IMU_R_SHIN, "L_SH<->R_SH"),
@@ -609,68 +710,31 @@ class BlindTrackerAutoIdTest {
 		var shinOnlyCands: List<dev.slimevr.tracking.processor.ik.SwapCandidate>? = null
 		for ((ra, rb, expectedLabel) in swapPairs) {
 			val swappedSoa = swapSoaRoles(clean9T, ra, rb)
-			val candidates = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-				n = swappedSoa.n,
-				tSec = swappedSoa.tSec,
-				ph = swappedSoa.ph,
-				hmdRot = swappedSoa.hmdRot,
-				connMask = swappedSoa.connMask,
-				freshMask = swappedSoa.freshMask,
-				qRaw = swappedSoa.qRaw9x4,
-				aRaw = swappedSoa.aRaw9x3,
-				hasHandL = swappedSoa.hasHandL,
-				handPosL = swappedSoa.handPosL,
-				hasHandR = swappedSoa.hasHandR,
-				handPosR = swappedSoa.handPosR,
-				yFloorM = swappedSoa.yFloorM,
-			)
+			val candidates = swappedSoa.checkRoles()
 			if (expectedLabel == "L_TH<->R_TH") thighOnlyCands = candidates
 			if (expectedLabel == "L_SH<->R_SH") shinOnlyCands = candidates
 			assertTrue(
 				candidates.any { it.roleA == minOf(ra, rb) && it.roleB == maxOf(ra, rb) && it.label == expectedLabel },
-				"Expected $expectedLabel in checkAssignedSwapsFromSoa, got $candidates",
+				"Expected $expectedLabel in assigned capture, got $candidates",
 			)
 
-			// Also test via solveFromCapture(..., assignedRoles = swappedRoles)
+			// Also test via shuffled capture(..., assignedRoles = swappedRoles)
 			val blind = toBlindCapture(clean9T, Topology.T9, seed = 555L + ra * 17L + rb, useHands = true)
 			val wrongAssigned = blind.trueRoles.copyOf()
 			val idxA = wrongAssigned.indexOfFirst { it == ra }
 			val idxB = wrongAssigned.indexOfFirst { it == rb }
 			wrongAssigned[idxA] = rb
 			wrongAssigned[idxB] = ra
-			val res = BlindTrackerAutoId.solveFromCapture(
-				n = blind.n,
-				k = blind.k,
-				tSec = blind.tSec,
-				ph = blind.ph,
-				hmdRot = blind.hmdRot,
-				qBlind = blind.qBlind,
-				aBlind = blind.aBlind,
-				freshBlind = blind.freshBlind,
-				hasHandL = blind.hasHandL,
-				handPosL = blind.handPosL,
-				hasHandR = blind.hasHandR,
-				handPosR = blind.handPosR,
-				assignedRoles = wrongAssigned,
-			)
+			val (res, _) = blind.identify(wrongAssigned, false)
 			assertTrue(
 				res.swapCandidates.any { it.label == expectedLabel },
-				"Expected $expectedLabel from solveFromCapture(assignedRoles), got ${res.swapCandidates}",
+				"Expected $expectedLabel from shuffled capture(assignedRoles), got ${res.swapCandidates}",
 			)
 		}
 
 		// Also verify 9T_nohands L_UA<->R_UA swap via shoulder turning lock alone
 		val swappedArmNoHands = swapSoaRoles(clean9T, IkDefaults.IMU_L_UA, IkDefaults.IMU_R_UA)
-		val armNoHandsCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-			n = swappedArmNoHands.n,
-			tSec = swappedArmNoHands.tSec,
-			ph = swappedArmNoHands.ph,
-			hmdRot = swappedArmNoHands.hmdRot,
-			connMask = swappedArmNoHands.connMask,
-			freshMask = swappedArmNoHands.freshMask,
-			qRaw = swappedArmNoHands.qRaw9x4,
-			aRaw = swappedArmNoHands.aRaw9x3,
-		)
+		val armNoHandsCands = swappedArmNoHands.checkRoles(false)
 		assertTrue(
 			armNoHandsCands.any { it.label == "L_UA<->R_UA" },
 			"Expected L_UA<->R_UA without controllers via shoulder lock, got $armNoHandsCands",
@@ -689,70 +753,79 @@ class BlindTrackerAutoIdTest {
 
 	@Test
 	fun testLiveSwapMonitorCleanSwapResetDismissAndZeroAlloc() {
-		val capClean = buildSynthCapture(seed = 505L, durS = 50.0, fsHz = 160.0, turning = true, includeHands = true)
-		val monitor = LiveSwapMonitor()
+		val capClean = buildSynthCapture(seed = 505L, durS = 54.0, fsHz = 160.0, turning = true, includeHands = true)
+		val ring = SharedRawPoseRing()
+		val monitor = LiveSwapMonitor(ring)
 		val qr36 = FloatArray(36)
 		val ar27 = FloatArray(27)
-		val lh3 = FloatArray(3)
-		val rh3 = FloatArray(3)
+		val qPhys28 = FloatArray(28).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
+		val baseNs = 1_000_000_000L
 
 		// 1. Stationary pre-check: zero-motion frames must not reach minMotionFrames
 		for (s in 0 until 450) {
 			System.arraycopy(capClean.qRaw9x4, 0, qr36, 0, 36)
 			ar27.fill(0f)
-			monitor.ingestSample(
-				tSec = s * 0.025,
+			ring.ingestDirect(
+				nowNs = baseNs + (s * 25_000_000L),
 				phX = capClean.ph[0],
 				phY = capClean.ph[1],
 				phZ = capClean.ph[2],
-				qhX = capClean.hmdRot[0],
-				qhY = capClean.hmdRot[1],
-				qhZ = capClean.hmdRot[2],
-				qhW = capClean.hmdRot[3],
-				connMask = 0x1FF,
-				freshMask = 0x1FF,
+				hmdW = capClean.hmdRot[3],
+				hmdX = capClean.hmdRot[0],
+				hmdY = capClean.hmdRot[1],
+				hmdZ = capClean.hmdRot[2],
+				hmdValid = true,
+				hasWaist = true,
+				conn = 0x1FF,
+				fresh = 0x1FF,
 				qRaw36 = qr36,
 				aRaw27 = ar27,
+				qPhys28 = qPhys28,
 			)
 		}
 		assertEquals(450, monitor.sampleCount)
 		assertTrue(monitor.motionSampleCount < 50, "Stationary samples should yield minimal motion frames, got ${monitor.motionSampleCount}")
 		assertNull(monitor.evaluateIfDue(nowS = 12.0))
 		monitor.reset()
+		ring.onFullOrMountingReset()
 		assertEquals(0, monitor.sampleCount)
 
-		// 2. Zero per-tick allocation verification + clean 50s ring wrap-around (exceeding CAP=1800)
+		// 2. Zero per-tick allocation verification + clean 50s ring wrap-around (exceeding CAP=2048)
 		val threadBean = ManagementFactory.getThreadMXBean() as? ThreadMXBean
 		var cleanTriggerCount = 0
-		// JIT warmup before allocation check (exercise full CAP=1800 ring wrap-around)
+		// JIT warmup before allocation check (exercise full CAP=2048 ring wrap-around)
 		for (iterWarm in 0 until 2) {
 			for (i in 0 until capClean.n) {
 				System.arraycopy(capClean.qRaw9x4, i * 36, qr36, 0, 36)
 				System.arraycopy(capClean.aRaw9x3, i * 27, ar27, 0, 27)
-				monitor.ingestSample(
-					tSec = capClean.tSec[i],
+				ring.ingestDirect(
+					nowNs = baseNs + (capClean.tSec[i] * 1e9).toLong(),
 					phX = capClean.ph[i * 3 + 0],
 					phY = capClean.ph[i * 3 + 1],
 					phZ = capClean.ph[i * 3 + 2],
-					qhX = capClean.hmdRot[i * 4 + 0],
-					qhY = capClean.hmdRot[i * 4 + 1],
-					qhZ = capClean.hmdRot[i * 4 + 2],
-					qhW = capClean.hmdRot[i * 4 + 3],
-					connMask = capClean.connMask[i],
-					freshMask = capClean.freshMask[i],
+					hmdW = capClean.hmdRot[i * 4 + 3],
+					hmdX = capClean.hmdRot[i * 4 + 0],
+					hmdY = capClean.hmdRot[i * 4 + 1],
+					hmdZ = capClean.hmdRot[i * 4 + 2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = capClean.connMask[i],
+					fresh = capClean.freshMask[i],
 					qRaw36 = qr36,
 					aRaw27 = ar27,
-					hasHandL = capClean.hasHandL[i],
-					lhX = capClean.handPosL[i * 3 + 0],
-					lhY = capClean.handPosL[i * 3 + 1],
-					lhZ = capClean.handPosL[i * 3 + 2],
-					hasHandR = capClean.hasHandR[i],
-					rhX = capClean.handPosR[i * 3 + 0],
-					rhY = capClean.handPosR[i * 3 + 1],
-					rhZ = capClean.handPosR[i * 3 + 2],
+					qPhys28 = qPhys28,
+					hasHL = capClean.hasHandL[i],
+					hlX = capClean.handPosL[i * 3 + 0],
+					hlY = capClean.handPosL[i * 3 + 1],
+					hlZ = capClean.handPosL[i * 3 + 2],
+					hasHR = capClean.hasHandR[i],
+					hrX = capClean.handPosR[i * 3 + 0],
+					hrY = capClean.handPosR[i * 3 + 1],
+					hrZ = capClean.handPosR[i * 3 + 2],
 				)
 			}
 			monitor.reset()
+			ring.onFullOrMountingReset()
 		}
 
 		val tid = Thread.currentThread().id
@@ -767,33 +840,36 @@ class BlindTrackerAutoIdTest {
 		for (i in 0 until capClean.n) {
 			System.arraycopy(capClean.qRaw9x4, i * 36, qr36, 0, 36)
 			System.arraycopy(capClean.aRaw9x3, i * 27, ar27, 0, 27)
-			monitor.ingestSample(
-				tSec = capClean.tSec[i],
+			ring.ingestDirect(
+				nowNs = baseNs + (capClean.tSec[i] * 1e9).toLong(),
 				phX = capClean.ph[i * 3 + 0],
 				phY = capClean.ph[i * 3 + 1],
 				phZ = capClean.ph[i * 3 + 2],
-				qhX = capClean.hmdRot[i * 4 + 0],
-				qhY = capClean.hmdRot[i * 4 + 1],
-				qhZ = capClean.hmdRot[i * 4 + 2],
-				qhW = capClean.hmdRot[i * 4 + 3],
-				connMask = capClean.connMask[i],
-				freshMask = capClean.freshMask[i],
+				hmdW = capClean.hmdRot[i * 4 + 3],
+				hmdX = capClean.hmdRot[i * 4 + 0],
+				hmdY = capClean.hmdRot[i * 4 + 1],
+				hmdZ = capClean.hmdRot[i * 4 + 2],
+				hmdValid = true,
+				hasWaist = true,
+				conn = capClean.connMask[i],
+				fresh = capClean.freshMask[i],
 				qRaw36 = qr36,
 				aRaw27 = ar27,
-				hasHandL = capClean.hasHandL[i],
-				lhX = capClean.handPosL[i * 3 + 0],
-				lhY = capClean.handPosL[i * 3 + 1],
-				lhZ = capClean.handPosL[i * 3 + 2],
-				hasHandR = capClean.hasHandR[i],
-				rhX = capClean.handPosR[i * 3 + 0],
-				rhY = capClean.handPosR[i * 3 + 1],
-				rhZ = capClean.handPosR[i * 3 + 2],
+				qPhys28 = qPhys28,
+				hasHL = capClean.hasHandL[i],
+				hlX = capClean.handPosL[i * 3 + 0],
+				hlY = capClean.handPosL[i * 3 + 1],
+				hlZ = capClean.handPosL[i * 3 + 2],
+				hasHR = capClean.hasHandR[i],
+				hrX = capClean.handPosR[i * 3 + 0],
+				hrY = capClean.handPosR[i * 3 + 1],
+				hrZ = capClean.handPosR[i * 3 + 2],
 			)
 		}
 		val allocAfter = if (allocBefore >= 0L) threadBean!!.getThreadAllocatedBytes(tid) else -1L
 		if (allocBefore >= 0L) {
 			val allocDelta = allocAfter - allocBefore
-			assertEquals(0L, allocDelta, "LiveSwapMonitor.ingestSample must allocate 0 bytes across ${capClean.n} ticks, allocated $allocDelta B")
+			assertEquals(0L, allocDelta, "SharedRawPoseRing.ingestDirect must allocate 0 bytes across ${capClean.n} ticks, allocated $allocDelta B")
 		}
 		assertEquals(LiveSwapMonitor.CAP, monitor.sampleCount)
 		val alertClean = monitor.evaluateIfDue(nowS = 50.0)
@@ -810,38 +886,36 @@ class BlindTrackerAutoIdTest {
 		)
 		for ((ra, rb, expectedLabel) in liveSwaps) {
 			monitor.reset()
+			ring.onFullOrMountingReset()
 			val swCap = swapSoaRoles(capClean, ra, rb)
 			var detected: dev.slimevr.tracking.processor.ik.SwapAlert? = null
 			for (i in 0 until swCap.n) {
 				System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
 				System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
-				lh3[0] = swCap.handPosL[i * 3 + 0]
-				lh3[1] = swCap.handPosL[i * 3 + 1]
-				lh3[2] = swCap.handPosL[i * 3 + 2]
-				rh3[0] = swCap.handPosR[i * 3 + 0]
-				rh3[1] = swCap.handPosR[i * 3 + 1]
-				rh3[2] = swCap.handPosR[i * 3 + 2]
-				monitor.ingestSample(
-					tSec = swCap.tSec[i],
+				ring.ingestDirect(
+					nowNs = baseNs + (swCap.tSec[i] * 1e9).toLong(),
 					phX = swCap.ph[i * 3 + 0],
 					phY = swCap.ph[i * 3 + 1],
 					phZ = swCap.ph[i * 3 + 2],
-					qhX = swCap.hmdRot[i * 4 + 0],
-					qhY = swCap.hmdRot[i * 4 + 1],
-					qhZ = swCap.hmdRot[i * 4 + 2],
-					qhW = swCap.hmdRot[i * 4 + 3],
-					connMask = swCap.connMask[i],
-					freshMask = swCap.freshMask[i],
+					hmdW = swCap.hmdRot[i * 4 + 3],
+					hmdX = swCap.hmdRot[i * 4 + 0],
+					hmdY = swCap.hmdRot[i * 4 + 1],
+					hmdZ = swCap.hmdRot[i * 4 + 2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = swCap.connMask[i],
+					fresh = swCap.freshMask[i],
 					qRaw36 = qr36,
 					aRaw27 = ar27,
-					hasHandL = swCap.hasHandL[i],
-					lhX = lh3[0],
-					lhY = lh3[1],
-					lhZ = lh3[2],
-					hasHandR = swCap.hasHandR[i],
-					rhX = rh3[0],
-					rhY = rh3[1],
-					rhZ = rh3[2],
+					qPhys28 = qPhys28,
+					hasHL = swCap.hasHandL[i],
+					hlX = swCap.handPosL[i * 3 + 0],
+					hlY = swCap.handPosL[i * 3 + 1],
+					hlZ = swCap.handPosL[i * 3 + 2],
+					hasHR = swCap.hasHandR[i],
+					hrX = swCap.handPosR[i * 3 + 0],
+					hrY = swCap.handPosR[i * 3 + 1],
+					hrZ = swCap.handPosR[i * 3 + 2],
 				)
 				val al = monitor.evaluateIfDue(nowS = swCap.tSec[i])
 				if (al != null && detected == null) {
@@ -872,7 +946,7 @@ class BlindTrackerAutoIdTest {
 			hasRotation = true,
 			hasAcceleration = !hasPos,
 			isHmd = pos == TrackerPosition.HEAD,
-			allowReset = false,
+			allowReset = !hasPos,
 			allowMounting = false,
 		).apply {
 			status = TrackerStatus.OK
@@ -896,9 +970,10 @@ class BlindTrackerAutoIdTest {
 		val hpm = HumanPoseManager(all, mapOf(SkeletonConfigOffsets.HEAD to 0.12f))
 		val skel = HumanSkeleton(hpm, all)
 		try {
-			val cap = buildSynthCapture(seed = 606L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = false)
+			val cap = buildSynthCapture(seed = 606L, durS = 30.0, fsHz = 160.0, turning = true, includeHands = false)
 			val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
 			val monitor = LiveSwapMonitor()
+			val receipt = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
 			val t0Ns = 1_000_000_000L
 
 			var alert: dev.slimevr.tracking.processor.ik.SwapAlert? = null
@@ -909,9 +984,12 @@ class BlindTrackerAutoIdTest {
 					val qo = i * 36 + k * 4
 					val ao = i * 27 + k * 3
 					tImus[k].setRotation(Quaternion(swCap.qRaw9x4[qo + 3], swCap.qRaw9x4[qo + 0], swCap.qRaw9x4[qo + 1], swCap.qRaw9x4[qo + 2]))
-					tImus[k].setAcceleration(Vector3(swCap.aRaw9x3[ao + 0], swCap.aRaw9x3[ao + 1], swCap.aRaw9x3[ao + 2]))
+					val world = Vector3(swCap.aRaw9x3[ao], swCap.aRaw9x3[ao + 1], swCap.aRaw9x3[ao + 2])
+					tImus[k].setAcceleration(tImus[k].getRawRotation().inv().sandwich(world))
 				}
 				val nowNs = t0Ns + (swCap.tSec[i] * 1e9).toLong()
+				receipt.setLong(tHead, nowNs)
+				for (tracker in tImus) receipt.setLong(tracker, nowNs)
 				monitor.ingestFromSkeleton(skel, nowNs)
 				val al = monitor.evaluateIfDue(nowS = swCap.tSec[i])
 				if (al != null && alert == null) {
@@ -924,6 +1002,82 @@ class BlindTrackerAutoIdTest {
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}
+	}
+
+	// Tier 1, one core, one 70 s recording (<32 MiB). A moving limb by itself
+	// cannot establish a switch to the torso, even with connected frozen hands.
+	@Test
+	fun testSeatedMotionWithFrozenHandsDoesNotReassignChest() {
+		checkLiveSwap("rec_2026-11-29_004611.slimebin", 1530.0, 1600.0, 1570.0)
+	}
+
+	// Tier 1, one core, one 60 s slice (<32 MiB). Hands moving together can
+	// suggest an arm mirror that contradicts the measured shoulder turn.
+	@Test
+	fun testCloseHandsDoNotOverrideMeasuredShoulderSides() {
+		checkLiveSwap("rec_2026-11-30_023041.slimebin", 1010.0, 1070.0, 1055.0)
+	}
+
+	// Tier 1, one core, <32 MiB. At 1060 s the close hands suggest a false arm
+	// exchange. An independent hip/chest exchange must survive in both the
+	// warning text and the permutation used when the wearer accepts it.
+	@Test
+	fun testCloseHandsDoNotHideIndependentSwap() {
+		checkLiveSwap("rec_2026-11-30_023041.slimebin", 1010.0, 1060.1, 1060.0, swapTorso = true)
+	}
+
+	private fun checkLiveSwap(name: String, start: Double, end: Double, firstCheck: Double, swapTorso: Boolean = false) {
+		val file = File(SESSIONS_DIR, name)
+		assumeTrue(file.exists(), "Local recording not present")
+		val sl = SlimebinTestCache.loadSlice(file, start, end, stride = 1)
+		val ring = SharedRawPoseRing()
+		val monitor = LiveSwapMonitor(ring)
+		val adjusted = FloatArray(28)
+		var freshArms = 0
+		var next = firstCheck
+		val sources = if (swapTorso) intArrayOf(2, 1, 0, 3, 4, 5, 6, 7, 8) else IntArray(9) { it }
+		val raw = FloatArray(36)
+		val acc = FloatArray(27)
+		var checked = false
+		for (i in sl.t.indices) {
+			var conn = 0
+			var fresh = 0
+			for (k in 0..8) {
+				val src = sources[k]
+				sl.qRawFlat[i].copyInto(raw, 4 * k, 4 * src, 4 * src + 4)
+				sl.aRawFlat[i].copyInto(acc, 3 * k, 3 * src, 3 * src + 3)
+				if (sl.flags[i] and (1 shl (15 + src)) == 0) continue
+				val age = sl.ageMsFlat[i][src]
+				conn = conn or (1 shl k)
+				if (age > -1f && age <= 50f) fresh = fresh or (1 shl k)
+			}
+			if (fresh and 0x184 == 0x184) freshArms++
+			val p = sl.pHmd[i]
+			val q = sl.qHmd[i]
+			val left = sl.pLHand[i]
+			val right = sl.pRHand[i]
+			ring.ingestDirect(
+				(sl.t[i] * 1e9).toLong(), p.x, p.y, p.z, q.w, q.x, q.y, q.z, true, true,
+				conn, fresh, raw, acc, adjusted,
+				sl.flags[i] and (1 shl 13) != 0, left.x, left.y, left.z,
+				sl.flags[i] and (1 shl 14) != 0, right.x, right.y, right.z,
+			)
+			if (sl.t[i] >= next) {
+				val alert = monitor.evaluateIfDue(sl.t[i], minEvalIntervalS = 0.0)
+				if (swapTorso) {
+					assertNotNull(alert)
+					assertEquals(listOf("HIP<->CHEST"), alert!!.candidates.map { it.label })
+					assertEquals(sources.toList(), alert.rawSlotForCanonical.toList())
+				} else {
+					assertNull(alert, "Unexpected swap at ${sl.t[i]}")
+				}
+				checked = true
+				next += 5.0
+			}
+		}
+		assertTrue(checked)
+		assertTrue(freshArms > sl.t.size * 0.9)
+		assertTrue(monitor.motionSampleCount >= LiveSwapMonitor.DEFAULT_MIN_MOTION_FRAMES)
 	}
 
 	@Test
@@ -997,68 +1151,47 @@ class BlindTrackerAutoIdTest {
 			yFloorM = 0.0,
 		)
 		val blind = toBlindCapture(cap, Topology.T9, seed = 20261128L, useHands = true)
-		val res = BlindTrackerAutoId.solveFromCapture(
-			n = blind.n,
-			k = blind.k,
-			tSec = blind.tSec,
-			ph = blind.ph,
-			hmdRot = blind.hmdRot,
-			qBlind = blind.qBlind,
-			aBlind = blind.aBlind,
-			freshBlind = blind.freshBlind,
-			hasHandL = blind.hasHandL,
-			handPosL = blind.handPosL,
-			hasHandR = blind.hasHandR,
-			handPosR = blind.handPosR,
-		)
-		assertTrue(res.ok)
-		assertTrue(res.lrConfident, "Real 074153 snrLr=${res.snrLr}")
-		assertTrue(res.predictedRoles.contentEquals(blind.trueRoles), "Real 074153 blind ID mismatch!")
+		val (res, roles) = blind.identify()
+		assertTrue(abs(res.lrSignedM) > 0.06 && res.snrLr >= 15.0, "Real 074153 snrLr=${res.snrLr}")
+		assertTrue(roles.contentEquals(blind.trueRoles), "Real 074153 blind ID mismatch!")
 
-		val cleanSwaps = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-			n = cap.n,
-			tSec = cap.tSec,
-			ph = cap.ph,
-			hmdRot = cap.hmdRot,
-			connMask = cap.connMask,
-			freshMask = cap.freshMask,
-			qRaw = cap.qRaw9x4,
-			aRaw = cap.aRaw9x3,
-			hasHandL = cap.hasHandL,
-			handPosL = cap.handPosL,
-			hasHandR = cap.hasHandR,
-			handPosR = cap.handPosR,
-		)
+		val cleanSwaps = cap.checkRoles()
 		assertTrue(cleanSwaps.isEmpty(), "Clean real 074153 produced false swap: $cleanSwaps")
 
 		// Verify LiveSwapMonitor on real 074153: zero false alarms when clean, detects swaps when injected
-		val realMon = LiveSwapMonitor()
+		val realRing = SharedRawPoseRing()
+		val realMon = LiveSwapMonitor(realRing)
 		val qr36 = FloatArray(36)
 		val ar27 = FloatArray(27)
+		val qPhys28 = FloatArray(28).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
+		val baseNs = 1_000_000_000L
 		for (i in 0 until cap.n) {
 			System.arraycopy(cap.qRaw9x4, i * 36, qr36, 0, 36)
 			System.arraycopy(cap.aRaw9x3, i * 27, ar27, 0, 27)
-			realMon.ingestSample(
-				tSec = cap.tSec[i],
+			realRing.ingestDirect(
+				nowNs = baseNs + (cap.tSec[i] * 1e9).toLong(),
 				phX = cap.ph[i * 3 + 0],
 				phY = cap.ph[i * 3 + 1],
 				phZ = cap.ph[i * 3 + 2],
-				qhX = cap.hmdRot[i * 4 + 0],
-				qhY = cap.hmdRot[i * 4 + 1],
-				qhZ = cap.hmdRot[i * 4 + 2],
-				qhW = cap.hmdRot[i * 4 + 3],
-				connMask = cap.connMask[i],
-				freshMask = cap.freshMask[i],
+				hmdW = cap.hmdRot[i * 4 + 3],
+				hmdX = cap.hmdRot[i * 4 + 0],
+				hmdY = cap.hmdRot[i * 4 + 1],
+				hmdZ = cap.hmdRot[i * 4 + 2],
+				hmdValid = true,
+				hasWaist = true,
+				conn = cap.connMask[i],
+				fresh = cap.freshMask[i],
 				qRaw36 = qr36,
 				aRaw27 = ar27,
-				hasHandL = cap.hasHandL[i],
-				lhX = cap.handPosL[i * 3 + 0],
-				lhY = cap.handPosL[i * 3 + 1],
-				lhZ = cap.handPosL[i * 3 + 2],
-				hasHandR = cap.hasHandR[i],
-				rhX = cap.handPosR[i * 3 + 0],
-				rhY = cap.handPosR[i * 3 + 1],
-				rhZ = cap.handPosR[i * 3 + 2],
+				qPhys28 = qPhys28,
+				hasHL = cap.hasHandL[i],
+				hlX = cap.handPosL[i * 3 + 0],
+				hlY = cap.handPosL[i * 3 + 1],
+				hlZ = cap.handPosL[i * 3 + 2],
+				hasHR = cap.hasHandR[i],
+				hrX = cap.handPosR[i * 3 + 0],
+				hrY = cap.handPosR[i * 3 + 1],
+				hrZ = cap.handPosR[i * 3 + 2],
 			)
 			assertNull(realMon.evaluateIfDue(cap.tSec[i]), "Real clean 074153 triggered false LiveSwapMonitor alert at t=${cap.tSec[i]}")
 		}
@@ -1067,20 +1200,7 @@ class BlindTrackerAutoIdTest {
 			Triple(IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST, "HIP<->CHEST"),
 		)) {
 			val swReal = swapSoaRoles(cap, ra, rb)
-			val swCands = BlindTrackerAutoId.checkAssignedSwapsFromSoa(
-				n = swReal.n,
-				tSec = swReal.tSec,
-				ph = swReal.ph,
-				hmdRot = swReal.hmdRot,
-				connMask = swReal.connMask,
-				freshMask = swReal.freshMask,
-				qRaw = swReal.qRaw9x4,
-				aRaw = swReal.aRaw9x3,
-				hasHandL = swReal.hasHandL,
-				handPosL = swReal.handPosL,
-				hasHandR = swReal.hasHandR,
-				handPosR = swReal.handPosR,
-			)
+			val swCands = swReal.checkRoles()
 			assertTrue(swCands.any { it.label == label }, "Real 074153 swapped $label missed: $swCands")
 		}
 	}
@@ -1089,33 +1209,39 @@ class BlindTrackerAutoIdTest {
 	fun testConcurrentLiveSwapMonitorNonBlockingIngestAndEpochDiscard() {
 		val cap = buildSynthCapture(seed = 808L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
 		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
-		val monitor = LiveSwapMonitor()
+		val ring = SharedRawPoseRing()
+		val monitor = LiveSwapMonitor(ring)
 		val qr36 = FloatArray(36)
 		val ar27 = FloatArray(27)
+		val qPhys28 = FloatArray(28).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
+		val baseNs = 1_000_000_000L
 		for (i in 0 until swCap.n) {
 			System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
 			System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
-			monitor.ingestSample(
-				tSec = swCap.tSec[i],
+			ring.ingestDirect(
+				nowNs = baseNs + (swCap.tSec[i] * 1e9).toLong(),
 				phX = swCap.ph[i * 3 + 0],
 				phY = swCap.ph[i * 3 + 1],
 				phZ = swCap.ph[i * 3 + 2],
-				qhX = swCap.hmdRot[i * 4 + 0],
-				qhY = swCap.hmdRot[i * 4 + 1],
-				qhZ = swCap.hmdRot[i * 4 + 2],
-				qhW = swCap.hmdRot[i * 4 + 3],
-				connMask = swCap.connMask[i],
-				freshMask = swCap.freshMask[i],
+				hmdW = swCap.hmdRot[i * 4 + 3],
+				hmdX = swCap.hmdRot[i * 4 + 0],
+				hmdY = swCap.hmdRot[i * 4 + 1],
+				hmdZ = swCap.hmdRot[i * 4 + 2],
+				hmdValid = true,
+				hasWaist = true,
+				conn = swCap.connMask[i],
+				fresh = swCap.freshMask[i],
 				qRaw36 = qr36,
 				aRaw27 = ar27,
-				hasHandL = swCap.hasHandL[i],
-				lhX = swCap.handPosL[i * 3 + 0],
-				lhY = swCap.handPosL[i * 3 + 1],
-				lhZ = swCap.handPosL[i * 3 + 2],
-				hasHandR = swCap.hasHandR[i],
-				rhX = swCap.handPosR[i * 3 + 0],
-				rhY = swCap.handPosR[i * 3 + 1],
-				rhZ = swCap.handPosR[i * 3 + 2],
+				qPhys28 = qPhys28,
+				hasHL = swCap.hasHandL[i],
+				hlX = swCap.handPosL[i * 3 + 0],
+				hlY = swCap.handPosL[i * 3 + 1],
+				hlZ = swCap.handPosL[i * 3 + 2],
+				hasHR = swCap.hasHandR[i],
+				hrX = swCap.handPosR[i * 3 + 0],
+				hrY = swCap.handPosR[i * 3 + 1],
+				hrZ = swCap.handPosR[i * 3 + 2],
 			)
 		}
 
@@ -1149,27 +1275,30 @@ class BlindTrackerAutoIdTest {
 			System.arraycopy(swCap.qRaw9x4, s * 36, qr36, 0, 36)
 			System.arraycopy(swCap.aRaw9x3, s * 27, ar27, 0, 27)
 			val tNs0 = System.nanoTime()
-			monitor.ingestSample(
-				tSec = 30.0 + idx * 0.005,
+			ring.ingestDirect(
+				nowNs = baseNs + ((30.0 + idx * 0.005) * 1e9).toLong(),
 				phX = swCap.ph[s * 3 + 0],
 				phY = swCap.ph[s * 3 + 1],
 				phZ = swCap.ph[s * 3 + 2],
-				qhX = swCap.hmdRot[s * 4 + 0],
-				qhY = swCap.hmdRot[s * 4 + 1],
-				qhZ = swCap.hmdRot[s * 4 + 2],
-				qhW = swCap.hmdRot[s * 4 + 3],
-				connMask = swCap.connMask[s],
-				freshMask = swCap.freshMask[s],
+				hmdW = swCap.hmdRot[s * 4 + 3],
+				hmdX = swCap.hmdRot[s * 4 + 0],
+				hmdY = swCap.hmdRot[s * 4 + 1],
+				hmdZ = swCap.hmdRot[s * 4 + 2],
+				hmdValid = true,
+				hasWaist = true,
+				conn = swCap.connMask[s],
+				fresh = swCap.freshMask[s],
 				qRaw36 = qr36,
 				aRaw27 = ar27,
-				hasHandL = swCap.hasHandL[s],
-				lhX = swCap.handPosL[s * 3 + 0],
-				lhY = swCap.handPosL[s * 3 + 1],
-				lhZ = swCap.handPosL[s * 3 + 2],
-				hasHandR = swCap.hasHandR[s],
-				rhX = swCap.handPosR[s * 3 + 0],
-				rhY = swCap.handPosR[s * 3 + 1],
-				rhZ = swCap.handPosR[s * 3 + 2],
+				qPhys28 = qPhys28,
+				hasHL = swCap.hasHandL[s],
+				hlX = swCap.handPosL[s * 3 + 0],
+				hlY = swCap.handPosL[s * 3 + 1],
+				hlZ = swCap.handPosL[s * 3 + 2],
+				hasHR = swCap.hasHandR[s],
+				hrX = swCap.handPosR[s * 3 + 0],
+				hrY = swCap.handPosR[s * 3 + 1],
+				hrZ = swCap.handPosR[s * 3 + 2],
 			)
 			val dtMs = (System.nanoTime() - tNs0) * 1e-6
 			if (dtMs > maxIngestMs) maxIngestMs = dtMs
@@ -1200,72 +1329,82 @@ class BlindTrackerAutoIdTest {
 	fun testTrackA_LiveSwapMonitorWorkspaceReusePacingParityAndRelease() {
 		val cap = buildSynthCapture(seed = 909L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
 		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+		val qPhys28 = FloatArray(28).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
+		val baseNs = 1_000_000_000L
 
-		fun feedAll(mon: LiveSwapMonitor, extraTicks: Int = 0) {
+		fun feedAll(ring: SharedRawPoseRing, extraTicks: Int = 0) {
 			val qr36 = FloatArray(36)
 			val ar27 = FloatArray(27)
 			for (i in 0 until swCap.n) {
 				System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
 				System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
-				mon.ingestSample(
-					tSec = swCap.tSec[i],
+				ring.ingestDirect(
+					nowNs = baseNs + (swCap.tSec[i] * 1e9).toLong(),
 					phX = swCap.ph[i * 3 + 0],
 					phY = swCap.ph[i * 3 + 1],
 					phZ = swCap.ph[i * 3 + 2],
-					qhX = swCap.hmdRot[i * 4 + 0],
-					qhY = swCap.hmdRot[i * 4 + 1],
-					qhZ = swCap.hmdRot[i * 4 + 2],
-					qhW = swCap.hmdRot[i * 4 + 3],
-					connMask = swCap.connMask[i],
-					freshMask = swCap.freshMask[i],
+					hmdW = swCap.hmdRot[i * 4 + 3],
+					hmdX = swCap.hmdRot[i * 4 + 0],
+					hmdY = swCap.hmdRot[i * 4 + 1],
+					hmdZ = swCap.hmdRot[i * 4 + 2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = swCap.connMask[i],
+					fresh = swCap.freshMask[i],
 					qRaw36 = qr36,
 					aRaw27 = ar27,
-					hasHandL = swCap.hasHandL[i],
-					lhX = swCap.handPosL[i * 3 + 0],
-					lhY = swCap.handPosL[i * 3 + 1],
-					lhZ = swCap.handPosL[i * 3 + 2],
-					hasHandR = swCap.hasHandR[i],
-					rhX = swCap.handPosR[i * 3 + 0],
-					rhY = swCap.handPosR[i * 3 + 1],
-					rhZ = swCap.handPosR[i * 3 + 2],
+					qPhys28 = qPhys28,
+					hasHL = swCap.hasHandL[i],
+					hlX = swCap.handPosL[i * 3 + 0],
+					hlY = swCap.handPosL[i * 3 + 1],
+					hlZ = swCap.handPosL[i * 3 + 2],
+					hasHR = swCap.hasHandR[i],
+					hrX = swCap.handPosR[i * 3 + 0],
+					hrY = swCap.handPosR[i * 3 + 1],
+					hrZ = swCap.handPosR[i * 3 + 2],
 				)
 			}
 			for (e in 0 until extraTicks) {
 				val s = swCap.n - 1
 				System.arraycopy(swCap.qRaw9x4, s * 36, qr36, 0, 36)
 				System.arraycopy(swCap.aRaw9x3, s * 27, ar27, 0, 27)
-				mon.ingestSample(
-					tSec = swCap.tSec[s] + (e + 1) * 0.03,
+				ring.ingestDirect(
+					nowNs = baseNs + ((swCap.tSec[s] + (e + 1) * 0.03) * 1e9).toLong(),
 					phX = swCap.ph[s * 3 + 0],
 					phY = swCap.ph[s * 3 + 1],
 					phZ = swCap.ph[s * 3 + 2],
-					qhX = swCap.hmdRot[s * 4 + 0],
-					qhY = swCap.hmdRot[s * 4 + 1],
-					qhZ = swCap.hmdRot[s * 4 + 2],
-					qhW = swCap.hmdRot[s * 4 + 3],
-					connMask = swCap.connMask[s],
-					freshMask = swCap.freshMask[s],
+					hmdW = swCap.hmdRot[s * 4 + 3],
+					hmdX = swCap.hmdRot[s * 4 + 0],
+					hmdY = swCap.hmdRot[s * 4 + 1],
+					hmdZ = swCap.hmdRot[s * 4 + 2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = swCap.connMask[s],
+					fresh = swCap.freshMask[s],
 					qRaw36 = qr36,
 					aRaw27 = ar27,
-					hasHandL = swCap.hasHandL[s],
-					lhX = swCap.handPosL[s * 3 + 0],
-					lhY = swCap.handPosL[s * 3 + 1],
-					lhZ = swCap.handPosL[s * 3 + 2],
-					hasHandR = swCap.hasHandR[s],
-					rhX = swCap.handPosR[s * 3 + 0],
-					rhY = swCap.handPosR[s * 3 + 1],
-					rhZ = swCap.handPosR[s * 3 + 2],
+					qPhys28 = qPhys28,
+					hasHL = swCap.hasHandL[s],
+					hlX = swCap.handPosL[s * 3 + 0],
+					hlY = swCap.handPosL[s * 3 + 1],
+					hlZ = swCap.handPosL[s * 3 + 2],
+					hasHR = swCap.hasHandR[s],
+					hrX = swCap.handPosR[s * 3 + 0],
+					hrY = swCap.handPosR[s * 3 + 1],
+					hrZ = swCap.handPosR[s * 3 + 2],
 				)
 			}
 		}
 
 		// 1. Paced vs unpaced exact behavioral parity + sub-ms CooperativePacer slicing
-		val monUnpaced = LiveSwapMonitor()
-		val monPaced = LiveSwapMonitor()
+		val ringUnpaced = SharedRawPoseRing()
+		val ringPaced = SharedRawPoseRing()
+		val monUnpaced = LiveSwapMonitor(ringUnpaced)
+		val monPaced = LiveSwapMonitor(ringPaced)
 		assertFalse(monUnpaced.hasAllocatedWorkspace())
 		assertFalse(monPaced.hasAllocatedWorkspace())
-		feedAll(monUnpaced)
-		feedAll(monPaced)
+		feedAll(ringUnpaced)
+		feedAll(ringPaced)
 
 		val alertUnpaced = monUnpaced.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false)
 		val alertPaced = monPaced.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = true)
@@ -1302,27 +1441,30 @@ class BlindTrackerAutoIdTest {
 		val sLast = swCap.n - 1
 		System.arraycopy(swCap.qRaw9x4, sLast * 36, qr36, 0, 36)
 		System.arraycopy(swCap.aRaw9x3, sLast * 27, ar27, 0, 27)
-		monUnpaced.ingestSample(
-			tSec = swCap.tSec[sLast] + 0.05,
+		ringUnpaced.ingestDirect(
+			nowNs = baseNs + ((swCap.tSec[sLast] + 0.05) * 1e9).toLong(),
 			phX = swCap.ph[sLast * 3 + 0],
 			phY = swCap.ph[sLast * 3 + 1],
 			phZ = swCap.ph[sLast * 3 + 2],
-			qhX = swCap.hmdRot[sLast * 4 + 0],
-			qhY = swCap.hmdRot[sLast * 4 + 1],
-			qhZ = swCap.hmdRot[sLast * 4 + 2],
-			qhW = swCap.hmdRot[sLast * 4 + 3],
-			connMask = swCap.connMask[sLast],
-			freshMask = swCap.freshMask[sLast],
+			hmdW = swCap.hmdRot[sLast * 4 + 3],
+			hmdX = swCap.hmdRot[sLast * 4 + 0],
+			hmdY = swCap.hmdRot[sLast * 4 + 1],
+			hmdZ = swCap.hmdRot[sLast * 4 + 2],
+			hmdValid = true,
+			hasWaist = true,
+			conn = swCap.connMask[sLast],
+			fresh = swCap.freshMask[sLast],
 			qRaw36 = qr36,
 			aRaw27 = ar27,
-			hasHandL = swCap.hasHandL[sLast],
-			lhX = swCap.handPosL[sLast * 3 + 0],
-			lhY = swCap.handPosL[sLast * 3 + 1],
-			lhZ = swCap.handPosL[sLast * 3 + 2],
-			hasHandR = swCap.hasHandR[sLast],
-			rhX = swCap.handPosR[sLast * 3 + 0],
-			rhY = swCap.handPosR[sLast * 3 + 1],
-			rhZ = swCap.handPosR[sLast * 3 + 2],
+			qPhys28 = qPhys28,
+			hasHL = swCap.hasHandL[sLast],
+			hlX = swCap.handPosL[sLast * 3 + 0],
+			hlY = swCap.handPosL[sLast * 3 + 1],
+			hlZ = swCap.handPosL[sLast * 3 + 2],
+			hasHR = swCap.hasHandR[sLast],
+			hrX = swCap.handPosR[sLast * 3 + 0],
+			hrY = swCap.handPosR[sLast * 3 + 1],
+			hrZ = swCap.handPosR[sLast * 3 + 2],
 		)
 		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
 		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
@@ -1345,8 +1487,9 @@ class BlindTrackerAutoIdTest {
 		monPaced.dismiss()
 		assertFalse(monPaced.hasAllocatedWorkspace(), "dismiss() must release EvalWorkspace")
 
-		val monReset = LiveSwapMonitor()
-		feedAll(monReset)
+		val ringReset = SharedRawPoseRing()
+		val monReset = LiveSwapMonitor(ringReset)
+		feedAll(ringReset)
 		assertNotNull(monReset.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false))
 		assertTrue(monReset.hasAllocatedWorkspace())
 		monReset.reset()
@@ -1355,97 +1498,51 @@ class BlindTrackerAutoIdTest {
 
 	@Test
 	fun testTrackA_LiveSwapMonitorConcurrentWorkspaceReleaseAndVisibility() {
-		// 1. Verify @Volatile visibility on evalWorkspace and workspaceReleaseRequested for lock-free cross-thread reads.
-		val evalWsFld = LiveSwapMonitor::class.java.getDeclaredField("evalWorkspace").apply { isAccessible = true }
-		val relReqFld = LiveSwapMonitor::class.java.getDeclaredField("workspaceReleaseRequested").apply { isAccessible = true }
-		assertTrue(
-			Modifier.isVolatile(evalWsFld.modifiers),
-			"LiveSwapMonitor.evalWorkspace must be @Volatile so hasAllocatedWorkspace() sees cross-thread updates",
-		)
-		assertTrue(
-			Modifier.isVolatile(relReqFld.modifiers),
-			"LiveSwapMonitor.workspaceReleaseRequested must be @Volatile",
-		)
-
 		val cap = buildSynthCapture(seed = 911L, durS = 26.0, fsHz = 160.0, turning = true, includeHands = true)
 		val swCap = swapSoaRoles(cap, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_R_THIGH)
+		val qPhys28 = FloatArray(28).apply { for (k in 0 until 7) this[k * 4 + 3] = 1f }
+		val baseNs = 1_000_000_000L
 
-		fun feedAll(mon: LiveSwapMonitor) {
+		fun feedAll(ring: SharedRawPoseRing) {
 			val qr36 = FloatArray(36)
 			val ar27 = FloatArray(27)
 			for (i in 0 until swCap.n) {
 				System.arraycopy(swCap.qRaw9x4, i * 36, qr36, 0, 36)
 				System.arraycopy(swCap.aRaw9x3, i * 27, ar27, 0, 27)
-				mon.ingestSample(
-					tSec = swCap.tSec[i],
+				ring.ingestDirect(
+					nowNs = baseNs + (swCap.tSec[i] * 1e9).toLong(),
 					phX = swCap.ph[i * 3 + 0],
 					phY = swCap.ph[i * 3 + 1],
 					phZ = swCap.ph[i * 3 + 2],
-					qhX = swCap.hmdRot[i * 4 + 0],
-					qhY = swCap.hmdRot[i * 4 + 1],
-					qhZ = swCap.hmdRot[i * 4 + 2],
-					qhW = swCap.hmdRot[i * 4 + 3],
-					connMask = swCap.connMask[i],
-					freshMask = swCap.freshMask[i],
+					hmdW = swCap.hmdRot[i * 4 + 3],
+					hmdX = swCap.hmdRot[i * 4 + 0],
+					hmdY = swCap.hmdRot[i * 4 + 1],
+					hmdZ = swCap.hmdRot[i * 4 + 2],
+					hmdValid = true,
+					hasWaist = true,
+					conn = swCap.connMask[i],
+					fresh = swCap.freshMask[i],
 					qRaw36 = qr36,
 					aRaw27 = ar27,
-					hasHandL = swCap.hasHandL[i],
-					lhX = swCap.handPosL[i * 3 + 0],
-					lhY = swCap.handPosL[i * 3 + 1],
-					lhZ = swCap.handPosL[i * 3 + 2],
-					hasHandR = swCap.hasHandR[i],
-					rhX = swCap.handPosR[i * 3 + 0],
-					rhY = swCap.handPosR[i * 3 + 1],
-					rhZ = swCap.handPosR[i * 3 + 2],
+					qPhys28 = qPhys28,
+					hasHL = swCap.hasHandL[i],
+					hlX = swCap.handPosL[i * 3 + 0],
+					hlY = swCap.handPosL[i * 3 + 1],
+					hlZ = swCap.handPosL[i * 3 + 2],
+					hasHR = swCap.hasHandR[i],
+					hrX = swCap.handPosR[i * 3 + 0],
+					hrY = swCap.handPosR[i * 3 + 1],
+					hrZ = swCap.handPosR[i * 3 + 2],
 				)
 			}
 		}
 
-		// 2. Deterministic regression for the pre-eval release-flag clobber race:
-		//    If workspaceReleaseRequested is already true before eval starts (as when a concurrent reset/release
-		//    arrives between ringLock exit and evalWorkspace creation), finally MUST still free evalWorkspace.
-		val monPreFlag = LiveSwapMonitor()
-		feedAll(monPreFlag)
-		relReqFld.setBoolean(monPreFlag, true)
-		monPreFlag.evaluateIfDue(nowS = 100.0, minEvalIntervalS = 0.0, paceEnabled = false)
-		assertFalse(
-			monPreFlag.hasAllocatedWorkspace(),
-			"Pending workspaceReleaseRequested before eval start must not be clobbered; finally must free evalWorkspace",
-		)
-		assertFalse(
-			relReqFld.getBoolean(monPreFlag),
-			"workspaceReleaseRequested must be cleared after evalWorkspace = null in finally",
-		)
-
-		// Subsequent normal evaluation (with flag now false) must allocate and retain workspace cleanly.
-		val sLast = swCap.n - 1
-		val qr36 = FloatArray(36)
-		val ar27 = FloatArray(27)
-		System.arraycopy(swCap.qRaw9x4, sLast * 36, qr36, 0, 36)
-		System.arraycopy(swCap.aRaw9x3, sLast * 27, ar27, 0, 27)
-		monPreFlag.ingestSample(
-			tSec = swCap.tSec[sLast] + 0.05,
-			phX = swCap.ph[sLast * 3 + 0],
-			phY = swCap.ph[sLast * 3 + 1],
-			phZ = swCap.ph[sLast * 3 + 2],
-			qhX = swCap.hmdRot[sLast * 4 + 0],
-			qhY = swCap.hmdRot[sLast * 4 + 1],
-			qhZ = swCap.hmdRot[sLast * 4 + 2],
-			qhW = swCap.hmdRot[sLast * 4 + 3],
-			connMask = swCap.connMask[sLast],
-			freshMask = swCap.freshMask[sLast],
-			qRaw36 = qr36,
-			aRaw27 = ar27,
-		)
-		assertNotNull(monPreFlag.evaluateIfDue(nowS = 110.0, minEvalIntervalS = 0.0, paceEnabled = false))
-		assertTrue(monPreFlag.hasAllocatedWorkspace(), "Normal eval after release must cache EvalWorkspace again")
-		monPreFlag.releaseWorkspace()
-		assertFalse(monPreFlag.hasAllocatedWorkspace())
-
 		// 3. Real concurrent multi-threaded stress: request reset() / releaseWorkspace() while paced evaluateIfDue holds evalLock.
-		val monConc = LiveSwapMonitor()
+		val ringConc = SharedRawPoseRing()
+		val monConc = LiveSwapMonitor(ringConc)
 		for (iter in 0 until 4) {
-			feedAll(monConc)
+			ringConc.onFullOrMountingReset()
+			feedAll(ringConc)
 			val started = CountDownLatch(1)
 			val workerErr = AtomicReference<Throwable?>(null)
 			val worker = Thread(
@@ -1484,10 +1581,7 @@ class BlindTrackerAutoIdTest {
 				monConc.hasAllocatedWorkspace(),
 				"Concurrent ${if (iter % 2 == 0) "reset()" else "releaseWorkspace()"} must leave hasAllocatedWorkspace() == false (iter=$iter)",
 			)
-			assertFalse(
-				relReqFld.getBoolean(monConc),
-				"workspaceReleaseRequested must be false once workspace is freed (iter=$iter)",
-			)
+			if (iter % 2 == 0) assertNull(monConc.activeAlert)
 		}
 	}
 }

@@ -269,6 +269,7 @@ class Wave25SupportAndAutoCalibTest {
 					rig.imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
 					rig.imus[k].setAcceleration(Vector3.NULL)
 				}
+				rig.skeleton.stampSyntheticPackets(nowNs)
 				tickFn(nowNs)
 				nowNs += dtNs
 			}
@@ -378,7 +379,78 @@ class Wave25SupportAndAutoCalibTest {
 				rig.imus[k].setRotation((boneQ[k] * rm[k]).unit())
 				rig.imus[k].setAcceleration(Vector3.NULL)
 			}
+			rig.skeleton.stampSyntheticPackets(startNowNs + i * dtNs)
 			cal.captureTickFromSkeleton(rig.skeleton, startNowNs + i * dtNs)
+		}
+	}
+
+	/** Tier 1. One server fixture and one bounded worker. No acceptance or cancellation may block on a solve. */
+	@Test
+	fun testCalibrationCancelAndChangedBindingRejectLateMount(@TempDir tempDir: File) {
+		val rig = buildNineImuRig(tempDir.toPath().resolve("calibration.yml"))
+		val mgr = rig.mgr
+		try {
+			val before = Array(9) { rig.imus[it].resetsHandler.mountRotFix }
+			for (attempt in 0..2) {
+				mgr.handleMountingAction("start")
+				val start = System.nanoTime() + 10_000_000L
+				feedSyntheticMountSquat(rig, start) { mgr.preUpdatePose(it) }
+				assertEquals("SOLVING", mgr.handleMountingAction("stop").mounting.state)
+				assertTrue(mgr.autoHeading.pausedForCalibration)
+				when (attempt) {
+					0 -> {
+						mgr.handleMountingAction("cancel")
+						mgr.handleProportionsAction("start")
+						mgr.handleMountingAction("cancel")
+						assertEquals("CAPTURING", mgr.forceRefreshSnapshot().proportions.captureState)
+						mgr.handleProportionsAction("cancel")
+					}
+
+					1 -> mgr.onYawReset()
+
+					else -> {
+						rig.imus[3].trackerPosition = null
+						mgr.preUpdatePose(start + 31_000_000_000L)
+						assertEquals(0, mgr.mounting.lastResult?.appliedCount)
+					}
+				}
+				assertFalse(mgr.autoHeading.pausedForCalibration)
+				for (k in 0..8) assertEquals(before[k], rig.imus[k].resetsHandler.mountRotFix)
+			}
+		} finally {
+			mgr.shutdown()
+			rig.skeleton.ikHeadingManager.shutdown()
+		}
+	}
+
+	/** Tier 1. One server fixture and one worker. A stale proposal must never overwrite an edited length. */
+	@Test
+	fun testCalibrationProposalEpochAndSingleCommit(@TempDir tempDir: File) {
+		val rig = buildNineImuRig(tempDir.toPath().resolve("epochs.yml"))
+		val mgr = rig.mgr
+		try {
+			val key = SkeletonConfigOffsets.UPPER_LEG
+			val manual = 0.438f
+			mgr.handleProportionsAction("start")
+			feedSyntheticProportionsSequence(rig, mgr.proportions, 1_000_000_000L)
+			assertEquals("SOLVING", mgr.handleProportionsAction("stop").proportions.captureState)
+			assertEquals("SOLVED", mgr.awaitCalibration().proportions.captureState)
+			rig.hpm.setOffset(key, manual)
+			assertEquals("ERROR", mgr.handleProportionsAction("apply").proportions.captureState)
+			assertEquals(manual, rig.hpm.getOffset(key))
+
+			mgr.handleProportionsAction("start")
+			feedSyntheticProportionsSequence(rig, mgr.proportions, 2_000_000_000L)
+			mgr.handleProportionsAction("stop")
+			val proposed = mgr.awaitCalibration().proportions.proposal!!.proposedMeters[key]!!
+			mgr.handleProportionsAction("apply", applyMounting = false)
+			assertEquals(proposed, rig.hpm.getOffset(key))
+			rig.hpm.setOffset(key, manual)
+			mgr.handleProportionsAction("apply")
+			assertEquals(manual, rig.hpm.getOffset(key))
+		} finally {
+			mgr.shutdown()
+			rig.skeleton.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -390,14 +462,14 @@ class Wave25SupportAndAutoCalibTest {
 		val rec = rig.skeleton.highRateRecorder
 
 		try {
-			// 1. With autoCalibDirOverrideForTest == null and server == null, zero calibration files are written
+			// 1. With no server, zero calibration files are written
 			assertNull(rig.hpm.server)
-			assertNull(mgr.autoCalibDirOverrideForTest)
 
 			mgr.handleProportionsAction("start")
 			assertFalse(rec.isCalibRecording)
 			assertNull(rec.currentCalibBinFile)
-			val propNullSnap = mgr.handleProportionsAction("stop")
+			mgr.handleProportionsAction("stop")
+			val propNullSnap = mgr.awaitCalibration()
 			assertNull(propNullSnap.proportions.savedRecordingPath)
 			assertNull(propNullSnap.proportions.savedRecordingName)
 			assertEquals(0L, propNullSnap.proportions.savedRecordingBytes)
@@ -405,7 +477,8 @@ class Wave25SupportAndAutoCalibTest {
 			mgr.handleMountingAction("start")
 			assertFalse(rec.isCalibRecording)
 			assertNull(rec.currentCalibBinFile)
-			val mountNullSnap = mgr.handleMountingAction("stop")
+			mgr.handleMountingAction("stop")
+			val mountNullSnap = mgr.awaitCalibration()
 			assertNull(mountNullSnap.mounting.savedRecordingPath)
 			assertNull(mountNullSnap.mounting.savedRecordingName)
 			assertEquals(0L, mountNullSnap.mounting.savedRecordingBytes)
@@ -413,14 +486,15 @@ class Wave25SupportAndAutoCalibTest {
 			mgr.handleFirstTimeSetupAction("start")
 			assertFalse(rec.isCalibRecording)
 			assertNull(rec.currentCalibBinFile)
-			val setupNullSnap = mgr.handleFirstTimeSetupAction("stop")
+			mgr.handleFirstTimeSetupAction("stop")
+			val setupNullSnap = mgr.awaitCalibration()
 			assertNull(setupNullSnap.firstTimeSetup.savedRecordingPath)
 			assertNull(setupNullSnap.firstTimeSetup.savedRecordingName)
 			assertEquals(0L, setupNullSnap.firstTimeSetup.savedRecordingBytes)
 
 			// 2. Fail case (too few frames) still flushes & preserves autocalib_ .slimebin + .meta.json
+			// Start the real recorder explicitly for the headless rig.
 			val calibDir = File(tempDir, "autocalib")
-			mgr.autoCalibDirOverrideForTest = calibDir
 
 			var nowNs = System.nanoTime() + 10_000_000L
 			fun stepRecordFrame() {
@@ -432,10 +506,12 @@ class Wave25SupportAndAutoCalibTest {
 			}
 
 			mgr.handleProportionsAction("start")
+			rec.startCalibRecording("proportions", calibDir)
 			assertTrue(rec.isCalibRecording)
 			assertFalse(rec.isRecording)
 			repeat(5) { stepRecordFrame() }
-			val failSnap = mgr.handleProportionsAction("stop")
+			mgr.handleProportionsAction("stop")
+			val failSnap = mgr.awaitCalibration()
 			assertFalse(rec.isCalibRecording)
 			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR.name, failSnap.proportions.captureState)
 			assertNotNull(failSnap.proportions.savedRecordingName)
@@ -458,6 +534,7 @@ class Wave25SupportAndAutoCalibTest {
 			assertEquals(4L, rec.getFramesWritten())
 
 			mgr.handleMountingAction("start")
+			rec.startCalibRecording("mounting", calibDir)
 			assertTrue(rec.isRecording, "Starting auto-calib must not interrupt manual recording")
 			assertTrue(rec.isCalibRecording)
 			val cancelBin = rec.currentCalibBinFile
@@ -487,6 +564,7 @@ class Wave25SupportAndAutoCalibTest {
 			// 4. Pass case (synthetic standing + squat for valid Auto-Mount solve) populates recording metadata
 			mgr.hmdRecenterGuard.reset()
 			mgr.handleMountingAction("start")
+			rec.startCalibRecording("mounting", calibDir)
 			assertTrue(rec.isCalibRecording)
 			val passStartNs = System.nanoTime() + 10_000_000L
 			feedSyntheticMountSquat(rig, passStartNs) { tickNs ->
@@ -497,7 +575,9 @@ class Wave25SupportAndAutoCalibTest {
 			}
 			assertEquals(ContinuousMountingCalibrator.State.CAPTURING, mgr.mounting.state)
 
-			val passSnap = mgr.handleMountingAction("stop")
+			mgr.handleMountingAction("stop")
+
+			val passSnap = mgr.awaitCalibration()
 			assertFalse(rec.isCalibRecording)
 			assertNotNull(passSnap.mounting.lastResult)
 			assertTrue(passSnap.mounting.lastResult!!.appliedCount >= 7, "Synthetic Auto-Mount pass must solve cleanly")
@@ -524,12 +604,11 @@ class Wave25SupportAndAutoCalibTest {
 
 		try {
 			val calibDir = File(tempDir, "limit_autocalib")
-			mgr.autoCalibDirOverrideForTest = calibDir
-			mgr.maxCalibDurationNsForTest = 200_000_000L // 0.2 s deterministic limit
 
 			// Part A: Proportions auto-stops cleanly at limit even while hmdRecenterGuard.isStabilizing == true
 			val t0 = System.nanoTime() + 10_000_000L
 			mgr.handleProportionsAction("start")
+			rec.startCalibRecording("proportions", calibDir)
 			assertTrue(rec.isCalibRecording)
 			for (i in 0 until 5) {
 				val tickNs = t0 + i * 20_000_000L
@@ -540,19 +619,22 @@ class Wave25SupportAndAutoCalibTest {
 			}
 			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
 
-			// Trigger HMD outage so hmdRecenterGuard enters isStabilizing == true before the 0.2 s limit
+			// Trigger HMD outage so hmdRecenterGuard enters isStabilizing == true before the five-minute limit
 			rig.head.status = TrackerStatus.DISCONNECTED
 			mgr.preUpdatePose(t0 + 100_000_000L)
 			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "HMD outage must put recenter guard into stabilizing")
 			assertEquals(PhysicsProportionsCalibrator.CaptureState.CAPTURING, mgr.proportions.captureState)
 
-			// Advance past calibStartNs + maxCalibDurationNsForTest while STILL stabilizing
-			mgr.preUpdatePose(t0 + 220_000_000L)
+			// Advance past five minutes while STILL stabilizing
+			mgr.preUpdatePose(t0 + 299_999_999_999L)
+			assertTrue(rec.isCalibRecording)
+			mgr.preUpdatePose(t0 + 300_000_000_000L)
 			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "Guard must remain stabilizing during auto-stop")
 			assertFalse(rec.isCalibRecording, "Auto-stop must flush and close calibration recording before solve")
+			mgr.awaitCalibration()
 			assertEquals(PhysicsProportionsCalibrator.CaptureState.ERROR, mgr.proportions.captureState)
 
-			val propAutoSnap = mgr.latestSnapshot
+			val propAutoSnap = mgr.forceRefreshSnapshot()
 			assertTrue(propAutoSnap.proportions.autoStoppedAtLimit)
 			assertNotNull(propAutoSnap.proportions.savedRecordingName)
 			assertTrue(propAutoSnap.proportions.savedRecordingName!!.startsWith("autocalib_proportions_"))
@@ -563,7 +645,8 @@ class Wave25SupportAndAutoCalibTest {
 			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, propBin.length())
 
 			// Simulate user clicking Stop at 4:59.9 right after auto-stop -> strictly idempotent
-			val propRaceSnap = mgr.handleProportionsAction("stop")
+			mgr.handleProportionsAction("stop")
+			val propRaceSnap = mgr.awaitCalibration()
 			assertEquals(propAutoSnap.proportions.captureState, propRaceSnap.proportions.captureState)
 			assertEquals(propAutoSnap.proportions.proposal, propRaceSnap.proportions.proposal)
 			assertEquals(propAutoSnap.proportions.errorMessage, propRaceSnap.proportions.errorMessage)
@@ -575,8 +658,9 @@ class Wave25SupportAndAutoCalibTest {
 			// Part B: Auto-Mount auto-stops cleanly at limit even while hmdRecenterGuard.isStabilizing == true
 			rig.head.status = TrackerStatus.OK
 			mgr.hmdRecenterGuard.reset()
-			val t1 = System.nanoTime() + 10_000_000L
+			val t1 = t0 + 301_000_000_000L
 			mgr.handleMountingAction("start")
+			rec.startCalibRecording("mounting", calibDir)
 			assertTrue(mgr.mounting.isActive)
 			assertTrue(rec.isCalibRecording)
 			for (i in 0 until 5) {
@@ -592,12 +676,14 @@ class Wave25SupportAndAutoCalibTest {
 			assertTrue(mgr.hmdRecenterGuard.isStabilizing)
 			assertTrue(mgr.mounting.isActive)
 
-			mgr.preUpdatePose(t1 + 220_000_000L)
+			mgr.preUpdatePose(t1 + 299_999_999_999L)
+			assertTrue(rec.isCalibRecording)
+			mgr.preUpdatePose(t1 + 300_000_000_000L)
 			assertTrue(mgr.hmdRecenterGuard.isStabilizing)
 			assertFalse(mgr.mounting.isActive)
 			assertFalse(rec.isCalibRecording)
 
-			val mountAutoSnap = mgr.latestSnapshot
+			val mountAutoSnap = mgr.awaitCalibration()
 			assertTrue(mountAutoSnap.mounting.autoStoppedAtLimit)
 			assertNotNull(mountAutoSnap.mounting.lastResult)
 			assertNotNull(mountAutoSnap.mounting.savedRecordingName)
@@ -608,7 +694,9 @@ class Wave25SupportAndAutoCalibTest {
 			assertEquals(mountBin.length(), mountAutoSnap.mounting.savedRecordingBytes)
 			assertEquals(HighRateRecorder.HEADER_BYTES + 5L * HighRateRecorder.RECORD_BYTES, mountBin.length())
 
-			val mountRaceSnap = mgr.handleMountingAction("stop")
+			mgr.handleMountingAction("stop")
+
+			val mountRaceSnap = mgr.awaitCalibration()
 			assertEquals(mountAutoSnap.mounting.lastResult, mountRaceSnap.mounting.lastResult)
 			assertEquals(mountAutoSnap.mounting.savedRecordingName, mountRaceSnap.mounting.savedRecordingName)
 			assertEquals(mountAutoSnap.mounting.savedRecordingPath, mountRaceSnap.mounting.savedRecordingPath)
@@ -712,7 +800,6 @@ class Wave25SupportAndAutoCalibTest {
 				strapAdaptationEnabled = true,
 				rigidSpineIkEnabled = true,
 				warmStartStraps = true,
-				poseDisagreementGuardEnabled = true,
 				onlineMountingEnabled = true,
 				seatedDriftEnabled = true,
 				backgroundReferenceEstimatorEnabled = true,
@@ -729,7 +816,6 @@ class Wave25SupportAndAutoCalibTest {
 
 		try {
 			assertTrue(mgr.autoHeading.enabled)
-			assertTrue(mgr.highDisturbanceFilter.enabled)
 			assertTrue(mgr.analyticalSpine.enabled)
 			assertTrue(mgr.onlineMounting.enabled)
 			assertTrue(mgr.trackerPositionEstimator.enabled)
@@ -744,8 +830,7 @@ class Wave25SupportAndAutoCalibTest {
 			assertFalse(offSnap.config.sharkEnabled)
 			assertFalse(offSnap.trackerPositionEstimator.enabled)
 			assertFalse(mgr.autoHeading.enabled)
-			assertFalse(mgr.autoHeading.seatedLyingDrift.enabled)
-			assertFalse(mgr.highDisturbanceFilter.enabled)
+			assertFalse(mgr.seatedLyingDrift.enabled)
 			assertFalse(mgr.analyticalSpine.enabled)
 			assertFalse(mgr.onlineMounting.enabled)
 			assertFalse(mgr.trackerPositionEstimator.enabled)
@@ -758,7 +843,6 @@ class Wave25SupportAndAutoCalibTest {
 			assertTrue(diskOff.autoHeadingEnabled)
 			assertTrue(diskOff.strapAdaptationEnabled)
 			assertTrue(diskOff.rigidSpineIkEnabled)
-			assertTrue(diskOff.poseDisagreementGuardEnabled)
 			assertTrue(diskOff.onlineMountingEnabled)
 			assertTrue(diskOff.seatedDriftEnabled)
 			assertTrue(diskOff.backgroundReferenceEstimatorEnabled)
@@ -771,11 +855,9 @@ class Wave25SupportAndAutoCalibTest {
 			val onSnap = mgr.updateConfigPatch(sharkEnabled = true)
 			assertTrue(onSnap.config.sharkEnabled)
 			assertTrue(onSnap.trackerPositionEstimator.enabled)
-			assertTrue(onSnap.config.poseDisagreementGuardEnabled)
 			assertTrue(onSnap.config.seatedDriftEnabled)
 			assertTrue(mgr.autoHeading.enabled)
-			assertTrue(mgr.autoHeading.seatedLyingDrift.enabled)
-			assertTrue(mgr.highDisturbanceFilter.enabled)
+			assertTrue(mgr.seatedLyingDrift.enabled)
 			assertTrue(mgr.analyticalSpine.enabled)
 			assertTrue(mgr.onlineMounting.enabled)
 			assertTrue(mgr.trackerPositionEstimator.enabled)
@@ -815,7 +897,6 @@ class Wave25SupportAndAutoCalibTest {
 		val savedMounting = mutableListOf(4.0, -3.0, 2.5, -5.0, 6.0, -2.0, 1.5)
 		IkHeadingConfigManager(cfgPath).save(
 			IkHeadingConfig(
-				poseDisagreementGuardEnabled = true,
 				seatedDriftEnabled = false,
 				sharkEnabled = true,
 				savedStrapTimestampMs = 1_700_000_000_000L,
@@ -840,9 +921,9 @@ class Wave25SupportAndAutoCalibTest {
 			assertEquals("T2", mgr.resolveAnonymizedTrackerId(chest))
 
 			// Quarantine and flip polarity on a live tracker
-			hip.accelPolarityOp = IkDefaults.O24_RZ_180
+			hip.accelPolarityOp = IkDefaults.RZ_180
 			hip.accelPolarityTrusted = false
-			assertEquals(IkDefaults.O24_RZ_180, hip.accelPolarityOp)
+			assertEquals(IkDefaults.RZ_180, hip.accelPolarityOp)
 			assertFalse(hip.accelPolarityTrusted)
 
 			// Seed a prior SOLVED proportions proposal so resetAllLearnedState must clear it
@@ -862,7 +943,7 @@ class Wave25SupportAndAutoCalibTest {
 			assertEquals(0L, diskAfter.savedMountingTimestampMs)
 
 			// Live tracker accel polarity reset to identity & trusted, live modules reset
-			assertEquals(IkDefaults.O24_IDENTITY, hip.accelPolarityOp)
+			assertEquals(IkDefaults.RZ_IDENTITY, hip.accelPolarityOp)
 			assertTrue(hip.accelPolarityTrusted)
 			assertFalse(mgr.trackerPositionEstimator.warmStarted)
 			assertEquals(0.0, mgr.onlineMounting.maxOffsetDeg(), 1e-9)
@@ -873,12 +954,9 @@ class Wave25SupportAndAutoCalibTest {
 			assertNull(snap.proportions.proposal)
 
 			// User toggles AND anonymized tracker ID salt/map (T1, T2) remain preserved
-			assertTrue(diskAfter.poseDisagreementGuardEnabled)
 			assertFalse(diskAfter.seatedDriftEnabled)
 			assertTrue(diskAfter.sharkEnabled)
-			assertTrue(snap.config.poseDisagreementGuardEnabled)
 			assertTrue(snap.config.sharkEnabled)
-			assertTrue(mgr.highDisturbanceFilter.enabled)
 			assertEquals(expectedSalt, diskAfter.trackerIdSalt)
 			assertEquals(expectedMap, diskAfter.trackerIdMap)
 			assertEquals("T1", mgr.resolveAnonymizedTrackerId(hip))

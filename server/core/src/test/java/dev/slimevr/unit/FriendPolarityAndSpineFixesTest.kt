@@ -32,7 +32,7 @@ import kotlin.math.sin
  *  - Fix #2A: Stage-2 mutual-excitation & amplitude-ratio gate blocks uncoupled seated chair kicks
  *    from burning the 300-sample Stage-2 budget into STAGE_UNRESOLVABLE; cooldown-paced re-probing
  *    recovers from STAGE_UNRESOLVABLE and commits exact Rz(180) once clean upright walking resumes,
- *    while planted-shin squats yield 0 Stage-1 false positives and genuinely corrupt non-O24 sensors
+ *    while planted-shin squats yield 0 Stage-1 false positives and genuinely corrupt non-Rz sensors
  *    stay safely quarantined (trusted = false, op = 0).
  *  - Fix #3: AnalyticalSmoothSpine uses true hasSeparateWaist = (hipLive != null && waistLive != null)
  *    so 6T WAIST+CHEST matches 6T HIP+CHEST bit-for-bit, guards every tracker read with
@@ -121,7 +121,6 @@ class FriendPolarityAndSpineFixesTest {
 					autoHeadingEnabled = false,
 					onlineMountingEnabled = false,
 					rigidSpineIkEnabled = true,
-					poseDisagreementGuardEnabled = false,
 				),
 			)
 			return skel to map
@@ -162,6 +161,7 @@ class FriendPolarityAndSpineFixesTest {
 	@Test
 	fun fix2a_polaritySeatedKicksAndUnresolvableReprobeConfirmRz180() {
 		val mon = TrackerAccelPolarityMonitor()
+		val bus = FrontEndSignalBus()
 		val dt = 0.02
 		val dtNs = 20_000_000L
 		var nowNs = 1_000_000_000L
@@ -193,7 +193,7 @@ class FriendPolarityAndSpineFixesTest {
 		val qHmd4 = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 		val aSens27 = DoubleArray(27)
 		val aWorldSlots = DoubleArray(27)
-		val tmpO24 = DoubleArray(3)
+		val tmpRz = DoubleArray(3)
 
 		fun feedStep(px: Double, py: Double, pz: Double, qWfReport: DoubleArray = qWf36) {
 			pHmd3[0] = px
@@ -204,17 +204,18 @@ class FriendPolarityAndSpineFixesTest {
 				// True world accel -> sensor-local accel using true identity world fix
 				val sv = quatInvRotate(qBase[s], aWorldSlots[s * 3], aWorldSlots[s * 3 + 1], aWorldSlots[s * 3 + 2])
 				if (s == 0) {
-					IkDefaults.applyO24Into(IkDefaults.O24_RZ_180, sv[0], sv[1], sv[2], tmpO24, 0)
-					aSens27[0] = tmpO24[0]
-					aSens27[1] = tmpO24[1]
-					aSens27[2] = tmpO24[2]
+					IkDefaults.applyRzInto(IkDefaults.RZ_180, sv[0], sv[1], sv[2], tmpRz, 0)
+					aSens27[0] = tmpRz[0]
+					aSens27[1] = tmpRz[1]
+					aSens27[2] = tmpRz[2]
 				} else {
 					aSens27[s * 3 + 0] = sv[0]
 					aSens27[s * 3 + 1] = sv[1]
 					aSens27[s * 3 + 2] = sv[2]
 				}
 			}
-			mon.ingestDirect(nowNs, pHmd3, qHmd4, true, qRaw36, aSens27, mask6t, mask6t, qWfReport, mask6t)
+			bus.stepHmdOnly(dt, pHmd3, true, qHmd4[0], qHmd4[1], qHmd4[2], qHmd4[3], true)
+			mon.ingestDirect(nowNs, qRaw36, aSens27, mask6t, mask6t, qWfReport, mask6t, bus)
 			nowNs += dtNs
 		}
 
@@ -246,7 +247,7 @@ class FriendPolarityAndSpineFixesTest {
 			}
 		}
 		assertTrue(quarantined, "HIP with Rz(180) must enter STAGE_QUARANTINED")
-		assertEquals(IkDefaults.O24_RZ_180, mon.getCandidateOp(0))
+		assertEquals(IkDefaults.RZ_180, mon.getCandidateOp(0))
 		assertFalse(mon.isSlotTrusted(0))
 
 		// Phase 2: 10 s chair kicks (L_THIGH kicks vigorously while HIP sits nearly still)
@@ -315,7 +316,7 @@ class FriendPolarityAndSpineFixesTest {
 			}
 		}
 		assertTrue(confirmed, "STAGE_UNRESOLVABLE must re-probe and confirm Rz(180) on clean upright walk")
-		assertEquals(IkDefaults.O24_RZ_180, mon.getResolvedOp(0))
+		assertEquals(IkDefaults.RZ_180, mon.getResolvedOp(0))
 		assertTrue(mon.isSlotTrusted(0))
 		for (s in intArrayOf(2, 3, 4, 5, 6)) {
 			assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(s))
@@ -328,6 +329,7 @@ class FriendPolarityAndSpineFixesTest {
 	fun fix2a_polarityPlantedShinZeroFpAndCorruptSensorStaysQuarantined() {
 		// Part A: Planted L_SHIN at 12% of HMD squat acceleration with 90-deg orthogonal tilt -> 0 FP
 		val mon = TrackerAccelPolarityMonitor()
+		val bus = FrontEndSignalBus()
 		val dt = 0.02
 		val dtNs = 20_000_000L
 		var nowNs = 2_000_000_000L
@@ -350,7 +352,8 @@ class FriendPolarityAndSpineFixesTest {
 			}
 			aSens27[5 * 3 + 0] = 0.12 * ay
 			aSens27[5 * 3 + 1] = -0.02 * ay
-			mon.ingestDirect(nowNs, pHmd3, qHmd4, true, qRaw36, aSens27, mask6t, mask6t)
+			bus.stepHmdOnly(dt, pHmd3, true, qHmd4[0], qHmd4[1], qHmd4[2], qHmd4[3], true)
+			mon.ingestDirect(nowNs, qRaw36, aSens27, mask6t, mask6t, null, mask6t, bus)
 			nowNs += dtNs
 		}
 		for (s in intArrayOf(0, 2, 3, 4, 5, 6)) {
@@ -372,7 +375,8 @@ class FriendPolarityAndSpineFixesTest {
 			aSens27.fill(0.0)
 			for (s in intArrayOf(2, 3, 4, 5, 6)) aSens27[s * 3 + 1] = ay
 			aSens27[1] = -ay // Rz(180) triggers Stage-1 quarantine on HIP
-			monBad.ingestDirect(nowNs, pHmd3, qHmd4, true, qRaw36, aSens27, mask6t, mask6t, qRaw36, mask6t)
+			bus.stepHmdOnly(dt, pHmd3, true, qHmd4[0], qHmd4[1], qHmd4[2], qHmd4[3], true)
+			monBad.ingestDirect(nowNs, qRaw36, aSens27, mask6t, mask6t, qRaw36, mask6t, bus)
 			nowNs += dtNs
 			if (monBad.getStage(0) == TrackerAccelPolarityMonitor.STAGE_QUARANTINED) {
 				qEntered = true
@@ -391,7 +395,8 @@ class FriendPolarityAndSpineFixesTest {
 			aSens27[0] = ampBad * cos(wBad * tCur)
 			aSens27[1] = 0.0
 			aSens27[2] = ampBad * sin(wBad * tCur)
-			monBad.ingestDirect(nowNs, pHmd3, qHmd4, true, qRaw36, aSens27, mask6t, mask6t, qRaw36, mask6t)
+			bus.stepHmdOnly(dt, pHmd3, true, qHmd4[0], qHmd4[1], qHmd4[2], qHmd4[3], true)
+			monBad.ingestDirect(nowNs, qRaw36, aSens27, mask6t, mask6t, qRaw36, mask6t, bus)
 			nowNs += dtNs
 		}
 		assertEquals(TrackerAccelPolarityMonitor.STAGE_UNRESOLVABLE, monBad.getStage(0))
@@ -401,18 +406,17 @@ class FriendPolarityAndSpineFixesTest {
 
 	/**
 	 * Invariant (Tier A 4-op R_z polarity):
-	 *  - RZ_OP_COUNT == 4 and SLOT_CH_STRIDE == 15.
-	 *  - Via FrontEndSignalBus HMD SVF4 delegation (even when dummy zero pHmd3 is passed to
-	 *    ingestDirect), slot 0 confirms all 3 non-identity R_z rotations (90->270, 180->180,
-	 *    270->90) at 10 deg tilt while slots 1..8 stay O24_IDENTITY with 0 FP and candidate ops
+	 *  - RZ_OP_COUNT == 4 and SLOT_CH_STRIDE == 6.
+	 *  - With the shared headset acceleration, slot 0 confirms all 3 non-identity R_z rotations (90->270, 180->180,
+	 *    270->90) at 10 deg tilt while slots 1..8 stay RZ_IDENTITY with 0 FP and candidate ops
 	 *    strictly in 0 until RZ_OP_COUNT.
 	 *  - Clean identity rig yields 0 FP across all 9 slots.
 	 * Tier: Tier 1 (parallel-safe, zero shared mutable state). Headroom: <= 1 core, < 128 MB.
 	 */
 	@Test
 	fun tierA_4opRzPolarityStrideDetectionCleanZeroFpAndBusDelegation() {
-		assertEquals(4, TrackerAccelPolarityMonitor.RZ_OP_COUNT)
-		assertEquals(15, TrackerAccelPolarityMonitor.SLOT_CH_STRIDE)
+		assertEquals(4, IkDefaults.RZ_OP_COUNT)
+		assertEquals(6, TrackerAccelPolarityMonitor.SLOT_CH_STRIDE)
 
 		val dt = 0.005
 		val dtNs = 5_000_000L
@@ -427,10 +431,10 @@ class FriendPolarityAndSpineFixesTest {
 		val w2 = 2.0 * PI * 0.85
 
 		val cases = arrayOf(
-			intArrayOf(IkDefaults.O24_IDENTITY, IkDefaults.O24_IDENTITY),
-			intArrayOf(IkDefaults.O24_RZ_90, IkDefaults.O24_RZ_270),
-			intArrayOf(IkDefaults.O24_RZ_180, IkDefaults.O24_RZ_180),
-			intArrayOf(IkDefaults.O24_RZ_270, IkDefaults.O24_RZ_90),
+			intArrayOf(IkDefaults.RZ_IDENTITY, IkDefaults.RZ_IDENTITY),
+			intArrayOf(IkDefaults.RZ_90, IkDefaults.RZ_270),
+			intArrayOf(IkDefaults.RZ_180, IkDefaults.RZ_180),
+			intArrayOf(IkDefaults.RZ_270, IkDefaults.RZ_90),
 		)
 
 		val aW = DoubleArray(27)
@@ -440,7 +444,6 @@ class FriendPolarityAndSpineFixesTest {
 		}
 		val ages = DoubleArray(9)
 		val pHmdBus = DoubleArray(3)
-		val pHmdDummyZero = DoubleArray(3)
 		val qHmdId = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 		val qRaw36 = DoubleArray(36)
 		val qWf36 = DoubleArray(36)
@@ -452,7 +455,7 @@ class FriendPolarityAndSpineFixesTest {
 			qWf36[s * 4 + 3] = 1.0
 		}
 		val aSens27 = DoubleArray(27)
-		val tmpO24 = DoubleArray(3)
+		val tmpRz = DoubleArray(3)
 
 		for (pair in cases) {
 			val injectedOp = pair[0]
@@ -476,11 +479,11 @@ class FriendPolarityAndSpineFixesTest {
 					aW[s * 3 + 0] = axW
 					aW[s * 3 + 1] = ayW
 					aW[s * 3 + 2] = azW
-					if (s == 0 && injectedOp != IkDefaults.O24_IDENTITY) {
-						IkDefaults.applyO24Into(injectedOp, axS, ayS, azS, tmpO24, 0)
-						aSens27[0] = tmpO24[0]
-						aSens27[1] = tmpO24[1]
-						aSens27[2] = tmpO24[2]
+					if (s == 0 && injectedOp != IkDefaults.RZ_IDENTITY) {
+						IkDefaults.applyRzInto(injectedOp, axS, ayS, azS, tmpRz, 0)
+						aSens27[0] = tmpRz[0]
+						aSens27[1] = tmpRz[1]
+						aSens27[2] = tmpRz[2]
 					} else {
 						aSens27[s * 3 + 0] = axS
 						aSens27[s * 3 + 1] = ayS
@@ -497,12 +500,8 @@ class FriendPolarityAndSpineFixesTest {
 					ageMs9 = ages,
 					hmdAgeMsIn = 0.0,
 				)
-				// Pass dummy zero pHmd3 so confirmation proves HMD SVF4 comes strictly from FrontEndSignalBus
 				mon.ingestDirect(
 					nowNs = nowNs,
-					pHmd3 = pHmdDummyZero,
-					qHmd4 = qHmdId,
-					hmdFresh = true,
 					qRaw36 = qRaw36,
 					aSens27 = aSens27,
 					freshMask = 0x1FF,
@@ -519,7 +518,7 @@ class FriendPolarityAndSpineFixesTest {
 				mon.getResolvedOp(0),
 				"injected=$injectedOp: expected resolved=$expectedFixOp, got ${mon.getResolvedOp(0)}",
 			)
-			val expectedStage = if (injectedOp == IkDefaults.O24_IDENTITY) {
+			val expectedStage = if (injectedOp == IkDefaults.RZ_IDENTITY) {
 				TrackerAccelPolarityMonitor.STAGE_MONITORING
 			} else {
 				TrackerAccelPolarityMonitor.STAGE_CONFIRMED
@@ -527,11 +526,11 @@ class FriendPolarityAndSpineFixesTest {
 			assertEquals(expectedStage, mon.getStage(0), "injected=$injectedOp: stage=${mon.getStage(0)}")
 			assertTrue(mon.isSlotTrusted(0), "injected=$injectedOp: slot 0 must be trusted")
 			for (s in 1 until 9) {
-				assertEquals(IkDefaults.O24_IDENTITY, mon.getResolvedOp(s), "injected=$injectedOp: healthy slot $s FP")
+				assertEquals(IkDefaults.RZ_IDENTITY, mon.getResolvedOp(s), "injected=$injectedOp: healthy slot $s FP")
 				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(s))
 				assertTrue(mon.isSlotTrusted(s))
 				val cand = mon.getCandidateOp(s)
-				assertTrue(cand in 0 until TrackerAccelPolarityMonitor.RZ_OP_COUNT, "slot $s cand=$cand out of 0..3")
+				assertTrue(cand in 0 until IkDefaults.RZ_OP_COUNT, "slot $s cand=$cand out of 0..3")
 			}
 		}
 	}
@@ -561,7 +560,8 @@ class FriendPolarityAndSpineFixesTest {
 			lShin.accelPolarityOp = 24 // out-of-range -> clamp to 0
 
 			val mon = TrackerAccelPolarityMonitor()
-			mon.updateFromSkeleton(skel, 1_000_000_000L)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, 1_000_000_000L)
+			mon.updateFromSkeleton(skel, 1_000_000_000L, skel.ikHeadingManager.frontEndBus)
 
 			for (slot in intArrayOf(IkDefaults.IMU_L_THIGH, IkDefaults.IMU_L_SHIN)) {
 				assertEquals(IkDefaults.O24_IDENTITY, mon.getResolvedOp(slot), "Out-of-range op on slot $slot must clamp to 0")
@@ -653,8 +653,14 @@ class FriendPolarityAndSpineFixesTest {
 				skel.updatePose(nowNs)
 				nowNs += 20_000_000L
 			}
-			val standY = skel.analyticalSpine.getStandingHmdYForTest()
+			val standY = skel.ikHeadingManager.postureState.yStandM.toFloat()
 			assertTrue(standY > 1.5f, "Expected standingHmdY > 1.5 m, got $standY")
+
+			fun correction(): Double {
+				val delta = FloatArray(12)
+				skel.analyticalSpine.copyLatestDeltas(delta)
+				return delta.maxOf { abs(it.toDouble()) }
+			}
 
 			// Engage deep forward bow
 			for (i in 0 until 25) {
@@ -667,7 +673,8 @@ class FriendPolarityAndSpineFixesTest {
 			}
 			assertTrue(skel.analyticalSpine.isActive)
 			assertTrue(skel.analyticalSpine.didModifyBonesLastTick)
-			assertTrue(skel.analyticalSpine.getWsmForTest() > 0.5)
+			val settled = correction()
+			assertTrue(settled > 1e-4)
 
 			// Part A: L_SH disconnects (status = DISCONNECTED -> !status.sendData) with frozen horizontal quat
 			lSh.status = TrackerStatus.DISCONNECTED
@@ -676,8 +683,8 @@ class FriendPolarityAndSpineFixesTest {
 			nowNs += 20_000_000L
 			assertFalse(skel.analyticalSpine.isActive, "AnalyticalSmoothSpine must disengage when L_SH !status.sendData")
 			assertFalse(skel.analyticalSpine.didModifyBonesLastTick)
-			assertEquals(0.0, skel.analyticalSpine.getWsmForTest(), 1e-12)
-			assertEquals(standY, skel.analyticalSpine.getStandingHmdYForTest(), 1e-6f)
+			assertEquals(0.0, correction(), 1e-12)
+			assertEquals(standY, skel.ikHeadingManager.postureState.yStandM.toFloat(), 1e-6f)
 			assertTrue(maxBoneStretchMm(skel) < 1e-4)
 
 			// Reconnect L_SH and re-engage cleanly
@@ -688,7 +695,7 @@ class FriendPolarityAndSpineFixesTest {
 				nowNs += 20_000_000L
 			}
 			assertTrue(skel.analyticalSpine.isActive && skel.analyticalSpine.didModifyBonesLastTick)
-			assertTrue(skel.analyticalSpine.getWsmForTest() > 0.5)
+			assertTrue(correction() > settled * 0.5)
 
 			// Part B: Trigger HmdRecenterGuard.isStabilizing (without isHmdLost) via large HMD yaw+pos jump
 			val guard = skel.ikHeadingManager.hmdRecenterGuard
@@ -706,8 +713,8 @@ class FriendPolarityAndSpineFixesTest {
 			nowNs += 20_000_000L
 			assertFalse(skel.analyticalSpine.isActive, "AnalyticalSmoothSpine must pause during hmdRecenterGuard.isStabilizing")
 			assertFalse(skel.analyticalSpine.didModifyBonesLastTick)
-			assertEquals(0.0, skel.analyticalSpine.getWsmForTest(), 1e-12)
-			assertEquals(standY, skel.analyticalSpine.getStandingHmdYForTest(), 1e-6f)
+			assertEquals(0.0, correction(), 1e-12)
+			assertEquals(standY, skel.ikHeadingManager.postureState.yStandM.toFloat(), 1e-6f)
 			assertTrue(maxBoneStretchMm(skel) < 1e-4)
 
 			// Once guard stabilizes, spine ramps smoothly back from 0 without 1-tick snap
@@ -716,8 +723,8 @@ class FriendPolarityAndSpineFixesTest {
 			head.setRotation(qHeadBow)
 			skel.updatePose(nowNs)
 			assertTrue(skel.analyticalSpine.isActive)
-			val wFirst = skel.analyticalSpine.getWsmForTest()
-			assertTrue(wFirst > 0.0 && wFirst < 0.5, "Expected smooth ramp-back after stabilizing, got wSm=$wFirst")
+			val wFirst = correction() / settled
+			assertTrue(wFirst > 0.0 && wFirst < 0.5, "Expected smooth ramp-back after stabilizing, output ratio=$wFirst")
 			assertTrue(maxBoneStretchMm(skel) < 1e-4)
 		} finally {
 			skel.ikHeadingManager.shutdown()
@@ -725,10 +732,8 @@ class FriendPolarityAndSpineFixesTest {
 	}
 
 	/**
-	 * Invariant (PR Review P2): After a brief (< 0.25 s) HMD dropout where FrontEndSignalBus
-	 * retains hmdSvfUsable=true upon return, TrackerAccelPolarityMonitor.stepHmdNeckSvf4 still
-	 * enforces the full 0.60 s HMD HPF warmup (hmdSvfInit + hmdWarmupS) before admitting any
-	 * Stage-1 excitation samples, matching shark_py/shark/tracker_accel_polarity.py 1-to-1.
+	 * After a 100 ms headset dropout the neck filter must settle again. Only then can
+	 * the polarity high-pass warm up for 600 ms. Neither transient can teach polarity.
 	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
 	 * Headroom budget: <= 1 CPU core, < 128 MB heap.
 	 */
@@ -739,17 +744,24 @@ class FriendPolarityAndSpineFixesTest {
 		val w1 = 2.0 * PI * 1.15
 		val w2 = 2.0 * PI * 1.45
 		val pHmdBus = DoubleArray(3)
-		val pHmdDummy = DoubleArray(3)
 		val qHmdId = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 		val ages = DoubleArray(9)
 		val aW = DoubleArray(27)
 		val rAdj = DoubleArray(81) { idx -> if (idx % 9 == 0 || idx % 9 == 4 || idx % 9 == 8) 1.0 else 0.0 }
 		val qRaw36 = DoubleArray(36)
 		val qWf36 = DoubleArray(36)
+		val halfRad = Math.toRadians(15.0) * 0.5
+		val qTiltX = sin(halfRad)
+		val qTiltW = cos(halfRad)
+		val rm0 = DoubleArray(9)
+		IkMath.quatToMat3(qTiltX, 0.0, 0.0, qTiltW, rm0, 0)
 		for (s in 0 until 9) {
 			qRaw36[s * 4 + 3] = 1.0
 			qWf36[s * 4 + 3] = 1.0
 		}
+		qRaw36[0] = qTiltX
+		qRaw36[3] = qTiltW
+		System.arraycopy(rm0, 0, rAdj, 0, 9)
 		val aSens27 = DoubleArray(27)
 
 		val bus = FrontEndSignalBus()
@@ -757,21 +769,37 @@ class FriendPolarityAndSpineFixesTest {
 		var nowNs = 1_000_000_000L
 		var stepIdx = 0
 
-		fun stepTick(hmdFresh: Boolean) {
+		fun stepTick(hmdFresh: Boolean, flipSlot0: Boolean, activeMotion: Boolean = true) {
 			val t = stepIdx * dt
-			pHmdBus[0] = 0.08 * sin(w2 * t)
-			pHmdBus[1] = 1.65 + 0.12 * sin(w1 * t)
-			pHmdBus[2] = 0.07 * cos(w2 * t)
-			val axW = -0.08 * w2 * w2 * sin(w2 * t)
-			val ayW = -0.12 * w1 * w1 * sin(w1 * t)
-			val azW = -0.07 * w2 * w2 * cos(w2 * t)
+			val amp = if (activeMotion) 1.0 else 0.0
+			pHmdBus[0] = amp * 0.08 * sin(w2 * t)
+			pHmdBus[1] = 1.65 + amp * 0.12 * sin(w1 * t)
+			pHmdBus[2] = amp * 0.07 * cos(w2 * t)
+			val axW = -amp * 0.08 * w2 * w2 * sin(w2 * t)
+			val ayW = -amp * 0.12 * w1 * w1 * sin(w1 * t)
+			val azW = -amp * 0.07 * w2 * w2 * cos(w2 * t)
 			for (s in 0 until 9) {
 				aW[s * 3 + 0] = axW
 				aW[s * 3 + 1] = ayW
 				aW[s * 3 + 2] = azW
-				aSens27[s * 3 + 0] = axW
-				aSens27[s * 3 + 1] = ayW
-				aSens27[s * 3 + 2] = azW
+				if (s == 0) {
+					val lx = rm0[0] * axW + rm0[3] * ayW + rm0[6] * azW
+					val ly = rm0[1] * axW + rm0[4] * ayW + rm0[7] * azW
+					val lz = rm0[2] * axW + rm0[5] * ayW + rm0[8] * azW
+					if (flipSlot0) {
+						aSens27[0] = -lx
+						aSens27[1] = -ly
+						aSens27[2] = lz
+					} else {
+						aSens27[0] = lx
+						aSens27[1] = ly
+						aSens27[2] = lz
+					}
+				} else {
+					aSens27[s * 3 + 0] = axW
+					aSens27[s * 3 + 1] = ayW
+					aSens27[s * 3 + 2] = azW
+				}
 			}
 			bus.stepDirect(
 				dt = if (stepIdx > 0) dt else 0.0,
@@ -785,9 +813,6 @@ class FriendPolarityAndSpineFixesTest {
 			)
 			mon.ingestDirect(
 				nowNs = nowNs,
-				pHmd3 = pHmdDummy,
-				qHmd4 = qHmdId,
-				hmdFresh = hmdFresh,
 				qRaw36 = qRaw36,
 				aSens27 = aSens27,
 				freshMask = 0x1FF,
@@ -800,39 +825,32 @@ class FriendPolarityAndSpineFixesTest {
 			stepIdx++
 		}
 
-		// Phase 1: 1.20 s (> 0.25 s bus + 0.60 s monitor HMD HPF warmup) -> warmed and admitting Stage-1 samples
-		for (k in 0 until 60) stepTick(hmdFresh = true)
-		assertTrue(mon.isHmdSvfInitForTest(), "HMD HPF must be initialized after initial warmup")
-		assertEquals(0.0, mon.getHmdWarmupSForTest(), 1e-9, "HMD HPF warmup must reach 0.0 after 1.20 s")
-		val excBeforeDrop = mon.getStage1ExcCountForTest(0)
-		assertTrue(excBeforeDrop > 0, "Expected Stage-1 excitation samples after initial warmup (got $excBeforeDrop)")
-
-		// Phase 2: Brief 0.10 s (< 0.25 s) HMD dropout resets monitor HMD HPF warmup to 0.60 s
-		for (k in 0 until 5) stepTick(hmdFresh = false)
-		assertFalse(mon.isHmdSvfInitForTest(), "HMD dropout must clear hmdSvfInit")
-		assertEquals(0.60, mon.getHmdWarmupSForTest(), 1e-9, "HMD dropout must reset hmdWarmupS to 0.60 s")
-		val excAtDropEnd = mon.getStage1ExcCountForTest(0)
-
-		// Phase 3: HMD returns for 0.50 s (25 ticks: tick 0 seeds ahHp1, ticks 1..24 decrement 0.48 s -> 0.12 s left)
-		// Bus stays hmdSvfUsable=true across < 0.25 s dropout, yet monitor MUST block Stage-1 admission for full 0.60 s.
-		for (k in 0 until 25) {
-			stepTick(hmdFresh = true)
-			assertTrue(bus.hmdSvfUsable, "Brief < 0.25 s dropout should keep FrontEndSignalBus hmdSvfUsable=true")
+		// Each 0.80 s burst contains a settled neck signal for only 0.54 s.
+		repeat(60) { stepTick(hmdFresh = true, flipSlot0 = false, activeMotion = false) }
+		assertTrue(bus.hmdSvfUsable)
+		repeat(10) {
+			repeat(5) { stepTick(hmdFresh = false, flipSlot0 = true) }
+			assertFalse(bus.hmdSvfUsable)
+			repeat(40) { k ->
+				stepTick(hmdFresh = true, flipSlot0 = true)
+				assertEquals(k * dt >= FrontEndSignalBus.STALE_RECOVERY_WARMUP_S, bus.hmdSvfUsable)
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(0))
+			}
 		}
-		assertTrue(mon.isHmdSvfInitForTest())
-		assertTrue(mon.getHmdWarmupSForTest() > 0.05, "Expected remaining HMD HPF warmup > 0.05 s, got ${mon.getHmdWarmupSForTest()}")
 		assertEquals(
-			excAtDropEnd,
-			mon.getStage1ExcCountForTest(0),
-			"Monitor must NOT admit Stage-1 samples during 0.60 s post-dropout HMD HPF warmup",
+			TrackerAccelPolarityMonitor.STAGE_MONITORING,
+			mon.getStage(0),
+			"Monitor must NOT quarantine slot 0 when flipped samples only occur inside 0.60 s post-dropout warmup",
 		)
+		assertTrue(mon.isSlotTrusted(0), "Slot 0 must remain trusted when flipped bursts never exceed 0.60 s warmup")
 
-		// Phase 4: Advance another 0.40 s (total 0.90 s > 0.60 s) -> warmup finishes and Stage-1 admission resumes
-		for (k in 0 until 20) stepTick(hmdFresh = true)
-		assertEquals(0.0, mon.getHmdWarmupSForTest(), 1e-9, "HMD HPF warmup must finish after 0.60 s")
-		assertTrue(
-			mon.getStage1ExcCountForTest(0) > excAtDropEnd,
-			"Stage-1 admission must resume cleanly after 0.60 s HMD HPF warmup",
-		)
+		// Uninterrupted motion on the same tilted sensor must resolve the actual rotation.
+		repeat(3) {
+			repeat(150) { stepTick(hmdFresh = true, flipSlot0 = true) }
+			repeat(125) { stepTick(hmdFresh = true, flipSlot0 = true, activeMotion = false) }
+		}
+		assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mon.getStage(0))
+		assertEquals(IkDefaults.RZ_180, mon.getResolvedOp(0))
+		assertTrue(mon.isSlotTrusted(0))
 	}
 }

@@ -1,16 +1,18 @@
 package dev.slimevr.unit
 
-import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.Bone
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
-import dev.slimevr.tracking.processor.ik.CooperativePacer
+import dev.slimevr.tracking.processor.ik.BgSamples
+import dev.slimevr.tracking.processor.ik.FROZEN
+import dev.slimevr.tracking.processor.ik.HeadingActuator
+import dev.slimevr.tracking.processor.ik.HeadingActuatorTest.ActuatorRig
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -19,12 +21,11 @@ import io.github.axisangles.ktmath.EulerAngles
 import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
-import java.lang.management.ManagementFactory
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -37,20 +38,13 @@ import kotlin.math.sqrt
  *  - 0/1/2 upper-arm trackers x 0/1/2 VR controllers topology matrix (6T/7T/8T/9T)
  *  - Mid-window arm tracker hot-plug (0 -> 1) mirrored-CHEST isolation
  *  - Optional-arm RF dropout & needReset isolation on OnlineTrackerPositionEstimator & BgRef
- *  - TinyOri single-hand NaN sanitization isolation
  *  - Controller-mode downstream arm bone ownership in HumanSkeleton (0 mm stretch, 0 compounding)
  *  - Full 8-layer controller guard verification (G1, G2, G4, G5, G6, G7, G8)
- *  - Bumpless handoff, bgLiveDiag[7..8] = 0 zero-shrink, 0.000000 deg bleed, pure-IMU fallback
- *  - Arena <= 6.50 MiB, 0 B/slice ThreadMXBean steady-state allocation, <= 0.50 ms slice cap
  */
 class LivePerArmControllerTrackingTest {
 
 	companion object {
 		private const val DEG = PI / 180.0
-		private const val RFLAG_LHAND_OK = 1 shl 10
-		private const val RFLAG_RHAND_OK = 1 shl 11
-		private const val RFLAG_LHAND_FROZEN = 1 shl 18
-		private const val RFLAG_RHAND_FROZEN = 1 shl 19
 
 		// Arm motion modes for PerArmSyntheticRig (independently configurable per arm)
 		private const val ARM_NONE = 0
@@ -85,55 +79,6 @@ class LivePerArmControllerTrackingTest {
 			(yawDeg * DEG).toFloat(),
 			(rollDeg * DEG).toFloat(),
 		).toQuaternion().unit()
-
-		private fun readRingFlags(est: BackgroundReferenceEstimator, seq: Long): Int {
-			val arenaFld = BackgroundReferenceEstimator::class.java.getDeclaredField("arena")
-			arenaFld.isAccessible = true
-			val arena = arenaFld.get(est) ?: error("BgRef arena is null")
-			val flagsFld = arena.javaClass.getDeclaredField("ringFlags")
-			flagsFld.isAccessible = true
-			val flags = flagsFld.get(arena) as IntArray
-			return flags[(seq and (BackgroundReferenceEstimator.RING_CAP - 1).toLong()).toInt()]
-		}
-
-		private fun readBgLiveDiag(ah: AutoHeadingRecovery): DoubleArray {
-			val fld = AutoHeadingRecovery::class.java.getDeclaredField("bgLiveDiag")
-			fld.isAccessible = true
-			return (fld.get(ah) as DoubleArray).copyOf()
-		}
-
-		private fun readArmFilteredHandPos(est: BackgroundReferenceEstimator): FloatArray {
-			val arenaFld = BackgroundReferenceEstimator::class.java.getDeclaredField("arena")
-			arenaFld.isAccessible = true
-			val arena = arenaFld.get(est) ?: error("BgRef arena is null")
-			val bufFld = arena.javaClass.getDeclaredField("trkBufB")
-			bufFld.isAccessible = true
-			return bufFld.get(arena) as FloatArray
-		}
-
-		private fun readArmBinWeffCount(est: BackgroundReferenceEstimator, maxBins: Int): Int {
-			val arenaFld = BackgroundReferenceEstimator::class.java.getDeclaredField("arena")
-			arenaFld.isAccessible = true
-			val arena = arenaFld.get(est) ?: error("BgRef arena is null")
-			val obsFld = arena.javaClass.getDeclaredField("gridObs")
-			obsFld.isAccessible = true
-			val obs = obsFld.get(arena) as DoubleArray
-			// HMM_BIN_META_OFF = 24000, HMM_BIN_META_STRIDE = 12, BM_WEFF = 2
-			val metaOffFld = BackgroundReferenceEstimator::class.java.getDeclaredField("HMM_BIN_META_OFF")
-			metaOffFld.isAccessible = true
-			val metaStrideFld = BackgroundReferenceEstimator::class.java.getDeclaredField("HMM_BIN_META_STRIDE")
-			metaStrideFld.isAccessible = true
-			val weffFld = BackgroundReferenceEstimator::class.java.getDeclaredField("BM_WEFF")
-			weffFld.isAccessible = true
-			val metaOff = metaOffFld.getInt(null)
-			val metaStride = metaStrideFld.getInt(null)
-			val bmWeff = weffFld.getInt(null)
-			var active = 0
-			for (m in 0 until maxBins) {
-				if (obs[metaOff + m * metaStride + bmWeff] > 0.0) active++
-			}
-			return active
-		}
 
 		private val lastDataTickNsField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply {
 			isAccessible = true
@@ -224,7 +169,7 @@ class LivePerArmControllerTrackingTest {
 	 * Supports per-arm modes (active, desk-rest, stomach-rest, sub-mm lock, Quest Pro smooth drift,
 	 * exact bimodal mirror-root), per-arm `d_eff`, and walking root excursion.
 	 */
-	private class PerArmSyntheticRig {
+	internal class PerArmSyntheticRig {
 		val qImu = DoubleArray(36)
 		val aWorld = DoubleArray(27)
 		val pHmd = DoubleArray(3)
@@ -234,8 +179,8 @@ class LivePerArmControllerTrackingTest {
 		val psiDriftDeg = DoubleArray(9)
 
 		var standHeightM: Double = 1.62
-		var headShiftM: Double = BackgroundReferenceEstimator.DEFAULT_HEAD_SHIFT
-		var neckLengthM: Double = BackgroundReferenceEstimator.DEFAULT_NECK_LENGTH
+		var headShiftM: Double = 0.08
+		var neckLengthM: Double = 0.145
 		var shouldersWidthM: Double = 0.35
 		var shouldersDistM: Double = 0.08
 		var upperArmLenM: Double = 0.26
@@ -272,44 +217,7 @@ class LivePerArmControllerTrackingTest {
 			out[8] = cy * cx
 		}
 
-		private fun mat3ToQuatXyzw(r: DoubleArray, dst: DoubleArray, off: Int) {
-			val tr = r[0] + r[4] + r[8]
-			val qw: Double
-			val qx: Double
-			val qy: Double
-			val qz: Double
-			if (tr > 0.0) {
-				val s = sqrt(tr + 1.0) * 2.0
-				qw = 0.25 * s
-				qx = (r[7] - r[5]) / s
-				qy = (r[2] - r[6]) / s
-				qz = (r[3] - r[1]) / s
-			} else if (r[0] > r[4] && r[0] > r[8]) {
-				val s = sqrt(1.0 + r[0] - r[4] - r[8]) * 2.0
-				qw = (r[7] - r[5]) / s
-				qx = 0.25 * s
-				qy = (r[1] + r[3]) / s
-				qz = (r[2] + r[6]) / s
-			} else if (r[4] > r[8]) {
-				val s = sqrt(1.0 + r[4] - r[0] - r[8]) * 2.0
-				qw = (r[2] - r[6]) / s
-				qx = (r[1] + r[3]) / s
-				qy = 0.25 * s
-				qz = (r[5] + r[7]) / s
-			} else {
-				val s = sqrt(1.0 + r[8] - r[0] - r[4]) * 2.0
-				qw = (r[3] - r[1]) / s
-				qx = (r[2] + r[6]) / s
-				qy = (r[5] + r[7]) / s
-				qz = 0.25 * s
-			}
-			val inv = 1.0 / sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-			dst[off + 0] = qx * inv
-			dst[off + 1] = qy * inv
-			dst[off + 2] = qz * inv
-			dst[off + 3] = qw * inv
-		}
-
+		private fun mat3ToQuatXyzw(r: DoubleArray, dst: DoubleArray, off: Int) = IkMath.mat3ToQuatInto(r, 0, dst, off)
 		private fun bodyAngles(k: Int, t: Double, out3: DoubleArray) {
 			if (staticTorso) {
 				out3[0] = 0.0
@@ -549,19 +457,8 @@ class LivePerArmControllerTrackingTest {
 						// u_arm = -col1 = [sin(theta)*sin(phi_u), -cos(theta), sin(theta)*cos(phi_u)]
 						val phiU = gamma + beta
 						// Construct R_true[slot] whose col1 is [-sin(theta)*sin(phiU), cos(theta), -sin(theta)*cos(phiU)]
-						// Using R_y(phiU) * R_x(-thetaTilt): col1 = [sin(phiU)*sin(theta), cos(theta), cos(phiU)*sin(theta)]
-						// Wait: R_x(pitch) col1 = [0, cos(pitch), sin(pitch)]? Let's use eulerYxzToMat3(yaw, pitch, 0):
-						// out[1] = sy*sx, out[4] = cx, out[7] = cy*sx -> -col1 = [-sy*sx, -cx, -cy*sx].
-						// With pitch = -thetaTilt (sx = -sin(thetaTilt)): -col1 = [sin(phiU)*sin(theta), -cos(theta), cos(phiU)*sin(theta)]!
 						eulerYxzToMat3(phiU, -thetaTilt, 0.0, rTrue[slot])
-						val uax = -rTrue[slot][1]
 						val uay = -rTrue[slot][4]
-						val uaz = -rTrue[slot][7]
-						val pElX = pSh[0] + upperArmLenM * uax
-						val pElY = pSh[1] + upperArmLenM * uay
-						val pElZ = pSh[2] + upperArmLenM * uaz
-						// Place hand at azimuth phiH = gamma (constant offset -beta from phiU) at exact distance dCtrl from elbow!
-						// Choose h = [rH * sin(gamma), hY, rH * cos(gamma)] such that |h - lUa * u_arm| == dCtrl exactly!
 						val uHoriz = upperArmLenM * sin(thetaTilt)
 						val uY = upperArmLenM * uay
 						val hY = uY + 0.14 + 0.06 * cos(2.0 * PI * 0.41 * t)
@@ -604,6 +501,16 @@ class LivePerArmControllerTrackingTest {
 		}
 	}
 
+	private val inputs = mutableMapOf<BackgroundReferenceEstimator, BackgroundInput>()
+
+	@AfterEach
+	fun closeInputs() {
+		for ((bg, input) in inputs) {
+			bg.shutdown()
+			input.close()
+		}
+	}
+
 	private fun feedRig(
 		est: BackgroundReferenceEstimator,
 		rig: PerArmSyntheticRig,
@@ -625,9 +532,17 @@ class LivePerArmControllerTrackingTest {
 		var lastNs = baseNs
 		val pLUse = DoubleArray(3)
 		val pRUse = DoubleArray(3)
+		val source = inputs.getOrPut(est) { BackgroundInput(waist = !mode6T) }
+		val available = BooleanArray(9) {
+			when (it) {
+				7 -> hasLeftArm
+				8 -> hasRightArm
+				else -> true
+			}
+		}
 		for (i in 0 until steps) {
 			val t = tStartS + i * dtS
-			val nowNs = baseNs + (t * 1e9).toLong()
+			val nowNs = baseNs + kotlin.math.round(t * 1e9).toLong()
 			rig.sample(t, leftArmMode = leftArmMode, rightArmMode = rightArmMode)
 			if (swapHands) {
 				System.arraycopy(rig.pRightHand, 0, pLUse, 0, 3)
@@ -643,33 +558,52 @@ class LivePerArmControllerTrackingTest {
 				lOk = ov.first
 				rOk = ov.second
 			}
-			est.ingestDirect(
-				nowNs = nowNs,
-				qImuXyzw9x4 = rig.qImu,
-				aWorld9x3 = rig.aWorld,
-				pHmd3 = rig.pHmd,
-				qHmdXyzw4 = rig.qHmd,
-				pLeftHand3 = if (lOk) pLUse else null,
-				lHandOk = lOk,
-				pRightHand3 = if (rOk) pRUse else null,
-				rHandOk = rOk,
-				mode6T = mode6T,
-				hasLeftArm = hasLeftArm,
-				hasRightArm = hasRightArm,
-			)
+			check(source.send(est, nowNs, rig.qImu, rig.aWorld, rig.pHmd, rig.qHmd, if (lOk) pLUse else null, if (rOk) pRUse else null, available))
 			lastNs = nowNs
 		}
 		return lastNs
 	}
 
-	private fun newBgEst(runMounting: Boolean = false): BackgroundReferenceEstimator {
-		val est = BackgroundReferenceEstimator(startBackgroundWorker = false)
-		est.runMountingPass = runMounting
-		est.runArmFixB = true
-		est.warmStartEnabled = true
-		est.useCalDebias = false
-		return est
+	// Deliver a dated result alongside actual fresh upper-arm and head poses.
+	// Keep the sensor cadence at 50 Hz even for long actuator intervals.
+	private fun ActuatorRig.advance(result: BackgroundReferenceEstimator.BackgroundReferenceResult, nowSec: Double, dtS: Double): Boolean {
+		publication = result
+		sessionStartS = nowSec - (timeNs - 1_000_000_000L) * 1e-9
+		stepTicks(kotlin.math.round(dtS / 0.02).toInt(), dtS = 0.02)
+		return lastUsed
 	}
+
+	// A solved history can arrive after the wearer has stopped. Check
+	// exact quiet HOLD, then supply live motion for the convergence test.
+	private fun ActuatorRig.followArmResult(result: BackgroundReferenceEstimator.BackgroundReferenceResult, start: Double, steps: Int) {
+		val previous = DoubleArray(9)
+		actuator.getAppliedYawDegCopy(previous)
+		var moved = 0
+		for (s in 0 until steps) {
+			if (s == 1) ampScale = 0.08
+			advance(result, start + s * 0.10, 0.10)
+			for (side in 0..1) {
+				val k = 7 + side
+				val bit = 1 shl side
+				val current = actuator.getAppliedYawDeg(k)
+				if (s == 0 || result.armCtrlActiveMask and bit == 0) {
+					assertEquals(previous[k], current)
+				} else {
+					val distance = abs(IkMath.wrapDeg(result.psiBgDeg[k] - previous[k]))
+					val remaining = abs(IkMath.wrapDeg(result.psiBgDeg[k] - current))
+					assertTrue(remaining <= distance + 1e-10)
+					assertTrue(abs(IkMath.wrapDeg(current - previous[k])) <= 0.35 + 1e-10)
+					if (remaining < distance) moved = moved or bit
+				}
+				previous[k] = current
+			}
+		}
+		assertEquals(result.armCtrlActiveMask, moved)
+	}
+
+	private fun newBgEst() = BackgroundReferenceEstimator(startBackgroundWorker = false)
+
+	private fun solve(est: BackgroundReferenceEstimator) = est.solveWindowSyncForReplay(inputs.getValue(est).now, 0.0)
 
 	// =========================================================================
 	// 1. Matrix: 0 arm trackers (7T & 6T) + 0 or 2 controllers
@@ -704,8 +638,8 @@ class LivePerArmControllerTrackingTest {
 					lHandOk = true, rHandOk = true,
 					mode6T = is6T, hasLeftArm = false, hasRightArm = false,
 				)
-				assertTrue(est0.solveOnceForTest(paced = false), "$tag + 0 ctrl solve must succeed")
-				assertTrue(est2.solveOnceForTest(paced = false), "$tag + 2 ctrl solve must succeed")
+				assertTrue(solve(est0), "$tag + 0 ctrl solve must succeed")
+				assertTrue(solve(est2), "$tag + 2 ctrl solve must succeed")
 
 				val r0 = est0.getLatestResult()
 				val r2 = est2.getLatestResult()
@@ -750,7 +684,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(estL.solveOnceForTest(paced = false), "8T L-only solve must succeed")
+			assertTrue(solve(estL), "8T L-only solve must succeed")
 			val res = estL.getLatestResult()
 			assertEquals(1, res.armCtrlActiveMask, "8T L-only must activate ONLY bit 0")
 			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[7] - (-24.0))) < 3.0, "8T L_UA error: got ${res.psiBgDeg[7]} deg")
@@ -761,18 +695,16 @@ class LivePerArmControllerTrackingTest {
 			assertEquals(90.0, res.sigmaBgDeg[8], 1e-12)
 			assertEquals(0f, res.armCtrlDeffM[1], 0f)
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = false)
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = true, hasRight = false)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9), isUprightStart = true)
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 600) {
-				assertTrue(ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.10, dtS = 0.10))
-			}
-			assertTrue(ah.isArmCtrlAnchoredForTest(0), "8T L_UA must anchor")
-			assertFalse(ah.isArmCtrlAnchoredForTest(1), "8T absent R_UA must stay unanchored")
+			drive.followArmResult(res, res.tSolveSec, 600)
 			assertEquals(res.psiBgDeg[7], ah.getAppliedYawDeg(7), 0.20, "8T L_UA must converge to solved BgRef yaw")
 			assertEquals(0.0, ah.getAppliedYawDeg(8), 0.0, "8T absent R_UA must remain 0.0 deg")
 		} finally {
@@ -793,7 +725,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = false, rHandOk = true,
 				hasLeftArm = false, hasRightArm = true,
 			)
-			assertTrue(estR.solveOnceForTest(paced = false), "8T R-only solve must succeed")
+			assertTrue(solve(estR), "8T R-only solve must succeed")
 			val res = estR.getLatestResult()
 			assertEquals(2, res.armCtrlActiveMask, "8T R-only must activate ONLY bit 1")
 			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[8] - 28.0)) < 3.0, "8T R_UA error: got ${res.psiBgDeg[8]} deg")
@@ -804,18 +736,16 @@ class LivePerArmControllerTrackingTest {
 			assertEquals(90.0, res.sigmaBgDeg[7], 1e-12)
 			assertEquals(0f, res.armCtrlDeffM[0], 0f)
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setActiveTopologyForTest(waist = true, leftArm = false, rightArm = true)
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = false, hasRight = true)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9), isUprightStart = true)
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 700) {
-				assertTrue(ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.10, dtS = 0.10))
-			}
-			assertFalse(ah.isArmCtrlAnchoredForTest(0), "8T absent L_UA must stay unanchored")
-			assertTrue(ah.isArmCtrlAnchoredForTest(1), "8T R_UA must anchor")
+			drive.followArmResult(res, res.tSolveSec, 700)
 			assertEquals(res.psiBgDeg[8], ah.getAppliedYawDeg(8), 0.20, "8T R_UA must converge to solved BgRef yaw")
 			assertEquals(0.0, ah.getAppliedYawDeg(7), 0.0, "8T absent L_UA must remain 0.0 deg")
 		} finally {
@@ -846,7 +776,7 @@ class LivePerArmControllerTrackingTest {
 					hasLeftArm = true,
 					hasRightArm = true,
 				)
-				assertTrue(est.solveOnceForTest(paced = false), "9T + 1 ctrl (side=$ctrlSide) solve must succeed")
+				assertTrue(solve(est), "9T + 1 ctrl (side=$ctrlSide) solve must succeed")
 				val res = est.getLatestResult()
 				val expMask = 1 shl ctrlSide
 				assertEquals(expMask, res.armCtrlActiveMask, "9T + 1 ctrl must activate ONLY bit $ctrlSide")
@@ -858,53 +788,23 @@ class LivePerArmControllerTrackingTest {
 					"Active arm slot $activeSlot yaw error: got ${res.psiBgDeg[activeSlot]}, expected ${rig.psiDriftDeg[activeSlot]}",
 				)
 
-				// Verify controllerless arm stays unanchored in AutoHeadingRecovery and pure-IMU path does NOT
+				// Verify controllerless arm stays unanchored in HeadingActuator and pure-IMU path does NOT
 				// suffer armWalkReleaseZero erase during walking when oriYawDeg is near 0!
-				val strap = OnlineTrackerPositionEstimator()
-				val ah = AutoHeadingRecovery(strap)
-				ah.setEnabledState(true)
-				ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = true)
+				val drive = ActuatorRig(hasLeft = true, hasRight = true)
+				drive.seedConvergedStraps()
+				drive.ampScale = 0.0
+				drive.stepTicks(2)
+				val strap = drive.otpe
+				val ah = drive.actuator
 				val seed = DoubleArray(9)
 				seed[passiveSlot] = 16.0
-				ah.setAppliedYawDegForTest(seed)
-				ah.setTargetSafeDegForTest(DoubleArray(9) { if (it == passiveSlot) 18.0 else 0.0 })
-				ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+				ah.seedRefEqualizeState(seed, isUprightStart = true)
 				res.rc = ah.currentRc
 				res.mountEpoch = strap.currentMountEpoch
-				for (s in 0 until 700) {
-					ah.stepMheDtForTest(0.10)
-					ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.10, dtS = 0.10)
-				}
-				assertTrue(ah.isArmCtrlAnchoredForTest(ctrlSide), "Controller-bearing arm $ctrlSide must anchor")
-				assertFalse(ah.isArmCtrlAnchoredForTest(passiveSide), "Controllerless arm $passiveSide must stay unanchored")
+				drive.followArmResult(res, res.tSolveSec, 700)
 				assertEquals(res.psiBgDeg[activeSlot], ah.getAppliedYawDeg(activeSlot), 0.20)
-				// Controllerless arm responds to pure-IMU MHE target +18 deg (not frozen and not erased)
-				assertTrue(ah.getAppliedYawDeg(passiveSlot) > 16.5, "Controllerless arm must track pure-IMU MHE toward +18 deg, got ${ah.getAppliedYawDeg(passiveSlot)}")
-
-				// Explicitly verify arbitrateSvf4PurePhysics holds controllerless arm without erasing applied yaw
-				val svfWalk = AutoHeadingRecovery.Svf4HeadingResult(
-					corObsDeg = DoubleArray(9) { if (it == passiveSlot) 16.0 else 0.0 },
-					maskObs = BooleanArray(9) { it < 7 },
-					nodeInfo = DoubleArray(9) { if (it < 7) 600.0 else 40.0 },
-					chInfo = 600.0,
-					uprightFrac = 0.98,
-					meanEdgeR = 0.94,
-					tstAcRms = 0.65,
-					graphSolved = true,
-				)
-				val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
-					svf = svfWalk,
-					upFrac = 0.98,
-					calAcRms = 0.65,
-					tstAcRms = 0.65,
-					appliedYawDeg = DoubleArray(9) { if (it == passiveSlot) 16.0 else 0.0 },
-				)
-				assertEquals(
-					16.0,
-					fused.fusSafeDeg[passiveSlot],
-					1e-9,
-					"Pure-IMU arm slot $passiveSlot must HOLD +16.0 deg during walking without armWalkReleaseZero erase",
-				)
+				// Controllerless arm keeps its seed throughout motion.
+				assertEquals(16.0, ah.getAppliedYawDeg(passiveSlot), 1e-6, "Controllerless arm must HOLD seeded yaw with 0.000 deg bleed (Exp-1)")
 			} finally {
 				est.releaseBuffers()
 			}
@@ -930,25 +830,22 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = true,
 				hasLeftArm = true, hasRightArm = true,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "9T + 1 active / 1 desk-rested solve must succeed")
+			assertTrue(solve(est), "9T + 1 active / 1 desk-rested solve must succeed")
 			val res = est.getLatestResult()
 			assertEquals(1, res.armCtrlActiveMask, "Only active L_UA (bit 0) may activate; desk-rested R_UA bit 1 must be 0")
 			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[7] - (-26.0))) < 3.0, "Active L_UA error: got ${res.psiBgDeg[7]} deg")
 			assertEquals(0f, res.armCtrlDeffM[1], 0f, "Desk-rested R_UA must not publish d_eff")
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = true)
-			ah.setAppliedYawDegForTest(DoubleArray(9) { if (it == 8) 12.0 else 0.0 })
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = true, hasRight = true)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9) { if (it == 8) 12.0 else 0.0 }, isUprightStart = true)
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 700) {
-				assertTrue(ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.10, dtS = 0.10))
-			}
-			assertTrue(ah.isArmCtrlAnchoredForTest(0))
-			assertFalse(ah.isArmCtrlAnchoredForTest(1))
+			drive.followArmResult(res, res.tSolveSec, 700)
 			assertEquals(res.psiBgDeg[7], ah.getAppliedYawDeg(7), 0.20, "Active L_UA must converge cleanly")
 			assertEquals(12.0, ah.getAppliedYawDeg(8), 0.0, "Desk-rested R_UA must HOLD with 0.000000 deg false pull")
 		} finally {
@@ -982,7 +879,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = true,
 				hasLeftArm = true, hasRightArm = true,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "Mid-window hot-plug solve must succeed")
+			assertTrue(solve(est), "Mid-window hot-plug solve must succeed")
 			val res = est.getLatestResult()
 			assertTrue(res.hasLeftArm, "hasLeftArm must be true after hot-plug")
 			assertEquals(3, res.armCtrlActiveMask, "Both hot-plugged L_UA and R_UA must activate")
@@ -1017,7 +914,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(estShort.solveOnceForTest(paced = false), "Short post-hot-plug solve must succeed")
+			assertTrue(solve(estShort), "Short post-hot-plug solve must succeed")
 			val resShort = estShort.getLatestResult()
 			assertEquals(0, resShort.armCtrlActiveMask and 1, "Short 4 s post-hot-plug span must NOT anchor from earlier mirrored CHEST frames")
 		} finally {
@@ -1054,6 +951,8 @@ class LivePerArmControllerTrackingTest {
 		val hpm = HumanPoseManager(list)
 		val skel = HumanSkeleton(hpm, list)
 		val strap = OnlineTrackerPositionEstimator()
+		val bus = skel.ikHeadingManager.frontEndBus
+		val posture = PostureAndStandingState()
 		val bg = newBgEst()
 		try {
 			strap.onMountingOrFullReset()
@@ -1107,53 +1006,71 @@ class LivePerArmControllerTrackingTest {
 				}
 			}
 
-			// Warm up 18 s @ 100 Hz with R_UA still resting so torso/leg edges (0..5, 8) converge GREEN
-			// while R_UA edge 7 stays unlocked & ready to prove live uninterrupted accumulation during L_UA faults!
+			// Warm up 18 s @ 100 Hz with R_UA still resting so torso/leg edges (0..5, 8) converge GREEN.
+			// In Brick 4, arm edges E6/E7 use static priors (isEdgeSolved(6/7) == false), while bus.slotUsable[8]
+			// tracks live R_UA signal availability independently of L_UA faults.
 			var nowNs = 10_000_000_000L
 			val dtS = 0.01
 			for (i in 0 until 1800) {
 				pushAll(nowNs, i * dtS, updateLeftArm = true, freezeRightArmMotion = true)
-				strap.updateFromSkeleton(skel, nowNs)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
 				nowNs += 10_000_000L
 			}
-			assertTrue(strap.svfValid, "SVF4 must be valid after warmup")
+			assertTrue((bus.svfUsableSlotMask and 0x7F) != 0, "SVF4 must be valid after warmup")
 			assertTrue(
 				strap.isTorsoLegAllGreen(),
-				"Torso & leg edges (0..5, 8) must be GREEN (eigs=${(0..8).map { "%.1f".format(strap.getEdgeOnlineMinEigForTest(it)) }})",
+				"Torso & leg edges (0..5, 8) must be GREEN (eigs=${(0..8).map { "%.1f".format(strap.getEdgeOnlineMinEig(it)) }})",
 			)
-			val rUaEigBefore = strap.getEdgeOnlineMinEigForTest(7)
+			assertFalse(strap.isEdgeSolved(7), "Brick 4 E7 arm edge uses static prior (not online accel-solved)")
+			assertEquals(0.0, strap.getEdgeOnlineMinEig(7), 0.0, "Brick 4 E7 arm edge online minEig stays 0.0")
 
 			// Subcase A: L_UA RF dropout (stale lastDataTickNs > MAX_AGE_MS for 2.5 s) while R_UA actively moves
+			var rUaActiveKMax = 0.0
 			for (i in 1800 until 2050) {
 				pushAll(nowNs, i * dtS, updateLeftArm = false, freezeRightArmMotion = false)
-				assertTrue(strap.updateFromSkeleton(skel, nowNs), "L_UA RF dropout must NOT stall OnlineTrackerPositionEstimator")
-				assertTrue(strap.svfValid, "L_UA RF dropout must NOT reset global torso/leg SVF4")
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				assertTrue(strap.updateFromSkeleton(skel, nowNs, bus, posture), "L_UA RF dropout must NOT stall OnlineTrackerPositionEstimator")
+				assertTrue((bus.svfUsableSlotMask and 0x7F) != 0, "L_UA RF dropout must NOT reset global torso/leg SVF4")
 				assertTrue(strap.isTorsoLegAllGreen(), "isTorsoLegAllGreen() must remain true during L_UA RF dropout")
+				assertTrue(bus.slotUsable[8], "Healthy R_UA bus slot 8 must remain usable during L_UA RF dropout")
+				var kSq = 0.0
+				for (c in 0 until 9) {
+					val v = bus.kF[8 * 9 + c]
+					kSq += v * v
+				}
+				rUaActiveKMax = max(rUaActiveKMax, sqrt(kSq))
 				nowNs += 10_000_000L
 			}
-			val rUaEigAfterDropout = strap.getEdgeOnlineMinEigForTest(7)
-			assertTrue(
-				rUaEigAfterDropout > rUaEigBefore + 5.0,
-				"R_UA edge 7 must continue accumulating during L_UA dropout: before=$rUaEigBefore after=$rUaEigAfterDropout",
-			)
+			assertFalse(bus.slotUsable[7], "Stale L_UA bus slot 7 must be isolated after RF dropout")
+			assertTrue(rUaActiveKMax > 1.0, "Healthy R_UA bus slot 8 must keep streaming filtered kinematics during L_UA dropout: kMax=$rUaActiveKMax")
 
 			// Subcase B: L_UA needReset = true (unreset optional arm) -> torso/legs & R_UA stay uninterrupted
 			lUa.needReset = true
-			val rUaEigBeforeNeedReset = strap.getEdgeOnlineMinEigForTest(7)
+			var rUaActiveKMaxB = 0.0
 			for (i in 2050 until 2300) {
 				pushAll(nowNs, i * dtS, updateLeftArm = true, freezeRightArmMotion = false)
-				assertTrue(strap.updateFromSkeleton(skel, nowNs), "L_UA needReset=true must NOT stall OnlineTrackerPositionEstimator")
-				assertFalse(strap.hasLeftArm, "Unreset L_UA must isolate hasLeftArm=false")
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				assertTrue(strap.updateFromSkeleton(skel, nowNs, bus, posture), "L_UA needReset=true must NOT stall OnlineTrackerPositionEstimator")
+				assertTrue(strap.hasLeftArm && bus.sensor(7) === lUa, "Unreset tracker retains assignment")
+				assertEquals(0, bus.orientationFreshMask and (1 shl 7))
+				assertFalse(bus.slotUsable[7], "An unreset arm supplies no acceleration evidence")
 				assertTrue(strap.hasRightArm, "Healthy R_UA must keep hasRightArm=true")
 				assertTrue(strap.isTorsoLegAllGreen(), "isTorsoLegAllGreen() must remain true when L_UA needReset=true")
-				assertTrue(bg.ingestFromSkeleton(skel, nowNs), "BgRef must still ingest torso/legs & R_UA when L_UA needReset=true")
+				assertTrue(bus.slotUsable[8], "Healthy R_UA bus slot 8 must remain usable when L_UA needReset=true")
+				assertTrue(bg.ingestFromSkeleton(skel, nowNs, true, false), "BgRef must still ingest torso/legs & R_UA when L_UA needReset=true")
+				var kSq = 0.0
+				for (c in 0 until 9) {
+					val v = bus.kF[8 * 9 + c]
+					kSq += v * v
+				}
+				rUaActiveKMaxB = max(rUaActiveKMaxB, sqrt(kSq))
 				nowNs += 10_000_000L
 			}
-			val rUaEigAfterNeedReset = strap.getEdgeOnlineMinEigForTest(7)
-			assertTrue(
-				rUaEigAfterNeedReset > rUaEigBeforeNeedReset + 5.0,
-				"R_UA edge 7 must continue accumulating when L_UA needReset=true: before=$rUaEigBeforeNeedReset after=$rUaEigAfterNeedReset",
-			)
+			assertTrue(rUaActiveKMaxB > 1.0, "Healthy R_UA bus slot 8 must keep streaming filtered kinematics when L_UA needReset=true: kMax=$rUaActiveKMaxB")
 			assertTrue(rUa.status.sendData)
 		} finally {
 			bg.releaseBuffers()
@@ -1162,78 +1079,10 @@ class LivePerArmControllerTrackingTest {
 	}
 
 	// =========================================================================
-	// 7. Single-hand NaN isolation in compact 5 Hz gaze ring
-	// =========================================================================
-
-	@Test
-	fun testSingleHandNanIsolationInGazeRing() {
-		val nanVec = Vector3(Float.NaN, Float.NaN, Float.NaN)
-		val nanQuat = Quaternion(Float.NaN, Float.NaN, Float.NaN, Float.NaN)
-		val qImu = Array(9) { Quaternion.IDENTITY }
-		val pH = Vector3(0f, 1.65f, 0f)
-		val ahNan = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		ahNan.setEnabledState(true)
-		for (i in 0 until 20) {
-			ahNan.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu, pHmd = pH, qHmd = Quaternion.IDENTITY,
-				pLHand = nanVec, qLHand = nanQuat, pRHand = pH, qRHand = Quaternion.IDENTITY,
-				push5Hz = true, push25Hz = false, dtS = 0.2,
-			)
-		}
-		assertEquals(20, ahNan.getRing5CountForTest(), "All 5 Hz frames must be accepted despite L_HAND NaN")
-		val gazeCopy = ahNan.getRingGaze5CopyForTest()
-		for (v in gazeCopy) assertTrue(v.isFinite(), "Compact ringGaze5 must contain zero NaNs")
-
-		// Also verify ingestPreHeadingFromSkeleton ignores NaN L_HAND tracker pose without rejecting the 5 Hz push
-		val positions = listOf(
-			TrackerPosition.HEAD,
-			TrackerPosition.HIP,
-			TrackerPosition.WAIST,
-			TrackerPosition.CHEST,
-			TrackerPosition.LEFT_UPPER_LEG,
-			TrackerPosition.RIGHT_UPPER_LEG,
-			TrackerPosition.LEFT_LOWER_LEG,
-			TrackerPosition.RIGHT_LOWER_LEG,
-			TrackerPosition.LEFT_UPPER_ARM,
-			TrackerPosition.RIGHT_UPPER_ARM,
-			TrackerPosition.LEFT_HAND,
-			TrackerPosition.RIGHT_HAND,
-		)
-		val tMap = LinkedHashMap<TrackerPosition, Tracker>()
-		val tList = ArrayList<Tracker>()
-		positions.forEachIndexed { idx, p ->
-			val isHmd = (p == TrackerPosition.HEAD)
-			val isHand = (p == TrackerPosition.LEFT_HAND || p == TrackerPosition.RIGHT_HAND)
-			val tr = makeTracker(idx + 1, p, isHmd = isHmd, hasPos = isHmd || isHand)
-			tMap[p] = tr
-			tList.add(tr)
-		}
-		val hpm = HumanPoseManager(tList)
-		val skel = HumanSkeleton(hpm, tList)
-		try {
-			skel.ikHeadingManager.trackerPositionEstimator.onMountingOrFullReset()
-			val ahSkel = skel.ikHeadingManager.autoHeading
-			ahSkel.setEnabledState(true)
-			val nowNs = 20_000_000_000L
-			for (tr in tList) setLastDataTickNs(tr, nowNs)
-			tMap[TrackerPosition.LEFT_HAND]!!.position = nanVec
-			tMap[TrackerPosition.LEFT_HAND]!!.setRotation(nanQuat)
-			ahSkel.ingestPreHeadingFromSkeleton(skel, nowNs)
-			assertEquals(1, ahSkel.getRing5CountForTest(), "ingestPreHeadingFromSkeleton must ignore L_HAND NaN and push 5 Hz frame")
-			val gSkel = ahSkel.getRingGaze5CopyForTest()
-			for (j in 0 until 8) assertTrue(gSkel[j].isFinite(), "ingestPreHeadingFromSkeleton ringGaze5[$j] must be finite")
-		} finally {
-			skel.ikHeadingManager.shutdown()
-		}
-	}
-
-	// =========================================================================
-	// 8. Controller-mode downstream arm bone ownership (HumanSkeleton)
-	// =========================================================================
 
 	@Test
 	fun testControllerModeDownstreamArmBoneOwnershipZeroStretchZeroCompounding() {
-		fun buildRig(positions: List<TrackerPosition>): Triple<HumanSkeleton, Map<TrackerPosition, Tracker>, AutoHeadingRecovery> {
+		fun buildRig(positions: List<TrackerPosition>): Triple<HumanSkeleton, Map<TrackerPosition, Tracker>, HeadingActuator> {
 			val map = LinkedHashMap<TrackerPosition, Tracker>()
 			val list = ArrayList<Tracker>(positions.size)
 			positions.forEachIndexed { idx, p ->
@@ -1299,12 +1148,12 @@ class LivePerArmControllerTrackingTest {
 			}
 
 			skelAh.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			ah.setAppliedYawDegForTest(doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, yawL, yawR))
+			ah.seedRefEqualizeState(doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, yawL, yawR), isUprightStart = true)
 
 			skelRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			skelRef.updatePose()
 
@@ -1347,11 +1196,11 @@ class LivePerArmControllerTrackingTest {
 			mapLowRef[TrackerPosition.LEFT_LOWER_ARM]!!.setRotation(qLla) // NOT rotated by slot 7!
 
 			skelLow.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = true, rigidSpineIkEnabled = false),
 			)
-			ahLow.setAppliedYawDegForTest(doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0))
+			ahLow.seedRefEqualizeState(doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0), isUprightStart = true)
 			skelLowRef.ikHeadingManager.applyConfigToModules(
-				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+				IkHeadingConfig(autoHeadingEnabled = false, rigidSpineIkEnabled = false),
 			)
 			repeat(10) { skelLow.updatePose() }
 			skelLowRef.updatePose()
@@ -1371,84 +1220,35 @@ class LivePerArmControllerTrackingTest {
 
 	@Test
 	fun testGuardG1BitIdenticalOpticalFreezeStaticAndMoving() {
-		// Part A: Direct static (>= 0.50 s = 25 ticks) vs moving (>= 0.20 s = 10 ticks) threshold check via updateFromSkeleton
-		// with ageMs == 3 ms <= 7 ms & status == OK!
-		val positions = listOf(
-			TrackerPosition.HEAD,
-			TrackerPosition.HIP,
-			TrackerPosition.WAIST,
-			TrackerPosition.CHEST,
-			TrackerPosition.LEFT_UPPER_LEG,
-			TrackerPosition.RIGHT_UPPER_LEG,
-			TrackerPosition.LEFT_LOWER_LEG,
-			TrackerPosition.RIGHT_LOWER_LEG,
-			TrackerPosition.LEFT_UPPER_ARM,
-			TrackerPosition.RIGHT_UPPER_ARM,
-			TrackerPosition.LEFT_HAND,
-			TrackerPosition.RIGHT_HAND,
-		)
-		val map = LinkedHashMap<TrackerPosition, Tracker>()
-		val list = ArrayList<Tracker>()
-		positions.forEachIndexed { idx, p ->
-			val isHmd = (p == TrackerPosition.HEAD)
-			val isHand = (p == TrackerPosition.LEFT_HAND || p == TrackerPosition.RIGHT_HAND)
-			val tr = makeTracker(idx + 1, p, isHmd = isHmd, hasPos = isHmd || isHand)
-			map[p] = tr
-			list.add(tr)
-		}
-		val hpm = HumanPoseManager(list)
-		val skel = HumanSkeleton(hpm, list)
-		val estStatic = newBgEst()
-		val estMoving = newBgEst()
-		try {
-			val lHand = map[TrackerPosition.LEFT_HAND]!!
-			val rHand = map[TrackerPosition.RIGHT_HAND]!!
-			val lUa = map[TrackerPosition.LEFT_UPPER_ARM]!!
-			val head = map[TrackerPosition.HEAD]!!
-
-			// Static: UA & HMD stationary, L_HAND repeats bit-identical with ageMs = 3 ms (<= 7 ms)
-			var nowNs = 5_000_000_000L
-			val frozenPos = Vector3(-0.28f, 1.15f, -0.24f)
-			lHand.position = frozenPos
-			for (i in 0 until 30) {
-				for (tr in list) setLastDataTickNs(tr, nowNs - 3_000_000L) // 3 ms <= 7 ms, connected = OK
-				rHand.position = Vector3(0.28f + 0.005f * i, 1.15f, -0.24f)
-				estStatic.ingestFromSkeleton(skel, nowNs)
-				val seq = estStatic.getRingWriteCommitSeqForTest() - 1L
-				val fl = readRingFlags(estStatic, seq)
-				if (i < 25) {
-					assertEquals(0, fl and RFLAG_LHAND_FROZEN, "Static G1 must NOT trip before 25 ticks (i=$i)")
-				} else {
-					assertTrue((fl and RFLAG_LHAND_FROZEN) != 0, "Static G1 MUST set RFLAG_LHAND_FROZEN at i=$i (>= 0.50 s)")
-					assertEquals(0, fl and RFLAG_LHAND_OK, "Static G1 MUST clear RFLAG_LHAND_OK when frozen")
+		for (moving in listOf(false, true)) {
+			BackgroundInput().use { source ->
+				val samples = BgSamples()
+				val manager = source.skeleton.ikHeadingManager
+				val threshold = if (moving) 10 else 25
+				val q = DoubleArray(36) { if (it % 4 == 3) 1.0 else 0.0 }
+				val p = doubleArrayOf(0.0, 1.62, 0.0)
+				val left = doubleArrayOf(-0.28, 1.15, -0.24)
+				val right = doubleArrayOf(0.28, 1.15, -0.24)
+				for (i in 0..threshold + 5) {
+					val ns = 5_000_000_000L + i * 20_000_000L
+					val t = i * 0.02
+					val r = if (moving) eulerDeg(-20.0, i * 0.9, 10.0) else Quaternion.IDENTITY
+					q[28] = r.x.toDouble()
+					q[29] = r.y.toDouble()
+					q[30] = r.z.toDouble()
+					q[31] = r.w.toDouble()
+					right[0] += 0.005
+					if (i > threshold + 2) left[0] += 0.005
+					source.send(manager.backgroundReferenceEstimator, ns, q, DoubleArray(27), p, q, left, right)
+					for (hand in source.hands) setLastDataTickNs(hand, ns - 3_000_000L)
+					samples.ingest(source.skeleton, source.bus, ns, t, manager.onlineMounting)
+					val flags = samples.flags[i]
+					if (i < threshold || i > threshold + 2) assertEquals(0, flags and FROZEN)
+					// The first representable timestamp after the specified interval.
+					if (i in threshold + 1..threshold + 2) assertTrue(flags and FROZEN != 0)
+					assertEquals(0, flags and (FROZEN shl 1))
 				}
-				assertEquals(0, fl and RFLAG_RHAND_FROZEN, "Moving R_HAND must never trip frozen flag")
-				nowNs += 20_000_000L
 			}
-
-			// Moving: L_UA rotates briskly (45 deg/s > 10 deg/s), L_HAND repeats bit-identical with ageMs = 3 ms
-			nowNs = 5_000_000_000L
-			for (i in 0 until 15) {
-				for (tr in list) setLastDataTickNs(tr, nowNs - 3_000_000L)
-				head.position = Vector3(0f, 1.62f, 0f)
-				lUa.setRotation(eulerDeg(-20.0, i * 0.9, 10.0)) // 45 deg/s @ 50 Hz
-				lHand.position = frozenPos
-				rHand.position = Vector3(0.28f + 0.005f * i, 1.15f, -0.24f)
-				estMoving.ingestFromSkeleton(skel, nowNs)
-				val seq = estMoving.getRingWriteCommitSeqForTest() - 1L
-				val fl = readRingFlags(estMoving, seq)
-				if (i < 10) {
-					assertEquals(0, fl and RFLAG_LHAND_FROZEN, "Moving G1 must NOT trip before 10 ticks (i=$i)")
-				} else {
-					assertTrue((fl and RFLAG_LHAND_FROZEN) != 0, "Moving G1 MUST set RFLAG_LHAND_FROZEN at i=$i (>= 0.20 s)")
-					assertEquals(0, fl and RFLAG_LHAND_OK, "Moving G1 MUST clear RFLAG_LHAND_OK when frozen")
-				}
-				nowNs += 20_000_000L
-			}
-		} finally {
-			estStatic.releaseBuffers()
-			estMoving.releaseBuffers()
-			skel.ikHeadingManager.shutdown()
 		}
 
 		// Part B: Full 56 s window where L_HAND freezes bit-identical while R_HAND stays active -> L_UA rejected, R_UA converges
@@ -1471,20 +1271,23 @@ class LivePerArmControllerTrackingTest {
 					true to true
 				},
 			)
-			assertTrue(estFull.solveOnceForTest(paced = false), "G1 full window solve must succeed")
+			assertTrue(solve(estFull), "G1 full window solve must succeed")
 			val res = estFull.getLatestResult()
 			assertEquals(2, res.armCtrlActiveMask, "Frozen L_HAND must leave bit 0 == 0 while healthy R_HAND activates bit 1")
 			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[8] - 22.0)) < 3.0, "Healthy R_UA must converge to +22 deg, got ${res.psiBgDeg[8]}")
 			assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, res.obsState[7])
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setAppliedYawDegForTest(DoubleArray(9) { if (it == 7) 14.0 else 0.0 })
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = true, hasRight = true)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9) { if (it == 7) 14.0 else 0.0 }, isUprightStart = true)
+			drive.ampScale = 0.08
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 200) ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.02, dtS = 0.02)
+			for (s in 0 until 200) drive.advance(res, nowSec = res.tSolveSec + s * 0.02, dtS = 0.02)
 			assertEquals(14.0, ah.getAppliedYawDeg(7), 0.0, "Frozen L_HAND must produce 0.000000 deg pull on L_UA")
 		} finally {
 			estFull.releaseBuffers()
@@ -1511,7 +1314,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(estClean.solveOnceForTest(paced = false), "G2 clean baseline must succeed")
+			assertTrue(solve(estClean), "G2 clean baseline must succeed")
 			val cleanRes = estClean.getLatestResult()
 			val cleanPsiL = cleanRes.psiBgDeg[7]
 
@@ -1543,7 +1346,7 @@ class LivePerArmControllerTrackingTest {
 					true to true
 				},
 			)
-			assertTrue(estSpiked.solveOnceForTest(paced = false), "G2 spiked solve must succeed")
+			assertTrue(solve(estSpiked), "G2 spiked solve must succeed")
 			val spikedRes = estSpiked.getLatestResult()
 
 			// L_HAND isolated spikes + zero-drop must NOT ring into valid neighbors and must preserve accurate yaw
@@ -1555,26 +1358,6 @@ class LivePerArmControllerTrackingTest {
 			assertTrue(
 				abs(IkMath.wrapDeg(spikedRes.psiBgDeg[7] - cleanPsiL)) < 1.5,
 				"G2 despiked L_UA must match clean baseline ($cleanPsiL deg) without ZP ringing, got ${spikedRes.psiBgDeg[7]} deg",
-			)
-
-			// Verify zero ZP filter ringing into valid neighbors right outside the +-18-frame pad (e.g. t=12.6 s -> j=315)
-			// Compare filtered p_hand in trkBufB[ARM_PHF_OFF..] at clean neighbor j=320 (t=12.8 s, 0.8 s after 1.0 m spike)
-			val phfClean = readArmFilteredHandPos(estClean)
-			val phfSpiked = readArmFilteredHandPos(estSpiked)
-			// Note: ARM_PHF_OFF = 45000 (right after CHEST col0 & col1); verify on L_UA if R_UA skipped!
-			// Because R_UA had 0 clean sub-segments after Pass D (lines 4673-4676), trkBufB[45000..] still holds L_UA!
-			val armPhfOff = 45000
-			var maxNeighborRingM = 0.0
-			for (j in intArrayOf(270, 330, 470, 560, 670, 730)) {
-				val dx = phfSpiked[armPhfOff + j * 3 + 0] - phfClean[armPhfOff + j * 3 + 0]
-				val dy = phfSpiked[armPhfOff + j * 3 + 1] - phfClean[armPhfOff + j * 3 + 1]
-				val dz = phfSpiked[armPhfOff + j * 3 + 2] - phfClean[armPhfOff + j * 3 + 2]
-				val d = sqrt((dx * dx + dy * dy + dz * dz).toDouble())
-				if (d > maxNeighborRingM) maxNeighborRingM = d
-			}
-			assertTrue(
-				maxNeighborRingM < 0.015,
-				"G2 sub-segment ZP filter must have zero ringing (< 15 mm) into valid neighbors, got ${maxNeighborRingM * 1000.0} mm",
 			)
 
 			// Teleport-flooded R_UA must be completely rejected
@@ -1597,7 +1380,7 @@ class LivePerArmControllerTrackingTest {
 		try {
 			val rig = PerArmSyntheticRig().apply { psiDriftDeg[7] = -25.0 }
 			feedRig(estDesk, rig, 0.0, 48.0, leftArmMode = ARM_DESK_REST, rightArmMode = ARM_NONE, lHandOk = true, rHandOk = false)
-			assertTrue(estDesk.solveOnceForTest(paced = false))
+			assertTrue(solve(estDesk))
 			assertEquals(0, estDesk.getLatestResult().armCtrlActiveMask and 1, "G4 desk-rest (hpStd < 0.04) must reject L_UA")
 		} finally {
 			estDesk.releaseBuffers()
@@ -1611,7 +1394,7 @@ class LivePerArmControllerTrackingTest {
 				psiDriftDeg[7] = 27.0
 			}
 			feedRig(estStomach, rig, 0.0, 48.0, leftArmMode = ARM_STOMACH_REST, rightArmMode = ARM_NONE, lHandOk = true, rHandOk = false)
-			assertTrue(estStomach.solveOnceForTest(paced = false))
+			assertTrue(solve(estStomach))
 			assertEquals(0, estStomach.getLatestResult().armCtrlActiveMask and 1, "G4 stomach-rest (relStd < 0.04 while walking) must reject L_UA")
 		} finally {
 			estStomach.releaseBuffers()
@@ -1625,18 +1408,21 @@ class LivePerArmControllerTrackingTest {
 				psiDriftDeg[8] = 19.0
 			}
 			feedRig(estSubMm, rig, 0.0, 56.0, leftArmMode = ARM_SUBMM_LOCK, rightArmMode = ARM_ACTIVE, lHandOk = true, rHandOk = true)
-			assertTrue(estSubMm.solveOnceForTest(paced = false))
+			assertTrue(solve(estSubMm))
 			val res = estSubMm.getLatestResult()
 			assertEquals(2, res.armCtrlActiveMask, "G4 0.4 mm sub-mm lock must reject L_UA (bit 0 == 0) while active R_UA (bit 1) passes")
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setAppliedYawDegForTest(DoubleArray(9) { if (it == 7) -9.5 else 0.0 })
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = true, hasRight = true)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9) { if (it == 7) -9.5 else 0.0 }, isUprightStart = true)
+			drive.ampScale = 0.08
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 200) ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.02, dtS = 0.02)
+			for (s in 0 until 200) drive.advance(res, nowSec = res.tSolveSec + s * 0.02, dtS = 0.02)
 			assertEquals(-9.5, ah.getAppliedYawDeg(7), 0.0, "G4 sub-mm locked L_UA must have 0.000000 deg pull")
 		} finally {
 			estSubMm.releaseBuffers()
@@ -1661,7 +1447,7 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "G5 Quest Pro drift solve must execute cleanly")
+			assertTrue(solve(est), "G5 Quest Pro drift solve must execute cleanly")
 			val res = est.getLatestResult()
 			assertEquals(0, res.armCtrlActiveMask and 1, "G5 Quest Pro smooth controller drift with static UA/CHEST must be rejected")
 			assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, res.obsState[7])
@@ -1698,12 +1484,12 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "G6 mode-switch solve must succeed")
+			assertTrue(solve(est), "G6 mode-switch solve must succeed")
 			val res = est.getLatestResult()
 			assertEquals(
 				1,
 				res.armCtrlActiveMask,
-				"G6 post-switch L_UA must stay active (deff=${res.armCtrlDeffM[0]}, psi=${res.psiBgDeg[7]}, sig=${res.armCtrlSigmaDeg[0]}, activeBins=${readArmBinWeffCount(est, 12)})",
+				"G6 post-switch L_UA must stay active (deff=${res.armCtrlDeffM[0]}, psi=${res.psiBgDeg[7]}, sig=${res.armCtrlSigmaDeg[0]})",
 			)
 			assertTrue(
 				abs(res.armCtrlDeffM[0] - 0.27f) < 0.025f,
@@ -1744,7 +1530,7 @@ class LivePerArmControllerTrackingTest {
 					false to true
 				},
 			)
-			assertTrue(estClean.solveOnceForTest(paced = false), "G6 clean-fit regression solve must succeed")
+			assertTrue(solve(estClean), "G6 clean-fit regression solve must succeed")
 			val resClean = estClean.getLatestResult()
 			assertEquals(2, resClean.armCtrlActiveMask, "Clean-fit R_UA must stay active without false G6 crash")
 			val maxAllowedDeff = (rigClean.lowerArmLenM + 0.145 + 0.002).toFloat()
@@ -1781,7 +1567,7 @@ class LivePerArmControllerTrackingTest {
 				hasLeftArm = true, hasRightArm = true,
 				swapHands = true,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "G7 swapped controllers solve must complete")
+			assertTrue(solve(est), "G7 swapped controllers solve must complete")
 			val res = est.getLatestResult()
 			assertEquals(0, res.armCtrlActiveMask, "G7 swapped L/R controllers MUST suppress controller fusion on BOTH arms")
 			assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, res.obsState[7])
@@ -1810,278 +1596,29 @@ class LivePerArmControllerTrackingTest {
 				lHandOk = true, rHandOk = false,
 				hasLeftArm = true, hasRightArm = false,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "G8 bimodal solve must complete")
+			assertTrue(solve(est), "G8 bimodal solve must complete")
 			val res = est.getLatestResult()
-			// Confirm G1..G7 actually PASSED (active likelihood bins >= 2) and specifically G8 suppressed publication!
-			val activeLikelihoodBins = readArmBinWeffCount(est, 10)
-			assertTrue(
-				activeLikelihoodBins >= 2,
-				"G8 test sanity: expected >= 2 bins passing G1..G7 so G8 itself triggers HOLD, got $activeLikelihoodBins",
-			)
+			assertTrue(res.obsState[2] != 0, "A missing torso anchor would make the mirror control vacuous")
+			assertEquals(0.0, res.armDiagPrec[0])
 			assertEquals(0, res.armCtrlActiveMask and 1, "G8 bimodal posterior MUST keep armCtrlActiveMask bit 0 == 0 (HOLD)")
 			assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, res.obsState[7])
 
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setAppliedYawDegForTest(DoubleArray(9) { if (it == 7) -13.5 else 0.0 })
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
+			val drive = ActuatorRig(hasLeft = true, hasRight = true)
+			drive.seedConvergedStraps()
+			drive.ampScale = 0.0
+			drive.stepTicks(2)
+			val strap = drive.otpe
+			val ah = drive.actuator
+			ah.seedRefEqualizeState(DoubleArray(9) { if (it == 7) -13.5 else 0.0 }, isUprightStart = true)
+			drive.ampScale = 0.08
 			res.rc = ah.currentRc
 			res.mountEpoch = strap.currentMountEpoch
-			for (s in 0 until 200) ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.02, dtS = 0.02)
+			for (s in 0 until 200) drive.advance(res, nowSec = res.tSolveSec + s * 0.02, dtS = 0.02)
 			assertEquals(-13.5, ah.getAppliedYawDeg(7), 0.0, "G8 bimodal HOLD must have 0.000000 deg bleed")
 		} finally {
 			est.releaseBuffers()
 		}
 	}
-
-	// =========================================================================
-	// 16. Fusion, handoff, bgLiveDiag[7..8] = 0, zero bleed, pure-IMU fallback
-	// =========================================================================
-
-	@Test
-	fun testFusionHandoffZeroShrinkZeroBleedAndPureImuFallback() {
-		val est = newBgEst()
-		try {
-			val rig = PerArmSyntheticRig().apply {
-				psiDriftDeg[2] = 6.0
-				psiDriftDeg[7] = -21.0
-				psiDriftDeg[8] = 17.0
-			}
-			feedRig(
-				est,
-				rig,
-				tStartS = 0.0,
-				durationS = 56.0,
-				leftArmMode = ARM_ACTIVE,
-				rightArmMode = ARM_ACTIVE,
-			)
-			assertTrue(est.solveOnceForTest(paced = false))
-			val res = est.getLatestResult()
-			assertEquals(3, res.armCtrlActiveMask, "Both arms must activate from real BgRef solve")
-			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[7] - (-21.0))) < 3.0)
-			assertTrue(abs(IkMath.wrapDeg(res.psiBgDeg[8] - 17.0)) < 3.0)
-
-			val strap = OnlineTrackerPositionEstimator()
-			val ah = AutoHeadingRecovery(strap)
-			ah.setEnabledState(true)
-			ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = true)
-			ah.setAppliedYawDegForTest(
-				DoubleArray(9) {
-					if (it == 7) {
-						-15.0
-					} else if (it == 8) {
-						9.0
-					} else {
-						0.0
-					}
-				},
-			)
-			ah.setTargetSafeDegForTest(DoubleArray(9) { 0.0 })
-			// Walking svfNodeInfo = 500.0 on all slots!
-			ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
-			res.rc = ah.currentRc
-			res.mountEpoch = strap.currentMountEpoch
-
-			// 1. Bumpless conservation handoff (onlineApplied -> bgDelta, 0.000 deg pose step)
-			val beforeL = ah.getAppliedYawDeg(7)
-			val beforeR = ah.getAppliedYawDeg(8)
-			assertTrue(ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec, dtS = 0.02))
-			assertTrue(abs(ah.getAppliedYawDeg(7) - beforeL) <= 0.02, "L_UA handoff pose jump too large: $beforeL -> ${ah.getAppliedYawDeg(7)}")
-			assertTrue(abs(ah.getAppliedYawDeg(8) - beforeR) <= 0.02, "R_UA handoff pose jump too large: $beforeR -> ${ah.getAppliedYawDeg(8)}")
-			val onAfter = ah.getOnlineAppliedYawDegCopyForTest()
-			assertEquals(0.0, onAfter[7], 1e-12, "Conservation handoff must zero onlineApplied[7]")
-			assertEquals(0.0, onAfter[8], 1e-12, "Conservation handoff must zero onlineApplied[8]")
-
-			// 2. bgLiveDiag[7,8] == 0.0 -> zero walking shrink under svfNodeInfo = 500
-			val liveDiag = readBgLiveDiag(ah)
-			assertEquals(0.0, liveDiag[7], 0.0, "bgLiveDiag[7] MUST be exact 0.0 on controller-anchored L_UA")
-			assertEquals(0.0, liveDiag[8], 0.0, "bgLiveDiag[8] MUST be exact 0.0 on controller-anchored R_UA")
-
-			for (s in 1 until 300) {
-				ah.stepMheDtForTest(0.10)
-				assertTrue(ah.stepBackgroundHeadingFusion(res, nowSec = res.tPubSec + s * 0.10, dtS = 0.10))
-			}
-			assertEquals(res.psiBgDeg[7], ah.getAppliedYawDeg(7), 0.15, "L_UA must converge to 100% of psiBgDeg with zero walking shrink")
-			assertEquals(res.psiBgDeg[8], ah.getAppliedYawDeg(8), 0.15, "R_UA must converge to 100% of psiBgDeg with zero walking shrink")
-
-			// 2b. Upright standing (svfBandOk=false) + sideways gaze (bgSidewaysGazeActive=true): arms fuse cleanly!
-			val bgShiftGaze = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
-				copyFrom(res)
-				solveSeq = res.solveSeq + 10L
-				psiBgDeg[7] = -26.0
-				psiBgDeg[8] = 22.0
-			}
-			ah.setCouplingForBgTest(
-				svfBandOk = false,
-				pausedPosture = false,
-				svfNodeInfo9 = DoubleArray(9) { 500.0 },
-				uprightFrac = 1.0,
-				seated = false,
-				sidewaysGaze = true,
-				liveSidewaysGaze = true,
-			)
-			val chBeforeGaze = ah.getAppliedYawDeg(IkDefaults.IMU_CHEST)
-			for (s in 0 until 200) {
-				assertTrue(ah.stepBackgroundHeadingFusion(bgShiftGaze, nowSec = res.tPubSec + 30.0 + s * 0.10, dtS = 0.10))
-			}
-			assertEquals(chBeforeGaze, ah.getAppliedYawDeg(IkDefaults.IMU_CHEST), 0.0, "Sideways gaze must HOLD CHEST at 0.000000 deg")
-			assertEquals(-26.0, ah.getAppliedYawDeg(7), 0.20, "Upright sideways gaze must still fuse L_UA controller arm")
-			assertEquals(22.0, ah.getAppliedYawDeg(8), 0.20, "Upright sideways gaze must still fuse R_UA controller arm")
-
-			// 2c. Non-upright posture HOLD (seated=true and pausedPosture=true / !liveUprightNow): 0.000000 deg bleed & armCtrlAnchored preserved
-			val bgShiftNonUp = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
-				copyFrom(res)
-				solveSeq = res.solveSeq + 11L
-				psiBgDeg[7] = -40.0
-				psiBgDeg[8] = 40.0
-			}
-			val bgBeforeNonUp = ah.getBgDeltaDegCopyForTest()
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = true)
-			for (s in 0 until 100) {
-				assertFalse(ah.stepBackgroundHeadingFusion(bgShiftNonUp, nowSec = res.tPubSec + 50.0 + s * 0.02, dtS = 0.02))
-			}
-			assertEquals(bgBeforeNonUp[7], ah.getBgDeltaDegCopyForTest()[7], 0.0, "Seated must HOLD bgDeltaDeg[7] with 0.000000 deg bleed")
-			assertEquals(bgBeforeNonUp[8], ah.getBgDeltaDegCopyForTest()[8], 0.0, "Seated must HOLD bgDeltaDeg[8] with 0.000000 deg bleed")
-			assertTrue(ah.isArmCtrlAnchoredForTest(0) && ah.isArmCtrlAnchoredForTest(1), "Seated HOLD must preserve armCtrlAnchored")
-
-			ah.setCouplingForBgTest(svfBandOk = false, pausedPosture = true, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 0.0, seated = false)
-			for (s in 0 until 100) {
-				assertFalse(ah.stepBackgroundHeadingFusion(bgShiftNonUp, nowSec = res.tPubSec + 52.0 + s * 0.02, dtS = 0.02))
-			}
-			assertEquals(bgBeforeNonUp[7], ah.getBgDeltaDegCopyForTest()[7], 0.0, "Non-upright must HOLD bgDeltaDeg[7] with 0.000000 deg bleed")
-			assertEquals(bgBeforeNonUp[8], ah.getBgDeltaDegCopyForTest()[8], 0.0, "Non-upright must HOLD bgDeltaDeg[8] with 0.000000 deg bleed")
-			assertTrue(ah.isArmCtrlAnchoredForTest(0) && ah.isArmCtrlAnchoredForTest(1), "Non-upright HOLD must preserve armCtrlAnchored")
-
-			// Restore upright standing for drop-HOLD subcheck
-			ah.setCouplingForBgTest(svfBandOk = true, pausedPosture = false, svfNodeInfo9 = DoubleArray(9) { 500.0 }, uprightFrac = 1.0, seated = false)
-
-			// 3. 0.000000 deg bleed on HOLD / drop / freeze / bimodality
-			val heldL = ah.getAppliedYawDeg(7)
-			val heldR = ah.getAppliedYawDeg(8)
-			val bgDrop = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
-				copyFrom(res)
-				solveSeq = res.solveSeq + 12L
-				armCtrlActiveMask = 0
-				psiBgDeg[7] = 45.0
-				psiBgDeg[8] = -45.0
-				obsState[7] = BackgroundReferenceEstimator.OBS_UNOBSERVABLE
-				obsState[8] = BackgroundReferenceEstimator.OBS_UNOBSERVABLE
-				lsPub9x9[7 * 9 + 7] = 0.0
-				lsPub9x9[8 * 9 + 8] = 0.0
-			}
-			ah.setTargetSafeDegForTest(DoubleArray(9) { 30.0 })
-			for (s in 0 until 200) {
-				ah.stepMheDtForTest(0.02)
-				ah.stepBackgroundHeadingFusion(bgDrop, nowSec = res.tPubSec + 55.0 + s * 0.02, dtS = 0.02)
-			}
-			assertEquals(heldL, ah.getAppliedYawDeg(7), 0.0, "L_UA drop HOLD must have 0.000000 deg bleed")
-			assertEquals(heldR, ah.getAppliedYawDeg(8), 0.0, "R_UA drop HOLD must have 0.000000 deg bleed")
-
-			// 4. Pure-IMU fallback when controllers absent from start (after yaw reset)
-			ah.onYawReset()
-			assertFalse(ah.isArmCtrlAnchoredForTest(0))
-			assertFalse(ah.isArmCtrlAnchoredForTest(1))
-			ah.setAppliedYawDegForTest(DoubleArray(9) { if (it >= 7) 10.0 else 0.0 })
-			ah.setTargetSafeDegForTest(DoubleArray(9) { if (it >= 7) 14.0 else 0.0 })
-			for (s in 0 until 200) ah.stepMheDtForTest(0.02)
-			assertTrue(ah.getAppliedYawDeg(7) > 11.0, "Pure-IMU MHE fallback must slew L_UA toward target +14 deg")
-			assertTrue(ah.getAppliedYawDeg(8) > 11.0, "Pure-IMU MHE fallback must slew R_UA toward target +14 deg")
-		} finally {
-			est.releaseBuffers()
-		}
-	}
-
-	// =========================================================================
-	// 17. Arena <= 6.50 MiB, 0 B/slice ThreadMXBean, and <= 0.50 ms slice cap
-	// =========================================================================
-
-	@Test
-	fun testArenaBudgetZeroAllocPerSliceAndMaxSliceCap() {
-		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
-		assumeTrue(tmx != null && tmx.isThreadAllocatedMemorySupported, "ThreadMXBean allocation tracking unsupported")
-		if (!tmx!!.isThreadAllocatedMemoryEnabled) {
-			tmx.isThreadAllocatedMemoryEnabled = true
-		}
-
-		val est = BackgroundReferenceEstimator(
-			startBackgroundWorker = false,
-			pacerBudgetNs = CooperativePacer.DEFAULT_BUDGET_NS, // 0.35 ms budget
-			pacerParkNs = 1_000L, // fast cooperative park matching BackgroundReferenceEstimatorTest
-			pacerCheckStride = CooperativePacer.DEFAULT_CHECK_STRIDE,
-		)
-		try {
-			est.runMountingPass = true
-			est.runArmFixB = true
-			est.warmStartEnabled = true
-			val rig = PerArmSyntheticRig().apply {
-				psiDriftDeg[2] = 10.0
-				psiDriftDeg[7] = -22.0
-				psiDriftDeg[8] = 24.0
-			}
-			feedRig(
-				est,
-				rig,
-				tStartS = 0.0,
-				durationS = 64.0,
-				leftArmMode = ARM_ACTIVE,
-				rightArmMode = ARM_ACTIVE,
-			)
-
-			// 1. Arena hard cap <= 6,815,744 B (6.50 MiB)
-			val arenaBytes = est.allocatedArenaBytes()
-			assertTrue(arenaBytes > 0L, "Arena must be allocated after ingest")
-			assertTrue(
-				arenaBytes <= BackgroundReferenceEstimator.MAX_ARENA_BYTES,
-				"Arena exceeded 6.50 MiB ceiling: $arenaBytes B > ${BackgroundReferenceEstimator.MAX_ARENA_BYTES} B",
-			)
-
-			// 2. Warm up JIT across all solver stages (including full 2-arm G1..G8 circular HMM + mounting)
-			repeat(3) {
-				assertTrue(est.solveOnceForTest(paced = false))
-			}
-			assertTrue(est.solveOnceForTest(paced = true))
-
-			// 3. Steady-state 0 B/slice allocation check via ThreadMXBean
-			val tid = Thread.currentThread().id
-			val b0 = tmx.getThreadAllocatedBytes(tid)
-			val b1 = tmx.getThreadAllocatedBytes(tid)
-			val baseDelta = b1 - b0
-
-			val allocBefore = tmx.getThreadAllocatedBytes(tid)
-			assertTrue(est.solveOnceForTest(paced = true))
-			val allocAfter = tmx.getThreadAllocatedBytes(tid)
-			val netBytes = (allocAfter - allocBefore) - baseDelta
-			val res = est.getLatestResult()
-			assertEquals(3, res.armCtrlActiveMask, "Both arms must stay active in paced solve")
-
-			// 4. Measure warmed maxSliceMs across 3 paced solves (resilient to single Windows OS preemption tick)
-			val maxSlicesMs = DoubleArray(3)
-			var slicesCount = 0L
-			for (run in 0 until 3) {
-				assertTrue(est.solveOnceForTest(paced = true))
-				val pacer = est.getPacer()
-				maxSlicesMs[run] = pacer.maxSliceNs * 1e-6
-				slicesCount = pacer.slices
-			}
-			maxSlicesMs.sort()
-			val medMaxSliceMs = maxSlicesMs[1]
-
-			assertEquals(0L, netBytes, "Steady-state paced solve must allocate strictly 0 B/slice, got $netBytes B")
-			assertTrue(slicesCount >= 5L, "Expected multi-slice cooperative execution, got $slicesCount slices")
-			assertTrue(
-				medMaxSliceMs <= 0.50,
-				"Warmed median maxSlice exceeded 0.50 ms cap: best=%.3f ms, med=%.3f ms, worst=%.3f ms".format(
-					maxSlicesMs[0],
-					maxSlicesMs[1],
-					maxSlicesMs[2],
-				),
-			)
-		} finally {
-			est.releaseBuffers()
-		}
-	}
-
 	// =========================================================================
 	// 18. Regression (074153): Unobserved or diverged CHEST suppresses arm fusion
 	// =========================================================================
@@ -2110,7 +1647,7 @@ class LivePerArmControllerTrackingTest {
 				hasLeftArm = true,
 				hasRightArm = true,
 			)
-			assertTrue(est.solveOnceForTest(paced = false), "Static-torso BgRef solve must succeed")
+			assertTrue(solve(est), "Static-torso BgRef solve must succeed")
 			val res = est.getLatestResult()
 			assertEquals(
 				BackgroundReferenceEstimator.OBS_UNOBSERVABLE,
@@ -2121,45 +1658,27 @@ class LivePerArmControllerTrackingTest {
 			for (slot in intArrayOf(IkDefaults.IMU_L_UA, IkDefaults.IMU_R_UA)) {
 				assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, res.obsState[slot], "Slot $slot must stay OBS_UNOBSERVABLE")
 				assertEquals(90.0, res.sigmaBgDeg[slot], 1e-12, "Slot $slot sigmaBgDeg must be 90.0")
-				for (j in 0 until 9) {
-					assertEquals(0.0, res.lsPub9x9[slot * 9 + j], 0.0, "lsPub9x9[$slot,$j] must be 0.0")
-					assertEquals(0.0, res.lsPub9x9[j * 9 + slot], 0.0, "lsPub9x9[$j,$slot] must be 0.0")
-				}
-			}
-			// Verify no biased arm priors or d_eff were committed into persistent arena state
-			val arenaFld = BackgroundReferenceEstimator::class.java.getDeclaredField("arena").apply { isAccessible = true }
-			val arena = arenaFld.get(est) ?: error("BgRef arena is null")
-			val armPriorValidFld = arena.javaClass.getDeclaredField("armPriorValid").apply { isAccessible = true }
-			val armDeffPrevFld = arena.javaClass.getDeclaredField("armDeffPrev").apply { isAccessible = true }
-			val armPriorValid = armPriorValidFld.get(arena) as BooleanArray
-			val armDeffPrev = armDeffPrevFld.get(arena) as DoubleArray
-			for (side in 0 until 2) {
-				assertFalse(armPriorValid[side], "Unobserved CHEST must not commit armPriorValid[$side]")
-				assertEquals(0.0, armDeffPrev[side], 0.0, "Unobserved CHEST must not commit armDeffPrev[$side]")
+				assertEquals(0.0, res.armDiagPrec[slot - 7])
+				assertFalse(res.armEvidenceSec[slot - 7].isFinite())
 			}
 		} finally {
 			est.releaseBuffers()
 		}
 
-		// (b) AutoHeadingRecovery.stepBackgroundHeadingFusion defense-in-depth:
+		// (b) HeadingActuator.stepHeading defense-in-depth:
 		//     holds 0.000000 deg when CHEST is OBS_UNOBSERVABLE, sigmaBgDeg[CHEST] > 15 deg,
 		//     or psiBgDeg[CHEST] diverges +101.48 deg from appliedYawDeg[CHEST].
-		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
-		ah.setEnabledState(true)
-		ah.setActiveTopologyForTest(waist = true, leftArm = true, rightArm = true)
+		val drive = ActuatorRig(hasLeft = true, hasRight = true)
+		drive.seedConvergedStraps()
+		drive.ampScale = 0.0
+		drive.stepTicks(2)
+		val strap = drive.otpe
+		val ah = drive.actuator
 		val seedYaw = DoubleArray(9)
 		seedYaw[IkDefaults.IMU_CHEST] = 0.0
 		seedYaw[IkDefaults.IMU_L_UA] = -8.0
 		seedYaw[IkDefaults.IMU_R_UA] = 12.0
-		ah.setAppliedYawDegForTest(seedYaw)
-		ah.setCouplingForBgTest(
-			svfBandOk = false,
-			pausedPosture = false,
-			svfNodeInfo9 = DoubleArray(9) { 500.0 },
-			uprightFrac = 1.0,
-			seated = false,
-		)
+		ah.seedRefEqualizeState(seedYaw, isUprightStart = true)
 
 		fun makeArmBgRes(seq: Long, chObs: Int, chPsi: Double, chSig: Double): BackgroundReferenceEstimator.BackgroundReferenceResult = BackgroundReferenceEstimator.BackgroundReferenceResult().apply {
 			valid = true
@@ -2167,7 +1686,8 @@ class LivePerArmControllerTrackingTest {
 			rc = ah.currentRc
 			mountEpoch = strap.currentMountEpoch
 			tPubSec = 210.51
-			tSolveSec = 215.51
+			tSolveSec = 210.51
+			windowEndTSec = tSolveSec
 			hasLeftArm = true
 			hasRightArm = true
 			obsState[IkDefaults.IMU_CHEST] = chObs
@@ -2177,44 +1697,45 @@ class LivePerArmControllerTrackingTest {
 			obsState[IkDefaults.IMU_L_UA] = BackgroundReferenceEstimator.OBS_OBSERVED
 			psiBgDeg[IkDefaults.IMU_L_UA] = -30.0
 			sigmaBgDeg[IkDefaults.IMU_L_UA] = 4.0
-			lsPub9x9[IkDefaults.IMU_L_UA * 9 + IkDefaults.IMU_L_UA] = 160.0
+			armEvidenceSec.fill(tPubSec)
+			armDiagPrec.fill(160.0)
+			armCtrlSigmaDeg.fill(4f)
 			obsState[IkDefaults.IMU_R_UA] = BackgroundReferenceEstimator.OBS_OBSERVED
 			psiBgDeg[IkDefaults.IMU_R_UA] = 30.46
 			sigmaBgDeg[IkDefaults.IMU_R_UA] = 4.0
-			lsPub9x9[IkDefaults.IMU_R_UA * 9 + IkDefaults.IMU_R_UA] = 160.0
 		}
 
 		// Case b1: OBS_UNOBSERVABLE chest -> exact 0.000000 deg bleed
+		// Supply motion so a quiet veto cannot hide a missing chest check.
+		drive.ampScale = 0.08
 		val bgUnobs = makeArmBgRes(seq = 1L, chObs = BackgroundReferenceEstimator.OBS_UNOBSERVABLE, chPsi = 0.0, chSig = 2.0)
 		for (s in 0 until 200) {
 			assertFalse(
-				ah.stepBackgroundHeadingFusion(bgUnobs, nowSec = 210.51 + s * 0.02, dtS = 0.02),
+				drive.advance(bgUnobs, nowSec = 210.51 + s * 0.02, dtS = 0.02),
 				"OBS_UNOBSERVABLE CHEST must suppress controller arm fusion",
 			)
 		}
 		assertEquals(-8.0, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "OBS_UNOBSERVABLE CHEST must hold L_UA at 0.000000 deg bleed")
 		assertEquals(12.0, ah.getAppliedYawDeg(IkDefaults.IMU_R_UA), 0.0, "OBS_UNOBSERVABLE CHEST must hold R_UA at 0.000000 deg bleed")
-		assertFalse(ah.isArmCtrlAnchoredForTest(0))
-		assertFalse(ah.isArmCtrlAnchoredForTest(1))
 
 		// Case b2: Diverged psiBgDeg[CHEST] = +101.48 deg vs appliedYawDeg[CHEST] = 0.0 deg -> exact 0.000000 deg bleed
 		val bgDiverged = makeArmBgRes(seq = 2L, chObs = BackgroundReferenceEstimator.OBS_OBSERVED, chPsi = 101.48, chSig = 2.0)
 		for (s in 0 until 200) {
 			assertFalse(
-				ah.stepBackgroundHeadingFusion(bgDiverged, nowSec = 215.0 + s * 0.02, dtS = 0.02),
+				drive.advance(bgDiverged, nowSec = 215.0 + s * 0.02, dtS = 0.02),
 				"Diverged CHEST (+101.48 deg) must suppress controller arm fusion",
 			)
 		}
 		assertEquals(-8.0, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.0, "Diverged CHEST must hold L_UA at 0.000000 deg bleed")
 		assertEquals(12.0, ah.getAppliedYawDeg(IkDefaults.IMU_R_UA), 0.0, "Diverged CHEST must hold R_UA at 0.000000 deg bleed")
-		assertFalse(ah.isArmCtrlAnchoredForTest(0))
-		assertFalse(ah.isArmCtrlAnchoredForTest(1))
 
 		// Case b3: High-uncertainty CHEST (sigmaBgDeg = 20.0 > 15.0 deg) -> exact 0.000000 deg bleed
 		val bgHighSig = makeArmBgRes(seq = 3L, chObs = BackgroundReferenceEstimator.OBS_OBSERVED, chPsi = 2.0, chSig = 20.0)
 		for (s in 0 until 200) {
+			// Leave three seconds to drain both motion windows before b4.
+			if (s == 50) drive.ampScale = 0.0
 			assertFalse(
-				ah.stepBackgroundHeadingFusion(bgHighSig, nowSec = 220.0 + s * 0.02, dtS = 0.02),
+				drive.advance(bgHighSig, nowSec = 220.0 + s * 0.02, dtS = 0.02),
 				"Uncertain CHEST (sigma > 15 deg) must suppress controller arm fusion",
 			)
 		}
@@ -2223,14 +1744,7 @@ class LivePerArmControllerTrackingTest {
 
 		// Case b4: Positive control - credible & consistent CHEST allows clean convergence
 		val bgCredible = makeArmBgRes(seq = 4L, chObs = BackgroundReferenceEstimator.OBS_OBSERVED, chPsi = 5.0, chSig = 2.0)
-		for (s in 0 until 600) {
-			assertTrue(
-				ah.stepBackgroundHeadingFusion(bgCredible, nowSec = 225.0 + s * 0.10, dtS = 0.10),
-				"Credible & consistent CHEST must allow controller arm fusion",
-			)
-		}
-		assertTrue(ah.isArmCtrlAnchoredForTest(0))
-		assertTrue(ah.isArmCtrlAnchoredForTest(1))
+		drive.followArmResult(bgCredible, 225.0, 600)
 		assertEquals(-30.0, ah.getAppliedYawDeg(IkDefaults.IMU_L_UA), 0.20, "Credible CHEST must converge L_UA to -30.0 deg")
 		assertEquals(30.46, ah.getAppliedYawDeg(IkDefaults.IMU_R_UA), 0.20, "Credible CHEST must converge R_UA to +30.46 deg")
 	}

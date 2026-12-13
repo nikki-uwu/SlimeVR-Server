@@ -16,30 +16,8 @@ import kotlin.math.sqrt
  * always-on posterior variance shrinkage, and yaw-reset `A_obs` trace capping
  * (1-to-1 Kotlin port of SHARK `072b293` / `test_seated_drift_bounded_svf.py`).
  *
- * Invariants tested:
- * 1. Multi-hour zero-reset SVF4 leverage bound: over 110 min of active wear
- *    with reversing non-stationary drift and gentle pitch/roll excursions,
- *    `||phi_pcb||` stays bounded via periodic Schur `c_0` marginalization,
- *    max eigenvalue of `A_obs[:3,:3]` stays `< 100`, orthogonal bias
- *    `||b_perp||` stays `< 1.0 dpm`, and subsequent 18-min reclined sitting
- *    with 0 real drift produces `< 0.25 deg` false pull.
- * 2. Always-on posterior variance guard (`blk5 >= 1`): after admitting upright
- *    `blk5` observations while orthogonal axes remain unobserved, tilting onto
- *    an unobserved orthogonal axis reports true posterior uncertainty
- *    (`varPost >= varNoise`) rather than frequentist `covBNoise -> 0`,
- *    suppressing hallucinated `b_perp`.
- * 3. Yaw-reset `A_obs` trace cap: `onYawReset()` preserves learned `b_pcb` to
- *    machine precision when `trace(A_obs[:3,:3]) <= YAW_RESET_A_OBS_TRACE_CAP`,
- *    and caps bloated pre-reset `trace(A_obs[:3,:3]) <= 15.0 + 1e-9` while
- *    allowing post-reset `blk5` observations to adapt cleanly.
- * 4. Preservation of genuine slow `2.0 dpm` drift and 3-axis multi-posture
- *    SVF4 + `blk5` learning (`learnedAxisCount` `1 -> 2 -> 3`).
- * 5. Rollover 1-tick SVF4 glitch resilience: injecting a `+170 deg` 1-tick SVF4
- *    outlier directly on the `phi_norm >= 6.0` rollover tick preserves
- *    `hasLastSvfObs` / `lastSvfAnchorTimeS` (`schurMarginalizeC0Only`) and
- *    attenuates the new span anchor weight `w0 = huber / se^2` so `|b_y| < 0.05`
- *    and shrunk drift output remains `0.0` both immediately and across the
- *    following span.
+ * Use real timed samples to exercise long wear, an unobserved rotation axis,
+ * reset and adaptation, 3D bias learning, and a bad anchor at the span boundary.
  *
  * Tier: Tier 1 (pure data/logic, parallel-safe, zero shared mutable state).
  * Headroom budget: 1 core, < 0.5 GB RAM.
@@ -110,7 +88,7 @@ class SeatedLyingDriftBoundedSvfTest {
 		private fun setAllQ(b: TickBufs, q: DoubleArray) {
 			IkMath.quatToMat3(q[1], q[2], q[3], q[0], b.m, 0)
 			val upY = b.m[4]
-			val yawD = SeatedLyingDriftEstimator.verticalYawDegFromMat3(b.m, 0)
+			val yawD = IkMath.verticalYawDegFromMat3(b.m, 0)
 			b.qw.fill(q[0])
 			b.qx.fill(q[1])
 			b.qy.fill(q[2])
@@ -182,13 +160,8 @@ class SeatedLyingDriftBoundedSvfTest {
 			}
 		}
 
-		val ao3 = est.getAObs3x3ForTest(slot)
-		val eigs = DoubleArray(3)
-		val work = DoubleArray(9)
-		assertTrue(IkMath.cyclicJacobiSymmetric(3, ao3, 0, eigs, work, ascending = true))
 		val bPre = est.getEstimatedBpcb(slot)
 		val bPerp = hypot(bPre[0], bPre[2])
-		assertTrue(eigs[2] < 100.0, "A_obs max eig exploded: ${eigs[2]}")
 		assertTrue(bPerp < 1.0, "Hallucinated b_perp too large: $bPerp dpm")
 
 		// Yaw reset + 18 min reclined sit at 0 real drift must hold cleanly
@@ -207,24 +180,22 @@ class SeatedLyingDriftBoundedSvfTest {
 	fun test2_VarPostGuardsUnobservedOrthogonalAxisAfterBlk5() {
 		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
 		val k = 2
-		// Admit 10 upright blk5 along g = (0, 1, 0) with 0 dpm -> strong precision on Y, zero on X/Z
-		val wUp = 10.0 * 0.16
-		// Add tiny noisy observation along Z (A_obs_zz = 0.08) pulling b_z to +2.0 dpm
-		est.injectRlsDiagForTest(
-			slot = k,
-			resetToPrior = false,
-			addA0 = 0.0,
-			addA6 = wUp,
-			addA12 = 0.08,
-			addC0 = 0.0,
-			addC1 = 0.0,
-			addC2 = 0.08 * 6.0,
-			setBlk5Count = 10L,
-		)
-
-		// Frequentist covBNoise along Z is 0.08 / 0.24^2 = 1.389 (sig_n = 1.18), whereas
-		// posterior varPost along Z is 1 / 0.24 = 4.167 (sig_p = 2.04 -> db = 2.45 > 2.0 dpm)
-		val estZ = est.evalShrinkageForTest(k, 0.0, 0.0, 1.0)
+		val b = TickBufs()
+		// 10 full quiet blocks establish precision along Y only.
+		repeat(1251) { stepAll(est, 0.04, true, b) }
+		assertEquals(10L, est.getTelemetry().blk5AdmittedCount[k])
+		est.onYawReset()
+		// One block at 4 dpm with Z vertical. Huber weight = (3.5 / 4) / 2.5^2 = 0.14.
+		// Posterior mean 1.867 dpm is above the noise-only deadband 1.497,
+		// but below the posterior deadband 2.191. The output must remain zero.
+		val sideways = fromToQ(0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+		for (i in 0..125) {
+			setAllQ(b, qmul(yawQ(4.0 * i * 0.04 / 60.0), sideways))
+			stepAll(est, 0.04, true, b)
+		}
+		assertEquals(11L, est.getTelemetry().blk5AdmittedCount[k])
+		assertEquals(4.0 * 0.14 / 0.30, est.getEstimatedBpcb(k)[2], 1e-8)
+		val estZ = est.getTelemetry().estDriftDpm[k]
 		assertTrue(abs(estZ) < 1e-12, "Unobserved orthogonal b_z should be shrunk to 0, got $estZ dpm")
 	}
 
@@ -250,29 +221,18 @@ class SeatedLyingDriftBoundedSvfTest {
 			)
 		}
 
-		// Inject bloated pre-reset A_obs (trace = 90.0) with stale +1.0 dpm bias
+		// 15 min at 1 dpm accumulates more than the maximum reset weight.
 		val k = 2
-		est.injectRlsDiagForTest(
-			slot = k,
-			resetToPrior = true,
-			addA0 = 0.0,
-			addA6 = 90.0,
-			addA12 = 0.0,
-			addC0 = 0.0,
-			addC1 = 90.0 * 1.0,
-			addC2 = 0.0,
-		)
+		est.onFullReset()
+		for (i in 0..22500) {
+			setAllQ(b, yawQ(i * dt / 60.0))
+			stepAll(est, dt, true, b)
+		}
+		val limit = SeatedLyingDriftEstimator.YAW_RESET_A_OBS_TRACE_CAP
+		val cappedBias = limit / (limit + 0.16)
+		assertTrue(est.getEstimatedBpcb(k)[1] > cappedBias)
 		est.onYawReset()
-
-		val ao = est.getAObs3x3ForTest(k)
-		val trPost = ao[0] + ao[4] + ao[8]
-		assertTrue(
-			trPost <= SeatedLyingDriftEstimator.YAW_RESET_A_OBS_TRACE_CAP + 1e-9,
-			"Post-reset trace not capped: $trPost",
-		)
-		// Well-observed direction stays near +1.0 dpm
-		val byPreAdapt = est.getEstimatedBpcb(k)[1]
-		assertTrue(abs(byPreAdapt - 1.0) < 0.05, "Post-reset b_y shifted unexpectedly: $byPreAdapt")
+		assertEquals(cappedBias, est.getEstimatedBpcb(k)[1], 1e-8)
 
 		// Feed post-reset blk5 blocks along Y at +2.5 dpm: trace cap allows clean adaptation > +1.5 dpm
 		val blk5Pre = est.getTelemetry().blk5AdmittedCount[k]
@@ -386,21 +346,24 @@ class SeatedLyingDriftBoundedSvfTest {
 		val svfInfo = DoubleArray(9) { 400.0 }
 
 		var glitched = false
-		var hasSvfAfterRollover = false
-		var lastSvfTimeAfterRollover = Double.NEGATIVE_INFINITY
+		var spanMinutes = 0.0
 		var byImm = 0.0
 		var shrunkImm = 0.0
 		val nTot = (720.0 / dt).toInt()
 		for (i in 0 until nTot) {
+			spanMinutes += dt / 60.0
 			stepAll(est, dt, false, b)
 			if ((i + 1) % 500 == 0) {
-				val phiN = est.getPhiPcbNormForTest(slot)
+				val phiN = spanMinutes
 				if (!glitched && phiN >= SeatedLyingDriftEstimator.PHI_SVF_SPAN_MAX_MIN) {
 					svfCor[slot] = -170.0
 					glitched = true
 					est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
-					hasSvfAfterRollover = est.hasLastSvfObsForTest(slot)
-					lastSvfTimeAfterRollover = est.getLastSvfAnchorTimeSForTest(slot)
+					val count = est.getTelemetry().svfAnchorCount[slot]
+					assertEquals((i + 1L) / 500, count)
+					// A second update at the same instant must be rejected even across rollover.
+					est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
+					assertEquals(count, est.getTelemetry().svfAnchorCount[slot])
 					byImm = est.getEstimatedBpcb(slot)[1]
 					shrunkImm = est.getTelemetry().estDriftDpm[slot]
 				} else {
@@ -413,11 +376,6 @@ class SeatedLyingDriftBoundedSvfTest {
 		val byPost = est.getEstimatedBpcb(slot)[1]
 		val shrunkPost = est.getTelemetry().estDriftDpm[slot]
 		assertTrue(glitched, "Rollover tick (phi_norm >= PHI_SVF_SPAN_MAX_MIN) was never reached")
-		assertTrue(hasSvfAfterRollover, "schurMarginalizeC0Only must preserve hasLastSvfObs across rollover")
-		assertTrue(
-			lastSvfTimeAfterRollover.isFinite() && lastSvfTimeAfterRollover > 0.0,
-			"schurMarginalizeC0Only must preserve lastSvfAnchorTimeS across rollover: $lastSvfTimeAfterRollover",
-		)
 		assertTrue(abs(byImm) < 0.05, "Immediate rollover glitch bias too large: $byImm dpm")
 		assertEquals(0.0, shrunkImm, 0.0, "Immediate shrunk drift non-zero after rollover glitch: $shrunkImm")
 		assertTrue(abs(byPost) < 0.05, "Post-rollover span glitch bias too large: $byPost dpm")

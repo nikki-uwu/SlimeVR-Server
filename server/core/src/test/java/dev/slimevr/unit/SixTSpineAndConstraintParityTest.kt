@@ -210,357 +210,6 @@ class SixTSpineAndConstraintParityTest {
 			}
 			return mx
 		}
-
-		private fun warmupDisturbanceFilter(
-			skel: HumanSkeleton,
-			map: Map<TrackerPosition, Tracker>,
-			cleanPose: Map<TrackerPosition, Quaternion>,
-			startNs: Long,
-			dtNs: Long = 5_000_000L,
-			ticks: Int = 200,
-		): Long {
-			var nowNs = startNs
-			for (i in 0 until ticks) {
-				map[TrackerPosition.HEAD]!!.position = Vector3(0f, 1.65f, 0f)
-				for ((p, t) in map) {
-					t.setRotation(cleanPose[p] ?: Quaternion.IDENTITY)
-					if (p != TrackerPosition.HEAD) t.setAcceleration(Vector3.NULL)
-				}
-				skel.updatePose(nowNs)
-				nowNs += dtNs
-			}
-			return nowNs
-		}
-	}
-
-	@Test
-	fun test6TWaistChestWaistPokeDampsWaistBoneAndChestPokeDoesNotClobberWaist() {
-		val qWaistClean = eulerDeg(-8.0, 25.0, 3.0)
-		val qChestClean = eulerDeg(-14.0, -15.0, -4.0)
-		assertTrue(
-			IkMath.quatAngleDeg(qWaistClean, qChestClean) > 35.0,
-			"Expected distinct waist and chest poses (>35 deg apart)",
-		)
-		val cleanPose = mapOf(
-			TrackerPosition.HEAD to Quaternion.IDENTITY,
-			TrackerPosition.WAIST to qWaistClean,
-			TrackerPosition.CHEST to qChestClean,
-			TrackerPosition.LEFT_UPPER_LEG to eulerDeg(-5.0, 10.0, 1.0),
-			TrackerPosition.RIGHT_UPPER_LEG to eulerDeg(-5.0, 10.0, -1.0),
-			TrackerPosition.LEFT_LOWER_LEG to eulerDeg(5.0, 10.0, 0.0),
-			TrackerPosition.RIGHT_LOWER_LEG to eulerDeg(5.0, 10.0, 0.0),
-		)
-		val dfCfg = IkHeadingConfig(
-			autoHeadingEnabled = false,
-			onlineMountingEnabled = false,
-			rigidSpineIkEnabled = false,
-			poseDisagreementGuardEnabled = true,
-		)
-		val dtNs = 5_000_000L
-
-		for (extSpine in listOf(true, false)) {
-			// Subcase A: abrupt +55 deg poke on WAIST only (CHEST clean)
-			run {
-				val (_, skel, map) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = extSpine, extPelvis = false)
-				try {
-					skel.ikHeadingManager.applyConfigToModules(dfCfg)
-					var nowNs = warmupDisturbanceFilter(skel, map, cleanPose, 10_000_000_000L, dtNs)
-					var dampedObserved = false
-					for (i in 0 until 20) {
-						val frac = ((i + 1) / 4.0).coerceAtMost(1.0)
-						val pokeDeg = 55.0 * frac
-						val qWaistPoked = (eulerDeg(pokeDeg * 0.4, pokeDeg, pokeDeg * 0.3) * qWaistClean).unit()
-						map[TrackerPosition.WAIST]!!.setRotation(qWaistPoked)
-						map[TrackerPosition.WAIST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-						skel.updatePose(nowNs)
-						nowNs += dtNs
-
-						val df = skel.ikHeadingManager.highDisturbanceFilter
-						if (df.isSlotDamped(0)) {
-							assertFalse(df.isSlotDamped(2), "extSpine=$extSpine: CHEST slot 2 must not damp on WAIST poke")
-							val qEff0 = df.getEffectiveSlotQuat(0)
-							val rawAttenDeg = IkMath.quatAngleDeg(qEff0, qWaistPoked)
-							if (rawAttenDeg > 5.0) {
-								dampedObserved = true
-								assertQuatNear(boneWorldRot(skel.waistBone), qEff0, 0.05, "extSpine=$extSpine: WAIST bone must follow damped slot 0")
-								val waistFromClean = IkMath.quatAngleDeg(boneWorldRot(skel.waistBone), qWaistClean)
-								assertTrue(
-									waistFromClean < 25.0,
-									"extSpine=$extSpine: WAIST bone must be attenuated (<25 deg from clean), got $waistFromClean deg",
-								)
-								assertQuatNear(boneWorldRot(skel.chestBone), qChestClean, 0.5, "extSpine=$extSpine: CHEST must stay clean")
-								assertQuatNear(map[TrackerPosition.WAIST]!!.getRotation(), qWaistPoked, 1e-3, "Raw WAIST tracker must stay unmutated")
-								assertTrue(maxBoneStretchMm(skel) < 1e-4, "Bone stretch exceeded 1e-4 mm")
-							}
-						}
-					}
-					assertTrue(dampedObserved, "extSpine=$extSpine: expected slot 0 damping on +55 deg WAIST poke")
-				} finally {
-					skel.ikHeadingManager.shutdown()
-				}
-			}
-
-			// Subcase B: abrupt +55 deg poke on CHEST only (WAIST clean)
-			run {
-				val (_, skel, map) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = extSpine, extPelvis = false)
-				try {
-					skel.ikHeadingManager.applyConfigToModules(dfCfg)
-					var nowNs = warmupDisturbanceFilter(skel, map, cleanPose, 20_000_000_000L, dtNs)
-					var dampedObserved = false
-					for (i in 0 until 20) {
-						val frac = ((i + 1) / 4.0).coerceAtMost(1.0)
-						val pokeDeg = 55.0 * frac
-						val qChestPoked = (eulerDeg(pokeDeg * 0.5, pokeDeg, pokeDeg * 0.3) * qChestClean).unit()
-						map[TrackerPosition.CHEST]!!.setRotation(qChestPoked)
-						map[TrackerPosition.CHEST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-						skel.updatePose(nowNs)
-						nowNs += dtNs
-
-						val df = skel.ikHeadingManager.highDisturbanceFilter
-						if (df.isSlotDamped(2)) {
-							assertFalse(df.isSlotDamped(0), "extSpine=$extSpine: WAIST slot 0 must not damp on CHEST poke")
-							val qEff2 = df.getEffectiveSlotQuat(2)
-							if (IkMath.quatAngleDeg(qEff2, qChestPoked) > 5.0) {
-								dampedObserved = true
-								assertQuatNear(
-									boneWorldRot(skel.waistBone),
-									qWaistClean,
-									0.05,
-									"extSpine=$extSpine: CHEST poke must not clobber clean WAIST bone",
-								)
-								assertQuatNear(
-									boneWorldRot(skel.chestBone),
-									qEff2,
-									0.05,
-									"extSpine=$extSpine: CHEST bone must follow damped slot 2",
-								)
-								assertTrue(maxBoneStretchMm(skel) < 1e-4, "Bone stretch exceeded 1e-4 mm")
-							}
-						}
-					}
-					assertTrue(dampedObserved, "extSpine=$extSpine: expected slot 2 damping on +55 deg CHEST poke")
-				} finally {
-					skel.ikHeadingManager.shutdown()
-				}
-			}
-
-			// Subcase C: simultaneous WAIST + CHEST poke
-			run {
-				val (_, skel, map) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = extSpine, extPelvis = false)
-				try {
-					skel.ikHeadingManager.applyConfigToModules(dfCfg)
-					var nowNs = warmupDisturbanceFilter(skel, map, cleanPose, 30_000_000_000L, dtNs)
-					var bothDampedObserved = false
-					for (i in 0 until 20) {
-						val frac = ((i + 1) / 4.0).coerceAtMost(1.0)
-						val pokeDeg = 55.0 * frac
-						val qWaistPoked = (eulerDeg(pokeDeg * 0.4, pokeDeg, pokeDeg * 0.25) * qWaistClean).unit()
-						val qChestPoked = (eulerDeg(-pokeDeg * 0.35, -pokeDeg, pokeDeg * 0.3) * qChestClean).unit()
-						map[TrackerPosition.WAIST]!!.setRotation(qWaistPoked)
-						map[TrackerPosition.WAIST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-						map[TrackerPosition.CHEST]!!.setRotation(qChestPoked)
-						map[TrackerPosition.CHEST]!!.setAcceleration(Vector3(-11f * cos(i * 0.5).toFloat(), 0f, 11f * sin(i * 0.5).toFloat()))
-						skel.updatePose(nowNs)
-						nowNs += dtNs
-
-						val df = skel.ikHeadingManager.highDisturbanceFilter
-						if (df.isSlotDamped(0) && df.isSlotDamped(2)) {
-							bothDampedObserved = true
-							assertQuatNear(boneWorldRot(skel.waistBone), df.getEffectiveSlotQuat(0), 0.05, "extSpine=$extSpine: WAIST must follow slot 0")
-							assertQuatNear(boneWorldRot(skel.chestBone), df.getEffectiveSlotQuat(2), 0.05, "extSpine=$extSpine: CHEST must follow slot 2")
-							assertTrue(maxBoneStretchMm(skel) < 1e-4, "Bone stretch exceeded 1e-4 mm")
-						}
-					}
-					assertTrue(bothDampedObserved, "extSpine=$extSpine: expected both slot 0 and slot 2 damping")
-				} finally {
-					skel.ikHeadingManager.shutdown()
-				}
-			}
-		}
-	}
-
-	@Test
-	fun test6THipChestAndHipUpperChestExtSpineFalseDampingPlus7TInvariance() {
-		val dfCfg = IkHeadingConfig(
-			autoHeadingEnabled = false,
-			onlineMountingEnabled = false,
-			rigidSpineIkEnabled = false,
-			poseDisagreementGuardEnabled = true,
-		)
-		val dtNs = 5_000_000L
-		val qHipClean = eulerDeg(-7.0, 22.0, 3.0)
-		val qWaistClean = eulerDeg(-10.0, 2.0, 1.0)
-		val qChestClean = eulerDeg(-14.0, -20.0, -4.0)
-
-		// 1. 6T HIP+CHEST (extSpine=false): CHEST drives waistBone (slot 2), HIP poke does not clobber waistBone
-		run {
-			val cleanPose = mapOf(
-				TrackerPosition.HEAD to Quaternion.IDENTITY,
-				TrackerPosition.HIP to qHipClean,
-				TrackerPosition.CHEST to qChestClean,
-			)
-			// 1a. CHEST poke damps waistBone from slot 2
-			val (_, skelCh, mapCh) = makeRig(POS_6T_HIP_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
-			try {
-				skelCh.ikHeadingManager.applyConfigToModules(dfCfg)
-				var nowNs = warmupDisturbanceFilter(skelCh, mapCh, cleanPose, 11_000_000_000L, dtNs)
-				var seen = false
-				for (i in 0 until 20) {
-					val poke = 55.0 * ((i + 1) / 4.0).coerceAtMost(1.0)
-					mapCh[TrackerPosition.CHEST]!!.setRotation((eulerDeg(poke * 0.4, poke, poke * 0.3) * qChestClean).unit())
-					mapCh[TrackerPosition.CHEST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-					skelCh.updatePose(nowNs)
-					nowNs += dtNs
-					val df = skelCh.ikHeadingManager.highDisturbanceFilter
-					if (df.isSlotDamped(2)) {
-						seen = true
-						assertQuatNear(boneWorldRot(skelCh.waistBone), df.getEffectiveSlotQuat(2), 0.05, "6T HIP+CHEST waistBone must track damped slot 2")
-						assertQuatNear(boneWorldRot(skelCh.hipBone), qHipClean, 0.5, "6T HIP+CHEST hipBone must stay clean")
-					}
-				}
-				assertTrue(seen, "Expected CHEST poke damping in 6T HIP+CHEST")
-			} finally {
-				skelCh.ikHeadingManager.shutdown()
-			}
-
-			// 1b. HIP poke must NOT clobber waistBone (remains clean CHEST)
-			val (_, skelHp, mapHp) = makeRig(POS_6T_HIP_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
-			try {
-				skelHp.ikHeadingManager.applyConfigToModules(dfCfg)
-				var nowNs = warmupDisturbanceFilter(skelHp, mapHp, cleanPose, 12_000_000_000L, dtNs)
-				var seen = false
-				for (i in 0 until 20) {
-					val poke = 55.0 * ((i + 1) / 4.0).coerceAtMost(1.0)
-					mapHp[TrackerPosition.HIP]!!.setRotation((eulerDeg(poke * 0.4, poke, poke * 0.3) * qHipClean).unit())
-					mapHp[TrackerPosition.HIP]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-					skelHp.updatePose(nowNs)
-					nowNs += dtNs
-					val df = skelHp.ikHeadingManager.highDisturbanceFilter
-					if (df.isSlotDamped(0)) {
-						seen = true
-						assertQuatNear(boneWorldRot(skelHp.hipBone), df.getEffectiveSlotQuat(0), 0.05, "6T HIP+CHEST hipBone must track damped slot 0")
-						assertQuatNear(boneWorldRot(skelHp.waistBone), qChestClean, 0.05, "6T HIP+CHEST HIP poke must not clobber waistBone")
-					}
-				}
-				assertTrue(seen, "Expected HIP poke damping in 6T HIP+CHEST")
-			} finally {
-				skelHp.ikHeadingManager.shutdown()
-			}
-		}
-
-		// 2. 6T HIP+UPPER_CHEST (extSpine=false): HIP drives waistBone (slot 0), UPPER_CHEST poke does not clobber waistBone
-		run {
-			val cleanPose = mapOf(
-				TrackerPosition.HEAD to Quaternion.IDENTITY,
-				TrackerPosition.HIP to qHipClean,
-				TrackerPosition.UPPER_CHEST to qChestClean,
-			)
-			// 2a. HIP poke damps waistBone from slot 0
-			val (_, skelHp, mapHp) = makeRig(POS_6T_HIP_UPPER_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
-			try {
-				skelHp.ikHeadingManager.applyConfigToModules(dfCfg)
-				var nowNs = warmupDisturbanceFilter(skelHp, mapHp, cleanPose, 13_000_000_000L, dtNs)
-				var seen = false
-				for (i in 0 until 20) {
-					val poke = 55.0 * ((i + 1) / 4.0).coerceAtMost(1.0)
-					mapHp[TrackerPosition.HIP]!!.setRotation((eulerDeg(poke * 0.4, poke, poke * 0.3) * qHipClean).unit())
-					mapHp[TrackerPosition.HIP]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-					skelHp.updatePose(nowNs)
-					nowNs += dtNs
-					val df = skelHp.ikHeadingManager.highDisturbanceFilter
-					if (df.isSlotDamped(0)) {
-						seen = true
-						assertQuatNear(boneWorldRot(skelHp.waistBone), df.getEffectiveSlotQuat(0), 0.05, "6T HIP+UPPER_CHEST waistBone must track damped slot 0")
-						assertQuatNear(boneWorldRot(skelHp.chestBone), qChestClean, 0.5, "6T HIP+UPPER_CHEST chestBone must stay clean")
-					}
-				}
-				assertTrue(seen, "Expected HIP poke damping in 6T HIP+UPPER_CHEST")
-			} finally {
-				skelHp.ikHeadingManager.shutdown()
-			}
-
-			// 2b. UPPER_CHEST poke must NOT clobber waistBone (remains clean HIP)
-			val (_, skelUc, mapUc) = makeRig(POS_6T_HIP_UPPER_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
-			try {
-				skelUc.ikHeadingManager.applyConfigToModules(dfCfg)
-				var nowNs = warmupDisturbanceFilter(skelUc, mapUc, cleanPose, 14_000_000_000L, dtNs)
-				var seen = false
-				for (i in 0 until 20) {
-					val poke = 55.0 * ((i + 1) / 4.0).coerceAtMost(1.0)
-					mapUc[TrackerPosition.UPPER_CHEST]!!.setRotation((eulerDeg(poke * 0.4, poke, poke * 0.3) * qChestClean).unit())
-					mapUc[TrackerPosition.UPPER_CHEST]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-					skelUc.updatePose(nowNs)
-					nowNs += dtNs
-					val df = skelUc.ikHeadingManager.highDisturbanceFilter
-					if (df.isSlotDamped(2)) {
-						seen = true
-						assertQuatNear(boneWorldRot(skelUc.chestBone), df.getEffectiveSlotQuat(2), 0.05, "6T HIP+UPPER_CHEST chestBone must track damped slot 2")
-						assertQuatNear(boneWorldRot(skelUc.waistBone), qHipClean, 0.05, "6T HIP+UPPER_CHEST UPPER_CHEST poke must not clobber waistBone")
-					}
-				}
-				assertTrue(seen, "Expected UPPER_CHEST poke damping in 6T HIP+UPPER_CHEST")
-			} finally {
-				skelUc.ikHeadingManager.shutdown()
-			}
-		}
-
-		// 3. 7T invariance (extSpine=true and false): HIP -> slot 0, WAIST -> slot 1, CHEST -> slot 2 independently
-		val clean7T = mapOf(
-			TrackerPosition.HEAD to Quaternion.IDENTITY,
-			TrackerPosition.HIP to qHipClean,
-			TrackerPosition.WAIST to qWaistClean,
-			TrackerPosition.CHEST to qChestClean,
-		)
-		for (extSpine in listOf(true, false)) {
-			for (pokedPos in listOf(TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST)) {
-				val (_, skel7, map7) = makeRig(POS_7T, enforceConstraints = false, extSpine = extSpine, extPelvis = false)
-				try {
-					skel7.ikHeadingManager.applyConfigToModules(dfCfg)
-					var nowNs = warmupDisturbanceFilter(skel7, map7, clean7T, 15_000_000_000L, dtNs)
-					val expectedSlot = when (pokedPos) {
-						TrackerPosition.HIP -> 0
-						TrackerPosition.WAIST -> 1
-						else -> 2
-					}
-					val baseQ = clean7T[pokedPos]!!
-					var seen = false
-					for (i in 0 until 20) {
-						val poke = 55.0 * ((i + 1) / 4.0).coerceAtMost(1.0)
-						map7[pokedPos]!!.setRotation((eulerDeg(poke * 0.4, poke, poke * 0.3) * baseQ).unit())
-						map7[pokedPos]!!.setAcceleration(Vector3(12f * sin(i * 0.6).toFloat(), 0f, 10f * cos(i * 0.6).toFloat()))
-						skel7.updatePose(nowNs)
-						nowNs += dtNs
-						val df = skel7.ikHeadingManager.highDisturbanceFilter
-						if (df.isSlotDamped(expectedSlot)) {
-							seen = true
-							when (pokedPos) {
-								TrackerPosition.HIP -> {
-									assertQuatNear(boneWorldRot(skel7.hipBone), df.getEffectiveSlotQuat(0), 0.05, "7T HIP poke hipBone")
-									assertQuatNear(boneWorldRot(skel7.waistBone), qWaistClean, 0.5, "7T HIP poke waistBone clean")
-									assertQuatNear(boneWorldRot(skel7.chestBone), qChestClean, 0.5, "7T HIP poke chestBone clean")
-								}
-
-								TrackerPosition.WAIST -> {
-									assertQuatNear(boneWorldRot(skel7.waistBone), df.getEffectiveSlotQuat(1), 0.05, "7T WAIST poke waistBone")
-									assertQuatNear(boneWorldRot(skel7.hipBone), qHipClean, 0.5, "7T WAIST poke hipBone clean")
-									assertQuatNear(boneWorldRot(skel7.chestBone), qChestClean, 0.5, "7T WAIST poke chestBone clean")
-								}
-
-								else -> {
-									assertQuatNear(boneWorldRot(skel7.chestBone), df.getEffectiveSlotQuat(2), 0.05, "7T CHEST poke chestBone")
-									assertQuatNear(boneWorldRot(skel7.upperChestBone), df.getEffectiveSlotQuat(2), 0.05, "7T CHEST poke upperChestBone")
-									assertQuatNear(boneWorldRot(skel7.waistBone), qWaistClean, 0.5, "7T CHEST poke waistBone clean")
-									assertQuatNear(boneWorldRot(skel7.hipBone), qHipClean, 0.5, "7T CHEST poke hipBone clean")
-								}
-							}
-						}
-					}
-					assertTrue(seen, "7T extSpine=$extSpine expected damping on $pokedPos")
-				} finally {
-					skel7.ikHeadingManager.shutdown()
-				}
-			}
-		}
 	}
 
 	@Test
@@ -594,13 +243,13 @@ class SixTSpineAndConstraintParityTest {
 					mapRef[pos]!!.setRotation(if (dy == 0.0) q else (yawQ(dy) * q).unit())
 				}
 				skelAh.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
-				skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+				skelAh.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 				skelAh.updatePose()
 
 				skelRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skelRef.updatePose()
 
@@ -657,26 +306,24 @@ class SixTSpineAndConstraintParityTest {
 						autoHeadingEnabled = true,
 						onlineMountingEnabled = false,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					)
 					val refCfg = IkHeadingConfig(
 						autoHeadingEnabled = false,
 						onlineMountingEnabled = false,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					)
 
-					// Path A: production updatePose() -> applyDownstreamWithDisturbanceFilter (L4977)
+					// Path A: production updatePose() -> applyDownstream
 					skelAh.ikHeadingManager.applyConfigToModules(ahCfg)
-					skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+					skelAh.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 					skelAh.updatePose()
 
 					// Path B: direct applyDownstreamToSkeleton (L4944) after baseline updatePose()
 					skelDirect.ikHeadingManager.applyConfigToModules(refCfg)
 					skelDirect.updatePose()
 					skelDirect.ikHeadingManager.applyConfigToModules(ahCfg)
-					skelDirect.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
-					skelDirect.ikHeadingManager.autoHeading.applyDownstreamToSkeleton(skelDirect)
+					skelDirect.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
+					skelDirect.ikHeadingManager.autoHeading.applyDownstream(skelDirect, null)
 					skelDirect.updateBones()
 
 					// Ground-truth pre-rotated stock FK reference
@@ -709,13 +356,11 @@ class SixTSpineAndConstraintParityTest {
 			val (_, skelSpRef, mapSpRef) = makeRig(POS_6T_WAIST_CHEST, enforceConstraints = false, extSpine = true, extPelvis = true)
 			try {
 				skelSp.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = true, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = true),
 				)
-				skelSp.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-					doubleArrayOf(22.0, Double.NaN, -14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-				)
+				skelSp.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(22.0, Double.NaN, -14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), isUprightStart = true)
 				skelSpRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = true, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = true),
 				)
 
 				val dtNs = 20_000_000L
@@ -772,6 +417,52 @@ class SixTSpineAndConstraintParityTest {
 		}
 	}
 
+	/** Tier 1, one core, <128 MiB. Match a held waist and the explicit FK hip fallback. */
+	@Test
+	fun spineUsesTheCorrectionOfTheTrackerDrivingThePelvisDuringRadioLoss() {
+		for (lost in listOf(TrackerPosition.HIP, TrackerPosition.WAIST)) {
+			val (_, skel, sensors) = makeRig(POS_7T)
+			val (_, reference, aligned) = makeRig(POS_7T)
+			try {
+				skel.ikHeadingManager.applyConfigToModules(
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = true),
+				)
+				reference.ikHeadingManager.applyConfigToModules(
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = true),
+				)
+				val yaw = doubleArrayOf(-25.0, 18.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+				skel.ikHeadingManager.autoHeading.seedRefEqualizeState(yaw, true)
+				val waist = eulerDeg(-35.0, 5.0, 7.0)
+				val hip = eulerDeg(-20.0, 0.0, 0.0)
+				for (rig in listOf(sensors, aligned)) {
+					rig.getValue(TrackerPosition.HEAD).setRotation(eulerDeg(-15.0, 0.0, 0.0))
+					rig.getValue(TrackerPosition.CHEST).setRotation(eulerDeg(-65.0, 0.0, 0.0))
+				}
+				sensors.getValue(TrackerPosition.HIP).setRotation(hip)
+				sensors.getValue(TrackerPosition.WAIST).setRotation(waist)
+				sensors.getValue(lost).status = TrackerStatus.TIMED_OUT
+				val waistAligned = (yawQ(yaw[1]) * waist).unit()
+				aligned.getValue(TrackerPosition.WAIST).setRotation(waistAligned)
+				aligned.getValue(TrackerPosition.HIP).setRotation(
+					if (lost == TrackerPosition.HIP) waistAligned else (yawQ(yaw[0]) * hip).unit(),
+				)
+				repeat(35) {
+					val now = 40_000_000_000L + it * 20_000_000L
+					skel.updatePose(now)
+					reference.updatePose(now)
+				}
+				assertTrue(skel.ikHeadingManager.didSpineIkModifyBones())
+				assertTrue(reference.ikHeadingManager.didSpineIkModifyBones())
+				assertQuatNear(boneWorldRot(skel.hipBone), boneWorldRot(reference.hipBone), 0.05, "$lost pelvis")
+				assertQuatNear(boneWorldRot(skel.waistBone), boneWorldRot(reference.waistBone), 0.05, "$lost lumbar")
+				assertQuatNear(boneWorldRot(skel.chestBone), boneWorldRot(reference.chestBone), 0.05, "$lost chest")
+			} finally {
+				skel.ikHeadingManager.shutdown()
+				reference.ikHeadingManager.shutdown()
+			}
+		}
+	}
+
 	@Test
 	fun test6THipUpperChestExtSpineFalseAutoHeadingAndOnlineMountingPlus9TInvariance() {
 		// 1. 6T HIP+UPPER_CHEST (extSpine=false): AutoHeading + OnlineMounting both drive waistBone from slot 0 (HIP)
@@ -779,7 +470,7 @@ class SixTSpineAndConstraintParityTest {
 			val qHip = eulerDeg(-8.0, 14.0, 2.0)
 			val qUch = eulerDeg(-16.0, -10.0, -3.0)
 
-			// 1a. AutoHeadingRecovery
+			// 1a. HeadingActuator
 			val (_, skelAh, mapAh) = makeRig(POS_6T_HIP_UPPER_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
 			val (_, skelRef, mapRef) = makeRig(POS_6T_HIP_UPPER_CHEST, enforceConstraints = false, extSpine = false, extPelvis = false)
 			try {
@@ -789,15 +480,13 @@ class SixTSpineAndConstraintParityTest {
 				mapRef[TrackerPosition.UPPER_CHEST]!!.setRotation((yawQ(16.0) * qUch).unit())
 
 				skelAh.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
-				skelAh.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-					doubleArrayOf(-20.0, 9.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-				)
+				skelAh.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(-20.0, 9.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), isUprightStart = true)
 				skelAh.updatePose()
 
 				skelRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skelRef.updatePose()
 
@@ -820,13 +509,13 @@ class SixTSpineAndConstraintParityTest {
 				mapOmRef[TrackerPosition.UPPER_CHEST]!!.setRotation((qUch * yawQ(-14.0)).unit())
 
 				skelOm.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = true, rigidSpineIkEnabled = false),
 				)
-				skelOm.ikHeadingManager.onlineMounting.setOffsetsDegForTest(floatArrayOf(-12f, 5f, 14f, 0f, 0f, 0f, 0f))
+				assertTrue(skelOm.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(-12.0, 5.0, 14.0, 0.0, 0.0, 0.0, 0.0)))
 				skelOm.updatePose()
 
 				skelOmRef.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skelOmRef.updatePose()
 
@@ -857,16 +546,14 @@ class SixTSpineAndConstraintParityTest {
 				map9Ref[TrackerPosition.CHEST]!!.setRotation((yawQ(-12.0) * qChest * yawQ(15.0)).unit())
 
 				skel9.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = true, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = true, rigidSpineIkEnabled = false),
 				)
-				skel9.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-					doubleArrayOf(-18.0, 14.0, -12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-				)
-				skel9.ikHeadingManager.onlineMounting.setOffsetsDegForTest(floatArrayOf(-9f, 11f, -15f, 0f, 0f, 0f, 0f))
+				skel9.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(-18.0, 14.0, -12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), isUprightStart = true)
+				assertTrue(skel9.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(-9.0, 11.0, -15.0, 0.0, 0.0, 0.0, 0.0)))
 				skel9.updatePose()
 
 				skel9Ref.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 				skel9Ref.updatePose()
 
@@ -888,7 +575,6 @@ class SixTSpineAndConstraintParityTest {
 			autoHeadingEnabled = false,
 			onlineMountingEnabled = false,
 			rigidSpineIkEnabled = true,
-			poseDisagreementGuardEnabled = false,
 		)
 		val dtNs = 20_000_000L
 
@@ -1031,7 +717,6 @@ class SixTSpineAndConstraintParityTest {
 				autoHeadingEnabled = false,
 				onlineMountingEnabled = false,
 				rigidSpineIkEnabled = true,
-				poseDisagreementGuardEnabled = false,
 			)
 			skel.ikHeadingManager.applyConfigToModules(cfg)
 			skelSinglePass.ikHeadingManager.applyConfigToModules(cfg)
@@ -1152,7 +837,6 @@ class SixTSpineAndConstraintParityTest {
 			autoHeadingEnabled = false,
 			onlineMountingEnabled = false,
 			rigidSpineIkEnabled = true,
-			poseDisagreementGuardEnabled = false,
 		)
 		val dtNs = 20_000_000L
 
@@ -1380,10 +1064,10 @@ class SixTSpineAndConstraintParityTest {
 			val (_, skelOff, mapOff) = makeRig(POS_9T, enforceConstraints = true, extSpine = true, extPelvis = true)
 			try {
 				skelOn.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = true, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = true),
 				)
 				skelOff.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = false, onlineMountingEnabled = false, rigidSpineIkEnabled = false),
 				)
 
 				val dtNs = 20_000_000L
@@ -1422,12 +1106,10 @@ class SixTSpineAndConstraintParityTest {
 			val (_, skel, map) = makeRig(POS_9T, enforceConstraints = true, extSpine = true, extPelvis = true)
 			try {
 				skel.ikHeadingManager.applyConfigToModules(
-					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = true, rigidSpineIkEnabled = true, poseDisagreementGuardEnabled = false),
+					IkHeadingConfig(autoHeadingEnabled = true, onlineMountingEnabled = true, rigidSpineIkEnabled = true),
 				)
-				skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-					doubleArrayOf(15.0, -10.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-				)
-				skel.ikHeadingManager.onlineMounting.setOffsetsDegForTest(floatArrayOf(8f, -6f, 12f, 0f, 0f, 0f, 0f))
+				skel.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(15.0, -10.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), isUprightStart = true)
+				assertTrue(skel.ikHeadingManager.onlineMounting.loadSavedOffsetsDeg(listOf(8.0, -6.0, 12.0, 0.0, 0.0, 0.0, 0.0)))
 
 				val dtNs = 20_000_000L
 				var nowNs = 110_000_000_000L
@@ -1498,13 +1180,10 @@ class SixTSpineAndConstraintParityTest {
 						autoHeadingEnabled = enableAhYaw,
 						onlineMountingEnabled = false,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					),
 				)
 				if (enableAhYaw) {
-					skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(
-						doubleArrayOf(8.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-					)
+					skel.ikHeadingManager.autoHeading.seedRefEqualizeState(doubleArrayOf(8.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), isUprightStart = true)
 				}
 				map[TrackerPosition.HEAD]!!.setRotation(qChestPos)
 				map[TrackerPosition.CHEST]!!.setRotation(qChestPos)
@@ -1540,14 +1219,13 @@ class SixTSpineAndConstraintParityTest {
 					autoHeadingEnabled = enableAhYaw,
 					onlineMountingEnabled = false,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 				)
 				skelAnti.ikHeadingManager.applyConfigToModules(cfg)
 				skelSame.ikHeadingManager.applyConfigToModules(cfg)
 				if (enableAhYaw) {
 					val yaws = doubleArrayOf(0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0)
-					skelAnti.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
-					skelSame.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+					skelAnti.ikHeadingManager.autoHeading.seedRefEqualizeState(yaws, isUprightStart = true)
+					skelSame.ikHeadingManager.autoHeading.seedRefEqualizeState(yaws, isUprightStart = true)
 				}
 				for ((m, rLeg) in listOf(mapAnti to qLegRNeg, mapSame to -qLegRNeg)) {
 					m[TrackerPosition.HEAD]!!.setRotation(qChestPos)
@@ -1579,14 +1257,13 @@ class SixTSpineAndConstraintParityTest {
 						autoHeadingEnabled = enableAhYaw,
 						onlineMountingEnabled = false,
 						rigidSpineIkEnabled = false,
-						poseDisagreementGuardEnabled = false,
 					)
 					skelAnti.ikHeadingManager.applyConfigToModules(cfg)
 					skelSame.ikHeadingManager.applyConfigToModules(cfg)
 					if (enableAhYaw) {
 						val yaws = doubleArrayOf(0.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 0.0, 0.0)
-						skelAnti.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
-						skelSame.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yaws)
+						skelAnti.ikHeadingManager.autoHeading.seedRefEqualizeState(yaws, isUprightStart = true)
+						skelSame.ikHeadingManager.autoHeading.seedRefEqualizeState(yaws, isUprightStart = true)
 					}
 					for ((m, rLeg) in listOf(mapAnti to qLegRNeg, mapSame to -qLegRNeg)) {
 						m[TrackerPosition.HEAD]!!.setRotation(qChestPos)

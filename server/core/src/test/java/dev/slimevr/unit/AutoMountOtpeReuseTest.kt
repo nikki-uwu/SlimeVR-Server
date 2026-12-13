@@ -12,6 +12,8 @@ import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
+import dev.slimevr.tracking.processor.ik.captured
+import dev.slimevr.tracking.processor.ik.projectStrapEdgeWarmStart
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -206,7 +208,7 @@ class AutoMountOtpeReuseTest {
 			for (e in 0 until 8) {
 				warm[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = u9x6[e].copyOf()
 			}
-			val loaded = otpe.loadWarmStartDoubleArrays(warm)
+			val loaded = otpe.mergeWarmStartPerEdgeGuarded(warm)
 			assertEquals(8, loaded)
 			val cls = otpe.javaClass
 			cls.getDeclaredField("hasCleanReset").apply { isAccessible = true }.setBoolean(otpe, true)
@@ -298,10 +300,8 @@ class AutoMountOtpeReuseTest {
 				hmdRot = hmdRot,
 				connMask = connMask,
 				freshMask = connMask,
-				connPerSlot = null,
-				freshPerSlot = null,
-				qRaw = qRaw,
-				aRaw = aRaw,
+				qRaw = qRaw.captured(),
+				aRaw = aRaw.captured(),
 				hasHandL = lHandOk,
 				handPosL = lHandPos,
 				hasHandRotL = lHandOk,
@@ -360,7 +360,6 @@ class AutoMountOtpeReuseTest {
 			priorStatus = PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED,
 			uNomPriors = null,
 			usingLearnedU = false,
-			computeStrapWarmStart = true,
 		)
 		val res = UnifiedCalibrationSolver.solve(cap, cfg)
 		assertTrue(res.solved, "044516 ski failed to solve: ${res.message}")
@@ -406,7 +405,6 @@ class AutoMountOtpeReuseTest {
 			priorStatus = PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED,
 			uNomPriors = uNom,
 			usingLearnedU = true,
-			computeStrapWarmStart = true,
 		)
 		val res = UnifiedCalibrationSolver.solve(cap, cfg)
 		assertTrue(res.solved, "044516 ski failed: ${res.message}")
@@ -482,7 +480,7 @@ class AutoMountOtpeReuseTest {
 			otpeNk.setActiveTopology(waist = true, leftArm = true, rightArm = true)
 			val warmFull = LinkedHashMap<String, DoubleArray>(8)
 			for (e in 0 until 8) warmFull[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = learned[e].copyOf()
-			otpeNk.loadWarmStartDoubleArrays(warmFull)
+			otpeNk.mergeWarmStartPerEdgeGuarded(warmFull)
 			otpeNk.captureCurrentMountRotFix(skel)
 			val weakOverwrite = LinkedHashMap<String, DoubleArray>(8)
 			for (e in 0 until 8) {
@@ -672,7 +670,7 @@ class AutoMountOtpeReuseTest {
 				OnlineTrackerPositionEstimator.ALL_EDGES[2].name to learned[2],
 				OnlineTrackerPositionEstimator.ALL_EDGES[3].name to learned[3],
 			)
-			val loaded = mgr.trackerPositionEstimator.loadWarmStartDoubleArrays(partialWarm)
+			val loaded = mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(partialWarm)
 			assertEquals(2, loaded)
 			assertTrue(mgr.trackerPositionEstimator.warmStarted)
 			assertTrue(mgr.trackerPositionEstimator.isEdgeWarmTrusted(2))
@@ -709,7 +707,6 @@ class AutoMountOtpeReuseTest {
 				fixedBoneLengths = true,
 				initialBoneLengthsM = NIKKI_BONES_13.copyOf(),
 				priorStatus = PhysicsProportionsCalibrator.ProportionsStatus.CALIBRATED,
-				computeStrapWarmStart = false,
 			),
 		)
 		assertTrue(priorRes.solved, "Prior 044516 solve failed: ${priorRes.message}")

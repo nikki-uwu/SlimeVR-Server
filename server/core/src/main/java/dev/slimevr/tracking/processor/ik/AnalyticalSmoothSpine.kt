@@ -13,7 +13,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
-import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -21,29 +20,17 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * Pure-Kotlin, zero-weight, closed-form 3D Constant-Arc-Length Cosserat Spine Curve (`M2c`).
+ * Pure-Kotlin, zero-weight, closed-form 3D constant-arc-length Cosserat smooth spine (`M2c`).
  *
- * Key properties:
- *  - Zero neural weights, zero per-tick heap allocations, idle fast-exit (`< 2 us/tick`).
- *  - Compliance-weighted 3D `C^1` cubic Hermite spline on `S^2` with 2-point Gauss-Legendre
- *    bone quadrature:
- *      - `S-bow` branch: componentwise Fritsch-Carlson monotone PCHIP tangents (`comp=(1,1,1.3,1.2)`).
- *      - `C-lean` branch: thoracic-stiff Catmull-Rom spline (`comp=(1,1.5,0.35,1.5)`).
- *  - Synthesized `6T` (`HIP + CHEST`, no `WAIST`) 4th lumbar knot `slerp(CHEST, HIP, 0.06 + 0.35 * wC)`.
- *  - Bottom-up `C^2` anatomical soft curvature limits (`Lumbar(42,16)`, `LowerThor(28,14)`,
- *    `UpperThor(26,14)`, `Cervical(52,20)` deg).
- *  - 3D posture gate (`gNotLying` with shin-aware `shUp` guard, chair suppression), knee-bend
- *    tucked-crouch damper, `FloorDamperState`, and `20 ms` EMA.
- *  - Pure trig-free Rodrigues `setRotationRaw` application (`Bone.kt` untouched -> `0.000000 mm`
- *    bone stretch) preserving dedicated physical `UPPER_CHEST` trackers.
- *  - Respects `enabled`, `pausedForAutoBone`, and `skeleton.getPauseTracking()` strictly.
+ * Applies pure `SO(3)` unit-quaternion rotations (`0.000000 mm` bone stretch, `0 B/tick`),
+ * reading standing height and knee flexion directly from [PostureAndStandingState].
  */
-class AnalyticalSmoothSpine(
-	private val skeleton: HumanSkeleton?,
-	private val autoHeadingProvider: (() -> AutoHeadingRecovery?)? = null,
-	private val disturbanceFilterProvider: (() -> HighDisturbanceTrackerFilter?)? = null,
+class AnalyticalSmoothSpine @JvmOverloads constructor(
+	private val skeleton: HumanSkeleton? = null,
+	private val postureState: PostureAndStandingState = skeleton?.ikHeadingManager?.postureState ?: PostureAndStandingState(),
+	private val autoHeadingProvider: (() -> HeadingActuator?)? = null,
 	private val onlineMountingProvider: (() -> OnlineMountingEstimator?)? = null,
-	private val postureStateProvider: (() -> PostureAndStandingState?)? = null,
+	private val hmdRecenterGuardProvider: (() -> HmdRecenterGuard?)? = null,
 ) {
 
 	companion object {
@@ -61,94 +48,6 @@ class AnalyticalSmoothSpine(
 			0.041122817,
 		)
 
-		fun smoothstep(u: Double): Double {
-			val c = u.coerceIn(0.0, 1.0)
-			return c * c * (3.0 - 2.0 * c)
-		}
-
-		fun sigmoid(x: Double): Double {
-			val c = x.coerceIn(-40.0, 40.0)
-			return 1.0 / (1.0 + exp(-c))
-		}
-
-		fun softplus(x: Double): Double = ln(1.0 + exp(-abs(x))) + max(x, 0.0)
-
-		/**
-		 * Legacy 1D `Sig28` sagittal pitch deltas (radians) `[neck, upperChest, chest, waist]`.
-		 * Retained exclusively for [PhysicsProportionsCalibrator]'s `1.0 Hz` ZP `FloorDamper` +
-		 * `Sig28` calibration FK repeatability; live spine IK uses 3D `M2c`.
-		 */
-		fun computeRawDeltasRad(
-			rHmd: DoubleArray,
-			rSl: DoubleArray,
-			out4Rad: DoubleArray,
-		) {
-			val hpOff = 0
-			val waOff = 9
-			val chOff = 18
-
-			val waCh11 = rSl[waOff + 1] * rSl[chOff + 1] + rSl[waOff + 4] * rSl[chOff + 4] + rSl[waOff + 7] * rSl[chOff + 7]
-			val waCh21 = rSl[waOff + 2] * rSl[chOff + 1] + rSl[waOff + 5] * rSl[chOff + 4] + rSl[waOff + 8] * rSl[chOff + 7]
-			val flexThorDeg = atan2(-waCh21, waCh11) * RAD_TO_DEG
-
-			val hpWa11 = rSl[hpOff + 1] * rSl[waOff + 1] + rSl[hpOff + 4] * rSl[waOff + 4] + rSl[hpOff + 7] * rSl[waOff + 7]
-			val hpWa21 = rSl[hpOff + 2] * rSl[waOff + 1] + rSl[hpOff + 5] * rSl[waOff + 4] + rSl[hpOff + 8] * rSl[waOff + 7]
-			val flexLumbDeg = atan2(-hpWa21, hpWa11) * RAD_TO_DEG
-
-			val chHmd11 = rSl[chOff + 1] * rHmd[1] + rSl[chOff + 4] * rHmd[4] + rSl[chOff + 7] * rHmd[7]
-			val chHmd21 = rSl[chOff + 2] * rHmd[1] + rSl[chOff + 5] * rHmd[4] + rSl[chOff + 8] * rHmd[7]
-			val extCervDeg = atan2(chHmd21, chHmd11) * RAD_TO_DEG
-
-			val totSpineDeg = flexThorDeg + flexLumbDeg
-
-			val thChDeg = atan2(rSl[chOff + 5], rSl[chOff + 4]) * RAD_TO_DEG
-			val thWaDeg = atan2(rSl[waOff + 5], rSl[waOff + 4]) * RAD_TO_DEG
-			val thHmdDeg = atan2(rHmd[5], rHmd[4]) * RAD_TO_DEG
-
-			val gFwd = smoothstep((thChDeg - 24.0) / 36.0)
-			val gWa = smoothstep((thWaDeg - 22.0) / 36.0)
-			val wRound = sigmoid((totSpineDeg - 28.0) / 7.5)
-			val effCurve = softplus((totSpineDeg - 8.0) / 3.0) * 3.0
-
-			val rawCh = gFwd * (0.09 * effCurve * (1.0 - wRound) + wRound * 0.27 * effCurve)
-			val dChDeg = 14.5 * tanh(rawCh / 14.5)
-
-			val rawWa = gWa *
-				(
-					0.04 *
-						softplus((flexLumbDeg - 10.0) / 3.0) *
-						3.0 +
-						0.05 *
-						wRound *
-						softplus((flexLumbDeg - 15.0) / 3.0) *
-						3.0
-					)
-			val dWaDeg = 5.0 * tanh(rawWa / 5.0)
-
-			val gDeep = smoothstep((thChDeg - 55.0) / 45.0)
-			val rawNk = gDeep *
-				wRound *
-				(
-					0.10 *
-						softplus(extCervDeg / 4.0) *
-						4.0 +
-						0.14 *
-						softplus((thHmdDeg - 30.0) / 4.0) *
-						4.0
-					)
-			val dNkDeg = 14.0 * tanh(rawNk / 14.0)
-
-			out4Rad[0] = dNkDeg * DEG_TO_RAD
-			out4Rad[1] = dChDeg * DEG_TO_RAD
-			out4Rad[2] = dChDeg * DEG_TO_RAD
-			out4Rad[3] = dWaDeg * DEG_TO_RAD
-		}
-
-		fun xAxisQuat(angleRad: Double): Quaternion {
-			val half = 0.5 * angleRad
-			return Quaternion(cos(half).toFloat(), sin(half).toFloat(), 0f, 0f)
-		}
-
 		private fun pchipSlope(h0: Double, h1: Double, s0: Double, s1: Double): Double {
 			if (s0 * s1 <= 0.0) return 0.0
 			val w1 = 2.0 * h1 + h0
@@ -157,6 +56,11 @@ class AnalyticalSmoothSpine(
 			val s0Safe = if (abs(s0) > 1e-12) s0 else 1e-12
 			val den = w1 * s1Safe + w2 * s0Safe
 			return if (abs(den) > 1e-12) (w1 + w2) * s0 * s1 / den else 0.0
+		}
+
+		private fun isFiniteNonZeroQuat4(w: Double, x: Double, y: Double, z: Double): Boolean {
+			val n2 = w * w + x * x + y * y + z * z
+			return n2.isFinite() && n2 > 1e-24
 		}
 	}
 
@@ -170,11 +74,6 @@ class AnalyticalSmoothSpine(
 	var isActive: Boolean = false
 		private set
 
-	/**
-	 * True ONLY when the most recent [update] actually wrote modified spine bone rotations (`wSm >= 1e-6`).
-	 * Stays `false` on idle upright/lying fast-exits so [HumanSkeleton.updatePose] skips the redundant
-	 * second `headBone.updateWithConstraints(false)` pass with bit-exact parity.
-	 */
 	@Volatile
 	var didModifyBonesLastTick: Boolean = false
 		private set
@@ -183,16 +82,26 @@ class AnalyticalSmoothSpine(
 	var lastStepMs: Double = 0.0
 		private set
 
-	private var loggedActive = false
+	var floorTransitionGain: Float = 1.0f
+		private set
 
-	// Zero-allocation reusable scratch arrays
+	val currentFloorTransitionGain: Float
+		get() = floorTransitionGain
+
+	private var loggedActive: Boolean = false
+	private var lastUpdateNs: Long = 0L
+	private var wSm: Double = 0.0
+
+	// Pre-allocated zero-GC scratch arrays
 	private val curRh = DoubleArray(9)
+	private val displayRotation = FloatArray(4)
+	private val headPosition = FloatArray(3)
 	private val curRsl = DoubleArray(7 * 9)
 	private val boneLen5 = DoubleArray(5)
 	private val latestDeltasRad = FloatArray(OUT_DIM)
-	private val lastSolvedQuats = DoubleArray(16) // 4 x (w, x, y, z)
+	private val lastSolvedQuats = DoubleArray(16)
 
-	// Hermite spline scratch buffers (zero allocation)
+	// Hermite spline scratch buffers
 	private val sBr = DoubleArray(6)
 	private val cSeg = DoubleArray(5)
 	private val sigBr = DoubleArray(6)
@@ -217,39 +126,6 @@ class AnalyticalSmoothSpine(
 	private val qChYawScratch4 = DoubleArray(4)
 	private val spineBaseQuats12 = DoubleArray(12)
 
-	// Timing & FloorDamperState
-	private var lastUpdateNs: Long = 0L
-	private var wSm: Double = 0.0
-	private var standingHmdY: Float = 0f
-	private var standingHmdYSamples: Int = 0
-	var floorTransitionGain: Float = 1.0f
-		private set
-	private var lastMeanCosKnee: Double = 1.0
-	private var hasHmdMotionAnchor: Boolean = false
-	private val hmdAnchorPos = FloatArray(3)
-	private val hmdAnchorR = DoubleArray(9)
-	private var hmdAnchorTimeS: Double = 0.0
-	private var clockS: Double = 0.0
-	private var hmdSpeedLatest: Float = 0f
-	private var hmdAngSpeedLatest: Float = 0f
-	private var expectedBodyHeightM: Float = 1.60f
-	private var cachedAhOffHead: Boolean = false
-
-	internal fun getCachedAhOffHeadForTest(): Boolean = cachedAhOffHead
-	private var damperClockS: Float = 0f
-	private var lastHmdMoveClockS: Float = -1e9f
-	private var yStepDwellS: Float = 0f
-	private var yStepFrozenS: Float = 0f
-	private var yStepSumY: Float = 0f
-	private var yStepCount: Int = 0
-
-	val currentFloorTransitionGain: Float
-		get() = floorTransitionGain
-
-	internal fun getStandingHmdYForTest(): Float = standingHmdY
-
-	internal fun getWsmForTest(): Double = wSm
-
 	fun copyLastSolvedQuats(dst16: DoubleArray) {
 		System.arraycopy(lastSolvedQuats, 0, dst16, 0, 16)
 	}
@@ -270,35 +146,11 @@ class AnalyticalSmoothSpine(
 		lastSolvedQuats.fill(0.0)
 		lastUpdateNs = 0L
 		floorTransitionGain = 1.0f
-		lastMeanCosKnee = 1.0
-		hasHmdMotionAnchor = false
-		hmdAnchorTimeS = 0.0
-		clockS = 0.0
-		hmdSpeedLatest = 0f
-		hmdAngSpeedLatest = 0f
-		expectedBodyHeightM = 1.60f
-		cachedAhOffHead = false
-		damperClockS = 0f
-		lastHmdMoveClockS = -1e9f
-		yStepDwellS = 0f
-		yStepFrozenS = 0f
-		yStepSumY = 0f
-		yStepCount = 0
 		isActive = false
 		didModifyBonesLastTick = false
 	}
 
-	fun resetAllIncludingStandingHeight() {
-		reset()
-		standingHmdY = 0f
-		standingHmdYSamples = 0
-	}
-
-	/**
-	 * Deterministic single-step evaluation for parity tests & offline replay.
-	 * Executes exact 3D `M2c` + `FloorDamper` + knee-bend crouch damper + causal `20 ms` EMA and
-	 * returns the 12-float local 3D rotvec `[nk(3), uc(3), ch(3), wa(3)]` in radians.
-	 */
+	@JvmOverloads
 	fun stepDirect(
 		pHmd: Vector3,
 		qHmd: Quaternion,
@@ -311,73 +163,46 @@ class AnalyticalSmoothSpine(
 		boneLengths5: DoubleArray? = null,
 	): FloatArray {
 		val lens = boneLengths5 ?: DEFAULT_BONE_LENGTHS_5
-		for (k in 0 until 5) {
-			boneLen5[k] = max(lens[k], 1e-4)
-		}
+		for (k in 0 until 5) boneLen5[k] = max(lens[k], 1e-4)
 
 		IkMath.quatToMat3(qHmd, curRh, 0)
-		for (j in 0 until 7) {
-			IkMath.quatToMat3(qImu7[j], curRsl, j * 9)
-		}
+		for (j in 0 until 7) IkMath.quatToMat3(qImu7[j], curRsl, j * 9)
 
 		val qHp = qImu7[0]
 		val qCh = qImu7[2]
 		normQuat(qHp.w.toDouble(), qHp.x.toDouble(), qHp.y.toDouble(), qHp.z.toDouble(), qHpYawScratch4, 0)
 		normQuat(qCh.w.toDouble(), qCh.x.toDouble(), qCh.y.toDouble(), qCh.z.toDouble(), qChYawScratch4, 0)
-		val qHpw = qHpYawScratch4[0]
-		val qHpx = qHpYawScratch4[1]
-		val qHpy = qHpYawScratch4[2]
-		val qHpz = qHpYawScratch4[3]
 		val qChw = qChYawScratch4[0]
 		val qChx = qChYawScratch4[1]
 		val qChy = qChYawScratch4[2]
 		val qChz = qChYawScratch4[3]
 
-		val qWa0w: Double
-		val qWa0x: Double
-		val qWa0y: Double
-		val qWa0z: Double
 		if (!mode6t) {
 			val qWa = qImu7[1]
 			normQuat(qWa.w.toDouble(), qWa.x.toDouble(), qWa.y.toDouble(), qWa.z.toDouble(), qWa0Scratch4, 0)
-			qWa0w = qWa0Scratch4[0]
-			qWa0x = qWa0Scratch4[1]
-			qWa0y = qWa0Scratch4[2]
-			qWa0z = qWa0Scratch4[3]
 		} else {
 			slerpQuats(
 				qChw, qChx, qChy, qChz,
-				qHpw, qHpx, qHpy, qHpz,
+				qHpYawScratch4[0], qHpYawScratch4[1], qHpYawScratch4[2], qHpYawScratch4[3],
 				0.30,
 				qWa0Scratch4,
 				0,
 			)
-			qWa0w = qWa0Scratch4[0]
-			qWa0x = qWa0Scratch4[1]
-			qWa0y = qWa0Scratch4[2]
-			qWa0z = qWa0Scratch4[3]
 		}
+		val qWa0w = qWa0Scratch4[0]
+		val qWa0x = qWa0Scratch4[1]
+		val qWa0y = qWa0Scratch4[2]
+		val qWa0z = qWa0Scratch4[3]
 
-		if (boneLengths5 != null) {
+		val expectedBodyHeightM = if (boneLengths5 != null) {
 			var sum5 = 0.0
-			for (k in 0 until 5) {
-				sum5 += boneLen5[k]
-			}
-			expectedBodyHeightM = ((sum5.toFloat() / 0.66f) * 1.60f).coerceIn(1.10f, 2.20f)
+			for (k in 0 until 5) sum5 += boneLen5[k]
+			((sum5.toFloat() / 0.66f) * 1.60f).coerceIn(1.10f, 2.20f)
 		} else {
-			expectedBodyHeightM = 1.60f
+			1.60f
 		}
-		cachedAhOffHead = false
 
-		val wC = stepGateAndDamper(
-			pHmd.x,
-			pHmd.y,
-			pHmd.z,
-			dtS,
-			applyDamper,
-			applySmooth,
-			fallbackStandY,
-		)
+		val wC = stepGateAndDamper(pHmd.y, dtS, applyDamper, applySmooth, fallbackStandY, expectedBodyHeightM)
 
 		val nH = normQuat(qHmd.w.toDouble(), qHmd.x.toDouble(), qHmd.y.toDouble(), qHmd.z.toDouble(), qScratch4, 0)
 		val qHkw = if (nH) qScratch4[0] else 1.0
@@ -394,70 +219,16 @@ class AnalyticalSmoothSpine(
 			return latestDeltasRad
 		}
 
-		val qWakw: Double
-		val qWakx: Double
-		val qWaky: Double
-		val qWakz: Double
-		if (!mode6t) {
-			qWakw = qWa0w
-			qWakx = qWa0x
-			qWaky = qWa0y
-			qWakz = qWa0z
-		} else {
-			slerpQuats(
-				qChw, qChx, qChy, qChz,
-				qHpw, qHpx, qHpy, qHpz,
-				0.06 + 0.35 * wC,
-				qWaKnotScratch4,
-				0,
-			)
-			qWakw = qWaKnotScratch4[0]
-			qWakx = qWaKnotScratch4[1]
-			qWaky = qWaKnotScratch4[2]
-			qWakz = qWaKnotScratch4[3]
-		}
+		resolveWaistKnot(!mode6t, wC, qWa0w, qWa0x, qWa0y, qWa0z)
+		solveM2cTangents(wC, qWaKnotScratch4[0], qWaKnotScratch4[1], qWaKnotScratch4[2], qWaKnotScratch4[3])
 
-		solveM2cTangents(wC, qWakw, qWakx, qWaky, qWakz)
-
-		solveBoneTargetAndDelta(
-			qHkw, qHkx, qHky, qHkz,
-			qHkw, qHkx, qHky, qHkz,
-			uBlended[0], uBlended[1], uBlended[2],
-			wSm,
-			lastSolvedQuats,
-			0,
-			latestDeltasRad,
-			0,
-		)
-		solveBoneTargetAndDelta(
-			qChw, qChx, qChy, qChz,
-			qChw, qChx, qChy, qChz,
-			uBlended[3], uBlended[4], uBlended[5],
-			wSm,
-			lastSolvedQuats,
-			4,
-			latestDeltasRad,
+		solveBoneSlot(0, qHkw, qHkx, qHky, qHkz)
+		solveBoneSlot(1, qChw, qChx, qChy, qChz)
+		solveBoneSlot(2, qChw, qChx, qChy, qChz)
+		solveBoneSlot(
 			3,
-		)
-		solveBoneTargetAndDelta(
-			qChw, qChx, qChy, qChz,
-			qChw, qChx, qChy, qChz,
-			uBlended[6], uBlended[7], uBlended[8],
-			wSm,
-			lastSolvedQuats,
-			8,
-			latestDeltasRad,
-			6,
-		)
-		solveBoneTargetAndDelta(
 			qWa0w, qWa0x, qWa0y, qWa0z,
-			qWakw, qWakx, qWaky, qWakz,
-			uBlended[9], uBlended[10], uBlended[11],
-			wSm,
-			lastSolvedQuats,
-			12,
-			latestDeltasRad,
-			9,
+			qWaKnotScratch4[0], qWaKnotScratch4[1], qWaKnotScratch4[2], qWaKnotScratch4[3],
 		)
 		return latestDeltasRad
 	}
@@ -465,7 +236,7 @@ class AnalyticalSmoothSpine(
 	private fun live(t: Tracker?): Tracker? = if (t != null && t.status.sendData) t else null
 
 	private fun holdInactive() {
-		if (isActive || wSm != 0.0 || lastUpdateNs != 0L || hasHmdMotionAnchor) {
+		if (isActive || wSm != 0.0 || lastUpdateNs != 0L) {
 			reset()
 		} else {
 			isActive = false
@@ -473,10 +244,40 @@ class AnalyticalSmoothSpine(
 		}
 	}
 
+	private fun logActiveOnce() {
+		if (!loggedActive) {
+			loggedActive = true
+			LogManager.info("[AnalyticalSmoothSpine] Active (3D M2c Cosserat + FloorDamper, 0.000 mm bone stretch, zero weights)")
+		}
+	}
+
+	private fun resolveWaistKnot(
+		hasSeparateWaist: Boolean,
+		wC: Double,
+		qWaW: Double,
+		qWaX: Double,
+		qWaY: Double,
+		qWaZ: Double,
+	) {
+		if (hasSeparateWaist) {
+			normQuat(qWaW, qWaX, qWaY, qWaZ, qWaKnotScratch4, 0)
+		} else {
+			// 6T (HIP + CHEST, no WAIST): synthesize lumbar knot
+			slerpQuats(
+				qChYawScratch4[0], qChYawScratch4[1], qChYawScratch4[2], qChYawScratch4[3],
+				qHpYawScratch4[0], qHpYawScratch4[1], qHpYawScratch4[2], qHpYawScratch4[3],
+				0.06 + 0.35 * wC,
+				qWaKnotScratch4,
+				0,
+			)
+		}
+	}
+
 	/**
-	 * Live 200+ Hz update called from `HumanSkeleton.updatePose()` right after `updateBones()`
-	 * and BEFORE `updateComputedTrackers()` (only when `!pauseTracking`).
+	 * Live 200+ Hz update invoked from `HumanSkeleton.updatePose()` between Pass-1 and Pass-2
+	 * constraint walks (only when `!pauseTracking`).
 	 */
+	@JvmOverloads
 	fun update(nowNs: Long = System.nanoTime()) {
 		didModifyBonesLastTick = false
 		val skel = skeleton ?: return
@@ -484,32 +285,29 @@ class AnalyticalSmoothSpine(
 			isActive = false
 			return
 		}
-		val hmdGuard = skel.ikHeadingManager.hmdRecenterGuard
+		val hmdGuard = hmdRecenterGuardProvider?.invoke() ?: skel.ikHeadingManager.hmdRecenterGuard
 		if (hmdGuard.isHmdLost || hmdGuard.isStabilizing) {
 			holdInactive()
 			return
 		}
 
 		val head = live(skel.headTracker)
-		val hipLive = live(skel.hipTracker)
-		val waistLive = live(skel.waistTracker)
-		val chestLive = live(skel.chestTracker)
-		val upperChestLive = live(skel.upperChestTracker)
-		val neckLive = live(skel.neckTracker)
-		val pelvis = hipLive ?: waistLive
-		val hasSeparateWaist = (hipLive != null && waistLive != null)
-		val waist = waistLive ?: pelvis
-		val chest = chestLive ?: upperChestLive
-		val lTh = live(skel.leftUpperLegTracker)
-		val rTh = live(skel.rightUpperLegTracker)
-		val lSh = live(skel.leftLowerLegTracker)
-		val rSh = live(skel.rightLowerLegTracker)
+		// Match stock FK. Only the pelvis switches to a live waist on HIP loss.
+		// An assigned waist still owns its held rotation and lumbar knot.
+		val primary = IkDefaults.sensor(skel, 0)
+		val waist = IkDefaults.sensor(skel, 1)
+		val useWaist = primary?.status?.sendData == false && waist?.status?.sendData == true
+		val pelvis = live(if (useWaist) waist else primary)
+		val chest = live(IkDefaults.sensor(skel, 2))
+		val lTh = live(IkDefaults.sensor(skel, 3))
+		val rTh = live(IkDefaults.sensor(skel, 4))
+		val lSh = live(IkDefaults.sensor(skel, 5))
+		val rSh = live(IkDefaults.sensor(skel, 6))
 
 		if (head == null ||
 			!head.hasPosition ||
 			!head.hasRotation ||
 			pelvis == null ||
-			waist == null ||
 			chest == null ||
 			lTh == null ||
 			rTh == null ||
@@ -521,33 +319,32 @@ class AnalyticalSmoothSpine(
 		}
 
 		val ah = autoHeadingProvider?.invoke()
-		val pg = disturbanceFilterProvider?.invoke()
 		val om = onlineMountingProvider?.invoke() ?: skel.ikHeadingManager.onlineMounting
-		val ph = head.position
-		val qHead = head.getRotation()
-		if (!ph.x.isFinite() ||
-			!ph.y.isFinite() ||
-			!ph.z.isFinite() ||
-			!isFiniteNonZeroQuat(qHead)
+		head.writePositionXyz(headPosition, 0)
+		if (!headPosition[0].isFinite() ||
+			!headPosition[1].isFinite() ||
+			!headPosition[2].isFinite() ||
+			!packDisplayRotation(head, curRh, 0, 0f, null)
 		) {
 			isActive = false
 			latestDeltasRad.fill(0f)
 			return
 		}
-		val waistSlot = if (hasSeparateWaist) 1 else 0
-		val allSlotsValid = packImu7Rot(0, pelvis, ah, om, 0, pg, 0, qHpYawScratch4) &&
-			packImu7Rot(1, waist, ah, om, waistSlot, pg, waistSlot, null) &&
-			packImu7Rot(2, chest, ah, om, 2, pg, 2, qChYawScratch4) &&
-			packImu7Rot(3, lTh, ah, om, 3, pg, 3, null) &&
-			packImu7Rot(4, rTh, ah, om, 4, pg, 4, null) &&
-			packImu7Rot(5, lSh, ah, om, 5, pg, 5, null) &&
-			packImu7Rot(6, rSh, ah, om, 6, pg, 6, null)
+
+		// With a separate waist, applySolvedSpineToSkeleton uses the already
+		// corrected pre-constraint waist bone. No second tracker read is needed.
+		val pelvisSlot = if (useWaist) 1 else 0
+		val allSlotsValid = packImu7Rot(0, pelvis, ah, om, pelvisSlot, qHpYawScratch4) &&
+			packImu7Rot(2, chest, ah, om, 2, qChYawScratch4) &&
+			packImu7Rot(3, lTh, ah, om, 3, null) &&
+			packImu7Rot(4, rTh, ah, om, 4, null) &&
+			packImu7Rot(5, lSh, ah, om, 5, null) &&
+			packImu7Rot(6, rSh, ah, om, 6, null)
 		if (!allSlotsValid) {
 			isActive = false
 			latestDeltasRad.fill(0f)
 			return
 		}
-		IkMath.quatToMat3(qHead, curRh, 0)
 
 		val t0 = System.nanoTime()
 		val dtS = if (lastUpdateNs == 0L) {
@@ -569,37 +366,50 @@ class AnalyticalSmoothSpine(
 			skel.waistBone.length +
 			skel.hipBone.length
 		val legLen = skel.leftUpperLegBone.length + skel.leftLowerLegBone.length
-		expectedBodyHeightM = if (legLen > 0.2f) {
+		val expectedBodyHeightM = if (legLen > 0.2f) {
 			(spineLen + legLen + 0.02f).coerceIn(1.10f, 2.20f)
 		} else {
 			((spineLen / 0.66f) * 1.60f).coerceIn(1.10f, 2.20f)
 		}
-		val ps = postureStateProvider?.invoke()
-		cachedAhOffHead = if (ps != null && ps.stepSeq > 0L) ps.hmdOffHead else (ah?.isHmdOffHeadLatest() == true)
 
 		val fallbackStandY = ah?.lastSnapshot?.standingHmdY?.toFloat() ?: 0f
-		val wC = stepGateAndDamper(
-			ph.x,
-			ph.y,
-			ph.z,
-			dtS,
-			applyDamper = true,
-			applySmooth = true,
-			fallbackStandY = fallbackStandY,
-		)
+		val wC = stepGateAndDamper(headPosition[1], dtS, applyDamper = true, applySmooth = true, fallbackStandY, expectedBodyHeightM)
 
-		// Idle fast-exit (< 2 us/tick): zero interference, zero bone writes, 0.000000 mm stretch!
+		// Idle fast-exit: zero bone writes so HumanSkeleton skips redundant Pass-2 constraint walk
 		if (wSm < 1e-6) {
 			latestDeltasRad.fill(0f)
 			lastStepMs = (System.nanoTime() - t0) * 1e-6
 			isActive = true
-			if (!loggedActive) {
-				loggedActive = true
-				LogManager.info("[AnalyticalSmoothSpine] Active (3D M2c Cosserat + FloorDamper, 0.000 mm bone stretch, zero weights)")
-			}
+			logActiveOnce()
 			return
 		}
 
+		if (!applySolvedSpineToSkeleton(
+				skel = skel,
+				wC = wC,
+				hasSeparateWaist = waist != null,
+				hasDedicatedNeck = skel.neckTracker != null,
+				hasDedicatedUpperChest = skel.upperChestTracker != null && skel.chestTracker != null,
+			)
+		) {
+			isActive = false
+			latestDeltasRad.fill(0f)
+			return
+		}
+
+		didModifyBonesLastTick = true
+		lastStepMs = (System.nanoTime() - t0) * 1e-6
+		isActive = true
+		logActiveOnce()
+	}
+
+	private fun applySolvedSpineToSkeleton(
+		skel: HumanSkeleton,
+		wC: Double,
+		hasSeparateWaist: Boolean,
+		hasDedicatedNeck: Boolean,
+		hasDedicatedUpperChest: Boolean,
+	): Boolean {
 		boneLen5[0] = max(skel.neckBone.length.toDouble(), 1e-4)
 		boneLen5[1] = max(skel.upperChestBone.length.toDouble(), 1e-4)
 		boneLen5[2] = max(skel.chestBone.length.toDouble(), 1e-4)
@@ -622,64 +432,19 @@ class AnalyticalSmoothSpine(
 		val qWaX = spineBaseQuats12[9]
 		val qWaY = spineBaseQuats12[10]
 		val qWaZ = spineBaseQuats12[11]
-		if (!isFiniteNonZeroQuat(qNeckBase) ||
+		if (!IkMath.isFiniteNonZeroQuat(qNeckBase) ||
 			!isFiniteNonZeroQuat4(qUchW, qUchX, qUchY, qUchZ) ||
 			!isFiniteNonZeroQuat4(qChW, qChX, qChY, qChZ) ||
 			!isFiniteNonZeroQuat4(qWaW, qWaX, qWaY, qWaZ)
 		) {
-			isActive = false
-			latestDeltasRad.fill(0f)
-			return
+			return false
 		}
 
-		val qWakw: Double
-		val qWakx: Double
-		val qWaky: Double
-		val qWakz: Double
-		if (hasSeparateWaist) {
-			normQuat(
-				qWaW,
-				qWaX,
-				qWaY,
-				qWaZ,
-				qWaKnotScratch4,
-				0,
-			)
-			qWakw = qWaKnotScratch4[0]
-			qWakx = qWaKnotScratch4[1]
-			qWaky = qWaKnotScratch4[2]
-			qWakz = qWaKnotScratch4[3]
-		} else {
-			// 6T (HIP + CHEST, no WAIST): synthesize lumbar knot from slerp(CHEST, HIP, 0.06 + 0.35 * wC)
-			slerpQuats(
-				qChYawScratch4[0], qChYawScratch4[1], qChYawScratch4[2], qChYawScratch4[3],
-				qHpYawScratch4[0], qHpYawScratch4[1], qHpYawScratch4[2], qHpYawScratch4[3],
-				0.06 + 0.35 * wC,
-				qWaKnotScratch4,
-				0,
-			)
-			qWakw = qWaKnotScratch4[0]
-			qWakx = qWaKnotScratch4[1]
-			qWaky = qWaKnotScratch4[2]
-			qWakz = qWaKnotScratch4[3]
-		}
-
-		solveM2cTangents(wC, qWakw, qWakx, qWaky, qWakz)
-
-		val hasDedicatedNeck = (neckLive != null)
-		val hasDedicatedUpperChest = (upperChestLive != null && chestLive != null)
+		resolveWaistKnot(hasSeparateWaist, wC, qWaW, qWaX, qWaY, qWaZ)
+		solveM2cTangents(wC, qWaKnotScratch4[0], qWaKnotScratch4[1], qWaKnotScratch4[2], qWaKnotScratch4[3])
 
 		if (!hasDedicatedNeck) {
-			solveBoneTargetAndDelta(
-				qNeckBase.w.toDouble(), qNeckBase.x.toDouble(), qNeckBase.y.toDouble(), qNeckBase.z.toDouble(),
-				qNeckBase.w.toDouble(), qNeckBase.x.toDouble(), qNeckBase.y.toDouble(), qNeckBase.z.toDouble(),
-				uBlended[0], uBlended[1], uBlended[2],
-				wSm,
-				lastSolvedQuats,
-				0,
-				latestDeltasRad,
-				0,
-			)
+			solveBoneSlot(0, qNeckBase.w.toDouble(), qNeckBase.x.toDouble(), qNeckBase.y.toDouble(), qNeckBase.z.toDouble())
 			setBoneRawFromBuf(skel.neckBone, lastSolvedQuats, 0)
 		} else {
 			latestDeltasRad[0] = 0f
@@ -688,16 +453,7 @@ class AnalyticalSmoothSpine(
 		}
 
 		if (!hasDedicatedUpperChest) {
-			solveBoneTargetAndDelta(
-				qUchW, qUchX, qUchY, qUchZ,
-				qUchW, qUchX, qUchY, qUchZ,
-				uBlended[3], uBlended[4], uBlended[5],
-				wSm,
-				lastSolvedQuats,
-				4,
-				latestDeltasRad,
-				3,
-			)
+			solveBoneSlot(1, qUchW, qUchX, qUchY, qUchZ)
 			setBoneRawFromBuf(skel.upperChestBone, lastSolvedQuats, 4)
 			skel.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)
 		} else {
@@ -708,16 +464,7 @@ class AnalyticalSmoothSpine(
 			latestDeltasRad[5] = 0f
 		}
 
-		solveBoneTargetAndDelta(
-			qChW, qChX, qChY, qChZ,
-			qChW, qChX, qChY, qChZ,
-			uBlended[6], uBlended[7], uBlended[8],
-			wSm,
-			lastSolvedQuats,
-			8,
-			latestDeltasRad,
-			6,
-		)
+		solveBoneSlot(2, qChW, qChX, qChY, qChZ)
 		val qChestSolved = Quaternion(
 			lastSolvedQuats[8].toFloat(),
 			lastSolvedQuats[9].toFloat(),
@@ -727,8 +474,7 @@ class AnalyticalSmoothSpine(
 		skel.chestBone.setRotationRaw(qChestSolved)
 
 		if (!hasDedicatedUpperChest) {
-			// Apply solved chest world orientation via Bone.setRotation() so chestTrackerBone.rotationOffset
-			// (non-identity when SKELETON_OFFSET != 0 or CHEST_OFFSET < -CHEST) is preserved cleanly.
+			// Preserve chestTrackerBone.rotationOffset (non-identity when SKELETON_OFFSET != 0 or CHEST_OFFSET < -CHEST)
 			val chOff = skel.chestBone.rotationOffset
 			val qChestWorld = if (chOff.w == 1f && chOff.x == 0f && chOff.y == 0f && chOff.z == 0f) {
 				qChestSolved
@@ -738,38 +484,24 @@ class AnalyticalSmoothSpine(
 			skel.chestTrackerBone.setRotation(qChestWorld)
 		}
 
-		solveBoneTargetAndDelta(
+		solveBoneSlot(
+			3,
 			qWaW, qWaX, qWaY, qWaZ,
-			qWakw, qWakx, qWaky, qWakz,
-			uBlended[9], uBlended[10], uBlended[11],
-			wSm,
-			lastSolvedQuats,
-			12,
-			latestDeltasRad,
-			9,
+			qWaKnotScratch4[0], qWaKnotScratch4[1], qWaKnotScratch4[2], qWaKnotScratch4[3],
 		)
 		setBoneRawFromBuf(skel.waistBone, lastSolvedQuats, 12)
 		skel.restorePreConstraintLowerBodyRotations()
-
-		// Re-propagate exact rigid FK from headBone root
 		skel.headBone.update()
-		didModifyBonesLastTick = true
-		lastStepMs = (System.nanoTime() - t0) * 1e-6
-		isActive = true
-		if (!loggedActive) {
-			loggedActive = true
-			LogManager.info("[AnalyticalSmoothSpine] Active (3D M2c Cosserat + FloorDamper, 0.000 mm bone stretch, zero weights)")
-		}
+		return true
 	}
 
 	private fun stepGateAndDamper(
-		phx: Float,
 		phy: Float,
-		phz: Float,
 		dtS: Double,
 		applyDamper: Boolean,
 		applySmooth: Boolean,
 		fallbackStandY: Float,
+		expectedBodyHeightM: Float,
 	): Double {
 		val uHdX = curRh[1]
 		val uHdY = curRh[4]
@@ -784,18 +516,19 @@ class AnalyticalSmoothSpine(
 		val invHdH = 1.0 / max(hypot(uHdX, uHdZ), 1e-12)
 		val invChH = 1.0 / max(hypot(uChX, uChZ), 1e-12)
 		val sameDir = (uHdX * invHdH) * (uChX * invChH) + (uHdZ * invHdH) * (uChZ * invChH)
-		val cInd = (uChY - uHdY) * smoothstep((sameDir + 0.1) / 0.5)
-		val wC = smoothstep((cInd - 0.03) / 0.12)
+		val cInd = (uChY - uHdY) * PostureAndStandingState.smoothstep((sameDir + 0.1) / 0.5)
+		val wC = PostureAndStandingState.smoothstep((cInd - 0.03) / 0.12)
 
 		val rawD = if (applyDamper) {
-			stepFloorDamper(phx, phy, phz, curRh, curRsl, dtS, fallbackStandY).toDouble()
+			stepFloorDamper(phy, dtS, fallbackStandY, expectedBodyHeightM).toDouble()
 		} else {
 			1.0
 		}
 
 		// Shin-aware anti-lying guard: suppresses horizontal/angled floor lies and kneeling
 		val shUp = 0.5 * (curRsl[5 * 9 + 4] + curRsl[6 * 9 + 4])
-		val gNotLying = smoothstep((uHpY - 0.35) / 0.22) * smoothstep((shUp - 0.30) / 0.35)
+		val gNotLying = PostureAndStandingState.smoothstep((uHpY - 0.35) / 0.22) *
+			PostureAndStandingState.smoothstep((shUp - 0.30) / 0.35)
 
 		var gAct = 0.0
 		var tiltChDeg = 0.0
@@ -809,21 +542,26 @@ class AnalyticalSmoothSpine(
 			val angHdChDeg = acos(dotHdCh) * RAD_TO_DEG
 
 			val thUp = 0.5 * (curRsl[3 * 9 + 4] + curRsl[4 * 9 + 4])
-			val standLeg = smoothstep((thUp - 0.65) / 0.20)
-			val chairSuppress = 1.0 - (1.0 - standLeg) * (1.0 - smoothstep((tiltChDeg - 45.0) / 18.0))
+			val standLeg = PostureAndStandingState.smoothstep((thUp - 0.65) / 0.20)
+			val chairSuppress = 1.0 - (1.0 - standLeg) * (1.0 - PostureAndStandingState.smoothstep((tiltChDeg - 45.0) / 18.0))
 
 			val effTilt = tiltChDeg + 0.35 * wC * max(tiltHdDeg - tiltChDeg, 0.0)
-			val gTilt = smoothstep((effTilt - 20.0) / 14.0)
-			val gBend = smoothstep(((angChHpDeg + 0.45 * angHdChDeg) - 18.0) / 22.0)
-			val gHiprot = standLeg * smoothstep((tiltHpDeg - 12.0) / 16.0) * smoothstep((angChHpDeg - 12.0) / 14.0)
+			val gTilt = PostureAndStandingState.smoothstep((effTilt - 20.0) / 14.0)
+			val gBend = PostureAndStandingState.smoothstep(((angChHpDeg + 0.45 * angHdChDeg) - 18.0) / 22.0)
+			val gHiprot = standLeg *
+				PostureAndStandingState.smoothstep((tiltHpDeg - 12.0) / 16.0) *
+				PostureAndStandingState.smoothstep((angChHpDeg - 12.0) / 14.0)
 			gAct = gNotLying * chairSuppress * max(gTilt * gBend, gHiprot)
 		}
 
 		// Knee-bend tucked-crouch damper (evaluated only when gAct > 0 for idle fast-exit)
 		val wEff = if (gAct > 0.0) {
 			val gains = if (applyDamper) {
-				val deepFold = smoothstep((tiltChDeg - 76.0) / 16.0)
-				val crouchDamp = 1.0 - 0.75 * smoothstep((0.68 - lastMeanCosKnee) / 0.30) * (1.0 - deepFold)
+				val deepFold = PostureAndStandingState.smoothstep((tiltChDeg - 76.0) / 16.0)
+				val crouchDamp = 1.0 -
+					0.75 *
+					PostureAndStandingState.smoothstep((0.68 - postureState.meanCosKnee) / 0.30) *
+					(1.0 - deepFold)
 				min(rawD + (1.0 - rawD) * deepFold, crouchDamp)
 			} else {
 				1.0
@@ -842,13 +580,20 @@ class AnalyticalSmoothSpine(
 		return wC
 	}
 
-	private fun solveM2cTangents(
-		wC: Double,
-		qWakw: Double,
-		qWakx: Double,
-		qWaky: Double,
-		qWakz: Double,
-	) {
+	private fun stepFloorDamper(phy: Float, dtS: Double, fallbackStandY: Float, expectedBodyHeightM: Float): Float {
+		val meanCosKnee = postureState.meanCosKnee
+		val refStandY = if (postureState.yStandValid) postureState.yStandM.toFloat() else fallbackStandY
+		val hasRefStandY = postureState.yStandValid || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
+		val floorDropThresh = (0.305f * expectedBodyHeightM).coerceIn(0.42f, 0.58f)
+		val deepFloorPose = hasRefStandY && (refStandY - phy) > floorDropThresh && meanCosKnee < 0.72
+		val targetGain = if (deepFloorPose) 0.25f else 1.0f
+		val tau = if (targetGain < floorTransitionGain) 0.15 else 0.55
+		val gAlpha = (1.0 - exp(-(dtS / tau))).toFloat().coerceIn(0.005f, 1.0f)
+		floorTransitionGain += gAlpha * (targetGain - floorTransitionGain)
+		return floorTransitionGain
+	}
+
+	private fun solveM2cTangents(wC: Double, qWakw: Double, qWakx: Double, qWaky: Double, qWakz: Double) {
 		val invHd = 1.0 / max(sqrt(curRh[1] * curRh[1] + curRh[4] * curRh[4] + curRh[7] * curRh[7]), 1e-12)
 		val invCh = 1.0 / max(sqrt(curRsl[19] * curRsl[19] + curRsl[22] * curRsl[22] + curRsl[25] * curRsl[25]), 1e-12)
 		val invHp = 1.0 / max(sqrt(curRsl[1] * curRsl[1] + curRsl[4] * curRsl[4] + curRsl[7] * curRsl[7]), 1e-12)
@@ -1076,6 +821,30 @@ class AnalyticalSmoothSpine(
 		arr12[childOff + 2] = oz * invO
 	}
 
+	private fun solveBoneSlot(
+		boneIdx: Int,
+		qw0: Double,
+		qx0: Double,
+		qy0: Double,
+		qz0: Double,
+		qwKnot: Double = qw0,
+		qxKnot: Double = qx0,
+		qyKnot: Double = qy0,
+		qzKnot: Double = qz0,
+	) {
+		val uOff = boneIdx * 3
+		solveBoneTargetAndDelta(
+			qw0, qx0, qy0, qz0,
+			qwKnot, qxKnot, qyKnot, qzKnot,
+			uBlended[uOff], uBlended[uOff + 1], uBlended[uOff + 2],
+			wSm,
+			lastSolvedQuats,
+			boneIdx * 4,
+			latestDeltasRad,
+			uOff,
+		)
+	}
+
 	private fun solveBoneTargetAndDelta(
 		qw0: Double,
 		qx0: Double,
@@ -1094,7 +863,6 @@ class AnalyticalSmoothSpine(
 		outDelta: FloatArray?,
 		outDOff: Int,
 	) {
-		// Unit +Y column of qKnot
 		val ax = 2.0 * (qxKnot * qyKnot - qzKnot * qwKnot)
 		val ay = 1.0 - 2.0 * (qxKnot * qxKnot + qzKnot * qzKnot)
 		val az = 2.0 * (qyKnot * qzKnot + qxKnot * qwKnot)
@@ -1215,14 +983,7 @@ class AnalyticalSmoothSpine(
 		out[outOff + 3] = oz * invO
 	}
 
-	private fun normQuat(
-		w: Double,
-		x: Double,
-		y: Double,
-		z: Double,
-		out: DoubleArray,
-		outOff: Int,
-	): Boolean {
+	private fun normQuat(w: Double, x: Double, y: Double, z: Double, out: DoubleArray, outOff: Int): Boolean {
 		val n = sqrt(w * w + x * x + y * y + z * z)
 		if (!n.isFinite() || n <= 1e-12) {
 			out[outOff] = 1.0
@@ -1237,18 +998,6 @@ class AnalyticalSmoothSpine(
 		out[outOff + 2] = y * inv
 		out[outOff + 3] = z * inv
 		return true
-	}
-
-	private fun isFiniteNonZeroQuat(q: Quaternion): Boolean = isFiniteNonZeroQuat4(
-		q.w.toDouble(),
-		q.x.toDouble(),
-		q.y.toDouble(),
-		q.z.toDouble(),
-	)
-
-	private fun isFiniteNonZeroQuat4(w: Double, x: Double, y: Double, z: Double): Boolean {
-		val n2 = w * w + x * x + y * y + z * z
-		return n2.isFinite() && n2 > 1e-24
 	}
 
 	private fun storeQuat16(off: Int, w: Double, x: Double, y: Double, z: Double) {
@@ -1269,230 +1018,45 @@ class AnalyticalSmoothSpine(
 		)
 	}
 
-	private fun stepFloorDamper(
-		phx: Float,
-		phy: Float,
-		phz: Float,
-		rHmd: DoubleArray,
-		rSl: DoubleArray,
-		dtS: Double,
-		fallbackStandY: Float,
-	): Float {
-		clockS += dtS
-		damperClockS += dtS.toFloat()
-
-		val sp = postureStateProvider?.invoke()
-		val meanCosKnee: Double
-		val refStandY: Float
-		val hasRefStandY: Boolean
-		if (sp != null && sp.stepSeq > 0L) {
-			meanCosKnee = sp.meanCosKnee
-			lastMeanCosKnee = meanCosKnee
-			standingHmdY = sp.yStandM.toFloat()
-			standingHmdYSamples = sp.yStandSamples
-			refStandY = if (sp.yStandValid) sp.yStandM.toFloat() else fallbackStandY
-			hasRefStandY = sp.yStandValid || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
-		} else {
-			if (!hasHmdMotionAnchor) {
-				hmdAnchorPos[0] = phx
-				hmdAnchorPos[1] = phy
-				hmdAnchorPos[2] = phz
-				System.arraycopy(rHmd, 0, hmdAnchorR, 0, 9)
-				hmdAnchorTimeS = clockS
-				hasHmdMotionAnchor = true
-				hmdSpeedLatest = 0f
-				hmdAngSpeedLatest = 0f
-			} else {
-				val dtAnchor = (clockS - hmdAnchorTimeS).toFloat()
-				if (dtAnchor >= 0.18f) {
-					val dx = phx - hmdAnchorPos[0]
-					val dy = phy - hmdAnchorPos[1]
-					val dz = phz - hmdAnchorPos[2]
-					hmdSpeedLatest = sqrt(dx * dx + dy * dy + dz * dz) / dtAnchor
-					var tr = 0.0
-					for (m in 0 until 9) tr += hmdAnchorR[m] * rHmd[m]
-					val angRad = acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)).toFloat()
-					hmdAngSpeedLatest = angRad / dtAnchor
-					hmdAnchorPos[0] = phx
-					hmdAnchorPos[1] = phy
-					hmdAnchorPos[2] = phz
-					System.arraycopy(rHmd, 0, hmdAnchorR, 0, 9)
-					hmdAnchorTimeS = clockS
-				}
-			}
-
-			val rHipY = rSl[0 * 9 + 4]
-			val rChY = rSl[2 * 9 + 4]
-			val rLthY = rSl[3 * 9 + 4]
-			val rRthY = rSl[4 * 9 + 4]
-			val cosKneeL =
-				rSl[3 * 9 + 1] *
-					rSl[5 * 9 + 1] +
-					rSl[3 * 9 + 4] *
-					rSl[5 * 9 + 4] +
-					rSl[3 * 9 + 7] *
-					rSl[5 * 9 + 7]
-			val cosKneeR =
-				rSl[4 * 9 + 1] *
-					rSl[6 * 9 + 1] +
-					rSl[4 * 9 + 4] *
-					rSl[6 * 9 + 4] +
-					rSl[4 * 9 + 7] *
-					rSl[6 * 9 + 7]
-			meanCosKnee = 0.5 * (cosKneeL + cosKneeR)
-			lastMeanCosKnee = meanCosKnee
-			val hmdMoving = (hmdSpeedLatest > 0.015f) || (hmdAngSpeedLatest > 0.04f)
-			if (hmdMoving) {
-				lastHmdMoveClockS = damperClockS
-			}
-			val hmdMovingRecently = (damperClockS - lastHmdMoveClockS) <= 0.60f
-
-			val phyOk = phy.isFinite() && (phx * phx + phy * phy + phz * phz > 1e-6f)
-			if (phyOk && (phy > 0.25f || hmdMoving) && rChY > 0.90 && rHipY > 0.90 && rLthY > 0.90 && rRthY > 0.90 && meanCosKnee > 0.85) {
-				if (standingHmdYSamples < 40) {
-					if (standingHmdYSamples < 5 || (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM)) {
-						standingHmdY = if (standingHmdYSamples == 0) phy else 0.9f * standingHmdY + 0.1f * phy
-						standingHmdYSamples++
-					}
-				} else if (hmdMoving && !cachedAhOffHead && phy >= standingHmdY - 0.12f * expectedBodyHeightM) {
-					val yAlpha = (1.0 - exp(-(dtS / 4.0))).toFloat().coerceIn(0.0005f, 0.02f)
-					standingHmdY += yAlpha * (phy - standingHmdY)
-				}
-			}
-
-			// Sustained step-shift re-anchor (mid-session playspace floor jump)
-			if (standingHmdYSamples >= 5 && abs(phy - standingHmdY) > 0.12f * expectedBodyHeightM) {
-				val rLshY = rSl[5 * 9 + 4]
-				val rRshY = rSl[6 * 9 + 4]
-				val strictUpright = rChY > 0.88 &&
-					rHipY > 0.88 &&
-					rLthY > 0.85 &&
-					rRthY > 0.85 &&
-					rLshY > 0.78 &&
-					rRshY > 0.78 &&
-					meanCosKnee > 0.80
-				val veryUpright = rChY > 0.90 &&
-					rHipY > 0.90 &&
-					rLthY > 0.90 &&
-					rRthY > 0.90 &&
-					rLshY > 0.85 &&
-					rRshY > 0.85 &&
-					meanCosKnee > 0.85
-				if (!strictUpright || cachedAhOffHead || !phyOk) {
-					yStepDwellS = 0f
-					yStepFrozenS = 0f
-					yStepSumY = 0f
-					yStepCount = 0
-				} else if (!hmdMovingRecently) {
-					yStepFrozenS += dtS.toFloat()
-					if (yStepFrozenS > 1.0f) {
-						yStepDwellS = 0f
-						yStepFrozenS = 0f
-						yStepSumY = 0f
-						yStepCount = 0
-					}
-				} else {
-					yStepFrozenS = 0f
-					if (veryUpright) {
-						if (yStepCount > 0) {
-							val yStepMean = yStepSumY / yStepCount
-							if (abs(phy - yStepMean) <= 0.12f) {
-								yStepSumY += phy
-								yStepCount++
-								yStepDwellS += dtS.toFloat()
-							} else {
-								yStepSumY = phy
-								yStepCount = 1
-								yStepDwellS = dtS.toFloat()
-							}
-						} else {
-							yStepSumY = phy
-							yStepCount = 1
-							yStepDwellS = dtS.toFloat()
-						}
-						if (yStepDwellS >= 2.5f && yStepCount > 0) {
-							standingHmdY = yStepSumY / yStepCount
-							standingHmdYSamples = max(standingHmdYSamples, 40)
-							yStepDwellS = 0f
-							yStepFrozenS = 0f
-							yStepSumY = 0f
-							yStepCount = 0
-						}
-					}
-				}
-			} else {
-				yStepDwellS = 0f
-				yStepFrozenS = 0f
-				yStepSumY = 0f
-				yStepCount = 0
-			}
-
-			refStandY = if (standingHmdYSamples >= 5) standingHmdY else fallbackStandY
-			hasRefStandY = (standingHmdYSamples >= 5) || (fallbackStandY.isFinite() && fallbackStandY > 0.25f)
-		}
-		val floorDropThresh = (0.305f * expectedBodyHeightM).coerceIn(0.42f, 0.58f)
-		val deepFloorPose = hasRefStandY && (refStandY - phy) > floorDropThresh && meanCosKnee < 0.72f
-		val targetGain = if (deepFloorPose) 0.25f else 1.0f
-		val tau = if (targetGain < floorTransitionGain) 0.15 else 0.55
-		val gAlpha = (1.0 - exp(-(dtS / tau))).toFloat().coerceIn(0.005f, 1.0f)
-		floorTransitionGain += gAlpha * (targetGain - floorTransitionGain)
-		return floorTransitionGain
-	}
-
 	private fun packImu7Rot(
 		idx: Int,
 		tracker: Tracker,
-		ah: AutoHeadingRecovery?,
+		ah: HeadingActuator?,
 		om: OnlineMountingEstimator?,
 		yawSlot: Int,
-		pg: HighDisturbanceTrackerFilter?,
-		guardSlot: Int,
 		outQuat4: DoubleArray?,
 	): Boolean {
-		if (pg != null && pg.isSlotDamped(guardSlot)) {
-			val qDamped = pg.getEffectiveSlotQuat(guardSlot)
-			if (!isFiniteNonZeroQuat(qDamped)) return false
-			IkMath.quatToMat3(qDamped, curRsl, idx * 9)
-			if (outQuat4 != null) {
-				if (!normQuat(qDamped.w.toDouble(), qDamped.x.toDouble(), qDamped.y.toDouble(), qDamped.z.toDouble(), outQuat4, 0)) {
-					return false
-				}
-			}
-			return true
-		}
-		val ahYaw = ah?.getAppliedYawRad(yawSlot) ?: 0f
+		val ahYaw = ah?.getAppliedYawRad(yawSlot)?.toFloat() ?: 0f
 		val omYaw = if (om != null && yawSlot in 0 until OnlineMountingEstimator.NUM_SLOTS) {
 			om.getYawCompRad(yawSlot)
 		} else {
 			0f
 		}
-		val yawRad = ahYaw + omYaw
-		val qBase = tracker.getRotation()
-		if (!yawRad.isFinite() || !isFiniteNonZeroQuat(qBase)) return false
-		if (yawRad != 0f) {
-			val half = 0.5 * yawRad
-			val cw = cos(half).toFloat()
-			val sy = sin(half).toFloat()
-			val qw = cw * qBase.w - sy * qBase.y
-			val qx = cw * qBase.x + sy * qBase.z
-			val qy = cw * qBase.y + sy * qBase.w
-			val qz = cw * qBase.z - sy * qBase.x
-			val n2 = qw.toDouble() * qw + qx.toDouble() * qx + qy.toDouble() * qy + qz.toDouble() * qz
-			if (!n2.isFinite() || n2 <= 1e-24) return false
-			IkMath.quatToMat3(qx.toDouble(), qy.toDouble(), qz.toDouble(), qw.toDouble(), curRsl, idx * 9)
-			if (outQuat4 != null) {
-				if (!normQuat(qw.toDouble(), qx.toDouble(), qy.toDouble(), qz.toDouble(), outQuat4, 0)) {
-					return false
-				}
-			}
-		} else {
-			IkMath.quatToMat3(qBase, curRsl, idx * 9)
-			if (outQuat4 != null) {
-				if (!normQuat(qBase.w.toDouble(), qBase.x.toDouble(), qBase.y.toDouble(), qBase.z.toDouble(), outQuat4, 0)) {
-					return false
-				}
-			}
-		}
+		return packDisplayRotation(tracker, curRsl, idx * 9, ahYaw + omYaw, outQuat4)
+	}
+
+	// The display includes the user's filtering and reset smoothing. The
+	// unfiltered physics bus cannot substitute for these FK rotations.
+	private fun packDisplayRotation(
+		tracker: Tracker,
+		matrix: DoubleArray,
+		offset: Int,
+		yawRad: Float,
+		outQuat4: DoubleArray?,
+	): Boolean {
+		if (!yawRad.isFinite()) return false
+		val q = displayRotation
+		tracker.writeRotationXyzw(q, 0)
+		val half = 0.5 * yawRad
+		val cw = cos(half).toFloat()
+		val sy = sin(half).toFloat()
+		val w = (cw * q[3] - sy * q[1]).toDouble()
+		val x = (cw * q[0] + sy * q[2]).toDouble()
+		val y = (cw * q[1] + sy * q[3]).toDouble()
+		val z = (cw * q[2] - sy * q[0]).toDouble()
+		if (!isFiniteNonZeroQuat4(w, x, y, z)) return false
+		IkMath.quatToMat3(x, y, z, w, matrix, offset)
+		if (outQuat4 != null) return normQuat(w, x, y, z, outQuat4, 0)
 		return true
 	}
 }

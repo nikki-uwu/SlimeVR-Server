@@ -3,11 +3,14 @@ package dev.slimevr.unit
 import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.DspFilters
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.SeatedLyingDriftEstimator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
@@ -101,48 +104,20 @@ class SeatedLyingDriftEstimatorTest {
 			return axisAngleQuat(cx, cy, cz, acos(dot))
 		}
 
-		private fun axisAngleMat3(ax: Double, ay: Double, az: Double, angleRad: Double, out9: DoubleArray) {
+		private fun axisAngleQuatD(ax: Double, ay: Double, az: Double, angleRad: Double): DoubleArray {
 			val norm = sqrt(ax * ax + ay * ay + az * az)
-			if (norm < 1e-12 || abs(angleRad) < 1e-15) {
-				out9[0] = 1.0
-				out9[1] = 0.0
-				out9[2] = 0.0
-				out9[3] = 0.0
-				out9[4] = 1.0
-				out9[5] = 0.0
-				out9[6] = 0.0
-				out9[7] = 0.0
-				out9[8] = 1.0
-				return
-			}
-			val x = ax / norm
-			val y = ay / norm
-			val z = az / norm
-			val c = cos(angleRad)
-			val s = sin(angleRad)
-			val t = 1.0 - c
-			out9[0] = t * x * x + c
-			out9[1] = t * x * y - z * s
-			out9[2] = t * x * z + y * s
-			out9[3] = t * x * y + z * s
-			out9[4] = t * y * y + c
-			out9[5] = t * y * z - x * s
-			out9[6] = t * x * z - y * s
-			out9[7] = t * y * z + x * s
-			out9[8] = t * z * z + c
+			if (norm < 1e-12 || abs(angleRad) < 1e-15) return doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+			val h = 0.5 * angleRad
+			val s = sin(h) / norm
+			return doubleArrayOf(cos(h), ax * s, ay * s, az * s)
 		}
 
-		private fun mulMat3(a: DoubleArray, b: DoubleArray, out: DoubleArray) {
-			for (r in 0 until 3) {
-				val r3 = r * 3
-				val a0 = a[r3]
-				val a1 = a[r3 + 1]
-				val a2 = a[r3 + 2]
-				out[r3] = a0 * b[0] + a1 * b[3] + a2 * b[6]
-				out[r3 + 1] = a0 * b[1] + a1 * b[4] + a2 * b[7]
-				out[r3 + 2] = a0 * b[2] + a1 * b[5] + a2 * b[8]
-			}
-		}
+		private fun mulQuatD(a: DoubleArray, b: DoubleArray): DoubleArray = doubleArrayOf(
+			a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+			a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+			a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+			a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+		)
 
 		private fun dot3(a: DoubleArray, b: DoubleArray): Double = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -230,7 +205,6 @@ class SeatedLyingDriftEstimatorTest {
 					autoHeadingEnabled = true,
 					strapAdaptationEnabled = true,
 					rigidSpineIkEnabled = false,
-					poseDisagreementGuardEnabled = false,
 					onlineMountingEnabled = false,
 				),
 			)
@@ -257,7 +231,7 @@ class SeatedLyingDriftEstimatorTest {
 				rawQw[slot] = q.w.toDouble()
 				IkMath.quatToMat3(q, matTmp, 0)
 				adjUpY[slot] = matTmp[4]
-				adjYawDeg[slot] = SeatedLyingDriftEstimator.verticalYawDegFromMat3(matTmp, 0)
+				adjYawDeg[slot] = IkMath.verticalYawDegFromMat3(matTmp, 0)
 			}
 
 			fun setAllQuat(q: Quaternion) {
@@ -438,13 +412,21 @@ class SeatedLyingDriftEstimatorTest {
 
 	@Test
 	fun test1_PureMathAndFftStftParity() {
-		// 1a. safeSo3LogVec on exact identity and Float32 1-ULP jitter (no 0.40 deg/s spikes)
-		val rA = DoubleArray(9)
-		val rB = DoubleArray(9)
+		// 1a. quatDeltaOmegaDps on exact identity and Float32 1-ULP jitter (no 0.40 deg/s spikes)
 		val outOmega = DoubleArray(3)
 		val qBase = EulerAngles(EulerOrder.YZX, 0.41f, -1.17f, 0.28f).toQuaternion().unit()
-		IkMath.quatToMat3(qBase, rA, 0)
-		SeatedLyingDriftEstimator.safeSo3LogVec(rA, rA, 0.04, outOmega)
+		IkMath.quatDeltaOmegaDps(
+			qBase.w.toDouble(),
+			qBase.x.toDouble(),
+			qBase.y.toDouble(),
+			qBase.z.toDouble(),
+			qBase.w.toDouble(),
+			qBase.x.toDouble(),
+			qBase.y.toDouble(),
+			qBase.z.toDouble(),
+			0.04,
+			outOmega,
+		)
 		assertEquals(0.0, outOmega[0], 1e-12)
 		assertEquals(0.0, outOmega[1], 1e-12)
 		assertEquals(0.0, outOmega[2], 1e-12)
@@ -455,43 +437,60 @@ class SeatedLyingDriftEstimatorTest {
 			Math.nextUp(qBase.y),
 			Math.nextDown(qBase.z),
 		).unit()
-		IkMath.quatToMat3(qJitter, rB, 0)
-		SeatedLyingDriftEstimator.safeSo3LogVec(rB, rA, 0.04, outOmega)
+		IkMath.quatDeltaOmegaDps(
+			qJitter.w.toDouble(),
+			qJitter.x.toDouble(),
+			qJitter.y.toDouble(),
+			qJitter.z.toDouble(),
+			qBase.w.toDouble(),
+			qBase.x.toDouble(),
+			qBase.y.toDouble(),
+			qBase.z.toDouble(),
+			0.04,
+			outOmega,
+		)
 		val jitterMag = sqrt(outOmega[0] * outOmega[0] + outOmega[1] * outOmega[1] + outOmega[2] * outOmega[2])
 		assertTrue(jitterMag < 1e-3, "1-ULP Float32 jitter spiked omega to $jitterMag deg/s (expected < 1e-3)")
 
 		// 1b. Known multi-axis rotation recovery
-		val rPrev = DoubleArray(9)
-		val dR = DoubleArray(9)
-		val rCur = DoubleArray(9)
-		axisAngleMat3(1.0, -2.0, 0.5, 0.73, rPrev)
+		val qPrev = axisAngleQuatD(1.0, -2.0, 0.5, 0.73)
 		val wTrueDps = doubleArrayOf(18.0, -27.5, 11.25)
 		val dtS = 0.04
 		val wNormDps = norm3(wTrueDps)
-		axisAngleMat3(
-			wTrueDps[0],
-			wTrueDps[1],
-			wTrueDps[2],
-			wNormDps * DEG_TO_RAD * dtS,
-			dR,
+		val dqSmall = axisAngleQuatD(wTrueDps[0], wTrueDps[1], wTrueDps[2], wNormDps * DEG_TO_RAD * dtS)
+		val qCur = mulQuatD(dqSmall, qPrev)
+		IkMath.quatDeltaOmegaDps(
+			qCur[0],
+			qCur[1],
+			qCur[2],
+			qCur[3],
+			qPrev[0],
+			qPrev[1],
+			qPrev[2],
+			qPrev[3],
+			dtS,
+			outOmega,
 		)
-		mulMat3(dR, rPrev, rCur)
-		SeatedLyingDriftEstimator.safeSo3LogVec(rCur, rPrev, dtS, outOmega)
 		assertEquals(wTrueDps[0], outOmega[0], 1e-8)
 		assertEquals(wTrueDps[1], outOmega[1], 1e-8)
 		assertEquals(wTrueDps[2], outOmega[2], 1e-8)
 
 		// Larger step multi-axis rotation (dtS = 0.50 s -> 17.5 deg)
 		val dtLarge = 0.50
-		axisAngleMat3(
-			wTrueDps[0],
-			wTrueDps[1],
-			wTrueDps[2],
-			wNormDps * DEG_TO_RAD * dtLarge,
-			dR,
+		val dqLarge = axisAngleQuatD(wTrueDps[0], wTrueDps[1], wTrueDps[2], wNormDps * DEG_TO_RAD * dtLarge)
+		val qCurLarge = mulQuatD(dqLarge, qPrev)
+		IkMath.quatDeltaOmegaDps(
+			qCurLarge[0],
+			qCurLarge[1],
+			qCurLarge[2],
+			qCurLarge[3],
+			qPrev[0],
+			qPrev[1],
+			qPrev[2],
+			qPrev[3],
+			dtLarge,
+			outOmega,
 		)
-		mulMat3(dR, rPrev, rCur)
-		SeatedLyingDriftEstimator.safeSo3LogVec(rCur, rPrev, dtLarge, outOmega)
 		assertEquals(wTrueDps[0], outOmega[0], 1e-8)
 		assertEquals(wTrueDps[1], outOmega[1], 1e-8)
 		assertEquals(wTrueDps[2], outOmega[2], 1e-8)
@@ -510,25 +509,10 @@ class SeatedLyingDriftEstimatorTest {
 			reFft[i] = vRe
 			imFft[i] = vIm
 		}
-		val cosT = DoubleArray(nFft ushr 1) { k -> cos(2.0 * PI * k / nFft) }
-		val sinT = DoubleArray(nFft ushr 1) { k -> -sin(2.0 * PI * k / nFft) }
-		val bitRev = IntArray(nFft)
-		var logN = 0
-		var tmpN = nFft
-		while (tmpN > 1) {
-			logN++
-			tmpN = tmpN ushr 1
-		}
-		for (i in 0 until nFft) {
-			var rev = 0
-			var x = i
-			for (b in 0 until logN) {
-				rev = (rev shl 1) or (x and 1)
-				x = x ushr 1
-			}
-			bitRev[i] = rev
-		}
-		SeatedLyingDriftEstimator.radix2FftInPlace(reFft, imFft, nFft, cosT, sinT, bitRev)
+		val cosT = DoubleArray(nFft ushr 1)
+		val sinT = DoubleArray(nFft ushr 1)
+		DspFilters.initRadix2FftTables(nFft, cosT, sinT)
+		DspFilters.radix2FftInPlace(reFft, imFft, cosT, sinT)
 
 		var maxDftErr = 0.0
 		for (k in 0 until nFft) {
@@ -645,14 +629,23 @@ class SeatedLyingDriftEstimatorTest {
 		var sumWyWz = 0.0
 		var gatedSum = 0.0
 		var gatedCnt = 0
-		val rPrev = DoubleArray(9)
-		val rCur = DoubleArray(9)
 		val om = DoubleArray(3)
 		val nCheck = 500
-		IkMath.quatToMat3(evalAsymmetricPose(0.0), rPrev, 0)
+		var qPrev = evalAsymmetricPose(0.0)
 		for (i in 1..nCheck) {
-			IkMath.quatToMat3(evalAsymmetricPose(i * dt), rCur, 0)
-			SeatedLyingDriftEstimator.safeSo3LogVec(rCur, rPrev, dt, om)
+			val qCur = evalAsymmetricPose(i * dt)
+			IkMath.quatDeltaOmegaDps(
+				qCur.w.toDouble(),
+				qCur.x.toDouble(),
+				qCur.y.toDouble(),
+				qCur.z.toDouble(),
+				qPrev.w.toDouble(),
+				qPrev.x.toDouble(),
+				qPrev.y.toDouble(),
+				qPrev.z.toDouble(),
+				dt,
+				om,
+			)
 			val wyDpm = om[1] * 60.0
 			val wzDps = om[2]
 			val wxz = sqrt(om[0] * om[0] + om[2] * om[2])
@@ -665,7 +658,7 @@ class SeatedLyingDriftEstimatorTest {
 				gatedSum += wyDpm
 				gatedCnt++
 			}
-			System.arraycopy(rCur, 0, rPrev, 0, 9)
+			qPrev = qCur
 		}
 		val meanWy = sumWy / nCheck
 		val meanWz = sumWz / nCheck
@@ -717,14 +710,14 @@ class SeatedLyingDriftEstimatorTest {
 		assertTrue(tel0.blk5AdmittedCount[2] >= 100, "0 dpm breathing blocks=${tel0.blk5AdmittedCount[2]}")
 		assertTrue(abs(tel0.appliedSeatedDeg[2]) < 1.5, "0 dpm collider residual=${tel0.appliedSeatedDeg[2]} deg >= 1.5 deg")
 
-		// 3b. At +4.5 dpm true drift over 10 min (45 deg total drift): B2 always-on varPost retains true
-		// posterior uncertainty during early blocks (~4.10 deg cold-start ramp residual = 90.9% suppression,
-		// matching Python 072b293 to 6e-7 deg and LESSONS_LEARNED Sec 8.1 3.13-4.22 deg; steady-state ~4.36 dpm).
-		val tel45 = runBreathingCollider(4.5)
-		val residual45 = abs(45.0 + tel45.appliedSeatedDeg[2])
-		assertTrue(tel45.blk5AdmittedCount[2] >= 100, "+4.5 dpm breathing blocks=${tel45.blk5AdmittedCount[2]}")
-		assertTrue(residual45 < 4.5, "+4.5 dpm collider residual=$residual45 deg (applied=${tel45.appliedSeatedDeg[2]}) >= 4.5 deg")
-		assertTrue(tel45.estDriftDpm[2] > 4.2, "+4.5 dpm steady-state estDriftDpm=${tel45.estDriftDpm[2]} <= 4.2 dpm")
+		// Exact same breathing motion, opposite drift signs. Neither phase may gain extra weight.
+		for (sign in doubleArrayOf(-1.0, 1.0)) {
+			val tel = runBreathingCollider(sign * 4.5)
+			val residual = abs(sign * 45.0 + tel.appliedSeatedDeg[2])
+			assertTrue(tel.blk5AdmittedCount[2] >= 100)
+			assertTrue(residual < 4.5, "Sign $sign residual $residual deg")
+			assertTrue(sign * tel.estDriftDpm[2] > 4.2, "Sign $sign estimate ${tel.estDriftDpm[2]} dpm")
+		}
 	}
 
 	@Test
@@ -745,10 +738,15 @@ class SeatedLyingDriftEstimatorTest {
 		val qPose3 = fromToQuat(invSqrt3, invSqrt3, invSqrt3, 0.0, 1.0, 0.0) // diagonal (g0+g1+g2)/sqrt(3)
 
 		fun computeGpcb(qPose: Quaternion): DoubleArray {
-			val m = DoubleArray(9)
 			val g = DoubleArray(3)
-			IkMath.quatToMat3((qPose * qMount).unit(), m, 0)
-			SeatedLyingDriftEstimator.computeGpcbFromMat3(m, g)
+			val q = (qPose * qMount).unit()
+			IkMath.computeGpcbFromQuat(
+				q.x.toDouble(),
+				q.y.toDouble(),
+				q.z.toDouble(),
+				q.w.toDouble(),
+				g,
+			)
 			return g
 		}
 
@@ -810,7 +808,7 @@ class SeatedLyingDriftEstimatorTest {
 						svfMaskObs = svfMask,
 						svfNodeInfo = svfInfo,
 						svfChInfo = 400.0,
-						minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+						minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 						dropWaist = false,
 						dropLeftArm = false,
 						dropRightArm = false,
@@ -906,7 +904,7 @@ class SeatedLyingDriftEstimatorTest {
 						svfMaskObs = svfMask,
 						svfNodeInfo = svfInfo,
 						svfChInfo = 500.0,
-						minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+						minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 						dropWaist = false,
 						dropLeftArm = false,
 						dropRightArm = false,
@@ -1015,6 +1013,7 @@ class SeatedLyingDriftEstimatorTest {
 		val (skel, tMap) = makeFullSkeleton()
 		try {
 			val ah = skel.ikHeadingManager.autoHeading
+			val chipEstimator = skel.ikHeadingManager.seatedLyingDrift
 			val strap = skel.ikHeadingManager.trackerPositionEstimator
 			skel.resetTrackersFull("test7")
 
@@ -1060,6 +1059,7 @@ class SeatedLyingDriftEstimatorTest {
 					val aLocal = qBone.inv().sandwich(Vector3(aW[0].toFloat(), aW[1].toFloat(), aW[2].toFloat()))
 					bodyTrackers[k].setRotation(qDrifted)
 					bodyTrackers[k].setAcceleration(aLocal)
+					headTickField.setLong(bodyTrackers[k], nowNs)
 				}
 				headT.position = Vector3(kin.pHmd[0].toFloat(), kin.pHmd[1].toFloat(), kin.pHmd[2].toFloat())
 				headT.setRotation(kin.qHmd)
@@ -1070,49 +1070,58 @@ class SeatedLyingDriftEstimatorTest {
 				rHandT.setRotation(kin.qBones[8])
 			}
 
-			// 1. Train b_pcb via AutoHeadingRecovery during 45 s walking + 60 s quiet standing + 30 s walking (+5.0 dpm on CHEST)
+			val bus = FrontEndSignalBus()
+			val posture = PostureAndStandingState()
+
+			// 1. Train b_pcb via HeadingActuator during 45 s walking + 60 s quiet standing + 30 s walking (+5.0 dpm on CHEST)
 			//    (interleaving quiet standing separates b_pcb from b_walk cleanly!)
 			for (i in 0 until (135 * 25)) {
 				simT += dt
 				nowNs += dtNs
 				val wb = if (i < 45 * 25 || i >= 105 * 25) 1.0 else 0.0
 				pushPoseToTrackers(walkBlend = wb, sitBlend = 0.0, hmdStale = false, driftRate = driftRateStand)
-				strap.updateFromSkeleton(skel, nowNs)
-				ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
 				if ((i + 1) % 88 == 0) {
-					ah.runInferenceCycleOnce()
+					ah.runFastObserverCycleOnce(true)
 				}
 			}
-			assertTrue(ah.isCalLocked(), "AutoHeading must lock baseline in upright phase")
-			assertTrue(ah.getSeatedDriftTelemetry().svfAnchorCount[2] > 0L, "Expected SVF4 anchors on CHEST")
-			assertTrue(abs(ah.seatedLyingDrift.getEstimatedBpcb(2)[1] - 5.0) < 1.2, "CHEST b_pcb.y=${ah.seatedLyingDrift.getEstimatedBpcb(2)[1]}")
+			assertTrue(ah.isCalLocked(), "HeadingActuator must lock baseline in upright phase")
+			assertTrue(chipEstimator.getTelemetry().svfAnchorCount[2] > 0L, "Expected SVF4 anchors on CHEST")
+			assertTrue(abs(chipEstimator.getEstimatedBpcb(2)[1] - 5.0) < 1.2, "CHEST b_pcb.y=${chipEstimator.getEstimatedBpcb(2)[1]}")
 
 			// 2. Sit down so inSeatedMode == true (4 s seated with live HMD to trigger recentPostureHold)
 			for (i in 0 until (4 * 25)) {
 				simT += dt
 				nowNs += dtNs
 				pushPoseToTrackers(walkBlend = 0.0, sitBlend = 1.0, hmdStale = false, driftRate = driftRateStand)
-				strap.updateFromSkeleton(skel, nowNs)
-				ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
 			}
-			assertTrue(ah.getSeatedDriftTelemetry().seatedPostureActive, "Expected seated posture active after sitting down")
+			assertTrue(chipEstimator.getTelemetry().seatedPostureActive, "Expected seated posture active after sitting down")
 
 			// 3. Simulate HMD packet outage (>50 ms stale) + onHmdStabilizing(true) for 30 s
-			val blkBeforeOutage = ah.getSeatedDriftTelemetry().blk5AdmittedCount[2]
-			val svfBeforeOutage = ah.getSeatedDriftTelemetry().svfAnchorCount[2]
+			val blkBeforeOutage = chipEstimator.getTelemetry().blk5AdmittedCount[2]
+			val svfBeforeOutage = chipEstimator.getTelemetry().svfAnchorCount[2]
 			val appliedBeforeOutage = ah.getAppliedYawDeg(2)
 			ah.onHmdStabilizing(true)
 			for (i in 0 until (30 * 25)) {
 				simT += dt
 				nowNs += dtNs
 				pushPoseToTrackers(walkBlend = 0.0, sitBlend = 1.0, hmdStale = true, driftRate = driftRateStand)
-				strap.updateFromSkeleton(skel, nowNs)
-				ah.ingestPreHeadingFromSkeleton(skel, nowNs)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
 				if ((i + 1) % 88 == 0) {
-					ah.runInferenceCycleOnce()
+					ah.runFastObserverCycleOnce(true)
 				}
 			}
-			val telOutage = ah.getSeatedDriftTelemetry()
+			val telOutage = chipEstimator.getTelemetry()
 			assertTrue(
 				telOutage.blk5AdmittedCount[2] > blkBeforeOutage,
 				"blk5 must advance during HMD outage (before=$blkBeforeOutage, after=${telOutage.blk5AdmittedCount[2]})",
@@ -1129,11 +1138,11 @@ class SeatedLyingDriftEstimatorTest {
 
 			// 4. Test onPlayspaceYawShift() -> preserves b_pcb & appliedYawDeg, Schur-marginalizes c_0 (phi_pcb==0, phi_walk==0)
 			ah.onHmdStabilizing(false)
-			val bPcbBeforeShift = ah.seatedLyingDrift.getEstimatedBpcb(2)
+			val bPcbBeforeShift = chipEstimator.getEstimatedBpcb(2)
 			val appliedBeforeShift = ah.getAppliedYawDeg(2)
-			ah.onPlayspaceYawShift()
+			ah.onHmdRecenterShift()
 
-			val bPcbAfterShift = ah.seatedLyingDrift.getEstimatedBpcb(2)
+			val bPcbAfterShift = chipEstimator.getEstimatedBpcb(2)
 			val appliedAfterShift = ah.getAppliedYawDeg(2)
 			assertEquals(appliedBeforeShift, appliedAfterShift, 1e-6, "onPlayspaceYawShift must preserve appliedYawDeg")
 			for (c in 0 until 3) {
@@ -1144,8 +1153,8 @@ class SeatedLyingDriftEstimatorTest {
 			val phiWalkField = SeatedLyingDriftEstimator::class.java.getDeclaredField("phiWalk").apply { isAccessible = true }
 
 			@Suppress("UNCHECKED_CAST")
-			val phiPcbArr = phiPcbField.get(ah.seatedLyingDrift) as Array<DoubleArray>
-			val phiWalkArr = phiWalkField.get(ah.seatedLyingDrift) as DoubleArray
+			val phiPcbArr = phiPcbField.get(chipEstimator) as Array<DoubleArray>
+			val phiWalkArr = phiWalkField.get(chipEstimator) as DoubleArray
 			for (k in 0 until 9) {
 				assertEquals(0.0, phiPcbArr[k][0], 0.0)
 				assertEquals(0.0, phiPcbArr[k][1], 0.0)
@@ -1159,30 +1168,21 @@ class SeatedLyingDriftEstimatorTest {
 				simT += dt
 				nowNs += dtNs
 				pushPoseToTrackers(walkBlend = 1.0, sitBlend = 0.0, hmdStale = false, driftRate = driftRateStand)
-				ah.ingestDirect5HzAnd25Hz(
-					qImu9 = Array(9) { k -> bodyTrackers[k].getRotation() },
-					pHmd = headT.position,
-					qHmd = headT.getRotation(),
-					pLHand = lHandT.position,
-					qLHand = Quaternion.IDENTITY,
-					pRHand = rHandT.position,
-					qRHand = Quaternion.IDENTITY,
-					push5Hz = (i % 5 == 0),
-					push25Hz = true,
-					dtS = dt,
-					aWorld27 = DoubleArray(27) { idx -> kin.aWorld[idx / 3][idx % 3] },
-				)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
 			}
-			val svfBeforePostShift = ah.getSeatedDriftTelemetry().svfAnchorCount[2]
+			val svfBeforePostShift = chipEstimator.getTelemetry().svfAnchorCount[2]
 			val postShiftCor = DoubleArray(9) { k ->
 				if (k == 2) IkMath.wrapDeg(-(driftDeg[2] + playspaceShiftDeg)) else 0.0
 			}
-			ah.seatedLyingDrift.feedSvfAnchors(
+			chipEstimator.feedSvfAnchors(
 				svfCorObsDeg = postShiftCor,
 				svfMaskObs = BooleanArray(9) { it == 2 },
 				svfNodeInfo = DoubleArray(9) { 500.0 },
 				svfChInfo = 500.0,
-				minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+				minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 				dropWaist = false,
 				dropLeftArm = false,
 				dropRightArm = false,
@@ -1191,38 +1191,128 @@ class SeatedLyingDriftEstimatorTest {
 				simT += dt
 				nowNs += dtNs
 				pushPoseToTrackers(walkBlend = 1.0, sitBlend = 0.0, hmdStale = false, driftRate = driftRateStand)
-				ah.ingestDirect5HzAnd25Hz(
-					qImu9 = Array(9) { k -> bodyTrackers[k].getRotation() },
-					pHmd = headT.position,
-					qHmd = headT.getRotation(),
-					pLHand = lHandT.position,
-					qLHand = Quaternion.IDENTITY,
-					pRHand = rHandT.position,
-					qRHand = Quaternion.IDENTITY,
-					push5Hz = (i % 5 == 0),
-					push25Hz = true,
-					dtS = dt,
-					aWorld27 = DoubleArray(27) { idx -> kin.aWorld[idx / 3][idx % 3] },
-				)
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				strap.updateFromSkeleton(skel, nowNs, bus, posture)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
 			}
 			val postShiftCor2 = DoubleArray(9) { k ->
 				if (k == 2) IkMath.wrapDeg(-(driftDeg[2] + playspaceShiftDeg)) else 0.0
 			}
-			ah.seatedLyingDrift.feedSvfAnchors(
+			chipEstimator.feedSvfAnchors(
 				svfCorObsDeg = postShiftCor2,
 				svfMaskObs = BooleanArray(9) { it == 2 },
 				svfNodeInfo = DoubleArray(9) { 500.0 },
 				svfChInfo = 500.0,
-				minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+				minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 				dropWaist = false,
 				dropLeftArm = false,
 				dropRightArm = false,
 			)
-			assertTrue(ah.getSeatedDriftTelemetry().svfAnchorCount[2] > svfBeforePostShift)
+			assertTrue(chipEstimator.getTelemetry().svfAnchorCount[2] > svfBeforePostShift)
 			assertTrue(
-				abs(ah.seatedLyingDrift.getEstimatedBpcb(2)[1] - 5.0) < 1.0,
-				"Post-recenter SVF4 anchors corrupted b_pcb=${ah.seatedLyingDrift.getEstimatedBpcb(2)[1]}",
+				abs(chipEstimator.getEstimatedBpcb(2)[1] - 5.0) < 1.0,
+				"Post-recenter SVF4 anchors corrupted b_pcb=${chipEstimator.getEstimatedBpcb(2)[1]}",
 			)
+		} finally {
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	/** Tier 1, one core, <128 MiB. A single measured arc may cross two grid boundaries. */
+	@Test
+	fun bracketedHitchPreservesFiveSecondBlocksAndSignedRate() {
+		fun run(hitch: Boolean): Double {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val b = StepBuffers()
+			var time = 0.0
+			fun sample(dt: Double) {
+				time += dt
+				val half = 3.0 * DEG_TO_RAD * time / 120.0
+				b.rawQy[2] = sin(half)
+				b.rawQw[2] = cos(half)
+				est.stepTick(
+					dt, false, true, true, true, b.rawQx, b.rawQy, b.rawQz, b.rawQw,
+					b.accNorm, b.fresh, b.adjYawDeg, b.adjUpY, b.curApplied, b.deltaApplied,
+				)
+			}
+			sample(0.005)
+			repeat(124) { sample(0.04) }
+			sample(0.039)
+			assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+			if (hitch) sample(0.042) else repeat(7) { sample(0.006) }
+			assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
+			repeat(123) { sample(0.04) }
+			sample(0.039)
+			assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[2])
+			return est.getEstimatedBpcb(2)[1]
+		}
+		val regular = run(false)
+		assertTrue(regular > 0.0)
+		assertEquals(regular, run(true), 1e-9)
+	}
+
+	/** Tier 1, one core, <128 MiB. Only a gap across every chip restarts the staggered grid. */
+	@Test
+	fun simultaneousReceiptGapRestartsAtNextSeed() {
+		val est = SeatedLyingDriftEstimator()
+		val b = StepBuffers()
+		fun tick(dt: Double) {
+			est.stepTick(
+				dt, false, true, true, true, b.rawQx, b.rawQy, b.rawQz, b.rawQw,
+				b.accNorm, b.fresh, b.adjYawDeg, b.adjUpY, b.curApplied, b.deltaApplied,
+			)
+		}
+		tick(0.005)
+		repeat(150) { tick(0.04) }
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		b.fresh.fill(false)
+		tick(0.055)
+		b.fresh.fill(true)
+		tick(0.005) // New seed, no time credited over the gap.
+		repeat(124) { tick(0.04) }
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		tick(0.04)
+		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[0])
+		// Slot two starts 28 bins ahead. Its first partial block cannot vote.
+		repeat(96) { tick(0.04) }
+		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+		tick(0.04)
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
+	}
+
+	/** Tier 1, one core, <128 MiB. Repeated receipts and true time gaps cannot certify quiet. */
+	@Test
+	fun lateRepeatedChestPacketAndPoseClockBreakDoNotBridgeMissingMotion() {
+		val (skel, trackers) = makeFullSkeleton()
+		try {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val strap = OnlineTrackerPositionEstimator()
+			strap.onMountingOrFullReset(skel)
+			val heading = HeadingActuator(strap, seatedDriftEstimator = est)
+			val bus = FrontEndSignalBus()
+			val posture = PostureAndStandingState()
+			val receipt = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+			var now = 1_000_000_000L
+			fun tick(ms: Long, holdChest: Boolean = false) {
+				now += ms * 1_000_000L
+				for ((role, tracker) in trackers) {
+					if (!holdChest || role != TrackerPosition.CHEST) receipt.setLong(tracker, now)
+				}
+				bus.updateFromSkeleton(skel, now)
+				heading.ingestPreHeadingFromSkeleton(skel, now, bus, posture)
+			}
+			repeat(126) { tick(40) }
+			tick(41, holdChest = true)
+			assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+			assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+			repeat(124) { tick(40) }
+			tick(300)
+			repeat(3) { tick(40) }
+			assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+			repeat(123) { tick(40) }
+			assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[0])
+			assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}
@@ -1318,202 +1408,209 @@ class SeatedLyingDriftEstimatorTest {
 
 	@Test
 	fun test9_PauseTrackingLifecycle() {
-		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		val dt = 0.04
-		val qSitThigh = eulerQuatDeg(-88.0, 0.0, 0.0)
-		val qImu = Array(9) { Quaternion.IDENTITY }
-		val pHmd = Vector3(0f, 1.05f, 0f)
-		val driftDeg = DoubleArray(9)
-
-		// Pre-train +4.5 dpm seated + enter inSeatedMode + run 20 s + 60 ticks into partial block
-		ah.seatedLyingDrift.onFullReset()
-		val initSteps = 60 * 25 + 60
-		for (i in 0 until initSteps) {
-			driftDeg[2] += (4.5 / 60.0) * dt
-			qImu[2] = yawQuat(driftDeg[2])
-			qImu[3] = qSitThigh
-			qImu[4] = qSitThigh
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = pHmd,
-				qHmd = Quaternion.IDENTITY,
-				pLHand = pHmd,
-				qLHand = Quaternion.IDENTITY,
-				pRHand = pHmd,
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0),
-				push25Hz = true,
-				dtS = dt,
-				hmdFresh = false,
+		val (skel, tMap) = makeFullSkeleton()
+		try {
+			val headT = tMap[TrackerPosition.HEAD]!!
+			val bodyTrackers = arrayOf(
+				tMap[TrackerPosition.HIP]!!,
+				tMap[TrackerPosition.WAIST]!!,
+				tMap[TrackerPosition.CHEST]!!,
+				tMap[TrackerPosition.LEFT_UPPER_LEG]!!,
+				tMap[TrackerPosition.RIGHT_UPPER_LEG]!!,
+				tMap[TrackerPosition.LEFT_LOWER_LEG]!!,
+				tMap[TrackerPosition.RIGHT_LOWER_LEG]!!,
+				tMap[TrackerPosition.LEFT_UPPER_ARM]!!,
+				tMap[TrackerPosition.RIGHT_UPPER_ARM]!!,
 			)
-		}
+			val bus = FrontEndSignalBus()
+			val posture = PostureAndStandingState()
+			val otpe = OnlineTrackerPositionEstimator().apply { onMountingOrFullReset() }
+			val chipEstimator = SeatedLyingDriftEstimator()
+			val ah = HeadingActuator(otpe, seatedDriftEstimator = chipEstimator)
+			val dt = 0.04
+			val dtNs = 40_000_000L
+			var nowNs = 1_000_000_000L
+			val qSitThigh = eulerQuatDeg(-88.0, 0.0, 0.0)
+			val pHmd = Vector3(0f, 1.05f, 0f)
+			val driftDeg = DoubleArray(9)
 
-		val blkBeforePause = ah.getSeatedDriftTelemetry().blk5AdmittedCount[2]
-		val vetoBeforePause = ah.getSeatedDriftTelemetry().stftVetoCount[2]
-		val appliedBeforePause = ah.getAppliedYawDeg(2)
-		val seatedAppliedBefore = ah.getSeatedDriftTelemetry().appliedSeatedDeg[2]
-		val thetaPredBeforePause = ah.seatedLyingDrift.getThetaPredDeg(2)
-		val bPcbBeforePause = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		assertTrue(blkBeforePause >= 10L)
-		assertTrue(abs(bPcbBeforePause[1] - 4.5) < 0.8)
+			val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+			fun stepOneSeated(driftRateDpm: Double) {
+				nowNs += dtNs
+				driftDeg[2] += (driftRateDpm / 60.0) * dt
+				headT.position = pHmd
+				headT.setRotation(Quaternion.IDENTITY)
+				lastTickField.setLong(headT, nowNs - 500_000_000L)
+				for (k in 0 until 9) {
+					val q = when (k) {
+						2 -> yawQuat(driftDeg[2])
+						3, 4 -> qSitThigh
+						else -> Quaternion.IDENTITY
+					}
+					bodyTrackers[k].setRotation(q)
+					bodyTrackers[k].setAcceleration(Vector3.NULL)
+					bodyTrackers[k].dataTick()
+					lastTickField.setLong(bodyTrackers[k], nowNs)
+				}
+				bus.updateFromSkeleton(skel, nowNs)
+				posture.updateFromSkeleton(skel, nowNs, bus)
+				ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
+			}
 
-		// Pause tracking mid-sit and feed rotations/drift for 10 s
-		ah.setPausedForTrackingState(true)
-		for (i in 0 until (10 * 25)) {
-			driftDeg[2] += (15.0 / 60.0) * dt
-			qImu[2] = yawQuat(driftDeg[2])
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = pHmd,
-				qHmd = Quaternion.IDENTITY,
-				pLHand = pHmd,
-				qLHand = Quaternion.IDENTITY,
-				pRHand = pHmd,
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0),
-				push25Hz = true,
-				dtS = dt,
-				hmdFresh = false,
+			// Pre-train +4.5 dpm seated + enter inSeatedMode + run 20 s + 60 ticks into partial block
+			chipEstimator.onFullReset()
+			val initSteps = 60 * 25 + 60
+			for (i in 0 until initSteps) stepOneSeated(4.5)
+
+			val blkBeforePause = chipEstimator.getTelemetry().blk5AdmittedCount[2]
+			val vetoBeforePause = chipEstimator.getTelemetry().stftVetoCount[2]
+			val appliedBeforePause = ah.getAppliedYawDeg(2)
+			val seatedAppliedBefore = chipEstimator.getTelemetry().appliedSeatedDeg[2]
+			val thetaPredBeforePause = chipEstimator.getThetaPredDeg(2)
+			val bPcbBeforePause = chipEstimator.getEstimatedBpcb(2)
+			assertTrue(blkBeforePause >= 10L)
+			assertTrue(abs(bPcbBeforePause[1] - 4.5) < 0.8)
+
+			// Pause tracking mid-sit and feed rotations/drift for 10 s
+			ah.onPauseTrackingChanged(true)
+			for (i in 0 until (10 * 25)) stepOneSeated(15.0)
+			ah.runFastObserverCycleOnce(true)
+
+			val telPaused = chipEstimator.getTelemetry()
+			assertEquals(blkBeforePause, telPaused.blk5AdmittedCount[2], "blk5AdmittedCount must freeze while paused")
+			assertEquals(vetoBeforePause, telPaused.stftVetoCount[2], "stftVetoCount must freeze while paused")
+			assertEquals(appliedBeforePause, ah.getAppliedYawDeg(2), 0.0, "appliedYawDeg must freeze while paused")
+			assertEquals(seatedAppliedBefore, telPaused.appliedSeatedDeg[2], 0.0, "appliedSeatedDeg must freeze while paused")
+			assertEquals(thetaPredBeforePause, chipEstimator.getThetaPredDeg(2), 0.0, "thetaPredDeg must freeze while paused")
+
+			// Jump orientation by +25 deg before unpausing -> partial block must reset cleanly without SO(3) spike
+			driftDeg[2] += 25.0
+			ah.onPauseTrackingChanged(false)
+
+			assertEquals(appliedBeforePause, ah.getAppliedYawDeg(2), 0.0)
+			assertEquals(bPcbBeforePause[1], chipEstimator.getEstimatedBpcb(2)[1], 1e-9)
+
+			// Feed 70 ticks (70 + 60 = 130 > 125 if partial block hadn't been cleared!)
+			for (i in 0 until 70) stepOneSeated(4.5)
+			assertEquals(
+				blkBeforePause,
+				chipEstimator.getTelemetry().blk5AdmittedCount[2],
+				"Partial pre-pause block must reset cleanly on unpause",
 			)
+
+			// Discard the first staggered partial block, then admit exactly one complete five seconds.
+			repeat(60) { stepOneSeated(4.5) }
+			assertEquals(blkBeforePause, chipEstimator.getTelemetry().blk5AdmittedCount[2])
+			repeat(100) { stepOneSeated(4.5) }
+			assertEquals(blkBeforePause + 1L, chipEstimator.getTelemetry().blk5AdmittedCount[2])
+			assertEquals(bPcbBeforePause[1], chipEstimator.getEstimatedBpcb(2)[1], 0.15)
+			ah.shutdown()
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
-		ah.runInferenceCycleOnce()
-
-		val telPaused = ah.getSeatedDriftTelemetry()
-		assertEquals(blkBeforePause, telPaused.blk5AdmittedCount[2], "blk5AdmittedCount must freeze while paused")
-		assertEquals(vetoBeforePause, telPaused.stftVetoCount[2], "stftVetoCount must freeze while paused")
-		assertEquals(appliedBeforePause, ah.getAppliedYawDeg(2), 0.0, "appliedYawDeg must freeze while paused")
-		assertEquals(seatedAppliedBefore, telPaused.appliedSeatedDeg[2], 0.0, "appliedSeatedDeg must freeze while paused")
-		assertEquals(thetaPredBeforePause, ah.seatedLyingDrift.getThetaPredDeg(2), 0.0, "thetaPredDeg must freeze while paused")
-
-		// Jump orientation by +25 deg before unpausing -> partial block must reset cleanly without SO(3) spike
-		driftDeg[2] += 25.0
-		qImu[2] = yawQuat(driftDeg[2])
-		ah.onUnpauseTracking()
-
-		assertEquals(appliedBeforePause, ah.getAppliedYawDeg(2), 0.0)
-		assertEquals(bPcbBeforePause[1], ah.seatedLyingDrift.getEstimatedBpcb(2)[1], 1e-9)
-
-		// Feed 70 ticks (70 + 60 = 130 > 125 if partial block hadn't been cleared!)
-		for (i in 0 until 70) {
-			driftDeg[2] += (4.5 / 60.0) * dt
-			qImu[2] = yawQuat(driftDeg[2])
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = pHmd,
-				qHmd = Quaternion.IDENTITY,
-				pLHand = pHmd,
-				qLHand = Quaternion.IDENTITY,
-				pRHand = pHmd,
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0),
-				push25Hz = true,
-				dtS = dt,
-				hmdFresh = false,
-			)
-		}
-		assertEquals(
-			blkBeforePause,
-			ah.getSeatedDriftTelemetry().blk5AdmittedCount[2],
-			"Partial pre-pause block must reset cleanly on unpause",
-		)
-
-		// Feed 60 more ticks (130 post-unpause >= 125) -> block admits cleanly with preserved b_pcb
-		for (i in 0 until 60) {
-			driftDeg[2] += (4.5 / 60.0) * dt
-			qImu[2] = yawQuat(driftDeg[2])
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = qImu,
-				pHmd = pHmd,
-				qHmd = Quaternion.IDENTITY,
-				pLHand = pHmd,
-				qLHand = Quaternion.IDENTITY,
-				pRHand = pHmd,
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0),
-				push25Hz = true,
-				dtS = dt,
-				hmdFresh = false,
-			)
-		}
-		assertEquals(blkBeforePause + 1L, ah.getSeatedDriftTelemetry().blk5AdmittedCount[2])
-		assertEquals(bPcbBeforePause[1], ah.seatedLyingDrift.getEstimatedBpcb(2)[1], 0.15)
 	}
 
 	@Test
 	fun test10_ResetLifecycleYawMountingVsFullReset() {
-		val ah = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		val dt = 0.04
-		val qSitThigh = eulerQuatDeg(-88.0, 0.0, 0.0)
-		val qImu = Array(9) { Quaternion.IDENTITY }
-		val pHmd = Vector3(0f, 1.05f, 0f)
-		var driftDeg = 0.0
+		val (skel, tMap) = makeFullSkeleton()
+		try {
+			val headT = tMap[TrackerPosition.HEAD]!!
+			val bodyTrackers = arrayOf(
+				tMap[TrackerPosition.HIP]!!,
+				tMap[TrackerPosition.WAIST]!!,
+				tMap[TrackerPosition.CHEST]!!,
+				tMap[TrackerPosition.LEFT_UPPER_LEG]!!,
+				tMap[TrackerPosition.RIGHT_UPPER_LEG]!!,
+				tMap[TrackerPosition.LEFT_LOWER_LEG]!!,
+				tMap[TrackerPosition.RIGHT_LOWER_LEG]!!,
+				tMap[TrackerPosition.LEFT_UPPER_ARM]!!,
+				tMap[TrackerPosition.RIGHT_UPPER_ARM]!!,
+			)
+			val bus = FrontEndSignalBus()
+			val posture = PostureAndStandingState()
+			val otpe = OnlineTrackerPositionEstimator().apply { onMountingOrFullReset() }
+			val chipEstimator = SeatedLyingDriftEstimator()
+			val ah = HeadingActuator(otpe, seatedDriftEstimator = chipEstimator)
+			val dt = 0.04
+			val dtNs = 40_000_000L
+			var nowNs = 1_000_000_000L
+			val qSitThigh = eulerQuatDeg(-88.0, 0.0, 0.0)
+			val pHmd = Vector3(0f, 1.05f, 0f)
+			var driftDeg = 0.0
 
-		fun stepSeated(durationS: Double) {
-			val n = (durationS / dt).toInt()
-			for (i in 0 until n) {
-				driftDeg += (4.5 / 60.0) * dt
-				qImu[2] = yawQuat(driftDeg)
-				qImu[3] = qSitThigh
-				qImu[4] = qSitThigh
-				ah.ingestDirect5HzAnd25Hz(
-					qImu9 = qImu,
-					pHmd = pHmd,
-					qHmd = Quaternion.IDENTITY,
-					pLHand = pHmd,
-					qLHand = Quaternion.IDENTITY,
-					pRHand = pHmd,
-					qRHand = Quaternion.IDENTITY,
-					push5Hz = (i % 5 == 0),
-					push25Hz = true,
-					dtS = dt,
-					hmdFresh = false,
-				)
+			val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+			fun stepSeated(durationS: Double) {
+				val n = (durationS / dt).toInt()
+				for (i in 0 until n) {
+					nowNs += dtNs
+					driftDeg += (4.5 / 60.0) * dt
+					headT.position = pHmd
+					headT.setRotation(Quaternion.IDENTITY)
+					lastTickField.setLong(headT, nowNs - 500_000_000L)
+					for (k in 0 until 9) {
+						val q = when (k) {
+							2 -> yawQuat(driftDeg)
+							3, 4 -> qSitThigh
+							else -> Quaternion.IDENTITY
+						}
+						bodyTrackers[k].setRotation(q)
+						bodyTrackers[k].setAcceleration(Vector3.NULL)
+						bodyTrackers[k].dataTick()
+						lastTickField.setLong(bodyTrackers[k], nowNs)
+					}
+					bus.updateFromSkeleton(skel, nowNs)
+					posture.updateFromSkeleton(skel, nowNs, bus)
+					ah.ingestPreHeadingFromSkeleton(skel, nowNs, bus, posture)
+				}
 			}
-		}
 
-		// Train b_pcb ~ +4.5 dpm and accumulate appliedSeatedDeg
-		stepSeated(120.0)
-		val bPcbLearned = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		assertTrue(abs(bPcbLearned[1] - 4.5) < 0.6, "Expected b_pcb ~ +4.5 dpm, got ${bPcbLearned[1]}")
-		assertTrue(ah.getSeatedDriftTelemetry().appliedSeatedDeg[2] < -6.0)
-		assertTrue(ah.getAppliedYawDeg(2) < -6.0)
+			// Train b_pcb ~ +4.5 dpm and accumulate appliedSeatedDeg
+			stepSeated(120.0)
+			val bPcbLearned = chipEstimator.getEstimatedBpcb(2)
+			assertTrue(abs(bPcbLearned[1] - 4.5) < 0.6, "Expected b_pcb ~ +4.5 dpm, got ${bPcbLearned[1]}")
+			assertTrue(chipEstimator.getTelemetry().appliedSeatedDeg[2] < -6.0)
+			assertTrue(ah.getAppliedYawDeg(2) < -6.0)
 
-		// 1. onYawReset zeroes appliedYawDeg, appliedSeatedDeg, thetaPredDeg while preserving b_pcb
-		ah.onYawReset()
-		assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
-		assertEquals(0.0, ah.getSeatedDriftTelemetry().appliedSeatedDeg[2], 0.0)
-		assertEquals(0.0, ah.seatedLyingDrift.getThetaPredDeg(2), 0.0)
-		val bPcbAfterYaw = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		for (c in 0 until 3) {
-			assertEquals(bPcbLearned[c], bPcbAfterYaw[c], 1e-6, "onYawReset altered b_pcb[$c]")
-		}
+			// 1. onYawReset zeroes appliedYawDeg, appliedSeatedDeg, thetaPredDeg while preserving b_pcb
+			ah.onYawReset()
+			assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
+			assertEquals(0.0, chipEstimator.getTelemetry().appliedSeatedDeg[2], 0.0)
+			assertEquals(0.0, chipEstimator.getThetaPredDeg(2), 0.0)
+			val bPcbAfterYaw = chipEstimator.getEstimatedBpcb(2)
+			for (c in 0 until 3) {
+				assertEquals(bPcbLearned[c], bPcbAfterYaw[c], 1e-6, "onYawReset altered b_pcb[$c]")
+			}
 
-		// Re-accumulate while seated
-		stepSeated(60.0)
-		assertTrue(ah.getSeatedDriftTelemetry().appliedSeatedDeg[2] < -3.0)
-		assertTrue(ah.getAppliedYawDeg(2) < -3.0)
+			// Re-accumulate while seated
+			stepSeated(60.0)
+			assertTrue(chipEstimator.getTelemetry().appliedSeatedDeg[2] < -3.0)
+			assertTrue(ah.getAppliedYawDeg(2) < -3.0)
 
-		// 2. onMountingReset zeroes appliedYawDeg, appliedSeatedDeg, thetaPredDeg while preserving b_pcb
-		val bPcbPreMount = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		ah.onMountingReset()
-		assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
-		assertEquals(0.0, ah.getSeatedDriftTelemetry().appliedSeatedDeg[2], 0.0)
-		assertEquals(0.0, ah.seatedLyingDrift.getThetaPredDeg(2), 0.0)
-		val bPcbAfterMount = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		for (c in 0 until 3) {
-			assertEquals(bPcbPreMount[c], bPcbAfterMount[c], 1e-6, "onMountingReset altered b_pcb[$c]")
-		}
+			// 2. onMountingReset zeroes appliedYawDeg, appliedSeatedDeg, thetaPredDeg while preserving b_pcb
+			val bPcbPreMount = chipEstimator.getEstimatedBpcb(2)
+			ah.onMountingReset()
+			assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
+			assertEquals(0.0, chipEstimator.getTelemetry().appliedSeatedDeg[2], 0.0)
+			assertEquals(0.0, chipEstimator.getThetaPredDeg(2), 0.0)
+			val bPcbAfterMount = chipEstimator.getEstimatedBpcb(2)
+			for (c in 0 until 3) {
+				assertEquals(bPcbPreMount[c], bPcbAfterMount[c], 1e-6, "onMountingReset altered b_pcb[$c]")
+			}
 
-		// 3. onFullReset wipes b_pcb -> 0.0, learnedAxisCount -> 0, appliedYawDeg -> 0.0
-		ah.onFullReset()
-		val telFull = ah.getSeatedDriftTelemetry()
-		val bPcbAfterFull = ah.seatedLyingDrift.getEstimatedBpcb(2)
-		assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
-		assertEquals(0.0, telFull.appliedSeatedDeg[2], 0.0)
-		assertEquals(0.0, ah.seatedLyingDrift.getThetaPredDeg(2), 0.0)
-		assertEquals(0, telFull.learnedAxisCount[2])
-		for (c in 0 until 3) {
-			assertEquals(0.0, bPcbAfterFull[c], 0.0)
+			// 3. onFullReset wipes b_pcb -> 0.0, learnedAxisCount -> 0, appliedYawDeg -> 0.0
+			ah.onFullReset()
+			val telFull = chipEstimator.getTelemetry()
+			val bPcbAfterFull = chipEstimator.getEstimatedBpcb(2)
+			assertEquals(0.0, ah.getAppliedYawDeg(2), 0.0)
+			assertEquals(0.0, telFull.appliedSeatedDeg[2], 0.0)
+			assertEquals(0.0, chipEstimator.getThetaPredDeg(2), 0.0)
+			assertEquals(0, telFull.learnedAxisCount[2])
+			for (c in 0 until 3) {
+				assertEquals(0.0, bPcbAfterFull[c], 0.0)
+			}
+			ah.shutdown()
+		} finally {
+			skel.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -1522,6 +1619,7 @@ class SeatedLyingDriftEstimatorTest {
 		val (skel, tMap) = makeFullSkeleton()
 		try {
 			val ah = skel.ikHeadingManager.autoHeading
+			val chipEstimator = skel.ikHeadingManager.seatedLyingDrift
 			val strap = skel.ikHeadingManager.trackerPositionEstimator
 			skel.resetTrackersFull("test11")
 
@@ -1575,8 +1673,8 @@ class SeatedLyingDriftEstimatorTest {
 			var simT = 0.0
 			val driftDeg = DoubleArray(9)
 			val prevApplied = DoubleArray(9)
-			val matTmp = DoubleArray(9)
 			val gTmp = DoubleArray(3)
+			val tickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
 
 			var maxStepDuringTransition = 0.0
 			var minAppliedChest = 0.0
@@ -1596,8 +1694,13 @@ class SeatedLyingDriftEstimatorTest {
 				kin.sample(simT, walkBlend, sitBlend, exciteBlend)
 				for (k in 0 until 9) {
 					val qBone = kin.qBones[k]
-					IkMath.quatToMat3(qBone, matTmp, 0)
-					SeatedLyingDriftEstimator.computeGpcbFromMat3(matTmp, gTmp)
+					IkMath.computeGpcbFromQuat(
+						qBone.x.toDouble(),
+						qBone.y.toDouble(),
+						qBone.z.toDouble(),
+						qBone.w.toDouble(),
+						gTmp,
+					)
 					val rateDpm = dot3(gTmp, bPcbTrue[k]) * driftScale
 					driftDeg[k] += (rateDpm / 60.0) * dt
 					val qDrifted = (yawQuat(driftDeg[k]) * qBone).unit()
@@ -1613,12 +1716,13 @@ class SeatedLyingDriftEstimatorTest {
 				rHandT.position = Vector3(kin.pRHand[0].toFloat(), kin.pRHand[1].toFloat(), kin.pRHand[2].toFloat())
 				rHandT.setRotation(kin.qBones[8])
 
+				for (tr in tMap.values) tickField.setLong(tr, nowNs)
 				skel.updatePose(nowNs)
 
 				inferAccum += dt
 				if (inferAccum >= 3.5) {
 					inferAccum = 0.0
-					ah.runInferenceCycleOnce()
+					ah.runFastObserverCycleOnce(true)
 				}
 
 				for (b in bones.indices) {
@@ -1638,9 +1742,11 @@ class SeatedLyingDriftEstimatorTest {
 				prevApplied[4] = appRt
 			}
 
-			// Phase 0: 36 s clean upright 3-axis calibration walk so strap locks 8/8 GREEN & SVF4 locks calLocked cleanly at 0 deg
+			// Establish the heading baseline with ordinary walking before the large
+			// three-axis strap calibration swings, which exceed the heading motion band.
 			for (i in 0 until (36 * 50)) {
-				stepCoupled(walkBlend = 1.0, sitBlend = 0.0, recordTransitionStats = false, driftScale = 0.0, exciteBlend = 1.0)
+				val swing = if (i < 18 * 50) 0.0 else 1.0
+				stepCoupled(walkBlend = 1.0, sitBlend = 0.0, recordTransitionStats = false, driftScale = 0.0, exciteBlend = swing)
 			}
 			// Phase 1: Stand 28 s + walk 114 s cleanly (+5.0 dpm on CHEST & R_THIGH -> SVF4 & AutoHeading converge ~ -10 deg)
 			for (i in 0 until (28 * 50)) {
@@ -1649,7 +1755,7 @@ class SeatedLyingDriftEstimatorTest {
 			for (i in 0 until (111 * 50)) {
 				stepCoupled(walkBlend = 1.0, sitBlend = 0.0, recordTransitionStats = false, exciteBlend = 0.0)
 			}
-			ah.runInferenceCycleOnce()
+			ah.runFastObserverCycleOnce(true)
 			for (i in 0 until (3 * 50)) {
 				stepCoupled(walkBlend = 1.0, sitBlend = 0.0, recordTransitionStats = false, exciteBlend = 0.0)
 			}
@@ -1669,7 +1775,7 @@ class SeatedLyingDriftEstimatorTest {
 				stepCoupled(walkBlend = 0.0, sitBlend = 1.0, recordTransitionStats = (i > 150))
 			}
 
-			val telSit = ah.getSeatedDriftTelemetry()
+			val telSit = chipEstimator.getTelemetry()
 			val sitAppCh = ah.getAppliedYawDeg(2)
 			val sitAppRt = ah.getAppliedYawDeg(4)
 			assertTrue(telSit.seatedPostureActive, "Expected seatedPostureActive == true while sitting")
@@ -2046,7 +2152,7 @@ class SeatedLyingDriftEstimatorTest {
 					svfMaskObs = svfMask,
 					svfNodeInfo = svfInfo,
 					svfChInfo = 400.0,
-					minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+					minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 					dropWaist = false,
 					dropLeftArm = false,
 					dropRightArm = false,
@@ -2394,7 +2500,7 @@ class SeatedLyingDriftEstimatorTest {
 			svfMaskObs = svfMask,
 			svfNodeInfo = svfInfo,
 			svfChInfo = 400.0,
-			minEdgeInfo = AutoHeadingRecovery.MIN_EDGE_INFO,
+			minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
 			dropWaist = false,
 			dropLeftArm = false,
 			dropRightArm = false,
@@ -2516,10 +2622,10 @@ class SeatedLyingDriftEstimatorTest {
 		val flipNegZero = doubleArrayOf(-0.0, 0.0, -0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -0.0)
 		val flipNearPiNegC = doubleArrayOf(1.0 - 1e-13, 0.0, -0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0)
 		val flipPitchNearPi = doubleArrayOf(-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0 - 1e-13)
-		assertEquals(0, java.lang.Double.compare(0.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(flipNegZero)))
-		assertEquals(0, java.lang.Double.compare(0.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(flipNearPiNegC)))
-		assertEquals(0, java.lang.Double.compare(0.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(flipPitchNearPi)))
+		assertEquals(0, java.lang.Double.compare(0.0, IkMath.verticalYawDegFromMat3(flipNegZero)))
+		assertEquals(0, java.lang.Double.compare(0.0, IkMath.verticalYawDegFromMat3(flipNearPiNegC)))
+		assertEquals(0, java.lang.Double.compare(0.0, IkMath.verticalYawDegFromMat3(flipPitchNearPi)))
 		val rotY30 = doubleArrayOf(cos(30.0 * DEG_TO_RAD), 0.0, sin(30.0 * DEG_TO_RAD), 0.0, 1.0, 0.0, -sin(30.0 * DEG_TO_RAD), 0.0, cos(30.0 * DEG_TO_RAD))
-		assertEquals(30.0, SeatedLyingDriftEstimator.verticalYawDegFromMat3(rotY30), 1e-9)
+		assertEquals(30.0, IkMath.verticalYawDegFromMat3(rotY30), 1e-9)
 	}
 }

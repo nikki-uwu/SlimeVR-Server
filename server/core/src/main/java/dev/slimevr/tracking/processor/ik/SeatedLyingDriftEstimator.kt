@@ -13,19 +13,21 @@ import kotlin.math.sqrt
 /**
  * Coupled Seated & Lying 3D PCB Yaw-Drift Pre-Compensation (`3D_PCB_RLS_2comp`).
  *
- * Combines:
- * - 5-state RLS (`[bx, by, bz, b_walk, c_0]`) per IMU slot with Schur marginalization of `c_0`,
- *   `tau = 3600 s` forgetting, and exact frequentist noise covariance `Cov_b_noise = (A^-1 A_obs A^-1)[0..2, 0..2]`
- * - Disjoint 5 s (`125` samples @ `25 Hz`) quasi-static block admission (`blk5`) with Huber IRLS
- * - `2048`-pt packed real-pair radix-2 STFT slow-turn veto (`[0, 0.03)` Hz vs `[0.05, 0.30)` Hz)
- *   with ultra-static rigid-bias exemption
- * - Empirical-Bayes Wiener shrinkage for seated/lying drift pre-compensation
- * - Optional relaxed torso consensus safety fence across `HIP`, `WAIST`, and `CHEST`
+ * Clean-room `alpha/v2` implementation:
+ * - 5-state RLS (`[bx, by, bz, b_walk, c_0]`) per IMU slot with unified Schur marginalization,
+ *   `tau = 3600 s` forgetting, bounded `6.0 min` SVF4 rollover, yaw-reset `A_obs` trace cap,
+ *   and Loewner-dominant posterior variance `varPost = g^T (A^-1)_{0..2,0..2} g` via 3 forward
+ *   substitutions on the Cholesky factor `L` (no `5x5` inverse, no `O(5^3)` `Cov_b_noise`).
+ * - Row-1-only PCB gravity projection (`computeGpcbFromQuat`) and quaternion-delta `omega`
+ *   (`IkMath.quatDeltaOmegaDps`) with zero `quatToMat3` calls on the hot loop.
+ * - Disjoint `5 s` (`125` samples @ `25 Hz`) staggered breath-cycle blocks (`blk5`),
+ *   `2048`-pt packed real-pair STFT slow-turn veto (`DspFilters.radix2FftInPlace`),
+ *   optical 6-DoF isolation + M1 Vive-HIP walk-veto fallback, and relaxed torso safety fence.
  *
- * Strictly zero per-tick heap allocations and Android API 26 compatible.
+ * Strictly `0 B/tick` heap allocations and Android API 26 compatible.
  */
 class SeatedLyingDriftEstimator @JvmOverloads constructor(
-	private val staggerBlocks: Boolean = false,
+	private val staggerBlocks: Boolean = true,
 ) {
 
 	data class SeatedDriftTelemetry(
@@ -50,11 +52,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 		const val SAMPLE_HZ = 25.0
 		const val SAMPLE_DT_S = 0.04
-		const val BIN_TRIGGER_S = 0.039
 		const val MAX_STEP_DT_S = 0.25
 
 		const val BLK_SAMPLES = 125
-		const val BLK_MIN_FRESH_FRAC = 0.80
 		const val BLK_DYN_HIP_ACC_MAX_MPS2 = 0.55
 		const val BLK_MAX_TILT_EXCURSION_DEG = 6.0
 		const val BLK_MAX_WXZ_RMS_DPS = 1.20
@@ -78,6 +78,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val SVF_HUBER_DELTA_DEG = 6.0
 		const val YAW_RESET_A_OBS_TRACE_CAP = 15.0
 
+		// Maximum boxcar leakage of a sinusoid above 0.2 Hz, relative to RMS.
+		// sqrt(2) * max |sinc(pi*f*T)| for T = 5 s and T = 10 s.
+		private const val LEAK_5S = 0.3072
+		private const val LEAK_10S = 0.1816
 		const val SIGMA_BLK_DPM = 2.5
 		const val HUBER_DELTA_BLK_DPM = 3.5
 		const val SIGMA_SVF_DEG = 3.5
@@ -97,6 +101,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val FENCE_SLEW_DPS = 0.25
 		const val FENCE_MAX_INIT_SPREAD_DEG = 25.0
 
+		private const val PRIOR_VAR_PCB_DPM2 = SIGMA_PRIOR_PCB_DPM * SIGMA_PRIOR_PCB_DPM
 		private const val STFT_WY_ABS_MIN_DPM = 2.0
 		private const val STFT_CONST_BIAS_MAX_DPM = 10.0
 		private const val STFT_CONST_BIAS_HALF_DIFF_MAX_DPM = 3.5
@@ -108,141 +113,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		private const val ARM_HIGH_MOTION_ACC_MPS2 = 0.35
 		private const val ACTIVE_ARM_HIGH_MOTION_LIMIT_S = 20.0
 		private const val ACTIVE_ARM_HIGH_MOTION_CAP_S = 40.0
-
-		/**
-		 * World-frame angular velocity vector (`deg/s`) from `dR = R_cur * R_prev^T` via SO(3) log map.
-		 */
-		fun safeSo3LogVec(
-			rCur9: DoubleArray,
-			rPrev9: DoubleArray,
-			dtS: Double,
-			outWorldOmegaDps3: DoubleArray,
-		) {
-			val dR0 = rCur9[0] * rPrev9[0] + rCur9[1] * rPrev9[1] + rCur9[2] * rPrev9[2]
-			val dR1 = rCur9[0] * rPrev9[3] + rCur9[1] * rPrev9[4] + rCur9[2] * rPrev9[5]
-			val dR2 = rCur9[0] * rPrev9[6] + rCur9[1] * rPrev9[7] + rCur9[2] * rPrev9[8]
-			val dR3 = rCur9[3] * rPrev9[0] + rCur9[4] * rPrev9[1] + rCur9[5] * rPrev9[2]
-			val dR4 = rCur9[3] * rPrev9[3] + rCur9[4] * rPrev9[4] + rCur9[5] * rPrev9[5]
-			val dR5 = rCur9[3] * rPrev9[6] + rCur9[4] * rPrev9[7] + rCur9[5] * rPrev9[8]
-			val dR6 = rCur9[6] * rPrev9[0] + rCur9[7] * rPrev9[1] + rCur9[8] * rPrev9[2]
-			val dR7 = rCur9[6] * rPrev9[3] + rCur9[7] * rPrev9[4] + rCur9[8] * rPrev9[5]
-			val dR8 = rCur9[6] * rPrev9[6] + rCur9[7] * rPrev9[7] + rCur9[8] * rPrev9[8]
-
-			val w0 = dR7 - dR5
-			val w1 = dR2 - dR6
-			val w2 = dR3 - dR1
-			val wn = sqrt(w0 * w0 + w1 * w1 + w2 * w2)
-			val tr = dR0 + dR4 + dR8
-			val theta = atan2(0.5 * wn, 0.5 * (tr - 1.0))
-			val scale = if (wn > 1e-6) theta / max(wn, 1e-12) else 0.5
-			val radToDps = RAD_TO_DEG / max(dtS, 1e-4)
-			outWorldOmegaDps3[0] = w0 * scale * radToDps
-			outWorldOmegaDps3[1] = w1 * scale * radToDps
-			outWorldOmegaDps3[2] = w2 * scale * radToDps
-		}
-
-		/**
-		 * Extracts unit world-up vector in PCB frame (row 1 of `R_pcb`).
-		 */
-		fun computeGpcbFromMat3(rPcb9: DoubleArray, outG3: DoubleArray) {
-			val gx = rPcb9[3]
-			val gy = rPcb9[4]
-			val gz = rPcb9[5]
-			val norm = max(sqrt(gx * gx + gy * gy + gz * gz), 1e-12)
-			val inv = 1.0 / norm
-			outG3[0] = gx * inv
-			outG3[1] = gy * inv
-			outG3[2] = gz * inv
-		}
-
-		/**
-		 * Extracts unit world-up vector in PCB frame directly from quaternion `(x, y, z, w)`
-		 * using the exact FP64 row-1 arithmetic of `IkMath.quatToMat3` + `computeGpcbFromMat3`,
-		 * skipping the 6 unused elements on non-bin 200 Hz ticks.
-		 */
-		fun computeGpcbFromQuat(x: Double, y: Double, z: Double, w: Double, outG3: DoubleArray) {
-			val n = sqrt(x * x + y * y + z * z + w * w)
-			val inv = if (n > 1e-12) 1.0 / n else 1.0
-			val qx = x * inv
-			val qy = y * inv
-			val qz = z * inv
-			val qw = w * inv
-			val xx = qx * qx
-			val zz = qz * qz
-			val xy = qx * qy
-			val yz = qy * qz
-			val xw = qx * qw
-			val zw = qz * qw
-			val gx = 2.0 * (xy + zw)
-			val gy = 1.0 - 2.0 * (xx + zz)
-			val gz = 2.0 * (yz - xw)
-			val norm = max(sqrt(gx * gx + gy * gy + gz * gz), 1e-12)
-			val invG = 1.0 / norm
-			outG3[0] = gx * invG
-			outG3[1] = gy * invG
-			outG3[2] = gz * invG
-		}
-
-		/**
-		 * Vertical yaw in degrees from a row-major 3x3 rotation matrix.
-		 */
-		@JvmOverloads
-		fun verticalYawDegFromMat3(r9: DoubleArray, off: Int = 0): Double = IkMath.verticalYawDegFromMat3(r9, off)
-
-		/**
-		 * Standard iterative Cooley-Tukey radix-2 DIT FFT in-place.
-		 * Expects precomputed `cosTable[k] = cos(2*PI*k/n)` and `sinTable[k] = -sin(2*PI*k/n)`
-		 * for `k = 0 until n/2`, plus `bitRev` permutation of length `n`.
-		 */
-		fun radix2FftInPlace(
-			re: DoubleArray,
-			im: DoubleArray,
-			n: Int,
-			cosTable: DoubleArray,
-			sinTable: DoubleArray,
-			bitRev: IntArray,
-		) {
-			if (n <= 1 || (n and (n - 1)) != 0) return
-			for (i in 0 until n) {
-				val j = bitRev[i]
-				if (i < j) {
-					val tmpRe = re[i]
-					re[i] = re[j]
-					re[j] = tmpRe
-					val tmpIm = im[i]
-					im[i] = im[j]
-					im[j] = tmpIm
-				}
-			}
-			var len = 2
-			while (len <= n) {
-				val halfLen = len ushr 1
-				val tableStep = n / len
-				var i = 0
-				while (i < n) {
-					var k = 0
-					for (j in 0 until halfLen) {
-						val wr = cosTable[k]
-						val wi = sinTable[k]
-						val idxEven = i + j
-						val idxOdd = idxEven + halfLen
-						val oRe = re[idxOdd]
-						val oIm = im[idxOdd]
-						val tRe = wr * oRe - wi * oIm
-						val tIm = wr * oIm + wi * oRe
-						val eRe = re[idxEven]
-						val eIm = im[idxEven]
-						re[idxEven] = eRe + tRe
-						im[idxEven] = eIm + tIm
-						re[idxOdd] = eRe - tRe
-						im[idxOdd] = eIm - tIm
-						k += tableStep
-					}
-					i += len
-				}
-				len = len shl 1
-			}
-		}
+		private const val HIP_WALK_WIN_CAP = 25
 	}
 
 	@Volatile
@@ -268,33 +139,24 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		opticalSlotMaskBits = mask and ((1 shl NUM_IMUS) - 1)
 	}
 
-	private inline fun isOpticalSlot(slot: Int, mask: Int): Boolean = ((mask ushr slot) and 1) != 0
+	private fun isOpticalSlot(slot: Int, mask: Int): Boolean = ((mask ushr slot) and 1) != 0
 
 	private val stateLock = Any()
 
-	// Prior normal matrix diagonal (row-major 5x5)
+	// Immutable strictly-PD 5x5 prior precision matrix and per-slot RLS state
 	private val aPriorFlat = DoubleArray(RLS_MAT_SIZE)
-
-	// Per-slot 5-state RLS + frequentist noise covariance (pre-allocated)
 	private val aFlat = Array(NUM_IMUS) { DoubleArray(RLS_MAT_SIZE) }
 	private val cVec = Array(NUM_IMUS) { DoubleArray(RLS_DIM) }
 	private val xCur = Array(NUM_IMUS) { DoubleArray(RLS_DIM) }
-	private val covBNoise = Array(NUM_IMUS) { DoubleArray(9) }
-	private val lFlat = Array(NUM_IMUS) { DoubleArray(RLS_MAT_SIZE) }
-	private val aInvFlat = Array(NUM_IMUS) { DoubleArray(RLS_MAT_SIZE) }
-	private val aObsFlat = Array(NUM_IMUS) { DoubleArray(RLS_MAT_SIZE) }
-	private val tmp3x5 = Array(NUM_IMUS) { DoubleArray(3 * RLS_DIM) }
-	private val colSol = Array(NUM_IMUS) { DoubleArray(RLS_DIM) }
+	private val aInv3x3 = Array(NUM_IMUS) { DoubleArray(9) }
 	private val phiPcb = Array(NUM_IMUS) { DoubleArray(3) }
 	private val phiWalk = DoubleArray(NUM_IMUS)
 	private val anyDataObserved = BooleanArray(NUM_IMUS)
 
-	// SVF anchor tracking
+	// SVF4 anchor tracking & cumulative telemetry state
 	private val hasLastSvfObs = BooleanArray(NUM_IMUS)
 	private val lastSvfUnwrappedDeg = DoubleArray(NUM_IMUS)
 	private val lastSvfAnchorTimeS = DoubleArray(NUM_IMUS) { Double.NEGATIVE_INFINITY }
-
-	// Cumulative telemetry & per-slot estimation cache
 	private val estDriftDpm = DoubleArray(NUM_IMUS)
 	private val appliedSeatedDeg = DoubleArray(NUM_IMUS)
 	private val thetaPredDeg = DoubleArray(NUM_IMUS)
@@ -305,79 +167,82 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private val stftVetoCount = LongArray(NUM_IMUS)
 	private val svfAnchorCount = LongArray(NUM_IMUS)
 
-	// 25 Hz bin & 5 s block accumulation state (zero-alloc)
+	// 25 Hz bin, 5 s block, and 1 s rolling HIP walk-veto state
 	private var totalTimeS = 0.0
 	private var binAccumDtS = 0.0
 	private var seatedActiveState = false
 	private val blkSampleIdx = IntArray(NUM_IMUS)
-	private val blkExpectedSamples = IntArray(NUM_IMUS) { BLK_SAMPLES }
+	private val integratedOmega = DoubleArray(NUM_IMUS * 3)
+	private val binAccSq = DoubleArray(NUM_IMUS)
+	private var hasTimeOrigin = false
+	private var phase = 0
 	private val slotFreshThisTick = BooleanArray(NUM_IMUS)
 	private val blkDtSum = DoubleArray(NUM_IMUS)
 	private val hip5sAccSqRing = DoubleArray(BLK_SAMPLES)
 	private val hip5sFreshRing = BooleanArray(BLK_SAMPLES)
 	private var hip5sWriteIdx = 0
 	private var hip5sCount = 0
-
-	// 1.0 s (25-sample) rolling HIP accel RMS for time-aligned phi_walk separation
-	private val hipWalkWinCap = 25
-	private val hipWalkAccSqRing = DoubleArray(hipWalkWinCap)
+	private val hipWalkAccSqRing = DoubleArray(HIP_WALK_WIN_CAP)
 	private var hipWalkRingIdx = 0
 	private var hipWalkRingCount = 0
 	private var hipWalkAccSqSum = 0.0
 	private var hipWalkActiveNow = false
 
+	// Per-slot PCB gravity, previous 25 Hz quaternion (w, x, y, z), and blk5 accumulators
 	private val prevSlotActive = BooleanArray(NUM_IMUS)
 	private val hasValidGpcb = BooleanArray(NUM_IMUS)
 	private val latestGPcb = Array(NUM_IMUS) { DoubleArray(3) }
-	private val hasPrevBinR = BooleanArray(NUM_IMUS)
-	private val prevBinR = Array(NUM_IMUS) { DoubleArray(9) }
-	private val dtSincePrevR = DoubleArray(NUM_IMUS)
-
+	private val hasPrevBinQ = BooleanArray(NUM_IMUS)
+	private val prevBinQ = Array(NUM_IMUS) { DoubleArray(4) }
+	private val binSupportS = DoubleArray(NUM_IMUS)
 	private val blkFreshCount = IntArray(NUM_IMUS)
 	private val blkGxBuf = DoubleArray(NUM_IMUS * BLK_SAMPLES)
 	private val blkGyBuf = DoubleArray(NUM_IMUS * BLK_SAMPLES)
 	private val blkGzBuf = DoubleArray(NUM_IMUS * BLK_SAMPLES)
 	private val blkWySum = DoubleArray(NUM_IMUS)
+	private val blkWySqSum = DoubleArray(NUM_IMUS)
+	private val pendingWy = DoubleArray(NUM_IMUS) { Double.NaN }
+	private val pendingSigma = DoubleArray(NUM_IMUS)
+	private val pendingRms = DoubleArray(NUM_IMUS)
+	private val pendingG = DoubleArray(NUM_IMUS * 3)
 	private val blkValidDtSum = DoubleArray(NUM_IMUS)
 	private val blkWxzSqSum = DoubleArray(NUM_IMUS)
 	private val blkAccSqSum = DoubleArray(NUM_IMUS)
 	private val blkGsum = DoubleArray(NUM_IMUS * 3)
 
-	// STFT 2048-pt scratch & per-slot 1500-sample circular buffers
+	// 2048-pt STFT circular buffers & precomputed tables
 	private val stftWyRing = Array(NUM_IMUS) { DoubleArray(STFT_WIN_CAP) }
 	private val stftWriteIdx = IntArray(NUM_IMUS)
 	private val stftCount = IntArray(NUM_IMUS)
 	private val stftSeg = DoubleArray(STFT_WIN_CAP)
 	private val stftWin = DoubleArray(STFT_WIN_CAP)
-	private val stftHann1500 = DoubleArray(STFT_WIN_CAP)
+	private val stftHann1500 = DspFilters.makeHannWindow(STFT_WIN_CAP)
 	private var stftHann1500WSq = 0.0
 	private val fftRe = DoubleArray(STFT_NFFT)
 	private val fftIm = DoubleArray(STFT_NFFT)
 	private val fftCos = DoubleArray(STFT_NFFT ushr 1)
 	private val fftSin = DoubleArray(STFT_NFFT ushr 1)
-	private val fftBitRev = IntArray(STFT_NFFT)
-
-	private var lastStftPDc = 0.0
 	private var lastStftPDcAc = 0.0
 	private var lastStftPPost = 0.0
 	private var lastStftDcSigned = 0.0
-	private var lastStftStdWy = 0.0
 	private var lastStftHalfDiffDpm = 0.0
 	private var lastStftRatioDcPost = 0.0
 
-	// Relaxed torso consensus safety fence state
+	// Relaxed torso consensus safety fence & shared hot-path scratches (0 B/tick under stateLock)
 	private var fenceArmed = false
 	private var fenceLockedOut = false
 	private val fenceExcessS = DoubleArray(3)
 	private val torsoYEff = DoubleArray(3)
-
-	// General hot-path scratches under stateLock
-	private val rCurScratch = DoubleArray(9)
-	private val omegaScratch = DoubleArray(3)
-	private val gScratch = DoubleArray(3)
-	private val hBlkScratch = DoubleArray(4)
+	private val lScratch = DoubleArray(RLS_MAT_SIZE)
+	private val zColScratch = DoubleArray(3 * RLS_DIM)
+	private val aObsScratch3x3 = DoubleArray(9)
+	private val eigScratch3 = DoubleArray(3)
+	private val jacobiWork3x3 = DoubleArray(9)
+	private val intervalOmega = DoubleArray(NUM_IMUS * 3)
+	private val intervalSupported = BooleanArray(NUM_IMUS)
+	private val previousAcc = DoubleArray(NUM_IMUS)
+	private val intervalAcc = DoubleArray(NUM_IMUS)
 	private val hSvfScratch = DoubleArray(RLS_DIM)
-	private val jacobiMat = DoubleArray(9)
 
 	// Double-buffered telemetry slots for lock-free snapshot publication
 	private val telemetrySlots = Array(2) { createEmptyTelemetry() }
@@ -388,53 +253,24 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		private set
 
 	init {
-		val invVarPcb = 1.0 / (SIGMA_PRIOR_PCB_DPM * SIGMA_PRIOR_PCB_DPM)
-		val invVarWalk = 1.0 / (SIGMA_PRIOR_WALK_DPM * SIGMA_PRIOR_WALK_DPM)
+		val invVarPcb = 1.0 / PRIOR_VAR_PCB_DPM2
 		aPriorFlat[0] = invVarPcb
 		aPriorFlat[6] = invVarPcb
 		aPriorFlat[12] = invVarPcb
-		aPriorFlat[18] = invVarWalk
+		aPriorFlat[18] = 1.0 / (SIGMA_PRIOR_WALK_DPM * SIGMA_PRIOR_WALK_DPM)
 		aPriorFlat[24] = LAM_C0
-
 		for (k in 0 until NUM_IMUS) {
 			System.arraycopy(aPriorFlat, 0, aFlat[k], 0, RLS_MAT_SIZE)
-			val startIdx = initialBlkSampleIdx(k)
-			blkSampleIdx[k] = startIdx
-			blkExpectedSamples[k] = BLK_SAMPLES - startIdx
+			resetAInv3x3ToPriorLocked(k)
+			resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 		}
-
-		val halfN = STFT_NFFT ushr 1
-		for (k in 0 until halfN) {
-			val angle = 2.0 * PI * k / STFT_NFFT
-			fftCos[k] = cos(angle)
-			fftSin[k] = -sin(angle)
-		}
-
-		var logN = 0
-		var tmpN = STFT_NFFT
-		while (tmpN > 1) {
-			logN++
-			tmpN = tmpN ushr 1
-		}
-		for (i in 0 until STFT_NFFT) {
-			var rev = 0
-			var x = i
-			for (b in 0 until logN) {
-				rev = (rev shl 1) or (x and 1)
-				x = x ushr 1
-			}
-			fftBitRev[i] = rev
-		}
-
+		DspFilters.initRadix2FftTables(STFT_NFFT, fftCos, fftSin)
 		var wSq = 0.0
-		val denom = (STFT_WIN_CAP - 1).toDouble()
 		for (i in 0 until STFT_WIN_CAP) {
-			val w = 0.5 * (1.0 - cos(2.0 * PI * i / denom))
-			stftHann1500[i] = w
+			val w = stftHann1500[i]
 			wSq += w * w
 		}
 		stftHann1500WSq = wSq
-
 		publishTelemetryLocked()
 	}
 
@@ -452,6 +288,14 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		svfAnchorCount = LongArray(NUM_IMUS),
 	)
 
+	private fun resetAInv3x3ToPriorLocked(slot: Int) {
+		val dst = aInv3x3[slot]
+		dst.fill(0.0)
+		dst[0] = PRIOR_VAR_PCB_DPM2
+		dst[4] = PRIOR_VAR_PCB_DPM2
+		dst[8] = PRIOR_VAR_PCB_DPM2
+	}
+
 	private fun isSlotActive(slot: Int, hasWaist: Boolean, hasLeftArm: Boolean, hasRightArm: Boolean): Boolean = when (slot) {
 		IkDefaults.IMU_WAIST -> hasWaist
 		IkDefaults.IMU_L_UA -> hasLeftArm
@@ -461,12 +305,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 	private fun initialBlkSampleIdx(slot: Int): Int = if (staggerBlocks) (slot * 14) % BLK_SAMPLES else 0
 
-	private fun resetSlotBlockAccumulatorsLocked(slot: Int) {
-		blkSampleIdx[slot] = 0
-		blkExpectedSamples[slot] = BLK_SAMPLES
+	private fun resetSlotBlockAccumulatorsLocked(slot: Int, startIdx: Int = 0) {
+		blkSampleIdx[slot] = startIdx
 		blkDtSum[slot] = 0.0
 		blkFreshCount[slot] = 0
 		blkWySum[slot] = 0.0
+		blkWySqSum[slot] = 0.0
 		blkValidDtSum[slot] = 0.0
 		blkWxzSqSum[slot] = 0.0
 		blkAccSqSum[slot] = 0.0
@@ -476,204 +320,107 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		blkGsum[gOff + 2] = 0.0
 	}
 
-	private fun resetBlockAccumulatorsLocked() {
+	private fun resetPartialBlockLocked() {
+		binAccumDtS = 0.0
+		hasTimeOrigin = false
+		phase = 0
+		pendingWy.fill(Double.NaN)
 		hip5sWriteIdx = 0
 		hip5sCount = 0
 		hip5sAccSqRing.fill(0.0)
 		hip5sFreshRing.fill(false)
-		for (k in 0 until NUM_IMUS) {
-			resetSlotBlockAccumulatorsLocked(k)
-			val startIdx = initialBlkSampleIdx(k)
-			blkSampleIdx[k] = startIdx
-			blkExpectedSamples[k] = BLK_SAMPLES - startIdx
-		}
-	}
-
-	private fun resetHipWalkWindowLocked() {
 		hipWalkRingIdx = 0
 		hipWalkRingCount = 0
 		hipWalkAccSqSum = 0.0
 		hipWalkActiveNow = false
 		hipWalkAccSqRing.fill(0.0)
-	}
-
-	private fun clearStftSlotLocked(slot: Int) {
-		stftWriteIdx[slot] = 0
-		stftCount[slot] = 0
-	}
-
-	private fun resetPartialBlockLocked() {
-		binAccumDtS = 0.0
-		resetBlockAccumulatorsLocked()
-		resetHipWalkWindowLocked()
 		for (k in 0 until NUM_IMUS) {
-			hasPrevBinR[k] = false
-			dtSincePrevR[k] = 0.0
+			resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
+			hasPrevBinQ[k] = false
+			clearBin(k)
 		}
 	}
 
 	private fun clearAllTransientSignalsLocked() {
 		resetPartialBlockLocked()
-		for (k in 0 until NUM_IMUS) {
-			clearStftSlotLocked(k)
+		stftWriteIdx.fill(0)
+		stftCount.fill(0)
+	}
+
+	/** A real clock discontinuity ages confidence without integrating the missing motion. */
+	internal fun onClockGap(elapsed: Double) {
+		synchronized(stateLock) {
+			if (hasTimeOrigin && elapsed > 0.0) totalTimeS += elapsed
+			clearAllTransientSignalsLocked()
+			resetFenceLocked()
 		}
 	}
 
 	private fun resetFenceLocked() {
 		fenceArmed = false
 		fenceLockedOut = false
-		fenceExcessS[0] = 0.0
-		fenceExcessS[1] = 0.0
-		fenceExcessS[2] = 0.0
+		fenceExcessS.fill(0.0)
 	}
 
-	private fun solveRlsAndNoiseCov(slot: Int) {
+	/**
+	 * Factors `A = L L^T`, solves `A x = c`, and computes `(A^-1)_{0..2,0..2}` via 3 forward
+	 * substitutions (`L z_j = e_j`, `(A^-1)_{ij} = sum_{r=max(i,j)}^4 z_i[r] * z_j[r]`).
+	 */
+	private fun solveRlsLocked(slot: Int) {
 		val a = aFlat[slot]
-		val c = cVec[slot]
-		val x = xCur[slot]
-		val l = lFlat[slot]
-		val aInv = aInvFlat[slot]
-		val aObs = aObsFlat[slot]
-		val tmp = tmp3x5[slot]
-		val sol = colSol[slot]
-		val cov = covBNoise[slot]
+		val l = lScratch
+		if (!IkMath.solveSpdCholeskyInPlace(RLS_DIM, a, cVec[slot], xCur[slot], l, regEps = 1e-12)) return
 
-		if (!IkMath.solveSpdCholeskyInPlace(RLS_DIM, a, c, x, l, regEps = 1e-12)) {
-			return
-		}
+		IkMath.inverseLeading3FromCholesky(RLS_DIM, l, aInv3x3[slot], zColScratch)
 
-		for (j in 0 until RLS_DIM) {
-			for (i in 0 until RLS_DIM) {
-				var s = if (i == j) 1.0 else 0.0
-				val iOff = i * RLS_DIM
-				for (k in 0 until i) {
-					s -= l[iOff + k] * sol[k]
-				}
-				sol[i] = s / l[iOff + i]
-			}
-			for (i in (RLS_DIM - 1) downTo 0) {
-				var s = sol[i]
-				for (k in (i + 1) until RLS_DIM) {
-					s -= l[k * RLS_DIM + i] * sol[k]
-				}
-				sol[i] = s / l[i * RLS_DIM + i]
-			}
-			for (i in 0 until RLS_DIM) {
-				aInv[i * RLS_DIM + j] = sol[i]
-			}
-		}
-
-		for (idx in 0 until RLS_MAT_SIZE) {
-			aObs[idx] = a[idx] - aPriorFlat[idx]
-		}
-
-		for (r in 0 until 3) {
-			val rOff = r * RLS_DIM
-			for (col in 0 until RLS_DIM) {
-				var s = 0.0
-				for (k in 0 until RLS_DIM) {
-					s += aInv[rOff + k] * aObs[k * RLS_DIM + col]
-				}
-				tmp[rOff + col] = s
-			}
-		}
-
-		for (r in 0 until 3) {
-			val rOff = r * RLS_DIM
-			for (col in 0 until 3) {
-				var s = 0.0
-				for (k in 0 until RLS_DIM) {
-					s += tmp[rOff + k] * aInv[k * RLS_DIM + col]
-				}
-				cov[r * 3 + col] = s
-			}
-		}
-
-		for (r in 0 until 3) {
-			for (col in (r + 1) until 3) {
-				val sym = 0.5 * (cov[r * 3 + col] + cov[col * 3 + r])
-				cov[r * 3 + col] = sym
-				cov[col * 3 + r] = sym
-			}
-		}
-
-		learnedAxisCount[slot] = countLearnedAxes(slot)
+		learnedAxisCount[slot] = countLearnedAxesLocked(slot)
 	}
 
-	private fun jacobiStep(p: Int, q: Int, m: DoubleArray) {
-		val pqIdx = p * 3 + q
-		val apq = m[pqIdx]
-		if (abs(apq) <= 1e-15) return
-		val ppIdx = p * 3 + p
-		val qqIdx = q * 3 + q
-		val app = m[ppIdx]
-		val aqq = m[qqIdx]
-		val tau = (aqq - app) / (2.0 * apq)
-		val t = if (tau >= 0.0) {
-			1.0 / (tau + sqrt(1.0 + tau * tau))
-		} else {
-			-1.0 / (-tau + sqrt(1.0 + tau * tau))
-		}
-		val c = 1.0 / sqrt(1.0 + t * t)
-		val s = t * c
-		m[ppIdx] = app - t * apq
-		m[qqIdx] = aqq + t * apq
-		m[pqIdx] = 0.0
-		m[q * 3 + p] = 0.0
-
-		val r = 3 - p - q
-		val rpIdx = r * 3 + p
-		val rqIdx = r * 3 + q
-		val arp = m[rpIdx]
-		val arq = m[rqIdx]
-		val newRp = c * arp - s * arq
-		val newRq = s * arp + c * arq
-		m[rpIdx] = newRp
-		m[p * 3 + r] = newRp
-		m[rqIdx] = newRq
-		m[q * 3 + r] = newRq
-	}
-
-	private fun countLearnedAxes(slot: Int): Int {
-		val aObs = aObsFlat[slot]
-		val m = jacobiMat
+	private fun countLearnedAxesLocked(slot: Int): Int {
+		val a = aFlat[slot]
 		for (r in 0 until 3) {
-			for (c in 0 until 3) {
-				m[r * 3 + c] = 0.5 * (aObs[r * RLS_DIM + c] + aObs[c * RLS_DIM + r])
-			}
+			val rOff = r * RLS_DIM
+			val dOff = r * 3
+			for (c in 0 until 3) aObsScratch3x3[dOff + c] = a[rOff + c] - aPriorFlat[rOff + c]
 		}
-		for (sweep in 0 until 25) {
-			jacobiStep(0, 1, m)
-			jacobiStep(0, 2, m)
-			jacobiStep(1, 2, m)
+		if (!IkMath.cyclicJacobiSymmetric(3, aObsScratch3x3, 0, eigScratch3, jacobiWork3x3, ascending = true, maxSweeps = 25)) {
+			return 0
 		}
 		var count = 0
-		if (m[0] >= LEARNED_AXIS_INFO_THRESH) count++
-		if (m[4] >= LEARNED_AXIS_INFO_THRESH) count++
-		if (m[8] >= LEARNED_AXIS_INFO_THRESH) count++
+		if (eigScratch3[0] >= LEARNED_AXIS_INFO_THRESH) count++
+		if (eigScratch3[1] >= LEARNED_AXIS_INFO_THRESH) count++
+		if (eigScratch3[2] >= LEARNED_AXIS_INFO_THRESH) count++
 		return count
 	}
 
-	private fun schurMarginalizeC0Only(slot: Int) {
+	private fun schurMarginalizeAxisLocked(slot: Int, axis: Int) {
 		val a = aFlat[slot]
 		val c = cVec[slot]
-		val aCC = max(a[4 * RLS_DIM + 4], 1e-9)
-		val c4 = c[4]
-		for (i in 0 until 4) {
-			val ai4 = a[i * RLS_DIM + 4]
-			val gain = ai4 / aCC
-			c[i] -= gain * c4
+		val pOff = axis * RLS_DIM
+		val aPP = max(a[pOff + axis], 1e-9)
+		val cP = c[axis]
+		for (i in 0 until RLS_DIM) {
+			if (i == axis) continue
+			val gain = a[i * RLS_DIM + axis] / aPP
+			c[i] -= gain * cP
 			val iOff = i * RLS_DIM
-			for (j in 0 until 4) {
-				a[iOff + j] -= gain * a[j * RLS_DIM + 4]
+			for (j in i until RLS_DIM) {
+				if (j == axis) continue
+				val updated = a[iOff + j] - gain * a[pOff + j]
+				a[iOff + j] = updated
+				a[j * RLS_DIM + i] = updated
 			}
 		}
 		for (i in 0 until RLS_DIM) {
-			a[4 * RLS_DIM + i] = 0.0
-			a[i * RLS_DIM + 4] = 0.0
+			a[pOff + i] = 0.0
+			a[i * RLS_DIM + axis] = 0.0
 		}
-		a[4 * RLS_DIM + 4] = LAM_C0
-		c[4] = 0.0
+		a[pOff + axis] = aPriorFlat[pOff + axis]
+		c[axis] = 0.0
+	}
+
+	private fun schurMarginalizeC0Only(slot: Int) {
+		schurMarginalizeAxisLocked(slot, 4)
 		val p = phiPcb[slot]
 		p[0] = 0.0
 		p[1] = 0.0
@@ -688,55 +435,30 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		lastSvfAnchorTimeS[slot] = Double.NEGATIVE_INFINITY
 	}
 
-	private fun schurMarginalizeBWalk(slot: Int) {
-		val a = aFlat[slot]
-		val c = cVec[slot]
-		val aWW = max(a[3 * RLS_DIM + 3], 1e-9)
-		val c3 = c[3]
-		for (i in 0 until RLS_DIM) {
-			if (i == 3) continue
-			val ai3 = a[i * RLS_DIM + 3]
-			val gain = ai3 / aWW
-			c[i] -= gain * c3
-			val iOff = i * RLS_DIM
-			for (j in 0 until RLS_DIM) {
-				if (j == 3) continue
-				a[iOff + j] -= gain * a[3 * RLS_DIM + j]
-			}
-		}
-		for (i in 0 until RLS_DIM) {
-			a[3 * RLS_DIM + i] = 0.0
-			a[i * RLS_DIM + 3] = 0.0
-		}
-		a[3 * RLS_DIM + 3] = aPriorFlat[3 * RLS_DIM + 3]
-		c[3] = 0.0
-	}
+	private fun schurMarginalizeBWalk(slot: Int) = schurMarginalizeAxisLocked(slot, 3)
 
+	/** Empirical-Bayes Wiener shrinkage using Loewner-dominant `varPost = g^T aInv3x3 g`. */
 	private fun evalShrinkageLocked(slot: Int, g3: DoubleArray): Double {
-		if (!g3[0].isFinite() || !g3[1].isFinite() || !g3[2].isFinite()) return 0.0
+		val g0 = g3[0]
+		val g1 = g3[1]
+		val g2 = g3[2]
+		if (!g0.isFinite() || !g1.isFinite() || !g2.isFinite()) return 0.0
 		val b = xCur[slot]
 		if (!b[0].isFinite() || !b[1].isFinite() || !b[2].isFinite()) return 0.0
-		val rRaw = g3[0] * b[0] + g3[1] * b[1] + g3[2] * b[2]
-		val cov = covBNoise[slot]
-		val aInv = aInvFlat[slot]
-		val cg0 = cov[0] * g3[0] + cov[1] * g3[1] + cov[2] * g3[2]
-		val cg1 = cov[3] * g3[0] + cov[4] * g3[1] + cov[5] * g3[2]
-		val cg2 = cov[6] * g3[0] + cov[7] * g3[1] + cov[8] * g3[2]
-		val varNoise = g3[0] * cg0 + g3[1] * cg1 + g3[2] * cg2
-		// Always include posterior A^-1 variance so unobserved orthogonal b_perp axes retain true prior uncertainty even when blk5 >= 1.
-		val ag0 = aInv[0] * g3[0] + aInv[1] * g3[1] + aInv[2] * g3[2]
-		val ag1 = aInv[RLS_DIM] * g3[0] + aInv[RLS_DIM + 1] * g3[1] + aInv[RLS_DIM + 2] * g3[2]
-		val ag2 = aInv[2 * RLS_DIM] * g3[0] + aInv[2 * RLS_DIM + 1] * g3[1] + aInv[2 * RLS_DIM + 2] * g3[2]
-		val varPost = g3[0] * ag0 + g3[1] * ag1 + g3[2] * ag2
-		val varR = max(varNoise, varPost)
-		if (!rRaw.isFinite() || !varR.isFinite()) return 0.0
-		val sigR = sqrt(max(0.0, varR))
-		val dbEff = max(DB_FLOOR_DPM, Z_DB * sigR)
+		val rRaw = g0 * b[0] + g1 * b[1] + g2 * b[2]
+		val aInv = aInv3x3[slot]
+		val varPost = g0 *
+			(aInv[0] * g0 + aInv[1] * g1 + aInv[2] * g2) +
+			g1 *
+			(aInv[3] * g0 + aInv[4] * g1 + aInv[5] * g2) +
+			g2 *
+			(aInv[6] * g0 + aInv[7] * g1 + aInv[8] * g2)
+		if (!rRaw.isFinite() || !varPost.isFinite()) return 0.0
+		val dbEff = max(DB_FLOOR_DPM, Z_DB * sqrt(max(0.0, varPost)))
 		val absRaw = abs(rRaw)
 		if (absRaw <= dbEff) return 0.0
 		val ratio = dbEff / absRaw
-		val gain = max(0.0, 1.0 - ratio * ratio)
-		val mag = min(CAP_RATE_DPM, absRaw * gain)
+		val mag = min(CAP_RATE_DPM, absRaw * max(0.0, 1.0 - ratio * ratio))
 		return if (rRaw >= 0.0) mag else -mag
 	}
 
@@ -751,17 +473,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			if (i < halfIdx) half1Sum += v else half2Sum += v
 		}
 		val dcSigned = sum / n
-		val halfDiffDpm = if (halfIdx > 0 && n > halfIdx) {
-			abs(half2Sum / (n - halfIdx) - half1Sum / halfIdx)
-		} else {
-			0.0
-		}
-		var sqDiffSum = 0.0
-		for (i in 0 until n) {
-			val d = stftSeg[i] - dcSigned
-			sqDiffSum += d * d
-		}
-		val stdWy = sqrt(sqDiffSum / n)
+		val halfDiffDpm = if (halfIdx > 0 && n > halfIdx) abs(half2Sum / (n - halfIdx) - half1Sum / halfIdx) else 0.0
 
 		var wSq = 0.0
 		if (n == STFT_WIN_CAP) {
@@ -782,35 +494,22 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			fftRe[i] = s * w
 			fftIm[i] = (s - dcSigned) * w
 		}
-		for (i in n until STFT_NFFT) {
-			fftRe[i] = 0.0
-			fftIm[i] = 0.0
-		}
-
-		radix2FftInPlace(fftRe, fftIm, STFT_NFFT, fftCos, fftSin, fftBitRev)
+		fftRe.fill(0.0, n, STFT_NFFT)
+		fftIm.fill(0.0, n, STFT_NFFT)
+		DspFilters.radix2FftInPlace(fftRe, fftIm, fftCos, fftSin)
 
 		val psdScale = 2.0 / (SAMPLE_HZ * max(wSq, 1e-12))
 		val df = SAMPLE_HZ / STFT_NFFT
 		val halfN = STFT_NFFT ushr 1
-
-		var pDc = 0.0
+		var pDc = (0.5 * psdScale * fftRe[0] * fftRe[0]) * df
 		var pDcAc = 0.0
 		var pPost = 0.0
-
-		// k = 0 (halved one-sided DC bin)
-		val u0 = fftRe[0]
-		pDc += (0.5 * psdScale * u0 * u0) * df
-
 		for (k in 1 until halfN) {
 			val km = STFT_NFFT - k
-			val reK = fftRe[k]
-			val imK = fftIm[k]
-			val reM = fftRe[km]
-			val imM = fftIm[km]
-			val reSum = reK + reM
-			val reDiff = reM - reK
-			val imSum = imK + imM
-			val imDiff = imK - imM
+			val reSum = fftRe[k] + fftRe[km]
+			val reDiff = fftRe[km] - fftRe[k]
+			val imSum = fftIm[k] + fftIm[km]
+			val imDiff = fftIm[k] - fftIm[km]
 			val uPow2 = 0.25 * (reSum * reSum + imDiff * imDiff)
 			val vPow2 = 0.25 * (imSum * imSum + reDiff * reDiff)
 			val f = k * df
@@ -822,29 +521,18 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				pPost += (psdScale * vPow2) * df
 			}
 		}
-
 		val fNyq = halfN * df
-		if (fNyq < STFT_DC_MAX_HZ) {
-			val uN = fftRe[halfN]
-			pDc += (0.5 * psdScale * uN * uN) * df
-		}
-		if (fNyq >= STFT_POST_MIN_HZ && fNyq < STFT_POST_MAX_HZ) {
-			val vN = fftIm[halfN]
-			pPost += (psdScale * vN * vN) * df
-		}
+		if (fNyq < STFT_DC_MAX_HZ) pDc += (0.5 * psdScale * fftRe[halfN] * fftRe[halfN]) * df
+		if (fNyq >= STFT_POST_MIN_HZ && fNyq < STFT_POST_MAX_HZ) pPost += (psdScale * fftIm[halfN] * fftIm[halfN]) * df
 
-		lastStftPDc = pDc
 		lastStftPDcAc = pDcAc
 		lastStftPPost = pPost
 		lastStftDcSigned = dcSigned
-		lastStftStdWy = stdWy
 		lastStftHalfDiffDpm = halfDiffDpm
 		lastStftRatioDcPost = pDc / (pPost + 1.0)
 	}
 
-	/**
-	 * Direct STFT `p_dc / (p_post + 1.0)` diagnostic helper matching internal `blk5` FFT parity.
-	 */
+	/** Direct STFT `p_dc / (p_post + 1.0)` diagnostic helper matching internal `blk5` FFT parity. */
 	fun computeStftRatioDcPost(samplesDpm: DoubleArray, count: Int): Double {
 		synchronized(stateLock) {
 			val n = min(count, min(samplesDpm.size, STFT_WIN_CAP))
@@ -856,32 +544,56 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	}
 
 	private fun pushSampleToStftLocked(slot: Int, wyDpm: Double) {
-		val ring = stftWyRing[slot]
-		var wIdx = stftWriteIdx[slot]
-		var cnt = stftCount[slot]
-		ring[wIdx] = wyDpm
-		wIdx++
-		if (wIdx == STFT_WIN_CAP) wIdx = 0
-		if (cnt < STFT_WIN_CAP) cnt++
-		stftWriteIdx[slot] = wIdx
-		stftCount[slot] = cnt
+		val wIdx = stftWriteIdx[slot]
+		stftWyRing[slot][wIdx] = wyDpm
+		stftWriteIdx[slot] = if (wIdx + 1 == STFT_WIN_CAP) 0 else wIdx + 1
+		if (stftCount[slot] < STFT_WIN_CAP) stftCount[slot]++
 	}
 
-	private fun pushHipWalkSampleLocked(accNormMps2: Double) {
-		val acc2 = accNormMps2 * accNormMps2
-		val idx = hipWalkRingIdx
-		if (hipWalkRingCount == hipWalkWinCap) {
-			hipWalkAccSqSum = max(0.0, hipWalkAccSqSum - hipWalkAccSqRing[idx])
-		} else {
-			hipWalkRingCount++
+	private fun validPhysAcc(slot: Int, freshMask: BooleanArray, accNormMps2: DoubleArray, effOpticalMask: Int): Double = if (!isOpticalSlot(slot, effOpticalMask) && freshMask[slot] && accNormMps2[slot].isFinite()) {
+		abs(accNormMps2[slot])
+	} else {
+		-1.0
+	}
+
+	private fun stepHipBinSampleLocked(
+		hasWaist: Boolean,
+		freshMask: BooleanArray,
+		accNormMps2: DoubleArray,
+		effOpticalMask: Int,
+	) {
+		// M1 (Vive HIP) fallback: pick first available physical IMU accel in [WAIST, CHEST, max(L_TH, R_TH)].
+		var acc0 = validPhysAcc(IkDefaults.IMU_HIP, freshMask, accNormMps2, effOpticalMask)
+		if (acc0 < 0.0 && isOpticalSlot(IkDefaults.IMU_HIP, effOpticalMask)) {
+			if (hasWaist) acc0 = validPhysAcc(IkDefaults.IMU_WAIST, freshMask, accNormMps2, effOpticalMask)
+			if (acc0 < 0.0) acc0 = validPhysAcc(IkDefaults.IMU_CHEST, freshMask, accNormMps2, effOpticalMask)
+			if (acc0 < 0.0) {
+				acc0 = max(
+					validPhysAcc(IkDefaults.IMU_L_THIGH, freshMask, accNormMps2, effOpticalMask),
+					validPhysAcc(IkDefaults.IMU_R_THIGH, freshMask, accNormMps2, effOpticalMask),
+				)
+			}
 		}
-		hipWalkAccSqRing[idx] = acc2
-		hipWalkAccSqSum += acc2
-		var nextIdx = idx + 1
-		if (nextIdx == hipWalkWinCap) nextIdx = 0
-		hipWalkRingIdx = nextIdx
-		val rms = sqrt(max(0.0, hipWalkAccSqSum) / hipWalkRingCount)
-		hipWalkActiveNow = rms > BLK_DYN_HIP_ACC_MAX_MPS2
+		val hipFresh = acc0 >= 0.0
+		val accUse = if (hipFresh) acc0 else 0.0
+		val acc2 = accUse * accUse
+
+		hip5sAccSqRing[hip5sWriteIdx] = acc2
+		hip5sFreshRing[hip5sWriteIdx] = hipFresh
+		hip5sWriteIdx = if (hip5sWriteIdx + 1 == BLK_SAMPLES) 0 else hip5sWriteIdx + 1
+		if (hip5sCount < BLK_SAMPLES) hip5sCount++
+		if (hipFresh) {
+			val idx = hipWalkRingIdx
+			if (hipWalkRingCount == HIP_WALK_WIN_CAP) {
+				hipWalkAccSqSum = max(0.0, hipWalkAccSqSum - hipWalkAccSqRing[idx])
+			} else {
+				hipWalkRingCount++
+			}
+			hipWalkAccSqRing[idx] = acc2
+			hipWalkAccSqSum += acc2
+			hipWalkRingIdx = if (idx + 1 == HIP_WALK_WIN_CAP) 0 else idx + 1
+			hipWalkActiveNow = sqrt(max(0.0, hipWalkAccSqSum) / hipWalkRingCount) > BLK_DYN_HIP_ACC_MAX_MPS2
+		}
 	}
 
 	private fun computeHipDynamicOkLocked(): Boolean {
@@ -893,37 +605,195 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				accSqSum += hip5sAccSqRing[i]
 			}
 		}
-		if (freshCnt <= 0) return true
-		val hipRms5s = sqrt(max(0.0, accSqSum) / freshCnt)
-		return hipRms5s <= BLK_DYN_HIP_ACC_MAX_MPS2
+		return freshCnt == BLK_SAMPLES && sqrt(max(0.0, accSqSum) / freshCnt) <= BLK_DYN_HIP_ACC_MAX_MPS2
+	}
+
+	private fun clearBin(k: Int) {
+		binSupportS[k] = 0.0
+		binAccSq[k] = 0.0
+		integratedOmega.fill(0.0, k * 3, k * 3 + 3)
+	}
+
+	// Integrate shortest-arc angular velocity over each 40 ms interval before decimation.
+	// Splitting an interval at the grid boundary gives the same arc fraction as SLERP.
+	private fun addInterval(k: Int, seconds: Double, acc: Double) {
+		val off = k * 3
+		for (i in off until off + 3) integratedOmega[i] += intervalOmega[i] * seconds
+		binAccSq[k] += acc * acc * seconds
+		binSupportS[k] += seconds
+	}
+
+	private fun measureInterval(
+		k: Int,
+		qw: Double,
+		qx: Double,
+		qy: Double,
+		qz: Double,
+		valid: Boolean,
+		acc: Double,
+		dt: Double,
+	) {
+		val prev = prevBinQ[k]
+		val measured = valid && acc.isFinite()
+		val supported = measured && hasPrevBinQ[k]
+		intervalSupported[k] = supported
+		if (supported) {
+			IkMath.quatDeltaOmegaDps(qw, qx, qy, qz, prev[0], prev[1], prev[2], prev[3], dt, intervalOmega, k * 3)
+			// A bracketed hitch supplies one arc. Use the higher endpoint
+			// acceleration throughout the span for the quiet-motion veto.
+			intervalAcc[k] = if (dt > SAMPLE_DT_S) max(previousAcc[k], acc) else acc
+		} else {
+			intervalAcc[k] = Double.NaN
+		}
+		previousAcc[k] = acc
+		if (measured) {
+			prev[0] = qw
+			prev[1] = qx
+			prev[2] = qy
+			prev[3] = qz
+		}
+		hasPrevBinQ[k] = measured
+	}
+
+	private fun finishBin(k: Int) {
+		blkDtSum[k] += SAMPLE_DT_S
+		blkSampleIdx[k]++
+		if (binSupportS[k] >= SAMPLE_DT_S - 1e-9) {
+			val off = k * 3
+			val wx = integratedOmega[off] * SAMPLE_HZ
+			val wy = integratedOmega[off + 1] * SAMPLE_HZ
+			val wz = integratedOmega[off + 2] * SAMPLE_HZ
+			val acc2 = binAccSq[k] * SAMPLE_HZ
+			if (wx * wx + wy * wy + wz * wz > ARM_HIGH_MOTION_OMEGA_DPS_SQ || acc2 > ARM_HIGH_MOTION_ACC_MPS2 * ARM_HIGH_MOTION_ACC_MPS2) {
+				highMotionSinceBlk5S[k] = min(ACTIVE_ARM_HIGH_MOTION_CAP_S, highMotionSinceBlk5S[k] + SAMPLE_DT_S)
+			}
+			pushSampleToStftLocked(k, wy * 60.0)
+			val g = latestGPcb[k]
+			val idx = k * BLK_SAMPLES + blkFreshCount[k]++
+			blkGxBuf[idx] = g[0]
+			blkGyBuf[idx] = g[1]
+			blkGzBuf[idx] = g[2]
+			for (i in 0..2) blkGsum[off + i] += g[i]
+			blkWySum[k] += wy * 60.0 * SAMPLE_DT_S
+			blkWySqSum[k] += wy * wy * 3600.0
+			blkValidDtSum[k] += SAMPLE_DT_S
+			blkWxzSqSum[k] += wx * wx + wz * wz
+			blkAccSqSum[k] += acc2
+		} else {
+			// Never concatenate spectra across a hole or learn from a clipped breath.
+			stftCount[k] = 0
+			stftWriteIdx[k] = 0
+		}
+		clearBin(k)
+	}
+
+	// Spend every fraction of a measured interval once. Finish each 40 ms
+	// bin before starting the next, including a staggered block boundary.
+	private fun integrateBins(dt: Double, hasWaist: Boolean, opticalMask: Int): Boolean {
+		var remaining = dt
+		var completed = false
+		while (remaining > 0.0) {
+			val part = min(remaining, SAMPLE_DT_S - binAccumDtS)
+			for (k in 0 until NUM_IMUS) {
+				if (intervalSupported[k]) addInterval(k, part, intervalAcc[k])
+			}
+			binAccumDtS += part
+			remaining -= part
+			if (binAccumDtS < SAMPLE_DT_S - 1e-9) break
+			binAccumDtS = 0.0
+			phase = (phase + 1) % BLK_SAMPLES
+			if (dt > SAMPLE_DT_S) stepHipBinSampleLocked(hasWaist, intervalSupported, intervalAcc, opticalMask)
+			var checkedHip = false
+			var hipOk = false
+			for (k in 0 until NUM_IMUS) {
+				if (!prevSlotActive[k]) continue
+				finishBin(k)
+				if (blkSampleIdx[k] < BLK_SAMPLES) continue
+				if (!checkedHip) {
+					hipOk = computeHipDynamicOkLocked()
+					checkedHip = true
+				}
+				evaluateSlotBlk5Locked(k, hipOk, hasWaist, slotFreshThisTick[k])
+				completed = true
+			}
+		}
+		return completed
+	}
+
+	private fun isStftSlowTurnVetoedLocked(k: Int, wyBlkMean: Double): Boolean {
+		if (abs(wyBlkMean) <= STFT_WY_ABS_MIN_DPM) return false
+		val stftN = stftCount[k]
+		if (stftN < STFT_MIN_SAMPLES) return false
+		val ring = stftWyRing[k]
+		val start = if (stftN < STFT_WIN_CAP) 0 else stftWriteIdx[k]
+		val firstPart = min(stftN, STFT_WIN_CAP - start)
+		System.arraycopy(ring, start, stftSeg, 0, firstPart)
+		if (firstPart < stftN) System.arraycopy(ring, 0, stftSeg, firstPart, stftN - firstPart)
+		computeStftStatsLocked(stftN)
+		val ratioDcAcPost = lastStftPDcAc / (lastStftPPost + 1.0)
+		val isStationaryConstantBias = abs(lastStftDcSigned) <= STFT_CONST_BIAS_MAX_DPM &&
+			abs(wyBlkMean) <= STFT_CONST_BIAS_MAX_DPM &&
+			lastStftHalfDiffDpm <= STFT_CONST_BIAS_HALF_DIFF_MAX_DPM &&
+			ratioDcAcPost <= STFT_RATIO_VETO
+		if (!isStationaryConstantBias && lastStftRatioDcPost > STFT_RATIO_VETO) {
+			stftVetoCount[k]++
+			return true
+		}
+		return false
+	}
+
+	// Five seconds can contain a breath and a half. Independently clipping the
+	// positive and negative remainders against a moving estimate favors the first
+	// sign. If leakage exceeds the noise, give two disjoint blocks one robust
+	// weight. Never combine across a gap, posture change or failed quiet check.
+	private fun accumulateStaticBias(k: Int, gx: Double, gy: Double, gz: Double, wy: Double, sigma: Double, rms: Double) {
+		val off = k * 3
+		var rate = wy
+		var variance = sigma * sigma
+		var delta = HUBER_DELTA_BLK_DPM
+		val g = hSvfScratch
+		g[0] = gx
+		g[1] = gy
+		g[2] = gz
+		val samePose = gx * pendingG[off] + gy * pendingG[off + 1] + gz * pendingG[off + 2] >= cos(BLK_MAX_TILT_EXCURSION_DEG / RAD_TO_DEG)
+		if (pendingWy[k].isFinite() && samePose) {
+			rate = 0.5 * (wy + pendingWy[k])
+			variance = 0.25 * (variance + pendingSigma[k] * pendingSigma[k])
+			for (i in 0..2) g[i] = 0.5 * (g[i] + pendingG[off + i])
+			val leakage = LEAK_10S * LEAK_10S * 0.5 * (rms * rms + pendingRms[k] * pendingRms[k])
+			delta = sqrt(delta * delta + leakage)
+		} else if (LEAK_5S * rms > sigma) {
+			pendingWy[k] = wy
+			pendingSigma[k] = sigma
+			pendingRms[k] = rms
+			for (i in 0..2) pendingG[off + i] = g[i]
+			return
+		}
+		pendingWy[k] = Double.NaN
+		val x = xCur[k]
+		val residual = abs(rate - (g[0] * x[0] + g[1] * x[1] + g[2] * x[2]))
+		val w = min(1.0, delta / max(residual, 1e-6)) / variance
+		for (i in 0..2) {
+			cVec[k][i] += w * rate * g[i]
+			for (j in 0..2) aFlat[k][i * RLS_DIM + j] += w * g[i] * g[j]
+		}
+		anyDataObserved[k] = true
 	}
 
 	private fun evaluateSlotBlk5Locked(k: Int, hipDynamicOk: Boolean, hasWaist: Boolean, freshNow: Boolean) {
 		val blkDtS = blkDtSum[k]
-		val alpha = if (blkDtS > 0.0) exp(-blkDtS / TAU_FORGET_S) else 1.0
-
 		if (anyDataObserved[k] && blkDtS > 0.0) {
+			val alpha = exp(-blkDtS / TAU_FORGET_S)
 			val a = aFlat[k]
 			val c = cVec[k]
-			for (idx in 0 until RLS_MAT_SIZE) {
-				val aObs = a[idx] - aPriorFlat[idx]
-				a[idx] = aPriorFlat[idx] + alpha * aObs
-			}
-			for (i in 0 until RLS_DIM) {
-				c[i] *= alpha
-			}
+			for (idx in 0 until RLS_MAT_SIZE) a[idx] = aPriorFlat[idx] + alpha * (a[idx] - aPriorFlat[idx])
+			for (i in 0 until RLS_DIM) c[i] *= alpha
 		}
 
 		val nFresh = blkFreshCount[k]
 		val validDt = blkValidDtSum[k]
-		val expSamples = max(1, blkExpectedSamples[k])
-		val freshFrac = nFresh.toDouble() / expSamples
 		var admitted = false
-		if (hipDynamicOk &&
-			nFresh >= 2 &&
-			validDt > 1e-6 &&
-			freshFrac >= BLK_MIN_FRESH_FRAC
-		) {
+		if (hipDynamicOk && nFresh == BLK_SAMPLES && validDt > 1e-6) {
 			val gOff = k * 3
 			val gmx = blkGsum[gOff]
 			val gmy = blkGsum[gOff + 1]
@@ -934,7 +804,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				val gbx = gmx * invGNorm
 				val gby = gmy * invGNorm
 				val gbz = gmz * invGNorm
-
 				val bufOff = k * BLK_SAMPLES
 				var maxTiltDeg = 0.0
 				for (i in 0 until nFresh) {
@@ -945,90 +814,34 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					val cx = gy * gbz - gz * gby
 					val cy = gz * gbx - gx * gbz
 					val cz = gx * gby - gy * gbx
-					val dot = gx * gbx + gy * gby + gz * gbz
-					val tiltDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), dot) * RAD_TO_DEG
+					val tiltDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), gx * gbx + gy * gby + gz * gbz) * RAD_TO_DEG
 					if (tiltDeg > maxTiltDeg) maxTiltDeg = tiltDeg
 				}
-
 				val wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
 				val accRms = sqrt(blkAccSqSum[k] / nFresh)
 				val wyBlkMean = blkWySum[k] / validDt
 				if (maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
 					wxzRms < BLK_MAX_WXZ_RMS_DPS &&
 					accRms < BLK_MAX_ACC_RMS_MPS2 &&
-					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM
+					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM &&
+					!isStftSlowTurnVetoedLocked(k, wyBlkMean)
 				) {
-					var vetoed = false
-					if (abs(wyBlkMean) > STFT_WY_ABS_MIN_DPM) {
-						val stftN = stftCount[k]
-						if (stftN >= STFT_MIN_SAMPLES) {
-							val ring = stftWyRing[k]
-							val start = if (stftN < STFT_WIN_CAP) 0 else stftWriteIdx[k]
-							val firstPart = min(stftN, STFT_WIN_CAP - start)
-							System.arraycopy(ring, start, stftSeg, 0, firstPart)
-							if (firstPart < stftN) {
-								System.arraycopy(ring, 0, stftSeg, firstPart, stftN - firstPart)
-							}
-							computeStftStatsLocked(stftN)
-							val ratioDcAcPost = lastStftPDcAc / (lastStftPPost + 1.0)
-							val isStationaryConstantBias =
-								(abs(lastStftDcSigned) <= STFT_CONST_BIAS_MAX_DPM) &&
-									(abs(wyBlkMean) <= STFT_CONST_BIAS_MAX_DPM) &&
-									(lastStftHalfDiffDpm <= STFT_CONST_BIAS_HALF_DIFF_MAX_DPM) &&
-									(ratioDcAcPost <= STFT_RATIO_VETO)
-							if (!isStationaryConstantBias && lastStftRatioDcPost > STFT_RATIO_VETO) {
-								vetoed = true
-								stftVetoCount[k]++
-							}
-						}
-					}
-
-					if (!vetoed) {
-						val h = hBlkScratch
-						h[0] = gbx
-						h[1] = gby
-						h[2] = gbz
-						h[3] = 0.0
-
-						val x = xCur[k]
-						val yPred = gbx * x[0] + gby * x[1] + gbz * x[2]
-						val absRes = abs(wyBlkMean - yPred)
-						val huber = if (absRes <= HUBER_DELTA_BLK_DPM) 1.0 else HUBER_DELTA_BLK_DPM / max(absRes, 1e-6)
-						val baseBlkSigma = if (expSamples < BLK_SAMPLES) {
-							SIGMA_BLK_DPM * sqrt(BLK_SAMPLES.toDouble() / expSamples)
-						} else {
-							SIGMA_BLK_DPM
-						}
-						val sigEff = baseBlkSigma * (1.0 + 0.35 * (wxzRms / 1.5))
-						val w = huber / (sigEff * sigEff)
-
-						val a = aFlat[k]
-						val c = cVec[k]
-						for (i in 0 until 3) {
-							val hi = h[i]
-							c[i] += w * hi * wyBlkMean
-							val iOff = i * RLS_DIM
-							for (j in 0 until 3) {
-								a[iOff + j] += w * hi * h[j]
-							}
-						}
-						anyDataObserved[k] = true
-						blk5AdmittedCount[k]++
-						lastAdmittedBlk5TimeS[k] = totalTimeS
-						highMotionSinceBlk5S[k] = 0.0
-						admitted = true
-					}
+					val sigma = SIGMA_BLK_DPM * (1.0 + 0.35 * (wxzRms / 1.5))
+					val wyRms = sqrt(max(0.0, blkWySqSum[k] / nFresh - wyBlkMean * wyBlkMean))
+					accumulateStaticBias(k, gbx, gby, gbz, wyBlkMean, sigma, wyRms)
+					blk5AdmittedCount[k]++
+					lastAdmittedBlk5TimeS[k] = totalTimeS
+					highMotionSinceBlk5S[k] = 0.0
+					admitted = true
 				}
 			}
 		}
 
-		if (admitted || anyDataObserved[k]) {
-			solveRlsAndNoiseCov(k)
-			if (freshNow && hasValidGpcb[k]) {
-				estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
-			}
+		if (!admitted) pendingWy[k] = Double.NaN
+		if (anyDataObserved[k]) {
+			solveRlsLocked(k)
+			if (freshNow && hasValidGpcb[k]) estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
 		}
-
 		resetSlotBlockAccumulatorsLocked(k)
 
 		if (!hasWaist && k == IkDefaults.IMU_HIP) {
@@ -1045,9 +858,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		val r0 = a0 / RAD_TO_DEG
 		val r1 = a1 / RAD_TO_DEG
 		val r2 = a2 / RAD_TO_DEG
-		val sumSin = sin(r0) + sin(r1) + sin(r2)
-		val sumCos = cos(r0) + cos(r1) + cos(r2)
-		val mu = atan2(sumSin, sumCos) * RAD_TO_DEG
+		val mu = atan2(sin(r0) + sin(r1) + sin(r2), cos(r0) + cos(r1) + cos(r2)) * RAD_TO_DEG
 		val d0 = IkMath.wrapDeg(a0 - mu)
 		val d1 = IkMath.wrapDeg(a1 - mu)
 		val d2 = IkMath.wrapDeg(a2 - mu)
@@ -1074,44 +885,20 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			return
 		}
 		if (!freshMask[0] || !freshMask[1] || !freshMask[2]) return
-		val up0 = adjUpY[0]
-		val up1 = adjUpY[1]
-		val up2 = adjUpY[2]
-		val y0 = adjYawDeg[0]
-		val y1 = adjYawDeg[1]
-		val y2 = adjYawDeg[2]
-		val a0 = curAppliedYawDeg[0]
-		val a1 = curAppliedYawDeg[1]
-		val a2 = curAppliedYawDeg[2]
-		if (!up0.isFinite() ||
-			!up1.isFinite() ||
-			!up2.isFinite() ||
-			!y0.isFinite() ||
-			!y1.isFinite() ||
-			!y2.isFinite() ||
-			!a0.isFinite() ||
-			!a1.isFinite() ||
-			!a2.isFinite()
-		) {
+		for (k in 0 until 3) {
+			if (!adjUpY[k].isFinite() || !adjYawDeg[k].isFinite() || !curAppliedYawDeg[k].isFinite()) return
+		}
+		if (adjUpY[0] <= FENCE_R_HIP_Y_MIN || adjUpY[1] <= FENCE_R_HIP_Y_MIN || adjUpY[2] <= FENCE_R_CHEST_Y_MIN) {
+			fenceExcessS.fill(0.0)
 			return
 		}
-		if (up0 <= FENCE_R_HIP_Y_MIN || up1 <= FENCE_R_HIP_Y_MIN || up2 <= FENCE_R_CHEST_Y_MIN) {
-			fenceExcessS[0] = 0.0
-			fenceExcessS[1] = 0.0
-			fenceExcessS[2] = 0.0
-			return
-		}
-
-		torsoYEff[0] = IkMath.wrapDeg(y0 + a0)
-		torsoYEff[1] = IkMath.wrapDeg(y1 + a1)
-		torsoYEff[2] = IkMath.wrapDeg(y2 + a2)
-
+		for (k in 0 until 3) torsoYEff[k] = IkMath.wrapDeg(adjYawDeg[k] + curAppliedYawDeg[k])
 		if (!fenceArmed) {
 			if (fenceLockedOut) return
-			val d01 = abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[1]))
-			val d02 = abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[2]))
-			val d12 = abs(IkMath.wrapDeg(torsoYEff[1] - torsoYEff[2]))
-			val spread = max(d01, max(d02, d12))
+			val spread = max(
+				abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[1])),
+				max(abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[2])), abs(IkMath.wrapDeg(torsoYEff[1] - torsoYEff[2]))),
+			)
 			if (spread <= FENCE_MAX_INIT_SPREAD_DEG) {
 				fenceArmed = true
 			} else {
@@ -1143,9 +930,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
-	/**
-	 * Advances the estimator by `dtS` seconds on the hot loop with zero heap allocations.
-	 */
+	/** Advances the estimator by `dtS` seconds on the hot loop with zero heap allocations. */
 	@JvmOverloads
 	fun stepTick(
 		dtS: Double,
@@ -1167,13 +952,11 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	) {
 		val effOpticalMask = opticalSlotMask and ((1 shl NUM_IMUS) - 1)
 		opticalSlotMaskBits = effOpticalMask
-		for (k in 0 until NUM_IMUS) {
-			outDeltaAppliedDeg[k] = 0.0
-		}
+		for (k in 0 until NUM_IMUS) outDeltaAppliedDeg[k] = 0.0
 		if (!enabled || pausedForTracking || pausedForCalibration || !dtS.isFinite() || dtS <= 0.0) {
 			synchronized(stateLock) {
-				val desiredActivePosture = enabled && !pausedForTracking && !pausedForCalibration && seatedActiveState
-				if (latestTelemetry.enabled != enabled || latestTelemetry.seatedPostureActive != desiredActivePosture) {
+				val desiredActive = enabled && !pausedForTracking && !pausedForCalibration && seatedActiveState
+				if (latestTelemetry.enabled != enabled || latestTelemetry.seatedPostureActive != desiredActive) {
 					if (!enabled) {
 						seatedActiveState = false
 						clearAllTransientSignalsLocked()
@@ -1187,7 +970,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 		synchronized(stateLock) {
 			val gapDetected = dtS > MAX_STEP_DT_S
-			val dt = if (gapDetected) MAX_STEP_DT_S else dtS
+			val dt = if (gapDetected || !hasTimeOrigin) 0.0 else dtS
 			if (gapDetected) {
 				clearAllTransientSignalsLocked()
 				resetFenceLocked()
@@ -1195,93 +978,29 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 			val prevSeated = seatedActiveState
 			seatedActiveState = seatedPosture
-			if (prevSeated != seatedPosture) {
-				resetFenceLocked()
-			}
+			if (prevSeated != seatedPosture) resetFenceLocked()
 
-			totalTimeS += dt
-			binAccumDtS += dt
-			val runBin = binAccumDtS >= BIN_TRIGGER_S
-			val binDt = if (runBin) {
-				val b = binAccumDtS
-				binAccumDtS = 0.0
-				b
-			} else {
-				0.0
+			totalTimeS += dtS
+			hasTimeOrigin = true
+			if (dt <= SAMPLE_DT_S && binAccumDtS + dt >= SAMPLE_DT_S - 1e-9) {
+				stepHipBinSampleLocked(hasWaist, freshMask, accNormMps2, effOpticalMask)
 			}
 
 			val dtMin = dt / 60.0
-			if (runBin) {
-				var hipFresh: Boolean
-				var acc0: Double
-				if (!isOpticalSlot(IkDefaults.IMU_HIP, effOpticalMask)) {
-					hipFresh = freshMask[0] && accNormMps2[0].isFinite()
-					acc0 = if (hipFresh) abs(accNormMps2[0]) else 0.0
-				} else {
-					// M1 (Vive HIP) fallback: pick first available physical IMU accel in
-					// [WAIST(1), CHEST(2), max(L_TH(3), R_TH(4))] so walking veto stays active.
-					hipFresh = false
-					acc0 = 0.0
-					if (hasWaist &&
-						!isOpticalSlot(IkDefaults.IMU_WAIST, effOpticalMask) &&
-						freshMask[IkDefaults.IMU_WAIST] &&
-						accNormMps2[IkDefaults.IMU_WAIST].isFinite()
-					) {
-						hipFresh = true
-						acc0 = abs(accNormMps2[IkDefaults.IMU_WAIST])
-					} else if (!isOpticalSlot(IkDefaults.IMU_CHEST, effOpticalMask) &&
-						freshMask[IkDefaults.IMU_CHEST] &&
-						accNormMps2[IkDefaults.IMU_CHEST].isFinite()
-					) {
-						hipFresh = true
-						acc0 = abs(accNormMps2[IkDefaults.IMU_CHEST])
-					} else {
-						var bestTh = -1.0
-						if (!isOpticalSlot(IkDefaults.IMU_L_THIGH, effOpticalMask) &&
-							freshMask[IkDefaults.IMU_L_THIGH] &&
-							accNormMps2[IkDefaults.IMU_L_THIGH].isFinite()
-						) {
-							bestTh = max(bestTh, abs(accNormMps2[IkDefaults.IMU_L_THIGH]))
-						}
-						if (!isOpticalSlot(IkDefaults.IMU_R_THIGH, effOpticalMask) &&
-							freshMask[IkDefaults.IMU_R_THIGH] &&
-							accNormMps2[IkDefaults.IMU_R_THIGH].isFinite()
-						) {
-							bestTh = max(bestTh, abs(accNormMps2[IkDefaults.IMU_R_THIGH]))
-						}
-						if (bestTh >= 0.0) {
-							hipFresh = true
-							acc0 = bestTh
-						}
-					}
-				}
-				hip5sAccSqRing[hip5sWriteIdx] = acc0 * acc0
-				hip5sFreshRing[hip5sWriteIdx] = hipFresh
-				var nextHip5Idx = hip5sWriteIdx + 1
-				if (nextHip5Idx == BLK_SAMPLES) nextHip5Idx = 0
-				hip5sWriteIdx = nextHip5Idx
-				if (hip5sCount < BLK_SAMPLES) hip5sCount++
-				if (hipFresh) {
-					pushHipWalkSampleLocked(acc0)
-				}
-			}
-
-			val hipPhaseBase = blkSampleIdx[0]
 			for (k in 0 until NUM_IMUS) {
 				val opticalK = isOpticalSlot(k, effOpticalMask)
-				val active = !opticalK && isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)
-				if (!active) {
+				if (opticalK || !isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) {
 					if (prevSlotActive[k]) {
 						prevSlotActive[k] = false
-						hasPrevBinR[k] = false
-						dtSincePrevR[k] = 0.0
+						pendingWy[k] = Double.NaN
+						hasPrevBinQ[k] = false
+						clearBin(k)
 						highMotionSinceBlk5S[k] = 0.0
-						clearStftSlotLocked(k)
-						resetSlotBlockAccumulatorsLocked(k)
-						val startIdx = initialBlkSampleIdx(k)
-						blkSampleIdx[k] = startIdx
-						blkExpectedSamples[k] = BLK_SAMPLES - startIdx
+						stftWriteIdx[k] = 0
+						stftCount[k] = 0
+						resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 					}
+					intervalSupported[k] = false
 					slotFreshThisTick[k] = false
 					estDriftDpm[k] = 0.0
 					if (opticalK) {
@@ -1293,9 +1012,8 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				}
 				if (!prevSlotActive[k]) {
 					prevSlotActive[k] = true
-					val startIdx = if (staggerBlocks) (hipPhaseBase + k * 14) % BLK_SAMPLES else hipPhaseBase
+					val startIdx = (phase + initialBlkSampleIdx(k)) % BLK_SAMPLES
 					blkSampleIdx[k] = startIdx
-					blkExpectedSamples[k] = BLK_SAMPLES - startIdx
 				}
 
 				val qx = rawQx[k]
@@ -1310,28 +1028,16 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				val freshK = freshMask[k] && quatFinite
 				slotFreshThisTick[k] = freshK
 
-				if (freshK || !hasValidGpcb[k]) {
-					if (quatFinite) {
-						val gSlot = latestGPcb[k]
-						if (runBin && freshK) {
-							IkMath.quatToMat3(qx, qy, qz, qw, rCurScratch, 0)
-							computeGpcbFromMat3(rCurScratch, gSlot)
-						} else {
-							computeGpcbFromQuat(qx, qy, qz, qw, gSlot)
-						}
-						hasValidGpcb[k] = true
-					}
+				if ((freshK || !hasValidGpcb[k]) && quatFinite) {
+					hasValidGpcb[k] = IkMath.computeGpcbFromQuat(qx, qy, qz, qw, latestGPcb[k])
 				}
-
 				if (freshK && hasValidGpcb[k]) {
 					val gSlot = latestGPcb[k]
 					val p = phiPcb[k]
 					p[0] += gSlot[0] * dtMin
 					p[1] += gSlot[1] * dtMin
 					p[2] += gSlot[2] * dtMin
-					if (hipWalkActiveNow) {
-						phiWalk[k] += dtMin
-					}
+					if (hipWalkActiveNow) phiWalk[k] += dtMin
 					val rShrunk = evalShrinkageLocked(k, gSlot)
 					estDriftDpm[k] = rShrunk
 
@@ -1353,76 +1059,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					estDriftDpm[k] = 0.0
 				}
 
-				if (runBin) {
-					blkDtSum[k] += binDt
-					blkSampleIdx[k]++
-					if (freshK) {
-						// rCurScratch and latestGPcb[k] were already populated above when runBin && freshK.
-						if (!hasPrevBinR[k]) {
-							System.arraycopy(rCurScratch, 0, prevBinR[k], 0, 9)
-							hasPrevBinR[k] = true
-							dtSincePrevR[k] = 0.0
-						} else {
-							val omegaDt = dtSincePrevR[k] + binDt
-							dtSincePrevR[k] = 0.0
-							if (omegaDt > MAX_STEP_DT_S) {
-								System.arraycopy(rCurScratch, 0, prevBinR[k], 0, 9)
-							} else {
-								safeSo3LogVec(rCurScratch, prevBinR[k], omegaDt, omegaScratch)
-								val wyDps = omegaScratch[1]
-								val wyDpm = wyDps * 60.0
-								val wx = omegaScratch[0]
-								val wz = omegaScratch[2]
-								val omegaMagSq = wx * wx + wyDps * wyDps + wz * wz
-								val accVal = accNormMps2[k]
-								val absAccK = if (accVal.isFinite()) abs(accVal) else 0.0
-								if (omegaMagSq > ARM_HIGH_MOTION_OMEGA_DPS_SQ || absAccK > ARM_HIGH_MOTION_ACC_MPS2) {
-									highMotionSinceBlk5S[k] = min(ACTIVE_ARM_HIGH_MOTION_CAP_S, highMotionSinceBlk5S[k] + omegaDt)
-								}
-								pushSampleToStftLocked(k, wyDpm)
-
-								if (accNormMps2[k].isFinite()) {
-									val accK = accNormMps2[k]
-									val gSlot = latestGPcb[k]
-									val nF = blkFreshCount[k]
-									if (nF < BLK_SAMPLES) {
-										val idx = k * BLK_SAMPLES + nF
-										blkGxBuf[idx] = gSlot[0]
-										blkGyBuf[idx] = gSlot[1]
-										blkGzBuf[idx] = gSlot[2]
-										val gOff = k * 3
-										blkGsum[gOff] += gSlot[0]
-										blkGsum[gOff + 1] += gSlot[1]
-										blkGsum[gOff + 2] += gSlot[2]
-										blkFreshCount[k] = nF + 1
-										blkWySum[k] += wyDpm * omegaDt
-										blkValidDtSum[k] += omegaDt
-										blkWxzSqSum[k] += wx * wx + wz * wz
-										blkAccSqSum[k] += accK * accK
-									}
-								}
-								System.arraycopy(rCurScratch, 0, prevBinR[k], 0, 9)
-							}
-						}
-					} else if (hasPrevBinR[k]) {
-						dtSincePrevR[k] += binDt
-					}
-				}
+				measureInterval(k, qw, qx, qy, qz, freshK, accNormMps2[k], dt)
 			}
 
 			if (seatedPosture) {
-				stepTorsoFenceLocked(
-					dt = dt,
-					hasWaist = hasWaist,
-					freshMask = freshMask,
-					adjYawDeg = adjYawDeg,
-					adjUpY = adjUpY,
-					curAppliedYawDeg = curAppliedYawDeg,
-					outDeltaAppliedDeg = outDeltaAppliedDeg,
-					opticalMask = effOpticalMask,
-				)
+				stepTorsoFenceLocked(dt, hasWaist, freshMask, adjYawDeg, adjUpY, curAppliedYawDeg, outDeltaAppliedDeg, effOpticalMask)
 			}
-
 			if (!hasWaist) {
 				slotFreshThisTick[IkDefaults.IMU_WAIST] = slotFreshThisTick[IkDefaults.IMU_HIP]
 				outDeltaAppliedDeg[IkDefaults.IMU_WAIST] = outDeltaAppliedDeg[IkDefaults.IMU_HIP]
@@ -1432,21 +1074,15 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				}
 			}
 
-			var anyBlk5Completed = false
-			if (runBin) {
-				var hipDynCached = false
-				var hipDynOk = true
-				for (k in 0 until NUM_IMUS) {
-					if (isOpticalSlot(k, effOpticalMask) || !isSlotActive(k, hasWaist, hasLeftArm, hasRightArm)) continue
-					if (blkSampleIdx[k] >= BLK_SAMPLES) {
-						if (!hipDynCached) {
-							hipDynOk = computeHipDynamicOkLocked()
-							hipDynCached = true
-						}
-						evaluateSlotBlk5Locked(k, hipDynOk, hasWaist, slotFreshThisTick[k])
-						anyBlk5Completed = true
-					}
-				}
+			// On a delayed tick the caller admits only bracketed receipts.
+			// With no physical chip spanning it, start a new grid at the
+			// next seed. A partial outage keeps every supported slot in phase.
+			val anyBlk5Completed = if (dt > SAMPLE_DT_S && slotFreshThisTick.none { it }) {
+				clearAllTransientSignalsLocked()
+				resetFenceLocked()
+				false
+			} else {
+				integrateBins(dt, hasWaist, effOpticalMask)
 			}
 			if (anyBlk5Completed || prevSeated != seatedPosture || latestTelemetry.enabled != enabled) {
 				publishTelemetryLocked()
@@ -1454,10 +1090,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
-	/**
-	 * Feeds AutoHeading SVF4 room-anchored heading observations into the 5-state RLS.
-	 * Converts AutoHeading's negative-drift correction angles to unwrapped positive drift.
-	 */
+	/** Feeds AutoHeading SVF4 room-anchored heading observations into the 5-state RLS. */
 	@JvmOverloads
 	fun feedSvfAnchors(
 		svfCorObsDeg: DoubleArray,
@@ -1477,29 +1110,18 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		synchronized(stateLock) {
 			var anyUpdated = false
 			for (k in 0 until NUM_IMUS) {
-				if (isOpticalSlot(k, effOpticalMask)) continue
-				if (dropWaist && k == IkDefaults.IMU_WAIST) continue
-				if (dropLeftArm && k == IkDefaults.IMU_L_UA) continue
-				if (dropRightArm && k == IkDefaults.IMU_R_UA) continue
-				if (!svfMaskObs[k]) continue
+				if (isOpticalSlot(k, effOpticalMask) || !svfMaskObs[k]) continue
+				if ((dropWaist && k == IkDefaults.IMU_WAIST) || (dropLeftArm && k == IkDefaults.IMU_L_UA) || (dropRightArm && k == IkDefaults.IMU_R_UA)) continue
 
 				val corDeg = svfCorObsDeg[k]
-				if (!corDeg.isFinite()) continue
-
 				val nodeInfRaw = svfNodeInfo[k]
-				if (!nodeInfRaw.isFinite()) continue
-				val infK = if (k == IkDefaults.IMU_CHEST) {
-					max(nodeInfRaw, svfChInfo)
-				} else {
-					nodeInfRaw
-				}
+				if (!corDeg.isFinite() || !nodeInfRaw.isFinite()) continue
+				val infK = if (k == IkDefaults.IMU_CHEST) max(nodeInfRaw, svfChInfo) else nodeInfRaw
 				if (!infK.isFinite() || infK < minEdgeInfo) continue
 
 				val p = phiPcb[k]
 				val pNorm = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
-				if (pNorm < 1e-4 && phiWalk[k] < 1e-4) continue
-
-				if (totalTimeS - lastSvfAnchorTimeS[k] < MIN_SVF_ANCHOR_SPACING_S) continue
+				if ((pNorm < 1e-4 && phiWalk[k] < 1e-4) || totalTimeS - lastSvfAnchorTimeS[k] < MIN_SVF_ANCHOR_SPACING_S) continue
 
 				val hadSvf = hasLastSvfObs[k]
 				val obsPos = -corDeg
@@ -1524,9 +1146,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				if (hadSvf) {
 					val x = xCur[k]
 					val absRes = abs(ySvf - (p[0] * x[0] + p[1] * x[1] + p[2] * x[2] + phiWalk[k] * x[3] + x[4]))
-					if (absRes > SVF_HUBER_DELTA_DEG) {
-						huber = SVF_HUBER_DELTA_DEG / absRes
-					}
+					if (absRes > SVF_HUBER_DELTA_DEG) huber = SVF_HUBER_DELTA_DEG / absRes
 				}
 				val wSvf = huber / varEff
 
@@ -1536,16 +1156,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				h[2] = p[2]
 				h[3] = phiWalk[k]
 				h[4] = 1.0
-
 				val a = aFlat[k]
 				val c = cVec[k]
 				for (i in 0 until RLS_DIM) {
 					val hi = h[i]
 					c[i] += wSvf * hi * ySvf
 					val iOff = i * RLS_DIM
-					for (j in 0 until RLS_DIM) {
-						a[iOff + j] += wSvf * hi * h[j]
-					}
+					for (j in 0 until RLS_DIM) a[iOff + j] += wSvf * hi * h[j]
 				}
 
 				if (pNorm >= PHI_SVF_SPAN_MAX_MIN) {
@@ -1557,22 +1174,15 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 				anyDataObserved[k] = true
 				svfAnchorCount[k]++
-				solveRlsAndNoiseCov(k)
-				if (hasValidGpcb[k]) {
-					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
-				}
+				solveRlsLocked(k)
+				if (hasValidGpcb[k]) estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
 				anyUpdated = true
 			}
-			if (anyUpdated) {
-				publishTelemetryLocked()
-			}
+			if (anyUpdated) publishTelemetryLocked()
 		}
 	}
 
-	/**
-	 * Yaw reset: marginalizes `c_0` via Schur complement (preserving learned `b_pcb` & `b_walk`),
-	 * zeroes `appliedSeatedDeg` & `thetaPredDeg`, and clears transient signal/fence state.
-	 */
+	/** Yaw reset: marginalizes `c_0` & `b_walk`, caps `tr(A_obs[:3,:3]) <= 15.0`, clears transient state. */
 	fun onYawReset() {
 		synchronized(stateLock) {
 			for (k in 0 until NUM_IMUS) {
@@ -1592,15 +1202,11 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 						}
 					}
 				}
-				solveRlsAndNoiseCov(k)
+				solveRlsLocked(k)
 				appliedSeatedDeg[k] = 0.0
 				thetaPredDeg[k] = 0.0
 				highMotionSinceBlk5S[k] = 0.0
-				if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) {
-					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
-				} else {
-					estDriftDpm[k] = 0.0
-				}
+				estDriftDpm[k] = if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) evalShrinkageLocked(k, latestGPcb[k]) else 0.0
 			}
 			clearAllTransientSignalsLocked()
 			resetFenceLocked()
@@ -1608,28 +1214,16 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
-	/**
-	 * Mounting reset: marginalizes `c_0` via Schur complement (preserving physical PCB bias `b_pcb`),
-	 * zeroes `appliedSeatedDeg` & `thetaPredDeg`, and clears transient signal/fence state.
-	 */
-	fun onMountingReset() {
-		onYawReset()
-	}
+	/** Mounting reset: preserves physical PCB bias `b_pcb` with same reset semantics as yaw reset. */
+	fun onMountingReset() = onYawReset()
 
-	/**
-	 * HMD playspace recenter yaw shift: marginalizes `c_0` (preserving `b_pcb`, `b_walk`, and
-	 * accumulated `appliedSeatedDeg`) while flushing transient derivative/block buffers.
-	 */
+	/** Playspace recenter shift: marginalizes `c_0`, preserves `b_pcb`, `b_walk`, and `appliedSeatedDeg`. */
 	fun onRecenterShift() {
 		synchronized(stateLock) {
 			for (k in 0 until NUM_IMUS) {
 				schurResetC0(k)
-				solveRlsAndNoiseCov(k)
-				if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) {
-					estDriftDpm[k] = evalShrinkageLocked(k, latestGPcb[k])
-				} else {
-					estDriftDpm[k] = 0.0
-				}
+				solveRlsLocked(k)
+				estDriftDpm[k] = if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) evalShrinkageLocked(k, latestGPcb[k]) else 0.0
 			}
 			clearAllTransientSignalsLocked()
 			resetFenceLocked()
@@ -1637,41 +1231,53 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
-	/**
-	 * Full cold reset: wipes all RLS priors, learned biases, counters, rings, and applied offsets.
-	 */
+	private fun resetBiasLocked(k: Int) {
+		System.arraycopy(aPriorFlat, 0, aFlat[k], 0, RLS_MAT_SIZE)
+		cVec[k].fill(0.0)
+		xCur[k].fill(0.0)
+		resetAInv3x3ToPriorLocked(k)
+		phiPcb[k].fill(0.0)
+		latestGPcb[k].fill(0.0)
+		prevBinQ[k].fill(0.0)
+		phiWalk[k] = 0.0
+		anyDataObserved[k] = false
+		pendingWy[k] = Double.NaN
+		hasLastSvfObs[k] = false
+		lastSvfUnwrappedDeg[k] = 0.0
+		lastSvfAnchorTimeS[k] = Double.NEGATIVE_INFINITY
+		estDriftDpm[k] = 0.0
+		appliedSeatedDeg[k] = 0.0
+		thetaPredDeg[k] = 0.0
+		learnedAxisCount[k] = 0
+		blk5AdmittedCount[k] = 0L
+		lastAdmittedBlk5TimeS[k] = Double.NEGATIVE_INFINITY
+		highMotionSinceBlk5S[k] = 0.0
+		stftVetoCount[k] = 0L
+		svfAnchorCount[k] = 0L
+		prevSlotActive[k] = false
+		hasValidGpcb[k] = false
+		hasPrevBinQ[k] = false
+		clearBin(k)
+		stftWriteIdx[k] = 0
+		stftCount[k] = 0
+		resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
+	}
+
+	/** A replacement chip has its own bias, even when it occupies the same role. */
+	fun resetSlot(slot: Int) {
+		if (slot !in 0 until NUM_IMUS) return
+		synchronized(stateLock) {
+			resetBiasLocked(slot)
+			if (slot < 3) resetFenceLocked()
+			publishTelemetryLocked()
+		}
+	}
+
 	fun onFullReset() {
 		synchronized(stateLock) {
 			totalTimeS = 0.0
 			seatedActiveState = false
-			for (k in 0 until NUM_IMUS) {
-				System.arraycopy(aPriorFlat, 0, aFlat[k], 0, RLS_MAT_SIZE)
-				cVec[k].fill(0.0)
-				xCur[k].fill(0.0)
-				covBNoise[k].fill(0.0)
-				lFlat[k].fill(0.0)
-				aInvFlat[k].fill(0.0)
-				aObsFlat[k].fill(0.0)
-				phiPcb[k].fill(0.0)
-				phiWalk[k] = 0.0
-				anyDataObserved[k] = false
-				hasLastSvfObs[k] = false
-				lastSvfUnwrappedDeg[k] = 0.0
-				lastSvfAnchorTimeS[k] = Double.NEGATIVE_INFINITY
-				estDriftDpm[k] = 0.0
-				appliedSeatedDeg[k] = 0.0
-				thetaPredDeg[k] = 0.0
-				learnedAxisCount[k] = 0
-				blk5AdmittedCount[k] = 0L
-				lastAdmittedBlk5TimeS[k] = Double.NEGATIVE_INFINITY
-				highMotionSinceBlk5S[k] = 0.0
-				stftVetoCount[k] = 0L
-				svfAnchorCount[k] = 0L
-				prevSlotActive[k] = false
-				hasValidGpcb[k] = false
-				latestGPcb[k].fill(0.0)
-				prevBinR[k].fill(0.0)
-			}
+			for (k in 0 until NUM_IMUS) resetBiasLocked(k)
 			clearAllTransientSignalsLocked()
 			resetFenceLocked()
 			publishTelemetryLocked()
@@ -1684,7 +1290,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		if (!changed) return
 		if (paused) {
 			synchronized(stateLock) {
-				resetPartialBlockLocked()
+				clearAllTransientSignalsLocked()
 				resetFenceLocked()
 				publishTelemetryLocked()
 			}
@@ -1701,7 +1307,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			if (paused) {
 				for (k in 0 until NUM_IMUS) {
 					schurResetC0(k)
-					solveRlsAndNoiseCov(k)
+					solveRlsLocked(k)
 					appliedSeatedDeg[k] = 0.0
 					thetaPredDeg[k] = 0.0
 				}
@@ -1715,19 +1321,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	fun onUnpauseTracking() {
 		pausedForTracking = false
 		synchronized(stateLock) {
-			resetPartialBlockLocked()
+			clearAllTransientSignalsLocked()
 			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
 
-	private fun publishTelemetryLocked() {
-		val writeIdx = telemetryWriteIdx
-		val dst = telemetrySlots[writeIdx]
-		telemetryWriteIdx = writeIdx xor 1
-
-		val en = enabled
-		val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
+	private fun fillTelemetryArraysLocked(dst: SeatedDriftTelemetry, activePosture: Boolean): Int {
 		var activeCnt = 0
 		for (k in 0 until NUM_IMUS) {
 			val x = xCur[k]
@@ -1740,24 +1340,25 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			dst.blk5AdmittedCount[k] = blk5AdmittedCount[k]
 			dst.stftVetoCount[k] = stftVetoCount[k]
 			dst.svfAnchorCount[k] = svfAnchorCount[k]
-			if (activePosture && abs(drift) > 0.0) {
-				activeCnt++
-			}
+			if (activePosture && abs(drift) > 0.0) activeCnt++
 		}
+		return activeCnt
+	}
 
-		val published = if (dst.enabled == en &&
-			dst.seatedPostureActive == activePosture &&
-			dst.activeSeatedCount == activeCnt
-		) {
+	private fun publishTelemetryLocked() {
+		val writeIdx = telemetryWriteIdx
+		val dst = telemetrySlots[writeIdx]
+		telemetryWriteIdx = writeIdx xor 1
+		val en = enabled
+		val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
+		val activeCnt = fillTelemetryArraysLocked(dst, activePosture)
+		latestTelemetry = if (dst.enabled == en && dst.seatedPostureActive == activePosture && dst.activeSeatedCount == activeCnt) {
 			dst
 		} else {
-			dst.copy(
-				enabled = en,
-				seatedPostureActive = activePosture,
-				activeSeatedCount = activeCnt,
-			).also { telemetrySlots[writeIdx] = it }
+			dst.copy(enabled = en, seatedPostureActive = activePosture, activeSeatedCount = activeCnt).also {
+				telemetrySlots[writeIdx] = it
+			}
 		}
-		latestTelemetry = published
 	}
 
 	@JvmOverloads
@@ -1766,148 +1367,19 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		synchronized(stateLock) {
 			val en = enabled
 			val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
-			var activeCnt = 0
-			val estCopy = DoubleArray(NUM_IMUS)
-			val appCopy = DoubleArray(NUM_IMUS)
-			val axCopy = IntArray(NUM_IMUS)
-			val bNormCopy = DoubleArray(NUM_IMUS)
-			val bWalkCopy = DoubleArray(NUM_IMUS)
-			val blk5Copy = LongArray(NUM_IMUS)
-			val vetoCopy = LongArray(NUM_IMUS)
-			val svfCopy = LongArray(NUM_IMUS)
-			for (k in 0 until NUM_IMUS) {
-				val x = xCur[k]
-				val drift = estDriftDpm[k]
-				estCopy[k] = drift
-				appCopy[k] = appliedSeatedDeg[k]
-				axCopy[k] = learnedAxisCount[k]
-				bNormCopy[k] = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
-				bWalkCopy[k] = x[3]
-				blk5Copy[k] = blk5AdmittedCount[k]
-				vetoCopy[k] = stftVetoCount[k]
-				svfCopy[k] = svfAnchorCount[k]
-				if (activePosture && abs(drift) > 0.0) {
-					activeCnt++
-				}
-			}
-			return SeatedDriftTelemetry(
-				enabled = en,
-				seatedPostureActive = activePosture,
-				activeSeatedCount = activeCnt,
-				estDriftDpm = estCopy,
-				appliedSeatedDeg = appCopy,
-				learnedAxisCount = axCopy,
-				bPcbNormDpm = bNormCopy,
-				bWalkDpm = bWalkCopy,
-				blk5AdmittedCount = blk5Copy,
-				stftVetoCount = vetoCopy,
-				svfAnchorCount = svfCopy,
-			)
+			val dst = createEmptyTelemetry()
+			val activeCnt = fillTelemetryArraysLocked(dst, activePosture)
+			return dst.copy(enabled = en, seatedPostureActive = activePosture, activeSeatedCount = activeCnt)
 		}
 	}
 
-	fun getEstimatedBpcb(slot: Int): DoubleArray {
-		if (slot !in 0 until NUM_IMUS) return DoubleArray(3)
-		synchronized(stateLock) {
-			val x = xCur[slot]
-			return doubleArrayOf(x[0], x[1], x[2])
-		}
+	fun getEstimatedBpcb(slot: Int): DoubleArray = if (slot !in 0 until NUM_IMUS) {
+		DoubleArray(3)
+	} else {
+		synchronized(stateLock) { doubleArrayOf(xCur[slot][0], xCur[slot][1], xCur[slot][2]) }
 	}
 
-	fun getEstimatedBWalk(slot: Int): Double {
-		if (slot !in 0 until NUM_IMUS) return 0.0
-		synchronized(stateLock) {
-			return xCur[slot][3]
-		}
-	}
+	fun getEstimatedBWalk(slot: Int): Double = if (slot !in 0 until NUM_IMUS) 0.0 else synchronized(stateLock) { xCur[slot][3] }
 
-	fun getThetaPredDeg(slot: Int): Double {
-		if (slot !in 0 until NUM_IMUS) return 0.0
-		synchronized(stateLock) {
-			return thetaPredDeg[slot]
-		}
-	}
-
-	fun getCovBNoise(slot: Int): DoubleArray {
-		if (slot !in 0 until NUM_IMUS) return DoubleArray(9)
-		synchronized(stateLock) {
-			return covBNoise[slot].copyOf()
-		}
-	}
-
-	internal fun getAObs3x3ForTest(slot: Int): DoubleArray {
-		if (slot !in 0 until NUM_IMUS) return DoubleArray(9)
-		synchronized(stateLock) {
-			val src = aObsFlat[slot]
-			val out = DoubleArray(9)
-			for (r in 0 until 3) {
-				for (c in 0 until 3) {
-					out[r * 3 + c] = src[r * RLS_DIM + c]
-				}
-			}
-			return out
-		}
-	}
-
-	internal fun getPhiPcbNormForTest(slot: Int): Double {
-		if (slot !in 0 until NUM_IMUS) return 0.0
-		synchronized(stateLock) {
-			val p = phiPcb[slot]
-			return sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
-		}
-	}
-
-	internal fun hasLastSvfObsForTest(slot: Int): Boolean {
-		if (slot !in 0 until NUM_IMUS) return false
-		synchronized(stateLock) {
-			return hasLastSvfObs[slot]
-		}
-	}
-
-	internal fun getLastSvfAnchorTimeSForTest(slot: Int): Double {
-		if (slot !in 0 until NUM_IMUS) return Double.NEGATIVE_INFINITY
-		synchronized(stateLock) {
-			return lastSvfAnchorTimeS[slot]
-		}
-	}
-
-	internal fun injectRlsDiagForTest(
-		slot: Int,
-		resetToPrior: Boolean,
-		addA0: Double,
-		addA6: Double,
-		addA12: Double,
-		addC0: Double,
-		addC1: Double,
-		addC2: Double,
-		setBlk5Count: Long = -1L,
-	) {
-		if (slot !in 0 until NUM_IMUS) return
-		synchronized(stateLock) {
-			val a = aFlat[slot]
-			val c = cVec[slot]
-			if (resetToPrior) {
-				System.arraycopy(aPriorFlat, 0, a, 0, RLS_MAT_SIZE)
-				c.fill(0.0)
-			}
-			a[0] += addA0
-			a[6] += addA6
-			a[12] += addA12
-			c[0] += addC0
-			c[1] += addC1
-			c[2] += addC2
-			if (setBlk5Count >= 0L) {
-				blk5AdmittedCount[slot] = setBlk5Count
-			}
-			solveRlsAndNoiseCov(slot)
-			publishTelemetryLocked()
-		}
-	}
-
-	internal fun evalShrinkageForTest(slot: Int, gx: Double, gy: Double, gz: Double): Double {
-		if (slot !in 0 until NUM_IMUS) return 0.0
-		synchronized(stateLock) {
-			return evalShrinkageLocked(slot, doubleArrayOf(gx, gy, gz))
-		}
-	}
+	fun getThetaPredDeg(slot: Int): Double = if (slot !in 0 until NUM_IMUS) 0.0 else synchronized(stateLock) { thetaPredDeg[slot] }
 }

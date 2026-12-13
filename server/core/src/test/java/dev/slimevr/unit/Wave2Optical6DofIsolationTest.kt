@@ -3,14 +3,16 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.SeatedLyingDriftEstimator
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.udp.IMUType
@@ -33,7 +35,7 @@ import kotlin.math.sin
 
 /**
  * Wave 2 regression suite (Pillar 6):
- *  6. External 6-DoF optical tracker isolation across AHR, OME, K9, SeatedDrift, BgRef, Mounting,
+ *  6. External 6-DoF optical tracker isolation across AHR, OME, SeatedDrift, BgRef, Mounting,
  *     SessionShift, and HighRateRecorder controller fallback filtering.
  */
 class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
@@ -43,7 +45,7 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 	// =========================================================================
 
 	@Test
-	fun pillar6_mixedOptical6DofIsolation_ahrOmeK9SeatedDriftBgRefMountAndSessionShift() {
+	fun pillar6_mixedOptical6DofIsolation_ahrOmeSeatedDriftBgRefMountAndSessionShift() {
 		// Rig M1: Optical 6-DoF Vive HIP + SlimeVR physical IMUs on CHEST & 4 legs
 		val head = makeHmd(110)
 		val viveHip = makeOptical6Dof(111, TrackerPosition.HIP, "vive_tracker_hip", "Vive Hip")
@@ -64,14 +66,14 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		val ahrM1 = mgrM1.autoHeading
 
 		// 1. AHR: mixed rig is supported, all-optical rig is rejected, optical HIP downstream yaw pinned to 0.0 deg
-		assertTrue(ahrM1.hasRequiredTrackers(skelM1), "Mixed optical+IMU rig must be supported by AHR")
+		assertTrue(ahrM1.isOperational(skelM1), "Mixed optical+IMU rig must be supported by AHR")
 		val allOpticalTrackers = listOf(head) +
 			CORE_6T_POSITIONS.mapIndexed { i, p ->
 				makeOptical6Dof(120 + i, p, "vive_opt_$i")
 			}
 		val skelAllOpt = makeSkeleton(allOpticalTrackers)
 		assertFalse(
-			skelAllOpt.ikHeadingManager.autoHeading.hasRequiredTrackers(skelAllOpt),
+			skelAllOpt.ikHeadingManager.autoHeading.isOperational(skelAllOpt),
 			"All-optical 6T rig (0 physical IMUs) must not activate AHR",
 		)
 
@@ -81,16 +83,16 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		for (step in 0 until 80) {
 			setLastDataTickNs(head, nowNs)
 			m1Trackers.drop(1).forEach { setLastDataTickNs(it, nowNs) }
-			skelM1.updatePose()
+			skelM1.updatePose(nowNs)
 			nowNs += dtNs
 		}
-		assertNotEquals(0, ahrM1.optical6DofMask and (1 shl IkDefaults.IMU_HIP), "AHR must detect optical HIP bit")
+		assertNotEquals(0, mgrM1.frontEndBus.slotOpticalMask and (1 shl IkDefaults.IMU_HIP), "AHR must detect optical HIP bit")
 		// Even if an upstream write attempts a yaw offset, recompute / apply pins optical HIP strictly to 0.0 deg
 		setAhrAppliedYawForTest(ahrM1, IkDefaults.IMU_HIP, 25.0)
 		setAhrAppliedYawForTest(ahrM1, IkDefaults.IMU_CHEST, 15.0)
-		// Trigger recomputeCombinedAppliedLocked via applyBackgroundDelta / reset check and verify applyDownstream ignores optical HIP
+		// Verify the optical tracker is excluded from a seeded correction too.
 		val hipYawBefore = yawOfDeg(skelM1.hipBone.getGlobalRotation())
-		ahrM1.applyDownstreamToSkeleton(skelM1)
+		ahrM1.applyDownstream(skelM1, null)
 		val hipYawAfter = yawOfDeg(skelM1.hipBone.getGlobalRotation())
 		assertEquals(
 			hipYawBefore,
@@ -105,22 +107,7 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 			"IkHeadingManager must report 0.0 rad downstream yaw for optical HIP",
 		)
 
-		// 2. K9: violent impulse on optical HIP must NEVER damp or reduce weight of optical HIP
-		val k9 = HighDisturbanceTrackerFilter()
-		for (step in 0 until 120) {
-			val t = step * 0.005
-			val qOpt = if (step >= 60) eulerYzxDeg(30.0 * sin(2.0 * PI * 9.0 * t), 0.0, 0.0) else Quaternion.IDENTITY
-			viveHip.setRotation(qOpt)
-			viveHip.setAcceleration(Vector3.NULL)
-			setLastDataTickNs(head, nowNs)
-			m1Trackers.drop(1).forEach { setLastDataTickNs(it, nowNs) }
-			k9.update(skelM1, null, null, nowNs)
-			nowNs += dtNs
-		}
-		assertFalse(k9.isSlotDamped(IkDefaults.IMU_HIP), "K9 must NEVER damp optical 6-DoF HIP")
-		assertEquals(1.0, k9.getSlotWeight(IkDefaults.IMU_HIP), 1e-6, "K9 weight for optical HIP must remain 1.0")
-
-		// 3. SeatedLyingDriftEstimator: optical HIP stays 0.0 AND M1 (Vive HIP) walking veto falls back to CHEST
+		// 2. SeatedLyingDriftEstimator: optical HIP stays 0.0 AND M1 (Vive HIP) walking veto falls back to CHEST
 		val optHipMask = 1 shl IkDefaults.IMU_HIP
 		val fresh9 = BooleanArray(9) { true }
 		val adjUpY9 = DoubleArray(9) { 1.0 }
@@ -212,6 +199,8 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		val slimeHip = makePhysicalImu(131, TrackerPosition.HIP, imuType = IMUType.BNO085)
 		val skelM2 = makeSkeleton(listOf(head, slimeHip, viveChest, slimeLTh, slimeRTh, slimeLSh, slimeRSh))
 		val ome = OnlineMountingEstimator()
+		val busOme = FrontEndSignalBus()
+		val postureOme = PostureAndStandingState()
 		var tOmeNs = 40_000_000_000L
 		for (step in 0 until 200) {
 			val t = step * 0.01
@@ -230,7 +219,9 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 				leg.setAcceleration(Vector3.NULL)
 				setLastDataTickNs(leg, tOmeNs)
 			}
-			ome.ingestFromSkeleton(skelM2, tOmeNs)
+			busOme.updateFromSkeleton(skelM2, tOmeNs)
+			postureOme.updateFromSkeleton(skelM2, tOmeNs, busOme)
+			ome.stepFromBus(tOmeNs, busOme, postureOme)
 			tOmeNs += 10_000_000L
 		}
 		assertEquals(0.0, readOmeMHat(ome, IkDefaults.IMU_CHEST), 1e-9, "OME must keep optical CHEST mount delta at 0.0")
@@ -253,14 +244,19 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 				it.setAcceleration(Vector3.NULL)
 				setLastDataTickNs(it, tBgNs)
 			}
-			bgRef.ingestFromSkeleton(skelM1, tBgNs)
+			mgrM1.frontEndBus.updateFromSkeleton(skelM1, tBgNs)
+			assertTrue(bgRef.ingestFromSkeleton(skelM1, tBgNs, true, false))
 			tBgNs += 10_000_000L
 		}
-		bgRef.solveOnceForTest()
+		assertTrue(bgRef.solveWindowSyncForReplay(tBgNs, 0.0))
 		val bgSnap = bgRef.getLatestResult()
 		assertEquals(0.0, bgSnap.psiBgDeg[IkDefaults.IMU_HIP], 1e-9, "BgRef must zero psiBgDeg on optical HIP")
-		assertEquals(0.0, bgSnap.mBgDeg[IkDefaults.IMU_HIP], 1e-9, "BgRef must zero mBgDeg on optical HIP")
-		assertEquals(0.0, bgSnap.mountFisher[IkDefaults.IMU_HIP], 1e-9, "BgRef must zero mountFisher on optical HIP")
+		assertEquals(BackgroundReferenceEstimator.OBS_UNOBSERVABLE, bgSnap.obsState[IkDefaults.IMU_HIP])
+		for (i in 0..6) {
+			assertEquals(0.0, bgSnap.lsPub7x7[i], 1e-9)
+			assertEquals(0.0, bgSnap.lsPub7x7[i * 7], 1e-9)
+		}
+		bgRef.shutdown()
 
 		// 6. ContinuousMountingCalibrator: never writes mount/reset mutations to optical HIP
 		val optHipHeadingBefore = viveHip.resetsHandler.getWorldHeadingFix()
@@ -276,19 +272,18 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 			planarity = DoubleArray(ContinuousMountingCalibrator.NUM_TRACKERS) { 25.0 },
 			confident = confAll,
 			connected = confAll,
-			mermaidRefined = false,
-			mermaidDeltaDeg = DoubleArray(ContinuousMountingCalibrator.NUM_TRACKERS),
 			walkFwdSamples = 0,
-			result = ContinuousMountingCalibrator.MountingResult(6, 6, emptyList(), false, "ok"),
+			result = ContinuousMountingCalibrator.MountingResult(6, 6, emptyList(), "ok"),
 		)
 		ContinuousMountingCalibrator.applyOutcomeToSkeleton(dummyOutcome, skelM1)
 		assertTrue(quatAngleDeg(viveHip.resetsHandler.getWorldHeadingFix(), optHipHeadingBefore) < 1e-5, "ContinuousMounting must not mutate optical HIP heading")
 		assertTrue(quatAngleDeg(viveHip.resetsHandler.mountRotFix, optHipMountBefore) < 1e-5, "ContinuousMounting must not mutate optical HIP mountRotFix")
 
 		// 7. SessionShiftDetector: optical HIP slot ignored even under 50 deg rotation shift
-		val shiftDet = SessionShiftDetector()
+		val sharedRing = SharedRawPoseRing()
+		val posture = PostureAndStandingState()
+		val shiftDet = SessionShiftDetector(boundRing = sharedRing)
 		var tShNs = 60_000_000_000L
-		val guardClean = HmdRecenterGuard()
 		// Baseline still window
 		for (step in 0 until 80) {
 			head.position = Vector3(0f, 1.65f, 0f)
@@ -296,7 +291,9 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 			setLastDataTickNs(head, tShNs)
 			viveHip.setRotation(Quaternion.IDENTITY)
 			m1Trackers.drop(1).forEach { setLastDataTickNs(it, tShNs) }
-			shiftDet.ingestFromSkeleton(skelM1, tShNs, guardClean)
+			sharedRing.ingestFromSkeleton(skelM1, tShNs)
+			posture.updateFromSkeleton(skelM1, tShNs, sharedRing = sharedRing)
+			shiftDet.stepFromSharedRing(sharedRing, posture, tShNs)
 			tShNs += 20_000_000L
 		}
 		// Rotate ONLY optical HIP by 50 deg -> must never trigger shift detection on optical slot
@@ -304,7 +301,9 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		for (step in 0 until 120) {
 			setLastDataTickNs(head, tShNs)
 			m1Trackers.drop(1).forEach { setLastDataTickNs(it, tShNs) }
-			shiftDet.ingestFromSkeleton(skelM1, tShNs, guardClean)
+			sharedRing.ingestFromSkeleton(skelM1, tShNs)
+			posture.updateFromSkeleton(skelM1, tShNs, sharedRing = sharedRing)
+			shiftDet.stepFromSharedRing(sharedRing, posture, tShNs)
 			tShNs += 20_000_000L
 		}
 		val shiftSnap = shiftDet.evaluateWindowNow()

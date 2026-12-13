@@ -27,13 +27,14 @@ data class IkHeadingConfig(
 	var warmStartStraps: Boolean = true,
 	var proportionsPromptDismissed: Boolean = false,
 	var lowImpactScheduling: Boolean = true,
-	var poseDisagreementGuardEnabled: Boolean = false,
 	var onlineMountingEnabled: Boolean = true,
 	var seatedDriftEnabled: Boolean = true,
 	var seatedTorsoFenceEnabled: Boolean = true,
 	var backgroundReferenceEstimatorEnabled: Boolean = true,
 	var savedStrapTimestampMs: Long = 0L,
 	var savedStrapOffsets: MutableMap<String, List<Double>> = LinkedHashMap(),
+	// Bits 6 and 7 identify measured upper-arm lever arms. Older files have no provenance.
+	var savedArmMeasurementMask: Int = 0,
 	var savedMountingTimestampMs: Long = 0L,
 	var savedMountingOffsetsDeg: MutableList<Double> = ArrayList(),
 	var sharkEnabled: Boolean = true,
@@ -63,13 +64,13 @@ data class IkHeadingConfig(
 			warmStartStraps = warmStartStraps,
 			proportionsPromptDismissed = proportionsPromptDismissed,
 			lowImpactScheduling = lowImpactScheduling,
-			poseDisagreementGuardEnabled = poseDisagreementGuardEnabled,
 			onlineMountingEnabled = onlineMountingEnabled,
 			seatedDriftEnabled = seatedDriftEnabled,
 			seatedTorsoFenceEnabled = seatedTorsoFenceEnabled,
 			backgroundReferenceEstimatorEnabled = backgroundReferenceEstimatorEnabled,
 			savedStrapTimestampMs = savedStrapTimestampMs,
 			savedStrapOffsets = offsetsCopy,
+			savedArmMeasurementMask = savedArmMeasurementMask,
 			savedMountingTimestampMs = savedMountingTimestampMs,
 			savedMountingOffsetsDeg = mountingCopy,
 			sharkEnabled = sharkEnabled,
@@ -237,6 +238,7 @@ class IkHeadingConfigManager(private val configFile: Path) {
 			if (loaded.savedStrapOffsets.isNotEmpty() && !isValidSavedStrapOffsets(loaded.savedStrapOffsets)) {
 				LogManager.warning("[IkHeadingConfig] Discarding corrupted/out-of-bounds savedStrapOffsets on load")
 				loaded.savedStrapOffsets.clear()
+				loaded.savedArmMeasurementMask = 0
 				loaded.savedStrapTimestampMs = 0L
 			}
 			if (loaded.savedMountingOffsetsDeg.isNotEmpty() && !isValidSavedMountingOffsets(loaded.savedMountingOffsetsDeg)) {

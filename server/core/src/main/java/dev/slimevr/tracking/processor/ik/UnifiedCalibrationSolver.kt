@@ -42,11 +42,11 @@ data class StrapPriorFitReport(
  * Jointly solves for skeleton bone lengths (or holds them strictly fixed when
  * [SolveConfig.fixedBoneLengths] is true), arbitrary `SO(3)` tracker mounting orientations,
  * continuous playspace floor offset `yFloorM`, 3D strap lever arms `uHat`, per-IMU yaw-drift
- * splines `dpsi_i(t)`, `O_24` accelerometer polarity quarantine, role verification, and
+ * splines `dpsi_i(t)`, `Rz` accelerometer polarity quarantine, role verification, and
  * block-clustered Huber-White sandwich Laplace covariance (`sigma_post`, `gamma_j`).
  *
  * External 6-DoF optical trackers (`isImu == false` or `hasAcceleration == false`) are gated out of
- * Stage 0 `O_24` polarity checks, `R5` `zpSVF4` accel edges, IMU-accel role terms, and `R8`
+ * Stage 0 `Rz` polarity checks, `R5` `zpSVF4` accel edges, IMU-accel role terms, and `R8`
  * yaw-drift splines (`dpsi(t) == 0`) while participating at full weight in kinematic pose/FK factors.
  */
 internal object UnifiedCalibrationSolver {
@@ -115,18 +115,15 @@ internal object UnifiedCalibrationSolver {
 	const val DRIFT_ARM_FLOOR_DEG = 3.0
 	const val DRIFT_ARM_MAX_RATE_DPM = 15.0
 
-	// Card-6 defaults (runtime-parameterized via SolveConfig)
+	// Card-6 defaults
 	// Stage 3A closed-chain body/leg slots retain heavy-tailed Student-t(1) (4.2 deg/min scale,
 	// 0.06 deg/s/sqrt(s) BI) paired with duration-scaled box bounds; Stage 3B open-chain floating
-	// upper-arm slots default to strictly convex Pseudo-Huber (r8ArmUsePseudoHuber = true, d = 3.0)
+	// upper-arm slots default to strictly convex Pseudo-Huber (d = 3.0)
 	// to eliminate redescending Cauchy cliff runaway under unmodeled scapula protraction.
 	const val DEFAULT_R8_SIGMA_BIAS_DEG = 0.07
 	const val DEFAULT_R8_Q_BI_DEG = 0.06
-	const val DEFAULT_R8_USE_PSEUDO_HUBER = false
-	const val DEFAULT_R8_ARM_USE_PSEUDO_HUBER = true
 	const val DEFAULT_R8_PSEUDO_HUBER_D = 3.0
 	const val DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
-	const val DEFAULT_SPINE_PRIOR_NEFF_NORM = true
 	const val DEFAULT_ARM_SIG_DIST_M = 0.025
 	const val ARM_KSTA_PRIOR_MU: Double = 0.955
 	const val ARM_KSTA_PRIOR_SIG: Double = 0.025
@@ -165,13 +162,14 @@ internal object UnifiedCalibrationSolver {
 
 	data class AccelPolarityFault(
 		val slot: Int,
-		/** Uses [IkMath] O_24 ordering (0=I, 1=Rx180, 2=Ry180, 3=Rz180); never pass directly into Tracker.accelPolarityOp (which uses [IkDefaults] ordering). */
 		val o24Index: Int,
 		val label: String,
 		val votes: Int,
 		val r2: Double,
 		val vertCorr: Double,
-	)
+	) {
+		val polarityOp: Int get() = o24Index
+	}
 
 	data class StandAnchorInput(
 		val hasExplicitStandWindow: Boolean,
@@ -188,10 +186,8 @@ internal object UnifiedCalibrationSolver {
 		val hmdRot: FloatArray,
 		val connMask: IntArray?,
 		val freshMask: IntArray?,
-		val connPerSlot: BooleanArray?,
-		val freshPerSlot: BooleanArray?,
-		val qRaw: FloatArray,
-		val aRaw: FloatArray,
+		val qRaw: CaptureFloats,
+		val aRaw: CaptureFloats,
 		val hasHandL: BooleanArray? = null,
 		val handPosL: FloatArray? = null,
 		val hasHandRotL: BooleanArray? = null,
@@ -206,8 +202,6 @@ internal object UnifiedCalibrationSolver {
 		val slotMapping: IntArray? = null,
 		val isImu: BooleanArray? = null,
 		val hasAcceleration: BooleanArray? = null,
-		val trackerWorldPos: FloatArray? = null,
-		val hasTrackerWorldPos: BooleanArray? = null,
 	)
 
 	data class SolveConfig(
@@ -218,26 +212,11 @@ internal object UnifiedCalibrationSolver {
 		val standAnchor: StandAnchorInput? = null,
 		val uNomPriors: Array<DoubleArray>? = null,
 		val usingLearnedU: Boolean = false,
-		val enableO24PolarityCheck: Boolean = true,
 		val enableRoleVerification: Boolean = true,
 		val blindUnassignedMode: Boolean = false,
-		val enableDriftSplines: Boolean = true,
-		val computeStrapWarmStart: Boolean = true,
-		val pacer: CooperativePacer? = null,
 		val polarityMode: String = "auto",
-		val uniformSampling: Boolean = true,
-		val fsWork: Double = 40.0,
 		val handOffsetY: Double = R_RAD_CTRL,
 		val handOffsetZ: Double = R_AX_CTRL,
-		// Runtime-parameterized Card-6 physics fields
-		val r8SigmaBiasDeg: Double = DEFAULT_R8_SIGMA_BIAS_DEG,
-		val r8QBiDeg: Double = DEFAULT_R8_Q_BI_DEG,
-		val r8UsePseudoHuber: Boolean = DEFAULT_R8_USE_PSEUDO_HUBER,
-		val r8PseudoHuberD: Double = DEFAULT_R8_PSEUDO_HUBER_D,
-		val spineCoplSigmaRad: Double = DEFAULT_SPINE_COPL_SIGMA_RAD,
-		val spinePriorNeffNorm: Boolean = DEFAULT_SPINE_PRIOR_NEFF_NORM,
-		val armSigDistM: Double = DEFAULT_ARM_SIG_DIST_M,
-		val r8ArmUsePseudoHuber: Boolean = DEFAULT_R8_ARM_USE_PSEUDO_HUBER,
 	)
 
 	data class SolveResult(
@@ -277,8 +256,6 @@ internal object UnifiedCalibrationSolver {
 		val connected: BooleanArray,
 		val peakTiltDeg: DoubleArray,
 		val planarity: DoubleArray,
-		val mermaidRefined: Boolean,
-		val mermaidDeltaDeg: DoubleArray,
 		val walkFwdSamples: Int,
 		// 3. Arms & Activity Counters
 		val armsSolved: Boolean,
@@ -299,6 +276,7 @@ internal object UnifiedCalibrationSolver {
 		val swapCandidates: List<SwapCandidate>,
 		val swapSnrLr: Double,
 		val swapLrConfident: Boolean,
+		val armSidesKnown: Boolean,
 		val swapBayesLogFactor: Double,
 		// 7. Diagnostics
 		val chi2PerDof: Double,
@@ -307,7 +285,9 @@ internal object UnifiedCalibrationSolver {
 		val rawSlotForCanonical: IntArray = IntArray(MAX_BODY_SLOTS) { it },
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
-	)
+	) {
+		val accelPolarityOp: IntArray get() = accelPolarityO24Idx
+	}
 
 	/**
 	 * Exact algebraic bridge mapping Unified SysID's stand-canonicalized `SO(3)` mounting
@@ -440,13 +420,11 @@ internal object UnifiedCalibrationSolver {
 		out9[outOff + 8] = kw6 * r2 + kw7 * r5 + kw8 * r8
 	}
 
-	internal fun rollingMeanSame(src: DoubleArray, win: Int, out: DoubleArray) {
-		val n = src.size
+	internal fun rollingMeanSame(src: DoubleArray, win: Int, out: DoubleArray, n: Int = src.size, psum: DoubleArray = DoubleArray(n + 1)) {
 		if (n == 0) return
 		val w = max(1, win)
 		val halfL = w / 2
 		val halfR = w - 1 - halfL
-		val psum = DoubleArray(n + 1)
 		for (i in 0 until n) psum[i + 1] = psum[i] + src[i]
 		val invW = 1.0 / w
 		for (i in 0 until n) {
@@ -470,7 +448,7 @@ internal object UnifiedCalibrationSolver {
 		t: DoubleArray,
 		valid: BooleanArray,
 		tauS: Double,
-		scratch: IkMath.ZpFilterScratch,
+		scratch: ZpFilterScratch,
 		out: DoubleArray,
 		chunkIn: DoubleArray,
 		chunkOut: DoubleArray,
@@ -490,163 +468,60 @@ internal object UnifiedCalibrationSolver {
 			if (len >= 12) {
 				System.arraycopy(t, i, chunkT, 0, len)
 				System.arraycopy(x, i * d, chunkIn, 0, len * d)
-				IkMath.zpFiltFiltExactWithScratch(
-					x = chunkIn,
-					n = len,
-					d = d,
-					t = chunkT,
-					tauS = tauS,
-					zeta = 0.7071067811865476,
-					gapResetS = GAP_RESET_S,
-					out = chunkOut,
-					scratch = scratch,
-					pacer = pacer,
-				)
+				if (!DspFilters.zpFiltFiltExact(
+						x = chunkIn,
+						n = len,
+						d = d,
+						t = chunkT,
+						tauS = tauS,
+						zeta = 0.7071067811865476,
+						gapResetS = GAP_RESET_S,
+						out = chunkOut,
+						scratch = scratch,
+						pacer = pacer,
+					)
+				) {
+					throw java.util.concurrent.CancellationException()
+				}
 				System.arraycopy(chunkOut, 0, out, i * d, len * d)
 			}
 			i = j
 		}
 	}
 
-	internal fun omegaWorldFromQuats(
-		qFlat: DoubleArray,
-		n: Int,
-		dt: Double,
-		outW3: DoubleArray,
-		valid: BooleanArray? = null,
-	) {
-		outW3.fill(0.0, 0, n * 3)
-		if (valid == null) {
-			if (n < 3) return
-		} else if (n <= 1) {
-			return
-		}
-		val rPrev = DoubleArray(9)
-		val rNext = DoubleArray(9)
-		val dR = DoubleArray(9)
-		val rv = DoubleArray(3)
-		val invDt = 1.0 / max(dt, 1e-4)
-		val inv2Dt = 0.5 * invDt
-		if (valid == null) {
-			for (i in 1 until n - 1) {
-				val pOff = (i - 1) * 4
-				val nOff = (i + 1) * 4
-				IkMath.quatToMat3(qFlat[pOff], qFlat[pOff + 1], qFlat[pOff + 2], qFlat[pOff + 3], rPrev, 0)
-				IkMath.quatToMat3(qFlat[nOff], qFlat[nOff + 1], qFlat[nOff + 2], qFlat[nOff + 3], rNext, 0)
-				IkMath.mat3MulTransB(rNext, 0, rPrev, 0, dR, 0)
-				IkMath.so3Log(dR, 0, rv, 0)
-				val oOff = i * 3
-				outW3[oOff + 0] = rv[0] * inv2Dt
-				outW3[oOff + 1] = rv[1] * inv2Dt
-				outW3[oOff + 2] = rv[2] * inv2Dt
-			}
-			System.arraycopy(outW3, 3, outW3, 0, 3)
-			System.arraycopy(outW3, (n - 2) * 3, outW3, (n - 1) * 3, 3)
-			return
-		}
+	// Central differences inside a run, one-sided at its two ends. A singleton
+	// contributes no derivative. Never cross an invalid sample to find a neighbor.
+	private inline fun differentiate(n: Int, valid: BooleanArray, dt: Double, emit: (Int, Int, Int, Double) -> Unit) {
+		val rate = 1.0 / dt
 		for (i in 0 until n) {
 			if (!valid[i]) continue
-			val hasPrev = i > 0 && valid[i - 1]
-			val hasNext = i + 1 < n && valid[i + 1]
-			val pIdx: Int
-			val nIdx: Int
-			val scale: Double
-			when {
-				hasPrev && hasNext -> {
-					pIdx = i - 1
-					nIdx = i + 1
-					scale = inv2Dt
-				}
-
-				hasNext -> {
-					pIdx = i
-					nIdx = i + 1
-					scale = invDt
-				}
-
-				hasPrev -> {
-					pIdx = i - 1
-					nIdx = i
-					scale = invDt
-				}
-
-				else -> continue
-			}
-			val pOff = pIdx * 4
-			val nOff = nIdx * 4
-			IkMath.quatToMat3(qFlat[pOff], qFlat[pOff + 1], qFlat[pOff + 2], qFlat[pOff + 3], rPrev, 0)
-			IkMath.quatToMat3(qFlat[nOff], qFlat[nOff + 1], qFlat[nOff + 2], qFlat[nOff + 3], rNext, 0)
-			IkMath.mat3MulTransB(rNext, 0, rPrev, 0, dR, 0)
-			IkMath.so3Log(dR, 0, rv, 0)
-			val oOff = i * 3
-			outW3[oOff + 0] = rv[0] * scale
-			outW3[oOff + 1] = rv[1] * scale
-			outW3[oOff + 2] = rv[2] * scale
+			val left = if (i > 0 && valid[i - 1]) i - 1 else i
+			val right = if (i + 1 < n && valid[i + 1]) i + 1 else i
+			if (right > left) emit(i, left, right, rate / (right - left))
 		}
 	}
 
-	internal fun uniformGrad(
-		src: DoubleArray,
-		n: Int,
-		d: Int,
-		dt: Double,
-		out: DoubleArray,
-		valid: BooleanArray? = null,
-	) {
-		if (n <= 1) {
-			out.fill(0.0, 0, n * d)
-			return
+	internal fun omegaWorldFromQuats(q: DoubleArray, n: Int, dt: Double, out: DoubleArray, valid: BooleanArray) {
+		out.fill(0.0, 0, n * 3)
+		val a = DoubleArray(9)
+		val b = DoubleArray(9)
+		val rotation = DoubleArray(9)
+		val vector = DoubleArray(3)
+		differentiate(n, valid, dt) { i, left, right, scale ->
+			val l = left * 4
+			val r = right * 4
+			IkMath.quatToMat3(q[l], q[l + 1], q[l + 2], q[l + 3], a, 0)
+			IkMath.quatToMat3(q[r], q[r + 1], q[r + 2], q[r + 3], b, 0)
+			IkMath.mat3MulTransB(b, 0, a, 0, rotation, 0)
+			IkMath.so3Log(rotation, 0, vector, 0)
+			for (j in 0..2) out[3 * i + j] = vector[j] * scale
 		}
-		val invDt = 1.0 / max(dt, 1e-4)
-		val inv2Dt = 0.5 * invDt
-		if (valid == null) {
-			for (c in 0 until d) {
-				out[c] = (src[d + c] - src[c]) * invDt
-			}
-			for (i in 1 until n - 1) {
-				val pOff = (i - 1) * d
-				val nOff = (i + 1) * d
-				val oOff = i * d
-				for (c in 0 until d) {
-					out[oOff + c] = (src[nOff + c] - src[pOff + c]) * inv2Dt
-				}
-			}
-			val lastOff = (n - 1) * d
-			val prevOff = (n - 2) * d
-			for (c in 0 until d) {
-				out[lastOff + c] = (src[lastOff + c] - src[prevOff + c]) * invDt
-			}
-			return
-		}
-		for (i in 0 until n) {
-			val oOff = i * d
-			if (!valid[i]) {
-				for (c in 0 until d) out[oOff + c] = 0.0
-				continue
-			}
-			val hasPrev = i > 0 && valid[i - 1]
-			val hasNext = i + 1 < n && valid[i + 1]
-			when {
-				hasPrev && hasNext -> {
-					val pOff = (i - 1) * d
-					val nOff = (i + 1) * d
-					for (c in 0 until d) out[oOff + c] = (src[nOff + c] - src[pOff + c]) * inv2Dt
-				}
+	}
 
-				hasNext -> {
-					val nOff = (i + 1) * d
-					for (c in 0 until d) out[oOff + c] = (src[nOff + c] - src[oOff + c]) * invDt
-				}
-
-				hasPrev -> {
-					val pOff = (i - 1) * d
-					for (c in 0 until d) out[oOff + c] = (src[oOff + c] - src[pOff + c]) * invDt
-				}
-
-				else -> {
-					for (c in 0 until d) out[oOff + c] = 0.0
-				}
-			}
+	internal fun uniformGrad(src: DoubleArray, n: Int, d: Int, dt: Double, out: DoubleArray, valid: BooleanArray) {
+		out.fill(0.0, 0, n * d)
+		differentiate(n, valid, dt) { i, left, right, scale ->
+			for (j in 0 until d) out[i * d + j] = (src[right * d + j] - src[left * d + j]) * scale
 		}
 	}
 
@@ -779,8 +654,8 @@ internal object UnifiedCalibrationSolver {
 		val aFilt: Array<FloatArray?>, // MAX_BODY_SLOTS x (n * 3)
 		val wFilt: Array<FloatArray?>, // MAX_BODY_SLOTS x (n * 3)
 		val alphaFilt: Array<FloatArray?>, // MAX_BODY_SLOTS x (n * 3)
+		val accelOk: Array<BooleanArray?>,
 		val imuOk: Array<BooleanArray?>, // MAX_BODY_SLOTS x n
-		val trackerPosOpt: Array<FloatArray?>, // MAX_BODY_SLOTS x (n * 3) optional 6-DoF optical world pos
 		val armsResetModes: Array<ArmsResetModes> = Array(MAX_BODY_SLOTS) { ArmsResetModes.BACK },
 		val spliceBreakTimes: DoubleArray = DoubleArray(0),
 	) {
@@ -791,7 +666,7 @@ internal object UnifiedCalibrationSolver {
 				wFilt[k] = null
 				alphaFilt[k] = null
 				imuOk[k] = null
-				trackerPosOpt[k] = null
+				accelOk[k] = null
 			}
 			ctrlPos[0] = null
 			ctrlPos[1] = null
@@ -845,49 +720,6 @@ internal object UnifiedCalibrationSolver {
 
 	internal val DEFAULT_INTERNAL_BONES13: DoubleArray = slimevrBonesToInternal(DoubleArray(0))
 
-	// Stage forwarding members (keep package-external callers and unit tests source-compatible)
-	internal fun prepCtrlPos(
-		tRaw: DoubleArray,
-		tU: DoubleArray,
-		nearIdx: IntArray,
-		gapOk: BooleanArray,
-		yStepCorr: DoubleArray,
-		hh: BooleanArray,
-		hp: FloatArray,
-		hmdPosRaw: FloatArray,
-		hmdPosTrim: FloatArray,
-		trim: Int,
-		nTrim: Int,
-		fsWork: Double,
-		work3A: DoubleArray,
-		validU: BooleanArray,
-		filtValidU: BooleanArray,
-		coresetValidU: BooleanArray,
-	): Boolean = prepCtrlPosImpl(
-		tRaw, tU, nearIdx, gapOk, yStepCorr, hh, hp, hmdPosRaw, hmdPosTrim,
-		trim, nTrim, fsWork, work3A, validU, filtValidU, coresetValidU,
-	)
-
-	internal fun preprocessCapture(input: CaptureInput, config: SolveConfig): PreprocessedStream? = preprocessCaptureImpl(input, config)
-
-	internal fun selectStandAnchor(
-		proc: PreprocessedStream,
-		standAnchor: StandAnchorInput?,
-	): StandAnchorResult = selectStandAnchorImpl(proc, standAnchor)
-
-	internal fun sanitizeInternalBonesToBounds(
-		bf: DoubleArray,
-		lb: DoubleArray,
-		ub: DoubleArray,
-		out: DoubleArray,
-	) = sanitizeInternalBonesToBoundsImpl(bf, lb, ub, out)
-
-	internal fun projectStrapEdgeWarmStart(
-		eIdx: Int,
-		raw6: DoubleArray,
-		bonesOut: DoubleArray,
-	): DoubleArray = projectStrapEdgeWarmStartImpl(eIdx, raw6, bonesOut)
-
 	// -----------------------------------------------------------------------
 	// Public Entry Point
 	// -----------------------------------------------------------------------
@@ -936,8 +768,6 @@ internal object UnifiedCalibrationSolver {
 			connected = BooleanArray(MAX_BODY_SLOTS),
 			peakTiltDeg = DoubleArray(MAX_BODY_SLOTS),
 			planarity = DoubleArray(MAX_BODY_SLOTS),
-			mermaidRefined = false,
-			mermaidDeltaDeg = DoubleArray(MAX_BODY_SLOTS),
 			walkFwdSamples = 0,
 			armsSolved = false,
 			armFrames = 0,
@@ -950,14 +780,17 @@ internal object UnifiedCalibrationSolver {
 			accelPolarityO24Idx = IntArray(MAX_BODY_SLOTS),
 			accelPolarityQuarantinedMask = 0,
 			accelPolarityFaults = emptyList(),
-			predictedSlots = IntArray(kSlots) { it },
+			predictedSlots = IntArray(kSlots) { -1 },
 			swapCandidates = emptyList(),
 			swapSnrLr = 0.0,
 			swapLrConfident = false,
+			armSidesKnown = false,
 			swapBayesLogFactor = 0.0,
 			chi2PerDof = 0.0,
 			lmIterations = 0,
-			rawSlotForCanonical = IntArray(MAX_BODY_SLOTS) { if (it < kSlots) it else -1 },
+			rawSlotForCanonical = IntArray(MAX_BODY_SLOTS) { -1 },
+			accelPolarityFaultMask = 0,
+			accelPolarityEvaluatedMask = 0,
 		)
 	}
 
@@ -967,35 +800,11 @@ internal object UnifiedCalibrationSolver {
 		computeFitReport = false,
 	).result
 
-	@JvmOverloads
-	fun solveWithStrapFit(
-		input: CaptureInput,
-		config: SolveConfig,
-		priorUInBnew: Array<DoubleArray>? = null,
-		priorUInBnewMap: Map<String, DoubleArray>? = null,
-		priorValidMask: Int = 0,
-		priorRRightOldQ4: DoubleArray? = null,
-		priorHasMnt: BooleanArray? = null,
-	): Pair<SolveResult, StrapPriorFitReport> {
-		val out = solveWithStrapFitAndSpliceFlag(
-			input = input,
-			config = config,
-			computeFitReport = true,
-			priorUInBnew = priorUInBnew,
-			priorUInBnewMap = priorUInBnewMap,
-			priorValidMask = priorValidMask,
-			priorRRightOldQ4 = priorRRightOldQ4,
-			priorHasMnt = priorHasMnt,
-		)
-		return out.result to out.fitReport
-	}
-
 	internal fun solveWithStrapFitAndSpliceFlag(
 		input: CaptureInput,
 		config: SolveConfig,
 		computeFitReport: Boolean = true,
 		priorUInBnew: Array<DoubleArray>? = null,
-		priorUInBnewMap: Map<String, DoubleArray>? = null,
 		priorValidMask: Int = 0,
 		priorRRightOldQ4: DoubleArray? = null,
 		priorHasMnt: BooleanArray? = null,
@@ -1003,7 +812,7 @@ internal object UnifiedCalibrationSolver {
 		var proc: PreprocessedStream? = null
 		try {
 			// Stage 0A: Zero-phase 40 Hz streaming preprocessing
-			proc = preprocessCapture(input, config)
+			proc = preprocessCapture(input)
 				?: return SolveWithStrapFitOutcome(
 					result = buildFallbackResult(config, input.kSlots, "Capture too short or no connected body trackers"),
 					fitReport = buildEmptyStrapFitReport(),
@@ -1011,11 +820,11 @@ internal object UnifiedCalibrationSolver {
 				)
 
 			// Stage 0B: O_24 accel polarity verification via iterative sparse peeling (IMU slots only!)
-			val polMode = if (config.enableO24PolarityCheck) config.polarityMode else "off"
-			val pol = detectAndHandleAccelPolarity(proc, polMode, config.pacer)
+			val pol = detectAndHandleAccelPolarity(proc, mode = config.polarityMode)
 
 			// Stage 1A: Floor-invariant stand anchor t_0 (or external StandLock passthrough)
-			val stand = selectStandAnchor(proc, config.standAnchor)
+			val work = RoleScratch(proc.n)
+			val stand = selectStandAnchor(proc, config.standAnchor, work)
 
 			// Stage 1B: Centered Bayes-factor role verification + forearm-sphere constancy
 			val roleCheck = verifyAndReassignRoles(
@@ -1023,15 +832,23 @@ internal object UnifiedCalibrationSolver {
 				stand = stand,
 				quarantined = pol.quarantinedForSolver,
 				enable = config.enableRoleVerification,
+				work = work,
 				blindMode = config.blindUnassignedMode,
-				pacer = config.pacer,
+				pacer = null,
 			)
+			if (config.blindUnassignedMode && !roleCheck.identified) {
+				return SolveWithStrapFitOutcome(
+					result = buildFallbackResult(config, input.kSlots, "Not enough shared motion to identify every tracker"),
+					fitReport = buildEmptyStrapFitReport(),
+					hasSpliceBreaks = proc.spliceBreakTimes.isNotEmpty(),
+				)
+			}
 			if (roleCheck.swapped) {
 				applyRolePermutationInPlace(proc, stand, pol, roleCheck.permToCanonical)
 			}
 
 			// Stage 2: Independent per-chain pose-space FPS coresets ("white balls on water")
-			val coresets = buildChainCoresets(proc, stand, config.uniformSampling, config.pacer)
+			val coresets = buildChainCoresets(proc, stand)
 
 			// Stage 1C: Exact global S^1 azimuth basin search
 			val s1Init = globalS1AzimuthInit(proc, stand, coresets, pol.quarantinedForSolver, config)
@@ -1073,8 +890,21 @@ internal object UnifiedCalibrationSolver {
 				}
 			}
 
+			// Prior rows belong to old *roles*, not the discovery order of a capture.
+			// Exclude moved and quarantined endpoints before the fit, not only
+			// during verification. Missing rows use the anatomical cold prior.
+			val oldRoles = roleCheck.permToCanonical
+			val fitConfig = if (config.uNomPriors != null && (roleCheck.swapped || postQuarantinedMask != 0)) {
+				val keep = ContinuousMountingCalibrator.buildAllowKeepMask(oldRoles, postQuarantinedMask)
+				val prior = config.uNomPriors.copyOf()
+				for (e in keep.indices) if (!keep[e] && e < prior.size) prior[e] = DoubleArray(0)
+				config.copy(uNomPriors = prior)
+			} else {
+				config
+			}
+
 			// Stage 3 & 4: Unified Lie-Group MAP Bundle Adjustment + Huber-White Sandwich Laplace Covariance
-			val mapBundle = solveUnifiedMapInternal(
+			val mapBundle = solveUnifiedMap(
 				activeSlots = activeSlots,
 				slotIsImu = slotIsImu,
 				slotHasAccel = slotHasAccel,
@@ -1087,7 +917,7 @@ internal object UnifiedCalibrationSolver {
 				stand = stand,
 				coresets = coresets,
 				s1Init = s1Init,
-				config = config,
+				config = fitConfig,
 			)
 			val mapOut = mapBundle.mapOut
 
@@ -1139,7 +969,7 @@ internal object UnifiedCalibrationSolver {
 					rawSlotForCanonical[canSlot] = origRaw
 				}
 			}
-			val lrSnr = abs(roleCheck.lrSignedM) / 0.004
+			val lrSnr = roleCheck.snrLr
 			val armSummary = if (armsSolved) {
 				"Arms solved (${coresets.arms.size} side(s), RMS ${String.format(java.util.Locale.ROOT, "%.2f", mapOut.armRmsCm)} cm)"
 			} else if (coresets.arms.isEmpty()) {
@@ -1183,8 +1013,6 @@ internal object UnifiedCalibrationSolver {
 				connected = connected,
 				peakTiltDeg = coresets.peakTiltDeg,
 				planarity = coresets.planarity,
-				mermaidRefined = false,
-				mermaidDeltaDeg = DoubleArray(MAX_BODY_SLOTS),
 				walkFwdSamples = coresets.walkFwdSamples,
 				armsSolved = armsSolved,
 				armFrames = coresets.totalArmFrames,
@@ -1200,7 +1028,8 @@ internal object UnifiedCalibrationSolver {
 				predictedSlots = predictedSlots,
 				swapCandidates = roleCheck.swapCandidates,
 				swapSnrLr = lrSnr,
-				swapLrConfident = abs(roleCheck.lrSignedM) > 0.06,
+				swapLrConfident = abs(roleCheck.lrSignedM) > 0.06 && lrSnr >= 15.0,
+				armSidesKnown = roleCheck.armKnown,
 				swapBayesLogFactor = roleCheck.margin,
 				chi2PerDof = mapOut.chi2PerDof,
 				lmIterations = mapOut.lmIterations,
@@ -1218,10 +1047,9 @@ internal object UnifiedCalibrationSolver {
 					minCompGamma = mapBundle.minCompGamma,
 					strapWarmStart = mapOut.strapWarmStart,
 					rSensorToBone = rSensorToBone,
-					rawSlotForCanonical = rawSlotForCanonical,
+					priorRoles = oldRoles,
 					mountConfident = mountConfident,
 					priorUInBnew = priorUInBnew,
-					priorUInBnewMap = priorUInBnewMap,
 					priorValidMask = priorValidMask,
 					priorRRightOldQ4 = priorRRightOldQ4,
 					priorHasMnt = priorHasMnt,
@@ -1237,5 +1065,12 @@ internal object UnifiedCalibrationSolver {
 		} finally {
 			proc?.release()
 		}
+	}
+}
+
+/** Cancellation is cooperative. Inference never commits results itself. */
+internal fun checkCalculation(pacer: CooperativePacer? = null) {
+	if (Thread.currentThread().isInterrupted || pacer?.maybeYieldNow() == true) {
+		throw java.util.concurrent.CancellationException()
 	}
 }

@@ -249,7 +249,7 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 				LogManager.info(
 					"[TrackerServer] Pre-protocol-22 extension sensor $trackerId on ${connection.name} " +
 						"(protocol=${connection.protocolVersion}, board=${connection.boardType}): " +
-						"wire protocol omits per-sensor IMU_ROTATION; runtime O_24 polarity verifier will validate " +
+						"wire protocol omits per-sensor IMU_ROTATION; runtime Rz polarity verifier will validate " +
 						"acceleration frame (recommend updating tracker firmware to protocol >= 22).",
 				)
 			}
@@ -437,7 +437,7 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 					// Keep uniform R_z(-90) for protocol < 22 (do not blindly flip sensorId > 0):
 					// < 22 omits per-sensor IMU_ROTATION on the wire and DIY/custom extensions vary,
 					// so official DEG_90 extensions (R_z(180)) and custom < 22 mismatches are normalized
-					// canonically at runtime via verified O_24 polarity estimation.
+					// canonically at runtime via verified Rz polarity estimation.
 					if (connection.protocolVersion >= 22) {
 						tracker.setAcceleration(packet.acceleration)
 					} else {

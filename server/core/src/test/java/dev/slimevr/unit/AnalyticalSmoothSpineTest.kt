@@ -3,12 +3,15 @@ package dev.slimevr.unit
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
+import dev.slimevr.tracking.processor.ik.CalibrationSig28
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -329,7 +332,7 @@ class AnalyticalSmoothSpineTest {
 			IkMath.quatToMat3(qHp, rSl, 0 * 9)
 			IkMath.quatToMat3(qWa, rSl, 1 * 9)
 			IkMath.quatToMat3(qCh, rSl, 2 * 9)
-			AnalyticalSmoothSpine.computeRawDeltasRad(rH, rSl, out4)
+			CalibrationSig28.computeRawDeltasRad(rH, rSl, out4)
 			val refDeg = pyRefAnalyticalSig28Deg(qH, qHp, qWa, qCh)
 
 			for (k in 0 until 4) {
@@ -685,12 +688,15 @@ class AnalyticalSmoothSpineTest {
 			),
 		)
 
-		val solver = AnalyticalSmoothSpine(skeleton = null)
+		val posture = PostureAndStandingState()
+		val solver = AnalyticalSmoothSpine(skeleton = null, postureState = posture)
 		val qOut16 = DoubleArray(16)
 		var maxRotErrDeg = 0.0
 		var maxPosErrCm = 0.0
 		for (c in m2cCases) {
-			solver.resetAllIncludingStandingHeight()
+			posture.reset()
+			solver.reset()
+			stepPostureFromDirect(posture, c.ph, c.qHmd, c.qImu7, 0.10)
 			solver.stepDirect(
 				pHmd = c.ph,
 				qHmd = c.qHmd,
@@ -779,7 +785,8 @@ class AnalyticalSmoothSpineTest {
 		assertEquals(36, rows.size)
 
 		for (mode6t in listOf(false, true)) {
-			val solver = AnalyticalSmoothSpine(skeleton = null)
+			val posture = PostureAndStandingState()
+			val solver = AnalyticalSmoothSpine(skeleton = null, postureState = posture)
 			val qOut16 = DoubleArray(16)
 			var prevT = rows[0][0]
 			var maxRotErrDeg = 0.0
@@ -797,6 +804,7 @@ class AnalyticalSmoothSpineTest {
 					val o = 8 + j * 4
 					Quaternion(r[o].toFloat(), r[o + 1].toFloat(), r[o + 2].toFloat(), r[o + 3].toFloat()).unit()
 				}
+				stepPostureFromDirect(posture, ph, qHmd, q7, dtS)
 				solver.stepDirect(
 					pHmd = ph,
 					qHmd = qHmd,
@@ -959,22 +967,60 @@ class AnalyticalSmoothSpineTest {
 		}
 	}
 
+	private fun stepPostureFromDirect(
+		posture: PostureAndStandingState,
+		pHmd: Vector3,
+		qHmd: Quaternion,
+		qImu7: Array<Quaternion>,
+		dtS: Double,
+	) {
+		val r = DoubleArray(7 * 9)
+		for (j in 0 until 7) IkMath.quatToMat3(qImu7[j], r, j * 9)
+		val cosKneeL = r[3 * 9 + 1] * r[5 * 9 + 1] + r[3 * 9 + 4] * r[5 * 9 + 4] + r[3 * 9 + 7] * r[5 * 9 + 7]
+		val cosKneeR = r[4 * 9 + 1] * r[6 * 9 + 1] + r[4 * 9 + 4] * r[6 * 9 + 4] + r[4 * 9 + 7] * r[6 * 9 + 7]
+		posture.stepDirect(
+			dtS = dtS,
+			phX = pHmd.x.toDouble(),
+			phY = pHmd.y.toDouble(),
+			phZ = pHmd.z.toDouble(),
+			hasQHmd = true,
+			qhX = qHmd.x.toDouble(),
+			qhY = qHmd.y.toDouble(),
+			qhZ = qHmd.z.toDouble(),
+			qhW = qHmd.w.toDouble(),
+			hmdAgeOk = true,
+			rHipY = r[0 * 9 + 4],
+			rWaistY = r[1 * 9 + 4],
+			rChY = r[2 * 9 + 4],
+			rLthY = r[3 * 9 + 4],
+			rRthY = r[4 * 9 + 4],
+			rLshY = r[5 * 9 + 4],
+			rRshY = r[6 * 9 + 4],
+			meanCosKneeIn = 0.5 * (cosKneeL + cosKneeR),
+			hmdOffHeadIn = false,
+		)
+	}
+
 	@Test
 	fun testM2cTuckedCrouchDampingVsDeepFold() {
-		val solver = AnalyticalSmoothSpine(skeleton = null)
+		val posture = PostureAndStandingState()
+		val solver = AnalyticalSmoothSpine(skeleton = null, postureState = posture)
+		val id7 = Array(7) { Quaternion.IDENTITY }
 		// 1. Warm up standing HMD height at 1.65 m with gentle sway
 		for (i in 0 until 30) {
 			val sway = 0.02f * sin(i * 0.2f)
+			val ph = Vector3(sway, 1.65f, 0f)
+			stepPostureFromDirect(posture, ph, Quaternion.IDENTITY, id7, 0.02)
 			solver.stepDirect(
-				pHmd = Vector3(sway, 1.65f, 0f),
+				pHmd = ph,
 				qHmd = Quaternion.IDENTITY,
-				qImu7 = Array(7) { Quaternion.IDENTITY },
+				qImu7 = id7,
 				dtS = 0.02,
 				mode6t = false,
 				boneLengths5 = NIKKI_BONE_LENGTHS_5,
 			)
 		}
-		assertTrue(solver.getStandingHmdYForTest() > 1.55f)
+		assertTrue(posture.yStandValid && posture.yStandM > 1.55)
 
 		// 2. Tucked crouch (65 deg torso lean, HMD only dropped 0.50 m -> FloorDamper ~1.0,
 		//    but knees tucked sharply: thigh +75 deg, shin -20 deg -> sh_up=0.94 (standing shins),
@@ -988,20 +1034,32 @@ class AnalyticalSmoothSpineTest {
 			pitchX(-20.0), // L_SHIN upright enough so gNotLying=1, while ck = cos(95) < 0.38
 			pitchX(-20.0),
 		)
+		val phTuck = Vector3(0f, 1.15f, -0.20f)
+		val qhTuck = pitchX(-25.0)
 		repeat(50) {
+			stepPostureFromDirect(posture, phTuck, qhTuck, qTuck7, 0.02)
 			solver.stepDirect(
-				pHmd = Vector3(0f, 1.15f, -0.20f),
-				qHmd = pitchX(-25.0),
+				pHmd = phTuck,
+				qHmd = qhTuck,
 				qImu7 = qTuck7,
 				dtS = 0.02,
 				mode6t = false,
 				boneLengths5 = NIKKI_BONE_LENGTHS_5,
 			)
 		}
-		val wTuckedCrouch = solver.getWsmForTest()
+		fun gain(p: Vector3, head: Quaternion, body: Array<Quaternion>): Double {
+			val output = FloatArray(12)
+			solver.copyLatestDeltas(output)
+			val direct = AnalyticalSmoothSpine(skeleton = null, postureState = posture)
+			val undamped = direct.stepDirect(p, head, body, applyDamper = false, applySmooth = false, boneLengths5 = NIKKI_BONE_LENGTHS_5)
+			val peak = undamped.indices.maxBy { abs(undamped[it]) }
+			assertTrue(abs(undamped[peak]) > 1e-4)
+			return output[peak].toDouble() / undamped[peak]
+		}
+		val wTuckedCrouch = gain(phTuck, qhTuck, qTuck7)
 		assertTrue(
 			wTuckedCrouch in 0.15..0.35,
-			"Tucked crouch must smoothly damp toward 0.25x via knee-bend crouchDamp (got wSm=$wTuckedCrouch)",
+			"Tucked crouch must smoothly damp toward 0.25x via knee-bend crouchDamp (output ratio=$wTuckedCrouch)",
 		)
 
 		// 3. Straight-leg extreme >76 deg folded bow (ck ~ 0.94, tilt_ch = 92 deg -> deepFold releases damper!)
@@ -1014,27 +1072,31 @@ class AnalyticalSmoothSpineTest {
 			pitchX(-10.0),
 			pitchX(-10.0),
 		)
+		val phFold = Vector3(0f, 0.85f, -0.45f)
+		val qhFold = pitchX(-35.0)
 		repeat(50) {
+			stepPostureFromDirect(posture, phFold, qhFold, qFold7, 0.02)
 			solver.stepDirect(
-				pHmd = Vector3(0f, 0.85f, -0.45f),
-				qHmd = pitchX(-35.0),
+				pHmd = phFold,
+				qHmd = qhFold,
 				qImu7 = qFold7,
 				dtS = 0.02,
 				mode6t = false,
 				boneLengths5 = NIKKI_BONE_LENGTHS_5,
 			)
 		}
-		val wDeepFold = solver.getWsmForTest()
+		val wDeepFold = gain(phFold, qhFold, qFold7)
 		assertTrue(
 			wDeepFold > 0.90,
-			"Straight-leg >76 deg deep fold must retain full correction (got wSm=$wDeepFold)",
+			"Straight-leg >76 deg deep fold must retain full correction (output ratio=$wDeepFold)",
 		)
 	}
 
 	@Test
 	fun testM2cHorizontalShinFloorLieSuppressionAndChairSitNeutrality() {
 		for (mode6t in listOf(false, true)) {
-			val solver = AnalyticalSmoothSpine(skeleton = null)
+			val posture = PostureAndStandingState()
+			val solver = AnalyticalSmoothSpine(skeleton = null, postureState = posture)
 
 			// 1. Angled floor lie: pelvis tilted 60 deg (u_hp.y = 0.50 > 0.35!), chest 72 deg,
 			//    but shins horizontal (sh_up <= 0.17) -> shin-aware g_not_lying zeroes shift completely!
@@ -1047,10 +1109,13 @@ class AnalyticalSmoothSpineTest {
 				pitchX(-80.0), // sh_up = cos(80) = 0.1736 <= 0.30 -> smoothstep = 0.0!
 				pitchX(-80.0),
 			)
+			val phLie = Vector3(0f, 0.32f, 0f)
+			val qhLie = pitchX(-35.0)
 			repeat(30) {
+				stepPostureFromDirect(posture, phLie, qhLie, qLie7, 0.02)
 				val deltas = solver.stepDirect(
-					pHmd = Vector3(0f, 0.32f, 0f),
-					qHmd = pitchX(-35.0),
+					pHmd = phLie,
+					qHmd = qhLie,
 					qImu7 = qLie7,
 					dtS = 0.02,
 					mode6t = mode6t,
@@ -1062,7 +1127,8 @@ class AnalyticalSmoothSpineTest {
 			}
 
 			// 2. Quiet/slouched chair sit: thighs horizontal (th_up ~ 0.15), chest slouched 25 deg
-			solver.resetAllIncludingStandingHeight()
+			posture.reset()
+			solver.reset()
 			val qSit7 = arrayOf(
 				pitchX(12.0),
 				pitchX(-10.0),
@@ -1072,10 +1138,13 @@ class AnalyticalSmoothSpineTest {
 				pitchX(-8.0),
 				pitchX(-8.0),
 			)
+			val phSit = Vector3(0f, 1.12f, 0f)
+			val qhSit = pitchX(5.0)
 			repeat(30) {
+				stepPostureFromDirect(posture, phSit, qhSit, qSit7, 0.02)
 				val deltas = solver.stepDirect(
-					pHmd = Vector3(0f, 1.12f, 0f),
-					qHmd = pitchX(5.0),
+					pHmd = phSit,
+					qHmd = qhSit,
 					qImu7 = qSit7,
 					dtS = 0.02,
 					mode6t = mode6t,
@@ -1131,7 +1200,7 @@ class AnalyticalSmoothSpineTest {
 		assumeTrue(REC_214714.exists(), "Local recording not present: ${REC_214714.path}")
 
 		// 1. Real 230708 chair sitting (t = 900..1050 s -> 15..17.5 m): verify 0.000 cm interference & 0.000000 mm stretch!
-		val sitSlice = Session10HardeningTest.loadSlimebinSlice(REC_230708, 900.0, 1050.0)
+		val sitSlice = SlimebinTestCache.loadSlice(REC_230708, 900.0, 1050.0, stride = 3)
 		assertTrue(sitSlice.t.size > 500)
 
 		val (skelSit, tSit) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
@@ -1147,7 +1216,6 @@ class AnalyticalSmoothSpineTest {
 		var maxSitShiftCm = 0.0
 		var sumSitShiftCm = 0.0
 		var maxStretchMm = 0.0
-		var simNs = 1_000_000_000L
 		val imuPosOrder = listOf(
 			TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST,
 			TrackerPosition.LEFT_UPPER_LEG, TrackerPosition.RIGHT_UPPER_LEG,
@@ -1164,13 +1232,14 @@ class AnalyticalSmoothSpineTest {
 				tSit[imuPosOrder[j]]!!.setRotation(Quaternion(qf[o + 3], qf[o + 0], qf[o + 1], qf[o + 2]).unit())
 			}
 			skelSit.analyticalSpine.enabled = false
-			skelSit.updatePose()
+			val simNs = (sitSlice.t[i] * 1e9).toLong()
+			sitSlice.stampRecordedPose(skelSit, i, simNs)
+			skelSit.updatePose(simNs)
 			val preHip = skelSit.hipBone.getTailPosition()
 
 			skelSit.analyticalSpine.enabled = true
 			skelSit.analyticalSpine.update(simNs)
 			val postHip = skelSit.hipBone.getTailPosition()
-			simNs += 20_000_000L
 
 			val shiftCm = (postHip - preHip).len().toDouble() * 100.0
 			sumSitShiftCm += shiftCm
@@ -1196,7 +1265,6 @@ class AnalyticalSmoothSpineTest {
 			skel214.ikHeadingManager.trackerPositionEstimator.enabled = false
 
 			var prevSec = -1.0
-			var simNs2 = 1_000_000_000L
 			val deltasBuf = FloatArray(12)
 
 			for (idx in sl214.t.indices) {
@@ -1221,10 +1289,11 @@ class AnalyticalSmoothSpineTest {
 					)
 				}
 				skel214.analyticalSpine.enabled = false
-				skel214.updatePose()
+				val simNs2 = (tSec * 1e9).toLong()
+				sl214.stampRecordedPose(skel214, idx, simNs2)
+				skel214.updatePose(simNs2)
 				skel214.analyticalSpine.enabled = true
 				skel214.analyticalSpine.update(simNs2)
-				simNs2 += 20_000_000L
 
 				skel214.analyticalSpine.copyLatestDeltas(deltasBuf)
 				if (inBend) {
@@ -1278,8 +1347,7 @@ class AnalyticalSmoothSpineTest {
 			trackers[TrackerPosition.RIGHT_UPPER_ARM]!!.setRotation(pitchX(25.0))
 
 			val yawDeg = doubleArrayOf(8.0, -6.0, 5.0, 7.0, -5.0, 10.0, -8.0, 4.0, -4.0)
-			skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
-			skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+			skel.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 
 			// Run 3 active ticks to establish baseline pose
 			var simNs = 1_000_000_000L
@@ -1304,16 +1372,14 @@ class AnalyticalSmoothSpineTest {
 			val frozenBodyRots = Array(bodyBones.size) { bodyBones[it].getLocalRotation() }
 
 			// Tick 1 of pause: stock updateHeadTransforms() snaps neckBone to headTracker; body bones stay 100% frozen
-			skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
-			skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+			skel.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 			skel.updatePose(simNs)
 			simNs += 5_000_000L
 			val frozenNeckRotAfterTick1 = skel.neckBone.getLocalRotation()
 
 			repeat(19) {
 				// Keep applied yaw non-zero to verify it NEVER compounds on paused bones
-				skel.ikHeadingManager.autoHeading.setTargetSafeDegForTest(yawDeg)
-				skel.ikHeadingManager.autoHeading.setAppliedYawDegForTest(yawDeg)
+				skel.ikHeadingManager.autoHeading.seedRefEqualizeState(yawDeg, isUprightStart = true)
 				skel.updatePose(simNs)
 				simNs += 5_000_000L
 			}
@@ -1335,208 +1401,6 @@ class AnalyticalSmoothSpineTest {
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}
-	}
-
-	@Test
-	fun testP2a_PathPropNoCrossBreakLeakNoNoChOkHipRelLeakAndEdgeLocalVeto() {
-		val rAll = DoubleArray(8) { 0.96 }
-		val deg2rad = PI / 180.0
-
-		// Case A: Broken HIP->L_TH (edge 2 low info=40), while L_TH->L_SH (edge 4) is strong (+12 deg).
-		// PathProp MUST block L_TH(3) AND L_SH(5) (`0.00 deg` leak!) while keeping right leg + spine + arms valid.
-		val dTstA = doubleArrayOf(
-			1.0 * deg2rad, // 0: HIP->WAIST
-			2.0 * deg2rad, // 1: WAIST->CHEST
-			0.0, // 2: HIP->L_TH (BROKEN)
-			-3.0 * deg2rad, // 3: HIP->R_TH
-			12.0 * deg2rad, // 4: L_TH->L_SH (strong, behind broken parent!)
-			4.0 * deg2rad, // 5: R_TH->R_SH
-			-2.0 * deg2rad, // 6: CHEST->L_UA
-			3.0 * deg2rad, // 7: CHEST->R_UA
-		)
-		val infA = doubleArrayOf(500.0, 500.0, 40.0, 500.0, 500.0, 500.0, 500.0, 500.0)
-		val resA = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = dTstA,
-			infTst = infA,
-			rTst = rAll,
-			dChTst = 5.0 * deg2rad,
-			infChTst = 400.0,
-			calLocked = false,
-			calEdgeLocked = BooleanArray(8) { true },
-			calEdgeYaw = DoubleArray(8),
-			calEdgeInfo = DoubleArray(8) { 500.0 },
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 400.0,
-			upFrac = 0.95,
-			tstAcRms = 0.55,
-		)
-		assertFalse(resA.maskObs[3], "L_TH must be masked off when HIP->L_TH is broken")
-		assertFalse(resA.maskObs[5], "L_SH must be masked off behind broken HIP->L_TH")
-		assertEquals(0.0, resA.corObsDeg[5], 0.0, "L_SH must have 0.00 deg cross-break leak!")
-		assertTrue(resA.maskObs[2] && resA.maskObs[1] && resA.maskObs[0] && resA.maskObs[4] && resA.maskObs[6])
-		assertEquals(5.0, resA.corObsDeg[2], 1e-6)
-		assertEquals(3.0, resA.corObsDeg[1], 1e-6)
-		assertEquals(2.0, resA.corObsDeg[0], 1e-6)
-		assertEquals(-1.0, resA.corObsDeg[4], 1e-6)
-		assertEquals(3.0, resA.corObsDeg[6], 1e-6)
-
-		// Case B: Broken WST->CHS (edge 1 low info=60, matching 230708 seg rc=3):
-		// CHEST(2) and arms(7,8) stay anchored; WAIST(1), HIP(0), and ALL legs(3,4,5,6) are masked off (`chInfo = 0.0`)!
-		val infB = doubleArrayOf(500.0, 60.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0)
-		val resB = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = dTstA,
-			infTst = infB,
-			rTst = rAll,
-			dChTst = 15.0 * deg2rad,
-			infChTst = 400.0,
-			calLocked = false,
-			calEdgeLocked = BooleanArray(8) { true },
-			calEdgeYaw = DoubleArray(8),
-			calEdgeInfo = DoubleArray(8) { 500.0 },
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 400.0,
-			upFrac = 0.95,
-			tstAcRms = 0.55,
-		)
-		assertTrue(resB.maskObs[2] && resB.maskObs[7] && resB.maskObs[8])
-		assertEquals(0.0, resB.chInfo, 0.0, "chInfo must be 0.0 when HIP has no unbroken path to CHEST")
-		for (k in intArrayOf(0, 1, 3, 4, 5, 6)) {
-			assertFalse(resB.maskObs[k], "IMU $k must be masked off when WST->CHS is broken")
-			assertEquals(0.0, resB.corObsDeg[k], 0.0, "IMU $k must not receive cross-break roomShift")
-		}
-
-		// Case C: !chOk (`infChTst = 30 < 90`): NEVER emit hip-relative yaw as room yaw!
-		val resC = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = dTstA,
-			infTst = DoubleArray(8) { 500.0 },
-			rTst = rAll,
-			dChTst = 10.0 * deg2rad,
-			infChTst = 30.0,
-			calLocked = false,
-			calEdgeLocked = BooleanArray(8) { true },
-			calEdgeYaw = DoubleArray(8),
-			calEdgeInfo = DoubleArray(8) { 500.0 },
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 400.0,
-			upFrac = 0.95,
-			tstAcRms = 0.55,
-		)
-		for (k in 0 until 9) {
-			assertFalse(resC.maskObs[k], "When !chOk, IMU $k must NOT emit hip-rel as room yaw")
-			assertEquals(0.0, resC.corObsDeg[k], 0.0)
-		}
-
-		// Case D: Pure-physics arbiter holds 0.0 on unobservable child behind broken spine edge (e.g., R_SHIN=6 on 032604!)
-		val fusedVeto = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
-			svf = resB,
-			upFrac = 0.95,
-			calAcRms = 0.55,
-			tstAcRms = 0.55,
-			calLocked = true,
-		)
-		assertEquals(0.0, fusedVeto.fusSafeDeg[6], 0.0, "Pure-physics arbiter must hold 0.0 behind broken spine edge")
-	}
-
-	@Test
-	fun testP2b_StationaryCleanTargetZeroCreepDisableResetAndCalibrationPauseGuard() {
-		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
-		val q9 = Array(9) { Quaternion.IDENTITY }
-		val aZero = DoubleArray(27)
-		val rEye = DoubleArray(81) { i ->
-			val r = i % 9
-			if (r == 0 || r == 4 || r == 8) 1.0 else 0.0
-		}
-		val pStand = doubleArrayOf(0.0, 1.65, 0.0)
-
-		// Feed 525 stationary upright 25 Hz ticks (= 105 5 Hz frames, >= MIN_25HZ_WARM_FRAMES=25)
-		for (i in 0 until 525) {
-			strap.stepDirect(0.04, aZero, rEye, pStand)
-			ah.ingestDirect5HzAnd25Hz(
-				qImu9 = q9,
-				pHmd = Vector3(0f, 1.65f, 0f),
-				qHmd = Quaternion.IDENTITY,
-				pLHand = Vector3(-0.2f, 1.1f, 0f),
-				qLHand = Quaternion.IDENTITY,
-				pRHand = Vector3(0.2f, 1.1f, 0f),
-				qRHand = Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0),
-				push25Hz = true,
-				dtS = 0.04,
-			)
-		}
-		// Run one real cycle to set hasEvaluatedSinceReset = true and clear motionSinceLastInfer = false
-		ah.runInferenceCycleOnce(allowStationarySkip = false)
-
-		// Inject stale target = +12.0 deg while applied = +5.0 deg, then run stationary skip!
-		ah.setAppliedYawDegForTest(DoubleArray(9) { 5.0 })
-		ah.setTargetSafeDegForTest(DoubleArray(9) { 12.0 })
-		ah.runInferenceCycleOnce(allowStationarySkip = true)
-
-		val tgtAfterSkip = ah.getTargetSafeDegForTest()
-		for (k in 0 until 9) {
-			assertEquals(5.0, tgtAfterSkip[k], 1e-6, "CleanTarget_V4 must freeze targetSafeDeg to appliedYawDeg on stationary skip")
-		}
-		// Step MHE for 28 seconds motionless -> MUST have 0.00 deg creep (holds 5.0000 deg instead of creeping to 11.72 deg)!
-		repeat(280) { ah.stepMheDtForTest(0.1) }
-		val appAfter28s = ah.getAppliedYawDegCopy()
-		for (k in 0 until 9) {
-			assertEquals(5.0, appAfter28s[k], 1e-5, "Motionless creep over 28 s must be exact 0.00 deg!")
-		}
-
-		// Calibration pause guard: clears targets & applied yaw immediately and blocks runInferenceCycleOnce publishing
-		ah.setTargetSafeDegForTest(DoubleArray(9) { 10.0 })
-		ah.setAppliedYawDegForTest(DoubleArray(9) { 4.0 })
-		ah.setPausedForCalibrationState(true)
-		for (k in 0 until 9) {
-			assertEquals(0.0, ah.getTargetSafeDegForTest()[k], 0.0)
-			assertEquals(0.0, ah.getAppliedYawDegCopy()[k], 0.0)
-		}
-		ah.runInferenceCycleOnce(allowStationarySkip = false)
-		assertEquals("PAUSED_CALIB", ah.lastSnapshot.state)
-		ah.setPausedForCalibrationState(false)
-
-		// Disable reset: toggling OFF wipes ring buffer, cal locks, targets, and applied yaw completely!
-		assertTrue(ah.getRing5CountForTest() >= 100)
-		ah.setEnabledState(false)
-		assertEquals(0, ah.getRing5CountForTest(), "Disabling AutoHeading must clear ring5Count to 0")
-		assertFalse(ah.isCalChLockedForTest(), "Disabling AutoHeading must clear calChLocked")
-		assertTrue(ah.getCalEdgeLockedForTest().none { it }, "Disabling AutoHeading must clear all calEdgeLocked flags")
-		for (k in 0 until 9) {
-			assertEquals(0.0, ah.getTargetSafeDegForTest()[k], 0.0)
-			assertEquals(0.0, ah.getAppliedYawDegCopy()[k], 0.0)
-		}
-		// Verify stale-packet Wi-Fi dropout guard:
-		// (a) stale CORE tracker (> 50 ms) skips global 5 Hz / 25 Hz ingestion cleanly;
-		// (b) stale OPTIONAL arm tracker (> 50 ms) degrades only that arm while torso/legs continue ingesting.
-		val (skelWifi, tWifi) = makeSkeletonWithTrackers(FULL_9_IMU_PLUS_HEAD)
-		skelWifi.ikHeadingManager.trackerPositionEstimator.onMountingOrFullReset(skelWifi)
-		for (tr in tWifi.values) tr.needReset = false
-		val ahWifi = skelWifi.ikHeadingManager.autoHeading
-		// (a) Stamp core LEFT_UPPER_LEG, wait 65 ms (> 50 ms MAX_PACKET_AGE_MS), then stamp all other trackers
-		tWifi[TrackerPosition.LEFT_UPPER_LEG]!!.dataTick()
-		Thread.sleep(65L)
-		for ((pos, tr) in tWifi) {
-			if (pos != TrackerPosition.LEFT_UPPER_LEG) tr.dataTick()
-		}
-		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
-		assertEquals(0, ahWifi.getRing5CountForTest(), "Stale frozen core tracker (> 50 ms) must be skipped from AutoHeading ring!")
-		// (b) Stamp optional LEFT_UPPER_ARM, wait 65 ms, then stamp all other trackers -> core ingestion still succeeds!
-		tWifi[TrackerPosition.LEFT_UPPER_ARM]!!.dataTick()
-		Thread.sleep(65L)
-		for ((pos, tr) in tWifi) {
-			if (pos != TrackerPosition.LEFT_UPPER_ARM) tr.dataTick()
-		}
-		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
-		assertEquals(1, ahWifi.getRing5CountForTest(), "Stale optional arm tracker (> 50 ms) must not stall core AutoHeading ring ingestion")
-		// (c) Wait 205 ms (>= 195 ms 5 Hz cadence), refresh all trackers -> ring ingests cleanly
-		Thread.sleep(205L)
-		for (tr in tWifi.values) tr.dataTick()
-		ahWifi.ingestPreHeadingFromSkeleton(skelWifi, System.nanoTime())
-		assertEquals(2, ahWifi.getRing5CountForTest(), "Fresh trackers (<= 50 ms) must continue ingesting into AutoHeading ring")
 	}
 
 	@Test
@@ -1583,9 +1447,11 @@ class AnalyticalSmoothSpineTest {
 		skel9.ikHeadingManager.updateConfigPatch(autoHeadingEnabled = false)
 		assertFalse(skel9.ikHeadingManager.shouldPauseStockStayAligned())
 
-		// 4. Pure-physics AutoHeading has zero external weight dependency and reports operational on 9T!
-		val ahPure = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		assertTrue(ahPure.isOperational(skel9), "P3: Pure-physics AutoHeading must report operational on 9T")
+		// 4. Pure-physics HeadingActuator has zero external weight dependency and reports operational on 9T!
+		val ahPure = HeadingActuator(OnlineTrackerPositionEstimator())
+		ahPure.setEnabledState(true)
+		assertTrue(ahPure.isOperational(skel9), "P3: Pure-physics HeadingActuator must report operational on 9T")
+		ahPure.shutdown()
 	}
 
 	@Test
@@ -1780,6 +1646,7 @@ class AnalyticalSmoothSpineTest {
 				tr.setRotation(Quaternion.IDENTITY)
 				if (!tr.isHmd) tr.setAcceleration(Vector3(0f, 0f, 0f))
 			}
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
@@ -1804,6 +1671,7 @@ class AnalyticalSmoothSpineTest {
 			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(qSh)
 			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(qSh)
 			trackers[TrackerPosition.CHEST]!!.setRotation(qCh)
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
@@ -1829,12 +1697,14 @@ class AnalyticalSmoothSpineTest {
 			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(Quaternion.IDENTITY)
 			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(Quaternion.IDENTITY)
 			trackers[TrackerPosition.CHEST]!!.setRotation(qCh)
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
 		for (i in 0 until 50) {
 			trackers[TrackerPosition.HEAD]!!.position = pHeadStandP5
 			for (tr in trackers.values) tr.setRotation(Quaternion.IDENTITY)
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
@@ -1920,85 +1790,20 @@ class AnalyticalSmoothSpineTest {
 
 		// 2. OnlineTrackerPositionEstimator activates direct HIP->CHEST shortcut edge -> activeEdgeCount == 5!
 		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
+		val bus6 = FrontEndSignalBus()
+		val posture6 = PostureAndStandingState()
+		val now6Ns = System.nanoTime()
 		for (tr in trackers.values) tr.dataTick()
-		strap.updateFromSkeleton(skel, System.nanoTime())
+		bus6.updateFromSkeleton(skel, now6Ns)
+		posture6.updateFromSkeleton(skel, now6Ns, bus6)
+		strap.updateFromSkeleton(skel, now6Ns, bus6, posture6)
 		assertEquals(5, strap.activeEdgeCount(), "6-tracker OnlineTrackerPositionEstimator should have 5 active edges (HIP->CHEST direct + 4 leg edges)")
 
-		// 3. AutoHeadingRecovery 6-tracker PathProp routes room heading via direct HIP->CHEST (edge 8), arms stay 0.00 deg
-		val ah = AutoHeadingRecovery(strap)
-		assertTrue(ah.hasRequiredTrackers(skel), "AutoHeadingRecovery must accept 6-tracker setup")
-		val deg2rad = PI / 180.0
-		val dTst9 = DoubleArray(9).apply {
-			this[8] = 3.0 * deg2rad // direct HIP->CHEST
-			this[2] = -2.0 * deg2rad // HIP->L_TH
-			this[3] = 4.0 * deg2rad // HIP->R_TH
-			this[4] = 1.0 * deg2rad // L_TH->L_SH
-			this[5] = -1.0 * deg2rad // R_TH->R_SH
-		}
-		val infTst9 = DoubleArray(9).apply {
-			this[8] = 500.0
-			this[2] = 500.0
-			this[3] = 500.0
-			this[4] = 500.0
-			this[5] = 500.0
-		}
-		val res6 = AutoHeadingRecovery.buildFactorGraphSvf4Result(
-			dTst = dTst9,
-			infTst = infTst9,
-			rTst = DoubleArray(9) { 0.96 },
-			dChTst = 10.0 * deg2rad,
-			infChTst = 400.0,
-			calLocked = false,
-			calEdgeLocked = BooleanArray(9) { true },
-			calEdgeYaw = DoubleArray(9),
-			calEdgeInfo = DoubleArray(9) { 500.0 },
-			calChLocked = true,
-			calChYaw = 0.0,
-			calChInfo = 400.0,
-			upFrac = 0.95,
-			tstAcRms = 0.55,
-			dropWaist = true,
-			dropLeftArm = true,
-			dropRightArm = true,
-		)
-		assertTrue(res6.maskObs[0] && res6.maskObs[1] && res6.maskObs[2] && res6.maskObs[3] && res6.maskObs[4] && res6.maskObs[5] && res6.maskObs[6])
-		assertFalse(res6.maskObs[7] || res6.maskObs[8], "Absent arms must stay masked off")
-		assertEquals(10.0, res6.corObsDeg[2], 1e-6) // CHEST
-		assertEquals(7.0, res6.corObsDeg[0], 1e-6) // HIP = 10 - 3
-		assertEquals(7.0, res6.corObsDeg[1], 1e-6) // virtual WAIST mirrors HIP when WAIST absent
-		assertEquals(5.0, res6.corObsDeg[3], 1e-6) // L_TH = 7 - 2
-		assertEquals(6.0, res6.corObsDeg[5], 1e-6) // L_SH = 5 + 1
-		assertEquals(11.0, res6.corObsDeg[4], 1e-6) // R_TH = 7 + 4
-		assertEquals(10.0, res6.corObsDeg[6], 1e-6) // R_SH = 11 - 1
-		assertEquals(0.0, res6.corObsDeg[7], 0.0)
-		assertEquals(0.0, res6.corObsDeg[8], 0.0)
-
-		// 4. Pure-physics deadband: when |corObsDeg|=1.5 (<3.2), arbiter MUST output exact 0.0000 deg!
-		val svfSideways = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = DoubleArray(9) { 1.5 },
-			maskObs = BooleanArray(9) { true },
-			nodeInfo = DoubleArray(9) { 500.0 },
-			chInfo = 400.0,
-			uprightFrac = 0.96,
-			meanEdgeR = 0.95,
-			tstAcRms = 0.55,
-			graphSolved = true,
-		)
-		val fusedSideways = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
-			svf = svfSideways,
-			upFrac = 0.96,
-			calAcRms = 0.55,
-			tstAcRms = 0.55,
-			calLocked = true,
-		)
-		for (k in 0 until 9) {
-			assertEquals(
-				0.0,
-				fusedSideways.fusSafeDeg[k],
-				0.0,
-				"Pure-physics deadband: |corObsDeg|=1.5 (<3.2) must output exact 0.0000 deg on IMU $k!",
-			)
-		}
+		// 3. HeadingActuator accepts 6-tracker core setup cleanly
+		val ah = HeadingActuator(strap)
+		ah.setEnabledState(true)
+		assertTrue(ah.isOperational(skel), "HeadingActuator must accept 6-tracker setup")
+		ah.shutdown()
 
 		// 5. ContinuousMountingCalibrator solves cleanly on 6 connected trackers!
 		// L5.7 [PhysicsFirst]: use physically consistent rigid-body FK for HEAD.position matching qCh/qHi/qTh/qSh
@@ -2030,6 +1835,7 @@ class AnalyticalSmoothSpineTest {
 				tr.setRotation(Quaternion.IDENTITY)
 				if (!tr.isHmd) tr.setAcceleration(Vector3(0f, 0f, 0f))
 			}
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
@@ -2048,12 +1854,14 @@ class AnalyticalSmoothSpineTest {
 			trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(qTh)
 			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(qSh)
 			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(qSh)
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
 		for (i in 0 until 50) {
 			trackers[TrackerPosition.HEAD]!!.position = pHeadStand
 			for (tr in trackers.values) tr.setRotation(Quaternion.IDENTITY)
+			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}

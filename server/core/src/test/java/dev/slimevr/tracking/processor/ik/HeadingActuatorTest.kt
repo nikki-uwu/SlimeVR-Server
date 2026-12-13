@@ -1,0 +1,818 @@
+package dev.slimevr.tracking.processor.ik
+
+import com.sun.management.ThreadMXBean
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.lang.management.ManagementFactory
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Clean-room Tier 1 black-box verification suite for Brick 5 [HeadingActuator] +
+ * [Svf4FastObserver] + [IkMath.woodburyInfoPredictInPlace].
+ *
+ * Invariants tested:
+ *  1. Exp-1 `7x7` body graph (`6T`/`7T`/`9T` topology, `meanEdgeR` over body edges, arms `7..8`
+ *     driven strictly by `BgRef` / `SeatedDrift` / `HOLD` with zero `E6/E7` accel pull).
+ *  2. Exp-2 unified `18 deg / 0.40 s` debounced gaze (`sidewaysGazeOnline` vs drift-aware
+ *     `sidewaysGazeBg` with `psiChEff`) and exact `0.000 deg` HOLD (`strict_zero` zero-bleed)
+ *     across quiet, non-upright, acyclic `posture.hmdOffHead`, and `pauseTracking` regimes.
+ *  3. Exp-3 single `thetaApp[0..8]` + pure pre-BgRef shadow `thetaOnlineDeg[0..6]` (`OME`
+ *     `234658` decoupling), publish-cadence `7x7` Woodbury + scalar 1D arm fusion, ONE `200 Hz`
+ *     `C^1` slew actuator, and `clearBackgroundDelta()` clean revert.
+ *  4. `MOUNTING_ONLY` (`yawResetIncluded = false`: `0.000 deg` bumpless continuity) vs
+ *     `onYawReset()` and `onFullReset()`.
+ *  5. `Event C` `YawGaugeLedger` `om_yaw_comp` subtraction, `seedRefEqualizeState`,
+ *     `copyHighConfSlewFlags`, `0.000000 mm` pure `SO(3)` bone apply, and
+ *     [IkMath.woodburyInfoPredictInPlace] (`n = 7`) accuracy + `0 B` allocation.
+ *  6. `pauseTracking` freeze + `< 0.15 s` brief-pause ring flush.
+ *
+ * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+ * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+ */
+class HeadingActuatorTest {
+
+	internal class ActuatorRig(
+		val hasWaist: Boolean = true,
+		val hasArms: Boolean = true,
+		attachBg: Boolean = false,
+		val hasLeft: Boolean = hasArms,
+		val hasRight: Boolean = hasArms,
+	) {
+		val hpm: HumanPoseManager
+		val skeleton: HumanSkeleton
+		val head: Tracker
+		val bodyTrackers = arrayOfNulls<Tracker>(9)
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
+		val ledger = YawGaugeLedger()
+		val otpe = OnlineTrackerPositionEstimator()
+		val bgRef: BackgroundReferenceEstimator? = if (attachBg) {
+			BackgroundReferenceEstimator(startBackgroundWorker = false)
+		} else {
+			null
+		}
+		val actuator: HeadingActuator
+		var publication: BackgroundReferenceEstimator.BackgroundReferenceResult? = null
+		var lastUsed = false
+		var sessionStartS = 0.0
+
+		val yawDriftDeg = DoubleArray(9)
+		val uTrue = Array(IkDefaults.TOTAL_EDGE_SLOTS) { DoubleArray(6) }
+		val uChTrue = doubleArrayOf(0.0, 0.25, 0.0)
+		var hmdYawDeg = 0.0
+		var hmdYOffsetM = 0.0
+		var ampScale = 1.0
+		var leftArmSwing = 0.0
+		var timeNs = 1_000_000_000L
+
+		private val pNow = DoubleArray(27)
+		private val pPlus = DoubleArray(27)
+		private val pMinus = DoubleArray(27)
+		private val rTmp = DoubleArray(81)
+		private val aWorld = DoubleArray(27)
+
+		init {
+			head = makeTracker(0, "HMD", TrackerPosition.HEAD, isHmd = true)
+			head.position = Vector3(0f, 1.65f, 0f)
+			head.setRotation(Quaternion.IDENTITY)
+
+			val roles = arrayOf(
+				TrackerPosition.HIP,
+				TrackerPosition.WAIST,
+				TrackerPosition.CHEST,
+				TrackerPosition.LEFT_UPPER_LEG,
+				TrackerPosition.RIGHT_UPPER_LEG,
+				TrackerPosition.LEFT_LOWER_LEG,
+				TrackerPosition.RIGHT_LOWER_LEG,
+				TrackerPosition.LEFT_UPPER_ARM,
+				TrackerPosition.RIGHT_UPPER_ARM,
+			)
+			val trackers = ArrayList<Tracker>(10)
+			trackers.add(head)
+			for (k in 0 until 9) {
+				if (k == IkDefaults.IMU_WAIST && !hasWaist) continue
+				if ((k == IkDefaults.IMU_L_UA && !hasLeft) || (k == IkDefaults.IMU_R_UA && !hasRight)) continue
+				val t = makeTracker(k + 1, "T$k", roles[k], isHmd = false)
+				bodyTrackers[k] = t
+				trackers.add(t)
+			}
+			hpm = HumanPoseManager(trackers)
+			skeleton = hpm.skeleton
+			skeleton.updatePose()
+
+			otpe.setActiveTopology(hasWaist, hasLeft, hasRight)
+			for (e in 0 until IkDefaults.TOTAL_EDGE_SLOTS) {
+				otpe.copyEdgePrior(e, uTrue[e])
+			}
+			bgRef?.let {
+				it.setEnabledState(true)
+				it.setBoneOffsetsFromSkeleton(skeleton)
+			}
+			actuator = HeadingActuator(otpe, ledger, null, bgRef)
+			actuator.setEnabledState(true)
+		}
+
+		fun seedConvergedStraps() {
+			val me = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
+			for (e in 0 until IkDefaults.TOTAL_EDGE_SLOTS) {
+				val active = when (e) {
+					0, 1 -> hasWaist
+					6, 7 -> false
+					else -> true
+				}
+				me[e] = if (active) 60.0 else 0.0
+			}
+			otpe.seedConvergedStrapsForReplay(uTrue, me, uChTrue)
+		}
+
+		private fun evalR(t: Double, s: Int, dst: DoubleArray, off: Int) {
+			val amp = 0.22 * (if (s == IkDefaults.IMU_L_UA) ampScale + leftArmSwing else ampScale)
+			val rx = amp * sin(2.0 * PI * (1.10 + 0.11 * s) * t + 0.6 * s)
+			val ry = amp * sin(2.0 * PI * (1.25 + 0.09 * ((s + 2) % 9)) * t + 1.1 * s)
+			val rz = amp * sin(2.0 * PI * (1.35 + 0.08 * ((s + 4) % 9)) * t + 1.7 * s)
+			val cx = cos(rx)
+			val sx = sin(rx)
+			val cy = cos(ry)
+			val sy = sin(ry)
+			val cz = cos(rz)
+			val sz = sin(rz)
+			dst[off + 0] = cy * cz + sy * sx * sz
+			dst[off + 1] = -cy * sz + sy * sx * cz
+			dst[off + 2] = sy * cx
+			dst[off + 3] = cx * sz
+			dst[off + 4] = cx * cz
+			dst[off + 5] = -sx
+			dst[off + 6] = -sy * cz + cy * sx * sz
+			dst[off + 7] = sy * sz + cy * sx * cz
+			dst[off + 8] = cy * cx
+		}
+
+		private fun evalPositions(t: Double, outP: DoubleArray, outHmd: DoubleArray) {
+			for (s in 0 until 9) evalR(t, s, rTmp, s * 9)
+			val ax = 0.14 * ampScale * sin(2.0 * PI * 1.45 * t)
+			val ay = 0.08 * ampScale * sin(2.0 * PI * 1.70 * t + 0.5)
+			val az = 0.16 * ampScale * sin(2.0 * PI * 1.20 * t + 1.1)
+			outP[0] = ax
+			outP[1] = 0.95 + hmdYOffsetM + ay
+			outP[2] = az
+
+			fun link(e: Int, p: Int, c: Int) {
+				val u = uTrue[e]
+				val rp = p * 9
+				val rc = c * 9
+				val pOff = p * 3
+				val cOff = c * 3
+				for (axis in 0..2) {
+					val rpu = rTmp[rp + axis * 3 + 0] *
+						u[0] +
+						rTmp[rp + axis * 3 + 1] *
+						u[1] +
+						rTmp[rp + axis * 3 + 2] *
+						u[2]
+					val rcu = rTmp[rc + axis * 3 + 0] *
+						u[3] +
+						rTmp[rc + axis * 3 + 1] *
+						u[4] +
+						rTmp[rc + axis * 3 + 2] *
+						u[5]
+					outP[cOff + axis] = outP[pOff + axis] + rpu - rcu
+				}
+			}
+			if (hasWaist) {
+				link(0, IkDefaults.IMU_HIP, IkDefaults.IMU_WAIST)
+				link(1, IkDefaults.IMU_WAIST, IkDefaults.IMU_CHEST)
+			} else {
+				link(IkDefaults.EDGE_HIP_CHEST_DIRECT, IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST)
+				outP[3] = outP[0]
+				outP[4] = outP[1]
+				outP[5] = outP[2]
+			}
+			link(2, IkDefaults.IMU_HIP, IkDefaults.IMU_L_THIGH)
+			link(3, IkDefaults.IMU_HIP, IkDefaults.IMU_R_THIGH)
+			link(4, IkDefaults.IMU_L_THIGH, IkDefaults.IMU_L_SHIN)
+			link(5, IkDefaults.IMU_R_THIGH, IkDefaults.IMU_R_SHIN)
+			if (hasArms) {
+				link(6, IkDefaults.IMU_CHEST, IkDefaults.IMU_L_UA)
+				link(7, IkDefaults.IMU_CHEST, IkDefaults.IMU_R_UA)
+			}
+			val chR = IkDefaults.IMU_CHEST * 9
+			val chP = IkDefaults.IMU_CHEST * 3
+			for (axis in 0..2) {
+				val off = rTmp[chR + axis * 3 + 0] *
+					uChTrue[0] +
+					rTmp[chR + axis * 3 + 1] *
+					uChTrue[1] +
+					rTmp[chR + axis * 3 + 2] *
+					uChTrue[2]
+				outHmd[axis] = outP[chP + axis] + off
+			}
+		}
+
+		fun stepTicks(
+			count: Int,
+			dtS: Double = 0.005,
+			runObserverEvery: Int = 0,
+			applyBones: Boolean = false,
+		) {
+			val eps = 1e-4
+			val hmdNow = DoubleArray(3)
+			val hmdTmp = DoubleArray(3)
+			val local = DoubleArray(3)
+			val rDrifted = DoubleArray(9)
+			val rYaw = DoubleArray(9)
+
+			for (step in 1..count) {
+				timeNs += (dtS * 1e9).toLong()
+				val t = (timeNs - 1_000_000_000L) * 1e-9
+				evalPositions(t + eps, pPlus, hmdTmp)
+				evalPositions(t - eps, pMinus, hmdTmp)
+				evalPositions(t, pNow, hmdNow)
+
+				val invEps2 = 1.0 / (eps * eps)
+				for (s in 0 until 9) {
+					val o = s * 3
+					aWorld[o + 0] = (pPlus[o + 0] - 2.0 * pNow[o + 0] + pMinus[o + 0]) * invEps2
+					aWorld[o + 1] = (pPlus[o + 1] - 2.0 * pNow[o + 1] + pMinus[o + 1]) * invEps2
+					aWorld[o + 2] = (pPlus[o + 2] - 2.0 * pNow[o + 2] + pMinus[o + 2]) * invEps2
+				}
+
+				val hyRad = hmdYawDeg * PI / 180.0
+				val qHead = Quaternion(cos(0.5 * hyRad).toFloat(), 0f, sin(0.5 * hyRad).toFloat(), 0f)
+				head.position = Vector3(hmdNow[0].toFloat(), (hmdNow[1] + 0.10).toFloat(), hmdNow[2].toFloat())
+				head.setRotation(qHead)
+				head.dataTick()
+				LAST_DATA_TICK_FIELD.setLong(head, timeNs)
+
+				for (s in 0 until 9) {
+					val tr = bodyTrackers[s] ?: continue
+					val driftRad = yawDriftDeg[s] * PI / 180.0
+					IkMath.rotYMat3(-driftRad, rYaw, 0)
+					IkMath.mat3Mul(rYaw, 0, rTmp, s * 9, rDrifted, 0)
+					val qTr = IkMath.mat3ToQuat(rDrifted, 0)
+					tr.setRotation(qTr)
+
+					// The tracker accepts chip-local acceleration. Its drifted
+					// rotation carries that vector back into the measured world.
+					val offset = s * 3
+					IkMath.mat3MulTransVec(rTmp, s * 9, aWorld[offset], aWorld[offset + 1], aWorld[offset + 2], local)
+					tr.setAcceleration(Vector3(local[0].toFloat(), local[1].toFloat(), local[2].toFloat()))
+					tr.dataTick()
+					LAST_DATA_TICK_FIELD.setLong(tr, timeNs)
+				}
+
+				bus.updateFromSkeleton(skeleton, timeNs)
+				posture.updateFromSkeleton(skeleton, timeNs, bus, null)
+				otpe.updateFromSkeleton(skeleton, timeNs, bus, posture)
+				actuator.ingestPreHeadingFromSkeleton(skeleton, timeNs, bus, posture)
+				lastUsed = actuator.stepHeading(publication ?: bgRef?.getLatestResult(), sessionStartS + t, dtS)
+				if (runObserverEvery > 0 && step % runObserverEvery == 0) {
+					actuator.runFastObserverCycleOnce(allowStationarySkip = false)
+				}
+				if (applyBones) {
+					skeleton.updatePose()
+					actuator.applyDownstream(skeleton, null)
+				}
+			}
+		}
+
+		fun publishSyntheticBg(
+			psiBodyDeg: DoubleArray,
+			obsBody: IntArray = IntArray(7) { 2 },
+			sigmaBodyDeg: Double = 2.0,
+			bodyDiagPrec: Double = 400.0,
+			armMask: Int = 0,
+			psiArmL: Double = 0.0,
+			psiArmR: Double = 0.0,
+			armDiagPrec: Double = 400.0,
+		) {
+			val bg = bgRef ?: error("bgRef not attached")
+			val res = BackgroundReferenceEstimator.BackgroundReferenceResult()
+			res.valid = true
+			res.solveSeq = (publication?.solveSeq ?: 0L) + 1L
+			res.rc = actuator.currentRc
+			res.mountEpoch = bg.getCurrentMountEpoch()
+			res.tPubSec = sessionStartS + (timeNs - 1_000_000_000L) * 1e-9
+			res.tSolveSec = res.tPubSec
+			res.windowEndTSec = res.tPubSec
+			res.windowDurSec = 30.0
+			res.topologyMode6T = !hasWaist
+			res.hasLeftArm = hasLeft
+			res.hasRightArm = hasRight
+			res.lsPub7x7.fill(0.0)
+			for (k in 0 until 7) {
+				res.psiBgDeg[k] = psiBodyDeg[k]
+				res.obsState[k] = obsBody[k]
+				res.sigmaBgDeg[k] = if (obsBody[k] > 0) sigmaBodyDeg else 90.0
+				if (obsBody[k] > 0) {
+					res.lsPub7x7[k * 7 + k] = bodyDiagPrec
+				}
+			}
+			res.armCtrlActiveMask = armMask
+			res.armGuardHeldMask = 0
+			res.solveEpoch = bg.solveEpoch()
+			res.psiBgDeg[7] = psiArmL
+			res.psiBgDeg[8] = psiArmR
+			res.obsState[7] = if ((armMask and 1) != 0) 2 else 0
+			res.obsState[8] = if ((armMask and 2) != 0) 2 else 0
+			res.sigmaBgDeg[7] = if ((armMask and 1) != 0) 2.5 else 90.0
+			res.sigmaBgDeg[8] = if ((armMask and 2) != 0) 2.5 else 90.0
+			for (side in 0..1) {
+				if (armMask and (1 shl side) == 0) continue
+				res.armDiagPrec[side] = armDiagPrec
+				res.armEvidenceSec[side] = res.tPubSec
+				res.armCtrlSigmaDeg[side] = 2.5f
+			}
+			publication = res
+		}
+
+		fun shutdown() {
+			actuator.shutdown()
+			bgRef?.shutdown()
+		}
+
+		companion object {
+			private val LAST_DATA_TICK_FIELD = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+
+			private fun makeTracker(id: Int, name: String, pos: TrackerPosition, isHmd: Boolean): Tracker {
+				val tr = Tracker(
+					device = null,
+					id = id,
+					name = name,
+					trackerPosition = pos,
+					hasPosition = isHmd,
+					hasRotation = true,
+					hasAcceleration = !isHmd,
+					isHmd = isHmd,
+					allowReset = !isHmd,
+					allowMounting = !isHmd,
+				)
+				tr.status = TrackerStatus.OK
+				if (!isHmd) tr.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+				tr.setRotation(Quaternion.IDENTITY)
+				return tr
+			}
+		}
+	}
+
+	@Test
+	fun testExp1_7x7BodyGraphAndZeroArmAccelPullAcross9TAnd6T() {
+		// 9T: body slots 0..6 recover yaw drift; arms 7..8 must stay 0.000 deg (zero E6/E7 accel pull).
+		val rig9 = ActuatorRig(hasWaist = true, hasArms = true, attachBg = false)
+		try {
+			rig9.seedConvergedStraps()
+			rig9.ampScale = 0.08
+			val drift = doubleArrayOf(12.0, 12.0, 12.0, 14.0, -10.0, 14.0, -10.0, 25.0, -25.0)
+			System.arraycopy(drift, 0, rig9.yawDriftDeg, 0, 9)
+			// Use the live 3.5 s dispatch interval, including a complete slew
+			// interval after the first ten seconds of reference collection.
+			rig9.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 700)
+
+			assertTrue(rig9.actuator.isOperational(rig9.skeleton), "HeadingActuator should be operational on 9T")
+			assertTrue(rig9.actuator.getSvfUpdates() > 0, "Svf4FastObserver should complete updates")
+			assertTrue(rig9.actuator.getMeanEdgeR() > 0.70, "Expected high body meanEdgeR, got ${rig9.actuator.getMeanEdgeR()}")
+			assertTrue(
+				rig9.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST) > 1.0,
+				"Expected CHEST yaw recovery toward +12 deg, got ${rig9.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST)}",
+			)
+			assertEquals(0.0, rig9.actuator.getSvfObsDeg(IkDefaults.IMU_L_UA), 1e-9, "L_UA SVF4 obs must stay 0.0 (E6 deleted)")
+			assertEquals(0.0, rig9.actuator.getSvfObsDeg(IkDefaults.IMU_R_UA), 1e-9, "R_UA SVF4 obs must stay 0.0 (E7 deleted)")
+			assertEquals(0.0, rig9.actuator.getSvfNodeInfo(IkDefaults.IMU_L_UA), 1e-9, "L_UA node info must be 0.0")
+			assertEquals(0.0, rig9.actuator.getSvfNodeInfo(IkDefaults.IMU_R_UA), 1e-9, "R_UA node info must be 0.0")
+			assertEquals(0.0, rig9.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-9, "L_UA must have zero E6 accel pull")
+			assertEquals(0.0, rig9.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-9, "R_UA must have zero E7 accel pull")
+		} finally {
+			rig9.shutdown()
+		}
+
+		// 6T: the displayed waist follows the single pelvis measurement.
+		val rig6 = ActuatorRig(hasWaist = false, hasArms = false, attachBg = false)
+		try {
+			rig6.seedConvergedStraps()
+			val seed = doubleArrayOf(11.0, 0.0, 11.0, 9.0, -8.0, 9.0, -8.0, 0.0, 0.0)
+			rig6.actuator.seedRefEqualizeState(seed, isUprightStart = true)
+			rig6.stepTicks(2)
+			assertEquals(11.0, rig6.actuator.getAppliedYawDeg(1), 1e-12)
+		} finally {
+			rig6.shutdown()
+		}
+	}
+
+	@Test
+	fun testExp2_Unified18DegGazeDebounceAndExactHoldZeroBleed() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.0
+			rig.stepTicks(count = 100, dtS = 0.005) // 0.5 s calm upright baseline
+			assertFalse(rig.actuator.isSidewaysGaze(), "Straight gaze must not trigger sidewaysGaze")
+
+			// 25 deg > 18 deg triggers sidewaysGaze immediately (0 ms onset) and holds for 0.40 s on return.
+			rig.hmdYawDeg = 25.0
+			rig.stepTicks(count = 10, dtS = 0.005)
+			assertTrue(rig.actuator.isSidewaysGaze(), "Glance > 18 deg must trigger sidewaysGaze immediately")
+
+			// Return straight for only 0.20 s (< 0.40 s trailing release hold): must still be true.
+			rig.hmdYawDeg = 0.0
+			rig.stepTicks(count = 40, dtS = 0.005)
+			assertTrue(rig.actuator.isSidewaysGaze(), "0.20 s after returning straight must still hold (< 0.40 s debounce)")
+
+			// Continue straight past 0.40 s (total 0.55 s): must clear cleanly.
+			rig.stepTicks(count = 70, dtS = 0.005)
+			assertFalse(rig.actuator.isSidewaysGaze(), "Returning HMD straight > 0.40 s must clear sidewaysGaze")
+
+			// Exact 0.000 deg HOLD across quiet, non-upright, acyclic off-head, and pauseTracking.
+			val seeded = doubleArrayOf(14.0, 14.0, 14.0, -12.0, 10.0, -12.0, 10.0, 9.0, -9.0)
+			rig.actuator.seedRefEqualizeState(seeded, isUprightStart = true)
+			val app = DoubleArray(9)
+			val tgt = DoubleArray(9)
+
+			// (a) Quiet standing (zero accel evidence)
+			rig.ampScale = 0.0
+			rig.stepTicks(count = 400, dtS = 0.005, runObserverEvery = 200)
+			rig.actuator.getAppliedYawDegCopy(app)
+			rig.actuator.getTargetYawDegCopy(tgt)
+			for (k in 0 until 9) {
+				assertEquals(seeded[k], app[k], 1e-6, "Quiet standing must hold slot $k with 0.000 deg bleed")
+				assertEquals(seeded[k], tgt[k], 1e-6, "Quiet standing target must hold slot $k (0 strict_zero bleed)")
+			}
+
+			// (b) Non-upright / seated (HMD dropped 0.55 m)
+			rig.hmdYOffsetM = -0.55
+			rig.stepTicks(count = 400, dtS = 0.005, runObserverEvery = 200)
+			assertTrue(rig.actuator.isPausedPosture(), "Dropped HMD posture should enter paused posture")
+			rig.actuator.getAppliedYawDegCopy(app)
+			for (k in 0 until 9) {
+				assertEquals(seeded[k], app[k], 1e-6, "Non-upright posture must hold slot $k at 0.000 deg bleed")
+			}
+
+			// (c) Acyclic posture.hmdOffHead hold
+			rig.hmdYOffsetM = 0.0
+			rig.posture.setHmdOffHead(true)
+			rig.stepTicks(count = 200, dtS = 0.005, runObserverEvery = 100)
+			rig.actuator.getAppliedYawDegCopy(app)
+			for (k in 0 until 9) {
+				assertEquals(seeded[k], app[k], 1e-6, "Acyclic posture.hmdOffHead must hold slot $k")
+			}
+			rig.posture.setHmdOffHead(false)
+
+			// (d) Drift-aware sidewaysGazeBg: raw chest at 0 deg, true chest drift +24 deg, HMD at +24 deg (straight in world)
+			rig.actuator.onFullReset()
+			rig.ampScale = 0.08
+			rig.hmdYawDeg = 24.0
+			val bgPsi = DoubleArray(7) { 24.0 }
+			rig.publishSyntheticBg(psiBodyDeg = bgPsi)
+			rig.stepTicks(count = 700, dtS = 0.005) // 3.5 s (2.4 s upright EMA warmup + 1.1 s slew)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST) > 0.5,
+				"Drift-aware sidewaysGazeBg must allow +24 deg CHEST BgRef recovery when HMD aligns with drifted chest",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testExp3_SingleThetaAppPreBgShadowDecouplingAndClearBackgroundDelta() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.stepTicks(count = 500, dtS = 0.005) // 2.5 s active upright prewarm (past 2.4 s upright EMA)
+
+			val bgBody = doubleArrayOf(15.0, 15.0, 15.0, 16.0, -14.0, 16.0, -14.0)
+			rig.publishSyntheticBg(
+				psiBodyDeg = bgBody,
+				armMask = 2, // right arm controller active
+				psiArmR = 18.0,
+			)
+			rig.stepTicks(count = 400, dtS = 0.005) // 2.0 s @ 200 Hz
+
+			assertTrue(rig.actuator.getBgSolvesApplied() >= 1, "BgRef publish must be applied")
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST) > 0.5,
+				"Expected CHEST thetaApp to slew toward +15 deg, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST)}",
+			)
+			assertTrue(
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > 0.5,
+				"Expected R_UA thetaApp to slew toward +18 deg, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)}",
+			)
+			assertEquals(
+				0.0,
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA),
+				1e-9,
+				"Inactive L_UA must remain 0.000 deg",
+			)
+
+			// CRITICAL 234658 OME decoupling: pre-BgRef shadow thetaOnlineDeg[0..6] must stay strictly 0.000 deg!
+			val onlineCopy = DoubleArray(9)
+			rig.actuator.getOnlineAppliedYawDegCopy(onlineCopy)
+			for (k in 0 until 7) {
+				assertEquals(
+					0.0,
+					rig.actuator.getOnlineAppliedYawDeg(k),
+					1e-9,
+					"Pre-BgRef thetaOnlineDeg[$k] must stay decoupled from BgRef (OME 234658)",
+				)
+				assertEquals(0.0, onlineCopy[k], 1e-9)
+			}
+
+			// clearBackgroundDelta() must cleanly revert thetaApp[0..6] -> thetaOnline and arms -> 0.0
+			rig.actuator.clearBackgroundDelta()
+			for (k in 0 until 7) {
+				assertEquals(
+					rig.actuator.getOnlineAppliedYawDeg(k),
+					rig.actuator.getAppliedYawDeg(k),
+					1e-9,
+					"clearBackgroundDelta must revert body slot $k to thetaOnline",
+				)
+			}
+			assertEquals(0.0, rig.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-9)
+			assertEquals(0.0, rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-9)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testMountingOnlyBumplessContinuityVsYawAndFullReset() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = false)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.0
+			val seeded = doubleArrayOf(12.0, 12.0, 12.0, -9.0, 8.0, -9.0, 8.0, 6.0, -6.0)
+			rig.actuator.seedRefEqualizeState(seeded, isUprightStart = true)
+
+			// MOUNTING_ONLY (yawResetIncluded = false): exact 0.000 deg bumpless preservation
+			rig.actuator.onMountingReset(yawResetIncluded = false)
+			for (k in 0 until 9) {
+				assertEquals(seeded[k], rig.actuator.getAppliedYawDeg(k), 1e-9, "MOUNTING_ONLY must preserve thetaApp[$k]")
+			}
+			for (k in 0 until 7) {
+				assertEquals(seeded[k], rig.actuator.getOnlineAppliedYawDeg(k), 1e-9, "MOUNTING_ONLY must preserve thetaOnline[$k]")
+			}
+			rig.stepTicks(count = 100, dtS = 0.005)
+			for (k in 0 until 9) {
+				assertEquals(seeded[k], rig.actuator.getAppliedYawDeg(k), 1e-6, "Post-MOUNTING_ONLY quiet ticks must remain bumpless")
+			}
+
+			// onYawReset(): zeroes applied and online yaw
+			rig.actuator.onYawReset()
+			for (k in 0 until 9) {
+				assertEquals(0.0, rig.actuator.getAppliedYawDeg(k), 1e-9, "onYawReset must zero slot $k")
+			}
+
+			// onFullReset(): zeroes applied and online yaw
+			rig.actuator.seedRefEqualizeState(seeded, isUprightStart = true)
+			rig.actuator.onFullReset()
+			for (k in 0 until 9) {
+				assertEquals(0.0, rig.actuator.getAppliedYawDeg(k), 1e-9, "onFullReset must zero slot $k")
+			}
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testEventCOmYawCompSubtractionBoneRigidityAndPauseRingFlush() {
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.stepTicks(count = 160, dtS = 0.005)
+
+			// Event C: latch +10 deg om_yaw_comp on CHEST via YawGaugeLedger, then publish raw psiBg=+10 deg.
+			// Effective residual psiEff = 10 - 10 = 0 deg -> actuator must NOT double-count!
+			rig.ledger.setMHatRad(IkDefaults.IMU_CHEST, 10.0 * PI / 180.0)
+			rig.ledger.onYawReset()
+			assertEquals(10.0 * PI / 180.0, rig.ledger.getOmYawCompRad(IkDefaults.IMU_CHEST), 1e-9)
+			rig.publishSyntheticBg(psiBodyDeg = doubleArrayOf(0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0))
+			rig.stepTicks(count = 300, dtS = 0.005)
+			assertTrue(
+				abs(rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST)) < 0.25,
+				"Event C om_yaw_comp subtraction must prevent 2x mount double-count, got ${rig.actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST)}",
+			)
+
+			// Pure SO(3) bone apply: 0.000000 mm stretch & copyHighConfSlewFlags smoke
+			val seeded = doubleArrayOf(15.0, 15.0, 15.0, -18.0, 12.0, -18.0, 12.0, 10.0, -10.0)
+			rig.actuator.seedRefEqualizeState(seeded, isUprightStart = true)
+			val highConf = BooleanArray(7)
+			rig.actuator.copyHighConfSlewFlags(highConf)
+
+			val bones = arrayOf(
+				rig.skeleton.hipBone,
+				rig.skeleton.waistBone,
+				rig.skeleton.chestBone,
+				rig.skeleton.upperChestBone,
+				rig.skeleton.leftUpperLegBone,
+				rig.skeleton.rightUpperLegBone,
+				rig.skeleton.leftLowerLegBone,
+				rig.skeleton.rightLowerLegBone,
+				rig.skeleton.leftUpperArmBone,
+				rig.skeleton.rightUpperArmBone,
+			)
+			rig.skeleton.updatePose()
+			val lenBefore = DoubleArray(bones.size) { i ->
+				val p = bones[i].getPosition()
+				val t = bones[i].getTailPosition()
+				val dx = (t.x - p.x).toDouble()
+				val dy = (t.y - p.y).toDouble()
+				val dz = (t.z - p.z).toDouble()
+				sqrt(dx * dx + dy * dy + dz * dz)
+			}
+			rig.actuator.applyDownstream(rig.skeleton, null)
+			var maxStretchMm = 0.0
+			for (i in bones.indices) {
+				val p = bones[i].getPosition()
+				val t = bones[i].getTailPosition()
+				val dx = (t.x - p.x).toDouble()
+				val dy = (t.y - p.y).toDouble()
+				val dz = (t.z - p.z).toDouble()
+				val lenAfter = sqrt(dx * dx + dy * dy + dz * dz)
+				maxStretchMm = max(maxStretchMm, abs(lenAfter - lenBefore[i]) * 1000.0)
+			}
+			assertTrue(maxStretchMm < 1e-4, "Pure SO(3) bone apply must keep 0.000000 mm stretch, got $maxStretchMm mm")
+
+			// pauseTracking freeze + < 0.15 s brief-pause ring flush
+			rig.ampScale = 1.0
+			rig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(0.0, rig.actuator.refreshSnapshot().bufferFillSec, "Reset transients must be excluded")
+			rig.stepTicks(count = 300, dtS = 0.005) // 1.5 s reset warmup, then 0.5 s of settled data
+			rig.actuator.refreshSnapshot()
+			assertTrue(rig.actuator.lastSnapshot.bufferFillSec > 0.2, "Expected non-empty 25 Hz ring before pause")
+			val yawBeforePause = DoubleArray(9)
+			rig.actuator.getAppliedYawDegCopy(yawBeforePause)
+
+			rig.actuator.onPauseTrackingChanged(true)
+			rig.stepTicks(count = 12, dtS = 0.005) // 60 ms (< 0.15 s brief pause)
+			for (k in 0 until 9) {
+				assertEquals(yawBeforePause[k], rig.actuator.getAppliedYawDeg(k), 1e-9, "Paused yaw[$k] must stay frozen")
+			}
+			rig.actuator.onPauseTrackingChanged(false)
+			rig.actuator.refreshSnapshot()
+			assertEquals(
+				0.0,
+				rig.actuator.lastSnapshot.bufferFillSec,
+				1e-9,
+				"Unpause after < 0.15 s pause must flush 25 Hz ring",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun finalDirectionAndSignedCrossing() {
+		for (sign in doubleArrayOf(-1.0, 1.0)) {
+			val held = sign * 4.0
+			assertEquals(held, HeadingActuator.fastTarget(held, sign * 5.0, 1.0, 0.0, 0.0))
+			assertEquals(0.0, HeadingActuator.fastTarget(sign * 6.16, -sign * 5.0, 1.0, 1.0, 0.0), 1e-10)
+			assertEquals(held, HeadingActuator.fastTarget(held, 0.0, 0.0, 1.0, 0.0))
+			assertEquals(-179.0 * sign, HeadingActuator.fastTarget(179.0 * sign, -179.0 * sign, 1.0, 0.0, 0.0), 1e-9)
+		}
+	}
+
+	@Test
+	fun missingShinLeavesTheOtherBranchConnected() {
+		val graph = BodyHeading()
+		for (e in BodyHeading.edges) {
+			graph.info[e] = 100.0
+			graph.weight[e] = 1.0
+		}
+		graph.weight[4] = 0.0
+		graph.delta[8] = 0.03
+		graph.delta[3] = 0.30
+		graph.delta[5] = 0.45
+		assertEquals(0x5f, graph.solve(0.5, 120.0, 0.1))
+		assertEquals(0.48, graph.yaw[0], 1e-7)
+		assertEquals(1.23, graph.yaw[6], 1e-7)
+		assertEquals(0, graph.solve(0.5, 0.0, 0.1))
+	}
+
+	@Test
+	fun lossOfOneSourceHoldsTheReachedAngleAndMountOnlyPreservesBothTrajectories() {
+		val rig = ActuatorRig(attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.stepTicks(500)
+			val turns = DoubleArray(7) { 12.0 }
+			rig.publishSyntheticBg(turns, armMask = 1, psiArmL = 15.0)
+			rig.publication!!.apply {
+				armGuardHeldMask = 1
+				armCtrlActiveMask = 0
+				armDiagPrec[0] = 0.0
+				armEvidenceSec[0] = Double.NEGATIVE_INFINITY
+			}
+			rig.stepTicks(250)
+			val reached = rig.actuator.getAppliedYawDeg(5)
+			assertTrue(reached > 0.0)
+			assertEquals(0.0, rig.actuator.getAppliedYawDeg(7))
+			rig.publishSyntheticBg(turns, IntArray(7) { if (it == 5) 0 else 2 })
+			rig.stepTicks(100)
+			assertEquals(reached, rig.actuator.getAppliedYawDeg(5))
+			assertTrue(rig.actuator.getAppliedYawDeg(6) > reached)
+			rig.actuator.onMountingReset(false)
+			assertEquals(reached, rig.actuator.getAppliedYawDeg(5))
+			assertEquals(0.0, rig.actuator.getOnlineAppliedYawDeg(5))
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun completedObservationCannotCrossReset() {
+		val rig = ActuatorRig()
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.yawDriftDeg.fill(12.0)
+			rig.stepTicks(1600)
+			assertTrue(rig.actuator.runFastObserverCycleOnce(false))
+			rig.actuator.onYawReset()
+			rig.stepTicks(600)
+			assertEquals(0L, rig.actuator.getSvfUpdates())
+			assertEquals(0.0, rig.actuator.getAppliedYawDeg(2))
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testWoodburyInfoPredict7x7AccuracyAndZeroAlloc() {
+		val n = 7
+		val lPost = DoubleArray(n * n)
+		val qDiag = doubleArrayOf(0.04, 0.05, 0.02, 0.09, 0.09, 0.12, 0.12)
+		// Construct a well-conditioned coupled SPD 7x7 precision matrix.
+		for (i in 0 until n) {
+			lPost[i * n + i] = 2.0 + 0.3 * i
+			if (i + 1 < n) {
+				lPost[i * n + (i + 1)] = -0.35
+				lPost[(i + 1) * n + i] = -0.35
+			}
+		}
+		lPost[0 * n + 2] = -0.25
+		lPost[2 * n + 0] = -0.25
+
+		val outLPred = DoubleArray(n * n)
+		val workM = DoubleArray(n * n)
+		val workLm = DoubleArray(n * n)
+		val workY = DoubleArray(n * n)
+		assertTrue(
+			IkMath.woodburyInfoPredictInPlace(n, lPost, qDiag, outLPred, workM, workLm, workY),
+			"woodburyInfoPredictInPlace(7) must succeed on SPD input",
+		)
+
+		// Verify exact identity: outLPred * (L_post^-1 + diag(qDiag)) == I_7
+		val lInv = DoubleArray(n * n)
+		val rhs = DoubleArray(n)
+		val col = DoubleArray(n)
+		val chol = DoubleArray(n * n)
+		for (j in 0 until n) {
+			rhs.fill(0.0)
+			rhs[j] = 1.0
+			assertTrue(IkMath.solveSpdCholeskyInPlace(n, lPost, rhs, col, chol))
+			for (i in 0 until n) lInv[i * n + j] = col[i]
+		}
+		for (i in 0 until n) lInv[i * n + i] += qDiag[i]
+
+		var maxErr = 0.0
+		for (i in 0 until n) {
+			for (j in 0 until n) {
+				var sum = 0.0
+				for (k in 0 until n) sum += outLPred[i * n + k] * lInv[k * n + j]
+				val expect = if (i == j) 1.0 else 0.0
+				maxErr = max(maxErr, abs(sum - expect))
+			}
+		}
+		assertTrue(maxErr < 1e-10, "Woodbury 7x7 inverse check failed: maxErr=$maxErr")
+
+		// Zero-allocation check over 1,000 calls via ThreadMXBean
+		val bean = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		if (bean != null && bean.isThreadAllocatedMemorySupported) {
+			val tid = Thread.currentThread().id
+			repeat(200) {
+				IkMath.woodburyInfoPredictInPlace(n, lPost, qDiag, outLPred, workM, workLm, workY)
+			}
+			val b0 = bean.getThreadAllocatedBytes(tid)
+			repeat(1000) {
+				IkMath.woodburyInfoPredictInPlace(n, lPost, qDiag, outLPred, workM, workLm, workY)
+			}
+			val b1 = bean.getThreadAllocatedBytes(tid)
+			assertEquals(0L, b1 - b0, "IkMath.woodburyInfoPredictInPlace(7) must allocate 0 B")
+		}
+	}
+}

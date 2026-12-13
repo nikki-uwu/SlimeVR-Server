@@ -4,7 +4,6 @@ import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.IkCaptureBuffer
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
-import dev.slimevr.tracking.processor.ik.IkSkeletonCaptureHelper
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.trackers.Device
 import dev.slimevr.tracking.trackers.DeviceOrigin
@@ -31,6 +30,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class HighRateRecorderTest {
@@ -619,7 +620,7 @@ class HighRateRecorderTest {
 		assertEquals(0L, rec.getFramesWritten())
 		repeat(4) { emitFrame() }
 		assertEquals(0L, rec.getFramesWritten())
-		val soloInfo = rec.stopCalibRecording()
+		val soloInfo = rec.stopCalibRecording()?.getNow(null)
 		assertNotNull(soloInfo)
 		assertFalse(rec.isCalibRecording)
 		assertTrue(soloInfo!!.fileName.startsWith("autocalib_proportions_"))
@@ -642,7 +643,7 @@ class HighRateRecorderTest {
 		rec.onResetEvent("mounting", "ContinuousAutoMount")
 		assertEquals(12L, rec.getFramesWritten())
 
-		val calibInfo = rec.stopCalibRecording()
+		val calibInfo = rec.stopCalibRecording()?.getNow(null)
 		assertNotNull(calibInfo)
 		assertFalse(rec.isCalibRecording)
 		assertTrue(rec.isRecording, "Stopping calibSession must not stop active manualSession")
@@ -672,158 +673,152 @@ class HighRateRecorderTest {
 		assertEquals(HighRateRecorder.HEADER_BYTES + 2L * HighRateRecorder.RECORD_BYTES, shutCalib.length())
 	}
 
+	// Tier 1, one producer and the recorder watcher, <8 MiB. Keep the writer busy
+	// with a manual open. Neither a full frame pool nor the manual file lock may
+	// delay calibration stop or let a restart take the previous session's data.
 	@Test
-	fun testIkCaptureBufferCompactHalfInPlaceAndIntervalDoubling() {
-		assertEquals(24_000, IkCaptureBuffer.DEFAULT_MAX_FRAMES)
-
-		val buf = IkCaptureBuffer(
-			kSlots = 9,
-			useBitmasks = true,
-			trackFreshMask = true,
-			includeHandRotAndReset = true,
-			initialCap = 24_000,
-			maxFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
-		)
-		val hPos = FloatArray(3)
-		val hRot = FloatArray(4)
-		val qRaw = FloatArray(9 * 4)
-		val aRaw = FloatArray(9 * 3)
-		val hPosL = FloatArray(3)
-		val hRotL = FloatArray(4)
-		val hPosR = FloatArray(3)
-		val hRotR = FloatArray(4)
-		for (i in 0 until 24_000) {
-			hPos[0] = i * 0.001f
-			hPos[1] = 1.6f + i * 1e-5f
-			hPos[2] = -i * 0.002f
-			hRot[0] = (i % 7) * 0.01f
-			hRot[1] = (i % 11) * 0.01f
-			hRot[2] = (i % 13) * 0.01f
-			hRot[3] = 1.0f
-			for (k in 0 until 9) {
-				qRaw[k * 4 + 0] = (i + k) * 1e-4f
-				qRaw[k * 4 + 1] = (i - k) * 1e-4f
-				qRaw[k * 4 + 2] = k * 0.01f
-				qRaw[k * 4 + 3] = 1.0f
-				aRaw[k * 3 + 0] = (i % 100) * 0.1f + k
-				aRaw[k * 3 + 1] = -k * 0.2f
-				aRaw[k * 3 + 2] = (i % 50) * 0.05f
+	fun testDetachedCalibrationQueuesSurviveBlockedWriterAndShutdown(@TempDir tempDir: File) {
+		val (hpm, _) = buildRig()
+		val rec = HighRateRecorder(hpm.skeleton, tempDir, autoWatchTrigger = true)
+		val pose = Thread.currentThread()
+		val busy = CountDownLatch(1)
+		val release = CountDownLatch(1)
+		try {
+			rec.trackerIdResolver = {
+				if (Thread.currentThread() !== pose) {
+					busy.countDown()
+					release.await(10, TimeUnit.SECONDS)
+				}
+				"T1"
 			}
-			hPosL[0] = i * 0.003f
-			hPosL[1] = 1.0f
-			hPosL[2] = -0.3f
-			hRotL[0] = (i % 5) * 0.02f
-			hRotL[3] = 1.0f
-			hPosR[0] = -i * 0.003f
-			hPosR[1] = 1.1f
-			hPosR[2] = 0.3f
-			hRotR[1] = (i % 9) * 0.02f
-			hRotR[3] = 1.0f
-			buf.appendBitmask(
-				t = i * 0.005,
-				cMask = (i and 0x1FF) or 1,
-				fMask = ((i * 3) and 0x1FF),
-				hPos3 = hPos,
-				hRot4 = hRot,
-				qRawFlat = qRaw,
-				aRawFlat = aRaw,
-				hasL = (i % 4) == 0,
-				hPosL3 = hPosL,
-				hasRotL = (i % 6) == 0,
-				hRotL4 = hRotL,
-				needRstL = (i % 8) == 0,
-				hasR = (i % 4) == 2,
-				hPosR3 = hPosR,
-				hasRotR = (i % 6) == 2,
-				hRotR4 = hRotR,
-				needRstR = (i % 10) == 0,
-			)
-		}
-		assertEquals(24_000, buf.count)
-		val capBefore = buf.capacity
-		val newCount = buf.compactHalfInPlace()
-		assertEquals(12_000, newCount)
-		assertEquals(12_000, buf.count)
-		assertEquals(capBefore, buf.capacity)
-
-		val tSec = buf.tSec!!
-		val hp = buf.hmdPos!!
-		val hr = buf.hmdRot!!
-		val cm = buf.connMask!!
-		val fm = buf.freshMask!!
-		val qr = buf.qRaw!!
-		val ar = buf.aRaw!!
-		val hasL = buf.hasHandL!!
-		val pL = buf.handPosL!!
-		val hasRL = buf.hasHandRotL!!
-		val rL = buf.handRotL!!
-		val nrL = buf.handNeedResetL!!
-		val hasR = buf.hasHandR!!
-		val pR = buf.handPosR!!
-		val hasRR = buf.hasHandRotR!!
-		val rR = buf.handRotR!!
-		val nrR = buf.handNeedResetR!!
-		for (d in 0 until 12_000) {
-			val orig = d * 2
-			assertEquals(orig * 0.005, tSec[d], 1e-12)
-			assertEquals(orig * 0.001f, hp[d * 3 + 0], 1e-6f)
-			assertEquals((orig % 13) * 0.01f, hr[d * 4 + 2], 1e-6f)
-			assertEquals((orig and 0x1FF) or 1, cm[d])
-			assertEquals((orig * 3) and 0x1FF, fm[d])
-			assertEquals((orig + 8) * 1e-4f, qr[(d * 9 + 8) * 4 + 0], 1e-6f)
-			assertEquals((orig % 100) * 0.1f + 5f, ar[(d * 9 + 5) * 3 + 0], 1e-5f)
-			assertEquals((orig % 4) == 0, hasL[d])
-			assertEquals(orig * 0.003f, pL[d * 3 + 0], 1e-5f)
-			assertEquals((orig % 6) == 0, hasRL[d])
-			assertEquals((orig % 5) * 0.02f, rL[d * 4 + 0], 1e-6f)
-			assertEquals((orig % 8) == 0, nrL[d])
-			assertEquals((orig % 4) == 2, hasR[d])
-			assertEquals(-orig * 0.003f, pR[d * 3 + 0], 1e-5f)
-			assertEquals((orig % 6) == 2, hasRR[d])
-			assertEquals((orig % 9) * 0.02f, rR[d * 4 + 1], 1e-6f)
-			assertEquals((orig % 10) == 0, nrR[d])
-		}
-
-		// Also verify per-slot boolean arrays (useBitmasks = false) on odd frame count 101 -> 51
-		val helper = IkSkeletonCaptureHelper(4)
-		val perSlotBuf = IkCaptureBuffer(kSlots = 4, useBitmasks = false, trackFreshMask = true, includeHandRotAndReset = false, initialCap = 128, maxFrames = 128)
-		for (i in 0 until 101) {
-			for (k in 0 until 4) {
-				helper.scratchConn[k] = ((i + k) % 2) == 0
-				helper.scratchFresh[k] = ((i + k) % 3) == 0
+			File(tempDir, "RECORD_ACTIVE").writeText("start")
+			assertTrue(busy.await(5, TimeUnit.SECONDS))
+			val first = checkNotNull(rec.startCalibRecording("mounting"))
+			repeat(510) { assertTrue(rec.capturePostPose(it.toLong() + 1, forceEmit = true)) }
+			rec.onResetEvent("yaw", "TapDetection")
+			val firstSave = checkNotNull(rec.stopCalibRecording())
+			assertFalse(rec.isCalibRecording)
+			assertFalse(firstSave.isDone)
+			val second = checkNotNull(rec.startCalibRecording("mounting"))
+			assertTrue(first != second)
+			rec.onResetEvent("full", "TapDetection")
+			repeat(2) { assertTrue(rec.capturePostPose(it.toLong() + 511, forceEmit = true)) }
+			assertFalse(rec.capturePostPose(513L, forceEmit = true))
+			val secondSave = checkNotNull(rec.stopCalibRecording())
+			assertFalse(secondSave.isDone)
+			assertFalse(firstSave.isDone)
+			// A stalled disk cannot consume unbounded handles on rapid retries.
+			// Refuse a new recording before accepting it, never at its Stop.
+			val retries = mutableListOf<java.util.concurrent.CompletableFuture<HighRateRecorder.CalibRecordingInfo?>>()
+			while (retries.size < 10 && rec.startCalibRecording("setup") != null) {
+				retries.add(checkNotNull(rec.stopCalibRecording()))
 			}
-			perSlotBuf.appendFromHelper(i * 0.01, helper, 0, 0, 0, 0)
-		}
-		assertEquals(51, perSlotBuf.compactHalfInPlace())
-		val cPer = perSlotBuf.connPerSlot!!
-		val fPer = perSlotBuf.freshPerSlot!!
-		for (d in 0 until 51) {
-			val orig = d * 2
-			assertEquals(orig * 0.01, perSlotBuf.tSec!![d], 1e-12)
-			for (k in 0 until 4) {
-				assertEquals(((orig + k) % 2) == 0, cPer[d * 4 + k])
-				assertEquals(((orig + k) % 3) == 0, fPer[d * 4 + k])
+			assertTrue(retries.size in 1..9)
+			assertFalse(rec.isCalibRecording)
+			release.countDown()
+			rec.shutdown()
+			for (save in retries) assertEquals(HighRateRecorder.HEADER_BYTES.toLong(), save.getNow(null)?.bytes)
+			val files = listOf(first, second)
+			val saves = listOf(firstSave, secondSave)
+			for (i in files.indices) {
+				val bin = files[i]
+				val info = checkNotNull(saves[i].getNow(null))
+				assertEquals(bin.absolutePath, info.path)
+				assertEquals(bin.length(), info.bytes)
+				val frames = if (i == 0) 510 else 2
+				val t0 = if (i == 0) 1L else 511L
+				assertEquals(HighRateRecorder.HEADER_BYTES + frames.toLong() * HighRateRecorder.RECORD_BYTES, info.bytes)
+				val data = ByteBuffer.wrap(bin.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+				for (j in 0 until frames) assertEquals(t0 + j, data.getLong(HighRateRecorder.HEADER_BYTES + j * HighRateRecorder.RECORD_BYTES))
+				val reset = File(tempDir, bin.nameWithoutExtension + "_resets.jsonl").readLines().single()
+				assertTrue(reset.contains(if (i == 0) "\"type\":\"yaw\"" else "\"type\":\"full\""))
+				val meta = File(tempDir, bin.nameWithoutExtension + ".meta.json").readText()
+				assertTrue(meta.contains("\"finished\": true"))
+				assertTrue(meta.contains("\"droppedFrames\": $i,"))
 			}
+		} finally {
+			release.countDown()
+			rec.shutdown()
 		}
+	}
 
-		// Verify IkSkeletonCaptureHelper interval doubling (200 -> 100 -> 50 -> 25 Hz cap) and resetTiming()
-		assertEquals(5_000_000L, helper.minSampleIntervalNs)
-		val noTrackers = emptyArray<Tracker?>()
-		assertTrue(helper.isTickReady200Hz(1_000_000_000L, noTrackers, 0, null))
-		helper.recordTickTimestamps(noTrackers, 0, null, null, null, 1_000_000_000L)
-		assertFalse(helper.isTickReady200Hz(1_004_000_000L, noTrackers, 0, null))
-		assertTrue(helper.isTickReady200Hz(1_005_000_000L, noTrackers, 0, null))
+	// Tier 1, one producer and the recorder watcher, <8 MiB. Both sinks own
+	// the overlapping frames even if manual Stop drains them first.
+	@Test
+	fun testLiveDualSinkFramesAndResetsRemainIndependent(@TempDir tempDir: File) {
+		val (hpm, _) = buildRig()
+		val rec = HighRateRecorder(hpm.skeleton, tempDir, autoWatchTrigger = true)
+		try {
+			val manual = rec.startRecording()
+			assertTrue(rec.capturePostPose(1L, forceEmit = true))
+			rec.onResetEvent("yaw", "TapDetection")
+			val calibration = checkNotNull(rec.startCalibRecording("setup"))
+			repeat(10) { assertTrue(rec.capturePostPose(2L + it, forceEmit = true)) }
+			rec.onResetEvent("mounting", "ContinuousAutoMount")
+			val save = checkNotNull(rec.stopCalibRecording())
+			rec.onResetEvent("full", "TapDetection")
+			assertTrue(rec.capturePostPose(12L, forceEmit = true))
+			assertEquals(12L, rec.stopRecording())
+			assertEquals(calibration.absolutePath, save.get(5, TimeUnit.SECONDS)?.path)
+			val a = manual.readBytes()
+			val b = calibration.readBytes()
+			val start = HighRateRecorder.HEADER_BYTES
+			val width = HighRateRecorder.RECORD_BYTES
+			assertEquals(start + 10 * width, b.size)
+			assertTrue(a.copyOfRange(start + width, start + 11 * width).contentEquals(b.copyOfRange(start, b.size)))
+			val events = File(tempDir, manual.nameWithoutExtension + "_resets.jsonl").readLines()
+			assertEquals(3, events.size)
+			assertEquals(events[1], File(tempDir, calibration.nameWithoutExtension + "_resets.jsonl").readLines().single())
+		} finally {
+			rec.shutdown()
+		}
+	}
 
-		assertEquals(10_000_000L, helper.doubleSampleInterval())
-		assertEquals(10_000_000L, helper.minSampleIntervalNs)
-		assertFalse(helper.isTickReady200Hz(1_008_000_000L, noTrackers, 0, null))
-		assertTrue(helper.isTickReady200Hz(1_010_000_000L, noTrackers, 0, null))
+	@Test
+	fun testCalibrationHoldStopsAtOneHundredMilliseconds() {
+		// Tier 1, one core, <8 MiB. A fresh head drives polls of the same hip packet.
+		val (hpm, tr) = buildRig()
+		val hip = tr.getValue(TrackerPosition.HIP)
+		val head = tr.getValue(TrackerPosition.HEAD)
+		val b = IkCaptureBuffer(1)
+		hip.setRotation(Quaternion.IDENTITY)
+		head.setRotation(Quaternion.IDENTITY)
+		val receipt = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+		receipt.setLong(hip, 5_000_000_000L)
+		assertEquals(50.0, hip.hardPacketAgeMs())
+		for (age in longArrayOf(75, 100, 105)) {
+			val now = hip.lastDataTickNs + age * 1_000_000L
+			receipt.setLong(head, now)
+			assertTrue(b.read(hpm.skeleton, arrayOf(hip), now))
+		}
+		assertEquals(listOf(1, 1, 0), b.valid.take(b.count))
+	}
 
-		assertEquals(20_000_000L, helper.doubleSampleInterval())
-		assertEquals(40_000_000L, helper.doubleSampleInterval())
-		assertEquals(40_000_000L, helper.doubleSampleInterval())
-		helper.resetTiming()
-		assertEquals(5_000_000L, helper.minSampleIntervalNs)
+	@Test
+	fun testCaptureCompactionPreservesEverySensorAtTheSameSourceTime() {
+		val b = IkCaptureBuffer(11)
+		val q = FloatArray(44)
+		val a = FloatArray(33)
+		for (step in 0 until 60_000) {
+			q[43] = step.toFloat()
+			a[32] = -step.toFloat()
+			val i = b.direct(step * 0.005, step, q, a, dev.slimevr.config.ArmsResetModes.BACK)
+			if (i < 0) continue
+			b.hPos[i * 3] = step.toFloat()
+			b.right.position[i * 3 + 2] = step.toFloat()
+			b.left.rotation[i * 4 + 3] = -step.toFloat()
+		}
+		assertEquals(15_000, b.count)
+		for (i in 0 until b.count) {
+			val source = i * 4
+			assertEquals(source * 0.005, b.t[i])
+			assertEquals(source, b.valid[i])
+			assertEquals(source.toFloat(), b.q[i * 44 + 43])
+			assertEquals(-source.toFloat(), b.a[i * 33 + 32])
+			assertEquals(source.toFloat(), b.hPos[i * 3])
+			assertEquals(source.toFloat(), b.right.position[i * 3 + 2])
+			assertEquals(-source.toFloat(), b.left.rotation[i * 4 + 3])
+		}
 	}
 
 	/**

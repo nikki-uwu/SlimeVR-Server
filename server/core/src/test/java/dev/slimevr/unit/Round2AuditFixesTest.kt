@@ -4,14 +4,15 @@ import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -189,7 +190,6 @@ class Round2AuditFixesTest {
 				autoHeadingEnabled = false,
 				strapAdaptationEnabled = false,
 				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = false,
 				onlineMountingEnabled = false,
 			)
 			ns += 10_000_000L
@@ -208,117 +208,6 @@ class Round2AuditFixesTest {
 		} finally {
 			mgr.shutdown()
 		}
-	}
-
-	@Test
-	fun testBug2_MonotonicClockAndTargetHoldAcrossPlayspaceRecenter() {
-		val strap = OnlineTrackerPositionEstimator()
-		val ah = AutoHeadingRecovery(strap)
-		val q9 = Array(9) { Quaternion.IDENTITY }
-		val pH = Vector3(0f, 1.65f, 0f)
-		// Advance 600 ticks @ 5 Hz -> monotonicClockS = 120.0 s
-		repeat(600) {
-			ah.ingestDirect5HzAnd25Hz(
-				q9, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY,
-				push5Hz = true, push25Hz = false, dtS = 0.2,
-			)
-		}
-		assertEquals(120.0, ah.getMonotonicClockSForTest(), 1e-6)
-		// Set distinct applied vs pre-recenter target
-		ah.setAppliedYawDegForTest(DoubleArray(9) { 6.0 })
-		ah.setTargetSafeDegForTest(DoubleArray(9) { 25.0 })
-
-		// Trigger playspace recenter!
-		ah.onPlayspaceYawShift()
-		assertEquals(0, ah.getRing5CountForTest(), "Ring5 must flush on recenter")
-		assertEquals(120.0, ah.getMonotonicClockSForTest(), 1e-6, "monotonicClockS must NEVER rewind on recenter!")
-		// Target must HOLD at appliedYawDeg (6.0 deg), NOT stale pre-recenter 25.0 deg!
-		assertEquals(6.0, ah.getTargetSafeDegForTest()[0], 1e-6, "onPlayspaceYawShift must HOLD targetSafeDeg == appliedYawDeg")
-
-		// Advance 95 s (475 ticks @ 5 Hz) -> monotonicClockS = 215.0 s (strictly monotonic post-recenter)
-		repeat(475) {
-			ah.ingestDirect5HzAnd25Hz(
-				q9, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY, pH, Quaternion.IDENTITY,
-				push5Hz = true, push25Hz = false, dtS = 0.2,
-			)
-		}
-		assertEquals(215.0, ah.getMonotonicClockSForTest(), 1e-6, "monotonicClockS must advance cleanly after recenter")
-	}
-
-	@Test
-	fun testBug3_StaleSlewGuardPerTrackerBurstAndWhCalmSkip() {
-		// 1. Stale tracker packet (> 50 ms) must return BEFORE stepMhe (zero slew!)
-		val (skel, headT, tMap) = makeFull9Skeleton()
-		val strap = OnlineTrackerPositionEstimator()
-		strap.onMountingOrFullReset(skel)
-		for (t in tMap.values) t.needReset = false
-		val ah = AutoHeadingRecovery(strap)
-		ah.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
-		ah.setTargetSafeDegForTest(DoubleArray(9) { 20.0 })
-		val nowNs = System.nanoTime()
-		for (t in tMap.values) t.dataTick()
-		headT.dataTick()
-		// Prime lastMheNs with a fresh tick
-		ah.ingestPreHeadingFromSkeleton(skel, nowNs + 5_000_000L)
-		val appAfterFresh = ah.getAppliedYawDegCopy()[0]
-		// Now jump nowNs by 200 ms so all trackers are stale (> 50 ms) -> MUST NOT slew!
-		ah.ingestPreHeadingFromSkeleton(skel, nowNs + 205_000_000L)
-		ah.ingestPreHeadingFromSkeleton(skel, nowNs + 305_000_000L)
-		assertEquals(appAfterFresh, ah.getAppliedYawDegCopy()[0], 1e-9, "Stale trackers must NEVER slew MHE")
-
-		// 2. Per-tracker C^1 confidence-gated slew: low-info burst stays <= 0.5 deg/s, while high-info CHEST (k=2) burst slews ~1.5 deg/s and non-burst L_UA (k=7) stays <= 0.5 deg/s!
-		val ahBurst = AutoHeadingRecovery(OnlineTrackerPositionEstimator())
-		ahBurst.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
-		ahBurst.setTargetSafeDegForTest(DoubleArray(9) { 25.0 })
-		val burstMask = BooleanArray(9).apply { this[2] = true } // ONLY CHEST allowed burst
-		ahBurst.setPostSitBurstForTest(burstMask)
-		repeat(100) { ahBurst.stepMheDtForTest(0.01) } // 1.0 s with zero SVF info -> stays <= 0.5 deg/s
-		val appBurstLowInfo = ahBurst.getAppliedYawDegCopy()
-		assertTrue(appBurstLowInfo[2] <= 0.501, "Low-info burst CHEST must remain <= 0.5 deg/s under C^1 slew, got ${appBurstLowInfo[2]}")
-		ahBurst.setAppliedYawDegForTest(DoubleArray(9) { 0.0 })
-		ahBurst.setCouplingForBgTest(
-			svfBandOk = true,
-			pausedPosture = false,
-			svfNodeInfo9 = DoubleArray(9) { 500.0 },
-			uprightFrac = 1.0,
-			seated = false,
-		)
-		repeat(100) { ahBurst.stepMheDtForTest(0.01) } // 1.0 s with high SVF info (500 >= 440)
-		val appBurst = ahBurst.getAppliedYawDegCopy()
-		assertTrue(appBurst[2] > 1.0 && appBurst[2] <= 1.51, "High-info burst-eligible CHEST should slew at ~1.5 deg/s, got ${appBurst[2]}")
-		assertTrue(appBurst[7] <= 0.501, "Non-burst L_UA must remain strictly capped at <= 0.5 deg/s, got ${appBurst[7]}")
-
-		// 3. whCalm (< 25 calm frames with wHmd <= 180 deg/s) must skip dCh (infCh = 0.0) instead of accepting violent spins!
-		val strapSpin = OnlineTrackerPositionEstimator()
-		val ahSpin = AutoHeadingRecovery(strapSpin)
-		val qId = Array(9) { Quaternion.IDENTITY }
-		val aSpin = DoubleArray(27)
-		val rIdent = DoubleArray(81).apply {
-			for (i in 0 until 9) {
-				this[i * 9 + 0] = 1.0
-				this[i * 9 + 4] = 1.0
-				this[i * 9 + 8] = 1.0
-			}
-		}
-		// Violently spin HMD yaw at 360 deg/s (> 180 deg/s) on every single frame for 30 s!
-		for (i in 0 until 750) {
-			val tS = i * 0.04
-			val qH = yawQ((tS * 360.0) % 360.0)
-			val ax = 1.2 * sin(tS * 4.0)
-			aSpin[2 * 3 + 0] = ax
-			strapSpin.stepDirectGuarded(0.04, aSpin, rIdent, doubleArrayOf(0.05 * sin(tS * 4.0), 1.65, 0.0), qH)
-			ahSpin.ingestDirect5HzAnd25Hz(
-				qId, Vector3((0.05 * sin(tS * 4.0)).toFloat(), 1.65f, 0f), qH,
-				Vector3(0f, 1.65f, 0f), Quaternion.IDENTITY, Vector3(0f, 1.65f, 0f), Quaternion.IDENTITY,
-				push5Hz = (i % 5 == 0), push25Hz = true, dtS = 0.04,
-			)
-		}
-		assertTrue(strapSpin.hmdInstOmegaDegS > 200.0, "Expected violent HMD spin > 200 deg/s, got ${strapSpin.hmdInstOmegaDegS}")
-		ahSpin.runInferenceCycleOnce(allowStationarySkip = false)
-		assertFalse(
-			ahSpin.isCalChLockedForTest(),
-			"Violent HMD spin (>180 deg/s, <25 calm frames) must skip dCh (infCh=0) and NOT lock calCh!",
-		)
 	}
 
 	@Test
@@ -342,36 +231,13 @@ class Round2AuditFixesTest {
 		assertEquals(5, reloaded.savedStrapOffsets.size, "6-tracker savedStrapOffsets must survive YAML reload")
 		val strap6Reload = OnlineTrackerPositionEstimator()
 		strap6Reload.setActiveTopology(waist = false, leftArm = false, rightArm = false)
-		assertTrue(strap6Reload.loadWarmStart(reloaded.savedStrapOffsets), "6-tracker loadWarmStart must succeed")
+		assertEquals(
+			5,
+			strap6Reload.mergeWarmStartPerEdgeGuarded(reloaded.savedStrapOffsets.mapValues { it.value.toDoubleArray() }),
+			"6-tracker mergeWarmStartPerEdgeGuarded must succeed",
+		)
 		strap6Reload.onMountingOrFullReset()
 		assertEquals(5, strap6Reload.nGreenEdges(), "All 5 active 6-tracker edges must start GREEN pending verification")
-
-		// 2. Pure-physics 6-tracker topology: uncorroborated CHEST/HIP/legs hold exact 0.0 when chInfo < 90
-		val svf = AutoHeadingRecovery.Svf4HeadingResult(
-			corObsDeg = doubleArrayOf(20.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-			maskObs = booleanArrayOf(true, true, false, false, false, false, false, false, false),
-			nodeInfo = doubleArrayOf(0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-			chInfo = 50.0,
-			meanEdgeR = 0.95,
-			tstAcRms = 0.60,
-			uprightFrac = 1.0,
-			graphSolved = true,
-		)
-		val fused = AutoHeadingRecovery.arbitrateSvf4PurePhysics(
-			svf = svf,
-			upFrac = 1.0,
-			calAcRms = 0.60,
-			tstAcRms = 0.60,
-			calLocked = true,
-			dropWaist = true,
-			dropLeftArm = true,
-			dropRightArm = true,
-		)
-		// Because chInfo=50 < 90 and mirrored WAIST is dropped, HIP/WAIST/CHEST/L_TH must all stay 0.0!
-		assertEquals(0.0, fused.fusSafeDeg[0], 1e-6, "Uncorroborated HIP must stay 0.0 when chInfo < 90")
-		assertEquals(0.0, fused.fusSafeDeg[1], 1e-6, "Mirrored WAIST must match HIP 0.0 on 6T")
-		assertEquals(0.0, fused.fusSafeDeg[2], 1e-6, "Uncorroborated CHEST must stay 0.0")
-		assertEquals(0.0, fused.fusSafeDeg[3], 1e-6, "Uncorroborated L_TH must stay 0.0")
 	}
 
 	@Test
@@ -406,7 +272,8 @@ class Round2AuditFixesTest {
 			for ((pos, tr) in mapShort) {
 				if (pos != TrackerPosition.HEAD) tr.setRotation(Quaternion.IDENTITY)
 			}
-			skelShort.updatePose()
+			mapShort.values.stampPackets(ns)
+			skelShort.updatePose(ns)
 			spineShort.update(ns)
 			ns += 20_000_000L
 		}
@@ -422,7 +289,8 @@ class Round2AuditFixesTest {
 		mapShort[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(pitchQ(30.0))
 		mapShort[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(pitchQ(30.0))
 		for (i in 0 until 40) {
-			skelShort.updatePose()
+			mapShort.values.stampPackets(ns)
+			skelShort.updatePose(ns)
 			spineShort.update(ns)
 			ns += 20_000_000L
 		}
@@ -430,82 +298,6 @@ class Round2AuditFixesTest {
 			spineShort.floorTransitionGain < 0.40f,
 			"Short 1.45 m user dropping 0.50 m must engage floor damper (gain < 0.40), got ${spineShort.floorTransitionGain}",
 		)
-	}
-
-	@Test
-	fun testFix1_HmdOutageStallHoldClearsDampedBonesZeroFreeze() {
-		val (skel, headT, tMap) = makeFull9Skeleton()
-		val mgr = skel.ikHeadingManager
-		try {
-			mgr.updateConfigPatch(
-				autoHeadingEnabled = false,
-				strapAdaptationEnabled = false,
-				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = true,
-				onlineMountingEnabled = false,
-			)
-			val dtNs = 5_000_000L
-			var nowNs = 10_000_000_000L
-			headT.position = Vector3(0f, 1.65f, 0f)
-			headT.setRotation(Quaternion.IDENTITY)
-			for (t in tMap.values) {
-				if (!t.isHmd) {
-					t.setRotation(Quaternion.IDENTITY)
-					t.setAcceleration(Vector3.NULL)
-				}
-			}
-			skel.resetTrackersFull("junit")
-			// 1. Warm up 2.0 s clean upright pose
-			repeat(400) {
-				nowNs += dtNs
-				headT.position = Vector3(0f, 1.65f, 0f)
-				headT.setRotation(Quaternion.IDENTITY)
-				for (t in tMap.values) {
-					if (!t.isHmd) {
-						t.setRotation(Quaternion.IDENTITY)
-						t.setAcceleration(Vector3.NULL)
-					}
-				}
-				skel.updatePose(nowNs)
-			}
-
-			// 2. Poke CHEST +55 deg so slot 2 enters damped hold state
-			val tChest = tMap[TrackerPosition.CHEST]!!
-			val qPoke55 = pitchQ(55.0)
-			repeat(80) { s ->
-				nowNs += dtNs
-				tChest.setRotation(qPoke55)
-				tChest.setAcceleration(if (s < 5) Vector3(0f, 0f, 8f) else Vector3.NULL)
-				skel.updatePose(nowNs)
-			}
-			tChest.setAcceleration(Vector3.NULL)
-			assertTrue(mgr.highDisturbanceFilter.isSlotDamped(2), "CHEST must be damped before HMD outage")
-			assertTrue(mgr.highDisturbanceFilter.latestDampedCount > 0)
-
-			// 3. Simulate HMD disconnect / STALL_HOLD (head status DISCONNECTED + large teleport)
-			headT.status = TrackerStatus.DISCONNECTED
-			headT.position = Vector3(1.2f, 1.65f, 0f)
-			headT.setRotation(yawQ(90.0))
-			nowNs += dtNs
-			skel.updatePose(nowNs)
-
-			assertTrue(mgr.hmdRecenterGuard.isStabilizing, "HMD disconnect/jump must enter stabilizing state")
-			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount, "STALL_HOLD must immediately clear damped count")
-			assertFalse(mgr.highDisturbanceFilter.isSlotDamped(2), "CHEST damped override must clear on HMD outage (zero freeze)")
-			assertFalse(mgr.highDisturbanceFilter.isActive, "Filter must not stay active across stabilization")
-
-			// Verify chest bone is NOT stuck frozen on pre-outage ~0 deg pose when tracker moves to +30 deg
-			val qLive30 = pitchQ(30.0)
-			tChest.setRotation(qLive30)
-			nowNs += dtNs
-			skel.updatePose(nowNs)
-			val chestWorld = (skel.chestBone.getGlobalRotation() * skel.chestBone.rotationOffset.inv()).unit()
-			val dChestVsTracker = IkMath.quatAngleDeg(chestWorld, tChest.getRotation())
-			assertTrue(dChestVsTracker < 1.0, "Chest bone must follow live tracker instead of freezing on pre-outage qEst (err=$dChestVsTracker deg)")
-			assertTrue(IkMath.quatAngleDeg(chestWorld, Quaternion.IDENTITY) > 25.0, "Chest bone must actually move with live tracker")
-		} finally {
-			mgr.shutdown()
-		}
 	}
 
 	@Test
@@ -571,7 +363,6 @@ class Round2AuditFixesTest {
 				autoHeadingEnabled = true,
 				strapAdaptationEnabled = true,
 				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = true,
 				onlineMountingEnabled = true,
 			)
 			val dtNs = 20_000_000L // 50 Hz
@@ -596,25 +387,28 @@ class Round2AuditFixesTest {
 				skel.updatePose(nowNs)
 			}
 
-			// Brief < 0.25 s HMD outage fed directly to OnlineMountingEstimator: must not inject (0, 0, 0) spike
-			val bodyRots = FloatArray(36) { if (it % 4 == 3) 1f else 0f }
-			val bodyAccs = FloatArray(27)
-			val bodyAges = FloatArray(9) { 5f }
-			val bodyValid = BooleanArray(9) { true }
+			// Brief < 0.25 s HMD outage fed directly to OnlineMountingEstimator via bus: must not inject (0, 0, 0) spike
+			val rAdjOutage = DoubleArray(81) { idx ->
+				val m = idx % 9
+				if (m == 0 || m == 4 || m == 8) 1.0 else 0.0
+			}
+			val aWorldOutage = DoubleArray(27)
+			val agesOutage = DoubleArray(9) { 5.0 }
 			val accBeforeOutage = mgr.onlineMounting.acceptedSec
-			repeat(3) { k ->
+			repeat(3) {
 				// 60 ms (< 0.25 s DT_GAP_RESET_S)
-				mgr.onlineMounting.ingestPreHeading(
-					nowSec = 4.0 + k * 0.02,
-					hmdPos = floatArrayOf(0f, 0f, 0f),
-					hmdRot = floatArrayOf(0f, 0f, 0f, 1f),
-					hmdValid = false,
-					bodyRots9 = bodyRots,
-					bodyAccs9 = bodyAccs,
-					bodyAgesMs9 = bodyAges,
-					bodyValid9 = bodyValid,
-					is6T = false,
+				nowNs += dtNs
+				mgr.frontEndBus.stepDirect(
+					dt = 0.02,
+					aWorld9x3 = aWorldOutage,
+					rAdj9x9 = rAdjOutage,
+					pHmd3 = doubleArrayOf(0.0, 0.0, 0.0),
+					qHmd4 = doubleArrayOf(0.0, 0.0, 0.0, 1.0),
+					hmdFreshIn = false,
+					ageMs9 = agesOutage,
+					hmdAgeMsIn = 1e9,
 				)
+				mgr.onlineMounting.stepFromBus(nowNs, mgr.frontEndBus, mgr.postureState)
 			}
 			assertEquals(accBeforeOutage, mgr.onlineMounting.acceptedSec, 1e-6, "Brief HMD outage must not advance acceptedSec")
 			for (off in mgr.onlineMounting.offsetsDeg) {
@@ -629,14 +423,15 @@ class Round2AuditFixesTest {
 				skel.updatePose(nowNs)
 			}
 			assertTrue(mgr.mounting.isActive)
-			val ring5Pre = mgr.autoHeading.getRing5CountForTest()
-			val ahAppPre = mgr.autoHeading.getAppliedYawDegCopy()
+			mgr.autoHeading.refreshSnapshot()
+			val bufFillPre = mgr.autoHeading.lastSnapshot.bufferFillSec
+			val ahAppPre = DoubleArray(9)
+			mgr.autoHeading.getAppliedYawDegCopy(ahAppPre)
 			val tAccumPre = mgr.trackerPositionEstimator.tAccumS
 			val nUpdPre = mgr.trackerPositionEstimator.nUpdates
 			val omAccPre = mgr.onlineMounting.acceptedSec
 			val omOffPre = mgr.onlineMounting.offsetsDeg.copyOf()
 			val mntCntPre = mgr.mounting.bufferedFrameCount
-			val clockPre = mgr.autoHeading.getMonotonicClockSForTest()
 
 			skel.setPauseTracking(true, "junit")
 			assertTrue(mgr.autoHeading.pausedForTracking)
@@ -651,16 +446,19 @@ class Round2AuditFixesTest {
 					}
 				}
 				skel.updatePose(nowNs)
-				mgr.autoHeading.runInferenceCycleOnce()
-				mgr.trackerPositionEstimator.updateFromSkeleton(skel, nowNs)
-				mgr.onlineMounting.ingestFromSkeleton(skel, nowNs)
+				mgr.autoHeading.runFastObserverCycleOnce(true)
+				mgr.frontEndBus.updateFromSkeleton(skel, nowNs)
+				mgr.postureState.updateFromSkeleton(skel, nowNs, mgr.frontEndBus)
+				mgr.trackerPositionEstimator.updateFromSkeleton(skel, nowNs, mgr.frontEndBus, mgr.postureState)
 				mgr.mounting.tickFromSkeleton(skel, nowNs)
 			}
 
-			assertEquals(ring5Pre, mgr.autoHeading.getRing5CountForTest(), "AutoHeading ring5 must stay frozen while paused")
-			assertEquals(clockPre, mgr.autoHeading.getMonotonicClockSForTest(), 1e-9, "AutoHeading monotonic clock must freeze while paused")
+			mgr.autoHeading.refreshSnapshot()
+			assertEquals(bufFillPre, mgr.autoHeading.lastSnapshot.bufferFillSec, 1e-9, "HeadingActuator ring must stay frozen while paused")
+			val ahAppAfter = DoubleArray(9)
+			mgr.autoHeading.getAppliedYawDegCopy(ahAppAfter)
 			for (k in 0 until 9) {
-				assertEquals(ahAppPre[k], mgr.autoHeading.getAppliedYawDegCopy()[k], 1e-6, "AutoHeading yaw[$k] drifted while paused")
+				assertEquals(ahAppPre[k], ahAppAfter[k], 1e-6, "HeadingActuator yaw[$k] drifted while paused")
 			}
 			assertEquals(tAccumPre, mgr.trackerPositionEstimator.tAccumS, 1e-9, "Strap tAccumS must freeze while paused")
 			assertEquals(nUpdPre, mgr.trackerPositionEstimator.nUpdates, "Strap nUpdates must freeze while paused")
@@ -669,7 +467,6 @@ class Round2AuditFixesTest {
 				assertEquals(omOffPre[k], mgr.onlineMounting.offsetsDeg[k], 1e-6f, "OnlineMounting mHat[$k] mutated while paused")
 			}
 			assertEquals(mntCntPre, mgr.mounting.bufferedFrameCount, "ContinuousMounting frame buffer must freeze while paused")
-			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
 			mgr.mounting.cancel()
 
 			// Unpause after brief (< 0.15 s) pose recovery: verify rings flushed cleanly and estimation resumes
@@ -683,12 +480,12 @@ class Round2AuditFixesTest {
 			}
 			skel.setPauseTracking(false, "junit")
 			assertFalse(mgr.autoHeading.pausedForTracking)
-			assertEquals(0, mgr.autoHeading.getRing5CountForTest(), "Unpause must flush AutoHeading pre-pause ring5")
+			mgr.autoHeading.refreshSnapshot()
+			assertEquals(0.0, mgr.autoHeading.lastSnapshot.bufferFillSec, 1e-9, "Unpause must flush HeadingActuator pre-pause ring")
 			nowNs += 5_000_000L // < 0.15 s pause gap!
 			skel.updatePose(nowNs)
-			// Even across < 0.15 s pause, strap SVF4 warmup resets cleanly (svfValid == false immediately on 1st unpaused frame)
-			assertFalse(mgr.trackerPositionEstimator.svfValid, "Brief < 0.15 s pause must flush strap SVF4 warmup cleanly")
-			assertEquals(0, mgr.highDisturbanceFilter.latestDampedCount)
+			// Even across < 0.15 s pause, FrontEndSignalBus SVF4 warmup resets cleanly (hmdSvfUsable == false immediately on 1st unpaused frame)
+			assertFalse(mgr.frontEndBus.hmdSvfUsable, "Brief < 0.15 s pause must flush SVF4 warmup cleanly")
 			assertTrue(tBeforePauseNs < nowNs)
 		} finally {
 			mgr.shutdown()
@@ -860,7 +657,6 @@ class Round2AuditFixesTest {
 				autoHeadingEnabled = false,
 				strapAdaptationEnabled = false,
 				rigidSpineIkEnabled = true,
-				poseDisagreementGuardEnabled = false,
 				onlineMountingEnabled = false,
 			)
 			val dtNs = 5_000_000L // 200 Hz
@@ -951,193 +747,6 @@ class Round2AuditFixesTest {
 			assertTrue(IkMath.quatAngleDeg(refLKnee, skel.leftKneeTrackerBone.getLocalRotation()) < 1e-4)
 			assertTrue(IkMath.quatAngleDeg(refRUpper, skel.rightUpperLegBone.getLocalRotation()) < 1e-4)
 			assertTrue(IkMath.quatAngleDeg(refRKnee, skel.rightKneeTrackerBone.getLocalRotation()) < 1e-4)
-		} finally {
-			mgr.shutdown()
-		}
-	}
-
-	@Test
-	fun testTrackA_RAdjLatestZeroedOnResetAndDropoutFallback() {
-		val (skel, headT, tMap) = makeFull9Skeleton()
-		val mgr = skel.ikHeadingManager
-		val est = mgr.trackerPositionEstimator
-		val ah = mgr.autoHeading
-		val chestT = tMap[TrackerPosition.CHEST]!!
-		val lastChRawYawFld = AutoHeadingRecovery::class.java.getDeclaredField("lastChRawYawDeg").apply { isAccessible = true }
-		val liveGazeFld = AutoHeadingRecovery::class.java.getDeclaredField("liveSidewaysGazeActive").apply { isAccessible = true }
-		val sdAdjYawFld = AutoHeadingRecovery::class.java.getDeclaredField("sdAdjYawDeg").apply { isAccessible = true }
-		val sdAdjUpYFld = AutoHeadingRecovery::class.java.getDeclaredField("sdAdjUpY").apply { isAccessible = true }
-		val lastTickFld = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
-
-		fun stampFresh(nowNs: Long) {
-			for (t in tMap.values) {
-				lastTickFld.setLong(t, nowNs)
-			}
-		}
-
-		fun assertAllRAdjZero(msg: String) {
-			for (i in est.rAdjLatest.indices) {
-				assertEquals(0.0, est.rAdjLatest[i], 0.0, "$msg (idx=$i)")
-			}
-		}
-
-		fun assertSlotRAdjZero(slot: Int, msg: String) {
-			val off = slot * 9
-			for (i in 0 until 9) {
-				assertEquals(0.0, est.rAdjLatest[off + i], 0.0, "$msg (slot=$slot, off=$i)")
-			}
-		}
-
-		try {
-			mgr.updateConfigPatch(
-				autoHeadingEnabled = true,
-				strapAdaptationEnabled = true,
-				rigidSpineIkEnabled = false,
-				poseDisagreementGuardEnabled = false,
-				onlineMountingEnabled = false,
-				seatedDriftEnabled = true,
-			)
-			val dtNs = 5_000_000L
-			var nowNs = 10_000_000_000L
-			headT.position = Vector3(0f, 1.65f, 0f)
-			headT.setRotation(Quaternion.IDENTITY)
-			for (t in tMap.values) {
-				if (!t.isHmd) {
-					t.setRotation(Quaternion.IDENTITY)
-					t.setAcceleration(Vector3.NULL)
-				}
-			}
-			stampFresh(nowNs)
-			skel.resetTrackersFull("junit")
-
-			// Populate rAdjLatest with chest yawed +45 deg relative to HMD (0 deg).
-			chestT.setRotation(yawQ(45.0))
-			repeat(5) {
-				nowNs += dtNs
-				stampFresh(nowNs)
-				skel.updatePose(nowNs)
-			}
-			val chOff = 2 * 9
-			assertTrue(
-				est.rAdjLatest[0] != 0.0 || est.rAdjLatest[4] != 0.0 || est.rAdjLatest[8] != 0.0,
-				"Pelvis rAdjLatest must be populated after active ticks",
-			)
-			assertTrue(
-				est.rAdjLatest[chOff + 2] != 0.0 || est.rAdjLatest[chOff + 5] != 0.0 || est.rAdjLatest[chOff + 8] != 0.0,
-				"Chest rAdjLatest must be populated after active ticks",
-			)
-			assertTrue(liveGazeFld.getBoolean(ah), "45 deg chest-vs-HMD yaw must trigger sideways gaze before reset")
-
-			// 1. Every reset path (onYawReset, onMountingOrFullReset, resetCold) must zero rAdjLatest immediately.
-			est.onYawReset()
-			assertAllRAdjZero("onYawReset must zero rAdjLatest")
-
-			nowNs += dtNs
-			stampFresh(nowNs)
-			est.updateFromSkeleton(skel, nowNs)
-			assertTrue(est.rAdjLatest[chOff + 8] != 0.0, "rAdjLatest must re-populate after updateFromSkeleton")
-
-			est.onMountingOrFullReset(skel)
-			assertAllRAdjZero("onMountingOrFullReset must zero rAdjLatest")
-
-			nowNs += dtNs
-			stampFresh(nowNs)
-			est.updateFromSkeleton(skel, nowNs)
-			assertTrue(est.rAdjLatest[chOff + 8] != 0.0)
-
-			est.resetCold(skel)
-			assertAllRAdjZero("resetCold must zero rAdjLatest")
-
-			// 2. Post-reset tick 0: AutoHeadingRecovery.ingestPreHeadingFromSkeleton runs BEFORE updateFromSkeleton.
-			//    After yaw reset snaps chest back to 0 deg, tick 0 must NOT read stale +45 deg from rAdjLatest.
-			chestT.setRotation(yawQ(45.0))
-			repeat(3) {
-				nowNs += dtNs
-				stampFresh(nowNs)
-				skel.updatePose(nowNs)
-			}
-			mgr.onYawReset()
-			assertAllRAdjZero("IkHeadingManager.onYawReset must zero rAdjLatest before tick 0")
-			chestT.setRotation(Quaternion.IDENTITY)
-			nowNs += dtNs
-			stampFresh(nowNs)
-			skel.updatePose(nowNs)
-			assertEquals(
-				0.0,
-				lastChRawYawFld.getDouble(ah),
-				1e-3,
-				"Tick 0 after yaw reset must read fresh 0 deg chest rotation instead of stale +45 deg rAdjLatest",
-			)
-			assertFalse(
-				liveGazeFld.getBoolean(ah),
-				"Tick 0 after yaw reset must not false-trigger sideways gaze from stale +45 deg rAdjLatest",
-			)
-			assertEquals(0.0, (sdAdjYawFld.get(ah) as DoubleArray)[2], 1e-3, "Seated drift chest yaw must use fresh fallback on tick 0")
-			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Seated drift chest upY must use fresh fallback on tick 0")
-
-			// 3. Non-finite tracker dropout in packTracker zeroes ONLY the dropped slot; recovery tick 0 must fall back cleanly.
-			chestT.setRotation(yawQ(45.0))
-			repeat(3) {
-				nowNs += dtNs
-				stampFresh(nowNs)
-				est.updateFromSkeleton(skel, nowNs)
-			}
-			chestT.setRotation(Quaternion(Float.NaN, 0f, 0f, 1f))
-			nowNs += dtNs
-			stampFresh(nowNs)
-			assertFalse(est.updateFromSkeleton(skel, nowNs), "Non-finite chest frame must be rejected by updateFromSkeleton")
-			assertSlotRAdjZero(2, "Non-finite chest frame must zero chest rAdjLatest[18..26]")
-			assertTrue(
-				est.rAdjLatest[2] != 0.0 || est.rAdjLatest[5] != 0.0 || est.rAdjLatest[8] != 0.0,
-				"Healthy pelvis slot 0 stays populated while chest slot 2 is zeroed",
-			)
-
-			// Recover chest to 0 deg and run pre-heading ingest BEFORE updateFromSkeleton (exact tick-0 recovery order).
-			ah.onYawReset()
-			chestT.setRotation(Quaternion.IDENTITY)
-			nowNs += dtNs
-			stampFresh(nowNs)
-			ah.ingestPreHeadingFromSkeleton(skel, nowNs)
-			assertEquals(
-				0.0,
-				lastChRawYawFld.getDouble(ah),
-				1e-3,
-				"Recovery after non-finite chest dropout must fall back to fresh chest.getRotation()",
-			)
-			assertFalse(
-				liveGazeFld.getBoolean(ah),
-				"Zeroed chest rAdjLatest slot must fall back cleanly instead of producing (0,0) false sideways gaze",
-			)
-			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Zeroed chest slot must not feed upY=0.0 into seated drift")
-			assertEquals(0.0, (sdAdjYawFld.get(ah) as DoubleArray)[2], 1e-3, "Zeroed chest slot must fall back to fresh yaw=0.0")
-
-			// 4. Stale tracker RF dropout (> 50 ms) in packTracker zeroes chest slot; recovery tick 0 falls back cleanly.
-			chestT.setRotation(yawQ(45.0))
-			repeat(3) {
-				nowNs += dtNs
-				stampFresh(nowNs)
-				est.updateFromSkeleton(skel, nowNs)
-			}
-			val staleChestTickNs = nowNs
-			nowNs += 80_000_000L // 80 ms > MAX_AGE_MS (50 ms)
-			stampFresh(nowNs)
-			lastTickFld.setLong(chestT, staleChestTickNs)
-			assertFalse(est.updateFromSkeleton(skel, nowNs), "Stale (>50 ms) chest packet must be rejected by updateFromSkeleton")
-			assertSlotRAdjZero(2, "Stale (>50 ms) chest packet must zero chest rAdjLatest[18..26]")
-
-			ah.onYawReset()
-			chestT.setRotation(Quaternion.IDENTITY)
-			nowNs += dtNs
-			stampFresh(nowNs)
-			ah.ingestPreHeadingFromSkeleton(skel, nowNs)
-			assertEquals(
-				0.0,
-				lastChRawYawFld.getDouble(ah),
-				1e-3,
-				"Recovery after stale chest RF dropout must fall back to fresh chest.getRotation()",
-			)
-			assertFalse(liveGazeFld.getBoolean(ah), "Recovery after stale chest RF dropout must not trigger sideways gaze")
-			assertEquals(1.0, (sdAdjUpYFld.get(ah) as DoubleArray)[2], 1e-3, "Recovery after stale dropout must read upright upY=1.0")
 		} finally {
 			mgr.shutdown()
 		}

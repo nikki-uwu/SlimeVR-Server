@@ -5,6 +5,7 @@ import dev.slimevr.config.TrackerConfig
 import dev.slimevr.math.Angle
 import dev.slimevr.math.leftMultiplyXyzw
 import dev.slimevr.tracking.processor.ik.IkDefaults
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.stayaligned.trackers.StayAlignedTrackerState
 import dev.slimevr.tracking.trackers.TrackerPosition.Companion.getByDesignation
 import dev.slimevr.tracking.trackers.udp.IMUType
@@ -130,7 +131,7 @@ class Tracker @JvmOverloads constructor(
 
 	/**
 	 * Verified runtime O_24 proper rotation index applied to sensor-local [_acceleration] inside
-	 * [getAcceleration] (0 = identity fast path, 0..3 = R_z(k*90), 0..23 = full O_24 group).
+	 * [getAcceleration] (0 = identity fast path, 0..23 = O_24 index in [IkDefaults]).
 	 */
 	@Volatile
 	var accelPolarityOp: Int = 0
@@ -591,12 +592,23 @@ class Tracker @JvmOverloads constructor(
 				val half = stayAligned.yawCorrection.toRad() * 0.5f
 				leftMultiplyXyzw(out, offset, kotlin.math.cos(half), 0f, kotlin.math.sin(half), 0f)
 			}
-			if (allowReset && !(isComputed && isInternal) && trackerDataType == TrackerDataType.ROTATION) {
-				resetsHandler.applyReferenceAndDriftXyzw(out, offset, isHmd && trackerPosition == TrackerPosition.HEAD)
-			}
+			applyRotationFixes(out, offset)
 		}
 		if (yawResetSmoothing.remainingTime > 0f) {
 			yawResetSmoothing.applyCurrentRotationXyzw(out, offset)
+		}
+	}
+
+	/** Unfiltered [getPhysicsRotation] in caller-owned storage, without display yaw or smoothing. */
+	internal fun writePhysicsRotationXyzw(out: FloatArray, offset: Int): Boolean {
+		writeRawRotationXyzw(out, offset)
+		applyRotationFixes(out, offset)
+		return IkMath.isFiniteNonZeroQuat(Quaternion(out[offset + 3], out[offset], out[offset + 1], out[offset + 2]))
+	}
+
+	private fun applyRotationFixes(out: FloatArray, offset: Int) {
+		if (allowReset && !(isComputed && isInternal) && trackerDataType == TrackerDataType.ROTATION) {
+			resetsHandler.applyReferenceAndDriftXyzw(out, offset, isHmd && trackerPosition == TrackerPosition.HEAD)
 		}
 	}
 
@@ -701,13 +713,17 @@ class Tracker @JvmOverloads constructor(
 	/**
 	 * Gets the world-adjusted acceleration with any verified runtime O_24 polarity fix applied.
 	 */
-	fun getAcceleration(): Vector3 {
+	fun getAcceleration(): Vector3 = withAcceleration { it }
+
+	internal fun writeWorldAcceleration(out: DoubleArray, offset: Int): Boolean = withAcceleration { accel -> resetsHandler.writeWorldAdjustedAccel(accel, out, offset) }
+
+	private inline fun <T> withAcceleration(result: (Vector3) -> T): T {
 		val acc = readRawAcceleration()
-		if (!allowReset) return acc
-		if (acc.x == 0f && acc.y == 0f && acc.z == 0f) return Vector3.NULL
+		if (!allowReset) return result(acc)
+		if (acc.x == 0f && acc.y == 0f && acc.z == 0f) return result(Vector3.NULL)
 		val op = accelPolarityOp
 		val localAcc = if (op == 0) acc else IkDefaults.applyO24ToVec3(op, acc)
-		return resetsHandler.getReferenceAdjustedAccel(readRawRotation(), localAcc)
+		return result(resetsHandler.getReferenceAdjustedAccel(readRawRotation(), localAcc))
 	}
 
 	/**

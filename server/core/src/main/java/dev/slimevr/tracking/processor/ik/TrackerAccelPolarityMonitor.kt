@@ -1,63 +1,42 @@
 package dev.slimevr.tracking.processor.ik
 
-import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.udp.UDPDevice
 import io.eiren.util.logging.LogManager
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import kotlin.math.*
 
 /**
- * Runtime 50 Hz, zero-allocation, yaw-invariant 4-op `R_z(k*90)` accelerometer polarity verifier
- * (`0 = I, 1 = Rz(+90), 2 = Rz(180), 3 = Rz(270)`).
+ * Runtime 50 Hz, zero-allocation, yaw-invariant accelerometer polarity monitor.
  *
- * Purified for verified SlimeVR hardware faults (`TrackersUDPServer` protocol `< 22` aux-IMU
- * `sensorId = 1` `R_z(180)` and general PCB yaw rotations `R_z(0, 90, 180, 270)`), preserving
- * `IkDefaults.O24_*` indices `0..3` for 100% downstream ABI compatibility while eliminating the
- * 24-op `O_24` 9x9 Gram search and delegating HMD SVF4 strictly to [FrontEndSignalBus].
+ * Live Stage 1/2 detection searches the 4-op `R_z(k*90)` group (`0 = I, 1 = Rz(+90), 2 = Rz(180),
+ * 3 = Rz(270)`), while [seedCalibratedPolarity] and rebind preservation support the full 24-op
+ * proper octahedral group `O_24` (`0..23`) seeded from batch calibration across resets and swaps.
  *
- * Uses the exact 3-channel linear `R_z` projection (`b0 = gx*ax + gy*ay`, `b1 = -gx*ay + gy*ax`,
- * `b2 = gz*az`, built strictly from raw sensor quaternion `q_raw` and raw sensor-local
- * acceleration `a_sens` to eliminate self-feedback) correlated against cervical-neck HMD vertical
- * acceleration `a_y_hmd_bp(t)`.
- *
- * Decision pipeline:
- *  - Stage 1 (yaw-invariant): Tier-A `g_xy >= 0.70` then all-orientation `R_z(k*90)` scoring plus
- *    a strictly-gated 3D peer fast path, with strict zero-FP floor (`r(0) >= 0.25` never fires).
- *    Breaching slots enter immediate quarantine (`accelPolarityTrusted = false`) and peel
- *    iteratively starting from the most negative `r(0)`.
- *  - Stage 2 (3D peer-edge confirmation): verifies the candidate `op` in aligned 3D world frame
- *    against healthy adjacent kinematic peers (`r_p(0) >= 0.50`, HMD fallback) requiring
- *    `r_3d(op) >= 0.65`, `+0.40` correlation gain, and `>= 35%` residual RMS reduction before
- *    committing `tracker.accelPolarityOp = op` and lifting quarantine.
+ * Stage 1 runs a 54-ch sensor bank (`[b0, b1, b2, ax, ay, az]` x 9 slots) against HMD `p_neck`
+ * vertical accel (`sharedBus.ahF`). Quarantined slots allocate a lazy 21-ch `WorldSvfBank`
+ * (suspect `u0, u90, u_z` + 4 body neighbors) and use exact SVF4 linearity to verify the
+ * candidate op against healthy peers (or HMD fallback) before commit.
  */
 class TrackerAccelPolarityMonitor {
 
 	companion object {
 		const val NUM_SLOTS = IkDefaults.NUM_IMUS
+		internal const val SLOT_CH_STRIDE = 6
 		const val RZ_OP_COUNT = 4
-		internal const val SLOT_CH_STRIDE = 15
 		const val STAGE_MONITORING = 0
 		const val STAGE_QUARANTINED = 1
 		const val STAGE_CONFIRMED = 2
 		const val STAGE_UNRESOLVABLE = 3
 
-		private const val MIN_DT_NS = 19_000_000L // ~50 Hz decimation
+		private const val PERIOD_NS = 20_000_000L
 		private const val MAX_DT_S = 0.25
-		private const val FC_HZ = 3.0
-		private const val WC = 2.0 * PI * FC_HZ
-		private const val HP_FC_HZ = 0.30
-		private const val HP_WC = 2.0 * PI * HP_FC_HZ
+		private const val WC = 2.0 * PI * 3.0
+		private const val HP_WC = 2.0 * PI * 0.30
 		private const val SVF_WARMUP_S = 0.60
+		private const val EVAL_INTERVAL_S = 1.0
 
 		// Stage-1 thresholds (strict 0-FP floor on healthy trackers)
-		private const val EVAL_INTERVAL_S = 1.0
 		private const val EXC_AY_HMD_MIN = 0.35
 		private const val MAX_W_HMD_DEG_S = 180.0
 		private const val MAX_A_SENS_MPS2 = 40.0
@@ -65,28 +44,15 @@ class TrackerAccelPolarityMonitor {
 		private const val MIN_MAG_FRAMES = 50
 		private const val MIN_MAG_RATIO = 0.25
 		private const val MIN_CORR_MAG = 0.35
-		private const val MIN_EXC_FRAMES = 100 // 2.0 s excited @ 50 Hz
+		private const val MIN_EXC_FRAMES = 100
 		private const val MIN_BOUTS = 2
-		private const val MIN_BOUT_FRAMES = 35 // 0.7 s excited per bout
+		private const val MIN_BOUT_FRAMES = 35
 		private const val BOUT_SEP_S = 2.0
 		private const val HEALTHY_R0_SKIP = 0.25
 		private const val HEALTHY_PEER_R0_MIN = 0.50
 		private const val MIN_MEAN_GXY = 0.45
 		private const val GXY_TIER_A_MIN = 0.70
 
-		// Strictly-gated Stage-1 3D peer anti-correlation fast path (R_z(k*90), >= 2 peers agree)
-		private const val PEER3D_MIN_FRAMES = 100 // 2.0 s mutually excited @ 50 Hz
-		private const val PEER3D_MIN_EXC = 0.45
-		private const val PEER3D_RATIO_MIN = 0.40
-		private const val PEER3D_RATIO_MAX = 2.50
-		private const val PEER3D_MAX_R0 = 0.05
-		private const val PEER3D_MIN_R = 0.72
-		private const val PEER3D_MIN_GAIN = 0.65
-		private const val PEER3D_MIN_MARGIN = 0.30
-		private const val PEER3D_MIN_RMS_DROP = 0.40
-		private const val PEER3D_HEALTHY_NEIGHBOR_R0 = 0.65
-
-		// Tier A (R_z(k*90))
 		private const val RZ180_MAX_R0 = -0.25
 		private const val RZ180_MIN_R = 0.60
 		private const val RZ180_MIN_GAIN = 0.50
@@ -97,8 +63,8 @@ class TrackerAccelPolarityMonitor {
 		private const val RZ90_MIN_MARGIN = 0.30
 
 		// Stage-2 3D peer-edge confirmation
-		private const val STAGE2_MIN_FRAMES = 100 // 2.0 s excited @ 50 Hz
-		private const val STAGE2_MAX_FRAMES = 300 // 6.0 s timeout
+		private const val STAGE2_MIN_FRAMES = 100
+		private const val STAGE2_MAX_FRAMES = 300
 		private const val STAGE2_MIN_PEER_EXC = 0.50
 		private const val STAGE2_MIN_EXC = 0.20
 		private const val STAGE2_RATIO_MIN = 0.40
@@ -109,50 +75,159 @@ class TrackerAccelPolarityMonitor {
 		private const val STAGE2_MIN_RMS_DROP = 0.35
 		private const val STAGE2_FALSE_ALARM_R0 = 0.55
 
-		private const val MAX_NEIGHBORS = 4
-		private const val STAGE2_PEERS = MAX_NEIGHBORS + 1 // 0..3 body neighbors, 4 = HMD fallback
+		private const val BODY_PEERS_4 = 4
+		private const val STAGE2_PEERS = BODY_PEERS_4 + 1
+		private const val WORLD_BANK_CHANNELS = 9 + BODY_PEERS_4 * 3
+		private const val S2_STRIDE = 7 // dot0, normJ0, normP, diff0, dotC, normJC, diffC
 
-		// Adjacent kinematic tree neighbors per slot (padded with -1)
+		private val RZ_C0 = doubleArrayOf(1.0, 0.0, -1.0, 0.0)
+		private val RZ_C1 = doubleArrayOf(0.0, 1.0, 0.0, -1.0)
 		private val PEER_NEIGHBORS = arrayOf(
-			intArrayOf(2, 1, 3, 4), // 0 HIP -> CHEST, WAIST, L_TH, R_TH
-			intArrayOf(2, 0, -1, -1), // 1 WAIST -> CHEST, HIP
-			intArrayOf(0, 1, 7, 8), // 2 CHEST -> HIP, WAIST, L_UA, R_UA
-			intArrayOf(0, 5, -1, -1), // 3 L_TH -> HIP, L_SH
-			intArrayOf(0, 6, -1, -1), // 4 R_TH -> HIP, R_SH
-			intArrayOf(3, -1, -1, -1), // 5 L_SH -> L_TH
-			intArrayOf(4, -1, -1, -1), // 6 R_SH -> R_TH
-			intArrayOf(2, -1, -1, -1), // 7 L_UA -> CHEST
-			intArrayOf(2, -1, -1, -1), // 8 R_UA -> CHEST
+			intArrayOf(2, 1, 3, 4), intArrayOf(2, 0, -1, -1), intArrayOf(0, 1, 7, 8),
+			intArrayOf(0, 5, -1, -1), intArrayOf(0, 6, -1, -1), intArrayOf(3, -1, -1, -1),
+			intArrayOf(4, -1, -1, -1), intArrayOf(2, -1, -1, -1), intArrayOf(2, -1, -1, -1),
 		)
+		private val SLOT_LABELS = arrayOf("HIP", "WAIST", "CHEST", "L_THIGH", "R_THIGH", "L_SHIN", "R_SHIN", "L_UA", "R_UA")
+	}
 
-		private val SLOT_LABELS = arrayOf(
-			"HIP",
-			"WAIST",
-			"CHEST",
-			"L_THIGH",
-			"R_THIGH",
-			"L_SHIN",
-			"R_SHIN",
-			"L_UA",
-			"R_UA",
-		)
+	private class SvfHp1Bank(channels: Int) {
+		val xPrev = DoubleArray(channels)
+		val y1 = DoubleArray(channels)
+		val y2 = DoubleArray(channels)
+		val y3 = DoubleArray(channels)
+		val y4 = DoubleArray(channels)
+		val hp1 = DoubleArray(channels)
+		val bpOut = DoubleArray(channels)
+
+		fun seed(src: DoubleArray, srcOff: Int, dstBase: Int, count: Int) {
+			for (c in 0 until count) {
+				val v = src[srcOff + c]
+				val i = dstBase + c
+				xPrev[i] = v
+				y1[i] = v
+				y2[i] = v
+				y3[i] = v
+				y4[i] = v
+				hp1[i] = v
+				bpOut[i] = 0.0
+			}
+		}
+
+		fun step(src: DoubleArray, srcOff: Int, dstBase: Int, count: Int, a: Double, e: Double, a2: Double, a3: Double, eh: Double, oneMinusEh: Double) {
+			DspFilters.stepSvf4Hp1Range(src, srcOff, xPrev, y1, y2, y3, y4, hp1, bpOut, dstBase, count, a, e, a2, a3, eh, oneMinusEh)
+		}
+	}
+
+	private class RzStatsBank {
+		val nExc = IntArray(NUM_SLOTS)
+		val nBouts = IntArray(NUM_SLOTS)
+		val curBout = IntArray(NUM_SLOTS)
+		val lastBoutEndS = DoubleArray(NUM_SLOTS) { -1e9 }
+		val acc = DoubleArray(NUM_SLOTS * 9) // sH, c0, c1, c2, g0(b0^2), g1(b1^2), g2(b0*b2), g3(b1*b2), g4(b2^2)
+
+		fun add(j: Int, ayHmd: Double, b0: Double, b1: Double, b2: Double, simTimeS: Double) {
+			nExc[j]++
+			val o = j * 9
+			acc[o] += ayHmd * ayHmd
+			acc[o + 1] += ayHmd * b0
+			acc[o + 2] += ayHmd * b1
+			acc[o + 3] += ayHmd * b2
+			acc[o + 4] += b0 * b0
+			acc[o + 5] += b1 * b1
+			acc[o + 6] += b0 * b2
+			acc[o + 7] += b1 * b2
+			acc[o + 8] += b2 * b2
+			if (nBouts[j] == 0 || (simTimeS - lastBoutEndS[j]) >= BOUT_SEP_S) {
+				if (++curBout[j] >= MIN_BOUT_FRAMES) {
+					nBouts[j]++
+					lastBoutEndS[j] = simTimeS
+					curBout[j] = 0
+				}
+			}
+		}
+
+		fun corr(j: Int, op: Int): Double {
+			val o = j * 9
+			val sh = acc[o]
+			if (sh <= 1e-12) return 0.0
+			val sgn = if ((op and 2) == 0) 1.0 else -1.0
+			val h = op and 1
+			val num = sgn * acc[o + 1 + h] + acc[o + 3]
+			val den = acc[o + 4 + h] + acc[o + 8] + 2.0 * sgn * acc[o + 6 + h]
+			if (den <= 1e-12) return 0.0
+			val r = num / sqrt(sh * den)
+			return if (r.isFinite()) r.coerceIn(-1.0, 1.0) else 0.0
+		}
+
+		fun clearSlot(j: Int) {
+			nExc[j] = 0
+			nBouts[j] = 0
+			curBout[j] = 0
+			lastBoutEndS[j] = -1e9
+			acc.fill(0.0, j * 9, (j + 1) * 9)
+		}
+	}
+
+	private class WorldSvfBank {
+		val svf = SvfHp1Bank(WORLD_BANK_CHANNELS)
+		var suspectInit = false
+		var suspectWarmupS = SVF_WARMUP_S
+		val peerInit = BooleanArray(BODY_PEERS_4)
+		val peerWarmupS = DoubleArray(BODY_PEERS_4) { SVF_WARMUP_S }
+		var peerWarmedMask = 0
+		val inBuf9 = DoubleArray(9)
+		val count = IntArray(STAGE2_PEERS)
+		val acc = DoubleArray(STAGE2_PEERS * S2_STRIDE)
+
+		fun clearFilterContinuity() {
+			suspectInit = false
+			suspectWarmupS = SVF_WARMUP_S
+			peerInit.fill(false)
+			peerWarmupS.fill(SVF_WARMUP_S)
+			peerWarmedMask = 0
+		}
+
+		fun clearAccumulators() {
+			count.fill(0)
+			acc.fill(0.0)
+		}
+
+		fun resetAll() {
+			clearFilterContinuity()
+			clearAccumulators()
+		}
+
+		fun accumulatePeer(pi: Int, j0x: Double, j0y: Double, j0z: Double, nJ0: Double, jcx: Double, jcy: Double, jcz: Double, nJC: Double, px: Double, py: Double, pz: Double, nP: Double) {
+			count[pi]++
+			val o = pi * S2_STRIDE
+			acc[o] += j0x * px + j0y * py + j0z * pz
+			acc[o + 1] += nJ0
+			acc[o + 2] += nP
+			acc[o + 3] += (j0x - px) * (j0x - px) + (j0y - py) * (j0y - py) + (j0z - pz) * (j0z - pz)
+			acc[o + 4] += jcx * px + jcy * py + jcz * pz
+			acc[o + 5] += nJC
+			acc[o + 6] += (jcx - px) * (jcx - px) + (jcy - py) * (jcy - py) + (jcz - pz) * (jcz - pz)
+		}
 	}
 
 	@Volatile
 	var enabled: Boolean = true
 
-	/** 9-bit mask: bit `k` is `1` iff slot `k`'s accelerometer polarity is currently trusted. */
 	@Volatile
 	var accelTrustedMask: Int = 0x1FF
 		private set
 
-	private var headShiftM: Double = 0.10
-	private var neckLengthM: Double = 0.10
-	private var lastStepNs: Long = 0L
-	private var simTimeS: Double = 0.0
-	private var lastEvalS: Double = 0.0
+	private var lastStepNs = 0L
+	private var deadlineNs = 0L
+	private var simTimeS = 0.0
+	private var lastEvalS = 0.0
+	private var cA = 0.0
+	private var cE = 1.0
+	private var cA2 = 0.0
+	private var cA3 = 0.0
+	private var cEh = 1.0
+	private var cOneMinusEh = 0.0
 
-	// Per-slot lifecycle & identity tracking (live skeleton mode)
 	private val boundTracker = arrayOfNulls<Tracker>(NUM_SLOTS)
 	private val boundProtoVer = IntArray(NUM_SLOTS) { -1 }
 	private val resolvedOp = IntArray(NUM_SLOTS)
@@ -160,122 +235,38 @@ class TrackerAccelPolarityMonitor {
 	private val slotStage = IntArray(NUM_SLOTS)
 	private val slotTrusted = BooleanArray(NUM_SLOTS) { true }
 	private val lastR0 = DoubleArray(NUM_SLOTS) { Double.NaN }
-	private val lastRBest = DoubleArray(NUM_SLOTS) { Double.NaN }
 	private val s2RetryAfterS = DoubleArray(NUM_SLOTS)
 
-	// HMD 0.30 Hz HPF state (consumes 3.0 Hz Crit4 SVF4 + p_neck + 40 ms omega EMA from FrontEndSignalBus)
-	private var hmdSvfInit: Boolean = false
-	private var hmdWarmupS: Double = SVF_WARMUP_S
+	private var hmdHpInit = false
+	private var hmdWarmupS = SVF_WARMUP_S
 	private val ahHp1 = DoubleArray(3)
 	private val aHmdBp = DoubleArray(3)
-	private var wHmdEmaDegS: Double = 0.0
-	private var fallbackBus: FrontEndSignalBus? = null
+	private var wHmdEmaDegS = 0.0
 
-	// Per-slot SVF4 + HPF state (15 channels/slot):
-	//  0..2: 3 compact linear R_z basis (b0 = gx*ax + gy*ay, b1 = -gx*ay + gy*ax, b2 = gz*az)
-	//  3..5: 3 raw sensor a_sens
-	//  6..8: 3 aligned world u_0 = R_full * (lx, ly, 0)
-	//  9..11: 3 aligned world u_90 = R_full * (-ly, lx, 0)
-	//  12..14: 3 aligned world u_z = R_full * (0, 0, lz)
-	// Exact linearity: a_world_bp(I) = u_0 + u_z, Rz(90) = u_90 + u_z, Rz(180) = -u_0 + u_z, Rz(270) = -u_90 + u_z.
-	private val slotChStride = SLOT_CH_STRIDE
-	private val slotTotalCh = NUM_SLOTS * slotChStride
+	private val sensorBank = SvfHp1Bank(NUM_SLOTS * SLOT_CH_STRIDE)
 	private val slotSvfInit = BooleanArray(NUM_SLOTS)
-	private val slotWorldSvfInit = BooleanArray(NUM_SLOTS)
 	private val slotWarmupS = DoubleArray(NUM_SLOTS) { SVF_WARMUP_S }
-	private val slotWorldWarmupS = DoubleArray(NUM_SLOTS) { SVF_WARMUP_S }
-	private val sXPrev = DoubleArray(slotTotalCh)
-	private val sY1 = DoubleArray(slotTotalCh)
-	private val sY2 = DoubleArray(slotTotalCh)
-	private val sY3 = DoubleArray(slotTotalCh)
-	private val sY4 = DoubleArray(slotTotalCh)
-	private val sHp1 = DoubleArray(slotTotalCh)
-	private val sBpOut = DoubleArray(slotTotalCh)
 
-	// Per-slot Stage-1 sufficient statistics (all-orientation 4-op R_z 3-basis)
-	private val nExc = IntArray(NUM_SLOTS)
-	private val sH = DoubleArray(NUM_SLOTS)
+	private val rzAll = RzStatsBank()
+	private val rzHi = RzStatsBank()
 	private val sumGxy = DoubleArray(NUM_SLOTS)
-	private val rzAllC = DoubleArray(NUM_SLOTS * 3)
-	private val rzAllG = DoubleArray(NUM_SLOTS * 6) // (0,0),(0,1),(0,2),(1,1),(1,2),(2,2)
-	private val nBouts = IntArray(NUM_SLOTS)
-	private val curBoutFrames = IntArray(NUM_SLOTS)
-	private val lastBoutEndS = DoubleArray(NUM_SLOTS) { -1e9 }
-
-	// Per-slot Tier-A g_xy >= 0.70 observable 4-op R_z 3-basis stats
-	private val rzNExc = IntArray(NUM_SLOTS)
-	private val rzSH = DoubleArray(NUM_SLOTS)
-	private val rzHiC = DoubleArray(NUM_SLOTS * 3)
-	private val rzHiG = DoubleArray(NUM_SLOTS * 6) // (0,0),(0,1),(0,2),(1,1),(1,2),(2,2)
-	private val rzNBouts = IntArray(NUM_SLOTS)
-	private val rzCurBout = IntArray(NUM_SLOTS)
-	private val rzLastBoutEndS = DoubleArray(NUM_SLOTS) { -1e9 }
-
-	// Per-slot Stage-1 3D peer anti-correlation accumulators (NUM_SLOTS * MAX_NEIGHBORS pairs, 4 R_z ops)
-	private val peerPairTotal = NUM_SLOTS * MAX_NEIGHBORS
-	private val p1Count = IntArray(peerPairTotal)
-	private val p1NormP = DoubleArray(peerPairTotal)
-	private val p1Dot = DoubleArray(peerPairTotal * 4)
-	private val p1NormJ = DoubleArray(peerPairTotal * 4)
-	private val p1Diff = DoubleArray(peerPairTotal * 4)
-
-	// Per-slot magnitude correlation stats (blocks dead/uncorrelated accel streams)
 	private val magN = IntArray(NUM_SLOTS)
-	private val magSumH = DoubleArray(NUM_SLOTS)
-	private val magSumS = DoubleArray(NUM_SLOTS)
-	private val magSumHH = DoubleArray(NUM_SLOTS)
-	private val magSumSS = DoubleArray(NUM_SLOTS)
-	private val magSumHS = DoubleArray(NUM_SLOTS)
+	private val magStats = DoubleArray(NUM_SLOTS * 5) // sumH, sumS, sumHH, sumSS, sumHS
 
-	// Stage-2 active slot 3D verification state (single slot peeled at a time)
-	private var activeStage2Slot: Int = -1
-	private var s2SvfInit: Boolean = false
-	private var s2WarmupS: Double = SVF_WARMUP_S
-	private val s2XPrev = DoubleArray(3)
-	private val s2Y1 = DoubleArray(3)
-	private val s2Y2 = DoubleArray(3)
-	private val s2Y3 = DoubleArray(3)
-	private val s2Y4 = DoubleArray(3)
-	private val s2Hp1 = DoubleArray(3)
-	private val s2CandBp = DoubleArray(3)
-	private val s2Count = IntArray(STAGE2_PEERS)
-	private val s2Dot0 = DoubleArray(STAGE2_PEERS)
-	private val s2NormJ0 = DoubleArray(STAGE2_PEERS)
-	private val s2NormP = DoubleArray(STAGE2_PEERS)
-	private val s2Diff0 = DoubleArray(STAGE2_PEERS)
-	private val s2DotC = DoubleArray(STAGE2_PEERS)
-	private val s2NormJC = DoubleArray(STAGE2_PEERS)
-	private val s2DiffC = DoubleArray(STAGE2_PEERS)
+	private var activeStage2Slot = -1
+	private var worldBank: WorldSvfBank? = null
 
-	// Pre-allocated scratch arrays for live skeleton packing & Stage-1 peeling (0 B/tick)
-	private val livePHmd3 = DoubleArray(3)
-	private val liveQHmd4 = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
 	private val liveQRaw36 = DoubleArray(NUM_SLOTS * 4)
 	private val liveASens27 = DoubleArray(NUM_SLOTS * 3)
 	private val liveQWorldFix36 = DoubleArray(NUM_SLOTS * 4)
 	private val liveTrackers = arrayOfNulls<Tracker>(NUM_SLOTS)
-	private val scratchIn15 = DoubleArray(slotChStride)
+	private val scratchIn6 = DoubleArray(SLOT_CH_STRIDE)
 	private val scratchRot3 = DoubleArray(3)
 	private val scratchCand3 = DoubleArray(3)
 	private val scratchR4 = DoubleArray(RZ_OP_COUNT)
-	private val scratchPeerR4 = DoubleArray(RZ_OP_COUNT)
-	private val scratchPeerVotes = IntArray(RZ_OP_COUNT)
-	private val scratchPeerSumR0 = DoubleArray(RZ_OP_COUNT)
-	private val scratchPeerSumRBest = DoubleArray(RZ_OP_COUNT)
 	private val peelSlots = IntArray(NUM_SLOTS)
-	private val peelCands = IntArray(NUM_SLOTS)
-	private val peelR0 = DoubleArray(NUM_SLOTS)
-	private val peelRBest = DoubleArray(NUM_SLOTS)
-
-	// -------------------------------------------------------------------------
-	// Public Queries & Configuration
-	// -------------------------------------------------------------------------
-
-	fun setHeadNeckOffsets(headShift: Double, neckLength: Double) {
-		if (headShift.isFinite() && headShift >= 0.0) headShiftM = headShift
-		if (neckLength.isFinite() && neckLength >= 0.0) neckLengthM = neckLength
-		fallbackBus?.setHeadNeckOffsets(headShiftM, neckLengthM)
-	}
+	private val peelR0BySlot = DoubleArray(NUM_SLOTS)
+	private val peelRBestBySlot = DoubleArray(NUM_SLOTS)
 
 	fun getResolvedOp(slot: Int): Int = if (slot in 0 until NUM_SLOTS) resolvedOp[slot] else 0
 
@@ -285,59 +276,16 @@ class TrackerAccelPolarityMonitor {
 
 	fun getCandidateOp(slot: Int): Int = if (slot in 0 until NUM_SLOTS) candidateOp[slot] else 0
 
-	internal fun getHmdWarmupSForTest(): Double = hmdWarmupS
+	internal fun isWorldSvfAllocated(): Boolean = worldBank != null
 
-	internal fun isHmdSvfInitForTest(): Boolean = hmdSvfInit
-
-	internal fun getStage1ExcCountForTest(slot: Int): Int = if (slot in 0 until NUM_SLOTS) nExc[slot] else 0
-
-	// -------------------------------------------------------------------------
-	// Ingest Pipeline (Skeleton -> Direct 3-Step SVF4)
-	// -------------------------------------------------------------------------
-
-	/** Alias of [updateFromSkeleton] for callers using the ingest naming convention. */
-	@JvmOverloads
-	fun ingestFromSkeleton(
-		skeleton: HumanSkeleton,
-		nowNs: Long = System.nanoTime(),
-		sharedBus: FrontEndSignalBus? = null,
-	): Int = updateFromSkeleton(skeleton, nowNs, sharedBus)
-
-	/**
-	 * Live 200+ Hz entry point (internally decimated to 50 Hz, strictly `0 B/tick`).
-	 * Reads ONLY raw sensor rotation and raw sensor-local acceleration (`getRawSensorAcceleration()`)
-	 * so committed polarity fixes never cause self-feedback.
-	 *
-	 * @return 9-bit mask of slots whose `(accelPolarityOp, accelPolarityTrusted)` transitioned on this tick.
-	 */
-	@JvmOverloads
-	fun updateFromSkeleton(
-		skeleton: HumanSkeleton,
-		nowNs: Long = System.nanoTime(),
-		sharedBus: FrontEndSignalBus? = null,
-	): Int {
+	fun updateFromSkeleton(skeleton: HumanSkeleton, nowNs: Long, sharedBus: FrontEndSignalBus): Int {
 		if (!enabled || skeleton.getPauseTracking()) return 0
-		if (lastStepNs != 0L && (nowNs - lastStepNs) in 0L until MIN_DT_NS) return 0
+		if (lastStepNs != 0L && nowNs >= lastStepNs && nowNs < deadlineNs) return 0
 
-		val hpm = skeleton.humanPoseManager
-		setHeadNeckOffsets(
-			headShift = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble(),
-			neckLength = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble(),
-		)
-
-		val hipLive = livePhysicalImu(skeleton.hipTracker)
-		val waistLive = livePhysicalImu(skeleton.waistTracker)
-		val chestLive = livePhysicalImu(skeleton.chestTracker)
-		val upperChestLive = livePhysicalImu(skeleton.upperChestTracker)
-		liveTrackers[0] = hipLive ?: waistLive
-		liveTrackers[1] = if (hipLive != null) waistLive else null
-		liveTrackers[2] = chestLive ?: upperChestLive
-		liveTrackers[3] = livePhysicalImu(skeleton.leftUpperLegTracker)
-		liveTrackers[4] = livePhysicalImu(skeleton.rightUpperLegTracker)
-		liveTrackers[5] = livePhysicalImu(skeleton.leftLowerLegTracker)
-		liveTrackers[6] = livePhysicalImu(skeleton.rightLowerLegTracker)
-		liveTrackers[7] = livePhysicalImu(skeleton.leftUpperArmTracker)
-		liveTrackers[8] = livePhysicalImu(skeleton.rightUpperArmTracker)
+		for (i in 0 until NUM_SLOTS) {
+			val tr = sharedBus.sensor(i)
+			liveTrackers[i] = if (tr != null && IkDefaults.isPhysicalImuWithAccel(tr)) tr else null
+		}
 
 		var syncChangedMask = 0
 		var connMask = 0
@@ -349,8 +297,7 @@ class TrackerAccelPolarityMonitor {
 			if (tr !== boundTracker[j]) {
 				syncChangedMask = syncChangedMask or onSlotTrackerBound(j, tr)
 			} else if (tr != null) {
-				val udp = tr.device as? UDPDevice
-				val proto = udp?.protocolVersion ?: -1
+				val proto = (tr.device as? UDPDevice)?.protocolVersion ?: -1
 				if (boundProtoVer[j] > 0 && proto > 0 && boundProtoVer[j] != proto) {
 					boundProtoVer[j] = proto
 					tr.resetAccelPolarity()
@@ -360,104 +307,56 @@ class TrackerAccelPolarityMonitor {
 					boundProtoVer[j] = proto
 				}
 			}
-			if (tr == null) continue
+			if (tr == null || !tr.status.sendData) continue
 			connMask = connMask or (1 shl j)
 			val ldt = tr.lastDataTickNs
-			val ageMs = if (ldt > 0L) max(0.0, (nowNs - ldt) * 1e-6) else 0.0
-			if (ageMs > IkDefaults.hardPacketAgeMs(tr)) continue
+			if (ldt <= 0L || max(0.0, (nowNs - ldt) * 1e-6) > IkDefaults.hardPacketAgeMs(tr)) continue
 			val qRaw = tr.getRawRotation()
 			val aSens = tr.getRawSensorAcceleration()
 			if (!IkMath.isFiniteNonZeroQuat(qRaw) || !IkMath.isFiniteVec3(aSens)) continue
-			val qOff = j * 4
-			liveQRaw36[qOff + 0] = qRaw.x.toDouble()
-			liveQRaw36[qOff + 1] = qRaw.y.toDouble()
-			liveQRaw36[qOff + 2] = qRaw.z.toDouble()
-			liveQRaw36[qOff + 3] = qRaw.w.toDouble()
-			val aOff = j * 3
-			liveASens27[aOff + 0] = aSens.x.toDouble()
-			liveASens27[aOff + 1] = aSens.y.toDouble()
-			liveASens27[aOff + 2] = aSens.z.toDouble()
+			pack4(liveQRaw36, j * 4, qRaw.x, qRaw.y, qRaw.z, qRaw.w)
+			pack3(liveASens27, j * 3, aSens.x, aSens.y, aSens.z)
 			freshMask = freshMask or (1 shl j)
-
 			if (tr.allowReset && !tr.needReset) {
 				val qWf = tr.resetsHandler.getWorldHeadingFix()
 				if (IkMath.isFiniteNonZeroQuat(qWf)) {
-					liveQWorldFix36[qOff + 0] = qWf.x.toDouble()
-					liveQWorldFix36[qOff + 1] = qWf.y.toDouble()
-					liveQWorldFix36[qOff + 2] = qWf.z.toDouble()
-					liveQWorldFix36[qOff + 3] = qWf.w.toDouble()
+					pack4(liveQWorldFix36, j * 4, qWf.x, qWf.y, qWf.z, qWf.w)
 					worldFixMask = worldFixMask or (1 shl j)
 				}
 			}
 		}
 
-		var hmdFresh = false
-		val useSharedHmd = sharedBus != null && sharedBus.stepSeq > 0L
-		if (useSharedHmd) {
-			hmdFresh = sharedBus.hmdFresh
-		} else {
-			val head = skeleton.headTracker
-			if (head != null && head.status.sendData && head.hasPosition && head.hasRotation) {
-				val hLdt = head.lastDataTickNs
-				val hAgeMs = if (hLdt > 0L) max(0.0, (nowNs - hLdt) * 1e-6) else 0.0
-				if (hAgeMs <= IkDefaults.hardPacketAgeMs(head)) {
-					val ph = head.position
-					val qh = head.getRotation()
-					if (IkMath.isFiniteVec3(ph) && IkMath.isFiniteNonZeroQuat(qh)) {
-						livePHmd3[0] = ph.x.toDouble()
-						livePHmd3[1] = ph.y.toDouble()
-						livePHmd3[2] = ph.z.toDouble()
-						liveQHmd4[0] = qh.x.toDouble()
-						liveQHmd4[1] = qh.y.toDouble()
-						liveQHmd4[2] = qh.z.toDouble()
-						liveQHmd4[3] = qh.w.toDouble()
-						hmdFresh = true
-					}
-				}
-			}
-		}
-
 		val stepChanged = ingestDirect(
-			nowNs = nowNs,
-			pHmd3 = livePHmd3,
-			qHmd4 = liveQHmd4,
-			hmdFresh = hmdFresh,
-			qRaw36 = liveQRaw36,
-			aSens27 = liveASens27,
-			freshMask = freshMask,
-			connMask = connMask,
-			qWorldFix36 = liveQWorldFix36,
-			worldFixMask = worldFixMask,
-			sharedBus = if (useSharedHmd) sharedBus else null,
+			nowNs,
+			liveQRaw36,
+			liveASens27,
+			freshMask,
+			connMask,
+			liveQWorldFix36,
+			worldFixMask,
+			sharedBus,
 		)
-
 		val totalChanged = syncChangedMask or stepChanged
 		if (totalChanged != 0) {
 			for (j in 0 until NUM_SLOTS) {
 				if ((totalChanged and (1 shl j)) == 0) continue
 				val tr = liveTrackers[j] ?: continue
-				val op = resolvedOp[j]
-				val trusted = slotTrusted[j]
-				if (tr.accelPolarityOp != op) tr.accelPolarityOp = op
-				if (tr.accelPolarityTrusted != trusted) tr.accelPolarityTrusted = trusted
+				if (tr.accelPolarityOp != resolvedOp[j]) tr.accelPolarityOp = resolvedOp[j]
+				if (tr.accelPolarityTrusted != slotTrusted[j]) tr.accelPolarityTrusted = slotTrusted[j]
 			}
 		}
 		return totalChanged
 	}
 
-	@JvmOverloads
 	fun ingestDirect(
 		nowNs: Long,
-		pHmd3: DoubleArray,
-		qHmd4: DoubleArray,
-		hmdFresh: Boolean,
 		qRaw36: DoubleArray,
 		aSens27: DoubleArray,
 		freshMask: Int,
 		connMask: Int,
-		qWorldFix36: DoubleArray? = null,
-		worldFixMask: Int = connMask,
-		sharedBus: FrontEndSignalBus? = null,
+		qWorldFix36: DoubleArray?,
+		worldFixMask: Int,
+		sharedBus: FrontEndSignalBus,
 	): Int {
 		if (!enabled) return 0
 		val dt: Double
@@ -466,7 +365,7 @@ class TrackerAccelPolarityMonitor {
 			dt = 0.02
 		} else {
 			val dNs = nowNs - lastStepNs
-			if (dNs in 0L until MIN_DT_NS) return 0
+			if (dNs >= 0L && nowNs < deadlineNs) return 0
 			lastStepNs = nowNs
 			dt = dNs * 1e-9
 		}
@@ -475,116 +374,56 @@ class TrackerAccelPolarityMonitor {
 			lastStepNs = nowNs
 			return 0
 		}
+		deadlineNs = DspFilters.nextDeadlineNs(nowNs, deadlineNs, PERIOD_NS)
 		simTimeS += dt
 
-		val a = WC * dt
-		val e = exp(-a)
-		val a2 = 0.5 * a * a
-		val a3 = a2 * a / 3.0
-		val eh = exp(-HP_WC * dt)
-		val oneMinusEh = 1.0 - eh
+		cA = WC * dt
+		cE = exp(-cA)
+		cA2 = 0.5 * cA * cA
+		cA3 = cA2 * cA / 3.0
+		cEh = exp(-HP_WC * dt)
+		cOneMinusEh = 1.0 - cEh
 
-		// Step 1: HMD cervical neck pivot SVF4 (via shared 200 Hz FrontEndSignalBus) + 0.30 Hz HPF
-		val hmdUsable = stepHmdNeckSvf4(pHmd3, qHmd4, hmdFresh, dt, eh, oneMinusEh, sharedBus)
+		val hmdUsable = stepHmdNeck(dt, sharedBus)
 		val ayHmd = aHmdBp[1]
 		val mHmd = sqrt(aHmdBp[0] * aHmdBp[0] + ayHmd * ayHmd + aHmdBp[2] * aHmdBp[2])
 		val hmdCalm = hmdUsable && wHmdEmaDegS <= MAX_W_HMD_DEG_S
 		val hmdExcitedY = hmdCalm && abs(ayHmd) > EXC_AY_HMD_MIN
 
-		// Step 2: Per-slot SVF4 & Stage-1 basis accumulation
-		val warmedMasks = stepBodySlotsStage1Svf4(
-			dt = dt,
-			a = a,
-			e = e,
-			a2 = a2,
-			a3 = a3,
-			eh = eh,
-			oneMinusEh = oneMinusEh,
-			qRaw36 = qRaw36,
-			aSens27 = aSens27,
-			freshMask = freshMask,
-			connMask = connMask,
-			qWorldFix36 = qWorldFix36,
-			worldFixMask = worldFixMask,
-			hmdCalm = hmdCalm,
-			hmdExcitedY = hmdExcitedY,
-			mHmd = mHmd,
-			ayHmd = ayHmd,
-		)
-		val slotWarmedMask = warmedMasks.toInt()
-		val slotWorldWarmedMask = (warmedMasks ushr 32).toInt()
-
-		// Step 3: Stage-1 3D peers, Stage-2 peer verification & 1 Hz decision gates
-		return stepStage2AndEvaluateGates(
-			dt = dt,
-			a = a,
-			e = e,
-			a2 = a2,
-			a3 = a3,
-			eh = eh,
-			oneMinusEh = oneMinusEh,
-			qRaw36 = qRaw36,
-			aSens27 = aSens27,
-			qWorldFix36 = qWorldFix36,
-			worldFixMask = worldFixMask,
-			slotWarmedMask = slotWarmedMask,
-			slotWorldWarmedMask = slotWorldWarmedMask,
-			hmdCalm = hmdCalm,
-			mHmd = mHmd,
-			ayHmd = ayHmd,
-		)
+		stepBodySlotsStage1(dt, qRaw36, aSens27, freshMask, connMask, hmdCalm, hmdExcitedY, mHmd, ayHmd)
+		if (activeStage2Slot >= 0) {
+			stepStage2(activeStage2Slot, dt, qRaw36, aSens27, freshMask, connMask, qWorldFix36, worldFixMask, hmdCalm, mHmd, ayHmd)
+		}
+		if ((simTimeS - lastEvalS) >= EVAL_INTERVAL_S) {
+			lastEvalS = simTimeS
+			return evaluateDecisionGates()
+		}
+		return 0
 	}
 
-	private fun stepHmdNeckSvf4(
-		pHmd3: DoubleArray,
-		qHmd4: DoubleArray,
-		hmdFresh: Boolean,
-		dt: Double,
-		eh: Double,
-		oneMinusEh: Double,
-		sharedBus: FrontEndSignalBus?,
-	): Boolean {
-		val bus: FrontEndSignalBus
-		val hmdUsable: Boolean
-		if (sharedBus != null && sharedBus.stepSeq > 0L) {
-			bus = sharedBus
-			hmdUsable = bus.hmdSvfUsable && bus.hmdFresh
-		} else {
-			bus = fallbackBus ?: FrontEndSignalBus().also { fallbackBus = it }
-			bus.setHeadNeckOffsets(headShiftM, neckLengthM)
-			val hasQ = qHmd4.size >= 4
-			hmdUsable = bus.stepHmdOnly(
-				dt = dt,
-				pHmd3 = pHmd3,
-				hasQHmdIn = hasQ,
-				qhX = if (hasQ) qHmd4[0] else 0.0,
-				qhY = if (hasQ) qHmd4[1] else 0.0,
-				qhZ = if (hasQ) qHmd4[2] else 0.0,
-				qhW = if (hasQ) qHmd4[3] else 1.0,
-				hmdFreshIn = hmdFresh,
-			)
-		}
-		if (hmdUsable && (bus.ahF[0] + bus.ahF[1] + bus.ahF[2]).isFinite()) {
-			val wEma = bus.wHmdEmaDegS
+	private fun stepHmdNeck(dt: Double, sharedBus: FrontEndSignalBus): Boolean {
+		val ahSrc = sharedBus.ahF
+		val wEma = sharedBus.wHmdEmaDegS
+		val rawReady = sharedBus.hmdSvfUsable && sharedBus.hmdFresh
+		if (rawReady && (ahSrc[0] + ahSrc[1] + ahSrc[2]).isFinite()) {
 			wHmdEmaDegS = if (wEma.isFinite()) wEma else 0.0
-			if (!hmdSvfInit) {
+			if (!hmdHpInit) {
 				ahHp1.fill(0.0)
 				aHmdBp.fill(0.0)
-				hmdSvfInit = true
+				hmdHpInit = true
 				hmdWarmupS = SVF_WARMUP_S
 				return false
 			}
 			for (i in 0 until 3) {
-				val ahRaw = bus.ahF[i]
-				val hpRaw = eh * ahHp1[i] + oneMinusEh * ahRaw
-				val hp = if (abs(hpRaw) < 1e-20) 0.0 else hpRaw
+				val ah = ahSrc[i]
+				val hp = DspFilters.flushDenormal(cEh * ahHp1[i] + cOneMinusEh * ah)
 				ahHp1[i] = hp
-				aHmdBp[i] = ahRaw - hp
+				aHmdBp[i] = ah - hp
 			}
 			hmdWarmupS = max(0.0, hmdWarmupS - dt)
 			return hmdWarmupS <= 0.0
 		}
-		hmdSvfInit = false
+		hmdHpInit = false
 		hmdWarmupS = SVF_WARMUP_S
 		ahHp1.fill(0.0)
 		aHmdBp.fill(0.0)
@@ -592,69 +431,34 @@ class TrackerAccelPolarityMonitor {
 		return false
 	}
 
-	private fun stepBodySlotsStage1Svf4(
-		dt: Double,
-		a: Double,
-		e: Double,
-		a2: Double,
-		a3: Double,
-		eh: Double,
-		oneMinusEh: Double,
-		qRaw36: DoubleArray,
-		aSens27: DoubleArray,
-		freshMask: Int,
-		connMask: Int,
-		qWorldFix36: DoubleArray?,
-		worldFixMask: Int,
-		hmdCalm: Boolean,
-		hmdExcitedY: Boolean,
-		mHmd: Double,
-		ayHmd: Double,
-	): Long {
-		val stage2Active = activeStage2Slot >= 0
-		var slotWarmedMask = 0
-		var slotWorldWarmedMask = 0
+	private fun isSensorSlotValid(j: Int, qRaw36: DoubleArray, aSens27: DoubleArray, freshMask: Int, connMask: Int): Boolean {
+		val bit = 1 shl j
+		if ((connMask and bit) == 0 || (freshMask and bit) == 0) return false
+		val qOff = j * 4
+		val aOff = j * 3
+		if (!IkMath.isFiniteNonZeroQuat4(qRaw36, qOff) || !IkMath.isFiniteVec3Arr(aSens27, aOff)) return false
+		val ax = aSens27[aOff]
+		val ay = aSens27[aOff + 1]
+		val az = aSens27[aOff + 2]
+		return (ax * ax + ay * ay + az * az) <= MAX_A_SENS_MPS2 * MAX_A_SENS_MPS2
+	}
+
+	private fun stepBodySlotsStage1(dt: Double, qRaw36: DoubleArray, aSens27: DoubleArray, freshMask: Int, connMask: Int, hmdCalm: Boolean, hmdExcitedY: Boolean, mHmd: Double, ayHmd: Double) {
 		for (j in 0 until NUM_SLOTS) {
-			val bit = 1 shl j
-			val ok = (connMask and bit) != 0 &&
-				(freshMask and bit) != 0 &&
-				IkMath.isFiniteNonZeroQuat4(qRaw36, j * 4) &&
-				IkMath.isFiniteVec3Arr(aSens27, j * 3)
-			if (!ok) {
+			if (!isSensorSlotValid(j, qRaw36, aSens27, freshMask, connMask)) {
 				slotSvfInit[j] = false
-				slotWorldSvfInit[j] = false
 				slotWarmupS[j] = SVF_WARMUP_S
-				slotWorldWarmupS[j] = SVF_WARMUP_S
 				continue
 			}
 			val aOff = j * 3
-			val ax = aSens27[aOff + 0]
+			val qOff = j * 4
+			val ax = aSens27[aOff]
 			val ay = aSens27[aOff + 1]
 			val az = aSens27[aOff + 2]
-			val aSq = ax * ax + ay * ay + az * az
-			if (aSq > MAX_A_SENS_MPS2 * MAX_A_SENS_MPS2) {
-				slotSvfInit[j] = false
-				slotWorldSvfInit[j] = false
-				slotWarmupS[j] = SVF_WARMUP_S
-				slotWorldWarmupS[j] = SVF_WARMUP_S
-				continue
-			}
-
-			val qOff = j * 4
-			var qx = qRaw36[qOff + 0]
-			var qy = qRaw36[qOff + 1]
-			var qz = qRaw36[qOff + 2]
-			var qw = qRaw36[qOff + 3]
-			val qInv = 1.0 / sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-			qx *= qInv
-			qy *= qInv
-			qz *= qInv
-			qw *= qInv
-
-			// Row 1 of R(q_raw) = g_hat_sens = q_raw.inv().sandwich((0, 1, 0)) (100% yaw-invariant!)
-			val gx = 2.0 * (qx * qy + qw * qz)
-			val gy = 1.0 - 2.0 * (qx * qx + qz * qz)
-			val gz = 2.0 * (qy * qz - qw * qx)
+			if (!IkMath.computeGpcbFromQuat(qRaw36[qOff], qRaw36[qOff + 1], qRaw36[qOff + 2], qRaw36[qOff + 3], scratchRot3)) continue
+			val gx = scratchRot3[0]
+			val gy = scratchRot3[1]
+			val gz = scratchRot3[2]
 
 			// Compact 3-ch linear R_z basis (exact by SVF4 linearity) + 3-ch raw sensor accel.
 			// When a calibration-seeded non-R_z O_24 op (4..23) is confirmed on slot j, rotate
@@ -673,484 +477,74 @@ class TrackerAccelPolarityMonitor {
 				by = ay
 				bz = az
 			}
-			scratchIn15[0] = gx * bx + gy * by
-			scratchIn15[1] = -gx * by + gy * bx
-			scratchIn15[2] = gz * bz
-			scratchIn15[3] = ax
-			scratchIn15[4] = ay
-			scratchIn15[5] = az
+			scratchIn6[0] = gx * bx + gy * by
+			scratchIn6[1] = -gx * by + gy * bx
+			scratchIn6[2] = gz * bz
+			scratchIn6[3] = ax
+			scratchIn6[4] = ay
+			scratchIn6[5] = az
 
-			// 9 linear world channels (u_0, u_90, u_z) whenever world-heading fix is active or Stage-2 runs
-			val hasWorldFix = (worldFixMask and bit) != 0 && (qWorldFix36 == null || IkMath.isFiniteNonZeroQuat4(qWorldFix36, qOff))
-			val wantWorld = hasWorldFix && (stage2Active || qWorldFix36 != null)
-			if (wantWorld) {
-				packSlotWorldLinear(j, qx, qy, qz, qw, ax, ay, az, qWorldFix36, qOff)
-			}
-
-			val chBase = j * slotChStride
+			val chBase = j * SLOT_CH_STRIDE
 			if (!slotSvfInit[j]) {
-				seedSlotChannels(chBase, 0, 6)
+				sensorBank.seed(scratchIn6, 0, chBase, SLOT_CH_STRIDE)
 				slotSvfInit[j] = true
 				slotWarmupS[j] = SVF_WARMUP_S
-				if (wantWorld) {
-					seedSlotChannels(chBase, 6, slotChStride)
-					slotWorldSvfInit[j] = true
-					slotWorldWarmupS[j] = SVF_WARMUP_S
-				} else {
-					slotWorldSvfInit[j] = false
-					slotWorldWarmupS[j] = SVF_WARMUP_S
-				}
 				continue
 			}
-
-			stepSlotChannels(chBase, 0, 6, a, e, a2, a3, eh, oneMinusEh)
-			if (wantWorld) {
-				if (!slotWorldSvfInit[j]) {
-					seedSlotChannels(chBase, 6, slotChStride)
-					slotWorldSvfInit[j] = true
-					slotWorldWarmupS[j] = SVF_WARMUP_S
-				} else {
-					stepSlotChannels(chBase, 6, slotChStride, a, e, a2, a3, eh, oneMinusEh)
-					if (slotWorldWarmupS[j] > 0.0) {
-						slotWorldWarmupS[j] = max(0.0, slotWorldWarmupS[j] - dt)
-					}
-					if (slotWorldWarmupS[j] <= 0.0) {
-						slotWorldWarmedMask = slotWorldWarmedMask or bit
-					}
-				}
-			} else {
-				slotWorldSvfInit[j] = false
-				slotWorldWarmupS[j] = SVF_WARMUP_S
-			}
-
+			sensorBank.step(scratchIn6, 0, chBase, SLOT_CH_STRIDE, cA, cE, cA2, cA3, cEh, cOneMinusEh)
 			if (slotWarmupS[j] > 0.0) {
 				slotWarmupS[j] = max(0.0, slotWarmupS[j] - dt)
 				continue
 			}
-			slotWarmedMask = slotWarmedMask or bit
-
-			// Accumulate Stage-1 basis stats for slots in STAGE_MONITORING (and healthy peers for r0 tracking)
 			if (hmdCalm && (slotStage[j] == STAGE_MONITORING || slotStage[j] == STAGE_CONFIRMED)) {
-				val sx = sBpOut[chBase + 3]
-				val sy = sBpOut[chBase + 4]
-				val sz = sBpOut[chBase + 5]
+				val bp = sensorBank.bpOut
+				val sx = bp[chBase + 3]
+				val sy = bp[chBase + 4]
+				val sz = bp[chBase + 5]
 				val mSens = sqrt(sx * sx + sy * sy + sz * sz)
 				if (mHmd > MAG_GATE_MPS2 || mSens > MAG_GATE_MPS2) {
 					magN[j]++
-					magSumH[j] += mHmd
-					magSumS[j] += mSens
-					magSumHH[j] += mHmd * mHmd
-					magSumSS[j] += mSens * mSens
-					magSumHS[j] += mHmd * mSens
+					val mo = j * 5
+					magStats[mo] += mHmd
+					magStats[mo + 1] += mSens
+					magStats[mo + 2] += mHmd * mHmd
+					magStats[mo + 3] += mSens * mSens
+					magStats[mo + 4] += mHmd * mSens
 				}
 				if (hmdExcitedY) {
 					val gxy = hypot(gx, gy)
-					val b0 = sBpOut[chBase + 0]
-					val b1 = sBpOut[chBase + 1]
-					val b2 = sBpOut[chBase + 2]
+					val b0 = bp[chBase]
+					val b1 = bp[chBase + 1]
+					val b2 = bp[chBase + 2]
 					sumGxy[j] += gxy
-					accumulateRzStats(j, sH, rzAllC, rzAllG, nExc, nBouts, curBoutFrames, lastBoutEndS, ayHmd, b0, b1, b2)
-					if (gxy >= GXY_TIER_A_MIN) {
-						accumulateRzStats(j, rzSH, rzHiC, rzHiG, rzNExc, rzNBouts, rzCurBout, rzLastBoutEndS, ayHmd, b0, b1, b2)
-					}
+					rzAll.add(j, ayHmd, b0, b1, b2, simTimeS)
+					if (gxy >= GXY_TIER_A_MIN) rzHi.add(j, ayHmd, b0, b1, b2, simTimeS)
 				}
 			}
 		}
-		return (slotWarmedMask.toLong() and 0xFFFFFFFFL) or (slotWorldWarmedMask.toLong() shl 32)
-	}
-
-	private fun stepStage2AndEvaluateGates(
-		dt: Double,
-		a: Double,
-		e: Double,
-		a2: Double,
-		a3: Double,
-		eh: Double,
-		oneMinusEh: Double,
-		qRaw36: DoubleArray,
-		aSens27: DoubleArray,
-		qWorldFix36: DoubleArray?,
-		worldFixMask: Int,
-		slotWarmedMask: Int,
-		slotWorldWarmedMask: Int,
-		hmdCalm: Boolean,
-		mHmd: Double,
-		ayHmd: Double,
-	): Int {
-		// Accumulate strictly-gated Stage-1 3D peer anti-correlation stats when world fixes are present
-		if (hmdCalm && qWorldFix36 != null && slotWorldWarmedMask != 0) {
-			accumulateStage1Peer3d(slotWorldWarmedMask)
-		}
-
-		// Step active Stage-2 3D peer-edge verification (if a slot is currently quarantined)
-		val activeWorldMask = slotWarmedMask and slotWorldWarmedMask and worldFixMask
-		if (activeStage2Slot >= 0) {
-			stepStage2(
-				slot = activeStage2Slot,
-				dt = dt,
-				a = a,
-				e = e,
-				a2 = a2,
-				a3 = a3,
-				eh = eh,
-				oneMinusEh = oneMinusEh,
-				qRaw36 = qRaw36,
-				aSens27 = aSens27,
-				qWorldFix36 = qWorldFix36,
-				worldFixMask = worldFixMask,
-				slotWarmedMask = slotWarmedMask and slotWorldWarmedMask,
-				hmdCalm = hmdCalm,
-				mHmd = mHmd,
-				ayHmd = ayHmd,
-			)
-		}
-
-		// Evaluate Stage-1 & Stage-2 decision gates at 1.0 Hz
-		if ((simTimeS - lastEvalS) >= EVAL_INTERVAL_S) {
-			lastEvalS = simTimeS
-			return evaluateDecisionGates(activeWorldMask)
-		}
-		return 0
-	}
-
-	private fun packSlotWorldLinear(
-		j: Int,
-		qx: Double,
-		qy: Double,
-		qz: Double,
-		qw: Double,
-		ax: Double,
-		ay: Double,
-		az: Double,
-		qWorldFix36: DoubleArray?,
-		qOff: Int,
-	) {
-		val peerOp = resolvedOp[j]
-		val lx: Double
-		val ly: Double
-		val lz: Double
-		if (peerOp == 0) {
-			lx = ax
-			ly = ay
-			lz = az
-		} else {
-			IkDefaults.applyO24Into(peerOp, ax, ay, az, scratchCand3, 0)
-			lx = scratchCand3[0]
-			ly = scratchCand3[1]
-			lz = scratchCand3[2]
-		}
-		val applyWf = qWorldFix36 != null && IkMath.isFiniteNonZeroQuat4(qWorldFix36, qOff)
-		// u_0 = R_full * (lx, ly, 0)
-		IkMath.rotateVecByQuatInto(qx, qy, qz, qw, lx, ly, 0.0, scratchRot3)
-		if (applyWf) {
-			IkMath.rotateVecByQuatNormInto(
-				qWorldFix36!![qOff + 0],
-				qWorldFix36[qOff + 1],
-				qWorldFix36[qOff + 2],
-				qWorldFix36[qOff + 3],
-				scratchRot3[0],
-				scratchRot3[1],
-				scratchRot3[2],
-				scratchRot3,
-			)
-		}
-		scratchIn15[6] = scratchRot3[0]
-		scratchIn15[7] = scratchRot3[1]
-		scratchIn15[8] = scratchRot3[2]
-
-		// u_90 = R_full * (-ly, lx, 0)
-		IkMath.rotateVecByQuatInto(qx, qy, qz, qw, -ly, lx, 0.0, scratchRot3)
-		if (applyWf) {
-			IkMath.rotateVecByQuatNormInto(
-				qWorldFix36!![qOff + 0],
-				qWorldFix36[qOff + 1],
-				qWorldFix36[qOff + 2],
-				qWorldFix36[qOff + 3],
-				scratchRot3[0],
-				scratchRot3[1],
-				scratchRot3[2],
-				scratchRot3,
-			)
-		}
-		scratchIn15[9] = scratchRot3[0]
-		scratchIn15[10] = scratchRot3[1]
-		scratchIn15[11] = scratchRot3[2]
-
-		// u_z = R_full * (0, 0, lz)
-		IkMath.rotateVecByQuatInto(qx, qy, qz, qw, 0.0, 0.0, lz, scratchRot3)
-		if (applyWf) {
-			IkMath.rotateVecByQuatNormInto(
-				qWorldFix36!![qOff + 0],
-				qWorldFix36[qOff + 1],
-				qWorldFix36[qOff + 2],
-				qWorldFix36[qOff + 3],
-				scratchRot3[0],
-				scratchRot3[1],
-				scratchRot3[2],
-				scratchRot3,
-			)
-		}
-		scratchIn15[12] = scratchRot3[0]
-		scratchIn15[13] = scratchRot3[1]
-		scratchIn15[14] = scratchRot3[2]
-	}
-
-	private fun seedSlotChannels(chBase: Int, cStart: Int, cEnd: Int) {
-		for (c in cStart until cEnd) {
-			val v = scratchIn15[c]
-			val idx = chBase + c
-			sXPrev[idx] = v
-			sY1[idx] = v
-			sY2[idx] = v
-			sY3[idx] = v
-			sY4[idx] = v
-			sHp1[idx] = v
-			sBpOut[idx] = 0.0
-		}
-	}
-
-	private fun stepSlotChannels(
-		chBase: Int,
-		cStart: Int,
-		cEnd: Int,
-		a: Double,
-		e: Double,
-		a2: Double,
-		a3: Double,
-		eh: Double,
-		oneMinusEh: Double,
-	) {
-		for (c in cStart until cEnd) {
-			val idx = chBase + c
-			val xn = scratchIn15[c]
-			val u = 0.5 * (sXPrev[idx] + xn)
-			sXPrev[idx] = xn
-			val e1 = sY1[idx] - u
-			val e2 = sY2[idx] - u
-			val e3 = sY3[idx] - u
-			val e4 = sY4[idx] - u
-			val ny1Raw = u + e * e1
-			val ny2Raw = u + e * (e2 + a * e1)
-			val ny3Raw = u + e * (e3 + a * e2 + a2 * e1)
-			val ny4Raw = u + e * (e4 + a * e3 + a2 * e2 + a3 * e1)
-			val ny1 = if (abs(ny1Raw) < 1e-20) 0.0 else ny1Raw
-			val ny2 = if (abs(ny2Raw) < 1e-20) 0.0 else ny2Raw
-			val ny3 = if (abs(ny3Raw) < 1e-20) 0.0 else ny3Raw
-			val ny4 = if (abs(ny4Raw) < 1e-20) 0.0 else ny4Raw
-			sY1[idx] = ny1
-			sY2[idx] = ny2
-			sY3[idx] = ny3
-			sY4[idx] = ny4
-			val hpRaw = eh * sHp1[idx] + oneMinusEh * ny4
-			val hp = if (abs(hpRaw) < 1e-20) 0.0 else hpRaw
-			sHp1[idx] = hp
-			sBpOut[idx] = ny4 - hp
-		}
-	}
-
-	// -------------------------------------------------------------------------
-	// Stage 1: 4-op R_z Basis Accumulation & Candidate Scoring
-	// -------------------------------------------------------------------------
-
-	private fun accumulateRzStats(
-		j: Int,
-		sHArr: DoubleArray,
-		cArr: DoubleArray,
-		gArr: DoubleArray,
-		nExcArr: IntArray,
-		nBoutsArr: IntArray,
-		curBoutArr: IntArray,
-		lastBoutArr: DoubleArray,
-		ayHmd: Double,
-		b0: Double,
-		b1: Double,
-		b2: Double,
-	) {
-		nExcArr[j]++
-		sHArr[j] += ayHmd * ayHmd
-		val cOff = j * 3
-		cArr[cOff + 0] += ayHmd * b0
-		cArr[cOff + 1] += ayHmd * b1
-		cArr[cOff + 2] += ayHmd * b2
-		val gOff = j * 6
-		gArr[gOff + 0] += b0 * b0
-		gArr[gOff + 1] += b0 * b1
-		gArr[gOff + 2] += b0 * b2
-		gArr[gOff + 3] += b1 * b1
-		gArr[gOff + 4] += b1 * b2
-		gArr[gOff + 5] += b2 * b2
-		if (nBoutsArr[j] == 0 || (simTimeS - lastBoutArr[j]) >= BOUT_SEP_S) {
-			curBoutArr[j]++
-			if (curBoutArr[j] >= MIN_BOUT_FRAMES) {
-				nBoutsArr[j]++
-				lastBoutArr[j] = simTimeS
-				curBoutArr[j] = 0
-			}
-		}
-	}
-
-	private fun accumulateStage1Peer3d(slotWorldWarmedMask: Int) {
-		val minExc2 = PEER3D_MIN_EXC * PEER3D_MIN_EXC
-		for (j in 0 until NUM_SLOTS) {
-			if (slotStage[j] != STAGE_MONITORING && slotStage[j] != STAGE_CONFIRMED) continue
-			val jBit = 1 shl j
-			if ((slotWorldWarmedMask and jBit) == 0) continue
-			val jBase = j * slotChStride + 6
-			val u0x = sBpOut[jBase + 0]
-			val u0y = sBpOut[jBase + 1]
-			val u0z = sBpOut[jBase + 2]
-			val u90x = sBpOut[jBase + 3]
-			val u90y = sBpOut[jBase + 4]
-			val u90z = sBpOut[jBase + 5]
-			val uzx = sBpOut[jBase + 6]
-			val uzy = sBpOut[jBase + 7]
-			val uzz = sBpOut[jBase + 8]
-
-			val a0x = u0x + uzx
-			val a0y = u0y + uzy
-			val a0z = u0z + uzz
-			val n0Sq = a0x * a0x + a0y * a0y + a0z * a0z
-			if (n0Sq < minExc2) continue
-			val n0 = sqrt(n0Sq)
-
-			val a1x = u90x + uzx
-			val a1y = u90y + uzy
-			val a1z = u90z + uzz
-			val n1Sq = a1x * a1x + a1y * a1y + a1z * a1z
-
-			val a2x = -u0x + uzx
-			val a2y = -u0y + uzy
-			val a2z = -u0z + uzz
-			val n2Sq = a2x * a2x + a2y * a2y + a2z * a2z
-
-			val a3x = -u90x + uzx
-			val a3y = -u90y + uzy
-			val a3z = -u90z + uzz
-			val n3Sq = a3x * a3x + a3y * a3y + a3z * a3z
-
-			val neighbors = PEER_NEIGHBORS[j]
-			for (pi in 0 until MAX_NEIGHBORS) {
-				val pSlot = neighbors[pi]
-				if (pSlot < 0) continue
-				if ((slotWorldWarmedMask and (1 shl pSlot)) == 0) continue
-				if (!slotTrusted[pSlot]) continue
-				val pBase = pSlot * slotChStride + 6
-				val px = sBpOut[pBase + 0] + sBpOut[pBase + 6]
-				val py = sBpOut[pBase + 1] + sBpOut[pBase + 7]
-				val pz = sBpOut[pBase + 2] + sBpOut[pBase + 8]
-				val nPSq = px * px + py * py + pz * pz
-				if (nPSq < minExc2) continue
-				val nP = sqrt(nPSq)
-				val ratio = n0 / nP
-				if (ratio < PEER3D_RATIO_MIN || ratio > PEER3D_RATIO_MAX) continue
-
-				val idx = j * MAX_NEIGHBORS + pi
-				val o4 = idx * 4
-				p1Count[idx]++
-				p1NormP[idx] += nPSq
-
-				p1Dot[o4 + 0] += a0x * px + a0y * py + a0z * pz
-				p1NormJ[o4 + 0] += n0Sq
-				val d0x = a0x - px
-				val d0y = a0y - py
-				val d0z = a0z - pz
-				p1Diff[o4 + 0] += d0x * d0x + d0y * d0y + d0z * d0z
-
-				p1Dot[o4 + 1] += a1x * px + a1y * py + a1z * pz
-				p1NormJ[o4 + 1] += n1Sq
-				val d1x = a1x - px
-				val d1y = a1y - py
-				val d1z = a1z - pz
-				p1Diff[o4 + 1] += d1x * d1x + d1y * d1y + d1z * d1z
-
-				p1Dot[o4 + 2] += a2x * px + a2y * py + a2z * pz
-				p1NormJ[o4 + 2] += n2Sq
-				val d2x = a2x - px
-				val d2y = a2y - py
-				val d2z = a2z - pz
-				p1Diff[o4 + 2] += d2x * d2x + d2y * d2y + d2z * d2z
-
-				p1Dot[o4 + 3] += a3x * px + a3y * py + a3z * pz
-				p1NormJ[o4 + 3] += n3Sq
-				val d3x = a3x - px
-				val d3y = a3y - py
-				val d3z = a3z - pz
-				p1Diff[o4 + 3] += d3x * d3x + d3y * d3y + d3z * d3z
-			}
-		}
-	}
-
-	private fun computeNormalizedCorr(num: Double, sh: Double, den: Double): Double {
-		if (den <= 1e-12) return 0.0
-		val r = num / sqrt(sh * den)
-		return if (r.isFinite()) r.coerceIn(-1.0, 1.0) else 0.0
-	}
-
-	private fun evalRzOpCorr(
-		slot: Int,
-		k: Int,
-		sHArr: DoubleArray,
-		cArr: DoubleArray,
-		gArr: DoubleArray,
-	): Double {
-		val sh = sHArr[slot]
-		if (sh <= 1e-12) return 0.0
-		val cOff = slot * 3
-		val gOff = slot * 6
-		// k=0: +b0 + b2, k=1: +b1 + b2, k=2: -b0 + b2, k=3: -b1 + b2
-		val num: Double
-		val den: Double
-		when (k) {
-			0 -> {
-				num = cArr[cOff + 0] + cArr[cOff + 2]
-				den = gArr[gOff + 0] + gArr[gOff + 5] + 2.0 * gArr[gOff + 2]
-			}
-
-			1 -> {
-				num = cArr[cOff + 1] + cArr[cOff + 2]
-				den = gArr[gOff + 3] + gArr[gOff + 5] + 2.0 * gArr[gOff + 4]
-			}
-
-			2 -> {
-				num = -cArr[cOff + 0] + cArr[cOff + 2]
-				den = gArr[gOff + 0] + gArr[gOff + 5] - 2.0 * gArr[gOff + 2]
-			}
-
-			else -> {
-				num = -cArr[cOff + 1] + cArr[cOff + 2]
-				den = gArr[gOff + 3] + gArr[gOff + 5] - 2.0 * gArr[gOff + 4]
-			}
-		}
-		return computeNormalizedCorr(num, sh, den)
 	}
 
 	private fun computeCorrMag(slot: Int): Double {
 		val n = magN[slot]
 		if (n < 2) return 0.0
+		val mo = slot * 5
 		val invN = 1.0 / n
-		val meanH = magSumH[slot] * invN
-		val meanS = magSumS[slot] * invN
+		val meanH = magStats[mo] * invN
+		val meanS = magStats[mo + 1] * invN
 		if (meanS < MAG_GATE_MPS2 || meanS < MIN_MAG_RATIO * meanH) return 0.0
-		val varH = magSumHH[slot] - n * meanH * meanH
-		val varS = magSumSS[slot] - n * meanS * meanS
+		val varH = magStats[mo + 2] - n * meanH * meanH
+		val varS = magStats[mo + 3] - n * meanS * meanS
 		if (varH <= 1e-12 || varS <= 1e-12) return 0.0
-		val cov = magSumHS[slot] - n * meanH * meanS
-		val r = cov / sqrt(varH * varS)
+		val r = (magStats[mo + 4] - n * meanH * meanS) / sqrt(varH * varS)
 		return if (r.isFinite()) r.coerceIn(-1.0, 1.0) else 0.0
 	}
 
-	private fun selectStage1RzCandidate(
-		slot: Int,
-		r0: Double,
-		sHArr: DoubleArray,
-		cArr: DoubleArray,
-		gArr: DoubleArray,
-	): Int {
+	private fun selectStage1Candidate(slot: Int, bank: RzStatsBank, r0: Double): Int {
 		scratchR4[0] = r0
 		var bestOp = 1
 		var bestVal = -2.0
 		for (k in 1 until RZ_OP_COUNT) {
-			val rk = evalRzOpCorr(slot, k, sHArr, cArr, gArr)
+			val rk = bank.corr(slot, k)
 			scratchR4[k] = rk
 			if (rk > bestVal) {
 				bestVal = rk
@@ -1159,207 +553,60 @@ class TrackerAccelPolarityMonitor {
 		}
 		var secondVal = -2.0
 		for (k in 0 until RZ_OP_COUNT) {
-			if (k != bestOp && scratchR4[k] > secondVal) {
-				secondVal = scratchR4[k]
-			}
+			if (k != bestOp && scratchR4[k] > secondVal) secondVal = scratchR4[k]
 		}
-		if (bestOp == IkDefaults.O24_RZ_180) {
-			if (r0 < RZ180_MAX_R0 &&
-				bestVal >= RZ180_MIN_R &&
-				(bestVal - r0) >= RZ180_MIN_GAIN &&
-				(bestVal - secondVal) >= RZ180_MIN_MARGIN
-			) {
-				return bestOp
-			}
-		} else if (bestOp == IkDefaults.O24_RZ_90 || bestOp == IkDefaults.O24_RZ_270) {
-			if (r0 < RZ90_MAX_R0 &&
-				bestVal >= RZ90_MIN_R &&
-				(bestVal - r0) >= RZ90_MIN_GAIN &&
-				(bestVal - secondVal) >= RZ90_MIN_MARGIN
-			) {
-				return bestOp
-			}
-		}
-		return 0
+		val is180 = bestOp == IkDefaults.O24_RZ_180
+		val maxR0 = if (is180) RZ180_MAX_R0 else RZ90_MAX_R0
+		val minR = if (is180) RZ180_MIN_R else RZ90_MIN_R
+		val minGain = if (is180) RZ180_MIN_GAIN else RZ90_MIN_GAIN
+		val minMargin = if (is180) RZ180_MIN_MARGIN else RZ90_MIN_MARGIN
+		return if (r0 < maxR0 && bestVal >= minR && (bestVal - r0) >= minGain && (bestVal - secondVal) >= minMargin) bestOp else 0
 	}
 
-	private fun selectStage1Peer3dCandidate(slot: Int): Int {
-		scratchPeerVotes.fill(0)
-		scratchPeerSumR0.fill(0.0)
-		scratchPeerSumRBest.fill(0.0)
-		val neighbors = PEER_NEIGHBORS[slot]
-		for (pi in 0 until MAX_NEIGHBORS) {
-			val pSlot = neighbors[pi]
-			if (pSlot < 0 || !slotTrusted[pSlot]) continue
-			if (nExc[pSlot] >= 50 && lastR0[pSlot].isFinite() && lastR0[pSlot] < HEALTHY_R0_SKIP) continue
-			val idx = slot * MAX_NEIGHBORS + pi
-			val cnt = p1Count[idx]
-			if (cnt < PEER3D_MIN_FRAMES) continue
-			val nP = p1NormP[idx]
-			if (nP <= 1e-12) continue
-			val o4 = idx * 4
-			for (k in 0..3) {
-				val denom = sqrt(max(1e-12, p1NormJ[o4 + k] * nP))
-				val rk = p1Dot[o4 + k] / denom
-				scratchPeerR4[k] = if (rk.isFinite()) rk.coerceIn(-1.0, 1.0) else 0.0
-			}
-			val r0 = scratchPeerR4[0]
-			if (r0 >= PEER3D_MAX_R0) continue
-			var bestOp = 1
-			var bestVal = scratchPeerR4[1]
-			for (k in 2..3) {
-				if (scratchPeerR4[k] > bestVal) {
-					bestVal = scratchPeerR4[k]
-					bestOp = k
-				}
-			}
-			var secondVal = -2.0
-			for (k in 0..3) {
-				if (k != bestOp && scratchPeerR4[k] > secondVal) {
-					secondVal = scratchPeerR4[k]
-				}
-			}
-			val rms0 = sqrt(p1Diff[o4 + 0] / cnt)
-			val rmsB = sqrt(p1Diff[o4 + bestOp] / cnt)
-			val rmsDrop = if (rms0 > 1e-6) 1.0 - rmsB / rms0 else 0.0
-			if (bestVal >= PEER3D_MIN_R &&
-				(bestVal - r0) >= PEER3D_MIN_GAIN &&
-				(bestVal - secondVal) >= PEER3D_MIN_MARGIN &&
-				rmsDrop >= PEER3D_MIN_RMS_DROP
-			) {
-				scratchPeerVotes[bestOp]++
-				scratchPeerSumR0[bestOp] += r0
-				scratchPeerSumRBest[bestOp] += bestVal
-			}
-		}
-		var winOp = 0
-		var winVotes = 1
-		for (k in 1..3) {
-			if (scratchPeerVotes[k] > winVotes) {
-				winVotes = scratchPeerVotes[k]
-				winOp = k
-			}
-		}
-		if (winOp > 0) {
-			scratchPeerSumR0[winOp] /= winVotes.toDouble()
-			scratchPeerSumRBest[winOp] /= winVotes.toDouble()
-		}
-		return winOp
+	private fun evalStage1Bank(j: Int, bank: RzStatsBank): Int {
+		if (bank.nExc[j] < MIN_EXC_FRAMES || bank.nBouts[j] < MIN_BOUTS) return 0
+		val r0 = bank.corr(j, 0)
+		return if (r0 < HEALTHY_R0_SKIP) selectStage1Candidate(j, bank, r0) else 0
 	}
 
-	// -------------------------------------------------------------------------
-	// Stage 2: 3D Peer Verification & 1 Hz Decision Gates
-	// -------------------------------------------------------------------------
-
-	private fun evaluateDecisionGates(activeWorldMask: Int): Int {
+	private fun evaluateDecisionGates(): Int {
 		var changedMask = 0
-
-		// 1. Update r(0) estimates and evaluate Stage-1 triggers across monitoring slots
 		var nPeel = 0
 		for (j in 0 until NUM_SLOTS) {
-			if (nExc[j] >= 50) {
+			if (rzAll.nExc[j] >= 50) {
 				val rop = resolvedOp[j]
-				lastR0[j] = evalRzOpCorr(j, if (rop in 0 until RZ_OP_COUNT) rop else 0, sH, rzAllC, rzAllG)
+				lastR0[j] = rzAll.corr(j, if (rop in 0 until RZ_OP_COUNT) rop else 0)
 			}
-			if (slotStage[j] != STAGE_MONITORING) continue
-
-			var cand = 0
-			var candR0 = 0.0
-			var candRBest = 0.0
-
-			// Path 1 & 2: Yaw-invariant HMD vertical acceleration 4-op R_z basis (requires correlated accel magnitude)
-			val magOk = magN[j] >= MIN_MAG_FRAMES && computeCorrMag(j).let { it.isFinite() && it >= MIN_CORR_MAG }
-			if (magOk) {
-				// Path 1: g_xy >= 0.70 observable Tier-A R_z(k*90) basis (immune to g_z-dominated bends)
-				if (rzNExc[j] >= MIN_EXC_FRAMES && rzNBouts[j] >= MIN_BOUTS) {
-					val rRz0 = evalRzOpCorr(j, 0, rzSH, rzHiC, rzHiG)
-					if (rRz0.isFinite() && rRz0 < HEALTHY_R0_SKIP) {
-						val rzCand = selectStage1RzCandidate(j, rRz0, rzSH, rzHiC, rzHiG)
-						if (rzCand > 0) {
-							cand = rzCand
-							candR0 = rRz0
-							candRBest = scratchR4[rzCand]
-						}
-					}
-				}
-				// Path 2: All-orientation 4-op R_z fallback (when mean g_xy >= MIN_MEAN_GXY)
-				if (cand == 0 &&
-					nExc[j] >= MIN_EXC_FRAMES &&
-					nBouts[j] >= MIN_BOUTS &&
-					(sumGxy[j] / max(1, nExc[j])) >= MIN_MEAN_GXY
-				) {
-					val r0 = evalRzOpCorr(j, 0, sH, rzAllC, rzAllG)
-					if (r0.isFinite() && r0 < HEALTHY_R0_SKIP) {
-						val rzAllCand = selectStage1RzCandidate(j, r0, sH, rzAllC, rzAllG)
-						if (rzAllCand > 0) {
-							cand = rzAllCand
-							candR0 = r0
-							candRBest = scratchR4[rzAllCand]
-						}
-					}
-				}
-			}
-
-			// Path 3: Strictly-gated Stage-1 3D peer anti-correlation fast path (>= 2 adjacent peers agree
-			// on R_z(k*90) with huge margin & RMS drop; blocked whenever vertical r(0) >= 0.25 healthy shield holds).
-			if (cand == 0) {
-				val verticalHealthyShield = (nExc[j] >= 50 && lastR0[j].isFinite() && lastR0[j] >= HEALTHY_R0_SKIP) ||
-					(rzNExc[j] >= 50 && evalRzOpCorr(j, 0, rzSH, rzHiC, rzHiG) >= HEALTHY_R0_SKIP)
-				if (!verticalHealthyShield) {
-					val peerCand = selectStage1Peer3dCandidate(j)
-					if (peerCand > 0) {
-						cand = peerCand
-						candR0 = scratchPeerSumR0[peerCand]
-						candRBest = scratchPeerSumRBest[peerCand]
-					}
-				}
-			}
-
+			if (slotStage[j] != STAGE_MONITORING || magN[j] < MIN_MAG_FRAMES || computeCorrMag(j) < MIN_CORR_MAG) continue
+			var cand = evalStage1Bank(j, rzHi)
+			if (cand == 0 && (sumGxy[j] / max(1, rzAll.nExc[j])) >= MIN_MEAN_GXY) cand = evalStage1Bank(j, rzAll)
 			if (cand > 0) {
-				peelSlots[nPeel] = j
-				peelCands[nPeel] = cand
-				peelR0[nPeel] = candR0
-				peelRBest[nPeel] = candRBest
-				nPeel++
+				candidateOp[j] = cand
+				peelR0BySlot[j] = scratchR4[0]
+				peelRBestBySlot[j] = scratchR4[cand]
+				peelSlots[nPeel++] = j
 			}
 		}
-
-		// Iterative sparse peeling: sort ascending by r(0) (most negative first)
-		if (nPeel > 1) {
-			for (i in 1 until nPeel) {
-				val sKey = peelSlots[i]
-				val cKey = peelCands[i]
-				val r0Key = peelR0[i]
-				val rbKey = peelRBest[i]
-				var p = i - 1
-				while (p >= 0 && peelR0[p] > r0Key) {
-					peelSlots[p + 1] = peelSlots[p]
-					peelCands[p + 1] = peelCands[p]
-					peelR0[p + 1] = peelR0[p]
-					peelRBest[p + 1] = peelRBest[p]
-					p--
-				}
-				peelSlots[p + 1] = sKey
-				peelCands[p + 1] = cKey
-				peelR0[p + 1] = r0Key
-				peelRBest[p + 1] = rbKey
+		for (i in 1 until nPeel) {
+			val sKey = peelSlots[i]
+			val r0Key = peelR0BySlot[sKey]
+			var p = i - 1
+			while (p >= 0 && peelR0BySlot[peelSlots[p]] > r0Key) {
+				peelSlots[p + 1] = peelSlots[p]
+				p--
 			}
+			peelSlots[p + 1] = sKey
 		}
 		for (i in 0 until nPeel) {
 			val j = peelSlots[i]
-			val cand = peelCands[i]
 			slotStage[j] = STAGE_QUARANTINED
-			candidateOp[j] = cand
 			slotTrusted[j] = false
-			lastRBest[j] = peelRBest[i]
 			changedMask = changedMask or (1 shl j)
-			logStage1Quarantine(j, cand, peelR0[i], peelRBest[i])
+			logStage1Quarantine(j, candidateOp[j], peelR0BySlot[j], peelRBestBySlot[j])
 		}
 		if (nPeel > 0) {
 			rebuildTrustedMask()
-			if (activeStage2Slot < 0 || slotStage[activeStage2Slot] == STAGE_UNRESOLVABLE) {
-				selectNextStage2Slot()
-			}
+			if (activeStage2Slot < 0 || slotStage[activeStage2Slot] == STAGE_UNRESOLVABLE) selectNextStage2Slot()
 		} else if (activeStage2Slot < 0) {
 			for (j in 0 until NUM_SLOTS) {
 				if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0 && simTimeS >= s2RetryAfterS[j]) {
@@ -1368,198 +615,126 @@ class TrackerAccelPolarityMonitor {
 				}
 			}
 		}
-
-		// 2. Evaluate active Stage-2 3D peer-edge verification
-		if (activeStage2Slot >= 0) {
-			changedMask = changedMask or evaluateStage2(activeStage2Slot, activeWorldMask)
-		}
-
+		if (activeStage2Slot >= 0) changedMask = changedMask or evaluateStage2(activeStage2Slot)
 		return changedMask
 	}
 
-	private fun stepStage2(
-		slot: Int,
-		dt: Double,
-		a: Double,
-		e: Double,
-		a2: Double,
-		a3: Double,
-		eh: Double,
-		oneMinusEh: Double,
-		qRaw36: DoubleArray,
-		aSens27: DoubleArray,
-		qWorldFix36: DoubleArray?,
-		worldFixMask: Int,
-		slotWarmedMask: Int,
-		hmdCalm: Boolean,
-		mHmd: Double,
-		ayHmd: Double,
-	) {
-		val bit = 1 shl slot
-		val hasWf = (worldFixMask and bit) != 0 && (qWorldFix36 == null || IkMath.isFiniteNonZeroQuat4(qWorldFix36, slot * 4))
-		if ((slotWarmedMask and bit) == 0 || !hasWf) {
-			s2SvfInit = false
-			s2WarmupS = SVF_WARMUP_S
-			return
-		}
-		val candOp = candidateOp[slot]
-		val aOff = slot * 3
-		IkDefaults.applyO24Into(candOp, aSens27[aOff + 0], aSens27[aOff + 1], aSens27[aOff + 2], scratchCand3, 0)
-		val qOff = slot * 4
-		IkMath.rotateVecByQuatNormInto(
-			qRaw36[qOff + 0],
-			qRaw36[qOff + 1],
-			qRaw36[qOff + 2],
-			qRaw36[qOff + 3],
-			scratchCand3[0],
-			scratchCand3[1],
-			scratchCand3[2],
-			scratchRot3,
-		)
+	private fun isWorldSlotValid(j: Int, qRaw36: DoubleArray, aSens27: DoubleArray, freshMask: Int, connMask: Int, qWorldFix36: DoubleArray?, worldFixMask: Int): Boolean = (worldFixMask and (1 shl j)) != 0 &&
+		(qWorldFix36 == null || IkMath.isFiniteNonZeroQuat4(qWorldFix36, j * 4)) &&
+		isSensorSlotValid(j, qRaw36, aSens27, freshMask, connMask)
+
+	private fun rotateFullInto(qRaw36: DoubleArray, qWorldFix36: DoubleArray?, qOff: Int, vx: Double, vy: Double, vz: Double, dst: DoubleArray, dstOff: Int) {
+		IkMath.rotateVecByQuatNormInto(qRaw36[qOff], qRaw36[qOff + 1], qRaw36[qOff + 2], qRaw36[qOff + 3], vx, vy, vz, scratchRot3)
 		if (qWorldFix36 != null) {
-			IkMath.rotateVecByQuatNormInto(
-				qWorldFix36[qOff + 0],
-				qWorldFix36[qOff + 1],
-				qWorldFix36[qOff + 2],
-				qWorldFix36[qOff + 3],
-				scratchRot3[0],
-				scratchRot3[1],
-				scratchRot3[2],
-				scratchRot3,
-			)
+			IkMath.rotateVecByQuatNormInto(qWorldFix36[qOff], qWorldFix36[qOff + 1], qWorldFix36[qOff + 2], qWorldFix36[qOff + 3], scratchRot3[0], scratchRot3[1], scratchRot3[2], scratchRot3)
 		}
+		dst[dstOff] = scratchRot3[0]
+		dst[dstOff + 1] = scratchRot3[1]
+		dst[dstOff + 2] = scratchRot3[2]
+	}
 
-		if (!s2SvfInit) {
-			for (i in 0 until 3) {
-				val v = scratchRot3[i]
-				s2XPrev[i] = v
-				s2Y1[i] = v
-				s2Y2[i] = v
-				s2Y3[i] = v
-				s2Y4[i] = v
-				s2Hp1[i] = v
-				s2CandBp[i] = 0.0
+	private fun stepStage2(slot: Int, dt: Double, qRaw36: DoubleArray, aSens27: DoubleArray, freshMask: Int, connMask: Int, qWorldFix36: DoubleArray?, worldFixMask: Int, hmdCalm: Boolean, mHmd: Double, ayHmd: Double) {
+		val wb = worldBank ?: return
+		if (isWorldSlotValid(slot, qRaw36, aSens27, freshMask, connMask, qWorldFix36, worldFixMask)) {
+			val qOff = slot * 4
+			val aOff = slot * 3
+			val ax = aSens27[aOff]
+			val ay = aSens27[aOff + 1]
+			val az = aSens27[aOff + 2]
+			rotateFullInto(qRaw36, qWorldFix36, qOff, ax, ay, 0.0, wb.inBuf9, 0)
+			rotateFullInto(qRaw36, qWorldFix36, qOff, -ay, ax, 0.0, wb.inBuf9, 3)
+			rotateFullInto(qRaw36, qWorldFix36, qOff, 0.0, 0.0, az, wb.inBuf9, 6)
+			if (!wb.suspectInit) {
+				wb.svf.seed(wb.inBuf9, 0, 0, 9)
+				wb.suspectInit = true
+				wb.suspectWarmupS = SVF_WARMUP_S
+			} else {
+				wb.svf.step(wb.inBuf9, 0, 0, 9, cA, cE, cA2, cA3, cEh, cOneMinusEh)
+				wb.suspectWarmupS = max(0.0, wb.suspectWarmupS - dt)
 			}
-			s2SvfInit = true
-			s2WarmupS = SVF_WARMUP_S
-			return
+		} else {
+			wb.suspectInit = false
+			wb.suspectWarmupS = SVF_WARMUP_S
 		}
-		for (i in 0 until 3) {
-			val xn = scratchRot3[i]
-			val u = 0.5 * (s2XPrev[i] + xn)
-			s2XPrev[i] = xn
-			val e1 = s2Y1[i] - u
-			val e2 = s2Y2[i] - u
-			val e3 = s2Y3[i] - u
-			val e4 = s2Y4[i] - u
-			val ny1Raw = u + e * e1
-			val ny2Raw = u + e * (e2 + a * e1)
-			val ny3Raw = u + e * (e3 + a * e2 + a2 * e1)
-			val ny4Raw = u + e * (e4 + a * e3 + a2 * e2 + a3 * e1)
-			val ny1 = if (abs(ny1Raw) < 1e-20) 0.0 else ny1Raw
-			val ny2 = if (abs(ny2Raw) < 1e-20) 0.0 else ny2Raw
-			val ny3 = if (abs(ny3Raw) < 1e-20) 0.0 else ny3Raw
-			val ny4 = if (abs(ny4Raw) < 1e-20) 0.0 else ny4Raw
-			s2Y1[i] = ny1
-			s2Y2[i] = ny2
-			s2Y3[i] = ny3
-			s2Y4[i] = ny4
-			val hpRaw = eh * s2Hp1[i] + oneMinusEh * ny4
-			val hp = if (abs(hpRaw) < 1e-20) 0.0 else hpRaw
-			s2Hp1[i] = hp
-			s2CandBp[i] = ny4 - hp
-		}
-		if (s2WarmupS > 0.0) {
-			s2WarmupS = max(0.0, s2WarmupS - dt)
-			return
-		}
-		if (!hmdCalm) return
 
-		val jBase = slot * slotChStride + 6
-		val j0x = sBpOut[jBase + 0] + sBpOut[jBase + 6]
-		val j0y = sBpOut[jBase + 1] + sBpOut[jBase + 7]
-		val j0z = sBpOut[jBase + 2] + sBpOut[jBase + 8]
-		val jcx = s2CandBp[0]
-		val jcy = s2CandBp[1]
-		val jcz = s2CandBp[2]
+		val neighbors = PEER_NEIGHBORS[slot]
+		var warmedPeers = 0
+		for (pi in 0 until BODY_PEERS_4) {
+			val pSlot = neighbors[pi]
+			if (pSlot < 0 || !slotTrusted[pSlot] || !isWorldSlotValid(pSlot, qRaw36, aSens27, freshMask, connMask, qWorldFix36, worldFixMask)) {
+				wb.peerInit[pi] = false
+				wb.peerWarmupS[pi] = SVF_WARMUP_S
+				continue
+			}
+			val pAOff = pSlot * 3
+			IkDefaults.applyO24Into(resolvedOp[pSlot], aSens27[pAOff], aSens27[pAOff + 1], aSens27[pAOff + 2], scratchCand3, 0)
+			rotateFullInto(qRaw36, qWorldFix36, pSlot * 4, scratchCand3[0], scratchCand3[1], scratchCand3[2], wb.inBuf9, 0)
+			val chOff = 9 + pi * 3
+			if (!wb.peerInit[pi]) {
+				wb.svf.seed(wb.inBuf9, 0, chOff, 3)
+				wb.peerInit[pi] = true
+				wb.peerWarmupS[pi] = SVF_WARMUP_S
+			} else {
+				wb.svf.step(wb.inBuf9, 0, chOff, 3, cA, cE, cA2, cA3, cEh, cOneMinusEh)
+				wb.peerWarmupS[pi] = max(0.0, wb.peerWarmupS[pi] - dt)
+				if (wb.peerWarmupS[pi] <= 0.0) warmedPeers = warmedPeers or (1 shl pi)
+			}
+		}
+		wb.peerWarmedMask = warmedPeers
+		if (!wb.suspectInit || wb.suspectWarmupS > 0.0 || !hmdCalm) return
+
+		val bp = wb.svf.bpOut
+		val candOp = candidateOp[slot].coerceIn(0, RZ_OP_COUNT - 1)
+		val c0 = RZ_C0[candOp]
+		val c1 = RZ_C1[candOp]
+		val j0x = bp[0] + bp[6]
+		val j0y = bp[1] + bp[7]
+		val j0z = bp[2] + bp[8]
+		val jcx = c0 * bp[0] + c1 * bp[3] + bp[6]
+		val jcy = c0 * bp[1] + c1 * bp[4] + bp[7]
+		val jcz = c0 * bp[2] + c1 * bp[5] + bp[8]
 		val nJ0 = j0x * j0x + j0y * j0y + j0z * j0z
 		val nJC = jcx * jcx + jcy * jcy + jcz * jcz
 		val nJ = max(nJ0, nJC)
 		val minExc2 = STAGE2_MIN_EXC * STAGE2_MIN_EXC
+		if (nJ < minExc2) return
 
-		val activeWorldMask = slotWarmedMask and worldFixMask
-		val neighbors = PEER_NEIGHBORS[slot]
-		for (pi in 0 until MAX_NEIGHBORS) {
+		val minPeerExc2 = STAGE2_MIN_PEER_EXC * STAGE2_MIN_PEER_EXC
+		for (pi in 0 until BODY_PEERS_4) {
+			if ((warmedPeers and (1 shl pi)) == 0) continue
 			val pSlot = neighbors[pi]
-			if (pSlot < 0) continue
-			if (!isHealthyStage2Peer(pSlot, slot, activeWorldMask)) continue
-			val pBase = pSlot * slotChStride + 6
-			val px = sBpOut[pBase + 0] + sBpOut[pBase + 6]
-			val py = sBpOut[pBase + 1] + sBpOut[pBase + 7]
-			val pz = sBpOut[pBase + 2] + sBpOut[pBase + 8]
+			if (pSlot < 0 || !isHealthyStage2Peer(pSlot)) continue
+			val pOff = 9 + pi * 3
+			val px = bp[pOff]
+			val py = bp[pOff + 1]
+			val pz = bp[pOff + 2]
 			val nP = px * px + py * py + pz * pz
-			if (nP < STAGE2_MIN_PEER_EXC * STAGE2_MIN_PEER_EXC && abs(ayHmd) <= EXC_AY_HMD_MIN) continue
-			if (nP < minExc2 || nJ < minExc2) continue
+			if ((nP < minPeerExc2 && abs(ayHmd) <= EXC_AY_HMD_MIN) || nP < minExc2) continue
 			val ratio = sqrt(nJ / nP)
-			if (ratio < STAGE2_RATIO_MIN || ratio > STAGE2_RATIO_MAX) continue
-			accumulateStage2Peer(pi, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, nP)
+			if (ratio >= STAGE2_RATIO_MIN && ratio <= STAGE2_RATIO_MAX) {
+				wb.accumulatePeer(pi, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, nP)
+			}
 		}
-
-		// Peer index 4: HMD cervical-neck fallback when all body neighbors are quarantined
-		if (mHmd >= EXC_AY_HMD_MIN && nJ >= minExc2) {
+		if (mHmd >= EXC_AY_HMD_MIN) {
 			val nH = mHmd * mHmd
 			val ratioH = sqrt(nJ / nH)
-			if (ratioH in STAGE2_RATIO_MIN..STAGE2_RATIO_MAX) {
-				val px = aHmdBp[0]
-				val py = aHmdBp[1]
-				val pz = aHmdBp[2]
-				accumulateStage2Peer(MAX_NEIGHBORS, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, px, py, pz, nH)
+			if (ratioH >= STAGE2_RATIO_MIN && ratioH <= STAGE2_RATIO_MAX) {
+				wb.accumulatePeer(BODY_PEERS_4, j0x, j0y, j0z, nJ0, jcx, jcy, jcz, nJC, aHmdBp[0], aHmdBp[1], aHmdBp[2], nH)
 			}
 		}
 	}
 
-	private fun accumulateStage2Peer(
-		pi: Int,
-		j0x: Double,
-		j0y: Double,
-		j0z: Double,
-		nJ0: Double,
-		jcx: Double,
-		jcy: Double,
-		jcz: Double,
-		nJC: Double,
-		px: Double,
-		py: Double,
-		pz: Double,
-		nP: Double,
-	) {
-		s2Count[pi]++
-		s2Dot0[pi] += j0x * px + j0y * py + j0z * pz
-		s2NormJ0[pi] += nJ0
-		s2NormP[pi] += nP
-		val d0x = j0x - px
-		val d0y = j0y - py
-		val d0z = j0z - pz
-		s2Diff0[pi] += d0x * d0x + d0y * d0y + d0z * d0z
-
-		s2DotC[pi] += jcx * px + jcy * py + jcz * pz
-		s2NormJC[pi] += nJC
-		val dcx = jcx - px
-		val dcy = jcy - py
-		val dcz = jcz - pz
-		s2DiffC[pi] += dcx * dcx + dcy * dcy + dcz * dcz
-	}
-
-	private fun evaluateStage2(slot: Int, activeWorldMask: Int): Int {
-		var anyHealthyNeighbor = false
+	private fun evaluateStage2(slot: Int): Int {
+		val wb = worldBank ?: return 0
 		val neighbors = PEER_NEIGHBORS[slot]
-		for (pi in 0 until MAX_NEIGHBORS) {
+		var eligible = 0
+		for (pi in 0 until BODY_PEERS_4) {
 			val pSlot = neighbors[pi]
-			if (pSlot >= 0 && isHealthyStage2Peer(pSlot, slot, activeWorldMask)) {
-				anyHealthyNeighbor = true
-				break
+			if ((wb.peerWarmedMask and (1 shl pi)) != 0 && pSlot >= 0 && isHealthyStage2Peer(pSlot)) {
+				eligible = eligible or (1 shl pi)
 			}
 		}
+		if (eligible == 0) eligible = 1 shl BODY_PEERS_4
 
 		var bestPi = -1
 		var bestRC = -2.0
@@ -1567,34 +742,31 @@ class TrackerAccelPolarityMonitor {
 		var bestRms0 = 0.0
 		var bestRmsC = 0.0
 		var maxCount = 0
-
-		val startPi = if (anyHealthyNeighbor) 0 else MAX_NEIGHBORS
-		val endPi = if (anyHealthyNeighbor) MAX_NEIGHBORS else STAGE2_PEERS
-		for (pi in startPi until endPi) {
-			val cnt = s2Count[pi]
+		for (pi in 0 until STAGE2_PEERS) {
+			if ((eligible and (1 shl pi)) == 0) continue
+			val cnt = wb.count[pi]
 			if (cnt > maxCount) maxCount = cnt
 			if (cnt < STAGE2_MIN_FRAMES) continue
-			val r0 = s2Dot0[pi] / sqrt(max(1e-12, s2NormJ0[pi] * s2NormP[pi]))
-			val rC = s2DotC[pi] / sqrt(max(1e-12, s2NormJC[pi] * s2NormP[pi]))
+			val o = pi * S2_STRIDE
+			val r0 = wb.acc[o] / sqrt(max(1e-12, wb.acc[o + 1] * wb.acc[o + 2]))
+			val rC = wb.acc[o + 4] / sqrt(max(1e-12, wb.acc[o + 5] * wb.acc[o + 2]))
 			if (rC.isFinite() && r0.isFinite() && rC > bestRC) {
 				bestRC = rC
 				bestR0 = r0
-				bestRms0 = sqrt(s2Diff0[pi] / cnt)
-				bestRmsC = sqrt(s2DiffC[pi] / cnt)
+				bestRms0 = sqrt(wb.acc[o + 3] / cnt)
+				bestRmsC = sqrt(wb.acc[o + 6] / cnt)
 				bestPi = pi
 			}
 		}
 
 		if (bestPi >= 0) {
 			val rmsDrop = if (bestRms0 > 1e-6) 1.0 - bestRmsC / bestRms0 else 0.0
-			if (bestRC >= STAGE2_MIN_R3D &&
-				(bestRC - bestR0) >= STAGE2_MIN_R3D_GAIN &&
-				rmsDrop >= STAGE2_MIN_RMS_DROP
-			) {
+			if (bestRC >= STAGE2_MIN_R3D && (bestRC - bestR0) >= STAGE2_MIN_R3D_GAIN && rmsDrop >= STAGE2_MIN_RMS_DROP) {
 				val op = candidateOp[slot]
 				resolvedOp[slot] = op
 				slotTrusted[slot] = true
 				slotStage[slot] = STAGE_CONFIRMED
+				lastR0[slot] = if (rzAll.nExc[slot] >= 50) rzAll.corr(slot, op) else bestRC
 				rebuildTrustedMask()
 				logStage2Commit(slot, op, bestR0, bestRC, rmsDrop)
 				selectNextStage2Slot()
@@ -1604,7 +776,6 @@ class TrackerAccelPolarityMonitor {
 
 		if (maxCount >= STAGE2_MAX_FRAMES) {
 			if (bestPi >= 0 && bestR0 >= STAGE2_FALSE_ALARM_R0 && bestRms0 < bestRmsC) {
-				// Stage-2 3D peers confirm identity accel is healthy -> lift quarantine and reset Stage 1.
 				resolvedOp[slot] = 0
 				candidateOp[slot] = 0
 				slotTrusted[slot] = true
@@ -1615,8 +786,6 @@ class TrackerAccelPolarityMonitor {
 				selectNextStage2Slot()
 				return 1 shl slot
 			}
-			// Keep quarantined in STAGE_UNRESOLVABLE, advance peeling to remaining slots, and allow
-			// cooldown-paced Stage-2 re-probing when fresh coupled motion (e.g. upright walking) arrives.
 			resolvedOp[slot] = 0
 			slotTrusted[slot] = false
 			slotStage[slot] = STAGE_UNRESOLVABLE
@@ -1627,77 +796,39 @@ class TrackerAccelPolarityMonitor {
 		return 0
 	}
 
-	private fun isHealthyStage2Peer(pSlot: Int, excludeSlot: Int, activeWorldMask: Int): Boolean {
-		if ((activeWorldMask and (1 shl pSlot)) == 0) return false
-		if (!slotTrusted[pSlot]) return false
-		val pR0 = lastR0[pSlot]
-		if (pR0.isFinite() && pR0 >= HEALTHY_PEER_R0_MIN) return true
-		if (nExc[pSlot] < 50 && hasHealthyPeer3dNeighbor(pSlot, excludeSlot)) return true
-		return false
-	}
-
-	private fun hasHealthyPeer3dNeighbor(pSlot: Int, excludeSlot: Int): Boolean {
-		val neighbors = PEER_NEIGHBORS[pSlot]
-		for (pi in 0 until MAX_NEIGHBORS) {
-			val oSlot = neighbors[pi]
-			if (oSlot < 0 || oSlot == excludeSlot || !slotTrusted[oSlot]) continue
-			val idx = pSlot * MAX_NEIGHBORS + pi
-			if (p1Count[idx] < PEER3D_MIN_FRAMES) continue
-			val nP = p1NormP[idx]
-			val o4 = idx * 4
-			val r0 = p1Dot[o4 + 0] / sqrt(max(1e-12, p1NormJ[o4 + 0] * nP))
-			if (r0.isFinite() && r0 >= PEER3D_HEALTHY_NEIGHBOR_R0) return true
-		}
-		return false
-	}
-
-	private fun startStage2(slot: Int) {
-		activeStage2Slot = slot
-		clearStage2Accumulators()
-	}
+	private fun isHealthyStage2Peer(pSlot: Int): Boolean = slotTrusted[pSlot] && lastR0[pSlot].isFinite() && lastR0[pSlot] >= HEALTHY_PEER_R0_MIN
 
 	private fun selectNextStage2Slot() {
 		var bestSlot = -1
-		var bestR0 = Double.POSITIVE_INFINITY
+		var bestKey = Double.POSITIVE_INFINITY
 		for (j in 0 until NUM_SLOTS) {
 			if (slotStage[j] == STAGE_QUARANTINED) {
 				val r = if (lastR0[j].isFinite()) lastR0[j] else 0.0
-				if (r < bestR0) {
-					bestR0 = r
+				if (r < bestKey) {
+					bestKey = r
 					bestSlot = j
 				}
 			}
 		}
 		if (bestSlot < 0) {
-			var bestRetryS = Double.POSITIVE_INFINITY
 			for (j in 0 until NUM_SLOTS) {
-				if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0 && simTimeS >= s2RetryAfterS[j]) {
-					if (s2RetryAfterS[j] < bestRetryS) {
-						bestRetryS = s2RetryAfterS[j]
-						bestSlot = j
-					}
+				if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0 && simTimeS >= s2RetryAfterS[j] && s2RetryAfterS[j] < bestKey) {
+					bestKey = s2RetryAfterS[j]
+					bestSlot = j
 				}
 			}
 		}
 		if (bestSlot >= 0) {
-			startStage2(bestSlot)
+			activeStage2Slot = bestSlot
+			val wb = worldBank
+			if (wb == null) worldBank = WorldSvfBank() else wb.resetAll()
 		} else {
 			activeStage2Slot = -1
-			clearStage2Accumulators()
+			worldBank = null
 		}
 	}
 
-	// -------------------------------------------------------------------------
-	// State Lifecycle, Slot Binding, Reset, Logging & Quat Helpers
-	// -------------------------------------------------------------------------
-
-	/**
-	 * Called on tracking pause/unpause: resets causal SVF4 continuity without discarding
-	 * accumulated statistics or confirmed hardware polarity ops.
-	 */
-	fun onPauseTracking() {
-		clearSvfContinuity()
-	}
+	fun onPauseTracking() = clearSvfContinuity()
 
 	/**
 	 * Seeds a calibration-verified `O_24` accelerometer polarity state onto [slot] and [tracker].
@@ -1723,12 +854,10 @@ class TrackerAccelPolarityMonitor {
 		boundProtoVer[slot] = udp?.protocolVersion ?: -1
 		clearSlotStage1Stats(slot)
 		slotSvfInit[slot] = false
-		slotWorldSvfInit[slot] = false
 		slotWarmupS[slot] = SVF_WARMUP_S
-		slotWorldWarmupS[slot] = SVF_WARMUP_S
 		lastR0[slot] = Double.NaN
-		lastRBest[slot] = Double.NaN
 		s2RetryAfterS[slot] = 0.0
+		invalidateWorldNeighbor(slot)
 		if (quarantined) {
 			tracker.accelPolarityOp = IkDefaults.O24_IDENTITY
 			tracker.accelPolarityTrusted = false
@@ -1759,192 +888,125 @@ class TrackerAccelPolarityMonitor {
 
 	/**
 	 * Called on Full/Mounting/Yaw reset or playspace shift: resets SVF4 continuity and any
-	 * in-progress Stage-2 world-aligned verification buffer while preserving confirmed hardware ops.
+	 * in-progress Stage-2 world-aligned verification buffer while preserving confirmed hardware ops
+	 * and calibration-seeded quarantine isolation.
 	 */
 	fun onFullReset() {
 		clearSvfContinuity()
 		for (j in 0 until NUM_SLOTS) {
-			if (slotStage[j] == STAGE_UNRESOLVABLE) {
-				s2RetryAfterS[j] = simTimeS
-			}
+			if (slotStage[j] == STAGE_UNRESOLVABLE && candidateOp[j] > 0) s2RetryAfterS[j] = simTimeS
 		}
-		if (activeStage2Slot >= 0) {
-			clearStage2Accumulators()
-		}
+		worldBank?.clearAccumulators()
 	}
 
-	/** Full cold reset of all polarity monitor state (returns all slots to identity and trusted). */
+	fun onMountingReset() = onFullReset()
+
 	fun reset() {
 		lastStepNs = 0L
 		simTimeS = 0.0
 		lastEvalS = 0.0
+		activeStage2Slot = -1
+		worldBank = null
 		clearSvfContinuity()
 		for (j in 0 until NUM_SLOTS) {
 			boundTracker[j] = null
 			boundProtoVer[j] = -1
-			resolvedOp[j] = 0
-			candidateOp[j] = 0
-			slotStage[j] = STAGE_MONITORING
-			slotTrusted[j] = true
-			lastR0[j] = Double.NaN
-			lastRBest[j] = Double.NaN
-			s2RetryAfterS[j] = 0.0
-			clearSlotStage1Stats(j)
+			resetSlotStateOnly(j)
 		}
-		activeStage2Slot = -1
-		clearStage2Accumulators()
 		accelTrustedMask = 0x1FF
 	}
 
-	private fun livePhysicalImu(t: Tracker?): Tracker? = if (t != null && t.status.sendData && IkDefaults.isPhysicalImuWithAccel(t)) t else null
+	private fun pack4(dst: DoubleArray, off: Int, x: Float, y: Float, z: Float, w: Float) {
+		dst[off] = x.toDouble()
+		dst[off + 1] = y.toDouble()
+		dst[off + 2] = z.toDouble()
+		dst[off + 3] = w.toDouble()
+	}
+
+	private fun pack3(dst: DoubleArray, off: Int, x: Float, y: Float, z: Float) {
+		dst[off] = x.toDouble()
+		dst[off + 1] = y.toDouble()
+		dst[off + 2] = z.toDouble()
+	}
+
+	private fun invalidateWorldNeighbor(slot: Int) {
+		val s2 = activeStage2Slot
+		val wb = worldBank ?: return
+		if (s2 < 0) return
+		val nbrs = PEER_NEIGHBORS[s2]
+		for (pi in 0 until BODY_PEERS_4) {
+			if (nbrs[pi] == slot) {
+				wb.count[pi] = 0
+				wb.acc.fill(0.0, pi * S2_STRIDE, (pi + 1) * S2_STRIDE)
+				wb.peerInit[pi] = false
+				wb.peerWarmupS[pi] = SVF_WARMUP_S
+				wb.peerWarmedMask = wb.peerWarmedMask and (1 shl pi).inv()
+			}
+		}
+	}
 
 	private fun onSlotTrackerBound(slot: Int, tr: Tracker?): Int {
 		boundTracker[slot] = tr
-		val udp = tr?.device as? UDPDevice
-		boundProtoVer[slot] = udp?.protocolVersion ?: -1
-		clearSlotStage1Stats(slot)
-		slotSvfInit[slot] = false
-		slotWorldSvfInit[slot] = false
-		slotWarmupS[slot] = SVF_WARMUP_S
-		slotWorldWarmupS[slot] = SVF_WARMUP_S
-		lastR0[slot] = Double.NaN
-		lastRBest[slot] = Double.NaN
-		s2RetryAfterS[slot] = 0.0
-		if (tr == null) {
-			resolvedOp[slot] = 0
-			candidateOp[slot] = 0
-			slotStage[slot] = STAGE_MONITORING
-			slotTrusted[slot] = true
-			if (activeStage2Slot == slot) {
-				selectNextStage2Slot()
+		boundProtoVer[slot] = (tr?.device as? UDPDevice)?.protocolVersion ?: -1
+		resetSlotStateOnly(slot)
+		invalidateWorldNeighbor(slot)
+		var changed = 0
+		if (tr != null) {
+			val op = if (tr.accelPolarityOp in 0 until IkDefaults.O24_COUNT) tr.accelPolarityOp else 0
+			val trusted = tr.accelPolarityTrusted
+			if (op == 0 && !trusted) {
+				tr.accelPolarityTrusted = true
+				changed = 1 shl slot
+			} else {
+				resolvedOp[slot] = op
+				candidateOp[slot] = op
+				slotTrusted[slot] = trusted
+				slotStage[slot] = if (op != 0) STAGE_CONFIRMED else STAGE_MONITORING
 			}
-			rebuildTrustedMask()
-			return 0
 		}
-		val op = if (tr.accelPolarityOp in 0 until IkDefaults.O24_COUNT) tr.accelPolarityOp else 0
-		val trusted = tr.accelPolarityTrusted
-		if (op == 0 && !trusted) {
-			// Unconfirmed quarantine rebind after brief timeout: restore trusted monitoring so
-			// downstream modules resync and Stage 1 can re-detect cleanly.
-			resolvedOp[slot] = 0
-			candidateOp[slot] = 0
-			slotStage[slot] = STAGE_MONITORING
-			slotTrusted[slot] = true
-			tr.accelPolarityTrusted = true
-			if (activeStage2Slot == slot) {
-				selectNextStage2Slot()
-			}
-			rebuildTrustedMask()
-			return 1 shl slot
-		}
-		resolvedOp[slot] = op
-		candidateOp[slot] = op
-		slotTrusted[slot] = trusted
-		slotStage[slot] = if (op != 0) STAGE_CONFIRMED else STAGE_MONITORING
-		if (activeStage2Slot == slot) {
-			selectNextStage2Slot()
-		}
+		if (activeStage2Slot == slot) selectNextStage2Slot()
 		rebuildTrustedMask()
-		return 0
+		return changed
 	}
 
 	private fun resetSingleSlot(slot: Int) {
+		resetSlotStateOnly(slot)
+		invalidateWorldNeighbor(slot)
+		if (activeStage2Slot == slot) selectNextStage2Slot()
+		rebuildTrustedMask()
+	}
+
+	private fun resetSlotStateOnly(slot: Int) {
 		clearSlotStage1Stats(slot)
 		slotSvfInit[slot] = false
-		slotWorldSvfInit[slot] = false
 		slotWarmupS[slot] = SVF_WARMUP_S
-		slotWorldWarmupS[slot] = SVF_WARMUP_S
 		resolvedOp[slot] = 0
 		candidateOp[slot] = 0
 		slotStage[slot] = STAGE_MONITORING
 		slotTrusted[slot] = true
 		lastR0[slot] = Double.NaN
-		lastRBest[slot] = Double.NaN
 		s2RetryAfterS[slot] = 0.0
-		if (activeStage2Slot == slot) {
-			selectNextStage2Slot()
-		}
-		rebuildTrustedMask()
 	}
 
 	private fun clearSvfContinuity() {
+		deadlineNs = 0L
 		lastStepNs = 0L
-		fallbackBus?.resetContinuity()
 		wHmdEmaDegS = 0.0
-		hmdSvfInit = false
+		hmdHpInit = false
 		hmdWarmupS = SVF_WARMUP_S
 		ahHp1.fill(0.0)
 		aHmdBp.fill(0.0)
-		for (j in 0 until NUM_SLOTS) {
-			slotSvfInit[j] = false
-			slotWorldSvfInit[j] = false
-			slotWarmupS[j] = SVF_WARMUP_S
-			slotWorldWarmupS[j] = SVF_WARMUP_S
-		}
-		s2SvfInit = false
-		s2WarmupS = SVF_WARMUP_S
+		slotSvfInit.fill(false)
+		slotWarmupS.fill(SVF_WARMUP_S)
+		worldBank?.clearFilterContinuity()
 	}
 
 	private fun clearSlotStage1Stats(j: Int) {
-		nExc[j] = 0
-		sH[j] = 0.0
+		rzAll.clearSlot(j)
+		rzHi.clearSlot(j)
 		sumGxy[j] = 0.0
-		rzAllC.fill(0.0, j * 3, (j + 1) * 3)
-		rzAllG.fill(0.0, j * 6, (j + 1) * 6)
-		nBouts[j] = 0
-		curBoutFrames[j] = 0
-		lastBoutEndS[j] = -1e9
-		rzNExc[j] = 0
-		rzSH[j] = 0.0
-		rzHiC.fill(0.0, j * 3, (j + 1) * 3)
-		rzHiG.fill(0.0, j * 6, (j + 1) * 6)
-		rzNBouts[j] = 0
-		rzCurBout[j] = 0
-		rzLastBoutEndS[j] = -1e9
-		clearSlotPeer3dStats(j)
 		magN[j] = 0
-		magSumH[j] = 0.0
-		magSumS[j] = 0.0
-		magSumHH[j] = 0.0
-		magSumSS[j] = 0.0
-		magSumHS[j] = 0.0
-	}
-
-	private fun clearSlotPeer3dStats(j: Int) {
-		val pStart = j * MAX_NEIGHBORS
-		val pEnd = pStart + MAX_NEIGHBORS
-		p1Count.fill(0, pStart, pEnd)
-		p1NormP.fill(0.0, pStart, pEnd)
-		p1Dot.fill(0.0, pStart * 4, pEnd * 4)
-		p1NormJ.fill(0.0, pStart * 4, pEnd * 4)
-		p1Diff.fill(0.0, pStart * 4, pEnd * 4)
-		// Also clear reverse references where slot j is a neighbor of another slot
-		for (s in 0 until NUM_SLOTS) {
-			val nbrs = PEER_NEIGHBORS[s]
-			for (pi in 0 until MAX_NEIGHBORS) {
-				if (nbrs[pi] == j) {
-					val idx = s * MAX_NEIGHBORS + pi
-					p1Count[idx] = 0
-					p1NormP[idx] = 0.0
-					p1Dot.fill(0.0, idx * 4, (idx + 1) * 4)
-					p1NormJ.fill(0.0, idx * 4, (idx + 1) * 4)
-					p1Diff.fill(0.0, idx * 4, (idx + 1) * 4)
-				}
-			}
-		}
-	}
-
-	private fun clearStage2Accumulators() {
-		s2SvfInit = false
-		s2WarmupS = SVF_WARMUP_S
-		s2Count.fill(0)
-		s2Dot0.fill(0.0)
-		s2NormJ0.fill(0.0)
-		s2NormP.fill(0.0)
-		s2Diff0.fill(0.0)
-		s2DotC.fill(0.0)
-		s2NormJC.fill(0.0)
-		s2DiffC.fill(0.0)
+		magStats.fill(0.0, j * 5, (j + 1) * 5)
 	}
 
 	private fun rebuildTrustedMask() {
@@ -1955,37 +1017,25 @@ class TrackerAccelPolarityMonitor {
 		accelTrustedMask = mask
 	}
 
-	private fun logStage1Quarantine(slot: Int, candOp: Int, r0: Double, rBest: Double) {
-		val label = SLOT_LABELS[slot]
-		val opName = IkDefaults.o24Label(candOp)
+	private fun protoSuffix(slot: Int): String {
 		val tr = boundTracker[slot]
 		val udp = tr?.device as? UDPDevice
-		val protoSuffix = if (udp != null && udp.protocolVersion in 1..21) {
-			" (UDP protocolVersion=${udp.protocolVersion} < 22, trackerNum=${tr.trackerNum})"
-		} else {
-			""
-		}
+		return if (udp != null && udp.protocolVersion in 1..21) " (UDP protocolVersion=${udp.protocolVersion} < 22, trackerNum=${tr.trackerNum})" else ""
+	}
+
+	private fun logStage1Quarantine(slot: Int, candOp: Int, r0: Double, rBest: Double) {
 		LogManager.warning(
-			"[TrackerAccelPolarityMonitor] Quarantined slot $label: candidate=$opName " +
-				"(r_I=${fmt3(r0)}, r_cand=${fmt3(rBest)})$protoSuffix - awaiting 3D peer confirmation",
+			"[TrackerAccelPolarityMonitor] Quarantined slot ${SLOT_LABELS[slot]}: candidate=${IkDefaults.o24Label(candOp)} " +
+				"(r_I=${fmt3(r0)}, r_cand=${fmt3(rBest)})${protoSuffix(slot)} - awaiting 3D peer confirmation",
 		)
 	}
 
 	private fun logStage2Commit(slot: Int, op: Int, r3d0: Double, r3dC: Double, rmsDrop: Double) {
-		val label = SLOT_LABELS[slot]
-		val opName = IkDefaults.o24Label(op)
-		val tr = boundTracker[slot]
-		val udp = tr?.device as? UDPDevice
-		val protoSuffix = if (udp != null && udp.protocolVersion in 1..21) {
-			" (UDP protocolVersion=${udp.protocolVersion} < 22, trackerNum=${tr.trackerNum})"
-		} else {
-			""
-		}
 		LogManager.info(
-			"[TrackerAccelPolarityMonitor] Committed R_z accel polarity fix on $label: op=$opName " +
-				"(r_3d ${fmt3(r3d0)} -> ${fmt3(r3dC)}, rmsDrop=${fmt3(rmsDrop * 100.0)}%)$protoSuffix",
+			"[TrackerAccelPolarityMonitor] Committed R_z accel polarity fix on ${SLOT_LABELS[slot]}: op=${IkDefaults.o24Label(op)} " +
+				"(r_3d ${fmt3(r3d0)} -> ${fmt3(r3dC)}, rmsDrop=${fmt3(rmsDrop * 100.0)}%)${protoSuffix(slot)}",
 		)
 	}
 
-	private fun fmt3(v: Double): String = "${kotlin.math.round(v * 1000.0) / 1000.0}"
+	private fun fmt3(v: Double): String = "${round(v * 1000.0) / 1000.0}"
 }

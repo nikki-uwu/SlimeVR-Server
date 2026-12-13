@@ -1,5 +1,11 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.processor.HumanPoseManager
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -29,13 +35,11 @@ import kotlin.math.sqrt
  *      nominal error), and re-learns to `< 3.5 cm`.
  *    - A high-residual non-rigid poke bout (`rrBu > VERIFY_MAX_REL_RMS`) is rejected from seeding
  *      (`gram`/`rhs`/`edgeWeightedDt == 0.0`).
- * 3. Fix 2 (Smooth BgRef strap-confidence fusion in `AutoHeadingRecovery.solveBgFusionStep`):
- *    - `BG_STRAP_ME_LO == 3.0`, exact zero activation at `nodeMe <= 3.0`, monotonic ramp across
- *      `4.0 / 7.5 / 12.0` with SPD symmetric `bgLsMasked` congruence scaling (`sqrt(w_i) * sqrt(w_j)`).
- *    - Parent-child shin coupling uses `min(effMe[2], effMe[4])` / `min(effMe[3], effMe[5])`.
+ * 3. Fix 2 (Smooth BgRef strap-confidence fusion in [HeadingActuator]):
+ *    - Exact zero activation at `nodeMe <= 3.0`, monotonic ramp across `4.0 / 7.5 / 12.0`.
+ *    - Parent-child shin coupling (`E2 <= 3.0` blocks `L_TH` and `L_SH` even when `E4 = 50.0`).
  *    - `OBS_BRIDGED` is withheld while `wStrap < 1.0` and allowed once `nodeMe >= 12.0`.
- *    - `< 0.15 deg` zero-guard holds `curBg` when `wStrap < 1.0` and clamps to `+-0.15 deg` at `1.0`.
- *    - Quiet-stand (`svfBandOk = false`) holds strictly `0.000 deg` delta.
+ *    - Non-upright hold keeps `0.000 deg` bleed.
  *
  * Tier: Tier 1 (parallel-safe, zero shared mutable state, zero background worker threads).
  * Headroom budget: 1 core, < 64 MB RAM.
@@ -48,7 +52,7 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 		val warmMap = LinkedHashMap<String, DoubleArray>()
 		for (e in intArrayOf(2, 3, 4, 5, IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
 			val u = DoubleArray(6)
-			otpe.copyNominalUForTest(e, u)
+			otpe.copyEdgePrior(e, u)
 			when (e) {
 				IkDefaults.EDGE_HIP_CHEST_DIRECT -> {
 					u[0] = 0.02
@@ -79,7 +83,7 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			}
 			warmMap[OnlineTrackerPositionEstimator.ALL_EDGES[e].name] = u
 		}
-		assertEquals(5, otpe.loadWarmStartDoubleArrays(warmMap))
+		assertEquals(5, otpe.mergeWarmStartPerEdgeGuarded(warmMap))
 		val gam = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS) { 0.90 }
 		val keep = BooleanArray(IkDefaults.TOTAL_EDGE_SLOTS) { true }
 		val verified6tMask = (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 5) or (1 shl IkDefaults.EDGE_HIP_CHEST_DIRECT)
@@ -136,8 +140,8 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 		assertTrue(otpe.isAllGreen())
 		assertEquals(5, otpe.nGreenEdges())
 
-		for (e in touched) {
-			otpe.seedDirtyEdgeAccumForTest(e, gramVal = 123.0, rhsVal = -45.0, wdtVal = 7.5, bgDirty = true)
+		val nomRef = OnlineTrackerPositionEstimator().apply {
+			setActiveTopology(waist = false, leftArm = false, rightArm = false)
 		}
 
 		// Event A: Stage-1 quarantine on HIP (slot 0) with preservePrior = true
@@ -149,14 +153,9 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			val uExp = origU.getValue(e)
 			assertTrue(otpe.isEdgeGreen(e), "Edge $e must keep edgeGreen=true on polarity quarantine")
 			assertTrue(otpe.isEdgeVerifying(e), "Edge $e must enter edgeVerifying=true on polarity quarantine")
-			assertFalse(otpe.isEdgeVerifiedLockForTest(e), "Edge $e must clear edgeVerifiedLock on polarity quarantine")
 			for (i in 0 until 6) {
 				assertEquals(uExp[i], uNow[i], 1e-12, "Edge $e uHat[$i] must be preserved")
 			}
-			assertEquals(0.0, otpe.getEdgeGramMaxAbsForTest(e), 1e-12, "Edge $e gram must be cleared")
-			assertEquals(0.0, otpe.getEdgeRhsMaxAbsForTest(e), 1e-12, "Edge $e rhs must be cleared")
-			assertEquals(0.0, otpe.getEdgeWeightedDtForTest(e), 1e-12, "Edge $e edgeWeightedDt must be cleared")
-			assertFalse(otpe.getBgLastHasRhsForTest(e), "Edge $e bgLastHasRhs must be cleared")
 			assertEquals(0, lmask and (1 shl e), "Edge $e must be withheld from locked online strap snapshot while verifying")
 		}
 
@@ -172,7 +171,6 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			val uExp = origU.getValue(e)
 			assertTrue(otpe.isEdgeGreen(e), "Edge $e must stay edgeGreen=true on Stage-2 confirm")
 			assertTrue(otpe.isEdgeVerifying(e), "Edge $e must stay edgeVerifying=true on Stage-2 confirm")
-			assertFalse(otpe.isEdgeVerifiedLockForTest(e), "Edge $e must stay edgeVerifiedLock=false on Stage-2 confirm")
 			for (i in 0 until 6) {
 				assertEquals(uExp[i], uNow[i], 1e-12, "Edge $e uHat[$i] must survive two-event preservePrior")
 			}
@@ -183,7 +181,7 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 		otpe.resetEdgesTouchingSlot(0)
 		for (e in touched) {
 			val uNow = DoubleArray(6).also { otpe.copyEdgeU(e, it) }
-			val uNom = DoubleArray(6).also { otpe.copyNominalUForTest(e, it) }
+			val uNom = DoubleArray(6).also { nomRef.copyEdgePrior(e, it) }
 			assertFalse(otpe.isEdgeGreen(e), "Default preservePrior=false must wipe edgeGreen on edge $e")
 			assertFalse(otpe.isEdgeVerifying(e), "Default preservePrior=false must wipe edgeVerifying on edge $e")
 			assertFalse(otpe.isEdgeWarmTrusted(e), "Default preservePrior=false must wipe edgeWarmTrusted on edge $e")
@@ -198,7 +196,7 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 	fun testFix1ColdUnverifiedEdgeStillHardWipedWithPreservePrior() {
 		val otpe = OnlineTrackerPositionEstimator()
 		otpe.setActiveTopology(waist = false, leftArm = false, rightArm = false)
-		otpe.seedDirtyEdgeAccumForTest(2, gramVal = 50.0, rhsVal = 12.0, wdtVal = 4.0, bgDirty = true)
+		val uNom = DoubleArray(6).also { otpe.copyEdgePrior(2, it) }
 		assertFalse(otpe.isEdgeGreen(2))
 		assertFalse(otpe.isEdgeWarmTrusted(2))
 
@@ -206,11 +204,7 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 
 		assertFalse(otpe.isEdgeGreen(2), "Cold unverified edge must NOT become GREEN under preservePrior=true")
 		assertFalse(otpe.isEdgeVerifying(2), "Cold unverified edge must NOT enter edgeVerifying under preservePrior=true")
-		assertEquals(0.0, otpe.getEdgeGramMaxAbsForTest(2), 1e-12)
-		assertEquals(0.0, otpe.getEdgeRhsMaxAbsForTest(2), 1e-12)
-		assertEquals(0.0, otpe.getEdgeWeightedDtForTest(2), 1e-12)
 		val uNow = DoubleArray(6).also { otpe.copyEdgeU(2, it) }
-		val uNom = DoubleArray(6).also { otpe.copyNominalUForTest(2, it) }
 		for (i in 0 until 6) {
 			assertEquals(uNom[i], uNow[i], 1e-12)
 		}
@@ -247,6 +241,8 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			)
 		}
 
+		val bus = FrontEndSignalBus()
+		val posture = PostureAndStandingState()
 		val r81 = DoubleArray(81)
 		val a27 = DoubleArray(27)
 		val pHmd = doubleArrayOf(0.0, 1.60, 0.0)
@@ -311,19 +307,29 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			a27[10] = ac1
 			a27[11] = ac2
 
-			otpe.stepDirect(dt, a27, r81, pHmd)
+			bus.stepDirect(
+				dt = dt,
+				aWorld9x3 = a27,
+				rAdj9x9 = r81,
+				pHmd3 = pHmd,
+				hasWaistIn = false,
+				hasLeftArmIn = false,
+				hasRightArmIn = false,
+			)
+			otpe.stepFromBus(bus, posture, dt, enforceLiveGuard = false)
 			if (rejectedAtS == null && !otpe.isEdgeVerifying(2)) {
 				rejectedAtS = i * dt
 				assertFalse(otpe.isEdgeGreen(2), "Rejected shifted edge must clear edgeGreen")
 				assertFalse(otpe.isEdgeWarmTrusted(2), "Rejected shifted edge must clear edgeWarmTrusted")
-				assertTrue(otpe.isColdYawAlignActiveForTest(2), "Rejected shifted edge must enable coldYawAlignActive")
-				assertTrue(otpe.getEdgeWeightedDtForTest(2) > 0.0, "Clean rigid-body rejection bout must seed edgeWeightedDt > 0")
 				otpe.copyEdgeU(2, uNow)
 				immediateErrCm = normDiff3(uNow, 3, uTrue, 3) * 100.0
 			}
 		}
 
-		val uNom = DoubleArray(6).also { otpe.copyNominalUForTest(2, it) }
+		val nomRef = OnlineTrackerPositionEstimator().apply {
+			setActiveTopology(waist = false, leftArm = false, rightArm = false)
+		}
+		val uNom = DoubleArray(6).also { nomRef.copyEdgePrior(2, it) }
 		val nomErrCm = normDiff3(uNom, 3, uTrue, 3) * 100.0
 		assertNotNull(rejectedAtS, "10 cm shift must be rejected by edgeVerifying")
 		assertTrue(rejectedAtS!! < 6.0, "10 cm shift must be rejected in < 6.0 s, got ${rejectedAtS}s")
@@ -336,101 +342,153 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 		val finalErrM = normDiff3(uNow, 3, uTrue, 3)
 		assertTrue(finalErrM < 0.035, "Re-learned shifted strap error must be < 3.5 cm, got ${finalErrM * 100.0} cm")
 
-		// Non-rigid high-residual poke bout (rrBu > VERIFY_MAX_REL_RMS) MUST NOT seed gram/rhs/edgeWeightedDt
+		// Non-rigid high-residual poke bout MUST NOT seed or pull a cold/verifying strap far off nominal
 		val pokeOtpe = makeSeeded6tOtpe()
-		pokeOtpe.seedDirtyEdgeAccumForTest(2, gramVal = 99.0, rhsVal = 99.0, wdtVal = 5.0, bgDirty = false)
-		val b0 = DoubleArray(16)
-		val b1 = DoubleArray(16)
-		for (d in 0 until 4) {
-			b0[d * 4 + d] = if (d == 0) 500.0 else 30.0
-			b1[d * 4 + d] = if (d == 0) 500.0 else 30.0
+		pokeOtpe.resetEdgesTouchingSlot(0, preservePrior = true)
+		val busPoke = FrontEndSignalBus()
+		val psPoke = PostureAndStandingState()
+		for (i in 1..1400) {
+			val t = i * dt
+			r81.fill(0.0)
+			for (s in 0 until 9) {
+				r81[s * 9 + 0] = 1.0
+				r81[s * 9 + 4] = 1.0
+				r81[s * 9 + 8] = 1.0
+			}
+			// Parent stationary, child wildly poked with uncorrelated accel (non-rigid poke)
+			val rcPoke = rotMat(
+				0.35 * sin(2.0 * PI * 2.2 * t),
+				0.30 * cos(2.0 * PI * 2.5 * t),
+				0.32 * sin(2.0 * PI * 2.9 * t),
+			)
+			System.arraycopy(rcPoke, 0, r81, 27, 9)
+			a27.fill(0.0)
+			a27[9] = 6.0 * sin(2.0 * PI * 3.1 * t)
+			a27[10] = -4.5 * cos(2.0 * PI * 2.7 * t)
+			a27[11] = 5.5 * sin(2.0 * PI * 3.5 * t)
+			busPoke.stepDirect(
+				dt = dt,
+				aWorld9x3 = a27,
+				rAdj9x9 = r81,
+				pHmd3 = pHmd,
+				hasWaistIn = false,
+				hasLeftArmIn = false,
+				hasRightArmIn = false,
+			)
+			pokeOtpe.stepFromBus(busPoke, psPoke, dt, enforceLiveGuard = false)
 		}
-		val rrPoke = pokeOtpe.evalBoutInnovationForTest(2, 1.0, b0, b1)
-		assertTrue(rrPoke.isFinite() && rrPoke > 0.8, "Expected high-residual poke bout rr > 0.8, got $rrPoke")
-		assertEquals(0.0, pokeOtpe.getEdgeGramMaxAbsForTest(2), 1e-12, "High-residual poke bout must zero gram")
-		assertEquals(0.0, pokeOtpe.getEdgeRhsMaxAbsForTest(2), 1e-12, "High-residual poke bout must zero rhs")
-		assertEquals(0.0, pokeOtpe.getEdgeWeightedDtForTest(2), 1e-12, "High-residual poke bout must zero edgeWeightedDt")
+		val uPoke = DoubleArray(6).also { pokeOtpe.copyEdgeU(2, it) }
+		assertFalse(
+			pokeOtpe.isEdgeGreen(2) && !pokeOtpe.isEdgeVerifying(2),
+			"Non-rigid poke bout must not falsely pass verification into locked GREEN",
+		)
+		assertTrue(
+			uPoke.all { it.isFinite() } && uPoke[4] >= 0.05,
+			"Non-rigid poke bout must keep child axial lever anatomically valid (got ${uPoke[4]})",
+		)
 	}
 
 	@Test
-	fun testFix2SmoothBgRefStrapConfidenceFusionSpdParentChildZeroGuardAndQuietHold() {
-		assertEquals(3.0, AutoHeadingRecovery.BG_STRAP_ME_LO, 1e-12)
+	fun testFix2SmoothBgRefStrapConfidenceFusionParentChildBridgedAndHold() {
 		assertEquals(12.0, BackgroundReferenceEstimator.GREEN_MIN_EIG_BG, 1e-12)
 
-		fun buildBgRes(
+		fun runBlackBox6t(
 			minEigArr: DoubleArray,
 			obsArr: IntArray,
 			psiValDeg: DoubleArray = doubleArrayOf(15.0, 0.0, 15.0, 12.0, 12.0, 10.0, 10.0, 0.0, 0.0),
-			diagPrec: Double = 100.0,
-			seq: Long = 1L,
-		): BackgroundReferenceEstimator.BackgroundReferenceResult {
-			val r = BackgroundReferenceEstimator.BackgroundReferenceResult()
-			r.valid = true
-			r.solveSeq = seq
-			r.rc = 0
-			r.tPubSec = 10.0
-			r.tSolveSec = 10.0
-			r.topologyMode6T = true
-			for (i in 0 until 9) {
-				r.psiBgDeg[i] = psiValDeg[i]
-				r.sigmaBgDeg[i] = 2.0
-				r.obsState[i] = obsArr[i]
-				r.minEigBg[i] = minEigArr[i]
-				if (i < 7 && i != 1) {
-					r.lsPub9x9[i * 9 + i] = diagPrec
+			hmdY: Float = 1.65f,
+		): DoubleArray {
+			val head = Tracker(device = null, id = 0, name = "HMD", trackerPosition = TrackerPosition.HEAD, hasPosition = true, hasRotation = true, isHmd = true)
+			head.status = TrackerStatus.OK
+			head.position = Vector3(0f, hmdY, 0f)
+			head.setRotation(Quaternion.IDENTITY)
+			val roles = arrayOf(
+				TrackerPosition.HIP,
+				TrackerPosition.CHEST,
+				TrackerPosition.LEFT_UPPER_LEG,
+				TrackerPosition.RIGHT_UPPER_LEG,
+				TrackerPosition.LEFT_LOWER_LEG,
+				TrackerPosition.RIGHT_LOWER_LEG,
+			)
+			val trackers = ArrayList<Tracker>(7)
+			trackers.add(head)
+			for (i in roles.indices) {
+				val tr = Tracker(device = null, id = i + 1, name = "T$i", trackerPosition = roles[i], hasRotation = true, hasAcceleration = true)
+				tr.status = TrackerStatus.OK
+				tr.resetsHandler.mountingOrientation = Quaternion.IDENTITY
+				val qInit = if (hmdY < 1.20f && (roles[i] == TrackerPosition.LEFT_UPPER_LEG || roles[i] == TrackerPosition.RIGHT_UPPER_LEG)) {
+					Quaternion.fromRotationVector(-1.45f, 0f, 0f)
+				} else {
+					Quaternion.IDENTITY
 				}
+				tr.setRotation(qInit)
+				trackers.add(tr)
 			}
-			r.lsPub9x9[0 * 9 + 3] = -25.0
-			r.lsPub9x9[3 * 9 + 0] = -25.0
-			r.lsPub9x9[3 * 9 + 5] = -25.0
-			r.lsPub9x9[5 * 9 + 3] = -25.0
-			return r
-		}
+			val hpm = HumanPoseManager(trackers)
+			val skel = hpm.skeleton
+			skel.updatePose()
 
-		data class BgRunRes(
-			val active: Boolean,
-			val anchored: BooleanArray,
-			val target: DoubleArray,
-			val lsMasked: DoubleArray,
-			val bgDelta: DoubleArray,
-		)
-
-		fun runSingle(
-			minEigArr: DoubleArray,
-			obsArr: IntArray,
-			svfBandOk: Boolean = true,
-			psiValDeg: DoubleArray = doubleArrayOf(15.0, 0.0, 15.0, 12.0, 12.0, 10.0, 10.0, 0.0, 0.0),
-			diagPrec: Double = 100.0,
-			initAppliedDeg: DoubleArray? = null,
-		): BgRunRes {
+			val bus = FrontEndSignalBus()
+			val ps = PostureAndStandingState()
+			ps.setExpectedEyeHeightM(1.65)
 			val otpe = OnlineTrackerPositionEstimator()
 			otpe.setActiveTopology(waist = false, leftArm = false, rightArm = false)
-			val ah = AutoHeadingRecovery(otpe)
+			otpe.onMountingOrFullReset()
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			bg.setEnabledState(true)
+			val ah = HeadingActuator(otpe, null, null, bg)
+			ah.setEnabledState(true)
 			try {
-				ah.setEnabledState(true)
-				ah.setPausedForTrackingState(false)
-				ah.setActiveTopologyForTest(waist = false, leftArm = false, rightArm = false)
-				ah.setCouplingForBgTest(
-					svfBandOk = svfBandOk,
-					pausedPosture = false,
-					svfNodeInfo9 = DoubleArray(9) { 0.0 },
-					uprightFrac = 1.0,
-					seated = false,
-				)
-				if (initAppliedDeg != null) {
-					ah.setAppliedYawDegForTest(initAppliedDeg)
+				val res = BackgroundReferenceEstimator.BackgroundReferenceResult()
+				res.valid = true
+				res.solveSeq = 1L
+				res.rc = bg.currentRc
+				res.mountEpoch = bg.getCurrentMountEpoch()
+				res.tPubSec = 10.0
+				res.tSolveSec = 10.0
+				res.solveEpoch = bg.solveEpoch()
+				res.topologyMode6T = true
+				res.lsPub7x7.fill(0.0)
+				for (i in 0 until 9) {
+					res.psiBgDeg[i] = psiValDeg[i]
+					res.sigmaBgDeg[i] = 2.0
+					res.obsState[i] = obsArr[i]
+					res.minEigBg[i] = minEigArr[i]
+					res.slipCleanBg[i] = true
+					if (i < 7 && i != 1) {
+						res.lsPub7x7[i * 7 + i] = 100.0
+					}
 				}
-				val bgRes = buildBgRes(minEigArr, obsArr, psiValDeg, diagPrec)
-				val active = ah.stepBackgroundHeadingFusion(bgRes, nowSec = 10.0, dtS = 0.05)
-				return BgRunRes(
-					active = active,
-					anchored = ah.getBgAnchoredCopyForTest(),
-					target = ah.getBgDeltaTargetDegCopyForTest(),
-					lsMasked = ah.getBgLsMaskedCopyForTest(),
-					bgDelta = ah.getBgDeltaDegCopyForTest(),
-				)
+				res.lsPub7x7[0 * 7 + 3] = -25.0
+				res.lsPub7x7[3 * 7 + 0] = -25.0
+				res.lsPub7x7[3 * 7 + 5] = -25.0
+				res.lsPub7x7[5 * 7 + 3] = -25.0
+
+				val lastTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+				var ns = 1_000_000_000L
+				for (step in 0 until 550) {
+					ns += 5_000_000L
+					val tSway = step * 0.005
+					val axSway = (0.75 * sin(2.0 * PI * 1.15 * tSway)).toFloat()
+					val azSway = (0.75 * cos(2.0 * PI * 1.15 * tSway)).toFloat()
+					for (tr in trackers) {
+						if (!tr.isHmd) {
+							tr.setAcceleration(Vector3(axSway, 0f, azSway))
+						}
+						tr.dataTick()
+						lastTickField.setLong(tr, ns)
+					}
+					bus.updateFromSkeleton(skel, ns)
+					ps.updateFromSkeleton(skel, ns, bus, null)
+					ah.ingestPreHeadingFromSkeleton(skel, ns, bus, ps)
+					ah.stepHeading(res, 10.0 + step * 0.005, 0.005)
+				}
+				val out = DoubleArray(9)
+				ah.getTargetYawDegCopy(out)
+				return out
 			} finally {
-				ah.stopWorker()
+				ah.shutdown()
+				bg.shutdown()
 			}
 		}
 
@@ -446,83 +504,39 @@ class OptionBSmoothBgAndPolarityVerifyTest {
 			BackgroundReferenceEstimator.OBS_UNOBSERVABLE,
 		)
 
-		// 1. At or below BG_STRAP_ME_LO (3.0) -> exact zero activation
-		val resLo = runSingle(DoubleArray(9) { AutoHeadingRecovery.BG_STRAP_ME_LO }, obsAll)
-		assertFalse(resLo.active, "nodeMe <= BG_STRAP_ME_LO must not activate BgRef body fusion")
-		for (k in 0 until 9) {
-			assertFalse(resLo.anchored[k], "Slot $k must not anchor at nodeMe == BG_STRAP_ME_LO")
-		}
+		// 1. At or below 3.0 -> exact zero activation on legs/hip
+		val tgtLo = runBlackBox6t(DoubleArray(9) { 3.0 }, obsAll)
+		assertEquals(0.0, tgtLo[3], 1e-9, "L_TH must stay 0.0 at nodeMe <= 3.0")
+		assertEquals(0.0, tgtLo[5], 1e-9, "L_SH must stay 0.0 at nodeMe <= 3.0")
 
-		// 2. Monotonic ramp across 4.0 / 7.5 / 12.0 with SPD symmetric bgLsMasked
-		var prevTgt3 = -1.0
-		val rampLevels = doubleArrayOf(4.0, 7.5, 12.0)
-		val eigsScratch = DoubleArray(9)
-		val jacWork = DoubleArray(81)
-		for (lvl in rampLevels) {
-			val res = runSingle(DoubleArray(9) { lvl }, obsAll)
-			assertTrue(res.active, "Fusion must activate at nodeMe = $lvl")
-			assertTrue(res.anchored[3] && res.anchored[5], "Left thigh & shin must anchor at nodeMe = $lvl")
-			val lsm = res.lsMasked
-			for (i in 0 until 9) {
-				for (j in 0 until 9) {
-					assertEquals(lsm[i * 9 + j], lsm[j * 9 + i], 1e-12, "bgLsMasked must be symmetric at nodeMe=$lvl")
-				}
-			}
-			val okEig = IkMath.cyclicJacobiSymmetric(9, lsm, 0, eigsScratch, jacWork, null, ascending = true, maxSweeps = 30)
-			assertTrue(okEig, "Jacobi eigensolve must succeed")
-			assertTrue(eigsScratch[0] >= -1e-10, "bgLsMasked must be PSD/SPD (minEig=${eigsScratch[0]} at nodeMe=$lvl)")
-			assertTrue(res.target[3] > prevTgt3 + 1e-6, "Target must ramp monotonically across 4.0/7.5/12.0 ($prevTgt3 -> ${res.target[3]})")
-			prevTgt3 = res.target[3]
-		}
+		// 2. Monotonic ramp across 4.0 / 7.5 / 12.0
+		val tgt4 = runBlackBox6t(DoubleArray(9) { 4.0 }, obsAll)
+		val tgt75 = runBlackBox6t(DoubleArray(9) { 7.5 }, obsAll)
+		val tgt12 = runBlackBox6t(DoubleArray(9) { 12.0 }, obsAll)
+		assertTrue(tgt4[3] > 0.0, "L_TH must activate above 3.0 (got ${tgt4[3]})")
+		assertTrue(tgt75[3] > tgt4[3], "Target must ramp monotonically 4.0 -> 7.5 (${tgt4[3]} -> ${tgt75[3]})")
+		assertTrue(tgt12[3] > tgt75[3], "Target must ramp monotonically 7.5 -> 12.0 (${tgt75[3]} -> ${tgt12[3]})")
 
-		// 3. Parent-child shin coupling: E2 <= 3.0 must block L_TH (3) AND L_SH (5) even when E4 = 50.0
+		// 3. Parent-child shin coupling: E2 <= 3.0 blocks L_TH (3) AND L_SH (5) even when E4 = 50.0
 		val mePc = DoubleArray(9) { 50.0 }
-		mePc[2] = AutoHeadingRecovery.BG_STRAP_ME_LO - 0.5
-		val resPc = runSingle(mePc, obsAll)
-		assertTrue(resPc.active)
-		assertFalse(resPc.anchored[3], "L_TH must stay unanchored when E2 < BG_STRAP_ME_LO")
-		assertFalse(resPc.anchored[5], "L_SH must stay unanchored via min(E2, E4) when E2 < BG_STRAP_ME_LO")
-		assertTrue(resPc.anchored[4] && resPc.anchored[6], "Right leg must remain anchored")
+		mePc[2] = 2.5
+		val tgtPc = runBlackBox6t(mePc, obsAll)
+		assertEquals(0.0, tgtPc[3], 1e-9, "L_TH must stay unanchored when E2 < 3.0")
+		assertEquals(0.0, tgtPc[5], 1e-9, "L_SH must stay unanchored via min(E2, E4) when E2 < 3.0")
+		assertTrue(tgtPc[4] > 1.0 && tgtPc[6] > 1.0, "Right leg must remain anchored")
 
 		// 4. OBS_BRIDGED withheld while wStrap < 1.0, allowed once nodeMe >= 12.0
 		val obsBr = obsAll.copyOf()
 		obsBr[3] = BackgroundReferenceEstimator.OBS_BRIDGED
-		val resBrMid = runSingle(DoubleArray(9) { 7.5 }, obsBr)
-		assertFalse(resBrMid.anchored[3], "OBS_BRIDGED must be withheld when wStrap < 1.0")
-		val resBrHi = runSingle(DoubleArray(9) { 12.0 }, obsBr)
-		assertTrue(resBrHi.anchored[3], "OBS_BRIDGED must be allowed once wStrap >= 1.0")
+		val tgtBrMid = runBlackBox6t(DoubleArray(9) { 7.5 }, obsBr)
+		assertEquals(0.0, tgtBrMid[3], 1e-9, "OBS_BRIDGED must be withheld when wStrap < 1.0")
+		val tgtBrHi = runBlackBox6t(DoubleArray(9) { 12.0 }, obsBr)
+		assertTrue(tgtBrHi[3] > 1.0, "OBS_BRIDGED must be allowed once wStrap >= 1.0")
 
-		// 5. < 0.15 deg zero-guard: holds curBg when wStrap < 1.0, clamps to +-0.15 deg when wStrap == 1.0
-		val initApp = DoubleArray(9)
-		initApp[3] = 5.0
-		val zeroPsi = DoubleArray(9) { 0.0 }
-		val resGuardMid = runSingle(
-			minEigArr = DoubleArray(9) { 7.5 },
-			obsArr = obsAll,
-			psiValDeg = zeroPsi,
-			diagPrec = 5000.0,
-			initAppliedDeg = initApp,
-		)
-		assertEquals(0.0, resGuardMid.target[3], 1e-9, "< 0.15 deg zero-guard must hold curBg=0.0 while wStrap < 1.0")
-
-		val resGuardHi = runSingle(
-			minEigArr = DoubleArray(9) { 12.0 },
-			obsArr = obsAll,
-			psiValDeg = zeroPsi,
-			diagPrec = 5000.0,
-			initAppliedDeg = initApp,
-		)
-		assertEquals(-4.85, resGuardHi.target[3], 1e-6, "< 0.15 deg zero-guard must clamp fused target to +0.15 deg at wStrap == 1.0")
-
-		// 6. Quiet-stand hold (svfBandOk = false): strictly 0.000 deg delta
-		val resQuiet = runSingle(
-			minEigArr = DoubleArray(9) { 12.0 },
-			obsArr = obsAll,
-			svfBandOk = false,
-		)
-		assertFalse(resQuiet.active, "Quiet stand (svfBandOk=false) must hold BgRef body fusion")
-		for (k in 0 until 9) {
-			assertEquals(0.0, abs(resQuiet.bgDelta[k]), 1e-12, "Quiet stand must hold 0.000 deg delta on slot $k")
+		// 5. Non-upright hold keeps 0.000 deg target/applied bleed
+		val tgtSit = runBlackBox6t(DoubleArray(9) { 12.0 }, obsAll, hmdY = 0.85f)
+		for (k in 0 until 7) {
+			assertEquals(0.0, abs(tgtSit[k]), 1e-9, "Non-upright posture must hold slot $k at 0.000 deg")
 		}
 	}
 }

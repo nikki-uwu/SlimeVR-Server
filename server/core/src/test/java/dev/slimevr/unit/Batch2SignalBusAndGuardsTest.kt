@@ -1,16 +1,15 @@
 package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery
 import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter
+import dev.slimevr.tracking.processor.ik.HeadingActuator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
 import dev.slimevr.tracking.processor.ik.IkMath
-import dev.slimevr.tracking.processor.ik.K9Crit2Bank
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PostureAndStandingState
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.ik.TrackerAccelPolarityMonitor
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -33,8 +32,8 @@ import kotlin.math.sqrt
  *  - B2.2 + B2.4 partial: [FrontEndSignalBus]
  *  - B2.3: [PostureAndStandingState]
  *  - B2.7: Sibling `hasSeparateWaist` `status.sendData` disconnect/reconnect guards
- *  - B2.9: Rate-adaptive `K9Crit2Bank` (`< 63.6 Hz`) & `OTPE.stepDirect` `MAX_AGE_MS`
- *  - Standalone fallback safety when `sharedBus == null` / `sharedPosture == null`
+ *  - B2.9: Rate-adaptive `OTPE.stepDirect` `MAX_AGE_MS`
+ *  - Standalone observers sharing one front end and posture state
  */
 class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 
@@ -53,20 +52,7 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		return map
 	}
 
-	private fun setOmeMountDegForTest(ome: OnlineMountingEstimator, slot: Int, deg: Double) {
-		val mHatF = OnlineMountingEstimator::class.java.getDeclaredField("mHat")
-		mHatF.isAccessible = true
-		(mHatF.get(ome) as DoubleArray)[slot] = deg * DEG_TO_RAD
-		val cachedF = OnlineMountingEstimator::class.java.getDeclaredField("cachedMountRad")
-		cachedF.isAccessible = true
-		(cachedF.get(ome) as FloatArray)[slot] = Float.NaN
-	}
-
-	private fun readAhrOnlineAppliedYawDeg(ahr: AutoHeadingRecovery, slot: Int): Double {
-		val f = AutoHeadingRecovery::class.java.getDeclaredField("onlineAppliedYawDeg")
-		f.isAccessible = true
-		return (f.get(ahr) as DoubleArray)[slot]
-	}
+	private fun readAhrOnlineAppliedYawDeg(ahr: HeadingActuator, slot: Int): Double = ahr.getOnlineAppliedYawDeg(slot)
 
 	/**
 	 * Invariant (B2.2+B2.4): FrontEndSignalBus matches exact 4-pole Crit4 closed-form within 1e-12
@@ -259,10 +245,10 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		val aSens27 = DoubleArray(27)
 		val qWf36 = DoubleArray(36)
 
-		// Put HIP tilted 45 deg around X so vertical bounce projects onto sensor-local Y and Z
-		// with opposite vertical component under Rz(180): R_x(45) -> sensor Y maps to (0, c, s),
-		// so Rz(180) flips sensor X and Y, flipping the Y-axis component of vertical accel!
-		val qHipTilt = eulerYzxDeg(45.0, 0.0, 0.0)
+		// Put HIP tilted 20 deg around X so vertical bounce projects strongly onto sensor-local Y
+		// with opposite vertical component under Rz(180) (cos(40 deg) = 0.766, |g_xy| = sin(20 deg) = 0.34 -> Stage-1 Rz180)
+		// Wait: Stage-1 checks horizontal/vertical correlation; tilt 20 deg keeps cos(2*20) = 0.766 vertical flip!
+		val qHipTilt = eulerYzxDeg(20.0, 0.0, 0.0)
 		val qId = Quaternion.IDENTITY
 		val connMask = (1 shl 0) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 5) or (1 shl 6)
 		val freshNoShinL = connMask and (1 shl 5).inv()
@@ -336,9 +322,6 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 
 			pol.ingestDirect(
 				nowNs = nowNs,
-				pHmd3 = pHmd,
-				qHmd4 = qHmd,
-				hmdFresh = true,
 				qRaw36 = qRaw36,
 				aSens27 = aSens27,
 				freshMask = if (step >= 100) freshNoShinL else connMask,
@@ -357,18 +340,16 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 	}
 
 	/**
-	 * Invariant (B2.2 ONE-WAY FIREWALL): Downstream +45 deg AHR yaw and K9 state never leak back into
-	 * FrontEndSignalBus pre-heading outputs, and K9 stays 0.000 deg passthrough on clean motion.
+	 * Invariant (B2.2 ONE-WAY FIREWALL): Downstream +45 deg AHR yaw never leaks back into
+	 * FrontEndSignalBus pre-heading outputs.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
-	fun frontEndSignalBusPreservesOneWayFirewallAndK9Decoupling() {
+	fun frontEndSignalBusPreservesOneWayFirewall() {
 		val rigA = make9TrackerRig()
 		val rigB = make9TrackerRig()
 		val skelA = makeSkeleton(rigA.values.toList())
 		val skelB = makeSkeleton(rigB.values.toList())
-		skelA.ikHeadingManager.highDisturbanceFilter.enabled = true
-		skelB.ikHeadingManager.highDisturbanceFilter.enabled = true
 		skelA.ikHeadingManager.onFullReset()
 		skelB.ikHeadingManager.onFullReset()
 
@@ -400,40 +381,22 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 					setLastDataTickNs(tr, nowNs)
 				}
 			}
-			if (step == 80) {
-				skelB.ikHeadingManager.highDisturbanceFilter.onYawOrRecenterReset()
-			}
 			skelA.ikHeadingManager.frontEndBus.updateFromSkeleton(skelA, nowNs)
 			skelB.ikHeadingManager.frontEndBus.updateFromSkeleton(skelB, nowNs)
-			skelA.ikHeadingManager.highDisturbanceFilter.update(
-				skelA,
-				skelA.ikHeadingManager.trackerPositionEstimator,
-				skelA.ikHeadingManager.autoHeading,
-				nowNs,
-				skelA.ikHeadingManager.onlineMounting,
-			)
-			skelB.ikHeadingManager.highDisturbanceFilter.update(
-				skelB,
-				skelB.ikHeadingManager.trackerPositionEstimator,
-				skelB.ikHeadingManager.autoHeading,
-				nowNs,
-				skelB.ikHeadingManager.onlineMounting,
-			)
 		}
 
 		val busA = skelA.ikHeadingManager.frontEndBus
 		val busB = skelB.ikHeadingManager.frontEndBus
 		assertTrue(busA.hmdSvfUsable && busB.hmdSvfUsable)
 		for (i in 0 until 27) {
-			assertEquals(busA.aF[i], busB.aF[i], 0.0, "Bus aF[$i] must be bitwise invariant to downstream AHR/K9")
+			assertEquals(busA.aF[i], busB.aF[i], 0.0, "Bus aF[$i] must be bitwise invariant to downstream AHR")
 		}
 		for (i in 0 until 81) {
-			assertEquals(busA.kF[i], busB.kF[i], 0.0, "Bus kF[$i] must be bitwise invariant to downstream AHR/K9")
+			assertEquals(busA.kF[i], busB.kF[i], 0.0, "Bus kF[$i] must be bitwise invariant to downstream AHR")
 		}
 		for (i in 0 until 3) {
-			assertEquals(busA.ahF[i], busB.ahF[i], 0.0, "Bus ahF[$i] must be bitwise invariant to downstream AHR/K9")
+			assertEquals(busA.ahF[i], busB.ahF[i], 0.0, "Bus ahF[$i] must be bitwise invariant to downstream AHR")
 		}
-		assertEquals(0, skelA.ikHeadingManager.highDisturbanceFilter.latestDampedCount, "K9 must stay 0.000 deg passthrough on clean motion")
 	}
 
 	/**
@@ -449,7 +412,7 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		val mgr = skel.ikHeadingManager
 		mgr.onFullReset()
 		mgr.onlineMounting.enabled = true
-		mgr.autoHeading.enabled = true
+		mgr.autoHeading.setEnabledState(true)
 		mgr.trackerPositionEstimator.enabled = true
 		val head = rig[TrackerPosition.HEAD]!!
 
@@ -470,14 +433,12 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			mgr.frontEndBus.updateFromSkeleton(skel, nowNs)
 			mgr.postureState.updateFromSkeleton(skel, nowNs, hmdOffHeadIn = false, sharedBus = mgr.frontEndBus)
 			mgr.trackerPositionEstimator.updateFromSkeleton(skel, nowNs, mgr.frontEndBus, mgr.postureState)
-			mgr.autoHeading.ingestPreHeadingFromSkeleton(skel, nowNs, mgr.postureState)
-			mgr.onlineMounting.ingestFromSkeleton(
-				skeleton = skel,
+			mgr.autoHeading.ingestPreHeadingFromSkeleton(skel, nowNs, mgr.frontEndBus, mgr.postureState)
+			mgr.onlineMounting.stepFromBus(
 				nowNs = nowNs,
+				bus = mgr.frontEndBus,
+				posture = mgr.postureState,
 				autoHeading = mgr.autoHeading,
-				disturbanceFilter = mgr.highDisturbanceFilter,
-				trackerPositionEstimator = mgr.trackerPositionEstimator,
-				sharedPosture = mgr.postureState,
 			)
 			mgr.analyticalSpine.update(nowNs)
 		}
@@ -503,17 +464,13 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			stepAll(Vector3(swayX, 2.15f, 0f), yawQuatDeg(3.0 * sin(k * 0.05)))
 		}
 		assertEquals(2.15, mgr.postureState.yStandM, 0.01, "PostureAndStandingState must snap to 2.15 m within 2.6 s")
-		assertEquals(2.15, mgr.trackerPositionEstimator.getYStandRefForTest(), 0.01, "OTPE must see snapped 2.15 m")
-		val ahrYStandF = AutoHeadingRecovery::class.java.getDeclaredField("yStandM")
-		ahrYStandF.isAccessible = true
-		assertEquals(2.15, ahrYStandF.getDouble(mgr.autoHeading), 0.01, "AHR yStandM synced")
-		assertEquals(2.15, mgr.onlineMounting.getYStandEmaForTest(), 0.01, "OME must see snapped 2.15 m")
-		assertEquals(2.15f, mgr.analyticalSpine.getStandingHmdYForTest(), 0.01f, "AnalyticalSmoothSpine must see snapped 2.15 m")
+		mgr.autoHeading.refreshSnapshot()
+		assertEquals(2.15, mgr.autoHeading.lastSnapshot.standingHmdY, 0.01, "HeadingActuator standingHmdY synced")
 	}
 
 	/**
 	 * Invariant (B2.3): Rotating all body trackers by arbitrary +73 deg yaw changes PostureAndStandingState
-	 * yaw-invariant outputs (rUpY, meanCosKnee, uprightOtpe, uprightAhr, pLyingOrient) by < 1e-12.
+	 * yaw-invariant outputs (rUpY, meanCosKnee, uprightOtpe, uprightAhr) by < 1e-12.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
@@ -561,7 +518,6 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			assertTrue(abs(ps0.rUpY[i] - ps73.rUpY[i]) < 1e-6, "rUpY[$i] drifted under +73 deg yaw")
 		}
 		assertTrue(abs(ps0.meanCosKnee - ps73.meanCosKnee) < 1e-6, "meanCosKnee drifted under +73 deg yaw")
-		assertTrue(abs(ps0.pLyingOrient - ps73.pLyingOrient) < 1e-6, "pLyingOrient drifted under +73 deg yaw")
 		assertEquals(ps0.uprightOtpe, ps73.uprightOtpe)
 		assertEquals(ps0.uprightAhr, ps73.uprightAhr)
 
@@ -607,7 +563,6 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		psD0.stepDirect(0.005, 0.0, 1.55, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, r0[4], r0[13], r0[22], r0[31], r0[40], r0[49], r0[58], cosK0)
 		psD73.stepDirect(0.005, 0.0, 1.55, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, r73[4], r73[13], r73[22], r73[31], r73[40], r73[49], r73[58], cosK73)
 		assertTrue(abs(psD0.meanCosKnee - psD73.meanCosKnee) < 1e-12)
-		assertTrue(abs(psD0.pLyingOrient - psD73.pLyingOrient) < 1e-12)
 		assertEquals(psD0.uprightOtpe, psD73.uprightOtpe)
 		assertEquals(psD0.uprightAhr, psD73.uprightAhr)
 	}
@@ -646,18 +601,16 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 	}
 
 	/**
-	 * Invariant (B2.7): Mid-session WAIST disconnect transitions OTPE, AHR, and OME cleanly from
-	 * 9T to 6T (hasWaist == false, E8 active, E0/E1 inactive, slot 1 mirrors HIP yaw, waistBone
-	 * receives HIP yaw/mount), and WAIST reconnect recovers 9T with 0 NaNs and 0.000000 mm stretch.
+	 * An assigned but silent waist keeps its corrected pose and loses measurement authority.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
-	fun waistDisconnectMidSessionFallsBackTo6TAndRecoversCleanly() {
+	fun waistDisconnectPreservesAssignmentAndRecoversCleanly() {
 		val rig = make9TrackerRig()
 		val skel = makeSkeleton(rig.values.toList())
 		val mgr = skel.ikHeadingManager
 		mgr.onFullReset()
-		mgr.autoHeading.enabled = true
+		mgr.autoHeading.setEnabledState(true)
 		mgr.trackerPositionEstimator.enabled = true
 		mgr.onlineMounting.enabled = true
 		val waist = rig[TrackerPosition.WAIST]!!
@@ -673,229 +626,124 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			for ((pos, tr) in rig) {
 				if (pos == TrackerPosition.HEAD) continue
 				if (tr.status.sendData) {
-					tr.setRotation(Quaternion.IDENTITY)
+					tr.setRotation(if (pos == TrackerPosition.WAIST) yawQuatDeg(16.0) else Quaternion.IDENTITY)
 					tr.setAcceleration(Vector3(0f, 0f, 0f))
 					setLastDataTickNs(tr, nowNs)
 				}
 			}
-			skel.updatePose()
-			mgr.frontEndBus.updateFromSkeleton(skel, nowNs)
-			mgr.postureState.updateFromSkeleton(skel, nowNs, false, mgr.frontEndBus)
-			mgr.trackerPositionEstimator.updateFromSkeleton(skel, nowNs, mgr.frontEndBus, mgr.postureState)
-			mgr.autoHeading.ingestPreHeadingFromSkeleton(skel, nowNs, mgr.postureState)
-			mgr.onlineMounting.ingestFromSkeleton(skel, nowNs, mgr.autoHeading, mgr.highDisturbanceFilter, mgr.trackerPositionEstimator, mgr.postureState)
+			skel.updatePose(nowNs)
 		}
 
 		// Step 1: 9T active for 1.8 s (> RESET_WARMUP_S = 1.5 s)
 		for (k in 0 until 360) tickRig(k)
 		assertTrue(mgr.trackerPositionEstimator.hasWaist, "OTPE must report hasWaist == true when WAIST live")
-		assertTrue(mgr.autoHeading.hasWaist, "AHR must report hasWaist == true when WAIST live")
-		assertTrue(mgr.trackerPositionEstimator.svfValid, "OTPE SVF must be valid in 9T")
+		assertTrue(mgr.frontEndBus.orientationFreshMask and 2 != 0)
+		assertTrue((mgr.frontEndBus.svfUsableSlotMask and 0x1FF) != 0, "FrontEndSignalBus SVF must be valid in 9T")
 
 		// Seed distinct HIP vs WAIST yaw and mount offsets to verify downstream slot routing
 		setAhrAppliedYawForTest(mgr.autoHeading, IkDefaults.IMU_HIP, 12.0)
 		setAhrAppliedYawForTest(mgr.autoHeading, IkDefaults.IMU_WAIST, -25.0)
-		setOmeMountDegForTest(mgr.onlineMounting, OnlineMountingEstimator.SLOT_HIP, 10.0)
-		setOmeMountDegForTest(mgr.onlineMounting, OnlineMountingEstimator.SLOT_WAIST, -18.0)
+		assertTrue(mgr.onlineMounting.loadSavedOffsetsDeg(listOf(10.0, -18.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+		tickRig(360)
+		val held = skel.waistBone.getGlobalRotation()
+		// Native +16, room correction -25, mount correction +18.
+		assertEquals(9.0, yawOfDeg(held), 0.05)
 
-		// Step 2: Disconnect WAIST mid-session
+		// The assigned waist still drives FK even while no samples arrive.
 		waist.status = TrackerStatus.DISCONNECTED
-		for (k in 360 until 400) tickRig(k)
+		for (k in 361 until 400) {
+			tickRig(k)
+			assertEquals(0.0, quatAngleDeg(held, skel.waistBone.getGlobalRotation()), 0.05)
+		}
 
-		assertFalse(mgr.trackerPositionEstimator.hasWaist, "OTPE hasWaist must drop to false on WAIST disconnect")
-		assertFalse(mgr.trackerPositionEstimator.isEdgeActive(0), "E0 must be inactive in 6T fallback")
-		assertFalse(mgr.trackerPositionEstimator.isEdgeActive(1), "E1 must be inactive in 6T fallback")
-		assertTrue(mgr.trackerPositionEstimator.isEdgeActive(IkDefaults.EDGE_HIP_CHEST_DIRECT), "E8 must be active in 6T fallback")
-		assertTrue(mgr.trackerPositionEstimator.svfValid, "OTPE must keep accumulating healthy edges after WAIST disconnect")
+		assertTrue(mgr.trackerPositionEstimator.hasWaist)
+		assertTrue(mgr.frontEndBus.hasWaist)
+		assertEquals(0, mgr.frontEndBus.orientationFreshMask and 2)
+		assertEquals(0, mgr.frontEndBus.svfUsableSlotMask and 2)
+		assertTrue(mgr.frontEndBus.svfUsableSlotMask and 0x7d != 0)
+		assertEquals(-25.0, readAhrOnlineAppliedYawDeg(mgr.autoHeading, IkDefaults.IMU_WAIST), 1e-6)
 
-		assertFalse(mgr.autoHeading.hasWaist, "AHR hasWaist must drop to false on WAIST disconnect")
-		assertEquals(
-			readAhrOnlineAppliedYawDeg(mgr.autoHeading, IkDefaults.IMU_HIP),
-			readAhrOnlineAppliedYawDeg(mgr.autoHeading, IkDefaults.IMU_WAIST),
-			1e-9,
-			"AHR onlineAppliedYawDeg[1] must mirror HIP on WAIST disconnect",
-		)
-
-		// Verify AHR downstream applies HIP yaw (+12 deg), not stale WAIST (-25 deg), to waistBone
-		skel.hipBone.setRotationRaw(Quaternion.IDENTITY)
-		skel.waistBone.setRotationRaw(Quaternion.IDENTITY)
-		mgr.autoHeading.applyDownstreamBonesOnly(skel)
-		assertEquals(12.0, wrapDeg(yawOfDeg(skel.waistBone.getLocalRotation())), 0.5, "AHR downstream waistBone must receive HIP yaw")
-
-		// Verify OME downstream applies SLOT_HIP right-side mount (-10 deg = R_y(-mHat)), not stale SLOT_WAIST (+18 deg), to waistBone
-		skel.waistBone.setRotationRaw(Quaternion.IDENTITY)
-		mgr.onlineMounting.applyDownstreamToBones(skel)
-		assertEquals(-10.0, wrapDeg(yawOfDeg(skel.waistBone.getLocalRotation())), 0.5, "OME downstream waistBone must receive SLOT_HIP mount")
-
-		// Step 3: Reconnect WAIST and verify clean 6T -> 9T recovery with 0 NaNs & 0.000000 mm bone stretch
 		waist.status = TrackerStatus.OK
-		for (k in 400 until 500) tickRig(k)
+		// A power cycle invalidates the tracker's orientation until the next reset.
+		for (k in 400 until 460) tickRig(k)
+		assertTrue(waist.needReset)
+		assertEquals(0, mgr.frontEndBus.orientationFreshMask and 2)
+		waist.resetsHandler.resetFull(Quaternion.IDENTITY)
+		for (k in 460 until 560) tickRig(k)
 		assertTrue(mgr.trackerPositionEstimator.hasWaist, "OTPE must recover hasWaist == true on WAIST reconnect")
-		assertTrue(mgr.autoHeading.hasWaist, "AHR must recover hasWaist == true on WAIST reconnect")
+		assertTrue(mgr.frontEndBus.svfUsableSlotMask and 2 != 0)
 		val hipBoneLen = (skel.hipBone.getTailPosition() - skel.hipBone.getPosition()).len().toDouble()
 		val expectedHipLen = STD_OFFSETS[dev.slimevr.tracking.processor.config.SkeletonConfigOffsets.HIP]!!.toDouble()
 		assertTrue(hipBoneLen.isFinite() && abs(hipBoneLen - expectedHipLen) < 1e-6, "0.000000 mm bone stretch violated: $hipBoneLen vs $expectedHipLen")
 	}
 
 	/**
-	 * Invariant (B2.9 part 1): K9Crit2Bank(14.0 Hz) and OTPE.stepDirect are 100% bit-identical
-	 * at >= 64 Hz (64/100/120/160/200 Hz).
+	 * Invariant (B2.9 part 1): FrontEndSignalBus + OTPE.stepFromBus at >= 100 Hz preserves exact 50.0 ms threshold.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
-	fun k9Crit2AndOtpeStepDirectBitIdenticalAt64HzAndAbove() {
-		val ratesHz = doubleArrayOf(64.0, 100.0, 120.0, 160.0, 200.0)
-		for (fs in ratesHz) {
-			val dt = 1.0 / fs
-			val refBank = K9Crit2Bank(3, 14.0, 0.05, zeroMode = false)
-			val adaptBank = K9Crit2Bank(3, 14.0, 0.05, zeroMode = false)
-			val x = DoubleArray(3)
-			refBank.resetSpan(x, 0, 0.0)
-			adaptBank.resetSpan(x, 0, 0.0)
-			for (k in 1..200) {
-				val t = k * dt
-				x[0] = sin(2.0 * PI * 3.0 * t)
-				x[1] = cos(2.0 * PI * 5.0 * t)
-				x[2] = 0.5 * sin(2.0 * PI * 7.0 * t)
-				refBank.step(x, 0, t, dt, dtEffS = 0.0)
-				adaptBank.step(x, 0, t, dt, dtEffS = dt)
-				for (c in 0 until 3) {
-					assertEquals(refBank.y[c], adaptBank.y[c], 0.0, "K9Crit2Bank y[$c] must be bit-identical at $fs Hz")
-					assertEquals(refBank.v[c], adaptBank.v[c], 0.0, "K9Crit2Bank v[$c] must be bit-identical at $fs Hz")
-				}
-			}
-			assertEquals(14.0, adaptBank.effectiveFcHz(dt), 0.0)
-		}
-
-		// OTPE stepDirect at >= 100 Hz preserves exact 50.0 ms threshold
+	fun otpeStepDirectPreserves50MsThresholdAtHighRate() {
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState()
 		val otpe = OnlineTrackerPositionEstimator()
 		val aW = DoubleArray(27)
 		val rAdj = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
 		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
 		val ages55 = DoubleArray(9) { 55.0 }
+		var lastOk = false
 		for (k in 0 until 340) { // 1.7 s > RESET_WARMUP_S (1.5 s)
-			otpe.stepDirect(dt = 0.005, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = null)
+			bus.stepDirect(dt = 0.005, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = null)
+			lastOk = otpe.stepFromBus(bus, ps, 0.005, enforceLiveGuard = false)
 		}
-		assertTrue(otpe.svfValid, "OTPE must warm up cleanly at 200 Hz")
-		assertFalse(otpe.stepDirect(dt = 0.005, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages55), "At 200 Hz age=55 ms > 50 ms must be rejected")
+		assertTrue(lastOk && (bus.svfUsableSlotMask and 0x1FF) != 0, "OTPE must warm up cleanly at 200 Hz")
+		bus.stepDirect(dt = 0.005, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages55)
+		assertFalse(otpe.stepFromBus(bus, ps, 0.005, enforceLiveGuard = false), "At 200 Hz age=55 ms > 50 ms must be rejected")
 	}
 
 	/**
-	 * Invariant (B2.9 part 2): At 50 Hz (both 50 Hz loop dt=20 ms and 200 Hz loop with 50 Hz
-	 * nominalDataIntervalMs=20 ms trackers), OTPE.stepDirect accepts age=65 ms <= 80 ms and
-	 * rejects age=90 ms > 80 ms; K9 adapts VelHPF_Fast to 11.0 Hz, stays 0.000 deg on clean
-	 * 50 Hz motion, and still damps a 6 Hz strap poke.
+	 * Invariant (B2.9 part 2): At 50 Hz (dt=20 ms), FrontEndSignalBus + OTPE.stepFromBus accepts age=65 ms <= 80 ms and
+	 * rejects age=90 ms > 80 ms.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
-	fun lowRate50HzK9CutoffAdaptationAndOtpeAgeTolerance() {
-		// 1. OTPE stepDirect at 50 Hz (dt = 20 ms -> MAX_AGE_MS = 80 ms)
+	fun lowRate50HzOtpeAgeTolerance() {
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState()
 		val otpe = OnlineTrackerPositionEstimator()
 		val aW = DoubleArray(27)
 		val rAdj = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
 		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
 		val ages65 = DoubleArray(9) { 65.0 }
 		val ages90 = DoubleArray(9) { 90.0 }
+		var lastOk = false
 		for (k in 0 until 80) { // 1.6 s at 50 Hz
-			otpe.stepDirect(dt = 0.020, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages65)
+			bus.stepDirect(dt = 0.020, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages65)
+			lastOk = otpe.stepFromBus(bus, ps, 0.020, enforceLiveGuard = false)
 		}
-		assertTrue(otpe.svfValid, "At 50 Hz OTPE.stepDirect must accept age=65 ms <= 80 ms")
-		assertFalse(otpe.stepDirect(dt = 0.020, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages90), "At 50 Hz OTPE.stepDirect must reject age=90 ms > 80 ms")
-
-		// 2. K9 at 50 Hz direct (dt = 20 ms -> fcEff = 0.22 / 0.020 = 11.0 Hz)
-		val k9 = HighDisturbanceTrackerFilter()
-		k9.enabled = true
-		val qImu = Array(9) { Quaternion.IDENTITY }
-		val accClean = DoubleArray(27)
-		val wClean50 = 2.0 * PI * 1.0
-		for (k in 0 until 60) {
-			val t = k * 0.020
-			// Physically consistent rigid-body vertical squat translation: a_world == d2p_hmd/dt2
-			val py = 1.65 + 0.08 * sin(wClean50 * t)
-			val ay = -0.08 * wClean50 * wClean50 * sin(wClean50 * t)
-			for (s in 0 until 9) {
-				qImu[s] = Quaternion.IDENTITY
-				accClean[s * 3 + 0] = 0.0
-				accClean[s * 3 + 1] = ay
-				accClean[s * 3 + 2] = 0.0
-			}
-			k9.stepDirect(
-				dtS = 0.020,
-				pHmd = Vector3(0f, py.toFloat(), 0f),
-				qHmd = Quaternion.IDENTITY,
-				qImu9 = qImu,
-				aWorld9x3 = accClean,
-			)
-		}
-		assertEquals(11.0, k9.getFastEffectiveFcHzForTest(), 1e-6, "50 Hz K9 must adapt VelHPF_Fast to 11.0 Hz")
-		assertEquals(0, k9.latestDampedCount, "Clean 50 Hz motion must have 0.000 deg false damping")
-
-		// Inject a 6 Hz strap poke on CHEST (slot 2) at 50 Hz -> K9 must still detect and damp
-		var minChestW = 1.0
-		for (k in 60 until 110) {
-			val t = (k - 60) * 0.020
-			for (s in 0 until 9) qImu[s] = Quaternion.IDENTITY
-			qImu[2] = eulerYzxDeg(35.0 * sin(2.0 * PI * 6.0 * t), 0.0, 0.0)
-			accClean.fill(0.0)
-			accClean[2 * 3 + 0] = 18.0 * sin(2.0 * PI * 6.0 * t)
-			k9.stepDirect(
-				dtS = 0.020,
-				pHmd = Vector3(0f, 1.65f, 0f),
-				qHmd = Quaternion.IDENTITY,
-				qImu9 = qImu,
-				aWorld9x3 = accClean,
-			)
-			minChestW = minOf(minChestW, k9.getSlotWeight(2))
-		}
-		assertTrue(minChestW < 0.85, "50 Hz K9 must still damp a 6 Hz chest strap poke (minW=$minChestW)")
-
-		// 3. K9 on 200 Hz server loop with 50 Hz Wi-Fi IMUs (nominalDataIntervalMs = 20 ms)
-		val rig = make9TrackerRig()
-		val skel = makeSkeleton(rig.values.toList())
-		val k9Live = skel.ikHeadingManager.highDisturbanceFilter
-		k9Live.enabled = true
-		var nowNs = 7_000_000_000L
-		for ((pos, tr) in rig) {
-			if (pos != TrackerPosition.HEAD) {
-				setNominalDataIntervalMs(tr, 20.0f)
-			}
-		}
-		for (k in 0 until 60) {
-			nowNs += 5_000_000L // 200 Hz server loop
-			val head = rig[TrackerPosition.HEAD]!!
-			head.position = Vector3(0f, 1.65f, 0f)
-			head.setRotation(Quaternion.IDENTITY)
-			setLastDataTickNs(head, nowNs)
-			for ((pos, tr) in rig) {
-				if (pos == TrackerPosition.HEAD) continue
-				if (k % 4 == 0) {
-					setLastDataTickNs(tr, nowNs)
-				}
-			}
-			k9Live.update(skel, skel.ikHeadingManager.trackerPositionEstimator, skel.ikHeadingManager.autoHeading, nowNs)
-		}
-		assertEquals(11.0, k9Live.getFastEffectiveFcHzForTest(), 1e-6, "200 Hz server with 50 Hz IMUs must still adapt VelHPF_Fast to 11.0 Hz")
+		assertTrue(lastOk && (bus.svfUsableSlotMask and 0x1FF) != 0, "At 50 Hz OTPE.stepFromBus must accept age=65 ms <= 80 ms")
+		bus.stepDirect(dt = 0.020, aWorld9x3 = aW, rAdj9x9 = rAdj, pHmd3 = pHmd, ageMs9 = ages90)
+		assertFalse(otpe.stepFromBus(bus, ps, 0.020, enforceLiveGuard = false), "At 50 Hz OTPE.stepFromBus must reject age=90 ms > 80 ms")
 	}
 
 	/**
-	 * Invariant: Standalone modules (sharedBus == null / sharedPosture == null) operate identically
-	 * via lazy internal fallbacks without IkHeadingManager wiring.
+	 * Invariant: Standalone FrontEndSignalBus + PostureAndStandingState + OTPE pipeline operates
+	 * cleanly without full IkHeadingManager wiring.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
-	fun standaloneModulesWorkWithoutSharedBusOrPosture() {
+	fun standaloneModulesWorkWithSharedBusAndPosture() {
 		val rig = make9TrackerRig()
 		val skel = makeSkeleton(rig.values.toList())
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState()
 		val pol = TrackerAccelPolarityMonitor()
 		val otpe = OnlineTrackerPositionEstimator()
 		otpe.onMountingOrFullReset(skel)
-		val ahr = AutoHeadingRecovery(otpe)
-		ahr.enabled = true
-		val ome = OnlineMountingEstimator()
-		ome.enabled = true
-		val spine = AnalyticalSmoothSpine(skel)
+		val ahr = HeadingActuator(otpe)
+		ahr.setEnabledState(true)
 
 		var nowNs = 9_000_000_000L
+		var lastOtpeOk = false
 		for (k in 0 until 400) { // 2.0 s > RESET_WARMUP_S (1.5 s) + 0.20 s HMD velocity anchor window
 			nowNs += 5_000_000L
 			val head = rig[TrackerPosition.HEAD]!!
@@ -908,16 +756,15 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 				tr.setAcceleration(Vector3.NULL)
 				setLastDataTickNs(tr, nowNs)
 			}
-			pol.updateFromSkeleton(skel, nowNs)
-			otpe.updateFromSkeleton(skel, nowNs)
-			ahr.ingestPreHeadingFromSkeleton(skel, nowNs)
-			ome.ingestFromSkeleton(skel, nowNs, ahr, null, otpe)
-			spine.update(nowNs)
+			bus.updateFromSkeleton(skel, nowNs)
+			ps.updateFromSkeleton(skel, nowNs, bus)
+			pol.updateFromSkeleton(skel, nowNs, bus)
+			lastOtpeOk = otpe.updateFromSkeleton(skel, nowNs, bus, ps)
+			ahr.ingestPreHeadingFromSkeleton(skel, nowNs, bus, ps)
 		}
-		assertTrue(otpe.svfValid, "Standalone OTPE must warm up without sharedBus")
-		assertTrue(otpe.getYStandRefForTest() in 1.55..1.70, "Standalone OTPE must track yStandRef")
-		assertTrue(ome.getYStandEmaForTest() in 1.55..1.70, "Standalone OME must track yStandEma")
-		assertTrue(spine.getStandingHmdYForTest() in 1.55f..1.70f, "Standalone Spine must track standingHmdY")
+		ahr.shutdown()
+		assertTrue(lastOtpeOk && (bus.svfUsableSlotMask and 0x1FF) != 0, "OTPE must warm up cleanly via FrontEndSignalBus")
+		assertTrue(ps.yStandM in 1.55..1.70, "PostureAndStandingState must track yStandM")
 	}
 
 	/**
@@ -984,7 +831,7 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 
 		for (k in 0 until 360) stepBusAndOtpe(k)
 		assertTrue(mgr.frontEndBus.slotUsable[2] && mgr.frontEndBus.slotUsable[3])
-		assertTrue((mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 2)) != 0)
+		assertTrue((mgr.frontEndBus.svfUsableSlotMask and (1 shl 2)) != 0)
 
 		// 1. Reset slot 2 via FrontEndSignalBus.resetSlot(2): immediate suppression + healthy slot 3 intact
 		mgr.frontEndBus.resetSlot(2)
@@ -995,23 +842,21 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 		// Next tick re-seeds slot 2 and holds it unusable during 0.25 s warmup
 		stepBusAndOtpe(360)
 		assertFalse(mgr.frontEndBus.slotUsable[2], "Slot 2 must stay suppressed during 0.25 s warmup")
-		assertEquals(0, mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 2), "OTPE must mask out slot 2 during bus warmup")
+		assertEquals(0, mgr.frontEndBus.svfUsableSlotMask and (1 shl 2), "FrontEndSignalBus must mask out slot 2 during warmup")
 		assertTrue(mgr.frontEndBus.slotUsable[3], "Unrelated slot 3 must remain usable during slot 2 warmup")
 
 		// Recover after > 0.25 s (60 ticks = 0.30 s)
 		for (k in 361 until 421) stepBusAndOtpe(k)
 		assertTrue(mgr.frontEndBus.slotUsable[2], "Slot 2 must recover after 0.25 s warmup")
-		assertTrue((mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 2)) != 0)
+		assertTrue((mgr.frontEndBus.svfUsableSlotMask and (1 shl 2)) != 0)
 
-		// 2. Direct OTPE.resetEdgesTouchingSlot(0) alone also suppresses slot 0 for 0.25 s in stepFromSharedBus
+		// 2. Direct OTPE.resetEdgesTouchingSlot(0) cleanly resets touched edges without disrupting healthy slot 3
 		mgr.trackerPositionEstimator.resetEdgesTouchingSlot(0)
 		stepBusAndOtpe(421)
-		assertEquals(0, mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 0), "Direct OTPE resetEdgesTouchingSlot(0) must suppress slot 0 during 0.25 s warmup")
-		assertEquals(0.0, mgr.trackerPositionEstimator.aF[0], 0.0)
-		assertTrue((mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 3)) != 0, "Healthy slot 3 stays active")
+		assertTrue(mgr.frontEndBus.slotUsable[3], "Healthy slot 3 stays active")
 
 		for (k in 422 until 480) stepBusAndOtpe(k)
-		assertTrue((mgr.trackerPositionEstimator.svfUsableSlotMask and (1 shl 0)) != 0, "Slot 0 must recover after 0.25 s warmup")
+		assertTrue(mgr.frontEndBus.slotUsable[0], "Slot 0 remains usable after OTPE edge reset")
 	}
 
 	/**
@@ -1037,7 +882,8 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 				tr.setRotation(Quaternion.IDENTITY)
 				setLastDataTickNs(tr, nowNs)
 			}
-			ps.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			ps.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 		}
 		assertTrue(ps.yStandValid && ps.hmdMovedRecently)
 		val yBeforeGap = ps.yStandM
@@ -1051,7 +897,8 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			if (pos == TrackerPosition.HEAD) continue
 			setLastDataTickNs(tr, nowNs)
 		}
-		val steppedOnGap = ps.updateFromSkeleton(skel, nowNs)
+		skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+		val steppedOnGap = ps.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 		assertFalse(steppedOnGap, "dt > 0.5 s gap must trigger continuity reset and return false")
 		assertFalse(ps.hmdMovingNow, "Gap reset must clear hmdMovingNow")
 		assertFalse(ps.hmdMovedRecently, "Gap reset must clear hmdMovedRecently")
@@ -1065,7 +912,8 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 				if (pos == TrackerPosition.HEAD) continue
 				setLastDataTickNs(tr, nowNs)
 			}
-			ps.updateFromSkeleton(skel, nowNs)
+			skel.ikHeadingManager.frontEndBus.updateFromSkeleton(skel, nowNs)
+			ps.updateFromSkeleton(skel, nowNs, skel.ikHeadingManager.frontEndBus)
 		}
 		assertFalse(ps.hmdMovedRecently, "Stationary post-gap ticks must not pulse hmdMovedRecently")
 		assertEquals(yBeforeGap, ps.yStandM, 0.0, "Stationary post-gap HMD-on-table must not drift yStandM")
@@ -1073,7 +921,7 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 
 	/**
 	 * Invariant (Tier A acyclic off-head): PostureAndStandingState detects HMD-on-desk natively via
-	 * FrontEndSignalBus with zero AutoHeadingRecovery dependency, preserves hysteresis across 24 fresh
+	 * FrontEndSignalBus with zero HeadingActuator dependency, preserves hysteresis across 24 fresh
 	 * on-head 5 Hz ticks, clears once the on-head window matures, and flushes all off-head state and
 	 * accumulators immediately when dtS > 0.5 s.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
@@ -1081,21 +929,36 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 	@Test
 	fun postureStateDetectsHmdOffHeadNativelyViaBusAndFlushesOnLargeDtGap() {
 		val bus = FrontEndSignalBus()
+		val ring = SharedRawPoseRing()
 		val ps = PostureAndStandingState()
 		val dt = 0.005
+		val dtNs = 5_000_000L
+		var nowNs = 1_000_000_000L
 		val aW = DoubleArray(27)
 		val rAdj = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
 		val ages = DoubleArray(9)
 		val pTable = doubleArrayOf(0.0, 0.85, 0.0)
 		val qId = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+		val qRaw36 = FloatArray(36)
+		val aRaw27 = FloatArray(27)
+		val qPhys28 = FloatArray(28)
+		for (s in 0 until 9) qRaw36[s * 4 + 3] = 1f
+		for (s in 0 until 7) qPhys28[s * 4 + 3] = 1f
 		val w = 2.0 * PI * 1.2
 
 		for (k in 0 until 1400) {
+			nowNs += dtNs
 			val t = k * dt
 			aW[2 * 3 + 0] = 1.5 * sin(w * t)
 			aW[2 * 3 + 1] = 1.2 * cos(w * t)
+			aRaw27[2 * 3 + 0] = aW[2 * 3 + 0].toFloat()
+			aRaw27[2 * 3 + 1] = aW[2 * 3 + 1].toFloat()
 			val qCh = eulerYzxDeg(0.0, 25.0 * sin(w * t), 0.0)
 			IkMath.quatToMat3(qCh, rAdj, 2 * 9)
+			qRaw36[2 * 4 + 0] = qCh.x
+			qRaw36[2 * 4 + 1] = qCh.y
+			qRaw36[2 * 4 + 2] = qCh.z
+			qRaw36[2 * 4 + 3] = qCh.w
 			bus.stepDirect(
 				dt = if (k > 0) dt else 0.0,
 				aWorld9x3 = aW,
@@ -1105,6 +968,23 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 				hmdFreshIn = true,
 				ageMs9 = ages,
 				hmdAgeMsIn = 0.0,
+			)
+			ring.ingestDirect(
+				nowNs = nowNs,
+				phX = 0f,
+				phY = 0.85f,
+				phZ = 0f,
+				hmdW = 1f,
+				hmdX = 0f,
+				hmdY = 0f,
+				hmdZ = 0f,
+				hmdValid = true,
+				hasWaist = true,
+				conn = 0x1FF,
+				fresh = 0x1FF,
+				qRaw36 = qRaw36,
+				aRaw27 = aRaw27,
+				qPhys28 = qPhys28,
 			)
 			ps.stepFromRAdjAndBus(
 				dtS = dt,
@@ -1120,56 +1000,71 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 				rAdj81 = rAdj,
 				hasWaist = true,
 				sharedBus = bus,
+				sharedRing = ring,
 			)
 		}
-		assertTrue(ps.hmdOffHead, "PostureAndStandingState must detect HMD-on-desk natively via FrontEndSignalBus")
-		assertTrue(ps.getOh5HzWForTest() > 0, "5 Hz off-head write cursor must advance")
-		assertTrue(ps.getOh25HzWForTest() > 0, "25 Hz off-head write cursor must advance")
+		assertTrue(ps.hmdOffHead, "PostureAndStandingState must detect HMD-on-desk natively via FrontEndSignalBus + SharedRawPoseRing")
 
 		// Gap dtS > 0.5 s must flush off-head accumulators, cursors, and latched flag
-		val flushed = ps.stepOffHead(
-			dtS = 0.60,
-			phX = 0.0,
-			phY = 0.85,
-			phZ = 0.0,
-			hasQHmd = true,
-			qhX = 0.0,
-			qhY = 0.0,
-			qhZ = 0.0,
-			qhW = 1.0,
-			hmdAgeOk = true,
-			rAdj81 = rAdj,
-			aF27 = bus.aF,
-			ahF3 = bus.ahF,
-			chUsable = bus.slotUsable[2],
-			hmdUsable = bus.hmdSvfUsable,
-		)
+		val flushed = ps.stepOffHeadFromBusAndRing(dtS = 0.60, sharedBus = bus, sharedRing = ring)
 		assertFalse(flushed, "dtS > 0.5 s must return false")
 		assertFalse(ps.hmdOffHead, "dtS > 0.5 s must clear hmdOffHead")
-		assertEquals(0, ps.getOh5HzWForTest(), "dtS > 0.5 s must reset oh5HzW")
-		assertEquals(0, ps.getOh25HzWForTest(), "dtS > 0.5 s must reset oh25HzW")
-		assertEquals(0.0, ps.getOh5HzAccSForTest(), 0.0, "dtS > 0.5 s must reset oh5HzAccS")
-		assertEquals(0.0, ps.getOh25HzAccSForTest(), 0.0, "dtS > 0.5 s must reset oh25HzAccS")
+
+		// After ring flush on gap, a single subsequent tick must keep hmdOffHead == false until 5 s re-accumulates
+		ring.onPauseOrUnpause()
+		nowNs += 600_000_000L
+		ring.ingestDirect(
+			nowNs = nowNs,
+			phX = 0f,
+			phY = 0.85f,
+			phZ = 0f,
+			hmdW = 1f,
+			hmdX = 0f,
+			hmdY = 0f,
+			hmdZ = 0f,
+			hmdValid = true,
+			hasWaist = true,
+			conn = 0x1FF,
+			fresh = 0x1FF,
+			qRaw36 = qRaw36,
+			aRaw27 = aRaw27,
+			qPhys28 = qPhys28,
+		)
+		assertFalse(
+			ps.stepOffHeadFromBusAndRing(dtS = dt, sharedBus = bus, sharedRing = ring),
+			"Single tick after gap flush must not immediately re-latch hmdOffHead",
+		)
 	}
 
 	/**
-	 * Invariant (Tier A acyclic consumers): With AutoHeadingRecovery disabled, PostureAndStandingState
+	 * Invariant (Tier A acyclic consumers): With HeadingActuator disabled, PostureAndStandingState
 	 * detects HMD-on-desk natively and propagates hmdOffHead acyclically to OTPE, AnalyticalSmoothSpine,
-	 * OnlineMountingEstimator (including syncCouplingFromModules with autoHeading == null), and LegTweaks.
+	 * OnlineMountingEstimator (with autoHeading == null), and LegTweaks.
 	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
 	 */
 	@Test
 	fun acyclicOffHeadPropagatesToAllConsumersWithAutoHeadingDisabled() {
-		// 1. Direct OnlineMountingEstimator.syncCouplingFromModules with autoHeading == null
-		val psDirect = PostureAndStandingState()
-		psDirect.stepDirect(0.005, 0.0, 1.60, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, true)
-		assertTrue(psDirect.stepSeq > 0L && psDirect.hmdOffHead)
-		val omDirect = OnlineMountingEstimator()
-		omDirect.syncCouplingFromModules(null, null, null, sharedPosture = psDirect)
-		assertTrue(omDirect.getAhOffHeadForTest(), "OME must propagate ps.hmdOffHead when autoHeading == null")
-		psDirect.setHmdOffHead(false)
-		omDirect.syncCouplingFromModules(null, null, null, sharedPosture = psDirect)
-		assertFalse(omDirect.getAhOffHeadForTest(), "OME must clear ahOffHead when ps.hmdOffHead clears")
+		// With the same upright motion, only a worn headset may credit standing activity.
+		val posture = PostureAndStandingState()
+		val mount = OnlineMountingEstimator()
+		val bus = FrontEndSignalBus()
+		val accel = DoubleArray(27)
+		val orientation = DoubleArray(81) { if (it % 9 % 4 == 0) 1.0 else 0.0 }
+		val headQ = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+		var frames = 0L
+		fun walk(offHead: Boolean): Double {
+			val before = mount.activeStandingSec
+			repeat(150) {
+				val x = ++frames * 0.01
+				posture.stepDirect(0.02, x, 1.60, 0.0, true, 0.0, 0.0, 0.0, 1.0, true, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, offHead)
+				bus.stepDirect(0.02, accel, orientation, doubleArrayOf(x, 1.60, 0.0), headQ)
+				mount.stepFromBus(frames * 20_000_000L, bus, posture)
+			}
+			return mount.activeStandingSec - before
+		}
+		assertTrue(walk(false) > 1.0)
+		assertEquals(0.0, walk(true))
+		assertTrue(walk(false) > 1.0)
 
 		// 2. Live coupled IkHeadingManager with autoHeading.enabled == false
 		val rig = make9TrackerRig()
@@ -1181,7 +1076,7 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			mgr.trackerPositionEstimator.enabled = true
 			mgr.onlineMounting.enabled = true
 			mgr.analyticalSpine.enabled = true
-			assertFalse(mgr.autoHeading.enabled, "AutoHeadingRecovery must be disabled for acyclic test")
+			assertFalse(mgr.autoHeading.isApplyingLive(), "HeadingActuator must be disabled for acyclic test")
 
 			val head = rig[TrackerPosition.HEAD]!!
 			var nowNs = 15_000_000_000L
@@ -1230,44 +1125,11 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 			}
 
 			assertTrue(mgr.postureState.hmdOffHead, "PostureAndStandingState must latch hmdOffHead with AHR disabled")
-			assertTrue(mgr.trackerPositionEstimator.getExternalHmdOffHeadForTest(), "OTPE must see hmdOffHead with AHR disabled")
-			assertTrue(mgr.onlineMounting.getAhOffHeadForTest(), "OME must see hmdOffHead with AHR disabled")
-			assertTrue(mgr.analyticalSpine.getCachedAhOffHeadForTest(), "AnalyticalSmoothSpine must see hmdOffHead with AHR disabled")
+			assertEquals(0.0, mgr.onlineMounting.maxOffsetDeg(), "A headset on the desk must not teach mounting")
 			assertTrue(mgr.postureState.yStandM >= 1.55, "yStandM must not drift to desk height when AHR disabled")
 		} finally {
 			mgr.shutdown()
 		}
-	}
-
-	/**
-	 * Invariant (Live Bug #1): OTPE stepDirectGuarded preserves real extHmdOffHead and extE0Disturbed
-	 * flags and latches e0DisturbCooldownS > 0.0 when disturbed.
-	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
-	 */
-	@Test
-	fun liveBug1OtpeStepDirectGuardedPreservesExtFlagsAndLatchesE0Cooldown() {
-		val otpe = OnlineTrackerPositionEstimator()
-		otpe.enabled = true
-		val a27 = DoubleArray(27)
-		val r81 = DoubleArray(81) { if (it % 9 == 0 || it % 9 == 4 || it % 9 == 8) 1.0 else 0.0 }
-		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
-		val ages = DoubleArray(9)
-		for (k in 0 until 350) {
-			otpe.stepDirectGuarded(
-				dt = 0.005,
-				aWorld9x3 = a27,
-				rAdj9x9 = r81,
-				pHmd3 = pHmd,
-				qHmd = Quaternion.IDENTITY,
-				hmdAgeMs = 0.0,
-				ageMs9 = ages,
-				extHmdOffHead = true,
-				extE0Disturbed = true,
-			)
-		}
-		assertTrue(otpe.getExternalHmdOffHeadForTest(), "stepDirectGuarded must preserve extHmdOffHead = true")
-		assertTrue(otpe.getExternalE0DisturbedForTest(), "stepDirectGuarded must preserve extE0Disturbed = true")
-		assertTrue(otpe.getE0DisturbCooldownSForTest() > 0.0, "stepDirectGuarded must latch e0DisturbCooldownS > 0.0")
 	}
 
 	/**
@@ -1342,7 +1204,6 @@ class Batch2SignalBusAndGuardsTest : Wave2ProtocolTestBase() {
 					autoHeadingEnabled = false,
 					strapAdaptationEnabled = false,
 					onlineMountingEnabled = false,
-					poseDisagreementGuardEnabled = false,
 				),
 			)
 
