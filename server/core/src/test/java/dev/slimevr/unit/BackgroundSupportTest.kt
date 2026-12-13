@@ -402,10 +402,10 @@ class BackgroundSupportTest {
 	}
 
 	/**
-	 * Invariant: a cold (anchored == 0, twist == NaN) arm solve never calibrates history.twist
-	 * before weakTurn/mirage/guard.hold, keeps planeWeight == 0 across all bins during the cold
-	 * solve, leaves history.twist == NaN when rejected/held, and preserves the 8.0 deg Ch2
-	 * calibration sigma floor on anchored solves.
+	 * Invariant: a cold (anchored == 0, twist == NaN) arm solve rejected by weakTurn/mirage/guard.hold
+	 * rolls back calibration state so unverified twist never leaks into ArmPrior, while a valid
+	 * non-collinear cold solve with sigma <= 8.0 deg calibrates finite twist and engages plane(),
+	 * keeping the 8.0 deg Ch2 calibration sigma floor strictly intact.
 	 * Tier 1 (parallel-safe, 1 thread, single BgRef window < 6 MiB).
 	 */
 	@Test
@@ -504,7 +504,7 @@ class BackgroundSupportTest {
 		}
 
 		// Case 1: Cold weak turn (yaw = 5.5 deg, raw Ch1 sigma < 8 deg but same-sign slope -> weakTurn = true).
-		// Must keep planeWeight == 0 during the cold solve, reject via Schur guard, and leave twist NaN.
+		// Disjoint calibration excludes raised poses, weakTurn rejects the solve, and rollback keeps prior twist NaN.
 		val bgColdReject = BackgroundReferenceEstimator(startBackgroundWorker = false)
 		BackgroundSequence(BackgroundInput(left = false, offsets = offsets), bgColdReject).use { run ->
 			bgColdReject.setBoneOffsetsFromSkeleton(run.input.skeleton)
@@ -517,10 +517,12 @@ class BackgroundSupportTest {
 			val planes = sidePlaneWeights(arena.arms, 1)
 			assertTrue(planes.isNotEmpty() && planes.all { it == 0.0 })
 			assertTrue(arena.prior.arms[1].twist.isNaN())
+			assertEquals(0.0, arena.prior.arms[1].support)
+			assertFalse(arena.prior.arms[1].calibrationTime.isFinite())
 		}
 
-		// Case 2: Cold accepted rescue (yaw = 24 deg, non-collinear sigma <= 8 deg -> passes guards), followed
-		// by an anchored solve verifying Ch2 plane engages next solve and 8.0 deg floor stays intact.
+		// Case 2: Cold valid non-collinear rescue (yaw = 24 deg, raised sigma <= 8 deg -> calibrates twist
+		// and bridges Ch1 -> Ch2 plane), while keeping the 8.0 deg calibration sigma floor strictly intact.
 		val bgColdAccept = BackgroundReferenceEstimator(startBackgroundWorker = false)
 		BackgroundSequence(BackgroundInput(left = false, offsets = offsets), bgColdAccept).use { run ->
 			bgColdAccept.setBoneOffsetsFromSkeleton(run.input.skeleton)
@@ -530,19 +532,11 @@ class BackgroundSupportTest {
 			assertEquals(2, coldResult.armCtrlActiveMask and 2)
 			val arena = arenaOf(bgColdAccept)
 			val coldPlanes = sidePlaneWeights(arena.arms, 1)
-			assertTrue(coldPlanes.isNotEmpty() && coldPlanes.all { it == 0.0 })
+			assertTrue(coldPlanes.any { it > 0.0 })
 			assertTrue(arena.prior.arms[1].twist.isFinite())
 
-			// Anchored follow-up solve uses the calibrated twist (planes > 0) and enforces sigma <= 8.0 deg.
-			bgColdAccept.setAppliedArmState(0.0, coldResult.psiBgDeg[8], false, true)
-			feedBentAbductedArm(run, yawDeg = 24.0, varyAzimuth = true, frames = 400)
-			val anchoredResult = run.solve()
-			assertEquals(2, anchoredResult.armCtrlActiveMask and 2)
-			val anchoredPlanes = sidePlaneWeights(arena.arms, 1)
-			assertTrue(anchoredPlanes.any { it > 0.0 })
-
 			val probe = ArmBin().apply {
-				time = anchoredResult.tPubSec
+				time = coldResult.tPubSec
 				swap = false
 				local = 0.95
 				margin = 5.0

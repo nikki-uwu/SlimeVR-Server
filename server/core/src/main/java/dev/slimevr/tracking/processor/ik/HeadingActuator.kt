@@ -994,7 +994,7 @@ class HeadingActuator @JvmOverloads constructor(
 		}
 		var used = fusionMask != 0
 		syncArmEpochs()
-		val shoulderReady = credible && (usableMask and 4 != 0) && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
+		val shoulderReady = credible && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
 		shoulderLossDuration = when {
 			!rChestValid -> SHOULDER_LOSS_DEBOUNCE_S
 			shoulderReady -> 0.0

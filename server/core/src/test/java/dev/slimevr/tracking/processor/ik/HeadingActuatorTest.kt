@@ -1443,16 +1443,22 @@ class HeadingActuatorTest {
 	}
 
 	/**
-	 * Invariant: shoulder 0.25 s debounce (1) resumes cleanly after a 5 ms live chest RF flicker,
-	 * (2) permanently retires an already-accepted solveSeq after a 500 ms live chest RF timeout, and
-	 * (3) permanently retires an unaccepted solveSeq (coldStart(false)) after 500 ms of angular
-	 * disagreement or missing live chest RF without poisoning arm.evidence.
+	 * Invariant (065729 RF blip + arm-lifecycle):
+	 * (a) a 500 ms transient chest RF dropout (TIMED_OUT) strictly holds the arm during the
+	 *     dropout and resumes cleanly on reconnect within the same solveSeq;
+	 * (b) a 5 ms angular disagreement flicker (> 35 deg) holds and resumes within the same solveSeq;
+	 * (c) sustained 500 ms angular disagreement (> 35 deg) permanently retires an accepted solveSeq;
+	 * (d) sustained 500 ms pre-acceptance angular disagreement AND invalid background chest
+	 *     (!rChestValid) permanently retire solveSeq before initial acceptance (coldStart(false))
+	 *     without poisoning arm.evidence.
 	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
 	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
 	 */
 	@Test
-	fun testShoulderDebounceCountsLiveChestTimeoutAndRetiresUnacceptedSolveSeq() {
-		// Part 1 & 2: 5 ms live chest RF flicker resumes; 500 ms live chest RF timeout retires accepted solveSeq.
+	fun testShoulderDebouncePausesTransientChestRfDropoutAndRetiresUnacceptedDisagreement() {
+		// (a) 500 ms transient chest RF dropout holds strictly (0.0 deg slew) and resumes on reconnect (065729).
+		// (b) 5 ms angular disagreement flicker resumes cleanly.
+		// (c) Sustained 500 ms angular disagreement permanently retires accepted solveSeq.
 		val liveRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
 		try {
 			liveRig.seedConvergedStraps()
@@ -1460,36 +1466,57 @@ class HeadingActuatorTest {
 			liveRig.stepTicks(count = 500, dtS = 0.005)
 			liveRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
 			liveRig.stepTicks(count = 80, dtS = 0.005)
-			val beforeFlicker = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
-			assertTrue(beforeFlicker > 0.2, "R_UA should advance before RF flicker")
+			val beforeDropout = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(beforeDropout > 0.2, "R_UA should advance before chest RF dropout")
 
-			// 5 ms (1-tick) live chest RF flicker: holds on flicker tick, resumes on same solveSeq
-			// once the 0.40 s missing-gaze debounce clears.
-			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
-			liveRig.stepTicks(count = 1, dtS = 0.005)
-			assertEquals(beforeFlicker, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
-			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
-			liveRig.stepTicks(count = 160, dtS = 0.005)
-			val afterFlicker = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
-			assertTrue(afterFlicker > beforeFlicker + 0.1, "5 ms live chest flicker must resume cleanly")
-
-			// 500 ms (100 ticks >= 0.25 s) live chest RF timeout: permanently retires accepted solveSeq.
+			// (a) 500 ms chest RF dropout (TIMED_OUT): exact HOLD during dropout, clean resume on reconnect.
 			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
 			liveRig.stepTicks(count = 100, dtS = 0.005)
-			assertEquals(afterFlicker, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			assertEquals(
+				beforeDropout,
+				liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Transient 500 ms chest RF dropout must hold arm with 0.0 deg slew",
+			)
 			liveRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
 			liveRig.stepTicks(count = 160, dtS = 0.005)
+			val afterDropout = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(
+				afterDropout > beforeDropout + 0.1,
+				"Arm must resume on same solveSeq after transient 500 ms chest RF dropout ($beforeDropout -> $afterDropout)",
+			)
+
+			// (b) 5 ms angular disagreement flicker (> 35 deg): holds on flicker tick, resumes on same solveSeq.
+			val pub = liveRig.publication!!
+			val origChest = pub.psiBgDeg[IkDefaults.IMU_CHEST]
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = 40.0
+			liveRig.stepTicks(count = 1, dtS = 0.005)
+			assertEquals(afterDropout, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = origChest
+			liveRig.stepTicks(count = 80, dtS = 0.005)
+			val afterFlicker = liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(
+				afterFlicker > afterDropout + 0.1,
+				"5 ms angular disagreement flicker must resume cleanly ($afterDropout -> $afterFlicker)",
+			)
+
+			// (c) Sustained 500 ms angular disagreement (> 35 deg): permanently retires accepted solveSeq.
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = 40.0
+			liveRig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(afterFlicker, liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = origChest
+			liveRig.stepTicks(count = 100, dtS = 0.005)
 			assertEquals(
 				afterFlicker,
 				liveRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
 				1e-12,
-				"500 ms live chest RF timeout must retire accepted solveSeq permanently",
+				"Sustained 500 ms angular disagreement must permanently retire accepted solveSeq",
 			)
 		} finally {
 			liveRig.shutdown()
 		}
 
-		// Part 3a: 500 ms pre-acceptance angular disagreement retires unaccepted solveSeq permanently (coldStart(false)).
+		// (d1) Sustained 500 ms pre-acceptance angular disagreement retires solveSeq permanently (coldStart(false)).
 		val coldAngleRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
 		try {
 			coldAngleRig.seedConvergedStraps()
@@ -1526,36 +1553,43 @@ class HeadingActuatorTest {
 			coldAngleRig.shutdown()
 		}
 
-		// Part 3b: 500 ms pre-acceptance missing live chest RF retires unaccepted solveSeq permanently.
-		val coldRfRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		// (d2) Invalid background chest (!rChestValid) permanently retires unaccepted solveSeq immediately (coldStart(false)).
+		val invalidChestRig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
 		try {
-			coldRfRig.seedConvergedStraps()
-			coldRfRig.ampScale = 0.08
-			coldRfRig.stepTicks(count = 500, dtS = 0.005)
-			coldRfRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.TIMED_OUT
-			coldRfRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
-			coldRfRig.stepTicks(count = 100, dtS = 0.005) // 500 ms missing live chest RF
-			assertEquals(0.0, coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			invalidChestRig.seedConvergedStraps()
+			invalidChestRig.ampScale = 0.08
+			invalidChestRig.stepTicks(count = 500, dtS = 0.005)
+			invalidChestRig.publishSyntheticBg(
+				psiBodyDeg = DoubleArray(7),
+				obsBody = intArrayOf(2, 2, BackgroundReferenceEstimator.OBS_UNOBSERVABLE, 2, 2, 2, 2),
+				armMask = 2,
+				psiArmR = 18.0,
+			)
+			val retiredEvidence = invalidChestRig.publication!!.armEvidenceSec[1]
+			invalidChestRig.stepTicks(count = 1, dtS = 0.005) // Immediate !rChestValid retirement
+			assertEquals(0.0, invalidChestRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
 
-			// Live chest RF returns on same solveSeq: MUST stay permanently retired well past 0.40 s gaze debounce.
-			coldRfRig.bodyTrackers[IkDefaults.IMU_CHEST]!!.status = TrackerStatus.OK
-			coldRfRig.stepTicks(count = 160, dtS = 0.005)
+			// Even if chest observation fields later appear valid on the same solveSeq, it MUST stay retired.
+			invalidChestRig.publication!!.obsState[IkDefaults.IMU_CHEST] = BackgroundReferenceEstimator.OBS_OBSERVED
+			invalidChestRig.publication!!.sigmaBgDeg[IkDefaults.IMU_CHEST] = 2.0
+			invalidChestRig.stepTicks(count = 100, dtS = 0.005)
 			assertEquals(
 				0.0,
-				coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				invalidChestRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
 				1e-12,
-				"Pre-acceptance 500 ms missing live chest RF must permanently retire solveSeq",
+				"Invalid background chest (!rChestValid) must permanently retire unaccepted solveSeq",
 			)
 
-			// Fresh solveSeq activates cleanly.
-			coldRfRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
-			coldRfRig.stepTicks(count = 160, dtS = 0.005)
+			// Fresh solveSeq activates cleanly without poisoned evidence.
+			invalidChestRig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			invalidChestRig.publication!!.armEvidenceSec[1] = retiredEvidence
+			invalidChestRig.stepTicks(count = 80, dtS = 0.005)
 			assertTrue(
-				coldRfRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > 0.2,
-				"Fresh solveSeq after pre-acceptance RF retirement must accept cleanly",
+				invalidChestRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) > 0.2,
+				"Fresh solveSeq after !rChestValid retirement must accept cleanly",
 			)
 		} finally {
-			coldRfRig.shutdown()
+			invalidChestRig.shutdown()
 		}
 	}
 }

@@ -1158,6 +1158,12 @@ internal class BackgroundArms(val w: BgWindow) {
 				)
 	}
 
+	private fun restoreCalibration(history: ArmPrior, twist: Double, support: Double, time: Double) {
+		history.twist = twist
+		history.support = support
+		history.calibrationTime = time
+	}
+
 	private fun solveSide() {
 		val history = w.next.arms[side]
 		val radius = resolveGrip()
@@ -1171,14 +1177,21 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (bins[m].swap) swaps++
 		}
 		if (swaps > 0 && swaps >= ranges) return
+		val prevTwist = history.twist
+		val prevSupport = history.support
+		val prevCalTime = history.calibrationTime
 		val cold = w.anchored and (1 shl side) == 0
-		val planeTwist = history.twist
 		val inferred = pure != null || ranges >= 2
 		pureOut.gauge = -1
 		fusedOut.gauge = -1
 		if (inferred) {
 			heading.infer(bins, size, side, pure, pureOut)
-			if (!cold && ranges > 0) calibrate(history, false)
+			if (ranges > 0) {
+				// A tight global distance fit can result from opposing shoulder shifts.
+				// Do not use this unresolved first fit to train the plane that checks it.
+				if (cold) leverage()
+				if (!cold || !mirage()) calibrate(history, cold && weakTurn())
+			}
 		}
 		var active = 0
 		var planes = 0
@@ -1188,14 +1201,17 @@ internal class BackgroundArms(val w: BgWindow) {
 		swaps = 0
 		for (m in 0 until size) {
 			val b = bins[m]
-			if (planeTwist.isFinite()) plane(m, planeTwist)
+			if (history.twist.isFinite()) plane(m, history.twist)
 			if (b.swap) swaps++
 			if (b.weight > 0.0) active++
 			if (b.planeWeight > 0.0) planes++
 			if (b.span == w.spans - 1 && (pub < 0 || abs(b.time - r.tPubSec) < abs(bins[pub].time - r.tPubSec))) pub = m
 			newest = max(newest, b.source)
 		}
-		if (pub < 0 || (swaps > 0 && swaps >= active) || (active == 0 && prior == null)) return
+		if (pub < 0 || (swaps > 0 && swaps >= active) || (active == 0 && prior == null)) {
+			if (cold && !prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
+			return
+		}
 		val same = if (pure == null || prior == null) pure === prior else pure.same(prior)
 		if (inferred && planes == 0 && same) {
 			fusedOut.copyFrom(pureOut)
@@ -1206,7 +1222,10 @@ internal class BackgroundArms(val w: BgWindow) {
 		val accepted = accept(nearest, prior, active, swaps, planes)
 		if (pureOut.gauge >= 0) history.distance.copyFrom(pureOut)
 		if (fusedOut.gauge >= 0) history.combined.copyFrom(fusedOut)
-		if (!accepted || newest <= history.lastEvidence) return
+		if (!accepted || newest <= history.lastEvidence) {
+			if (cold && !prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
+			return
+		}
 
 		val angle = candidate(r.tPubSec)
 		val bit = 1 shl side
@@ -1215,11 +1234,9 @@ internal class BackgroundArms(val w: BgWindow) {
 			!possible &&
 			guard.hold(bins, size, w.applied[side] * DEG_TO_RAD, angle, nearest.sigma)
 		) {
+			if (!prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
 			r.armGuardHeldMask = r.armGuardHeldMask or bit
 			return
-		}
-		if (cold && !planeTwist.isFinite() && inferred && ranges > 0 && !mirage()) {
-			calibrate(history, weakTurn())
 		}
 		val k = side + 7
 		history.lastEvidence = newest
