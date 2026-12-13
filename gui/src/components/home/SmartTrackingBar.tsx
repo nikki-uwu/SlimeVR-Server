@@ -112,6 +112,12 @@ export function SmartTrackingBar() {
     guiConfig?.feedbackSoundVolume,
   ]);
 
+  const isMountingActive =
+    !!status?.mounting && status.mounting.state !== 'IDLE';
+  useEffect(() => {
+    if (isMountingActive) setDismissedMountSummary(null);
+  }, [isMountingActive]);
+
   if (!available || !status) return null;
 
   const {

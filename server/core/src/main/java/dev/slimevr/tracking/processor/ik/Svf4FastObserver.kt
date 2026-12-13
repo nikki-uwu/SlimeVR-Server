@@ -33,16 +33,28 @@ internal class Svf4FastObserver {
 		private const val NECK_BITS = 0x204
 		private const val CHEST = 2
 		private const val MIN_ROOM_INFO = MIN_EDGE_INFO * 0.5
+		private const val MIN_TORSO_INFO = MIN_EDGE_INFO * 0.75
 		private const val FULL_EDGE_INFO = MIN_EDGE_INFO + 101.25
+		private const val TORSO_INFO_SCALE = 1.45
+		private const val TORSO_KNEE_GAIN = (MIN_EDGE_INFO * TORSO_INFO_SCALE - MIN_EDGE_INFO) / (FULL_EDGE_INFO - MIN_EDGE_INFO)
 		private const val SETTLE_NS = (OnlineTrackerPositionEstimator.RESET_WARMUP_S * 1e9).toLong()
 
-		// A resolved joint can use partial neck translation. Ramp local authority
-		// continuously from 0 at MIN_EDGE_INFO and limit by the weakest absolute link.
+		// A resolved joint can use partial neck translation. Keep torso slots
+		// continuous across MIN_EDGE_INFO by ramping 0 -> C5(180) over [135, 180]
+		// while matching the full-strength curve above 180 and capping by the
+		// weakest absolute link.
 		internal fun nodeGain(slot: Int, local: Double, roomInfo: Double, strap: Double): Double {
-			if (!(local > MIN_EDGE_INFO) || !local.isFinite() || !(strap > 0.0) || !strap.isFinite()) return 0.0
+			if (!local.isFinite() || !(strap > 0.0) || !strap.isFinite()) return 0.0
+			val torso = slot == 0 || slot == CHEST
+			val minLocal = if (torso) MIN_TORSO_INFO else MIN_EDGE_INFO
+			if (!(local > minLocal)) return 0.0
 			val info = min(roomInfo, local)
-			val infoScale = if (slot == 0 || slot == CHEST) 1.45 else 1.0
-			val localGain = ((local - MIN_EDGE_INFO) * infoScale / (FULL_EDGE_INFO - MIN_EDGE_INFO)).coerceIn(0.0, 1.0)
+			val infoScale = if (torso) TORSO_INFO_SCALE else 1.0
+			val localGain = if (torso && local < MIN_EDGE_INFO) {
+				TORSO_KNEE_GAIN * ramp(MIN_TORSO_INFO, MIN_EDGE_INFO, local)
+			} else {
+				((local * infoScale - MIN_EDGE_INFO) / (FULL_EDGE_INFO - MIN_EDGE_INFO)).coerceIn(0.0, 1.0)
+			}
 			val absoluteCap = ramp(MIN_ROOM_INFO, FULL_EDGE_INFO / infoScale, info)
 			return strap * min(localGain, absoluteCap)
 		}

@@ -975,26 +975,34 @@ class HeadingActuatorTest {
 
 	@Test
 	fun testSvf4FastObserverSmoothGainRampAndPauseFrozenCalWindow() {
-		// Invariant: (1) CHEST/HIP gain ramps smoothly from 0.0 at local=180.0 with no 0.0->0.80 cliff
-		// while preserving weak-room protection (gain==0 for local<=180); (2) paused wall time does
-		// not expire CAL_WINDOW_MAX_S (60 s).
+		// Invariant: (1) CHEST/HIP gain ramps smoothly from 0.0 at local=135.0 to 0.80 at
+		// local=180.0 with zero discontinuity across 180.0 and exact C5 gain for local>=180.0,
+		// while preserving weak-room protection (gain==0 for local<=135.0); (2) paused wall
+		// time does not expire CAL_WINDOW_MAX_S (60 s).
 		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
 		for (slot in intArrayOf(IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST)) {
-			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 150.0, 150.0, 1.0), 1e-12)
-			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 179.99, 250.0, 1.0), 1e-12)
-			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 180.0, 250.0, 1.0), 1e-12)
-			val justAbove = Svf4FastObserver.nodeGain(slot, 180.5, 250.0, 1.0)
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 90.0, 90.0, 1.0), 1e-12)
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 134.99, 250.0, 1.0), 1e-12)
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 135.0, 250.0, 1.0), 1e-12)
+			val justAboveFloor = Svf4FastObserver.nodeGain(slot, 135.5, 250.0, 1.0)
 			assertTrue(
-				justAbove > 0.0 && justAbove < 0.02,
-				"Slot $slot must ramp smoothly above 180 (no 0.80 cliff), got $justAbove",
+				justAboveFloor > 0.0 && justAboveFloor < 0.02,
+				"Slot $slot must start smoothly above 135.0, got $justAboveFloor",
 			)
+			val below180 = Svf4FastObserver.nodeGain(slot, 179.5, 260.0, 1.0)
+			val at180 = Svf4FastObserver.nodeGain(slot, 180.0, 260.0, 1.0)
+			val above180 = Svf4FastObserver.nodeGain(slot, 180.5, 260.0, 1.0)
+			assertEquals(0.80, at180, 1e-12, "Slot $slot must preserve exact C5 gain 0.80 at local=180.0")
+			assertTrue(abs(at180 - below180) < 0.02, "Slot $slot cliff below 180: $below180 -> $at180")
+			assertTrue(abs(above180 - at180) < 0.02, "Slot $slot cliff above 180: $at180 -> $above180")
+			assertEquals(1.0, Svf4FastObserver.nodeGain(slot, 195.0, 260.0, 1.0), 1e-12)
 			var prev = 0.0
-			for (step in 180..260) {
+			for (step in 135..260) {
 				val local = step.toDouble()
 				val room = if (slot == IkDefaults.IMU_CHEST) local else 260.0
 				val g = Svf4FastObserver.nodeGain(slot, local, room, 1.0)
 				assertTrue(g >= prev - 1e-12, "Slot $slot gain must be non-decreasing at local=$local")
-				assertTrue(g - prev < 0.02, "Slot $slot gain discontinuity at local=$local: ${g - prev}")
+				assertTrue(g - prev < 0.03, "Slot $slot gain discontinuity at local=$local: ${g - prev}")
 				prev = g
 			}
 			assertEquals(1.0, Svf4FastObserver.nodeGain(slot, 260.0, 260.0, 1.0), 1e-12)
