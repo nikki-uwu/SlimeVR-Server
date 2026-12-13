@@ -110,6 +110,7 @@ internal object UnifiedCalibrationSolver {
 	// - Arm slots (when enabled on >= 60 s Auto-Mount captures) allow up to 15 deg/min + 3 deg floor.
 	const val DRIFT_BOUND_RAD = 1.2
 	const val SHORT_CAPTURE_ARM_DRIFT_MIN_SEC = 60.0
+	const val SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG = 720.0
 	const val DRIFT_BODY_FLOOR_DEG = 5.0
 	const val DRIFT_BODY_MAX_RATE_DPM = 45.0
 	const val DRIFT_ARM_FLOOR_DEG = 3.0
@@ -150,6 +151,7 @@ internal object UnifiedCalibrationSolver {
 		val result: SolveResult,
 		val fitReport: StrapPriorFitReport,
 		val hasSpliceBreaks: Boolean,
+		val torsoYawTravelDeg: Double = 0.0,
 	)
 
 	fun isCustomCalibratedShouldersWidth(
@@ -307,6 +309,7 @@ internal object UnifiedCalibrationSolver {
 		val rawSlotForCanonical: IntArray = IntArray(MAX_BODY_SLOTS) { it },
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
+		val torsoYawTravelDeg: Double = 0.0,
 	)
 
 	/**
@@ -1046,6 +1049,7 @@ internal object UnifiedCalibrationSolver {
 			val tEndSec = proc.tSec[proc.n - 1]
 			val spliceBreakTimes = proc.spliceBreakTimes.copyOf()
 			val hasSpliceBreaks = spliceBreakTimes.isNotEmpty()
+			val torsoYawTravelDeg = computeTorsoYawTravelDeg(proc)
 			proc.release()
 			proc = null
 
@@ -1088,6 +1092,7 @@ internal object UnifiedCalibrationSolver {
 				coresets = coresets,
 				s1Init = s1Init,
 				config = config,
+				torsoYawTravelDeg = torsoYawTravelDeg,
 			)
 			val mapOut = mapBundle.mapOut
 
@@ -1208,6 +1213,7 @@ internal object UnifiedCalibrationSolver {
 				rawSlotForCanonical = rawSlotForCanonical,
 				accelPolarityFaultMask = postFaultMask,
 				accelPolarityEvaluatedMask = postEvaluatedMask,
+				torsoYawTravelDeg = torsoYawTravelDeg,
 			)
 			val fitReport = if (computeFitReport) {
 				evaluateStrapPriorFitReport(
@@ -1233,6 +1239,7 @@ internal object UnifiedCalibrationSolver {
 				result = solveRes,
 				fitReport = fitReport,
 				hasSpliceBreaks = hasSpliceBreaks,
+				torsoYawTravelDeg = torsoYawTravelDeg,
 			)
 		} finally {
 			proc?.release()

@@ -1771,7 +1771,9 @@ internal fun UnifiedCalibrationSolver.runWristIrlsGn(
 	}
 	val rmsInCm = if (inCnt > 0) sqrt(errSqIn / inCnt) else sqrt(errSqAll / max(1, mObs))
 	val svOkCond = if (sv1 >= 12.0 && cond <= 12.0) cond else (1000.0 + cond)
-	val reqBent = max(if (nG >= 2) 8 else 6, ceil(0.10 * mObs).toInt())
+	val floorBent = if (nG >= 2) 8 else 6
+	val capBent = if (nG >= 2) 12 else 6
+	val reqBent = min(capBent, max(floorBent, ceil(0.10 * mObs).toInt()))
 	return WristCand(lua, lla, rmsInCm, svOkCond, bentCount >= reqBent, pwPerArm, phiPerArm)
 }
 

@@ -429,7 +429,13 @@ internal class MapSolveContext(
 	val bArms: Array<DoubleArray> = Array(activeArms.size) { DoubleArray(0) }
 	val sqrtWArms: Array<DoubleArray> = Array(activeArms.size) { idx ->
 		val ad = activeArms[idx]
-		DoubleArray(ad.m) { m -> sqrt(ad.w[m]) }
+		DoubleArray(ad.m) { m ->
+			val cosCh = ad.rtCh[m * 9 + 4].coerceIn(-1.0, 1.0)
+			val chTiltDeg = acos(cosCh) * IkDefaults.RAD_TO_DEG
+			val uSq = ((chTiltDeg - 30.0) / 30.0).coerceIn(0.0, 1.0)
+			val wSq = 1.0 - 0.80 * (uSq * uSq * (3.0 - 2.0 * uSq))
+			sqrt(ad.w[m] * wSq)
+		}
 	}
 	val invSigArmDist: DoubleArray = DoubleArray(activeArms.size)
 	val invSigArmOrth: DoubleArray = DoubleArray(activeArms.size)
@@ -566,6 +572,7 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 	stand: StandAnchorResult,
 	coresets: ChainCoresets,
 	config: SolveConfig,
+	torsoYawTravelDeg: Double = 0.0,
 ): StateLayout {
 	val k = activeSlots.size
 	val slotPos = IntArray(MAX_BODY_SLOTS) { -1 }
@@ -621,9 +628,11 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 		}
 	}
 	val driftSlotIndex = IntArray(k) { -1 }
+	val travOk = if (torsoYawTravelDeg.isFinite()) torsoYawTravelDeg else 0.0
 	val suppressShortArmDrift = config.fixedBoneLengths &&
 		spliceBreakTimes.isEmpty() &&
-		durSec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC
+		durSec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC &&
+		travOk < SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG
 	var nDriftSlots = 0
 	for (i in 0 until k) {
 		val sl = activeSlots[i]
@@ -632,7 +641,9 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 		driftSlotIndex[i] = nDriftSlots++
 	}
 
-	val hasAnyArm = slotPos[SLOT_CHEST] >= 0 && coresets.arms.any { slotPos[it.slot] >= 0 && it.m > 0 }
+	val hasAnyArm = !config.fixedBoneLengths &&
+		slotPos[SLOT_CHEST] >= 0 &&
+		coresets.arms.any { slotPos[it.slot] >= 0 && it.m > 0 }
 
 	return StateLayout(
 		activeSlots = activeSlots,
@@ -1062,6 +1073,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	coresets: ChainCoresets,
 	s1Init: S1InitResult,
 	config: SolveConfig,
+	torsoYawTravelDeg: Double = 0.0,
 ): MapSolveContext {
 	val layout = buildMapStateLayout(
 		activeSlots = activeSlots,
@@ -1075,6 +1087,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		stand = stand,
 		coresets = coresets,
 		config = config,
+		torsoYawTravelDeg = torsoYawTravelDeg,
 	)
 	val slotPos = layout.slotPos
 	val k = layout.k

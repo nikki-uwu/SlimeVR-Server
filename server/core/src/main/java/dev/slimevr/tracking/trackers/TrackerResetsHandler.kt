@@ -876,14 +876,36 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		lastResetQuaternion = oldRot
 
 		val yawFixOld = yawFix
+		val preYawRot = computePreYawRot(tracker.getRawRotation() * mountingOrientation)
 		val extraOff = if (extraYawOffsetRad.isFinite()) extraYawOffsetRad else 0f
-		val yrOff = yawResetOffsetRad + extraOff
+		val baseOff = if (yawResetOffsetRad.isFinite()) yawResetOffsetRad else 0f
+		var effBaseOff = 0f
+		if (abs(baseOff) > 1e-6f) {
+			val prw = preYawRot.w.toDouble()
+			val prx = preYawRot.x.toDouble()
+			val pry = preYawRot.y.toDouble()
+			val prz = preYawRot.z.toDouble()
+			val lenSq = prw * prw + prx * prx + pry * pry + prz * prz
+			val armUpY = if (lenSq.isFinite() && lenSq > 1e-12) {
+				1.0 - 2.0 * (prx * prx + prz * prz) / lenSq
+			} else {
+				1.0
+			}
+			val u = (armUpY - 0.50) / 0.35
+			val wUp = when {
+				u <= 0.0 -> 0.0
+				u >= 1.0 -> 1.0
+				else -> u * u * (3.0 - 2.0 * u)
+			}
+			effBaseOff = (baseOff.toDouble() * wUp).toFloat()
+		}
+		val yrOff = effBaseOff + extraOff
 		val effRef = if (yrOff.isFinite() && abs(yrOff) > 1e-6f) {
 			reference * EulerAngles(EulerOrder.YZX, 0f, yrOff, 0f).toQuaternion()
 		} else {
 			reference
 		}
-		yawFix = fixYaw(tracker.getRawRotation() * mountingOrientation, effRef)
+		yawFix = fixYawFromPreYaw(preYawRot, effRef)
 		tracker.yawResetSmoothing.reset()
 
 		makeIdentityAdjustmentQuatsYaw()
@@ -1079,13 +1101,18 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 	private fun fixAttachment(sensorRotation: Quaternion): Quaternion = (gyroFix * sensorRotation).inv()
 
-	private fun fixYaw(sensorRotation: Quaternion, reference: Quaternion): Quaternion {
+	private fun computePreYawRot(sensorRotation: Quaternion): Quaternion {
 		var rot = gyroFix * sensorRotation
 		rot *= attachmentFix
-		rot = mountRotFix.inv() * (rot * mountRotFix)
-		rot = getYawQuaternion(rot)
+		return mountRotFix.inv() * (rot * mountRotFix)
+	}
+
+	private fun fixYawFromPreYaw(preYawRot: Quaternion, reference: Quaternion): Quaternion {
+		val rot = getYawQuaternion(preYawRot)
 		return rot.inv() * reference.project(Vector3.POS_Y).unit()
 	}
+
+	private fun fixYaw(sensorRotation: Quaternion, reference: Quaternion): Quaternion = fixYawFromPreYaw(computePreYawRot(sensorRotation), reference)
 
 	private fun yzxSinZ(rot: Quaternion): Float {
 		val lenSq = rot.lenSq()
