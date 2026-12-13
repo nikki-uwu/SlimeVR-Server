@@ -913,6 +913,21 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			)
 		}
 
+		val tRing2 = tRing1 + 20_000_000L
+		head.stampSyntheticReceiptNs(tRing2, tRing2)
+		chest.setAcceleration(Vector3(0.9f, -0.3f, 0.5f))
+		chest.stampSyntheticReceiptNs(tRing1, tRing2)
+		assertTrue(ring.ingestFromSkeleton(skel, tRing2))
+		val rIdx2 = ring.ringIdx(ring.totalWritten - 1L)
+		assertNotEquals(0, ring.connMask[rIdx2] and chestBit, "SharedRawPoseRing must retain connMask on accel recovery")
+		assertNotEquals(0, ring.freshMask[rIdx2] and chestBit, "SharedRawPoseRing must retain freshMask on accel recovery")
+		for (j in 0..2) {
+			assertTrue(
+				ring.aRaw[rIdx2 * 27 + chestSlot * 3 + j].isFinite(),
+				"SharedRawPoseRing must resume finite aRaw[$j] on accel recovery",
+			)
+		}
+
 		// (d) Concurrent rotation-only JMM stress: accelReceiptTickNs() must never observe fresh lastDataTickNs
 		val stressTr = makePhysicalImu(id = 48, pos = TrackerPosition.CHEST).apply {
 			setRotation(qA)
@@ -969,15 +984,28 @@ class Wave2DropInsAndProtocolP0Test : Wave2ProtocolTestBase() {
 			"rot-only-receipt-reader",
 		)
 
-		writer.start()
-		reader.start()
-		startLatch.countDown()
-		writer.join(5_000L)
-		reader.join(5_000L)
-		assertFalse(writer.isAlive, "Rotation writer thread must terminate cleanly")
-		assertFalse(reader.isAlive, "Receipt reader thread must terminate cleanly")
-		assertNull(failure.get(), failure.get() ?: "Concurrent accelReceiptTickNs() JMM stress must have 0 failures")
-		assertTrue(totalReads.get() >= 10_000, "Stress test must verify >= 10000 concurrent receipt reads")
+		try {
+			writer.start()
+			reader.start()
+			startLatch.countDown()
+			writer.join(5_000L)
+			reader.join(5_000L)
+			assertFalse(writer.isAlive, "Rotation writer thread must terminate cleanly")
+			assertFalse(reader.isAlive, "Receipt reader thread must terminate cleanly")
+			assertNull(failure.get(), failure.get() ?: "Concurrent accelReceiptTickNs() JMM stress must have 0 failures")
+			assertTrue(totalReads.get() >= 10_000, "Stress test must verify >= 10000 concurrent receipt reads")
+		} finally {
+			done.set(true)
+			startLatch.countDown()
+			if (writer.isAlive) {
+				writer.interrupt()
+				writer.join(1_000L)
+			}
+			if (reader.isAlive) {
+				reader.interrupt()
+				reader.join(1_000L)
+			}
+		}
 
 		// (e) Legacy reflection synthetic-clock backward compatibility
 		val legacyWithDataTick = makePhysicalImu(id = 49, pos = TrackerPosition.HIP)

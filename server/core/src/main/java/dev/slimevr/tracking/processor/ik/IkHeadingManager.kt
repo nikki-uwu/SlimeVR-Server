@@ -478,11 +478,6 @@ class IkHeadingManager(
 		}
 	}
 
-	private fun forEachLiveTracker(action: (Tracker) -> Unit) {
-		skeleton.humanPoseManager.server?.allTrackers?.forEach(action)
-		fillBodyTrackersScratch().forEach(action)
-	}
-
 	private fun resetAllKnownTrackersAccelPolarity(
 		restoreStayAligned: Boolean,
 		hideStayAligned: Boolean = false,

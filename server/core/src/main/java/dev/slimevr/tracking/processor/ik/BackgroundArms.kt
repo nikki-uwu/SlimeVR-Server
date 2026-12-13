@@ -1125,6 +1125,8 @@ internal class BackgroundArms(val w: BgWindow) {
 
 	private fun accept(pub: ArmBin, prior: ArmDistribution?, active: Int, swapped: Int, plane: Int): Boolean {
 		val standard = (active >= 2 || prior != null) && pub.standard()
+		// After calibrate(history, cold && weakTurn()), any plane != 0 on a cold weakTurn comes strictly
+		// from disjoint lower-tilt (< MIN_RANGE_TILT) bent-elbow poses excluded from Ch1.
 		if (plane != 0) return standard
 		var rescue = swapped * 4 < active && active >= 4
 		if (rescue) {
@@ -1162,6 +1164,15 @@ internal class BackgroundArms(val w: BgWindow) {
 		history.twist = twist
 		history.support = support
 		history.calibrationTime = time
+	}
+
+	private fun rollbackColdCalibration(history: ArmPrior, twist: Double, support: Double, time: Double, planes: Int) {
+		restoreCalibration(history, twist, support, time)
+		if (planes > 0) {
+			if (pureOut.gauge >= 0) history.combined.copyFrom(pureOut) else history.combined.gauge = -1
+		} else if (fusedOut.gauge >= 0) {
+			history.combined.copyFrom(fusedOut)
+		}
 	}
 
 	private fun solveSide() {
@@ -1221,9 +1232,12 @@ internal class BackgroundArms(val w: BgWindow) {
 		val nearest = bins[pub]
 		val accepted = accept(nearest, prior, active, swaps, planes)
 		if (pureOut.gauge >= 0) history.distance.copyFrom(pureOut)
-		if (fusedOut.gauge >= 0) history.combined.copyFrom(fusedOut)
 		if (!accepted || newest <= history.lastEvidence) {
-			if (cold && !prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
+			if (cold && !prevTwist.isFinite()) {
+				rollbackColdCalibration(history, prevTwist, prevSupport, prevCalTime, planes)
+			} else if (fusedOut.gauge >= 0) {
+				history.combined.copyFrom(fusedOut)
+			}
 			return
 		}
 
@@ -1234,10 +1248,15 @@ internal class BackgroundArms(val w: BgWindow) {
 			!possible &&
 			guard.hold(bins, size, w.applied[side] * DEG_TO_RAD, angle, nearest.sigma)
 		) {
-			if (!prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
+			if (!prevTwist.isFinite()) {
+				rollbackColdCalibration(history, prevTwist, prevSupport, prevCalTime, planes)
+			} else if (fusedOut.gauge >= 0) {
+				history.combined.copyFrom(fusedOut)
+			}
 			r.armGuardHeldMask = r.armGuardHeldMask or bit
 			return
 		}
+		if (fusedOut.gauge >= 0) history.combined.copyFrom(fusedOut)
 		val k = side + 7
 		history.lastEvidence = newest
 		updateGrip(history, radius)

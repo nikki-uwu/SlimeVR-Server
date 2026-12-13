@@ -544,6 +544,218 @@ class ElbowMountAndLyingResetTest {
 		assertFalse(resShallow.armsSolved, "Shallow-bend-only (<=50 deg) must reject armsSolved")
 	}
 
+	private fun makeArmBentCtx(
+		nLeft: Int,
+		nRight: Int,
+		bentLeft: Int,
+		bentRight: Int,
+	): Pair<MapSolveContext, DoubleArray> {
+		val active = intArrayOf(
+			UnifiedCalibrationSolver.SLOT_HIP,
+			UnifiedCalibrationSolver.SLOT_WAIST,
+			UnifiedCalibrationSolver.SLOT_CHEST,
+			UnifiedCalibrationSolver.SLOT_L_TH,
+			UnifiedCalibrationSolver.SLOT_R_TH,
+			UnifiedCalibrationSolver.SLOT_L_SH,
+			UnifiedCalibrationSolver.SLOT_R_SH,
+			UnifiedCalibrationSolver.SLOT_L_UA,
+			UnifiedCalibrationSolver.SLOT_R_UA,
+		)
+		val maxS = UnifiedCalibrationSolver.MAX_BODY_SLOTS
+		val isImu = BooleanArray(maxS) { true }
+		val hasAcc = BooleanArray(maxS) { true }
+		val quar = BooleanArray(maxS) { false }
+		val (stand, baseCoresets) = makeMinimalArmCoresets()
+		val b = DEFAULT_BONES_13
+		val lHead = b[0]
+		val lNeck = b[1]
+		val wSh = b[9]
+		val dSh = b[10]
+		val lUa = b[11]
+		val lLa = b[12]
+		val pHmd0X = 0.0
+		val pHmd0Y = 1.60
+		val pHmd0Z = 0.0
+		val pNeckX = pHmd0X
+		val pNeckY = pHmd0Y - lNeck
+		val pNeckZ = pHmd0Z + lHead
+
+		val arms = ArrayList<ArmCoresetData>(2)
+		val specs = arrayOf(
+			intArrayOf(0, -1, UnifiedCalibrationSolver.SLOT_L_UA, nLeft, bentLeft),
+			intArrayOf(1, 1, UnifiedCalibrationSolver.SLOT_R_UA, nRight, bentRight),
+		)
+		for (sp in specs) {
+			val side = sp[0]
+			val sign = sp[1].toDouble()
+			val slot = sp[2]
+			val ma = sp[3]
+			val nb = sp[4]
+			if (ma <= 0) continue
+			val pShX = pNeckX + 0.5 * sign * wSh
+			val pShY = pNeckY - dSh
+			val pShZ = pNeckZ
+			val pHmd = DoubleArray(ma * 3)
+			val rHmd = DoubleArray(ma * 9)
+			val rtCh = DoubleArray(ma * 9)
+			val rtUa = DoubleArray(ma * 9)
+			val pHand = DoubleArray(ma * 3)
+			val tSec = DoubleArray(ma)
+			val w = DoubleArray(ma) { 1.0 }
+			val damperGain = DoubleArray(ma) { 1.0 }
+			val denom = (ma - 1).coerceAtLeast(1).toDouble()
+			for (i in 0 until ma) {
+				tSec[i] = 20.0 * i / denom
+				val pitchRad = Math.toRadians(-35.0 + 70.0 * i / denom)
+				val cp = cos(pitchRad)
+				val spSin = sin(pitchRad)
+				val o3 = i * 3
+				val o9 = i * 9
+				pHmd[o3 + 0] = pHmd0X
+				pHmd[o3 + 1] = pHmd0Y
+				pHmd[o3 + 2] = pHmd0Z
+				rHmd[o9 + 0] = 1.0
+				rHmd[o9 + 4] = 1.0
+				rHmd[o9 + 8] = 1.0
+				rtCh[o9 + 0] = 1.0
+				rtCh[o9 + 4] = 1.0
+				rtCh[o9 + 8] = 1.0
+				// Rotation about X: col0=(1,0,0), col1=(0,cp,sp), col2=(0,-sp,cp)
+				rtUa[o9 + 0] = 1.0
+				rtUa[o9 + 4] = cp
+				rtUa[o9 + 5] = -spSin
+				rtUa[o9 + 7] = spSin
+				rtUa[o9 + 8] = cp
+				val flexRad = if (i < nb) Math.toRadians(110.0) else 0.0
+				val cf = cos(flexRad)
+				val sf = sin(flexRad)
+				val vfx = 0.0
+				val vfy = lLa * (-cf * cp + sf * (-spSin))
+				val vfz = lLa * (-cf * spSin + sf * cp)
+				pHand[o3 + 0] = pShX + vfx
+				pHand[o3 + 1] = pShY - lUa * cp + vfy
+				pHand[o3 + 2] = pShZ - lUa * spSin + vfz
+			}
+			arms.add(
+				ArmCoresetData(
+					side = side,
+					sign = sign,
+					slot = slot,
+					m = ma,
+					tSec = tSec,
+					w = w,
+					pHmd = pHmd,
+					rHmd = rHmd,
+					pHand = pHand,
+					rtCh = rtCh,
+					rtUa = rtUa,
+					damperGain = damperGain,
+					usesWristPos = false,
+				),
+			)
+		}
+		val coresets = ChainCoresets(
+			mHead = baseCoresets.mHead,
+			headW = baseCoresets.headW,
+			headEp = baseCoresets.headEp,
+			pHmdHead = baseCoresets.pHmdHead,
+			rHmdHead = baseCoresets.rHmdHead,
+			headTurnFrames = baseCoresets.headTurnFrames,
+			mLower = baseCoresets.mLower,
+			lowerIdx = baseCoresets.lowerIdx,
+			lowerT = baseCoresets.lowerT,
+			lowerW = baseCoresets.lowerW,
+			lowerSpL = baseCoresets.lowerSpL,
+			lowerSpR = baseCoresets.lowerSpR,
+			footQL = baseCoresets.footQL,
+			footQR = baseCoresets.footQR,
+			pHmdLower = baseCoresets.pHmdLower,
+			rHmdLower = baseCoresets.rHmdLower,
+			vHmdLowerXZ = baseCoresets.vHmdLowerXZ,
+			vHmdLowerY = baseCoresets.vHmdLowerY,
+			rtLower = baseCoresets.rtLower,
+			wLower = baseCoresets.wLower,
+			squatBendFrames = baseCoresets.squatBendFrames,
+			arms = arms,
+			totalArmFrames = nLeft + nRight,
+			mSvf = baseCoresets.mSvf,
+			svfT = baseCoresets.svfT,
+			svfW = baseCoresets.svfW,
+			aHmdSvf = baseCoresets.aHmdSvf,
+			kHmdSvf = baseCoresets.kHmdSvf,
+			aSvf = baseCoresets.aSvf,
+			ktSvf = baseCoresets.ktSvf,
+			svfValid = baseCoresets.svfValid,
+			svfIsWalk = baseCoresets.svfIsWalk,
+			peakTiltDeg = baseCoresets.peakTiltDeg,
+			planarity = baseCoresets.planarity,
+			tiltSignCancelled = baseCoresets.tiltSignCancelled,
+			walkFwdSamples = baseCoresets.walkFwdSamples,
+		)
+		val cfg = UnifiedCalibrationSolver.SolveConfig(
+			fixedBoneLengths = true,
+			initialBoneLengthsM = DEFAULT_BONES_13.copyOf(),
+		)
+		val s1Init = S1InitResult(
+			psiBody0 = 0.0,
+			phiInit = DoubleArray(maxS),
+			dyInit = DoubleArray(maxS),
+			lowerDamperGain = DoubleArray(0),
+		)
+		val ctx = UnifiedCalibrationSolver.buildMapSolveContext(
+			activeSlots = active,
+			slotIsImu = isImu,
+			slotHasAccel = hasAcc,
+			quarantined = quar,
+			quarantinedMask = 0,
+			durSec = 20.0,
+			tStartSec = 0.0,
+			tEndSec = 20.0,
+			spliceBreakTimes = DoubleArray(0),
+			stand = stand,
+			coresets = coresets,
+			s1Init = s1Init,
+			config = cfg,
+		)
+		val xOpt = DoubleArray(ctx.layout.nParams)
+		UnifiedCalibrationSolver.slimevrBonesToInternal(DEFAULT_BONES_13).copyInto(xOpt, 0, 0, 13)
+		return ctx to xOpt
+	}
+
+	@Test
+	fun testFixBReqBentUnsaturatedAndSaturatedCapParity() {
+		// Fix B req_bent = min(cap_bent, max(8, ceil(0.10 * total))) boundary parity (9 cases).
+		// Unsaturated 2-arm capture: total=93 (47 + 46) -> req_bent = min(12, max(8, 10)) = 10
+		val (ctxPass, xPass) = makeArmBentCtx(47, 46, 6, 5) // total=93, bent=11
+		assertTrue(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxPass, xPass))
+
+		val (ctxEdgePass, xEdgePass) = makeArmBentCtx(47, 46, 5, 5) // total=93, bent=10
+		assertTrue(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxEdgePass, xEdgePass))
+
+		val (ctxEdgeFail, xEdgeFail) = makeArmBentCtx(47, 46, 5, 4) // total=93, bent=9
+		assertFalse(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxEdgeFail, xEdgeFail))
+
+		val (ctxZero, xZero) = makeArmBentCtx(47, 46, 0, 0) // total=93, bent=0
+		assertFalse(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxZero, xZero))
+
+		val (ctxLow, xLow) = makeArmBentCtx(47, 46, 4, 3) // total=93, bent=7
+		assertFalse(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxLow, xLow))
+
+		// Saturated 2-arm capture: total=320 (160 + 160) -> req_bent = min(12, max(8, 32)) = 12
+		val (ctxSat, xSat) = makeArmBentCtx(160, 160, 6, 6) // total=320, bent=12
+		assertTrue(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxSat, xSat))
+
+		val (ctxSatLow, xSatLow) = makeArmBentCtx(160, 160, 6, 5) // total=320, bent=11
+		assertFalse(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxSatLow, xSatLow))
+
+		// Saturated 1-arm capture: total=160 (160 + 0) -> cap_bent = 8 -> req_bent = min(8, max(8, 16)) = 8
+		val (ctxOnePass, xOnePass) = makeArmBentCtx(160, 0, 8, 0) // total=160, bent=8
+		assertTrue(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxOnePass, xOnePass))
+
+		val (ctxOneFail, xOneFail) = makeArmBentCtx(160, 0, 7, 0) // total=160, bent=7
+		assertFalse(UnifiedCalibrationSolver.computeArmBentElbowOk(ctxOneFail, xOneFail))
+	}
+
 	// -----------------------------------------------------------------------
 	// Fix C (P2) & Fix D (P3, D2a): Travel-gated < 60 s arm drift + k_sta parity + squat R4
 	// -----------------------------------------------------------------------

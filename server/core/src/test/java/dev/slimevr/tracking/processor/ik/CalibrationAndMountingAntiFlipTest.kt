@@ -2508,6 +2508,9 @@ class CalibrationAndMountingAntiFlipTest {
 			}
 			mgrQ.handleMountingAction("stop", applySwaps = false)
 			mgrQ.awaitCalibration()
+			assertNotNull(mgrQ.mounting.lastResult, "Weak recapture must produce a mounting result")
+			assertTrue(mgrQ.mounting.lastResult!!.appliedCount > 0, "Weak recapture mounting solve must apply offsets")
+			assertTrue(mgrQ.mounting.lastResult!!.totalCount > 0, "Weak recapture mounting solve must have active targets")
 			assertEquals(IkDefaults.O24_IDENTITY, hipQ.accelPolarityOp)
 			assertFalse(hipQ.accelPolarityTrusted, "Weak recapture must preserve HIP untrusted")
 			assertTrue(hipQ.accelPolarityConfirmedQuarantine, "Weak recapture must preserve HIP confirmedQuarantine")
@@ -2687,8 +2690,18 @@ class CalibrationAndMountingAntiFlipTest {
 				hipS.resetAccelPolarity()
 				if (mode == "proportions") {
 					mgrS.handleProportionsAction("apply", applyMounting = true, applySwaps = false)
+					assertEquals(
+						PhysicsProportionsCalibrator.CaptureState.ERROR,
+						mgrS.proportions.captureState,
+						"proportions stale apply after hwGen reset must transition to ERROR",
+					)
 				} else {
 					mgrS.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
+					assertEquals(
+						FirstTimeSetupCalibrator.SetupState.ERROR,
+						mgrS.firstTimeSetup.captureState,
+						"setup stale apply after hwGen reset must transition to ERROR",
+					)
 				}
 
 				assertEquals(0, hipS.accelPolarityOp, "$mode: stale Rz180 leaked after hwGen reset")
@@ -2698,6 +2711,66 @@ class CalibrationAndMountingAntiFlipTest {
 			} finally {
 				skelS.ikHeadingManager.shutdown()
 			}
+		}
+
+		// Mid-capture resetAccelPolarity(): Mode.MOUNTING stale-handoff rejection and IkCaptureBuffer priorHwGen invalidation
+		val (skelM, headM, imusM) = buildRig(SLOTS_9T)
+		try {
+			val mgrM = skelM.ikHeadingManager
+			val hipM = imusM[UnifiedCalibrationSolver.SLOT_HIP]!!
+			mgrM.trackerAccelPolarityMonitor.seedCalibratedPolarity(0, hipM, IkDefaults.O24_RZ_180, quarantined = false, evaluated = true)
+			val capBuf = IkCaptureBuffer()
+			val capSlots = arrayOfNulls<Tracker>(11)
+			ContinuousMountingCalibrator.fillSkeletonTrackers11(skelM, capSlots)
+
+			mgrM.handleMountingAction("start")
+			val baseNs = System.nanoTime() + 2_000_000_000L
+			val midIdx = rzStream.n / 2
+			for (i in 0 until midIdx) {
+				val nowNs = baseNs + (rzStream.tSec[i] * 1e9).toLong()
+				feedSyntheticFrame(rzStream, i, headM, imusM, nowNs)
+				mgrM.mounting.tickFromSkeleton(skelM, nowNs)
+				capBuf.read(skelM, capSlots, nowNs)
+			}
+			assertEquals(
+				IkMath.O24_IDX_RZ180,
+				capBuf.priorPolarityO24Idx[0],
+				"IkCaptureBuffer must capture initial Rz180 polarity prior before resetAccelPolarity()",
+			)
+			assertFalse(capBuf.priorPolarityQuarantined[0])
+
+			// Hardware reset occurs mid-capture
+			hipM.resetAccelPolarity()
+			for (i in midIdx until rzStream.n) {
+				val nowNs = baseNs + (rzStream.tSec[i] * 1e9).toLong()
+				feedSyntheticFrame(rzStream, i, headM, imusM, nowNs)
+				mgrM.mounting.tickFromSkeleton(skelM, nowNs)
+				if (i == midIdx) capBuf.read(skelM, capSlots, nowNs)
+			}
+			assertEquals(
+				0,
+				capBuf.priorPolarityO24Idx[0],
+				"IkCaptureBuffer priorHwGen mismatch must invalidate priorPolarityO24Idx to 0",
+			)
+			assertFalse(capBuf.priorPolarityQuarantined[0])
+
+			mgrM.handleMountingAction("stop", applySwaps = false)
+			mgrM.awaitCalibration()
+			assertNotNull(mgrM.mounting.lastResult, "Mode.MOUNTING mid-capture reset must emit rejected result")
+			assertEquals(0, mgrM.mounting.lastResult!!.appliedCount, "Mode.MOUNTING must reject stale handoff after mid-capture hwGen reset")
+			assertTrue(
+				mgrM.mounting.lastResult!!.summary.contains("changed", ignoreCase = true),
+				"Mode.MOUNTING stale handoff rejection must explain assignment/calibration change",
+			)
+			assertEquals(0, hipM.accelPolarityOp)
+			assertTrue(hipM.accelPolarityTrusted)
+			val postNs = baseNs + (rzStream.tSec[rzStream.n - 1] * 1e9).toLong() + 50_000_000L
+			feedSyntheticFrame(rzStream, rzStream.n - 1, headM, imusM, postNs)
+			mgrM.preUpdatePose(postNs)
+			assertEquals(0, mgrM.trackerAccelPolarityMonitor.getResolvedOp(0))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgrM.trackerAccelPolarityMonitor.getStage(0))
+		} finally {
+			skelM.ikHeadingManager.shutdown()
 		}
 	}
 
@@ -2783,17 +2856,21 @@ class CalibrationAndMountingAntiFlipTest {
 					"mount" -> {
 						mgr.handleMountingAction("stop", applySwaps = false)
 						mgr.awaitCalibration()
+						assertNotNull(mgr.mounting.lastResult, "mount solve must produce a result while sharkEnabled == false")
+						assertTrue(mgr.mounting.lastResult!!.appliedCount > 0, "mount solve must apply offsets while sharkEnabled == false")
 					}
 
 					"proportions" -> {
 						mgr.handleProportionsAction("stop")
 						mgr.awaitCalibration()
+						assertTrue(mgr.proportions.lastProposal?.ok == true, "proportions solve must succeed while sharkEnabled == false")
 						mgr.handleProportionsAction("apply", applyMounting = true, applySwaps = false)
 					}
 
 					else -> {
 						mgr.handleFirstTimeSetupAction("stop")
-						mgr.awaitCalibration()
+						val snapSetup = mgr.awaitCalibration()
+						assertTrue(snapSetup.firstTimeSetup.summary?.ok == true, "setup solve must succeed while sharkEnabled == false")
 						mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = false)
 					}
 				}
@@ -2810,6 +2887,19 @@ class CalibrationAndMountingAntiFlipTest {
 				assertEquals(aRawAfter.y, aPolAfter.y, 1e-6f, "$mode: bypass mutated vanilla accel.y")
 				assertEquals(aRawAfter.z, aPolAfter.z, 1e-6f, "$mode: bypass mutated vanilla accel.z")
 			}
+
+			// Step live preUpdatePose ticks while sharkEnabled == false to verify runtime polarity monitor stays bypassed
+			val runtimeBaseNs = System.nanoTime() + 4_000_000_000L
+			for (i in 0 until rzStream.n) {
+				val nowNs = runtimeBaseNs + (rzStream.tSec[i] * 1e9).toLong()
+				feedSyntheticFrame(rzStream, i, head, imus, nowNs)
+				mgr.preUpdatePose(nowNs)
+			}
+			assertEquals(0, hip.accelPolarityOp, "Runtime preUpdatePose while sharkEnabled == false must keep accelPolarityOp == 0")
+			assertTrue(hip.accelPolarityTrusted)
+			assertFalse(hip.accelPolarityConfirmedQuarantine)
+			assertEquals(0, mgr.trackerAccelPolarityMonitor.getResolvedOp(0))
+			assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mgr.trackerAccelPolarityMonitor.getStage(0))
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}

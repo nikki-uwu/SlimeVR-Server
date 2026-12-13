@@ -352,13 +352,21 @@ internal class BgWindow(private val epoch: AtomicLong) {
 			val rs1 = next.arms[1].retiredSeq
 			val le0 = next.arms[0].lastEvidence
 			val le1 = next.arms[1].lastEvidence
+			val g0 = next.arms[0].gauge
+			val g1 = next.arms[1].gauge
 			next.clear()
 			next.chestShift(max(prevShoulder, snapChestChanged))
 			next.arms[0].retiredSeq = rs0
 			next.arms[1].retiredSeq = rs1
 			if (snapChestChanged <= prevShoulder) {
-				if (maxOf(retired[2], retired[7], retired[10]) <= rs0) next.arms[0].lastEvidence = le0
-				if (maxOf(retired[2], retired[8], retired[11]) <= rs1) next.arms[1].lastEvidence = le1
+				if (maxOf(retired[2], retired[7], retired[10]) <= rs0) {
+					next.arms[0].lastEvidence = le0
+					next.arms[0].gauge = g0
+				}
+				if (maxOf(retired[2], retired[8], retired[11]) <= rs1) {
+					next.arms[1].lastEvidence = le1
+					next.arms[1].gauge = g1
+				}
 			}
 		}
 		var cursor = 0

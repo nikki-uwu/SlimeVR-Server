@@ -3,6 +3,7 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.tracking.processor.ik.IkHeadingManager.CalibRecMeta
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 /**
  * One transaction across Setup, Proportions and Auto-Mount. All methods except Job.run
@@ -146,6 +147,16 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 		} else {
 			poll()
 		}
+	}
+
+	internal fun awaitActiveSolveJobReadyForTest(timeoutMs: Long = 5_000L): Boolean {
+		val pending = task ?: return job?.result != null
+		try {
+			pending.get(timeoutMs, TimeUnit.MILLISECONDS)
+		} catch (_: Exception) {
+			return false
+		}
+		return job?.result != null
 	}
 
 	/** Consume a completed transfer at most once. Never wait, even if a task is being cancelled. */

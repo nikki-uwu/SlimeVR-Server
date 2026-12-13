@@ -1304,7 +1304,12 @@ class Wave25SupportAndAutoCalibTest {
 			assertFalse(rec.isCalibRecording, "300 s auto-stop during pauseTracking must close calibration recording")
 			assertEquals(PhysicsProportionsCalibrator.CaptureState.SOLVING, mgr.proportions.captureState)
 
-			// Extra tick while still paused must keep solve commit deferred
+			// Wait for the background solve to produce a result while still paused,
+			// then tick once more to prove pauseTracking deterministically defers commit.
+			assertTrue(
+				mgr.calibration.awaitActiveSolveJobReadyForTest(),
+				"Proportions background solve job must finish before pause-deferral tick",
+			)
 			mgr.preUpdatePose(atLimitNs + 50_000_000L)
 			val pausedPropSnap = mgr.forceRefreshSnapshot()
 			assertTrue(pausedPropSnap.proportions.autoStoppedAtLimit)
@@ -1372,6 +1377,10 @@ class Wave25SupportAndAutoCalibTest {
 			mgr.preUpdatePose(mountAtLimitNs)
 			assertFalse(rec.isCalibRecording, "Auto-Mount 300 s auto-stop during pauseTracking must close calibration recording")
 			assertEquals(ContinuousMountingCalibrator.State.SOLVING, mgr.mounting.state)
+			assertTrue(
+				mgr.calibration.awaitActiveSolveJobReadyForTest(),
+				"Auto-Mount background solve job must finish before pause-deferral tick",
+			)
 			mgr.preUpdatePose(mountAtLimitNs + 50_000_000L)
 			val pausedMountSnap = mgr.forceRefreshSnapshot()
 			assertEquals(ContinuousMountingCalibrator.State.SOLVING.name, pausedMountSnap.mounting.state)

@@ -2,6 +2,7 @@ package dev.slimevr.unit
 
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.ArmBin
+import dev.slimevr.tracking.processor.ik.ArmDistribution
 import dev.slimevr.tracking.processor.ik.BackgroundArms
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator
 import dev.slimevr.tracking.processor.ik.BgSamples
@@ -27,6 +28,8 @@ class BackgroundSupportTest {
 		private val arenaField = BackgroundReferenceEstimator::class.java.getDeclaredField("arena").apply { isAccessible = true }
 		private val slipField = OnlineMountingEstimator::class.java.getDeclaredField("slipActive").apply { isAccessible = true }
 		private val sidesField = BackgroundArms::class.java.getDeclaredField("sides").apply { isAccessible = true }
+		private val pureOutField = BackgroundArms::class.java.getDeclaredField("pureOut").apply { isAccessible = true }
+		private val fusedOutField = BackgroundArms::class.java.getDeclaredField("fusedOut").apply { isAccessible = true }
 		private val supportedMethod = BackgroundArms::class.java.getDeclaredMethod("supported", ArmBin::class.java).apply { isAccessible = true }
 
 		private fun arenaOf(bg: BackgroundReferenceEstimator): BgWindow = arenaField.get(bg) as BgWindow
@@ -402,6 +405,59 @@ class BackgroundSupportTest {
 	}
 
 	/**
+	 * Invariant: when 9-span truncation (dropPrior = true) retains an interior non-yaw reset
+	 * (head > 0 in BackgroundArms.prepare()), restoring arms[side].gauge alongside lastEvidence
+	 * prevents prepare() from wiping lastEvidence and re-publishing stale pre-truncation arm
+	 * evidence, while truncated distance/combined/twist priors remain cleared.
+	 * Tier 1 (parallel-safe, 1 thread, single BgRef window < 6 MiB).
+	 */
+	@Test
+	fun testNineSpanTruncationWithHeadResetPreservesArmGaugeAndLastEvidence() {
+		BackgroundSequence().use { run ->
+			val bg = run.bg
+			run.rig.psiDriftDeg[7] = -24.0
+			run.rig.psiDriftDeg[8] = 25.0
+
+			// Span 0 (truncated at 9 spans), Span 1 (yaw), Span 2 (yaw across >0.15 s gap -> part.yaw = false -> head = 1 > 0 after dropPrior).
+			run.feed(100, 0)
+			bg.onYawReset()
+			run.feed(60, 0)
+			run.frame += 50
+			bg.onYawReset()
+			run.feed(2400, 3)
+
+			val first = run.solve()
+			assertEquals(3, first.armCtrlActiveMask)
+			val arena = arenaOf(bg)
+			val headGauge0 = arena.prior.arms[0].gauge
+			val headGauge1 = arena.prior.arms[1].gauge
+			val lastEv0 = arena.prior.arms[0].lastEvidence
+			val lastEv1 = arena.prior.arms[1].lastEvidence
+			assertTrue(headGauge0 >= 0 && headGauge0 == headGauge1)
+			assertTrue(lastEv0.isFinite() && lastEv1.isFinite())
+
+			// Six more yaw resets create 9 total spans (dropPrior = true); surviving spans are 1..8 with head = 1.
+			repeat(6) {
+				bg.onYawReset()
+				run.feed(40, 0)
+			}
+			val afterNine = run.solve()
+			assertTrue(afterNine.valid && afterNine.obsState[2] > 0)
+			assertEquals(8, arena.spans)
+			assertEquals(0, afterNine.armCtrlActiveMask, "Stale arm evidence must not re-publish after dropPrior with head > 0")
+			assertFalse(afterNine.armEvidenceSec[0].isFinite())
+			assertFalse(afterNine.armEvidenceSec[1].isFinite())
+			assertEquals(headGauge0, arena.prior.arms[0].gauge)
+			assertEquals(headGauge1, arena.prior.arms[1].gauge)
+			assertEquals(lastEv0, arena.prior.arms[0].lastEvidence, 0.0)
+			assertEquals(lastEv1, arena.prior.arms[1].lastEvidence, 0.0)
+			assertEquals(-1, arena.prior.arms[0].distance.gauge)
+			assertEquals(-1, arena.prior.arms[0].combined.gauge)
+			assertTrue(arena.prior.arms[0].twist.isNaN())
+		}
+	}
+
+	/**
 	 * Invariant: a cold (anchored == 0, twist == NaN) arm solve rejected by weakTurn/mirage/guard.hold
 	 * rolls back calibration state so unverified twist never leaks into ArmPrior, while a valid
 	 * non-collinear cold solve with sigma <= 8.0 deg calibrates finite twist and engages plane(),
@@ -545,6 +601,38 @@ class BackgroundSupportTest {
 			assertTrue(supportedMethod.invoke(arena.arms, probe) as Boolean)
 			probe.sigma = 8.01
 			assertFalse(supportedMethod.invoke(arena.arms, probe) as Boolean)
+		}
+
+		// Case 3: Cold solve calibrates twist and runs plane() (planes > 0, exiting fusedOut != pureOut),
+		// then gets rejected before publication. Rollback must restore BOTH (twist, support, calibrationTime)
+		// AND history.combined from pureOut so rolled-back plane() scores never leak into ArmPrior.combined.
+		val bgColdRollback = BackgroundReferenceEstimator(startBackgroundWorker = false)
+		BackgroundSequence(BackgroundInput(left = false, offsets = offsets), bgColdRollback).use { run ->
+			bgColdRollback.setBoneOffsetsFromSkeleton(run.input.skeleton)
+			bgColdRollback.setAppliedArmState(0.0, 0.0, false, false)
+			// 310 s of Case 2 motion: exits past the 300 s window (w.exit = 40 s) so both pureOut and
+			// fusedOut are populated with plane() active before deterministic cold rejection.
+			feedBentAbductedArm(run, yawDeg = 24.0, varyAzimuth = true, frames = 15500)
+			val arena = arenaOf(bgColdRollback)
+			arena.prior.arms[1].lastEvidence = 1_000.0
+
+			val rbResult = run.solve()
+			assertTrue(rbResult.obsState[2] > 0)
+			assertEquals(0, rbResult.armCtrlActiveMask and 2)
+			val rbPlanes = sidePlaneWeights(arena.arms, 1)
+			assertTrue(rbPlanes.any { it > 0.0 }, "Expected plane() to engage before cold rollback")
+			val pureOut = pureOutField.get(arena.arms) as ArmDistribution
+			val fusedOut = fusedOutField.get(arena.arms) as ArmDistribution
+			assertTrue(pureOut.gauge >= 0, "Expected exiting pureOut distribution")
+			assertTrue(fusedOut.gauge >= 0, "Expected exiting fusedOut distribution")
+			assertFalse(fusedOut.same(pureOut), "Expected fusedOut to differ from pureOut when plane() ran")
+			assertTrue(arena.prior.arms[1].twist.isNaN())
+			assertEquals(0.0, arena.prior.arms[1].support)
+			assertFalse(arena.prior.arms[1].calibrationTime.isFinite())
+			assertTrue(
+				arena.prior.arms[1].combined.same(pureOut),
+				"Cold rollback must restore history.combined from pureOut rather than leaking fusedOut",
+			)
 		}
 	}
 }
