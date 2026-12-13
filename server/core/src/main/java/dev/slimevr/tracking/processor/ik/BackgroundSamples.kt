@@ -18,11 +18,15 @@ internal const val GAP = 0.15
 internal const val CAPACITY = 16_384
 internal const val HMD = 1 shl 9
 internal const val HAND = 1 shl 10
+internal const val HAND_CARRIED = 1 shl 12
 internal const val CUT = 1 shl 12
 internal const val ACC = 13
 internal const val WAIST = 1 shl 20
 internal const val JUMP = 1 shl 21
 internal const val FROZEN = 1 shl 23
+internal const val ARM_RETIRED_LEFT = 1
+internal const val ARM_RETIRED_RIGHT = 2
+internal const val ARM_RETIRED_CHEST_SLIP = 4
 
 internal fun endpoints(e: Int) = (1 shl BodyHeading.parent[e]) or (1 shl BodyHeading.child[e])
 internal fun index(seq: Long) = seq.toInt() and (CAPACITY - 1)
@@ -178,8 +182,14 @@ internal class BgSamples {
 	private var lastHeadChange = 0L
 	private var oldHead: Tracker? = null
 	private var chestSlip = false
+	private var retiredEvent = 0
 	var chestChanged = -1.0
 		private set
+
+	init {
+		receipts[1][10] = -2L
+		receipts[1][11] = -2L
+	}
 
 	val payloadBytes
 		get() = q.sumOf { it.payloadBytes } +
@@ -212,6 +222,8 @@ internal class BgSamples {
 		bad = 0
 		handFreeze.fill(0.0)
 		for (stamps in receipts) stamps.fill(0L)
+		receipts[1][10] = -2L
+		receipts[1][11] = -2L
 	}
 
 	fun discard() {
@@ -280,9 +292,12 @@ internal class BgSamples {
 			if (handSource[side] != null) {
 				retired[10 + side] = end
 				bad = bad or (JUMP shl side)
+				retiredEvent = retiredEvent or (1 shl side)
 			}
 			handSource[side] = source
 			lastStamp[side] = 0L
+			receipts[0][10 + side] = 0L
+			receipts[1][10 + side] = -2L
 		}
 		val stamp = source.lastDataTickNs
 		if (stamp <= 0L || stamp < lastStamp[side] || (now - stamp) * 1e-6 > IkDefaults.hardPacketAgeMs(source)) return false
@@ -311,8 +326,9 @@ internal class BgSamples {
 		return valid or HMD
 	}
 
-	fun ingest(s: HumanSkeleton, bus: FrontEndSignalBus, now: Long, time: Double, mounting: OnlineMountingEstimator) {
-		if (tick >= now && tick > 0) return
+	fun ingest(s: HumanSkeleton, bus: FrontEndSignalBus, now: Long, time: Double, mounting: OnlineMountingEstimator): Int {
+		if (tick >= now && tick > 0) return 0
+		retiredEvent = 0
 		val dt = (now - tick) * 1e-9
 		if (dt > GAP || s.headTracker !== oldHead) interrupt()
 		oldHead = s.headTracker
@@ -351,6 +367,7 @@ internal class BgSamples {
 			if (slip && !chestSlip) {
 				retired[10] = end
 				retired[11] = end
+				retiredEvent = retiredEvent or ARM_RETIRED_CHEST_SLIP
 			}
 			chestSlip = slip
 			chestMount = mounting.supportedChestMountRad
@@ -364,24 +381,36 @@ internal class BgSamples {
 		preValid = valid
 		bus.rAdjLatest.copyInto(rawBefore)
 		tick = now
+		return retiredEvent
 	}
 
-	// Two interleaved histories for the even/odd 25 Hz decimation phases.
-	// A held input can drive the filter. It cannot provide a second observation.
+	// Two interleaved histories for body/HMD 25 Hz decimation phases.
+	// For hands, receipts[0] holds the last unique packet stamp and receipts[1] holds its first
+	// 50 Hz sequence: a held packet may carry at most one adjacent slot for alternate-parity
+	// 25 Hz decimation, tagged HAND_CARRIED so arm evidence stays pinned to end - 1.
 	private fun recordSupport(bus: FrontEndSignalBus, valid: Int) {
 		writing = end + 1
 		val stamps = receipts[(end and 1L).toInt()]
 		var fresh = 0
-		for (k in stamps.indices) {
+		for (k in 0..9) {
 			val bit = 1 shl k
 			if (valid and bit == 0) continue
-			val stamp = when (k) {
-				9 -> bus.hmdSampleNs
-				10, 11 -> lastStamp[k - 10]
-				else -> bus.slotSampleNs[k]
-			}
+			val stamp = if (k == 9) bus.hmdSampleNs else bus.slotSampleNs[k]
 			if (stamp != stamps[k]) fresh = fresh or bit
 			stamps[k] = stamp
+		}
+		for (side in 0..1) {
+			val bit = HAND shl side
+			if (valid and bit == 0) continue
+			val stamp = lastStamp[side]
+			val k = 10 + side
+			if (stamp != receipts[0][k]) {
+				fresh = fresh or bit
+				receipts[0][k] = stamp
+				receipts[1][k] = end
+			} else if (end == receipts[1][k] + 1L) {
+				fresh = fresh or bit or (HAND_CARRIED shl side)
+			}
 		}
 		measured[index(end)] = fresh.toShort()
 	}

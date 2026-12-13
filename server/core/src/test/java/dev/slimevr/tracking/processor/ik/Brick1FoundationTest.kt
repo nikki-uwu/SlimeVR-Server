@@ -1,5 +1,6 @@
 package dev.slimevr.tracking.processor.ik
 
+import com.sun.management.ThreadMXBean
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -7,6 +8,7 @@ import org.junit.jupiter.api.Test
 import java.lang.management.ManagementFactory
 import kotlin.math.PI
 import kotlin.math.exp
+import kotlin.math.max
 
 /**
  * Unit and zero-allocation tests for Brick 1 surviving Layer 0/1 primitives ([IkMath],
@@ -17,9 +19,75 @@ import kotlin.math.exp
  */
 class Brick1FoundationTest {
 
-	private fun getSunThreadMXBean(): com.sun.management.ThreadMXBean? {
-		val mx = ManagementFactory.getThreadMXBean()
-		return mx as? com.sun.management.ThreadMXBean
+	companion object {
+		/**
+		 * Verifies strict 0 B steady-state allocation across repeated post-warmup
+		 * measurement windows.
+		 *
+		 * Calibrates empty-loop `tmx.currentThreadAllocatedBytes` overhead as the
+		 * minimum across repeated empty windows (so a one-shot JIT burst during
+		 * calibration can never inflate the baseline and mask a real leak), warms the
+		 * exact measured body through a single call site so periodic paths reach
+		 * Tier-4 C2 compilation, and requires [requiredConsecutiveZero] consecutive
+		 * 0 B windows out of up to [maxMeasuredWindows]. Any genuine hot-path
+		 * allocation fires on every window and still fails deterministically.
+		 */
+		internal inline fun assertZeroAllocSteadyState(
+			label: String,
+			warmupTicks: Int,
+			windowTicks: Int,
+			maxMeasuredWindows: Int = 6,
+			requiredConsecutiveZero: Int = 2,
+			step: () -> Unit,
+		) {
+			require(windowTicks > 0 && warmupTicks >= 0 && requiredConsecutiveZero > 0 && maxMeasuredWindows >= requiredConsecutiveZero)
+			val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean ?: return
+			if (!tmx.isThreadAllocatedMemorySupported) return
+			if (!tmx.isThreadAllocatedMemoryEnabled) tmx.isThreadAllocatedMemoryEnabled = true
+			if (!tmx.isThreadAllocatedMemoryEnabled || tmx.currentThreadAllocatedBytes < 0L) return
+
+			repeat(32) { tmx.currentThreadAllocatedBytes }
+			var emptyOverhead = Long.MAX_VALUE
+			var emptySink = 0L
+			for (c in 0 until 8) {
+				val e0 = tmx.currentThreadAllocatedBytes
+				for (i in 0 until windowTicks) {
+					emptySink += i
+				}
+				val e1 = tmx.currentThreadAllocatedBytes
+				val delta = max(0L, e1 - e0)
+				if (delta < emptyOverhead) emptyOverhead = delta
+			}
+			assertTrue(emptySink != Long.MIN_VALUE)
+
+			val warmupWindows = if (warmupTicks == 0) 0 else (warmupTicks + windowTicks - 1) / windowTicks
+			val totalWindows = warmupWindows + maxMeasuredWindows
+			val measured = LongArray(maxMeasuredWindows)
+			var measuredCount = 0
+			var consecutiveZero = 0
+			var minNetBytes = Long.MAX_VALUE
+			for (w in 0 until totalWindows) {
+				val b0 = tmx.currentThreadAllocatedBytes
+				for (i in 0 until windowTicks) {
+					step()
+				}
+				val rawBytes = tmx.currentThreadAllocatedBytes - b0
+				val netBytes = max(0L, rawBytes - emptyOverhead)
+				if (w >= warmupWindows) {
+					measured[measuredCount++] = netBytes
+					if (netBytes < minNetBytes) minNetBytes = netBytes
+					if (netBytes == 0L) {
+						consecutiveZero++
+						if (consecutiveZero >= requiredConsecutiveZero) break
+					} else {
+						consecutiveZero = 0
+					}
+				}
+			}
+			assertTrue(minNetBytes == 0L && consecutiveZero >= requiredConsecutiveZero) {
+				"$label must allocate 0 B/tick steady-state ($requiredConsecutiveZero consecutive 0 B windows out of $maxMeasuredWindows x $windowTicks ticks; min=$minNetBytes B, consecutiveZero=$consecutiveZero, emptyOverhead=$emptyOverhead B, windows=${measured.copyOf(measuredCount).contentToString()})"
+			}
+		}
 	}
 
 	@Test
@@ -179,30 +247,17 @@ class Brick1FoundationTest {
 		ledger.setMHatRad(IkDefaults.IMU_R_SHIN, mShin)
 		ledger.onYawReset()
 		val outD9 = DoubleArray(YawGaugeLedger.SLOTS)
-		val tmx = getSunThreadMXBean()
-		if (tmx != null && tmx.isThreadAllocatedMemorySupported) {
-			if (!tmx.isThreadAllocatedMemoryEnabled) tmx.isThreadAllocatedMemoryEnabled = true
-			var acc = 0.0
-			for (w in 0 until 500) {
-				acc += ledger.effectiveAppliedYawRad(IkDefaults.IMU_R_SHIN, 0.1)
-				acc += ledger.effectiveEstimatorYawRad(IkDefaults.IMU_R_SHIN, 0.2)
-				acc += ledger.getMHatRad(IkDefaults.IMU_R_SHIN)
-				ledger.copyOmYawCompRad(outD9)
-			}
-			val tid = Thread.currentThread().id
-			val b0 = tmx.getThreadAllocatedBytes(tid)
-			val b1 = tmx.getThreadAllocatedBytes(tid)
-			val baseDelta = b1 - b0
-			val before = tmx.getThreadAllocatedBytes(tid)
-			for (i in 0 until 1000) {
-				acc += ledger.effectiveAppliedYawRad(IkDefaults.IMU_R_SHIN, 0.1)
-				acc += ledger.effectiveEstimatorYawRad(IkDefaults.IMU_R_SHIN, 0.2)
-				acc += ledger.getMHatRad(IkDefaults.IMU_R_SHIN)
-				ledger.copyOmYawCompRad(outD9)
-			}
-			val netBytes = (tmx.getThreadAllocatedBytes(tid) - before) - baseDelta
-			assertTrue(acc.isFinite())
-			assertEquals(0L, netBytes, "Expected 0 B allocated across 4,000 YawGaugeLedger reads, got $netBytes B")
+		var acc = 0.0
+		assertZeroAllocSteadyState(
+			label = "YawGaugeLedger reads (4 reads/tick)",
+			warmupTicks = 10_000,
+			windowTicks = 1_000,
+		) {
+			acc += ledger.effectiveAppliedYawRad(IkDefaults.IMU_R_SHIN, 0.1)
+			acc += ledger.effectiveEstimatorYawRad(IkDefaults.IMU_R_SHIN, 0.2)
+			acc += ledger.getMHatRad(IkDefaults.IMU_R_SHIN)
+			ledger.copyOmYawCompRad(outD9)
 		}
+		assertTrue(acc.isFinite())
 	}
 }

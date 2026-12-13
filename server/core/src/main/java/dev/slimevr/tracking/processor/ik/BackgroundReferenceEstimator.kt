@@ -21,7 +21,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val OBS_BRIDGED = 1
 		const val OBS_OBSERVED = 2
 		const val GREEN_MIN_EIG_BG = 12.0
-		const val MAX_ARENA_BYTES = 6_815_744L
+		const val MAX_ARENA_BYTES = 6_291_456L
 		const val STRIDE_S = 15.0 // Approximately two independent optical bins
 		const val WINDOW_S = 300.0
 		const val LAG_NOMINAL_S = 15.0
@@ -201,6 +201,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private var locked = 0
 	private var sequence = 0L
 	private var dueNs = Long.MAX_VALUE
+	private var snapRetiredLeft = 0L
+	private var snapRetiredRight = 0L
+	private var snapChestChanged = -1.0
 	private val empty = BackgroundReferenceResult()
 
 	@Volatile private var latest = empty
@@ -326,6 +329,30 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		LockSupport.unpark(worker)
 	}
 
+	private fun retireArmAuthority(a: BgWindow, mask: Int) {
+		if (mask and ARM_RETIRED_CHEST_SLIP != 0) a.prior.chestShift(a.ring.chestChanged)
+		if (mask and ARM_RETIRED_LEFT != 0) a.prior.arms[0].clear()
+		if (mask and ARM_RETIRED_RIGHT != 0) a.prior.arms[1].clear()
+		epoch.incrementAndGet()
+		dueNs = Long.MAX_VALUE
+		latest = empty
+		LockSupport.unpark(worker)
+	}
+
+	private fun clearArmResult(r: BackgroundReferenceResult, side: Int) {
+		val bit = 1 shl side
+		val k = 7 + side
+		r.armCtrlActiveMask = r.armCtrlActiveMask and bit.inv()
+		r.armGuardHeldMask = r.armGuardHeldMask and bit.inv()
+		r.armDiagPrec[side] = 0.0
+		r.armCtrlDeffM[side] = 0f
+		r.armCtrlSigmaDeg[side] = 90f
+		r.armEvidenceSec[side] = Double.NEGATIVE_INFINITY
+		r.obsState[k] = OBS_UNOBSERVABLE
+		r.psiBgDeg[k] = 0.0
+		r.sigmaBgDeg[k] = 90.0
+	}
+
 	@Synchronized
 	fun onFullReset() = newFrame(BgReset.FULL)
 
@@ -446,7 +473,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			startWorker()
 		}
 		val mounting = manager.onlineMounting
-		a.ring.ingest(skeleton, bus, nowNs, getSimTimeSec(nowNs), mounting)
+		val retiredArms = a.ring.ingest(skeleton, bus, nowNs, getSimTimeSec(nowNs), mounting)
+		if (retiredArms != 0) retireArmAuthority(a, retiredArms)
 		if (worker != null && nowNs >= nextWorkerNs && !a.dispatched) {
 			a.dispatched = true
 			LockSupport.unpark(worker)
@@ -521,7 +549,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	@Synchronized
-	private fun takeWindow(paced: Boolean): BgWindow? {
+	internal fun takeWindow(paced: Boolean): BgWindow? {
 		val a = arena ?: return null
 		a.dispatched = false
 		val ring = a.ring
@@ -531,6 +559,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		nextWorkerNs = ring.tick + STRIDE_NS
 		a.result.begin(epoch.get(), currentRc, mountEpoch)
 		a.snapshot(geometry, calibrated, nominalLagS, paced)
+		snapRetiredLeft = ring.retired[10]
+		snapRetiredRight = ring.retired[11]
+		snapChestChanged = ring.chestChanged
 		applied.copyInto(a.applied)
 		a.anchored = armMask
 		frozen.copyInto(a.frozen)
@@ -554,16 +585,29 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	}
 
 	@Synchronized
-	private fun commit(a: BgWindow, releaseNs: Long, start: Long): Boolean {
+	internal fun commit(a: BgWindow, releaseNs: Long, start: Long): Boolean {
 		if (arena !== a || !active() || a.revision != a.geometryRevision || a.cancelled()) {
 			aborted++
 			return false
+		}
+		val ring = a.ring
+		val r = a.result
+		val chestSlipped = ring.chestChanged > snapChestChanged
+		val leftRetired = chestSlipped || ring.retired[10] != snapRetiredLeft
+		val rightRetired = chestSlipped || ring.retired[11] != snapRetiredRight
+		if (chestSlipped) a.next.chestShift(ring.chestChanged)
+		if (leftRetired) {
+			a.next.arms[0].clear()
+			clearArmResult(r, 0)
+		}
+		if (rightRetired) {
+			a.next.arms[1].clear()
+			clearArmResult(r, 1)
 		}
 		a.lastSolved = a.end
 		val old = a.prior
 		a.prior = a.next
 		a.next = old
-		val r = a.result
 		wallMs = (System.nanoTime() - start) * 1e-6
 		workMs = max(0.0, wallMs - a.pacer.totalParkNs * 1e-6)
 		duty = workMs / max(wallMs, 1e-9)

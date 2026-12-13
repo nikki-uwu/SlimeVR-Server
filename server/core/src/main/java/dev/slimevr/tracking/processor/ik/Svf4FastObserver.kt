@@ -23,18 +23,29 @@ import kotlin.math.sqrt
  * live estimate. Only the pose thread accepts that proposal.
  */
 internal class Svf4FastObserver {
-	private companion object {
-		const val PERIOD_NS = 40_000_000L
-		const val WINDOW_NS = 30_000_000_000L
-		const val WINDOW = 750
+	companion object {
+		private const val PERIOD_NS = 40_000_000L
+		private const val WINDOW_NS = 30_000_000_000L
+		private const val WINDOW = 750
 
 		// Leave room for concurrent writes during the worker's unlocked copy.
-		const val CAP = WINDOW + 16
-		const val NECK_BITS = 0x204
-		const val CHEST = 2
-		const val MIN_ROOM_INFO = MIN_EDGE_INFO * 0.5
-		const val FULL_EDGE_INFO = MIN_EDGE_INFO + 101.25
-		const val SETTLE_NS = (OnlineTrackerPositionEstimator.RESET_WARMUP_S * 1e9).toLong()
+		private const val CAP = WINDOW + 16
+		private const val NECK_BITS = 0x204
+		private const val CHEST = 2
+		private const val MIN_ROOM_INFO = MIN_EDGE_INFO * 0.5
+		private const val FULL_EDGE_INFO = MIN_EDGE_INFO + 101.25
+		private const val SETTLE_NS = (OnlineTrackerPositionEstimator.RESET_WARMUP_S * 1e9).toLong()
+
+		// A resolved joint can use partial neck translation. Ramp local authority
+		// continuously from 0 at MIN_EDGE_INFO and limit by the weakest absolute link.
+		internal fun nodeGain(slot: Int, local: Double, roomInfo: Double, strap: Double): Double {
+			if (!(local > MIN_EDGE_INFO) || !local.isFinite() || !(strap > 0.0) || !strap.isFinite()) return 0.0
+			val info = min(roomInfo, local)
+			val infoScale = if (slot == 0 || slot == CHEST) 1.45 else 1.0
+			val localGain = ((local - MIN_EDGE_INFO) * infoScale / (FULL_EDGE_INFO - MIN_EDGE_INFO)).coerceIn(0.0, 1.0)
+			val absoluteCap = ramp(MIN_ROOM_INFO, FULL_EDGE_INFO / infoScale, info)
+			return strap * min(localGain, absoluteCap)
+		}
 	}
 
 	class Reference {
@@ -107,11 +118,18 @@ internal class Svf4FastObserver {
 	private var nextNs = 0L
 	private var firstNs = 0L
 	private var resetNs = 0L
+	private var lastActiveNs = 0L
+	private var pauseShiftPending = false
 	private var lastMotionNs = 0L
 	private var lastCheckNs = 0L
 	private var standNs = 0L
 	private var sitNs = 0L
 	private var lastSolvedNs = 0L
+	private var prevSlipMask = 0
+	private var prevGreenMask = 0
+	private var prevVerifyMask = 0
+	private var invalidStrapRevision = -1L
+	private var strapStateInit = false
 	private val previousRotation = DoubleArray(63)
 	private var previousMask = 0
 	private val reference = Reference()
@@ -153,17 +171,63 @@ internal class Svf4FastObserver {
 		seen.fill(0L)
 		if (reset) {
 			resetNs = 0L
+			lastActiveNs = 0L
+			pauseShiftPending = false
+			prevSlipMask = 0
+			prevGreenMask = 0
+			prevVerifyMask = 0
+			invalidStrapRevision = -1L
+			strapStateInit = false
 			reference.locked = false
 			reference.fixed = false
 			reference.relative.fill(0.0)
 			reference.support.fill(0.0)
 			if (fixed) reference.useCalibratedMounts()
+		} else if (resetNs != 0L && lastActiveNs > 0L) {
+			pauseShiftPending = true
 		}
 	}
 
+	private fun observeStrapState(otpe: OnlineTrackerPositionEstimator) {
+		var slipMask = 0
+		var greenMask = 0
+		var verifyMask = 0
+		for (e in edges) {
+			val bit = 1 shl e
+			if (otpe.isEdgeSuspectedSlip(e)) slipMask = slipMask or bit
+			if (otpe.isEdgeGreen(e)) greenMask = greenMask or bit
+			if (otpe.isEdgeVerifying(e)) verifyMask = verifyMask or bit
+		}
+		if (strapStateInit) {
+			val newlySlipped = (slipMask and prevSlipMask.inv()) != 0
+			val lostGreen = (prevGreenMask and greenMask.inv()) != 0
+			val enteredVerify = (verifyMask and prevVerifyMask.inv()) != 0
+			if (newlySlipped || lostGreen || enteredVerify) {
+				invalidStrapRevision = max(invalidStrapRevision, otpe.headingRevision)
+			}
+		}
+		prevSlipMask = slipMask
+		prevGreenMask = greenMask
+		prevVerifyMask = verifyMask
+		strapStateInit = true
+	}
+
+	fun isRevisionInvalidated(revision: Long): Boolean = revision < invalidStrapRevision
+
 	@Synchronized
 	fun sample(now: Long, bus: FrontEndSignalBus, posture: PostureAndStandingState, otpe: OnlineTrackerPositionEstimator, valid: Int) {
-		if (resetNs == 0L) resetNs = now
+		observeStrapState(otpe)
+		if (resetNs == 0L) {
+			resetNs = now
+			lastActiveNs = now
+			pauseShiftPending = false
+		} else if (pauseShiftPending) {
+			if (now > lastActiveNs) resetNs += now - lastActiveNs
+			lastActiveNs = now
+			pauseShiftPending = false
+		} else if (now > lastActiveNs) {
+			lastActiveNs = now
+		}
 		if (now < nextNs || now - resetNs < SETTLE_NS) return
 		hasWaist = bus.hasWaist
 		if (nextNs == 0L) {
@@ -273,14 +337,16 @@ internal class Svf4FastObserver {
 		}
 	}
 
-	/** Consume once, on the pose thread. A frame change invalidates reference and yaw together. */
+	/** Consume once, on the pose thread. A frame change or strap invalidation rejects stale results. */
 	@Synchronized
-	fun take(now: Long): Result? {
+	fun take(now: Long, otpe: OnlineTrackerPositionEstimator): Result? {
+		observeStrapState(otpe)
 		val result = pending ?: return null
 		pending = null
 		if (result.generation != generation ||
 			seated ||
 			result.sampleNs <= lastSolvedNs ||
+			result.revision < invalidStrapRevision ||
 			now - result.sampleNs !in 0L..HeadingActuator.SVF_DISPATCH_INTERVAL_NS
 		) {
 			return null
@@ -326,6 +392,8 @@ internal class Svf4FastObserver {
 			if (ledger == null) compensation.fill(0.0) else ledger.copyOmYawCompRad(compensation)
 			estimate(result)
 			result.computeMs = (System.nanoTime() - t0) * 1e-6
+		} else {
+			result.revision = otpe.headingRevision
 		}
 		stage(result)
 	}
@@ -626,16 +694,10 @@ internal class Svf4FastObserver {
 			val info = min(roomInfo, local)
 			out.info[k] = info
 			out.angle[k] = wrapRad(fit.yaw[k]) * RAD_TO_DEG
-			if (local < MIN_EDGE_INFO || straps[k] <= 0.0) continue
-			// A resolved joint can use partial neck translation. Limit its
-			// authority by the weakest absolute link, from the room floor
-			// up to the same full strength as the local fit. These limits
-			// share evidence, so apply only the smaller one.
-			val infoScale = if (k == 0 || k == 2) 1.45 else 1.0
-			val localGain = ((local * infoScale - MIN_EDGE_INFO) / (FULL_EDGE_INFO - MIN_EDGE_INFO)).coerceIn(0.0, 1.0)
-			val absoluteCap = ramp(MIN_ROOM_INFO, FULL_EDGE_INFO / infoScale, info)
-			out.gain[k] = straps[k] * min(localGain, absoluteCap)
-			out.accepted[k] = out.gain[k] > 0.0
+			val gain = nodeGain(k, local, roomInfo, straps[k])
+			if (gain <= 0.0) continue
+			out.gain[k] = gain
+			out.accepted[k] = true
 			val quality = when (k) {
 				0 -> hipR
 				1 -> max(agreement(1), min(agreement(0), agreement(8)))

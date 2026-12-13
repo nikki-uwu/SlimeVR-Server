@@ -815,4 +815,210 @@ class HeadingActuatorTest {
 			assertEquals(0L, b1 - b0, "IkMath.woodburyInfoPredictInPlace(7) must allocate 0 B")
 		}
 	}
+
+	@Test
+	fun testSingleTickShoulderReadyFlickerRecoversWithinSameSolveSeq() {
+		// Invariant: a transient 1-tick shoulderReady=false flicker holds on that tick
+		// and re-arms cleanly within the same solveSeq once cleared, while sustained
+		// chest loss (>= 0.25 s) still retires the solve permanently.
+		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
+		val rig = ActuatorRig(hasWaist = true, hasArms = true, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.stepTicks(count = 500, dtS = 0.005)
+			rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7), armMask = 2, psiArmR = 18.0)
+			rig.stepTicks(count = 100, dtS = 0.005)
+
+			val beforeFlicker = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(beforeFlicker > 0.0, "R_UA should start advancing before flicker, got $beforeFlicker")
+
+			// 1-tick chest credibility flicker (> 35 deg) on the same solveSeq: hold on flicker tick.
+			val pub = rig.publication!!
+			val origChest = pub.psiBgDeg[IkDefaults.IMU_CHEST]
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = 40.0
+			rig.stepTicks(count = 1, dtS = 0.005)
+			assertEquals(
+				beforeFlicker,
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Arm must hold on the shoulderReady=false flicker tick",
+			)
+
+			// Flicker clears on the exact same solveSeq: arm must resume advancing cleanly.
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = origChest
+			rig.stepTicks(count = 100, dtS = 0.005)
+			val afterRecovery = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(
+				afterRecovery > beforeFlicker + 0.1,
+				"Arm must resume within same solveSeq after 1-tick flicker ($beforeFlicker -> $afterRecovery)",
+			)
+
+			// Sustained chest loss (0.30 s >= 0.25 s) must retire the solve permanently.
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = 40.0
+			rig.stepTicks(count = 60, dtS = 0.005)
+			assertEquals(afterRecovery, rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+			pub.psiBgDeg[IkDefaults.IMU_CHEST] = origChest
+			rig.stepTicks(count = 100, dtS = 0.005)
+			assertEquals(
+				afterRecovery,
+				rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA),
+				1e-12,
+				"Sustained chest loss must keep the retired solve held until a new solve arrives",
+			)
+		} finally {
+			rig.shutdown()
+		}
+	}
+
+	@Test
+	fun testLaggedObsBridgedDoesNotWipeDisplayFastMaskAndZeroCrossingClampHolds() {
+		// Invariant: (1) a barely-non-reducing lagged OBS_BRIDGED estimate must not enter
+		// fusionMask or wipe displayFastMask when fresh SVF4 requests a larger same-sign step;
+		// (2) backgroundStep's fresh-fast boundary clamp stays active across a zero-crossing.
+		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
+		val rig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.10
+			rig.actuator.seedRefEqualizeState(
+				doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -15.85, 0.0, 0.0),
+				isUprightStart = true,
+			)
+			rig.yawDriftDeg[IkDefaults.IMU_R_SHIN] = -21.41
+			rig.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 2800)
+
+			// Publish lagged OBS_BRIDGED at -15.97 (0.12 deg past -15.85, non-reducing) with high precision.
+			val obsBody = IntArray(7) {
+				if (it == IkDefaults.IMU_R_SHIN) BackgroundReferenceEstimator.OBS_BRIDGED else BackgroundReferenceEstimator.OBS_OBSERVED
+			}
+			val psiBody = DoubleArray(7) { if (it == IkDefaults.IMU_R_SHIN) -15.97 else 0.0 }
+			rig.publishSyntheticBg(psiBodyDeg = psiBody, obsBody = obsBody, sigmaBodyDeg = 1.0, bodyDiagPrec = 4000.0)
+			rig.stepTicks(count = 1, dtS = 0.005)
+
+			val target = DoubleArray(9)
+			rig.actuator.getTargetYawDegCopy(target)
+			assertTrue(
+				target[IkDefaults.IMU_R_SHIN] < -20.0,
+				"Fresh SVF4 target must survive lagged OBS_BRIDGED, got target=${target[IkDefaults.IMU_R_SHIN]}",
+			)
+			rig.stepTicks(count = 399, dtS = 0.005)
+			val reached = rig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN)
+			assertTrue(
+				reached < -16.6,
+				"R_SH must continue slewing toward fresh -21.41 instead of trapping at -15.97, got $reached",
+			)
+		} finally {
+			rig.shutdown()
+		}
+
+		// Part 2: zero-crossing clamp in backgroundStep stays active after crossing 0.0.
+		val crossRig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = true)
+		try {
+			crossRig.seedConvergedStraps()
+			crossRig.ampScale = 0.10
+			crossRig.actuator.seedRefEqualizeState(
+				doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.8, 0.0, 0.0),
+				isUprightStart = true,
+			)
+			crossRig.yawDriftDeg[IkDefaults.IMU_R_SHIN] = 0.4
+			crossRig.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 2800)
+			crossRig.publishSyntheticBg(
+				psiBodyDeg = DoubleArray(7) { if (it == IkDefaults.IMU_R_SHIN) 20.0 else 0.0 },
+				sigmaBodyDeg = 2.5,
+			)
+			crossRig.stepTicks(count = 1, dtS = 0.005)
+			val boundary = crossRig.actuator.getSvfObsDeg(IkDefaults.IMU_R_SHIN)
+			assertTrue(boundary > 0.1, "Expected positive fresh boundary across zero, got $boundary")
+			repeat(180) {
+				crossRig.stepTicks(count = 1, dtS = 0.005)
+				assertTrue(
+					crossRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN) <= boundary + 1e-9,
+					"Zero-crossing reduction must stay clamped at fresh boundary $boundary, got ${crossRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN)}",
+				)
+			}
+			assertEquals(boundary, crossRig.actuator.getAppliedYawDeg(IkDefaults.IMU_R_SHIN), 1e-9)
+		} finally {
+			crossRig.shutdown()
+		}
+	}
+
+	@Test
+	fun testBodyHeadingStrapWeightsMinEigFloor() {
+		// Invariant: BodyHeading.strapWeights loop bypass requires minEig >= 3.0 on all three
+		// torso loop edges (E0, E1, E8), matching w_strap = smoothstep(3.0, 12.0, minEig).
+		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
+		val out = DoubleArray(7)
+		val tiny = DoubleArray(9) { 0.05 }
+		BodyHeading.strapWeights(tiny, hasWaist = true, out = out, torsoSupport = 1.0)
+		assertEquals(1.0, out[IkDefaults.IMU_CHEST], 1e-12)
+		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12, "Unconverged minEig < 3.0 must not unlock HIP strapWeight")
+		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12, "Unconverged minEig < 3.0 must not unlock WAIST strapWeight")
+		for (k in 3..6) assertEquals(0.0, out[k], 1e-12, "Leg slot $k must inherit 0.0 torso strapWeight")
+
+		val belowFloor = doubleArrayOf(2.99, 12.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 2.99)
+		BodyHeading.strapWeights(belowFloor, hasWaist = true, out = out, torsoSupport = 1.0)
+		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(1.0, out[IkDefaults.IMU_WAIST], 1e-12)
+
+		val atFloor = doubleArrayOf(3.0, 3.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 3.0)
+		BodyHeading.strapWeights(atFloor, hasWaist = true, out = out, torsoSupport = 0.85)
+		assertEquals(0.85, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(0.85, out[IkDefaults.IMU_WAIST], 1e-12)
+		assertEquals(0.85, out[IkDefaults.IMU_L_THIGH], 1e-12)
+
+		val withNan = doubleArrayOf(Double.NaN, 5.0, 12.0, 12.0, 12.0, 12.0, 0.0, 0.0, 5.0)
+		BodyHeading.strapWeights(withNan, hasWaist = true, out = out, torsoSupport = 1.0)
+		assertEquals(0.0, out[IkDefaults.IMU_HIP], 1e-12)
+		assertEquals(0.0, out[IkDefaults.IMU_WAIST], 1e-12)
+	}
+
+	@Test
+	fun testSvf4FastObserverSmoothGainRampAndPauseFrozenCalWindow() {
+		// Invariant: (1) CHEST/HIP gain ramps smoothly from 0.0 at local=180.0 with no 0.0->0.80 cliff
+		// while preserving weak-room protection (gain==0 for local<=180); (2) paused wall time does
+		// not expire CAL_WINDOW_MAX_S (60 s).
+		// Tier 1 (parallel-safe, <= 1 core, < 128 MB RAM).
+		for (slot in intArrayOf(IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST)) {
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 150.0, 150.0, 1.0), 1e-12)
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 179.99, 250.0, 1.0), 1e-12)
+			assertEquals(0.0, Svf4FastObserver.nodeGain(slot, 180.0, 250.0, 1.0), 1e-12)
+			val justAbove = Svf4FastObserver.nodeGain(slot, 180.5, 250.0, 1.0)
+			assertTrue(
+				justAbove > 0.0 && justAbove < 0.02,
+				"Slot $slot must ramp smoothly above 180 (no 0.80 cliff), got $justAbove",
+			)
+			var prev = 0.0
+			for (step in 180..260) {
+				val local = step.toDouble()
+				val room = if (slot == IkDefaults.IMU_CHEST) local else 260.0
+				val g = Svf4FastObserver.nodeGain(slot, local, room, 1.0)
+				assertTrue(g >= prev - 1e-12, "Slot $slot gain must be non-decreasing at local=$local")
+				assertTrue(g - prev < 0.02, "Slot $slot gain discontinuity at local=$local: ${g - prev}")
+				prev = g
+			}
+			assertEquals(1.0, Svf4FastObserver.nodeGain(slot, 260.0, 260.0, 1.0), 1e-12)
+		}
+		assertEquals(0.0, Svf4FastObserver.nodeGain(IkDefaults.IMU_L_SHIN, 180.0, 250.0, 1.0), 1e-12)
+		val limbPartial = Svf4FastObserver.nodeGain(IkDefaults.IMU_L_SHIN, 300.0, 150.0, 1.0)
+		assertTrue(limbPartial > 0.1 && limbPartial < 0.5, "Limb partial-room cap out of range: $limbPartial")
+
+		// Pause for 70 s (> CAL_WINDOW_MAX_S = 60 s) after 5 s active: active elapsed stays < 60 s so cal locks.
+		val rig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = false)
+		try {
+			rig.seedConvergedStraps()
+			rig.ampScale = 0.08
+			rig.yawDriftDeg.fill(10.0)
+			rig.actuator.onFullReset(headingAligned = true)
+			rig.stepTicks(count = 1000, dtS = 0.005)
+			rig.actuator.onPauseTrackingChanged(true)
+			rig.timeNs += 70_000_000_000L
+			rig.actuator.onPauseTrackingChanged(false)
+			rig.stepTicks(count = 2800, dtS = 0.005, runObserverEvery = 700)
+			rig.stepTicks(count = 1, dtS = 0.005)
+			assertTrue(rig.actuator.isCalLocked(), "Paused wall time must not expire CAL_WINDOW_MAX_S")
+		} finally {
+			rig.shutdown()
+		}
+	}
 }

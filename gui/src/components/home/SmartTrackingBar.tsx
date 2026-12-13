@@ -129,9 +129,7 @@ export function SmartTrackingBar() {
 
   const solving = mounting?.state === 'SOLVING';
   const mountingActive = !!mounting && mounting.state !== 'IDLE';
-  const mountResultKey = mounting?.lastResult
-    ? `${mounting.lastResult.summary}|${mounting.savedRecordingName ?? ''}`
-    : null;
+  const mountResultKey = mounting?.lastResult?.summary ?? null;
   const showMountResult =
     !!mounting &&
     mounting.state === 'IDLE' &&

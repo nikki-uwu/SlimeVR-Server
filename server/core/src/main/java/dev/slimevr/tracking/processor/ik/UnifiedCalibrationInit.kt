@@ -88,6 +88,13 @@ internal fun UnifiedCalibrationSolver.isS1AccelUsable(
 	k: Int,
 ): Boolean = k in activeSet && proc.slotIsImu[k] && proc.slotHasAccel[k] && !quarantined[k] && coresets.aSvf[k] != null
 
+private fun selectSvfRows(src: DoubleArray, stride: Int, rows: IntArray, mUse: Int, mS: Int): DoubleArray {
+	if (mUse == mS) return src
+	val out = DoubleArray(mUse * stride)
+	for (i in 0 until mUse) System.arraycopy(src, rows[i] * stride, out, i * stride, stride)
+	return out
+}
+
 internal fun UnifiedCalibrationSolver.computeSvfRelYaw(
 	proc: PreprocessedStream,
 	coresets: ChainCoresets,
@@ -120,16 +127,10 @@ internal fun UnifiedCalibrationSolver.computeSvfRelYaw(
 		outPhiR2.fill(0.0)
 		return
 	}
-	fun selected(src: DoubleArray, stride: Int): DoubleArray {
-		if (mUse == mS) return src
-		val out = DoubleArray(mUse * stride)
-		for (i in 0 until mUse) System.arraycopy(src, rows[i] * stride, out, i * stride, stride)
-		return out
-	}
-	val ap = selected(coresets.aSvf[parentK]!!, 3)
-	val kp = selected(coresets.ktSvf[parentK]!!, 9)
-	val ac = selected(coresets.aSvf[childK]!!, 3)
-	val kc = selected(coresets.ktSvf[childK]!!, 9)
+	val ap = selectSvfRows(coresets.aSvf[parentK]!!, 3, rows, mUse, mS)
+	val kp = selectSvfRows(coresets.ktSvf[parentK]!!, 9, rows, mUse, mS)
+	val ac = selectSvfRows(coresets.aSvf[childK]!!, 3, rows, mUse, mS)
+	val kc = selectSvfRows(coresets.ktSvf[childK]!!, 9, rows, mUse, mS)
 	val pf = pairAccelFitFast(ap, kp, ac, kc, mUse, nYaw = 18, ridge = 0.05, sc = pfScratch)
 	var sp2 = 0.0
 	var sc2 = 0.0
@@ -177,6 +178,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 	svfOut: DoubleArray,
 ): DoubleArray {
 	// 1. CHEST phi_CH (anchored by FK + HMD->CHEST zpSVF4 gated on avgPow >= 0.02 and R^2)
+	checkCalculation()
 	if (SLOT_CHEST in activeSet) {
 		val rtCh = coresets.rtLower[SLOT_CHEST]!!
 		val cFk = DoubleArray(36)
@@ -247,6 +249,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 	}
 
 	// 2. WAIST phi_WA (tilt-energy gated c_ori so calm sway noise never overrides zpSVF4)
+	checkCalculation()
 	if (SLOT_WAIST in activeSet) {
 		val phiWaAcc: Double
 		val r2Wa: Double
@@ -325,6 +328,7 @@ internal fun UnifiedCalibrationSolver.initTorsoAzimuthS1(
 	}
 
 	// 3. HIP phi_HIP (tilt-energy gated c_ori + strong parent/HMD zpSVF4 anchoring)
+	checkCalculation()
 	if (SLOT_HIP in activeSet) {
 		val parK = if (SLOT_WAIST in activeSet) SLOT_WAIST else SLOT_CHEST
 		val phiHpAcc: Double
@@ -574,6 +578,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 	val vShZ = Array(24) { DoubleArray(mL) }
 	val costFk2d = DoubleArray(24 * 24)
 	for (sideIdx in 0 until 2) {
+		checkCalculation()
 		val thK = legThSlots[sideIdx]
 		val shK = legShSlots[sideIdx]
 		if (thK !in activeSet || shK !in activeSet) continue
@@ -603,6 +608,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		}
 		var minFk = Double.POSITIVE_INFINITY
 		for (gTh in 0 until 24) {
+			checkCalculation()
 			val tx = vThX[gTh]
 			val tz = vThZ[gTh]
 			for (gSh in 0 until 24) {
@@ -645,6 +651,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 		var bestGSh = 0
 		var bestTot = Double.POSITIVE_INFINITY
 		for (gTh in 0 until 24) {
+			checkCalculation()
 			val tx = vThX[gTh]
 			val tz = vThZ[gTh]
 			val cAccTh = 0.5 * (1.0 - cos(grid24[gTh] - phiThAcc))
@@ -673,6 +680,7 @@ internal fun UnifiedCalibrationSolver.globalS1AzimuthInit(
 	val footShSlots = intArrayOf(SLOT_L_SH, SLOT_R_SH)
 	val footFtSlots = intArrayOf(SLOT_L_FOOT, SLOT_R_FOOT)
 	for (sideIdx in 0 until 2) {
+		checkCalculation()
 		val shK = footShSlots[sideIdx]
 		val ftK = footFtSlots[sideIdx]
 		if (ftK !in activeSet) continue
@@ -823,6 +831,7 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 			val rawYawOk = BooleanArray(n)
 			val i0 = stand.i0.coerceIn(0, n - 1)
 			for (ti in torsoSlots.indices) {
+				checkCalculation()
 				val slotK = torsoSlots[ti]
 				val qf = proc.qFilt[slotK]!!
 				val okSlot = proc.imuOk[slotK]
@@ -1006,6 +1015,7 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 				var bestA = angs[0]
 				var bestC = Double.POSITIVE_INFINITY
 				for (a in 0 until m) {
+					if ((a and 31) == 0) checkCalculation()
 					var c = 0.0
 					for (b in 0 until m) c += wts[b] * abs(IkMath.wrapRad(angs[b] - angs[a]))
 					if (c < bestC) {
@@ -1069,6 +1079,7 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 		val cp = cos(phiCh)
 		val sp = sin(phiCh)
 		for (i in 0 until n) {
+			if ((i and 255) == 0) checkCalculation()
 			if (!proc.hmdOk[i] || (okCh != null && !okCh[i])) continue
 			val qo = i * 4
 			IkMath.quatToMat3(qCh[qo].toDouble(), qCh[qo + 1].toDouble(), qCh[qo + 2].toDouble(), qCh[qo + 3].toDouble(), rTmp, 0)
@@ -1138,6 +1149,7 @@ internal fun UnifiedCalibrationSolver.initUpperArmAzimuths(
 	val v3 = DoubleArray(3)
 
 	for (sideIdx in 0 until 2) {
+		checkCalculation()
 		val uaK = uaSlots[sideIdx]
 		if (uaK !in activeSet) continue
 		val ad = armBySide[sideIdx]
@@ -1226,6 +1238,7 @@ internal fun UnifiedCalibrationSolver.initUpperArmAzimuths(
 				sumBend += wb
 			}
 			if (sumBend > 0.2) {
+				checkCalculation()
 				IkMath.rotYMat3(phiUa, ryUaL, 0)
 				var bestDy = 0.0
 				var bestC = Double.POSITIVE_INFINITY
@@ -1292,6 +1305,7 @@ internal fun UnifiedCalibrationSolver.computeKneeFlexionDamperGain(
 	) {
 		return lowerDamperGain
 	}
+	checkCalculation()
 	val nFull = proc.n
 	val gMin = 0.15
 	val rawDamper = DoubleArray(nFull) { 1.0 }
@@ -1557,6 +1571,7 @@ internal fun UnifiedCalibrationSolver.runWristIrlsGn(
 	val jPhiArr = DoubleArray(mObs)
 
 	for (it in 0 until 20) {
+		checkCalculation()
 		for (aIdx in 0 until nG) {
 			cpArm[aIdx] = cos(phiPerArm[aIdx])
 			spArm[aIdx] = sin(phiPerArm[aIdx])
@@ -1749,6 +1764,7 @@ internal fun UnifiedCalibrationSolver.evalWristCandidate(
 	useOpticalZero: Boolean,
 	useUnprojCtrl: Boolean = false,
 ): WristCand {
+	checkCalculation()
 	val nG = group.size
 	val pwPerArm = Array(nG) { DoubleArray(group[it].m * 3) }
 	val phiPerArm = DoubleArray(nG)
@@ -1819,6 +1835,7 @@ internal fun UnifiedCalibrationSolver.tryRefineErgonomicGripCand(
 	hZ: Double,
 	sigWShCm: Double,
 ): WristCand {
+	checkCalculation()
 	val dHand = hypot(hY, hZ)
 	if (dHand <= 1e-4) return winner
 	val nG = group.size
@@ -2084,6 +2101,7 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 	}
 
 	for (group in armGroups) {
+		checkCalculation()
 		val nG = group.size
 		val totalM = group.sumOf { it.m }
 		if (totalM < 6) continue

@@ -45,6 +45,7 @@ import solarxr_protocol.datatypes.TrackerIdT
 import solarxr_protocol.rpc.ResetType
 import java.util.*
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Consumer
 import kotlin.collections.ArrayList
@@ -134,6 +135,10 @@ class VRServer @JvmOverloads constructor(
 
 	val serverGuards = ServerGuards()
 
+	@Volatile
+	private var shutdownRequested = false
+	private val ikHeadingShutdownDone = AtomicBoolean(false)
+
 	init {
 		deviceManager = DeviceManager(this)
 		serialHandler = serialHandlerProvider(this)
@@ -190,8 +195,21 @@ class VRServer @JvmOverloads constructor(
 		try {
 			Runtime.getRuntime().addShutdownHook(
 				Thread({
-					if (humanPoseManager.isSkeletonPresent) {
-						humanPoseManager.skeleton.ikHeadingManager.shutdown()
+					shutdownRequested = true
+					interrupt()
+					if (isAlive && Thread.currentThread() !== this) {
+						try {
+							join(SHUTDOWN_JOIN_TIMEOUT_MS)
+						} catch (_: InterruptedException) {
+							Thread.currentThread().interrupt()
+						}
+					}
+					if (!isAlive) {
+						shutdownIkHeadingOnce()
+					} else if (humanPoseManager.isSkeletonPresent) {
+						// Pose thread is still blocked after timeout; flush the thread-safe
+						// recorder without racing pose-thread CalibLifecycle fields.
+						humanPoseManager.skeleton.highRateRecorder.shutdown()
 					}
 				}, "IkHeading-Shutdown"),
 			)
@@ -254,12 +272,19 @@ class VRServer @JvmOverloads constructor(
 		queueTask { humanPoseManager.addSkeletonUpdatedCallback(consumer) }
 	}
 
+	private fun shutdownIkHeadingOnce() {
+		if (!ikHeadingShutdownDone.compareAndSet(false, true)) return
+		if (humanPoseManager.isSkeletonPresent) {
+			humanPoseManager.skeleton.ikHeadingManager.shutdown()
+		}
+	}
+
 	@VRServerThread
 	override fun run() {
 		var seenSchedGen = -1
 		trackersServer.start()
 		try {
-			while (true) {
+			while (!shutdownRequested) {
 				val curSchedGen = IkThreadSchedulerHook.configGeneration.get()
 				if (curSchedGen != seenSchedGen) {
 					seenSchedGen = curSchedGen
@@ -295,9 +320,7 @@ class VRServer @JvmOverloads constructor(
 				}
 			}
 		} finally {
-			if (humanPoseManager.isSkeletonPresent) {
-				humanPoseManager.skeleton.ikHeadingManager.shutdown()
-			}
+			shutdownIkHeadingOnce()
 		}
 	}
 
@@ -509,6 +532,7 @@ class VRServer @JvmOverloads constructor(
 	}
 
 	companion object {
+		private const val SHUTDOWN_JOIN_TIMEOUT_MS = 3_000L
 		private val nextLocalTrackerId = AtomicInteger()
 		lateinit var instance: VRServer
 			private set

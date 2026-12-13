@@ -56,6 +56,7 @@ class HeadingActuator @JvmOverloads constructor(
 		const val SVF_DISPATCH_INTERVAL_NS = 3_500_000_000L
 		private const val GAZE_DEBOUNCE_S = 0.40
 		private const val GAZE_THRESH_DEG = 18.0
+		private const val SHOULDER_LOSS_RETIRE_S = 0.25
 		private const val FAST_LIFETIME_NS = SVF_DISPATCH_INTERVAL_NS + 400_000_000L
 		private const val CONTROL_NOISE_SQ = 0.70 * 0.70
 		private const val LIVE_CAP = 1.0 / (6.0 * DEG_TO_RAD * 6.0 * DEG_TO_RAD)
@@ -169,6 +170,8 @@ class HeadingActuator @JvmOverloads constructor(
 	private val chol = DoubleArray(49)
 	private val y = DoubleArray(49)
 	private var fusionMask = 0
+	private var reducingMask = 0
+	private var shoulderLossDuration = 0.0
 	private var previousAllowed = 0
 	private var previousSolve = -1L
 	private var previousFast = -1L
@@ -311,8 +314,11 @@ class HeadingActuator @JvmOverloads constructor(
 	private fun forgetCommands(retainAcquisition: Boolean = false) {
 		observation = null
 		displayFastMask = 0
+		anchorMask.fill(false)
 		roomMask = 0
 		fusionMask = 0
+		reducingMask = 0
+		shoulderLossDuration = 0.0
 		previousAllowed = 0
 		previousSolve = -1L
 		invalidThrough = max(invalidThrough, newestSolve)
@@ -322,12 +328,16 @@ class HeadingActuator @JvmOverloads constructor(
 		for (arm in arms) arm.reset(retainAcquisition)
 	}
 
-	private fun interrupt() {
+	private fun interrupt(resetChipClock: Boolean = true) {
 		forgetCommands()
 		fast.flush()
 		onlineGlance = 0.0
 		displayGlance = 0.0
 		lastNs = 0L
+		if (resetChipClock) {
+			lastChipTickNs = 0L
+			chipReceipt.fill(0L)
+		}
 		upright = false
 		inSeat = false
 		tiltDuration = 0.0
@@ -381,7 +391,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onHmdStabilizing(isStabilizing: Boolean) {
 		if (stabilizing == isStabilizing) return
 		stabilizing = isStabilizing
-		interrupt()
+		interrupt(resetChipClock = false)
 	}
 
 	@Synchronized
@@ -597,7 +607,7 @@ class HeadingActuator @JvmOverloads constructor(
 		val elapsed = (nowNs - lastNs) * 1e-9
 		val worn = !stabilizing && bus.hmdFresh && bus.hasQHmd && !posture.hmdOffHead
 		if ((!worn) != offHead || (lastNs != 0L && (elapsed < 0.0 || elapsed > FrontEndSignalBus.MAX_DT_S))) {
-			interrupt()
+			interrupt(resetChipClock = false)
 			offHead = !worn
 		}
 		val dt = if (lastNs == 0L) 0.0 else elapsed
@@ -647,17 +657,18 @@ class HeadingActuator @JvmOverloads constructor(
 			applied.copyInto(target)
 			return
 		}
+		val result = fast.take(nowNs, strapEstimator)
 		val obs = observation
-		if (obs != null && (nowNs - obs.sampleNs > FAST_LIFETIME_NS || fast.seated)) {
+		if (obs != null && (nowNs - obs.sampleNs > FAST_LIFETIME_NS || fast.seated || fast.isRevisionInvalidated(obs.revision))) {
 			observation = null
 			displayFastMask = 0
+			anchorMask.fill(false)
 		} else if (obs != null) {
 			// A broken path needs a new measurement before it can command
 			// the display or contradict a later historical correction.
 			displayFastMask = displayFastMask and roomMask
 			for (k in 0..6) if (roomMask and (1 shl k) == 0) anchorMask[k] = false
 		}
-		val result = fast.take(nowNs)
 		onlineGlance = glance(onlineGlance, chestReference(result ?: observation), dt)
 		if (result != null) acceptFast(result)
 		if (upright && !fast.seated && !isSidewaysGaze() && observation != null) {
@@ -776,6 +787,7 @@ class HeadingActuator @JvmOverloads constructor(
 			rhs[i] = sum
 		}
 		if (!IkMath.solveSpdCholeskyInPlace(7, matrix, rhs, delta, chol)) return 0
+		reducingMask = 0
 		for (k in 0..6) {
 			val bit = 1 shl k
 			if (anchors and bit == 0) continue
@@ -784,26 +796,40 @@ class HeadingActuator @JvmOverloads constructor(
 				anchors = anchors and bit.inv()
 				continue
 			}
+			val obs = observation
+			val hasFreshFast = obs != null && anchorMask[k]
+			val isReducing = reducing(applied[k], change)
 			// A directional change towards zero needs a measured angle and
 			// a supported attachment. Taper between strong observations and
 			// the usable body uncertainty limit, including elapsed time.
-			val confidence = if (reducing(applied[k], change)) {
+			val confidence = if (isReducing) {
 				val sigma = r.sigmaBgDeg[k]
 				val sigmaNow = sqrt(sigma * sigma + CONTROL_NOISE_SQ * age)
 				// Compare the actual signed proposal after fusion. A missing
 				// fast measurement has no vote against an observed reduction.
-				val obs = observation
-				val opposed = obs != null && anchorMask[k] && change * wrapDeg(obs.angle[k] - applied[k]) < 0.0
+				val opposed = hasFreshFast && change * wrapDeg(obs.angle[k] - applied[k]) < 0.0
 				val measured = when {
 					opposed -> 0.0
 					r.obsState[k] == OBS_OBSERVED -> 1.0
 					else -> agreement[k]
 				}
 				if (strapWeight[k] < 1.0) 0.0 else measured * ramp(12.0, 4.0, sigmaNow)
+			} else if (r.obsState[k] == OBS_BRIDGED && hasFreshFast) {
+				// Do not let a lagged bridge overtake a fresh fast fit that
+				// disagrees or requests a larger step in the same direction.
+				val obsStep = wrapDeg(obs.angle[k] - applied[k])
+				val fastStep = if (displayFastMask and bit != 0) wrapDeg(fastTarget[k] - applied[k]) else 0.0
+				val lagged = change * obsStep <= 0.0 ||
+					(displayFastMask and bit != 0 && (fastStep * change < 0.0 || abs(fastStep) > abs(change)))
+				if (lagged) 0.0 else 1.0
 			} else {
 				1.0
 			}
-			if (confidence == 0.0) anchors = anchors and bit.inv()
+			if (confidence == 0.0) {
+				anchors = anchors and bit.inv()
+			} else if (isReducing) {
+				reducingMask = reducingMask or bit
+			}
 			fused[k] = wrapDeg(applied[k] + confidence * change)
 		}
 		return anchors
@@ -844,6 +870,7 @@ class HeadingActuator @JvmOverloads constructor(
 		previousFast = sample
 		previousRevision = revision
 		refreshAt = now + 1.0
+		reducingMask = 0
 		fusionMask = if (r != null && allowed != 0) blendBody(r, allowed, now - r.tPubSec) else 0
 		// Once a slot has moved under a newer source the old fast proposal
 		// is spent. The next accepted fast result may take over immediately.
@@ -867,9 +894,10 @@ class HeadingActuator @JvmOverloads constructor(
 		val boost = speed * ramp(4.0, 10.0, magnitude) * ramp(2.0, 4.0, magnitude / max(sigma, 1.0))
 		val next = boundedStep(current, error, gain, dt * (MAX_SLEW_DEG_PER_S + boost))
 		// A cached reduction can reach the fast observation before the
-		// next fusion. Spend only the part both fits still support.
+		// next fusion. Spend only the part both fits still support,
+		// keeping the boundary active even after crossing zero.
 		val obs = observation
-		if (obs != null && anchorMask[k] && reducing(current, error)) {
+		if (obs != null && anchorMask[k] && (reducingMask and (1 shl k) != 0 || reducing(current, error))) {
 			val remaining = wrapDeg(obs.angle[k] - current)
 			val step = wrapDeg(next - current)
 			if (step * remaining <= 0.0 || abs(step) >= abs(remaining)) {
@@ -922,12 +950,12 @@ class HeadingActuator @JvmOverloads constructor(
 		val r = if (eligible(bgRes, nowSec)) bgRes else null
 		if (yawGaugeLedger != null) yawGaugeLedger.copyOmYawCompRad(compensation)
 		val chestYaw = if (r != null) wrapDeg(r.psiBgDeg[2] - compensation[2] * RAD_TO_DEG) else Double.NaN
-		val credible = r != null &&
+		val rChestValid = r != null &&
 			r.obsState[2] != OBS_UNOBSERVABLE &&
 			r.sigmaBgDeg[2] >= 0.0 &&
 			r.sigmaBgDeg[2] <= 15.0 &&
-			chestYaw.isFinite() &&
-			abs(wrapDeg(chestYaw - chestReference(observation))) <= 35.0
+			chestYaw.isFinite()
+		val credible = rChestValid && abs(wrapDeg(chestYaw - chestReference(observation))) <= 35.0
 		displayGlance = if (credible) glance(displayGlance, chestYaw, dtS) else onlineGlance
 		val pose = upright && !fast.seated
 		val obs = observation
@@ -953,11 +981,16 @@ class HeadingActuator @JvmOverloads constructor(
 		}
 		var used = fusionMask != 0
 		val shoulderReady = credible && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
-		val armResult = if (shoulderReady) r else null
+		shoulderLossDuration = when {
+			!rChestValid -> SHOULDER_LOSS_RETIRE_S
+			shoulderReady -> 0.0
+			else -> shoulderLossDuration + dtS
+		}
+		val armResult = if (rChestValid && shoulderLossDuration < SHOULDER_LOSS_RETIRE_S) r else null
 		for (side in 0..1) {
 			// A later withdrawal retires the command even during a glance.
 			val arm = arms[side]
-			if (!arm.accepts(side, armResult, nowSec) || armResult == null) continue
+			if (!arm.accepts(side, armResult, nowSec) || armResult == null || !shoulderReady) continue
 			val required = 4 or (128 shl side)
 			if (!pose || displayGlance > 0.0 || usableMask and required != required || !(motion || arm.acceleration >= 0.20)) continue
 			if (advanceArm(side, armResult, nowSec, dtS)) used = true

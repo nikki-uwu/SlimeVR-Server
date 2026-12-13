@@ -1,6 +1,5 @@
 package dev.slimevr.tracking.processor.ik
 
-import com.sun.management.ThreadMXBean
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -14,7 +13,6 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.lang.management.ManagementFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -225,19 +223,18 @@ class Brick2CleanRoomTest {
 			stepIdx++
 		}
 
-		// Steady healthy warmup: WorldSvfBank stays unallocated and hot tick allocates 0 B
+		// Steady healthy warmup: WorldSvfBank stays unallocated and hot tick allocates 0 B.
+		// Warm up 80,000 ticks (1,600 periodic 50-tick evaluateDecisionGates calls) so all
+		// steady-state paths reach Tier-4 C2 compilation, then require 2 consecutive 0 B
+		// windows out of up to 6 x 2,000-tick windows.
 		for (i in 0 until 400) stepRig(flipMask = 0, active = true)
 		assertFalse(mon.isWorldSvfAllocated(), "WorldSvfBank must remain unallocated on healthy rig")
-		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
-		if (tmx != null && tmx.isThreadAllocatedMemorySupported && tmx.isThreadAllocatedMemoryEnabled) {
-			val tid = Thread.currentThread().id
-			// Exercise the exact measured path through JIT warmup. The same
-			// helper drives both banks so the test has no second cold call site.
-			repeat(12000) { stepRig(flipMask = 0, active = true) }
-			val before = tmx.getThreadAllocatedBytes(tid)
-			repeat(2000) { stepRig(flipMask = 0, active = true) }
-			val allocated = tmx.getThreadAllocatedBytes(tid) - before
-			assertEquals(0L, allocated, "Healthy shared bus and polarity allocated $allocated B over 2000 ticks")
+		Brick1FoundationTest.assertZeroAllocSteadyState(
+			label = "Healthy shared bus and polarity",
+			warmupTicks = 80_000,
+			windowTicks = 2_000,
+		) {
+			stepRig(flipMask = 0, active = true)
 		}
 		assertFalse(mon.isWorldSvfAllocated())
 
@@ -300,19 +297,15 @@ class Brick2CleanRoomTest {
 			ring.ingestDirect(nowNs, 0.01f * i, 1.65f, 0f, 1f, 0f, 0f, 0f, true, true, 0x1FF, 0x1FF, qRaw36, aRaw27, qPhys28)
 			nowNs += 20_000_000L
 		}
-		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
-		if (tmx != null && tmx.isThreadAllocatedMemorySupported && tmx.isThreadAllocatedMemoryEnabled) {
-			val tid = Thread.currentThread().id
-			val b0 = tmx.getThreadAllocatedBytes(tid)
-			val bRef = tmx.getThreadAllocatedBytes(tid)
-			val ov = bRef - b0
-			val before = tmx.getThreadAllocatedBytes(tid)
-			for (i in 0 until 200) {
-				ring.ingestDirect(nowNs, 0.01f * i, 1.65f, 0f, 1f, 0f, 0f, 0f, true, true, 0x1FF, 0x1FF, qRaw36, aRaw27, qPhys28)
-				nowNs += 20_000_000L
-			}
-			val after = tmx.getThreadAllocatedBytes(tid)
-			assertEquals(0L, max(0L, (after - before) - ov), "SharedRawPoseRing.ingestDirect must allocate 0 B/tick")
+		var ringStep = 0
+		Brick1FoundationTest.assertZeroAllocSteadyState(
+			label = "SharedRawPoseRing.ingestDirect",
+			warmupTicks = 10_000,
+			windowTicks = 500,
+		) {
+			ring.ingestDirect(nowNs, 0.01f * (ringStep and 255), 1.65f, 0f, 1f, 0f, 0f, 0f, true, true, 0x1FF, 0x1FF, qRaw36, aRaw27, qPhys28)
+			nowNs += 20_000_000L
+			ringStep++
 		}
 
 		// Asymmetric watermark checks

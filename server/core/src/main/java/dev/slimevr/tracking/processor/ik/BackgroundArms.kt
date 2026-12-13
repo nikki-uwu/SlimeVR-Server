@@ -173,6 +173,15 @@ internal class BackgroundArms(val w: BgWindow) {
 		return w.neck[k] + half * w.b[k] - w.geometry.drop * w.b[COLUMN + k]
 	}
 	private fun t(j: Int) = w.time(j * 2)
+	private fun evidenceTime(j: Int): Double {
+		val i = j * 2
+		val seq = w.start + i - 1L
+		return if (seq >= 0L && w.measured(i, HAND_CARRIED shl side)) {
+			w.ring.t[index(seq)]
+		} else {
+			w.time(i)
+		}
+	}
 	private fun tilt(j: Int) = terms[7 * j + 3].toDouble()
 	private fun reach(j: Int) = terms[7 * j + 4].toDouble()
 	private fun near(j: Int) = terms[7 * j + 5].toDouble()
@@ -796,7 +805,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		val peak = ll[base + best]
 		for (k in base until base + CELLS) ll[k] -= peak
 		bin.rangeWeight = weight
-		bin.source = t(last)
+		bin.source = evidenceTime(last)
 	}
 
 	private fun direction(failed: Boolean, change: Double) = when {
@@ -972,7 +981,7 @@ internal class BackgroundArms(val w: BgWindow) {
 				if (z <= 0.05 || r < 0.12) continue
 				val tilt = asin((carryingOffset(phi, bin.radius) / r).coerceIn(-0.90, 0.90))
 				if (n < tmp.size) tmp[n++] = wrapRad(atan2(x, z) - tilt)
-				last = t(j)
+				last = evidenceTime(j)
 			}
 			if (n >= 10) {
 				medians[count++] = center(tmp, n)
@@ -1054,7 +1063,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			peak = max(peak, scores[base + k])
 		}
 		for (k in base until base + CELLS) scores[k] -= peak
-		bin.source = max(t(last), bin.source)
+		bin.source = max(evidenceTime(last), bin.source)
 	}
 
 	/** The distance slope that is constant within one pose group may be a grip

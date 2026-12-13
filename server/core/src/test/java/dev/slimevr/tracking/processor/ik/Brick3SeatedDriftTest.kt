@@ -1,6 +1,7 @@
 package dev.slimevr.tracking.processor.ik
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.Random
@@ -28,6 +29,10 @@ import kotlin.math.tan
  *    to `< 1e-14`, preserves DC steady state, and flushes `< 1e-20` subnormals to `0.0`.
  * 4. `DspFilters.initRadix2FftTables` / `makeHannWindow` / `radix2FftInPlace` match direct
  *    DFT to `< 1e-11` and preserve exact Hann window symmetry.
+ * 5. A two-boundary `(40, 50] ms` bracketed hitch pushes at most one hip, STFT, and `g_pcb`
+ *    sample from the single late packet while preserving 5 s block rate parity.
+ * 6. A delayed tick (`dt > 40 ms`) where all previously active slots fail receipt gating and
+ *    only a newly reconnected slot (`hasPrevBinQ = false`) is fresh restarts the staggered grid.
  *
  * Tier: Tier 1 (pure data/logic, parallel-safe, zero shared mutable state).
  * Headroom budget: <= 1 core, < 128 MB RAM.
@@ -369,5 +374,182 @@ class Brick3SeatedDriftTest {
 			assertEquals(sRe, re[k], 1e-11)
 			assertEquals(sIm, im[k], 1e-11)
 		}
+	}
+
+	/**
+	 * Invariant: A single late packet `dt in (40, 50] ms` straddling two `40 ms` boundaries
+	 * must not double-push identical hip, STFT, or `g_pcb` samples while still preserving
+	 * exact 5 s block admission and signed yaw-drift rate parity.
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
+	 */
+	@Test
+	fun test4_TwoBoundaryHitchDoesNotDuplicateHipStftOrGpcbSamples() {
+		fun newBufs(): Array<Any> {
+			val rawQx = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val rawQy = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val rawQz = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val rawQw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+			val acc = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val fresh = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { true }
+			val adjYaw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val adjUpY = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+			val curApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val deltaApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			return arrayOf(rawQx, rawQy, rawQz, rawQw, acc, fresh, adjYaw, adjUpY, curApplied, deltaApplied)
+		}
+
+		fun runControl(): Double {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val b = newBufs()
+			val rawQx = b[0] as DoubleArray
+			val rawQy = b[1] as DoubleArray
+			val rawQz = b[2] as DoubleArray
+			val rawQw = b[3] as DoubleArray
+			val acc = b[4] as DoubleArray
+			val fresh = b[5] as BooleanArray
+			val adjYaw = b[6] as DoubleArray
+			val adjUpY = b[7] as DoubleArray
+			val curApplied = b[8] as DoubleArray
+			val deltaApplied = b[9] as DoubleArray
+			var time = 0.0
+			fun sample(dt: Double) {
+				time += dt
+				val half = 3.0 * DEG_TO_RAD * time / 120.0
+				rawQy[2] = sin(half)
+				rawQw[2] = cos(half)
+				est.stepTick(
+					dt, false, true, true, true,
+					rawQx, rawQy, rawQz, rawQw, acc, fresh, adjYaw, adjUpY, curApplied, deltaApplied,
+				)
+			}
+			sample(0.005)
+			repeat(124) { sample(0.04) }
+			sample(0.039)
+			repeat(7) { sample(0.006) }
+			repeat(123) { sample(0.04) }
+			sample(0.039)
+			assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[2])
+			return est.getEstimatedBpcb(2)[1]
+		}
+
+		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+		val b = newBufs()
+		val rawQx = b[0] as DoubleArray
+		val rawQy = b[1] as DoubleArray
+		val rawQz = b[2] as DoubleArray
+		val rawQw = b[3] as DoubleArray
+		val acc = b[4] as DoubleArray
+		val fresh = b[5] as BooleanArray
+		val adjYaw = b[6] as DoubleArray
+		val adjUpY = b[7] as DoubleArray
+		val curApplied = b[8] as DoubleArray
+		val deltaApplied = b[9] as DoubleArray
+		var time = 0.0
+		fun sample(dt: Double) {
+			time += dt
+			val half = 3.0 * DEG_TO_RAD * time / 120.0
+			rawQy[2] = sin(half)
+			rawQw[2] = cos(half)
+			est.stepTick(
+				dt, false, true, true, true,
+				rawQx, rawQy, rawQz, rawQw, acc, fresh, adjYaw, adjUpY, curApplied, deltaApplied,
+			)
+		}
+
+		// Case A: Two-boundary 42 ms hitch straddling the 5.00 s block boundary (0.039 + 0.042 = 0.081 s).
+		sample(0.005)
+		repeat(124) { sample(0.04) }
+		sample(0.039)
+		assertEquals(124, est.debugHip5sWriteIdx())
+		assertEquals(124 % 25, est.debugHipWalkRingIdx())
+		assertEquals(124, est.debugStftCount(2))
+		assertEquals(124, est.debugBlkGCount(2))
+		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+
+		sample(0.042)
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
+		assertEquals(0, est.debugHip5sWriteIdx(), "Hip 5 s ring must advance once (124 -> 0), not twice")
+		assertEquals(125 % 25, est.debugHipWalkRingIdx(), "Hip walk ring must advance once, not twice")
+		assertEquals(125, est.debugStftCount(2), "STFT ring must advance once (124 -> 125), not twice")
+		assertEquals(0, est.debugBlkGCount(2), "Second crossed boundary must not push a duplicate g_pcb sample into block 2")
+		assertEquals(1, est.debugBlkFreshCount(2))
+		assertEquals(1, est.debugBlkSampleIdx(2))
+
+		// Complete block 2 and verify exact rate parity vs regular non-hitch ticks.
+		repeat(123) { sample(0.04) }
+		sample(0.039)
+		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[2])
+		assertEquals(runControl(), est.getEstimatedBpcb(2)[1], 1e-9)
+
+		// Case B: Mid-block two-boundary 42 ms hitch (0.039 + 0.042 = 0.081 s inside block 3).
+		repeat(10) { sample(0.04) }
+		sample(0.039)
+		val hipIdxBefore = est.debugHip5sWriteIdx()
+		val walkIdxBefore = est.debugHipWalkRingIdx()
+		val stftBefore = est.debugStftCount(2)
+		val gCountBefore = est.debugBlkGCount(2)
+		val freshBefore = est.debugBlkFreshCount(2)
+
+		sample(0.042)
+		assertEquals((hipIdxBefore + 1) % SeatedLyingDriftEstimator.BLK_SAMPLES, est.debugHip5sWriteIdx())
+		assertEquals((walkIdxBefore + 1) % 25, est.debugHipWalkRingIdx())
+		assertEquals(stftBefore + 1, est.debugStftCount(2))
+		assertEquals(gCountBefore + 1, est.debugBlkGCount(2))
+		assertEquals(freshBefore + 2, est.debugBlkFreshCount(2))
+	}
+
+	/**
+	 * Invariant: On a delayed tick (`dt > 40 ms`) where all previously active slots fail receipt
+	 * checks and only a newly reconnected slot (`hasPrevBinQ = false`) is fresh, zero chips span
+	 * the hitch (`intervalSupported.none { it }`), so the staggered grid must restart at the next
+	 * seed instead of advancing the old grid phase.
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MB RAM).
+	 */
+	@Test
+	fun test5_DelayedTickWithOnlyNewlyReconnectedSlotRestartsGrid() {
+		val est = SeatedLyingDriftEstimator(staggerBlocks = true)
+		val rawQx = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQy = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQz = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val rawQw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+		val acc = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val fresh = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { it != IkDefaults.IMU_L_UA }
+		val adjYaw = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val adjUpY = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
+		val curApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val deltaApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+
+		fun tick(dt: Double) {
+			est.stepTick(
+				dt, false, true, true, true,
+				rawQx, rawQy, rawQz, rawQw, acc, fresh, adjYaw, adjUpY, curApplied, deltaApplied,
+			)
+		}
+
+		// Establish active staggered grid (slots 0..6, 8 fresh; slot 7 L_UA disconnected -> hasPrevBinQ[7] == false).
+		tick(0.005)
+		repeat(150) { tick(0.04) }
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		assertTrue(est.debugGridPhase() > 0)
+
+		// Delayed tick > 40 ms: all previously active slots drop out, while slot 7 reconnects for the first time.
+		fresh.fill(false)
+		fresh[IkDefaults.IMU_L_UA] = true
+		tick(0.055)
+
+		assertFalse(est.debugHasTimeOrigin(), "Zero spanning chips must reset time origin for a fresh seed")
+		assertEquals(0, est.debugGridPhase(), "Zero spanning chips must reset staggered grid phase to 0")
+
+		// Resume all slots on the next tick: must seed fresh (no premature admission on the old grid phase).
+		fresh.fill(true)
+		tick(0.005)
+		repeat(124) { tick(0.04) }
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		tick(0.04)
+		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[0])
+		repeat(96) { tick(0.04) }
+		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+		tick(0.04)
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
 	}
 }

@@ -134,6 +134,8 @@ class HighRateRecorder(
 		private const val IO_BUF_BYTES = 65536
 		private const val TRIGGER_POLL_MS = 250L
 		private const val FLUSH_INTERVAL_NS = 2_000_000_000L
+		private const val SHUTDOWN_JOIN_TIMEOUT_MS = 2_000L
+		private const val SHUTDOWN_JOIN_TIMEOUT_NS = SHUTDOWN_JOIN_TIMEOUT_MS * 1_000_000L
 
 		/** Minimum spacing between emitted binary frames (5 ms = 200 Hz cap). */
 		const val MIN_EMIT_INTERVAL_NS = 5_000_000L
@@ -535,13 +537,20 @@ class HighRateRecorder(
 		}
 		if (writer != null && writer !== Thread.currentThread()) {
 			LockSupport.unpark(writer)
+			val deadlineNs = System.nanoTime() + SHUTDOWN_JOIN_TIMEOUT_NS
 			var interrupted = false
 			while (writer.isAlive) {
+				val remainingNs = deadlineNs - System.nanoTime()
+				if (remainingNs <= 0L) break
+				val waitMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L)
 				try {
-					writer.join()
+					writer.join(waitMs)
 				} catch (_: InterruptedException) {
 					interrupted = true
 				}
+			}
+			if (writer.isAlive) {
+				writer.interrupt()
 			}
 			if (interrupted) Thread.currentThread().interrupt()
 		}

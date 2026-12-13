@@ -550,7 +550,10 @@ class FrontEndSignalBus {
 		rAdjLatest.fill(0.0, off, off + 9)
 		qAdjLatest.fill(0.0, idx * 4, idx * 4 + 4)
 		slotAgeMs[idx] = 1e9
-		if (tracker == null) return
+		if (tracker == null) {
+			slotSampleNs[idx] = 0L
+			return
+		}
 		val optical = IkDefaults.isExternal6DofOptical(tracker)
 		if (optical) slotOpticalMask = slotOpticalMask or bit
 		if (!tracker.status.sendData || !tracker.hasRotation) return
