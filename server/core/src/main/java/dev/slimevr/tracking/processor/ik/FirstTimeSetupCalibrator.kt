@@ -132,6 +132,26 @@ class FirstTimeSetupCalibrator {
 	var lastAppliedStrapGamma: DoubleArray? = null
 		private set
 
+	@Volatile
+	var lastAppliedPolarityO24Idx: IntArray? = null
+		private set
+
+	@Volatile
+	var lastAppliedPolarityQuarantinedMask: Int = 0
+		private set
+
+	@Volatile
+	var lastAppliedPolarityEvaluatedMask: Int = 0
+		private set
+
+	@Volatile
+	var lastAppliedPolarityRawSlotForCanonical: IntArray? = null
+		private set
+
+	@Volatile
+	var lastAppliedPolarityRolesSwapped: Boolean = false
+		private set
+
 	val isCapturing: Boolean
 		get() = captureState == SetupState.CAPTURING
 
@@ -439,11 +459,10 @@ class FirstTimeSetupCalibrator {
 			val isOptical = IkDefaults.isExternal6DofOptical(tr)
 			val liveRot = tr.status.sendData && tr.hasRotation
 			val qr = if (liveRot) tr.getRawRotation() else Quaternion.IDENTITY
-			val hasTrustedImuAcc = liveRot &&
+			val hasImuAcc = liveRot &&
 				!isOptical &&
-				IkDefaults.isPhysicalImuWithAccel(tr) &&
-				tr.accelPolarityTrusted
-			val acc = if (hasTrustedImuAcc) tr.getAcceleration() else null
+				IkDefaults.isPhysicalImuWithAccel(tr)
+			val acc = if (hasImuAcc) tr.getRawAcceleration() else null
 			val isOk = liveRot &&
 				IkMath.isFiniteNonZeroQuat(qr) &&
 				(acc == null || IkMath.isFiniteXYZ(acc.x, acc.y, acc.z))
@@ -1065,6 +1084,15 @@ class FirstTimeSetupCalibrator {
 				rolesSwappedToCanonical = rolesSwappedToCanonical,
 			)
 			if (applied) {
+				lastAppliedPolarityO24Idx = effectiveProp.accelPolarityO24Idx.copyOf()
+				lastAppliedPolarityQuarantinedMask = effectiveProp.accelPolarityQuarantinedMask
+				lastAppliedPolarityEvaluatedMask = effectiveProp.accelPolarityEvaluatedMask
+				lastAppliedPolarityRawSlotForCanonical = if (rolesSwappedToCanonical) {
+					null
+				} else {
+					pendingRawSlotForCanonical.copyOf()
+				}
+				lastAppliedPolarityRolesSwapped = rolesSwappedToCanonical
 				trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 				if (applyMounting && effectiveProp.mountingAvailable) {
 					val effGam = effectiveProp.solvedStrapGamma
@@ -1440,7 +1468,7 @@ class FirstTimeSetupCalibrator {
 		}
 		val hasAccelFlags = BooleanArray(kTotal) { bi ->
 			val tr = capturedTrackers.getOrNull(bi)
-			if (tr != null) isImuFlags[bi] && IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted else true
+			if (tr != null) isImuFlags[bi] && IkDefaults.isPhysicalImuWithAccel(tr) else true
 		}
 		if (releaseBufAfterExtract) {
 			releaseCaptureFrames()

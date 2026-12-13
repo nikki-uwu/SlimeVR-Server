@@ -123,6 +123,9 @@ class PhysicsProportionsCalibrator {
 		val strapVerifiedMask: Int = 0,
 		val strapShiftedMask: Int = 0,
 		val strapFitReport: StrapPriorFitReport? = null,
+		val accelPolarityO24Idx: IntArray = IntArray(ContinuousMountingCalibrator.MAX_SLOTS),
+		val accelPolarityFaultMask: Int = 0,
+		val accelPolarityEvaluatedMask: Int = 0,
 	)
 
 	data class CalibratorSnapshot(
@@ -503,9 +506,9 @@ class PhysicsProportionsCalibrator {
 				armsResetModes[k] = tr.resetsHandler.armsResetMode
 				val isOptical = IkDefaults.isExternal6DofOptical(tr)
 				val isImuSlot = !isOptical && IkDefaults.isPhysicalBodyImuBase(tr)
-				val hasTrustedImuAcc = isImuSlot && IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted
+				val hasImuAcc = isImuSlot && IkDefaults.isPhysicalImuWithAccel(tr)
 				slotIsImuFlags[k] = isImuSlot
-				slotHasAccelFlags[k] = hasTrustedImuAcc
+				slotHasAccelFlags[k] = hasImuAcc
 				slotAllowMountingFlags[k] = tr.allowMounting && !isOptical
 				val tickNs = tr.lastDataTickNs
 				val maxAgeNs = if (isOptical) {
@@ -521,8 +524,8 @@ class PhysicsProportionsCalibrator {
 				qRawScratch[k * 4 + 1] = qr.y
 				qRawScratch[k * 4 + 2] = qr.z
 				qRawScratch[k * 4 + 3] = qr.w
-				if (hasTrustedImuAcc) {
-					val acc = tr.getAcceleration()
+				if (hasImuAcc) {
+					val acc = tr.getRawAcceleration()
 					aRawScratch[k * 3 + 0] = acc.x
 					aRawScratch[k * 3 + 1] = acc.y
 					aRawScratch[k * 3 + 2] = acc.z
@@ -1301,6 +1304,9 @@ class PhysicsProportionsCalibrator {
 				strapVerifiedMask = fitReport.verifiedMask,
 				strapShiftedMask = fitReport.shiftedMask,
 				strapFitReport = fitReport,
+				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
+				accelPolarityFaultMask = res.accelPolarityFaultMask,
+				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
 			)
 
 			val boneGammaMap = LinkedHashMap<String, Double>(UnifiedCalibrationSolver.NUM_BONES)
@@ -1387,6 +1393,9 @@ class PhysicsProportionsCalibrator {
 				strapVerifiedMask = fitReport.verifiedMask,
 				strapShiftedMask = fitReport.shiftedMask,
 				strapFitReport = fitReport,
+				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
+				accelPolarityFaultMask = res.accelPolarityFaultMask,
+				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
 			)
 
 			pendingMountingOutcome = mountOutcome
@@ -1455,6 +1464,10 @@ class PhysicsProportionsCalibrator {
 	fun getLastAccelPolarityQuarantinedMask(): Int = pendingMountingOutcome?.accelPolarityQuarantinedMask
 		?: lastProposal?.accelPolarityQuarantinedMask
 		?: 0
+
+	@Volatile
+	var lastAppliedRolesSwapped: Boolean = false
+		private set
 
 	@Synchronized
 	fun getLastMountingOutcomeForMerge(): ContinuousMountingCalibrator.SolveOutcome? = lastMountOutcomeForMerge
@@ -1526,6 +1539,7 @@ class PhysicsProportionsCalibrator {
 				lastProposal = updatedProp
 			}
 		}
+		lastAppliedRolesSwapped = effectiveRolesSwapped
 		if (!effectiveRolesSwapped && updatedProp.solvedStrapWarmStart != null) {
 			val filteredWs = ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(
 				updatedProp.solvedStrapWarmStart,

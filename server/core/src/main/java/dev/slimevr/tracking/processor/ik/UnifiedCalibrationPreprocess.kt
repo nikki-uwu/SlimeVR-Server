@@ -1846,7 +1846,8 @@ internal class PolarityReport(
 	val o24Idx: IntArray,
 	var faults: List<AccelPolarityFault>,
 	val quarantinedForSolver: BooleanArray, // true if excluded from Stage 1/3 zpSVF4
-	val faultDetectedMask: Int, // bitmask of ALL slots with hardware polarity faults (for OTPE/UI)
+	val faultDetectedMask: Int, // bitmask of ALL slots with hardware polarity faults (compensated or quarantined)
+	val evaluatedForSlot: BooleanArray = BooleanArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS),
 )
 
 internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
@@ -1856,10 +1857,11 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 ): PolarityReport {
 	val o24Idx = IntArray(MAX_BODY_SLOTS)
 	val quarantined = BooleanArray(MAX_BODY_SLOTS)
+	val evaluated = BooleanArray(MAX_BODY_SLOTS)
 	val faults = ArrayList<AccelPolarityFault>()
 	val imuAccelSlots = proc.activeSlots.filter { proc.slotIsImu[it] && proc.slotHasAccel[it] && proc.aFilt[it] != null }
 	if (mode == "off" || imuAccelSlots.size < 2) {
-		return PolarityReport(o24Idx, faults, quarantined, 0)
+		return PolarityReport(o24Idx, faults, quarantined, 0, evaluated)
 	}
 
 	// Select up to 220 excited frames across IMU-accel slots + HMD
@@ -1882,7 +1884,7 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 	}
 	val sel = selectExcitedIndices(exc, thresh = 0.35, minCount = 30, maxCount = 220, fallbackTop = 120)
 	val m = sel.size
-	if (m < 10) return PolarityReport(o24Idx, faults, quarantined, 0)
+	if (m < 10) return PolarityReport(o24Idx, faults, quarantined, 0, evaluated)
 
 	val rHmdSel = DoubleArray(m * 9)
 	val kHmdSel = DoubleArray(m * 9)
@@ -1925,7 +1927,9 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 	val princ180 = intArrayOf(IkMath.O24_IDX_RX180, IkMath.O24_IDX_RY180, IkMath.O24_IDX_RZ180)
 	val pfScratch = PairFitScratch()
 	val acAll = Array(IkMath.O24_COUNT) { DoubleArray(m * 3) }
+	val acNeg = DoubleArray(m * 3)
 	val preE = DoubleArray(IkMath.O24_COUNT)
+	val preEImp = DoubleArray(IkMath.O24_COUNT)
 	val mp3 = DoubleArray(3)
 	val rw3 = DoubleArray(3)
 	var faultMask = 0
@@ -1973,6 +1977,8 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 
 		val votesByO = HashMap<Int, ArrayList<VoteEntry>>()
 		var strongIdAgree = 0
+		var maxStrongIdR2 = 0.0
+		var refEvalCount = 0
 		for (ri in refAs.indices) {
 			pacer?.maybeYield(0L)
 			val ar = refAs[ri]
@@ -1984,10 +1990,11 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 			}
 			varR = varR / m.toDouble() + 1e-6
 			if (sqrt(varR) < 0.16) continue
+			refEvalCount++
 
 			val eI = pairAccelFitFast(ak, kk, ar, kr, m, nYaw = 12, ridge = 0.05, uCap = 0.45, sc = pfScratch).err
 
-			// Fast 2D yaw pre-screen over all 24 O_24 rotations
+			// Fast 2D yaw pre-screen over all 24 proper O_24 rotations and their 24 improper reflections (-M)
 			for (o in 0 until IkMath.O24_COUNT) {
 				val ac = acAll[o]
 				var cSum = 0.0
@@ -2000,15 +2007,20 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 				val psiPre = atan2(sSum, cSum)
 				val cp = cos(psiPre)
 				val sp = sin(psiPre)
-				var se = 0.0
+				var sePos = 0.0
+				var seNeg = 0.0
 				for (t in 0 until m) {
 					val ao = t * 3
 					val dx = ac[ao + 0] - (cp * ar[ao + 0] + sp * ar[ao + 2])
 					val dy = ac[ao + 1] - ar[ao + 1]
+					val dyImp = -ac[ao + 1] - ar[ao + 1]
 					val dz = ac[ao + 2] - (-sp * ar[ao + 0] + cp * ar[ao + 2])
-					se += dx * dx + dy * dy + dz * dz
+					val xz2 = dx * dx + dz * dz
+					sePos += xz2 + dy * dy
+					seNeg += xz2 + dyImp * dyImp
 				}
-				preE[o] = se / m.toDouble()
+				preE[o] = sePos / m.toDouble()
+				preEImp[o] = seNeg / m.toDouble()
 			}
 
 			val order = (0 until IkMath.O24_COUNT).sortedBy { preE[it] }
@@ -2026,34 +2038,86 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 					bestO = o
 				}
 			}
+
+			// Evaluate top improper reflection candidates (-M, det = -1) strictly for quarantine guard
+			val impOrder = (0 until IkMath.O24_COUNT).sortedBy { preEImp[it] }
+			val impCands = LinkedHashSet<Int>(8)
+			for (j in 0 until min(4, impOrder.size)) impCands.add(impOrder[j])
+			impCands.add(IkMath.O24_IDX_IDENTITY)
+			for (p in princ180) impCands.add(p)
+			var bestImpO = IkMath.O24_IDX_IDENTITY
+			var bestImpE = Double.POSITIVE_INFINITY
+			for (o in impCands) {
+				val src = acAll[o]
+				for (idx in 0 until m * 3) acNeg[idx] = -src[idx]
+				val eImp = pairAccelFitFast(acNeg, kk, ar, kr, m, nYaw = 12, ridge = 0.05, uCap = 0.45, sc = pfScratch).err
+				if (eImp < bestImpE) {
+					bestImpE = eImp
+					bestImpO = o
+				}
+			}
+
 			val ratio = bestE / (eI + 1e-12)
 			val r2B = 1.0 - bestE / varR
+			val r2Imp = 1.0 - bestImpE / varR
+			val ratioImp = bestImpE / (eI + 1e-12)
 			val r2IBoth = 1.0 - eI / min(varK, varR)
-			if (bestO != IkMath.O24_IDX_IDENTITY && ratio < 0.55 && r2B > 0.25) {
-				// Compute vertical correlation for diagnostics
-				var num = 0.0
-				var d1 = 0.0
-				var d2 = 0.0
-				val acBest = acAll[bestO]
-				for (t in 0 until m) {
-					val ay1 = acBest[t * 3 + 1]
-					val ay2 = ar[t * 3 + 1]
-					num += ay1 * ay2
-					d1 += ay1 * ay1
-					d2 += ay2 * ay2
-				}
-				val vc = if (d1 > 1e-12 && d2 > 1e-12) num / sqrt(d1 * d2) else 0.0
-				votesByO.getOrPut(bestO) { ArrayList() }.add(VoteEntry(ratio, r2B, vc))
+
+			// Vertical correlation for best proper O_24 and best improper -M
+			var numP = 0.0
+			var d1P = 0.0
+			var d2R = 0.0
+			var numImp = 0.0
+			var d1Imp = 0.0
+			val acBest = acAll[bestO]
+			val acImpSrc = acAll[bestImpO]
+			for (t in 0 until m) {
+				val ayP = acBest[t * 3 + 1]
+				val ayImp = -acImpSrc[t * 3 + 1]
+				val ayR = ar[t * 3 + 1]
+				numP += ayP * ayR
+				d1P += ayP * ayP
+				numImp += ayImp * ayR
+				d1Imp += ayImp * ayImp
+				d2R += ayR * ayR
+			}
+			val vcProper = if (d1P > 1e-12 && d2R > 1e-12) numP / sqrt(d1P * d2R) else 0.0
+			val vcImp = if (d1Imp > 1e-12 && d2R > 1e-12) numImp / sqrt(d1Imp * d2R) else 0.0
+			val impBeatsProper = r2Imp >= 0.35 &&
+				ratioImp < 0.55 &&
+				bestImpE < bestE &&
+				(
+					(r2Imp > r2B + 0.10 && (r2Imp >= 0.70 || vcImp > 0.0)) ||
+						(bestImpE < 0.50 * bestE && vcImp > 0.35) ||
+						(vcProper < -0.25 && vcImp > 0.35)
+					)
+
+			if (impBeatsProper) {
+				votesByO.getOrPut(-(bestImpO + 1)) { ArrayList() }.add(VoteEntry(ratioImp, r2Imp, vcImp))
+			} else if (bestO != IkMath.O24_IDX_IDENTITY && ratio < 0.55 && r2B > 0.25) {
+				votesByO.getOrPut(bestO) { ArrayList() }.add(VoteEntry(ratio, r2B, vcProper))
 			} else if (r2IBoth > 0.65 && ratio >= 0.80) {
 				strongIdAgree++
+				if (r2IBoth > maxStrongIdR2) maxStrongIdR2 = r2IBoth
 			}
 		}
+		if (refEvalCount > 0) evaluated[k] = true
 
 		if (votesByO.isEmpty()) return null
+		var topCandR2 = Double.NEGATIVE_INFINITY
+		for (list in votesByO.values) {
+			for (v in list) {
+				if (v.r2 > topCandR2) topCandR2 = v.r2
+			}
+		}
+		val anchorR2 = max(topCandR2, maxStrongIdR2)
+		val minKeepR2 = if (anchorR2 >= 0.80) anchorR2 - 0.15 else Double.NEGATIVE_INFINITY
 		var bestO = IkMath.O24_IDX_IDENTITY
 		var bestList: List<VoteEntry> = emptyList()
 		var bestMeanRat = 1e9
 		for ((o, list) in votesByO) {
+			val candMaxR2 = list.maxOf { it.r2 }
+			if (candMaxR2 < minKeepR2) continue
 			val meanRat = list.sumOf { it.ratio } / list.size.toDouble()
 			if (list.size > bestList.size || (list.size == bestList.size && meanRat < bestMeanRat)) {
 				bestO = o
@@ -2061,6 +2125,7 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 				bestMeanRat = meanRat
 			}
 		}
+		if (bestList.isEmpty()) return null
 		return SlotCand(k, bestO, bestList, strongIdAgree)
 	}
 
@@ -2094,13 +2159,14 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 		val bestO = chosen.bestO
 		val maxR2 = chosen.votes.maxOf { it.r2 }
 		val meanVert = chosen.votes.sumOf { it.vertCorr } / chosen.votes.size.toDouble()
-		o24Idx[k] = bestO
+		val isImproper = bestO < 0
+		o24Idx[k] = if (isImproper) IkMath.O24_IDX_IDENTITY else bestO
 		faultMask = faultMask or (1 shl k)
 		faults.add(
 			AccelPolarityFault(
 				slot = k,
-				o24Index = bestO,
-				label = IkMath.OCTAHEDRAL_O24_LABELS[bestO],
+				o24Index = if (isImproper) IkMath.O24_IDX_IDENTITY else bestO,
+				label = if (isImproper) "IMPROPER_REFLECTION" else IkMath.OCTAHEDRAL_O24_LABELS[bestO],
 				votes = chosen.votes.size,
 				r2 = maxR2,
 				vertCorr = meanVert,
@@ -2108,7 +2174,7 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 		)
 		unresolved.remove(k)
 
-		if (mode == "auto" && maxR2 >= 0.42) {
+		if (!isImproper && mode == "auto" && maxR2 >= 0.42) {
 			// Auto-correct full stream in-place and update aSel/aPcbSel for subsequent peeling rounds
 			val aFull = proc.aFilt[k]!!
 			val qFull = proc.qFilt[k]!!
@@ -2152,5 +2218,5 @@ internal fun UnifiedCalibrationSolver.detectAndHandleAccelPolarity(
 		}
 	}
 
-	return PolarityReport(o24Idx, faults, quarantined, faultMask)
+	return PolarityReport(o24Idx, faults, quarantined, faultMask, evaluated)
 }

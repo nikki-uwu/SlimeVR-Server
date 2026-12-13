@@ -1498,6 +1498,51 @@ class IkHeadingManager(
 		}
 	}
 
+	private fun seedLiveAccelPolarityFromCalibration(
+		o24Idx: IntArray?,
+		quarantinedMask: Int,
+		evaluatedMask: Int,
+		rawSlotForCanonical: IntArray?,
+		rolesSwappedToCanonical: Boolean,
+	): Int {
+		if (o24Idx == null || evaluatedMask == 0) return 0
+		val skelTrackers = ContinuousMountingCalibrator.getSkeletonTrackers11(skeleton)
+		val maxC = min(o24Idx.size, skelTrackers.size)
+		var changedMask = 0
+		for (c in 0 until maxC) {
+			val bit = 1 shl c
+			if ((evaluatedMask and bit) == 0) continue
+			val targetSlot = if (rolesSwappedToCanonical || rawSlotForCanonical == null || c !in rawSlotForCanonical.indices) {
+				c
+			} else {
+				rawSlotForCanonical[c]
+			}
+			if (targetSlot !in skelTrackers.indices) continue
+			val tr = skelTrackers[targetSlot] ?: continue
+			if (!IkDefaults.isPhysicalImuWithAccel(tr)) continue
+			val isQuar = (quarantinedMask and bit) != 0
+			val ikDefaultsOp = if (isQuar) IkDefaults.O24_IDENTITY else IkDefaults.ikMathO24ToIkDefaultsO24(o24Idx[c])
+			val prevOp = tr.accelPolarityOp
+			val prevTrusted = tr.accelPolarityTrusted
+			if (targetSlot < IkDefaults.NUM_IMUS) {
+				trackerAccelPolarityMonitor.seedCalibratedPolarity(
+					slot = targetSlot,
+					tracker = tr,
+					ikDefaultsOp = ikDefaultsOp,
+					quarantined = isQuar,
+					evaluated = true,
+				)
+				if (tr.accelPolarityOp != prevOp || tr.accelPolarityTrusted != prevTrusted) {
+					changedMask = changedMask or (1 shl targetSlot)
+				}
+			} else {
+				tr.accelPolarityOp = ikDefaultsOp
+				tr.accelPolarityTrusted = !isQuar
+			}
+		}
+		return changedMask
+	}
+
 	@JvmOverloads
 	fun handleProportionsAction(
 		action: String,
@@ -1529,16 +1574,20 @@ class IkHeadingManager(
 				val strapGamma = proportions.getLastSolvedStrapGamma()
 				val rawSlotMap = proportions.getLastRawSlotForCanonical()
 				val qMask = proportions.getLastAccelPolarityQuarantinedMask()
+				val o24Idx = prop?.accelPolarityO24Idx
+				val evalMask = prop?.accelPolarityEvaluatedMask ?: 0
 				val hadMount = prop?.mountingAvailable == true
 				val preSlots = if (doSwaps) ContinuousMountingCalibrator.getSkeletonTrackers(skeleton) else null
 				if (proportions.applyLastProposal(skeleton, applyMounting = applyMounting, applySwaps = doSwaps)) {
+					val didSwap = proportions.lastAppliedRolesSwapped
 					propRecMeta = EMPTY_REC_META
 					trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 					backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
+					val didMountingReset = (applyMounting && hadMount) || didSwap
 					if (applyMounting && hadMount) {
 						val mntOut = proportions.getLastMountingOutcomeForMerge()
-						applySolvedStrapWarmStartAndPersist(warmStart, strapGamma, rawSlotMap, doSwaps, qMask, mntOut)
-					} else if (doSwaps) {
+						applySolvedStrapWarmStartAndPersist(warmStart, strapGamma, rawSlotMap, didSwap, qMask, mntOut)
+					} else if (didSwap) {
 						if (preSlots != null) {
 							val postSlots = ContinuousMountingCalibrator.getSkeletonTrackers(skeleton)
 							for (k in preSlots.indices) {
@@ -1550,6 +1599,10 @@ class IkHeadingManager(
 						onMountingReset(clearMountingResult = true, yawResetIncluded = true, sharkCalibrated = false)
 					} else {
 						analyticalSpine.reset()
+					}
+					val polChangedMask = seedLiveAccelPolarityFromCalibration(o24Idx, qMask, evalMask, rawSlotMap, didSwap)
+					if (!didMountingReset && polChangedMask != 0) {
+						onAccelPolarityStateChanged(polChangedMask)
 					}
 				}
 			}
@@ -1580,6 +1633,13 @@ class IkHeadingManager(
 				// Reset SHARK modules strictly BEFORE unpausing calibration so no pre-reset tick
 				// or worker wake runs between apply and reset, and BgRef records the mount split cleanly.
 				onMountingReset(clearMountingResult = false, yawResetIncluded = true, sharkCalibrated = true)
+				seedLiveAccelPolarityFromCalibration(
+					o24Idx = res.accelPolarityO24Idx,
+					quarantinedMask = res.accelPolarityQuarantinedMask,
+					evaluatedMask = res.accelPolarityEvaluatedMask,
+					rawSlotForCanonical = res.rawSlotForCanonical,
+					rolesSwappedToCanonical = res.rolesSwappedToCanonical,
+				)
 				sessionShiftDetector.markCalibratedThisSession()
 				appliedValid = true
 			}
@@ -1617,6 +1677,13 @@ class IkHeadingManager(
 				val res = mounting.applyLastOutcomeSwaps(skeleton, trackerPositionEstimator, applySwaps = applySwaps)
 				if (applySwaps && res != null && res.valid) {
 					onMountingReset(clearMountingResult = false, yawResetIncluded = true, sharkCalibrated = true)
+					seedLiveAccelPolarityFromCalibration(
+						o24Idx = res.accelPolarityO24Idx,
+						quarantinedMask = res.accelPolarityQuarantinedMask,
+						evaluatedMask = res.accelPolarityEvaluatedMask,
+						rawSlotForCanonical = res.rawSlotForCanonical,
+						rolesSwappedToCanonical = res.rolesSwappedToCanonical,
+					)
 					sessionShiftDetector.markCalibratedThisSession()
 					val warmStart = res.solvedStrapWarmStart
 					val strapGamma = res.solvedStrapGamma
@@ -1682,6 +1749,13 @@ class IkHeadingManager(
 					applySwaps = applySwaps,
 					onMountingApplied = {
 						onMountingReset(clearMountingResult = false, yawResetIncluded = true, sharkCalibrated = true)
+						seedLiveAccelPolarityFromCalibration(
+							o24Idx = firstTimeSetup.lastAppliedPolarityO24Idx,
+							quarantinedMask = firstTimeSetup.lastAppliedPolarityQuarantinedMask,
+							evaluatedMask = firstTimeSetup.lastAppliedPolarityEvaluatedMask,
+							rawSlotForCanonical = firstTimeSetup.lastAppliedPolarityRawSlotForCanonical,
+							rolesSwappedToCanonical = firstTimeSetup.lastAppliedPolarityRolesSwapped,
+						)
 						sessionShiftDetector.markCalibratedThisSession()
 						persistWarmStartOffsetsAsync(firstTimeSetup.lastAppliedStrapGamma)
 					},
@@ -1702,6 +1776,16 @@ class IkHeadingManager(
 							lastSwapDispatchNs = 0L
 							analyticalSpine.reset()
 							backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
+						}
+						val polChangedMask = seedLiveAccelPolarityFromCalibration(
+							o24Idx = firstTimeSetup.lastAppliedPolarityO24Idx,
+							quarantinedMask = firstTimeSetup.lastAppliedPolarityQuarantinedMask,
+							evaluatedMask = firstTimeSetup.lastAppliedPolarityEvaluatedMask,
+							rawSlotForCanonical = firstTimeSetup.lastAppliedPolarityRawSlotForCanonical,
+							rolesSwappedToCanonical = firstTimeSetup.lastAppliedPolarityRolesSwapped,
+						)
+						if (!rolesChanged && polChangedMask != 0) {
+							onAccelPolarityStateChanged(polChangedMask)
 						}
 					},
 				)

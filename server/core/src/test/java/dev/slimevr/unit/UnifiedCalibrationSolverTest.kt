@@ -874,15 +874,32 @@ class UnifiedCalibrationSolverTest {
 		assertTrue(resHipBug.solved)
 		assertEquals(IkMath.O24_IDX_RZ180, resHipBug.accelPolarityO24Idx[SLOT_HIP], "HIP Rz180 must be detected")
 		assertEquals(IkMath.O24_IDX_IDENTITY, resHipBug.accelPolarityO24Idx[SLOT_WAIST], "Zero WAIST contagion FP")
-		assertEquals(1 shl SLOT_HIP, resHipBug.accelPolarityQuarantinedMask, "Only HIP bit set in polarity mask")
+		assertEquals(1 shl SLOT_HIP, resHipBug.accelPolarityFaultMask, "Only HIP bit set in fault mask")
+		assertEquals(0, resHipBug.accelPolarityQuarantinedMask, "Auto-compensated HIP must NOT be quarantined")
 		assertEquals(1, resHipBug.accelPolarityFaults.size)
 		assertEquals("Rz180", resHipBug.accelPolarityFaults[0].label)
-		// Warm-start must omit edges touching polarity-faulted HIP
+		// Auto-compensated HIP edges remain valid in strapWarmStart once polarity is compensated
 		val ws = resHipBug.strapWarmStart
-		if (ws != null) {
-			assertFalse(ws.containsKey("HIP->WAIST"))
-			assertFalse(ws.containsKey("HIP->L_TH"))
-			assertFalse(ws.containsKey("HIP->R_TH"))
+		assertNotNull(ws, "Auto-compensated HIP must keep warm-start straps")
+		assertTrue(ws!!.containsKey("HIP->L_TH") || ws.containsKey("HIP->WAIST"))
+
+		// 3A-q: Quarantine mode must set accelPolarityQuarantinedMask and omit HIP edges from warm-start
+		val resHipQuar = UnifiedCalibrationSolver.solve(
+			synHipBug.input,
+			SolveConfig(
+				fixedBoneLengths = false,
+				initialBoneLengthsM = DEFAULT_INIT_BONES,
+				polarityMode = "quarantine",
+				enableRoleVerification = false,
+			),
+		)
+		assertTrue(resHipQuar.solved)
+		assertEquals(1 shl SLOT_HIP, resHipQuar.accelPolarityQuarantinedMask, "Quarantine mode must set HIP bit")
+		val wsQ = resHipQuar.strapWarmStart
+		if (wsQ != null) {
+			assertFalse(wsQ.containsKey("HIP->WAIST"))
+			assertFalse(wsQ.containsKey("HIP->L_TH"))
+			assertFalse(wsQ.containsKey("HIP->R_TH"))
 		}
 
 		// 3B: Inject Rz(180) onto BOTH HIP and L_TH simultaneously -> peeling catches both with 0 WAIST FP!
@@ -901,7 +918,8 @@ class UnifiedCalibrationSolverTest {
 		assertEquals(IkMath.O24_IDX_RZ180, resDual.accelPolarityO24Idx[SLOT_HIP])
 		assertEquals(IkMath.O24_IDX_RZ180, resDual.accelPolarityO24Idx[SLOT_L_TH])
 		assertEquals(IkMath.O24_IDX_IDENTITY, resDual.accelPolarityO24Idx[SLOT_WAIST], "Zero WAIST FP on dual peel")
-		assertEquals((1 shl SLOT_HIP) or (1 shl SLOT_L_TH), resDual.accelPolarityQuarantinedMask)
+		assertEquals((1 shl SLOT_HIP) or (1 shl SLOT_L_TH), resDual.accelPolarityFaultMask)
+		assertEquals(0, resDual.accelPolarityQuarantinedMask)
 	}
 
 	// -----------------------------------------------------------------------

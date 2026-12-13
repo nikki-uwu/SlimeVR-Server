@@ -1829,7 +1829,7 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 		uPtr += 6
 
 		if (!ctx.slotIsImu[pK] || !ctx.slotHasAccel[pK] || !ctx.slotIsImu[cK] || !ctx.slotHasAccel[cK]) continue
-		if (((ctx.faultDetectedMask and (1 shl pK)) != 0) || ((ctx.faultDetectedMask and (1 shl cK)) != 0)) continue
+		if (((ctx.quarantinedMask and (1 shl pK)) != 0) || ((ctx.quarantinedMask and (1 shl cK)) != 0)) continue
 
 		val eIdx = svfEdgeToOtpeIndex(pK, cK)
 		if (eIdx < 0) continue
@@ -2032,8 +2032,8 @@ private fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 			ctx.slotHasAccel[pK] &&
 			ctx.slotIsImu[cK] &&
 			ctx.slotHasAccel[cK] &&
-			((ctx.faultDetectedMask and (1 shl pK)) == 0) &&
-			((ctx.faultDetectedMask and (1 shl cK)) == 0)
+			((ctx.quarantinedMask and (1 shl pK)) == 0) &&
+			((ctx.quarantinedMask and (1 shl cK)) == 0)
 
 		if (hasData) {
 			val ip = ctx.slotPos[pK]
@@ -2199,7 +2199,7 @@ private fun UnifiedCalibrationSolver.classifySingleEdgeStrapFit(
 
 	var hasValidPrior = priorArr != null && ((effPriorMask and (1 shl eIdx)) != 0)
 	if (hasValidPrior) {
-		if ((ctx.faultDetectedMask and ((1 shl ps) or (1 shl cs))) != 0) {
+		if ((ctx.quarantinedMask and ((1 shl ps) or (1 shl cs))) != 0) {
 			hasValidPrior = false
 		} else if (ps < rawSlotForCanonical.size &&
 			cs < rawSlotForCanonical.size &&
@@ -2945,7 +2945,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMapInternal(
 	slotIsImu: BooleanArray,
 	slotHasAccel: BooleanArray,
 	quarantined: BooleanArray,
-	faultDetectedMask: Int,
+	quarantinedMask: Int,
 	durSec: Double,
 	tStartSec: Double,
 	tEndSec: Double,
@@ -2960,7 +2960,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMapInternal(
 		slotIsImu = slotIsImu,
 		slotHasAccel = slotHasAccel,
 		quarantined = quarantined,
-		faultDetectedMask = faultDetectedMask,
+		quarantinedMask = quarantinedMask,
 		durSec = durSec,
 		tStartSec = tStartSec,
 		tEndSec = tEndSec,
@@ -2989,7 +2989,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	slotIsImu: BooleanArray,
 	slotHasAccel: BooleanArray,
 	quarantined: BooleanArray,
-	faultDetectedMask: Int,
+	quarantinedMask: Int,
 	durSec: Double,
 	tStartSec: Double,
 	tEndSec: Double,
@@ -3003,7 +3003,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	slotIsImu = slotIsImu,
 	slotHasAccel = slotHasAccel,
 	quarantined = quarantined,
-	faultDetectedMask = faultDetectedMask,
+	quarantinedMask = quarantinedMask,
 	durSec = durSec,
 	tStartSec = tStartSec,
 	tEndSec = tEndSec,

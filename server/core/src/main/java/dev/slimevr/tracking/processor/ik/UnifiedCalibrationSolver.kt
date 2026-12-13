@@ -305,6 +305,8 @@ internal object UnifiedCalibrationSolver {
 		val lmIterations: Int,
 		val rawFloorOffsetM: Double = 0.0,
 		val rawSlotForCanonical: IntArray = IntArray(MAX_BODY_SLOTS) { it },
+		val accelPolarityFaultMask: Int = 0,
+		val accelPolarityEvaluatedMask: Int = 0,
 	)
 
 	/**
@@ -1051,10 +1053,24 @@ internal object UnifiedCalibrationSolver {
 				resolveArmWristTargets(coresets, s1Init, config)
 			}
 
-			// Remap fault mask to post-swap canonical slots
+			// Remap polarity masks to post-swap canonical slots:
+			// - postQuarantinedMask: strictly uncompensated/unresolvable slots excluded from solver/straps
+			// - postFaultMask: diagnostic mask of all slots with detected polarity fault (compensated or quarantined)
+			// - postEvaluatedMask: slots evaluated with sufficient accel excitation in Stage 0B
+			var postQuarantinedMask = 0
 			var postFaultMask = 0
+			var postEvaluatedMask = 0
 			for (k in activeSlots) {
-				if (pol.o24Idx[k] != IkMath.O24_IDX_IDENTITY) postFaultMask = postFaultMask or (1 shl k)
+				val bit = 1 shl k
+				if (pol.quarantinedForSolver[k]) {
+					postQuarantinedMask = postQuarantinedMask or bit
+					postFaultMask = postFaultMask or bit
+				} else if (pol.o24Idx[k] != IkMath.O24_IDX_IDENTITY) {
+					postFaultMask = postFaultMask or bit
+				}
+				if (pol.evaluatedForSlot[k]) {
+					postEvaluatedMask = postEvaluatedMask or bit
+				}
 			}
 
 			// Stage 3 & 4: Unified Lie-Group MAP Bundle Adjustment + Huber-White Sandwich Laplace Covariance
@@ -1063,7 +1079,7 @@ internal object UnifiedCalibrationSolver {
 				slotIsImu = slotIsImu,
 				slotHasAccel = slotHasAccel,
 				quarantined = pol.quarantinedForSolver,
-				faultDetectedMask = postFaultMask,
+				quarantinedMask = postQuarantinedMask,
 				durSec = durSec,
 				tStartSec = tStartSec,
 				tEndSec = tEndSec,
@@ -1179,7 +1195,7 @@ internal object UnifiedCalibrationSolver {
 				strapWarmStart = mapOut.strapWarmStart,
 				strapGamma = mapOut.strapGamma,
 				accelPolarityO24Idx = pol.o24Idx,
-				accelPolarityQuarantinedMask = postFaultMask,
+				accelPolarityQuarantinedMask = postQuarantinedMask,
 				accelPolarityFaults = pol.faults,
 				predictedSlots = predictedSlots,
 				swapCandidates = roleCheck.swapCandidates,
@@ -1190,6 +1206,8 @@ internal object UnifiedCalibrationSolver {
 				lmIterations = mapOut.lmIterations,
 				rawFloorOffsetM = mapOut.rawFloorOffsetM,
 				rawSlotForCanonical = rawSlotForCanonical,
+				accelPolarityFaultMask = postFaultMask,
+				accelPolarityEvaluatedMask = postEvaluatedMask,
 			)
 			val fitReport = if (computeFitReport) {
 				evaluateStrapPriorFitReport(

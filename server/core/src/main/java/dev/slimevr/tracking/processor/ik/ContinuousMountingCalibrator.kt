@@ -140,6 +140,10 @@ class ContinuousMountingCalibrator {
 		val armsSolved: Boolean = false,
 		val armRmsCm: Double = 0.0,
 		val squatBendFrames: Int = 0,
+		val accelPolarityO24Idx: IntArray = IntArray(MAX_SLOTS),
+		val accelPolarityFaultMask: Int = 0,
+		val accelPolarityEvaluatedMask: Int = 0,
+		val rolesSwappedToCanonical: Boolean = false,
 	)
 
 	companion object {
@@ -265,6 +269,8 @@ class ContinuousMountingCalibrator {
 		}
 
 		internal fun getSkeletonTrackers(skeleton: HumanSkeleton): Array<Tracker?> = Array<Tracker?>(NUM_TRACKERS) { null }.also { fillSkeletonTrackers(skeleton, it) }
+
+		internal fun getSkeletonTrackers11(skeleton: HumanSkeleton): Array<Tracker?> = Array<Tracker?>(MAX_SLOTS) { null }.also { fillSkeletonTrackers11(skeleton, it) }
 
 		private fun pureYawQuat(q: Quaternion): Quaternion = EulerAngles(EulerOrder.YZX, 0f, hmdYawRad(q).toFloat(), 0f).toQuaternion()
 
@@ -509,6 +515,13 @@ class ContinuousMountingCalibrator {
 			val trackers11 = arrayOfNulls<Tracker>(MAX_SLOTS).also { fillSkeletonTrackers11(skeleton, it) }
 			val worldYawStandRad = outcome.hmdYawStandRad
 			val refStand = EulerAngles(EulerOrder.YZX, 0f, worldYawStandRad.toFloat(), 0f).toQuaternion()
+			val head = skeleton.headTracker
+			val headNowRef = if (head != null && head.status.sendData && head.hasRotation) {
+				val hq = head.getRotation()
+				if (IkMath.isFiniteNonZeroQuat(hq)) pureYawQuat(hq) else refStand
+			} else {
+				refStand
+			}
 			var actuallyApplied = 0
 			var handledPhysicalMask = 0
 			val mountedPhysicalMask = IntArray(1)
@@ -542,7 +555,8 @@ class ContinuousMountingCalibrator {
 					actuallyApplied++
 				} else if (!outcome.confident[c] && tr.allowReset && tr.needReset) {
 					// Never leave a skipped unconfident physical IMU unreset on a mismatched heading!
-					tr.resetsHandler.resetFull(refStand)
+					// Align against current HMD yaw (matching live tr.getRawRotation()), never stale refStand.
+					tr.resetsHandler.resetFull(headNowRef)
 				}
 			}
 			actuallyApplied += applyFootMountingToTrackers11(
@@ -557,20 +571,13 @@ class ContinuousMountingCalibrator {
 				val tr = trackers11[r] ?: continue
 				if (!tr.status.sendData || IkDefaults.isExternal6DofOptical(tr)) continue
 				if (tr.allowReset && tr.needReset) {
-					tr.resetsHandler.resetFull(refStand)
+					tr.resetsHandler.resetFull(headNowRef)
 				}
 			}
 
 			if (actuallyApplied > 0) {
 				// Align unsolved physical foot trackers and any un-reset extra body IMUs against current upright shin/HMD yaw
 				// (never stale refStand, and never mark feetResetMountingCompleted = true).
-				val head = skeleton.headTracker
-				val headNowRef = if (head != null && head.status.sendData && head.hasRotation) {
-					val hq = head.getRotation()
-					if (IkMath.isFiniteNonZeroQuat(hq)) pureYawQuat(hq) else refStand
-				} else {
-					refStand
-				}
 				val leftFootSolved = (mountedPhysicalMask[0] and (1 shl UnifiedCalibrationSolver.SLOT_L_FOOT)) != 0
 				val rightFootSolved = (mountedPhysicalMask[0] and (1 shl UnifiedCalibrationSolver.SLOT_R_FOOT)) != 0
 				if (!leftFootSolved) {
@@ -1236,6 +1243,9 @@ class ContinuousMountingCalibrator {
 				armsSolved = res.armsSolved,
 				armRmsCm = res.armRmsCm,
 				squatBendFrames = res.squatBendFrames,
+				accelPolarityO24Idx = res.accelPolarityO24Idx.copyOf(MAX_SLOTS),
+				accelPolarityFaultMask = res.accelPolarityFaultMask,
+				accelPolarityEvaluatedMask = res.accelPolarityEvaluatedMask,
 			)
 		}
 
@@ -1665,12 +1675,12 @@ class ContinuousMountingCalibrator {
 			if (tr != null && tr.status.sendData && (tr.allowMounting || IkDefaults.isExternal6DofOptical(tr))) {
 				val isOptical = IkDefaults.isExternal6DofOptical(tr)
 				val isImuSlot = !isOptical && IkDefaults.isPhysicalBodyImuBase(tr)
-				val hasTrustedAcc = isImuSlot && IkDefaults.isPhysicalImuWithAccel(tr) && tr.accelPolarityTrusted
+				val hasImuAcc = isImuSlot && IkDefaults.isPhysicalImuWithAccel(tr)
 				mask = mask or (1 shl k)
 				connectedFlags[k] = true
 				armsModePerTracker[k] = tr.resetsHandler.armsResetMode
 				slotIsImuFlags[k] = isImuSlot
-				slotHasAccelFlags[k] = hasTrustedAcc
+				slotHasAccelFlags[k] = hasImuAcc
 				slotAllowMountingFlags[k] = tr.allowMounting && !isOptical
 				val tickNs = tr.lastDataTickNs
 				val maxAgeNs = if (isOptical) {
@@ -1686,8 +1696,8 @@ class ContinuousMountingCalibrator {
 				scratchQRaw[k * 4 + 1] = q.y
 				scratchQRaw[k * 4 + 2] = q.z
 				scratchQRaw[k * 4 + 3] = q.w
-				if (hasTrustedAcc) {
-					val a = tr.getAcceleration()
+				if (hasImuAcc) {
+					val a = tr.getRawAcceleration()
 					scratchARaw[k * 3 + 0] = a.x
 					scratchARaw[k * 3 + 1] = a.y
 					scratchARaw[k * 3 + 2] = a.z
@@ -2802,6 +2812,7 @@ class ContinuousMountingCalibrator {
 				swapCandidates = emptyList(),
 				defaultApplySwaps = false,
 				solvedStrapWarmStart = warmStart,
+				rolesSwappedToCanonical = true,
 			).also { lastOutcome = it }
 		} else if (warmStart !== outcome.solvedStrapWarmStart) {
 			outcome.copy(solvedStrapWarmStart = warmStart).also { lastOutcome = it }
@@ -2863,6 +2874,7 @@ class ContinuousMountingCalibrator {
 			swapCandidates = emptyList(),
 			defaultApplySwaps = false,
 			solvedStrapWarmStart = warmStart,
+			rolesSwappedToCanonical = true,
 		)
 		lastResult = clearedRes
 		lastOutcome = updated

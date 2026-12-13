@@ -3201,22 +3201,19 @@ class ContinuousMountingCalibratorTest {
 		assertNotNull(predSlots, "verifiedRoleSlots must be populated")
 		assertArrayEquals(physForRaw, IntArray(9) { predSlots!![it] }, "034031 exact cross-region permutation mismatch")
 
-		// 2. Exact HIP:Rz180 polarity fault detection & quarantine with 0 FP
+		// 2. Exact HIP:Rz180 polarity fault detection & auto-compensation with 0 FP
 		assertEquals(1, scramOut.accelPolarityFaults.size, "Expected exactly 1 O_24 polarity fault, got ${scramOut.accelPolarityFaults}")
 		assertEquals(UnifiedCalibrationSolver.SLOT_HIP, scramOut.accelPolarityFaults[0].slot)
 		assertEquals(IkMath.O24_IDX_RZ180, scramOut.accelPolarityFaults[0].o24Index)
-		assertEquals(1 shl UnifiedCalibrationSolver.SLOT_HIP, scramOut.accelPolarityQuarantinedMask)
+		assertEquals(1 shl UnifiedCalibrationSolver.SLOT_HIP, scramOut.accelPolarityFaultMask)
+		assertEquals(0, scramOut.accelPolarityQuarantinedMask)
 
-		// 3. Quarantined HIP edges excluded from solvedStrapWarmStart while healthy non-HIP edges survive
+		// 3. Auto-compensated HIP edges and healthy non-HIP edges survive in solvedStrapWarmStart
 		val ws = scramOut.solvedStrapWarmStart
-		assertNotNull(ws, "Healthy non-HIP edges should still export solvedStrapWarmStart")
-		for (e in intArrayOf(0, 2, 3, IkDefaults.EDGE_HIP_CHEST_DIRECT)) {
+		assertNotNull(ws, "Auto-compensated HIP and healthy edges should export solvedStrapWarmStart")
+		for (e in intArrayOf(0, 1, 2, 3, 4, 5)) {
 			val eName = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
-			assertFalse(ws!!.containsKey(eName), "Quarantined HIP edge $eName must be excluded from solvedStrapWarmStart")
-		}
-		for (e in intArrayOf(1, 4, 5)) {
-			val eName = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
-			assertTrue(ws!!.containsKey(eName), "Healthy edge $eName should remain in solvedStrapWarmStart")
+			assertTrue(ws!!.containsKey(eName), "Edge $eName should remain in solvedStrapWarmStart")
 		}
 
 		// 4. Full 3D SO(3) mounting invariance across all 9 canonical slots vs unperturbed 034031 baseline

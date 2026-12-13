@@ -874,6 +874,9 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 			val torsoYaw = Array(torsoSlots.size) { DoubleArray(n) }
 			val maxTorsoTilt = DoubleArray(n)
 			val torsoOkAll = BooleanArray(n) { true }
+			val rawYawArr = DoubleArray(n)
+			val rawYawOk = BooleanArray(n)
+			val i0 = stand.i0.coerceIn(0, n - 1)
 			for (ti in torsoSlots.indices) {
 				val slotK = torsoSlots[ti]
 				val qf = proc.qFilt[slotK]!!
@@ -881,12 +884,10 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 				val r0 = stand.rRaw0[slotK]
 				val cp = cos(phiInit[slotK])
 				val sp = sin(phiInit[slotK])
-				var prevYaw = 0.0
-				var hasPrevYaw = false
 				for (i in 0 until n) {
 					if (okSlot != null && !okSlot[i]) {
 						torsoOkAll[i] = false
-						torsoYaw[ti][i] = prevYaw
+						rawYawOk[i] = false
 						continue
 					}
 					val qo = i * 4
@@ -897,15 +898,29 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 					val r02 = cp * rt[2] + sp * rt[8]
 					val r22 = -sp * rt[2] + cp * rt[8]
 					if (r02.isFinite() && r22.isFinite() && r02 * r02 + r22 * r22 >= 1e-12) {
-						val rawY = IkMath.wrapRad(atan2(r02, r22) - phiInit[slotK])
-						val unwrapped = if (!hasPrevYaw) rawY else prevYaw + IkMath.wrapRad(rawY - prevYaw)
-						torsoYaw[ti][i] = unwrapped
-						prevYaw = unwrapped
-						hasPrevYaw = true
+						rawYawArr[i] = IkMath.wrapRad(atan2(r02, r22) - phiInit[slotK])
+						rawYawOk[i] = true
 					} else {
 						torsoOkAll[i] = false
-						torsoYaw[ti][i] = prevYaw
+						rawYawOk[i] = false
 					}
+				}
+				// Anchor unwrap at stand.i0 (where R_raw * r0^T == I, rawYaw ~= 0) so torso slots share one branch
+				val anchorYaw = if (rawYawOk[i0]) rawYawArr[i0] else 0.0
+				torsoYaw[ti][i0] = anchorYaw
+				var prevFwd = anchorYaw
+				for (i in (i0 + 1) until n) {
+					if (rawYawOk[i]) {
+						prevFwd += IkMath.wrapRad(rawYawArr[i] - prevFwd)
+					}
+					torsoYaw[ti][i] = prevFwd
+				}
+				var prevBwd = anchorYaw
+				for (i in (i0 - 1) downTo 0) {
+					if (rawYawOk[i]) {
+						prevBwd += IkMath.wrapRad(rawYawArr[i] - prevBwd)
+					}
+					torsoYaw[ti][i] = prevBwd
 				}
 			}
 
@@ -963,12 +978,12 @@ internal fun UnifiedCalibrationSolver.estimateRobustPsiBody0(
 				bodyYaw[i] = when (torsoSlots.size) {
 					1 -> torsoYaw[0][i]
 
-					2 -> 0.5 * (torsoYaw[0][i] + torsoYaw[1][i])
+					2 -> torsoYaw[0][i] + 0.5 * IkMath.wrapRad(torsoYaw[1][i] - torsoYaw[0][i])
 
 					else -> {
 						val a = torsoYaw[0][i]
-						val b = torsoYaw[1][i]
-						val c = torsoYaw[2][i]
+						val b = a + IkMath.wrapRad(torsoYaw[1][i] - a)
+						val c = a + IkMath.wrapRad(torsoYaw[2][i] - a)
 						max(min(a, b), min(max(a, b), c))
 					}
 				}

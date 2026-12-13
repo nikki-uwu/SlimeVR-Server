@@ -3750,23 +3750,19 @@ class PhysicsProportionsCalibratorTest {
 			// 1. Exact 100% cross-region permutation recovery
 			assertArrayEquals(physForRaw, scramRes.predictedSlots, "$label exact permutation mismatch")
 
-			// 2. Exact HIP:Rz180 polarity fault detection & quarantine with 0 FP
+			// 2. Exact HIP:Rz180 polarity fault detection & auto-compensation with 0 FP
 			assertEquals(1, scramRes.accelPolarityFaults.size, "$label expected exactly 1 polarity fault, got ${scramRes.accelPolarityFaults}")
 			assertEquals(UnifiedCalibrationSolver.SLOT_HIP, scramRes.accelPolarityFaults[0].slot, "$label fault slot")
 			assertEquals(IkMath.O24_IDX_RZ180, scramRes.accelPolarityFaults[0].o24Index, "$label fault O_24 index")
-			assertEquals(1 shl UnifiedCalibrationSolver.SLOT_HIP, scramRes.accelPolarityQuarantinedMask, "$label quarantine mask")
+			assertEquals(1 shl UnifiedCalibrationSolver.SLOT_HIP, scramRes.accelPolarityFaultMask, "$label fault mask")
+			assertEquals(0, scramRes.accelPolarityQuarantinedMask, "$label auto-compensated HIP must not be quarantined")
 
-			// 3. Quarantined HIP edges excluded from solvedStrapWarmStart while healthy non-HIP edges survive
+			// 3. Auto-compensated HIP edges and healthy non-HIP edges survive in strapWarmStart
 			val ws = scramRes.strapWarmStart
-			assertNotNull(ws, "$label strapWarmStart expected non-null for healthy non-HIP edges")
-			val hipEdges = intArrayOf(0, 2, 3, IkDefaults.EDGE_HIP_CHEST_DIRECT)
-			for (e in hipEdges) {
+			assertNotNull(ws, "$label strapWarmStart expected non-null")
+			for (e in intArrayOf(0, 1, 2, 3, 4, 5)) {
 				val eName = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
-				assertFalse(ws!!.containsKey(eName), "$label quarantined HIP edge $eName must be excluded from strapWarmStart")
-			}
-			for (e in intArrayOf(1, 4, 5)) {
-				val eName = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
-				assertTrue(ws!!.containsKey(eName), "$label healthy edge $eName should remain in strapWarmStart")
+				assertTrue(ws!!.containsKey(eName), "$label edge $eName should remain in strapWarmStart")
 			}
 
 			// 4. Arbitrary 3D SO(3) mounting recovery across all 9 trackers vs unperturbed baseline

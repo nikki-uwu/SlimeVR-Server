@@ -73,7 +73,12 @@ export function similarQuaternions(
   tolerance = 1e-5
 ): boolean {
   if (!a || !b) return false;
-  const len = new Quaternion(b.x - a.x, b.y - a.y, b.z - a.z, b.w - a.w).lengthSq();
+  const sign = a.dot(b) < 0 ? -1 : 1;
+  const dx = b.x * sign - a.x;
+  const dy = b.y * sign - a.y;
+  const dz = b.z * sign - a.z;
+  const dw = b.w * sign - a.w;
+  const len = dx * dx + dy * dy + dz * dz + dw * dw;
   const squareSum = a.lengthSq() + b.lengthSq();
 
   return len <= tolerance ** 2 * squareSum;

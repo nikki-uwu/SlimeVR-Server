@@ -739,6 +739,7 @@ internal fun UnifiedCalibrationSolver.computeRobustBodyHeadingForChest(ctx: Role
 		IkMath.mat3MulTransB(rTmp, 0, r0Ch, 0, rt, 0)
 		val r02 = cp * rt[2] + sp * rt[8]
 		val r22 = -sp * rt[2] + cp * rt[8]
+		if (!r02.isFinite() || !r22.isFinite() || r02 * r02 + r22 * r22 < 1e-12) continue
 		val dpsi = IkMath.wrapRad(atan2(r02, r22) - phiCh)
 		IkMath.quatToMat3(
 			proc.hmdQuat[qo].toDouble(),
@@ -748,7 +749,9 @@ internal fun UnifiedCalibrationSolver.computeRobustBodyHeadingForChest(ctx: Role
 			rH,
 			0,
 		)
-		val cand = IkMath.wrapRad(atan2(rH[2], rH[8]) - dpsi)
+		val hmdYaw = IkMath.hmdYawRadFromMat3(rH, 0)
+		if (!hmdYaw.isFinite()) continue
+		val cand = IkMath.wrapRad(hmdYaw - dpsi)
 		sinList[upCnt] = sin(cand)
 		cosList[upCnt] = cos(cand)
 		upCnt++
@@ -756,6 +759,7 @@ internal fun UnifiedCalibrationSolver.computeRobustBodyHeadingForChest(ctx: Role
 	if (upCnt < 15) return stand.psiHmd0
 	val medS = IkMath.medianInPlace(sinList, upCnt)
 	val medC = IkMath.medianInPlace(cosList, upCnt)
+	if (medS * medS + medC * medC < 1e-12) return stand.psiHmd0
 	return atan2(medS, medC)
 }
 
@@ -1579,6 +1583,7 @@ internal fun UnifiedCalibrationSolver.applyRolePermutationInPlace(
 	val origR0 = stand.rRaw0.copyOf()
 	val origQuar = pol.quarantinedForSolver.copyOf()
 	val origO24 = pol.o24Idx.copyOf()
+	val origEval = pol.evaluatedForSlot.copyOf()
 	val rawToCanon = IntArray(MAX_BODY_SLOTS) { it }
 
 	for (c in proc.activeSlots) {
@@ -1597,6 +1602,7 @@ internal fun UnifiedCalibrationSolver.applyRolePermutationInPlace(
 		stand.rRaw0[c] = origR0[r]
 		pol.quarantinedForSolver[c] = origQuar[r]
 		pol.o24Idx[c] = origO24[r]
+		pol.evaluatedForSlot[c] = origEval[r]
 	}
 	if (pol.faults.isNotEmpty()) {
 		pol.faults = pol.faults.map { f ->

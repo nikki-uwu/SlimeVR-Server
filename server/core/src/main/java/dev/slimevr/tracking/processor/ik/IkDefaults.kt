@@ -153,6 +153,14 @@ object IkDefaults {
 		"O24(-z,-y,-x)",
 	)
 
+	@JvmField
+	val IKMATH_O24_TO_IKDEFAULTS_O24: IntArray = intArrayOf(
+		0, 4, 5, 2, 19, 18, 16, 17, 15, 1, 3, 14, 9, 8, 7, 6, 13, 12, 11, 10, 23, 21, 22, 20,
+	)
+
+	@JvmStatic
+	fun ikMathO24ToIkDefaultsO24(idx: Int): Int = if (idx in 0 until O24_COUNT) IKMATH_O24_TO_IKDEFAULTS_O24[idx] else O24_IDENTITY
+
 	@JvmStatic
 	fun o24Label(op: Int): String = if (op in 0 until O24_COUNT) O24_LABELS[op] else "I"
 

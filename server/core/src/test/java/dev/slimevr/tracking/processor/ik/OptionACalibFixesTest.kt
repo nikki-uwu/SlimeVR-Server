@@ -734,7 +734,7 @@ class OptionACalibFixesTest {
 				val (lb, ub) = UnifiedCalibrationSolver.buildMapBoxBounds(
 					layout = layout,
 					quarantined = quarantined,
-					faultDetectedMask = 0,
+					quarantinedMask = 0,
 					yFloorHint = 0.0,
 					yRefKin = 0.0,
 					hasSpliceBreaks = spliceBreaks,

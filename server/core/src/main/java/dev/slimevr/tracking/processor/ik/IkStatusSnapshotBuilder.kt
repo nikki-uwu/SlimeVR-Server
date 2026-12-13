@@ -343,14 +343,21 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.Hea
 	val wh = 0.5 * hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble()
 
 	val out = ArrayList<TrackerVisualView>(9)
+	val hasLiveHip = IkDefaults.isTrackerLive(skeleton.hipTracker)
+	val hasLiveWaist = IkDefaults.isTrackerLive(skeleton.waistTracker)
+	val isWaistInPelvisSlot0 = !hasLiveHip && hasLiveWaist
+	val gE8 = trackerPositionEstimator.isEdgeGreen(IkDefaults.EDGE_HIP_CHEST_DIRECT) ||
+		trackerPositionEstimator.isEdgeWarmTrusted(IkDefaults.EDGE_HIP_CHEST_DIRECT)
 
-	// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST; fallback to E0 only if neither thigh edge is learned)
+	// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST or 6T E8 HIP->CHEST)
 	run {
 		val gW = trackerPositionEstimator.isEdgeGreen(0) || trackerPositionEstimator.isEdgeWarmTrusted(0)
 		val useL = trackerPositionEstimator.isEdgeGreen(2) || trackerPositionEstimator.isEdgeWarmTrusted(2)
 		val useR = trackerPositionEstimator.isEdgeGreen(3) || trackerPositionEstimator.isEdgeWarmTrusted(3)
-		val learned = useL || useR || gW
-		val rawLoc = if (useL || useR) {
+		val learned = !isWaistInPelvisSlot0 && (useL || useR || gW || gE8)
+		val rawLoc = if (!learned) {
+			doubleArrayOf(0.0, -0.5 * lHi, +0.055)
+		} else if (useL || useR) {
 			var sx = 0.0
 			var sy = 0.0
 			var sz = 0.0
@@ -374,7 +381,8 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.Hea
 			trackerPositionEstimator.copyEdgeU(0, u6Scratch)
 			doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
 		} else {
-			doubleArrayOf(0.0, -0.5 * lHi, +0.055)
+			trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
+			doubleArrayOf(-u6Scratch[0], +0.5 * lWa - u6Scratch[1], -u6Scratch[2])
 		}
 		out.add(
 			makeVisual(
@@ -385,30 +393,72 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.Hea
 		)
 	}
 
-	// 1: WAIST (bone head = WAIST->CHEST joint -> localOffset = -u_p(edge 1))
+	// 1: WAIST (bone head = WAIST->CHEST joint; in 6T WAIST+CHEST waist occupies OTPE slot 0 -> E2/E3/E8)
 	run {
-		val learned = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
-		val rawLoc = if (learned) {
-			trackerPositionEstimator.copyEdgeU(1, u6Scratch)
-			doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
+		val learned: Boolean
+		val rawLoc: DoubleArray
+		val waistYawDeg: Double
+		if (isWaistInPelvisSlot0) {
+			val useL = trackerPositionEstimator.isEdgeGreen(2) || trackerPositionEstimator.isEdgeWarmTrusted(2)
+			val useR = trackerPositionEstimator.isEdgeGreen(3) || trackerPositionEstimator.isEdgeWarmTrusted(3)
+			learned = useL || useR || gE8
+			rawLoc = if (useL || useR) {
+				var sx = 0.0
+				var sy = 0.0
+				var sz = 0.0
+				var c = 0
+				if (useL) {
+					trackerPositionEstimator.copyEdgeU(2, u6Scratch)
+					sx += -wh - u6Scratch[0]
+					sy += -(lWa + lHi) - u6Scratch[1]
+					sz += -u6Scratch[2]
+					c++
+				}
+				if (useR) {
+					trackerPositionEstimator.copyEdgeU(3, u6Scratch)
+					sx += +wh - u6Scratch[0]
+					sy += -(lWa + lHi) - u6Scratch[1]
+					sz += -u6Scratch[2]
+					c++
+				}
+				doubleArrayOf(sx / c, sy / c, sz / c)
+			} else if (gE8) {
+				trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
+				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
+			} else {
+				doubleArrayOf(0.0, -0.5 * lWa, +0.060)
+			}
+			waistYawDeg = ahSnap.appliedYawDeg[0]
 		} else {
-			doubleArrayOf(0.0, -0.5 * lWa, +0.060)
+			learned = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
+			rawLoc = if (learned) {
+				trackerPositionEstimator.copyEdgeU(1, u6Scratch)
+				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
+			} else {
+				doubleArrayOf(0.0, -0.5 * lWa, +0.060)
+			}
+			waistYawDeg = ahSnap.appliedYawDeg[1]
 		}
 		out.add(
 			makeVisual(
 				"WAIST", BoneType.WAIST, skeleton.waistBone, skeleton.waistTracker,
 				learned, rawLoc, rMin = 0.040, rDefault = 0.060, rMax = 0.110,
-				nomZ = +0.060, ahSnap.appliedYawDeg[1],
+				nomZ = +0.060, waistYawDeg,
 			),
 		)
 	}
 
-	// 2: CHEST (chestBone head is chestLen above WAIST->CHEST joint -> localOffset = [0,-chestLen,0] - u_c(edge 1))
+	// 2: CHEST (chestBone head is chestLen above WAIST->CHEST joint; fall back to 6T E8 HIP->CHEST when E1 is absent)
 	run {
-		val learned = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
-		val rawLoc = if (learned) {
+		val gE1 = trackerPositionEstimator.isEdgeGreen(1) || trackerPositionEstimator.isEdgeWarmTrusted(1)
+		val learned = gE1 || gE8
+		val rawLoc = if (gE1) {
 			trackerPositionEstimator.copyEdgeU(1, u6Scratch)
 			doubleArrayOf(-u6Scratch[3], -chestLen - u6Scratch[4], -u6Scratch[5])
+		} else if (gE8) {
+			trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
+			val chestE8ShiftY = if (isWaistInPelvisSlot0) 0.0 else 0.5 * lWa
+			doubleArrayOf(-u6Scratch[3], -chestLen - chestE8ShiftY - u6Scratch[4], -u6Scratch[5])
 		} else {
 			doubleArrayOf(0.0, -0.5 * chestLen, -0.100)
 		}
@@ -426,25 +476,25 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.Hea
 		)
 	}
 
-	// 3: LEFT_UPPER_LEG (bone head = L hip -> localOffset = -u_c(edge 2))
+	// 3: LEFT_UPPER_LEG (bone head = L hip -> -u_c(E2), fallback to knee edge E4 -> [0, -lTh, 0] - u_p(E4))
 	out.add(
-		makeChildEdgeVisual(
+		makeThighEdgeVisual(
 			"LEFT_UPPER_LEG", BoneType.LEFT_UPPER_LEG, skeleton.leftUpperLegBone,
-			skeleton.leftUpperLegTracker, 2,
-			doubleArrayOf(0.0, -0.5 * lTh, -0.055),
+			skeleton.leftUpperLegTracker, hipEdgeIndex = 2, kneeEdgeIndex = 4, lTh = lTh,
+			nominal = doubleArrayOf(0.0, -0.5 * lTh, -0.055),
 			rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
-			ahSnap.appliedYawDeg[3],
+			appliedYawDeg = ahSnap.appliedYawDeg[3],
 		),
 	)
 
-	// 4: RIGHT_UPPER_LEG (bone head = R hip -> localOffset = -u_c(edge 3))
+	// 4: RIGHT_UPPER_LEG (bone head = R hip -> -u_c(E3), fallback to knee edge E5 -> [0, -lTh, 0] - u_p(E5))
 	out.add(
-		makeChildEdgeVisual(
+		makeThighEdgeVisual(
 			"RIGHT_UPPER_LEG", BoneType.RIGHT_UPPER_LEG, skeleton.rightUpperLegBone,
-			skeleton.rightUpperLegTracker, 3,
-			doubleArrayOf(0.0, -0.5 * lTh, -0.055),
+			skeleton.rightUpperLegTracker, hipEdgeIndex = 3, kneeEdgeIndex = 5, lTh = lTh,
+			nominal = doubleArrayOf(0.0, -0.5 * lTh, -0.055),
 			rMin = 0.035, rDefault = 0.055, rMax = 0.095, nomZ = -0.055,
-			ahSnap.appliedYawDeg[4],
+			appliedYawDeg = ahSnap.appliedYawDeg[4],
 		),
 	)
 
@@ -493,6 +543,38 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: AutoHeadingRecovery.Hea
 	)
 
 	return out
+}
+
+private fun IkHeadingManager.makeThighEdgeVisual(
+	bodyPart: String,
+	boneType: BoneType,
+	bone: Bone,
+	tracker: dev.slimevr.tracking.trackers.Tracker?,
+	hipEdgeIndex: Int,
+	kneeEdgeIndex: Int,
+	lTh: Double,
+	nominal: DoubleArray,
+	rMin: Double,
+	rDefault: Double,
+	rMax: Double,
+	nomZ: Double,
+	appliedYawDeg: Double,
+): TrackerVisualView {
+	val hipLearned = trackerPositionEstimator.isEdgeGreen(hipEdgeIndex) ||
+		trackerPositionEstimator.isEdgeWarmTrusted(hipEdgeIndex)
+	val kneeLearned = !hipLearned &&
+		(trackerPositionEstimator.isEdgeGreen(kneeEdgeIndex) || trackerPositionEstimator.isEdgeWarmTrusted(kneeEdgeIndex))
+	val learned = hipLearned || kneeLearned
+	val rawLoc = if (hipLearned) {
+		trackerPositionEstimator.copyEdgeU(hipEdgeIndex, u6Scratch)
+		doubleArrayOf(-u6Scratch[3], -u6Scratch[4], -u6Scratch[5])
+	} else if (kneeLearned) {
+		trackerPositionEstimator.copyEdgeU(kneeEdgeIndex, u6Scratch)
+		doubleArrayOf(-u6Scratch[0], -lTh - u6Scratch[1], -u6Scratch[2])
+	} else {
+		nominal
+	}
+	return makeVisual(bodyPart, boneType, bone, tracker, learned, rawLoc, rMin, rDefault, rMax, nomZ, appliedYawDeg)
 }
 
 private fun IkHeadingManager.makeChildEdgeVisual(
@@ -558,7 +640,25 @@ private fun IkHeadingManager.makeVisual(
 			nx = 0.0
 			nz = if (nomZ >= 0.0) 1.0 else -1.0
 		}
-		val dot = rawLocalOffset[0] * nx + rawLocalOffset[2] * nz
+		val ux = rawLocalOffset[0]
+		val uz = rawLocalOffset[2]
+		var dot = ux * nx + uz * nz
+		val horizR = hypot(ux, uz)
+		val outerSign = when (bodyPart) {
+			"LEFT_LOWER_LEG" -> -1.0
+			"RIGHT_LOWER_LEG" -> 1.0
+			else -> 0.0
+		}
+		val isShinTibialBow = outerSign != 0.0 &&
+			outerSign * nx > 0.15 &&
+			outerSign * ux < 0.0 &&
+			nz < 0.0 &&
+			uz > 0.0
+		if (learned && !isShinTibialBow && horizR > 0.012 && dot < -0.15 * horizR) {
+			nx = -nx
+			nz = -nz
+			dot = -dot
+		}
 		val rVis = if (learned && dot > 0.0) {
 			max(rMin, min(rMax, dot))
 		} else {

@@ -656,10 +656,26 @@ class TrackerAccelPolarityMonitor {
 			val gy = 1.0 - 2.0 * (qx * qx + qz * qz)
 			val gz = 2.0 * (qy * qz - qw * qx)
 
-			// Compact 3-ch linear R_z basis (exact by SVF4 linearity) + 3-ch raw sensor accel
-			scratchIn15[0] = gx * ax + gy * ay
-			scratchIn15[1] = -gx * ay + gy * ax
-			scratchIn15[2] = gz * az
+			// Compact 3-ch linear R_z basis (exact by SVF4 linearity) + 3-ch raw sensor accel.
+			// When a calibration-seeded non-R_z O_24 op (4..23) is confirmed on slot j, rotate
+			// (ax, ay, az) by resolvedOp[j] into the basis so lastR0[j] reflects the corrected stream.
+			val ropBasis = resolvedOp[j]
+			val bx: Double
+			val by: Double
+			val bz: Double
+			if (ropBasis >= RZ_OP_COUNT && ropBasis < IkDefaults.O24_COUNT) {
+				IkDefaults.applyO24Into(ropBasis, ax, ay, az, scratchCand3, 0)
+				bx = scratchCand3[0]
+				by = scratchCand3[1]
+				bz = scratchCand3[2]
+			} else {
+				bx = ax
+				by = ay
+				bz = az
+			}
+			scratchIn15[0] = gx * bx + gy * by
+			scratchIn15[1] = -gx * by + gy * bx
+			scratchIn15[2] = gz * bz
 			scratchIn15[3] = ax
 			scratchIn15[4] = ay
 			scratchIn15[5] = az
@@ -1684,6 +1700,64 @@ class TrackerAccelPolarityMonitor {
 	}
 
 	/**
+	 * Seeds a calibration-verified `O_24` accelerometer polarity state onto [slot] and [tracker].
+	 *
+	 * - If `!evaluated`: preserves any existing confirmed/seeded op on [slot] untouched.
+	 * - If `quarantined`: sets `op = 0`, `trusted = false`, and marks [slot] `STAGE_UNRESOLVABLE`
+	 *   so live estimators isolate unresolvable/improper (`det = -1`) accelerometer streams.
+	 * - Else if `ikDefaultsOp in 1 until 24`: commits the `O_24` op onto [tracker] and marks [slot]
+	 *   `STAGE_CONFIRMED` with `trusted = true`.
+	 * - Else (`ikDefaultsOp == 0 && evaluated && !quarantined`): clears any stale fault state and
+	 *   restores `op = 0`, `trusted = true`, `STAGE_MONITORING`.
+	 */
+	fun seedCalibratedPolarity(
+		slot: Int,
+		tracker: Tracker?,
+		ikDefaultsOp: Int,
+		quarantined: Boolean,
+		evaluated: Boolean,
+	) {
+		if (slot !in 0 until NUM_SLOTS || !evaluated || tracker == null) return
+		boundTracker[slot] = tracker
+		val udp = tracker.device as? UDPDevice
+		boundProtoVer[slot] = udp?.protocolVersion ?: -1
+		clearSlotStage1Stats(slot)
+		slotSvfInit[slot] = false
+		slotWorldSvfInit[slot] = false
+		slotWarmupS[slot] = SVF_WARMUP_S
+		slotWorldWarmupS[slot] = SVF_WARMUP_S
+		lastR0[slot] = Double.NaN
+		lastRBest[slot] = Double.NaN
+		s2RetryAfterS[slot] = 0.0
+		if (quarantined) {
+			tracker.accelPolarityOp = IkDefaults.O24_IDENTITY
+			tracker.accelPolarityTrusted = false
+			resolvedOp[slot] = IkDefaults.O24_IDENTITY
+			candidateOp[slot] = 0
+			slotStage[slot] = STAGE_UNRESOLVABLE
+			slotTrusted[slot] = false
+		} else if (ikDefaultsOp in 1 until IkDefaults.O24_COUNT) {
+			tracker.accelPolarityOp = ikDefaultsOp
+			tracker.accelPolarityTrusted = true
+			resolvedOp[slot] = ikDefaultsOp
+			candidateOp[slot] = ikDefaultsOp
+			slotStage[slot] = STAGE_CONFIRMED
+			slotTrusted[slot] = true
+		} else {
+			tracker.accelPolarityOp = IkDefaults.O24_IDENTITY
+			tracker.accelPolarityTrusted = true
+			resolvedOp[slot] = IkDefaults.O24_IDENTITY
+			candidateOp[slot] = 0
+			slotStage[slot] = STAGE_MONITORING
+			slotTrusted[slot] = true
+		}
+		if (activeStage2Slot == slot) {
+			selectNextStage2Slot()
+		}
+		rebuildTrustedMask()
+	}
+
+	/**
 	 * Called on Full/Mounting/Yaw reset or playspace shift: resets SVF4 continuity and any
 	 * in-progress Stage-2 world-aligned verification buffer while preserving confirmed hardware ops.
 	 */
@@ -1747,7 +1821,7 @@ class TrackerAccelPolarityMonitor {
 			rebuildTrustedMask()
 			return 0
 		}
-		val op = if (tr.accelPolarityOp in 0 until RZ_OP_COUNT) tr.accelPolarityOp else 0
+		val op = if (tr.accelPolarityOp in 0 until IkDefaults.O24_COUNT) tr.accelPolarityOp else 0
 		val trusted = tr.accelPolarityTrusted
 		if (op == 0 && !trusted) {
 			// Unconfirmed quarantine rebind after brief timeout: restore trusted monitoring so

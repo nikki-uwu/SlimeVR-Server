@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
@@ -673,9 +674,36 @@ class FriendSwapAndKeepMaskFixesTest {
 			}
 			val out = mcal.stopAndApply(skel, otpe, applySwaps = false)
 			assertTrue(out.valid)
-			assertTrue((out.accelPolarityQuarantinedMask and (1 shl IkDefaults.IMU_HIP)) != 0)
-			assertFalse(otpe.isEdgeWarmTrusted(2), "Stale HIP->L_THIGH strap must NOT be preserved when HIP is polarity-quarantined")
-			assertFalse(otpe.isEdgeGreen(2))
+			// Real user1 054027 has proper Rz180 on HIP: Stage 0B auto-compensates it cleanly
+			// (faultMask set, quarantinedMask = 0) and exposes O24_IDX_RZ180 for live polarity handoff.
+			assertTrue((out.accelPolarityFaultMask and (1 shl IkDefaults.IMU_HIP)) != 0)
+			assertEquals(IkMath.O24_IDX_RZ180, out.accelPolarityO24Idx[IkDefaults.IMU_HIP])
+			assertEquals(0, out.accelPolarityQuarantinedMask and (1 shl IkDefaults.IMU_HIP))
+
+			// Verify truly unresolvable/improper (det = -1) HIP accel IS quarantined and does NOT keep stale OTPE strap
+			val otpeImp = OnlineTrackerPositionEstimator()
+			otpeImp.setActiveTopology(waist = false, leftArm = false, rightArm = false)
+			otpeImp.setNominalPriorsFromSkeleton(skel)
+			otpeImp.loadWarmStartDoubleArrays(mapOf("HIP->L_TH" to staleHipU))
+			otpeImp.captureCurrentMountRotFix(skel)
+			assertTrue(otpeImp.isEdgeWarmTrusted(2) || otpeImp.isEdgeGreen(2))
+
+			val mcalImp = ContinuousMountingCalibrator()
+			mcalImp.start(nowNs = baseNs)
+			for (i in 0 until sl.t.size step 2) {
+				val ns = baseNs + ((sl.t[i] - t0) * 1e9).toLong()
+				feedFrame6T(sl, i, head, imus, S0_BASE, ns)
+				// Negate HIP sensor-local accel so Rz180 becomes improper -Rz180 = diag(+1,+1,-1) (det = -1)
+				val hipTr = imus[IkDefaults.IMU_HIP]!!
+				val aSens = hipTr.getRawSensorAcceleration()
+				hipTr.setAcceleration(Vector3(-aSens.x, -aSens.y, -aSens.z))
+				mcalImp.tickFromSkeleton(skel, nowNs = ns)
+			}
+			val outImp = mcalImp.stopAndApply(skel, otpeImp, applySwaps = false)
+			assertTrue(outImp.valid)
+			assertTrue((outImp.accelPolarityQuarantinedMask and (1 shl IkDefaults.IMU_HIP)) != 0)
+			assertFalse(otpeImp.isEdgeWarmTrusted(2), "Stale HIP->L_THIGH strap must NOT be preserved when HIP is polarity-quarantined")
+			assertFalse(otpeImp.isEdgeGreen(2))
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}

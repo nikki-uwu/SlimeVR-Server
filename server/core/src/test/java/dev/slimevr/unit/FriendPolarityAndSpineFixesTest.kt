@@ -537,10 +537,11 @@ class FriendPolarityAndSpineFixesTest {
 	}
 
 	/**
-	 * Invariant (Tier A 4-op R_z rebind clamping):
-	 *  - On tracker bind, any non-R_z accelPolarityOp outside 0 until RZ_OP_COUNT (e.g. 4=Rx180,
-	 *    23, -1) is clamped to 0 (O24_IDENTITY) in STAGE_MONITORING rather than clamping to 3 or
-	 *    indexing out of bounds, while valid R_z ops (1..3) are preserved in STAGE_CONFIRMED.
+	 * Invariant (O_24 rebind preservation + out-of-range clamping):
+	 *  - On tracker bind, any valid calibration-seeded O_24 accelPolarityOp in 1 until 24
+	 *    (including non-R_z ops such as 4=Rx180 and 23, as well as R_z ops 1..3) is preserved
+	 *    in STAGE_CONFIRMED, while out-of-range ops (-1, 24) clamp to 0 (O24_IDENTITY) in
+	 *    STAGE_MONITORING.
 	 * Tier: Tier 1 (parallel-safe, zero shared mutable state). Headroom: <= 1 core, < 128 MB.
 	 */
 	@Test
@@ -551,25 +552,33 @@ class FriendPolarityAndSpineFixesTest {
 			val chest = map[TrackerPosition.CHEST]!!
 			val lThigh = map[TrackerPosition.LEFT_UPPER_LEG]!!
 			val rThigh = map[TrackerPosition.RIGHT_UPPER_LEG]!!
+			val lShin = map[TrackerPosition.LEFT_LOWER_LEG]!!
 
-			hip.accelPolarityOp = 4 // Rx(180): non-R_z
-			chest.accelPolarityOp = 23 // general O_24: non-R_z
-			lThigh.accelPolarityOp = -1 // invalid negative
+			hip.accelPolarityOp = 4 // Rx(180): valid calibration-seeded O_24 op
+			chest.accelPolarityOp = 23 // general O_24: valid calibration-seeded O_24 op
+			lThigh.accelPolarityOp = -1 // invalid negative -> clamp to 0
 			rThigh.accelPolarityOp = IkDefaults.O24_RZ_270 // valid R_z op 3
+			lShin.accelPolarityOp = 24 // out-of-range -> clamp to 0
 
 			val mon = TrackerAccelPolarityMonitor()
 			mon.updateFromSkeleton(skel, 1_000_000_000L)
 
-			for (slot in intArrayOf(IkDefaults.IMU_HIP, IkDefaults.IMU_CHEST, IkDefaults.IMU_L_THIGH)) {
-				assertEquals(IkDefaults.O24_IDENTITY, mon.getResolvedOp(slot), "Non-R_z op on slot $slot must clamp to 0")
+			for (slot in intArrayOf(IkDefaults.IMU_L_THIGH, IkDefaults.IMU_L_SHIN)) {
+				assertEquals(IkDefaults.O24_IDENTITY, mon.getResolvedOp(slot), "Out-of-range op on slot $slot must clamp to 0")
 				assertEquals(0, mon.getCandidateOp(slot))
 				assertEquals(TrackerAccelPolarityMonitor.STAGE_MONITORING, mon.getStage(slot))
 				assertTrue(mon.isSlotTrusted(slot))
 			}
-			assertEquals(IkDefaults.O24_RZ_270, mon.getResolvedOp(IkDefaults.IMU_R_THIGH))
-			assertEquals(IkDefaults.O24_RZ_270, mon.getCandidateOp(IkDefaults.IMU_R_THIGH))
-			assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mon.getStage(IkDefaults.IMU_R_THIGH))
-			assertTrue(mon.isSlotTrusted(IkDefaults.IMU_R_THIGH))
+			for ((slot, expectedOp) in listOf(
+				IkDefaults.IMU_HIP to 4,
+				IkDefaults.IMU_CHEST to 23,
+				IkDefaults.IMU_R_THIGH to IkDefaults.O24_RZ_270,
+			)) {
+				assertEquals(expectedOp, mon.getResolvedOp(slot), "Valid O_24 op on slot $slot must be preserved")
+				assertEquals(expectedOp, mon.getCandidateOp(slot))
+				assertEquals(TrackerAccelPolarityMonitor.STAGE_CONFIRMED, mon.getStage(slot))
+				assertTrue(mon.isSlotTrusted(slot))
+			}
 		} finally {
 			skel.ikHeadingManager.shutdown()
 		}

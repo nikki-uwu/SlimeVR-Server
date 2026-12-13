@@ -18,6 +18,11 @@ import kotlin.math.*
 
 private const val DRIFT_COOLDOWN_MS = 50000L
 
+// Near EulerOrder.YZX gimbal lock (|sin(z)| = |R[1,0]| -> 1, local +X near vertical),
+// toEulerAngles(YZX).y can jump 134-180 deg across a 1 deg lean.
+private const val YZX_GIMBAL_FALLBACK_SIN_Z = 0.95f
+private const val YZX_GIMBAL_PRESERVE_SIN_Z = 0.85f
+
 /** Class taking care of full reset, yaw reset, mounting reset, and drift compensation logic. */
 class TrackerResetsHandler(val tracker: Tracker) {
 
@@ -67,6 +72,14 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	// Calibrated anatomical resting yaw offset (radians), non-zero only for Wave 3 calibrated upper arms
 	@Volatile
 	var yawResetOffsetRad: Float = 0f
+
+	// Tracks whether R_right = mountingOrientation * attachmentFix * mountRotFix represents an active
+	// body-calibrated mounting frame and whether the last gyroFix used the non-YZX gimbal-lock fallback.
+	@Volatile
+	private var hasValidRightMount = false
+
+	@Volatile
+	private var lastGyroFixUsedFallback = false
 
 	val hasResetApplied: Boolean
 		get() = lastResetQuaternion != null
@@ -731,6 +744,7 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		}
 
 		// Adjust for T-Pose (down)
+		val prevTposeDownFix = tposeDownFix
 		tposeDownFix = if (((tracker.trackerPosition.isLeftArm() || tracker.trackerPosition.isLeftFinger()) && armsResetMode == ArmsResetModes.TPOSE_DOWN)) {
 			EulerAngles(EulerOrder.YZX, 0f, 0f, -FastMath.HALF_PI).toQuaternion()
 		} else if (((tracker.trackerPosition.isRightArm() || tracker.trackerPosition.isRightFinger()) && armsResetMode == ArmsResetModes.TPOSE_DOWN)) {
@@ -746,12 +760,35 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		// Adjust raw rotation to mountingOrientation
 		val mountingAdjustedRotation = tracker.getRawRotation() * mountingOrientation
 
+		// Near YZX gimbal lock (sideways or flat-pitched trackers), preserve calibrated R_right yaw
+		// from the upright bone frame so a small standing lean cannot jump gyroFix and flip mounting.
+		var preservedBoneYaw: Quaternion? = null
+		if (!tracker.isComputed &&
+			tracker.allowMounting &&
+			hasValidRightMount &&
+			tposeDownFix == Quaternion.IDENTITY &&
+			prevTposeDownFix == Quaternion.IDENTITY
+		) {
+			val nearYzxGimbalLock = abs(yzxSinZ(mountingAdjustedRotation)) > YZX_GIMBAL_PRESERVE_SIN_Z
+			if (nearYzxGimbalLock || lastGyroFixUsedFallback) {
+				val qBoneBefore = (mountingAdjustedRotation * attachmentFix * mountRotFix).unit()
+				val boneUpY = 1f - 2f * (qBoneBefore.x * qBoneBefore.x + qBoneBefore.z * qBoneBefore.z)
+				if (boneUpY.isFinite() && boneUpY > 0.7f) {
+					preservedBoneYaw = getYawQuaternion(qBoneBefore)
+				}
+			}
+		}
+
 		// Gyrofix
 		if (tracker.allowMounting || (tracker.trackerPosition == TrackerPosition.HEAD && !tracker.isHmd)) {
-			gyroFix = if (tracker.isComputed) {
-				fixGyroscope(tracker.getRawRotation())
+			if (tracker.isComputed) {
+				gyroFix = fixGyroscope(tracker.getRawRotation())
 			} else {
-				fixGyroscope(mountingAdjustedRotation * tposeDownFix)
+				val gyroTarget = mountingAdjustedRotation * tposeDownFix
+				gyroFix = fixGyroscope(gyroTarget)
+				if (tracker.allowMounting) {
+					lastGyroFixUsedFallback = abs(yzxSinZ(gyroTarget)) > YZX_GIMBAL_FALLBACK_SIN_Z
+				}
 			}
 		}
 
@@ -781,6 +818,13 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		// Rotate attachmentFix by 180 degrees as a workaround for t-pose (down)
 		if (tposeDownFix != Quaternion.IDENTITY && tracker.allowMounting) {
 			attachmentFix *= HalfHorizontal
+		}
+
+		if (preservedBoneYaw != null) {
+			mountRotFix = (gyroFix * preservedBoneYaw).unit()
+		}
+		if (!tracker.isComputed && tracker.allowMounting) {
+			hasValidRightMount = true
 		}
 
 		makeIdentityAdjustmentQuatsFull()
@@ -919,6 +963,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 
 		// Make an adjustment quaternion from the angle
 		mountRotFix = EulerAngles(EulerOrder.YZX, 0f, yawAngle, 0f).toQuaternion()
+		if (!tracker.isComputed && tracker.allowMounting) {
+			hasValidRightMount = true
+		}
 
 		// save mounting reset
 		if (saveMountingReset) tracker.saveMountingResetOrientation(mountRotFix)
@@ -960,10 +1007,13 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		val mountingAdjustedStand = qStandUnit * mountingOrientation
 
 		if (tracker.allowMounting || (tracker.trackerPosition == TrackerPosition.HEAD && !tracker.isHmd)) {
-			gyroFix = if (tracker.isComputed) {
-				fixGyroscope(qStandUnit)
+			if (tracker.isComputed) {
+				gyroFix = fixGyroscope(qStandUnit)
 			} else {
-				fixGyroscope(mountingAdjustedStand)
+				gyroFix = fixGyroscope(mountingAdjustedStand)
+				if (tracker.allowMounting) {
+					lastGyroFixUsedFallback = abs(yzxSinZ(mountingAdjustedStand)) > YZX_GIMBAL_FALLBACK_SIN_Z
+				}
 			}
 		}
 
@@ -972,6 +1022,9 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		// Set mountRotFix = gyroFix * Ry(-mountPhiRad) so gyroFix cancels identically in
 		// mountRotFix.inv() * (gyroFix * R_m * attachmentFix * mountRotFix).
 		mountRotFix = (gyroFix * EulerAngles(EulerOrder.YZX, 0f, -mountPhiRad, 0f).toQuaternion()).unit()
+		if (!tracker.isComputed && tracker.allowMounting) {
+			hasValidRightMount = true
+		}
 
 		// Identity-adjustment quats anchored at the standing pose
 		gyroFixNoMounting = fixGyroscope(qStandUnit)
@@ -1018,6 +1071,8 @@ class TrackerResetsHandler(val tracker: Tracker) {
 	fun clearMounting() {
 		mountRotFix = Quaternion.IDENTITY
 		yawResetOffsetRad = 0f
+		hasValidRightMount = false
+		lastGyroFixUsedFallback = false
 	}
 
 	private fun fixGyroscope(sensorRotation: Quaternion): Quaternion = getYawQuaternion(sensorRotation).inv()
@@ -1032,13 +1087,32 @@ class TrackerResetsHandler(val tracker: Tracker) {
 		return rot.inv() * reference.project(Vector3.POS_Y).unit()
 	}
 
+	private fun yzxSinZ(rot: Quaternion): Float {
+		val lenSq = rot.lenSq()
+		if (!lenSq.isFinite() || lenSq < 1e-12f) return 0f
+		return 2f * (rot.x * rot.y + rot.w * rot.z) / lenSq
+	}
+
 	// TODO : isolating yaw for yaw reset bad.
 	// The way we isolate the tracker's yaw for yaw reset is
 	// incorrect. Projection around the Y-axis is worse.
 	// In both cases, the isolated yaw value changes
 	// with the tracker's roll when pointing forward.
 	// calling twinNearest() makes sure this rotation has the wanted polarity (+-).
-	private fun getYawQuaternion(rot: Quaternion): Quaternion = EulerAngles(EulerOrder.YZX, 0f, rot.toEulerAngles(EulerOrder.YZX).y, 0f).toQuaternion().twinNearest(rot)
+	private fun getYawQuaternion(rot: Quaternion): Quaternion {
+		val yaw = if (abs(yzxSinZ(rot)) > YZX_GIMBAL_FALLBACK_SIN_Z) {
+			// Near YZX gimbal lock (local +X vertical), local +Z is guaranteed horizontal
+			// (|R[1,2]| <= sqrt(1 - 0.95^2) = 0.312), so YXZ yaw atan2(R[0,2], R[2,2]) is
+			// nonsingular and left-Y-equivariant.
+			atan2(
+				2f * (rot.x * rot.z + rot.w * rot.y),
+				rot.w * rot.w - rot.x * rot.x - rot.y * rot.y + rot.z * rot.z,
+			)
+		} else {
+			rot.toEulerAngles(EulerOrder.YZX).y
+		}
+		return EulerAngles(EulerOrder.YZX, 0f, yaw, 0f).toQuaternion().twinNearest(rot)
+	}
 
 	private fun makeIdentityAdjustmentQuatsFull() {
 		val sensorRotation = tracker.getRawRotation()

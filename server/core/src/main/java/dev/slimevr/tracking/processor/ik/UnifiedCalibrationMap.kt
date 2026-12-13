@@ -344,7 +344,7 @@ internal class MapSolveContext(
 	val activeSlots: IntArray,
 	val slotIsImu: BooleanArray,
 	val slotHasAccel: BooleanArray,
-	val faultDetectedMask: Int,
+	val quarantinedMask: Int,
 	val stand: StandAnchorResult,
 	val coresets: ChainCoresets,
 	val s1Init: S1InitResult,
@@ -977,7 +977,7 @@ internal fun UnifiedCalibrationSolver.computeLowerNoiseSigmas(
 internal fun UnifiedCalibrationSolver.buildMapBoxBounds(
 	layout: StateLayout,
 	quarantined: BooleanArray,
-	faultDetectedMask: Int,
+	quarantinedMask: Int,
 	yFloorHint: Double,
 	yRefKin: Double,
 	hasSpliceBreaks: Boolean = false,
@@ -998,9 +998,9 @@ internal fun UnifiedCalibrationSolver.buildMapBoxBounds(
 	ub[layout.idxW6t] = 0.82
 	for (i in 0 until layout.k) {
 		val slot = layout.activeSlots[i]
-		val hipFaultOrQuar = slot == SLOT_HIP && (quarantined[slot] || ((faultDetectedMask and (1 shl slot)) != 0))
+		val hipQuar = slot == SLOT_HIP && (quarantined[slot] || ((quarantinedMask and (1 shl slot)) != 0))
 		val lim = when {
-			hipFaultOrQuar -> 0.0175
+			hipQuar -> 0.0175
 			slot == SLOT_HIP && !layout.hasWaist -> 0.05
 			slot == SLOT_L_UA || slot == SLOT_R_UA -> 0.31
 			else -> 0.175
@@ -1053,7 +1053,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	slotIsImu: BooleanArray,
 	slotHasAccel: BooleanArray,
 	quarantined: BooleanArray,
-	faultDetectedMask: Int,
+	quarantinedMask: Int,
 	durSec: Double,
 	tStartSec: Double,
 	tEndSec: Double,
@@ -1281,7 +1281,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	val (lb, ub) = buildMapBoxBounds(
 		layout = layout,
 		quarantined = quarantined,
-		faultDetectedMask = faultDetectedMask,
+		quarantinedMask = quarantinedMask,
 		yFloorHint = yFloorHint,
 		yRefKin = yRefKin,
 		hasSpliceBreaks = config.fixedBoneLengths && spliceBreakTimes.isNotEmpty(),
@@ -1310,9 +1310,9 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	}
 	val sigDxArr = DoubleArray(k) { i ->
 		val sl = activeSlots[i]
-		val hipFaultOrQuar = sl == SLOT_HIP && (quarantined[sl] || ((faultDetectedMask and (1 shl sl)) != 0))
+		val hipQuar = sl == SLOT_HIP && (quarantined[sl] || ((quarantinedMask and (1 shl sl)) != 0))
 		when {
-			hipFaultOrQuar -> 0.005
+			hipQuar -> 0.005
 			sl == SLOT_HIP && !layout.hasWaist -> 0.010
 			sl == SLOT_L_UA || sl == SLOT_R_UA -> 0.025
 			sl == SLOT_L_TH || sl == SLOT_R_TH || sl == SLOT_L_SH || sl == SLOT_R_SH -> 0.014
@@ -1321,9 +1321,9 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	}
 	val sigDzArr = DoubleArray(k) { i ->
 		val sl = activeSlots[i]
-		val hipFaultOrQuar = sl == SLOT_HIP && (quarantined[sl] || ((faultDetectedMask and (1 shl sl)) != 0))
+		val hipQuar = sl == SLOT_HIP && (quarantined[sl] || ((quarantinedMask and (1 shl sl)) != 0))
 		when {
-			hipFaultOrQuar -> 0.005
+			hipQuar -> 0.005
 			sl == SLOT_HIP && !layout.hasWaist -> 0.010
 			sl == SLOT_L_UA || sl == SLOT_R_UA -> 0.055
 			else -> 0.022
@@ -1358,7 +1358,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		activeSlots = activeSlots,
 		slotIsImu = slotIsImu,
 		slotHasAccel = slotHasAccel,
-		faultDetectedMask = faultDetectedMask,
+		quarantinedMask = quarantinedMask,
 		stand = stand,
 		coresets = coresets,
 		s1Init = s1Init,
