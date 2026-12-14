@@ -3,6 +3,7 @@ package dev.slimevr.tracking.processor.ik
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.BackgroundReferenceResult
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.STRIDE_S
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.WINDOW_S
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.LyingArmResult
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.exp
@@ -40,14 +41,26 @@ internal class BgHistory {
 	var shoulderSince = -1.0
 		private set
 	var until = 0.0
+	var armUntil = 0.0
 	var stand = 0.0
 	var solved = Double.NEGATIVE_INFINITY
+	var chestAnchorYaw = 0.0
+	var chestAnchorVar = Double.POSITIVE_INFINITY
+	var chestAnchorTime = Double.NEGATIVE_INFINITY
+	var chestAnchorGauge = -1
 
 	val payloadBytes
 		get() = straps.sumOf { it.payloadBytes } +
 			body.payloadBytes +
 			arms.sumOf { it.payloadBytes } +
 			calibration.sumOf { it.yaw.payloadBytes }
+
+	fun clearChestAnchor() {
+		chestAnchorYaw = 0.0
+		chestAnchorVar = Double.POSITIVE_INFINITY
+		chestAnchorTime = Double.NEGATIVE_INFINITY
+		chestAnchorGauge = -1
+	}
 
 	fun copyFrom(src: BgHistory) {
 		for (e in BodyHeading.edges) straps[e].copyFrom(src.straps[e])
@@ -57,11 +70,17 @@ internal class BgHistory {
 		shoulderMount = src.shoulderMount
 		shoulderSince = src.shoulderSince
 		until = src.until
+		armUntil = src.armUntil
 		stand = src.stand
 		solved = src.solved
+		chestAnchorYaw = src.chestAnchorYaw
+		chestAnchorVar = src.chestAnchorVar
+		chestAnchorTime = src.chestAnchorTime
+		chestAnchorGauge = src.chestAnchorGauge
 	}
 
 	fun chestShift(time: Double) {
+		if (time > chestAnchorTime) clearChestAnchor()
 		if (time <= shoulderSince) return
 		shoulderSince = time
 		shoulderMount = Double.NaN
@@ -75,7 +94,10 @@ internal class BgHistory {
 			for (c in calibration) c.yaw[e] = Double.NaN
 		}
 		if (mask and 127 != 0) body.retire(mask)
-		if (mask and 4 != 0) shoulderMount = Double.NaN
+		if (mask and 4 != 0) {
+			shoulderMount = Double.NaN
+			clearChestAnchor()
+		}
 		for (side in 0..1) {
 			if (mask and (4 or (128 shl side)) != 0) arms[side].clear()
 		}
@@ -88,8 +110,10 @@ internal class BgHistory {
 		for (arm in arms) arm.retiredSeq = 0L
 		for (c in calibration) c.id = -1
 		until = 0.0
+		armUntil = 0.0
 		stand = 0.0
 		solved = Double.NEGATIVE_INFINITY
+		clearChestAnchor()
 	}
 }
 
@@ -133,6 +157,9 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	val first = BackgroundReferenceResult()
 	val second = BackgroundReferenceResult()
 	var result = first
+	val armFirst = LyingArmResult()
+	val armSecond = LyingArmResult()
+	var armResult = armFirst
 	var prior = BgHistory()
 	var next = BgHistory()
 	val pacer = CooperativePacer()
@@ -241,6 +268,10 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	fun slot(i: Int) = index(start + i)
 	fun time(i: Int) = ring.t[slot(i)]
 	fun height(i: Int) = ring.position[slot(i) * 3 + 1].toDouble()
+	fun lyingYRef() = if (next.stand > 0.0) max(0.85, next.stand) else max(0.85, geometry.stature)
+	fun isLieSample(i: Int, yRef: Double) = status[i] and LIE != 0 || (element(i, 2, 4) < 0.45 && height(i) / yRef < 0.70)
+	fun isLyingAnchorSample(i: Int, yRef: Double) = status[i] and LIE != 0 ||
+		(height(i) / yRef < 0.70 && (element(i, 2, 4) < 0.55 || abs(element(i, 2, 3)) > 0.40 || element(i, 2, 5) > 0.55))
 	fun active(e: Int) = (e >= 2 || !result.topologyMode6T) && optical and endpoints(e) == 0
 	fun valid(i: Int, mask: Int) = status[i] and mask == mask
 	fun measured(i: Int, mask: Int) = ring.measured[slot(i)].toInt() and mask == mask
@@ -293,8 +324,21 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		r.hasRightArm = ring.flags[slot(n - 1)] and 256 != 0
 		exit = max(0.0, r.tSolveSec + STRIDE_S - WINDOW_S)
 		idle = !prepareSignals()
-		if (idle || span[spans - 1].g1 == span[spans - 1].g0) {
+		val tail = span[spans - 1]
+		if (idle || tail.g1 == tail.g0) {
 			body.coast()
+			if (BackgroundReferenceEstimator.lyingArmsEnabled &&
+				(r.hasLeftArm || r.hasRightArm) &&
+				arms.hasAnyLiveArmController() &&
+				tail.hi - tail.lo >= 25
+			) {
+				val tPub = max(tail.start, r.tSolveSec - lag)
+				if (arms.tailIsLying(tail, r.tSolveSec) && body.prepareLyingChestAnchor(tail, tPub)) {
+					classify(tail)
+					arms.estimateLying(tPub)
+				}
+			}
+			check()
 			return
 		}
 
@@ -314,7 +358,16 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		body.finish()
 		straps.finish()
 		next.chestShift(body.chestShift)
-		arms.estimate()
+		if (BackgroundReferenceEstimator.lyingArmsEnabled &&
+			(r.hasLeftArm || r.hasRightArm) &&
+			arms.hasAnyLiveArmController() &&
+			arms.tailIsLying(tail, r.tSolveSec) &&
+			body.prepareLyingChestAnchor(tail, r.tPubSec)
+		) {
+			arms.estimateLying(r.tPubSec)
+		} else {
+			arms.estimate()
+		}
 		next.until = max(next.until, exit)
 		next.solved = r.tSolveSec
 		r.valid = true
@@ -352,6 +405,8 @@ internal class BgWindow(private val epoch: AtomicLong) {
 			val rs1 = next.arms[1].retiredSeq
 			val le0 = next.arms[0].lastEvidence
 			val le1 = next.arms[1].lastEvidence
+			val lie0 = next.arms[0].lyingEvidence
+			val lie1 = next.arms[1].lyingEvidence
 			val g0 = next.arms[0].gauge
 			val g1 = next.arms[1].gauge
 			next.clear()
@@ -361,10 +416,12 @@ internal class BgWindow(private val epoch: AtomicLong) {
 			if (snapChestChanged <= prevShoulder) {
 				if (maxOf(retired[2], retired[7], retired[10]) <= rs0) {
 					next.arms[0].lastEvidence = le0
+					next.arms[0].lyingEvidence = lie0
 					next.arms[0].gauge = g0
 				}
 				if (maxOf(retired[2], retired[8], retired[11]) <= rs1) {
 					next.arms[1].lastEvidence = le1
+					next.arms[1].lyingEvidence = lie1
 					next.arms[1].gauge = g1
 				}
 			}

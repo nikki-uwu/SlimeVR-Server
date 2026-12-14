@@ -46,6 +46,7 @@ internal class ArmPrior {
 	var calibrationTime = Double.NEGATIVE_INFINITY
 	var support = 0.0
 	var lastEvidence = Double.NEGATIVE_INFINITY
+	var lyingEvidence = Double.NEGATIVE_INFINITY
 	var retiredSeq = 0L
 	var gauge = -1
 
@@ -61,6 +62,7 @@ internal class ArmPrior {
 		calibrationTime = Double.NEGATIVE_INFINITY
 		support = 0.0
 		lastEvidence = Double.NEGATIVE_INFINITY
+		lyingEvidence = Double.NEGATIVE_INFINITY
 		gauge = -1
 	}
 
@@ -74,6 +76,7 @@ internal class ArmPrior {
 		calibrationTime = src.calibrationTime
 		support = src.support
 		lastEvidence = src.lastEvidence
+		lyingEvidence = src.lyingEvidence
 		retiredSeq = src.retiredSeq
 		gauge = src.gauge
 	}

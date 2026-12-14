@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Background
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_BRIDGED
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_OBSERVED
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_UNOBSERVABLE
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.LyingArmResult
 import dev.slimevr.tracking.processor.ik.BodyHeading.Companion.ramp
 import dev.slimevr.tracking.processor.ik.IkDefaults.DEG_TO_RAD
 import dev.slimevr.tracking.processor.ik.IkDefaults.MAX_SLEW_DEG_PER_S
@@ -20,6 +21,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -180,29 +182,45 @@ class HeadingActuator @JvmOverloads constructor(
 	private var invalidThrough = -1L
 	private var newestSolve = -1L
 	private var countedSolve = -1L
+	private var lyingInvalidThrough = -1L
+	private var lyingNewestSolve = -1L
+	private var lyingCountedSolve = -1L
+	private var lyingArmMutedMask = 0
+	private var lyingArmBgOwnerMask = 0
 
 	// Only the current optical publication owns an angle. Remember which
 	// evidence we have seen, and whether we actually used an anchor.
 	private class Arm {
 		var acquired = false
 		var evidence = Double.NEGATIVE_INFINITY
+		var lyingEvidence = Double.NEGATIVE_INFINITY
 		var acceleration = 0.0
 		var epoch = 0L
 		private var sequence = -1L
 		private var active = false
+		private var lyingSequence = -1L
+		private var lyingActive = false
 
 		fun reset(retainAcquisition: Boolean = false) {
 			if (!retainAcquisition) {
 				acquired = false
 				evidence = Double.NEGATIVE_INFINITY
+				lyingEvidence = Double.NEGATIVE_INFINITY
 			}
 			sequence = -1L
 			active = false
+			lyingSequence = -1L
+			lyingActive = false
 		}
 
 		fun retire(seq: Long) {
 			active = false
 			if (seq > 0L) sequence = seq
+		}
+
+		fun retireLying(seq: Long) {
+			lyingActive = false
+			if (seq > 0L) lyingSequence = seq
 		}
 
 		fun accepts(side: Int, r: BackgroundReferenceResult?, now: Double): Boolean {
@@ -235,6 +253,37 @@ class HeadingActuator @JvmOverloads constructor(
 			active = structurallyValid
 			if (active) evidence = source
 			return active
+		}
+
+		fun acceptsLying(side: Int, r: LyingArmResult?, now: Double): Boolean {
+			if (r == null) {
+				lyingActive = false
+				return false
+			}
+			if (lyingSequence == r.solveSeq) return lyingActive
+			val bit = 1 shl side
+			val source = r.evidenceSec(side)
+			val sigma = r.sigmaDeg(side)
+			val obs = r.obs(side)
+			val psi = r.psiDeg(side)
+			val structurallyValid = r.activeMask and bit != 0 &&
+				r.guardHeldMask and bit == 0 &&
+				(obs == OBS_OBSERVED || obs == OBS_BRIDGED) &&
+				psi.isFinite() &&
+				sigma >= 0.0 &&
+				sigma <= 15.0 &&
+				source.isFinite() &&
+				source >= 0.0 &&
+				source > lyingEvidence &&
+				source <= r.windowEndTSec
+			if (structurallyValid && source > now) {
+				lyingActive = false
+				return false
+			}
+			lyingSequence = r.solveSeq
+			lyingActive = structurallyValid
+			if (lyingActive) lyingEvidence = source
+			return lyingActive
 		}
 	}
 
@@ -333,6 +382,8 @@ class HeadingActuator @JvmOverloads constructor(
 		previousAllowed = 0
 		previousSolve = -1L
 		invalidThrough = max(invalidThrough, newestSolve)
+		lyingInvalidThrough = max(lyingInvalidThrough, lyingNewestSolve)
+		lyingArmBgOwnerMask = 0
 		pendingTick = false
 		online.copyInto(onlineTarget)
 		applied.copyInto(target)
@@ -566,12 +617,14 @@ class HeadingActuator @JvmOverloads constructor(
 		val predict = if (roomLive) fast.seated else tiltDuration >= 2.0
 		if (inSeat != predict) forgetCommands(retainAcquisition = true)
 		inSeat = predict
+		val lyingNow = BackgroundReferenceEstimator.lyingArmsEnabled && predict && fresh[2] && up[2].isFinite() && up[2] < 0.45
+		val suppressArms = if (lyingNow) lyingArmBgOwnerMask and lyingArmMutedMask.inv() else 0
 		// Only the torso fence reads displayed yaw during a seated hold.
 		// Background corrections are frozen here and the RLS fits raw motion.
 		seated.stepTick(
 			dt, predict, hasWaist, hasLeftArm, hasRightArm,
 			rawX, rawY, rawZ, rawW, acc, fresh, yaw, up, applied, prediction, optical,
-			onlinePrediction,
+			onlinePrediction, suppressArms,
 		)
 		if (!predict) return
 		for (k in 0..8) {
@@ -646,6 +699,15 @@ class HeadingActuator @JvmOverloads constructor(
 				val a = bus.aF
 				arms[side].acceleration = if (bus.slotUsable[k]) sqrt(sq(a[j]) + sq(a[j + 1]) + sq(a[j + 2])) else 0.0
 			}
+			if (usableMask and 4 != 0) {
+				val gx = bus.rAdjLatest[21]
+				val gz = bus.rAdjLatest[23]
+				val proneNow = gz.isFinite() && gz > 0.55
+				lyingArmMutedMask = (if (proneNow || (gx.isFinite() && gx > 0.35)) 1 else 0) or
+					(if (proneNow || (gx.isFinite() && gx < -0.35)) 2 else 0)
+			} else {
+				lyingArmMutedMask = 3
+			}
 			val excluded = bus.slotOpticalMask or (if (hasLeftArm) 0 else 128) or (if (hasRightArm) 0 else 256)
 			if (optical != excluded) {
 				optical = excluded
@@ -653,7 +715,12 @@ class HeadingActuator @JvmOverloads constructor(
 				for (k in 0..8) {
 					if (optical and (1 shl k) == 0) continue
 					applied[k] = 0.0
-					if (k < 7) online[k] = 0.0 else arms[k - 7].reset()
+					if (k < 7) {
+						online[k] = 0.0
+					} else {
+						arms[k - 7].reset()
+						lyingArmBgOwnerMask = lyingArmBgOwnerMask and (1 shl (k - 7)).inv()
+					}
 				}
 				cacheAngles()
 			}
@@ -674,6 +741,13 @@ class HeadingActuator @JvmOverloads constructor(
 		predictSeated(dt, nowNs, bus, worn)
 		if (!worn || inSeat) {
 			applied.copyInto(target)
+			pendingTick = worn &&
+				inSeat &&
+				dt > 0.0 &&
+				BackgroundReferenceEstimator.lyingArmsEnabled &&
+				fresh[2] &&
+				up[2].isFinite() &&
+				up[2] < 0.45
 			return
 		}
 		val result = fast.take(nowNs, strapEstimator)
@@ -928,18 +1002,24 @@ class HeadingActuator @JvmOverloads constructor(
 		applied[k] = next
 	}
 
-	private fun advanceArm(side: Int, r: BackgroundReferenceResult, now: Double, dt: Double): Boolean {
+	private fun advanceArmAngle(
+		side: Int,
+		angleDeg: Double,
+		sigmaDeg: Double,
+		age: Double,
+		unsupported: Double,
+		dt: Double,
+		markAcquired: Boolean,
+	): Boolean {
 		val arm = arms[side]
 		val k = 7 + side
-		val age = now - r.tPubSec
-		val unsupported = now - arm.evidence
-		val variance = sq(max(r.sigmaBgDeg[k], 3.5))
+		val variance = sq(max(sigmaDeg, 3.5))
 		// Both the estimate and its supporting hand observation must stay
 		// within the admission uncertainty. Do not add overlapping ages.
 		if (variance + CONTROL_NOISE_SQ * max(age, unsupported) > sq(15.0)) return false
 		val sigma = sqrt(variance + CONTROL_NOISE_SQ * age)
 		val current = applied[k]
-		val angle = wrapDeg(r.psiBgDeg[k])
+		val angle = wrapDeg(angleDeg)
 		val error = wrapDeg(angle - current)
 		val persistence = 144.0 / (144.0 + CONTROL_NOISE_SQ * unsupported)
 		val z = abs(error) / sigma
@@ -952,19 +1032,104 @@ class HeadingActuator @JvmOverloads constructor(
 		val activeRate = persistence * (MAX_SLEW_DEG_PER_S + 3.0 * swing * sq(z) / (1.0 + sq(z)))
 		val limit = max(MAX_SLEW_DEG_PER_S * speed, activeRate)
 		val gain = 1.0 - exp(-dt * max(1.0, speed) / 2.0)
-		arm.acquired = true
+		if (markAcquired) arm.acquired = true
 		target[k] = angle
 		applied[k] = boundedStep(current, error, gain, limit * dt)
 		return applied[k] != current
 	}
 
+	private fun advanceArm(side: Int, r: BackgroundReferenceResult, now: Double, dt: Double): Boolean {
+		val k = 7 + side
+		return advanceArmAngle(side, r.psiBgDeg[k], r.sigmaBgDeg[k], now - r.tPubSec, now - arms[side].evidence, dt, markAcquired = true)
+	}
+
+	private fun eligibleLying(r: LyingArmResult?, now: Double): Boolean {
+		if (r == null ||
+			!r.valid ||
+			r.activeMask == 0 ||
+			r.rc != currentRc ||
+			r.topologyMode6T == hasWaist ||
+			r.solveSeq <= lyingInvalidThrough ||
+			r.solveSeq < lyingNewestSolve ||
+			!now.isFinite() ||
+			!r.tPubSec.isFinite() ||
+			r.tPubSec > now
+		) {
+			return false
+		}
+		if (bg != null && (!bg.enabled || r.solveEpoch != bg.solveEpoch() || r.mountEpoch != bg.getCurrentMountEpoch())) return false
+		lyingNewestSolve = r.solveSeq
+		return true
+	}
+
+	private fun stepLyingArms(lyingArmRes: LyingArmResult?, nowSec: Double, dtS: Double): Boolean {
+		val lr = if (eligibleLying(lyingArmRes, nowSec)) lyingArmRes else null
+		if (yawGaugeLedger != null) yawGaugeLedger.copyOmYawCompRad(compensation)
+		val chestYaw = if (lr != null) wrapDeg(lr.chestYawDeg - compensation[2] * RAD_TO_DEG) else Double.NaN
+		val chestSigma = lr?.chestSigmaDeg ?: 90.0
+		val chestEffSigma = if (lr != null && chestYaw.isFinite() && chestSigma in 0.0..12.0) {
+			hypot(chestSigma, abs(wrapDeg(chestYaw - applied[2])))
+		} else {
+			90.0
+		}
+		val shoulderOk = chestEffSigma <= 12.0
+		syncArmEpochs()
+		var nextOwner = 0
+		var used = false
+		for (side in 0..1) {
+			val bit = 1 shl side
+			val arm = arms[side]
+			if (lyingArmMutedMask and bit != 0) continue
+			val sideRes = if (lr != null && (bg == null || lr.epoch(side) == arm.epoch)) lr else null
+			if (!shoulderOk) {
+				if (sideRes != null) arm.retireLying(sideRes.solveSeq)
+				continue
+			}
+			if (!arm.acceptsLying(side, sideRes, nowSec) || sideRes == null) continue
+			val required = 4 or (128 shl side)
+			if (usableMask and required != required) continue
+			val age = nowSec - sideRes.tPubSec
+			val unsupported = nowSec - arm.lyingEvidence
+			val variance = sq(max(sideRes.sigmaDeg(side), 3.5))
+			if (variance + CONTROL_NOISE_SQ * max(age, unsupported) > sq(15.0)) continue
+			nextOwner = nextOwner or bit
+			if (arm.acceleration >= 0.20 &&
+				advanceArmAngle(side, sideRes.psiDeg(side), sideRes.sigmaDeg(side), age, unsupported, dtS, markAcquired = false)
+			) {
+				used = true
+			}
+		}
+		lyingArmBgOwnerMask = nextOwner
+		if (used && lyingCountedSolve != lyingNewestSolve) {
+			bgApplied++
+			lyingCountedSolve = lyingNewestSolve
+		}
+		cacheAngles()
+		return used
+	}
+
 	/** One display decision per tick, including ticks without a background publication. */
+	@JvmOverloads
 	@Synchronized
-	fun stepHeading(bgRes: BackgroundReferenceResult?, nowSec: Double, dtS: Double): Boolean {
+	fun stepHeading(
+		bgRes: BackgroundReferenceResult?,
+		nowSec: Double,
+		dtS: Double,
+		lyingArmRes: LyingArmResult? = bg?.getLatestLyingArmResult(),
+	): Boolean {
 		if (!pendingTick) return false
 		pendingTick = false
 		applied.copyInto(target)
-		if (!(dtS > 0.0 && dtS <= FrontEndSignalBus.MAX_DT_S) || !isApplyingLive() || pausedForTracking || stabilizing || offHead || inSeat) return false
+		if (!(dtS > 0.0 && dtS <= FrontEndSignalBus.MAX_DT_S) || !isApplyingLive() || pausedForTracking || stabilizing || offHead) return false
+		val lyingPosture = BackgroundReferenceEstimator.lyingArmsEnabled && inSeat && fresh[2] && up[2].isFinite() && up[2] < 0.45
+		if (inSeat) {
+			if (!lyingPosture) {
+				lyingArmBgOwnerMask = 0
+				return false
+			}
+			return stepLyingArms(lyingArmRes, nowSec, dtS)
+		}
+		lyingArmBgOwnerMask = 0
 		val r = if (eligible(bgRes, nowSec)) bgRes else null
 		if (yawGaugeLedger != null) yawGaugeLedger.copyOmYawCompRad(compensation)
 		val chestYaw = if (r != null) wrapDeg(r.psiBgDeg[2] - compensation[2] * RAD_TO_DEG) else Double.NaN
@@ -1036,6 +1201,7 @@ class HeadingActuator @JvmOverloads constructor(
 			if (arm.epoch != gen) {
 				arm.reset(retainAcquisition = false)
 				arm.epoch = gen
+				lyingArmBgOwnerMask = lyingArmBgOwnerMask and (1 shl side).inv()
 			}
 		}
 	}

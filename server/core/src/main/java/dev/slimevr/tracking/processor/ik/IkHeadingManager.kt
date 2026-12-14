@@ -833,6 +833,7 @@ class IkHeadingManager(
 					)
 				}
 				var publication: BackgroundReferenceEstimator.BackgroundReferenceResult? = null
+				var lyingArmPub: BackgroundReferenceEstimator.LyingArmResult? = null
 				if (backgroundReferenceEstimator.enabled && !pausedByAutoBone) {
 					beforeBackgroundIngest()
 					backgroundReferenceEstimator.ingestFromSkeleton(
@@ -843,9 +844,10 @@ class IkHeadingManager(
 					)
 					publication = backgroundReferenceEstimator.getLatestResult()
 					acceptBackgroundResult(publication)
+					lyingArmPub = backgroundReferenceEstimator.getLatestLyingArmResult()
 				}
 				if (autoHeading.enabled) {
-					autoHeading.stepHeading(publication, backgroundReferenceEstimator.getSimTimeSec(nowNs), tickDtS)
+					autoHeading.stepHeading(publication, backgroundReferenceEstimator.getSimTimeSec(nowNs), tickDtS, lyingArmPub)
 				}
 			} else if (autoHeading.enabled) {
 				autoHeading.ingestPreHeadingFromSkeleton(

@@ -35,6 +35,7 @@ internal class ShoulderMount(private val w: BgWindow) {
 	private val full get() = if (w.result.topologyMode6T) 125 else 127
 
 	fun estimate(): Double {
+		if (w.idle) return if (w.next.shoulderMount.isFinite()) w.next.shoulderMount else w.chestMount
 		flex = 0
 		gait = 0
 		for (s in 0 until w.spans) {

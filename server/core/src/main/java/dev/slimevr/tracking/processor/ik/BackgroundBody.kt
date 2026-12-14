@@ -20,6 +20,8 @@ import kotlin.math.sqrt
 private const val ACTIVE_VAR = 0.70 * 0.70 * DEG_TO_RAD * DEG_TO_RAD
 private const val IDLE_VAR = 1.50 * 1.50 * DEG_TO_RAD * DEG_TO_RAD
 private const val SLIP_VAR = 35.0 * 35.0 * DEG_TO_RAD * DEG_TO_RAD
+private const val Q_LYING_QUIET_VAR = 0.35 * 0.35 * DEG_TO_RAD * DEG_TO_RAD
+private const val ARM_CHEST_ANCHOR_MAX_SIGMA_DEG = 12.0
 
 internal open class BodyEstimate {
 	val yaw = DoubleArray(7)
@@ -200,9 +202,15 @@ internal class BackgroundBody(private val w: BgWindow) {
 	private val early = DoubleArray(64)
 	private val late = DoubleArray(64)
 	private var publish = 0
+	private var lastObsChestG = -1
+	private var lastObsChestVar = Double.POSITIVE_INFINITY
 	var slips = 0
 		private set
 	var chestShift = -1.0
+		private set
+	var lyingChestYaw = 0.0
+		private set
+	var lyingChestSigmaDeg = 90.0
 		private set
 
 	val payloadBytes
@@ -241,6 +249,10 @@ internal class BackgroundBody(private val w: BgWindow) {
 		reference[2] = if (w.result.topologyMode6T) 0 else 1
 		slips = 0
 		chestShift = -1.0
+		lastObsChestG = -1
+		lastObsChestVar = Double.POSITIVE_INFINITY
+		lyingChestYaw = 0.0
+		lyingChestSigmaDeg = 90.0
 		outgoing.gauge = -1
 		outgoing.time = Double.NEGATIVE_INFINITY
 		val tail = w.span[w.spans - 1]
@@ -331,6 +343,117 @@ internal class BackgroundBody(private val w: BgWindow) {
 		return wrapRad(y + (t - t.toInt()) * wrapRad(smoothed[i * 7 + k + 7] - y))
 	}
 
+	fun chestYawAt(p: Span, time: Double, lying: Boolean): Double = if (lying) lyingChestYaw else yawAt(p, time, 2)
+
+	fun prepareLyingChestAnchor(tail: Span, tPub: Double): Boolean {
+		lyingChestYaw = 0.0
+		lyingChestSigmaDeg = 90.0
+		if (w.optical and 4 != 0) return false
+		val slipT = max(w.next.shoulderSince, chestShift)
+		if (w.next.chestAnchorGauge == tail.gauge && w.next.chestAnchorTime <= slipT) {
+			w.next.clearChestAnchor()
+		}
+		if (w.next.chestAnchorGauge != tail.gauge) {
+			if (tail.anchor && tail.start > slipT) {
+				w.next.chestAnchorYaw = 0.0
+				w.next.chestAnchorVar = sq(6.0 * DEG_TO_RAD)
+				w.next.chestAnchorTime = tail.start
+				w.next.chestAnchorGauge = tail.gauge
+			} else {
+				return false
+			}
+		}
+		if (!w.next.chestAnchorVar.isFinite() || !w.next.chestAnchorTime.isFinite()) return false
+		val advanceTo = min(tPub, w.exit)
+		if (advanceTo > w.next.chestAnchorTime) {
+			w.next.chestAnchorVar = propagateChestAnchorVar(tail, w.next.chestAnchorTime, advanceTo, w.next.chestAnchorVar)
+			w.next.chestAnchorTime = advanceTo
+		}
+		val varAtPub = propagateChestAnchorVar(tail, w.next.chestAnchorTime, tPub, w.next.chestAnchorVar)
+		val sigmaDeg = sqrt(varAtPub) * RAD_TO_DEG
+		if (!sigmaDeg.isFinite() || sigmaDeg > ARM_CHEST_ANCHOR_MAX_SIGMA_DEG) return false
+		lyingChestYaw = w.next.chestAnchorYaw
+		lyingChestSigmaDeg = sigmaDeg
+		return true
+	}
+
+	private fun propagateChestAnchorVar(tail: Span, fromT: Double, toT: Double, startVar: Double): Double {
+		if (toT <= fromT) return startVar
+		var v = startVar
+		var curT = fromT
+		if (tail.start > curT) {
+			val gapEnd = min(toT, tail.start)
+			v += IDLE_VAR * (gapEnd - curT)
+			curT = gapEnd
+			if (curT >= toT) return v
+		}
+		val yRef = w.lyingYRef()
+		val qCh = w.ring.q[2]
+		val aCh = w.ring.accel[2]
+		var i = tail.lo
+		while (i < tail.hi && w.time(i) < curT) i++
+		while (i < tail.hi && curT < toT) {
+			w.check()
+			val blockEndT = min(toT, (kotlin.math.floor(curT * 0.5) + 1.0) * 2.0)
+			var validCount = 0
+			var lieCount = 0
+			var firstValid = -1
+			var lastValid = -1
+			var accSqSum = 0.0
+			var accCount = 0
+			while (i < tail.hi && w.time(i) <= blockEndT) {
+				val st = w.status[i]
+				if (w.valid(i, HMD or 4) && st and BAD == 0) {
+					validCount++
+					if (firstValid < 0) firstValid = i
+					lastValid = i
+					if (w.isLyingAnchorSample(i, yRef)) lieCount++
+					if (w.valid(i, 4 shl ACC)) {
+						val ao = w.slot(i) * 3
+						val ax = aCh[ao].toDouble()
+						val ay = aCh[ao + 1].toDouble()
+						val az = aCh[ao + 2].toDouble()
+						val an2 = ax * ax + ay * ay + az * az
+						if (an2.isFinite()) {
+							accSqSum += an2
+							accCount++
+						}
+					}
+				}
+				i++
+			}
+			val dt = blockEndT - curT
+			if (dt > 0.0) {
+				val minSamples = max(2, (dt * 15.0).toInt())
+				if (validCount >= minSamples && lieCount * 5 >= validCount * 4 && firstValid >= 0 && lastValid >= firstValid) {
+					var dv = Q_LYING_QUIET_VAR * dt
+					if (lastValid > firstValid) {
+						val o0 = w.slot(firstValid) * 3
+						val x0 = qCh[o0].toDouble()
+						val y0 = qCh[o0 + 1].toDouble()
+						val z0 = qCh[o0 + 2].toDouble()
+						val w0 = IkMath.positiveQuatW(x0, y0, z0)
+						val o1 = w.slot(lastValid) * 3
+						val x1 = qCh[o1].toDouble()
+						val y1 = qCh[o1 + 1].toDouble()
+						val z1 = qCh[o1 + 2].toDouble()
+						val w1 = IkMath.positiveQuatW(x1, y1, z1)
+						val dThetaDeg = IkMath.quatAngleDeg(x0, y0, z0, w0, x1, y1, z1, w1)
+						if (dThetaDeg > 5.0) dv += sq(0.05 * (dThetaDeg - 5.0) * DEG_TO_RAD)
+					}
+					val accRms = if (accCount > 0) sqrt(accSqSum / accCount) else 0.0
+					if (accRms > 1.5) dv += sq(2.0 * (accRms - 1.5) * DEG_TO_RAD)
+					v += dv
+				} else {
+					v += IDLE_VAR * dt
+				}
+			}
+			curT = blockEndT
+		}
+		if (curT < toT) v += IDLE_VAR * (toT - curT)
+		return v
+	}
+
 	private fun assimilate(g: Int) {
 		if (rootWeight[g] <= 0.0) return
 		local.copyInto(sample.yaw, 0, g * 7, g * 7 + 7)
@@ -409,12 +532,25 @@ internal class BackgroundBody(private val w: BgWindow) {
 		math.add(sample, state)
 		sample.yaw.copyInto(smoothed, g * 7)
 		if (output && g == publish) publication.set(sample)
+		var covReady = false
 		var mask = observed[g] and 28
 		if (mask == 28) {
 			math.covariance(sample, variance)
+			covReady = true
 			for (k in 2..4) if (variance[k] > sq(6.0 * DEG_TO_RAD)) mask = 0
 		}
 		confident[g] = mask
+		if (output && observed[g] and 4 != 0) {
+			val tail = w.span[w.spans - 1]
+			if (g >= tail.g0 && g < tail.g1 && g >= lastObsChestG) {
+				if (!covReady) math.covariance(sample, variance)
+				val vCh = variance[2]
+				if (vCh.isFinite() && vCh > 0.0) {
+					lastObsChestG = g
+					lastObsChestVar = vCh
+				}
+			}
+		}
 	}
 
 	private fun forecast(g: Int, destination: Forecast) {
@@ -654,6 +790,22 @@ internal class BackgroundBody(private val w: BgWindow) {
 		if (outgoing.gauge >= 0) w.next.body.copyFrom(outgoing)
 		state.set(publication)
 		report(true)
+		val tail = w.span[w.spans - 1]
+		val slipT = max(w.next.shoulderSince, chestShift)
+		if (lastObsChestG >= tail.g0 && lastObsChestG < tail.g1) {
+			val tObs = w.timeGrid[lastObsChestG]
+			if (tObs > slipT) {
+				w.next.chestAnchorYaw = smoothed[lastObsChestG * 7 + 2]
+				w.next.chestAnchorVar = max(sq(3.5 * DEG_TO_RAD), lastObsChestVar)
+				w.next.chestAnchorTime = tObs
+				w.next.chestAnchorGauge = tail.gauge
+			}
+		} else if (tail.anchor && w.next.chestAnchorGauge != tail.gauge && tail.start > slipT) {
+			w.next.chestAnchorYaw = 0.0
+			w.next.chestAnchorVar = sq(6.0 * DEG_TO_RAD)
+			w.next.chestAnchorTime = tail.start
+			w.next.chestAnchorGauge = tail.gauge
+		}
 	}
 
 	private fun report(measured: Boolean) {

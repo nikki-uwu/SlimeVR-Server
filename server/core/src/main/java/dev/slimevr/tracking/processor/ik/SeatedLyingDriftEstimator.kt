@@ -1125,6 +1125,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		outDeltaAppliedDeg: DoubleArray,
 		opticalSlotMask: Int = opticalSlotMaskBits,
 		outOnlineDeltaDeg7: DoubleArray? = null,
+		suppressArmApplyMask: Int = 0,
 	) {
 		val effOpticalMask = opticalSlotMask and ((1 shl NUM_IMUS) - 1)
 		opticalSlotMaskBits = effOpticalMask
@@ -1247,14 +1248,17 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 						if (seatedPosture) {
 							val isArm = k >= IkDefaults.IMU_L_UA
-							val minBlk = if (isArm) MIN_BLK5_APPLY_ARM else MIN_BLK5_APPLY_BODY_LEG
-							val staleLim = if (isArm) ACTIVE_BLK5_STALE_S_ARM else ACTIVE_BLK5_STALE_S_BODY_LEG
-							val recentStatic = (totalTimeS - lastAdmittedBlk5TimeS[k]) <= staleLim
-							val motionOk = !isArm || highMotionSinceBlk5S[k] <= ACTIVE_ARM_HIGH_MOTION_LIMIT_S
-							if (blk5AdmittedCount[k] >= minBlk && recentStatic && motionOk) {
-								val dThetaPredDeg = (rShrunk / 60.0) * dt
-								thetaPredDeg[k] += dThetaPredDeg
-								outDeltaAppliedDeg[k] = -dThetaPredDeg
+							val armSuppressed = isArm && (suppressArmApplyMask and (1 shl (k - IkDefaults.IMU_L_UA)) != 0)
+							if (!armSuppressed) {
+								val minBlk = if (isArm) MIN_BLK5_APPLY_ARM else MIN_BLK5_APPLY_BODY_LEG
+								val staleLim = if (isArm) ACTIVE_BLK5_STALE_S_ARM else ACTIVE_BLK5_STALE_S_BODY_LEG
+								val recentStatic = (totalTimeS - lastAdmittedBlk5TimeS[k]) <= staleLim
+								val motionOk = !isArm || highMotionSinceBlk5S[k] <= ACTIVE_ARM_HIGH_MOTION_LIMIT_S
+								if (blk5AdmittedCount[k] >= minBlk && recentStatic && motionOk) {
+									val dThetaPredDeg = (rShrunk / 60.0) * dt
+									thetaPredDeg[k] += dThetaPredDeg
+									outDeltaAppliedDeg[k] = -dThetaPredDeg
+								}
 							}
 						}
 					}

@@ -7,6 +7,7 @@ import dev.slimevr.tracking.processor.ik.IkDefaults.DEG_TO_RAD
 import dev.slimevr.tracking.processor.ik.IkDefaults.RAD_TO_DEG
 import dev.slimevr.tracking.processor.ik.IkMath.medianInPlace
 import dev.slimevr.tracking.processor.ik.IkMath.sq
+import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
 import dev.slimevr.tracking.processor.ik.IkMath.wrapRad
 import kotlin.math.abs
 import kotlin.math.acos
@@ -15,6 +16,7 @@ import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -133,6 +135,8 @@ internal class BackgroundArms(val w: BgWindow) {
 	private var independent = 0.0
 	private var switched = false
 	private var possible = false
+	private var lyingMode = false
+	private var lyingPubSec = 0.0
 	private var side = 0
 	val payloadBytes
 		get() = mountFit.payloadBytes +
@@ -162,6 +166,37 @@ internal class BackgroundArms(val w: BgWindow) {
 	private val jointBase get() = (2 + side) * COLUMN
 	private val bins get() = sides[side].bins
 	private val size get() = sides[side].size
+	private fun pubTime() = if (lyingMode) lyingPubSec else w.result.tPubSec
+
+	fun hasAnyLiveArmController(): Boolean = available(0) || available(1)
+
+	fun tailIsLying(tail: Span, nowSec: Double): Boolean {
+		val yRef = w.lyingYRef()
+		val tMin = max(tail.start, nowSec - 15.0)
+		var validCount = 0
+		var lieCount = 0
+		for (i in tail.lo until tail.hi) {
+			if (i and 255 == 0) w.check()
+			if (w.time(i) < tMin) continue
+			if (!w.valid(i, HMD or 4) || w.status[i] and BAD != 0) continue
+			validCount++
+			if (w.isLieSample(i, yRef)) lieCount++
+		}
+		return lieCount >= 25 && lieCount * 5 >= validCount * 4
+	}
+
+	private fun isLyingArmMuted(side: Int, j: Int): Boolean {
+		val k3 = j * 3
+		val b0x = w.b[k3].toDouble()
+		val b0y = w.b[k3 + 1].toDouble()
+		val b0z = w.b[k3 + 2].toDouble()
+		val b1x = w.b[COLUMN + k3].toDouble()
+		val b1z = w.b[COLUMN + k3 + 2].toDouble()
+		val gChX = b0y
+		val gChZ = b0z * b1x - b0x * b1z
+		if (gChZ > 0.55) return true
+		return if (side == 0) gChX > 0.35 else gChX < -0.35
+	}
 
 	// Body workspaces are released by this stage. a stores both filtered arm and
 	// hand vectors. b holds the two chest columns and the two upper-arm hinge axes.
@@ -233,10 +268,11 @@ internal class BackgroundArms(val w: BgWindow) {
 	}
 
 	fun estimate() {
+		lyingMode = false
 		val last = fitGrips()
 		// Current profiles used the incoming prior. Advance it once to the
 		// next window boundary even if no hand can publish on this solve.
-		val elapsed = w.exit - w.next.until
+		val elapsed = w.exit - w.next.armUntil
 		if (elapsed > 0.0) {
 			val decay = exp(ln(0.98) * elapsed / 30.0)
 			for (arm in w.next.arms) {
@@ -245,6 +281,7 @@ internal class BackgroundArms(val w: BgWindow) {
 				for (i in arm.gripLoss.indices) arm.gripLoss[i] = if (arm.weight > 0.0) arm.gripLoss[i] * decay else 0.0
 			}
 		}
+		w.next.armUntil = max(w.next.armUntil, w.exit)
 		if (last == -1) return
 		for (i in 0..1) {
 			val s = last xor i
@@ -252,6 +289,41 @@ internal class BackgroundArms(val w: BgWindow) {
 			selectSide(s)
 			if (i == 1) geometry(sides[s])
 			solveSide()
+		}
+	}
+
+	fun estimateLying(tPub: Double) {
+		val r = w.result
+		if (!r.hasLeftArm && !r.hasRightArm) return
+		val left = available(0)
+		val right = available(1)
+		if (!left && !right) return
+		lyingMode = true
+		lyingPubSec = tPub
+		try {
+			sharedGeometry()
+			var last = -1
+			for (s in 0..1) {
+				val item = sides[s]
+				item.begin()
+				if (if (s == 0) !left else !right) continue
+				selectSide(s)
+				prepare(item)
+				if (item.size == 0) continue
+				geometry(item)
+				fitGrip(item)
+				last = s
+			}
+			if (last == -1) return
+			for (i in 0..1) {
+				val s = last xor i
+				if (sides[s].size == 0) continue
+				selectSide(s)
+				if (i == 1) geometry(sides[s])
+				solveSide()
+			}
+		} finally {
+			lyingMode = false
 		}
 	}
 
@@ -273,11 +345,16 @@ internal class BackgroundArms(val w: BgWindow) {
 	}
 
 	private fun sharedGeometry() {
-		val estimate = mountFit.estimate()
+		val estimate = if (lyingMode) {
+			if (w.next.shoulderMount.isFinite()) w.next.shoulderMount else w.chestMount
+		} else {
+			mountFit.estimate()
+		}
 		val mount = if (estimate.isFinite()) estimate else 0.0
 		val cm = cos(mount)
 		val sm = sin(mount)
-		for (s in 0 until w.spans) {
+		val firstSpan = if (lyingMode) w.spans - 1 else 0
+		for (s in firstSpan until w.spans) {
 			val p = w.span[s]
 			if (p.hi - p.lo < 25) continue
 			filter.runs(p, HMD or 4) {
@@ -293,7 +370,7 @@ internal class BackgroundArms(val w: BgWindow) {
 							if (axis == 1) {
 								chest(it, col, 1, cm, sm)
 							} else {
-								val angle = w.body.yawAt(p, w.time(it), 2)
+								val angle = w.body.chestYawAt(p, w.time(it), lyingMode)
 								val x = chest(it, col, 0, cm, sm)
 								val z = chest(it, col, 2, cm, sm)
 								if (axis == 0) cos(angle) * x + sin(angle) * z else cos(angle) * z - sin(angle) * x
@@ -311,14 +388,22 @@ internal class BackgroundArms(val w: BgWindow) {
 
 	private fun prepare(item: Side) {
 		val mask = 128 shl side
-		var head = w.spans - 1
-		while (head > 0 && w.span[head].yaw && w.span[head].transport and mask != 0) head--
-		item.head = head
-		val prior = w.next.arms[side]
-		val headGauge = w.span[head].gauge
-		if (head > 0 && prior.gauge != headGauge) prior.clear()
-		prior.gauge = headGauge
+		val head: Int
+		if (lyingMode) {
+			head = w.spans - 1
+			item.head = head
+		} else {
+			var h = w.spans - 1
+			while (h > 0 && w.span[h].yaw && w.span[h].transport and mask != 0) h--
+			head = h
+			item.head = head
+			val prior = w.next.arms[side]
+			val headGauge = w.span[head].gauge
+			if (head > 0 && prior.gauge != headGauge) prior.clear()
+			prior.gauge = headGauge
+		}
 		eligible.fill(false)
+		val yRef = if (lyingMode) w.lyingYRef() else 0.0
 		for (s in head until w.spans) {
 			val p = w.span[s]
 			if (p.hi - p.lo < 25) continue
@@ -330,7 +415,13 @@ internal class BackgroundArms(val w: BgWindow) {
 						filter.butter(4.0)
 						filter.decimate(0) { i, j, value ->
 							w.a[handBase + j * 3 + axis] = value.toFloat()
-							eligible[j] = w.measured(i, HMD or 4 or mask or (HAND shl side)) && w.status[i] and (BAD or LIE or SIT or KNEEL) == 0
+							val st = w.status[i]
+							eligible[j] = w.measured(i, HMD or 4 or mask or (HAND shl side)) &&
+								if (lyingMode) {
+									st and (BAD or KNEEL) == 0 && w.isLieSample(i, yRef)
+								} else {
+									st and (BAD or LIE or SIT or KNEEL) == 0
+								}
 						}
 					}
 				}
@@ -403,6 +494,7 @@ internal class BackgroundArms(val w: BgWindow) {
 				if (j and 63 == 0) w.check()
 				if (!eligible[j]) continue
 				eligible[j] = false
+				if (lyingMode && isLyingArmMuted(side, j)) continue
 				var neckDist = 0.0
 				var delta = 0.0
 				for (d in 0..2) {
@@ -603,7 +695,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (!clean || bin.spread >= 0.04) {
 				val first = count
 				for (j in bin.lo until bin.hi) {
-					if (!eligible[j] || (exit && (t(j) < w.next.until || t(j) >= w.exit))) continue
+					if (!eligible[j] || (exit && (t(j) < w.next.armUntil || t(j) >= w.exit))) continue
 					if (tilt(j) >= MIN_RANGE_TILT && reach(j) in lo..hi && far(j) - near(j) >= 0.08) selected[count++] = j
 				}
 				spanWeight += gripBinSupport(count - first)
@@ -638,7 +730,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			var clean = 0
 			for (m in 0 until size) if (bins[m].spread >= 0.04) clean++
 			item.clean = clean >= CLEAN_GRIP_BINS
-			if (w.exit > max(w.time(0), w.next.until) + 1.0) {
+			if (!lyingMode && w.exit > max(w.time(0), w.next.armUntil) + 1.0) {
 				item.exitWeight = gripCurve(0, size, true, true, item.exiting)
 			}
 		} else {
@@ -646,7 +738,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		}
 		if (weight == 0.0) item.combined.fill(0.0)
 		for (i in 0 until RADII) item.combined[i] *= weight
-		if (history.weight > 0.5 && weight >= 6.0) {
+		if (!lyingMode && history.weight > 0.5 && weight >= 6.0) {
 			val current = regularize(item.combined, weight)
 			if (abs(current - minimum(history.gripLoss)) > 0.055) {
 				history.weight = 0.0
@@ -1119,7 +1211,7 @@ internal class BackgroundArms(val w: BgWindow) {
 	}
 
 	private fun weakTurn() = globalInfo < 0.25 &&
-		abs(wrapRad(candidate(w.result.tPubSec) - w.applied[side] * DEG_TO_RAD)) < 10 * DEG_TO_RAD
+		abs(wrapRad(candidate(pubTime()) - w.applied[side] * DEG_TO_RAD)) < 10 * DEG_TO_RAD
 
 	private fun mirage() = globalInfo >= 0.45 && independent < 0.095
 
@@ -1179,8 +1271,8 @@ internal class BackgroundArms(val w: BgWindow) {
 		val history = w.next.arms[side]
 		val radius = resolveGrip()
 		val initial = w.span[bins[0].span]
-		val pure = history.distance.takeIf { it.gauge == initial.gauge && !initial.anchor && it.time < initial.start }
-		val prior = history.combined.takeIf { it.gauge == initial.gauge && !initial.anchor && it.time < initial.start }
+		val pure = if (lyingMode) null else history.distance.takeIf { it.gauge == initial.gauge && !initial.anchor && it.time < initial.start }
+		val prior = if (lyingMode) null else history.combined.takeIf { it.gauge == initial.gauge && !initial.anchor && it.time < initial.start }
 		var ranges = 0
 		var swaps = 0
 		for (m in 0 until size) {
@@ -1197,7 +1289,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		fusedOut.gauge = -1
 		if (inferred) {
 			heading.infer(bins, size, side, pure, pureOut)
-			if (ranges > 0) {
+			if (!lyingMode && ranges > 0) {
 				// A tight global distance fit can result from opposing shoulder shifts.
 				// Do not use this unresolved first fit to train the plane that checks it.
 				if (cold) leverage()
@@ -1209,6 +1301,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		var newest = Double.NEGATIVE_INFINITY
 		var pub = -1
 		val r = w.result
+		val tPub = pubTime()
 		swaps = 0
 		for (m in 0 until size) {
 			val b = bins[m]
@@ -1216,11 +1309,11 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (b.swap) swaps++
 			if (b.weight > 0.0) active++
 			if (b.planeWeight > 0.0) planes++
-			if (b.span == w.spans - 1 && (pub < 0 || abs(b.time - r.tPubSec) < abs(bins[pub].time - r.tPubSec))) pub = m
+			if (b.span == w.spans - 1 && (pub < 0 || abs(b.time - tPub) < abs(bins[pub].time - tPub))) pub = m
 			newest = max(newest, b.source)
 		}
 		if (pub < 0 || (swaps > 0 && swaps >= active) || (active == 0 && prior == null)) {
-			if (cold && !prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
+			if (!lyingMode && cold && !prevTwist.isFinite()) restoreCalibration(history, prevTwist, prevSupport, prevCalTime)
 			return
 		}
 		val same = if (pure == null || prior == null) pure === prior else pure.same(prior)
@@ -1231,6 +1324,38 @@ internal class BackgroundArms(val w: BgWindow) {
 		}
 		val nearest = bins[pub]
 		val accepted = accept(nearest, prior, active, swaps, planes)
+		if (lyingMode) {
+			if (!accepted || newest <= history.lyingEvidence) return
+			val pubSigma = hypot(nearest.sigma, w.body.lyingChestSigmaDeg)
+			if (!pubSigma.isFinite() || pubSigma > 15.0) return
+			val angle = candidate(tPub)
+			val bit = 1 shl side
+			if (cold &&
+				!switched &&
+				!possible &&
+				guard.hold(bins, size, w.applied[side] * DEG_TO_RAD, angle, pubSigma)
+			) {
+				w.armResult.guardHeldMask = w.armResult.guardHeldMask or bit
+				return
+			}
+			history.lyingEvidence = newest
+			val la = w.armResult
+			la.valid = true
+			la.topologyMode6T = r.topologyMode6T
+			la.tPubSec = tPub
+			la.windowEndTSec = r.windowEndTSec
+			la.chestYawDeg = wrapDeg(w.body.lyingChestYaw * RAD_TO_DEG)
+			la.chestSigmaDeg = w.body.lyingChestSigmaDeg
+			la.setSide(
+				side = side,
+				psiDeg = angle * RAD_TO_DEG,
+				sigmaDeg = pubSigma,
+				obs = if (nearest.weight > 0.0) OBS_OBSERVED else OBS_BRIDGED,
+				evidenceSec = newest,
+				deffM = radius.toFloat(),
+			)
+			return
+		}
 		if (pureOut.gauge >= 0) history.distance.copyFrom(pureOut)
 		if (!accepted || newest <= history.lastEvidence) {
 			if (cold && !prevTwist.isFinite()) {
@@ -1241,7 +1366,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			return
 		}
 
-		val angle = candidate(r.tPubSec)
+		val angle = candidate(tPub)
 		val bit = 1 shl side
 		if (cold &&
 			!switched &&

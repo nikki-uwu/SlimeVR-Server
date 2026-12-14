@@ -27,6 +27,126 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		const val LAG_NOMINAL_S = 15.0
 		const val DEFAULT_REPLAY_LATENCY_S = 0.5
 		private const val STRIDE_NS = 15_000_000_000L
+
+		@JvmField
+		@Volatile
+		var lyingArmsEnabled = true
+	}
+
+	/** Independent lying-posture arm publication. Zero arrays; never shares the body result channel. */
+	class LyingArmResult {
+		@JvmField var valid = false
+
+		@JvmField var solveSeq = 0L
+
+		@JvmField var solveEpoch = -1L
+
+		@JvmField var rc = 0
+
+		@JvmField var mountEpoch = 0
+
+		@JvmField var topologyMode6T = false
+
+		@JvmField var tPubSec = 0.0
+
+		@JvmField var windowEndTSec = 0.0
+
+		@JvmField var chestYawDeg = 0.0
+
+		@JvmField var chestSigmaDeg = 90.0
+
+		@JvmField var activeMask = 0
+
+		@JvmField var guardHeldMask = 0
+
+		@JvmField var psiLeftDeg = 0.0
+
+		@JvmField var psiRightDeg = 0.0
+
+		@JvmField var sigmaLeftDeg = 90.0
+
+		@JvmField var sigmaRightDeg = 90.0
+
+		@JvmField var obsLeft = OBS_UNOBSERVABLE
+
+		@JvmField var obsRight = OBS_UNOBSERVABLE
+
+		@JvmField var evidenceLeftSec = Double.NEGATIVE_INFINITY
+
+		@JvmField var evidenceRightSec = Double.NEGATIVE_INFINITY
+
+		@JvmField var epochLeft = 0L
+
+		@JvmField var epochRight = 0L
+
+		@JvmField var deffLeftM = 0f
+
+		@JvmField var deffRightM = 0f
+
+		fun psiDeg(side: Int) = if (side == 0) psiLeftDeg else psiRightDeg
+		fun sigmaDeg(side: Int) = if (side == 0) sigmaLeftDeg else sigmaRightDeg
+		fun obs(side: Int) = if (side == 0) obsLeft else obsRight
+		fun evidenceSec(side: Int) = if (side == 0) evidenceLeftSec else evidenceRightSec
+		fun epoch(side: Int) = if (side == 0) epochLeft else epochRight
+		fun deffM(side: Int) = if (side == 0) deffLeftM else deffRightM
+
+		internal fun begin(epoch: Long, counter: Int, mount: Int, leftEpoch: Long, rightEpoch: Long) {
+			valid = false
+			solveEpoch = epoch
+			rc = counter
+			mountEpoch = mount
+			topologyMode6T = false
+			tPubSec = 0.0
+			windowEndTSec = 0.0
+			chestYawDeg = 0.0
+			chestSigmaDeg = 90.0
+			activeMask = 0
+			guardHeldMask = 0
+			clearSide(0)
+			clearSide(1)
+			epochLeft = leftEpoch
+			epochRight = rightEpoch
+		}
+
+		internal fun clearSide(side: Int) {
+			val bit = 1 shl side
+			activeMask = activeMask and bit.inv()
+			guardHeldMask = guardHeldMask and bit.inv()
+			if (side == 0) {
+				psiLeftDeg = 0.0
+				sigmaLeftDeg = 90.0
+				obsLeft = OBS_UNOBSERVABLE
+				evidenceLeftSec = Double.NEGATIVE_INFINITY
+				deffLeftM = 0f
+			} else {
+				psiRightDeg = 0.0
+				sigmaRightDeg = 90.0
+				obsRight = OBS_UNOBSERVABLE
+				evidenceRightSec = Double.NEGATIVE_INFINITY
+				deffRightM = 0f
+			}
+		}
+
+		internal fun setEpoch(side: Int, value: Long) {
+			if (side == 0) epochLeft = value else epochRight = value
+		}
+
+		internal fun setSide(side: Int, psiDeg: Double, sigmaDeg: Double, obs: Int, evidenceSec: Double, deffM: Float) {
+			activeMask = activeMask or (1 shl side)
+			if (side == 0) {
+				psiLeftDeg = psiDeg
+				sigmaLeftDeg = sigmaDeg
+				obsLeft = obs
+				evidenceLeftSec = evidenceSec
+				deffLeftM = deffM
+			} else {
+				psiRightDeg = psiDeg
+				sigmaRightDeg = sigmaDeg
+				obsRight = obs
+				evidenceRightSec = evidenceSec
+				deffRightM = deffM
+			}
+		}
 	}
 
 	/** Body precision in inverse radians squared. The two optical posteriors are independent. */
@@ -209,12 +329,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private var locked = 0
 	private var sequence = 0L
 	private var dueNs = Long.MAX_VALUE
+	private var armSequence = 0L
+	private var armDueNs = Long.MAX_VALUE
 	private var snapRetiredLeft = 0L
 	private var snapRetiredRight = 0L
 	private var snapChestChanged = -1.0
 	private val empty = BackgroundReferenceResult()
+	private val armEmpty = LyingArmResult()
 
 	@Volatile private var latest = empty
+
+	@Volatile private var latestLyingArm = armEmpty
 	private var completed = 0L
 	private var idle = 0L
 	private var aborted = 0L
@@ -223,6 +348,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private var duty = 0.0
 
 	fun getLatestResult() = latest
+	fun getLatestLyingArmResult() = latestLyingArm
 	fun getCurrentMountEpoch() = mountEpoch
 	fun getArmEpoch(side: Int): Long = if (side == 0) armEpochLeft else armEpochRight
 	fun solveEpoch() = epoch.get()
@@ -333,7 +459,9 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private fun invalidate() {
 		epoch.incrementAndGet()
 		dueNs = Long.MAX_VALUE
+		armDueNs = Long.MAX_VALUE
 		latest = empty
+		latestLyingArm = armEmpty
 		arena?.ring?.interrupt()
 		LockSupport.unpark(worker)
 	}
@@ -353,6 +481,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (dueNs != Long.MAX_VALUE && a.result !== latest) {
 				clearArmResult(a.result, side)
 				a.result.armEpoch[side] = getArmEpoch(side)
+			}
+			if (armDueNs != Long.MAX_VALUE && a.armResult !== latestLyingArm) {
+				a.armResult.clearSide(side)
+				a.armResult.setEpoch(side, getArmEpoch(side))
+				if (a.armResult.activeMask == 0) a.armResult.valid = false
 			}
 		}
 	}
@@ -568,16 +701,37 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@Synchronized
 	fun advanceReplayPublish(nowNs: Long): Boolean {
 		val a = arena ?: return false
-		if (nowNs < dueNs || dueNs == Long.MAX_VALUE || a.result.solveEpoch != epoch.get() || !active()) return false
-		for (side in 0..1) {
-			val cur = getArmEpoch(side)
-			if (a.result.armEpoch[side] != cur) {
-				clearArmResult(a.result, side)
-				a.result.armEpoch[side] = cur
+		if (!active()) return false
+		val curEpoch = epoch.get()
+		var published = false
+		if (dueNs != Long.MAX_VALUE && nowNs >= dueNs && a.result.solveEpoch == curEpoch) {
+			for (side in 0..1) {
+				val cur = getArmEpoch(side)
+				if (a.result.armEpoch[side] != cur) {
+					clearArmResult(a.result, side)
+					a.result.armEpoch[side] = cur
+				}
+			}
+			publish(a)
+			published = true
+		}
+		if (armDueNs != Long.MAX_VALUE && nowNs >= armDueNs && a.armResult.solveEpoch == curEpoch) {
+			for (side in 0..1) {
+				val cur = getArmEpoch(side)
+				if (a.armResult.epoch(side) != cur) {
+					a.armResult.clearSide(side)
+					a.armResult.setEpoch(side, cur)
+				}
+			}
+			if (a.armResult.valid && a.armResult.activeMask != 0) {
+				publishLyingArm(a)
+				published = true
+			} else {
+				a.armResult.valid = false
+				armDueNs = Long.MAX_VALUE
 			}
 		}
-		publish(a)
-		return true
+		return published
 	}
 
 	private fun publish(a: BgWindow) {
@@ -586,18 +740,26 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		dueNs = Long.MAX_VALUE
 	}
 
+	private fun publishLyingArm(a: BgWindow) {
+		latestLyingArm = a.armResult
+		a.armResult = if (a.armResult === a.armFirst) a.armSecond else a.armFirst
+		armDueNs = Long.MAX_VALUE
+	}
+
 	@Synchronized
 	internal fun takeWindow(paced: Boolean): BgWindow? {
 		val a = arena ?: return null
 		a.dispatched = false
 		val ring = a.ring
-		if (!active() || ring.end - ring.floor < 25 || ring.interrupted || dueNs != Long.MAX_VALUE) return null
+		if (!active() || ring.end - ring.floor < 25 || ring.interrupted || dueNs != Long.MAX_VALUE || armDueNs != Long.MAX_VALUE) return null
 		if (paced && ring.tick < nextWorkerNs) return null
 		if (ring.end == a.lastSolved) return null
 		nextWorkerNs = ring.tick + STRIDE_NS
-		a.result.begin(epoch.get(), currentRc, mountEpoch)
+		val curEpoch = epoch.get()
+		a.result.begin(curEpoch, currentRc, mountEpoch)
 		a.result.armEpoch[0] = armEpochLeft
 		a.result.armEpoch[1] = armEpochRight
+		a.armResult.begin(curEpoch, currentRc, mountEpoch, armEpochLeft, armEpochRight)
 		a.snapshot(geometry, calibrated, nominalLagS, paced)
 		snapRetiredLeft = ring.retired[10]
 		snapRetiredRight = ring.retired[11]
@@ -641,13 +803,19 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.next.arms[0].retiredSeq = maxOf(ring.retired[2], ring.retired[7], ring.retired[10])
 			clearArmResult(r, 0)
 			r.armEpoch[0] = armEpochLeft
+			a.armResult.clearSide(0)
+			a.armResult.setEpoch(0, armEpochLeft)
 		}
 		if (rightRetired) {
 			a.next.arms[1].clear()
 			a.next.arms[1].retiredSeq = maxOf(ring.retired[2], ring.retired[8], ring.retired[11])
 			clearArmResult(r, 1)
 			r.armEpoch[1] = armEpochRight
+			a.armResult.clearSide(1)
+			a.armResult.setEpoch(1, armEpochRight)
 		}
+		val la = a.armResult
+		if (la.activeMask == 0) la.valid = false
 		a.lastSolved = a.end
 		val old = a.prior
 		a.prior = a.next
@@ -656,9 +824,17 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		workMs = max(0.0, wallMs - a.pacer.totalParkNs * 1e-6)
 		duty = workMs / max(wallMs, 1e-9)
 		if (a.idle) idle++ else completed++
-		if (!r.valid) return false
-		r.solveSeq = ++sequence
-		if (a.paced) publish(a) else dueNs = releaseNs
-		return true
+		var published = false
+		if (r.valid) {
+			r.solveSeq = ++sequence
+			if (a.paced) publish(a) else dueNs = releaseNs
+			published = true
+		}
+		if (la.valid && la.activeMask != 0) {
+			la.solveSeq = ++armSequence
+			if (a.paced) publishLyingArm(a) else armDueNs = releaseNs
+			published = true
+		}
+		return published
 	}
 }
