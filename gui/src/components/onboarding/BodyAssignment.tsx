@@ -100,6 +100,7 @@ export function BodyAssignment({
   assignMode,
   mirror,
   onRoleSelected,
+  onMountingClick,
   rolesWithErrors = {},
   highlightedRoles = [],
   onlyAssigned = false,
@@ -111,6 +112,7 @@ export function BodyAssignment({
   rolesWithErrors?: Partial<Record<BodyPart, BodyPartError>>;
   highlightedRoles?: BodyPart[];
   onRoleSelected: (role: BodyPart) => void;
+  onMountingClick?: (tracker: FlatDeviceTracker) => void;
   width?: number;
   dotSize?: number;
 }) {
@@ -170,6 +172,7 @@ export function BodyAssignment({
                 role={BodyPart.HEAD}
                 onClick={() => onRoleSelected(BodyPart.HEAD)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -181,6 +184,7 @@ export function BodyAssignment({
                 role={BodyPart.NECK}
                 onClick={() => onRoleSelected(BodyPart.NECK)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -193,6 +197,7 @@ export function BodyAssignment({
                 role={SIDES[left].shoulder}
                 onClick={() => onRoleSelected(SIDES[left].shoulder)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -204,6 +209,7 @@ export function BodyAssignment({
                 role={SIDES[left].upperArm}
                 onClick={() => onRoleSelected(SIDES[left].upperArm)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -216,6 +222,7 @@ export function BodyAssignment({
                 role={SIDES[left].lowerArm}
                 onClick={() => onRoleSelected(SIDES[left].lowerArm)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -227,6 +234,7 @@ export function BodyAssignment({
                 role={SIDES[left].hand}
                 onClick={() => onRoleSelected(SIDES[left].hand)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -239,6 +247,7 @@ export function BodyAssignment({
                 onClick={() => onRoleSelected(BodyPart.HIP)}
                 role={BodyPart.HIP}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -251,6 +260,7 @@ export function BodyAssignment({
                 role={SIDES[left].upperLeg}
                 onClick={() => onRoleSelected(SIDES[left].upperLeg)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -262,6 +272,7 @@ export function BodyAssignment({
                 role={SIDES[left].lowerLeg}
                 onClick={() => onRoleSelected(SIDES[left].lowerLeg)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -273,6 +284,7 @@ export function BodyAssignment({
                 role={SIDES[left].foot}
                 onClick={() => onRoleSelected(SIDES[left].foot)}
                 direction="right"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -289,6 +301,7 @@ export function BodyAssignment({
                 role={BodyPart.UPPER_CHEST}
                 onClick={() => onRoleSelected(BodyPart.UPPER_CHEST)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -300,6 +313,7 @@ export function BodyAssignment({
                 role={BodyPart.CHEST}
                 onClick={() => onRoleSelected(BodyPart.CHEST)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -313,6 +327,7 @@ export function BodyAssignment({
                 role={SIDES[right].shoulder}
                 onClick={() => onRoleSelected(SIDES[right].shoulder)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -324,6 +339,7 @@ export function BodyAssignment({
                 role={SIDES[right].upperArm}
                 onClick={() => onRoleSelected(SIDES[right].upperArm)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -337,6 +353,7 @@ export function BodyAssignment({
                 role={SIDES[right].lowerArm}
                 onClick={() => onRoleSelected(SIDES[right].lowerArm)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -348,6 +365,7 @@ export function BodyAssignment({
                 onClick={() => onRoleSelected(SIDES[right].hand)}
                 role={SIDES[right].hand}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -360,6 +378,7 @@ export function BodyAssignment({
                 onClick={() => onRoleSelected(BodyPart.WAIST)}
                 role={BodyPart.WAIST}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>
@@ -372,6 +391,7 @@ export function BodyAssignment({
                 role={SIDES[right].upperLeg}
                 onClick={() => onRoleSelected(SIDES[right].upperLeg)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -383,6 +403,7 @@ export function BodyAssignment({
                 role={SIDES[right].lowerLeg}
                 onClick={() => onRoleSelected(SIDES[right].lowerLeg)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
 
@@ -394,6 +415,7 @@ export function BodyAssignment({
                 role={SIDES[right].foot}
                 onClick={() => onRoleSelected(SIDES[right].foot)}
                 direction="left"
+                onMountingClick={onMountingClick}
               />
             )}
           </div>

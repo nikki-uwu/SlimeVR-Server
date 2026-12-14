@@ -16,6 +16,7 @@ import { CheckIcon } from '@/components/commons/icon/CheckIcon';
 import { WarningIcon } from '@/components/commons/icon/WarningIcon';
 import { SparkleIcon } from '@/components/commons/icon/SparkleIcon';
 import { CalibRecordingSavedBanner } from '@/components/home/CalibRecordingSavedBanner';
+import { TrackerAssignmentPanel } from '@/components/onboarding/pages/trackers-assign/TrackerAssignment';
 import {
   fmtNum,
   fmtSignedNum,
@@ -31,45 +32,6 @@ import {
 
 type WizardStep = 1 | 2 | 3 | 4;
 
-/**
- * Centered equal-width Yes / No choice pair shared across prerequisite check steps.
- */
-function YesNoChoiceGroup({
-  value,
-  onChange,
-}: {
-  value: 'yes' | 'no' | null;
-  onChange: (next: 'yes' | 'no') => void;
-}) {
-  const choices: Array<{ key: 'yes' | 'no'; id: string }> = [
-    { key: 'yes', id: 'first_time_setup-yes' },
-    { key: 'no', id: 'first_time_setup-no' },
-  ];
-
-  return (
-    <div className="grid grid-cols-1 smol:grid-cols-2 gap-4 w-fit mx-auto">
-      {choices.map(({ key, id }) => {
-        const selected = value === key;
-        return (
-          <Button
-            key={key}
-            variant={selected ? 'primary' : 'tertiary'}
-            aria-pressed={selected}
-            onClick={() => onChange(key)}
-            id={id}
-            className={classNames(
-              'w-full min-w-[160px] !py-3.5 !px-6 !rounded-lg border-2 !text-base !font-semibold transition-all cursor-pointer',
-              selected
-                ? 'border-accent-background-10 ring-2 ring-accent-background-20 ring-opacity-60 shadow-md'
-                : 'border-background-40 hover:border-background-20 shadow-sm'
-            )}
-          />
-        );
-      })}
-    </div>
-  );
-}
-
 export function FirstTimeSetupPage() {
   const { l10n } = useLocalization();
   const navigate = useNavigate();
@@ -81,16 +43,11 @@ export function FirstTimeSetupPage() {
   const connectedImus = useAtomValue(connectedIMUTrackersAtom);
 
   const [step, setStep] = useState<WizardStep>(1);
-  const [trackersReady, setTrackersReady] = useState<'yes' | 'no' | null>(null);
-  const [headsetFloorReady, setHeadsetFloorReady] = useState<
-    'yes' | 'no' | null
-  >(null);
   const [busy, setBusy] = useState(false);
   const [applySwaps, setApplySwaps] = useState(false);
   const [showBoneDiffs, setShowBoneDiffs] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const lastStateRef = useRef<string | null>(null);
-  const wasCapturingRef = useRef(false);
   const hasSyncedInitialSolvedRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -105,29 +62,23 @@ export function FirstTimeSetupPage() {
   const ftsState = fts?.state ?? 'IDLE';
   const summary = fts?.summary ?? null;
 
-  // Keep wizard step in sync if user enters while capturing, already solved, or just finished solving
+  // Keep wizard step in sync if user enters while capturing, solving, or already solved
   useEffect(() => {
     if (!fts) return;
     if (fts.state === 'CAPTURING' || fts.state === 'SOLVING') {
       hasSyncedInitialSolvedRef.current = true;
-      wasCapturingRef.current = true;
-      if (step !== 3) {
-        setStep(3);
+      if (step !== 4) {
+        setStep(4);
       }
     } else if (fts.state === 'SOLVED' && fts.summary) {
       if (!hasSyncedInitialSolvedRef.current) {
         hasSyncedInitialSolvedRef.current = true;
-        wasCapturingRef.current = false;
         if (step !== 4) {
           setStep(4);
         }
-      } else if (step === 3 && wasCapturingRef.current) {
-        wasCapturingRef.current = false;
-        setStep(4);
       }
     } else if (fts.state === 'IDLE' || fts.state === 'ERROR') {
       hasSyncedInitialSolvedRef.current = true;
-      wasCapturingRef.current = false;
     }
   }, [fts?.state, fts?.summary, step]);
 
@@ -178,7 +129,7 @@ export function FirstTimeSetupPage() {
             l10n.getString('first_time_setup-step_3-error_default')
         );
       }
-      setStep(3);
+      setStep(4);
     } finally {
       if (mountedRef.current) {
         setBusy(false);
@@ -224,7 +175,7 @@ export function FirstTimeSetupPage() {
         navigate('/');
       } else {
         setActionError(null);
-        setStep(3);
+        setStep(4);
       }
       return;
     }
@@ -250,7 +201,7 @@ export function FirstTimeSetupPage() {
       if (goHome) {
         navigate('/');
       } else {
-        setStep(3);
+        setStep(4);
       }
     } finally {
       if (mountedRef.current) {
@@ -307,7 +258,12 @@ export function FirstTimeSetupPage() {
   const captureProgress = Math.min(1, Math.max(0, elapsedSecSafe / 25.0));
 
   return (
-    <div className="flex flex-col gap-5 w-full max-w-4xl mx-auto p-6">
+    <div
+      className={classNames(
+        'flex flex-col gap-5 w-full mx-auto p-6',
+        step === 3 ? 'max-w-[1400px]' : 'max-w-4xl'
+      )}
+    >
       {/* Header & Overview */}
       <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-3">
         <div className="flex items-center gap-2.5">
@@ -390,32 +346,23 @@ export function FirstTimeSetupPage() {
           {unassignedCount > 0 && (
             <div className="bg-background-70 rounded-md px-4 py-2.5 border border-accent-background-30 border-opacity-40">
               <Typography color="secondary">
-                {`${unassignedCount} unassigned tracker(s) detected - this setup will automatically identify their body slots during capture.`}
+                {`${unassignedCount} unassigned tracker(s) detected - you can assign them on Step 3 or let calibration auto-identify them.`}
               </Typography>
             </div>
           )}
 
-          {/* Centered question and Yes / No choice */}
-          <div className="flex flex-col items-center gap-4 py-2">
+          <div className="flex flex-col items-center gap-2 py-4 text-center">
             <Typography
               variant="section-title"
               textAlign="text-center"
               id="first_time_setup-step_1-question"
             />
-            <YesNoChoiceGroup
-              value={trackersReady}
-              onChange={setTrackersReady}
+            <Typography
+              color="secondary"
+              textAlign="text-center"
+              id="first_time_setup-step_1-hint"
             />
           </div>
-
-          {trackersReady === 'no' && (
-            <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-50 rounded-md px-4 py-3 flex items-start gap-2.5">
-              <span className="text-status-warning flex-shrink-0 mt-0.5">
-                <WarningIcon width={18} />
-              </span>
-              <Typography id="first_time_setup-step_1-no_reminder" />
-            </div>
-          )}
 
           <div className="flex justify-between pt-2">
             <Button
@@ -425,9 +372,8 @@ export function FirstTimeSetupPage() {
             />
             <Button
               variant="primary"
-              disabled={trackersReady !== 'yes'}
               onClick={() => setStep(2)}
-              id="first_time_setup-continue"
+              id="first_time_setup-next"
             />
           </div>
         </div>
@@ -435,27 +381,18 @@ export function FirstTimeSetupPage() {
 
       {available && step === 2 && (
         <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-5">
-          {/* Centered question and Yes / No choice */}
-          <div className="flex flex-col items-center gap-4 py-3">
+          <div className="flex flex-col items-center gap-2 py-5 text-center max-w-xl mx-auto">
             <Typography
               variant="section-title"
               textAlign="text-center"
               id="first_time_setup-step_2-question"
             />
-            <YesNoChoiceGroup
-              value={headsetFloorReady}
-              onChange={setHeadsetFloorReady}
+            <Typography
+              color="secondary"
+              textAlign="text-center"
+              id="first_time_setup-step_2-hint"
             />
           </div>
-
-          {headsetFloorReady === 'no' && (
-            <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-50 rounded-md px-4 py-3 flex items-start gap-2.5">
-              <span className="text-status-warning flex-shrink-0 mt-0.5">
-                <WarningIcon width={18} />
-              </span>
-              <Typography id="first_time_setup-step_2-no_reminder" />
-            </div>
-          )}
 
           <div className="flex justify-between pt-2">
             <Button
@@ -465,15 +402,37 @@ export function FirstTimeSetupPage() {
             />
             <Button
               variant="primary"
-              disabled={headsetFloorReady !== 'yes'}
               onClick={() => setStep(3)}
-              id="first_time_setup-continue"
+              id="first_time_setup-next"
             />
           </div>
         </div>
       )}
 
       {available && step === 3 && (
+        <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-4">
+          <TrackerAssignmentPanel
+            embedded
+            title={l10n.getString('first_time_setup-step_3-question')}
+            description={l10n.getString('first_time_setup-step_3-hint')}
+          />
+
+          <div className="flex justify-between pt-2 border-t border-background-50">
+            <Button
+              variant="tertiary"
+              onClick={() => setStep(2)}
+              id="first_time_setup-back"
+            />
+            <Button
+              variant="primary"
+              onClick={() => setStep(4)}
+              id="first_time_setup-next"
+            />
+          </div>
+        </div>
+      )}
+
+      {available && step === 4 && !isSolved && (
         <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-5">
           <div className="flex flex-col xs:flex-row items-start gap-6">
             <div className="w-fit mx-auto xs:mx-0 rounded-xl overflow-hidden flex-shrink-0">
@@ -488,7 +447,7 @@ export function FirstTimeSetupPage() {
               <div className="flex flex-col gap-2 leading-relaxed">
                 <Typography
                   variant="section-title"
-                  id="first_time_setup-step_3-label"
+                  id="first_time_setup-step_4-capture_title"
                 />
                 <Typography
                   variant="vr-accessible"
@@ -609,7 +568,7 @@ export function FirstTimeSetupPage() {
               <Button
                 variant="tertiary"
                 disabled={busy}
-                onClick={() => setStep(2)}
+                onClick={() => setStep(3)}
                 id="first_time_setup-back"
               />
             ) : (
@@ -644,270 +603,251 @@ export function FirstTimeSetupPage() {
         </div>
       )}
 
-      {available && step === 4 && (
+      {available && step === 4 && isSolved && summary && (
         <div className="bg-background-60 rounded-lg p-5 flex flex-col gap-4">
-          {!isSolved || !summary ? (
-            <div className="flex flex-col gap-3">
-              <Typography color="secondary">
-                No solved setup proposal is currently loaded. Run a short
-                capture first.
-              </Typography>
-              <div className="flex justify-end gap-2">
-                <Button
-                  variant="tertiary"
-                  onClick={() => setStep(3)}
-                  id="first_time_setup-back"
-                />
-              </div>
+          {(!summary.ok ||
+            (!summary.lrConfident && summary.unassignedDetectedCount > 0)) && (
+            <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-50 rounded-md px-4 py-3">
+              <Typography>{summary.message}</Typography>
             </div>
-          ) : (
-            <>
-              {(!summary.ok ||
-                (!summary.lrConfident &&
-                  summary.unassignedDetectedCount > 0)) && (
-                <div className="bg-status-warning bg-opacity-15 border border-status-warning border-opacity-50 rounded-md px-4 py-3">
-                  <Typography>{summary.message}</Typography>
-                </div>
-              )}
+          )}
 
-              <CalibRecordingSavedBanner
-                name={fts?.savedRecordingName}
-                path={fts?.savedRecordingPath}
-                bytes={fts?.savedRecordingBytes}
-                autoStoppedAtLimit={fts?.autoStoppedAtLimit}
+          <CalibRecordingSavedBanner
+            name={fts?.savedRecordingName}
+            path={fts?.savedRecordingPath}
+            bytes={fts?.savedRecordingBytes}
+            autoStoppedAtLimit={fts?.autoStoppedAtLimit}
+          />
+
+          {/* Summary grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {/* Card 1: Body Height & Proportions */}
+            <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
+              <Typography
+                variant="section-title"
+                id="first_time_setup-step_4-proportions_title"
               />
-
-              {/* Summary grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {/* Card 1: Body Height & Proportions */}
-                <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
-                  <Typography
-                    variant="section-title"
-                    id="first_time_setup-step_4-proportions_title"
-                  />
-                  <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    <Typography>
-                      {`Eye Height: ${fmtNum(summary.eyeHeightCm, 1)} cm`}
-                    </Typography>
-                    <Typography>
-                      {`Est. Full Height: ${fmtNum(summary.estimatedFullHeightCm, 1)} cm`}
-                    </Typography>
-                  </div>
-                  <Typography color="secondary">
-                    {`Foot slide: ${fmtNum(summary.footSlideOldCm, 2)} cm -> ${fmtNum(summary.footSlideNewCm, 2)} cm`}
-                  </Typography>
-                  {summary.floorMismatchDetected && (
-                    <Typography color="text-status-warning">
-                      {`Floor offset detected (${fmtSignedNum(summary.estimatedFloorOffsetCm, 1)} cm) - ignored cleanly during leg solve.`}
-                    </Typography>
-                  )}
-                  {summary.diffs.length > 0 && (
-                    <div className="pt-1">
-                      <button
-                        type="button"
-                        aria-expanded={showBoneDiffs}
-                        onClick={() => setShowBoneDiffs((prev) => !prev)}
-                        className="text-standard-bold text-accent-background-10 hover:underline cursor-pointer"
-                      >
-                        {showBoneDiffs
-                          ? l10n.getString(
-                              'first_time_setup-step_4-bone_diffs_hide',
-                              { count: summary.diffs.length }
-                            )
-                          : l10n.getString(
-                              'first_time_setup-step_4-bone_diffs_show',
-                              { count: summary.diffs.length }
-                            )}
-                      </button>
-                      {showBoneDiffs && (
-                        <div className="mt-2 bg-background-80 rounded-md p-2.5 flex flex-col gap-1 max-h-48 overflow-y-auto">
-                          {summary.diffs.map((d) => (
-                            <div
-                              key={d.key}
-                              className="flex items-center justify-between gap-2"
-                            >
-                              <Typography color="secondary">{d.key}</Typography>
-                              <Typography bold>
-                                {`${fmtNum(d.oldCm, 1)} -> ${fmtNum(d.proposedCm, 1)} cm (${fmtSignedNum(d.deltaCm, 1)})`}
-                              </Typography>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Card 2: Mounting */}
-                <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
-                  <Typography
-                    variant="section-title"
-                    id="first_time_setup-step_4-mounting_title"
-                  />
-                  <Typography bold>
-                    {`${summary.mountingAppliedCount} / ${summary.mountingTotalCount} trackers solved`}
-                  </Typography>
-                  <Typography color="secondary">
-                    {summary.mountingSummary}
-                  </Typography>
-                </div>
-
-                {/* Card 3: Strap Offsets (Warm-Start) */}
-                <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
-                  <Typography
-                    variant="section-title"
-                    id="first_time_setup-step_4-straps_title"
-                  />
-                  <Typography bold>
-                    {`${summary.strapWarmStartReadyCount} / ${summary.strapWarmStartTotalCount} edges ready on Apply`}
-                  </Typography>
-                  <Typography color="secondary">
-                    Strap placement offsets will warm-start immediately once
-                    applied.
-                  </Typography>
-                </div>
-
-                {/* Card 4: Arms (when available/present) */}
-                {(summary.armsSolved || summary.armSummary) && (
-                  <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
-                    <Typography
-                      variant="section-title"
-                      id="first_time_setup-step_4-arms_title"
-                    />
-                    <Typography color="secondary">
-                      {summary.armSummary ||
-                        (summary.armsSolved
-                          ? 'Upper/lower arm lengths calibrated.'
-                          : 'Skipped')}
-                    </Typography>
-                  </div>
-                )}
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                <Typography>
+                  {`Eye Height: ${fmtNum(summary.eyeHeightCm, 1)} cm`}
+                </Typography>
+                <Typography>
+                  {`Est. Full Height: ${fmtNum(summary.estimatedFullHeightCm, 1)} cm`}
+                </Typography>
               </div>
-
-              {/* Card 5: Unassigned Auto-ID */}
-              {(summary.unassignedDetectedCount > 0 ||
-                summary.unassignedMappings.length > 0) && (
-                <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2 border border-accent-background-20 border-opacity-40">
-                  <Typography
-                    variant="section-title"
-                    id="first_time_setup-step_4-unassigned_title"
-                  />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {summary.unassignedMappings.map((m, idx) => (
-                      <div
-                        key={`${m.trackerName}-${idx}`}
-                        className="bg-background-80 rounded-md px-3 py-2 flex items-center justify-between gap-2"
-                      >
-                        <Typography bold truncate>
-                          {m.trackerName}
-                        </Typography>
-                        <Typography
-                          color={
-                            m.confident === false
-                              ? 'text-status-warning'
-                              : 'secondary'
-                          }
-                        >
-                          {m.confident === false
-                            ? `${m.bodyPart} (${m.predictedRole}) - needs turn`
-                            : `${m.bodyPart} (${m.predictedRole})`}
-                        </Typography>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+              <Typography color="secondary">
+                {`Foot slide: ${fmtNum(summary.footSlideOldCm, 2)} cm -> ${fmtNum(summary.footSlideNewCm, 2)} cm`}
+              </Typography>
+              {summary.floorMismatchDetected && (
+                <Typography color="text-status-warning">
+                  {`Floor offset detected (${fmtSignedNum(summary.estimatedFloorOffsetCm, 1)} cm) - ignored cleanly during leg solve.`}
+                </Typography>
               )}
-
-              {/* Card 6: Swap Warning Card */}
-              {(summary.swapDetected || summary.swapCandidates.length > 0) && (
-                <div className="bg-status-warning bg-opacity-10 border border-status-warning border-opacity-60 rounded-md p-4 flex flex-col gap-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-status-warning">
-                      <WarningIcon width={20} />
-                      <Typography
-                        variant="section-title"
-                        id="first_time_setup-step_4-swap_title"
-                      />
-                    </div>
-                    <span
-                      className={classNames(
-                        'text-standard-bold rounded-md px-2 py-0.5',
-                        summary.lrConfident
-                          ? 'bg-status-success bg-opacity-20 text-status-success'
-                          : 'bg-status-warning bg-opacity-20 text-status-warning'
-                      )}
-                    >
-                      {`SNR_LR ${fmtNum(summary.snrLr, 1)} (${summary.lrConfident ? 'Confident' : 'Ambiguous - verify'})`}
-                    </span>
-                  </div>
-
-                  {summary.swapCandidates.length > 0 && (
-                    <div className="flex flex-col gap-1.5">
-                      {summary.swapCandidates.map((cand, idx) => (
+              {summary.diffs.length > 0 && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    aria-expanded={showBoneDiffs}
+                    onClick={() => setShowBoneDiffs((prev) => !prev)}
+                    className="text-standard-bold text-accent-background-10 hover:underline cursor-pointer"
+                  >
+                    {showBoneDiffs
+                      ? l10n.getString(
+                          'first_time_setup-step_4-bone_diffs_hide',
+                          { count: summary.diffs.length }
+                        )
+                      : l10n.getString(
+                          'first_time_setup-step_4-bone_diffs_show',
+                          { count: summary.diffs.length }
+                        )}
+                  </button>
+                  {showBoneDiffs && (
+                    <div className="mt-2 bg-background-80 rounded-md p-2.5 flex flex-col gap-1 max-h-48 overflow-y-auto">
+                      {summary.diffs.map((d) => (
                         <div
-                          key={`${cand.roleA}-${cand.roleB}-${idx}`}
-                          className="bg-background-70 rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                          key={d.key}
+                          className="flex items-center justify-between gap-2"
                         >
-                          <Typography bold>{cand.label}</Typography>
-                          <Typography color="secondary">
-                            {`${cand.reason} (score ${fmtNum(cand.gapScore, 2)})`}
+                          <Typography color="secondary">{d.key}</Typography>
+                          <Typography bold>
+                            {`${fmtNum(d.oldCm, 1)} -> ${fmtNum(d.proposedCm, 1)} cm (${fmtSignedNum(d.deltaCm, 1)})`}
                           </Typography>
                         </div>
                       ))}
                     </div>
                   )}
-
-                  <CheckboxInternal
-                    name="firstTimeSetup.applySwaps"
-                    variant="checkbox"
-                    outlined
-                    color="secondary"
-                    checked={applySwaps}
-                    disabled={busy}
-                    label={l10n.getString('first_time_setup-step_4-fix_swaps')}
-                    onChange={(e) => setApplySwaps(e.currentTarget.checked)}
-                  />
                 </div>
               )}
+            </div>
 
-              {actionError && (
-                <div className="bg-status-critical bg-opacity-15 border border-status-critical border-opacity-50 rounded-md px-3.5 py-2.5">
-                  <Typography>{actionError}</Typography>
-                </div>
-              )}
+            {/* Card 2: Mounting */}
+            <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
+              <Typography
+                variant="section-title"
+                id="first_time_setup-step_4-mounting_title"
+              />
+              <Typography bold>
+                {`${summary.mountingAppliedCount} / ${summary.mountingTotalCount} trackers solved`}
+              </Typography>
+              <Typography color="secondary">
+                {summary.mountingSummary}
+              </Typography>
+            </div>
 
-              {/* Step 4 Action Buttons */}
-              <div className="flex flex-wrap justify-between gap-2 pt-2">
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="tertiary"
-                    disabled={busy}
-                    onClick={() => handleCancelCapture(false)}
-                    id="first_time_setup-back"
-                  />
-                  <Button
-                    variant="tertiary"
-                    disabled={busy}
-                    onClick={handleStartCapture}
-                    id="first_time_setup-step_4-redo"
-                  />
-                  <Button
-                    variant="tertiary"
-                    disabled={busy}
-                    onClick={() => handleCancelCapture(true)}
-                    id="first_time_setup-step_4-cancel"
-                  />
-                </div>
-                <Button
-                  variant="primary"
-                  disabled={busy || !summary.ok}
-                  loading={busy}
-                  onClick={handleApplySetup}
-                  id="first_time_setup-step_4-apply"
+            {/* Card 3: Strap Offsets (Warm-Start) */}
+            <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
+              <Typography
+                variant="section-title"
+                id="first_time_setup-step_4-straps_title"
+              />
+              <Typography bold>
+                {`${summary.strapWarmStartReadyCount} / ${summary.strapWarmStartTotalCount} edges ready on Apply`}
+              </Typography>
+              <Typography color="secondary">
+                Strap placement offsets will warm-start immediately once
+                applied.
+              </Typography>
+            </div>
+
+            {/* Card 4: Arms (when available/present) */}
+            {(summary.armsSolved || summary.armSummary) && (
+              <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2">
+                <Typography
+                  variant="section-title"
+                  id="first_time_setup-step_4-arms_title"
                 />
+                <Typography color="secondary">
+                  {summary.armSummary ||
+                    (summary.armsSolved
+                      ? 'Upper/lower arm lengths calibrated.'
+                      : 'Skipped')}
+                </Typography>
               </div>
-            </>
+            )}
+          </div>
+
+          {/* Card 5: Unassigned Auto-ID */}
+          {(summary.unassignedDetectedCount > 0 ||
+            summary.unassignedMappings.length > 0) && (
+            <div className="bg-background-70 rounded-md p-4 flex flex-col gap-2 border border-accent-background-20 border-opacity-40">
+              <Typography
+                variant="section-title"
+                id="first_time_setup-step_4-unassigned_title"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {summary.unassignedMappings.map((m, idx) => (
+                  <div
+                    key={`${m.trackerName}-${idx}`}
+                    className="bg-background-80 rounded-md px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <Typography bold truncate>
+                      {m.trackerName}
+                    </Typography>
+                    <Typography
+                      color={
+                        m.confident === false
+                          ? 'text-status-warning'
+                          : 'secondary'
+                      }
+                    >
+                      {m.confident === false
+                        ? `${m.bodyPart} (${m.predictedRole}) - needs turn`
+                        : `${m.bodyPart} (${m.predictedRole})`}
+                    </Typography>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
+
+          {/* Card 6: Swap Warning Card */}
+          {(summary.swapDetected || summary.swapCandidates.length > 0) && (
+            <div className="bg-status-warning bg-opacity-10 border border-status-warning border-opacity-60 rounded-md p-4 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-status-warning">
+                  <WarningIcon width={20} />
+                  <Typography
+                    variant="section-title"
+                    id="first_time_setup-step_4-swap_title"
+                  />
+                </div>
+                <span
+                  className={classNames(
+                    'text-standard-bold rounded-md px-2 py-0.5',
+                    summary.lrConfident
+                      ? 'bg-status-success bg-opacity-20 text-status-success'
+                      : 'bg-status-warning bg-opacity-20 text-status-warning'
+                  )}
+                >
+                  {`SNR_LR ${fmtNum(summary.snrLr, 1)} (${summary.lrConfident ? 'Confident' : 'Ambiguous - verify'})`}
+                </span>
+              </div>
+
+              {summary.swapCandidates.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {summary.swapCandidates.map((cand, idx) => (
+                    <div
+                      key={`${cand.roleA}-${cand.roleB}-${idx}`}
+                      className="bg-background-70 rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <Typography bold>{cand.label}</Typography>
+                      <Typography color="secondary">
+                        {`${cand.reason} (score ${fmtNum(cand.gapScore, 2)})`}
+                      </Typography>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <CheckboxInternal
+                name="firstTimeSetup.applySwaps"
+                variant="checkbox"
+                outlined
+                color="secondary"
+                checked={applySwaps}
+                disabled={busy}
+                label={l10n.getString('first_time_setup-step_4-fix_swaps')}
+                onChange={(e) => setApplySwaps(e.currentTarget.checked)}
+              />
+            </div>
+          )}
+
+          {actionError && (
+            <div className="bg-status-critical bg-opacity-15 border border-status-critical border-opacity-50 rounded-md px-3.5 py-2.5">
+              <Typography>{actionError}</Typography>
+            </div>
+          )}
+
+          {/* Solved Step 4 Action Buttons */}
+          <div className="flex flex-wrap justify-between gap-2 pt-2">
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="tertiary"
+                disabled={busy}
+                onClick={() => handleCancelCapture(false)}
+                id="first_time_setup-back"
+              />
+              <Button
+                variant="tertiary"
+                disabled={busy}
+                onClick={handleStartCapture}
+                id="first_time_setup-step_4-redo"
+              />
+              <Button
+                variant="tertiary"
+                disabled={busy}
+                onClick={() => handleCancelCapture(true)}
+                id="first_time_setup-step_4-cancel"
+              />
+            </div>
+            <Button
+              variant="primary"
+              disabled={busy || !summary.ok}
+              loading={busy}
+              onClick={handleApplySetup}
+              id="first_time_setup-step_4-apply"
+            />
+          </div>
         </div>
       )}
     </div>

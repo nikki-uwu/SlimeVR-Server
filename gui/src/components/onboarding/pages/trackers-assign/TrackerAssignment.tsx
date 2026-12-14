@@ -1,6 +1,6 @@
 import { useLocalization } from '@fluent/react';
 import classNames from 'classnames';
-import { useMemo, useState, useEffect } from 'react';
+import { useCallback, useMemo, useState, useEffect } from 'react';
 import { useForm } from 'react-hook-form';
 import {
   AssignTrackerRequestT,
@@ -14,6 +14,7 @@ import {
   ChangeSettingsRequestT,
   TapDetectionSetupNotificationT,
 } from 'solarxr-protocol';
+import { Quaternion } from 'three';
 import { useChokerWarning } from '@/hooks/choker-warning';
 import { useOnboarding } from '@/hooks/onboarding';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
@@ -27,11 +28,16 @@ import {
   LOWER_BODY,
 } from '@/components/onboarding/BodyAssignment';
 import { NeckWarningModal } from '@/components/onboarding/NeckWarningModal';
+import { MountingSelectionMenu } from '@/components/onboarding/pages/mounting/MountingSelectionMenu';
 import { TrackerSelectionMenu } from './TrackerSelectionMenu';
 import { defaultConfig, useConfig } from '@/hooks/config';
 import { playTapSetupSound } from '@/sounds/sounds';
 import { useBreakpoint } from '@/hooks/breakpoint';
 import { TrackerAssignOptions } from './TrackerAssignOptions';
+import {
+  MountingOrientationDegreesToQuatT,
+  QuaternionFromQuatT,
+} from '@/maths/quaternion';
 import { useAtomValue } from 'jotai';
 import {
   assignedTrackersAtom,
@@ -51,11 +57,24 @@ interface FlatDeviceTrackerDummy {
   };
 }
 
-export function TrackersAssignPage() {
+interface MountingTargetId {
+  trackerNum: number;
+  deviceId: number | undefined;
+}
+
+export function TrackerAssignmentPanel({
+  embedded = false,
+  title,
+  description,
+}: {
+  embedded?: boolean;
+  title?: string;
+  description?: string;
+}) {
   const { isMd } = useBreakpoint('md');
   const { l10n } = useLocalization();
   const { config, setConfig } = useConfig();
-  const { applyProgress, state, slimeSet } = useOnboarding();
+  const { state, slimeSet } = useOnboarding();
   const { sendRPCPacket, useRPCPacket } = useWebsocketAPI();
   const defaultValues = {
     mirrorView: config?.mirrorView ?? defaultConfig.mirrorView,
@@ -65,6 +84,8 @@ export function TrackersAssignPage() {
   }>({ defaultValues });
   const { mirrorView } = watch();
   const [selectedRole, setSelectRole] = useState<BodyPart>(BodyPart.NONE);
+  const [selectedMountingTarget, setSelectedMountingTarget] =
+    useState<MountingTargetId | null>(null);
 
   const assignedTrackers = useAtomValue(assignedTrackersAtom);
   const trackers = useAtomValue(flatTrackersAtom);
@@ -152,6 +173,56 @@ export function TrackersAssignPage() {
         {}
       ),
     [assignedTrackers]
+  );
+
+  const selectedMountingTracker = useMemo(() => {
+    if (!selectedMountingTarget) return null;
+    return (
+      assignedTrackers.find(
+        (td) =>
+          td.tracker.trackerId?.trackerNum ===
+            selectedMountingTarget.trackerNum &&
+          td.tracker.trackerId?.deviceId?.id === selectedMountingTarget.deviceId
+      ) || null
+    );
+  }, [assignedTrackers, selectedMountingTarget]);
+
+  const currMountingRotation = useMemo(() => {
+    if (!selectedMountingTracker) return undefined;
+    return QuaternionFromQuatT(
+      selectedMountingTracker.tracker.info?.mountingOrientation
+    );
+  }, [selectedMountingTracker]);
+
+  const handleOpenMounting = useCallback((td: FlatDeviceTracker) => {
+    const trackerId = td.tracker.trackerId;
+    if (!trackerId) return;
+    setSelectedMountingTarget({
+      trackerNum: trackerId.trackerNum,
+      deviceId: trackerId.deviceId?.id,
+    });
+  }, []);
+
+  const onMountingDirectionSelected = useCallback(
+    (mountingOrientationDegrees: Quaternion) => {
+      if (!selectedMountingTracker) {
+        setSelectedMountingTarget(null);
+        return;
+      }
+
+      const assignreq = new AssignTrackerRequestT();
+      assignreq.mountingOrientation = MountingOrientationDegreesToQuatT(
+        mountingOrientationDegrees
+      );
+      assignreq.bodyPosition =
+        selectedMountingTracker.tracker.info?.bodyPart || BodyPart.NONE;
+      assignreq.trackerId = selectedMountingTracker.tracker.trackerId;
+      assignreq.allowDriftCompensation = false;
+
+      sendRPCPacket(RpcMessage.AssignTrackerRequest, assignreq);
+      setSelectedMountingTarget(null);
+    },
+    [selectedMountingTracker, sendRPCPacket]
   );
 
   const rolesWithErrors = useMemo(() => {
@@ -265,8 +336,6 @@ export function TrackersAssignPage() {
     });
   };
 
-  applyProgress(0.5);
-
   const { closeChokerWarning, tryOpenChokerWarning, shouldShowChokerWarn } =
     useChokerWarning({
       next: setSelectRole,
@@ -282,6 +351,13 @@ export function TrackersAssignPage() {
         onClose={() => setSelectRole(BodyPart.NONE)}
         onTrackerSelected={onTrackerSelected}
       />
+      <MountingSelectionMenu
+        bodyPart={selectedMountingTracker?.tracker.info?.bodyPart}
+        currRotation={currMountingRotation}
+        isOpen={selectedMountingTracker !== null}
+        onClose={() => setSelectedMountingTarget(null)}
+        onDirectionSelected={onMountingDirectionSelected}
+      />
       <NeckWarningModal
         isOpen={shouldShowChokerWarn}
         overlayClassName={classNames(
@@ -290,14 +366,35 @@ export function TrackersAssignPage() {
         onClose={() => closeChokerWarning(true)}
         accept={() => closeChokerWarning(false)}
       />
-      <div className="w-full h-full xs:p-4 p-2 flex justify-center">
-        <div className="flex xs:gap-4 w-full max-w-screen-xl flex-col md:flex-row">
-          <div className="flex flex-col xs:gap-3 gap-2 w-full md:max-w-md">
-            <Typography variant="main-title" color="accent">
-              {l10n.getString('onboarding-assign_trackers-title')}
-            </Typography>
-            <Typography>
-              {l10n.getString('onboarding-assign_trackers-description')}
+      <div
+        className={classNames(
+          'w-full flex justify-center',
+          embedded ? 'p-0' : 'h-full xs:p-4 p-2'
+        )}
+      >
+        <div
+          className={classNames(
+            'flex xs:gap-4 gap-3 w-full flex-col md:flex-row',
+            embedded ? 'max-w-none' : 'max-w-[1400px]'
+          )}
+        >
+          <div
+            className={classNames(
+              'flex flex-col xs:gap-3 gap-2 w-full',
+              embedded ? 'md:max-w-sm' : 'md:max-w-md'
+            )}
+          >
+            {!embedded && (
+              <Typography variant="main-title" color="accent">
+                {title ?? l10n.getString('onboarding-assign_trackers-title')}
+              </Typography>
+            )}
+            {embedded && title && (
+              <Typography variant="section-title">{title}</Typography>
+            )}
+            <Typography color={embedded ? 'secondary' : 'primary'}>
+              {description ??
+                l10n.getString('onboarding-assign_trackers-description')}
             </Typography>
             <Typography>
               {l10n.getString('onboarding-assign_trackers-assigned', {
@@ -323,51 +420,60 @@ export function TrackersAssignPage() {
                 name="mirrorView"
                 variant="toggle"
               />
-              {state.alonePage && (
+              {(embedded || state.alonePage) && (
                 <Button
-                  variant="secondary"
+                  variant={embedded ? 'tertiary' : 'secondary'}
                   onClick={unassignAll}
                   id="onboarding-assign_trackers-unassign_all"
                 />
               )}
-              <div className="flex flex-row">
-                {!state.alonePage && (
-                  <>
-                    {state.alonePage && (
-                      <Button variant="secondary" to="/onboarding/wifi-creds">
-                        {l10n.getString('onboarding-previous_step')}
-                      </Button>
-                    )}
-                    {!state.alonePage && (
+              {!embedded && (
+                <div className="flex flex-row">
+                  {!state.alonePage && (
+                    <>
+                      {state.alonePage && (
+                        <Button variant="secondary" to="/onboarding/wifi-creds">
+                          {l10n.getString('onboarding-previous_step')}
+                        </Button>
+                      )}
+                      {!state.alonePage && (
+                        <Button
+                          variant="secondary"
+                          to={
+                            slimeSet &&
+                            ['butterfly', 'dongle-slime'].includes(slimeSet)
+                              ? '/onboarding/dongle'
+                              : '/onboarding/wifi-creds'
+                          }
+                        >
+                          {l10n.getString('onboarding-previous_step')}
+                        </Button>
+                      )}
                       <Button
-                        variant="secondary"
-                        to={
-                          slimeSet &&
-                          ['butterfly', 'dongle-slime'].includes(slimeSet)
-                            ? '/onboarding/dongle'
-                            : '/onboarding/wifi-creds'
+                        variant="primary"
+                        to="/onboarding/mounting/choose"
+                        disabled={
+                          assignedTrackers.length === 0 && trackers.length > 0
                         }
+                        className="ml-auto"
                       >
-                        {l10n.getString('onboarding-previous_step')}
+                        {l10n.getString('onboarding-continue')}
                       </Button>
-                    )}
-                    <Button
-                      variant="primary"
-                      to="/onboarding/mounting/choose"
-                      disabled={
-                        assignedTrackers.length === 0 && trackers.length > 0
-                      }
-                      className="ml-auto"
-                    >
-                      {l10n.getString('onboarding-continue')}
-                    </Button>
-                  </>
-                )}
-              </div>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-          <div className="flex fill-background-50 items-center justify-center flex-grow">
-            <div className="md:w-full md:h-full h-full max-w-[770px] flex flex-col overflow-y-clip tall:py-10">
+          <div className="flex fill-background-50 items-center justify-center flex-grow min-w-0">
+            <div
+              className={classNames(
+                'w-full max-w-[920px] flex flex-col overflow-y-clip',
+                embedded
+                  ? 'min-h-[540px] md:h-[620px] py-2'
+                  : 'md:w-full md:h-full h-full tall:py-10'
+              )}
+            >
               <BodyAssignment
                 dotSize={15}
                 onlyAssigned={false}
@@ -376,6 +482,7 @@ export function TrackersAssignPage() {
                 assignMode={config?.assignMode ?? null}
                 mirror={mirrorView}
                 onRoleSelected={tryOpenChokerWarning}
+                onMountingClick={handleOpenMounting}
               />
             </div>
           </div>
@@ -383,4 +490,11 @@ export function TrackersAssignPage() {
       </div>
     </>
   );
+}
+
+export function TrackersAssignPage() {
+  const { applyProgress } = useOnboarding();
+  applyProgress(0.5);
+
+  return <TrackerAssignmentPanel />;
 }

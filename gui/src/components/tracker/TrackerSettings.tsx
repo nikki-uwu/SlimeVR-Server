@@ -18,9 +18,9 @@ import { useDebouncedEffect } from '@/hooks/timeout';
 import { useTrackerFromId } from '@/hooks/tracker';
 import { useWebsocketAPI } from '@/hooks/websocket-api';
 import {
+  getMountingRotationLabelKey,
   MountingOrientationDegreesToQuatT,
   QuaternionFromQuatT,
-  rotationToQuatMap,
   similarQuaternions,
 } from '@/maths/quaternion';
 import { ArrowLink } from '@/components/commons/ArrowLink';
@@ -40,17 +40,6 @@ import { useSetAtom } from 'jotai';
 import { ignoredTrackersAtom } from '@/store/app-store';
 import { checkForUpdate } from '@/hooks/firmware-update';
 import { Tooltip } from '@/components/commons/Tooltip';
-
-const rotationsLabels: [Quaternion, string][] = [
-  [rotationToQuatMap.BACK, 'tracker-rotation-back'],
-  [rotationToQuatMap.FRONT, 'tracker-rotation-front'],
-  [rotationToQuatMap.LEFT, 'tracker-rotation-left'],
-  [rotationToQuatMap.RIGHT, 'tracker-rotation-right'],
-  [rotationToQuatMap.BACK_LEFT, 'tracker-rotation-back_left'],
-  [rotationToQuatMap.BACK_RIGHT, 'tracker-rotation-back_right'],
-  [rotationToQuatMap.FRONT_LEFT, 'tracker-rotation-front_left'],
-  [rotationToQuatMap.FRONT_RIGHT, 'tracker-rotation-front_right'],
-];
 
 export function TrackerSettingsPage() {
   const { l10n } = useLocalization();
@@ -477,11 +466,7 @@ export function TrackerSettingsPage() {
                 <div className="flex gap-3 items-center">
                   <BodyPartIcon bodyPart={BodyPart.NONE} />
                   <Typography>
-                    {l10n.getString(
-                      (rotationsLabels.find((q) =>
-                        similarQuaternions(q[0], currRotation)
-                      ) || [])[1] || 'tracker-rotation-custom'
-                    ) +
+                    {l10n.getString(getMountingRotationLabelKey(currRotation)) +
                       (tracker?.tracker.info?.mountingResetOrientation &&
                       !similarQuaternions(
                         QuaternionFromQuatT(

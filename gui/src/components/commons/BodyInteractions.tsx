@@ -158,35 +158,37 @@ export function BodyInteractions({
   }, [variant]);
 
   useEffect(() => {
-    if (
-      !rightContainerRef.current ||
-      !leftContainerRef.current ||
-      !personRef.current
-    )
-      return;
+    const rightEl = rightContainerRef.current;
+    const leftEl = leftContainerRef.current;
+    const personEl = personRef.current;
+    const canvasEl = canvasRefRef.current;
+    if (!rightEl || !leftEl || !personEl) return;
 
-    resizeObserverRef.current.observe(personRef.current);
+    const resizeObserver = resizeObserverRef.current;
+    const mutationObserver = mutationObserverRef.current;
 
-    mutationObserverRef.current.observe(rightContainerRef.current, {
+    resizeObserver.observe(personEl);
+    resizeObserver.observe(leftEl);
+    resizeObserver.observe(rightEl);
+    if (canvasEl) resizeObserver.observe(canvasEl);
+
+    mutationObserver.observe(rightEl, {
       attributes: true,
       childList: true,
       subtree: true,
     });
-    mutationObserverRef.current.observe(leftContainerRef.current, {
+    mutationObserver.observe(leftEl, {
       attributes: true,
       childList: true,
       subtree: true,
     });
+
+    updateSlots();
 
     return () => {
-      if (
-        !rightContainerRef.current ||
-        !leftContainerRef.current ||
-        !personRef.current
-      )
-        return;
-      mutationObserverRef.current.takeRecords();
-      resizeObserverRef.current.unobserve(personRef.current);
+      mutationObserver.takeRecords();
+      mutationObserver.disconnect();
+      resizeObserver.disconnect();
     };
   }, []);
 
@@ -194,7 +196,7 @@ export function BodyInteractions({
     <div className="relative w-full h-full">
       <canvas
         ref={canvasRefRef}
-        className="absolute w-full h-full top-0 z-10"
+        className="absolute w-full h-full top-0 z-10 pointer-events-none"
         width="100%"
         height="100%"
       />
@@ -204,14 +206,16 @@ export function BodyInteractions({
         </div>
         <div
           ref={personRef}
-          className={classNames('relative flex justify-center flex-grow')}
+          className={classNames(
+            'relative flex justify-center flex-grow min-w-[140px]'
+          )}
         >
           <PersonFrontIcon mirror={mirror} />
           {slotsButtonsPos.map(
             ({ top, left, height, width, id, hidden, buttonOffset }) => (
               <div
                 key={id}
-                className={classNames('absolute z-10')}
+                className={classNames('absolute z-10 cursor-pointer')}
                 onClick={() => onSelectRole((BodyPart as any)[id])}
                 style={{
                   top: top + height / 2 - dotsSize / 2 + buttonOffset.top,

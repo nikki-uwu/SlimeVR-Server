@@ -12,6 +12,25 @@ export const rotationToQuatMap = {
   BACK: new Quaternion(0, 0, 0, 1),
 };
 
+export const MOUNTING_ROTATION_LABELS: ReadonlyArray<[Quaternion, string]> = [
+  [rotationToQuatMap.BACK, 'tracker-rotation-back'],
+  [rotationToQuatMap.FRONT, 'tracker-rotation-front'],
+  [rotationToQuatMap.LEFT, 'tracker-rotation-left'],
+  [rotationToQuatMap.RIGHT, 'tracker-rotation-right'],
+  [rotationToQuatMap.BACK_LEFT, 'tracker-rotation-back_left'],
+  [rotationToQuatMap.BACK_RIGHT, 'tracker-rotation-back_right'],
+  [rotationToQuatMap.FRONT_LEFT, 'tracker-rotation-front_left'],
+  [rotationToQuatMap.FRONT_RIGHT, 'tracker-rotation-front_right'],
+];
+
+export function getMountingRotationLabelKey(
+  q?: QuatObject | Quaternion | null
+): string {
+  const curr = q instanceof Quaternion ? q : QuaternionFromQuatT(q);
+  const match = MOUNTING_ROTATION_LABELS.find(([rot]) => similarQuaternions(rot, curr));
+  return match ? match[1] : 'tracker-rotation-custom';
+}
+
 export type QuatObject = { x: number; y: number; z: number; w: number };
 
 export function QuaternionFromQuatT(q?: QuatObject | null) {
