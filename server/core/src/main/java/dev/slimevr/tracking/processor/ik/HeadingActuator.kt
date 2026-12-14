@@ -92,21 +92,10 @@ class HeadingActuator @JvmOverloads constructor(
 			return boundedStep(hold, error, IkDefaults.MHE_GAIN * dt, speed * dt)
 		}
 
-		internal fun projectedYaw(matrix: DoubleArray, offset: Int, allowZenithFallback: Boolean = true): Double {
+		private fun projectedYaw(matrix: DoubleArray, offset: Int): Double {
 			val x = matrix[offset + 2]
 			val z = matrix[offset + 8]
-			val upY = matrix[offset + 4]
-			if (x.isFinite() && z.isFinite() && upY.isFinite() && upY >= 0.0 && x * x + z * z >= 0.03) {
-				return atan2(x, z) * RAD_TO_DEG
-			}
-			if (!allowZenithFallback) return Double.NaN
-			val s = x - matrix[offset + 6]
-			val c = matrix[offset + 0] + z
-			return if (s.isFinite() && c.isFinite() && s * s + c * c >= 1e-4) {
-				atan2(s, c) * RAD_TO_DEG
-			} else {
-				Double.NaN
-			}
+			return if (x * x + z * z >= 0.03) atan2(x, z) * RAD_TO_DEG else Double.NaN
 		}
 	}
 
@@ -499,7 +488,7 @@ class HeadingActuator @JvmOverloads constructor(
 	private val up = DoubleArray(9)
 	private val rawMatrix = DoubleArray(9)
 	private val outageRotation = FloatArray(4)
-	private val prior = DoubleArray(9)
+	private val onlinePrediction = DoubleArray(7)
 	private val prediction = DoubleArray(9)
 	private val anchorMask = BooleanArray(9)
 
@@ -577,20 +566,25 @@ class HeadingActuator @JvmOverloads constructor(
 		val predict = if (roomLive) fast.seated else tiltDuration >= 2.0
 		if (inSeat != predict) forgetCommands(retainAcquisition = true)
 		inSeat = predict
-		online.copyInto(prior)
-		prior[7] = applied[7]
-		prior[8] = applied[8]
+		// Only the torso fence reads displayed yaw during a seated hold.
+		// Background corrections are frozen here and the RLS fits raw motion.
 		seated.stepTick(
 			dt, predict, hasWaist, hasLeftArm, hasRightArm,
-			rawX, rawY, rawZ, rawW, acc, fresh, yaw, up, prior, prediction, optical,
+			rawX, rawY, rawZ, rawW, acc, fresh, yaw, up, applied, prediction, optical,
+			onlinePrediction,
 		)
 		if (!predict) return
 		for (k in 0..8) {
+			if (!fresh[k]) continue
+			// A displayed fence step can cancel the chip prediction exactly.
+			if (k < 7) {
+				val chip = onlinePrediction[k]
+				if (chip.isFinite() && chip != 0.0) online[k] = wrapDeg(online[k] + chip)
+			}
 			val d = prediction[k]
-			if (!fresh[k] || !d.isFinite() || d == 0.0) continue
+			if (!d.isFinite() || d == 0.0) continue
 			applied[k] = wrapDeg(applied[k] + d)
 			target[k] = applied[k]
-			if (k < 7) online[k] = wrapDeg(online[k] + d)
 		}
 		cacheAngles()
 	}
@@ -667,8 +661,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (!strapEstimator.hasCleanReset) return
 		if (worn) {
 			lastStandingY = posture.yStandM
-			val lyingGazeFallback = bus.rAdjLatest[22] < 0.55
-			relativeGaze = projectedYaw(bus.rHmd, 0, lyingGazeFallback) - projectedYaw(bus.rAdjLatest, 18, lyingGazeFallback)
+			relativeGaze = projectedYaw(bus.rHmd, 0) - projectedYaw(bus.rAdjLatest, 18)
 			upright = posture.uprightAhr
 			val valid = bus.svfUsableSlotMask and optical.inv()
 			fast.sample(nowNs, bus, posture, strapEstimator, valid)

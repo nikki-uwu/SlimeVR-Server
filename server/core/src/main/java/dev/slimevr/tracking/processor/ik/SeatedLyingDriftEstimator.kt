@@ -7,7 +7,6 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -22,7 +21,7 @@ import kotlin.math.sqrt
  *   (`IkMath.quatDeltaOmegaDps`) with zero `quatToMat3` calls on the hot loop.
  * - Disjoint `5 s` (`125` samples @ `25 Hz`) staggered breath-cycle blocks (`blk5`),
  *   `2048`-pt packed real-pair STFT slow-turn veto (`DspFilters.radix2FftInPlace`),
- *   optical 6-DoF isolation + M1 Vive-HIP walk-veto fallback, and relaxed torso safety fence.
+ *   optical 6-DoF isolation + M1 Vive-HIP walk-veto fallback, and a one-way limit on displayed torso increments.
  *
  * Strictly `0 B/tick` heap allocations and Android API 26 compatible.
  */
@@ -55,9 +54,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val MAX_STEP_DT_S = 0.25
 
 		const val BLK_SAMPLES = 125
+		const val BLK_MIN_FILL_BINS = 107
+		const val BLK_MAX_GAP_BINS = 12
+		const val BLK_SUB_BINS = 5
 		const val BLK_DYN_HIP_ACC_MAX_MPS2 = 0.55
 		const val BLK_MAX_TILT_EXCURSION_DEG = 6.0
 		const val BLK_MAX_WXZ_RMS_DPS = 1.20
+		const val BLK_MAX_WY_RMS_DPS = 0.90
 		const val BLK_MAX_ACC_RMS_MPS2 = 0.30
 		const val BLK_MAX_WY_ABS_DPM = 18.0
 
@@ -97,9 +100,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val FENCE_R_HIP_Y_MIN = 0.35
 		const val FENCE_R_CHEST_Y_MIN = 0.50
 		const val FENCE_DEADBAND_DEG = 25.0
-		const val FENCE_HOLD_S = 20.0
-		const val FENCE_SLEW_DPS = 0.25
-		const val FENCE_MAX_INIT_SPREAD_DEG = 25.0
 
 		private const val PRIOR_VAR_PCB_DPM2 = SIGMA_PRIOR_PCB_DPM * SIGMA_PRIOR_PCB_DPM
 		private const val STFT_WY_ABS_MIN_DPM = 2.0
@@ -114,6 +114,31 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		private const val ACTIVE_ARM_HIGH_MOTION_LIMIT_S = 20.0
 		private const val ACTIVE_ARM_HIGH_MOTION_CAP_S = 40.0
 		private const val HIP_WALK_WIN_CAP = 25
+
+		// A pose alone supplies no yaw correction. Only limit a prediction
+		// separating this tracker from two agreeing peers on the same short arc.
+		internal fun boundedTorsoDelta(k: Int, yaw: DoubleArray, proposed: DoubleArray): Double {
+			val u = proposed[k]
+			if (u == 0.0) return 0.0
+			val j = (k + 1) % 3
+			val l = (k + 2) % 3
+			val sign = if (u > 0.0) 1.0 else -1.0
+			val d1 = sign * IkMath.wrapDeg(yaw[k] - yaw[j])
+			val d2 = sign * IkMath.wrapDeg(yaw[k] - yaw[l])
+			if (d1 <= 0.0 || d2 <= 0.0 || abs(d1 - d2) > FENCE_DEADBAND_DEG) return u
+			if (max(d1, d2) >= 180.0 ||
+				d1 + sign * (u - proposed[j]) >= 180.0 ||
+				d2 + sign * (u - proposed[l]) >= 180.0
+			) {
+				return u
+			}
+
+			// Limit growth in the nearer separation beyond the existing band.
+			// Subtract angles before adding peer steps so common motion passes exactly.
+			val bound = max(FENCE_DEADBAND_DEG, min(d1, d2))
+			val room = max(bound - d1 + sign * proposed[j], bound - d2 + sign * proposed[l])
+			return sign * min(abs(u), max(0.0, room))
+		}
 	}
 
 	@Volatile
@@ -199,6 +224,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private val binOmegaSupportS = DoubleArray(NUM_IMUS)
 	private val binAccSupportS = DoubleArray(NUM_IMUS)
 	private val blkFreshCount = IntArray(NUM_IMUS)
+	private val blkBinsElapsed = IntArray(NUM_IMUS)
+	private val blkConsecInvalid = IntArray(NUM_IMUS)
+	private val blkMaxConsecInvalid = IntArray(NUM_IMUS)
+	private val blkSubInIdx = IntArray(NUM_IMUS)
+	private val blkSubCnt = IntArray(NUM_IMUS)
+	private val blkSubWySumDps = DoubleArray(NUM_IMUS)
+	private val blkSubWySqSumDps2 = DoubleArray(NUM_IMUS)
 	private val blkGCount = IntArray(NUM_IMUS)
 	private val blkGxBuf = DoubleArray(NUM_IMUS * BLK_SAMPLES)
 	private val blkGyBuf = DoubleArray(NUM_IMUS * BLK_SAMPLES)
@@ -218,6 +250,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private val stftWyRing = Array(NUM_IMUS) { DoubleArray(STFT_WIN_CAP) }
 	private val stftWriteIdx = IntArray(NUM_IMUS)
 	private val stftCount = IntArray(NUM_IMUS)
+	private val stftConsecInvalid = IntArray(NUM_IMUS)
+	private val stftLastValidWyDpm = DoubleArray(NUM_IMUS)
+	private val hasStftLastValidWy = BooleanArray(NUM_IMUS)
 	private val stftSeg = DoubleArray(STFT_WIN_CAP)
 	private val stftWin = DoubleArray(STFT_WIN_CAP)
 	private val stftHann1500 = DspFilters.makeHannWindow(STFT_WIN_CAP)
@@ -232,11 +267,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private var lastStftHalfDiffDpm = 0.0
 	private var lastStftRatioDcPost = 0.0
 
-	// Relaxed torso consensus safety fence & shared hot-path scratches (0 B/tick under stateLock)
-	private var fenceArmed = false
-	private var fenceLockedOut = false
-	private val fenceExcessS = DoubleArray(3)
+	// Evaluate all three limits against the same unmodified proposals.
 	private val torsoYEff = DoubleArray(3)
+	private val torsoProposed = DoubleArray(3)
 	private val lScratch = DoubleArray(RLS_MAT_SIZE)
 	private val zColScratch = DoubleArray(3 * RLS_DIM)
 	private val aObsScratch3x3 = DoubleArray(9)
@@ -249,12 +282,22 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private val intervalAcc = DoubleArray(NUM_IMUS)
 	private val hSvfScratch = DoubleArray(RLS_DIM)
 
-	// Double-buffered telemetry slots for lock-free snapshot publication
-	private val telemetrySlots = Array(2) { createEmptyTelemetry() }
+	// Precomputed zero-alloc telemetry header views over two backing array sets.
+	// Index 0 = disabled, 1 = enabled idle, 2 + activeCount (0..NUM_IMUS) = seated active.
+	private val telemetrySlots = Array(2) {
+		val idle = createEmptyTelemetry(enabledValue = true)
+		Array(NUM_IMUS + 3) { index ->
+			when (index) {
+				0 -> idle.copy(enabled = false)
+				1 -> idle
+				else -> idle.copy(seatedPostureActive = true, activeSeatedCount = index - 2)
+			}
+		}
+	}
 	private var telemetryWriteIdx = 0
 
 	@Volatile
-	var latestTelemetry: SeatedDriftTelemetry = createEmptyTelemetry()
+	var latestTelemetry: SeatedDriftTelemetry = telemetrySlots[1][1]
 		private set
 
 	init {
@@ -279,8 +322,8 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		publishTelemetryLocked()
 	}
 
-	private fun createEmptyTelemetry(): SeatedDriftTelemetry = SeatedDriftTelemetry(
-		enabled = enabled,
+	private fun createEmptyTelemetry(enabledValue: Boolean = enabled): SeatedDriftTelemetry = SeatedDriftTelemetry(
+		enabled = enabledValue,
 		seatedPostureActive = false,
 		activeSeatedCount = 0,
 		estDriftDpm = DoubleArray(NUM_IMUS),
@@ -312,6 +355,13 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 	private fun resetSlotBlockAccumulatorsLocked(slot: Int, startIdx: Int = 0) {
 		blkSampleIdx[slot] = startIdx
+		blkBinsElapsed[slot] = 0
+		blkConsecInvalid[slot] = 0
+		blkMaxConsecInvalid[slot] = 0
+		blkSubInIdx[slot] = 0
+		blkSubCnt[slot] = 0
+		blkSubWySumDps[slot] = 0.0
+		blkSubWySqSumDps2[slot] = 0.0
 		blkDtSum[slot] = 0.0
 		blkFreshCount[slot] = 0
 		blkGCount[slot] = 0
@@ -353,6 +403,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		resetPartialBlockLocked()
 		stftWriteIdx.fill(0)
 		stftCount.fill(0)
+		stftConsecInvalid.fill(0)
+		stftLastValidWyDpm.fill(0.0)
+		hasStftLastValidWy.fill(false)
 	}
 
 	/** A real clock discontinuity ages confidence without integrating the missing motion. */
@@ -360,14 +413,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		synchronized(stateLock) {
 			if (hasTimeOrigin && elapsed > 0.0) totalTimeS += elapsed
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 		}
-	}
-
-	private fun resetFenceLocked() {
-		fenceArmed = false
-		fenceLockedOut = false
-		fenceExcessS.fill(0.0)
 	}
 
 	/**
@@ -565,9 +611,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	}
 
 	private fun resolveIntervalHipAccLocked(hasWaist: Boolean, effOpticalMask: Int): Double {
-		// M1 (Vive HIP) fallback: pick first available physical IMU accel in [WAIST, CHEST, max(L_TH, R_TH)].
+		// Fall back to [WAIST, CHEST, max(L_TH, R_TH)] whenever HIP accel is absent (optical, dropped, or quarantined).
 		var acc0 = validIntervalAcc(IkDefaults.IMU_HIP, effOpticalMask)
-		if (acc0 < 0.0 && isOpticalSlot(IkDefaults.IMU_HIP, effOpticalMask)) {
+		if (acc0 < 0.0) {
 			if (hasWaist) acc0 = validIntervalAcc(IkDefaults.IMU_WAIST, effOpticalMask)
 			if (acc0 < 0.0) acc0 = validIntervalAcc(IkDefaults.IMU_CHEST, effOpticalMask)
 			if (acc0 < 0.0) {
@@ -605,15 +651,26 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	}
 
 	private fun computeHipDynamicOkLocked(): Boolean {
+		if (hip5sCount < BLK_SAMPLES) return false
 		var freshCnt = 0
+		var consecInvalid = 0
+		var maxConsecInvalid = 0
 		var accSqSum = 0.0
-		for (i in 0 until hip5sCount) {
-			if (hip5sFreshRing[i]) {
+		for (i in 0 until BLK_SAMPLES) {
+			var idx = hip5sWriteIdx + i
+			if (idx >= BLK_SAMPLES) idx -= BLK_SAMPLES
+			if (hip5sFreshRing[idx]) {
 				freshCnt++
-				accSqSum += hip5sAccSqRing[i]
+				consecInvalid = 0
+				accSqSum += hip5sAccSqRing[idx]
+			} else {
+				consecInvalid++
+				if (consecInvalid > maxConsecInvalid) maxConsecInvalid = consecInvalid
 			}
 		}
-		return freshCnt == BLK_SAMPLES && sqrt(max(0.0, accSqSum) / freshCnt) <= BLK_DYN_HIP_ACC_MAX_MPS2
+		return freshCnt >= BLK_MIN_FILL_BINS &&
+			maxConsecInvalid <= BLK_MAX_GAP_BINS &&
+			sqrt(max(0.0, accSqSum) / freshCnt) <= BLK_DYN_HIP_ACC_MAX_MPS2
 	}
 
 	private fun clearBin(k: Int) {
@@ -674,6 +731,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private fun finishBin(k: Int, pushGravity: Boolean) {
 		blkDtSum[k] += SAMPLE_DT_S
 		blkSampleIdx[k]++
+		blkBinsElapsed[k]++
 		val off = k * 3
 		val omegaSupport = binOmegaSupportS[k]
 		val accSupport = binAccSupportS[k]
@@ -700,7 +758,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			highMotionSinceBlk5S[k] = min(ACTIVE_ARM_HIGH_MOTION_CAP_S, highMotionSinceBlk5S[k] + motionDt)
 		}
 		if (accFull) {
-			pushSampleToStftLocked(k, wy * 60.0)
+			val wyDpm = wy * 60.0
+			blkConsecInvalid[k] = 0
+			stftConsecInvalid[k] = 0
+			stftLastValidWyDpm[k] = wyDpm
+			hasStftLastValidWy[k] = true
+			pushSampleToStftLocked(k, wyDpm)
 			if (pushGravity) {
 				val g = latestGPcb[k]
 				val idx = k * BLK_SAMPLES + blkGCount[k]++
@@ -710,15 +773,39 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				for (i in 0..2) blkGsum[off + i] += g[i]
 			}
 			blkFreshCount[k]++
-			blkWySum[k] += wy * 60.0 * SAMPLE_DT_S
-			blkWySqSum[k] += wy * wy * 3600.0
+			blkWySum[k] += wyDpm * SAMPLE_DT_S
+			blkWySqSum[k] += wyDpm * wyDpm
 			blkValidDtSum[k] += SAMPLE_DT_S
 			blkWxzSqSum[k] += wx * wx + wz * wz
 			blkAccSqSum[k] += acc2
+			blkSubWySumDps[k] += wy
+			blkSubCnt[k]++
 		} else {
-			// Never concatenate spectra across a hole or learn from a clipped breath.
-			stftCount[k] = 0
-			stftWriteIdx[k] = 0
+			blkConsecInvalid[k]++
+			if (blkConsecInvalid[k] > blkMaxConsecInvalid[k]) blkMaxConsecInvalid[k] = blkConsecInvalid[k]
+			stftConsecInvalid[k]++
+			if (stftCount[k] > 0) {
+				if (stftConsecInvalid[k] <= BLK_MAX_GAP_BINS) {
+					pushSampleToStftLocked(k, if (hasStftLastValidWy[k]) stftLastValidWyDpm[k] else 0.0)
+				} else {
+					stftCount[k] = 0
+					stftWriteIdx[k] = 0
+					stftConsecInvalid[k] = 0
+					stftLastValidWyDpm[k] = 0.0
+					hasStftLastValidWy[k] = false
+				}
+			}
+		}
+		blkSubInIdx[k]++
+		if (blkSubInIdx[k] == BLK_SUB_BINS) {
+			val subCnt = blkSubCnt[k]
+			if (subCnt > 0) {
+				val my = blkSubWySumDps[k] / subCnt
+				blkSubWySqSumDps2[k] += subCnt * my * my
+			}
+			blkSubWySumDps[k] = 0.0
+			blkSubCnt[k] = 0
+			blkSubInIdx[k] = 0
 		}
 		clearBin(k)
 	}
@@ -835,8 +922,11 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		val nFresh = blkFreshCount[k]
 		val nG = blkGCount[k]
 		val validDt = blkValidDtSum[k]
+		val blockFilled = blkBinsElapsed[k] == BLK_SAMPLES &&
+			nFresh >= BLK_MIN_FILL_BINS &&
+			blkMaxConsecInvalid[k] <= BLK_MAX_GAP_BINS
 		var admitted = false
-		if (hipDynamicOk && nFresh == BLK_SAMPLES && nG > 0 && validDt > 1e-6) {
+		if (hipDynamicOk && blockFilled && nG > 0 && validDt > 1e-6) {
 			val gOff = k * 3
 			val gmx = blkGsum[gOff]
 			val gmy = blkGsum[gOff + 1]
@@ -861,10 +951,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					if (tiltDeg > maxTiltDeg) maxTiltDeg = tiltDeg
 				}
 				val wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
+				val wySubRmsDps = sqrt(blkSubWySqSumDps2[k] / nFresh)
 				val accRms = sqrt(blkAccSqSum[k] / nFresh)
 				val wyBlkMean = blkWySum[k] / validDt
 				if (maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
 					wxzRms < BLK_MAX_WXZ_RMS_DPS &&
+					wySubRmsDps < BLK_MAX_WY_RMS_DPS &&
 					accRms < BLK_MAX_ACC_RMS_MPS2 &&
 					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM &&
 					!isStftSlowTurnVetoedLocked(k, wyBlkMean)
@@ -897,80 +989,21 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
-	private fun computeCircularMedian3Deg(a0: Double, a1: Double, a2: Double): Double {
-		val r0 = a0 / RAD_TO_DEG
-		val r1 = a1 / RAD_TO_DEG
-		val r2 = a2 / RAD_TO_DEG
-		val mu = atan2(sin(r0) + sin(r1) + sin(r2), cos(r0) + cos(r1) + cos(r2)) * RAD_TO_DEG
-		val d0 = IkMath.wrapDeg(a0 - mu)
-		val d1 = IkMath.wrapDeg(a1 - mu)
-		val d2 = IkMath.wrapDeg(a2 - mu)
-		val dMed = when {
-			(d0 - d1) * (d2 - d0) >= 0.0 -> d0
-			(d1 - d0) * (d2 - d1) >= 0.0 -> d1
-			else -> d2
-		}
-		return IkMath.wrapDeg(mu + dMed)
-	}
-
-	private fun stepTorsoFenceLocked(
-		dt: Double,
-		hasWaist: Boolean,
-		freshMask: BooleanArray,
+	private fun limitTorsoPredictionLocked(
 		adjYawDeg: DoubleArray,
 		adjUpY: DoubleArray,
 		curAppliedYawDeg: DoubleArray,
 		outDeltaAppliedDeg: DoubleArray,
-		opticalMask: Int,
 	) {
-		if (!torsoSafetyFenceEnabled || !hasWaist) {
-			resetFenceLocked()
-			return
+		for (k in 0..2) {
+			val minUp = if (k == IkDefaults.IMU_CHEST) FENCE_R_CHEST_Y_MIN else FENCE_R_HIP_Y_MIN
+			if (!slotFreshThisTick[k] || !adjUpY[k].isFinite() || adjUpY[k] <= minUp) return
+			val yaw = adjYawDeg[k] + curAppliedYawDeg[k]
+			if (!yaw.isFinite()) return
+			torsoYEff[k] = IkMath.wrapDeg(yaw)
+			torsoProposed[k] = outDeltaAppliedDeg[k]
 		}
-		if (!freshMask[0] || !freshMask[1] || !freshMask[2]) return
-		for (k in 0 until 3) {
-			if (!adjUpY[k].isFinite() || !adjYawDeg[k].isFinite() || !curAppliedYawDeg[k].isFinite()) return
-		}
-		if (adjUpY[0] <= FENCE_R_HIP_Y_MIN || adjUpY[1] <= FENCE_R_HIP_Y_MIN || adjUpY[2] <= FENCE_R_CHEST_Y_MIN) {
-			fenceExcessS.fill(0.0)
-			return
-		}
-		for (k in 0 until 3) torsoYEff[k] = IkMath.wrapDeg(adjYawDeg[k] + curAppliedYawDeg[k])
-		if (!fenceArmed) {
-			if (fenceLockedOut) return
-			val spread = max(
-				abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[1])),
-				max(abs(IkMath.wrapDeg(torsoYEff[0] - torsoYEff[2])), abs(IkMath.wrapDeg(torsoYEff[1] - torsoYEff[2]))),
-			)
-			if (spread <= FENCE_MAX_INIT_SPREAD_DEG) {
-				fenceArmed = true
-			} else {
-				fenceLockedOut = true
-				return
-			}
-		}
-
-		val refY = computeCircularMedian3Deg(torsoYEff[0], torsoYEff[1], torsoYEff[2])
-		val maxSlew = FENCE_SLEW_DPS * dt
-		for (k in 0 until 3) {
-			if (isOpticalSlot(k, opticalMask)) {
-				fenceExcessS[k] = 0.0
-				continue
-			}
-			val err = IkMath.wrapDeg(torsoYEff[k] - refY)
-			val absErr = abs(err)
-			if (absErr > FENCE_DEADBAND_DEG) {
-				fenceExcessS[k] += dt
-				if (fenceExcessS[k] >= FENCE_HOLD_S) {
-					val stepMag = min(absErr - FENCE_DEADBAND_DEG, maxSlew)
-					val fenceDelta = if (err > 0.0) -stepMag else stepMag
-					outDeltaAppliedDeg[k] += fenceDelta
-					appliedSeatedDeg[k] += fenceDelta
-				}
-			} else if (absErr <= FENCE_DEADBAND_DEG - 1.0) {
-				fenceExcessS[k] = 0.0
-			}
-		}
+		for (k in 0..2) outDeltaAppliedDeg[k] = boundedTorsoDelta(k, torsoYEff, torsoProposed)
 	}
 
 	/** Advances the estimator by `dtS` seconds on the hot loop with zero heap allocations. */
@@ -992,10 +1025,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		curAppliedYawDeg: DoubleArray,
 		outDeltaAppliedDeg: DoubleArray,
 		opticalSlotMask: Int = opticalSlotMaskBits,
+		outOnlineDeltaDeg7: DoubleArray? = null,
 	) {
 		val effOpticalMask = opticalSlotMask and ((1 shl NUM_IMUS) - 1)
 		opticalSlotMaskBits = effOpticalMask
 		for (k in 0 until NUM_IMUS) outDeltaAppliedDeg[k] = 0.0
+		outOnlineDeltaDeg7?.fill(0.0)
 		if (!enabled || pausedForTracking || pausedForCalibration || !dtS.isFinite() || dtS <= 0.0) {
 			synchronized(stateLock) {
 				val desiredActive = enabled && !pausedForTracking && !pausedForCalibration && seatedActiveState
@@ -1003,7 +1038,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					if (!enabled) {
 						seatedActiveState = false
 						clearAllTransientSignalsLocked()
-						resetFenceLocked()
 					}
 					publishTelemetryLocked()
 				}
@@ -1016,12 +1050,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			val dt = if (gapDetected || !hasTimeOrigin) 0.0 else dtS
 			if (gapDetected) {
 				clearAllTransientSignalsLocked()
-				resetFenceLocked()
 			}
 
 			val prevSeated = seatedActiveState
 			seatedActiveState = seatedPosture
-			if (prevSeated != seatedPosture) resetFenceLocked()
 
 			totalTimeS += dtS
 			hasTimeOrigin = true
@@ -1038,6 +1070,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 						highMotionSinceBlk5S[k] = 0.0
 						stftWriteIdx[k] = 0
 						stftCount[k] = 0
+						stftConsecInvalid[k] = 0
+						stftLastValidWyDpm[k] = 0.0
+						hasStftLastValidWy[k] = false
 						resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 					}
 					intervalOmegaSupported[k] = false
@@ -1054,7 +1089,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				if (!prevSlotActive[k]) {
 					prevSlotActive[k] = true
 					val startIdx = (phase + initialBlkSampleIdx(k)) % BLK_SAMPLES
-					blkSampleIdx[k] = startIdx
+					resetSlotBlockAccumulatorsLocked(k, startIdx)
 				}
 
 				val qx = rawQx[k]
@@ -1089,7 +1124,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					estDriftDpm[IkDefaults.IMU_WAIST] = estDriftDpm[IkDefaults.IMU_HIP]
 				}
 				clearAllTransientSignalsLocked()
-				resetFenceLocked()
 				if (prevSeated != seatedPosture || latestTelemetry.enabled != enabled) {
 					publishTelemetryLocked()
 				}
@@ -1120,9 +1154,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 							if (blk5AdmittedCount[k] >= minBlk && recentStatic && motionOk) {
 								val dThetaPredDeg = (rShrunk / 60.0) * dt
 								thetaPredDeg[k] += dThetaPredDeg
-								val deltaApplied = -dThetaPredDeg
-								outDeltaAppliedDeg[k] = deltaApplied
-								appliedSeatedDeg[k] += deltaApplied
+								outDeltaAppliedDeg[k] = -dThetaPredDeg
 							}
 						}
 					}
@@ -1132,7 +1164,15 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			}
 
 			if (seatedPosture) {
-				stepTorsoFenceLocked(dt, hasWaist, freshMask, adjYawDeg, adjUpY, curAppliedYawDeg, outDeltaAppliedDeg, effOpticalMask)
+				// Save the causal chip prediction before consulting displayed torso yaw.
+				if (outOnlineDeltaDeg7 != null) {
+					outDeltaAppliedDeg.copyInto(outOnlineDeltaDeg7, endIndex = 7)
+					if (!hasWaist) outOnlineDeltaDeg7[IkDefaults.IMU_WAIST] = outOnlineDeltaDeg7[IkDefaults.IMU_HIP]
+				}
+				if (torsoSafetyFenceEnabled && hasWaist) {
+					limitTorsoPredictionLocked(adjYawDeg, adjUpY, curAppliedYawDeg, outDeltaAppliedDeg)
+				}
+				for (k in 0 until NUM_IMUS) appliedSeatedDeg[k] += outDeltaAppliedDeg[k]
 			}
 			if (!hasWaist) {
 				slotFreshThisTick[IkDefaults.IMU_WAIST] = slotFreshThisTick[IkDefaults.IMU_HIP]
@@ -1268,7 +1308,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				estDriftDpm[k] = if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) evalShrinkageLocked(k, latestGPcb[k]) else 0.0
 			}
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1285,7 +1324,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				estDriftDpm[k] = if (!isOpticalSlot(k, opticalSlotMaskBits) && hasValidGpcb[k]) evalShrinkageLocked(k, latestGPcb[k]) else 0.0
 			}
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1319,6 +1357,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		clearBin(k)
 		stftWriteIdx[k] = 0
 		stftCount[k] = 0
+		stftConsecInvalid[k] = 0
+		stftLastValidWyDpm[k] = 0.0
+		hasStftLastValidWy[k] = false
 		resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 	}
 
@@ -1327,7 +1368,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		if (slot !in 0 until NUM_IMUS) return
 		synchronized(stateLock) {
 			resetBiasLocked(slot)
-			if (slot < 3) resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1338,7 +1378,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			seatedActiveState = false
 			for (k in 0 until NUM_IMUS) resetBiasLocked(k)
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1350,7 +1389,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		if (paused) {
 			synchronized(stateLock) {
 				clearAllTransientSignalsLocked()
-				resetFenceLocked()
 				publishTelemetryLocked()
 			}
 		} else {
@@ -1372,7 +1410,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 				}
 			}
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1381,7 +1418,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		pausedForTracking = false
 		synchronized(stateLock) {
 			clearAllTransientSignalsLocked()
-			resetFenceLocked()
 			publishTelemetryLocked()
 		}
 	}
@@ -1406,18 +1442,20 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 
 	private fun publishTelemetryLocked() {
 		val writeIdx = telemetryWriteIdx
-		val dst = telemetrySlots[writeIdx]
+		val views = telemetrySlots[writeIdx]
 		telemetryWriteIdx = writeIdx xor 1
 		val en = enabled
 		val activePosture = en && !pausedForTracking && !pausedForCalibration && seatedActiveState
-		val activeCnt = fillTelemetryArraysLocked(dst, activePosture)
-		latestTelemetry = if (dst.enabled == en && dst.seatedPostureActive == activePosture && dst.activeSeatedCount == activeCnt) {
-			dst
-		} else {
-			dst.copy(enabled = en, seatedPostureActive = activePosture, activeSeatedCount = activeCnt).also {
-				telemetrySlots[writeIdx] = it
-			}
-		}
+		val activeCnt = fillTelemetryArraysLocked(views[1], activePosture)
+		latestTelemetry = views[
+			if (activePosture) {
+				2 + activeCnt
+			} else if (en) {
+				1
+			} else {
+				0
+			},
+		]
 	}
 
 	@JvmOverloads

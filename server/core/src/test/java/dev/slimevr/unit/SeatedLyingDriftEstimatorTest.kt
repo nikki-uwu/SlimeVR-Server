@@ -1281,7 +1281,12 @@ class SeatedLyingDriftEstimatorTest {
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
 	}
 
-	/** Tier 1, one core, <128 MiB. Repeated receipts and true time gaps cannot certify quiet. */
+	/**
+	 * Invariant: A repeated chest receipt across a delayed (> 40 ms) tick is never credited as fresh,
+	 * a sustained repeated-receipt outage (> BLK_MAX_GAP_BINS) cannot certify quiet or preserve STFT,
+	 * and a true pose clock break (> MAX_STEP_DT_S) resets partial blocks cleanly.
+	 * Tier 1 (pure data/logic, parallel-safe, <= 1 core, < 128 MiB RAM).
+	 */
 	@Test
 	fun lateRepeatedChestPacketAndPoseClockBreakDoNotBridgeMissingMotion() {
 		val (skel, trackers) = makeFullSkeleton()
@@ -1302,10 +1307,18 @@ class SeatedLyingDriftEstimatorTest {
 				bus.updateFromSkeleton(skel, now)
 				heading.ingestPreHeadingFromSkeleton(skel, now, bus, posture)
 			}
-			repeat(126) { tick(40) }
+			repeat(113) { tick(40) }
+			assertEquals(111, est.debugBlkFreshCount(0))
+			assertEquals(111, est.debugBlkFreshCount(2))
+			// Single delayed 41 ms tick with repeated CHEST receipt (still <= 50 ms bus limit) must NOT credit CHEST fresh.
 			tick(41, holdChest = true)
+			assertEquals(112, est.debugBlkFreshCount(0))
+			assertEquals(111, est.debugBlkFreshCount(2))
+			// Extend repeated-receipt outage past BLK_MAX_GAP_BINS (14 bins > 12) to complete the 125-bin block.
+			repeat(13) { tick(41, holdChest = true) }
 			assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
 			assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
+			assertEquals(0, est.debugStftCount(2))
 			repeat(124) { tick(40) }
 			tick(300)
 			repeat(3) { tick(40) }
@@ -1889,11 +1902,11 @@ class SeatedLyingDriftEstimatorTest {
 			assertEquals(0.0, est.getTelemetry().appliedSeatedDeg[2], 0.0)
 		}
 
-		// 12c. Reclined sitting (R_hp_y = 0.42 > 0.35, R_ch_y = 0.65 > 0.50) with +40 deg runaway chest drift > 20 s
+		// 12c. A fast reclined twist and sustained hold do not establish drift.
 		run {
 			val est = SeatedLyingDriftEstimator()
 			val buf = StepBuffers()
-			// Arm fence with initial <= 25 deg spread (0 deg), then ramp fast (>18 dpm) to +40 deg so blk5 rejects and only fence acts
+			// Turn 40 degrees in two seconds.
 			for (i in 0 until 50) {
 				val yawRamp = (i / 49.0) * 40.0
 				buf.setAllQuat(Quaternion.IDENTITY)
@@ -1918,11 +1931,9 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
+				assertEquals(0.0, buf.deltaApplied[2], 0.0, "Correction during turn at tick $i")
 			}
 
-			// Hold +40 deg sustained mismatch: must stay 0 before 20 s hold, then engage at <= 0.25 deg/s
-			var engaged = false
-			var totalHoldS = 0.0
 			for (i in 0 until (50 * 25)) {
 				buf.setAllQuat(Quaternion.IDENTITY)
 				buf.setSlotQuat(IkDefaults.IMU_CHEST, yawQuat(40.0))
@@ -1946,19 +1957,9 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
-				totalHoldS += dt
-				val d = buf.deltaApplied[2]
-				if (totalHoldS < 18.0) {
-					assertEquals(0.0, d, 0.0, "Fence engaged prematurely at $totalHoldS s")
-				} else if (d < 0.0) {
-					engaged = true
-					val rateDps = abs(d) / dt
-					assertTrue(rateDps <= 0.25 + 1e-9, "Fence slew rate $rateDps deg/s exceeded 0.25 deg/s")
-				}
-				buf.curApplied[2] = IkMath.wrapDeg(buf.curApplied[2] + d)
+				assertEquals(0.0, buf.deltaApplied[2], 0.0, "Correction during hold at tick $i")
 			}
-			assertTrue(engaged, "Expected reclined +40 deg chest fence to engage after 20 s hold")
-			assertTrue(buf.curApplied[2] < -4.0, "Expected fence to pull +40 deg mismatch down (curApplied=${buf.curApplied[2]})")
+			assertEquals(0.0, est.getTelemetry().appliedSeatedDeg[2], 0.0)
 		}
 	}
 
@@ -2929,6 +2930,588 @@ class SeatedLyingDriftEstimatorTest {
 		assertTrue(
 			telResumed.appliedSeatedDeg[arm] < -0.4,
 			"Seated arm compensation must resume after a new quiet blk5 block admits (got ${telResumed.appliedSeatedDeg[arm]})",
+		)
+	}
+
+	/**
+	 * Invariant: Pure-Y zero-mean cancelling twists (38.1 deg/s peak) and sparse single-bin
+	 * (subCnt = 1) 20 deg/s pulses inside a 0.20 s sub-block must be rejected by the support-matched
+	 * wySubRmsDps < 0.90 deg/s guard with 0 admitted blocks and 0.00 deg false heading movement,
+	 * while the exact same 4-bin wireless hole under quiet +4.5 dpm drift still admits and corrects.
+	 * Tier 1 (pure data/logic, parallel-safe, zero shared mutable state, <= 1 core, < 128 MiB RAM).
+	 */
+	@Test
+	fun testPureYCancellingTwistAndSparsePulseGuard() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val chest = IkDefaults.IMU_CHEST
+
+		// (a) 38.1 deg/s peak zero-mean pure-Y cancelling twist (0.4 Hz, wx = wz = 0, acc = 0) over 120 s.
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			val freqHz = 0.4
+			val ampDeg = 38.1 / (2.0 * PI * freqHz)
+			var maxAbsApplied = 0.0
+			for (i in 0..(120 * 25)) {
+				val t = i * dt
+				val yaw = ampDeg * sin(2.0 * PI * freqHz * t)
+				buf.setAllQuat(yawQuat(yaw))
+				buf.accNorm.fill(0.0)
+				buf.fresh.fill(true)
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+				}
+				maxAbsApplied = maxOf(maxAbsApplied, abs(buf.curApplied[chest]))
+			}
+			val tel = est.getTelemetry()
+			assertEquals(0L, tel.blk5AdmittedCount[chest], "38.1 dps pure-Y cancelling twist must admit 0 blocks")
+			assertEquals(0.0, tel.appliedSeatedDeg[chest], 0.0, "38.1 dps pure-Y cancelling twist must apply 0.0 deg")
+			assertEquals(0.0, maxAbsApplied, 0.0, "Integrated output heading must remain 0.0 deg across full episode")
+		}
+
+		// (b) Sparse subCnt = 1 20 deg/s 40 ms pulse flanked by 4 missing bins (121/125 >= 107 fill).
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			var maxAbsApplied = 0.0
+			// Seed tick at t = 0
+			buf.setAllQuat(yawQuat(0.0))
+			buf.accNorm.fill(0.01)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+			for (blk in 0 until 24) {
+				for (b in 0 until SeatedLyingDriftEstimator.BLK_SAMPLES) {
+					val pulseBin = (b == 50)
+					val dropBin = (b in 51..53)
+					val chestYaw = if (pulseBin) 20.0 * dt else 0.0
+					buf.setAllQuat(yawQuat(0.0))
+					buf.setSlotQuat(chest, yawQuat(chestYaw))
+					buf.accNorm.fill(0.01)
+					buf.fresh.fill(true)
+					buf.fresh[chest] = !dropBin
+					est.stepTick(
+						dtS = dt,
+						seatedPosture = true,
+						hasWaist = true,
+						hasLeftArm = true,
+						hasRightArm = true,
+						rawQx = buf.rawQx,
+						rawQy = buf.rawQy,
+						rawQz = buf.rawQz,
+						rawQw = buf.rawQw,
+						accNormMps2 = buf.accNorm,
+						freshMask = buf.fresh,
+						adjYawDeg = buf.adjYawDeg,
+						adjUpY = buf.adjUpY,
+						curAppliedYawDeg = buf.curApplied,
+						outDeltaAppliedDeg = buf.deltaApplied,
+					)
+					for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+						buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+					}
+					maxAbsApplied = maxOf(maxAbsApplied, abs(buf.curApplied[chest]))
+				}
+			}
+			val tel = est.getTelemetry()
+			assertEquals(0L, tel.blk5AdmittedCount[chest], "Sparse subCnt=1 20 deg/s pulse must admit 0 blocks")
+			assertEquals(0.0, tel.appliedSeatedDeg[chest], 0.0, "Sparse subCnt=1 20 deg/s pulse must apply 0.0 deg")
+			assertEquals(0.0, maxAbsApplied, 0.0, "Integrated heading must remain 0.0 deg on sparse pulse trajectory")
+		}
+
+		// (c) Positive control: exact same 4-bin drop hole under quiet +4.5 dpm drift admits and corrects.
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			var yaw = 0.0
+			buf.setAllQuat(yawQuat(0.0))
+			buf.accNorm.fill(0.01)
+			buf.fresh.fill(true)
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = true,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+			for (blk in 0 until 24) {
+				for (b in 0 until SeatedLyingDriftEstimator.BLK_SAMPLES) {
+					yaw += (4.5 / 60.0) * dt
+					val dropBin = (b in 51..53)
+					buf.setAllQuat(yawQuat(yaw))
+					buf.accNorm.fill(0.01)
+					buf.fresh.fill(true)
+					buf.fresh[chest] = !dropBin
+					est.stepTick(
+						dtS = dt,
+						seatedPosture = true,
+						hasWaist = true,
+						hasLeftArm = true,
+						hasRightArm = true,
+						rawQx = buf.rawQx,
+						rawQy = buf.rawQy,
+						rawQz = buf.rawQz,
+						rawQw = buf.rawQw,
+						accNormMps2 = buf.accNorm,
+						freshMask = buf.fresh,
+						adjYawDeg = buf.adjYawDeg,
+						adjUpY = buf.adjUpY,
+						curAppliedYawDeg = buf.curApplied,
+						outDeltaAppliedDeg = buf.deltaApplied,
+					)
+					for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+						buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+					}
+				}
+			}
+			val tel = est.getTelemetry()
+			assertEquals(24L, tel.blk5AdmittedCount[chest], "Quiet +4.5 dpm with 121/125 fill must admit all 24 blocks")
+			assertTrue(
+				buf.curApplied[chest] < -4.0,
+				"Integrated chest heading must track +4.5 dpm drift despite 4-bin drop hole (got ${buf.curApplied[chest]})",
+			)
+		}
+	}
+
+	/**
+	 * Invariant: 50-90 Hz wireless streams with BNO085-like short packet drops (<= 12 bins, >= 107/125 fill)
+	 * must admit blocks and track true drift, preserve the STFT slow-turn veto via ZOH hold, wipe STFT and
+	 * reject blocks on real > 0.48 s (> 12 bin) holes, and fall back to WAIST/CHEST when physical HIP drops.
+	 * Tier 1 (pure data/logic, parallel-safe, zero shared mutable state, <= 1 core, < 128 MiB RAM).
+	 */
+	@Test
+	fun testWirelessDropsStftZohAndHipFallbackTrajectories() {
+		val chest = IkDefaults.IMU_CHEST
+		val hip = IkDefaults.IMU_HIP
+		val waist = IkDefaults.IMU_WAIST
+
+		// (a) 50 Hz and 90 Hz cadences with periodic short drops track genuine +5.0 dpm drift cleanly.
+		for (hz in doubleArrayOf(50.0, 90.0)) {
+			val est = SeatedLyingDriftEstimator()
+			val buf = StepBuffers()
+			val dt = 1.0 / hz
+			val totalSteps = (120.0 * hz).toInt()
+			val dropPeriod = (2.0 * hz).toInt()
+			var yaw = 0.0
+			for (i in 0 until totalSteps) {
+				yaw += (5.0 / 60.0) * dt
+				buf.setAllQuat(yawQuat(yaw))
+				buf.accNorm.fill(0.02)
+				buf.fresh.fill(true)
+				val phaseInPeriod = i % dropPeriod
+				if (phaseInPeriod == 0 || phaseInPeriod == 1) {
+					buf.fresh[chest] = false
+					buf.fresh[hip] = false
+				}
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+				}
+			}
+			val tel = est.getTelemetry()
+			assertTrue(
+				tel.blk5AdmittedCount[chest] >= 18L,
+				"Expected >= 18 admitted blocks at $hz Hz with short drops, got ${tel.blk5AdmittedCount[chest]}",
+			)
+			assertTrue(
+				buf.curApplied[chest] < -4.5,
+				"Expected integrated chest compensation < -4.5 deg at $hz Hz, got ${buf.curApplied[chest]}",
+			)
+		}
+
+		// (b) Slow turn under periodic 1-tick wireless drops every 4 s preserves STFT ZOH veto.
+		run {
+			val est = SeatedLyingDriftEstimator()
+			val buf = StepBuffers()
+			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+			val preS = 30.0
+			val turnS = 120.0
+			val postS = 30.0
+			val nSteps = ((preS + turnS + postS) / dt).toInt()
+			for (i in 0 until nSteps) {
+				val t = i * dt
+				val u = ((t - preS) / turnS).coerceIn(0.0, 1.0)
+				val s = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+				val turnYawDeg = 30.0 * s
+				val wBreath = 2.0 * PI * 0.25 * t
+				val qPose = eulerQuatDeg(
+					pitchDeg = 0.40 * sin(wBreath),
+					yawDeg = turnYawDeg + 0.12 * sin(wBreath),
+					rollDeg = 0.30 * cos(wBreath),
+				)
+				buf.setAllQuat(qPose)
+				buf.accNorm.fill(0.01)
+				buf.fresh.fill(true)
+				// Periodic 1-tick drop every 4 s (would have wiped STFT to 0 every 4 s before ZOH hold).
+				if (i > 0 && i % 100 == 0) buf.fresh[chest] = false
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+				}
+			}
+			val tel = est.getTelemetry()
+			assertTrue(
+				tel.stftVetoCount[chest] > 0L,
+				"STFT ZOH hold must preserve slow-turn veto across 4 s wireless drops (vetos=${tel.stftVetoCount[chest]})",
+			)
+			assertTrue(
+				abs(buf.curApplied[chest]) < 4.0,
+				"Integrated false turn pull must stay < 4.0 deg with STFT ZOH veto (got ${buf.curApplied[chest]})",
+			)
+		}
+
+		// (c) Real > 0.48 s (> 12 bins) outage wipes STFT and rejects that block.
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+			var yaw = 0.0
+			for (i in 0..250) {
+				yaw += (4.5 / 60.0) * dt
+				buf.setAllQuat(yawQuat(yaw))
+				buf.accNorm.fill(0.01)
+				buf.fresh.fill(true)
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+			}
+			val blkBeforeHole = est.getTelemetry().blk5AdmittedCount[chest]
+			assertEquals(250, est.debugStftCount(chest), "STFT must accumulate 250 samples over 10 s")
+			// Drop 15 contiguous ticks (0.60 s > 0.48 s) -> STFT must wipe on bin 13 and block must not admit.
+			for (i in 0 until 15) {
+				yaw += (4.5 / 60.0) * dt
+				buf.setAllQuat(yawQuat(yaw))
+				buf.accNorm.fill(0.01)
+				buf.fresh.fill(true)
+				buf.fresh[chest] = false
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+			}
+			assertEquals(0, est.debugStftCount(chest), "Contiguous > 0.48 s hole must wipe STFT buffer")
+			for (i in 0 until (SeatedLyingDriftEstimator.BLK_SAMPLES - 15)) {
+				yaw += (4.5 / 60.0) * dt
+				buf.setAllQuat(yawQuat(yaw))
+				buf.accNorm.fill(0.01)
+				buf.fresh.fill(true)
+				est.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = buf.rawQx,
+					rawQy = buf.rawQy,
+					rawQz = buf.rawQz,
+					rawQw = buf.rawQw,
+					accNormMps2 = buf.accNorm,
+					freshMask = buf.fresh,
+					adjYawDeg = buf.adjYawDeg,
+					adjUpY = buf.adjUpY,
+					curAppliedYawDeg = buf.curApplied,
+					outDeltaAppliedDeg = buf.deltaApplied,
+				)
+			}
+			assertEquals(
+				blkBeforeHole,
+				est.getTelemetry().blk5AdmittedCount[chest],
+				"Block with > 12 contiguous invalid bins must NOT admit",
+			)
+		}
+
+		// (d) Physical HIP accel dropout/quarantine falls back to quiet WAIST/CHEST, and still vetoes when fallback walks.
+		run {
+			val estQuiet = SeatedLyingDriftEstimator()
+			val estWalk = SeatedLyingDriftEstimator()
+			val bQuiet = StepBuffers()
+			val bWalk = StepBuffers()
+			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+			var yaw = 0.0
+			for (i in 0..(120 * 25)) {
+				yaw += (5.0 / 60.0) * dt
+				bQuiet.setAllQuat(yawQuat(yaw))
+				bQuiet.accNorm.fill(0.02)
+				bQuiet.accNorm[hip] = Double.NaN // physical (non-optical) HIP accel unavailable/quarantined
+				bQuiet.fresh.fill(true)
+				estQuiet.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = bQuiet.rawQx,
+					rawQy = bQuiet.rawQy,
+					rawQz = bQuiet.rawQz,
+					rawQw = bQuiet.rawQw,
+					accNormMps2 = bQuiet.accNorm,
+					freshMask = bQuiet.fresh,
+					adjYawDeg = bQuiet.adjYawDeg,
+					adjUpY = bQuiet.adjUpY,
+					curAppliedYawDeg = bQuiet.curApplied,
+					outDeltaAppliedDeg = bQuiet.deltaApplied,
+				)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					bQuiet.curApplied[k] = IkMath.wrapDeg(bQuiet.curApplied[k] + bQuiet.deltaApplied[k])
+				}
+
+				bWalk.setAllQuat(yawQuat(yaw))
+				bWalk.accNorm.fill(0.02)
+				bWalk.accNorm[hip] = Double.NaN
+				bWalk.accNorm[waist] = 1.20 // walking acceleration on fallback WAIST
+				bWalk.fresh.fill(true)
+				estWalk.stepTick(
+					dtS = dt,
+					seatedPosture = true,
+					hasWaist = true,
+					hasLeftArm = true,
+					hasRightArm = true,
+					rawQx = bWalk.rawQx,
+					rawQy = bWalk.rawQy,
+					rawQz = bWalk.rawQz,
+					rawQw = bWalk.rawQw,
+					accNormMps2 = bWalk.accNorm,
+					freshMask = bWalk.fresh,
+					adjYawDeg = bWalk.adjYawDeg,
+					adjUpY = bWalk.adjUpY,
+					curAppliedYawDeg = bWalk.curApplied,
+					outDeltaAppliedDeg = bWalk.deltaApplied,
+				)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					bWalk.curApplied[k] = IkMath.wrapDeg(bWalk.curApplied[k] + bWalk.deltaApplied[k])
+				}
+			}
+			val telQuiet = estQuiet.getTelemetry()
+			assertTrue(
+				telQuiet.blk5AdmittedCount[chest] >= 20L,
+				"Quiet WAIST/CHEST fallback must allow CHEST admission when physical HIP accel is unavailable",
+			)
+			assertTrue(
+				bQuiet.curApplied[chest] < -4.5,
+				"Quiet fallback must track +5.0 dpm CHEST drift (got ${bQuiet.curApplied[chest]})",
+			)
+			val telWalk = estWalk.getTelemetry()
+			assertEquals(
+				0L,
+				telWalk.blk5AdmittedCount[chest],
+				"Walking accel on fallback WAIST must still veto CHEST admission",
+			)
+			assertEquals(0.0, bWalk.curApplied[chest], 0.0, "Vetoed fallback trajectory must apply 0.0 deg")
+		}
+	}
+
+	/**
+	 * Invariant: Precomputed telemetry header views must incur strictly 0 B heap allocations across
+	 * warmed enabled/disabled, seated/standing, and active-slot-count (0..9) state transitions.
+	 * Tier 1 (pure data/logic, parallel-safe, zero shared mutable state, <= 1 core, < 128 MiB RAM).
+	 */
+	@Test
+	fun testZeroTelemetryTransitionAllocations() {
+		val tmx = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+		assumeTrue(tmx != null && tmx.isThreadAllocatedMemorySupported, "ThreadMXBean allocation tracking not supported on this JVM")
+		if (!tmx!!.isThreadAllocatedMemoryEnabled) {
+			tmx.isThreadAllocatedMemoryEnabled = true
+		}
+
+		val est = SeatedLyingDriftEstimator()
+		val buf = StepBuffers()
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		var driftDeg = 0.0
+		val dYawPerTick = (5.0 / 60.0) * dt
+
+		fun runStep(seated: Boolean, freshCount: Int) {
+			driftDeg += dYawPerTick
+			val h = 0.5 * driftDeg * DEG_TO_RAD
+			val qy = sin(h)
+			val qw = cos(h)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				buf.rawQx[k] = 0.0
+				buf.rawQy[k] = qy
+				buf.rawQz[k] = 0.0
+				buf.rawQw[k] = qw
+				buf.adjYawDeg[k] = driftDeg
+				buf.adjUpY[k] = 1.0
+				buf.accNorm[k] = 0.0
+				buf.fresh[k] = k < freshCount
+			}
+			est.stepTick(
+				dtS = dt,
+				seatedPosture = seated,
+				hasWaist = true,
+				hasLeftArm = true,
+				hasRightArm = true,
+				rawQx = buf.rawQx,
+				rawQy = buf.rawQy,
+				rawQz = buf.rawQz,
+				rawQw = buf.rawQw,
+				accNormMps2 = buf.accNorm,
+				freshMask = buf.fresh,
+				adjYawDeg = buf.adjYawDeg,
+				adjUpY = buf.adjUpY,
+				curAppliedYawDeg = buf.curApplied,
+				outDeltaAppliedDeg = buf.deltaApplied,
+			)
+		}
+
+		// Warm up RLS state, telemetry views, and JIT across all transition branches.
+		for (i in 0 until 2000) runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+		for (c in 0 until 5) {
+			runStep(seated = false, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			runStep(seated = true, freshCount = 3)
+			runStep(seated = true, freshCount = 0)
+			est.enabled = false
+			runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			est.enabled = true
+			runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+		}
+
+		var seenDisabled = false
+		var seenIdle = false
+		var seenActiveZero = false
+		var seenActivePartial = false
+		var seenActiveFull = false
+
+		val tid = Thread.currentThread().id
+		val allocBefore = tmx.getThreadAllocatedBytes(tid)
+		for (c in 0 until 40) {
+			runStep(seated = false, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			val tIdle = est.latestTelemetry
+			if (tIdle.enabled && !tIdle.seatedPostureActive && tIdle.activeSeatedCount == 0) seenIdle = true
+
+			runStep(seated = true, freshCount = 0)
+			val tZero = est.latestTelemetry
+			if (tZero.enabled && tZero.seatedPostureActive && tZero.activeSeatedCount == 0) seenActiveZero = true
+
+			runStep(seated = false, freshCount = 3)
+			runStep(seated = true, freshCount = 3)
+			val tPart = est.latestTelemetry
+			if (tPart.enabled && tPart.seatedPostureActive && tPart.activeSeatedCount in 1..4) seenActivePartial = true
+
+			runStep(seated = false, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			val tFull = est.latestTelemetry
+			if (tFull.enabled && tFull.seatedPostureActive && tFull.activeSeatedCount >= 5) seenActiveFull = true
+
+			est.enabled = false
+			runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+			val tDis = est.latestTelemetry
+			if (!tDis.enabled && !tDis.seatedPostureActive && tDis.activeSeatedCount == 0) seenDisabled = true
+
+			est.enabled = true
+			runStep(seated = true, freshCount = SeatedLyingDriftEstimator.NUM_IMUS)
+		}
+		val allocAfter = tmx.getThreadAllocatedBytes(tid)
+		val bytesAllocated = allocAfter - allocBefore
+		assertTrue(seenDisabled, "Expected disabled telemetry transition")
+		assertTrue(seenIdle, "Expected enabled idle telemetry transition")
+		assertTrue(seenActiveZero, "Expected seated activeCount == 0 telemetry transition")
+		assertTrue(seenActivePartial, "Expected seated partial activeCount telemetry transition")
+		assertTrue(seenActiveFull, "Expected seated full activeCount telemetry transition")
+		assertEquals(
+			0L,
+			bytesAllocated,
+			"Expected 0 bytes allocated across 40 telemetry state/count transitions, got $bytesAllocated bytes",
 		)
 	}
 }
