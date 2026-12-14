@@ -92,10 +92,21 @@ class HeadingActuator @JvmOverloads constructor(
 			return boundedStep(hold, error, IkDefaults.MHE_GAIN * dt, speed * dt)
 		}
 
-		private fun projectedYaw(matrix: DoubleArray, offset: Int): Double {
+		internal fun projectedYaw(matrix: DoubleArray, offset: Int, allowZenithFallback: Boolean = true): Double {
 			val x = matrix[offset + 2]
 			val z = matrix[offset + 8]
-			return if (x * x + z * z >= 0.03) atan2(x, z) * RAD_TO_DEG else Double.NaN
+			val upY = matrix[offset + 4]
+			if (x.isFinite() && z.isFinite() && upY.isFinite() && upY >= 0.0 && x * x + z * z >= 0.03) {
+				return atan2(x, z) * RAD_TO_DEG
+			}
+			if (!allowZenithFallback) return Double.NaN
+			val s = x - matrix[offset + 6]
+			val c = matrix[offset + 0] + z
+			return if (s.isFinite() && c.isFinite() && s * s + c * c >= 1e-4) {
+				atan2(s, c) * RAD_TO_DEG
+			} else {
+				Double.NaN
+			}
 		}
 	}
 
@@ -584,7 +595,7 @@ class HeadingActuator @JvmOverloads constructor(
 		cacheAngles()
 	}
 
-	private fun glance(previous: Double, chest: Double, dt: Double): Double = if (!relativeGaze.isFinite() || abs(wrapDeg(relativeGaze - chest)) > GAZE_THRESH_DEG) {
+	private fun glance(previous: Double, chest: Double, dt: Double): Double = if (!relativeGaze.isFinite() || !chest.isFinite() || abs(wrapDeg(relativeGaze - chest)) > GAZE_THRESH_DEG) {
 		GAZE_DEBOUNCE_S
 	} else {
 		max(0.0, previous - dt)
@@ -656,7 +667,8 @@ class HeadingActuator @JvmOverloads constructor(
 		if (!strapEstimator.hasCleanReset) return
 		if (worn) {
 			lastStandingY = posture.yStandM
-			relativeGaze = projectedYaw(bus.rHmd, 0) - projectedYaw(bus.rAdjLatest, 18)
+			val lyingGazeFallback = bus.rAdjLatest[22] < 0.55
+			relativeGaze = projectedYaw(bus.rHmd, 0, lyingGazeFallback) - projectedYaw(bus.rAdjLatest, 18, lyingGazeFallback)
 			upright = posture.uprightAhr
 			val valid = bus.svfUsableSlotMask and optical.inv()
 			fast.sample(nowNs, bus, posture, strapEstimator, valid)

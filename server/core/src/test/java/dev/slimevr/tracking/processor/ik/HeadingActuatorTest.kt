@@ -1592,4 +1592,148 @@ class HeadingActuatorTest {
 			invalidChestRig.shutdown()
 		}
 	}
+
+	/**
+	 * Invariant (Item A): HeadingActuator.projectedYaw() uses exact Frobenius vertical-yaw
+	 * (finite across upright, supine, supine chin-up, prone, and left/right side lying; NaN on
+	 * zeroed/disconnected or 180-deg inverted matrices), and end-to-end isSidewaysGaze() /
+	 * displayGlance stay false when straight (including drift-matched supine psiBg=+24 deg)
+	 * and true on +30 deg turns or NaN/disconnected/inverted matrices.
+	 * Tier: Tier 1 (parallel-safe, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 128 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun testProjectedYawAndDisplayGlanceAcrossAllOrientations() {
+		fun rotX(deg: Double): DoubleArray {
+			val r = deg * IkDefaults.DEG_TO_RAD
+			val c = cos(r)
+			val s = sin(r)
+			return doubleArrayOf(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
+		}
+
+		fun rotZ(deg: Double): DoubleArray {
+			val r = deg * IkDefaults.DEG_TO_RAD
+			val c = cos(r)
+			val s = sin(r)
+			return doubleArrayOf(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+		}
+
+		fun mul(a: DoubleArray, b: DoubleArray): DoubleArray {
+			val out = DoubleArray(9)
+			IkMath.mat3Mul(a, 0, b, 0, out, 0)
+			return out
+		}
+
+		fun yawOf(yawDeg: Double, pitchXDeg: Double = 0.0, rollZDeg: Double = 0.0): DoubleArray {
+			val ry = DoubleArray(9)
+			IkMath.rotYMat3(yawDeg * IkDefaults.DEG_TO_RAD, ry, 0)
+			var m = ry
+			if (pitchXDeg != 0.0) m = mul(m, rotX(pitchXDeg))
+			if (rollZDeg != 0.0) m = mul(m, rotZ(rollZDeg))
+			return m
+		}
+
+		// Direct unit assertions on HeadingActuator.projectedYaw().
+		assertEquals(0.0, HeadingActuator.projectedYaw(yawOf(0.0), 0), 1e-9)
+		assertEquals(30.0, HeadingActuator.projectedYaw(yawOf(30.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, pitchXDeg = 35.0, rollZDeg = 30.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, pitchXDeg = 90.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, pitchXDeg = 110.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, pitchXDeg = -90.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, rollZDeg = 90.0), 0), 1e-9)
+		assertEquals(40.0, HeadingActuator.projectedYaw(yawOf(40.0, rollZDeg = -90.0), 0), 1e-9)
+		assertTrue(HeadingActuator.projectedYaw(DoubleArray(9), 0).isNaN(), "Zeroed matrix must yield NaN")
+		assertTrue(HeadingActuator.projectedYaw(rotX(180.0), 0).isNaN(), "180 deg headstand must yield NaN")
+
+		// End-to-end isSidewaysGaze() and displayGlance verification across all orientations.
+		val displayGlanceField = HeadingActuator::class.java.getDeclaredField("displayGlance").apply { isAccessible = true }
+		val lastDataTickField = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
+		val rig = ActuatorRig(hasWaist = true, hasArms = false, attachBg = true)
+		try {
+			rig.seedConvergedStraps()
+
+			fun runOrientationCase(
+				hmdR: DoubleArray,
+				chestR: DoubleArray?,
+				psiBgChestDeg: Double = Double.NaN,
+			): Pair<Boolean, Double> {
+				rig.actuator.onFullReset(headingAligned = true)
+				rig.publication = null
+				val qHmd = IkMath.mat3ToQuat(hmdR, 0)
+				val qChest = if (chestR != null) IkMath.mat3ToQuat(chestR, 0) else Quaternion.IDENTITY
+				val chestTracker = rig.bodyTrackers[IkDefaults.IMU_CHEST]!!
+				chestTracker.status = if (chestR != null) TrackerStatus.OK else TrackerStatus.TIMED_OUT
+				if (psiBgChestDeg.isFinite()) {
+					rig.publishSyntheticBg(psiBodyDeg = DoubleArray(7) { psiBgChestDeg })
+				}
+				val dtS = 0.005
+				for (step in 1..120) {
+					rig.timeNs += 5_000_000L
+					val t = (rig.timeNs - 1_000_000_000L) * 1e-9
+					rig.head.position = Vector3(0f, 1.65f, 0f)
+					rig.head.setRotation(qHmd)
+					rig.head.dataTick()
+					lastDataTickField.setLong(rig.head, rig.timeNs)
+					for (s in 0 until 7) {
+						val tr = rig.bodyTrackers[s] ?: continue
+						if (s == IkDefaults.IMU_CHEST && chestR == null) continue
+						tr.setRotation(if (s == IkDefaults.IMU_CHEST) qChest else Quaternion.IDENTITY)
+						tr.setAcceleration(Vector3.NULL)
+						tr.dataTick()
+						lastDataTickField.setLong(tr, rig.timeNs)
+					}
+					rig.bus.updateFromSkeleton(rig.skeleton, rig.timeNs)
+					rig.posture.updateFromSkeleton(rig.skeleton, rig.timeNs, rig.bus, null)
+					rig.otpe.updateFromSkeleton(rig.skeleton, rig.timeNs, rig.bus, rig.posture)
+					rig.actuator.ingestPreHeadingFromSkeleton(rig.skeleton, rig.timeNs, rig.bus, rig.posture)
+					rig.actuator.stepHeading(rig.publication, rig.sessionStartS + t, dtS)
+				}
+				chestTracker.status = TrackerStatus.OK
+				return Pair(rig.actuator.isSidewaysGaze(), displayGlanceField.getDouble(rig.actuator))
+			}
+
+			// Upright straight (0 deg) -> false; upright sideways (+30 deg) -> true.
+			assertFalse(runOrientationCase(yawOf(0.0), yawOf(0.0)).first, "Upright straight must be false")
+			assertTrue(runOrientationCase(yawOf(30.0), yawOf(0.0)).first, "Upright +30 deg must be true")
+
+			// Supine straight (R_y(40)*R_x(+90)) -> false; supine chin-up (+110 deg) -> false.
+			val supineBase = yawOf(40.0, pitchXDeg = 90.0)
+			assertFalse(runOrientationCase(supineBase, supineBase).first, "Supine straight must be false")
+			val supineChinUp = yawOf(40.0, pitchXDeg = 110.0)
+			assertFalse(runOrientationCase(supineChinUp, supineChinUp).first, "Supine chin-up +110 deg must be false")
+
+			// Supine +24 deg drift (raw chest at 40-24=16 deg) + psiBg=+24 deg -> displayGlance == 0.0 (false).
+			val supineDriftedChest = yawOf(16.0, pitchXDeg = 90.0)
+			val supineDrifted = runOrientationCase(supineBase, supineDriftedChest, psiBgChestDeg = 24.0)
+			assertTrue(supineDrifted.first, "Raw online gaze at +24 deg without fast obs must still be true")
+			assertEquals(0.0, supineDrifted.second, 1e-9, "Supine +24 deg drift with psiBg=+24 deg must clear displayGlance")
+
+			// Supine +30 deg neck turn -> true.
+			val supineTurn30 = mul(supineBase, yawOf(30.0))
+			assertTrue(runOrientationCase(supineTurn30, supineBase).first, "Supine +30 deg neck turn must be true")
+
+			// Prone straight -> false; prone +30 deg turn -> true.
+			val proneBase = yawOf(40.0, pitchXDeg = -90.0)
+			assertFalse(runOrientationCase(proneBase, proneBase).first, "Prone straight must be false")
+			assertTrue(runOrientationCase(yawOf(70.0, pitchXDeg = -90.0), proneBase).first, "Prone +30 deg turn must be true")
+
+			// Left-side straight -> false; left-side +30 deg turn -> true.
+			val leftSideBase = yawOf(40.0, rollZDeg = 90.0)
+			assertFalse(runOrientationCase(leftSideBase, leftSideBase).first, "Left-side straight must be false")
+			assertTrue(runOrientationCase(yawOf(70.0, rollZDeg = 90.0), leftSideBase).first, "Left-side +30 deg turn must be true")
+
+			// Right-side straight -> false; right-side +30 deg turn -> true.
+			val rightSideBase = yawOf(40.0, rollZDeg = -90.0)
+			assertFalse(runOrientationCase(rightSideBase, rightSideBase).first, "Right-side straight must be false")
+			assertTrue(runOrientationCase(yawOf(70.0, rollZDeg = -90.0), rightSideBase).first, "Right-side +30 deg turn must be true")
+
+			// Zeroed/disconnected chest matrix -> NaN -> true.
+			assertTrue(runOrientationCase(yawOf(0.0), null).first, "Disconnected/zeroed chest must fail closed to true")
+
+			// Exact 180 deg headstand -> NaN -> true.
+			assertTrue(runOrientationCase(rotX(180.0), rotX(180.0)).first, "180 deg headstand must fail closed to true")
+		} finally {
+			rig.shutdown()
+		}
+	}
 }
