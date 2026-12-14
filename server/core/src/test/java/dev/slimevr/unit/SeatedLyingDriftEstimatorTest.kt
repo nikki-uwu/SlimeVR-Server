@@ -2044,6 +2044,7 @@ class SeatedLyingDriftEstimatorTest {
 		}
 		val allocAfter = tmx.getThreadAllocatedBytes(tid)
 		val bytesAllocated = allocAfter - allocBefore
+		assertEquals(0L, est.debugSlouchVetoCount(IkDefaults.IMU_CHEST), "Steady zero-tilt drift must trigger 0 slouch vetoes")
 		assertEquals(0L, bytesAllocated, "Expected 0 bytes allocated inside 10,000 stepTick calls, got $bytesAllocated bytes")
 	}
 
@@ -3513,5 +3514,223 @@ class SeatedLyingDriftEstimatorTest {
 			bytesAllocated,
 			"Expected 0 bytes allocated across 40 telemetry state/count transitions, got $bytesAllocated bytes",
 		)
+	}
+
+	/**
+	 * Phase 2 closed-loop full-episode tests (Piece 1: 20 s quiet-gated slow-slouch gate):
+	 * - Invariant 1: 20 s quiet-gated slow-slouch gate blocks gradual couch-sink gravity shifts
+	 *   (exact 0.00 deg false yaw drift on pure sink, strong reduction on coupled slump yaw)
+	 *   and recovers cleanly on real drift after settling.
+	 * - Invariant 2: Stand-to-sit transitions and reset/pause/gap boundaries reset slouchRing
+	 *   cleanly with 0 false slouch vetoes on dead-still seated drift (Bug 2C guard).
+	 * Tier 1 (pure data/logic, parallel-safe, zero shared mutable state, <= 1 core, < 128 MiB RAM).
+	 */
+	private fun stepClosedLoopTickD(
+		est: SeatedLyingDriftEstimator,
+		buf: StepBuffers,
+		dt: Double,
+		seatedPosture: Boolean,
+		yawDeg: Double,
+		pitchDeg: Double = 0.0,
+		chestYawDeg: Double = yawDeg,
+		chestPitchDeg: Double = pitchDeg,
+		accAll: Double = 0.0,
+		hipAcc: Double = accAll,
+		chestFresh: Boolean = true,
+	) {
+		val qAll = mulQuatD(axisAngleQuatD(0.0, 1.0, 0.0, yawDeg * DEG_TO_RAD), axisAngleQuatD(1.0, 0.0, 0.0, pitchDeg * DEG_TO_RAD))
+		val qCh = mulQuatD(axisAngleQuatD(0.0, 1.0, 0.0, chestYawDeg * DEG_TO_RAD), axisAngleQuatD(1.0, 0.0, 0.0, chestPitchDeg * DEG_TO_RAD))
+		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+			val q = if (k == IkDefaults.IMU_CHEST) qCh else qAll
+			buf.rawQw[k] = q[0]
+			buf.rawQx[k] = q[1]
+			buf.rawQy[k] = q[2]
+			buf.rawQz[k] = q[3]
+			buf.adjYawDeg[k] = if (k == IkDefaults.IMU_CHEST) chestYawDeg else yawDeg
+			val pRad = (if (k == IkDefaults.IMU_CHEST) chestPitchDeg else pitchDeg) * DEG_TO_RAD
+			buf.adjUpY[k] = cos(pRad)
+			buf.accNorm[k] = if (k == IkDefaults.IMU_HIP) hipAcc else accAll
+			buf.fresh[k] = if (k == IkDefaults.IMU_CHEST) chestFresh else true
+		}
+		est.stepTick(
+			dtS = dt,
+			seatedPosture = seatedPosture,
+			hasWaist = true,
+			hasLeftArm = true,
+			hasRightArm = true,
+			rawQx = buf.rawQx,
+			rawQy = buf.rawQy,
+			rawQz = buf.rawQz,
+			rawQw = buf.rawQw,
+			accNormMps2 = buf.accNorm,
+			freshMask = buf.fresh,
+			adjYawDeg = buf.adjYawDeg,
+			adjUpY = buf.adjUpY,
+			curAppliedYawDeg = buf.curApplied,
+			outDeltaAppliedDeg = buf.deltaApplied,
+		)
+		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+			buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
+		}
+	}
+
+	@Test
+	fun testSlowSlouch20sCouchSinkZeroFalseYawDrift() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val chest = IkDefaults.IMU_CHEST
+
+		// Part A: Pure 40 s couch-sink gravity rotation (0.20 deg/s = 4.0 deg / 20 s) with 0.0 dpm true yaw drift.
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			var maxAbsApplied = 0.0
+			var pitch = 0.0
+			val totalTicks = (15 + 40 + 20) * 25
+			for (i in 0..totalTicks) {
+				val t = i * dt
+				if (t in 15.0..55.0) {
+					pitch = 0.20 * (t - 15.0)
+				} else if (t > 55.0) {
+					pitch = 8.0
+				}
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = true, yawDeg = 0.0, pitchDeg = pitch)
+				maxAbsApplied = max(maxAbsApplied, abs(buf.curApplied[chest]))
+			}
+			val tel = est.getTelemetry()
+			assertTrue(
+				est.debugSlouchVetoCount(chest) >= 5L,
+				"Expected >= 5 slouch vetoes during 40 s couch sink, got ${est.debugSlouchVetoCount(chest)}",
+			)
+			assertEquals(0.0, tel.estDriftDpm[chest], 0.0, "Pure couch sink must estimate 0.0 dpm")
+			assertEquals(0.0, tel.appliedSeatedDeg[chest], 0.0, "Pure couch sink must apply 0.0 deg")
+			assertEquals(0.0, maxAbsApplied, 0.0, "Pure couch sink closed-loop yaw must remain 0.0 deg")
+		}
+
+		// Part B: Coupled slump yaw (+3.4 dpm, inside STFT constant-bias bypass, during 60 s sink) vs un-gated control,
+		// then clean post-settle recovery on real +5.0 dpm drift.
+		run {
+			val estSlouch = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val bufSlouch = StepBuffers()
+			val estCtrl = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val bufCtrl = StepBuffers()
+
+			var yaw = 0.0
+			var pitch = 0.0
+			// 15 s steady quiet seated
+			for (i in 0..(15 * 25)) {
+				stepClosedLoopTickD(estSlouch, bufSlouch, dt, seatedPosture = true, yawDeg = 0.0, pitchDeg = 0.0)
+				stepClosedLoopTickD(estCtrl, bufCtrl, dt, seatedPosture = true, yawDeg = 0.0, pitchDeg = 0.0)
+			}
+			// 60 s gradual couch sink (0.18 deg/s pitch = 3.6 deg / 20 s) coupled with +3.4 dpm false slump yaw
+			for (i in 1..(60 * 25)) {
+				pitch = 0.18 * (i * dt)
+				yaw += (3.4 / 60.0) * dt
+				stepClosedLoopTickD(estSlouch, bufSlouch, dt, seatedPosture = true, yawDeg = yaw, pitchDeg = pitch)
+				stepClosedLoopTickD(estCtrl, bufCtrl, dt, seatedPosture = true, yawDeg = yaw, pitchDeg = 0.0)
+			}
+			val sinkVetoes = estSlouch.debugSlouchVetoCount(chest)
+			val sinkAppliedSlouch = abs(bufSlouch.curApplied[chest])
+			val sinkAppliedCtrl = abs(bufCtrl.curApplied[chest])
+			assertTrue(sinkVetoes >= 8L, "Expected >= 8 slouch vetoes during 60 s coupled slump, got $sinkVetoes")
+			assertTrue(sinkAppliedCtrl > 0.40, "Control without slouch should absorb > 0.40 deg, got $sinkAppliedCtrl")
+			assertTrue(
+				sinkAppliedSlouch < 0.35 * sinkAppliedCtrl,
+				"Slouch gate must strongly reduce false slump yaw (slouch=$sinkAppliedSlouch vs ctrl=$sinkAppliedCtrl)",
+			)
+
+			// 25 s settled at pitch = 10.8 deg (with physical +3.4 dpm drift continuing after posture settles)
+			// so slouch ring clears naturally (~20 s), then 50 s real +5.0 dpm gyro drift at steady pitch = 10.8 deg.
+			for (i in 1..(25 * 25)) {
+				yaw += (3.4 / 60.0) * dt
+				stepClosedLoopTickD(estSlouch, bufSlouch, dt, seatedPosture = true, yawDeg = yaw, pitchDeg = 10.8)
+			}
+			val admittedBeforeRec = estSlouch.getTelemetry().blk5AdmittedCount[chest]
+			val appliedBeforeRec = bufSlouch.curApplied[chest]
+
+			for (i in 1..(50 * 25)) {
+				yaw += (5.0 / 60.0) * dt
+				stepClosedLoopTickD(estSlouch, bufSlouch, dt, seatedPosture = true, yawDeg = yaw, pitchDeg = 10.8)
+			}
+			val telRec = estSlouch.getTelemetry()
+			val deltaRecApplied = bufSlouch.curApplied[chest] - appliedBeforeRec
+			assertTrue(
+				telRec.blk5AdmittedCount[chest] - admittedBeforeRec >= 8L,
+				"Post-settle quiet blocks must resume admission cleanly, got delta=${telRec.blk5AdmittedCount[chest] - admittedBeforeRec}",
+			)
+			assertTrue(
+				telRec.estDriftDpm[chest] > 2.5,
+				"Post-settle real +5.0 dpm drift must be tracked, got ${telRec.estDriftDpm[chest]} dpm",
+			)
+			assertTrue(
+				deltaRecApplied < -1.5,
+				"Closed-loop heading must compensate real post-settle +5.0 dpm drift, got delta=$deltaRecApplied deg",
+			)
+		}
+	}
+
+	@Test
+	fun testStandToSitPostureTransitionNoSlouchRingPoisoning() {
+		val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
+		val chest = IkDefaults.IMU_CHEST
+
+		// Part A: 30 s upright standing -> 6 s sit-down transition -> 25 s dead-still seated (+5.0 dpm persistent gyro bias)
+		run {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			var yaw = 0.0
+
+			// 30 s upright standing (populates slouchRing at pitch = 0 with physical +5.0 dpm gyro bias)
+			for (i in 0..(30 * 25)) {
+				if (i > 0) yaw += (5.0 / 60.0) * dt
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = false, yawDeg = yaw, pitchDeg = 0.0)
+			}
+			// 6 s sit-down transition (45 deg tilt at 7.5 deg/s, dynamic hip accel)
+			for (i in 1..(6 * 25)) {
+				val pitch = 7.5 * (i * dt)
+				yaw += (5.0 / 60.0) * dt
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = false, yawDeg = yaw, pitchDeg = pitch, accAll = 0.8)
+			}
+			val admittedAtSitStart = est.getTelemetry().blk5AdmittedCount[chest]
+			// 25 s dead-still seated with +5.0 dpm true drift
+			for (i in 1..(25 * 25)) {
+				yaw += (5.0 / 60.0) * dt
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = true, yawDeg = yaw, pitchDeg = 45.0)
+			}
+			val tel = est.getTelemetry()
+			assertEquals(0L, est.debugSlouchVetoCount(chest), "Stand-to-sit transition must not poison slouchRing")
+			assertTrue(
+				tel.blk5AdmittedCount[chest] - admittedAtSitStart >= 4L,
+				"Seated blocks must admit immediately without 20-30 s lockout, got ${tel.blk5AdmittedCount[chest] - admittedAtSitStart}",
+			)
+			assertTrue(
+				buf.curApplied[chest] < -0.3,
+				"Closed-loop seated compensation must engage immediately, got ${buf.curApplied[chest]} deg",
+			)
+		}
+
+		// Part B: onYawReset, onClockGap, and pause/unpause clear slouchRing cleanly.
+		for (mode in 0..2) {
+			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
+			val buf = StepBuffers()
+			// Populate slouchRing at pitch = 0 deg over 15 s
+			for (i in 0..(15 * 25)) {
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = true, yawDeg = 0.0, pitchDeg = 0.0)
+			}
+			when (mode) {
+				0 -> est.onYawReset()
+
+				1 -> est.onClockGap(1.0)
+
+				2 -> {
+					est.setPausedForTracking(true)
+					est.setPausedForTracking(false)
+				}
+			}
+			// Immediate quiet 5 s block at +3.5 deg tilt (> 2.0 deg slouch threshold) must NOT veto after reset/gap/pause
+			for (i in 0..(6 * 25)) {
+				stepClosedLoopTickD(est, buf, dt, seatedPosture = true, yawDeg = 0.0, pitchDeg = 3.5)
+			}
+			assertEquals(0L, est.debugSlouchVetoCount(chest), "Lifecycle clear mode=$mode must reset slouchRing")
+		}
 	}
 }

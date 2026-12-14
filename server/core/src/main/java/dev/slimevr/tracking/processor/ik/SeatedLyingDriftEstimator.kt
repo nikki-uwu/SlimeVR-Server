@@ -64,6 +64,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		const val BLK_MAX_ACC_RMS_MPS2 = 0.30
 		const val BLK_MAX_WY_ABS_DPM = 18.0
 
+		const val SLOUCH_RING_CAP = 6
+		const val SLOUCH_MAX_TILT_20S_DEG = 2.0
+		private const val SLOUCH_NOMINAL_SPAN_S = 20.0
+		private const val SLOUCH_MAX_LAG_S = 32.0
+		private const val SLOUCH_MIN_LAG_S = 4.0
+
 		const val STFT_WIN_CAP = 1500
 		const val STFT_MIN_SAMPLES = 500
 		const val STFT_NFFT = 2048
@@ -246,6 +252,16 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	private val blkAccSqSum = DoubleArray(NUM_IMUS)
 	private val blkGsum = DoubleArray(NUM_IMUS * 3)
 
+	// 20 s quiet-gated slow-slouch gravity-shift ring (0 B/tick)
+	private val slouchGx = DoubleArray(NUM_IMUS * SLOUCH_RING_CAP)
+	private val slouchGy = DoubleArray(NUM_IMUS * SLOUCH_RING_CAP)
+	private val slouchGz = DoubleArray(NUM_IMUS * SLOUCH_RING_CAP)
+	private val slouchTimeS = DoubleArray(NUM_IMUS * SLOUCH_RING_CAP)
+	private val slouchValid = BooleanArray(NUM_IMUS * SLOUCH_RING_CAP)
+	private val slouchWriteIdx = IntArray(NUM_IMUS)
+	private val slouchCount = IntArray(NUM_IMUS)
+	private val slouchVetoCount = LongArray(NUM_IMUS)
+
 	// 2048-pt STFT circular buffers & precomputed tables
 	private val stftWyRing = Array(NUM_IMUS) { DoubleArray(STFT_WIN_CAP) }
 	private val stftWriteIdx = IntArray(NUM_IMUS)
@@ -399,6 +415,15 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		}
 	}
 
+	private fun resetSlotSlouchLocked(slot: Int) {
+		val base = slot * SLOUCH_RING_CAP
+		for (i in 0 until SLOUCH_RING_CAP) {
+			slouchValid[base + i] = false
+		}
+		slouchWriteIdx[slot] = 0
+		slouchCount[slot] = 0
+	}
+
 	private fun clearAllTransientSignalsLocked() {
 		resetPartialBlockLocked()
 		stftWriteIdx.fill(0)
@@ -406,6 +431,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		stftConsecInvalid.fill(0)
 		stftLastValidWyDpm.fill(0.0)
 		hasStftLastValidWy.fill(false)
+		for (k in 0 until NUM_IMUS) {
+			resetSlotSlouchLocked(k)
+		}
 	}
 
 	/** A real clock discontinuity ages confidence without integrating the missing motion. */
@@ -871,6 +899,64 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		return false
 	}
 
+	private fun isSlouchVetoedLocked(slot: Int, gbx: Double, gby: Double, gbz: Double): Boolean {
+		val cnt = slouchCount[slot]
+		if (cnt <= 0) return false
+		val base = slot * SLOUCH_RING_CAP
+		val latestPos = (slouchWriteIdx[slot] - 1 + SLOUCH_RING_CAP) % SLOUCH_RING_CAP
+		val latestIdx = base + latestPos
+		if (slouchValid[latestIdx]) {
+			val dtLatest = totalTimeS - slouchTimeS[latestIdx]
+			if (dtLatest > SLOUCH_MAX_LAG_S || dtLatest < 0.0) {
+				resetSlotSlouchLocked(slot)
+				return false
+			}
+			val ox = slouchGx[latestIdx]
+			val oy = slouchGy[latestIdx]
+			val oz = slouchGz[latestIdx]
+			val cx = gby * oz - gbz * oy
+			val cy = gbz * ox - gbx * oz
+			val cz = gbx * oy - gby * ox
+			val latestAngDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), gbx * ox + gby * oy + gbz * oz) * RAD_TO_DEG
+			if (latestAngDeg > BLK_MAX_TILT_EXCURSION_DEG) {
+				resetSlotSlouchLocked(slot)
+				return false
+			}
+		}
+		for (i in 0 until cnt) {
+			val pos = (slouchWriteIdx[slot] - 1 - i + SLOUCH_RING_CAP * 2) % SLOUCH_RING_CAP
+			val idx = base + pos
+			if (!slouchValid[idx]) continue
+			val dtLag = totalTimeS - slouchTimeS[idx]
+			if (dtLag < SLOUCH_MIN_LAG_S || dtLag > SLOUCH_MAX_LAG_S) continue
+			val ox = slouchGx[idx]
+			val oy = slouchGy[idx]
+			val oz = slouchGz[idx]
+			val cx = gby * oz - gbz * oy
+			val cy = gbz * ox - gbx * oz
+			val cz = gbx * oy - gby * ox
+			val angDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), gbx * ox + gby * oy + gbz * oz) * RAD_TO_DEG
+			val maxAllowedDeg = SLOUCH_MAX_TILT_20S_DEG * max(1.0, dtLag / SLOUCH_NOMINAL_SPAN_S)
+			if (angDeg > maxAllowedDeg) {
+				slouchVetoCount[slot]++
+				return true
+			}
+		}
+		return false
+	}
+
+	private fun pushSlouchSlotLocked(slot: Int, gbx: Double, gby: Double, gbz: Double) {
+		val w = slouchWriteIdx[slot]
+		val idx = slot * SLOUCH_RING_CAP + w
+		slouchGx[idx] = gbx
+		slouchGy[idx] = gby
+		slouchGz[idx] = gbz
+		slouchTimeS[idx] = totalTimeS
+		slouchValid[idx] = true
+		slouchWriteIdx[slot] = (w + 1) % SLOUCH_RING_CAP
+		if (slouchCount[slot] < SLOUCH_RING_CAP) slouchCount[slot]++
+	}
+
 	// Five seconds can contain a breath and a half. Independently clipping the
 	// positive and negative remainders against a moving estimate favors the first
 	// sign. If leakage exceeds the noise, give two disjoint blocks one robust
@@ -926,6 +1012,12 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			nFresh >= BLK_MIN_FILL_BINS &&
 			blkMaxConsecInvalid[k] <= BLK_MAX_GAP_BINS
 		var admitted = false
+		var kinematicallyQuiet = false
+		var gbx = 0.0
+		var gby = 0.0
+		var gbz = 0.0
+		var wxzRms = 0.0
+		var wyBlkMean = 0.0
 		if (hipDynamicOk && blockFilled && nG > 0 && validDt > 1e-6) {
 			val gOff = k * 3
 			val gmx = blkGsum[gOff]
@@ -934,9 +1026,9 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			val gNorm = sqrt(gmx * gmx + gmy * gmy + gmz * gmz)
 			if (gNorm > 1e-9) {
 				val invGNorm = 1.0 / gNorm
-				val gbx = gmx * invGNorm
-				val gby = gmy * invGNorm
-				val gbz = gmz * invGNorm
+				gbx = gmx * invGNorm
+				gby = gmy * invGNorm
+				gbz = gmz * invGNorm
 				val bufOff = k * BLK_SAMPLES
 				var maxTiltDeg = 0.0
 				for (i in 0 until nG) {
@@ -950,26 +1042,32 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 					val tiltDeg = atan2(sqrt(cx * cx + cy * cy + cz * cz), gx * gbx + gy * gby + gz * gbz) * RAD_TO_DEG
 					if (tiltDeg > maxTiltDeg) maxTiltDeg = tiltDeg
 				}
-				val wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
+				wxzRms = sqrt(blkWxzSqSum[k] / nFresh)
 				val wySubRmsDps = sqrt(blkSubWySqSumDps2[k] / nFresh)
 				val accRms = sqrt(blkAccSqSum[k] / nFresh)
-				val wyBlkMean = blkWySum[k] / validDt
-				if (maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
+				wyBlkMean = blkWySum[k] / validDt
+				kinematicallyQuiet = maxTiltDeg < BLK_MAX_TILT_EXCURSION_DEG &&
 					wxzRms < BLK_MAX_WXZ_RMS_DPS &&
 					wySubRmsDps < BLK_MAX_WY_RMS_DPS &&
 					accRms < BLK_MAX_ACC_RMS_MPS2 &&
-					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM &&
-					!isStftSlowTurnVetoedLocked(k, wyBlkMean)
-				) {
-					val sigma = SIGMA_BLK_DPM * (1.0 + 0.35 * (wxzRms / 1.5))
-					val wyRms = sqrt(max(0.0, blkWySqSum[k] / nFresh - wyBlkMean * wyBlkMean))
-					accumulateStaticBias(k, gbx, gby, gbz, wyBlkMean, sigma, wyRms)
-					blk5AdmittedCount[k]++
-					lastAdmittedBlk5TimeS[k] = totalTimeS
-					highMotionSinceBlk5S[k] = 0.0
-					admitted = true
-				}
+					abs(wyBlkMean) < BLK_MAX_WY_ABS_DPM
 			}
+		}
+
+		if (kinematicallyQuiet) {
+			val slouchVetoed = isSlouchVetoedLocked(k, gbx, gby, gbz)
+			pushSlouchSlotLocked(k, gbx, gby, gbz)
+			if (!slouchVetoed && !isStftSlowTurnVetoedLocked(k, wyBlkMean)) {
+				val sigma = SIGMA_BLK_DPM * (1.0 + 0.35 * (wxzRms / 1.5))
+				val wyRms = sqrt(max(0.0, blkWySqSum[k] / nFresh - wyBlkMean * wyBlkMean))
+				accumulateStaticBias(k, gbx, gby, gbz, wyBlkMean, sigma, wyRms)
+				blk5AdmittedCount[k]++
+				lastAdmittedBlk5TimeS[k] = totalTimeS
+				highMotionSinceBlk5S[k] = 0.0
+				admitted = true
+			}
+		} else if (!hipDynamicOk || blockFilled) {
+			resetSlotSlouchLocked(k)
 		}
 
 		if (!admitted) pendingWy[k] = Double.NaN
@@ -985,6 +1083,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			learnedAxisCount[IkDefaults.IMU_WAIST] = learnedAxisCount[IkDefaults.IMU_HIP]
 			blk5AdmittedCount[IkDefaults.IMU_WAIST] = blk5AdmittedCount[IkDefaults.IMU_HIP]
 			stftVetoCount[IkDefaults.IMU_WAIST] = stftVetoCount[IkDefaults.IMU_HIP]
+			slouchVetoCount[IkDefaults.IMU_WAIST] = slouchVetoCount[IkDefaults.IMU_HIP]
 			svfAnchorCount[IkDefaults.IMU_WAIST] = svfAnchorCount[IkDefaults.IMU_HIP]
 		}
 	}
@@ -1073,6 +1172,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 						stftConsecInvalid[k] = 0
 						stftLastValidWyDpm[k] = 0.0
 						hasStftLastValidWy[k] = false
+						resetSlotSlouchLocked(k)
 						resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 					}
 					intervalOmegaSupported[k] = false
@@ -1350,6 +1450,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		lastAdmittedBlk5TimeS[k] = Double.NEGATIVE_INFINITY
 		highMotionSinceBlk5S[k] = 0.0
 		stftVetoCount[k] = 0L
+		slouchVetoCount[k] = 0L
 		svfAnchorCount[k] = 0L
 		prevSlotActive[k] = false
 		hasValidGpcb[k] = false
@@ -1360,6 +1461,7 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		stftConsecInvalid[k] = 0
 		stftLastValidWyDpm[k] = 0.0
 		hasStftLastValidWy[k] = false
+		resetSlotSlouchLocked(k)
 		resetSlotBlockAccumulatorsLocked(k, initialBlkSampleIdx(k))
 	}
 
@@ -1495,4 +1597,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 	internal fun debugGridPhase(): Int = synchronized(stateLock) { phase }
 
 	internal fun debugHasTimeOrigin(): Boolean = synchronized(stateLock) { hasTimeOrigin }
+
+	internal fun debugSlouchVetoCount(slot: Int): Long = if (slot !in 0 until NUM_IMUS) 0L else synchronized(stateLock) { slouchVetoCount[slot] }
 }
