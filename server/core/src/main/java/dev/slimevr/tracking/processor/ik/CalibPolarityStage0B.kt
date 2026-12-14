@@ -67,6 +67,59 @@ internal fun UnifiedCalibrationSolver.applyO24ToSlotStreamInPlace(
 		aFull[aOff + 1] = rw3[1].toFloat()
 		aFull[aOff + 2] = rw3[2].toFloat()
 	}
+	val aRaw = proc.aRawU[k]
+	val qRaw = proc.qRawU[k]
+	if (aRaw != null && qRaw != null) {
+		val aRawOk = proc.aFiltOk[k] ?: aOk
+		val n = proc.n
+		for (i in 0 until n) {
+			if (aRawOk != null && !aRawOk[i]) continue
+			val aOff = i * 3
+			IkMath.quatToMat3F(qRaw, i * 4, rTmp, 0)
+			IkMath.mat3MulTransVec(rTmp, 0, aRaw[aOff].toDouble(), aRaw[aOff + 1].toDouble(), aRaw[aOff + 2].toDouble(), v3, 0)
+			IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, oOff, v3[0], v3[1], v3[2], mp3, 0)
+			IkMath.mat3MulVec(rTmp, 0, mp3[0], mp3[1], mp3[2], rw3, 0)
+			aRaw[aOff + 0] = rw3[0].toFloat()
+			aRaw[aOff + 1] = rw3[1].toFloat()
+			aRaw[aOff + 2] = rw3[2].toFloat()
+		}
+		// Re-filter aFilt from the exact un-rotated pre-Butterworth stream so non-commuting
+		// Butter2(R(t) M R(t)^T a(t)) distortion does not leak into FPS coreset selection.
+		if (aRawOk != null && n > 0) {
+			val buf3 = DoubleArray(n * 3) { aRaw[it].toDouble() }
+			val out3 = DoubleArray(n * 3)
+			val chunkIn = DoubleArray(n * 3)
+			val chunkOut = DoubleArray(n * 3)
+			val chunkT = DoubleArray(n)
+			zeroPhaseButter2Chunks3(
+				x = buf3,
+				n = n,
+				t = proc.tSec,
+				valid = aRawOk,
+				fcHz = FC_WORK_HZ,
+				scratch = ZpFilterScratch(n),
+				outFilt = out3,
+				outD2 = null,
+				chunkIn = chunkIn,
+				chunkOut = chunkOut,
+				chunkD2 = null,
+				chunkT = chunkT,
+				pacer = null,
+			)
+			// Preserve point-wise un-rotated aFull on the outer edgePad samples (which were filtered
+			// with real pre-trim padding in preprocessCapture) while replacing the interior with
+			// exact re-filtered out3 so mid-motion capture truncation does not suffer reflected
+			// Butterworth boundary distortion.
+			val edgePad = min(16, n / 10)
+			for (i in edgePad until (n - edgePad)) {
+				if (aOk != null && !aOk[i]) continue
+				val aOff = i * 3
+				aFull[aOff + 0] = out3[aOff + 0].toFloat()
+				aFull[aOff + 1] = out3[aOff + 1].toFloat()
+				aFull[aOff + 2] = out3[aOff + 2].toFloat()
+			}
+		}
+	}
 	if (aSelK != null && aPcbSelK != null && rSelK != null && sel != null) {
 		for (t in 0 until m) {
 			val i = sel[t]

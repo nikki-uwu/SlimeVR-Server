@@ -1575,6 +1575,10 @@ internal fun Solver.applyRolePermutationInPlace(proc: PreprocessedStream, stand:
 	val origAl = proc.alphaFilt.copyOf()
 	val origOk = proc.imuOk.copyOf()
 	val origAccelOk = proc.accelOk.copyOf()
+	val origQRawU = proc.qRawU.copyOf()
+	val origARawU = proc.aRawU.copyOf()
+	val origQFiltOk = proc.qFiltOk.copyOf()
+	val origAFiltOk = proc.aFiltOk.copyOf()
 	val origIsImu = proc.slotIsImu.copyOf()
 	val origHasAcc = proc.slotHasAccel.copyOf()
 	val origRawIdx = proc.rawIdxForSlot.copyOf()
@@ -1596,6 +1600,10 @@ internal fun Solver.applyRolePermutationInPlace(proc: PreprocessedStream, stand:
 		proc.alphaFilt[c] = origAl[r]
 		proc.imuOk[c] = origOk[r]
 		proc.accelOk[c] = origAccelOk[r]
+		proc.qRawU[c] = origQRawU[r]
+		proc.aRawU[c] = origARawU[r]
+		proc.qFiltOk[c] = origQFiltOk[r]
+		proc.aFiltOk[c] = origAFiltOk[r]
 		proc.slotIsImu[c] = origIsImu[r]
 		proc.slotHasAccel[c] = origHasAcc[r]
 		proc.rawIdxForSlot[c] = origRawIdx[r]

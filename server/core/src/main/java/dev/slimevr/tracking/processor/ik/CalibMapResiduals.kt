@@ -1229,7 +1229,8 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	val bL = buildSplineBasis(coresets.lowerT, layout.knotT, layout.fixedKnotIdx)
 	val lowerTbl = buildLowerWeightTables(coresets, layout.hasWaist)
 	val bS = buildSplineBasis(coresets.svfT, layout.knotT, layout.fixedKnotIdx)
-	val swS = DoubleArray(coresets.mSvf) { sqrt(coresets.svfW[it]) / 0.70 }
+	val invR5Sig = 1.0 / DEFAULT_R5_SIGMA_MPS2
+	val swS = DoubleArray(coresets.mSvf) { sqrt(coresets.svfW[it]) * invR5Sig }
 
 	val hasChestLower = slotPos[SLOT_CHEST] >= 0 && coresets.rtLower[SLOT_CHEST] != null
 	val hasHipLower = slotPos[SLOT_HIP] >= 0 && coresets.rtLower[SLOT_HIP] != null

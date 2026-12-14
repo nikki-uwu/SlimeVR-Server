@@ -62,6 +62,7 @@ internal class UnifiedMapInternalBundle(
 	val stage3: Stage3Result,
 	val mapOut: MapSolveOutput,
 	val minCompGamma: DoubleArray,
+	val strapEdgeEqs: Array<RaoEdgeNormalEq?> = arrayOfNulls(IkDefaults.TOTAL_EDGE_SLOTS),
 )
 
 private val RAO_LAMBDA_PRIOR_DIAG = doubleArrayOf(
@@ -473,6 +474,328 @@ internal fun UnifiedCalibrationSolver.projectStrapEdgeWarmStart(
 	return arr6
 }
 
+private class Band2StrapEdgeScratch(mS: Int) {
+	val aP = DoubleArray(mS * 9)
+	val aC = DoubleArray(mS * 9)
+	val aPW = DoubleArray(mS * 3)
+	val aCW = DoubleArray(mS * 3)
+	val obs = BooleanArray(mS)
+	val rWeighted = DoubleArray(mS * 3)
+	val kPRr = DoubleArray(9)
+	val kCRr = DoubleArray(9)
+	val row6 = DoubleArray(6)
+	val gRaw = DoubleArray(36)
+	val bRaw = DoubleArray(6)
+	val hSys = DoubleArray(36)
+	val lSys = DoubleArray(36)
+	val rhs = DoubleArray(6)
+	val uCur = DoubleArray(6)
+	val uNext = DoubleArray(6)
+	val accDisp = DoubleArray(4)
+	val gCluster = Array(6) { DoubleArray(6) }
+	val clusterActive = IntArray(6)
+	val zCol = DoubleArray(6)
+	val eCol = DoubleArray(6)
+}
+
+private fun precomputeBand2EdgeDesign(
+	ctx: MapSolveContext,
+	pK: Int,
+	cK: Int,
+	sc: Band2StrapEdgeScratch,
+): Boolean {
+	val coresets = ctx.coresets
+	val mS = ctx.mS
+	if (mS <= 0) return false
+	val aP = coresets.aStrap[pK] ?: coresets.aSvf[pK] ?: return false
+	val ktP = coresets.ktStrap[pK] ?: coresets.ktSvf[pK] ?: return false
+	val aC = coresets.aStrap[cK] ?: coresets.aSvf[cK] ?: return false
+	val ktC = coresets.ktStrap[cK] ?: coresets.ktSvf[cK] ?: return false
+	val ip = ctx.slotPos[pK]
+	val ic = ctx.slotPos[cK]
+	if (ip < 0 || ic < 0) return false
+
+	val pCos = ctx.rySvfCos[ip]
+	val pSin = ctx.rySvfSin[ip]
+	val cCos = ctx.rySvfCos[ic]
+	val cSin = ctx.rySvfSin[ic]
+	val rOffP = ip * 9
+	val rOffC = ic * 9
+
+	for (m in 0 until mS) {
+		val observed = coresets.observed(m, pK, cK)
+		sc.obs[m] = observed
+		if (!observed) continue
+		val ao = m * 3
+		val ko = m * 9
+		IkMath.mat3Mul(ktP, ko, ctx.rRight, rOffP, sc.kPRr, 0)
+		IkMath.mat3Mul(ktC, ko, ctx.rRight, rOffC, sc.kCRr, 0)
+		val cp = pCos[m]
+		val sp = pSin[m]
+		val cc = cCos[m]
+		val scSin = cSin[m]
+		for (c in 0 until 3) {
+			sc.aP[ko + c] = cp * sc.kPRr[c] + sp * sc.kPRr[6 + c]
+			sc.aP[ko + 3 + c] = sc.kPRr[3 + c]
+			sc.aP[ko + 6 + c] = -sp * sc.kPRr[c] + cp * sc.kPRr[6 + c]
+			sc.aC[ko + c] = cc * sc.kCRr[c] + scSin * sc.kCRr[6 + c]
+			sc.aC[ko + 3 + c] = sc.kCRr[3 + c]
+			sc.aC[ko + 6 + c] = -scSin * sc.kCRr[c] + cc * sc.kCRr[6 + c]
+		}
+		sc.aPW[ao + 0] = cp * aP[ao + 0] + sp * aP[ao + 2]
+		sc.aPW[ao + 1] = aP[ao + 1]
+		sc.aPW[ao + 2] = -sp * aP[ao + 0] + cp * aP[ao + 2]
+		sc.aCW[ao + 0] = cc * aC[ao + 0] + scSin * aC[ao + 2]
+		sc.aCW[ao + 1] = aC[ao + 1]
+		sc.aCW[ao + 2] = -scSin * aC[ao + 0] + cc * aC[ao + 2]
+	}
+	return true
+}
+
+private fun solveBand2StrapIrls(
+	ctx: MapSolveContext,
+	sc: Band2StrapEdgeScratch,
+	uPtr: Int,
+	uPriorOff: Int,
+	xOpt: DoubleArray,
+) {
+	val mS = ctx.mS
+	val uPrior = ctx.uEdgePrior
+	for (a in 0 until 6) {
+		val uInit = xOpt[uPtr + a]
+		sc.uCur[a] = if (uInit.isFinite()) uInit.coerceIn(-0.45, 0.45) else 0.0
+	}
+
+	// 3-pass closed-form linear strap polish (Pass 0 Huber init -> Pass 1 & 2 Cauchy c = 2.5)
+	// holding Stage 3 mounting azimuth phi, stanceDy, slouch, drift, and bone lengths strictly fixed.
+	for (pass in 0 until 3) {
+		sc.gRaw.fill(0.0)
+		sc.bRaw.fill(0.0)
+		for (m in 0 until mS) {
+			if (!sc.obs[m]) continue
+			val ao = m * 3
+			val ko = m * 9
+			val wBase = ctx.swS[m]
+			for (r in 0 until 3) {
+				val ro = ko + r * 3
+				val ap0 = sc.aP[ro + 0]
+				val ap1 = sc.aP[ro + 1]
+				val ap2 = sc.aP[ro + 2]
+				val ac0 = sc.aC[ro + 0]
+				val ac1 = sc.aC[ro + 1]
+				val ac2 = sc.aC[ro + 2]
+				val yr = sc.aCW[ao + r] - sc.aPW[ao + r]
+				val r0 = wBase *
+					(
+						ap0 *
+							sc.uCur[0] +
+							ap1 *
+							sc.uCur[1] +
+							ap2 *
+							sc.uCur[2] -
+							ac0 *
+							sc.uCur[3] -
+							ac1 *
+							sc.uCur[4] -
+							ac2 *
+							sc.uCur[5] -
+							yr
+						)
+				val wE = if (pass == 0) {
+					val ar = abs(r0)
+					if (ar <= 2.0) 1.0 else sqrt(2.0 / max(ar, 1e-12))
+				} else {
+					val uC = r0 / 2.5
+					1.0 / sqrt(1.0 + uC * uC)
+				}
+				val wTot = wBase * wE
+				sc.row6[0] = ap0 * wTot
+				sc.row6[1] = ap1 * wTot
+				sc.row6[2] = ap2 * wTot
+				sc.row6[3] = -ac0 * wTot
+				sc.row6[4] = -ac1 * wTot
+				sc.row6[5] = -ac2 * wTot
+				val yw = yr * wTot
+				for (a in 0 until 6) {
+					val ra = sc.row6[a]
+					sc.bRaw[a] += ra * yw
+					val gOff = a * 6
+					for (b in a until 6) sc.gRaw[gOff + b] += ra * sc.row6[b]
+				}
+			}
+		}
+		for (a in 0 until 6) {
+			val lamA = RAO_LAMBDA_PRIOR_DIAG[a]
+			sc.rhs[a] = sc.bRaw[a] + lamA * uPrior[uPriorOff + a]
+			val aOff = a * 6
+			for (b in a until 6) {
+				val v = sc.gRaw[aOff + b]
+				sc.hSys[aOff + b] = if (a == b) v + lamA else v
+				sc.hSys[b * 6 + a] = sc.hSys[aOff + b]
+			}
+		}
+		if (IkMath.solveSpdCholeskyInPlace(6, sc.hSys, sc.rhs, sc.uNext, sc.lSys, 1e-12, strictSpd = false) &&
+			isAllFinite6(sc.uNext)
+		) {
+			for (a in 0 until 6) sc.uCur[a] = sc.uNext[a].coerceIn(-0.45, 0.45)
+		}
+	}
+}
+
+private fun UnifiedCalibrationSolver.evalBand2StrapObsAndRao(
+	ctx: MapSolveContext,
+	sc: Band2StrapEdgeScratch,
+	pK: Int,
+	cK: Int,
+	dofRatio: Double,
+	outGammaMinMax2: DoubleArray,
+): RaoEdgeNormalEq {
+	val mS = ctx.mS
+	val coresets = ctx.coresets
+	val nbS = min(6, mS).coerceAtLeast(1)
+	for (cid in 0 until nbS) sc.gCluster[cid].fill(0.0)
+	sc.gRaw.fill(0.0)
+	sc.bRaw.fill(0.0)
+	sc.rWeighted.fill(0.0)
+
+	var y2Val = 0.0
+	var sumWEff = 0.0
+	var crossE = 0.0
+	var selfP = 0.0
+	var selfC = 0.0
+
+	for (m in 0 until mS) {
+		if (!sc.obs[m]) continue
+		val ao = m * 3
+		val ko = m * 9
+		val wBase = ctx.swS[m]
+		val svfWEst = coresets.svfW[m]
+		val cid = (m * nbS) / mS
+		val gc = sc.gCluster[cid]
+		for (r in 0 until 3) {
+			val ro = ko + r * 3
+			val ap0 = sc.aP[ro + 0]
+			val ap1 = sc.aP[ro + 1]
+			val ap2 = sc.aP[ro + 2]
+			val ac0 = sc.aC[ro + 0]
+			val ac1 = sc.aC[ro + 1]
+			val ac2 = sc.aC[ro + 2]
+			val ajp = sc.aPW[ao + r] + ap0 * sc.uCur[0] + ap1 * sc.uCur[1] + ap2 * sc.uCur[2]
+			val ajc = sc.aCW[ao + r] + ac0 * sc.uCur[3] + ac1 * sc.uCur[4] + ac2 * sc.uCur[5]
+			val r0 = wBase * (ajp - ajc)
+			val uC = r0 / 2.5
+			val wE = 1.0 / sqrt(1.0 + uC * uC)
+			sumWEff += svfWEst * (wE * wE)
+			val wTot = wBase * wE
+			val rw = r0 * wE
+			sc.rWeighted[ao + r] = rw
+			if (r != 1) {
+				val wt2 = wTot * wTot
+				crossE += wt2 * (ajp * ajc)
+				selfP += wt2 * (ajp * ajp)
+				selfC += wt2 * (ajc * ajc)
+			}
+			sc.row6[0] = ap0 * wTot
+			sc.row6[1] = ap1 * wTot
+			sc.row6[2] = ap2 * wTot
+			sc.row6[3] = -ac0 * wTot
+			sc.row6[4] = -ac1 * wTot
+			sc.row6[5] = -ac2 * wTot
+			val yw = (sc.aCW[ao + r] - sc.aPW[ao + r]) * wTot
+			y2Val += yw * yw
+			for (a in 0 until 6) {
+				val ra = sc.row6[a]
+				sc.bRaw[a] += ra * yw
+				gc[a] += ra * rw
+				val gOff = a * 6
+				for (b in a until 6) sc.gRaw[gOff + b] += ra * sc.row6[b]
+			}
+		}
+	}
+	for (a in 0 until 6) {
+		for (b in (a + 1) until 6) sc.gRaw[b * 6 + a] = sc.gRaw[a * 6 + b]
+	}
+
+	val selfMean = 0.5 * (selfP + selfC)
+	val kappaEdge = if (selfMean > 1e-9) (max(0.0, crossE) / selfMean).coerceIn(0.0, 1.0) else 0.0
+	sc.accDisp.fill(0.0)
+	accSeriesDispAndAutocorr(sc.rWeighted, 0, mS, 3, sc.accDisp)
+	val inflEdge = finalizeBlockInflate(sc.accDisp, mS * 3, dofRatio)
+	val inflRao = finalizeEdgeRaoDispersion(sc.accDisp, mS * 3, dofRatio, sumWEff)
+
+	var activeClusters = 0
+	for (cid in 0 until nbS) {
+		val gc = sc.gCluster[cid]
+		var n2 = 0.0
+		for (a in 0 until 6) n2 += gc[a] * gc[a]
+		if (n2 > 1e-18) sc.clusterActive[activeClusters++] = cid
+	}
+	val clusterScale = if (activeClusters > 1) activeClusters.toDouble() / (activeClusters - 1).toDouble() else 1.0
+
+	for (a in 0 until 6) {
+		val aOff = a * 6
+		for (b in 0 until 6) {
+			val base = kappaEdge * sc.gRaw[aOff + b]
+			sc.hSys[aOff + b] = if (a == b) base + RAO_LAMBDA_PRIOR_DIAG[a] else base
+		}
+	}
+	sc.eCol.fill(0.0)
+	sc.eCol[0] = 1.0
+	val okPost = IkMath.solveSpdCholeskyInPlace(6, sc.hSys, sc.eCol, sc.zCol, sc.lSys, 1e-12, strictSpd = false)
+
+	var gSum = 0.0
+	var gMin = 1.0
+	for (c in 0 until 6) {
+		val var0 = 1.0 / RAO_LAMBDA_PRIOR_DIAG[c]
+		val gVal = if (okPost) {
+			val solved = if (c == 0) {
+				true
+			} else {
+				sc.eCol.fill(0.0)
+				sc.eCol[c] = 1.0
+				IkMath.solveFromCholeskyInPlace(6, sc.lSys, sc.eCol, sc.zCol)
+			}
+			if (solved && isAllFinite6(sc.zCol)) {
+				val varNaive = max(1e-12, sc.zCol[c])
+				var zPriorQuad = 0.0
+				for (a in 0 until 6) zPriorQuad += RAO_LAMBDA_PRIOR_DIAG[a] * sc.zCol[a] * sc.zCol[a]
+				val varDisp = max(0.0, inflEdge * quadForm6(sc.zCol, sc.gRaw)) + zPriorQuad
+				var meatQuad = 0.0
+				for (ai in 0 until activeClusters) {
+					val d = dot6(sc.gCluster[sc.clusterActive[ai]], sc.zCol)
+					meatQuad += clusterScale * d * d
+				}
+				val varMeat = meatQuad + zPriorQuad
+				val varPost = max(varNaive, max(varDisp, varMeat))
+				(1.0 - min(varPost, var0) / var0).coerceIn(0.0, 1.0)
+			} else {
+				0.0
+			}
+		} else {
+			0.0
+		}
+		gSum += gVal
+		if (gVal < gMin) gMin = gVal
+	}
+	outGammaMinMax2[0] = gSum / 6.0
+	outGammaMinMax2[1] = gMin
+
+	val swapPc = svfEdgeSwapsPc(pK, cK)
+	val gMat = DoubleArray(36)
+	val bVec = DoubleArray(6)
+	val uOptOtpe = DoubleArray(6)
+	for (a in 0 until 6) {
+		val pa = if (swapPc) RAO_PERM_SWAP[a] else a
+		bVec[a] = sc.bRaw[pa]
+		uOptOtpe[a] = sc.uCur[pa]
+		for (b in 0 until 6) {
+			val pb = if (swapPc) RAO_PERM_SWAP[b] else b
+			gMat[a * 6 + b] = 0.5 * (sc.gRaw[pa * 6 + pb] + sc.gRaw[pb * 6 + pa])
+		}
+	}
+	return RaoEdgeNormalEq(gMat, bVec, y2Val, inflRao, uOptOtpe)
+}
+
 internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 	ctx: MapSolveContext,
 	xOpt: DoubleArray,
@@ -480,6 +803,7 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 	lap: LaplaceState,
 	strapGamma: DoubleArray,
 	minCompGamma: DoubleArray? = null,
+	outEdgeEqs: Array<RaoEdgeNormalEq?>? = null,
 ): Map<String, DoubleArray>? {
 	val layout = ctx.layout
 	if (layout.svfEdges.isEmpty()) return null
@@ -487,36 +811,62 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 	val map = LinkedHashMap<String, DoubleArray>()
 	val qSlot = DoubleArray(ctx.pDim)
 	val raw6 = DoubleArray(6)
+	val gamma2 = DoubleArray(2)
+	val mS = ctx.mS
+	val dofRatio = ctx.nData.toDouble() / max(1, ctx.nData - ctx.pDim).toDouble()
+	val sc = if (mS > 0) {
+		computeSlotRRight(ctx, xOpt)
+		precomputeSvfSinCos(ctx, xOpt)
+		Band2StrapEdgeScratch(mS)
+	} else {
+		null
+	}
 	var uPtr = layout.uEdgesStart
+	var uPriorOff = 0
 	for ((pK, cK) in layout.svfEdges) {
 		if (pK == SLOT_HMD) {
 			uPtr += 3
+			uPriorOff += 3
 			continue
 		}
-		val up0 = xOpt[uPtr + 0]
-		val up1 = xOpt[uPtr + 1]
-		val up2 = xOpt[uPtr + 2]
-		val uc0 = xOpt[uPtr + 3]
-		val uc1 = xOpt[uPtr + 4]
-		val uc2 = xOpt[uPtr + 5]
-		var gSum = 0.0
-		var gMin = 1.0
-		for (c in 0 until 6) {
-			qSlot.fill(0.0)
-			qSlot[uPtr + c] = 1.0
-			val gVal = queryLaplaceObs(lap, solveBones = true, qSlot, condOnHeight = false, ctx.zPost, ctx.zPrior)
-				.second.coerceIn(0.0, 1.0)
-			gSum += gVal
-			if (gVal < gMin) gMin = gVal
-		}
-		val edgeGam = gSum / 6.0
+		val curUPtr = uPtr
+		val curUPriorOff = uPriorOff
 		uPtr += 6
+		uPriorOff += 6
 
 		if (!ctx.slotIsImu[pK] || !ctx.slotHasAccel[pK] || !ctx.slotIsImu[cK] || !ctx.slotHasAccel[cK]) continue
 		if (((ctx.quarantinedMask and (1 shl pK)) != 0) || ((ctx.quarantinedMask and (1 shl cK)) != 0)) continue
 
 		val eIdx = svfEdgeToOtpeIndex(pK, cK)
 		if (eIdx < 0) continue
+
+		if (sc != null && precomputeBand2EdgeDesign(ctx, pK, cK, sc)) {
+			solveBand2StrapIrls(ctx, sc, curUPtr, curUPriorOff, xOpt)
+			val eq = evalBand2StrapObsAndRao(ctx, sc, pK, cK, dofRatio, gamma2)
+			strapGamma[eIdx] = gamma2[0]
+			if (minCompGamma != null && eIdx < minCompGamma.size) minCompGamma[eIdx] = gamma2[1]
+			if (outEdgeEqs != null && eIdx < outEdgeEqs.size) outEdgeEqs[eIdx] = eq
+			map[OnlineTrackerPositionEstimator.ALL_EDGES[eIdx].name] = projectStrapEdgeWarmStart(eIdx, eq.uOptOtpe, bonesOut)
+			continue
+		}
+
+		// Fallback when mS == 0 or Band-2 edge data is unavailable: preserve Stage 3 MAP + Laplace query
+		var gSum = 0.0
+		var gMin = 1.0
+		for (c in 0 until 6) {
+			qSlot.fill(0.0)
+			qSlot[curUPtr + c] = 1.0
+			val gVal = queryLaplaceObs(lap, solveBones = true, qSlot, condOnHeight = false, ctx.zPost, ctx.zPrior)
+				.second.coerceIn(0.0, 1.0)
+			gSum += gVal
+			if (gVal < gMin) gMin = gVal
+		}
+		val up0 = xOpt[curUPtr + 0]
+		val up1 = xOpt[curUPtr + 1]
+		val up2 = xOpt[curUPtr + 2]
+		val uc0 = xOpt[curUPtr + 3]
+		val uc1 = xOpt[curUPtr + 4]
+		val uc2 = xOpt[curUPtr + 5]
 		if (svfEdgeSwapsPc(pK, cK)) {
 			raw6[0] = uc0
 			raw6[1] = uc1
@@ -532,10 +882,8 @@ internal fun UnifiedCalibrationSolver.buildStrapWarmStart(
 			raw6[4] = uc1
 			raw6[5] = uc2
 		}
-		strapGamma[eIdx] = edgeGam
-		if (minCompGamma != null && eIdx < minCompGamma.size) {
-			minCompGamma[eIdx] = gMin
-		}
+		strapGamma[eIdx] = gSum / 6.0
+		if (minCompGamma != null && eIdx < minCompGamma.size) minCompGamma[eIdx] = gMin
 		map[OnlineTrackerPositionEstimator.ALL_EDGES[eIdx].name] = projectStrapEdgeWarmStart(eIdx, raw6, bonesOut)
 	}
 	return if (map.isNotEmpty()) map else null
@@ -629,138 +977,6 @@ private fun quadForm6(u: DoubleArray, gMat: DoubleArray): Double {
 	return total
 }
 
-private class RaoEdgeScratch {
-	val accDisp = DoubleArray(4)
-	val kPRr = DoubleArray(9)
-	val kCRr = DoubleArray(9)
-	val aPMat = DoubleArray(9)
-	val aCMat = DoubleArray(9)
-	val row6 = DoubleArray(6)
-	val yRow = DoubleArray(3)
-}
-
-private fun UnifiedCalibrationSolver.accumulateSingleRaoEdge(
-	ctx: MapSolveContext,
-	stage3: Stage3Result,
-	pK: Int,
-	cK: Int,
-	uPtr: Int,
-	rPtr: Int,
-	dofRatio: Double,
-	sc: RaoEdgeScratch,
-): RaoEdgeNormalEq? {
-	val coresets = ctx.coresets
-	val aP = coresets.aSvf[pK]
-	val ktP = coresets.ktSvf[pK]
-	val aC = coresets.aSvf[cK]
-	val ktC = coresets.ktSvf[cK]
-	val hasData = aP != null &&
-		ktP != null &&
-		aC != null &&
-		ktC != null &&
-		ctx.slotIsImu[pK] &&
-		ctx.slotHasAccel[pK] &&
-		ctx.slotIsImu[cK] &&
-		ctx.slotHasAccel[cK] &&
-		((ctx.quarantinedMask and (1 shl pK)) == 0) &&
-		((ctx.quarantinedMask and (1 shl cK)) == 0)
-	if (!hasData) return null
-
-	val mS = ctx.mS
-	val xOpt = stage3.xOpt
-	val wIrls = stage3.wIrlsOpt
-	val ip = ctx.slotPos[pK]
-	val ic = ctx.slotPos[cK]
-	val pCos = ctx.rySvfCos[ip]
-	val pSin = ctx.rySvfSin[ip]
-	val cCos = ctx.rySvfCos[ic]
-	val cSin = ctx.rySvfSin[ic]
-	val rOffP = ip * 9
-	val rOffC = ic * 9
-
-	sc.accDisp.fill(0.0)
-	accSeriesDispAndAutocorr(ctx.r0, rPtr, mS, 3, sc.accDisp)
-
-	val gRaw = DoubleArray(36)
-	val bRaw = DoubleArray(6)
-	var y2Val = 0.0
-	var sumWEff = 0.0
-
-	for (m in 0 until mS) {
-		if (!coresets.observed(m, pK, cK)) continue
-		val ao = m * 3
-		val ko = m * 9
-		val wBase = ctx.swS[m]
-		val svfWEst = (wBase * 0.70) * (wBase * 0.70)
-
-		IkMath.mat3Mul(ktP, ko, ctx.rRight, rOffP, sc.kPRr, 0)
-		IkMath.mat3Mul(ktC, ko, ctx.rRight, rOffC, sc.kCRr, 0)
-
-		val cp = pCos[m]
-		val sp = pSin[m]
-		val cc = cCos[m]
-		val scSin = cSin[m]
-		for (c in 0 until 3) {
-			sc.aPMat[c] = cp * sc.kPRr[c] + sp * sc.kPRr[6 + c]
-			sc.aPMat[3 + c] = sc.kPRr[3 + c]
-			sc.aPMat[6 + c] = -sp * sc.kPRr[c] + cp * sc.kPRr[6 + c]
-			sc.aCMat[c] = cc * sc.kCRr[c] + scSin * sc.kCRr[6 + c]
-			sc.aCMat[3 + c] = sc.kCRr[3 + c]
-			sc.aCMat[6 + c] = -scSin * sc.kCRr[c] + cc * sc.kCRr[6 + c]
-		}
-		val ap0 = cp * aP[ao + 0] + sp * aP[ao + 2]
-		val ap1 = aP[ao + 1]
-		val ap2 = -sp * aP[ao + 0] + cp * aP[ao + 2]
-		val ac0 = cc * aC[ao + 0] + scSin * aC[ao + 2]
-		val ac1 = aC[ao + 1]
-		val ac2 = -scSin * aC[ao + 0] + cc * aC[ao + 2]
-		sc.yRow[0] = ac0 - ap0
-		sc.yRow[1] = ac1 - ap1
-		sc.yRow[2] = ac2 - ap2
-
-		val wOff = rPtr + m * 3
-		for (r in 0 until 3) {
-			val wEdge = wIrls[wOff + r]
-			sumWEff += svfWEst * (wEdge * wEdge)
-			val wTot = wBase * wEdge
-			val ro = r * 3
-			sc.row6[0] = sc.aPMat[ro + 0] * wTot
-			sc.row6[1] = sc.aPMat[ro + 1] * wTot
-			sc.row6[2] = sc.aPMat[ro + 2] * wTot
-			sc.row6[3] = -sc.aCMat[ro + 0] * wTot
-			sc.row6[4] = -sc.aCMat[ro + 1] * wTot
-			sc.row6[5] = -sc.aCMat[ro + 2] * wTot
-			val yr = sc.yRow[r] * wTot
-			y2Val += yr * yr
-			for (a in 0 until 6) {
-				val ra = sc.row6[a]
-				bRaw[a] += ra * yr
-				val gOff = a * 6
-				for (b in a until 6) gRaw[gOff + b] += ra * sc.row6[b]
-			}
-		}
-	}
-	for (a in 0 until 6) {
-		for (b in (a + 1) until 6) gRaw[b * 6 + a] = gRaw[a * 6 + b]
-	}
-
-	val inflRao = finalizeEdgeRaoDispersion(sc.accDisp, mS * 3, dofRatio, sumWEff)
-	val swapPc = svfEdgeSwapsPc(pK, cK)
-	val gMat = DoubleArray(36)
-	val bVec = DoubleArray(6)
-	val uOptOtpe = DoubleArray(6)
-	for (a in 0 until 6) {
-		val pa = if (swapPc) RAO_PERM_SWAP[a] else a
-		bVec[a] = bRaw[pa]
-		uOptOtpe[a] = xOpt[uPtr + pa]
-		for (b in 0 until 6) {
-			val pb = if (swapPc) RAO_PERM_SWAP[b] else b
-			gMat[a * 6 + b] = 0.5 * (gRaw[pa * 6 + pb] + gRaw[pb * 6 + pa])
-		}
-	}
-	return RaoEdgeNormalEq(gMat, bVec, y2Val, inflRao, uOptOtpe)
-}
-
 internal fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 	ctx: MapSolveContext,
 	stage3: Stage3Result,
@@ -775,22 +991,28 @@ internal fun UnifiedCalibrationSolver.buildRaoEdgeNormalEqs(
 	precomputeSvfSinCos(ctx, stage3.xOpt)
 
 	val dofRatio = ctx.nData.toDouble() / max(1, ctx.nData - ctx.pDim).toDouble()
-	val sc = RaoEdgeScratch()
+	val sc = Band2StrapEdgeScratch(mS)
+	val gamma2 = DoubleArray(2)
 	var uPtr = layout.uEdgesStart
-	var rPtr = rLayout.r5Start
+	var uPriorOff = 0
 
 	for ((pK, cK) in layout.svfEdges) {
 		if (pK == SLOT_HMD) {
 			uPtr += 3
-			rPtr += mS * 3
+			uPriorOff += 3
 			continue
 		}
-		val eIdx = svfEdgeToOtpeIndex(pK, cK)
-		if (eIdx >= 0) {
-			out[eIdx] = accumulateSingleRaoEdge(ctx, stage3, pK, cK, uPtr, rPtr, dofRatio, sc)
-		}
+		val curUPtr = uPtr
+		val curUPriorOff = uPriorOff
 		uPtr += 6
-		rPtr += mS * 3
+		uPriorOff += 6
+		if (!ctx.slotIsImu[pK] || !ctx.slotHasAccel[pK] || !ctx.slotIsImu[cK] || !ctx.slotHasAccel[cK]) continue
+		if (((ctx.quarantinedMask and (1 shl pK)) != 0) || ((ctx.quarantinedMask and (1 shl cK)) != 0)) continue
+		val eIdx = svfEdgeToOtpeIndex(pK, cK)
+		if (eIdx >= 0 && precomputeBand2EdgeDesign(ctx, pK, cK, sc)) {
+			solveBand2StrapIrls(ctx, sc, curUPtr, curUPriorOff, stage3.xOpt)
+			out[eIdx] = evalBand2StrapObsAndRao(ctx, sc, pK, cK, dofRatio, gamma2)
+		}
 	}
 	return out
 }
@@ -1089,6 +1311,7 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 	priorValidMask: Int = 0,
 	priorRRightOldQ4: DoubleArray? = null,
 	priorHasMnt: BooleanArray? = null,
+	precomputedEdgeEqs: Array<RaoEdgeNormalEq?>? = null,
 ): StrapPriorFitReport {
 	var priorArr: Array<DoubleArray>? = null
 	if (priorUInBnew != null && priorUInBnew.isNotEmpty()) {
@@ -1148,7 +1371,7 @@ internal fun UnifiedCalibrationSolver.evaluateStrapPriorFitReport(
 		uResolved = LinkedHashMap(),
 	)
 
-	val edgeData = buildRaoEdgeNormalEqs(ctx, stage3)
+	val edgeData = precomputedEdgeEqs ?: buildRaoEdgeNormalEqs(ctx, stage3)
 	var verifiedMask = 0
 	var shiftedMask = 0
 	for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
@@ -1463,6 +1686,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	gLl: Double,
 	lap: LaplaceState,
 	minCompGammaOut: DoubleArray? = null,
+	strapEdgeEqsOut: Array<RaoEdgeNormalEq?>? = null,
 ): MapSolveOutput {
 	val layout = ctx.layout
 	val xOpt = stage3.xOpt
@@ -1540,7 +1764,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	applySubtreeZ2AmbiguityCheck(ctx, xOpt, chi2PerDof, mountSigmaDeg, mountGamma)
 
 	val strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
-	val strapWarmStart = buildStrapWarmStart(ctx, xOpt, bonesOut, lap, strapGamma, minCompGammaOut)
+	val strapWarmStart = buildStrapWarmStart(ctx, xOpt, bonesOut, lap, strapGamma, minCompGammaOut, strapEdgeEqsOut)
 
 	return MapSolveOutput(
 		bones13 = bonesOut,
@@ -1616,6 +1840,7 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	)
 	val gLl = computeLowerLegObsFromLaplace(ctx, lap)
 	val minCompGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
-	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma)
-	return UnifiedMapInternalBundle(ctx, stage3, mapOut, minCompGamma)
+	val strapEdgeEqs = arrayOfNulls<RaoEdgeNormalEq>(IkDefaults.TOTAL_EDGE_SLOTS)
+	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma, strapEdgeEqsOut = strapEdgeEqs)
+	return UnifiedMapInternalBundle(ctx, stage3, mapOut, minCompGamma, strapEdgeEqs)
 }

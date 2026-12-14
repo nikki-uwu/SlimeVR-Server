@@ -224,6 +224,9 @@ internal class ChainCoresets(
 	val ktSvf: Array<DoubleArray?>, // MAX_BODY_SLOTS x (mSvf * 9)
 	val svfValid: IntArray,
 	val svfIsWalk: BooleanArray, // mSvf upright forward-walk mask
+	// Band-2 linear 2x zpButter2 (4.2 Hz, 8th-order) R5 slice for post-convergence strap polish & observability
+	val aStrap: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (mSvf * 3)
+	val ktStrap: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (mSvf * 9)
 	// Diagnostics computed before releasing full stream
 	val peakTiltDeg: DoubleArray,
 	val planarity: DoubleArray,
@@ -848,6 +851,8 @@ private class CoresetBuilder(
 	private var kHmdSvf = DoubleArray(0)
 	private val aSvf = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
 	private val ktSvf = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
+	private val aStrap = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
+	private val ktStrap = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
 	private var svfValid = IntArray(0)
 	private var svfIsWalk = BooleanArray(0)
 
@@ -891,6 +896,8 @@ private class CoresetBuilder(
 			ktSvf = ktSvf,
 			svfValid = svfValid,
 			svfIsWalk = svfIsWalk,
+			aStrap = aStrap,
+			ktStrap = ktStrap,
 			peakTiltDeg = peakTiltDeg,
 			planarity = planarity,
 			tiltSignCancelled = tiltSignCancelled,
@@ -1419,18 +1426,171 @@ private class CoresetBuilder(
 			val vxz = hypot(proc.hmdVel[f * 3 + 0].toDouble(), proc.hmdVel[f * 3 + 2].toDouble())
 			proc.hmdOk[f] && vxz > 0.20 && thTiltAvg[f] < 35.0
 		}
-		val rHmdSvf = DoubleArray(mSvf * 9)
 		kHmdSvf = DoubleArray(mSvf * 9)
 		aHmdSvf = DoubleArray(mSvf * 3)
-		Solver.sliceHmdKAndA(proc, idx, rHmdSvf, kHmdSvf, aHmdSvf)
-		val rtSvfTmp = DoubleArray(mSvf * 9)
+		fillLinearSvf4Coreset(idx)
+	}
+
+	/**
+	 * Exact linear zero-phase SVF4 (`2x Crit2`, `zeta = 1.0`, `gapResetS = 0.15 s`) for `R5` and
+	 * Stage 1 accel-yaw fitting: applies the identical linear operator `L` to both sides of
+	 * `a_joint(t) = a_imu(t) + d2/dt2(R_rel(t)) * u`, streamed `d = 3` channels at a time so every
+	 * scratch buffer stays `< 290 KiB` (well below G1GC's `512 KiB` humongous threshold at `-Xmx128M`).
+	 */
+	private fun fillLinearSvf4Coreset(idx: IntArray) {
+		if (mSvf <= 0) {
+			for (k in proc.activeSlots) {
+				aSvf[k] = DoubleArray(0)
+				ktSvf[k] = DoubleArray(0)
+				aStrap[k] = DoubleArray(0)
+				ktStrap[k] = DoubleArray(0)
+			}
+			return
+		}
+		val hmdPosRaw = proc.hmdPosRaw
+		val hmdQuatRaw = proc.hmdQuatRaw
+		val hmdFiltOk = proc.hmdFiltOk
+		if (hmdPosRaw == null || hmdQuatRaw == null || hmdFiltOk == null) {
+			val rHmdSvf = DoubleArray(mSvf * 9)
+			Solver.sliceHmdKAndA(proc, idx, rHmdSvf, kHmdSvf, aHmdSvf)
+			val rtSvfTmp = DoubleArray(mSvf * 9)
+			for (k in proc.activeSlots) {
+				checkCalculation()
+				val kt = DoubleArray(mSvf * 9)
+				val ak = DoubleArray(mSvf * 3)
+				Solver.sliceSlotMatricesAndK(proc, k, idx, rRaw0 = stand.rRaw0[k], outR = rtSvfTmp, outK = kt, outA = ak)
+				aSvf[k] = ak
+				ktSvf[k] = kt
+				aStrap[k] = ak
+				ktStrap[k] = kt
+			}
+			return
+		}
+
+		val fcHz = Solver.DEFAULT_R5_SVF_FC_HZ
+		val fcStrapHz = Solver.DEFAULT_STRAP_BUTTER2_FC_HZ
+		val strapPasses = Solver.DEFAULT_STRAP_BUTTER2_PASSES
+		val tSec = proc.tSec
+		val zp = ZpFilterScratch(n)
+		val buf3 = DoubleArray(n * 3)
+		val out3 = DoubleArray(n * 3)
+		val d2Buf = DoubleArray(n * 3)
+		val chunkIn = DoubleArray(n * 3)
+		val chunkOut = DoubleArray(n * 3)
+		val chunkD2 = DoubleArray(n * 3)
+		val chunkT = DoubleArray(n)
+		val rTmp = DoubleArray(9)
+		val rRel = DoubleArray(9)
+
+		// 1. HMD: aHmdSvf = d2/dt2(zpSVF4(pHmd)), kHmdSvf = d2/dt2(zpSVF4(R_hmd))
+		for (i in 0 until n * 3) buf3[i] = hmdPosRaw[i].toDouble()
+		Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, hmdFiltOk, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+		for (m in 0 until mSvf) {
+			val so = idx[m] * 3
+			val mo = m * 3
+			aHmdSvf[mo + 0] = d2Buf[so + 0]
+			aHmdSvf[mo + 1] = d2Buf[so + 1]
+			aHmdSvf[mo + 2] = d2Buf[so + 2]
+		}
+		for (row in 0 until 3) {
+			checkCalculation()
+			val rOff = row * 3
+			for (i in 0 until n) {
+				IkMath.quatToMat3F(hmdQuatRaw, i * 4, rTmp, 0)
+				val bo = i * 3
+				buf3[bo + 0] = rTmp[rOff + 0]
+				buf3[bo + 1] = rTmp[rOff + 1]
+				buf3[bo + 2] = rTmp[rOff + 2]
+			}
+			Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, hmdFiltOk, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+			for (m in 0 until mSvf) {
+				val so = idx[m] * 3
+				val ko = m * 9 + rOff
+				kHmdSvf[ko + 0] = d2Buf[so + 0]
+				kHmdSvf[ko + 1] = d2Buf[so + 1]
+				kHmdSvf[ko + 2] = d2Buf[so + 2]
+			}
+		}
+
+		// 2. Body/arm slots:
+		//    Band 1 (mounting phi): aSvf = zpSVF4(aRaw), ktSvf = d2/dt2(zpSVF4(R_raw * R_raw0^T))
+		//    Band 2 (strap u & gamma): aStrap = 2x zpButter2(aRaw), ktStrap = d2/dt2(2x zpButter2(R_raw * R_raw0^T))
+		var rtFallback: DoubleArray? = null
 		for (k in proc.activeSlots) {
 			checkCalculation()
+			val qRawK = proc.qRawU[k]
+			val qOkK = proc.qFiltOk[k]
 			val kt = DoubleArray(mSvf * 9)
 			val ak = DoubleArray(mSvf * 3)
-			Solver.sliceSlotMatricesAndK(proc, k, idx, rRaw0 = stand.rRaw0[k], outR = rtSvfTmp, outK = kt, outA = ak)
+			if (qRawK == null || qOkK == null) {
+				var rtTmp = rtFallback
+				if (rtTmp == null) {
+					rtTmp = DoubleArray(mSvf * 9)
+					rtFallback = rtTmp
+				}
+				Solver.sliceSlotMatricesAndK(proc, k, idx, rRaw0 = stand.rRaw0[k], outR = rtTmp, outK = kt, outA = ak)
+				aSvf[k] = ak
+				ktSvf[k] = kt
+				aStrap[k] = ak
+				ktStrap[k] = kt
+				continue
+			}
+			val ktB2 = DoubleArray(mSvf * 9)
+			val akB2 = DoubleArray(mSvf * 3)
+			val aRawK = proc.aRawU[k]
+			val aOkK = proc.aFiltOk[k]
+			if (aRawK != null && aOkK != null) {
+				for (i in 0 until n * 3) buf3[i] = aRawK[i].toDouble()
+				Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, aOkK, fcHz, zp, out3, null, chunkIn, chunkOut, null, chunkT, null)
+				for (m in 0 until mSvf) {
+					val so = idx[m] * 3
+					val mo = m * 3
+					ak[mo + 0] = out3[so + 0]
+					ak[mo + 1] = out3[so + 1]
+					ak[mo + 2] = out3[so + 2]
+				}
+				Solver.zeroPhaseButter2Chunks3(buf3, n, tSec, aOkK, fcStrapHz, zp, out3, null, chunkIn, chunkOut, null, chunkT, null, passes = strapPasses)
+				for (m in 0 until mSvf) {
+					val so = idx[m] * 3
+					val mo = m * 3
+					akB2[mo + 0] = out3[so + 0]
+					akB2[mo + 1] = out3[so + 1]
+					akB2[mo + 2] = out3[so + 2]
+				}
+			}
+			val rRaw0 = stand.rRaw0[k]
+			for (row in 0 until 3) {
+				checkCalculation()
+				val rOff = row * 3
+				for (i in 0 until n) {
+					IkMath.quatToMat3F(qRawK, i * 4, rTmp, 0)
+					IkMath.mat3MulTransB(rTmp, 0, rRaw0, 0, rRel, 0)
+					val bo = i * 3
+					buf3[bo + 0] = rRel[rOff + 0]
+					buf3[bo + 1] = rRel[rOff + 1]
+					buf3[bo + 2] = rRel[rOff + 2]
+				}
+				Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, qOkK, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+				for (m in 0 until mSvf) {
+					val so = idx[m] * 3
+					val ko = m * 9 + rOff
+					kt[ko + 0] = d2Buf[so + 0]
+					kt[ko + 1] = d2Buf[so + 1]
+					kt[ko + 2] = d2Buf[so + 2]
+				}
+				Solver.zeroPhaseButter2Chunks3(buf3, n, tSec, qOkK, fcStrapHz, zp, null, d2Buf, chunkIn, chunkOut, chunkD2, chunkT, null, passes = strapPasses)
+				for (m in 0 until mSvf) {
+					val so = idx[m] * 3
+					val ko = m * 9 + rOff
+					ktB2[ko + 0] = d2Buf[so + 0]
+					ktB2[ko + 1] = d2Buf[so + 1]
+					ktB2[ko + 2] = d2Buf[so + 2]
+				}
+			}
 			aSvf[k] = ak
 			ktSvf[k] = kt
+			aStrap[k] = akB2
+			ktStrap[k] = ktB2
 		}
 	}
 }

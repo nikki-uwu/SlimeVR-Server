@@ -124,6 +124,13 @@ internal object UnifiedCalibrationSolver {
 	const val DEFAULT_R8_SIGMA_BIAS_DEG = 0.07
 	const val DEFAULT_R8_Q_BI_DEG = 0.06
 	const val DEFAULT_R8_PSEUDO_HUBER_D = 3.0
+	const val DEFAULT_R5_SVF_FC_HZ = 3.5
+	const val DEFAULT_STRAP_BUTTER2_FC_HZ = 4.2
+
+	// 2 cascaded zero-phase 2nd-order Butterworth passes (8th-order, -48 dB/oct -> -36 dB/oct after d2/dt2)
+	// kill 6-20 Hz ZOH/wobble derivative EIV inflation on quiet shins while preserving 2..3 Hz lever-arm SNR.
+	const val DEFAULT_STRAP_BUTTER2_PASSES = 2
+	const val DEFAULT_R5_SIGMA_MPS2 = 0.70
 	const val DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
 	const val DEFAULT_ARM_SIG_DIST_M = 0.025
 	const val ARM_KSTA_PRIOR_MU: Double = 0.955
@@ -441,6 +448,13 @@ internal object UnifiedCalibrationSolver {
 		val spliceBreakTimes: DoubleArray = DoubleArray(0),
 		val priorPolarityO24Idx: IntArray = IntArray(MAX_BODY_SLOTS),
 		val priorPolarityQuarantined: BooleanArray = BooleanArray(MAX_BODY_SLOTS),
+		var hmdPosRaw: FloatArray? = null, // n * 3 (pre-Butterworth 40 Hz, stitched + bridged)
+		var hmdQuatRaw: FloatArray? = null, // n * 4 (pre-Butterworth 40 Hz, aligned + bridged)
+		var hmdFiltOk: BooleanArray? = null, // n (exact filter-valid chunk mask)
+		val qRawU: Array<FloatArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (n * 4)
+		val aRawU: Array<FloatArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (n * 3)
+		val qFiltOk: Array<BooleanArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x n
+		val aFiltOk: Array<BooleanArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x n
 	) {
 		fun release() {
 			qFilt.fill(null)
@@ -453,6 +467,13 @@ internal object UnifiedCalibrationSolver {
 			ctrlAcc.fill(null)
 			ctrlRot.fill(null)
 			ctrlNeedReset.fill(null)
+			hmdPosRaw = null
+			hmdQuatRaw = null
+			hmdFiltOk = null
+			qRawU.fill(null)
+			aRawU.fill(null)
+			qFiltOk.fill(null)
+			aFiltOk.fill(null)
 		}
 	}
 
@@ -829,6 +850,7 @@ internal object UnifiedCalibrationSolver {
 					priorValidMask = priorValidMask,
 					priorRRightOldQ4 = priorRRightOldQ4,
 					priorHasMnt = priorHasMnt,
+					precomputedEdgeEqs = mapBundle.strapEdgeEqs,
 				)
 			} else {
 				buildEmptyStrapFitReport(mapOut.strapGamma, mapBundle.minCompGamma)

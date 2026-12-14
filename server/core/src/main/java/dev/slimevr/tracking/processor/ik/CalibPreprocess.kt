@@ -168,6 +168,9 @@ private class HmdPreprocessResult(
 	val w: FloatArray,
 	val alpha: FloatArray,
 	val ok: BooleanArray,
+	val posRaw: FloatArray?,
+	val quatRaw: FloatArray?,
+	val filtOk: BooleanArray?,
 )
 
 // -----------------------------------------------------------------------
@@ -259,6 +262,148 @@ internal fun UnifiedCalibrationSolver.zeroPhaseFilterChunks(
 				throw java.util.concurrent.CancellationException()
 			}
 			System.arraycopy(chunkOut, 0, out, i * d, len * d)
+		}
+		i = j
+	}
+}
+
+internal fun UnifiedCalibrationSolver.zeroPhaseSvf4Chunks3(
+	x: DoubleArray,
+	n: Int,
+	t: DoubleArray,
+	valid: BooleanArray,
+	fcHz: Double,
+	scratch: ZpFilterScratch,
+	outFilt: DoubleArray?,
+	outD2: DoubleArray?,
+	chunkIn: DoubleArray,
+	chunkOut: DoubleArray?,
+	chunkD2: DoubleArray?,
+	chunkT: DoubleArray,
+	pacer: CooperativePacer?,
+) {
+	outFilt?.fill(0.0, 0, n * 3)
+	outD2?.fill(0.0, 0, n * 3)
+	var i = 0
+	while (i < n) {
+		if (!valid[i]) {
+			i++
+			continue
+		}
+		var j = i
+		while (j < n && valid[j]) j++
+		val len = j - i
+		if (len >= MIN_FILTER_RUN) {
+			System.arraycopy(t, i, chunkT, 0, len)
+			System.arraycopy(x, i * 3, chunkIn, 0, len * 3)
+			if (!DspFilters.zpSvf4AndAccel(
+					x = chunkIn,
+					n = len,
+					d = 3,
+					t = chunkT,
+					fcHz = fcHz,
+					gapResetS = GAP_RESET_S,
+					outFilt = chunkOut,
+					outD2 = chunkD2,
+					scratch = scratch,
+					pacer = pacer,
+				)
+			) {
+				throw java.util.concurrent.CancellationException()
+			}
+			if (outFilt != null && chunkOut != null) {
+				System.arraycopy(chunkOut, 0, outFilt, i * 3, len * 3)
+			}
+			if (outD2 != null && chunkD2 != null) {
+				System.arraycopy(chunkD2, 0, outD2, i * 3, len * 3)
+			}
+		} else if (outFilt != null) {
+			System.arraycopy(x, i * 3, outFilt, i * 3, len * 3)
+		}
+		i = j
+	}
+}
+
+internal fun UnifiedCalibrationSolver.zeroPhaseButter2Chunks3(
+	x: DoubleArray,
+	n: Int,
+	t: DoubleArray,
+	valid: BooleanArray,
+	fcHz: Double,
+	scratch: ZpFilterScratch,
+	outFilt: DoubleArray?,
+	outD2: DoubleArray?,
+	chunkIn: DoubleArray,
+	chunkOut: DoubleArray,
+	chunkD2: DoubleArray?,
+	chunkT: DoubleArray,
+	pacer: CooperativePacer?,
+	passes: Int = 1,
+) {
+	outFilt?.fill(0.0, 0, n * 3)
+	outD2?.fill(0.0, 0, n * 3)
+	val tauS = 1.0 / (2.0 * PI * fcHz)
+	val nPasses = max(1, passes)
+	var i = 0
+	while (i < n) {
+		if (!valid[i]) {
+			i++
+			continue
+		}
+		var j = i
+		while (j < n && valid[j]) j++
+		val len = j - i
+		if (len >= MIN_FILTER_RUN) {
+			System.arraycopy(t, i, chunkT, 0, len)
+			System.arraycopy(x, i * 3, chunkIn, 0, len * 3)
+			val pass1 = if (nPasses > 1) {
+				scratch.ensureSlice(len, 3, needD2 = false)
+				scratch.pass1Slice
+			} else {
+				chunkOut
+			}
+			for (p in 0 until nPasses) {
+				val rem = nPasses - 1 - p
+				val dst = if ((rem and 1) == 0) chunkOut else pass1
+				val src = if (p == 0) {
+					chunkIn
+				} else if (dst === chunkOut) {
+					pass1
+				} else {
+					chunkOut
+				}
+				if (!DspFilters.zpFiltFiltExact(
+						x = src,
+						n = len,
+						d = 3,
+						t = chunkT,
+						tauS = tauS,
+						zeta = DspFilters.ZETA_BUTTER2,
+						gapResetS = GAP_RESET_S,
+						out = dst,
+						scratch = scratch,
+						pacer = pacer,
+					)
+				) {
+					throw java.util.concurrent.CancellationException()
+				}
+			}
+			if (outFilt != null) {
+				System.arraycopy(chunkOut, 0, outFilt, i * 3, len * 3)
+			}
+			if (outD2 != null && chunkD2 != null) {
+				DspFilters.centralDiff2NonUniform(
+					y = chunkOut,
+					n = len,
+					d = 3,
+					t = chunkT,
+					gapResetS = GAP_RESET_S,
+					outD2 = chunkD2,
+				)
+				System.arraycopy(chunkD2, 0, outD2, i * 3, len * 3)
+			}
+		} else if (outFilt != null) {
+			System.arraycopy(x, i * 3, outFilt, i * 3, len * 3)
 		}
 		i = j
 	}
@@ -1355,6 +1500,10 @@ private fun UnifiedCalibrationSolver.preprocessHmdKinematics(
 		System.arraycopy(hmdOkU, 0, hmdFiltValidU, 0, nU)
 	}
 
+	val posRawOut = if (workspace == null) copyTrimFloat(work3A, 3, trim, nTrim) else null
+	val quatRawOut = if (workspace == null) copyTrimFloat(work4A, 4, trim, nTrim) else null
+	val filtOkOut = if (workspace == null) BooleanArray(nTrim) { hmdFiltValidU[trim + it] } else null
+
 	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val posOut = copyTrimFloat(work3B, 3, trim, nTrim, workspace?.hmdPosOut ?: FloatArray(nTrim * 3))
 
@@ -1379,7 +1528,7 @@ private fun UnifiedCalibrationSolver.preprocessHmdKinematics(
 	val alphaOut = copyTrimFloat(work3C, 3, trim, nTrim, workspace?.hmdAlphaOut ?: FloatArray(nTrim * 3))
 
 	val okOut = BooleanArray(nTrim) { hmdOkU[trim + it] }
-	return HmdPreprocessResult(posOut, velOut, accOut, quatOut, wOut, alphaOut, okOut)
+	return HmdPreprocessResult(posOut, velOut, accOut, quatOut, wOut, alphaOut, okOut, posRawOut, quatRawOut, filtOkOut)
 }
 
 private fun findNearestValidBodyRaw(
@@ -1526,6 +1675,10 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 	alphaFilt: Array<FloatArray?>,
 	imuOkOut: Array<BooleanArray?>,
 	accelOk: Array<BooleanArray?>,
+	qRawU: Array<FloatArray?>,
+	aRawU: Array<FloatArray?>,
+	qFiltOk: Array<BooleanArray?>,
+	aFiltOk: Array<BooleanArray?>,
 ) {
 	val nU = grid.nU
 	val qStride = input.kSlots * 4
@@ -1609,6 +1762,11 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 			System.arraycopy(observedQOk, 0, qFiltValidU, 0, nU)
 		}
 
+		if (workspace == null) {
+			qRawU[k] = copyTrimFloat(work4A, 4, trim, nTrim)
+			qFiltOk[k] = BooleanArray(nTrim) { qFiltValidU[trim + it] }
+		}
+
 		zeroPhaseFilterChunks(work4A, nU, 4, grid.tU, qFiltValidU, tauS, fs.zp, work4B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 		normalizeQuatSeriesInPlace(work4B, nU)
 		qFilt[k] = copyTrimFloat(work4B, 4, trim, nTrim, workspace?.qFilt?.get(k) ?: FloatArray(nTrim * 4))
@@ -1632,6 +1790,10 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 					clearShortFilterIslands(aFiltValidU, observedAOk, nU)
 				} else {
 					System.arraycopy(observedAOk, 0, aFiltValidU, 0, nU)
+				}
+				if (workspace == null) {
+					aRawU[k] = copyTrimFloat(work3A, 3, trim, nTrim)
+					aFiltOk[k] = BooleanArray(nTrim) { aFiltValidU[trim + it] }
 				}
 				zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, aFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 				val aOkOut = workspace?.aOk?.get(k) ?: BooleanArray(nTrim)
@@ -1804,9 +1966,14 @@ internal fun UnifiedCalibrationSolver.preprocessCapture(
 	val alphaFilt = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
 	val imuOkOut = arrayOfNulls<BooleanArray>(MAX_BODY_SLOTS)
 	val accelOk = arrayOfNulls<BooleanArray>(MAX_BODY_SLOTS)
+	val qRawU = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+	val aRawU = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+	val qFiltOk = arrayOfNulls<BooleanArray>(MAX_BODY_SLOTS)
+	val aFiltOk = arrayOfNulls<BooleanArray>(MAX_BODY_SLOTS)
 	preprocessBodyTrackers(
 		input, pacer, activeSlots, rawIdxForSlot, slotHasAccel, grid, uninitImuMask, hadGlobalUninit,
 		trim, nTrim, tauS, fs, workspace, bridgeFlickerRuns, qFilt, aFilt, wFilt, alphaFilt, imuOkOut, accelOk,
+		qRawU, aRawU, qFiltOk, aFiltOk,
 	)
 
 	if (hmd.ok.none { it }) return null
@@ -1878,5 +2045,12 @@ internal fun UnifiedCalibrationSolver.preprocessCapture(
 		spliceBreakTimes = DoubleArray(spliceBreaksList.size) { spliceBreaksList[it] },
 		priorPolarityO24Idx = priorPolO24,
 		priorPolarityQuarantined = priorPolQuar,
+		hmdPosRaw = hmd.posRaw,
+		hmdQuatRaw = hmd.quatRaw,
+		hmdFiltOk = hmd.filtOk,
+		qRawU = qRawU,
+		aRawU = aRawU,
+		qFiltOk = qFiltOk,
+		aFiltOk = aFiltOk,
 	)
 }
