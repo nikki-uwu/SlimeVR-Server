@@ -596,14 +596,21 @@ class HeadingActuator @JvmOverloads constructor(
 			}
 		} else {
 			// During HMD stabilization the front-end is intentionally not advanced.
+			val limit = IkDefaults.hardPacketAgeMs(t)
 			val stamp = t.lastDataTickNs
-			if (stamp <= 0L || (now - stamp) * 1e-6 > IkDefaults.hardPacketAgeMs(t)) return
+			if (stamp <= 0L || max(0.0, (now - stamp) * 1e-6) > limit) return
 			val q = outageRotation
 			if (!t.writePhysicsRotationXyzw(q, 0)) return
 			IkMath.quatToMat3(q[0].toDouble(), q[1].toDouble(), q[2].toDouble(), q[3].toDouble(), rawMatrix)
 			matrix = rawMatrix
 			off = 0
-			if (IkDefaults.isPhysicalImuWithAccel(t) && t.accelPolarityTrusted) acc[k] = t.getAcceleration().len().toDouble()
+			if (IkDefaults.isPhysicalImuWithAccel(t) && t.accelPolarityTrusted) {
+				val accStamp = t.accelReceiptTickNs()
+				if (accStamp > 0L && max(0.0, (now - accStamp) * 1e-6) <= limit) {
+					val mag = t.getAcceleration().len().toDouble()
+					if (mag.isFinite()) acc[k] = mag
+				}
+			}
 		}
 		val qRaw = t.getRawRotation()
 		if (!IkMath.isFiniteNonZeroQuat(qRaw)) return

@@ -316,8 +316,11 @@ class TrackerAccelPolarityMonitor {
 			}
 			if (tr == null || !tr.status.sendData) continue
 			connMask = connMask or (1 shl j)
+			val limit = IkDefaults.hardPacketAgeMs(tr)
 			val ldt = tr.lastDataTickNs
-			if (ldt <= 0L || max(0.0, (nowNs - ldt) * 1e-6) > IkDefaults.hardPacketAgeMs(tr)) continue
+			if (ldt <= 0L || max(0.0, (nowNs - ldt) * 1e-6) > limit) continue
+			val accNs = tr.accelReceiptTickNs()
+			if (accNs <= 0L || max(0.0, (nowNs - accNs) * 1e-6) > limit) continue
 			val qRaw = tr.getRawRotation()
 			val aSens = tr.getRawSensorAcceleration()
 			if (!IkMath.isFiniteNonZeroQuat(qRaw) || !IkMath.isFiniteVec3(aSens)) continue

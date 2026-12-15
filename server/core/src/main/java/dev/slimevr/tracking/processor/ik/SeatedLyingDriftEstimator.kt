@@ -586,7 +586,10 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 		var pDc = (0.5 * psdScale * fftRe[0] * fftRe[0]) * df
 		var pDcAc = 0.0
 		var pPost = 0.0
+		val maxFreqHz = max(STFT_DC_MAX_HZ, STFT_POST_MAX_HZ)
 		for (k in 1 until halfN) {
+			val f = k * df
+			if (f >= maxFreqHz) break
 			val km = STFT_NFFT - k
 			val reSum = fftRe[k] + fftRe[km]
 			val reDiff = fftRe[km] - fftRe[k]
@@ -594,7 +597,6 @@ class SeatedLyingDriftEstimator @JvmOverloads constructor(
 			val imDiff = fftIm[k] - fftIm[km]
 			val uPow2 = 0.25 * (reSum * reSum + imDiff * imDiff)
 			val vPow2 = 0.25 * (imSum * imSum + reDiff * reDiff)
-			val f = k * df
 			if (f < STFT_DC_MAX_HZ) {
 				pDc += (psdScale * uPow2) * df
 				pDcAc += (psdScale * vPow2) * df
