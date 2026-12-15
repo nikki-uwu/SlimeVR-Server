@@ -60,8 +60,11 @@ class Phase3LyingArmsTest {
 
 		private val arenaField = BackgroundReferenceEstimator::class.java.getDeclaredField("arena").apply { isAccessible = true }
 		private val actuatorArmsField = HeadingActuator::class.java.getDeclaredField("arms").apply { isAccessible = true }
+		private val lyingOwnerMaskField = HeadingActuator::class.java.getDeclaredField("lyingArmBgOwnerMask").apply { isAccessible = true }
 
 		private fun arenaOf(bg: BackgroundReferenceEstimator): BgWindow = arenaField.get(bg) as BgWindow
+
+		private fun lyingOwnerMask(actuator: HeadingActuator): Int = lyingOwnerMaskField.getInt(actuator)
 
 		private fun isArmAcquired(actuator: HeadingActuator, side: Int): Boolean {
 			val arr = actuatorArmsField.get(actuator) as Array<*>
@@ -104,7 +107,7 @@ class Phase3LyingArmsTest {
 		}
 	}
 
-	private enum class LyingPose { SUPINE, PRONE, PROPPED_PRONE, LEFT_SIDE, RIGHT_SIDE, UPRIGHT, BENT_OVER }
+	private enum class LyingPose { SUPINE, PRONE, PROPPED_PRONE, LEFT_SIDE, RIGHT_SIDE, UPRIGHT, BENT_OVER, SEATED_IN_BED }
 
 	/**
 	 * Synthesizes 50 Hz rigid lying-body + independently moving 6-DoF hand-controller arms
@@ -171,7 +174,7 @@ class Phase3LyingArmsTest {
 				mulQuat(q1, 0, q2, 0, qBase, 0)
 			}
 
-			LyingPose.UPRIGHT -> {
+			LyingPose.UPRIGHT, LyingPose.SEATED_IN_BED -> {
 				qBase[0] = 0.0
 				qBase[1] = 0.0
 				qBase[2] = 0.0
@@ -679,8 +682,9 @@ class Phase3LyingArmsTest {
 			pLeft: DoubleArray?,
 			pRight: DoubleArray?,
 			onTick: ((Int, DoubleArray) -> Unit)? = null,
+			fresh: BooleanArray? = null,
 		) {
-			input.packet(ns, qImu, aWorld, pHmd, qHmd, pLeft, pRight)
+			input.packet(ns, qImu, aWorld, pHmd, qHmd, pLeft, pRight, fresh = fresh)
 			val bus = input.bus
 			bus.updateFromSkeleton(input.skeleton, ns)
 			posture.updateFromSkeleton(input.skeleton, ns, bus, null)
@@ -720,6 +724,12 @@ class Phase3LyingArmsTest {
 			withHands: Boolean = true,
 			hmdYOverride: Double = Double.NaN,
 			onTick: ((Int, DoubleArray) -> Unit)? = null,
+			withLeftHand: Boolean = withHands,
+			withRightHand: Boolean = withHands,
+			chestAccelMps2: Double = 0.0,
+			fresh: BooleanArray? = null,
+			rollStartDeg: Double = 0.0,
+			rollEndDeg: Double = 0.0,
 		) {
 			val frames = (durationS * 50.0).toInt()
 			val qImu = DoubleArray(36)
@@ -729,6 +739,8 @@ class Phase3LyingArmsTest {
 			val pLeft = DoubleArray(3)
 			val pRight = DoubleArray(3)
 			val qBase = DoubleArray(4)
+			val qRoll = DoubleArray(4)
+			val qChest = DoubleArray(4)
 			val qDrift = DoubleArray(4)
 			val qArmTrue = DoubleArray(4)
 			val qTmp = DoubleArray(4)
@@ -763,7 +775,7 @@ class Phase3LyingArmsTest {
 					mulQuat(q1, 0, q2, 0, qBase, 0)
 				}
 
-				LyingPose.UPRIGHT -> {
+				LyingPose.UPRIGHT, LyingPose.SEATED_IN_BED -> {
 					qBase[0] = 0.0
 					qBase[1] = 0.0
 					qBase[2] = 0.0
@@ -773,29 +785,51 @@ class Phase3LyingArmsTest {
 				LyingPose.BENT_OVER -> quatFromAxisAngle(1.0, 0.0, 0.0, -70.0 * DEG_TO_RAD, qBase, 0)
 			}
 
+			val qLegsHorizontal = DoubleArray(4)
+			quatFromAxisAngle(1.0, 0.0, 0.0, 0.5 * PI, qLegsHorizontal, 0)
+
 			val defaultHmdY = when (pose) {
 				LyingPose.UPRIGHT -> 1.60
 				LyingPose.BENT_OVER -> 1.05
+				LyingPose.SEATED_IN_BED -> 0.85
 				else -> 0.45
 			}
 			val baseHmdY = if (hmdYOverride.isFinite()) hmdYOverride else defaultHmdY
 			val dEff = FORE_LEN + GRIP_EXTRA
+			val hasRoll = rollStartDeg != 0.0 || rollEndDeg != 0.0
 
 			for (step in 0 until frames) {
 				val t = frame * 0.02
 				val ns = 1_000_000_000L + frame * 20_000_000L
+				if (hasRoll) {
+					val u = if (frames > 1) step.toDouble() / (frames - 1) else 1.0
+					val rollRad = (rollStartDeg + (rollEndDeg - rollStartDeg) * u) * DEG_TO_RAD
+					quatFromAxisAngle(0.0, 0.0, 1.0, rollRad, qRoll, 0)
+					mulQuat(qRoll, 0, qBase, 0, qChest, 0)
+				} else {
+					qBase.copyInto(qChest)
+				}
 				pHmd[0] = 0.002 * sin(2.0 * PI * 0.31 * t)
 				pHmd[1] = baseHmdY
 				pHmd[2] = 0.002 * cos(2.0 * PI * 0.27 * t)
-				qBase.copyInto(qHmd)
-				for (k in 0..6) qBase.copyInto(qImu, 4 * k)
+				qChest.copyInto(qHmd)
+				for (k in 0..6) {
+					if (pose == LyingPose.SEATED_IN_BED && k >= 3) {
+						qLegsHorizontal.copyInto(qImu, 4 * k)
+					} else {
+						qChest.copyInto(qImu, 4 * k)
+					}
+				}
 				aWorld.fill(0.0)
+				if (chestAccelMps2 != 0.0) {
+					aWorld[2 * 3 + 1] = chestAccelMps2
+				}
 
 				IkMath.quatToMat3(qHmd[0], qHmd[1], qHmd[2], qHmd[3], matCh)
 				val neckX = pHmd[0] + 0.08 * matCh[2] - 0.145 * matCh[1]
 				val neckY = pHmd[1] + 0.08 * matCh[5] - 0.145 * matCh[4]
 				val neckZ = pHmd[2] + 0.08 * matCh[8] - 0.145 * matCh[7]
-				IkMath.quatToMat3(qBase[0], qBase[1], qBase[2], qBase[3], matCh)
+				IkMath.quatToMat3(qChest[0], qChest[1], qChest[2], qChest[3], matCh)
 
 				for (side in 0..1) {
 					val sign = if (side == 0) -1.0 else 1.0
@@ -851,9 +885,10 @@ class Phase3LyingArmsTest {
 					aWorld,
 					pHmd,
 					qHmd,
-					if (withHands) pLeft else null,
-					if (withHands) pRight else null,
+					if (withLeftHand) pLeft else null,
+					if (withRightHand) pRight else null,
 					onTick,
+					fresh,
 				)
 			}
 		}
@@ -1226,6 +1261,745 @@ class Phase3LyingArmsTest {
 				f = feedLyingPose(input, bg, LyingPose.SUPINE, 20.0, f, driftLeftDeg = 22.0, driftRightDeg = -18.0, chestAccelMps2 = 4.0)
 				val publishedAfterHighG = bg.solveWindowSyncForReplay(input.now, 0.0)
 				assertFalse(publishedAfterHighG, "Sustained 4.0 m/s^2 RMS chest accel must expire chest anchor to HOLD")
+				assertFalse(bg.getLatestLyingArmResult().valid, "Chest-anchor expiry must explicitly withdraw latestLyingArm")
+			} finally {
+				bg.shutdown()
+			}
+		}
+	}
+
+	/**
+	 * Invariant: A physical prone roll invalidates both same-solveSeq pre-roll commands and delayed
+	 * pre-roll publications, and prevents BgRef HMM bridging across the press; post-roll recovery
+	 * resumes cleanly only after fresh post-release evidence arrives.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testSupineToProneToSupineRollInvalidatesPreRollCommandAndDelayedResult() {
+		// Part A: Actuator same-seq revival and delayed pre-roll publication rejection
+		BackgroundInput().use { input ->
+			val otpe = OnlineTrackerPositionEstimator()
+			val seated = SeatedLyingDriftEstimator()
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			val actuator = HeadingActuator(otpe, null, seated, bg)
+			val posture = PostureAndStandingState()
+			val bus = input.bus
+			try {
+				otpe.onMountingOrFullReset()
+				actuator.onFullReset()
+				bg.onFullReset()
+
+				val qImu = DoubleArray(36)
+				val aWorld = DoubleArray(27)
+				val pHmd = doubleArrayOf(0.0, 0.45, 0.0)
+				val qHmd = DoubleArray(4)
+				val qSupine = DoubleArray(4)
+				val qProne = DoubleArray(4)
+				quatFromAxisAngle(1.0, 0.0, 0.0, 0.5 * PI, qSupine, 0)
+				quatFromAxisAngle(1.0, 0.0, 0.0, -0.5 * PI, qProne, 0)
+
+				var nowNs = System.nanoTime()
+				fun step(idx: Int, qPose: DoubleArray, simSec: Double, lr: BackgroundReferenceEstimator.LyingArmResult?) {
+					nowNs += 20_000_000L
+					pHmd[0] = 0.002 * sin(idx * 0.1)
+					qPose.copyInto(qHmd)
+					for (k in 0..8) qPose.copyInto(qImu, 4 * k)
+					aWorld.fill(0.0)
+					aWorld[7 * 3] = 2.5 * sin(idx * 0.25)
+					aWorld[8 * 3] = 2.5 * cos(idx * 0.25)
+					input.packet(nowNs, qImu, aWorld, pHmd, qHmd)
+					bus.updateFromSkeleton(input.skeleton, nowNs)
+					posture.updateFromSkeleton(input.skeleton, nowNs, bus, null)
+					otpe.updateFromSkeleton(input.skeleton, nowNs, bus, posture)
+					actuator.ingestPreHeadingFromSkeleton(input.skeleton, nowNs, bus, posture)
+					actuator.stepHeading(null, simSec, 0.02, lr)
+				}
+
+				fun makeSynth(seq: Long, tPub: Double, ev: Double) = BackgroundReferenceEstimator.LyingArmResult().apply {
+					valid = true
+					chestAnchored = true
+					solveSeq = seq
+					solveEpoch = bg.solveEpoch()
+					rc = actuator.currentRc
+					mountEpoch = bg.getCurrentMountEpoch()
+					topologyMode6T = false
+					tPubSec = tPub
+					windowEndTSec = max(tPub, ev)
+					chestYawDeg = 0.0
+					chestSigmaDeg = 6.0
+					activeMask = 3
+					psiLeftDeg = 25.0
+					psiRightDeg = -20.0
+					sigmaLeftDeg = 7.0
+					sigmaRightDeg = 7.0
+					obsLeft = BackgroundReferenceEstimator.OBS_OBSERVED
+					obsRight = BackgroundReferenceEstimator.OBS_OBSERVED
+					evidenceLeftSec = ev
+					evidenceRightSec = ev
+					epochLeft = bg.getArmEpoch(0)
+					epochRight = bg.getArmEpoch(1)
+				}
+
+				for (i in 0 until 200) step(i, qSupine, i * 0.02, null)
+				val synth1 = makeSynth(seq = 1L, tPub = 4.0, ev = 3.9)
+				for (i in 0 until 50) step(200 + i, qSupine, 4.0 + (i + 1) * 0.02, synth1)
+				val lPreRoll = actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+				val rPreRoll = actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+				assertTrue(lPreRoll > 0.5 && rPreRoll < -0.5, "Supine arms must slew before prone roll ($lPreRoll, $rPreRoll)")
+
+				// Roll prone for 10 ticks (t = 5.02..5.20 s)
+				for (i in 0 until 10) step(250 + i, qProne, 5.0 + (i + 1) * 0.02, synth1)
+				assertEquals(lPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12)
+				assertEquals(rPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+
+				// Return supine with zero new evidence (same solveSeq = 1) -> must NOT resume
+				for (i in 0 until 50) step(260 + i, qSupine, 5.2 + (i + 1) * 0.02, synth1)
+				assertEquals(lPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Same-seq pre-roll command must NOT revive after prone release")
+				assertEquals(rPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Same-seq pre-roll command must NOT revive after prone release")
+
+				// Delayed pre-roll solve (solveSeq = 2, evidence = 4.9 <= 5.20) -> must be rejected
+				val synth2 = makeSynth(seq = 2L, tPub = 4.9, ev = 4.9)
+				for (i in 0 until 30) step(310 + i, qSupine, 6.2 + (i + 1) * 0.02, synth2)
+				assertEquals(lPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Delayed pre-roll publication must NOT revive after prone release")
+				assertEquals(rPreRoll, actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Delayed pre-roll publication must NOT revive after prone release")
+
+				// Fresh post-roll solve (solveSeq = 3, evidence = 6.85 > 5.20) -> must resume cleanly
+				val synth3 = makeSynth(seq = 3L, tPub = 6.85, ev = 6.85)
+				for (i in 0 until 50) step(340 + i, qSupine, 6.85 + (i + 1) * 0.02, synth3)
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) > lPreRoll + 0.5, "Fresh post-roll L_UA must resume slewing")
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rPreRoll - 0.5, "Fresh post-roll R_UA must resume slewing")
+			} finally {
+				bg.shutdown()
+			}
+		}
+
+		// Part B: Full closed-loop BgRef + HeadingActuator supine -> smooth prone roll -> supine
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 50.0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+			assertTrue(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) > 4.0)
+			assertTrue(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < -4.0)
+
+			// Smooth 6 s roll (30 deg/s) supine -> prone, hold 10 s prone (same orientation frame), smooth 6 s roll prone -> supine
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 6.0, driftLeftDeg = 22.0, driftRightDeg = -18.0, withHands = false, rollStartDeg = 0.0, rollEndDeg = 180.0)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 10.0, driftLeftDeg = 22.0, driftRightDeg = -18.0, withHands = false, rollStartDeg = 180.0, rollEndDeg = 180.0)
+			val lPreRoll = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rPreRoll = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 6.0, driftLeftDeg = -15.0, driftRightDeg = 15.0, withHands = false, rollStartDeg = 180.0, rollEndDeg = 0.0)
+
+			// Supine with hands OFF + brief 0.4 s hand glitch + hands OFF -> must hold exact pre-roll angle (no HMM bridging)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 18.0, driftLeftDeg = -15.0, driftRightDeg = 15.0, withHands = false)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 0.4, driftLeftDeg = -15.0, driftRightDeg = 15.0, withHands = true)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 16.0, driftLeftDeg = -15.0, driftRightDeg = 15.0, withHands = false)
+			assertEquals(lPreRoll, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Post-roll hands-OFF/glitch must hold exact pre-roll L_UA")
+			assertEquals(rPreRoll, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Post-roll hands-OFF/glitch must hold exact pre-roll R_UA")
+
+			// Turn hands ON supine with new drift (-15 / +15) -> fresh post-roll evidence must converge cleanly
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 75.0, driftLeftDeg = -15.0, driftRightDeg = 15.0, withHands = true)
+			val lRecovered = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rRecovered = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(abs(lRecovered - (-15.0)) < 4.5, "Fresh post-roll L_UA must converge near -15 deg (got $lRecovered)")
+			assertTrue(abs(rRecovered - 15.0) < 4.5, "Fresh post-roll R_UA must converge near +15 deg (got $rRecovered)")
+			assertEquals(0.0, ep.maxBodyAbsDeg, 1e-12, "Body slots 0..6 must stay exact 0.000 deg throughout roll episode")
+		}
+	}
+
+	/**
+	 * Invariant: Right-only lying publications never disarm Left (strict 0/1/2 x 0/1/2 per-arm
+	 * independence), and a side-lying press invalidates only the pressed side while the free side
+	 * retains uninterrupted authority.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testSideLyingPressInvalidatesOnlyPressedSideAndPreservesZeroOneTwoIndependence() {
+		// Part A: Right-only publication vs Right-stopped control -> Left trajectory bit-exact (1e-12)
+		val leftTraceWithRightPub = ArrayList<Double>()
+		val leftTraceWithoutRightPub = ArrayList<Double>()
+		var rightSeqBefore = 0L
+		var rightSeqAfter = 0L
+		var leftStart = 0.0
+		var leftEnd = 0.0
+
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 35.0, driftRightDeg = -32.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 40.0, driftLeftDeg = 35.0, driftRightDeg = -32.0)
+			// 2 s quiet pause across the t = 45.0 s solve so Left's last hand sample ends strictly before
+			// solve #2 (preventing a Left re-solve with pooledRadius() at t = 60.0 s)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 2.0, driftLeftDeg = 35.0, driftRightDeg = -32.0, withHands = false)
+			rightSeqBefore = ep.bg.getLatestLyingArmResult().sideSeqRight
+			leftStart = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			ep.runPoseSegment(
+				LyingPose.SUPINE,
+				durationS = 50.0,
+				driftLeftDeg = 35.0,
+				driftRightDeg = -32.0,
+				withLeftHand = false,
+				withRightHand = true,
+				onTick = { _, cur -> leftTraceWithRightPub.add(cur[IkDefaults.IMU_L_UA]) },
+			)
+			rightSeqAfter = ep.bg.getLatestLyingArmResult().sideSeqRight
+			leftEnd = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			assertTrue(abs(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) - (-32.0)) < 4.5, "Active Right must converge")
+		}
+
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 35.0, driftRightDeg = -32.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 40.0, driftLeftDeg = 35.0, driftRightDeg = -32.0)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 2.0, driftLeftDeg = 35.0, driftRightDeg = -32.0, withHands = false)
+			ep.runPoseSegment(
+				LyingPose.SUPINE,
+				durationS = 50.0,
+				driftLeftDeg = 35.0,
+				driftRightDeg = -32.0,
+				withLeftHand = false,
+				withRightHand = false,
+				onTick = { _, cur -> leftTraceWithoutRightPub.add(cur[IkDefaults.IMU_L_UA]) },
+			)
+		}
+
+		assertTrue(rightSeqAfter > rightSeqBefore, "Right must publish a fresh sideSeqRight while Left is still ($rightSeqBefore -> $rightSeqAfter)")
+		assertTrue(leftEnd > leftStart + 0.5, "Left must keep slewing smoothly instead of being disarmed by Right ($leftStart -> $leftEnd)")
+		assertEquals(leftTraceWithRightPub.size, leftTraceWithoutRightPub.size)
+		var maxDiff = 0.0
+		for (i in leftTraceWithRightPub.indices) {
+			val d = abs(leftTraceWithRightPub[i] - leftTraceWithoutRightPub[i])
+			if (d > maxDiff) maxDiff = d
+		}
+		assertEquals(0.0, maxDiff, 1e-12, "Left trajectory must be bit-exact regardless of Right-only publications (maxDiff=$maxDiff)")
+
+		// Standalone 1-arm Left-only supine episode recovers Left cleanly with Right untouched
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 22.0, driftRightDeg = -18.0, withLeftHand = true, withRightHand = false)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 110.0, driftLeftDeg = 22.0, driftRightDeg = -18.0, withLeftHand = true, withRightHand = false)
+			assertTrue(abs(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) - 22.0) < 4.0, "Left-only supine must recover L_UA")
+			assertEquals(0.0, ep.maxSlotAbsDeg[IkDefaults.IMU_R_UA], 1e-12, "Absent Right controller must keep R_UA at 0.0")
+		}
+
+		// Part B: Side-lying press invalidates ONLY the pressed Left arm; free Right retains authority
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 40.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			val lBeforeSide = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rBeforeSide = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(lBeforeSide > 2.0 && rBeforeSide < -2.0, "Both arms must acquire supine before side roll ($lBeforeSide, $rBeforeSide)")
+
+			// Roll onto Left side (15 s) then return supine with hands OFF (20 s)
+			ep.runPoseSegment(LyingPose.LEFT_SIDE, durationS = 15.0, driftLeftDeg = 28.0, driftRightDeg = -26.0, withHands = false)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 20.0, driftLeftDeg = 28.0, driftRightDeg = -26.0, withHands = false)
+
+			assertEquals(lBeforeSide, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Pressed L_UA must remain disarmed after returning supine with hands OFF")
+			assertTrue(
+				ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rBeforeSide - 1.0,
+				"Unpressed R_UA must retain uninterrupted authority ($rBeforeSide -> ${ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)})",
+			)
+			assertEquals(2, lyingOwnerMask(ep.actuator), "Only unpressed Right (bit 1) may retain lying owner mask")
+		}
+	}
+
+	/**
+	 * Invariant: High-G chest-anchor expiry and background-only chestShift explicitly revoke
+	 * latestLyingArm and disarm HeadingActuator to HOLD, and an out-and-back roll inside a single
+	 * 2-s block increases chestSigmaDeg above quiet baseline.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testHighGChestAnchorExpiryAndBackgroundChestShiftRevokeActuatorToHold() {
+		// Part A: Closed-loop high-G chest expiry revokes latestLyingArm and disarms actuator to HOLD
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 40.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			assertTrue(ep.bg.getLatestLyingArmResult().valid, "Supine recovery must establish valid latestLyingArm")
+			assertEquals(3, lyingOwnerMask(ep.actuator), "Both arms must own lying authority before high-G")
+
+			// Sustained 4.0 m/s^2 chest accel over 30 s expires chest anchor > 12 deg at tPub -> explicit withdrawal
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 30.0, driftLeftDeg = 28.0, driftRightDeg = -26.0, withHands = false, chestAccelMps2 = 4.0)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 2.0, driftLeftDeg = 28.0, driftRightDeg = -26.0, withHands = false)
+			assertFalse(ep.bg.getLatestLyingArmResult().valid, "High-G expiry must explicitly withdraw latestLyingArm")
+			assertEquals(0, lyingOwnerMask(ep.actuator), "Withdrawn chest anchor must drop lyingArmBgOwnerMask to 0")
+
+			val lAfterExpiry = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rAfterExpiry = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 10.0, driftLeftDeg = 28.0, driftRightDeg = -26.0, withHands = false)
+			assertEquals(lAfterExpiry, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Expired chest anchor must HOLD L_UA with 0.000 deg slew")
+			assertEquals(rAfterExpiry, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Expired chest anchor must HOLD R_UA with 0.000 deg slew")
+			assertEquals(0, lyingOwnerMask(ep.actuator))
+		}
+
+		// Part B: Out-and-back 90-deg roll inside a single 2-s block increases chestSigmaDeg above quiet baseline
+		var sigmaQuiet = 0.0
+		var sigmaOutAndBack = 0.0
+		BackgroundInput(offsets = RIG_OFFSETS).use { input ->
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			try {
+				bg.setBoneOffsetsFromSkeleton(input.skeleton)
+				var f = feedLyingPose(input, bg, LyingPose.SUPINE, 2.0, 0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				bg.onYawReset()
+				feedLyingPose(input, bg, LyingPose.SUPINE, 32.0, f, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				assertTrue(bg.solveWindowSyncForReplay(input.now, 0.0))
+				sigmaQuiet = bg.getLatestLyingArmResult().chestSigmaDeg
+			} finally {
+				bg.shutdown()
+			}
+		}
+		BackgroundInput(offsets = RIG_OFFSETS).use { input ->
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			try {
+				bg.setBoneOffsetsFromSkeleton(input.skeleton)
+				var f = feedLyingPose(input, bg, LyingPose.SUPINE, 2.0, 0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				bg.onYawReset()
+				f = feedLyingPose(input, bg, LyingPose.SUPINE, 8.0, f, driftLeftDeg = 22.0, driftRightDeg = -18.0, continuousPhase = true)
+				// Single 1.6 s out-and-back 90-deg roll inside one 2-s block (identical start & end orientation!)
+				val qSupine = DoubleArray(4)
+				val qRoll = DoubleArray(4)
+				val qChest = DoubleArray(4)
+				val qImu = DoubleArray(36)
+				val aWorld = DoubleArray(27)
+				val pHmd = DoubleArray(3)
+				quatFromAxisAngle(1.0, 0.0, 0.0, 0.5 * PI, qSupine, 0)
+				for (step in 0 until 80) {
+					val ns = 1_000_000_000L + f * 20_000_000L
+					val tri = if (step < 40) step / 40.0 else (79 - step) / 39.0
+					quatFromAxisAngle(0.0, 0.0, 1.0, 90.0 * DEG_TO_RAD * tri, qRoll, 0)
+					mulQuat(qRoll, 0, qSupine, 0, qChest, 0)
+					pHmd[0] = 0.002 * sin(2.0 * PI * 0.31 * f * 0.02)
+					pHmd[1] = 0.45
+					pHmd[2] = 0.002 * cos(2.0 * PI * 0.27 * f * 0.02)
+					for (k in 0..8) qChest.copyInto(qImu, 4 * k)
+					input.send(bg, ns, qImu, aWorld, pHmd, qChest, null, null)
+					f++
+				}
+				feedLyingPose(input, bg, LyingPose.SUPINE, 22.4, f, driftLeftDeg = 22.0, driftRightDeg = -18.0, continuousPhase = true)
+				assertTrue(bg.solveWindowSyncForReplay(input.now, 0.0))
+				sigmaOutAndBack = bg.getLatestLyingArmResult().chestSigmaDeg
+			} finally {
+				bg.shutdown()
+			}
+		}
+		assertTrue(
+			sigmaOutAndBack > sigmaQuiet + 0.5,
+			"Out-and-back 90-deg intra-block roll must increase chestSigmaDeg ($sigmaQuiet -> $sigmaOutAndBack)",
+		)
+
+		// Part C: Background-only chestShift (without online ring.chestChanged) revokes latestLyingArm
+		BackgroundInput(offsets = RIG_OFFSETS).use { input ->
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			try {
+				bg.setBoneOffsetsFromSkeleton(input.skeleton)
+				var f = feedLyingPose(input, bg, LyingPose.SUPINE, 2.0, 0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				bg.onYawReset()
+				f = feedLyingPose(input, bg, LyingPose.SUPINE, 32.0, f, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				assertTrue(bg.solveWindowSyncForReplay(input.now, 0.0))
+				assertTrue(bg.getLatestLyingArmResult().valid)
+
+				// Simulate persistent background body.chestShift advancing prior.shoulderSince
+				arenaOf(bg).prior.chestShift(bg.getSimTimeSec(input.now))
+				f = feedLyingPose(input, bg, LyingPose.SUPINE, 2.0, f, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+				assertFalse(bg.solveWindowSyncForReplay(input.now, 0.0), "Background chestShift must suppress publication")
+				assertFalse(bg.getLatestLyingArmResult().valid, "Background chestShift must explicitly withdraw latestLyingArm")
+			} finally {
+				bg.shutdown()
+			}
+		}
+	}
+
+	/**
+	 * Invariant: Transient wireless chest RF dropout (600 ms) remains pure HOLD (0.000 deg slew,
+	 * lyingPressEndSec NOT latched) and resumes the still-valid solveSeq immediately upon reconnect
+	 * without requiring a new background solve (LESSONS_LEARNED.md Sec 26 / alpha-v2 audit).
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testTransientChestRfDropoutDuringLyingRemainsHoldAndResumesWithoutBlacklist() {
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 35.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			assertTrue(ep.bg.getLatestLyingArmResult().valid, "Supine lying solve must be valid before chest RF dropout")
+			val seqBefore = ep.bg.getLatestLyingArmResult().solveSeq
+			val lBefore = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rBefore = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(lBefore > 1.0 && lBefore < 22.0, "L_UA must be mid-slew before RF dropout (got $lBefore)")
+			assertTrue(rBefore < -1.0 && rBefore > -20.0, "R_UA must be mid-slew before RF dropout (got $rBefore)")
+
+			// 600 ms transient chest RF dropout (fresh[2] = false)
+			val chestDropped = BooleanArray(9) { it != 2 }
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 0.60, driftLeftDeg = 28.0, driftRightDeg = -26.0, fresh = chestDropped)
+			assertEquals(lBefore, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Chest RF dropout must HOLD L_UA")
+			assertEquals(rBefore, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Chest RF dropout must HOLD R_UA")
+			assertEquals(0, lyingOwnerMask(ep.actuator), "Chest RF dropout must drop lyingArmBgOwnerMask to 0")
+
+			// Reconnect chest supine for 4.0 s (same solveSeq, no new BgRef solve yet!) -> must resume immediately
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			assertEquals(seqBefore, ep.bg.getLatestLyingArmResult().solveSeq, "No new BgRef solve should be needed to resume")
+			assertTrue(
+				ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) > lBefore + 1.0,
+				"L_UA must resume slewing immediately after transient chest RF dropout ($lBefore -> ${ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)})",
+			)
+			assertTrue(
+				ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rBefore - 1.0,
+				"R_UA must resume slewing immediately after transient chest RF dropout ($rBefore -> ${ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)})",
+			)
+		}
+	}
+
+	/**
+	 * Invariant: Sitting up in bed (inSeat == true, up[2] >= 0.45) immediately clears
+	 * lyingArmBgOwnerMask and disarms pre-sit lying commands; warm standing -> lying -> standing
+	 * preserves standing ArmPrior bit-for-bit across lying solves with < 1.0 deg handoff continuity.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testSittingUpInBedClearsOwnerMaskAndWarmStandingToLyingToStandingPreservesPrior() {
+		// Part A: Sitting up in bed (inSeat == true, up[2] >= 0.45) clears owner mask immediately
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 35.0, driftLeftDeg = 28.0, driftRightDeg = -26.0)
+			assertTrue(ep.actuator.isInSeatedMode())
+			assertEquals(3, lyingOwnerMask(ep.actuator), "Both arms must own lying authority while supine")
+			val lBeforeSit = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+			val rBeforeSit = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(lBeforeSit > 1.0 && rBeforeSit < -1.0)
+
+			// Sit up in bed (torso upright up[2] = 1.0 >= 0.45, legs horizontal on mattress -> inSeat stays true)
+			ep.runPoseSegment(LyingPose.SEATED_IN_BED, durationS = 5.0, withHands = false)
+			assertTrue(ep.actuator.isInSeatedMode(), "Sitting up in bed must remain in seated mode")
+			assertEquals(0, lyingOwnerMask(ep.actuator), "Sitting up in bed must clear lyingArmBgOwnerMask immediately")
+			assertEquals(lBeforeSit, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12)
+			assertEquals(rBeforeSit, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12)
+
+			// Lie back down without new evidence -> pre-sit command must stay disarmed
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 8.0, withHands = false)
+			assertEquals(lBeforeSit, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Re-lying without new evidence must NOT revive pre-sit L_UA")
+			assertEquals(rBeforeSit, ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Re-lying without new evidence must NOT revive pre-sit R_UA")
+			assertEquals(0, lyingOwnerMask(ep.actuator), "Re-lying without new evidence must not claim lyingArmBgOwnerMask")
+		}
+
+		// Part B: Warm standing -> lying -> standing preserves standing ArmPrior bit-for-bit
+		// Walking > 300 s (WINDOW_S) populates exiting-window ArmPrior (weight, gripLoss, distance, combined)
+		ClosedLoopEpisode().use { ep ->
+			ep.runWalkingSegment(durationS = 330.0, driftLeftDeg = 20.0, driftRightDeg = -16.0, withHands = true)
+			assertTrue(ep.bg.getLatestResult().valid, "Warm standing walking must publish valid body+arm result")
+			assertTrue(isArmAcquired(ep.actuator, 0) && isArmAcquired(ep.actuator, 1), "Standing walking must acquire both arms")
+
+			// Enter supine lying (first 25 s transitions tailIsLying -> true), then snapshot warm ArmPrior
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 25.0, driftLeftDeg = 20.0, driftRightDeg = -16.0, withHands = true)
+			val arena = arenaOf(ep.bg)
+			val snapTwist = DoubleArray(2) { arena.prior.arms[it].twist }
+			val snapWeight = DoubleArray(2) { arena.prior.arms[it].weight }
+			val snapRadius = DoubleArray(2) { arena.prior.arms[it].radius }
+			val snapGrip = Array(2) { arena.prior.arms[it].gripLoss.copyOf() }
+			val snapDistGauge = IntArray(2) { arena.prior.arms[it].distance.gauge }
+			val snapDistTime = DoubleArray(2) { arena.prior.arms[it].distance.time }
+			val snapCombGauge = IntArray(2) { arena.prior.arms[it].combined.gauge }
+			val snapCombTime = DoubleArray(2) { arena.prior.arms[it].combined.time }
+			val snapLastEv = DoubleArray(2) { arena.prior.arms[it].lastEvidence }
+			val bodyBeforeLying = DoubleArray(7) { ep.actuator.getAppliedYawDeg(it) }
+			for (side in 0..1) {
+				assertTrue(snapWeight[side] > 0.0 && snapRadius[side] > 0.0, "ArmPrior[$side] must be warm before lying")
+				assertTrue(snapDistGauge[side] >= 0 && snapCombGauge[side] >= 0, "ArmPrior[$side].distance/combined must be populated before lying")
+			}
+
+			// Run 75 s of supine lying (5 lying BgRef solves) -> ArmPrior must be bit-preserved and body 0..6 unchanged
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 75.0, driftLeftDeg = 20.0, driftRightDeg = -16.0, withHands = true)
+			assertTrue(ep.bg.getLatestLyingArmResult().valid, "Supine lying after warm standing must anchor and publish")
+			for (k in 0..6) {
+				assertEquals(bodyBeforeLying[k], ep.actuator.getAppliedYawDeg(k), 1e-12, "Body slot $k must stay exact during lying")
+			}
+			for (side in 0..1) {
+				val p = arena.prior.arms[side]
+				assertEquals(snapTwist[side], p.twist, "ArmPrior[$side].twist must be bit-preserved across lying")
+				assertEquals(snapWeight[side], p.weight, 0.0, "ArmPrior[$side].weight must be bit-preserved across lying")
+				assertEquals(snapRadius[side], p.radius, 0.0, "ArmPrior[$side].radius must be bit-preserved across lying")
+				assertTrue(snapGrip[side].contentEquals(p.gripLoss), "ArmPrior[$side].gripLoss must be bit-preserved across lying")
+				assertEquals(snapDistGauge[side], p.distance.gauge, "ArmPrior[$side].distance.gauge must be bit-preserved")
+				assertEquals(snapDistTime[side], p.distance.time, 0.0, "ArmPrior[$side].distance.time must be bit-preserved")
+				assertEquals(snapCombGauge[side], p.combined.gauge, "ArmPrior[$side].combined.gauge must be bit-preserved")
+				assertEquals(snapCombTime[side], p.combined.time, 0.0, "ArmPrior[$side].combined.time must be bit-preserved")
+				assertEquals(snapLastEv[side], p.lastEvidence, 0.0, "ArmPrior[$side].lastEvidence must be bit-preserved")
+			}
+
+			// Stand back up -> continuous handoff (< 1.0 deg jump) and converged standing arms
+			ep.resetJumpTracker()
+			ep.runWalkingSegment(durationS = 75.0, driftLeftDeg = 20.0, driftRightDeg = -16.0, withHands = true)
+			assertTrue(ep.maxStepJumpDeg < 1.0, "Warm standing -> lying -> standing handoff must stay continuous (maxJump=${ep.maxStepJumpDeg})")
+			assertTrue(abs(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) - 20.0) < 4.5)
+			assertTrue(abs(ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) - (-16.0)) < 4.5)
+		}
+	}
+
+	/**
+	 * Invariant: (a) A returning arm after K >= 2 sibling-only solves receives a strictly newer
+	 * monotonic sideSeq without colliding with historical absent-side solveSeq fallbacks;
+	 * (b) Sitting up in bed flushes lyingPressEndSec before pendingTick early-return so a
+	 * subsequent stand-up (forgetCommands(retainAcquisition=true)) -> re-lie still rejects delayed
+	 * pre-sit lying publications whose evidence exceeds pre-sit lyingEvidence.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testReturningArmNoSideSeqCollisionAndSitUpStandUpRelieRejectsDelayedPreSit() {
+		// (a) Right pressed/absent across K >= 2 Left-only solves -> Right returns supine and recovers immediately
+		ClosedLoopEpisode().use { ep ->
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 4.0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+			ep.yawReset()
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 32.0, driftLeftDeg = 22.0, driftRightDeg = -18.0)
+			assertTrue(ep.bg.getLatestLyingArmResult().valid)
+
+			// Roll onto Right side for 40 s while Left keeps moving -> Left publishes K >= 2 solves with Right absent
+			val seqLeftBefore = ep.bg.getLatestLyingArmResult().sideSeqLeft
+			ep.runPoseSegment(LyingPose.RIGHT_SIDE, durationS = 40.0, driftLeftDeg = 22.0, driftRightDeg = -18.0, withLeftHand = true, withRightHand = false)
+			val lrAfterRightSide = ep.bg.getLatestLyingArmResult()
+			assertTrue(lrAfterRightSide.sideSeqLeft >= seqLeftBefore + 2L, "Left must publish >= 2 solves while Right is absent ($seqLeftBefore -> ${lrAfterRightSide.sideSeqLeft})")
+			assertEquals(1, lrAfterRightSide.activeMask, "Right must be absent during right-side press")
+
+			// Return supine with hands ON and new Right drift (+16 deg) -> Right must NOT suffer sideSeq collision
+			ep.runPoseSegment(LyingPose.SUPINE, durationS = 60.0, driftLeftDeg = 22.0, driftRightDeg = 16.0, withHands = true)
+			val rFinal = ep.actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+			assertTrue(abs(rFinal - 16.0) < 4.5, "Returning Right arm must converge cleanly with zero sideSeq collision (got $rFinal)")
+		}
+
+		// (b) Supine -> sit up in bed -> stand up (forgetCommands retainAcquisition=true) -> re-lie -> delayed pre-sit rejected
+		BackgroundInput().use { input ->
+			val otpe = OnlineTrackerPositionEstimator()
+			val seated = SeatedLyingDriftEstimator()
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			val actuator = HeadingActuator(otpe, null, seated, bg)
+			val posture = PostureAndStandingState()
+			val bus = input.bus
+			try {
+				otpe.onMountingOrFullReset()
+				actuator.onFullReset()
+				bg.onFullReset()
+
+				val qImu = DoubleArray(36)
+				val aWorld = DoubleArray(27)
+				val pHmd = DoubleArray(3)
+				val qHmd = DoubleArray(4)
+				val qSupine = DoubleArray(4)
+				val qUpright = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+				quatFromAxisAngle(1.0, 0.0, 0.0, 0.5 * PI, qSupine, 0)
+
+				var nowNs = System.nanoTime()
+				var stepIdx = 0
+				fun stepMode(mode: Int, simSec: Double, lr: BackgroundReferenceEstimator.LyingArmResult?) {
+					nowNs += 20_000_000L
+					stepIdx++
+					pHmd[0] = 0.002 * sin(stepIdx * 0.1)
+					pHmd[2] = 0.002 * cos(stepIdx * 0.13)
+					pHmd[1] = when (mode) {
+						0 -> 0.45
+
+						// supine
+						1 -> 0.85
+
+						// seated in bed
+						else -> 1.60 // standing upright
+					}
+					val qTorso = if (mode == 0) qSupine else qUpright
+					val qLegs = if (mode == 2) qUpright else qSupine
+					qTorso.copyInto(qHmd)
+					for (k in 0..2) qTorso.copyInto(qImu, 4 * k)
+					for (k in 3..6) qLegs.copyInto(qImu, 4 * k)
+					qTorso.copyInto(qImu, 4 * 7)
+					qTorso.copyInto(qImu, 4 * 8)
+					aWorld.fill(0.0)
+					aWorld[7 * 3] = 2.5 * sin(stepIdx * 0.25)
+					aWorld[8 * 3] = 2.5 * cos(stepIdx * 0.25)
+					input.packet(nowNs, qImu, aWorld, pHmd, qHmd)
+					bus.updateFromSkeleton(input.skeleton, nowNs)
+					posture.updateFromSkeleton(input.skeleton, nowNs, bus, null)
+					otpe.updateFromSkeleton(input.skeleton, nowNs, bus, posture)
+					actuator.ingestPreHeadingFromSkeleton(input.skeleton, nowNs, bus, posture)
+					actuator.stepHeading(null, simSec, 0.02, lr)
+				}
+
+				fun makeSynth(seq: Long, tPub: Double, ev: Double) = BackgroundReferenceEstimator.LyingArmResult().apply {
+					valid = true
+					chestAnchored = true
+					solveSeq = seq
+					solveEpoch = bg.solveEpoch()
+					rc = actuator.currentRc
+					mountEpoch = bg.getCurrentMountEpoch()
+					topologyMode6T = false
+					tPubSec = tPub
+					windowEndTSec = max(tPub, ev)
+					chestYawDeg = 0.0
+					chestSigmaDeg = 6.0
+					activeMask = 3
+					psiLeftDeg = 25.0
+					psiRightDeg = -20.0
+					sigmaLeftDeg = 7.0
+					sigmaRightDeg = 7.0
+					obsLeft = BackgroundReferenceEstimator.OBS_OBSERVED
+					obsRight = BackgroundReferenceEstimator.OBS_OBSERVED
+					evidenceLeftSec = ev
+					evidenceRightSec = ev
+					epochLeft = bg.getArmEpoch(0)
+					epochRight = bg.getArmEpoch(1)
+				}
+
+				// Supine warmup (4 s) + accept synth1 (ev = 3.9) over 1 s (t = 4.02..5.00 s)
+				for (i in 0 until 200) stepMode(0, i * 0.02, null)
+				val synth1 = makeSynth(seq = 1L, tPub = 4.0, ev = 3.9)
+				for (i in 0 until 50) stepMode(0, 4.0 + (i + 1) * 0.02, synth1)
+				val lPreSit = actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+				val rPreSit = actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+				assertTrue(lPreSit > 0.5 && rPreSit < -0.5)
+
+				// Sit up in bed (0.5 s, t = 5.02..5.50 s) -> flushes lyingPressEndSec >= 5.02 immediately
+				for (i in 0 until 25) stepMode(1, 5.0 + (i + 1) * 0.02, synth1)
+				assertTrue(actuator.isInSeatedMode(), "Sitting up in bed must remain in seated mode")
+
+				// Stand up upright (4.0 s, t = 5.52..9.50 s) -> !inSeat triggers forgetCommands(retainAcquisition=true)
+				for (i in 0 until 200) stepMode(2, 5.5 + (i + 1) * 0.02, null)
+				assertFalse(actuator.isInSeatedMode(), "Standing upright must exit seated mode")
+
+				// Lie back down supine (4.5 s, t = 9.52..14.00 s) -> re-enters seated/lying mode
+				for (i in 0 until 225) stepMode(0, 9.5 + (i + 1) * 0.02, null)
+				assertTrue(actuator.isInSeatedMode(), "Lying back down must re-enter seated mode")
+
+				// Delayed pre-sit solve (ev = 4.9 > pre-sit 3.9, yet <= flushed lyingPressEndSec 5.02) -> MUST be rejected
+				val synth2 = makeSynth(seq = 2L, tPub = 4.9, ev = 4.9)
+				for (i in 0 until 50) stepMode(0, 14.0 + (i + 1) * 0.02, synth2)
+				assertEquals(lPreSit, actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Delayed pre-sit L_UA must remain rejected after sit-up -> stand-up -> re-lie")
+				assertEquals(rPreSit, actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Delayed pre-sit R_UA must remain rejected after sit-up -> stand-up -> re-lie")
+
+				// Fresh post-re-lie solve (ev = 14.9 > 5.02) -> must resume slewing cleanly
+				val synth3 = makeSynth(seq = 3L, tPub = 15.0, ev = 14.9)
+				for (i in 0 until 50) stepMode(0, 15.0 + (i + 1) * 0.02, synth3)
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) > lPreSit + 0.5, "Fresh post-re-lie L_UA must resume slewing")
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < rPreSit - 0.5, "Fresh post-re-lie R_UA must resume slewing")
+			} finally {
+				bg.shutdown()
+			}
+		}
+	}
+
+	/**
+	 * Invariant: A freshly arriving lying arm solve certified near the 12.0 deg chest anchor
+	 * ceiling at tPubSec (with inherent LAG_S pipeline lag to windowEndTSec) is NOT killed on
+	 * Tick 0 by shoulderOk (which measures post-window staleness from windowEndTSec), while
+	 * chestVarNow still propagates from tPubSec for total variance and shoulderOk still expires
+	 * cleanly to exact 0.000 deg slew once nowSec advances past windowEndTSec without a fresh
+	 * publish.
+	 * Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: 1 thread, < 32 MiB heap.
+	 */
+	@Test
+	fun testFreshLyingSolveNearChestCeilingNotKilledByPipelineLagAndStillExpiresWhenStale() {
+		BackgroundInput().use { input ->
+			val otpe = OnlineTrackerPositionEstimator()
+			val seated = SeatedLyingDriftEstimator()
+			val bg = BackgroundReferenceEstimator(startBackgroundWorker = false)
+			val actuator = HeadingActuator(otpe, null, seated, bg)
+			val posture = PostureAndStandingState()
+			val bus = input.bus
+			try {
+				otpe.onMountingOrFullReset()
+				actuator.onFullReset()
+				bg.onFullReset()
+
+				val qImu = DoubleArray(36)
+				val aWorld = DoubleArray(27)
+				val pHmd = DoubleArray(3)
+				val qHmd = DoubleArray(4)
+				val qSupine = DoubleArray(4)
+				quatFromAxisAngle(1.0, 0.0, 0.0, 0.5 * PI, qSupine, 0)
+
+				var nowNs = System.nanoTime()
+				var stepIdx = 0
+				fun stepSupine(simSec: Double, lr: BackgroundReferenceEstimator.LyingArmResult?): Boolean {
+					nowNs += 20_000_000L
+					stepIdx++
+					pHmd[0] = 0.002 * sin(stepIdx * 0.1)
+					pHmd[1] = 0.45
+					pHmd[2] = 0.002 * cos(stepIdx * 0.13)
+					qSupine.copyInto(qHmd)
+					for (k in 0..8) qSupine.copyInto(qImu, 4 * k)
+					aWorld.fill(0.0)
+					val ang = stepIdx * 0.25
+					aWorld[7 * 3] = 2.5 * sin(ang)
+					aWorld[7 * 3 + 2] = 2.5 * cos(ang)
+					aWorld[8 * 3] = 2.5 * cos(ang)
+					aWorld[8 * 3 + 2] = 2.5 * sin(ang)
+					input.packet(nowNs, qImu, aWorld, pHmd, qHmd)
+					bus.updateFromSkeleton(input.skeleton, nowNs)
+					posture.updateFromSkeleton(input.skeleton, nowNs, bus, null)
+					otpe.updateFromSkeleton(input.skeleton, nowNs, bus, posture)
+					actuator.ingestPreHeadingFromSkeleton(input.skeleton, nowNs, bus, posture)
+					return actuator.stepHeading(null, simSec, 0.02, lr)
+				}
+
+				// Supine warmup (4.0 s: t = 761.50..765.48 s) so seated/lying state and SVF4 arm accel are settled
+				for (i in 0 until 200) stepSupine(761.50 + i * 0.02, null)
+				assertTrue(actuator.isInSeatedMode(), "Supine warmup must enter seated/lying mode")
+				assertEquals(0.0, actuator.getAppliedYawDeg(IkDefaults.IMU_CHEST), 1e-12)
+
+				// Fresh solve certified at tPubSec = 750.0 with 15 s pipeline lag (windowEndTSec = 765.0):
+				// chestSigma = 11.93, chestYaw = 0.9 deg -> post-window chestEffSigma = 11.966 <= 12.0 at t = 765.5,
+				// whereas charging 15.5 s of pipeline lag into shoulderOk would exceed 12.0 (12.043 > 12.0).
+				// L_UA armSigma = 8.6 keeps sqrt(totalVar) = 14.963 < 15.0; R_UA armSigma = 4.0 keeps totalVar
+				// well below 15.0 even at t = 775.0 so staleness cutoff is governed strictly by shoulderOk.
+				val freshSolve = BackgroundReferenceEstimator.LyingArmResult().apply {
+					valid = true
+					chestAnchored = true
+					solveSeq = 1L
+					sideSeqLeft = 1L
+					sideSeqRight = 1L
+					solveEpoch = bg.solveEpoch()
+					rc = actuator.currentRc
+					mountEpoch = bg.getCurrentMountEpoch()
+					topologyMode6T = false
+					tPubSec = 750.0
+					tPubLeftSec = 750.0
+					tPubRightSec = 750.0
+					windowEndTSec = 765.0
+					chestYawDeg = 0.9
+					chestSigmaDeg = 11.93
+					activeMask = 3
+					psiLeftDeg = 25.0
+					psiRightDeg = -25.0
+					armSigmaLeftDeg = 8.6
+					armSigmaRightDeg = 4.0
+					sigmaLeftDeg = sqrt(11.93 * 11.93 + 8.6 * 8.6)
+					sigmaRightDeg = sqrt(11.93 * 11.93 + 4.0 * 4.0)
+					obsLeft = BackgroundReferenceEstimator.OBS_OBSERVED
+					obsRight = BackgroundReferenceEstimator.OBS_OBSERVED
+					evidenceLeftSec = 764.5
+					evidenceRightSec = 764.5
+					epochLeft = bg.getArmEpoch(0)
+					epochRight = bg.getArmEpoch(1)
+				}
+
+				// Tick 0 arrival at nowSec = 765.50: must NOT be killed by shoulderOk
+				assertTrue(stepSupine(765.50, freshSolve), "Fresh lying solve near chest ceiling must not be killed on Tick 0")
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA) > 0.0, "L_UA must begin slewing on Tick 0")
+				assertTrue(actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA) < 0.0, "R_UA must begin slewing on Tick 0")
+
+				// Continue 1.0 s (765.52..766.50): L_UA and R_UA slew cleanly toward targets
+				for (i in 1..50) stepSupine(765.50 + i * 0.02, freshSolve)
+				val lFresh = actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+				val rFresh = actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+				assertTrue(lFresh > 0.5, "L_UA must slew cleanly toward +25 deg target (got $lFresh)")
+				assertTrue(rFresh < -0.5, "R_UA must slew cleanly toward -25 deg target (got $rFresh)")
+
+				// Advance without a fresh publish to nowSec = 775.00 (chestStaleDt = 10.0 s -> chestEffSigma = 12.015 > 12.0)
+				for (i in 1..425) stepSupine(766.50 + i * 0.02, freshSolve)
+				val lAt775 = actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA)
+				val rAt775 = actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA)
+				assertTrue(abs(rAt775 - (-25.0)) > 1.0, "R_UA must still have remaining target error before stale hold check (got $rAt775)")
+
+				// Over 775.02..776.00 (50 ticks), expired shoulderOk must hold exact 0.000 deg slew on both arms
+				for (i in 1..50) {
+					assertFalse(stepSupine(775.00 + i * 0.02, freshSolve), "Stale lying solve at chestStaleDt >= 10 s must not slew")
+				}
+				assertEquals(lAt775, actuator.getAppliedYawDeg(IkDefaults.IMU_L_UA), 1e-12, "Expired shoulderOk must hold 0.000 deg slew on L_UA")
+				assertEquals(rAt775, actuator.getAppliedYawDeg(IkDefaults.IMU_R_UA), 1e-12, "Expired shoulderOk must hold 0.000 deg slew on R_UA")
 			} finally {
 				bg.shutdown()
 			}

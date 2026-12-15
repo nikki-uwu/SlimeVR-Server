@@ -123,6 +123,20 @@ class OnlineTrackerPositionEstimator(
 		const val M4A_DISJOINT_SEP_S = 300.0
 		private const val M4A_DISJOINT_TOL_S = 0.05
 		const val M4A_COS_THRESH = 0.70
+		const val UCH_SIGMA_MIN_THRESH = 40.0
+		const val UCH_STAB_THRESH_M = 0.015
+		const val UCH_MEASURED_MIN_EIG = 10.0
+		const val UCH_PIVOT_SHIFT_THRESH_M = 0.005
+		const val UCH_MAX_W_HMD_DEG_S = FrontEndSignalBus.MAX_W_HMD_DEG_S
+		const val UCH_MAX_W_CHEST_DEG_S = 220.0
+		const val UCH_MAX_ACH_MPS2 = 6.0
+		const val UCH_OMEGA_EMA_TAU_S = 0.05
+		const val UCH_CAUCHY_FLOOR_MPS2 = 0.80
+		const val UCH_CAUCHY_Y_ALPHA = 0.35
+		const val UCH_MAX_X_M = 0.18
+		const val UCH_MIN_Y_M = 0.05
+		const val UCH_MAX_Y_M = 0.35
+		const val UCH_MAX_Z_M = 0.22
 
 		val ROLE_NAMES = arrayOf("HIP", "WAIST", "CHEST", "L_THIGH", "R_THIGH", "L_SHIN", "R_SHIN", "L_UA", "R_UA")
 
@@ -446,16 +460,32 @@ class OnlineTrackerPositionEstimator(
 	var hasRightArm: Boolean = true
 		private set
 
-	// CHEST->HEAD 3x3 Gram for room anchor
+	// CHEST->HEAD 3x3 Gram for room anchor (independent VA_Decouple lifecycle; unpersisted)
 	private val gramCh = DoubleArray(9)
 	private val rhsCh = DoubleArray(3)
-	private val uChPrior = doubleArrayOf(0.0, 0.329, 0.0)
-	val uChHat = doubleArrayOf(0.0, 0.329, 0.0)
+	private val uChPrior = doubleArrayOf(0.0, 0.18, 0.0)
+	val uChHat = doubleArrayOf(0.0, 0.18, 0.0)
+	private var uChLocked: Boolean = false
+	private var uChAnchorIsMeasured: Boolean = false
+	private var uChGramDirty: Boolean = false
+	private var uChMinEig: Double = 0.0
+	private var uChStabCm: Double = 999.0
+	private var uChLastHeadShiftM: Double = Double.NaN
+	private var uChLastNeckLengthM: Double = Double.NaN
+	private val uChHistTime = DoubleArray(HIST_CAP) { -1e9 }
+	private val uChHistU = DoubleArray(HIST_CAP * 3)
+	private var uChHistWrite: Int = 0
+	private var uChHistCount: Int = 0
+	private val uChEigs3 = DoubleArray(3)
+	private val uChWorkA9 = DoubleArray(9)
+	private val uChPrevQ4 = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+	private var uChOmegaState: Int = 0 // 0=unseeded, 1=prevQ seeded, 2=EMA active
+	private var uChOmegaEmaDegS: Double = 0.0
 
 	// Leaf snapshot lock (O(1) arraycopy only; zero capturing of mutable vars -> 0 Ref$ boxes)
 	private val headingSnapshotLock = Any()
 	private val headingEdgesSnap = Array(totalEdges) { DoubleArray(6) }
-	private val uChSnap = doubleArrayOf(0.0, 0.329, 0.0)
+	private val uChSnap = doubleArrayOf(0.0, 0.18, 0.0)
 	private val snapshotEdgeMinEigIfNotSlip = DoubleArray(totalEdges)
 
 	// Per-slot last observed right-side mount rotation R_right (x, y, z, w) for uHat transport
@@ -621,6 +651,96 @@ class OnlineTrackerPositionEstimator(
 
 	fun getEdgeOnlineMinEig(edgeIndex: Int): Double = edgeOnlineMinEig[edgeIndex]
 
+	fun isUChLocked(): Boolean = uChLocked
+
+	fun getUChMinEig(): Double = uChMinEig
+
+	fun getUChStabCm(): Double = uChStabCm
+
+	private fun uChNominalY(): Double = max(0.14, boneLCh * 0.45)
+
+	private fun isUChAtNominal(nomY: Double): Boolean = abs(uChHat[0]) <= 1e-6 &&
+		abs(uChHat[1] - nomY) <= 1e-6 &&
+		abs(uChHat[2]) <= 1e-6
+
+	private fun uChHasMeasuredState(nomY: Double = uChNominalY()): Boolean = uChLocked ||
+		uChAnchorIsMeasured ||
+		uChMinEig > 0.0 ||
+		!isUChAtNominal(nomY)
+
+	private fun isValidUChVec(v: DoubleArray): Boolean {
+		if (v.size < 3) return false
+		val x = v[0]
+		val y = v[1]
+		val z = v[2]
+		if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return false
+		val n = sqrt(x * x + y * y + z * z)
+		return n.isFinite() && n <= MAX_LEVER_M && y >= UCH_MIN_Y_M
+	}
+
+	private fun clearUChOmegaState() {
+		uChOmegaState = 0
+		uChOmegaEmaDegS = 0.0
+	}
+
+	private fun clearUChAccumAndStability() {
+		gramCh.fill(0.0)
+		rhsCh.fill(0.0)
+		uChHistCount = 0
+		uChHistWrite = 0
+		uChMinEig = 0.0
+		uChStabCm = 999.0
+		uChGramDirty = false
+		clearUChOmegaState()
+	}
+
+	private fun resetUChCold() {
+		clearUChAccumAndStability()
+		uChLocked = false
+		uChAnchorIsMeasured = false
+		uChPrior[0] = 0.0
+		uChPrior[1] = uChNominalY()
+		uChPrior[2] = 0.0
+		System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+	}
+
+	private fun reopenUChKeepingValidAnchor(oldNomY: Double = uChNominalY()) {
+		val hadMeasured = uChHasMeasuredState(oldNomY)
+		clearUChAccumAndStability()
+		uChLocked = false
+		if (nextSolveAtS < elapsedS) {
+			nextSolveAtS = elapsedS + 1.0
+		}
+		if (hadMeasured && isValidUChVec(uChHat)) {
+			System.arraycopy(uChHat, 0, uChPrior, 0, 3)
+			uChAnchorIsMeasured = true
+		} else {
+			uChAnchorIsMeasured = false
+			uChPrior[0] = 0.0
+			uChPrior[1] = uChNominalY()
+			uChPrior[2] = 0.0
+			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+	}
+
+	private fun checkHeadNeckPivotShift(headShiftM: Double, neckLengthM: Double): Boolean {
+		if (!headShiftM.isFinite() || !neckLengthM.isFinite()) return false
+		if (!uChLastHeadShiftM.isFinite() || !uChLastNeckLengthM.isFinite()) {
+			uChLastHeadShiftM = headShiftM
+			uChLastNeckLengthM = neckLengthM
+			return false
+		}
+		if (abs(headShiftM - uChLastHeadShiftM) > UCH_PIVOT_SHIFT_THRESH_M ||
+			abs(neckLengthM - uChLastNeckLengthM) > UCH_PIVOT_SHIFT_THRESH_M
+		) {
+			uChLastHeadShiftM = headShiftM
+			uChLastNeckLengthM = neckLengthM
+			reopenUChKeepingValidAnchor()
+			return true
+		}
+		return false
+	}
+
 	fun copyOnlineGreenMinEig9(dst9: DoubleArray) {
 		val n = min(dst9.size, totalEdges)
 		for (e in 0 until n) {
@@ -770,11 +890,16 @@ class OnlineTrackerPositionEstimator(
 			edgeVerifying[e] = false
 			edgeSuspectedSlip[e] = false
 		}
-		gramCh.fill(0.0)
-		rhsCh.fill(0.0)
-		if (uChVec3.size >= 3) {
+		clearUChAccumAndStability()
+		if (uChVec3.size >= 3 && uChVec3[0].isFinite() && uChVec3[1].isFinite() && uChVec3[2].isFinite()) {
 			System.arraycopy(uChVec3, 0, uChPrior, 0, 3)
 			System.arraycopy(uChVec3, 0, uChHat, 0, 3)
+			uChLocked = true
+			uChAnchorIsMeasured = true
+			uChMinEig = UCH_SIGMA_MIN_THRESH
+			uChStabCm = 0.0
+		} else {
+			resetUChCold()
 		}
 		sessionLockedGreen = true
 		persistedAllGreen = true
@@ -851,6 +976,11 @@ class OnlineTrackerPositionEstimator(
 			shouldersWidth = hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble(),
 			useAnatomicalColdPriors = useAnatomicalColdPriors,
 		)
+		val hs = hpm.getOffset(SkeletonConfigOffsets.HEAD).toDouble()
+		val nl = hpm.getOffset(SkeletonConfigOffsets.NECK).toDouble()
+		if (checkHeadNeckPivotShift(hs, nl)) {
+			publishHeadingSnapshot()
+		}
 	}
 
 	@JvmOverloads
@@ -866,6 +996,7 @@ class OnlineTrackerPositionEstimator(
 		shouldersWidth: Double,
 		useAnatomicalColdPriors: Boolean = false,
 	) {
+		val oldUChNomY = uChNominalY()
 		boneHipLen = max(0.02, hipLen)
 		boneWaistLen = max(0.05, waistLen)
 		boneUpperLegLen = max(0.10, upperLegLen)
@@ -891,9 +1022,6 @@ class OnlineTrackerPositionEstimator(
 				System.arraycopy(uMinimax[e], 0, uNominal[e], 0, 6)
 			}
 		}
-		uChPrior[0] = 0.0
-		uChPrior[1] = max(0.14, boneLCh * 0.45)
-		uChPrior[2] = 0.0
 		var updatedAny = false
 		for (e in 0 until totalEdges) {
 			if (!warmStarted && !edgeGreen[e] && !edgeVerifying[e] && !edgeVerifiedLock[e]) {
@@ -901,7 +1029,10 @@ class OnlineTrackerPositionEstimator(
 				updatedAny = true
 			}
 		}
-		if (!warmStarted) {
+		if (!uChHasMeasuredState(oldUChNomY)) {
+			uChPrior[0] = 0.0
+			uChPrior[1] = uChNominalY()
+			uChPrior[2] = 0.0
 			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
 		publishHeadingSnapshot()
@@ -1143,13 +1274,31 @@ class OnlineTrackerPositionEstimator(
 		autocalVerifiedMask = latchedVmask
 		sessionLockedGreen = (latchedVmask != 0) && allActiveSolvedVerifiedLocked()
 
-		if (skeleton != null) {
-			if (mergeMode && anyKept) {
-				val chD = if (mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
+		if (mergeMode) {
+			val chestCanKeep = allowKeepMask == null ||
+				(
+					(1 < allowKeepMask.size && allowKeepMask[1]) ||
+						(IkDefaults.EDGE_HIP_CHEST_DIRECT < allowKeepMask.size && allowKeepMask[IkDefaults.EDGE_HIP_CHEST_DIRECT]) ||
+						(6 < allowKeepMask.size && allowKeepMask[6]) ||
+						(7 < allowKeepMask.size && allowKeepMask[7])
+					)
+			val chestShifted = ((shiftedMask and (1 shl 1)) != 0 && (verifiedMask and (1 shl 1)) == 0) ||
+				(
+					(shiftedMask and (1 shl IkDefaults.EDGE_HIP_CHEST_DIRECT)) != 0 &&
+						(verifiedMask and (1 shl IkDefaults.EDGE_HIP_CHEST_DIRECT)) == 0
+					)
+			if (!chestCanKeep) {
+				resetUChCold()
+			} else {
+				val chD = if (skeleton != null && mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
 				if (chD > MOUNT_ROT_APPLY_MIN_DEG) {
 					transportChestHeadVec(chD)
+				} else if (chestShifted) {
+					reopenUChKeepingValidAnchor()
 				}
 			}
+		}
+		if (skeleton != null) {
 			captureCurrentMountRotFix(skeleton)
 		}
 
@@ -1173,18 +1322,24 @@ class OnlineTrackerPositionEstimator(
 	}
 
 	private fun transportChestHeadVec(chMountDeg: Double) {
-		gramCh.fill(0.0)
-		rhsCh.fill(0.0)
+		val hadMeasured = uChHasMeasuredState()
+		clearUChAccumAndStability()
+		uChLocked = false
+		if (!hadMeasured) {
+			resetUChCold()
+			return
+		}
 		if (chMountDeg <= MOUNT_ROT_INVALIDATE_DEG) {
 			System.arraycopy(uChHat, 0, solveX3, 0, 3)
 			IkMath.rotateVec3InPlace(mountDeltaMat9, 2 * 9, solveX3, 0)
-			val chNorm = sqrt(solveX3[0] * solveX3[0] + solveX3[1] * solveX3[1] + solveX3[2] * solveX3[2])
-			if (chNorm.isFinite() && chNorm <= MAX_LEVER_M && solveX3[1] >= 0.05) {
+			if (isValidUChVec(solveX3)) {
 				System.arraycopy(solveX3, 0, uChHat, 0, 3)
+				System.arraycopy(solveX3, 0, uChPrior, 0, 3)
+				uChAnchorIsMeasured = true
 				return
 			}
 		}
-		System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		resetUChCold()
 	}
 
 	fun exportOffsetsMap(): Map<String, List<Double>> {
@@ -1212,6 +1367,7 @@ class OnlineTrackerPositionEstimator(
 		aComCh.fill(0.0)
 		ahCom.fill(0.0)
 		kComCh.fill(0.0)
+		clearUChOmegaState()
 	}
 
 	/**
@@ -1448,23 +1604,28 @@ class OnlineTrackerPositionEstimator(
 			sessionLockedGreen = true
 		}
 
-		val chMountDeg = if (mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
 		if (anyTrusted) {
-			if (chMountDeg > MOUNT_ROT_APPLY_MIN_DEG) {
-				transportChestHeadVec(chMountDeg)
-			} else {
-				for (i in 0 until 9) gramCh[i] *= 0.25
-				for (i in 0 until 3) rhsCh[i] *= 0.25
-			}
 			nextSolveAtS = elapsedS + 1.0
 		} else {
 			tAccumS = 0.0
 			nUpdates = 0L
 			elapsedS = 0.0
 			nextSolveAtS = 1.0
-			gramCh.fill(0.0)
-			rhsCh.fill(0.0)
-			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+
+		val chMountDeg = if (mountDeltaValid[2]) mountDeltaDeg[2] else 0.0
+		val chestVerifiedMask = (1 shl 1) or (1 shl IkDefaults.EDGE_HIP_CHEST_DIRECT)
+		if (!uChHasMeasuredState()) {
+			resetUChCold()
+		} else if (chMountDeg > MOUNT_ROT_APPLY_MIN_DEG) {
+			transportChestHeadVec(chMountDeg)
+		} else if ((vmask and chestVerifiedMask) == 0) {
+			reopenUChKeepingValidAnchor()
+		} else {
+			// Auto-Mount/Proportions/Setup already transported/checked u_ch in mergeWarmStartPerEdgeGuarded.
+			uChHistCount = 0
+			uChHistWrite = 0
+			clearUChOmegaState()
 		}
 		if (skeleton != null) {
 			captureCurrentMountRotFix(skeleton)
@@ -1500,13 +1661,12 @@ class OnlineTrackerPositionEstimator(
 		for (e in 0 until totalEdges) {
 			resetEdgeCold(e)
 		}
-		gramCh.fill(0.0)
-		rhsCh.fill(0.0)
+		uChLastHeadShiftM = Double.NaN
+		uChLastNeckLengthM = Double.NaN
+		resetUChCold()
 		if (skeleton != null) {
 			setNominalPriorsFromSkeleton(skeleton, lastUseAnatColdPriors)
 			captureCurrentMountRotFix(skeleton)
-		} else {
-			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
 		}
 		onlineStrapVersion++
 		publishHeadingSnapshot()
@@ -1559,14 +1719,14 @@ class OnlineTrackerPositionEstimator(
 			}
 		}
 		if (slot == 2) {
-			gramCh.fill(0.0)
-			rhsCh.fill(0.0)
-			val c0 = uChHat[0]
-			val c1 = uChHat[1]
-			val c2 = uChHat[2]
-			val cn = sqrt(c0 * c0 + c1 * c1 + c2 * c2)
-			if (!(preservePrior && warmStarted && cn.isFinite() && cn <= MAX_LEVER_M && c1 >= 0.05)) {
-				System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+			val hadMeasured = uChHasMeasuredState()
+			clearUChAccumAndStability()
+			uChLocked = false
+			if (preservePrior && hadMeasured && isValidUChVec(uChHat)) {
+				System.arraycopy(uChHat, 0, uChPrior, 0, 3)
+				uChAnchorIsMeasured = true
+			} else {
+				resetUChCold()
 			}
 			comInitialized = false
 			comValid = false
@@ -1653,6 +1813,7 @@ class OnlineTrackerPositionEstimator(
 			} else {
 				clearComState()
 			}
+			clearUChOmegaState()
 			svfInitialized = true
 			warmupRemainingS = if (stepDt > MAX_DT_S) STALE_RECOVERY_WARMUP_S else RESET_WARMUP_S
 			return false
@@ -1671,9 +1832,17 @@ class OnlineTrackerPositionEstimator(
 		val hmdUsable = bus.hmdSvfUsable && bus.hmdFresh
 		stepComBandpassGuarded(bus, slotUsableScratch[2] && hmdUsable, stepDt)
 
-		if (!bus.anyCoreFresh) return false
+		if (!bus.anyCoreFresh) {
+			clearUChOmegaState()
+			return false
+		}
 		elapsedS += stepDt
+		var omegaUpdatedThisTick = false
 		if (warmupRemainingS > 0.0) {
+			if (enabled && !uChLocked) {
+				updateChestAngularSpeed(bus, stepDt)
+				omegaUpdatedThisTick = true
+			}
 			warmupRemainingS = max(0.0, warmupRemainingS - stepDt)
 			if (warmupRemainingS > 0.0) {
 				return false
@@ -1681,16 +1850,25 @@ class OnlineTrackerPositionEstimator(
 		}
 
 		if (!enabled) return true
+		if (checkHeadNeckPivotShift(bus.headShiftM, bus.neckLengthM)) {
+			publishHeadingSnapshot()
+		}
 		val allLockedNow = isLockedGreen()
 
 		val postureMode = evaluatePostureMode(posture, enforceLiveGuard)
-		if (postureMode == 0) return true
+		if (postureMode == 0) {
+			clearUChOmegaState()
+			return true
+		}
 		val uprightPostureOk = (postureMode == 2)
 
 		accumulateQuietBclsAndEdges(bus, stepDt, uprightPostureOk, allLockedNow)
 
 		// Defer 1 Hz solves, stability history, and CHEST->HEAD updates until upright resumes.
-		if (!uprightPostureOk) return true
+		if (!uprightPostureOk) {
+			clearUChOmegaState()
+			return true
+		}
 
 		if (allLockedNow && auxE8PostLockRemainingS > 0.0) {
 			auxE8PostLockRemainingS = max(0.0, auxE8PostLockRemainingS - stepDt)
@@ -1700,16 +1878,29 @@ class OnlineTrackerPositionEstimator(
 			isEdgeSolved(dirEdgeIdx) &&
 			(!edgeGreen[dirEdgeIdx] || edgeVerifying[dirEdgeIdx]) &&
 			(auxE8PostLockRemainingS > 0.0)
-		if (allLockedNow && !auxE8NeedsSolve) return true
+		val uChNeedsLearn = !uChLocked
+		if (allLockedNow && !auxE8NeedsSolve && !uChNeedsLearn) return true
 
+		if (uChNeedsLearn) {
+			if (!omegaUpdatedThisTick) {
+				updateChestAngularSpeed(bus, stepDt)
+			}
+			if (uChOmegaState >= 2) {
+				accumulateChestHeadGram(bus, stepDt, hmdUsable)
+			}
+		}
 		if (!allLockedNow) {
-			accumulateChestHeadGram(bus, stepDt, hmdUsable)
 			tAccumS += stepDt
 			nUpdates++
 		}
 
 		if (elapsedS >= nextSolveAtS) {
-			solveAndCheckGreen(elapsedS)
+			if (!allLockedNow || auxE8NeedsSolve) {
+				solveAndCheckGreen(elapsedS)
+			} else if (uChGramDirty || uChMinEig >= UCH_SIGMA_MIN_THRESH) {
+				solveAndCheckUCh(elapsedS)
+				publishHeadingSnapshot()
+			}
 			nextSolveAtS = elapsedS + 1.0
 		}
 		return true
@@ -1918,35 +2109,99 @@ class OnlineTrackerPositionEstimator(
 		}
 	}
 
+	private fun updateChestAngularSpeed(bus: FrontEndSignalBus, stepDt: Double) {
+		val qOff = 2 * 4
+		if (!slotFreshScratch[2] || !IkMath.isFiniteNonZeroQuat4(bus.qAdjLatest, qOff)) {
+			clearUChOmegaState()
+			return
+		}
+		val qx = bus.qAdjLatest[qOff + 0]
+		val qy = bus.qAdjLatest[qOff + 1]
+		val qz = bus.qAdjLatest[qOff + 2]
+		val qw = bus.qAdjLatest[qOff + 3]
+		if (uChOmegaState == 0) {
+			uChPrevQ4[0] = qx
+			uChPrevQ4[1] = qy
+			uChPrevQ4[2] = qz
+			uChPrevQ4[3] = qw
+			uChOmegaState = 1
+			uChOmegaEmaDegS = 0.0
+			return
+		}
+		if (stepDt > 1e-4) {
+			val wInst = min(
+				2000.0,
+				IkMath.quatAngleDeg(
+					qx,
+					qy,
+					qz,
+					qw,
+					uChPrevQ4[0],
+					uChPrevQ4[1],
+					uChPrevQ4[2],
+					uChPrevQ4[3],
+				) /
+					stepDt,
+			)
+			uChPrevQ4[0] = qx
+			uChPrevQ4[1] = qy
+			uChPrevQ4[2] = qz
+			uChPrevQ4[3] = qw
+			if (wInst.isFinite()) {
+				uChOmegaEmaDegS = if (uChOmegaState == 1) {
+					uChOmegaState = 2
+					DspFilters.flushDenormal(wInst)
+				} else {
+					val alpha = stepDt / (UCH_OMEGA_EMA_TAU_S + stepDt)
+					DspFilters.flushDenormal(uChOmegaEmaDegS + alpha * (wInst - uChOmegaEmaDegS))
+				}
+			}
+		}
+	}
+
 	private fun accumulateChestHeadGram(bus: FrontEndSignalBus, stepDt: Double, hmdUsable: Boolean) {
 		if (!slotUsableScratch[2] || !hmdUsable) return
+		if (bus.wHmdEmaDegS > UCH_MAX_W_HMD_DEG_S || uChOmegaEmaDegS > UCH_MAX_W_CHEST_DEG_S) return
 		val aF = bus.aF
 		val kF = bus.kF
 		val ahF = bus.ahF
 		val chKOff = 2 * 9
 		val chAOff = 2 * 3
-		val yh0 = ahF[0] - aF[chAOff + 0]
-		val yh1 = ahF[1] - aF[chAOff + 1]
-		val yh2 = ahF[2] - aF[chAOff + 2]
-		if (bus.wHmdEmaDegS > 180.0 ||
-			!yh0.isFinite() ||
-			!yh1.isFinite() ||
-			!yh2.isFinite() ||
-			(yh0 * yh0 + yh1 * yh1 + yh2 * yh2) >= MAX_ACC_MPS2 * MAX_ACC_MPS2
-		) {
-			return
-		}
+		val ach0 = aF[chAOff + 0]
+		val ach1 = aF[chAOff + 1]
+		val ach2 = aF[chAOff + 2]
+		val aChSq = ach0 * ach0 + ach1 * ach1 + ach2 * ach2
+		if (!aChSq.isFinite() || aChSq > UCH_MAX_ACH_MPS2 * UCH_MAX_ACH_MPS2) return
+		val yh0 = ahF[0] - ach0
+		val yh1 = ahF[1] - ach1
+		val yh2 = ahF[2] - ach2
+		val ySq = yh0 * yh0 + yh1 * yh1 + yh2 * yh2
+		if (!ySq.isFinite() || ySq >= MAX_ACC_MPS2 * MAX_ACC_MPS2) return
+
+		val ux = uChHat[0]
+		val uy = uChHat[1]
+		val uz = uChHat[2]
+		val r0 = yh0 - (kF[chKOff + 0] * ux + kF[chKOff + 1] * uy + kF[chKOff + 2] * uz)
+		val r1 = yh1 - (kF[chKOff + 3] * ux + kF[chKOff + 4] * uy + kF[chKOff + 5] * uz)
+		val r2 = yh2 - (kF[chKOff + 6] * ux + kF[chKOff + 7] * uy + kF[chKOff + 8] * uz)
+		val rSq = r0 * r0 + r1 * r1 + r2 * r2
+		val dScale = UCH_CAUCHY_FLOOR_MPS2 + UCH_CAUCHY_Y_ALPHA * sqrt(ySq)
+		val t2 = rSq / (dScale * dScale)
+		val dtW = stepDt / (1.0 + t2 * t2)
+		if (!dtW.isFinite() || dtW <= 0.0) return
+
 		for (i in 0 until 3) {
 			val k0i = kF[chKOff + i]
 			val k1i = kF[chKOff + 3 + i]
 			val k2i = kF[chKOff + 6 + i]
-			rhsCh[i] += stepDt * (k0i * yh0 + k1i * yh1 + k2i * yh2)
+			rhsCh[i] += dtW * (k0i * yh0 + k1i * yh1 + k2i * yh2)
 			for (j in i until 3) {
-				val v = stepDt * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
+				val v = dtW * (k0i * kF[chKOff + j] + k1i * kF[chKOff + 3 + j] + k2i * kF[chKOff + 6 + j])
 				gramCh[i * 3 + j] += v
 				if (j != i) gramCh[j * 3 + i] += v
 			}
 		}
+		uChGramDirty = true
 	}
 
 	// =========================================================================
@@ -2190,6 +2445,63 @@ class OnlineTrackerPositionEstimator(
 		return IkMath.solveSpdCholeskyInPlace(6, solveMat6Flat, solveRhs6, out6, solveL6Flat)
 	}
 
+	private fun solveAndCheckUCh(tNowS: Double) {
+		for (i in 0 until 3) {
+			solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
+			val rowOff = i * 3
+			for (j in 0 until 3) {
+				solveMat3Flat[rowOff + j] = gramCh[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
+			}
+		}
+		val okCh = IkMath.solveSpdCholeskyInPlace(3, solveMat3Flat, solveRhs3, solveX3, solveL3Flat)
+		if (okCh && isFiniteArray(solveX3, 3)) {
+			System.arraycopy(solveX3, 0, uChHat, 0, 3)
+		} else {
+			System.arraycopy(uChPrior, 0, uChHat, 0, 3)
+		}
+		uChHat[0] = uChHat[0].coerceIn(-UCH_MAX_X_M, UCH_MAX_X_M)
+		uChHat[1] = uChHat[1].coerceIn(UCH_MIN_Y_M, UCH_MAX_Y_M)
+		uChHat[2] = uChHat[2].coerceIn(-UCH_MAX_Z_M, UCH_MAX_Z_M)
+		IkDefaults.clampVec3Norm(uChHat, 0, MAX_LEVER_M)
+		uChGramDirty = false
+
+		val eigOk = IkMath.cyclicJacobiSymmetric(3, gramCh, 0, uChEigs3, uChWorkA9, null, ascending = true)
+		val minEig = if (eigOk && uChEigs3[0].isFinite()) max(0.0, uChEigs3[0]) else 0.0
+		uChMinEig = minEig
+		if (minEig >= UCH_MEASURED_MIN_EIG) {
+			uChAnchorIsMeasured = true
+		}
+
+		val slot = uChHistWrite % HIST_CAP
+		uChHistTime[slot] = tNowS
+		val hOff = slot * 3
+		uChHistU[hOff + 0] = uChHat[0]
+		uChHistU[hOff + 1] = uChHat[1]
+		uChHistU[hOff + 2] = uChHat[2]
+		uChHistWrite++
+		if (uChHistCount < HIST_CAP) uChHistCount++
+
+		var prevSlot = -1
+		for (back in 1 until uChHistCount) {
+			val idx = (uChHistWrite - 1 - back + HIST_CAP * 16) % HIST_CAP
+			if (tNowS - uChHistTime[idx] >= STAB_WINDOW_S - 0.5) {
+				prevSlot = idx
+				break
+			}
+		}
+		val dUChM = if (prevSlot >= 0) {
+			normDiff3(uChHat, 0, uChHistU, prevSlot * 3)
+		} else {
+			9.99
+		}
+		uChStabCm = dUChM * 100.0
+
+		if (minEig >= UCH_SIGMA_MIN_THRESH && dUChM < UCH_STAB_THRESH_M) {
+			uChLocked = true
+			uChAnchorIsMeasured = true
+		}
+	}
+
 	/** Solves active and auxiliary edges via zero-alloc Cholesky + cyclic Jacobi and updates GREEN flags. */
 	@JvmOverloads
 	fun solveAndCheckGreen(tNowS: Double = elapsedS): StrapSnapshot {
@@ -2209,18 +2521,9 @@ class OnlineTrackerPositionEstimator(
 			fuseEdgeWithCachedBg(e)
 		}
 
-		// Solve CHEST->HEAD 3x3 (uChHat is unpersisted so always use COLD_LAMBDA)
-		if (!allLockedNow) {
-			for (i in 0 until 3) {
-				solveRhs3[i] = rhsCh[i] + COLD_LAMBDA * uChPrior[i]
-				val rowOff = i * 3
-				for (j in 0 until 3) {
-					solveMat3Flat[rowOff + j] = gramCh[rowOff + j] + if (i == j) COLD_LAMBDA else 0.0
-				}
-			}
-			val okCh = IkMath.solveSpdCholeskyInPlace(3, solveMat3Flat, solveRhs3, solveX3, solveL3Flat)
-			System.arraycopy(if (okCh) solveX3 else uChPrior, 0, uChHat, 0, 3)
-			IkDefaults.clampVec3Norm(uChHat, 0, 0.55)
+		// Solve CHEST->HEAD 3x3 independently of body-edge session lock (unpersisted -> always COLD_LAMBDA)
+		if (!uChLocked && (uChGramDirty || uChMinEig >= UCH_SIGMA_MIN_THRESH)) {
+			solveAndCheckUCh(tNowS)
 		}
 
 		// Store stability ring snapshot & find most recent entry >= (STAB_WINDOW_S - 0.5) ago

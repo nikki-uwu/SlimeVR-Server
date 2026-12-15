@@ -5,6 +5,7 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -37,7 +38,13 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	class LyingArmResult {
 		@JvmField var valid = false
 
+		@JvmField var chestAnchored = false
+
 		@JvmField var solveSeq = 0L
+
+		@JvmField var sideSeqLeft = 0L
+
+		@JvmField var sideSeqRight = 0L
 
 		@JvmField var solveEpoch = -1L
 
@@ -48,6 +55,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		@JvmField var topologyMode6T = false
 
 		@JvmField var tPubSec = 0.0
+
+		@JvmField var tPubLeftSec = Double.NaN
+
+		@JvmField var tPubRightSec = Double.NaN
 
 		@JvmField var windowEndTSec = 0.0
 
@@ -67,6 +78,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		@JvmField var sigmaRightDeg = 90.0
 
+		@JvmField var armSigmaLeftDeg = Double.NaN
+
+		@JvmField var armSigmaRightDeg = Double.NaN
+
 		@JvmField var obsLeft = OBS_UNOBSERVABLE
 
 		@JvmField var obsRight = OBS_UNOBSERVABLE
@@ -83,6 +98,22 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		@JvmField var deffRightM = 0f
 
+		internal var withdrawn = false
+
+		fun hasChestAnchor() = chestAnchored || (valid && chestSigmaDeg in 0.0..12.0)
+
+		fun sideSeq(side: Int): Long {
+			val s = if (side == 0) sideSeqLeft else sideSeqRight
+			return if (s > 0L) s else solveSeq
+		}
+
+		fun tPubSide(side: Int): Double {
+			val t = if (side == 0) tPubLeftSec else tPubRightSec
+			return if (t.isFinite()) t else tPubSec
+		}
+
+		fun armSigmaDeg(side: Int) = if (side == 0) armSigmaLeftDeg else armSigmaRightDeg
+
 		fun psiDeg(side: Int) = if (side == 0) psiLeftDeg else psiRightDeg
 		fun sigmaDeg(side: Int) = if (side == 0) sigmaLeftDeg else sigmaRightDeg
 		fun obs(side: Int) = if (side == 0) obsLeft else obsRight
@@ -92,6 +123,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		internal fun begin(epoch: Long, counter: Int, mount: Int, leftEpoch: Long, rightEpoch: Long) {
 			valid = false
+			withdrawn = false
+			chestAnchored = false
 			solveEpoch = epoch
 			rc = counter
 			mountEpoch = mount
@@ -115,12 +148,18 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (side == 0) {
 				psiLeftDeg = 0.0
 				sigmaLeftDeg = 90.0
+				armSigmaLeftDeg = Double.NaN
+				sideSeqLeft = 0L
+				tPubLeftSec = Double.NaN
 				obsLeft = OBS_UNOBSERVABLE
 				evidenceLeftSec = Double.NEGATIVE_INFINITY
 				deffLeftM = 0f
 			} else {
 				psiRightDeg = 0.0
 				sigmaRightDeg = 90.0
+				armSigmaRightDeg = Double.NaN
+				sideSeqRight = 0L
+				tPubRightSec = Double.NaN
 				obsRight = OBS_UNOBSERVABLE
 				evidenceRightSec = Double.NEGATIVE_INFINITY
 				deffRightM = 0f
@@ -131,17 +170,35 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (side == 0) epochLeft = value else epochRight = value
 		}
 
-		internal fun setSide(side: Int, psiDeg: Double, sigmaDeg: Double, obs: Int, evidenceSec: Double, deffM: Float) {
+		internal fun setSideSeq(side: Int, seq: Long) {
+			if (side == 0) sideSeqLeft = seq else sideSeqRight = seq
+		}
+
+		internal fun setSideTPub(side: Int, tPub: Double) {
+			if (side == 0) tPubLeftSec = tPub else tPubRightSec = tPub
+		}
+
+		internal fun setSide(
+			side: Int,
+			psiDeg: Double,
+			sigmaDeg: Double,
+			obs: Int,
+			evidenceSec: Double,
+			deffM: Float,
+			armSigmaDeg: Double = Double.NaN,
+		) {
 			activeMask = activeMask or (1 shl side)
 			if (side == 0) {
 				psiLeftDeg = psiDeg
 				sigmaLeftDeg = sigmaDeg
+				armSigmaLeftDeg = armSigmaDeg
 				obsLeft = obs
 				evidenceLeftSec = evidenceSec
 				deffLeftM = deffM
 			} else {
 				psiRightDeg = psiDeg
 				sigmaRightDeg = sigmaDeg
+				armSigmaRightDeg = armSigmaDeg
 				obsRight = obs
 				evidenceRightSec = evidenceSec
 				deffRightM = deffM
@@ -485,7 +542,11 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (armDueNs != Long.MAX_VALUE && a.armResult !== latestLyingArm) {
 				a.armResult.clearSide(side)
 				a.armResult.setEpoch(side, getArmEpoch(side))
-				if (a.armResult.activeMask == 0) a.armResult.valid = false
+				if (a.armResult.activeMask == 0) {
+					a.armResult.valid = false
+					if (chestSlip) a.armResult.chestAnchored = false
+					a.armResult.withdrawn = latestLyingArm.valid || latestLyingArm.chestAnchored
+				}
 			}
 		}
 	}
@@ -694,8 +755,12 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@JvmOverloads
 	fun solveWindowSyncForReplay(nowNs: Long, publishDelayS: Double = DEFAULT_REPLAY_LATENCY_S): Boolean {
 		val delayNs = (max(0.0, publishDelayS) * 1e9).toLong()
-		if (!solve(false, nowNs + delayNs)) return false
-		return delayNs > 0L || advanceReplayPublish(nowNs)
+		val solved = solve(false, nowNs + delayNs)
+		if (delayNs == 0L) {
+			val flushed = advanceReplayPublish(nowNs)
+			return solved && flushed
+		}
+		return solved
 	}
 
 	@Synchronized
@@ -723,9 +788,14 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 					a.armResult.setEpoch(side, cur)
 				}
 			}
-			if (a.armResult.valid && a.armResult.activeMask != 0) {
+			if (a.armResult.valid && a.armResult.chestAnchored && a.armResult.activeMask != 0) {
 				publishLyingArm(a)
 				published = true
+			} else if (a.armResult.withdrawn || latestLyingArm.valid || latestLyingArm.chestAnchored) {
+				a.armResult.valid = false
+				a.armResult.chestAnchored = false
+				a.armResult.activeMask = 0
+				publishLyingArm(a)
 			} else {
 				a.armResult.valid = false
 				armDueNs = Long.MAX_VALUE
@@ -795,6 +865,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val ring = a.ring
 		val r = a.result
 		val chestSlipped = ring.chestChanged > snapChestChanged
+		val bgChestShiftT = a.body.chestShift
+		val bgChestShifted = bgChestShiftT > a.prior.shoulderSince
 		val leftRetired = chestSlipped || r.armEpoch[0] != armEpochLeft || ring.retired[10] != snapRetiredLeft
 		val rightRetired = chestSlipped || r.armEpoch[1] != armEpochRight || ring.retired[11] != snapRetiredRight
 		if (chestSlipped) a.next.chestShift(ring.chestChanged)
@@ -815,7 +887,52 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			a.armResult.setEpoch(1, armEpochRight)
 		}
 		val la = a.armResult
-		if (la.activeMask == 0) la.valid = false
+		if (chestSlipped) {
+			la.chestAnchored = false
+			la.clearSide(0)
+			la.clearSide(1)
+		}
+		val prev = latestLyingArm
+		val sameFrame = prev.valid &&
+			prev.solveEpoch == la.solveEpoch &&
+			prev.rc == la.rc &&
+			prev.mountEpoch == la.mountEpoch &&
+			prev.topologyMode6T == la.topologyMode6T
+		val nextSeq = armSequence + 1L
+		for (side in 0..1) {
+			val bit = 1 shl side
+			val retiredSide = if (side == 0) leftRetired else rightRetired
+			if (la.chestAnchored && la.activeMask and bit != 0) {
+				la.setSideSeq(side, nextSeq)
+				la.setSideTPub(side, la.tPubSec)
+			} else if (la.chestAnchored &&
+				!retiredSide &&
+				la.guardHeldMask and bit == 0 &&
+				sameFrame &&
+				(prev.activeMask and bit != 0) &&
+				prev.epoch(side) == la.epoch(side) &&
+				!(a.arms.lyingPressedUntilSec(side) >= prev.evidenceSec(side)) &&
+				!(bgChestShifted && bgChestShiftT >= prev.evidenceSec(side))
+			) {
+				val prevArmSigma = prev.armSigmaDeg(side)
+				val baseArmSigma = if (prevArmSigma.isFinite()) prevArmSigma else prev.sigmaDeg(side)
+				val combinedSigma = hypot(baseArmSigma, la.chestSigmaDeg)
+				if (combinedSigma.isFinite() && combinedSigma <= 15.0) {
+					la.setSide(
+						side = side,
+						psiDeg = prev.psiDeg(side),
+						sigmaDeg = combinedSigma,
+						obs = prev.obs(side),
+						evidenceSec = prev.evidenceSec(side),
+						deffM = prev.deffM(side),
+						armSigmaDeg = baseArmSigma,
+					)
+					la.setSideSeq(side, prev.sideSeq(side))
+					la.setSideTPub(side, prev.tPubSide(side))
+				}
+			}
+		}
+		la.valid = la.chestAnchored && la.activeMask != 0
 		a.lastSolved = a.end
 		val old = a.prior
 		a.prior = a.next
@@ -830,10 +947,18 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			if (a.paced) publish(a) else dueNs = releaseNs
 			published = true
 		}
-		if (la.valid && la.activeMask != 0) {
+		if (la.valid) {
+			la.withdrawn = false
 			la.solveSeq = ++armSequence
 			if (a.paced) publishLyingArm(a) else armDueNs = releaseNs
 			published = true
+		} else if (prev.valid || prev.chestAnchored) {
+			la.valid = false
+			la.chestAnchored = false
+			la.activeMask = 0
+			la.withdrawn = true
+			la.solveSeq = ++armSequence
+			if (a.paced) publishLyingArm(a) else armDueNs = releaseNs
 		}
 		return published
 	}

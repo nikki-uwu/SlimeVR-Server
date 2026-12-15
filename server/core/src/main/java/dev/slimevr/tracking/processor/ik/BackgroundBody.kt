@@ -261,6 +261,10 @@ internal class BackgroundBody(private val w: BgWindow) {
 	}
 
 	fun coast() {
+		slips = 0
+		chestShift = -1.0
+		lyingChestYaw = 0.0
+		lyingChestSigmaDeg = 90.0
 		val p = w.next.body
 		val tail = w.span[w.spans - 1]
 		if (p.gauge != tail.gauge || w.spans != 1) return
@@ -399,13 +403,33 @@ internal class BackgroundBody(private val w: BgWindow) {
 			var lieCount = 0
 			var firstValid = -1
 			var lastValid = -1
+			var x0 = 0.0
+			var y0 = 0.0
+			var z0 = 0.0
+			var w0 = 1.0
+			var maxDThetaDeg = 0.0
 			var accSqSum = 0.0
 			var accCount = 0
 			while (i < tail.hi && w.time(i) <= blockEndT) {
 				val st = w.status[i]
 				if (w.valid(i, HMD or 4) && st and BAD == 0) {
 					validCount++
-					if (firstValid < 0) firstValid = i
+					if (firstValid < 0) {
+						firstValid = i
+						val o0 = w.slot(i) * 3
+						x0 = qCh[o0].toDouble()
+						y0 = qCh[o0 + 1].toDouble()
+						z0 = qCh[o0 + 2].toDouble()
+						w0 = IkMath.positiveQuatW(x0, y0, z0)
+					} else if (validCount % 5 == 0) {
+						val o1 = w.slot(i) * 3
+						val x1 = qCh[o1].toDouble()
+						val y1 = qCh[o1 + 1].toDouble()
+						val z1 = qCh[o1 + 2].toDouble()
+						val w1 = IkMath.positiveQuatW(x1, y1, z1)
+						val d = IkMath.quatAngleDeg(x0, y0, z0, w0, x1, y1, z1, w1)
+						if (d > maxDThetaDeg) maxDThetaDeg = d
+					}
 					lastValid = i
 					if (w.isLyingAnchorSample(i, yRef)) lieCount++
 					if (w.valid(i, 4 shl ACC)) {
@@ -425,23 +449,19 @@ internal class BackgroundBody(private val w: BgWindow) {
 			val dt = blockEndT - curT
 			if (dt > 0.0) {
 				val minSamples = max(2, (dt * 15.0).toInt())
-				if (validCount >= minSamples && lieCount * 5 >= validCount * 4 && firstValid >= 0 && lastValid >= firstValid) {
+				if (validCount >= minSamples && accCount > 0 && lieCount * 5 >= validCount * 4 && firstValid >= 0 && lastValid >= firstValid) {
 					var dv = Q_LYING_QUIET_VAR * dt
 					if (lastValid > firstValid) {
-						val o0 = w.slot(firstValid) * 3
-						val x0 = qCh[o0].toDouble()
-						val y0 = qCh[o0 + 1].toDouble()
-						val z0 = qCh[o0 + 2].toDouble()
-						val w0 = IkMath.positiveQuatW(x0, y0, z0)
 						val o1 = w.slot(lastValid) * 3
 						val x1 = qCh[o1].toDouble()
 						val y1 = qCh[o1 + 1].toDouble()
 						val z1 = qCh[o1 + 2].toDouble()
 						val w1 = IkMath.positiveQuatW(x1, y1, z1)
-						val dThetaDeg = IkMath.quatAngleDeg(x0, y0, z0, w0, x1, y1, z1, w1)
-						if (dThetaDeg > 5.0) dv += sq(0.05 * (dThetaDeg - 5.0) * DEG_TO_RAD)
+						val dEnd = IkMath.quatAngleDeg(x0, y0, z0, w0, x1, y1, z1, w1)
+						if (dEnd > maxDThetaDeg) maxDThetaDeg = dEnd
+						if (maxDThetaDeg > 5.0) dv += sq(0.05 * (maxDThetaDeg - 5.0) * DEG_TO_RAD)
 					}
-					val accRms = if (accCount > 0) sqrt(accSqSum / accCount) else 0.0
+					val accRms = sqrt(accSqSum / accCount)
 					if (accRms > 1.5) dv += sq(2.0 * (accRms - 1.5) * DEG_TO_RAD)
 					v += dv
 				} else {

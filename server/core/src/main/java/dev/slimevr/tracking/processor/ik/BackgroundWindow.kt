@@ -4,6 +4,8 @@ import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Background
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.STRIDE_S
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.WINDOW_S
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.LyingArmResult
+import dev.slimevr.tracking.processor.ik.IkDefaults.RAD_TO_DEG
+import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.exp
@@ -316,6 +318,7 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		check()
 		filter.invalidateCoefficients()
 		split()
+		arms.resetLyingPress()
 		val r = result
 		r.tSolveSec = time(n - 1)
 		r.windowEndTSec = r.tSolveSec
@@ -330,10 +333,17 @@ internal class BgWindow(private val epoch: AtomicLong) {
 			if (BackgroundReferenceEstimator.lyingArmsEnabled &&
 				(r.hasLeftArm || r.hasRightArm) &&
 				arms.hasAnyLiveArmController() &&
-				tail.hi - tail.lo >= 25
+				tail.hi - tail.lo >= 25 &&
+				arms.tailIsLying(tail, r.tSolveSec)
 			) {
 				val tPub = max(tail.start, r.tSolveSec - lag)
-				if (arms.tailIsLying(tail, r.tSolveSec) && body.prepareLyingChestAnchor(tail, tPub)) {
+				armResult.tPubSec = tPub
+				armResult.windowEndTSec = r.windowEndTSec
+				armResult.topologyMode6T = r.topologyMode6T
+				if (body.prepareLyingChestAnchor(tail, tPub)) {
+					armResult.chestAnchored = true
+					armResult.chestYawDeg = wrapDeg(body.lyingChestYaw * RAD_TO_DEG)
+					armResult.chestSigmaDeg = body.lyingChestSigmaDeg
 					classify(tail)
 					arms.estimateLying(tPub)
 				}
@@ -358,12 +368,20 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		body.finish()
 		straps.finish()
 		next.chestShift(body.chestShift)
-		if (BackgroundReferenceEstimator.lyingArmsEnabled &&
+		val lyingTail = BackgroundReferenceEstimator.lyingArmsEnabled &&
 			(r.hasLeftArm || r.hasRightArm) &&
 			arms.hasAnyLiveArmController() &&
-			arms.tailIsLying(tail, r.tSolveSec) &&
-			body.prepareLyingChestAnchor(tail, r.tPubSec)
-		) {
+			tail.hi - tail.lo >= 25 &&
+			arms.tailIsLying(tail, r.tSolveSec)
+		if (lyingTail) {
+			armResult.tPubSec = r.tPubSec
+			armResult.windowEndTSec = r.windowEndTSec
+			armResult.topologyMode6T = r.topologyMode6T
+		}
+		if (lyingTail && body.prepareLyingChestAnchor(tail, r.tPubSec)) {
+			armResult.chestAnchored = true
+			armResult.chestYawDeg = wrapDeg(body.lyingChestYaw * RAD_TO_DEG)
+			armResult.chestSigmaDeg = body.lyingChestSigmaDeg
 			arms.estimateLying(r.tPubSec)
 		} else {
 			arms.estimate()
