@@ -75,13 +75,20 @@ class HeadingActuator @JvmOverloads constructor(
 
 		// Shape the noisy acquisition first. Check the actual proposed path,
 		// including supported sign crossings, against the state that would move.
-		internal fun fastTarget(hold: Double, observed: Double, support: Double, unwind: Double, strong: Double): Double {
-			if (!(observed + support + unwind + strong).isFinite() || support <= 0.0) return hold
+		internal fun fastTarget(hold: Double, observed: Double, support: Double, unwind: Double, strong: Double, soften: Double = 0.0): Double {
+			if (!(observed + support + unwind + strong + soften).isFinite() || support <= 0.0) return hold
 			val magnitude = abs(observed)
 			val low = ((magnitude - 3.2) / 4.5).coerceIn(0.0, 1.0)
 			val small = (magnitude - 2.4 * (1.0 - 0.5 * low)) * low
 			val base = small + ramp(13.5, 20.5, magnitude) * (magnitude - small)
-			val shaped = base + strong * (magnitude * ramp(3.0, 6.0, magnitude) - base)
+			val prior = base + strong * (magnitude * ramp(3.0, 6.0, magnitude) - base)
+			// A resolved 2-degree angle should have partial authority. Preserve
+			// the original unwind, support, slew and branch-cut checks below.
+			val shaped = if (soften > 0.0) {
+				prior + soften * max(0.0, magnitude * sq(magnitude) / (sq(magnitude) + sq(2.0)) - prior)
+			} else {
+				prior
+			}
 			val step = wrapDeg((if (observed >= 0.0) shaped else -shaped) - hold)
 			if (!reducing(hold, step)) return wrapDeg(hold + support * step)
 			val confidence = support * unwind
@@ -105,6 +112,17 @@ class HeadingActuator @JvmOverloads constructor(
 	private val fast = Svf4FastObserver()
 	private val seated = seatedDriftEstimator ?: SeatedLyingDriftEstimator()
 	private val bg = backgroundRef
+
+	// Dedicated HOLD drift state (kept strictly separate from online[] consumed by OnlineMountingEstimator)
+	private var lastChipDtS = 0.0
+	private var prevHmdYawDeg = Double.NaN
+	private var prevHmdYawNs = 0L
+	private val holdDriftDeliveredDeg = DoubleArray(9)
+	private val s2HoldWasActive = BooleanArray(9)
+	private val s2ProposedStep = DoubleArray(9)
+	private val s2RateOut = DoubleArray(9)
+	private val s2TorsoY = DoubleArray(3)
+	private val s2TorsoProp = DoubleArray(3)
 	private val applied = DoubleArray(9)
 	private val target = DoubleArray(9)
 	private val online = DoubleArray(7)
@@ -123,7 +141,9 @@ class HeadingActuator @JvmOverloads constructor(
 	private var pendingTick = false
 	private var inSeat = false
 	private var tiltDuration = 0.0
-	private var seatedEnabled = true
+
+	@Volatile
+	private var seatedEnabled = !SeatedLyingDriftEstimator.isProbeSeatedDisabled()
 	private var relativeGaze = Double.NaN
 	private var onlineGlance = 0.0
 	private var displayGlance = 0.0
@@ -431,6 +451,8 @@ class HeadingActuator @JvmOverloads constructor(
 		onlineGlance = 0.0
 		displayGlance = 0.0
 		lastNs = 0L
+		prevHmdYawDeg = Double.NaN
+		prevHmdYawNs = 0L
 		if (resetChipClock) {
 			lastChipTickNs = 0L
 			chipReceipt.fill(0L)
@@ -448,15 +470,22 @@ class HeadingActuator @JvmOverloads constructor(
 		fast.flush(reset = true, fixed = calibratedMountingMode)
 	}
 
+	@Synchronized
 	fun setSeatedDriftEnabledState(enable: Boolean) {
-		seatedEnabled = enable
-		seated.enabled = enabled && enable
-		if (!enable) inSeat = false
+		val eff = enable && !SeatedLyingDriftEstimator.isProbeSeatedDisabled()
+		seatedEnabled = eff
+		seated.enabled = enabled && eff
+		if (!eff) {
+			inSeat = false
+			lastChipDtS = 0.0
+			resetStage2HoldAll()
+			seated.onDisableStage2Hold()
+		}
 	}
 
 	@Synchronized
 	fun setEnabledState(enable: Boolean) {
-		seated.enabled = enable && seatedEnabled
+		seated.enabled = enable && seatedEnabled && !SeatedLyingDriftEstimator.isProbeSeatedDisabled()
 		if (enabled == enable) return
 		enabled = enable
 		if (!enable) {
@@ -471,6 +500,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (pausedForCalibration == paused) return
 		pausedForCalibration = paused
 		seated.setPausedForCalibration(paused)
+		resetStage2HoldAll()
 		interrupt(retainAcquisition = true)
 		refreshSnapshot()
 	}
@@ -480,6 +510,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (pausedForTracking == paused) return
 		pausedForTracking = paused
 		if (paused) seated.setPausedForTracking(true) else seated.onUnpauseTracking()
+		resetStage2HoldAll()
 		interrupt(retainAcquisition = true)
 		refreshSnapshot()
 	}
@@ -488,6 +519,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onHmdStabilizing(isStabilizing: Boolean) {
 		if (stabilizing == isStabilizing) return
 		stabilizing = isStabilizing
+		if (isStabilizing) resetStage2HoldAll()
 		interrupt(resetChipClock = false, retainAcquisition = true)
 	}
 
@@ -495,6 +527,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onHmdRecenterShift() {
 		interrupt(retainAcquisition = true)
 		seated.onRecenterShift()
+		resetStage2HoldAll()
 	}
 
 	// Clearing learned state or opening a stream changes the generation,
@@ -504,6 +537,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onFullReset(headingAligned: Boolean = true) {
 		currentRc++
 		seated.onFullReset()
+		resetStage2HoldAll()
 		reset(clearYaw = true, fixed = calibratedMountingMode || !headingAligned)
 	}
 
@@ -511,6 +545,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onYawReset() {
 		currentRc++
 		seated.onYawReset()
+		resetStage2HoldAll()
 		reset(clearYaw = true, fixed = calibratedMountingMode)
 	}
 
@@ -520,6 +555,7 @@ class HeadingActuator @JvmOverloads constructor(
 		currentRc++
 		if (!yawResetIncluded) clearReassignedAngles(changedSlots)
 		if (yawResetIncluded) seated.onMountingReset() else seated.onRecenterShift()
+		resetStage2HoldAll()
 		reset(clearYaw = yawResetIncluded, fixed = calibratedMountingMode || !yawResetIncluded)
 	}
 
@@ -527,6 +563,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (clearYaw) {
 			applied.fill(0.0)
 			online.fill(0.0)
+			resetStage2HoldAll()
 		}
 		interrupt(resetChipClock = resetChipClock)
 		fast.flush(reset = true, fixed = fixed)
@@ -539,6 +576,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun clearBackgroundDelta() {
 		online.copyInto(applied)
 		applied.fill(0.0, 7, 9)
+		resetStage2HoldAll()
 		forgetCommands()
 		bg?.clearAppliedArmState()
 		cacheAngles()
@@ -555,6 +593,7 @@ class HeadingActuator @JvmOverloads constructor(
 		}
 		applied.copyInto(online, 0, 0, 7)
 		forgetCommands()
+		resetStage2HoldAll()
 		fast.flush(reset = true, fixed = true, initialUpright = isUprightStart)
 		upright = isUprightStart
 		cacheAngles()
@@ -574,7 +613,6 @@ class HeadingActuator @JvmOverloads constructor(
 	private val up = DoubleArray(9)
 	private val rawMatrix = DoubleArray(9)
 	private val outageRotation = FloatArray(4)
-	private val onlinePrediction = DoubleArray(7)
 	private val prediction = DoubleArray(9)
 	private val anchorMask = BooleanArray(9)
 
@@ -624,6 +662,7 @@ class HeadingActuator @JvmOverloads constructor(
 	}
 
 	private fun predictSeated(poseDt: Double, now: Long, bus: FrontEndSignalBus, roomLive: Boolean) {
+		lastChipDtS = 0.0
 		if (!seatedEnabled) return
 		// The headset can reset the pose clock before this call. The chip
 		// interval still starts at the last reading that reached the estimator.
@@ -632,10 +671,38 @@ class HeadingActuator @JvmOverloads constructor(
 			seated.onClockGap(dt)
 			chipReceipt.fill(0L)
 			lastChipTickNs = 0L
+			prevHmdYawDeg = Double.NaN
+			prevHmdYawNs = 0L
 			return
 		}
 		if (dt <= 0.0) return
 		lastChipTickNs = now
+		lastChipDtS = dt
+		if (roomLive && bus.hmdFresh && bus.hasQHmd) {
+			val hmdYawNow = IkMath.hmdYawRadFromMat3(bus.rHmd, 0) * RAD_TO_DEG
+			if (hmdYawNow.isFinite()) {
+				var hmdValid = false
+				var hmdWyDps = 0.0
+				if (prevHmdYawDeg.isFinite() && prevHmdYawNs > 0L && now > prevHmdYawNs) {
+					val hmdDt = (now - prevHmdYawNs) * 1e-9
+					if (hmdDt in 1e-4..0.25) {
+						hmdWyDps = wrapDeg(hmdYawNow - prevHmdYawDeg) / hmdDt
+						hmdValid = hmdWyDps.isFinite()
+					}
+				}
+				seated.setHmdIntervalYawRate(hmdWyDps, hmdValid)
+				prevHmdYawDeg = hmdYawNow
+				prevHmdYawNs = now
+			} else {
+				seated.setHmdIntervalYawRate(0.0, false)
+				prevHmdYawDeg = Double.NaN
+				prevHmdYawNs = 0L
+			}
+		} else {
+			seated.setHmdIntervalYawRate(0.0, false)
+			prevHmdYawDeg = Double.NaN
+			prevHmdYawNs = 0L
+		}
 		for (k in 0..8) {
 			val tracker = bus.sensor(k)
 			readChip(tracker, k, now, bus, stabilizing)
@@ -661,27 +728,11 @@ class HeadingActuator @JvmOverloads constructor(
 		inSeat = predict
 		val lyingNow = BackgroundReferenceEstimator.lyingArmsEnabled && predict && fresh[2] && up[2].isFinite() && up[2] < 0.45
 		val suppressArms = if (lyingNow) lyingArmBgOwnerMask and lyingArmPressedMask.inv() else 0
-		// Only the torso fence reads displayed yaw during a seated hold.
-		// Background corrections are frozen here and the RLS fits raw motion.
 		seated.stepTick(
 			dt, predict, hasWaist, hasLeftArm, hasRightArm,
 			rawX, rawY, rawZ, rawW, acc, fresh, yaw, up, applied, prediction, optical,
-			onlinePrediction, suppressArms,
+			null, suppressArms,
 		)
-		if (!predict) return
-		for (k in 0..8) {
-			if (!fresh[k]) continue
-			// A displayed fence step can cancel the chip prediction exactly.
-			if (k < 7) {
-				val chip = onlinePrediction[k]
-				if (chip.isFinite() && chip != 0.0) online[k] = wrapDeg(online[k] + chip)
-			}
-			val d = prediction[k]
-			if (!d.isFinite() || d == 0.0) continue
-			applied[k] = wrapDeg(applied[k] + d)
-			target[k] = applied[k]
-		}
-		cacheAngles()
 	}
 
 	private fun glance(previous: Double, chest: Double, dt: Double): Double = if (!relativeGaze.isFinite() || !chest.isFinite() || abs(wrapDeg(relativeGaze - chest)) > GAZE_THRESH_DEG) {
@@ -695,7 +746,12 @@ class HeadingActuator @JvmOverloads constructor(
 		currentRc++
 		clearReassignedAngles(changed)
 		for (k in 0..8) {
-			if (changed and (1 shl k) != 0) chipReceipt[k] = 0L
+			if (changed and (1 shl k) != 0) {
+				chipReceipt[k] = 0L
+				holdDriftDeliveredDeg[k] = 0.0
+				s2HoldWasActive[k] = false
+				seated.resetStage2HoldSlot(k)
+			}
 		}
 		reset(clearYaw = false, fixed = true, resetChipClock = false)
 	}
@@ -805,6 +861,15 @@ class HeadingActuator @JvmOverloads constructor(
 					arms[0].disarmLying(latchPress = true)
 					arms[1].disarmLying(latchPress = true)
 				}
+				if (seatedEnabled && seated.enabled && lastChipDtS > 0.0) {
+					stepStage2HoldDrift(
+						dtS = lastChipDtS,
+						nowNs = nowNs,
+						activeControlMask = 0,
+						suppressArmMask = 0,
+						allowApply = inSeat || worn,
+					)
+				}
 			} else {
 				wasLyingPosture = true
 			}
@@ -848,9 +913,14 @@ class HeadingActuator @JvmOverloads constructor(
 		!offHead &&
 		fast.solve(strapEstimator, yawGaugeLedger, allowStationarySkip)
 
-	private fun proposal(result: Result, k: Int, hold: Double): Double {
+	private fun proposal(result: Result, k: Int, hold: Double, display: Boolean = false): Double {
 		val strong = if (k <= 4 && result.info[k] >= 600.0) ((result.unwind[k] - 0.45) / 0.55).coerceIn(0.0, 1.0) else 0.0
-		return fastTarget(hold, result.angle[k], result.gain[k], result.unwind[k], strong)
+		val soften = if (display && result.stable && upright && !isSidewaysGaze()) {
+			result.unwind[k] * ramp(0.85, 0.95, result.meanR)
+		} else {
+			0.0
+		}
+		return fastTarget(hold, result.angle[k], result.gain[k], result.unwind[k], strong, soften)
 	}
 
 	private fun acceptFast(result: Result) {
@@ -862,13 +932,10 @@ class HeadingActuator @JvmOverloads constructor(
 			val valid = result.accepted[k] && roomMask and bit != 0
 			onlineTarget[k] = if (valid) proposal(result, k, online[k]) else online[k]
 			if (valid) {
-				fastTarget[k] = proposal(result, k, applied[k])
+				fastTarget[k] = proposal(result, k, applied[k], display = true)
 				displayFastMask = displayFastMask or bit
 				anchorMask[k] = true
 			}
-		}
-		if (seatedEnabled && upright && !isSidewaysGaze() && result.reference.locked && displayFastMask != 0) {
-			seated.feedSvfAnchors(result.angle, anchorMask, result.info, result.info[2], MIN_EDGE_INFO, !hasWaist, true, true, optical)
 		}
 	}
 
@@ -1065,6 +1132,13 @@ class HeadingActuator @JvmOverloads constructor(
 		applied[k] = next
 	}
 
+	private fun armWithinControlUncertainty(
+		sigmaDeg: Double,
+		age: Double,
+		unsupported: Double,
+		noiseSq: Double = CONTROL_NOISE_SQ,
+	): Boolean = sq(max(sigmaDeg, 3.5)) + noiseSq * max(age, unsupported) <= sq(15.0)
+
 	private fun advanceArmAngle(
 		side: Int,
 		angleDeg: Double,
@@ -1080,7 +1154,7 @@ class HeadingActuator @JvmOverloads constructor(
 		val variance = sq(max(sigmaDeg, 3.5))
 		// Both the estimate and its supporting hand observation must stay
 		// within the admission uncertainty. Do not add overlapping ages.
-		if (variance + noiseSq * max(age, unsupported) > sq(15.0)) return false
+		if (!armWithinControlUncertainty(sigmaDeg, age, unsupported, noiseSq)) return false
 		val sigma = sqrt(variance + noiseSq * age)
 		val current = applied[k]
 		val angle = wrapDeg(angleDeg)
@@ -1188,7 +1262,7 @@ class HeadingActuator @JvmOverloads constructor(
 				baseSigma = sideRes.sigmaDeg(side)
 				noiseSq = CONTROL_NOISE_SQ
 			}
-			if (sq(max(baseSigma, 3.5)) + noiseSq * max(age, unsupported) > sq(15.0)) continue
+			if (!armWithinControlUncertainty(baseSigma, age, unsupported, noiseSq)) continue
 			nextOwner = nextOwner or bit
 			if (arm.acceleration >= 0.20 &&
 				advanceArmAngle(side, sideRes.psiDeg(side), baseSigma, age, unsupported, dtS, markAcquired = false, noiseSq = noiseSq)
@@ -1229,7 +1303,18 @@ class HeadingActuator @JvmOverloads constructor(
 				lyingArmBgOwnerMask = 0
 				return false
 			}
-			return stepLyingArms(lyingArmRes, nowSec, dtS)
+			val armUsed = stepLyingArms(lyingArmRes, nowSec, dtS)
+			if (seatedEnabled && seated.enabled && lastChipDtS > 0.0) {
+				val suppress = lyingArmBgOwnerMask and lyingArmPressedMask.inv()
+				stepStage2HoldDrift(
+					dtS = lastChipDtS,
+					nowNs = lastNs,
+					activeControlMask = lyingArmBgOwnerMask shl 7,
+					suppressArmMask = suppress,
+					allowApply = true,
+				)
+			}
+			return armUsed
 		}
 		lyingArmBgOwnerMask = 0
 		val r = if (eligible(bgRes, nowSec)) bgRes else null
@@ -1250,11 +1335,13 @@ class HeadingActuator @JvmOverloads constructor(
 		val allowed = if (pose && motion && displayGlance == 0.0) roomMask else 0
 		chooseBackground(r, if (credible) allowed else 0, nowSec)
 		val gain = if (fusionMask == 0) 0.0 else 1.0 - exp(-dtS / 2.0)
+		var activeControlMask = 0
 		for (k in 0..6) {
 			val bit = 1 shl k
 			if (allowed and bit == 0) continue
 			if (fusionMask and bit != 0 && r != null) {
 				backgroundStep(r, k, dtS, gain)
+				activeControlMask = activeControlMask or bit
 			} else if (obs != null && displayFastMask and bit != 0 && !isSidewaysGaze()) {
 				target[k] = fastTarget[k]
 				// Reserve the higher display slew for active motion and
@@ -1262,6 +1349,7 @@ class HeadingActuator @JvmOverloads constructor(
 				// causal mounting trajectory on its own slower response.
 				val boost = if (fast.moving) obs.boost[k] * (1.0 + 2.0 * obs.unwind[k]) else obs.boost[k]
 				applied[k] = fastStep(applied[k], target[k], boost, dtS)
+				activeControlMask = activeControlMask or bit
 			}
 		}
 		var used = fusionMask != 0
@@ -1285,7 +1373,20 @@ class HeadingActuator @JvmOverloads constructor(
 			if (!arm.accepts(side, sideResult, nowSec) || sideResult == null) continue
 			val required = 4 or (128 shl side)
 			if (!pose || displayGlance > 0.0 || usableMask and required != required || !(motion || arm.acceleration >= 0.20)) continue
-			if (advanceArm(side, sideResult, nowSec, dtS)) used = true
+			val k = 7 + side
+			if (armWithinControlUncertainty(sideResult.sigmaBgDeg[k], nowSec - sideResult.tPubSec, nowSec - arm.evidence)) {
+				activeControlMask = activeControlMask or (128 shl side)
+				if (advanceArm(side, sideResult, nowSec, dtS)) used = true
+			}
+		}
+		if (seatedEnabled && seated.enabled && lastChipDtS > 0.0) {
+			stepStage2HoldDrift(
+				dtS = lastChipDtS,
+				nowNs = lastNs,
+				activeControlMask = activeControlMask,
+				suppressArmMask = 0,
+				allowApply = true,
+			)
 		}
 		if (used && countedSolve != newestSolve) {
 			bgApplied++
@@ -1468,5 +1569,104 @@ class HeadingActuator @JvmOverloads constructor(
 			result?.computeMs ?: 0.0, maximum, applied.copyOf(), target.copyOf(),
 			result?.angle?.copyOf() ?: DoubleArray(9), lastStandingY,
 		)
+	}
+
+	// --- Clean Single-Path HOLD Drift Accounting (zero online[] pollution) ---
+
+	private fun resetStage2HoldAll() {
+		holdDriftDeliveredDeg.fill(0.0)
+		s2HoldWasActive.fill(false)
+		seated.resetStage2HoldAllSlots()
+	}
+
+	private fun stepStage2HoldDrift(
+		dtS: Double,
+		@Suppress("UNUSED_PARAMETER")
+		nowNs: Long,
+		activeControlMask: Int,
+		suppressArmMask: Int,
+		allowApply: Boolean,
+	) {
+		lastChipDtS = 0.0
+		if (!seatedEnabled || !seated.enabled || !dtS.isFinite() || dtS <= 0.0) return
+
+		var holdMask = 0
+		for (k in 0..8) {
+			val bit = 1 shl k
+			if (k == 1 && !hasWaist) continue
+			if (optical and bit != 0) {
+				if (s2HoldWasActive[k] || holdDriftDeliveredDeg[k] != 0.0) {
+					holdDriftDeliveredDeg[k] = 0.0
+					s2HoldWasActive[k] = false
+					seated.resetStage2HoldSlot(k)
+				}
+				continue
+			}
+			val isArmSuppressed = k >= 7 && (suppressArmMask and (1 shl (k - 7)) != 0)
+			val isActive = (activeControlMask and bit != 0) || !allowApply || isArmSuppressed
+			if (isActive) {
+				// Bumpless handoff on motion resume: applied[k] retains delivered offset; clear HOLD episode
+				holdDriftDeliveredDeg[k] = 0.0
+				s2HoldWasActive[k] = false
+				continue
+			}
+			holdMask = holdMask or bit
+			if (!s2HoldWasActive[k]) {
+				s2HoldWasActive[k] = true
+				holdDriftDeliveredDeg[k] = 0.0
+			}
+		}
+
+		seated.evaluateStage2HoldSteps(
+			dtS = dtS,
+			holdMask = holdMask,
+			freshMask = fresh,
+			cCurrentDeg9 = holdDriftDeliveredDeg,
+			outProposedStepDeg9 = s2ProposedStep,
+			outRateDpm9 = s2RateOut,
+		)
+
+		// Apply one-way torso safety fence BEFORE committing any step; never accumulate HOLD steps into online[]!
+		if (seated.torsoSafetyFenceEnabled && hasWaist && fresh[0] && fresh[1] && fresh[2]) {
+			var fenceOk = true
+			for (k in 0..2) {
+				val minUp = if (k == IkDefaults.IMU_CHEST) SeatedLyingDriftEstimator.FENCE_R_CHEST_Y_MIN else SeatedLyingDriftEstimator.FENCE_R_HIP_Y_MIN
+				val yEff = yaw[k] + applied[k]
+				if (!up[k].isFinite() || up[k] <= minUp || !yEff.isFinite()) {
+					fenceOk = false
+					break
+				}
+				s2TorsoY[k] = wrapDeg(yEff)
+				s2TorsoProp[k] = s2ProposedStep[k]
+			}
+			if (fenceOk) {
+				for (k in 0..2) s2ProposedStep[k] = SeatedLyingDriftEstimator.boundedTorsoDelta(k, s2TorsoY, s2TorsoProp)
+			}
+		}
+
+		var anyMoved = false
+		for (k in 0..8) {
+			if (k == 1 && !hasWaist) continue
+			val s = s2ProposedStep[k]
+			if (s.isFinite() && s != 0.0) {
+				applied[k] = wrapDeg(applied[k] + s)
+				target[k] = applied[k]
+				holdDriftDeliveredDeg[k] += s
+				anyMoved = true
+			} else {
+				s2ProposedStep[k] = 0.0
+			}
+		}
+		if (!hasWaist) {
+			s2ProposedStep[1] = s2ProposedStep[0]
+			s2RateOut[1] = s2RateOut[0]
+			if (s2ProposedStep[0] != 0.0) {
+				applied[1] = applied[0]
+				target[1] = applied[0]
+				holdDriftDeliveredDeg[1] = holdDriftDeliveredDeg[0]
+			}
+		}
+		seated.recordStage2CommittedSteps(hasWaist, s2ProposedStep, s2RateOut)
+		if (anyMoved) cacheAngles()
 	}
 }

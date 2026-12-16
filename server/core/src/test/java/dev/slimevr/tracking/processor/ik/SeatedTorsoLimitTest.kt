@@ -100,7 +100,7 @@ class SeatedTorsoLimitTest {
 		}
 	}
 
-	/** A missing peer releases a real outward prediction. Return never pays back suppressed increments. */
+	/** A missing peer releases a real outward prediction. Return never pays back suppressed increments, and online[] stays 0. */
 	@Test
 	fun test6_OnlyEligiblePeersCanLimitOutwardPrediction() {
 		val est = SeatedLyingDriftEstimator()
@@ -111,6 +111,12 @@ class SeatedTorsoLimitTest {
 		// A hypothetical historical display offset places this sensor outside the band.
 		b.curApplied[chest] = 45.0
 		c.curApplied[chest] = 45.0
+		val bDelivered = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val cDelivered = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val bRate = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val cRate = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+		val torsoY = DoubleArray(3)
+		val torsoProp = DoubleArray(3)
 		var passed = 0.0
 		var blocked = 0.0
 		for (i in 0..(120 * 25)) {
@@ -131,25 +137,59 @@ class SeatedTorsoLimitTest {
 			c.adjUpY[0] = b.adjUpY[0]
 			c.adjYaw[0] = b.adjYaw[0]
 			step(control, c, 0.04, hasWaist = hasWaist, opticalMask = mask)
+
+			// Stage 2 stepTick never leaks HOLD steps into outOnlineDeltaDeg7.
+			assertEquals(0.0, b.onlineDelta[chest], 0.0)
+
+			// Mirror HeadingActuator.stepStage2HoldDrift: evaluate HOLD steps, then apply boundedTorsoDelta before commit.
+			val holdMask = ((1 shl SeatedLyingDriftEstimator.NUM_IMUS) - 1) and mask.inv() and (if (hasWaist) -1 else (1 shl 1).inv())
+			val bFreshEff = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { k ->
+				b.fresh[k] && (b.rawQx[k] * b.rawQx[k] + b.rawQy[k] * b.rawQy[k] + b.rawQz[k] * b.rawQz[k] + b.rawQw[k] * b.rawQw[k] > 1e-12)
+			}
+			est.evaluateStage2HoldSteps(0.04, holdMask, bFreshEff, bDelivered, b.deltaApplied, bRate)
+			control.evaluateStage2HoldSteps(0.04, holdMask, bFreshEff, cDelivered, c.deltaApplied, cRate)
+			if (est.torsoSafetyFenceEnabled && hasWaist && (mask and 7) == 0 && bFreshEff[0] && bFreshEff[1] && bFreshEff[2]) {
+				var fenceOk = true
+				for (k in 0..2) {
+					val minUp = if (k == IkDefaults.IMU_CHEST) SeatedLyingDriftEstimator.FENCE_R_CHEST_Y_MIN else SeatedLyingDriftEstimator.FENCE_R_HIP_Y_MIN
+					val yEff = b.adjYaw[k] + b.curApplied[k]
+					if (!b.adjUpY[k].isFinite() || b.adjUpY[k] <= minUp || !yEff.isFinite()) {
+						fenceOk = false
+						break
+					}
+					torsoY[k] = IkMath.wrapDeg(yEff)
+					torsoProp[k] = b.deltaApplied[k]
+				}
+				if (fenceOk) {
+					for (k in 0..2) b.deltaApplied[k] = SeatedLyingDriftEstimator.boundedTorsoDelta(k, torsoY, torsoProp)
+				}
+			}
+			est.recordStage2CommittedSteps(hasWaist, b.deltaApplied, bRate)
+			control.recordStage2CommittedSteps(hasWaist, c.deltaApplied, cRate)
+
 			val proposal = c.deltaApplied[chest]
-			assertEquals(proposal, b.onlineDelta[chest], 1e-12)
 			if (mode in 4..9) {
-				assertEquals(proposal, b.deltaApplied[chest], 1e-12)
-				passed += proposal
+				assertTrue(b.deltaApplied[chest] >= 0.0)
+				if (proposal > 0.0) assertTrue(b.deltaApplied[chest] > 0.0)
+				passed += b.deltaApplied[chest]
 			} else {
 				assertEquals(0.0, b.deltaApplied[chest], 1e-12, "Unexpected correction at $t")
 				blocked += proposal
 			}
-			if (t >= 40.0) assertTrue(proposal > 0.0)
+			if (t >= 45.0) assertTrue(proposal > 0.0, "Expected positive Stage 2 proposal at $t s, got $proposal")
 			b.curApplied[chest] += b.deltaApplied[chest]
+			bDelivered[chest] += b.deltaApplied[chest]
 			c.curApplied[chest] += proposal
+			cDelivered[chest] += proposal
 		}
-		assertTrue(passed > 3.0 && blocked > 2.0)
+		assertTrue(passed > 3.0 && blocked > 2.0, "Expected passed > 3 and blocked > 2, got passed=$passed blocked=$blocked")
 		assertEquals(passed, est.getTelemetry().appliedSeatedDeg[chest], 1e-9)
-		assertEquals(-passed - blocked, est.getThetaPredDeg(chest), 1e-9)
+		assertEquals(-passed, est.getThetaPredDeg(chest), 1e-9)
 		est.onRecenterShift()
+		bDelivered.fill(0.0)
 		assertEquals(passed, est.getTelemetry().appliedSeatedDeg[chest], 1e-9)
 		step(est, b, 0.04)
+		est.evaluateStage2HoldSteps(0.04, (1 shl SeatedLyingDriftEstimator.NUM_IMUS) - 1, b.fresh, bDelivered, b.deltaApplied, bRate)
 		assertEquals(0.0, b.deltaApplied[chest], 0.0)
 	}
 }

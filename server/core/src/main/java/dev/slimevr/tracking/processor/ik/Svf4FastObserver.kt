@@ -61,7 +61,7 @@ internal class Svf4FastObserver {
 		// weakest absolute link.
 		internal fun nodeGain(slot: Int, local: Double, roomInfo: Double, strap: Double): Double {
 			if (!local.isFinite() || !(strap > 0.0) || !strap.isFinite()) return 0.0
-			val torso = slot == 0 || slot == CHEST
+			val torso = slot in 0..2
 			val minLocal = if (torso) MIN_TORSO_INFO else MIN_EDGE_INFO
 			if (!(local > minLocal)) return 0.0
 			val info = min(roomInfo, local)
@@ -107,6 +107,7 @@ internal class Svf4FastObserver {
 		val boost = DoubleArray(7)
 		var meanR = 0.0
 		var motion = false
+		var stable = false
 		var weakMotion = false
 		var torsoSupport = 0.0
 		var computeMs = 0.0
@@ -694,6 +695,7 @@ internal class Svf4FastObserver {
 		out.motion = true
 		val ref = out.reference
 		updateReference(ref)
+		out.stable = ref.locked && !canCalibrate(ref)
 		if (roomInfo < MIN_ROOM_INFO) return
 		for (e in edges) {
 			val info = rawInfo[e]

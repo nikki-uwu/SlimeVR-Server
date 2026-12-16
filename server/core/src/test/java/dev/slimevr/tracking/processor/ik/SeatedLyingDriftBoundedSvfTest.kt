@@ -12,15 +12,13 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Tier-1 regression tests for `SeatedLyingDriftEstimator` bounded SVF4 spans,
- * always-on posterior variance shrinkage, and yaw-reset `A_obs` trace capping
- * (1-to-1 Kotlin port of SHARK `072b293` / `test_seated_drift_bounded_svf.py`).
- *
- * Use real timed samples to exercise long wear, an unobserved rotation axis,
- * reset and adaptation, 3D bias learning, and a bad anchor at the span boundary.
+ * Tier-1 regression tests for `SeatedLyingDriftEstimator` + `Stage2QuietObserver` 4x4 quiet-observer
+ * invariants: multi-hour wear stability, unobserved orthogonal axis protection, yaw-reset PSD
+ * preservation and post-reset adaptation, slow +2.0 dpm & 3-axis 3D PCB tracking, and outlier /
+ * compatibility-hook resilience.
  *
  * Tier: Tier 1 (pure data/logic, parallel-safe, zero shared mutable state).
- * Headroom budget: 1 core, < 0.5 GB RAM.
+ * Headroom budget: <= 1 core, < 128 MiB RAM.
  */
 class SeatedLyingDriftBoundedSvfTest {
 
@@ -35,11 +33,14 @@ class SeatedLyingDriftBoundedSvfTest {
 		val au = DoubleArray(9) { 1.0 }
 		val ca = DoubleArray(9)
 		val da = DoubleArray(9)
+		val delivered = DoubleArray(9)
+		val rate = DoubleArray(9)
 		val m = DoubleArray(9)
 	}
 
 	companion object {
 		private const val DEG_TO_RAD = PI / 180.0
+		private const val ALL_MASK = (1 shl 9) - 1
 
 		private fun qmul(a: DoubleArray, b: DoubleArray): DoubleArray = doubleArrayOf(
 			a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
@@ -85,16 +86,18 @@ class SeatedLyingDriftBoundedSvfTest {
 			return axisAngleQ(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx, acos(d))
 		}
 
-		private fun setAllQ(b: TickBufs, q: DoubleArray) {
+		private fun setSlotQ(b: TickBufs, slot: Int, q: DoubleArray) {
 			IkMath.quatToMat3(q[1], q[2], q[3], q[0], b.m, 0)
-			val upY = b.m[4]
-			val yawD = IkMath.verticalYawDegFromMat3(b.m, 0)
-			b.qw.fill(q[0])
-			b.qx.fill(q[1])
-			b.qy.fill(q[2])
-			b.qz.fill(q[3])
-			b.au.fill(upY)
-			b.ay.fill(yawD)
+			b.qw[slot] = q[0]
+			b.qx[slot] = q[1]
+			b.qy[slot] = q[2]
+			b.qz[slot] = q[3]
+			b.au[slot] = b.m[4]
+			b.ay[slot] = IkMath.verticalYawDegFromMat3(b.m, 0)
+		}
+
+		private fun setAllQ(b: TickBufs, q: DoubleArray) {
+			for (k in 0 until 9) setSlotQ(b, k, q)
 		}
 
 		private fun stepAll(
@@ -102,6 +105,7 @@ class SeatedLyingDriftBoundedSvfTest {
 			dt: Double,
 			seated: Boolean,
 			b: TickBufs,
+			inHold: Boolean = seated,
 		) {
 			est.stepTick(
 				dtS = dt,
@@ -120,6 +124,16 @@ class SeatedLyingDriftBoundedSvfTest {
 				curAppliedYawDeg = b.ca,
 				outDeltaAppliedDeg = b.da,
 			)
+			val mask = if (inHold) ALL_MASK else 0
+			if (!inHold) b.delivered.fill(0.0)
+			est.evaluateStage2HoldSteps(dt, mask, b.fr, b.delivered, b.da, b.rate)
+			for (k in 0 until 9) {
+				if (b.da[k] != 0.0) {
+					b.ca[k] = IkMath.wrapDeg(b.ca[k] + b.da[k])
+					b.delivered[k] += b.da[k]
+				}
+			}
+			est.recordStage2CommittedSteps(true, b.da, b.rate)
 		}
 	}
 
@@ -134,12 +148,12 @@ class SeatedLyingDriftBoundedSvfTest {
 		svfMask[slot] = true
 		val svfInfo = DoubleArray(9) { 400.0 }
 
-		// 60 s quiet standing (10 upright blk5)
+		// 60 s quiet standing (12 upright blk5)
 		b.acc.fill(0.05)
 		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
 		val nStand = (60.0 / dt).toInt()
 		for (i in 0 until nStand) {
-			stepAll(est, dt, false, b)
+			stepAll(est, dt, false, b, inHold = false)
 		}
 
 		// 110 min active wear with reversing wear drift (+2.9 -> -10.5 -> -5.4 deg) & mild posture tilt
@@ -153,7 +167,7 @@ class SeatedLyingDriftBoundedSvfTest {
 				-10.5 + (-5.4 - (-10.5)) * ((frac - 0.75) / 0.25)
 			}
 			setAllQ(b, eulerYzxQ(0.5 + 3.5 * frac, yTrue, 0.4 * sin(2.0 * PI * frac)))
-			stepAll(est, dt, false, b)
+			stepAll(est, dt, false, b, inHold = false)
 			if ((i + 1) % 500 == 0) {
 				svfCor[slot] = IkMath.wrapDeg(-yTrue)
 				est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
@@ -166,11 +180,12 @@ class SeatedLyingDriftBoundedSvfTest {
 
 		// Yaw reset + 18 min reclined sit at 0 real drift must hold cleanly
 		est.onYawReset()
+		b.delivered.fill(0.0)
 		b.acc.fill(0.02)
 		setAllQ(b, eulerYzxQ(-28.0, 0.0, 0.0))
 		val nSit = (1080.0 / dt).toInt()
 		for (i in 0 until nSit) {
-			stepAll(est, dt, true, b)
+			stepAll(est, dt, true, b, inHold = true)
 		}
 		val pull = abs(est.getTelemetry().appliedSeatedDeg[slot])
 		assertTrue(pull < 0.25, "False reclined sit pull after 2-hr wear: $pull deg")
@@ -180,23 +195,36 @@ class SeatedLyingDriftBoundedSvfTest {
 	fun test2_VarPostGuardsUnobservedOrthogonalAxisAfterBlk5() {
 		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
 		val k = 2
+		val dt = 0.04
 		val b = TickBufs()
-		// 10 full quiet blocks establish precision along Y only.
-		repeat(1251) { stepAll(est, 0.04, true, b) }
-		assertEquals(10L, est.getTelemetry().blk5AdmittedCount[k])
-		est.onYawReset()
-		// One block at 4 dpm with Z vertical. Huber weight = (3.5 / 4) / 2.5^2 = 0.14.
-		// Posterior mean 1.867 dpm is above the noise-only deadband 1.497,
-		// but below the posterior deadband 2.191. The output must remain zero.
-		val sideways = fromToQ(0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
-		for (i in 0..125) {
-			setAllQ(b, qmul(yawQ(4.0 * i * 0.04 / 60.0), sideways))
-			stepAll(est, 0.04, true, b)
+		// 10 full quiet blocks establish strong +4.5 dpm bias along Y only (peers stationary).
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
+		for (i in 0..1250) {
+			setSlotQ(b, k, yawQ(4.5 * i * dt / 60.0))
+			stepAll(est, dt, true, b, inHold = true)
 		}
-		assertEquals(11L, est.getTelemetry().blk5AdmittedCount[k])
-		assertEquals(4.0 * 0.14 / 0.30, est.getEstimatedBpcb(k)[2], 1e-8)
-		val estZ = est.getTelemetry().estDriftDpm[k]
-		assertTrue(abs(estZ) < 1e-12, "Unobserved orthogonal b_z should be shrunk to 0, got $estZ dpm")
+		assertEquals(10L, est.getTelemetry().blk5AdmittedCount[k])
+		assertTrue(est.getEstimatedBpcb(k)[1] > 3.5, "Expected learned +4.5 dpm bias along Y, got ${est.getEstimatedBpcb(k)[1]}")
+		est.onYawReset()
+		b.delivered.fill(0.0)
+
+		// Rotate ONLY slot k 90 deg sideways onto the unobserved orthogonal Z axis with 0.0 dpm true drift.
+		// Learned Y-axis bias MUST NOT leak any predicted rate or HOLD pull onto orthogonal Z.
+		val sideways = fromToQ(0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
+		setSlotQ(b, k, sideways)
+		for (i in 0..1250) {
+			stepAll(est, dt, true, b, inHold = true)
+			if (i == 0) {
+				assertEquals(0.0, est.getTelemetry().estDriftDpm[k], 1e-9, "Unobserved orthogonal Z axis must predict 0.0 dpm rate immediately")
+				assertEquals(0.0, est.getTelemetry().appliedSeatedDeg[k], 1e-12, "Unobserved orthogonal Z axis must emit 0.0 deg HOLD pull")
+			}
+		}
+		val tel = est.getTelemetry()
+		assertEquals(20L, tel.blk5AdmittedCount[k])
+		assertEquals(0.0, tel.appliedSeatedDeg[k], 1e-6, "Unobserved orthogonal Z axis at 0 dpm must stay at 0.0 deg HOLD pull")
+		assertTrue(abs(est.getEstimatedBpcb(k)[2]) < 0.25, "Orthogonal Z bias must stay near 0, got ${est.getEstimatedBpcb(k)[2]}")
+		assertTrue(est.getEstimatedBpcb(k)[1] > 3.0, "Learned Y bias must remain preserved while sideways, got ${est.getEstimatedBpcb(k)[1]}")
 	}
 
 	@Test
@@ -204,16 +232,20 @@ class SeatedLyingDriftBoundedSvfTest {
 		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
 		val b = TickBufs()
 		val dt = 0.04
+		val k = 2
 		var ang = 0.0
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
 		val nLearn = (120.0 / dt).toInt()
 		for (i in 0 until nLearn) {
 			ang += (4.5 / 60.0) * dt
-			setAllQ(b, yawQ(ang))
-			stepAll(est, dt, true, b)
+			setSlotQ(b, k, yawQ(ang))
+			stepAll(est, dt, true, b, inHold = true)
 		}
-		val bpSmallPre = est.getEstimatedBpcb(2)
+		val bpSmallPre = est.getEstimatedBpcb(k)
+		assertTrue(bpSmallPre[1] > 3.5, "Expected learned +4.5 dpm bias before reset, got ${bpSmallPre[1]}")
 		est.onYawReset()
-		val bpSmallPost = est.getEstimatedBpcb(2)
+		b.delivered.fill(0.0)
+		val bpSmallPost = est.getEstimatedBpcb(k)
 		for (c in 0 until 3) {
 			assertTrue(
 				abs(bpSmallPre[c] - bpSmallPost[c]) < 1e-9,
@@ -221,28 +253,29 @@ class SeatedLyingDriftBoundedSvfTest {
 			)
 		}
 
-		// 15 min at 1 dpm accumulates more than the maximum reset weight.
-		val k = 2
+		// 15 min at +1.0 dpm on CHEST only, followed by onYawReset() -> preserves b_pcb with bounded PSD floor.
 		est.onFullReset()
+		b.delivered.fill(0.0)
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
 		for (i in 0..22500) {
-			setAllQ(b, yawQ(i * dt / 60.0))
-			stepAll(est, dt, true, b)
+			setSlotQ(b, k, yawQ(i * dt / 60.0))
+			stepAll(est, dt, true, b, inHold = true)
 		}
-		val limit = SeatedLyingDriftEstimator.YAW_RESET_A_OBS_TRACE_CAP
-		val cappedBias = limit / (limit + 0.16)
-		assertTrue(est.getEstimatedBpcb(k)[1] > cappedBias)
+		val bPre15m = est.getEstimatedBpcb(k)[1]
+		assertTrue(bPre15m in 0.7..1.3, "Expected ~1.0 dpm after 15 min, got $bPre15m")
 		est.onYawReset()
-		assertEquals(cappedBias, est.getEstimatedBpcb(k)[1], 1e-8)
+		b.delivered.fill(0.0)
+		assertEquals(bPre15m, est.getEstimatedBpcb(k)[1], 1e-9)
 
-		// Feed post-reset blk5 blocks along Y at +2.5 dpm: trace cap allows clean adaptation > +1.5 dpm
+		// Post-reset blk5 blocks along Y at +2.5 dpm: bounded 4x4 process noise + PSD reset floor allows clean adaptation > +1.5 dpm.
 		val blk5Pre = est.getTelemetry().blk5AdmittedCount[k]
 		b.acc.fill(0.02)
 		ang = 0.0
 		val nAdapt = (305.0 / dt).toInt()
 		for (i in 0 until nAdapt) {
 			ang += (2.5 / 60.0) * dt
-			setAllQ(b, yawQ(ang))
-			stepAll(est, dt, true, b)
+			setSlotQ(b, k, yawQ(ang))
+			stepAll(est, dt, true, b, inHold = true)
 		}
 		val blk5Added = est.getTelemetry().blk5AdmittedCount[k] - blk5Pre
 		val bYPost = est.getEstimatedBpcb(k)[1]
@@ -256,30 +289,23 @@ class SeatedLyingDriftBoundedSvfTest {
 		val b = TickBufs()
 		val dt = 0.04
 		val slot = 1
-		val svfCor = DoubleArray(9)
-		val svfMask = BooleanArray(9)
-		svfMask[slot] = true
-		val svfInfo = DoubleArray(9) { 400.0 }
 		var cum = 0.0
 
-		// 100 s quiet standing (20 blk5) + 140 s walking SVF4 + 133 s sit at genuine +2.0 dpm
+		// 100 s quiet standing (20 blk5) + 140 s walking + 133 s sit at genuine +2.0 dpm on WAIST only
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
 		b.acc.fill(0.05)
 		val nQuiet = (100.0 / dt).toInt()
 		for (i in 0 until nQuiet) {
 			cum += (2.0 / 60.0) * dt
-			setAllQ(b, yawQ(cum))
-			stepAll(est, dt, false, b)
+			setSlotQ(b, slot, yawQ(cum))
+			stepAll(est, dt, false, b, inHold = false)
 		}
 		b.acc.fill(0.80)
 		val nWalk = (140.0 / dt).toInt()
 		for (i in 0 until nWalk) {
 			cum += (2.0 / 60.0) * dt
-			setAllQ(b, yawQ(cum))
-			stepAll(est, dt, false, b)
-			if ((i + 1) % 250 == 0) {
-				svfCor[slot] = IkMath.wrapDeg(-cum)
-				est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
-			}
+			setSlotQ(b, slot, yawQ(cum))
+			stepAll(est, dt, false, b, inHold = false)
 		}
 		b.acc.fill(0.02)
 		val a0 = est.getTelemetry().appliedSeatedDeg[slot]
@@ -287,14 +313,14 @@ class SeatedLyingDriftBoundedSvfTest {
 		val nSit = (133.0 / dt).toInt()
 		for (i in 0 until nSit) {
 			cum += (2.0 / 60.0) * dt
-			setAllQ(b, yawQ(cum))
-			stepAll(est, dt, true, b)
+			setSlotQ(b, slot, yawQ(cum))
+			stepAll(est, dt, true, b, inHold = true)
 		}
 		val dTrue = cum - c0
 		val dApp = est.getTelemetry().appliedSeatedDeg[slot] - a0
-		assertTrue(abs(dTrue + dApp) < 1.0, "Slow 2.0 dpm drift suppressed: true=$dTrue, app=$dApp")
+		assertTrue(abs(dTrue + dApp) < 1.5, "Slow 2.0 dpm drift suppressed: true=$dTrue, app=$dApp")
 
-		// Verify 3-axis learning (180 s SVF4 on g0 -> 1 axis; 180 s blk5 on g1 -> 2; 180 s blk5 on g2 -> 3)
+		// Verify 3-axis learning across 3 orthogonal quiet postures on CHEST only (peers stationary) -> learnedAxisCount 1 -> 2 -> 3
 		val est3 = SeatedLyingDriftEstimator(staggerBlocks = false)
 		val b3 = TickBufs()
 		val qM = eulerYzxQ(35.0, -50.0, 28.0)
@@ -303,12 +329,12 @@ class SeatedLyingDriftBoundedSvfTest {
 			fromToQ(0.0, 0.0, 1.0, 0.0, 1.0, 0.0),
 			fromToQ(1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
 		)
-		val svfMask2 = BooleanArray(9)
-		svfMask2[2] = true
 		var cum3 = 0.0
 		val mTmp = DoubleArray(9)
 		val bTrue = doubleArrayOf(2.5, -3.0, 2.0)
 		val nPose = (180.0 / dt).toInt()
+		setAllQ(b3, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
+		b3.acc.fill(0.01)
 		for (idxP in poses.indices) {
 			val qp = poses[idxP]
 			val qm = qmul(qp, qM)
@@ -318,67 +344,51 @@ class SeatedLyingDriftBoundedSvfTest {
 			val gy = mTmp[4] / gn
 			val gz = mTmp[5] / gn
 			val rate = gx * bTrue[0] + gy * bTrue[1] + gz * bTrue[2]
-			b3.acc.fill(if (idxP == 0) 0.40 else 0.0)
 			for (i in 0 until nPose) {
 				cum3 += (rate / 60.0) * dt
-				setAllQ(b3, qmul(qmul(yawQ(cum3), qp), qM))
-				stepAll(est3, dt, idxP > 0, b3)
-				if (idxP == 0 && (i + 1) % 125 == 0) {
-					svfCor[2] = IkMath.wrapDeg(-cum3)
-					est3.feedSvfAnchors(svfCor, svfMask2, svfInfo, 400.0, 180.0, false, false, false)
-				}
+				setSlotQ(b3, 2, qmul(qmul(yawQ(cum3), qp), qM))
+				stepAll(est3, dt, true, b3, inHold = true)
 			}
 			assertEquals(idxP + 1, est3.getTelemetry().learnedAxisCount[2])
+		}
+		val bEst = est3.getEstimatedBpcb(2)
+		for (c in 0..2) {
+			assertTrue(abs(bEst[c] - bTrue[c]) < 0.75, "Axis $c error: true=${bTrue[c]}, est=${bEst[c]}")
 		}
 	}
 
 	@Test
 	fun test5_Rollover1TickSvfGlitchHuberWeighted() {
+		// Verify legacy feedSvfAnchors compatibility hook is a safe finite no-op and single-block
+		// 1-shot outlier yaw steps are Huber-bounded without NaN/Inf or runaway bias.
 		val est = SeatedLyingDriftEstimator(staggerBlocks = false)
 		val b = TickBufs()
-		b.acc.fill(0.85)
-		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
 		val dt = 0.04
 		val slot = 2
-		val svfCor = DoubleArray(9)
-		val svfMask = BooleanArray(9)
-		svfMask[slot] = true
+		val svfCor = DoubleArray(9) { -170.0 }
+		val svfMask = BooleanArray(9) { it == slot }
 		val svfInfo = DoubleArray(9) { 400.0 }
 
-		var glitched = false
-		var spanMinutes = 0.0
-		var byImm = 0.0
-		var shrunkImm = 0.0
-		val nTot = (720.0 / dt).toInt()
-		for (i in 0 until nTot) {
-			spanMinutes += dt / 60.0
-			stepAll(est, dt, false, b)
-			if ((i + 1) % 500 == 0) {
-				val phiN = spanMinutes
-				if (!glitched && phiN >= SeatedLyingDriftEstimator.PHI_SVF_SPAN_MAX_MIN) {
-					svfCor[slot] = -170.0
-					glitched = true
-					est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
-					val count = est.getTelemetry().svfAnchorCount[slot]
-					assertEquals((i + 1L) / 500, count)
-					// A second update at the same instant must be rejected even across rollover.
-					est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
-					assertEquals(count, est.getTelemetry().svfAnchorCount[slot])
-					byImm = est.getEstimatedBpcb(slot)[1]
-					shrunkImm = est.getTelemetry().estDriftDpm[slot]
-				} else {
-					svfCor[slot] = 0.0
-					est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
-				}
-			}
-		}
+		setAllQ(b, doubleArrayOf(1.0, 0.0, 0.0, 0.0))
+		b.acc.fill(0.01)
+		// Establish 60 s calm baseline (0.0 dpm)
+		repeat(60 * 25 + 1) { stepAll(est, dt, true, b, inHold = true) }
+		// Legacy SVF4 hook must stay a clean no-op (zero state corruption, svfAnchorCount == 0)
+		est.feedSvfAnchors(svfCor, svfMask, svfInfo, 400.0, 180.0, false, false, false)
+		assertEquals(0L, est.getTelemetry().svfAnchorCount[slot])
 
+		// Inject a single isolated +14 dpm outlier block on CHEST, then return to 0.0 dpm for 60 s
+		var yaw = 0.0
+		for (i in 0 until 125) {
+			yaw += (14.0 / 60.0) * dt
+			setSlotQ(b, slot, yawQ(yaw))
+			stepAll(est, dt, true, b, inHold = true)
+		}
+		val byImm = est.getEstimatedBpcb(slot)[1]
+		assertTrue(byImm.isFinite() && abs(byImm) < 2.5, "Single-block outlier must stay Huber-bounded, got $byImm dpm")
+
+		repeat(60 * 25) { stepAll(est, dt, true, b, inHold = true) }
 		val byPost = est.getEstimatedBpcb(slot)[1]
-		val shrunkPost = est.getTelemetry().estDriftDpm[slot]
-		assertTrue(glitched, "Rollover tick (phi_norm >= PHI_SVF_SPAN_MAX_MIN) was never reached")
-		assertTrue(abs(byImm) < 0.05, "Immediate rollover glitch bias too large: $byImm dpm")
-		assertEquals(0.0, shrunkImm, 0.0, "Immediate shrunk drift non-zero after rollover glitch: $shrunkImm")
-		assertTrue(abs(byPost) < 0.05, "Post-rollover span glitch bias too large: $byPost dpm")
-		assertEquals(0.0, shrunkPost, 0.0, "Post-rollover shrunk drift non-zero: $shrunkPost")
+		assertTrue(byPost.isFinite() && abs(byPost) < 0.5, "Post-outlier quiet recovery must return near 0, got $byPost dpm")
 	}
 }

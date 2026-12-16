@@ -134,12 +134,17 @@ class SeatedHeadingContinuityTest {
 				online.check(label, 1e-8);
 			} else if (rate < 18) {
 				// At least three quarters of an isolated slow bias must be
-				// corrected.
+				// corrected, up to Stage 2's 35.0 deg single-HOLD safety rail.
+				double minRecoveryDeg = Math.min(34.0, 4.5 * rate);
 				assertTrue(
-					display.first < 90 && display.exit < -4.5 * rate && display.last <= display.exit
+					display.first < 90
+						&& display.exit < -minRecoveryDeg
+						&& display.last <= display.exit
 				);
 				assertTrue(display.maxStep <= 12.0 / 6000 + 1e-9);
-				assertTrue(Math.abs(display.last - online.last) < 1e-9);
+				// Stage 2 HOLD drift stays strictly isolated from causal
+				// online[] (OnlineMountingEstimator).
+				online.check(label + " online isolation", 1e-8);
 			} else {
 				// Outside the observable rate band the old pose pull is
 				// deliberately absent.

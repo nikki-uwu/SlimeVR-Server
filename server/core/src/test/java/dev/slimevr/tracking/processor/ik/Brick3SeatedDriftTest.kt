@@ -463,16 +463,14 @@ class Brick3SeatedDriftTest {
 		sample(0.005)
 		repeat(124) { sample(0.04) }
 		sample(0.039)
-		assertEquals(124, est.debugHip5sWriteIdx())
-		assertEquals(124 % 25, est.debugHipWalkRingIdx())
+		assertEquals(124, est.debugGridPhase())
 		assertEquals(124, est.debugStftCount(2))
 		assertEquals(124, est.debugBlkGCount(2))
 		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
 
 		sample(0.042)
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
-		assertEquals(1, est.debugHip5sWriteIdx(), "Hip 5 s ring must advance twice (124 -> 0 -> 1) across two completed 40 ms bins")
-		assertEquals(1, est.debugHipWalkRingIdx(), "Hip walk ring must advance twice (24 -> 0 -> 1) across two completed 40 ms bins")
+		assertEquals(1, est.debugGridPhase(), "Grid phase must advance twice (124 -> 0 -> 1) across two completed 40 ms bins")
 		assertEquals(126, est.debugStftCount(2), "STFT ring must advance twice (124 -> 125 -> 126) on the uniform 25 Hz grid")
 		assertEquals(1, est.debugBlkGCount(2), "Discrete g_pcb must be recorded once at the final crossed boundary")
 		assertEquals(1, est.debugBlkFreshCount(2))
@@ -487,15 +485,13 @@ class Brick3SeatedDriftTest {
 		// Case B: Mid-block two-boundary 42 ms hitch (0.039 + 0.042 = 0.081 s inside block 3).
 		repeat(10) { sample(0.04) }
 		sample(0.039)
-		val hipIdxBefore = est.debugHip5sWriteIdx()
-		val walkIdxBefore = est.debugHipWalkRingIdx()
+		val phaseBefore = est.debugGridPhase()
 		val stftBefore = est.debugStftCount(2)
 		val gCountBefore = est.debugBlkGCount(2)
 		val freshBefore = est.debugBlkFreshCount(2)
 
 		sample(0.042)
-		assertEquals((hipIdxBefore + 2) % SeatedLyingDriftEstimator.BLK_SAMPLES, est.debugHip5sWriteIdx())
-		assertEquals((walkIdxBefore + 2) % 25, est.debugHipWalkRingIdx())
+		assertEquals((phaseBefore + 2) % SeatedLyingDriftEstimator.BLK_SAMPLES, est.debugGridPhase())
 		assertEquals(stftBefore + 2, est.debugStftCount(2))
 		assertEquals(gCountBefore + 1, est.debugBlkGCount(2))
 		assertEquals(freshBefore + 2, est.debugBlkFreshCount(2))
@@ -538,30 +534,31 @@ class Brick3SeatedDriftTest {
 		repeat(50) { sample(0.04, 3.0) }
 		sample(0.039, 3.0)
 		sample(0.042, 3.0)
-		assertEquals(52, est.debugHip5sWriteIdx(), "Hitch at t = 2.039 s must advance hip ring by 2 bins")
+		assertEquals(52, est.debugGridPhase(), "Hitch at t = 2.039 s must advance grid phase by 2 bins")
 		assertEquals(52, est.debugStftCount(2), "Hitch at t = 2.039 s must advance STFT ring by 2 bins")
 		assertEquals(51, est.debugBlkGCount(2), "Hitch at t = 2.039 s must record discrete g_pcb once")
 		sample(0.039, 3.0)
 		repeat(72) { sample(0.04, 3.0) }
 
-		assertEquals(0, est.debugHip5sWriteIdx(), "Exact 125 hip bins at 5.0 s must wrap hip write index to 0")
+		assertEquals(0, est.debugGridPhase(), "Exact 125 bins at 5.0 s must wrap grid phase to 0")
 		assertEquals(125, est.debugStftCount(2), "Exact 125 STFT samples at 5.0 s")
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2], "Block 1 must admit cleanly at 5.0 s with 125 hip bins")
 
-		// Run 5.0 -> 10.0 s at 0.0 dpm, then 10.0 -> 20.0 s at +12.0 dpm slow turn with a second 42 ms hitch at t = 17.039 -> 17.081 s.
+		// Run 5.0 -> 10.0 s at 0.0 dpm, then 10.0 -> 20.0 s at +16.0 dpm slow turn (above Stage 2's
+		// 15.0 dpm reversal-safe constant-bias ceiling, below 18.0 dpm hard gate) with a second 42 ms hitch at t = 17.039 -> 17.081 s.
 		repeat(125) { sample(0.04, 0.0) }
-		repeat(125) { sample(0.04, 12.0) }
+		repeat(125) { sample(0.04, 16.0) }
 		val blkBefore20s = est.latestTelemetry.blk5AdmittedCount[2]
 		val vetoBefore20s = est.latestTelemetry.stftVetoCount[2]
-		repeat(50) { sample(0.04, 12.0) }
-		sample(0.039, 12.0)
-		sample(0.042, 12.0)
+		repeat(50) { sample(0.04, 16.0) }
+		sample(0.039, 16.0)
+		sample(0.042, 16.0)
 		assertEquals(427, est.debugStftCount(2), "Hitch at t = 17.039 s must advance STFT ring by 2 bins")
-		sample(0.039, 12.0)
-		repeat(72) { sample(0.04, 12.0) }
+		sample(0.039, 16.0)
+		repeat(72) { sample(0.04, 16.0) }
 
 		assertEquals(500, est.debugStftCount(2), "Exact 500 STFT samples at 20.0 s despite two 42 ms hitches")
-		assertEquals(0, est.debugHip5sWriteIdx(), "Exact 500 hip bins at 20.0 s must wrap hip write index to 0")
+		assertEquals(0, est.debugGridPhase(), "Exact 500 bins at 20.0 s must wrap grid phase to 0")
 		assertEquals(vetoBefore20s + 1L, est.latestTelemetry.stftVetoCount[2], "Slow-turn STFT veto must fire at 20.0 s (500 samples)")
 		assertEquals(blkBefore20s, est.latestTelemetry.blk5AdmittedCount[2], "Vetoed slow-turn block 4 must not admit")
 	}
@@ -608,16 +605,14 @@ class Brick3SeatedDriftTest {
 		assertFalse(est.debugHasTimeOrigin(), "Zero spanning chips must reset time origin for a fresh seed")
 		assertEquals(0, est.debugGridPhase(), "Zero spanning chips must reset staggered grid phase to 0")
 
-		// Resume all slots on the next tick: must seed fresh (no premature admission on the old grid phase).
+		// Resume all slots on the next tick: must seed fresh on Stage 2's synchronized 0.000 s-skew grid.
 		fresh.fill(true)
 		tick(0.005)
 		repeat(124) { tick(0.04) }
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
 		tick(0.04)
 		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[0])
-		repeat(96) { tick(0.04) }
-		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
-		tick(0.04)
-		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
+		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[2])
 	}
 }

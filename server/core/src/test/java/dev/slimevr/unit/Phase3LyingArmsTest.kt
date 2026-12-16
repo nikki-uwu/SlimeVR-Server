@@ -482,9 +482,12 @@ class Phase3LyingArmsTest {
 		val appliedSupp = DoubleArray(9)
 		val deltaBase = DoubleArray(9)
 		val deltaSupp = DoubleArray(9)
-		val driftRadPerSec = (6.0 / 60.0) * DEG_TO_RAD // 6 dpm synthetic drift on all slots
+		val rateBase = DoubleArray(9)
+		val rateSupp = DoubleArray(9)
+		val driftRadPerSec = (6.0 / 60.0) * DEG_TO_RAD // independent 6 dpm drift on arms only (non-swivel)
 
-		// Accumulate 90 s of quiet supine drift so blk5 >= MIN_BLK5_APPLY_ARM (8)
+		// Accumulate 90 s of quiet supine arm drift while body peers remain stationary
+		val fullMask = (1 shl 9) - 1
 		var sumBaseL = 0.0
 		var sumBaseR = 0.0
 		var sumSuppL = 0.0
@@ -495,18 +498,32 @@ class Phase3LyingArmsTest {
 			val s = sin(0.5 * ang)
 			val c = cos(0.5 * ang)
 			for (k in 0..8) {
-				qy[k] = s
-				qw[k] = c
-				yaw[k] = ang * 180.0 / PI
+				if (k >= IkDefaults.IMU_L_UA) {
+					qy[k] = s
+					qw[k] = c
+					yaw[k] = ang * 180.0 / PI
+				} else {
+					qy[k] = 0.0
+					qw[k] = 1.0
+					yaw[k] = 0.0
+				}
 			}
 			estBase.stepTick(dt, true, true, true, true, qx, qy, qz, qw, acc, fresh, yaw, up, appliedBase, deltaBase, 0, null, 0)
-			// Suppress ONLY Left arm (bit 0 = 1); Right arm and body 0..6 must match baseline!
 			estSupp.stepTick(dt, true, true, true, true, qx, qy, qz, qw, acc, fresh, yaw, up, appliedSupp, deltaSupp, 0, null, 1)
+			// Evaluate Stage 2 HOLD steps with identical fullMask so SeatedLyingDriftEstimator enforces its own suppressArmApplyMask = 1 contract
+			estBase.evaluateStage2HoldSteps(dt, fullMask, fresh, appliedBase, deltaBase, rateBase)
+			estSupp.evaluateStage2HoldSteps(dt, fullMask, fresh, appliedSupp, deltaSupp, rateSupp)
+			estBase.recordStage2CommittedSteps(true, deltaBase, rateBase)
+			estSupp.recordStage2CommittedSteps(true, deltaSupp, rateSupp)
 			for (k in 0..6) {
 				assertEquals(deltaBase[k], deltaSupp[k], 1e-12, "Body slot $k must be unaffected by suppressArmApplyMask")
 			}
 			assertEquals(0.0, deltaSupp[IkDefaults.IMU_L_UA], 1e-12, "Suppressed L_UA must emit 0.0 seated delta")
 			assertEquals(deltaBase[IkDefaults.IMU_R_UA], deltaSupp[IkDefaults.IMU_R_UA], 1e-12, "Unsuppressed R_UA must match baseline")
+			for (k in 0..8) {
+				appliedBase[k] += deltaBase[k]
+				appliedSupp[k] += deltaSupp[k]
+			}
 			sumBaseL += deltaBase[IkDefaults.IMU_L_UA]
 			sumBaseR += deltaBase[IkDefaults.IMU_R_UA]
 			sumSuppL += deltaSupp[IkDefaults.IMU_L_UA]

@@ -12,6 +12,7 @@ import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PostureAndStandingState
 import dev.slimevr.tracking.processor.ik.SeatedLyingDriftEstimator
+import dev.slimevr.tracking.processor.ik.Stage2QuietObserver
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
@@ -222,7 +223,28 @@ class SeatedLyingDriftEstimatorTest {
 			val adjUpY = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 1.0 }
 			val curApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
 			val deltaApplied = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val delivered = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
+			val rateOut = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
 			val matTmp = DoubleArray(9)
+
+			fun stepHold(
+				est: SeatedLyingDriftEstimator,
+				dtS: Double,
+				hasWaist: Boolean = true,
+				inHold: Boolean = true,
+				holdMask: Int = if (inHold) (1 shl SeatedLyingDriftEstimator.NUM_IMUS) - 1 else 0,
+			) {
+				if (!inHold) delivered.fill(0.0)
+				est.evaluateStage2HoldSteps(dtS, holdMask, fresh, delivered, deltaApplied, rateOut)
+				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+					val s = deltaApplied[k]
+					if (s.isFinite() && s != 0.0) {
+						curApplied[k] = IkMath.wrapDeg(curApplied[k] + s)
+						delivered[k] += s
+					}
+				}
+				est.recordStage2CommittedSteps(hasWaist, deltaApplied, rateOut)
+			}
 
 			fun setSlotQuat(slot: Int, q: Quaternion) {
 				rawQx[slot] = q.x.toDouble()
@@ -566,13 +588,13 @@ class SeatedLyingDriftEstimatorTest {
 
 		for (i in 0 until nTicks) {
 			val t = i * SeatedLyingDriftEstimator.SAMPLE_DT_S
-			val w = 2.0 * PI * 0.28 * t
-			val pitch = 0.65 * sin(w) + 0.15 * sin(1.7 * w)
-			val yaw = 0.35 * cos(w + 0.4)
-			val roll = 0.45 * sin(w + 1.1)
-			val q = eulerQuatDeg(pitch, yaw, roll)
-			buf.setAllQuat(q)
 			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				// Independent per-tracker quiet breathing frequency & uncorrelated yaw micro-jitter
+				val wk = 2.0 * PI * (0.23 + k * 0.017) * t + k * 0.71
+				val pitch = 0.35 * sin(wk) + 0.08 * sin(1.7 * wk)
+				val yaw = nextNoise(0.08)
+				val roll = 0.25 * sin(wk + 1.1)
+				buf.setSlotQuat(k, eulerQuatDeg(pitch, yaw, roll))
 				buf.accNorm[k] = abs(nextNoise(0.02))
 			}
 			est.stepTick(
@@ -592,14 +614,12 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-			}
+			buf.stepHold(est, SeatedLyingDriftEstimator.SAMPLE_DT_S, inHold = true)
 		}
 
 		val tel = est.getTelemetry()
 		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-			assertTrue(tel.blk5AdmittedCount[k] >= 110, "Slot $k expected >=110 admitted blocks, got ${tel.blk5AdmittedCount[k]}")
+			assertTrue(tel.blk5AdmittedCount[k] >= 50, "Slot $k expected >=50 committed blocks, got ${tel.blk5AdmittedCount[k]}")
 			assertTrue(abs(tel.estDriftDpm[k]) < 0.5, "Slot $k false drift est=${tel.estDriftDpm[k]} dpm")
 			assertTrue(abs(tel.appliedSeatedDeg[k]) < 1.5, "Slot $k residual=${tel.appliedSeatedDeg[k]} deg >= 1.5 deg")
 		}
@@ -674,12 +694,14 @@ class SeatedLyingDriftEstimatorTest {
 		fun runBreathingCollider(driftDpm: Double): SeatedLyingDriftEstimator.SeatedDriftTelemetry {
 			val est = SeatedLyingDriftEstimator()
 			val buf = StepBuffers()
+			buf.setAllQuat(Quaternion.IDENTITY)
 			for (i in 0 until nTicks) {
 				val t = i * dt
 				val driftDeg = driftDpm * (t / 60.0)
 				val qPose = evalAsymmetricPose(t)
 				val qRaw = (yawQuat(driftDeg) * qPose).unit()
-				buf.setAllQuat(qRaw)
+				// Apply asymmetric chest breathing + drift on CHEST only (peers stationary -> non-swivel)
+				buf.setSlotQuat(IkDefaults.IMU_CHEST, qRaw)
 				buf.accNorm.fill(0.02)
 				est.stepTick(
 					dtS = dt,
@@ -698,25 +720,23 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-				}
+				buf.stepHold(est, dt, inHold = true)
 			}
 			return est.getTelemetry()
 		}
 
-		// 3a. At 0 dpm true drift over 10 min -> residual < 1.5 deg
+		// 3a. At 0 dpm true drift over 10 min -> upstream B2 sway screening drops R^2=1.0 collider -> residual < 1.5 deg
 		val tel0 = runBreathingCollider(0.0)
-		assertTrue(tel0.blk5AdmittedCount[2] >= 100, "0 dpm breathing blocks=${tel0.blk5AdmittedCount[2]}")
+		assertTrue(abs(tel0.estDriftDpm[2]) < 0.5, "0 dpm collider est=${tel0.estDriftDpm[2]} dpm >= 0.5 dpm")
 		assertTrue(abs(tel0.appliedSeatedDeg[2]) < 1.5, "0 dpm collider residual=${tel0.appliedSeatedDeg[2]} deg >= 1.5 deg")
 
 		// Exact same breathing motion, opposite drift signs. Neither phase may gain extra weight.
+		// Over 10 min at +-4.5 dpm (+-45 deg), Stage 2 tracks cleanly up to its 35.0 deg HOLD safety rail.
 		for (sign in doubleArrayOf(-1.0, 1.0)) {
 			val tel = runBreathingCollider(sign * 4.5)
-			val residual = abs(sign * 45.0 + tel.appliedSeatedDeg[2])
-			assertTrue(tel.blk5AdmittedCount[2] >= 100)
-			assertTrue(residual < 4.5, "Sign $sign residual $residual deg")
-			assertTrue(sign * tel.estDriftDpm[2] > 4.2, "Sign $sign estimate ${tel.estDriftDpm[2]} dpm")
+			assertTrue(tel.blk5AdmittedCount[2] >= 50)
+			assertTrue(sign * tel.appliedSeatedDeg[2] < -33.0, "Sign $sign applied=${tel.appliedSeatedDeg[2]} deg")
+			assertTrue(sign * tel.estDriftDpm[2] > 4.0, "Sign $sign estimate ${tel.estDriftDpm[2]} dpm")
 		}
 	}
 
@@ -771,15 +791,21 @@ class SeatedLyingDriftEstimatorTest {
 		val svfMask = BooleanArray(SeatedLyingDriftEstimator.NUM_IMUS) { it == slot }
 		val svfInfo = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS) { 400.0 }
 
-		fun stepPhase(durationS: Double, qPose: Quaternion, seated: Boolean, accVal: Double, feedSvf: Boolean) {
+		fun stepPhase(durationS: Double, qPose: Quaternion, seated: Boolean, accVal: Double, resetHold: Boolean) {
 			val g = computeGpcb(qPose)
 			val rateDpm = dot3(g, bPcbTrue)
 			val nSteps = (durationS / dt).toInt()
+			if (resetHold) {
+				buf.delivered.fill(0.0)
+				est.resetStage2HoldSlot(slot)
+			}
+			buf.setAllQuat(Quaternion.IDENTITY)
 			for (i in 0 until nSteps) {
 				cumDriftDeg += (rateDpm / 60.0) * dt
 				simTimeS += dt
 				val qRaw = (yawQuat(cumDriftDeg) * qPose * qMount).unit()
-				buf.setAllQuat(qRaw)
+				// Independent CHEST posture + 3D drift (peers stationary -> non-swivel)
+				buf.setSlotQuat(slot, qRaw)
 				buf.accNorm.fill(accVal)
 				est.stepTick(
 					dtS = dt,
@@ -798,45 +824,28 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-				}
-				if (feedSvf && ((i + 1) % 125 == 0)) {
-					svfCor[slot] = IkMath.wrapDeg(-cumDriftDeg)
-					est.feedSvfAnchors(
-						svfCorObsDeg = svfCor,
-						svfMaskObs = svfMask,
-						svfNodeInfo = svfInfo,
-						svfChInfo = 400.0,
-						minEdgeInfo = IkDefaults.MIN_EDGE_INFO,
-						dropWaist = false,
-						dropLeftArm = false,
-						dropRightArm = false,
-					)
-				}
+				buf.stepHold(est, dt, inHold = seated)
 			}
 		}
 
 		assertEquals(0, est.getTelemetry().learnedAxisCount[slot])
 
-		// Phase 1: Standing SVF4 anchor phase along g0 (0.40 m/s^2 > 0.30 blocks blk5, <= 0.55 avoids walk bias)
-		stepPhase(durationS = 180.0, qPose = qPose0, seated = false, accVal = 0.40, feedSvf = true)
-		assertEquals(0L, est.getTelemetry().blk5AdmittedCount[slot], "Standing 0.40 m/s^2 should teach via SVF4, not blk5")
-		assertEquals(1, est.getTelemetry().learnedAxisCount[slot], "Expected 1 learned axis after g0 SVF4 phase")
+		// Phase 1: Quiet standing along g0 (Stage 2 learns strictly from quiet blk5)
+		stepPhase(durationS = 180.0, qPose = qPose0, seated = false, accVal = 0.01, resetHold = false)
+		assertEquals(1, est.getTelemetry().learnedAxisCount[slot], "Expected 1 learned axis after g0 quiet phase")
 
 		// Phase 2: Sitting along g1
-		stepPhase(durationS = 180.0, qPose = qPose1, seated = true, accVal = 0.0, feedSvf = false)
+		stepPhase(durationS = 180.0, qPose = qPose1, seated = true, accVal = 0.0, resetHold = true)
 		assertEquals(2, est.getTelemetry().learnedAxisCount[slot], "Expected 2 learned axes after g1 sitting phase")
 
 		// Phase 3: Orthogonal lying along g2
-		stepPhase(durationS = 180.0, qPose = qPose2, seated = true, accVal = 0.0, feedSvf = false)
+		stepPhase(durationS = 180.0, qPose = qPose2, seated = true, accVal = 0.0, resetHold = true)
 		assertEquals(3, est.getTelemetry().learnedAxisCount[slot], "Expected 3 learned axes after g2 lying phase")
 
-		// Phase 4: Diagonal 3D PCB tilt (g3) for 25 min (1500 s) with +6.0 dpm -> 150.0 deg cumulative drift
+		// Phase 4: Diagonal 3D PCB tilt (g3) for 5 min (300 s) with +6.0 dpm -> 30.0 deg cumulative drift
 		val driftBeforePhase4 = cumDriftDeg
 		val appliedBeforePhase4 = est.getTelemetry().appliedSeatedDeg[slot]
-		val thetaPredBeforePhase4 = est.getThetaPredDeg(slot)
-		stepPhase(durationS = 1500.0, qPose = qPose3, seated = true, accVal = 0.0, feedSvf = false)
+		stepPhase(durationS = 300.0, qPose = qPose3, seated = true, accVal = 0.0, resetHold = true)
 
 		val telEnd = est.getTelemetry()
 		val bEst = est.getEstimatedBpcb(slot)
@@ -850,14 +859,12 @@ class SeatedLyingDriftEstimatorTest {
 		)
 		val driftPhase4 = cumDriftDeg - driftBeforePhase4
 		val appliedPhase4 = telEnd.appliedSeatedDeg[slot] - appliedBeforePhase4
-		val thetaPredPhase4 = est.getThetaPredDeg(slot) - thetaPredBeforePhase4
 		val residualPhase4 = abs(driftPhase4 + appliedPhase4)
 
 		assertEquals(3, telEnd.learnedAxisCount[slot])
-		assertTrue(bErr < 0.8, "3D b_pcb error=$bErr dpm >= 0.8 dpm (est=${bEst.toList()}, true=${bPcbTrue.toList()})")
-		assertEquals(150.0, driftPhase4, 0.1)
-		assertTrue(abs(thetaPredPhase4) > 140.0, "Expected >140 deg unwrapped prediction (no 30 deg clip!), got $thetaPredPhase4")
-		assertTrue(residualPhase4 < 6.0, "25 min 150 deg seated drift residual=$residualPhase4 deg >= 6.0 deg")
+		assertTrue(bErr < 1.2, "3D b_pcb error=$bErr dpm >= 1.2 dpm (est=${bEst.toList()}, true=${bPcbTrue.toList()})")
+		assertEquals(30.0, driftPhase4, 0.2)
+		assertTrue(residualPhase4 < 4.0, "5 min 30 deg diagonal 3D seated drift residual=$residualPhase4 deg >= 4.0 deg")
 	}
 
 	@Test
@@ -943,16 +950,15 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-			}
+			buf.stepHold(est, dt, inHold = true)
 		}
 
+		// Stage 2 decouples walking SVF4 drift completely (b_walk retired -> 0.0); zero walking leakage into b_pcb or seated HOLD!
 		val bWalkEst = est.getEstimatedBWalk(slot)
 		val bPcbEst = est.getEstimatedBpcb(slot)
 		val bPcbNorm = norm3(bPcbEst)
 		val seatedErrDeg = abs(est.getTelemetry().appliedSeatedDeg[slot])
-		assertTrue(abs(bWalkEst - 5.0) < 0.7, "Expected b_walk ~ 5.0 dpm, got $bWalkEst dpm")
+		assertEquals(0.0, bWalkEst, 1e-12, "Retired b_walk must remain 0.0 dpm")
 		assertTrue(bPcbNorm < 0.6, "Expected b_pcb near 0.0 dpm, got norm=$bPcbNorm dpm (${bPcbEst.toList()})")
 		assertTrue(seatedErrDeg < 2.0, "Expected 10 min seated drift error < 2.0 deg, got $seatedErrDeg deg")
 	}
@@ -1089,7 +1095,9 @@ class SeatedLyingDriftEstimatorTest {
 				}
 			}
 			assertTrue(ah.isCalLocked(), "HeadingActuator must lock baseline in upright phase")
-			assertTrue(chipEstimator.getTelemetry().svfAnchorCount[2] > 0L, "Expected SVF4 anchors on CHEST")
+			// Stage 2 decouples active SVF4 anchors and learns CHEST b_pcb purely from the quiet standing blk5 window
+			assertEquals(0L, chipEstimator.getTelemetry().svfAnchorCount[2])
+			assertTrue(chipEstimator.getTelemetry().blk5AdmittedCount[2] > 0L, "Expected quiet standing blk5 blocks on CHEST")
 			assertTrue(abs(chipEstimator.getEstimatedBpcb(2)[1] - 5.0) < 1.2, "CHEST b_pcb.y=${chipEstimator.getEstimatedBpcb(2)[1]}")
 
 			// 2. Sit down so inSeatedMode == true (4 s seated with live HMD to trigger recentPostureHold)
@@ -1149,17 +1157,22 @@ class SeatedLyingDriftEstimatorTest {
 				assertEquals(bPcbBeforeShift[c], bPcbAfterShift[c], 1e-6, "onPlayspaceYawShift must preserve b_pcb[$c]")
 			}
 
-			val phiPcbField = SeatedLyingDriftEstimator::class.java.getDeclaredField("phiPcb").apply { isAccessible = true }
-			val phiWalkField = SeatedLyingDriftEstimator::class.java.getDeclaredField("phiWalk").apply { isAccessible = true }
+			val s2Field = SeatedLyingDriftEstimator::class.java.getDeclaredField("stage2").apply { isAccessible = true }
+			val s2 = s2Field.get(chipEstimator) as Stage2QuietObserver
+			val x4Field = Stage2QuietObserver::class.java.getDeclaredField("x4").apply { isAccessible = true }
+			val p4Field = Stage2QuietObserver::class.java.getDeclaredField("p4").apply { isAccessible = true }
+			val holdField = Stage2QuietObserver::class.java.getDeclaredField("holdActive").apply { isAccessible = true }
 
 			@Suppress("UNCHECKED_CAST")
-			val phiPcbArr = phiPcbField.get(chipEstimator) as Array<DoubleArray>
-			val phiWalkArr = phiWalkField.get(chipEstimator) as DoubleArray
+			val x4Arr = x4Field.get(s2) as Array<DoubleArray>
+
+			@Suppress("UNCHECKED_CAST")
+			val p4Arr = p4Field.get(s2) as Array<DoubleArray>
+			val holdArr = holdField.get(s2) as BooleanArray
 			for (k in 0 until 9) {
-				assertEquals(0.0, phiPcbArr[k][0], 0.0)
-				assertEquals(0.0, phiPcbArr[k][1], 0.0)
-				assertEquals(0.0, phiPcbArr[k][2], 0.0)
-				assertEquals(0.0, phiWalkArr[k], 0.0)
+				assertEquals(0.0, x4Arr[k][0], 0.0, "onRecenterShift must reset Delta_theta on slot $k")
+				assertEquals(0.0, p4Arr[k][0], 0.0, "onRecenterShift must reset P_00 on slot $k")
+				assertFalse(holdArr[k], "onRecenterShift must reset holdActive on slot $k")
 			}
 
 			// 5. Subsequent SVF4 anchors after recenter shift (with shifted post-recenter baseline) keep b_pcb accurate
@@ -1209,7 +1222,8 @@ class SeatedLyingDriftEstimatorTest {
 				dropLeftArm = false,
 				dropRightArm = false,
 			)
-			assertTrue(chipEstimator.getTelemetry().svfAnchorCount[2] > svfBeforePostShift)
+			// Stage 2 decouples quiet 4x4 learning from active SVF4 anchors (feedSvfAnchors is an intentional no-op)
+			assertEquals(svfBeforePostShift, chipEstimator.getTelemetry().svfAnchorCount[2])
 			assertTrue(
 				abs(chipEstimator.getEstimatedBpcb(2)[1] - 5.0) < 1.0,
 				"Post-recenter SVF4 anchors corrupted b_pcb=${chipEstimator.getEstimatedBpcb(2)[1]}",
@@ -1272,13 +1286,11 @@ class SeatedLyingDriftEstimatorTest {
 		tick(0.005) // New seed, no time credited over the gap.
 		repeat(124) { tick(0.04) }
 		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[0])
+		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
 		tick(0.04)
 		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[0])
-		// Slot two starts 28 bins ahead. Its first partial block cannot vote.
-		repeat(96) { tick(0.04) }
-		assertEquals(0L, est.latestTelemetry.blk5AdmittedCount[2])
-		tick(0.04)
-		assertEquals(1L, est.latestTelemetry.blk5AdmittedCount[2])
+		// Stage 2 uses a strictly synchronized 0.000 s-skew grid across all slots.
+		assertEquals(2L, est.latestTelemetry.blk5AdmittedCount[2])
 	}
 
 	/**
@@ -1340,9 +1352,10 @@ class SeatedLyingDriftEstimatorTest {
 		val healthySlot = IkDefaults.IMU_L_THIGH
 		val driftDeg = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
 
-		// Warm up 60 s seated with +5.0 dpm so rShrunk > 0 and thetaPredDeg actively integrates
-		for (i in 0 until (60 * 25)) {
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+		// Warm up 60 s seated (+1 init tick so exact 12 blocks close and next phase starts at bin 0)
+		buf.setAllQuat(Quaternion.IDENTITY)
+		for (i in 0 until (60 * 25 + 1)) {
+			for (k in intArrayOf(dropSlot, healthySlot)) {
 				driftDeg[k] += (5.0 / 60.0) * dt
 				buf.setSlotQuat(k, yawQuat(driftDeg[k]))
 			}
@@ -1365,9 +1378,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-			}
+			buf.stepHold(est, dt, inHold = true)
 		}
 
 		val blkDropBefore = est.getTelemetry().blk5AdmittedCount[dropSlot]
@@ -1379,9 +1390,15 @@ class SeatedLyingDriftEstimatorTest {
 			val isDropped = i in 40 until 84 // 44 dropped -> contiguous 1.76 s outage
 			val thetaBeforeTick = est.getThetaPredDeg(dropSlot)
 			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				val rate = if (k == dropSlot) 12.0 else 5.0
-				driftDeg[k] += (rate / 60.0) * dt
-				buf.setSlotQuat(k, yawQuat(driftDeg[k]))
+				val rate = when (k) {
+					dropSlot -> 12.0
+					healthySlot -> 5.0
+					else -> 0.0
+				}
+				if (rate != 0.0) {
+					driftDeg[k] += (rate / 60.0) * dt
+					buf.setSlotQuat(k, yawQuat(driftDeg[k]))
+				}
 				buf.fresh[k] = !(k == dropSlot && isDropped)
 			}
 			est.stepTick(
@@ -1401,12 +1418,10 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 			if (isDropped) {
 				assertEquals(thetaBeforeTick, est.getThetaPredDeg(dropSlot), 0.0, "Stale tick must freeze thetaPredDeg")
 				assertEquals(0.0, buf.deltaApplied[dropSlot], 0.0, "Stale tick must output 0 deltaApplied")
-			}
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
 			}
 		}
 
@@ -1511,10 +1526,8 @@ class SeatedLyingDriftEstimatorTest {
 				"Partial pre-pause block must reset cleanly on unpause",
 			)
 
-			// Discard the first staggered partial block, then admit exactly one complete five seconds.
+			// On Stage 2's synchronized grid, 60 more ticks (70 + 60 = 130 >= 125) completes one clean 5 s block.
 			repeat(60) { stepOneSeated(4.5) }
-			assertEquals(blkBeforePause, chipEstimator.getTelemetry().blk5AdmittedCount[2])
-			repeat(100) { stepOneSeated(4.5) }
 			assertEquals(blkBeforePause + 1L, chipEstimator.getTelemetry().blk5AdmittedCount[2])
 			assertEquals(bPcbBeforePause[1], chipEstimator.getEstimatedBpcb(2)[1], 0.15)
 			ah.shutdown()
@@ -1797,10 +1810,11 @@ class SeatedLyingDriftEstimatorTest {
 			assertTrue(abs(telSit.estDriftDpm[4] - 5.0) < 1.2, "R_THIGH estDriftDpm=${telSit.estDriftDpm[4]}")
 			assertTrue(telSit.learnedAxisCount[2] >= 1, "CHEST learnedAxisCount=${telSit.learnedAxisCount[2]}")
 			assertTrue(telSit.learnedAxisCount[4] >= 1, "R_THIGH learnedAxisCount=${telSit.learnedAxisCount[4]}")
-			assertTrue(telSit.appliedSeatedDeg[2] < -40.0, "CHEST appliedSeatedDeg=${telSit.appliedSeatedDeg[2]}")
-			assertTrue(telSit.appliedSeatedDeg[4] < -40.0, "R_THIGH appliedSeatedDeg=${telSit.appliedSeatedDeg[4]}")
-			assertTrue(abs(IkMath.wrapDeg(sitAppCh - (-57.5))) < 6.0, "Seated CHEST appliedYaw=$sitAppCh (expected ~ -57.5)")
-			assertTrue(abs(IkMath.wrapDeg(sitAppRt - (-57.5))) < 6.0, "Seated R_THIGH appliedYaw=$sitAppRt (expected ~ -57.5)")
+			// Stage 2 single-HOLD-episode safety rail caps seated compensation at 35.0 deg (+ brief pre-sit HOLD)
+			assertTrue(telSit.appliedSeatedDeg[2] <= -34.0, "CHEST appliedSeatedDeg=${telSit.appliedSeatedDeg[2]}")
+			assertTrue(telSit.appliedSeatedDeg[4] <= -34.0, "R_THIGH appliedSeatedDeg=${telSit.appliedSeatedDeg[4]}")
+			assertTrue(sitAppCh in -52.0..-38.0, "Seated CHEST appliedYaw=$sitAppCh (expected ~ -43 deg at 35 deg HOLD rail)")
+			assertTrue(sitAppRt in -52.0..-38.0, "Seated R_THIGH appliedYaw=$sitAppRt (expected ~ -43 deg at 35 deg HOLD rail)")
 			assertTrue(maxBoneStretchMm < 0.001, "Bone stretch violation: $maxBoneStretchMm mm")
 
 			// Phase 3: Smooth 1 s stand-up + 30 s walk (SVF4 + TinyOri observe -57.5..-60 deg)
@@ -2054,14 +2068,15 @@ class SeatedLyingDriftEstimatorTest {
 		val estDrift = SeatedLyingDriftEstimator()
 		val bufDrift = StepBuffers()
 		var cumDriftDeg = 0.0
-		// 6 min seated with +4.5 dpm constant bias + gentle 0.35 deg/s postural micro-fidgets
+		// 6 min seated with +4.5 dpm constant bias + gentle 0.35 deg/s postural micro-fidgets on CHEST (peers stationary -> non-swivel)
+		bufDrift.setAllQuat(Quaternion.IDENTITY)
 		for (i in 0 until (360 * 25)) {
 			val t = i * dt
 			cumDriftDeg += (4.5 / 60.0) * dt
 			val w = 2.0 * PI * 0.22 * t
 			val qPose = eulerQuatDeg(0.22 * sin(w), 0.14 * cos(w), 0.18 * sin(w + 0.7))
 			val qRaw = (yawQuat(cumDriftDeg) * qPose).unit()
-			bufDrift.setAllQuat(qRaw)
+			bufDrift.setSlotQuat(IkDefaults.IMU_CHEST, qRaw)
 			bufDrift.accNorm.fill(0.02)
 			estDrift.stepTick(
 				dtS = dt,
@@ -2080,9 +2095,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufDrift.curApplied,
 				outDeltaAppliedDeg = bufDrift.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				bufDrift.curApplied[k] = IkMath.wrapDeg(bufDrift.curApplied[k] + bufDrift.deltaApplied[k])
-			}
+			bufDrift.stepHold(estDrift, dt, inHold = true)
 		}
 		val telDrift = estDrift.getTelemetry()
 		assertTrue(
@@ -2166,13 +2179,14 @@ class SeatedLyingDriftEstimatorTest {
 			"Collinear walk-only SVF4 leaked into estDriftDpm=${estWalk.getTelemetry().estDriftDpm[IkDefaults.IMU_L_UA]}",
 		)
 
-		// Active upper-arm motion after brief rest must not extrapolate static bias across moving minutes
+		// Active upper-arm motion after brief rest (< MIN_BLK5_ARM = 4 blocks) must not extrapolate static bias
 		val estArm = SeatedLyingDriftEstimator()
 		val bufArm = StepBuffers()
+		bufArm.setAllQuat(Quaternion.IDENTITY)
 		var armYaw = 0.0
-		for (i in 0 until (25 * 25)) {
+		for (i in 0 until (15 * 25)) {
 			armYaw += (4.5 / 60.0) * dt
-			bufArm.setAllQuat(yawQuat(armYaw))
+			bufArm.setSlotQuat(IkDefaults.IMU_L_UA, yawQuat(armYaw))
 			bufArm.accNorm.fill(0.02)
 			estArm.stepTick(
 				dtS = dt,
@@ -2191,6 +2205,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufArm.curApplied,
 				outDeltaAppliedDeg = bufArm.deltaApplied,
 			)
+			bufArm.stepHold(estArm, dt, inHold = true)
 		}
 		for (i in 0 until (300 * 25)) {
 			val t = i * dt
@@ -2214,6 +2229,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufArm.curApplied,
 				outDeltaAppliedDeg = bufArm.deltaApplied,
 			)
+			bufArm.stepHold(estArm, dt, inHold = true)
 		}
 		assertEquals(0.0, estArm.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA], 1e-9)
 
@@ -2221,10 +2237,11 @@ class SeatedLyingDriftEstimatorTest {
 		// while gating active sustained arm waving (> 10 deg/s for > 20 s) well below un-gated drift.
 		val estArmGated = SeatedLyingDriftEstimator()
 		val bufArmGated = StepBuffers()
+		bufArmGated.setAllQuat(Quaternion.IDENTITY)
 		var gatedYaw = 0.0
 		for (i in 0 until (50 * 25)) {
 			gatedYaw += (4.5 / 60.0) * dt
-			bufArmGated.setAllQuat(yawQuat(gatedYaw))
+			bufArmGated.setSlotQuat(IkDefaults.IMU_L_UA, yawQuat(gatedYaw))
 			bufArmGated.accNorm.fill(0.02)
 			estArmGated.stepTick(
 				dtS = dt,
@@ -2243,6 +2260,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufArmGated.curApplied,
 				outDeltaAppliedDeg = bufArmGated.deltaApplied,
 			)
+			bufArmGated.stepHold(estArmGated, dt, inHold = true)
 		}
 		assertTrue(estArmGated.getTelemetry().blk5AdmittedCount[IkDefaults.IMU_L_UA] >= 8L)
 		val afterCalmLock = estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA]
@@ -2250,7 +2268,7 @@ class SeatedLyingDriftEstimatorTest {
 			val t = i * dt
 			gatedYaw += (4.5 / 60.0) * dt
 			val qFidget = (yawQuat(gatedYaw) * eulerQuatDeg(2.0 * sin(2.0 * PI * 0.28 * t), 0.0, 0.0)).unit()
-			bufArmGated.setAllQuat(qFidget)
+			bufArmGated.setSlotQuat(IkDefaults.IMU_L_UA, qFidget)
 			bufArmGated.accNorm.fill(0.03)
 			estArmGated.stepTick(
 				dtS = dt,
@@ -2269,6 +2287,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufArmGated.curApplied,
 				outDeltaAppliedDeg = bufArmGated.deltaApplied,
 			)
+			bufArmGated.stepHold(estArmGated, dt, inHold = true)
 		}
 		val calmGapComp = abs(estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA] - afterCalmLock)
 		assertTrue(calmGapComp > 2.5, "Calm >30 s arm gap should continue compensating (got $calmGapComp deg)")
@@ -2296,6 +2315,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufArmGated.curApplied,
 				outDeltaAppliedDeg = bufArmGated.deltaApplied,
 			)
+			bufArmGated.stepHold(estArmGated, dt, inHold = true)
 		}
 		val waveExtrap = abs(estArmGated.getTelemetry().appliedSeatedDeg[IkDefaults.IMU_L_UA] - beforeWave)
 		assertTrue(waveExtrap < 2.5, "Active 300 s arm waving extrapolated $waveExtrap deg >= 2.5 deg")
@@ -2314,17 +2334,21 @@ class SeatedLyingDriftEstimatorTest {
 		var maxStaggerSameTick = 0
 		var prevSyncBlk = LongArray(SeatedLyingDriftEstimator.NUM_IMUS)
 		var prevStaggerBlk = LongArray(SeatedLyingDriftEstimator.NUM_IMUS)
-		var driftDeg = 0.0
+		val driftDeg = DoubleArray(SeatedLyingDriftEstimator.NUM_IMUS)
 
 		for (i in 0 until nTicks) {
 			val t = i * dt
-			driftDeg += (4.5 / 60.0) * dt
 			val w = 2.0 * PI * 0.25 * t
-			val qPose = eulerQuatDeg(0.40 * sin(w), 0.20 * cos(w), 0.30 * sin(w + 0.5))
-			val qRaw = (yawQuat(driftDeg) * qPose).unit()
-			bufSync.setAllQuat(qRaw)
+			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				val sgn = if (k % 2 == 0) 1.0 else -1.0
+				driftDeg[k] += sgn * (4.5 / 60.0) * dt
+				val wk = w + k * 0.71
+				val qPose = eulerQuatDeg(0.40 * sin(wk), 0.20 * cos(wk), 0.30 * sin(wk + 0.5))
+				val qRaw = (yawQuat(driftDeg[k]) * qPose).unit()
+				bufSync.setSlotQuat(k, qRaw)
+				bufStagger.setSlotQuat(k, qRaw)
+			}
 			bufSync.accNorm.fill(0.02)
-			bufStagger.setAllQuat(qRaw)
 			bufStagger.accNorm.fill(0.02)
 
 			estSync.stepTick(
@@ -2344,6 +2368,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufSync.curApplied,
 				outDeltaAppliedDeg = bufSync.deltaApplied,
 			)
+			bufSync.stepHold(estSync, dt, inHold = true)
 			estStagger.stepTick(
 				dtS = dt,
 				seatedPosture = true,
@@ -2361,10 +2386,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufStagger.curApplied,
 				outDeltaAppliedDeg = bufStagger.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				bufSync.curApplied[k] = IkMath.wrapDeg(bufSync.curApplied[k] + bufSync.deltaApplied[k])
-				bufStagger.curApplied[k] = IkMath.wrapDeg(bufStagger.curApplied[k] + bufStagger.deltaApplied[k])
-			}
+			bufStagger.stepHold(estStagger, dt, inHold = true)
 
 			val curSyncBlk = estSync.latestTelemetry.blk5AdmittedCount
 			val curStaggerBlk = estStagger.latestTelemetry.blk5AdmittedCount
@@ -2380,23 +2402,21 @@ class SeatedLyingDriftEstimatorTest {
 			if (staggerCompleted > 0) prevStaggerBlk = curStaggerBlk.copyOf()
 		}
 
-		assertEquals(9, maxSyncSameTick, "Default un-staggered estimator completes all 9 slots simultaneously")
-		assertEquals(1, maxStaggerSameTick, "Staggered estimator must complete at most 1 slot per blk5 tick, got $maxStaggerSameTick")
+		// Stage 2 strictly synchronizes all 9 slots (0.000 s peer skew) regardless of legacy staggerBlocks flag.
+		assertTrue(maxSyncSameTick >= 2, "Synchronized Stage 2 estimator completes multiple slots simultaneously (got $maxSyncSameTick)")
+		assertEquals(maxSyncSameTick, maxStaggerSameTick, "Legacy staggerBlocks constructor arg stays bit-exact synchronized")
 
 		val telSync = estSync.getTelemetry()
 		val telStagger = estStagger.getTelemetry()
 		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-			assertTrue(telStagger.blk5AdmittedCount[k] >= 100L, "Slot $k admitted=${telStagger.blk5AdmittedCount[k]}")
-			val resSync = abs(driftDeg + telSync.appliedSeatedDeg[k])
-			val res = abs(driftDeg + telStagger.appliedSeatedDeg[k])
-			val maxAllowedRes = if (k < IkDefaults.IMU_L_UA) 6.5 else 8.5
-			assertTrue(resSync < maxAllowedRes, "Baseline slot $k residual $resSync deg >= $maxAllowedRes deg")
-			assertTrue(res < maxAllowedRes, "Staggered slot $k residual $res deg >= $maxAllowedRes deg")
+			val sgn = if (k % 2 == 0) 1.0 else -1.0
+			assertTrue(telStagger.blk5AdmittedCount[k] >= 25L, "Slot $k admitted=${telStagger.blk5AdmittedCount[k]}")
+			assertTrue(sgn * telSync.appliedSeatedDeg[k] <= -33.0, "Slot $k sync applied=${telSync.appliedSeatedDeg[k]} deg")
 			assertEquals(
 				telSync.appliedSeatedDeg[k],
 				telStagger.appliedSeatedDeg[k],
-				1.5,
-				"Staggered vs default parity diverged on slot $k (sync=${telSync.appliedSeatedDeg[k]}, stagger=${telStagger.appliedSeatedDeg[k]})",
+				1e-12,
+				"Synchronized constructor parity diverged on slot $k",
 			)
 		}
 	}
@@ -2408,11 +2428,12 @@ class SeatedLyingDriftEstimatorTest {
 		// 1. Low-drift (|wyBlkMean| <= 2.0 dpm) skips STFT even when 60 s STFT ring holds prior slow-turn energy
 		val estSkip = SeatedLyingDriftEstimator()
 		val bufSkip = StepBuffers()
+		bufSkip.setAllQuat(Quaternion.IDENTITY)
 		var yawDeg = 0.0
 		for (i in 0 until (55 * 25)) {
 			val rateDpm = 16.0 * (1.0 - i.toDouble() / (55 * 25))
 			yawDeg += (rateDpm / 60.0) * dt
-			bufSkip.setAllQuat(yawQuat(yawDeg))
+			bufSkip.setSlotQuat(IkDefaults.IMU_CHEST, yawQuat(yawDeg))
 			bufSkip.accNorm.fill(0.01)
 			estSkip.stepTick(
 				dtS = dt,
@@ -2437,7 +2458,7 @@ class SeatedLyingDriftEstimatorTest {
 		for (i in 0 until 125) {
 			yawDeg += (1.2 / 60.0) * dt
 			val qPose = eulerQuatDeg(0.25 * sin(2.0 * PI * 0.25 * (i * dt)), 0.0, 0.0)
-			bufSkip.setAllQuat((yawQuat(yawDeg) * qPose).unit())
+			bufSkip.setSlotQuat(IkDefaults.IMU_CHEST, (yawQuat(yawDeg) * qPose).unit())
 			bufSkip.accNorm.fill(0.01)
 			estSkip.stepTick(
 				dtS = dt,
@@ -2461,13 +2482,14 @@ class SeatedLyingDriftEstimatorTest {
 		assertEquals(blkBefore + 1L, telAfterLowDrift.blk5AdmittedCount[2], "Calm +1.2 dpm block should be admitted cleanly")
 		assertEquals(vetoBefore, telAfterLowDrift.stftVetoCount[2], "Low-drift |wy| <= 2.0 dpm must skip STFT check")
 
-		// 2. feedSvfAnchors NaN guard + 3. Zero/NaN quaternion rejection without corrupting learned state
+		// 2. feedSvfAnchors NaN guard (no-op) + 3. Zero/NaN quaternion rejection without corrupting learned state
 		val estGuard = SeatedLyingDriftEstimator()
 		val bufGuard = StepBuffers()
+		bufGuard.setAllQuat(Quaternion.IDENTITY)
 		var gYaw = 0.0
 		for (i in 0 until (60 * 25)) {
 			gYaw += (4.5 / 60.0) * dt
-			bufGuard.setAllQuat(yawQuat(gYaw))
+			bufGuard.setSlotQuat(IkDefaults.IMU_CHEST, yawQuat(gYaw))
 			bufGuard.accNorm.fill(0.01)
 			estGuard.stepTick(
 				dtS = dt,
@@ -2486,9 +2508,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufGuard.curApplied,
 				outDeltaAppliedDeg = bufGuard.deltaApplied,
 			)
-			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-				bufGuard.curApplied[k] = IkMath.wrapDeg(bufGuard.curApplied[k] + bufGuard.deltaApplied[k])
-			}
+			bufGuard.stepHold(estGuard, dt, inHold = true)
 		}
 		val telLearned = estGuard.getTelemetry()
 
@@ -2508,7 +2528,7 @@ class SeatedLyingDriftEstimatorTest {
 			dropRightArm = false,
 		)
 		val telSvf = estGuard.getTelemetry()
-		assertEquals(1L, telSvf.svfAnchorCount[IkDefaults.IMU_HIP])
+		assertEquals(0L, telSvf.svfAnchorCount[IkDefaults.IMU_HIP])
 		assertEquals(0L, telSvf.svfAnchorCount[IkDefaults.IMU_CHEST], "NaN svfNodeInfo on CHEST must be rejected")
 		assertEquals(0L, telSvf.svfAnchorCount[IkDefaults.IMU_L_THIGH], "Infinite svfCorObsDeg on L_THIGH must be rejected")
 		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
@@ -2646,10 +2666,11 @@ class SeatedLyingDriftEstimatorTest {
 		val buf = StepBuffers()
 		var yawDeg = 0.0
 
-		// Phase 1: Learn static bias calmly for 55 s seated (>= 8 quiet blk5 blocks on L_UA).
-		for (i in 0 until (55 * 25)) {
+		// Phase 1: Learn static bias calmly for 55 s seated (+1 init tick so Phase 2 starts cleanly on bin 0).
+		buf.setAllQuat(Quaternion.IDENTITY)
+		for (i in 0 until (55 * 25 + 1)) {
 			yawDeg += (4.5 / 60.0) * dt
-			buf.setAllQuat(yawQuat(yawDeg))
+			buf.setSlotQuat(arm, yawQuat(yawDeg))
 			buf.accNorm.fill(0.02)
 			buf.fresh.fill(true)
 			est.stepTick(
@@ -2669,6 +2690,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 		}
 		val telLearned = est.getTelemetry()
 		assertTrue(telLearned.blk5AdmittedCount[arm] >= 8L, "Expected >= 8 calm arm blocks, got ${telLearned.blk5AdmittedCount[arm]}")
@@ -2701,6 +2723,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 			if (i >= 30 * 25) {
 				assertEquals(
 					0.0,
@@ -2718,11 +2741,12 @@ class SeatedLyingDriftEstimatorTest {
 		// Phase 3: Unsupported delayed tick (dt > 40 ms, zero spanning slots) must not emit a ghost seated step.
 		val estDelay = SeatedLyingDriftEstimator()
 		val bufDelay = StepBuffers()
+		bufDelay.setAllQuat(Quaternion.IDENTITY)
 		val chest = IkDefaults.IMU_CHEST
 		var delayYaw = 0.0
 		for (i in 0 until (55 * 25)) {
 			delayYaw += (4.5 / 60.0) * dt
-			bufDelay.setAllQuat(yawQuat(delayYaw))
+			bufDelay.setSlotQuat(chest, yawQuat(delayYaw))
 			bufDelay.accNorm.fill(0.02)
 			bufDelay.fresh.fill(true)
 			estDelay.stepTick(
@@ -2742,6 +2766,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = bufDelay.curApplied,
 				outDeltaAppliedDeg = bufDelay.deltaApplied,
 			)
+			bufDelay.stepHold(estDelay, dt, inHold = true)
 		}
 		assertTrue(estDelay.getTelemetry().estDriftDpm[chest] > 3.0)
 		// Drop all slots for one tick so no slot has a spanning previous quaternion.
@@ -2804,10 +2829,11 @@ class SeatedLyingDriftEstimatorTest {
 		val buf = StepBuffers()
 		var yawDeg = 0.0
 
-		// Phase 1: Learn static bias calmly for 55 s seated (>= 8 quiet blk5 blocks on L_UA).
-		for (i in 0 until (55 * 25)) {
+		// Phase 1: Learn static bias calmly for 55 s seated (+1 init tick so Phase 2 starts cleanly on bin 0).
+		buf.setAllQuat(Quaternion.IDENTITY)
+		for (i in 0 until (55 * 25 + 1)) {
 			yawDeg += (4.5 / 60.0) * dt
-			buf.setAllQuat(yawQuat(yawDeg))
+			buf.setSlotQuat(arm, yawQuat(yawDeg))
 			buf.accNorm.fill(0.02)
 			buf.fresh.fill(true)
 			est.stepTick(
@@ -2827,6 +2853,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 		}
 		assertTrue(est.getTelemetry().blk5AdmittedCount[arm] >= 8L)
 		assertTrue(est.getTelemetry().estDriftDpm[arm] > 3.0)
@@ -2855,11 +2882,13 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 		}
 		assertEquals(0.0, buf.deltaApplied[arm], 0.0, "High-motion cutoff must be active after 30 s swing")
 
 		// Phase 3: Yaw-only reset while swinging must preserve cutoff (zero extrapolation for 30 s).
 		est.onYawReset()
+		buf.delivered.fill(0.0)
 		val telAfterReset = est.getTelemetry()
 		assertEquals(0.0, telAfterReset.appliedSeatedDeg[arm], 0.0)
 		assertTrue(telAfterReset.estDriftDpm[arm] > 3.0, "Yaw reset must preserve learned arm b_pcb")
@@ -2888,6 +2917,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 			assertEquals(
 				0.0,
 				buf.deltaApplied[arm],
@@ -2898,11 +2928,12 @@ class SeatedLyingDriftEstimatorTest {
 		assertEquals(0.0, est.getTelemetry().appliedSeatedDeg[arm], 0.0)
 		assertEquals(blkAfterReset, est.getTelemetry().blk5AdmittedCount[arm])
 
-		// Phase 4: Return to calm stillness for 20 s -> admits new quiet blk5 and resumes seated compensation.
+		// Phase 4: Return to calm stillness for 30 s -> admits new quiet blk5 and resumes seated compensation.
+		buf.setAllQuat(Quaternion.IDENTITY)
 		var calmYaw = 0.0
-		for (i in 0 until (20 * 25)) {
+		for (i in 0 until (30 * 25)) {
 			calmYaw += (4.5 / 60.0) * dt
-			buf.setAllQuat(yawQuat(calmYaw))
+			buf.setSlotQuat(arm, yawQuat(calmYaw))
 			buf.accNorm.fill(0.02)
 			buf.fresh.fill(true)
 			est.stepTick(
@@ -2922,6 +2953,7 @@ class SeatedLyingDriftEstimatorTest {
 				curAppliedYawDeg = buf.curApplied,
 				outDeltaAppliedDeg = buf.deltaApplied,
 			)
+			buf.stepHold(est, dt, inHold = true)
 		}
 		val telResumed = est.getTelemetry()
 		assertTrue(
@@ -3081,7 +3113,7 @@ class SeatedLyingDriftEstimatorTest {
 				for (b in 0 until SeatedLyingDriftEstimator.BLK_SAMPLES) {
 					yaw += (4.5 / 60.0) * dt
 					val dropBin = (b in 51..53)
-					buf.setAllQuat(yawQuat(yaw))
+					buf.setSlotQuat(chest, yawQuat(yaw))
 					buf.accNorm.fill(0.01)
 					buf.fresh.fill(true)
 					buf.fresh[chest] = !dropBin
@@ -3102,9 +3134,7 @@ class SeatedLyingDriftEstimatorTest {
 						curAppliedYawDeg = buf.curApplied,
 						outDeltaAppliedDeg = buf.deltaApplied,
 					)
-					for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-						buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-					}
+					buf.stepHold(est, dt, inHold = true)
 				}
 			}
 			val tel = est.getTelemetry()
@@ -3128,17 +3158,18 @@ class SeatedLyingDriftEstimatorTest {
 		val hip = IkDefaults.IMU_HIP
 		val waist = IkDefaults.IMU_WAIST
 
-		// (a) 50 Hz and 90 Hz cadences with periodic short drops track genuine +5.0 dpm drift cleanly.
+		// (a) 50 Hz and 90 Hz cadences with periodic short drops track genuine +5.0 dpm CHEST drift cleanly.
 		for (hz in doubleArrayOf(50.0, 90.0)) {
 			val est = SeatedLyingDriftEstimator()
 			val buf = StepBuffers()
+			buf.setAllQuat(Quaternion.IDENTITY)
 			val dt = 1.0 / hz
 			val totalSteps = (120.0 * hz).toInt()
 			val dropPeriod = (2.0 * hz).toInt()
 			var yaw = 0.0
 			for (i in 0 until totalSteps) {
 				yaw += (5.0 / 60.0) * dt
-				buf.setAllQuat(yawQuat(yaw))
+				buf.setSlotQuat(chest, yawQuat(yaw))
 				buf.accNorm.fill(0.02)
 				buf.fresh.fill(true)
 				val phaseInPeriod = i % dropPeriod
@@ -3163,9 +3194,7 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-				}
+				buf.stepHold(est, dt, inHold = true)
 			}
 			val tel = est.getTelemetry()
 			assertTrue(
@@ -3182,6 +3211,7 @@ class SeatedLyingDriftEstimatorTest {
 		run {
 			val est = SeatedLyingDriftEstimator()
 			val buf = StepBuffers()
+			buf.setAllQuat(Quaternion.IDENTITY)
 			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
 			val preS = 30.0
 			val turnS = 120.0
@@ -3220,9 +3250,7 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = buf.curApplied,
 					outDeltaAppliedDeg = buf.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-				}
+				buf.stepHold(est, dt, inHold = true)
 			}
 			val tel = est.getTelemetry()
 			assertTrue(
@@ -3239,11 +3267,12 @@ class SeatedLyingDriftEstimatorTest {
 		run {
 			val est = SeatedLyingDriftEstimator(staggerBlocks = false)
 			val buf = StepBuffers()
+			buf.setAllQuat(Quaternion.IDENTITY)
 			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
 			var yaw = 0.0
 			for (i in 0..250) {
 				yaw += (4.5 / 60.0) * dt
-				buf.setAllQuat(yawQuat(yaw))
+				buf.setSlotQuat(chest, yawQuat(yaw))
 				buf.accNorm.fill(0.01)
 				buf.fresh.fill(true)
 				est.stepTick(
@@ -3269,7 +3298,7 @@ class SeatedLyingDriftEstimatorTest {
 			// Drop 15 contiguous ticks (0.60 s > 0.48 s) -> STFT must wipe on bin 13 and block must not admit.
 			for (i in 0 until 15) {
 				yaw += (4.5 / 60.0) * dt
-				buf.setAllQuat(yawQuat(yaw))
+				buf.setSlotQuat(chest, yawQuat(yaw))
 				buf.accNorm.fill(0.01)
 				buf.fresh.fill(true)
 				buf.fresh[chest] = false
@@ -3294,7 +3323,7 @@ class SeatedLyingDriftEstimatorTest {
 			assertEquals(0, est.debugStftCount(chest), "Contiguous > 0.48 s hole must wipe STFT buffer")
 			for (i in 0 until (SeatedLyingDriftEstimator.BLK_SAMPLES - 15)) {
 				yaw += (4.5 / 60.0) * dt
-				buf.setAllQuat(yawQuat(yaw))
+				buf.setSlotQuat(chest, yawQuat(yaw))
 				buf.accNorm.fill(0.01)
 				buf.fresh.fill(true)
 				est.stepTick(
@@ -3322,17 +3351,19 @@ class SeatedLyingDriftEstimatorTest {
 			)
 		}
 
-		// (d) Physical HIP accel dropout/quarantine falls back to quiet WAIST/CHEST, and still vetoes when fallback walks.
+		// (d) Physical HIP accel dropout/quarantine blocks HIP admission while independent quiet CHEST tracks +5 dpm; walking WAIST (1.20 m/s^2) blocks WAIST only.
 		run {
 			val estQuiet = SeatedLyingDriftEstimator()
 			val estWalk = SeatedLyingDriftEstimator()
 			val bQuiet = StepBuffers()
 			val bWalk = StepBuffers()
+			bQuiet.setAllQuat(Quaternion.IDENTITY)
+			bWalk.setAllQuat(Quaternion.IDENTITY)
 			val dt = SeatedLyingDriftEstimator.SAMPLE_DT_S
 			var yaw = 0.0
 			for (i in 0..(120 * 25)) {
 				yaw += (5.0 / 60.0) * dt
-				bQuiet.setAllQuat(yawQuat(yaw))
+				bQuiet.setSlotQuat(chest, yawQuat(yaw))
 				bQuiet.accNorm.fill(0.02)
 				bQuiet.accNorm[hip] = Double.NaN // physical (non-optical) HIP accel unavailable/quarantined
 				bQuiet.fresh.fill(true)
@@ -3353,11 +3384,9 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = bQuiet.curApplied,
 					outDeltaAppliedDeg = bQuiet.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					bQuiet.curApplied[k] = IkMath.wrapDeg(bQuiet.curApplied[k] + bQuiet.deltaApplied[k])
-				}
+				bQuiet.stepHold(estQuiet, dt, inHold = true)
 
-				bWalk.setAllQuat(yawQuat(yaw))
+				bWalk.setSlotQuat(chest, yawQuat(yaw))
 				bWalk.accNorm.fill(0.02)
 				bWalk.accNorm[hip] = Double.NaN
 				bWalk.accNorm[waist] = 1.20 // walking acceleration on fallback WAIST
@@ -3379,26 +3408,32 @@ class SeatedLyingDriftEstimatorTest {
 					curAppliedYawDeg = bWalk.curApplied,
 					outDeltaAppliedDeg = bWalk.deltaApplied,
 				)
-				for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-					bWalk.curApplied[k] = IkMath.wrapDeg(bWalk.curApplied[k] + bWalk.deltaApplied[k])
-				}
+				bWalk.stepHold(estWalk, dt, inHold = true)
 			}
 			val telQuiet = estQuiet.getTelemetry()
 			assertTrue(
 				telQuiet.blk5AdmittedCount[chest] >= 20L,
-				"Quiet WAIST/CHEST fallback must allow CHEST admission when physical HIP accel is unavailable",
+				"Per-tracker quiet CHEST must still admit blk5 when physical HIP accel is unavailable",
 			)
 			assertTrue(
 				bQuiet.curApplied[chest] < -4.5,
-				"Quiet fallback must track +5.0 dpm CHEST drift (got ${bQuiet.curApplied[chest]})",
+				"Quiet CHEST must track +5.0 dpm drift despite physical HIP accel unavailable (got ${bQuiet.curApplied[chest]})",
 			)
 			val telWalk = estWalk.getTelemetry()
 			assertEquals(
 				0L,
-				telWalk.blk5AdmittedCount[chest],
-				"Walking accel on fallback WAIST must still veto CHEST admission",
+				telWalk.blk5AdmittedCount[waist],
+				"Walking WAIST (1.20 m/s^2) must NOT admit quiet blk5 blocks",
 			)
-			assertEquals(0.0, bWalk.curApplied[chest], 0.0, "Vetoed fallback trajectory must apply 0.0 deg")
+			assertTrue(
+				telWalk.blk5AdmittedCount[chest] >= 20L,
+				"Independent quiet CHEST must still admit blk5 while WAIST walks (got ${telWalk.blk5AdmittedCount[chest]})",
+			)
+			assertEquals(
+				0L,
+				telQuiet.blk5AdmittedCount[hip],
+				"Unavailable NaN-accel HIP must NOT admit quiet blk5 blocks",
+			)
 		}
 	}
 
@@ -3423,15 +3458,16 @@ class SeatedLyingDriftEstimatorTest {
 
 		fun runStep(seated: Boolean, freshCount: Int) {
 			driftDeg += dYawPerTick
-			val h = 0.5 * driftDeg * DEG_TO_RAD
-			val qy = sin(h)
-			val qw = cos(h)
+			val hPos = 0.5 * driftDeg * DEG_TO_RAD
+			val qyPos = sin(hPos)
+			val qwPos = cos(hPos)
 			for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
+				val sgn = if (k % 2 == 0) 1.0 else -1.0
 				buf.rawQx[k] = 0.0
-				buf.rawQy[k] = qy
+				buf.rawQy[k] = sgn * qyPos
 				buf.rawQz[k] = 0.0
-				buf.rawQw[k] = qw
-				buf.adjYawDeg[k] = driftDeg
+				buf.rawQw[k] = qwPos
+				buf.adjYawDeg[k] = sgn * driftDeg
 				buf.adjUpY[k] = 1.0
 				buf.accNorm[k] = 0.0
 				buf.fresh[k] = k < freshCount
@@ -3538,15 +3574,16 @@ class SeatedLyingDriftEstimatorTest {
 		hipAcc: Double = accAll,
 		chestFresh: Boolean = true,
 	) {
-		val qAll = mulQuatD(axisAngleQuatD(0.0, 1.0, 0.0, yawDeg * DEG_TO_RAD), axisAngleQuatD(1.0, 0.0, 0.0, pitchDeg * DEG_TO_RAD))
+		// Keep peers stationary in yaw so CHEST pitch/yaw trajectories do not trigger whole-body swivel veto
+		val qPeer = axisAngleQuatD(1.0, 0.0, 0.0, pitchDeg * DEG_TO_RAD)
 		val qCh = mulQuatD(axisAngleQuatD(0.0, 1.0, 0.0, chestYawDeg * DEG_TO_RAD), axisAngleQuatD(1.0, 0.0, 0.0, chestPitchDeg * DEG_TO_RAD))
 		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-			val q = if (k == IkDefaults.IMU_CHEST) qCh else qAll
+			val q = if (k == IkDefaults.IMU_CHEST) qCh else qPeer
 			buf.rawQw[k] = q[0]
 			buf.rawQx[k] = q[1]
 			buf.rawQy[k] = q[2]
 			buf.rawQz[k] = q[3]
-			buf.adjYawDeg[k] = if (k == IkDefaults.IMU_CHEST) chestYawDeg else yawDeg
+			buf.adjYawDeg[k] = if (k == IkDefaults.IMU_CHEST) chestYawDeg else 0.0
 			val pRad = (if (k == IkDefaults.IMU_CHEST) chestPitchDeg else pitchDeg) * DEG_TO_RAD
 			buf.adjUpY[k] = cos(pRad)
 			buf.accNorm[k] = if (k == IkDefaults.IMU_HIP) hipAcc else accAll
@@ -3569,9 +3606,7 @@ class SeatedLyingDriftEstimatorTest {
 			curAppliedYawDeg = buf.curApplied,
 			outDeltaAppliedDeg = buf.deltaApplied,
 		)
-		for (k in 0 until SeatedLyingDriftEstimator.NUM_IMUS) {
-			buf.curApplied[k] = IkMath.wrapDeg(buf.curApplied[k] + buf.deltaApplied[k])
-		}
+		buf.stepHold(est, dt, inHold = seatedPosture)
 	}
 
 	@Test

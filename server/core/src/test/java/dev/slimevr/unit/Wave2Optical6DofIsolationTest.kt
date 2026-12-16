@@ -182,16 +182,22 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		val sdWalk = runSeatedScenario(chestAccNorm = 4.5, outDelta = outDeltaWalk)
 		assertEquals(0.0, outDeltaQuiet[IkDefaults.IMU_HIP], 1e-9, "SeatedDrift must never output delta on optical HIP")
 		assertEquals(0.0, sdQuiet.latestTelemetry.estDriftDpm[IkDefaults.IMU_HIP], 1e-9, "SeatedDrift must keep optical HIP drift at 0")
-		// M1 fallback: quiet CHEST allows seated blk5 admission on quiet physical L_THIGH, while walking CHEST accel (4.5 m/s^2)
-		// vetoes L_THIGH seated updates even though optical HIP accel is 0.0 and L_THIGH itself is quiet (0.05 m/s^2)!
+		assertEquals(0L, sdQuiet.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_HIP], "SeatedDrift must never admit blk5 on optical HIP")
+		assertEquals(0L, sdWalk.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_HIP], "SeatedDrift must never admit blk5 on optical HIP during walking")
+		// Stage 2 preserves per-tracker independence: walking physical CHEST (4.5 m/s^2) blocks CHEST blk5
+		// while optical HIP stays strictly 0 and quiet physical L_THIGH admits its own clean blocks.
+		assertEquals(
+			0L,
+			sdWalk.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_CHEST],
+			"Walking physical CHEST (4.5 m/s^2) must never admit blk5 seated updates",
+		)
 		assertTrue(
 			sdQuiet.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_L_THIGH] > 0L,
 			"Quiet M1 rig must admit blk5 seated updates on quiet physical L_THIGH (got ${sdQuiet.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_L_THIGH]})",
 		)
-		assertEquals(
-			0L,
-			sdWalk.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_L_THIGH],
-			"M1 walking veto via physical CHEST fallback must block quiet L_THIGH blk5 seated updates during walking",
+		assertTrue(
+			sdWalk.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_L_THIGH] > 0L,
+			"Per-tracker independence: quiet physical L_THIGH must still admit blk5 while CHEST walks (got ${sdWalk.latestTelemetry.blk5AdmittedCount[IkDefaults.IMU_L_THIGH]})",
 		)
 
 		// 4. OME M2 fallback (Vive CHEST): optical CHEST keeps mHat == 0.0 while svfBand accel falls back to physical HIP

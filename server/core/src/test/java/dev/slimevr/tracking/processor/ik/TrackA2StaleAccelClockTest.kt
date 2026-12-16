@@ -67,9 +67,6 @@ class TrackA2StaleAccelClockTest {
 		private val FIELD_HIGH_MOTION_S = SeatedLyingDriftEstimator::class.java.getDeclaredField("highMotionSinceBlk5S").apply {
 			isAccessible = true
 		}
-		private val FIELD_HIP_WALK_ACTIVE = SeatedLyingDriftEstimator::class.java.getDeclaredField("hipWalkActiveNow").apply {
-			isAccessible = true
-		}
 
 		private fun eulerDeg(pitchDeg: Double, yawDeg: Double, rollDeg: Double): Quaternion = EulerAngles(
 			EulerOrder.YZX,
@@ -563,7 +560,6 @@ class TrackA2StaleAccelClockTest {
 
 		val telMid = seated.getTelemetry()
 		val highMotionMid = FIELD_HIGH_MOTION_S.get(seated) as DoubleArray
-		val hipWalkMid = FIELD_HIP_WALK_ACTIVE.getBoolean(seated)
 
 		assertEquals(
 			0.0,
@@ -571,10 +567,9 @@ class TrackA2StaleAccelClockTest {
 			1e-9,
 			"Stale 5.0 m/s^2 accel on calm L_UA must NOT falsely advance arm highMotionSinceBlk5S",
 		)
-		assertFalse(hipWalkMid, "Stale 5.0 m/s^2 accel on calm HIP must NOT falsely trip hipWalkActiveNow")
 		assertTrue(
 			telMid.blk5AdmittedCount[IkDefaults.IMU_CHEST] >= 2L,
-			"CHEST with fresh quiet accel must keep admitting blk5 via WAIST fallback when HIP has stale 5.0 m/s^2",
+			"CHEST with fresh quiet accel must keep admitting blk5 when HIP has stale 5.0 m/s^2",
 		)
 		assertEquals(0L, telMid.blk5AdmittedCount[IkDefaults.IMU_HIP])
 		assertEquals(0L, telMid.blk5AdmittedCount[IkDefaults.IMU_L_UA])
