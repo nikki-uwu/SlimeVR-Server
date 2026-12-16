@@ -105,7 +105,7 @@ class Stage12HeadingAndQuietDriftTest {
 			}
 
 			fun step(dt: Double, nowNs: Long, hmdRateDpm: Double) {
-				seated.setHmdIntervalYawRate(hmdRateDpm, true)
+				seated.setHmdIntervalYawRate(hmdRateDpm / 60.0, true)
 				pred.fill(0.0)
 				onlinePred.fill(0.0)
 				seated.stepTick(

@@ -182,26 +182,64 @@ class SeatedHeadingContinuityTest {
 		chestMotion(9, true, 1, 0, 20);
 	}
 
-	private static double hipTrace(double offset, double rate, double[] causal, boolean record) {
+	private static double[] channel(HeadingActuator actuator, String name) {
+		try {
+			var field = HeadingActuator.class.getDeclaredField(name);
+			field.setAccessible(true);
+			return (double[]) field.get(actuator);
+		} catch (ReflectiveOperationException e) {
+			throw new AssertionError(e);
+		}
+	}
+
+	// Run the original 15 independent solves and a single solve after a real
+	// yaw reset. Both have a nonzero historical offset and an unpaid residual.
+	// Only the confirmed case may finish the residual in HOLD.
+	private static double hipTrace(
+		double offset,
+		double rate,
+		double[] causal,
+		boolean record,
+		boolean confirmed
+	) {
 		var rig = new HeadingActuatorTest.ActuatorRig(true, true, true, true, true);
 		try {
 			rig.seedConvergedStraps();
 			rig.setAmpScale(0.08);
+			if (!confirmed)
+				rig.getActuator().onYawReset();
 			rig.stepTicks(500, 0.005, 0, false);
 			double[] yaw = new double[7];
 			yaw[HIP] = offset;
 			int[] obs = new int[7];
 			Arrays.fill(obs, 2);
 			for (int i = 0; i < 15; i++) {
-				rig.publishSyntheticBg(yaw, obs, 1, 4000, 0, 0, 0, 400, null);
+				if (confirmed || i == 0)
+					rig.publishSyntheticBg(yaw, obs, 1, 4000, 0, 0, 0, 400, null);
 				rig.stepTicks(200, 0.005, 0, false);
 			}
+			assertTrue(rig.getPublication().solveSeq == (confirmed ? 15 : 1));
 			rig.setPublication(null);
 			rig.setAmpScale(0);
 			rig.setHmdYOffsetM(-0.55);
 			HeadingActuator actuator = rig.getActuator();
 			double start = actuator.getAppliedYawDeg(HIP);
 			assertTrue(offset == 0 ? start == 0 : start > 15 && start < 25);
+			double[] sign = channel(actuator, "carrySign");
+			double[] goal = channel(actuator, "carryGoal");
+			double[] quiet = channel(actuator, "holdDriftDeliveredDeg");
+			boolean eligible = confirmed && offset > 0;
+			assertTrue(eligible ? sign[HIP] > 0 : sign[HIP] == 0);
+			double remaining = goal[HIP] - start;
+			if (offset > 0) {
+				assertTrue(offset > start);
+				if (confirmed)
+					assertTrue(remaining > 0 && goal[HIP] <= offset);
+			}
+			double prior = start;
+			double paid = 0;
+			boolean retired = false;
+			Peak accounting = new Peak();
 			Peak online = new Peak();
 			Peak display = new Peak();
 			for (int i = 0; i < causal.length; i++) {
@@ -216,12 +254,44 @@ class SeatedHeadingContinuityTest {
 				if (record)
 					causal[i] = chip;
 				online.sample(chip - causal[i], t, 0.01);
-				display.sample(actuator.getAppliedYawDeg(HIP) - start, t, 0.01);
+				double shown = actuator.getAppliedYawDeg(HIP);
+				// Classify a step from the controller state, then verify the
+				// accounting independently against the actual quiet ledger.
+				if (sign[HIP] == 0)
+					retired = true;
+				if (retired)
+					assertTrue(sign[HIP] == 0);
+				if (actuator.isInSeatedMode() && sign[HIP] != 0) {
+					double step = shown - prior;
+					assertTrue(eligible && step >= 0 && step <= 0.0015 + 1e-8);
+					assertTrue(quiet[HIP] == 0);
+					paid += step;
+					assertTrue(paid <= remaining + 1e-8);
+				}
+				prior = shown;
+				double drift = shown - start - paid;
+				accounting.sample(drift - quiet[HIP], t, 0.01);
+				display.sample(drift, t, 0.01);
 				if (i == causal.length - 800)
 					display.exit = display.last;
 			}
+			assertTrue(eligible ? paid > 0 : paid == 0);
+			assertTrue(retired);
+			accounting.check("Display equals quiet delivery plus one bounded destination", 1e-8);
 			online.check("Causal offset sensitivity", 1e-8);
-			System.out.println("Hip rate=" + rate + " offset=" + offset + " " + display);
+			System.out
+				.println(
+					"Hip rate="
+						+ rate
+						+ " offset="
+						+ offset
+						+ " confirmed="
+						+ confirmed
+						+ " paid="
+						+ paid
+						+ " "
+						+ display
+				);
 			if (rate == 0)
 				display.check("Healthy hip", 1e-8);
 			return display.exit;
@@ -232,23 +302,42 @@ class SeatedHeadingContinuityTest {
 
 	@Test
 	void displayedFenceCannotContaminateOnlineYawThroughStandUp() {
-		hipTrace(22, 0, new double[4500], false);
+		hipTrace(22, 0, new double[4500], false, false);
+	}
+
+	@Test
+	void confirmedDestinationNeverChargesQuietOrOnline() {
+		hipTrace(22, 0, new double[4500], false, true);
+	}
+
+	@Test
+	void extendedHoldCannotExtrapolateAPaidDestination() {
+		hipTrace(22, 0, new double[120000], false, true);
 	}
 
 	@Test
 	void onlyOutwardPredictionsAreLimited() {
 		double[] causal = new double[12000];
-		double normal = hipTrace(0, -5, causal, true);
-		double limited = hipTrace(22, -5, causal, false);
+		double normal = hipTrace(0, -5, causal, true, true);
+		double limited = hipTrace(22, -5, causal, false, true);
 		assertTrue(normal > 2.0 && limited < normal - 1.0 && limited >= 0);
+	}
+
+	private static void compareInward(boolean confirmed) {
+		double[] causal = new double[12000];
+		double normal = hipTrace(0, 5, causal, true, confirmed);
+		double allowed = hipTrace(22, 5, causal, false, confirmed);
+		assertTrue(normal < -2.0 && Math.abs(allowed - normal) < 1e-8);
 	}
 
 	@Test
 	void inwardCorrectionPassesWithHistoricalOffset() {
-		double[] causal = new double[12000];
-		double normal = hipTrace(0, 5, causal, true);
-		double allowed = hipTrace(22, 5, causal, false);
-		assertTrue(normal < -2.0 && Math.abs(allowed - normal) < 1e-8);
+		compareInward(false);
+	}
+
+	@Test
+	void confirmedDestinationPreservesInwardQuietResponse() {
+		compareInward(true);
 	}
 
 	// Change only head yaw. Body input includes genuine single-sensor drift

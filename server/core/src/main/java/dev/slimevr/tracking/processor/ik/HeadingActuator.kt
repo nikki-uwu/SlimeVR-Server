@@ -57,6 +57,7 @@ class HeadingActuator @JvmOverloads constructor(
 		const val SVF_DISPATCH_INTERVAL_NS = 3_500_000_000L
 		private const val GAZE_DEBOUNCE_S = 0.40
 		private const val GAZE_THRESH_DEG = 18.0
+		private const val DISPLAY_SETTLED_DEG = 0.5
 		private const val SHOULDER_LOSS_DEBOUNCE_S = 0.25
 		private const val FAST_LIFETIME_NS = SVF_DISPATCH_INTERVAL_NS + 400_000_000L
 		private const val CONTROL_NOISE_SQ = 0.70 * 0.70
@@ -64,6 +65,9 @@ class HeadingActuator @JvmOverloads constructor(
 		private const val LYING_ARM_NOISE_SQ = CONTROL_NOISE_SQ - LYING_CHEST_QUIET_NOISE_SQ
 		private const val LIVE_CAP = 1.0 / (6.0 * DEG_TO_RAD * 6.0 * DEG_TO_RAD)
 		private const val LIVE_FLOOR = 1.0 / (15.0 * DEG_TO_RAD * 15.0 * DEG_TO_RAD)
+
+		// Match Stage2QuietObserver's 0.15 deg/s seated HOLD slew ceiling.
+		private const val CARRY_MAX_SLEW_DEG_PER_S = Stage2QuietObserver.MAX_SLEW_DEG_PER_S
 
 		private fun boundedStep(current: Double, error: Double, gain: Double, limit: Double): Double {
 			if (error == 0.0 || !(error + gain + limit).isFinite() || limit <= 0.0) return current
@@ -107,6 +111,173 @@ class HeadingActuator @JvmOverloads constructor(
 			val z = matrix[offset + 8]
 			return if (x * x + z * z >= 0.03) atan2(x, z) * RAD_TO_DEG else Double.NaN
 		}
+	}
+
+	// A stored destination represents past motion evidence, never a drift rate.
+	private val carryGoal = DoubleArray(7)
+	private val carryQuality = DoubleArray(7)
+	private val carrySign = DoubleArray(7)
+	private val carryVariance = DoubleArray(7)
+	private val carryNs = LongArray(7)
+	private val seenFast = LongArray(7)
+	private val seenBg = LongArray(7) { -1L }
+	private val firstObservation = DoubleArray(7) { Double.NaN }
+	private val firstSign = DoubleArray(7)
+	private var awaitingConfirmation = 0
+
+	// Right after a reset a background window can contain only a short
+	// segment in the new gauge. Keep standing control as-is, but require
+	// corroboration before carrying that acquisition into a future hold.
+	private fun confirmedForHold(
+		k: Int,
+		before: Double,
+		bgAngle: Double,
+		newObserved: Boolean,
+		fullAgreement: Boolean,
+	): Boolean {
+		val bit = 1 shl k
+		if (awaitingConfirmation and bit == 0) return true
+		if (!fullAgreement) {
+			if (!newObserved) return false
+			val prior = firstObservation[k]
+			val priorSign = firstSign[k]
+			val step = wrapDeg(bgAngle - before)
+			val sign = if (step > 0.0) {
+				1.0
+			} else if (step < 0.0) {
+				-1.0
+			} else {
+				0.0
+			}
+			firstObservation[k] = bgAngle
+			firstSign[k] = sign
+			if (priorSign == 0.0 ||
+				!prior.isFinite() ||
+				!(priorSign * step > 0.0) ||
+				!(abs(wrapDeg(bgAngle - prior)) < 10.0)
+			) {
+				return false
+			}
+		}
+		firstObservation[k] = Double.NaN
+		firstSign[k] = 0.0
+		awaitingConfirmation = awaitingConfirmation and bit.inv()
+		return true
+	}
+
+	private fun expireStandingGoals(nowNs: Long, enteringSeat: Boolean = false) {
+		for (k in 0..6) {
+			if (carrySign[k] == 0.0) continue
+			val expired = nowNs - carryNs[k] > 20_000_000_000L
+			// Transfer only an unfinished correction. Once admitted, the normal
+			// servo may finish the whole distance without a second deadband.
+			val settled = enteringSeat && abs(wrapDeg(carryGoal[k] - applied[k])) <= DISPLAY_SETTLED_DEG
+			if (expired || settled) carrySign[k] = 0.0
+		}
+	}
+
+	private fun agedGoalVariance(k: Int, nowNs: Long): Double = carryVariance[k] + CONTROL_NOISE_SQ * max(0.0, (nowNs - carryNs[k]) * 1e-9)
+
+	// Keep one absolute destination. Eligible fast and background events can
+	// share samples, so use covariance intersection and include disagreement.
+	private fun rememberGoal(k: Int, before: Double, r: BackgroundReferenceResult?, obs: Result?, now: Double) {
+		if (k == 1 && !hasWaist) return
+		val moved = wrapDeg(applied[k] - before)
+		val command = wrapDeg(target[k] - before)
+		if (!fresh[k] || !command.isFinite() || (k == 2 && isSidewaysGaze())) {
+			carrySign[k] = 0.0
+			return
+		}
+		val bit = 1 shl k
+		val fastOk = obs != null && anchorMask[k] && obs.stable && obs.motion && obs.gain[k] > 0.0
+		val bgOk = r != null &&
+			fusionMask and bit != 0 &&
+			r.obsState[k] != OBS_UNOBSERVABLE &&
+			r.sigmaBgDeg[k] in 0.0..12.0 &&
+			strapWeight[k] >= 1.0
+		val takeFast = bgOk && fastOk && obs.sampleNs > seenFast[k]
+		val takeBg = bgOk && r.solveSeq > seenBg[k]
+		if (takeFast || takeBg) {
+			if (takeFast) seenFast[k] = obs.sampleNs
+			if (takeBg) seenBg[k] = r.solveSeq
+			val live = if (fastOk) wrapDeg(obs.angle[k] - before) else 0.0
+			val bgAngle = wrapDeg(r.psiBgDeg[k] - compensation[k] * RAD_TO_DEG)
+			val slow = wrapDeg(bgAngle - before)
+			val together = fastOk && live * slow > 0.0 && live * command > 0.0
+			val sigma = r.sigmaBgDeg[k]
+			val trustedAlone = r.obsState[k] == OBS_OBSERVED ||
+				(k == 1 && r.obsState[k] == OBS_BRIDGED && sigma <= 6.0)
+			val trust = when {
+				together -> obs.gain[k] * ramp(10.0, 4.0, abs(wrapDeg(live - slow)))
+				!fastOk && trustedAlone -> ramp(6.0, 2.5, sigma)
+				else -> 0.0
+			}
+			val variance = sq(sigma) + CONTROL_NOISE_SQ * max(0.0, now - r.tPubSec)
+			val goal = if (together && abs(command) > abs(slow)) bgAngle else target[k]
+			val eligibleGoal = variance > 0.0 && variance.isFinite() && trust > 0.0 && wrapDeg(goal - before) * slow > 0.0
+			if (eligibleGoal &&
+				confirmedForHold(
+					k,
+					before,
+					bgAngle,
+					takeBg && r.obsState[k] == OBS_OBSERVED,
+					together && obs.info[k] >= MIN_EDGE_INFO,
+				)
+			) {
+				val prior = agedGoalVariance(k, lastNs)
+				val old = carrySign[k] != 0.0 && prior < 144.0
+				val weight = if (together) 0.75 else 0.5
+				val g = if (old) weight * prior / (weight * prior + (1.0 - weight) * variance) else 1.0
+				val delta = wrapDeg(goal - carryGoal[k])
+				val dest = if (old) wrapDeg(carryGoal[k] + g * delta) else goal
+				val step = wrapDeg(dest - before)
+				if (command * step <= 0.0 || (abs(before) > 0.5 && before * step < 0.0)) {
+					carrySign[k] = 0.0
+				} else {
+					carrySign[k] = if (step > 0.0) 1.0 else -1.0
+					carryGoal[k] = dest
+					carryQuality[k] = trust
+					carryVariance[k] = if (old) g * variance / weight + g * (1.0 - g) * sq(delta) else variance
+					carryNs[k] = lastNs
+				}
+			} else if (fastOk && live * slow < 0.0) {
+				carrySign[k] = 0.0
+				if (takeBg && awaitingConfirmation and bit != 0) {
+					firstObservation[k] = Double.NaN
+					firstSign[k] = 0.0
+				}
+			}
+		}
+		val direction = carrySign[k]
+		if (direction == 0.0) return
+		val reversed = direction * moved < 0.0 || direction * wrapDeg(carryGoal[k] - before) <= 0.0
+		if (reversed || (abs(before) > 0.5 && direction * before < 0.0)) carrySign[k] = 0.0
+	}
+
+	// Offer a finite step only when quiet drift makes no request. The usual
+	// one-way torso fence runs before these steps are applied.
+	private fun finishGoals(nowNs: Long, holdMask: Int, dtS: Double): Int {
+		var mask = 0
+		for (k in 0..6) {
+			val direction = carrySign[k]
+			val bit = 1 shl k
+			if (direction == 0.0 || holdMask and bit == 0) continue
+			val residual = wrapDeg(carryGoal[k] - applied[k])
+			val remaining = direction * residual
+			val sigma = sqrt(agedGoalVariance(k, nowNs))
+			val safe = if (k <= 2) remaining else remaining - 1.25 * sigma
+			// Check direction again against the actual display after any intervening moves.
+			val unwinding = abs(applied[k]) > 0.5 && applied[k] * residual < 0.0
+			if (!(safe > 0.0 && sigma < 12.0 && fresh[k]) || unwinding || s2ProposedStep[k] != 0.0) {
+				carrySign[k] = 0.0
+				continue
+			}
+			val quality = carryQuality[k] * ramp(12.0, 4.0, sigma)
+			val distance = min(CARRY_MAX_SLEW_DEG_PER_S, IkDefaults.MHE_GAIN * safe) * quality * dtS
+			s2ProposedStep[k] = direction * min(safe, distance)
+			mask = mask or bit
+		}
+		return mask
 	}
 
 	private val fast = Svf4FastObserver()
@@ -425,7 +596,9 @@ class HeadingActuator @JvmOverloads constructor(
 
 	// Reset commands separately from angles. A mount-only change never trains
 	// the online state from the displayed one.
-	private fun forgetCommands(retainAcquisition: Boolean = false) {
+	private fun forgetCommands(retainAcquisition: Boolean = false, enteringSeat: Boolean = false) {
+		// Forget pending angles, but never make a spent observation fresh again.
+		if (!enteringSeat) carrySign.fill(0.0)
 		observation = null
 		displayFastMask = 0
 		anchorMask.fill(false)
@@ -560,6 +733,9 @@ class HeadingActuator @JvmOverloads constructor(
 	}
 
 	private fun reset(clearYaw: Boolean, fixed: Boolean, resetChipClock: Boolean = true) {
+		firstObservation.fill(Double.NaN)
+		firstSign.fill(0.0)
+		awaitingConfirmation = if (currentRc == 0) 0 else 0x7f
 		if (clearYaw) {
 			applied.fill(0.0)
 			online.fill(0.0)
@@ -724,8 +900,23 @@ class HeadingActuator @JvmOverloads constructor(
 			(up[0] < 0.78 || up[2] < 0.78 || (fresh[3] && fresh[4] && max(up[3], up[4]) < 0.65))
 		tiltDuration = if (tilted) tiltDuration + dt else 0.0
 		val predict = if (roomLive) fast.seated else tiltDuration >= 2.0
-		if (inSeat != predict) forgetCommands(retainAcquisition = true)
+		if (inSeat != predict) {
+			if (predict) expireStandingGoals(now, enteringSeat = true)
+			// A missing torso tracker can itself lower upright confidence.
+			// Require a valid transition, without coupling slots once seated.
+			val handoff = predict && roomLive && fresh[0] && fresh[2]
+			forgetCommands(retainAcquisition = true, enteringSeat = handoff)
+		}
 		inSeat = predict
+		// Seated ticks return before the standing glance timers are refreshed.
+		// Test this tick's projected head/chest pair against both online and
+		// displayed chest references, and retire the goal so looking back cannot resume it.
+		if (inSeat &&
+			carrySign[2] != 0.0 &&
+			(!roomLive || !fresh[2] || glance(0.0, online[2], dt) > 0.0 || glance(0.0, applied[2], dt) > 0.0)
+		) {
+			carrySign[2] = 0.0
+		}
 		val lyingNow = BackgroundReferenceEstimator.lyingArmsEnabled && predict && fresh[2] && up[2].isFinite() && up[2] < 0.45
 		val suppressArms = if (lyingNow) lyingArmBgOwnerMask and lyingArmPressedMask.inv() else 0
 		seated.stepTick(
@@ -930,11 +1121,14 @@ class HeadingActuator @JvmOverloads constructor(
 		for (k in 0..6) {
 			val bit = 1 shl k
 			val valid = result.accepted[k] && roomMask and bit != 0
-			onlineTarget[k] = if (valid) proposal(result, k, online[k]) else online[k]
+			// A partial fit may supply a missing display correction, never an
+			// independent fusion anchor or an update to the causal prior.
+			val full = valid && result.partialTorsoMask and bit == 0
+			onlineTarget[k] = if (full) proposal(result, k, online[k]) else online[k]
 			if (valid) {
 				fastTarget[k] = proposal(result, k, applied[k], display = true)
 				displayFastMask = displayFastMask or bit
-				anchorMask[k] = true
+				anchorMask[k] = full
 			}
 		}
 	}
@@ -1327,6 +1521,8 @@ class HeadingActuator @JvmOverloads constructor(
 			chestYaw.isFinite()
 		val credible = rChestValid && abs(wrapDeg(chestYaw - chestReference(observation))) <= 35.0
 		displayGlance = if (credible) glance(displayGlance, chestYaw, dtS) else onlineGlance
+		// A glance can block the command loop, including rememberGoal itself.
+		if (onlineGlance > 0.0 || displayGlance > 0.0) carrySign[2] = 0.0
 		val pose = upright && !fast.seated
 		val obs = observation
 		// A short walk can resume an existing, qualified historical
@@ -1339,6 +1535,7 @@ class HeadingActuator @JvmOverloads constructor(
 		for (k in 0..6) {
 			val bit = 1 shl k
 			if (allowed and bit == 0) continue
+			val before = applied[k]
 			if (fusionMask and bit != 0 && r != null) {
 				backgroundStep(r, k, dtS, gain)
 				activeControlMask = activeControlMask or bit
@@ -1351,7 +1548,9 @@ class HeadingActuator @JvmOverloads constructor(
 				applied[k] = fastStep(applied[k], target[k], boost, dtS)
 				activeControlMask = activeControlMask or bit
 			}
+			if (activeControlMask and bit != 0) rememberGoal(k, before, r, obs, nowSec)
 		}
+		expireStandingGoals(lastNs)
 		var used = fusionMask != 0
 		syncArmEpochs()
 		val shoulderReady = credible && abs(wrapDeg(chestYaw - applied[2])) <= 35.0
@@ -1553,7 +1752,7 @@ class HeadingActuator @JvmOverloads constructor(
 		var correcting = false
 		for (k in 0..8) {
 			maximum = max(maximum, abs(applied[k]))
-			if (abs(wrapDeg(target[k] - applied[k])) > 0.5) correcting = true
+			if (abs(wrapDeg(target[k] - applied[k])) > DISPLAY_SETTLED_DEG) correcting = true
 		}
 		val state = when {
 			!enabled -> "OFF"
@@ -1574,6 +1773,7 @@ class HeadingActuator @JvmOverloads constructor(
 	// --- Clean Single-Path HOLD Drift Accounting (zero online[] pollution) ---
 
 	private fun resetStage2HoldAll() {
+		carrySign.fill(0.0)
 		holdDriftDeliveredDeg.fill(0.0)
 		s2HoldWasActive.fill(false)
 		seated.resetStage2HoldAllSlots()
@@ -1581,7 +1781,6 @@ class HeadingActuator @JvmOverloads constructor(
 
 	private fun stepStage2HoldDrift(
 		dtS: Double,
-		@Suppress("UNUSED_PARAMETER")
 		nowNs: Long,
 		activeControlMask: Int,
 		suppressArmMask: Int,
@@ -1626,6 +1825,8 @@ class HeadingActuator @JvmOverloads constructor(
 			outRateDpm9 = s2RateOut,
 		)
 
+		val carry = if (inSeat && allowApply && !stabilizing && !offHead) finishGoals(nowNs, holdMask, dtS) else 0
+
 		// Apply one-way torso safety fence BEFORE committing any step; never accumulate HOLD steps into online[]!
 		if (seated.torsoSafetyFenceEnabled && hasWaist && fresh[0] && fresh[1] && fresh[2]) {
 			var fenceOk = true
@@ -1651,7 +1852,12 @@ class HeadingActuator @JvmOverloads constructor(
 			if (s.isFinite() && s != 0.0) {
 				applied[k] = wrapDeg(applied[k] + s)
 				target[k] = applied[k]
-				holdDriftDeliveredDeg[k] += s
+				// A previously measured angle is not an observation of quiet drift.
+				if (carry and (1 shl k) != 0) {
+					s2ProposedStep[k] = 0.0
+				} else {
+					holdDriftDeliveredDeg[k] += s
+				}
 				anyMoved = true
 			} else {
 				s2ProposedStep[k] = 0.0
@@ -1660,7 +1866,7 @@ class HeadingActuator @JvmOverloads constructor(
 		if (!hasWaist) {
 			s2ProposedStep[1] = s2ProposedStep[0]
 			s2RateOut[1] = s2RateOut[0]
-			if (s2ProposedStep[0] != 0.0) {
+			if (s2ProposedStep[0] != 0.0 || carry and 1 != 0) {
 				applied[1] = applied[0]
 				target[1] = applied[0]
 				holdDriftDeliveredDeg[1] = holdDriftDeliveredDeg[0]

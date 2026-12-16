@@ -102,6 +102,7 @@ internal class Svf4FastObserver {
 		val angle = DoubleArray(9)
 		val info = DoubleArray(9)
 		val accepted = BooleanArray(9)
+		var partialTorsoMask = 0
 		val gain = DoubleArray(7)
 		val unwind = DoubleArray(7)
 		val boost = DoubleArray(7)
@@ -456,6 +457,7 @@ internal class Svf4FastObserver {
 	private val compensation = DoubleArray(7)
 	private val fit = BodyHeading()
 	private val rawInfo = DoubleArray(9)
+	private val effInfo = DoubleArray(9)
 	private val pathInfo = DoubleArray(7)
 	private val correlation = DoubleArray(9)
 	private val active = IntArray(WINDOW)
@@ -675,6 +677,7 @@ internal class Svf4FastObserver {
 		measureNeck(false)
 		measureNeck(true)
 		rawInfo.fill(0.0)
+		effInfo.fill(0.0)
 		correlation.fill(Double.NaN)
 		fit.weight.fill(0.0)
 		fit.info.fill(0.0)
@@ -700,16 +703,34 @@ internal class Svf4FastObserver {
 		for (e in edges) {
 			val info = rawInfo[e]
 			val r = correlation[e]
-			if (!r.isFinite() || info < MIN_EDGE_INFO || !info.isFinite() || r < 0.70) continue
+			if (!r.isFinite() || !info.isFinite() || r < 0.70) continue
+			val eff = if (info < MIN_EDGE_INFO) {
+				if ((e != 0 && e != 1 && e != 8) || info <= MIN_TORSO_INFO) continue
+				// Use correlation to reduce the amount of partial support above the
+				// existing torso knee. Calibration has already read the raw score.
+				val coherence = ramp(0.88, 0.94, r)
+				if (coherence <= 0.0) continue
+				MIN_TORSO_INFO + (info - MIN_TORSO_INFO) * coherence
+			} else {
+				info
+			}
 			val calibrated = ref.support[e] >= MIN_EDGE_INFO
 			if (ref.locked && !calibrated && canCalibrate(ref)) continue
-			val baseline = if (calibrated) ref.support[e] else info
+			effInfo[e] = eff
+			val baseline = if (calibrated) ref.support[e] else eff
 			fit.delta[e] = wrapRad(fit.delta[e] - ref.relative[e])
-			fit.info[e] = 2.0 * info * baseline / (info + baseline)
+			fit.info[e] = 2.0 * eff * baseline / (eff + baseline)
 			val agreement = (min(r, 0.999) - 0.5) * 2.0
 			fit.weight[e] = (fit.info[e] / 500.0).coerceIn(0.10, 3.0) * agreement * agreement
 		}
 
+		// A partial edge may connect a missing node. Never let it close a
+		// loop against a stronger route or give a parallel support bonus.
+		if (fit.weight[0] > 0.0 && fit.weight[1] > 0.0 && fit.weight[8] > 0.0) {
+			val weaker = if (effInfo[0] <= effInfo[1]) 0 else 1
+			val weakest = if (effInfo[weaker] <= effInfo[8]) weaker else 8
+			if (effInfo[weakest] < MIN_EDGE_INFO) fit.weight[weakest] = 0.0
+		}
 		val scale = 6.0 * DEG_TO_RAD
 		val connected = fit.solve(roomYaw, roomInfo, scale)
 		val direct = edgeInfo(8)
@@ -742,6 +763,7 @@ internal class Svf4FastObserver {
 				2 -> roomInfo
 				else -> min(pathInfo[parent[k - 1]], edgeInfo(k - 1))
 			}
+			if (k >= 3 && local < MIN_EDGE_INFO) continue
 			pathInfo[k] = local
 			val info = min(roomInfo, local)
 			out.info[k] = info
@@ -750,6 +772,7 @@ internal class Svf4FastObserver {
 			if (gain <= 0.0) continue
 			out.gain[k] = gain
 			out.accepted[k] = true
+			if (k < 2 && local < MIN_EDGE_INFO) out.partialTorsoMask = out.partialTorsoMask or (1 shl k)
 			val quality = when (k) {
 				0 -> hipR
 				1 -> max(agreement(1), min(agreement(0), agreement(8)))
@@ -769,7 +792,7 @@ internal class Svf4FastObserver {
 		}
 	}
 
-	private fun edgeInfo(e: Int) = if (fit.weight[e] > 0.0) rawInfo[e] else 0.0
+	private fun edgeInfo(e: Int) = if (fit.weight[e] > 0.0) effInfo[e] else 0.0
 
 	private fun agreement(e: Int) = if (fit.weight[e] > 0.0) correlation[e] else 0.0
 }
