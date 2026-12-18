@@ -391,6 +391,10 @@ class HeadingActuator @JvmOverloads constructor(
 		var lyingPressLatch = false
 		var acceleration = 0.0
 		var epoch = 0L
+		var targetDeg = 0.0
+		var sigmaDeg = 90.0
+		var pubSec = Double.NEGATIVE_INFINITY
+		var chestIndependent = false
 		private var sequence = -1L
 		private var active = false
 		private var lyingSequence = -1L
@@ -404,6 +408,10 @@ class HeadingActuator @JvmOverloads constructor(
 				lyingPressEndSec = Double.NEGATIVE_INFINITY
 			}
 			lyingPressLatch = false
+			targetDeg = 0.0
+			sigmaDeg = 90.0
+			pubSec = Double.NEGATIVE_INFINITY
+			chestIndependent = false
 			sequence = -1L
 			active = false
 			lyingSequence = -1L
@@ -412,6 +420,7 @@ class HeadingActuator @JvmOverloads constructor(
 
 		fun retire(seq: Long) {
 			active = false
+			chestIndependent = false
 			if (seq > 0L) sequence = seq
 		}
 
@@ -431,9 +440,29 @@ class HeadingActuator @JvmOverloads constructor(
 			lyingPressLatch = false
 		}
 
+		private fun isUnvetoedQuietContinuation(side: Int, r: BackgroundReferenceResult): Boolean {
+			val bit = 1 shl side
+			return active &&
+				chestIndependent &&
+				(r.armCtrlActiveMask and bit) == 0 &&
+				(r.armGuardHeldMask and bit) == 0 &&
+				r.obsState[7 + side] == OBS_UNOBSERVABLE &&
+				pubSec.isFinite() &&
+				sigmaDeg in 0.0..15.0 &&
+				targetDeg.isFinite() &&
+				evidence.isFinite()
+		}
+
+		fun canContinueChestIndependent(side: Int, r: BackgroundReferenceResult): Boolean {
+			if (!active || !chestIndependent) return false
+			if (sequence == r.solveSeq) return true
+			return isUnvetoedQuietContinuation(side, r)
+		}
+
 		fun accepts(side: Int, r: BackgroundReferenceResult?, now: Double): Boolean {
 			if (r == null) {
 				active = false
+				chestIndependent = false
 				return false
 			}
 			if (sequence == r.solveSeq) return active
@@ -441,6 +470,7 @@ class HeadingActuator @JvmOverloads constructor(
 			val k = 7 + side
 			val source = r.armEvidenceSec[side]
 			val precision = r.armDiagPrec[side]
+			val evidenceFreshOrContinuing = source > evidence || (active && source == evidence)
 			val structurallyValid = r.armCtrlActiveMask and bit != 0 &&
 				r.armGuardHeldMask and bit == 0 &&
 				(r.obsState[k] == OBS_OBSERVED || r.obsState[k] == OBS_BRIDGED) &&
@@ -451,15 +481,28 @@ class HeadingActuator @JvmOverloads constructor(
 				r.sigmaBgDeg[k] <= 15.0 &&
 				source.isFinite() &&
 				source >= 0.0 &&
-				source > evidence &&
+				evidenceFreshOrContinuing &&
 				source <= r.windowEndTSec
 			if (structurallyValid && source > now) {
 				active = false
+				chestIndependent = false
 				return false
+			}
+			if (!structurallyValid && isUnvetoedQuietContinuation(side, r)) {
+				sequence = r.solveSeq
+				return true
 			}
 			sequence = r.solveSeq
 			active = structurallyValid
-			if (active) evidence = source
+			if (active) {
+				if (source > evidence) evidence = source
+				targetDeg = r.psiBgDeg[k]
+				sigmaDeg = r.sigmaBgDeg[k]
+				pubSec = r.tPubSec
+				chestIndependent = (r.armChestIndependentMask and bit) != 0
+			} else {
+				chestIndependent = false
+			}
 			return active
 		}
 
@@ -1362,7 +1405,15 @@ class HeadingActuator @JvmOverloads constructor(
 		// No optical confidence is gained from acceleration.
 		val swing = ramp(0.20, 0.37, arm.acceleration)
 		val activeRate = persistence * (MAX_SLEW_DEG_PER_S + 3.0 * swing * sq(z) / (1.0 + sq(z)))
-		val limit = max(MAX_SLEW_DEG_PER_S * speed, activeRate)
+		val baseLimit = max(MAX_SLEW_DEG_PER_S * speed, activeRate)
+		// Smooth steady-state drift-rate limiting once acquired so settled wobble
+		// stays <= 1.8 deg/s for z <= 2.5 while cold acquisition and high-z errors lock promptly.
+		val settledCap = 1.8
+		val limit = if (arm.acquired && baseLimit > settledCap) {
+			settledCap + ramp(2.5, 4.0, z) * (baseLimit - settledCap)
+		} else {
+			baseLimit
+		}
 		val gain = 1.0 - exp(-dt * max(1.0, speed) / 2.0)
 		if (markAcquired) arm.acquired = true
 		target[k] = angle
@@ -1370,9 +1421,9 @@ class HeadingActuator @JvmOverloads constructor(
 		return applied[k] != current
 	}
 
-	private fun advanceArm(side: Int, r: BackgroundReferenceResult, now: Double, dt: Double): Boolean {
-		val k = 7 + side
-		return advanceArmAngle(side, r.psiBgDeg[k], r.sigmaBgDeg[k], now - r.tPubSec, now - arms[side].evidence, dt, markAcquired = true)
+	private fun advanceArm(side: Int, now: Double, dt: Double): Boolean {
+		val arm = arms[side]
+		return advanceArmAngle(side, arm.targetDeg, arm.sigmaDeg, now - arm.pubSec, now - arm.evidence, dt, markAcquired = true)
 	}
 
 	private fun eligibleLying(r: LyingArmResult?, now: Double): Boolean {
@@ -1564,18 +1615,25 @@ class HeadingActuator @JvmOverloads constructor(
 			// A later withdrawal retires the command even during a glance.
 			val arm = arms[side]
 			val sideResult = if (r != null && (bg == null || r.armEpoch[side] == arm.epoch)) r else null
-			if (shoulderRetired) {
-				arm.retire(sideResult?.solveSeq ?: 0L)
-				continue
+			val bit = 1 shl side
+			val chestIndependent = sideResult != null &&
+				(
+					(sideResult.armChestIndependentMask and bit) != 0 ||
+						arm.canContinueChestIndependent(side, sideResult)
+					)
+			if (!chestIndependent) {
+				if (shoulderRetired) {
+					arm.retire(sideResult?.solveSeq ?: 0L)
+					continue
+				}
+				if (!shoulderReady) continue
 			}
-			if (!shoulderReady) continue
 			if (!arm.accepts(side, sideResult, nowSec) || sideResult == null) continue
 			val required = 4 or (128 shl side)
 			if (!pose || displayGlance > 0.0 || usableMask and required != required || !(motion || arm.acceleration >= 0.20)) continue
-			val k = 7 + side
-			if (armWithinControlUncertainty(sideResult.sigmaBgDeg[k], nowSec - sideResult.tPubSec, nowSec - arm.evidence)) {
+			if (armWithinControlUncertainty(arm.sigmaDeg, nowSec - arm.pubSec, nowSec - arm.evidence)) {
 				activeControlMask = activeControlMask or (128 shl side)
-				if (advanceArm(side, sideResult, nowSec, dtS)) used = true
+				if (advanceArm(side, nowSec, dtS)) used = true
 			}
 		}
 		if (seatedEnabled && seated.enabled && lastChipDtS > 0.0) {

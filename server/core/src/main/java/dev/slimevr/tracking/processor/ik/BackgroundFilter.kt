@@ -20,8 +20,8 @@ internal const val FILTER_SIZE = MAX_FRAMES + 2 * PAD
  */
 internal class BackgroundFilter(val w: BgWindow) {
 	val x = w.signal
-	private val c = DoubleArray(FILTER_SIZE)
-	private val d = DoubleArray(FILTER_SIZE)
+	val c = DoubleArray(FILTER_SIZE)
+	val d = DoubleArray(FILTER_SIZE)
 	private val bandSamples = w.samples
 	val payloadBytes get() = c.payloadBytes + d.payloadBytes
 	var first = 0
@@ -65,6 +65,16 @@ internal class BackgroundFilter(val w: BgWindow) {
 		return c
 	}
 
+	fun borrowC(): DoubleArray {
+		invalidateCoefficients()
+		return c
+	}
+
+	fun borrowD(): DoubleArray {
+		invalidateCoefficients()
+		return d
+	}
+
 	fun select(lo: Int, hi: Int, dt: Double) {
 		if (first == lo && end == hi && period == dt) return
 		invalidateCoefficients()
@@ -104,7 +114,8 @@ internal class BackgroundFilter(val w: BgWindow) {
 		critical = crit
 		val omega = 2 * PI * frequency
 		val rate = if (crit) omega else omega * DspFilters.ZETA_BUTTER2
-		pad = (3.0 / (omega * period)).roundToInt().coerceIn(4, min(PAD, end - first - 1))
+		val maxPad = min(PAD, end - first - 1)
+		pad = (3.0 / (omega * period)).roundToInt().coerceIn(min(4, maxPad), maxPad)
 		// Exact equality only. Preserve every irregular interval and the reflected ends.
 		var previousDt = 0.0
 		var decay = 0.0
@@ -142,10 +153,45 @@ internal class BackgroundFilter(val w: BgWindow) {
 		DspFilters.sweepDamped(x, c, d, last + pad, PAD - pad, multiplier) { w.check() }
 	}
 
-	fun svf() {
-		coefficients(SVF_HZ, true)
+	fun svf(hz: Double = SVF_HZ) {
+		coefficients(hz, true)
 		both()
 		both()
+	}
+
+	inline fun svfSegment(
+		from: Int,
+		to: Int,
+		dt: Double,
+		hz: Double = SVF_HZ,
+		read: (Int) -> Double,
+		write: (Int, Double) -> Unit,
+	): Boolean {
+		if (to - from < 5) return false
+		select(from, to, dt)
+		load(read)
+		svf(hz)
+		emit(write)
+		return true
+	}
+
+	inline fun svfSegmentD2(
+		from: Int,
+		to: Int,
+		dt: Double,
+		hz: Double = SVF_HZ,
+		read: (Int) -> Double,
+		write: (Int, Double) -> Unit,
+	): Boolean {
+		if (to - from < 5) return false
+		select(from, to, dt)
+		load(read)
+		svf(hz)
+		for (i in first until end) {
+			if (i and 255 == 0) w.check()
+			write(i, acceleration(i))
+		}
+		return true
 	}
 
 	fun butter(frequency: Double) {

@@ -49,6 +49,18 @@ internal class ArmPrior {
 	var lyingEvidence = Double.NEGATIVE_INFINITY
 	var retiredSeq = 0L
 	var gauge = -1
+	var v2GripX = 0.0
+	var v2GripY = 0.0
+	var v2GripZ = 0.0
+	var v2GripDist = 0.0
+	var v2GripCount = 0
+	var v2HingeRad = Double.NaN
+	var v2HingeCos = 0.0
+	var v2HingeSin = 0.0
+	var v2HingeCount = 0
+	var v2InwNeutralDeg = 28.0
+	var v2InwSum = 0.0
+	var v2InwCount = 0
 
 	val payloadBytes get() = distance.mass.payloadBytes + combined.mass.payloadBytes + gripLoss.payloadBytes
 
@@ -64,6 +76,18 @@ internal class ArmPrior {
 		lastEvidence = Double.NEGATIVE_INFINITY
 		lyingEvidence = Double.NEGATIVE_INFINITY
 		gauge = -1
+		v2GripX = 0.0
+		v2GripY = 0.0
+		v2GripZ = 0.0
+		v2GripDist = 0.0
+		v2GripCount = 0
+		v2HingeRad = Double.NaN
+		v2HingeCos = 0.0
+		v2HingeSin = 0.0
+		v2HingeCount = 0
+		v2InwNeutralDeg = 28.0
+		v2InwSum = 0.0
+		v2InwCount = 0
 	}
 
 	fun copyFrom(src: ArmPrior) {
@@ -79,6 +103,18 @@ internal class ArmPrior {
 		lyingEvidence = src.lyingEvidence
 		retiredSeq = src.retiredSeq
 		gauge = src.gauge
+		v2GripX = src.v2GripX
+		v2GripY = src.v2GripY
+		v2GripZ = src.v2GripZ
+		v2GripDist = src.v2GripDist
+		v2GripCount = src.v2GripCount
+		v2HingeRad = src.v2HingeRad
+		v2HingeCos = src.v2HingeCos
+		v2HingeSin = src.v2HingeSin
+		v2HingeCount = src.v2HingeCount
+		v2InwNeutralDeg = src.v2InwNeutralDeg
+		v2InwSum = src.v2InwSum
+		v2InwCount = src.v2InwCount
 	}
 }
 
@@ -125,7 +161,7 @@ internal class ArmBin {
 internal class ArmHeading(private val w: BgWindow) {
 	// One contiguous row per bin. Neither body inference nor filtering runs while these scores are live.
 	val scores = w.signal
-	private val forward = Array(BINS) { DoubleArray(CELLS) }
+	private val forward get() = w.filter.c
 	private val kernel = DoubleArray(CELLS)
 	private val slip = DoubleArray(CELLS)
 	private val beta = DoubleArray(CELLS)
@@ -133,52 +169,54 @@ internal class ArmHeading(private val w: BgWindow) {
 	private val reset = DoubleArray(CELLS) { exp(-0.5 * sq((it - 90) * 2.0 / 35.0)) }
 
 	val payloadBytes
-		get() = forward.sumOf { it.payloadBytes } +
-			kernel.payloadBytes +
+		get() = kernel.payloadBytes +
 			slip.payloadBytes +
 			beta.payloadBytes +
 			observation.payloadBytes +
 			reset.payloadBytes
 
 	fun infer(bins: Array<ArmBin>, size: Int, side: Int, prior: ArmDistribution?, outgoing: ArmDistribution) {
+		w.filter.invalidateCoefficients()
+		val fwd = forward
 		val initial = w.span[bins[0].span]
 		var exiting = -1
 		for (m in 0 until size) {
 			w.check()
 			val x = bins[m]
-			val out = forward[m]
+			val outOff = ARM_FORWARD_OFFSET + m * CELLS
 			if (m == 0) {
 				when {
 					prior != null -> {
 						val dt = x.time - prior.time
-						if (dt <= 0.1) prior.mass.copyInto(out) else predict(prior.mass, out, dt)
+						if (dt <= 0.1) prior.mass.copyInto(fwd, outOff, 0, CELLS) else predict(prior.mass, 0, fwd, outOff, dt)
 					}
 
-					initial.anchor -> reset.copyInto(out)
+					initial.anchor -> reset.copyInto(fwd, outOff, 0, CELLS)
 
-					else -> out.fill(1.0 / CELLS)
+					else -> fwd.fill(1.0 / CELLS, outOff, outOff + CELLS)
 				}
 			} else {
 				val prev = bins[m - 1]
 				val boundary = if (prev.span == x.span) null else w.span[x.span]
-				predict(forward[m - 1], out, x.time - prev.time, boundary, side)
-				if (boundary != null) for (k in 0 until CELLS) out[k] *= reset[k]
+				predict(fwd, ARM_FORWARD_OFFSET + (m - 1) * CELLS, fwd, outOff, x.time - prev.time, boundary, side)
+				if (boundary != null) for (k in 0 until CELLS) fwd[outOff + k] *= reset[k]
 			}
-			for (k in 0 until CELLS) out[k] *= exp(scores[m * CELLS + k])
-			normalize(out)
+			for (k in 0 until CELLS) fwd[outOff + k] *= exp(scores[m * CELLS + k])
+			normalize(fwd, outOff)
 			if (x.stop <= w.exit && x.source < w.exit) exiting = m
 		}
 		if (exiting >= 0) {
 			val x = bins[exiting]
-			forward[exiting].copyInto(outgoing.mass)
+			val exOff = ARM_FORWARD_OFFSET + exiting * CELLS
+			fwd.copyInto(outgoing.mass, 0, exOff, exOff + CELLS)
 			outgoing.time = x.time
 			outgoing.gauge = w.span[x.span].gauge
 			if (exiting + 1 < size && bins[exiting + 1].span != x.span) {
 				val after = w.span[bins[exiting + 1].span]
 				if (after.start <= w.exit) {
-					predict(forward[exiting], outgoing.mass, after.start - x.time, after, side)
+					predict(fwd, exOff, outgoing.mass, 0, after.start - x.time, after, side)
 					for (k in 0 until CELLS) outgoing.mass[k] *= reset[k]
-					normalize(outgoing.mass)
+					normalize(outgoing.mass, 0)
 					outgoing.time = after.start
 					outgoing.gauge = after.gauge
 				}
@@ -189,7 +227,7 @@ internal class ArmHeading(private val w: BgWindow) {
 		for (m in size - 1 downTo 0) {
 			w.check()
 			val x = bins[m]
-			summarize(x, forward[m])
+			summarize(x, fwd, ARM_FORWARD_OFFSET + m * CELLS)
 			if (m == 0) break
 			val prev = bins[m - 1]
 			val boundary = if (x.span == prev.span) null else w.span[x.span]
@@ -197,18 +235,18 @@ internal class ArmHeading(private val w: BgWindow) {
 				val anchor = if (boundary != null) reset[k] else 1.0
 				observation[k] = beta[k] * exp(scores[m * CELLS + k]) * anchor
 			}
-			normalize(observation)
-			predict(observation, beta, x.time - prev.time, boundary, side, reverse = true)
+			normalize(observation, 0)
+			predict(observation, 0, beta, 0, x.time - prev.time, boundary, side, reverse = true)
 		}
 	}
 
-	private fun summarize(bin: ArmBin, alpha: DoubleArray) {
+	private fun summarize(bin: ArmBin, alpha: DoubleArray, alphaOff: Int) {
 		var peak = 0
 		for (k in 0 until CELLS) {
-			observation[k] = alpha[k] * beta[k]
+			observation[k] = alpha[alphaOff + k] * beta[k]
 			if (observation[k] > observation[peak]) peak = k
 		}
-		normalize(observation)
+		normalize(observation, 0)
 		var total = 0.0
 		var c = 0.0
 		var s = 0.0
@@ -234,13 +272,15 @@ internal class ArmHeading(private val w: BgWindow) {
 
 	private fun predict(
 		src: DoubleArray,
+		srcOff: Int,
 		dst: DoubleArray,
+		dstOff: Int,
 		elapsed: Double,
 		boundary: Span? = null,
 		side: Int = 0,
 		reverse: Boolean = false,
 	) {
-		val variance = 0.30 * 0.30 * elapsed.coerceIn(0.1, 300.0)
+		val variance = 0.30 * 0.30 * elapsed.coerceIn(0.1, 3600.0)
 		val sigma = sqrt(variance + if (boundary != null) 0.25 else 0.0) * DEG_TO_RAD
 		if (boundary == null && sigma <= 2.5 * DEG_TO_RAD) {
 			val sd = max(sigma, ANGLE_STEP / 4.0)
@@ -251,8 +291,8 @@ internal class ArmHeading(private val w: BgWindow) {
 			}
 			for (k in 0 until CELLS) {
 				var value = 0.0
-				for (i in -3..3) value += kernel[i + 3] * src[(k - i + CELLS) % CELLS]
-				dst[k] = 0.9999 * value / sum + 0.0001 / CELLS
+				for (i in -3..3) value += kernel[i + 3] * src[srcOff + (k - i + CELLS) % CELLS]
+				dst[dstOff + k] = 0.9999 * value / sum + 0.0001 / CELLS
 			}
 			return
 		}
@@ -266,8 +306,8 @@ internal class ArmHeading(private val w: BgWindow) {
 		for (k in 0 until CELLS) {
 			if (k and 15 == 0) w.check()
 			var sum = 0.0
-			for (j in 0 until CELLS) sum += src[j] * kernel[(k - j + CELLS) % CELLS]
-			dst[k] = sum
+			for (j in 0 until CELLS) sum += src[srcOff + j] * kernel[(k - j + CELLS) % CELLS]
+			dst[dstOff + k] = sum
 		}
 	}
 
@@ -277,13 +317,13 @@ internal class ArmHeading(private val w: BgWindow) {
 			val d = wrapRad(k * ANGLE_STEP - shift)
 			out[k] = exp(scale * sq(d)) + exp(scale * sq(d + 2.0 * PI)) + exp(scale * sq(d - 2.0 * PI))
 		}
-		normalize(out)
+		normalize(out, 0)
 	}
 
-	private fun normalize(distribution: DoubleArray) {
+	private fun normalize(distribution: DoubleArray, off: Int) {
 		var sum = 0.0
-		for (v in distribution) sum += v
+		for (k in 0 until CELLS) sum += distribution[off + k]
 		if (!(sum > 0.0) || !sum.isFinite()) throw BgCancelled
-		for (k in distribution.indices) distribution[k] /= sum
+		for (k in 0 until CELLS) distribution[off + k] /= sum
 	}
 }

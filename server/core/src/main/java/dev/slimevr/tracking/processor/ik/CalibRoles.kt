@@ -33,6 +33,8 @@ internal data class CalibCommit(
 	val reassigned: Boolean,
 	val gamma: DoubleArray?,
 	val polarity: CalibPolarityHandoff? = null,
+	val armCalMask: Int = 0,
+	val armGripRayAndDist: DoubleArray? = null,
 )
 
 /** Role changes are a complete permutation, never a sequence of guessed pair swaps. */

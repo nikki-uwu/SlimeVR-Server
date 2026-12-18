@@ -297,6 +297,8 @@ internal object UnifiedCalibrationSolver {
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
 		val torsoYawTravelDeg: Double = 0.0,
+		val armCalMask: Int = 0,
+		val armGripRayAndDist: DoubleArray? = null,
 	) {
 		val accelPolarityOp: IntArray get() = accelPolarityO24Idx
 	}
@@ -635,6 +637,9 @@ internal object UnifiedCalibrationSolver {
 			(fixedBoneLengths || armGammaMin >= 0.25) &&
 			mapOut.armRmsCm <= 5.0 &&
 			mapOut.armBentElbowOk
+		val armCalMask = (if (armsSolved && mountConfident[SLOT_L_UA]) 1 else 0) or
+			(if (armsSolved && mountConfident[SLOT_R_UA]) 2 else 0)
+		val armGripRayAndDist = filterArmGripRayForMask(mapOut.armGripRayAndDist, armCalMask)
 		val zFloorRaw = abs(mapOut.rawFloorOffsetM) / max(mapOut.yFloorRawSigmaM, 1e-4)
 		val floorMismatch = abs(mapOut.rawFloorOffsetM) >= 0.05 && zFloorRaw >= 2.5
 		val predictedSlots = IntArray(kSlots) { -1 }
@@ -676,8 +681,28 @@ internal object UnifiedCalibrationSolver {
 			rawFloorOffsetM = mapOut.rawFloorOffsetM, rawSlotForCanonical = rawSlotForCanonical,
 			accelPolarityFaultMask = polMasks.faultMask, accelPolarityEvaluatedMask = polMasks.evaluatedMask,
 			torsoYawTravelDeg = torsoYawTravelDeg,
+			armCalMask = armCalMask, armGripRayAndDist = armGripRayAndDist,
 		)
 		return AssembledSolveOutput(solveRes, rSensorToBone, mountConfident)
+	}
+
+	private fun filterArmGripRayForMask(raw: DoubleArray?, armCalMask: Int): DoubleArray? {
+		if (raw == null || raw.size < 8 || armCalMask == 0) return null
+		val out = DoubleArray(8)
+		var any = false
+		for (side in 0..1) {
+			if ((armCalMask and (1 shl side)) == 0) continue
+			val base = side * 4
+			val d = raw[base + 3]
+			if (d.isFinite() && d > 0.20 && d < 0.55) {
+				out[base + 0] = raw[base + 0]
+				out[base + 1] = raw[base + 1]
+				out[base + 2] = raw[base + 2]
+				out[base + 3] = d
+				any = true
+			}
+		}
+		return if (any) out else null
 	}
 
 	private fun runRoleVerificationScoped(

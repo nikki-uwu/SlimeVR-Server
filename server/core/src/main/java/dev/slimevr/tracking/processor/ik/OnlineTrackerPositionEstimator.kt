@@ -856,6 +856,10 @@ class OnlineTrackerPositionEstimator(
 		return lockedMask
 	}
 
+	/** Returns the bitmask of measured upper-arm strap edges (`1 shl 6` = L_UA `E6`, `1 shl 7` = R_UA `E7`). */
+	fun getArmStrapMeasuredMask(): Int = (if (edgeWarmTrusted[6]) (1 shl 6) else 0) or
+		(if (edgeWarmTrusted[7]) (1 shl 7) else 0)
+
 	/** Returns and clears the bitmask of edges (`E0..E5`) re-anchored by M4a since the last consumption. */
 	fun consumePendingBgPriorReanchorMask(): Int {
 		val m = pendingBgPriorReanchorMask

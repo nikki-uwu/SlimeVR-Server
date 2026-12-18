@@ -8,6 +8,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * One producer (pose), one solver. Only a short snapshot and an epoch-checked pointer
@@ -247,6 +248,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 
 		@JvmField var armGuardHeldMask = 0
 
+		@JvmField var armChestIndependentMask = 0
+
 		@JvmField val armCtrlDeffM = FloatArray(2)
 
 		@JvmField val armCtrlSigmaDeg = FloatArray(2) { 90f }
@@ -307,6 +310,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			armDiagPrec.fill(0.0)
 			armCtrlActiveMask = 0
 			armGuardHeldMask = 0
+			armChestIndependentMask = 0
 			armCtrlDeffM.fill(0f)
 			armCtrlSigmaDeg.fill(90f)
 			armEvidenceSec.fill(Double.NEGATIVE_INFINITY)
@@ -384,6 +388,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	private val compensation = DoubleArray(7)
 	private val frozen = DoubleArray(54)
 	private var locked = 0
+	private var frozenArmMeasuredMask = 0
+	private var calibratedArmMask = 0
+	private val calibratedGripRayAndDist = DoubleArray(8)
+	private var calibratedGripValidMask = 0
 	private var sequence = 0L
 	private var dueNs = Long.MAX_VALUE
 	private var armSequence = 0L
@@ -421,7 +429,8 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 			empty.payloadBytes +
 			applied.payloadBytes +
 			compensation.payloadBytes +
-			frozen.payloadBytes
+			frozen.payloadBytes +
+			calibratedGripRayAndDist.payloadBytes
 	}
 
 	fun getSimTimeSec(nowNs: Long): Double {
@@ -457,10 +466,49 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		applied.fill(0.0)
 	}
 
+	/**
+	 * Snapshots online strap offsets (`54` doubles = 9 edges x 6) and lock masks.
+	 * [armMeasuredMask] uses OTPE edge bits (`1 shl 6` = L_UA `E6`, `1 shl 7` = R_UA `E7`).
+	 */
+	@JvmOverloads
 	@Synchronized
-	fun setFrozenOnlineStrapEstimates(uOnline54: DoubleArray, lockedMask: Int) {
+	fun setFrozenOnlineStrapEstimates(
+		uOnline54: DoubleArray,
+		lockedMask: Int,
+		armMeasuredMask: Int = 0,
+	) {
 		uOnline54.copyInto(frozen, endIndex = 54)
 		locked = lockedMask
+		frozenArmMeasuredMask = armMeasuredMask and 0xC0
+	}
+
+	/**
+	 * Records calibrated upper-arm context (`armCalMask`: bit 0 = L_UA, bit 1 = R_UA) and
+	 * optional controller grip ray + effective forearm distance `[L_cx, L_cy, L_cz, L_dEff, R_cx, R_cy, R_cz, R_dEff]`.
+	 */
+	@Synchronized
+	fun setCalibratedArmContext(armCalMask: Int, gripRayAndDist: DoubleArray?) {
+		calibratedArmMask = armCalMask and 3
+		calibratedGripValidMask = 0
+		calibratedGripRayAndDist.fill(0.0)
+		if (gripRayAndDist != null && gripRayAndDist.size >= 8) {
+			for (side in 0..1) {
+				val base = side * 4
+				val cx = gripRayAndDist[base]
+				val cy = gripRayAndDist[base + 1]
+				val cz = gripRayAndDist[base + 2]
+				val dEff = gripRayAndDist[base + 3]
+				if (!cx.isFinite() || !cy.isFinite() || !cz.isFinite() || !dEff.isFinite()) continue
+				if (dEff !in 0.20..0.55) continue
+				val norm = sqrt(cx * cx + cy * cy + cz * cz)
+				if (!norm.isFinite() || norm !in 0.9..1.1) continue
+				calibratedGripRayAndDist[base] = cx / norm
+				calibratedGripRayAndDist[base + 1] = cy / norm
+				calibratedGripRayAndDist[base + 2] = cz / norm
+				calibratedGripRayAndDist[base + 3] = dEff
+				calibratedGripValidMask = calibratedGripValidMask or (1 shl side)
+			}
+		}
 	}
 
 	@Synchronized
@@ -556,6 +604,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		val k = 7 + side
 		r.armCtrlActiveMask = r.armCtrlActiveMask and bit.inv()
 		r.armGuardHeldMask = r.armGuardHeldMask and bit.inv()
+		r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 		r.armDiagPrec[side] = 0.0
 		r.armCtrlDeffM[side] = 0f
 		r.armCtrlSigmaDeg[side] = 90f
@@ -580,8 +629,16 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (type != BgReset.YAW) {
 			mountEpoch++
 			locked = 0
+			frozenArmMeasuredMask = 0
 			arena?.prior?.clear()
 			setOmYawCompRad7(-1, null)
+		}
+		if (type == BgReset.FULL) {
+			calibratedArmMask = 0
+			calibratedGripValidMask = 0
+			calibratedGripRayAndDist.fill(0.0)
+		} else if ((type == BgReset.MOUNT_ONLY || type == BgReset.MOUNT) && !calibrated) {
+			calibratedArmMask = 0
 		}
 		clearAppliedArmState()
 		invalidate()
@@ -596,11 +653,15 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		if (mask and (4 or 128) != 0) {
 			armEpochLeft++
 			armMask = armMask and 1.inv()
+			frozenArmMeasuredMask = frozenArmMeasuredMask and (1 shl 6).inv()
 		}
 		if (mask and (4 or 256) != 0) {
 			armEpochRight++
 			armMask = armMask and 2.inv()
+			frozenArmMeasuredMask = frozenArmMeasuredMask and (1 shl 7).inv()
 		}
+		if (mask and 128 != 0) calibratedArmMask = calibratedArmMask and 1.inv()
+		if (mask and 256 != 0) calibratedArmMask = calibratedArmMask and 2.inv()
 		currentRc++
 		mountEpoch++
 		invalidate()
@@ -620,6 +681,7 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 	@Synchronized
 	fun onStrapColdReset() {
 		locked = 0
+		frozenArmMeasuredMask = 0
 		invalidate()
 		arena?.prior?.clear()
 		arena?.ring?.discard()
@@ -838,6 +900,10 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 		a.anchored = armMask
 		frozen.copyInto(a.frozen)
 		a.locked = locked
+		a.armCalMask = calibratedArmMask
+		a.armStrapMeasuredMask = frozenArmMeasuredMask
+		calibratedGripRayAndDist.copyInto(a.armGripRayAndDist)
+		a.armGripValidMask = calibratedGripValidMask
 		return a
 	}
 

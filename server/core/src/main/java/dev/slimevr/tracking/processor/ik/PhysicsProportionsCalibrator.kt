@@ -329,7 +329,15 @@ class PhysicsProportionsCalibrator {
 		lastPolarity = polarity
 		lastProposal = p.copy(solvedStrapWarmStart = warm, swapCandidates = emptyList(), swapDetected = false, swapCount = 0, defaultApplySwaps = false)
 		captureState = CaptureState.IDLE
-		return CalibCommit(mounted, swapped, m.solvedStrapGamma, polarity)
+		val commitArmCalMask = if (mounted) Mount.effectiveArmCalMask(m, swapped) else 0
+		return CalibCommit(
+			mounted,
+			swapped,
+			m.solvedStrapGamma,
+			polarity,
+			armCalMask = commitArmCalMask,
+			armGripRayAndDist = if (commitArmCalMask != 0) m.armGripRayAndDist else null,
+		)
 	}
 
 	fun snapshot(hpm: HumanPoseManager): CalibratorSnapshot {

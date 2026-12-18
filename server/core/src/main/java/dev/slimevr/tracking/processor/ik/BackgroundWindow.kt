@@ -22,12 +22,18 @@ internal const val SIT = 1 shl 27
 internal const val LIE = 1 shl 28
 internal const val KNEEL = 1 shl 29
 
+// Non-overlapping post-filter arm-stage borrow layout in filter.c[0..FILTER_SIZE) and w.posture[0..MAX_FRAMES).
+internal const val ARM_FORWARD_OFFSET = 0 // 48 * 180 = 8,640 doubles in filter.c[0..8640)
+internal const val ARM_GUARD_SCORES_OFFSET = 11_200 // 63 * 42 = 2,646 doubles in filter.c[11200..13846)
+internal const val ARM_GUARD_SAMPLE_OFFSET = HALF // 48 * 120 = 5,760 shorts in posture[7500..13260)
+
 // Count primitive storage at the owner. Borrowed stage views are excluded.
 internal val DoubleArray.payloadBytes get() = 8L * size
 internal val LongArray.payloadBytes get() = 8L * size
 internal val FloatArray.payloadBytes get() = 4L * size
 internal val IntArray.payloadBytes get() = 4L * size
 internal val ShortArray.payloadBytes get() = 2L * size
+internal val ByteArray.payloadBytes get() = size.toLong()
 internal val BooleanArray.payloadBytes get() = size.toLong()
 
 internal object BgCancelled : RuntimeException(null, null, false, false)
@@ -179,6 +185,10 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	var anchored = 0
 	val frozen = DoubleArray(54)
 	var locked = 0
+	var armCalMask = 0
+	var armStrapMeasuredMask = 0
+	val armGripRayAndDist = DoubleArray(8)
+	var armGripValidMask = 0
 	var start = 0L
 	var end = 0L
 	var n = 0
@@ -198,16 +208,19 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	val signal = DoubleArray(maxOf(FILTER_SIZE, GRID * 28, BINS * CELLS))
 	val samples = FloatArray(maxOf(2 * MAX_FRAMES, 6 * GRID * 7, HALF * 7))
 	val indices = IntArray(HALF)
+	val posture = ShortArray(MAX_FRAMES)
 	val filter = BackgroundFilter(this)
 	val body = BackgroundBody(this)
 	val straps = BackgroundStraps(this)
 	val arms = BackgroundArms(this)
 	private val events = Array(MAX_SEGMENTS) { Gauge() }
 	private val retired = LongArray(12)
-	private val posture = ShortArray(MAX_FRAMES)
 	private var lowerBound = 0L
 	private var dropPrior = false
 	private var snapChestChanged = -1.0
+
+	@Volatile
+	private var armReadFence: Int = 0
 
 	// Fixed-size worker arrays are allocated once, together with the window.
 	val allocatedBytes = ring.payloadBytes +
@@ -217,6 +230,7 @@ internal class BgWindow(private val epoch: AtomicLong) {
 		next.payloadBytes +
 		applied.payloadBytes +
 		frozen.payloadBytes +
+		armGripRayAndDist.payloadBytes +
 		span.sumOf { it.payloadBytes } +
 		status.payloadBytes +
 		timeGrid.payloadBytes +
@@ -277,6 +291,48 @@ internal class BgWindow(private val epoch: AtomicLong) {
 	fun active(e: Int) = (e >= 2 || !result.topologyMode6T) && optical and endpoints(e) == 0
 	fun valid(i: Int, mask: Int) = status[i] and mask == mask
 	fun measured(i: Int, mask: Int) = ring.measured[slot(i)].toInt() and mask == mask
+
+	fun hasArmSample(i: Int): Boolean {
+		val seq = start + i
+		val c1 = ring.armCommitted
+		val maxAge = ARM_RING_CAP - if (paced) 64L else 0L
+		return seq >= lowerBound && seq < end && seq < c1 && c1 - seq <= maxAge && ring.writing - seq <= maxAge
+	}
+
+	fun armMeta(i: Int): Int {
+		val seq = start + i
+		val c1 = ring.armCommitted
+		val maxAge = ARM_RING_CAP - if (paced) 64L else 0L
+		if (seq < lowerBound || seq >= end || seq >= c1 || c1 - seq > maxAge) return 0
+		val meta = ring.armMetaAt(seq)
+		armReadFence = 1
+		val w2 = ring.writing
+		return if (w2 - seq <= maxAge) meta else 0
+	}
+
+	fun isHandRepeat(i: Int, side: Int): Boolean = armMeta(i) and (ARM_META_HREP_L shl side) != 0
+
+	fun readArmAccel(i: Int, side: Int, out3: DoubleArray): Boolean {
+		val seq = start + i
+		val c1 = ring.armCommitted
+		val maxAge = ARM_RING_CAP - if (paced) 64L else 0L
+		if (seq < lowerBound || seq >= end || seq >= c1 || c1 - seq > maxAge) return false
+		if (!ring.readArmAccelAt(seq, side, out3)) return false
+		armReadFence = 1
+		val w2 = ring.writing
+		return w2 - seq <= maxAge
+	}
+
+	fun readHandQuat(i: Int, side: Int, out4: DoubleArray): Boolean {
+		val seq = start + i
+		val c1 = ring.armCommitted
+		val maxAge = ARM_RING_CAP - if (paced) 64L else 0L
+		if (seq < lowerBound || seq >= end || seq >= c1 || c1 - seq > maxAge) return false
+		if (!ring.readHandQuatAt(seq, side, out4)) return false
+		armReadFence = 1
+		val w2 = ring.writing
+		return w2 - seq <= maxAge
+	}
 
 	fun matrix(i: Int, k: Int, dst: DoubleArray) {
 		val q = ring.q[k]

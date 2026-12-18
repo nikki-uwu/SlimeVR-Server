@@ -2,6 +2,7 @@ package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_BRIDGED
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_OBSERVED
+import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator.Companion.OBS_UNOBSERVABLE
 import dev.slimevr.tracking.processor.ik.BodyHeading.Companion.ramp
 import dev.slimevr.tracking.processor.ik.IkDefaults.DEG_TO_RAD
 import dev.slimevr.tracking.processor.ik.IkDefaults.RAD_TO_DEG
@@ -111,6 +112,7 @@ internal class BackgroundArms(val w: BgWindow) {
 	private val sides = Array(2) { Side() }
 	private val heading = ArmHeading(w)
 	private val guard = ArmAcquisitionGuard(this)
+	private val v2 = BackgroundArmV2(w)
 	private val variation = Array(8) { GripVariation() }
 	private val pureOut = ArmDistribution()
 	private val fusedOut = ArmDistribution()
@@ -120,8 +122,6 @@ internal class BackgroundArms(val w: BgWindow) {
 	private val score = DoubleArray(RADII)
 	private val sumCurve = DoubleArray(RADII)
 	private val subCurve = DoubleArray(RADII)
-	private val support = Array(2) { BooleanArray(HALF) }
-	private val eligible get() = support[side]
 	private val terms = w.samples
 	private val pose = DoubleArray(9)
 	private val local = DoubleArray(9)
@@ -147,6 +147,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			sides.sumOf { it.combined.payloadBytes + it.exiting.payloadBytes } +
 			heading.payloadBytes +
 			guard.payloadBytes +
+			v2.payloadBytes +
 			pureOut.mass.payloadBytes +
 			fusedOut.mass.payloadBytes +
 			tmp.payloadBytes +
@@ -154,13 +155,27 @@ internal class BackgroundArms(val w: BgWindow) {
 			score.payloadBytes +
 			sumCurve.payloadBytes +
 			subCurve.payloadBytes +
-			support.sumOf { it.payloadBytes } +
 			pose.payloadBytes +
 			local.payloadBytes +
 			beta.payloadBytes +
 			planeWeight.payloadBytes +
 			basis.payloadBytes +
 			medians.payloadBytes
+
+	// Bit-packed per-side support in w.posture[0..HALF) (bit 0 = L, bit 1 = R),
+	// disjoint from ArmAcquisitionGuard at w.posture[HALF..13260).
+	private fun isEligible(j: Int): Boolean = (w.posture[j].toInt() and (1 shl side)) != 0
+
+	private fun setEligible(j: Int, value: Boolean) {
+		val bit = 1 shl side
+		val cur = w.posture[j].toInt()
+		w.posture[j] = (if (value) cur or bit else cur and bit.inv()).toShort()
+	}
+
+	private fun clearEligible() {
+		val invBit = (1 shl side).inv()
+		for (j in 0 until HALF) w.posture[j] = (w.posture[j].toInt() and invBit).toShort()
+	}
 
 	val upper get() = w.geometry.upper
 	val forearm get() = w.geometry.lower
@@ -258,11 +273,11 @@ internal class BackgroundArms(val w: BgWindow) {
 		out[2] = (b * f - c * e) * x + (c * d - a * f) * y + (a * e - b * d) * z
 	}
 
-	private fun fitGrips(): Int {
+	private fun fitGrips(skipMask: Int = 0): Int {
 		val r = w.result
 		if (r.obsState[2] == 0 || r.sigmaBgDeg[2] > 15.0 || (!r.hasLeftArm && !r.hasRightArm)) return -1
-		val left = available(0)
-		val right = available(1)
+		val left = (skipMask and 1) == 0 && available(0)
+		val right = (skipMask and 2) == 0 && available(1)
 		if (!left && !right) return -1
 		sharedGeometry()
 		var last = -1
@@ -282,7 +297,19 @@ internal class BackgroundArms(val w: BgWindow) {
 
 	fun estimate() {
 		lyingMode = false
-		val last = fitGrips()
+		val tail = if (w.spans > 0) w.span[w.spans - 1] else null
+		var availMask = 0
+		var v2Mask = 0
+		if (tail != null) {
+			for (s in 0..1) {
+				if (available(s)) {
+					availMask = availMask or (1 shl s)
+					if (v2.hasRigidControllerStream(s, tail)) v2Mask = v2Mask or (1 shl s)
+				}
+			}
+		}
+		val legacyMask = availMask and v2Mask.inv()
+		val last = if (legacyMask == 0) -1 else fitGrips(v2Mask)
 		// Current profiles used the incoming prior. Advance it once to the
 		// next window boundary even if no hand can publish on this solve.
 		val elapsed = w.exit - w.next.armUntil
@@ -295,13 +322,32 @@ internal class BackgroundArms(val w: BgWindow) {
 			}
 		}
 		w.next.armUntil = max(w.next.armUntil, w.exit)
-		if (last == -1) return
-		for (i in 0..1) {
-			val s = last xor i
-			if (sides[s].size == 0) continue
-			selectSide(s)
-			if (i == 1) geometry(sides[s])
-			solveSide()
+		if (last != -1) {
+			for (i in 0..1) {
+				val s = last xor i
+				if ((v2Mask and (1 shl s)) != 0 || sides[s].size == 0) continue
+				selectSide(s)
+				if (i == 1) geometry(sides[s])
+				solveSide()
+			}
+		}
+		// Maintain ShoulderMount parity when Arm v2 handles all available sides and live chest mount is absent.
+		val r = w.result
+		if (v2Mask != 0 &&
+			legacyMask == 0 &&
+			!w.chestMount.isFinite() &&
+			r.obsState[2] != OBS_UNOBSERVABLE &&
+			r.sigmaBgDeg[2] <= 15.0
+		) {
+			mountFit.estimate()
+		}
+		// Run Arm v2 after any legacy optical side finishes so shared scratch buffers never collide.
+		if (tail != null) {
+			for (s in 0..1) {
+				if ((v2Mask and (1 shl s)) != 0) {
+					v2.solveSide(s, tail, w.next.arms[s], w.result)
+				}
+			}
 		}
 	}
 
@@ -429,7 +475,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (head > 0 && prior.gauge != headGauge) prior.clear()
 			prior.gauge = headGauge
 		}
-		eligible.fill(false)
+		clearEligible()
 		val yRef = if (lyingMode) w.lyingYRef() else 0.0
 		for (s in head until w.spans) {
 			val p = w.span[s]
@@ -443,12 +489,15 @@ internal class BackgroundArms(val w: BgWindow) {
 						filter.decimate(0) { i, j, value ->
 							w.a[handBase + j * 3 + axis] = value.toFloat()
 							val st = w.status[i]
-							eligible[j] = w.measured(i, HMD or 4 or mask or (HAND shl side)) &&
-								if (lyingMode) {
-									st and (BAD or KNEEL) == 0 && w.isLieSample(i, yRef)
-								} else {
-									st and (BAD or LIE or SIT or KNEEL) == 0
-								}
+							setEligible(
+								j,
+								w.measured(i, HMD or 4 or mask or (HAND shl side)) &&
+									if (lyingMode) {
+										st and (BAD or KNEEL) == 0 && w.isLieSample(i, yRef)
+									} else {
+										st and (BAD or LIE or SIT or KNEEL) == 0
+									},
+							)
 						}
 					}
 				}
@@ -525,8 +574,8 @@ internal class BackgroundArms(val w: BgWindow) {
 			var last = -1
 			for (j in bin.lo until bin.hi) {
 				if (j and 63 == 0) w.check()
-				if (!eligible[j]) continue
-				eligible[j] = false
+				if (!isEligible(j)) continue
+				setEligible(j, false)
 				if (j <= cutJ) continue
 				if (lyingMode && isLyingArmMuted(side, j)) continue
 				var neckDist = 0.0
@@ -561,7 +610,7 @@ internal class BackgroundArms(val w: BgWindow) {
 				terms[index + 4] = sqrt(r2).toFloat()
 				terms[index + 5] = sqrt(max(1e-12, c - amp)).toFloat()
 				terms[index + 6] = sqrt(max(1e-12, c + amp)).toFloat()
-				eligible[j] = true
+				setEligible(j, true)
 			}
 			bin.spread = spread(bin)
 		}
@@ -631,7 +680,7 @@ internal class BackgroundArms(val w: BgWindow) {
 	private fun spread(bin: ArmBin): Double {
 		w.check()
 		var count = 0
-		for (j in bin.lo until bin.hi) if (eligible[j]) selected[count++] = j
+		for (j in bin.lo until bin.hi) if (isEligible(j)) selected[count++] = j
 		if (count < 5) return 0.0
 		var world = 0.0
 		var relative = 0.0
@@ -662,7 +711,7 @@ internal class BackgroundArms(val w: BgWindow) {
 		val minimum = max(0.10, abs(upper - d) + 0.04)
 		var count = 0
 		for (j in bin.lo until bin.hi) {
-			if (!eligible[j] || tilt(j) < MIN_RANGE_TILT || reach(j) !in minimum..maximum) continue
+			if (!isEligible(j) || tilt(j) < MIN_RANGE_TILT || reach(j) !in minimum..maximum) continue
 			if (far(j) - near(j) >= 0.08 && near(j) <= d + 0.03 && far(j) >= d - 0.03) dest[count++] = j
 		}
 		return count
@@ -729,7 +778,7 @@ internal class BackgroundArms(val w: BgWindow) {
 			if (!clean || bin.spread >= 0.04) {
 				val first = count
 				for (j in bin.lo until bin.hi) {
-					if (!eligible[j] || (exit && (t(j) < w.next.armUntil || t(j) >= w.exit))) continue
+					if (!isEligible(j) || (exit && (t(j) < w.next.armUntil || t(j) >= w.exit))) continue
 					if (tilt(j) >= MIN_RANGE_TILT && reach(j) in lo..hi && far(j) - near(j) >= 0.08) selected[count++] = j
 				}
 				spanWeight += gripBinSupport(count - first)
@@ -1050,7 +1099,7 @@ internal class BackgroundArms(val w: BgWindow) {
 	}
 
 	private fun bend(j: Int, d: Double): Double {
-		if (!eligible[j] ||
+		if (!isEligible(j) ||
 			tilt(j) >= 45 ||
 			reach(j) !in 0.12..(upper + d + 0.08) ||
 			near(j) > min(0.45, d + 0.08) ||

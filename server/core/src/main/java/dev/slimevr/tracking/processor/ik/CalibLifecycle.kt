@@ -193,8 +193,16 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 				Mode.MOUNTING -> {
 					val out = manager.mounting.apply(value.mount, s, manager.trackerPositionEstimator, request.swaps)
 					if (out.valid) {
+						val effArmMask = ContinuousMountingCalibrator.effectiveArmCalMask(out, out.rolesSwappedToCanonical)
 						complete(
-							CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma, CalibPolarityHandoff.fromOutcome(out)),
+							CalibCommit(
+								true,
+								out.rolesSwappedToCanonical,
+								out.solvedStrapGamma,
+								CalibPolarityHandoff.fromOutcome(out),
+								armCalMask = effArmMask,
+								armGripRayAndDist = if (effArmMask != 0) out.armGripRayAndDist else null,
+							),
 							binding!!.changedSlots(),
 						)
 						binding = if (out.swapCandidates.isEmpty()) null else CalibBindings(s)
@@ -241,7 +249,15 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 						Mode.MOUNTING -> {
 							val out = manager.mounting.applyLastOutcomeSwaps(s, est, swaps == true)
 							if (swaps == true && out != null && out.valid) {
-								CalibCommit(true, out.rolesSwappedToCanonical, out.solvedStrapGamma, CalibPolarityHandoff.fromOutcome(out))
+								val effArmMask = ContinuousMountingCalibrator.effectiveArmCalMask(out, out.rolesSwappedToCanonical)
+								CalibCommit(
+									true,
+									out.rolesSwappedToCanonical,
+									out.solvedStrapGamma,
+									CalibPolarityHandoff.fromOutcome(out),
+									armCalMask = effArmMask,
+									armGripRayAndDist = if (effArmMask != 0) out.armGripRayAndDist else null,
+								)
 							} else {
 								if (swaps != true && out != null) binding = null
 								null

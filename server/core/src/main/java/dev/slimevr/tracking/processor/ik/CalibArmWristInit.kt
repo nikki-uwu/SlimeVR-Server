@@ -1083,6 +1083,7 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 			val ad = group[aIdx]
 			val off = geom.armOff[aIdx]
 			val ma = geom.armLen[aIdx]
+			if (ad.pHandRaw == null) ad.pHandRaw = ad.pHand.copyOf()
 			System.arraycopy(winner.pwA, off * 3, ad.pHand, 0, ma * 3)
 			ad.usesWristPos = true
 			val phiUa = winner.phiPerArm[aIdx]

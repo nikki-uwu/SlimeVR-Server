@@ -19,7 +19,7 @@ private const val RADII_FINE = 42
  * lengths under both hypotheses. Also check the signs of the opposing elbow modes. */
 internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 	private val index get() = arm.selected
-	private val sample = IntArray(BINS * SAMPLES)
+	private val sample get() = arm.w.posture
 	private val count = IntArray(BINS)
 	private val raw = DoubleArray(BINS)
 	private val weight = DoubleArray(BINS)
@@ -27,21 +27,20 @@ internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 	private val variance = DoubleArray(BINS)
 	private val xyz = DoubleArray(3)
 	private val length = DoubleArray(SAMPLES)
-	private val scores = DoubleArray(63 * RADII_FINE)
+	private val scores get() = arm.w.filter.c
 	private val original = DoubleArray(2 * RADII_FINE)
 	private val mass = DoubleArray(RADII_FINE)
 	private var n = 0
 
+	// Borrowed views (sample in w.posture, scores in w.filter.c) are counted at their owners.
 	val payloadBytes
-		get() = sample.payloadBytes +
-			count.payloadBytes +
+		get() = count.payloadBytes +
 			raw.payloadBytes +
 			weight.payloadBytes +
 			mean.payloadBytes +
 			variance.payloadBytes +
 			xyz.payloadBytes +
 			length.payloadBytes +
-			scores.payloadBytes +
 			original.payloadBytes +
 			mass.payloadBytes
 
@@ -49,6 +48,7 @@ internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 		val delta = wrapRad(requested - held)
 		if (abs(delta) > 1.6448536269514722 * DEG_TO_RAD * sigma) return false
 		if (!ambiguous(bins, size, held)) return false
+		arm.w.filter.invalidateCoefficients()
 		for (i in 0 until n) discount(i)
 		for (i in 0..62) {
 			val angle = when (i) {
@@ -57,11 +57,11 @@ internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 				else -> held + (i - 32) * ANGLE_STEP
 			}
 			evaluate(i, angle)
-			if (i == 1 && (better(scores) || better(original))) return false
+			if (i == 1 && (better(scores, ARM_GUARD_SCORES_OFFSET) || better(original, 0))) return false
 		}
 		var opposing = 0.0
 		for (j in 0 until RADII_FINE) {
-			val first = 2 * RADII_FINE + j
+			val first = ARM_GUARD_SCORES_OFFSET + 2 * RADII_FINE + j
 			var best = 0
 			for (i in 1..60) if (scores[first + i * RADII_FINE] > scores[first + best * RADII_FINE]) best = i
 			mass[j] = logTotal(scores, first, RADII_FINE, 61)
@@ -90,7 +90,7 @@ internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 			var norm = 0.0
 			for (i in 0 until count[n]) {
 				val j = index[i * step]
-				sample[n * SAMPLES + i] = j
+				sample[ARM_GUARD_SAMPLE_OFFSET + n * SAMPLES + i] = j.toShort()
 				arm.relativePose(j, xyz)
 				for (d in 0..2) {
 					mean[n * 3 + d] += xyz[d] / count[n]
@@ -122,28 +122,30 @@ internal class ArmAcquisitionGuard(private val arm: BackgroundArms) {
 
 	private fun evaluate(row: Int, angle: Double) {
 		val base = row * RADII_FINE
+		val scoreBase = ARM_GUARD_SCORES_OFFSET + base
 		val c = cos(angle)
 		val s = sin(angle)
 		for (j in 0 until RADII_FINE) {
 			val prior = -arm.gripPrior(arm.low + j * 0.005, false)
-			scores[base + j] = prior
+			scores[scoreBase + j] = prior
 			if (row < 2) original[base + j] = prior
 		}
 		for (i in 0 until n) {
 			arm.w.check()
-			for (k in 0 until count[i]) length[k] = arm.separation(sample[i * SAMPLES + k], c, s)
+			val sampleBase = ARM_GUARD_SAMPLE_OFFSET + i * SAMPLES
+			for (k in 0 until count[i]) length[k] = arm.separation(sample[sampleBase + k].toInt(), c, s)
 			for (j in 0 until RADII_FINE) {
 				val radius = arm.low + j * 0.005
 				var cost = 0.0
 				for (k in 0 until count[i]) cost += ln1p(sq((length[k] - radius) / GRIP_SCALE))
 				val loss = 0.5 * sq(GRIP_SCALE / ARM_NOISE) * cost / count[i]
-				scores[base + j] -= weight[i] * loss
+				scores[scoreBase + j] -= weight[i] * loss
 				if (row < 2) original[base + j] -= raw[i] * loss
 			}
 		}
 	}
 
-	private fun better(a: DoubleArray) = logTotal(a, RADII_FINE, 1, RADII_FINE) > logTotal(a, 0, 1, RADII_FINE)
+	private fun better(a: DoubleArray, offset: Int) = logTotal(a, offset + RADII_FINE, 1, RADII_FINE) > logTotal(a, offset, 1, RADII_FINE)
 
 	private fun logTotal(a: DoubleArray, from: Int, stride: Int, count: Int): Double {
 		var peak = Double.NEGATIVE_INFINITY

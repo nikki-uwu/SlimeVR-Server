@@ -47,6 +47,7 @@ internal class MapSolveOutput(
 	val armBentElbowOk: Boolean,
 	val chi2PerDof: Double,
 	val lmIterations: Int,
+	val armGripRayAndDist: DoubleArray? = null,
 )
 
 internal class RaoEdgeNormalEq(
@@ -186,6 +187,141 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 	val capBent = if (nActiveArms >= 2) 12 else 8
 	val reqBent = min(capBent, max(8, ceil(0.10 * totalArmBalls).toInt()))
 	return bentCount >= reqBent && sv1 >= 12.0 && cond <= 12.0
+}
+
+/**
+ * Estimates calibrated controller-to-elbow grip ray (`c_hat_el`) and effective distance (`d_eff_cal`)
+ * in controller local frame on post-Stage-3 bent-elbow coreset balls:
+ * `[L_cx, L_cy, L_cz, L_dEff, R_cx, R_cy, R_cz, R_dEff]`.
+ * Returns `null` when neither side has `>= 20` valid bent-elbow frames with usable controller rotation
+ * (e.g. optical hand tracking or insufficient bent arm motion).
+ */
+internal fun UnifiedCalibrationSolver.computeCalibratedArmGripRayAndDist(
+	ctx: MapSolveContext,
+	xOpt: DoubleArray,
+): DoubleArray? {
+	val iChF = ctx.slotPos[SLOT_CHEST]
+	if (ctx.activeArms.isEmpty() || ctx.rLayout.r4Len <= 0 || iChF < 0) return null
+	computeSlotRRight(ctx, xOpt)
+	val lUa = xOpt[11]
+	if (!lUa.isFinite() || lUa <= 0.05) return null
+	val cos25 = 0.9063077870366499 // cos(25 deg)
+	val out8 = DoubleArray(8)
+	var anyValid = false
+
+	for (aIdx in ctx.activeArms.indices) {
+		val ad = ctx.activeArms[aIdx]
+		val side = ad.side
+		if (side !in 0..1) continue
+		val rh = ad.rHand ?: continue
+		if (!ad.handRotUsable || ad.m < 20) continue
+		if (ctx.slotPos[ad.slot] < 0) continue
+		val ma = ad.m
+		val pCtrl = ad.pHandRaw ?: ad.pHand
+		if (pCtrl.size < ma * 3 || rh.size < ma * 9) continue
+
+		val csFlags = prepareArmChainDrifts(ctx, aIdx, ad, xOpt)
+		val lxArr = DoubleArray(ma)
+		val lyArr = DoubleArray(ma)
+		val lzArr = DoubleArray(ma)
+		val dArr = DoubleArray(ma)
+		var nValid = 0
+
+		for (m in 0 until ma) {
+			evalArmElbowKinematicsAt(ctx, ad, xOpt, m, csFlags)
+			val po = m * 3
+			val elX = ctx.armPShOut[0] - lUa * ctx.armUaOut[0]
+			val elY = ctx.armPShOut[1] - lUa * ctx.armUaOut[1]
+			val elZ = ctx.armPShOut[2] - lUa * ctx.armUaOut[2]
+			val vx = elX - pCtrl[po + 0]
+			val vy = elY - pCtrl[po + 1]
+			val vz = elZ - pCtrl[po + 2]
+			val d = sqrt(vx * vx + vy * vy + vz * vz)
+			if (!d.isFinite() || d <= 0.20 || d >= 0.55) continue
+			val invD = 1.0 / d
+			val ux = vx * invD
+			val uy = vy * invD
+			val uz = vz * invD
+			// ua_dir = (p_el - p_sh) / L_ua = -armUaOut, fa_dir = (p_ctrl - p_el) / d = -u_c2e
+			// => dot(ua_dir, fa_dir) = dot(armUaOut, u_c2e)
+			val cosBend = (ctx.armUaOut[0] * ux + ctx.armUaOut[1] * uy + ctx.armUaOut[2] * uz).coerceIn(-1.0, 1.0)
+			val bendDeg = acos(cosBend) * IkDefaults.RAD_TO_DEG
+			if (!bendDeg.isFinite() || bendDeg < 45.0) continue
+
+			val ro = m * 9
+			val r00 = rh[ro + 0]
+			val r01 = rh[ro + 1]
+			val r02 = rh[ro + 2]
+			val r10 = rh[ro + 3]
+			val r11 = rh[ro + 4]
+			val r12 = rh[ro + 5]
+			val r20 = rh[ro + 6]
+			val r21 = rh[ro + 7]
+			val r22 = rh[ro + 8]
+			// Controller local frame: u_loc = R_ctrl^T * u_c2e
+			val lx = r00 * ux + r10 * uy + r20 * uz
+			val ly = r01 * ux + r11 * uy + r21 * uz
+			val lz = r02 * ux + r12 * uy + r22 * uz
+			val ln = sqrt(lx * lx + ly * ly + lz * lz)
+			if (!ln.isFinite() || ln <= 0.5) continue
+			val invL = 1.0 / ln
+			lxArr[nValid] = lx * invL
+			lyArr[nValid] = ly * invL
+			lzArr[nValid] = lz * invL
+			dArr[nValid] = d
+			nValid++
+		}
+		if (nValid < 20) continue
+
+		val medBuf = DoubleArray(nValid)
+		System.arraycopy(lxArr, 0, medBuf, 0, nValid)
+		var fx = IkMath.medianInPlace(medBuf, nValid)
+		System.arraycopy(lyArr, 0, medBuf, 0, nValid)
+		var fy = IkMath.medianInPlace(medBuf, nValid)
+		System.arraycopy(lzArr, 0, medBuf, 0, nValid)
+		var fz = IkMath.medianInPlace(medBuf, nValid)
+		var fn = sqrt(fx * fx + fy * fy + fz * fz)
+		if (!fn.isFinite() || fn <= 1e-6) continue
+		fx /= fn
+		fy /= fn
+		fz /= fn
+
+		for (pass in 0 until 2) {
+			var sx = 0.0
+			var sy = 0.0
+			var sz = 0.0
+			var inl = 0
+			for (i in 0 until nValid) {
+				val dot = lxArr[i] * fx + lyArr[i] * fy + lzArr[i] * fz
+				if (dot > cos25) {
+					sx += lxArr[i]
+					sy += lyArr[i]
+					sz += lzArr[i]
+					inl++
+				}
+			}
+			if (inl >= 20) {
+				val sn = sqrt(sx * sx + sy * sy + sz * sz)
+				if (sn.isFinite() && sn > 1e-6) {
+					fx = sx / sn
+					fy = sy / sn
+					fz = sz / sn
+				}
+			}
+		}
+
+		val dEff = IkMath.medianInPlace(dArr, nValid)
+		fn = sqrt(fx * fx + fy * fy + fz * fz)
+		if (fn.isFinite() && fn > 0.99 && dEff.isFinite() && dEff > 0.20 && dEff < 0.55) {
+			val base = side * 4
+			out8[base + 0] = fx
+			out8[base + 1] = fy
+			out8[base + 2] = fz
+			out8[base + 3] = dEff
+			anyValid = true
+		}
+	}
+	return if (anyValid) out8 else null
 }
 
 internal fun UnifiedCalibrationSolver.computeArmRmsCm(
@@ -1711,6 +1847,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	)
 	val armRmsCm = computeArmRmsCm(ctx.rTrial, ctx.rLayout, ctx.activeArms, ctx.sqrtWArms, ctx.invSigArmDist)
 	val armBentElbowOk = computeArmBentElbowOk(ctx, xOpt)
+	val armGripRayAndDist = computeCalibratedArmGripRayAndDist(ctx, xOpt)
 
 	// Frozen 100% shift-invariant floor-free statistics for mismatch detection and exogenous Tukey gate
 	val qFl = DoubleArray(ctx.pDim)
@@ -1795,6 +1932,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 		armBentElbowOk = armBentElbowOk,
 		chi2PerDof = chi2PerDof,
 		lmIterations = ctx.totalLmIters,
+		armGripRayAndDist = armGripRayAndDist,
 	)
 }
 

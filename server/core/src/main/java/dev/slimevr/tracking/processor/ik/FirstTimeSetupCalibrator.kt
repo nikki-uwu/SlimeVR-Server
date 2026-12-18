@@ -241,7 +241,20 @@ class FirstTimeSetupCalibrator {
 		captureState = SetupState.IDLE
 		sensors = emptyArray()
 		original = IntArray(0)
-		return CalibCommit(mounted, changes.isNotEmpty(), m.solvedStrapGamma, polarity)
+		val commitArmCalMask = if (mounted) {
+			(if ((m.armCalMask and 1) != 0 && finalByRole[7] == 7) 1 else 0) or
+				(if ((m.armCalMask and 2) != 0 && finalByRole[8] == 8) 2 else 0)
+		} else {
+			0
+		}
+		return CalibCommit(
+			mounted,
+			changes.isNotEmpty(),
+			m.solvedStrapGamma,
+			polarity,
+			armCalMask = commitArmCalMask,
+			armGripRayAndDist = if (commitArmCalMask != 0) m.armGripRayAndDist else null,
+		)
 	}
 
 	fun apply(

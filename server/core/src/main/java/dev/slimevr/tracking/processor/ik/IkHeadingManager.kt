@@ -216,6 +216,12 @@ class IkHeadingManager(
 	fun isSharkMountingCalibrated(): Boolean = sharkMountingCalibrated
 
 	@Volatile
+	private var savedArmCalibratedMask: Int = 0
+
+	@Volatile
+	private var savedArmGripRayAndDist: DoubleArray? = null
+
+	@Volatile
 	private var mountingResetGen: Int = 0
 
 	@Volatile
@@ -348,6 +354,11 @@ class IkHeadingManager(
 			}
 		}
 		applyConfigToModules(cfg)
+		val initArmMask = if (cfg.sharkMountingCalibrated) (cfg.savedArmCalibratedMask and 3) else 0
+		syncCalibratedArmContext(
+			initArmMask,
+			IkHeadingConfigManager.toValidatedArmGripArray(cfg.savedArmGripRayAndDist),
+		)
 		if (startBackgroundWorker && backgroundReferenceEstimator.enabled) {
 			backgroundReferenceEstimator.startWorker()
 		}
@@ -520,6 +531,56 @@ class IkHeadingManager(
 		yawGaugeLedger.setCalibratedMode(calibrated)
 		autoHeading.setCalibratedMountingMode(calibrated)
 		backgroundReferenceEstimator.setCalibratedMountingMode(calibrated)
+	}
+
+	private fun syncCalibratedArmContext(armCalMask: Int, gripRayAndDist: DoubleArray?) {
+		val cleanMask = armCalMask and 3
+		val cleanGrip = if (gripRayAndDist != null && gripRayAndDist.size == 8) gripRayAndDist.copyOf() else null
+		savedArmCalibratedMask = cleanMask
+		savedArmGripRayAndDist = cleanGrip
+		backgroundReferenceEstimator.setCalibratedArmContext(cleanMask, cleanGrip)
+	}
+
+	private fun mergeCalibratedArmGripRay(
+		existing: DoubleArray?,
+		incoming: DoubleArray?,
+		armCalMask: Int,
+	): DoubleArray? {
+		val out = existing?.copyOf() ?: DoubleArray(8)
+		if (incoming != null && incoming.size >= 8) {
+			for (side in 0..1) {
+				if ((armCalMask and (1 shl side)) == 0) continue
+				val off = side * 4
+				val cx = incoming[off + 0]
+				val cy = incoming[off + 1]
+				val cz = incoming[off + 2]
+				val dEff = incoming[off + 3]
+				val n2 = cx * cx + cy * cy + cz * cz
+				if (cx.isFinite() &&
+					cy.isFinite() &&
+					cz.isFinite() &&
+					dEff.isFinite() &&
+					n2 > 0.0 &&
+					kotlin.math.abs(kotlin.math.sqrt(n2) - 1.0) <= 0.05 &&
+					dEff >= 0.20 &&
+					dEff <= 0.55
+				) {
+					out[off + 0] = cx
+					out[off + 1] = cy
+					out[off + 2] = cz
+					out[off + 3] = dEff
+				}
+			}
+		}
+		var anyNonZero = false
+		for (side in 0..1) {
+			val d = out[side * 4 + 3]
+			if (d.isFinite() && d >= 0.20 && d <= 0.55) {
+				anyNonZero = true
+				break
+			}
+		}
+		return if (anyNonZero) out else null
 	}
 
 	private fun syncOnlineMountingEnableState() {
@@ -912,6 +973,22 @@ class IkHeadingManager(
 		}
 		autoHeading.onSensorBindingsChanged(changedMask)
 		backgroundReferenceEstimator.onSensorReplacement(changedMask)
+		if ((changedMask and (128 or 256)) != 0) {
+			val clearBits = (changedMask shr 7) and 3
+			val nextMask = savedArmCalibratedMask and clearBits.inv()
+			syncCalibratedArmContext(nextMask, savedArmGripRayAndDist)
+			val mountGen = mountingResetGen
+			try {
+				persistExecutor.execute {
+					updateConfig { cfg ->
+						if (mountGen != mountingResetGen) return@updateConfig
+						cfg.savedArmCalibratedMask = cfg.savedArmCalibratedMask and clearBits.inv()
+					}
+				}
+			} catch (_: RejectedExecutionException) {
+				// Shutdown already in progress; ignore late persistence request cleanly.
+			}
+		}
 		lastSyncedOnlineStrapVer = -1L
 	}
 
@@ -936,7 +1013,8 @@ class IkHeadingManager(
 		val curVer = trackerPositionEstimator.getOnlineStrapVersion()
 		if (curVer != lastSyncedOnlineStrapVer) {
 			val lockedMask = trackerPositionEstimator.copyOnlineStrapSnapshot(otpeOnlineUHatBuf)
-			backgroundReferenceEstimator.setFrozenOnlineStrapEstimates(otpeOnlineUHatBuf, lockedMask)
+			val armMeasuredMask = trackerPositionEstimator.getArmStrapMeasuredMask()
+			backgroundReferenceEstimator.setFrozenOnlineStrapEstimates(otpeOnlineUHatBuf, lockedMask, armMeasuredMask)
 			lastSyncedOnlineStrapVer = curVer
 		}
 	}
@@ -1165,6 +1243,7 @@ class IkHeadingManager(
 		autoHeading.onFullReset()
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 		backgroundReferenceEstimator.onFullReset()
+		syncCalibratedArmContext(0, null)
 		lastSyncedOnlineStrapVer = -1L
 		sessionShiftDetector.onFullReset()
 		liveSwapMonitor.reset()
@@ -1175,7 +1254,7 @@ class IkHeadingManager(
 		mountRecMeta = EMPTY_REC_META
 		mountingResetGen++
 		onlineMounting.reset()
-		clearSavedMountingOffsetsAndSetProvenance(false)
+		clearSavedMountingOffsetsAndSetProvenance(false, armCalMask = 0, armGripRayAndDist = null)
 		latestSnapshot = buildSnapshot()
 	}
 
@@ -1190,6 +1269,8 @@ class IkHeadingManager(
 		yawResetIncluded: Boolean,
 		sharkCalibrated: Boolean,
 		changedSlots: Int = 0,
+		armCalMask: Int = 0,
+		armGripRayAndDist: DoubleArray? = null,
 	) {
 		// Sync calibrated mounting provenance BEFORE module reset hooks so HeadingActuator
 		// and BackgroundReferenceEstimator enter the new mounting epoch in strict lockstep.
@@ -1202,6 +1283,13 @@ class IkHeadingManager(
 		autoHeading.onMountingReset(yawResetIncluded = yawResetIncluded, changedSlots = changedSlots)
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 		backgroundReferenceEstimator.onMountingReset(yawResetIncluded = yawResetIncluded)
+		val nextArmMask = if (sharkCalibrated) (armCalMask and 3) else 0
+		val nextArmGrip = if (sharkCalibrated) {
+			mergeCalibratedArmGripRay(savedArmGripRayAndDist, armGripRayAndDist, nextArmMask)
+		} else {
+			savedArmGripRayAndDist
+		}
+		syncCalibratedArmContext(nextArmMask, nextArmGrip)
 		lastSyncedOnlineStrapVer = -1L
 		sessionShiftDetector.onMountingReset()
 		liveSwapMonitor.reset()
@@ -1211,20 +1299,54 @@ class IkHeadingManager(
 		analyticalSpine.reset()
 		mountingResetGen++
 		onlineMounting.reset()
-		clearSavedMountingOffsetsAndSetProvenance(sharkCalibrated)
+		clearSavedMountingOffsetsAndSetProvenance(
+			sharkCalibrated = sharkCalibrated,
+			armCalMask = nextArmMask,
+			armGripRayAndDist = if (sharkCalibrated) nextArmGrip else null,
+		)
 		latestSnapshot = buildSnapshot()
 	}
 
-	private fun clearSavedMountingOffsetsAndSetProvenance(sharkCalibrated: Boolean) {
+	private fun clearSavedMountingOffsetsAndSetProvenance(
+		sharkCalibrated: Boolean,
+		armCalMask: Int = 0,
+		armGripRayAndDist: DoubleArray? = null,
+	) {
 		val cur = configManager.config
+		val cleanArmMask = armCalMask and 3
+		val gripArr = if (sharkCalibrated && armGripRayAndDist != null && armGripRayAndDist.size == 8) armGripRayAndDist else null
+		var gripChanged = false
+		if (gripArr != null) {
+			if (cur.savedArmGripRayAndDist.size != 8) {
+				gripChanged = true
+			} else {
+				for (i in 0 until 8) {
+					if (cur.savedArmGripRayAndDist[i] != gripArr[i]) {
+						gripChanged = true
+						break
+					}
+				}
+			}
+		}
 		if (cur.savedMountingOffsetsDeg.isNotEmpty() ||
 			cur.savedMountingTimestampMs != 0L ||
-			cur.sharkMountingCalibrated != sharkCalibrated
+			cur.sharkMountingCalibrated != sharkCalibrated ||
+			cur.savedArmCalibratedMask != cleanArmMask ||
+			gripChanged
 		) {
+			val gripList = if (gripArr != null) {
+				ArrayList<Double>(8).also { list -> for (v in gripArr) list.add(v) }
+			} else {
+				null
+			}
 			updateConfig { cfg ->
 				cfg.savedMountingOffsetsDeg.clear()
 				cfg.savedMountingTimestampMs = 0L
 				cfg.sharkMountingCalibrated = sharkCalibrated
+				cfg.savedArmCalibratedMask = cleanArmMask
+				if (gripList != null) {
+					cfg.savedArmGripRayAndDist = ArrayList(gripList)
+				}
 			}
 		}
 	}
@@ -1333,6 +1455,8 @@ class IkHeadingManager(
 			cfg.savedMountingTimestampMs = 0L
 			cfg.savedMountingOffsetsDeg.clear()
 			cfg.sharkMountingCalibrated = false
+			cfg.savedArmCalibratedMask = 0
+			cfg.savedArmGripRayAndDist.clear()
 		}
 		syncCalibratedMountingMode(false)
 		liveSwapDismissed = false
@@ -1343,6 +1467,7 @@ class IkHeadingManager(
 		autoHeading.onFullReset(headingAligned = false)
 		backgroundReferenceEstimator.setBoneOffsetsFromSkeleton(skeleton)
 		backgroundReferenceEstimator.onFullReset()
+		syncCalibratedArmContext(0, null)
 		lastSyncedOnlineStrapVer = -1L
 		onlineMounting.reset()
 		analyticalSpine.reset()
@@ -1520,13 +1645,19 @@ class IkHeadingManager(
 				seatedLyingDrift.resetSlot(k)
 				if (!applied.mounted) trackerPositionEstimator.resetEdgesTouchingSlot(k)
 			}
-			forgetReassignedStraps(changed)
+			forgetReassignedStraps(changed, clearArmCalBits = !applied.mounted)
 		}
 		trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
 		val didMountingReset = applied.mounted || applied.reassigned || changed != 0
 		if (didMountingReset) {
 			// A reassignment and its mounting result share one frame boundary across all estimators.
-			onMountingReset(yawResetIncluded = applied.mounted, sharkCalibrated = applied.mounted, changedSlots = changed)
+			onMountingReset(
+				yawResetIncluded = applied.mounted,
+				sharkCalibrated = applied.mounted,
+				changedSlots = changed,
+				armCalMask = if (applied.mounted) applied.armCalMask else 0,
+				armGripRayAndDist = if (applied.mounted) applied.armGripRayAndDist else null,
+			)
 			if (applied.mounted) {
 				sessionShiftDetector.markCalibratedThisSession()
 				persistWarmStartOffsetsAsync(applied.gamma)
@@ -1553,9 +1684,19 @@ class IkHeadingManager(
 		}
 	}
 
-	private fun forgetReassignedStraps(changed: Int) {
+	private fun forgetReassignedStraps(changed: Int, clearArmCalBits: Boolean = true) {
 		strapResetGen++
 		val gen = strapResetGen
+		val clearArmMask = if (clearArmCalBits) {
+			(if ((changed and (1 shl 7)) != 0) 1 else 0) or
+				(if ((changed and (1 shl 8)) != 0) 2 else 0)
+		} else {
+			0
+		}
+		if (clearArmMask != 0) {
+			syncCalibratedArmContext(savedArmCalibratedMask and clearArmMask.inv(), savedArmGripRayAndDist)
+		}
+		val mountGen = mountingResetGen
 		persistExecutor.execute {
 			updateConfig { cfg ->
 				if (gen != strapResetGen) return@updateConfig
@@ -1563,6 +1704,9 @@ class IkHeadingManager(
 					if (((1 shl edge.parent) or (1 shl edge.child)) and changed == 0) continue
 					cfg.savedStrapOffsets.remove(edge.name)
 					cfg.savedArmMeasurementMask = cfg.savedArmMeasurementMask and (1 shl edge.index).inv()
+				}
+				if (clearArmMask != 0 && mountGen == mountingResetGen) {
+					cfg.savedArmCalibratedMask = cfg.savedArmCalibratedMask and clearArmMask.inv()
 				}
 			}
 		}

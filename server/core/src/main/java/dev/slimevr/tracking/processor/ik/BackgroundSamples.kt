@@ -9,6 +9,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -16,6 +17,15 @@ internal const val MAX_FRAMES = 15_000
 internal const val MAX_SEGMENTS = 8
 internal const val GAP = 0.15
 internal const val CAPACITY = 16_384
+internal const val ARM_RING_CAP = 4_096
+internal const val ARM_RING_MASK = ARM_RING_CAP - 1
+internal const val ARM_ACC_LSB = 0.0012
+internal const val ARM_META_ACC_L = 1
+internal const val ARM_META_ACC_R = 2
+internal const val ARM_META_HROT_L = 4
+internal const val ARM_META_HROT_R = 8
+internal const val ARM_META_HREP_L = 16
+internal const val ARM_META_HREP_R = 32
 internal const val HMD = 1 shl 9
 internal const val HAND = 1 shl 10
 internal const val HAND_CARRIED = 1 shl 12
@@ -80,10 +90,10 @@ internal class Gauge {
 /** Same analog anti-alias response on every position, orientation and acceleration.
  * Seed each channel at the first valid measurement of its own continuous run. */
 private class AntiAlias {
-	val input = DoubleArray(70)
-	val out = DoubleArray(70)
-	private val prev = DoubleArray(70)
-	private val velocity = DoubleArray(70)
+	val input = DoubleArray(76)
+	val out = DoubleArray(76)
+	private val prev = DoubleArray(76)
+	private val velocity = DoubleArray(76)
 	private var ee = 0.0
 	private var ev = 0.0
 	private var ve = 0.0
@@ -131,12 +141,43 @@ private fun moved(x: DoubleArray, i: Int, y: DoubleArray, j: Int) = sq(x[i] - y[
 
 private fun angle(x: DoubleArray, y: DoubleArray, i: Int) = IkMath.quatAngleDeg(x[i], x[i + 1], x[i + 2], x[i + 3], y[i], y[i + 1], y[i + 2], y[i + 3])
 
+private val OPTICAL_HAND_TOKENS = arrayOf(
+	"optical",
+	"hand_tracking",
+	"hand tracking",
+	"handtracking",
+	"handtrack",
+)
+
+private fun containsTokenIgnoreCase(text: String, token: String): Boolean {
+	val last = text.length - token.length
+	var start = 0
+	while (start <= last) {
+		if (text.regionMatches(start, token, 0, token.length, ignoreCase = true)) return true
+		start++
+	}
+	return false
+}
+
+private fun isOpticalHandSource(source: Tracker): Boolean {
+	val n = source.name
+	val d = source.displayName
+	for (i in OPTICAL_HAND_TOKENS.indices) {
+		val tok = OPTICAL_HAND_TOKENS[i]
+		if (containsTokenIgnoreCase(n, tok) || containsTokenIgnoreCase(d, tok)) return true
+	}
+	return false
+}
+
 /** Single writer. A committed position is never edited. Producer state and reset metadata
  * are copied under the estimator monitor before the solver touches any samples. */
 internal class BgSamples {
 	// Packed unit quaternions (positive real hemisphere). Each channel is < 512 KiB.
 	val q = Array(10) { FloatArray(CAPACITY * 3) }
 	val accel = Array(7) { FloatArray(CAPACITY * 3) }
+	val armAccel = Array(2) { ShortArray(ARM_RING_CAP * 3) }
+	val handQuat = Array(2) { ShortArray(ARM_RING_CAP * 3) }
+	val armMeta = ByteArray(ARM_RING_CAP)
 	val position = FloatArray(CAPACITY * 3)
 	val hand = Array(2) { FloatArray(CAPACITY * 3) }
 	val t = DoubleArray(CAPACITY)
@@ -153,6 +194,12 @@ internal class BgSamples {
 
 	@Volatile var writing = 0L
 		private set
+
+	@Volatile var armWriteFence: Int = 0
+		private set
+
+	@Volatile var armCommitted: Long = 0L
+		private set
 	var floor = 0L
 		private set
 	var interrupted = true
@@ -163,9 +210,12 @@ internal class BgSamples {
 		private set
 	private var gauge = 0
 	private val aa = AntiAlias()
-	private val previous = DoubleArray(70)
+	private val previous = DoubleArray(76)
 	private val rawHand = DoubleArray(6)
-	private val rawPose = DoubleArray(70)
+	private val rawHandQuat = DoubleArray(8)
+	private val handQuatNow = DoubleArray(8)
+	private val handRotF4 = FloatArray(4)
+	private val rawPose = DoubleArray(76)
 	private val handFreeze = DoubleArray(2)
 	private val handSource = arrayOfNulls<Tracker>(2)
 	private val lastStamp = LongArray(2)
@@ -177,6 +227,12 @@ internal class BgSamples {
 	private var preValid = 0
 	private var lastValid = 0
 	private var priorPush = 0
+	private var lastArmAccValid = 0
+	private var armAccNow = 0
+	private var badArmAcc = 0
+	private var handOpticalMask = 0
+	private var handRotNowMask = 0
+	private var priorHandRotValid = 0
 	private var nextNs = 0L
 	private var bad = 0
 	private var lastHeadChange = 0L
@@ -194,6 +250,9 @@ internal class BgSamples {
 	val payloadBytes
 		get() = q.sumOf { it.payloadBytes } +
 			accel.sumOf { it.payloadBytes } +
+			armAccel.sumOf { it.payloadBytes } +
+			handQuat.sumOf { it.payloadBytes } +
+			armMeta.payloadBytes +
 			hand.sumOf { it.payloadBytes } +
 			position.payloadBytes +
 			t.payloadBytes +
@@ -206,11 +265,57 @@ internal class BgSamples {
 			aa.payloadBytes +
 			previous.payloadBytes +
 			rawHand.payloadBytes +
+			rawHandQuat.payloadBytes +
+			handQuatNow.payloadBytes +
+			handRotF4.payloadBytes +
 			rawPose.payloadBytes +
 			handFreeze.payloadBytes +
 			lastStamp.payloadBytes +
 			rawBefore.payloadBytes +
 			change.payloadBytes
+
+	fun hasArmSample(seq: Long): Boolean {
+		val c1 = armCommitted
+		return seq >= floor && seq < c1 && c1 - seq <= ARM_RING_CAP && writing - seq <= ARM_RING_CAP
+	}
+
+	fun armMetaAt(seq: Long): Int = armMeta[seq.toInt() and ARM_RING_MASK].toInt() and 0xFF
+
+	internal fun readArmAccelAt(seq: Long, side: Int, out3: DoubleArray): Boolean {
+		val ringIdx = seq.toInt() and ARM_RING_MASK
+		val meta = armMeta[ringIdx].toInt() and 0xFF
+		if (meta and (ARM_META_ACC_L shl side) == 0) return false
+		val off = ringIdx * 3
+		val src = armAccel[side]
+		out3[0] = src[off] * ARM_ACC_LSB
+		out3[1] = src[off + 1] * ARM_ACC_LSB
+		out3[2] = src[off + 2] * ARM_ACC_LSB
+		return true
+	}
+
+	internal fun readHandQuatAt(seq: Long, side: Int, out4: DoubleArray): Boolean {
+		val ringIdx = seq.toInt() and ARM_RING_MASK
+		val meta = armMeta[ringIdx].toInt() and 0xFF
+		if (meta and (ARM_META_HROT_L shl side) == 0) return false
+		val off = ringIdx * 3
+		val src = handQuat[side]
+		val qx = src[off] * (1.0 / 32767.0)
+		val qy = src[off + 1] * (1.0 / 32767.0)
+		val qz = src[off + 2] * (1.0 / 32767.0)
+		val qw = IkMath.positiveQuatW(qx, qy, qz)
+		val n2 = qx * qx + qy * qy + qz * qz + qw * qw
+		if (!n2.isFinite() || n2 <= 1e-24) return false
+		val inv = 1.0 / sqrt(n2)
+		out4[0] = qx * inv
+		out4[1] = qy * inv
+		out4[2] = qz * inv
+		out4[3] = qw * inv
+		return true
+	}
+
+	fun readArmAccel(seq: Long, side: Int, out3: DoubleArray): Boolean = hasArmSample(seq) && readArmAccelAt(seq, side, out3) && writing - seq <= ARM_RING_CAP
+
+	fun readHandQuat(seq: Long, side: Int, out4: DoubleArray): Boolean = hasArmSample(seq) && readHandQuatAt(seq, side, out4) && writing - seq <= ARM_RING_CAP
 
 	fun seconds(n: Int) = t[index(end - 1)] - t[index(end - n)]
 
@@ -220,6 +325,11 @@ internal class BgSamples {
 		lastValid = 0
 		priorPush = 0
 		bad = 0
+		lastArmAccValid = 0
+		armAccNow = 0
+		badArmAcc = 0
+		handRotNowMask = 0
+		priorHandRotValid = 0
 		handFreeze.fill(0.0)
 		for (stamps in receipts) stamps.fill(0L)
 		receipts[1][10] = -2L
@@ -228,6 +338,7 @@ internal class BgSamples {
 
 	fun discard() {
 		floor = end
+		armCommitted = 0L
 		interrupt()
 	}
 
@@ -299,6 +410,12 @@ internal class BgSamples {
 				retiredEvent = retiredEvent or (1 shl side)
 			}
 			handSource[side] = source
+			if (isOpticalHandSource(source)) {
+				handOpticalMask = handOpticalMask or (1 shl side)
+			} else {
+				handOpticalMask = handOpticalMask and (1 shl side).inv()
+			}
+			priorHandRotValid = priorHandRotValid and (1 shl side).inv()
 			lastStamp[side] = 0L
 			receipts[0][10 + side] = 0L
 			receipts[1][10 + side] = -2L
@@ -312,6 +429,22 @@ internal class BgSamples {
 		aa.input[i] = p.x.toDouble()
 		aa.input[i + 1] = p.y.toDouble()
 		aa.input[i + 2] = p.z.toDouble()
+		if (handOpticalMask and (1 shl side) == 0 && source.hasRotation && source.writePhysicsRotationXyzw(handRotF4, 0)) {
+			val qx = handRotF4[0].toDouble()
+			val qy = handRotF4[1].toDouble()
+			val qz = handRotF4[2].toDouble()
+			val qw = handRotF4[3].toDouble()
+			val n2 = qx * qx + qy * qy + qz * qz + qw * qw
+			if (n2.isFinite() && n2 > 1e-24) {
+				val inv = (if (qw < 0.0) -1.0 else 1.0) / sqrt(n2)
+				val qOff = side * 4
+				handQuatNow[qOff] = qx * inv
+				handQuatNow[qOff + 1] = qy * inv
+				handQuatNow[qOff + 2] = qz * inv
+				handQuatNow[qOff + 3] = qw * inv
+				handRotNowMask = handRotNowMask or (1 shl side)
+			}
+		}
 		return true
 	}
 
@@ -322,6 +455,24 @@ internal class BgSamples {
 			if (bus.slotFresh[k] && valid and (1 shl k) != 0) {
 				bus.xNow.copyInto(x, k * 3, k * 12, k * 12 + 3)
 				valid = valid or (1 shl (ACC + k))
+			}
+		}
+		armAccNow = 0
+		for (side in 0..1) {
+			val k = 7 + side
+			val bit = 1 shl k
+			if (valid and bit != 0 && bus.slotFresh[k] && (bus.slotAccelTrustedMask and bit) != 0) {
+				val base = k * 12
+				val ax = bus.xNow[base]
+				val ay = bus.xNow[base + 1]
+				val az = bus.xNow[base + 2]
+				if (ax.isFinite() && ay.isFinite() && az.isFinite()) {
+					val dst = 70 + side * 3
+					x[dst] = ax
+					x[dst + 1] = ay
+					x[dst + 2] = az
+					armAccNow = armAccNow or (1 shl side)
+				}
 			}
 		}
 		bus.qAdjLatest.copyInto(x, 24)
@@ -346,11 +497,14 @@ internal class BgSamples {
 		resolveHands(s, now)
 		val left = s.leftHandTracker ?: hands[0]
 		val right = s.rightHandTracker ?: hands[1]
+		handRotNowMask = 0
 		if (readHand(0, left, now)) valid = valid or HAND
 		if (right !== left && readHand(1, right, now)) valid = valid or (HAND shl 1)
 
 		val cut = lastValid xor valid
 		bad = bad or (lastValid and valid.inv())
+		val armAccCut = lastArmAccValid xor armAccNow
+		badArmAcc = badArmAcc or (lastArmAccValid and armAccNow.inv())
 		aa.begin(dt.coerceIn(1e-6, GAP))
 		for (k in 0..9) {
 			val bit = 1 shl k
@@ -361,8 +515,11 @@ internal class BgSamples {
 		for (side in 0..1) {
 			val bit = HAND shl side
 			if (valid and bit != 0) aa.filter(64 + side * 3, 3, cut and bit != 0 || bad and (JUMP shl side) != 0)
+			val accBit = 1 shl side
+			if (armAccNow and accBit != 0) aa.filter(70 + side * 3, 3, armAccCut and accBit != 0)
 		}
 		lastValid = valid
+		lastArmAccValid = armAccNow
 		x.copyInto(previous)
 		val slip = mounting.chestSlipping
 		if (slip) {
@@ -388,6 +545,7 @@ internal class BgSamples {
 			}
 			nextNs = DspFilters.nextDeadlineNs(now, nextNs, 20_000_000L)
 			bad = 0
+			badArmAcc = 0
 			interrupted = false
 		}
 		preValid = valid
@@ -451,7 +609,29 @@ internal class BgSamples {
 		val dt = if (end > floor) time - t[index(end - 1)] else 0.0
 		val x = aa.input
 		val moving = dt > 0.0 && moved(x, 21, rawPose, 21) > sq(0.05 * dt)
+		// Full JMM StoreLoad + LoadStore barrier after writing = end + 1 so armAccel/handQuat/armMeta
+		// writes cannot float before writing advances on ARM64 (API 26 clean, zero heap alloc).
+		armWriteFence = armWriteFence + 1
+		val armIdx = end.toInt() and ARM_RING_MASK
+		val armOff = armIdx * 3
+		var meta = 0
 		for (side in 0..1) {
+			val accSrc = 70 + side * 3
+			val accBit = 1 shl side
+			val accOk = (armAccNow and badArmAcc.inv() and accBit) != 0 &&
+				(usable and (1 shl (7 + side))) != 0 &&
+				y[accSrc].isFinite() &&
+				y[accSrc + 1].isFinite() &&
+				y[accSrc + 2].isFinite()
+			if (accOk) {
+				meta = meta or (ARM_META_ACC_L shl side)
+				for (d in 0..2) {
+					val scaled = (y[accSrc + d] / ARM_ACC_LSB).coerceIn(-32767.0, 32767.0)
+					armAccel[side][armOff + d] = scaled.roundToInt().toShort()
+				}
+			} else {
+				for (d in 0..2) armAccel[side][armOff + d] = 0
+			}
 			val bit = HAND shl side
 			val h = side * 3
 			val src = 64 + h
@@ -467,7 +647,28 @@ internal class BgSamples {
 				rawHand[h + d] = x[src + d]
 				hand[side][off + d] = y[src + d].toFloat()
 			}
+			val qOff = side * 4
+			val usableRot = (usable and bit) != 0 && (handRotNowMask and accBit) != 0
+			if (usableRot) {
+				meta = meta or (ARM_META_HROT_L shl side)
+				if (ok && (priorHandRotValid and accBit) != 0 && d2 < 1e-14 && angle(handQuatNow, rawHandQuat, qOff) < 1e-7) {
+					meta = meta or (ARM_META_HREP_L shl side)
+				}
+				for (d in 0..2) {
+					handQuat[side][armOff + d] = (handQuatNow[qOff + d].coerceIn(-1.0, 1.0) * 32767.0).roundToInt().toShort()
+				}
+				for (d in 0..3) rawHandQuat[qOff + d] = handQuatNow[qOff + d]
+				priorHandRotValid = priorHandRotValid or accBit
+			} else {
+				if (ok && d2 < 1e-14) meta = meta or (ARM_META_HREP_L shl side)
+				for (d in 0..2) handQuat[side][armOff + d] = 0
+				rawHandQuat.fill(0.0, qOff, qOff + 4)
+				priorHandRotValid = priorHandRotValid and accBit.inv()
+			}
 		}
+		armMeta[armIdx] = meta.toByte()
+		// Release store guarantees armAccel, handQuat, and armMeta writes are visible before armCommitted advances.
+		armCommitted = end + 1
 		priorPush = usable
 		x.copyInto(rawPose)
 		t[i] = time

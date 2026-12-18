@@ -80,6 +80,8 @@ class ContinuousMountingCalibrator {
 		val accelPolarityFaultMask: Int = 0,
 		val accelPolarityEvaluatedMask: Int = 0,
 		val rolesSwappedToCanonical: Boolean = false,
+		val armCalMask: Int = 0,
+		val armGripRayAndDist: DoubleArray? = null,
 	)
 
 	data class MountingSnapshot(
@@ -440,7 +442,18 @@ class ContinuousMountingCalibrator {
 				accelPolarityO24Idx = r.accelPolarityO24Idx.copyOf(MAX_SLOTS),
 				accelPolarityFaultMask = r.accelPolarityFaultMask,
 				accelPolarityEvaluatedMask = r.accelPolarityEvaluatedMask,
+				armCalMask = r.armCalMask,
+				armGripRayAndDist = r.armGripRayAndDist?.copyOf(),
 			)
+		}
+
+		internal fun effectiveArmCalMask(outcome: SolveOutcome, rolesSwappedToCanonical: Boolean): Int {
+			var mask = outcome.armCalMask and 3
+			if (!rolesSwappedToCanonical) {
+				if (outcome.rawSlotForCanonical.getOrElse(7) { 7 } != 7) mask = mask and 1.inv()
+				if (outcome.rawSlotForCanonical.getOrElse(8) { 8 } != 8) mask = mask and 2.inv()
+			}
+			return mask
 		}
 	}
 

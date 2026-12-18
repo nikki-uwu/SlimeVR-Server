@@ -185,6 +185,7 @@ internal class ArmCoresetData(
 	val hasRtWa: Boolean = false,
 	val rtWa: DoubleArray? = null, // m * 9
 	var damperGain: DoubleArray? = null, // m (updated by computeKneeFlexionDamperGain)
+	var pHandRaw: DoubleArray? = null, // m * 3 unprojected controller position before wrist projection
 )
 
 internal class ChainCoresets(

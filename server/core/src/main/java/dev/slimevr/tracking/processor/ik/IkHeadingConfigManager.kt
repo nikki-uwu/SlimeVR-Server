@@ -41,6 +41,8 @@ data class IkHeadingConfig(
 	var trackerIdSalt: String = "",
 	var trackerIdMap: MutableMap<String, String> = LinkedHashMap(),
 	var sharkMountingCalibrated: Boolean = false,
+	var savedArmCalibratedMask: Int = 0,
+	var savedArmGripRayAndDist: MutableList<Double> = ArrayList(),
 ) {
 	companion object {
 		const val SPINE_MODE_ANALYTICAL = IkDefaults.SPINE_MODE_ANALYTICAL
@@ -55,6 +57,7 @@ data class IkHeadingConfig(
 		}
 		val mountingCopy = ArrayList<Double>(savedMountingOffsetsDeg)
 		val trackerIdMapCopy = LinkedHashMap<String, String>(trackerIdMap)
+		val armGripCopy = ArrayList<Double>(savedArmGripRayAndDist)
 		return IkHeadingConfig(
 			version = version,
 			autoHeadingEnabled = autoHeadingEnabled,
@@ -77,6 +80,8 @@ data class IkHeadingConfig(
 			trackerIdSalt = trackerIdSalt,
 			trackerIdMap = trackerIdMapCopy,
 			sharkMountingCalibrated = sharkMountingCalibrated,
+			savedArmCalibratedMask = savedArmCalibratedMask,
+			savedArmGripRayAndDist = armGripCopy,
 		)
 	}
 }
@@ -204,6 +209,33 @@ class IkHeadingConfigManager(private val configFile: Path) {
 			return true
 		}
 
+		fun isValidSavedArmGripRayAndDist(values: List<Double>?): Boolean {
+			if (values == null || values.size != 8) return false
+			var anyNonZero = false
+			for (side in 0..1) {
+				val off = side * 4
+				val cx = values[off + 0]
+				val cy = values[off + 1]
+				val cz = values[off + 2]
+				val dEff = values[off + 3]
+				if (!cx.isFinite() || !cy.isFinite() || !cz.isFinite() || !dEff.isFinite()) return false
+				val n2 = cx * cx + cy * cy + cz * cz
+				if (n2 == 0.0 && dEff == 0.0) continue
+				if (n2 <= 0.0) return false
+				val norm = sqrt(n2)
+				if (abs(norm - 1.0) > 0.05) return false
+				if (dEff < 0.20 || dEff > 0.55) return false
+				anyNonZero = true
+			}
+			return anyNonZero
+		}
+
+		fun toValidatedArmGripArray(values: List<Double>?): DoubleArray? {
+			if (!isValidSavedArmGripRayAndDist(values)) return null
+			val list = values!!
+			return DoubleArray(8) { list[it] }
+		}
+
 		fun resolveSiblingPath(vrConfigPath: String?): Path {
 			if (!vrConfigPath.isNullOrBlank()) {
 				val parent = Paths.get(vrConfigPath).toAbsolutePath().parent
@@ -245,6 +277,11 @@ class IkHeadingConfigManager(private val configFile: Path) {
 				LogManager.warning("[IkHeadingConfig] Discarding corrupted/out-of-bounds savedMountingOffsetsDeg on load")
 				loaded.savedMountingOffsetsDeg.clear()
 				loaded.savedMountingTimestampMs = 0L
+			}
+			loaded.savedArmCalibratedMask = loaded.savedArmCalibratedMask and 3
+			if (loaded.savedArmGripRayAndDist.isNotEmpty() && !isValidSavedArmGripRayAndDist(loaded.savedArmGripRayAndDist)) {
+				LogManager.warning("[IkHeadingConfig] Discarding corrupted/out-of-bounds savedArmGripRayAndDist on load")
+				loaded.savedArmGripRayAndDist.clear()
 			}
 			config = loaded
 			LogManager.info("[IkHeadingConfig] Loaded $configFile")
