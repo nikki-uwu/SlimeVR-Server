@@ -108,6 +108,20 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		private const val MIN_INLIER_EFF = 1.225
 		private const val MIN_RBAR = 0.85
 
+		// Online causal v2Grip non-overlapping cap
+		private const val V2_GRIP_COUNT_CAP = 2_000
+
+		// Linear 1D circular Kalman filter across solves within the same tail.gauge
+		private const val KF_Q_BASE_DEG_RT_S = 0.35
+		private const val KF_Q_HG_DEG_RT_S = 5.0
+		private const val KF_HG_THRESH_G = 0.25
+		private const val KF_INV_G = 1.0 / 9.80665
+		private const val KF_BURST_SIGMA_BASE_DEG = 5.5
+		private const val KF_BURST_RLEV_C0 = 0.5
+		private const val KF_BURST_RLEV_C1 = 0.7
+		private const val KF_BURST_EFF_REF_S = 1.5
+		private const val KF_VAR_MAX_DEG2 = 1e6
+
 		// Borrowed w.a FloatArray(90_000) layout (blocks of MAX_TAIL = 3_900, 23 * 3_900 = 89_700)
 		private const val A_EL_U = 0 * MAX_TAIL // 0..2
 		private const val A_EL_C = 3 * MAX_TAIL // 3..5
@@ -135,7 +149,8 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		private const val POOL_W_OFF = 2 * POOL_CAP
 		private const val POOL_EFF_OFF = 3 * POOL_CAP
 		private const val POOL_KIND_OFF = 4 * POOL_CAP
-		private const val BP_GRID_OFF = 5 * POOL_CAP // 360 doubles
+		private const val POOL_RLEV_OFF = 5 * POOL_CAP
+		private const val BP_GRID_OFF = 6 * POOL_CAP // 360 doubles
 		private const val TMP_SORT_OFF = BP_GRID_OFF + 360 // 256 doubles
 		private const val TMP_SORT_CAP = 256
 
@@ -374,6 +389,13 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		if (history.gauge != tail.gauge) {
 			history.gauge = tail.gauge
 		}
+		if (history.v2KfGauge != tail.gauge) {
+			history.v2KfPsiDeg = 0.0
+			history.v2KfVarDeg2 = Double.POSITIVE_INFINITY
+			history.v2KfLastT = Double.NEGATIVE_INFINITY
+			history.v2KfGauge = tail.gauge
+			history.v2KfChestIndependent = false
+		}
 		val hiTail = tail.hi
 		var loTail = max(tail.lo, hiTail - MAX_TAIL)
 		while (loTail < hiTail && !w.hasArmSample(loTail)) loTail++
@@ -467,14 +489,15 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 				parkedAtEnd = parkedNow
 
 				if (!sitAny && !parkedNow) {
+					val winT = min(tk, tEnd)
 					// Channel A: 1.0 s elbow-accel window (0.25 s step, chest-independent)
 					if (evaluateChannelAWindow(idxLo, idxHi, idxLo4, acEnv, wyEnv, dEff, chestCredible)) {
-						poolCount = appendPool(pool, poolCount, tk, winOut[0], winOut[1], winOut[2], 0.0)
+						poolCount = appendPool(pool, poolCount, winT, winOut[0], winOut[1], winOut[2], 0.0, winOut[3])
 					}
 					// Channel B: 1.0 s calibrated safe-pocket bend-plane (1 Hz step, chestCredible + learned neutral)
 					if (bpCalibrated && (stepIdx and 3) == 0) {
 						if (evaluateChannelBWindow(side, tail, loTail, idxLo, idxHi, mHingeRad, inwNeutralDeg, dEff)) {
-							poolCount = appendPool(pool, poolCount, tk, winOut[0], winOut[1], winOut[2], 1.0)
+							poolCount = appendPool(pool, poolCount, winT, winOut[0], winOut[1], winOut[2], 1.0, winOut[3])
 						}
 					}
 				}
@@ -1312,11 +1335,13 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		val qMov = (rCore * mRot * mHsh * mWrs * mElv).coerceIn(0.0, 1.0)
 		val wMov = qMov * ln(1.0 + sq(sAcc / G_ACC_HI))
 		val effMov = qMov.coerceIn(0.25, 1.0) * STEP_S
+		val rLevC = rmsLevCh / max(rmsCh, 1e-6)
 
 		if (!(wMov > 0.0) || !wMov.isFinite()) return false
 		winOut[0] = psiEl
 		winOut[1] = wMov
 		winOut[2] = effMov
+		winOut[3] = rLevC
 		return true
 	}
 
@@ -1614,7 +1639,68 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		winOut[0] = psiOpt
 		winOut[1] = bpW * 0.35 * 4.0
 		winOut[2] = bpW * 0.55
+		winOut[3] = 0.0
 		return true
+	}
+
+	private fun predictKfTo(loTail: Int, n: Int, tEnd: Double, history: ArmPrior) {
+		if (!history.v2KfVarDeg2.isFinite() || !history.v2KfLastT.isFinite()) return
+		val tPrev = history.v2KfLastT
+		if (tEnd <= tPrev) return
+		val dtTotal = tEnd - tPrev
+		val bBuf = w.b
+		val posBuf = w.posture
+		var hgInt = 0.0
+		var prevT = tPrev
+		for (k in 0 until n) {
+			val tk = w.time(loTail + k)
+			if (tk <= tPrev) {
+				prevT = tk
+				continue
+			}
+			if (tk > tEnd + 1e-6) break
+			val dtSample = (tk - max(prevT, tPrev)).coerceIn(0.0, 0.10)
+			prevT = tk
+			if ((posBuf[k].toInt() and FLAG_BAD_IMU) != 0) continue
+			val ax = bBuf[A_ARM_RAW + k].toDouble()
+			val ay = bBuf[A_ARM_RAW + MAX_TAIL + k].toDouble()
+			val az = bBuf[A_ARM_RAW + 2 * MAX_TAIL + k].toDouble()
+			val excess = sqrt(ax * ax + ay * ay + az * az) * KF_INV_G - KF_HG_THRESH_G
+			if (excess > 0.0) {
+				hgInt += excess * excess * dtSample
+			}
+		}
+		val qBase2 = KF_Q_BASE_DEG_RT_S * KF_Q_BASE_DEG_RT_S
+		val qHg2 = KF_Q_HG_DEG_RT_S * KF_Q_HG_DEG_RT_S
+		history.v2KfVarDeg2 = min(KF_VAR_MAX_DEG2, history.v2KfVarDeg2 + qBase2 * dtTotal + qHg2 * hgInt)
+		history.v2KfLastT = tEnd
+	}
+
+	private fun publishArmV2Result(
+		side: Int,
+		psiDeg: Double,
+		sigmaDeg: Double,
+		dEff: Double,
+		evidenceT: Double,
+		chestIndependent: Boolean,
+		r: BackgroundReferenceResult,
+	) {
+		val bit = 1 shl side
+		val k = 7 + side
+		r.psiBgDeg[k] = psiDeg
+		r.sigmaBgDeg[k] = sigmaDeg
+		r.obsState[k] = OBS_OBSERVED
+		r.armDiagPrec[side] = 1.0 / sq(max(3.5, sigmaDeg) * DEG_TO_RAD)
+		r.armCtrlDeffM[side] = dEff.toFloat()
+		r.armCtrlSigmaDeg[side] = sigmaDeg.toFloat()
+		r.armCtrlActiveMask = r.armCtrlActiveMask or bit
+		r.armGuardHeldMask = r.armGuardHeldMask and bit.inv()
+		if (chestIndependent) {
+			r.armChestIndependentMask = r.armChestIndependentMask or bit
+		} else {
+			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
+		}
+		r.armEvidenceSec[side] = evidenceT
 	}
 
 	private fun solveCauchyIrlsAndPublish(
@@ -1632,16 +1718,20 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		r: BackgroundReferenceResult,
 	) {
 		val bit = 1 shl side
-		val hasPriorInCurrentRc = history.lastEvidence.isFinite() &&
-			history.lastEvidence >= tailStart &&
-			history.lastEvidence <= tEnd
+		val prevLastEvidence = history.lastEvidence
+		val kfInitialized = history.v2KfVarDeg2.isFinite() && history.v2KfLastT.isFinite()
+		val hasPriorInCurrentRc = prevLastEvidence.isFinite() &&
+			prevLastEvidence >= tailStart &&
+			prevLastEvidence <= tEnd
 
 		if (parkedAtEnd) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 			r.armGuardHeldMask = r.armGuardHeldMask or bit
 			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 			return
 		}
 		if (poolCount == 0) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 			if (!hasPriorInCurrentRc) r.armGuardHeldMask = r.armGuardHeldMask or bit
 			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 			return
@@ -1653,12 +1743,41 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			val tp = pool[POOL_T_OFF + p]
 			if (tp.isFinite() && tp >= tMin && tp > latestSampleT) latestSampleT = tp
 		}
+		if (latestSampleT > tEnd) latestSampleT = tEnd
 		if (!latestSampleT.isFinite() || tEnd - latestSampleT > MAX_BURST_RECENCY_S) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 			if (!hasPriorInCurrentRc) r.armGuardHeldMask = r.armGuardHeldMask or bit
 			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 			return
 		}
 
+		// Slack > 1e-6 loop tolerance prevents a winT = min(tk, tEnd) boundary window from
+		// re-triggering hasNewEvidence or double-ingesting on the next stride.
+		val newEvidenceCut = if (prevLastEvidence.isFinite()) prevLastEvidence + 2e-6 else Double.NEGATIVE_INFINITY
+		val hasNewEvidence = latestSampleT > newEvidenceCut
+		val samePoolContinuation = !hasNewEvidence &&
+			prevLastEvidence.isFinite() &&
+			prevLastEvidence <= tEnd &&
+			prevLastEvidence - latestSampleT <= 1.0
+
+		if (!hasNewEvidence && !samePoolContinuation) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
+			if (!hasPriorInCurrentRc) r.armGuardHeldMask = r.armGuardHeldMask or bit
+			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
+			return
+		}
+
+		// When the KF is already locked in this gauge, fuse strictly non-overlapping new windows
+		// (tp > prevLastEvidence + 2e-6). On same-pool continuation (zero new windows), advance prediction
+		// to tEnd and re-publish the existing KF state without double-counting old evidence.
+		if (kfInitialized && samePoolContinuation) {
+			predictKfTo(loTail, n, tEnd, history)
+			val pubSigma = sqrt(history.v2KfVarDeg2).coerceIn(2.5, 90.0)
+			publishArmV2Result(side, history.v2KfPsiDeg, pubSigma, dEff, prevLastEvidence, history.v2KfChestIndependent, r)
+			return
+		}
+
+		val strictAfter = if (kfInitialized) newEvidenceCut else Double.NEGATIVE_INFINITY
 		var nMov = 0
 		var nBp = 0
 		var effSec = 0.0
@@ -1667,7 +1786,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 
 		for (p in 0 until poolCount) {
 			val tp = pool[POOL_T_OFF + p]
-			if (!tp.isFinite() || tp < tMin) continue
+			if (!tp.isFinite() || tp < tMin || tp <= strictAfter) continue
 			val age = max(0.0, latestSampleT - tp)
 			val decay = exp(-age / TAU_FORGET_S)
 			val wb = pool[POOL_W_OFF + p] * decay
@@ -1680,6 +1799,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		}
 
 		if (effSec < MIN_EFF_SEC || (nMov < 4 && nBp < 2) || hypot(scInit, ssInit) <= 1e-12) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 			if (!hasPriorInCurrentRc) r.armGuardHeldMask = r.armGuardHeldMask or bit
 			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 			return
@@ -1698,7 +1818,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			var movIn = 0
 			for (p in 0 until poolCount) {
 				val tp = pool[POOL_T_OFF + p]
-				if (!tp.isFinite() || tp < tMin) continue
+				if (!tp.isFinite() || tp < tMin || tp <= strictAfter) continue
 				val age = max(0.0, latestSampleT - tp)
 				val decay = exp(-age / TAU_FORGET_S)
 				val psiP = pool[POOL_PSI_OFF + p]
@@ -1714,6 +1834,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			}
 			val norm = hypot(sc, ss)
 			if (norm <= 1e-12 || wSum <= 1e-12) {
+				if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 				r.armGuardHeldMask = r.armGuardHeldMask or bit
 				r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
 				return
@@ -1729,13 +1850,8 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			rbar >= MIN_RBAR &&
 			inlierEff >= MIN_INLIER_EFF
 
-		val hasNewEvidence = latestSampleT > history.lastEvidence
-		val samePoolContinuation = !hasNewEvidence &&
-			history.lastEvidence.isFinite() &&
-			history.lastEvidence <= tEnd &&
-			history.lastEvidence - latestSampleT <= 1.0
-
-		if (!accepted || (!hasNewEvidence && !samePoolContinuation)) {
+		if (!accepted) {
+			if (kfInitialized) predictKfTo(loTail, n, tEnd, history)
 			val incoherentNewBurst = hasNewEvidence && rbar < MIN_RBAR
 			if (!hasPriorInCurrentRc || incoherentNewBurst) {
 				r.armGuardHeldMask = r.armGuardHeldMask or bit
@@ -1744,33 +1860,55 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			return
 		}
 
-		val circSdDeg = sqrt(-2.0 * ln(min(rbar, 0.999999))) * RAD_TO_DEG
-		val sigmaDeg = max(circSdDeg / sqrt(max(inlierEff, 1.0)), 2.5).coerceIn(2.5, 12.0)
-		val psiDeg = wrapDeg(psi * RAD_TO_DEG)
-		val evidenceT = if (hasNewEvidence) latestSampleT else history.lastEvidence
-
-		val k = 7 + side
-		r.psiBgDeg[k] = psiDeg
-		r.sigmaBgDeg[k] = sigmaDeg
-		r.obsState[k] = OBS_OBSERVED
-		r.armDiagPrec[side] = 1.0 / sq(max(3.5, sigmaDeg) * DEG_TO_RAD)
-		r.armCtrlDeffM[side] = dEff.toFloat()
-		r.armCtrlSigmaDeg[side] = sigmaDeg.toFloat()
-		r.armCtrlActiveMask = r.armCtrlActiveMask or bit
-		r.armGuardHeldMask = r.armGuardHeldMask and bit.inv()
-		if (nMovIn >= 4) {
-			r.armChestIndependentMask = r.armChestIndependentMask or bit
-		} else {
-			r.armChestIndependentMask = r.armChestIndependentMask and bit.inv()
+		// Median rLevC across inlier windows of the evaluated burst (zero-alloc via w.temp).
+		var rLevCnt = 0
+		for (p in 0 until poolCount) {
+			val tp = pool[POOL_T_OFF + p]
+			if (!tp.isFinite() || tp < tMin || tp <= strictAfter) continue
+			val d = wrapRad(pool[POOL_PSI_OFF + p] - psi)
+			val u = d / CAUCHY_SCALE_RAD
+			val cauchy = 1.0 / (1.0 + u * u)
+			if (cauchy >= 0.25 && rLevCnt < w.temp.size) {
+				w.temp[rLevCnt++] = pool[POOL_RLEV_OFF + p]
+			}
 		}
-		r.armEvidenceSec[side] = evidenceT
+		val rLevCMed = if (rLevCnt > 0) medianInPlace(w.temp, rLevCnt) else 1.0
+
+		val circSdDeg = sqrt(-2.0 * ln(min(rbar, 0.999999))) * RAD_TO_DEG
+		val sigmaCirc = max(circSdDeg / sqrt(max(inlierEff, 1.0)), 2.5)
+		val burstSd = KF_BURST_SIGMA_BASE_DEG * (KF_BURST_RLEV_C0 + KF_BURST_RLEV_C1 * rLevCMed)
+		val varMeas = sq(sigmaCirc) + sq(burstSd) / max(1.0, inlierEff / KF_BURST_EFF_REF_S)
+		val psiMeasDeg = wrapDeg(psi * RAD_TO_DEG)
+
+		// Causal KF time-ordering: predict to latestSampleT -> fuse at latestSampleT -> predict (latestSampleT, tEnd].
+		if (!kfInitialized) {
+			history.v2KfPsiDeg = psiMeasDeg
+			history.v2KfVarDeg2 = varMeas
+			history.v2KfLastT = latestSampleT
+			predictKfTo(loTail, n, tEnd, history)
+		} else {
+			predictKfTo(loTail, n, latestSampleT, history)
+			val varPred = history.v2KfVarDeg2
+			val innovDeg = wrapDeg(psiMeasDeg - history.v2KfPsiDeg)
+			val gain = varPred / (varPred + varMeas)
+			history.v2KfPsiDeg = wrapDeg(history.v2KfPsiDeg + gain * innovDeg)
+			history.v2KfVarDeg2 = (1.0 - gain) * varPred
+			if (latestSampleT > history.v2KfLastT) history.v2KfLastT = latestSampleT
+			predictKfTo(loTail, n, tEnd, history)
+		}
+		history.v2KfChestIndependent = nMovIn >= 4
+
+		val pubPsiDeg = history.v2KfPsiDeg
+		val pubSigmaDeg = sqrt(history.v2KfVarDeg2).coerceIn(2.5, 90.0)
+		val evidenceT = if (hasNewEvidence) latestSampleT else prevLastEvidence
+		publishArmV2Result(side, pubPsiDeg, pubSigmaDeg, dEff, evidenceT, history.v2KfChestIndependent, r)
 		if (hasNewEvidence) {
 			history.lastEvidence = latestSampleT
 		}
 
 		// Online causal adaptation of (m_hinge, inw_neutral, c_hat, d_eff) strictly on new chest-credible Channel A solves.
-		if (hasNewEvidence && chestCredible && nMov >= 4 && sigmaDeg <= 8.0) {
-			updateOnlineCausalPriors(side, loTail, n, tEnd, psi, history)
+		if (hasNewEvidence && chestCredible && nMov >= 4 && pubSigmaDeg <= 8.0) {
+			updateOnlineCausalPriors(side, loTail, n, tEnd, pubPsiDeg * DEG_TO_RAD, history)
 		}
 	}
 
@@ -1800,10 +1938,13 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		val pry = py / pNorm
 		val prz = pz / pNorm
 
+		val prevGripT = history.v2LastGripT
+		var maxGripT = prevGripT
 		var k = 0
 		while (k < n) {
 			val tk = w.time(loTail + k)
-			if (tk >= tMin) {
+			if (tk >= tMin && tk > prevGripT) {
+				if (tk > maxGripT) maxGripT = tk
 				val f = posBuf[k].toInt()
 				if ((f and FLAG_BAD_ANY_PAD) == 0 &&
 					(f and FLAG_ACTIVE_POSE) != 0 &&
@@ -1835,7 +1976,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 								val ly = (matB[1] * vx + matB[4] * vy + matB[7] * vz) / dist
 								val lz = (matB[2] * vx + matB[5] * vy + matB[8] * vz) / dist
 								if (lx * prx + ly * pry + lz * prz > 0.50) {
-									val cnt = min(history.v2GripCount, 120)
+									val cnt = min(history.v2GripCount, V2_GRIP_COUNT_CAP)
 									val alpha = 1.0 / (cnt + 1)
 									if (history.v2GripCount == 0) {
 										history.v2GripX = lx
@@ -1848,7 +1989,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 										history.v2GripZ += alpha * (lz - history.v2GripZ)
 										history.v2GripDist += alpha * (dist - history.v2GripDist)
 									}
-									history.v2GripCount = min(history.v2GripCount + 1, 1000)
+									history.v2GripCount = min(history.v2GripCount + 1, V2_GRIP_COUNT_CAP)
 								}
 							}
 
@@ -1894,9 +2035,21 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			}
 			k += 5
 		}
+		if (maxGripT > history.v2LastGripT) {
+			history.v2LastGripT = maxGripT
+		}
 	}
 
-	private fun appendPool(pool: DoubleArray, count: Int, t: Double, psi: Double, weight: Double, eff: Double, kind: Double): Int {
+	private fun appendPool(
+		pool: DoubleArray,
+		count: Int,
+		t: Double,
+		psi: Double,
+		weight: Double,
+		eff: Double,
+		kind: Double,
+		rLev: Double,
+	): Int {
 		var n = count
 		if (n >= POOL_CAP) {
 			// Shift out oldest entry to preserve rolling capacity.
@@ -1906,6 +2059,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 				pool[POOL_W_OFF + i - 1] = pool[POOL_W_OFF + i]
 				pool[POOL_EFF_OFF + i - 1] = pool[POOL_EFF_OFF + i]
 				pool[POOL_KIND_OFF + i - 1] = pool[POOL_KIND_OFF + i]
+				pool[POOL_RLEV_OFF + i - 1] = pool[POOL_RLEV_OFF + i]
 			}
 			n = POOL_CAP - 1
 		}
@@ -1914,6 +2068,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		pool[POOL_W_OFF + n] = weight
 		pool[POOL_EFF_OFF + n] = eff
 		pool[POOL_KIND_OFF + n] = kind
+		pool[POOL_RLEV_OFF + n] = rLev
 		return n + 1
 	}
 
@@ -1927,6 +2082,7 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 					pool[POOL_W_OFF + dst] = pool[POOL_W_OFF + i]
 					pool[POOL_EFF_OFF + dst] = pool[POOL_EFF_OFF + i]
 					pool[POOL_KIND_OFF + dst] = pool[POOL_KIND_OFF + i]
+					pool[POOL_RLEV_OFF + dst] = pool[POOL_RLEV_OFF + i]
 				}
 				dst++
 			}

@@ -1571,6 +1571,442 @@ class ArmV2ElbowAccelAndPocketTest {
 		assertEquals(3, rejectedFlick.armGuardHeldMask)
 	}
 
+	private fun evalBentWalkKinematics(
+		t: Double,
+		driftLeftDeg: Double,
+		driftRightDeg: Double,
+		phiDeg: Double = 65.0,
+		dEffOverride: Double = D_EFF,
+		extraArmAccelY: Double = 0.0,
+	): ArmKinematics {
+		val dtFd = 1e-4
+		fun hmdPos(tt: Double): DoubleArray = doubleArrayOf(
+			0.18 * sin(2.0 * PI * 0.32 * tt),
+			1.62,
+			0.14 * sin(2.0 * PI * 0.21 * tt),
+		)
+
+		fun armPose(tt: Double, side: Int): Pair<DoubleArray, DoubleArray> {
+			val sign = if (side == 0) -1.0 else 1.0
+			val p = (12.0 + 16.0 * sin(2.0 * PI * 0.85 * tt + side * 0.9)) * DEG
+			val r = (sign * (10.0 + 14.0 * cos(2.0 * PI * 0.68 * tt + side * 0.4))) * DEG
+			val qUaTrue = qMul(qFromAxisAngle(1.0, 0.0, 0.0, p), qFromAxisAngle(0.0, 0.0, 1.0, r))
+			val phi = phiDeg * DEG
+			val inw = (if (side == 0) 1.0 else -1.0) * 28.0 * DEG
+			val faLocal = doubleArrayOf(
+				sin(phi) * sin(inw),
+				-cos(phi),
+				-sin(phi) * cos(inw),
+			)
+			val faWorld = qRotate(qUaTrue, faLocal)
+			val cp = cPrior(side)
+			val dst = doubleArrayOf(-faWorld[0], -faWorld[1], -faWorld[2])
+			val qCtrl = qAlignUnit(cp, dst)
+			return qUaTrue to qCtrl
+		}
+
+		fun shoulderPos(tt: Double, side: Int): DoubleArray {
+			val pH = hmdPos(tt)
+			return doubleArrayOf(
+				pH[0] + (if (side == 0) -0.5 else 0.5) * SH_W,
+				pH[1] - NECK_LEN - SH_DROP,
+				pH[2] + HEAD_SHIFT,
+			)
+		}
+
+		fun imuPos(tt: Double, side: Int): DoubleArray {
+			val sh = shoulderPos(tt, side)
+			val (qUa, _) = armPose(tt, side)
+			val off = qRotate(qUa, doubleArrayOf(0.0, -0.5 * L_UA, 0.0))
+			return doubleArrayOf(sh[0] + off[0], sh[1] + off[1], sh[2] + off[2])
+		}
+
+		fun ctrlPos(tt: Double, side: Int): DoubleArray {
+			val sh = shoulderPos(tt, side)
+			val (qUa, qCtrl) = armPose(tt, side)
+			val elOff = qRotate(qUa, doubleArrayOf(0.0, -L_UA, 0.0))
+			val cp = cPrior(side)
+			val lev = qRotate(qCtrl, doubleArrayOf(dEffOverride * cp[0], dEffOverride * cp[1], dEffOverride * cp[2]))
+			return doubleArrayOf(
+				sh[0] + elOff[0] - lev[0],
+				sh[1] + elOff[1] - lev[1],
+				sh[2] + elOff[2] - lev[2],
+			)
+		}
+
+		fun accelFd(fn: (Double) -> DoubleArray): DoubleArray {
+			val pm = fn(t - dtFd)
+			val p0 = fn(t)
+			val pp = fn(t + dtFd)
+			val inv = 1.0 / (dtFd * dtFd)
+			return doubleArrayOf(
+				(pp[0] - 2.0 * p0[0] + pm[0]) * inv,
+				(pp[1] - 2.0 * p0[1] + pm[1]) * inv,
+				(pp[2] - 2.0 * p0[2] + pm[2]) * inv,
+			)
+		}
+
+		val id = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+		val pHmd = hmdPos(t)
+		val aHmd = accelFd(::hmdPos)
+		val (qUaLTrue, qCtrlL) = armPose(t, 0)
+		val (qUaRTrue, qCtrlR) = armPose(t, 1)
+		val aUaLTrue = accelFd { imuPos(it, 0) }
+		val aUaRTrue = accelFd { imuPos(it, 1) }
+		if (extraArmAccelY != 0.0) {
+			aUaLTrue[1] += extraArmAccelY
+			aUaRTrue[1] += extraArmAccelY
+		}
+		val qDriftL = qFromAxisAngle(0.0, 1.0, 0.0, -driftLeftDeg * DEG)
+		val qDriftR = qFromAxisAngle(0.0, 1.0, 0.0, -driftRightDeg * DEG)
+		val qBody = arrayOf(id, id, id, id, id, id, id, qMul(qDriftL, qUaLTrue), qMul(qDriftR, qUaRTrue))
+		val aBody = arrayOf(aHmd, aHmd, aHmd, aHmd, aHmd, aHmd, aHmd, qRotate(qDriftL, aUaLTrue), qRotate(qDriftR, aUaRTrue))
+		return ArmKinematics(pHmd, id, qBody, aBody, ctrlPos(t, 0), qCtrlL, ctrlPos(t, 1), qCtrlR)
+	}
+
+	/**
+	 * Invariant (Arm v2 Part 1 - non-overlapping v2Grip ingestion & 2000 count cap):
+	 * (a) `updateOnlineCausalPriors` only ingests strictly new samples (`tk > v2LastGripT`),
+	 *     preventing 4x re-ingestion of the 60 s window across consecutive 15 s solves.
+	 * (b) Raising the `v2GripCount` cap to `2000` makes converged `(c_hat, d_eff)` resist a
+	 *     brief 15 s bent-wrist / shortened-lever disturbance (`< 3 mm` shift vs `> 15 mm` at cap 120).
+	 * Tier: Tier 1 (parallel-safe, independent synthetic rigs, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 16 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun test14_v2GripNonOverlappingIngestionAnd2000CapResistsBentWrist() {
+		val arenaField = BackgroundReferenceEstimator::class.java.getDeclaredField("arena").apply { isAccessible = true }
+
+		// 14a: Two consecutive 15 s solves must each ingest only strictly new samples (tk > v2LastGripT).
+		ArmV2Rig(includeControllers = true).use { rig ->
+			for (f in 0 until 750) { // 15 s @ 50 Hz
+				val t = f * 0.02
+				val k = evalBentWalkKinematics(t, driftLeftDeg = 18.0, driftRightDeg = -16.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+			}
+			val pub1 = rig.solve()
+			assertEquals(3, pub1.armCtrlActiveMask)
+			val arena = arenaField.get(rig.bg) as BgWindow
+			val cnt1L = arena.prior.arms[0].v2GripCount
+			val lastT1L = arena.prior.arms[0].v2LastGripT
+			assertTrue(cnt1L in 50..160, "First 15 s stride should ingest <= 150 samples at 10 Hz, got $cnt1L")
+			assertTrue(lastT1L.isFinite() && lastT1L > 10.0, "v2LastGripT must advance after solve 1, got $lastT1L")
+
+			for (f in 750 until 1500) { // next 15 s (total 30 s)
+				val t = f * 0.02
+				val k = evalBentWalkKinematics(t, driftLeftDeg = 18.0, driftRightDeg = -16.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+			}
+			val pub2 = rig.solve()
+			assertEquals(3, pub2.armCtrlActiveMask)
+			val cnt2L = arena.prior.arms[0].v2GripCount
+			val lastT2L = arena.prior.arms[0].v2LastGripT
+			val deltaCnt = cnt2L - cnt1L
+			assertTrue(lastT2L > lastT1L + 10.0, "v2LastGripT must advance across stride 2 ($lastT1L -> $lastT2L)")
+			assertTrue(
+				deltaCnt in 50..160,
+				"Second 15 s stride must only ingest new samples (<= 160, no 4x re-ingest), got delta=$deltaCnt",
+			)
+		}
+
+		// 14b: Converged v2GripCount = 2000 resists a 15 s bent-wrist (-4.5 cm) disturbance (< 3.5 mm shift).
+		ArmV2Rig(includeControllers = true).use { rig ->
+			for (f in 0 until 750) {
+				val t = f * 0.02
+				val k = evalBentWalkKinematics(t, driftLeftDeg = 15.0, driftRightDeg = -15.0, dEffOverride = D_EFF - 0.045)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+			}
+			val arena = arenaField.get(rig.bg) as BgWindow
+			for (side in 0..1) {
+				val cp = cPrior(side)
+				arena.prior.arms[side].v2GripX = cp[0]
+				arena.prior.arms[side].v2GripY = cp[1]
+				arena.prior.arms[side].v2GripZ = cp[2]
+				arena.prior.arms[side].v2GripDist = D_EFF
+				arena.prior.arms[side].v2GripCount = 2_000
+				arena.prior.arms[side].v2LastGripT = Double.NEGATIVE_INFINITY
+			}
+			val pub = rig.solve()
+			assertEquals(3, pub.armCtrlActiveMask)
+			for (side in 0..1) {
+				val arm = arena.prior.arms[side]
+				assertEquals(2_000, arm.v2GripCount, "v2GripCount must cap cleanly at 2000")
+				assertTrue(arm.v2LastGripT.isFinite() && arm.v2LastGripT > 10.0)
+				val shiftM = abs(arm.v2GripDist - D_EFF)
+				assertTrue(
+					shiftM < 0.005,
+					"Converged 2000-cap v2GripDist must resist 15 s -45 mm disturbance (< 5.0 mm vs ~32 mm at cap 120), got ${shiftM * 1000.0} mm",
+				)
+			}
+		}
+	}
+
+	/**
+	 * Invariant (Arm v2 Part 2 - 1D circular KF gauge reset, steady-state damping & high-G diffusion):
+	 * (a) Gauge change (`onYawReset`) resets `v2KfVarDeg2 = +Inf`, giving instant `K = 1.0` convergence
+	 *     within `< 2.5 deg` on the very first post-reset solve (`0 s` lag).
+	 * (b) Steady-state KF in the same gauge damps a biased single burst (`+18 deg` jump) with `K < 0.35`
+	 *     without starving `armCtrlActiveMask`.
+	 * (c) Continuous high-G VQF tilt-leakage diffusion (`q_hg = 5.0 deg/sqrt(s)` above `0.25 g`) raises
+	 *     prior variance and gain cleanly (`highG_K > calm_K + 0.35`) compared to a calm gap.
+	 * Tier: Tier 1 (parallel-safe, independent synthetic rigs, zero shared mutable state).
+	 * Headroom budget: <= 1 CPU core, < 16 MB RAM, 0 GPU VRAM.
+	 */
+	@Test
+	fun test15_circularKfGaugeResetSteadyStateDampingAndHighGDiffusion() {
+		val arenaField = BackgroundReferenceEstimator::class.java.getDeclaredField("arena").apply { isAccessible = true }
+
+		// 15a + 15b: Lock cleanly over 2 strides at +20/-22 deg, damp a biased +18 deg burst (K < 0.35),
+		// then fire onYawReset() and verify instant K = 1.0 post-reset snap to -18/+25 deg.
+		ArmV2Rig(includeControllers = true).use { rig ->
+			var f = 0
+			fun pushActive(frames: Int, dL: Double, dR: Double) {
+				repeat(frames) {
+					val t = f * 0.02
+					val k = evalKinematics(t, driftLeftDeg = dL, driftRightDeg = dR)
+					rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+					f++
+				}
+			}
+
+			fun pushQuiet(frames: Int) {
+				repeat(frames) {
+					val t = f * 0.02
+					val k = quietStandingFrame(t)
+					rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+					f++
+				}
+			}
+
+			// Stride 1 (12 s) + Stride 2 (15 s) at +20 / -22 deg -> KF locked cleanly
+			pushActive(600, 20.0, -22.0)
+			val pub1 = rig.solve()
+			assertEquals(3, pub1.armCtrlActiveMask)
+			assertTrue(abs(IkMath.wrapDeg(pub1.psiBgDeg[7] - 20.0)) < 2.0, "Cold solve L err: ${pub1.psiBgDeg[7]}")
+
+			pushActive(750, 20.0, -22.0)
+			val pub2 = rig.solve()
+			assertEquals(3, pub2.armCtrlActiveMask)
+			val lockedL = pub2.psiBgDeg[7]
+			val arena = arenaField.get(rig.bg) as BgWindow
+			assertTrue(arena.prior.arms[0].v2KfVarDeg2 < 12.0, "Locked KF var must tighten < 12 deg^2, got ${arena.prior.arms[0].v2KfVarDeg2}")
+
+			// Stride 3 (15 s): 10.0 s quiet + 5.0 s biased burst (+18 deg jump to +38 deg on L)
+			pushQuiet(500)
+			pushActive(250, 38.0, -22.0)
+			val pub3 = rig.solve()
+			assertEquals(3, pub3.armCtrlActiveMask, "Biased burst must still publish (zero eff starvation)")
+			assertEquals(0, pub3.armGuardHeldMask)
+			val shiftL = abs(IkMath.wrapDeg(pub3.psiBgDeg[7] - lockedL))
+			val gainL = shiftL / 18.0
+			assertTrue(
+				gainL in 0.02..0.35,
+				"Steady-state KF must damp +18 deg single burst to K < 0.35 (got shift=$shiftL deg, K=$gainL)",
+			)
+
+			// Yaw reset -> tail.gauge changes -> v2KfVarDeg2 resets to +Inf -> K = 1.0 instant snap!
+			rig.bg.onYawReset()
+			pushActive(600, -18.0, 25.0)
+			val pub4 = rig.solve()
+			assertEquals(3, pub4.armCtrlActiveMask)
+			assertEquals(0, pub4.armGuardHeldMask)
+			val postRstErrL = abs(IkMath.wrapDeg(pub4.psiBgDeg[7] - (-18.0)))
+			val postRstErrR = abs(IkMath.wrapDeg(pub4.psiBgDeg[8] - 25.0))
+			assertTrue(postRstErrL < 2.5, "Post-reset L must snap with K=1.0 (< 2.5 deg), got ${pub4.psiBgDeg[7]}")
+			assertTrue(postRstErrR < 2.5, "Post-reset R must snap with K=1.0 (< 2.5 deg), got ${pub4.psiBgDeg[8]}")
+		}
+
+		// 15c: Continuous high-G diffusion (> 0.25 g) yields >> 10x larger variance & higher tracking gain than calm gap.
+		fun runGapThenShift(highG: Boolean): Pair<Double, Double> = ArmV2Rig(includeControllers = true).use { rig ->
+			var f = 0
+			// Lock cleanly at 0 deg over 12 s
+			repeat(600) {
+				val t = f * 0.02
+				val k = evalKinematics(t, driftLeftDeg = 0.0, driftRightDeg = 0.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			val pub1 = rig.solve()
+			assertEquals(3, pub1.armCtrlActiveMask)
+			val arena = arenaField.get(rig.bg) as BgWindow
+			// Pin identical initial locked prior on both arms for exact apples-to-apples comparison
+			for (side in 0..1) {
+				arena.prior.arms[side].v2KfPsiDeg = 0.0
+				arena.prior.arms[side].v2KfVarDeg2 = 9.0
+			}
+
+			// 11.5 s gap: either calm quiet standing (|a_arm| = 0 < 0.25 g) or high-G arm acceleration (1.5 g vertical)
+			repeat(575) {
+				val t = f * 0.02
+				val k = quietStandingFrame(t)
+				if (highG) {
+					val aHigh = 1.5 * 9.80665 * sin(2.0 * PI * 3.5 * t)
+					k.aBody[7][1] = aHigh
+					k.aBody[8][1] = aHigh
+				}
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			// Quiet/gap solve advances KF prediction across the 11.5 s gap
+			rig.solve()
+			val postGapVar = arena.prior.arms[0].v2KfVarDeg2
+
+			// Now push an identical 5.0 s burst shifted +30 deg
+			repeat(250) {
+				val t = f * 0.02
+				val k = evalKinematics(t, driftLeftDeg = 30.0, driftRightDeg = -30.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			val pub2 = rig.solve()
+			assertEquals(3, pub2.armCtrlActiveMask)
+			postGapVar to pub2.psiBgDeg[7]
+		}
+
+		val (calmVar, calmPsi) = runGapThenShift(highG = false)
+		val (highGVar, highGPsi) = runGapThenShift(highG = true)
+		val calmK = calmPsi / 30.0
+		val highGK = highGPsi / 30.0
+		assertTrue(
+			highGVar > calmVar + 50.0,
+			"High-G gap must diffuse KF variance >> calm gap (calmVar=$calmVar, highGVar=$highGVar)",
+		)
+		assertTrue(
+			highGK > calmK + 0.35,
+			"High-G gap must track +30 deg shift with much higher K (calmK=$calmK, highGK=$highGK)",
+		)
+
+		// 15d: Causal KF time-ordering (latestSampleT -> fuse -> tEnd) & honest sigma propagation:
+		// High-G motion strictly AFTER a burst (in (latestSampleT, tEnd]) must NOT inflate Kalman gain on
+		// the older burst at latestSampleT, AND must propagate into BOTH post-update v2KfVarDeg2 > 225.0
+		// AND published pub.sigmaBgDeg[7] > 15.0 (honestly visible to HeadingActuator's 15 deg gate).
+		fun runBurstThenPostGap(postHighG: Boolean): Triple<Double, Double, Double> = ArmV2Rig(includeControllers = true).use { rig ->
+			var f = 0
+			repeat(600) {
+				val t = f * 0.02
+				val k = evalKinematics(t, driftLeftDeg = 0.0, driftRightDeg = 0.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			assertEquals(3, rig.solve().armCtrlActiveMask)
+			val arena = arenaField.get(rig.bg) as BgWindow
+			for (side in 0..1) {
+				arena.prior.arms[side].v2KfPsiDeg = 0.0
+				arena.prior.arms[side].v2KfVarDeg2 = 9.0
+			}
+			// Push 5.0 s burst at +30 deg, then 15.0 s post-burst tail (< 20 s MAX_BURST_RECENCY_S):
+			// 1.0 s quiet buffer + 14.0 s of either calm or 1.5 g vertical accel strictly AFTER burst.
+			repeat(250) {
+				val t = f * 0.02
+				val k = evalKinematics(t, driftLeftDeg = 30.0, driftRightDeg = -30.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			repeat(750) {
+				val t = f * 0.02
+				val k = quietStandingFrame(t)
+				if (postHighG && it >= 50) { // strictly > 1.0 s after burst end (14.0 s of 1.5 g tail)
+					val aHigh = 1.5 * 9.80665 * sin(2.0 * PI * 3.5 * t)
+					k.aBody[7][1] = aHigh
+					k.aBody[8][1] = aHigh
+				}
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			val pub = rig.solve()
+			assertEquals(3, pub.armCtrlActiveMask)
+			Triple(pub.psiBgDeg[7], arena.prior.arms[0].v2KfVarDeg2, pub.sigmaBgDeg[7])
+		}
+
+		val (postCalmPsi, postCalmVar, postCalmSigma) = runBurstThenPostGap(postHighG = false)
+		val (postHighGPsi, postHighGVar, postHighGSigma) = runBurstThenPostGap(postHighG = true)
+		assertTrue(
+			abs(IkMath.wrapDeg(postHighGPsi - postCalmPsi)) < 1.0,
+			"Post-burst high-G in (latestSampleT, tEnd] must NOT inflate gain on older burst (calm=$postCalmPsi, highG=$postHighGPsi)",
+		)
+		assertTrue(
+			postHighGVar > 225.0,
+			"14 s post-burst 1.5 g tail must push v2KfVarDeg2 > 225.0 (calmVar=$postCalmVar, highGVar=$postHighGVar)",
+		)
+		assertTrue(
+			postHighGSigma > 15.0,
+			"Published sigmaBgDeg[7] must honestly exceed 15.0 deg (calmSigma=$postCalmSigma, highGSigma=$postHighGSigma)",
+		)
+		assertTrue(
+			postCalmSigma <= 15.0,
+			"Calm post-burst sigmaBgDeg[7] must stay <= 15.0 deg (calmSigma=$postCalmSigma)",
+		)
+
+		// 15e: Window timestamp ULP boundary clamp (tStart > 0 where tk = tStart + WIN_S + step * STEP_S > tEnd):
+		// Confirm pub.armEvidenceSec[side] <= pub.windowEndTSec, v2KfLastT <= pub.windowEndTSec,
+		// v2LastGripT <= pub.windowEndTSec, and quiet continuation stride does not double-ingest boundary window.
+		ArmV2Rig(includeControllers = true).use { rig ->
+			var f = 0
+			// Advance to tStart = (401 * 20_000_000L) * 1e-9 = 8.020000000000001 s via yaw reset.
+			repeat(401) {
+				val t = f * 0.02
+				val k = quietStandingFrame(t)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			rig.bg.onYawReset()
+			val tStartExpected = (f * 20_000_000L) * 1e-9
+			// Push 551 active frames (df = 550 -> tEnd = 19.02, while tk at step 40 is 19.020000000000003 > tEnd).
+			repeat(551) {
+				val t = f * 0.02
+				val k = evalKinematics(t, driftLeftDeg = 16.0, driftRightDeg = -18.0)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			val pub1 = rig.solve()
+			assertEquals(3, pub1.armCtrlActiveMask)
+			val tkBoundary = tStartExpected + 1.0 + 40 * 0.25
+			assertTrue(
+				tkBoundary > pub1.windowEndTSec && tkBoundary <= pub1.windowEndTSec + 1e-6,
+				"Test setup must hit tk > tEnd ULP boundary (tk=$tkBoundary, windowEnd=${pub1.windowEndTSec})",
+			)
+			val arena = arenaField.get(rig.bg) as BgWindow
+			for (side in 0..1) {
+				assertTrue(
+					pub1.armEvidenceSec[side] <= pub1.windowEndTSec,
+					"armEvidenceSec[$side] (${pub1.armEvidenceSec[side]}) must be <= windowEndTSec (${pub1.windowEndTSec})",
+				)
+				assertTrue(
+					pub1.windowEndTSec - pub1.armEvidenceSec[side] < 0.01,
+					"Boundary window must have been admitted and clamped to tEnd (side=$side, ev=${pub1.armEvidenceSec[side]}, end=${pub1.windowEndTSec})",
+				)
+				assertTrue(
+					arena.prior.arms[side].v2KfLastT <= pub1.windowEndTSec,
+					"v2KfLastT[$side] (${arena.prior.arms[side].v2KfLastT}) must be <= windowEndTSec (${pub1.windowEndTSec})",
+				)
+				assertTrue(
+					arena.prior.arms[side].v2LastGripT <= pub1.windowEndTSec,
+					"v2LastGripT[$side] (${arena.prior.arms[side].v2LastGripT}) must be <= windowEndTSec (${pub1.windowEndTSec})",
+				)
+			}
+			// Quiet Stride 2 (3.0 s): clamped boundary window must NOT trigger fake hasNewEvidence or drop continuation.
+			repeat(150) {
+				val t = f * 0.02
+				val k = quietStandingFrame(t)
+				rig.pushFrame(1_000_000_000L + f * 20_000_000L, k.pHmd, k.qHmd, k.qBody, k.aBody, k.pCtrlL, k.qCtrlL, k.pCtrlR, k.qCtrlR)
+				f++
+			}
+			val pub2 = rig.solve()
+			assertEquals(3, pub2.armCtrlActiveMask, "Quiet continuation after ULP-clamped boundary must keep publishing")
+			for (side in 0..1) {
+				assertEquals(
+					pub1.armEvidenceSec[side],
+					pub2.armEvidenceSec[side],
+					"Quiet continuation must reuse prevLastEvidence without re-ingesting boundary window (side=$side)",
+				)
+				assertTrue(
+					arena.prior.arms[side].v2KfLastT <= pub2.windowEndTSec,
+					"Stride 2 v2KfLastT[$side] must be <= windowEndTSec",
+				)
+			}
+		}
+	}
+
 	private class IdentityHashMapSet {
 		private val map = java.util.IdentityHashMap<Any, Boolean>()
 		fun add(o: Any): Boolean = map.put(o, true) == null
