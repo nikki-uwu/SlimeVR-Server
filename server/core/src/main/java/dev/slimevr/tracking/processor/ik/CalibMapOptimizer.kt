@@ -241,6 +241,11 @@ private fun evalStagePredictedReduction(ctx: MapSolveContext, stageDim: Int): Do
 	return -(predLin + 0.5 * predQuad)
 }
 
+private fun isFrozenBoneParam(ctx: MapSolveContext, g: Int): Boolean = g < UnifiedCalibrationSolver.NUM_BONES ||
+	g == ctx.layout.idxFloor ||
+	g == ctx.layout.idxW6t ||
+	g == ctx.layout.idxArmKsta
+
 internal fun UnifiedCalibrationSolver.runBoxLm(
 	ctx: MapSolveContext,
 	xInit: DoubleArray,
@@ -250,6 +255,7 @@ internal fun UnifiedCalibrationSolver.runBoxLm(
 	ftol: Double,
 	xtol: Double,
 	stageMode: Int,
+	freezeBones: Boolean = false,
 ): DoubleArray {
 	require(stageMode == STAGE_BODY || stageMode == STAGE_ARM) {
 		"runBoxLm requires STAGE_BODY or STAGE_ARM, got $stageMode"
@@ -281,7 +287,8 @@ internal fun UnifiedCalibrationSolver.runBoxLm(
 			ctx.dScale[localI] = max(1e-3, sqrt(max(0.0, ctx.hMat[localI * stageDim + localI])))
 			val atLb = x[g] <= lb[g] + 1e-12 && ctx.gVec[localI] > 0.0
 			val atUb = x[g] >= ub[g] - 1e-12 && ctx.gVec[localI] < 0.0
-			ctx.fixedParam[localI] = atLb || atUb
+			val frozenBone = freezeBones && isFrozenBoneParam(ctx, g)
+			ctx.fixedParam[localI] = frozenBone || atLb || atUb
 			if (!ctx.fixedParam[localI]) {
 				val ag = abs(ctx.gVec[localI])
 				if (ag > maxProjGrad) maxProjGrad = ag
@@ -376,6 +383,7 @@ internal fun UnifiedCalibrationSolver.runStage3Irls(
 	nOuter: Int,
 	stageMode: Int,
 	baseWIrls: DoubleArray? = null,
+	freezeBones: Boolean = false,
 ): IrlsResult {
 	require(stageMode == STAGE_BODY || stageMode == STAGE_ARM) {
 		"runStage3Irls requires STAGE_BODY or STAGE_ARM, got $stageMode"
@@ -385,7 +393,9 @@ internal fun UnifiedCalibrationSolver.runStage3Irls(
 	var xCur = xStart.copyOf()
 	for (localI in stageIdx.indices) {
 		val g = stageIdx[localI]
-		xCur[g] = xStart[g].coerceIn(ctx.lb[g] + 1e-9, ctx.ub[g] - 1e-9)
+		if (!(freezeBones && isFrozenBoneParam(ctx, g))) {
+			xCur[g] = xStart[g].coerceIn(ctx.lb[g] + 1e-9, ctx.ub[g] - 1e-9)
+		}
 	}
 	val updateR3 = stageMode != STAGE_ARM
 	val armsOnly = stageMode == STAGE_ARM
@@ -400,7 +410,7 @@ internal fun UnifiedCalibrationSolver.runStage3Irls(
 		}
 	}
 	for (it in 0 until nOuter) {
-		xCur = runBoxLm(ctx, xCur, wIrls, huberK = 0.0, maxIter = if (it < nOuter - 1) 25 else 35, ftol = 1e-6, xtol = 1e-6, stageMode = stageMode)
+		xCur = runBoxLm(ctx, xCur, wIrls, huberK = 0.0, maxIter = if (it < nOuter - 1) 25 else 35, ftol = 1e-6, xtol = 1e-6, stageMode = stageMode, freezeBones = freezeBones)
 		updateFrozenWeights(ctx, xCur, updateR3Roll = updateR3, updateArmsOnly = armsOnly)
 		evalResiduals(ctx, xCur, dataWeights = null, chainMask = BIT_ALL, outRes = ctx.r0, stageMode = stageMode)
 		for (i in 0 until ctx.nData) {
@@ -1292,7 +1302,7 @@ internal fun UnifiedCalibrationSolver.computeLaplacePrecision(
 	val lPostAA = DoubleArray(pA * pA)
 	val lPriorAA = DoubleArray(pA * pA)
 	var okLPostAA = true
-	var okLPriorAA = true
+	var okLPriorAA = (pA == 0)
 	if (pA > 0) {
 		loadAndRegSum(pA, hDataAA, hPriorAA, ctx.hWork)
 		okLPostAA = IkMath.solveSpdCholeskyInPlace(pA, ctx.hWork, ctx.dummyRhs, ctx.dummyX, lPostAA, regEps = 1e-12)

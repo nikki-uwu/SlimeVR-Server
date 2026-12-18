@@ -5,6 +5,8 @@ import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
 import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
+import io.github.axisangles.ktmath.EulerAngles
+import io.github.axisangles.ktmath.EulerOrder
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -15,6 +17,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.tan
@@ -31,6 +34,14 @@ import kotlin.math.tan
  *  2. [YawGaugeLedger] single-authority `Event C` `om_yaw_comp` latch/clear across yaw reset
  *     (uncalibrated vs calibrated), mounting/full reset, and OME disable, plus strict pre-BgRef
  *     decoupling (`HeadingActuator.getOnlineAppliedYawDeg`, 0.000 deg pull from `BgRef`).
+ *  3. Calibrated-session [OnlineMountingEstimator] lock (`calibratedMountingMode`) + stale saved
+ *     offset cleanup on [IkHeadingManager] init (keeping `SessionShiftDetector` active and
+ *     preserving uncalibrated saved offsets).
+ *  4. Contraction-safe `!hasObs` slew recovery: static/seated hold (`0.0000 deg`), full upright
+ *     active unwind of stale offset to `~0 deg` with opposite-sign zero clamp, and zero outward
+ *     `!hasObs` runaway on brief `!slipActive` blips.
+ *  5. Low-excitation thigh (`0.70 < l1Sqrt < 1.00`) world-plane reference does not veto a clean
+ *     shin (`+15 deg`), while off-plane shin (`> 18 deg`) or poked thigh still rejects shin.
  *
  * Tier: Tier 1 (parallel-safe, zero shared mutable state).
  * Headroom budget: <= 1 CPU core, < 128 MB RAM.
@@ -90,7 +101,17 @@ class Brick3OmeTest {
 			out3[2] = y2
 		}
 
-		private fun make9TrackerSkeleton(tmpDir: Path): Pair<HumanSkeleton, IkHeadingManager> {
+		private fun quatRightMulY(q: Quaternion, rad: Double): Quaternion {
+			val h = 0.5 * rad
+			return (q * Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f)).unit()
+		}
+
+		private fun quatLeftMulY(rad: Double, q: Quaternion): Quaternion {
+			val h = 0.5 * rad
+			return (Quaternion(cos(h).toFloat(), 0f, sin(h).toFloat(), 0f) * q).unit()
+		}
+
+		private fun make9TrackerSkeleton(tmpDir: Path, cfgName: String = "brick3_ome.yml"): Pair<HumanSkeleton, IkHeadingManager> {
 			val head = Tracker(
 				device = null,
 				id = 0,
@@ -143,7 +164,7 @@ class Brick3OmeTest {
 			}
 			val hpm = HumanPoseManager(all)
 			val skel = HumanSkeleton(hpm, all)
-			val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve("brick3_ome.yml"), startBackgroundWorker = false)
+			val mgr = IkHeadingManager(skel, configPath = tmpDir.resolve(cfgName), startBackgroundWorker = false)
 			return skel to mgr
 		}
 	}
@@ -412,5 +433,314 @@ class Brick3OmeTest {
 		} finally {
 			mgr.shutdown()
 		}
+	}
+
+	@Test
+	fun testCalibratedSessionOmeLockAndInitStaleCleanup(@TempDir tmpDir: Path) {
+		val (skel, mgr) = make9TrackerSkeleton(tmpDir, "cal_lock.yml")
+		try {
+			val om = mgr.onlineMounting
+			val ledger = mgr.yawGaugeLedger
+			val shift = mgr.sessionShiftDetector
+			om.enabled = true
+			var persistCalls = 0
+			om.setPersistCallback { persistCalls++ }
+
+			// 1. Calibrated mounting reset locks OME; stepFromBus is a strict no-op with 0 persistence.
+			mgr.onMountingReset(yawResetIncluded = true, sharkCalibrated = true)
+			assertTrue(om.calibratedMountingMode, "Calibrated mounting reset must lock OME")
+			assertTrue(shift.enabled, "SessionShiftDetector must remain active when OME is calibrated-locked")
+
+			val bus = FrontEndSignalBus()
+			val ps = PostureAndStandingState().apply { setExpectedEyeHeightM(1.65) }
+			val rAdj = DoubleArray(81)
+			val aWorld = DoubleArray(27)
+			val ages = DoubleArray(9) { 5.0 }
+			val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
+			val qHmd = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+			val qTwist20 = quatRightMulY(Quaternion.IDENTITY, 20.0 * DEG_TO_RAD)
+			for (step in 0 until 450) {
+				val t = step * 0.02
+				val dt = if (step == 0) 0.0 else 0.02
+				pHmd[2] = if (step < 100) 0.0 else -0.65 * (t - 2.0)
+				val phase = 2.0 * PI * 1.45 * max(0.0, t - 2.0)
+				val qRTh = quatRightMulY(EulerAngles(EulerOrder.YZX, (0.48 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion(), 20.0 * DEG_TO_RAD)
+				val qRSh = quatRightMulY(EulerAngles(EulerOrder.YZX, (-0.55 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion(), 20.0 * DEG_TO_RAD)
+				val qLTh = quatRightMulY(EulerAngles(EulerOrder.YZX, (0.48 * sin(phase)).toFloat(), 0f, 0f).toQuaternion(), -20.0 * DEG_TO_RAD)
+				val qLSh = quatRightMulY(EulerAngles(EulerOrder.YZX, (-0.55 * sin(phase)).toFloat(), 0f, 0f).toQuaternion(), -20.0 * DEG_TO_RAD)
+				val qs = arrayOf(Quaternion.IDENTITY, Quaternion.IDENTITY, qTwist20, qLTh, qRTh, qLSh, qRSh, Quaternion.IDENTITY, Quaternion.IDENTITY)
+				for (k in 0 until 9) IkMath.quatToMat3(qs[k], rAdj, k * 9)
+				bus.stepDirect(dt, aWorld, rAdj, pHmd, qHmd, true, ages, 0.0)
+				ps.stepFromRAdjAndBus(dt, pHmd[0], pHmd[1], pHmd[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus)
+				om.stepFromBus((t * 1e9).toLong() + 1_000_000_000L, bus, ps, null)
+			}
+			assertEquals(0.0, om.acceptedSec, 1e-9, "Calibrated-locked OME must accept 0.0 s")
+			assertEquals(0, persistCalls, "Calibrated-locked OME must trigger 0 persist callbacks")
+			for (k in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+				assertEquals(0.0f, om.offsetsDeg[k], 1e-6f, "Calibrated-locked slot $k must stay 0.0 deg")
+			}
+
+			// 2. onYawReset keeps calibrated lock & latchYawComp == false; onFullReset & manual mount unlock it.
+			mgr.onYawReset()
+			assertTrue(om.calibratedMountingMode, "onYawReset must keep calibratedMountingMode == true")
+			assertFalse(ledger.hasNonZeroComp, "Calibrated onYawReset must not latch om_yaw_comp")
+			assertEquals(0.0f, om.getYawCompRad(OnlineMountingEstimator.SLOT_CHEST), 1e-6f)
+
+			mgr.onFullReset()
+			assertFalse(om.calibratedMountingMode, "onFullReset must unlock calibratedMountingMode")
+
+			mgr.onMountingReset(yawResetIncluded = true, sharkCalibrated = true)
+			assertTrue(om.calibratedMountingMode)
+			mgr.onMountingReset(yawResetIncluded = false)
+			assertFalse(om.calibratedMountingMode, "Manual onMountingReset must unlock calibratedMountingMode")
+		} finally {
+			mgr.shutdown()
+		}
+
+		// 3. IkHeadingManager.init() clears stale savedMountingOffsetsDeg when sharkMountingCalibrated=true,
+		//    and preserves them when sharkMountingCalibrated=false.
+		val calCfgPath = tmpDir.resolve("init_cal_true.yml")
+		IkHeadingConfigManager(calCfgPath).save(
+			IkHeadingConfig().apply {
+				sharkMountingCalibrated = true
+				savedMountingOffsetsDeg = arrayListOf(0.0, 25.0, -25.0, 0.0, 20.0, 0.0, 0.0)
+				savedMountingTimestampMs = 123456789L
+			},
+		)
+		val (_, mgrCal) = make9TrackerSkeleton(tmpDir, "init_cal_true.yml")
+		try {
+			assertTrue(mgrCal.onlineMounting.calibratedMountingMode)
+			for (k in 0 until OnlineMountingEstimator.NUM_SLOTS) {
+				assertEquals(0.0f, mgrCal.onlineMounting.offsetsDeg[k], 1e-6f, "Init with sharkMountingCalibrated=true must clear slot $k")
+			}
+			val reloaded = IkHeadingConfigManager(calCfgPath).load()
+			assertTrue(reloaded.savedMountingOffsetsDeg.isEmpty(), "Stale savedMountingOffsetsDeg must be cleared on disk")
+			assertEquals(0L, reloaded.savedMountingTimestampMs, "Stale savedMountingTimestampMs must be cleared on disk")
+		} finally {
+			mgrCal.shutdown()
+		}
+
+		val uncalCfgPath = tmpDir.resolve("init_cal_false.yml")
+		IkHeadingConfigManager(uncalCfgPath).save(
+			IkHeadingConfig().apply {
+				sharkMountingCalibrated = false
+				savedMountingOffsetsDeg = arrayListOf(1.5, 12.0, -10.0, 2.0, 8.0, -3.0, 4.0)
+				savedMountingTimestampMs = 987654321L
+			},
+		)
+		val (_, mgrUncal) = make9TrackerSkeleton(tmpDir, "init_cal_false.yml")
+		try {
+			assertFalse(mgrUncal.onlineMounting.calibratedMountingMode)
+			assertEquals(12.0f, mgrUncal.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_WAIST], 1e-4f)
+			assertEquals(-10.0f, mgrUncal.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_CHEST], 1e-4f)
+			assertEquals(8.0f, mgrUncal.onlineMounting.offsetsDeg[OnlineMountingEstimator.SLOT_R_TH], 1e-4f)
+			val reloadedUncal = IkHeadingConfigManager(uncalCfgPath).load()
+			assertEquals(7, reloadedUncal.savedMountingOffsetsDeg.size, "Uncalibrated savedMountingOffsetsDeg must be preserved")
+		} finally {
+			mgrUncal.shutdown()
+		}
+		assertTrue(skel.hipBone.getLocalRotation().w.isFinite())
+	}
+
+	@Test
+	fun testContractionSafeSlewRecoveryStaticHoldAndNoOutwardBlipRunaway() {
+		val mEstField = OnlineMountingEstimator::class.java.getDeclaredField("mEst").apply { isAccessible = true }
+		val mHatField = OnlineMountingEstimator::class.java.getDeclaredField("mHat").apply { isAccessible = true }
+		val evField = OnlineMountingEstimator::class.java.getDeclaredField("evidenceS").apply { isAccessible = true }
+		val minEvField = OnlineMountingEstimator::class.java.getDeclaredField("lastMinEvReq").apply { isAccessible = true }
+
+		// Part A & B: Seed stale CHEST = -20 deg, snap mEst near 0 deg via brief clean forward bend,
+		// verify static & seated hold (0.0000 deg), then verify active upright walk (!hasObs) unwinds cleanly to ~0 deg.
+		val ome = OnlineMountingEstimator()
+		assertTrue(ome.loadSavedOffsetsDeg(listOf(0.0, 0.0, -20.0, 0.0, 0.0, 0.0, 0.0)))
+		val bus = FrontEndSignalBus()
+		val ps = PostureAndStandingState().apply { setExpectedEyeHeightM(1.65) }
+		val rAdj = DoubleArray(81)
+		val aWorld = DoubleArray(27)
+		val ages = DoubleArray(9) { 5.0 }
+		val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
+		val qHmd = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+
+		fun setIdentityAll() {
+			for (k in 0 until 9) IkMath.quatToMat3(Quaternion.IDENTITY, rAdj, k * 9)
+		}
+
+		var step = 0
+		fun runStep(dt: Double) {
+			val t = step * 0.02
+			bus.stepDirect(dt, aWorld, rAdj, pHmd, qHmd, true, ages, 0.0)
+			ps.stepFromRAdjAndBus(dt, pHmd[0], pHmd[1], pHmd[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus)
+			ome.stepFromBus((t * 1e9).toLong() + 1_000_000_000L, bus, ps, null)
+			step++
+		}
+
+		// Warmup upright standing (2 s)
+		setIdentityAll()
+		for (i in 0 until 100) runStep(if (i == 0) 0.0 else 0.02)
+
+		// Brief forward bend (1.4 s held at -40 deg pitch, 0 deg mount error -> mEst snaps near 0, mHat still lags < -14 deg)
+		for (i in 0 until 100) {
+			val frac = when {
+				i < 15 -> i / 15.0
+				i < 85 -> 1.0
+				else -> (100 - i) / 15.0
+			}
+			val qBend = EulerAngles(EulerOrder.YZX, (-0.70 * frac).toFloat(), 0f, 0f).toQuaternion()
+			setIdentityAll()
+			IkMath.quatToMat3(qBend, rAdj, OnlineMountingEstimator.SLOT_HIP * 9)
+			IkMath.quatToMat3(qBend, rAdj, OnlineMountingEstimator.SLOT_WAIST * 9)
+			IkMath.quatToMat3(qBend, rAdj, OnlineMountingEstimator.SLOT_CHEST * 9)
+			pHmd[1] = 1.65 - 0.35 * frac
+			pHmd[2] = -0.25 * frac
+			runStep(0.02)
+		}
+		pHmd[1] = 1.65
+		pHmd[2] = 0.0
+		setIdentityAll()
+
+		val mEstArr = mEstField.get(ome) as DoubleArray
+		val mHatArr = mHatField.get(ome) as DoubleArray
+		val evArr = evField.get(ome) as DoubleArray
+		val chIdx = OnlineMountingEstimator.SLOT_CHEST
+		assertTrue(abs(mEstArr[chIdx] * RAD_TO_DEG) < 3.0, "Expected brief bend to pull CHEST mEst near 0 (got ${mEstArr[chIdx] * RAD_TO_DEG})")
+		val hatAfterBendDeg = mHatArr[chIdx] * RAD_TO_DEG
+		assertTrue(hatAfterBendDeg < -14.0, "Expected CHEST mHat to still lag < -14 deg after brief bend (got $hatAfterBendDeg)")
+
+		// (a1) Static standing for 6 s: mHat must hold strictly 0.0000 deg change
+		for (i in 0 until 300) runStep(0.02)
+		assertEquals(hatAfterBendDeg, mHatArr[chIdx] * RAD_TO_DEG, 1e-6, "Static standing must hold mHat strictly frozen")
+
+		// (a2) Seated / low-height posture (hRatio < 0.55) with torso yaw wiggle: mHat must hold strictly 0.0000 deg change
+		pHmd[1] = 0.85
+		for (i in 0 until 200) {
+			val qWig = EulerAngles(EulerOrder.YZX, 0f, (0.35 * sin(2.0 * PI * 0.8 * i * 0.02)).toFloat(), 0f).toQuaternion()
+			setIdentityAll()
+			IkMath.quatToMat3(qWig, rAdj, chIdx * 9)
+			runStep(0.02)
+		}
+		assertEquals(hatAfterBendDeg, mHatArr[chIdx] * RAD_TO_DEG, 1e-6, "Low/seated posture must hold mHat strictly frozen")
+
+		// (b) Active upright slow walk (0.35 m/s: > SLEW_ACTIVE_SPD_MIN=0.25, < SPD_MIN=0.48 => !hasObs) for 10 s:
+		//     mHat must unwind all the way to ~0 deg cleanly.
+		setIdentityAll()
+		pHmd[1] = 1.65
+		val zStart = pHmd[2]
+		for (i in 0 until 500) {
+			pHmd[2] = zStart - 0.35 * (i * 0.02)
+			runStep(0.02)
+		}
+		assertTrue(abs(mHatArr[chIdx] * RAD_TO_DEG) <= 0.5, "Active upright walk must unwind stale CHEST mHat to <= 0.5 deg (got ${mHatArr[chIdx] * RAD_TO_DEG})")
+
+		// (c) No outward blip runaway from mHat=0 (!slipActive) & opposite-sign unwind clamps at 0.0 deg
+		val ome2 = OnlineMountingEstimator()
+		val mEst2 = mEstField.get(ome2) as DoubleArray
+		val mHat2 = mHatField.get(ome2) as DoubleArray
+		val ev2 = evField.get(ome2) as DoubleArray
+		val minEv2 = minEvField.get(ome2) as DoubleArray
+		val bus2 = FrontEndSignalBus()
+		val ps2 = PostureAndStandingState().apply { setExpectedEyeHeightM(1.65) }
+		val p2 = doubleArrayOf(0.0, 1.65, 0.0)
+		setIdentityAll()
+		for (i in 0 until 100) {
+			val dt = if (i == 0) 0.0 else 0.02
+			bus2.stepDirect(dt, aWorld, rAdj, p2, qHmd, true, ages, 0.0)
+			ps2.stepFromRAdjAndBus(dt, p2[0], p2[1], p2[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus2)
+			ome2.stepFromBus((i * 0.02 * 1e9).toLong() + 1_000_000_000L, bus2, ps2, null)
+		}
+		// Inject outward blip on R_TH (mHat=0, mEst=+16, ev=1.4, !slipActive) and opposite-sign unwind on L_TH (mHat=+10, mEst=-4, ev=2.0)
+		val rTh = OnlineMountingEstimator.SLOT_R_TH
+		val lTh = OnlineMountingEstimator.SLOT_L_TH
+		mHat2[rTh] = 0.0
+		mEst2[rTh] = 16.0 * DEG_TO_RAD
+		ev2[rTh] = 1.4
+		minEv2[rTh] = 0.55
+		mHat2[lTh] = 10.0 * DEG_TO_RAD
+		mEst2[lTh] = -4.0 * DEG_TO_RAD
+		ev2[lTh] = 2.0
+		minEv2[lTh] = 0.55
+
+		for (i in 100 until 500) {
+			p2[2] = -0.35 * ((i - 100) * 0.02)
+			bus2.stepDirect(0.02, aWorld, rAdj, p2, qHmd, true, ages, 0.0)
+			ps2.stepFromRAdjAndBus(0.02, p2[0], p2[1], p2[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus2)
+			ome2.stepFromBus((i * 0.02 * 1e9).toLong() + 1_000_000_000L, bus2, ps2, null)
+		}
+		assertEquals(0.0, mHat2[rTh] * RAD_TO_DEG, 1e-6, "Brief outward blip (!slipActive) must NOT slew mHat outward on !hasObs ticks")
+		assertEquals(0.0, mHat2[lTh] * RAD_TO_DEG, 1e-6, "Opposite-sign unwind (!slipActive) must clamp cleanly at 0.0 deg without crossing zero")
+		assertTrue(evArr[chIdx] >= 0.6)
+	}
+
+	@Test
+	fun testLowExcitationThighDoesNotVetoCleanShinAndOffPlaneOrPokeStillRejects() {
+		fun runLegSwingCase(shinWorldYawOffsetDeg: Double, pokeRightThigh: Boolean): FloatArray {
+			val est = OnlineMountingEstimator()
+			val bus = FrontEndSignalBus()
+			val ps = PostureAndStandingState().apply { setExpectedEyeHeightM(1.65) }
+			val rAdj = DoubleArray(81)
+			val aWorld = DoubleArray(27)
+			val ages = DoubleArray(9) { 5.0 }
+			val pHmd = doubleArrayOf(0.0, 1.65, 0.0)
+			val qHmd = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+
+			// 2 s upright warmup
+			for (i in 0 until 100) {
+				val dt = if (i == 0) 0.0 else 0.02
+				for (k in 0 until 9) IkMath.quatToMat3(Quaternion.IDENTITY, rAdj, k * 9)
+				bus.stepDirect(dt, aWorld, rAdj, pHmd, qHmd, true, ages, 0.0)
+				ps.stepFromRAdjAndBus(dt, pHmd[0], pHmd[1], pHmd[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus)
+				est.stepFromBus((i * 0.02 * 1e9).toLong() + 1_000_000_000L, bus, ps, null)
+			}
+
+			// 10 s straight walk at 0.58 m/s:
+			// R_TH amplitude 0.132 rad at 1.45 Hz -> l1Sqrt ~ 0.85 rad/s (0.70 < 0.85 < 1.00 = L1_TH_MIN)
+			// R_SH amplitude -0.45 rad at 1.45 Hz -> l1Sqrt ~ 2.90 rad/s (> 1.35 = L1_SH_MIN), +15 deg mount offset
+			for (i in 100 until 600) {
+				val t = i * 0.02
+				val phase = 2.0 * PI * 1.45 * (t - 2.0)
+				pHmd[0] = 0.0
+				pHmd[1] = 1.65 + 0.015 * sin(2.0 * phase)
+				pHmd[2] = -0.58 * (t - 2.0)
+
+				val qRTh = EulerAngles(EulerOrder.YZX, (0.132 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion()
+				val qRShBase = EulerAngles(EulerOrder.YZX, (-0.45 * sin(phase + PI)).toFloat(), 0f, 0f).toQuaternion()
+				val qRShWorld = if (abs(shinWorldYawOffsetDeg) > 1e-6) {
+					quatLeftMulY(shinWorldYawOffsetDeg * DEG_TO_RAD, qRShBase)
+				} else {
+					qRShBase
+				}
+				val qRSh = quatRightMulY(qRShWorld, 15.0 * DEG_TO_RAD)
+				val qLTh = EulerAngles(EulerOrder.YZX, (0.45 * sin(phase)).toFloat(), 0f, 0f).toQuaternion()
+				val qLSh = EulerAngles(EulerOrder.YZX, (-0.50 * sin(phase)).toFloat(), 0f, 0f).toQuaternion()
+
+				val qs = arrayOf(Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, qLTh, qRTh, qLSh, qRSh, Quaternion.IDENTITY, Quaternion.IDENTITY)
+				for (k in 0 until 9) {
+					IkMath.quatToMat3(qs[k], rAdj, k * 9)
+					ages[k] = 5.0
+				}
+				if (pokeRightThigh && i % 15 == 0) {
+					ages[OnlineMountingEstimator.SLOT_R_TH] = 1e9
+				}
+				aWorld[6] = 0.0
+				aWorld[7] = 0.35 * sin(phase)
+				aWorld[8] = -0.45 * cos(phase)
+				bus.stepDirect(0.02, aWorld, rAdj, pHmd, qHmd, true, ages, 0.0)
+				ps.stepFromRAdjAndBus(0.02, pHmd[0], pHmd[1], pHmd[2], true, 0.0, 0.0, 0.0, 1.0, true, rAdj, true, bus)
+				est.stepFromBus((t * 1e9).toLong() + 1_000_000_000L, bus, ps, null)
+			}
+			return est.offsetsDeg
+		}
+
+		// 1. Aligned world plane + soft R_TH (l1 ~ 0.85): R_SH adapts cleanly (> 5 deg), R_TH stays 0.0 deg
+		val aligned = runLegSwingCase(shinWorldYawOffsetDeg = 0.0, pokeRightThigh = false)
+		assertTrue(aligned[OnlineMountingEstimator.SLOT_R_SH] > 5.0f, "Clean R_SH must adapt despite low-l1 R_TH (got ${aligned[6]})")
+		assertEquals(0.0f, aligned[OnlineMountingEstimator.SLOT_R_TH], 1e-4f, "Sub-threshold R_TH (l1 ~ 0.85 < 1.00) must not adapt itself")
+
+		// 2. Off-plane R_SH (+30 deg world swing mismatch > 18 deg): R_SH must be rejected
+		val offPlane = runLegSwingCase(shinWorldYawOffsetDeg = 30.0, pokeRightThigh = false)
+		assertEquals(0.0f, offPlane[OnlineMountingEstimator.SLOT_R_SH], 1e-4f, "Off-plane R_SH (> 18 deg world mismatch) must stay 0.0 deg")
+
+		// 3. Poked R_TH (repeated dropout cooldown): R_SH must be rejected
+		val poked = runLegSwingCase(shinWorldYawOffsetDeg = 0.0, pokeRightThigh = true)
+		assertEquals(0.0f, poked[OnlineMountingEstimator.SLOT_R_SH], 1e-4f, "Poked R_TH must veto R_SH adaptation")
 	}
 }

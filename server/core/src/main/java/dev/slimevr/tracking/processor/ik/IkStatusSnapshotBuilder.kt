@@ -8,6 +8,7 @@ import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -286,7 +287,7 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 	val gE8 = trackerPositionEstimator.isEdgeGreen(IkDefaults.EDGE_HIP_CHEST_DIRECT) ||
 		trackerPositionEstimator.isEdgeWarmTrusted(IkDefaults.EDGE_HIP_CHEST_DIRECT)
 
-	// 0: HIP (prefer well-conditioned E2/E3 HIP->L/R_THIGH over E0 HIP->WAIST or 6T E8 HIP->CHEST)
+	// 0: HIP (prefer well-conditioned E2/E3 for axial Y, and spine-centerline E0/E8 for horizontal XZ so HIP shares WAIST's depth frame)
 	run {
 		val gW = trackerPositionEstimator.isEdgeGreen(0) || trackerPositionEstimator.isEdgeWarmTrusted(0)
 		val useL = trackerPositionEstimator.isEdgeGreen(2) || trackerPositionEstimator.isEdgeWarmTrusted(2)
@@ -313,7 +314,19 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 				sz += -u6Scratch[2]
 				c++
 			}
-			doubleArrayOf(sx / c, sy / c, sz / c)
+			var rx = sx / c
+			val ry = sy / c
+			var rz = sz / c
+			if (gW) {
+				trackerPositionEstimator.copyEdgeU(0, u6Scratch)
+				rx = -u6Scratch[0]
+				rz = -u6Scratch[2]
+			} else if (gE8) {
+				trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
+				rx = -u6Scratch[0]
+				rz = -u6Scratch[2]
+			}
+			doubleArrayOf(rx, ry, rz)
 		} else if (gW) {
 			trackerPositionEstimator.copyEdgeU(0, u6Scratch)
 			doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
@@ -330,7 +343,7 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 		)
 	}
 
-	// 1: WAIST (bone head = WAIST->CHEST joint; in 6T WAIST+CHEST waist occupies OTPE slot 0 -> E2/E3/E8)
+	// 1: WAIST (bone head = WAIST->CHEST joint; in 6T WAIST+CHEST waist occupies OTPE slot 0 -> E2/E3 axial Y with E8 spine-centerline XZ)
 	run {
 		val learned: Boolean
 		val rawLoc: DoubleArray
@@ -358,7 +371,15 @@ private fun IkHeadingManager.buildTrackerVisuals(ahSnap: HeadingActuator.Heading
 					sz += -u6Scratch[2]
 					c++
 				}
-				doubleArrayOf(sx / c, sy / c, sz / c)
+				var rx = sx / c
+				val ry = sy / c
+				var rz = sz / c
+				if (gE8) {
+					trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
+					rx = -u6Scratch[0]
+					rz = -u6Scratch[2]
+				}
+				doubleArrayOf(rx, ry, rz)
 			} else if (gE8) {
 				trackerPositionEstimator.copyEdgeU(IkDefaults.EDGE_HIP_CHEST_DIRECT, u6Scratch)
 				doubleArrayOf(-u6Scratch[0], -u6Scratch[1], -u6Scratch[2])
@@ -583,10 +604,9 @@ private fun IkHeadingManager.makeVisual(
 			else -> 0.0
 		}
 		val isShinTibialBow = outerSign != 0.0 &&
-			outerSign * nx > 0.15 &&
-			outerSign * ux < 0.0 &&
 			nz < 0.0 &&
-			uz > 0.0
+			uz > 0.0 &&
+			(outerSign * nx > 0.15 || (abs(nx) > 0.15 && ux * nx >= 0.0))
 		if (learned && !isShinTibialBow && horizR > 0.012 && dot < -0.15 * horizR) {
 			nx = -nx
 			nz = -nz

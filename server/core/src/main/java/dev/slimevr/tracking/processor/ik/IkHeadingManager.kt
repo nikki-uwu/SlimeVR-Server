@@ -342,14 +342,22 @@ class IkHeadingManager(
 			}
 		}
 		if (cfg.savedMountingOffsetsDeg.isNotEmpty()) {
-			val okMount = onlineMounting.loadSavedOffsetsDeg(cfg.savedMountingOffsetsDeg)
-			if (okMount) {
-				LogManager.info("[OnlineMountingEstimator] Loaded saved mounting offsets from ik_heading_config.yml")
-			} else {
-				LogManager.warning("[OnlineMountingEstimator] Discarding corrupted saved mounting offsets from ik_heading_config.yml")
+			if (cfg.sharkMountingCalibrated) {
+				LogManager.info("[OnlineMountingEstimator] Clearing stale saved mounting offsets while sharkMountingCalibrated=true")
 				updateConfig {
 					it.savedMountingOffsetsDeg.clear()
 					it.savedMountingTimestampMs = 0L
+				}
+			} else {
+				val okMount = onlineMounting.loadSavedOffsetsDeg(cfg.savedMountingOffsetsDeg)
+				if (okMount) {
+					LogManager.info("[OnlineMountingEstimator] Loaded saved mounting offsets from ik_heading_config.yml")
+				} else {
+					LogManager.warning("[OnlineMountingEstimator] Discarding corrupted saved mounting offsets from ik_heading_config.yml")
+					updateConfig {
+						it.savedMountingOffsetsDeg.clear()
+						it.savedMountingTimestampMs = 0L
+					}
 				}
 			}
 		}
@@ -531,6 +539,7 @@ class IkHeadingManager(
 		yawGaugeLedger.setCalibratedMode(calibrated)
 		autoHeading.setCalibratedMountingMode(calibrated)
 		backgroundReferenceEstimator.setCalibratedMountingMode(calibrated)
+		onlineMounting.setCalibratedMountingMode(calibrated)
 	}
 
 	private fun syncCalibratedArmContext(armCalMask: Int, gripRayAndDist: DoubleArray?) {
@@ -885,7 +894,7 @@ class IkHeadingManager(
 						}
 					}
 				}
-				if (onlineMounting.enabled && !pausedByAutoBone) {
+				if (onlineMounting.enabled && !onlineMounting.calibratedMountingMode && !pausedByAutoBone) {
 					onlineMounting.stepFromBus(
 						nowNs = nowNs,
 						bus = frontEndBus,

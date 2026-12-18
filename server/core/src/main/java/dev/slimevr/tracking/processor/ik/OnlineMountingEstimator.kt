@@ -65,6 +65,9 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		private const val SPD_MIN = 0.48
 		private const val L1_TH_MIN = 1.00
 		private const val L1_SH_MIN = 1.35
+		private const val L1_SWING_REF_MIN = 0.70
+		private const val SLEW_ACTIVE_SPD_MIN = 0.25
+		private const val SLEW_ACTIVE_OM_MIN_DEG = 20.0
 		private const val WHP_MAX_DEG_S = 28.0
 		private const val D_SWING_MAX_DEG = 18.0
 		private const val LEG_MIN_EV_S = 0.55
@@ -123,6 +126,22 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 	var enabled: Boolean = true
 
 	@Volatile
+	var calibratedMountingMode: Boolean = false
+		private set
+
+	@Synchronized
+	fun setCalibratedMountingMode(calibrated: Boolean) {
+		if (calibratedMountingMode == calibrated) return
+		calibratedMountingMode = calibrated
+		if (calibrated) {
+			slipAccumS.fill(0.0)
+			slipDir.fill(0.0)
+			slipActive.fill(false)
+			clearSignalBuffers()
+		}
+	}
+
+	@Volatile
 	var acceptedSec: Double = 0.0
 		private set
 
@@ -146,6 +165,8 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 	private val slipDir = DoubleArray(NUM_SLOTS)
 	private val slipActive = BooleanArray(NUM_SLOTS)
 	private val pokeCooldownS = DoubleArray(NUM_SLOTS)
+	private val lastSlewDegS = DoubleArray(NUM_SLOTS) { NORMAL_SLEW_DEG_S }
+	private val lastMinEvReq = DoubleArray(NUM_SLOTS) { k -> if (k < 3) TORSO_MIN_EV_S else LEG_MIN_EV_S }
 
 	// Decimation & OME-specific recent-upright tracking
 	private var hasLastStep = false
@@ -311,6 +332,8 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		slipDir[slot] = 0.0
 		slipActive[slot] = false
 		pokeCooldownS[slot] = 0.0
+		lastSlewDegS[slot] = NORMAL_SLEW_DEG_S
+		lastMinEvReq[slot] = if (slot < 3) TORSO_MIN_EV_S else LEG_MIN_EV_S
 		yawGaugeLedger.resetSlot(slot)
 		// Relative cues share a moving reference. Keep other learned mounts, retire partial motion.
 		clearSignalBuffers()
@@ -382,6 +405,8 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 			mEst[k] = rad
 			mHat[k] = rad
 			evidenceS[k] = if (abs(clamped) > 1e-3) 1.0 else 0.0
+			lastSlewDegS[k] = NORMAL_SLEW_DEG_S
+			lastMinEvReq[k] = if (k < 3) TORSO_MIN_EV_S else LEG_MIN_EV_S
 			if (k == SLOT_CHEST) chestMountMeasured = evidenceS[k] > 0.0
 			lastPersistedDeg[k] = clamped
 			cachedMountRad[k] = Float.NaN
@@ -413,6 +438,10 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		slipDir.fill(0.0)
 		slipActive.fill(false)
 		pokeCooldownS.fill(0.0)
+		lastSlewDegS.fill(NORMAL_SLEW_DEG_S)
+		for (k in 0 until NUM_SLOTS) {
+			lastMinEvReq[k] = if (k < 3) TORSO_MIN_EV_S else LEG_MIN_EV_S
+		}
 		slotOptical.fill(false)
 		slotAccelTrusted.fill(true)
 		cachedMountRad.fill(Float.NaN)
@@ -553,7 +582,7 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		posture: PostureAndStandingState,
 		autoHeading: HeadingActuator? = null,
 	) {
-		if (!enabled) return
+		if (!enabled || calibratedMountingMode) return
 		if (bus.stepSeq <= 0L) return
 		if (!bus.hmdFresh || !bus.hasPositionalHmd || !bus.hasQHmd) {
 			hmdSvfInit = false
@@ -1126,9 +1155,35 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		if (tickDt >= DT_UPDATE_S - 1e-6) {
 			val dtUpd = tickDt
 			tickDt = 0.0
+			val activeSlewMask = computeActiveSlewMask(hmdOk, hasStandY, hRatio, is6T)
 			evalLegZonesB(tCur, tickWdir)
-			updateKalmanAndPersist(tCur, dtUpd, tickLatestAPtr, tickLatestTwPtr, is6T)
+			updateKalmanAndPersist(tCur, dtUpd, tickLatestAPtr, tickLatestTwPtr, is6T, activeSlewMask)
 		}
+	}
+
+	private fun computeActiveSlewMask(
+		hmdOk: Boolean,
+		hasStandY: Boolean,
+		hRatio: Double,
+		is6T: Boolean,
+	): Int {
+		if (!hmdOk || !hasStandY || resetCooldownS > 0.0 || ahPausedPosture) return 0
+		if (hRatio < 0.55) return 0
+		if (!tkOk[SLOT_L_SH] || !tkOk[SLOT_R_SH] || ry[SLOT_L_SH] <= 0.70 || ry[SLOT_R_SH] <= 0.70) return 0
+		val uprightTorso = tickRecentlyUpright || (tkOk[SLOT_HIP] && tkOk[SLOT_CHEST] && ry[SLOT_HIP] >= 0.75 && ry[SLOT_CHEST] >= 0.75)
+		if (!uprightTorso) return 0
+		val walking = tickSpd >= SLEW_ACTIVE_SPD_MIN
+		var mask = 0
+		for (k in 0 until NUM_SLOTS) {
+			if (is6T && k == SLOT_WAIST) continue
+			if (!tkOk[k] || slotOptical[k] || !slotAccelTrusted[k] || pokeCooldownS[k] > 0.0) continue
+			val maxOm = if (k < 3) 150.0 else 450.0
+			val moving = walking || (omMagDeg[k] >= SLEW_ACTIVE_OM_MIN_DEG && omMagDeg[k] <= maxOm)
+			if (moving) {
+				mask = mask or (1 shl k)
+			}
+		}
+		return mask
 	}
 
 	private fun evalLegZonesB(tCur: Double, wdir: Double) {
@@ -1208,6 +1263,25 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 				if (durV < LEG_MIN_DUR_S || nv < LEG_MIN_SAMPLES) continue
 
 				val invN = 1.0 / nv
+				// World-frame swing plane is invariant to right-side mounting twist, so evaluate
+				// it before local mounting gates so a softly swung thigh (e.g. l1Sqrt ~ 0.86)
+				// does not veto a clean shin observation that passes all its own gates.
+				IkMath.svd2x2MountAxisInto(sumWxx * invN, sumWxz * invN, sumWzz * invN, svdOut4)
+				var wvx = svdOut4[0]
+				var wvz = svdOut4[1]
+				val planW = svdOut4[2]
+				val l1WSqrt = sqrt(max(0.0, svdOut4[3]))
+				if (planW >= PLAN_OM_MIN && l1WSqrt >= L1_SWING_REF_MIN) {
+					val rx = cos(wdir)
+					val rz = -sin(wdir)
+					if (wvx * rx + wvz * rz < 0.0) {
+						wvx = -wvx
+						wvz = -wvz
+					}
+					zoneWorldAng[k] = atan2(wvz, wvx)
+					zoneWorldAngValid[k] = true
+				}
+
 				IkMath.svd2x2MountAxisInto(sumXx * invN, sumXz * invN, sumZz * invN, svdOut4)
 				var vxP = svdOut4[0]
 				var vzP = svdOut4[1]
@@ -1257,18 +1331,6 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 				val mRawLeg = IkMath.wrapRad(0.70 * angOm + 0.30 * angVown)
 				if (abs(mRawLeg) > 40.0 * DEG_TO_RAD) continue
 
-				IkMath.svd2x2MountAxisInto(sumWxx * invN, sumWxz * invN, sumWzz * invN, svdOut4)
-				var wvx = svdOut4[0]
-				var wvz = svdOut4[1]
-				val rx = cos(wdir)
-				val rz = -sin(wdir)
-				if (wvx * rx + wvz * rz < 0.0) {
-					wvx = -wvx
-					wvz = -wvz
-				}
-				zoneWorldAng[k] = atan2(wvz, wvx)
-				zoneWorldAngValid[k] = true
-
 				val dbUse = if (k == thK) DB_TH_DEG else DB_SH_DEG
 				val mEff = IkMath.rampDeadbandRad(mRawLeg, dbUse, DEADBAND_RAMP_DEG)
 				val planCap = min(planOm * planOm, 25.0)
@@ -1295,6 +1357,7 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 		latestAPtr: Int,
 		latestTwPtr: Int,
 		is6T: Boolean,
+		activeSlewMask: Int,
 	) {
 		for (k in 0 until NUM_SLOTS) {
 			if (is6T && k == SLOT_WAIST) continue
@@ -1394,57 +1457,69 @@ class OnlineMountingEstimator @JvmOverloads constructor(
 				minEvReq = LEG_MIN_EV_S
 			}
 
-			if (!hasObs) {
-				slipAccumS[k] = max(0.0, slipAccumS[k] - 0.5 * dtUpd)
-				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mHat[k])) < 1.5 * DEG_TO_RAD) {
-					slipActive[k] = false
-				}
-				continue
-			}
-
-			val innov = IkMath.wrapRad(mObs - mEst[k])
-			if (abs(innov) > 6.0 * DEG_TO_RAD && evidenceS[k] >= 1.0) {
-				val sgn = if (innov > 0.0) 1.0 else -1.0
-				slipAccumS[k] = if (sgn * slipDir[k] >= 0.0) slipAccumS[k] + dtUpd else dtUpd
-				slipDir[k] = sgn
-				if (slipAccumS[k] >= 1.8) {
-					slipActive[k] = true
-					stateVar[k] = max(stateVar[k], SLIP_VAR)
-				}
-			} else {
-				slipAccumS[k] = max(0.0, slipAccumS[k] - dtUpd)
-			}
-
-			val rScale = (if (slipActive[k]) 35.0 else 10.0) * DEG_TO_RAD
-			val ratio = innov / rScale
-			val rob = 1.0 / (1.0 + ratio * ratio)
-			val rVar = (sigRad * sigRad) / max(rob, 0.05)
-			val qProc = (0.6 * DEG_TO_RAD) * (0.6 * DEG_TO_RAD) * dtUpd
-			val pPred = stateVar[k] + qProc
-			val kGain = pPred / (pPred + rVar)
-			mEst[k] = IkMath.wrapRad(mEst[k] + kGain * innov).coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
-			stateVar[k] = (1.0 - kGain) * pPred
-			evidenceS[k] += dtUpd
-
-			val minEv = if (k < 3 && anyAForK) TORSO_MIN_EV_S else minEvReq
-			if (evidenceS[k] >= minEv) {
-				if (k == SLOT_CHEST) chestMountMeasured = true
-				val rateDeg = if (slipActive[k]) max(slewDegS, SLIP_SLEW_DEG_S) else slewDegS
-				val stepLim = (rateDeg * DEG_TO_RAD) * dtUpd
-				val errS = IkMath.wrapRad(mEst[k] - mHat[k])
-				val nextHat = if (abs(errS) <= stepLim) {
-					mEst[k]
+			if (hasObs) {
+				val innov = IkMath.wrapRad(mObs - mEst[k])
+				val appliedErr = IkMath.wrapRad(mObs - mHat[k])
+				val lagErr = IkMath.wrapRad(mEst[k] - mHat[k])
+				val innovLarge = abs(innov) > 6.0 * DEG_TO_RAD
+				val appliedLagLarge = abs(appliedErr) > 6.0 * DEG_TO_RAD && abs(lagErr) > 6.0 * DEG_TO_RAD
+				if ((innovLarge || appliedLagLarge) && evidenceS[k] >= 1.0) {
+					val slipSignal = if (innovLarge) innov else appliedErr
+					val sgn = if (slipSignal > 0.0) 1.0 else -1.0
+					slipAccumS[k] = if (sgn * slipDir[k] >= 0.0) slipAccumS[k] + dtUpd else dtUpd
+					slipDir[k] = sgn
+					if (slipAccumS[k] >= 1.8) {
+						slipActive[k] = true
+						if (innovLarge) {
+							stateVar[k] = max(stateVar[k], SLIP_VAR)
+						}
+					}
 				} else {
-					mHat[k] + stepLim * (if (errS > 0.0) 1.0 else -1.0)
-				}.coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
-				if (nextHat != mHat[k]) {
-					mHat[k] = nextHat
-					yawGaugeLedger.setMHatRad(k, nextHat)
+					slipAccumS[k] = max(0.0, slipAccumS[k] - dtUpd)
 				}
-				if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mHat[k])) < 1.5 * DEG_TO_RAD) {
-					slipActive[k] = false
-					slipAccumS[k] = 0.0
+
+				val rScale = (if (slipActive[k]) 35.0 else 10.0) * DEG_TO_RAD
+				val ratio = innov / rScale
+				val rob = 1.0 / (1.0 + ratio * ratio)
+				val rVar = (sigRad * sigRad) / max(rob, 0.05)
+				val qProc = (0.6 * DEG_TO_RAD) * (0.6 * DEG_TO_RAD) * dtUpd
+				val pPred = stateVar[k] + qProc
+				val kGain = pPred / (pPred + rVar)
+				mEst[k] = IkMath.wrapRad(mEst[k] + kGain * innov).coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+				stateVar[k] = (1.0 - kGain) * pPred
+				evidenceS[k] += dtUpd
+				lastSlewDegS[k] = slewDegS
+				lastMinEvReq[k] = if (k < 3 && anyAForK) TORSO_MIN_EV_S else minEvReq
+			} else {
+				slipAccumS[k] = max(0.0, slipAccumS[k] - 0.5 * dtUpd)
+			}
+
+			val oppositeSign = (mEst[k] > 0.0 && mHat[k] < 0.0) || (mEst[k] < 0.0 && mHat[k] > 0.0)
+			val unwindTarget = if (oppositeSign) 0.0 else mEst[k]
+			val unwindTowardZero = abs(unwindTarget) + 1e-6 < abs(mHat[k])
+			val canSlew = hasObs || (((activeSlewMask and (1 shl k)) != 0) && (slipActive[k] || unwindTowardZero))
+			if (canSlew && evidenceS[k] >= lastMinEvReq[k]) {
+				if (hasObs && k == SLOT_CHEST) chestMountMeasured = true
+				val baseRateDeg = if (hasObs) slewDegS else lastSlewDegS[k]
+				val rateDeg = if (slipActive[k]) max(baseRateDeg, SLIP_SLEW_DEG_S) else baseRateDeg
+				val stepLim = (rateDeg * DEG_TO_RAD) * dtUpd
+				val targetSlew = if (hasObs || slipActive[k]) mEst[k] else unwindTarget
+				val errS = IkMath.wrapRad(targetSlew - mHat[k])
+				if (abs(errS) > 1e-6) {
+					val nextHat = if (abs(errS) <= stepLim) {
+						targetSlew
+					} else {
+						mHat[k] + stepLim * (if (errS > 0.0) 1.0 else -1.0)
+					}.coerceIn(-MAX_OFFSET_RAD, MAX_OFFSET_RAD)
+					if (nextHat != mHat[k]) {
+						mHat[k] = nextHat
+						yawGaugeLedger.setMHatRad(k, nextHat)
+					}
 				}
+			}
+			if (slipActive[k] && abs(IkMath.wrapRad(mEst[k] - mHat[k])) < 1.5 * DEG_TO_RAD) {
+				slipActive[k] = false
+				slipAccumS[k] = 0.0
 			}
 		}
 

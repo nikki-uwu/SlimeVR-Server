@@ -257,6 +257,7 @@ internal class SlotPriorTables(
 	val driftInvSigJump: Double,
 	val torsoDyCohPairs: Array<IntArray>,
 	val legDyCohSlots: IntArray,
+	val legBilateralDyCohPairs: Array<IntArray>,
 )
 
 internal class BonePriorSpec(
@@ -323,6 +324,7 @@ internal class MapSolveContext(
 	val k: Int = layout.k
 	val slotPos: IntArray = layout.slotPos
 	val solveBones: Boolean = true
+	var enableDyCoherence: Boolean = config.fixedBoneLengths
 	val pDim: Int = layout.nParams
 	val maxStageDim: Int = layout.maxStageDim
 	val nFreeK: Int = layout.nFreeKnots
@@ -1106,27 +1108,38 @@ private fun UnifiedCalibrationSolver.buildSlotPriorTables(
 	val driftIsBreak = BooleanArray(nDriftSegs) { j -> config.fixedBoneLengths && (layout.knotT[j + 1] - layout.knotT[j]) <= 0.01 }
 
 	val torsoDyPairsList = ArrayList<IntArray>(2)
-	if (config.fixedBoneLengths) {
-		val iChP = slotPos[SLOT_CHEST]
-		val iWaP = slotPos[SLOT_WAIST]
-		val iHpP = slotPos[SLOT_HIP]
-		if (iChP >= 0 && iWaP >= 0 && iHpP >= 0) {
-			torsoDyPairsList.add(intArrayOf(iChP, iWaP))
-			torsoDyPairsList.add(intArrayOf(iWaP, iHpP))
-		} else if (iChP >= 0 && iHpP >= 0) {
-			torsoDyPairsList.add(intArrayOf(iChP, iHpP))
-		} else if (iChP >= 0 && iWaP >= 0) {
-			torsoDyPairsList.add(intArrayOf(iChP, iWaP))
-		} else if (iWaP >= 0 && iHpP >= 0) {
-			torsoDyPairsList.add(intArrayOf(iWaP, iHpP))
-		}
+	val iChP = slotPos[SLOT_CHEST]
+	val iWaP = slotPos[SLOT_WAIST]
+	val iHpP = slotPos[SLOT_HIP]
+	if (iChP >= 0 && iWaP >= 0 && iHpP >= 0) {
+		torsoDyPairsList.add(intArrayOf(iChP, iWaP))
+		torsoDyPairsList.add(intArrayOf(iWaP, iHpP))
+	} else if (iChP >= 0 && iHpP >= 0) {
+		torsoDyPairsList.add(intArrayOf(iChP, iHpP))
+	} else if (iChP >= 0 && iWaP >= 0) {
+		torsoDyPairsList.add(intArrayOf(iChP, iWaP))
+	} else if (iWaP >= 0 && iHpP >= 0) {
+		torsoDyPairsList.add(intArrayOf(iWaP, iHpP))
 	}
 	val legDyList = ArrayList<Int>(6)
-	if (config.fixedBoneLengths && spliceBreakTimes.isEmpty() && slotPos[SLOT_HIP] >= 0) {
-		val legCandidateSlots = intArrayOf(SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH, SLOT_L_FOOT, SLOT_R_FOOT)
-		for (sl in legCandidateSlots) {
-			val pos = slotPos[sl]
-			if (pos >= 0) legDyList.add(pos)
+	val legBilateralList = ArrayList<IntArray>(3)
+	if (spliceBreakTimes.isEmpty() && slotPos[SLOT_HIP] >= 0) {
+		if (config.fixedBoneLengths) {
+			val legCandidateSlots = intArrayOf(SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH, SLOT_L_FOOT, SLOT_R_FOOT)
+			for (sl in legCandidateSlots) {
+				val pos = slotPos[sl]
+				if (pos >= 0) legDyList.add(pos)
+			}
+		} else {
+			val pLTh = slotPos[SLOT_L_TH]
+			val pRTh = slotPos[SLOT_R_TH]
+			if (pLTh >= 0 && pRTh >= 0) legBilateralList.add(intArrayOf(pLTh, pRTh))
+			val pLSh = slotPos[SLOT_L_SH]
+			val pRSh = slotPos[SLOT_R_SH]
+			if (pLSh >= 0 && pRSh >= 0) legBilateralList.add(intArrayOf(pLSh, pRSh))
+			val pLFt = slotPos[SLOT_L_FOOT]
+			val pRFt = slotPos[SLOT_R_FOOT]
+			if (pLFt >= 0 && pRFt >= 0) legBilateralList.add(intArrayOf(pLFt, pRFt))
 		}
 	}
 	return SlotPriorTables(
@@ -1134,7 +1147,7 @@ private fun UnifiedCalibrationSolver.buildSlotPriorTables(
 		1.0 / (DEFAULT_R8_SIGMA_BIAS_DEG * IkDefaults.DEG_TO_RAD),
 		1.0 / (DEFAULT_R8_Q_BI_DEG * IkDefaults.DEG_TO_RAD),
 		1.0 / (25.0 * IkDefaults.DEG_TO_RAD),
-		torsoDyPairsList.toTypedArray(), legDyList.toIntArray(),
+		torsoDyPairsList.toTypedArray(), legDyList.toIntArray(), legBilateralList.toTypedArray(),
 	)
 }
 
@@ -1266,7 +1279,10 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 
 	val rLayout = buildMapResidualLayout(
 		layout, coresets, activeArms, hasLegL, hasLegR, hasFootL, hasFootR,
-		epR2L, nEpR2L, epR2R, nEpR2R, torsoCfg, slotTbl.torsoDyCohPairs.size, slotTbl.legDyCohSlots.size, hasHipWidthR5,
+		epR2L, nEpR2L, epR2R, nEpR2R, torsoCfg,
+		slotTbl.torsoDyCohPairs.size,
+		slotTbl.legDyCohSlots.size + slotTbl.legBilateralDyCohPairs.size,
+		hasHipWidthR5,
 	)
 	val yFloorHint = config.yFloorHintM
 	val yRefKin = if (useCalibratedFixedRatios) stand.yStandHmd - fixedHeightRef else stand.yStandHmd - 1.62
@@ -2521,11 +2537,28 @@ internal fun UnifiedCalibrationSolver.evalPriorResiduals(
 		outRes.fill(0.0, ptr, ctx.nTot)
 		return
 	}
-	for (pair in st.torsoDyCohPairs) outRes[ptr++] = IkMath.wrapRad(x[layout.dyStart + pair[0]] - x[layout.dyStart + pair[1]]) / 0.12
-	if (st.legDyCohSlots.isNotEmpty()) {
-		val iHpCoh = ctx.slotPos[SLOT_HIP]
-		val dyHp = if (iHpCoh >= 0) x[layout.dyStart + iHpCoh] else 0.0
-		for (iLeg in st.legDyCohSlots) outRes[ptr++] = IkMath.wrapRad(x[layout.dyStart + iLeg] - dyHp) / 0.15
+	if (ctx.enableDyCoherence) {
+		for (pair in st.torsoDyCohPairs) outRes[ptr++] = IkMath.wrapRad(x[layout.dyStart + pair[0]] - x[layout.dyStart + pair[1]]) / 0.12
+		if (st.legDyCohSlots.isNotEmpty() || st.legBilateralDyCohPairs.isNotEmpty()) {
+			val iHpCoh = ctx.slotPos[SLOT_HIP]
+			val dyHp = if (iHpCoh >= 0) x[layout.dyStart + iHpCoh] else 0.0
+			for (iLeg in st.legDyCohSlots) outRes[ptr++] = IkMath.wrapRad(x[layout.dyStart + iLeg] - dyHp) / 0.15
+			// Orthogonal common-mode decomposition: 0.5*(dy_L + dy_R) - dy_HIP at sigma = 0.15 / sqrt(2)
+			// matches the exact hip-vs-legs common-mode precision of two 0.15 rad springs while staying
+			// invariant to symmetric bilateral toe-out (dy_L = -dy_R) and antisymmetric L/R drift.
+			val invSigBilat = 9.428090415820634 // sqrt(2.0) / 0.15
+			for (pair in st.legBilateralDyCohPairs) {
+				val dL = IkMath.wrapRad(x[layout.dyStart + pair[0]] - dyHp)
+				val dR = IkMath.wrapRad(x[layout.dyStart + pair[1]] - dyHp)
+				outRes[ptr++] = 0.5 * (dL + dR) * invSigBilat
+			}
+		}
+	} else {
+		val nCoh = st.torsoDyCohPairs.size + st.legDyCohSlots.size + st.legBilateralDyCohPairs.size
+		if (nCoh > 0) {
+			outRes.fill(0.0, ptr, ptr + nCoh)
+			ptr += nCoh
+		}
 	}
 	evalTorsoPriorBlock(ctx, x, refreshTorsoRwl, ptr, outRes)
 }

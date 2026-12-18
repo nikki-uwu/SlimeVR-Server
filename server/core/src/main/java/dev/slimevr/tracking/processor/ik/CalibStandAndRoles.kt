@@ -40,7 +40,7 @@ private val EMPTY_DOUBLE_ARRAY = DoubleArray(0)
 // Stage 1A: Floor-Invariant Stand Anchor t_0 + Optional StandLock Passthrough
 // -----------------------------------------------------------------------
 
-/** Stage 1A stand-anchor scratch (~1.2 MiB at 300 s @ 40 Hz, max array 94.08 KiB < 512 KiB). */
+/** Stage 1A stand-anchor scratch (~1.3 MiB at 300 s @ 40 Hz, max array 94.08 KiB < 512 KiB). */
 internal class StandAnchorScratch(val n: Int) {
 	val hy = DoubleArray(n)
 	val hmdVxz = DoubleArray(n)
@@ -52,6 +52,7 @@ internal class StandAnchorScratch(val n: Int) {
 	val vSm = DoubleArray(n)
 	val ySm = DoubleArray(n)
 	val tiltSm = DoubleArray(n)
+	val hmdWSm = DoubleArray(n)
 	val levelY = DoubleArray(n)
 	val coreSc = DoubleArray(n)
 	val supported = BooleanArray(n)
@@ -148,6 +149,20 @@ internal fun Solver.selectStandAnchor(
 	rollingMeanSame(hmdVxz, win, work.vSm, n, work.cumulative)
 	rollingMeanSame(hy, win, work.ySm, n, work.cumulative)
 	rollingMeanSame(hmdTilt, win, work.tiltSm, n, work.cumulative)
+	// Reuse levelY as temporary scratch for SO(3)-invariant HMD angular speed ||omega_hmd|| before yHigh fills it.
+	val hmdWMag = work.levelY
+	for (i in 0 until n) {
+		val o = i * 3
+		val wx = proc.hmdW[o].toDouble()
+		val wy = proc.hmdW[o + 1].toDouble()
+		val wz = proc.hmdW[o + 2].toDouble()
+		hmdWMag[i] = if (proc.hmdOk[i] && wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+			sqrt(wx * wx + wy * wy + wz * wz)
+		} else {
+			0.0
+		}
+	}
+	rollingMeanSame(hmdWMag, win, work.hmdWSm, n, work.cumulative)
 
 	// Compute 95th-percentile standing height over level-head frames (tilt <= 18 deg) so looking up at the ceiling
 	// during head-nod calibration cannot bias yHigh / StandLock upward by +3..+5 cm.
@@ -218,6 +233,7 @@ private fun pickStandAnchorIndex(
 	val wSm = work.wSm
 	val vSm = work.vSm
 	val tiltSm = work.tiltSm
+	val hmdWSm = work.hmdWSm
 	val coreSc = work.coreSc
 	val cpL = proc.ctrlPos[0]
 	val cvL = proc.ctrlValid[0]
@@ -235,7 +251,12 @@ private fun pickStandAnchorIndex(
 		var sc = (dyDown / 0.05) * (dyDown / 0.05) + (wSm[i] / 0.12) * (wSm[i] / 0.12) + (vSm[i] / 0.12) * (vSm[i] / 0.12) + tiltPen * tiltPen
 		// Uncapped symmetric hands-down penalty: 0.0 when hands hang down (>= 55 cm below HMD),
 		// huge when hands are raised/overhead, and 1-arm/2-arm invariant via mean over active hands.
+		// Paired with a C^1 bounded SO(3)-invariant active-head-turn penalty [0, 0.50] over
+		// ||omega_hmd|| in [0.25, 0.70] rad/s (~14..40 deg/s): zero on calm standing micro-sway,
+		// so calm forward-gaze frames beat active pure-yaw head turns without perturbing calm
+		// anchors or overriding uprightness / hands-down / continuous-motion captures.
 		if (!isLiveStandLock) {
+			sc += 0.50 * PostureAndStandingState.smoothstep((hmdWSm[i] - 0.25) / 0.45)
 			var sumR2 = 0.0
 			var nHands = 0
 			if (cpL != null && cvL[i]) {

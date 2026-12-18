@@ -1816,6 +1816,47 @@ private fun UnifiedCalibrationSolver.populateMountOutputs(
 	}
 }
 
+private fun UnifiedCalibrationSolver.polishMountingWithDyCoherence(
+	ctx: MapSolveContext,
+	stage3: Stage3Result,
+	lapBase: LaplaceState,
+): Pair<DoubleArray, LaplaceState> {
+	val needPolish = !ctx.config.fixedBoneLengths &&
+		(ctx.slotTbl.torsoDyCohPairs.isNotEmpty() || ctx.slotTbl.legBilateralDyCohPairs.isNotEmpty())
+	if (!needPolish) return stage3.xOpt to lapBase
+
+	ctx.enableDyCoherence = true
+	val bodyPol = runStage3Irls(
+		ctx = ctx,
+		xStart = stage3.xOpt,
+		nOuter = 2,
+		stageMode = STAGE_BODY,
+		baseWIrls = stage3.wIrlsOpt,
+		freezeBones = true,
+	)
+	val finalPol = if (ctx.layout.pA > 0) {
+		runStage3Irls(
+			ctx = ctx,
+			xStart = bodyPol.x,
+			nOuter = 2,
+			stageMode = STAGE_ARM,
+			baseWIrls = bodyPol.wIrls,
+			freezeBones = true,
+		)
+	} else {
+		bodyPol
+	}
+	val xMount = finalPol.x
+	updateFrozenWeights(ctx, xMount, updateR3Roll = true)
+	val lapMount = computeLaplacePrecision(
+		ctx = ctx,
+		xEval = xMount,
+		wIrlsEval = finalPol.wIrls,
+		factorEyeCond = true,
+	)
+	return xMount to lapMount
+}
+
 internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	ctx: MapSolveContext,
 	stage3: Stage3Result,
@@ -1823,6 +1864,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	lap: LaplaceState,
 	minCompGammaOut: DoubleArray? = null,
 	strapEdgeEqsOut: Array<RaoEdgeNormalEq?>? = null,
+	xMountOut: DoubleArray? = null,
 ): MapSolveOutput {
 	val layout = ctx.layout
 	val xOpt = stage3.xOpt
@@ -1847,7 +1889,6 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	)
 	val armRmsCm = computeArmRmsCm(ctx.rTrial, ctx.rLayout, ctx.activeArms, ctx.sqrtWArms, ctx.invSigArmDist)
 	val armBentElbowOk = computeArmBentElbowOk(ctx, xOpt)
-	val armGripRayAndDist = computeCalibratedArmGripRayAndDist(ctx, xOpt)
 
 	// Frozen 100% shift-invariant floor-free statistics for mismatch detection and exogenous Tukey gate
 	val qFl = DoubleArray(ctx.pDim)
@@ -1891,17 +1932,24 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 		bonesGamma = bonesGamma,
 	)
 
+	// Post-proportions fixed-bone mounting polish: enforce torso/leg stanceDy coherence with
+	// solved bone lengths frozen so FirstTimeSetup/PhysicsProportions achieve ContinuousMounting
+	// hip-vs-leg parity without perturbing bone lengths or floor offset.
+	val (xMount, lapMount) = polishMountingWithDyCoherence(ctx, stage3, lap)
+	if (xMountOut != null) System.arraycopy(xMount, 0, xMountOut, 0, min(xMount.size, xMountOut.size))
+	val armGripRayAndDist = computeCalibratedArmGripRayAndDist(ctx, xMount)
+
 	val phiWorld = DoubleArray(MAX_BODY_SLOTS)
 	val stanceDy = DoubleArray(MAX_BODY_SLOTS)
 	val slouchXZ = DoubleArray(MAX_BODY_SLOTS * 2)
 	val endDrift = DoubleArray(MAX_BODY_SLOTS)
 	val mountSigmaDeg = DoubleArray(MAX_BODY_SLOTS) { 180.0 }
 	val mountGamma = DoubleArray(MAX_BODY_SLOTS)
-	populateMountOutputs(ctx, xOpt, lap, phiWorld, stanceDy, slouchXZ, endDrift, mountSigmaDeg, mountGamma)
-	applySubtreeZ2AmbiguityCheck(ctx, xOpt, chi2PerDof, mountSigmaDeg, mountGamma)
+	populateMountOutputs(ctx, xMount, lapMount, phiWorld, stanceDy, slouchXZ, endDrift, mountSigmaDeg, mountGamma)
+	applySubtreeZ2AmbiguityCheck(ctx, xMount, chi2PerDof, mountSigmaDeg, mountGamma)
 
 	val strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
-	val strapWarmStart = buildStrapWarmStart(ctx, xOpt, bonesOut, lap, strapGamma, minCompGammaOut, strapEdgeEqsOut)
+	val strapWarmStart = buildStrapWarmStart(ctx, xMount, bonesOut, lapMount, strapGamma, minCompGammaOut, strapEdgeEqsOut)
 
 	return MapSolveOutput(
 		bones13 = bonesOut,
@@ -1917,7 +1965,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 		zFloor = zFloor,
 		floorBranch = stage3.floorBranch,
 		w6t = xOpt[layout.idxW6t],
-		psiBody0 = IkMath.wrapRad(xOpt[layout.idxPsi0]),
+		psiBody0 = IkMath.wrapRad(xMount[layout.idxPsi0]),
 		phiWorld = phiWorld,
 		stanceDy = stanceDy,
 		slouchXZ = slouchXZ,
@@ -1979,6 +2027,8 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	val gLl = computeLowerLegObsFromLaplace(ctx, lap)
 	val minCompGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
 	val strapEdgeEqs = arrayOfNulls<RaoEdgeNormalEq>(IkDefaults.TOTAL_EDGE_SLOTS)
-	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma, strapEdgeEqsOut = strapEdgeEqs)
-	return UnifiedMapInternalBundle(ctx, stage3, mapOut, minCompGamma, strapEdgeEqs)
+	val xMountOut = DoubleArray(stage3.xOpt.size)
+	val mapOut = assembleMapSolveOutput(ctx, stage3, gLl, lap, minCompGammaOut = minCompGamma, strapEdgeEqsOut = strapEdgeEqs, xMountOut = xMountOut)
+	val stage3Export = Stage3Result(xMountOut, stage3.wIrlsOpt, stage3.floorBranch, stage3.rawFloorOffsetM, stage3.footSlideOldCm)
+	return UnifiedMapInternalBundle(ctx, stage3Export, mapOut, minCompGamma, strapEdgeEqs)
 }

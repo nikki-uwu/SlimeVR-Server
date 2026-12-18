@@ -33,8 +33,16 @@ import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_R_TH
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_R_UA
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SLOT_WAIST
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SolveConfig
+import dev.slimevr.tracking.processor.ik.buildChainCoresets
+import dev.slimevr.tracking.processor.ik.buildMapSolveContext
 import dev.slimevr.tracking.processor.ik.captured
+import dev.slimevr.tracking.processor.ik.computeLaplacePrecision
+import dev.slimevr.tracking.processor.ik.evalPriorResiduals
+import dev.slimevr.tracking.processor.ik.globalS1AzimuthInit
+import dev.slimevr.tracking.processor.ik.makeMapX0
 import dev.slimevr.tracking.processor.ik.prepCtrlPos
+import dev.slimevr.tracking.processor.ik.preprocessCapture
+import dev.slimevr.tracking.processor.ik.queryLaplaceObs
 import dev.slimevr.tracking.processor.ik.sanitizeInternalBonesToBounds
 import dev.slimevr.tracking.processor.ik.selectStandAnchor
 import dev.slimevr.tracking.trackers.Tracker
@@ -1534,5 +1542,315 @@ class UnifiedCalibrationSolverTest {
 		}
 		assertTrue(resFallback.eyeHeightM.isFinite(), "Fallback eyeHeightM must be finite")
 		assertTrue(resFallback.estimatedFullHeightM.isFinite(), "Fallback estimatedFullHeightM must be finite")
+	}
+
+	// -----------------------------------------------------------------------
+	// Test 14: Track 2 Full Setup fixed-bone mounting coherence polish & SO(2) parity
+	// Invariant: FirstTimeSetup/PhysicsProportions (fixedBoneLengths == false) applies
+	// torsoDyCohPairs + legBilateralDyCohPairs strictly in a post-proportions fixed-bone polish,
+	// achieving ContinuousMounting hip-vs-leg parity & tightened torso mountSigma while
+	// preserving bilateral toe-out symmetry, SO(2) world-yaw equivariance (< 0.05 deg), and finite proportions.
+	// Tier 1 (parallel-safe, zero shared state; <= 1 core, < 128 MB RAM).
+	// -----------------------------------------------------------------------
+
+	@Test
+	fun testFullSetupFixedBoneMountCoherenceParityAndSo2Equivariance() {
+		val syn = generateSyntheticCapture(
+			seed = 1401L,
+			durSec = 36.0,
+			fsHz = 50.0,
+			mountMode = "haar",
+		)
+		val defaultBones13 = doubleArrayOf(
+			0.100, 0.085, 0.180, 0.180, 0.215, 0.040, 0.410, 0.495, 0.260, 0.360, 0.090, 0.310, 0.290,
+		)
+		val resSetup = UnifiedCalibrationSolver.solve(
+			syn.input,
+			SolveConfig(fixedBoneLengths = false, initialBoneLengthsM = defaultBones13.copyOf()),
+		)
+		assertTrue(resSetup.solved, "Full setup solve failed: ${resSetup.message}")
+		for (j in 0 until NUM_BONES) {
+			assertTrue(resSetup.boneLengthsM[j].isFinite(), "Bone $j must be finite")
+		}
+		assertTrue(resSetup.eyeHeightM.isFinite(), "eyeHeightM must be finite")
+		assertTrue(resSetup.rawFloorOffsetM.isFinite(), "rawFloorOffsetM must be finite")
+		for (k in intArrayOf(SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH)) {
+			assertTrue(resSetup.mountConfident[k], "Slot $k must be mountConfident")
+			assertTrue(resSetup.mountSigmaDeg[k].isFinite() && resSetup.mountSigmaDeg[k] < 12.0, "Slot $k mountSigmaDeg=${resSetup.mountSigmaDeg[k]} expected < 12 deg")
+		}
+		val legAvgDyDeg = 0.25 *
+			(
+				resSetup.stanceDyRad[SLOT_L_TH] +
+					resSetup.stanceDyRad[SLOT_R_TH] +
+					resSetup.stanceDyRad[SLOT_L_SH] +
+					resSetup.stanceDyRad[SLOT_R_SH]
+				) *
+			IkDefaults.RAD_TO_DEG
+		val hipLegSplitDeg = abs(IkMath.wrapDeg(resSetup.stanceDyRad[SLOT_HIP] * IkDefaults.RAD_TO_DEG - legAvgDyDeg))
+		assertTrue(hipLegSplitDeg < 3.0, "HIP-vs-legs stanceDy split=$hipLegSplitDeg deg expected < 3.0 deg")
+		val chHpSplitDeg = abs(IkMath.wrapDeg((resSetup.stanceDyRad[SLOT_CHEST] - resSetup.stanceDyRad[SLOT_HIP]) * IkDefaults.RAD_TO_DEG))
+		assertTrue(chHpSplitDeg < 3.0, "CHEST-vs-HIP stanceDy split=$chHpSplitDeg deg expected < 3.0 deg")
+
+		// Verify orthogonal bilateral common-mode coherence directly via buildMapSolveContext + evalPriorResiduals:
+		// exact symmetric duck-footed toe-out (dy_L = +12 deg, dy_R = -12 deg, dy_HIP = 0) yields 0.0 bilateral
+		// coherence residual, whereas a +6 deg common-mode leg twist yields non-zero residual; and
+		// computeLaplacePrecision with factorEyeCond=false never marks unfactored arm priors valid (okLPriorAA=false),
+		// while factorEyeCond=true (used by polishMountingWithDyCoherence) factors both body and arm priors cleanly
+		// for buildStrapWarmStart's mSvf == 0 fallback path.
+		val prep = UnifiedCalibrationSolver.preprocessCapture(syn.input)!!
+		val stand = UnifiedCalibrationSolver.selectStandAnchor(prep, null)
+		val coresets = UnifiedCalibrationSolver.buildChainCoresets(prep, stand)
+		val cfgSetup = SolveConfig(fixedBoneLengths = false, initialBoneLengthsM = defaultBones13.copyOf())
+		val s1 = UnifiedCalibrationSolver.globalS1AzimuthInit(prep, stand, coresets, BooleanArray(MAX_BODY_SLOTS), cfgSetup)
+		val ctxSetup = UnifiedCalibrationSolver.buildMapSolveContext(
+			activeSlots = prep.activeSlots.copyOf(),
+			slotIsImu = prep.slotIsImu.copyOf(),
+			slotHasAccel = prep.slotHasAccel.copyOf(),
+			quarantined = BooleanArray(MAX_BODY_SLOTS),
+			quarantinedMask = 0,
+			durSec = max(prep.tSec[prep.n - 1] - prep.tSec[0], prep.dt),
+			tStartSec = prep.tSec[0],
+			tEndSec = prep.tSec[prep.n - 1],
+			spliceBreakTimes = prep.spliceBreakTimes.copyOf(),
+			stand = stand,
+			coresets = coresets,
+			s1Init = s1,
+			config = cfgSetup,
+		)
+		prep.release()
+		val lay = ctxSetup.layout
+		ctxSetup.enableDyCoherence = true
+		val xZero = UnifiedCalibrationSolver.makeMapX0(ctxSetup, ctxSetup.yRefKin)
+		for (i in 0 until ctxSetup.k) xZero[lay.dyStart + i] = 0.0
+		val rBase = DoubleArray(ctxSetup.nTot)
+		val rSym = DoubleArray(ctxSetup.nTot)
+		val rCommon = DoubleArray(ctxSetup.nTot)
+		val toeRad = 12.0 * IkDefaults.DEG_TO_RAD
+		val xSym = xZero.copyOf()
+		xSym[lay.dyStart + lay.slotPos[SLOT_L_TH]] = +toeRad
+		xSym[lay.dyStart + lay.slotPos[SLOT_R_TH]] = -toeRad
+		xSym[lay.dyStart + lay.slotPos[SLOT_L_SH]] = +toeRad
+		xSym[lay.dyStart + lay.slotPos[SLOT_R_SH]] = -toeRad
+		val xCommon = xZero.copyOf()
+		val cmRad = 6.0 * IkDefaults.DEG_TO_RAD
+		xCommon[lay.dyStart + lay.slotPos[SLOT_L_TH]] = cmRad
+		xCommon[lay.dyStart + lay.slotPos[SLOT_R_TH]] = cmRad
+		xCommon[lay.dyStart + lay.slotPos[SLOT_L_SH]] = cmRad
+		xCommon[lay.dyStart + lay.slotPos[SLOT_R_SH]] = cmRad
+		UnifiedCalibrationSolver.evalPriorResiduals(ctxSetup, xZero, refreshTorsoRwl = false, outRes = rBase)
+		UnifiedCalibrationSolver.evalPriorResiduals(ctxSetup, xSym, refreshTorsoRwl = false, outRes = rSym)
+		UnifiedCalibrationSolver.evalPriorResiduals(ctxSetup, xCommon, refreshTorsoRwl = false, outRes = rCommon)
+		val nTorsoPrior = (ctxSetup.torsoCfg.nTorsoTwistPairs * ctxSetup.mL) +
+			(if (ctxSetup.torsoCfg.hasChestSagRoll) ctxSetup.mL else 0) +
+			(ctxSetup.torsoCfg.nSpineCoplSlots * 2 * ctxSetup.mL)
+		val nBilat = ctxSetup.slotTbl.legBilateralDyCohPairs.size
+		assertEquals(2, nBilat, "Expected 2 bilateral leg pairs (TH, SH)")
+		val bilatStart = ctxSetup.nTot - nTorsoPrior - nBilat
+		for (j in 0 until nBilat) {
+			assertEquals(0.0, rBase[bilatStart + j], 1e-12, "Zero dy must give 0 bilateral coherence")
+			assertEquals(0.0, rSym[bilatStart + j], 1e-12, "Symmetric +/-12 deg toe-out must give 0 bilateral coherence")
+			val expectedCm = cmRad * (sqrt(2.0) / 0.15)
+			assertEquals(expectedCm, rCommon[bilatStart + j], 1e-9, "Common-mode +6 deg leg twist must match exact 0.15/sqrt(2) scale")
+		}
+		val wOnes = DoubleArray(ctxSetup.nData) { 1.0 }
+		val lapNoCond = UnifiedCalibrationSolver.computeLaplacePrecision(ctxSetup, xZero, wOnes, factorEyeCond = false)
+		assertFalse(lapNoCond.okLPriorBB, "factorEyeCond=false must keep okLPriorBB=false")
+		assertFalse(lapNoCond.okLPriorAA, "factorEyeCond=false with pA>0 must keep okLPriorAA=false")
+		val lapWithCond = UnifiedCalibrationSolver.computeLaplacePrecision(ctxSetup, xZero, wOnes, factorEyeCond = true)
+		assertTrue(lapWithCond.okLPriorBB, "factorEyeCond=true must factor lPriorBB")
+		assertTrue(lapWithCond.okLPriorAA, "factorEyeCond=true with pA>0 must factor lPriorAA")
+		// Verify mSvf == 0 fallback path in buildStrapWarmStart produces finite non-degenerate strapGamma
+		val qU = DoubleArray(ctxSetup.pDim)
+		qU[lay.uEdgesStart] = 1.0
+		val (sigU, gamU) = UnifiedCalibrationSolver.queryLaplaceObs(lapWithCond, true, qU, false, ctxSetup.zPost, ctxSetup.zPrior)
+		assertTrue(sigU.isFinite() && sigU > 0.0, "Factored lapMount u_edge sigma must be finite > 0")
+		assertTrue(gamU.isFinite() && gamU in 0.0..1.0, "Factored lapMount u_edge gamma must be finite in [0,1]")
+
+		// Verify SO(2) left-yaw gauge equivariance through the post-proportions fixed-bone polish.
+		val yawShift = 1.234
+		val qShift = Quaternion.rotationAroundYAxis(yawShift.toFloat())
+		val n = syn.input.nFrames
+		val kSlots = syn.input.kSlots
+		val hmdPosRot = FloatArray(n * 3)
+		val hmdRotRot = FloatArray(n * 4)
+		val qRawRot = FloatArray(n * kSlots * 4)
+		val aRawRot = FloatArray(n * kSlots * 3)
+		val cY = cos(yawShift)
+		val sY = sin(yawShift)
+		for (i in 0 until n) {
+			val px = syn.input.hmdPos[i * 3 + 0].toDouble()
+			val py = syn.input.hmdPos[i * 3 + 1].toDouble()
+			val pz = syn.input.hmdPos[i * 3 + 2].toDouble()
+			hmdPosRot[i * 3 + 0] = (cY * px + sY * pz).toFloat()
+			hmdPosRot[i * 3 + 1] = py.toFloat()
+			hmdPosRot[i * 3 + 2] = (-sY * px + cY * pz).toFloat()
+			val qh = qShift *
+				Quaternion(
+					syn.input.hmdRot[i * 4 + 3],
+					syn.input.hmdRot[i * 4 + 0],
+					syn.input.hmdRot[i * 4 + 1],
+					syn.input.hmdRot[i * 4 + 2],
+				)
+			hmdRotRot[i * 4 + 0] = qh.x
+			hmdRotRot[i * 4 + 1] = qh.y
+			hmdRotRot[i * 4 + 2] = qh.z
+			hmdRotRot[i * 4 + 3] = qh.w
+			for (k in 0 until kSlots) {
+				val qo = (i * kSlots + k) * 4
+				val qs = qShift *
+					Quaternion(
+						syn.input.qRaw[qo + 3],
+						syn.input.qRaw[qo + 0],
+						syn.input.qRaw[qo + 1],
+						syn.input.qRaw[qo + 2],
+					)
+				qRawRot[qo + 0] = qs.x
+				qRawRot[qo + 1] = qs.y
+				qRawRot[qo + 2] = qs.z
+				qRawRot[qo + 3] = qs.w
+				val ao = (i * kSlots + k) * 3
+				val ax = syn.input.aRaw[ao + 0].toDouble()
+				val ay = syn.input.aRaw[ao + 1].toDouble()
+				val az = syn.input.aRaw[ao + 2].toDouble()
+				aRawRot[ao + 0] = (cY * ax + sY * az).toFloat()
+				aRawRot[ao + 1] = ay.toFloat()
+				aRawRot[ao + 2] = (-sY * ax + cY * az).toFloat()
+			}
+		}
+		val rotInput = CaptureInput(
+			nFrames = n,
+			kSlots = kSlots,
+			tSec = syn.input.tSec,
+			hmdPos = hmdPosRot,
+			hmdRot = hmdRotRot,
+			connMask = syn.input.connMask,
+			freshMask = syn.input.freshMask,
+			qRaw = qRawRot.captured(),
+			aRaw = aRawRot.captured(),
+			hasHandL = null,
+			handPosL = null,
+			hasHandR = null,
+			handPosR = null,
+			isImu = syn.input.isImu,
+			hasAcceleration = syn.input.hasAcceleration,
+		)
+		val resRot = UnifiedCalibrationSolver.solve(
+			rotInput,
+			SolveConfig(fixedBoneLengths = false, initialBoneLengthsM = defaultBones13.copyOf()),
+		)
+		assertTrue(resRot.solved, "Rotated setup solve failed: ${resRot.message}")
+		for (k in intArrayOf(SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH)) {
+			val dRsbDeg = mat3AngDeg(resRot.rSensorToBone[k], resSetup.rSensorToBone[k])
+			val dDyDeg = abs(IkMath.wrapDeg((resRot.stanceDyRad[k] - resSetup.stanceDyRad[k]) * IkDefaults.RAD_TO_DEG))
+			assertTrue(dRsbDeg < 0.05, "Slot $k SO(2) rSensorToBone drift=$dRsbDeg deg >= 0.05 deg")
+			assertTrue(dDyDeg < 0.05, "Slot $k SO(2) stanceDy drift=$dDyDeg deg >= 0.05 deg")
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Test 15: Track 2 selectStandAnchor active pure-yaw head-turn guard & SO(2) invariance
+	// Invariant: Under !isLiveStandLock, C^1 bounded ||omega_hmd|| calmness prefers a calm
+	// forward-gaze stand (5 deg head tilt, wHmd ~ 0) over a lower-tilt active pure-yaw head
+	// turn (1 deg tilt, wBody = 0, vHmd = 0, wHmd = 1.5 rad/s), and is strictly SO(2) invariant.
+	// Tier 1 (parallel-safe, zero shared state; <= 1 core, < 16 MB RAM).
+	// -----------------------------------------------------------------------
+
+	@Test
+	fun testSelectStandAnchorPrefersCalmGazeOverActivePureYawHeadTurn() {
+		fun buildStream(worldYawRad: Double): UnifiedCalibrationSolver.PreprocessedStream {
+			val fs = 40.0
+			val n = 240 // 6.0 s: [0..3 s) calm 5 deg tilt, [3..6 s) active pure-yaw head turn at 1 deg tilt
+			val hmdPos = FloatArray(n * 3)
+			val hmdQuat = FloatArray(n * 4)
+			val hmdW = FloatArray(n * 3)
+			val qId = FloatArray(n * 4)
+			val rMat = DoubleArray(9)
+			for (i in 0 until n) {
+				hmdPos[i * 3 + 1] = 1.65f
+				qId[i * 4 + 3] = 1.0f
+				val isTurn = i >= 120
+				val pitch = if (isTurn) 1.0 * IkDefaults.DEG_TO_RAD else 5.0 * IkDefaults.DEG_TO_RAD
+				val yaw = worldYawRad + if (isTurn) 0.55 * sin(2.8 * ((i - 120) / fs)) else 0.0
+				val wy = if (isTurn) 1.5 else 0.02
+				IkMath.mat3Mul(rotY(yaw), 0, rotX(pitch), 0, rMat, 0)
+				val qh = IkMath.mat3ToQuat(rMat, 0)
+				hmdQuat[i * 4 + 0] = qh.x
+				hmdQuat[i * 4 + 1] = qh.y
+				hmdQuat[i * 4 + 2] = qh.z
+				hmdQuat[i * 4 + 3] = qh.w
+				hmdW[i * 3 + 1] = wy.toFloat()
+			}
+			val z3 = FloatArray(n * 3)
+			val qFilt = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+			val aFilt = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+			val wFilt = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+			val alphaFilt = arrayOfNulls<FloatArray>(MAX_BODY_SLOTS)
+			val imuOk = arrayOfNulls<BooleanArray>(MAX_BODY_SLOTS)
+			qFilt[SLOT_HIP] = qId
+			aFilt[SLOT_HIP] = z3.copyOf()
+			wFilt[SLOT_HIP] = z3.copyOf()
+			alphaFilt[SLOT_HIP] = z3.copyOf()
+			imuOk[SLOT_HIP] = BooleanArray(n) { true }
+			return UnifiedCalibrationSolver.PreprocessedStream(
+				fs = fs,
+				dt = 1.0 / fs,
+				n = n,
+				tSec = DoubleArray(n) { it / fs },
+				activeSlots = intArrayOf(SLOT_HIP),
+				rawIdxForSlot = IntArray(MAX_BODY_SLOTS) { if (it == SLOT_HIP) 0 else -1 },
+				slotIsImu = BooleanArray(MAX_BODY_SLOTS) { true },
+				slotHasAccel = BooleanArray(MAX_BODY_SLOTS) { false },
+				hmdPos = hmdPos,
+				hmdVel = z3.copyOf(),
+				hmdAcc = z3.copyOf(),
+				hmdQuat = hmdQuat,
+				hmdW = hmdW,
+				hmdAlpha = z3.copyOf(),
+				hmdOk = BooleanArray(n) { true },
+				ctrlPos = arrayOfNulls(2),
+				ctrlAcc = arrayOfNulls(2),
+				ctrlValid = Array(2) { BooleanArray(n) },
+				hasHandRotInput = false,
+				ctrlRot = arrayOfNulls(2),
+				ctrlNeedReset = arrayOfNulls(2),
+				ctrlRotUsable = BooleanArray(2),
+				qFilt = qFilt,
+				aFilt = aFilt,
+				wFilt = wFilt,
+				alphaFilt = alphaFilt,
+				imuOk = imuOk,
+				accelOk = arrayOfNulls(MAX_BODY_SLOTS),
+				armsResetModes = Array(MAX_BODY_SLOTS) { ArmsResetModes.BACK },
+				spliceBreakTimes = DoubleArray(0),
+			)
+		}
+
+		val a0 = UnifiedCalibrationSolver.selectStandAnchor(buildStream(0.0), standAnchor = null)
+		assertTrue(a0.i0 in 0 until 120, "Expected calm forward-gaze stand anchor in [0..119], got i0=${a0.i0}")
+
+		val yawShift = -1.45
+		val aRot = UnifiedCalibrationSolver.selectStandAnchor(buildStream(yawShift), standAnchor = null)
+		assertEquals(a0.i0, aRot.i0, "selectStandAnchor i0 must be strictly SO(2) world-yaw invariant")
+		val errPsi = abs(IkMath.wrapRad((aRot.psiHmd0 - a0.psiHmd0) - yawShift))
+		assertTrue(errPsi < 1e-5, "selectStandAnchor psiHmd0 SO(2) equivariance error=$errPsi rad")
+
+		// NaN hmdW safety: non-finite angular velocity must degrade cleanly to 0.0 without NaN poisoning.
+		val sNan = buildStream(0.0)
+		sNan.hmdW[15 * 3 + 0] = Float.NaN
+		sNan.hmdW[15 * 3 + 1] = Float.POSITIVE_INFINITY
+		val aNan = UnifiedCalibrationSolver.selectStandAnchor(sNan, standAnchor = null)
+		assertTrue(aNan.i0 in 0 until 120, "NaN hmdW must not poison anchor selection, got i0=${aNan.i0}")
+		assertTrue(aNan.psiHmd0.isFinite(), "psiHmd0 must remain finite under NaN hmdW")
+
+		// isLiveStandLock isolation: when StandAnchorInput(hasExplicitStandWindow = false) is supplied,
+		// the !isLiveStandLock hmdW term is bypassed so the lower-tilt segment [120..239] still wins.
+		val liveLock = UnifiedCalibrationSolver.StandAnchorInput(
+			hasExplicitStandWindow = false,
+			qRawStand = Array(MAX_BODY_SLOTS) { Quaternion.IDENTITY },
+			hmdYawStandRad = 0.0,
+			yStandM = 1.65,
+		)
+		val aLive = UnifiedCalibrationSolver.selectStandAnchor(buildStream(0.0), standAnchor = liveLock)
+		assertTrue(aLive.i0 in 120 until 240, "isLiveStandLock must bypass !isLiveStandLock hmdW term, got i0=${aLive.i0}")
 	}
 }
