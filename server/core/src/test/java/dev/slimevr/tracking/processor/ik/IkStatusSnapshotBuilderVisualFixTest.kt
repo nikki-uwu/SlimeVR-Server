@@ -9,6 +9,7 @@ import dev.slimevr.tracking.trackers.TrackerPosition
 import dev.slimevr.tracking.trackers.TrackerStatus
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -188,6 +189,64 @@ class IkStatusSnapshotBuilderVisualFixTest {
 				hmdYawStandRad = 0f,
 				mountPhiRad = 0f,
 			)
+		}
+	}
+
+	@Test
+	fun testTiltedChestPreviewFollowsWorldYawExactlyOnce(@TempDir tmpDir: Path) {
+		val rig = buildRig(SLOTS_9T, tmpDir.resolve("chest_heading.yml"))
+		try {
+			rig.skel.updatePose(rig.nowNs)
+			val chest = rig.imus[2]!!
+			val mount = qRotY(150.0)
+			chest.resetsHandler.applyContinuousMountingFromStand(
+				qRawStand = mount,
+				hmdYawStandRad = Math.toRadians(23.0).toFloat(),
+				mountPhiRad = 0f,
+			)
+			// Hold the corrected bone fixed. World yaw and this 30-degree lean do not commute.
+			val lean = Quaternion(cos(PI / 12).toFloat(), sin(PI / 12).toFloat(), 0f, 0f)
+			val pose = qRotY(23.0) * lean
+			rig.skel.chestBone.setRotationRaw(pose)
+			rig.skel.chestBone.update()
+
+			fun preview() = rig.mgr.forceRefreshSnapshot().trackerVisuals.single { it.bodyPart == "CHEST" }
+
+			fun assertRotation(expected: Quaternion, xyzw: DoubleArray, label: String) {
+				val dot = expected.x * xyzw[0] + expected.y * xyzw[1] + expected.z * xyzw[2] + expected.w * xyzw[3]
+				assertEquals(1.0, abs(dot), 1e-6, label)
+			}
+
+			chest.setRotation(lean * mount)
+			val baseline = preview()
+			assertRotation(pose * mount, baseline.worldRot, "Zero correction preserves the stock heading fix")
+			assertEquals(0.050, baseline.localOffsetMeters[0], 1e-5, "Off-center PCB on a 10 cm radius")
+			for (drift in listOf(90.0, -41.0)) {
+				chest.setRotation(qRotY(drift) * lean * mount)
+				val corrections = DoubleArray(9)
+				corrections[2] = -drift
+				rig.mgr.autoHeading.seedRefEqualizeState(corrections, isUprightStart = true)
+				val corrected = preview()
+				assertRotation(pose * mount, corrected.worldRot, "World PCB rotation at $drift deg")
+				assertRotation(mount, corrected.pcbLocalRot, "Bone-relative PCB rotation at $drift deg")
+				assertArrayEquals(baseline.localOffsetMeters, corrected.localOffsetMeters, 1e-5, "Chest placement at $drift deg")
+				assertArrayEquals(baseline.worldPos, corrected.worldPos, 1e-5, "World placement at $drift deg")
+			}
+
+			// A tracking pause holds the corrected body pose. This rig has a separate snapshot manager.
+			rig.skel.setPauseTracking(true, "test")
+			rig.mgr.onPauseTracking()
+			val held = preview()
+			assertRotation(pose * mount, held.worldRot, "Tracking pause retains the delivered heading")
+			assertArrayEquals(baseline.worldPos, held.worldPos, 1e-5, "Stationary PCB stays put during tracking pause")
+			rig.skel.setPauseTracking(false, "test")
+			rig.mgr.onUnpauseTracking()
+
+			// During Auto-Mount the actuator retains its last correction but no longer applies it.
+			rig.mgr.autoHeading.setPausedForCalibrationState(true)
+			assertRotation(qRotY(-41.0) * pose * mount, preview().worldRot, "Paused preview uses stock heading")
+		} finally {
+			rig.shutdown()
 		}
 	}
 

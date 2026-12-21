@@ -425,6 +425,12 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 
 			is RotationPacket -> {
 				var rot = packet.rotation
+				val rn2 = rot.w.toDouble() * rot.w + rot.x.toDouble() * rot.x + rot.y.toDouble() * rot.y + rot.z.toDouble() * rot.z
+				if (!rn2.isFinite() || rn2 < 0.81 || rn2 > 1.21) return
+				if (packet is UDPPacket23RotationAndAcceleration) {
+					val a = packet.acceleration
+					if (!a.x.isFinite() || !a.y.isFinite() || !a.z.isFinite()) return
+				}
 				rot = AXES_OFFSET.times(rot)
 				val tracker = connection?.getTracker(packet.sensorId) ?: return
 				if (tracker.status == TrackerStatus.DISCONNECTED || tracker.status == TrackerStatus.TIMED_OUT) {
@@ -448,14 +454,16 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 			}
 
 			is UDPPacket17RotationData -> {
-				val tracker = connection?.getTracker(packet.sensorId) ?: return
-				if (tracker.status == TrackerStatus.DISCONNECTED || tracker.status == TrackerStatus.TIMED_OUT) {
-					tracker.status = TrackerStatus.OK
-				}
 				var rot17 = packet.rotation
+				val rn2 = rot17.w.toDouble() * rot17.w + rot17.x.toDouble() * rot17.x + rot17.y.toDouble() * rot17.y + rot17.z.toDouble() * rot17.z
+				if (!rn2.isFinite() || rn2 < 0.81 || rn2 > 1.21) return
+				val tracker = connection?.getTracker(packet.sensorId) ?: return
 				rot17 = AXES_OFFSET * rot17
 				when (packet.dataType) {
 					UDPPacket17RotationData.DATA_TYPE_NORMAL -> {
+						if (tracker.status == TrackerStatus.DISCONNECTED || tracker.status == TrackerStatus.TIMED_OUT) {
+							tracker.status = TrackerStatus.OK
+						}
 						tracker.setRotation(rot17)
 						tracker.dataTick()
 						// tracker.calibrationStatus = rotationData.calibrationInfo;

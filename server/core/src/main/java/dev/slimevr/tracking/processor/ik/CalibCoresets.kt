@@ -450,6 +450,38 @@ private fun flushBoutPlanarity(
 	return if (bp > bestBoutPlan) bp else bestBoutPlan
 }
 
+private fun rollingMeanMasked(
+	src: DoubleArray,
+	valid: BooleanArray,
+	win: Int,
+	out: DoubleArray,
+	n: Int,
+	psum: DoubleArray,
+	pcnt: IntArray,
+) {
+	if (n == 0) return
+	val w = max(1, win)
+	val halfL = w / 2
+	val halfR = w - 1 - halfL
+	psum[0] = 0.0
+	pcnt[0] = 0
+	for (i in 0 until n) {
+		if (valid[i]) {
+			psum[i + 1] = psum[i] + src[i]
+			pcnt[i + 1] = pcnt[i] + 1
+		} else {
+			psum[i + 1] = psum[i]
+			pcnt[i + 1] = pcnt[i]
+		}
+	}
+	for (i in 0 until n) {
+		val lo = max(0, i - halfL)
+		val hi = min(n, i + halfR + 1)
+		val cnt = pcnt[hi] - pcnt[lo]
+		out[i] = if (cnt > 0) (psum[hi] - psum[lo]) / cnt.toDouble() else 0.0
+	}
+}
+
 private fun computePlantedAndRockerRates(
 	proc: PreprocessedStream,
 	stand: StandAnchorResult,
@@ -473,6 +505,9 @@ private fun computePlantedAndRockerRates(
 	val wSm = DoubleArray(n)
 	val wySm = DoubleArray(n)
 	val psum = DoubleArray(n + 1)
+	val pcnt = IntArray(n + 1)
+	val validA = BooleanArray(n)
+	val validW = BooleanArray(n)
 	val chOk = if ((activeMask and (1 shl SLOT_CHEST)) != 0) proc.imuOk[SLOT_CHEST] else null
 	val hpOk = if ((activeMask and (1 shl SLOT_HIP)) != 0) proc.imuOk[SLOT_HIP] else null
 	val shSlots = intArrayOf(SLOT_L_SH, SLOT_R_SH)
@@ -483,21 +518,32 @@ private fun computePlantedAndRockerRates(
 		if ((activeMask and (1 shl shK)) == 0) continue
 		val hasTh = (activeMask and (1 shl thK)) != 0
 		val aSh = proc.aFilt[shK]
+		val aShOk = if (aSh != null) proc.accelOk[shK] else null
 		val wSh = proc.wFilt[shK]!!
 		val shOk = proc.imuOk[shK]
 		val thOk = if (hasTh) proc.imuOk[thK] else null
 		for (i in 0 until n) {
-			if (shOk != null && !shOk[i]) {
+			val sOk = shOk == null || shOk[i]
+			validW[i] = sOk
+			if (!sOk) {
+				validA[i] = false
 				aBuf[i] = 0.0
 				wBuf[i] = 0.0
 				wyBuf[i] = 0.0
 				continue
 			}
 			val o = i * 3
-			aBuf[i] = if (aSh != null && proc.accelOk[shK]!![i]) {
-				sqrt(aSh[o] * aSh[o] + aSh[o + 1] * aSh[o + 1] + aSh[o + 2] * aSh[o + 2]).toDouble()
+			if (aSh != null) {
+				val accValid = aShOk == null || aShOk[i]
+				validA[i] = accValid
+				aBuf[i] = if (accValid) {
+					sqrt(aSh[o] * aSh[o] + aSh[o + 1] * aSh[o + 1] + aSh[o + 2] * aSh[o + 2]).toDouble()
+				} else {
+					0.0
+				}
 			} else {
-				0.0
+				validA[i] = true
+				aBuf[i] = 0.0
 			}
 			val wx = wSh[o].toDouble()
 			val wy = wSh[o + 1].toDouble()
@@ -505,12 +551,21 @@ private fun computePlantedAndRockerRates(
 			wBuf[i] = sqrt(wx * wx + wy * wy + wz * wz)
 			wyBuf[i] = abs(wy)
 		}
-		psum[0] = 0.0
-		Solver.rollingMeanSame(aBuf, smWin, aSm, n, psum)
-		psum[0] = 0.0
-		Solver.rollingMeanSame(wBuf, smWin, wSm, n, psum)
-		psum[0] = 0.0
-		Solver.rollingMeanSame(wyBuf, smWin, wySm, n, psum)
+		rollingMeanMasked(aBuf, validA, smWin, aSm, n, psum, pcnt)
+		val wHalfL = max(1, smWin) / 2
+		val wHalfR = max(1, smWin) - 1 - wHalfL
+		val hasAccelWin = BooleanArray(n)
+		if (aSh != null) {
+			for (i in 0 until n) {
+				val lo = max(0, i - wHalfL)
+				val hi = min(n, i + wHalfR + 1)
+				hasAccelWin[i] = pcnt[hi] > pcnt[lo]
+			}
+		} else {
+			hasAccelWin.fill(true)
+		}
+		rollingMeanMasked(wBuf, validW, smWin, wSm, n, psum, pcnt)
+		rollingMeanMasked(wyBuf, validW, smWin, wySm, n, psum, pcnt)
 		val spDst = if (sIdx == 0) sPlantL else sPlantR
 		val mrDst = if (sIdx == 0) mFootRateL else mFootRateR
 		val rockDst = if (sIdx == 0) rockRateL else rockRateR
@@ -526,7 +581,7 @@ private fun computePlantedAndRockerRates(
 			val wUp = Solver.sigmoid((rShY - 0.52) / 0.08)
 			val wThNotInv = Solver.sigmoid((rThY + 0.15) / 0.15)
 			val exWPl = max(0.0, wSm[i] - 0.85)
-			spDst[i] = if (proc.hmdOk[i] && legImuOk) {
+			spDst[i] = if (proc.hmdOk[i] && legImuOk && hasAccelWin[i]) {
 				exp(-0.5 * (aSm[i] / 1.15) * (aSm[i] / 1.15)) *
 					exp(-0.5 * (exWPl / 1.45) * (exWPl / 1.45)) *
 					wUp *

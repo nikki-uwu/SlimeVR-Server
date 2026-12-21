@@ -1642,7 +1642,7 @@ class UnifiedCalibrationSolverTest {
 		UnifiedCalibrationSolver.evalPriorResiduals(ctxSetup, xCommon, refreshTorsoRwl = false, outRes = rCommon)
 		val nTorsoPrior = (ctxSetup.torsoCfg.nTorsoTwistPairs * ctxSetup.mL) +
 			(if (ctxSetup.torsoCfg.hasChestSagRoll) ctxSetup.mL else 0) +
-			(ctxSetup.torsoCfg.nSpineCoplSlots * 2 * ctxSetup.mL)
+			(ctxSetup.torsoCfg.nSpineCoplSlots * (2 * ctxSetup.mL + 2))
 		val nBilat = ctxSetup.slotTbl.legBilateralDyCohPairs.size
 		assertEquals(2, nBilat, "Expected 2 bilateral leg pairs (TH, SH)")
 		val bilatStart = ctxSetup.nTot - nTorsoPrior - nBilat

@@ -547,6 +547,8 @@ class FrontEndSignalBus {
 		return (svfUsableSlotMask != 0)
 	}
 
+	internal fun slotAccelStampNs(slot: Int): Long = slotAccelSampleNs[slot]
+
 	private fun packBodySlot(idx: Int, tracker: Tracker?, nowNs: Long) {
 		val bit = 1 shl idx
 		val off = idx * 9
@@ -560,9 +562,13 @@ class FrontEndSignalBus {
 		}
 		val optical = IkDefaults.isExternal6DofOptical(tracker)
 		if (optical) slotOpticalMask = slotOpticalMask or bit
-		if (!tracker.status.sendData || !tracker.hasRotation) return
+		if (!tracker.status.sendData || !tracker.hasRotation) {
+			slotAccelSampleNs[idx] = 0L
+			return
+		}
 		if (!optical && tracker.needReset) {
 			if (idx < 7) anyCoreNeedReset = true
+			slotAccelSampleNs[idx] = 0L
 			return
 		}
 		val trusted = IkDefaults.isPhysicalImuWithAccel(tracker) && tracker.accelPolarityTrusted
@@ -579,7 +585,10 @@ class FrontEndSignalBus {
 		for (j in 0..3) qAdjLatest[qOff + j] = rotation[j].toDouble()
 		IkMath.quatToMat3(qAdjLatest[qOff], qAdjLatest[qOff + 1], qAdjLatest[qOff + 2], qAdjLatest[qOff + 3], rAdjLatest, off)
 		orientationFreshMask = orientationFreshMask or bit
-		if (!trusted) return
+		if (!trusted) {
+			slotAccelSampleNs[idx] = 0L
+			return
+		}
 		val accelStamp = tracker.accelReceiptTickNs()
 		if (accelStamp <= 0L || accelStamp < slotAccelSampleNs[idx]) return
 		slotAccelSampleNs[idx] = accelStamp

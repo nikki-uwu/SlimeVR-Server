@@ -37,6 +37,8 @@ import io.github.axisangles.ktmath.Vector3.Companion.NULL
 import io.github.axisangles.ktmath.Vector3.Companion.POS_Y
 import solarxr_protocol.datatypes.BodyPart
 import java.lang.IllegalArgumentException
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.properties.Delegates
 
@@ -1436,6 +1438,72 @@ class HumanSkeleton(
 		}
 	}
 
+	// Apply the local mounting before all bone offsets. FOOT_SHIFT tilts
+	// the lower bone's offset even for a vertical calibrated tracker.
+	private fun rollSlot(angle: Double) {
+		val c = cos(0.5 * angle).toFloat()
+		val s = sin(0.5 * angle).toFloat()
+		val w = extHdQ4[0] * c - extHdQ4[3] * s
+		val x = extHdQ4[1] * c + extHdQ4[2] * s
+		val y = extHdQ4[2] * c - extHdQ4[1] * s
+		val z = extHdQ4[3] * c + extHdQ4[0] * s
+		val n2 = w * w + x * x + y * y + z * z
+		val inv = if (n2 > 1e-24f) (1.0 / sqrt(n2.toDouble())).toFloat() else 1f
+		extHdQ4[0] = w * inv
+		extHdQ4[1] = x * inv
+		extHdQ4[2] = y * inv
+		extHdQ4[3] = z * inv
+	}
+
+	private fun setShinRotation(left: Boolean, rotation: Quaternion) {
+		val bone = if (left) leftLowerLegBone else rightLowerLegBone
+		bone.setRotation(rotation)
+		// Physical feet own their own orientation, unlike derived feet.
+		if ((if (left) leftFootTracker else rightFootTracker) == null) {
+			(if (left) leftFootBone else rightFootBone).setRotation(rotation)
+			(if (left) leftFootTrackerBone else rightFootTrackerBone).setRotation(rotation)
+		}
+	}
+
+	// Same shortest-arc blend as extendedKneeYawRoll followed by interpR.
+	// With r = inverse(upper) * lower, the relative target is the unit
+	// quaternion along r * (r.w, -r.x, 0, 0). Its scalar part is nonnegative,
+	// so either hemisphere of either input takes exactly the same arc.
+	// Keep the products scalar to avoid a boxed return at both blends.
+	private fun setRolledKnee(upperBone: Bone, tracker: Bone, upper: Quaternion, lower: Quaternion) {
+		val w = upper.w * lower.w + upper.x * lower.x + upper.y * lower.y + upper.z * lower.z
+		val x = upper.w * lower.x - upper.x * lower.w - upper.y * lower.z + upper.z * lower.y
+		val y = upper.w * lower.y + upper.x * lower.z - upper.y * lower.w - upper.z * lower.x
+		val z = upper.w * lower.z - upper.x * lower.y + upper.y * lower.x - upper.z * lower.w
+		val v = y * w - z * x
+		val u = y * x + z * w
+		val len = sqrt((v * v + u * u).toDouble())
+		if (len < 1e-12) {
+			// Identity, or the singular half turn with no defined knee axis.
+			upperBone.setRotation(upper)
+			tracker.setRotation(upper)
+			return
+		}
+		val half = kotlin.math.atan2(len, (w * w + x * x).toDouble())
+		setRolledBlend(upperBone, upper, half * kneeAnkleAveraging, v / len, u / len)
+		setRolledBlend(tracker, upper, half * kneeTrackerAnkleAveraging, v / len, u / len)
+	}
+
+	private fun setRolledBlend(bone: Bone, q: Quaternion, half: Double, y: Double, z: Double) {
+		val s = sin(half)
+		val w = cos(half).toFloat()
+		val v = (s * y).toFloat()
+		val u = (s * z).toFloat()
+		bone.setRotation(
+			Quaternion(
+				q.w * w - q.y * v - q.z * u,
+				q.x * w + q.y * u - q.z * v,
+				q.w * v - q.x * u + q.y * w,
+				q.w * u + q.x * v + q.z * w,
+			),
+		)
+	}
+
 	private fun applyExtendedKneeLegPrimitive(
 		upperLegBone: Bone,
 		kneeTrackerBone: Bone,
@@ -1447,13 +1515,17 @@ class HumanSkeleton(
 		omMask: Int,
 		upperSlot: Int,
 		lowerSlot: Int,
+		roll: Double,
+		shin: Double,
 	) {
-		if (!extendedKneeModel) return
+		if (!extendedKneeModel && roll == 0.0 && shin == 0.0) return
 		val hasUpperYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, upperSlot)
 		val hasLowerYaw = useAhYaw && hasNonIdentityYaw(yawW7, yawY7, lowerSlot)
 		val hasUpperMount = upperSlot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl upperSlot)) != 0
 		val hasLowerMount = lowerSlot in 0 until OnlineMountingEstimator.NUM_SLOTS && (omMask and (1 shl lowerSlot)) != 0
-		if (!hasUpperYaw &&
+		if (roll == 0.0 &&
+			shin == 0.0 &&
+			!hasUpperYaw &&
 			!hasLowerYaw &&
 			!hasUpperMount &&
 			!hasLowerMount
@@ -1472,6 +1544,7 @@ class HumanSkeleton(
 			omMask,
 			extHdQ4,
 		)
+		if (roll != 0.0) rollSlot(roll)
 		val upperRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
 		resolveSlotWxyz(
 			lower,
@@ -1483,11 +1556,19 @@ class HumanSkeleton(
 			omMask,
 			extHdQ4,
 		)
+		if (shin != 0.0) rollSlot(shin)
 		val lowerRot = Quaternion(extHdQ4[0], extHdQ4[1], extHdQ4[2], extHdQ4[3])
-		val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
-
-		upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
-		kneeTrackerBone.setRotation(upperRot.interpR(extendedRot, kneeTrackerAnkleAveraging))
+		if (shin != 0.0) setShinRotation(lowerSlot == 5, lowerRot)
+		if (extendedKneeModel && (roll != 0.0 || shin != 0.0)) {
+			setRolledKnee(upperLegBone, kneeTrackerBone, upperRot, lowerRot)
+		} else if (extendedKneeModel) {
+			val extendedRot = extendedKneeYawRoll(upperRot, lowerRot)
+			upperLegBone.setRotation(upperRot.interpR(extendedRot, kneeAnkleAveraging))
+			kneeTrackerBone.setRotation(upperRot.interpR(extendedRot, kneeTrackerAnkleAveraging))
+		} else if (roll != 0.0) {
+			upperLegBone.setRotation(upperRot)
+			kneeTrackerBone.setRotation(upperRot)
+		}
 	}
 
 	/**
@@ -1501,6 +1582,10 @@ class HumanSkeleton(
 		yawW7: FloatArray,
 		yawY7: FloatArray,
 		onlineMounting: OnlineMountingEstimator? = null,
+		leftRoll: Double = 0.0,
+		rightRoll: Double = 0.0,
+		leftShin: Double = 0.0,
+		rightShin: Double = 0.0,
 	) {
 		if (pauseTracking) return
 		val omMask = onlineMounting?.copyMountSinCos7(extOmW7, extOmY7) ?: 0
@@ -1537,6 +1622,8 @@ class HumanSkeleton(
 			omMask = omMask,
 			upperSlot = 3,
 			lowerSlot = 5,
+			roll = leftRoll,
+			shin = leftShin,
 		)
 		applyExtendedKneeLegPrimitive(
 			rightUpperLegBone,
@@ -1549,6 +1636,8 @@ class HumanSkeleton(
 			omMask = omMask,
 			upperSlot = 4,
 			lowerSlot = 6,
+			roll = rightRoll,
+			shin = rightShin,
 		)
 	}
 

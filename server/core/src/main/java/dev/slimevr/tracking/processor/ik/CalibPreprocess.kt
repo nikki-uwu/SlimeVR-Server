@@ -6,10 +6,12 @@ import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.MAX_BODY_SLOTS
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.PreprocessedStream
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 // -----------------------------------------------------------------------
@@ -75,6 +77,71 @@ private fun normalizeQuatSeriesInPlace(q: DoubleArray, n: Int) {
 	}
 }
 
+/**
+ * Shortest-arc FP64 quaternion SLERP from `(x0..w0)` to `(x1..w1)` (both assumed unit) into `dst[dstOff..dstOff+3]`.
+ * Zero allocations; hemisphere-aligns `(x1..w1)` to `(x0..w0)` before interpolating.
+ */
+private fun slerpUnitQuatInto(
+	x0: Double,
+	y0: Double,
+	z0: Double,
+	w0: Double,
+	x1In: Double,
+	y1In: Double,
+	z1In: Double,
+	w1In: Double,
+	alpha: Double,
+	dst: DoubleArray,
+	dstOff: Int,
+) {
+	var x1 = x1In
+	var y1 = y1In
+	var z1 = z1In
+	var w1 = w1In
+	var dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+	if (dot < 0.0) {
+		x1 = -x1
+		y1 = -y1
+		z1 = -z1
+		w1 = -w1
+		dot = -dot
+	}
+	val s0: Double
+	val s1: Double
+	if (dot > 0.9995) {
+		s0 = 1.0 - alpha
+		s1 = alpha
+	} else {
+		val theta = acos(dot.coerceIn(-1.0, 1.0))
+		val sinTheta = sin(theta)
+		if (sinTheta > 1e-9) {
+			val invSin = 1.0 / sinTheta
+			s0 = sin((1.0 - alpha) * theta) * invSin
+			s1 = sin(alpha * theta) * invSin
+		} else {
+			s0 = 1.0 - alpha
+			s1 = alpha
+		}
+	}
+	val rx = s0 * x0 + s1 * x1
+	val ry = s0 * y0 + s1 * y1
+	val rz = s0 * z0 + s1 * z1
+	val rw = s0 * w0 + s1 * w1
+	val nm = sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+	if (nm.isFinite() && nm > 1e-12) {
+		val inv = 1.0 / nm
+		dst[dstOff + 0] = rx * inv
+		dst[dstOff + 1] = ry * inv
+		dst[dstOff + 2] = rz * inv
+		dst[dstOff + 3] = rw * inv
+	} else {
+		dst[dstOff + 0] = x0
+		dst[dstOff + 1] = y0
+		dst[dstOff + 2] = z0
+		dst[dstOff + 3] = w0
+	}
+}
+
 /** Sparse Guardian vertical step table (`< 128 B` typical), eliminating `O(nRaw)` `DoubleArray` humongous cliffs. */
 private class SparseYSteps {
 	private var rawIdx = IntArray(8)
@@ -115,6 +182,8 @@ internal class FilterScratch(val limit: Int) {
 	val accelValid = BooleanArray(limit)
 	val qFiltValid = BooleanArray(limit)
 	val aFiltValid = BooleanArray(limit)
+	val derivObs = BooleanArray(limit)
+	val derivFilt = BooleanArray(limit)
 	val hmdRi = IntArray(limit)
 }
 
@@ -158,6 +227,7 @@ private class UniformTimeGrid(
 	val binStart: IntArray,
 	val binEnd: IntArray,
 	val gapOk: BooleanArray,
+	val bridgeOk: BooleanArray,
 )
 
 private class HmdPreprocessResult(
@@ -491,15 +561,58 @@ private fun canBridgeInteriorGap(
 	return true
 }
 
-/** Shortest-hemisphere NLERP bridge for interior `<= 0.15 s` quaternion flicker runs, keeping `observedOk` untouched. */
+/**
+ * Builds derivative observation mask excluding bridged interior frames (`!observedOk`) AND their
+ * immediate endpoints so linear/SLERP bridge chord slopes and C^1 kinks never enter derivatives.
+ * Restores observed endpoints on tight consecutive drop clusters only if masking would exceed `gapResetS`.
+ */
+private fun fillDerivObservedMask(
+	observedOk: BooleanArray,
+	filtValidU: BooleanArray,
+	tU: DoubleArray,
+	bridgeOk: BooleanArray,
+	nU: Int,
+	gapResetS: Double,
+	derivObsOut: BooleanArray,
+) {
+	for (u in 0 until nU) {
+		val adjBridged = (u > 0 && filtValidU[u - 1] && !observedOk[u - 1]) ||
+			(u + 1 < nU && filtValidU[u + 1] && !observedOk[u + 1])
+		derivObsOut[u] = observedOk[u] && !adjBridged
+	}
+	var u = 0
+	while (u < nU) {
+		if (derivObsOut[u] || !filtValidU[u]) {
+			u++
+			continue
+		}
+		var v = u
+		while (v < nU && filtValidU[v] && !derivObsOut[v]) v++
+		if (!canBridgeInteriorGap(u, v, nU, tU, bridgeOk, filtValidU, gapResetS)) {
+			for (g in u until v) {
+				if (observedOk[g]) derivObsOut[g] = true
+			}
+		}
+		u = v
+	}
+	for (i in 0 until nU) {
+		if (!derivObsOut[i]) continue
+		val hasPrev = i > 0 && derivObsOut[i - 1]
+		val hasNext = i + 1 < nU && derivObsOut[i + 1]
+		if (!hasPrev && !hasNext) derivObsOut[i] = false
+	}
+}
+
+/** Shortest-hemisphere SLERP bridge for interior `<= 0.15 s` quaternion gaps, keeping `observedOk` untouched. */
 private fun bridgeQuatFlickerRuns(
 	q: DoubleArray,
 	observedOk: BooleanArray,
 	filtValidU: BooleanArray,
 	tU: DoubleArray,
-	gapOk: BooleanArray,
+	bridgeOk: BooleanArray,
 	nU: Int,
 	gapResetS: Double,
+	maxDotMin: Double = SNAP_DOT_MIN,
 ) {
 	System.arraycopy(observedOk, 0, filtValidU, 0, nU)
 	var u = 0
@@ -510,44 +623,25 @@ private fun bridgeQuatFlickerRuns(
 		}
 		var v = u
 		while (v < nU && !observedOk[v]) v++
-		if (canBridgeInteriorGap(u, v, nU, tU, gapOk, null, gapResetS)) {
+		if (canBridgeInteriorGap(u, v, nU, tU, bridgeOk, null, gapResetS)) {
 			val p0 = (u - 1) * 4
 			val p1 = v * 4
 			val q0x = q[p0 + 0]
 			val q0y = q[p0 + 1]
 			val q0z = q[p0 + 2]
 			val q0w = q[p0 + 3]
-			var q1x = q[p1 + 0]
-			var q1y = q[p1 + 1]
-			var q1z = q[p1 + 2]
-			var q1w = q[p1 + 3]
+			val q1x = q[p1 + 0]
+			val q1y = q[p1 + 1]
+			val q1z = q[p1 + 2]
+			val q1w = q[p1 + 3]
 			val dot = q0x * q1x + q0y * q1y + q0z * q1z + q0w * q1w
-			if (abs(dot) >= SNAP_DOT_MIN) {
-				if (dot < 0.0) {
-					q1x = -q1x
-					q1y = -q1y
-					q1z = -q1z
-					q1w = -q1w
-				}
-				val invSpan = 1.0 / (v - u + 1).toDouble()
+			if (abs(dot) >= maxDotMin) {
+				val t0 = tU[u - 1]
+				val dtSpan = tU[v] - t0
+				val invSpan = if (dtSpan > 1e-9) 1.0 / dtSpan else 1.0 / (v - u + 1).toDouble()
 				for (g in u until v) {
-					val alpha = (g - (u - 1)).toDouble() * invSpan
-					var qx = q0x + alpha * (q1x - q0x)
-					var qy = q0y + alpha * (q1y - q0y)
-					var qz = q0z + alpha * (q1z - q0z)
-					var qw = q0w + alpha * (q1w - q0w)
-					val nm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-					if (nm > 1e-12) {
-						val inv = 1.0 / nm
-						qx *= inv
-						qy *= inv
-						qz *= inv
-						qw *= inv
-					}
-					q[g * 4 + 0] = qx
-					q[g * 4 + 1] = qy
-					q[g * 4 + 2] = qz
-					q[g * 4 + 3] = qw
+					val alpha = (if (dtSpan > 1e-9) (tU[g] - t0) * invSpan else (g - (u - 1)).toDouble() * invSpan).coerceIn(0.0, 1.0)
+					slerpUnitQuatInto(q0x, q0y, q0z, q0w, q1x, q1y, q1z, q1w, alpha, q, g * 4)
 					filtValidU[g] = true
 				}
 			}
@@ -556,18 +650,20 @@ private fun bridgeQuatFlickerRuns(
 	}
 }
 
-/** Linear bridge for interior `<= 0.15 s` 3D vector flicker runs (accel / HMD pos), keeping `observedOk` untouched. */
+/** Linear bridge for interior `<= 0.15 s` 3D vector gaps (accel / HMD pos / deriv), keeping `observedOk` untouched. */
 private fun bridgeVec3FlickerRuns(
 	vec3: DoubleArray,
 	observedOk: BooleanArray,
 	filtValidU: BooleanArray,
 	tU: DoubleArray,
-	gapOk: BooleanArray,
+	bridgeOk: BooleanArray,
 	extraGate: BooleanArray?,
 	nU: Int,
 	gapResetS: Double,
+	maxJumpM: Double = Double.POSITIVE_INFINITY,
 ) {
 	System.arraycopy(observedOk, 0, filtValidU, 0, nU)
+	val maxJumpSq = if (maxJumpM.isFinite()) maxJumpM * maxJumpM else Double.POSITIVE_INFINITY
 	var u = 0
 	while (u < nU) {
 		if (observedOk[u]) {
@@ -576,16 +672,23 @@ private fun bridgeVec3FlickerRuns(
 		}
 		var v = u
 		while (v < nU && !observedOk[v]) v++
-		if (canBridgeInteriorGap(u, v, nU, tU, gapOk, extraGate, gapResetS)) {
+		if (canBridgeInteriorGap(u, v, nU, tU, bridgeOk, extraGate, gapResetS)) {
 			val p0 = (u - 1) * 3
 			val p1 = v * 3
-			val invSpan = 1.0 / (v - u + 1).toDouble()
-			for (g in u until v) {
-				val alpha = (g - (u - 1)).toDouble() * invSpan
-				vec3[g * 3 + 0] = vec3[p0 + 0] + alpha * (vec3[p1 + 0] - vec3[p0 + 0])
-				vec3[g * 3 + 1] = vec3[p0 + 1] + alpha * (vec3[p1 + 1] - vec3[p0 + 1])
-				vec3[g * 3 + 2] = vec3[p0 + 2] + alpha * (vec3[p1 + 2] - vec3[p0 + 2])
-				filtValidU[g] = true
+			val dx = vec3[p1 + 0] - vec3[p0 + 0]
+			val dy = vec3[p1 + 1] - vec3[p0 + 1]
+			val dz = vec3[p1 + 2] - vec3[p0 + 2]
+			if (!maxJumpSq.isFinite() || dx * dx + dy * dy + dz * dz <= maxJumpSq) {
+				val t0 = tU[u - 1]
+				val dtSpan = tU[v] - t0
+				val invSpan = if (dtSpan > 1e-9) 1.0 / dtSpan else 1.0 / (v - u + 1).toDouble()
+				for (g in u until v) {
+					val alpha = (if (dtSpan > 1e-9) (tU[g] - t0) * invSpan else (g - (u - 1)).toDouble() * invSpan).coerceIn(0.0, 1.0)
+					vec3[g * 3 + 0] = vec3[p0 + 0] + alpha * dx
+					vec3[g * 3 + 1] = vec3[p0 + 1] + alpha * dy
+					vec3[g * 3 + 2] = vec3[p0 + 2] + alpha * dz
+					filtValidU[g] = true
+				}
 			}
 		}
 		u = v
@@ -778,6 +881,7 @@ private fun UnifiedCalibrationSolver.detectHmdStepAndSpliceBreaks(
 	maxHmdNorm: Double,
 	uninitImuMask: BooleanArray,
 	gapOk: BooleanArray,
+	bridgeOk: BooleanArray,
 	ySteps: SparseYSteps,
 ): ArrayList<Double> {
 	val nRaw = input.nFrames
@@ -859,6 +963,8 @@ private fun UnifiedCalibrationSolver.detectHmdStepAndSpliceBreaks(
 		if (dHmdXz > 0.12 || rotJump) {
 			gapOk[u - 1] = false
 			gapOk[u] = false
+			bridgeOk[u - 1] = false
+			bridgeOk[u] = false
 		}
 		if (!isStartupConnect && dHmdXz > 0.10) {
 			var imuJumpCnt = 0
@@ -882,6 +988,8 @@ private fun UnifiedCalibrationSolver.detectHmdStepAndSpliceBreaks(
 			if (imuJumpCnt >= 3) {
 				gapOk[u - 1] = false
 				gapOk[u] = false
+				bridgeOk[u - 1] = false
+				bridgeOk[u] = false
 				val tBreak = tU[u] - tU[trim]
 				if (tBreak > 0.0 && (spliceBreaksList.isEmpty() || (tBreak - spliceBreaksList.last()) >= 0.5) && spliceBreaksList.size < 2) {
 					spliceBreaksList.add(tBreak)
@@ -1328,6 +1436,7 @@ private fun UnifiedCalibrationSolver.buildUniformTimeGrid(input: CaptureInput, f
 	val binStart = IntArray(nU)
 	val binEnd = IntArray(nU)
 	val gapOk = BooleanArray(nU)
+	val bridgeOk = BooleanArray(nU)
 
 	val nInt = nRaw - 1
 	val sampleCount = min(nInt, MAX_PERIOD_SAMPLES)
@@ -1352,7 +1461,10 @@ private fun UnifiedCalibrationSolver.buildUniformTimeGrid(input: CaptureInput, f
 		nearIdx[u] = best
 		val distance = abs(input.tSec[best] - targetT)
 		val bracket = rPtr + 1 < nRaw && input.tSec[rPtr + 1] - input.tSec[rPtr] <= GAP_RESET_S
-		gapOk[u] = distance <= halfDt || (bracket && distance <= support)
+		val obs = distance <= halfDt || (bracket && distance <= support)
+		gapOk[u] = obs
+		// Keep filter continuity across <= GAP_RESET_S wireless bursts without marking bridged bins observed.
+		bridgeOk[u] = obs || bracket
 		val tLo = targetT - halfDt
 		val tHi = targetT + halfDt
 		while (bPtrL < nRaw && input.tSec[bPtrL] < tLo) bPtrL++
@@ -1365,7 +1477,7 @@ private fun UnifiedCalibrationSolver.buildUniformTimeGrid(input: CaptureInput, f
 			binEnd[u] = bPtrR
 		}
 	}
-	return UniformTimeGrid(nU, dt, t0Raw, tU, nearIdx, binStart, binEnd, gapOk)
+	return UniformTimeGrid(nU, dt, t0Raw, tU, nearIdx, binStart, binEnd, gapOk, bridgeOk)
 }
 
 private fun discoverActiveSlots(
@@ -1432,10 +1544,10 @@ private fun UnifiedCalibrationSolver.preprocessHmdKinematics(
 	var lastValidU = -1
 
 	for (u in 0 until nU) {
+		val targetT = grid.t0Raw + grid.tU[u]
 		var ri = grid.nearIdx[u]
 		var valid = grid.gapOk[u] && isHmdRawValid(input, ri, maxHmdNorm)
 		if (!valid && grid.gapOk[u]) {
-			val targetT = grid.t0Raw + grid.tU[u]
 			var bestRi = -1
 			var bestDist = Double.POSITIVE_INFINITY
 			for (cand in grid.binStart[u] until grid.binEnd[u]) {
@@ -1492,12 +1604,20 @@ private fun UnifiedCalibrationSolver.preprocessHmdKinematics(
 
 	val hmdFiltValidU = fs.qFiltValid
 	if (bridgeFlickerRuns) {
-		bridgeQuatFlickerRuns(work4A, hmdOkU, hmdFiltValidU, grid.tU, grid.gapOk, nU, GAP_RESET_S)
-		bridgeVec3FlickerRuns(work3A, hmdOkU, fs.aFiltValid, grid.tU, grid.gapOk, hmdFiltValidU, nU, GAP_RESET_S)
+		bridgeQuatFlickerRuns(work4A, hmdOkU, hmdFiltValidU, grid.tU, grid.bridgeOk, nU, GAP_RESET_S, HMD_ROT_JUMP_DOT_MIN)
+		bridgeVec3FlickerRuns(work3A, hmdOkU, fs.aFiltValid, grid.tU, grid.bridgeOk, hmdFiltValidU, nU, GAP_RESET_S, maxJumpM = 0.25)
 		for (u in 0 until nU) hmdFiltValidU[u] = hmdFiltValidU[u] && fs.aFiltValid[u]
 		clearShortFilterIslands(hmdFiltValidU, hmdOkU, nU)
 	} else {
 		System.arraycopy(hmdOkU, 0, hmdFiltValidU, 0, nU)
+	}
+
+	val derivObs = fs.derivObs
+	val derivFilt = fs.derivFilt
+	if (bridgeFlickerRuns) {
+		fillDerivObservedMask(hmdOkU, hmdFiltValidU, grid.tU, grid.bridgeOk, nU, GAP_RESET_S, derivObs)
+	} else {
+		System.arraycopy(hmdFiltValidU, 0, derivObs, 0, nU)
 	}
 
 	val posRawOut = if (workspace == null) copyTrimFloat(work3A, 3, trim, nTrim) else null
@@ -1507,24 +1627,44 @@ private fun UnifiedCalibrationSolver.preprocessHmdKinematics(
 	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val posOut = copyTrimFloat(work3B, 3, trim, nTrim, workspace?.hmdPosOut ?: FloatArray(nTrim * 3))
 
-	uniformGrad(work3B, nU, 3, grid.dt, work3A, hmdFiltValidU)
-	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+	uniformGrad(work3B, nU, 3, grid.dt, work3A, derivObs)
+	if (bridgeFlickerRuns) {
+		bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, hmdFiltValidU, nU, GAP_RESET_S)
+	} else {
+		System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+	}
+	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val velOut = copyTrimFloat(work3C, 3, trim, nTrim, workspace?.hmdVelOut ?: FloatArray(nTrim * 3))
 
-	uniformGrad(work3C, nU, 3, grid.dt, work3A, hmdFiltValidU)
-	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+	uniformGrad(work3C, nU, 3, grid.dt, work3A, derivObs)
+	if (bridgeFlickerRuns) {
+		bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, hmdFiltValidU, nU, GAP_RESET_S)
+	} else {
+		System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+	}
+	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val accOut = copyTrimFloat(work3B, 3, trim, nTrim, workspace?.hmdAccOut ?: FloatArray(nTrim * 3))
 
 	zeroPhaseFilterChunks(work4A, nU, 4, grid.tU, hmdFiltValidU, tauS, fs.zp, work4B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	normalizeQuatSeriesInPlace(work4B, nU)
 	val quatOut = copyTrimFloat(work4B, 4, trim, nTrim, workspace?.hmdQuatOut ?: FloatArray(nTrim * 4))
 
-	omegaWorldFromQuats(work4B, nU, grid.dt, work3A, hmdFiltValidU)
-	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+	omegaWorldFromQuats(work4B, nU, grid.dt, work3A, derivObs)
+	if (bridgeFlickerRuns) {
+		bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, hmdFiltValidU, nU, GAP_RESET_S)
+	} else {
+		System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+	}
+	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val wOut = copyTrimFloat(work3B, 3, trim, nTrim, workspace?.hmdWOut ?: FloatArray(nTrim * 3))
 
-	uniformGrad(work3B, nU, 3, grid.dt, work3A, hmdFiltValidU)
-	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, hmdFiltValidU, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+	uniformGrad(work3B, nU, 3, grid.dt, work3A, derivObs)
+	if (bridgeFlickerRuns) {
+		bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, hmdFiltValidU, nU, GAP_RESET_S)
+	} else {
+		System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+	}
+	zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 	val alphaOut = copyTrimFloat(work3C, 3, trim, nTrim, workspace?.hmdAlphaOut ?: FloatArray(nTrim * 3))
 
 	val okOut = BooleanArray(nTrim) { hmdOkU[trim + it] }
@@ -1696,9 +1836,10 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 		checkCalculation(pacer)
 		val bi = rawIdxForSlot[k]
 		for (u in 0 until nU) {
+			val targetT = grid.t0Raw + grid.tU[u]
 			val ri = if (grid.gapOk[u]) {
 				findNearestValidBodyRaw(
-					input, grid.t0Raw, grid.t0Raw + grid.tU[u], grid.nearIdx[u],
+					input, grid.t0Raw, targetT, grid.nearIdx[u],
 					grid.binStart[u], grid.binEnd[u], bi, qStride, uninitImuMask,
 				)
 			} else {
@@ -1756,10 +1897,18 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 		}
 
 		if (bridgeFlickerRuns) {
-			bridgeQuatFlickerRuns(work4A, observedQOk, qFiltValidU, grid.tU, grid.gapOk, nU, GAP_RESET_S)
+			bridgeQuatFlickerRuns(work4A, observedQOk, qFiltValidU, grid.tU, grid.bridgeOk, nU, GAP_RESET_S)
 			clearShortFilterIslands(qFiltValidU, observedQOk, nU)
 		} else {
 			System.arraycopy(observedQOk, 0, qFiltValidU, 0, nU)
+		}
+
+		val derivObs = fs.derivObs
+		val derivFilt = fs.derivFilt
+		if (bridgeFlickerRuns) {
+			fillDerivObservedMask(observedQOk, qFiltValidU, grid.tU, grid.bridgeOk, nU, GAP_RESET_S, derivObs)
+		} else {
+			System.arraycopy(qFiltValidU, 0, derivObs, 0, nU)
 		}
 
 		if (workspace == null) {
@@ -1771,12 +1920,22 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 		normalizeQuatSeriesInPlace(work4B, nU)
 		qFilt[k] = copyTrimFloat(work4B, 4, trim, nTrim, workspace?.qFilt?.get(k) ?: FloatArray(nTrim * 4))
 
-		omegaWorldFromQuats(work4B, nU, grid.dt, work3A, qFiltValidU)
-		zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, qFiltValidU, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+		omegaWorldFromQuats(work4B, nU, grid.dt, work3A, derivObs)
+		if (bridgeFlickerRuns) {
+			bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, qFiltValidU, nU, GAP_RESET_S)
+		} else {
+			System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+		}
+		zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3B, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 		wFilt[k] = copyTrimFloat(work3B, 3, trim, nTrim, workspace?.wFilt?.get(k) ?: FloatArray(nTrim * 3))
 
-		uniformGrad(work3B, nU, 3, grid.dt, work3A, qFiltValidU)
-		zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, qFiltValidU, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
+		uniformGrad(work3B, nU, 3, grid.dt, work3A, derivObs)
+		if (bridgeFlickerRuns) {
+			bridgeVec3FlickerRuns(work3A, derivObs, derivFilt, grid.tU, grid.bridgeOk, qFiltValidU, nU, GAP_RESET_S)
+		} else {
+			System.arraycopy(derivObs, 0, derivFilt, 0, nU)
+		}
+		zeroPhaseFilterChunks(work3A, nU, 3, grid.tU, derivFilt, tauS, fs.zp, work3C, fs.chunkIn, fs.chunkOut, fs.chunkT, pacer)
 		alphaFilt[k] = copyTrimFloat(work3C, 3, trim, nTrim, workspace?.alphaFilt?.get(k) ?: FloatArray(nTrim * 3))
 
 		if (slotHasAccel[k]) {
@@ -1786,7 +1945,7 @@ private fun UnifiedCalibrationSolver.preprocessBodyTrackers(
 				aFilt[k] = null
 			} else {
 				if (bridgeFlickerRuns) {
-					bridgeVec3FlickerRuns(work3A, observedAOk, aFiltValidU, grid.tU, grid.gapOk, qFiltValidU, nU, GAP_RESET_S)
+					bridgeVec3FlickerRuns(work3A, observedAOk, aFiltValidU, grid.tU, grid.bridgeOk, qFiltValidU, nU, GAP_RESET_S)
 					clearShortFilterIslands(aFiltValidU, observedAOk, nU)
 				} else {
 					System.arraycopy(observedAOk, 0, aFiltValidU, 0, nU)
@@ -1887,7 +2046,7 @@ internal fun UnifiedCalibrationSolver.preprocessCapture(
 	}
 	val ySteps = SparseYSteps()
 	val spliceBreaksList = detectHmdStepAndSpliceBreaks(
-		input, activeSlots, rawIdxForSlot, grid.nearIdx, grid.tU, trim, maxHmdNorm, uninitImuMask, grid.gapOk, ySteps,
+		input, activeSlots, rawIdxForSlot, grid.nearIdx, grid.tU, trim, maxHmdNorm, uninitImuMask, grid.gapOk, grid.bridgeOk, ySteps,
 	)
 
 	// 1. HMD pose & kinematics

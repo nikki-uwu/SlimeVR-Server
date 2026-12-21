@@ -171,13 +171,6 @@ class HIDCommon {
 				return
 			}
 
-			if (tracker.status == TrackerStatus.TIMED_OUT) {
-				// If tracker was previously sleeping/shutdown, reset the sleep time and status
-				// If there is some other error, the relevant packet should set it a little later
-				tracker.setSleepTime(Long.MAX_VALUE)
-				tracker.status = TrackerStatus.OK
-			}
-
 			// Packet data
 			var runtime: Long? = null
 			var timeout: Int? = null
@@ -303,6 +296,23 @@ class HIDCommon {
 
 				else -> {
 				}
+			}
+
+			// Only types 1 and 4 carry four signed Q15 components. Reject a
+			// grossly non-unit packet before publishing any field or receipt time.
+			// The 10% norm margin is far larger than Q15 quantization error.
+			if (packetType == 1 || packetType == 4) {
+				var normSq = 0L
+				for (j in 0..3) normSq += q[j].toLong() * q[j]
+				val unitSq = 1L shl 30
+				if (100L * normSq < 81L * unitSq || 100L * normSq > 121L * unitSq) return
+			}
+
+			if (tracker.status == TrackerStatus.TIMED_OUT) {
+				// If tracker was previously sleeping/shutdown, reset the sleep time and status
+				// If there is some other error, the relevant packet should set it a little later
+				tracker.setSleepTime(Long.MAX_VALUE)
+				tracker.status = TrackerStatus.OK
 			}
 
 			// Assign data

@@ -777,7 +777,7 @@ internal fun UnifiedCalibrationSolver.buildMapResidualLayout(
 	for (ad in activeArms) r4Len += ad.m * 3
 	val r5Len = layout.svfEdges.size * mS * 3 + (if (hasHipWidthR5) 1 else 0)
 	val nData = r1Len + r236Len + r4Len + r5Len
-	val nTorsoPrior = (torsoCfg.nTorsoTwistPairs * mL) + (if (torsoCfg.hasChestSagRoll) mL else 0) + (torsoCfg.nSpineCoplSlots * 2 * mL)
+	val nTorsoPrior = (torsoCfg.nTorsoTwistPairs * mL) + (if (torsoCfg.hasChestSagRoll) mL else 0) + (torsoCfg.nSpineCoplSlots * (2 * mL + 2))
 	// Bug #6: omit non-gauge-invariant phi - phiInit rows (k fewer priors -> exact SO(2) left-yaw equivariance)
 	val nPrior = 15 +
 		3 +
@@ -2268,9 +2268,13 @@ private fun UnifiedCalibrationSolver.evalSpineCoplanarity(
 	val nCopl = ctx.torsoCfg.nSpineCoplSlots
 	if (nCopl <= 0) return startPtr
 	val mL = ctx.mL
+	// Gentle 4.0 deg zero-centered prior on the per-pair VarPro inter-plane offset beta
+	// preserves planar 1-plane squat identifiability and clean-vs-quarantined stability.
+	val invBetaPriorSig = 1.0 / (4.0 * Math.PI / 180.0)
+	val slotRows = 2 * mL + 2
 	val iCh = ctx.slotPos[SLOT_CHEST]
 	if (iCh < 0 || rtCh0 == null) {
-		val nExtra = nCopl * 2 * mL
+		val nExtra = nCopl * slotRows
 		outRes.fill(0.0, startPtr, startPtr + nExtra)
 		return startPtr + nExtra
 	}
@@ -2287,13 +2291,66 @@ private fun UnifiedCalibrationSolver.evalSpineCoplanarity(
 		if (!activeSlot) continue
 		val rtSl0 = coresets.rtLower[sl]
 		if (rtSl0 == null) {
-			outRes.fill(0.0, ptr, ptr + 2 * mL)
-			ptr += 2 * mL
+			outRes.fill(0.0, ptr, ptr + slotRows)
+			ptr += slotRows
 			continue
 		}
 		val phiSl = x[layout.phiStart + iSl]
 		evalDriftForSlot(ctx, iSl, ctx.bL, mL, x, ctx.yzAnk)
 		val coplSc = ctx.torsoCfg.invCoplSig * ctx.torsoCfg.coplNormInv[si]
+		// Disable free offset when either tracker in the pair has R5 accel quarantined.
+		val pairQuar = (ctx.quarantinedMask and ((1 shl SLOT_CHEST) or (1 shl sl))) != 0
+		var cb = 1.0
+		var sb = 0.0
+		if (!pairQuar) {
+			// Exact closed-form S^1 VarPro constant per-pair inter-plane offset
+			// with exact zero-centered von Mises (small-angle Gaussian) prior.
+			var cSum = 0.0
+			var sSum = 0.0
+			for (m in 0 until mL) {
+				val ro = m * 9
+				val cCh0 = rtCh0[ro + 4].coerceIn(-1.0, 1.0)
+				val wCh = ((sqrt(max(0.0, 1.0 - cCh0 * cCh0)) - 0.34) / 0.14).coerceIn(0.0, 1.0)
+				val cSl0 = rtSl0[ro + 4].coerceIn(-1.0, 1.0)
+				val wSl = ((sqrt(max(0.0, 1.0 - cSl0 * cSl0)) - 0.18) / 0.16).coerceIn(0.0, 1.0)
+				val uCh0x = rtCh0[ro + 1]
+				val uCh0z = rtCh0[ro + 7]
+				val sinCh = hypot(uCh0x, uCh0z)
+				val uSl0x = rtSl0[ro + 1]
+				val uSl0z = rtSl0[ro + 7]
+				val sinSl = hypot(uSl0x, uSl0z)
+				if (sinCh <= 1e-6 || sinSl <= 1e-6 || wCh <= 0.0 || wSl <= 0.0) continue
+				val aCh = phiCh - ctx.yxAnk[m]
+				val cCh = cos(aCh)
+				val sCh = sin(aCh)
+				val aSl = phiSl - ctx.yzAnk[m]
+				val cSl = cos(aSl)
+				val sSl = sin(aSl)
+				val chx = (cCh * uCh0x + sCh * uCh0z) / sinCh
+				val chz = (-sCh * uCh0x + cCh * uCh0z) / sinCh
+				val slx = (cSl * uSl0x + sSl * uSl0z) / sinSl
+				val slz = (-sSl * uSl0x + cSl * uSl0z) / sinSl
+				val w = sqrtLowerW[m] * wCh * wSl
+				val w2 = w * w
+				cSum += w2 * (chx * slx + chz * slz)
+				sSum += w2 * (chz * slx - chx * slz)
+			}
+			val priorK = if (coplSc > 1e-12) {
+				val ratio = invBetaPriorSig / coplSc
+				ratio * ratio
+			} else {
+				0.0
+			}
+			val cReg = cSum + priorK
+			val rNorm = hypot(cReg, sSum)
+			if (rNorm <= 1e-12) {
+				outRes.fill(0.0, ptr, ptr + slotRows)
+				ptr += slotRows
+				continue
+			}
+			cb = cReg / rNorm
+			sb = sSum / rNorm
+		}
 		for (m in 0 until mL) {
 			val ro = m * 9
 			val cCh0 = rtCh0[ro + 4].coerceIn(-1.0, 1.0)
@@ -2316,11 +2373,17 @@ private fun UnifiedCalibrationSolver.evalSpineCoplanarity(
 				val aSl = phiSl - ctx.yzAnk[m]
 				val cSl = cos(aSl)
 				val sSl = sin(aSl)
+				val chx = (cCh * uCh0x + sCh * uCh0z) / sinCh
+				val chz = (-sCh * uCh0x + cCh * uCh0z) / sinCh
+				val slx = (cSl * uSl0x + sSl * uSl0z) / sinSl
+				val slz = (-sSl * uSl0x + cSl * uSl0z) / sinSl
 				val sc = sqrtLowerW[m] * wCh * wSl * coplSc
-				outRes[ptr++] = ((cSl * uSl0x + sSl * uSl0z) / sinSl - (cCh * uCh0x + sCh * uCh0z) / sinCh) * sc
-				outRes[ptr++] = ((-sSl * uSl0x + cSl * uSl0z) / sinSl - (-sCh * uCh0x + cCh * uCh0z) / sinCh) * sc
+				outRes[ptr++] = ((cb * slx - sb * slz) - chx) * sc
+				outRes[ptr++] = ((sb * slx + cb * slz) - chz) * sc
 			}
 		}
+		outRes[ptr++] = (cb - 1.0) * invBetaPriorSig
+		outRes[ptr++] = sb * invBetaPriorSig
 	}
 	return ptr
 }

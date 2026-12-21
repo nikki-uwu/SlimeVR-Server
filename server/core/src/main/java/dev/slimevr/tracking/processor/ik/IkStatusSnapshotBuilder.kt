@@ -9,9 +9,11 @@ import dev.slimevr.tracking.trackers.Tracker
 import io.github.axisangles.ktmath.Quaternion
 import io.github.axisangles.ktmath.Vector3
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 data class ConfigView(
 	val autoHeadingEnabled: Boolean,
@@ -574,7 +576,21 @@ private fun IkHeadingManager.makeVisual(
 	val pcbWorldRot: Quaternion
 	val pcbLocalRot: Quaternion
 	if (tracker != null) {
-		pcbWorldRot = (tracker.resetsHandler.getWorldHeadingFix() * tracker.getRawRotation()).unit()
+		// Match the bone's downstream world yaw before deriving both the PCB pose and
+		// its radial offset. The local mounting twist belongs to the bone alone.
+		val stockPcb = tracker.resetsHandler.getWorldHeadingFix() * tracker.getRawRotation()
+		val armAwaitingReset = tracker.needReset &&
+			(tracker === skeleton.leftUpperArmTracker || tracker === skeleton.rightUpperArmTracker)
+		val controllerArm = (tracker === skeleton.leftUpperArmTracker && skeleton.isTrackingLeftArmFromController) ||
+			(tracker === skeleton.rightUpperArmTracker && skeleton.isTrackingRightArmFromController)
+		// Paused tracking retains the corrected body pose and its last delivered yaw.
+		val yaw = if (armAwaitingReset || controllerArm) 0f else getDownstreamYawRadForTracker(tracker)
+		pcbWorldRot = if (abs(yaw) > 1e-5f) {
+			val half = 0.5 * yaw
+			(Quaternion(cos(half).toFloat(), 0f, sin(half).toFloat(), 0f) * stockPcb).unit()
+		} else {
+			stockPcb.unit()
+		}
 		pcbLocalRot = (boneRot.inv() * pcbWorldRot).unit()
 	} else {
 		pcbWorldRot = boneRot

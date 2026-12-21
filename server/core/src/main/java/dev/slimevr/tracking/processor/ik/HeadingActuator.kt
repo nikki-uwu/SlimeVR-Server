@@ -320,6 +320,8 @@ class HeadingActuator @JvmOverloads constructor(
 	private var displayGlance = 0.0
 	var calibratedMountingMode = false
 		private set
+	private val legRoll = LegRollObserver()
+	private var legReplacedMask = 0
 	private var bgApplied = 0L
 
 	@Volatile
@@ -590,6 +592,15 @@ class HeadingActuator @JvmOverloads constructor(
 			)
 	}
 
+	// The aggregate is diagnostic only. A missing or replaced IMU invalidates
+	// the pair containing it, independently of the other leg.
+	internal fun hasCalibratedLegs(s: HumanSkeleton) = hasCalibratedLeg(s, 0) && hasCalibratedLeg(s, 1)
+
+	internal fun hasCalibratedLeg(s: HumanSkeleton, side: Int) = calibratedMountingMode &&
+		legReplacedMask and (1 shl side) == 0 &&
+		IkDefaults.isPhysicalBodyImuBase(IkDefaults.sensor(s, 3 + side)) &&
+		IkDefaults.isPhysicalBodyImuBase(IkDefaults.sensor(s, 5 + side))
+
 	fun isCalLocked() = isApplyingLive() && fast.locked
 
 	fun isSvfBandOk() = isApplyingLive() && !offHead && observation?.motion == true
@@ -682,6 +693,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun setCalibratedMountingMode(value: Boolean) {
 		if (calibratedMountingMode == value) return
 		calibratedMountingMode = value
+		legRoll.clear()
 		forgetCommands()
 		fast.flush(reset = true, fixed = calibratedMountingMode)
 	}
@@ -703,6 +715,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun setEnabledState(enable: Boolean) {
 		seated.enabled = enable && seatedEnabled && !SeatedLyingDriftEstimator.isProbeSeatedDisabled()
 		if (enabled == enable) return
+		legRoll.clear()
 		enabled = enable
 		if (!enable) {
 			seated.onFullReset()
@@ -715,6 +728,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun setPausedForCalibrationState(paused: Boolean) {
 		if (pausedForCalibration == paused) return
 		pausedForCalibration = paused
+		if (paused) legRoll.suspendEvidence()
 		seated.setPausedForCalibration(paused)
 		resetStage2HoldAll()
 		interrupt(retainAcquisition = true)
@@ -725,6 +739,7 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onPauseTrackingChanged(paused: Boolean) {
 		if (pausedForTracking == paused) return
 		pausedForTracking = paused
+		if (paused) legRoll.suspendEvidence()
 		if (paused) seated.setPausedForTracking(true) else seated.onUnpauseTracking()
 		resetStage2HoldAll()
 		interrupt(retainAcquisition = true)
@@ -735,12 +750,16 @@ class HeadingActuator @JvmOverloads constructor(
 	fun onHmdStabilizing(isStabilizing: Boolean) {
 		if (stabilizing == isStabilizing) return
 		stabilizing = isStabilizing
-		if (isStabilizing) resetStage2HoldAll()
+		if (isStabilizing) {
+			resetStage2HoldAll()
+			legRoll.suspendEvidence()
+		}
 		interrupt(resetChipClock = false, retainAcquisition = true)
 	}
 
 	@Synchronized
 	fun onHmdRecenterShift() {
+		legRoll.cutBouts()
 		interrupt(retainAcquisition = true)
 		seated.onRecenterShift()
 		resetStage2HoldAll()
@@ -751,6 +770,7 @@ class HeadingActuator @JvmOverloads constructor(
 	@JvmOverloads
 	@Synchronized
 	fun onFullReset(headingAligned: Boolean = true) {
+		legRoll.clear()
 		currentRc++
 		seated.onFullReset()
 		resetStage2HoldAll()
@@ -759,6 +779,7 @@ class HeadingActuator @JvmOverloads constructor(
 
 	@Synchronized
 	fun onYawReset() {
+		legRoll.cutBouts()
 		currentRc++
 		seated.onYawReset()
 		resetStage2HoldAll()
@@ -768,6 +789,20 @@ class HeadingActuator @JvmOverloads constructor(
 	@JvmOverloads
 	@Synchronized
 	fun onMountingReset(yawResetIncluded: Boolean = true, changedSlots: Int = 0) {
+		// IkHeadingManager publishes calibrated mode before this notification.
+		if (calibratedMountingMode && yawResetIncluded) legReplacedMask = 0
+		// The polarity-only notification also arrives here. It changes no
+		// mounted gravity frame. Do not lose either leg's calibration.
+		if (!calibratedMountingMode || yawResetIncluded) {
+			legRoll.clear()
+		} else {
+			for (side in 0..1) {
+				if (changedSlots and LegRollObserver.mask(side) != 0) legRoll.clear(side)
+			}
+			// A polarity notification with no slot mask invalidates
+			// acceleration history only. A known rebind was handled above.
+			if (changedSlots == 0) legRoll.forgetAcceleration()
+		}
 		currentRc++
 		if (!yawResetIncluded) clearReassignedAngles(changedSlots)
 		if (yawResetIncluded) seated.onMountingReset() else seated.onRecenterShift()
@@ -806,6 +841,8 @@ class HeadingActuator @JvmOverloads constructor(
 	@Synchronized
 	fun seedRefEqualizeState(yawDriftDeg9: DoubleArray, isUprightStart: Boolean, calElapsedS: Double = CAL_WINDOW_MAX_S + 10.0) {
 		require(calElapsedS > CAL_WINDOW_MAX_S)
+		legReplacedMask = 0
+		legRoll.clear()
 		for (i in 0..8) {
 			val d = yawDriftDeg9[i]
 			applied[i] = if (d.isFinite() && optical and (1 shl i) == 0) wrapDeg(d) else 0.0
@@ -977,6 +1014,12 @@ class HeadingActuator @JvmOverloads constructor(
 
 	@Synchronized
 	fun onSensorBindingsChanged(changed: Int) {
+		for (side in 0..1) {
+			if (changed and LegRollObserver.mask(side) != 0) {
+				legReplacedMask = legReplacedMask or (1 shl side)
+				legRoll.clear(side)
+			}
+		}
 		currentRc++
 		clearReassignedAngles(changed)
 		for (k in 0..8) {
@@ -1058,6 +1101,47 @@ class HeadingActuator @JvmOverloads constructor(
 			}
 		}
 		if (!strapEstimator.hasCleanReset) return
+		// During HMD stabilization the bus is frozen. Skip these samples
+		// entirely. The next valid tick still sees the true elapsed time.
+		if (calibratedMountingMode && !stabilizing) {
+			var fresh = 0
+			if (worn) {
+				for (side in 0..1) {
+					val pair = LegRollObserver.mask(side)
+					if (usableMask and pair == pair && hasCalibratedLeg(skeleton, side)) {
+						fresh = fresh or (1 shl side)
+					}
+				}
+			}
+			var acceleration = 0
+			for (side in 0..1) {
+				val th = 3 + side
+				val sh = 5 + side
+				if (fresh and (1 shl side) != 0 &&
+					IkDefaults.isPhysicalImuWithAccel(bus.sensor(th)) &&
+					IkDefaults.isPhysicalImuWithAccel(bus.sensor(sh))
+				) {
+					val thStamp = bus.slotAccelStampNs(th)
+					val shStamp = bus.slotAccelStampNs(sh)
+					val thBridge = thStamp > 0L && nowNs >= thStamp && (nowNs - thStamp) <= 150_000_000L
+					val shBridge = shStamp > 0L && nowNs >= shStamp && (nowNs - shStamp) <= 150_000_000L
+					if ((bus.slotFresh[th] || thBridge) && (bus.slotFresh[sh] || shBridge)) {
+						acceleration = acceleration or (1 shl side)
+					}
+				}
+			}
+			legRoll.step(
+				nowNs,
+				bus.rAdjLatest,
+				fresh,
+				bus.xNow,
+				acceleration,
+				bus.slotAccelStampNs(3),
+				bus.slotAccelStampNs(5),
+				bus.slotAccelStampNs(4),
+				bus.slotAccelStampNs(6),
+			)
+		}
 		if (worn) {
 			lastStandingY = posture.yStandM
 			relativeGaze = projectedYaw(bus.rHmd, 0) - projectedYaw(bus.rAdjLatest, 18)
@@ -1694,7 +1778,13 @@ class HeadingActuator @JvmOverloads constructor(
 		val useYaw = isApplyingLive() && rotated != 0
 		if (useYaw) rotateBones(skeleton)
 		val mounted = onlineMounting?.applyDownstreamToBones(skeleton) ?: false
-		if (!useYaw && !mounted) return
+		val left = isApplyingLive() && hasCalibratedLeg(skeleton, 0)
+		val right = isApplyingLive() && hasCalibratedLeg(skeleton, 1)
+		val leftRoll = if (left) legRoll.degrees(0) * DEG_TO_RAD else 0.0
+		val rightRoll = if (right) legRoll.degrees(1) * DEG_TO_RAD else 0.0
+		val leftShin = if (left) legRoll.shinDegrees(0) * DEG_TO_RAD else 0.0
+		val rightShin = if (right) legRoll.shinDegrees(1) * DEG_TO_RAD else 0.0
+		if (!useYaw && !mounted && leftRoll == 0.0 && rightRoll == 0.0 && leftShin == 0.0 && rightShin == 0.0) return
 		val separateWaist = skeleton.hipTracker != null && skeleton.waistTracker != null
 		var compensated = false
 		for (k in 0..6) {
@@ -1715,6 +1805,10 @@ class HeadingActuator @JvmOverloads constructor(
 			yawW7 = downstreamW,
 			yawY7 = downstreamY,
 			onlineMounting = if (mounted) onlineMounting else null,
+			leftRoll = leftRoll,
+			rightRoll = rightRoll,
+			leftShin = leftShin,
+			rightShin = rightShin,
 		)
 	}
 
