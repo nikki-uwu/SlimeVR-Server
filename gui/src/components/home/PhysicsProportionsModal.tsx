@@ -189,11 +189,7 @@ export function PhysicsProportionsModal({
             <ProgressBar
               progress={captureProgress}
               height={3}
-              colorClass={
-                proportions.readyToSolve
-                  ? 'bg-status-success'
-                  : 'bg-accent-background-20'
-              }
+              colorClass="bg-accent-background-20"
             />
             <div className="grid grid-cols-2 gap-2 bg-background-70 rounded-md p-3">
               <Typography color="secondary">

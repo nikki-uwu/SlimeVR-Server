@@ -618,7 +618,7 @@ class AutoMountR5LinearFilterTest {
 			val rawT = synth40.input.tSec
 			val rawN = synth40.input.nFrames
 			val t0Trim = proc.tSec[0]
-			val tOff = rawT[0] + 16.0 * proc.dt
+			val tOff = rawT[0] + ((rawN - proc.n) / 2) * proc.dt
 
 			for (slot in intArrayOf(UnifiedCalibrationSolver.SLOT_HIP, UnifiedCalibrationSolver.SLOT_L_TH, UnifiedCalibrationSolver.SLOT_R_TH)) {
 				val aS = coresets.aSvf[slot]!!

@@ -273,10 +273,12 @@ class FirstTimeSetupCalibrator {
 		val current = if (captureState == SetupState.IDLE) discover(skeleton) else sensors
 		val unassigned = current.count { it.trackerPosition == null }
 		val count = frames?.count ?: 0
+		// readyToSolve only unlocks Stop after a minimum capture window; physical observability is checked on solve.
+		val canStop = captureState == SetupState.CAPTURING && count >= 150 && elapsed >= 5.0
 		return FirstTimeSetupView(
 			captureState.name, current.size, current.size - unassigned, unassigned,
 			elapsed, count, headTurns, bends, pending?.mount?.standLocked == true,
-			count >= 150 && elapsed >= 5.0, error, summary,
+			canStop, error, summary,
 		)
 	}
 }

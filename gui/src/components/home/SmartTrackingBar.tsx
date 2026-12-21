@@ -395,7 +395,7 @@ export function SmartTrackingBar() {
                 )}
               >
                 {mountingActive ? (
-                  <span className="w-2 h-2 rounded-full bg-status-success animate-pulse" />
+                  <span className="w-2 h-2 rounded-full bg-status-critical animate-pulse" />
                 ) : (
                   <span className="fill-current flex items-center">
                     <SkiIcon size={13} />

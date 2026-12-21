@@ -1628,8 +1628,9 @@ class AnalyticalSmoothSpineTest {
 		val lWaP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!
 		val lHipP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!
 		val lThP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!
-		val lTiP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!
-		val hAnkP5 = 0.06f
+		val lLlegP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!
+		val hAnkP5 = 0.125f * lLlegP5
+		val lTiP5 = (lLlegP5 - hAnkP5).coerceAtLeast(0.20f)
 		fun fkHeadPosP5(qSh: Quaternion, qTh: Quaternion, qHi: Quaternion, qCh: Quaternion): Vector3 {
 			val pHip = Vector3(0f, hAnkP5, 0f) + quatCol1(qSh) * lTiP5 + quatCol1(qTh) * lThP5
 			val pNeck = pHip + quatCol1(qHi) * (lHipP5 + lWaP5) + quatCol1(qCh) * lChP5

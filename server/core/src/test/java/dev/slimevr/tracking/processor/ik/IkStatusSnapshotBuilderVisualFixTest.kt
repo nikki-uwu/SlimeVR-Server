@@ -321,23 +321,107 @@ class IkStatusSnapshotBuilderVisualFixTest {
 				val vis = rig.mgr.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == bodyPart }
 				assertTrue(vis.learned, "${c.label}: visual must be learned")
 				assertEquals(c.rawUy, vis.localOffsetMeters[1], 1e-5, "${c.label}: axial Y must match -u_c.y")
+				val vx = vis.localOffsetMeters[0]
+				val vz = vis.localOffsetMeters[2]
+				assertTrue(vx.isFinite() && vz.isFinite(), "${c.label}: visual XZ must be finite")
+				val rVis = kotlin.math.hypot(vx, vz)
+				assertTrue(rVis <= 0.065 + 1e-6, "${c.label}: radial max clamp violated, rVis=$rVis")
 				if (c.expectXSign < 0) {
-					assertTrue(vis.localOffsetMeters[0] < -0.015, "${c.label}: expected -X, got ${vis.localOffsetMeters[0]}")
+					assertTrue(vx < -0.015, "${c.label}: expected -X, got $vx")
 				} else if (c.expectXSign > 0) {
-					assertTrue(vis.localOffsetMeters[0] > +0.015, "${c.label}: expected +X, got ${vis.localOffsetMeters[0]}")
+					assertTrue(vx > +0.015, "${c.label}: expected +X, got $vx")
 				} else {
-					assertTrue(abs(vis.localOffsetMeters[0]) < 1e-4, "${c.label}: expected ~0 X, got ${vis.localOffsetMeters[0]}")
+					assertTrue(abs(vx) < 1e-4, "${c.label}: expected ~0 X, got $vx")
 				}
 				if (c.expectZSign < 0) {
-					assertTrue(vis.localOffsetMeters[2] < -0.0005, "${c.label}: expected -Z, got ${vis.localOffsetMeters[2]}")
+					assertTrue(vz < -0.0005, "${c.label}: expected -Z, got $vz")
 				} else if (c.expectZSign > 0) {
-					assertTrue(vis.localOffsetMeters[2] > +0.0005, "${c.label}: expected +Z, got ${vis.localOffsetMeters[2]}")
+					assertTrue(vz > +0.0005, "${c.label}: expected +Z, got $vz")
 				} else {
-					assertTrue(abs(vis.localOffsetMeters[2]) < 1e-4, "${c.label}: expected ~0 Z, got ${vis.localOffsetMeters[2]}")
+					assertTrue(abs(vz) < 1e-4, "${c.label}: expected ~0 Z, got $vz")
 				}
 			} finally {
 				rig.shutdown()
 			}
+		}
+	}
+
+	@Test
+	fun testShinVisualContinuityAcrossFormerBinaryBoundaries(@TempDir tmpDir: Path) {
+		val rig = buildRig(SLOTS_9T, tmpDir.resolve("shin_cont.yml"))
+		try {
+			for (s in SLOTS_9T) {
+				orientTrackerNormal(rig.imus[s]!!, 0.0, if (s == 0 || s == 1) 1.0 else -1.0, rig.nowNs)
+			}
+			rig.mgr.trackerPositionEstimator.setNominalPriorsFromSkeleton(rig.skel)
+
+			fun evalShinXZ(slot: Int, nx: Double, nz: Double, ux: Double, uy: Double, uz: Double): Pair<Double, Double> {
+				orientTrackerNormal(rig.imus[slot]!!, nx, nz, rig.nowNs)
+				val edgeName = if (slot == 5) "L_TH->L_SH" else "R_TH->R_SH"
+				rig.mgr.trackerPositionEstimator.mergeWarmStartPerEdgeGuarded(
+					mapOf(edgeName to doubleArrayOf(0.0, -0.21, 0.045, -ux, -uy, -uz)),
+					skeleton = rig.skel,
+				)
+				rig.skel.updatePose(rig.nowNs)
+				val bodyPart = if (slot == 5) "LEFT_LOWER_LEG" else "RIGHT_LOWER_LEG"
+				val vis = rig.mgr.forceRefreshSnapshot().trackerVisuals.first { it.bodyPart == bodyPart }
+				return vis.localOffsetMeters[0] to vis.localOffsetMeters[2]
+			}
+
+			fun assertSmooth(label: String, pts: List<Pair<Double, Double>>, maxStepM: Double) {
+				for (i in 1 until pts.size) {
+					val step = kotlin.math.hypot(pts[i].first - pts[i - 1].first, pts[i].second - pts[i - 1].second)
+					assertTrue(step < maxStepM, "$label: discontinuity at i=$i, step=$step >= $maxStepM")
+				}
+			}
+
+			// 1. nz crossing 0.0 (former isShinTibialBow gate)
+			assertSmooth(
+				"nz_cross_0",
+				(-4..4).map { k -> evalShinXZ(5, -0.99, k * 0.005, -0.010, -0.34, +0.050) },
+				0.005,
+			)
+			// 2. uz crossing 0.0
+			assertSmooth(
+				"uz_cross_0",
+				(-5..5).map { k -> evalShinXZ(5, -0.85, -0.527, +0.015, -0.34, k * 0.001) },
+				0.005,
+			)
+			// 3. outerSign * nx crossing 0.15
+			assertSmooth(
+				"outer_nx_cross_015",
+				(-5..5).map { k ->
+					val nx = -0.15 + k * 0.01
+					val nz = -kotlin.math.sqrt(1.0 - nx * nx)
+					evalShinXZ(5, nx, nz, +0.015, -0.34, +0.050)
+				},
+				0.005,
+			)
+			// 4. ux crossing 0.0
+			assertSmooth(
+				"ux_cross_0",
+				(-5..5).map { k -> evalShinXZ(5, -0.90, -0.436, k * 0.001, -0.34, +0.050) },
+				0.005,
+			)
+			// 5. rU crossing 5..20 mm blend band on worst-case opposing inward -Z PCB
+			val uDirX = -0.77
+			val uDirZ = +0.638
+			assertSmooth(
+				"rU_blend_5_to_20mm",
+				(0..47).map { k ->
+					val r = 0.003 + k * 0.0004
+					evalShinXZ(5, +0.977, +0.213, uDirX * r, -0.34, uDirZ * r)
+				},
+				0.005,
+			)
+			// 6. sDot crossing 0.0 with wBowKeep = 1.0 (outer-facing shin with bow keep active)
+			assertSmooth(
+				"sDot_cross_0",
+				(-5..5).map { k -> evalShinXZ(5, -0.915, -0.405, -0.022131 + k * 0.001, -0.34, +0.050) },
+				0.005,
+			)
+		} finally {
+			rig.shutdown()
 		}
 	}
 

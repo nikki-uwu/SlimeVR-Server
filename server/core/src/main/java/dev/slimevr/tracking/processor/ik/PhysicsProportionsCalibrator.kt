@@ -343,11 +343,12 @@ class PhysicsProportionsCalibrator {
 	fun snapshot(hpm: HumanPoseManager): CalibratorSnapshot {
 		val d = detectStatus(hpm)
 		val b = frames
-		val ready = b != null && b.count >= 150 && b.duration >= 5.0 && (b.bends >= 25 || b.turns >= 20)
+		// readyToSolve only unlocks Stop after a minimum capture window; physical observability is checked on solve.
+		val canStop = captureState == CaptureState.CAPTURING && b != null && b.count >= 150 && b.duration >= 5.0
 		return CalibratorSnapshot(
 			d.status.name, captureState.name, d.maxDiffRawCm, d.maxDiffScaledCm, d.currentHeightCm,
 			d.currentHeightCm, d.currentHeightCm / EYE_HEIGHT_TO_FULL_RATIO, b?.duration ?: 0.0, b?.count ?: 0,
-			b?.turns ?: 0, b?.bends ?: 0, ready, lastProposal, lastError,
+			b?.turns ?: 0, b?.bends ?: 0, canStop, lastProposal, lastError,
 		)
 	}
 }

@@ -584,7 +584,8 @@ class TrackerAssignmentTest {
 		val cap = buildSynthCapture(202L, durS = 9.0)
 		// Each sensor has two thirds coverage but no shared pose exists.
 		for (i in 0 until cap.n) cap.freshMask[i] = 0x1ff xor (1 shl (i * 3 / cap.n))
-		assertFalse(Solver.solve(cap.capture(), configuration()).solved)
+		val r = Solver.solve(cap.capture(), configuration())
+		assertFalse(r.solved)
 	}
 
 	@Test

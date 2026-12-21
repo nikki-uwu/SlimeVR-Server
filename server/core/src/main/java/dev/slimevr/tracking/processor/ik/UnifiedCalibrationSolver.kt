@@ -457,6 +457,10 @@ internal object UnifiedCalibrationSolver {
 		val aRawU: Array<FloatArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (n * 3)
 		val qFiltOk: Array<BooleanArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x n
 		val aFiltOk: Array<BooleanArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x n
+		val ctrlPosRaw: Array<FloatArray?> = arrayOfNulls(2), // 2 x (n * 3), pre-Butterworth 40 Hz (Ch A)
+		val ctrlRotRaw: Array<FloatArray?> = arrayOfNulls(2), // 2 x (n * 4), aligned pre-Butterworth 40 Hz (Ch A)
+		val ctrlFiltOk: Array<BooleanArray?> = arrayOfNulls(2), // 2 x n (Ch A)
+		val ctrlRotFiltOk: Array<BooleanArray?> = arrayOfNulls(2), // 2 x n (Ch A)
 	) {
 		fun release() {
 			qFilt.fill(null)
@@ -476,6 +480,10 @@ internal object UnifiedCalibrationSolver {
 			aRawU.fill(null)
 			qFiltOk.fill(null)
 			aFiltOk.fill(null)
+			ctrlPosRaw.fill(null)
+			ctrlRotRaw.fill(null)
+			ctrlFiltOk.fill(null)
+			ctrlRotFiltOk.fill(null)
 		}
 	}
 
@@ -524,7 +532,7 @@ internal object UnifiedCalibrationSolver {
 	// Public Entry Point
 	// -----------------------------------------------------------------------
 
-	private class PostSwapPolarityMasks(
+	internal class PostSwapPolarityMasks(
 		val quarantinedMask: Int,
 		val faultMask: Int,
 		val evaluatedMask: Int,
@@ -573,7 +581,7 @@ internal object UnifiedCalibrationSolver {
 		)
 	}
 
-	private fun buildPostSwapPolarityMasks(activeSlots: IntArray, pol: PolarityReport): PostSwapPolarityMasks {
+	internal fun buildPostSwapPolarityMasks(activeSlots: IntArray, pol: PolarityReport): PostSwapPolarityMasks {
 		var quarantinedMask = 0
 		var faultMask = 0
 		var evaluatedMask = 0
@@ -705,7 +713,7 @@ internal object UnifiedCalibrationSolver {
 		return if (any) out else null
 	}
 
-	private fun runRoleVerificationScoped(
+	internal fun runRoleVerificationScoped(
 		proc: PreprocessedStream,
 		stand: StandAnchorResult,
 		quarantined: BooleanArray,

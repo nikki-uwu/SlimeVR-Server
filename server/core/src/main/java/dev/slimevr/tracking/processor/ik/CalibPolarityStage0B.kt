@@ -110,7 +110,7 @@ internal fun UnifiedCalibrationSolver.applyO24ToSlotStreamInPlace(
 			// with real pre-trim padding in preprocessCapture) while replacing the interior with
 			// exact re-filtered out3 so mid-motion capture truncation does not suffer reflected
 			// Butterworth boundary distortion.
-			val edgePad = min(16, n / 10)
+			val edgePad = min(20, n / 10)
 			for (i in edgePad until (n - edgePad)) {
 				if (aOk != null && !aOk[i]) continue
 				val aOff = i * 3

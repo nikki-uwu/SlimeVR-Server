@@ -483,30 +483,12 @@ export function FirstTimeSetupPage() {
                     </Typography>
                   </div>
                   {isCapturing && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="inline-flex items-center gap-1.5 text-standard-bold text-status-critical bg-status-critical bg-opacity-15 rounded-md px-2 py-0.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-status-critical animate-pulse" />
-                        {l10n.getString(
-                          'home-smart_tracking-calib_rec-auto_badge'
-                        )}
-                      </span>
-                      <span
-                        className={classNames(
-                          'text-standard-bold rounded-md px-2 py-0.5',
-                          fts?.standLocked
-                            ? 'bg-status-success bg-opacity-20 text-status-success'
-                            : 'bg-status-warning bg-opacity-20 text-status-warning'
-                        )}
-                      >
-                        {fts?.standLocked
-                          ? l10n.getString(
-                              'first_time_setup-step_3-stand_locked'
-                            )
-                          : l10n.getString(
-                              'first_time_setup-step_3-stand_waiting'
-                            )}
-                      </span>
-                    </div>
+                    <span className="inline-flex items-center gap-1.5 text-standard-bold text-status-critical bg-status-critical bg-opacity-15 rounded-md px-2 py-0.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-status-critical animate-pulse" />
+                      {l10n.getString(
+                        'home-smart_tracking-calib_rec-auto_badge'
+                      )}
+                    </span>
                   )}
                 </div>
 
@@ -515,11 +497,7 @@ export function FirstTimeSetupPage() {
                     <ProgressBar
                       progress={captureProgress}
                       height={4}
-                      colorClass={
-                        fts?.readyToSolve
-                          ? 'bg-status-success'
-                          : 'bg-accent-background-20'
-                      }
+                      colorClass="bg-accent-background-20"
                     />
                     <div className="grid grid-cols-2 gap-2">
                       <Typography color="secondary">
@@ -529,12 +507,6 @@ export function FirstTimeSetupPage() {
                         {`Squats / bends: ${fts?.squatBendFrames ?? 0}`}
                       </Typography>
                     </div>
-                    {fts?.readyToSolve && (
-                      <Typography
-                        color="text-status-success"
-                        id="first_time_setup-step_3-ready_hint"
-                      />
-                    )}
                   </>
                 )}
               </div>

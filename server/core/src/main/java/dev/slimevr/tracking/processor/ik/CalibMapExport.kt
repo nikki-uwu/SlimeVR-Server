@@ -1,5 +1,7 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.CaptureInput
+import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.PreprocessedStream
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.SolveConfig
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver.StandAnchorResult
 import kotlin.math.PI
@@ -10,6 +12,7 @@ import kotlin.math.hypot
 import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 // -----------------------------------------------------------------------
@@ -84,6 +87,9 @@ private val RAO_PERM_SWAP = intArrayOf(3, 4, 5, 0, 1, 2)
 private fun isSingleArmExcited(
 	ad: ArmCoresetData,
 	rUaYArr: DoubleArray,
+	swArm: DoubleArray?,
+	armSumW: Double,
+	armCnt: Int,
 	muxIn: Double,
 	muyIn: Double,
 	muzIn: Double,
@@ -92,33 +98,42 @@ private fun isSingleArmExcited(
 	mpzIn: Double,
 ): Boolean {
 	val ma = ad.m
-	if (ma < 8) return false
-	val invMa = 1.0 / ma.toDouble()
-	val mux = muxIn * invMa
-	val muy = muyIn * invMa
-	val muz = muzIn * invMa
-	val mpx = mpxIn * invMa
-	val mpy = mpyIn * invMa
-	val mpz = mpzIn * invMa
+	if (armCnt < 8 || !(armSumW > 1e-12)) return false
+	val invW = 1.0 / armSumW
+	val mux = muxIn * invW
+	val muy = muyIn * invW
+	val muz = muzIn * invW
+	val mpx = mpxIn * invW
+	val mpy = mpyIn * invW
+	val mpz = mpzIn * invW
 	val muN = sqrt(mux * mux + muy * muy + muz * muz).coerceAtLeast(1e-6)
 	val nx = mux / muN
 	val ny = muy / muN
 	val nz = muz / muN
-	val angs = DoubleArray(ma)
+	val angs = DoubleArray(armCnt)
+	var aPos = 0
 	var pVar = 0.0
 	for (m in 0 until ma) {
+		val wm = if (swArm != null) {
+			val s = swArm[m]
+			s * s
+		} else {
+			1.0
+		}
+		if (!(wm > 0.0) || !wm.isFinite()) continue
 		val ux = rUaYArr[m * 3 + 0]
 		val uy = rUaYArr[m * 3 + 1]
 		val uz = rUaYArr[m * 3 + 2]
-		angs[m] = acos((ux * nx + uy * ny + uz * nz).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
+		angs[aPos++] = acos((ux * nx + uy * ny + uz * nz).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
 		val dx = ad.pHand[m * 3 + 0] - mpx
 		val dy = ad.pHand[m * 3 + 1] - mpy
 		val dz = ad.pHand[m * 3 + 2] - mpz
-		pVar += dx * dx + dy * dy + dz * dz
+		pVar += (dx * dx + dy * dy + dz * dz) * wm
 	}
-	angs.sort()
-	val ang95 = angs[((ma - 1) * 95) / 100]
-	val posStdM = sqrt(pVar * invMa)
+	if (aPos < 8) return false
+	angs.sort(0, aPos)
+	val ang95 = angs[((aPos - 1) * 95) / 100]
+	val posStdM = sqrt(pVar * invW)
 	return ang95 >= 20.0 && posStdM >= 0.05
 }
 
@@ -129,6 +144,7 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 	var totalArmBalls = 0
 	var nActiveArms = 0
 	var bentCount = 0
+	var sumW = 0.0
 	var g00 = 0.0
 	var g01 = 0.0
 	var g11 = 0.0
@@ -140,7 +156,10 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 		val iUa = ctx.slotPos[ad.slot]
 		if (iUa < 0 || ma <= 0) continue
 		nActiveArms++
+		val swArm: DoubleArray? = if (aIdx < ctx.sqrtWArms.size) ctx.sqrtWArms[aIdx] else null
 		val csFlags = prepareArmChainDrifts(ctx, aIdx, ad, xOpt)
+		var armSumW = 0.0
+		var armCnt = 0
 		var mux = 0.0
 		var muy = 0.0
 		var muz = 0.0
@@ -149,6 +168,13 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 		var mpz = 0.0
 		val rUaYArr = DoubleArray(ma * 3)
 		for (m in 0 until ma) {
+			val wm = if (swArm != null) {
+				val s = swArm[m]
+				s * s
+			} else {
+				1.0
+			}
+			if (!(wm > 0.0) || !wm.isFinite()) continue
 			val faD = evalArmElbowKinematicsAt(ctx, ad, xOpt, m, csFlags).coerceAtLeast(1e-6)
 			val ux = ctx.armUaOut[0]
 			val uy = ctx.armUaOut[1]
@@ -156,37 +182,43 @@ internal fun UnifiedCalibrationSolver.computeArmBentElbowOk(ctx: MapSolveContext
 			rUaYArr[m * 3 + 0] = ux
 			rUaYArr[m * 3 + 1] = uy
 			rUaYArr[m * 3 + 2] = uz
-			mux += ux
-			muy += uy
-			muz += uz
-			mpx += ad.pHand[m * 3 + 0]
-			mpy += ad.pHand[m * 3 + 1]
-			mpz += ad.pHand[m * 3 + 2]
+			mux += ux * wm
+			muy += uy * wm
+			muz += uz * wm
+			mpx += ad.pHand[m * 3 + 0] * wm
+			mpy += ad.pHand[m * 3 + 1] * wm
+			mpz += ad.pHand[m * 3 + 2] * wm
 
 			val dotUa = (ctx.v3Tmp[0] * ux + ctx.v3Tmp[1] * uy + ctx.v3Tmp[2] * uz) / faD
 			val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * IkDefaults.RAD_TO_DEG
-			if (flexDeg in 65.0..135.0) bentCount++
+			if (flexDeg in 65.0..135.0) {
+				bentCount++
+			}
 			val j0 = dotUa * 100.0
 			val j1 = -100.0
-			g00 += j0 * j0
-			g01 += j0 * j1
-			g11 += j1 * j1
+			g00 += j0 * j0 * wm
+			g01 += j0 * j1 * wm
+			g11 += j1 * j1 * wm
+			armSumW += wm
+			armCnt++
+			sumW += wm
 			totalArmBalls++
 		}
-		if (!anyArmExcited && isSingleArmExcited(ad, rUaYArr, mux, muy, muz, mpx, mpy, mpz)) {
+		if (!anyArmExcited && isSingleArmExcited(ad, rUaYArr, swArm, armSumW, armCnt, mux, muy, muz, mpx, mpy, mpz)) {
 			anyArmExcited = true
 		}
 	}
-	if (totalArmBalls < 12 || !anyArmExcited) return false
-	val invT = 1.0 / totalArmBalls.toDouble()
+	if (totalArmBalls < 12 || !(sumW > 1e-12) || !anyArmExcited) return false
+	val invW = 1.0 / sumW
 	val svdOut4 = DoubleArray(4)
-	IkMath.svd2x2ScatterInto(g00 * invT, g01 * invT, g11 * invT, svdOut4)
+	IkMath.svd2x2ScatterInto(g00 * invW, g01 * invW, g11 * invW, svdOut4)
 	val sv0 = sqrt(svdOut4[2])
 	val sv1 = sqrt(svdOut4[3])
 	val cond = if (sv1 > 1e-6) sv0 / sv1 else 999.0
 	val capBent = if (nActiveArms >= 2) 12 else 8
 	val reqBent = min(capBent, max(8, ceil(0.10 * totalArmBalls).toInt()))
-	return bentCount >= reqBent && sv1 >= 12.0 && cond <= 12.0
+	val ok = bentCount >= reqBent && sv1 >= 12.0 && cond <= 12.0
+	return ok
 }
 
 /**
@@ -336,7 +368,8 @@ internal fun UnifiedCalibrationSolver.computeArmRmsCm(
 	var sumSq = 0.0
 	var cnt = 0
 	for (aIdx in arms.indices) {
-		val ma = arms[aIdx].m
+		val ad = arms[aIdx]
+		val ma = ad.m
 		val sw = sqrtWArms[aIdx]
 		val invSig = invSigArmDist[aIdx]
 		for (m in 0 until ma) {
@@ -348,7 +381,7 @@ internal fun UnifiedCalibrationSolver.computeArmRmsCm(
 				cnt++
 			}
 		}
-		ptr += 3 * ma
+		ptr += (if (ad.hasChA) 6 else 3) * ma
 	}
 	return if (cnt > 0) sqrt(sumSq / cnt.toDouble()) * 100.0 else 0.0
 }
@@ -1876,7 +1909,7 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	val chi2PerDof = sumDataSq / dof
 
 	// Unweighted residuals for foot-slide & arm-RMS diagnostics (leaves ctx.r0 intact)
-	evalResiduals(ctx, xOpt, dataWeights = null, chainMask = BIT_ALL, outRes = ctx.rTrial)
+	evalResiduals(ctx, xOpt, dataWeights = null, chainMask = BIT_ALL_WITH_TORSO, outRes = ctx.rTrial)
 	val footSlideNewCm = computeFootSlideCm(
 		ctx.rTrial,
 		ctx.rLayout,
@@ -1984,6 +2017,110 @@ internal fun UnifiedCalibrationSolver.assembleMapSolveOutput(
 	)
 }
 
+private fun UnifiedCalibrationSolver.evalScaledCauchyDataDeviance(
+	ctx: MapSolveContext,
+	res: DoubleArray,
+	blockMask: Int,
+): Double {
+	val c2 = 2.5 * 2.5
+	val r5DataLen = ctx.layout.svfEdges.size * ctx.mS * 3
+	val scales = ctx.rowIrlsScale
+	var d = 0.0
+	for (b in 0 until 4) {
+		if ((blockMask and ctx.blockBits[b]) == 0) continue
+		val st = ctx.blockStarts[b]
+		val len = if (b == 3) min(ctx.blockLens[b], r5DataLen) else ctx.blockLens[b]
+		val en = st + len
+		for (rIdx in st until en) {
+			val r = res[rIdx]
+			val sc = if (scales != null && rIdx < scales.size && scales[rIdx] > 1e-12) scales[rIdx] else 1.0
+			val invSc2 = 1.0 / (sc * sc)
+			val rs = r * sc
+			d += invSc2 * (0.5 * c2 * ln1p((rs * rs) / c2))
+		}
+	}
+	return d
+}
+
+private fun UnifiedCalibrationSolver.escapeTrappedZ2BasinIfFound(
+	ctx: MapSolveContext,
+	stage3: Stage3Result,
+): Stage3Result {
+	val layout = ctx.layout
+	val dataBitMask = BIT_R1 or BIT_R236 or BIT_R4 or BIT_R5
+	evalResiduals(ctx, stage3.xOpt, dataWeights = stage3.wIrlsOpt, chainMask = dataBitMask, outRes = ctx.rTrial)
+	val r5DataLen = layout.svfEdges.size * ctx.mS * 3
+	var rss = 0.0
+	var nObs = 0
+	for (b in 0 until 4) {
+		val st = ctx.blockStarts[b]
+		val len = if (b == 3) min(ctx.blockLens[b], r5DataLen) else ctx.blockLens[b]
+		for (rIdx in st until st + len) {
+			val v = ctx.rTrial[rIdx]
+			rss += v * v
+			if (abs(v) > 1e-12) nObs++
+		}
+	}
+	val dof = max(1, nObs - ctx.pDim)
+	val s2Eff = max(1.0, rss / dof.toDouble())
+	evalResiduals(ctx, stage3.xOpt, dataWeights = null, chainMask = dataBitMask, outRes = ctx.rTrial)
+	val blockDOpt = DoubleArray(4) { b -> evalScaledCauchyDataDeviance(ctx, ctx.rTrial, ctx.blockBits[b]) }
+	val cutMasks = buildConnectedZ2CutMasks(ctx.activeSlots)
+	val xWork = DoubleArray(ctx.pDim)
+	var bestGainNorm = 0.0
+	var bestSeed: DoubleArray? = null
+	for (cutMask in cutMasks) {
+		var maskS = 0
+		for (i in 0 until ctx.k) {
+			val slot = ctx.activeSlots[i]
+			if ((cutMask and (1 shl slot)) == 0) continue
+			maskS = maskS or (layout.paramMask[layout.phiStart + i] and dataBitMask)
+		}
+		if ((cutMask and ((1 shl SLOT_L_UA) or (1 shl SLOT_R_UA))) == 0) {
+			maskS = maskS and BIT_R4.inv()
+		}
+		if (maskS == 0) continue
+		var dOptS = 0.0
+		for (b in 0 until 4) {
+			if ((maskS and ctx.blockBits[b]) != 0) dOptS += blockDOpt[b]
+		}
+		fillZ2FlipVariantA(ctx, stage3.xOpt, cutMask, xWork)
+		evalResiduals(ctx, xWork, dataWeights = null, chainMask = maskS, outRes = ctx.rTrial)
+		val dVarA = evalScaledCauchyDataDeviance(ctx, ctx.rTrial, maskS)
+		val gainANorm = (dOptS - dVarA) / s2Eff
+		if (gainANorm > 4.0 && gainANorm > bestGainNorm) {
+			bestGainNorm = gainANorm
+			bestSeed = xWork.copyOf()
+		}
+		for (i in 0 until ctx.k) {
+			val slot = ctx.activeSlots[i]
+			if ((cutMask and (1 shl slot)) == 0) continue
+			val dxIdx = layout.dxzStart + 2 * i
+			xWork[dxIdx] = stage3.xOpt[dxIdx]
+			xWork[dxIdx + 1] = stage3.xOpt[dxIdx + 1]
+		}
+		evalResiduals(ctx, xWork, dataWeights = null, chainMask = maskS, outRes = ctx.rTrial)
+		val dVarB = evalScaledCauchyDataDeviance(ctx, ctx.rTrial, maskS)
+		val gainBNorm = (dOptS - dVarB) / s2Eff
+		if (gainBNorm > 4.0 && gainBNorm > bestGainNorm) {
+			bestGainNorm = gainBNorm
+			bestSeed = xWork.copyOf()
+		}
+	}
+	val seed = bestSeed ?: return stage3
+	val lockCalBones = ctx.useCalibratedFixedRatios
+	updateFrozenWeights(ctx, seed, updateR3Roll = false)
+	val xBodyHuber = runBoxLm(ctx, seed, dataWeights = null, huberK = 2.0, maxIter = 45, ftol = 1e-5, xtol = 1e-5, stageMode = STAGE_BODY, freezeBoneLengthsOnly = lockCalBones)
+	val bodyIrls = runStage3Irls(ctx, xBodyHuber, nOuter = 3, stageMode = STAGE_BODY, freezeBoneLengthsOnly = lockCalBones)
+	val finalIrls = runStage3Arms(ctx, bodyIrls.x, bodyIrls.wIrls, freezeBoneLengthsOnly = lockCalBones)
+	evalResiduals(ctx, finalIrls.x, dataWeights = null, chainMask = dataBitMask, outRes = ctx.rTrial)
+	val dNew = evalScaledCauchyDataDeviance(ctx, ctx.rTrial, dataBitMask)
+	val dOld = blockDOpt[0] + blockDOpt[1] + blockDOpt[2] + blockDOpt[3]
+	if ((dOld - dNew) / s2Eff <= 0.5) return stage3
+	val rawFloorOffsetM = finalIrls.x[ctx.layout.idxFloor] - ctx.yFloorHint
+	return Stage3Result(finalIrls.x, finalIrls.wIrls, stage3.floorBranch, rawFloorOffsetM, stage3.footSlideOldCm)
+}
+
 internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 	activeSlots: IntArray,
 	slotIsImu: BooleanArray,
@@ -2016,7 +2153,9 @@ internal fun UnifiedCalibrationSolver.solveUnifiedMap(
 		config = config,
 		torsoYawTravelDeg = torsoYawTravelDeg,
 	)
-	val stage3 = runStage3FloorFree(ctx)
+	val stage3Init = runStage3FloorFree(ctx)
+	val stage3Bout = runV5WholeBodyBoutGate(ctx, stage3Init)
+	val stage3 = escapeTrappedZ2BasinIfFound(ctx, stage3Bout)
 	updateFrozenWeights(ctx, stage3.xOpt, updateR3Roll = true)
 	val lap = computeLaplacePrecision(
 		ctx = ctx,

@@ -14,6 +14,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.tanh
 
 data class ConfigView(
 	val autoHeadingEnabled: Boolean,
@@ -597,7 +598,12 @@ private fun IkHeadingManager.makeVisual(
 		pcbLocalRot = Quaternion.IDENTITY
 	}
 
-	// Keep exact axial height y from OnlineTrackerPositionEstimator and direct radial (x, z) along pcbLocalRot's outward +Z horizontal normal n_xz.
+	// Keep exact axial height y from OnlineTrackerPositionEstimator. Project horizontal offset
+	// u_xz onto the PCB +Z normal n_xz (clamped to [rMin, rMax] with smooth tanh sign flip).
+	// For learned shins with posterior tibial bow (uz > 0): when anterior-facing (nz < 0), blend
+	// negative sDot smoothly toward rDefault when outer-facing or laterally aligned with n_xz;
+	// when lateral-facing with posterior tilt (nz > 0) and outer-side offset (outerSign * ux > 0),
+	// remove the spurious posterior-bow cross-term (uz * nz) so bow skew never flips the preview inward.
 	val visOffset = if (tracker != null) {
 		val pcbNormal = pcbLocalRot.sandwich(Vector3(0f, 0f, 1f))
 		var nx = pcbNormal.x.toDouble()
@@ -612,28 +618,42 @@ private fun IkHeadingManager.makeVisual(
 		}
 		val ux = rawLocalOffset[0]
 		val uz = rawLocalOffset[2]
-		var dot = ux * nx + uz * nz
-		val horizR = hypot(ux, uz)
-		val outerSign = when (bodyPart) {
-			"LEFT_LOWER_LEG" -> -1.0
-			"RIGHT_LOWER_LEG" -> 1.0
-			else -> 0.0
-		}
-		val isShinTibialBow = outerSign != 0.0 &&
-			nz < 0.0 &&
-			uz > 0.0 &&
-			(outerSign * nx > 0.15 || (abs(nx) > 0.15 && ux * nx >= 0.0))
-		if (learned && !isShinTibialBow && horizR > 0.012 && dot < -0.15 * horizR) {
-			nx = -nx
-			nz = -nz
-			dot = -dot
-		}
-		val rVis = if (learned && dot > 0.0) {
-			max(rMin, min(rMax, dot))
+		val isShin = bodyPart == "LEFT_LOWER_LEG" || bodyPart == "RIGHT_LOWER_LEG"
+		if (isShin) {
+			if (!learned) {
+				doubleArrayOf(rDefault * nx, rawLocalOffset[1], rDefault * nz)
+			} else {
+				val outerSign = if (bodyPart == "LEFT_LOWER_LEG") -1.0 else 1.0
+				val tOuter = ((outerSign * nx - 0.02) / 0.80).coerceIn(0.0, 1.0)
+				val wOuter = tOuter * tOuter * (3.0 - 2.0 * tOuter)
+				val tLat = ((ux * nx - 0.002) / 0.010).coerceIn(0.0, 1.0)
+				val wLat = tLat * tLat * (3.0 - 2.0 * tLat)
+				val tAnt = (-nz / 0.04).coerceIn(0.0, 1.0)
+				val wAnt = tAnt * tAnt * (3.0 - 2.0 * tAnt)
+				val tBow = (uz / 0.045).coerceIn(0.0, 1.0)
+				val wBow = tBow * tBow * (3.0 - 2.0 * tBow)
+				val wBowKeep = wAnt * wBow * max(wOuter, wLat)
+				val tLatN = ((abs(nx) - 0.30) / 0.50).coerceIn(0.0, 1.0)
+				val wLatN = tLatN * tLatN * (3.0 - 2.0 * tLatN)
+				val tOutU = ((outerSign * ux) / 0.004).coerceIn(0.0, 1.0)
+				val wOutU = tOutU * tOutU * (3.0 - 2.0 * tOutU)
+				val bowPosBias = if (nz > 0.0 && uz > 0.0) (uz * nz) * wLatN * wOutU else 0.0
+				val sDot = ux * nx + uz * nz - bowPosBias
+				val sDotEff = sDot + wBowKeep * max(0.0, rDefault - sDot)
+				val rMag = max(rMin, min(rMax, abs(sDotEff)))
+				val rVisOffset = rMag * tanh(sDotEff / 0.010)
+				doubleArrayOf(rVisOffset * nx, rawLocalOffset[1], rVisOffset * nz)
+			}
 		} else {
-			rDefault
+			val sDot = ux * nx + uz * nz
+			val rVisOffset = if (!learned) {
+				rDefault
+			} else {
+				val rMag = max(rMin, min(rMax, abs(sDot)))
+				rMag * tanh(sDot / 0.004)
+			}
+			doubleArrayOf(rVisOffset * nx, rawLocalOffset[1], rVisOffset * nz)
 		}
-		doubleArrayOf(rVis * nx, rawLocalOffset[1], rVis * nz)
 	} else {
 		rawLocalOffset
 	}

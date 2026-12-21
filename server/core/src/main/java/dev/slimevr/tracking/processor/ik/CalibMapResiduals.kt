@@ -21,6 +21,9 @@ import kotlin.math.sqrt
 // IkMath, PostureAndStandingState, and UnifiedCalibrationSolver DTOs.
 // -----------------------------------------------------------------------
 
+internal const val BIT_TORSO_PRIOR = 32
+internal const val BIT_ALL_WITH_TORSO = UnifiedCalibrationSolver.BIT_ALL or BIT_TORSO_PRIOR
+
 internal fun UnifiedCalibrationSolver.buildSplineBasis(tEval: DoubleArray, knotT: DoubleArray, fixedKnotIdx: Int): DoubleArray {
 	val m = tEval.size
 	val nK = knotT.size
@@ -91,6 +94,7 @@ internal class StateLayout(
 
 	// Exact chain dependency bitmask per parameter for bit-exact block-sparse Jacobian evaluation
 	val paramMask: IntArray = IntArray(nParams)
+	val r5EdgeMask: LongArray = LongArray(nParams)
 	val svfEdgeIsArm: BooleanArray = BooleanArray(svfEdges.size)
 	val armSvfSlotMask: Int
 	val hasHmdArmSvfEdge: Boolean
@@ -108,17 +112,41 @@ internal class StateLayout(
 		val bR236P = UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_PRIOR
 		val bR4P = UnifiedCalibrationSolver.BIT_R4 or UnifiedCalibrationSolver.BIT_PRIOR
 		val bR5P = UnifiedCalibrationSolver.BIT_R5 or UnifiedCalibrationSolver.BIT_PRIOR
+		val nEdges = svfEdges.size
+		val allEdgesMask = if (nEdges <= 62) (if (nEdges == 0) 0L else (1L shl nEdges) - 1L) else -1L
+		var hmdEdgeMask = 0L
+		val slotEdgeMask = LongArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS)
+		if (nEdges > 62) {
+			hmdEdgeMask = -1L
+			slotEdgeMask.fill(-1L)
+		} else {
+			for (e in 0 until nEdges) {
+				val bit = 1L shl e
+				val (pK, cK) = svfEdges[e]
+				if (pK == UnifiedCalibrationSolver.SLOT_HMD) {
+					hmdEdgeMask = hmdEdgeMask or bit
+				} else if (pK >= 0) {
+					slotEdgeMask[pK] = slotEdgeMask[pK] or bit
+				}
+				if (cK >= 0) slotEdgeMask[cK] = slotEdgeMask[cK] or bit
+			}
+		}
 		if (solveBones) {
-			paramMask[0] = UnifiedCalibrationSolver.BIT_ALL // L_head
-			paramMask[1] = UnifiedCalibrationSolver.BIT_ALL // L_neck
-			for (j in 2..8) paramMask[j] = if (j == 5) (bR236P or UnifiedCalibrationSolver.BIT_R5) else bR236P
+			paramMask[0] = UnifiedCalibrationSolver.BIT_ALL // L_head (does not touch torso prior)
+			paramMask[1] = UnifiedCalibrationSolver.BIT_ALL // L_neck (does not touch torso prior)
+			r5EdgeMask[0] = hmdEdgeMask
+			r5EdgeMask[1] = hmdEdgeMask
+			for (j in 2..8) {
+				paramMask[j] = if (j == 5) (bR236P or UnifiedCalibrationSolver.BIT_R5) else bR236P
+			}
 			for (j in 9..12) {
 				paramMask[j] = bR4P
 				isArmParam[j] = true
 			}
 		}
 		paramMask[idxFloor] = bR236P
-		paramMask[idxPsi0] = UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_R4 or bR5P
+		paramMask[idxPsi0] = UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_R4 or bR5P or BIT_TORSO_PRIOR
+		r5EdgeMask[idxPsi0] = allEdgesMask
 		paramMask[idxW6t] = (if (!hasWaist) (UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_R4) else 0) or UnifiedCalibrationSolver.BIT_PRIOR
 
 		for (i in 0 until k) {
@@ -126,17 +154,22 @@ internal class StateLayout(
 			val isArmSlot = slot == UnifiedCalibrationSolver.SLOT_L_UA || slot == UnifiedCalibrationSolver.SLOT_R_UA
 			val sm = when (slot) {
 				UnifiedCalibrationSolver.SLOT_CHEST, UnifiedCalibrationSolver.SLOT_HIP, UnifiedCalibrationSolver.SLOT_WAIST ->
-					UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_R4 or bR5P
+					UnifiedCalibrationSolver.BIT_R236 or UnifiedCalibrationSolver.BIT_R4 or bR5P or BIT_TORSO_PRIOR
 
 				UnifiedCalibrationSolver.SLOT_L_UA, UnifiedCalibrationSolver.SLOT_R_UA ->
 					UnifiedCalibrationSolver.BIT_R4 or bR5P
 
 				else -> UnifiedCalibrationSolver.BIT_R236 or bR5P
 			}
+			val se = slotEdgeMask[slot]
 			paramMask[phiStart + i] = sm
 			paramMask[dyStart + i] = sm
 			paramMask[dxzStart + 2 * i] = sm
 			paramMask[dxzStart + 2 * i + 1] = sm
+			r5EdgeMask[phiStart + i] = se
+			r5EdgeMask[dyStart + i] = se
+			r5EdgeMask[dxzStart + 2 * i] = se
+			r5EdgeMask[dxzStart + 2 * i + 1] = se
 			if (isArmSlot) {
 				isArmParam[phiStart + i] = true
 				isArmParam[dyStart + i] = true
@@ -148,6 +181,7 @@ internal class StateLayout(
 				val base = driftStart + dsi * nFreeKnots
 				for (c in 0 until nFreeKnots) {
 					paramMask[base + c] = sm
+					r5EdgeMask[base + c] = se
 					if (isArmSlot) isArmParam[base + c] = true
 				}
 			}
@@ -166,6 +200,11 @@ internal class StateLayout(
 			val isArm = cK == UnifiedCalibrationSolver.SLOT_L_UA || cK == UnifiedCalibrationSolver.SLOT_R_UA
 			svfEdgeIsArm[e] = isArm
 			val nU = if (pK == UnifiedCalibrationSolver.SLOT_HMD) 3 else 6
+			val eBit = if (nEdges <= 62) (1L shl e) else -1L
+			for (c in 0 until nU) {
+				r5EdgeMask[uArmPtr + c] = eBit
+				if (isArm) isArmParam[uArmPtr + c] = true
+			}
 			if (isArm) {
 				if (pK == UnifiedCalibrationSolver.SLOT_HMD) {
 					hmdArmTmp = true
@@ -173,7 +212,6 @@ internal class StateLayout(
 					armMaskTmp = armMaskTmp or (1 shl pK)
 				}
 				if (cK >= 0) armMaskTmp = armMaskTmp or (1 shl cK)
-				for (c in 0 until nU) isArmParam[uArmPtr + c] = true
 			}
 			uArmPtr += nU
 		}
@@ -223,8 +261,11 @@ internal class ResidualLayout(
 	val nClustB: Int,
 	val nClustA: Int,
 	val nFamilies: Int,
+	val nTorsoPrior: Int = 0,
 ) {
 	val nTotal: Int = nData + nPrior
+	val nScalarPrior: Int = nPrior - nTorsoPrior
+	val torsoPriorStart: Int = nData + nScalarPrior
 }
 
 internal class LowerWeightTables(
@@ -294,7 +335,7 @@ internal class MapSolveContext(
 	val rLayout: ResidualLayout,
 	val fixedBonesRef: DoubleArray?,
 	val useCalibratedFixedRatios: Boolean,
-	val lowerTbl: LowerWeightTables,
+	var lowerTbl: LowerWeightTables,
 	val torsoCfg: TorsoPriorConfig,
 	val slotTbl: SlotPriorTables,
 	val bonePriorSpec: BonePriorSpec,
@@ -320,7 +361,9 @@ internal class MapSolveContext(
 	val uEdgePrior: DoubleArray,
 	val lb: DoubleArray,
 	val ub: DoubleArray,
+	val allocJacobian: Boolean = true,
 ) {
+	var v5Bout: V5BoutMasks? = null
 	val k: Int = layout.k
 	val slotPos: IntArray = layout.slotPos
 	val solveBones: Boolean = true
@@ -358,6 +401,9 @@ internal class MapSolveContext(
 	val invSigR6tw: Array<DoubleArray> = Array(2) { DoubleArray(mL) { 1.0 / 0.30 } }
 	val swAnk: Array<DoubleArray> = Array(2) { DoubleArray(mL) }
 	val wBendArms: Array<DoubleArray> = Array(activeArms.size) { idx -> DoubleArray(activeArms[idx].m) }
+	val chAScale: Double = 1.0 / 0.70
+	var r2FacIrls: Array<TridiagVarPro>? = null
+	val coplW2: Array<DoubleArray> = Array(2) { DoubleArray(mL) { 1.0 } }
 	val pC7Head: DoubleArray = DoubleArray(mH * 3)
 
 	// Reusable zero-allocation evaluation workspace for LM iterations
@@ -409,12 +455,72 @@ internal class MapSolveContext(
 	val dpsiArmWa: DoubleArray = DoubleArray(maxArmM)
 	val fullDriftC: DoubleArray = DoubleArray(layout.nKnots)
 
-	// Reusable LM & Stage-4 Laplace buffers (jColMajor stays jagged <= 108 KiB/col off G1GC humongous path)
+	val blockStarts: IntArray = intArrayOf(
+		rLayout.r1Start,
+		rLayout.r236Start,
+		rLayout.r4Start,
+		rLayout.r5Start,
+		rLayout.nData,
+		rLayout.torsoPriorStart,
+	)
+	val blockLens: IntArray = intArrayOf(
+		rLayout.r1Len,
+		rLayout.r236Len,
+		rLayout.r4Len,
+		rLayout.r5Len,
+		rLayout.nScalarPrior,
+		rLayout.nTorsoPrior,
+	)
+	val blockBits: IntArray = intArrayOf(
+		UnifiedCalibrationSolver.BIT_R1,
+		UnifiedCalibrationSolver.BIT_R236,
+		UnifiedCalibrationSolver.BIT_R4,
+		UnifiedCalibrationSolver.BIT_R5,
+		UnifiedCalibrationSolver.BIT_PRIOR,
+		BIT_TORSO_PRIOR,
+	)
+
+	// Reusable LM & Stage-4 Laplace buffers: block-sparse & edge-sparse Jacobian
+	// (avoids allocating dense pDim x nTot jColMajor; zero allocation when allocJacobian = false).
 	val r0: DoubleArray = DoubleArray(nTot)
 	val rPert: DoubleArray = DoubleArray(nTot)
 	val rTrial: DoubleArray = DoubleArray(nTot)
 	val wLoss: DoubleArray = DoubleArray(nTot)
-	val jColMajor: Array<DoubleArray> = Array(pDim) { DoubleArray(nTot) }
+	val r5EdgeLen: Int = mS * 3
+	val useR5EdgeFilter: Boolean = layout.svfEdges.size <= 62
+	val jBlocks: Array<Array<DoubleArray?>> = if (allocJacobian) {
+		Array(6) { b ->
+			val len = blockLens[b]
+			val bit = blockBits[b]
+			if (b == 3 || len <= 0) {
+				emptyArray()
+			} else {
+				Array(pDim) { p ->
+					if ((layout.paramMask[p] and bit) != 0) DoubleArray(len) else null
+				}
+			}
+		}
+	} else {
+		Array(6) { emptyArray() }
+	}
+	val jR5Edges: Array<Array<DoubleArray?>> = if (allocJacobian && r5EdgeLen > 0 && layout.svfEdges.isNotEmpty()) {
+		Array(layout.svfEdges.size) { e ->
+			val eBit = if (useR5EdgeFilter) (1L shl e) else -1L
+			Array(pDim) { p ->
+				if ((layout.paramMask[p] and UnifiedCalibrationSolver.BIT_R5) != 0 &&
+					(!useR5EdgeFilter || (layout.r5EdgeMask[p] and eBit) != 0L)
+				) {
+					DoubleArray(r5EdgeLen)
+				} else {
+					null
+				}
+			}
+		}
+	} else {
+		emptyArray()
+	}
+	val jHipWidthR5: DoubleArray = if (allocJacobian && hasHipWidthR5) DoubleArray(pDim) else DoubleArray(0)
+	val activeLocalTmp: IntArray = IntArray(maxStageDim)
 
 	// Stage-only matrices/vectors strictly sized to maxStageDim = max(pB, pA) (<= 279.07 KiB/mat).
 	// runBoxLm indexes 0 until stageDim (STAGE_BODY or STAGE_ARM); Stage 4 reuses aMat/lMat for lPostUp/lPriorUp.
@@ -436,17 +542,101 @@ internal class MapSolveContext(
 	val zPost: DoubleArray = DoubleArray(pDim)
 	val zPrior: DoubleArray = DoubleArray(pDim)
 
-	val blockStarts: IntArray = intArrayOf(rLayout.r1Start, rLayout.r236Start, rLayout.r4Start, rLayout.r5Start, rLayout.nData)
-	val blockLens: IntArray = intArrayOf(rLayout.r1Len, rLayout.r236Len, rLayout.r4Len, rLayout.r5Len, rLayout.nPrior)
-	val blockBits: IntArray = intArrayOf(
-		UnifiedCalibrationSolver.BIT_R1,
-		UnifiedCalibrationSolver.BIT_R236,
-		UnifiedCalibrationSolver.BIT_R4,
-		UnifiedCalibrationSolver.BIT_R5,
-		UnifiedCalibrationSolver.BIT_PRIOR,
-	)
+	// Per-row scale 1/sqrt(w_bal) on head and lower-body weighted rows.
+	val rowIrlsScale: DoubleArray? = buildLowerRowIrlsScale(layout, rLayout, coresets, torsoCfg, slotTbl, hasLegL, hasLegR, hasFootL, hasFootR)
 
 	var totalLmIters: Int = 0
+}
+
+private fun buildLowerRowIrlsScale(
+	layout: StateLayout,
+	rLayout: ResidualLayout,
+	coresets: ChainCoresets,
+	torsoCfg: TorsoPriorConfig,
+	slotTbl: SlotPriorTables,
+	hasLegL: Boolean,
+	hasLegR: Boolean,
+	hasFootL: Boolean,
+	hasFootR: Boolean,
+): DoubleArray {
+	val sc = DoubleArray(rLayout.nTotal) { 1.0 }
+	if (rLayout.r1Len > 0) {
+		var hPtr = rLayout.r1Start
+		val mH = coresets.mHead
+		for (m in 0 until mH) {
+			val s = 1.0 / sqrt(coresets.headW[m].coerceAtLeast(1e-6))
+			sc[hPtr++] = s
+			sc[hPtr++] = s
+			sc[hPtr++] = s
+		}
+		require(hPtr == rLayout.r1Start + rLayout.r1Len) {
+			"R1 rowIrlsScale offset mismatch: ptr=$hPtr end=${rLayout.r1Start + rLayout.r1Len}"
+		}
+	}
+	val mL = coresets.mLower
+	if (mL <= 0) return sc
+	val invSqrtW = DoubleArray(mL) { m -> 1.0 / sqrt(coresets.lowerW[m].coerceAtLeast(1e-6)) }
+	val mDiff = max(0, mL - 1)
+	var ptr = rLayout.r236Start
+	if (hasLegL) {
+		for (m in 0 until mL) {
+			val s = invSqrtW[m]
+			sc[ptr + 2 * m] = s
+			sc[ptr + 2 * m + 1] = s
+		}
+		ptr += mL * 2
+		ptr += mDiff * 2 // R2_step stays 1.0
+		for (c in 0 until 3) {
+			for (m in 0 until mL) sc[ptr + c * mL + m] = invSqrtW[m]
+		}
+		ptr += mL * 3
+		if (hasFootL) {
+			for (c in 0 until 3) {
+				for (m in 0 until mL) sc[ptr + c * mL + m] = invSqrtW[m]
+			}
+			ptr += mL * 3
+		}
+	}
+	if (hasLegR) {
+		for (m in 0 until mL) {
+			val s = invSqrtW[m]
+			sc[ptr + 2 * m] = s
+			sc[ptr + 2 * m + 1] = s
+		}
+		ptr += mL * 2
+		ptr += mDiff * 2 // R2_step stays 1.0
+		for (c in 0 until 3) {
+			for (m in 0 until mL) sc[ptr + c * mL + m] = invSqrtW[m]
+		}
+		ptr += mL * 3
+		if (hasFootR) {
+			for (c in 0 until 3) {
+				for (m in 0 until mL) sc[ptr + c * mL + m] = invSqrtW[m]
+			}
+			ptr += mL * 3
+		}
+	}
+	if (hasLegL || hasLegR) {
+		for (m in 0 until mL) sc[ptr + m] = invSqrtW[m]
+		ptr += mL
+	}
+	require(ptr == rLayout.r236Start + rLayout.r236Len) {
+		"R236 rowIrlsScale offset mismatch: ptr=$ptr end=${rLayout.r236Start + rLayout.r236Len}"
+	}
+	val driftRows = if (layout.enableDrift && layout.nFreeKnots > 0) layout.nDriftSlots * layout.nFreeKnots else 0
+	val kstaRows = if (layout.idxArmKsta >= 0) 1 else 0
+	val nCoh = slotTbl.torsoDyCohPairs.size + slotTbl.legDyCohSlots.size + slotTbl.legBilateralDyCohPairs.size
+	var pPtr = rLayout.nData + 15 + 3 + layout.k + (2 * layout.k) + (3 * layout.nUVecs) + driftRows + kstaRows + nCoh
+	for (pair in 0 until torsoCfg.nTorsoTwistPairs) {
+		for (m in 0 until mL) sc[pPtr + m] = invSqrtW[m]
+		pPtr += mL
+	}
+	val sagRows = if (torsoCfg.hasChestSagRoll) mL else 0
+	val coplRows = torsoCfg.nSpineCoplSlots * (2 * mL + 2)
+	require(pPtr + sagRows + coplRows == rLayout.nTotal) {
+		"torsoTwist rowIrlsScale offset mismatch: end=${pPtr + sagRows + coplRows} nTotal=${rLayout.nTotal}"
+	}
+	return sc
 }
 
 // -----------------------------------------------------------------------
@@ -684,7 +874,9 @@ internal fun UnifiedCalibrationSolver.buildMapStateLayout(
 		slotPos[SLOT_CHEST] >= 0 &&
 		coresets.arms.any { slotPos[it.slot] >= 0 && it.m > 0 }
 
-	return StateLayout(activeSlots, slotPos, svfEdges, hasWaist, nKnots, knotT, fixedK, nDriftSlots > 0, true, driftSlotIndex, nDriftSlots, hasAnyArm)
+	return StateLayout(
+		activeSlots, slotPos, svfEdges, hasWaist, nKnots, knotT, fixedK, nDriftSlots > 0, true, driftSlotIndex, nDriftSlots, hasAnyArm,
+	)
 }
 
 internal fun UnifiedCalibrationSolver.computeStanceEpisodes(footQ: DoubleArray, spSide: DoubleArray, mL: Int): Pair<IntArray, Int> {
@@ -774,7 +966,7 @@ internal fun UnifiedCalibrationSolver.buildMapResidualLayout(
 		(if (hasFootR) perFootLen else 0) +
 		nR3
 	var r4Len = 0
-	for (ad in activeArms) r4Len += ad.m * 3
+	for (ad in activeArms) r4Len += ad.m * (if (ad.hasChA) 6 else 3)
 	val r5Len = layout.svfEdges.size * mS * 3 + (if (hasHipWidthR5) 1 else 0)
 	val nData = r1Len + r236Len + r4Len + r5Len
 	val nTorsoPrior = (torsoCfg.nTorsoTwistPairs * mL) + (if (torsoCfg.hasChestSagRoll) mL else 0) + (torsoCfg.nSpineCoplSlots * (2 * mL + 2))
@@ -823,7 +1015,8 @@ internal fun UnifiedCalibrationSolver.buildMapResidualLayout(
 	for (ad in activeArms) {
 		val ma = ad.m
 		val nbA = min(4, ma).coerceAtLeast(1)
-		for (rep in 0 until 3) for (i in 0 until ma) clusterIds[rPtr++] = cOff + (i * nbA) / ma
+		val nCh = if (ad.hasChA) 6 else 3
+		for (rep in 0 until nCh) for (i in 0 until ma) clusterIds[rPtr++] = cOff + (i * nbA) / ma
 		cOff = appendClusterFamily(famBuf, armBuf, cOff, nbA, famOff++, isArm = true)
 	}
 	if (layout.svfEdges.isNotEmpty() && mS > 0) {
@@ -879,7 +1072,7 @@ internal fun UnifiedCalibrationSolver.buildMapResidualLayout(
 	return ResidualLayout(
 		0, r1Len, r1Len, r236Len, r1Len + r236Len, r4Len, r1Len + r236Len + r4Len, r5Len,
 		nData, nPrior, clusterIds, cOff, clusterFamilyId, clusterIsArm, clusterLocalId,
-		bodyClusterFamilyId, armClusterFamilyId, nClustB, nClustA, famOff,
+		bodyClusterFamilyId, armClusterFamilyId, nClustB, nClustA, famOff, nTorsoPrior,
 	)
 }
 
@@ -990,7 +1183,7 @@ internal fun UnifiedCalibrationSolver.buildMapBoxBounds(
 	return lb to ub
 }
 
-private fun UnifiedCalibrationSolver.buildLowerWeightTables(coresets: ChainCoresets, hasWaist: Boolean): LowerWeightTables {
+internal fun UnifiedCalibrationSolver.buildLowerWeightTables(coresets: ChainCoresets, hasWaist: Boolean): LowerWeightTables {
 	val mL = coresets.mLower
 	val (sigmaR2T, sigmaR3T) = computeLowerNoiseSigmas(coresets, hasWaist)
 	val r2Fac = Array(2) { sideI ->
@@ -1214,6 +1407,8 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	s1Init: S1InitResult,
 	config: SolveConfig,
 	torsoYawTravelDeg: Double = 0.0,
+	bodyOnly: Boolean = false,
+	allocJacobian: Boolean = true,
 ): MapSolveContext {
 	val layout = buildMapStateLayout(
 		activeSlots, slotIsImu, slotHasAccel, quarantined, durSec, tStartSec, tEndSec,
@@ -1271,7 +1466,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 	val isLiveStandLock = config.standAnchor != null && !config.standAnchor.hasExplicitStandWindow
 	val torsoCfg = buildTorsoPriorConfig(layout, coresets, config, hasChestLower, hasHipLower, hasLegL, hasLegR, isLiveStandLock)
 	val slotTbl = buildSlotPriorTables(layout, quarantined, quarantinedMask, spliceBreakTimes, config)
-	val activeArms = if (slotPos[SLOT_CHEST] >= 0) coresets.arms.filter { slotPos[it.slot] >= 0 && it.m > 0 } else emptyList()
+	val activeArms = if (!bodyOnly && slotPos[SLOT_CHEST] >= 0) coresets.arms.filter { slotPos[it.slot] >= 0 && it.m > 0 } else emptyList()
 	val hasHipWidthR5 = layout.svfEdges.any { it.first == SLOT_HIP && it.second == SLOT_L_TH } &&
 		layout.svfEdges.any { it.first == SLOT_HIP && it.second == SLOT_R_TH }
 	val (epR2L, nEpR2L) = if (hasLegL) computeStanceEpisodes(coresets.footQL, coresets.lowerSpL, mL) else IntArray(0) to 0
@@ -1311,6 +1506,7 @@ internal fun UnifiedCalibrationSolver.buildMapSolveContext(
 		layout, rLayout, fixedBonesRef, useCalibratedFixedRatios, lowerTbl, torsoCfg, slotTbl, boneSpec,
 		headEpGroups, bH, bL, bS, swS, hasLegL, hasLegR, hasFootL, hasFootR, activeArms, hasHipWidthR5,
 		yFloorHint, yRefKin, calibratedWShM, firstSpliceBreakMap, epR2L, nEpR2L, epR2R, nEpR2R, uEdgePrior, lb, ub,
+		allocJacobian = allocJacobian,
 	)
 	initArmResidualScales(ctx)
 	return ctx
@@ -1770,12 +1966,74 @@ private fun UnifiedCalibrationSolver.updateArmBendWeights(ctx: MapSolveContext, 
 		val csFlags = prepareArmChainDrifts(ctx, aIdx, ad, xSrc)
 		val swArm = ctx.sqrtWArms[aIdx]
 		val wBendOut = ctx.wBendArms[aIdx]
+		val rh = if (ad.hasChA && ad.chAUseRot) ad.rHand else null
+		var sumUx = 0.0
+		var sumUy = 0.0
+		var sumUz = 0.0
+		var sumVx = 0.0
+		var sumVy = 0.0
+		var sumVz = 0.0
+		var sumW = 0.0
+		var cntU = 0
 		for (m in 0 until ad.m) {
 			val faD = evalArmElbowKinematicsAt(ctx, ad, xSrc, m, csFlags)
 			val invFa = 1.0 / (faD + 1e-9)
 			val cosEl = ((-ctx.armUaOut[0]) * ctx.v3Tmp[0] + (-ctx.armUaOut[1]) * ctx.v3Tmp[1] + (-ctx.armUaOut[2]) * ctx.v3Tmp[2]) * invFa
 			val cCl = cosEl.coerceIn(-1.0, 1.0)
 			wBendOut[m] = sqrt(max(0.0, 1.0 - cCl * cCl)) * swArm[m]
+			if (rh != null && (ad.chAValid == null || ad.chAValid[m])) {
+				val wm = swArm[m] * swArm[m]
+				if (wm > 0.0 && wm.isFinite()) {
+					val pRaw = ad.pHandRaw ?: ad.pHand
+					val po = m * 3
+					val lUa = xSrc[11]
+					val dx = (ctx.armPShOut[0] - lUa * ctx.armUaOut[0]) - pRaw[po + 0]
+					val dy = (ctx.armPShOut[1] - lUa * ctx.armUaOut[1]) - pRaw[po + 1]
+					val dz = (ctx.armPShOut[2] - lUa * ctx.armUaOut[2]) - pRaw[po + 2]
+					val dn = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-6)
+					val ux = dx / dn
+					val uy = dy / dn
+					val uz = dz / dn
+					val ro = m * 9
+					sumUx += (rh[ro + 0] * ux + rh[ro + 3] * uy + rh[ro + 6] * uz) * wm
+					sumUy += (rh[ro + 1] * ux + rh[ro + 4] * uy + rh[ro + 7] * uz) * wm
+					sumUz += (rh[ro + 2] * ux + rh[ro + 5] * uy + rh[ro + 8] * uz) * wm
+					sumVx += (rh[ro + 0] * dx + rh[ro + 3] * dy + rh[ro + 6] * dz) * wm
+					sumVy += (rh[ro + 1] * dx + rh[ro + 4] * dy + rh[ro + 7] * dz) * wm
+					sumVz += (rh[ro + 2] * dx + rh[ro + 5] * dy + rh[ro + 8] * dz) * wm
+					sumW += wm
+					cntU++
+				}
+			}
+		}
+		if (ad.hasChA && cntU >= 6) {
+			val un = sqrt(sumUx * sumUx + sumUy * sumUy + sumUz * sumUz)
+			// Only apply the rotational lever arm K_ctrl * v_el when the controller/wrist
+			// frame tracks the forearm coherently (mean resultant length >= 0.65 for rigid grips;
+			// >= 0.96 for optical wrists so +-20 deg wrist flex/pronation does not cause E[cos(theta)] shortening).
+			val cohMin = if (ad.chACtrlIsWrist) 0.96 else 0.65
+			if (sumW > 1e-9 && un >= cohMin * sumW) {
+				ad.chAUCtrlEl[0] = sumUx / un
+				ad.chAUCtrlEl[1] = sumUy / un
+				ad.chAUCtrlEl[2] = sumUz / un
+				ad.chACtrlElVec[0] = sumVx / sumW
+				ad.chACtrlElVec[1] = sumVy / sumW
+				ad.chACtrlElVec[2] = sumVz / sumW
+			} else {
+				ad.chAUCtrlEl[0] = 0.0
+				ad.chAUCtrlEl[1] = 0.0
+				ad.chAUCtrlEl[2] = 0.0
+				ad.chACtrlElVec[0] = 0.0
+				ad.chACtrlElVec[1] = 0.0
+				ad.chACtrlElVec[2] = 0.0
+			}
+		} else if (ad.hasChA) {
+			ad.chAUCtrlEl[0] = 0.0
+			ad.chAUCtrlEl[1] = 0.0
+			ad.chAUCtrlEl[2] = 0.0
+			ad.chACtrlElVec[0] = 0.0
+			ad.chACtrlElVec[1] = 0.0
+			ad.chACtrlElVec[2] = 0.0
 		}
 	}
 }
@@ -1816,35 +2074,72 @@ internal fun UnifiedCalibrationSolver.evalHeadResiduals(
 		ctx.pNeckH[po + 2] = coresets.pHmdHead[po + 2] - ctx.pC7Head[po + 2] + ctx.v3Tmp[2]
 	}
 	val invSig1 = 1.0 / 0.014
+	val useIrlsHead = dataWeights != null
+	val headOk = ctx.v5Bout?.headOk
 	for (grp in ctx.headEpGroups) {
-		var sw = 0.0
-		var mx = 0.0
-		var my = 0.0
-		var mz = 0.0
-		for (idx in grp) {
-			val w = coresets.headW[idx]
-			sw += w
-			mx += ctx.pNeckH[idx * 3 + 0] * w
-			my += ctx.pNeckH[idx * 3 + 1] * w
-			mz += ctx.pNeckH[idx * 3 + 2] * w
-		}
-		if (sw > 1e-6) {
-			mx /= sw
-			my /= sw
-			mz /= sw
+		if (useIrlsHead) {
+			var swx = 0.0
+			var swy = 0.0
+			var swz = 0.0
+			var mx = 0.0
+			var my = 0.0
+			var mz = 0.0
 			for (idx in grp) {
-				val sc = sqrt(coresets.headW[idx]) * invSig1
 				val o = rLayout.r1Start + idx * 3
-				outRes[o + 0] = (ctx.pNeckH[idx * 3 + 0] - mx) * sc
-				outRes[o + 1] = (ctx.pNeckH[idx * 3 + 1] - my) * sc
-				outRes[o + 2] = (ctx.pNeckH[idx * 3 + 2] - mz) * sc
+				val hw = if (headOk == null || headOk[idx]) coresets.headW[idx] else 0.0
+				val wx = dataWeights[o + 0]
+				val wy = dataWeights[o + 1]
+				val wz = dataWeights[o + 2]
+				val wex = hw * wx * wx
+				val wey = hw * wy * wy
+				val wez = hw * wz * wz
+				swx += wex
+				swy += wey
+				swz += wez
+				mx += ctx.pNeckH[idx * 3 + 0] * wex
+				my += ctx.pNeckH[idx * 3 + 1] * wey
+				mz += ctx.pNeckH[idx * 3 + 2] * wez
+			}
+			mx = if (swx > 1e-6) mx / swx else 0.0
+			my = if (swy > 1e-6) my / swy else 0.0
+			mz = if (swz > 1e-6) mz / swz else 0.0
+			for (idx in grp) {
+				val sc = if (headOk == null || headOk[idx]) sqrt(coresets.headW[idx]) * invSig1 else 0.0
+				val o = rLayout.r1Start + idx * 3
+				outRes[o + 0] = if (swx > 1e-6) (ctx.pNeckH[idx * 3 + 0] - mx) * sc else 0.0
+				outRes[o + 1] = if (swy > 1e-6) (ctx.pNeckH[idx * 3 + 1] - my) * sc else 0.0
+				outRes[o + 2] = if (swz > 1e-6) (ctx.pNeckH[idx * 3 + 2] - mz) * sc else 0.0
 			}
 		} else {
+			var sw = 0.0
+			var mx = 0.0
+			var my = 0.0
+			var mz = 0.0
 			for (idx in grp) {
-				val o = rLayout.r1Start + idx * 3
-				outRes[o + 0] = 0.0
-				outRes[o + 1] = 0.0
-				outRes[o + 2] = 0.0
+				val w = if (headOk == null || headOk[idx]) coresets.headW[idx] else 0.0
+				sw += w
+				mx += ctx.pNeckH[idx * 3 + 0] * w
+				my += ctx.pNeckH[idx * 3 + 1] * w
+				mz += ctx.pNeckH[idx * 3 + 2] * w
+			}
+			if (sw > 1e-6) {
+				mx /= sw
+				my /= sw
+				mz /= sw
+				for (idx in grp) {
+					val sc = if (headOk == null || headOk[idx]) sqrt(coresets.headW[idx]) * invSig1 else 0.0
+					val o = rLayout.r1Start + idx * 3
+					outRes[o + 0] = (ctx.pNeckH[idx * 3 + 0] - mx) * sc
+					outRes[o + 1] = (ctx.pNeckH[idx * 3 + 1] - my) * sc
+					outRes[o + 2] = (ctx.pNeckH[idx * 3 + 2] - mz) * sc
+				}
+			} else {
+				for (idx in grp) {
+					val o = rLayout.r1Start + idx * 3
+					outRes[o + 0] = 0.0
+					outRes[o + 1] = 0.0
+					outRes[o + 2] = 0.0
+				}
 			}
 		}
 	}
@@ -1926,8 +2221,11 @@ internal fun UnifiedCalibrationSolver.evalTorsoLegKinematicsResiduals(
 			ctx.pHipL[po + 1] = pn1 - lChTot * (rCh[ro + 4] * cCh + rCh[ro + 5] * sCh) - lWa * (rWaSrc[ro + 4] * cWa + rWaSrc[ro + 5] * sWa) - lHip * rHp[ro + 4]
 			ctx.pHipL[po + 2] = pn2 - lChTot * (rCh[ro + 7] * cCh + rCh[ro + 8] * sCh) - lWa * (rWaSrc[ro + 7] * cWa + rWaSrc[ro + 8] * sWa) - lHip * rHp[ro + 7]
 		}
-		if (ctx.hasLegL) ptr = evalSingleLegResiduals(ctx, x, 0, rHp, ptr, outRes)
-		if (ctx.hasLegR) ptr = evalSingleLegResiduals(ctx, x, 1, rHp, ptr, outRes)
+		val useR2Irls = dataWeights != null && ctx.r2FacIrls != null
+		val legLStart = ptr
+		if (ctx.hasLegL) ptr = evalSingleLegResiduals(ctx, x, 0, rHp, ptr, outRes, useR2Irls)
+		val legRStart = ptr
+		if (ctx.hasLegR) ptr = evalSingleLegResiduals(ctx, x, 1, rHp, ptr, outRes, useR2Irls)
 		val lt = ctx.lowerTbl
 		if (ctx.hasLegL && ctx.hasLegR) {
 			for (m in 0 until mL) {
@@ -1939,8 +2237,21 @@ internal fun UnifiedCalibrationSolver.evalTorsoLegKinematicsResiduals(
 		} else if (ctx.hasLegR) {
 			for (m in 0 until mL) outRes[ptr++] = (ctx.pSoleYR[m] - yFloor) * (lt.sqrtWSpR[m] * ctx.r3RollScale[m])
 		}
+		if (dataWeights != null) {
+			if (useR2Irls) {
+				val r2Len = mL * 2
+				val r2LEnd = if (ctx.hasLegL) legLStart + r2Len else -1
+				val r2REnd = if (ctx.hasLegR) legRStart + r2Len else -1
+				for (i in rLayout.r236Start until rLayout.r236Start + rLayout.r236Len) {
+					val inL = ctx.hasLegL && i in legLStart until r2LEnd
+					val inR = ctx.hasLegR && i in legRStart until r2REnd
+					if (!inL && !inR) outRes[i] *= dataWeights[i]
+				}
+			} else {
+				for (i in rLayout.r236Start until rLayout.r236Start + rLayout.r236Len) outRes[i] *= dataWeights[i]
+			}
+		}
 	}
-	if (dataWeights != null) for (i in rLayout.r236Start until rLayout.r236Start + rLayout.r236Len) outRes[i] *= dataWeights[i]
 }
 
 private fun evalHingeBlock(
@@ -2000,6 +2311,7 @@ internal fun UnifiedCalibrationSolver.evalSingleLegResiduals(
 	rHp: DoubleArray,
 	startPtr: Int,
 	outRes: DoubleArray,
+	useR2Irls: Boolean = false,
 ): Int {
 	val layout = ctx.layout
 	val coresets = ctx.coresets
@@ -2032,7 +2344,7 @@ internal fun UnifiedCalibrationSolver.evalSingleLegResiduals(
 		ctx.pzAnk[m] = (ctx.pHipL[po + 2] + halfW * rHp[ro + 6]) - lTh * rTh[ro + 7] - lTi * rSh[ro + 7]
 	}
 
-	val fac = ctx.r2Fac[sideI]
+	val fac = if (useR2Irls) ctx.r2FacIrls!![sideI] else ctx.r2Fac[sideI]
 	fac.solveXZ(ctx.pxAnk, ctx.pzAnk, ctx.cxAnk, ctx.czAnk, ctx.yxAnk, ctx.yzAnk)
 	for (m in 0 until mL) {
 		val sl = fac.sqrtLam[m]
@@ -2087,15 +2399,20 @@ internal fun UnifiedCalibrationSolver.evalArmResiduals(
 		outRes.fill(0.0, rLayout.r4Start, rLayout.r4Start + rLayout.r4Len)
 		return
 	}
+	val lHead = x[0]
+	val lNeck = x[1]
+	val lUa = x[11]
 	val lLa = x[12]
 	val dEffCtrl = hypot(lLa + ctx.config.handOffsetZ, ctx.config.handOffsetY)
+	val iCh = ctx.slotPos[SLOT_CHEST]
 	var ptr = rLayout.r4Start
 	for (aIdx in ctx.activeArms.indices) {
 		val ad = ctx.activeArms[aIdx]
 		val ma = ad.m
+		val nCh = if (ad.hasChA) 6 else 3
 		if (ctx.slotPos[ad.slot] < 0) {
-			outRes.fill(0.0, ptr, ptr + 3 * ma)
-			ptr += 3 * ma
+			outRes.fill(0.0, ptr, ptr + nCh * ma)
+			ptr += nCh * ma
 			continue
 		}
 		val dEff = if (ad.usesWristPos) lLa else dEffCtrl
@@ -2120,7 +2437,88 @@ internal fun UnifiedCalibrationSolver.evalArmResiduals(
 			val fwdDot = (-ctx.rUaArmTmp[2]) * fhx + (-ctx.rUaArmTmp[5]) * fhy + (-ctx.rUaArmTmp[8]) * fhz
 			outRes[r4bFwdOff + m] = max(0.0, -fwdDot) * (wb * invSigFwd)
 		}
-		ptr += 3 * ma
+		if (ad.hasChA) {
+			val chAXOff = ptr + 3 * ma
+			val chAYOff = ptr + 4 * ma
+			val chAZOff = ptr + 5 * ma
+			val aHmd = ad.chAAHmd!!
+			val kHmd = ad.chAKHmd!!
+			val kCh = ad.chAKCh!!
+			val kUa = ad.chAKUa!!
+			val aCtrl = ad.chAACtrl!!
+			val kCtrl = ad.chAKCtrl
+			val cVal = ad.chAValid!!
+			val iUa = ctx.slotPos[ad.slot]
+			val halfWSh = 0.5 * ad.sign * x[9]
+			val dSh = x[10]
+			IkMath.mat3MulVec(ctx.rRight, iCh * 9, halfWSh, -dSh, 0.0, ctx.v3Tmp, 0)
+			val shRx = ctx.v3Tmp[0]
+			val shRy = ctx.v3Tmp[1]
+			val shRz = ctx.v3Tmp[2]
+			IkMath.mat3MulVec(ctx.rRight, iUa * 9, 0.0, 1.0, 0.0, ctx.v3Tmp, 0)
+			val uaRx = ctx.v3Tmp[0]
+			val uaRy = ctx.v3Tmp[1]
+			val uaRz = ctx.v3Tmp[2]
+			val phiCh0 = x[ctx.layout.phiStart + iCh]
+			val phiUa0 = x[ctx.layout.phiStart + iUa]
+			val cxEl: Double
+			val cyEl: Double
+			val czEl: Double
+			val hasU: Boolean
+			if (ad.chACtrlIsWrist) {
+				cxEl = ad.chAUCtrlEl[0] * lLa
+				cyEl = ad.chAUCtrlEl[1] * lLa
+				czEl = ad.chAUCtrlEl[2] * lLa
+				hasU = (ad.chAUCtrlEl[0] * ad.chAUCtrlEl[0] + ad.chAUCtrlEl[1] * ad.chAUCtrlEl[1] + ad.chAUCtrlEl[2] * ad.chAUCtrlEl[2]) > 0.25
+			} else {
+				cxEl = ad.chACtrlElVec[0]
+				cyEl = ad.chACtrlElVec[1]
+				czEl = ad.chACtrlElVec[2]
+				hasU = (cxEl * cxEl + cyEl * cyEl + czEl * czEl) > 0.01
+			}
+			val chAScale = ctx.chAScale
+			for (m in 0 until ma) {
+				if (!cVal[m]) {
+					outRes[chAXOff + m] = 0.0
+					outRes[chAYOff + m] = 0.0
+					outRes[chAZOff + m] = 0.0
+					continue
+				}
+				val po = m * 3
+				val ko = m * 9
+				val aNx = aHmd[po + 0] + kHmd[ko + 1] * (-lNeck) + kHmd[ko + 2] * lHead
+				val aNy = aHmd[po + 1] + kHmd[ko + 4] * (-lNeck) + kHmd[ko + 5] * lHead
+				val aNz = aHmd[po + 2] + kHmd[ko + 7] * (-lNeck) + kHmd[ko + 8] * lHead
+				val c0 = kCh[ko + 0] * shRx + kCh[ko + 1] * shRy + kCh[ko + 2] * shRz
+				val c1 = kCh[ko + 3] * shRx + kCh[ko + 4] * shRy + kCh[ko + 5] * shRz
+				val c2 = kCh[ko + 6] * shRx + kCh[ko + 7] * shRy + kCh[ko + 8] * shRz
+				val pCh = phiCh0 - ctx.dpsiArmCh[m]
+				val ccC = cos(pCh)
+				val csC = sin(pCh)
+				val u0 = kUa[ko + 0] * uaRx + kUa[ko + 1] * uaRy + kUa[ko + 2] * uaRz
+				val u1 = kUa[ko + 3] * uaRx + kUa[ko + 4] * uaRy + kUa[ko + 5] * uaRz
+				val u2 = kUa[ko + 6] * uaRx + kUa[ko + 7] * uaRy + kUa[ko + 8] * uaRz
+				val pUa = phiUa0 - ctx.dpsiArmUa[m]
+				val ccU = cos(pUa)
+				val csU = sin(pUa)
+				val aElShX = aNx + (ccC * c0 + csC * c2) - lUa * (ccU * u0 + csU * u2)
+				val aElShY = aNy + c1 - lUa * u1
+				val aElShZ = aNz + (-csC * c0 + ccC * c2) - lUa * (-csU * u0 + ccU * u2)
+				var aElCX = aCtrl[po + 0]
+				var aElCY = aCtrl[po + 1]
+				var aElCZ = aCtrl[po + 2]
+				if (kCtrl != null && hasU) {
+					aElCX += kCtrl[ko + 0] * cxEl + kCtrl[ko + 1] * cyEl + kCtrl[ko + 2] * czEl
+					aElCY += kCtrl[ko + 3] * cxEl + kCtrl[ko + 4] * cyEl + kCtrl[ko + 5] * czEl
+					aElCZ += kCtrl[ko + 6] * cxEl + kCtrl[ko + 7] * cyEl + kCtrl[ko + 8] * czEl
+				}
+				val w = swArm[m] * chAScale
+				outRes[chAXOff + m] = (aElShX - aElCX) * w
+				outRes[chAYOff + m] = (aElShY - aElCY) * w
+				outRes[chAZOff + m] = (aElShZ - aElCZ) * w
+			}
+		}
+		ptr += nCh * ma
 	}
 	if (dataWeights != null) for (i in rLayout.r4Start until rLayout.r4Start + rLayout.r4Len) outRes[i] *= dataWeights[i]
 }
@@ -2131,13 +2529,29 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 	dataWeights: DoubleArray?,
 	outRes: DoubleArray,
 	stageMode: Int = STAGE_ALL,
+	edgeFilterMask: Long = -1L,
 ) {
 	val layout = ctx.layout
 	val rLayout = ctx.rLayout
 	val coresets = ctx.coresets
 	val mS = ctx.mS
 	precomputeSvfSinCos(ctx, x, stageMode)
-	if (stageMode != STAGE_ARM || layout.hasHmdArmSvfEdge) precomputeHmdNeckAccelSvf(ctx, x[0], x[1])
+	val needHmdNeck = if (edgeFilterMask == -1L) {
+		stageMode != STAGE_ARM || layout.hasHmdArmSvfEdge
+	} else {
+		var hmdNeeded = false
+		for (e in layout.svfEdges.indices) {
+			if (layout.svfEdges[e].first == SLOT_HMD && (edgeFilterMask and (1L shl e)) != 0L) {
+				val isArmEdge = layout.svfEdgeIsArm[e]
+				if (!((stageMode == STAGE_BODY && isArmEdge) || (stageMode == STAGE_ARM && !isArmEdge))) {
+					hmdNeeded = true
+					break
+				}
+			}
+		}
+		hmdNeeded
+	}
+	if (needHmdNeck) precomputeHmdNeckAccelSvf(ctx, x[0], x[1])
 
 	var ptr = rLayout.r5Start
 	var uPtr = layout.uEdgesStart
@@ -2147,6 +2561,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 		val (pK, cK) = layout.svfEdges[e]
 		val isArmEdge = layout.svfEdgeIsArm[e]
 		val skipEdge = (stageMode == STAGE_BODY && isArmEdge) || (stageMode == STAGE_ARM && !isArmEdge)
+		val skipByFilter = edgeFilterMask != -1L && (edgeFilterMask and (1L shl e)) == 0L
 		var upT0 = 0.0
 		var upT1 = 0.0
 		var upT2 = 0.0
@@ -2160,7 +2575,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 				if (pK == SLOT_HIP && cK == SLOT_R_TH) uHpRthX = up0
 			}
 			uPtr += 3
-			if (!skipEdge) {
+			if (!skipEdge && !skipByFilter) {
 				IkMath.mat3MulVec(ctx.rRight, ip * 9, up0, up1, up2, ctx.v3Tmp, 0)
 				upT0 = ctx.v3Tmp[0]
 				upT1 = ctx.v3Tmp[1]
@@ -2177,6 +2592,10 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 			ptr += mS * 3
 			continue
 		}
+		if (skipByFilter) {
+			ptr += mS * 3
+			continue
+		}
 		IkMath.mat3MulVec(ctx.rRight, ic * 9, uc0, uc1, uc2, ctx.v3Tmp, 0)
 		val ucT0 = ctx.v3Tmp[0]
 		val ucT1 = ctx.v3Tmp[1]
@@ -2190,6 +2609,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 		}
 		val cCos = ctx.rySvfCos[ic]
 		val cSin = ctx.rySvfSin[ic]
+		val edgeBoutOk = ctx.v5Bout?.svfEdgeOk?.get(e)
 		if (pK == SLOT_HMD) {
 			for (m in 0 until mS) {
 				val ao = m * 3
@@ -2199,7 +2619,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 				val cr2 = aC[ao + 2] + ktC[ko + 6] * ucT0 + ktC[ko + 7] * ucT1 + ktC[ko + 8] * ucT2
 				val cc = cCos[m]
 				val cs = cSin[m]
-				val w = if (coresets.observed(m, pK, cK)) ctx.swS[m] else 0.0
+				val w = if (coresets.observed(m, pK, cK) && (edgeBoutOk == null || edgeBoutOk[m])) ctx.swS[m] else 0.0
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 0] - (cc * cr0 + cs * cr2)) * w
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 1] - cr1) * w
 				outRes[ptr++] = (ctx.aHmdNeckS[ao + 2] - (-cs * cr0 + cc * cr2)) * w
@@ -2227,7 +2647,7 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 				val cr2 = aC[ao + 2] + ktC[ko + 6] * ucT0 + ktC[ko + 7] * ucT1 + ktC[ko + 8] * ucT2
 				val cc = cCos[m]
 				val cs = cSin[m]
-				val w = if (coresets.observed(m, pK, cK)) ctx.swS[m] else 0.0
+				val w = if (coresets.observed(m, pK, cK) && (edgeBoutOk == null || edgeBoutOk[m])) ctx.swS[m] else 0.0
 				outRes[ptr++] = ((pc * pr0 + ps * pr2) - (cc * cr0 + cs * cr2)) * w
 				outRes[ptr++] = (pr1 - cr1) * w
 				outRes[ptr++] = ((-ps * pr0 + pc * pr2) - (-cs * cr0 + cc * cr2)) * w
@@ -2235,7 +2655,25 @@ internal fun UnifiedCalibrationSolver.evalSvfResiduals(
 		}
 	}
 	if (ctx.hasHipWidthR5) outRes[ptr++] = if (stageMode == STAGE_ARM) 0.0 else ((uHpRthX - uHpLthX) - x[5]) / 0.10
-	if (dataWeights != null) for (i in rLayout.r5Start until rLayout.r5Start + rLayout.r5Len) outRes[i] *= dataWeights[i]
+	if (dataWeights != null) {
+		if (edgeFilterMask == -1L) {
+			for (i in rLayout.r5Start until rLayout.r5Start + rLayout.r5Len) outRes[i] *= dataWeights[i]
+		} else {
+			var wp = rLayout.r5Start
+			for (e in layout.svfEdges.indices) {
+				if ((edgeFilterMask and (1L shl e)) != 0L) {
+					val isArmEdge = layout.svfEdgeIsArm[e]
+					if (!((stageMode == STAGE_BODY && isArmEdge) || (stageMode == STAGE_ARM && !isArmEdge))) {
+						for (i in wp until wp + mS * 3) outRes[i] *= dataWeights[i]
+					}
+				}
+				wp += mS * 3
+			}
+			if (ctx.hasHipWidthR5) {
+				if (stageMode != STAGE_ARM) outRes[wp] *= dataWeights[wp]
+			}
+		}
+	}
 }
 
 private fun evalTorsoTwistPair(
@@ -2331,7 +2769,7 @@ private fun UnifiedCalibrationSolver.evalSpineCoplanarity(
 				val slx = (cSl * uSl0x + sSl * uSl0z) / sinSl
 				val slz = (-sSl * uSl0x + cSl * uSl0z) / sinSl
 				val w = sqrtLowerW[m] * wCh * wSl
-				val w2 = w * w
+				val w2 = w * w * ctx.coplW2[si][m]
 				cSum += w2 * (chx * slx + chz * slz)
 				sSum += w2 * (chz * slx - chx * slz)
 			}
@@ -2535,6 +2973,7 @@ internal fun UnifiedCalibrationSolver.evalPriorResiduals(
 	refreshTorsoRwl: Boolean,
 	outRes: DoubleArray,
 	stageMode: Int = STAGE_ALL,
+	includeTorsoPrior: Boolean = true,
 ) {
 	val layout = ctx.layout
 	val st = ctx.slotTbl
@@ -2623,7 +3062,7 @@ internal fun UnifiedCalibrationSolver.evalPriorResiduals(
 			ptr += nCoh
 		}
 	}
-	evalTorsoPriorBlock(ctx, x, refreshTorsoRwl, ptr, outRes)
+	if (includeTorsoPrior) evalTorsoPriorBlock(ctx, x, refreshTorsoRwl, ptr, outRes)
 }
 
 internal fun UnifiedCalibrationSolver.evalResiduals(
@@ -2633,6 +3072,7 @@ internal fun UnifiedCalibrationSolver.evalResiduals(
 	chainMask: Int,
 	outRes: DoubleArray,
 	stageMode: Int = STAGE_ALL,
+	r5EdgeMask: Long = -1L,
 ) {
 	val rLayout = ctx.rLayout
 	val effMask = when (stageMode) {
@@ -2650,14 +3090,14 @@ internal fun UnifiedCalibrationSolver.evalResiduals(
 		else -> chainMask
 	}
 	val cfg = ctx.torsoCfg
-	val needRRightForTorsoPrior = stageMode != STAGE_ARM &&
-		(effMask and BIT_PRIOR) != 0 &&
+	val needTorsoPrior = stageMode != STAGE_ARM && (effMask and BIT_TORSO_PRIOR) != 0
+	val needRRightForTorsoPrior = needTorsoPrior &&
 		(cfg.nTorsoTwistPairs > 0 || cfg.hasChestSagRoll || cfg.nSpineCoplSlots > 0) &&
 		((effMask and BIT_R236) == 0 || rLayout.r236Len == 0)
 	if ((effMask and (BIT_R236 or BIT_R4 or BIT_R5)) != 0 || needRRightForTorsoPrior) computeSlotRRight(ctx, x)
 	if ((effMask and BIT_R1) != 0 && rLayout.r1Len > 0) evalHeadResiduals(ctx, x[0], x[1], dataWeights, outRes)
 	if ((effMask and BIT_R236) != 0 && rLayout.r236Len > 0) evalTorsoLegKinematicsResiduals(ctx, x, dataWeights, outRes)
 	if ((effMask and BIT_R4) != 0 && rLayout.r4Len > 0) evalArmResiduals(ctx, x, dataWeights, outRes)
-	if ((effMask and BIT_R5) != 0 && rLayout.r5Len > 0) evalSvfResiduals(ctx, x, dataWeights, outRes, stageMode)
-	if ((effMask and BIT_PRIOR) != 0) evalPriorResiduals(ctx, x, needRRightForTorsoPrior, outRes, stageMode)
+	if ((effMask and BIT_R5) != 0 && rLayout.r5Len > 0) evalSvfResiduals(ctx, x, dataWeights, outRes, stageMode, r5EdgeMask)
+	if ((effMask and (BIT_PRIOR or BIT_TORSO_PRIOR)) != 0) evalPriorResiduals(ctx, x, needRRightForTorsoPrior, outRes, stageMode, includeTorsoPrior = needTorsoPrior)
 }

@@ -258,7 +258,9 @@ class OptionACalibFixesTest {
 		var midCount = 0
 		for (i in 0 until proc.n) {
 			val ti = proc.tSec[i]
-			if (ti in 10.5..19.5) {
+			// Leave a 50 ms (2-bin @ 40 Hz) boundary margin before unfreeze at t=19.50 s so nearest-bin
+			// resampling into the uniform grid never overlaps the first clean post-freeze packet.
+			if (ti in 10.5..19.45) {
 				midCount++
 				assertFalse(ok5!![i], "Stale frozen frame $i (t=$ti s) leaked into imuOk[5]!")
 				assertTrue(ok6!![i], "Healthy slot 6 frame $i (t=$ti s) must stay valid")
@@ -343,7 +345,10 @@ class OptionACalibFixesTest {
 		for (u in 10 until 70) {
 			assertTrue(coresetValidU[u], "Clean pre-freeze u=$u must remain valid")
 		}
-		for (u in 135 until 230) {
+		// The 0.65 m unfreeze snap at u=120 plus 0.125 s filter-edge padding (5 bins)
+		// and 10-bin recovery/stableRun hysteresis clears through u=136 before resuming clean observations.
+		val postStart = 137
+		for (u in postStart until 230) {
 			assertTrue(coresetValidU[u], "Clean post-unfreeze u=$u must remain valid")
 		}
 	}

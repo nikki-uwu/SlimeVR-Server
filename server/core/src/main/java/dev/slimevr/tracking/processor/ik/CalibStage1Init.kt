@@ -338,7 +338,9 @@ private fun UnifiedCalibrationSolver.solveTorsoChildAzimuthS1(
 	val cOri = DoubleArray(36)
 	val cFk = DoubleArray(36)
 	val totCost = DoubleArray(36)
-	val invML = 1.0 / max(1, mL).toDouble()
+	var sumWp = 0.0
+	for (m in 0 until mL) sumWp += ctx.wPlantedAny[m]
+	val invOriNorm = if (sumWp.isFinite() && sumWp > 1e-9) 1.0 / sumWp else 0.0
 	for (g in 0 until 36) {
 		val cg = cos(ctx.grid36[g])
 		val sg = sin(ctx.grid36[g])
@@ -355,7 +357,7 @@ private fun UnifiedCalibrationSolver.solveTorsoChildAzimuthS1(
 				ctx.pzBuf[m] = ctx.pNeckL[m * 3 + 2] - chFkScale * uyChW[m * 3 + 2] - selfFkScale * wz
 			}
 		}
-		cOri[g] = sOri * invML
+		cOri[g] = sOri * invOriNorm
 		if (useFk) cFk[g] = ctx.facAny.evalCostXZ(ctx.pxBuf, ctx.pzBuf, ctx.cxBuf, ctx.czBuf, ctx.yxBuf, ctx.yzBuf)
 	}
 
@@ -476,7 +478,6 @@ private fun UnifiedCalibrationSolver.initLegsAzimuthS1(
 	val costFk2d = DoubleArray(24 * 24)
 	val tot2d = DoubleArray(24 * 24)
 	val dGrid24 = 2.0 * PI / 24.0
-	val invDotDenom = 1.0 / (mL.toDouble() * lThN * lTiN + 1e-9)
 
 	for (sideIdx in 0 until 2) {
 		checkCalculation()
@@ -485,7 +486,12 @@ private fun UnifiedCalibrationSolver.initLegsAzimuthS1(
 		if (thK !in ctx.activeSet || shK !in ctx.activeSet) continue
 		val spSide = if (sideIdx == 0) ctx.coresets.lowerSpL else ctx.coresets.lowerSpR
 		val qSide = if (sideIdx == 0) ctx.coresets.footQL else ctx.coresets.footQR
-		val facSide = buildS1VarProFac(mL, DoubleArray(mL) { ctx.coresets.lowerW[it] * spSide[it] }, qSide)
+		val wSide = DoubleArray(mL) { ctx.coresets.lowerW[it] * spSide[it] }
+		var sumWSide = 0.0
+		for (m in 0 until mL) sumWSide += wSide[m]
+		val denomSide = sumWSide * lThN * lTiN
+		val invDotDenomSide = if (sumWSide.isFinite() && sumWSide > 1e-9 && denomSide > 1e-12) 1.0 / denomSide else 0.0
+		val facSide = buildS1VarProFac(mL, wSide, qSide)
 		val rtTh = ctx.coresets.rtLower[thK]!!
 		val rtSh = ctx.coresets.rtLower[shK]!!
 		for (g in 0 until 24) {
@@ -557,10 +563,10 @@ private fun UnifiedCalibrationSolver.initLegsAzimuthS1(
 				val sx = vShX[gSh]
 				val sz = vShZ[gSh]
 				var dotSum = 0.0
-				for (m in 0 until mL) dotSum += tx[m] * sx[m] + tz[m] * sz[m]
+				for (m in 0 until mL) dotSum += (tx[m] * sx[m] + tz[m] * sz[m]) * wSide[m]
 				val cFkN = (costFk2d[gTh * 24 + gSh] - minFk) / denomFk
 				val cAccTs = 0.5 * (1.0 - cos((ctx.grid24[gSh] - ctx.grid24[gTh]) - psiTs))
-				val cKneeSign = max(0.0, dotSum * invDotDenom) * 3.0
+				val cKneeSign = max(0.0, dotSum * invDotDenomSide) * 3.0
 				val tot = 2.0 * cFkN + (1.2 * r2Ht) * cAccTh + (1.2 * r2Ts) * cAccTs + cKneeSign
 				tot2d[gTh * 24 + gSh] = tot
 				if (tot < bestTot) {

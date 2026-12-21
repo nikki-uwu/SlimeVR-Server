@@ -186,6 +186,19 @@ internal class ArmCoresetData(
 	val rtWa: DoubleArray? = null, // m * 9
 	var damperGain: DoubleArray? = null, // m (updated by computeKneeFlexionDamperGain)
 	var pHandRaw: DoubleArray? = null, // m * 3 unprojected controller position before wrist projection
+	// Optional 1.5 Hz zpSVF4 rigid-elbow acceleration channel (Ch A, arms only)
+	val hasChA: Boolean = false,
+	val chAAHmd: DoubleArray? = null, // m * 3
+	val chAKHmd: DoubleArray? = null, // m * 9
+	val chAKCh: DoubleArray? = null, // m * 9
+	val chAKUa: DoubleArray? = null, // m * 9
+	val chAACtrl: DoubleArray? = null, // m * 3
+	val chAKCtrl: DoubleArray? = null, // m * 9 (optional when ctrlRotUsable)
+	val chAValid: BooleanArray? = null, // m
+	val chAUCtrlEl: DoubleArray = DoubleArray(3), // frozen outer-loop unit vector grip -> elbow in ctrl frame
+	val chACtrlElVec: DoubleArray = DoubleArray(3), // frozen outer-loop weighted mean R_ctrl^T * (pElbow - pRaw) in ctrl frame for rigid grips
+	val chAUseRot: Boolean = false,
+	var chACtrlIsWrist: Boolean = false, // true when raw chAACtrl is an optical wrist center (lever = lLa, not dEffCtrl)
 )
 
 internal class ChainCoresets(
@@ -228,6 +241,11 @@ internal class ChainCoresets(
 	// Band-2 linear 2x zpButter2 (4.2 Hz, 8th-order) R5 slice for post-convergence strap polish & observability
 	val aStrap: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (mSvf * 3)
 	val ktStrap: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS), // MAX_BODY_SLOTS x (mSvf * 9)
+	// Per-side planted-stance score & upright shin Y at svfIdx (for v5 ankle-to-knee accel; ~2.8 KB)
+	val svfSpL: FloatArray = FloatArray(0),
+	val svfSpR: FloatArray = FloatArray(0),
+	val svfShYL: FloatArray = FloatArray(0),
+	val svfShYR: FloatArray = FloatArray(0),
 	// Diagnostics computed before releasing full stream
 	val peakTiltDeg: DoubleArray,
 	val planarity: DoubleArray,
@@ -238,9 +256,12 @@ internal class ChainCoresets(
 	val rtHead: Array<DoubleArray?> = arrayOfNulls(MAX_BODY_SLOTS),
 )
 
+internal const val SVF_HMD_TAIL_MASK_BIT = 1 shl 16
+
 internal fun ChainCoresets.observed(i: Int, parent: Int, child: Int): Boolean {
 	val mask = svfValid[i]
-	return (mask and (1 shl child)) != 0 && (parent < 0 || (mask and (1 shl parent)) != 0)
+	return (mask and (1 shl child)) != 0 &&
+		(if (parent < 0) (mask and SVF_HMD_TAIL_MASK_BIT) == 0 else (mask and (1 shl parent)) != 0)
 }
 
 internal fun Solver.computeSlotRt11(
@@ -392,6 +413,212 @@ private fun fpsWhiteBalls(
 	return FpsResult(idx, wBall, wBall.sum())
 }
 
+private const val MAX_ALL_LOWER_FRAMES = 2400
+private const val MAX_ALL_HEAD_FRAMES = 2400
+
+private fun buildLowerBodyAllCleanFrames(
+	z: PoseCloud,
+	validW: DoubleArray,
+	standI0: Int,
+	h: Double,
+	vectorColMask: Int,
+): FpsResult {
+	val n = z.n
+	val d = z.d
+	var candTotal = 0
+	for (i in 0 until n) if (validW[i] > 0.18) candTotal++
+	val stride = if (candTotal > MAX_ALL_LOWER_FRAMES) {
+		(candTotal + MAX_ALL_LOWER_FRAMES - 1) / MAX_ALL_LOWER_FRAMES
+	} else {
+		1
+	}
+	var m = 0
+	var candSeen = 0
+	for (i in 0 until n) {
+		if (validW[i] > 0.18) {
+			if (stride <= 1 || (candSeen % stride) == 0 || i == standI0) m++
+			candSeen++
+		}
+	}
+	if (m == 0) {
+		val idx = intArrayOf(standI0)
+		val w = doubleArrayOf(0.05)
+		return FpsResult(idx, w, 0.05)
+	}
+	val validIdx = IntArray(m)
+	val s = DoubleArray(m)
+	var count = 0
+	candSeen = 0
+	for (i in 0 until n) {
+		if (validW[i] > 0.18) {
+			if (stride <= 1 || (candSeen % stride) == 0 || i == standI0) {
+				validIdx[count] = i
+				s[count] = validW[i]
+				count++
+			}
+			candSeen++
+		}
+	}
+	// Flatten valid feature rows into row-major array for cache-friendly symmetric KDE
+	val feat = DoubleArray(m * d)
+	for (i in 0 until m) {
+		val g = validIdx[i]
+		val base = i * d
+		for (c in 0 until d) feat[base + c] = z.axis[c][g]
+	}
+	val h2 = h * h
+	val invTwoH2 = 1.0 / (2.0 * h2)
+	val d2Cut = 25.0 * h2
+	val rho = s.copyOf()
+	for (i in 0 until m) {
+		if ((i and 255) == 0) checkCalculation()
+		val bi = i * d
+		val si = s[i]
+		var rhoI = rho[i]
+		for (j in (i + 1) until m) {
+			val bj = j * d
+			var d2 = 0.0
+			for (c in 0 until d) {
+				val diff = feat[bi + c] - feat[bj + c]
+				d2 += diff * diff
+			}
+			if (d2 <= d2Cut) {
+				val wK = exp(-d2 * invTwoH2)
+				rhoI += s[j] * wK
+				rho[j] += si * wK
+			}
+		}
+		rho[i] = rhoI
+	}
+	val baseSumW = fpsWhiteBalls(z, validW, h = 0.055, maxBalls = 220, vectorColMask = vectorColMask).nEff
+	val rawW = DoubleArray(m) { i -> s[i] / (rho[i] + 1.5) }
+	var rawSumW = 0.0
+	for (i in 0 until m) rawSumW += rawW[i]
+	val effScale = if (rawSumW > 1e-12 && baseSumW.isFinite() && baseSumW > 1e-12) {
+		baseSumW / rawSumW
+	} else {
+		1.0
+	}
+	val wBal = DoubleArray(m) { i ->
+		(rawW[i] * effScale).coerceIn(1e-4, 10.0)
+	}
+	var idx = validIdx
+	var w = wBal
+	val pos = idx.binarySearch(standI0)
+	if (pos < 0) {
+		val ins = -(pos + 1)
+		val newIdx = IntArray(idx.size + 1)
+		val newW = DoubleArray(w.size + 1)
+		System.arraycopy(idx, 0, newIdx, 0, ins)
+		System.arraycopy(w, 0, newW, 0, ins)
+		newIdx[ins] = standI0
+		newW[ins] = 0.05
+		System.arraycopy(idx, ins, newIdx, ins + 1, idx.size - ins)
+		System.arraycopy(w, ins, newW, ins + 1, w.size - ins)
+		idx = newIdx
+		w = newW
+	}
+	var sumW = 0.0
+	for (i in w.indices) sumW += w[i]
+	return FpsResult(idx, w, sumW)
+}
+
+private fun buildHeadNeckAllCleanFrames(
+	z: PoseCloud,
+	validW: DoubleArray,
+	standI0: Int,
+	h: Double,
+): FpsResult {
+	val n = z.n
+	val d = z.d
+	var candTotal = 0
+	for (i in 0 until n) if (validW[i] > 0.18) candTotal++
+	val stride = if (candTotal > MAX_ALL_HEAD_FRAMES) {
+		(candTotal + MAX_ALL_HEAD_FRAMES - 1) / MAX_ALL_HEAD_FRAMES
+	} else {
+		1
+	}
+	var m = 0
+	var candSeen = 0
+	for (i in 0 until n) {
+		if (validW[i] > 0.18) {
+			if (stride <= 1 || (candSeen % stride) == 0 || i == standI0) m++
+			candSeen++
+		}
+	}
+	if (m == 0) {
+		val idx = intArrayOf(standI0)
+		val w = doubleArrayOf(0.05)
+		return FpsResult(idx, w, 0.05)
+	}
+	val validIdx = IntArray(m)
+	val s = DoubleArray(m)
+	var count = 0
+	candSeen = 0
+	for (i in 0 until n) {
+		if (validW[i] > 0.18) {
+			if (stride <= 1 || (candSeen % stride) == 0 || i == standI0) {
+				validIdx[count] = i
+				s[count] = validW[i]
+				count++
+			}
+			candSeen++
+		}
+	}
+	val feat = DoubleArray(m * d)
+	for (i in 0 until m) {
+		val g = validIdx[i]
+		val base = i * d
+		for (c in 0 until d) feat[base + c] = z.axis[c][g]
+	}
+	val h2 = h * h
+	val invTwoH2 = 1.0 / (2.0 * h2)
+	val d2Cut = 25.0 * h2
+	val rho = s.copyOf()
+	for (i in 0 until m) {
+		if ((i and 255) == 0) checkCalculation()
+		val bi = i * d
+		val si = s[i]
+		var rhoI = rho[i]
+		for (j in (i + 1) until m) {
+			val bj = j * d
+			var d2 = 0.0
+			for (c in 0 until d) {
+				val diff = feat[bi + c] - feat[bj + c]
+				d2 += diff * diff
+			}
+			if (d2 <= d2Cut) {
+				val wK = exp(-d2 * invTwoH2)
+				rhoI += s[j] * wK
+				rho[j] += si * wK
+			}
+		}
+		rho[i] = rhoI
+	}
+	val baseSumW = fpsWhiteBalls(z, validW, h = 0.14, maxBalls = 180).nEff
+	val rawW = DoubleArray(m) { i ->
+		val damp = rho[i] / (rho[i] + 1.5)
+		s[i] * damp / (rho[i] + 1.5)
+	}
+	var rawSumW = 0.0
+	var rawMass = 0.0
+	for (i in 0 until m) {
+		rawSumW += rawW[i]
+		rawMass += s[i]
+	}
+	val effScale = if (baseSumW.isFinite() && baseSumW > 1e-12 && rawSumW > 1e-12) {
+		min(baseSumW / rawSumW, rawMass / rawSumW)
+	} else {
+		1.0
+	}
+	val wBal = DoubleArray(m) { i ->
+		(rawW[i] * effScale).coerceIn(1e-4, 1.0)
+	}
+	var sumW = 0.0
+	for (i in wBal.indices) sumW += wBal[i]
+	return FpsResult(validIdx, wBal, sumW)
+}
+
 // -----------------------------------------------------------------------
 // Shared Coreset Extraction & Diagnostic Helpers
 // -----------------------------------------------------------------------
@@ -495,6 +722,8 @@ private fun computePlantedAndRockerRates(
 	legImuOkL: BooleanArray,
 	legImuOkR: BooleanArray,
 	rTmp: DoubleArray,
+	shYLOut: DoubleArray? = null,
+	shYROut: DoubleArray? = null,
 ) {
 	val n = proc.n
 	val smWin = max(3, (0.18 * proc.fs).roundToInt())
@@ -570,6 +799,7 @@ private fun computePlantedAndRockerRates(
 		val mrDst = if (sIdx == 0) mFootRateL else mFootRateR
 		val rockDst = if (sIdx == 0) rockRateL else rockRateR
 		val legOkDst = if (sIdx == 0) legImuOkL else legImuOkR
+		val shYDst = if (sIdx == 0) shYLOut else shYROut
 		for (i in 0 until n) {
 			val legImuOk = (shOk == null || shOk[i]) &&
 				(thOk == null || thOk[i]) &&
@@ -577,6 +807,7 @@ private fun computePlantedAndRockerRates(
 				(hpOk == null || hpOk[i])
 			legOkDst[i] = legImuOk
 			val rShY = Solver.computeSlotRt11(proc, stand, shK, i, rTmp)
+			if (shYDst != null) shYDst[i] = rShY
 			val rThY = if (hasTh) Solver.computeSlotRt11(proc, stand, thK, i, rTmp) else 1.0
 			val wUp = Solver.sigmoid((rShY - 0.52) / 0.08)
 			val wThNotInv = Solver.sigmoid((rThY + 0.15) / 0.15)
@@ -849,6 +1080,31 @@ private fun stratifyArmFpsIfSaturated(
 // Stage 2 Builder (Zero Intermediate Wrapper Bundles)
 // -----------------------------------------------------------------------
 
+private fun computeEdgeDist(ok: BooleanArray, n: Int): IntArray {
+	val dist = IntArray(n)
+	var run = 0
+	for (i in 0 until n) {
+		if (ok[i]) {
+			run++
+			dist[i] = run
+		} else {
+			run = 0
+			dist[i] = 0
+		}
+	}
+	run = 0
+	for (i in n - 1 downTo 0) {
+		if (ok[i]) {
+			run++
+			if (run < dist[i]) dist[i] = run
+		} else {
+			run = 0
+			dist[i] = 0
+		}
+	}
+	return dist
+}
+
 private class CoresetBuilder(
 	private val proc: PreprocessedStream,
 	private val stand: StandAnchorResult,
@@ -911,6 +1167,14 @@ private class CoresetBuilder(
 	private val ktStrap = arrayOfNulls<DoubleArray>(MAX_BODY_SLOTS)
 	private var svfValid = IntArray(0)
 	private var svfIsWalk = BooleanArray(0)
+	private var sPlantLFull = DoubleArray(0)
+	private var sPlantRFull = DoubleArray(0)
+	private var shYFullL = DoubleArray(0)
+	private var shYFullR = DoubleArray(0)
+	private var svfSpL = FloatArray(0)
+	private var svfSpR = FloatArray(0)
+	private var svfShYL = FloatArray(0)
+	private var svfShYR = FloatArray(0)
 
 	private fun hasSlot(slot: Int): Boolean = (activeMask and (1 shl slot)) != 0
 
@@ -954,6 +1218,10 @@ private class CoresetBuilder(
 			svfIsWalk = svfIsWalk,
 			aStrap = aStrap,
 			ktStrap = ktStrap,
+			svfSpL = svfSpL,
+			svfSpR = svfSpR,
+			svfShYL = svfShYL,
+			svfShYR = svfShYR,
 			peakTiltDeg = peakTiltDeg,
 			planarity = planarity,
 			tiltSignCancelled = tiltSignCancelled,
@@ -1026,7 +1294,7 @@ private class CoresetBuilder(
 			val ang = sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2])
 			if (sBodyStill[i] > 0.35 && ang > 0.20) headTurnFrames++
 		}
-		val headFps = fpsWhiteBalls(zHead, sBodyStill, h = 0.14, maxBalls = 180)
+		val headFps = buildHeadNeckAllCleanFrames(zHead, sBodyStill, stand.i0, h = 0.14)
 		val idx = headFps.idx
 		mHead = idx.size
 		headW = headFps.w
@@ -1192,6 +1460,8 @@ private class CoresetBuilder(
 		// 2. Purely shin-driven planted score s_plant, shuffle mobility rate m_foot_rate, and rocker rate
 		val sPlantL = DoubleArray(n)
 		val sPlantR = DoubleArray(n)
+		val shYL = DoubleArray(n) { 1.0 }
+		val shYR = DoubleArray(n) { 1.0 }
 		val mFootRateL = DoubleArray(n)
 		val mFootRateR = DoubleArray(n)
 		val rockRateL = DoubleArray(n)
@@ -1211,6 +1481,8 @@ private class CoresetBuilder(
 			legImuOkL = legImuOkL,
 			legImuOkR = legImuOkR,
 			rTmp = rTmp,
+			shYLOut = shYL,
+			shYROut = shYR,
 		)
 		computeLowerStreamDiagnostics(sPlantL, sPlantR)
 
@@ -1230,7 +1502,7 @@ private class CoresetBuilder(
 			}
 		}
 		val lowerVecMask = if (hasSlot(SLOT_CHEST)) (1 shl (zLower.d - 2)) or (1 shl (zLower.d - 1)) else 0
-		val lowFps = fpsWhiteBalls(zLower, sLowerValid, h = 0.055, maxBalls = 220, vectorColMask = lowerVecMask)
+		val lowFps = buildLowerBodyAllCleanFrames(zLower, sLowerValid, stand.i0, h = 0.0275, vectorColMask = lowerVecMask)
 
 		// Guarantee stand anchor i0 is represented in lower coreset
 		var idx = lowFps.idx
@@ -1270,6 +1542,10 @@ private class CoresetBuilder(
 		lowerT = DoubleArray(mLower) { proc.tSec[idx[it]] }
 		lowerSpL = DoubleArray(mLower) { sPlantL[idx[it]] }
 		lowerSpR = DoubleArray(mLower) { sPlantR[idx[it]] }
+		sPlantLFull = sPlantL
+		sPlantRFull = sPlantR
+		shYFullL = shYL
+		shYFullR = shYR
 		pHmdLower = DoubleArray(mLower * 3)
 		rHmdLower = DoubleArray(mLower * 9)
 		extractHmdCoreset(proc, idx, pHmdLower, rHmdLower)
@@ -1346,6 +1622,7 @@ private class CoresetBuilder(
 				yStandHmd = stand.yStandHmd,
 			)
 			val idx = aFps.idx
+			val armW = aFps.w
 			val ma = idx.size
 			val pHmdA = DoubleArray(ma * 3)
 			val rHmdA = DoubleArray(ma * 9)
@@ -1388,6 +1665,34 @@ private class CoresetBuilder(
 					nrA[m] = if (cNr != null && f < cNr.size) cNr[f] else true
 				}
 			}
+			var hasChA = false
+			var chAAHmd: DoubleArray? = null
+			var chAKHmd: DoubleArray? = null
+			var chAKCh: DoubleArray? = null
+			var chAKUa: DoubleArray? = null
+			var chAACtrl: DoubleArray? = null
+			var chAKCtrl: DoubleArray? = null
+			var chAValid: BooleanArray? = null
+			if (proc.hmdPosRaw != null &&
+				proc.hmdQuatRaw != null &&
+				proc.hmdFiltOk != null &&
+				proc.ctrlPosRaw[sideIdx] != null &&
+				proc.ctrlFiltOk[sideIdx] != null &&
+				proc.qRawU[SLOT_CHEST] != null &&
+				proc.qFiltOk[SLOT_CHEST] != null &&
+				proc.qRawU[uaK] != null &&
+				proc.qFiltOk[uaK] != null
+			) {
+				val pack = buildArmChA15Slice(sideIdx, uaK, idx, rotUsable)
+				hasChA = true
+				chAAHmd = pack.aHmd
+				chAKHmd = pack.kHmd
+				chAKCh = pack.kCh
+				chAKUa = pack.kUa
+				chAACtrl = pack.aCtrl
+				chAKCtrl = pack.kCtrl
+				chAValid = pack.valid
+			}
 			arms.add(
 				ArmCoresetData(
 					side = sideIdx,
@@ -1395,7 +1700,7 @@ private class CoresetBuilder(
 					slot = uaK,
 					m = ma,
 					tSec = tArm,
-					w = aFps.w,
+					w = armW,
 					pHmd = pHmdA,
 					rHmd = rHmdA,
 					pHand = pHandA,
@@ -1411,9 +1716,175 @@ private class CoresetBuilder(
 					hasRtWa = rtWaA != null,
 					rtWa = rtWaA,
 					damperGain = DoubleArray(ma) { 1.0 },
+					hasChA = hasChA,
+					chAAHmd = chAAHmd,
+					chAKHmd = chAKHmd,
+					chAKCh = chAKCh,
+					chAKUa = chAKUa,
+					chAACtrl = chAACtrl,
+					chAKCtrl = chAKCtrl,
+					chAValid = chAValid,
+					chAUseRot = chAKCtrl != null,
 				),
 			)
 		}
+	}
+
+	private class ChA15Pack(
+		val aHmd: DoubleArray,
+		val kHmd: DoubleArray,
+		val kCh: DoubleArray,
+		val kUa: DoubleArray,
+		val aCtrl: DoubleArray,
+		val kCtrl: DoubleArray?,
+		val valid: BooleanArray,
+	)
+
+	private fun filterMat3D2At15(
+		qRaw: FloatArray,
+		rRaw0: DoubleArray?,
+		qOk: BooleanArray,
+		idx: IntArray,
+		fcHz: Double,
+		zp: ZpFilterScratch,
+		buf3: DoubleArray,
+		d2Buf: DoubleArray,
+		chunkIn: DoubleArray,
+		chunkD2: DoubleArray,
+		chunkT: DoubleArray,
+	): DoubleArray {
+		val ma = idx.size
+		val outK = DoubleArray(ma * 9)
+		val rM = DoubleArray(9)
+		val rRel = DoubleArray(9)
+		for (row in 0 until 3) {
+			checkCalculation()
+			val rOff = row * 3
+			for (i in 0 until n) {
+				IkMath.quatToMat3F(qRaw, i * 4, rM, 0)
+				val src = if (rRaw0 != null) {
+					IkMath.mat3MulTransB(rM, 0, rRaw0, 0, rRel, 0)
+					rRel
+				} else {
+					rM
+				}
+				val bo = i * 3
+				buf3[bo + 0] = src[rOff + 0]
+				buf3[bo + 1] = src[rOff + 1]
+				buf3[bo + 2] = src[rOff + 2]
+			}
+			Solver.zeroPhaseSvf4Chunks3(buf3, n, proc.tSec, qOk, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+			for (m in 0 until ma) {
+				val so = idx[m] * 3
+				val ko = m * 9 + rOff
+				outK[ko + 0] = d2Buf[so + 0]
+				outK[ko + 1] = d2Buf[so + 1]
+				outK[ko + 2] = d2Buf[so + 2]
+			}
+		}
+		return outK
+	}
+
+	private fun buildArmChA15Slice(sideIdx: Int, uaK: Int, idx: IntArray, rotUsable: Boolean): ChA15Pack {
+		val ma = idx.size
+		val fcHz = 1.5
+		val tSec = proc.tSec
+		val zp = ZpFilterScratch(n)
+		val buf3 = DoubleArray(n * 3)
+		val d2Buf = DoubleArray(n * 3)
+		val chunkIn = DoubleArray(n * 3)
+		val chunkD2 = DoubleArray(n * 3)
+		val chunkT = DoubleArray(n)
+
+		val hmdPosRaw = proc.hmdPosRaw!!
+		val hmdQuatRaw = proc.hmdQuatRaw!!
+		val hmdOk = proc.hmdFiltOk!!
+		for (i in 0 until n * 3) buf3[i] = hmdPosRaw[i].toDouble()
+		Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, hmdOk, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+		val aHmd = DoubleArray(ma * 3)
+		for (m in 0 until ma) {
+			val so = idx[m] * 3
+			val mo = m * 3
+			aHmd[mo + 0] = d2Buf[so + 0]
+			aHmd[mo + 1] = d2Buf[so + 1]
+			aHmd[mo + 2] = d2Buf[so + 2]
+		}
+		val kHmd = filterMat3D2At15(hmdQuatRaw, null, hmdOk, idx, fcHz, zp, buf3, d2Buf, chunkIn, chunkD2, chunkT)
+		val kCh = filterMat3D2At15(proc.qRawU[SLOT_CHEST]!!, stand.rRaw0[SLOT_CHEST], proc.qFiltOk[SLOT_CHEST]!!, idx, fcHz, zp, buf3, d2Buf, chunkIn, chunkD2, chunkT)
+		val kUa = filterMat3D2At15(proc.qRawU[uaK]!!, stand.rRaw0[uaK], proc.qFiltOk[uaK]!!, idx, fcHz, zp, buf3, d2Buf, chunkIn, chunkD2, chunkT)
+
+		val cpRaw = proc.ctrlPosRaw[sideIdx]!!
+		val cOk = proc.ctrlFiltOk[sideIdx]!!
+		for (i in 0 until n * 3) buf3[i] = cpRaw[i].toDouble()
+		Solver.zeroPhaseSvf4Chunks3(buf3, n, tSec, cOk, fcHz, zp, null, d2Buf, chunkIn, null, chunkD2, chunkT, null)
+		val aCtrl = DoubleArray(ma * 3)
+		for (m in 0 until ma) {
+			val so = idx[m] * 3
+			val mo = m * 3
+			aCtrl[mo + 0] = d2Buf[so + 0]
+			aCtrl[mo + 1] = d2Buf[so + 1]
+			aCtrl[mo + 2] = d2Buf[so + 2]
+		}
+		val cRotRaw = proc.ctrlRotRaw[sideIdx]
+		val cRotOk = proc.ctrlRotFiltOk[sideIdx]
+		val kCtrl = if (rotUsable && cRotRaw != null && cRotOk != null) {
+			filterMat3D2At15(cRotRaw, null, cRotOk, idx, fcHz, zp, buf3, d2Buf, chunkIn, chunkD2, chunkT)
+		} else {
+			null
+		}
+		val fullPad = (1.10 * proc.fs).roundToInt()
+		val chOk = proc.qFiltOk[SLOT_CHEST]!!
+		val uaOk = proc.qFiltOk[uaK]!!
+		val uaAOk = proc.aFiltOk[uaK]
+		val cVal = proc.ctrlValid[sideIdx]
+		val allOk = BooleanArray(n) { g ->
+			cOk[g] &&
+				cVal[g] &&
+				hmdOk[g] &&
+				chOk[g] &&
+				uaOk[g] &&
+				(uaAOk == null || uaAOk[g]) &&
+				(kCtrl == null || cRotOk!![g])
+		}
+		// Compute distance to nearest invalid boundary so interior 1.5 Hz d2/dt2 filter tails
+		// (>= 1.10 s) are discarded cleanly without starving short clean segments/captures.
+		val valid = BooleanArray(ma)
+		var fullOkCnt = 0
+		for (m in 0 until ma) {
+			val f = idx[m]
+			var ok = f >= fullPad && f + fullPad < n
+			if (ok) {
+				val lo = f - fullPad
+				val hi = f + fullPad
+				for (g in lo..hi) {
+					if (!allOk[g]) {
+						ok = false
+						break
+					}
+				}
+			}
+			valid[m] = ok
+			if (ok) fullOkCnt++
+		}
+		if (fullOkCnt < min(8, ma)) {
+			val shortPad = min(fullPad, max(0, (n - 8) / 4))
+			for (m in 0 until ma) {
+				val f = idx[m]
+				var ok = f >= shortPad && f + shortPad < n
+				if (ok) {
+					val lo = f - shortPad
+					val hi = f + shortPad
+					for (g in lo..hi) {
+						if (!allOk[g]) {
+							ok = false
+							break
+						}
+					}
+				}
+				valid[m] = ok
+			}
+		}
+		return ChA15Pack(aHmd, kHmd, kCh, kUa, aCtrl, kCtrl, valid)
 	}
 
 	private fun buildSvfExcited() {
@@ -1425,14 +1896,80 @@ private class CoresetBuilder(
 			val valid = proc.accelOk[k]!!
 			for (i in 0 until n) if (valid[i]) evidence[i] = evidence[i] or (1 shl k)
 		}
+		val svfPairs = Solver.activeTreeEdges(proc.activeSlots)
+		val bodyPad = max(8, (0.50 * proc.fs).roundToInt())
+		val hmdFiltOkSvf = proc.hmdFiltOk
+		val svfEdgeDist = if (hmdFiltOkSvf != null) {
+			computeEdgeDist(hmdFiltOkSvf, n)
+		} else {
+			null
+		}
+		// Track per-slot filter-chunk boundaries so >= 0.50 s filter tails stay out without
+		// turning bridged <= 0.15 s flickers into 1.0 s holes; point-wise flags stay point-wise.
+		val slotEdgeDist = arrayOfNulls<IntArray>(MAX_BODY_SLOTS)
+		for (k in accelSlots) {
+			val qOkK = proc.qFiltOk[k]
+			val aOkK = proc.aFiltOk[k]
+			if (qOkK != null || aOkK != null) {
+				val baseK = BooleanArray(n) { i ->
+					(qOkK == null || qOkK[i]) &&
+						(aOkK == null || aOkK[i])
+				}
+				slotEdgeDist[k] = computeEdgeDist(baseK, n)
+			}
+		}
+		var bodyEdgePadEff = bodyPad
+		if (svfEdgeDist != null || accelSlots.any { slotEdgeDist[it] != null }) {
+			var passCnt = 0
+			for (i in 0 until n) {
+				var evFilt = 0
+				for (k in accelSlots) {
+					val sd = slotEdgeDist[k]
+					if ((evidence[i] and (1 shl k)) != 0 && (sd == null || sd[i] > bodyPad)) {
+						evFilt = evFilt or (1 shl k)
+					}
+				}
+				if (evFilt != 0) passCnt++
+			}
+			if (passCnt < min(24, n / 2)) {
+				bodyEdgePadEff = 0
+			}
+		}
 		val sExc = DoubleArray(n)
 		val zSvf = PoseCloud(n, 7)
+		val evFiltered = IntArray(n)
 		val invS3 = 1.0 / sqrt(3.0)
 		val anTmp = DoubleArray(max(1, accelSlots.size))
 		val wnTmp = DoubleArray(proc.activeSlots.size)
 		for (i in 0 until n) {
 			val po = i * 3
-			if (!proc.hmdOk[i] || evidence[i] == 0) continue
+			var ev = evidence[i]
+			if (ev == 0) continue
+			// Mask HMD and each IMU slot strictly independently so a single sensor dropout/tail
+			// only drops edges touching that sensor (never unrelated body-to-body pairs).
+			val hmdOkI = proc.hmdOk[i] && (svfEdgeDist == null || bodyEdgePadEff <= 0 || svfEdgeDist[i] > bodyEdgePadEff)
+			if (bodyEdgePadEff > 0) {
+				for (k in accelSlots) {
+					val sd = slotEdgeDist[k]
+					if (sd != null && sd[i] <= bodyEdgePadEff) {
+						ev = ev and (1 shl k).inv()
+					}
+				}
+				if (ev == 0) continue
+			}
+			evFiltered[i] = ev or (if (hmdOkI) 0 else SVF_HMD_TAIL_MASK_BIT)
+			var hasPair = false
+			for (e in svfPairs.indices) {
+				val pair = svfPairs[e]
+				val pK = pair.first
+				val cK = pair.second
+				val pOk = if (pK < 0) hmdOkI else (ev and (1 shl pK)) != 0
+				if (pOk && cK >= 0 && (ev and (1 shl cK)) != 0) {
+					hasPair = true
+					break
+				}
+			}
+			if (!hasPair) continue
 			var na = 0
 			var nw = 0
 			for (k in proc.activeSlots) {
@@ -1440,7 +1977,7 @@ private class CoresetBuilder(
 					val w = proc.wFilt[k]!!
 					wnTmp[nw++] = sqrt(w[po] * w[po] + w[po + 1] * w[po + 1] + w[po + 2] * w[po + 2]).toDouble()
 				}
-				if ((evidence[i] and (1 shl k)) != 0) {
+				if ((ev and (1 shl k)) != 0) {
 					val a = proc.aFilt[k]!!
 					anTmp[na++] = sqrt(a[po] * a[po] + a[po + 1] * a[po + 1] + a[po + 2] * a[po + 2]).toDouble()
 				}
@@ -1453,13 +1990,15 @@ private class CoresetBuilder(
 				0.7 +
 				((excW * excW) / (excW * excW + 0.80 * 0.80)) *
 				0.3
-			val ahx = proc.hmdAcc[po + 0].toDouble()
-			val ahy = proc.hmdAcc[po + 1].toDouble()
-			val ahz = proc.hmdAcc[po + 2].toDouble()
-			val ahn = sqrt(ahx * ahx + ahy * ahy + ahz * ahz) + 0.3
-			zSvf.axis[0][i] = (ahx / ahn) * invS3
-			zSvf.axis[1][i] = (ahy / ahn) * invS3
-			zSvf.axis[2][i] = (ahz / ahn) * invS3
+			if (hmdOkI) {
+				val ahx = proc.hmdAcc[po + 0].toDouble()
+				val ahy = proc.hmdAcc[po + 1].toDouble()
+				val ahz = proc.hmdAcc[po + 2].toDouble()
+				val ahn = sqrt(ahx * ahx + ahy * ahy + ahz * ahz) + 0.3
+				zSvf.axis[0][i] = (ahx / ahn) * invS3
+				zSvf.axis[1][i] = (ahy / ahn) * invS3
+				zSvf.axis[2][i] = (ahz / ahn) * invS3
+			}
 			if (wChArr != null && proc.imuOk[SLOT_CHEST]!![i]) {
 				val wcx = wChArr[po + 0].toDouble()
 				val wcy = wChArr[po + 1].toDouble()
@@ -1476,12 +2015,16 @@ private class CoresetBuilder(
 		mSvf = idx.size
 		svfT = DoubleArray(mSvf) { proc.tSec[idx[it]] }
 		svfW = svfFps.w
-		svfValid = IntArray(mSvf) { evidence[idx[it]] }
+		svfValid = IntArray(mSvf) { evFiltered[idx[it]] }
 		svfIsWalk = BooleanArray(mSvf) { m ->
 			val f = idx[m]
 			val vxz = hypot(proc.hmdVel[f * 3 + 0].toDouble(), proc.hmdVel[f * 3 + 2].toDouble())
-			proc.hmdOk[f] && vxz > 0.20 && thTiltAvg[f] < 35.0
+			(evFiltered[f] and SVF_HMD_TAIL_MASK_BIT) == 0 && vxz > 0.20 && thTiltAvg[f] < 35.0
 		}
+		svfSpL = if (sPlantLFull.size == n) FloatArray(mSvf) { m -> sPlantLFull[idx[m]].toFloat() } else FloatArray(0)
+		svfSpR = if (sPlantRFull.size == n) FloatArray(mSvf) { m -> sPlantRFull[idx[m]].toFloat() } else FloatArray(0)
+		svfShYL = if (shYFullL.size == n) FloatArray(mSvf) { m -> shYFullL[idx[m]].toFloat() } else FloatArray(0)
+		svfShYR = if (shYFullR.size == n) FloatArray(mSvf) { m -> shYFullR[idx[m]].toFloat() } else FloatArray(0)
 		kHmdSvf = DoubleArray(mSvf * 9)
 		aHmdSvf = DoubleArray(mSvf * 3)
 		fillLinearSvf4Coreset(idx)

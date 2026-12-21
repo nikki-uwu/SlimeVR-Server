@@ -996,8 +996,21 @@ private fun selectWristWinner(
 	if (winner === bestCtrl) {
 		outFlags[0] = true
 		outFlags[1] = pickFlipped
+		return winner
 	}
-	return winner
+	// When falling back off unusable hand rotation to XYZ-only, verify optical wrist vs unprojected
+	// controller lever length (mirrors the !hasRot branch) so a corrupt-rotation controller never
+	// gets misclassified as a wrist (usesWristPos=true -> dEff=lLa instead of dEffCtrl).
+	val candUnproj = evalWristCandidate(geom, grid36, flipExpectedZ = false, useOpticalZero = false, useUnprojCtrl = true)
+	val unprojRatio = candUnproj.lla / candUnproj.lua.coerceAtLeast(1e-6)
+	val pickOpticalXyz = isWristCandGeomValid(candOptical) &&
+		optRatio in 0.55..1.25 &&
+		(
+			!isWristCandGeomValid(candUnproj) ||
+				(unprojRatio !in 0.65..1.25 && candOptical.rmsInCm <= candUnproj.rmsInCm + 0.3) ||
+				candOptical.rmsInCm + 0.25 < candUnproj.rmsInCm
+			)
+	return if (pickOpticalXyz) candOptical else null
 }
 
 /**
@@ -1012,7 +1025,10 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 	s1Init: S1InitResult,
 	config: SolveConfig,
 ) {
-	for (ad in coresets.arms) ad.usesWristPos = false
+	for (ad in coresets.arms) {
+		ad.usesWristPos = false
+		ad.chACtrlIsWrist = false
+	}
 	if (coresets.arms.isEmpty()) return
 
 	val bonesN = config.initialBoneLengthsM
@@ -1025,7 +1041,10 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 	val hY = config.handOffsetY
 	val hZ = config.handOffsetZ
 	if (abs(hZ) <= 1e-6 && abs(hY) <= 1e-6) {
-		for (ad in coresets.arms) ad.usesWristPos = true
+		for (ad in coresets.arms) {
+			ad.usesWristPos = true
+			ad.chACtrlIsWrist = true
+		}
 		return
 	}
 	val psiBody0 = s1Init.psiBody0
@@ -1086,6 +1105,7 @@ internal fun UnifiedCalibrationSolver.resolveArmWristTargets(
 			if (ad.pHandRaw == null) ad.pHandRaw = ad.pHand.copyOf()
 			System.arraycopy(winner.pwA, off * 3, ad.pHand, 0, ma * 3)
 			ad.usesWristPos = true
+			ad.chACtrlIsWrist = !flags[0]
 			val phiUa = winner.phiPerArm[aIdx]
 			s1Init.phiInit[ad.slot] = phiUa
 			s1Init.dyInit[ad.slot] = searchBentElbowDyS1(
