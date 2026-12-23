@@ -35,6 +35,9 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 
 	@Synchronize("self")
 	private val remoteTrackersByTrackerId: MutableMap<Int, Tracker> = HashMap()
+
+	@VRServerThread
+	protected val remoteTrackerList: MutableList<Tracker> = FastList()
 	private var hadNewData = false
 
 	/**
@@ -161,9 +164,30 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 	}
 
 	@VRServerThread
+	protected open fun shouldSuppressDriverPose(tracker: Tracker, positionMessage: ProtobufMessages.Position): Boolean = false
+
+	@VRServerThread
+	protected open fun onRemoteTrackerAdded(tracker: Tracker, serial: String) {
+		return
+	}
+
+	@VRServerThread
+	protected open fun onRemoteTrackersCleared() {
+		return
+	}
+
+	@VRServerThread
 	protected fun positionReceived(positionMessage: ProtobufMessages.Position) {
 		val tracker = getInternalRemoteTrackerById(positionMessage.trackerId)
 		if (tracker != null) {
+			if (shouldSuppressDriverPose(tracker, positionMessage)) {
+				return
+			}
+			if (tracker.opticalOpenVrActive) {
+				tracker.setOpticalOpenVrActive(false)
+			} else if (tracker.rawOptAngVelX != 0f || tracker.rawOptAngVelY != 0f || tracker.rawOptAngVelZ != 0f) {
+				tracker.setRawOpticalAngularVelocity(0f, 0f, 0f)
+			}
 			if (positionMessage.hasX()) {
 				tracker
 					.position = Vector3(
@@ -184,15 +208,20 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 
 				)
 			if (positionMessage.hasVx() && positionMessage.hasVy() && positionMessage.hasVz()) {
+				val vx = positionMessage.vx
+				val vy = positionMessage.vy
+				val vz = positionMessage.vz
+				tracker.setRawOpticalLinearVelocity(vx, vy, vz)
 				tracker
 					.setVelocity(
 						Vector3(
-							positionMessage.vx,
-							positionMessage.vy,
-							positionMessage.vz,
+							vx,
+							vy,
+							vz,
 						),
 					)
 			} else {
+				tracker.setRawOpticalLinearVelocity(0f, 0f, 0f)
 				tracker.setVelocity(Vector3.NULL)
 			}
 			tracker.dataTick()
@@ -231,6 +260,8 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 		synchronized(remoteTrackersByTrackerId) {
 			remoteTrackersByTrackerId.put(tracker!!.trackerNum, tracker)
 		}
+		remoteTrackerList.add(tracker!!)
+		onRemoteTrackerAdded(tracker!!, trackerAdded.trackerSerial)
 		instance.registerTracker(tracker!!)
 	}
 
@@ -289,8 +320,10 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 		synchronized(remoteTrackersByTrackerId) {
 			for ((_, value) in remoteTrackersByTrackerId) {
 				value.status = TrackerStatus.DISCONNECTED
+				value.setOpticalOpenVrActive(false)
 			}
 		}
+		onRemoteTrackersCleared()
 	}
 
 	@VRServerThread

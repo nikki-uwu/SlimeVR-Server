@@ -349,17 +349,17 @@ class AlphaFinalPolishTest {
 		rec.stopSession()
 
 		val bytes = binFile.readBytes()
-		assertEquals(32 + 776, bytes.size)
+		assertEquals(32 + 884, bytes.size)
 		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 		val flags = bb.getInt(32 + 16)
 		assertTrue((flags and (1 shl 13)) != 0, "Left controller valid flag (bit 13) must be set via fallback")
 		assertTrue((flags and (1 shl 14)) != 0, "Right controller valid flag (bit 14) must be set via fallback")
-		// nat[1] starts at 32 + 24 + 32 = 88; nat[2] starts at 88 + 32 = 120
-		assertEquals(-0.35f, bb.getFloat(32 + 56), 1e-5f)
-		assertEquals(1.10f, bb.getFloat(32 + 60), 1e-5f)
-		assertEquals(-0.25f, bb.getFloat(32 + 64), 1e-5f)
-		assertEquals(0.38f, bb.getFloat(32 + 88), 1e-5f)
-		assertEquals(1.15f, bb.getFloat(32 + 92), 1e-5f)
-		assertEquals(-0.28f, bb.getFloat(32 + 96), 1e-5f)
+		// nat[1] starts at 32 + 24 + 56 = 112; nat[2] starts at 112 + 56 = 168
+		assertEquals(-0.35f, bb.getFloat(32 + 80), 1e-5f)
+		assertEquals(1.10f, bb.getFloat(32 + 84), 1e-5f)
+		assertEquals(-0.25f, bb.getFloat(32 + 88), 1e-5f)
+		assertEquals(0.38f, bb.getFloat(32 + 136), 1e-5f)
+		assertEquals(1.15f, bb.getFloat(32 + 140), 1e-5f)
+		assertEquals(-0.28f, bb.getFloat(32 + 144), 1e-5f)
 	}
 }

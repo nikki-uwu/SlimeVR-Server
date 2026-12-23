@@ -15,6 +15,8 @@ import org.junit.jupiter.api.Test
 class ProtobufBridgeVelocityTest {
 
 	private class HarnessBridge(private val hmd: Tracker) : ProtobufBridge("test-vel-bridge") {
+		var suppressPose: Boolean = false
+
 		init {
 			val mapFld = ProtobufBridge::class.java.getDeclaredField("remoteTrackersByTrackerId").apply {
 				isAccessible = true
@@ -28,6 +30,8 @@ class ProtobufBridgeVelocityTest {
 		fun feedPosition(msg: ProtobufMessages.Position) {
 			positionReceived(msg)
 		}
+
+		override fun shouldSuppressDriverPose(tracker: Tracker, positionMessage: ProtobufMessages.Position): Boolean = suppressPose
 
 		override fun signalSend() = Unit
 		override fun sendMessageReal(message: ProtobufMessages.ProtobufMessage?): Boolean = true
@@ -106,5 +110,97 @@ class ProtobufBridgeVelocityTest {
 			tNs += 10_000_000L
 		}
 		assertFalse(guard.isHmdLost)
+	}
+
+	@Test
+	fun testRawOpticalVelocityStoredWithoutAllowVelocityAndSuppressionWorks() {
+		val ctrl = Tracker(
+			device = null,
+			id = 9,
+			name = "pb_ctrl",
+			displayName = "PB Ctrl",
+			trackerPosition = TrackerPosition.LEFT_HAND,
+			hasPosition = true,
+			hasRotation = true,
+			hasAcceleration = false,
+			isComputed = true,
+			allowReset = true,
+			allowVelocity = false,
+			isHmd = false,
+			trackRotDirection = false,
+		).apply {
+			status = TrackerStatus.OK
+		}
+		val bridge = HarnessBridge(ctrl)
+		val msg = ProtobufMessages.Position.newBuilder()
+			.setTrackerId(9)
+			.setX(1f)
+			.setY(2f)
+			.setZ(3f)
+			.setQx(0f)
+			.setQy(0f)
+			.setQz(0f)
+			.setQw(1f)
+			.setVx(0.4f)
+			.setVy(-0.2f)
+			.setVz(0.8f)
+			.build()
+		bridge.feedPosition(msg)
+		assertFalse(ctrl.hasVelocity)
+		assertEquals(0.4f, ctrl.rawOptLinVelX, 1e-6f)
+		assertEquals(-0.2f, ctrl.rawOptLinVelY, 1e-6f)
+		assertEquals(0.8f, ctrl.rawOptLinVelZ, 1e-6f)
+
+		// Suppressed pose must not overwrite position
+		bridge.suppressPose = true
+		val msg2 = msg.toBuilder().setX(99f).setVx(5f).build()
+		bridge.feedPosition(msg2)
+		assertEquals(1f, ctrl.position.x, 1e-6f)
+		assertEquals(0.4f, ctrl.rawOptLinVelX, 1e-6f)
+
+		// Unsuppressed packet without velocity clears rawOptLinVel
+		bridge.suppressPose = false
+		val noVel = ProtobufMessages.Position.newBuilder()
+			.setTrackerId(9)
+			.setX(2f)
+			.setY(2f)
+			.setZ(3f)
+			.setQx(0f)
+			.setQy(0f)
+			.setQz(0f)
+			.setQw(1f)
+			.build()
+		bridge.feedPosition(noVel)
+		assertEquals(2f, ctrl.position.x, 1e-6f)
+		assertEquals(0f, ctrl.rawOptLinVelX, 1e-6f)
+		assertEquals(0f, ctrl.rawOptLinVelY, 1e-6f)
+		assertEquals(0f, ctrl.rawOptLinVelZ, 1e-6f)
+
+		// OpenVR -> driver fallback clears opticalOpenVrActive and zeroes stale rawOptAngVel
+		ctrl.updateOpticalFromOpenVr(
+			posX = 0.1f,
+			posY = 1.2f,
+			posZ = -0.3f,
+			qx = 0f,
+			qy = 0f,
+			qz = 0f,
+			qw = 1f,
+			vx = 0.5f,
+			vy = 0.1f,
+			vz = -0.2f,
+			wx = 1.5f,
+			wy = -0.7f,
+			wz = 0.3f,
+			realUpdate = true,
+			nowNs = 2_000_000_000L,
+		)
+		assertTrue(ctrl.opticalOpenVrActive)
+		assertEquals(1.5f, ctrl.rawOptAngVelX, 1e-6f)
+		bridge.feedPosition(msg)
+		assertFalse(ctrl.opticalOpenVrActive)
+		assertEquals(0f, ctrl.rawOptAngVelX, 1e-6f)
+		assertEquals(0f, ctrl.rawOptAngVelY, 1e-6f)
+		assertEquals(0f, ctrl.rawOptAngVelZ, 1e-6f)
+		assertEquals(0.4f, ctrl.rawOptLinVelX, 1e-6f)
 	}
 }

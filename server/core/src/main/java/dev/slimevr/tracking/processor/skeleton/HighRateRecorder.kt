@@ -39,7 +39,7 @@ import kotlin.concurrent.withLock
  * Captures every incoming tracker & native HMD/controller packet arrival directly from
  * `HumanSkeleton.updatePose()` with ZERO heap allocation and ZERO disk I/O on the
  * 1000 Hz `VRServer` thread:
- *   - Pre-allocated pool of 512 little-endian 776-byte `ByteBuffer`s shared between sinks.
+ *   - Pre-allocated pool of 512 little-endian 884-byte `ByteBuffer`s shared between sinks.
  *   - Single background daemon thread (`HighRateRecorder-IO`) streams records concurrently to
  *     independent manual (`rec_...`) and calibration (`autocalib_...`) sinks with 2 s flushes.
  *   - Event-driven capture: emits whenever ANY tracked IMU or native device has a new
@@ -124,11 +124,11 @@ class HighRateRecorder(
 	}
 
 	companion object {
-		const val MAGIC = "SLIMEHR1"
-		const val FORMAT_VERSION = 1
+		const val MAGIC = "SLIMEHR2"
+		const val FORMAT_VERSION = 2
 		const val RECORDER_VERSION = "SHARK-HRR-v1"
 		const val HEADER_BYTES = 32
-		const val RECORD_BYTES = 776
+		const val RECORD_BYTES = 884
 		const val N_NATIVE = 3
 		const val N_IMU = 9
 		const val N_OUT_JOINTS = 7
@@ -140,8 +140,8 @@ class HighRateRecorder(
 		private const val SHUTDOWN_JOIN_TIMEOUT_MS = 2_000L
 		private const val SHUTDOWN_JOIN_TIMEOUT_NS = SHUTDOWN_JOIN_TIMEOUT_MS * 1_000_000L
 
-		/** Minimum spacing between emitted binary frames (5 ms = 200 Hz cap). */
-		const val MIN_EMIT_INTERVAL_NS = 5_000_000L
+		/** Minimum spacing between emitted binary frames (3 ms so 4 ms VRServer cadence stays ~200 Hz). */
+		const val MIN_EMIT_INTERVAL_NS = 3_000_000L
 
 		/** Heartbeat fallback if sensors are momentarily quiet (40 ms = 25 Hz). */
 		const val MAX_IDLE_INTERVAL_NS = 40_000_000L
@@ -495,6 +495,12 @@ class HighRateRecorder(
 	private val prePosX = FloatArray(N_OUT_JOINTS)
 	private val prePosY = FloatArray(N_OUT_JOINTS)
 	private val prePosZ = FloatArray(N_OUT_JOINTS)
+	private val optPos = Array(N_NATIVE) { FloatArray(3) }
+	private val optRotXyzw = Array(N_NATIVE) { FloatArray(4) }
+	private val optVel = Array(N_NATIVE) { FloatArray(3) }
+	private val optAngVel = Array(N_NATIVE) { FloatArray(3) }
+	private val optTickNs = LongArray(N_NATIVE)
+	private val optFromOpenVr = BooleanArray(N_NATIVE)
 	private var preClock: StreamClock? = null
 
 	@Volatile
@@ -1285,10 +1291,14 @@ class HighRateRecorder(
 		val tLua = skeleton.leftUpperArmTracker
 		val tRua = skeleton.rightUpperArmTracker
 
+		snapshotOptical(0, tH)
+		snapshotOptical(1, tLh)
+		snapshotOptical(2, tRh)
+
 		var newMask = 0
-		if (clock.hasNewTick(0, tH)) newMask = newMask or (1 shl 0)
-		if (clock.hasNewTick(1, tLh)) newMask = newMask or (1 shl 1)
-		if (clock.hasNewTick(2, tRh)) newMask = newMask or (1 shl 2)
+		if (clock.hasNewOpticalTick(0)) newMask = newMask or (1 shl 0)
+		if (clock.hasNewOpticalTick(1)) newMask = newMask or (1 shl 1)
+		if (clock.hasNewOpticalTick(2)) newMask = newMask or (1 shl 2)
 		if (clock.hasNewTick(3, tHip)) newMask = newMask or (1 shl 3)
 		if (clock.hasNewTick(4, tWai)) newMask = newMask or (1 shl 4)
 		if (clock.hasNewTick(5, tCh)) newMask = newMask or (1 shl 5)
@@ -1317,9 +1327,9 @@ class HighRateRecorder(
 		val buf = frame.bytes
 
 		// Commit seen timestamps
-		clock.commitTick(0, tH)
-		clock.commitTick(1, tLh)
-		clock.commitTick(2, tRh)
+		clock.commitOpticalTick(0)
+		clock.commitOpticalTick(1)
+		clock.commitOpticalTick(2)
 		clock.commitTick(3, tHip)
 		clock.commitTick(4, tWai)
 		clock.commitTick(5, tCh)
@@ -1345,6 +1355,9 @@ class HighRateRecorder(
 		if (tRua != null && tRua.status.sendData) flags = flags or (1 shl 23)
 		if (skeleton.ikHeadingManager.isSpineIkActive()) flags = flags or (1 shl 24)
 		if (skeleton.getPauseTracking()) flags = flags or (1 shl 25)
+		if (optFromOpenVr[0]) flags = flags or (1 shl 26)
+		if (optFromOpenVr[1]) flags = flags or (1 shl 27)
+		if (optFromOpenVr[2]) flags = flags or (1 shl 28)
 
 		clock.pendingUpdateMask = 0
 		clock.lastEmitNs = nowNs
@@ -1357,12 +1370,12 @@ class HighRateRecorder(
 		buf.putInt(flags)
 		buf.putInt(clock.resetCounter.get())
 
-		// 2. 3 Native 6-DoF Devices (3 * 32 = 96 B)
-		writeNative(buf, tH, nowNs)
-		writeNative(buf, tLh, nowNs)
-		writeNative(buf, tRh, nowNs)
+		// 2. 3 Native 6-DoF Devices (3 * 56 = 168 B)
+		writeNative(buf, 0, tH, nowNs)
+		writeNative(buf, 1, tLh, nowNs)
+		writeNative(buf, 2, tRh, nowNs)
 
-		// 3. 9 Physical IMUs (9 * 48 = 432 B)
+		// 3. 9 Physical IMUs (9 * 52 = 468 B)
 		writeImu(buf, tHip, nowNs)
 		writeImu(buf, tWai, nowNs)
 		writeImu(buf, tCh, nowNs)
@@ -1395,7 +1408,7 @@ class HighRateRecorder(
 		// 6. Active Spine IK 12-float rotvec output (48 B)
 		skeleton.ikHeadingManager.writeActiveSpineDeltasTo(buf)
 
-		// 7. Sequence & drop counters (8 B) -> Total = 776 B
+		// 7. Sequence & drop counters (8 B) -> Total = 884 B
 		buf.putInt(clock.seqNum++)
 		buf.putInt(clock.droppedFrames)
 
@@ -1414,6 +1427,27 @@ class HighRateRecorder(
 	/** Optional tracker pool override for deterministic unit testing without a full VRServer. */
 	@Volatile
 	var fallbackTrackersOverride: List<Tracker>? = null
+
+	private fun snapshotOptical(slot: Int, t: Tracker?) {
+		if (t != null && t.opticalOpenVrActive) {
+			val tickNs = t.copyRealOpticalSnapshot(optPos[slot], optRotXyzw[slot], optVel[slot], optAngVel[slot])
+			optFromOpenVr[slot] = true
+			optTickNs[slot] = tickNs
+		} else {
+			optFromOpenVr[slot] = false
+			optTickNs[slot] = t?.lastDataTickNs ?: 0L
+		}
+	}
+
+	private fun StreamClock.hasNewOpticalTick(slot: Int): Boolean {
+		val tick = optTickNs[slot]
+		return tick != 0L && tick != lastSeenTickNs[slot]
+	}
+
+	private fun StreamClock.commitOpticalTick(slot: Int) {
+		val tick = optTickNs[slot]
+		if (tick != 0L) lastSeenTickNs[slot] = tick
+	}
 
 	private fun StreamClock.hasNewTick(slot: Int, t: Tracker?): Boolean {
 		if (t == null) return false
@@ -1435,6 +1469,13 @@ class HighRateRecorder(
 		return ((nowNs - tick) * 1e-6).toFloat()
 	}
 
+	private fun accelAgeMs(t: Tracker?, nowNs: Long): Float {
+		if (t == null) return -1f
+		val tick = t.lastAccelTickNs
+		if (tick == 0L) return -1f
+		return ((nowNs - tick) * 1e-6).toFloat()
+	}
+
 	private fun writeVec3(buf: ByteBuffer, v: Vector3) {
 		buf.putFloat(v.x)
 		buf.putFloat(v.y)
@@ -1448,12 +1489,8 @@ class HighRateRecorder(
 		buf.putFloat(q.w)
 	}
 
-	private fun writeNative(buf: ByteBuffer, t: Tracker?, nowNs: Long) {
-		if (t != null) {
-			writeVec3(buf, t.position)
-			writeQuatXyzw(buf, t.getRotation())
-			buf.putFloat(packetAgeMs(t, nowNs))
-		} else {
+	private fun writeNative(buf: ByteBuffer, slot: Int, t: Tracker?, nowNs: Long) {
+		if (t == null) {
 			buf.putFloat(0f)
 			buf.putFloat(0f)
 			buf.putFloat(0f)
@@ -1461,8 +1498,45 @@ class HighRateRecorder(
 			buf.putFloat(0f)
 			buf.putFloat(0f)
 			buf.putFloat(1f)
+			buf.putFloat(0f)
+			buf.putFloat(0f)
+			buf.putFloat(0f)
+			buf.putFloat(0f)
+			buf.putFloat(0f)
+			buf.putFloat(0f)
 			buf.putFloat(-1f)
+			return
 		}
+		if (optFromOpenVr[slot]) {
+			val p = optPos[slot]
+			val q = optRotXyzw[slot]
+			val v = optVel[slot]
+			val w = optAngVel[slot]
+			buf.putFloat(p[0])
+			buf.putFloat(p[1])
+			buf.putFloat(p[2])
+			buf.putFloat(q[0])
+			buf.putFloat(q[1])
+			buf.putFloat(q[2])
+			buf.putFloat(q[3])
+			buf.putFloat(v[0])
+			buf.putFloat(v[1])
+			buf.putFloat(v[2])
+			buf.putFloat(w[0])
+			buf.putFloat(w[1])
+			buf.putFloat(w[2])
+		} else {
+			writeVec3(buf, t.position)
+			writeQuatXyzw(buf, t.getRotation())
+			buf.putFloat(t.rawOptLinVelX)
+			buf.putFloat(t.rawOptLinVelY)
+			buf.putFloat(t.rawOptLinVelZ)
+			buf.putFloat(t.rawOptAngVelX)
+			buf.putFloat(t.rawOptAngVelY)
+			buf.putFloat(t.rawOptAngVelZ)
+		}
+		val tick = optTickNs[slot]
+		buf.putFloat(if (tick == 0L) -1f else ((nowNs - tick) * 1e-6).toFloat())
 	}
 
 	private fun writeImu(buf: ByteBuffer, t: Tracker?, nowNs: Long) {
@@ -1471,6 +1545,7 @@ class HighRateRecorder(
 			writeQuatXyzw(buf, t.getRotation())
 			writeVec3(buf, t.getRawAcceleration())
 			buf.putFloat(packetAgeMs(t, nowNs))
+			buf.putFloat(accelAgeMs(t, nowNs))
 		} else {
 			buf.putFloat(0f)
 			buf.putFloat(0f)
@@ -1483,6 +1558,7 @@ class HighRateRecorder(
 			buf.putFloat(0f)
 			buf.putFloat(0f)
 			buf.putFloat(0f)
+			buf.putFloat(-1f)
 			buf.putFloat(-1f)
 		}
 	}

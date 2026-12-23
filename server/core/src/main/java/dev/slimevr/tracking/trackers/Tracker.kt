@@ -130,6 +130,54 @@ class Tracker @JvmOverloads constructor(
 		private set
 
 	@Volatile
+	var rawOptLinVelX: Float = 0f
+		private set
+
+	@Volatile
+	var rawOptLinVelY: Float = 0f
+		private set
+
+	@Volatile
+	var rawOptLinVelZ: Float = 0f
+		private set
+
+	@Volatile
+	var rawOptAngVelX: Float = 0f
+		private set
+
+	@Volatile
+	var rawOptAngVelY: Float = 0f
+		private set
+
+	@Volatile
+	var rawOptAngVelZ: Float = 0f
+		private set
+
+	@Volatile
+	var lastOpticalRealTickNs: Long = 0L
+		private set
+
+	@Volatile
+	var opticalOpenVrActive: Boolean = false
+		private set
+
+	private val realOptLock = StampedLock()
+	private var realOptPosX: Float = 0f
+	private var realOptPosY: Float = 0f
+	private var realOptPosZ: Float = 0f
+	private var realOptQuatX: Float = 0f
+	private var realOptQuatY: Float = 0f
+	private var realOptQuatZ: Float = 0f
+	private var realOptQuatW: Float = 1f
+	private var realOptVelX: Float = 0f
+	private var realOptVelY: Float = 0f
+	private var realOptVelZ: Float = 0f
+	private var realOptAngX: Float = 0f
+	private var realOptAngY: Float = 0f
+	private var realOptAngZ: Float = 0f
+	private var realOptTickNs: Long = 0L
+
+	@Volatile
 	private var lastDataTickWallNs: Long = 0L
 
 	@Volatile
@@ -398,9 +446,12 @@ class Tracker @JvmOverloads constructor(
 	 */
 	@JvmOverloads
 	fun dataTick(hasAccel: Boolean = false) {
+		recordDataTick(System.nanoTime(), hasAccel)
+	}
+
+	private fun recordDataTick(nowNs: Long, hasAccel: Boolean) {
 		timer.update()
 		timeAtLastUpdate = System.currentTimeMillis()
-		val nowNs = System.nanoTime()
 		val prevNs = prevNominalTickNs
 		prevNominalTickNs = nowNs
 		if (hasAccel) {
@@ -859,6 +910,217 @@ class Tracker @JvmOverloads constructor(
 	 */
 	fun setVelocity(vec: Vector3) {
 		this._velocity = if (allowVelocity) vec else Vector3.NULL
+	}
+
+	/**
+	 * Stores raw optical linear velocity (m/s) independent of [allowVelocity].
+	 */
+	fun setRawOpticalLinearVelocity(vx: Float, vy: Float, vz: Float) {
+		rawOptLinVelX = vx
+		rawOptLinVelY = vy
+		rawOptLinVelZ = vz
+	}
+
+	/**
+	 * Stores raw optical angular velocity (rad/s) independent of [allowVelocity].
+	 */
+	fun setRawOpticalAngularVelocity(wx: Float, wy: Float, wz: Float) {
+		rawOptAngVelX = wx
+		rawOptAngVelY = wy
+		rawOptAngVelZ = wz
+	}
+
+	/**
+	 * Marks whether direct OpenVR polling is currently driving this optical tracker.
+	 */
+	fun setOpticalOpenVrActive(active: Boolean) {
+		if (!active) {
+			val stamp = realOptLock.writeLock()
+			try {
+				rawOptAngVelX = 0f
+				rawOptAngVelY = 0f
+				rawOptAngVelZ = 0f
+				opticalOpenVrActive = false
+			} finally {
+				realOptLock.unlockWrite(stamp)
+			}
+		} else {
+			opticalOpenVrActive = true
+		}
+	}
+
+	/**
+	 * Atomically stores the latest non-interpolated real optical pose, velocity,
+	 * and poll timestamp in the separate single-slot real optical snapshot.
+	 * Zero heap allocations; safe to call from the 2 ms OpenVR reader thread.
+	 */
+	fun updateRealOpticalSnapshot(
+		posX: Float,
+		posY: Float,
+		posZ: Float,
+		qx: Float,
+		qy: Float,
+		qz: Float,
+		qw: Float,
+		vx: Float,
+		vy: Float,
+		vz: Float,
+		wx: Float,
+		wy: Float,
+		wz: Float,
+		tickNs: Long,
+	) {
+		val stamp = realOptLock.writeLock()
+		try {
+			var wqx = qx
+			var wqy = qy
+			var wqz = qz
+			var wqw = qw
+			if (realOptTickNs != 0L) {
+				val dot = realOptQuatW * qw + realOptQuatX * qx + realOptQuatY * qy + realOptQuatZ * qz
+				if (dot < 0f) {
+					wqx = -qx
+					wqy = -qy
+					wqz = -qz
+					wqw = -qw
+				}
+			}
+			realOptPosX = posX
+			realOptPosY = posY
+			realOptPosZ = posZ
+			realOptQuatX = wqx
+			realOptQuatY = wqy
+			realOptQuatZ = wqz
+			realOptQuatW = wqw
+			realOptVelX = vx
+			realOptVelY = vy
+			realOptVelZ = vz
+			realOptAngX = wx
+			realOptAngY = wy
+			realOptAngZ = wz
+			realOptTickNs = tickNs
+			lastOpticalRealTickNs = tickNs
+		} finally {
+			realOptLock.unlockWrite(stamp)
+		}
+	}
+
+	/**
+	 * Atomically copies the latest non-interpolated real optical snapshot into caller-owned
+	 * primitive arrays (`outRotXyzw` in xyzw order). Returns the snapshot timestamp in ns,
+	 * or `0L` if no real optical snapshot has been recorded yet. Zero heap allocations.
+	 */
+	fun copyRealOpticalSnapshot(
+		outPos: FloatArray,
+		outRotXyzw: FloatArray,
+		outVel: FloatArray,
+		outAngVel: FloatArray,
+	): Long {
+		var spins = 0
+		while (true) {
+			val locked = spins >= 512
+			val stamp = if (locked) realOptLock.readLock() else realOptLock.tryOptimisticRead()
+			if (stamp != 0L) {
+				val px = realOptPosX
+				val py = realOptPosY
+				val pz = realOptPosZ
+				val qx = realOptQuatX
+				val qy = realOptQuatY
+				val qz = realOptQuatZ
+				val qw = realOptQuatW
+				val vx = realOptVelX
+				val vy = realOptVelY
+				val vz = realOptVelZ
+				val wx = realOptAngX
+				val wy = realOptAngY
+				val wz = realOptAngZ
+				val tickNs = realOptTickNs
+				if (locked) realOptLock.unlockRead(stamp)
+				if (locked || realOptLock.validate(stamp)) {
+					outPos[0] = px
+					outPos[1] = py
+					outPos[2] = pz
+					outRotXyzw[0] = qx
+					outRotXyzw[1] = qy
+					outRotXyzw[2] = qz
+					outRotXyzw[3] = qw
+					outVel[0] = vx
+					outVel[1] = vy
+					outVel[2] = vz
+					outAngVel[0] = wx
+					outAngVel[1] = wy
+					outAngVel[2] = wz
+					return tickNs
+				}
+			}
+			if (++spins >= 64) Thread.yield()
+		}
+	}
+
+	/**
+	 * Updates optical pose, velocities, and freshness directly from OpenVR with
+	 * quaternion hemisphere continuity and zero-allocation primitive inputs.
+	 */
+	fun updateOpticalFromOpenVr(
+		posX: Float,
+		posY: Float,
+		posZ: Float,
+		qx: Float,
+		qy: Float,
+		qz: Float,
+		qw: Float,
+		vx: Float,
+		vy: Float,
+		vz: Float,
+		wx: Float,
+		wy: Float,
+		wz: Float,
+		realUpdate: Boolean,
+		nowNs: Long,
+	) {
+		position = Vector3(posX, posY, posZ)
+		synchronized(rotWriteLock) {
+			val prev = _rotation
+			val dot = prev.w * qw + prev.x * qx + prev.y * qy + prev.z * qz
+			val nextRot = if (dot < 0f) {
+				Quaternion(-qw, -qx, -qy, -qz)
+			} else {
+				Quaternion(qw, qx, qy, qz)
+			}
+			val stamp = rotLock.writeLock()
+			try {
+				this._rotation = nextRot
+			} finally {
+				rotLock.unlockWrite(stamp)
+			}
+		}
+		rawOptLinVelX = vx
+		rawOptLinVelY = vy
+		rawOptLinVelZ = vz
+		rawOptAngVelX = wx
+		rawOptAngVelY = wy
+		rawOptAngVelZ = wz
+		this._velocity = if (allowVelocity) Vector3(vx, vy, vz) else Vector3.NULL
+		opticalOpenVrActive = true
+		if (realUpdate) {
+			updateRealOpticalSnapshot(
+				posX,
+				posY,
+				posZ,
+				qx,
+				qy,
+				qz,
+				qw,
+				vx,
+				vy,
+				vz,
+				wx,
+				wy,
+				wz,
+				nowNs,
+			)
+		}
+		recordDataTick(nowNs, false)
 	}
 
 	/**

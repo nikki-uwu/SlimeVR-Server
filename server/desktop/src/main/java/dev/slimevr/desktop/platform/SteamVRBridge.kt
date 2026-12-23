@@ -110,6 +110,7 @@ abstract class SteamVRBridge(
 	Runnable {
 	protected val runnerThread: Thread = Thread(this, threadName)
 	private var bindingsProviderManager: BindingsProviderManager? = null
+	protected val openVrPoseReader: OpenVrPoseReader? = if (bridgeSettingsKey == "steamvr") OpenVrPoseReader() else null
 	protected val config: BridgeConfig = server.configManager.vrConfig.getBridge(bridgeSettingsKey)
 	var connected: Boolean = false
 
@@ -122,14 +123,54 @@ abstract class SteamVRBridge(
 				config.getBridgeTrackerRole(role, false),
 			)
 		}
+		openVrPoseReader?.start()
 		runnerThread.start()
 	}
 
 	@VRServerThread
 	override fun stopBridge() {
+		openVrPoseReader?.stop()
+		for (i in 0 until remoteTrackerList.size) {
+			val t = remoteTrackerList[i]
+			if (t.opticalOpenVrActive) {
+				t.setOpticalOpenVrActive(false)
+			}
+		}
 		bindingsProviderManager?.stop()
 		bindingsProviderManager = null
 		runnerThread.interrupt()
+	}
+
+	@VRServerThread
+	override fun dataRead() {
+		openVrPoseReader?.applyToTrackers(remoteTrackerList)
+		super.dataRead()
+	}
+
+	@VRServerThread
+	override fun shouldSuppressDriverPose(tracker: Tracker, positionMessage: ProtobufMessages.Position): Boolean {
+		val reader = openVrPoseReader ?: return false
+		return reader.checkSuppressDriverPose(
+			tracker,
+			positionMessage.hasX(),
+			positionMessage.x,
+			positionMessage.y,
+			positionMessage.z,
+			positionMessage.qx,
+			positionMessage.qy,
+			positionMessage.qz,
+			positionMessage.qw,
+		)
+	}
+
+	@VRServerThread
+	override fun onRemoteTrackerAdded(tracker: Tracker, serial: String) {
+		openVrPoseReader?.registerTrackerSerial(tracker.id, serial)
+	}
+
+	@VRServerThread
+	override fun onRemoteTrackersCleared() {
+		openVrPoseReader?.clearTrackers()
 	}
 
 	@VRServerThread

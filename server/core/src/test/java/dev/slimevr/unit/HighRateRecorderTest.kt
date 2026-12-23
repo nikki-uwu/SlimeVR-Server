@@ -211,8 +211,9 @@ class HighRateRecorderTest {
 		val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 		val magicBytes = ByteArray(8)
 		bb.get(magicBytes)
+		assertEquals("SLIMEHR2", String(magicBytes, Charsets.US_ASCII))
 		assertEquals(HighRateRecorder.MAGIC, String(magicBytes, Charsets.US_ASCII))
-		assertEquals(1, bb.int)
+		assertEquals(2, bb.int)
 		assertEquals(HighRateRecorder.RECORD_BYTES, bb.int)
 		assertEquals(3, bb.int)
 		assertEquals(9, bb.int)
@@ -255,8 +256,8 @@ class HighRateRecorderTest {
 			assertEquals(expectedHeadPos[i].y, hy, 1e-6f)
 			assertEquals(expectedHeadPos[i].z, hz, 1e-6f)
 
-			// Jump to IMU slot 2 (CHEST) lin_acc: 24 + 96 + 2*48 + 32 = 248
-			bb.position(recStart + 24 + 96 + 2 * 48 + 32)
+			// Jump to IMU slot 2 (CHEST) lin_acc: 24 + 168 + 2*52 + 32 = 328
+			bb.position(recStart + 24 + 168 + 2 * 52 + 32)
 			val ax = bb.float
 			val ay = bb.float
 			val az = bb.float
@@ -264,25 +265,25 @@ class HighRateRecorderTest {
 			assertEquals(expectedChestAcc[i].y, ay, 1e-6f)
 			assertEquals(expectedChestAcc[i].z, az, 1e-6f)
 
-			// Jump to pre_pos slot 0 (CHEST): 24 + 96 + 432 = 552
-			bb.position(recStart + 552)
+			// Jump to pre_pos slot 0 (CHEST): 24 + 168 + 468 = 660
+			bb.position(recStart + 660)
 			assertEquals(expectedChestPos[i].x, bb.float, 1e-6f)
 			assertEquals(expectedChestPos[i].y, bb.float, 1e-6f)
 			assertEquals(expectedChestPos[i].z, bb.float, 1e-6f)
 
-			// Jump to post_pos slot 2 (HIP): 636 + 2*12 = 660
-			bb.position(recStart + 660)
+			// Jump to post_pos slot 2 (HIP): 744 + 2*12 = 768
+			bb.position(recStart + 768)
 			assertEquals(expectedPostHipPos[i].x, bb.float, 1e-6f)
 			assertEquals(expectedPostHipPos[i].y, bb.float, 1e-6f)
 			assertEquals(expectedPostHipPos[i].z, bb.float, 1e-6f)
 
-			// Jump to pip_deltas (720)
-			bb.position(recStart + 720)
+			// Jump to pip_deltas (828)
+			bb.position(recStart + 828)
 			for (k in 0 until 12) {
 				assertEquals(expectedDeltas[i][k], bb.float, 1e-6f)
 			}
 
-			// Tail: seqNum & droppedFrames (768)
+			// Tail: seqNum & droppedFrames (876)
 			assertEquals(i, bb.int)
 			assertEquals(0, bb.int)
 		}
@@ -350,7 +351,7 @@ class HighRateRecorderTest {
 
 		val size = binFile!!.length()
 		assertEquals(HighRateRecorder.HEADER_BYTES + 25L * HighRateRecorder.RECORD_BYTES, size)
-		assertTrue(abs(size - (32L + 25L * 776L)) == 0L)
+		assertTrue(abs(size - (32L + 25L * 884L)) == 0L)
 	}
 
 	@Test
@@ -974,5 +975,139 @@ class HighRateRecorderTest {
 			writerRef.get()?.let { LockSupport.unpark(it) }
 			rec.shutdown()
 		}
+	}
+
+	@Test
+	fun testSlimeHr2OpticalVelocitiesFlagsAndImuAccelAge(@TempDir tempDir: File) {
+		val (hpm, tr) = buildRig()
+		val sk = hpm.skeleton
+		val rec = sk.highRateRecorder
+		val head = tr.getValue(TrackerPosition.HEAD)
+		val chest = tr.getValue(TrackerPosition.CHEST)
+		val binFile = rec.startSession(tempDir)
+
+		chest.setAcceleration(Vector3(0f, 9.81f, 0f))
+		val t1 = System.nanoTime()
+		head.updateOpticalFromOpenVr(
+			posX = 0.1f,
+			posY = 1.65f,
+			posZ = -0.2f,
+			qx = 0f,
+			qy = 0f,
+			qz = 0f,
+			qw = 1f,
+			vx = 0.5f,
+			vy = -0.1f,
+			vz = 0.25f,
+			wx = 1.1f,
+			wy = -0.4f,
+			wz = 0.3f,
+			realUpdate = true,
+			nowNs = t1,
+		)
+		val expectedAccelAgeMs = ((t1 + 10_000_000L) - chest.lastAccelTickNs) * 1e-6f
+		assertTrue(rec.capturePostPose(nowNsOverride = t1 + 10_000_000L, forceEmit = true))
+
+		// Second poll is NOT a real optical update (extrapolated tick):
+		// live pose advances to 0.12f, but recorder MUST emit exact duplicate real pose 0.10f
+		// with growing age_ms and updated=0.
+		head.updateOpticalFromOpenVr(
+			posX = 0.12f,
+			posY = 1.65f,
+			posZ = -0.2f,
+			qx = 0f,
+			qy = 0f,
+			qz = 0f,
+			qw = 1f,
+			vx = 0.5f,
+			vy = -0.1f,
+			vz = 0.25f,
+			wx = 1.1f,
+			wy = -0.4f,
+			wz = 0.3f,
+			realUpdate = false,
+			nowNs = t1 + 15_000_000L,
+		)
+		assertTrue(rec.capturePostPose(nowNsOverride = t1 + 15_000_000L, forceEmit = true))
+
+		// Third poll IS a real optical update arriving at 2 ms before emit:
+		// recorder emits fresh pose 0.15f with age_ms = 2 ms and updated=1.
+		head.updateRealOpticalSnapshot(
+			posX = 0.15f,
+			posY = 1.66f,
+			posZ = -0.21f,
+			qx = 0f,
+			qy = 0f,
+			qz = 0f,
+			qw = 1f,
+			vx = 0.7f,
+			vy = -0.05f,
+			vz = 0.20f,
+			wx = 1.2f,
+			wy = -0.3f,
+			wz = 0.25f,
+			tickNs = t1 + 18_000_000L,
+		)
+		assertTrue(rec.capturePostPose(nowNsOverride = t1 + 20_000_000L, forceEmit = true))
+
+		// Frame 3: OpenVR deactivation clears opticalOpenVrActive and zeroes rawOptAngVel*
+		head.setOpticalOpenVrActive(false)
+		assertEquals(0f, head.rawOptAngVelX, 1e-6f)
+		assertEquals(0f, head.rawOptAngVelY, 1e-6f)
+		assertEquals(0f, head.rawOptAngVelZ, 1e-6f)
+		assertTrue(rec.capturePostPose(nowNsOverride = t1 + 25_000_000L, forceEmit = true))
+		assertEquals(4L, rec.stopSession())
+
+		val bb = ByteBuffer.wrap(binFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+		val f0 = HighRateRecorder.HEADER_BYTES
+		val f1 = f0 + HighRateRecorder.RECORD_BYTES
+		val f2 = f1 + HighRateRecorder.RECORD_BYTES
+		val f3 = f2 + HighRateRecorder.RECORD_BYTES
+
+		val flags0 = bb.getInt(f0 + 16)
+		assertTrue((flags0 and (1 shl 0)) != 0, "Frame 0 HEAD real optical update bit 0 must be set")
+		assertTrue((flags0 and (1 shl 26)) != 0, "Frame 0 HEAD opticalOpenVrActive bit 26 must be set")
+		assertEquals(0, flags0 and (1 shl 27), "LEFT_HAND opticalOpenVrActive bit 27 must be clear")
+		assertEquals(0, flags0 and (1 shl 28), "RIGHT_HAND opticalOpenVrActive bit 28 must be clear")
+
+		// nat[0] pos @ +24, lin_vel @ +52, ang_vel @ +64, age_ms @ +76
+		assertEquals(0.1f, bb.getFloat(f0 + 24), 1e-6f)
+		assertEquals(0.5f, bb.getFloat(f0 + 52), 1e-6f)
+		assertEquals(-0.1f, bb.getFloat(f0 + 56), 1e-6f)
+		assertEquals(0.25f, bb.getFloat(f0 + 60), 1e-6f)
+		assertEquals(1.1f, bb.getFloat(f0 + 64), 1e-6f)
+		assertEquals(-0.4f, bb.getFloat(f0 + 68), 1e-6f)
+		assertEquals(0.3f, bb.getFloat(f0 + 72), 1e-6f)
+		assertEquals(10.0f, bb.getFloat(f0 + 76), 1e-4f)
+
+		// imu[2] CHEST accel_age_ms @ 24 + 168 + 2*52 + 48 = 344; imu[0] HIP unset sentinel @ 240
+		val chestAccelAgeMs = bb.getFloat(f0 + 344)
+		assertTrue(chestAccelAgeMs > 0f, "CHEST accel_age_ms must be positive")
+		assertEquals(expectedAccelAgeMs, chestAccelAgeMs, 1e-2f)
+		assertEquals(-1f, bb.getFloat(f0 + 240), 1e-6f, "Unset IMU accel_age_ms must emit -1f sentinel")
+
+		// Frame 1: realUpdate=false keeps bit 0 clear, exact duplicate real pose 0.1f, age_ms advances to 15 ms
+		val flags1 = bb.getInt(f1 + 16)
+		assertEquals(0, flags1 and (1 shl 0), "Frame 1 extrapolated poll must not set HEAD updated bit 0")
+		assertTrue((flags1 and (1 shl 26)) != 0, "Frame 1 HEAD opticalOpenVrActive bit 26 must stay set")
+		assertEquals(0.1f, bb.getFloat(f1 + 24), 1e-6f, "Frame 1 must duplicate non-interpolated real pose, not live 0.12f")
+		assertEquals(15.0f, bb.getFloat(f1 + 76), 1e-4f)
+		assertEquals(0.12f, head.position.x, 1e-6f, "Live Tracker.position must still hold interpolated 0.12f")
+
+		// Frame 2: real snapshot updated directly (bypassing live pose) emits fresh 0.15f, age_ms = 2 ms, updated=1
+		val flags2 = bb.getInt(f2 + 16)
+		assertTrue((flags2 and (1 shl 0)) != 0, "Frame 2 real snapshot update must set HEAD updated bit 0")
+		assertTrue((flags2 and (1 shl 26)) != 0, "Frame 2 HEAD opticalOpenVrActive bit 26 must stay set")
+		assertEquals(0.15f, bb.getFloat(f2 + 24), 1e-6f)
+		assertEquals(1.66f, bb.getFloat(f2 + 28), 1e-6f)
+		assertEquals(0.7f, bb.getFloat(f2 + 52), 1e-6f)
+		assertEquals(2.0f, bb.getFloat(f2 + 76), 1e-4f)
+
+		// Frame 3: after OpenVR deactivation, bit 26 is clear and native.ang_vel emits 0f
+		val flags3 = bb.getInt(f3 + 16)
+		assertEquals(0, flags3 and (1 shl 26), "Frame 3 HEAD opticalOpenVrActive bit 26 must be clear after deactivation")
+		assertEquals(0f, bb.getFloat(f3 + 64), 1e-6f)
+		assertEquals(0f, bb.getFloat(f3 + 68), 1e-6f)
+		assertEquals(0f, bb.getFloat(f3 + 72), 1e-6f)
 	}
 }

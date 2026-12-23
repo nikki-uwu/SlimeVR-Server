@@ -285,6 +285,7 @@ class VRServer @JvmOverloads constructor(
 		trackersServer.start()
 		try {
 			while (!shutdownRequested) {
+				val tickStartNs = System.nanoTime()
 				val curSchedGen = IkThreadSchedulerHook.configGeneration.get()
 				if (curSchedGen != seenSchedGen) {
 					seenSchedGen = curSchedGen
@@ -311,12 +312,14 @@ class VRServer @JvmOverloads constructor(
 				}
 				vrcOSCHandler.update()
 				vMCHandler.update()
-				// final long time = System.currentTimeMillis() - start;
-				try {
-					sleep(1) // 1000Hz
-				} catch (error: InterruptedException) {
-					LogManager.info("VRServer thread interrupted")
-					break
+				val remainingNs = remainingTickSleepNs(tickStartNs, System.nanoTime())
+				if (remainingNs > 0L) {
+					try {
+						sleep(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt()) // 200Hz (5 ms)
+					} catch (error: InterruptedException) {
+						LogManager.info("VRServer thread interrupted")
+						break
+					}
 				}
 			}
 		} finally {
@@ -532,7 +535,14 @@ class VRServer @JvmOverloads constructor(
 	}
 
 	companion object {
+		const val TICK_PERIOD_NS = 4_000_000L
 		private const val SHUTDOWN_JOIN_TIMEOUT_MS = 3_000L
+
+		internal fun remainingTickSleepNs(
+			tickStartNs: Long,
+			nowNs: Long,
+			periodNs: Long = TICK_PERIOD_NS,
+		): Long = periodNs - (nowNs - tickStartNs)
 		private val nextLocalTrackerId = AtomicInteger()
 		lateinit var instance: VRServer
 			private set
