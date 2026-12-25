@@ -1094,6 +1094,76 @@ public final class ProtobufMessages {
 		 * @return The vz.
 		 */
 		float getVz();
+
+		/**
+		 * <code>optional float wx = 13;</code>
+		 * 
+		 * @return Whether the wx field is set.
+		 */
+		boolean hasWx();
+
+		/**
+		 * <code>optional float wx = 13;</code>
+		 * 
+		 * @return The wx.
+		 */
+		float getWx();
+
+		/**
+		 * <code>optional float wy = 14;</code>
+		 * 
+		 * @return Whether the wy field is set.
+		 */
+		boolean hasWy();
+
+		/**
+		 * <code>optional float wy = 14;</code>
+		 * 
+		 * @return The wy.
+		 */
+		float getWy();
+
+		/**
+		 * <code>optional float wz = 15;</code>
+		 * 
+		 * @return Whether the wz field is set.
+		 */
+		boolean hasWz();
+
+		/**
+		 * <code>optional float wz = 15;</code>
+		 * 
+		 * @return The wz.
+		 */
+		float getWz();
+
+		/**
+		 * <code>optional int64 driver_time_ns = 16;</code>
+		 * 
+		 * @return Whether the driverTimeNs field is set.
+		 */
+		boolean hasDriverTimeNs();
+
+		/**
+		 * <code>optional int64 driver_time_ns = 16;</code>
+		 * 
+		 * @return The driverTimeNs.
+		 */
+		long getDriverTimeNs();
+
+		/**
+		 * <code>optional bool real_update = 17;</code>
+		 * 
+		 * @return Whether the realUpdate field is set.
+		 */
+		boolean hasRealUpdate();
+
+		/**
+		 * <code>optional bool real_update = 17;</code>
+		 * 
+		 * @return The realUpdate.
+		 */
+		boolean getRealUpdate();
 	}
 
 	/**
@@ -1527,6 +1597,121 @@ public final class ProtobufMessages {
 			return vz_;
 		}
 
+		public static final int WX_FIELD_NUMBER = 13;
+		private float wx_ = 0F;
+
+		/**
+		 * <code>optional float wx = 13;</code>
+		 * 
+		 * @return Whether the wx field is set.
+		 */
+		@java.lang.Override
+		public boolean hasWx() {
+			return ((bitField0_ & 0x00000080) != 0);
+		}
+
+		/**
+		 * <code>optional float wx = 13;</code>
+		 * 
+		 * @return The wx.
+		 */
+		@java.lang.Override
+		public float getWx() {
+			return wx_;
+		}
+
+		public static final int WY_FIELD_NUMBER = 14;
+		private float wy_ = 0F;
+
+		/**
+		 * <code>optional float wy = 14;</code>
+		 * 
+		 * @return Whether the wy field is set.
+		 */
+		@java.lang.Override
+		public boolean hasWy() {
+			return ((bitField0_ & 0x00000100) != 0);
+		}
+
+		/**
+		 * <code>optional float wy = 14;</code>
+		 * 
+		 * @return The wy.
+		 */
+		@java.lang.Override
+		public float getWy() {
+			return wy_;
+		}
+
+		public static final int WZ_FIELD_NUMBER = 15;
+		private float wz_ = 0F;
+
+		/**
+		 * <code>optional float wz = 15;</code>
+		 * 
+		 * @return Whether the wz field is set.
+		 */
+		@java.lang.Override
+		public boolean hasWz() {
+			return ((bitField0_ & 0x00000200) != 0);
+		}
+
+		/**
+		 * <code>optional float wz = 15;</code>
+		 * 
+		 * @return The wz.
+		 */
+		@java.lang.Override
+		public float getWz() {
+			return wz_;
+		}
+
+		public static final int DRIVER_TIME_NS_FIELD_NUMBER = 16;
+		private long driverTimeNs_ = 0L;
+
+		/**
+		 * <code>optional int64 driver_time_ns = 16;</code>
+		 * 
+		 * @return Whether the driverTimeNs field is set.
+		 */
+		@java.lang.Override
+		public boolean hasDriverTimeNs() {
+			return ((bitField0_ & 0x00000400) != 0);
+		}
+
+		/**
+		 * <code>optional int64 driver_time_ns = 16;</code>
+		 * 
+		 * @return The driverTimeNs.
+		 */
+		@java.lang.Override
+		public long getDriverTimeNs() {
+			return driverTimeNs_;
+		}
+
+		public static final int REAL_UPDATE_FIELD_NUMBER = 17;
+		private boolean realUpdate_ = false;
+
+		/**
+		 * <code>optional bool real_update = 17;</code>
+		 * 
+		 * @return Whether the realUpdate field is set.
+		 */
+		@java.lang.Override
+		public boolean hasRealUpdate() {
+			return ((bitField0_ & 0x00000800) != 0);
+		}
+
+		/**
+		 * <code>optional bool real_update = 17;</code>
+		 * 
+		 * @return The realUpdate.
+		 */
+		@java.lang.Override
+		public boolean getRealUpdate() {
+			return realUpdate_;
+		}
+
 		private byte memoizedIsInitialized = -1;
 
 		@java.lang.Override
@@ -1579,6 +1764,21 @@ public final class ProtobufMessages {
 			}
 			if (((bitField0_ & 0x00000040) != 0)) {
 				output.writeFloat(12, vz_);
+			}
+			if (((bitField0_ & 0x00000080) != 0)) {
+				output.writeFloat(13, wx_);
+			}
+			if (((bitField0_ & 0x00000100) != 0)) {
+				output.writeFloat(14, wy_);
+			}
+			if (((bitField0_ & 0x00000200) != 0)) {
+				output.writeFloat(15, wz_);
+			}
+			if (((bitField0_ & 0x00000400) != 0)) {
+				output.writeInt64(16, driverTimeNs_);
+			}
+			if (((bitField0_ & 0x00000800) != 0)) {
+				output.writeBool(17, realUpdate_);
 			}
 			getUnknownFields().writeTo(output);
 		}
@@ -1637,6 +1837,26 @@ public final class ProtobufMessages {
 			if (((bitField0_ & 0x00000040) != 0)) {
 				size += com.google.protobuf.CodedOutputStream
 					.computeFloatSize(12, vz_);
+			}
+			if (((bitField0_ & 0x00000080) != 0)) {
+				size += com.google.protobuf.CodedOutputStream
+					.computeFloatSize(13, wx_);
+			}
+			if (((bitField0_ & 0x00000100) != 0)) {
+				size += com.google.protobuf.CodedOutputStream
+					.computeFloatSize(14, wy_);
+			}
+			if (((bitField0_ & 0x00000200) != 0)) {
+				size += com.google.protobuf.CodedOutputStream
+					.computeFloatSize(15, wz_);
+			}
+			if (((bitField0_ & 0x00000400) != 0)) {
+				size += com.google.protobuf.CodedOutputStream
+					.computeInt64Size(16, driverTimeNs_);
+			}
+			if (((bitField0_ & 0x00000800) != 0)) {
+				size += com.google.protobuf.CodedOutputStream
+					.computeBoolSize(17, realUpdate_);
 			}
 			size += getUnknownFields().getSerializedSize();
 			memoizedSize = size;
@@ -1768,6 +1988,60 @@ public final class ProtobufMessages {
 				)
 					return false;
 			}
+			if (hasWx() != other.hasWx())
+				return false;
+			if (hasWx()) {
+				if (
+					java.lang.Float.floatToIntBits(getWx())
+						!= java.lang.Float
+							.floatToIntBits(
+								other.getWx()
+							)
+				)
+					return false;
+			}
+			if (hasWy() != other.hasWy())
+				return false;
+			if (hasWy()) {
+				if (
+					java.lang.Float.floatToIntBits(getWy())
+						!= java.lang.Float
+							.floatToIntBits(
+								other.getWy()
+							)
+				)
+					return false;
+			}
+			if (hasWz() != other.hasWz())
+				return false;
+			if (hasWz()) {
+				if (
+					java.lang.Float.floatToIntBits(getWz())
+						!= java.lang.Float
+							.floatToIntBits(
+								other.getWz()
+							)
+				)
+					return false;
+			}
+			if (hasDriverTimeNs() != other.hasDriverTimeNs())
+				return false;
+			if (hasDriverTimeNs()) {
+				if (
+					getDriverTimeNs()
+						!= other.getDriverTimeNs()
+				)
+					return false;
+			}
+			if (hasRealUpdate() != other.hasRealUpdate())
+				return false;
+			if (hasRealUpdate()) {
+				if (
+					getRealUpdate()
+						!= other.getRealUpdate()
+				)
+					return false;
+			}
 			if (!getUnknownFields().equals(other.getUnknownFields()))
 				return false;
 			return true;
@@ -1856,6 +2130,46 @@ public final class ProtobufMessages {
 					+ java.lang.Float
 						.floatToIntBits(
 							getVz()
+						);
+			}
+			if (hasWx()) {
+				hash = (37 * hash) + WX_FIELD_NUMBER;
+				hash = (53 * hash)
+					+ java.lang.Float
+						.floatToIntBits(
+							getWx()
+						);
+			}
+			if (hasWy()) {
+				hash = (37 * hash) + WY_FIELD_NUMBER;
+				hash = (53 * hash)
+					+ java.lang.Float
+						.floatToIntBits(
+							getWy()
+						);
+			}
+			if (hasWz()) {
+				hash = (37 * hash) + WZ_FIELD_NUMBER;
+				hash = (53 * hash)
+					+ java.lang.Float
+						.floatToIntBits(
+							getWz()
+						);
+			}
+			if (hasDriverTimeNs()) {
+				hash = (37 * hash) + DRIVER_TIME_NS_FIELD_NUMBER;
+				hash = (53 * hash)
+					+ com.google.protobuf.Internal
+						.hashLong(
+							getDriverTimeNs()
+						);
+			}
+			if (hasRealUpdate()) {
+				hash = (37 * hash) + REAL_UPDATE_FIELD_NUMBER;
+				hash = (53 * hash)
+					+ com.google.protobuf.Internal
+						.hashBoolean(
+							getRealUpdate()
 						);
 			}
 			hash = (29 * hash) + getUnknownFields().hashCode();
@@ -2036,6 +2350,11 @@ public final class ProtobufMessages {
 				vx_ = 0F;
 				vy_ = 0F;
 				vz_ = 0F;
+				wx_ = 0F;
+				wy_ = 0F;
+				wz_ = 0F;
+				driverTimeNs_ = 0L;
+				realUpdate_ = false;
 				return this;
 			}
 
@@ -2118,6 +2437,26 @@ public final class ProtobufMessages {
 					result.vz_ = vz_;
 					to_bitField0_ |= 0x00000040;
 				}
+				if (((from_bitField0_ & 0x00001000) != 0)) {
+					result.wx_ = wx_;
+					to_bitField0_ |= 0x00000080;
+				}
+				if (((from_bitField0_ & 0x00002000) != 0)) {
+					result.wy_ = wy_;
+					to_bitField0_ |= 0x00000100;
+				}
+				if (((from_bitField0_ & 0x00004000) != 0)) {
+					result.wz_ = wz_;
+					to_bitField0_ |= 0x00000200;
+				}
+				if (((from_bitField0_ & 0x00008000) != 0)) {
+					result.driverTimeNs_ = driverTimeNs_;
+					to_bitField0_ |= 0x00000400;
+				}
+				if (((from_bitField0_ & 0x00010000) != 0)) {
+					result.realUpdate_ = realUpdate_;
+					to_bitField0_ |= 0x00000800;
+				}
 				result.bitField0_ |= to_bitField0_;
 			}
 
@@ -2175,6 +2514,21 @@ public final class ProtobufMessages {
 				}
 				if (other.hasVz()) {
 					setVz(other.getVz());
+				}
+				if (other.hasWx()) {
+					setWx(other.getWx());
+				}
+				if (other.hasWy()) {
+					setWy(other.getWy());
+				}
+				if (other.hasWz()) {
+					setWz(other.getWz());
+				}
+				if (other.hasDriverTimeNs()) {
+					setDriverTimeNs(other.getDriverTimeNs());
+				}
+				if (other.hasRealUpdate()) {
+					setRealUpdate(other.getRealUpdate());
 				}
 				this.mergeUnknownFields(other.getUnknownFields());
 				onChanged();
@@ -2263,6 +2617,31 @@ public final class ProtobufMessages {
 								bitField0_ |= 0x00000800;
 								break;
 							} // case 101
+							case 109: {
+								wx_ = input.readFloat();
+								bitField0_ |= 0x00001000;
+								break;
+							} // case 109
+							case 117: {
+								wy_ = input.readFloat();
+								bitField0_ |= 0x00002000;
+								break;
+							} // case 117
+							case 125: {
+								wz_ = input.readFloat();
+								bitField0_ |= 0x00004000;
+								break;
+							} // case 125
+							case 128: {
+								driverTimeNs_ = input.readInt64();
+								bitField0_ |= 0x00008000;
+								break;
+							} // case 128
+							case 136: {
+								realUpdate_ = input.readBool();
+								bitField0_ |= 0x00010000;
+								break;
+							} // case 136
 							default: {
 								if (!super.parseUnknownField(input, extensionRegistry, tag)) {
 									done = true; // was an endgroup tag
@@ -2835,6 +3214,246 @@ public final class ProtobufMessages {
 			public Builder clearVz() {
 				bitField0_ = (bitField0_ & ~0x00000800);
 				vz_ = 0F;
+				onChanged();
+				return this;
+			}
+
+			private float wx_;
+
+			/**
+			 * <code>optional float wx = 13;</code>
+			 * 
+			 * @return Whether the wx field is set.
+			 */
+			@java.lang.Override
+			public boolean hasWx() {
+				return ((bitField0_ & 0x00001000) != 0);
+			}
+
+			/**
+			 * <code>optional float wx = 13;</code>
+			 * 
+			 * @return The wx.
+			 */
+			@java.lang.Override
+			public float getWx() {
+				return wx_;
+			}
+
+			/**
+			 * <code>optional float wx = 13;</code>
+			 * 
+			 * @param value The wx to set.
+			 * @return This builder for chaining.
+			 */
+			public Builder setWx(float value) {
+
+				wx_ = value;
+				bitField0_ |= 0x00001000;
+				onChanged();
+				return this;
+			}
+
+			/**
+			 * <code>optional float wx = 13;</code>
+			 * 
+			 * @return This builder for chaining.
+			 */
+			public Builder clearWx() {
+				bitField0_ = (bitField0_ & ~0x00001000);
+				wx_ = 0F;
+				onChanged();
+				return this;
+			}
+
+			private float wy_;
+
+			/**
+			 * <code>optional float wy = 14;</code>
+			 * 
+			 * @return Whether the wy field is set.
+			 */
+			@java.lang.Override
+			public boolean hasWy() {
+				return ((bitField0_ & 0x00002000) != 0);
+			}
+
+			/**
+			 * <code>optional float wy = 14;</code>
+			 * 
+			 * @return The wy.
+			 */
+			@java.lang.Override
+			public float getWy() {
+				return wy_;
+			}
+
+			/**
+			 * <code>optional float wy = 14;</code>
+			 * 
+			 * @param value The wy to set.
+			 * @return This builder for chaining.
+			 */
+			public Builder setWy(float value) {
+
+				wy_ = value;
+				bitField0_ |= 0x00002000;
+				onChanged();
+				return this;
+			}
+
+			/**
+			 * <code>optional float wy = 14;</code>
+			 * 
+			 * @return This builder for chaining.
+			 */
+			public Builder clearWy() {
+				bitField0_ = (bitField0_ & ~0x00002000);
+				wy_ = 0F;
+				onChanged();
+				return this;
+			}
+
+			private float wz_;
+
+			/**
+			 * <code>optional float wz = 15;</code>
+			 * 
+			 * @return Whether the wz field is set.
+			 */
+			@java.lang.Override
+			public boolean hasWz() {
+				return ((bitField0_ & 0x00004000) != 0);
+			}
+
+			/**
+			 * <code>optional float wz = 15;</code>
+			 * 
+			 * @return The wz.
+			 */
+			@java.lang.Override
+			public float getWz() {
+				return wz_;
+			}
+
+			/**
+			 * <code>optional float wz = 15;</code>
+			 * 
+			 * @param value The wz to set.
+			 * @return This builder for chaining.
+			 */
+			public Builder setWz(float value) {
+
+				wz_ = value;
+				bitField0_ |= 0x00004000;
+				onChanged();
+				return this;
+			}
+
+			/**
+			 * <code>optional float wz = 15;</code>
+			 * 
+			 * @return This builder for chaining.
+			 */
+			public Builder clearWz() {
+				bitField0_ = (bitField0_ & ~0x00004000);
+				wz_ = 0F;
+				onChanged();
+				return this;
+			}
+
+			private long driverTimeNs_;
+
+			/**
+			 * <code>optional int64 driver_time_ns = 16;</code>
+			 * 
+			 * @return Whether the driverTimeNs field is set.
+			 */
+			@java.lang.Override
+			public boolean hasDriverTimeNs() {
+				return ((bitField0_ & 0x00008000) != 0);
+			}
+
+			/**
+			 * <code>optional int64 driver_time_ns = 16;</code>
+			 * 
+			 * @return The driverTimeNs.
+			 */
+			@java.lang.Override
+			public long getDriverTimeNs() {
+				return driverTimeNs_;
+			}
+
+			/**
+			 * <code>optional int64 driver_time_ns = 16;</code>
+			 * 
+			 * @param value The driverTimeNs to set.
+			 * @return This builder for chaining.
+			 */
+			public Builder setDriverTimeNs(long value) {
+
+				driverTimeNs_ = value;
+				bitField0_ |= 0x00008000;
+				onChanged();
+				return this;
+			}
+
+			/**
+			 * <code>optional int64 driver_time_ns = 16;</code>
+			 * 
+			 * @return This builder for chaining.
+			 */
+			public Builder clearDriverTimeNs() {
+				bitField0_ = (bitField0_ & ~0x00008000);
+				driverTimeNs_ = 0L;
+				onChanged();
+				return this;
+			}
+
+			private boolean realUpdate_;
+
+			/**
+			 * <code>optional bool real_update = 17;</code>
+			 * 
+			 * @return Whether the realUpdate field is set.
+			 */
+			@java.lang.Override
+			public boolean hasRealUpdate() {
+				return ((bitField0_ & 0x00010000) != 0);
+			}
+
+			/**
+			 * <code>optional bool real_update = 17;</code>
+			 * 
+			 * @return The realUpdate.
+			 */
+			@java.lang.Override
+			public boolean getRealUpdate() {
+				return realUpdate_;
+			}
+
+			/**
+			 * <code>optional bool real_update = 17;</code>
+			 * 
+			 * @param value The realUpdate to set.
+			 * @return This builder for chaining.
+			 */
+			public Builder setRealUpdate(boolean value) {
+
+				realUpdate_ = value;
+				bitField0_ |= 0x00010000;
+				onChanged();
+				return this;
+			}
+
+			/**
+			 * <code>optional bool real_update = 17;</code>
+			 * 
+			 * @return This builder for chaining.
+			 */
+			public Builder clearRealUpdate() {
+				bitField0_ = (bitField0_ & ~0x00010000);
+				realUpdate_ = false;
 				onChanged();
 				return this;
 			}
@@ -9398,7 +10017,7 @@ public final class ProtobufMessages {
 				+
 				"ngPong\"#\n\007Version\022\030\n\020protocol_version\030\001 "
 				+
-				"\001(\005\"\333\002\n\010Position\022\022\n\ntracker_id\030\001 \001(\005\022\016\n\001"
+				"\001(\005\"\375\003\n\010Position\022\022\n\ntracker_id\030\001 \001(\005\022\016\n\001"
 				+
 				"x\030\002 \001(\002H\000\210\001\001\022\016\n\001y\030\003 \001(\002H\001\210\001\001\022\016\n\001z\030\004 \001(\002H"
 				+
@@ -9410,67 +10029,75 @@ public final class ProtobufMessages {
 				+
 				"\002H\004\210\001\001\022\017\n\002vy\030\013 \001(\002H\005\210\001\001\022\017\n\002vz\030\014 \001(\002H\006\210\001\001"
 				+
-				"\"8\n\nDataSource\022\010\n\004NONE\020\000\022\007\n\003IMU\020\001\022\r\n\tPRE"
+				"\022\017\n\002wx\030\r \001(\002H\007\210\001\001\022\017\n\002wy\030\016 \001(\002H\010\210\001\001\022\017\n\002wz"
 				+
-				"CISION\020\002\022\010\n\004FULL\020\003B\004\n\002_xB\004\n\002_yB\004\n\002_zB\016\n\014"
+				"\030\017 \001(\002H\t\210\001\001\022\033\n\016driver_time_ns\030\020 \001(\003H\n\210\001\001"
 				+
-				"_data_sourceB\005\n\003_vxB\005\n\003_vyB\005\n\003_vz\"\227\001\n\nUs"
+				"\022\030\n\013real_update\030\021 \001(\010H\013\210\001\001\"8\n\nDataSource"
 				+
-				"erAction\022\014\n\004name\030\001 \001(\t\022C\n\020action_argumen"
+				"\022\010\n\004NONE\020\000\022\007\n\003IMU\020\001\022\r\n\tPRECISION\020\002\022\010\n\004FU"
 				+
-				"ts\030\002 \003(\0132).messages.UserAction.ActionArg"
+				"LL\020\003B\004\n\002_xB\004\n\002_yB\004\n\002_zB\016\n\014_data_sourceB\005"
 				+
-				"umentsEntry\0326\n\024ActionArgumentsEntry\022\013\n\003k"
+				"\n\003_vxB\005\n\003_vyB\005\n\003_vzB\005\n\003_wxB\005\n\003_wyB\005\n\003_wz"
 				+
-				"ey\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001\"|\n\014TrackerAd"
+				"B\021\n\017_driver_time_nsB\016\n\014_real_update\"\227\001\n\n"
 				+
-				"ded\022\022\n\ntracker_id\030\001 \001(\005\022\026\n\016tracker_seria"
+				"UserAction\022\014\n\004name\030\001 \001(\t\022C\n\020action_argum"
 				+
-				"l\030\002 \001(\t\022\024\n\014tracker_name\030\003 \001(\t\022\024\n\014tracker"
+				"ents\030\002 \003(\0132).messages.UserAction.ActionA"
 				+
-				"_role\030\004 \001(\005\022\024\n\014manufacturer\030\005 \001(\t\"\374\002\n\rTr"
+				"rgumentsEntry\0326\n\024ActionArgumentsEntry\022\013\n"
 				+
-				"ackerStatus\022\022\n\ntracker_id\030\001 \001(\005\022.\n\006statu"
+				"\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001\"|\n\014Tracker"
 				+
-				"s\030\002 \001(\0162\036.messages.TrackerStatus.Status\022"
+				"Added\022\022\n\ntracker_id\030\001 \001(\005\022\026\n\016tracker_ser"
 				+
-				"1\n\005extra\030\003 \003(\0132\".messages.TrackerStatus."
+				"ial\030\002 \001(\t\022\024\n\014tracker_name\030\003 \001(\t\022\024\n\014track"
 				+
-				"ExtraEntry\022;\n\nconfidence\030\004 \001(\0162\".message"
+				"er_role\030\004 \001(\005\022\024\n\014manufacturer\030\005 \001(\t\"\374\002\n\r"
 				+
-				"s.TrackerStatus.ConfidenceH\000\210\001\001\032,\n\nExtra"
+				"TrackerStatus\022\022\n\ntracker_id\030\001 \001(\005\022.\n\006sta"
 				+
-				"Entry\022\013\n\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001\"E\n"
+				"tus\030\002 \001(\0162\036.messages.TrackerStatus.Statu"
 				+
-				"\006Status\022\020\n\014DISCONNECTED\020\000\022\006\n\002OK\020\001\022\010\n\004BUS"
+				"s\0221\n\005extra\030\003 \003(\0132\".messages.TrackerStatu"
 				+
-				"Y\020\002\022\t\n\005ERROR\020\003\022\014\n\010OCCLUDED\020\004\"3\n\nConfiden"
+				"s.ExtraEntry\022;\n\nconfidence\030\004 \001(\0162\".messa"
 				+
-				"ce\022\006\n\002NO\020\000\022\007\n\003LOW\020\001\022\n\n\006MEDIUM\020\005\022\010\n\004HIGH\020"
+				"ges.TrackerStatus.ConfidenceH\000\210\001\001\032,\n\nExt"
 				+
-				"\nB\r\n\013_confidence\"I\n\007Battery\022\022\n\ntracker_i"
+				"raEntry\022\013\n\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001\""
 				+
-				"d\030\001 \001(\005\022\025\n\rbattery_level\030\002 \001(\002\022\023\n\013is_cha"
+				"E\n\006Status\022\020\n\014DISCONNECTED\020\000\022\006\n\002OK\020\001\022\010\n\004B"
 				+
-				"rging\030\003 \001(\010\"\241\002\n\017ProtobufMessage\022&\n\010posit"
+				"USY\020\002\022\t\n\005ERROR\020\003\022\014\n\010OCCLUDED\020\004\"3\n\nConfid"
 				+
-				"ion\030\001 \001(\0132\022.messages.PositionH\000\022+\n\013user_"
+				"ence\022\006\n\002NO\020\000\022\007\n\003LOW\020\001\022\n\n\006MEDIUM\020\005\022\010\n\004HIG"
 				+
-				"action\030\002 \001(\0132\024.messages.UserActionH\000\022/\n\r"
+				"H\020\nB\r\n\013_confidence\"I\n\007Battery\022\022\n\ntracker"
 				+
-				"tracker_added\030\003 \001(\0132\026.messages.TrackerAd"
+				"_id\030\001 \001(\005\022\025\n\rbattery_level\030\002 \001(\002\022\023\n\013is_c"
 				+
-				"dedH\000\0221\n\016tracker_status\030\004 \001(\0132\027.messages"
+				"harging\030\003 \001(\010\"\241\002\n\017ProtobufMessage\022&\n\010pos"
 				+
-				".TrackerStatusH\000\022$\n\007battery\030\005 \001(\0132\021.mess"
+				"ition\030\001 \001(\0132\022.messages.PositionH\000\022+\n\013use"
 				+
-				"ages.BatteryH\000\022$\n\007version\030\006 \001(\0132\021.messag"
+				"r_action\030\002 \001(\0132\024.messages.UserActionH\000\022/"
 				+
-				"es.VersionH\000B\t\n\007messageB2\n\034dev.slimevr.d"
+				"\n\rtracker_added\030\003 \001(\0132\026.messages.Tracker"
 				+
-				"esktop.platformB\020ProtobufMessagesH\003b\006pro"
+				"AddedH\000\0221\n\016tracker_status\030\004 \001(\0132\027.messag"
 				+
-				"to3"
+				"es.TrackerStatusH\000\022$\n\007battery\030\005 \001(\0132\021.me"
+				+
+				"ssages.BatteryH\000\022$\n\007version\030\006 \001(\0132\021.mess"
+				+
+				"ages.VersionH\000B\t\n\007messageB2\n\034dev.slimevr"
+				+
+				".desktop.platformB\020ProtobufMessagesH\003b\006p"
+				+
+				"roto3"
 		};
 		descriptor = com.google.protobuf.Descriptors.FileDescriptor
 			.internalBuildGeneratedFileFrom(
@@ -9492,7 +10119,7 @@ public final class ProtobufMessages {
 		internal_static_messages_Position_fieldAccessorTable = new com.google.protobuf.GeneratedMessage.FieldAccessorTable(
 			internal_static_messages_Position_descriptor,
 			new java.lang.String[] { "TrackerId", "X", "Y", "Z", "Qx", "Qy", "Qz", "Qw",
-				"DataSource", "Vx", "Vy", "Vz", }
+				"DataSource", "Vx", "Vy", "Vz", "Wx", "Wy", "Wz", "DriverTimeNs", "RealUpdate", }
 		);
 		internal_static_messages_UserAction_descriptor = getDescriptor().getMessageTypes().get(3);
 		internal_static_messages_UserAction_fieldAccessorTable = new com.google.protobuf.GeneratedMessage.FieldAccessorTable(

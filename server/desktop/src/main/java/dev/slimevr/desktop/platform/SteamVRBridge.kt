@@ -110,7 +110,9 @@ abstract class SteamVRBridge(
 	Runnable {
 	protected val runnerThread: Thread = Thread(this, threadName)
 	private var bindingsProviderManager: BindingsProviderManager? = null
-	protected val openVrPoseReader: OpenVrPoseReader? = if (bridgeSettingsKey == "steamvr") OpenVrPoseReader() else null
+
+	// Temporarily disabled so optical poses come from driver_slimevr.dll (ProtobufBridge) as usual.
+	protected val openVrPoseReader: OpenVrPoseReader? = null // if (bridgeSettingsKey == "steamvr") OpenVrPoseReader() else null
 	protected val config: BridgeConfig = server.configManager.vrConfig.getBridge(bridgeSettingsKey)
 	var connected: Boolean = false
 
@@ -123,7 +125,7 @@ abstract class SteamVRBridge(
 				config.getBridgeTrackerRole(role, false),
 			)
 		}
-		openVrPoseReader?.start()
+		// openVrPoseReader?.start()
 		runnerThread.start()
 	}
 

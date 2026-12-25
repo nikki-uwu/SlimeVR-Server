@@ -25,7 +25,133 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 	protected val sharedTrackers: MutableList<Tracker> = FastList()
 
 	@ThreadSafe
-	private val inputQueue: Queue<ProtobufMessage> = LinkedBlockingQueue()
+	private class TimedMessage(val message: ProtobufMessage, val receivedNs: Long)
+
+	private class DriverVelocityChangeTracker {
+		private val lock = Any()
+		private val hasPrev = BooleanArray(FAST_CAPACITY)
+		private val prevVx = FloatArray(FAST_CAPACITY)
+		private val prevVy = FloatArray(FAST_CAPACITY)
+		private val prevVz = FloatArray(FAST_CAPACITY)
+		private val prevWx = FloatArray(FAST_CAPACITY)
+		private val prevWy = FloatArray(FAST_CAPACITY)
+		private val prevWz = FloatArray(FAST_CAPACITY)
+		private val overflowPrev = HashMap<Int, FloatArray>()
+
+		fun isRealUpdate(
+			trackerId: Int,
+			vx: Float,
+			vy: Float,
+			vz: Float,
+			wx: Float,
+			wy: Float,
+			wz: Float,
+		): Boolean {
+			val allZero = vx == 0f && vy == 0f && vz == 0f && wx == 0f && wy == 0f && wz == 0f
+			synchronized(lock) {
+				if (trackerId in 0 until FAST_CAPACITY) {
+					if (allZero || !hasPrev[trackerId]) {
+						hasPrev[trackerId] = true
+						prevVx[trackerId] = vx
+						prevVy[trackerId] = vy
+						prevVz[trackerId] = vz
+						prevWx[trackerId] = wx
+						prevWy[trackerId] = wy
+						prevWz[trackerId] = wz
+						return true
+					}
+					if (
+						vx == prevVx[trackerId] &&
+						vy == prevVy[trackerId] &&
+						vz == prevVz[trackerId] &&
+						wx == prevWx[trackerId] &&
+						wy == prevWy[trackerId] &&
+						wz == prevWz[trackerId]
+					) {
+						return false
+					}
+					prevVx[trackerId] = vx
+					prevVy[trackerId] = vy
+					prevVz[trackerId] = vz
+					prevWx[trackerId] = wx
+					prevWy[trackerId] = wy
+					prevWz[trackerId] = wz
+					return true
+				} else {
+					val prev = overflowPrev[trackerId]
+					if (prev == null) {
+						overflowPrev[trackerId] = floatArrayOf(vx, vy, vz, wx, wy, wz)
+						return true
+					}
+					if (allZero) {
+						prev[0] = vx
+						prev[1] = vy
+						prev[2] = vz
+						prev[3] = wx
+						prev[4] = wy
+						prev[5] = wz
+						return true
+					}
+					if (
+						vx == prev[0] &&
+						vy == prev[1] &&
+						vz == prev[2] &&
+						wx == prev[3] &&
+						wy == prev[4] &&
+						wz == prev[5]
+					) {
+						return false
+					}
+					prev[0] = vx
+					prev[1] = vy
+					prev[2] = vz
+					prev[3] = wx
+					prev[4] = wy
+					prev[5] = wz
+					return true
+				}
+			}
+		}
+
+		fun resetTracker(trackerId: Int) {
+			synchronized(lock) {
+				if (trackerId in 0 until FAST_CAPACITY) {
+					hasPrev[trackerId] = false
+					prevVx[trackerId] = 0f
+					prevVy[trackerId] = 0f
+					prevVz[trackerId] = 0f
+					prevWx[trackerId] = 0f
+					prevWy[trackerId] = 0f
+					prevWz[trackerId] = 0f
+				} else {
+					overflowPrev.remove(trackerId)
+				}
+			}
+		}
+
+		fun reset() {
+			synchronized(lock) {
+				hasPrev.fill(false)
+				prevVx.fill(0f)
+				prevVy.fill(0f)
+				prevVz.fill(0f)
+				prevWx.fill(0f)
+				prevWy.fill(0f)
+				prevWz.fill(0f)
+				overflowPrev.clear()
+			}
+		}
+
+		companion object {
+			private const val FAST_CAPACITY = 64
+		}
+	}
+
+	@ThreadSafe
+	private val inputQueue: Queue<TimedMessage> = LinkedBlockingQueue()
+
+	@ThreadSafe
+	private val velocityChangeTracker = DriverVelocityChangeTracker()
 
 	@ThreadSafe
 	private val outputQueue: Queue<ProtobufMessage> = LinkedBlockingQueue()
@@ -53,7 +179,8 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 
 	@BridgeThread
 	protected fun messageReceived(message: ProtobufMessage) {
-		inputQueue.add(message)
+		val receivedNs = if (message.hasPosition()) System.nanoTime() else 0L
+		inputQueue.add(TimedMessage(message, receivedNs))
 	}
 
 	@ThreadSafe
@@ -73,9 +200,9 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 	@VRServerThread
 	override fun dataRead() {
 		hadNewData = false
-		var message: ProtobufMessage?
-		while ((inputQueue.poll().also { message = it }) != null) {
-			processMessageReceived(message)
+		var timed: TimedMessage?
+		while ((inputQueue.poll().also { timed = it }) != null) {
+			processMessageReceived(timed!!.message, timed!!.receivedNs)
 			hadNewData = true
 		}
 	}
@@ -145,11 +272,14 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 	}
 
 	@VRServerThread
-	protected fun processMessageReceived(message: ProtobufMessage?) {
+	protected fun processMessageReceived(message: ProtobufMessage?) = processMessageReceived(message, System.nanoTime())
+
+	@VRServerThread
+	protected fun processMessageReceived(message: ProtobufMessage?, arrivalNs: Long) {
 		// if(!message.hasPosition())
 		// LogManager.log.info("[" + bridgeName + "] MSG: " + message);
 		if (message!!.hasPosition()) {
-			positionReceived(message.position)
+			positionReceived(message.position, arrivalNs)
 		} else if (message.hasUserAction()) {
 			userActionReceived(message.userAction)
 		} else if (message.hasTrackerStatus()) {
@@ -177,55 +307,94 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 	}
 
 	@VRServerThread
-	protected fun positionReceived(positionMessage: ProtobufMessages.Position) {
-		val tracker = getInternalRemoteTrackerById(positionMessage.trackerId)
-		if (tracker != null) {
-			if (shouldSuppressDriverPose(tracker, positionMessage)) {
-				return
-			}
-			if (tracker.opticalOpenVrActive) {
-				tracker.setOpticalOpenVrActive(false)
-			} else if (tracker.rawOptAngVelX != 0f || tracker.rawOptAngVelY != 0f || tracker.rawOptAngVelZ != 0f) {
-				tracker.setRawOpticalAngularVelocity(0f, 0f, 0f)
-			}
-			if (positionMessage.hasX()) {
-				tracker
-					.position = Vector3(
-					positionMessage.x,
-					positionMessage.y,
-					positionMessage.z,
-				)
-			}
+	protected fun positionReceived(positionMessage: ProtobufMessages.Position) = positionReceived(positionMessage, System.nanoTime())
 
+	@VRServerThread
+	protected fun positionReceived(positionMessage: ProtobufMessages.Position, arrivalNs: Long) {
+		val tracker = getInternalRemoteTrackerById(positionMessage.trackerId) ?: return
+		if (shouldSuppressDriverPose(tracker, positionMessage)) {
+			return
+		}
+		if (positionMessage.hasX()) {
 			tracker
-				.setRotation(
-					Quaternion(
-						positionMessage.qw,
+				.position = Vector3(
+				positionMessage.x,
+				positionMessage.y,
+				positionMessage.z,
+			)
+		}
+		tracker
+			.setRotation(
+				Quaternion(
+					positionMessage.qw,
+					positionMessage.qx,
+					positionMessage.qy,
+					positionMessage.qz,
+				),
+			)
+		val pos = tracker.position
+		val px = pos.x
+		val py = pos.y
+		val pz = pos.z
+		val hasLinVel = positionMessage.hasVx() && positionMessage.hasVy() && positionMessage.hasVz()
+		val hasAngVel = positionMessage.hasWx() && positionMessage.hasWy() && positionMessage.hasWz()
+		if (hasLinVel && hasAngVel) {
+			val vx = positionMessage.vx
+			val vy = positionMessage.vy
+			val vz = positionMessage.vz
+			val wx = positionMessage.wx
+			val wy = positionMessage.wy
+			val wz = positionMessage.wz
+			if (vx.isFinite() && vy.isFinite() && vz.isFinite() && wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+				tracker.setRawOpticalLinearVelocity(vx, vy, vz)
+				tracker.setRawOpticalAngularVelocity(wx, wy, wz)
+				tracker.setVelocity(Vector3(vx, vy, vz))
+				if (velocityChangeTracker.isRealUpdate(positionMessage.trackerId, vx, vy, vz, wx, wy, wz)) {
+					val tickNs = if (arrivalNs != 0L) arrivalNs else System.nanoTime()
+					tracker.updateRealOpticalSnapshot(
+						px,
+						py,
+						pz,
 						positionMessage.qx,
 						positionMessage.qy,
 						positionMessage.qz,
-					),
-
-				)
-			if (positionMessage.hasVx() && positionMessage.hasVy() && positionMessage.hasVz()) {
-				val vx = positionMessage.vx
-				val vy = positionMessage.vy
-				val vz = positionMessage.vz
-				tracker.setRawOpticalLinearVelocity(vx, vy, vz)
-				tracker
-					.setVelocity(
-						Vector3(
-							vx,
-							vy,
-							vz,
-						),
+						positionMessage.qw,
+						vx,
+						vy,
+						vz,
+						wx,
+						wy,
+						wz,
+						tickNs,
 					)
+				}
+				tracker.setOpticalOpenVrActive(true)
+				tracker.dataTick()
+				return
+			}
+		}
+		velocityChangeTracker.resetTracker(positionMessage.trackerId)
+		if (tracker.opticalOpenVrActive) {
+			tracker.setOpticalOpenVrActive(false)
+		} else if (tracker.rawOptAngVelX != 0f || tracker.rawOptAngVelY != 0f || tracker.rawOptAngVelZ != 0f) {
+			tracker.setRawOpticalAngularVelocity(0f, 0f, 0f)
+		}
+		if (hasLinVel) {
+			val vx = positionMessage.vx
+			val vy = positionMessage.vy
+			val vz = positionMessage.vz
+			if (vx.isFinite() && vy.isFinite() && vz.isFinite()) {
+				tracker.setRawOpticalLinearVelocity(vx, vy, vz)
+				tracker.setVelocity(Vector3(vx, vy, vz))
 			} else {
 				tracker.setRawOpticalLinearVelocity(0f, 0f, 0f)
 				tracker.setVelocity(Vector3.NULL)
 			}
-			tracker.dataTick()
+		} else {
+			tracker.setRawOpticalLinearVelocity(0f, 0f, 0f)
+			tracker.setVelocity(Vector3.NULL)
 		}
+		tracker.dataTick()
 	}
 
 	@VRServerThread
@@ -317,6 +486,7 @@ abstract class ProtobufBridge(@JvmField protected val bridgeName: String) : ISte
 
 	@VRServerThread
 	protected fun disconnected() {
+		velocityChangeTracker.reset()
 		synchronized(remoteTrackersByTrackerId) {
 			for ((_, value) in remoteTrackersByTrackerId) {
 				value.status = TrackerStatus.DISCONNECTED
