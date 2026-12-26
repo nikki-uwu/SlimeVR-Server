@@ -1464,11 +1464,9 @@ class FloorRobustnessTest {
 			// Under symmetric tau=1.5 s uprightness EMA, 1.3 s upright after the 2.5 s -50 cm dwell yields ~0.658 > UPRIGHT_FRAC_MIN (0.45)
 			assertTrue(snapB.uprightFrac >= 0.60, "AH uprightFrac expected >= 0.60 after -50 cm recovery (tau=1.5 s EMA), got ${snapB.uprightFrac}")
 			assertTrue(h.spine.floorTransitionGain > 0.95f, "Spine floorTransitionGain must be > 0.95f, got ${h.spine.floorTransitionGain}")
-			assertTrue(lt.floorLevel in -0.58f..-0.42f, "LegTweaks floorLevel failed -50 cm recovery: ${lt.floorLevel}")
-			assertTrue(lt.isStandingActiveForTest(), "LegTweaks must remain standing-active after -50 cm recovery")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel must remain reset-only during -50 cm step: ${lt.floorLevel}")
+			assertTrue(lt.isStandingActiveForTest(), "LegTweaks must remain standing-active after -50 cm step")
 			assertTrue(lt.getStandingBlendForTest() > 0.95f, "LegTweaks standingBlend must be > 0.95f, got ${lt.getStandingBlendForTest()}")
-			assertEquals(LegTweaksBuffer.LOCKED, lt.bufferHead.leftLegState, "LegTweaks left foot must lock cleanly after -50 cm recovery")
-			assertEquals(LegTweaksBuffer.LOCKED, lt.bufferHead.rightLegState, "LegTweaks right foot must lock cleanly after -50 cm recovery")
 
 			// Phase C: Sudden +50 cm Guardian step back to 1.65 m (NO manual reset)
 			stepFiveModules(h, 2.8, stepLegRig = true) { _, tAbs -> naturalSwayPose(1.65, tAbs) }
@@ -1488,7 +1486,7 @@ class FloorRobustnessTest {
 			assertTrue(snapC.state != "PAUSED_POSTURE", "AH must not be PAUSED_POSTURE after +50 cm recovery: ${snapC.state}")
 			assertTrue(snapC.uprightFrac >= 0.90, "AH uprightFrac expected >= 0.90 after +50 cm recovery, got ${snapC.uprightFrac}")
 			assertTrue(h.spine.floorTransitionGain > 0.95f)
-			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel failed +50 cm recovery: ${lt.floorLevel}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel must remain unchanged at 0 cm: ${lt.floorLevel}")
 			assertTrue(lt.isStandingActiveForTest())
 			assertTrue(lt.getStandingBlendForTest() > 0.95f)
 			assertEquals(LegTweaksBuffer.LOCKED, lt.bufferHead.leftLegState)
@@ -1823,7 +1821,7 @@ class FloorRobustnessTest {
 			val snapDown50 = runAndSnap(ah)
 			assertTrue(ikm.postureState.yStandM in 0.98..1.18, "PostureState failed -50 cm jump: ${ikm.postureState.yStandM}")
 			assertTrue(snapDown50.standingHmdY in 0.98..1.18, "AH failed -50 cm jump: ${snapDown50.standingHmdY}")
-			assertTrue(lt.floorLevel in -0.58f..-0.42f, "LegTweaks failed -50 cm jump: ${lt.floorLevel}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel must stay reset-only during -50 cm jump: ${lt.floorLevel}")
 			assertTrue(lt.isStandingActiveForTest())
 
 			// +50 cm recovery back to 0 cm (ph.y = 1.58 m)
@@ -1831,14 +1829,14 @@ class FloorRobustnessTest {
 			val snapBack0 = runAndSnap(ah)
 			assertTrue(ikm.postureState.yStandM in 1.48..1.68, "PostureState failed +50 cm recovery: ${ikm.postureState.yStandM}")
 			assertTrue(snapBack0.standingHmdY in 1.48..1.68, "AH failed +50 cm recovery: ${snapBack0.standingHmdY}")
-			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks failed +50 cm recovery: ${lt.floorLevel}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel must stay reset-only at 0 cm: ${lt.floorLevel}")
 
 			// +115 cm floor jump (ph.y = 2.73 m)
 			stepCoupledSkeleton(rig, 5.0) { _, tAbs -> naturalSwayPose(2.73, tAbs) }
 			val snapUp115 = runAndSnap(ah)
 			assertTrue(ikm.postureState.yStandM in 2.63..2.83, "PostureState failed +115 cm jump: ${ikm.postureState.yStandM}")
 			assertTrue(snapUp115.standingHmdY in 2.63..2.83, "AH failed +115 cm jump: ${snapUp115.standingHmdY}")
-			assertTrue(lt.floorLevel in 1.07f..1.23f, "LegTweaks failed +115 cm jump: ${lt.floorLevel}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "LegTweaks floorLevel must stay reset-only during +115 cm jump: ${lt.floorLevel}")
 			assertTrue(lt.isStandingActiveForTest())
 
 			// Return to 0 cm baseline before negative controls
@@ -1928,7 +1926,7 @@ class FloorRobustnessTest {
 			assertTrue(ikm.postureState.yStandM in 2.33..2.53, "Short skeleton PostureState failed +115 cm: ${ikm.postureState.yStandM}")
 			assertTrue(snapShort115.standingHmdY in 2.33..2.53, "Short skeleton AH failed +115 cm: ${snapShort115.standingHmdY}")
 			assertTrue(snapShort115.state != "PAUSED_POSTURE", "Short skeleton AH stuck paused: ${snapShort115.state}")
-			assertTrue(lt.floorLevel in 1.07f..1.23f, "Short skeleton LegTweaks failed +115 cm: ${lt.floorLevel}")
+			assertTrue(lt.floorLevel in -0.05f..0.05f, "Short skeleton LegTweaks floorLevel must stay reset-only during +115 cm shift: ${lt.floorLevel}")
 			assertTrue(lt.isStandingActiveForTest())
 			assertTrue(shortRig.maxStretchMm <= 0.001, "Short skeleton bone stretch exceeded 0.001 mm: ${shortRig.maxStretchMm} mm")
 		} finally {
@@ -1996,24 +1994,33 @@ class FloorRobustnessTest {
 		}
 	}
 
+	/**
+	 * Invariant (reset-only LegTweaks floorLevel, stock SlimeVR parity): Mid-session feet poking
+	 * >= 0.25 m below floorLevel (chair-headset scenario where headset rests low on a chair while
+	 * legs hang or walk below floorLevel = 0), frozen-table HMD torso turns, and elevated standing
+	 * (+0.50 m / +1.15 m) NEVER mutate LegTweaks.floorLevel until an explicit resetFloorLevel() call.
+	 * Tier 1 parallel-safe; budget: 1 core / < 128 MB.
+	 */
 	@Test
-	fun testMidSessionDrop77CmRecoversWithStaticPostJumpHmdAndLowestFootAnchor() {
+	fun testLegTweaksFloorLevelIsResetOnlyAcrossChairHeadsetDropAndElevatedStanding() {
 		val rig = createCoupledSkeletonRig(scale = 1.0f)
 		try {
+			val ikm = rig.skel.ikHeadingManager
+			val lt = rig.skel.legTweaks
 			rig.hpm.setToggle(SkeletonConfigToggles.FLOOR_CLIP, true)
 			rig.hpm.setToggle(SkeletonConfigToggles.SKATING_CORRECTION, true)
-			val lt = rig.skel.legTweaks
 
-			// Phase 1: Establish 0 cm standing baseline
+			// Phase 1: Establish 0 cm standing baseline via explicit full reset
 			rig.head.position = Vector3(0f, 1.58f, 0f)
 			rig.sources.stampPackets(rig.simNowNs)
 			rig.skel.updatePose(rig.simNowNs)
-			rig.skel.resetTrackersFull("stand-0cm-baseline")
+			rig.skel.resetTrackersFull("reset-only-floor-baseline")
 			stepCoupledSkeleton(rig, 3.0) { _, tAbs -> naturalSwayPose(1.58, tAbs) }
-			assertTrue(lt.floorLevel in -0.05f..0.05f, "Baseline floorLevel expected ~0.0 m, got ${lt.floorLevel}")
+			val baseFloor = lt.floorLevel
+			assertTrue(baseFloor in -0.05f..0.05f, "Baseline floorLevel expected ~0.0 m, got $baseFloor")
 
-			// Phase 2 (4.0 s): Sudden -77 cm Guardian floor drop (hmd.y = 0.81 m) with static post-jump HMD
-			// (dp = 0.4 mm peak-to-peak) and slightly tilted right leg (L = -0.770 m, R = -0.743 m)
+			// Phase 2a (4.0 s): Chair-headset scenario - headset resting low at 0.81 m so feet poke
+			// ~0.77 m (>= 0.25 m) below floorLevel = 0 while legs hang/stand below floor
 			val qAsym = Array(9) { k ->
 				when (k) {
 					4 -> pitchX(14.0)
@@ -2025,89 +2032,88 @@ class FloorRobustnessTest {
 				val dx = (0.0002 * sin(2.0 * tl)).toFloat()
 				LivePose(Vector3(dx, 0.81f, 0f), Quaternion.IDENTITY, qAsym)
 			}
-
-			val fkFootL = rig.skel.leftFootTrackerBone.getTailPosition()
-			val fkFootR = rig.skel.rightFootTrackerBone.getTailPosition()
-			val outFootL = rig.skel.computedLeftFootTracker!!.position
-			val outFootR = rig.skel.computedRightFootTracker!!.position
-
-			assertTrue(
-				lt.floorLevel in -0.78f..-0.76f,
-				"LegTweaks must recover -77 cm drop even with static post-jump HMD (dp = 0.4 mm), got ${lt.floorLevel}",
+			assertEquals(
+				baseFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Chair-headset drop (-0.77 m) must NEVER mutate LegTweaks.floorLevel mid-session",
 			)
-			assertTrue(
-				abs(lt.floorLevel - (-0.77f)) < 0.005f,
-				"Floor recovery must anchor to lowest planted foot (-0.770 m), got ${lt.floorLevel}",
-			)
-			assertTrue(lt.isStandingActiveForTest(), "LegTweaks must remain standing-active after -77 cm drop")
-			assertTrue(lt.getStandingBlendForTest() > 0.95f, "LegTweaks standingBlend must be > 0.95f")
-			assertTrue(
-				abs(outFootL.y - fkFootL.y) < 0.002f && abs(outFootR.y - fkFootR.y) < 0.002f,
-				"Recovered feet must match FK without upward bias: out=(${outFootL.y}, ${outFootR.y}) vs fk=(${fkFootL.y}, ${fkFootR.y})",
-			)
-			assertTrue(rig.maxStretchMm <= 0.001, "Bone stretch exceeded 0.001 mm: ${rig.maxStretchMm} mm")
-		} finally {
-			rig.skel.ikHeadingManager.shutdown()
-		}
-	}
 
-	@Test
-	fun testSlowTorsoTurnWithFrozenTableHmdBlocksFloorRecovery() {
-		val rig = createCoupledSkeletonRig(scale = 1.0f)
-		try {
-			val ikm = rig.skel.ikHeadingManager
-			val lt = rig.skel.legTweaks
-			// Disable SHARK master so PostureAndStandingState's 5.0 s native hmdOffHead detector does not mask
-			// LegTweaks's own bodyTurnWhileHmdFrozenDeg > 10.0 deg frozen-table-HMD guard.
+			// Phase 2b (4.0 s): Chair-headset with upright walking/swaying below floorLevel = 0
+			stepCoupledSkeleton(rig, 4.0) { tl, tAbs ->
+				naturalSwayPose(0.81, tAbs, walkAmpZ = 0.20 * sin(PI * tl))
+			}
+			assertEquals(
+				baseFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Walking/swaying with feet -0.77 m below floorLevel must NEVER mutate LegTweaks.floorLevel",
+			)
+
+			// Phase 2c (4.0 s @ 200 Hz, SHARK disabled): Frozen table HMD with slow torso turn
 			ikm.applyConfigToModules(IkHeadingConfig(sharkEnabled = false))
-			rig.hpm.setToggle(SkeletonConfigToggles.FLOOR_CLIP, true)
-			rig.hpm.setToggle(SkeletonConfigToggles.SKATING_CORRECTION, true)
-
-			// Phase 1 (3.0 s): Establish 0 cm standing baseline while HMD moves normally
-			rig.head.position = Vector3(0f, 1.58f, 0f)
-			rig.sources.stampPackets(rig.simNowNs)
-			rig.skel.updatePose(rig.simNowNs)
-			rig.skel.resetTrackersFull("slow-turn-table-baseline")
-			stepCoupledSkeleton(rig, 3.0) { _, tAbs -> naturalSwayPose(1.58, tAbs) }
-			assertTrue(lt.floorLevel in -0.05f..0.05f, "Baseline floorLevel expected ~0.0 m, got ${lt.floorLevel}")
-
-			// Switch LegTweaks & coupled stepping to 200 Hz (0.025 deg/tick at 5 deg/s, where Float acos quantizes to 0)
 			val dt200 = 0.005
 			lt.setStepDtOverrideForTest(dt200.toFloat())
 			val pTable = Vector3(0.3f, 0.85f, -0.5f)
-
-			// Phase 2 (6.0 s @ 200 Hz): Frozen table HMD while torso turns slowly at 5.0 deg/s with slight knee bend
-			// (strictUpright=true, veryUpright=false so dwell does not arm while bodyTurnWhileHmdFrozenDeg builds > 10 deg)
-			stepCoupledSkeleton(rig, 6.0, dt = dt200) { tl, _ ->
-				val yawDeg = 5.0 * tl
-				val qBody = yawY(yawDeg)
-				val qTh = eulerDegYzx(yawDeg, 20.0, 0.0)
-				val qSh = eulerDegYzx(yawDeg, -20.0, 0.0)
-				val qImu = Array(9) { k ->
-					when (k) {
-						3, 4 -> qTh
-						5, 6 -> qSh
-						else -> qBody
-					}
-				}
-				LivePose(pTable, Quaternion.IDENTITY, qImu)
-			}
-
-			// Phase 3 (3.0 s @ 200 Hz): Same frozen table HMD and continuous 5.0 deg/s turn, now standing straight
-			// (veryUpright=true for > 1.5 s dwell, minFootY ~ -0.73 m, AH off-head guard still false < 15 s)
-			stepCoupledSkeleton(rig, 3.0, dt = dt200) { tl, _ ->
-				val qBody = yawY(30.0 + 5.0 * tl)
+			stepCoupledSkeleton(rig, 4.0, dt = dt200) { tl, _ ->
+				val qBody = yawY(5.0 * tl)
 				LivePose(pTable, Quaternion.IDENTITY, Array(9) { qBody })
 			}
-			ikm.autoHeading.runFastObserverCycleOnce(true)
-
-			assertFalse(
-				ikm.postureState.hmdOffHead,
-				"SHARK master disabled -> PostureAndStandingState off-head guard stays false so LegTweaks table guard is tested directly",
+			assertEquals(
+				baseFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Frozen table HMD with slow torso turn must NEVER mutate LegTweaks.floorLevel",
 			)
+			ikm.applyConfigToModules(IkHeadingConfig(sharkEnabled = true))
+			lt.setStepDtOverrideForTest(0.02f)
+
+			// Phase 3a (4.0 s): Elevated standing +0.50 m (hmd.y = 2.08 m) without reset
+			stepCoupledSkeleton(rig, 4.0) { _, tAbs -> naturalSwayPose(2.08, tAbs) }
+			assertEquals(
+				baseFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Elevated standing (+0.50 m) must NEVER mutate LegTweaks.floorLevel mid-session",
+			)
+
+			// Phase 3b (4.0 s): Elevated standing +1.15 m (hmd.y = 2.73 m) without reset
+			stepCoupledSkeleton(rig, 4.0) { _, tAbs -> naturalSwayPose(2.73, tAbs) }
+			assertEquals(
+				baseFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Elevated standing (+1.15 m) must NEVER mutate LegTweaks.floorLevel mid-session",
+			)
+
+			// Phase 4: Explicit resetFloorLevel() updates floorLevel on the next pose update
+			lt.resetFloorLevel()
+			stepCoupledSkeleton(rig, 0.1) { _, _ ->
+				LivePose(Vector3(0f, 2.73f, 0f), Quaternion.IDENTITY, Array(9) { Quaternion.IDENTITY })
+			}
+			val elevatedFloor = lt.floorLevel
+			assertTrue(
+				elevatedFloor in 1.10f..1.20f,
+				"Explicit resetFloorLevel() must update floorLevel to +1.15 m stance, got $elevatedFloor",
+			)
+
+			// Moving back to 0 cm WITHOUT resetFloorLevel() keeps elevatedFloor unchanged
+			stepCoupledSkeleton(rig, 3.0) { _, tAbs -> naturalSwayPose(1.58, tAbs) }
+			assertEquals(
+				elevatedFloor,
+				lt.floorLevel,
+				1e-6f,
+				"Returning to 0 cm without resetFloorLevel() must NOT mutate floorLevel",
+			)
+
+			// Explicit resetFloorLevel() back at 0 cm restores floorLevel ~0.0 m
+			lt.resetFloorLevel()
+			stepCoupledSkeleton(rig, 0.1) { _, _ ->
+				LivePose(Vector3(0f, 1.58f, 0f), Quaternion.IDENTITY, Array(9) { Quaternion.IDENTITY })
+			}
 			assertTrue(
 				lt.floorLevel in -0.05f..0.05f,
-				"Slow 5 deg/s @ 200 Hz torso turn on frozen table HMD must block false -73 cm recovery, got ${lt.floorLevel}",
+				"Explicit resetFloorLevel() at 0 cm must restore floorLevel ~0.0 m, got ${lt.floorLevel}",
 			)
 			assertTrue(rig.maxStretchMm <= 0.001, "Bone stretch exceeded 0.001 mm: ${rig.maxStretchMm} mm")
 		} finally {

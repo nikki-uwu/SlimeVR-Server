@@ -6,6 +6,7 @@ import dev.slimevr.desktop.platform.windows.WindowsThreadScheduler
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets
 import dev.slimevr.tracking.processor.ik.IkHeadingConfig
+import dev.slimevr.tracking.processor.ik.IkHeadingConfigManager
 import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
@@ -945,6 +946,135 @@ class IkSidebandServerTest {
 			// Method guards (405)
 			assertEquals(405, request(port, "GET", "/api/ik/reset-learned").first)
 			assertEquals(405, request(port, "POST", "/api/ik/support-summary", "{}").first)
+		} finally {
+			srv.stop()
+			mgr.shutdown()
+			skel.ikHeadingManager.shutdown()
+		}
+	}
+
+	/**
+	 * Invariant: customDriverPromptShown defaults false, persists across IkHeadingConfigManager
+	 * reload and resetAllLearnedState(), and customSteamVrDriverActive reflects sending optical
+	 * trackers with opticalOpenVrActive == true.
+	 * Tier 1 parallel-safe; budget: 1 core / < 64 MB.
+	 */
+	@Test
+	fun testCustomDriverPromptDismissStatusDetectionAndPersistence(@TempDir tmpDir: Path) {
+		val head = Tracker(
+			device = null,
+			id = 10,
+			name = "opt-head",
+			trackerPosition = TrackerPosition.HEAD,
+			hasPosition = true,
+			hasRotation = true,
+			isHmd = true,
+		).apply { status = TrackerStatus.OK }
+		val leftHand = Tracker(
+			device = null,
+			id = 11,
+			name = "opt-left-hand",
+			trackerPosition = TrackerPosition.LEFT_HAND,
+			hasPosition = true,
+			hasRotation = true,
+		).apply { status = TrackerStatus.OK }
+		val extraOptical = Tracker(
+			device = null,
+			id = 12,
+			name = "opt-extra-controller",
+			trackerPosition = null,
+			hasPosition = true,
+			hasRotation = true,
+		).apply { status = TrackerStatus.OK }
+
+		val cfgPath = tmpDir.resolve("custom_driver_prompt_cfg.yml")
+		val trackers = listOf(head, leftHand)
+		val hpm = HumanPoseManager(trackers)
+		val skel = HumanSkeleton(hpm, trackers)
+		assertEquals(leftHand, skel.leftHandTracker)
+		val mgr = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+		val srv = IkSidebandServer(managerProvider = { mgr }, taskDispatcher = null, port = 0)
+		assertTrue(srv.start())
+		val port = srv.boundPort
+		try {
+			// 1. Initial GET /api/ik/status reports both flags false
+			val (c0, b0) = request(port, "GET", "/api/ik/status")
+			assertEquals(200, c0)
+			val j0 = mapper.readTree(b0)
+			assertFalse(j0.get("customDriverPromptShown").asBoolean())
+			assertFalse(j0.get("customSteamVrDriverActive").asBoolean())
+
+			// 2. Non-sending tracker with opticalOpenVrActive=true must report false
+			leftHand.status = TrackerStatus.DISCONNECTED
+			leftHand.setOpticalOpenVrActive(true)
+			mgr.forceRefreshSnapshot()
+			val jDisconn = mapper.readTree(request(port, "GET", "/api/ik/status").second)
+			assertFalse(jDisconn.get("customSteamVrDriverActive").asBoolean())
+
+			// 3. Connected/sending tracker with opticalOpenVrActive=true reports true
+			leftHand.status = TrackerStatus.OK
+			mgr.forceRefreshSnapshot()
+			val jHandOn = mapper.readTree(request(port, "GET", "/api/ik/status").second)
+			assertTrue(jHandOn.get("customSteamVrDriverActive").asBoolean())
+
+			// 4. Clearing opticalOpenVrActive returns false; unbound sending optical tracker and head each return true
+			leftHand.setOpticalOpenVrActive(false)
+			mgr.forceRefreshSnapshot()
+			assertFalse(mapper.readTree(request(port, "GET", "/api/ik/status").second).get("customSteamVrDriverActive").asBoolean())
+
+			extraOptical.setOpticalOpenVrActive(true)
+			skel.highRateRecorder.fallbackTrackersOverride = listOf(head, leftHand, extraOptical)
+			mgr.forceRefreshSnapshot()
+			assertTrue(mapper.readTree(request(port, "GET", "/api/ik/status").second).get("customSteamVrDriverActive").asBoolean())
+
+			extraOptical.setOpticalOpenVrActive(false)
+			skel.highRateRecorder.fallbackTrackersOverride = null
+			mgr.forceRefreshSnapshot()
+			assertFalse(mapper.readTree(request(port, "GET", "/api/ik/status").second).get("customSteamVrDriverActive").asBoolean())
+
+			head.setOpticalOpenVrActive(true)
+			mgr.forceRefreshSnapshot()
+			assertTrue(mapper.readTree(request(port, "GET", "/api/ik/status").second).get("customSteamVrDriverActive").asBoolean())
+
+			// 5. Method guard (405) on GET
+			assertEquals(405, request(port, "GET", "/api/ik/custom-driver-prompt-dismiss").first)
+
+			// 6. POST /api/ik/custom-driver-prompt-dismiss updates snapshot and persists to disk
+			val (cDis, disBody) = request(port, "POST", "/api/ik/custom-driver-prompt-dismiss", "{}")
+			assertEquals(200, cDis)
+			val jDis = mapper.readTree(disBody)
+			assertTrue(jDis.get("customDriverPromptShown").asBoolean())
+			assertTrue(jDis.get("customSteamVrDriverActive").asBoolean())
+
+			// Immediate subsequent GET /api/ik/status sees customDriverPromptShown == true
+			val jAfter = mapper.readTree(request(port, "GET", "/api/ik/status").second)
+			assertTrue(jAfter.get("customDriverPromptShown").asBoolean())
+
+			// Empty body POST also succeeds cleanly (idempotent)
+			val (cEmpty, emptyBody) = request(port, "POST", "/api/ik/custom-driver-prompt-dismiss", "")
+			assertEquals(200, cEmpty)
+			assertTrue(mapper.readTree(emptyBody).get("customDriverPromptShown").asBoolean())
+
+			// Deep copy preserves customDriverPromptShown
+			assertTrue(mgr.configManager.config.deepCopy().customDriverPromptShown)
+
+			// Persisted cleanly across IkHeadingConfigManager.load() reload
+			val reloadedCfg = IkHeadingConfigManager(cfgPath).load()
+			assertTrue(reloadedCfg.customDriverPromptShown, "customDriverPromptShown must persist across disk reload")
+
+			// Preserved across resetAllLearnedState() (POST /api/ik/reset-learned)
+			val (cRst, rstBody) = request(port, "POST", "/api/ik/reset-learned", "{}")
+			assertEquals(200, cRst)
+			assertTrue(mapper.readTree(rstBody).get("customDriverPromptShown").asBoolean())
+			assertTrue(IkHeadingConfigManager(cfgPath).load().customDriverPromptShown)
+
+			// Reloading a fresh IkHeadingManager sees customDriverPromptShown == true in its initial snapshot
+			val mgrReloaded = IkHeadingManager(skel, configPath = cfgPath, startBackgroundWorker = false)
+			try {
+				assertTrue(mgrReloaded.latestSnapshot.customDriverPromptShown)
+			} finally {
+				mgrReloaded.shutdown()
+			}
 		} finally {
 			srv.stop()
 			mgr.shutdown()

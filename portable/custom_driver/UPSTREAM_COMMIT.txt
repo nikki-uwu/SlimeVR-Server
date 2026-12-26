@@ -1,0 +1,3 @@
+Upstream repository: https://github.com/SlimeVR/SlimeVR-OpenVR-Driver
+Base commit: dcc0f56bcb2a3196d6f92b1ed1d029faa425b931 (dcc0f56)
+Patch: slimevr_openvr_driver_vel_timestamps.patch

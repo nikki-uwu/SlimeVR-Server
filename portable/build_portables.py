@@ -8,11 +8,13 @@ Packages:
   - Windows (`SlimeVR-SHARK-Windows-Portable.zip`):
     `slimevr.jar`, `resources/app.asar`, `resources/app.asar.unpacked/...`,
     `Start_SlimeVR_Beta.cmd`, `resources/launch_beta.ps1`, `README_FIRST.txt`,
+    `custom_driver/` (optional patched SteamVR driver DLL + SHA-256 + installer/restore scripts + patch),
     `LICENSE-MIT`, `LICENSE-APACHE` (reuses stock SlimeVR's signed Electron + Java 17 read-only)
   - Linux x64 (`SlimeVR-SHARK-Linux-x64-Portable.tar.gz`):
     `slimevr.jar`, `.runtime/` (official SHA-256-verified Electron `linux-x64` runtime +
     `resources/app.asar` + `linux_common.sh`), `Start_SlimeVR_Beta.sh`,
     `Start_Server_Headless.sh`, `69-slimevr-devices.rules`, `README_LINUX.txt`,
+    `custom_driver/` (optional patched SteamVR driver .so when provided + installer/restore scripts + patch),
     `LICENSE-MIT`, `LICENSE-APACHE`
 
 Self-contained inside SlimeVR-Server (standard library only; works on Linux CI and Windows).
@@ -31,6 +33,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -77,14 +80,18 @@ endlocal
 exit /b 0
 """
 
-README_FIRST = """SlimeVR Custom Beta (alpha/v1) - Zero-Trace Portable Edition
-==============================================================
+README_FIRST = """SlimeVR Custom Beta (SHARK alpha/v2) - Zero-Trace Portable Edition
+====================================================================
 1. Close normal SlimeVR completely (check the system tray icon).
 2. Double-click Start_SlimeVR_Beta.cmd (if SmartScreen asks: More info -> Run anyway).
 3. First launch clones your trackers & proportions locally with Filtering = OFF.
 4. Launch SteamVR as normal; your existing SlimeVR driver connects automatically.
 5. When done testing, close SlimeVR and delete this entire folder.
 Your original SlimeVR install and %APPDATA% settings remain 100% untouched.
+Optional custom SteamVR driver: see custom_driver\\README.txt. Close SteamVR and run
+custom_driver\\Install_Custom_Driver.cmd to forward headset/controller velocities for
+cleaner optical timestamps (creates a stock backup automatically; revert anytime with
+custom_driver\\Restore_Original_Driver.cmd).
 Optional recording: click [200Hz] on the Home bar; files save into the "recordings" folder right here so you can zip and send them.
 """
 
@@ -939,8 +946,8 @@ else
 fi
 """
 
-README_LINUX = """SlimeVR Custom Beta (alpha/v1) - Zero-Trace Portable Linux x86_64 Edition
-=============================================================================
+README_LINUX = """SlimeVR Custom Beta (SHARK alpha/v2) - Zero-Trace Portable Linux x86_64 Edition
+===================================================================================
 1. Close any running SlimeVR Server completely.
 2. Ensure Java 17+ is installed (Arch / CachyOS):
      sudo pacman -S jre17-openjdk
@@ -960,6 +967,14 @@ Linux Notes:
   (or $SLIMEVR_SOCKET_DIR -> original $XDG_DATA_HOME/dev.slimevr.SlimeVR, preserved
   automatically under Steam Pressure Vessel).
   Keep XDG_RUNTIME_DIR intact so SteamVR / WiVRn feeder connects automatically.
+- Optional custom SteamVR driver (custom_driver/):
+  Forwards OpenVR headset/controller linear & angular velocities so SHARK can detect
+  true optical update timestamps. Close SteamVR first, then run:
+    ./custom_driver/install_custom_driver.sh
+  A one-time backup of your stock driver_slimevr.so is saved automatically; revert
+  anytime (after closing SteamVR) with:
+    ./custom_driver/restore_original_driver.sh
+  See ./custom_driver/README.txt for details and source patch reference.
 - Wayland / XWayland:
   Defaults to --ozone-platform-hint=auto. If your compositor has frameless or WebGL quirks, run:
     SLIMEVR_OZONE_PLATFORM=x11 ./Start_SlimeVR_Beta.sh
@@ -1089,6 +1104,32 @@ def resolve_asar_bin(server_dir: Path) -> Path:
     raise FileNotFoundError(f"Required asar CLI not found in {bin_dirs[0]} or {bin_dirs[1]}. Run pnpm install first.")
 
 
+def verify_asar_no_native_binaries(asar_path: Path) -> None:
+    """Recursively walk `app.asar` header and assert zero OS-native binaries inside."""
+    data = asar_path.read_bytes()
+    if len(data) < 16:
+        raise RuntimeError(f"Truncated app.asar archive: {asar_path}")
+    _, _, _, json_len = struct.unpack("<IIII", data[:16])
+    header = json.loads(data[16 : 16 + json_len].decode("utf-8"))
+    native_exts = (".dll", ".so", ".node", ".exe", ".dylib")
+    leaks: list[str] = []
+
+    def walk(node: dict, prefix: str) -> None:
+        files = node.get("files")
+        if not isinstance(files, dict):
+            return
+        for name, entry in files.items():
+            rel = f"{prefix}/{name}" if prefix else name
+            if isinstance(entry, dict) and "files" in entry:
+                walk(entry, rel)
+            elif name.lower().endswith(native_exts):
+                leaks.append(rel)
+
+    walk(header, "")
+    if leaks:
+        raise RuntimeError(f"Unexpected native binaries inside app.asar: {leaks}")
+
+
 def build_asar_bundle(server_dir: Path, res_dir: Path) -> None:
     """Pack custom `gui/out`, pure-JS runtime `node_modules`, and `portable.mjs` into `res_dir/app.asar`."""
     gui_dir = server_dir / "gui"
@@ -1124,6 +1165,7 @@ def build_asar_bundle(server_dir: Path, res_dir: Path) -> None:
             [str(asar_bin), "pack", str(tmp_app), str(asar_out), "--unpack", "*.jar"],
             check=True,
         )
+        verify_asar_no_native_binaries(asar_out)
         unpacked_jars = list((res_dir / "app.asar.unpacked").rglob("JavaVersion-*.jar"))
         if not unpacked_jars:
             raise RuntimeError("asar pack failed to unpack JavaVersion-*.jar into app.asar.unpacked")
@@ -1167,6 +1209,56 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def read_sha256_file(path: Path) -> str:
+    for line in path.read_text(encoding="ascii").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        token = stripped.split()[0].lower()
+        if len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
+            raise ValueError(f"Invalid SHA-256 digest in {path}: {token!r}")
+        return token
+    raise ValueError(f"Empty SHA-256 file: {path}")
+
+
+def stage_windows_custom_driver(server_dir: Path, stage_root: Path) -> None:
+    """Stage optional Windows custom SteamVR driver bundle into `stage_root/custom_driver/`."""
+    drv_src = server_dir / "portable" / "custom_driver"
+    win_src = drv_src / "win64"
+    dll_src = win_src / "driver_slimevr.dll"
+    sha_src = win_src / "driver_slimevr.dll.sha256"
+    install_src = win_src / "Install_Custom_Driver.cmd"
+    restore_src = win_src / "Restore_Original_Driver.cmd"
+    readme_src = drv_src / "README.txt"
+    patch_src = drv_src / "slimevr_openvr_driver_vel_timestamps.patch"
+    commit_src = drv_src / "UPSTREAM_COMMIT.txt"
+
+    for req in (dll_src, sha_src, install_src, restore_src, readme_src, patch_src, commit_src):
+        if not req.is_file():
+            raise FileNotFoundError(f"Required custom driver file not found: {req}")
+
+    expected_sha = read_sha256_file(sha_src)
+    actual_sha = sha256_file(dll_src)
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {dll_src}: expected {expected_sha}, got {actual_sha}"
+        )
+
+    dst_dir = stage_root / "custom_driver"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(dll_src, dst_dir / "driver_slimevr.dll")
+    (dst_dir / "driver_slimevr.dll.sha256").write_bytes(
+        encode_lf_ascii(sha_src.read_text(encoding="ascii"))
+    )
+    write_crlf_ascii(dst_dir / "Install_Custom_Driver.cmd", install_src.read_text(encoding="ascii"))
+    write_crlf_ascii(dst_dir / "Restore_Original_Driver.cmd", restore_src.read_text(encoding="ascii"))
+    write_crlf_ascii(dst_dir / "README.txt", readme_src.read_text(encoding="ascii"))
+    write_crlf_ascii(dst_dir / "UPSTREAM_COMMIT.txt", commit_src.read_text(encoding="ascii"))
+    (dst_dir / "slimevr_openvr_driver_vel_timestamps.patch").write_bytes(
+        encode_lf_ascii(patch_src.read_text(encoding="ascii"))
+    )
 
 
 def ensure_electron_linux_zip(version: str, cache_dir: Path) -> Path:
@@ -1251,6 +1343,16 @@ def build_windows_zip(
         write_crlf_ascii(stage_root / "Start_SlimeVR_Beta.cmd", START_CMD)
         write_crlf_ascii(stage_root / "README_FIRST.txt", README_FIRST)
         write_crlf_ascii(res_dir / "launch_beta.ps1", LAUNCH_BETA_PS1)
+        stage_windows_custom_driver(server_dir, stage_root)
+
+        leaked_native: list[str] = []
+        for file_path in sorted(stage_root.rglob("*")):
+            if file_path.is_file() and file_path.suffix.lower() in (".dll", ".so", ".node"):
+                rel_posix = file_path.relative_to(stage_root).as_posix()
+                if rel_posix != "custom_driver/driver_slimevr.dll":
+                    leaked_native.append(rel_posix)
+        if leaked_native:
+            raise RuntimeError(f"Unexpected native binaries outside custom_driver/: {leaked_native}")
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for file_path in sorted(stage_root.rglob("*")):
@@ -1268,11 +1370,39 @@ def build_linux_tarball(
     out_dir: Path,
     tar_name: str,
     cache_dir: Path,
+    linux_driver_so: Path | None = None,
 ) -> Path:
     udev_rules = server_dir / "gui" / "electron" / "resources" / "69-slimevr-devices.rules"
-    for req in (jar_path, udev_rules, *(server_dir / name for name in LICENSE_FILENAMES)):
+    drv_src = server_dir / "portable" / "custom_driver"
+    lin_drv_src = drv_src / "linux64"
+    lin_install_sh = lin_drv_src / "install_custom_driver.sh"
+    lin_restore_sh = lin_drv_src / "restore_original_driver.sh"
+    drv_readme = drv_src / "README.txt"
+    drv_patch = drv_src / "slimevr_openvr_driver_vel_timestamps.patch"
+    drv_commit = drv_src / "UPSTREAM_COMMIT.txt"
+
+    for req in (
+        jar_path,
+        udev_rules,
+        lin_install_sh,
+        lin_restore_sh,
+        drv_readme,
+        drv_patch,
+        drv_commit,
+        *(server_dir / name for name in LICENSE_FILENAMES),
+    ):
         if not req.exists():
             raise FileNotFoundError(f"Required Linux package artifact not found: {req}")
+
+    resolved_so: Path | None = None
+    if linux_driver_so is not None:
+        resolved_so = linux_driver_so.resolve()
+        if not resolved_so.is_file():
+            raise FileNotFoundError(f"Specified --linux-driver-so not found: {resolved_so}")
+    else:
+        default_so = lin_drv_src / "driver_slimevr.so"
+        if default_so.is_file():
+            resolved_so = default_so
 
     electron_ver = resolve_electron_version(server_dir)
     electron_zip = ensure_electron_linux_zip(electron_ver, cache_dir)
@@ -1285,6 +1415,7 @@ def build_linux_tarball(
 
     mtime = int(jar_path.stat().st_mtime)
     seen_dirs: set[str] = set()
+    archived_rel_paths: list[str] = []
 
     def ensure_parent_dirs(tf: tarfile.TarFile, arcname: str) -> None:
         parts = arcname.split("/")[:-1]
@@ -1300,6 +1431,7 @@ def build_linux_tarball(
             arc = f"{root_name}/{rel_path}"
             ensure_parent_dirs(tf, arc)
             add_tar_bytes(tf, arc, data, mode, mtime)
+            archived_rel_paths.append(rel_path)
 
         put_bytes("Start_SlimeVR_Beta.sh", encode_lf_ascii(START_LINUX_SH), 0o755)
         put_bytes("Start_Server_Headless.sh", encode_lf_ascii(START_HEADLESS_SH), 0o755)
@@ -1313,6 +1445,26 @@ def build_linux_tarball(
         )
         put_bytes("slimevr.jar", jar_path.read_bytes(), 0o644)
         put_bytes(".runtime/linux_common.sh", encode_lf_ascii(LINUX_COMMON_SH), 0o644)
+
+        put_bytes("custom_driver/install_custom_driver.sh", encode_lf_ascii(lin_install_sh.read_text(encoding="ascii")), 0o755)
+        put_bytes("custom_driver/restore_original_driver.sh", encode_lf_ascii(lin_restore_sh.read_text(encoding="ascii")), 0o755)
+        put_bytes("custom_driver/README.txt", encode_lf_ascii(drv_readme.read_text(encoding="ascii")), 0o644)
+        put_bytes("custom_driver/slimevr_openvr_driver_vel_timestamps.patch", encode_lf_ascii(drv_patch.read_text(encoding="ascii")), 0o644)
+        put_bytes("custom_driver/UPSTREAM_COMMIT.txt", encode_lf_ascii(drv_commit.read_text(encoding="ascii")), 0o644)
+        if resolved_so is not None:
+            so_bytes = resolved_so.read_bytes()
+            if len(so_bytes) < 4 or so_bytes[:4] != b"\x7fELF":
+                raise RuntimeError(f"Invalid ELF binary for Linux custom driver: {resolved_so}")
+            so_sha = hashlib.sha256(so_bytes).hexdigest().lower()
+            sibling_sha = resolved_so.with_name(resolved_so.name + ".sha256")
+            if sibling_sha.is_file():
+                expected_so_sha = read_sha256_file(sibling_sha)
+                if so_sha != expected_so_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {resolved_so}: expected {expected_so_sha}, got {so_sha}"
+                    )
+            put_bytes("custom_driver/driver_slimevr.so", so_bytes, 0o755)
+            put_bytes("custom_driver/driver_slimevr.so.sha256", f"{so_sha}  driver_slimevr.so\n".encode("ascii"), 0o644)
 
         with zipfile.ZipFile(electron_zip, "r") as ez:
             for info in ez.infolist():
@@ -1334,7 +1486,21 @@ def build_linux_tarball(
         for fpath in sorted(staged_res_dir.rglob("*")):
             if fpath.is_file():
                 rel = fpath.relative_to(staged_res_dir).as_posix()
+                if fpath.suffix.lower() in (".dll", ".so", ".node"):
+                    raise RuntimeError(f"Unexpected native binary in staged resources: {rel}")
                 put_bytes(f".runtime/resources/{rel}", fpath.read_bytes(), 0o644)
+
+    leaked_linux_native = [
+        rel for rel in archived_rel_paths
+        if not rel.startswith(".runtime/")
+        and rel != "custom_driver/driver_slimevr.so"
+        and rel.lower().endswith((".dll", ".so", ".node"))
+    ]
+    if leaked_linux_native:
+        tar_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Unexpected native binaries outside .runtime/ and custom_driver/driver_slimevr.so: {leaked_linux_native}"
+        )
 
     return tar_path
 
@@ -1352,6 +1518,12 @@ def main() -> int:
         type=Path,
         default=None,
         help="Cache directory for official Electron linux-x64 release zip",
+    )
+    parser.add_argument(
+        "--linux-driver-so",
+        type=Path,
+        default=None,
+        help="Optional path to compiled Linux x64 driver_slimevr.so to bundle into custom_driver/",
     )
     parser.add_argument("--win-zip-name", default="SlimeVR-SHARK-Windows-Portable.zip")
     parser.add_argument("--linux-tar-name", default="SlimeVR-SHARK-Linux-x64-Portable.tar.gz")
@@ -1374,7 +1546,13 @@ def main() -> int:
 
         if args.target in ("linux", "all"):
             tar_path = build_linux_tarball(
-                server_dir, jar_path, staged_res_dir, out_dir, args.linux_tar_name, cache_dir
+                server_dir,
+                jar_path,
+                staged_res_dir,
+                out_dir,
+                args.linux_tar_name,
+                cache_dir,
+                linux_driver_so=args.linux_driver_so,
             )
             tar_mib = tar_path.stat().st_size / (1024 * 1024)
             print(f"Linux Portable  : {tar_path} ({tar_mib:.2f} MiB, sha256={sha256_file(tar_path)})")

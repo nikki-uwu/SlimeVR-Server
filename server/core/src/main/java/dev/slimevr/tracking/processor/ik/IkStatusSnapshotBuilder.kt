@@ -134,6 +134,30 @@ internal fun IkHeadingManager.computeFilteringWarning(): Boolean {
 		isTrackerFiltered(skeleton.rightLowerArmTracker)
 }
 
+private fun isActiveOpenVrOptical(tr: Tracker?): Boolean = tr != null && tr.status.sendData && tr.opticalOpenVrActive
+
+internal fun IkHeadingManager.computeCustomSteamVrDriverActive(): Boolean {
+	if (isActiveOpenVrOptical(skeleton.headTracker) ||
+		isActiveOpenVrOptical(skeleton.leftHandTracker) ||
+		isActiveOpenVrOptical(skeleton.rightHandTracker)
+	) {
+		return true
+	}
+	val allTrackers = skeleton.humanPoseManager.server?.allTrackers
+	if (allTrackers != null) {
+		for (i in 0 until allTrackers.size) {
+			if (isActiveOpenVrOptical(allTrackers[i])) return true
+		}
+	}
+	val fallback = skeleton.highRateRecorder.fallbackTrackersOverride
+	if (fallback != null && fallback !== allTrackers) {
+		for (i in 0 until fallback.size) {
+			if (isActiveOpenVrOptical(fallback[i])) return true
+		}
+	}
+	return false
+}
+
 internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot {
 	val cfg = configManager.config
 	val ahSnap = autoHeading.refreshSnapshot()
@@ -264,6 +288,8 @@ internal fun IkHeadingManager.buildSnapshot(): IkHeadingManager.IkStatusSnapshot
 		firstTimeSetup = firstTimeSetup.snapshot(skeleton).copy(savedRecordingPath = setupFile?.path, savedRecordingName = setupFile?.fileName, savedRecordingBytes = setupFile?.bytes ?: 0L, autoStoppedAtLimit = srm.autoStopped),
 		backgroundReference = backgroundReferenceEstimator.getSnapshot(),
 		filteringWarning = computeFilteringWarning(),
+		customDriverPromptShown = cfg.customDriverPromptShown,
+		customSteamVrDriverActive = computeCustomSteamVrDriverActive(),
 	)
 }
 

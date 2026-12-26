@@ -139,6 +139,8 @@ class IkHeadingManager(
 		val firstTimeSetup: FirstTimeSetupView,
 		val backgroundReference: BackgroundReferenceEstimator.BackgroundReferenceSnapshot,
 		val filteringWarning: Boolean,
+		val customDriverPromptShown: Boolean = false,
+		val customSteamVrDriverActive: Boolean = false,
 	)
 
 	internal class CalibRecMeta(
@@ -1759,6 +1761,13 @@ class IkHeadingManager(
 	fun dismissSwapAlert(): IkStatusSnapshot {
 		liveSwapMonitor.dismiss()
 		liveSwapDismissed = true
+		return forceRefreshSnapshot()
+	}
+
+	fun dismissCustomDriverPrompt(): IkStatusSnapshot {
+		updateConfig { cfg ->
+			cfg.customDriverPromptShown = true
+		}
 		return forceRefreshSnapshot()
 	}
 

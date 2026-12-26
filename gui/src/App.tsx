@@ -32,6 +32,7 @@ import { OSCRouterSettings } from './components/settings/pages/OSCRouterSettings
 import { VMCSettings } from './components/settings/pages/VMCSettings';
 import { MountingChoose } from './components/onboarding/pages/mounting/MountingChoose';
 import { VersionUpdateModal } from './components/VersionUpdateModal';
+import { CustomDriverPromptModal } from './components/CustomDriverPromptModal';
 import semver from 'semver';
 import { useBreakpoint } from './hooks/breakpoint';
 import { VRModePage } from './components/vr-mode/VRModePage';
@@ -79,6 +80,7 @@ function Layout() {
     <>
       <SerialDetectionModal />
       <VersionUpdateModal />
+      <CustomDriverPromptModal />
       <UnknownDeviceModal />
       <UdevRulesModal />
       <SentryRoutes>

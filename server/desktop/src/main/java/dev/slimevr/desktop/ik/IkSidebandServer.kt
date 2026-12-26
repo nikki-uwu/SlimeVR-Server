@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - `POST /api/ik/setup`               `{"action":"start"|"stop"|"cancel"|"apply","applyMounting"?:boolean,"applySwaps"?:boolean}`
  *   - `POST /api/ik/alerts/dismiss`      `{"target":"shift"|"swap"|"all"}`
  *   - `POST /api/ik/alerts/fix-swap`     `{}`
+ *   - `POST /api/ik/custom-driver-prompt-dismiss` `{}` (persists `customDriverPromptShown = true`)
  *   - `POST /api/ik/reset-learned`       Reset all SHARK learned state (keeps user toggles & tracker IDs)
  *   - `GET  /api/ik/support-summary`     Sanitized pure-ASCII support summary JSON `{"summary": "..."}`
  * Threading precondition: [taskDispatcher] MUST marshal mutating actions (such as
@@ -111,6 +112,7 @@ class IkSidebandServer @JvmOverloads constructor(
 			srv.createContext("/api/ik/setup") { ex -> handleSetup(ex) }
 			srv.createContext("/api/ik/alerts/dismiss") { ex -> handleAlertsDismiss(ex) }
 			srv.createContext("/api/ik/alerts/fix-swap") { ex -> handleAlertsFixSwap(ex) }
+			srv.createContext("/api/ik/custom-driver-prompt-dismiss") { ex -> handleCustomDriverPromptDismiss(ex) }
 			srv.createContext("/api/ik/reset-learned") { ex -> handleResetLearned(ex) }
 			srv.createContext("/api/ik/support-summary") { ex -> handleSupportSummary(ex) }
 			srv.start()
@@ -528,6 +530,25 @@ class IkSidebandServer @JvmOverloads constructor(
 			readBodyJson(ex)
 			val snap = runOnServerThread {
 				managerProvider().applyLiveSwapFix()
+			}
+			sendJson(ex, 200, snap)
+		} catch (e: Exception) {
+			handleDispatchException(ex, e, fallbackStatus = 400)
+		} finally {
+			safeClose(ex)
+		}
+	}
+
+	private fun handleCustomDriverPromptDismiss(ex: HttpExchange) {
+		try {
+			if (handlePreflight(ex)) return
+			if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+				sendError(ex, 405, "Method Not Allowed")
+				return
+			}
+			readBodyJson(ex)
+			val snap = runOnServerThread {
+				managerProvider().dismissCustomDriverPrompt()
 			}
 			sendJson(ex, 200, snap)
 		} catch (e: Exception) {

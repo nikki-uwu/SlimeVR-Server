@@ -2,7 +2,7 @@ name: SlimeVR SHARK Portable Build
 
 on:
   push:
-    branches: [alpha/v1]
+    branches: [alpha/v2]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -53,22 +53,59 @@ jobs:
           pnpm run lint
           pnpm run build
 
+      - name: Checkout SlimeVR OpenVR Driver (pinned commit)
+        uses: actions/checkout@v6
+        with:
+          repository: SlimeVR/SlimeVR-OpenVR-Driver
+          ref: dcc0f56bcb2a3196d6f92b1ed1d029faa425b931
+          submodules: recursive
+          path: _openvr_driver_src
+
+      - name: Cache OpenVR Driver CPM Sources
+        uses: actions/cache@v5
+        with:
+          path: ~/cpm-cache
+          key: openvr-cpm-dcc0f56bcb2a3196d6f92b1ed1d029faa425b931-${{ hashFiles('_openvr_driver_src/CMakeLists.txt') }}
+          restore-keys: |
+            openvr-cpm-dcc0f56bcb2a3196d6f92b1ed1d029faa425b931-
+            openvr-cpm-
+
+      - name: Build Custom Linux x64 OpenVR Driver
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ninja-build)
+          git -C _openvr_driver_src apply "$PWD/portable/custom_driver/slimevr_openvr_driver_vel_timestamps.patch"
+          cmake -S _openvr_driver_src -B _openvr_driver_src/build -G Ninja \
+            -DCPM_SOURCE_CACHE="$HOME/cpm-cache" \
+            -DSLIMEVR_BUILD_TESTS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build _openvr_driver_src/build --config Release -j"$(nproc)"
+          SO_PATH="_openvr_driver_src/build/driver/slimevr/bin/linux64/driver_slimevr.so"
+          test -s "$SO_PATH"
+          file "$SO_PATH" | grep -q "ELF 64-bit.*x86-64"
+          ls -lh "$SO_PATH"
+          sha256sum "$SO_PATH"
+
       - name: Package Zero-Trace Portables
         run: |
           python3 portable/build_portables.py \
             --target all \
             --jar server/desktop/build/libs/slimevr.jar \
+            --linux-driver-so _openvr_driver_src/build/driver/slimevr/bin/linux64/driver_slimevr.so \
             --out-dir release-out
           ls -lh release-out
 
       - name: Verify Portable Isolation & Contents
         run: |
           python3 - <<'PY'
+          import hashlib
           import json
           import struct
           import tarfile
           import zipfile
           from pathlib import Path
+
+          EXPECTED_WIN_DLL_SHA256 = "46172cdfd817e73ccba91af44f5957a9f7ac71941cc26833de13d5431b3cbc14"
 
           def inspect_asar_bytes(data: bytes) -> dict:
               _, header_pickle_size, _, json_len = struct.unpack("<IIII", data[:16])
@@ -84,6 +121,20 @@ jobs:
               off = base_offset + int(pkg_entry["offset"])
               pkg = json.loads(data[off : off + int(pkg_entry["size"])].decode("utf-8"))
               assert pkg.get("main") == "./out/main/portable.mjs", f"Unexpected main: {pkg.get('main')}"
+
+              asar_native_leaks = []
+              def walk_asar(node: dict, prefix: str) -> None:
+                  files = node.get("files")
+                  if not isinstance(files, dict):
+                      return
+                  for name, entry in files.items():
+                      rel = f"{prefix}/{name}" if prefix else name
+                      if isinstance(entry, dict) and "files" in entry:
+                          walk_asar(entry, rel)
+                      elif name.lower().endswith((".dll", ".so", ".node", ".exe", ".dylib")):
+                          asar_native_leaks.append(rel)
+              walk_asar(header, "")
+              assert not asar_native_leaks, f"Unexpected native binaries inside app.asar: {asar_native_leaks}"
               return pkg
 
           win_zip = Path("release-out/SlimeVR-SHARK-Windows-Portable.zip")
@@ -93,20 +144,86 @@ jobs:
 
           with zipfile.ZipFile(win_zip, "r") as zf:
               names = set(zf.namelist())
-              for req in ("slimevr.jar", "Start_SlimeVR_Beta.cmd", "resources/launch_beta.ps1", "resources/app.asar", "README_FIRST.txt", "LICENSE-MIT", "LICENSE-APACHE"):
+              for req in (
+                  "slimevr.jar",
+                  "Start_SlimeVR_Beta.cmd",
+                  "resources/launch_beta.ps1",
+                  "resources/app.asar",
+                  "README_FIRST.txt",
+                  "LICENSE-MIT",
+                  "LICENSE-APACHE",
+                  "custom_driver/driver_slimevr.dll",
+                  "custom_driver/driver_slimevr.dll.sha256",
+                  "custom_driver/Install_Custom_Driver.cmd",
+                  "custom_driver/Restore_Original_Driver.cmd",
+                  "custom_driver/README.txt",
+                  "custom_driver/slimevr_openvr_driver_vel_timestamps.patch",
+                  "custom_driver/UPSTREAM_COMMIT.txt",
+              ):
                   assert req in names, f"Missing {req} in Windows portable zip"
               inspect_asar_bytes(zf.read("resources/app.asar"))
+              win_dll_sha = hashlib.sha256(zf.read("custom_driver/driver_slimevr.dll")).hexdigest().lower()
+              assert win_dll_sha == EXPECTED_WIN_DLL_SHA256, f"Unexpected Windows custom DLL SHA-256: {win_dll_sha}"
+              win_sha_txt = zf.read("custom_driver/driver_slimevr.dll.sha256").decode("ascii").strip().split()[0].lower()
+              assert win_sha_txt == EXPECTED_WIN_DLL_SHA256, f"Mismatch in driver_slimevr.dll.sha256: {win_sha_txt}"
+              leaked_native = [
+                  n for n in names
+                  if not n.startswith("custom_driver/") and n.lower().endswith((".dll", ".so", ".node"))
+              ]
+              assert not leaked_native, f"Unexpected native binaries outside custom_driver/: {leaked_native}"
 
           with tarfile.open(lin_tar, "r:gz") as tf:
               members = {m.name: m for m in tf.getmembers()}
               root = "SlimeVR-SHARK-Linux-x64-Portable"
-              for req in (f"{root}/slimevr.jar", f"{root}/Start_SlimeVR_Beta.sh", f"{root}/Start_Server_Headless.sh", f"{root}/69-slimevr-devices.rules", f"{root}/README_LINUX.txt", f"{root}/LICENSE-MIT", f"{root}/LICENSE-APACHE", f"{root}/.runtime/slimevr", f"{root}/.runtime/resources/app.asar"):
+              for req in (
+                  f"{root}/slimevr.jar",
+                  f"{root}/Start_SlimeVR_Beta.sh",
+                  f"{root}/Start_Server_Headless.sh",
+                  f"{root}/69-slimevr-devices.rules",
+                  f"{root}/README_LINUX.txt",
+                  f"{root}/LICENSE-MIT",
+                  f"{root}/LICENSE-APACHE",
+                  f"{root}/.runtime/slimevr",
+                  f"{root}/.runtime/resources/app.asar",
+                  f"{root}/custom_driver/driver_slimevr.so",
+                  f"{root}/custom_driver/driver_slimevr.so.sha256",
+                  f"{root}/custom_driver/install_custom_driver.sh",
+                  f"{root}/custom_driver/restore_original_driver.sh",
+                  f"{root}/custom_driver/README.txt",
+                  f"{root}/custom_driver/slimevr_openvr_driver_vel_timestamps.patch",
+                  f"{root}/custom_driver/UPSTREAM_COMMIT.txt",
+              ):
                   assert req in members, f"Missing {req} in Linux portable tar.gz"
               fobj = tf.extractfile(members[f"{root}/.runtime/resources/app.asar"])
               assert fobj is not None
               inspect_asar_bytes(fobj.read())
 
-          print("Verified Windows and Linux zero-trace portable archives (portable.mjs active).")
+              so_f = tf.extractfile(members[f"{root}/custom_driver/driver_slimevr.so"])
+              so_sha_f = tf.extractfile(members[f"{root}/custom_driver/driver_slimevr.so.sha256"])
+              assert so_f is not None and so_sha_f is not None
+              so_bytes = so_f.read()
+              assert len(so_bytes) > 0 and so_bytes[:4] == b"\x7fELF", "Invalid Linux custom driver_slimevr.so"
+              so_sha_actual = hashlib.sha256(so_bytes).hexdigest().lower()
+              so_sha_expected = so_sha_f.read().decode("ascii").strip().split()[0].lower()
+              assert so_sha_actual == so_sha_expected, f"Linux driver_slimevr.so SHA-256 mismatch: {so_sha_actual} != {so_sha_expected}"
+
+              built_so_path = Path("_openvr_driver_src/build/driver/slimevr/bin/linux64/driver_slimevr.so")
+              built_so_sha = hashlib.sha256(built_so_path.read_bytes()).hexdigest().lower()
+              assert so_sha_actual == built_so_sha, f"Packaged driver_slimevr.so SHA-256 ({so_sha_actual}) != built artifact ({built_so_sha})"
+
+              leaked_lin_native = [
+                  m_name for m_name in members
+                  if not m_name.startswith(f"{root}/.runtime/")
+                  and m_name != f"{root}/custom_driver/driver_slimevr.so"
+                  and m_name.lower().endswith((".dll", ".so", ".node"))
+              ]
+              assert not leaked_lin_native, f"Unexpected native binaries outside .runtime/ and custom_driver/driver_slimevr.so: {leaked_lin_native}"
+
+              for sh_rel in ("custom_driver/install_custom_driver.sh", "custom_driver/restore_original_driver.sh"):
+                  mode = members[f"{root}/{sh_rel}"].mode & 0o777
+                  assert mode == 0o755, f"Expected mode 0o755 for {sh_rel}, got {oct(mode)}"
+
+          print("Verified Windows and Linux zero-trace portable archives (portable.mjs + custom_driver active).")
           PY
 
       - name: Upload Portable Artifacts

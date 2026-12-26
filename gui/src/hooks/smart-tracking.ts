@@ -293,6 +293,8 @@ export interface IkStatusSnapshot {
   liveSwap?: LiveSwapView;
   firstTimeSetup?: FirstTimeSetupView;
   filteringWarning?: boolean;
+  customDriverPromptShown?: boolean;
+  customSteamVrDriverActive?: boolean;
   trackerVisuals: TrackerVisualView[];
 }
 
@@ -306,6 +308,16 @@ export type AlertDismissTarget = 'shift' | 'swap' | 'all';
 export const smartTrackingStatusAtom = atom<IkStatusSnapshot | null>(null);
 export const smartTrackingAvailableAtom = atom<boolean>(false);
 export const smartTrackingErrorAtom = atom<string | null>(null);
+
+export const customDriverPromptShownAtom = atom<boolean | null>((get) => {
+  const val = get(smartTrackingStatusAtom)?.customDriverPromptShown;
+  return typeof val === 'boolean' ? val : null;
+});
+
+export const customSteamVrDriverActiveAtom = atom<boolean | null>((get) => {
+  const val = get(smartTrackingStatusAtom)?.customSteamVrDriverActive;
+  return typeof val === 'boolean' ? val : null;
+});
 
 export function fmtNum(value: unknown, digits: number, fallback = '--'): string {
   if (value === null || value === undefined) return fallback;
@@ -552,6 +564,10 @@ async function postSideband(
   }
 }
 
+export async function dismissCustomDriverPrompt(): Promise<IkStatusSnapshot | null> {
+  return postSideband('/api/ik/custom-driver-prompt-dismiss', {});
+}
+
 export async function fetchSupportSummary(): Promise<string> {
   const controller = new AbortController();
   let timedOut = false;
@@ -736,5 +752,6 @@ export function useSmartTracking() {
     setupAction,
     dismissAlert,
     fixLiveSwap,
+    dismissCustomDriverPrompt,
   };
 }

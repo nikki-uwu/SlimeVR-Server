@@ -1,0 +1,69 @@
+diff --git a/src/VRDriver.cpp b/src/VRDriver.cpp
+index e03da2e..7b4352b 100644
+--- a/src/VRDriver.cpp
++++ b/src/VRDriver.cpp
+@@ -2,6 +2,7 @@
+ #include "TrackerRole.hpp"
+ #include "VRPaths_openvr.hpp"
+ #include <TrackerDevice.hpp>
++#include <cmath>
+ #include <google/protobuf/arena.h>
+ #include <simdjson.h>
+ 
+@@ -234,6 +235,8 @@ void SlimeVRDriver::VRDriver::RunPoseRequestThread() {
+ 
+                 vr::HmdQuaternion_t q = GetRotation(pose.mDeviceToAbsoluteTracking);
+                 vr::HmdVector3_t pos = GetPosition(pose.mDeviceToAbsoluteTracking);
++                vr::HmdVector3_t vel = pose.vVelocity;
++                vr::HmdVector3_t ang_vel = pose.vAngularVelocity;
+ 
+                 if (current_universe_.has_value()) {
+                     auto trans = current_universe_.value().second;
+@@ -263,6 +266,16 @@ void SlimeVRDriver::VRDriver::RunPoseRequestThread() {
+ 
+                     pos.v[0] = pos_x;
+                     pos.v[2] = pos_z;
++
++                    auto vel_x = vel.v[0] * tmp_cos + vel.v[2] * tmp_sin;
++                    auto vel_z = vel.v[0] * -tmp_sin + vel.v[2] * tmp_cos;
++                    vel.v[0] = vel_x;
++                    vel.v[2] = vel_z;
++
++                    auto ang_x = ang_vel.v[0] * tmp_cos + ang_vel.v[2] * tmp_sin;
++                    auto ang_z = ang_vel.v[0] * -tmp_sin + ang_vel.v[2] * tmp_cos;
++                    ang_vel.v[0] = ang_x;
++                    ang_vel.v[2] = ang_z;
+                 }
+ 
+                 messages::Position* position = google::protobuf::Arena::Create<messages::Position>(&arena_);
+@@ -276,6 +289,16 @@ void SlimeVRDriver::VRDriver::RunPoseRequestThread() {
+                 position->set_qy((float)q.y);
+                 position->set_qz((float)q.z);
+                 position->set_qw((float)q.w);
++                if (std::isfinite(vel.v[0]) && std::isfinite(vel.v[1]) && std::isfinite(vel.v[2])) {
++                    position->set_vx(vel.v[0]);
++                    position->set_vy(vel.v[1]);
++                    position->set_vz(vel.v[2]);
++                }
++                if (std::isfinite(ang_vel.v[0]) && std::isfinite(ang_vel.v[1]) && std::isfinite(ang_vel.v[2])) {
++                    position->set_wx(ang_vel.v[0]);
++                    position->set_wy(ang_vel.v[1]);
++                    position->set_wz(ang_vel.v[2]);
++                }
+                 bridge_->SendBridgeMessage(*message);
+             } else {
+                 notify_status_changed(
+diff --git a/src/bridge/ProtobufMessages.proto b/src/bridge/ProtobufMessages.proto
+index 30d07d0..3a3b203 100644
+--- a/src/bridge/ProtobufMessages.proto
++++ b/src/bridge/ProtobufMessages.proto
+@@ -77,6 +77,9 @@ message Position {
+     optional float vx = 10; 
+     optional float vy = 11; 
+     optional float vz = 12;
++    optional float wx = 13;
++    optional float wy = 14;
++    optional float wz = 15;
+ }
+ 
+ message UserAction {
