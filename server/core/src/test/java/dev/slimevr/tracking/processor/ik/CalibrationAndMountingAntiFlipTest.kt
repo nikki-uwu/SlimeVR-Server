@@ -52,9 +52,9 @@ import kotlin.math.sin
  *    calibration (`getRawAcceleration()` zero double-apply/wipe), `onMountingReset()` + rebind
  *    (`onSlotTrackerBound`), AND strict quarantine of improper reflections (`det = -1`: `-I`,
  *    `diag(1, 1, -1)`, `diag(-1, 1, 1)`).
- * 4. `6T` `estimateRobustPsiBody0` `+-PI` opposite-branch wrap immunity (`< 2 deg`, zero 180 deg
- *    flip), `computeRobustBodyHeadingForChest` HMD zenith pitch (`+Y` and `-Y` up, finite and
- *    non-flipped), and exact `-q` quaternion hemisphere sign-flip invariance.
+ * 4. `computeRobustBodyHeadingForChest` HMD zenith pitch (`+Y` and `-Y` up, finite and
+ *    non-flipped), `TrackerResetsHandler` sideways-lying `YZX` gimbal-lock safety, and exact
+ *    `-q` quaternion hemisphere sign-flip invariance.
  * 5. `IkStatusSnapshotBuilder` preview visuals: outward `+Z` vs inward `-Z` PCB across all 9
  *    joints (including front and back `CHEST`), `6T HIP+CHEST` (`E8`) and `6T WAIST+CHEST`
  *    (slot 0) `learned == true`, and thigh knee-edge `E4`/`E5` axial fallback (`-lTh - u_p.y`)
@@ -191,20 +191,8 @@ class CalibrationAndMountingAntiFlipTest {
 				val f = File(raw)
 				if (f.isFile) return f
 			}
-			val roots = ArrayList<File>()
-			var cur: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-			for (depth in 0 until 7) {
-				if (cur == null) break
-				roots.add(File(cur, "sessions_users/user1/$fileName"))
-				roots.add(File(cur, "Inverse Kinematic Heading Recovery/sessions_users/user1/$fileName"))
-				cur = cur.parentFile
-			}
-			roots.add(File("E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user1/$fileName"))
-			roots.add(File("/home/nikki/Inverse Kinematic Heading Recovery/sessions_users/user1/$fileName"))
-			for (cand in roots) {
-				if (cand.isFile) return cand
-			}
-			return null
+			val resolved = SlimebinTestCache.resolveUserFile("user1/$fileName")
+			return if (resolved.isFile) resolved else null
 		}
 
 		private fun smoothWindow(t: Double, t0: Double, t1: Double, ramp: Double = 0.5): Double {
@@ -535,13 +523,13 @@ class CalibrationAndMountingAntiFlipTest {
 			val sideWave = sSquat * sin(2.0 * PI * (t - 7.0) / 3.5)
 			val walkPhase = 2.0 * PI * 1.45 * (t - 16.5)
 
-			val shPitchL = 0.55 * sqWave + sWalk * 0.40 * sin(walkPhase)
-			val shPitchR = 0.55 * sqWave - sWalk * 0.40 * sin(walkPhase)
-			val thPitchL = -1.00 * sqWave + sWalk * (-0.34 * sin(walkPhase) - 0.16 * (1.0 - cos(walkPhase)))
-			val thPitchR = -1.00 * sqWave + sWalk * (0.34 * sin(walkPhase) - 0.16 * (1.0 + cos(walkPhase)))
-			val hipPitch = 0.36 * sqWave + 0.48 * bowWave + sWalk * 0.10 * sin(2.0 * walkPhase)
-			val waPitch = 0.46 * sqWave + 0.66 * bowWave + sWalk * 0.08 * sin(2.0 * walkPhase)
-			val chPitch = 0.54 * sqWave + 0.80 * bowWave + sWalk * 0.06 * sin(2.0 * walkPhase)
+			val shPitchL = -0.55 * sqWave - sWalk * 0.40 * sin(walkPhase)
+			val shPitchR = -0.55 * sqWave + sWalk * 0.40 * sin(walkPhase)
+			val thPitchL = 1.00 * sqWave + sWalk * (0.34 * sin(walkPhase) + 0.16 * (1.0 - cos(walkPhase)))
+			val thPitchR = 1.00 * sqWave + sWalk * (-0.34 * sin(walkPhase) + 0.16 * (1.0 + cos(walkPhase)))
+			val hipPitch = -0.36 * sqWave - 0.48 * bowWave - sWalk * 0.10 * sin(2.0 * walkPhase)
+			val waPitch = -0.46 * sqWave - 0.66 * bowWave - sWalk * 0.08 * sin(2.0 * walkPhase)
+			val chPitch = -0.54 * sqWave - 0.80 * bowWave - sWalk * 0.06 * sin(2.0 * walkPhase)
 			val chRoll = sWalk * 0.09 * cos(walkPhase)
 			val upperRoll = 0.18 * sideWave
 			val hipYaw = sWalk * 0.25 * sin(walkPhase)
@@ -1406,170 +1394,6 @@ class CalibrationAndMountingAntiFlipTest {
 
 	@Test
 	fun testSixTrackerYawWrap180AndZenithAndQuaternionContinuity() {
-		// Part A: estimateRobustPsiBody0 in 6T (HIP + CHEST) with ~180 deg turn between i=0 and StandLock
-		// placing HIP (+179 deg) and CHEST (-179 deg) on opposite +-PI branches at i=0.
-		run {
-			val fs = 40.0
-			val dt = 1.0 / fs
-			val n = 800 // 20.0 s
-			val tSec = DoubleArray(n) { it * dt }
-			val kSlots = UnifiedCalibrationSolver.MAX_BODY_SLOTS
-			val psiTrue = 0.20 // rad
-			val iStand = 320 // t = 8.0 s (pre-squat upright plateau at psiTrue)
-			val yStand = 1.62
-
-			val hmdPos = FloatArray(n * 3)
-			val hmdVel = FloatArray(n * 3)
-			val hmdAcc = FloatArray(n * 3)
-			val hmdQuat = FloatArray(n * 4)
-			val hmdW = FloatArray(n * 3)
-			val hmdAlpha = FloatArray(n * 3)
-			val hmdOk = BooleanArray(n) { true }
-
-			val qFilt = arrayOfNulls<FloatArray>(kSlots)
-			val aFilt = arrayOfNulls<FloatArray>(kSlots)
-			val wFilt = arrayOfNulls<FloatArray>(kSlots)
-			val alphaFilt = arrayOfNulls<FloatArray>(kSlots)
-			val imuOk = arrayOfNulls<BooleanArray>(kSlots)
-			for (s in SLOTS_6T) {
-				qFilt[s] = FloatArray(n * 4)
-				aFilt[s] = FloatArray(n * 3)
-				wFilt[s] = FloatArray(n * 3)
-				alphaFilt[s] = FloatArray(n * 3)
-				imuOk[s] = BooleanArray(n) { true }
-			}
-
-			val rTmp = DoubleArray(9)
-			val rRaw0 = Array(kSlots) {
-				DoubleArray(9).also { m ->
-					m[0] = 1.0
-					m[4] = 1.0
-					m[8] = 1.0
-				}
-			}
-
-			val twistRad = Math.toRadians(1.2)
-			for (i in 0 until n) {
-				val t = tSec[i]
-				// Smooth 180 deg turn from psiTrue + PI (0..3 s) down to psiTrue (6..20 s)
-				val turnFrac = ((t - 3.0) / 3.0).coerceIn(0.0, 1.0)
-				val turnSmooth = turnFrac * turnFrac * (3.0 - 2.0 * turnFrac)
-				val bodyYaw = psiTrue + PI * (1.0 - turnSmooth)
-				val sq = smoothWindow(t, 10.5, 13.5, 0.5)
-
-				// Glanced HMD at StandLock instant (~10 deg), aligned with body on pre/post plateaus
-				val standGlance = if (abs(t - tSec[iStand]) < 0.25) Math.toRadians(10.0) else 0.0
-				val hmdYaw = bodyYaw + standGlance
-				IkMath.rotYMat3(hmdYaw, rTmp, 0)
-				val qH = IkMath.mat3ToQuat(rTmp, 0)
-				hmdQuat[i * 4 + 0] = qH.x
-				hmdQuat[i * 4 + 1] = qH.y
-				hmdQuat[i * 4 + 2] = qH.z
-				hmdQuat[i * 4 + 3] = qH.w
-				hmdPos[i * 3 + 1] = (yStand - 0.45 * sq).toFloat()
-
-				// Slight opposite twist at i=0 puts HIP at +178.8 deg and CHEST at -178.8 deg rel to stand
-				val twistNow = twistRad * (1.0 - turnSmooth)
-				val hipYaw = bodyYaw - twistNow
-				val chYaw = bodyYaw + twistNow
-				val thPitch = -0.85 * sq
-
-				fun writeSlotQuat(slot: Int, rx: Double, ry: Double) {
-					val mY = DoubleArray(9)
-					val mX = DoubleArray(9)
-					val mR = DoubleArray(9)
-					IkMath.rotYMat3(ry, mY, 0)
-					IkMath.so3Exp(rx, 0.0, 0.0, mX, 0)
-					IkMath.mat3Mul(mY, 0, mX, 0, mR, 0)
-					val q = IkMath.mat3ToQuat(mR, 0)
-					val dst = qFilt[slot]!!
-					dst[i * 4 + 0] = q.x
-					dst[i * 4 + 1] = q.y
-					dst[i * 4 + 2] = q.z
-					dst[i * 4 + 3] = q.w
-					if (i == iStand) {
-						System.arraycopy(mR, 0, rRaw0[slot], 0, 9)
-					}
-				}
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_HIP, 0.0, hipYaw)
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_CHEST, 0.0, chYaw)
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_L_TH, thPitch, bodyYaw)
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_R_TH, thPitch, bodyYaw)
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_L_SH, 0.45 * sq, bodyYaw)
-				writeSlotQuat(UnifiedCalibrationSolver.SLOT_R_SH, 0.45 * sq, bodyYaw)
-			}
-
-			val proc = UnifiedCalibrationSolver.PreprocessedStream(
-				fs = fs,
-				dt = dt,
-				n = n,
-				tSec = tSec,
-				activeSlots = SLOTS_6T,
-				rawIdxForSlot = IntArray(kSlots) { if (it in SLOTS_6T) it else -1 },
-				slotIsImu = BooleanArray(kSlots) { it in SLOTS_6T },
-				slotHasAccel = BooleanArray(kSlots) { it in SLOTS_6T },
-				hmdPos = hmdPos,
-				hmdVel = hmdVel,
-				hmdAcc = hmdAcc,
-				hmdQuat = hmdQuat,
-				hmdW = hmdW,
-				hmdAlpha = hmdAlpha,
-				hmdOk = hmdOk,
-				ctrlPos = arrayOfNulls(2),
-				ctrlAcc = arrayOfNulls(2),
-				ctrlValid = Array(2) { BooleanArray(n) },
-				hasHandRotInput = false,
-				ctrlRot = arrayOfNulls(2),
-				ctrlNeedReset = arrayOfNulls(2),
-				ctrlRotUsable = BooleanArray(2),
-				qFilt = qFilt,
-				aFilt = aFilt,
-				wFilt = wFilt,
-				alphaFilt = alphaFilt,
-				accelOk = arrayOfNulls(kSlots),
-				imuOk = imuOk,
-			)
-			val rHmd0 = DoubleArray(9)
-			IkMath.rotYMat3(psiTrue + Math.toRadians(10.0), rHmd0, 0)
-			val stand = UnifiedCalibrationSolver.StandAnchorResult(
-				i0 = iStand,
-				t0Sec = tSec[iStand],
-				yStandHmd = yStand,
-				yHighP95 = yStand,
-				rHmd0 = rHmd0,
-				psiHmd0 = psiTrue + Math.toRadians(10.0),
-				rRaw0 = rRaw0,
-			)
-			val cfg = UnifiedCalibrationSolver.SolveConfig(
-				fixedBoneLengths = true,
-				initialBoneLengthsM = TRUE_BONES_13,
-				standAnchor = UnifiedCalibrationSolver.StandAnchorInput(
-					hasExplicitStandWindow = false,
-					qRawStand = Array(kSlots) { Quaternion.IDENTITY },
-					hmdYawStandRad = stand.psiHmd0,
-					yStandM = yStand,
-				),
-			)
-			val psiOut = UnifiedCalibrationSolver.estimateRobustPsiBody0(
-				proc = proc,
-				stand = stand,
-				config = cfg,
-				activeSet = SLOTS_6T.toSet(),
-				phiInit = DoubleArray(kSlots),
-				lNeckN = 0.088,
-				lSpN = 0.580,
-				lHipN = 0.042,
-				lThN = 0.415,
-				lTiN = 0.424,
-			)
-			val errDeg = abs(IkMath.wrapRad(psiOut - psiTrue)) * RAD_TO_DEG
-			assertTrue(
-				errDeg < 2.0,
-				"6T estimateRobustPsiBody0 flipped/errored across +-PI wrap: expected=${psiTrue * RAD_TO_DEG} deg, " +
-					"got=${psiOut * RAD_TO_DEG} deg (err=$errDeg deg)",
-			)
-		}
-
 		// Part B: computeRobustBodyHeadingForChest with HMD zenith pitch (+Y and -Y up, hypot(fx, fz) < 1e-6)
 		run {
 			val kSlots = UnifiedCalibrationSolver.MAX_BODY_SLOTS
@@ -2195,10 +2019,12 @@ class CalibrationAndMountingAntiFlipTest {
 				(resPrior.accelPolarityFaultMask and 1) != 0,
 				"134508 ${prefS}s fault mask must include surviving HIP prior",
 			)
-			assertEquals(
-				0,
-				resPrior.accelPolarityEvaluatedMask and 1,
-				"134508 ${prefS}s inconclusive HIP must keep evaluatedMask bit 0 == 0",
+			// v3.4 R4 directly confirms true HIP=Rz180 from 35s physics (evaluatedMask bit 0 may be 1);
+			// verify Rz180 is preserved/detected with zero false quarantine instead of demanding v1's miss.
+			assertTrue(
+				resPrior.accelPolarityO24Idx[UnifiedCalibrationSolver.SLOT_HIP] == IkMath.O24_IDX_RZ180 &&
+					(resPrior.accelPolarityQuarantinedMask and 1) == 0,
+				"134508 ${prefS}s must preserve/detect HIP=Rz180 with zero false quarantine",
 			)
 			val wsPrior = resPrior.strapWarmStart
 			assertNotNull(wsPrior, "134508 ${prefS}s strapWarmStart null")

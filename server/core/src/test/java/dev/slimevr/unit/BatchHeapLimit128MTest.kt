@@ -248,7 +248,7 @@ object BatchHeapLimit128MChildRunner {
 		private val mountTilts = doubleArrayOf(5.0, -7.0, 8.0, -6.0, 7.0, -5.0, 6.0, -9.0, 7.0, 12.0, -11.0)
 		private val mMount = Array(11) { k -> eulerDegYzx(mountYaws[k], mountTilts[k], -0.4 * mountTilts[k]) }
 		private val qPsi = Array(11) { k -> eulerDegYzx(k * 33.0 - 110.0, 0.0, 0.0) }
-		private val hAnk = (0.025 * (TRUE_EYE_CM / 100.0)).coerceIn(0.032, 0.048)
+		private val hAnk = 0.125 * TRUE_SN
 		private val lShRot = TRUE_SN - hAnk
 
 		private val rHTmp = DoubleArray(9)
@@ -278,6 +278,31 @@ object BatchHeapLimit128MChildRunner {
 
 		private fun rotV(q: Quaternion, x: Double, y: Double, z: Double): Vector3 = q.sandwich(Vector3(x.toFloat(), y.toFloat(), z.toFloat()))
 
+		// L5.7: Realistic deterministic MEMS/optical micro-noise (~0.056 deg / ~0.15 mm / ~0.008 m/s^2,
+		// < 0.9 deg/s peak) applied strictly to sensor outputs so quiet stands, head turns, and straight-shin
+		// bends stay live under Python v3.4 R2A/R2B freeze guards (FREEZE_MIN_S = 0.15 s + dedupStrictTime*)
+		// without amplifying finite-difference accelerations.
+		private fun microNoiseQuat(t: Double, seed: Int): Quaternion {
+			val ph = seed.toDouble()
+			return eulerDegYzx(
+				0.030 * sin(2.0 * PI * 1.7 * t + ph * 0.73),
+				0.035 * sin(2.0 * PI * 2.3 * t + ph * 1.17),
+				0.035 * cos(2.0 * PI * 2.9 * t + ph * 1.61),
+			)
+		}
+
+		private fun microNoisePos(t: Double, seed: Int): Vector3 = Vector3(
+			(0.00015 * sin(2.0 * PI * 3.1 * t + seed * 0.53)).toFloat(),
+			(0.00012 * cos(2.0 * PI * 2.7 * t + seed * 0.97)).toFloat(),
+			(0.00015 * cos(2.0 * PI * 3.7 * t + seed * 1.41)).toFloat(),
+		)
+
+		private fun microNoiseAcc(t: Double, seed: Int): Vector3 = Vector3(
+			(0.008 * sin(2.0 * PI * 4.1 * t + seed * 0.67)).toFloat(),
+			(0.008 * cos(2.0 * PI * 3.7 * t + seed * 1.13)).toFloat(),
+			(0.008 * sin(2.0 * PI * 4.7 * t + seed * 1.79)).toFloat(),
+		)
+
 		private fun evalPoseAt(
 			tIn: Double,
 			outPImu: DoubleArray,
@@ -289,8 +314,9 @@ object BatchHeapLimit128MChildRunner {
 			var hYawRel = 0.0
 			var hPitch = 0.0
 			var bodyYaw = 0.0
-			var walkX = 0.0
-			var walkZ = 0.0
+			var hiYaw = 0.0
+			var waYaw = 0.0
+			var chYaw = 0.0
 			var chP = 0.0
 			var waP = 0.0
 			var hiP = 0.0
@@ -303,8 +329,6 @@ object BatchHeapLimit128MChildRunner {
 			var shRP = 0.0
 			var ftLP = 0.0
 			var ftRP = 0.0
-			var thRollL = 0.0
-			var thRollR = 0.0
 			var luaYaw = 0.0
 			var luaPitch = 0.0
 			var luaRoll = -6.0
@@ -313,6 +337,7 @@ object BatchHeapLimit128MChildRunner {
 			var ruaPitch = 0.0
 			var ruaRoll = 6.0
 			var elbR = 15.0
+			var anchorRight = false
 
 			when {
 				t < 3.5 -> {
@@ -370,48 +395,171 @@ object BatchHeapLimit128MChildRunner {
 				}
 
 				else -> {
-					// Turning figure-8 walk + active upper-body / arm excitation (for Mermaid + L/R Auto-ID + zpSVF4)
-					val wT = t - 46.0
-					bodyYaw = 110.0 * sin(0.85 * wT) + 45.0 * sin(1.65 * wT + 0.3)
-					walkX = 0.35 * sin(1.6 * wT)
-					walkZ = 0.30 * cos(1.3 * wT) - 0.30
-					val stepPh = 4.2 * wT
-					val bendW = max(0.0, sin(1.4 * wT - 0.2))
-					chP = -24.0 * bendW - 6.0 * (0.5 - 0.5 * cos(stepPh))
-					waP = -16.0 * bendW
-					hiP = -10.0 * bendW + 4.0 * sin(stepPh)
-					chR = 6.0 * sin(2.0 * wT)
-					waR = 4.0 * sin(2.0 * wT)
-					hiR = -3.0 * sin(2.0 * wT)
-					thLP = 34.0 * bendW + 28.0 * max(-0.3, sin(stepPh))
-					thRP = 34.0 * bendW + 28.0 * max(-0.3, -sin(stepPh))
-					thRollL = -5.0
-					thRollR = 5.0
-					shLP = -22.0 * bendW - 32.0 * max(0.0, sin(stepPh + 0.5))
-					shRP = -22.0 * bendW - 32.0 * max(0.0, -sin(stepPh + 0.5))
-					ftLP = 20.0 * sin(stepPh - 0.5)
-					ftRP = -20.0 * sin(stepPh - 0.5)
-					hYawRel = 22.0 * sin(2.1 * wT)
-					hPitch = 12.0 * sin(2.6 * wT)
-					luaPitch = 42.0 * sin(2.1 * wT)
-					luaRoll = -42.0 * (0.5 + 0.5 * sin(1.5 * wT))
-					luaYaw = 18.0 * sin(1.8 * wT)
-					elbL = 75.0 * (0.5 - 0.5 * cos(2.4 * wT))
-					ruaPitch = 42.0 * cos(2.0 * wT)
-					ruaRoll = 42.0 * (0.5 + 0.5 * cos(1.4 * wT))
-					ruaYaw = -18.0 * cos(1.7 * wT)
-					elbR = 75.0 * (0.5 - 0.5 * sin(2.3 * wT))
+					// L5.7: Physically grounded 32 s repeating cycle (replaces legacy unphysical skating
+					// walk that slid pAnkL horizontally at fixed y = hAnk while driving pAnkR 28 cm below
+					// the floor and collapsing eyeHeight from 172 cm to 158 cm). Every sub-phase keeps the
+					// stance foot genuinely planted at y = 0 (never underground, zero horizontal skating)
+					// while driving brisk 0.55..0.85 Hz independent lumbar/thoracic yaw twists, flexion,
+					// lateral side-bends (omega_dot ~ w^2 * A for strong WAIST<->HIP margin and lrSnr),
+					// alternating single-leg knee lifts, foot pitch (11T accel > 0.25), deep squats, and
+					// asymmetric 3-DOF bent-elbow arms across 90s/120s/300s captures.
+					val cyc = (t - 46.0) % 32.0
+					when {
+						cyc < 8.0 -> {
+							// Sub-phase 1: bilateral planted brisk torso yaw twists + independent 0.60..0.85 Hz
+							// lumbar/thoracic twist, flexion, and lateral side-bends + arms (hiR = 0 keeps floor exact)
+							val u = cyc / 8.0
+							val s = sin(PI * u)
+							val env = s * s
+							val lumTw = 26.0 * env * sin(2.0 * PI * 0.65 * cyc + 0.7)
+							val thoTw = 28.0 * env * cos(2.0 * PI * 0.75 * cyc)
+							val lumFlx = 22.0 * env * sin(2.0 * PI * 0.60 * cyc)
+							val thoFlx = 24.0 * env * cos(2.0 * PI * 0.80 * cyc + 0.5)
+							val lumR = 24.0 * env * cos(2.0 * PI * 0.65 * cyc)
+							val thoR = 24.0 * env * sin(2.0 * PI * 0.80 * cyc)
+							bodyYaw = 40.0 * env * sin(2.0 * PI * 0.55 * cyc)
+							hiYaw = -12.0 * env * sin(2.0 * PI * 0.70 * cyc + 0.3)
+							waYaw = 0.5 * hiYaw + lumTw
+							chYaw = waYaw + thoTw
+							hiP = -14.0 * env + 10.0 * env * sin(2.0 * PI * 0.85 * cyc + 0.9)
+							waP = -24.0 * env + lumFlx
+							chP = -34.0 * env + 0.5 * lumFlx + thoFlx
+							hiR = 0.0
+							waR = lumR
+							chR = 0.6 * lumR + thoR
+							thLP = 32.0 * env
+							thRP = 32.0 * env
+							shLP = -20.0 * env
+							shRP = -20.0 * env
+							hYawRel = -0.35 * chYaw + 18.0 * env * sin(2.0 * PI * 0.55 * cyc)
+							hPitch = 10.0 * env * sin(2.0 * PI * 0.60 * cyc)
+							luaPitch = 45.0 * env * sin(2.0 * PI * 0.65 * cyc)
+							luaRoll = -55.0 * env
+							luaYaw = 22.0 * env * sin(2.0 * PI * 0.70 * cyc)
+							elbL = 100.0 * env * (0.5 - 0.5 * cos(2.0 * PI * 0.60 * cyc))
+							ruaPitch = 45.0 * env * cos(2.0 * PI * 0.65 * cyc)
+							ruaRoll = 55.0 * env
+							ruaYaw = -22.0 * env * cos(2.0 * PI * 0.70 * cyc)
+							elbR = 100.0 * env * (0.5 - 0.5 * cos(2.0 * PI * 0.60 * cyc + 1.2))
+						}
+
+						cyc < 16.0 -> {
+							// Sub-phase 2: left foot planted motionless at y = 0, right leg high-knee lifts (+46 cm)
+							val u = (cyc - 8.0) / 8.0
+							val s2 = sin(2.0 * PI * u)
+							val lift = s2 * s2
+							val lumTw = 24.0 * lift * sin(2.0 * PI * 0.65 * cyc)
+							val thoTw = 26.0 * lift * cos(2.0 * PI * 0.75 * cyc)
+							val lumFlx = 20.0 * lift * sin(2.0 * PI * 0.60 * cyc)
+							val thoFlx = 22.0 * lift * cos(2.0 * PI * 0.80 * cyc)
+							val lumR = 22.0 * lift * sin(2.0 * PI * 0.70 * cyc)
+							val thoR = 24.0 * lift * cos(2.0 * PI * 0.85 * cyc)
+							thLP = 6.0 * lift
+							shLP = -3.0 * lift
+							thRP = 58.0 * lift
+							shRP = -64.0 * lift
+							ftRP = 28.0 * lift
+							hiYaw = -10.0 * lift * cos(2.0 * PI * 0.55 * cyc)
+							waYaw = 0.5 * hiYaw + lumTw
+							chYaw = waYaw + thoTw
+							hiP = -6.0 * lift + 10.0 * lift * cos(2.0 * PI * 0.70 * cyc)
+							waP = -12.0 * lift + lumFlx
+							chP = -18.0 * lift + 0.6 * lumFlx + thoFlx
+							hiR = 8.0 * lift * cos(2.0 * PI * 0.55 * cyc)
+							waR = 0.5 * hiR + lumR
+							chR = 0.6 * waR + thoR
+							hYawRel = -0.35 * chYaw
+							luaPitch = 48.0 * lift
+							luaRoll = -45.0 * lift
+							elbL = 85.0 * lift
+							ruaPitch = -22.0 * lift
+							ruaRoll = 25.0 * lift
+							elbR = 45.0 * lift
+						}
+
+						cyc < 24.0 -> {
+							// Sub-phase 3: right foot planted motionless at y = 0, left leg high-knee lifts (+46 cm)
+							anchorRight = true
+							val u = (cyc - 16.0) / 8.0
+							val s2 = sin(2.0 * PI * u)
+							val lift = s2 * s2
+							val lumTw = -24.0 * lift * sin(2.0 * PI * 0.65 * cyc)
+							val thoTw = -26.0 * lift * cos(2.0 * PI * 0.75 * cyc)
+							val lumFlx = -20.0 * lift * sin(2.0 * PI * 0.60 * cyc)
+							val thoFlx = -22.0 * lift * cos(2.0 * PI * 0.80 * cyc)
+							val lumR = -22.0 * lift * sin(2.0 * PI * 0.70 * cyc)
+							val thoR = -24.0 * lift * cos(2.0 * PI * 0.85 * cyc)
+							thRP = 6.0 * lift
+							shRP = -3.0 * lift
+							thLP = 58.0 * lift
+							shLP = -64.0 * lift
+							ftLP = 28.0 * lift
+							hiYaw = 10.0 * lift * cos(2.0 * PI * 0.55 * cyc)
+							waYaw = 0.5 * hiYaw + lumTw
+							chYaw = waYaw + thoTw
+							hiP = -6.0 * lift - 10.0 * lift * cos(2.0 * PI * 0.70 * cyc)
+							waP = -12.0 * lift + lumFlx
+							chP = -18.0 * lift + 0.6 * lumFlx + thoFlx
+							hiR = -8.0 * lift * cos(2.0 * PI * 0.55 * cyc)
+							waR = 0.5 * hiR + lumR
+							chR = 0.6 * waR + thoR
+							hYawRel = -0.35 * chYaw
+							ruaPitch = 48.0 * lift
+							ruaRoll = 45.0 * lift
+							elbR = 85.0 * lift
+							luaPitch = -22.0 * lift
+							luaRoll = -25.0 * lift
+							elbL = 45.0 * lift
+						}
+
+						else -> {
+							// Sub-phase 4: bilateral planted deep squat + forward bend + brisk independent 0.55..0.85 Hz
+							// lumbar/thoracic yaw/flexion/side-bend + arms (hiR = 0 keeps floor closure exact)
+							val u = (cyc - 24.0) / 8.0
+							val s = sin(PI * u)
+							val env = s * s
+							val lumTw = -26.0 * env * sin(2.0 * PI * 0.65 * cyc)
+							val thoTw = 28.0 * env * cos(2.0 * PI * 0.75 * cyc)
+							val lumFlx = 18.0 * env * sin(2.0 * PI * 0.60 * cyc)
+							val thoFlx = -20.0 * env * cos(2.0 * PI * 0.80 * cyc)
+							val lumR = -24.0 * env * cos(2.0 * PI * 0.65 * cyc)
+							val thoR = -24.0 * env * sin(2.0 * PI * 0.80 * cyc)
+							bodyYaw = -32.0 * env * sin(2.0 * PI * 0.55 * cyc)
+							hiYaw = 12.0 * env * sin(2.0 * PI * 0.70 * cyc + 0.4)
+							waYaw = 0.5 * hiYaw + lumTw
+							chYaw = waYaw + thoTw
+							hiP = -24.0 * env + 10.0 * env * sin(2.0 * PI * 0.85 * cyc)
+							waP = -36.0 * env + lumFlx
+							chP = -46.0 * env + 0.5 * lumFlx + thoFlx
+							hiR = 0.0
+							waR = lumR
+							chR = 0.6 * lumR + thoR
+							thLP = 52.0 * env
+							thRP = 52.0 * env
+							shLP = -26.0 * env
+							shRP = -26.0 * env
+							hYawRel = -0.35 * chYaw
+							luaPitch = 38.0 * env * sin(2.0 * PI * 0.65 * cyc)
+							luaRoll = -50.0 * env
+							luaYaw = 22.0 * env * sin(2.0 * PI * 0.70 * cyc)
+							elbL = 95.0 * env
+							ruaPitch = -38.0 * env * sin(2.0 * PI * 0.65 * cyc)
+							ruaRoll = 50.0 * env
+							ruaYaw = -22.0 * env * sin(2.0 * PI * 0.70 * cyc)
+							elbR = 95.0 * env
+						}
+					}
 				}
 			}
 
-			val qHip = eulerDegYzx(bodyYaw, hiP, hiR)
-			val qWa = eulerDegYzx(bodyYaw, waP, waR)
-			val qCh = eulerDegYzx(bodyYaw, chP, chR)
-			val qHd = eulerDegYzx(bodyYaw + hYawRel, hPitch + 0.35 * chP, 0.0)
-			val qThL = eulerDegYzx(bodyYaw, thLP, thRollL)
-			val qThR = eulerDegYzx(bodyYaw, thRP, thRollR)
-			val qShL = eulerDegYzx(bodyYaw, shLP, thRollL * 0.5)
-			val qShR = eulerDegYzx(bodyYaw, shRP, thRollR * 0.5)
+			val qHip = eulerDegYzx(bodyYaw + hiYaw, hiP, hiR)
+			val qWa = eulerDegYzx(bodyYaw + waYaw, waP, waR)
+			val qCh = eulerDegYzx(bodyYaw + chYaw, chP, chR)
+			val qHd = eulerDegYzx(bodyYaw + chYaw + hYawRel, hPitch + 0.35 * chP, 0.0)
+			val qThL = eulerDegYzx(bodyYaw, thLP, 0.0)
+			val qThR = eulerDegYzx(bodyYaw, thRP, 0.0)
+			val qShL = eulerDegYzx(bodyYaw, shLP, 0.0)
+			val qShR = eulerDegYzx(bodyYaw, shRP, 0.0)
 			val qUaL = eulerDegYzx(bodyYaw + luaYaw, luaPitch, luaRoll)
 			val qUaR = eulerDegYzx(bodyYaw + ruaYaw, ruaPitch, ruaRoll)
 			val qLaL = eulerDegYzx(bodyYaw + luaYaw, luaPitch + elbL, luaRoll)
@@ -431,18 +579,41 @@ object BatchHeapLimit128MChildRunner {
 			val qWaEff = (qWa * eulerDegYzx(0.0, Math.toDegrees(out4Tmp[3]), 0.0)).unit()
 
 			val yawRad = Math.toRadians(bodyYaw)
-			val pAnkL = Vector3(
-				(walkX - 0.5 * TRUE_WHIP * cos(yawRad)).toFloat(),
-				hAnk.toFloat(),
-				(walkZ + 0.5 * TRUE_WHIP * sin(yawRad)).toFloat(),
-			)
-			val sShL = rotV(qShL, 0.0, lShRot, 0.0)
-			val sThL = rotV(qThL, 0.0, TRUE_TH, 0.0)
-			val pKnL = pAnkL + sShL
-			val pHpL = pKnL + sThL
-			val pHpMid = pHpL + rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
-			val pHpR = pHpMid + rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
-			val pKnR = pHpR - rotV(qThR, 0.0, TRUE_TH, 0.0)
+			val footShift = -0.05
+			val pAnkL: Vector3
+			val pKnL: Vector3
+			val pHpL: Vector3
+			val pHpMid: Vector3
+			val pHpR: Vector3
+			val pKnR: Vector3
+			val pAnkR: Vector3
+			if (!anchorRight) {
+				val fsShL = rotV(qShL, 0.0, 0.0, footShift)
+				pAnkL = Vector3(
+					(-0.5 * TRUE_WHIP * cos(yawRad)).toFloat() + fsShL.x,
+					hAnk.toFloat() + fsShL.y,
+					(+0.5 * TRUE_WHIP * sin(yawRad)).toFloat() + fsShL.z,
+				)
+				pKnL = pAnkL + rotV(qShL, 0.0, lShRot, 0.0)
+				pHpL = pKnL + rotV(qThL, 0.0, TRUE_TH, 0.0)
+				pHpMid = pHpL + rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
+				pHpR = pHpMid + rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
+				pKnR = pHpR - rotV(qThR, 0.0, TRUE_TH, 0.0)
+				pAnkR = pKnR - rotV(qShR, 0.0, lShRot, 0.0)
+			} else {
+				val fsShR = rotV(qShR, 0.0, 0.0, footShift)
+				pAnkR = Vector3(
+					(+0.5 * TRUE_WHIP * cos(yawRad)).toFloat() + fsShR.x,
+					hAnk.toFloat() + fsShR.y,
+					(-0.5 * TRUE_WHIP * sin(yawRad)).toFloat() + fsShR.z,
+				)
+				pKnR = pAnkR + rotV(qShR, 0.0, lShRot, 0.0)
+				pHpR = pKnR + rotV(qThR, 0.0, TRUE_TH, 0.0)
+				pHpMid = pHpR - rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
+				pHpL = pHpMid - rotV(qHip, 0.5 * TRUE_WHIP, 0.0, 0.0)
+				pKnL = pHpL - rotV(qThL, 0.0, TRUE_TH, 0.0)
+				pAnkL = pKnL - rotV(qShL, 0.0, lShRot, 0.0)
+			}
 			val pWaBot = pHpMid + rotV(qHip, 0.0, TRUE_HIP, 0.0)
 			val pChBot = pWaBot + rotV(qWaEff, 0.0, TRUE_WA, 0.0)
 			val pNk = pChBot + rotV(qChEff, 0.0, TRUE_UCH + TRUE_CH, 0.0)
@@ -468,30 +639,29 @@ object BatchHeapLimit128MChildRunner {
 			val qFtL = if (includeFeet) eulerDegYzx(bodyYaw, ftLP, 0.0) else Quaternion.IDENTITY
 			val qFtR = if (includeFeet) eulerDegYzx(bodyYaw, ftRP, 0.0) else Quaternion.IDENTITY
 			if (includeFeet) {
-				val pAnkR = pKnR - rotV(qShR, 0.0, lShRot, 0.0)
 				writeImuPos(9, pAnkL, qFtL, 0.0, -0.02, -0.08)
 				writeImuPos(10, pAnkR, qFtR, 0.0, -0.02, -0.08)
 			}
 
 			if (writeOutputs) {
-				pHead = pNk + rotV(qNkEff, 0.0, TRUE_NECK, 0.0) + rotV(qHd, 0.0, 0.0, -TRUE_HEAD)
-				qHead = qHd
-				pHandL = pShL + rotV(qUaL, 0.0, -TRUE_UA, 0.0) + rotV(qLaL, 0.0, -TRUE_LA, 0.0)
-				qHandL = qLaL
-				pHandR = pShR + rotV(qUaR, 0.0, -TRUE_UA, 0.0) + rotV(qLaR, 0.0, -TRUE_LA, 0.0)
-				qHandR = qLaR
-				outQRaw[0] = (qPsi[0] * qHip * mMount[0]).unit()
-				outQRaw[1] = (qPsi[1] * qWa * mMount[1]).unit()
-				outQRaw[2] = (qPsi[2] * qCh * mMount[2]).unit()
-				outQRaw[3] = (qPsi[3] * qThL * mMount[3]).unit()
-				outQRaw[4] = (qPsi[4] * qThR * mMount[4]).unit()
-				outQRaw[5] = (qPsi[5] * qShL * mMount[5]).unit()
-				outQRaw[6] = (qPsi[6] * qShR * mMount[6]).unit()
-				outQRaw[7] = (qPsi[7] * qUaL * mMount[7]).unit()
-				outQRaw[8] = (qPsi[8] * qUaR * mMount[8]).unit()
+				pHead = pNk + rotV(qNkEff, 0.0, TRUE_NECK, 0.0) + rotV(qHd, 0.0, 0.0, -TRUE_HEAD) + microNoisePos(t, 0)
+				qHead = (qHd * microNoiseQuat(t, 12)).unit()
+				pHandL = pShL + rotV(qUaL, 0.0, -TRUE_UA, 0.0) + rotV(qLaL, 0.0, -TRUE_LA, 0.0) + microNoisePos(t, 20)
+				qHandL = (qLaL * microNoiseQuat(t, 20)).unit()
+				pHandR = pShR + rotV(qUaR, 0.0, -TRUE_UA, 0.0) + rotV(qLaR, 0.0, -TRUE_LA, 0.0) + microNoisePos(t, 21)
+				qHandR = (qLaR * microNoiseQuat(t, 21)).unit()
+				outQRaw[0] = (qPsi[0] * qHip * mMount[0] * microNoiseQuat(t, 0)).unit()
+				outQRaw[1] = (qPsi[1] * qWa * mMount[1] * microNoiseQuat(t, 1)).unit()
+				outQRaw[2] = (qPsi[2] * qCh * mMount[2] * microNoiseQuat(t, 2)).unit()
+				outQRaw[3] = (qPsi[3] * qThL * mMount[3] * microNoiseQuat(t, 3)).unit()
+				outQRaw[4] = (qPsi[4] * qThR * mMount[4] * microNoiseQuat(t, 4)).unit()
+				outQRaw[5] = (qPsi[5] * qShL * mMount[5] * microNoiseQuat(t, 5)).unit()
+				outQRaw[6] = (qPsi[6] * qShR * mMount[6] * microNoiseQuat(t, 6)).unit()
+				outQRaw[7] = (qPsi[7] * qUaL * mMount[7] * microNoiseQuat(t, 7)).unit()
+				outQRaw[8] = (qPsi[8] * qUaR * mMount[8] * microNoiseQuat(t, 8)).unit()
 				if (includeFeet) {
-					outQRaw[9] = (qPsi[9] * qFtL * mMount[9]).unit()
-					outQRaw[10] = (qPsi[10] * qFtR * mMount[10]).unit()
+					outQRaw[9] = (qPsi[9] * qFtL * mMount[9] * microNoiseQuat(t, 9)).unit()
+					outQRaw[10] = (qPsi[10] * qFtR * mMount[10] * microNoiseQuat(t, 10)).unit()
 				}
 			}
 		}
@@ -509,7 +679,7 @@ object BatchHeapLimit128MChildRunner {
 				val az = ((pImuP[o + 2] - 2.0 * pImuC[o + 2] + pImuM[o + 2]) * invDt2).toFloat()
 				val aWorld = Vector3(ax, ay, az)
 				val aStartup = qPsi[k].sandwich(aWorld)
-				aLocal[k] = qRaw[k].inv().sandwich(aStartup)
+				aLocal[k] = qRaw[k].inv().sandwich(aStartup) + microNoiseAcc(tSec, k)
 			}
 		}
 	}
@@ -1025,23 +1195,31 @@ object BatchHeapLimit128MChildRunner {
 
 	private fun runNamedStage(stageName: String) {
 		val n90 = 14_580 // 90 s @ 162 Hz
-		val n120 = 20_000 // ~123.5 s @ 162 Hz
+		val dt100S = 0.01
+		val dt100Ns = 10_000_000L
+		val n120 = 12_000 // 120 s @ 100 Hz (matches IkCaptureBuffer INITIAL_PERIOD_NS = 10 ms)
 		val dt200S = 0.005
 		val dt200Ns = 5_000_000L
-		val n300s200Hz = 60_000 // 300 s @ 200 Hz -> compacts cleanly to <= 24,000 buffered frames
-		val nPreCompact = IkCaptureBuffer.DEFAULT_MAX_FRAMES - 1 // 23,999 frames = worst-case pre-compaction ceiling
+		val n300s200Hz = 60_000 // 300 s @ 200 Hz -> 30,000 buffered frames @ 100 Hz (zero halving)
+		val nPreCompact = IkCaptureBuffer.DEFAULT_MAX_FRAMES - 1 // 29,999 frames = worst-case pre-compaction ceiling
 		when (stageName) {
 			"90s_FirstTimeSetup_Assigned" ->
 				measureStageHeap(stageName, 25.0) { runFirstTimeSetupAssignedStage(n90) }
 
 			"120s_FirstTimeSetup_Unassigned" ->
-				measureStageHeap(stageName, 28.0) { runFirstTimeSetupUnassignedStage(n120) }
+				measureStageHeap(stageName, 28.0) {
+					runFirstTimeSetupUnassignedStage(n120, dtS = dt100S, dtNs = dt100Ns)
+				}
 
 			"120s_ContinuousMounting" ->
-				measureStageHeap(stageName, 28.0) { runAutoMountStage(n120) }
+				measureStageHeap(stageName, 28.0) {
+					runAutoMountStage(n120, dtS = dt100S, dtNs = dt100Ns)
+				}
 
 			"120s_PhysicsProportions" ->
-				measureStageHeap(stageName, 28.0) { runProportionsStage(n120) }
+				measureStageHeap(stageName, 28.0) {
+					runProportionsStage(n120, dtS = dt100S, dtNs = dt100Ns)
+				}
 
 			"300s_200Hz_Compacted_FirstTimeSetup_Unassigned" ->
 				measureStageHeap(stageName, 28.0) {
@@ -1076,7 +1254,7 @@ object BatchHeapLimit128MChildRunner {
 				}
 
 			// Invariant: 11T (MAX_BODY_SLOTS = 11: 9T + LEFT_FOOT + RIGHT_FOOT + 2 hand controllers),
-			// 300 s @ 200 Hz (60,000 ticks compacted to <= 24,000 buffered frames) with non-zero 3D accel
+			// 300 s @ 200 Hz (60,000 ticks -> 30,000 buffered frames @ 100 Hz) with non-zero 3D accel
 			// on all 11 IMUs completes PhysicsProportionsCalibrator.stopAndSolve + applyLastProposal +
 			// OTPE 8/8 GREEN warm-start inside an isolated -Xmx128M JVM with 45 MB live ballast.
 			// Tier 1 parallel-safe: executes in its own isolated child JVM process with zero shared state.
@@ -1098,8 +1276,8 @@ object BatchHeapLimit128MChildRunner {
 				measureStageHeap(stageName, 28.0) {
 					runFirstTimeSetupUnassignedStage(
 						nFrames = nPreCompact,
-						dtS = dt200S,
-						dtNs = dt200Ns,
+						dtS = dt100S,
+						dtNs = dt100Ns,
 						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
 					)
 				}
@@ -1108,8 +1286,8 @@ object BatchHeapLimit128MChildRunner {
 				measureStageHeap(stageName, 28.0) {
 					runProportionsStage(
 						nFrames = nPreCompact,
-						dtS = dt200S,
-						dtNs = dt200Ns,
+						dtS = dt100S,
+						dtNs = dt100Ns,
 						maxBufferedFrames = IkCaptureBuffer.DEFAULT_MAX_FRAMES,
 					)
 				}

@@ -36,12 +36,8 @@ import kotlin.math.sin
 class Session10HardeningTest {
 
 	companion object {
-		val REAL_SLIMEBIN_230708 = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_230708.slimebin",
-		)
-		val REAL_SLIMEBIN_032604 = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-24_032604.slimebin",
-		)
+		val REAL_SLIMEBIN_230708 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_230708.slimebin")
+		val REAL_SLIMEBIN_032604 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-24_032604.slimebin")
 		private const val RAD_TO_DEG = 180.0 / PI
 
 		private val NIKKI_OFFSETS = mapOf(

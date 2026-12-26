@@ -48,15 +48,9 @@ class OnlineMountingEstimatorTest {
 		private const val RAD_TO_DEG = 180.0 / PI
 		private const val DEG_TO_RAD = PI / 180.0
 
-		private val REC_060149 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-28_060149.slimebin",
-		)
-		private val REC_105837 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_105837.slimebin",
-		)
-		private val REC_065729 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-27_065729.slimebin",
-		)
+		private val REC_060149 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-28_060149.slimebin")
+		private val REC_105837 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_105837.slimebin")
+		private val REC_065729 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-27_065729.slimebin")
 
 		private val NIKKI_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.14266f,

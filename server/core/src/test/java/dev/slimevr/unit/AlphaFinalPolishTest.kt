@@ -21,7 +21,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Path
@@ -33,15 +32,9 @@ import kotlin.math.sin
 class AlphaFinalPolishTest {
 
 	companion object {
-		private val REC_031027 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_031027.slimebin",
-		)
-		private val REC_025130 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_025130.slimebin",
-		)
-		private val REC_072652 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_072652.slimebin",
-		)
+		private val REC_031027 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_031027.slimebin")
+		private val REC_025130 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_025130.slimebin")
+		private val REC_072652 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_072652.slimebin")
 
 		private val NIKKI_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.14266f,

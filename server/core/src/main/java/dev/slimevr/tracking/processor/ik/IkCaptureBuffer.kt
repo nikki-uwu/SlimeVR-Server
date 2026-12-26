@@ -45,11 +45,71 @@ class CaptureFloats(val size: Int) {
 	}
 }
 
+/**
+ * Frame-major packed 16-bit metadata (e.g. packet age in 0.1 ms). Pages grow
+ * independently (65,536 shorts = 128 KiB/page, well below the 512 KiB G1 humongous limit).
+ */
+class CaptureShorts(val size: Int, private val defaultValue: Short = -1) {
+	/** A short, already bounded snapshot fits in one page. */
+	constructor(flat: ShortArray, defaultValue: Short = -1) : this(flat.size, defaultValue) {
+		require(flat.size in 1 until 262136)
+		direct = flat
+	}
+
+	private var direct: ShortArray? = null
+	private val pages = arrayOfNulls<ShortArray>((size + 65535) ushr 16)
+
+	operator fun get(index: Int): Short {
+		val data = direct
+		if (data != null) return data[index]
+		val page = pages[index ushr 16] ?: return defaultValue
+		return page[index and 65535]
+	}
+
+	operator fun set(index: Int, x: Short) {
+		val data = direct
+		if (data != null) {
+			data[index] = x
+			return
+		}
+		val p = index ushr 16
+		var page = pages[p]
+		if (page == null) {
+			if (x == defaultValue) return
+			page = ShortArray(min(65536, size - (p shl 16)))
+			if (defaultValue != 0.toShort()) page.fill(defaultValue)
+			pages[p] = page
+		}
+		page[index and 65535] = x
+	}
+
+	internal fun move(from: Int, to: Int, length: Int) {
+		for (i in 0 until length) this[to + i] = this[from + i]
+	}
+}
+
+/** Encodes `(nowNs - stampNs)` in 0.1 ms units (`[0, 32767]`), or `-1` if absent/invalid. */
+internal fun encodeAge01Ms(nowNs: Long, stampNs: Long): Short {
+	if (stampNs <= 0L) return -1
+	val ageMs = (nowNs - stampNs) * 1e-6
+	if (!ageMs.isFinite() || ageMs <= -0.5) return -1
+	return Math.round(max(0.0, ageMs) * 10.0).coerceIn(0L, 32767L).toInt().toShort()
+}
+
+private fun isFiniteNonZeroQuatXyzw(x: Float, y: Float, z: Float, w: Float): Boolean {
+	val dx = x.toDouble()
+	val dy = y.toDouble()
+	val dz = z.toDouble()
+	val dw = w.toDouble()
+	val n2 = dx * dx + dy * dy + dz * dz + dw * dw
+	return n2.isFinite() && n2 > 1e-24
+}
+
 /** A single writer owns a capture until stop. No tracker or skeleton goes to the solver. */
 internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BODY_SLOTS) {
 	companion object {
-		const val DEFAULT_MAX_FRAMES = 24_000
-		private const val INITIAL_PERIOD_NS = 5_000_000L
+		const val DEFAULT_MAX_FRAMES = 30_000
+		private const val INITIAL_PERIOD_NS = 10_000_000L
 		private const val CAPTURE_AGE_NS = 100_000_000L
 	}
 
@@ -59,23 +119,31 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		private var _rotated: BooleanArray? = null
 		private var _rotation: FloatArray? = null
 		private var _needReset: BooleanArray? = null
+		private var _age: ShortArray? = null
+		private val optPos = FloatArray(3)
+		private val optRot = FloatArray(4)
+		private val optVel = FloatArray(3)
+		private val optAng = FloatArray(3)
 
 		val present: BooleanArray get() = _present ?: BooleanArray(DEFAULT_MAX_FRAMES).also { _present = it }
 		val position: FloatArray get() = _position ?: FloatArray(DEFAULT_MAX_FRAMES * 3).also { _position = it }
 		val rotated: BooleanArray get() = _rotated ?: BooleanArray(DEFAULT_MAX_FRAMES).also { _rotated = it }
 		val rotation: FloatArray get() = _rotation ?: FloatArray(DEFAULT_MAX_FRAMES * 4).also { _rotation = it }
 		val needReset: BooleanArray get() = _needReset ?: BooleanArray(DEFAULT_MAX_FRAMES) { true }.also { _needReset = it }
+		val age: ShortArray get() = _age ?: ShortArray(DEFAULT_MAX_FRAMES) { -1 }.also { _age = it }
 
 		internal fun presentOrNull(): BooleanArray? = _present
 		internal fun positionOrNull(): FloatArray? = _position
 		internal fun rotatedOrNull(): BooleanArray? = _rotated
 		internal fun rotationOrNull(): FloatArray? = _rotation
 		internal fun needResetOrNull(): BooleanArray? = _needReset
+		internal fun ageOrNull(): ShortArray? = _age
 
 		fun move(from: Int, to: Int) {
 			_present?.let { it[to] = it[from] }
 			_rotated?.let { it[to] = it[from] }
 			_needReset?.let { it[to] = it[from] }
+			_age?.let { it[to] = it[from] }
 			_position?.let { it.copyInto(it, to * 3, from * 3, from * 3 + 3) }
 			_rotation?.let { it.copyInto(it, to * 4, from * 4, from * 4 + 4) }
 		}
@@ -85,37 +153,76 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 				_present?.set(i, false)
 				_rotated?.set(i, false)
 				_needReset?.set(i, true)
+				_age?.set(i, -1)
 				return
 			}
-			val stamp = tr.lastDataTickNs
+			var useRealOpt = false
+			var stamp = tr.lastDataTickNs
+			if (tr.opticalOpenVrActive) {
+				val realTick = tr.copyRealOpticalSnapshot(optPos, optRot, optVel, optAng)
+				if (realTick > 0L) {
+					useRealOpt = true
+					stamp = realTick
+				}
+			}
 			if (stamp <= 0L || now - stamp > CAPTURE_AGE_NS) {
 				_present?.set(i, false)
 				_rotated?.set(i, false)
 				_needReset?.set(i, true)
+				_age?.set(i, -1)
 				return
 			}
-			val p = tr.position
-			if (!IkMath.isFiniteVec3(p)) {
+			val px: Float
+			val py: Float
+			val pz: Float
+			if (useRealOpt) {
+				px = optPos[0]
+				py = optPos[1]
+				pz = optPos[2]
+			} else {
+				val p = tr.position
+				px = p.x
+				py = p.y
+				pz = p.z
+			}
+			if (!IkMath.isFiniteXYZ(px, py, pz)) {
 				_present?.set(i, false)
 				_rotated?.set(i, false)
 				_needReset?.set(i, true)
+				_age?.set(i, -1)
 				return
 			}
 			present[i] = true
 			val pos = position
-			pos[i * 3] = p.x
-			pos[i * 3 + 1] = p.y
-			pos[i * 3 + 2] = p.z
+			pos[i * 3] = px
+			pos[i * 3 + 1] = py
+			pos[i * 3 + 2] = pz
 			needReset[i] = tr.needReset || !fromController
+			age[i] = encodeAge01Ms(now, stamp)
 			if (tr.hasRotation) {
-				val q = tr.getRotation()
-				if (IkMath.isFiniteNonZeroQuat(q)) {
+				val qx: Float
+				val qy: Float
+				val qz: Float
+				val qw: Float
+				if (useRealOpt) {
+					qx = optRot[0]
+					qy = optRot[1]
+					qz = optRot[2]
+					qw = optRot[3]
+				} else {
+					val q = tr.getPhysicsRotation()
+					qx = q.x
+					qy = q.y
+					qz = q.z
+					qw = q.w
+				}
+				if (isFiniteNonZeroQuatXyzw(qx, qy, qz, qw)) {
 					rotated[i] = true
 					val rot = rotation
-					rot[i * 4] = q.x
-					rot[i * 4 + 1] = q.y
-					rot[i * 4 + 2] = q.z
-					rot[i * 4 + 3] = q.w
+					rot[i * 4] = qx
+					rot[i * 4 + 1] = qy
+					rot[i * 4 + 2] = qz
+					rot[i * 4 + 3] = qw
 					return
 				}
 			}
@@ -126,9 +233,16 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 	val t = DoubleArray(DEFAULT_MAX_FRAMES)
 	val hPos = FloatArray(DEFAULT_MAX_FRAMES * 3)
 	val hRot = FloatArray(DEFAULT_MAX_FRAMES * 4)
+	val hAge = ShortArray(DEFAULT_MAX_FRAMES) { -1 }
 	val valid = IntArray(DEFAULT_MAX_FRAMES)
 	val q = CaptureFloats(DEFAULT_MAX_FRAMES * slots * 4)
 	val a = CaptureFloats(DEFAULT_MAX_FRAMES * slots * 3)
+	val qAge = CaptureShorts(DEFAULT_MAX_FRAMES * slots, -1)
+	val aAge = CaptureShorts(DEFAULT_MAX_FRAMES * slots, -1)
+	private val optPos = FloatArray(3)
+	private val optRot = FloatArray(4)
+	private val optVel = FloatArray(3)
+	private val optAng = FloatArray(3)
 	val left = Hand()
 	val right = Hand()
 	val arms = Array(slots) { ArmsResetModes.BACK }
@@ -170,8 +284,11 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		valid[to] = valid[from]
 		hPos.copyInto(hPos, to * 3, from * 3, from * 3 + 3)
 		hRot.copyInto(hRot, to * 4, from * 4, from * 4 + 4)
+		hAge[to] = hAge[from]
 		q.move(from * slots * 4, to * slots * 4, slots * 4)
 		a.move(from * slots * 3, to * slots * 3, slots * 3)
+		qAge.move(from * slots, to * slots, slots)
+		aAge.move(from * slots, to * slots, slots)
 		left.move(from, to)
 		right.move(from, to)
 	}
@@ -196,23 +313,56 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 
 	fun read(s: HumanSkeleton, sources: Array<out Tracker?>, now: Long, origin: Long = Long.MIN_VALUE): Boolean {
 		val head = s.headTracker
-		val headStamp = head?.lastDataTickNs ?: 0L
 		if (s.getPauseTracking() ||
 			head == null ||
 			!head.status.sendData ||
 			!head.hasRotation ||
-			!head.hasPosition ||
-			headStamp <= 0L ||
-			headStamp < lastHead ||
-			now - headStamp > CAPTURE_AGE_NS
+			!head.hasPosition
 		) {
 			gap()
 			return false
 		}
+		var useRealHeadOpt = false
+		var headStamp = head.lastDataTickNs
+		if (head.opticalOpenVrActive) {
+			val realTick = head.copyRealOpticalSnapshot(optPos, optRot, optVel, optAng)
+			if (realTick > 0L) {
+				useRealHeadOpt = true
+				headStamp = realTick
+			}
+		}
+		if (headStamp <= 0L || headStamp < lastHead || now - headStamp > CAPTURE_AGE_NS) {
+			gap()
+			return false
+		}
 		if (now < nextNs || now <= lastNs) return false
-		val hp = head.position
-		val hq = head.getRotation()
-		if (!IkMath.isFiniteVec3(hp) || !IkMath.isFiniteNonZeroQuat(hq)) {
+		val hpx: Float
+		val hpy: Float
+		val hpz: Float
+		val hqx: Float
+		val hqy: Float
+		val hqz: Float
+		val hqw: Float
+		if (useRealHeadOpt) {
+			hpx = optPos[0]
+			hpy = optPos[1]
+			hpz = optPos[2]
+			hqx = optRot[0]
+			hqy = optRot[1]
+			hqz = optRot[2]
+			hqw = optRot[3]
+		} else {
+			val hp = head.position
+			val hq = head.getRotation()
+			hpx = hp.x
+			hpy = hp.y
+			hpz = hp.z
+			hqx = hq.x
+			hqy = hq.y
+			hqz = hq.z
+			hqw = hq.w
+		}
+		if (!IkMath.isFiniteXYZ(hpx, hpy, hpz) || !isFiniteNonZeroQuatXyzw(hqx, hqy, hqz, hqw)) {
 			gap()
 			return false
 		}
@@ -230,15 +380,19 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		lastNs = now
 		nextNs = now + INITIAL_PERIOD_NS * stride
 		t[i] = (now - startNs) * 1e-9
-		hPos[i * 3] = hp.x
-		hPos[i * 3 + 1] = hp.y
-		hPos[i * 3 + 2] = hp.z
-		hRot[i * 4] = hq.x
-		hRot[i * 4 + 1] = hq.y
-		hRot[i * 4 + 2] = hq.z
-		hRot[i * 4 + 3] = hq.w
+		hPos[i * 3] = hpx
+		hPos[i * 3 + 1] = hpy
+		hPos[i * 3 + 2] = hpz
+		hRot[i * 4] = hqx
+		hRot[i * 4 + 1] = hqy
+		hRot[i * 4 + 2] = hqz
+		hRot[i * 4 + 3] = hqw
+		hAge[i] = encodeAge01Ms(now, headStamp)
 		var mask = 0
 		for (k in 0 until slots) {
+			val o = i * slots + k
+			qAge[o] = -1
+			aAge[o] = -1
 			val tr = sources[k] ?: continue
 			val stamp = tr.lastDataTickNs
 			if (!tr.status.sendData || !tr.hasRotation) continue
@@ -251,19 +405,20 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 			if (!IkMath.isFiniteNonZeroQuat(qr)) continue
 			val hasAcc = imu && IkDefaults.isPhysicalImuWithAccel(tr)
 			var accelFresh = false
+			var accStamp = 0L
 			if (hasAcc) {
-				val accStamp = tr.accelReceiptTickNs()
+				accStamp = tr.accelReceiptTickNs()
 				if (accStamp > 0L && accStamp >= lastAccelStamp[k] && (now - accStamp) <= limit) {
 					lastAccelStamp[k] = accStamp
 					accelFresh = true
 				}
 			}
 			mask = mask or (1 shl k)
-			val o = i * slots + k
 			q[o * 4] = qr.x
 			q[o * 4 + 1] = qr.y
 			q[o * 4 + 2] = qr.z
 			q[o * 4 + 3] = qr.w
+			qAge[o] = encodeAge01Ms(now, stamp)
 			isImu[k] = imu
 			mountable[k] = imu && tr.allowMounting
 			arms[k] = tr.resetsHandler.armsResetMode
@@ -306,11 +461,14 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 					a[o * 3] = acc.x
 					a[o * 3 + 1] = acc.y
 					a[o * 3 + 2] = acc.z
+					aAge[o] = encodeAge01Ms(now, accStamp)
 				} else {
 					for (j in 0..2) a[o * 3 + j] = Float.NaN
+					aAge[o] = -1
 				}
 			} else {
 				for (j in 0..2) a[o * 3 + j] = Float.NaN
+				aAge[o] = -1
 			}
 		}
 		valid[i] = mask
@@ -327,9 +485,18 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		val i = reserve()
 		t[i] = time
 		valid[i] = mask
+		hAge[i] = 0
 		arms.fill(mode)
 		for (j in 0 until slots * 4) q[i * slots * 4 + j] = if (j < raw.size) raw[j] else 0f
 		for (j in 0 until slots * 3) a[i * slots * 3 + j] = if (j < accel.size) accel[j] else Float.NaN
+		for (k in 0 until slots) {
+			val o = i * slots + k
+			val conn = (mask and (1 shl k)) != 0
+			val aOff = k * 3
+			val accOk = conn && (aOff + 2) < accel.size && IkMath.isFiniteXYZ(accel[aOff], accel[aOff + 1], accel[aOff + 2])
+			qAge[o] = if (conn) 0 else -1
+			aAge[o] = if (accOk) 0 else -1
+		}
 		return i
 	}
 
@@ -387,6 +554,11 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 		arms, mapping, isImu, hasAcceleration,
 		priorPolarityO24Idx = priorPolarityO24Idx,
 		priorPolarityQuarantined = priorPolarityQuarantined,
+		headAge01Ms = hAge,
+		handAge01MsL = left.ageOrNull(),
+		handAge01MsR = right.ageOrNull(),
+		imuAge01Ms = qAge,
+		imuAccelAge01Ms = aAge,
 	)
 }
 

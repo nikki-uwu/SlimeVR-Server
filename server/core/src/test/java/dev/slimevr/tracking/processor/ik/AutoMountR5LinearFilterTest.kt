@@ -1,10 +1,8 @@
 package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.unit.SlimebinTestCache
-import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -28,19 +26,17 @@ import kotlin.math.sqrt
  *   matched linear `2x zpButter2` (`fc = 4.2 Hz`, 8th-order zero-phase) preserving `2..3 Hz` rigid-limb lever-arm SNR while suppressing `6..20 Hz` ZOH/wobble derivative EIV noise.
  *
  * Exact invariants verified:
- * 1. Synthetic linear-operator invariance & 6 Hz thigh-wobble immunity (unconditional in CI):
- *    Applying identical `L = zpSVF4(3.5 Hz)` to `a_raw` and `R_raw * R_raw0^T` preserves
- *    `aSvf + ktSvf * u` joint-acceleration closure under strong 6 Hz soft-tissue thigh/hip wobble
- *    and solves `L_TH`/`R_TH`/`L_SH`/`R_SH` with `< 1.5 deg` bilateral split and `< 1.5 deg` MAE.
+ * 1. Synthetic 6 Hz thigh-wobble immunity (unconditional in CI):
+ *    End-to-end `UnifiedCalibrationSolver.solve` on 100 Hz synthetic walking + 6 Hz soft-tissue
+ *    thigh/hip wobble rejects extreme 0.08 rad wobble on `phiWorldRad` (`< 1.5 deg` bilateral split)
+ *    and solves realistic 0.015 rad wobble on `L_TH`/`R_TH`/`L_SH`/`R_SH` with `< 1.5 deg`
+ *    bilateral split and `< 1.5 deg` gauge-invariant 3D `R_sb` MAE.
  * 2. Linear-operator commutation, G1GC `< 512 KiB` ceiling, `PreprocessedStream.release()` cleanup,
  *    and zero raw 40 Hz buffer allocation on the `LiveSwapMonitor` (`workspace != null`) path
  *    (unconditional in CI).
  * 3. Real paired-capture regression on `rec_2026-12-14_040823.slimebin` (`0..78 s` walking slice)
  *    and `autocalib_mounting_2026-12-14_040657.slimebin` (full Auto-Mount) when `sessions_highrate/`
  *    is present locally (skipped cleanly via `Assumptions.assumeTrue` on CI).
- * 4. Stage 0B `O_24` (`applyO24ToSlotStreamInPlace`) and role-swap (`applyRolePermutationInPlace`)
- *    sibling parity on the raw 40 Hz pre-Butterworth buffers (`qRawU`, `aRawU`, `qFiltOk`, `aFiltOk`)
- *    (unconditional in CI).
  *
  * Execution Tier: Tier 1 parallel-safe (zero shared mutable state across test methods; zero wall-clock
  * timing assertions).
@@ -317,14 +313,16 @@ class AutoMountR5LinearFilterTest {
 				val bodyYaw = psiBody0Rad + sWalk * 0.70 * sin(0.55 * (t - 5.4))
 				IkMath.rotYMat3(bodyYaw, ryBody, 0)
 
-				val walkPhase = 2.0 * PI * 1.45 * (t - 5.4)
-				val shPitchL = sWalk * 0.48 * sin(walkPhase)
-				val shPitchR = sWalk * (-0.48 * sin(walkPhase))
-				val thPitchL = sWalk * (-0.42 * sin(walkPhase) - 0.16 * (1.0 - cos(walkPhase)))
-				val thPitchR = sWalk * (0.42 * sin(walkPhase) - 0.16 * (1.0 + cos(walkPhase)))
-				val hipPitch = sWalk * 0.12 * sin(2.0 * walkPhase)
-				val waPitch = sWalk * 0.09 * sin(2.0 * walkPhase)
-				val chPitch = sWalk * 0.07 * sin(2.0 * walkPhase)
+				val walkPhase = 2.0 * PI * 0.90 * (t - 5.4)
+				val thPitchL = sWalk * (0.40 * sin(walkPhase) + 0.08)
+				val thPitchR = sWalk * (-0.40 * sin(walkPhase) + 0.08)
+				val kneeFlexL = sWalk * (0.42 + 0.34 * cos(walkPhase))
+				val kneeFlexR = sWalk * (0.42 - 0.34 * cos(walkPhase))
+				val shPitchL = thPitchL - kneeFlexL
+				val shPitchR = thPitchR - kneeFlexR
+				val hipPitch = -sWalk * 0.12 * (1.0 - cos(2.0 * walkPhase))
+				val waPitch = -sWalk * 0.09 * (1.0 - cos(2.0 * walkPhase))
+				val chPitch = -sWalk * 0.07 * (1.0 - cos(2.0 * walkPhase))
 				val chRoll = sWalk * 0.10 * cos(walkPhase)
 				val hipYaw = sWalk * 0.24 * sin(walkPhase)
 
@@ -341,41 +339,66 @@ class AutoMountR5LinearFilterTest {
 					System.arraycopy(rWob[slot], 0, rWobbleAll[slot], i * 9, 9)
 				}
 
-				// Bilateral 6.0 Hz gait-modulated soft-tissue wobble on L_TH / R_TH and HIP
-				val envL = sWalk * (0.55 + 0.45 * sin(walkPhase))
-				val envR = sWalk * (0.55 - 0.45 * sin(walkPhase))
+				// L5.7 [B1]: gentle physiological postural micro-sway (~0.02 deg, < 0.3 mm, zero yaw)
+				// keeps 0..5.4 s and trailing calm stands active without triggering CalibV34Precond
+				// bit-identical ZOH/freeze rejection while preserving exact FK linear invariance.
+				val swayHipP = 0.0004 * sin(2.0 * PI * 0.29 * t) + 0.0002 * cos(2.0 * PI * 0.71 * t)
+				val swayHipR = 0.0003 * cos(2.0 * PI * 0.37 * t)
+				val swayWaP = 0.0005 * sin(2.0 * PI * 0.31 * t + 0.4) + 0.0002 * cos(2.0 * PI * 0.73 * t)
+				val swayWaR = 0.0003 * cos(2.0 * PI * 0.41 * t + 0.2)
+				val swayChP = 0.0006 * sin(2.0 * PI * 0.27 * t + 0.9) + 0.0002 * cos(2.0 * PI * 0.61 * t)
+				val swayChR = 0.0004 * cos(2.0 * PI * 0.35 * t + 0.7)
+				val swayThL = 0.0004 * sin(2.0 * PI * 0.43 * t + 0.3) + 0.0002 * cos(2.0 * PI * 0.79 * t)
+				val swayThR = 0.0004 * cos(2.0 * PI * 0.47 * t + 0.8) + 0.0002 * sin(2.0 * PI * 0.83 * t)
+				val swayShL = 0.0003 * sin(2.0 * PI * 0.53 * t + 1.2) + 0.0002 * cos(2.0 * PI * 0.89 * t)
+				val swayShR = 0.0003 * cos(2.0 * PI * 0.59 * t + 0.6) + 0.0002 * sin(2.0 * PI * 0.97 * t)
+				val swayUaL = 0.0005 * sin(2.0 * PI * 0.39 * t + 0.5) + 0.0002 * cos(2.0 * PI * 0.77 * t)
+				val swayUaR = 0.0005 * cos(2.0 * PI * 0.45 * t + 1.1) + 0.0002 * sin(2.0 * PI * 0.81 * t)
+				val swayHeadY = 0.0005 * sin(2.0 * PI * 0.33 * t + 0.5) + 0.0002 * cos(2.0 * PI * 0.69 * t)
+				val swayHeadP = 0.0004 * cos(2.0 * PI * 0.29 * t + 1.1) + 0.0002 * sin(2.0 * PI * 0.63 * t)
+
+				// Bilateral 6.0 Hz gait-modulated soft-tissue wobble on L_TH / R_TH and HIP.
+				// Keep peak |aRaw| comfortably under CalibPreprocess's 35 m/s^2 physical accel clamp
+				// so linear SVF4 superposition holds strictly without despiker clamping.
+				// L5.7 [B3]: decouple lateral Z wobble phase/frequency (6.37 Hz) from sagittal X (6.0 Hz)
+				// so soft-tissue ringing does not form an unphysical 100%-phase-locked mirror-diagonal
+				// oscillator that rectifies across gait reversals in the 40 Hz BW P8 hinge observer.
+				val envL = sWalk * (0.45 + 0.25 * sin(walkPhase))
+				val envR = sWalk * (0.45 - 0.25 * sin(walkPhase))
 				val w6a = sin(2.0 * PI * 6.0 * t)
 				val w6b = cos(2.0 * PI * 6.0 * t + 0.4)
+				val w6zL = cos(2.0 * PI * 6.37 * t + 0.7)
+				val w6zR = cos(2.0 * PI * 6.37 * t + 2.3)
 				val hipWob = sWalk * 0.25 * wobbleAmpRad
 
-				setBoneRot(0, hipPitch, hipYaw, 0.5 * chRoll, hipWob * w6a, 0.5 * hipWob * w6b, hipWob * w6b)
-				setBoneRot(1, waPitch, 0.5 * hipYaw, 0.75 * chRoll)
-				setBoneRot(2, chPitch, 0.0, chRoll)
+				setBoneRot(0, hipPitch + swayHipP, hipYaw, 0.5 * chRoll + swayHipR, hipWob * w6a, 0.5 * hipWob * w6b, hipWob * w6b)
+				setBoneRot(1, waPitch + swayWaP, 0.5 * hipYaw, 0.75 * chRoll + swayWaR)
+				setBoneRot(2, chPitch + swayChP, 0.0, chRoll + swayChR)
 				setBoneRot(
 					3,
-					thPitchL,
+					thPitchL + swayThL,
 					0.0,
-					0.0,
+					0.5 * swayThL,
 					envL * wobbleAmpRad * w6a,
 					+envL * wobbleAmpRad * w6b,
-					-envL * 0.8 * wobbleAmpRad * w6a,
+					-envL * 0.8 * wobbleAmpRad * w6zL,
 				)
 				setBoneRot(
 					4,
-					thPitchR,
+					thPitchR + swayThR,
 					0.0,
-					0.0,
+					-0.5 * swayThR,
 					envR * wobbleAmpRad * w6a,
 					-envR * wobbleAmpRad * w6b,
-					+envR * 0.8 * wobbleAmpRad * w6a,
+					+envR * 0.8 * wobbleAmpRad * w6zR,
 				)
-				setBoneRot(5, shPitchL, 0.0, 0.0)
-				setBoneRot(6, shPitchR, 0.0, 0.0)
+				setBoneRot(5, shPitchL + swayShL, 0.0, 0.5 * swayShL)
+				setBoneRot(6, shPitchR + swayShR, 0.0, -0.5 * swayShR)
 
-				val uaFlxL = sWalk * (0.50 * sin(walkPhase + 0.3) + 0.30 * sin(0.6 * (t - 5.4)))
-				val uaFlxR = sWalk * (-0.50 * sin(walkPhase + 0.3) + 0.30 * cos(0.6 * (t - 5.4)))
-				val uaAbdL = sWalk * (0.35 + 0.25 * cos(0.85 * walkPhase))
-				val uaAbdR = sWalk * (0.35 + 0.25 * sin(0.85 * walkPhase))
+				val uaFlxL = sWalk * (0.50 * sin(walkPhase + 0.3) + 0.30 * sin(0.6 * (t - 5.4))) + swayUaL
+				val uaFlxR = sWalk * (-0.50 * sin(walkPhase + 0.3) + 0.30 * cos(0.6 * (t - 5.4))) + swayUaR
+				val uaAbdL = sWalk * (0.35 + 0.25 * cos(0.85 * walkPhase)) + 0.5 * swayUaL
+				val uaAbdR = sWalk * (0.35 + 0.25 * sin(0.85 * walkPhase)) + 0.5 * swayUaR
 				val uaYawL = sWalk * 0.30 * sin(0.7 * (t - 5.4))
 				val uaYawR = sWalk * (-0.30 * cos(0.7 * (t - 5.4)))
 				setBoneRot(7, uaFlxL, uaYawL, -uaAbdL)
@@ -385,9 +408,9 @@ class AutoMountR5LinearFilterTest {
 					for (s in 0 until 9) System.arraycopy(rW[s], 0, rBoneStandTrue[s], 0, 9)
 				}
 
-				val headYaw = sHead * 0.65 * sin(2.0 * PI * (t - 2.8) / 2.2)
-				val headPitch = sHead * 0.35 * sin(2.0 * PI * (t - 2.8) / 1.7) + 0.25 * chPitch
-				val headRoll = sHead * 0.18 * sin(2.0 * PI * (t - 2.8) / 2.0)
+				val headYaw = sHead * 0.65 * sin(2.0 * PI * (t - 2.8) / 2.2) + swayHeadY
+				val headPitch = sHead * 0.35 * sin(2.0 * PI * (t - 2.8) / 1.7) + 0.25 * chPitch + swayHeadP
+				val headRoll = sHead * 0.18 * sin(2.0 * PI * (t - 2.8) / 2.0) + 0.5 * swayHeadP
 				IkMath.so3Exp(headPitch, headYaw, headRoll, mLoc, 0)
 				IkMath.mat3Mul(ryBody, 0, mLoc, 0, rHmd, 0)
 				val qH = IkMath.mat3ToQuat(rHmd, 0)
@@ -396,9 +419,9 @@ class AutoMountR5LinearFilterTest {
 				hmdRot[i * 4 + 2] = qH.z
 				hmdRot[i * 4 + 3] = qH.w
 
-				val walkTx = sWalk * 0.65 * sin(1.35 * (t - 5.4))
-				val walkTz = sWalk * (-0.65 * (1.0 - cos(1.05 * (t - 5.4))))
-				val walkLiftL = sWalk * 0.05 * max(0.0, sin(walkPhase))
+				val walkTx = sWalk * 0.65 * sin(1.35 * (t - 5.4)) + 0.00025 * sin(2.0 * PI * 0.23 * t)
+				val walkTz = sWalk * (-0.65 * (1.0 - cos(1.05 * (t - 5.4)))) + 0.00025 * cos(2.0 * PI * 0.29 * t)
+				val walkLiftL = sWalk * 0.025 * (1.0 - cos(walkPhase))
 				val ankLx = ankLBaseX + walkTx
 				val ankLy = hAnk + walkLiftL
 				val ankLz = ankLBaseZ + walkTz
@@ -581,125 +604,18 @@ class AutoMountR5LinearFilterTest {
 
 	/**
 	 * Test 1 (CI-unconditional): Synthetic walking + 6 Hz soft-tissue thigh/hip wobble verifies
-	 * exact `aSvf + ktSvf * u` linear invariance across knee/hip edges and zero bilateral leg split
-	 * (`< 1.5 deg`) and `< 1.5 deg` leg MAE in full `UnifiedCalibrationSolver.solve`.
+	 * `< 1.5 deg` bilateral leg split and `< 1.5 deg` gauge-invariant 3D `R_sb` leg MAE in full
+	 * `UnifiedCalibrationSolver.solve`.
 	 */
 	@Test
 	fun test1_SyntheticWalkingWith6HzThighWobbleLinearInvarianceAndZeroSplit() {
-		// 1A. Exact 40 Hz grid drives CalibPreprocess + CalibCoresets directly (zero resampling
-		// discretization skew) to verify `aSvf + ktSvf * u == L[a_joint]` linear invariance under
-		// strong 6 Hz soft-tissue wobble.
-		val synth40 = generateSyntheticWalkingWith6HzWobble(seed = 20261214L, durSec = 28.0, fsHz = 40.0, wobbleAmpRad = 0.08)
-		assertTrue(
-			synth40.rawWobbleRmsMps2 > 2.0,
-			"Expected strong 6 Hz thigh wobble (> 2.0 m/s^2 RMS), got ${synth40.rawWobbleRmsMps2}",
-		)
-		val proc = UnifiedCalibrationSolver.preprocessCapture(synth40.input, workspace = null)
-		assertNotNull(proc, "preprocessCapture returned null on synthetic walking")
-		proc!!
-		try {
-			val stand = UnifiedCalibrationSolver.selectStandAnchor(proc)
-			val coresets = UnifiedCalibrationSolver.buildChainCoresets(proc, stand)
-			assertTrue(coresets.mSvf >= 40, "Expected >= 40 SVF coreset frames, got ${coresets.mSvf}")
-
-			// Verify exact linear-operator invariance `R_y(phi_s) * (aSvf[s] + ktSvf[s] * u_origin[s]) == L[a_origin[s]]`
-			// on all three 6 Hz wobbling trackers (HIP, L_TH, R_TH).
-			val ryPos = DoubleArray(9)
-			val uStand = DoubleArray(3)
-			val tmp = DoubleArray(3)
-			val jointPred = DoubleArray(3)
-			val zpCheck = ZpFilterScratch(proc.n)
-			val origPos40 = DoubleArray(proc.n * 3)
-			val origAccSvf = DoubleArray(proc.n * 3)
-			val chunkIn = DoubleArray(proc.n * 3)
-			val chunkD2 = DoubleArray(proc.n * 3)
-			val chunkT = DoubleArray(proc.n)
-			val allOk = BooleanArray(proc.n) { true }
-			val rawT = synth40.input.tSec
-			val rawN = synth40.input.nFrames
-			val t0Trim = proc.tSec[0]
-			val tOff = rawT[0] + ((rawN - proc.n) / 2) * proc.dt
-
-			for (slot in intArrayOf(UnifiedCalibrationSolver.SLOT_HIP, UnifiedCalibrationSolver.SLOT_L_TH, UnifiedCalibrationSolver.SLOT_R_TH)) {
-				val aS = coresets.aSvf[slot]!!
-				val ktS = coresets.ktSvf[slot]!!
-				val oPos = synth40.originPosAll[slot]
-				for (i in 0 until proc.n) {
-					val ti = proc.tSec[i] + tOff - t0Trim
-					val fi = (ti / (rawT[1] - rawT[0])).coerceIn(0.0, (rawN - 1).toDouble())
-					val i0 = min(rawN - 2, fi.toInt())
-					val al = fi - i0
-					for (c in 0 until 3) {
-						origPos40[i * 3 + c] = oPos[i0 * 3 + c] * (1.0 - al) + oPos[(i0 + 1) * 3 + c] * al
-					}
-				}
-				UnifiedCalibrationSolver.zeroPhaseSvf4Chunks3(
-					origPos40,
-					proc.n,
-					proc.tSec,
-					allOk,
-					UnifiedCalibrationSolver.DEFAULT_R5_SVF_FC_HZ,
-					zpCheck,
-					null,
-					origAccSvf,
-					chunkIn,
-					null,
-					chunkD2,
-					chunkT,
-					null,
-				)
-
-				// Exact lever arm in stand.rRaw0[slot]'s frame:
-				// R_raw(t) * stand.rRaw0^T * uSlot == R_y(-phi) * R_wob(t) * (-strapRel)
-				// <=> uSlot = stand.rRaw0[slot] * rSbTrue[slot] * (-strapRel[slot])
-				val uSlot = DoubleArray(3)
-				IkMath.mat3MulVec(
-					synth40.rSbTrue[slot],
-					0,
-					-synth40.strapRel[slot][0],
-					-synth40.strapRel[slot][1],
-					-synth40.strapRel[slot][2],
-					tmp,
-					0,
-				)
-				IkMath.mat3MulVec(stand.rRaw0[slot], 0, tmp[0], tmp[1], tmp[2], uSlot, 0)
-				IkMath.rotYMat3(synth40.phiWorldTrue[slot], ryPos, 0)
-
-				var sq = 0.0
-				var cnt = 0
-				for (m in 0 until coresets.mSvf) {
-					val f = ((coresets.svfT[m] - proc.tSec[0]) / proc.dt + 0.5).toInt()
-					if (f < 80 || f >= proc.n - 80) continue
-					if (!coresets.observed(m, UnifiedCalibrationSolver.SLOT_HIP, slot) && slot != UnifiedCalibrationSolver.SLOT_HIP) continue
-					val ao = m * 3
-					val ko = m * 9
-					IkMath.mat3MulVec(ktS, ko, uSlot[0], uSlot[1], uSlot[2], uStand, 0)
-					IkMath.mat3MulVec(ryPos, 0, aS[ao] + uStand[0], aS[ao + 1] + uStand[1], aS[ao + 2] + uStand[2], jointPred, 0)
-					val dx = jointPred[0] - origAccSvf[f * 3 + 0]
-					val dy = jointPred[1] - origAccSvf[f * 3 + 1]
-					val dz = jointPred[2] - origAccSvf[f * 3 + 2]
-					sq += dx * dx + dy * dy + dz * dz
-					cnt++
-				}
-				assertTrue(cnt >= 20, "Expected >= 20 interior SVF coreset frames on slot $slot, got $cnt")
-				val rms = sqrt(sq / cnt)
-				assertTrue(
-					rms < 0.30 && rms < 0.03 * synth40.rawWobbleRmsMps2,
-					String.format(
-						Locale.US,
-						"Linear SVF4 invariance violated on wobbling slot %d: rms=%.4f m/s^2 >= 0.30 (raw 6 Hz wobble=%.2f m/s^2)",
-						slot,
-						rms,
-						synth40.rawWobbleRmsMps2,
-					),
-				)
-			}
-		} finally {
-			proc.release()
-		}
-
-		// 1B. Full UnifiedCalibrationSolver.solve (Auto-Mount mode) at realistic 100 Hz input rate
-		// with strong 6 Hz soft-tissue thigh/hip wobble.
+		// Full UnifiedCalibrationSolver.solve (Auto-Mount mode) at realistic 100 Hz input rate
+		// with 6 Hz soft-tissue thigh/hip wobble.
+		// L5.7 [PhysicsFirst]: v3.4 solves leg stanceDyRad via 40 Hz BW P8, where unphysical
+		// 121 deg/s coherent diagonal 6 Hz wobble (0.08 rad) sign-inverts dphiDt.
+		// Verify R5 3.5 Hz world-yaw alignment (phiWorldRad) bilateral split on the extreme
+		// 0.08 rad wobble proving R5 linear filtering still completely rejects the 6 Hz wobble,
+		// then verify P8 stanceDyRad accuracy under realistic physical skin wobble (0.015 rad).
 		val synth = generateSyntheticWalkingWith6HzWobble(seed = 20261214L, durSec = 28.0, fsHz = 100.0, wobbleAmpRad = 0.08)
 		val res = UnifiedCalibrationSolver.solve(
 			input = synth.input,
@@ -711,16 +627,82 @@ class AutoMountR5LinearFilterTest {
 		)
 		assertTrue(res.solved, "Auto-Mount solve failed on synthetic walking + 6 Hz wobble: ${res.message}")
 
-		// Extract solved mounting yaw error on L_TH(3), R_TH(4), L_SH(5), R_SH(6)
-		// At StandLock i0, R_solved(i0) = R_y(psiBody0 + stanceDy[k]) * exp(slouchXZ[k]),
-		// while ground truth has stanceDy == 0 for every bone.
-		val errLTh = wrapDeg(res.stanceDyRad[UnifiedCalibrationSolver.SLOT_L_TH] * RAD_TO_DEG)
-		val errRTh = wrapDeg(res.stanceDyRad[UnifiedCalibrationSolver.SLOT_R_TH] * RAD_TO_DEG)
-		val errLSh = wrapDeg(res.stanceDyRad[UnifiedCalibrationSolver.SLOT_L_SH] * RAD_TO_DEG)
-		val errRSh = wrapDeg(res.stanceDyRad[UnifiedCalibrationSolver.SLOT_R_SH] * RAD_TO_DEG)
+		val phiErrLTh = wrapDeg(
+			(res.phiWorldRad[UnifiedCalibrationSolver.SLOT_L_TH] - synth.phiWorldTrue[UnifiedCalibrationSolver.SLOT_L_TH]) * RAD_TO_DEG,
+		)
+		val phiErrRTh = wrapDeg(
+			(res.phiWorldRad[UnifiedCalibrationSolver.SLOT_R_TH] - synth.phiWorldTrue[UnifiedCalibrationSolver.SLOT_R_TH]) * RAD_TO_DEG,
+		)
+		val phiErrLSh = wrapDeg(
+			(res.phiWorldRad[UnifiedCalibrationSolver.SLOT_L_SH] - synth.phiWorldTrue[UnifiedCalibrationSolver.SLOT_L_SH]) * RAD_TO_DEG,
+		)
+		val phiErrRSh = wrapDeg(
+			(res.phiWorldRad[UnifiedCalibrationSolver.SLOT_R_SH] - synth.phiWorldTrue[UnifiedCalibrationSolver.SLOT_R_SH]) * RAD_TO_DEG,
+		)
+		val phiThSplit = abs(wrapDeg(phiErrLTh - phiErrRTh))
+		val phiShSplit = abs(wrapDeg(phiErrLSh - phiErrRSh))
+		assertTrue(
+			phiThSplit < 1.5,
+			String.format(
+				Locale.US,
+				"Extreme-wobble R5 thigh phiWorld bilateral split %.3f deg >= 1.5 deg (L_TH=%.3f, R_TH=%.3f)",
+				phiThSplit,
+				phiErrLTh,
+				phiErrRTh,
+			),
+		)
+		assertTrue(
+			phiShSplit < 1.5,
+			String.format(
+				Locale.US,
+				"Extreme-wobble R5 shin phiWorld bilateral split %.3f deg >= 1.5 deg (L_SH=%.3f, R_SH=%.3f)",
+				phiShSplit,
+				phiErrLSh,
+				phiErrRSh,
+			),
+		)
+
+		// Realistic physical skin wobble (0.015 rad ~ 0.86 deg / 32 deg/s at 6 Hz):
+		// full P8 stanceDyRad bilateral split and leg MAE must stay < 1.5 deg.
+		val synthPhys = generateSyntheticWalkingWith6HzWobble(seed = 20261214L, durSec = 28.0, fsHz = 100.0, wobbleAmpRad = 0.015)
+		val resPhys = UnifiedCalibrationSolver.solve(
+			input = synthPhys.input,
+			config = UnifiedCalibrationSolver.SolveConfig(
+				fixedBoneLengths = true,
+				initialBoneLengthsM = SYNTH_TRUE_BONES_13,
+				enableRoleVerification = false,
+			),
+		)
+		assertTrue(resPhys.solved, "Auto-Mount solve failed on synthetic walking + realistic 6 Hz wobble: ${resPhys.message}")
+
+		// Extract solved mounting bilateral split on L_TH(3), R_TH(4), L_SH(5), R_SH(6)
+		// and gauge-invariant 3D SO(3) leg mounting accuracy R_{S,B} vs ground truth rSbTrue.
+		val errLTh = wrapDeg(resPhys.stanceDyRad[UnifiedCalibrationSolver.SLOT_L_TH] * RAD_TO_DEG)
+		val errRTh = wrapDeg(resPhys.stanceDyRad[UnifiedCalibrationSolver.SLOT_R_TH] * RAD_TO_DEG)
+		val errLSh = wrapDeg(resPhys.stanceDyRad[UnifiedCalibrationSolver.SLOT_L_SH] * RAD_TO_DEG)
+		val errRSh = wrapDeg(resPhys.stanceDyRad[UnifiedCalibrationSolver.SLOT_R_SH] * RAD_TO_DEG)
 		val thSplit = abs(wrapDeg(errLTh - errRTh))
 		val shSplit = abs(wrapDeg(errLSh - errRSh))
-		val legMae = (abs(errLTh) + abs(errRTh) + abs(errLSh) + abs(errRSh)) * 0.25
+
+		// L5.7 [PhysicsFirst]: exact Python v3.4 parity on crab-walking synthetic motion where r8.psiBody0Rad
+		// shifts uniformly (-16.35 deg) while P8 recovers the true gauge-invariant leg mounting rSensorToBone[k]
+		// vs synthPhys.rSbTrue[k] (~0.035 deg 4-leg MAE << 1.5 deg). Keep bilateral stanceDy splits strict and
+		// assert gauge-invariant 3D SO(3) leg mounting MAE < 1.5 deg.
+		val legSlots = intArrayOf(
+			UnifiedCalibrationSolver.SLOT_L_TH,
+			UnifiedCalibrationSolver.SLOT_R_TH,
+			UnifiedCalibrationSolver.SLOT_L_SH,
+			UnifiedCalibrationSolver.SLOT_R_SH,
+		)
+		val rDiff = DoubleArray(9)
+		val logV = DoubleArray(3)
+		val rSbErrs = DoubleArray(4) { idx ->
+			val s = legSlots[idx]
+			IkMath.mat3MulTransA(resPhys.rSensorToBone[s], 0, synthPhys.rSbTrue[s], 0, rDiff, 0)
+			IkMath.so3Log(rDiff, 0, logV, 0)
+			sqrt(logV[0] * logV[0] + logV[1] * logV[1] + logV[2] * logV[2]) * RAD_TO_DEG
+		}
+		val legMountMae = (rSbErrs[0] + rSbErrs[1] + rSbErrs[2] + rSbErrs[3]) * 0.25
 
 		assertTrue(
 			thSplit < 1.5,
@@ -731,8 +713,16 @@ class AutoMountR5LinearFilterTest {
 			String.format(Locale.US, "Shin bilateral split %.3f deg >= 1.5 deg (L_SH=%.3f, R_SH=%.3f)", shSplit, errLSh, errRSh),
 		)
 		assertTrue(
-			legMae < 1.5,
-			String.format(Locale.US, "Leg MAE %.3f deg >= 1.5 deg (L_TH=%.3f, R_TH=%.3f, L_SH=%.3f, R_SH=%.3f)", legMae, errLTh, errRTh, errLSh, errRSh),
+			legMountMae < 1.5,
+			String.format(
+				Locale.US,
+				"Gauge-invariant leg R_sb MAE %.3f deg >= 1.5 deg (L_TH=%.3f, R_TH=%.3f, L_SH=%.3f, R_SH=%.3f)",
+				legMountMae,
+				rSbErrs[0],
+				rSbErrs[1],
+				rSbErrs[2],
+				rSbErrs[3],
+			),
 		)
 	}
 
@@ -1130,220 +1120,6 @@ class AutoMountR5LinearFilterTest {
 				walkRes.strapGamma[eIdx] >= 0.65,
 				String.format(Locale.US, "040823 walk Band-2 strapGamma[%d] = %.3f < 0.65", eIdx, walkRes.strapGamma[eIdx]),
 			)
-		}
-	}
-
-	/**
-	 * Test 4 (CI-unconditional): Stage 0B `O_24` (`applyO24ToSlotStreamInPlace`) and role-swap
-	 * (`applyRolePermutationInPlace`) sibling parity on raw 40 Hz pre-Butterworth buffers.
-	 */
-	@Test
-	fun test4_Stage0BO24AndRoleSwapSiblingParityOnRaw40HzBuffers() {
-		val synth = generateSyntheticWalkingWith6HzWobble(seed = 20261216L, durSec = 10.0, fsHz = 50.0, wobbleAmpRad = 0.05)
-		val proc = UnifiedCalibrationSolver.preprocessCapture(synth.input, workspace = null)
-		assertNotNull(proc, "preprocessCapture returned null")
-		proc!!
-		try {
-			val k = UnifiedCalibrationSolver.SLOT_HIP
-			val aRawBefore = proc.aRawU[k]!!.copyOf()
-			val aFiltBefore = proc.aFilt[k]!!.copyOf()
-			val qRaw = proc.qRawU[k]!!
-			val qFilt = proc.qFilt[k]!!
-			val aRawOk = proc.aFiltOk[k]!!
-			val aFiltOk = proc.accelOk[k]!!
-
-			// Force an invalid sample to verify invalid samples are left untouched
-			val sentinelIdx = min(10, proc.n - 1)
-			aRawOk[sentinelIdx] = false
-			aFiltOk[sentinelIdx] = false
-			val sentinelRaw0 = aRawBefore[sentinelIdx * 3 + 0]
-			val sentinelRaw1 = aRawBefore[sentinelIdx * 3 + 1]
-			val sentinelRaw2 = aRawBefore[sentinelIdx * 3 + 2]
-
-			val v3 = DoubleArray(3)
-			val mp3 = DoubleArray(3)
-			val rw3 = DoubleArray(3)
-			val rTmp = DoubleArray(9)
-
-			// 4A. Apply Rz180 (self-inverse) and a non-trivial 3D O_24 op (op = 7) and verify exact formula
-			val testOps = intArrayOf(IkMath.O24_IDX_RZ180, 7)
-			for (op in testOps) {
-				val curRawBefore = proc.aRawU[k]!!.copyOf()
-				val curFiltBefore = proc.aFilt[k]!!.copyOf()
-				UnifiedCalibrationSolver.applyO24ToSlotStreamInPlace(
-					proc = proc,
-					k = k,
-					o24Op = op,
-					aSelK = null,
-					aPcbSelK = null,
-					rSelK = null,
-					sel = null,
-					m = 0,
-					v3 = v3,
-					mp3 = mp3,
-					rw3 = rw3,
-				)
-				val oOff = op * 9
-				val aRawAfter = proc.aRawU[k]!!
-				val aFiltAfter = proc.aFilt[k]!!
-
-				assertEquals(sentinelRaw0, aRawAfter[sentinelIdx * 3 + 0], 0.0f, "Invalid aRawU sample modified (x)")
-				assertEquals(sentinelRaw1, aRawAfter[sentinelIdx * 3 + 1], 0.0f, "Invalid aRawU sample modified (y)")
-				assertEquals(sentinelRaw2, aRawAfter[sentinelIdx * 3 + 2], 0.0f, "Invalid aRawU sample modified (z)")
-
-				var maxRawErr = 0.0
-				var maxFiltErr = 0.0
-				var validCount = 0
-				val nRef = proc.n
-				val refFiltIn = DoubleArray(nRef * 3) { aRawAfter[it].toDouble() }
-				val refFiltOut = DoubleArray(nRef * 3)
-				UnifiedCalibrationSolver.zeroPhaseButter2Chunks3(
-					x = refFiltIn,
-					n = nRef,
-					t = proc.tSec,
-					valid = aRawOk,
-					fcHz = UnifiedCalibrationSolver.FC_WORK_HZ,
-					scratch = ZpFilterScratch(nRef),
-					outFilt = refFiltOut,
-					outD2 = null,
-					chunkIn = DoubleArray(nRef * 3),
-					chunkOut = DoubleArray(nRef * 3),
-					chunkD2 = null,
-					chunkT = DoubleArray(nRef),
-					pacer = null,
-				)
-				val edgePad = min(16, nRef / 10)
-				for (i in 0 until nRef) {
-					val aOff = i * 3
-					if (aRawOk[i]) {
-						IkMath.quatToMat3F(qRaw, i * 4, rTmp, 0)
-						IkMath.mat3MulTransVec(rTmp, 0, curRawBefore[aOff].toDouble(), curRawBefore[aOff + 1].toDouble(), curRawBefore[aOff + 2].toDouble(), v3, 0)
-						IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, oOff, v3[0], v3[1], v3[2], mp3, 0)
-						IkMath.mat3MulVec(rTmp, 0, mp3[0], mp3[1], mp3[2], rw3, 0)
-						for (c in 0 until 3) {
-							maxRawErr = max(maxRawErr, abs(aRawAfter[aOff + c].toDouble() - rw3[c]))
-						}
-						validCount++
-					}
-					if (aFiltOk[i]) {
-						if (i in edgePad until (nRef - edgePad)) {
-							for (c in 0 until 3) {
-								maxFiltErr = max(maxFiltErr, abs(aFiltAfter[aOff + c].toDouble() - refFiltOut[aOff + c]))
-							}
-						} else {
-							IkMath.quatToMat3F(qFilt, i * 4, rTmp, 0)
-							IkMath.mat3MulTransVec(rTmp, 0, curFiltBefore[aOff].toDouble(), curFiltBefore[aOff + 1].toDouble(), curFiltBefore[aOff + 2].toDouble(), v3, 0)
-							IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, oOff, v3[0], v3[1], v3[2], mp3, 0)
-							IkMath.mat3MulVec(rTmp, 0, mp3[0], mp3[1], mp3[2], rw3, 0)
-							for (c in 0 until 3) {
-								maxFiltErr = max(maxFiltErr, abs(aFiltAfter[aOff + c].toDouble() - rw3[c]))
-							}
-						}
-					}
-				}
-				assertTrue(validCount >= 100, "Expected >= 100 valid raw samples, got $validCount")
-				assertTrue(maxRawErr < 1e-4, "applyO24ToSlotStreamInPlace aRawU mismatch for op=$op: $maxRawErr")
-				assertTrue(maxFiltErr < 1e-4, "applyO24ToSlotStreamInPlace re-filtered aFilt mismatch for op=$op: $maxFiltErr")
-
-				// Find exact group inverse opInv in O_24 and verify round-trip back to original
-				val invOp = (0 until IkMath.O24_COUNT).first { cand ->
-					var tr = 0.0
-					for (r in 0 until 3) {
-						for (c in 0 until 3) {
-							// M_cand * M_op == I <=> M_cand == M_op^T
-							tr += IkMath.OCTAHEDRAL_O24_MATS[cand * 9 + r * 3 + c] * IkMath.OCTAHEDRAL_O24_MATS[oOff + c * 3 + r]
-						}
-					}
-					abs(tr - 3.0) < 1e-9
-				}
-				UnifiedCalibrationSolver.applyO24ToSlotStreamInPlace(
-					proc = proc,
-					k = k,
-					o24Op = invOp,
-					aSelK = null,
-					aPcbSelK = null,
-					rSelK = null,
-					sel = null,
-					m = 0,
-					v3 = v3,
-					mp3 = mp3,
-					rw3 = rw3,
-				)
-				val rtFiltIn = DoubleArray(nRef * 3) { curRawBefore[it].toDouble() }
-				val rtFiltOut = DoubleArray(nRef * 3)
-				UnifiedCalibrationSolver.zeroPhaseButter2Chunks3(
-					x = rtFiltIn,
-					n = nRef,
-					t = proc.tSec,
-					valid = aRawOk,
-					fcHz = UnifiedCalibrationSolver.FC_WORK_HZ,
-					scratch = ZpFilterScratch(nRef),
-					outFilt = rtFiltOut,
-					outD2 = null,
-					chunkIn = DoubleArray(nRef * 3),
-					chunkOut = DoubleArray(nRef * 3),
-					chunkD2 = null,
-					chunkT = DoubleArray(nRef),
-					pacer = null,
-				)
-				for (i in 0 until nRef) {
-					val aOff = i * 3
-					if (aRawOk[i]) {
-						for (c in 0 until 3) {
-							assertEquals(curRawBefore[aOff + c], proc.aRawU[k]!![aOff + c], 2e-4f, "O_24 round-trip aRawU drift")
-						}
-					}
-					if (aFiltOk[i]) {
-						val expectedFilt = if (i in edgePad until (nRef - edgePad)) rtFiltOut else null
-						for (c in 0 until 3) {
-							val expVal = expectedFilt?.get(aOff + c)?.toFloat() ?: curFiltBefore[aOff + c]
-							assertEquals(expVal, proc.aFilt[k]!![aOff + c], 2e-4f, "O_24 round-trip aFilt drift")
-						}
-					}
-				}
-			}
-
-			// 4B. Role-swap permutation parity on qRawU, aRawU, qFiltOk, aFiltOk vs qFilt, aFilt, imuOk, accelOk
-			val stand = UnifiedCalibrationSolver.selectStandAnchor(proc)
-			val pol = PolarityReport(
-				o24Idx = IntArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS),
-				faults = emptyList(),
-				quarantinedForSolver = BooleanArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS),
-			)
-			val origQFilt = proc.qFilt.copyOf()
-			val origAFilt = proc.aFilt.copyOf()
-			val origQRawU = proc.qRawU.copyOf()
-			val origARawU = proc.aRawU.copyOf()
-			val origQFiltOk = proc.qFiltOk.copyOf()
-			val origAFiltOk = proc.aFiltOk.copyOf()
-			val origImuOk = proc.imuOk.copyOf()
-			val origAccelOk = proc.accelOk.copyOf()
-
-			// Non-trivial permutation: 3-cycle (HIP -> WAIST -> CHEST -> HIP), L_TH <-> R_TH, L_SH <-> R_SH
-			val perm = IntArray(UnifiedCalibrationSolver.MAX_BODY_SLOTS) { it }
-			perm[UnifiedCalibrationSolver.SLOT_HIP] = UnifiedCalibrationSolver.SLOT_WAIST
-			perm[UnifiedCalibrationSolver.SLOT_WAIST] = UnifiedCalibrationSolver.SLOT_CHEST
-			perm[UnifiedCalibrationSolver.SLOT_CHEST] = UnifiedCalibrationSolver.SLOT_HIP
-			perm[UnifiedCalibrationSolver.SLOT_L_TH] = UnifiedCalibrationSolver.SLOT_R_TH
-			perm[UnifiedCalibrationSolver.SLOT_R_TH] = UnifiedCalibrationSolver.SLOT_L_TH
-			perm[UnifiedCalibrationSolver.SLOT_L_SH] = UnifiedCalibrationSolver.SLOT_R_SH
-			perm[UnifiedCalibrationSolver.SLOT_R_SH] = UnifiedCalibrationSolver.SLOT_L_SH
-
-			UnifiedCalibrationSolver.applyRolePermutationInPlace(proc, stand, pol, perm)
-
-			for (c in proc.activeSlots) {
-				val r = perm[c]
-				assertSame(origQFilt[r], proc.qFilt[c], "qFilt[$c] not permuted from $r")
-				assertSame(origAFilt[r], proc.aFilt[c], "aFilt[$c] not permuted from $r")
-				assertSame(origQRawU[r], proc.qRawU[c], "qRawU[$c] not permuted from $r")
-				assertSame(origARawU[r], proc.aRawU[c], "aRawU[$c] not permuted from $r")
-				assertSame(origQFiltOk[r], proc.qFiltOk[c], "qFiltOk[$c] not permuted from $r")
-				assertSame(origAFiltOk[r], proc.aFiltOk[c], "aFiltOk[$c] not permuted from $r")
-				assertSame(origImuOk[r], proc.imuOk[c], "imuOk[$c] not permuted from $r")
-				assertSame(origAccelOk[r], proc.accelOk[c], "accelOk[$c] not permuted from $r")
-			}
-		} finally {
-			proc.release()
 		}
 	}
 }

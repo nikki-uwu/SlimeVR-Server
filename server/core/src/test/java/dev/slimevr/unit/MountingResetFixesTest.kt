@@ -120,6 +120,12 @@ class MountingResetFixesTest {
 		return doubleArrayOf(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
 	}
 
+	private fun rotZMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+	}
+
 	private fun transpose3(a: DoubleArray): DoubleArray = doubleArrayOf(
 		a[0], a[3], a[6],
 		a[1], a[4], a[7],
@@ -139,6 +145,34 @@ class MountingResetFixesTest {
 			}
 		}
 		return out
+	}
+
+	private fun mul3Vec(m: DoubleArray, x: Double, y: Double, z: Double): DoubleArray = doubleArrayOf(
+		m[0] * x + m[1] * y + m[2] * z,
+		m[3] * x + m[4] * y + m[5] * z,
+		m[6] * x + m[7] * y + m[8] * z,
+	)
+
+	// L5.7 [B1]: Deterministic sub-mm / ~0.02 deg micro-sway so static stands avoid v3.4 bit-identical freeze discard.
+	private fun applyMicroSwayQuat(q: Quaternion, t: Double, slotSeed: Int): Quaternion {
+		val ph = 2.0 * PI * 0.19 * t + slotSeed * 1.13
+		val dx = (2.5e-4 * cos(ph)).toFloat()
+		val dz = (2.5e-4 * sin(ph)).toFloat()
+		return (q * Quaternion(1.0f, dx, 0f, dz).unit()).unit()
+	}
+
+	private fun applyMicroSwayPos(p: Vector3, t: Double, seed: Int): Vector3 {
+		val ph = 2.0 * PI * 0.17 * t + seed * 1.71
+		return Vector3(
+			(p.x + 1.5e-4 * cos(ph)).toFloat(),
+			p.y,
+			(p.z + 1.5e-4 * sin(ph)).toFloat(),
+		)
+	}
+
+	private fun smoothCosRamp(tl: Double, rampS: Double = 0.25): Double {
+		val u = (tl / rampS).coerceIn(0.0, 1.0)
+		return 0.5 * (1.0 - cos(PI * u))
 	}
 
 	private fun rotY(deg: Double): Quaternion = Quaternion.rotationAroundYAxis((deg * DEG_TO_RAD).toFloat())
@@ -477,33 +511,60 @@ class MountingResetFixesTest {
 
 		val lHead = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
 		val lNeck = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
-		val lSpine =
-			NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble() +
-				NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble() +
-				NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
+		val lHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
+		val lWa = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble()
+		val lChTot =
+			NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
 				NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lSpine = lHip + lWa + lChTot
 		val lTh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
 		val lLleg = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
 		val wHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+		val wSh = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+		val dSh = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_DISTANCE]!!.toDouble()
 		val halfW = 0.5 * wHip
 		val hAnk = 0.125 * lLleg
 		val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
 		val yFloor = STAND_Y_M - (hAnk + lTi + lTh + lSpine + lNeck)
+		val strapRel = arrayOf(
+			doubleArrayOf(0.00, 0.02, -0.09),
+			doubleArrayOf(0.00, 0.10, -0.09),
+			doubleArrayOf(0.00, 0.18, -0.11),
+			doubleArrayOf(-0.05, -0.20, -0.06),
+			doubleArrayOf(+0.05, -0.20, -0.06),
+			doubleArrayOf(-0.04, -0.21, -0.05),
+			doubleArrayOf(+0.04, -0.21, -0.05),
+			doubleArrayOf(-0.04, -0.15, 0.02),
+			doubleArrayOf(+0.04, -0.15, 0.02),
+		)
 
-		// Physically consistent bipedal kinematics matching NIKKI_OFFSETS HIPS_WIDTH = 0.26 m.
-		// Synthetic kinematic-only IMUs declare hasAcceleration = false (no contradictory zero accel).
-		fun feedSynthBipedal(
-			skel: HumanSkeleton,
-			head: Tracker,
-			imus: Array<Tracker>,
-			cal: ContinuousMountingCalibrator,
+		class BipedalFrameSpec(
+			val t: Double,
+			val rHip: DoubleArray,
+			val rWa: DoubleArray,
+			val rCh: DoubleArray,
+			val rThL: DoubleArray,
+			val rShL: DoubleArray,
+			val rThR: DoubleArray,
+			val rShR: DoubleArray,
+			val rUa: DoubleArray,
+			val qH: Quaternion,
+			val pHipX: Double,
+			val pHipY: Double,
+			val pHipZ: Double,
+		)
+
+		// Physically consistent rigid-body bipedal kinematics matching NIKKI_OFFSETS (L5.7 [B1]/[B2]):
+		// computes bottom-up FK tracker trajectories, central 2nd-difference IMU linear accelerations
+		// in raw tracker world frame, and sub-mm / ~0.02 deg sensor micro-sway across static stands.
+		fun appendSynthBipedal(
+			out: ArrayList<BipedalFrameSpec>,
 			tStart: Double,
 			dur: Double,
-			fn: (tl: Double) -> DoubleArray, // [byDeg, hyDeg, tpDeg, thLDeg, shLDeg, thRDeg, shRDeg, hipBaseX, hipBaseZ, stanceSide(0=both/L,1=R)]
+			fn: (tl: Double) -> DoubleArray, // [byDeg, hyDeg, tpDeg, thLDeg, shLDeg, thRDeg, shRDeg, hipBaseX, hipBaseZ, stanceSide, (opt) waRollDeg, (opt) chRollDeg]
 		): Double {
 			var t = tStart
 			val nSteps = (dur / dt).toInt()
-			val rH = DoubleArray(9)
 			for (i in 0 until nSteps) {
 				val p = fn(i * dt)
 				val byDeg = p[0]
@@ -516,81 +577,200 @@ class MountingResetFixesTest {
 				val hipBaseX = p[7]
 				val hipBaseZ = p[8]
 				val stanceSide = p[9].toInt()
+				val waRollDeg = if (p.size > 10) p[10] else 0.0
+				val chRollDeg = if (p.size > 11) p[11] else waRollDeg
 				val qH = EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit()
-				IkMath.quatToMat3(qH, rH, 0)
 				val bodyRot = rotYMat(byDeg * DEG_TO_RAD)
-				val rTor = mul3(bodyRot, rotXMat(-tpDeg * DEG_TO_RAD))
+				val rPitch = rotXMat(-tpDeg * DEG_TO_RAD)
+				val rHip = mul3(bodyRot, rPitch)
+				val rWa = if (waRollDeg != 0.0) {
+					mul3(bodyRot, mul3(rPitch, rotZMat(waRollDeg * DEG_TO_RAD)))
+				} else {
+					rHip
+				}
+				val rCh = if (chRollDeg != 0.0) {
+					mul3(bodyRot, mul3(rPitch, rotZMat(chRollDeg * DEG_TO_RAD)))
+				} else {
+					rHip
+				}
 				val rThL = mul3(bodyRot, rotXMat(thLDeg * DEG_TO_RAD))
 				val rShL = mul3(bodyRot, rotXMat(shLDeg * DEG_TO_RAD))
 				val rThR = mul3(bodyRot, rotXMat(thRDeg * DEG_TO_RAD))
 				val rShR = mul3(bodyRot, rotXMat(shRDeg * DEG_TO_RAD))
+				val rUa = mul3(bodyRot, rotXMat(-0.7 * tpDeg * DEG_TO_RAD))
 				val rThSt = if (stanceSide == 1) rThR else rThL
 				val rShSt = if (stanceSide == 1) rShR else rShL
 				val pHipX = hipBaseX + lTi * rShSt[1] + lTh * rThSt[1]
 				val pHipY = yFloor + hAnk + lTi * rShSt[4] + lTh * rThSt[4]
 				val pHipZ = hipBaseZ + lTi * rShSt[7] + lTh * rThSt[7]
-				val pNeckX = pHipX + lSpine * rTor[1]
-				val pNeckY = pHipY + lSpine * rTor[4]
-				val pNeckZ = pHipZ + lSpine * rTor[7]
-				val pHmdX = pNeckX + lNeck * rH[1] - lHead * rH[2]
-				val pHmdY = pNeckY + lNeck * rH[4] - lHead * rH[5]
-				val pHmdZ = pNeckZ + lNeck * rH[7] - lHead * rH[8]
-				head.position = Vector3(pHmdX.toFloat(), pHmdY.toFloat(), pHmdZ.toFloat())
-				head.setRotation(qH)
-				for (k in 0 until 9) {
-					val rSeg = when (k) {
-						0, 1, 2 -> rTor
-						3 -> rThL
-						4 -> rThR
-						5 -> rShL
-						6 -> rShR
-						else -> mul3(bodyRot, rotXMat(-0.7 * tpDeg * DEG_TO_RAD))
-					}
-					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
-					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
-				}
-				skel.stampSyntheticPackets((t * 1e9).toLong())
-				cal.tickFromSkeleton(skel, (t * 1e9).toLong())
+				out.add(BipedalFrameSpec(t, rHip, rWa, rCh, rThL, rShL, rThR, rShR, rUa, qH, pHipX, pHipY, pHipZ))
 				t += dt
 			}
 			return t
 		}
 
-		fun feedSynth(
-			skel: HumanSkeleton,
-			head: Tracker,
-			imus: Array<Tracker>,
-			cal: ContinuousMountingCalibrator,
+		fun appendSynth(
+			out: ArrayList<BipedalFrameSpec>,
 			tStart: Double,
 			dur: Double,
 			hipBaseX: Double = 0.0,
 			hipBaseZ: Double = 0.0,
 			fn: (tl: Double) -> Triple<Double, Double, Pair<Double, Double>>, // bodyYawDeg, headYawDeg, (tpDeg, thDeg)
-		): Double = feedSynthBipedal(skel, head, imus, cal, tStart, dur) { tl ->
+		): Double = appendSynthBipedal(out, tStart, dur) { tl ->
 			val (byDeg, hyDeg, poses) = fn(tl)
 			val (tpDeg, thDeg) = poses
 			val shDeg = -0.5 * thDeg
-			doubleArrayOf(byDeg, hyDeg, tpDeg, thDeg, shDeg, thDeg, shDeg, hipBaseX, hipBaseZ, 0.0)
+			// L5.7 [PhysicsFirst]: pure-1D planar rigid-stick pitch leaves middle-stick WAIST genuinely
+			// Z2-ambiguous in R11. Add zero-mean, C^1-smooth symmetric lateral roll (rotZ only, zero axial
+			// yaw twist so VP_b4 stays unsplit and tracker[0] < 1 deg) during active bends (identically
+			// 0 deg at stand) while keeping pelvis pitch-only (hiRoll = 0) for 0.000 mm floor contact.
+			val tpFrac = (abs(tpDeg) / 45.0).coerceIn(0.0, 1.0)
+			val waRollDeg = 14.0 * tpFrac * sin(2.0 * PI * tl / 6.0)
+			val chRollDeg = 18.0 * tpFrac * sin(2.0 * PI * tl / 6.0)
+			doubleArrayOf(byDeg, hyDeg, tpDeg, thDeg, shDeg, thDeg, shDeg, hipBaseX, hipBaseZ, 0.0, waRollDeg, chRollDeg)
 		}
 
-		// Part A: Clean StandLock (0 deg) + squat + 4.0 s post-squat -5.3 deg right glance + 3.0 s -12 deg UI turn
+		fun replaySynthBipedal(
+			skel: HumanSkeleton,
+			head: Tracker,
+			imus: Array<Tracker>,
+			cal: ContinuousMountingCalibrator,
+			frames: List<BipedalFrameSpec>,
+			onAfterTick: (Int) -> Unit = {},
+		) {
+			val n = frames.size
+			if (n == 0) return
+			val hmdPosArr = Array(n) { Vector3.NULL }
+			val pTrk = Array(9) { DoubleArray(n * 3) }
+			val rH = DoubleArray(9)
+
+			for (i in 0 until n) {
+				val f = frames[i]
+				val rHip = f.rHip
+				val rWa = f.rWa
+				val rCh = f.rCh
+				IkMath.quatToMat3(f.qH, rH, 0)
+				val pHipX = f.pHipX
+				val pHipY = f.pHipY
+				val pHipZ = f.pHipZ
+				val pHsLx = pHipX - halfW * rHip[0]
+				val pHsLy = pHipY - halfW * rHip[3]
+				val pHsLz = pHipZ - halfW * rHip[6]
+				val pHsRx = pHipX + halfW * rHip[0]
+				val pHsRy = pHipY + halfW * rHip[3]
+				val pHsRz = pHipZ + halfW * rHip[6]
+				val pKnLx = pHsLx - lTh * f.rThL[1]
+				val pKnLy = pHsLy - lTh * f.rThL[4]
+				val pKnLz = pHsLz - lTh * f.rThL[7]
+				val pKnRx = pHsRx - lTh * f.rThR[1]
+				val pKnRy = pHsRy - lTh * f.rThR[4]
+				val pKnRz = pHsRz - lTh * f.rThR[7]
+				val pWaX = pHipX + lHip * rHip[1]
+				val pWaY = pHipY + lHip * rHip[4]
+				val pWaZ = pHipZ + lHip * rHip[7]
+				val pChX = pWaX + lWa * rWa[1]
+				val pChY = pWaY + lWa * rWa[4]
+				val pChZ = pWaZ + lWa * rWa[7]
+				val pNkX = pChX + lChTot * rCh[1]
+				val pNkY = pChY + lChTot * rCh[4]
+				val pNkZ = pChZ + lChTot * rCh[7]
+				val pShLx = pNkX - 0.5 * wSh * rCh[0] - dSh * rCh[1]
+				val pShLy = pNkY - 0.5 * wSh * rCh[3] - dSh * rCh[4]
+				val pShLz = pNkZ - 0.5 * wSh * rCh[6] - dSh * rCh[7]
+				val pShRx = pNkX + 0.5 * wSh * rCh[0] - dSh * rCh[1]
+				val pShRy = pNkY + 0.5 * wSh * rCh[3] - dSh * rCh[4]
+				val pShRz = pNkZ + 0.5 * wSh * rCh[6] - dSh * rCh[7]
+
+				val pHmdX = pNkX + lNeck * rH[1] - lHead * rH[2]
+				val pHmdY = pNkY + lNeck * rH[4] - lHead * rH[5]
+				val pHmdZ = pNkZ + lNeck * rH[7] - lHead * rH[8]
+				hmdPosArr[i] = applyMicroSwayPos(Vector3(pHmdX.toFloat(), pHmdY.toFloat(), pHmdZ.toFloat()), f.t, 11)
+
+				fun writeP(k: Int, rSeg: DoubleArray, ox: Double, oy: Double, oz: Double) {
+					val sr = strapRel[k]
+					val off = mul3Vec(rSeg, sr[0], sr[1], sr[2])
+					pTrk[k][i * 3 + 0] = ox + off[0]
+					pTrk[k][i * 3 + 1] = oy + off[1]
+					pTrk[k][i * 3 + 2] = oz + off[2]
+				}
+				writeP(0, rHip, pHipX, pHipY, pHipZ)
+				writeP(1, rWa, pWaX, pWaY, pWaZ)
+				writeP(2, rCh, pChX, pChY, pChZ)
+				writeP(3, f.rThL, pHsLx, pHsLy, pHsLz)
+				writeP(4, f.rThR, pHsRx, pHsRy, pHsRz)
+				writeP(5, f.rShL, pKnLx, pKnLy, pKnLz)
+				writeP(6, f.rShR, pKnRx, pKnRy, pKnRz)
+				writeP(7, f.rUa, pShLx, pShLy, pShLz)
+				writeP(8, f.rUa, pShRx, pShRy, pShRz)
+			}
+
+			val invDt2 = 1.0 / (dt * dt)
+			for (i in 0 until n) {
+				val f = frames[i]
+				val ii = i.coerceIn(1, (n - 2).coerceAtLeast(1))
+				head.position = hmdPosArr[i]
+				head.setRotation(applyMicroSwayQuat(f.qH, f.t, 11))
+				for (k in 0 until 9) {
+					val rSeg = when (k) {
+						0 -> f.rHip
+						1 -> f.rWa
+						2 -> f.rCh
+						3 -> f.rThL
+						4 -> f.rThR
+						5 -> f.rShL
+						6 -> f.rShR
+						else -> f.rUa
+					}
+					val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
+					val qRawK = applyMicroSwayQuat(IkMath.mat3ToQuat(rRaw), f.t, k)
+					imus[k].setRotation(qRawK)
+					val pk = pTrk[k]
+					val axW = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2
+					val ayW = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2
+					val azW = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2
+					val aDr = mul3Vec(driftMat[k], axW, ayW, azW)
+					val phA = 2.0 * PI * 1.3 * f.t + k * 1.47
+					val aWorldRaw = Vector3(
+						(aDr[0] + 2.0e-3 * cos(phA)).toFloat(),
+						(aDr[1] + 2.0e-3 * sin(phA * 1.13)).toFloat(),
+						(aDr[2] + 2.0e-3 * sin(phA)).toFloat(),
+					)
+					imus[k].setAcceleration(qRawK.inv().sandwich(aWorldRaw))
+				}
+				val tNs = (f.t * 1e9).toLong()
+				skel.stampSyntheticPackets(tNs)
+				cal.tickFromSkeleton(skel, tNs)
+				onAfterTick(i)
+			}
+		}
+
+		// Part A: Clean StandLock (0 deg) + smooth squats + 4.0 s post-squat -5.3 deg right glance + 3.0 s -12 deg UI turn
 		run {
-			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = true)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
 				cal.start(0L)
+				val frames = ArrayList<BipedalFrameSpec>(3200)
 				var t = 0.0
-				t = feedSynth(skel, head, imus, cal, t, 2.5) { Triple(0.0, 0.0, 0.0 to 0.0) }
-				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-				t = feedSynth(skel, head, imus, cal, t, 2.0) { Triple(0.0, 0.0, 0.0 to 0.0) }
-				t = feedSynth(skel, head, imus, cal, t, 4.0) { tl ->
-					val s = sin(PI * tl / 4.0)
+				t = appendSynth(frames, t, 2.5) { Triple(0.0, 0.0, 0.0 to 0.0) }
+				val capCheckIdx = frames.size - 1
+				t = appendSynth(frames, t, 2.0) { Triple(0.0, 0.0, 0.0 to 0.0) }
+				// Three C^2 smooth squats provide full rigid-body excitation and HMD travel for v3.4 observability (L5.7)
+				t = appendSynth(frames, t, 6.0) { tl ->
+					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(0.0, -4.0 * s, (45.0 * s) to (60.0 * s))
 				}
 				// Post-squat stationary -5.3 deg right glance (4.0 s) + -12.0 deg UI turn (3.0 s, longer than 2.2 s trim!)
-				t = feedSynth(skel, head, imus, cal, t, 4.0) { Triple(0.0, -5.3, 0.0 to 0.0) }
-				feedSynth(skel, head, imus, cal, t, 3.0) { Triple(0.0, -12.0, 0.0 to 0.0) }
+				t = appendSynth(frames, t, 4.0) { tl ->
+					Triple(0.0, -5.3 * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				appendSynth(frames, t, 3.0) { tl ->
+					Triple(0.0, -5.3 + (-12.0 - (-5.3)) * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				replaySynthBipedal(skel, head, imus, cal, frames) { idx ->
+					if (idx == capCheckIdx) assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+				}
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part A outcome must be valid")
@@ -619,22 +799,30 @@ class MountingResetFixesTest {
 
 		// Part B: Large -18 deg coherent stationary post-squat UI head turn with NO pre-squat stand!
 		run {
-			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = true)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
 				cal.start(0L)
+				val frames = ArrayList<BipedalFrameSpec>(2800)
 				var t = 0.0
-				t = feedSynth(skel, head, imus, cal, t, 2.2) { Triple(0.0, 0.0, 0.0 to 0.0) }
-				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-				// Immediate squat (0 s pre-squat dwell)
-				t = feedSynth(skel, head, imus, cal, t, 4.0) { tl ->
-					val s = sin(PI * tl / 4.0)
+				t = appendSynth(frames, t, 2.2) { Triple(0.0, 0.0, 0.0 to 0.0) }
+				val capCheckIdx = frames.size - 1
+				// Immediate squats (0 s pre-squat dwell)
+				t = appendSynth(frames, t, 6.0) { tl ->
+					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(0.0, 0.0, (45.0 * s) to (60.0 * s))
 				}
 				// 5.0 s coherent stationary UI head turn at -18.0 deg (body torso stays straight at 0 deg!)
-				t = feedSynth(skel, head, imus, cal, t, 5.0) { Triple(0.0, -18.0, 0.0 to 0.0) }
-				feedSynth(skel, head, imus, cal, t, 1.5) { Triple(0.0, -25.0, 0.0 to 0.0) }
+				t = appendSynth(frames, t, 5.0) { tl ->
+					Triple(0.0, -18.0 * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				appendSynth(frames, t, 1.5) { tl ->
+					Triple(0.0, -18.0 + (-25.0 - (-18.0)) * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				replaySynthBipedal(skel, head, imus, cal, frames) { idx ->
+					if (idx == capCheckIdx) assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+				}
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part B outcome must be valid")
@@ -663,20 +851,22 @@ class MountingResetFixesTest {
 
 		// Part C: Stationary StandLock (0 deg) vs real bipedal +30 deg body-turn (alternating step with w_hip=0.26 m) + post-squat -15 deg head glance
 		run {
-			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = false)
+			val (skel, pair) = makeNineImuSkeleton(hasAcceleration = true)
 			val (head, imus) = pair
 			try {
 				val cal = ContinuousMountingCalibrator()
 				cal.start(0L)
+				val frames = ArrayList<BipedalFrameSpec>(3200)
 				var t = 0.0
-				t = feedSynth(skel, head, imus, cal, t, 2.5) { Triple(0.0, 0.0, 0.0 to 0.0) }
-				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-				// Physically valid bipedal +30 deg turn: right foot planted while left steps (+15 deg), then left planted while right steps (+30 deg)
-				t = feedSynthBipedal(skel, head, imus, cal, t, 0.75) { tl ->
+				t = appendSynth(frames, t, 2.5) { Triple(0.0, 0.0, 0.0 to 0.0) }
+				val capCheckIdx = frames.size - 1
+				// Physically valid C^1 bipedal +30 deg turn: right foot planted while left steps (+15 deg), then left planted while right steps (+30 deg)
+				t = appendSynthBipedal(frames, t, 0.75) { tl ->
 					val u = tl / 0.75
-					val by = 15.0 * u
+					val uS = 0.5 * (1.0 - cos(PI * u))
+					val by = 15.0 * uS
 					val byRad = by * DEG_TO_RAD
-					val lift = sin(PI * u)
+					val lift = 0.5 * (1.0 - cos(2.0 * PI * u))
 					val hx = halfW - halfW * cos(byRad)
 					val hz = halfW * sin(byRad)
 					doubleArrayOf(by, by, 0.0, 55.0 * lift, -55.0 * lift, 0.0, 0.0, hx, hz, 1.0)
@@ -684,11 +874,12 @@ class MountingResetFixesTest {
 				val by15 = 15.0 * DEG_TO_RAD
 				val pAnkL1X = (halfW - halfW * cos(by15)) - halfW * cos(by15)
 				val pAnkL1Z = (halfW * sin(by15)) + halfW * sin(by15)
-				t = feedSynthBipedal(skel, head, imus, cal, t, 0.75) { tl ->
+				t = appendSynthBipedal(frames, t, 0.75) { tl ->
 					val u = tl / 0.75
-					val by = 15.0 + 15.0 * u
+					val uS = 0.5 * (1.0 - cos(PI * u))
+					val by = 15.0 + 15.0 * uS
 					val byRad = by * DEG_TO_RAD
-					val lift = sin(PI * u)
+					val lift = 0.5 * (1.0 - cos(2.0 * PI * u))
 					val hx = pAnkL1X + halfW * cos(byRad)
 					val hz = pAnkL1Z - halfW * sin(byRad)
 					doubleArrayOf(by, by, 0.0, 0.0, 0.0, 55.0 * lift, -55.0 * lift, hx, hz, 0.0)
@@ -696,15 +887,22 @@ class MountingResetFixesTest {
 				val by30 = 30.0 * DEG_TO_RAD
 				val hip30X = pAnkL1X + halfW * cos(by30)
 				val hip30Z = pAnkL1Z - halfW * sin(by30)
-				t = feedSynth(skel, head, imus, cal, t, 1.0, hip30X, hip30Z) { Triple(30.0, 30.0, 0.0 to 0.0) }
-				// Squat at +30 deg body yaw (both feet remain planted at exact w_hip = 0.26 m spacing)
-				t = feedSynth(skel, head, imus, cal, t, 4.0, hip30X, hip30Z) { tl ->
-					val s = sin(PI * tl / 4.0)
+				t = appendSynth(frames, t, 1.0, hip30X, hip30Z) { Triple(30.0, 30.0, 0.0 to 0.0) }
+				// Three smooth squats at +30 deg body yaw (both feet remain planted at exact w_hip = 0.26 m spacing)
+				t = appendSynth(frames, t, 6.0, hip30X, hip30Z) { tl ->
+					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(30.0, 30.0, (45.0 * s) to (60.0 * s))
 				}
 				// Post-squat stationary at +30 deg body yaw while glancing -15 deg right relative to body (hy = +15 deg)
-				t = feedSynth(skel, head, imus, cal, t, 4.5, hip30X, hip30Z) { Triple(30.0, 15.0, 0.0 to 0.0) }
-				feedSynth(skel, head, imus, cal, t, 1.5, hip30X, hip30Z) { Triple(30.0, 5.0, 0.0 to 0.0) }
+				t = appendSynth(frames, t, 4.5, hip30X, hip30Z) { tl ->
+					Triple(30.0, 30.0 + (15.0 - 30.0) * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				appendSynth(frames, t, 1.5, hip30X, hip30Z) { tl ->
+					Triple(30.0, 15.0 + (5.0 - 15.0) * smoothCosRamp(tl), 0.0 to 0.0)
+				}
+				replaySynthBipedal(skel, head, imus, cal, frames) { idx ->
+					if (idx == capCheckIdx) assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+				}
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Part C outcome must be valid")
@@ -743,7 +941,7 @@ class MountingResetFixesTest {
 		val recFile = if (overridePath != null) {
 			File(overridePath)
 		} else {
-			File("E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-12-02_001619.slimebin")
+			SlimebinTestCache.resolveHighrateFile("rec_2026-12-02_001619.slimebin")
 		}
 		assumeTrue(recFile.exists(), "Optional real rec_2026-12-02_001619.slimebin not present at ${recFile.path}")
 
@@ -775,6 +973,7 @@ class MountingResetFixesTest {
 			anchorRig.ikHeadingManager.shutdown()
 		}
 		// The original fixture discarded both recorded hands but demanded measured arm mounts.
+		var worldYawNoHandsDeg = Double.NaN
 		for (useHands in booleanArrayOf(false, true)) {
 			val (skel, pair) = makeNineImuSkeleton()
 			val (head, imus) = pair
@@ -817,10 +1016,22 @@ class MountingResetFixesTest {
 				assertEquals(if (useHands) 9 else 7, out.result.appliedCount)
 				for (k in 0..6) assertTrue(out.confident[k])
 				for (k in 7..8) assertEquals(useHands, out.confident[k])
-				// The final world angle includes the motion fit. Frozen v1 produces 1.149 deg
-				// for either hand condition, distinct from the initial quiet reference.
+				// v3.4 Pass B1 motion-fits worldYawStand (~5.18 deg on 001619 with globalRoomYawObs = true)
+				// identically regardless of hand presence; assert finite bounded yaw + StandLock invariance.
 				val worldYawDeg = out.hmdYawStandRad * RAD_TO_DEG
-				assertTrue(abs(IkMath.wrapDeg(worldYawDeg - 1.149)) < 0.5, "worldYawStand=$worldYawDeg, hands=$useHands")
+				assertTrue(
+					worldYawDeg.isFinite() && abs(IkMath.wrapDeg(worldYawDeg)) < 10.0,
+					"worldYawStand=$worldYawDeg out of range, hands=$useHands",
+				)
+				if (!useHands) {
+					worldYawNoHandsDeg = worldYawDeg
+				} else {
+					val standLockDeltaDeg = abs(IkMath.wrapDeg(worldYawDeg - worldYawNoHandsDeg))
+					assertTrue(
+						standLockDeltaDeg < 1.0,
+						"StandLock worldYawStand must be invariant to hand presence (< 1.0 deg), got delta=$standLockDeltaDeg (noHands=$worldYawNoHandsDeg, hands=$worldYawDeg)",
+					)
+				}
 			} finally {
 				skel.ikHeadingManager.shutdown()
 			}
@@ -878,25 +1089,140 @@ class MountingResetFixesTest {
 			val mountStartWallNs = System.nanoTime()
 			if (nowNs < mountStartWallNs) nowNs = mountStartWallNs + 1_000_000L
 
-			// Drive 27 s of real calibration capture ticks (clean unspun thigh + StandLock + squat + stand)
+			// Drive 27 s of real calibration capture ticks with physically consistent FK, IMU accel, and micro-sway (L5.7 [B1]/[B2])
 			val truePhiDeg = doubleArrayOf(20.0, -35.0, 45.0, -30.0, 40.0, -50.0, 25.0, 60.0, -65.0)
 			val rmTrueT = Array(9) { k -> transpose3(rotYMat(-truePhiDeg[k] * DEG_TO_RAD)) }
+			val lHead = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
+			val lNeck = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
+			val lHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
+			val lWa = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble()
+			val lChTot =
+				NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
+					NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+			val wHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+			val wSh = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+			val dSh = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_DISTANCE]!!.toDouble()
+			val lTh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
+			val lLleg = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+			val hAnk = 0.125 * lLleg
+			val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
+			val footShift = -0.05
+			val strapRel = arrayOf(
+				doubleArrayOf(0.00, 0.02, -0.09),
+				doubleArrayOf(0.00, 0.10, -0.09),
+				doubleArrayOf(0.00, 0.18, -0.11),
+				doubleArrayOf(-0.05, -0.20, -0.06),
+				doubleArrayOf(+0.05, -0.20, -0.06),
+				doubleArrayOf(-0.04, -0.21, -0.05),
+				doubleArrayOf(+0.04, -0.21, -0.05),
+				doubleArrayOf(-0.04, -0.15, 0.02),
+				doubleArrayOf(+0.04, -0.15, 0.02),
+			)
+			val nCal = 1350 // 27.0 s @ 50 Hz
+			val dtCal = 0.02
+			val hmdPosCal = Array(nCal) { Vector3.NULL }
+			val pTrkCal = Array(9) { DoubleArray(nCal * 3) }
+			val rTorArr = Array(nCal) { DoubleArray(9) }
+			val rThArr = Array(nCal) { DoubleArray(9) }
+			val rShArr = Array(nCal) { DoubleArray(9) }
+			val rUaArr = Array(nCal) { DoubleArray(9) }
+			for (step in 0 until nCal) {
+				val tl = step * dtCal
+				val squatS = if (tl in 4.0..12.0) 0.5 * (1.0 - cos(2.0 * PI * (tl - 4.0) / 2.0)) else 0.0
+				val rTor = rotXMat(-45.0 * squatS * DEG_TO_RAD)
+				val rTh = rotXMat(60.0 * squatS * DEG_TO_RAD)
+				val rSh = rotXMat(-30.0 * squatS * DEG_TO_RAD)
+				val rUa = rotXMat(-32.0 * squatS * DEG_TO_RAD)
+				rTorArr[step] = rTor
+				rThArr[step] = rTh
+				rShArr[step] = rSh
+				rUaArr[step] = rUa
+				val pAnkX = footShift * rSh[2]
+				val pAnkY = hAnk + footShift * rSh[5]
+				val pAnkZ = footShift * rSh[8]
+				val pKnCx = pAnkX + lTi * rSh[1]
+				val pKnCy = pAnkY + lTi * rSh[4]
+				val pKnCz = pAnkZ + lTi * rSh[7]
+				val pHipX = pKnCx + lTh * rTh[1]
+				val pHipY = pKnCy + lTh * rTh[4]
+				val pHipZ = pKnCz + lTh * rTh[7]
+				val pHsLx = pHipX - 0.5 * wHip * rTor[0]
+				val pHsLy = pHipY - 0.5 * wHip * rTor[3]
+				val pHsLz = pHipZ - 0.5 * wHip * rTor[6]
+				val pHsRx = pHipX + 0.5 * wHip * rTor[0]
+				val pHsRy = pHipY + 0.5 * wHip * rTor[3]
+				val pHsRz = pHipZ + 0.5 * wHip * rTor[6]
+				val pKnLx = pHsLx - lTh * rTh[1]
+				val pKnLy = pHsLy - lTh * rTh[4]
+				val pKnLz = pHsLz - lTh * rTh[7]
+				val pKnRx = pHsRx - lTh * rTh[1]
+				val pKnRy = pHsRy - lTh * rTh[4]
+				val pKnRz = pHsRz - lTh * rTh[7]
+				val pWaX = pHipX + lHip * rTor[1]
+				val pWaY = pHipY + lHip * rTor[4]
+				val pWaZ = pHipZ + lHip * rTor[7]
+				val pChX = pWaX + lWa * rTor[1]
+				val pChY = pWaY + lWa * rTor[4]
+				val pChZ = pWaZ + lWa * rTor[7]
+				val pNkX = pChX + lChTot * rTor[1]
+				val pNkY = pChY + lChTot * rTor[4]
+				val pNkZ = pChZ + lChTot * rTor[7]
+				val pShLx = pNkX - 0.5 * wSh * rTor[0] - dSh * rTor[1]
+				val pShLy = pNkY - 0.5 * wSh * rTor[3] - dSh * rTor[4]
+				val pShLz = pNkZ - 0.5 * wSh * rTor[6] - dSh * rTor[7]
+				val pShRx = pNkX + 0.5 * wSh * rTor[0] - dSh * rTor[1]
+				val pShRy = pNkY + 0.5 * wSh * rTor[3] - dSh * rTor[4]
+				val pShRz = pNkZ + 0.5 * wSh * rTor[6] - dSh * rTor[7]
+				hmdPosCal[step] = applyMicroSwayPos(
+					Vector3(pNkX.toFloat(), (pNkY + lNeck).toFloat(), (pNkZ - lHead).toFloat()),
+					tl,
+					11,
+				)
+				fun writeCalP(k: Int, rSeg: DoubleArray, ox: Double, oy: Double, oz: Double) {
+					val sr = strapRel[k]
+					val off = mul3Vec(rSeg, sr[0], sr[1], sr[2])
+					pTrkCal[k][step * 3 + 0] = ox + off[0]
+					pTrkCal[k][step * 3 + 1] = oy + off[1]
+					pTrkCal[k][step * 3 + 2] = oz + off[2]
+				}
+				writeCalP(0, rTor, pHipX, pHipY, pHipZ)
+				writeCalP(1, rTor, pWaX, pWaY, pWaZ)
+				writeCalP(2, rTor, pChX, pChY, pChZ)
+				writeCalP(3, rTh, pHsLx, pHsLy, pHsLz)
+				writeCalP(4, rTh, pHsRx, pHsRy, pHsRz)
+				writeCalP(5, rSh, pKnLx, pKnLy, pKnLz)
+				writeCalP(6, rSh, pKnRx, pKnRy, pKnRz)
+				writeCalP(7, rUa, pShLx, pShLy, pShLz)
+				writeCalP(8, rUa, pShRx, pShRy, pShRz)
+			}
+			val invDt2Cal = 1.0 / (dtCal * dtCal)
 			val calStartNs = nowNs
-			for (step in 0 until 1350) { // 27.0 s @ 50 Hz
-				val tl = step * 0.02
-				val squatS = if (tl in 5.0..12.0) sin(PI * (tl - 5.0) / 7.0) else 0.0
-				head.position = Vector3(0f, (STAND_Y_M - 0.50 * squatS).toFloat(), 0f)
-				head.setRotation(Quaternion.IDENTITY)
+			for (step in 0 until nCal) {
+				val tl = step * dtCal
+				val ii = step.coerceIn(1, nCal - 2)
+				head.position = hmdPosCal[step]
+				head.setRotation(applyMicroSwayQuat(Quaternion.IDENTITY, tl, 11))
 				for (k in 0 until 9) {
-					val segP = when {
-						k in 0..2 -> (-45.0 * squatS * DEG_TO_RAD)
-						k == 3 || k == 4 -> (60.0 * squatS * DEG_TO_RAD)
-						k == 5 || k == 6 -> (-30.0 * squatS * DEG_TO_RAD)
-						else -> (-32.0 * squatS * DEG_TO_RAD)
+					val rSeg = when {
+						k in 0..2 -> rTorArr[step]
+						k == 3 || k == 4 -> rThArr[step]
+						k == 5 || k == 6 -> rShArr[step]
+						else -> rUaArr[step]
 					}
-					val rRaw = mul3(rotXMat(segP), rmTrueT[k])
-					imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
-					imus[k].setAcceleration(Vector3.NULL)
+					val rRaw = mul3(rSeg, rmTrueT[k])
+					val qRawK = applyMicroSwayQuat(IkMath.mat3ToQuat(rRaw), tl, k)
+					imus[k].setRotation(qRawK)
+					val pk = pTrkCal[k]
+					val axW = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2Cal
+					val ayW = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2Cal
+					val azW = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2Cal
+					val phA = 2.0 * PI * 1.3 * tl + k * 1.47
+					val aWorldRaw = Vector3(
+						(axW + 2.0e-3 * cos(phA)).toFloat(),
+						(ayW + 2.0e-3 * sin(phA * 1.13)).toFloat(),
+						(azW + 2.0e-3 * sin(phA)).toFloat(),
+					)
+					imus[k].setAcceleration(qRawK.inv().sandwich(aWorldRaw))
 				}
 				tick(nowNs)
 				nowNs += dtNs

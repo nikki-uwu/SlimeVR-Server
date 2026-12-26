@@ -17,7 +17,6 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
-import java.io.File
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -39,15 +38,9 @@ class LegTweaksSeatedKneeTest {
 			SkeletonConfigOffsets.SHOULDERS_WIDTH to 0.35f,
 		)
 
-		private val REC_043013 = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-25_043013.slimebin",
-		)
-		private val REC_031027 = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-25_031027.slimebin",
-		)
-		private val REC_105837 = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_105837.slimebin",
-		)
+		private val REC_043013 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_043013.slimebin")
+		private val REC_031027 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_031027.slimebin")
+		private val REC_105837 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_105837.slimebin")
 
 		private fun pitchX(deg: Float): Quaternion = Quaternion.fromRotationVector(Math.toRadians(deg.toDouble()).toFloat(), 0f, 0f)
 

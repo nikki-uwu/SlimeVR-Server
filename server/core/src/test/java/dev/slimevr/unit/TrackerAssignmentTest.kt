@@ -8,12 +8,8 @@ import dev.slimevr.tracking.processor.ik.DspFilters
 import dev.slimevr.tracking.processor.ik.IkDefaults
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor
-import dev.slimevr.tracking.processor.ik.RoleScratch
 import dev.slimevr.tracking.processor.ik.SharedRawPoseRing
 import dev.slimevr.tracking.processor.ik.TrackerRoles
-import dev.slimevr.tracking.processor.ik.buildChainCoresets
-import dev.slimevr.tracking.processor.ik.buildMapStateLayout
-import dev.slimevr.tracking.processor.ik.buildSplineBasis
 import dev.slimevr.tracking.processor.ik.captured
 import dev.slimevr.tracking.processor.ik.preprocessCapture
 import dev.slimevr.tracking.processor.ik.selectStandAnchor
@@ -115,7 +111,7 @@ class TrackerAssignmentTest {
 	)
 
 	companion object {
-		private val SESSIONS_DIR = File("E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate")
+		private val SESSIONS_DIR = SlimebinTestCache.resolveHighrateDir()
 
 		private fun eulerDegYzx(yawDeg: Double, pitchDeg: Double, rollDeg: Double): Quaternion = EulerAngles(
 			EulerOrder.YZX,
@@ -152,6 +148,7 @@ class TrackerAssignmentTest {
 			includeHands: Boolean = true,
 			injectGlitches: Boolean = false,
 			armMotion: Boolean = true,
+			standPrefixS: Double = 0.0,
 		): SynthCapture {
 			val rng = Random(seed)
 			val n = (durS * fsHz).toInt() + 1
@@ -191,6 +188,23 @@ class TrackerAssignmentTest {
 
 			for (i in 0 until n) {
 				val t = tSec[i]
+				val mEnv = if (standPrefixS > 0.0) {
+					val u = ((t - standPrefixS) / 0.5).coerceIn(0.0, 1.0)
+					u * u * (3.0 - 2.0 * u)
+				} else {
+					1.0
+				}
+				val tAct = if (standPrefixS > 0.0) max(0.0, t - standPrefixS) else t
+				val sway = if (standPrefixS > 0.0) 1.0 else 0.0
+				val swayHipP = sway * (0.04 * sin(2.0 * PI * 0.29 * t) + 0.02 * cos(2.0 * PI * 0.71 * t))
+				val swayChP = sway * (0.05 * sin(2.0 * PI * 0.27 * t + 0.8) + 0.02 * cos(2.0 * PI * 0.61 * t))
+				val swayRoll = sway * (0.03 * cos(2.0 * PI * 0.37 * t + 0.4))
+				val swayHeadY = sway * (0.05 * sin(2.0 * PI * 0.33 * t + 0.5) + 0.02 * cos(2.0 * PI * 0.69 * t))
+				val swayHeadP = sway * (0.04 * cos(2.0 * PI * 0.29 * t + 1.1))
+				val swayLegL = sway * (0.03 * sin(2.0 * PI * 0.43 * t + 0.3) + 0.015 * cos(2.0 * PI * 0.79 * t))
+				val swayLegR = sway * (0.03 * cos(2.0 * PI * 0.47 * t + 0.8) + 0.015 * sin(2.0 * PI * 0.83 * t))
+				val swayWalkX = sway * 0.0003 * sin(2.0 * PI * 0.23 * t)
+				val swayWalkZ = sway * 0.0003 * cos(2.0 * PI * 0.29 * t)
 				val bodyYawDeg: Double
 				val walkX: Double
 				val walkZ: Double
@@ -207,57 +221,72 @@ class TrackerAssignmentTest {
 
 				val torsoRollDeg: Double
 				val hipRollDeg: Double
-				val spineYawRelDeg: Double
+				val waistPitchDeg: Double
+				val waistRollDeg: Double
+				val waistYawRelDeg: Double
+				val chestYawRelDeg: Double
 
 				if (turning) {
-					// Rich figure-8 turning, stepping, knee swings, and torso bends
-					bodyYawDeg = 110.0 * sin(0.85 * t) + 50.0 * sin(1.65 * t + 0.4)
-					walkX = 0.35 * sin(1.8 * t) + 0.12 * cos(2.9 * t)
-					walkZ = 0.30 * cos(1.5 * t) - 0.30
-					headYawRelDeg = 28.0 * sin(2.4 * t)
-					headPitchDeg = 16.0 * sin(2.9 * t)
+					// Rich figure-8 turning, stepping, knee swings, and non-collinear 3D lumbar/thoracic motion
+					bodyYawDeg = mEnv * (110.0 * sin(0.85 * tAct) + 50.0 * sin(1.65 * tAct + 0.4))
+					walkX = mEnv * (0.35 * sin(1.8 * tAct) + 0.12 * cos(2.9 * tAct)) + swayWalkX
+					walkZ = mEnv * (0.30 * cos(1.5 * tAct) - 0.30) + swayWalkZ
+					headYawRelDeg = mEnv * (28.0 * sin(2.4 * tAct)) + swayHeadY
+					headPitchDeg = mEnv * (16.0 * sin(2.9 * tAct)) + swayHeadP
 
-					val bendWave = max(0.0, sin(1.8 * t - 0.3))
-					val stepPhase = 4.2 * t
-					torsoPitchDeg = -36.0 * bendWave - 8.0 * (0.5 - 0.5 * cos(stepPhase))
-					torsoRollDeg = 8.0 * sin(2.1 * t)
-					hipPitchDeg = -15.0 * bendWave + 5.0 * sin(stepPhase)
-					hipRollDeg = -4.0 * sin(2.1 * t)
-					spineYawRelDeg = 12.0 * sin(1.9 * t)
+					val bendWave = max(0.0, sin(1.8 * tAct - 0.3))
+					val stepPhase = 4.2 * tAct
+					val lumbarTw = 26.0 * sin(1.9 * tAct + 0.5)
+					val thoracicTw = 24.0 * cos(2.3 * tAct)
+					val lumbarFlx = 22.0 * sin(2.5 * tAct + 0.9)
+					val thoracicFlx = 24.0 * cos(1.7 * tAct + 0.4)
+					val lumbarLat = 20.0 * cos(2.1 * tAct + 0.3)
+					val thoracicLat = 22.0 * sin(2.6 * tAct)
+					hipPitchDeg = mEnv * (-15.0 * bendWave + 5.0 * sin(stepPhase)) + swayHipP
+					hipRollDeg = mEnv * (-4.0 * sin(2.1 * tAct)) - 0.5 * swayRoll
+					waistPitchDeg = mEnv * (-26.0 * bendWave + lumbarFlx) + 0.5 * (swayHipP + swayChP)
+					waistRollDeg = mEnv * lumbarLat + 0.5 * swayRoll
+					torsoPitchDeg = mEnv * (-38.0 * bendWave + 0.5 * lumbarFlx + thoracicFlx - 8.0 * (0.5 - 0.5 * cos(stepPhase))) + swayChP
+					torsoRollDeg = mEnv * (0.5 * lumbarLat + thoracicLat) + swayRoll
+					waistYawRelDeg = mEnv * lumbarTw
+					chestYawRelDeg = mEnv * (lumbarTw + thoracicTw)
 
 					val stepL = 32.0 * sin(stepPhase)
 					val stepR = -32.0 * sin(stepPhase)
-					lThPitchDeg = 44.0 * bendWave + max(-15.0, stepL)
-					rThPitchDeg = 44.0 * bendWave + max(-15.0, stepR)
-					lThRollDeg = -6.0
-					rThRollDeg = 6.0
-					lShPitchDeg = -26.0 * bendWave - 38.0 * max(0.0, sin(stepPhase + 0.6))
-					rShPitchDeg = -26.0 * bendWave - 38.0 * max(0.0, -sin(stepPhase + 0.6))
+					lThPitchDeg = mEnv * (44.0 * bendWave + max(-15.0, stepL)) + swayLegL
+					rThPitchDeg = mEnv * (44.0 * bendWave + max(-15.0, stepR)) + swayLegR
+					lThRollDeg = mEnv * (-6.0) + 0.5 * swayLegL
+					rThRollDeg = mEnv * 6.0 - 0.5 * swayLegR
+					lShPitchDeg = mEnv * (-26.0 * bendWave - 38.0 * max(0.0, sin(stepPhase + 0.6))) + 0.8 * swayLegL
+					rShPitchDeg = mEnv * (-26.0 * bendWave - 38.0 * max(0.0, -sin(stepPhase + 0.6))) + 0.8 * swayLegR
 				} else {
-					// Sagittal squats/bends only (zero yaw turn -> SNR_LR < 15)
+					// Sagittal squats/bends only (zero yaw turn -> SNR_LR < 15, HIP roll=0 on planted squats)
 					bodyYawDeg = 0.0
-					walkX = 0.0
-					walkZ = 0.0
-					headYawRelDeg = 0.0
-					headPitchDeg = 14.0 * sin(2.9 * t)
-					val sq = 0.5 - 0.5 * cos(2.4 * t)
-					torsoPitchDeg = -42.0 * sq
-					torsoRollDeg = 0.0
-					hipPitchDeg = -18.0 * sq
-					hipRollDeg = 0.0
-					spineYawRelDeg = 0.0
-					lThPitchDeg = 62.0 * sq + 10.0 * max(0.0, sin(2.6 * t))
-					rThPitchDeg = 62.0 * sq - 6.0 * max(0.0, -sin(2.6 * t))
-					lThRollDeg = -5.0 * sq
-					rThRollDeg = 5.0 * sq
-					lShPitchDeg = -34.0 * sq - 14.0 * max(0.0, sin(2.6 * t))
-					rShPitchDeg = -34.0 * sq + 8.0 * max(0.0, -sin(2.6 * t))
+					walkX = swayWalkX
+					walkZ = swayWalkZ
+					headYawRelDeg = swayHeadY
+					headPitchDeg = mEnv * (14.0 * sin(2.9 * tAct)) + swayHeadP
+					val sq = 0.5 - 0.5 * cos(2.4 * tAct)
+					torsoPitchDeg = mEnv * (-42.0 * sq) + swayChP
+					torsoRollDeg = swayRoll
+					hipPitchDeg = mEnv * (-18.0 * sq) + swayHipP
+					hipRollDeg = -0.5 * swayRoll
+					waistPitchDeg = 0.5 * (hipPitchDeg + torsoPitchDeg)
+					waistRollDeg = 0.5 * torsoRollDeg
+					waistYawRelDeg = 0.0
+					chestYawRelDeg = 0.0
+					lThPitchDeg = mEnv * (62.0 * sq + 10.0 * max(0.0, sin(2.6 * tAct))) + swayLegL
+					rThPitchDeg = mEnv * (62.0 * sq - 6.0 * max(0.0, -sin(2.6 * tAct))) + swayLegR
+					lThRollDeg = mEnv * (-5.0 * sq) + 0.5 * swayLegL
+					rThRollDeg = mEnv * (5.0 * sq) - 0.5 * swayLegR
+					lShPitchDeg = mEnv * (-34.0 * sq - 14.0 * max(0.0, sin(2.6 * tAct))) + 0.8 * swayLegL
+					rShPitchDeg = mEnv * (-34.0 * sq + 8.0 * max(0.0, -sin(2.6 * tAct))) + 0.8 * swayLegR
 				}
 
 				val qHip = eulerDegYzx(bodyYawDeg, hipPitchDeg, hipRollDeg)
-				val qWaist = eulerDegYzx(bodyYawDeg + 0.5 * spineYawRelDeg, 0.5 * (hipPitchDeg + torsoPitchDeg), 0.5 * torsoRollDeg)
-				val qChest = eulerDegYzx(bodyYawDeg + spineYawRelDeg, torsoPitchDeg, torsoRollDeg)
-				val qHead = eulerDegYzx(bodyYawDeg + headYawRelDeg, headPitchDeg + 0.3 * torsoPitchDeg, 0.0)
+				val qWaist = eulerDegYzx(bodyYawDeg + waistYawRelDeg, waistPitchDeg, waistRollDeg)
+				val qChest = eulerDegYzx(bodyYawDeg + chestYawRelDeg, torsoPitchDeg, torsoRollDeg)
+				val qHead = eulerDegYzx(bodyYawDeg + chestYawRelDeg + headYawRelDeg, headPitchDeg + 0.3 * torsoPitchDeg, 0.0)
 				val qThL = eulerDegYzx(bodyYawDeg, lThPitchDeg, lThRollDeg)
 				val qThR = eulerDegYzx(bodyYawDeg, rThPitchDeg, rThRollDeg)
 				val qShL = eulerDegYzx(bodyYawDeg, lShPitchDeg, lThRollDeg * 0.5)
@@ -270,24 +299,24 @@ class TrackerAssignmentTest {
 				val elbL: Double
 				val elbR: Double
 				if (armMotion) {
-					luaPitch = 42.0 * sin(2.2 * t)
-					luaRoll = -38.0 * (0.5 + 0.5 * sin(1.5 * t))
-					ruaPitch = 42.0 * cos(2.1 * t)
-					ruaRoll = 38.0 * (0.5 + 0.5 * cos(1.4 * t))
-					elbL = 55.0 * (0.5 - 0.5 * cos(1.8 * t))
-					elbR = 55.0 * (0.5 - 0.5 * sin(1.7 * t))
+					luaPitch = mEnv * (42.0 * sin(2.2 * tAct)) + sway * 0.05 * sin(2.0 * PI * 0.39 * t + 0.4)
+					luaRoll = -6.0 + mEnv * (-32.0 * (0.5 + 0.5 * sin(1.5 * tAct))) + sway * 0.03 * cos(2.0 * PI * 0.67 * t)
+					ruaPitch = mEnv * (42.0 * cos(2.1 * tAct)) + sway * 0.05 * cos(2.0 * PI * 0.45 * t + 0.9)
+					ruaRoll = 6.0 + mEnv * (32.0 * (0.5 + 0.5 * cos(1.4 * tAct))) - sway * 0.03 * sin(2.0 * PI * 0.71 * t)
+					elbL = 15.0 + mEnv * (40.0 * (0.5 - 0.5 * cos(1.8 * tAct))) + sway * 0.04 * sin(2.0 * PI * 0.51 * t + 0.2)
+					elbR = 15.0 + mEnv * (40.0 * (0.5 - 0.5 * sin(1.7 * tAct))) + sway * 0.04 * cos(2.0 * PI * 0.57 * t + 0.7)
 				} else {
-					luaPitch = 0.0
-					luaRoll = -8.0
-					ruaPitch = 0.0
-					ruaRoll = 8.0
+					luaPitch = sway * 0.05 * sin(2.0 * PI * 0.39 * t + 0.4)
+					luaRoll = -8.0 + sway * 0.03 * cos(2.0 * PI * 0.67 * t)
+					ruaPitch = sway * 0.05 * cos(2.0 * PI * 0.45 * t + 0.9)
+					ruaRoll = 8.0 - sway * 0.03 * sin(2.0 * PI * 0.71 * t)
 					elbL = 15.0
 					elbR = 15.0
 				}
-				val qUaL = eulerDegYzx(bodyYawDeg + 12.0 * sin(1.8 * t), luaPitch, luaRoll)
-				val qUaR = eulerDegYzx(bodyYawDeg - 12.0 * cos(1.7 * t), ruaPitch, ruaRoll)
-				val qLaL = eulerDegYzx(bodyYawDeg + 12.0 * sin(1.8 * t), luaPitch + elbL, luaRoll)
-				val qLaR = eulerDegYzx(bodyYawDeg - 12.0 * cos(1.7 * t), ruaPitch + elbR, ruaRoll)
+				val qUaL = eulerDegYzx(bodyYawDeg + mEnv * 12.0 * sin(1.8 * tAct), luaPitch, luaRoll)
+				val qUaR = eulerDegYzx(bodyYawDeg - mEnv * 12.0 * cos(1.7 * tAct), ruaPitch, ruaRoll)
+				val qLaL = eulerDegYzx(bodyYawDeg + mEnv * 12.0 * sin(1.8 * tAct), luaPitch + elbL, luaRoll)
+				val qLaR = eulerDegYzx(bodyYawDeg - mEnv * 12.0 * cos(1.7 * tAct), ruaPitch + elbR, ruaRoll)
 
 				// Forward kinematics from ground up so HMD stays physically upright above floor
 				val pAnkL = doubleArrayOf(walkX - 0.5 * wHip * cos(Math.toRadians(bodyYawDeg)), yFloorM + 0.04, walkZ + 0.5 * wHip * sin(Math.toRadians(bodyYawDeg)))
@@ -530,8 +559,11 @@ class TrackerAssignmentTest {
 	}
 
 	// Tier 1. Each test owns one synthetic recording, one core, <32 MiB of arrays.
+	// L5.7: pass already-computed hand tracks on 9T captures so R5 Auto-ID anchors L_UA/R_UA
+	// via S_L_CTRL/S_R_CTRL instead of hitting an artificial 0.0 L_UA<->R_UA mirror tie.
 	private fun SynthCapture.capture() = Solver.CaptureInput(
 		n, 9, tSec, ph, hmdRot, connMask, freshMask, qRaw9x4.captured(), aRaw9x3.captured(),
+		hasHandL = hasHandL, handPosL = handPosL, hasHandR = hasHandR, handPosR = handPosR,
 	)
 
 	private fun configuration(blind: Boolean = false) = Solver.SolveConfig(
@@ -539,35 +571,6 @@ class TrackerAssignmentTest {
 		initialBoneLengthsM = doubleArrayOf(0.13, 0.08, 0.16, 0.16, 0.20, 0.04, 0.42, 0.50, 0.26, 0.35, 0.08, 0.30, 0.28),
 		blindUnassignedMode = blind,
 	)
-
-	// Tier 1, one core, <64 MiB. Check the actual reduced dimensions entering
-	// the two-arm fit and drift splines, including two interior splice breaks.
-	@Test
-	fun testFiveMinuteCalibrationUsesBoundedFitArrays() {
-		val cap = buildSynthCapture(207L, durS = 300.0, fsHz = 50.0)
-		val input = Solver.CaptureInput(
-			cap.n, 9, cap.tSec, cap.ph, cap.hmdRot, cap.connMask, cap.freshMask, cap.qRaw9x4.captured(), cap.aRaw9x3.captured(),
-			hasHandL = cap.hasHandL, handPosL = cap.handPosL, hasHandR = cap.hasHandR, handPosR = cap.handPosR,
-		)
-		val proc = checkNotNull(Solver.preprocessCapture(input))
-		val work = RoleScratch(proc.n)
-		val stand = Solver.selectStandAnchor(proc, null, work)
-		val rows = Solver.buildChainCoresets(proc, stand)
-		val layout = Solver.buildMapStateLayout(
-			proc.activeSlots, proc.slotIsImu, proc.slotHasAccel, BooleanArray(Solver.MAX_BODY_SLOTS),
-			300.0, 0.0, 300.0, doubleArrayOf(90.0, 210.0), stand, rows, configuration(),
-		)
-		assertEquals(10, layout.nFreeKnots)
-		assertEquals(2, rows.arms.size)
-		assertTrue(rows.arms.all { it.m in 6..160 })
-		assertTrue(rows.arms.sumOf { it.m } * 3 * Double.SIZE_BYTES + 16 < 512 * 1024)
-		assertTrue(work.jac.all { it.size * Float.SIZE_BYTES + 16 < 512 * 1024 })
-		val times = listOf(rows.headT, rows.lowerT, rows.svfT) + rows.arms.map { it.tSec }
-		for (t in times) {
-			val basis = Solver.buildSplineBasis(t, layout.knotT, layout.fixedKnotIdx)
-			assertTrue(basis.size * Double.SIZE_BYTES + 16 < 512 * 1024)
-		}
-	}
 
 	@Test
 	fun testAllStaleCaptureNeverSeedsMountOrAssignment() {
@@ -590,7 +593,8 @@ class TrackerAssignmentTest {
 
 	@Test
 	fun testMissingArmAccelerationDoesNotEraseOrientationOrOtherJoints() {
-		val cap = swapSoaRoles(buildSynthCapture(203L, durS = 24.0), 0, 2)
+		// L5.7: include a 2.0 s calm upright stand prefix so StandAnchor and eRightLoc are well-defined.
+		val cap = swapSoaRoles(buildSynthCapture(203L, durS = 26.0, standPrefixS = 2.0), 0, 2)
 		for (i in 0 until cap.n) cap.aRaw9x3.fill(Float.NaN, i * 27 + 24, i * 27 + 27)
 		val input = cap.capture()
 		val result = Solver.solve(input, configuration())
@@ -603,7 +607,8 @@ class TrackerAssignmentTest {
 
 	@Test
 	fun testLowRateSwapNeedsRealMotionAcrossAllThreeMembers() {
-		val ref = buildSynthCapture(204L, durS = 30.0, fsHz = 23.0)
+		// L5.7: include a 2.0 s calm upright stand prefix so StandAnchor and eRightLoc are well-defined at 23 Hz.
+		val ref = buildSynthCapture(204L, durS = 32.0, fsHz = 23.0, standPrefixS = 2.0)
 		val cap = swapSoaRoles(swapSoaRoles(ref, 0, 2), 2, 5)
 		val result = Solver.solve(cap.capture(), configuration())
 		assertTrue(result.solved)
@@ -613,7 +618,7 @@ class TrackerAssignmentTest {
 
 	@Test
 	fun testMovedThighCannotBiasFitThroughOldStrap() {
-		val input = swapSoaRoles(buildSynthCapture(206L, durS = 24.0), 3, 4).capture()
+		val input = swapSoaRoles(buildSynthCapture(206L, durS = 26.0, standPrefixS = 2.0), 3, 4).capture()
 		val priors = dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator.buildAnatColdPriors()
 		val config = configuration().copy(uNomPriors = priors, usingLearnedU = true)
 		val original = Solver.solve(input, config)

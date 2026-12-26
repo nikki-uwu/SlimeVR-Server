@@ -1,0 +1,3699 @@
+package dev.slimevr.tracking.processor.ik
+
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_ARM_1_5HZ
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_GEOM
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_HEAD
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_LOWER_ARM
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_NECK
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_SHOULDERS_DISTANCE
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_SHOULDERS_WIDTH
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_UPPER_ARM
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.FLAG_CHUNK_OK
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.FLAG_DERIV_OBS
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.FLAG_OBSERVED
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.IMU_CHEST
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.IMU_HIP
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.IMU_L_UA
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.IMU_R_UA
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.IMU_WAIST
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.SUBSYS_ARM_L
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.SUBSYS_ARM_R
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_CHEST
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_HEAD
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_HIP
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_L_CTRL
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_L_UA
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_R_CTRL
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_R_UA
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_WAIST
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.hasFlag
+import java.util.Collections
+import java.util.WeakHashMap
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.ln1p
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Brick 4 (Stage R9): Decoupled L/R upper-arm NLLS solver (`1.5 Hz` ARM_CHA,
+ * strict `pos_scale = 1.0` final polish, central-FD Jacobians, orthogonal-invariant
+ * collinear Aitken acceleration, and `ARM_CHA` Fisher drift gate for both short
+ * linear and `> 150 s` `spline_t0` captures).
+ *
+ * Streaming `-Xmx128M` design: zero dense `O(N*P)` Jacobian arrays; `H = J^T W J`
+ * and `g = J^T W r` are accumulated directly per frame into `<= 32 x 32` matrices.
+ */
+internal object CalibV34ArmSolver {
+
+	private const val RAD_TO_DEG = 180.0 / PI
+	private const val DEG_TO_RAD = PI / 180.0
+	private const val EFF_CORR_TIME_S = 0.30
+	private const val MIN_W_BAL_REL = 1e-3
+	private const val MIN_CLEAN_FRAMES = 12
+
+	private const val G_NORM_MIN_M = 0.18
+	private const val G_NORM_MAX_M = 0.50
+
+	private const val V2_FALLBACK_HAND_Z = 0.13
+	private const val V2_FALLBACK_HAND_Y = 0.035
+
+	private const val ARM_KSTA_MU = 0.955
+	private const val ARM_KSTA_SIG = 0.025
+	private const val ARM_KSTA_LB = 0.91
+	private const val ARM_KSTA_UB = 1.04
+
+	private const val SIG_EL_CLOSURE_M = 0.045
+	private const val SIG_DIST_FALLBACK_M = 0.045
+	private const val SIG_FWD_BASE = 0.16
+	private const val SIG_CHA_MPS2 = 0.50
+	private const val SIG_CARRY_BASE_RPS = 0.75
+
+	private const val ELEV_SHRUG_START_DEG = 45.0
+	private const val ELEV_SHRUG_SPAN_DEG = 45.0
+	private const val ELEV_SHRUG_ATTEN = 0.90
+
+	private const val PASS1_POS_SCALE = 0.50
+	private const val DECOUPLED_MAX_OUTER = 2
+	private const val DECOUPLED_PHI_TOL_DEG = 0.10
+	private const val DECOUPLED_LUA_TOL_MM = 2.0
+	private const val DRIFT_CHA_FISHER_RATIO_MIN = 2.0
+	private const val DRIFT_CHA_DC_MIN = 1.5
+
+	private const val SIG_DX_RAD = 0.025
+	private const val SIG_DZ_RAD = 0.025
+	private const val DRIFT_BOUND_RAD = 1.2
+	private const val DRIFT_KNOT_SPACING_S = 40.0
+	private const val DRIFT_KNOT_MAX = 21
+	private const val QBI_DT_REF_S = 40.0
+	private const val LOW_INFO_REL_FRAC = 0.30
+	private const val LOW_INFO_CURV_DAMP = 3.0
+
+	private const val RIDGE_COND_THRESH = 10.0
+	private const val RIDGE_SV_MIN_THRESH = 0.06
+
+	private const val RATIO_SH_WIDTH = 0.220
+	private const val RATIO_SH_DIST = 0.052
+	private const val RATIO_UPPER_ARM = 0.168
+	private const val RATIO_LOWER_ARM = 0.158
+
+	private const val REF_MOUNT_SIGMA_RAD = 35.0 * DEG_TO_RAD
+	private const val W6T_DEFAULT = 0.68
+	private const val CAUCHY_C2 = 2.5 * 2.5
+
+	private const val LOSS_L2 = 0
+	private const val LOSS_SOFT_L1 = 1
+	private const val LOSS_CAUCHY = 2
+
+	private class ArmExtras(
+		val wShM: Double,
+		val dShM: Double,
+		val segLowInfo: BooleanArray,
+	)
+
+	private val extrasCache: MutableMap<CalibV34ArmSingleResult, ArmExtras> =
+		Collections.synchronizedMap(WeakHashMap())
+
+	private class BodyFkForArms(
+		val valid: Boolean,
+		val nGrid: Int,
+		val pNeckX: FloatArray,
+		val pNeckY: FloatArray,
+		val pNeckZ: FloatArray,
+		val rCh: Array<FloatArray>, // 9 x nGrid
+		val uChYX: FloatArray,
+		val uChYY: FloatArray,
+		val uChYZ: FloatArray,
+		val chTiltDeg: FloatArray,
+	)
+
+	private class ArmCtx(
+		val side: Int,
+		val imuSlot: Int,
+		val uaSensor: Int,
+		val ctrlSensor: Int,
+		val sign: Double,
+		val mode: String,
+		val lockBones: Boolean,
+		val ancLUa: Double,
+		val ancLLa: Double,
+		val ancWSh: Double,
+		val ancDSh: Double,
+		val psi0: Double,
+		val dtS: Double,
+		val t0S: Double,
+		val mG: Int,
+		val idxG: IntArray,
+		val tG: DoubleArray,
+		val rStandUa: DoubleArray, // 9
+		val rtUa: Array<FloatArray>, // 9 x mG
+		val pNeckX: FloatArray,
+		val pNeckY: FloatArray,
+		val pNeckZ: FloatArray,
+		val rCh: Array<FloatArray>, // 9 x mG
+		val uChYX: FloatArray,
+		val uChYY: FloatArray,
+		val uChYZ: FloatArray,
+		val pCtrlX: FloatArray,
+		val pCtrlY: FloatArray,
+		val pCtrlZ: FloatArray,
+		val rCtrl: Array<FloatArray>, // 9 x mG
+		val wUaX: FloatArray,
+		val wUaY: FloatArray,
+		val wUaZ: FloatArray,
+		val wCtrlX: FloatArray,
+		val wCtrlY: FloatArray,
+		val wCtrlZ: FloatArray,
+		val okOmegaG: BooleanArray,
+		val okChaG: BooleanArray,
+		val nCleanCha: Int,
+		val aNeck15X: FloatArray,
+		val aNeck15Y: FloatArray,
+		val aNeck15Z: FloatArray,
+		val kChW15: Array<FloatArray>, // 9 x mG
+		val ktUa15: Array<FloatArray>, // 9 x mG
+		val aCtrl15X: FloatArray,
+		val aCtrl15Y: FloatArray,
+		val aCtrl15Z: FloatArray,
+		val kCtrl15: Array<FloatArray>, // 9 x mG
+		val wG: DoubleArray,
+		val sqrtWG: DoubleArray,
+		val sqrtWGNosq: DoubleArray,
+		val knotT: DoubleArray,
+		val fixedK: Int,
+		val freeCols: IntArray,
+		val nFreeK: Int,
+		val effDriftMode: String,
+		val tRefDrift: Double,
+		val bRefDrift: DoubleArray,
+		val ratePriorDpm: Double,
+		var segLowInfo: BooleanArray,
+		val idxPhi: Int,
+		val idxDy: Int,
+		val idxDx: Int,
+		val idxDz: Int,
+		val idxLUa: Int,
+		val idxWSh: Int,
+		val idxDSh: Int,
+		val idxKSta: Int,
+		val idxGStart: Int,
+		val idxDriftStart: Int,
+		val idxDriftEnd: Int,
+		val nParams: Int,
+		val lb: DoubleArray,
+		val ub: DoubleArray,
+		val ctrlRotUsable: Boolean,
+		val useLaidigCarry: Boolean,
+		val useVarproGrip: Boolean,
+		var gateShouldersDistance: Boolean,
+		var posScale: Double,
+		val wElevG: DoubleArray,
+		val wStaG: DoubleArray,
+		val wBendG: DoubleArray,
+		val wCarryG: DoubleArray,
+		val invSigCarryG: DoubleArray,
+		val gFixed: DoubleArray,
+		var x0: DoubleArray,
+	)
+
+	private class ArmFrameParams {
+		var phi = 0.0
+		var dy = 0.0
+		var dx = 0.0
+		var dz = 0.0
+		var lUa = 0.0
+		var wSh = 0.0
+		var dSh = 0.0
+		var kSta = 1.0
+		var gx = 0.0
+		var gy = 0.0
+		var gz = 0.0
+		val rRight = DoubleArray(9)
+		var uaRtX = 0.0
+		var uaRtY = 0.0
+		var uaRtZ = 0.0
+		var shVecX = 0.0
+		var shVecY = 0.0
+		var gNorm = 0.0
+		var gxUnit = 0.0
+		var gyUnit = 0.0
+		var gzUnit = 0.0
+	}
+
+	private class DriftGateResult(
+		val xOut: DoubleArray,
+		val nfev: Int,
+		val accepted: Boolean,
+		val fisherRatio: Double,
+		val chaDc: Double,
+	)
+
+	private class LmResult(
+		val xOut: DoubleArray,
+		val nfev: Int,
+	)
+
+	fun runArmsSolve(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask = CalibV34SegmentMask(),
+		initState: CalibV34ArmsResult? = null,
+	): CalibV34ArmsResult {
+		val fk = computeBodyFkForArms(precond, regimes, r8)
+		val left = solveSingleArm(
+			precond, polarity, regimes, balance, r8, armBand, fk, config, segmentMask,
+			side = 0, initSingle = initState?.left, maxNfev = 80,
+		)
+		val right = solveSingleArm(
+			precond, polarity, regimes, balance, r8, armBand, fk, config, segmentMask,
+			side = 1, initSingle = initState?.right, maxNfev = 80,
+		)
+		return CalibV34ArmsResult(left = left, right = right)
+	}
+
+	/**
+	 * Evaluate single-arm Cauchy-2.5 deviance & effective sample count for R11 flip check.
+	 * Returns `[devRaw, effN, rss]`.
+	 */
+	fun evalArmStatsForR11(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask,
+		side: Int,
+		armBase: CalibV34ArmSingleResult,
+		perturbedPhiRad: Double,
+		perturbedDyRad: Double,
+		perturbedDxRad: Double,
+		perturbedDzRad: Double,
+	): DoubleArray {
+		if (!armBase.solved) return doubleArrayOf(0.0, 0.0, 0.0)
+		val fk = computeBodyFkForArms(precond, regimes, r8)
+		val ctx = buildArmContext(
+			precond, polarity, regimes, balance, r8, armBand, fk, config, segmentMask,
+			side = side, initSingle = armBase, gateShouldersDistance = armBase.ridgeGated,
+		) ?: return doubleArrayOf(0.0, 0.0, 0.0)
+
+		val x = reconstructStateVector(ctx, armBase)
+		x[ctx.idxPhi] = perturbedPhiRad
+		x[ctx.idxDy] = perturbedDyRad
+		x[ctx.idxDx] = perturbedDxRad
+		x[ctx.idxDz] = perturbedDzRad
+		for (j in 0 until ctx.nParams) {
+			x[j] = x[j].coerceIn(ctx.lb[j], ctx.ub[j])
+		}
+		updateArmFrozenWeights(ctx, x)
+
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+		var dev = 0.0
+		var rss = 0.0
+		var effN = 0.0
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			val nActive = evalArmFrameResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			for (row in 0 until nActive) {
+				val v = r8Buf[row]
+				val v2 = v * v
+				rss += v2
+				dev += 0.5 * CAUCHY_C2 * ln1p(v2 / CAUCHY_C2)
+			}
+			val swPos = ctx.sqrtWG[k] * ctx.wElevG[k] * ctx.posScale
+			effN += (if (ctx.useVarproGrip) 3.0 else 1.0) * swPos * swPos
+			val wb = ctx.wBendG[k]
+			effN += wb * wb
+			if (ctx.nCleanCha > 0 && ctx.okChaG[k]) {
+				val wc = ctx.sqrtWGNosq[k]
+				effN += 3.0 * wc * wc
+			}
+			if (ctx.useLaidigCarry) {
+				val wca = ctx.wCarryG[k]
+				effN += wca * wca
+			}
+		}
+		return doubleArrayOf(dev, effN, rss)
+	}
+
+	/**
+	 * Export per-channel unit-variance raw_whitened residuals for Stage R10 bout/step scoring.
+	 */
+	internal fun evalArmChannelResidualsForR10(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		config: CalibV34Config,
+		armBase: CalibV34ArmSingleResult,
+	): Map<String, CalibV34ChannelResidual> {
+		if (!armBase.solved) return emptyMap()
+		val fk = computeBodyFkForArms(precond, regimes, r8)
+		val ctx = buildArmContext(
+			precond, polarity, regimes, balance, r8, armBand, fk, config, CalibV34SegmentMask(),
+			side = armBase.side, initSingle = armBase, gateShouldersDistance = armBase.ridgeGated,
+		) ?: return emptyMap()
+		val x = reconstructStateVector(ctx, armBase)
+		updateArmFrozenWeights(ctx, x)
+
+		val mG = ctx.mG
+		val sideTag = if (ctx.side == 0) "L" else "R"
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+
+		val posDim = if (ctx.useVarproGrip) 3 else 1
+		val posRes = FloatArray(mG * posDim)
+		val posW = FloatArray(mG)
+		val plRes = FloatArray(mG)
+		val plW = FloatArray(mG)
+		val chaRes = if (ctx.nCleanCha > 0) FloatArray(mG * 3) else null
+		val chaW = if (ctx.nCleanCha > 0) FloatArray(mG) else null
+		val carRes = if (ctx.useLaidigCarry) FloatArray(mG) else null
+		val carW = if (ctx.useLaidigCarry) FloatArray(mG) else null
+
+		for (k in 0 until mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameRawResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			val swPos = ctx.sqrtWG[k] * ctx.wElevG[k] * ctx.posScale
+			posW[k] = (swPos * swPos).toFloat()
+			if (posDim == 3) {
+				posRes[k * 3] = r8Buf[0].toFloat()
+				posRes[k * 3 + 1] = r8Buf[1].toFloat()
+				posRes[k * 3 + 2] = r8Buf[2].toFloat()
+			} else {
+				posRes[k] = r8Buf[0].toFloat()
+			}
+			val wb = ctx.wBendG[k]
+			plRes[k] = r8Buf[3].toFloat()
+			plW[k] = (wb * wb).toFloat()
+			if (chaRes != null && chaW != null) {
+				val wc = if (ctx.okChaG[k]) ctx.sqrtWGNosq[k] else 0.0
+				chaRes[k * 3] = r8Buf[4].toFloat()
+				chaRes[k * 3 + 1] = r8Buf[5].toFloat()
+				chaRes[k * 3 + 2] = r8Buf[6].toFloat()
+				chaW[k] = (wc * wc).toFloat()
+			}
+			if (carRes != null && carW != null) {
+				val wca = ctx.wCarryG[k]
+				carRes[k] = r8Buf[7].toFloat()
+				carW[k] = (wca * wca).toFloat()
+			}
+		}
+
+		val out = LinkedHashMap<String, CalibV34ChannelResidual>(4)
+		out["ARM_$sideTag"] = CalibV34ChannelResidual("ARM_$sideTag", mG, posDim, ctx.idxG, posRes, posW)
+		out["ARM_${sideTag}_PLANE"] = CalibV34ChannelResidual("ARM_${sideTag}_PLANE", mG, 1, ctx.idxG, plRes, plW)
+		if (chaRes != null && chaW != null) {
+			out["ARM_${sideTag}_CHA"] = CalibV34ChannelResidual("ARM_${sideTag}_CHA", mG, 3, ctx.idxG, chaRes, chaW)
+		}
+		if (carRes != null && carW != null) {
+			out["ARM_${sideTag}_CARRY"] = CalibV34ChannelResidual("ARM_${sideTag}_CARRY", mG, 1, ctx.idxG, carRes, carW)
+		}
+		return out
+	}
+
+	// -----------------------------------------------------------------------
+	// Ported chest/shoulder FK from r8_body_legs_solve.py compute_body_fk
+	// -----------------------------------------------------------------------
+	private fun computeBodyFkForArms(
+		precond: CalibV34PrecondResult,
+		regimes: CalibV34RegimesResult,
+		r8: CalibV34BodyResult,
+	): BodyFkForArms {
+		val n = precond.nGrid
+		val head = precond.sensors[S_HEAD]
+		val chest = precond.sensors[S_CHEST]
+		val hip = precond.sensors[S_HIP]
+		val hasChest = r8.activeImus.contains(IMU_CHEST) && chest != null && chest.present
+		val hasHip = r8.activeImus.contains(IMU_HIP) && hip != null && hip.present
+		if (head == null || !head.present || chest == null || !chest.present || hip == null || !hip.present || !hasChest || !hasHip) {
+			return BodyFkForArms(
+				false, 0, FloatArray(0), FloatArray(0), FloatArray(0),
+				Array(9) { FloatArray(0) }, FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0),
+			)
+		}
+		val waist = precond.sensors[S_WAIST]
+		val waistActive = if (r8.activeImus.contains(IMU_WAIST) && waist != null && waist.present) waist else null
+		val t0S = precond.tGridS(regimes.standAnchorIdx)
+		val lHead = r8.bonesM[BONE_HEAD]
+		val lNeck = r8.bonesM[BONE_NECK]
+		val psi0 = r8.psiBody0Rad
+
+		val rrCh = computeRRight(psi0, r8.phiRad[IMU_CHEST], r8.dyRad[IMU_CHEST], r8.dxRad[IMU_CHEST], r8.dzRad[IMU_CHEST])
+		val rrHp = computeRRight(psi0, r8.phiRad[IMU_HIP], r8.dyRad[IMU_HIP], r8.dxRad[IMU_HIP], r8.dzRad[IMU_HIP])
+		val rrWa = if (waistActive != null) {
+			computeRRight(psi0, r8.phiRad[IMU_WAIST], r8.dyRad[IMU_WAIST], r8.dxRad[IMU_WAIST], r8.dzRad[IMU_WAIST])
+		} else {
+			DoubleArray(9)
+		}
+
+		val pNeckX = FloatArray(n)
+		val pNeckY = FloatArray(n)
+		val pNeckZ = FloatArray(n)
+		val rChArr = Array(9) { FloatArray(n) }
+		val uChYX = FloatArray(n)
+		val uChYY = FloatArray(n)
+		val uChYZ = FloatArray(n)
+		val chTiltDeg = FloatArray(n)
+
+		val rHmd = DoubleArray(9)
+		val rG = DoubleArray(9)
+		val rt = DoubleArray(9)
+		val rTmp = DoubleArray(9)
+		val rSl = DoubleArray(27) // [0..8]=HIP, [9..17]=WAIST, [18..26]=CHEST
+		val slWork9 = DoubleArray(9)
+		val slWork3 = DoubleArray(3)
+		val sigOut4 = DoubleArray(4)
+
+		for (t in 0 until n) {
+			val ts = precond.tGridS(t)
+			IkMath.quatToMat3(head.qx[t].toDouble(), head.qy[t].toDouble(), head.qz[t].toDouble(), head.qw[t].toDouble(), rHmd, 0)
+
+			// CHEST world rotation -> rSl[18..26]
+			IkMath.quatToMat3(chest.qx[t].toDouble(), chest.qy[t].toDouble(), chest.qz[t].toDouble(), chest.qw[t].toDouble(), rG, 0)
+			IkMath.mat3MulTransB(rG, 0, r8.rStand[IMU_CHEST], 0, rt, 0)
+			IkMath.mat3Mul(rt, 0, rrCh, 0, rTmp, 0)
+			val angCh = r8.phiRad[IMU_CHEST] - evalR8DriftAt(r8, IMU_CHEST, ts, t0S)
+			applyRotYLeft(angCh, rTmp, rSl, 18)
+
+			// HIP world rotation -> rSl[0..8]
+			IkMath.quatToMat3(hip.qx[t].toDouble(), hip.qy[t].toDouble(), hip.qz[t].toDouble(), hip.qw[t].toDouble(), rG, 0)
+			IkMath.mat3MulTransB(rG, 0, r8.rStand[IMU_HIP], 0, rt, 0)
+			IkMath.mat3Mul(rt, 0, rrHp, 0, rTmp, 0)
+			val angHp = r8.phiRad[IMU_HIP] - evalR8DriftAt(r8, IMU_HIP, ts, t0S)
+			applyRotYLeft(angHp, rTmp, rSl, 0)
+
+			// WAIST world rotation -> rSl[9..17]
+			if (waistActive != null) {
+				IkMath.quatToMat3(waistActive.qx[t].toDouble(), waistActive.qy[t].toDouble(), waistActive.qz[t].toDouble(), waistActive.qw[t].toDouble(), rG, 0)
+				IkMath.mat3MulTransB(rG, 0, r8.rStand[IMU_WAIST], 0, rt, 0)
+				IkMath.mat3Mul(rt, 0, rrWa, 0, rTmp, 0)
+				val angWa = r8.phiRad[IMU_WAIST] - evalR8DriftAt(r8, IMU_WAIST, ts, t0S)
+				applyRotYLeft(angWa, rTmp, rSl, 9)
+			} else {
+				IkMath.slerpMat3(rSl, 0, rSl, 18, W6T_DEFAULT, rSl, 9, slWork9, slWork3)
+			}
+
+			CalibrationSig28.computeRawDeltasRad(rHmd, rSl, sigOut4)
+			val dNk = sigOut4[0]
+			val dCh = sigOut4[1]
+			val cNk = cos(dNk)
+			val sNk = sin(dNk)
+			val cCh = cos(dCh)
+			val sCh = sin(dCh)
+
+			pNeckX[t] = (head.vx[t].toDouble() + lHead * rHmd[2] - lNeck * (rHmd[1] * cNk + rHmd[2] * sNk)).toFloat()
+			pNeckY[t] = (head.vy[t].toDouble() + lHead * rHmd[5] - lNeck * (rHmd[4] * cNk + rHmd[5] * sNk)).toFloat()
+			pNeckZ[t] = (head.vz[t].toDouble() + lHead * rHmd[8] - lNeck * (rHmd[7] * cNk + rHmd[8] * sNk)).toFloat()
+
+			for (c in 0 until 9) rChArr[c][t] = rSl[18 + c].toFloat()
+			uChYX[t] = (rSl[19] * cCh + rSl[20] * sCh).toFloat()
+			uChYY[t] = (rSl[22] * cCh + rSl[23] * sCh).toFloat()
+			uChYZ[t] = (rSl[25] * cCh + rSl[26] * sCh).toFloat()
+			chTiltDeg[t] = (acos(rSl[22].coerceIn(-1.0, 1.0)) * RAD_TO_DEG).toFloat()
+		}
+
+		return BodyFkForArms(true, n, pNeckX, pNeckY, pNeckZ, rChArr, uChYX, uChYY, uChYZ, chTiltDeg)
+	}
+
+	internal fun evalR8DriftAt(r8: CalibV34BodyResult, imuSlot: Int, tS: Double, t0S: Double): Double {
+		if (imuSlot !in r8.driftCoeffs.indices) return 0.0
+		val coeffs = r8.driftCoeffs[imuSlot]
+		if (coeffs.isEmpty()) return 0.0
+		val kt = r8.knotT
+		if (r8.driftMode == "linear" && coeffs.size == 1) {
+			return coeffs[0] * (tS - t0S)
+		}
+		if (kt.isEmpty()) return 0.0
+		if (coeffs.size == kt.size) {
+			return interpPiecewiseLinear(tS, kt, coeffs)
+		}
+		if (coeffs.size == kt.size - 1 && kt.size >= 2) {
+			val tRef = t0S.coerceIn(kt[0], kt[kt.size - 1])
+			var fixedK = 0
+			var bestD = abs(kt[0] - tRef)
+			for (k in 1 until kt.size) {
+				val d = abs(kt[k] - tRef)
+				if (d < bestD) {
+					bestD = d
+					fixedK = k
+				}
+			}
+			val full = DoubleArray(kt.size)
+			var ci = 0
+			for (k in kt.indices) {
+				if (k != fixedK) full[k] = coeffs[ci++]
+			}
+			val vRef = interpPiecewiseLinear(tRef, kt, full)
+			return interpPiecewiseLinear(tS, kt, full) - vRef
+		}
+		return 0.0
+	}
+
+	internal fun interpPiecewiseLinear(t: Double, xs: DoubleArray, ys: DoubleArray): Double {
+		val n = xs.size
+		if (n == 0) return 0.0
+		if (n == 1 || t <= xs[0]) return ys[0]
+		if (t >= xs[n - 1]) return ys[n - 1]
+		var lo = 0
+		var hi = n - 1
+		while (hi - lo > 1) {
+			val mid = (lo + hi) ushr 1
+			if (xs[mid] <= t) lo = mid else hi = mid
+		}
+		val dt = xs[hi] - xs[lo]
+		if (dt <= 1e-12) return ys[lo]
+		val u = ((t - xs[lo]) / dt).coerceIn(0.0, 1.0)
+		return ys[lo] * (1.0 - u) + ys[hi] * u
+	}
+
+	// -----------------------------------------------------------------------
+	// Context builder (strictly decoupled per side)
+	// -----------------------------------------------------------------------
+	private fun buildArmContext(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		fk: BodyFkForArms,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask,
+		side: Int,
+		initSingle: CalibV34ArmSingleResult?,
+		gateShouldersDistance: Boolean,
+	): ArmCtx? {
+		val uaImu = if (side == 0) IMU_L_UA else IMU_R_UA
+		val uaSensor = if (side == 0) S_L_UA else S_R_UA
+		val ctrlSensor = if (side == 0) S_L_CTRL else S_R_CTRL
+		val subIdx = if (side == 0) SUBSYS_ARM_L else SUBSYS_ARM_R
+		val sign = if (side == 0) -1.0 else 1.0
+		val sideTag = if (side == 0) "L" else "R"
+
+		if (!fk.valid) return null
+		val uaG = precond.sensors[uaSensor] ?: return null
+		val ctrlG = precond.sensors[ctrlSensor] ?: return null
+		if (!uaG.present || !ctrlG.present) return null
+		val useUaAccel = uaG.hasAcceleration && !polarity.quarantined[uaImu]
+		val subArm = balance.subsystems[subIdx]
+		if (!subArm.available) return null
+
+		val nGrid = precond.nGrid
+		val dtS = balance.dtS
+		val mGeomHead = balance.bandMasks[BAND_GEOM][S_HEAD] ?: return null
+		val mGeomCh = balance.bandMasks[BAND_GEOM][S_CHEST] ?: return null
+		val mGeomUa = balance.bandMasks[BAND_GEOM][uaSensor] ?: return null
+		val mGeomCtrl = balance.bandMasks[BAND_GEOM][ctrlSensor] ?: return null
+
+		val segHead = segmentMask.get("HEAD")
+		val segCh = segmentMask.get("CHEST")
+		val segUa = segmentMask.get(if (side == 0) "L_UA" else "R_UA")
+		val segCtrl = segmentMask.get(if (side == 0) "L_CTRL" else "R_CTRL")
+		val segArm = segmentMask.get("ARM_$sideTag")
+
+		val okGeom = BooleanArray(nGrid)
+		var nzSum = 0.0
+		var nzCnt = 0
+		for (t in 0 until nGrid) {
+			val ok = hasFlag(mGeomHead, t, FLAG_OBSERVED) &&
+				hasFlag(mGeomCh, t, FLAG_OBSERVED) &&
+				hasFlag(mGeomUa, t, FLAG_OBSERVED) &&
+				hasFlag(mGeomCtrl, t, FLAG_OBSERVED) &&
+				subArm.wBal[t].isFinite() &&
+				subArm.wBal[t] > 0.0f &&
+				ctrlG.vx[t].isFinite() &&
+				ctrlG.vy[t].isFinite() &&
+				ctrlG.vz[t].isFinite() &&
+				(segHead == null || segHead[t]) &&
+				(segCh == null || segCh[t]) &&
+				(segUa == null || segUa[t]) &&
+				(segCtrl == null || segCtrl[t]) &&
+				(segArm == null || segArm[t])
+			okGeom[t] = ok
+			if (ok) {
+				nzSum += subArm.wBal[t].toDouble()
+				nzCnt++
+			}
+		}
+		if (nzCnt < MIN_CLEAN_FRAMES || nzSum <= 1e-18) return null
+		val meanNz = nzSum / nzCnt.toDouble()
+		var keptSum = 0.0
+		var mG = 0
+		for (t in 0 until nGrid) {
+			if (!okGeom[t]) continue
+			val rel = subArm.wBal[t].toDouble() / meanNz
+			if (rel > MIN_W_BAL_REL) {
+				keptSum += rel
+				mG++
+			}
+		}
+		if (mG < MIN_CLEAN_FRAMES || keptSum <= 1e-18) return null
+		val keptMean = keptSum / mG.toDouble()
+		val corrN = max(1.0, EFF_CORR_TIME_S / max(dtS, 1e-6))
+
+		val idxG = IntArray(mG)
+		val tG = DoubleArray(mG)
+		val wGNosq = DoubleArray(mG)
+		var ki = 0
+		for (t in 0 until nGrid) {
+			if (!okGeom[t]) continue
+			val rel = subArm.wBal[t].toDouble() / meanNz
+			if (rel > MIN_W_BAL_REL) {
+				idxG[ki] = t
+				tG[ki] = precond.tGridS(t)
+				wGNosq[ki] = (rel / keptMean) / corrN
+				ki++
+			}
+		}
+
+		// Extract controller rotations and check usability first
+		val rCtrl = Array(9) { FloatArray(mG) }
+		val pCtrlX = FloatArray(mG)
+		val pCtrlY = FloatArray(mG)
+		val pCtrlZ = FloatArray(mG)
+		val rTmp = DoubleArray(9)
+		for (k in 0 until mG) {
+			val t = idxG[k]
+			IkMath.quatToMat3(ctrlG.qx[t].toDouble(), ctrlG.qy[t].toDouble(), ctrlG.qz[t].toDouble(), ctrlG.qw[t].toDouble(), rTmp, 0)
+			for (c in 0 until 9) rCtrl[c][k] = rTmp[c].toFloat()
+			pCtrlX[k] = ctrlG.vx[t]
+			pCtrlY[k] = ctrlG.vy[t]
+			pCtrlZ[k] = ctrlG.vz[t]
+		}
+		val ctrlRotUsable = checkCtrlRotUsable(rCtrl, mG)
+
+		// ChA mask on arm_1_5hz (unprojected R_lin'' and centered d^2(pos)/dt^2)
+		val mArmHead = balance.bandMasks[BAND_ARM_1_5HZ][S_HEAD]
+		val mArmCh = balance.bandMasks[BAND_ARM_1_5HZ][S_CHEST]
+		val mArmUa = balance.bandMasks[BAND_ARM_1_5HZ][uaSensor]
+		val mArmCtrl = balance.bandMasks[BAND_ARM_1_5HZ][ctrlSensor]
+		val pairKey = if (side == 0) "arm_L_ch_a" else "arm_R_ch_a"
+		val pairPacked = balance.pairedMasks[pairKey]
+		val pairBool = balance.pairedMasks["${pairKey}_deriv_ok"]
+		val abHead = armBand.sensors[S_HEAD]
+		val abCh = armBand.sensors[S_CHEST]
+		val abUa = armBand.sensors[uaSensor]
+		val abCtrl = armBand.sensors[ctrlSensor]
+		var hasArmBand = false
+		val okChaG = BooleanArray(mG)
+		var nCleanCha = 0
+		if (useUaAccel &&
+			abHead != null &&
+			abCh != null &&
+			abUa != null &&
+			abCtrl != null &&
+			abHead.k != null &&
+			abCh.k != null &&
+			abUa.k != null &&
+			abCtrl.k != null
+		) {
+			hasArmBand = true
+			if (mArmHead != null &&
+				mArmCh != null &&
+				mArmUa != null &&
+				mArmCtrl != null
+			) {
+				for (k in 0 until mG) {
+					val t = idxG[k]
+					val pairOk = when {
+						pairPacked != null -> hasFlag(pairPacked, t, FLAG_DERIV_OBS)
+						pairBool != null -> pairBool[t].toInt() != 0
+						else -> hasFlag(mArmUa, t, FLAG_DERIV_OBS) && hasFlag(mArmCtrl, t, FLAG_DERIV_OBS)
+					}
+					val ok = pairOk &&
+						hasFlag(mArmHead, t, FLAG_DERIV_OBS) &&
+						hasFlag(mArmCh, t, FLAG_DERIV_OBS) &&
+						abCtrl.ax[t].isFinite() &&
+						abCtrl.ay[t].isFinite() &&
+						abCtrl.az[t].isFinite() &&
+						abUa.ax[t].isFinite() &&
+						abUa.ay[t].isFinite() &&
+						abUa.az[t].isFinite() &&
+						abHead.ax[t].isFinite() &&
+						abHead.ay[t].isFinite() &&
+						abHead.az[t].isFinite()
+					okChaG[k] = ok
+					if (ok) nCleanCha++
+				}
+			}
+		}
+
+		// Bones & anchor ratios (zero 1.62 m hardcoded prior)
+		val calBones = config.calibratedBonesM
+		val lockBones = calBones != null
+		val mode = if (lockBones) "auto_mount" else "fts"
+		val hRef = if (r8.eyeHeightM.isFinite() && r8.eyeHeightM >= 0.80) r8.eyeHeightM else regimes.yStandM
+		val ancWSh = if (calBones != null && calBones[BONE_SHOULDERS_WIDTH] > 0.0) calBones[BONE_SHOULDERS_WIDTH] else RATIO_SH_WIDTH * hRef
+		val ancDSh = if (calBones != null && calBones[BONE_SHOULDERS_DISTANCE] > 0.0) calBones[BONE_SHOULDERS_DISTANCE] else RATIO_SH_DIST * hRef
+		val ancLUa = if (calBones != null && calBones[BONE_UPPER_ARM] > 0.0) calBones[BONE_UPPER_ARM] else RATIO_UPPER_ARM * hRef
+		val ancLLa = if (calBones != null && calBones[BONE_LOWER_ARM] > 0.0) calBones[BONE_LOWER_ARM] else RATIO_LOWER_ARM * hRef
+
+		// R_stand for UA & CHEST
+		val i0 = regimes.standAnchorIdx
+		val t0S = precond.tGridS(i0)
+		val rStandUa = if (config.standAnchorOverride != null &&
+			uaImu < regimes.rStand.size &&
+			isValidRotMat3(regimes.rStand[uaImu])
+		) {
+			regimes.rStand[uaImu].copyOf()
+		} else {
+			getRStandSingle(uaG, mGeomUa, i0)
+		}
+		val rStandCh = r8.rStand[IMU_CHEST]
+
+		// Stand-relative UA rotations & chest FK slice on idxG
+		val rtUa = Array(9) { FloatArray(mG) }
+		val pNeckX = FloatArray(mG)
+		val pNeckY = FloatArray(mG)
+		val pNeckZ = FloatArray(mG)
+		val rCh = Array(9) { FloatArray(mG) }
+		val uChYX = FloatArray(mG)
+		val uChYY = FloatArray(mG)
+		val uChYZ = FloatArray(mG)
+		val wG = DoubleArray(mG)
+		val sqrtWG = DoubleArray(mG)
+		val sqrtWGNosq = DoubleArray(mG)
+		val rMat = DoubleArray(9)
+		for (k in 0 until mG) {
+			val t = idxG[k]
+			IkMath.quatToMat3(uaG.qx[t].toDouble(), uaG.qy[t].toDouble(), uaG.qz[t].toDouble(), uaG.qw[t].toDouble(), rMat, 0)
+			IkMath.mat3MulTransB(rMat, 0, rStandUa, 0, rTmp, 0)
+			for (c in 0 until 9) rtUa[c][k] = rTmp[c].toFloat()
+			pNeckX[k] = fk.pNeckX[t]
+			pNeckY[k] = fk.pNeckY[t]
+			pNeckZ[k] = fk.pNeckZ[t]
+			for (c in 0 until 9) rCh[c][k] = fk.rCh[c][t]
+			uChYX[k] = fk.uChYX[t]
+			uChYY[k] = fk.uChYY[t]
+			uChYZ[k] = fk.uChYZ[t]
+			val wSq = 1.0 - 0.80 * smoothstep((fk.chTiltDeg[t].toDouble() - 30.0) / 30.0)
+			wG[k] = wGNosq[k] * wSq
+			sqrtWG[k] = sqrt(max(0.0, wG[k]))
+			sqrtWGNosq[k] = sqrt(max(0.0, wGNosq[k]))
+		}
+
+		// World angular velocities from geom R_so3 ONLY (zero SteamVR ang_vel!)
+		val wUaX = FloatArray(mG)
+		val wUaY = FloatArray(mG)
+		val wUaZ = FloatArray(mG)
+		val wCtrlX = FloatArray(mG)
+		val wCtrlY = FloatArray(mG)
+		val wCtrlZ = FloatArray(mG)
+		computeWorldOmegaAtIdx(uaG, idxG, dtS, wUaX, wUaY, wUaZ)
+		computeWorldOmegaAtIdx(ctrlG, idxG, dtS, wCtrlX, wCtrlY, wCtrlZ)
+
+		val okOmegaG = BooleanArray(mG)
+		var anyOmega = false
+		if (ctrlRotUsable) {
+			for (k in 0 until mG) {
+				val t = idxG[k]
+				val ok = hasFlag(mGeomUa, t, FLAG_DERIV_OBS) && hasFlag(mGeomCtrl, t, FLAG_DERIV_OBS)
+				okOmegaG[k] = ok
+				if (ok) anyOmega = true
+			}
+		}
+
+		// ChA kinematics on arm_1_5hz
+		val aNeck15X = FloatArray(mG)
+		val aNeck15Y = FloatArray(mG)
+		val aNeck15Z = FloatArray(mG)
+		val kChW15 = Array(9) { FloatArray(mG) }
+		val ktUa15 = Array(9) { FloatArray(mG) }
+		val aCtrl15X = FloatArray(mG)
+		val aCtrl15Y = FloatArray(mG)
+		val aCtrl15Z = FloatArray(mG)
+		val kCtrl15 = Array(9) { FloatArray(mG) }
+		if (hasArmBand) {
+			populateArmBandKinematics(
+				precond, r8, armBand, idxG, uaSensor, ctrlSensor, rStandUa, rStandCh, t0S,
+				aNeck15X, aNeck15Y, aNeck15Z, kChW15, ktUa15, aCtrl15X, aCtrl15Y, aCtrl15Z, kCtrl15,
+			)
+		}
+
+		// Drift model: zero for 6-DoF optical sensors without accel or polarity-quarantined IMUs; linear_short for IMUs
+		val tObs0 = tG[0]
+		val tObs1 = tG[mG - 1]
+		val durS = max(0.0, tObs1 - tObs0)
+		val effDriftMode = if (!useUaAccel) {
+			"zero"
+		} else if (durS <= config.r9DriftShortMaxS) {
+			"linear"
+		} else {
+			"spline_t0"
+		}
+		val tRefDrift = t0S.coerceIn(tObs0, tObs1)
+		val knotT: DoubleArray
+		val fixedK: Int
+		val freeCols: IntArray
+		val bRefDrift: DoubleArray
+		if (effDriftMode == "zero") {
+			knotT = DoubleArray(0)
+			fixedK = 0
+			freeCols = IntArray(0)
+			bRefDrift = DoubleArray(0)
+		} else if (effDriftMode == "linear") {
+			knotT = doubleArrayOf(min(tObs0, t0S), max(tObs1, t0S))
+			fixedK = 0
+			freeCols = intArrayOf(0)
+			bRefDrift = DoubleArray(0)
+		} else {
+			val nKnots = ((durS / DRIFT_KNOT_SPACING_S).roundToInt() + 1).coerceIn(2, DRIFT_KNOT_MAX)
+			knotT = DoubleArray(nKnots) { i ->
+				if (nKnots <= 1) tObs0 else tObs0 + (tObs1 - tObs0) * i.toDouble() / (nKnots - 1).toDouble()
+			}
+			var fkIdx = 0
+			var bestD = abs(knotT[0] - tRefDrift)
+			for (i in 1 until nKnots) {
+				val d = abs(knotT[i] - tRefDrift)
+				if (d < bestD) {
+					bestD = d
+					fkIdx = i
+				}
+			}
+			fixedK = fkIdx
+			freeCols = IntArray(nKnots - 1)
+			var ci = 0
+			for (i in 0 until nKnots) {
+				if (i != fixedK) freeCols[ci++] = i
+			}
+			bRefDrift = DoubleArray(freeCols.size)
+			evalSplineBasisRowRaw(tRefDrift, knotT, fixedK, bRefDrift)
+		}
+		val nFreeK = freeCols.size
+
+		// Parameter index layout
+		var ptr = 0
+		val idxPhi = ptr++
+		val idxDy = ptr++
+		val idxDx = ptr++
+		val idxDz = ptr++
+		val idxLUa = if (!lockBones) ptr++ else -1
+		val idxWSh = if (!lockBones) ptr++ else -1
+		val idxDSh = if (!lockBones) ptr++ else -1
+		val idxKSta = if (!lockBones) ptr++ else -1
+		val effVarproGrip = ctrlRotUsable
+		val idxGStart = if (effVarproGrip) {
+			val s = ptr
+			ptr += 3
+			s
+		} else {
+			-1
+		}
+		val idxDriftStart = ptr
+		ptr += nFreeK
+		val idxDriftEnd = ptr
+		val nParams = ptr
+
+		val lb = DoubleArray(nParams) { -1e6 }
+		val ub = DoubleArray(nParams) { +1e6 }
+		lb[idxDx] = -0.20
+		ub[idxDx] = +0.20
+		lb[idxDz] = -0.20
+		ub[idxDz] = +0.20
+		if (!lockBones) {
+			lb[idxLUa] = 0.16
+			ub[idxLUa] = 0.44
+			lb[idxWSh] = max(0.20, 0.72 * ancWSh)
+			ub[idxWSh] = min(0.55, 1.28 * ancWSh)
+			if (gateShouldersDistance) {
+				lb[idxDSh] = ancDSh - 1e-6
+				ub[idxDSh] = ancDSh + 1e-6
+			} else {
+				lb[idxDSh] = max(0.01, 0.35 * ancDSh)
+				ub[idxDSh] = min(0.18, 1.90 * ancDSh)
+			}
+			lb[idxKSta] = ARM_KSTA_LB
+			ub[idxKSta] = ARM_KSTA_UB
+		}
+		if (idxGStart >= 0) {
+			for (c in 0 until 3) {
+				lb[idxGStart + c] = -G_NORM_MAX_M
+				ub[idxGStart + c] = +G_NORM_MAX_M
+			}
+		}
+		if (effDriftMode == "linear" && nFreeK == 1) {
+			val limR = min(0.5, max(0.005, 10.0 * config.r9DriftRatePriorDpm / 60.0)) * DEG_TO_RAD
+			lb[idxDriftStart] = -limR
+			ub[idxDriftStart] = +limR
+		} else if (nFreeK > 0) {
+			for (c in 0 until nFreeK) {
+				val dtK = abs(knotT[freeCols[c]] - tRefDrift)
+				val limD = min(DRIFT_BOUND_RAD, (12.0 + 18.0 * (dtK / 60.0)) * DEG_TO_RAD)
+				lb[idxDriftStart + c] = -limD
+				ub[idxDriftStart + c] = +limD
+			}
+		}
+
+		val ctx = ArmCtx(
+			side = side,
+			imuSlot = uaImu,
+			uaSensor = uaSensor,
+			ctrlSensor = ctrlSensor,
+			sign = sign,
+			mode = mode,
+			lockBones = lockBones,
+			ancLUa = ancLUa,
+			ancLLa = ancLLa,
+			ancWSh = ancWSh,
+			ancDSh = ancDSh,
+			psi0 = r8.psiBody0Rad,
+			dtS = dtS,
+			t0S = t0S,
+			mG = mG,
+			idxG = idxG,
+			tG = tG,
+			rStandUa = rStandUa,
+			rtUa = rtUa,
+			pNeckX = pNeckX,
+			pNeckY = pNeckY,
+			pNeckZ = pNeckZ,
+			rCh = rCh,
+			uChYX = uChYX,
+			uChYY = uChYY,
+			uChYZ = uChYZ,
+			pCtrlX = pCtrlX,
+			pCtrlY = pCtrlY,
+			pCtrlZ = pCtrlZ,
+			rCtrl = rCtrl,
+			wUaX = wUaX,
+			wUaY = wUaY,
+			wUaZ = wUaZ,
+			wCtrlX = wCtrlX,
+			wCtrlY = wCtrlY,
+			wCtrlZ = wCtrlZ,
+			okOmegaG = okOmegaG,
+			okChaG = okChaG,
+			nCleanCha = nCleanCha,
+			aNeck15X = aNeck15X,
+			aNeck15Y = aNeck15Y,
+			aNeck15Z = aNeck15Z,
+			kChW15 = kChW15,
+			ktUa15 = ktUa15,
+			aCtrl15X = aCtrl15X,
+			aCtrl15Y = aCtrl15Y,
+			aCtrl15Z = aCtrl15Z,
+			kCtrl15 = kCtrl15,
+			wG = wG,
+			sqrtWG = sqrtWG,
+			sqrtWGNosq = sqrtWGNosq,
+			knotT = knotT,
+			fixedK = fixedK,
+			freeCols = freeCols,
+			nFreeK = nFreeK,
+			effDriftMode = effDriftMode,
+			tRefDrift = tRefDrift,
+			bRefDrift = bRefDrift,
+			ratePriorDpm = config.r9DriftRatePriorDpm,
+			segLowInfo = BooleanArray(max(0, knotT.size - 1)),
+			idxPhi = idxPhi,
+			idxDy = idxDy,
+			idxDx = idxDx,
+			idxDz = idxDz,
+			idxLUa = idxLUa,
+			idxWSh = idxWSh,
+			idxDSh = idxDSh,
+			idxKSta = idxKSta,
+			idxGStart = idxGStart,
+			idxDriftStart = idxDriftStart,
+			idxDriftEnd = idxDriftEnd,
+			nParams = nParams,
+			lb = lb,
+			ub = ub,
+			ctrlRotUsable = ctrlRotUsable,
+			useLaidigCarry = ctrlRotUsable && anyOmega,
+			useVarproGrip = effVarproGrip,
+			gateShouldersDistance = gateShouldersDistance,
+			posScale = 1.0,
+			wElevG = DoubleArray(mG) { 1.0 },
+			wStaG = DoubleArray(mG) { 1.0 },
+			wBendG = DoubleArray(mG),
+			wCarryG = DoubleArray(mG),
+			invSigCarryG = DoubleArray(mG) { 1.0 / SIG_CARRY_BASE_RPS },
+			gFixed = doubleArrayOf(0.0, 0.0, 0.35),
+			x0 = DoubleArray(nParams),
+		)
+		ctx.x0 = initializeArmState(ctx, initSingle)
+		return ctx
+	}
+
+	private fun populateArmBandKinematics(
+		precond: CalibV34PrecondResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		idxG: IntArray,
+		uaSensor: Int,
+		ctrlSensor: Int,
+		rStandUa: DoubleArray,
+		rStandCh: DoubleArray,
+		t0S: Double,
+		aNeck15X: FloatArray,
+		aNeck15Y: FloatArray,
+		aNeck15Z: FloatArray,
+		kChW15: Array<FloatArray>,
+		ktUa15: Array<FloatArray>,
+		aCtrl15X: FloatArray,
+		aCtrl15Y: FloatArray,
+		aCtrl15Z: FloatArray,
+		kCtrl15: Array<FloatArray>,
+	) {
+		val abHead = armBand.sensors[S_HEAD]!!
+		val abCh = armBand.sensors[S_CHEST]!!
+		val abUa = armBand.sensors[uaSensor]!!
+		val abCtrl = armBand.sensors[ctrlSensor]!!
+		val kh = abHead.k!!
+		val kc = abCh.k!!
+		val ku = abUa.k!!
+		val ktCtrl = abCtrl.k!!
+
+		val lHead = r8.bonesM[BONE_HEAD]
+		val lNeck = r8.bonesM[BONE_NECK]
+		val phiCh = r8.phiRad[IMU_CHEST]
+		val rrCh = computeRRight(
+			r8.psiBody0Rad,
+			phiCh,
+			r8.dyRad[IMU_CHEST],
+			r8.dxRad[IMU_CHEST],
+			r8.dzRad[IMU_CHEST],
+		)
+		val kRaw = DoubleArray(9)
+		val ktTmp = DoubleArray(9)
+		val kRot = DoubleArray(9)
+		val kOut = DoubleArray(9)
+
+		for (k in idxG.indices) {
+			val t = idxG[k]
+			val ts = precond.tGridS(t)
+			aNeck15X[k] = (abHead.ax[t].toDouble() - lNeck * kh[1][t].toDouble() + lHead * kh[2][t].toDouble()).toFloat()
+			aNeck15Y[k] = (abHead.ay[t].toDouble() - lNeck * kh[4][t].toDouble() + lHead * kh[5][t].toDouble()).toFloat()
+			aNeck15Z[k] = (abHead.az[t].toDouble() - lNeck * kh[7][t].toDouble() + lHead * kh[8][t].toDouble()).toFloat()
+
+			for (c in 0 until 9) kRaw[c] = kc[c][t].toDouble()
+			IkMath.mat3MulTransB(kRaw, 0, rStandCh, 0, ktTmp, 0)
+			val angCh = phiCh - evalR8DriftAt(r8, IMU_CHEST, ts, t0S)
+			applyRotYLeft(angCh, ktTmp, kRot, 0)
+			IkMath.mat3Mul(kRot, 0, rrCh, 0, kOut, 0)
+			for (c in 0 until 9) kChW15[c][k] = kOut[c].toFloat()
+
+			for (c in 0 until 9) kRaw[c] = ku[c][t].toDouble()
+			IkMath.mat3MulTransB(kRaw, 0, rStandUa, 0, ktTmp, 0)
+			for (c in 0 until 9) ktUa15[c][k] = ktTmp[c].toFloat()
+
+			aCtrl15X[k] = abCtrl.ax[t]
+			aCtrl15Y[k] = abCtrl.ay[t]
+			aCtrl15Z[k] = abCtrl.az[t]
+			for (c in 0 until 9) kCtrl15[c][k] = ktCtrl[c][t]
+		}
+	}
+
+	private fun checkCtrlRotUsable(rCtrl: Array<FloatArray>, mG: Int): Boolean {
+		if (mG < MIN_CLEAN_FRAMES) return false
+		val step = max(1, mG / 200)
+		for (k in 0 until mG) {
+			for (c in 0 until 9) {
+				if (!rCtrl[c][k].isFinite()) return false
+			}
+			if (k % step == 0) {
+				val m0 = rCtrl[0][k].toDouble()
+				val m1 = rCtrl[1][k].toDouble()
+				val m2 = rCtrl[2][k].toDouble()
+				val m3 = rCtrl[3][k].toDouble()
+				val m4 = rCtrl[4][k].toDouble()
+				val m5 = rCtrl[5][k].toDouble()
+				val m6 = rCtrl[6][k].toDouble()
+				val m7 = rCtrl[7][k].toDouble()
+				val m8 = rCtrl[8][k].toDouble()
+				val det = m0 * (m4 * m8 - m5 * m7) - m1 * (m3 * m8 - m5 * m6) + m2 * (m3 * m7 - m4 * m6)
+				if (abs(det - 1.0) > 0.15) return false
+			}
+		}
+		var mz0 = 0.0
+		var mz1 = 0.0
+		var mz2 = 0.0
+		var my0 = 0.0
+		var my1 = 0.0
+		var my2 = 0.0
+		for (k in 0 until mG) {
+			mz0 += rCtrl[2][k]
+			mz1 += rCtrl[5][k]
+			mz2 += rCtrl[8][k]
+			my0 += rCtrl[1][k]
+			my1 += rCtrl[4][k]
+			my2 += rCtrl[7][k]
+		}
+		val inv = 1.0 / mG.toDouble()
+		mz0 *= inv
+		mz1 *= inv
+		mz2 *= inv
+		my0 *= inv
+		my1 *= inv
+		my2 *= inv
+		var vz = 0.0
+		var vy = 0.0
+		for (k in 0 until mG) {
+			val dz0 = rCtrl[2][k] - mz0
+			val dz1 = rCtrl[5][k] - mz1
+			val dz2 = rCtrl[8][k] - mz2
+			vz += dz0 * dz0 + dz1 * dz1 + dz2 * dz2
+			val dy0 = rCtrl[1][k] - my0
+			val dy1 = rCtrl[4][k] - my1
+			val dy2 = rCtrl[7][k] - my2
+			vy += dy0 * dy0 + dy1 * dy1 + dy2 * dy2
+		}
+		return sqrt(vz * inv) > 0.08 || sqrt(vy * inv) > 0.08
+	}
+
+	private fun isValidRotMat3(m: DoubleArray): Boolean {
+		if (m.size < 9) return false
+		for (i in 0 until 9) {
+			if (!m[i].isFinite()) return false
+		}
+		val det = m[0] *
+			(m[4] * m[8] - m[5] * m[7]) -
+			m[1] *
+			(m[3] * m[8] - m[5] * m[6]) +
+			m[2] *
+			(m[3] * m[7] - m[4] * m[6])
+		return det > 0.5
+	}
+
+	private fun getRStandSingle(sensor: CalibV34PrecondSensor, obsMask: ByteArray, i0: Int): DoubleArray {
+		val n = sensor.nGrid
+		var pick = -1
+		if (i0 in 0 until n && hasFlag(obsMask, i0, FLAG_OBSERVED)) {
+			pick = i0
+		} else {
+			var bestDist = Int.MAX_VALUE
+			for (t in 0 until n) {
+				if (hasFlag(obsMask, t, FLAG_OBSERVED)) {
+					val d = abs(t - i0)
+					if (d < bestDist) {
+						bestDist = d
+						pick = t
+					}
+				}
+			}
+		}
+		if (pick < 0) return IkMath.identityMat3()
+		val out = DoubleArray(9)
+		IkMath.quatToMat3(
+			sensor.qx[pick].toDouble(),
+			sensor.qy[pick].toDouble(),
+			sensor.qz[pick].toDouble(),
+			sensor.qw[pick].toDouble(),
+			out,
+			0,
+		)
+		return out
+	}
+
+	private fun computeWorldOmegaAtIdx(
+		sensor: CalibV34PrecondSensor,
+		idxG: IntArray,
+		dtS: Double,
+		outX: FloatArray,
+		outY: FloatArray,
+		outZ: FloatArray,
+	) {
+		val n = sensor.nGrid
+		val mG = idxG.size
+		if (n < 3 || mG == 0) return
+		val inv2Dt = 0.5 / dtS
+		val rPrev = DoubleArray(9)
+		val rCur = DoubleArray(9)
+		val rNext = DoubleArray(9)
+		val dR = DoubleArray(9)
+		val sMat = DoubleArray(9)
+
+		var gi = 0
+		var t = 0
+		while (t < n && gi < mG) {
+			if (!hasFlag(sensor.flags, t, FLAG_CHUNK_OK)) {
+				while (gi < mG && idxG[gi] <= t) gi++
+				t++
+				continue
+			}
+			val s = t
+			while (t < n && hasFlag(sensor.flags, t, FLAG_CHUNK_OK)) t++
+			val e = t
+			if (e - s < 3) {
+				while (gi < mG && idxG[gi] < e) gi++
+				continue
+			}
+			while (gi < mG && idxG[gi] < e) {
+				val idx = idxG[gi]
+				val tc = when (idx) {
+					s -> s + 1
+					e - 1 -> e - 2
+					else -> idx
+				}
+				IkMath.quatToMat3(sensor.qx[tc - 1].toDouble(), sensor.qy[tc - 1].toDouble(), sensor.qz[tc - 1].toDouble(), sensor.qw[tc - 1].toDouble(), rPrev, 0)
+				IkMath.quatToMat3(sensor.qx[tc].toDouble(), sensor.qy[tc].toDouble(), sensor.qz[tc].toDouble(), sensor.qw[tc].toDouble(), rCur, 0)
+				IkMath.quatToMat3(sensor.qx[tc + 1].toDouble(), sensor.qy[tc + 1].toDouble(), sensor.qz[tc + 1].toDouble(), sensor.qw[tc + 1].toDouble(), rNext, 0)
+				for (c in 0 until 9) dR[c] = (rNext[c] - rPrev[c]) * inv2Dt
+				IkMath.mat3MulTransB(dR, 0, rCur, 0, sMat, 0)
+				outX[gi] = (0.5 * (sMat[7] - sMat[5])).toFloat()
+				outY[gi] = (0.5 * (sMat[2] - sMat[6])).toFloat()
+				outZ[gi] = (0.5 * (sMat[3] - sMat[1])).toFloat()
+				gi++
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// SCoRE linear g initialization & 36-point S^1 azimuth/dy initialization
+	// -----------------------------------------------------------------------
+	private fun scoreInitialPhi(
+		ctx: ArmCtx,
+		lUa: Double,
+		halfSignW: Double,
+		dSh: Double,
+		sw: Double,
+		phiC: Double,
+	): Double {
+		val mG = ctx.mG
+		val c = cos(phiC)
+		val s = sin(phiC)
+		var mu = 0.0
+		for (k in 0 until mG) {
+			val px = ctx.pNeckX[k] + halfSignW * ctx.rCh[0][k] - dSh * ctx.uChYX[k]
+			val py = ctx.pNeckY[k] + halfSignW * ctx.rCh[3][k] - dSh * ctx.uChYY[k]
+			val pz = ctx.pNeckZ[k] + halfSignW * ctx.rCh[6][k] - dSh * ctx.uChYZ[k]
+			val uyX = ctx.rtUa[1][k].toDouble()
+			val uyY = ctx.rtUa[4][k].toDouble()
+			val uyZ = ctx.rtUa[7][k].toDouble()
+			val dx = ctx.pCtrlX[k] - (px - lUa * (c * uyX + s * uyZ))
+			val dy = ctx.pCtrlY[k] - (py - lUa * uyY)
+			val dz = ctx.pCtrlZ[k] - (pz - lUa * (-s * uyX + c * uyZ))
+			mu += ctx.wG[k] * sqrt(dx * dx + dy * dy + dz * dz)
+		}
+		mu /= sw
+		var vSum = 0.0
+		for (k in 0 until mG) {
+			val px = ctx.pNeckX[k] + halfSignW * ctx.rCh[0][k] - dSh * ctx.uChYX[k]
+			val py = ctx.pNeckY[k] + halfSignW * ctx.rCh[3][k] - dSh * ctx.uChYY[k]
+			val pz = ctx.pNeckZ[k] + halfSignW * ctx.rCh[6][k] - dSh * ctx.uChYZ[k]
+			val uyX = ctx.rtUa[1][k].toDouble()
+			val uyY = ctx.rtUa[4][k].toDouble()
+			val uyZ = ctx.rtUa[7][k].toDouble()
+			val dx = ctx.pCtrlX[k] - (px - lUa * (c * uyX + s * uyZ))
+			val dy = ctx.pCtrlY[k] - (py - lUa * uyY)
+			val dz = ctx.pCtrlZ[k] - (pz - lUa * (-s * uyX + c * uyZ))
+			val dd = sqrt(dx * dx + dy * dy + dz * dz) - mu
+			vSum += ctx.wG[k] * dd * dd
+		}
+		val penLo = max(0.0, 0.18 - mu)
+		val penHi = max(0.0, mu - 0.52)
+		return vSum / sw + 2.0 * (penLo * penLo + penHi * penHi)
+	}
+
+	private fun searchInitialPhiDy(ctx: ArmCtx): DoubleArray {
+		val lUa = ctx.ancLUa
+		val wSh = ctx.ancWSh
+		val dSh = ctx.ancDSh
+		val halfSignW = 0.5 * ctx.sign * wSh
+		val mG = ctx.mG
+		var swTmp = 0.0
+		for (k in 0 until mG) swTmp += ctx.wG[k]
+		val sw = if (swTmp < 1e-9) 1e-9 else swTmp
+
+		var bestPhi = 0.0
+		var bestScore = Double.POSITIVE_INFINITY
+		for (i in 0 until 36) {
+			val ph = -PI + (2.0 * PI * i.toDouble()) / 36.0
+			val sc = scoreInitialPhi(ctx, lUa, halfSignW, dSh, sw, ph)
+			if (sc < bestScore) {
+				bestScore = sc
+				bestPhi = ph
+			}
+		}
+		val coarse = bestPhi
+		bestScore = Double.POSITIVE_INFINITY
+		for (degOff in -9..9) {
+			val ph = coarse + degOff.toDouble() * DEG_TO_RAD
+			val sc = scoreInitialPhi(ctx, lUa, halfSignW, dSh, sw, ph)
+			if (sc < bestScore) {
+				bestScore = sc
+				bestPhi = ph
+			}
+		}
+		val phi0 = IkMath.wrapRad(bestPhi)
+
+		// Bent-elbow humeral roll dy0 search (36-pt)
+		val c0 = cos(phi0)
+		val s0 = sin(phi0)
+		val wbArr = DoubleArray(mG)
+		val d0Arr = DoubleArray(mG)
+		val d2Arr = DoubleArray(mG)
+		var wbSum = 0.0
+		for (k in 0 until mG) {
+			val px = ctx.pNeckX[k] + halfSignW * ctx.rCh[0][k] - dSh * ctx.uChYX[k]
+			val py = ctx.pNeckY[k] + halfSignW * ctx.rCh[3][k] - dSh * ctx.uChYY[k]
+			val pz = ctx.pNeckZ[k] + halfSignW * ctx.rCh[6][k] - dSh * ctx.uChYZ[k]
+			val uyX = ctx.rtUa[1][k].toDouble()
+			val uyY = ctx.rtUa[4][k].toDouble()
+			val uyZ = ctx.rtUa[7][k].toDouble()
+			val uwX = c0 * uyX + s0 * uyZ
+			val uwZ = -s0 * uyX + c0 * uyZ
+			val fx = ctx.pCtrlX[k] - (px - lUa * uwX)
+			val fy = ctx.pCtrlY[k] - (py - lUa * uyY)
+			val fz = ctx.pCtrlZ[k] - (pz - lUa * uwZ)
+			val fn = max(sqrt(fx * fx + fy * fy + fz * fz), 1e-9)
+			val fhx = fx / fn
+			val fhy = fy / fn
+			val fhz = fz / fn
+			val cosEl = ((-uwX) * fhx + (-uyY) * fhy + (-uwZ) * fhz).coerceIn(-1.0, 1.0)
+			val wb = (1.0 - cosEl * cosEl) * ctx.wG[k]
+			wbArr[k] = wb
+			wbSum += wb
+			val ux0 = ctx.rtUa[0][k].toDouble()
+			val ux1 = ctx.rtUa[3][k].toDouble()
+			val ux2 = ctx.rtUa[6][k].toDouble()
+			val uz0 = ctx.rtUa[2][k].toDouble()
+			val uz1 = ctx.rtUa[5][k].toDouble()
+			val uz2 = ctx.rtUa[8][k].toDouble()
+			d0Arr[k] = (c0 * ux0 + s0 * ux2) * fhx + ux1 * fhy + (-s0 * ux0 + c0 * ux2) * fhz
+			d2Arr[k] = (c0 * uz0 + s0 * uz2) * fhx + uz1 * fhy + (-s0 * uz0 + c0 * uz2) * fhz
+		}
+		var dy0 = 0.0
+		if (wbSum > 1e-6) {
+			var bestC = Double.POSITIVE_INFINITY
+			for (i in 0 until 36) {
+				val dyG = -PI + (2.0 * PI * i.toDouble()) / 36.0
+				val ang = ctx.psi0 + dyG - phi0
+				val cR = cos(ang)
+				val sR = sin(ang)
+				var cVal = 0.0
+				for (k in 0 until mG) {
+					val orth = d0Arr[k] * cR - d2Arr[k] * sR
+					val back = max(0.0, d0Arr[k] * sR + d2Arr[k] * cR)
+					cVal += wbArr[k] * (orth * orth + 1.5 * back * back)
+				}
+				if (cVal < bestC) {
+					bestC = cVal
+					dy0 = dyG
+				}
+			}
+			dy0 = IkMath.wrapRad(dy0)
+		}
+		return doubleArrayOf(phi0, dy0)
+	}
+
+	private fun solveScoreGLinear(ctx: ArmCtx, x: DoubleArray): DoubleArray {
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val h = DoubleArray(9)
+		h[0] = 1e-3
+		h[4] = 1e-3
+		h[8] = 1e-3
+		val rhs = DoubleArray(3)
+		val useAcc = ctx.nCleanCha >= 10
+		val invSigP = 1.0 / 0.040
+		val invSigA = 1.0 / SIG_CHA_MPS2
+		val rUa = DoubleArray(9)
+		val uUa = DoubleArray(3)
+		val halfSignW = 0.5 * ctx.sign * p.wSh
+
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			val ang = p.phi - dpsi
+			computeRUaAndLag(ctx, k, p, ang, rUa, uUa)
+			val pShX = ctx.pNeckX[k] + halfSignW * ctx.rCh[0][k] - p.dSh * ctx.uChYX[k]
+			val pShY = ctx.pNeckY[k] + halfSignW * ctx.rCh[3][k] - p.dSh * ctx.uChYY[k]
+			val pShZ = ctx.pNeckZ[k] + halfSignW * ctx.rCh[6][k] - p.dSh * ctx.uChYZ[k]
+			val bx = (pShX - p.lUa * uUa[0]) - ctx.pCtrlX[k]
+			val by = (pShY - p.lUa * uUa[1]) - ctx.pCtrlY[k]
+			val bz = (pShZ - p.lUa * uUa[2]) - ctx.pCtrlZ[k]
+			val wp = ctx.wG[k] * invSigP * invSigP
+			if (wp > 0.0) {
+				accumulate3x3NormalEq(ctx.rCtrl, k, wp, bx, by, bz, h, rhs)
+			}
+			if (useAcc && ctx.okChaG[k]) {
+				val wa = ctx.wG[k] * invSigA * invSigA
+				val aShX = ctx.aNeck15X[k] + ctx.kChW15[0][k] * p.shVecX + ctx.kChW15[1][k] * p.shVecY
+				val aShY = ctx.aNeck15Y[k] + ctx.kChW15[3][k] * p.shVecX + ctx.kChW15[4][k] * p.shVecY
+				val aShZ = ctx.aNeck15Z[k] + ctx.kChW15[6][k] * p.shVecX + ctx.kChW15[7][k] * p.shVecY
+				val aRtX = ctx.ktUa15[0][k] * p.uaRtX + ctx.ktUa15[1][k] * p.uaRtY + ctx.ktUa15[2][k] * p.uaRtZ
+				val aRtY = ctx.ktUa15[3][k] * p.uaRtX + ctx.ktUa15[4][k] * p.uaRtY + ctx.ktUa15[5][k] * p.uaRtZ
+				val aRtZ = ctx.ktUa15[6][k] * p.uaRtX + ctx.ktUa15[7][k] * p.uaRtY + ctx.ktUa15[8][k] * p.uaRtZ
+				val ca = cos(ang)
+				val sa = sin(ang)
+				val bax = (aShX - p.lUa * (ca * aRtX + sa * aRtZ)) - ctx.aCtrl15X[k]
+				val bay = (aShY - p.lUa * aRtY) - ctx.aCtrl15Y[k]
+				val baz = (aShZ - p.lUa * (-sa * aRtX + ca * aRtZ)) - ctx.aCtrl15Z[k]
+				accumulate3x3NormalEq(ctx.kCtrl15, k, wa, bax, bay, baz, h, rhs)
+			}
+		}
+
+		val gOut = DoubleArray(3)
+		val lFlat = DoubleArray(9)
+		if (!IkMath.solveSpdCholeskyInPlace(3, h, rhs, gOut, lFlat, 1e-12, false)) {
+			gOut[0] = 0.0
+			gOut[1] = 0.0
+			gOut[2] = 0.35
+		}
+		clampGBoxInPlace(gOut, 0)
+		return gOut
+	}
+
+	private fun accumulate3x3NormalEq(
+		mat: Array<FloatArray>,
+		k: Int,
+		w: Double,
+		bx: Double,
+		by: Double,
+		bz: Double,
+		h: DoubleArray,
+		rhs: DoubleArray,
+	) {
+		val m00 = mat[0][k].toDouble()
+		val m01 = mat[1][k].toDouble()
+		val m02 = mat[2][k].toDouble()
+		val m10 = mat[3][k].toDouble()
+		val m11 = mat[4][k].toDouble()
+		val m12 = mat[5][k].toDouble()
+		val m20 = mat[6][k].toDouble()
+		val m21 = mat[7][k].toDouble()
+		val m22 = mat[8][k].toDouble()
+		h[0] += w * (m00 * m00 + m10 * m10 + m20 * m20)
+		h[1] += w * (m00 * m01 + m10 * m11 + m20 * m21)
+		h[2] += w * (m00 * m02 + m10 * m12 + m20 * m22)
+		h[4] += w * (m01 * m01 + m11 * m11 + m21 * m21)
+		h[5] += w * (m01 * m02 + m11 * m12 + m21 * m22)
+		h[8] += w * (m02 * m02 + m12 * m12 + m22 * m22)
+		h[3] = h[1]
+		h[6] = h[2]
+		h[7] = h[5]
+		rhs[0] += w * (m00 * bx + m10 * by + m20 * bz)
+		rhs[1] += w * (m01 * bx + m11 * by + m21 * bz)
+		rhs[2] += w * (m02 * bx + m12 * by + m22 * bz)
+	}
+
+	private fun initializeArmState(ctx: ArmCtx, initSingle: CalibV34ArmSingleResult?): DoubleArray {
+		val x0 = DoubleArray(ctx.nParams)
+		if (!ctx.lockBones) {
+			x0[ctx.idxLUa] = ctx.ancLUa
+			x0[ctx.idxWSh] = ctx.ancWSh
+			x0[ctx.idxDSh] = ctx.ancDSh
+			x0[ctx.idxKSta] = ARM_KSTA_MU
+		}
+		if (initSingle != null && initSingle.solved) {
+			x0[ctx.idxPhi] = initSingle.phiRad
+			x0[ctx.idxDy] = initSingle.dyRad
+			x0[ctx.idxDx] = initSingle.dxRad
+			x0[ctx.idxDz] = initSingle.dzRad
+			if (!ctx.lockBones) {
+				x0[ctx.idxLUa] = initSingle.lUaM
+				x0[ctx.idxKSta] = initSingle.kSta
+				val ex = extrasCache[initSingle]
+				if (ex != null) {
+					x0[ctx.idxWSh] = ex.wShM
+					x0[ctx.idxDSh] = ex.dShM
+				}
+			}
+			if (ctx.idxGStart >= 0 && initSingle.dCtrlElbow.size == 3) {
+				x0[ctx.idxGStart] = initSingle.dCtrlElbow[0]
+				x0[ctx.idxGStart + 1] = initSingle.dCtrlElbow[1]
+				x0[ctx.idxGStart + 2] = initSingle.dCtrlElbow[2]
+				clampGBoxInPlace(x0, ctx.idxGStart)
+			}
+		} else {
+			val pd = searchInitialPhiDy(ctx)
+			x0[ctx.idxPhi] = pd[0]
+			x0[ctx.idxDy] = pd[1]
+			if (ctx.idxGStart >= 0) {
+				val g0 = solveScoreGLinear(ctx, x0)
+				x0[ctx.idxGStart] = g0[0]
+				x0[ctx.idxGStart + 1] = g0[1]
+				x0[ctx.idxGStart + 2] = g0[2]
+			}
+		}
+		for (j in 0 until ctx.nParams) {
+			val lo = ctx.lb[j] + 1e-9
+			val hi = ctx.ub[j] - 1e-9
+			x0[j] = if (lo <= hi) x0[j].coerceIn(lo, hi) else 0.5 * (ctx.lb[j] + ctx.ub[j])
+		}
+		return x0
+	}
+
+	private fun reconstructStateVector(ctx: ArmCtx, armBase: CalibV34ArmSingleResult): DoubleArray {
+		val x = DoubleArray(ctx.nParams)
+		x[ctx.idxPhi] = armBase.phiRad
+		x[ctx.idxDy] = armBase.dyRad
+		x[ctx.idxDx] = armBase.dxRad
+		x[ctx.idxDz] = armBase.dzRad
+		if (!ctx.lockBones) {
+			x[ctx.idxLUa] = armBase.lUaM
+			x[ctx.idxKSta] = armBase.kSta
+			val ex = extrasCache[armBase]
+			x[ctx.idxWSh] = ex?.wShM ?: ctx.ancWSh
+			x[ctx.idxDSh] = ex?.dShM ?: ctx.ancDSh
+		}
+		if (ctx.idxGStart >= 0 && armBase.dCtrlElbow.size == 3) {
+			x[ctx.idxGStart] = armBase.dCtrlElbow[0]
+			x[ctx.idxGStart + 1] = armBase.dCtrlElbow[1]
+			x[ctx.idxGStart + 2] = armBase.dCtrlElbow[2]
+		}
+		if (armBase.driftActive && ctx.nFreeK > 0 && armBase.driftCoeffs.size == ctx.nFreeK) {
+			for (c in 0 until ctx.nFreeK) x[ctx.idxDriftStart + c] = armBase.driftCoeffs[c]
+		}
+		val ex = extrasCache[armBase]
+		if (ex != null && ex.segLowInfo.size == ctx.segLowInfo.size) {
+			ctx.segLowInfo = ex.segLowInfo.copyOf()
+		}
+		if (!armBase.driftActive && ctx.nFreeK > 0) {
+			for (c in ctx.idxDriftStart until ctx.idxDriftEnd) {
+				ctx.lb[c] = 0.0
+				ctx.ub[c] = 0.0
+				x[c] = 0.0
+			}
+		}
+		return x
+	}
+
+	// -----------------------------------------------------------------------
+	// Frozen weight updates & low-info spline segment computation
+	// -----------------------------------------------------------------------
+	private fun updateArmFrozenWeights(ctx: ArmCtx, x: DoubleArray) {
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val rUa = DoubleArray(9)
+		val uUa = DoubleArray(3)
+		val halfSignW = 0.5 * ctx.sign * p.wSh
+
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			val ang = p.phi - dpsi
+			computeRUaAndLag(ctx, k, p, ang, rUa, uUa)
+
+			val pShX = ctx.pNeckX[k] + halfSignW * ctx.rCh[0][k] - p.dSh * ctx.uChYX[k]
+			val pShY = ctx.pNeckY[k] + halfSignW * ctx.rCh[3][k] - p.dSh * ctx.uChYY[k]
+			val pShZ = ctx.pNeckZ[k] + halfSignW * ctx.rCh[6][k] - p.dSh * ctx.uChYZ[k]
+			val fx = ctx.pCtrlX[k] - (pShX - p.lUa * uUa[0])
+			val fy = ctx.pCtrlY[k] - (pShY - p.lUa * uUa[1])
+			val fz = ctx.pCtrlZ[k] - (pShZ - p.lUa * uUa[2])
+			val fn = max(sqrt(fx * fx + fy * fy + fz * fz), 1e-9)
+			val fhx = fx / fn
+			val fhy = fy / fn
+			val fhz = fz / fn
+
+			val cosEl = ((-uUa[0]) * fhx + (-uUa[1]) * fhy + (-uUa[2]) * fhz).coerceIn(-1.0, 1.0)
+			val flexDeg = acos(cosEl) * RAD_TO_DEG
+			val wBell = smoothstep((flexDeg - 24.0) / 24.0) * (1.0 - smoothstep((flexDeg - 108.0) / 32.0))
+
+			// Safe-pocket humeral-STA weighting: R_rel = R_ch^T @ r_ua
+			val c00 = ctx.rCh[0][k] * rUa[0] + ctx.rCh[3][k] * rUa[3] + ctx.rCh[6][k] * rUa[6]
+			val c02 = ctx.rCh[0][k] * rUa[2] + ctx.rCh[3][k] * rUa[5] + ctx.rCh[6][k] * rUa[8]
+			val c20 = ctx.rCh[2][k] * rUa[0] + ctx.rCh[5][k] * rUa[3] + ctx.rCh[8][k] * rUa[6]
+			val c22 = ctx.rCh[2][k] * rUa[2] + ctx.rCh[5][k] * rUa[5] + ctx.rCh[8][k] * rUa[8]
+			val axTwistDeg = abs(atan2(c02 - c20, c00 + c22) * RAD_TO_DEG)
+			val wSta = 1.0 - 0.65 * smoothstep((axTwistDeg - 15.0) / 30.0)
+
+			// True-sign clavicle-shrug elevation weight (applied ONLY to rigid-shoulder terms)
+			val cosElev = (uUa[0] * ctx.uChYX[k] + uUa[1] * ctx.uChYY[k] + uUa[2] * ctx.uChYZ[k]).coerceIn(-1.0, 1.0)
+			val elevDeg = acos(cosElev) * RAD_TO_DEG
+			val wShrug = 1.0 - ELEV_SHRUG_ATTEN * smoothstep((elevDeg - ELEV_SHRUG_START_DEG) / ELEV_SHRUG_SPAN_DEG)
+			val wElev = sqrt(max(0.0, wShrug))
+			ctx.wElevG[k] = wElev
+			ctx.wStaG[k] = wSta
+			ctx.wBendG[k] = sqrt(max(0.0, wBell * wSta)) * ctx.sqrtWG[k] * wElev
+
+			if (ctx.useLaidigCarry) {
+				if (ctx.okOmegaG[k]) {
+					val sinFl = sqrt(max(0.0, 1.0 - cosEl * cosEl))
+					val gFl = smoothstep((sinFl - 0.30) / 0.25)
+					ctx.wCarryG[k] = sqrt(max(0.0, gFl)) * ctx.sqrtWG[k] * wElev
+					val ca = cos(ang)
+					val sa = sin(ang)
+					val wx = ctx.wUaX[k].toDouble()
+					val wy = ctx.wUaY[k].toDouble()
+					val wz = ctx.wUaZ[k].toDouble()
+					val dwx = (ca * wx + sa * wz) - ctx.wCtrlX[k]
+					val dwy = wy - ctx.wCtrlY[k]
+					val dwz = (-sa * wx + ca * wz) - ctx.wCtrlZ[k]
+					val dw2 = dwx * dwx + dwy * dwy + dwz * dwz
+					ctx.invSigCarryG[k] = 1.0 / sqrt(SIG_CARRY_BASE_RPS * SIG_CARRY_BASE_RPS + 0.04 * dw2)
+				} else {
+					ctx.wCarryG[k] = 0.0
+					ctx.invSigCarryG[k] = 1.0 / SIG_CARRY_BASE_RPS
+				}
+			} else {
+				ctx.wCarryG[k] = 0.0
+			}
+		}
+	}
+
+	private fun computeArmSegLowInfo(ctx: ArmCtx): BooleanArray {
+		val nKnots = ctx.knotT.size
+		if (nKnots < 2 || ctx.mG == 0) return BooleanArray(0)
+		val nSeg = nKnots - 1
+		val wSeg = DoubleArray(nSeg)
+		var tot = 0.0
+		var sumInfo = 0.0
+		for (k in 0 until ctx.mG) {
+			sumInfo += ctx.wBendG[k] * ctx.wBendG[k] + ctx.wCarryG[k] * ctx.wCarryG[k]
+		}
+		val useFallback = sumInfo <= 1e-12
+		for (k in 0 until ctx.mG) {
+			val seg = findSegmentRight(ctx.knotT, ctx.tG[k], nSeg)
+			val wi = if (useFallback) ctx.wG[k] else (ctx.wBendG[k] * ctx.wBendG[k] + ctx.wCarryG[k] * ctx.wCarryG[k])
+			wSeg[seg] += wi
+			tot += wi
+		}
+		if (tot <= 1e-12) return BooleanArray(nSeg) { true }
+		return BooleanArray(nSeg) { s -> (wSeg[s] / tot) * nSeg.toDouble() < LOW_INFO_REL_FRAC }
+	}
+
+	// -----------------------------------------------------------------------
+	// Zero-allocation per-frame residual & prior evaluators
+	// -----------------------------------------------------------------------
+	private fun fillFrameParams(ctx: ArmCtx, x: DoubleArray, out: ArmFrameParams) {
+		out.phi = x[ctx.idxPhi]
+		out.dy = x[ctx.idxDy]
+		out.dx = x[ctx.idxDx]
+		out.dz = x[ctx.idxDz]
+		if (ctx.lockBones) {
+			out.lUa = ctx.ancLUa
+			out.wSh = ctx.ancWSh
+			out.dSh = ctx.ancDSh
+			out.kSta = 1.0
+		} else {
+			out.lUa = x[ctx.idxLUa]
+			out.wSh = x[ctx.idxWSh]
+			out.dSh = x[ctx.idxDSh]
+			out.kSta = x[ctx.idxKSta]
+		}
+		if (ctx.idxGStart >= 0) {
+			out.gx = x[ctx.idxGStart]
+			out.gy = x[ctx.idxGStart + 1]
+			out.gz = x[ctx.idxGStart + 2]
+		} else {
+			out.gx = ctx.gFixed[0]
+			out.gy = ctx.gFixed[1]
+			out.gz = ctx.gFixed[2]
+		}
+		computeRRightInto(ctx.psi0, out.phi, out.dy, out.dx, out.dz, out.rRight)
+		out.uaRtX = out.rRight[1]
+		out.uaRtY = out.rRight[4]
+		out.uaRtZ = out.rRight[7]
+		out.shVecX = 0.5 * ctx.sign * out.wSh
+		out.shVecY = -out.dSh
+		val gn = sqrt(out.gx * out.gx + out.gy * out.gy + out.gz * out.gz)
+		out.gNorm = gn
+		if (gn > 1e-9) {
+			out.gxUnit = out.gx / gn
+			out.gyUnit = out.gy / gn
+			out.gzUnit = out.gz / gn
+		} else {
+			out.gxUnit = 0.0
+			out.gyUnit = 0.0
+			out.gzUnit = 1.0
+		}
+	}
+
+	private fun computeRUaAndLag(
+		ctx: ArmCtx,
+		k: Int,
+		p: ArmFrameParams,
+		ang: Double,
+		outRUa: DoubleArray,
+		outUUa: DoubleArray,
+	) {
+		val r0 = ctx.rtUa[0][k].toDouble()
+		val r1 = ctx.rtUa[1][k].toDouble()
+		val r2 = ctx.rtUa[2][k].toDouble()
+		val r3 = ctx.rtUa[3][k].toDouble()
+		val r4 = ctx.rtUa[4][k].toDouble()
+		val r5 = ctx.rtUa[5][k].toDouble()
+		val r6 = ctx.rtUa[6][k].toDouble()
+		val r7 = ctx.rtUa[7][k].toDouble()
+		val r8 = ctx.rtUa[8][k].toDouble()
+		val rr = p.rRight
+		val m00 = r0 * rr[0] + r1 * rr[3] + r2 * rr[6]
+		val m01 = r0 * rr[1] + r1 * rr[4] + r2 * rr[7]
+		val m02 = r0 * rr[2] + r1 * rr[5] + r2 * rr[8]
+		val m10 = r3 * rr[0] + r4 * rr[3] + r5 * rr[6]
+		val m11 = r3 * rr[1] + r4 * rr[4] + r5 * rr[7]
+		val m12 = r3 * rr[2] + r4 * rr[5] + r5 * rr[8]
+		val m20 = r6 * rr[0] + r7 * rr[3] + r8 * rr[6]
+		val m21 = r6 * rr[1] + r7 * rr[4] + r8 * rr[7]
+		val m22 = r6 * rr[2] + r7 * rr[5] + r8 * rr[8]
+		val c = cos(ang)
+		val s = sin(ang)
+		outRUa[0] = c * m00 + s * m20
+		outRUa[1] = c * m01 + s * m21
+		outRUa[2] = c * m02 + s * m22
+		outRUa[3] = m10
+		outRUa[4] = m11
+		outRUa[5] = m12
+		outRUa[6] = -s * m00 + c * m20
+		outRUa[7] = -s * m01 + c * m21
+		outRUa[8] = -s * m02 + c * m22
+
+		val ux = outRUa[1]
+		val uy = outRUa[4]
+		val uz = outRUa[7]
+		if (abs(p.kSta - 1.0) <= 1e-6) {
+			outUUa[0] = ux
+			outUUa[1] = uy
+			outUUa[2] = uz
+			return
+		}
+		val cyX = ctx.uChYX[k].toDouble()
+		val cyY = ctx.uChYY[k].toDouble()
+		val cyZ = ctx.uChYZ[k].toDouble()
+		val ct = (ux * cyX + uy * cyY + uz * cyZ).coerceIn(-1.0, 1.0)
+		val px = ux - ct * cyX
+		val py = uy - ct * cyY
+		val pz = uz - ct * cyZ
+		val pn = sqrt(px * px + py * py + pz * pz)
+		if (pn > 1e-9) {
+			val thE = min(3.08, acos(ct) / max(p.kSta, 1e-3))
+			val ce = cos(thE)
+			val se = sin(thE) / pn
+			outUUa[0] = ce * cyX + se * px
+			outUUa[1] = ce * cyY + se * py
+			outUUa[2] = ce * cyZ + se * pz
+		} else {
+			outUUa[0] = ux
+			outUUa[1] = uy
+			outUUa[2] = uz
+		}
+	}
+
+	/**
+	 * Evaluates weighted data residuals for frame `k` into `out8`:
+	 * `[0..2] = ARM_pos, [3] = ARM_PLANE, [4..6] = ARM_CHA, [7] = ARM_CARRY`.
+	 * Returns 8 (inactive slots are zeroed).
+	 */
+	private fun evalArmFrameResiduals(
+		ctx: ArmCtx,
+		k: Int,
+		p: ArmFrameParams,
+		dpsi: Double,
+		out8: DoubleArray,
+		scratch18: DoubleArray,
+	): Int {
+		evalArmFrameRawResiduals(ctx, k, p, dpsi, out8, scratch18)
+		val swPos = ctx.sqrtWG[k] * ctx.wElevG[k] * ctx.posScale
+		out8[0] *= swPos
+		out8[1] *= swPos
+		out8[2] *= swPos
+		out8[3] *= ctx.wBendG[k]
+		if (ctx.nCleanCha > 0 && ctx.okChaG[k]) {
+			val swCha = ctx.sqrtWGNosq[k]
+			out8[4] *= swCha
+			out8[5] *= swCha
+			out8[6] *= swCha
+		} else {
+			out8[4] = 0.0
+			out8[5] = 0.0
+			out8[6] = 0.0
+		}
+		out8[7] = if (ctx.useLaidigCarry) out8[7] * ctx.wCarryG[k] else 0.0
+		return 8
+	}
+
+	/**
+	 * Evaluates unweighted unit-variance `raw_whitened` residuals for frame `k` into `out8`.
+	 */
+	private fun evalArmFrameRawResiduals(
+		ctx: ArmCtx,
+		k: Int,
+		p: ArmFrameParams,
+		dpsi: Double,
+		out8: DoubleArray,
+		scratch18: DoubleArray,
+	) {
+		val ang = p.phi - dpsi
+		val rUa = scratch18 // [0..8]
+		val uUaX: Double
+		val uUaY: Double
+		val uUaZ: Double
+		// Compute rUa and lagged uUa inline into scratch18[0..11]
+		run {
+			val r0 = ctx.rtUa[0][k].toDouble()
+			val r1 = ctx.rtUa[1][k].toDouble()
+			val r2 = ctx.rtUa[2][k].toDouble()
+			val r3 = ctx.rtUa[3][k].toDouble()
+			val r4 = ctx.rtUa[4][k].toDouble()
+			val r5 = ctx.rtUa[5][k].toDouble()
+			val r6 = ctx.rtUa[6][k].toDouble()
+			val r7 = ctx.rtUa[7][k].toDouble()
+			val r8 = ctx.rtUa[8][k].toDouble()
+			val rr = p.rRight
+			val m00 = r0 * rr[0] + r1 * rr[3] + r2 * rr[6]
+			val m01 = r0 * rr[1] + r1 * rr[4] + r2 * rr[7]
+			val m02 = r0 * rr[2] + r1 * rr[5] + r2 * rr[8]
+			val m10 = r3 * rr[0] + r4 * rr[3] + r5 * rr[6]
+			val m11 = r3 * rr[1] + r4 * rr[4] + r5 * rr[7]
+			val m12 = r3 * rr[2] + r4 * rr[5] + r5 * rr[8]
+			val m20 = r6 * rr[0] + r7 * rr[3] + r8 * rr[6]
+			val m21 = r6 * rr[1] + r7 * rr[4] + r8 * rr[7]
+			val m22 = r6 * rr[2] + r7 * rr[5] + r8 * rr[8]
+			val ca = cos(ang)
+			val sa = sin(ang)
+			rUa[0] = ca * m00 + sa * m20
+			rUa[1] = ca * m01 + sa * m21
+			rUa[2] = ca * m02 + sa * m22
+			rUa[3] = m10
+			rUa[4] = m11
+			rUa[5] = m12
+			rUa[6] = -sa * m00 + ca * m20
+			rUa[7] = -sa * m01 + ca * m21
+			rUa[8] = -sa * m02 + ca * m22
+			val ux = rUa[1]
+			val uy = rUa[4]
+			val uz = rUa[7]
+			if (abs(p.kSta - 1.0) <= 1e-6) {
+				uUaX = ux
+				uUaY = uy
+				uUaZ = uz
+			} else {
+				val cyX = ctx.uChYX[k].toDouble()
+				val cyY = ctx.uChYY[k].toDouble()
+				val cyZ = ctx.uChYZ[k].toDouble()
+				val ct = (ux * cyX + uy * cyY + uz * cyZ).coerceIn(-1.0, 1.0)
+				val px = ux - ct * cyX
+				val py = uy - ct * cyY
+				val pz = uz - ct * cyZ
+				val pn = sqrt(px * px + py * py + pz * pz)
+				if (pn > 1e-9) {
+					val thE = min(3.08, acos(ct) / max(p.kSta, 1e-3))
+					val ce = cos(thE)
+					val se = sin(thE) / pn
+					uUaX = ce * cyX + se * px
+					uUaY = ce * cyY + se * py
+					uUaZ = ce * cyZ + se * pz
+				} else {
+					uUaX = ux
+					uUaY = uy
+					uUaZ = uz
+				}
+			}
+		}
+
+		// 1. Primary 3D elbow closure on geom (40 Hz BW)
+		val pShX = ctx.pNeckX[k] + p.shVecX * ctx.rCh[0][k] + p.shVecY * ctx.uChYX[k]
+		val pShY = ctx.pNeckY[k] + p.shVecX * ctx.rCh[3][k] + p.shVecY * ctx.uChYY[k]
+		val pShZ = ctx.pNeckZ[k] + p.shVecX * ctx.rCh[6][k] + p.shVecY * ctx.uChYZ[k]
+		val pElX = pShX - p.lUa * uUaX
+		val pElY = pShY - p.lUa * uUaY
+		val pElZ = pShZ - p.lUa * uUaZ
+
+		if (ctx.useVarproGrip) {
+			val pCtrlElX = ctx.pCtrlX[k] + ctx.rCtrl[0][k] * p.gx + ctx.rCtrl[1][k] * p.gy + ctx.rCtrl[2][k] * p.gz
+			val pCtrlElY = ctx.pCtrlY[k] + ctx.rCtrl[3][k] * p.gx + ctx.rCtrl[4][k] * p.gy + ctx.rCtrl[5][k] * p.gz
+			val pCtrlElZ = ctx.pCtrlZ[k] + ctx.rCtrl[6][k] * p.gx + ctx.rCtrl[7][k] * p.gy + ctx.rCtrl[8][k] * p.gz
+			out8[0] = (pElX - pCtrlElX) / SIG_EL_CLOSURE_M
+			out8[1] = (pElY - pCtrlElY) / SIG_EL_CLOSURE_M
+			out8[2] = (pElZ - pCtrlElZ) / SIG_EL_CLOSURE_M
+		} else {
+			val dEffCtrl = hypot(ctx.ancLLa + V2_FALLBACK_HAND_Z, V2_FALLBACK_HAND_Y)
+			val dx = ctx.pCtrlX[k] - pElX
+			val dy = ctx.pCtrlY[k] - pElY
+			val dz = ctx.pCtrlZ[k] - pElZ
+			out8[0] = (sqrt(dx * dx + dy * dy + dz * dz) - dEffCtrl) / SIG_DIST_FALLBACK_M
+			out8[1] = 0.0
+			out8[2] = 0.0
+		}
+
+		// 2. Balanced bent-elbow anti-hyperextension guard
+		val fx = ctx.pCtrlX[k] - pElX
+		val fy = ctx.pCtrlY[k] - pElY
+		val fz = ctx.pCtrlZ[k] - pElZ
+		val fn = max(sqrt(fx * fx + fy * fy + fz * fz), 1e-9)
+		val fhx = fx / fn
+		val fhy = fy / fn
+		val fhz = fz / fn
+		val fwdDot = (-rUa[2]) * fhx + (-rUa[5]) * fhy + (-rUa[8]) * fhz
+		out8[3] = max(0.0, -fwdDot) / SIG_FWD_BASE
+
+		// 3. ChA elbow acceleration on arm_1_5hz (unprojected R_lin'')
+		if (ctx.nCleanCha > 0 && ctx.okChaG[k]) {
+			val ca = cos(ang)
+			val sa = sin(ang)
+			val aShX = ctx.aNeck15X[k] + ctx.kChW15[0][k] * p.shVecX + ctx.kChW15[1][k] * p.shVecY
+			val aShY = ctx.aNeck15Y[k] + ctx.kChW15[3][k] * p.shVecX + ctx.kChW15[4][k] * p.shVecY
+			val aShZ = ctx.aNeck15Z[k] + ctx.kChW15[6][k] * p.shVecX + ctx.kChW15[7][k] * p.shVecY
+			val aRtX = ctx.ktUa15[0][k] * p.uaRtX + ctx.ktUa15[1][k] * p.uaRtY + ctx.ktUa15[2][k] * p.uaRtZ
+			val aRtY = ctx.ktUa15[3][k] * p.uaRtX + ctx.ktUa15[4][k] * p.uaRtY + ctx.ktUa15[5][k] * p.uaRtZ
+			val aRtZ = ctx.ktUa15[6][k] * p.uaRtX + ctx.ktUa15[7][k] * p.uaRtY + ctx.ktUa15[8][k] * p.uaRtZ
+			val aElShX = aShX - p.lUa * (ca * aRtX + sa * aRtZ)
+			val aElShY = aShY - p.lUa * aRtY
+			val aElShZ = aShZ - p.lUa * (-sa * aRtX + ca * aRtZ)
+			val aElCtrlX = if (ctx.useVarproGrip) {
+				ctx.aCtrl15X[k] + ctx.kCtrl15[0][k] * p.gx + ctx.kCtrl15[1][k] * p.gy + ctx.kCtrl15[2][k] * p.gz
+			} else {
+				ctx.aCtrl15X[k].toDouble()
+			}
+			val aElCtrlY = if (ctx.useVarproGrip) {
+				ctx.aCtrl15Y[k] + ctx.kCtrl15[3][k] * p.gx + ctx.kCtrl15[4][k] * p.gy + ctx.kCtrl15[5][k] * p.gz
+			} else {
+				ctx.aCtrl15Y[k].toDouble()
+			}
+			val aElCtrlZ = if (ctx.useVarproGrip) {
+				ctx.aCtrl15Z[k] + ctx.kCtrl15[6][k] * p.gx + ctx.kCtrl15[7][k] * p.gy + ctx.kCtrl15[8][k] * p.gz
+			} else {
+				ctx.aCtrl15Z[k].toDouble()
+			}
+			out8[4] = (aElShX - aElCtrlX) / SIG_CHA_MPS2
+			out8[5] = (aElShY - aElCtrlY) / SIG_CHA_MPS2
+			out8[6] = (aElShZ - aElCtrlZ) / SIG_CHA_MPS2
+		} else {
+			out8[4] = 0.0
+			out8[5] = 0.0
+			out8[6] = 0.0
+		}
+
+		// 4. Laidig (2022) 2-DOF elbow carry-axis angular velocity residual
+		if (ctx.useLaidigCarry && ctx.okOmegaG[k]) {
+			val ca = cos(ang)
+			val sa = sin(ang)
+			val wx = ctx.wUaX[k].toDouble()
+			val wy = ctx.wUaY[k].toDouble()
+			val wz = ctx.wUaZ[k].toDouble()
+			val dwx = (ca * wx + sa * wz) - ctx.wCtrlX[k]
+			val dwy = wy - ctx.wCtrlY[k]
+			val dwz = (-sa * wx + ca * wz) - ctx.wCtrlZ[k]
+			out8[7] = evalArmCarryRawFrame(
+				ctx, k, uUaX, uUaY, uUaZ, dwx, dwy, dwz, p.gx, p.gy, p.gz, fhx, fhy, fhz,
+			)
+		} else {
+			out8[7] = 0.0
+		}
+	}
+
+	private fun evalArmCarryRawFrame(
+		ctx: ArmCtx,
+		k: Int,
+		uUaX: Double,
+		uUaY: Double,
+		uUaZ: Double,
+		dwx: Double,
+		dwy: Double,
+		dwz: Double,
+		gx: Double,
+		gy: Double,
+		gz: Double,
+		fhx: Double,
+		fhy: Double,
+		fhz: Double,
+	): Double {
+		if (!ctx.okOmegaG[k]) return 0.0
+		val gNorm = sqrt(gx * gx + gy * gy + gz * gz)
+		val uFaX: Double
+		val uFaY: Double
+		val uFaZ: Double
+		if (gNorm > 0.15) {
+			val inv = -1.0 / gNorm
+			val ux = gx * inv
+			val uy = gy * inv
+			val uz = gz * inv
+			uFaX = ctx.rCtrl[0][k] * ux + ctx.rCtrl[1][k] * uy + ctx.rCtrl[2][k] * uz
+			uFaY = ctx.rCtrl[3][k] * ux + ctx.rCtrl[4][k] * uy + ctx.rCtrl[5][k] * uz
+			uFaZ = ctx.rCtrl[6][k] * ux + ctx.rCtrl[7][k] * uy + ctx.rCtrl[8][k] * uz
+		} else {
+			uFaX = fhx
+			uFaY = fhy
+			uFaZ = fhz
+		}
+		val jbx = uUaY * uFaZ - uUaZ * uFaY
+		val jby = uUaZ * uFaX - uUaX * uFaZ
+		val jbz = uUaX * uFaY - uUaY * uFaX
+		val jbn = sqrt(jbx * jbx + jby * jby + jbz * jbz)
+		if (jbn <= 0.18) return 0.0
+		val jux = jbx / jbn
+		val juy = jby / jbn
+		val juz = jbz / jbn
+		val jcx = juy * uFaZ - juz * uFaY
+		val jcy = juz * uFaX - jux * uFaZ
+		val jcz = jux * uFaY - juy * uFaX
+		val jcn = max(sqrt(jcx * jcx + jcy * jcy + jcz * jcz), 1e-9)
+		val dot = (dwx * jcx + dwy * jcy + dwz * jcz) / jcn
+		return dot * ctx.invSigCarryG[k]
+	}
+
+	private fun evalArmPriors(ctx: ArmCtx, x: DoubleArray, outPriors: DoubleArray): Int {
+		var idx = 0
+		outPriors[idx++] = IkMath.wrapRad(x[ctx.idxDy]) / 0.35
+		outPriors[idx++] = x[ctx.idxDx] / SIG_DX_RAD
+		outPriors[idx++] = x[ctx.idxDz] / SIG_DZ_RAD
+		if (!ctx.lockBones) {
+			outPriors[idx++] = (x[ctx.idxLUa] - ctx.ancLUa) / 0.045
+			outPriors[idx++] = (x[ctx.idxWSh] - ctx.ancWSh) / 0.035
+			outPriors[idx++] = (x[ctx.idxDSh] - ctx.ancDSh) / 0.025
+			outPriors[idx++] = (x[ctx.idxKSta] - ARM_KSTA_MU) / ARM_KSTA_SIG
+		}
+		if (ctx.idxGStart >= 0) {
+			val gx = x[ctx.idxGStart]
+			val gy = x[ctx.idxGStart + 1]
+			val gz = x[ctx.idxGStart + 2]
+			val gn = sqrt(gx * gx + gy * gy + gz * gz)
+			outPriors[idx++] = when {
+				gn < G_NORM_MIN_M -> (G_NORM_MIN_M - gn) / 0.015
+				gn > G_NORM_MAX_M -> (gn - G_NORM_MAX_M) / 0.015
+				else -> 0.0
+			}
+		}
+		// Drift priors (FIX-2 exact 1-sigma Brownian + 3.0x low-info curvature damping)
+		val nFk = ctx.nFreeK
+		val nKnots = ctx.knotT.size
+		if (ctx.effDriftMode == "linear" && nFk == 1) {
+			val sigRateRps = max((ctx.ratePriorDpm / 60.0) * DEG_TO_RAD, 1e-9)
+			outPriors[idx++] = x[ctx.idxDriftStart] / sigRateRps
+		} else if (ctx.effDriftMode == "spline_t0" && nFk > 0 && nKnots >= 2) {
+			val fullC = DoubleArray(nKnots)
+			for (c in 0 until nFk) fullC[ctx.freeCols[c]] = x[ctx.idxDriftStart + c]
+			val totDt = max(ctx.knotT[nKnots - 1] - ctx.knotT[0], 1.0)
+			val sigRateRps = max((ctx.ratePriorDpm / 60.0) * DEG_TO_RAD, 1e-9)
+			val sigQbiRps = max(0.25 * sigRateRps, 0.005 * DEG_TO_RAD)
+			val nSeg = nKnots - 1
+			val dtSeg = DoubleArray(nSeg)
+			val rates = DoubleArray(nSeg)
+			for (s in 0 until nSeg) {
+				val ds = max(ctx.knotT[s + 1] - ctx.knotT[s], 1e-6)
+				dtSeg[s] = ds
+				rates[s] = (fullC[s + 1] - fullC[s]) / ds
+				val sigSeg = sigRateRps * sqrt(totDt / ds)
+				outPriors[idx++] = rates[s] / sigSeg
+			}
+			if (nKnots >= 3) {
+				val hasLow = ctx.segLowInfo.size == nSeg
+				for (s in 0 until nKnots - 2) {
+					val midDt = max(0.5 * (dtSeg[s] + dtSeg[s + 1]), 1.0)
+					val sigQbi = sigQbiRps * sqrt(midDt / QBI_DT_REF_S)
+					val mult = if (hasLow && (ctx.segLowInfo[s] || ctx.segLowInfo[s + 1])) LOW_INFO_CURV_DAMP else 1.0
+					outPriors[idx++] = ((rates[s + 1] - rates[s]) / sigQbi) * mult
+				}
+			}
+		}
+		return idx
+	}
+
+	private fun evalDriftAtFrame(ctx: ArmCtx, x: DoubleArray, k: Int): Double {
+		val nFk = ctx.nFreeK
+		if (nFk == 0) return 0.0
+		if (ctx.effDriftMode == "linear") {
+			return x[ctx.idxDriftStart] * (ctx.tG[k] - ctx.t0S)
+		}
+		val kt = ctx.knotT
+		val nKnots = kt.size
+		val t = ctx.tG[k]
+		val seg = findSegmentRight(kt, t, nKnots - 1)
+		val dt = max(kt[seg + 1] - kt[seg], 1e-9)
+		val u = ((t - kt[seg]) / dt).coerceIn(0.0, 1.0)
+		val c0 = if (seg == ctx.fixedK) 0.0 else x[ctx.idxDriftStart + knotToFreeCol(seg, ctx.fixedK)]
+		val c1 = if (seg + 1 == ctx.fixedK) 0.0 else x[ctx.idxDriftStart + knotToFreeCol(seg + 1, ctx.fixedK)]
+		var refVal = 0.0
+		for (c in 0 until nFk) {
+			val br = ctx.bRefDrift[c]
+			if (br != 0.0) refVal += br * x[ctx.idxDriftStart + c]
+		}
+		return (c0 * (1.0 - u) + c1 * u) - refVal
+	}
+
+	private fun fillDriftBasisRow(ctx: ArmCtx, t: Double, outB: DoubleArray) {
+		val nFk = ctx.nFreeK
+		if (nFk == 0) return
+		if (ctx.effDriftMode == "linear") {
+			outB[0] = t - ctx.t0S
+			return
+		}
+		evalSplineBasisRowRaw(t, ctx.knotT, ctx.fixedK, outB)
+		for (c in 0 until nFk) outB[c] -= ctx.bRefDrift[c]
+	}
+
+	private fun evalSplineBasisRowRaw(t: Double, knotT: DoubleArray, fixedK: Int, outB: DoubleArray) {
+		outB.fill(0.0)
+		val nKnots = knotT.size
+		if (nKnots <= 1 || outB.isEmpty()) return
+		val seg = findSegmentRight(knotT, t, nKnots - 1)
+		val dt = max(knotT[seg + 1] - knotT[seg], 1e-9)
+		val u = ((t - knotT[seg]) / dt).coerceIn(0.0, 1.0)
+		if (seg != fixedK) outB[knotToFreeCol(seg, fixedK)] = 1.0 - u
+		if (seg + 1 != fixedK) outB[knotToFreeCol(seg + 1, fixedK)] = u
+	}
+
+	private fun knotToFreeCol(knotIdx: Int, fixedK: Int): Int = if (knotIdx < fixedK) knotIdx else knotIdx - 1
+
+	private fun findSegmentRight(knotT: DoubleArray, t: Double, nSeg: Int): Int {
+		var lo = 0
+		var hi = knotT.size
+		while (lo < hi) {
+			val mid = (lo + hi) ushr 1
+			if (knotT[mid] <= t) lo = mid + 1 else hi = mid
+		}
+		return (lo - 1).coerceIn(0, nSeg - 1)
+	}
+
+	// -----------------------------------------------------------------------
+	// Streaming cost & normal equations (ZERO O(N*P) Jacobian allocation!)
+	// -----------------------------------------------------------------------
+	private fun irlsWeight(r: Double, loss: Int, fScale: Double): Double {
+		val z = (r / fScale) * (r / fScale)
+		return when (loss) {
+			LOSS_SOFT_L1 -> 1.0 / sqrt(1.0 + z)
+			LOSS_CAUCHY -> 1.0 / (1.0 + z)
+			else -> 1.0
+		}
+	}
+
+	private fun irlsRowCost(r: Double, loss: Int, fScale: Double): Double {
+		val f2 = fScale * fScale
+		val z = (r * r) / f2
+		return when (loss) {
+			LOSS_SOFT_L1 -> f2 * (sqrt(1.0 + z) - 1.0)
+			LOSS_CAUCHY -> 0.5 * f2 * ln1p(z)
+			else -> 0.5 * r * r
+		}
+	}
+
+	private fun evalArmTotalCost(ctx: ArmCtx, x: DoubleArray, loss: Int, fScale: Double): Double {
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+		var cost = 0.0
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			for (row in 0 until 8) {
+				val v = r8Buf[row]
+				if (v != 0.0) cost += irlsRowCost(v, loss, fScale)
+			}
+		}
+		val prBuf = DoubleArray(64)
+		val nPr = evalArmPriors(ctx, x, prBuf)
+		for (i in 0 until nPr) cost += 0.5 * prBuf[i] * prBuf[i]
+		return cost
+	}
+
+	private fun evalChaBlockCost(ctx: ArmCtx, x: DoubleArray, loss: Int, fScale: Double): Double {
+		if (ctx.nCleanCha <= 0) return 0.0
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+		var cost = 0.0
+		for (k in 0 until ctx.mG) {
+			if (!ctx.okChaG[k]) continue
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			cost += irlsRowCost(r8Buf[4], loss, fScale)
+			cost += irlsRowCost(r8Buf[5], loss, fScale)
+			cost += irlsRowCost(r8Buf[6], loss, fScale)
+		}
+		return cost
+	}
+
+	/**
+	 * Streaming accumulation of `H = J^T W J` and `g = J^T W r` over all frames and priors.
+	 * Uses exact central FD on pose/bone cols, analytical + central-FD-carry on `g` cols,
+	 * and exact chain rule on drift cols. Zero `O(N*P)` arrays allocated!
+	 */
+	private fun accumulateArmNormalEqs(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		loss: Int,
+		fScale: Double,
+		includePriors: Boolean,
+		channelWeights: DoubleArray?, // null -> IRLS; length 4 -> [pos, plane, cha, carry] fixed weights
+		chaOnly: Boolean,
+		outH: DoubleArray,
+		outG: DoubleArray,
+	) {
+		val nP = ctx.nParams
+		outH.fill(0.0, 0, nP * nP)
+		outG.fill(0.0, 0, nP)
+
+		val p0 = ArmFrameParams()
+		fillFrameParams(ctx, x, p0)
+
+		// Precompute perturbed ArmFrameParams for FD columns (at most 8 cols: pose + bones)
+		val gStart = ctx.idxGStart
+		val dStart = ctx.idxDriftStart
+		val dEnd = ctx.idxDriftEnd
+		val fdCols = IntArray(8)
+		var nFd = 0
+		for (j in 0 until nP) {
+			val isG = gStart >= 0 && j >= gStart && j < gStart + 3
+			val isD = j >= dStart && j < dEnd
+			if (!isG && !isD && (ctx.ub[j] - ctx.lb[j]) > 1e-12) {
+				fdCols[nFd++] = j
+			}
+		}
+		val fdCentral = BooleanArray(nFd)
+		val fdStep = DoubleArray(nFd)
+		val fdPPlus = Array(nFd) { ArmFrameParams() }
+		val fdPMinus = Array(nFd) { ArmFrameParams() }
+		val xTmp = x.copyOf()
+		for (fi in 0 until nFd) {
+			val j = fdCols[fi]
+			var h = 1e-6 * max(1.0, abs(x[j]))
+			if (x[j] - h >= ctx.lb[j] && x[j] + h <= ctx.ub[j]) {
+				fdCentral[fi] = true
+				fdStep[fi] = h
+				xTmp[j] = x[j] + h
+				fillFrameParams(ctx, xTmp, fdPPlus[fi])
+				xTmp[j] = x[j] - h
+				fillFrameParams(ctx, xTmp, fdPMinus[fi])
+				xTmp[j] = x[j]
+			} else {
+				if (x[j] + h > ctx.ub[j]) h = -h
+				if (x[j] + h < ctx.lb[j]) {
+					fdStep[fi] = 0.0
+				} else {
+					fdCentral[fi] = false
+					fdStep[fi] = h
+					xTmp[j] = x[j] + h
+					fillFrameParams(ctx, xTmp, fdPPlus[fi])
+					xTmp[j] = x[j]
+				}
+			}
+		}
+
+		val r0 = DoubleArray(8)
+		val rP = DoubleArray(8)
+		val rM = DoubleArray(8)
+		val wRow = DoubleArray(8)
+		val jFrame = DoubleArray(8 * nP)
+		val scratch = DoubleArray(18)
+		val bRow = DoubleArray(ctx.nFreeK)
+		val actCols = IntArray(nP)
+		val hasG = gStart >= 0
+		val gFastCarry = hasG && p0.gNorm > 0.15 + 1e-4
+
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameResiduals(ctx, k, p0, dpsi, r0, scratch)
+			if (chaOnly) {
+				if (!ctx.okChaG[k]) continue
+				for (row in 0 until 8) wRow[row] = if (row in 4..6) irlsWeight(r0[row], loss, fScale) else 0.0
+			} else if (channelWeights != null) {
+				wRow[0] = channelWeights[0]
+				wRow[1] = channelWeights[0]
+				wRow[2] = channelWeights[0]
+				wRow[3] = channelWeights[1]
+				wRow[4] = channelWeights[2]
+				wRow[5] = channelWeights[2]
+				wRow[6] = channelWeights[2]
+				wRow[7] = channelWeights[3]
+			} else {
+				for (row in 0 until 8) wRow[row] = irlsWeight(r0[row], loss, fScale)
+			}
+
+			jFrame.fill(0.0)
+			// FD columns (pose & bones)
+			for (fi in 0 until nFd) {
+				val j = fdCols[fi]
+				val h = fdStep[fi]
+				if (h == 0.0) continue
+				evalArmFrameResiduals(ctx, k, fdPPlus[fi], dpsi, rP, scratch)
+				if (fdCentral[fi]) {
+					evalArmFrameResiduals(ctx, k, fdPMinus[fi], dpsi, rM, scratch)
+					val inv2h = 0.5 / h
+					for (row in 0 until 8) jFrame[row * nP + j] = (rP[row] - rM[row]) * inv2h
+				} else {
+					val invH = 1.0 / h
+					for (row in 0 until 8) jFrame[row * nP + j] = (rP[row] - r0[row]) * invH
+				}
+			}
+
+			// Analytical + carry-FD g columns
+			if (hasG) {
+				if (!chaOnly && ctx.useVarproGrip) {
+					val scPos = -(ctx.sqrtWG[k] * ctx.wElevG[k] * ctx.posScale) / SIG_EL_CLOSURE_M
+					for (r in 0 until 3) {
+						for (c in 0 until 3) {
+							jFrame[r * nP + gStart + c] = ctx.rCtrl[r * 3 + c][k].toDouble() * scPos
+						}
+					}
+				}
+				if (ctx.nCleanCha > 0 && ctx.okChaG[k] && ctx.useVarproGrip) {
+					val scCha = -ctx.sqrtWGNosq[k] / SIG_CHA_MPS2
+					for (r in 0 until 3) {
+						for (c in 0 until 3) {
+							jFrame[(4 + r) * nP + gStart + c] = ctx.kCtrl15[r * 3 + c][k].toDouble() * scCha
+						}
+					}
+				}
+				if (!chaOnly && ctx.useLaidigCarry && ctx.okOmegaG[k]) {
+					fillCarryGJacobianFrame(ctx, k, p0, dpsi, r0[7], gStart, gFastCarry, nP, jFrame, scratch)
+				}
+			}
+
+			// Drift columns via exact chain rule: d/d(d_c) = (d/d(phi) + d/d(dy)) * (-bG[k, c])
+			var nAct = 0
+			for (fi in 0 until nFd) actCols[nAct++] = fdCols[fi]
+			if (hasG) {
+				for (c in 0 until 3) actCols[nAct++] = gStart + c
+			}
+			if (ctx.nFreeK > 0) {
+				fillDriftBasisRow(ctx, ctx.tG[k], bRow)
+				val iPhi = ctx.idxPhi
+				val iDy = ctx.idxDy
+				for (c in 0 until ctx.nFreeK) {
+					val col = dStart + c
+					if ((ctx.ub[col] - ctx.lb[col]) <= 1e-12) continue
+					val bc = -bRow[c]
+					if (abs(bc) <= 1e-15) continue
+					for (row in 0 until 8) {
+						jFrame[row * nP + col] = (jFrame[row * nP + iPhi] + jFrame[row * nP + iDy]) * bc
+					}
+					actCols[nAct++] = col
+				}
+			}
+
+			// Accumulate H += J_frame^T * diag(wRow) * J_frame and g += J_frame^T * (wRow * r0)
+			val rLo = if (chaOnly) 4 else 0
+			val rHi = if (chaOnly) 7 else 8
+			for (row in rLo until rHi) {
+				val wr = wRow[row]
+				if (wr <= 0.0) continue
+				val rOff = row * nP
+				val wrRes = wr * r0[row]
+				for (ai in 0 until nAct) {
+					val ci = actCols[ai]
+					val ji = jFrame[rOff + ci]
+					if (ji == 0.0) continue
+					outG[ci] += ji * wrRes
+					val wji = wr * ji
+					val hRowOff = ci * nP
+					for (aj in ai until nAct) {
+						val cj = actCols[aj]
+						val jj = jFrame[rOff + cj]
+						if (jj != 0.0) outH[hRowOff + cj] += wji * jj
+					}
+				}
+			}
+		}
+
+		// Symmetrize H from upper triangle before adding prior rows
+		for (i in 0 until nP) {
+			for (j in i + 1 until nP) {
+				val v = outH[i * nP + j]
+				outH[j * nP + i] = v
+			}
+		}
+
+		if (includePriors && !chaOnly) {
+			accumulatePriorNormalEqs(ctx, x, outH, outG)
+		}
+	}
+
+	private fun fillCarryGJacobianFrame(
+		ctx: ArmCtx,
+		k: Int,
+		p0: ArmFrameParams,
+		dpsi: Double,
+		r0Carry: Double,
+		gStart: Int,
+		gFastCarry: Boolean,
+		nP: Int,
+		jFrame: DoubleArray,
+		scratch18: DoubleArray,
+	) {
+		val ang = p0.phi - dpsi
+		val rUa = scratch18
+		val uUa = DoubleArray(3)
+		computeRUaAndLag(ctx, k, p0, ang, rUa, uUa)
+		val ca = cos(ang)
+		val sa = sin(ang)
+		val wx = ctx.wUaX[k].toDouble()
+		val wy = ctx.wUaY[k].toDouble()
+		val wz = ctx.wUaZ[k].toDouble()
+		val dwx = (ca * wx + sa * wz) - ctx.wCtrlX[k]
+		val dwy = wy - ctx.wCtrlY[k]
+		val dwz = (-sa * wx + ca * wz) - ctx.wCtrlZ[k]
+		val wCar = ctx.wCarryG[k]
+		val fhx: Double
+		val fhy: Double
+		val fhz: Double
+		if (!gFastCarry) {
+			val pShX = ctx.pNeckX[k] + p0.shVecX * ctx.rCh[0][k] + p0.shVecY * ctx.uChYX[k]
+			val pShY = ctx.pNeckY[k] + p0.shVecX * ctx.rCh[3][k] + p0.shVecY * ctx.uChYY[k]
+			val pShZ = ctx.pNeckZ[k] + p0.shVecX * ctx.rCh[6][k] + p0.shVecY * ctx.uChYZ[k]
+			val fx = ctx.pCtrlX[k] - (pShX - p0.lUa * uUa[0])
+			val fy = ctx.pCtrlY[k] - (pShY - p0.lUa * uUa[1])
+			val fz = ctx.pCtrlZ[k] - (pShZ - p0.lUa * uUa[2])
+			val fn = max(sqrt(fx * fx + fy * fy + fz * fz), 1e-9)
+			fhx = fx / fn
+			fhy = fy / fn
+			fhz = fz / fn
+		} else {
+			fhx = 0.0
+			fhy = 0.0
+			fhz = 0.0
+		}
+		for (c in 0 until 3) {
+			val j = gStart + c
+			if ((ctx.ub[j] - ctx.lb[j]) <= 1e-12) continue
+			var h = 1e-5
+			val cur = when (c) {
+				0 -> p0.gx
+				1 -> p0.gy
+				else -> p0.gz
+			}
+			val gx0 = p0.gx
+			val gy0 = p0.gy
+			val gz0 = p0.gz
+			if (cur - h >= ctx.lb[j] && cur + h <= ctx.ub[j]) {
+				val cp = wCar *
+					evalArmCarryRawFrame(
+						ctx, k, uUa[0], uUa[1], uUa[2], dwx, dwy, dwz,
+						if (c == 0) gx0 + h else gx0, if (c == 1) gy0 + h else gy0, if (c == 2) gz0 + h else gz0,
+						fhx, fhy, fhz,
+					)
+				val cm = wCar *
+					evalArmCarryRawFrame(
+						ctx, k, uUa[0], uUa[1], uUa[2], dwx, dwy, dwz,
+						if (c == 0) gx0 - h else gx0, if (c == 1) gy0 - h else gy0, if (c == 2) gz0 - h else gz0,
+						fhx, fhy, fhz,
+					)
+				jFrame[7 * nP + j] = (cp - cm) / (2.0 * h)
+			} else {
+				if (cur + h > ctx.ub[j]) h = -h
+				if (cur + h < ctx.lb[j]) continue
+				val cp = wCar *
+					evalArmCarryRawFrame(
+						ctx, k, uUa[0], uUa[1], uUa[2], dwx, dwy, dwz,
+						if (c == 0) gx0 + h else gx0, if (c == 1) gy0 + h else gy0, if (c == 2) gz0 + h else gz0,
+						fhx, fhy, fhz,
+					)
+				jFrame[7 * nP + j] = (cp - r0Carry) / h
+			}
+		}
+	}
+
+	private fun accumulatePriorNormalEqs(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		outH: DoubleArray,
+		outG: DoubleArray,
+	) {
+		val nP = ctx.nParams
+		val pr0 = DoubleArray(64)
+		val prP = DoubleArray(64)
+		val prM = DoubleArray(64)
+		val nPr = evalArmPriors(ctx, x, pr0)
+		if (nPr == 0) return
+
+		val jPr = DoubleArray(nPr * nP)
+		val xTmp = x.copyOf()
+		for (j in 0 until nP) {
+			if ((ctx.ub[j] - ctx.lb[j]) <= 1e-12) continue
+			val isG = ctx.idxGStart >= 0 && j >= ctx.idxGStart && j < ctx.idxGStart + 3
+			if (isG) continue
+			val isD = j >= ctx.idxDriftStart && j < ctx.idxDriftEnd
+			var h = if (isD) 1e-5 else 1e-6 * max(1.0, abs(x[j]))
+			if (!isD && x[j] - h >= ctx.lb[j] && x[j] + h <= ctx.ub[j]) {
+				xTmp[j] = x[j] + h
+				evalArmPriors(ctx, xTmp, prP)
+				xTmp[j] = x[j] - h
+				evalArmPriors(ctx, xTmp, prM)
+				xTmp[j] = x[j]
+				val inv2h = 0.5 / h
+				for (r in 0 until nPr) jPr[r * nP + j] = (prP[r] - prM[r]) * inv2h
+			} else {
+				if (x[j] + h > ctx.ub[j]) h = -h
+				if (x[j] + h < ctx.lb[j]) continue
+				xTmp[j] = x[j] + h
+				evalArmPriors(ctx, xTmp, prP)
+				xTmp[j] = x[j]
+				val invH = 1.0 / h
+				for (r in 0 until nPr) jPr[r * nP + j] = (prP[r] - pr0[r]) * invH
+			}
+		}
+		if (ctx.idxGStart >= 0) {
+			val gs = ctx.idxGStart
+			val gx = x[gs]
+			val gy = x[gs + 1]
+			val gz = x[gs + 2]
+			val gn = sqrt(gx * gx + gy * gy + gz * gz)
+			val gRow = if (ctx.lockBones) 3 else 7
+			if (gn > 1e-9 && (gn < G_NORM_MIN_M || gn > G_NORM_MAX_M)) {
+				val sgn = if (gn < G_NORM_MIN_M) -1.0 else +1.0
+				val sc = sgn / (0.015 * gn)
+				jPr[gRow * nP + gs] = gx * sc
+				jPr[gRow * nP + gs + 1] = gy * sc
+				jPr[gRow * nP + gs + 2] = gz * sc
+			}
+		}
+
+		for (r in 0 until nPr) {
+			val rOff = r * nP
+			val rv = pr0[r]
+			for (i in 0 until nP) {
+				val ji = jPr[rOff + i]
+				if (ji == 0.0) continue
+				outG[i] += ji * rv
+				val hOff = i * nP
+				for (j in 0 until nP) {
+					val jj = jPr[rOff + j]
+					if (jj != 0.0) outH[hOff + j] += ji * jj
+				}
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Projected Boxed Levenberg-Marquardt with exact active-set & Aitken
+	// -----------------------------------------------------------------------
+	internal interface BoxedLmProblem {
+		val nParams: Int
+		val lb: DoubleArray
+		val ub: DoubleArray
+		fun postProject(x: DoubleArray) {}
+		fun evalCost(x: DoubleArray): Double
+		fun evalNormalEqs(x: DoubleArray, outH: DoubleArray, outG: DoubleArray)
+	}
+
+	internal fun runBoxedLmGeneric(
+		problem: BoxedLmProblem,
+		xInit: DoubleArray,
+		maxIter: Int,
+		ftol: Double = 1e-6,
+		xtol: Double = 1e-6,
+	): Pair<DoubleArray, Int> {
+		val nP = problem.nParams
+		val lb = problem.lb
+		val ub = problem.ub
+		val x = DoubleArray(nP) { j -> xInit[j].coerceIn(lb[j], ub[j]) }
+		var lam = 1e-3
+		var nfev = 1
+		var cost = problem.evalCost(x)
+
+		val hFull = DoubleArray(nP * nP)
+		val gFull = DoubleArray(nP)
+		val freeIdx = IntArray(nP)
+		val dx = DoubleArray(nP)
+		val xNew = DoubleArray(nP)
+		val stepVec = DoubleArray(nP)
+		val xEx = DoubleArray(nP)
+		var prevDx: DoubleArray? = null
+		var flatStreak = 0
+
+		for (iter in 0 until maxIter) {
+			problem.evalNormalEqs(x, hFull, gFull)
+			var nFree = 0
+			var gInf = 0.0
+			for (j in 0 until nP) {
+				val pinned = (ub[j] - lb[j]) <= 1e-12
+				val atLb = (x[j] <= lb[j] + 1e-12) && (gFull[j] > 0.0)
+				val atUb = (x[j] >= ub[j] - 1e-12) && (gFull[j] < 0.0)
+				if (!pinned && !atLb && !atUb) {
+					freeIdx[nFree++] = j
+					val ag = abs(gFull[j])
+					if (ag > gInf) gInf = ag
+				}
+			}
+			if (nFree == 0) break
+			if (ftol < 1e-6 && gInf < 1e-3) break
+
+			val hF = DoubleArray(nFree * nFree)
+			val gF = DoubleArray(nFree)
+			val diag = DoubleArray(nFree)
+			for (a in 0 until nFree) {
+				val ia = freeIdx[a]
+				gF[a] = -gFull[ia]
+				diag[a] = max(hFull[ia * nP + ia], 1e-6)
+				for (b in 0 until nFree) {
+					hF[a * nFree + b] = hFull[ia * nP + freeIdx[b]]
+				}
+			}
+			val aMat = DoubleArray(nFree * nFree)
+			val lMat = DoubleArray(nFree * nFree)
+			val dxF = DoubleArray(nFree)
+
+			var accepted = false
+			for (tryIdx in 0 until 10) {
+				System.arraycopy(hF, 0, aMat, 0, nFree * nFree)
+				for (a in 0 until nFree) aMat[a * nFree + a] += lam * diag[a] + 1e-9
+				if (!IkMath.solveSpdCholeskyInPlace(nFree, aMat, gF, dxF, lMat, 1e-15, true)) {
+					lam = min(lam * 10.0, 1e8)
+					continue
+				}
+				dx.fill(0.0)
+				for (a in 0 until nFree) dx[freeIdx[a]] = dxF[a]
+				for (j in 0 until nP) xNew[j] = (x[j] + dx[j]).coerceIn(lb[j], ub[j])
+				problem.postProject(xNew)
+
+				var stepNorm2 = 0.0
+				var xNorm2 = 0.0
+				for (j in 0 until nP) {
+					val sv = xNew[j] - x[j]
+					stepVec[j] = sv
+					stepNorm2 += sv * sv
+					xNorm2 += x[j] * x[j]
+				}
+				var stepNorm = sqrt(stepNorm2)
+				if (stepNorm < xtol * (1.0 + sqrt(xNorm2))) {
+					return Pair(xNew.copyOf(), nfev)
+				}
+				val costNew = problem.evalCost(xNew)
+				nfev++
+				if (costNew < cost) {
+					val costPrev = cost
+					val xPrev = x.copyOf()
+					var relImpr = (costPrev - costNew) / max(1.0, costPrev)
+					System.arraycopy(xNew, 0, x, 0, nP)
+					cost = costNew
+					lam = max(lam * 0.35, 1e-8)
+					accepted = true
+
+					// Collinear Aitken acceleration (orthogonal-invariant, strictly-descent)
+					val pd = prevDx
+					if (pd != null && lam <= 1e-3) {
+						val nPrev = vecNorm(pd)
+						if (nPrev > 1e-9 && stepNorm > 1e-7) {
+							var dot = 0.0
+							for (j in 0 until nP) dot += stepVec[j] * pd[j]
+							val cosA = dot / (stepNorm * nPrev)
+							val ratio = stepNorm / nPrev
+							if (cosA > 0.95 && ratio > 0.45 && ratio < 0.96) {
+								val alpha0 = min(ratio / (1.0 - ratio), 8.0)
+								val nAlphas = if (alpha0 > 1.5) 2 else 1
+								var jumped = false
+								for (ai in 0 until nAlphas) {
+									val alpha = if (ai == 0) alpha0 else 0.5 * alpha0
+									for (j in 0 until nP) xEx[j] = (x[j] + alpha * stepVec[j]).coerceIn(lb[j], ub[j])
+									problem.postProject(xEx)
+									val costEx = problem.evalCost(xEx)
+									nfev++
+									if (costEx < cost) {
+										relImpr = (costPrev - costEx) / max(1.0, costPrev)
+										var sn2 = 0.0
+										for (j in 0 until nP) {
+											val d = xEx[j] - xPrev[j]
+											sn2 += d * d
+										}
+										stepNorm = sqrt(sn2)
+										System.arraycopy(xEx, 0, x, 0, nP)
+										cost = costEx
+										prevDx = null
+										flatStreak = 0
+										jumped = true
+										break
+									}
+								}
+								if (!jumped) prevDx = stepVec.copyOf()
+							} else {
+								prevDx = stepVec.copyOf()
+							}
+						} else {
+							prevDx = stepVec.copyOf()
+						}
+					} else {
+						prevDx = stepVec.copyOf()
+					}
+
+					if (ftol >= 1e-6) {
+						if (relImpr < ftol) return Pair(x, nfev)
+					} else {
+						if (relImpr < ftol && stepNorm < 2e-5 && gInf < 5e-3) flatStreak++ else flatStreak = 0
+						if (gInf < 5e-3 && ((relImpr < ftol && stepNorm < max(1e-5, 10.0 * xtol)) || relImpr < 1e-12 || flatStreak >= 3)) {
+							return Pair(x, nfev)
+						}
+					}
+					break
+				}
+				lam = min(lam * 4.0, 1e8)
+			}
+			if (!accepted) break
+		}
+		return Pair(x, nfev)
+	}
+
+	private fun runArmBoxedLm(
+		ctx: ArmCtx,
+		xInit: DoubleArray,
+		loss: Int,
+		fScale: Double,
+		maxIter: Int,
+		ftol: Double = 1e-6,
+		xtol: Double = 1e-6,
+	): LmResult {
+		val problem = object : BoxedLmProblem {
+			override val nParams: Int = ctx.nParams
+			override val lb: DoubleArray = ctx.lb
+			override val ub: DoubleArray = ctx.ub
+			override fun postProject(x: DoubleArray) {
+				if (ctx.idxGStart >= 0) clampGBoxInPlace(x, ctx.idxGStart)
+			}
+			override fun evalCost(x: DoubleArray): Double = evalArmTotalCost(ctx, x, loss, fScale)
+			override fun evalNormalEqs(x: DoubleArray, outH: DoubleArray, outG: DoubleArray) {
+				accumulateArmNormalEqs(ctx, x, loss, fScale, true, null, false, outH, outG)
+			}
+		}
+		val (xOut, nfev) = runBoxedLmGeneric(problem, xInit, maxIter, ftol, xtol)
+		return LmResult(xOut, nfev)
+	}
+
+	// -----------------------------------------------------------------------
+	// Dynamic ARM_CHA Fisher drift gate (BOTH linear <= 150s AND spline_t0 > 150s)
+	// -----------------------------------------------------------------------
+	private fun evalLinearDriftChaGate(
+		ctx: ArmCtx,
+		xZero: DoubleArray,
+		loss: Int,
+		fScale: Double,
+		maxIter: Int,
+		ftol: Double,
+		xtol: Double,
+	): DriftGateResult {
+		val nFk = ctx.nFreeK
+		val d0 = ctx.idxDriftStart
+		if ((ctx.effDriftMode != "linear" && ctx.effDriftMode != "spline_t0") || nFk <= 0) {
+			return DriftGateResult(xZero, 0, false, 0.0, 0.0)
+		}
+		if (ctx.nCleanCha < 10) {
+			return DriftGateResult(xZero, 0, false, 0.0, 0.0)
+		}
+
+		val sigRateRps = max((ctx.ratePriorDpm / 60.0) * DEG_TO_RAD, 1e-9)
+		val hPrior = 1.0 / (sigRateRps * sigRateRps)
+
+		val nP = ctx.nParams
+		val hCha = DoubleArray(nP * nP)
+		val gCha = DoubleArray(nP)
+		accumulateArmNormalEqs(ctx, xZero, loss, fScale, false, null, true, hCha, gCha)
+
+		val hChaVal = if (nFk == 1) {
+			hCha[d0 * nP + d0]
+		} else {
+			val eRate = DoubleArray(nFk) { c -> ctx.knotT[ctx.freeCols[c]] - ctx.knotT[ctx.fixedK] }
+			var acc = 0.0
+			for (a in 0 until nFk) {
+				for (b in 0 until nFk) {
+					acc += eRate[a] * hCha[(d0 + a) * nP + (d0 + b)] * eRate[b]
+				}
+			}
+			acc
+		}
+		val fisherRatio = hChaVal / max(hPrior, 1e-12)
+		if (fisherRatio < DRIFT_CHA_FISHER_RATIO_MIN) {
+			return DriftGateResult(xZero, 0, false, fisherRatio, 0.0)
+		}
+
+		val chaC0 = evalChaBlockCost(ctx, xZero, loss, fScale)
+		val cand = runArmBoxedLm(ctx, xZero, loss, fScale, maxIter, ftol, xtol)
+		val chaC1 = evalChaBlockCost(ctx, cand.xOut, loss, fScale)
+		val chaDc = chaC0 - chaC1
+		return if (chaDc >= DRIFT_CHA_DC_MIN) {
+			DriftGateResult(cand.xOut, cand.nfev, true, fisherRatio, chaDc)
+		} else {
+			DriftGateResult(xZero, cand.nfev, false, fisherRatio, chaDc)
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Ridge conditioning gate (l_ua <-> d_sh) & R12 local obs / pose Hessian
+	// -----------------------------------------------------------------------
+	private fun computeArmRidgeConditioning(ctx: ArmCtx, x: DoubleArray): DoubleArray {
+		val nP = ctx.nParams
+		val hData = DoubleArray(nP * nP)
+		val gTmp = DoubleArray(nP)
+		accumulateArmNormalEqs(ctx, x, LOSS_L2, 1.0, false, null, false, hData, gTmp)
+
+		if (!ctx.lockBones && !ctx.gateShouldersDistance) {
+			val t0 = ctx.idxLUa
+			val t1 = ctx.idxDSh
+			val others = IntArray(nP - 2)
+			var oi = 0
+			for (j in 0 until nP) {
+				if (j != t0 && j != t1) others[oi++] = j
+			}
+			val hEff = DoubleArray(4)
+			hEff[0] = hData[t0 * nP + t0]
+			hEff[1] = hData[t0 * nP + t1]
+			hEff[2] = hData[t1 * nP + t0]
+			hEff[3] = hData[t1 * nP + t1]
+			if (oi > 0) {
+				val hBB = DoubleArray(oi * oi)
+				for (a in 0 until oi) {
+					for (b in 0 until oi) hBB[a * oi + b] = hData[others[a] * nP + others[b]]
+					hBB[a * oi + a] += 1e-6
+				}
+				val lBB = DoubleArray(oi * oi)
+				val rhs0 = DoubleArray(oi) { a -> hData[t0 * nP + others[a]] }
+				val rhs1 = DoubleArray(oi) { a -> hData[t1 * nP + others[a]] }
+				val sol0 = DoubleArray(oi)
+				val sol1 = DoubleArray(oi)
+				if (IkMath.choleskyFactorSpdInPlace(oi, hBB, lBB, 1e-12, false) &&
+					IkMath.solveFromCholeskyInPlace(oi, lBB, rhs0, sol0) &&
+					IkMath.solveFromCholeskyInPlace(oi, lBB, rhs1, sol1)
+				) {
+					var s00 = 0.0
+					var s01 = 0.0
+					var s11 = 0.0
+					for (a in 0 until oi) {
+						s00 += rhs0[a] * sol0[a]
+						s01 += rhs0[a] * sol1[a]
+						s11 += rhs1[a] * sol1[a]
+					}
+					hEff[0] -= s00
+					hEff[1] -= s01
+					hEff[2] -= s01
+					hEff[3] -= s11
+				}
+			}
+			val cm2 = 0.01 * 0.01
+			val hCm = doubleArrayOf(
+				hEff[0] * cm2,
+				0.5 * (hEff[1] + hEff[2]) * cm2,
+				0.5 * (hEff[1] + hEff[2]) * cm2,
+				hEff[3] * cm2,
+			)
+			val eigs = DoubleArray(2)
+			IkMath.cyclicJacobiSymmetric(2, hCm, 0, eigs, DoubleArray(4), null, true)
+			val svMin = sqrt(max(0.0, eigs[0]))
+			val svMax = sqrt(max(0.0, eigs[1]))
+			val cond = if (svMin > 1e-12) svMax / svMin else 999.0
+			return doubleArrayOf(cond, svMin)
+		}
+
+		// AM or already-gated mode: pose + g correlation conditioning
+		val pCols = if (ctx.idxGStart >= 0) {
+			intArrayOf(ctx.idxPhi, ctx.idxDy, ctx.idxGStart, ctx.idxGStart + 1, ctx.idxGStart + 2)
+		} else {
+			intArrayOf(ctx.idxPhi, ctx.idxDy)
+		}
+		val m = pCols.size
+		val dScale = DoubleArray(m) { i -> sqrt(max(hData[pCols[i] * nP + pCols[i]], 1e-12)) }
+		val hn = DoubleArray(m * m)
+		for (i in 0 until m) {
+			for (j in 0 until m) {
+				hn[i * m + j] = 0.5 * (hData[pCols[i] * nP + pCols[j]] + hData[pCols[j] * nP + pCols[i]]) / (dScale[i] * dScale[j])
+			}
+		}
+		val eigs = DoubleArray(m)
+		IkMath.cyclicJacobiSymmetric(m, hn, 0, eigs, DoubleArray(m * m), null, true)
+		val svMin = sqrt(max(0.0, eigs[0]))
+		val svMax = sqrt(max(0.0, eigs[m - 1]))
+		val cond = if (svMin > 1e-12) svMax / svMin else 999.0
+		return doubleArrayOf(cond, svMin)
+	}
+
+	/**
+	 * Compute R12-exact Bartlett-inflated pure-data arm Hessian, local phi sigma/gamma,
+	 * and Schur-marginalized 4x4 pose Hessian `hPoseFlat`.
+	 */
+	private fun computeArmLocalObsAndPoseHessian(
+		ctx: ArmCtx,
+		x: DoubleArray,
+	): Triple<Double, Double, DoubleArray> {
+		val corrN = max(1, (EFF_CORR_TIME_S / max(ctx.dtS, 1e-6)).roundToInt())
+		val nDec = (ctx.mG + corrN - 1) / corrN
+		val posDim = if (ctx.useVarproGrip) 3 else 1
+		val posDec = DoubleArray(nDec * posDim)
+		val plDec = DoubleArray(nDec)
+		val chaDec = DoubleArray(nDec * 3)
+		val carDec = DoubleArray(nDec)
+
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+		var di = 0
+		var k = 0
+		while (k < ctx.mG && di < nDec) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameRawResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			if (posDim == 3) {
+				posDec[di * 3] = r8Buf[0]
+				posDec[di * 3 + 1] = r8Buf[1]
+				posDec[di * 3 + 2] = r8Buf[2]
+			} else {
+				posDec[di] = r8Buf[0]
+			}
+			plDec[di] = r8Buf[3]
+			chaDec[di * 3] = r8Buf[4]
+			chaDec[di * 3 + 1] = r8Buf[5]
+			chaDec[di * 3 + 2] = r8Buf[6]
+			carDec[di] = r8Buf[7]
+			di++
+			k += corrN
+		}
+
+		val gPos = bartlettLag2InflationLocal(posDec, di, 1.0, 12.0)
+		val gPl = bartlettLag2InflationLocal(plDec, di, 1.0, 12.0)
+		val gCha = if (ctx.nCleanCha > 0) bartlettLag2InflationLocal(chaDec, di, 1.0, 12.0) else 1.0
+		val gCar = if (ctx.useLaidigCarry) bartlettLag2InflationLocal(carDec, di, 1.0, 12.0) else 1.0
+		val chW = doubleArrayOf(1.0 / gPos, 1.0 / gPl, 1.0 / gCha, 1.0 / gCar)
+
+		val nP = ctx.nParams
+		val hArm = DoubleArray(nP * nP)
+		val gTmp = DoubleArray(nP)
+		accumulateArmNormalEqs(ctx, x, LOSS_L2, 1.0, false, chW, false, hArm, gTmp)
+		for (i in 0 until nP) {
+			for (j in i + 1 until nP) {
+				val v = 0.5 * (hArm[i * nP + j] + hArm[j * nP + i])
+				hArm[i * nP + j] = v
+				hArm[j * nP + i] = v
+			}
+		}
+
+		val pinned = BooleanArray(nP) { j -> (ctx.ub[j] - ctx.lb[j]) <= 1e-12 }
+		val infoPhi = schurScalarInfo(hArm, nP, ctx.idxPhi, pinned, 1e-7)
+		val varRef = REF_MOUNT_SIGMA_RAD * REF_MOUNT_SIGMA_RAD
+		val sigDeg: Double
+		val gamma: Double
+		if (infoPhi > 1e-12) {
+			val varPhi = 1.0 / infoPhi
+			sigDeg = sqrt(varPhi) * RAD_TO_DEG
+			gamma = (1.0 - min(varPhi, varRef) / varRef).coerceIn(0.0, 1.0)
+		} else {
+			sigDeg = 999.0
+			gamma = 0.0
+		}
+
+		// Schur-marginalized 4x4 pose block [phi, dy, dx, dz] for R12
+		val hPose = computeSchurBlock4x4(hArm, nP, pinned, 1e-7)
+		return Triple(sigDeg, gamma, hPose)
+	}
+
+	private fun schurScalarInfo(
+		h: DoubleArray,
+		n: Int,
+		aIdx: Int,
+		pinned: BooleanArray,
+		ridge: Double,
+	): Double {
+		if (n <= 0 || aIdx !in 0 until n) return 0.0
+		if (pinned[aIdx]) return Double.POSITIVE_INFINITY
+		val hAa = h[aIdx * n + aIdx]
+		if (!hAa.isFinite() || hAa <= 1e-10) return 0.0
+		val bIdx = IntArray(n)
+		var nb = 0
+		for (j in 0 until n) {
+			if (j != aIdx && !pinned[j]) {
+				val d = h[j * n + j]
+				if (d.isFinite() && d > 1e-10) bIdx[nb++] = j
+			}
+		}
+		if (nb == 0) return hAa
+		val invSqrt = DoubleArray(nb) { i -> 1.0 / sqrt(max(h[bIdx[i] * n + bIdx[i]], 1e-30)) }
+		val hn = DoubleArray(nb * nb)
+		val gn = DoubleArray(nb)
+		for (i in 0 until nb) {
+			val bi = bIdx[i]
+			gn[i] = h[aIdx * n + bi] * invSqrt[i]
+			for (j in 0 until nb) {
+				val bj = bIdx[j]
+				hn[i * nb + j] = 0.5 * (h[bi * n + bj] + h[bj * n + bi]) * invSqrt[i] * invSqrt[j]
+			}
+			hn[i * nb + i] += ridge
+		}
+		val sol = DoubleArray(nb)
+		val lMat = DoubleArray(nb * nb)
+		val info: Double
+		if (IkMath.solveSpdCholeskyInPlace(nb, hn, gn, sol, lMat, 1e-15, true)) {
+			var dot = 0.0
+			for (i in 0 until nb) dot += gn[i] * sol[i]
+			info = hAa - dot
+		} else {
+			for (i in 0 until nb) hn[i * nb + i] -= ridge
+			val eigs = DoubleArray(nb)
+			val vecs = DoubleArray(nb * nb)
+			IkMath.cyclicJacobiSymmetric(nb, hn, 0, eigs, DoubleArray(nb * nb), vecs, true)
+			var maxAbs = 0.0
+			for (i in 0 until nb) maxAbs = max(maxAbs, abs(eigs[i]))
+			val tol = max(1e-8, 1e-10 * maxAbs)
+			var sum = 0.0
+			for (c in 0 until nb) {
+				if (eigs[c] > tol) {
+					var pr = 0.0
+					for (r in 0 until nb) pr += vecs[r * nb + c] * gn[r]
+					sum += (pr * pr) / eigs[c]
+				}
+			}
+			info = hAa - sum
+		}
+		return if (info.isFinite() && info > 0.0) info else 0.0
+	}
+
+	private fun computeSchurBlock4x4(
+		h: DoubleArray,
+		n: Int,
+		pinned: BooleanArray,
+		ridge: Double,
+	): DoubleArray {
+		val out = DoubleArray(16)
+		for (r in 0 until 4) {
+			for (c in 0 until 4) out[r * 4 + c] = h[r * n + c]
+		}
+		val bIdx = IntArray(n)
+		var nb = 0
+		for (j in 4 until n) {
+			if (!pinned[j]) {
+				val d = h[j * n + j]
+				if (d.isFinite() && d > 1e-10) bIdx[nb++] = j
+			}
+		}
+		if (nb == 0) return out
+		val invSqrt = DoubleArray(nb) { i -> 1.0 / sqrt(max(h[bIdx[i] * n + bIdx[i]], 1e-30)) }
+		val hn = DoubleArray(nb * nb)
+		for (i in 0 until nb) {
+			val bi = bIdx[i]
+			for (j in 0 until nb) {
+				val bj = bIdx[j]
+				hn[i * nb + j] = 0.5 * (h[bi * n + bj] + h[bj * n + bi]) * invSqrt[i] * invSqrt[j]
+			}
+			hn[i * nb + i] += ridge
+		}
+		val lMat = DoubleArray(nb * nb)
+		if (!IkMath.choleskyFactorSpdInPlace(nb, hn, lMat, 1e-15, true)) return out
+		val gn = Array(4) { r -> DoubleArray(nb) { i -> h[r * n + bIdx[i]] * invSqrt[i] } }
+		val zn = Array(4) { DoubleArray(nb) }
+		for (r in 0 until 4) {
+			if (!IkMath.solveFromCholeskyInPlace(nb, lMat, gn[r], zn[r])) return out
+		}
+		for (r in 0 until 4) {
+			for (c in r until 4) {
+				var dot = 0.0
+				for (i in 0 until nb) dot += gn[r][i] * zn[c][i]
+				val v = out[r * 4 + c] - dot
+				out[r * 4 + c] = v
+				out[c * 4 + r] = v
+			}
+		}
+		return out
+	}
+
+	private fun bartlettLag2InflationLocal(res: DoubleArray, nTime: Int, lo: Double, hi: Double): Double {
+		if (nTime < 4 || res.isEmpty() || res.size % nTime != 0) return lo
+		val dim = res.size / nTime
+		val actIdx = IntArray(nTime)
+		var nAct = 0
+		var meanSq = 0.0
+		for (t in 0 until nTime) {
+			var rowSq = 0.0
+			var fin = true
+			for (c in 0 until dim) {
+				val v = res[t * dim + c]
+				if (!v.isFinite()) {
+					fin = false
+					break
+				}
+				rowSq += v * v
+			}
+			if (fin && rowSq > 1e-24) {
+				actIdx[nAct++] = t
+				meanSq += rowSq
+			}
+		}
+		if (nAct < 4) return lo
+		meanSq /= (nAct * dim).toDouble()
+		if (meanSq <= 1e-24) return lo
+		var c1 = 0.0
+		var n1 = 0
+		var c2 = 0.0
+		var n2 = 0
+		for (i in 0 until nAct - 1) {
+			val t0 = actIdx[i]
+			val t1 = actIdx[i + 1]
+			if (t1 == t0 + 1) {
+				for (c in 0 until dim) c1 += res[t0 * dim + c] * res[t1 * dim + c]
+				n1 += dim
+			}
+		}
+		for (i in 0 until nAct - 2) {
+			val t0 = actIdx[i]
+			val t2 = actIdx[i + 2]
+			if (t2 == t0 + 2) {
+				for (c in 0 until dim) c2 += res[t0 * dim + c] * res[t2 * dim + c]
+				n2 += dim
+			}
+		}
+		val r1 = if (n1 > 0) ((c1 / n1.toDouble()) / meanSq).coerceIn(0.0, 0.99) else 0.0
+		val r2 = if (n2 > 0) ((c2 / n2.toDouble()) / meanSq).coerceIn(0.0, 0.99) else 0.0
+		return (1.0 + 2.0 * ((2.0 / 3.0) * r1 + (1.0 / 3.0) * r2)).coerceIn(lo, hi)
+	}
+
+	// -----------------------------------------------------------------------
+	// 2-Pass Decoupled Single-Arm Solver (exact pos_scale = 1.0 final polish)
+	// -----------------------------------------------------------------------
+	private fun solveSingleArm(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		r8: CalibV34BodyResult,
+		armBand: CalibV34BandCopy,
+		fk: BodyFkForArms,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask,
+		side: Int,
+		initSingle: CalibV34ArmSingleResult?,
+		maxNfev: Int,
+	): CalibV34ArmSingleResult {
+		val tStartNs = System.nanoTime()
+		val mode = if (config.calibratedBonesM != null) "auto_mount" else "fts"
+		val ctx = buildArmContext(
+			precond, polarity, regimes, balance, r8, armBand, fk, config, segmentMask,
+			side = side, initSingle = initSingle, gateShouldersDistance = false,
+		) ?: return emptyArmResult(side, mode, "unavailable", (System.nanoTime() - tStartNs) * 1e-9)
+
+		var xCur = ctx.x0.copyOf()
+		updateArmFrozenWeights(ctx, xCur)
+		if (ctx.effDriftMode == "spline_t0") {
+			ctx.segLowInfo = computeArmSegLowInfo(ctx)
+		}
+
+		val itA = max(15, maxNfev)
+		val itB = max(10, maxNfev / 2)
+		var totalNfev = 0
+		var driftAccepted = false
+		var chaFisherRatio = 0.0
+		var chaDc = 0.0
+		var ridgeGated = false
+		var condNum = Double.NaN
+		var svMin = Double.NaN
+
+		val baseLb = ctx.lb.copyOf()
+		val baseUb = ctx.ub.copyOf()
+		val boneCols = if (!ctx.lockBones) intArrayOf(ctx.idxLUa, ctx.idxWSh, ctx.idxDSh, ctx.idxKSta) else IntArray(0)
+		val poseCols = intArrayOf(ctx.idxPhi, ctx.idxDy, ctx.idxDx, ctx.idxDz)
+		val driftCols = IntArray(ctx.nFreeK) { c -> ctx.idxDriftStart + c }
+		val p1PosScale = if (ctx.nCleanCha >= 10) PASS1_POS_SCALE else 1.0
+		val useLinearGate = (ctx.effDriftMode == "linear" || ctx.effDriftMode == "spline_t0") && ctx.nFreeK > 0
+		var driftLockedZero = false
+		var prevP1Phi = xCur[ctx.idxPhi]
+		var prevP1Dy = xCur[ctx.idxDy]
+
+		for (outer in 0 until DECOUPLED_MAX_OUTER) {
+			// --- Pass 1: Dynamic Azimuth & Grip (bones/STA pinned) ---
+			restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+			pinCols(ctx, baseLb, baseUb, boneCols, xCur)
+			if (useLinearGate && (outer == 0 || driftLockedZero)) {
+				for (c in driftCols) {
+					xCur[c] = 0.0
+					ctx.lb[c] = 0.0
+					ctx.ub[c] = 0.0
+				}
+			}
+
+			val xP1: DoubleArray
+			val nf1: Int
+			if (outer == 0) {
+				ctx.posScale = p1PosScale
+				val p1Tol = if (p1PosScale < 1.0) 1e-6 else 1e-8
+				updateArmFrozenWeights(ctx, xCur)
+				val res1a = runArmBoxedLm(ctx, xCur, LOSS_SOFT_L1, 2.0, itA, 1e-6, 1e-6)
+				updateArmFrozenWeights(ctx, res1a.xOut)
+				val res1b = runArmBoxedLm(ctx, res1a.xOut, LOSS_CAUCHY, 2.5, itB, p1Tol, p1Tol)
+				var xCand = res1b.xOut
+				var nfSum = res1a.nfev + res1b.nfev
+
+				if (useLinearGate) {
+					for (c in driftCols) {
+						ctx.lb[c] = baseLb[c]
+						ctx.ub[c] = baseUb[c]
+					}
+					val gRes = evalLinearDriftChaGate(ctx, xCand, LOSS_CAUCHY, 2.5, itB, p1Tol, p1Tol)
+					xCand = gRes.xOut
+					nfSum += gRes.nfev
+					driftAccepted = gRes.accepted
+					chaFisherRatio = gRes.fisherRatio
+					chaDc = gRes.chaDc
+					driftLockedZero = !driftAccepted
+					if (driftLockedZero) {
+						for (c in driftCols) xCand[c] = 0.0
+					}
+				}
+				xP1 = xCand
+				nf1 = nfSum
+			} else {
+				ctx.posScale = 1.0
+				updateArmFrozenWeights(ctx, xCur)
+				val res1 = runArmBoxedLm(ctx, xCur, LOSS_CAUCHY, 2.5, itB, 1e-8, 1e-8)
+				xP1 = res1.xOut
+				nf1 = res1.nfev
+			}
+
+			totalNfev += nf1
+			val dPhiDeg = if (outer > 0) abs(IkMath.wrapRad(xP1[ctx.idxPhi] - prevP1Phi)) * RAD_TO_DEG else 0.0
+			val dDyDeg = if (outer > 0) abs(IkMath.wrapRad(xP1[ctx.idxDy] - prevP1Dy)) * RAD_TO_DEG else 0.0
+			prevP1Phi = xP1[ctx.idxPhi]
+			prevP1Dy = xP1[ctx.idxDy]
+			xCur = xP1
+			ctx.posScale = 1.0
+
+			if (ctx.lockBones) {
+				if (p1PosScale < 1.0) {
+					val pol = runPosePolish(ctx, xCur, baseLb, baseUb, boneCols, driftCols, driftLockedZero, itB)
+					xCur = pol.xOut
+					totalNfev += pol.nfev
+				}
+				break
+			}
+
+			// --- Pass 2: Rigid-Shoulder Bones & STA (pose/drift pinned) ---
+			val b0 = xCur[ctx.idxLUa]
+			val b1 = xCur[ctx.idxWSh]
+			val b2 = xCur[ctx.idxDSh]
+			val b3 = xCur[ctx.idxKSta]
+			restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+			pinCols(ctx, baseLb, baseUb, poseCols, xCur)
+			pinCols(ctx, baseLb, baseUb, driftCols, xCur)
+			ctx.posScale = 1.0
+			updateArmFrozenWeights(ctx, xCur)
+			val res2 = runArmBoxedLm(ctx, xCur, LOSS_CAUCHY, 2.5, itB, 1e-8, 1e-8)
+			totalNfev += res2.nfev
+			xCur = res2.xOut
+
+			if (outer == 0) {
+				restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+				updateArmFrozenWeights(ctx, xCur)
+				val cs = computeArmRidgeConditioning(ctx, xCur)
+				condNum = cs[0]
+				svMin = cs[1]
+				if (condNum > RIDGE_COND_THRESH || svMin < RIDGE_SV_MIN_THRESH) {
+					ridgeGated = true
+					val dShPin = ctx.ancDSh
+					baseLb[ctx.idxDSh] = dShPin - 1e-6
+					baseUb[ctx.idxDSh] = dShPin + 1e-6
+					ctx.gateShouldersDistance = true
+					xCur[ctx.idxDSh] = dShPin
+					restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+					pinCols(ctx, baseLb, baseUb, poseCols, xCur)
+					pinCols(ctx, baseLb, baseUb, driftCols, xCur)
+					updateArmFrozenWeights(ctx, xCur)
+					val res2g = runArmBoxedLm(ctx, xCur, LOSS_CAUCHY, 2.5, itB, 1e-8, 1e-8)
+					totalNfev += res2g.nfev
+					xCur = res2g.xOut
+				}
+			}
+
+			val dLUaMm = abs(xCur[ctx.idxLUa] - b0) * 1000.0
+			val maxDBoneMm = max(dLUaMm, max(abs(xCur[ctx.idxWSh] - b1), abs(xCur[ctx.idxDSh] - b2)) * 1000.0)
+			val dKSta = abs(xCur[ctx.idxKSta] - b3)
+			val bonesMoved = maxDBoneMm > 0.25 || dKSta > 1e-3
+
+			if (outer == 0) {
+				if (!ridgeGated && dLUaMm <= DECOUPLED_LUA_TOL_MM) {
+					if (p1PosScale < 1.0 || bonesMoved) {
+						val pol = runPosePolish(ctx, xCur, baseLb, baseUb, boneCols, driftCols, driftLockedZero, itB)
+						xCur = pol.xOut
+						totalNfev += pol.nfev
+					}
+					break
+				}
+			} else {
+				if ((max(dPhiDeg, dDyDeg) <= DECOUPLED_PHI_TOL_DEG && dLUaMm <= DECOUPLED_LUA_TOL_MM) ||
+					outer == DECOUPLED_MAX_OUTER - 1
+				) {
+					if (bonesMoved) {
+						val pol = runPosePolish(ctx, xCur, baseLb, baseUb, boneCols, driftCols, driftLockedZero, itB)
+						xCur = pol.xOut
+						totalNfev += pol.nfev
+					}
+					break
+				}
+			}
+		}
+
+		restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+		ctx.posScale = 1.0
+		val xOpt = DoubleArray(ctx.nParams) { j -> xCur[j].coerceIn(ctx.lb[j], ctx.ub[j]) }
+		updateArmFrozenWeights(ctx, xOpt)
+		if (!condNum.isFinite()) {
+			val cs = computeArmRidgeConditioning(ctx, xOpt)
+			condNum = cs[0]
+			svMin = cs[1]
+		}
+		val (localSigDeg, localGamma, hPoseFlat) = computeArmLocalObsAndPoseHessian(ctx, xOpt)
+		val wallS = (System.nanoTime() - tStartNs) * 1e-9
+
+		return summarizeArmResult(
+			ctx, xOpt, driftAccepted, chaFisherRatio, chaDc,
+			condNum, svMin, ridgeGated, localSigDeg, localGamma, hPoseFlat, totalNfev, wallS,
+		)
+	}
+
+	private fun pinCols(ctx: ArmCtx, baseLb: DoubleArray, baseUb: DoubleArray, cols: IntArray, vals: DoubleArray) {
+		for (c in cols) {
+			val v = vals[c].coerceIn(baseLb[c], baseUb[c])
+			ctx.lb[c] = v
+			ctx.ub[c] = v
+		}
+	}
+
+	private fun restoreBounds(
+		ctx: ArmCtx,
+		baseLb: DoubleArray,
+		baseUb: DoubleArray,
+		driftCols: IntArray,
+		driftLockedZero: Boolean,
+	) {
+		System.arraycopy(baseLb, 0, ctx.lb, 0, ctx.nParams)
+		System.arraycopy(baseUb, 0, ctx.ub, 0, ctx.nParams)
+		if (driftLockedZero) {
+			for (c in driftCols) {
+				ctx.lb[c] = 0.0
+				ctx.ub[c] = 0.0
+			}
+		}
+	}
+
+	private fun runPosePolish(
+		ctx: ArmCtx,
+		xCur: DoubleArray,
+		baseLb: DoubleArray,
+		baseUb: DoubleArray,
+		boneCols: IntArray,
+		driftCols: IntArray,
+		driftLockedZero: Boolean,
+		maxIter: Int,
+	): LmResult {
+		restoreBounds(ctx, baseLb, baseUb, driftCols, driftLockedZero)
+		pinCols(ctx, baseLb, baseUb, boneCols, xCur)
+		val xIn = xCur.copyOf()
+		if (driftLockedZero) {
+			for (c in driftCols) xIn[c] = 0.0
+		}
+		ctx.posScale = 1.0
+		updateArmFrozenWeights(ctx, xIn)
+		return runArmBoxedLm(ctx, xIn, LOSS_CAUCHY, 2.5, maxIter, 1e-8, 1e-8)
+	}
+
+	private fun summarizeArmResult(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		driftAccepted: Boolean,
+		chaFisherRatio: Double,
+		chaDc: Double,
+		condNum: Double,
+		svMin: Double,
+		ridgeGated: Boolean,
+		localSigDeg: Double,
+		localGamma: Double,
+		hPoseFlat: DoubleArray,
+		nfev: Int,
+		wallS: Double,
+	): CalibV34ArmSingleResult {
+		val p = ArmFrameParams()
+		fillFrameParams(ctx, x, p)
+
+		// Compute drift coeffs, max span (deg), and endDriftRad (final knot after bRefDrift subtraction)
+		val driftCoeffs = DoubleArray(ctx.nFreeK) { c -> x[ctx.idxDriftStart + c] }
+		val driftMaxSpanDeg: Double = if (!driftAccepted || ctx.nFreeK == 0) {
+			0.0
+		} else if (ctx.effDriftMode == "linear") {
+			val spanS = if (ctx.knotT.size >= 2) abs(ctx.knotT[ctx.knotT.size - 1] - ctx.knotT[0]) else 0.0
+			abs(driftCoeffs[0]) * spanS * RAD_TO_DEG
+		} else {
+			val full = DoubleArray(ctx.knotT.size)
+			for (c in 0 until ctx.nFreeK) full[ctx.freeCols[c]] = driftCoeffs[c]
+			var lo = full[0]
+			var hi = full[0]
+			for (v in full) {
+				if (v < lo) lo = v
+				if (v > hi) hi = v
+			}
+			(hi - lo) * RAD_TO_DEG
+		}
+		val endDriftRad = computeArmEndDriftRad(ctx, driftCoeffs, driftAccepted)
+		val metrics = computeArmSummaryMetrics(ctx, x, p)
+
+		val uRt = doubleArrayOf(-p.lUa * p.uaRtX, -p.lUa * p.uaRtY, -p.lUa * p.uaRtZ)
+		val uB = doubleArrayOf(0.0, -p.lUa, 0.0)
+		val gOut = if (ctx.useVarproGrip) {
+			doubleArrayOf(p.gx, p.gy, p.gz)
+		} else {
+			val dEffCtrl = hypot(ctx.ancLLa + V2_FALLBACK_HAND_Z, V2_FALLBACK_HAND_Y)
+			doubleArrayOf(0.0, V2_FALLBACK_HAND_Y, dEffCtrl)
+		}
+
+		val res = CalibV34ArmSingleResult(
+			side = ctx.side,
+			imuSlot = ctx.imuSlot,
+			solved = true,
+			mode = ctx.mode,
+			reason = "ok",
+			phiRad = IkMath.wrapRad(p.phi),
+			dyRad = IkMath.wrapRad(p.dy),
+			dxRad = p.dx,
+			dzRad = p.dz,
+			uB = uB,
+			uRt = uRt,
+			lUaM = p.lUa,
+			kSta = p.kSta,
+			dCtrlElbow = gOut,
+			driftMode = ctx.effDriftMode,
+			knotT = ctx.knotT.copyOf(),
+			driftCoeffs = driftCoeffs,
+			driftActive = driftAccepted,
+			driftMaxSpanDeg = driftMaxSpanDeg,
+			chaFisherRatio = chaFisherRatio,
+			chaDc = chaDc,
+			el3dRmsM = metrics.el3dRmsM,
+			condNumber = condNum,
+			svMin = svMin,
+			ridgeGated = ridgeGated,
+			localSigmaDeg = localSigDeg,
+			localGamma = localGamma,
+			hPoseFlat = hPoseFlat,
+			nfev = nfev,
+			wallS = wallS,
+			shouldersWidthM = p.wSh,
+			shouldersDistanceM = p.dSh,
+			endDriftRad = endDriftRad,
+			usedVarproGrip = ctx.useVarproGrip,
+			bentElbowOk = metrics.bentElbowOk,
+			nCleanGeom = ctx.mG,
+			armRmsM = metrics.armRmsM,
+		)
+		extrasCache[res] = ArmExtras(p.wSh, p.dSh, ctx.segLowInfo.copyOf())
+		return res
+	}
+
+	private class ArmSummaryMetrics(
+		val el3dRmsM: Double,
+		val armRmsM: Double,
+		val bentElbowOk: Boolean,
+	)
+
+	private fun computeArmEndDriftRad(
+		ctx: ArmCtx,
+		driftCoeffs: DoubleArray,
+		driftAccepted: Boolean,
+	): Double {
+		if (!driftAccepted || ctx.nFreeK == 0 || ctx.knotT.isEmpty()) return 0.0
+		if (ctx.effDriftMode == "linear") {
+			return driftCoeffs[0] * (ctx.knotT[ctx.knotT.size - 1] - ctx.t0S)
+		}
+		var refShift = 0.0
+		for (c in 0 until ctx.nFreeK) {
+			if (c < ctx.bRefDrift.size) refShift += ctx.bRefDrift[c] * driftCoeffs[c]
+		}
+		val lastK = ctx.knotT.size - 1
+		val lastVal = if (lastK == ctx.fixedK) {
+			0.0
+		} else {
+			driftCoeffs[knotToFreeCol(lastK, ctx.fixedK)]
+		}
+		return lastVal - refShift
+	}
+
+	private fun computeArmSummaryMetrics(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		p: ArmFrameParams,
+	): ArmSummaryMetrics {
+		val r8Buf = DoubleArray(8)
+		val scratch = DoubleArray(18)
+		val rUa = DoubleArray(9)
+		val uUa = DoubleArray(3)
+		val dRef = if (ctx.useVarproGrip) p.gNorm else hypot(ctx.ancLLa + V2_FALLBACK_HAND_Z, V2_FALLBACK_HAND_Y)
+		var wSum = 0.0
+		var err3dSum = 0.0
+		var err1dSum = 0.0
+		var bentFrames = 0
+
+		for (k in 0 until ctx.mG) {
+			val dpsi = evalDriftAtFrame(ctx, x, k)
+			evalArmFrameRawResiduals(ctx, k, p, dpsi, r8Buf, scratch)
+			val sw = ctx.sqrtWG[k] * ctx.wElevG[k] * ctx.posScale
+			val wb = sw * sw
+			val ex = r8Buf[0] * SIG_EL_CLOSURE_M
+			val ey = r8Buf[1] * SIG_EL_CLOSURE_M
+			val ez = r8Buf[2] * SIG_EL_CLOSURE_M
+			wSum += wb
+			err3dSum += wb * (ex * ex + ey * ey + ez * ez)
+
+			computeRUaAndLag(ctx, k, p, p.phi - dpsi, rUa, uUa)
+			val pShX = ctx.pNeckX[k] + p.shVecX * ctx.rCh[0][k] + p.shVecY * ctx.uChYX[k]
+			val pShY = ctx.pNeckY[k] + p.shVecX * ctx.rCh[3][k] + p.shVecY * ctx.uChYY[k]
+			val pShZ = ctx.pNeckZ[k] + p.shVecX * ctx.rCh[6][k] + p.shVecY * ctx.uChYZ[k]
+			val fx = ctx.pCtrlX[k] - (pShX - p.lUa * uUa[0])
+			val fy = ctx.pCtrlY[k] - (pShY - p.lUa * uUa[1])
+			val fz = ctx.pCtrlZ[k] - (pShZ - p.lUa * uUa[2])
+			val faD = sqrt(fx * fx + fy * fy + fz * fz)
+			val e1d = faD - dRef
+			err1dSum += wb * e1d * e1d
+
+			val dotUa = if (faD > 1e-9) (fx * uUa[0] + fy * uUa[1] + fz * uUa[2]) / faD else 0.0
+			val flexDeg = acos((-dotUa).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+			if (flexDeg in 45.0..135.0) {
+				bentFrames++
+			}
+		}
+
+		val el3dRmsM = if (wSum > 1e-12) sqrt(err3dSum / wSum) else Double.NaN
+		val armRmsM = if (wSum > 1e-12) sqrt(err1dSum / wSum) else Double.NaN
+		val bentFrac = if (ctx.mG > 0) bentFrames.toDouble() / ctx.mG.toDouble() else 0.0
+		val bentElbowOk = bentFrac >= 0.08 && bentFrames >= 15
+		return ArmSummaryMetrics(el3dRmsM, armRmsM, bentElbowOk)
+	}
+
+	private fun emptyArmResult(side: Int, mode: String, reason: String, wallS: Double): CalibV34ArmSingleResult = CalibV34ArmSingleResult(
+		side = side,
+		imuSlot = if (side == 0) IMU_L_UA else IMU_R_UA,
+		solved = false,
+		mode = mode,
+		reason = reason,
+		phiRad = 0.0,
+		dyRad = 0.0,
+		dxRad = 0.0,
+		dzRad = 0.0,
+		uB = DoubleArray(3),
+		uRt = DoubleArray(3),
+		lUaM = Double.NaN,
+		kSta = 1.0,
+		dCtrlElbow = DoubleArray(3),
+		driftMode = "zero",
+		knotT = DoubleArray(0),
+		driftCoeffs = DoubleArray(0),
+		driftActive = false,
+		driftMaxSpanDeg = 0.0,
+		chaFisherRatio = 0.0,
+		chaDc = 0.0,
+		el3dRmsM = Double.NaN,
+		condNumber = Double.NaN,
+		svMin = Double.NaN,
+		ridgeGated = false,
+		localSigmaDeg = 999.0,
+		localGamma = 0.0,
+		hPoseFlat = null,
+		nfev = 0,
+		wallS = wallS,
+	)
+
+	// -----------------------------------------------------------------------
+	// Small pure-FP64 math helpers
+	// -----------------------------------------------------------------------
+	private fun smoothstep(x: Double): Double {
+		val t = x.coerceIn(0.0, 1.0)
+		return t * t * (3.0 - 2.0 * t)
+	}
+
+	private fun vecNorm(v: DoubleArray): Double {
+		var s = 0.0
+		for (x in v) s += x * x
+		return sqrt(s)
+	}
+
+	private fun clampGBoxInPlace(arr: DoubleArray, off: Int) {
+		val gx = arr[off]
+		val gy = arr[off + 1]
+		val gz = arr[off + 2]
+		val n = sqrt(gx * gx + gy * gy + gz * gz)
+		if (!n.isFinite() || n < 1e-9) {
+			arr[off] = 0.0
+			arr[off + 1] = 0.0
+			arr[off + 2] = 0.35
+			return
+		}
+		if (n < G_NORM_MIN_M) {
+			val s = G_NORM_MIN_M / n
+			arr[off] = gx * s
+			arr[off + 1] = gy * s
+			arr[off + 2] = gz * s
+		} else if (n > G_NORM_MAX_M) {
+			val s = G_NORM_MAX_M / n
+			arr[off] = gx * s
+			arr[off + 1] = gy * s
+			arr[off + 2] = gz * s
+		}
+	}
+
+	internal fun computeRRight(psi0: Double, phi: Double, dy: Double, dx: Double, dz: Double): DoubleArray {
+		val out = DoubleArray(9)
+		computeRRightInto(psi0, phi, dy, dx, dz, out)
+		return out
+	}
+
+	internal fun computeRRightInto(psi0: Double, phi: Double, dy: Double, dx: Double, dz: Double, out9: DoubleArray) {
+		val ry = DoubleArray(9)
+		val rxz = DoubleArray(9)
+		IkMath.rotYMat3(psi0 + dy - phi, ry, 0)
+		so3ExpDxzInto(dx, dz, rxz)
+		IkMath.mat3Mul(ry, 0, rxz, 0, out9, 0)
+	}
+
+	internal fun so3ExpDxzInto(dx: Double, dz: Double, out9: DoubleArray) {
+		val th = hypot(dx, dz)
+		if (th < 1e-10) {
+			out9[0] = 1.0
+			out9[1] = -dz
+			out9[2] = 0.0
+			out9[3] = dz
+			out9[4] = 1.0
+			out9[5] = -dx
+			out9[6] = 0.0
+			out9[7] = dx
+			out9[8] = 1.0
+			return
+		}
+		val kx = dx / th
+		val kz = dz / th
+		val c = cos(th)
+		val s = sin(th)
+		val om = 1.0 - c
+		out9[0] = c + om * kx * kx
+		out9[1] = -s * kz
+		out9[2] = om * kx * kz
+		out9[3] = s * kz
+		out9[4] = c
+		out9[5] = -s * kx
+		out9[6] = om * kx * kz
+		out9[7] = s * kx
+		out9[8] = c + om * kz * kz
+	}
+
+	internal fun applyRotYLeft(ang: Double, m9: DoubleArray, out: DoubleArray, outOff: Int) {
+		val c = cos(ang)
+		val s = sin(ang)
+		out[outOff + 0] = c * m9[0] + s * m9[6]
+		out[outOff + 1] = c * m9[1] + s * m9[7]
+		out[outOff + 2] = c * m9[2] + s * m9[8]
+		out[outOff + 3] = m9[3]
+		out[outOff + 4] = m9[4]
+		out[outOff + 5] = m9[5]
+		out[outOff + 6] = -s * m9[0] + c * m9[6]
+		out[outOff + 7] = -s * m9[1] + c * m9[7]
+		out[outOff + 8] = -s * m9[2] + c * m9[8]
+	}
+}

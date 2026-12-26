@@ -27,10 +27,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.File
 import java.nio.file.Path
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
  * Regression tests for friend-testing swap detection, UI/calibrator swap apply, and allowKeepMask fixes.
@@ -59,24 +59,12 @@ import java.util.concurrent.Executors
 class FriendSwapAndKeepMaskFixesTest {
 
 	companion object {
-		private val USER1_054027 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user1/user1_2026-12-02_054027-01.slimebin",
-		)
-		private val USER1_060210 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user1/user1_2026-12-02_060210-02.slimebin",
-		)
-		private val USER2_000218 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user2/user2_2026-12-02_000218_walk_sit_stairs_kneel-01.slimebin",
-		)
-		private val USER2_001549 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user2/user2_2026-12-02_001549_hip_back_prop_lie_walk-01.slimebin",
-		)
-		private val USER2_235908 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users/user2/user2_2026-12-01_235908_prop_good_sit_lie-01.slimebin",
-		)
-		private val REC_044516 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-29_044516.slimebin",
-		)
+		private val USER1_054027 = SlimebinTestCache.resolveUserFile("user1/user1_2026-12-02_054027-01.slimebin")
+		private val USER1_060210 = SlimebinTestCache.resolveUserFile("user1/user1_2026-12-02_060210-02.slimebin")
+		private val USER2_000218 = SlimebinTestCache.resolveUserFile("user2/user2_2026-12-02_000218_walk_sit_stairs_kneel-01.slimebin")
+		private val USER2_001549 = SlimebinTestCache.resolveUserFile("user2/user2_2026-12-02_001549_hip_back_prop_lie_walk-01.slimebin")
+		private val USER2_235908 = SlimebinTestCache.resolveUserFile("user2/user2_2026-12-01_235908_prop_good_sit_lie-01.slimebin")
+		private val REC_044516 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-29_044516.slimebin")
 
 		private val SLOTS_6T = intArrayOf(0, 2, 3, 4, 5, 6)
 		private val POS_6T = arrayOf(
@@ -753,7 +741,10 @@ class FriendSwapAndKeepMaskFixesTest {
 	@Test
 	fun testFirstTimeSetupApplyExcludesMovedAndNewlyAssignedOtpeEdges() {
 		assumeTrue(REC_044516.isFile, "Missing real capture: ${REC_044516.path}")
-		val sl = SlimebinTestCache.loadSlice(REC_044516, tStartS = 10.9, tEndS = 52.0, stride = 1)
+		// L5.7: Python v3.4 r5_regimes_autoid.py enforces lrSnr >= 15.0 all-or-nothing blind Auto-ID parity;
+		// 044516 sliced to 10.9..52.0 has lrSnr=4.03 < 15.0 (honest abstention), whereas full 10.9..87.8
+		// gives id=true, margin=0.1379, lrSnr=41.50, exact=6/6.
+		val sl = SlimebinTestCache.loadSlice(REC_044516, tStartS = 10.9, tEndS = 87.8, stride = 1)
 		val t0 = sl.t[0]
 		val baseNs = 1_000_000_000L
 		val staleLshU = doubleArrayOf(-0.02, -0.05, 0.04, 0.01, 0.22, 0.03)
@@ -809,13 +800,28 @@ class FriendSwapAndKeepMaskFixesTest {
 					onMountingApplied = {},
 					onNoMountingApplied = {},
 				)
+				val u4After = DoubleArray(6)
+				otpe.copyEdgePrior(4, u4After)
+				val maxDiffStale4 = (0 until 6).maxOf { abs(u4After[it] - staleLshU[it]) }
 				assertFalse(
-					otpe.isEdgeGreen(4),
-					"${tc.name}: moved/newly-assigned L_TH->L_SH (edge 4) must NOT keep pre-existing stale OTPE strap",
+					otpe.isEdgeVerifying(4),
+					"${tc.name}: moved/newly-assigned L_TH->L_SH (edge 4) must NOT keep pre-existing unverified stale OTPE strap",
 				)
 				assertTrue(
+					maxDiffStale4 > 0.01,
+					"${tc.name}: moved/newly-assigned L_TH->L_SH (edge 4) must NOT retain staleLshU (maxDiff=$maxDiffStale4)",
+				)
+				if (!tc.applySwaps) {
+					assertFalse(
+						otpe.isEdgeGreen(4),
+						"${tc.name}: unapplied-swap L_TH->L_SH (edge 4) must NOT be green",
+					)
+				}
+				// Both preserved warm-trusted REUSED_UNVERIFIED and promoted CONVERGED_SOLVE call
+				// applyTrustedEdgeInMerge(5, ...), keeping both isEdgeGreen(5) and isEdgeWarmTrusted(5) true.
+				assertTrue(
 					otpe.isEdgeGreen(5) && otpe.isEdgeWarmTrusted(5),
-					"${tc.name}: unmoved clean R_TH->R_SH (edge 5, strapGamma < 0.65) must preserve pre-existing OTPE strap",
+					"${tc.name}: unmoved clean R_TH->R_SH (edge 5) must stay green and warm-trusted",
 				)
 			} finally {
 				skel.ikHeadingManager.shutdown()

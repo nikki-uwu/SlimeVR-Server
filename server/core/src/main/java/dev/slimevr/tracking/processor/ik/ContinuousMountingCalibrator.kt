@@ -270,8 +270,12 @@ class ContinuousMountingCalibrator {
 				localizer.reset()
 				highRateRecorder.onResetEvent("mounting", resetSource)
 				humanPoseManager.server?.let { server ->
+					server.serverGuards.onFullReset()
 					server.configManager.vrConfig.resetsConfig.lastMountingMethod = MountingMethods.AUTOMATIC
 					server.trackingChecklistManager.resetMountingCompleted = true
+					if ((mounted and ((1 shl 9) or (1 shl 10))) != 0) {
+						server.trackingChecklistManager.feetResetMountingCompleted = true
+					}
 					server.configManager.saveConfig()
 				}
 			}
@@ -374,6 +378,7 @@ class ContinuousMountingCalibrator {
 			fun weak(slots: IntRange, group: IntRange) = slots.any { it in eligible && !r.mountConfident[it] } ||
 				uncertain.any { it.index in group && (fit.minCompGamma[it.index] < 0.35 || fit.strapGamma[it.index] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH) }
 			if (r.accelPolarityQuarantinedMask != 0) hints.add("Check tracker orientation and accelerometer firmware")
+			if (r.globalHeadingStatus == "PROVISIONAL_HOLD") hints.add("Add a gentle turn or lean to lock room heading")
 			if (weak(0..2, 0..1) || weak(0..2, 8..8) || r.squatBendFrames < 15) hints.add("Add a squat or forward bow with a gentle torso twist")
 			if (weak(3..6, 2..5)) hints.add("Take 2-4 steps with a turn or knee raise")
 			if (weak(7..8, 6..7) || (r.armFrames > 0 && !r.armsSolved)) hints.add("Sweep bent elbows (70-130 deg) with a raised arc and bicep curl")

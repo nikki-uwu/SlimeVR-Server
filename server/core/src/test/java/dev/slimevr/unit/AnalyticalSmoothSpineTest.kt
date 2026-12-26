@@ -23,7 +23,6 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
-import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -53,12 +52,8 @@ import kotlin.math.tanh
 class AnalyticalSmoothSpineTest {
 
 	companion object {
-		private val REC_230708 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_230708.slimebin",
-		)
-		private val REC_214714 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_214714.slimebin",
-		)
+		private val REC_230708 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_230708.slimebin")
+		private val REC_214714 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_214714.slimebin")
 
 		private val NIKKI_BONE_LENGTHS_5 = doubleArrayOf(
 			0.07949,
@@ -1587,6 +1582,34 @@ class AnalyticalSmoothSpineTest {
 		assertEquals(0.35, ratio, 0.005, "P4: UPPER_CHEST / CHEST split ratio must be preserved (~0.35), got $ratio")
 	}
 
+	// L5.7 [B1]: sub-mm / ~0.014 deg / 6e-5 m/s^2 circular sensor micro-sway prevents bit-identical
+	// freeze/ZOH rejection in CalibV34Precond (FREEZE_MIN_S = 0.15 s) during quiet stands without
+	// affecting stillness locks or physical observability.
+	private fun microSwayQuat(q: Quaternion, t: Double, seed: Int): Quaternion {
+		val ph = 2.0 * PI * 0.19 * t + seed * 1.13
+		val dx = (2.5e-4 * cos(ph)).toFloat()
+		val dz = (2.5e-4 * sin(ph)).toFloat()
+		return (q * Quaternion(1.0f, dx, 0f, dz).unit()).unit()
+	}
+
+	private fun microSwayPos(p: Vector3, t: Double, seed: Int): Vector3 {
+		val ph = 2.0 * PI * 0.17 * t + seed * 0.37
+		return Vector3(
+			p.x + (5.0e-5 * cos(ph)).toFloat(),
+			p.y,
+			p.z + (5.0e-5 * sin(ph)).toFloat(),
+		)
+	}
+
+	private fun microSwayAcc(ax: Double, ay: Double, az: Double, t: Double, seed: Int): Vector3 {
+		val ph = 2.0 * PI * 0.23 * t + seed * 1.47
+		return Vector3(
+			(ax + 6.0e-5 * cos(ph)).toFloat(),
+			ay.toFloat(),
+			(az + 6.0e-5 * sin(ph)).toFloat(),
+		)
+	}
+
 	@Test
 	fun testP5_ContinuousMountingRejectsOpposingDeepTiltSignCancellation() {
 		// Create trackers with allowReset=true & allowMounting=true for live ContinuousMountingCalibrator
@@ -1619,94 +1642,147 @@ class AnalyticalSmoothSpineTest {
 		val strap = OnlineTrackerPositionEstimator().apply { setNominalPriorsFromSkeleton(skel) }
 		val cal = ContinuousMountingCalibrator()
 
-		// Full live state machine: SETTLING (1.0 s) -> STANDING auto-lock (~1.0 s) -> CAPTURING (squat)
-		// L5.7 [PhysicsFirst]: use rigid-body FK for HEAD.position so unidirectional squat thighs are
-		// Z2-observable while CHEST tilts symmetrically +35 deg then -35 deg (cancelling deep sign vector).
+		// Full live state machine: SETTLING (1.0 s) -> STANDING auto-lock (~1.5 s) -> CAPTURING (squats + opposing chest rock)
+		// L5.7 [B1]/[B2]: provide physically consistent rigid-body FK + IMU accelerations and sensor
+		// micro-sway for unidirectional forward squats so thighs/shins/hips are genuinely observable,
+		// while CHEST rocks symmetrically +35 deg then -35 deg in place (zero asymmetric HMD or accel
+		// sign cue -> phi vs phi + 180 deg are physically indistinguishable -> R11 z2Ambig rejects CHEST).
 		val lHeadP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.HEAD]!!
 		val lNeckP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.NECK]!!
 		val lChP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!! + NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!
 		val lWaP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!
 		val lHipP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!
+		val wHipP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH] ?: 0.26f
+		val shWP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH] ?: 0.35f
+		val shDP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.SHOULDERS_DISTANCE] ?: 0.08f
 		val lThP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!
 		val lLlegP5 = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!
 		val hAnkP5 = 0.125f * lLlegP5
 		val lTiP5 = (lLlegP5 - hAnkP5).coerceAtLeast(0.20f)
-		fun fkHeadPosP5(qSh: Quaternion, qTh: Quaternion, qHi: Quaternion, qCh: Quaternion): Vector3 {
-			val pHip = Vector3(0f, hAnkP5, 0f) + quatCol1(qSh) * lTiP5 + quatCol1(qTh) * lThP5
-			val pNeck = pHip + quatCol1(qHi) * (lHipP5 + lWaP5) + quatCol1(qCh) * lChP5
-			return pNeck + Vector3(0f, lNeckP5, -lHeadP5)
+		val imuOrderP5 = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.WAIST,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+			TrackerPosition.LEFT_UPPER_ARM,
+			TrackerPosition.RIGHT_UPPER_ARM,
+		)
+		val strapRelP5 = arrayOf(
+			Vector3(0.00f, 0.02f, -0.09f),
+			Vector3(0.00f, 0.10f, -0.09f),
+			Vector3(0.00f, 0.18f, -0.11f),
+			Vector3(-0.05f, -0.20f, -0.06f),
+			Vector3(+0.05f, -0.20f, -0.06f),
+			Vector3(-0.04f, -0.21f, -0.05f),
+			Vector3(+0.04f, -0.21f, -0.05f),
+			Vector3(-0.04f, -0.15f, 0.02f),
+			Vector3(+0.04f, -0.15f, 0.02f),
+		)
+
+		val dt = 0.02
+		val nStand1 = 150
+		val nSquat = 300
+		val nChestRock = 150
+		val nStand2 = 50
+		val nTot = nStand1 + nSquat + nChestRock + nStand2
+		val hmdPosArr = Array(nTot) { Vector3.NULL }
+		val qSegArr = Array(nTot) { Array(9) { Quaternion.IDENTITY } }
+		val pTrkArr = Array(9) { DoubleArray(nTot * 3) }
+		val pChStand = Vector3(0f, hAnkP5 + lTiP5 + lThP5 + lHipP5 + lWaP5, 0f) + strapRelP5[2]
+
+		for (i in 0 until nTot) {
+			var qSh = Quaternion.IDENTITY
+			var qTh = Quaternion.IDENTITY
+			var qHi = Quaternion.IDENTITY
+			var qWa = Quaternion.IDENTITY
+			var qCh = Quaternion.IDENTITY
+			if (i in nStand1 until (nStand1 + nSquat)) {
+				val tl = (i - nStand1) * dt
+				val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
+				qTh = pitchX(52.0 * s)
+				qSh = pitchX(-28.0 * s)
+				qHi = pitchX(-25.0 * s)
+				qWa = qHi
+			} else if (i in (nStand1 + nSquat) until (nStand1 + nSquat + nChestRock)) {
+				val frac = (i - nStand1 - nSquat).toDouble() / nChestRock.toDouble()
+				val thChest = if (frac < 0.5) {
+					35.0 * 0.5 * (1.0 - cos(2.0 * PI * (frac * 2.0)))
+				} else {
+					-35.0 * 0.5 * (1.0 - cos(2.0 * PI * ((frac - 0.5) * 2.0)))
+				}
+				qCh = pitchX(thChest)
+			}
+
+			val pAnkL = Vector3(-0.5f * wHipP5, hAnkP5, 0f)
+			val pAnkR = Vector3(+0.5f * wHipP5, hAnkP5, 0f)
+			val pKnL = pAnkL + quatCol1(qSh) * lTiP5
+			val pKnR = pAnkR + quatCol1(qSh) * lTiP5
+			val pHpL = pKnL + quatCol1(qTh) * lThP5
+			val pHpR = pKnR + quatCol1(qTh) * lThP5
+			val pHip = (pHpL + pHpR) * 0.5f
+			val pWaBot = pHip + quatCol1(qHi) * lHipP5
+			val pChBot = pWaBot + quatCol1(qWa) * lWaP5
+			// Wearer stays upright during the in-place chest-tracker rock so HMD stays at stand pose
+			// and chest +35/-35 deg has exact Z2 symmetry (zero asymmetric kinematic or accel cue).
+			val pNeck = pChBot + Vector3(0f, lChP5, 0f)
+			hmdPosArr[i] = pNeck + Vector3(0f, lNeckP5, -lHeadP5)
+			val pShL = pNeck + Vector3(-0.5f * shWP5, -shDP5, 0f)
+			val pShR = pNeck + Vector3(+0.5f * shWP5, -shDP5, 0f)
+
+			val qs = qSegArr[i]
+			qs[0] = qHi
+			qs[1] = qWa
+			qs[2] = qCh
+			qs[3] = qTh
+			qs[4] = qTh
+			qs[5] = qSh
+			qs[6] = qSh
+			qs[7] = Quaternion.IDENTITY
+			qs[8] = Quaternion.IDENTITY
+
+			fun writeTrk(slot: Int, pos: Vector3) {
+				pTrkArr[slot][i * 3 + 0] = pos.x.toDouble()
+				pTrkArr[slot][i * 3 + 1] = pos.y.toDouble()
+				pTrkArr[slot][i * 3 + 2] = pos.z.toDouble()
+			}
+			writeTrk(0, pHip + qHi.sandwich(strapRelP5[0]))
+			writeTrk(1, pWaBot + qWa.sandwich(strapRelP5[1]))
+			writeTrk(2, pChStand)
+			writeTrk(3, pHpL + qTh.sandwich(strapRelP5[3]))
+			writeTrk(4, pHpR + qTh.sandwich(strapRelP5[4]))
+			writeTrk(5, pKnL + qSh.sandwich(strapRelP5[5]))
+			writeTrk(6, pKnR + qSh.sandwich(strapRelP5[6]))
+			writeTrk(7, pShL + strapRelP5[7])
+			writeTrk(8, pShR + strapRelP5[8])
 		}
-		val pHeadStandP5 = fkHeadPosP5(Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY)
+
+		val invDt2 = 1.0 / (dt * dt)
 		var tNs = 1_000_000_000L
 		cal.start(tNs)
-
-		// 3.0 s quiet standing (150 frames @ 50 Hz) -> completes SETTLING (1.0 s) + STANDING (1.5 s) -> CAPTURING
-		for (i in 0 until 150) {
-			trackers[TrackerPosition.HEAD]!!.position = pHeadStandP5
-			for (tr in trackers.values) {
-				tr.setRotation(Quaternion.IDENTITY)
-				if (!tr.isHmd) tr.setAcceleration(Vector3(0f, 0f, 0f))
+		for (i in 0 until nTot) {
+			val tSec = i * dt
+			val ii = i.coerceIn(1, nTot - 2)
+			trackers[TrackerPosition.HEAD]!!.position = microSwayPos(hmdPosArr[i], tSec, 11)
+			trackers[TrackerPosition.HEAD]!!.setRotation(microSwayQuat(Quaternion.IDENTITY, tSec, 11))
+			for (k in 0 until 9) {
+				val tr = trackers[imuOrderP5[k]]!!
+				val qRawK = microSwayQuat(qSegArr[i][k], tSec, k)
+				tr.setRotation(qRawK)
+				val pk = pTrkArr[k]
+				val ax = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2
+				val ay = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2
+				val az = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2
+				val aWorldRaw = microSwayAcc(ax, ay, az, tSec, k)
+				tr.setAcceleration(qRawK.inv().sandwich(aWorldRaw))
 			}
 			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
-			tNs += 20_000_000L
-		}
-		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state, "Should have transitioned to CAPTURING")
-
-		// 3.0 s unidirectional forward squat (150 frames @ 50 Hz) + 3.0 s symmetric opposing chest rock (+35/-35 deg)
-		// + 1.0 s upright stand (50 frames @ 50 Hz):
-		// Thighs/shins/hip/waist tilt cleanly in ONE direction (unidirectional!), while CHEST tilts
-		// symmetrically +35 deg then -35 deg -> deep sign vector cancels to (0, 0)!
-		for (i in 0 until 150) {
-			val s = sin(PI * (i.toDouble() / 150.0))
-			val qTh = pitchX(48.0 * s)
-			val qSh = pitchX(-28.0 * s)
-			val qHi = pitchX(-25.0 * s)
-			val qCh = Quaternion.IDENTITY
-			trackers[TrackerPosition.HEAD]!!.position = fkHeadPosP5(qSh, qTh, qHi, qCh)
-			trackers[TrackerPosition.HEAD]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.HIP]!!.setRotation(qHi)
-			trackers[TrackerPosition.WAIST]!!.setRotation(qHi)
-			trackers[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(qTh)
-			trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(qTh)
-			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(qSh)
-			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(qSh)
-			trackers[TrackerPosition.CHEST]!!.setRotation(qCh)
-			trackers.values.stampPackets(tNs)
-			cal.tickFromSkeleton(skel, tNs)
-			tNs += 20_000_000L
-		}
-		for (i in 0 until 150) {
-			val frac = i.toDouble() / 150.0
-			val thChest = if (frac < 0.5) {
-				35.0 * sin(PI * (frac * 2.0))
-			} else {
-				-35.0 * sin(PI * ((frac - 0.5) * 2.0))
+			if (i == nStand1 - 1) {
+				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state, "Should have transitioned to CAPTURING")
 			}
-			val qCh = pitchX(thChest)
-			trackers[TrackerPosition.HEAD]!!.position = fkHeadPosP5(
-				Quaternion.IDENTITY,
-				Quaternion.IDENTITY,
-				Quaternion.IDENTITY,
-				qCh,
-			)
-			trackers[TrackerPosition.HEAD]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.HIP]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.WAIST]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.CHEST]!!.setRotation(qCh)
-			trackers.values.stampPackets(tNs)
-			cal.tickFromSkeleton(skel, tNs)
-			tNs += 20_000_000L
-		}
-		for (i in 0 until 50) {
-			trackers[TrackerPosition.HEAD]!!.position = pHeadStandP5
-			for (tr in trackers.values) tr.setRotation(Quaternion.IDENTITY)
-			trackers.values.stampPackets(tNs)
-			cal.tickFromSkeleton(skel, tNs)
 			tNs += 20_000_000L
 		}
 
@@ -1807,8 +1883,8 @@ class AnalyticalSmoothSpineTest {
 		ah.shutdown()
 
 		// 5. ContinuousMountingCalibrator solves cleanly on 6 connected trackers!
-		// L5.7 [PhysicsFirst]: use physically consistent rigid-body FK for HEAD.position matching qCh/qHi/qTh/qSh
-		// (forward squat facing -Z) and verify all 6 mock IMUs have allowMounting = true.
+		// L5.7 [B1]/[B2]: physically consistent rigid-body FK + IMU accelerations and sensor micro-sway
+		// across 3 smooth C^2 squats facing -Z; verify all 6 mock IMUs have allowMounting = true.
 		assertTrue(
 			trackers.filterKeys { it != TrackerPosition.HEAD }.values.all { it.allowMounting },
 			"All 6 mock IMUs must have allowMounting = true",
@@ -1818,52 +1894,106 @@ class AnalyticalSmoothSpineTest {
 		val lCh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!! + NIKKI_OFFSETS[SkeletonConfigOffsets.CHEST]!!
 		val lWa = NIKKI_OFFSETS[SkeletonConfigOffsets.WAIST]!!
 		val lHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIP]!!
+		val wHip = NIKKI_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH] ?: 0.26f
 		val lTh = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!
-		val lTi = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!
-		val hAnk = 0.06f
-		fun fkHeadPos(qSh: Quaternion, qTh: Quaternion, qHi: Quaternion, qCh: Quaternion): Vector3 {
-			val pHip = Vector3(0f, hAnk, 0f) + quatCol1(qSh) * lTi + quatCol1(qTh) * lTh
-			val pNeck = pHip + quatCol1(qHi) * (lHip + lWa) + quatCol1(qCh) * lCh
-			return pNeck + Vector3(0f, lNeck, -lHead)
+		val lLleg = NIKKI_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!
+		val hAnk = 0.125f * lLleg
+		val lTi = (lLleg - hAnk).coerceAtLeast(0.20f)
+		val sixImus = arrayOf(
+			TrackerPosition.HIP,
+			TrackerPosition.CHEST,
+			TrackerPosition.LEFT_UPPER_LEG,
+			TrackerPosition.RIGHT_UPPER_LEG,
+			TrackerPosition.LEFT_LOWER_LEG,
+			TrackerPosition.RIGHT_LOWER_LEG,
+		)
+		val strapRel6 = arrayOf(
+			Vector3(0.00f, 0.02f, -0.09f),
+			Vector3(0.00f, 0.18f, -0.11f),
+			Vector3(-0.05f, -0.20f, -0.06f),
+			Vector3(+0.05f, -0.20f, -0.06f),
+			Vector3(-0.04f, -0.21f, -0.05f),
+			Vector3(+0.04f, -0.21f, -0.05f),
+		)
+		val dt6 = 0.02
+		val nStand1 = 150
+		val nSquat6 = 300
+		val nStand2 = 50
+		val nTot6 = nStand1 + nSquat6 + nStand2
+		val hmdPos6 = Array(nTot6) { Vector3.NULL }
+		val qSeg6 = Array(nTot6) { Array(6) { Quaternion.IDENTITY } }
+		val pTrk6 = Array(6) { DoubleArray(nTot6 * 3) }
+
+		for (i in 0 until nTot6) {
+			var qCh = Quaternion.IDENTITY
+			var qHi = Quaternion.IDENTITY
+			var qTh = Quaternion.IDENTITY
+			var qSh = Quaternion.IDENTITY
+			if (i in nStand1 until (nStand1 + nSquat6)) {
+				val tl = (i - nStand1) * dt6
+				val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
+				qCh = pitchX(-38.0 * s)
+				qHi = pitchX(-28.0 * s)
+				qTh = pitchX(52.0 * s)
+				qSh = pitchX(-28.0 * s)
+			}
+			val pAnkL = Vector3(-0.5f * wHip, hAnk, 0f)
+			val pAnkR = Vector3(+0.5f * wHip, hAnk, 0f)
+			val pKnL = pAnkL + quatCol1(qSh) * lTi
+			val pKnR = pAnkR + quatCol1(qSh) * lTi
+			val pHpL = pKnL + quatCol1(qTh) * lTh
+			val pHpR = pKnR + quatCol1(qTh) * lTh
+			val pHip = (pHpL + pHpR) * 0.5f
+			val pChBot = pHip + quatCol1(qHi) * (lHip + lWa)
+			val pNeck = pChBot + quatCol1(qCh) * lCh
+			hmdPos6[i] = pNeck + Vector3(0f, lNeck, -lHead)
+
+			val qs = qSeg6[i]
+			qs[0] = qHi
+			qs[1] = qCh
+			qs[2] = qTh
+			qs[3] = qTh
+			qs[4] = qSh
+			qs[5] = qSh
+
+			fun writeTrk6(idx: Int, pos: Vector3) {
+				pTrk6[idx][i * 3 + 0] = pos.x.toDouble()
+				pTrk6[idx][i * 3 + 1] = pos.y.toDouble()
+				pTrk6[idx][i * 3 + 2] = pos.z.toDouble()
+			}
+			writeTrk6(0, pHip + qHi.sandwich(strapRel6[0]))
+			writeTrk6(1, pChBot + qCh.sandwich(strapRel6[1]))
+			writeTrk6(2, pHpL + qTh.sandwich(strapRel6[2]))
+			writeTrk6(3, pHpR + qTh.sandwich(strapRel6[3]))
+			writeTrk6(4, pKnL + qSh.sandwich(strapRel6[4]))
+			writeTrk6(5, pKnR + qSh.sandwich(strapRel6[5]))
 		}
-		val pHeadStand = fkHeadPos(Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY, Quaternion.IDENTITY)
+
+		val invDt2 = 1.0 / (dt6 * dt6)
 		val cal = ContinuousMountingCalibrator()
 		var tNs = 1_000_000_000L
 		cal.start(tNs)
-		for (i in 0 until 150) {
-			trackers[TrackerPosition.HEAD]!!.position = pHeadStand
-			for (tr in trackers.values) {
-				tr.setRotation(Quaternion.IDENTITY)
-				if (!tr.isHmd) tr.setAcceleration(Vector3(0f, 0f, 0f))
+		for (i in 0 until nTot6) {
+			val tSec = i * dt6
+			val ii = i.coerceIn(1, nTot6 - 2)
+			trackers[TrackerPosition.HEAD]!!.position = microSwayPos(hmdPos6[i], tSec, 11)
+			trackers[TrackerPosition.HEAD]!!.setRotation(microSwayQuat(Quaternion.IDENTITY, tSec, 11))
+			for (idx in 0 until 6) {
+				val tr = trackers[sixImus[idx]]!!
+				val qRawK = microSwayQuat(qSeg6[i][idx], tSec, idx)
+				tr.setRotation(qRawK)
+				val pk = pTrk6[idx]
+				val ax = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2
+				val ay = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2
+				val az = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2
+				val aWorldRaw = microSwayAcc(ax, ay, az, tSec, idx)
+				tr.setAcceleration(qRawK.inv().sandwich(aWorldRaw))
 			}
 			trackers.values.stampPackets(tNs)
 			cal.tickFromSkeleton(skel, tNs)
-			tNs += 20_000_000L
-		}
-		assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
-		for (i in 0 until 150) {
-			val s = sin(PI * (i.toDouble() / 150.0))
-			val qCh = pitchX(-35.0 * s)
-			val qHi = pitchX(-30.0 * s)
-			val qTh = pitchX(48.0 * s)
-			val qSh = pitchX(-28.0 * s)
-			trackers[TrackerPosition.HEAD]!!.position = fkHeadPos(qSh, qTh, qHi, qCh)
-			trackers[TrackerPosition.HEAD]!!.setRotation(Quaternion.IDENTITY)
-			trackers[TrackerPosition.CHEST]!!.setRotation(qCh)
-			trackers[TrackerPosition.HIP]!!.setRotation(qHi)
-			trackers[TrackerPosition.LEFT_UPPER_LEG]!!.setRotation(qTh)
-			trackers[TrackerPosition.RIGHT_UPPER_LEG]!!.setRotation(qTh)
-			trackers[TrackerPosition.LEFT_LOWER_LEG]!!.setRotation(qSh)
-			trackers[TrackerPosition.RIGHT_LOWER_LEG]!!.setRotation(qSh)
-			trackers.values.stampPackets(tNs)
-			cal.tickFromSkeleton(skel, tNs)
-			tNs += 20_000_000L
-		}
-		for (i in 0 until 50) {
-			trackers[TrackerPosition.HEAD]!!.position = pHeadStand
-			for (tr in trackers.values) tr.setRotation(Quaternion.IDENTITY)
-			trackers.values.stampPackets(tNs)
-			cal.tickFromSkeleton(skel, tNs)
+			if (i == nStand1 - 1) {
+				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state)
+			}
 			tNs += 20_000_000L
 		}
 		val mntRes = cal.stopAndApply(skel, strap)

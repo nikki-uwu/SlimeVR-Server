@@ -43,12 +43,11 @@ class Wave4HeadingAndStrapReanchorTest {
 		private const val DEG = PI / 180.0
 		private const val RAD = 180.0 / PI
 
-		private const val SESSIONS_DIR = "E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate"
-		private const val REC_023041 = "$SESSIONS_DIR/rec_2026-11-30_023041.slimebin"
-		private const val REC_234953 = "$SESSIONS_DIR/rec_2026-11-28_234953.slimebin"
-		private const val REC_065729 = "$SESSIONS_DIR/rec_2026-11-27_065729.slimebin"
-		private const val REC_105837 = "$SESSIONS_DIR/rec_2026-11-23_105837.slimebin"
-		private const val REC_234658 = "$SESSIONS_DIR/rec_2026-11-26_234658.slimebin"
+		private val REC_023041 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-30_023041.slimebin").path
+		private val REC_234953 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-28_234953.slimebin").path
+		private val REC_065729 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-27_065729.slimebin").path
+		private val REC_105837 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_105837.slimebin").path
+		private val REC_234658 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-26_234658.slimebin").path
 
 		private const val ARM_NONE = 0
 		private const val ARM_ACTIVE = 1
@@ -873,24 +872,146 @@ class Wave4HeadingAndStrapReanchorTest {
 				),
 			)
 			mgr.handleMountingAction("start")
+			// Physically consistent rigid-body 9-IMU synthetic squat sequence (L5.7 [B1]/[B2]):
+			// bottom-up FK matching skeleton offsets, central 2nd-difference IMU accel, and stand micro-sway.
 			val truePhiDeg = doubleArrayOf(20.0, -35.0, 45.0, -30.0, 40.0, -50.0, 25.0, 60.0, -65.0)
 			val rmTrueT = Array(9) { k -> transpose3(rotYMat(-truePhiDeg[k] * DEG)) }
+			val hpmCal = skel.humanPoseManager
+			val lHead = hpmCal.getOffset(SkeletonConfigOffsets.HEAD).toDouble().coerceAtLeast(0.05)
+			val lNeck = hpmCal.getOffset(SkeletonConfigOffsets.NECK).toDouble().coerceAtLeast(0.05)
+			val lHip = hpmCal.getOffset(SkeletonConfigOffsets.HIP).toDouble().coerceAtLeast(0.02)
+			val lWa = hpmCal.getOffset(SkeletonConfigOffsets.WAIST).toDouble().coerceAtLeast(0.08)
+			val lChTot = (
+				hpmCal.getOffset(SkeletonConfigOffsets.CHEST).toDouble() +
+					hpmCal.getOffset(SkeletonConfigOffsets.UPPER_CHEST).toDouble()
+				).coerceAtLeast(0.15)
+			val wHip = hpmCal.getOffset(SkeletonConfigOffsets.HIPS_WIDTH).toDouble().coerceAtLeast(0.18)
+			val wSh = hpmCal.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH).toDouble().coerceAtLeast(0.25)
+			val dSh = hpmCal.getOffset(SkeletonConfigOffsets.SHOULDERS_DISTANCE).toDouble().coerceAtLeast(0.04)
+			val lTh = hpmCal.getOffset(SkeletonConfigOffsets.UPPER_LEG).toDouble().coerceAtLeast(0.25)
+			val lLleg = hpmCal.getOffset(SkeletonConfigOffsets.LOWER_LEG).toDouble().coerceAtLeast(0.25)
+			val hAnk = 0.125 * lLleg
+			val lTi = (lLleg - hAnk).coerceAtLeast(0.20)
+			val footShift = -0.05
+			val strapRel = arrayOf(
+				doubleArrayOf(0.00, 0.02, -0.09),
+				doubleArrayOf(0.00, 0.10, -0.09),
+				doubleArrayOf(0.00, 0.18, -0.11),
+				doubleArrayOf(-0.05, -0.20, -0.06),
+				doubleArrayOf(+0.05, -0.20, -0.06),
+				doubleArrayOf(-0.04, -0.21, -0.05),
+				doubleArrayOf(+0.04, -0.21, -0.05),
+				doubleArrayOf(-0.04, -0.15, 0.02),
+				doubleArrayOf(+0.04, -0.15, 0.02),
+			)
+			val nCal = 750 // 15.0 s @ 50 Hz: 3.5 s standLock + 4 smooth C^2 squats (8.0 s) + 3.5 s stand
+			val dtCal = 0.02
+			val hmdPosCal = Array(nCal) { Vector3.NULL }
+			val pTrkCal = Array(9) { DoubleArray(nCal * 3) }
+			val rTorArr = Array(nCal) { DoubleArray(9) }
+			val rThArr = Array(nCal) { DoubleArray(9) }
+			val rShArr = Array(nCal) { DoubleArray(9) }
+			val rUaArr = Array(nCal) { DoubleArray(9) }
+			for (step in 0 until nCal) {
+				val tl = step * dtCal
+				val squatS = if (tl in 3.5..11.5) 0.5 * (1.0 - cos(2.0 * PI * (tl - 3.5) / 2.0)) else 0.0
+				val rTor = rotXMat(-45.0 * squatS * DEG)
+				val rTh = rotXMat(60.0 * squatS * DEG)
+				val rSh = rotXMat(-30.0 * squatS * DEG)
+				val rUa = rotXMat(-32.0 * squatS * DEG)
+				rTorArr[step] = rTor
+				rThArr[step] = rTh
+				rShArr[step] = rSh
+				rUaArr[step] = rUa
+				val pAnkX = footShift * rSh[2]
+				val pAnkY = hAnk + footShift * rSh[5]
+				val pAnkZ = footShift * rSh[8]
+				val pKnCx = pAnkX + lTi * rSh[1]
+				val pKnCy = pAnkY + lTi * rSh[4]
+				val pKnCz = pAnkZ + lTi * rSh[7]
+				val pHipX = pKnCx + lTh * rTh[1]
+				val pHipY = pKnCy + lTh * rTh[4]
+				val pHipZ = pKnCz + lTh * rTh[7]
+				val pHsLx = pHipX - 0.5 * wHip * rTor[0]
+				val pHsLy = pHipY - 0.5 * wHip * rTor[3]
+				val pHsLz = pHipZ - 0.5 * wHip * rTor[6]
+				val pHsRx = pHipX + 0.5 * wHip * rTor[0]
+				val pHsRy = pHipY + 0.5 * wHip * rTor[3]
+				val pHsRz = pHipZ + 0.5 * wHip * rTor[6]
+				val pKnLx = pHsLx - lTh * rTh[1]
+				val pKnLy = pHsLy - lTh * rTh[4]
+				val pKnLz = pHsLz - lTh * rTh[7]
+				val pKnRx = pHsRx - lTh * rTh[1]
+				val pKnRy = pHsRy - lTh * rTh[4]
+				val pKnRz = pHsRz - lTh * rTh[7]
+				val pWaX = pHipX + lHip * rTor[1]
+				val pWaY = pHipY + lHip * rTor[4]
+				val pWaZ = pHipZ + lHip * rTor[7]
+				val pChX = pWaX + lWa * rTor[1]
+				val pChY = pWaY + lWa * rTor[4]
+				val pChZ = pWaZ + lWa * rTor[7]
+				val pNkX = pChX + lChTot * rTor[1]
+				val pNkY = pChY + lChTot * rTor[4]
+				val pNkZ = pChZ + lChTot * rTor[7]
+				val pShLx = pNkX - 0.5 * wSh * rTor[0] - dSh * rTor[1]
+				val pShLy = pNkY - 0.5 * wSh * rTor[3] - dSh * rTor[4]
+				val pShLz = pNkZ - 0.5 * wSh * rTor[6] - dSh * rTor[7]
+				val pShRx = pNkX + 0.5 * wSh * rTor[0] - dSh * rTor[1]
+				val pShRy = pNkY + 0.5 * wSh * rTor[3] - dSh * rTor[4]
+				val pShRz = pNkZ + 0.5 * wSh * rTor[6] - dSh * rTor[7]
+				val phH = 2.0 * PI * 0.17 * tl + 11.0 * 1.71
+				hmdPosCal[step] = Vector3(
+					(pNkX + 1.5e-4 * cos(phH)).toFloat(),
+					(pNkY + lNeck).toFloat(),
+					(pNkZ - lHead + 1.5e-4 * sin(phH)).toFloat(),
+				)
+				fun writeCalP(k: Int, rSeg: DoubleArray, ox: Double, oy: Double, oz: Double) {
+					val sr = strapRel[k]
+					pTrkCal[k][step * 3 + 0] = ox + rSeg[0] * sr[0] + rSeg[1] * sr[1] + rSeg[2] * sr[2]
+					pTrkCal[k][step * 3 + 1] = oy + rSeg[3] * sr[0] + rSeg[4] * sr[1] + rSeg[5] * sr[2]
+					pTrkCal[k][step * 3 + 2] = oz + rSeg[6] * sr[0] + rSeg[7] * sr[1] + rSeg[8] * sr[2]
+				}
+				writeCalP(0, rTor, pHipX, pHipY, pHipZ)
+				writeCalP(1, rTor, pWaX, pWaY, pWaZ)
+				writeCalP(2, rTor, pChX, pChY, pChZ)
+				writeCalP(3, rTh, pHsLx, pHsLy, pHsLz)
+				writeCalP(4, rTh, pHsRx, pHsRy, pHsRz)
+				writeCalP(5, rSh, pKnLx, pKnLy, pKnLz)
+				writeCalP(6, rSh, pKnRx, pKnRy, pKnRz)
+				writeCalP(7, rUa, pShLx, pShLy, pShLz)
+				writeCalP(8, rUa, pShRx, pShRy, pShRz)
+			}
+			val invDt2Cal = 1.0 / (dtCal * dtCal)
 			var nowNs = System.nanoTime() + 1_000_000L
 			val dtNs = 20_000_000L
-			for (step in 0 until 750) { // 15.0 s: settle + standLock + squat
-				val tl = step * 0.02
-				val squatS = if (tl in 5.0..12.0) sin(PI * (tl - 5.0) / 7.0) else 0.0
-				head.position = Vector3(0f, (1.65 - 0.50 * squatS).toFloat(), 0f)
-				head.setRotation(Quaternion.IDENTITY)
+			for (step in 0 until nCal) {
+				val tl = step * dtCal
+				val ii = step.coerceIn(1, nCal - 2)
+				head.position = hmdPosCal[step]
+				val phHq = 2.0 * PI * 0.19 * tl + 11.0 * 1.13
+				head.setRotation(Quaternion(1.0f, (2.5e-4 * cos(phHq)).toFloat(), 0f, (2.5e-4 * sin(phHq)).toFloat()).unit())
 				for (k in 0 until 9) {
-					val segP = when {
-						k in 0..2 -> (-45.0 * squatS * DEG)
-						k == 3 || k == 4 -> (60.0 * squatS * DEG)
-						k == 5 || k == 6 -> (-30.0 * squatS * DEG)
-						else -> (-32.0 * squatS * DEG)
+					val rSeg = when {
+						k in 0..2 -> rTorArr[step]
+						k == 3 || k == 4 -> rThArr[step]
+						k == 5 || k == 6 -> rShArr[step]
+						else -> rUaArr[step]
 					}
-					imus[k].setRotation(IkMath.mat3ToQuat(mul3(rotXMat(segP), rmTrueT[k])))
-					imus[k].setAcceleration(Vector3.NULL)
+					val phK = 2.0 * PI * 0.19 * tl + k * 1.13
+					val qMicro = Quaternion(1.0f, (2.5e-4 * cos(phK)).toFloat(), 0f, (2.5e-4 * sin(phK)).toFloat()).unit()
+					val qRawK = (IkMath.mat3ToQuat(mul3(rSeg, rmTrueT[k])) * qMicro).unit()
+					imus[k].setRotation(qRawK)
+					val pk = pTrkCal[k]
+					val axW = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2Cal
+					val ayW = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2Cal
+					val azW = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2Cal
+					val phA = 2.0 * PI * 1.3 * tl + k * 1.47
+					val aWorldRaw = Vector3(
+						(axW + 2.0e-3 * cos(phA)).toFloat(),
+						(ayW + 2.0e-3 * sin(phA * 1.13)).toFloat(),
+						(azW + 2.0e-3 * sin(phA)).toFloat(),
+					)
+					imus[k].setAcceleration(qRawK.inv().sandwich(aWorldRaw))
 				}
 				skel.stampSyntheticPackets(nowNs)
 				mgr.preUpdatePose(nowNs)

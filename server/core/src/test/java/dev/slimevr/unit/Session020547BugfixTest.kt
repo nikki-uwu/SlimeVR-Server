@@ -22,15 +22,12 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.io.File
 import java.nio.file.Path
 
 class Session020547BugfixTest {
 
 	companion object {
-		private val REC_020547 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-25_020547.slimebin",
-		)
+		private val REC_020547 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-25_020547.slimebin")
 
 		private val NIKKI_OFFSETS = mapOf(
 			SkeletonConfigOffsets.HEAD to 0.14266f,

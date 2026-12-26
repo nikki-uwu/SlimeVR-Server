@@ -876,11 +876,45 @@ class FloorRobustnessTest {
 		val rmTrue = Array(9) { k -> rotYMat(-truePhiDeg[k] * DEG_TO_RAD) }
 		val driftMat = Array(9) { k -> rotYMat(driftDeg[k] * DEG_TO_RAD) }
 		val rmTrueT = Array(9) { k -> transpose3(rmTrue[k]) }
-		val connAll = BooleanArray(9) { true }
 		val armsBack = Array(9) { ArmsResetModes.BACK }
 		val dt = 0.02
+		val strapRel = arrayOf(
+			doubleArrayOf(0.00, 0.02, -0.09),
+			doubleArrayOf(0.00, 0.10, -0.09),
+			doubleArrayOf(0.00, 0.18, -0.11),
+			doubleArrayOf(-0.05, -0.20, -0.06),
+			doubleArrayOf(+0.05, -0.20, -0.06),
+			doubleArrayOf(-0.04, -0.21, -0.05),
+			doubleArrayOf(+0.04, -0.21, -0.05),
+			doubleArrayOf(-0.04, -0.15, 0.02),
+			doubleArrayOf(+0.04, -0.15, 0.02),
+		)
+
+		fun mul3Vec(m: DoubleArray, x: Double, y: Double, z: Double): DoubleArray = doubleArrayOf(
+			m[0] * x + m[1] * y + m[2] * z,
+			m[3] * x + m[4] * y + m[5] * z,
+			m[6] * x + m[7] * y + m[8] * z,
+		)
+
+		// L5.7 [B1]: sub-mm / ~0.014 deg / 6e-5 m/s^2 sensor micro-sway prevents bit-identical
+		// freeze/ZOH rejection in CalibV34Precond (FREEZE_MIN_S = 0.15 s) during static stands.
+		fun microSwayQuat(q: Quaternion, tS: Double, seed: Int): Quaternion {
+			val ph = 2.0 * PI * 0.19 * tS + seed * 1.13
+			val dx = (2.5e-4 * cos(ph)).toFloat()
+			val dz = (2.5e-4 * sin(ph)).toFloat()
+			return (q * Quaternion(1.0f, dx, 0f, dz).unit()).unit()
+		}
+
+		fun smoothRamp(tl: Double, rampS: Double = 0.25): Double {
+			val u = (tl / rampS).coerceIn(0.0, 1.0)
+			return 0.5 * (1.0 - cos(PI * u))
+		}
+
+		fun smoothEnv(tl: Double, durS: Double, rampS: Double = 0.35): Double = smoothRamp(tl, rampS) * smoothRamp(durS - tl, rampS)
 
 		// 1. Batch solveBatchWithSmartStand across static -50, 0, +50, +115 cm floor shifts
+		// L5.7 [B1]/[B2]: compute physically consistent rigid-body IMU accelerations (d^2 p_trk / dt^2
+		// in raw tracker world frame) and realistic sensor micro-sway across all phases.
 		fun runBatchShift(floorOffsetM: Double, includeOpposingKickForBoutFallback: Boolean): ContinuousMountingCalibrator.SolveOutcome {
 			val standY = 1.60 - floorOffsetM
 			val nTotal = (2.5 / dt).toInt() +
@@ -895,141 +929,217 @@ class FloorRobustnessTest {
 			val aRaw = FloatArray(nTotal * 27)
 			val hmdPos = FloatArray(nTotal * 3)
 			val hmdRot = FloatArray(nTotal * 4)
+			val pTrk = Array(9) { DoubleArray(nTotal * 3) }
 			var idx = 0
 			var t = 0.0
 
-			fun appendPhase(durS: Double, poseFn: (tLocal: Double) -> Triple<DoubleArray, Double, Triple<Double, Double, Double>>) {
-				val nSteps = (durS / dt).toInt()
-				for (i in 0 until nSteps) {
-					val (hmdP, hyDeg, tilts) = poseFn(i * dt)
-					val (tpDeg, thDeg, shDeg) = tilts
-					val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
-					val qBase = idx * 36
-					for (k in 0 until 9) {
-						val segPitchRad = when {
-							k in 0..2 -> (-tpDeg * DEG_TO_RAD)
-							k == 3 || k == 4 -> (thDeg * DEG_TO_RAD)
-							k == 5 || k == 6 -> (shDeg * DEG_TO_RAD)
-							else -> (-0.7 * max(tpDeg, abs(thDeg)) * DEG_TO_RAD)
-						}
-						val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
-						val qk = IkMath.mat3ToQuat(rRaw)
-						qRaw[qBase + k * 4 + 0] = qk.x
-						qRaw[qBase + k * 4 + 1] = qk.y
-						qRaw[qBase + k * 4 + 2] = qk.z
-						qRaw[qBase + k * 4 + 3] = qk.w
-					}
-					tSec[idx] = t
-					val pBase = idx * 3
-					hmdPos[pBase + 0] = hmdP[0].toFloat()
-					hmdPos[pBase + 1] = hmdP[1].toFloat()
-					hmdPos[pBase + 2] = hmdP[2].toFloat()
-					val rBase = idx * 4
-					hmdRot[rBase + 0] = qH.x
-					hmdRot[rBase + 1] = qH.y
-					hmdRot[rBase + 2] = qH.z
-					hmdRot[rBase + 3] = qH.w
-					idx++
-					t += dt
-				}
-			}
-
 			val lHeadB = 0.10
 			val lNeckB = 0.10
-			val lSpineB =
-				0.04 +
-					0.20 +
-					0.16 +
-					0.16
+			val lHipB = 0.04
+			val lWaB = 0.20
+			val lChB = 0.16 + 0.16
+			val lSpineB = lHipB + lWaB + lChB
+			val wHipB = 0.26
+			val shWB = 0.35
+			val shDB = 0.08
 			val lThB = 0.42
 			val lLlegB = 0.50
 			val hAnkB = 0.125 * lLlegB
 			val lTiB = (lLlegB - hAnkB).coerceAtLeast(0.20)
 			val yFloorB = standY - (hAnkB + lTiB + lThB + lSpineB + lNeckB)
 
-			fun fkBatchHmd(tpDeg: Double, thDeg: Double, shDeg: Double): DoubleArray {
+			fun writeBatchFrame(
+				hyDeg: Double,
+				tpDeg: Double,
+				thLDeg: Double,
+				thRDeg: Double,
+				shLDeg: Double,
+				shRDeg: Double,
+				zWalk: Double,
+				kickLeft: Boolean? = null,
+			) {
+				val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
+				val rH = DoubleArray(9)
+				IkMath.quatToMat3(qH, rH, 0)
 				val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
-				val rTh = rotXMat(thDeg * DEG_TO_RAD)
-				val rSh = rotXMat(shDeg * DEG_TO_RAD)
-				val pHipX = lTiB * rSh[1] + lThB * rTh[1]
-				val pHipY = yFloorB + hAnkB + lTiB * rSh[4] + lThB * rTh[4]
-				val pHipZ = lTiB * rSh[7] + lThB * rTh[7]
-				val pNeckX = pHipX + lSpineB * rTor[1]
-				val pNeckY = pHipY + lSpineB * rTor[4]
-				val pNeckZ = pHipZ + lSpineB * rTor[7]
-				return doubleArrayOf(pNeckX, pNeckY + lNeckB, pNeckZ - lHeadB)
+				val rThL = rotXMat(thLDeg * DEG_TO_RAD)
+				val rThR = rotXMat(thRDeg * DEG_TO_RAD)
+				val rShL = rotXMat(shLDeg * DEG_TO_RAD)
+				val rShR = rotXMat(shRDeg * DEG_TO_RAD)
+				val armPitchDeg = -0.7 * max(tpDeg, max(abs(thLDeg), abs(thRDeg)))
+				val rArm = rotXMat(armPitchDeg * DEG_TO_RAD)
+
+				val pHipX: Double
+				val pHipY: Double
+				val pHipZ: Double
+				val pKnLx: Double
+				val pKnLy: Double
+				val pKnLz: Double
+				val pKnRx: Double
+				val pKnRy: Double
+				val pKnRz: Double
+				val pHsLx: Double
+				val pHsLy: Double
+				val pHsLz: Double
+				val pHsRx: Double
+				val pHsRy: Double
+				val pHsRz: Double
+
+				if (kickLeft != null) {
+					// Stance leg stays planted at standY while kicking leg swings backward about hip socket
+					pHipX = 0.0
+					pHipY = yFloorB + hAnkB + lTiB + lThB
+					pHipZ = 0.0
+					pHsLx = -0.5 * wHipB
+					pHsLy = pHipY
+					pHsLz = 0.0
+					pHsRx = +0.5 * wHipB
+					pHsRy = pHipY
+					pHsRz = 0.0
+					pKnLx = pHsLx - lThB * rThL[1]
+					pKnLy = pHsLy - lThB * rThL[4]
+					pKnLz = pHsLz - lThB * rThL[7]
+					pKnRx = pHsRx - lThB * rThR[1]
+					pKnRy = pHsRy - lThB * rThR[4]
+					pKnRz = pHsRz - lThB * rThR[7]
+				} else {
+					pHipX = lTiB * rShL[1] + lThB * rThL[1]
+					pHipY = yFloorB + hAnkB + lTiB * rShL[4] + lThB * rThL[4]
+					pHipZ = zWalk + lTiB * rShL[7] + lThB * rThL[7]
+					pHsLx = pHipX - 0.5 * wHipB * rTor[0]
+					pHsLy = pHipY - 0.5 * wHipB * rTor[3]
+					pHsLz = pHipZ - 0.5 * wHipB * rTor[6]
+					pHsRx = pHipX + 0.5 * wHipB * rTor[0]
+					pHsRy = pHipY + 0.5 * wHipB * rTor[3]
+					pHsRz = pHipZ + 0.5 * wHipB * rTor[6]
+					pKnLx = pHsLx - lThB * rThL[1]
+					pKnLy = pHsLy - lThB * rThL[4]
+					pKnLz = pHsLz - lThB * rThL[7]
+					pKnRx = pHsRx - lThB * rThR[1]
+					pKnRy = pHsRy - lThB * rThR[4]
+					pKnRz = pHsRz - lThB * rThR[7]
+				}
+
+				val pWaBotX = pHipX + lHipB * rTor[1]
+				val pWaBotY = pHipY + lHipB * rTor[4]
+				val pWaBotZ = pHipZ + lHipB * rTor[7]
+				val pChBotX = pWaBotX + lWaB * rTor[1]
+				val pChBotY = pWaBotY + lWaB * rTor[4]
+				val pChBotZ = pWaBotZ + lWaB * rTor[7]
+				val pNeckX = pChBotX + lChB * rTor[1]
+				val pNeckY = pChBotY + lChB * rTor[4]
+				val pNeckZ = pChBotZ + lChB * rTor[7]
+				val pShLx = pNeckX - 0.5 * shWB * rTor[0] - shDB * rTor[1]
+				val pShLy = pNeckY - 0.5 * shWB * rTor[3] - shDB * rTor[4]
+				val pShLz = pNeckZ - 0.5 * shWB * rTor[6] - shDB * rTor[7]
+				val pShRx = pNeckX + 0.5 * shWB * rTor[0] - shDB * rTor[1]
+				val pShRy = pNeckY + 0.5 * shWB * rTor[3] - shDB * rTor[4]
+				val pShRz = pNeckZ + 0.5 * shWB * rTor[6] - shDB * rTor[7]
+
+				val rSegs = arrayOf(rTor, rTor, rTor, rThL, rThR, rShL, rShR, rArm, rArm)
+				val anchorsX = doubleArrayOf(pHipX, pWaBotX, pChBotX, pHsLx, pHsRx, pKnLx, pKnRx, pShLx, pShRx)
+				val anchorsY = doubleArrayOf(pHipY, pWaBotY, pChBotY, pHsLy, pHsRy, pKnLy, pKnRy, pShLy, pShRy)
+				val anchorsZ = doubleArrayOf(pHipZ, pWaBotZ, pChBotZ, pHsLz, pHsRz, pKnLz, pKnRz, pShLz, pShRz)
+
+				val qBase = idx * 36
+				for (k in 0 until 9) {
+					val rRaw = mul3(driftMat[k], mul3(rSegs[k], rmTrueT[k]))
+					val qk = microSwayQuat(IkMath.mat3ToQuat(rRaw), t, k)
+					qRaw[qBase + k * 4 + 0] = qk.x
+					qRaw[qBase + k * 4 + 1] = qk.y
+					qRaw[qBase + k * 4 + 2] = qk.z
+					qRaw[qBase + k * 4 + 3] = qk.w
+
+					val sr = strapRel[k]
+					val off = mul3Vec(rSegs[k], sr[0], sr[1], sr[2])
+					pTrk[k][idx * 3 + 0] = anchorsX[k] + off[0]
+					pTrk[k][idx * 3 + 1] = anchorsY[k] + off[1]
+					pTrk[k][idx * 3 + 2] = anchorsZ[k] + off[2]
+				}
+
+				tSec[idx] = t
+				val phH = 2.0 * PI * 0.17 * t + 0.37
+				val pBase = idx * 3
+				hmdPos[pBase + 0] = (pNeckX + lNeckB * rH[1] - lHeadB * rH[2] + 5.0e-5 * cos(phH)).toFloat()
+				hmdPos[pBase + 1] = (pNeckY + lNeckB * rH[4] - lHeadB * rH[5]).toFloat()
+				hmdPos[pBase + 2] = (pNeckZ + lNeckB * rH[7] - lHeadB * rH[8] + 5.0e-5 * sin(phH)).toFloat()
+				val qHLive = microSwayQuat(qH, t, 11)
+				val rBase = idx * 4
+				hmdRot[rBase + 0] = qHLive.x
+				hmdRot[rBase + 1] = qHLive.y
+				hmdRot[rBase + 2] = qHLive.z
+				hmdRot[rBase + 3] = qHLive.w
+				idx++
+				t += dt
 			}
 
-			// Upright stand -> walking -> optional non-squat opposing kick -> 30 cm deep squat -> bow -> upright stand
-			appendPhase(2.5) { _ ->
-				Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+			// Upright stand -> walking -> optional non-squat opposing kick -> 30 cm deep squats -> bows -> upright stand
+			for (i in 0 until (2.5 / dt).toInt()) {
+				writeBatchFrame(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 			}
-			appendPhase(6.0) { tl ->
-				val zWalk = -0.35 * sin(1.6 * tl)
-				val stride = 12.0 * sin(5.0 * tl)
-				Triple(doubleArrayOf(0.0, standY + 0.01 * sin(8.0 * tl), -lHeadB + zWalk), 0.0, Triple(0.0, stride, -0.5 * stride))
+			val nWalk = (6.0 / dt).toInt()
+			for (i in 0 until nWalk) {
+				val tl = i * dt
+				val env = smoothEnv(tl, 6.0, 0.4)
+				val zWalk = -0.35 * env * sin(1.6 * tl)
+				val stride = 12.0 * env * sin(5.0 * tl)
+				writeBatchFrame(0.0, 0.0, stride, stride, -0.5 * stride, -0.5 * stride, zWalk)
 			}
 			if (includeOpposingKickForBoutFallback) {
 				// L5.7 [PhysicsFirst]: physically consistent alternating single-leg standing backward kicks
 				// (stance leg stays planted at standY while kicking leg lifts with knee flexion + swing accel,
-				// keeping hmdY at standY so the kick is rejected as a squat while both thighs still see -60 deg).
+				// keeping hmdY at standY so the kick is rejected as a squat while both thighs still see -48 deg).
 				fun appendSingleLegKick(durS: Double, kickLeft: Boolean) {
 					val nSteps = (durS / dt).toInt()
-					val thSlot = if (kickLeft) 3 else 4
-					val shSlot = if (kickLeft) 5 else 6
 					for (i in 0 until nSteps) {
-						val s = sin(PI * ((i * dt) / durS))
-						val qH = eulerDegYzx(0.0, 0.0, 0.0)
-						val qBase = idx * 36
-						for (k in 0 until 9) {
-							val segPitchRad = when (k) {
-								thSlot -> (-48.0 * s * DEG_TO_RAD)
-								shSlot -> (-68.0 * s * DEG_TO_RAD)
-								else -> 0.0
-							}
-							val rRaw = mul3(driftMat[k], mul3(rotXMat(segPitchRad), rmTrueT[k]))
-							val qk = IkMath.mat3ToQuat(rRaw)
-							qRaw[qBase + k * 4 + 0] = qk.x
-							qRaw[qBase + k * 4 + 1] = qk.y
-							qRaw[qBase + k * 4 + 2] = qk.z
-							qRaw[qBase + k * 4 + 3] = qk.w
+						val s = 0.5 * (1.0 - cos(2.0 * PI * (i * dt) / durS))
+						if (kickLeft) {
+							writeBatchFrame(0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0, 0.0, kickLeft = true)
+						} else {
+							writeBatchFrame(0.0, 0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0, kickLeft = false)
 						}
-						tSec[idx] = t
-						val pBase = idx * 3
-						hmdPos[pBase + 0] = 0f
-						hmdPos[pBase + 1] = standY.toFloat()
-						hmdPos[pBase + 2] = (-lHeadB).toFloat()
-						val rBase = idx * 4
-						hmdRot[rBase + 0] = qH.x
-						hmdRot[rBase + 1] = qH.y
-						hmdRot[rBase + 2] = qH.z
-						hmdRot[rBase + 3] = qH.w
-						idx++
-						t += dt
 					}
 				}
 				appendSingleLegKick(1.5, kickLeft = true)
 				appendSingleLegKick(1.5, kickLeft = false)
-				appendPhase(0.5) { _ ->
-					Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+				for (i in 0 until (0.5 / dt).toInt()) {
+					writeBatchFrame(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 				}
 			}
-			appendPhase(4.0) { tl ->
-				val s = sin(PI * (tl / 4.0))
+			for (i in 0 until (4.0 / dt).toInt()) {
+				val s = 0.5 * (1.0 - cos(2.0 * PI * (i * dt) / 2.0))
 				val tp = 35.0 * s
 				val th = 55.0 * s
 				val sh = -0.5 * th
-				Triple(fkBatchHmd(tp, th, sh), 0.0, Triple(tp, th, sh))
+				writeBatchFrame(0.0, tp, th, th, sh, sh, 0.0)
 			}
-			appendPhase(4.0) { tl ->
-				val s = sin(PI * (tl / 4.0))
+			for (i in 0 until (4.0 / dt).toInt()) {
+				val s = 0.5 * (1.0 - cos(2.0 * PI * (i * dt) / 2.0))
 				val tp = 50.0 * s
 				val th = 8.0 * s
 				val sh = -4.0 * s
-				Triple(fkBatchHmd(tp, th, sh), 0.0, Triple(tp, th, sh))
+				writeBatchFrame(0.0, tp, th, th, sh, sh, 0.0)
 			}
-			appendPhase(1.5) { _ ->
-				Triple(fkBatchHmd(0.0, 0.0, 0.0), 0.0, Triple(0.0, 0.0, 0.0))
+			for (i in 0 until (1.5 / dt).toInt()) {
+				writeBatchFrame(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+			}
+
+			val invDt2 = 1.0 / (dt * dt)
+			for (i in 0 until idx) {
+				val ii = i.coerceIn(1, idx - 2)
+				val ti = tSec[i]
+				val aBase = i * 27
+				for (k in 0 until 9) {
+					val pk = pTrk[k]
+					val axW = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2
+					val ayW = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2
+					val azW = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2
+					val aDr = mul3Vec(driftMat[k], axW, ayW, azW)
+					val phA = 2.0 * PI * 0.23 * ti + k * 1.47
+					aRaw[aBase + k * 3 + 0] = (aDr[0] + 6.0e-5 * cos(phA)).toFloat()
+					aRaw[aBase + k * 3 + 1] = aDr[1].toFloat()
+					aRaw[aBase + k * 3 + 2] = (aDr[2] + 6.0e-5 * sin(phA)).toFloat()
+				}
 			}
 
 			return batchMount(
@@ -1076,11 +1186,14 @@ class FloorRobustnessTest {
 		// 2. Live ContinuousMountingCalibrator (tickFromSkeleton -> stopAndApply) at -50 / 0 / +50 cm
 		val lHeadLive = STAND_165_OFFSETS[SkeletonConfigOffsets.HEAD]!!.toDouble()
 		val lNeckLive = STAND_165_OFFSETS[SkeletonConfigOffsets.NECK]!!.toDouble()
-		val lSpineLive =
-			STAND_165_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble() +
-				STAND_165_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble() +
-				STAND_165_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
-				STAND_165_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lHipLive = STAND_165_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
+		val lWaLive = STAND_165_OFFSETS[SkeletonConfigOffsets.WAIST]!!.toDouble()
+		val lChLive = STAND_165_OFFSETS[SkeletonConfigOffsets.CHEST]!!.toDouble() +
+			STAND_165_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble()
+		val lSpineLive = lHipLive + lWaLive + lChLive
+		val wHipLive = STAND_165_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+		val shWLive = STAND_165_OFFSETS[SkeletonConfigOffsets.SHOULDERS_WIDTH]!!.toDouble()
+		val shDLive = 0.08
 		val lThLive = STAND_165_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
 		val lLlegLive = STAND_165_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
 		val hAnkLive = 0.125 * lLlegLive
@@ -1094,55 +1207,130 @@ class FloorRobustnessTest {
 				val (head, imus) = pair
 				val cal = ContinuousMountingCalibrator()
 				cal.start(0L)
-				var t = 0.0
+				val nSettle = (1.0 / dt).toInt()
+				val nStand = (2.5 / dt).toInt()
+				val nSquats = (6.0 / dt).toInt()
+				val nEnd = (1.0 / dt).toInt()
+				val nLive = nSettle + nStand + nSquats + nEnd
+				val tLive = DoubleArray(nLive) { it * dt }
+				val hmdPosLive = Array(nLive) { Vector3.NULL }
+				val qHLiveArr = Array(nLive) { Quaternion.IDENTITY }
+				val rSegLive = Array(nLive) { Array(9) { rotXMat(0.0) } }
+				val pTrkLive = Array(9) { DoubleArray(nLive * 3) }
 				val rH = DoubleArray(9)
 
-				fun feedLivePhase(durS: Double, fn: (tLocal: Double) -> Triple<Double, Double, Pair<Double, Double>>) {
-					val nSteps = (durS / dt).toInt()
-					for (i in 0 until nSteps) {
-						val (hyDeg, _, pitches) = fn(i * dt)
-						val (tpDeg, thDeg) = pitches
-						val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
-						IkMath.quatToMat3(qH, rH, 0)
-						val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
-						val rTh = rotXMat(thDeg * DEG_TO_RAD)
-						val rSh = rotXMat(-0.5 * thDeg * DEG_TO_RAD)
-						val pHipX = lTiLive * rSh[1] + lThLive * rTh[1]
-						val pHipY = yFloorLive + hAnkLive + lTiLive * rSh[4] + lThLive * rTh[4]
-						val pHipZ = lTiLive * rSh[7] + lThLive * rTh[7]
-						val pNeckX = pHipX + lSpineLive * rTor[1]
-						val pNeckY = pHipY + lSpineLive * rTor[4]
-						val pNeckZ = pHipZ + lSpineLive * rTor[7]
-						val pHmdX = pNeckX + lNeckLive * rH[1] - lHeadLive * rH[2]
-						val pHmdY = pNeckY + lNeckLive * rH[4] - lHeadLive * rH[5]
-						val pHmdZ = pNeckZ + lNeckLive * rH[7] - lHeadLive * rH[8]
-						head.position = Vector3(pHmdX.toFloat(), pHmdY.toFloat(), pHmdZ.toFloat())
-						head.setRotation(qH)
-						for (k in 0 until 9) {
-							val rSeg = when {
-								k in 0..2 -> rTor
-								k == 3 || k == 4 -> rTh
-								k == 5 || k == 6 -> rSh
-								else -> rotXMat(-0.7 * tpDeg * DEG_TO_RAD)
-							}
-							val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
-							imus[k].setRotation(IkMath.mat3ToQuat(rRaw))
-							imus[k].setAcceleration(Vector3.NULL)
-						}
-						skel.stampSyntheticPackets((t * 1e9).toLong())
-						cal.tickFromSkeleton(skel, (t * 1e9).toLong())
-						t += dt
+				for (i in 0 until nLive) {
+					val hyDeg: Double
+					val tpDeg: Double
+					val thDeg: Double
+					if (i < nSettle) {
+						hyDeg = 20.0
+						tpDeg = 0.0
+						thDeg = 0.0
+					} else if (i < nSettle + nStand) {
+						val tl = (i - nSettle) * dt
+						hyDeg = 20.0 * (1.0 - smoothRamp(tl, 0.25))
+						tpDeg = 0.0
+						thDeg = 0.0
+					} else if (i < nSettle + nStand + nSquats) {
+						val tl = (i - nSettle - nStand) * dt
+						val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
+						hyDeg = -25.0 * smoothRamp(tl, 0.25)
+						tpDeg = 45.0 * s
+						thDeg = 55.0 * s
+					} else {
+						val tl = (i - nSettle - nStand - nSquats) * dt
+						hyDeg = -25.0 * (1.0 - smoothRamp(tl, 0.25))
+						tpDeg = 0.0
+						thDeg = 0.0
+					}
+					val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
+					qHLiveArr[i] = qH
+					IkMath.quatToMat3(qH, rH, 0)
+					val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
+					val rTh = rotXMat(thDeg * DEG_TO_RAD)
+					val rSh = rotXMat(-0.5 * thDeg * DEG_TO_RAD)
+					val rArm = rotXMat(-0.7 * tpDeg * DEG_TO_RAD)
+					val pHipX = lTiLive * rSh[1] + lThLive * rTh[1]
+					val pHipY = yFloorLive + hAnkLive + lTiLive * rSh[4] + lThLive * rTh[4]
+					val pHipZ = lTiLive * rSh[7] + lThLive * rTh[7]
+					val pHsLx = pHipX - 0.5 * wHipLive * rTor[0]
+					val pHsLy = pHipY - 0.5 * wHipLive * rTor[3]
+					val pHsLz = pHipZ - 0.5 * wHipLive * rTor[6]
+					val pHsRx = pHipX + 0.5 * wHipLive * rTor[0]
+					val pHsRy = pHipY + 0.5 * wHipLive * rTor[3]
+					val pHsRz = pHipZ + 0.5 * wHipLive * rTor[6]
+					val pKnLx = pHsLx - lThLive * rTh[1]
+					val pKnLy = pHsLy - lThLive * rTh[4]
+					val pKnLz = pHsLz - lThLive * rTh[7]
+					val pKnRx = pHsRx - lThLive * rTh[1]
+					val pKnRy = pHsRy - lThLive * rTh[4]
+					val pKnRz = pHsRz - lThLive * rTh[7]
+					val pWaBotX = pHipX + lHipLive * rTor[1]
+					val pWaBotY = pHipY + lHipLive * rTor[4]
+					val pWaBotZ = pHipZ + lHipLive * rTor[7]
+					val pChBotX = pWaBotX + lWaLive * rTor[1]
+					val pChBotY = pWaBotY + lWaLive * rTor[4]
+					val pChBotZ = pWaBotZ + lWaLive * rTor[7]
+					val pNeckX = pChBotX + lChLive * rTor[1]
+					val pNeckY = pChBotY + lChLive * rTor[4]
+					val pNeckZ = pChBotZ + lChLive * rTor[7]
+					val pShLx = pNeckX - 0.5 * shWLive * rTor[0] - shDLive * rTor[1]
+					val pShLy = pNeckY - 0.5 * shWLive * rTor[3] - shDLive * rTor[4]
+					val pShLz = pNeckZ - 0.5 * shWLive * rTor[6] - shDLive * rTor[7]
+					val pShRx = pNeckX + 0.5 * shWLive * rTor[0] - shDLive * rTor[1]
+					val pShRy = pNeckY + 0.5 * shWLive * rTor[3] - shDLive * rTor[4]
+					val pShRz = pNeckZ + 0.5 * shWLive * rTor[6] - shDLive * rTor[7]
+
+					val phH = 2.0 * PI * 0.17 * tLive[i] + 0.37
+					hmdPosLive[i] = Vector3(
+						(pNeckX + lNeckLive * rH[1] - lHeadLive * rH[2] + 5.0e-5 * cos(phH)).toFloat(),
+						(pNeckY + lNeckLive * rH[4] - lHeadLive * rH[5]).toFloat(),
+						(pNeckZ + lNeckLive * rH[7] - lHeadLive * rH[8] + 5.0e-5 * sin(phH)).toFloat(),
+					)
+					val segs = arrayOf(rTor, rTor, rTor, rTh, rTh, rSh, rSh, rArm, rArm)
+					val axL = doubleArrayOf(pHipX, pWaBotX, pChBotX, pHsLx, pHsRx, pKnLx, pKnRx, pShLx, pShRx)
+					val ayL = doubleArrayOf(pHipY, pWaBotY, pChBotY, pHsLy, pHsRy, pKnLy, pKnRy, pShLy, pShRy)
+					val azL = doubleArrayOf(pHipZ, pWaBotZ, pChBotZ, pHsLz, pHsRz, pKnLz, pKnRz, pShLz, pShRz)
+					rSegLive[i] = segs
+					for (k in 0 until 9) {
+						val sr = strapRel[k]
+						val off = mul3Vec(segs[k], sr[0], sr[1], sr[2])
+						pTrkLive[k][i * 3 + 0] = axL[k] + off[0]
+						pTrkLive[k][i * 3 + 1] = ayL[k] + off[1]
+						pTrkLive[k][i * 3 + 2] = azL[k] + off[2]
 					}
 				}
 
-				feedLivePhase(1.0) { _ -> Triple(20.0, standY, 0.0 to 0.0) }
-				feedLivePhase(2.5) { _ -> Triple(0.0, standY, 0.0 to 0.0) }
-				assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state, "Live calibrator must lock stand at floorOffset=$floorOffsetM")
-				feedLivePhase(4.0) { tl ->
-					val s = sin(PI * (tl / 4.0))
-					Triple(-25.0, standY - 0.30 * s, (45.0 * s) to (55.0 * s))
+				val invDt2 = 1.0 / (dt * dt)
+				for (i in 0 until nLive) {
+					val ii = i.coerceIn(1, nLive - 2)
+					val ti = tLive[i]
+					head.position = hmdPosLive[i]
+					head.setRotation(microSwayQuat(qHLiveArr[i], ti, 11))
+					for (k in 0 until 9) {
+						val rRaw = mul3(driftMat[k], mul3(rSegLive[i][k], rmTrueT[k]))
+						val qRawK = microSwayQuat(IkMath.mat3ToQuat(rRaw), ti, k)
+						imus[k].setRotation(qRawK)
+						val pk = pTrkLive[k]
+						val axW = (pk[(ii + 1) * 3 + 0] - 2.0 * pk[ii * 3 + 0] + pk[(ii - 1) * 3 + 0]) * invDt2
+						val ayW = (pk[(ii + 1) * 3 + 1] - 2.0 * pk[ii * 3 + 1] + pk[(ii - 1) * 3 + 1]) * invDt2
+						val azW = (pk[(ii + 1) * 3 + 2] - 2.0 * pk[ii * 3 + 2] + pk[(ii - 1) * 3 + 2]) * invDt2
+						val aDr = mul3Vec(driftMat[k], axW, ayW, azW)
+						val phA = 2.0 * PI * 0.23 * ti + k * 1.47
+						val aWorldRaw = Vector3(
+							(aDr[0] + 6.0e-5 * cos(phA)).toFloat(),
+							aDr[1].toFloat(),
+							(aDr[2] + 6.0e-5 * sin(phA)).toFloat(),
+						)
+						imus[k].setAcceleration(qRawK.inv().sandwich(aWorldRaw))
+					}
+					skel.stampSyntheticPackets((ti * 1e9).toLong())
+					cal.tickFromSkeleton(skel, (ti * 1e9).toLong())
+					if (i == nSettle + nStand - 1) {
+						assertEquals(ContinuousMountingCalibrator.State.CAPTURING, cal.state, "Live calibrator must lock stand at floorOffset=$floorOffsetM")
+					}
 				}
-				feedLivePhase(1.0) { _ -> Triple(0.0, standY, 0.0 to 0.0) }
 
 				val out = cal.stopAndApply(skel)
 				assertTrue(out.valid, "Live stopAndApply must succeed at floorOffset=$floorOffsetM")

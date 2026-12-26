@@ -213,6 +213,165 @@ class Wave2FeetAndTimingProtocolTest : Wave2ProtocolTestBase() {
 	}
 
 	@Test
+	fun pillar3_applyOutcomeToSkeleton_unlocksServerGuardsAndTracksFootMounting(@TempDir tmpDir: Path) {
+		val head = makeHmd(140).apply { setRotation(Quaternion.IDENTITY) }
+		val coreImus = CORE_6T_POSITIONS.mapIndexed { idx, pos ->
+			makePhysicalImu(id = 141 + idx, pos = pos, imuType = IMUType.BNO085).apply {
+				setRotation(Quaternion.IDENTITY)
+			}
+		}
+		val leftFoot = makePhysicalImu(
+			id = 147,
+			pos = TrackerPosition.LEFT_FOOT,
+			imuType = IMUType.BNO085,
+			needResetInit = true,
+		).apply { setRotation(Quaternion.IDENTITY) }
+		val rightFoot = makePhysicalImu(
+			id = 148,
+			pos = TrackerPosition.RIGHT_FOOT,
+			imuType = IMUType.BNO085,
+			needResetInit = true,
+		).apply { setRotation(Quaternion.IDENTITY) }
+		val opticalFoot = makeOptical6Dof(
+			id = 149,
+			pos = TrackerPosition.LEFT_FOOT,
+			name = "vive_left_foot_guard_test",
+			allowReset = true,
+			allowMounting = true,
+			needResetInit = true,
+		).apply { setRotation(Quaternion.IDENTITY) }
+
+		fun makeOutcome(confidentSlots: IntArray): ContinuousMountingCalibrator.SolveOutcome {
+			val conf = BooleanArray(ContinuousMountingCalibrator.MAX_SLOTS) { it in confidentSlots }
+			return ContinuousMountingCalibrator.SolveOutcome(
+				valid = true,
+				standLocked = true,
+				qRawStand = Array(ContinuousMountingCalibrator.MAX_SLOTS) { Quaternion.IDENTITY },
+				hmdYawStandRad = 0.0,
+				phiRad = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS),
+				peakTiltDeg = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS) { 50.0 },
+				planarity = DoubleArray(ContinuousMountingCalibrator.MAX_SLOTS) { 30.0 },
+				confident = conf,
+				connected = conf.copyOf(),
+				walkFwdSamples = 0,
+				result = ContinuousMountingCalibrator.MountingResult(
+					confidentSlots.size,
+					confidentSlots.size,
+					emptyList(),
+					"ok",
+				),
+			)
+		}
+
+		fun resetServerGuardFlags(server: VRServer) {
+			server.serverGuards.canDoYawReset = false
+			server.serverGuards.canDoMounting = false
+			server.trackingChecklistManager.resetMountingCompleted = false
+			server.trackingChecklistManager.feetResetMountingCompleted = false
+		}
+
+		val cm = ConfigManager(tmpDir.resolve("vrconfig_server_guards_test.yml").toString()).apply {
+			loadConfig()
+			vrConfig.vrcOSC.enabled = false
+			vrConfig.vmc.enabled = false
+			vrConfig.oscRouter.enabled = false
+		}
+		val server = VRServer(configManager = cm)
+		try {
+			val skel = server.humanPoseManager.skeleton
+			assertNotNull(skel.humanPoseManager.server, "Test skeleton must be backed by VRServer")
+
+			// 1. mounted == 0 early return must NOT unlock ServerGuards or checklist flags
+			skel.setTrackersFromList(listOf(head) + coreImus)
+			resetServerGuardFlags(server)
+			assertEquals(
+				0,
+				ContinuousMountingCalibrator.applyOutcomeToSkeleton(makeOutcome(intArrayOf()), skel),
+			)
+			assertFalse(server.serverGuards.canDoYawReset, "mounted == 0 must NOT unlock canDoYawReset")
+			assertFalse(server.serverGuards.canDoMounting, "mounted == 0 must NOT unlock canDoMounting")
+			assertFalse(server.trackingChecklistManager.resetMountingCompleted)
+			assertFalse(server.trackingChecklistManager.feetResetMountingCompleted)
+
+			// 2. Body IMUs only (no feet): unlocks ServerGuards & resetMountingCompleted, leaves feetResetMountingCompleted false
+			resetServerGuardFlags(server)
+			assertEquals(
+				6,
+				ContinuousMountingCalibrator.applyOutcomeToSkeleton(
+					makeOutcome(intArrayOf(0, 2, 3, 4, 5, 6)),
+					skel,
+				),
+			)
+			assertTrue(server.serverGuards.canDoYawReset, "Body Auto-Mount must unlock canDoYawReset")
+			assertTrue(server.serverGuards.canDoMounting, "Body Auto-Mount must unlock canDoMounting")
+			assertTrue(server.trackingChecklistManager.resetMountingCompleted)
+			assertFalse(
+				server.trackingChecklistManager.feetResetMountingCompleted,
+				"Body-only Auto-Mount must leave feetResetMountingCompleted = false",
+			)
+
+			// 3. Body IMUs + external 6-DoF optical foot: optical foot is never mounted -> feetResetMountingCompleted stays false
+			skel.setTrackersFromList(listOf(head) + coreImus + listOf(opticalFoot))
+			resetServerGuardFlags(server)
+			assertEquals(
+				6,
+				ContinuousMountingCalibrator.applyOutcomeToSkeleton(
+					makeOutcome(intArrayOf(0, 2, 3, 4, 5, 6, 9)),
+					skel,
+				),
+			)
+			assertTrue(server.serverGuards.canDoYawReset)
+			assertTrue(server.serverGuards.canDoMounting)
+			assertTrue(server.trackingChecklistManager.resetMountingCompleted)
+			assertFalse(
+				server.trackingChecklistManager.feetResetMountingCompleted,
+				"External 6-DoF optical foot must NOT set feetResetMountingCompleted",
+			)
+
+			// 4. 8T (6 core IMUs + 2 live physical foot IMUs solved & mounted): unlocks ServerGuards + both checklist flags
+			skel.setTrackersFromList(listOf(head) + coreImus + listOf(leftFoot, rightFoot))
+			resetServerGuardFlags(server)
+			assertEquals(
+				8,
+				ContinuousMountingCalibrator.applyOutcomeToSkeleton(
+					makeOutcome(intArrayOf(0, 2, 3, 4, 5, 6, 9, 10)),
+					skel,
+				),
+			)
+			assertTrue(server.serverGuards.canDoYawReset, "8T Auto-Mount must unlock canDoYawReset")
+			assertTrue(server.serverGuards.canDoMounting, "8T Auto-Mount must unlock canDoMounting")
+			assertTrue(server.trackingChecklistManager.resetMountingCompleted)
+			assertTrue(
+				server.trackingChecklistManager.feetResetMountingCompleted,
+				"8T Auto-Mount with mounted physical foot IMUs must set feetResetMountingCompleted = true",
+			)
+		} finally {
+			server.humanPoseManager.skeleton.ikHeadingManager.shutdown()
+			try {
+				val sgTimerF = server.serverGuards.javaClass.getDeclaredField("timer")
+				sgTimerF.isAccessible = true
+				(sgTimerF.get(server.serverGuards) as? Timer)?.cancel()
+			} catch (_: Exception) {
+			}
+			try {
+				val tcTimerF = server.trackingChecklistManager.javaClass.getDeclaredField("updateTrackingChecklistTimer")
+				tcTimerF.isAccessible = true
+				(tcTimerF.get(server.trackingChecklistManager) as? Timer)?.cancel()
+			} catch (_: Exception) {
+			}
+			try {
+				val timerF = VRServer::class.java.getDeclaredField("timer")
+				timerF.isAccessible = true
+				(timerF.get(server) as? Timer)?.cancel()
+			} catch (_: Exception) {
+			}
+			val instF = VRServer::class.java.getDeclaredField("instance")
+			instF.isAccessible = true
+			instF.set(null, null)
+		}
+	}
+
+	@Test
 	fun pillar3_perSlotStayAligned_8TFeetAdjustedWithSharkExtraYawAndZeroAllocOnCoreSlots(@TempDir tmpDir: Path) {
 		val cm = ConfigManager(tmpDir.resolve("vrconfig_stayaligned_test.yml").toString()).apply {
 			loadConfig()

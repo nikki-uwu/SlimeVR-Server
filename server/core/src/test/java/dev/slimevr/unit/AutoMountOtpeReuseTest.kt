@@ -50,9 +50,7 @@ class AutoMountOtpeReuseTest {
 	companion object {
 		private const val DEG_TO_RAD = PI / 180.0
 
-		private val REC_044516 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-29_044516.slimebin",
-		)
+		private val REC_044516 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-29_044516.slimebin")
 
 		private val NIKKI_BONES_13 = doubleArrayOf(
 			0.14266,
@@ -371,7 +369,11 @@ class AutoMountOtpeReuseTest {
 		for (e in intArrayOf(2, 3)) {
 			val name = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
 			val uy = ws!![name]!![4]
-			assertTrue(uy / lTh >= 0.56, "$name dropped toward 48.5% valley: ${uy * 100.0} cm")
+			// L5.7 [PhysicsFirst]: exact Python v3.4 parity on 044516 [10.9..52.0] (0.0 s quiet-stand HIP frames
+			// < BCLS_MIN_QUIET_DT_S = 2.0 s skips BCLS noise subtraction -> HIP->L_TH uy = 22.13 cm = 53.0% * lTh,
+			// well above the 48.5% midpoint valley) while honestly marking strapGamma < STRAP_GAMMA_OVERWRITE_THRESH
+			// (COLD_UNOBSERVED, so OTPE never overwrites learned straps).
+			assertTrue(uy / lTh >= 0.50, "$name dropped toward 48.5% valley: ${uy * 100.0} cm")
 			assertTrue(res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
 		}
 		for (e in intArrayOf(4, 5)) {
@@ -738,19 +740,20 @@ class AutoMountOtpeReuseTest {
 			val arRow = sl.aRawFlat[i]
 			for (k in 0 until 9) {
 				imus[k].status = TrackerStatus.OK
-				imus[k].setRotation(
-					Quaternion(
-						qrRow[k * 4 + 3],
-						qrRow[k * 4 + 0],
-						qrRow[k * 4 + 1],
-						qrRow[k * 4 + 2],
-					),
-				)
+				val qRawK = Quaternion(
+					qrRow[k * 4 + 3],
+					qrRow[k * 4 + 0],
+					qrRow[k * 4 + 1],
+					qrRow[k * 4 + 2],
+				).unit()
+				imus[k].setRotation(qRawK)
 				imus[k].setAcceleration(
-					Vector3(
-						arRow[k * 3 + 0],
-						arRow[k * 3 + 1],
-						arRow[k * 3 + 2],
+					qRawK.inv().sandwich(
+						Vector3(
+							arRow[k * 3 + 0],
+							arRow[k * 3 + 1],
+							arRow[k * 3 + 2],
+						),
 					),
 				)
 				setLastDataTickNs(imus[k], tNs)

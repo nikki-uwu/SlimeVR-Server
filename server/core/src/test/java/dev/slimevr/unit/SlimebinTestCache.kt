@@ -23,6 +23,56 @@ object SlimebinTestCache {
 	const val HEADER_BYTES = 32L
 	const val REC_BYTES = 776
 	private const val CHUNK_RECORDS = 256
+	private const val WIN_HIGHRATE_FALLBACK = "E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate"
+	private const val LINUX_HIGHRATE_FALLBACK = "/home/nikki/Inverse Kinematic Heading Recovery/sessions_highrate"
+	private const val WIN_USERS_FALLBACK = "E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_users"
+	private const val LINUX_USERS_FALLBACK = "/home/nikki/Inverse Kinematic Heading Recovery/sessions_users"
+	private const val LINUX_SHARK_VIEW_USERS_FALLBACK = "/home/nikki/Inverse Kinematic Heading Recovery/to_delete/kotlin_v34_port/shark_view/sessions_users"
+
+	fun resolveHighrateDir(): File {
+		System.getProperty("shark.sessionsDir")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+			val d = File(raw)
+			if (d.isDirectory) return d
+		}
+		val candidates = ArrayList<File>()
+		var cur: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+		for (depth in 0 until 8) {
+			if (cur == null) break
+			candidates.add(File(cur, "sessions_highrate"))
+			candidates.add(File(cur, "Inverse Kinematic Heading Recovery/sessions_highrate"))
+			cur = cur.parentFile
+		}
+		candidates.add(File(WIN_HIGHRATE_FALLBACK))
+		candidates.add(File(LINUX_HIGHRATE_FALLBACK))
+		return candidates.firstOrNull { it.isDirectory } ?: File(WIN_HIGHRATE_FALLBACK)
+	}
+
+	fun resolveHighrateFile(fileName: String): File = File(resolveHighrateDir(), fileName)
+
+	fun resolveUserFile(relPath: String): File {
+		System.getProperty("shark.userSessionsDir")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+			val f = File(File(raw), relPath)
+			if (f.isFile) return f
+		}
+		val dirs = ArrayList<File>()
+		var cur: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+		for (depth in 0 until 8) {
+			if (cur == null) break
+			dirs.add(File(cur, "sessions_users"))
+			dirs.add(File(cur, "Inverse Kinematic Heading Recovery/sessions_users"))
+			dirs.add(File(cur, "shark_view/sessions_users"))
+			dirs.add(File(cur, "to_delete/kotlin_v34_port/shark_view/sessions_users"))
+			cur = cur.parentFile
+		}
+		dirs.add(File(WIN_USERS_FALLBACK))
+		dirs.add(File(LINUX_USERS_FALLBACK))
+		dirs.add(File(LINUX_SHARK_VIEW_USERS_FALLBACK))
+		for (dir in dirs) {
+			val f = File(dir, relPath)
+			if (f.isFile) return f
+		}
+		return File(File(WIN_USERS_FALLBACK), relPath)
+	}
 
 	class SlimebinSlice(
 		val windowStartS: Double,

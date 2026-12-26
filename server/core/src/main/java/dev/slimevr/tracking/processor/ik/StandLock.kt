@@ -101,7 +101,7 @@ internal class StandLock {
 			// A missing reference must not impersonate a measured identity.
 			if (n > 0) IkMath.mat3ToQuat(IkMath.projectToSo3(sum)) else Quaternion(0f, 0f, 0f, 0f)
 		}
-		b.discardBefore(through + 1)
+		b.discardBefore(from)
 		return UnifiedCalibrationSolver.StandAnchorInput(false, mean, atan2(sine, cosine), y / (through - from + 1))
 	}
 }

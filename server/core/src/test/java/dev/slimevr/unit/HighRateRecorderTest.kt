@@ -790,7 +790,7 @@ class HighRateRecorderTest {
 		val receipt = Tracker::class.java.getDeclaredField("lastDataTickNs").apply { isAccessible = true }
 		receipt.setLong(hip, 5_000_000_000L)
 		assertEquals(50.0, hip.hardPacketAgeMs())
-		for (age in longArrayOf(75, 100, 105)) {
+		for (age in longArrayOf(80, 100, 110)) {
 			val now = hip.lastDataTickNs + age * 1_000_000L
 			receipt.setLong(head, now)
 			assertTrue(b.read(hpm.skeleton, arrayOf(hip), now))
@@ -803,16 +803,21 @@ class HighRateRecorderTest {
 		val b = IkCaptureBuffer(11)
 		val q = FloatArray(44)
 		val a = FloatArray(33)
-		for (step in 0 until 60_000) {
+		for (step in 0 until 75_000) {
 			q[43] = step.toFloat()
 			a[32] = -step.toFloat()
 			val i = b.direct(step * 0.005, step, q, a, dev.slimevr.config.ArmsResetModes.BACK)
 			if (i < 0) continue
 			b.hPos[i * 3] = step.toFloat()
+			b.hAge[i] = (step % 30_000).toShort()
+			b.qAge[i * 11 + 10] = ((step + 1) % 30_000).toShort()
+			b.aAge[i * 11 + 10] = ((step + 2) % 30_000).toShort()
 			b.right.position[i * 3 + 2] = step.toFloat()
+			b.right.age[i] = ((step + 3) % 30_000).toShort()
 			b.left.rotation[i * 4 + 3] = -step.toFloat()
+			b.left.age[i] = ((step + 4) % 30_000).toShort()
 		}
-		assertEquals(15_000, b.count)
+		assertEquals(18_750, b.count)
 		for (i in 0 until b.count) {
 			val source = i * 4
 			assertEquals(source * 0.005, b.t[i])
@@ -820,8 +825,13 @@ class HighRateRecorderTest {
 			assertEquals(source.toFloat(), b.q[i * 44 + 43])
 			assertEquals(-source.toFloat(), b.a[i * 33 + 32])
 			assertEquals(source.toFloat(), b.hPos[i * 3])
+			assertEquals((source % 30_000).toShort(), b.hAge[i])
+			assertEquals(((source + 1) % 30_000).toShort(), b.qAge[i * 11 + 10])
+			assertEquals(((source + 2) % 30_000).toShort(), b.aAge[i * 11 + 10])
 			assertEquals(source.toFloat(), b.right.position[i * 3 + 2])
+			assertEquals(((source + 3) % 30_000).toShort(), b.right.age[i])
 			assertEquals(-source.toFloat(), b.left.rotation[i * 4 + 3])
+			assertEquals(((source + 4) % 30_000).toShort(), b.left.age[i])
 		}
 	}
 

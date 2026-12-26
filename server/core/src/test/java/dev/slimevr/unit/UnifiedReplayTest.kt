@@ -17,7 +17,6 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -70,9 +69,7 @@ class UnifiedReplayTest {
 
 	@Test
 	fun testEndToEndUnifiedReplayOnReal105837Session() {
-		val slimebin = File(
-			"E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\sessions_highrate\\rec_2026-11-23_105837.slimebin",
-		)
+		val slimebin = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_105837.slimebin")
 		org.junit.jupiter.api.Assumptions.assumeTrue(slimebin.exists(), "Local recording not present: ${slimebin.path}")
 
 		val offsets = mapOf(

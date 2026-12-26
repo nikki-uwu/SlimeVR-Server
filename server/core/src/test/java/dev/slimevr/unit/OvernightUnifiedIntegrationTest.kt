@@ -23,6 +23,7 @@ import io.github.axisangles.ktmath.Vector3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -152,6 +153,8 @@ class OvernightUnifiedIntegrationTest {
 			val qH: Array<Quaternion>,
 			val pLh: Array<Vector3>,
 			val pRh: Array<Vector3>,
+			val qLh: Array<Quaternion>,
+			val qRh: Array<Quaternion>,
 			val qRaw: Array<Array<Quaternion>>,
 			val aLocal: Array<Array<Vector3>>,
 		)
@@ -184,6 +187,8 @@ class OvernightUnifiedIntegrationTest {
 			val qH = Array(n) { Quaternion.IDENTITY }
 			val pLh = Array(n) { Vector3.NULL }
 			val pRh = Array(n) { Vector3.NULL }
+			val qLh = Array(n) { Quaternion.IDENTITY }
+			val qRh = Array(n) { Quaternion.IDENTITY }
 			val qBone = Array(n) { Array(9) { Quaternion.IDENTITY } }
 			val pImu = Array(n) { Array(9) { Vector3.NULL } }
 
@@ -197,15 +202,34 @@ class OvernightUnifiedIntegrationTest {
 				val isTurnWalk = turning && t >= 15.0
 				val activeT = max(0.0, t - 6.0)
 				val walkT = max(0.0, t - 15.0)
+				// L5.7 [B1]: gentle continuous physiological breathing/postural micro-sway (~0.03-0.06 deg,
+				// < 0.4 mm, < 0.2 deg/s) keeps 0..6 s standing physically live without triggering
+				// CalibV34Precond bit-identical ZOH/freeze rejection.
+				val swayHipP = 0.04 * sin(2.0 * PI * 0.29 * t) + 0.02 * cos(2.0 * PI * 0.71 * t)
+				val swayHipR = 0.03 * cos(2.0 * PI * 0.37 * t) + 0.015 * sin(2.0 * PI * 0.67 * t)
+				val swayWaP = 0.05 * sin(2.0 * PI * 0.31 * t + 0.4) + 0.02 * cos(2.0 * PI * 0.73 * t)
+				val swayWaR = 0.03 * cos(2.0 * PI * 0.41 * t + 0.2)
+				val swayChP = 0.06 * sin(2.0 * PI * 0.27 * t + 0.9) + 0.02 * cos(2.0 * PI * 0.61 * t)
+				val swayChR = 0.04 * cos(2.0 * PI * 0.35 * t + 0.7)
+				val swayHeadY = 0.05 * sin(2.0 * PI * 0.33 * t + 0.5) + 0.02 * cos(2.0 * PI * 0.69 * t)
+				val swayHeadP = 0.04 * cos(2.0 * PI * 0.29 * t + 1.1) + 0.02 * sin(2.0 * PI * 0.63 * t)
+				val swayThL = 0.03 * sin(2.0 * PI * 0.43 * t + 0.3) + 0.015 * cos(2.0 * PI * 0.79 * t)
+				val swayThR = 0.03 * cos(2.0 * PI * 0.47 * t + 0.8) + 0.015 * sin(2.0 * PI * 0.83 * t)
+				val swayShL = 0.025 * sin(2.0 * PI * 0.53 * t + 1.2) + 0.015 * cos(2.0 * PI * 0.89 * t)
+				val swayShR = 0.025 * cos(2.0 * PI * 0.59 * t + 0.6) + 0.015 * sin(2.0 * PI * 0.97 * t)
+				val swayUaL = 0.05 * sin(2.0 * PI * 0.39 * t + 0.4) + 0.02 * cos(2.0 * PI * 0.77 * t)
+				val swayUaR = 0.05 * cos(2.0 * PI * 0.45 * t + 1.0) + 0.02 * sin(2.0 * PI * 0.81 * t)
+				val swayElbL = 0.04 * sin(2.0 * PI * 0.51 * t + 0.2)
+				val swayElbR = 0.04 * cos(2.0 * PI * 0.57 * t + 0.9)
 				val bodyYaw = if (isTurnWalk) {
 					110.0 * sin(0.95 * walkT) + 45.0 * sin(1.75 * walkT)
 				} else {
 					0.0
 				}
-				val walkX = if (isTurnWalk) 0.35 * sin(1.7 * walkT) else 0.0
-				val walkZ = if (isTurnWalk) 0.30 * cos(1.4 * walkT) - 0.30 else 0.0
-				val headYaw = bodyYaw + if (t in 2.5..6.0) 40.0 * sin(2.0 * PI * (t - 2.5) / 3.5) else 0.0
-				val headPitch = if (t in 2.5..6.0) 18.0 * sin(4.0 * PI * (t - 2.5) / 3.5) else 0.0
+				val walkX = (if (isTurnWalk) 0.35 * sin(1.7 * walkT) else 0.0) + 0.0003 * sin(2.0 * PI * 0.23 * t)
+				val walkZ = (if (isTurnWalk) 0.30 * cos(1.4 * walkT) - 0.30 else 0.0) + 0.0003 * cos(2.0 * PI * 0.29 * t)
+				val headYaw = bodyYaw + swayHeadY + if (t in 2.5..6.0) 40.0 * sin(2.0 * PI * (t - 2.5) / 3.5) else 0.0
+				val headPitch = swayHeadP + if (t in 2.5..6.0) 18.0 * sin(4.0 * PI * (t - 2.5) / 3.5) else 0.0
 				val sq = when {
 					isPlantedSquat || (!turning && t >= 6.0) -> 0.5 * (1.0 - cos(2.0 * PI * activeT / 4.5))
 					isTurnWalk -> 0.25 * (0.5 - 0.5 * cos(2.0 * PI * 0.4 * walkT))
@@ -218,36 +242,54 @@ class OvernightUnifiedIntegrationTest {
 				val qWa: Quaternion
 				val qCh: Quaternion
 				if (torso3d && isTurnWalk) {
-					val tw = sin(2.6 * walkT)
-					val rl = sin(2.3 * walkT)
-					qHip = eulerYzxDeg(bodyYaw + 10.0 * tw, -18.0 * sq + 10.0 * sin(3.1 * walkT), 12.0 * rl)
-					qWa = eulerYzxDeg(bodyYaw + 20.0 * tw, -30.0 * sq + 14.0 * sin(2.9 * walkT), 18.0 * rl)
-					qCh = eulerYzxDeg(bodyYaw + 30.0 * tw, -40.0 * sq + 16.0 * sin(2.7 * walkT), 24.0 * rl)
+					val wRamp = (walkT / 0.6).coerceIn(0.0, 1.0)
+					val wEnv = wRamp * wRamp * (3.0 - 2.0 * wRamp)
+					val twHip = sin(2.6 * walkT)
+					val twWa = sin(2.1 * walkT + 0.8)
+					val twCh = cos(2.9 * walkT)
+					val rlHip = sin(2.3 * walkT)
+					val rlWa = cos(1.9 * walkT)
+					val rlCh = sin(2.7 * walkT + 0.6)
+					qHip = eulerYzxDeg(
+						bodyYaw + 10.0 * wEnv * twHip,
+						-18.0 * sq + 12.0 * wEnv * sin(3.1 * walkT) + swayHipP,
+						(1.0 - wEnv) * 2.0 * rollWave + 12.0 * wEnv * rlHip + swayHipR,
+					)
+					qWa = eulerYzxDeg(
+						bodyYaw + 28.0 * wEnv * twWa,
+						-30.0 * sq + 24.0 * wEnv * sin(2.4 * walkT + 0.7) + swayWaP,
+						(1.0 - wEnv) * 3.0 * rollWave + 22.0 * wEnv * rlWa + swayWaR,
+					)
+					qCh = eulerYzxDeg(
+						bodyYaw + 32.0 * wEnv * twWa + 26.0 * wEnv * twCh,
+						-40.0 * sq + 28.0 * wEnv * sin(3.3 * walkT + 1.3) + swayChP,
+						(1.0 - wEnv) * 4.0 * rollWave + 28.0 * wEnv * rlCh + swayChR,
+					)
 				} else {
-					qHip = eulerYzxDeg(bodyYaw, -18.0 * sq, 2.0 * rollWave)
-					qWa = eulerYzxDeg(bodyYaw, -30.0 * sq, 3.0 * rollWave)
-					qCh = eulerYzxDeg(bodyYaw, -40.0 * sq, 4.0 * rollWave)
+					qHip = eulerYzxDeg(bodyYaw, -18.0 * sq + swayHipP, 2.0 * rollWave + swayHipR)
+					qWa = eulerYzxDeg(bodyYaw, -30.0 * sq + swayWaP, 3.0 * rollWave + swayWaR)
+					qCh = eulerYzxDeg(bodyYaw, -40.0 * sq + swayChP, 4.0 * rollWave + swayChR)
 				}
 				val stepL = if (isTurnWalk) 30.0 * max(-0.3, sin(stepPh)) else 0.0
 				val stepR = if (isTurnWalk) 30.0 * max(-0.3, -sin(stepPh)) else 0.0
-				val qThL = eulerYzxDeg(bodyYaw, 55.0 * sq + stepL, 0.0)
-				val qThR = eulerYzxDeg(bodyYaw, 55.0 * sq + stepR, 0.0)
+				val qThL = eulerYzxDeg(bodyYaw, 55.0 * sq + stepL + swayThL, 0.5 * swayThL)
+				val qThR = eulerYzxDeg(bodyYaw, 55.0 * sq + stepR + swayThR, -0.5 * swayThR)
 				val shStepL = if (isTurnWalk) 34.0 * max(0.0, sin(stepPh + 0.5)) else 0.0
 				val shStepR = if (isTurnWalk) 34.0 * max(0.0, -sin(stepPh + 0.5)) else 0.0
-				val qShL = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepL, 0.0)
-				val qShR = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepR, 0.0)
+				val qShL = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepL + swayShL, 0.5 * swayShL)
+				val qShR = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepR + swayShR, -0.5 * swayShR)
 
-				val luaP = if (t >= 6.0) 45.0 * sin(2.1 * activeT) else 0.0
-				val luaR = if (t >= 6.0) -35.0 * (0.5 + 0.5 * sin(1.5 * activeT)) else -6.0
-				val ruaP = if (t >= 6.0) 45.0 * cos(2.0 * activeT) else 0.0
-				val ruaR = if (t >= 6.0) 35.0 * (0.5 + 0.5 * cos(1.4 * activeT)) else 6.0
-				val elbL = if (t >= 6.0) 85.0 * (0.5 - 0.5 * cos(2.4 * activeT)) else 15.0
-				val elbR = if (t >= 6.0) 85.0 * (0.5 - 0.5 * sin(2.3 * activeT)) else 15.0
+				val luaP = (if (t >= 6.0) 45.0 * sin(2.1 * activeT) else 0.0) + swayUaL
+				val luaR = (if (t >= 6.0) -35.0 * (0.5 + 0.5 * sin(1.5 * activeT)) else -6.0) + 0.5 * swayUaL
+				val ruaP = (if (t >= 6.0) 45.0 * cos(2.0 * activeT) else 0.0) + swayUaR
+				val ruaR = (if (t >= 6.0) 35.0 * (0.5 + 0.5 * cos(1.4 * activeT)) else 6.0) - 0.5 * swayUaR
+				val elbL = (if (t >= 6.0) 85.0 * (0.5 - 0.5 * cos(2.4 * activeT)) else 15.0) + swayElbL
+				val elbR = (if (t >= 6.0) 85.0 * (0.5 - 0.5 * sin(2.3 * activeT)) else 15.0) + swayElbR
 				val qUaL = eulerYzxDeg(bodyYaw + 10.0 * rollWave, luaP, luaR)
 				val qUaR = eulerYzxDeg(bodyYaw - 10.0 * rollWave, ruaP, ruaR)
 				val qLaL = eulerYzxDeg(bodyYaw + 10.0 * rollWave, luaP + elbL, luaR)
 				val qLaR = eulerYzxDeg(bodyYaw - 10.0 * rollWave, ruaP + elbR, ruaR)
-				val qHead = eulerYzxDeg(headYaw, headPitch - 12.0 * sq, 0.0)
+				val qHead = eulerYzxDeg(headYaw, headPitch - 12.0 * sq, 0.5 * swayHeadP)
 
 				val sShL = rotV(qShL, 0.0, lSn - 0.04, 0.0)
 				val sThL = rotV(qThL, 0.0, lTh, 0.0)
@@ -267,6 +309,8 @@ class OvernightUnifiedIntegrationTest {
 				val pShR = pNk + rotV(qCh, 0.5 * shW, -shD, 0.0)
 				pLh[i] = pShL + rotV(qUaL, 0.0, -lUa, 0.0) + rotV(qLaL, 0.0, -lLa, 0.0)
 				pRh[i] = pShR + rotV(qUaR, 0.0, -lUa, 0.0) + rotV(qLaR, 0.0, -lLa, 0.0)
+				qLh[i] = qLaL
+				qRh[i] = qLaR
 
 				qBone[i][0] = qHip
 				qBone[i][1] = qWa
@@ -307,12 +351,12 @@ class OvernightUnifiedIntegrationTest {
 					aLocal[i][k] = qr.inv().sandwich(aStartup)
 				}
 			}
-			return MotionSample(n, tSec, ph, qH, pLh, pRh, qRaw, aLocal)
+			return MotionSample(n, tSec, ph, qH, pLh, pRh, qLh, qRh, qRaw, aLocal)
 		}
 
 		private val SYNTH_28_TURN by lazy { buildSynthMotion(durS = 28.0, dt = 0.02, turning = true) }
 		private val SYNTH_28_TURN_TORSO3D by lazy { buildSynthMotion(durS = 28.0, dt = 0.02, turning = true, torso3d = true) }
-		private val SYNTH_26_TURN by lazy { buildSynthMotion(durS = 26.0, dt = 0.02, turning = true) }
+		private val SYNTH_26_TURN by lazy { buildSynthMotion(durS = 26.0, dt = 0.02, turning = true, torso3d = true) }
 		private val SYNTH_24_NO_TURN by lazy { buildSynthMotion(durS = 24.0, dt = 0.02, turning = false) }
 		private val SYNTH_22_TURN by lazy { buildSynthMotion(durS = 22.0, dt = 0.02, turning = true) }
 
@@ -592,7 +636,9 @@ class OvernightUnifiedIntegrationTest {
 							headT.position = seqMount.ph[i]
 							headT.setRotation(seqMount.qH[i])
 							lHandT.position = seqMount.pLh[i]
+							lHandT.setRotation(seqMount.qLh[i])
 							rHandT.position = seqMount.pRh[i]
+							rHandT.setRotation(seqMount.qRh[i])
 							for (j in slotList.indices) {
 								val s = slotList[j]
 								imus[j].setRotation(seqMount.qRaw[i][s])
@@ -632,7 +678,9 @@ class OvernightUnifiedIntegrationTest {
 							headT.position = seq.ph[i]
 							headT.setRotation(seq.qH[i])
 							lHandT.position = seq.pLh[i]
+							lHandT.setRotation(seq.qLh[i])
 							rHandT.position = seq.pRh[i]
+							rHandT.setRotation(seq.qRh[i])
 							for (j in slotList.indices) {
 								val s = slotList[j]
 								imus[j].setRotation(seq.qRaw[i][s])
@@ -676,7 +724,9 @@ class OvernightUnifiedIntegrationTest {
 							headT.position = seq.ph[i]
 							headT.setRotation(seq.qH[i])
 							lHandT.position = seq.pLh[i]
+							lHandT.setRotation(seq.qLh[i])
 							rHandT.position = seq.pRh[i]
+							rHandT.setRotation(seq.qRh[i])
 							for (j in slotList.indices) {
 								val s = slotList[j]
 								imus[j].setRotation(seq.qRaw[i][s])
@@ -930,7 +980,7 @@ class OvernightUnifiedIntegrationTest {
 		// Pre-initialize shared immutable synthetic fixtures before parallel fan-out
 		val seq26 = SYNTH_26_TURN
 		val seq24 = SYNTH_24_NO_TURN
-		val seq28 = SYNTH_28_TURN
+		val seq28 = SYNTH_28_TURN_TORSO3D
 
 		runParallelIndexed(3) { partIdx ->
 			when (partIdx) {
@@ -959,6 +1009,7 @@ class OvernightUnifiedIntegrationTest {
 						}
 						mgr.handleFirstTimeSetupAction("stop")
 						val stopSnap = mgr.awaitCalibration()
+						assertNotNull(stopSnap.firstTimeSetup.summary, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage}")
 						val sum = stopSnap.firstTimeSetup.summary!!
 						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
 						assertEquals(7, stopSnap.firstTimeSetup.unassignedImuCount)
@@ -988,7 +1039,9 @@ class OvernightUnifiedIntegrationTest {
 					}
 				}
 
-				// Part B: 7 unassigned IMUs squats-only (turning = false, SNR_LR < 15) -> assigns torso only when applySwaps=null
+				// Part B: 7 unassigned IMUs squats-only (turning = false, lrObservable = false, margin = 0.0)
+				// L5.7: Python v3.4 R5 Auto-ID enforces honest all-or-nothing blind identification
+				// (CalibV34Pipeline.kt:104) and aborts rather than guessing unexcited blind legs.
 				1 -> {
 					val headT = makeHeadTracker()
 					val imus = Array(7) { idx -> makeBodyImu(idx + 1, pos = null) }
@@ -1011,17 +1064,18 @@ class OvernightUnifiedIntegrationTest {
 						}
 						mgr.handleFirstTimeSetupAction("stop")
 						val stopSnap = mgr.awaitCalibration()
-						val sum = stopSnap.firstTimeSetup.summary!!
-						assertTrue(sum.ok, "Setup failed: ${stopSnap.firstTimeSetup.errorMessage} | ${sum.message}")
-						assertFalse(sum.lrConfident, "Squats-only must NOT claim confident L/R")
-						assertFalse(sum.defaultApplySwaps)
+						assertEquals("ERROR", stopSnap.firstTimeSetup.state, "Unexcited blind legs must abort honestly")
+						assertNull(stopSnap.firstTimeSetup.summary, "Aborted blind setup must not emit a valid summary")
+						assertTrue(!stopSnap.firstTimeSetup.errorMessage.isNullOrBlank(), "Aborted blind setup must explain failure")
 
 						mgr.handleFirstTimeSetupAction("apply", applyMounting = true, applySwaps = null)
-						assertNotNull(skel.hipTracker)
-						assertNotNull(skel.waistTracker)
-						assertNotNull(skel.chestTracker)
-						assertEquals(null, skel.leftUpperLegTracker)
-						assertEquals(null, skel.rightUpperLegTracker)
+						assertNull(skel.hipTracker)
+						assertNull(skel.waistTracker)
+						assertNull(skel.chestTracker)
+						assertNull(skel.leftUpperLegTracker)
+						assertNull(skel.rightUpperLegTracker)
+						assertNull(skel.leftLowerLegTracker)
+						assertNull(skel.rightLowerLegTracker)
 					} finally {
 						mgr.shutdown()
 						skel.ikHeadingManager.shutdown()
@@ -1051,7 +1105,9 @@ class OvernightUnifiedIntegrationTest {
 							headT.position = seq28.ph[i]
 							headT.setRotation(seq28.qH[i])
 							lHandT.position = seq28.pLh[i]
+							lHandT.setRotation(seq28.qLh[i])
 							rHandT.position = seq28.pRh[i]
+							rHandT.setRotation(seq28.qRh[i])
 							for (k in 0 until 9) {
 								imus[k].setRotation(seq28.qRaw[i][k])
 								imus[k].setAcceleration(seq28.aLocal[i][k])
@@ -1078,7 +1134,9 @@ class OvernightUnifiedIntegrationTest {
 							headT.position = seq28.ph[i]
 							headT.setRotation(seq28.qH[i])
 							lHandT.position = seq28.pLh[i]
+							lHandT.setRotation(seq28.qLh[i])
 							rHandT.position = seq28.pRh[i]
+							rHandT.setRotation(seq28.qRh[i])
 							for (k in 0 until 9) {
 								imus[k].setRotation(seq28.qRaw[i][k])
 								imus[k].setAcceleration(seq28.aLocal[i][k])
@@ -1247,7 +1305,9 @@ class OvernightUnifiedIntegrationTest {
 				headT.position = seq.ph[i]
 				headT.setRotation(seq.qH[i])
 				lHandT.position = seq.pLh[i]
+				lHandT.setRotation(seq.qLh[i])
 				rHandT.position = seq.pRh[i]
+				rHandT.setRotation(seq.qRh[i])
 				for (k in 0 until 9) {
 					imus[k].setRotation(seq.qRaw[i][k])
 					imus[k].setAcceleration(seq.aLocal[i][k])
@@ -1387,7 +1447,9 @@ class OvernightUnifiedIntegrationTest {
 					headT.position = seq.ph[i]
 					headT.setRotation(seq.qH[i])
 					lHandT.position = seq.pLh[i]
+					lHandT.setRotation(seq.qLh[i])
 					rHandT.position = seq.pRh[i]
+					rHandT.setRotation(seq.qRh[i])
 					for (k in 0 until 9) {
 						imus[k].setRotation(seq.qRaw[i][k])
 						imus[k].setAcceleration(seq.aLocal[i][k])

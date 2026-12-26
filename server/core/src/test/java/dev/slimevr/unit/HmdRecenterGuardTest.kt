@@ -17,7 +17,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.BufferedInputStream
-import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -30,12 +29,8 @@ import kotlin.math.sqrt
 class HmdRecenterGuardTest {
 
 	companion object {
-		private val REC_105837 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_105837.slimebin",
-		)
-		private val REC_230708 = File(
-			"E:/Development/SlimeVR/Inverse Kinematic Heading Recovery/sessions_highrate/rec_2026-11-23_230708.slimebin",
-		)
+		private val REC_105837 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_105837.slimebin")
+		private val REC_230708 = SlimebinTestCache.resolveHighrateFile("rec_2026-11-23_230708.slimebin")
 		private const val HEADER_BYTES = 32
 		private const val REC_BYTES = 776
 		private const val RAD_TO_DEG = 180.0 / PI

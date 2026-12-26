@@ -608,45 +608,86 @@ class IkSidebandServerTest {
 			val wHip = 0.26
 			val mMount = Array(7) { idx -> eulerYzx(idx * 25.0 - 60.0, 5.0, -3.0) }
 			val dt = 0.02
-			val nSteps = 1200 // 24 s @ 50 Hz
+			val nSteps = 1350 // 27 s @ 50 Hz
 			val pPrev = Array(7) { Vector3.NULL }
 			val pCur = Array(7) { Vector3.NULL }
 			val pNext = Array(7) { Vector3.NULL }
 
 			fun sampleKin(t: Double, outPos: Array<Vector3>, outQ: Array<Quaternion>): Pair<Vector3, Quaternion> {
-				val isStand = t < 6.0
 				val isPlantedSquat = t in 6.0..15.0
 				val isTurnWalk = t >= 15.0
 				val activeT = kotlin.math.max(0.0, t - 6.0)
 				val walkT = kotlin.math.max(0.0, t - 15.0)
+				// L5.7 [B1]: gentle physiological postural micro-sway (~0.03-0.05 deg, < 0.4 mm) keeps
+				// 0..6 s calm stand physically live under CalibV34Precond FREEZE_MIN_S = 0.15 s hygiene.
+				val swayHipP = 0.04 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.29 * t) + 0.02 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.71 * t)
+				val swayHipR = 0.03 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.37 * t) + 0.015 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.67 * t)
+				val swayWaP = 0.05 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.31 * t + 0.4) + 0.02 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.73 * t)
+				val swayWaR = 0.03 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.41 * t + 0.2)
+				val swayChP = 0.06 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.27 * t + 0.9) + 0.02 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.61 * t)
+				val swayChR = 0.04 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.35 * t + 0.7)
+				val swayHeadY = 0.05 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.33 * t + 0.5) + 0.02 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.69 * t)
+				val swayHeadP = 0.04 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.29 * t + 1.1) + 0.02 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.63 * t)
+				val swayThL = 0.03 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.43 * t + 0.3) + 0.015 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.79 * t)
+				val swayThR = 0.03 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.47 * t + 0.8) + 0.015 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.83 * t)
+				val swayShL = 0.025 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.53 * t + 1.2) + 0.015 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.89 * t)
+				val swayShR = 0.025 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.59 * t + 0.6) + 0.015 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.97 * t)
 				val bodyYaw = if (isTurnWalk) {
 					110.0 * kotlin.math.sin(0.95 * walkT) + 45.0 * kotlin.math.sin(1.75 * walkT)
 				} else {
 					0.0
 				}
-				val walkX = if (isTurnWalk) 0.35 * kotlin.math.sin(1.7 * walkT) else 0.0
-				val walkZ = if (isTurnWalk) 0.30 * kotlin.math.cos(1.4 * walkT) - 0.30 else 0.0
-				val headYaw = bodyYaw + if (t in 2.5..6.0) 40.0 * kotlin.math.sin(2.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
-				val headPitch = if (t in 2.5..6.0) 18.0 * kotlin.math.sin(4.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
+				val walkX = (if (isTurnWalk) 0.35 * kotlin.math.sin(1.7 * walkT) else 0.0) + 0.0003 * kotlin.math.sin(2.0 * kotlin.math.PI * 0.23 * t)
+				val walkZ = (if (isTurnWalk) 0.30 * kotlin.math.cos(1.4 * walkT) - 0.30 else 0.0) + 0.0003 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.29 * t)
+				val headYaw = bodyYaw + swayHeadY + if (t in 2.5..6.0) 40.0 * kotlin.math.sin(2.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
+				val headPitch = swayHeadP + if (t in 2.5..6.0) 18.0 * kotlin.math.sin(4.0 * kotlin.math.PI * (t - 2.5) / 3.5) else 0.0
 				val sq = when {
 					isPlantedSquat -> 0.5 * (1.0 - kotlin.math.cos(2.0 * kotlin.math.PI * activeT / 4.5))
 					isTurnWalk -> 0.25 * (0.5 - 0.5 * kotlin.math.cos(2.0 * kotlin.math.PI * 0.4 * walkT))
 					else -> 0.0
 				}
 				val stepPh = if (isTurnWalk) 4.2 * walkT else 0.0
-				val rollWave = if (!isStand) kotlin.math.sin(2.0 * activeT) else 0.0
-				val qHip = eulerYzx(bodyYaw, -18.0 * sq, 2.0 * rollWave)
-				val qWa = eulerYzx(bodyYaw, -30.0 * sq, 3.0 * rollWave)
-				val qCh = eulerYzx(bodyYaw, -40.0 * sq, 4.0 * rollWave)
+				val qHip: Quaternion
+				val qWa: Quaternion
+				val qCh: Quaternion
+				if (isTurnWalk) {
+					val wRamp = (walkT / 0.6).coerceIn(0.0, 1.0)
+					val wEnv = wRamp * wRamp * (3.0 - 2.0 * wRamp)
+					val twHip = kotlin.math.sin(2.6 * walkT)
+					val twWa = kotlin.math.sin(2.1 * walkT + 0.8)
+					val twCh = kotlin.math.cos(2.9 * walkT)
+					val rlHip = kotlin.math.sin(2.3 * walkT)
+					val rlWa = kotlin.math.cos(1.9 * walkT)
+					val rlCh = kotlin.math.sin(2.7 * walkT + 0.6)
+					qHip = eulerYzx(
+						bodyYaw + 10.0 * wEnv * twHip,
+						-18.0 * sq + 12.0 * wEnv * kotlin.math.sin(3.1 * walkT) + swayHipP,
+						12.0 * wEnv * rlHip + swayHipR,
+					)
+					qWa = eulerYzx(
+						bodyYaw + 28.0 * wEnv * twWa,
+						-30.0 * sq + 24.0 * wEnv * kotlin.math.sin(2.4 * walkT + 0.7) + swayWaP,
+						22.0 * wEnv * rlWa + swayWaR,
+					)
+					qCh = eulerYzx(
+						bodyYaw + 32.0 * wEnv * twWa + 26.0 * wEnv * twCh,
+						-40.0 * sq + 28.0 * wEnv * kotlin.math.sin(3.3 * walkT + 1.3) + swayChP,
+						28.0 * wEnv * rlCh + swayChR,
+					)
+				} else {
+					qHip = eulerYzx(bodyYaw, -18.0 * sq + swayHipP, swayHipR)
+					qWa = eulerYzx(bodyYaw, -30.0 * sq + swayWaP, swayWaR)
+					qCh = eulerYzx(bodyYaw, -40.0 * sq + swayChP, swayChR)
+				}
 				val stepL = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, kotlin.math.sin(stepPh)) else 0.0
 				val stepR = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, -kotlin.math.sin(stepPh)) else 0.0
-				val qThL = eulerYzx(bodyYaw, 55.0 * sq + stepL, 0.0)
-				val qThR = eulerYzx(bodyYaw, 55.0 * sq + stepR, 0.0)
+				val qThL = eulerYzx(bodyYaw, 55.0 * sq + stepL + swayThL, 0.5 * swayThL)
+				val qThR = eulerYzx(bodyYaw, 55.0 * sq + stepR + swayThR, -0.5 * swayThR)
 				val shStepL = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, kotlin.math.sin(stepPh + 0.5)) else 0.0
 				val shStepR = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, -kotlin.math.sin(stepPh + 0.5)) else 0.0
-				val qShL = eulerYzx(bodyYaw, -30.0 * sq - shStepL, 0.0)
-				val qShR = eulerYzx(bodyYaw, -30.0 * sq - shStepR, 0.0)
-				val qH = eulerYzx(headYaw, headPitch - 12.0 * sq, 0.0)
+				val qShL = eulerYzx(bodyYaw, -30.0 * sq - shStepL + swayShL, 0.5 * swayShL)
+				val qShR = eulerYzx(bodyYaw, -30.0 * sq - shStepR + swayShR, -0.5 * swayShR)
+				val qH = eulerYzx(headYaw, headPitch - 12.0 * sq, 0.5 * swayHeadP)
 
 				val sShL = rotV(qShL, 0.0, lSn - 0.04, 0.0)
 				val sThL = rotV(qThL, 0.0, lTh, 0.0)
