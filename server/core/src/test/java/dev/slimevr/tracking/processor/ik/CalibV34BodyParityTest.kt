@@ -176,6 +176,83 @@ class CalibV34BodyParityTest {
 		assertEquals("FLOOR_HEIGHT_SUSPECT", res.floorStatus)
 	}
 
+	@Test
+	fun testRank2ParallelKtCacheAndRepeatabilityBitExact() {
+		val caseId = "005400_fts"
+		val caseDir = File(CalibV34GoldenCase.GOLDEN_ROOT, caseId)
+		assumeTrue(caseDir.isDirectory, "Golden fixture missing: $caseId")
+		val inp = loadGoldenR8Inputs(caseId)
+
+		fun solveOnce(): CalibV34BodyResult = CalibV34BodySolver.runBodyLegsSolve(
+			precond = inp.precond,
+			polarity = inp.polarity,
+			regimes = inp.regimes,
+			balance = inp.balance,
+			coarse = inp.coarse,
+			bodyBand = inp.bodyBand,
+			config = inp.config,
+			segmentMask = CalibV34SegmentMask(),
+			initState = null,
+			exportChannelResiduals = false,
+		)
+
+		fun assertBodyBitExact(tag: String, ref: CalibV34BodyResult, got: CalibV34BodyResult) {
+			assertEquals(ref.floorStatus, got.floorStatus, "$tag floorStatus")
+			assertEquals(ref.hcYawObs, got.hcYawObs, "$tag hcYawObs")
+			assertEquals(ref.nfev, got.nfev, "$tag nfev")
+			assertEquals(java.lang.Double.doubleToRawLongBits(ref.psiBody0Rad), java.lang.Double.doubleToRawLongBits(got.psiBody0Rad), "$tag psiBody0Rad")
+			assertEquals(java.lang.Double.doubleToRawLongBits(ref.rawYFloorM), java.lang.Double.doubleToRawLongBits(got.rawYFloorM), "$tag rawYFloorM")
+			assertEquals(java.lang.Double.doubleToRawLongBits(ref.yFloorM), java.lang.Double.doubleToRawLongBits(got.yFloorM), "$tag yFloorM")
+			assertEquals(java.lang.Double.doubleToRawLongBits(ref.eyeHeightM), java.lang.Double.doubleToRawLongBits(got.eyeHeightM), "$tag eyeHeightM")
+			assertEquals(java.lang.Double.doubleToRawLongBits(ref.chi2PerDof), java.lang.Double.doubleToRawLongBits(got.chi2PerDof), "$tag chi2PerDof")
+			for (i in ref.bonesM.indices) {
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.bonesM[i]), java.lang.Double.doubleToRawLongBits(got.bonesM[i]), "$tag bonesM[$i]")
+			}
+			for (s in 0 until NUM_IMU) {
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.phiRad[s]), java.lang.Double.doubleToRawLongBits(got.phiRad[s]), "$tag phi[$s]")
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.dyRad[s]), java.lang.Double.doubleToRawLongBits(got.dyRad[s]), "$tag dy[$s]")
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.dxRad[s]), java.lang.Double.doubleToRawLongBits(got.dxRad[s]), "$tag dx[$s]")
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.dzRad[s]), java.lang.Double.doubleToRawLongBits(got.dzRad[s]), "$tag dz[$s]")
+				assertEquals(java.lang.Double.doubleToRawLongBits(ref.endDriftRad[s]), java.lang.Double.doubleToRawLongBits(got.endDriftRad[s]), "$tag endDrift[$s]")
+				for (c in 0..2) {
+					assertEquals(java.lang.Double.doubleToRawLongBits(ref.uRt[s][c]), java.lang.Double.doubleToRawLongBits(got.uRt[s][c]), "$tag uRt[$s][$c]")
+					assertEquals(java.lang.Double.doubleToRawLongBits(ref.uB[s][c]), java.lang.Double.doubleToRawLongBits(got.uB[s][c]), "$tag uB[$s][$c]")
+				}
+				assertEquals(ref.driftCoeffs[s].size, got.driftCoeffs[s].size, "$tag driftCoeffs[$s].size")
+				for (k in ref.driftCoeffs[s].indices) {
+					assertEquals(
+						java.lang.Double.doubleToRawLongBits(ref.driftCoeffs[s][k]),
+						java.lang.Double.doubleToRawLongBits(got.driftCoeffs[s][k]),
+						"$tag driftCoeffs[$s][$k]",
+					)
+				}
+			}
+		}
+
+		val savedPar = CalibV34Parallel.parallelEnabled
+		val savedKt = CalibV34BodySolver.ktCacheEnabled
+		try {
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34BodySolver.ktCacheEnabled = false
+			val ref1tNoKt = solveOnce()
+
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34BodySolver.ktCacheEnabled = true
+			val got1tKt = solveOnce()
+			assertBodyBitExact("1T_ktCache_vs_fallback", ref1tNoKt, got1tKt)
+
+			CalibV34Parallel.parallelEnabled = true
+			CalibV34BodySolver.ktCacheEnabled = true
+			for (rep in 1..3) {
+				val gotPar = solveOnce()
+				assertBodyBitExact("parallel_rep$rep", ref1tNoKt, gotPar)
+			}
+		} finally {
+			CalibV34Parallel.parallelEnabled = savedPar
+			CalibV34BodySolver.ktCacheEnabled = savedKt
+		}
+	}
+
 	private fun runGoldenCaseAndAssert(
 		caseId: String,
 		exportChannels: Boolean,

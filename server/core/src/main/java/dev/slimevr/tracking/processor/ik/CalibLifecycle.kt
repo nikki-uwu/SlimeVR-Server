@@ -41,7 +41,7 @@ internal class CalibLifecycle(private val manager: IkHeadingManager) {
 	private val solver = Executors.newSingleThreadExecutor { task ->
 		Thread(task, "CALIB_SOLVER").apply {
 			isDaemon = true
-			priority = Thread.MIN_PRIORITY
+			priority = Thread.NORM_PRIORITY - 1
 		}
 	}
 	private var epoch = 0L

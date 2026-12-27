@@ -455,6 +455,125 @@ class CalibV34FlipObsParityTest {
 		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
 	}
 
+	@Test
+	fun testRank2R11ScanBodyCandidatesParallelAndRepeatabilityBitExact() {
+		val caseId = "005400_0_32s_am"
+		val caseDir = File(CalibV34GoldenCase.GOLDEN_ROOT, caseId)
+		assumeTrue(caseDir.isDirectory, "Missing golden dir: ${caseDir.absolutePath}")
+		val golden = CalibV34GoldenCase.open(caseId)
+		val binFile = golden.resolveSlimebinFile()
+		assumeTrue(binFile.isFile, "Missing slimebin capture: ${binFile.absolutePath}")
+
+		val calBones = loadCalibratedBonesFromManifest(golden)
+		val calFootShift = golden.strOrNull("input.calibrated_bones_m.footShift")?.toDouble()
+		val config = CalibV34Config(
+			calibratedBonesM = calBones,
+			calibratedFootShiftM = calFootShift,
+			scaleSource = golden.strOrNull("input.scale_source") ?: "none",
+			useOpenVrPoseLeadTau = golden.bool("input.use_openvr_pose_lead_tau"),
+		)
+		val source = CalibV34SlimebinSource(binFile)
+		val precond = CalibV34Precond.preconditionStreams(source)
+		var bodyBand: CalibV34BandCopy? = null
+		val savedPar = CalibV34Parallel.parallelEnabled
+		val savedKt = CalibV34BodySolver.ktCacheEnabled
+		try {
+			bodyBand = CalibV34Precond.buildBandCopy(
+				precond = precond,
+				band = CalibV34Contracts.BAND_BODY_3_5HZ,
+				sensorMask = (1 shl CalibV34Contracts.NUM_SENSORS) - 1,
+				includeQuat = true,
+				includeK = true,
+				includeOmega = false,
+			)
+			val polarity = CalibV34Polarity.verifyAndFixPolarity(source, precond, bodyBand, config.polarityMode)
+			val regimes = CalibV34Regimes.runRegimesAndAutoId(precond, bodyBand, polarity, runAutoid = config.runAutoid)
+			val balance = CalibV34Regimes.runPoseBalance(precond, regimes, bodyBand, null, null)
+			val coarse = CalibV34Coarse.runCoarseSearch(
+				precond,
+				polarity,
+				regimes,
+				balance,
+				bodyBand,
+				null,
+				config.calibratedBonesM,
+				config.scaleSource,
+			)
+			val r8 = CalibV34BodySolver.runBodyLegsSolve(
+				precond,
+				polarity,
+				regimes,
+				balance,
+				coarse,
+				bodyBand,
+				config,
+			)
+
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34BodySolver.ktCacheEnabled = false
+			val ref1tNoKt = CalibV34FlipObs.scanBodyCandidateDeltasForTest(
+				precond,
+				polarity,
+				regimes,
+				balance,
+				coarse,
+				bodyBand,
+				r8,
+				config,
+			)
+			assertTrue(ref1tNoKt.size > 10, "Expected > 10 body candidates, got ${ref1tNoKt.size - 2}")
+
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34BodySolver.ktCacheEnabled = true
+			val got1tKt = CalibV34FlipObs.scanBodyCandidateDeltasForTest(
+				precond,
+				polarity,
+				regimes,
+				balance,
+				coarse,
+				bodyBand,
+				r8,
+				config,
+			)
+			assertEquals(ref1tNoKt.size, got1tKt.size)
+			for (i in ref1tNoKt.indices) {
+				assertEquals(
+					java.lang.Double.doubleToRawLongBits(ref1tNoKt[i]),
+					java.lang.Double.doubleToRawLongBits(got1tKt[i]),
+					"R11 1T ktCache vs fallback mismatch at idx=$i",
+				)
+			}
+
+			CalibV34Parallel.parallelEnabled = true
+			CalibV34BodySolver.ktCacheEnabled = true
+			for (rep in 1..3) {
+				val gotPar = CalibV34FlipObs.scanBodyCandidateDeltasForTest(
+					precond,
+					polarity,
+					regimes,
+					balance,
+					coarse,
+					bodyBand,
+					r8,
+					config,
+				)
+				assertEquals(ref1tNoKt.size, gotPar.size)
+				for (i in ref1tNoKt.indices) {
+					assertEquals(
+						java.lang.Double.doubleToRawLongBits(ref1tNoKt[i]),
+						java.lang.Double.doubleToRawLongBits(gotPar[i]),
+						"R11 parallel rep$rep mismatch at idx=$i",
+					)
+				}
+			}
+		} finally {
+			CalibV34Parallel.parallelEnabled = savedPar
+			CalibV34BodySolver.ktCacheEnabled = savedKt
+			bodyBand?.release()
+			precond.release()
+		}
+	}
+
 	// =========================================================================
 	// Test Helpers
 	// =========================================================================

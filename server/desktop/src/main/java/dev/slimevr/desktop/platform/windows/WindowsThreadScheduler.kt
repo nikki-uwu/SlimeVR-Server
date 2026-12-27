@@ -24,6 +24,9 @@ import kotlin.math.min
  *  - `BACKGROUND_SMOOTHER` runs on the same background core pool at `THREAD_PRIORITY_IDLE` (`-15`)
  *    plus one-shot Windows EcoQoS (`SetThreadInformation(..., ThreadPowerThrottling)`), without
  *    ever using `JOB_OBJECT_CPU_RATE_CONTROL` or `THREAD_MODE_BACKGROUND_BEGIN`.
+ *  - `CALIB_SOLVER` runs on the same background core pool (off Core 0 / CCD0 V-Cache) at
+ *    `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) with EcoQoS explicitly disabled so user-initiated
+ *    calibration finishes rapidly without disrupting SteamVR / VRChat frame pacing.
  *  - `HighRateRecorder-IO` and `IkSideband-HTTP` run on the same high-core pool at
  *    `THREAD_PRIORITY_BELOW_NORMAL` (`-1`).
  *  - `VRServer` receives ONLY a soft `SetThreadIdealProcessor` hint toward a high non-Core-0 physical
@@ -44,6 +47,7 @@ object WindowsThreadScheduler {
 	private const val RELATION_CACHE = 2
 
 	enum class ThreadRole {
+		CALIB_SOLVER,
 		AUTO_HEADING_WORKER,
 		BACKGROUND_IO,
 		LATENCY_CRITICAL_SERVER,
@@ -171,14 +175,10 @@ object WindowsThreadScheduler {
 			}
 			val mapped = when (role) {
 				IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER -> ThreadRole.AUTO_HEADING_WORKER
-
 				IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO -> ThreadRole.BACKGROUND_IO
-
 				IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER -> ThreadRole.LATENCY_CRITICAL_SERVER
-
-				IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER,
-				IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER,
-				-> ThreadRole.BACKGROUND_SMOOTHER
+				IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER -> ThreadRole.CALIB_SOLVER
+				IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER -> ThreadRole.BACKGROUND_SMOOTHER
 			}
 			applyToCurrentThread(mapped)
 		}
@@ -467,7 +467,7 @@ object WindowsThreadScheduler {
 			} else {
 				true
 			}
-			if (role == ThreadRole.BACKGROUND_SMOOTHER) {
+			if (role == ThreadRole.BACKGROUND_SMOOTHER || role == ThreadRole.CALIB_SOLVER) {
 				safeSetThreadEcoQos(k32, hThread, enable = false)
 			}
 			return ApplyResult(
@@ -483,6 +483,23 @@ object WindowsThreadScheduler {
 		}
 
 		return when (role) {
+			ThreadRole.CALIB_SOLVER -> {
+				val prioOk = safeSetPriority(k32, hThread, THREAD_PRIORITY_BELOW_NORMAL)
+				val bgMask = plan?.backgroundAffinityMask ?: 0L
+				val affOk = if (bgMask != 0L) safeSetAffinity(k32, hThread, bgMask) else true
+				safeSetThreadEcoQos(k32, hThread, enable = false)
+				ApplyResult(
+					supported = true,
+					applied = prioOk || affOk,
+					lowImpactEnabled = true,
+					prioritySet = prioOk,
+					affinitySet = affOk,
+					idealCpuSet = -1,
+					usedAffinityMask = bgMask,
+					ecoQosSet = false,
+				)
+			}
+
 			ThreadRole.AUTO_HEADING_WORKER -> {
 				val prioOk = safeSetPriority(k32, hThread, THREAD_PRIORITY_IDLE)
 				val bgMask = plan?.backgroundAffinityMask ?: 0L

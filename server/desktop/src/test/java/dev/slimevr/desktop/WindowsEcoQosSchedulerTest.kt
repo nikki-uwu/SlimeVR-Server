@@ -221,6 +221,93 @@ class WindowsEcoQosSchedulerTest {
 	}
 
 	@Test
+	fun testWindowsCalibSolverUsesBelowNormalNonEcoQosAndBgAffinityOnDedicatedThread() {
+		if (!WindowsThreadScheduler.isWindows()) return
+
+		val runnerPrioBefore = WindowsThreadScheduler.getCurrentThreadPriorityOrNull()
+		WindowsThreadScheduler.install()
+
+		val hookPrioRef = AtomicReference<Int?>(null)
+		val directResRef = AtomicReference<WindowsThreadScheduler.ApplyResult?>(null)
+		val directPrioRef = AtomicReference<Int?>(null)
+		val disabledResRef = AtomicReference<WindowsThreadScheduler.ApplyResult?>(null)
+		val disabledPrioRef = AtomicReference<Int?>(null)
+		val errorRef = AtomicReference<Throwable?>(null)
+
+		try {
+			val worker = Thread(
+				{
+					try {
+						WindowsThreadScheduler.setLowImpactEnabled(true)
+						IkThreadSchedulerHook.applyToCurrentThread(IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER)
+						hookPrioRef.set(WindowsThreadScheduler.getCurrentThreadPriorityOrNull())
+
+						val res = WindowsThreadScheduler.applyToCurrentThread(
+							WindowsThreadScheduler.ThreadRole.CALIB_SOLVER,
+						)
+						directResRef.set(res)
+						directPrioRef.set(WindowsThreadScheduler.getCurrentThreadPriorityOrNull())
+
+						WindowsThreadScheduler.setLowImpactEnabled(false)
+						disabledResRef.set(
+							WindowsThreadScheduler.applyToCurrentThread(
+								WindowsThreadScheduler.ThreadRole.CALIB_SOLVER,
+							),
+						)
+						disabledPrioRef.set(WindowsThreadScheduler.getCurrentThreadPriorityOrNull())
+					} catch (t: Throwable) {
+						errorRef.set(t)
+					}
+				},
+				"WindowsCalibSolver-Sched-Test",
+			).apply { isDaemon = true }
+			worker.start()
+			worker.join(5_000L)
+			assertFalse(worker.isAlive, "CALIB_SOLVER scheduler test worker hung")
+		} finally {
+			WindowsThreadScheduler.setLowImpactEnabled(true)
+		}
+
+		assertEquals(null, errorRef.get(), "Unexpected worker error: ${errorRef.get()}")
+		assertEquals(
+			WindowsThreadScheduler.THREAD_PRIORITY_BELOW_NORMAL,
+			hookPrioRef.get(),
+			"Hook-dispatched CALIB_SOLVER must run at THREAD_PRIORITY_BELOW_NORMAL (-1)",
+		)
+		val res = directResRef.get()!!
+		assertTrue(res.supported)
+		assertTrue(res.applied)
+		assertTrue(res.prioritySet)
+		assertTrue(res.affinitySet)
+		assertTrue(res.usedAffinityMask != 0L)
+		val expectedBgMask = WindowsThreadScheduler.cachedPlan?.backgroundAffinityMask ?: 0L
+		if (expectedBgMask != 0L) {
+			assertEquals(
+				expectedBgMask,
+				res.usedAffinityMask,
+				"CALIB_SOLVER must apply the cached background affinity mask",
+			)
+		}
+		assertFalse(res.ecoQosSet, "CALIB_SOLVER must NOT activate Windows EcoQoS")
+		assertEquals(WindowsThreadScheduler.THREAD_PRIORITY_BELOW_NORMAL, directPrioRef.get())
+
+		val disabledRes = disabledResRef.get()!!
+		assertTrue(disabledRes.applied)
+		assertFalse(disabledRes.ecoQosSet)
+		val expectedProcMask = WindowsThreadScheduler.cachedPlan?.processAffinityMask ?: 0L
+		if (expectedProcMask != 0L) {
+			assertTrue(disabledRes.affinitySet, "Disabling low-impact mode must restore process affinity")
+			assertEquals(
+				expectedProcMask,
+				disabledRes.usedAffinityMask,
+				"Disabling low-impact mode must restore the full process affinity mask",
+			)
+		}
+		assertEquals(WindowsThreadScheduler.THREAD_PRIORITY_NORMAL, disabledPrioRef.get())
+		assertEquals(runnerPrioBefore, WindowsThreadScheduler.getCurrentThreadPriorityOrNull())
+	}
+
+	@Test
 	fun testLinuxThreadSchedulerLayoutFallbackAndNonLinuxSafety() {
 		val param = LinuxThreadScheduler.SchedParam()
 		assertEquals(4, param.size(), "Linux struct sched_param must be 4 bytes")
@@ -358,16 +445,19 @@ class WindowsEcoQosSchedulerTest {
 		assertTrue(resAhRestore.schedOtherRestored)
 		assertEquals(LinuxThreadScheduler.SCHED_OTHER, lastPolicy)
 
-		// Case 6: Other roles remain safe no-ops without invoking sched_setscheduler or setpriority
+		// Case 6: Other roles (incl. CALIB_SOLVER) remain safe no-ops without SCHED_IDLE or nice(19)
 		val schedBeforeOther = schedCalls
 		val niceBeforeOther = niceCalls
 		for (otherRole in listOf(
+			IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER,
 			IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO,
 			IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER,
 		)) {
 			val r = LinuxThreadScheduler.applyWithLibC(otherRole, lowImpact = true, lib = mockSuccess)
 			assertTrue(r.supported)
 			assertFalse(r.applied)
+			assertFalse(r.schedIdleSet)
+			assertFalse(r.niceFallbackSet)
 		}
 		assertEquals(schedBeforeOther, schedCalls)
 		assertEquals(niceBeforeOther, niceCalls)

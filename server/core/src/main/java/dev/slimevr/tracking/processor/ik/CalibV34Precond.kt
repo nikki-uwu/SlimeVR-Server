@@ -18,6 +18,7 @@ import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_HEAD
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_L_CTRL
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_R_CTRL
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -60,6 +61,13 @@ internal object CalibV34Precond {
 
 	private const val TILE_OUT_SAMPLES: Int = 400
 	private const val FTZ_EPS: Double = 1e-20
+	private const val PRECOND_EXTRA_HEAP_BUDGET_BYTES: Long = 10L * 1024L * 1024L
+	private const val PRECOND_PAR_MAX_NGRID: Int = 20_000
+	private const val PRECOND_PAR_MAX_NRAW: Int = 45_000
+	private const val FUSED3_MAX_KNOTS: Int = 32_000
+
+	@Volatile
+	internal var fused3Enabled: Boolean = true
 
 	// Precomputed exact 100 Hz 2nd-order SOS coefficients [b0, b1, b2, a1, a2, zi0, zi1]
 	private val SOS_BODY_3_5HZ: DoubleArray = buildSos(isButter = false, fcHz = 3.5, fsHz = GRID_HZ)
@@ -102,33 +110,85 @@ internal object CalibV34Precond {
 		var cPrime: DoubleArray = DoubleArray(0),
 		var m2: DoubleArray = DoubleArray(0),
 		var yChunk: DoubleArray = DoubleArray(0),
+		var m2B: DoubleArray = DoubleArray(0),
+		var m2C: DoubleArray = DoubleArray(0),
+		var yChunkB: DoubleArray = DoubleArray(0),
+		var yChunkC: DoubleArray = DoubleArray(0),
+		var tileBufB: DoubleArray = DoubleArray(0),
+		var tileBufC: DoubleArray = DoubleArray(0),
 	) {
 		fun ensure(k: Int) {
 			if (cPrime.size < k) cPrime = DoubleArray(k)
 			if (m2.size < k + 2) m2 = DoubleArray(k + 2)
 		}
 
+		fun ensure3(k: Int) {
+			ensure(k)
+			if (m2B.size < k + 2) m2B = DoubleArray(k + 2)
+			if (m2C.size < k + 2) m2C = DoubleArray(k + 2)
+		}
+
 		fun ensureY(k: Int): DoubleArray {
 			if (yChunk.size < k) yChunk = DoubleArray(k)
 			return yChunk
+		}
+
+		fun ensureY3(k: Int) {
+			if (yChunk.size < k) yChunk = DoubleArray(k)
+			if (yChunkB.size < k) yChunkB = DoubleArray(k)
+			if (yChunkC.size < k) yChunkC = DoubleArray(k)
+		}
+
+		fun ensureTile3(sz: Int) {
+			if (tileBufB.size < sz) tileBufB = DoubleArray(sz)
+			if (tileBufC.size < sz) tileBufC = DoubleArray(sz)
 		}
 	}
 
 	fun preconditionStreams(source: CalibV34RawSensorSource): CalibV34PrecondResult {
 		val tMax = source.maxConnectedSampleTimeS()
 		val nGrid = max(1, floor(tMax * GRID_HZ).toInt() + 1)
+		val builtSensors = arrayOfNulls<CalibV34PrecondSensor>(NUM_SENSORS)
+
+		val estPerWorkerBytes = source.nRaw.toLong() * 140L + nGrid.toLong() * 66L
+		val capWorkers = if (nGrid > PRECOND_PAR_MAX_NGRID || source.nRaw > PRECOND_PAR_MAX_NRAW) {
+			1
+		} else {
+			min(4, 1 + (PRECOND_EXTRA_HEAP_BUDGET_BYTES / max(estPerWorkerBytes, 1L)).toInt())
+		}
+		val effWorkers = min(capWorkers, min(CalibV34Parallel.maxConcurrency, NUM_SENSORS)).coerceAtLeast(1)
+
+		if (effWorkers <= 1 || !CalibV34Parallel.parallelEnabled) {
+			val sw = SplineWorkspace()
+			for (s in 0 until NUM_SENSORS) {
+				checkCalculation()
+				val raw = source.loadSensor(s)
+				if (raw != null) {
+					builtSensors[s] = preconditionSingleSensor(raw, nGrid, sw)
+				}
+			}
+		} else {
+			val nextS = AtomicInteger(0)
+			CalibV34Parallel.runWorkers(effWorkers) { _, _ ->
+				val sw = SplineWorkspace()
+				while (true) {
+					checkCalculation()
+					val s = nextS.getAndIncrement()
+					if (s >= NUM_SENSORS) break
+					val raw = source.loadSensor(s)
+					if (raw != null) {
+						builtSensors[s] = preconditionSingleSensor(raw, nGrid, sw)
+					}
+				}
+			}
+		}
+
 		val sensors = arrayOfNulls<CalibV34PrecondSensor>(NUM_SENSORS)
-		val sw = SplineWorkspace()
 		var emptyZero: FloatArray? = null
 		var emptyOne: FloatArray? = null
 		var emptyDisc: ByteArray? = null
 		for (s in 0 until NUM_SENSORS) {
-			val raw = source.loadSensor(s)
-			val built = if (raw != null) {
-				preconditionSingleSensor(raw, nGrid, sw)
-			} else {
-				null
-			}
+			val built = builtSensors[s]
 			sensors[s] = if (built != null) {
 				built
 			} else {
@@ -962,13 +1022,30 @@ internal object CalibV34Precond {
 					val i0 = lowerBoundGrid(nGrid, ded.tU[s])
 					val i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
 					if (i1 > i0) {
-						val yChunk = sw.ensureY(mKnots)
-						for (c in 0 until 3) {
-							val src = srcArrs[c]
-							for (k in 0 until mKnots) yChunk[k] = src[ded.idx[s + k]].toDouble()
-							resampleChunkChannelTiled(
-								ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, out[c], i0,
+						if (fused3Enabled && mKnots <= FUSED3_MAX_KNOTS) {
+							sw.ensureY3(mKnots)
+							val y0 = sw.yChunk
+							val y1 = sw.yChunkB
+							val y2 = sw.yChunkC
+							for (k in 0 until mKnots) {
+								val r = ded.idx[s + k]
+								y0[k] = vx[r].toDouble()
+								y1[k] = vy[r].toDouble()
+								y2[k] = vz[r].toDouble()
+							}
+							resampleChunk3ChannelsTiled(
+								ded.tU, s, mKnots, y0, y1, y2, i0, i1, mFactor, hFir, tileBuf, sw,
+								out[0], out[1], out[2], i0,
 							)
+						} else {
+							val yChunk = sw.ensureY(mKnots)
+							for (c in 0 until 3) {
+								val src = srcArrs[c]
+								for (k in 0 until mKnots) yChunk[k] = src[ded.idx[s + k]].toDouble()
+								resampleChunkChannelTiled(
+									ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, out[c], i0,
+								)
+							}
 						}
 						for (g in i0 until i1) chunkOk[g] = true
 					}
@@ -1034,24 +1111,51 @@ internal object CalibV34Precond {
 					val i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
 					val cLen = i1 - i0
 					if (cLen > 0) {
-						val yChunk = sw.ensureY(mKnots)
 						if (rLinChunk[0].size < cLen) {
 							for (c in 0 until 9) rLinChunk[c] = FloatArray(cLen)
 						}
-						for (c in 0 until 9) {
-							for (k in 0 until mKnots) {
-								val r = ded.idx[s + k]
-								yChunk[k] = quatMat3Elem(
-									qxIn[r].toDouble(),
-									qyIn[r].toDouble(),
-									qzIn[r].toDouble(),
-									qwIn[r].toDouble(),
-									c,
+						if (fused3Enabled && mKnots <= FUSED3_MAX_KNOTS) {
+							sw.ensureY3(mKnots)
+							val y0 = sw.yChunk
+							val y1 = sw.yChunkB
+							val y2 = sw.yChunkC
+							var c0 = 0
+							while (c0 < 9) {
+								val c1 = c0 + 1
+								val c2 = c0 + 2
+								for (k in 0 until mKnots) {
+									val r = ded.idx[s + k]
+									val qxr = qxIn[r].toDouble()
+									val qyr = qyIn[r].toDouble()
+									val qzr = qzIn[r].toDouble()
+									val qwr = qwIn[r].toDouble()
+									y0[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c0)
+									y1[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c1)
+									y2[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c2)
+								}
+								resampleChunk3ChannelsTiled(
+									ded.tU, s, mKnots, y0, y1, y2, i0, i1, mFactor, hFir, tileBuf, sw,
+									rLinChunk[c0], rLinChunk[c1], rLinChunk[c2], 0,
+								)
+								c0 += 3
+							}
+						} else {
+							val yChunk = sw.ensureY(mKnots)
+							for (c in 0 until 9) {
+								for (k in 0 until mKnots) {
+									val r = ded.idx[s + k]
+									yChunk[k] = quatMat3Elem(
+										qxIn[r].toDouble(),
+										qyIn[r].toDouble(),
+										qzIn[r].toDouble(),
+										qwIn[r].toDouble(),
+										c,
+									)
+								}
+								resampleChunkChannelTiled(
+									ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, rLinChunk[c], 0,
 								)
 							}
-							resampleChunkChannelTiled(
-								ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, rLinChunk[c], 0,
-							)
 						}
 						var hasPrevQ = false
 						var pqx = 0.0
@@ -1204,6 +1308,151 @@ internal object CalibV34Precond {
 					}
 				}
 				dst[dstOff + k] = acc.toFloat()
+			}
+			kStart = kEnd
+		}
+	}
+
+	private fun resampleChunk3ChannelsTiled(
+		tU: DoubleArray,
+		s: Int,
+		mKnots: Int,
+		y0: DoubleArray,
+		y1: DoubleArray,
+		y2: DoubleArray,
+		i0: Int,
+		i1: Int,
+		mFactor: Int,
+		hFir: DoubleArray,
+		tileBuf0: DoubleArray,
+		sw: SplineWorkspace,
+		dst0: FloatArray,
+		dst1: FloatArray,
+		dst2: FloatArray,
+		dstOff: Int,
+	) {
+		val nOut = i1 - i0
+		if (nOut == 1) {
+			val tq = i0 * DT_GRID
+			dst0[dstOff] = linearInterp(tU, s, mKnots, y0, tq).toFloat()
+			dst1[dstOff] = linearInterp(tU, s, mKnots, y1, tq).toFloat()
+			dst2[dstOff] = linearInterp(tU, s, mKnots, y2, tq).toFloat()
+			return
+		}
+		val useSpline = mKnots >= 4
+		if (useSpline) {
+			solveCubicSplineM2x3(tU, s, mKnots, y0, y1, y2, sw)
+		}
+		sw.ensureTile3(tileBuf0.size)
+		val tileBuf1 = sw.tileBufB
+		val tileBuf2 = sw.tileBufC
+		val m20 = sw.m2
+		val m21 = sw.m2B
+		val m22 = sw.m2C
+
+		val fsM = mFactor * GRID_HZ
+		val invFsM = 1.0 / fsM
+		val tStart = i0 * DT_GRID
+		val nIn = (nOut - 1) * mFactor + 1
+		val halfL = (hFir.size - 1) / 2
+		val taps = hFir.size
+
+		val tLast = tStart + (nIn - 1) * invFsM
+		val x00 = evalInterp(tU, s, mKnots, y0, m20, useSpline, tStart, 0)
+		val x01 = evalInterp(tU, s, mKnots, y1, m21, useSpline, tStart, 0)
+		val x02 = evalInterp(tU, s, mKnots, y2, m22, useSpline, tStart, 0)
+		val xL0 = evalInterp(tU, s, mKnots, y0, m20, useSpline, tLast, mKnots - 2)
+		val xL1 = evalInterp(tU, s, mKnots, y1, m21, useSpline, tLast, mKnots - 2)
+		val xL2 = evalInterp(tU, s, mKnots, y2, m22, useSpline, tLast, mKnots - 2)
+		val invNm1 = (nIn - 1).toDouble()
+		val sl0 = if (nIn > 1) (xL0 - x00) / invNm1 else 0.0
+		val sl1 = if (nIn > 1) (xL1 - x01) / invNm1 else 0.0
+		val sl2 = if (nIn > 1) (xL2 - x02) / invNm1 else 0.0
+
+		var kStart = 0
+		var knotHint = 0
+		while (kStart < nOut) {
+			val kEnd = min(nOut, kStart + TILE_OUT_SAMPLES)
+			val jLo = max(0, kStart * mFactor - halfL)
+			val jHi = min(nIn - 1, (kEnd - 1) * mFactor + halfL)
+			var kHint = knotHint
+			for (j in jLo..jHi) {
+				val tj = tStart + j * invFsM
+				while (kHint + 1 < mKnots - 1 && tU[s + kHint + 1] <= tj) kHint++
+				while (kHint > 0 && tU[s + kHint] > tj) kHint--
+				val tk = tU[s + kHint]
+				val h = tU[s + kHint + 1] - tk
+				val dx = tj - tk
+				val outIdx = j - jLo
+				if (!useSpline) {
+					val alpha = if (h > 0.0) (dx / h).coerceIn(0.0, 1.0) else 0.0
+					tileBuf0[outIdx] = y0[kHint] + alpha * (y0[kHint + 1] - y0[kHint])
+					tileBuf1[outIdx] = y1[kHint] + alpha * (y1[kHint + 1] - y1[kHint])
+					tileBuf2[outIdx] = y2[kHint] + alpha * (y2[kHint + 1] - y2[kHint])
+				} else {
+					val h6 = 6.0 * h
+					val mk0 = m20[kHint]
+					val mk01 = m20[kHint + 1]
+					val c10 = (y0[kHint + 1] - y0[kHint]) / h - h * (2.0 * mk0 + mk01) / 6.0
+					tileBuf0[outIdx] = y0[kHint] + dx * (c10 + dx * (0.5 * mk0 + dx * ((mk01 - mk0) / h6)))
+
+					val mk1 = m21[kHint]
+					val mk11 = m21[kHint + 1]
+					val c11 = (y1[kHint + 1] - y1[kHint]) / h - h * (2.0 * mk1 + mk11) / 6.0
+					tileBuf1[outIdx] = y1[kHint] + dx * (c11 + dx * (0.5 * mk1 + dx * ((mk11 - mk1) / h6)))
+
+					val mk2 = m22[kHint]
+					val mk21 = m22[kHint + 1]
+					val c12 = (y2[kHint + 1] - y2[kHint]) / h - h * (2.0 * mk2 + mk21) / 6.0
+					tileBuf2[outIdx] = y2[kHint] + dx * (c12 + dx * (0.5 * mk2 + dx * ((mk21 - mk2) / h6)))
+				}
+			}
+			knotHint = max(0, kHint - 2)
+
+			for (k in kStart until kEnd) {
+				val center = k * mFactor
+				var acc0 = 0.0
+				var acc1 = 0.0
+				var acc2 = 0.0
+				if (center - halfL >= 0 && center + halfL < nIn) {
+					val base = center - halfL - jLo
+					for (t in 0 until taps) {
+						val ht = hFir[t]
+						val idx = base + t
+						acc0 += ht * tileBuf0[idx]
+						acc1 += ht * tileBuf1[idx]
+						acc2 += ht * tileBuf2[idx]
+					}
+				} else {
+					for (t in 0 until taps) {
+						val ht = hFir[t]
+						val j = center + (t - halfL)
+						when {
+							j < 0 -> {
+								acc0 += ht * (x00 + j * sl0)
+								acc1 += ht * (x01 + j * sl1)
+								acc2 += ht * (x02 + j * sl2)
+							}
+
+							j >= nIn -> {
+								val dj = j - (nIn - 1)
+								acc0 += ht * (xL0 + dj * sl0)
+								acc1 += ht * (xL1 + dj * sl1)
+								acc2 += ht * (xL2 + dj * sl2)
+							}
+
+							else -> {
+								val idx = j - jLo
+								acc0 += ht * tileBuf0[idx]
+								acc1 += ht * tileBuf1[idx]
+								acc2 += ht * tileBuf2[idx]
+							}
+						}
+					}
+				}
+				dst0[dstOff + k] = acc0.toFloat()
+				dst1[dstOff + k] = acc1.toFloat()
+				dst2[dstOff + k] = acc2.toFloat()
 			}
 			kStart = kEnd
 		}
@@ -2690,6 +2939,76 @@ internal object CalibV34Precond {
 			m2[0] = 0.0
 			m2[n - 1] = 0.0
 		}
+	}
+
+	private fun solveCubicSplineM2x3(
+		t: DoubleArray,
+		tOff: Int,
+		n: Int,
+		y0: DoubleArray,
+		y1: DoubleArray,
+		y2: DoubleArray,
+		sw: SplineWorkspace,
+	) {
+		val kCnt = n - 2
+		sw.ensure3(kCnt)
+		val cPrime = sw.cPrime
+		val m20 = sw.m2
+		val m21 = sw.m2B
+		val m22 = sw.m2C
+		for (j in 0 until kCnt) {
+			val idx = j + 1
+			val hL = t[tOff + idx] - t[tOff + idx - 1]
+			val hR = t[tOff + idx + 1] - t[tOff + idx]
+			val rhs0 = 6.0 * ((y0[idx + 1] - y0[idx]) / hR - (y0[idx] - y0[idx - 1]) / hL)
+			val rhs1 = 6.0 * ((y1[idx + 1] - y1[idx]) / hR - (y1[idx] - y1[idx - 1]) / hL)
+			val rhs2 = 6.0 * ((y2[idx + 1] - y2[idx]) / hR - (y2[idx] - y2[idx - 1]) / hL)
+			val a: Double
+			val b: Double
+			val c: Double
+			if (j == 0) {
+				a = 0.0
+				b = (hL + hR) * (hL + 2.0 * hR) / hR
+				c = (hR * hR - hL * hL) / hR
+			} else if (j == kCnt - 1) {
+				a = (hL * hL - hR * hR) / hL
+				b = (hL + hR) * (2.0 * hL + hR) / hL
+				c = 0.0
+			} else {
+				a = hL
+				b = 2.0 * (hL + hR)
+				c = hR
+			}
+			if (j == 0) {
+				val invB = 1.0 / b
+				cPrime[0] = c * invB
+				m20[1] = rhs0 * invB
+				m21[1] = rhs1 * invB
+				m22[1] = rhs2 * invB
+			} else {
+				val invDen = 1.0 / (b - a * cPrime[j - 1])
+				cPrime[j] = c * invDen
+				m20[j + 1] = (rhs0 - a * m20[j]) * invDen
+				m21[j + 1] = (rhs1 - a * m21[j]) * invDen
+				m22[j + 1] = (rhs2 - a * m22[j]) * invDen
+			}
+		}
+		for (j in kCnt - 2 downTo 0) {
+			val cp = cPrime[j]
+			m20[j + 1] -= cp * m20[j + 2]
+			m21[j + 1] -= cp * m21[j + 2]
+			m22[j + 1] -= cp * m22[j + 2]
+		}
+		val h0 = t[tOff + 1] - t[tOff]
+		val h1 = t[tOff + 2] - t[tOff + 1]
+		m20[0] = ((h0 + h1) * m20[1] - h0 * m20[2]) / h1
+		m21[0] = ((h0 + h1) * m21[1] - h0 * m21[2]) / h1
+		m22[0] = ((h0 + h1) * m22[1] - h0 * m22[2]) / h1
+		val hNm3 = t[tOff + n - 2] - t[tOff + n - 3]
+		val hNm2 = t[tOff + n - 1] - t[tOff + n - 2]
+		m20[n - 1] = ((hNm3 + hNm2) * m20[n - 2] - hNm2 * m20[n - 3]) / hNm3
+		m21[n - 1] = ((hNm3 + hNm2) * m21[n - 2] - hNm2 * m21[n - 3]) / hNm3
+		m22[n - 1] = ((hNm3 + hNm2) * m22[n - 2] - hNm2 * m22[n - 3]) / hNm3
 	}
 
 	internal fun evalCubicSpline(

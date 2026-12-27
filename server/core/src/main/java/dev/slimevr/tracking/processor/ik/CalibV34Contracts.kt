@@ -219,6 +219,11 @@ internal interface CalibV34RawSensorSource {
 	val durationS: Double
 	val nativeHzMedian: Double
 	fun maxConnectedSampleTimeS(): Double
+
+	/**
+	 * Load raw samples for one sensor slot. Implementations must be safe for concurrent
+	 * calls with distinct [sensorIdx] values after [maxConnectedSampleTimeS] has been called.
+	 */
 	fun loadSensor(sensorIdx: Int): CalibV34RawSingleSensor?
 }
 
@@ -742,8 +747,18 @@ internal class CalibV34SlimebinSource(
 	 * (+Z) by strict majority (`2 * optOvrCount > validCount`) over non-paused connected frames.
 	 * Mixed per-frame toggling mid-capture is not re-normalized per frame.
 	 */
+	@Volatile
 	var handRotRawOpenVrMask: Int = 0
 		private set
+
+	@Synchronized
+	private fun updateHandRotRawOpenVrBit(bit: Int, isRaw: Boolean) {
+		handRotRawOpenVrMask = if (isRaw) {
+			handRotRawOpenVrMask or bit
+		} else {
+			handRotRawOpenVrMask and bit.inv()
+		}
+	}
 
 	init {
 		require(binFile.isFile) { "Missing slimebin: ${binFile.absolutePath}" }
@@ -979,11 +994,7 @@ internal class CalibV34SlimebinSource(
 		}
 		if (isSlimeHr2 && sensorIdx in 1..2) {
 			val bit = 1 shl (sensorIdx - 1)
-			handRotRawOpenVrMask = if (handValidCount > 0 && handOvrCount.toLong() * 2L > handValidCount.toLong()) {
-				handRotRawOpenVrMask or bit
-			} else {
-				handRotRawOpenVrMask and bit.inv()
-			}
+			updateHandRotRawOpenVrBit(bit, handValidCount > 0 && handOvrCount.toLong() * 2L > handValidCount.toLong())
 		}
 
 		return CalibV34RawSingleSensor(

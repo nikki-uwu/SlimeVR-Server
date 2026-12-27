@@ -41,6 +41,7 @@ import dev.slimevr.tracking.processor.ik.CalibV34Contracts.TORSO_IMU_ORDER
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.hasFlag
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.imuToSensor
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -73,6 +74,8 @@ internal object CalibV34FlipObs {
 	private const val DEFAULT_CONFIRM_DEV_THRESH = 0.5
 	private const val DY_OUTLIER_DEG = 45.0
 	private const val TOP2_MIN_SEP_DEG = 15.0
+	private const val R11_EXTRA_HEAP_BUDGET_BYTES = 6L * 1024L * 1024L
+	private const val R11_PAR_MAX_NGRID = 25_000
 
 	// R12 constants
 	private const val EFF_CORR_TIME_S = 0.30
@@ -148,6 +151,15 @@ internal object CalibV34FlipObs {
 		val dzRad: DoubleArray,
 		val uRt: Array<DoubleArray>,
 		val uB: Array<DoubleArray>,
+	)
+
+	private class BodyCandSpec(
+		val kind: Int,
+		val slots: IntArray,
+		val variant: Int,
+		val phiOverrideSlot: Int,
+		val phiOverrideRad: Double,
+		val resetDy: Boolean,
 	)
 
 	private class BodyCandRow(
@@ -1035,6 +1047,7 @@ internal object CalibV34FlipObs {
 		uRt: Array<DoubleArray>,
 		bodyCache: CalibV34BodySolver.R11BodyEvalCache? = null,
 		p8FastCache: CalibV34LegP8.FastScanCache? = null,
+		frozenScratch: CalibV34BodySolver.R11FrozenScratch? = null,
 	): DoubleArray {
 		val stats = if (bodyCache != null) {
 			CalibV34BodySolver.evalBodyStatsForR11Cached(
@@ -1045,6 +1058,7 @@ internal object CalibV34FlipObs {
 				dxRad,
 				dzRad,
 				uRt,
+				frozenScratch = frozenScratch,
 			)
 		} else {
 			CalibV34BodySolver.evalBodyStatsForR11(
@@ -1115,6 +1129,75 @@ internal object CalibV34FlipObs {
 		return doubleArrayOf(dev, s2Eff)
 	}
 
+	private fun buildBodyCandSpecs(
+		coarse: CalibV34CoarseResult,
+		r8: CalibV34BodyResult,
+	): ArrayList<BodyCandSpec> {
+		val specs = ArrayList<BodyCandSpec>(48)
+
+		// 1. Z_2 flips over single slots, connected subtrees, and full bodyMask
+		val cuts = buildBodyCuts(r8.activeImus)
+		for (cut in cuts) {
+			specs.add(BodyCandSpec(KIND_Z2_FLIP, cut.slots, VAR_A, -1, 0.0, false))
+			specs.add(BodyCandSpec(KIND_Z2_FLIP, cut.slots, VAR_B, -1, 0.0, false))
+		}
+
+		// 2. Distinct secondary S^1 basins from R7 top2_basins
+		for (s in r8.activeImus) {
+			val altRad = extractTop2AltRad(coarse, s, r8.phiRad[s]) ?: continue
+			val single = intArrayOf(s)
+			specs.add(BodyCandSpec(KIND_TOP2_S1, single, VAR_A, s, altRad, false))
+			specs.add(BodyCandSpec(KIND_TOP2_S1, single, VAR_B, s, altRad, false))
+		}
+
+		// 3. dy 180-deg trap rescue candidates for |dy_i| > 45 deg
+		val dyVars = intArrayOf(VAR_DY_KEEP, VAR_DY_FLIP_A, VAR_DY_FLIP_B)
+		for (s in r8.activeImus) {
+			val dyDeg = abs(IkMath.wrapDeg(r8.dyRad[s] * RAD2DEG))
+			if (dyDeg <= DY_OUTLIER_DEG) continue
+			val single = intArrayOf(s)
+			for (variant in dyVars) {
+				specs.add(BodyCandSpec(KIND_DY_TRAP, single, variant, -1, 0.0, true))
+			}
+		}
+		return specs
+	}
+
+	private fun evalOneBodyCand(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		coarse: CalibV34CoarseResult,
+		bodyBand: CalibV34BandCopy,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask,
+		r8: CalibV34BodyResult,
+		baseDev: Double,
+		s2Eff: Double,
+		bodyCache: CalibV34BodySolver.R11BodyEvalCache,
+		p8FastCache: CalibV34LegP8.FastScanCache?,
+		spec: BodyCandSpec,
+		frozenScratch: CalibV34BodySolver.R11FrozenScratch?,
+	): BodyCandRow {
+		val pert = perturbBodyState(
+			r8,
+			spec.slots,
+			spec.variant,
+			phiOverrideSlot = spec.phiOverrideSlot,
+			phiOverrideRad = spec.phiOverrideRad,
+			resetDy = spec.resetDy,
+		)
+		val cStats = evalBodyDevWithP8(
+			precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
+			r8, pert.phiRad, pert.dyRad, pert.dxRad, pert.dzRad, pert.uRt,
+			bodyCache = bodyCache,
+			p8FastCache = p8FastCache,
+			frozenScratch = frozenScratch,
+		)
+		return BodyCandRow(spec.kind, spec.slots, (cStats[0] - baseDev) / s2Eff, pert)
+	}
+
 	private fun scanBodyCandidates(
 		precond: CalibV34PrecondResult,
 		polarity: CalibV34PolarityResult,
@@ -1129,75 +1212,90 @@ internal object CalibV34FlipObs {
 		val bodyCache = CalibV34BodySolver.buildR11BodyEvalCache(
 			precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask, r8,
 		)
-		val p8FastCache = CalibV34LegP8.buildFastScanCache(
-			precond,
-			regimes,
-			balance,
-			segmentMask,
-			r8.rStand,
-		)
-		val baseStats = evalBodyDevWithP8(
-			precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
-			r8, r8.phiRad, r8.dyRad, r8.dxRad, r8.dzRad, r8.uRt,
-			bodyCache = bodyCache,
-			p8FastCache = p8FastCache,
-		)
-		val baseDev = baseStats[0]
-		val s2Eff = baseStats[1]
-		val rows = ArrayList<BodyCandRow>(48)
+		try {
+			val p8FastCache = CalibV34LegP8.buildFastScanCache(
+				precond,
+				regimes,
+				balance,
+				segmentMask,
+				r8.rStand,
+			)
+			val baseStats = evalBodyDevWithP8(
+				precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
+				r8, r8.phiRad, r8.dyRad, r8.dxRad, r8.dzRad, r8.uRt,
+				bodyCache = bodyCache,
+				p8FastCache = p8FastCache,
+			)
+			val baseDev = baseStats[0]
+			val s2Eff = baseStats[1]
+			val specs = buildBodyCandSpecs(coarse, r8)
+			val nCands = specs.size
+			val outRows = arrayOfNulls<BodyCandRow>(nCands)
 
-		// 1. Z_2 flips over single slots, connected subtrees, and full bodyMask
-		val cuts = buildBodyCuts(r8.activeImus)
-		for (cut in cuts) {
-			for (v in 0..1) {
-				val variant = if (v == 0) VAR_A else VAR_B
-				val pert = perturbBodyState(r8, cut.slots, variant)
-				val cStats = evalBodyDevWithP8(
-					precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
-					r8, pert.phiRad, pert.dyRad, pert.dxRad, pert.dzRad, pert.uRt,
-					bodyCache = bodyCache,
-					p8FastCache = p8FastCache,
-				)
-				rows.add(BodyCandRow(KIND_Z2_FLIP, cut.slots, (cStats[0] - baseDev) / s2Eff, pert))
+			val perWorkerBytes = (bodyCache.ctx.mH.toLong() * 3L + bodyCache.ctx.mL.toLong()) *
+				8L +
+				14L *
+				(precond.nGrid / 2L) *
+				8L
+			val extraWorkers = if (precond.nGrid > R11_PAR_MAX_NGRID || nCands <= 1) {
+				0
+			} else {
+				min(3, (R11_EXTRA_HEAP_BUDGET_BYTES / max(perWorkerBytes, 1L)).toInt()).coerceAtLeast(0)
 			}
-		}
+			val nWorkers = min(1 + extraWorkers, min(CalibV34Parallel.maxConcurrency, nCands)).coerceAtLeast(1)
 
-		// 2. Distinct secondary S^1 basins from R7 top2_basins
-		for (s in r8.activeImus) {
-			val altRad = extractTop2AltRad(coarse, s, r8.phiRad[s]) ?: continue
-			val single = intArrayOf(s)
-			for (v in 0..1) {
-				val variant = if (v == 0) VAR_A else VAR_B
-				val pert = perturbBodyState(r8, single, variant, phiOverrideSlot = s, phiOverrideRad = altRad)
-				val cStats = evalBodyDevWithP8(
-					precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
-					r8, pert.phiRad, pert.dyRad, pert.dxRad, pert.dzRad, pert.uRt,
-					bodyCache = bodyCache,
-					p8FastCache = p8FastCache,
-				)
-				rows.add(BodyCandRow(KIND_TOP2_S1, single, (cStats[0] - baseDev) / s2Eff, pert))
+			if (nWorkers <= 1 || !CalibV34Parallel.parallelEnabled) {
+				for (c in 0 until nCands) {
+					checkCalculation()
+					outRows[c] = evalOneBodyCand(
+						precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
+						r8, baseDev, s2Eff, bodyCache, p8FastCache, specs[c], null,
+					)
+				}
+			} else {
+				val nextIdx = AtomicInteger(0)
+				CalibV34Parallel.runWorkers(nWorkers) { w, _ ->
+					val scratch = if (w == 0) null else CalibV34BodySolver.createR11FrozenScratch(bodyCache)
+					while (true) {
+						checkCalculation()
+						val c = nextIdx.getAndIncrement()
+						if (c >= nCands) break
+						outRows[c] = evalOneBodyCand(
+							precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
+							r8, baseDev, s2Eff, bodyCache, p8FastCache, specs[c], scratch,
+						)
+					}
+				}
 			}
-		}
 
-		// 3. dy 180-deg trap rescue candidates for |dy_i| > 45 deg
-		val dyVars = intArrayOf(VAR_DY_KEEP, VAR_DY_FLIP_A, VAR_DY_FLIP_B)
-		for (s in r8.activeImus) {
-			val dyDeg = abs(IkMath.wrapDeg(r8.dyRad[s] * RAD2DEG))
-			if (dyDeg <= DY_OUTLIER_DEG) continue
-			val single = intArrayOf(s)
-			for (variant in dyVars) {
-				val pert = perturbBodyState(r8, single, variant, resetDy = true)
-				val cStats = evalBodyDevWithP8(
-					precond, polarity, regimes, balance, coarse, bodyBand, config, segmentMask,
-					r8, pert.phiRad, pert.dyRad, pert.dxRad, pert.dzRad, pert.uRt,
-					bodyCache = bodyCache,
-					p8FastCache = p8FastCache,
-				)
-				rows.add(BodyCandRow(KIND_DY_TRAP, single, (cStats[0] - baseDev) / s2Eff, pert))
+			val rows = ArrayList<BodyCandRow>(nCands)
+			for (c in 0 until nCands) {
+				val row = outRows[c]
+				if (row != null) rows.add(row)
 			}
+			return BodyScanResult(baseDev, s2Eff, rows)
+		} finally {
+			bodyCache.ctx.releaseSvfScratch()
 		}
+	}
 
-		return BodyScanResult(baseDev, s2Eff, rows)
+	internal fun scanBodyCandidateDeltasForTest(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		regimes: CalibV34RegimesResult,
+		balance: CalibV34BalanceResult,
+		coarse: CalibV34CoarseResult,
+		bodyBand: CalibV34BandCopy,
+		r8: CalibV34BodyResult,
+		config: CalibV34Config,
+		segmentMask: CalibV34SegmentMask = CalibV34SegmentMask(),
+	): DoubleArray {
+		val res = scanBodyCandidates(precond, polarity, regimes, balance, coarse, bodyBand, r8, config, segmentMask)
+		val out = DoubleArray(2 + res.rows.size)
+		out[0] = res.baseDev
+		out[1] = res.s2Eff
+		for (i in res.rows.indices) out[2 + i] = res.rows[i].deltaDevNorm
+		return out
 	}
 
 	private fun scanArmCandidates(

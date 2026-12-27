@@ -550,6 +550,248 @@ class CalibV34ArmParityTest {
 	}
 
 	// -----------------------------------------------------------------------
+	// 5. Rank 1 Analytical Jacobian vs Central-FD Verification & 3x Determinism
+	// -----------------------------------------------------------------------
+	@Test
+	fun testAnalyticalJacobianMatchesCentralFd() {
+		// (a) Verify so3ExpDxzWithDerivs at zero, tiny, and large angles
+		val eMat = DoubleArray(9)
+		val dEdx = DoubleArray(9)
+		val dEdz = DoubleArray(9)
+		val eP = DoubleArray(9)
+		val eM = DoubleArray(9)
+		val hSo3 = 1e-6
+		val so3Pts = arrayOf(
+			doubleArrayOf(0.0, 0.0),
+			doubleArrayOf(1e-5, -2e-5),
+			doubleArrayOf(0.17, -0.15),
+			doubleArrayOf(-0.12, 0.09),
+		)
+		var maxSo3Err = 0.0
+		for (pt in so3Pts) {
+			val dx = pt[0]
+			val dz = pt[1]
+			CalibV34ArmSolver.so3ExpDxzWithDerivs(dx, dz, eMat, dEdx, dEdz)
+			CalibV34ArmSolver.so3ExpDxzInto(dx + hSo3, dz, eP)
+			CalibV34ArmSolver.so3ExpDxzInto(dx - hSo3, dz, eM)
+			for (i in 0 until 9) maxSo3Err = max(maxSo3Err, abs(dEdx[i] - (eP[i] - eM[i]) / (2.0 * hSo3)))
+			CalibV34ArmSolver.so3ExpDxzInto(dx, dz + hSo3, eP)
+			CalibV34ArmSolver.so3ExpDxzInto(dx, dz - hSo3, eM)
+			for (i in 0 until 9) maxSo3Err = max(maxSo3Err, abs(dEdz[i] - (eP[i] - eM[i]) / (2.0 * hSo3)))
+		}
+		assertTrue(maxSo3Err < 1e-8, "so3ExpDxzWithDerivs max FD error=$maxSo3Err >= 1e-8")
+
+		// (b) Golden 005400_fts: L/R full, chaOnly, and 1D fallback distance + gNorm <= 0.15 carry
+		val gFts = CalibV34GoldenCase.open("005400_fts")
+		val inpFts = loadGoldenArmInput(arraysCase = gFts, stageCase = gFts, loadCalibratedBones = false)
+		var overallMaxErr = 0.0
+		try {
+			for (side in 0..1) {
+				val xPert = doubleArrayOf(
+					if (side == 0) -0.92 else 0.87,
+					if (side == 0) 0.12 else -0.11,
+					0.045,
+					-0.062,
+					0.295,
+					0.365,
+					0.082,
+					0.955,
+					if (side == 0) -0.025 else 0.025,
+					0.032,
+					0.315,
+					0.0012,
+				)
+				val errFull = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+					inpFts.precond, inpFts.polarity, inpFts.regimes, inpFts.balance,
+					inpFts.r8, inpFts.armBand, inpFts.config, side, xPert,
+					chaOnly = false, frameStride = 11,
+				)
+				assertTrue(errFull[0] < 1e-6, "005400_fts side=$side full maxErr=${errFull[0]} >= 1e-6")
+				overallMaxErr = max(overallMaxErr, errFull[0])
+
+				val errCha = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+					inpFts.precond, inpFts.polarity, inpFts.regimes, inpFts.balance,
+					inpFts.r8, inpFts.armBand, inpFts.config, side, xPert,
+					chaOnly = true, frameStride = 11,
+				)
+				assertTrue(errCha[0] < 1e-6, "005400_fts side=$side chaOnly maxErr=${errCha[0]} >= 1e-6")
+				overallMaxErr = max(overallMaxErr, errCha[0])
+
+				// Force 1D fallback distance + gNorm <= 0.15 carry path (tests fh-branch in ARM_pos & ARM_CARRY)
+				val errNoGrip = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+					inpFts.precond, inpFts.polarity, inpFts.regimes, inpFts.balance,
+					inpFts.r8, inpFts.armBand, inpFts.config, side, xPert,
+					chaOnly = false, frameStride = 17, forceNoVarproGrip = true,
+				)
+				assertTrue(errNoGrip[0] < 1e-6, "005400_fts side=$side noVarproGrip maxErr=${errNoGrip[0]} >= 1e-6")
+				overallMaxErr = max(overallMaxErr, errNoGrip[0])
+			}
+		} finally {
+			inpFts.armBand.release()
+			inpFts.precond.release()
+		}
+
+		// (c) Golden 005400_am (lockBones=true, kSta=1.0 fast path)
+		val gAm = CalibV34GoldenCase.open("005400_am")
+		val inpAm = loadGoldenArmInput(arraysCase = gFts, stageCase = gAm, loadCalibratedBones = true)
+		try {
+			for (side in 0..1) {
+				val xAm = doubleArrayOf(
+					if (side == 0) -0.88 else 0.91,
+					if (side == 0) 0.08 else -0.09,
+					0.035,
+					-0.041,
+					if (side == 0) -0.02 else 0.02,
+					0.03,
+					0.32,
+					-0.0008,
+				)
+				val errAm = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+					inpAm.precond, inpAm.polarity, inpAm.regimes, inpAm.balance,
+					inpAm.r8, inpAm.armBand, inpAm.config, side, xAm,
+					chaOnly = false, frameStride = 11,
+				)
+				assertTrue(errAm[0] < 1e-6, "005400_am side=$side maxErr=${errAm[0]} >= 1e-6")
+				overallMaxErr = max(overallMaxErr, errAm[0])
+			}
+		} finally {
+			inpAm.armBand.release()
+			inpAm.precond.release()
+		}
+
+		// (d) Synthetic 180 s spline_t0 FTS with active multi-knot drift, kSta=1.02, dx=dz=0, and mirrored X->-X
+		val syn = buildSyntheticArmScenario(
+			durationS = 180.0,
+			standAnchorIdx = 9000,
+			side = 0,
+			phiTrueRad = 0.72,
+			dyTrueRad = 0.11,
+			dxTrueRad = 0.0,
+			dzTrueRad = 0.0,
+			totalDriftDeg = 45.0,
+			lockBones = false,
+			kStaTrue = 1.02,
+		)
+		val mirSyn = mirrorScenarioX(syn)
+		try {
+			// Active fwdDot < 0 test via intentionally rotated dy (+2.4 rad) + kSta=1.02 + dx=dz=0
+			val xSyn = doubleArrayOf(
+				0.72, 2.40, 0.0, 0.0,
+				0.295, 0.365, 0.085, 1.02,
+				-0.02, 0.025, 0.30,
+				0.04, 0.02, -0.01, -0.03, -0.05,
+			)
+			val errSyn = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+				syn.precond, syn.polarity, syn.regimes, syn.balance,
+				syn.r8, syn.armBand, syn.config, side = 0, xOverride = xSyn,
+				chaOnly = false, frameStride = 29,
+			)
+			assertTrue(errSyn[0] < 1e-6, "synth 180s spline_t0 maxErr=${errSyn[0]} >= 1e-6")
+			overallMaxErr = max(overallMaxErr, errSyn[0])
+
+			val xMir = doubleArrayOf(
+				-0.72, -2.40, 0.0, 0.0,
+				0.295, 0.365, 0.085, 1.02,
+				0.02, 0.025, 0.30,
+				-0.04, -0.02, 0.01, 0.03, 0.05,
+			)
+			val errMir = CalibV34ArmSolver.verifyFrameJacobianVsCentralFdForTest(
+				mirSyn.precond, mirSyn.polarity, mirSyn.regimes, mirSyn.balance,
+				mirSyn.r8, mirSyn.armBand, mirSyn.config, side = 1, xOverride = xMir,
+				chaOnly = false, frameStride = 29,
+			)
+			assertTrue(errMir[0] < 1e-6, "mirrored synth 180s spline_t0 maxErr=${errMir[0]} >= 1e-6")
+			overallMaxErr = max(overallMaxErr, errMir[0])
+		} finally {
+			syn.armBand.release()
+			syn.precond.release()
+			mirSyn.armBand.release()
+			mirSyn.precond.release()
+		}
+
+		println("[CalibV34ArmParityTest] Analytical vs central-FD Jacobian: maxSo3Err=$maxSo3Err, overallMaxErr=$overallMaxErr")
+		assertTrue(overallMaxErr < 1e-6)
+	}
+
+	@Test
+	fun testArmsSolve3xDeterminismAndParallelParity() {
+		val gFts = CalibV34GoldenCase.open("005400_fts")
+		val gAm = CalibV34GoldenCase.open("005400_am")
+		val cases = arrayOf(
+			Pair("005400_fts", loadGoldenArmInput(arraysCase = gFts, stageCase = gFts, loadCalibratedBones = false)),
+			Pair("005400_am", loadGoldenArmInput(arraysCase = gFts, stageCase = gAm, loadCalibratedBones = true)),
+		)
+		try {
+			for ((label, inp) in cases) {
+				val seq = try {
+					CalibV34Parallel.parallelEnabled = false
+					CalibV34ArmSolver.runArmsSolve(
+						inp.precond,
+						inp.polarity,
+						inp.regimes,
+						inp.balance,
+						inp.r8,
+						inp.armBand,
+						inp.config,
+					)
+				} finally {
+					CalibV34Parallel.parallelEnabled = true
+				}
+				for (runIdx in 0 until 3) {
+					val par = CalibV34ArmSolver.runArmsSolve(
+						inp.precond,
+						inp.polarity,
+						inp.regimes,
+						inp.balance,
+						inp.r8,
+						inp.armBand,
+						inp.config,
+					)
+					assertArmBitExact("$label run=$runIdx L", seq.left, par.left)
+					assertArmBitExact("$label run=$runIdx R", seq.right, par.right)
+				}
+			}
+		} finally {
+			for ((_, inp) in cases) {
+				inp.armBand.release()
+				inp.precond.release()
+			}
+		}
+	}
+
+	private fun assertArmBitExact(tag: String, expected: CalibV34ArmSingleResult, actual: CalibV34ArmSingleResult) {
+		assertEquals(expected.solved, actual.solved, "$tag solved mismatch")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.phiRad), java.lang.Double.doubleToRawLongBits(actual.phiRad), "$tag phiRad")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.dyRad), java.lang.Double.doubleToRawLongBits(actual.dyRad), "$tag dyRad")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.dxRad), java.lang.Double.doubleToRawLongBits(actual.dxRad), "$tag dxRad")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.dzRad), java.lang.Double.doubleToRawLongBits(actual.dzRad), "$tag dzRad")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.lUaM), java.lang.Double.doubleToRawLongBits(actual.lUaM), "$tag lUaM")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.kSta), java.lang.Double.doubleToRawLongBits(actual.kSta), "$tag kSta")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.el3dRmsM), java.lang.Double.doubleToRawLongBits(actual.el3dRmsM), "$tag el3dRmsM")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.localSigmaDeg), java.lang.Double.doubleToRawLongBits(actual.localSigmaDeg), "$tag localSigmaDeg")
+		assertEquals(java.lang.Double.doubleToRawLongBits(expected.localGamma), java.lang.Double.doubleToRawLongBits(actual.localGamma), "$tag localGamma")
+		for (i in 0 until 3) {
+			assertEquals(
+				java.lang.Double.doubleToRawLongBits(expected.dCtrlElbow[i]),
+				java.lang.Double.doubleToRawLongBits(actual.dCtrlElbow[i]),
+				"$tag dCtrlElbow[$i]",
+			)
+		}
+		val expH = expected.hPoseFlat
+		val actH = actual.hPoseFlat
+		assertEquals(expH?.size, actH?.size, "$tag hPoseFlat size")
+		if (expH != null && actH != null) {
+			for (i in expH.indices) {
+				assertEquals(
+					java.lang.Double.doubleToRawLongBits(expH[i]),
+					java.lang.Double.doubleToRawLongBits(actH[i]),
+					"$tag hPoseFlat[$i]",
+				)
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
 	// Isolated Golden Loader (reads frozen r1_r4 / r5 / r6 / r8_pre directly)
 	// -----------------------------------------------------------------------
 	private fun loadGoldenArmInput(

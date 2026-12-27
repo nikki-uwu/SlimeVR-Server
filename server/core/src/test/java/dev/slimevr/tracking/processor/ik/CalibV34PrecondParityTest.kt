@@ -608,4 +608,74 @@ class CalibV34PrecondParityTest {
 		val wn = sqrt(sx * sx + sy * sy + sz * sz)
 		return atan2(0.5 * wn, 0.5 * (tr - 1.0)) * IkDefaults.RAD_TO_DEG
 	}
+
+	@Test
+	fun testRank3PrecondParallelFused3AndRepeatabilityBitExact() {
+		val g = CalibV34GoldenCase.open("005400_fts")
+		val binFile = g.resolveSlimebinFile()
+
+		fun assertPrecondBitExact(tag: String, ref: CalibV34PrecondResult, got: CalibV34PrecondResult) {
+			assertEquals(ref.nGrid, got.nGrid, "$tag nGrid")
+			for (s in 0 until NUM_SENSORS) {
+				val a = ref.sensors[s]!!
+				val b = got.sensors[s]!!
+				assertEquals(a.present, b.present, "$tag s[$s] present")
+				assertEquals(a.validRawCount, b.validRawCount, "$tag s[$s] validRawCount")
+				assertEquals(a.droppedBaseBad, b.droppedBaseBad, "$tag s[$s] droppedBaseBad")
+				assertEquals(a.droppedArtifactFault, b.droppedArtifactFault, "$tag s[$s] droppedArtifactFault")
+				for (i in 0 until ref.nGrid) {
+					assertEquals(a.flags[i], b.flags[i], "$tag s[$s] flags[$i]")
+					if (a.bqFlags != null && b.bqFlags != null) {
+						assertEquals(a.bqFlags!![i], b.bqFlags!![i], "$tag s[$s] bqFlags[$i]")
+					}
+					assertEquals(java.lang.Float.floatToRawIntBits(a.qx[i]), java.lang.Float.floatToRawIntBits(b.qx[i]), "$tag s[$s] qx[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.qy[i]), java.lang.Float.floatToRawIntBits(b.qy[i]), "$tag s[$s] qy[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.qz[i]), java.lang.Float.floatToRawIntBits(b.qz[i]), "$tag s[$s] qz[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.qw[i]), java.lang.Float.floatToRawIntBits(b.qw[i]), "$tag s[$s] qw[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.vx[i]), java.lang.Float.floatToRawIntBits(b.vx[i]), "$tag s[$s] vx[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.vy[i]), java.lang.Float.floatToRawIntBits(b.vy[i]), "$tag s[$s] vy[$i]")
+					assertEquals(java.lang.Float.floatToRawIntBits(a.vz[i]), java.lang.Float.floatToRawIntBits(b.vz[i]), "$tag s[$s] vz[$i]")
+				}
+			}
+		}
+
+		val savedPar = CalibV34Parallel.parallelEnabled
+		val savedF3 = CalibV34Precond.fused3Enabled
+		var ref1t1ch: CalibV34PrecondResult? = null
+		try {
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34Precond.fused3Enabled = false
+			val srcRef = CalibV34SlimebinSource(binFile)
+			ref1t1ch = CalibV34Precond.preconditionStreams(srcRef)
+			val refMask = srcRef.handRotRawOpenVrMask
+
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34Precond.fused3Enabled = true
+			val src1t3ch = CalibV34SlimebinSource(binFile)
+			val got1t3ch = CalibV34Precond.preconditionStreams(src1t3ch)
+			try {
+				assertEquals(refMask, src1t3ch.handRotRawOpenVrMask, "1T_3ch handRotRawOpenVrMask")
+				assertPrecondBitExact("1T_fused3_vs_1ch", ref1t1ch, got1t3ch)
+			} finally {
+				got1t3ch.release()
+			}
+
+			CalibV34Parallel.parallelEnabled = true
+			CalibV34Precond.fused3Enabled = true
+			for (rep in 1..3) {
+				val srcPar = CalibV34SlimebinSource(binFile)
+				val gotPar = CalibV34Precond.preconditionStreams(srcPar)
+				try {
+					assertEquals(refMask, srcPar.handRotRawOpenVrMask, "parallel_rep$rep handRotRawOpenVrMask")
+					assertPrecondBitExact("parallel_rep$rep", ref1t1ch, gotPar)
+				} finally {
+					gotPar.release()
+				}
+			}
+		} finally {
+			CalibV34Parallel.parallelEnabled = savedPar
+			CalibV34Precond.fused3Enabled = savedF3
+			ref1t1ch?.release()
+		}
+	}
 }

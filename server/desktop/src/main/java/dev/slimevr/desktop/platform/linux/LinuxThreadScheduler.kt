@@ -109,7 +109,6 @@ object LinuxThreadScheduler {
 		lowImpact: Boolean,
 		lib: LibCSched,
 	): ApplyResult = when (role) {
-		IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER,
 		IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER,
 		IkThreadSchedulerHook.ThreadRole.AUTO_HEADING_WORKER,
 		-> {
@@ -151,6 +150,7 @@ object LinuxThreadScheduler {
 			}
 		}
 
+		IkThreadSchedulerHook.ThreadRole.CALIB_SOLVER,
 		IkThreadSchedulerHook.ThreadRole.BACKGROUND_IO,
 		IkThreadSchedulerHook.ThreadRole.LATENCY_CRITICAL_SERVER,
 		-> ApplyResult(

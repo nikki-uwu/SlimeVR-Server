@@ -706,4 +706,62 @@ class CalibV34RegimesCoarseParityTest {
 			assertEquals(0.0, phi[IMU_L_TH], 0.0)
 		}
 	}
+
+	@Test
+	fun testRank3KdTreePermParallelAndRepeatabilityBitExact() {
+		val f = loadFrozenR1R4("005400_fts")
+		val r5 = CalibV34Regimes.runRegimesAndAutoId(
+			precond = f.precond,
+			bodyBand = f.bodyBand,
+			polarity = f.polarity,
+			runAutoid = false,
+			strapBand = f.strapBand,
+		)
+
+		fun runBal(): CalibV34BalanceResult = CalibV34Regimes.runPoseBalance(
+			precond = f.precond,
+			regimes = r5,
+			bodyBand = f.bodyBand,
+			armBand = f.armBand,
+			strapBand = f.strapBand,
+		)
+
+		fun assertBalBitExact(tag: String, ref: CalibV34BalanceResult, got: CalibV34BalanceResult) {
+			for (s in 0 until NUM_SUBSYS) {
+				val a = ref.subsystems[s]
+				val b = got.subsystems[s]
+				assertEquals(a.available, b.available, "$tag sub[$s] available")
+				assertEquals(a.nValid, b.nValid, "$tag sub[$s] nValid")
+				assertEquals(java.lang.Double.doubleToRawLongBits(a.sumWS), java.lang.Double.doubleToRawLongBits(b.sumWS), "$tag sub[$s] sumWS")
+				assertEquals(java.lang.Double.doubleToRawLongBits(a.nEff), java.lang.Double.doubleToRawLongBits(b.nEff), "$tag sub[$s] nEff")
+				assertEquals(a.wBal.size, b.wBal.size, "$tag sub[$s] wBal.size")
+				for (i in a.wBal.indices) {
+					assertEquals(java.lang.Float.floatToRawIntBits(a.wBal[i]), java.lang.Float.floatToRawIntBits(b.wBal[i]), "$tag sub[$s] wBal[$i]")
+				}
+			}
+		}
+
+		val savedPar = CalibV34Parallel.parallelEnabled
+		val savedPerm = CalibV34Regimes.kdPermEnabled
+		try {
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34Regimes.kdPermEnabled = false
+			val ref1tDirect = runBal()
+
+			CalibV34Parallel.parallelEnabled = false
+			CalibV34Regimes.kdPermEnabled = true
+			val got1tPerm = runBal()
+			assertBalBitExact("1T_perm_vs_direct", ref1tDirect, got1tPerm)
+
+			CalibV34Parallel.parallelEnabled = true
+			CalibV34Regimes.kdPermEnabled = true
+			for (rep in 1..3) {
+				val gotPar = runBal()
+				assertBalBitExact("parallel_rep$rep", ref1tDirect, gotPar)
+			}
+		} finally {
+			CalibV34Parallel.parallelEnabled = savedPar
+			CalibV34Regimes.kdPermEnabled = savedPerm
+		}
+	}
 }

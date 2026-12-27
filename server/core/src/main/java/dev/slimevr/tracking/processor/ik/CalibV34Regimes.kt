@@ -47,6 +47,7 @@ import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_R_UA
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_WAIST
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.hasFlag
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.imuToSensor
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -97,6 +98,12 @@ internal object CalibV34Regimes {
 	private const val MAX_EXACT_N = 3600
 	private const val MAX_VOXELS = 5000
 	private const val KD_LEAF_SIZE = 16
+	private const val KD_PERM_MAX_BYTES = 1_048_576L
+	private const val KD_PAR_MIN_VOX = 256
+	private const val KD_PAR_CHUNK = 64
+
+	@Volatile
+	internal var kdPermEnabled: Boolean = true
 
 	private val SUBSYS_H = doubleArrayOf(0.14, 0.14, 0.14, 0.14, 0.16, 0.18)
 
@@ -4048,10 +4055,139 @@ internal object CalibV34Regimes {
 
 		val cutoffSq = cutoff * cutoff
 		val rhoVox = DoubleArray(nVox)
-		val qStack = IntArray(64)
-		val qPt = DoubleArray(d)
+		val usePerm = kdPermEnabled && nVox.toLong() * (d.toLong() + 1L) * 8L <= KD_PERM_MAX_BYTES
+		val cVoxPerm: DoubleArray?
+		val mVoxPerm: DoubleArray?
+		if (usePerm) {
+			val cp = DoubleArray(nVox * d)
+			val mp = DoubleArray(nVox)
+			for (k in 0 until nVox) {
+				val u = perm[k]
+				mp[k] = mVox[u]
+				System.arraycopy(cVox, u * d, cp, k * d, d)
+			}
+			cVoxPerm = cp
+			mVoxPerm = mp
+		} else {
+			cVoxPerm = null
+			mVoxPerm = null
+		}
 
-		for (v in 0 until nVox) {
+		val canParallel = nVox >= KD_PAR_MIN_VOX &&
+			CalibV34Parallel.parallelEnabled &&
+			CalibV34Parallel.maxConcurrency > 1
+		if (canParallel) {
+			val nChunks = (nVox + KD_PAR_CHUNK - 1) / KD_PAR_CHUNK
+			val nW = min(CalibV34Parallel.maxConcurrency, nChunks)
+			val nextP = AtomicInteger(0)
+			CalibV34Parallel.runWorkers(nW) { _, _ ->
+				val qStack = IntArray(64)
+				val qPt = DoubleArray(d)
+				while (true) {
+					checkCalculation()
+					val loP = nextP.getAndAdd(KD_PAR_CHUNK)
+					if (loP >= nVox) break
+					val hiP = min(loP + KD_PAR_CHUNK, nVox)
+					if (cVoxPerm != null && mVoxPerm != null) {
+						queryFlatKdTreeChunkPerm(
+							cVoxPerm, mVoxPerm, perm, splitDim, splitVal, leftIdx, rightIdx,
+							d, cutoffSq, loP, hiP, qStack, qPt, rhoVox,
+						)
+					} else {
+						queryFlatKdTreeChunkDirect(
+							cVox, mVox, perm, splitDim, splitVal, leftIdx, rightIdx,
+							d, cutoffSq, loP, hiP, qStack, qPt, rhoVox,
+						)
+					}
+				}
+			}
+		} else {
+			val qStack = IntArray(64)
+			val qPt = DoubleArray(d)
+			if (cVoxPerm != null && mVoxPerm != null) {
+				queryFlatKdTreeChunkPerm(
+					cVoxPerm, mVoxPerm, perm, splitDim, splitVal, leftIdx, rightIdx,
+					d, cutoffSq, 0, nVox, qStack, qPt, rhoVox,
+				)
+			} else {
+				queryFlatKdTreeChunkDirect(
+					cVox, mVox, perm, splitDim, splitVal, leftIdx, rightIdx,
+					d, cutoffSq, 0, nVox, qStack, qPt, rhoVox,
+				)
+			}
+		}
+		return rhoVox
+	}
+
+	private fun queryFlatKdTreeChunkPerm(
+		cVoxPerm: DoubleArray,
+		mVoxPerm: DoubleArray,
+		perm: IntArray,
+		splitDim: IntArray,
+		splitVal: DoubleArray,
+		leftIdx: IntArray,
+		rightIdx: IntArray,
+		d: Int,
+		cutoffSq: Double,
+		loP: Int,
+		hiP: Int,
+		qStack: IntArray,
+		qPt: DoubleArray,
+		rhoVox: DoubleArray,
+	) {
+		for (p in loP until hiP) {
+			val baseP = p * d
+			for (j in 0 until d) qPt[j] = cVoxPerm[baseP + j]
+			var acc = 0.0
+			var sp = 1
+			qStack[0] = 0
+			while (sp > 0) {
+				val nid = qStack[--sp]
+				val dim = splitDim[nid]
+				if (dim < 0) {
+					val lo = leftIdx[nid]
+					val hi = rightIdx[nid]
+					for (k in lo until hi) {
+						val baseK = k * d
+						var d2 = 0.0
+						for (j in 0 until d) {
+							val diff = qPt[j] - cVoxPerm[baseK + j]
+							d2 += diff * diff
+							if (d2 > cutoffSq) break
+						}
+						if (d2 <= cutoffSq) {
+							acc += mVoxPerm[k] * exp(-0.5 * d2)
+						}
+					}
+				} else {
+					val diff = qPt[dim] - splitVal[nid]
+					val near = if (diff <= 0.0) leftIdx[nid] else rightIdx[nid]
+					val far = if (diff <= 0.0) rightIdx[nid] else leftIdx[nid]
+					if (diff * diff <= cutoffSq) qStack[sp++] = far
+					qStack[sp++] = near
+				}
+			}
+			rhoVox[perm[p]] = max(acc, mVoxPerm[p])
+		}
+	}
+
+	private fun queryFlatKdTreeChunkDirect(
+		cVox: DoubleArray,
+		mVox: DoubleArray,
+		perm: IntArray,
+		splitDim: IntArray,
+		splitVal: DoubleArray,
+		leftIdx: IntArray,
+		rightIdx: IntArray,
+		d: Int,
+		cutoffSq: Double,
+		loV: Int,
+		hiV: Int,
+		qStack: IntArray,
+		qPt: DoubleArray,
+		rhoVox: DoubleArray,
+	) {
+		for (v in loV until hiV) {
 			val baseV = v * d
 			for (j in 0 until d) qPt[j] = cVox[baseV + j]
 			var acc = 0.0
@@ -4086,7 +4222,6 @@ internal object CalibV34Regimes {
 			}
 			rhoVox[v] = max(acc, mVox[v])
 		}
-		return rhoVox
 	}
 
 	private fun nthElementKd(
