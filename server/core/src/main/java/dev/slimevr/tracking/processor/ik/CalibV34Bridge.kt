@@ -1186,6 +1186,7 @@ internal object CalibV34Bridge {
 		r12: CalibV34ObsResult,
 		mountConfident: BooleanArray,
 		quarantinedMask: Int,
+		handRotRawOpenVrMask: Int = 0,
 	): BonesArmsExport {
 		val left = r9.left
 		val right = r9.right
@@ -1222,7 +1223,7 @@ internal object CalibV34Bridge {
 
 		val armCalMask = (if (armsSolved && leftValid && mountConfident[SLOT_L_UA]) 1 else 0) or
 			(if (armsSolved && rightValid && mountConfident[SLOT_R_UA]) 2 else 0)
-		val armGripRayAndDist = buildArmGripRayAndDist(r9, mountConfident, armCalMask)
+		val armGripRayAndDist = buildArmGripRayAndDist(r9, mountConfident, armCalMask, handRotRawOpenVrMask)
 
 		val bonesM: DoubleArray
 		val boneSigmaM: DoubleArray
@@ -1351,7 +1352,7 @@ internal object CalibV34Bridge {
 		}
 	}
 
-	private fun extractLowerArmFromGripM(arm: CalibV34ArmSingleResult, config: SolveConfig): Double {
+	internal fun extractLowerArmFromGripM(arm: CalibV34ArmSingleResult, config: SolveConfig): Double {
 		if (!arm.solved || !arm.usedVarproGrip) return Double.NaN
 		val g = arm.dCtrlElbow
 		if (g.size < 3 || !g[0].isFinite() || !g[1].isFinite() || !g[2].isFinite()) return Double.NaN
@@ -1373,10 +1374,11 @@ internal object CalibV34Bridge {
 		return if (lLa.isFinite()) lLa.coerceIn(0.18, 0.40) else Double.NaN
 	}
 
-	private fun buildArmGripRayAndDist(
+	internal fun buildArmGripRayAndDist(
 		r9: CalibV34ArmsResult,
 		mountConfident: BooleanArray,
 		armCalMask: Int,
+		handRotRawOpenVrMask: Int = 0,
 	): DoubleArray? {
 		if (armCalMask == 0) return null
 		val out8 = DoubleArray(8)
@@ -1387,9 +1389,13 @@ internal object CalibV34Bridge {
 			if (!arm.solved || !arm.usedVarproGrip || !mountConfident[SLOT_L_UA + side]) continue
 			val g = arm.dCtrlElbow
 			if (g.size < 3) continue
-			val gx = g[0]
+			val rawOpenVr = (handRotRawOpenVrMask and (1 shl side)) != 0
+			// Export in canonical HalfHorizontal (-Z) controller frame matching BackgroundSamples.
+			// Live IkCaptureBuffer already normalizes hands to HalfHorizontal (mask=0); offline
+			// SLIMEHR2 raw OpenVR (+Z) inputs set mask bit side and transform via Ry(180): (-gx, +gy, -gz).
+			val gx = if (rawOpenVr) -g[0] else g[0]
 			val gy = g[1]
-			val gz = g[2]
+			val gz = if (rawOpenVr) -g[2] else g[2]
 			if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) continue
 			val d = sqrt(gx * gx + gy * gy + gz * gz)
 			if (d.isFinite() && d > 0.20 && d < 0.55) {
@@ -2067,6 +2073,7 @@ internal object CalibV34Bridge {
 			r12,
 			mount.mountConfident,
 			pol.quarantinedMask,
+			input.handRotRawOpenVrMask,
 		)
 
 		val peakTiltDeg = DoubleArray(MAX_BODY_SLOTS)

@@ -4,6 +4,8 @@ import dev.slimevr.config.ArmsResetModes
 import dev.slimevr.tracking.processor.skeleton.HighRateRecorder
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.udp.TrackerDataType
 import dev.slimevr.tracking.trackers.udp.UDPDevice
 import kotlin.math.max
 import kotlin.math.min
@@ -205,6 +207,17 @@ internal class IkCaptureBuffer(val slots: Int = UnifiedCalibrationSolver.MAX_BOD
 				val qz: Float
 				val qw: Float
 				if (useRealOpt) {
+					val isHmdHead = tr.isHmd && tr.trackerPosition == TrackerPosition.HEAD
+					if (tr.allowReset &&
+						!(tr.isComputed && tr.isInternal) &&
+						tr.trackerDataType == TrackerDataType.ROTATION &&
+						!isHmdHead
+					) {
+						// Match Tracker.writePhysicsRotationXyzw() / applyRotationFixes() with zero
+						// allocations: applies the tracker's actual mountingOrientation (HalfHorizontal
+						// by default on SteamVR controllers) plus any active reset/drift fixes in place.
+						tr.resetsHandler.applyReferenceAndDriftXyzw(optRot, 0, false)
+					}
 					qx = optRot[0]
 					qy = optRot[1]
 					qz = optRot[2]

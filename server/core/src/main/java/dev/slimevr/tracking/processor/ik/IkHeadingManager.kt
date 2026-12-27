@@ -546,7 +546,11 @@ class IkHeadingManager(
 
 	private fun syncCalibratedArmContext(armCalMask: Int, gripRayAndDist: DoubleArray?) {
 		val cleanMask = armCalMask and 3
-		val cleanGrip = if (gripRayAndDist != null && gripRayAndDist.size == 8) gripRayAndDist.copyOf() else null
+		val cleanGrip = if (gripRayAndDist != null && gripRayAndDist.size == 8) {
+			gripRayAndDist.copyOf().also { BackgroundArmV2.normalizeLegacyArmGripArrayInPlace(it) }
+		} else {
+			null
+		}
 		savedArmCalibratedMask = cleanMask
 		savedArmGripRayAndDist = cleanGrip
 		backgroundReferenceEstimator.setCalibratedArmContext(cleanMask, cleanGrip)

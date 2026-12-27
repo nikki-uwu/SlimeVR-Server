@@ -737,6 +737,14 @@ internal class CalibV34SlimebinSource(
 	private val nano0: Long
 	private var connectedMask: Int = -1
 
+	/**
+	 * Per-hand bitmask (bit 0 = L_HAND, bit 1 = R_HAND) classifying each hand stream as RAW OpenVR
+	 * (+Z) by strict majority (`2 * optOvrCount > validCount`) over non-paused connected frames.
+	 * Mixed per-frame toggling mid-capture is not re-normalized per frame.
+	 */
+	var handRotRawOpenVrMask: Int = 0
+		private set
+
 	init {
 		require(binFile.isFile) { "Missing slimebin: ${binFile.absolutePath}" }
 		RandomAccessFile(binFile, "r").use { raf ->
@@ -804,6 +812,10 @@ internal class CalibV34SlimebinSource(
 	override fun maxConnectedSampleTimeS(): Double {
 		var tMax = 0.0
 		var connMask = 0
+		var handValidL = 0
+		var handValidR = 0
+		var handOvrL = 0
+		var handOvrR = 0
 		RandomAccessFile(binFile, "r").use { raf ->
 			val buf = ByteArray(CHUNK_RECS * recBytes)
 			val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
@@ -824,6 +836,13 @@ internal class CalibV34SlimebinSource(
 					for (o in 0 until 3) {
 						if (((flags ushr (12 + o)) and 1) != 0) {
 							connMask = connMask or (1 shl o)
+							if (isSlimeHr2 && o == 1) {
+								handValidL++
+								if (((flags ushr 27) and 1) != 0) handOvrL++
+							} else if (isSlimeHr2 && o == 2) {
+								handValidR++
+								if (((flags ushr 28) and 1) != 0) handOvrR++
+							}
 							val age = bb.getFloat(base + 24 + o * natStride + (natStride - 4)).toDouble()
 							if (age.isFinite() && age > -0.5) {
 								val ts = tRec - age * 1e-3
@@ -845,7 +864,11 @@ internal class CalibV34SlimebinSource(
 				idx += take
 			}
 		}
+		var rawOpenVrHandMask = 0
+		if (handValidL > 0 && handOvrL.toLong() * 2L > handValidL.toLong()) rawOpenVrHandMask = rawOpenVrHandMask or 1
+		if (handValidR > 0 && handOvrR.toLong() * 2L > handValidR.toLong()) rawOpenVrHandMask = rawOpenVrHandMask or 2
 		connectedMask = connMask
+		handRotRawOpenVrMask = rawOpenVrHandMask
 		return tMax
 	}
 
@@ -883,6 +906,8 @@ internal class CalibV34SlimebinSource(
 		val natStride = if (isSlimeHr2) 56 else 32
 		val imuBase = 24 + 3 * natStride
 		val imuStride = if (isSlimeHr2) 52 else 48
+		var handValidCount = 0
+		var handOvrCount = 0
 
 		RandomAccessFile(binFile, "r").use { raf ->
 			val buf = ByteArray(CHUNK_RECS * recBytes)
@@ -917,7 +942,12 @@ internal class CalibV34SlimebinSource(
 							avx!![r] = bb.getFloat(off + 40)
 							avy!![r] = bb.getFloat(off + 44)
 							avz!![r] = bb.getFloat(off + 48)
-							openVrActive!![r] = ((flags ushr (26 + sensorIdx)) and 1) != 0
+							val isOvr = ((flags ushr (26 + sensorIdx)) and 1) != 0
+							openVrActive!![r] = isOvr
+							if (!pause[r] && connected[r] && sensorIdx in 1..2) {
+								handValidCount++
+								if (isOvr) handOvrCount++
+							}
 							bb.getFloat(off + 52)
 						} else {
 							bb.getFloat(off + 28)
@@ -945,6 +975,14 @@ internal class CalibV34SlimebinSource(
 					}
 				}
 				idx += take
+			}
+		}
+		if (isSlimeHr2 && sensorIdx in 1..2) {
+			val bit = 1 shl (sensorIdx - 1)
+			handRotRawOpenVrMask = if (handValidCount > 0 && handOvrCount.toLong() * 2L > handValidCount.toLong()) {
+				handRotRawOpenVrMask or bit
+			} else {
+				handRotRawOpenVrMask and bit.inv()
 			}
 		}
 

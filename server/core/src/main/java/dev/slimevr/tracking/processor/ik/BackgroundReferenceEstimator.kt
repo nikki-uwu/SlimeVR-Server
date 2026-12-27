@@ -502,13 +502,27 @@ class BackgroundReferenceEstimator @JvmOverloads constructor(
 				if (dEff !in 0.20..0.55) continue
 				val norm = sqrt(cx * cx + cy * cy + cz * cz)
 				if (!norm.isFinite() || norm !in 0.9..1.1) continue
-				calibratedGripRayAndDist[base] = cx / norm
-				calibratedGripRayAndDist[base + 1] = cy / norm
-				calibratedGripRayAndDist[base + 2] = cz / norm
+				var ux = cx / norm
+				val uy = cy / norm
+				var uz = cz / norm
+				if (BackgroundArmV2.isLegacyRawOpenVrGripRay(side, ux, uy, uz)) {
+					ux = -ux
+					uz = -uz
+					BackgroundArmV2.logLegacyGripAutoCorrectionOnce()
+				}
+				calibratedGripRayAndDist[base] = ux
+				calibratedGripRayAndDist[base + 1] = uy
+				calibratedGripRayAndDist[base + 2] = uz
 				calibratedGripRayAndDist[base + 3] = dEff
 				calibratedGripValidMask = calibratedGripValidMask or (1 shl side)
 			}
 		}
+	}
+
+	@Synchronized
+	internal fun copyCalibratedGripForTest(out8: DoubleArray): Int {
+		calibratedGripRayAndDist.copyInto(out8, endIndex = minOf(8, out8.size))
+		return calibratedGripValidMask
 	}
 
 	@Synchronized

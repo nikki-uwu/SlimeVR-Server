@@ -9,7 +9,9 @@ import dev.slimevr.tracking.processor.ik.IkMath.medianInPlace
 import dev.slimevr.tracking.processor.ik.IkMath.sq
 import dev.slimevr.tracking.processor.ik.IkMath.wrapDeg
 import dev.slimevr.tracking.processor.ik.IkMath.wrapRad
+import io.eiren.util.logging.LogManager
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -63,6 +65,69 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		private const val M_ROT_HI = 0.6770
 		private const val M_HSH_LO = 0.7465
 		private const val M_HSH_HI = 0.9743
+
+		// Canonical HalfHorizontal (-Z) Quest Pro grip-to-elbow ray prior
+		private const val GRIP_PRIOR_HH_X_ABS = 0.28
+		private const val GRIP_PRIOR_HH_Y = 0.57
+		private const val GRIP_PRIOR_HH_Z = -0.77
+		private val GRIP_PRIOR_HH_NORM = sqrt(
+			GRIP_PRIOR_HH_X_ABS *
+				GRIP_PRIOR_HH_X_ABS +
+				GRIP_PRIOR_HH_Y *
+				GRIP_PRIOR_HH_Y +
+				GRIP_PRIOR_HH_Z *
+				GRIP_PRIOR_HH_Z,
+		)
+		private val GRIP_PRIOR_HH_UX_ABS = GRIP_PRIOR_HH_X_ABS / GRIP_PRIOR_HH_NORM
+		private val GRIP_PRIOR_HH_UY = GRIP_PRIOR_HH_Y / GRIP_PRIOR_HH_NORM
+		private val GRIP_PRIOR_HH_UZ = GRIP_PRIOR_HH_Z / GRIP_PRIOR_HH_NORM
+		private val loggedLegacyGripFix = AtomicBoolean(false)
+
+		internal fun isLegacyRawOpenVrGripRay(side: Int, ux: Double, uy: Double, uz: Double): Boolean {
+			if (!ux.isFinite() || !uy.isFinite() || !uz.isFinite() || uz <= 0.25) return false
+			val px = if (side == 0) GRIP_PRIOR_HH_UX_ABS else -GRIP_PRIOR_HH_UX_ABS
+			val py = GRIP_PRIOR_HH_UY
+			val pz = GRIP_PRIOR_HH_UZ
+			val dotRaw = ux * px + uy * py + uz * pz
+			if (dotRaw >= 0.0) return false
+			val dotFlipped = (-ux) * px + uy * py + (-uz) * pz
+			return dotFlipped > 0.50
+		}
+
+		internal fun logLegacyGripAutoCorrectionOnce() {
+			if (loggedLegacyGripFix.compareAndSet(false, true)) {
+				LogManager.warning(
+					"[IK] Auto-corrected legacy raw-OpenVR +Z savedArmGripRayAndDist to HalfHorizontal -Z",
+				)
+			}
+		}
+
+		internal fun normalizeLegacyArmGripArrayInPlace(grip8: DoubleArray): Boolean {
+			if (grip8.size < 8) return false
+			var corrected = false
+			for (side in 0..1) {
+				val base = side * 4
+				val cx = grip8[base]
+				val cy = grip8[base + 1]
+				val cz = grip8[base + 2]
+				val d = grip8[base + 3]
+				if (!cx.isFinite() || !cy.isFinite() || !cz.isFinite() || !d.isFinite()) continue
+				if (d !in 0.20..0.55) continue
+				val n = sqrt(cx * cx + cy * cy + cz * cz)
+				if (!n.isFinite() || n <= 0.5) continue
+				val ux = cx / n
+				val uy = cy / n
+				val uz = cz / n
+				if (isLegacyRawOpenVrGripRay(side, ux, uy, uz)) {
+					grip8[base] = -ux
+					grip8[base + 1] = uy
+					grip8[base + 2] = -uz
+					corrected = true
+				}
+			}
+			if (corrected) logLegacyGripAutoCorrectionOnce()
+			return corrected
+		}
 		private const val M_WRS_LO = 0.9008
 		private const val M_WRS_HI = 0.9508
 
@@ -537,10 +602,18 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 			val cz = w.armGripRayAndDist[base + 2]
 			val d = w.armGripRayAndDist[base + 3]
 			val norm = sqrt(cx * cx + cy * cy + cz * cz)
-			if (norm > 0.5 && d in 0.20..0.55) {
-				cHat[0] = cx / norm
-				cHat[1] = cy / norm
-				cHat[2] = cz / norm
+			if (norm.isFinite() && norm > 0.5 && d in 0.20..0.55) {
+				var ux = cx / norm
+				val uy = cy / norm
+				var uz = cz / norm
+				if (isLegacyRawOpenVrGripRay(side, ux, uy, uz)) {
+					ux = -ux
+					uz = -uz
+					logLegacyGripAutoCorrectionOnce()
+				}
+				cHat[0] = ux
+				cHat[1] = uy
+				cHat[2] = uz
 				return d
 			}
 		}
@@ -561,6 +634,14 @@ internal class BackgroundArmV2(private val w: BgWindow) {
 		cHat[1] = py / pNorm
 		cHat[2] = pz / pNorm
 		return (w.geometry.lower + 0.135).coerceIn(0.25, 0.50)
+	}
+
+	internal fun resolveGripLeverForTest(side: Int, outRay3: DoubleArray): Double {
+		val d = resolveGripLever(side, w.next.arms[side])
+		outRay3[0] = cHat[0]
+		outRay3[1] = cHat[1]
+		outRay3[2] = cHat[2]
+		return d
 	}
 
 	private fun extractAndPadTail(side: Int, loTail: Int, n: Int, yStandRef: Double): Boolean {
