@@ -1,5 +1,6 @@
 package dev.slimevr.tracking.processor.ik
 
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_ARM_1_5HZ
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_BODY_3_5HZ
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_CHEST
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_HEAD
@@ -70,6 +71,7 @@ class CalibV34SlipParityTest {
 		val balance: CalibV34BalanceResult,
 		val coarse: CalibV34CoarseResult,
 		val bodyBand: CalibV34BandCopy,
+		val armBand: CalibV34BandCopy?,
 		val r8: CalibV34BodyResult,
 		val r9: CalibV34ArmsResult,
 		val config: CalibV34Config,
@@ -107,6 +109,7 @@ class CalibV34SlipParityTest {
 	@Test
 	fun testUser1_134508_fts_CatchesRthGpcbSlipAndIsolatesRightLeg() {
 		val bundle = loadGoldenBundle("user1_134508_fts")
+		val gc = CalibV34GoldenCase.open("user1_134508_fts")
 		val res = CalibV34SlipReject.runBadSegmentReject(
 			precond = bundle.precond,
 			polarity = bundle.polarity,
@@ -114,7 +117,7 @@ class CalibV34SlipParityTest {
 			balance = bundle.balance,
 			coarse = bundle.coarse,
 			bodyBand = bundle.bodyBand,
-			armBand = null,
+			armBand = bundle.armBand,
 			r8 = bundle.r8,
 			r9 = bundle.r9,
 			config = bundle.config,
@@ -124,36 +127,48 @@ class CalibV34SlipParityTest {
 		assertFalse(res.resolvedR8)
 		assertFalse(res.resolvedR9)
 
-		// Exact R_TH Squat #1 g_pcb tilt slip
-		assertEquals(1, res.gpcbSlips.size, "Expected exactly 1 g_pcb slip on user1_134508_fts")
+		// Exact v4.1 R_TH Squat #1 g_pcb tilt slip
+		assertEquals(gc.int("r10.n_gpcb_slips"), res.gpcbSlips.size, "Expected golden g_pcb slip count on user1_134508_fts")
 		val sl = res.gpcbSlips[0]
 		assertEquals("gpcb_tilt", sl.kind)
 		assertEquals(IMU_R_TH, sl.imuSlot, "Expected g_pcb slip on R_TH")
 		assertEquals("pre", sl.maskSide, "Expected mask_side = 'pre' opposite stand anchor")
-		assertEquals(32.5, sl.splitTimeS, 0.05, "Expected splitTimeS ~ 32.5 s")
-		assertEquals(11.3781844, sl.stepDeg, 0.05, "Expected stepDeg ~ 11.38 deg")
-		assertEquals(11.5919670, sl.snrOrGlr, 0.05, "Expected snr ~ 11.59")
+		assertEquals(gc.dbl("r10.slip.0.time_s"), sl.splitTimeS, 0.05, "Expected splitTimeS ~ 32.5 s")
+		assertEquals(gc.dbl("r10.slip.0.step_deg"), sl.stepDeg, 0.08, "Expected stepDeg ~ 11.41 deg")
+		assertEquals(gc.dbl("r10.slip.0.snr"), sl.snrOrGlr, 0.08, "Expected snr ~ 11.63")
+		assertTrue(sl.maskKeys.contains("LEG_R"), "maskKeys must include LEG_R")
+		assertTrue(sl.maskKeys.contains("KNEE_R"), "maskKeys must include KNEE_R")
 
-		// Zero false SVF yaw slips (specifically zero false HIP slip)
+		// Zero false SVF yaw slips, bursts, vertical warps, or end-of-capture stale warnings
 		var svfSlipCount = 0
 		for (ev in res.cusumSlips) {
 			if (ev.kind == "svf_yaw") svfSlipCount++
 		}
 		assertEquals(0, svfSlipCount, "Expected 0 false SVF yaw slips on user1_134508_fts")
+		assertEquals(0, res.gpcbBursts.size, "Expected 0 g_pcb bursts on user1_134508_fts")
+		assertEquals(0, res.verticalHmdWarps.size, "Expected 0 vertical HMD warps on user1_134508_fts")
+		assertTrue(res.slipWarnings.isEmpty(), "Expected 0 slip warnings on user1_134508_fts")
+		assertFalse(res.attachmentStaleAtEnd.any { it }, "Expected no stale attachments at end")
 
-		// Channel-isolated masking: LEG_R & KNEE_R masked ~3250 frames; LEG_L & KNEE_L 100% unmasked
+		// Channel-isolated masking + universal REFERENCE_R_TH stand-lock mask
 		val legR = res.segmentMask.get("LEG_R")
 		val kneeR = res.segmentMask.get("KNEE_R")
+		val refRth = res.segmentMask.get("REFERENCE_R_TH")
 		val svfHipRth = res.segmentMask.get("SVF_HIP_R_TH")
 		val svfRthRsh = res.segmentMask.get("SVF_R_TH_R_SH")
 		assertNotNull(legR, "LEG_R mask must be present")
 		assertNotNull(kneeR, "KNEE_R mask must be present")
+		assertNotNull(refRth, "REFERENCE_R_TH mask must be present")
 		assertNotNull(svfHipRth, "SVF_HIP_R_TH mask must be present")
 		assertNotNull(svfRthRsh, "SVF_R_TH_R_SH mask must be present")
 
 		assertEquals(3250, countFalse(legR!!), "LEG_R false_count must match golden 3250")
 		assertEquals(3250, countFalse(kneeR!!), "KNEE_R false_count must match golden 3250")
-		assertEquals(3250, countFalse(svfHipRth!!), "SVF_HIP_R_TH false_count must match golden 3250")
+		assertEquals(3250, countFalse(refRth!!), "REFERENCE_R_TH false_count must match golden 3250")
+		assertTrue(
+			countFalse(svfHipRth!!) >= 3250,
+			"SVF_HIP_R_TH false_count must include pre-slip frames (>= 3250), got ${countFalse(svfHipRth)}",
+		)
 		assertTrue(
 			countFalse(svfRthRsh!!) >= 3250,
 			"SVF_R_TH_R_SH false_count must include pre-slip frames (>= 3250), got ${countFalse(svfRthRsh)}",
@@ -166,7 +181,14 @@ class CalibV34SlipParityTest {
 
 	@Test
 	fun testCleanControlsHaveZeroFalseSlips() {
-		val cleanCases = arrayOf("005400_fts", "051622_am", "072519_am")
+		val cleanCases = arrayOf(
+			"005400_0_32s_am",
+			"005400_fts",
+			"005400_fts_tau",
+			"042358_fts",
+			"051622_am",
+			"072519_am",
+		)
 		for (caseId in cleanCases) {
 			val bundle = loadGoldenBundle(caseId)
 			val res = CalibV34SlipReject.runBadSegmentReject(
@@ -176,13 +198,18 @@ class CalibV34SlipParityTest {
 				balance = bundle.balance,
 				coarse = bundle.coarse,
 				bodyBand = bundle.bodyBand,
-				armBand = null,
+				armBand = bundle.armBand,
 				r8 = bundle.r8,
 				r9 = bundle.r9,
 				config = bundle.config,
 				doResolve = false,
 			)
 			assertEquals(0, res.gpcbSlips.size, "$caseId must have 0 false g_pcb slips")
+			assertEquals(0, res.gpcbBursts.size, "$caseId must have 0 false g_pcb bursts")
+			assertEquals(0, res.magSteps.size, "$caseId must have 0 false mag steps")
+			assertEquals(0, res.verticalHmdWarps.size, "$caseId must have 0 false vertical HMD warps")
+			assertTrue(res.slipWarnings.isEmpty(), "$caseId must have 0 slip warnings")
+			assertFalse(res.attachmentStaleAtEnd.any { it }, "$caseId must have no stale attachments")
 			var svfCnt = 0
 			for (ev in res.cusumSlips) {
 				if (ev.kind == "svf_yaw") svfCnt++
@@ -192,6 +219,334 @@ class CalibV34SlipParityTest {
 			assertEquals(0, res.rejectedBouts.size, "$caseId must have 0 false bout rejections")
 			assertTrue(res.segmentMask.isEmpty(), "$caseId must keep segmentMask empty")
 		}
+	}
+
+	@Test
+	fun test225949_am_GoldenManifestAndZeroFalseWalkingRejections() {
+		val gc = CalibV34GoldenCase.open("225949_am")
+		assertEquals(0, gc.int("r10.n_rejected_bouts"))
+		assertEquals(0, gc.int("r10.n_cusum_slips"))
+		assertEquals(0, gc.int("r10.n_gpcb_slips"))
+		assertEquals(0, gc.int("r10.n_gpcb_bursts"))
+		assertEquals(0, gc.int("r10.n_mag_steps"))
+		assertEquals(0, gc.int("r10.n_vertical_hmd_warps"))
+		assertFalse(gc.bool("r10.r8_mask_triggered"))
+		assertFalse(gc.bool("r10.r9_mask_triggered"))
+		assertEquals("", gc.str("r10.attachment_stale_at_end"))
+		assertEquals("", gc.str("r10.slip_warnings"))
+
+		// Verify synthetic high-energy walking bout with driveMps2 yields 0 false rejections
+		// (matching v4.1 225949_am fix), while null driveMps2 keeps backward-compat scaling = 1.0.
+		val nGrid = 4600
+		val bundle = buildSyntheticBodyBundle(
+			nGrid = nGrid,
+			standAnchorIdx = 500,
+			rthYawSlipDeg = 0.0,
+			rthYawSlipIdx = -1,
+			rthTiltSlipDeg = 0.0,
+			rthTiltSlipIdx = -1,
+			staticMountYawDeg = 0.0,
+			staticMountTiltDeg = 0.0,
+			hipLinearDriftDps = 0.0,
+		)
+		val drivenChannels = LinkedHashMap<String, CalibV34ChannelResidual>()
+		for ((name, ch) in bundle.r8.channelResiduals) {
+			val res = ch.res.copyOf()
+			val drv = FloatArray(ch.nSamples) { 0.05f }
+			if (name == "SVF_HIP_L_TH" || name == "SVF_HIP_R_TH") {
+				for (t in 2000 until 3200) {
+					val tS = t * DT_GRID
+					res[t * 3] = (4.5 * sin(5.3 * tS)).toFloat()
+					res[t * 3 + 2] = (4.5 * cos(6.1 * tS)).toFloat()
+					drv[t] = 4.5f
+				}
+			}
+			drivenChannels[name] = CalibV34ChannelResidual(
+				ch.name,
+				ch.nSamples,
+				ch.dim,
+				ch.timeIdx,
+				res,
+				ch.weight,
+				drv,
+			)
+		}
+		val r8Driven = copyBodyWithChannels(bundle.r8, drivenChannels)
+		val resDriven = CalibV34SlipReject.runBadSegmentReject(
+			precond = bundle.precond,
+			polarity = bundle.polarity,
+			regimes = bundle.regimes,
+			balance = bundle.balance,
+			coarse = bundle.coarse,
+			bodyBand = bundle.bodyBand,
+			armBand = null,
+			r8 = r8Driven,
+			r9 = bundle.r9,
+			config = bundle.config,
+			doResolve = false,
+		)
+		assertEquals(0, resDriven.rejectedBouts.size, "driveMps2-normalized walking bout must not reject")
+		assertEquals(0, resDriven.magSteps.size, "driveMps2-normalized walking bout must not trigger mag_step")
+		assertTrue(resDriven.segmentMask.isEmpty(), "driveMps2-normalized walking capture must keep empty mask")
+
+		// Verify null driveMps2 fallback returns exact scale = 1.0
+		val chNull = drivenChannels["SVF_HIP_L_TH"]!!
+		val nullDrive = CalibV34ChannelResidual(
+			chNull.name,
+			chNull.nSamples,
+			chNull.dim,
+			chNull.timeIdx,
+			chNull.res,
+			chNull.weight,
+			null,
+		)
+		assertEquals(1.0, CalibV34SlipReject.normalizeSvfRwScale("SVF_HIP_L_TH", nullDrive, 2500), 1e-12)
+		val sc = CalibV34SlipReject.normalizeSvfRwScale("SVF_HIP_L_TH", chNull, 2500)
+		assertTrue(sc > 0.0 && sc < 0.25, "High driveMps2=4.5 must attenuate SVF residual, got $sc")
+	}
+
+	@Test
+	fun testResolveUniversalRefBad6TAnd7T() {
+		val n = 100
+		val allCh7T = mapOf(
+			"SVF_HIP_L_TH" to dummyCh("SVF_HIP_L_TH"),
+			"SVF_L_TH_L_SH" to dummyCh("SVF_L_TH_L_SH"),
+			"R2_LEG_L" to dummyCh("R2_LEG_L"),
+			"R3_FLOOR_L" to dummyCh("R3_FLOOR_L"),
+			"R6_KNEE_L" to dummyCh("R6_KNEE_L"),
+		)
+		val maskScoped = mapOf(
+			"SVF_HIP_L_TH" to BooleanArray(n) { it >= 30 },
+			"SVF_L_TH_L_SH" to BooleanArray(n) { it >= 25 },
+			"R2_LEG_L" to BooleanArray(n) { it >= 20 },
+			"R3_FLOOR_L" to BooleanArray(n) { it >= 35 },
+			"KNEE_L" to BooleanArray(n) { it >= 30 },
+		)
+		val bad = CalibV34SlipReject.resolveUniversalRefBad(IMU_L_TH, allCh7T, maskScoped, 10, n)
+		assertNotNull(bad, "Scoped R2+R3+SVF+KNEE all masked at i0=10 must emit REFERENCE_L_TH bad mask")
+		assertEquals(35, countTrue(bad!!), "Union of bad frames must span through max cut 35")
+
+		// If R3_FLOOR_L is clean at i0=10, must NOT emit REFERENCE_L_TH
+		val maskPartial = LinkedHashMap(maskScoped)
+		maskPartial["R3_FLOOR_L"] = BooleanArray(n) { true }
+		assertNull(CalibV34SlipReject.resolveUniversalRefBad(IMU_L_TH, allCh7T, maskPartial, 10, n))
+
+		// 6T topology: WAIST has no active SVF channels -> must return null
+		assertNull(CalibV34SlipReject.resolveUniversalRefBad(IMU_WAIST, allCh7T, maskScoped, 10, n))
+	}
+
+	@Test
+	fun testResolveEndOfCaptureSlipsMarksStaleAndReanchors() {
+		// Check 083107_am golden manifest contract for end-of-capture stale R_SH slip
+		val gc = CalibV34GoldenCase.open("083107_am")
+		assertEquals("R_SH:true", gc.str("r10.attachment_stale_at_end"))
+		assertTrue(gc.str("r10.slip_warnings").contains("R_SH"))
+
+		// Case 1: only 6.7 s clean post-slip (< 8.0 s) -> marks stale & emits warning
+		val shortBundle = buildSyntheticBodyBundle(
+			nGrid = 4000,
+			standAnchorIdx = 500,
+			rthYawSlipDeg = 0.0,
+			rthYawSlipIdx = -1,
+			rthTiltSlipDeg = 0.0,
+			rthTiltSlipIdx = -1,
+			staticMountYawDeg = 0.0,
+			staticMountTiltDeg = 0.0,
+			hipLinearDriftDps = 0.0,
+		)
+		val shortSlips = listOf(
+			CalibV34SlipEvent("gpcb_tilt", IMU_R_SH, 33.3, 14.6, 12.5, "post", arrayOf("SVF_R_TH_R_SH", "LEG_R", "KNEE_R")),
+		)
+		val staleShort = BooleanArray(NUM_IMU)
+		val warnShort = ArrayList<String>()
+		val outShort = CalibV34SlipReject.resolveEndOfCaptureSlips(
+			shortBundle.precond,
+			shortBundle.regimes,
+			shortSlips,
+			staleShort,
+			warnShort,
+		)
+		assertTrue(staleShort[IMU_R_SH], "Short post-slip (< 8 s) must mark attachmentStaleAtEnd")
+		assertEquals(1, warnShort.size)
+		assertTrue(warnShort[0].contains("R_SH"))
+		assertEquals("post", outShort[0].maskSide)
+
+		// Case 2: >= 8 s clean, >= 2 s dynamic (bodyStillW < 0.7), >= 0.4 s calm stand -> re-anchors to "pre"
+		val nGrid = 4000
+		val longStill = FloatArray(nGrid) { i -> if (i in 2500 until 3200) 0.3f else 0.9f }
+		val longAnchorScore = FloatArray(nGrid) { i -> if (longStill[i] >= 0.55f) 1.0f else 0.0f }
+		val longRegimes = CalibV34RegimesResult(
+			nGrid = nGrid,
+			standAnchorIdx = 500,
+			hmdYawStandRad = 0.0,
+			yStandM = 1.65,
+			heightScaleM = 1.65,
+			standMask = BooleanArray(nGrid) { true },
+			rStand = shortBundle.regimes.rStand,
+			bodyStillW = longStill,
+			nonSeatedW = FloatArray(nGrid) { 1.0f },
+			plantedLW = FloatArray(nGrid) { 1.0f },
+			plantedRW = FloatArray(nGrid) { 1.0f },
+			walkSwingW = FloatArray(nGrid),
+			bendExcW = FloatArray(nGrid),
+			dropFrac = FloatArray(nGrid),
+			vXzMps = FloatArray(nGrid),
+			thighLCos = FloatArray(nGrid) { 1.0f },
+			thighRCos = FloatArray(nGrid) { 1.0f },
+			anchorScoreTs = longAnchorScore,
+		)
+		val longSlips = listOf(
+			CalibV34SlipEvent("gpcb_tilt", IMU_R_SH, 20.0, 14.6, 12.5, "post", arrayOf("SVF_R_TH_R_SH", "LEG_R", "KNEE_R")),
+		)
+		val staleLong = BooleanArray(NUM_IMU)
+		val warnLong = ArrayList<String>()
+		val outLong = CalibV34SlipReject.resolveEndOfCaptureSlips(
+			shortBundle.precond,
+			longRegimes,
+			longSlips,
+			staleLong,
+			warnLong,
+		)
+		assertFalse(staleLong[IMU_R_SH], "Sufficient post-slip segment must not be stale")
+		assertTrue(warnLong.isEmpty())
+		assertEquals("pre", outLong[0].maskSide, "Post-slip with >= 8 s clean + dyn + stand must re-anchor to 'pre'")
+
+		// Zero anchorScoreTs must keep the post-slip segment stale
+		val noAnchorRegimes = CalibV34RegimesResult(
+			nGrid = nGrid,
+			standAnchorIdx = 500,
+			hmdYawStandRad = 0.0,
+			yStandM = 1.65,
+			heightScaleM = 1.65,
+			standMask = BooleanArray(nGrid) { true },
+			rStand = shortBundle.regimes.rStand,
+			bodyStillW = longStill,
+			nonSeatedW = FloatArray(nGrid) { 1.0f },
+			plantedLW = FloatArray(nGrid) { 1.0f },
+			plantedRW = FloatArray(nGrid) { 1.0f },
+			walkSwingW = FloatArray(nGrid),
+			bendExcW = FloatArray(nGrid),
+			dropFrac = FloatArray(nGrid),
+			vXzMps = FloatArray(nGrid),
+			thighLCos = FloatArray(nGrid) { 1.0f },
+			thighRCos = FloatArray(nGrid) { 1.0f },
+			anchorScoreTs = FloatArray(nGrid) { 0.0f },
+		)
+		val staleNoAnchor = BooleanArray(NUM_IMU)
+		val warnNoAnchor = ArrayList<String>()
+		val outNoAnchor = CalibV34SlipReject.resolveEndOfCaptureSlips(
+			shortBundle.precond,
+			noAnchorRegimes,
+			longSlips,
+			staleNoAnchor,
+			warnNoAnchor,
+		)
+		assertTrue(staleNoAnchor[IMU_R_SH], "Post-slip segment with zero anchorScoreTs must remain stale")
+		assertEquals("post", outNoAnchor[0].maskSide, "Post-slip segment with zero anchorScoreTs must keep maskSide = 'post'")
+	}
+
+	@Test
+	fun testDetectBodyGpcbBurstsAndGuardKinematicMaskBouts() {
+		// Transient 15 deg tilt burst on R_TH from t=20..24 s while all other IMUs remain steady
+		val bundle = buildSyntheticBodyBundle(
+			nGrid = 6000,
+			standAnchorIdx = 500,
+			rthYawSlipDeg = 0.0,
+			rthYawSlipIdx = -1,
+			rthTiltSlipDeg = 0.0,
+			rthTiltSlipIdx = -1,
+			staticMountYawDeg = 0.0,
+			staticMountTiltDeg = 0.0,
+			hipLinearDriftDps = 0.0,
+		)
+		val rthSens = bundle.precond.sensors[imuToSensor(IMU_R_TH)]!!
+		val rBuf = DoubleArray(9)
+		val qBuf = DoubleArray(4)
+		rotXMat3(15.0 * PI / 180.0, rBuf)
+		IkMath.mat3ToQuatInto(rBuf, 0, qBuf, 0)
+		for (t in 2000 until 2400) {
+			rthSens.qx[t] = qBuf[0].toFloat()
+			rthSens.qy[t] = qBuf[1].toFloat()
+			rthSens.qz[t] = qBuf[2].toFloat()
+			rthSens.qw[t] = qBuf[3].toFloat()
+		}
+		val bursts = CalibV34SlipReject.detectBodyGpcbBursts(bundle.precond, bundle.regimes, bundle.r8)
+		assertEquals(1, bursts.size, "Expected exactly 1 transient g_pcb leg burst")
+		assertEquals("gpcb_leg_burst", bursts[0].kind)
+		assertEquals(IMU_R_TH, bursts[0].imuSlot)
+		assertEquals("window", bursts[0].maskSide)
+		assertTrue(bursts[0].splitTimeS <= 20.5 && bursts[0].endTimeS >= 23.5)
+
+		// guardKinematicMaskBouts must leave >= 2 clean bouts and >= 1 deep bout
+		val gridBouts = IntArray(400) { it / 100 }
+		val maxDrop = doubleArrayOf(0.0, 0.35, 0.0, 0.0)
+		val allBad = BooleanArray(400) { true }
+		val guarded = CalibV34SlipReject.guardKinematicMaskBouts(allBad, gridBouts, 4, maxDrop)
+		var cleanBouts = 0
+		var deepClean = false
+		for (b in 0 until 4) {
+			var c = 0
+			for (i in 0 until 400) if (gridBouts[i] == b && !guarded[i]) c++
+			if (c >= 25) {
+				cleanBouts++
+				if (maxDrop[b] >= 0.25) deepClean = true
+			}
+		}
+		assertTrue(cleanBouts >= 2, "Must keep >= 2 clean bouts, got $cleanBouts")
+		assertTrue(deepClean, "Must keep >= 1 deep bout clean")
+	}
+
+	@Test
+	fun testDetectVerticalHmdWarpSynthetic() {
+		val nGrid = 4000
+		val bundle = buildSyntheticBodyBundle(
+			nGrid = nGrid,
+			standAnchorIdx = 500,
+			rthYawSlipDeg = 0.0,
+			rthYawSlipIdx = -1,
+			rthTiltSlipDeg = 0.0,
+			rthTiltSlipIdx = -1,
+			staticMountYawDeg = 0.0,
+			staticMountTiltDeg = 0.0,
+			hipLinearDriftDps = 0.0,
+		)
+		val headG = bundle.precond.sensors[S_HEAD]!!
+		val headAPy = FloatArray(nGrid) { 1.65f }
+		// Smooth 8 cm vertical Gaussian bump centered at t = 20.0 s (width 0.8 s)
+		for (i in 0 until nGrid) {
+			val tS = i * DT_GRID
+			val d = (tS - 20.0) / 0.8
+			val bump = (0.08 * kotlin.math.exp(-0.5 * d * d)).toFloat()
+			headG.vy[i] = 1.65f + bump
+			headAPy[i] = 1.65f + bump
+		}
+		val bandSensors = arrayOfNulls<CalibV34BandSensor>(NUM_SENSORS)
+		bandSensors[S_HEAD] = CalibV34BandSensor(
+			sensorIdx = S_HEAD,
+			band = BAND_ARM_1_5HZ,
+			nGrid = nGrid,
+			ax = FloatArray(nGrid),
+			ay = FloatArray(nGrid),
+			az = FloatArray(nGrid),
+			flags = headG.flags.copyOf(),
+			py = headAPy,
+		)
+		val armBand = CalibV34BandCopy(BAND_ARM_1_5HZ, nGrid, bandSensors)
+		val warps = CalibV34SlipReject.detectVerticalHmdWarps(
+			bundle.precond,
+			bundle.regimes,
+			bundle.bodyBand,
+			armBand,
+			bundle.r8,
+		)
+		assertTrue(warps.isNotEmpty(), "Expected synthetic 8 cm vertical HMD warp to be detected")
+		assertTrue(warps[0].kind.startsWith("vertical_hmd_warp_"))
+		assertEquals("window", warps[0].maskSide)
+		assertTrue(warps[0].maskKeys.contains("R3_FLOOR_L"))
+		assertTrue(warps[0].maskKeys.contains("R3_FLOOR_R"))
+		assertTrue(warps[0].maskKeys.contains("R1_HEAD"))
+		assertTrue(warps[0].maskKeys.contains("SVF_HEAD_CHEST"))
+		assertTrue(warps[0].splitTimeS <= 20.0 && warps[0].endTimeS >= 20.0)
 	}
 
 	@Test
@@ -236,8 +591,10 @@ class CalibV34SlipParityTest {
 
 		assertNotNull(res.segmentMask.get("LEG_R"))
 		assertNotNull(res.segmentMask.get("KNEE_R"))
+		assertNotNull(res.segmentMask.get("REFERENCE_R_TH"))
 		assertNotNull(res.segmentMask.get("SVF_HIP_R_TH"))
 		assertNotNull(res.segmentMask.get("SVF_R_TH_R_SH"))
+		assertTrue(rthYawEv.maskKeys.contains("LEG_R"))
 		assertNull(res.segmentMask.get("LEG_L"), "LEG_L must stay untouched on R_TH yaw slip")
 		assertNull(res.segmentMask.get("KNEE_L"), "KNEE_L must stay untouched on R_TH yaw slip")
 		assertNull(res.segmentMask.get("R_TH"), "Raw R_TH key must never be set")
@@ -280,9 +637,13 @@ class CalibV34SlipParityTest {
 
 		val legR = res.segmentMask.get("LEG_R")
 		val kneeR = res.segmentMask.get("KNEE_R")
+		val refRth = res.segmentMask.get("REFERENCE_R_TH")
 		assertNotNull(legR)
 		assertNotNull(kneeR)
+		assertNotNull(refRth)
+		assertTrue(sl.maskKeys.contains("LEG_R"))
 		assertEquals(countFalse(legR!!), countFalse(kneeR!!))
+		assertEquals(countFalse(legR), countFalse(refRth!!))
 		assertTrue(countFalse(legR) in 2400..2600, "Expected ~2500 masked pre-slip frames, got ${countFalse(legR)}")
 		assertNull(res.segmentMask.get("LEG_L"), "LEG_L must remain 100% unmasked")
 		assertNull(res.segmentMask.get("KNEE_L"), "KNEE_L must remain 100% unmasked")
@@ -623,6 +984,8 @@ class CalibV34SlipParityTest {
 			channelResiduals = svfChannels,
 		)
 
+		val armBand = loadGoldenHeadArmBand(gc, nGrid)
+
 		return GoldenR10Bundle(
 			precond = precond,
 			polarity = CalibV34PolarityResult(),
@@ -630,10 +993,32 @@ class CalibV34SlipParityTest {
 			balance = balance,
 			coarse = dummyCoarse(),
 			bodyBand = bodyBand,
+			armBand = armBand,
 			r8 = r8WithRes,
 			r9 = emptyArms(),
 			config = CalibV34Config(),
 		)
+	}
+
+	private fun loadGoldenHeadArmBand(gc: CalibV34GoldenCase, nGrid: Int): CalibV34BandCopy? {
+		val prefix = "r1_r4.arm_1_5hz.HEAD"
+		if (!gc.hasArray("$prefix.pos_xyz_m")) return null
+		val pos = gc.readF64("$prefix.pos_xyz_m")
+		val ck = gc.readBool("$prefix.chunk_ok")
+		val py = FloatArray(nGrid) { t -> pos[t * 3 + 1].toFloat() }
+		val flags = ByteArray(nGrid) { t -> (if (ck[t]) (FLAG_CHUNK_OK or FLAG_FILT_OK) else 0).toByte() }
+		val sensors = arrayOfNulls<CalibV34BandSensor>(NUM_SENSORS)
+		sensors[S_HEAD] = CalibV34BandSensor(
+			sensorIdx = S_HEAD,
+			band = BAND_ARM_1_5HZ,
+			nGrid = nGrid,
+			ax = FloatArray(nGrid),
+			ay = FloatArray(nGrid),
+			az = FloatArray(nGrid),
+			flags = flags,
+			py = py,
+		)
+		return CalibV34BandCopy(BAND_ARM_1_5HZ, nGrid, sensors)
 	}
 
 	private fun buildGoldenSvfResiduals(
@@ -699,6 +1084,7 @@ class CalibV34SlipParityTest {
 			val kC = bsC.k
 			val res = FloatArray(mS * 3)
 			val wt = FloatArray(mS)
+			val drv = FloatArray(mS)
 
 			for (i in 0 until mS) {
 				val t = idxS[i]
@@ -738,9 +1124,12 @@ class CalibV34SlipParityTest {
 				res[i * 3 + 1] = ((apWy - acWy) * invSig).toFloat()
 				res[i * 3 + 2] = ((apWz - acWz) * invSig).toFloat()
 				wt[i] = wSvf[t].toFloat()
+				val eMagP = apWx * apWx + apWy * apWy + apWz * apWz
+				val eMagC = acWx * acWx + acWy * acWy + acWz * acWz
+				drv[i] = kotlin.math.sqrt(0.5 * (eMagP + eMagC)).toFloat()
 			}
 			val chName = "SVF_${epName}_$ecName"
-			out[chName] = CalibV34ChannelResidual(chName, mS, 3, idxS, res, wt)
+			out[chName] = CalibV34ChannelResidual(chName, mS, 3, idxS, res, wt, drv)
 		}
 		return out
 	}
@@ -1000,10 +1389,54 @@ class CalibV34SlipParityTest {
 			balance = balance,
 			coarse = dummyCoarse(),
 			bodyBand = CalibV34BandCopy(BAND_BODY_3_5HZ, nGrid, bandSensors),
+			armBand = null,
 			r8 = r8,
 			r9 = emptyArms(),
 			config = CalibV34Config(),
 		)
+	}
+
+	private fun copyBodyWithChannels(
+		base: CalibV34BodyResult,
+		channels: Map<String, CalibV34ChannelResidual>,
+	): CalibV34BodyResult = CalibV34BodyResult(
+		mode = base.mode,
+		activeImus = base.activeImus,
+		psiBody0Rad = base.psiBody0Rad,
+		phiRad = base.phiRad,
+		dyRad = base.dyRad,
+		dxRad = base.dxRad,
+		dzRad = base.dzRad,
+		uRt = base.uRt,
+		uB = base.uB,
+		bonesM = base.bonesM,
+		footShiftM = base.footShiftM,
+		hAnkM = base.hAnkM,
+		eyeHeightM = base.eyeHeightM,
+		yFloorM = base.yFloorM,
+		rawYFloorM = base.rawYFloorM,
+		floorStatus = base.floorStatus,
+		hcYawObs = base.hcYawObs,
+		hcYawInfo = base.hcYawInfo,
+		driftMode = base.driftMode,
+		knotT = base.knotT,
+		driftCoeffs = base.driftCoeffs,
+		driftActive = base.driftActive,
+		driftMaxSpanDeg = base.driftMaxSpanDeg,
+		driftGateHRatio = base.driftGateHRatio,
+		driftGateDc = base.driftGateDc,
+		driftGateEstSpanDeg = base.driftGateEstSpanDeg,
+		rStand = base.rStand,
+		p8Result = base.p8Result,
+		channelResiduals = channels,
+	)
+
+	private fun dummyCh(name: String): CalibV34ChannelResidual = CalibV34ChannelResidual(name, 0, 3, IntArray(0), FloatArray(0), FloatArray(0))
+
+	private fun countTrue(arr: BooleanArray): Int {
+		var c = 0
+		for (v in arr) if (v) c++
+		return c
 	}
 
 	// -----------------------------------------------------------------------

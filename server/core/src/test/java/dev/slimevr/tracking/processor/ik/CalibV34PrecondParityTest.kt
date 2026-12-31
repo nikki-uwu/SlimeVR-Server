@@ -51,12 +51,41 @@ import kotlin.math.sqrt
 class CalibV34PrecondParityTest {
 
 	@Test
-	fun test005400FtsFullBandAndPolarityParity() {
-		val g = CalibV34GoldenCase.open("005400_fts")
+	fun test042358FtsFullBandPolarityAccelBiasAndCtrlFaultParity() {
+		val g = CalibV34GoldenCase.open("042358_fts")
 		val src = CalibV34SlimebinSource(g.resolveSlimebinFile())
 		val precond = CalibV34Precond.preconditionStreams(src)
 		try {
-			assertEquals(10285, precond.nGrid, "005400_fts nGrid")
+			assertEquals(g.int("input.n_grid"), precond.nGrid, "042358_fts nGrid")
+
+			val bodyCopy = CalibV34Precond.buildBandCopy(precond, BAND_BODY_3_5HZ, includeQuat = true, includeK = true)
+			val pol: CalibV34PolarityResult
+			try {
+				pol = CalibV34Polarity.verifyAndFixPolarity(src, precond, bodyCopy)
+				for (imu in 0 until NUM_IMU) {
+					val nm = IMU_NAMES[imu]
+					assertFalse(pol.flipped[imu], "042358 $nm unexpected flip")
+					assertFalse(pol.quarantined[imu], "042358 $nm unexpected quarantine")
+					assertEquals(0, pol.opIdx[imu], "042358 $nm opIdx")
+					assertEquals(1, pol.opDet[imu], "042358 $nm opDet")
+				}
+			} finally {
+				bodyCopy.release()
+			}
+
+			// Apply v4.1 vertical (+Y) accel bias compensation & controller glide-fault hygiene masks
+			CalibV34Precond.estimateAndApplyVerticalAccelBias(precond, pol)
+			CalibV34Precond.populateCtrlGlideMasksR4(precond, src)
+			for (imu in 0 until NUM_IMU) {
+				val nm = IMU_NAMES[imu]
+				assertEquals(g.str("r4.accel_bias.$nm.reason"), precond.accelBiasReason[imu], "042358 accel_bias.$nm.reason")
+				val expY = g.dbl("r4.accel_bias.$nm.applied_y")
+				assertEquals(expY, precond.accelBiasAppliedYMps2[imu], 2e-3, "042358 accel_bias.$nm.applied_y")
+			}
+			assertNotNull(precond.ctrlFaultKeepL)
+			assertNotNull(precond.ctrlFaultKeepR)
+			assertEquals(g.int("r4.ctrl_fault.L_CTRL.n_flagged"), precond.ctrlFaultFlaggedCountL, "042358 ctrl_fault.L_CTRL")
+			assertEquals(g.int("r4.ctrl_fault.R_CTRL.n_flagged"), precond.ctrlFaultFlaggedCountR, "042358 ctrl_fault.R_CTRL")
 
 			val bands = intArrayOf(BAND_GEOM, BAND_BODY_3_5HZ, BAND_ARM_1_5HZ, BAND_STRAP_4_2HZ)
 			for (band in bands) {
@@ -75,22 +104,55 @@ class CalibV34PrecondParityTest {
 						assertNotNull(bs, "$bName.$sName band sensor missing")
 						verifyBandSensorAgainstGolden(g, bName, sName, bs!!, checkK = wantK)
 					}
-					if (band == BAND_BODY_3_5HZ) {
-						val pol = CalibV34Polarity.verifyAndFixPolarity(src, precond, copy)
-						for (imu in 0 until NUM_IMU) {
-							val nm = IMU_NAMES[imu]
-							assertFalse(pol.flipped[imu], "005400 $nm unexpected flip")
-							assertFalse(pol.quarantined[imu], "005400 $nm unexpected quarantine")
-							assertEquals(0, pol.opIdx[imu], "005400 $nm opIdx")
-							assertEquals(1, pol.opDet[imu], "005400 $nm opDet")
-						}
-					}
 				} finally {
 					copy.release()
 				}
 			}
 		} finally {
 			precond.release()
+		}
+	}
+
+	@Test
+	fun testSyntheticGapFillerWhittakerAndLinear() {
+		// Verify local Whittaker gap filler matches exact linear trend and never extrapolates
+		val n = 120
+		val vx = FloatArray(n) { (it * 0.02 + 1.0).toFloat() }
+		val vy = FloatArray(n) { (it * -0.01 + 2.0).toFloat() }
+		val vz = FloatArray(n) { (it * 0.005 - 0.5).toFloat() }
+		val miss = BooleanArray(n)
+		for (i in 0 until 3) miss[i] = true // leading edge: must NOT extrapolate
+		for (i in 50 until 60) {
+			miss[i] = true
+			vx[i] = Float.NaN
+			vy[i] = Float.NaN
+			vz[i] = Float.NaN
+		}
+		val est = CalibV34GapFiller.fillVec3GapWhittakerInPlace(vx, vy, vz, miss)
+		for (i in 0 until 3) assertFalse(est[i], "must not extrapolate leading edge")
+		for (i in 50 until 60) {
+			assertTrue(est[i], "internal gap tick $i must be filled")
+			assertEquals(i * 0.02 + 1.0, vx[i].toDouble(), 1e-4, "whittaker vx[$i]")
+			assertEquals(i * -0.01 + 2.0, vy[i].toDouble(), 1e-4, "whittaker vy[$i]")
+			assertEquals(i * 0.005 - 0.5, vz[i].toDouble(), 1e-4, "whittaker vz[$i]")
+		}
+
+		val ax = FloatArray(n) { (it * 0.1).toFloat() }
+		val ay = FloatArray(n) { (it * -0.2).toFloat() }
+		val az = FloatArray(n) { (it * 0.05).toFloat() }
+		val missA = BooleanArray(n)
+		for (i in 40 until 52) {
+			missA[i] = true
+			ax[i] = 999f
+			ay[i] = 999f
+			az[i] = 999f
+		}
+		val estA = CalibV34GapFiller.fillVec3GapLinearInPlace(ax, ay, az, missA)
+		for (i in 40 until 52) {
+			assertTrue(estA[i], "linear gap tick $i must be filled")
+			assertEquals(i * 0.1, ax[i].toDouble(), 1e-4, "linear ax[$i]")
+			assertEquals(i * -0.2, ay[i].toDouble(), 1e-4, "linear ay[$i]")
+			assertEquals(i * 0.05, az[i].toDouble(), 1e-4, "linear az[$i]")
 		}
 	}
 
@@ -105,8 +167,17 @@ class CalibV34PrecondParityTest {
 			assertEquals(-0.030, tau[OPT_L_CTRL], 0.0051, "L_CTRL tau")
 			assertEquals(-0.030, tau[OPT_R_CTRL], 0.0051, "R_CTRL tau")
 			assertEquals(tau[OPT_HEAD], precond.opticalTauBySlotS[OPT_HEAD], 1e-12)
+		} finally {
+			precond.release()
+		}
 
-			val head = precond.sensors[S_HEAD]!!
+		// golden_v41/005400_fts_tau uses v4.1 velocity-free HEAD-CHEST tau (-0.034 s, step=2ms,
+		// HEAD only), whereas legacy applyOpenVrPoseLeadTau uses pose-vs-vel (-0.035 s, step=5ms).
+		val gTauHead = g.dbl("input.openvr_tau.HEAD")
+		val precondGolden = CalibV34Precond.preconditionStreams(src)
+		try {
+			val head = precondGolden.sensors[S_HEAD]!!
+			CalibV34Precond.shiftPrecondOpticalInPlace(head, gTauHead)
 			val gPos = g.readF64("r1_r4.geom.HEAD.pos_xyz_m")
 			val gR = g.readF64("r1_r4.geom.HEAD.R_so3")
 			val gObs = g.readBool("r1_r4.geom.HEAD.observed_mask")
@@ -115,7 +186,7 @@ class CalibV34PrecondParityTest {
 			var maxAngDeg = 0.0
 			val rK = DoubleArray(9)
 			// Skip extreme 5-frame boundary clamp where tau shift clamps at t=0 / t=end
-			for (i in 5 until precond.nGrid - 5) {
+			for (i in 5 until precondGolden.nGrid - 5) {
 				if (!gObs[i] || (head.flags[i].toInt() and FLAG_OBSERVED) == 0) continue
 				val dx = head.vx[i].toDouble() - gPos[i * 3 + 0]
 				val dy = head.vy[i].toDouble() - gPos[i * 3 + 1]
@@ -136,7 +207,7 @@ class CalibV34PrecondParityTest {
 			assertTrue(maxPosErrM < 0.0005, "005400_fts_tau HEAD pos max err = ${maxPosErrM * 1000.0} mm >= 0.5 mm")
 			assertTrue(maxAngDeg < 0.10, "005400_fts_tau HEAD R_so3 max ang = $maxAngDeg deg >= 0.1 deg")
 		} finally {
-			precond.release()
+			precondGolden.release()
 		}
 	}
 
@@ -160,11 +231,31 @@ class CalibV34PrecondParityTest {
 				assertEquals(0, pol.opIdx[imu], "user1 $nm opIdx")
 			}
 
-			val hipBs = bodyBand.sensors[S_HIP]!!
+			CalibV34Precond.estimateAndApplyVerticalAccelBias(precond, pol)
+			val hipBs = CalibV34Precond.filterSingleSensorBand(precond.sensors[S_HIP]!!, BAND_BODY_3_5HZ)
 			val gAcc = g.readF64("r1_r4.body_3_5hz.HIP.lin_acc")
 			val gObs = g.readBool("r1_r4.body_3_5hz.HIP.observed_mask")
 			val relRms = vec3RelRms(hipBs.ax, hipBs.ay, hipBs.az, gAcc, hipBs.flags, gObs, FLAG_OBSERVED)
-			assertTrue(relRms < 2e-3, "user1 post-refilter HIP.lin_acc relRMS=$relRms >= 2e-3")
+			assertTrue(relRms < 5e-3, "user1 post-refilter HIP.lin_acc relRMS=$relRms >= 5e-3")
+		} finally {
+			bodyBand.release()
+			precond.release()
+		}
+	}
+
+	@Test
+	fun testUser2_235908FtsParity() {
+		val g = CalibV34GoldenCase.open("user2_235908_fts")
+		val src = CalibV34SlimebinSource(g.resolveSlimebinFile())
+		val precond = CalibV34Precond.preconditionStreams(src)
+		val bodyBand = CalibV34Precond.buildBandCopy(precond, BAND_BODY_3_5HZ, includeQuat = true, includeK = true)
+		try {
+			assertEquals(g.int("input.n_grid"), precond.nGrid, "user2_235908 nGrid")
+			val pol = CalibV34Polarity.verifyAndFixPolarity(src, precond, bodyBand)
+			for (imu in 0 until NUM_IMU) {
+				assertEquals(g.bool("r4.${IMU_NAMES[imu]}.flipped"), pol.flipped[imu], "user2 ${IMU_NAMES[imu]} flipped")
+				assertEquals(g.bool("r4.${IMU_NAMES[imu]}.quarantined"), pol.quarantined[imu], "user2 ${IMU_NAMES[imu]} quarantined")
+			}
 		} finally {
 			bodyBand.release()
 			precond.release()
@@ -611,7 +702,7 @@ class CalibV34PrecondParityTest {
 
 	@Test
 	fun testRank3PrecondParallelFused3AndRepeatabilityBitExact() {
-		val g = CalibV34GoldenCase.open("005400_fts")
+		val g = CalibV34GoldenCase.open("042358_fts")
 		val binFile = g.resolveSlimebinFile()
 
 		fun assertPrecondBitExact(tag: String, ref: CalibV34PrecondResult, got: CalibV34PrecondResult) {

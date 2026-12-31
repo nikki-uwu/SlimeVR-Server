@@ -157,7 +157,10 @@ internal object CalibV34Coarse {
 		armBand: CalibV34BandCopy?,
 		calibratedBonesM: DoubleArray? = null,
 		scaleSource: String = "none",
+		opticalFrameStatus: String? = null,
 	): CalibV34CoarseResult {
+		val effOpticalFrameStatus = opticalFrameStatus
+			?: estimateOpticalFrameStatusFromPrecond(precond, balance.dtS)
 		val n = precond.nGrid
 
 		// Lazily stream 1.5 Hz arm sensors ONLY if armBand == null and arm IMUs are present
@@ -242,9 +245,26 @@ internal object CalibV34Coarse {
 			if (pairCount < 10) continue
 
 			val wBuf = FloatArray(n)
-			val nEffInit = selectEdgeWeights(balance, pairOk, pairCount, spec.subsys, spec.isOptAnchor, wBuf)
+			var nEffInit = selectEdgeWeights(balance, pairOk, pairCount, spec.subsys, spec.isOptAnchor, wBuf)
 			val kA = getK(spec.band, spec.sa, bsA!!)
 			val kB = getK(spec.band, spec.sb, bsB!!)
+
+			// Walking makes HEAD-CHEST dynamic accel observable even when stationary-head
+			// pose weight is zero (r7_coarse_search.py:935-938).
+			if (spec.sa == S_HEAD && spec.sb == S_CHEST) {
+				var pSum = 0.0
+				for (i in 0 until n) {
+					if (!pairOk[i]) continue
+					val ax = bsB.ax[i].toDouble()
+					val az = bsB.az[i].toDouble()
+					pSum += ax * ax + az * az
+				}
+				if (pSum / pairCount.toDouble() >= MIN_AVG_POW) {
+					val u = (1.0 / pairCount.toDouble()).toFloat()
+					for (i in 0 until n) wBuf[i] = if (pairOk[i]) u else 0f
+					nEffInit = pairCount.toDouble()
+				}
+			}
 
 			val er = solveEdgeS1VarPro(spec, bsA, kA, bsB, kB, pairOk, wBuf, nEffInit, n)
 			if (er != null) {
@@ -356,7 +376,15 @@ internal object CalibV34Coarse {
 		checkOptionalFkConfirmation(precond, balance, isActive, calibratedBonesM, scaleSource)
 
 		// --- Global torso heading & dual observability gates ---
-		val yawStats = estimatePsiBody0AndYawTravel(precond, regimes, balance, phiInitRad, isActive)
+		val jump = effOpticalFrameStatus == "shared_yaw_jump" ||
+			effOpticalFrameStatus == "unconfirmed_yaw_jump" ||
+			effOpticalFrameStatus == "missing_jump_evidence"
+		val bendGraph = if (jump) {
+			"optical_yaw_discontinuity"
+		} else {
+			bendGraphStatus(refImu, sync.inMainComp, edges, hcEdge)
+		}
+		val yawStats = estimatePsiBody0AndYawTravel(precond, regimes, balance, phiInitRad, isActive, bendGraph)
 
 		var allLocalOk = nActive > 0
 		for (imu in 0 until NUM_IMU) {
@@ -381,9 +409,8 @@ internal object CalibV34Coarse {
 		val hasOptAnchor = nRoomVotes >= 1
 		val torsoTurnOk = yawStats.torsoYawRangeDeg >= 35.0
 		val hcExcOk = hcOk && hcR2 >= 0.15 && hcMargin >= 0.015 && hcFim >= 0.05
-		val hmdTravelOk = yawStats.hmdHorizTravelFrac >= 0.60 || yawStats.hmdHorizSpanFrac >= 0.25
-		val standAgreeOk = abs(yawStats.standDiffDeg) <= 20.0
-		val globalOk = hasOptAnchor && hcExcOk && (torsoTurnOk || hmdTravelOk) && standAgreeOk
+		val hmdTravelOk = yawStats.hmdHorizTravelFrac >= 0.60 && yawStats.hmdHorizSpanFrac >= 0.25
+		val globalOk = hasOptAnchor && hcExcOk && (torsoTurnOk || hmdTravelOk) && !jump
 
 		return CalibV34CoarseResult(
 			psiBody0Rad = yawStats.psiBody0Rad,
@@ -470,10 +497,14 @@ internal object CalibV34Coarse {
 			else -> intArrayOf(subsys, SUBSYS_STRAP, SUBSYS_LOWER)
 		}
 		val n = pairOk.size
+		val dtS = balance.dtS
 		for (subIdx in cands) {
 			val sc = balance.subsystems[subIdx]
 			if (!sc.available) continue
 			val wb = sc.wBal
+			val needCap = !isOptAnchor && (subIdx == SUBSYS_ARM_L || subIdx == SUBSYS_ARM_R)
+			var nPos = 0
+			var nZero = 0
 			var sw = 0.0
 			var sw2 = 0.0
 			for (i in 0 until n) {
@@ -482,7 +513,26 @@ internal object CalibV34Coarse {
 				if (v.isFinite() && v > 0.0) {
 					sw += v
 					sw2 += v * v
+					nPos++
+				} else {
+					nZero++
 				}
+			}
+			var capFill = 0.0
+			if (needCap && nZero > 0 && nPos > 0) {
+				val posArr = DoubleArray(nPos)
+				var pw = 0
+				for (i in 0 until n) {
+					if (!pairOk[i]) continue
+					val v = wb[i].toDouble()
+					if (v.isFinite() && v > 0.0) posArr[pw++] = v
+				}
+				IkMath.sortInPlace(posArr, pw)
+				val medPos = IkMath.percentileSorted(posArr, pw, 50.0)
+				val limit = dtS / (dtS * nZero.toDouble() + 0.0375)
+				capFill = min(medPos, limit)
+				sw += capFill * nZero.toDouble()
+				sw2 += capFill * capFill * nZero.toDouble()
 			}
 			val nEff = if (sw2 > EPS) (sw * sw) / sw2 else 0.0
 			if (sw > EPS && nEff >= 8.0) {
@@ -490,7 +540,11 @@ internal object CalibV34Coarse {
 				for (i in 0 until n) {
 					if (!pairOk[i]) continue
 					val v = wb[i].toDouble()
-					outW[i] = if (v.isFinite() && v > 0.0) (v * invSw).toFloat() else 0f
+					outW[i] = if (v.isFinite() && v > 0.0) {
+						(v * invSw).toFloat()
+					} else {
+						(capFill * invSw).toFloat()
+					}
 				}
 				return nEff
 			}
@@ -1093,12 +1147,146 @@ internal object CalibV34Coarse {
 	// Global Torso Heading (psi_body0) & Yaw/Travel Excitation
 	// =========================================================================
 
+	private fun weightedCircModeMedianRad(angles: FloatArray, weights: FloatArray, count: Int): Double {
+		if (count <= 0) return 0.0
+		if (count < 20) {
+			var c = 0.0
+			var s = 0.0
+			for (i in 0 until count) {
+				val w = weights[i].toDouble()
+				val a = angles[i].toDouble()
+				c += w * cos(a)
+				s += w * sin(a)
+			}
+			return if (c * c + s * s <= EPS) 0.0 else atan2(s, c)
+		}
+		val nBins = 72
+		val hist = DoubleArray(nBins)
+		val invSpan = nBins.toDouble() / (2.0 * PI)
+		for (i in 0 until count) {
+			val aw = IkMath.wrapRad(angles[i].toDouble())
+			val b = ((aw + PI) * invSpan).toInt().coerceIn(0, nBins - 1)
+			hist[b] += weights[i].toDouble()
+		}
+		var bestK = 0
+		var bestH = -1.0
+		for (k in 0 until nBins) {
+			val hm = hist[(k + nBins - 1) % nBins]
+			val hp = hist[(k + 1) % nBins]
+			val sm = 0.25 * hp + 0.5 * hist[k] + 0.25 * hm
+			if (sm > bestH) {
+				bestH = sm
+				bestK = k
+			}
+		}
+		val mu = -PI + (bestK.toDouble() + 0.5) * (2.0 * PI / nBins.toDouble())
+		val rel = FloatArray(count) { IkMath.wrapRad(angles[it].toDouble() - mu).toFloat() }
+		val order = IntArray(count) { it }
+		sortIndicesByFloat(order, rel, count)
+		var totW = 0.0
+		for (i in 0 until count) totW += weights[i].toDouble()
+		val halfW = 0.5 * totW
+		var cw = 0.0
+		var medRel = rel[order[count - 1]].toDouble()
+		for (k in 0 until count) {
+			val idx = order[k]
+			cw += weights[idx].toDouble()
+			if (cw >= halfW) {
+				medRel = rel[idx].toDouble()
+				break
+			}
+		}
+		return IkMath.wrapRad(mu + medRel)
+	}
+
+	private fun sortIndicesByFloat(order: IntArray, values: FloatArray, count: Int) {
+		// Iterative quicksort avoiding Comparator boxing
+		if (count <= 1) return
+		val sLo = IntArray(64)
+		val sHi = IntArray(64)
+		var sp = 0
+		sLo[sp] = 0
+		sHi[sp] = count - 1
+		sp++
+		while (sp > 0) {
+			sp--
+			var lo = sLo[sp]
+			var hi = sHi[sp]
+			while (lo < hi) {
+				val pivot = values[order[(lo + hi) ushr 1]]
+				var i = lo
+				var j = hi
+				while (i <= j) {
+					while (values[order[i]] < pivot) i++
+					while (values[order[j]] > pivot) j--
+					if (i <= j) {
+						val tmp = order[i]
+						order[i] = order[j]
+						order[j] = tmp
+						i++
+						j--
+					}
+				}
+				if (j - lo < hi - i) {
+					if (i < hi) {
+						sLo[sp] = i
+						sHi[sp] = hi
+						sp++
+					}
+					hi = j
+				} else {
+					if (lo < j) {
+						sLo[sp] = lo
+						sHi[sp] = j
+						sp++
+					}
+					lo = i
+				}
+			}
+		}
+	}
+
+	private fun bendGraphStatus(
+		refImu: Int,
+		inMainComp: BooleanArray,
+		edges: List<EdgeResult>,
+		hcEdge: EdgeResult?,
+	): String {
+		if (refImu < 0 || !inMainComp[IMU_CHEST] || !inMainComp[IMU_L_TH] || !inMainComp[IMU_R_TH]) {
+			return "missing_or_disconnected_bend_imu"
+		}
+		if (hcEdge == null || !hcEdge.strong || !hcEdge.usable || hcEdge.graphWeight <= 0.0) {
+			return "weak_head_chest_anchor"
+		}
+		val reached = BooleanArray(NUM_IMU)
+		reached[refImu] = true
+		while (true) {
+			var changed = false
+			for (e in edges) {
+				if (!e.strong || !e.usable || e.graphWeight <= 0.0) continue
+				val ia = sensorToImu(e.sa)
+				val ib = sensorToImu(e.sb)
+				if (ia !in 0 until NUM_IMU || ib !in 0 until NUM_IMU) continue
+				if (reached[ia] && !reached[ib]) {
+					reached[ib] = true
+					changed = true
+				} else if (reached[ib] && !reached[ia]) {
+					reached[ia] = true
+					changed = true
+				}
+			}
+			if (reached[IMU_CHEST] && reached[IMU_L_TH] && reached[IMU_R_TH]) return "anchored"
+			if (!changed) return "weak_bend_path"
+		}
+	}
+
 	private fun estimatePsiBody0AndYawTravel(
 		precond: CalibV34PrecondResult,
 		regimes: CalibV34RegimesResult,
 		balance: CalibV34BalanceResult,
 		phiInitRad: DoubleArray,
 		isActive: BooleanArray,
+		bendGraph: String = "unchecked_graph",
 	): YawTravelStats {
 		val n = precond.nGrid
 		val i0 = regimes.standAnchorIdx.coerceIn(0, max(0, n - 1))
@@ -1180,12 +1368,11 @@ internal object CalibV34Coarse {
 		val rRel = DoubleArray(9)
 		val rH = DoubleArray(9)
 
-		// First pass: count okY and accumulate calm HMD-vs-torso weighted circular mean
 		var okYCnt = 0
 		var calmCnt = 0
-		var calmCos = 0.0
-		var calmSin = 0.0
 		val yawUwBuf = DoubleArray(n)
+		val calmDiffBuf = FloatArray(n)
+		val calmWBuf = FloatArray(n)
 		var uwAcc = 0.0
 		var prevYaw = 0.0
 
@@ -1214,10 +1401,8 @@ internal object CalibV34Coarse {
 			if (abs(wDps) <= 20.0 && tiltDeg <= 20.0) {
 				IkMath.quatToMat3(psH.qx[i].toDouble(), psH.qy[i].toDouble(), psH.qz[i].toDouble(), psH.qw[i].toDouble(), rH, 0)
 				val hmdYaw = atan2(rH[2], rH[8])
-				val diff = IkMath.wrapRad(hmdYaw - yawRel)
-				val wCalm = exp(-0.5 * (wDps / 10.0) * (wDps / 10.0))
-				calmCos += wCalm * cos(diff)
-				calmSin += wCalm * sin(diff)
+				calmDiffBuf[calmCnt] = IkMath.wrapRad(hmdYaw - yawRel).toFloat()
+				calmWBuf[calmCnt] = exp(-0.5 * (wDps / 10.0) * (wDps / 10.0)).toFloat()
 				calmCnt++
 			}
 		}
@@ -1231,14 +1416,101 @@ internal object CalibV34Coarse {
 			0.0
 		}
 
-		val psiBody0Rad: Double
+		var psiBody0Rad: Double
 		val standDiffDeg: Double
-		if (calmCnt >= 20 && calmCos * calmCos + calmSin * calmSin > EPS) {
-			psiBody0Rad = IkMath.wrapRad(atan2(calmSin, calmCos))
+		if (calmCnt >= 20) {
+			psiBody0Rad = weightedCircModeMedianRad(calmDiffBuf, calmWBuf, calmCnt)
 			standDiffDeg = IkMath.wrapDeg((psiBody0Rad - hmdYawStandRad) * RAD_TO_DEG)
 		} else {
 			psiBody0Rad = IkMath.wrapRad(hmdYawStandRad)
 			standDiffDeg = 0.0
+		}
+
+		// Corroborated 3-sensor forward-bend front cue (r7_coarse_search.py:780-810)
+		if (bendGraph == "anchored") {
+			val mg = balance.bandMasks[BAND_GEOM]
+			val mCh = mg[S_CHEST]
+			val mLt = mg[S_L_TH]
+			val mRt = mg[S_R_TH]
+			val sagGuard = regimes.chestSagGuardW
+			if (mCh != null &&
+				mLt != null &&
+				mRt != null &&
+				sagGuard != null &&
+				sagGuard.size >= n &&
+				hasFlag(mh, i0, FLAG_OBSERVED) &&
+				hasFlag(mCh, i0, FLAG_OBSERVED) &&
+				hasFlag(mLt, i0, FLAG_OBSERVED) &&
+				hasFlag(mRt, i0, FLAG_OBSERVED)
+			) {
+				val keep = BooleanArray(n) { i ->
+					hasFlag(mh, i, FLAG_OBSERVED) &&
+						hasFlag(mCh, i, FLAG_OBSERVED) &&
+						hasFlag(mLt, i, FLAG_OBSERVED) &&
+						hasFlag(mRt, i, FLAG_OBSERVED) &&
+						regimes.bendExcW[i] > 0.5f &&
+						regimes.nonSeatedW[i] > 0.5f &&
+						sagGuard[i] > 0.5f &&
+						regimes.dropFrac[i] > 0.10f
+				}
+				var nShared = 0
+				for (v in keep) if (v) nShared++
+				if (nShared >= 50) {
+					val slots = intArrayOf(IMU_CHEST, IMU_L_TH, IMU_R_TH)
+					val signs = doubleArrayOf(-1.0, 1.0, 1.0)
+					val dirs = DoubleArray(3)
+					val rI = DoubleArray(9)
+					val r0 = DoubleArray(9)
+					var okAll = true
+					for (k in 0 until 3) {
+						val imu = slots[k]
+						val ps = precond.sensors[imuToSensor(imu)]
+						if (ps == null) {
+							okAll = false
+							break
+						}
+						var mx = 0.0
+						var my = 0.0
+						var mz = 0.0
+						for (i in 0 until n) {
+							if (!keep[i]) continue
+							IkMath.quatToMat3(ps.qx[i].toDouble(), ps.qy[i].toDouble(), ps.qz[i].toDouble(), ps.qw[i].toDouble(), rI, 0)
+							mx += rI[3]
+							my += rI[4]
+							mz += rI[5]
+						}
+						val invN = signs[k] / nShared.toDouble()
+						mx *= invN
+						my *= invN
+						mz *= invN
+						IkMath.quatToMat3(ps.qx[i0].toDouble(), ps.qy[i0].toDouble(), ps.qz[i0].toDouble(), ps.qw[i0].toDouble(), r0, 0)
+						val vx = r0[0] * mx + r0[1] * my + r0[2] * mz
+						val vz = r0[6] * mx + r0[7] * my + r0[8] * mz
+						val phi = phiInitRad[imu]
+						val cpI = cos(phi)
+						val spI = sin(phi)
+						val hvx = cpI * vx + spI * vz
+						val hvz = -spI * vx + cpI * vz
+						if (!hvx.isFinite() || !hvz.isFinite() || hypot(hvx, hvz) < 0.25) {
+							okAll = false
+							break
+						}
+						dirs[k] = atan2(-hvx, -hvz)
+					}
+					if (okAll) {
+						val cSum = cos(dirs[0]) + cos(dirs[1]) + cos(dirs[2])
+						val sSum = sin(dirs[0]) + sin(dirs[1]) + sin(dirs[2])
+						val meanDir = atan2(sSum, cSum)
+						val maxDev = max(
+							abs(IkMath.wrapRad(dirs[0] - meanDir)),
+							max(abs(IkMath.wrapRad(dirs[1] - meanDir)), abs(IkMath.wrapRad(dirs[2] - meanDir))),
+						)
+						if (maxDev <= 20.0 * DEG_TO_RAD) {
+							psiBody0Rad = IkMath.wrapRad(meanDir)
+						}
+					}
+				}
+			}
 		}
 
 		return YawTravelStats(
@@ -1404,6 +1676,521 @@ internal object CalibV34Coarse {
 				hasTop2Alt[imu] = true
 			}
 		}
+	}
+
+	// =========================================================================
+	// Optical Frame Jump Status (port of r7_coarse_search.py:_optical_frame_status)
+	// =========================================================================
+
+	private class OpticalChanges(
+		val times: DoubleArray,
+		val dt: DoubleArray,
+		val yawDeg: DoubleArray,
+		val dx: FloatArray,
+		val dy: FloatArray,
+		val dz: FloatArray,
+		val count: Int,
+	)
+
+	private class OpticalJumpEvents(
+		val times: DoubleArray,
+		val yawDeg: DoubleArray,
+		val dx: FloatArray,
+		val dy: FloatArray,
+		val dz: FloatArray,
+		val dist: DoubleArray,
+		val rapid: BooleanArray,
+		val count: Int,
+	)
+
+	/**
+	 * Check R2-flagged HMD jumps on native raw timestamps before the padded gap,
+	 * streaming one optical sensor at a time for `-Xmx128M` safety.
+	 */
+	internal fun computeOpticalFrameStatus(
+		source: CalibV34RawSensorSource,
+		dtS: Double,
+	): String {
+		val headRaw = source.loadSensor(S_HEAD) ?: return "no_head_jump"
+		if (!hasNativeOpticalHeadJump(headRaw)) return "no_head_jump"
+		val headHygiene = CalibV34Precond.detectRawValidMask(headRaw, isHead = true)
+		val headChanges = buildOpticalChangesFromRaw(headRaw, headHygiene.artifactBad)
+			?: return "missing_jump_evidence"
+		val jumps = collectHeadJumpEvents(headChanges, dtS)
+		if (jumps.count == 0) return "head_jump_below_yaw_limit"
+
+		val rotCount = IntArray(jumps.count)
+		val rotAll = BooleanArray(jumps.count) { true }
+		val trCount = IntArray(jumps.count)
+		val trAll = BooleanArray(jumps.count) { true }
+		for (handSlot in intArrayOf(S_L_CTRL, S_R_CTRL)) {
+			val handRaw = source.loadSensor(handSlot) ?: continue
+			val handHygiene = CalibV34Precond.detectRawValidMask(handRaw, isHead = false)
+			val handChanges = buildOpticalChangesFromRaw(handRaw, handHygiene.artifactBad) ?: continue
+			matchHandChangesToJumps(jumps, handChanges, rotCount, rotAll, trCount, trAll)
+		}
+		return classifyOpticalJumpStatus(jumps, rotCount, rotAll, trCount, trAll)
+	}
+
+	/**
+	 * Fallback check on the 100 Hz preconditioned grid when a direct caller omits
+	 * `opticalFrameStatus` and does not supply `CalibV34RawSensorSource`.
+	 */
+	private fun estimateOpticalFrameStatusFromPrecond(
+		precond: CalibV34PrecondResult,
+		dtS: Double,
+	): String {
+		val head = precond.sensors[S_HEAD] ?: return "no_head_jump"
+		if (!head.present) return "no_head_jump"
+		val headChanges = buildOpticalChangesFromPrecond(head) ?: return "no_head_jump"
+		val jumps = collectHeadJumpEvents(headChanges, dtS)
+		if (jumps.count == 0) return "no_head_jump"
+
+		val rotCount = IntArray(jumps.count)
+		val rotAll = BooleanArray(jumps.count) { true }
+		val trCount = IntArray(jumps.count)
+		val trAll = BooleanArray(jumps.count) { true }
+		for (handSlot in intArrayOf(S_L_CTRL, S_R_CTRL)) {
+			val hand = precond.sensors[handSlot] ?: continue
+			if (!hand.present) continue
+			val handChanges = buildOpticalChangesFromPrecond(hand) ?: continue
+			matchHandChangesToJumps(jumps, handChanges, rotCount, rotAll, trCount, trAll)
+		}
+		return classifyOpticalJumpStatus(jumps, rotCount, rotAll, trCount, trAll)
+	}
+
+	private fun hasNativeOpticalHeadJump(raw: CalibV34RawSingleSensor): Boolean {
+		val n = raw.nRaw
+		if (n < 2) return false
+		val tS = raw.tSampleS
+		val age = raw.ageMs
+		val px = raw.vx
+		val py = raw.vy
+		val pz = raw.vz
+		val qx = raw.qx
+		val qy = raw.qy
+		val qz = raw.qz
+		val qw = raw.qw
+		val baseOk = BooleanArray(n)
+		for (i in 0 until n) {
+			val a = age[i].toDouble()
+			val x = qx[i].toDouble()
+			val y = qy[i].toDouble()
+			val z = qz[i].toDouble()
+			val w = qw[i].toDouble()
+			val ok = raw.connected[i] &&
+				!raw.pauseTracking[i] &&
+				a.isFinite() &&
+				a > -0.5 &&
+				a <= CalibV34Precond.MAX_AGE_MS &&
+				tS[i].isFinite() &&
+				px[i].isFinite() &&
+				py[i].isFinite() &&
+				pz[i].isFinite() &&
+				x.isFinite() &&
+				y.isFinite() &&
+				z.isFinite() &&
+				w.isFinite() &&
+				abs(sqrt(x * x + y * y + z * z + w * w) - 1.0) <= CalibV34Precond.QUAT_NORM_TOL
+			baseOk[i] = ok
+		}
+		val freeze = BooleanArray(n)
+		var i = 0
+		while (i < n - 1) {
+			if (sameRawOpticalPose(px, py, pz, qx, qy, qz, qw, baseOk, i)) {
+				val s = i
+				while (i < n - 1 && sameRawOpticalPose(px, py, pz, qx, qy, qz, qw, baseOk, i)) {
+					i++
+				}
+				if (tS[i] - tS[s] > CalibV34Precond.FREEZE_MIN_S) {
+					val target = tS[s] + CalibV34Precond.FREEZE_MIN_S
+					var cut = s
+					while (cut <= i && tS[cut] <= target) cut++
+					val startF = max(s + 1, cut)
+					for (k in startF..i) freeze[k] = true
+				}
+			} else {
+				i++
+			}
+		}
+		val isV2 = raw.angVelX != null && raw.linVelX != null
+		val cand = BooleanArray(n)
+		if (isV2) {
+			val lvx = raw.linVelX!!
+			val lvy = raw.linVelY!!
+			val lvz = raw.linVelZ!!
+			val avx = raw.angVelX!!
+			val avy = raw.angVelY!!
+			val avz = raw.angVelZ!!
+			for (k in 0 until n) {
+				cand[k] = baseOk[k] &&
+					!freeze[k] &&
+					raw.updated[k] &&
+					lvx[k].isFinite() &&
+					lvy[k].isFinite() &&
+					lvz[k].isFinite() &&
+					avx[k].isFinite() &&
+					avy[k].isFinite() &&
+					avz[k].isFinite()
+			}
+		} else {
+			for (k in 0 until n) cand[k] = baseOk[k] && !freeze[k]
+		}
+		var prev = -1
+		for (k in 0 until n) {
+			if (!cand[k]) continue
+			if (prev < 0) {
+				prev = k
+				continue
+			}
+			val dt = tS[k] - tS[prev]
+			if (dt < CalibV34Precond.MIN_DT_S) continue
+			val dx = px[k].toDouble() - px[prev].toDouble()
+			val dy = py[k].toDouble() - py[prev].toDouble()
+			val dz = pz[k].toDouble() - pz[prev].toDouble()
+			val v = sqrt(dx * dx + dy * dy + dz * dz) / dt
+			val om = quatRelWorldAngleDeg(
+				qx[prev].toDouble(),
+				qy[prev].toDouble(),
+				qz[prev].toDouble(),
+				qw[prev].toDouble(),
+				qx[k].toDouble(),
+				qy[k].toDouble(),
+				qz[k].toDouble(),
+				qw[k].toDouble(),
+			) /
+				dt
+			if (v > CalibV34Precond.OPT_JUMP_V_HEAD || om > CalibV34Precond.OPT_JUMP_OM_HEAD_DPS) {
+				return true
+			}
+			prev = k
+		}
+		return false
+	}
+
+	private fun sameRawOpticalPose(
+		px: FloatArray,
+		py: FloatArray,
+		pz: FloatArray,
+		qx: FloatArray,
+		qy: FloatArray,
+		qz: FloatArray,
+		qw: FloatArray,
+		baseOk: BooleanArray,
+		i: Int,
+	): Boolean {
+		val j = i + 1
+		if (!baseOk[i] || !baseOk[j]) return false
+		if (px[j] != px[i] || py[j] != py[i] || pz[j] != pz[i]) return false
+		return (qx[j] == qx[i] && qy[j] == qy[i] && qz[j] == qz[i] && qw[j] == qw[i]) ||
+			(qx[j] == -qx[i] && qy[j] == -qy[i] && qz[j] == -qz[i] && qw[j] == -qw[i])
+	}
+
+	private fun buildOpticalChangesFromRaw(
+		raw: CalibV34RawSingleSensor,
+		artifactBad: BooleanArray,
+	): OpticalChanges? {
+		val n = raw.nRaw
+		if (n < 2) return null
+		val tS = raw.tSampleS
+		val px = raw.vx
+		val py = raw.vy
+		val pz = raw.vz
+		val qx = raw.qx
+		val qy = raw.qy
+		val qz = raw.qz
+		val qw = raw.qw
+		val isV2 = raw.angVelX != null && raw.linVelX != null
+		val lvx = raw.linVelX
+		val lvy = raw.linVelY
+		val lvz = raw.linVelZ
+		val avx = raw.angVelX
+		val avy = raw.angVelY
+		val avz = raw.angVelZ
+
+		val idx = IntArray(n)
+		var m = 0
+		var lastT = Double.NEGATIVE_INFINITY
+		for (i in 0 until n) {
+			val ti = tS[i]
+			if (!raw.connected[i] || raw.pauseTracking[i] || !ti.isFinite()) continue
+			if (!px[i].isFinite() || !py[i].isFinite() || !pz[i].isFinite()) continue
+			val x = qx[i].toDouble()
+			val y = qy[i].toDouble()
+			val z = qz[i].toDouble()
+			val w = qw[i].toDouble()
+			if (!x.isFinite() || !y.isFinite() || !z.isFinite() || !w.isFinite()) continue
+			if (x * x + y * y + z * z + w * w <= 1e-24) continue
+			val isReal = if (isV2) {
+				raw.updated[i] &&
+					lvx!![i].isFinite() &&
+					lvy!![i].isFinite() &&
+					lvz!![i].isFinite() &&
+					avx!![i].isFinite() &&
+					avy!![i].isFinite() &&
+					avz!![i].isFinite()
+			} else {
+				true
+			}
+			if (!isReal && !artifactBad[i]) continue
+			if (m > 0 && ti - lastT < CalibV34Precond.MIN_DT_S) continue
+			idx[m++] = i
+			lastT = ti
+		}
+		if (m < 2) return null
+
+		val c = m - 1
+		val times = DoubleArray(c)
+		val dt = DoubleArray(c)
+		val yawDeg = DoubleArray(c)
+		val dx = FloatArray(c)
+		val dy = FloatArray(c)
+		val dz = FloatArray(c)
+		for (k in 0 until c) {
+			val i0 = idx[k]
+			val i1 = idx[k + 1]
+			times[k] = tS[i1]
+			dt[k] = tS[i1] - tS[i0]
+			yawDeg[k] = quatRelWorldYawDeg(
+				qx[i0].toDouble(),
+				qy[i0].toDouble(),
+				qz[i0].toDouble(),
+				qw[i0].toDouble(),
+				qx[i1].toDouble(),
+				qy[i1].toDouble(),
+				qz[i1].toDouble(),
+				qw[i1].toDouble(),
+			)
+			dx[k] = px[i1] - px[i0]
+			dy[k] = py[i1] - py[i0]
+			dz[k] = pz[i1] - pz[i0]
+		}
+		return OpticalChanges(times, dt, yawDeg, dx, dy, dz, c)
+	}
+
+	private fun buildOpticalChangesFromPrecond(sens: CalibV34PrecondSensor): OpticalChanges? {
+		val n = sens.nGrid
+		if (n < 2) return null
+		val px = sens.vx
+		val py = sens.vy
+		val pz = sens.vz
+		val qx = sens.qx
+		val qy = sens.qy
+		val qz = sens.qz
+		val qw = sens.qw
+		val idx = IntArray(n)
+		var m = 0
+		for (i in 0 until n) {
+			if (!hasFlag(sens.flags, i, FLAG_OBSERVED)) continue
+			if (!px[i].isFinite() || !py[i].isFinite() || !pz[i].isFinite()) continue
+			if (!qx[i].isFinite() || !qy[i].isFinite() || !qz[i].isFinite() || !qw[i].isFinite()) continue
+			idx[m++] = i
+		}
+		if (m < 2) return null
+		val c = m - 1
+		val times = DoubleArray(c)
+		val dt = DoubleArray(c)
+		val yawDeg = DoubleArray(c)
+		val dx = FloatArray(c)
+		val dy = FloatArray(c)
+		val dz = FloatArray(c)
+		for (k in 0 until c) {
+			val i0 = idx[k]
+			val i1 = idx[k + 1]
+			val t0 = i0 * DT_GRID
+			val t1 = i1 * DT_GRID
+			times[k] = t1
+			dt[k] = t1 - t0
+			yawDeg[k] = quatRelWorldYawDeg(
+				qx[i0].toDouble(),
+				qy[i0].toDouble(),
+				qz[i0].toDouble(),
+				qw[i0].toDouble(),
+				qx[i1].toDouble(),
+				qy[i1].toDouble(),
+				qz[i1].toDouble(),
+				qw[i1].toDouble(),
+			)
+			dx[k] = px[i1] - px[i0]
+			dy[k] = py[i1] - py[i0]
+			dz[k] = pz[i1] - pz[i0]
+		}
+		return OpticalChanges(times, dt, yawDeg, dx, dy, dz, c)
+	}
+
+	private fun collectHeadJumpEvents(head: OpticalChanges, dtS: Double): OpticalJumpEvents {
+		var nJump = 0
+		for (k in 0 until head.count) {
+			val dtK = head.dt[k]
+			val d = sqrt(
+				head.dx[k].toDouble() *
+					head.dx[k].toDouble() +
+					head.dy[k].toDouble() *
+					head.dy[k].toDouble() +
+					head.dz[k].toDouble() *
+					head.dz[k].toDouble(),
+			)
+			val rapid = abs(head.yawDeg[k]) > CalibV34Precond.OPT_JUMP_OM_HEAD_DPS * max(dtK, dtS)
+			if (rapid || d > CalibV34Precond.OPT_JUMP_V_HEAD * dtK) nJump++
+		}
+		if (nJump == 0) {
+			return OpticalJumpEvents(
+				DoubleArray(0),
+				DoubleArray(0),
+				FloatArray(0),
+				FloatArray(0),
+				FloatArray(0),
+				DoubleArray(0),
+				BooleanArray(0),
+				0,
+			)
+		}
+		val jTimes = DoubleArray(nJump)
+		val jYaw = DoubleArray(nJump)
+		val jDx = FloatArray(nJump)
+		val jDy = FloatArray(nJump)
+		val jDz = FloatArray(nJump)
+		val jDist = DoubleArray(nJump)
+		val jRapid = BooleanArray(nJump)
+		var w = 0
+		for (k in 0 until head.count) {
+			val dtK = head.dt[k]
+			val d = sqrt(
+				head.dx[k].toDouble() *
+					head.dx[k].toDouble() +
+					head.dy[k].toDouble() *
+					head.dy[k].toDouble() +
+					head.dz[k].toDouble() *
+					head.dz[k].toDouble(),
+			)
+			val rapid = abs(head.yawDeg[k]) > CalibV34Precond.OPT_JUMP_OM_HEAD_DPS * max(dtK, dtS)
+			if (rapid || d > CalibV34Precond.OPT_JUMP_V_HEAD * dtK) {
+				jTimes[w] = head.times[k]
+				jYaw[w] = head.yawDeg[k]
+				jDx[w] = head.dx[k]
+				jDy[w] = head.dy[k]
+				jDz[w] = head.dz[k]
+				jDist[w] = d
+				jRapid[w] = rapid
+				w++
+			}
+		}
+		return OpticalJumpEvents(jTimes, jYaw, jDx, jDy, jDz, jDist, jRapid, nJump)
+	}
+
+	private fun matchHandChangesToJumps(
+		jumps: OpticalJumpEvents,
+		hand: OpticalChanges,
+		rotCount: IntArray,
+		rotAll: BooleanArray,
+		trCount: IntArray,
+		trAll: BooleanArray,
+	) {
+		val pad = CalibV34Precond.OPT_JUMP_PAD_S
+		val maxHandDt = 2.0 * pad
+		val hTimes = hand.times
+		val hCount = hand.count
+		if (hCount == 0) return
+		for (q in 0 until jumps.count) {
+			val tq = jumps.times[q]
+			val j = findNearestTimeIndex(hTimes, hCount, tq)
+			if (abs(hTimes[j] - tq) > pad || hand.dt[j] > maxHandDt) continue
+			rotCount[q]++
+			if (abs(hand.yawDeg[j] - jumps.yawDeg[q]) >= 0.5 * abs(jumps.yawDeg[q])) {
+				rotAll[q] = false
+			}
+			trCount[q]++
+			val ex = hand.dx[j].toDouble() - jumps.dx[q].toDouble()
+			val ey = hand.dy[j].toDouble() - jumps.dy[q].toDouble()
+			val ez = hand.dz[j].toDouble() - jumps.dz[q].toDouble()
+			if (sqrt(ex * ex + ey * ey + ez * ez) >= 0.5 * jumps.dist[q]) {
+				trAll[q] = false
+			}
+		}
+	}
+
+	private fun classifyOpticalJumpStatus(
+		jumps: OpticalJumpEvents,
+		rotCount: IntArray,
+		rotAll: BooleanArray,
+		trCount: IntArray,
+		trAll: BooleanArray,
+	): String {
+		var status = "head_jump_below_yaw_limit"
+		for (q in 0 until jumps.count) {
+			if (jumps.rapid[q]) {
+				if (rotCount[q] > 0 && rotAll[q]) return "shared_yaw_jump"
+				if (rotCount[q] == 0 || abs(jumps.yawDeg[q]) >= 20.0) return "unconfirmed_yaw_jump"
+				status = "inconsistent_optical_step"
+			} else if (trCount[q] > 0 && trAll[q]) {
+				status = "shared_position_jump"
+			}
+		}
+		return status
+	}
+
+	private fun findNearestTimeIndex(times: DoubleArray, count: Int, target: Double): Int {
+		var lo = 0
+		var hi = count - 1
+		while (lo < hi) {
+			val mid = (lo + hi) ushr 1
+			if (times[mid] < target) lo = mid + 1 else hi = mid
+		}
+		if (lo > 0 && abs(times[lo - 1] - target) <= abs(times[lo] - target)) {
+			return lo - 1
+		}
+		return lo
+	}
+
+	private fun quatRelWorldYawDeg(
+		ax: Double,
+		ay: Double,
+		az: Double,
+		aw: Double,
+		bx: Double,
+		by: Double,
+		bz: Double,
+		bw: Double,
+	): Double {
+		val na = sqrt(ax * ax + ay * ay + az * az + aw * aw)
+		val nb = sqrt(bx * bx + by * by + bz * bz + bw * bw)
+		if (na <= 1e-12 || nb <= 1e-12) return 0.0
+		val inv = 1.0 / (na * nb)
+		// q_rel = q_b * conj(q_a) (world-frame rotation increment)
+		var rw = (bw * aw + bx * ax + by * ay + bz * az) * inv
+		var rx = (bx * aw - bw * ax - by * az + bz * ay) * inv
+		var ry = (by * aw - bw * ay - bz * ax + bx * az) * inv
+		var rz = (bz * aw - bw * az - bx * ay + by * ax) * inv
+		if (rw < 0.0) {
+			rw = -rw
+			rx = -rx
+			ry = -ry
+			rz = -rz
+		}
+		val s = sqrt(rx * rx + ry * ry + rz * rz)
+		if (s <= 1e-12) return 2.0 * ry * RAD_TO_DEG
+		return (2.0 * atan2(s, rw) * RAD_TO_DEG) * (ry / s)
+	}
+
+	private fun quatRelWorldAngleDeg(
+		ax: Double,
+		ay: Double,
+		az: Double,
+		aw: Double,
+		bx: Double,
+		by: Double,
+		bz: Double,
+		bw: Double,
+	): Double {
+		val na = sqrt(ax * ax + ay * ay + az * az + aw * aw)
+		val nb = sqrt(bx * bx + by * by + bz * bz + bw * bw)
+		if (na <= 1e-12 || nb <= 1e-12) return 0.0
+		val inv = 1.0 / (na * nb)
+		val rw = abs((bw * aw + bx * ax + by * ay + bz * az) * inv)
+		val rx = (bx * aw - bw * ax - by * az + bz * ay) * inv
+		val ry = (by * aw - bw * ay - bz * ax + bx * az) * inv
+		val rz = (bz * aw - bw * az - bx * ay + by * ax) * inv
+		return 2.0 * atan2(sqrt(rx * rx + ry * ry + rz * rz), rw) * RAD_TO_DEG
 	}
 
 	private fun countTrue(arr: BooleanArray): Int {

@@ -26,6 +26,7 @@ import dev.slimevr.tracking.processor.ik.CalibV34Contracts.NUM_BONES
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.NUM_IMU
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -349,6 +350,196 @@ class CalibV34FlipObsParityTest {
 		}
 	}
 
+	@Test
+	fun testLockedLowerBodyVerbatimZeroMmPassthrough() {
+		val active = intArrayOf(IMU_CHEST, IMU_HIP, IMU_L_TH, IMU_R_TH, IMU_L_SH, IMU_R_SH)
+		val base = makeSyntheticBodyResult(
+			active = active,
+			psi0 = 0.0,
+			phi = DoubleArray(NUM_IMU),
+			dy = DoubleArray(NUM_IMU),
+			dx = DoubleArray(NUM_IMU),
+			dz = DoubleArray(NUM_IMU),
+		)
+		val uHipLThP = doubleArrayOf(-0.085, -0.061, -0.092)
+		val uHipLThC = doubleArrayOf(0.012, 0.273, 0.044)
+		val uLThLShP = doubleArrayOf(-0.008, -0.141, 0.051)
+		val uLThLShC = doubleArrayOf(0.023, 0.351, -0.023)
+		val lockedEdges = listOf(IMU_HIP to IMU_L_TH, IMU_L_TH to IMU_L_SH)
+		val uEdgesBoard = mapOf(
+			(IMU_HIP to IMU_L_TH) to (uHipLThP to uHipLThC),
+			(IMU_L_TH to IMU_L_SH) to (uLThLShP to uLThLShC),
+		)
+		val r8 = CalibV34BodyResult(
+			mode = base.mode,
+			activeImus = base.activeImus,
+			psiBody0Rad = base.psiBody0Rad,
+			phiRad = base.phiRad,
+			dyRad = base.dyRad,
+			dxRad = base.dxRad,
+			dzRad = base.dzRad,
+			uRt = base.uRt,
+			uB = base.uB,
+			bonesM = base.bonesM,
+			footShiftM = base.footShiftM,
+			hAnkM = base.hAnkM,
+			eyeHeightM = base.eyeHeightM,
+			yFloorM = base.yFloorM,
+			rawYFloorM = base.rawYFloorM,
+			floorStatus = base.floorStatus,
+			hcYawObs = base.hcYawObs,
+			hcYawInfo = base.hcYawInfo,
+			driftMode = base.driftMode,
+			knotT = base.knotT,
+			driftCoeffs = base.driftCoeffs,
+			driftActive = base.driftActive,
+			driftMaxSpanDeg = base.driftMaxSpanDeg,
+			driftGateHRatio = base.driftGateHRatio,
+			driftGateDc = base.driftGateDc,
+			driftGateEstSpanDeg = base.driftGateEstSpanDeg,
+			rStand = base.rStand,
+			p8Result = base.p8Result,
+			lowerBodyLocks = CalibV34LowerBodyLocks(
+				available = true,
+				mountLocked = true,
+				lockedEdges = lockedEdges,
+				uEdgesBoard = uEdgesBoard,
+			),
+		)
+		val outUB = Array(NUM_IMU) { s -> r8.uB[s].copyOf() }
+		val outRaoZ = DoubleArray(NUM_IMU)
+		val outWarm = LinkedHashMap<String, DoubleArray>()
+		val outLocked = LinkedHashSet<String>()
+		val outStatus = LinkedHashMap<String, String>()
+
+		CalibV34FlipObs.applyLockedLowerBodyEdge(
+			IMU_HIP,
+			IMU_L_TH,
+			r8,
+			outUB,
+			outRaoZ,
+			outWarm,
+			outLocked,
+			outStatus,
+		)
+		CalibV34FlipObs.applyLockedLowerBodyEdge(
+			IMU_L_TH,
+			IMU_L_SH,
+			r8,
+			outUB,
+			outRaoZ,
+			outWarm,
+			outLocked,
+			outStatus,
+		)
+
+		assertEquals(setOf("HIP_L_TH", "L_TH_L_SH"), outLocked)
+		assertEquals("LOCKED_LOWER_BODY", outStatus["HIP_L_TH"])
+		assertEquals("LOCKED_LOWER_BODY", outStatus["L_TH_L_SH"])
+		assertTrue(outRaoZ[IMU_L_TH].isNaN())
+		assertTrue(outRaoZ[IMU_L_SH].isNaN())
+		for (k in 0..2) {
+			assertEquals(uHipLThC[k], outUB[IMU_L_TH][k], 0.0)
+			assertEquals(uLThLShC[k], outUB[IMU_L_SH][k], 0.0)
+			assertEquals(uHipLThP[k], outWarm["HIP_L_TH"]!![k], 0.0)
+			assertEquals(uHipLThC[k], outWarm["HIP_L_TH"]!![k + 3], 0.0)
+			assertEquals(uLThLShP[k], outWarm["L_TH_L_SH"]!![k], 0.0)
+			assertEquals(uLThLShC[k], outWarm["L_TH_L_SH"]!![k + 3], 0.0)
+		}
+	}
+
+	@Test
+	fun testObsDynSquaredP8Scaling() {
+		assertEquals(0.0, CalibV34FlipObs.computeP8ObsScale(-0.2), 1e-12)
+		assertEquals(0.25, CalibV34FlipObs.computeP8ObsScale(0.5), 1e-12)
+		assertEquals(1.0, CalibV34FlipObs.computeP8ObsScale(1.0), 1e-12)
+		assertEquals(1.0, CalibV34FlipObs.computeP8ObsScale(1.5), 1e-12)
+	}
+
+	@Test
+	fun testMergedBonesForStrapPolish() {
+		val active = intArrayOf(IMU_CHEST, IMU_HIP, IMU_L_TH, IMU_R_TH, IMU_L_SH, IMU_R_SH)
+		val r8 = makeSyntheticBodyResult(active, 0.0, DoubleArray(NUM_IMU), DoubleArray(NUM_IMU), DoubleArray(NUM_IMU), DoubleArray(NUM_IMU))
+		val goodL = CalibV34ArmSingleResult(
+			side = 0, imuSlot = IMU_L_UA, solved = true, mode = "fts", reason = "ok",
+			phiRad = 0.0, dyRad = 0.0, dxRad = 0.0, dzRad = 0.0,
+			uB = DoubleArray(3), uRt = DoubleArray(3), lUaM = 0.30, kSta = 1.0,
+			dCtrlElbow = doubleArrayOf(0.0, 0.035, 0.38),
+			driftMode = "zero", knotT = DoubleArray(0), driftCoeffs = DoubleArray(0),
+			driftActive = false, driftMaxSpanDeg = 0.0, chaFisherRatio = 0.0, chaDc = 0.0,
+			el3dRmsM = 0.01, condNumber = 5.0, svMin = 1.0, ridgeGated = false,
+			localSigmaDeg = 1.5, localGamma = 0.99, shouldersWidthM = 0.36, shouldersDistanceM = 0.08,
+			usedVarproGrip = true, bentElbowOk = true, armRmsM = 0.02,
+		)
+		val badR = CalibV34ArmSingleResult(
+			side = 1, imuSlot = IMU_R_UA, solved = true, mode = "fts", reason = "ok",
+			phiRad = 0.0, dyRad = 0.0, dxRad = 0.0, dzRad = 0.0,
+			uB = DoubleArray(3), uRt = DoubleArray(3), lUaM = 0.40, kSta = 1.0,
+			dCtrlElbow = doubleArrayOf(0.0, 0.035, 0.45),
+			driftMode = "zero", knotT = DoubleArray(0), driftCoeffs = DoubleArray(0),
+			driftActive = false, driftMaxSpanDeg = 0.0, chaFisherRatio = 0.0, chaDc = 0.0,
+			el3dRmsM = 0.08, condNumber = 5.0, svMin = 1.0, ridgeGated = false,
+			localSigmaDeg = 1.5, localGamma = 0.99, shouldersWidthM = 0.50, shouldersDistanceM = 0.14,
+			usedVarproGrip = true, bentElbowOk = false, armRmsM = 0.08,
+		)
+		val mergedFts = CalibV34FlipObs.mergeBonesForStrapPolish(r8, CalibV34ArmsResult(goodL, badR), CalibV34Config())
+		assertEquals(0.30, mergedFts[BONE_UPPER_ARM], 1e-12)
+		assertEquals(0.36, mergedFts[BONE_SHOULDERS_WIDTH], 1e-12)
+		assertEquals(0.08, mergedFts[BONE_SHOULDERS_DISTANCE], 1e-12)
+		assertEquals(0.25, mergedFts[BONE_LOWER_ARM], 1e-12)
+
+		val lockedBones = DoubleArray(NUM_BONES) { 0.22 }
+		val mergedAm = CalibV34FlipObs.mergeBonesForStrapPolish(
+			r8,
+			CalibV34ArmsResult(goodL, badR),
+			CalibV34Config(calibratedBonesM = lockedBones),
+		)
+		assertEquals(0.22, mergedAm[BONE_UPPER_ARM], 1e-12)
+		assertEquals(0.22, mergedAm[BONE_LOWER_ARM], 1e-12)
+	}
+
+	@Test
+	fun testHipSocketLocalYawInfoWithSyntheticHessian() {
+		val active = intArrayOf(IMU_HIP)
+		val r8 = makeSyntheticBodyResult(active, 0.0, DoubleArray(NUM_IMU), DoubleArray(NUM_IMU), DoubleArray(NUM_IMU), DoubleArray(NUM_IMU))
+		r8.bonesM[BONE_HIPS_WIDTH] = 0.20
+		// Layout: [psi0=0, phi=1, dy=2, dx=3, dz=4, uL=(5,6,7), uR=(8,9,10)]
+		val nP = 11
+		val hDyn = DoubleArray(nP * nP)
+		for (i in 0 until 5) hDyn[i * nP + i] = 10.0
+		// zL = 7, zR = 10 with diagonal Fisher info = 400.0 (sig_z = 0.05 m <= 0.08 m, diag >= 100.0)
+		hDyn[7 * nP + 7] = 400.0
+		hDyn[10 * nP + 10] = 400.0
+		val bh = CalibV34BodyHessian(
+			nParams = nP,
+			activeImus = active,
+			psi0Idx = 0,
+			phiColByImu = IntArray(NUM_IMU) { if (it == IMU_HIP) 1 else -1 },
+			dyColByImu = IntArray(NUM_IMU) { if (it == IMU_HIP) 2 else -1 },
+			dxzColByImu = IntArray(NUM_IMU) { if (it == IMU_HIP) 3 else -1 },
+			pinnedMask = BooleanArray(nP),
+			hData = hDyn,
+			hPrior = DoubleArray(nP * nP),
+			hDynOnly = hDyn,
+			s2Eff = 1.0,
+		)
+		// Without column indices, safely returns 0.0
+		assertEquals(0.0, CalibV34FlipObs.computeHipSocketLocalYawInfo(bh, r8), 1e-12)
+		// With column indices: Jacobi-preconditioned ridge=1e-7 matches Python cho_factor(Hn + ridge * I)
+		// v_dz = (1/400 + 1/400) / (1 + 1e-7) = 0.005 / (1 + 1e-7), info = 0.20^2 / (v_dz + 0.015^2)
+		val vDzExpected = 0.005 / (1.0 + 1e-7)
+		val expected = (0.20 * 0.20) / (vDzExpected + 0.015 * 0.015)
+		assertEquals(expected, CalibV34FlipObs.computeHipSocketLocalYawInfo(bh, r8, uHipLThCol = 5, uHipRThCol = 8), 1e-9)
+		// Under-excited diag < 100.0 must return 0.0
+		val hWeak = hDyn.copyOf()
+		hWeak[7 * nP + 7] = 50.0
+		val bhWeak = CalibV34BodyHessian(
+			nP, active, 0, bh.phiColByImu, bh.dyColByImu, bh.dxzColByImu, bh.pinnedMask,
+			hWeak, bh.hPrior, hWeak, 1.0,
+		)
+		assertEquals(0.0, CalibV34FlipObs.computeHipSocketLocalYawInfo(bhWeak, r8, uHipLThCol = 5, uHipRThCol = 8), 1e-12)
+	}
+
 	// =========================================================================
 	// Part 2: End-to-End CalibV34Pipeline.run Golden Parity Tests
 	// =========================================================================
@@ -361,15 +552,22 @@ class CalibV34FlipObsParityTest {
 
 		assertEquals(0, r11.nEscapes)
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
-		assertTrue(r12.tauLockedZero)
+		assertEquals(golden.bool("r12.tau_locked_zero"), r12.tauLockedZero)
 
 		val psi0RDeg = -IkMath.wrapDeg(r12.psiBody0ExportRad * RAD2DEG)
 		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
 		assertEquals(-golden.dbl("r12.psi_body0_export_deg"), psi0RDeg, 0.50)
 		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.50)
 		assertEquals(golden.dbl("r12.sigma_global_deg"), r12.sigmaGlobalDeg, 0.60)
-		assertEquals(7, r12.localObsCount)
+		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
 		assertTrue(r12.localObs[IMU_L_TH] && r12.localObs[IMU_R_TH] && r12.localObs[IMU_L_SH] && r12.localObs[IMU_R_SH])
+		assertLockedLowerBodyZeroDrift(golden, res.r8Final, r12)
+		if (golden.manifest.containsKey("r12.deep_25p_sole_y_cm") && r12.deep25pSoleYCm.isFinite()) {
+			assertEquals(golden.dbl("r12.deep_25p_sole_y_cm"), r12.deep25pSoleYCm, 1.5)
+		}
+		if (golden.bool("r12.floor_sensitivity.available")) {
+			assertTrue(r12.floorSensitivity?.checked == true)
+		}
 	}
 
 	@Test
@@ -407,10 +605,14 @@ class CalibV34FlipObsParityTest {
 		assertTrue(r10.gpcbSlips.any { it.imuSlot == IMU_R_TH && abs(it.splitTimeS - 32.5) < 2.0 })
 
 		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
-		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.60)
+		val u1Diag = "hmdYaw=${res.regimes.hmdYawStandRad} cPsi0=${res.coarse.psiBody0Rad} cGlob=${res.coarse.globalRoomYawObs} " +
+			"r8InitPsi0=${res.r8Initial.psiBody0Rad} r8FinPsi0=${res.r8Final.psiBody0Rad} hcObs=${res.r8Final.hcYawObs} " +
+			"r12Psi0=${r12.psiBody0ExportRad} status=${r12.globalHeadingStatus} sigG=${r12.sigmaGlobalDeg}"
+		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.60, "user1_134508_fts ancR mismatch [$u1Diag]")
 		assertEquals(golden.dbl("r12.raw_y_floor_m") * 100.0, res.r8Final.rawYFloorM * 100.0, 1.5)
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
-		assertEquals(6, r12.localObsCount)
+		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
+		assertLockedLowerBodyZeroDrift(golden, res.r8Final, r12)
 	}
 
 	@Test
@@ -418,12 +620,14 @@ class CalibV34FlipObsParityTest {
 		val (golden, res) = runGoldenCase("user2_235908_fts")
 		val r12 = res.r12!!
 
-		assertTrue(res.r8Final.driftActive[IMU_HIP], "Expected EMP_GAC HIP drift recovery")
-		assertEquals(3.05, res.r8Final.driftMaxSpanDeg[IMU_HIP], 0.50)
+		val expHipDrift = golden.bool("r8_final.imu.HIP.drift_active")
+		assertEquals(expHipDrift, res.r8Final.driftActive[IMU_HIP], "user2_235908_fts HIP drift_active mismatch")
+		assertEquals(golden.dbl("r8_final.imu.HIP.drift_max_span_deg"), res.r8Final.driftMaxSpanDeg[IMU_HIP], 0.50)
 		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
 		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.60)
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
-		assertEquals(6, r12.localObsCount)
+		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
+		assertLockedLowerBodyZeroDrift(golden, res.r8Final, r12)
 	}
 
 	@Test
@@ -436,6 +640,7 @@ class CalibV34FlipObsParityTest {
 		assertEquals(0.0, res.r9Final.right.driftMaxSpanDeg, 1e-6)
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
 		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
+		assertLockedLowerBodyZeroDrift(golden, res.r8Final, r12)
 	}
 
 	@Test
@@ -453,6 +658,7 @@ class CalibV34FlipObsParityTest {
 		assertTrue(maxEstSpan < 2.5, "Expected EMP_GAC sentinel est_span < 2.5 deg, got $maxEstSpan")
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
 		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
+		assertLockedLowerBodyZeroDrift(golden, res.r8Final, r12)
 	}
 
 	@Test
@@ -577,6 +783,39 @@ class CalibV34FlipObsParityTest {
 	// =========================================================================
 	// Test Helpers
 	// =========================================================================
+
+	private fun assertLockedLowerBodyZeroDrift(
+		golden: CalibV34GoldenCase,
+		r8: CalibV34BodyResult,
+		r12: CalibV34ObsResult,
+	) {
+		val rawLocked = golden.strOrNull("r12.locked_lower_body_edges")?.trim() ?: ""
+		val expected = if (rawLocked.isEmpty()) emptySet() else rawLocked.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+		assertEquals(expected, r12.lockedLowerBodyEdges)
+		if (expected.isNotEmpty()) {
+			assertNotNull(r8.lowerBodyLocks, "Expected non-null r8.lowerBodyLocks for locked edges $expected")
+		}
+		val lb = r8.lowerBodyLocks ?: return
+		val lockedPairs = lb.lockedEdges
+		val uEdges = lb.uEdgesBoard
+		for ((p, c) in lockedPairs) {
+			val eName = "${CalibV34Contracts.IMU_NAMES[p]}_${CalibV34Contracts.IMU_NAMES[c]}"
+			assertEquals("LOCKED_LOWER_BODY", r12.strapStatusByEdge[eName])
+			val pair = uEdges[p to c]
+			val refC = if (pair != null && pair.second.size >= 3) pair.second else r8.uB[c]
+			val gotC = r12.uBPolished[c]
+			val driftMm = sqrt(
+				(gotC[0] - refC[0]) *
+					(gotC[0] - refC[0]) +
+					(gotC[1] - refC[1]) *
+					(gotC[1] - refC[1]) +
+					(gotC[2] - refC[2]) *
+					(gotC[2] - refC[2]),
+			) *
+				1000.0
+			assertEquals(0.0, driftMm, 0.0, "Non-zero R12 lock drift on $eName: $driftMm mm")
+		}
+	}
 
 	private fun runGoldenCase(caseId: String): Pair<CalibV34GoldenCase, CalibV34PipelineResult> {
 		val caseDir = File(CalibV34GoldenCase.GOLDEN_ROOT, caseId)

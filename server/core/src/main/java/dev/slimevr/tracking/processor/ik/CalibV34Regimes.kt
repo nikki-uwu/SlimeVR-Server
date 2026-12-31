@@ -52,6 +52,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
@@ -78,6 +79,27 @@ internal object CalibV34Regimes {
 	private const val RAD_TO_DEG = 180.0 / PI
 	private const val DEG_TO_RAD = PI / 180.0
 	private const val MIN_HEIGHT_SCALE_M = 0.80
+	private const val REF_DROP_HEIGHT_M = 1.60
+	private const val MAX_POSTURE_GAP_S = 0.35
+	private const val R2_HALF_WIN_S = 0.25
+
+	// Clean monotonic Gaussian shank-pendulum likelihood scales (4.2 Hz strap data)
+	private const val FC_SIGMA_A = 0.85
+	private const val FC_SIGMA_W = 0.90
+	private const val FC_GYRO_ONLY_W = 0.85 * 0.90
+	private const val AS_SIGMA_A = 0.35
+	private const val AS_SIGMA_W = 0.30
+	private const val AS_GYRO_ONLY_W = 0.85 * 0.30
+
+	// Clean local velocity-canceling support scales (4.2 Hz strap data)
+	private const val LM_ACC_SCALE = 0.45
+	private const val LM_QUIET_RATE = 0.22
+	private const val LM_FLEX_RATE = 0.55
+	private const val LM_STEP_S = 0.50
+	private const val LM_SHORT_S = 0.20
+
+	// Legacy R5 Fix B in-place bend relaxation (True in v4.1)
+	private const val LEGACY_IN_PLACE_BEND_RELAXATION = true
 
 	// Auto-ID VarPro parameters (exact match to r5_regimes_autoid.py)
 	private const val AUTOID_N_YAW = 12
@@ -141,7 +163,7 @@ internal object CalibV34Regimes {
 		precond: CalibV34PrecondResult,
 		bodyBand: CalibV34BandCopy,
 		polarity: CalibV34PolarityResult,
-		runAutoid: Boolean = true,
+		runAutoid: Boolean = false,
 		standAnchorOverride: UnifiedCalibrationSolver.StandAnchorInput? = null,
 		strapBand: CalibV34BandCopy? = null,
 	): CalibV34RegimesResult {
@@ -159,8 +181,14 @@ internal object CalibV34Regimes {
 		// 1. Per-IMU world omega RMS (deg/s) on strap_4_2hz (streamed 1 sensor at a time if null)
 		val omSq = FloatArray(n)
 		val omCnt = IntArray(n)
+		val omSqClean = FloatArray(n)
+		val omCntClean = IntArray(n)
 		val bodyImuOmMag = arrayOfNulls<FloatArray>(NUM_IMU)
 		val bodyImuAMag = arrayOfNulls<FloatArray>(NUM_IMU)
+		val bodyImuOmMagClean = arrayOfNulls<FloatArray>(NUM_IMU)
+		val bodyImuAMagClean = arrayOfNulls<FloatArray>(NUM_IMU)
+		val bodyImuOmOkClean = arrayOfNulls<BooleanArray>(NUM_IMU)
+		val bodyImuAOkClean = arrayOfNulls<BooleanArray>(NUM_IMU)
 		val bodyImuConn = BooleanArray(NUM_IMU)
 		val bodyImuHasAcc = BooleanArray(NUM_IMU)
 		val bodyImuFlags = arrayOfNulls<ByteArray>(NUM_IMU)
@@ -170,6 +198,9 @@ internal object CalibV34Regimes {
 		val bodyImuQy = arrayOfNulls<FloatArray>(NUM_IMU)
 		val bodyImuQz = arrayOfNulls<FloatArray>(NUM_IMU)
 		val bodyImuQw = arrayOfNulls<FloatArray>(NUM_IMU)
+		var lShStrapAcc: Array<FloatArray>? = null
+		var rShStrapAcc: Array<FloatArray>? = null
+		var nConnTotal = 0
 		val sosScratch = SosFilterScratch()
 
 		for (imu in ALL_IMU_ORDER) {
@@ -180,6 +211,7 @@ internal object CalibV34Regimes {
 			val bs = getOrStreamStrapSensor(ps, provided, computeAcc = (imu != IMU_L_UA && imu != IMU_R_UA), scratch = sosScratch)
 			val obsCount = countFlag(bs.flags, FLAG_OBSERVED)
 			if (obsCount < 30) continue
+			nConnTotal++
 
 			val qx = bs.qx ?: ps.qx
 			val qy = bs.qy ?: ps.qy
@@ -188,14 +220,19 @@ internal object CalibV34Regimes {
 
 			val isBodyRegime = imu != IMU_L_UA && imu != IMU_R_UA
 			val omMagOut = if (isBodyRegime) FloatArray(n) else null
+			val omMagCleanOut = if (isBodyRegime) FloatArray(n) else null
+			val omOkCleanOut = if (isBodyRegime) BooleanArray(n) else null
 
 			accumulateWorldOmegaStats(qx, qy, qz, qw, bs.flags, n, omSq, omCnt, null, omMagOut)
+			accumulateWorldOmegaStatsClean(qx, qy, qz, qw, bs.flags, n, omSqClean, omCntClean, omMagCleanOut, omOkCleanOut)
 
 			if (isBodyRegime) {
 				bodyImuConn[imu] = true
 				bodyImuHasAcc[imu] = ps.hasAcceleration
 				bodyImuFlags[imu] = bs.flags
 				bodyImuOmMag[imu] = omMagOut
+				bodyImuOmMagClean[imu] = omMagCleanOut
+				bodyImuOmOkClean[imu] = omOkCleanOut
 				if (provided != null && provided.qx != null) {
 					bodyImuQx[imu] = qx
 					bodyImuQy[imu] = qy
@@ -203,6 +240,8 @@ internal object CalibV34Regimes {
 					bodyImuQw[imu] = qw
 				}
 				val aMag = FloatArray(n)
+				val aMagClean = FloatArray(n)
+				val aOkClean = BooleanArray(n)
 				if (ps.hasAcceleration) {
 					val ax = bs.ax
 					val ay = bs.ay
@@ -211,28 +250,45 @@ internal object CalibV34Regimes {
 						val vx = ax[i].toDouble()
 						val vy = ay[i].toDouble()
 						val vz = az[i].toDouble()
-						aMag[i] = if (vx.isFinite() && vy.isFinite() && vz.isFinite()) {
-							sqrt(vx * vx + vy * vy + vz * vz).toFloat()
-						} else {
-							0f
-						}
+						val fin = vx.isFinite() && vy.isFinite() && vz.isFinite()
+						val mag = if (fin) sqrt(vx * vx + vy * vy + vz * vz).toFloat() else 0f
+						aMag[i] = mag
+						aMagClean[i] = mag
+						aOkClean[i] = fin && hasFlag(bs.flags, i, FLAG_OBSERVED) && hasFlag(bs.flags, i, FLAG_CHUNK_OK)
 					}
+					if (imu == IMU_L_SH) lShStrapAcc = arrayOf(ax, ay, az)
+					if (imu == IMU_R_SH) rShStrapAcc = arrayOf(ax, ay, az)
 				}
 				bodyImuAMag[imu] = aMag
+				bodyImuAMagClean[imu] = aMagClean
+				bodyImuAOkClean[imu] = aOkClean
 			}
 		}
 
 		val imuOmOk = BooleanArray(n)
 		val imuOmRmsDps = FloatArray(n)
+		val imuOmOkClean = BooleanArray(n)
+		val imuOmRmsCleanDps = FloatArray(n)
+		val invConn = 1.0 / max(nConnTotal, 1).toDouble()
+		val imuCoverageClean = FloatArray(n)
 		for (i in 0 until n) {
 			if (omCnt[i] > 0) {
 				imuOmOk[i] = true
 				imuOmRmsDps[i] = (sqrt(omSq[i].toDouble() / omCnt[i].toDouble()) * RAD_TO_DEG).toFloat()
 			}
+			if (omCntClean[i] > 0) {
+				imuOmOkClean[i] = true
+				imuOmRmsCleanDps[i] = (sqrt(omSqClean[i].toDouble() / omCntClean[i].toDouble()) * RAD_TO_DEG).toFloat()
+			}
+			imuCoverageClean[i] = (omCntClean[i].toDouble() * invConn).toFloat()
 		}
 
-		// 2. Glance-safe StandAnchor
+		// 2. Glance-safe StandAnchor (legacy) & clean sustained-upright anchor
 		val anchor = selectStandAnchor(hmd, imuOmRmsDps, imuOmOk, n)
+		val anchorClean = selectStandAnchorClean(
+			precond, hmd, bodyImuConn, bodyImuFlags, bodyImuQx, bodyImuQy, bodyImuQz, bodyImuQw,
+			imuOmRmsCleanDps, imuOmOkClean, imuCoverageClean, sosScratch, n,
+		)
 		val i0 = if (standAnchorOverride != null && !standAnchorOverride.hasExplicitStandWindow) 0 else anchor.i0
 		var hmdYawStandRad = anchor.hmdYawStandRad
 		var yStandM = anchor.yStandM
@@ -258,12 +314,13 @@ internal object CalibV34Regimes {
 				hmdYawStandRad = hmdYawStandRad,
 				yStandM = yStandM,
 				bodyOmega035Dps = anchor.bodyOmega035Dps,
+				anchorScoreTs = anchor.anchorScoreTs,
 			)
 		} else {
 			anchor
 		}
 
-		// 4. Continuous [0, 1] motion regimes
+		// 4. Continuous [0, 1] motion regimes (legacy + isolated clean v4.1 curves)
 		val reg = computeMotionRegimes(
 			precond = precond,
 			hmd = hmd,
@@ -280,8 +337,38 @@ internal object CalibV34Regimes {
 			aMagArr = bodyImuAMag,
 			sosScratch = sosScratch,
 		)
+		// Release legacy per-IMU magnitude buffers before clean regimes to lower peak heap
+		for (imu in 0 until NUM_IMU) {
+			bodyImuOmMag[imu] = null
+			bodyImuAMag[imu] = null
+		}
+		val cleanReg = computeCleanRegimes(
+			precond = precond,
+			polarity = polarity,
+			hmd = hmd,
+			anchorClean = anchorClean,
+			n = n,
+			conn = bodyImuConn,
+			hasAcc = bodyImuHasAcc,
+			flagsArr = bodyImuFlags,
+			qxArr = bodyImuQx,
+			qyArr = bodyImuQy,
+			qzArr = bodyImuQz,
+			qwArr = bodyImuQw,
+			omMagCleanArr = bodyImuOmMagClean,
+			omOkCleanArr = bodyImuOmOkClean,
+			aMagCleanArr = bodyImuAMagClean,
+			aOkCleanArr = bodyImuAOkClean,
+			lShStrapAcc = lShStrapAcc,
+			rShStrapAcc = rShStrapAcc,
+			imuOmRmsCleanDps = imuOmRmsCleanDps,
+			imuOmOkClean = imuOmOkClean,
+			sosScratch = sosScratch,
+		)
 		// Release per-IMU regime scratch buffers before runBlindAutoId
 		sosScratch.release()
+		lShStrapAcc = null
+		rShStrapAcc = null
 		for (imu in 0 until NUM_IMU) {
 			bodyImuFlags[imu] = null
 			bodyImuQx[imu] = null
@@ -290,10 +377,15 @@ internal object CalibV34Regimes {
 			bodyImuQw[imu] = null
 			bodyImuOmMag[imu] = null
 			bodyImuAMag[imu] = null
+			bodyImuOmMagClean[imu] = null
+			bodyImuAMagClean[imu] = null
+			bodyImuOmOkClean[imu] = null
+			bodyImuAOkClean[imu] = null
 		}
 
 		// 5. standMask = quietStandW > 0.5
 		val standMask = BooleanArray(n) { reg.quietStandW[it] > 0.5f }
+		val standMaskClean = BooleanArray(n) { cleanReg.quietStandCleanW[it] > 0.5f }
 
 		// 6. Single-filtered, R4-aware Blind Auto-ID on body_3_5hz
 		val autoid = if (runAutoid) {
@@ -342,6 +434,43 @@ internal object CalibV34Regimes {
 			headTurnFrames = diag.headTurnFrames,
 			walkFwdSamples = diag.walkFwdSamples,
 			peakTiltDeg = diag.peakTiltDeg,
+			standAnchorCleanIdx = anchorClean.i0,
+			hmdYawStandCleanRad = anchorClean.hmdYawStandRad,
+			yStandCleanM = anchorClean.yStandM,
+			standMaskClean = standMaskClean,
+			footContactLW = cleanReg.footContactLW,
+			footContactRW = cleanReg.footContactRW,
+			ankleStillLW = cleanReg.ankleStillLW,
+			ankleStillRW = cleanReg.ankleStillRW,
+			supportWithMotionLW = cleanReg.supportWithMotionLW,
+			supportWithMotionRW = cleanReg.supportWithMotionRW,
+			stancePostureW = cleanReg.stancePostureW,
+			supportLW = cleanReg.supportLW,
+			supportRW = cleanReg.supportRW,
+			pivotFixedLW = cleanReg.pivotFixedLW,
+			pivotFixedRW = cleanReg.pivotFixedRW,
+			rollingLW = cleanReg.rollingLW,
+			rollingRW = cleanReg.rollingRW,
+			shankStillLW = cleanReg.shankStillLW,
+			shankStillRW = cleanReg.shankStillRW,
+			swingLW = cleanReg.swingLW,
+			swingRW = cleanReg.swingRW,
+			walkMotionW = cleanReg.walkMotionW,
+			nonSeatedCleanW = cleanReg.nonSeatedCleanW,
+			nonSeatedCleanLW = cleanReg.nonSeatedCleanLW,
+			nonSeatedCleanRW = cleanReg.nonSeatedCleanRW,
+			bodyStillCleanW = cleanReg.bodyStillCleanW,
+			quietStandCleanW = cleanReg.quietStandCleanW,
+			bendExcCleanW = cleanReg.bendExcCleanW,
+			chestSagGuardCleanW = cleanReg.chestSagGuardCleanW,
+			walkMotionValid = cleanReg.walkMotionValid,
+			pivotValidL = cleanReg.pivotValidL,
+			pivotValidR = cleanReg.pivotValidR,
+			nonSeatedLW = reg.nonSeatedLW,
+			nonSeatedRW = reg.nonSeatedRW,
+			chestSagGuardW = reg.chestSagGuardW,
+			lyingOnlyClip = cleanReg.lyingOnlyClip,
+			anchorScoreTs = effAnchor.anchorScoreTs,
 		)
 	}
 
@@ -353,6 +482,7 @@ internal object CalibV34Regimes {
 		strapBand: CalibV34BandCopy?,
 		alpha: Double = 1.0,
 		rhoFloorS: Double = 0.0375,
+		polarity: CalibV34PolarityResult? = null,
 	): CalibV34BalanceResult {
 		val n = precond.nGrid
 		val dtS = DT_GRID
@@ -367,7 +497,15 @@ internal object CalibV34Regimes {
 		val pairedMasks = buildPairedMasks(bandMasks, n)
 
 		val subsystems = arrayOfNulls<CalibV34SubsysBalance>(NUM_SUBSYS)
-		subsystems[SUBSYS_LOWER] = buildAndBalanceLower(precond, regimes, bandMasks, n, dtS, alpha, rhoFloorS)
+		subsystems[SUBSYS_LOWER] = applyPreserveOtherPairs(
+			"lower",
+			buildAndBalanceLower(precond, regimes, bandMasks, n, dtS, alpha, rhoFloorS),
+			bandMasks,
+			precond,
+			polarity,
+			dtS,
+			rhoFloorS,
+		)
 		subsystems[SUBSYS_HEAD] = buildAndBalanceHead(precond, regimes, bandMasks, n, dtS, alpha, rhoFloorS)
 		subsystems[SUBSYS_ARM_L] = buildAndBalanceArm(
 			precond, regimes, bandMasks, pairedMasks, n, dtS, alpha, rhoFloorS,
@@ -377,8 +515,24 @@ internal object CalibV34Regimes {
 			precond, regimes, bandMasks, pairedMasks, n, dtS, alpha, rhoFloorS,
 			S_R_UA, S_R_CTRL, "arm_R_ch_a_ok", SUBSYS_ARM_R,
 		)
-		subsystems[SUBSYS_SVF_BODY] = buildAndBalanceSvfBody(precond, regimes, bandMasks, n, dtS, alpha, rhoFloorS)
-		subsystems[SUBSYS_STRAP] = buildAndBalanceStrap(precond, regimes, strapBand, bandMasks, n, dtS, alpha, rhoFloorS)
+		subsystems[SUBSYS_SVF_BODY] = applyPreserveOtherPairs(
+			"svf_body",
+			buildAndBalanceSvfBody(precond, regimes, bandMasks, n, dtS, alpha, rhoFloorS),
+			bandMasks,
+			precond,
+			polarity,
+			dtS,
+			rhoFloorS,
+		)
+		subsystems[SUBSYS_STRAP] = applyPreserveOtherPairs(
+			"strap",
+			buildAndBalanceStrap(precond, regimes, strapBand, bandMasks, n, dtS, alpha, rhoFloorS),
+			bandMasks,
+			precond,
+			polarity,
+			dtS,
+			rhoFloorS,
+		)
 
 		return CalibV34BalanceResult(
 			nGrid = n,
@@ -700,6 +854,13 @@ internal object CalibV34Regimes {
 		val hmdYawRad: FloatArray,
 		val handDropFrac: FloatArray,
 		val headOmegaOk: BooleanArray,
+		val headOmegaCleanOk: BooleanArray,
+		val hmdOmegaCleanDps: FloatArray,
+		val hmdYawRateCleanDps: FloatArray,
+		val vXzCleanMps: FloatArray,
+		val vYCleanMps: FloatArray,
+		val handMinRatio: FloatArray,
+		val fwdYMed: Double,
 	)
 
 	private fun computeHmdKinematics(
@@ -718,7 +879,7 @@ internal object CalibV34Regimes {
 				obs = finPos,
 				headYM = headY,
 				yHighM = 0.0,
-				heightScaleM = MIN_HEIGHT_SCALE_M,
+				heightScaleM = REF_DROP_HEIGHT_M,
 				dropFrac = FloatArray(n),
 				headTiltDeg = headTiltDeg,
 				vXzMps = FloatArray(n),
@@ -728,6 +889,13 @@ internal object CalibV34Regimes {
 				hmdYawRad = hmdYawRad,
 				handDropFrac = FloatArray(n) { Float.NaN },
 				headOmegaOk = BooleanArray(n),
+				headOmegaCleanOk = BooleanArray(n),
+				hmdOmegaCleanDps = FloatArray(n),
+				hmdYawRateCleanDps = FloatArray(n),
+				vXzCleanMps = FloatArray(n),
+				vYCleanMps = FloatArray(n),
+				handMinRatio = FloatArray(n) { Float.NaN },
+				fwdYMed = 0.0,
 			)
 		}
 
@@ -775,7 +943,22 @@ internal object CalibV34Regimes {
 		} else {
 			0.0
 		}
-		val heightScaleM = max(yHighM, MIN_HEIGHT_SCALE_M)
+		val fwdYMed = if (finCnt > 0) {
+			val buf = DoubleArray(finCnt)
+			var k = 0
+			for (i in 0 until n) {
+				if (finPos[i]) {
+					IkMath.quatToMat3(head.qx[i].toDouble(), head.qy[i].toDouble(), head.qz[i].toDouble(), head.qw[i].toDouble(), r9, 0)
+					buf[k++] = -r9[5]
+				}
+			}
+			IkMath.sortInPlace(buf, k)
+			IkMath.percentileSorted(buf, k, 50.0)
+		} else {
+			0.0
+		}
+		// Constant shift-invariant scale matching r5_regimes_autoid._REF_DROP_HEIGHT_M
+		val heightScaleM = REF_DROP_HEIGHT_M
 
 		val dropFrac = FloatArray(n)
 		for (i in 0 until n) {
@@ -807,6 +990,22 @@ internal object CalibV34Regimes {
 		maskedBoxMean(vXzRaw, dokFin, 0.25, GRID_HZ, 0.0, vXzMps, null)
 		maskedBoxMean(velY, dokFin, 0.25, GRID_HZ, 0.0, vYMps, null)
 
+		// Clean velocity uses ck & dok & finPos (identical smoothing mask when finPos implies ck)
+		val vXzCleanMps = vXzMps.copyOf()
+		val vYCleanMps = vYMps.copyOf()
+		val ckDokFin = BooleanArray(n) { hasFlag(head.flags, it, FLAG_CHUNK_OK) && dokFin[it] }
+		var sameMask = true
+		for (i in 0 until n) {
+			if (ckDokFin[i] != dokFin[i]) {
+				sameMask = false
+				break
+			}
+		}
+		if (!sameMask) {
+			maskedBoxMean(vXzRaw, ckDokFin, 0.25, GRID_HZ, 0.0, vXzCleanMps, null)
+			maskedBoxMean(velY, ckDokFin, 0.25, GRID_HZ, 0.0, vYCleanMps, null)
+		}
+
 		val omMagRaw = FloatArray(n)
 		val omYawRaw = FloatArray(n)
 		val omOk = BooleanArray(n)
@@ -816,23 +1015,45 @@ internal object CalibV34Regimes {
 		maskedBoxMean(omMagRaw, omOk, 0.25, GRID_HZ, 0.0, hmdOmegaDps, null)
 		maskedBoxMean(omYawRaw, omOk, 0.25, GRID_HZ, 0.0, hmdYawRateDps, null)
 
-		// Dimensionless hand drop fraction relative to HEAD
+		val omOkClean = BooleanArray(n) { i ->
+			omOk[i] && hasFlag(head.flags, i, FLAG_CHUNK_OK) && omMagRaw[i].isFinite() && omYawRaw[i].isFinite()
+		}
+		val hmdOmegaCleanDps = FloatArray(n)
+		val hmdYawRateCleanDps = FloatArray(n)
+		maskedBoxMean(omMagRaw, omOkClean, 0.25, GRID_HZ, 0.0, hmdOmegaCleanDps, null)
+		maskedBoxMean(omYawRaw, omOkClean, 0.25, GRID_HZ, 0.0, hmdYawRateCleanDps, null)
+
+		// Dimensionless hand drop fraction + floor-shift-invariant min-hand ratio relative to HEAD
 		val handDropFrac = FloatArray(n) { Float.NaN }
+		val dMin = FloatArray(n) { Float.NaN }
+		val dL = FloatArray(n) { Float.NaN }
+		val dR = FloatArray(n) { Float.NaN }
+		val okL = BooleanArray(n)
+		val okR = BooleanArray(n)
 		val lc = precond.sensors[S_L_CTRL]
 		val rc = precond.sensors[S_R_CTRL]
+		var nRefUpright = 0
+		var nRefAll = 0
 		for (i in 0 until n) {
 			if (!finPos[i]) continue
 			val hy = head.vy[i].toDouble()
 			var sum = 0.0
 			var cnt = 0
+			var dl = Double.NaN
+			var dr = Double.NaN
 			if (lc != null &&
 				hasFlag(lc.flags, i, FLAG_OBSERVED) &&
 				lc.vx[i].isFinite() &&
 				lc.vy[i].isFinite() &&
 				lc.vz[i].isFinite()
 			) {
-				sum += (hy - lc.vy[i].toDouble()) / heightScaleM
+				dl = hy - lc.vy[i].toDouble()
+				dL[i] = dl.toFloat()
+				okL[i] = true
+				sum += dl / heightScaleM
 				cnt++
+				nRefAll++
+				if (dropFrac[i] <= 0.12f && headTiltDeg[i] <= 25.0f) nRefUpright++
 			}
 			if (rc != null &&
 				hasFlag(rc.flags, i, FLAG_OBSERVED) &&
@@ -840,10 +1061,45 @@ internal object CalibV34Regimes {
 				rc.vy[i].isFinite() &&
 				rc.vz[i].isFinite()
 			) {
-				sum += (hy - rc.vy[i].toDouble()) / heightScaleM
+				dr = hy - rc.vy[i].toDouble()
+				dR[i] = dr.toFloat()
+				okR[i] = true
+				sum += dr / heightScaleM
 				cnt++
+				nRefAll++
+				if (dropFrac[i] <= 0.12f && headTiltDeg[i] <= 25.0f) nRefUpright++
 			}
-			if (cnt > 0) handDropFrac[i] = (sum / cnt.toDouble()).toFloat()
+			if (cnt > 0) {
+				handDropFrac[i] = (sum / cnt.toDouble()).toFloat()
+				dMin[i] = (
+					if (cnt == 2) {
+						min(dl, dr)
+					} else if (okL[i]) {
+						dl
+					} else {
+						dr
+					}
+					).toFloat()
+			}
+		}
+		val p95DHand = if (nRefAll >= 10) {
+			val useUp = nRefUpright >= 20
+			val buf = DoubleArray(if (useUp) nRefUpright else nRefAll)
+			var w = 0
+			for (i in 0 until n) {
+				val up = !useUp || (dropFrac[i] <= 0.12f && headTiltDeg[i] <= 25.0f)
+				if (!up) continue
+				if (okL[i]) buf[w++] = dL[i].toDouble()
+				if (okR[i]) buf[w++] = dR[i].toDouble()
+			}
+			IkMath.sortInPlace(buf, w)
+			max(IkMath.percentileSorted(buf, w, 95.0), 0.10)
+		} else {
+			0.50
+		}
+		val handMinRatio = FloatArray(n) { i ->
+			val v = dMin[i]
+			if (v.isFinite()) (v.toDouble() / p95DHand).toFloat() else Float.NaN
 		}
 
 		return HmdKinematics(
@@ -860,6 +1116,13 @@ internal object CalibV34Regimes {
 			hmdYawRad = hmdYawRad,
 			handDropFrac = handDropFrac,
 			headOmegaOk = omOk,
+			headOmegaCleanOk = omOkClean,
+			hmdOmegaCleanDps = hmdOmegaCleanDps,
+			hmdYawRateCleanDps = hmdYawRateCleanDps,
+			vXzCleanMps = vXzCleanMps,
+			vYCleanMps = vYCleanMps,
+			handMinRatio = handMinRatio,
+			fwdYMed = fwdYMed,
 		)
 	}
 
@@ -873,6 +1136,7 @@ internal object CalibV34Regimes {
 		val hmdYawStandRad: Double,
 		val yStandM: Double,
 		val bodyOmega035Dps: FloatArray,
+		val anchorScoreTs: FloatArray? = null,
 	)
 
 	private fun selectStandAnchor(
@@ -882,7 +1146,7 @@ internal object CalibV34Regimes {
 		n: Int,
 	): StandAnchorResult {
 		if (n == 0) {
-			return StandAnchorResult(0, 0.0, 0.0, hmd.yHighM, FloatArray(0))
+			return StandAnchorResult(0, 0.0, 0.0, hmd.yHighM, FloatArray(0), FloatArray(0))
 		}
 		val headOk = BooleanArray(n) { hmd.obs[it] && hmd.headOmegaOk[it] }
 		val bothOk = BooleanArray(n) { headOk[it] && imuOmOk[it] }
@@ -933,6 +1197,7 @@ internal object CalibV34Regimes {
 		var bestFbIntCost = Double.POSITIVE_INFINITY
 		var bestFbAnyIdx = -1
 		var bestFbAnyCost = Double.POSITIVE_INFINITY
+		val anchorScoreTs = FloatArray(n)
 
 		for (i in 0 until n) {
 			val d035 = drop035[i].toDouble()
@@ -964,6 +1229,7 @@ internal object CalibV34Regimes {
 				sigmoid((yMax6 - 22.0) / 5.0)
 			val velPen = sq(vy / 0.08) + sq(vx / 0.12)
 			val cost = dropPen + tiltPen + bodyPen + headPen + yawPen + velPen + 0.75 * handPen
+			anchorScoreTs[i] = if (bothOk[i] && cost.isFinite()) exp(-0.20 * cost.coerceIn(0.0, 50.0)).toFloat() else 0.0f
 
 			val interior = !useInterior || (i >= marginN && i < n - marginN)
 			if (bothOk[i] &&
@@ -1021,6 +1287,7 @@ internal object CalibV34Regimes {
 			hmdYawStandRad = hmdYawStand,
 			yStandM = yStand,
 			bodyOmega035Dps = bodyOm035,
+			anchorScoreTs = anchorScoreTs,
 		)
 	}
 
@@ -1194,7 +1461,10 @@ internal object CalibV34Regimes {
 		val quietStandW: FloatArray,
 		val bodyStillW: FloatArray,
 		val bendExcW: FloatArray,
+		val chestSagGuardW: FloatArray,
 		val nonSeatedW: FloatArray,
+		val nonSeatedLW: FloatArray,
+		val nonSeatedRW: FloatArray,
 		val thighLCos: FloatArray,
 		val thighRCos: FloatArray,
 	)
@@ -1250,6 +1520,12 @@ internal object CalibV34Regimes {
 		val tiltDegArr = arrayOfNulls<FloatArray>(NUM_IMU)
 		val obsMasks = arrayOfNulls<BooleanArray>(NUM_IMU)
 		val uStand = DoubleArray(3)
+		var omYTmp: FloatArray? = null
+		var sqTmp: FloatArray? = null
+		var chOmySm: FloatArray? = null
+		var chOmmSm: FloatArray? = null
+		var hpOmySm: FloatArray? = null
+		var hpOmmSm: FloatArray? = null
 		for (imu in REGIME_BODY_IMUS) {
 			if (!conn[imu]) continue
 			val flags = flagsArr[imu]!!
@@ -1288,7 +1564,24 @@ internal object CalibV34Regimes {
 			computeCosTiltFromStand(qx, qy, qz, qw, uStand, n, ct, td)
 			cosTiltArr[imu] = ct
 			tiltDegArr[imu] = td
+			if (imu == IMU_CHEST || imu == IMU_HIP) {
+				val okM = BooleanArray(n) { hasFlag(flags, it, FLAG_OBSERVED) && hasFlag(flags, it, FLAG_DERIV_OBS) }
+				if (omYTmp == null) omYTmp = FloatArray(n)
+				if (sqTmp == null) sqTmp = FloatArray(n)
+				val omySm = FloatArray(n)
+				val ommSm = FloatArray(n)
+				computeTorsoOmRmsStats(qx, qy, qz, qw, flags, omMagArr[imu]!!, okM, n, omYTmp!!, sqTmp!!, omySm, ommSm)
+				if (imu == IMU_CHEST) {
+					chOmySm = omySm
+					chOmmSm = ommSm
+				} else {
+					hpOmySm = omySm
+					hpOmmSm = ommSm
+				}
+			}
 		}
+		omYTmp = null
+		sqTmp = null
 		sosScratch.release()
 
 		// 1. Non-seated gate
@@ -1327,11 +1620,20 @@ internal object CalibV34Regimes {
 			FloatArray(n) { 1f }
 		}
 
-		// 2. Planted foot SHOE GLRT / ARED fallback
+		// 2. Planted foot SHOE GLRT / ARED fallback (v4.1 Fix B in-place bend relaxation)
+		val inPlaceBendBase = if (LEGACY_IN_PLACE_BEND_RELAXATION) {
+			FloatArray(n) { i ->
+				val vxz = if (hmd.vXzMps[i].isFinite()) abs(hmd.vXzMps[i].toDouble()) else 0.0
+				val drp = if (hmd.dropFrac[i].isFinite()) hmd.dropFrac[i].toDouble() else 0.0
+				(sigmoid((0.18 - vxz) / 0.05) * sigmoid((drp - 0.10) / 0.04)).toFloat()
+			}
+		} else {
+			null
+		}
 		val plantedLW = FloatArray(n)
 		val plantedRW = FloatArray(n)
-		computePlantedFoot(IMU_L_SH, conn, hasAcc, flagsArr, aMagArr, omMagArr, cosTiltArr, obsMasks, nsL, n, plantedLW)
-		computePlantedFoot(IMU_R_SH, conn, hasAcc, flagsArr, aMagArr, omMagArr, cosTiltArr, obsMasks, nsR, n, plantedRW)
+		computePlantedFoot(IMU_L_SH, conn, hasAcc, flagsArr, aMagArr, omMagArr, cosTiltArr, obsMasks, nsL, inPlaceBendBase, n, plantedLW)
+		computePlantedFoot(IMU_R_SH, conn, hasAcc, flagsArr, aMagArr, omMagArr, cosTiltArr, obsMasks, nsR, inPlaceBendBase, n, plantedRW)
 		for (imu in 0 until NUM_IMU) cosTiltArr[imu] = null
 
 		// 3. Body stillness & quiet standing
@@ -1419,6 +1721,16 @@ internal object CalibV34Regimes {
 			bendExcW[i] = (max(dropExc, tiltExc) * nonSeatedW[i].toDouble()).coerceIn(0.0, 1.0).toFloat()
 		}
 
+		val chestSagGuardW = finalizeLegacyChestSagGuard(
+			chTilt = chTilt,
+			chObs = obsMasks[IMU_CHEST],
+			chOmySm = chOmySm,
+			chOmmSm = chOmmSm,
+			hpOmySm = hpOmySm,
+			hpOmmSm = hpOmmSm,
+			n = n,
+		)
+
 		return MotionRegimesData(
 			plantedLW = plantedLW,
 			plantedRW = plantedRW,
@@ -1426,10 +1738,133 @@ internal object CalibV34Regimes {
 			quietStandW = quietStandW,
 			bodyStillW = bodyStillW,
 			bendExcW = bendExcW,
+			chestSagGuardW = chestSagGuardW,
 			nonSeatedW = nonSeatedW,
+			nonSeatedLW = nsL,
+			nonSeatedRW = nsR,
 			thighLCos = thighLCos,
 			thighRCos = thighRCos,
 		)
+	}
+
+	private fun computeTorsoOmRmsStats(
+		qx: FloatArray,
+		qy: FloatArray,
+		qz: FloatArray,
+		qw: FloatArray,
+		flags: ByteArray,
+		omMag: FloatArray,
+		okMask: BooleanArray,
+		n: Int,
+		omYTmp: FloatArray,
+		sqTmp: FloatArray,
+		outOmySm: FloatArray,
+		outOmmSm: FloatArray,
+	) {
+		java.util.Arrays.fill(omYTmp, 0f)
+		val runs = findContiguousRuns(flags, FLAG_CHUNK_OK)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
+		val rCur = DoubleArray(9)
+		val dR = DoubleArray(9)
+		val omB = DoubleArray(3)
+		val omW = DoubleArray(3)
+		val invDt = 1.0 / DT_GRID
+		val inv2Dt = 0.5 / DT_GRID
+		for (r in runs.indices step 2) {
+			val s = runs[r]
+			val e = runs[r + 1]
+			val m = e - s
+			if (m < 3) continue
+			for (k in 0 until m) {
+				val i = s + k
+				if (!hasFlag(flags, i, FLAG_DERIV_OBS)) continue
+				val scale: Double
+				if (k == 0) {
+					quatAt(qx, qy, qz, qw, s, rA)
+					quatAt(qx, qy, qz, qw, s + 1, rB)
+					System.arraycopy(rA, 0, rCur, 0, 9)
+					scale = invDt
+				} else if (k == m - 1) {
+					quatAt(qx, qy, qz, qw, e - 2, rA)
+					quatAt(qx, qy, qz, qw, e - 1, rB)
+					System.arraycopy(rB, 0, rCur, 0, 9)
+					scale = invDt
+				} else {
+					quatAt(qx, qy, qz, qw, i - 1, rA)
+					quatAt(qx, qy, qz, qw, i + 1, rB)
+					quatAt(qx, qy, qz, qw, i, rCur)
+					scale = inv2Dt
+				}
+				IkMath.mat3MulTransA(rA, 0, rB, 0, dR, 0)
+				IkMath.so3Log(dR, 0, omB, 0)
+				omB[0] *= scale
+				omB[1] *= scale
+				omB[2] *= scale
+				IkMath.mat3MulVec(rCur, 0, omB[0], omB[1], omB[2], omW, 0)
+				omYTmp[i] = omW[1].toFloat()
+			}
+		}
+		for (i in 0 until n) {
+			val v = omYTmp[i]
+			sqTmp[i] = v * v
+		}
+		maskedBoxMean(sqTmp, okMask, 1.00, GRID_HZ, 0.0, outOmySm, null)
+		for (i in 0 until n) {
+			outOmySm[i] = sqrt(max(outOmySm[i].toDouble(), 0.0)).toFloat()
+		}
+		for (i in 0 until n) {
+			val v = omMag[i]
+			sqTmp[i] = v * v
+		}
+		maskedBoxMean(sqTmp, okMask, 1.00, GRID_HZ, 0.0, outOmmSm, null)
+		for (i in 0 until n) {
+			outOmmSm[i] = sqrt(max(outOmmSm[i].toDouble(), 0.0)).toFloat()
+		}
+	}
+
+	private fun finalizeLegacyChestSagGuard(
+		chTilt: FloatArray?,
+		chObs: BooleanArray?,
+		chOmySm: FloatArray?,
+		chOmmSm: FloatArray?,
+		hpOmySm: FloatArray?,
+		hpOmmSm: FloatArray?,
+		n: Int,
+	): FloatArray {
+		val out = FloatArray(n)
+		if (n == 0) return out
+		val chTiltSm = FloatArray(n)
+		if (chTilt != null && chObs != null) {
+			maskedBoxMean(chTilt, chObs, 1.00, GRID_HZ, 0.0, chTiltSm, null)
+		}
+		val torsoOmySm = FloatArray(n)
+		val torsoOmmSm = FloatArray(n)
+		val yawFracRaw = FloatArray(n)
+		for (i in 0 until n) {
+			val cy = if (chOmySm != null) chOmySm[i] else 0f
+			val hy = if (hpOmySm != null) hpOmySm[i] else 0f
+			val cm = if (chOmmSm != null) chOmmSm[i] else 0f
+			val hm = if (hpOmmSm != null) hpOmmSm[i] else 0f
+			val ty = max(cy, hy)
+			val tm = max(cm, hm)
+			torsoOmySm[i] = ty
+			torsoOmmSm[i] = tm
+			yawFracRaw[i] = (ty.toDouble() / (tm.toDouble() + 0.05)).toFloat()
+		}
+		val envN = winN(1.40, GRID_HZ)
+		val torsoOmyEnv = FloatArray(n)
+		val torsoYawFrac = FloatArray(n)
+		maximumFilter1dNearest(torsoOmySm, envN, torsoOmyEnv)
+		maximumFilter1dNearest(yawFracRaw, envN, torsoYawFrac)
+		for (i in 0 until n) {
+			val deepBendW = sigmoid((chTiltSm[i].toDouble() - 30.0) / 8.0)
+			val torsoYawDps = torsoOmyEnv[i].toDouble() * RAD_TO_DEG
+			val turnRisk = sigmoid((torsoYawDps - 10.0) / 3.5) *
+				sigmoid((torsoYawFrac[i].toDouble() - 0.12) / 0.05)
+			out[i] = (1.0 - deepBendW * turnRisk).coerceIn(0.0, 1.0).toFloat()
+		}
+		return out
 	}
 
 	private fun computeNonSeatedLeg(
@@ -1475,6 +1910,7 @@ internal object CalibV34Regimes {
 		cosTiltArr: Array<FloatArray?>,
 		obsMasks: Array<BooleanArray?>,
 		nsGate: FloatArray,
+		inPlaceBendBase: FloatArray?,
 		n: Int,
 		out: FloatArray,
 	) {
@@ -1490,12 +1926,22 @@ internal object CalibV34Regimes {
 		if (hasAcc[shImu]) {
 			fbT0 = 2.6
 			for (i in 0 until n) {
-				energy[i] = (sq(am[i].toDouble() / sigmaA) + sq(om[i].toDouble() / sigmaW)).toFloat()
+				val swEff = if (inPlaceBendBase != null) {
+					sigmaW + (0.55 - sigmaW) * (inPlaceBendBase[i].toDouble() * nsGate[i].toDouble())
+				} else {
+					sigmaW
+				}
+				energy[i] = (sq(am[i].toDouble() / sigmaA) + sq(om[i].toDouble() / swEff)).toFloat()
 			}
 		} else {
 			fbT0 = 3.2
 			for (i in 0 until n) {
-				energy[i] = sq(om[i].toDouble() / sigmaW).toFloat()
+				val swEff = if (inPlaceBendBase != null) {
+					sigmaW + (0.55 - sigmaW) * (inPlaceBendBase[i].toDouble() * nsGate[i].toDouble())
+				} else {
+					sigmaW
+				}
+				energy[i] = sq(om[i].toDouble() / swEff).toFloat()
 			}
 		}
 
@@ -1535,6 +1981,1151 @@ internal object CalibV34Regimes {
 		val walkFwdSamples: Int,
 		val peakTiltDeg: DoubleArray,
 	)
+
+	private class StandAnchorCleanResult(
+		val i0: Int,
+		val t0S: Double,
+		val hmdYawStandRad: Double,
+		val yStandM: Double,
+		val bodyOmega035Dps: FloatArray,
+	)
+
+	private fun selectStandAnchorClean(
+		precond: CalibV34PrecondResult,
+		hmd: HmdKinematics,
+		conn: BooleanArray,
+		flagsArr: Array<ByteArray?>,
+		qxArr: Array<FloatArray?>,
+		qyArr: Array<FloatArray?>,
+		qzArr: Array<FloatArray?>,
+		qwArr: Array<FloatArray?>,
+		imuOmRmsCleanDps: FloatArray,
+		imuOmOkClean: BooleanArray,
+		imuCoverageClean: FloatArray,
+		sosScratch: SosFilterScratch,
+		n: Int,
+	): StandAnchorCleanResult {
+		if (n == 0) return StandAnchorCleanResult(0, 0.0, 0.0, hmd.yHighM, FloatArray(0))
+		val headOk = BooleanArray(n) { hmd.obs[it] && hmd.headOmegaCleanOk[it] }
+		val bothOk = BooleanArray(n) { headOk[it] && imuOmOkClean[it] }
+
+		val bodyOm035 = FloatArray(n)
+		val bHas = BooleanArray(n)
+		maskedBoxMean(imuOmRmsCleanDps, imuOmOkClean, 0.35, GRID_HZ, 0.0, bodyOm035, bHas)
+		val bodyOm100 = FloatArray(n)
+		maskedBoxMean(imuOmRmsCleanDps, imuOmOkClean, 1.00, GRID_HZ, 0.0, bodyOm100, null)
+		val bodyOm250 = FloatArray(n)
+		maskedBoxMean(imuOmRmsCleanDps, imuOmOkClean, 2.50, GRID_HZ, 0.0, bodyOm250, null)
+
+		val hmdOm035 = FloatArray(n)
+		val hHas = BooleanArray(n)
+		maskedBoxMean(hmd.hmdOmegaCleanDps, headOk, 0.35, GRID_HZ, 0.0, hmdOm035, hHas)
+		val yawR035 = FloatArray(n)
+		maskedBoxMean(hmd.hmdYawRateCleanDps, headOk, 0.35, GRID_HZ, 0.0, yawR035, null)
+		val yawR100 = FloatArray(n)
+		maskedBoxMean(hmd.hmdYawRateCleanDps, headOk, 1.00, GRID_HZ, 0.0, yawR100, null)
+		val yawR250 = FloatArray(n)
+		maskedBoxMean(hmd.hmdYawRateCleanDps, headOk, 2.50, GRID_HZ, 0.0, yawR250, null)
+
+		val absVy = FloatArray(n) { abs(hmd.vYCleanMps[it]) }
+		val vy035 = FloatArray(n)
+		maskedBoxMean(absVy, headOk, 0.35, GRID_HZ, 0.0, vy035, null)
+		val vxz035 = FloatArray(n)
+		maskedBoxMean(hmd.vXzCleanMps, headOk, 0.35, GRID_HZ, 0.0, vxz035, null)
+		val drop035 = FloatArray(n)
+		maskedBoxMean(hmd.dropFrac, headOk, 0.35, GRID_HZ, 0.0, drop035, null)
+		val drop250 = FloatArray(n)
+		maskedBoxMean(hmd.dropFrac, headOk, 2.50, GRID_HZ, 0.0, drop250, null)
+		val tilt035 = FloatArray(n)
+		maskedBoxMean(hmd.headTiltDeg, headOk, 0.35, GRID_HZ, 0.0, tilt035, null)
+		val allTrue = BooleanArray(n) { true }
+		val cov035 = FloatArray(n)
+		maskedBoxMean(imuCoverageClean, allTrue, 0.35, GRID_HZ, 0.0, cov035, null)
+
+		val dropForMax = FloatArray(n) { if (headOk[it]) hmd.dropFrac[it] else 0f }
+		val dropMax250 = FloatArray(n)
+		maximumFilter1dNearest(dropForMax, winN(2.5, GRID_HZ), dropMax250)
+
+		val calmUpright = BooleanArray(n) {
+			hmd.obs[it] && hmd.dropFrac[it] <= 0.06f && hmd.headTiltDeg[it] <= 20.0f && bodyOm035[it] <= 15.0f
+		}
+		val calmLowDrop = BooleanArray(n) { hmd.obs[it] && hmd.dropFrac[it] <= 0.08f }
+		val torsoTiltMax = FloatArray(n)
+		val uRef = DoubleArray(3)
+		val ctTmp = FloatArray(n)
+		val tdTmp = FloatArray(n)
+		val td035 = FloatArray(n)
+		val tdHas = BooleanArray(n)
+		for (imu in intArrayOf(IMU_CHEST, IMU_WAIST, IMU_HIP)) {
+			if (!conn[imu]) continue
+			val flags = flagsArr[imu]!!
+			val obs = BooleanArray(n) { hasFlag(flags, it, FLAG_OBSERVED) }
+			val q = getStrapQuats(precond, imu, qxArr, qyArr, qzArr, qwArr, sosScratch)
+			estimateStandLocalUpClean(q[0], q[1], q[2], q[3], obs, arrayOf(calmUpright, calmLowDrop), n, uRef)
+			computeCosTiltFromStand(q[0], q[1], q[2], q[3], uRef, n, ctTmp, tdTmp)
+			maskedBoxMean(tdTmp, obs, 0.35, GRID_HZ, 0.0, td035, tdHas)
+			for (i in 0 until n) {
+				if (tdHas[i] && td035[i] > torsoTiltMax[i]) torsoTiltMax[i] = td035[i]
+			}
+		}
+
+		val hmrOk = BooleanArray(n) { headOk[it] && hmd.handMinRatio[it].isFinite() }
+		val hmrClean = FloatArray(n) { if (hmrOk[it]) hmd.handMinRatio[it] else 0f }
+		val hmr035 = FloatArray(n)
+		val hmrHas = BooleanArray(n)
+		maskedBoxMean(hmrClean, hmrOk, 0.35, GRID_HZ, 1.0, hmr035, hmrHas)
+
+		val yrForWin = FloatArray(n) { if (headOk[it]) hmd.hmdYawRateCleanDps[it] else 0f }
+		val yawRMax35s = FloatArray(n)
+		maximumFilter1dNearest(yrForWin, winN(3.5, GRID_HZ), yawRMax35s)
+
+		val marginN = winN(0.25, GRID_HZ)
+		val useInterior = n > 2 * marginN + 10
+		var bestPrimIdx = -1
+		var bestPrimCost = Double.POSITIVE_INFINITY
+		var bestFbIntIdx = -1
+		var bestFbIntCost = Double.POSITIVE_INFINITY
+		var bestFbAnyIdx = -1
+		var bestFbAnyCost = Double.POSITIVE_INFINITY
+
+		for (i in 0 until n) {
+			val d035 = drop035[i].toDouble()
+			val d250 = drop250[i].toDouble()
+			val dMax = dropMax250[i].toDouble()
+			val t035 = tilt035[i].toDouble()
+			val b035 = bodyOm035[i].toDouble()
+			val b100 = bodyOm100[i].toDouble()
+			val b250 = bodyOm250[i].toDouble()
+			val h035 = hmdOm035[i].toDouble()
+			val y035 = yawR035[i].toDouble()
+			val y100 = yawR100[i].toDouble()
+			val y250 = yawR250[i].toDouble()
+			val yMax35 = yawRMax35s[i].toDouble()
+			val vy = vy035[i].toDouble()
+			val vx = vxz035[i].toDouble()
+			val cov = cov035[i].toDouble().coerceIn(0.0, 1.0)
+			val torsoPen = 1.2 * sq(max(0.0, torsoTiltMax[i].toDouble() - 1.0) / 1.5)
+			val handPen = if (hmrHas[i]) sq(max(0.0, 0.80 - hmr035[i].toDouble()) / 0.18) else 0.0
+			val dropPen = sq(max(0.0, d035 - 0.045) / 0.05) + 0.5 * sq(max(0.0, -d035 - 0.04) / 0.06)
+			val dropSustPen = sq(max(0.0, d250 - 0.05) / 0.06) + 1.5 * sq(max(0.0, dMax - 0.08) / 0.08)
+			val tiltPen = sq(max(0.0, t035 - 12.0) / 10.0)
+			val bodyPen = sq(b035 / 4.5) + 0.35 * sq(b100 / 6.0) + 0.8 * sq(b250 / 8.0)
+			val headPen = sq(h035 / 8.0)
+			val yawPen = sq(y035 / 4.5) +
+				0.75 *
+				sq(y100 / 6.0) +
+				2.0 *
+				sigmoid((y250 - 12.0) / 4.0) +
+				6.0 *
+				sigmoid((y035 - 8.0) / 2.0) +
+				2.5 *
+				sigmoid((yMax35 - 22.0) / 5.0)
+			val velPen = sq(vy / 0.08) + sq(vx / 0.12)
+			val covPen = 2.0 * sq(1.0 - cov)
+			val cost = dropPen + dropSustPen + tiltPen + bodyPen + headPen + yawPen + velPen + 2.5 * handPen + torsoPen + covPen
+
+			val interior = !useInterior || (i >= marginN && i < n - marginN)
+			if (bothOk[i] && bHas[i] && hHas[i] && interior && d035 <= 0.10 && t035 <= 22.0 && y035 <= 10.0 && b035 <= 12.0) {
+				if (cost < bestPrimCost) {
+					bestPrimCost = cost
+					bestPrimIdx = i
+				}
+			}
+			if (headOk[i] && hHas[i] && interior && cost < bestFbIntCost) {
+				bestFbIntCost = cost
+				bestFbIntIdx = i
+			}
+			if (headOk[i] && cost < bestFbAnyCost) {
+				bestFbAnyCost = cost
+				bestFbAnyIdx = i
+			}
+		}
+
+		val i0 = when {
+			bestPrimIdx >= 0 -> bestPrimIdx
+			bestFbIntIdx >= 0 -> bestFbIntIdx
+			bestFbAnyIdx >= 0 -> bestFbAnyIdx
+			else -> 0
+		}
+		val hw = max(1, winN(0.175, GRID_HZ))
+		val lo = max(0, i0 - hw)
+		val hi = min(n, i0 + hw + 1)
+		var sinS = 0.0
+		var cosS = 0.0
+		var cnt = 0
+		for (k in lo until hi) {
+			if (headOk[k]) {
+				val a = hmd.hmdYawRad[k].toDouble()
+				sinS += sin(a)
+				cosS += cos(a)
+				cnt++
+			}
+		}
+		val hmdYawStand = if (cnt > 0) atan2(sinS / cnt, cosS / cnt) else hmd.hmdYawRad[i0].toDouble()
+		val yStand = if (hmd.headYM[i0].isFinite()) hmd.headYM[i0].toDouble() else hmd.yHighM
+		return StandAnchorCleanResult(i0, i0 * DT_GRID, hmdYawStand, yStand, bodyOm035)
+	}
+
+	private fun getStrapQuats(
+		precond: CalibV34PrecondResult,
+		imu: Int,
+		qxArr: Array<FloatArray?>,
+		qyArr: Array<FloatArray?>,
+		qzArr: Array<FloatArray?>,
+		qwArr: Array<FloatArray?>,
+		sosScratch: SosFilterScratch,
+	): Array<FloatArray> {
+		if (qxArr[imu] != null) return arrayOf(qxArr[imu]!!, qyArr[imu]!!, qzArr[imu]!!, qwArr[imu]!!)
+		val ps = precond.sensors[imuToSensor(imu)]!!
+		val bs = filterSingleSensorSosImpl(
+			ps = ps, band = BAND_STRAP_4_2HZ, kindSvf4 = false, fcHz = 4.2, tailS = 0.50,
+			computeK = false, computeAcc = false, computeOmega = false, scratch = sosScratch,
+		)
+		return arrayOf(bs.qx ?: ps.qx, bs.qy ?: ps.qy, bs.qz ?: ps.qz, bs.qw ?: ps.qw)
+	}
+
+	private fun estimateStandLocalUpClean(
+		qx: FloatArray,
+		qy: FloatArray,
+		qz: FloatArray,
+		qw: FloatArray,
+		obs: BooleanArray,
+		hintMasks: Array<BooleanArray>,
+		n: Int,
+		out: DoubleArray,
+	) {
+		var chosen: BooleanArray? = null
+		for (hm in hintMasks) {
+			var cnt = 0
+			for (i in 0 until n) {
+				if (obs[i] && hm[i]) cnt++
+			}
+			if (cnt >= 15) {
+				chosen = BooleanArray(n) { obs[it] && hm[it] }
+				break
+			}
+		}
+		if (chosen == null) {
+			var cnt = 0
+			for (i in 0 until n) if (obs[i]) cnt++
+			if (cnt == 0) {
+				out[0] = 0.0
+				out[1] = 1.0
+				out[2] = 0.0
+				return
+			}
+			chosen = obs
+		}
+		estimateStandLocalUp(qx, qy, qz, qw, chosen, chosen, n, out)
+	}
+
+	private fun interpAcrossGapsBounded(
+		values: FloatArray,
+		validMask: BooleanArray,
+		gridHz: Double,
+		maxGapS: Double = MAX_POSTURE_GAP_S,
+		out: FloatArray,
+	) {
+		val n = values.size
+		var cnt = 0
+		for (i in 0 until n) if (validMask[i] && values[i].isFinite()) cnt++
+		if (cnt == 0) {
+			for (i in 0 until n) out[i] = 0f
+			return
+		}
+		if (cnt == n) {
+			System.arraycopy(values, 0, out, 0, n)
+			return
+		}
+		val idx = IntArray(cnt)
+		var w = 0
+		for (i in 0 until n) {
+			if (validMask[i] && values[i].isFinite()) {
+				idx[w++] = i
+				out[i] = values[i]
+			}
+		}
+		val first = idx[0]
+		val last = idx[w - 1]
+		for (i in 0 until first) out[i] = values[first]
+		for (i in last + 1 until n) out[i] = values[last]
+		val maxGapN = max(0, (maxGapS * gridHz).roundToInt())
+		for (k in 0 until w - 1) {
+			val a = idx[k]
+			val b = idx[k + 1]
+			val gapN = b - a - 1
+			if (gapN <= 0) continue
+			val va = values[a].toDouble()
+			val vb = values[b].toDouble()
+			if (gapN <= maxGapN) {
+				val invSpan = 1.0 / max((b - a).toDouble(), EPS)
+				for (g in a + 1 until b) {
+					out[g] = (va + (g - a).toDouble() * invSpan * (vb - va)).toFloat()
+				}
+			} else {
+				val span = b - a
+				for (g in a + 1 until b) {
+					out[g] = if (2 * (g - a) <= span) va.toFloat() else vb.toFloat()
+				}
+			}
+		}
+	}
+
+	private class LocalSupportResult(
+		val valid: BooleanArray,
+		val quiet: FloatArray,
+		val pivot: FloatArray,
+		val support: FloatArray,
+		val roll: FloatArray,
+		val swing: FloatArray,
+	)
+
+	private class CleanRegimesData(
+		val footContactLW: FloatArray,
+		val footContactRW: FloatArray,
+		val ankleStillLW: FloatArray,
+		val ankleStillRW: FloatArray,
+		val supportWithMotionLW: FloatArray,
+		val supportWithMotionRW: FloatArray,
+		val stancePostureW: FloatArray,
+		val supportLW: FloatArray,
+		val supportRW: FloatArray,
+		val pivotFixedLW: FloatArray,
+		val pivotFixedRW: FloatArray,
+		val rollingLW: FloatArray,
+		val rollingRW: FloatArray,
+		val shankStillLW: FloatArray,
+		val shankStillRW: FloatArray,
+		val swingLW: FloatArray,
+		val swingRW: FloatArray,
+		val walkMotionW: FloatArray,
+		val walkMotionValid: BooleanArray,
+		val pivotValidL: BooleanArray,
+		val pivotValidR: BooleanArray,
+		val nonSeatedCleanW: FloatArray,
+		val nonSeatedCleanLW: FloatArray,
+		val nonSeatedCleanRW: FloatArray,
+		val bodyStillCleanW: FloatArray,
+		val quietStandCleanW: FloatArray,
+		val bendExcCleanW: FloatArray,
+		val chestSagGuardCleanW: FloatArray,
+		val lyingOnlyClip: Boolean,
+	)
+
+	private fun computeCleanRegimes(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		hmd: HmdKinematics,
+		anchorClean: StandAnchorCleanResult,
+		n: Int,
+		conn: BooleanArray,
+		hasAcc: BooleanArray,
+		flagsArr: Array<ByteArray?>,
+		qxArr: Array<FloatArray?>,
+		qyArr: Array<FloatArray?>,
+		qzArr: Array<FloatArray?>,
+		qwArr: Array<FloatArray?>,
+		omMagCleanArr: Array<FloatArray?>,
+		omOkCleanArr: Array<BooleanArray?>,
+		aMagCleanArr: Array<FloatArray?>,
+		aOkCleanArr: Array<BooleanArray?>,
+		lShStrapAcc: Array<FloatArray>?,
+		rShStrapAcc: Array<FloatArray>?,
+		imuOmRmsCleanDps: FloatArray,
+		imuOmOkClean: BooleanArray,
+		sosScratch: SosFilterScratch,
+	): CleanRegimesData {
+		val allTrue = BooleanArray(n) { true }
+		val bom = anchorClean.bodyOmega035Dps
+		val hint0 = BooleanArray(n) {
+			hmd.obs[it] && abs(it * DT_GRID - anchorClean.t0S) <= 1.0 && hmd.dropFrac[it] <= 0.06f && hmd.headTiltDeg[it] <= 20.0f && bom[it] <= 15.0f
+		}
+		val hint1 = BooleanArray(n) {
+			hmd.obs[it] && hmd.dropFrac[it] <= 0.06f && hmd.headTiltDeg[it] <= 20.0f && bom[it] <= 15.0f
+		}
+		val hint2 = BooleanArray(n) { hmd.obs[it] && hmd.dropFrac[it] <= 0.08f && bom[it] <= 20.0f }
+		val hint3 = BooleanArray(n) { hmd.obs[it] && hmd.dropFrac[it] <= 0.08f }
+		val hintMasks = arrayOf(hint0, hint1, hint2, hint3)
+
+		val cosRawArr = arrayOfNulls<FloatArray>(NUM_IMU)
+		val cosInterpArr = arrayOfNulls<FloatArray>(NUM_IMU)
+		val tiltDegArr = arrayOfNulls<FloatArray>(NUM_IMU)
+		val obsArr = arrayOfNulls<BooleanArray>(NUM_IMU)
+		val uStandByImu = Array(NUM_IMU) { doubleArrayOf(0.0, 1.0, 0.0) }
+		val ctTmp = FloatArray(n)
+		val tdTmp = FloatArray(n)
+		for (imu in REGIME_BODY_IMUS) {
+			if (!conn[imu]) continue
+			val flags = flagsArr[imu]!!
+			val obs = BooleanArray(n) { hasFlag(flags, it, FLAG_OBSERVED) }
+			obsArr[imu] = obs
+			val q = getStrapQuats(precond, imu, qxArr, qyArr, qzArr, qwArr, sosScratch)
+			estimateStandLocalUpClean(q[0], q[1], q[2], q[3], obs, hintMasks, n, uStandByImu[imu])
+			computeCosTiltFromStand(q[0], q[1], q[2], q[3], uStandByImu[imu], n, ctTmp, tdTmp)
+			val ci = FloatArray(n)
+			interpAcrossGapsBounded(ctTmp, obs, GRID_HZ, MAX_POSTURE_GAP_S, ci)
+			cosRawArr[imu] = ctTmp.copyOf()
+			cosInterpArr[imu] = ci
+			tiltDegArr[imu] = FloatArray(n) { (acos(ci[it].toDouble().coerceIn(-1.0, 1.0)) * RAD_TO_DEG).toFloat() }
+		}
+
+		// 1. Clean non_seated
+		val dropInterp = FloatArray(n)
+		interpAcrossGapsBounded(hmd.dropFrac, hmd.obs, GRID_HZ, MAX_POSTURE_GAP_S, dropInterp)
+		val dropSm = FloatArray(n)
+		val dropLong = FloatArray(n)
+		maskedBoxMean(dropInterp, allTrue, 0.40, GRID_HZ, 0.0, dropSm, null)
+		maskedBoxMean(dropInterp, allTrue, 1.50, GRID_HZ, 0.0, dropLong, null)
+		val lyingOnlyClip = (hmd.yHighM < 0.85) || (hmd.yHighM < 0.98 && hmd.fwdYMed > 0.45)
+
+		val chTiltSm = FloatArray(n)
+		if (conn[IMU_CHEST]) maskedBoxMean(tiltDegArr[IMU_CHEST]!!, allTrue, 0.40, GRID_HZ, 0.0, chTiltSm, null)
+		val hpGate = FloatArray(n) { 1f }
+		if (conn[IMU_HIP]) {
+			val hpCosSm = FloatArray(n)
+			maskedBoxMean(cosInterpArr[IMU_HIP]!!, allTrue, 0.30, GRID_HZ, 1.0, hpCosSm, null)
+			for (i in 0 until n) hpGate[i] = sigmoid((hpCosSm[i].toDouble() - 0.22) / 0.10).toFloat()
+		}
+		val shLCosSm = FloatArray(n) { 1f }
+		if (conn[IMU_L_SH]) maskedBoxMean(cosInterpArr[IMU_L_SH]!!, allTrue, 0.25, GRID_HZ, 1.0, shLCosSm, null)
+		val shRCosSm = FloatArray(n) { 1f }
+		if (conn[IMU_R_SH]) maskedBoxMean(cosInterpArr[IMU_R_SH]!!, allTrue, 0.25, GRID_HZ, 1.0, shRCosSm, null)
+
+		val nsCleanL = computeNonSeatedCleanLeg(IMU_L_TH, conn, cosInterpArr, dropSm, dropLong, chTiltSm, shLCosSm, conn[IMU_L_SH], conn[IMU_CHEST], hpGate, lyingOnlyClip, n)
+		val nsCleanR = computeNonSeatedCleanLeg(IMU_R_TH, conn, cosInterpArr, dropSm, dropLong, chTiltSm, shRCosSm, conn[IMU_R_SH], conn[IMU_CHEST], hpGate, lyingOnlyClip, n)
+		val nsCleanW = FloatArray(n) { 0.5f * (nsCleanL[it] + nsCleanR[it]) }
+
+		// 2. Monotonic Gaussian foot_contact vs ankle_still
+		val fcL = FloatArray(n)
+		val asL = FloatArray(n)
+		val swmL = FloatArray(n)
+		computeFootAndAnkleClean(IMU_L_SH, conn, hasAcc, omMagCleanArr, omOkCleanArr, aMagCleanArr, aOkCleanArr, shLCosSm, nsCleanL, n, fcL, asL, swmL)
+		val fcR = FloatArray(n)
+		val asR = FloatArray(n)
+		val swmR = FloatArray(n)
+		computeFootAndAnkleClean(IMU_R_SH, conn, hasAcc, omMagCleanArr, omOkCleanArr, aMagCleanArr, aOkCleanArr, shRCosSm, nsCleanR, n, fcR, asR, swmR)
+
+		// 3. Stance posture + local velocity-canceling support curves
+		val chTiltClean = FloatArray(n)
+		if (conn[IMU_CHEST]) {
+			val fl = flagsArr[IMU_CHEST]!!
+			val td = tiltDegArr[IMU_CHEST]!!
+			for (i in 0 until n) if (hasFlag(fl, i, FLAG_CHUNK_OK)) chTiltClean[i] = td[i]
+		}
+		val hpTiltClean = FloatArray(n)
+		if (conn[IMU_HIP]) {
+			val fl = flagsArr[IMU_HIP]!!
+			val td = tiltDegArr[IMU_HIP]!!
+			for (i in 0 until n) if (hasFlag(fl, i, FLAG_CHUNK_OK)) hpTiltClean[i] = td[i]
+		}
+		val thLCosClean = if (conn[IMU_L_TH]) {
+			val ob = obsArr[IMU_L_TH]!!
+			val cr = cosRawArr[IMU_L_TH]!!
+			FloatArray(n) { if (ob[it]) cr[it] else Float.NaN }
+		} else {
+			FloatArray(n) { 1f }
+		}
+		val thRCosClean = if (conn[IMU_R_TH]) {
+			val ob = obsArr[IMU_R_TH]!!
+			val cr = cosRawArr[IMU_R_TH]!!
+			FloatArray(n) { if (ob[it]) cr[it] else Float.NaN }
+		} else {
+			FloatArray(n) { 1f }
+		}
+		val stancePostureW = computeStancePosture(precond, polarity, nsCleanW, hmd.dropFrac, chTiltClean, thLCosClean, thRCosClean, flagsArr, n)
+		val locL = computeLocalSupportSide(precond, polarity, IMU_L_SH, flagsArr[IMU_L_SH], lShStrapAcc, omMagCleanArr[IMU_L_SH], stancePostureW, n)
+		val locR = computeLocalSupportSide(precond, polarity, IMU_R_SH, flagsArr[IMU_R_SH], rShStrapAcc, omMagCleanArr[IMU_R_SH], stancePostureW, n)
+
+		// 4. Clean body stillness & quiet standing
+		val bodyOmSm = FloatArray(n)
+		val bOk = BooleanArray(n)
+		maskedBoxMean(imuOmRmsCleanDps, imuOmOkClean, 0.30, GRID_HZ, 0.0, bodyOmSm, bOk)
+		val accSq = FloatArray(n)
+		val accCnt = IntArray(n)
+		for (imu in REGIME_BODY_IMUS) {
+			if (!conn[imu] || !hasAcc[imu]) continue
+			val ok = aOkCleanArr[imu]!!
+			val am = aMagCleanArr[imu]!!
+			for (i in 0 until n) {
+				if (ok[i]) {
+					accSq[i] += am[i] * am[i]
+					accCnt[i]++
+				}
+			}
+		}
+		val hasAnyAcc = BooleanArray(n) { accCnt[it] > 0 }
+		val bodyAccRms = FloatArray(n) { if (accCnt[it] > 0) sqrt(accSq[it].toDouble() / accCnt[it].toDouble()).toFloat() else 0f }
+		val bodyAccSm = FloatArray(n)
+		maskedBoxMean(bodyAccRms, hasAnyAcc, 0.30, GRID_HZ, 0.0, bodyAccSm, null)
+		val bodyStillCleanW = FloatArray(n)
+		val quietStandCleanW = FloatArray(n)
+		for (i in 0 until n) {
+			val bs = if (bOk[i]) {
+				(exp(-0.5 * sq(bodyOmSm[i].toDouble() * DEG_TO_RAD / 0.16)) * exp(-0.5 * sq(bodyAccSm[i].toDouble() / 0.45))).coerceIn(0.0, 1.0)
+			} else {
+				0.0
+			}
+			bodyStillCleanW[i] = bs.toFloat()
+			if (hmd.obs[i]) {
+				val qs = bs *
+					sigmoid((0.09 - hmd.dropFrac[i].toDouble()) / 0.015) *
+					sigmoid((20.0 - hmd.headTiltDeg[i].toDouble()) / 3.5) *
+					sigmoid((10.0 - hmd.hmdYawRateCleanDps[i].toDouble()) / 1.8) *
+					nsCleanW[i].toDouble()
+				quietStandCleanW[i] = qs.coerceIn(0.0, 1.0).toFloat()
+			}
+		}
+
+		// 5. Clean walk_motion_w
+		val altRaw = FloatArray(n) { abs(fcL[it] - fcR[it]) }
+		val altSm = FloatArray(n)
+		maskedBoxMean(altRaw, allTrue, 0.45, GRID_HZ, 0.0, altSm, null)
+		val omL = omMagCleanArr[IMU_L_SH]
+		val omR = omMagCleanArr[IMU_R_SH]
+		val shinOmMax = FloatArray(n) { i -> max(omL?.get(i) ?: 0f, omR?.get(i) ?: 0f) }
+		val shinOmSm = FloatArray(n)
+		maskedBoxMean(shinOmMax, allTrue, 0.30, GRID_HZ, 0.0, shinOmSm, null)
+		val walkMotionValid = BooleanArray(n) { hmd.obs[it] && (locL.valid[it] || locR.valid[it]) }
+		val walkMotionW = FloatArray(n)
+		for (i in 0 until n) {
+			if (!walkMotionValid[i]) continue
+			val vXzGate = sigmoid((hmd.vXzCleanMps[i].toDouble() - 0.16) / 0.08)
+			val shinRateGate = sigmoid((shinOmSm[i].toDouble() - 0.90) / 0.35)
+			val uprightWalk = sigmoid((0.18 - hmd.dropFrac[i].toDouble()) / 0.05) * nsCleanW[i].toDouble()
+			val walkAlt = (altSm[i].toDouble() * 1.6).coerceIn(0.0, 1.0) * shinRateGate
+			walkMotionW[i] = (uprightWalk * max(vXzGate, 0.85 * walkAlt) * shinRateGate).coerceIn(0.0, 1.0).toFloat()
+		}
+
+		// 6. Clean bend_exc_clean_w
+		val bendExcCleanW = FloatArray(n)
+		for (i in 0 until n) {
+			if (!hmd.obs[i]) continue
+			val dropExc = sigmoid((hmd.dropFrac[i].toDouble() - 0.10) / 0.025)
+			val tiltExc = sigmoid((max(chTiltClean[i].toDouble(), hpTiltClean[i].toDouble()) - 24.0) / 5.0)
+			bendExcCleanW[i] = (max(dropExc, tiltExc) * nsCleanW[i].toDouble()).coerceIn(0.0, 1.0).toFloat()
+		}
+
+		// 7. Clean body-axial + world-Y chest spin guard
+		val guardImu = when {
+			conn[IMU_CHEST] -> IMU_CHEST
+			conn[IMU_HIP] -> IMU_HIP
+			else -> -1
+		}
+		val chestSagGuardCleanW = FloatArray(n) { 1f }
+		if (guardImu >= 0) {
+			val gFlags = flagsArr[guardImu]!!
+			val gOk = omOkCleanArr[guardImu]!!
+			val q = getStrapQuats(precond, guardImu, qxArr, qyArr, qzArr, qwArr, sosScratch)
+			val axialSpin = FloatArray(n)
+			computeAxialSpinMag(q[0], q[1], q[2], q[3], gFlags, uStandByImu[guardImu], n, axialSpin)
+			val axSq = FloatArray(n) { axialSpin[it] * axialSpin[it] }
+			val axMean = FloatArray(n)
+			maskedBoxMean(axSq, gOk, 1.00, GRID_HZ, 0.0, axMean, null)
+			val axRms = FloatArray(n) { sqrt(max(axMean[it].toDouble(), 0.0)).toFloat() }
+			val omCleanG = omMagCleanArr[guardImu]!!
+			val omSqG = FloatArray(n) { omCleanG[it] * omCleanG[it] }
+			val omMeanG = FloatArray(n)
+			maskedBoxMean(omSqG, gOk, 1.00, GRID_HZ, 0.0, omMeanG, null)
+			val omRms = FloatArray(n) { sqrt(max(omMeanG[it].toDouble(), 0.0)).toFloat() }
+			val gCk = BooleanArray(n) { hasFlag(gFlags, it, FLAG_CHUNK_OK) }
+			val gTiltSm = FloatArray(n)
+			maskedBoxMean(tiltDegArr[guardImu]!!, gCk, 1.00, GRID_HZ, 0.0, gTiltSm, null)
+			val envN = winN(1.20, GRID_HZ)
+			val axEnv = FloatArray(n)
+			maximumFilter1dNearest(axRms, envN, axEnv)
+			val axFracRaw = FloatArray(n) { (axRms[it].toDouble() / (omRms[it].toDouble() + 0.05)).toFloat() }
+			val axFrac = FloatArray(n)
+			maximumFilter1dNearest(axFracRaw, envN, axFrac)
+			for (i in 0 until n) {
+				val deepBend = sigmoid((gTiltSm[i].toDouble() - 30.0) / 8.0)
+				val turnRisk = sigmoid((axEnv[i].toDouble() * RAD_TO_DEG - 10.0) / 3.5) *
+					sigmoid((axFrac[i].toDouble() - 0.14) / 0.05)
+				chestSagGuardCleanW[i] = (1.0 - deepBend * turnRisk).coerceIn(0.0, 1.0).toFloat()
+			}
+		}
+
+		return CleanRegimesData(
+			footContactLW = fcL,
+			footContactRW = fcR,
+			ankleStillLW = asL,
+			ankleStillRW = asR,
+			supportWithMotionLW = swmL,
+			supportWithMotionRW = swmR,
+			stancePostureW = stancePostureW,
+			supportLW = locL.support,
+			supportRW = locR.support,
+			pivotFixedLW = locL.pivot,
+			pivotFixedRW = locR.pivot,
+			rollingLW = locL.roll,
+			rollingRW = locR.roll,
+			shankStillLW = locL.quiet,
+			shankStillRW = locR.quiet,
+			swingLW = locL.swing,
+			swingRW = locR.swing,
+			walkMotionW = walkMotionW,
+			walkMotionValid = walkMotionValid,
+			pivotValidL = locL.valid,
+			pivotValidR = locR.valid,
+			nonSeatedCleanW = nsCleanW,
+			nonSeatedCleanLW = nsCleanL,
+			nonSeatedCleanRW = nsCleanR,
+			bodyStillCleanW = bodyStillCleanW,
+			quietStandCleanW = quietStandCleanW,
+			bendExcCleanW = bendExcCleanW,
+			chestSagGuardCleanW = chestSagGuardCleanW,
+			lyingOnlyClip = lyingOnlyClip,
+		)
+	}
+
+	private fun computeNonSeatedCleanLeg(
+		thImu: Int,
+		conn: BooleanArray,
+		cosInterpArr: Array<FloatArray?>,
+		dropSm: FloatArray,
+		dropLong: FloatArray,
+		chTiltSm: FloatArray,
+		shCosSm: FloatArray,
+		shConn: Boolean,
+		chConn: Boolean,
+		hpGate: FloatArray,
+		lyingOnlyClip: Boolean,
+		n: Int,
+	): FloatArray {
+		val out = FloatArray(n)
+		if (lyingOnlyClip) return out
+		val allTrue = BooleanArray(n) { true }
+		if (conn[thImu]) {
+			val ci = cosInterpArr[thImu]!!
+			val thCosSm = FloatArray(n)
+			val thCosLong = FloatArray(n)
+			maskedBoxMean(ci, allTrue, 0.30, GRID_HZ, 1.0, thCosSm, null)
+			maskedBoxMean(ci, allTrue, 1.50, GRID_HZ, 1.0, thCosLong, null)
+			for (i in 0 until n) {
+				val thGate = sigmoid((thCosSm[i].toDouble() - 0.22) / 0.08)
+				val couch = sigmoid((dropLong[i].toDouble() - 0.14) / 0.04) * sigmoid((0.30 - thCosLong[i].toDouble()) / 0.07)
+				val chair = if (chConn) {
+					sigmoid((dropSm[i].toDouble() - 0.14) / 0.03) *
+						sigmoid((0.60 - thCosSm[i].toDouble()) / 0.08) *
+						sigmoid((34.0 - chTiltSm[i].toDouble()) / 5.0)
+				} else {
+					sigmoid((dropSm[i].toDouble() - 0.16) / 0.03) * sigmoid((0.45 - thCosSm[i].toDouble()) / 0.08)
+				}
+				var ns = thGate * (1.0 - 0.95 * couch) * (1.0 - 0.95 * chair)
+				if (shConn) {
+					val kneel = sigmoid((dropSm[i].toDouble() - 0.18) / 0.04) * sigmoid((0.45 - shCosSm[i].toDouble()) / 0.08)
+					ns *= (1.0 - 0.95 * kneel)
+				}
+				out[i] = (ns * hpGate[i].toDouble()).coerceIn(0.0, 1.0).toFloat()
+			}
+		} else {
+			for (i in 0 until n) {
+				var ns = sigmoid((0.28 - dropSm[i].toDouble()) / 0.08)
+				if (shConn) {
+					val kneel = sigmoid((dropSm[i].toDouble() - 0.18) / 0.04) * sigmoid((0.45 - shCosSm[i].toDouble()) / 0.08)
+					ns *= (1.0 - 0.95 * kneel)
+				}
+				out[i] = (ns * hpGate[i].toDouble()).coerceIn(0.0, 1.0).toFloat()
+			}
+		}
+		return out
+	}
+
+	private fun computeFootAndAnkleClean(
+		shImu: Int,
+		conn: BooleanArray,
+		hasAcc: BooleanArray,
+		omMagCleanArr: Array<FloatArray?>,
+		omOkCleanArr: Array<BooleanArray?>,
+		aMagCleanArr: Array<FloatArray?>,
+		aOkCleanArr: Array<BooleanArray?>,
+		shCosSm: FloatArray,
+		nsSide: FloatArray,
+		n: Int,
+		fcOut: FloatArray,
+		asOut: FloatArray,
+		swmOut: FloatArray,
+	) {
+		if (!conn[shImu]) return
+		val om = omMagCleanArr[shImu]!!
+		val omOk = omOkCleanArr[shImu]!!
+		val am = aMagCleanArr[shImu]!!
+		val aOk = aOkCleanArr[shImu]!!
+		val okM = BooleanArray(n) { omOk[it] && (!hasAcc[shImu] || aOk[it]) }
+		val eFc = FloatArray(n)
+		val eAs = FloatArray(n)
+		if (hasAcc[shImu]) {
+			for (i in 0 until n) {
+				eFc[i] = (sq(am[i].toDouble() / FC_SIGMA_A) + sq(om[i].toDouble() / FC_SIGMA_W)).toFloat()
+				eAs[i] = (sq(am[i].toDouble() / AS_SIGMA_A) + sq(om[i].toDouble() / AS_SIGMA_W)).toFloat()
+			}
+		} else {
+			for (i in 0 until n) {
+				eFc[i] = sq(om[i].toDouble() / FC_GYRO_ONLY_W).toFloat()
+				eAs[i] = sq(om[i].toDouble() / AS_GYRO_ONLY_W).toFloat()
+			}
+		}
+		val fcStat = FloatArray(n)
+		val asStat = FloatArray(n)
+		val fcHas = BooleanArray(n)
+		val asHas = BooleanArray(n)
+		maskedBoxMean(eFc, okM, 0.20, GRID_HZ, 0.0, fcStat, fcHas)
+		maskedBoxMean(eAs, okM, 0.20, GRID_HZ, 0.0, asStat, asHas)
+		for (i in 0 until n) {
+			val gate = sigmoid((shCosSm[i].toDouble() - 0.55) / 0.08) * nsSide[i].toDouble()
+			val pFc = if (fcHas[i]) exp(-0.5 * fcStat[i].toDouble().coerceIn(0.0, 200.0)) else 0.0
+			val pAs = if (asHas[i]) exp(-0.5 * asStat[i].toDouble().coerceIn(0.0, 200.0)) else 0.0
+			val fc = (pFc * gate).coerceIn(0.0, 1.0)
+			val aS = (pAs * gate).coerceIn(0.0, 1.0)
+			fcOut[i] = fc.toFloat()
+			asOut[i] = aS.toFloat()
+			swmOut[i] = (fc - aS).coerceIn(0.0, 1.0).toFloat()
+		}
+	}
+
+	private fun computeStancePosture(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		priorNonSeated: FloatArray,
+		dropFrac: FloatArray,
+		chestTiltDeg: FloatArray,
+		thighLCos: FloatArray,
+		thighRCos: FloatArray,
+		flagsArr: Array<ByteArray?>,
+		n: Int,
+	): FloatArray {
+		val head = precond.sensors[S_HEAD] ?: return priorNonSeated.copyOf()
+		val req = intArrayOf(IMU_L_TH, IMU_R_TH, IMU_CHEST)
+		for (imu in req) {
+			if (flagsArr[imu] == null || polarity.quarantined[imu]) return priorNonSeated.copyOf()
+		}
+		val valid = BooleanArray(n) { i ->
+			hasFlag(head.flags, i, FLAG_OBSERVED) &&
+				hasFlag(flagsArr[IMU_L_TH]!!, i, FLAG_OBSERVED) &&
+				hasFlag(flagsArr[IMU_R_TH]!!, i, FLAG_OBSERVED) &&
+				hasFlag(flagsArr[IMU_CHEST]!!, i, FLAG_OBSERVED) &&
+				dropFrac[i].isFinite() &&
+				chestTiltDeg[i].isFinite() &&
+				thighLCos[i].isFinite() &&
+				thighRCos[i].isFinite()
+		}
+		val vf = FloatArray(n) { if (valid[it]) 1f else 0f }
+		fun sm(x: FloatArray, sec: Double): FloatArray {
+			val w = max(1, (sec * GRID_HZ).roundToInt())
+			val num = FloatArray(n)
+			val den = FloatArray(n)
+			val clean = FloatArray(n) { if (valid[it]) x[it] else 0f }
+			boxMeanNearest(clean, w, num)
+			boxMeanNearest(vf, w, den)
+			return FloatArray(n) { (num[it].toDouble() / max(den[it].toDouble(), 1e-12)).toFloat() }
+		}
+		val thLSm = sm(thighLCos, 0.30)
+		val thRSm = sm(thighRCos, 0.30)
+		val dropSm = sm(dropFrac, 0.40)
+		val chSm = sm(chestTiltDeg, 0.40)
+		return FloatArray(n) { i ->
+			if (!valid[i]) {
+				priorNonSeated[i]
+			} else {
+				val tilted = sigmoid((0.60 - max(thLSm[i].toDouble(), thRSm[i].toDouble())) / 0.08)
+				val chair = sigmoid((dropSm[i].toDouble() - 0.14) / 0.03) * tilted * sigmoid((34.0 - chSm[i].toDouble()) / 5.0)
+				min(priorNonSeated[i].toDouble(), 1.0 - 0.95 * chair).toFloat()
+			}
+		}
+	}
+
+	private fun computeLocalSupportSide(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		shImu: Int,
+		flags: ByteArray?,
+		acc: Array<FloatArray>?,
+		omegaRad: FloatArray?,
+		stancePostureW: FloatArray,
+		n: Int,
+	): LocalSupportResult {
+		val valid = BooleanArray(n)
+		val quiet = FloatArray(n)
+		val pivot = FloatArray(n)
+		val support = FloatArray(n)
+		val roll = FloatArray(n)
+		val swing = FloatArray(n)
+		val ps = precond.sensors[imuToSensor(shImu)]
+		if (flags == null || acc == null || omegaRad == null || ps == null || polarity.quarantined[shImu] || !ps.hasAcceleration) {
+			return LocalSupportResult(valid, quiet, pivot, support, roll, swing)
+		}
+		val ax = acc[0]
+		val ay = acc[1]
+		val az = acc[2]
+		for (i in 0 until n) {
+			valid[i] = hasFlag(flags, i, FLAG_OBSERVED) &&
+				hasFlag(flags, i, FLAG_DERIV_OBS) &&
+				ax[i].isFinite() &&
+				ay[i].isFinite() &&
+				az[i].isFinite() &&
+				omegaRad[i].isFinite()
+		}
+		val velScale2 = sq(LM_ACC_SCALE * LM_STEP_S)
+		val neighborhood = 2 * (LM_STEP_S * GRID_HZ).roundToInt() + 1
+		val shortW = max(1, (LM_SHORT_S * GRID_HZ).roundToInt())
+		val shortL = shortW / 2
+		val shortR = shortW - 1 - shortL
+		val nbL = neighborhood / 2
+		val nbR = neighborhood - 1 - nbL
+		val invQ2 = 1.0 / sq(LM_QUIET_RATE)
+		val invF2 = 1.0 / sq(LM_FLEX_RATE)
+		val invA2 = 1.0 / sq(LM_ACC_SCALE)
+		val halfDt = 0.5 * DT_GRID
+
+		// Streaming O(1)-memory ring buffers (zero full-length DoubleArray(m) allocations for -Xmx128M)
+		var ringCap = 16
+		while (ringCap < neighborhood + 2) ringCap = ringCap shl 1
+		val mask = ringCap - 1
+		val qRing = DoubleArray(ringCap)
+		val fRing = DoubleArray(ringCap)
+		val wtRing = DoubleArray(ringCap)
+		val vxRing = DoubleArray(ringCap)
+		val vyRing = DoubleArray(ringCap)
+		val vzRing = DoubleArray(ringCap)
+		val wvxRing = DoubleArray(ringCap)
+		val wvyRing = DoubleArray(ringCap)
+		val wvzRing = DoubleArray(ringCap)
+
+		var i = 0
+		while (i < n) {
+			if (!valid[i]) {
+				i++
+				continue
+			}
+			val s = i
+			while (i < n && valid[i]) i++
+			val m = i - s
+			if (m < shortW) {
+				for (k in s until i) valid[k] = false
+				continue
+			}
+
+			var pushed = -1
+			var vxCur = 0.0
+			var vyCur = 0.0
+			var vzCur = 0.0
+			for (k in 0 until m) {
+				val need = min(m - 1, k + nbR)
+				while (pushed < need) {
+					val j = pushed + 1
+					if (j > 0) {
+						val g0 = s + j - 1
+						val g1 = s + j
+						vxCur += (ax[g0].toDouble() + ax[g1].toDouble()) * halfDt
+						vyCur += (ay[g0].toDouble() + ay[g1].toDouble()) * halfDt
+						vzCur += (az[g0].toDouble() + az[g1].toDouble()) * halfDt
+					}
+					val sLo = max(0, j - shortL)
+					val sHi = min(m - 1, j + shortR)
+					val cnt = (sHi - sLo + 1).toDouble()
+					var a2Sum = 0.0
+					var w2Sum = 0.0
+					for (p in sLo..sHi) {
+						val gp = s + p
+						val axp = ax[gp].toDouble()
+						val ayp = ay[gp].toDouble()
+						val azp = az[gp].toDouble()
+						a2Sum += axp * axp + ayp * ayp + azp * azp
+						val wp = omegaRad[gp].toDouble()
+						w2Sum += wp * wp
+					}
+					val acc2 = (a2Sum / cnt) * invA2
+					val rate2 = w2Sum / cnt
+					val qVal = 1.0 / (1.0 + max(acc2 + rate2 * invQ2, 0.0))
+					val flVal = max(acc2 + rate2 * invF2, 0.0) / 3.0
+					val wVal = 1.0 / sq(1.0 + flVal)
+					val slot = j and mask
+					qRing[slot] = qVal
+					fRing[slot] = flVal
+					wtRing[slot] = wVal
+					vxRing[slot] = vxCur
+					vyRing[slot] = vyCur
+					vzRing[slot] = vzCur
+					wvxRing[slot] = vxCur * wVal
+					wvyRing[slot] = vyCur * wVal
+					wvzRing[slot] = vzCur * wVal
+					pushed = j
+				}
+
+				val lo = max(0, k - nbL)
+				val hi = min(m - 1, k + nbR)
+				var denSum = 0.0
+				var mxSum = 0.0
+				var mySum = 0.0
+				var mzSum = 0.0
+				for (p in lo..hi) {
+					val sp = p and mask
+					denSum += wtRing[sp]
+					mxSum += wvxRing[sp]
+					mySum += wvyRing[sp]
+					mzSum += wvzRing[sp]
+				}
+				val dSafe = max(denSum, 1e-12)
+				val sk = k and mask
+				val ex = vxRing[sk] - mxSum / dSafe
+				val ey = vyRing[sk] - mySum / dSafe
+				val ez = vzRing[sk] - mzSum / dSafe
+				val spd2 = ex * ex + ey * ey + ez * ez
+				val lowSpd = 1.0 / (1.0 + sq(spd2 / velScale2))
+				val g = s + k
+				val pos = stancePostureW[g].toDouble().coerceIn(0.0, 1.0)
+				val sup = pos * lowSpd
+				val piv = sup / (1.0 + fRing[sk])
+				val qk = qRing[sk]
+				quiet[g] = qk.toFloat()
+				support[g] = sup.toFloat()
+				swing[g] = (pos * (1.0 - lowSpd)).toFloat()
+				pivot[g] = piv.toFloat()
+				roll[g] = ((sup - piv) * (1.0 - qk)).toFloat()
+			}
+		}
+		return LocalSupportResult(valid, quiet, pivot, support, roll, swing)
+	}
+
+	private fun boxMeanNearest(x: FloatArray, win: Int, out: FloatArray) {
+		val n = x.size
+		if (n == 0) return
+		if (win <= 1 || n == 1) {
+			System.arraycopy(x, 0, out, 0, n)
+			return
+		}
+		val origin = -(win / 2)
+		val invW = 1.0 / win.toDouble()
+		for (i in 0 until n) {
+			var s = 0.0
+			for (off in 0 until win) {
+				s += x[(i + origin + off).coerceIn(0, n - 1)].toDouble()
+			}
+			out[i] = (s * invW).toFloat()
+		}
+	}
+
+	private fun computeAxialSpinMag(
+		qx: FloatArray,
+		qy: FloatArray,
+		qz: FloatArray,
+		qw: FloatArray,
+		flags: ByteArray,
+		uStand: DoubleArray,
+		n: Int,
+		out: FloatArray,
+	) {
+		val runs = findContiguousRuns(flags, FLAG_CHUNK_OK)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
+		val rCur = DoubleArray(9)
+		val dR = DoubleArray(9)
+		val omB = DoubleArray(3)
+		val omW = DoubleArray(3)
+		val axW = DoubleArray(3)
+		val invDt = 1.0 / DT_GRID
+		val inv2Dt = 0.5 / DT_GRID
+		for (r in runs.indices step 2) {
+			val s = runs[r]
+			val e = runs[r + 1]
+			val m = e - s
+			if (m < 3) continue
+			for (k in 0 until m) {
+				val i = s + k
+				if (!hasFlag(flags, i, FLAG_DERIV_OBS)) continue
+				val scale: Double
+				if (k == 0) {
+					quatAt(qx, qy, qz, qw, s, rA)
+					quatAt(qx, qy, qz, qw, s + 1, rB)
+					System.arraycopy(rA, 0, rCur, 0, 9)
+					scale = invDt
+				} else if (k == m - 1) {
+					quatAt(qx, qy, qz, qw, e - 2, rA)
+					quatAt(qx, qy, qz, qw, e - 1, rB)
+					System.arraycopy(rB, 0, rCur, 0, 9)
+					scale = invDt
+				} else {
+					quatAt(qx, qy, qz, qw, i - 1, rA)
+					quatAt(qx, qy, qz, qw, i + 1, rB)
+					quatAt(qx, qy, qz, qw, i, rCur)
+					scale = inv2Dt
+				}
+				IkMath.mat3MulTransA(rA, 0, rB, 0, dR, 0)
+				IkMath.so3Log(dR, 0, omB, 0)
+				omB[0] *= scale
+				omB[1] *= scale
+				omB[2] *= scale
+				IkMath.mat3MulVec(rCur, 0, omB[0], omB[1], omB[2], omW, 0)
+				IkMath.mat3MulVec(rCur, 0, uStand[0], uStand[1], uStand[2], axW, 0)
+				val axDot = abs(omW[0] * axW[0] + omW[1] * axW[1] + omW[2] * axW[2])
+				out[i] = max(axDot, abs(omW[1])).toFloat()
+			}
+		}
+	}
+
+	private fun accumulateWorldOmegaStatsClean(
+		qx: FloatArray,
+		qy: FloatArray,
+		qz: FloatArray,
+		qw: FloatArray,
+		flags: ByteArray,
+		n: Int,
+		omSqAcc: FloatArray,
+		omCntAcc: IntArray,
+		omMagOut: FloatArray?,
+		omOkOut: BooleanArray?,
+	) {
+		val runs = findContiguousRuns(flags, FLAG_CHUNK_OK)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
+		val rCur = DoubleArray(9)
+		val dR = DoubleArray(9)
+		val omB = DoubleArray(3)
+		val omW = DoubleArray(3)
+		val invDt = 1.0 / DT_GRID
+		val inv2Dt = 0.5 / DT_GRID
+		for (r in runs.indices step 2) {
+			val s = runs[r]
+			val e = runs[r + 1]
+			val m = e - s
+			if (m < 3) continue
+			for (k in 0 until m) {
+				val i = s + k
+				if (!hasFlag(flags, i, FLAG_DERIV_OBS)) continue
+				val scale: Double
+				if (k == 0) {
+					quatAt(qx, qy, qz, qw, s, rA)
+					quatAt(qx, qy, qz, qw, s + 1, rB)
+					System.arraycopy(rA, 0, rCur, 0, 9)
+					scale = invDt
+				} else if (k == m - 1) {
+					quatAt(qx, qy, qz, qw, e - 2, rA)
+					quatAt(qx, qy, qz, qw, e - 1, rB)
+					System.arraycopy(rB, 0, rCur, 0, 9)
+					scale = invDt
+				} else {
+					quatAt(qx, qy, qz, qw, i - 1, rA)
+					quatAt(qx, qy, qz, qw, i + 1, rB)
+					quatAt(qx, qy, qz, qw, i, rCur)
+					scale = inv2Dt
+				}
+				IkMath.mat3MulTransA(rA, 0, rB, 0, dR, 0)
+				IkMath.so3Log(dR, 0, omB, 0)
+				omB[0] *= scale
+				omB[1] *= scale
+				omB[2] *= scale
+				IkMath.mat3MulVec(rCur, 0, omB[0], omB[1], omB[2], omW, 0)
+				val sqMag = omW[0] * omW[0] + omW[1] * omW[1] + omW[2] * omW[2]
+				if (!sqMag.isFinite()) continue
+				omSqAcc[i] += sqMag.toFloat()
+				omCntAcc[i]++
+				if (omMagOut != null) omMagOut[i] = sqrt(sqMag).toFloat()
+				if (omOkOut != null) omOkOut[i] = true
+			}
+		}
+	}
+
+	private fun applyPreserveOtherPairs(
+		name: String,
+		res: CalibV34SubsysBalance,
+		bandMasks: Array<Array<ByteArray?>>,
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult?,
+		dtS: Double,
+		rhoFloorS: Double,
+	): CalibV34SubsysBalance {
+		val n = res.wBal.size
+		val band = if (name == "strap") BAND_STRAP_4_2HZ else BAND_BODY_3_5HZ
+		val masks = bandMasks[band]
+		val edges = ArrayList<Pair<Int, Int>>(8)
+		edges.add(Pair(S_HIP, S_L_TH))
+		edges.add(Pair(S_HIP, S_R_TH))
+		edges.add(Pair(S_L_TH, S_L_SH))
+		edges.add(Pair(S_R_TH, S_R_SH))
+		if (name != "lower") {
+			val mw = masks[S_WAIST]
+			if (mw != null && countFlag(mw, FLAG_DERIV_OBS) > 0) {
+				edges.add(Pair(S_CHEST, S_WAIST))
+				edges.add(Pair(S_WAIST, S_HIP))
+			} else {
+				edges.add(Pair(S_CHEST, S_HIP))
+			}
+			if (name == "svf_body") {
+				edges.add(Pair(S_HEAD, S_CHEST))
+			} else {
+				edges.add(Pair(S_CHEST, S_L_UA))
+				edges.add(Pair(S_CHEST, S_R_UA))
+			}
+		}
+		fun usable(s: Int): Boolean {
+			if (CalibV34Contracts.isOptical(s)) return true
+			val imu = CalibV34Contracts.sensorToImu(s)
+			if (polarity != null && polarity.quarantined[imu]) return false
+			return precond.sensors[s]?.hasAcceleration ?: true
+		}
+		val valid = BooleanArray(n) { res.wBal[it] > 0f && res.wBal[it].isFinite() }
+		val extra = BooleanArray(n)
+		for ((la, rb) in edges) {
+			if (!usable(la) || !usable(rb)) continue
+			val ma = masks[la] ?: continue
+			val mb = masks[rb] ?: continue
+			for (i in 0 until n) {
+				if (!valid[i] && hasFlag(ma, i, FLAG_DERIV_OBS) && hasFlag(mb, i, FLAG_DERIV_OBS)) {
+					extra[i] = true
+				}
+			}
+		}
+		if (name == "lower") {
+			val mg = bandMasks[BAND_GEOM]
+			val mh = mg[S_HEAD]
+			val mhp = mg[S_HIP]
+			if (mh != null && mhp != null) {
+				for (i in 0 until n) {
+					if (extra[i] && hasFlag(mh, i, FLAG_OBSERVED) && hasFlag(mhp, i, FLAG_OBSERVED)) {
+						extra[i] = false
+					}
+				}
+			}
+		}
+		var nExtra = 0
+		var nValidOrig = 0
+		for (i in 0 until n) {
+			if (valid[i]) nValidOrig++
+			if (extra[i]) nExtra++
+		}
+		if (nExtra == 0) return res
+		val mass = nExtra.toDouble() * dtS
+		var unit = dtS / (mass + rhoFloorS)
+		if (nValidOrig > 0) {
+			val vw = DoubleArray(nValidOrig)
+			var w = 0
+			for (i in 0 until n) if (valid[i]) vw[w++] = res.wBal[i].toDouble()
+			IkMath.sortInPlace(vw, w)
+			val med = IkMath.percentileSorted(vw, w, 50.0)
+			if (med < unit) unit = med
+		}
+		val wOut = res.wBal.copyOf()
+		val unitF = unit.toFloat()
+		var sumW = 0.0
+		var sumW2 = 0.0
+		var nValid = 0
+		for (i in 0 until n) {
+			if (extra[i]) wOut[i] = unitF
+			if (valid[i] || extra[i]) {
+				val v = wOut[i].toDouble()
+				sumW += v
+				sumW2 += v * v
+				nValid++
+			}
+		}
+		val nEff = if (sumW2 > EPS12) (sumW * sumW) / sumW2 else 0.0
+		return CalibV34SubsysBalance(
+			available = true,
+			nValid = nValid,
+			sumWS = sumW,
+			nEff = nEff,
+			wBal = wOut,
+		)
+	}
 
 	private fun computeRegimeDiagnostics(
 		precond: CalibV34PrecondResult,
@@ -2440,21 +4031,23 @@ internal object CalibV34Regimes {
 			var pen = 0.0
 			if (lrObservable) {
 				if (isActive[IMU_L_TH] && isActive[IMU_R_TH] && lrTh.observable) {
-					val sameDir = a[IMU_L_TH] == bestTreeAssign[IMU_L_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_R_TH]
-					val swapDir = a[IMU_L_TH] == bestTreeAssign[IMU_R_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_L_TH]
-					if (lrTh.widthM < 0.0 && sameDir) {
-						pen += 0.35
-					} else if (lrTh.widthM > 0.0 && swapDir) {
+					val okTh = if (lrTh.widthM > 0.0) {
+						a[IMU_L_TH] == bestTreeAssign[IMU_L_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_R_TH]
+					} else {
+						a[IMU_L_TH] == bestTreeAssign[IMU_R_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_L_TH]
+					}
+					if (!okTh) {
 						pen += 0.35
 					}
 				}
 				if (isActive[IMU_L_SH] && isActive[IMU_R_SH] && lrSh.observable) {
-					val sameDir = a[IMU_L_SH] == bestTreeAssign[IMU_L_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_R_SH]
-					val swapDir = a[IMU_L_SH] == bestTreeAssign[IMU_R_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_L_SH]
-					if (lrSh.widthM < 0.0 && sameDir) {
-						pen += 0.25
-					} else if (lrSh.widthM > 0.0 && swapDir) {
-						pen += 0.25
+					val okSh = if (lrSh.widthM > 0.0) {
+						a[IMU_L_SH] == bestTreeAssign[IMU_L_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_R_SH]
+					} else {
+						a[IMU_L_SH] == bestTreeAssign[IMU_R_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_L_SH]
+					}
+					if (!okSh) {
+						pen += 0.35
 					}
 				}
 			}
@@ -2468,7 +4061,11 @@ internal object CalibV34Regimes {
 		val secondTotal = if (nCand > 1) totCosts[order[1]] else bestTotal
 		val margin = secondTotal - bestTotal
 		val armSidesKnown = computeArmSidesKnown(isActive, optPresent, nOpt, bestAssign, pairFit)
-		val identified = (margin >= 0.01) || (nMovable <= 2)
+		val identified = if (nMovable == 2) {
+			nCand > 1 && margin > 0.0
+		} else {
+			margin >= 0.01
+		}
 		var swapped = false
 		if (identified) {
 			for (s in 0 until NUM_IMU) {
@@ -3405,8 +5002,8 @@ internal object CalibV34Regimes {
 		addPair("th_sh_R_body", BAND_BODY_3_5HZ, S_R_TH, S_R_SH, true, true)
 		addPair("chest_ua_L_arm", BAND_ARM_1_5HZ, S_CHEST, S_L_UA, true, true)
 		addPair("chest_ua_R_arm", BAND_ARM_1_5HZ, S_CHEST, S_R_UA, true, true)
-		addPair("arm_L_ch_a", BAND_ARM_1_5HZ, S_L_UA, S_L_CTRL, false, true)
-		addPair("arm_R_ch_a", BAND_ARM_1_5HZ, S_R_UA, S_R_CTRL, false, true)
+		addPair("arm_L_ch_a", BAND_ARM_1_5HZ, S_L_UA, S_L_CTRL, true, true)
+		addPair("arm_R_ch_a", BAND_ARM_1_5HZ, S_R_UA, S_R_CTRL, true, true)
 		return out
 	}
 
@@ -3436,17 +5033,43 @@ internal object CalibV34Regimes {
 			val mh = mg[S_HEAD]!!
 			for (i in 0 until n) ok[i] = ok[i] && hasFlag(mh, i, FLAG_OBSERVED)
 		}
-		for (leg in intArrayOf(S_L_TH, S_R_TH, S_L_SH, S_R_SH)) {
-			if (hasMaskObs(precond, mg[leg], leg)) {
-				val ml = mg[leg]!!
-				for (i in 0 until n) ok[i] = ok[i] && hasFlag(ml, i, FLAG_OBSERVED)
+		val hasLegL = hasMaskObs(precond, mg[S_L_TH], S_L_TH) && hasMaskObs(precond, mg[S_L_SH], S_L_SH)
+		val hasLegR = hasMaskObs(precond, mg[S_R_TH], S_R_TH) && hasMaskObs(precond, mg[S_R_SH], S_R_SH)
+		val okLegL: BooleanArray
+		val okLegR: BooleanArray
+		if (hasLegL || hasLegR) {
+			val mLTh = mg[S_L_TH]
+			val mLSh = mg[S_L_SH]
+			val mRTh = mg[S_R_TH]
+			val mRSh = mg[S_R_SH]
+			okLegL = if (hasLegL) {
+				BooleanArray(n) { hasFlag(mLTh!!, it, FLAG_OBSERVED) && hasFlag(mLSh!!, it, FLAG_OBSERVED) }
+			} else {
+				BooleanArray(n)
+			}
+			okLegR = if (hasLegR) {
+				BooleanArray(n) { hasFlag(mRTh!!, it, FLAG_OBSERVED) && hasFlag(mRSh!!, it, FLAG_OBSERVED) }
+			} else {
+				BooleanArray(n)
+			}
+			for (i in 0 until n) ok[i] = ok[i] && (okLegL[i] || okLegR[i])
+		} else {
+			okLegL = BooleanArray(n) { true }
+			okLegR = BooleanArray(n) { true }
+			for (leg in intArrayOf(S_L_TH, S_R_TH, S_L_SH, S_R_SH)) {
+				if (hasMaskObs(precond, mg[leg], leg)) {
+					val ml = mg[leg]!!
+					for (i in 0 until n) ok[i] = ok[i] && hasFlag(ml, i, FLAG_OBSERVED)
+				}
 			}
 		}
 
 		val sW = FloatArray(n)
 		for (i in 0 until n) {
 			if (!ok[i]) continue
-			val plMax = max(regimes.plantedLW[i].toDouble(), regimes.plantedRW[i].toDouble())
+			val pL = if (okLegL[i]) regimes.plantedLW[i].toDouble() else 0.0
+			val pR = if (okLegR[i]) regimes.plantedRW[i].toDouble() else 0.0
+			val plMax = max(pL, pR)
 			val sr = max(plMax, max(0.35 * regimes.walkSwingW[i].toDouble(), 0.25 * regimes.bendExcW[i].toDouble()))
 			sW[i] = sr.coerceIn(0.0, 1.0).toFloat()
 		}
@@ -3540,42 +5163,36 @@ internal object CalibV34Regimes {
 		) {
 			return emptySubsys(n)
 		}
-		val pKey = pairedKeyOk.removeSuffix("_ok")
-		val pMask = pairedMasks[pKey]
 		val mh = mg[S_HEAD]!!
 		val mu = mg[uaS]!!
 		val mc = mg[ctrlS]!!
-		val mCh = mg[S_CHEST]
-		val hasChestObs = hasMaskObs(precond, mCh, S_CHEST)
-		var cntPaired = 0
-		var cntGeom = 0
-		for (i in 0 until n) {
-			val gOk = hasFlag(mh, i, FLAG_OBSERVED) &&
+		val ok = BooleanArray(n) { i ->
+			hasFlag(mh, i, FLAG_OBSERVED) &&
 				hasFlag(mu, i, FLAG_OBSERVED) &&
 				hasFlag(mc, i, FLAG_OBSERVED)
-			if (!gOk) continue
-			if (!hasChestObs || hasFlag(mCh!!, i, FLAG_OBSERVED)) cntGeom++
-			if (pMask != null && hasFlag(pMask, i, FLAG_OBSERVED)) cntPaired++
 		}
-		val usePaired = pMask != null &&
-			precond.sensors[uaS]?.hasAcceleration == true &&
-			cntPaired >= 10 &&
-			cntPaired * 3 >= cntGeom
+		// Reacquisition guard: drop R2 FIR horizon after reconnects on this arm (r6_pose_balance.py)
+		val radius = ceil(R2_HALF_WIN_S / dtS).toInt() + 2
+		val minShort = (2.0 * R2_HALF_WIN_S * (1.0 / dtS)).roundToInt()
+		for (slot in intArrayOf(uaS, ctrlS)) {
+			val ps = precond.sensors[slot] ?: continue
+			val runs = findContiguousRuns(ps.flags, FLAG_CHUNK_OK)
+			for (r in runs.indices step 2) {
+				val first = runs[r]
+				val last = runs[r + 1]
+				if (first <= 1) continue
+				if (last < n - 1 && last - first < minShort) {
+					for (i in first until last) ok[i] = false
+				} else {
+					val hi = min(first + radius, last)
+					for (i in first until hi) ok[i] = false
+				}
+			}
+		}
 		val sW = FloatArray(n)
 		var cnt = 0
 		for (i in 0 until n) {
-			val ok = if (usePaired) {
-				hasFlag(pMask, i, FLAG_OBSERVED) &&
-					hasFlag(mh, i, FLAG_OBSERVED) &&
-					hasFlag(mu, i, FLAG_OBSERVED) &&
-					hasFlag(mc, i, FLAG_OBSERVED)
-			} else {
-				hasFlag(mh, i, FLAG_OBSERVED) &&
-					hasFlag(mu, i, FLAG_OBSERVED) &&
-					hasFlag(mc, i, FLAG_OBSERVED) &&
-					(!hasChestObs || hasFlag(mCh!!, i, FLAG_OBSERVED))
-			}
-			if (ok) {
+			if (ok[i]) {
 				sW[i] = 1f
 				cnt++
 			}

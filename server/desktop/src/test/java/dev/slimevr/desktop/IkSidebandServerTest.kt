@@ -682,12 +682,24 @@ class IkSidebandServerTest {
 				}
 				val stepL = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, kotlin.math.sin(stepPh)) else 0.0
 				val stepR = if (isTurnWalk) 30.0 * kotlin.math.max(-0.3, -kotlin.math.sin(stepPh)) else 0.0
-				val qThL = eulerYzx(bodyYaw, 55.0 * sq + stepL + swayThL, 0.5 * swayThL)
-				val qThR = eulerYzx(bodyYaw, 55.0 * sq + stepR + swayThR, -0.5 * swayThR)
+				// v4.1 oracle: add smooth 3D hip/knee yaw and abduction/roll motion during turn/walk so legs
+				// are not degenerate near-1-DOF X-hinges (0.015 deg sway) under Rao strap/knee observability gates.
+				val legRamp = (walkT / 0.6).coerceIn(0.0, 1.0)
+				val legEnv = if (isTurnWalk) legRamp * legRamp * (3.0 - 2.0 * legRamp) else 0.0
+				val thYawL = 14.0 * legEnv * kotlin.math.sin(2.8 * walkT + 0.4)
+				val thYawR = -14.0 * legEnv * kotlin.math.sin(2.8 * walkT + 1.5)
+				val thRollL = -12.0 * legEnv * (0.5 + 0.5 * kotlin.math.sin(2.5 * walkT + 0.2))
+				val thRollR = 12.0 * legEnv * (0.5 + 0.5 * kotlin.math.sin(2.5 * walkT + 1.3))
+				val shYawL = 16.0 * legEnv * kotlin.math.cos(3.2 * walkT + 0.6)
+				val shYawR = -16.0 * legEnv * kotlin.math.cos(3.2 * walkT + 1.7)
+				val shRollL = -10.0 * legEnv * kotlin.math.sin(2.9 * walkT + 1.0)
+				val shRollR = 10.0 * legEnv * kotlin.math.sin(2.9 * walkT + 2.1)
+				val qThL = eulerYzx(bodyYaw + thYawL, 55.0 * sq + stepL + swayThL, thRollL + 0.5 * swayThL)
+				val qThR = eulerYzx(bodyYaw + thYawR, 55.0 * sq + stepR + swayThR, thRollR - 0.5 * swayThR)
 				val shStepL = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, kotlin.math.sin(stepPh + 0.5)) else 0.0
 				val shStepR = if (isTurnWalk) 34.0 * kotlin.math.max(0.0, -kotlin.math.sin(stepPh + 0.5)) else 0.0
-				val qShL = eulerYzx(bodyYaw, -30.0 * sq - shStepL + swayShL, 0.5 * swayShL)
-				val qShR = eulerYzx(bodyYaw, -30.0 * sq - shStepR + swayShR, -0.5 * swayShR)
+				val qShL = eulerYzx(bodyYaw + shYawL, -30.0 * sq - shStepL + swayShL, shRollL + 0.5 * swayShL)
+				val qShR = eulerYzx(bodyYaw + shYawR, -30.0 * sq - shStepR + swayShR, shRollR - 0.5 * swayShR)
 				val qH = eulerYzx(headYaw, headPitch - 12.0 * sq, 0.5 * swayHeadP)
 
 				val sShL = rotV(qShL, 0.0, lSn - 0.04, 0.0)

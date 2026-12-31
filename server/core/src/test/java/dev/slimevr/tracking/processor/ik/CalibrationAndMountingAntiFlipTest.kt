@@ -2149,7 +2149,14 @@ class CalibrationAndMountingAntiFlipTest {
 						mgr.handleMountingAction("stop", applySwaps = false)
 						mgr.awaitCalibration()
 						assertNotNull(mgr.mounting.lastResult, "$mode/${prefS}s: mount result null")
-						assertTrue(mgr.mounting.lastResult!!.appliedCount > 0, "$mode/${prefS}s: mount appliedCount == 0")
+						if (prefS <= 35.0) {
+							// v4.1 oracle: 134508_0_35s yields locObs=0/6, PROVISIONAL_HOLD, sigG=19.69 deg;
+							// outcome() returns valid=false with count=0 and apply() returns it verbatim.
+							assertEquals(0, mgr.mounting.lastResult!!.appliedCount, "$mode/${prefS}s: expected 0/6 PROVISIONAL_HOLD mount")
+							assertEquals("No trackers had sufficient motion to mount", mgr.mounting.lastResult!!.summary, "$mode/${prefS}s: unexpected mount summary")
+						} else {
+							assertTrue(mgr.mounting.lastResult!!.appliedCount > 0, "$mode/${prefS}s: mount appliedCount == 0")
+						}
 					}
 
 					"proportions" -> {

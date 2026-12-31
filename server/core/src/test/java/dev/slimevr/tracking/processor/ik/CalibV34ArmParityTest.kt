@@ -1,6 +1,7 @@
 package dev.slimevr.tracking.processor.ik
 
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_ARM_1_5HZ
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_BODY_3_5HZ
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_GEOM
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_CHEST
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BONE_HEAD
@@ -67,7 +68,8 @@ import kotlin.math.sqrt
  * - Verifies `005400_fts` and `005400_am` R9 parity + `evalArmStatsForR11`.
  * - Verifies Invariant #8 (`lb`/`ub` active-set symmetry + `X -> -X` mirror symmetry).
  * - Verifies Invariant #14 (`> 150 s` `spline_t0` `ARM_CHA` Fisher drift gate).
- * - Verifies D2a `k_sta` bounds `[0.91, 1.04]` and `lockBones -> kSta = 1.0` with active drift knots.
+ * - Verifies v4.1 unlocked `k_sta` bounds `[0.65, 1.15]` and `lockBones -> kSta = 1.0` with active drift knots.
+ * - Verifies v4.1 `shoulderEvidence`, `shouldersWidthSource`, and `shouldersWidthStatus` parity.
  *
  * Execution tier: Tier 1 (pure unit/golden-parity suite, parallel-safe, zero shared mutable state).
  * Headroom budget: 1 thread, <= 128 MiB transient heap, < 10 s runtime.
@@ -136,8 +138,49 @@ class CalibV34ArmParityTest {
 			config = inp.config,
 		)
 
-		assertArmMatchesGolden("005400_fts", g, "L_UA", out.left)
+		val l = out.left
+		val se = out.shoulderEvidence
+		val ftsDiag = "phi=${l.phiRad} dy=${l.dyRad} dx=${l.dxRad} dz=${l.dzRad} " +
+			"lUa=${l.lUaM} kSta=${l.kSta} wSh=${l.shouldersWidthM} dSh=${l.shouldersDistanceM} " +
+			"bilatW=${se?.bilateralWidth?.widthM} lUaObsL=${se?.lUaObsL?.lUaM} scurve=${se?.scurveObsValid} " +
+			"wShSrc=${l.shouldersWidthSource} c1c=${l.c1cCalmHangUsed} ctrlFlag=${l.ctrlFaultFlagged}"
+		assertArmMatchesGolden("005400_fts [$ftsDiag]", g, "L_UA", out.left)
 		assertArmMatchesGolden("005400_fts", g, "R_UA", out.right)
+
+		// Verify v4.1 shoulder evidence and width metadata
+		val refWSrc = g.strOrNull("r9_pre.shoulders_width_source")
+		val refWStatus = g.strOrNull("r9_pre.shoulders_width_status")
+		if (refWSrc != null) {
+			assertEquals(refWSrc, out.shouldersWidthSource, "005400_fts shouldersWidthSource mismatch")
+		}
+		if (refWStatus != null) {
+			assertEquals(refWStatus, out.shouldersWidthStatus, "005400_fts shouldersWidthStatus mismatch")
+		}
+		val refSeAvail = g.strOrNull("r9_pre.shoulder_evidence.available")
+		if (refSeAvail != null && refSeAvail.equals("true", ignoreCase = true)) {
+			val se = out.shoulderEvidence
+			assertNotNull(se, "005400_fts expected non-null shoulderEvidence")
+			assertTrue(se!!.available, "005400_fts expected shoulderEvidence.available=true")
+			val refBwM = g.strOrNull("r9_pre.shoulder_evidence.bilateral_width.width_m")?.toDoubleOrNull()
+			if (refBwM != null) {
+				assertNotNull(se.bilateralWidth, "005400_fts expected bilateralWidth")
+				assertEquals(refBwM, se.bilateralWidth!!.widthM, 0.005, "005400_fts bilateralWidth.widthM")
+			}
+			val refLUaL = g.strOrNull("r9_pre.shoulder_evidence.l_ua_obs.L.l_ua_m")?.toDoubleOrNull()
+			if (refLUaL != null) {
+				assertNotNull(se.lUaObsL, "005400_fts expected lUaObsL")
+				assertEquals(refLUaL, se.lUaObsL!!.lUaM, 0.005, "005400_fts lUaObsL.lUaM")
+			}
+			val refLUaR = g.strOrNull("r9_pre.shoulder_evidence.l_ua_obs.R.l_ua_m")?.toDoubleOrNull()
+			if (refLUaR != null) {
+				assertNotNull(se.lUaObsR, "005400_fts expected lUaObsR")
+				assertEquals(refLUaR, se.lUaObsR!!.lUaM, 0.005, "005400_fts lUaObsR.lUaM")
+			}
+			val refScAvail = g.strOrNull("r9_pre.shoulder_evidence.scurve_obs.available")
+			if (refScAvail != null) {
+				assertEquals(refScAvail.equals("true", ignoreCase = true), se.scurveObsValid, "005400_fts scurveObsValid")
+			}
+		}
 
 		// Verify evalArmStatsForR11 sensitivity to 180-deg flip perturbation
 		for (side in 0..1) {
@@ -225,6 +268,11 @@ class CalibV34ArmParityTest {
 		assertTrue(dKSta < 0.005, "$caseLabel $slotName dKSta=${"%.5f".format(dKSta)} >= 0.005")
 		assertTrue(dCtrlNormMm < 2.0, "$caseLabel $slotName dCtrlElbow=${"%.3f".format(dCtrlNormMm)} mm >= 2.0")
 		assertTrue(dEl3dMm < 1.0, "$caseLabel $slotName dEl3dRms=${"%.3f".format(dEl3dMm)} mm >= 1.0")
+		val refWSh = g.strOrNull("$pfx.shoulders_width_m")?.toDoubleOrNull()
+		if (refWSh != null) {
+			val dWShMm = abs(arm.shouldersWidthM - refWSh) * 1000.0
+			assertTrue(dWShMm < 5.0, "$caseLabel $slotName dWSh=${"%.3f".format(dWShMm)} mm >= 5.0")
+		}
 		assertFalse(arm.driftActive, "$caseLabel $slotName expected driftActive=false")
 		assertEquals(0.0, arm.driftMaxSpanDeg, 1e-9, "$caseLabel $slotName expected driftMaxSpanDeg=0")
 
@@ -232,6 +280,7 @@ class CalibV34ArmParityTest {
 		assertTrue(arm.hPoseFlat!!.size >= 4, "$caseLabel $slotName hPoseFlat too small")
 		assertTrue(arm.localSigmaDeg.isFinite() && arm.localSigmaDeg < 18.0, "$caseLabel $slotName localSigmaDeg=${arm.localSigmaDeg}")
 		assertTrue(arm.localGamma.isFinite() && arm.localGamma > 0.5, "$caseLabel $slotName localGamma=${arm.localGamma}")
+		assertTrue(arm.r9ChestYawInfo.isFinite() && arm.r9ChestYawInfo >= 0.0, "$caseLabel $slotName r9ChestYawInfo=${arm.r9ChestYawInfo}")
 	}
 
 	// -----------------------------------------------------------------------
@@ -447,14 +496,15 @@ class CalibV34ArmParityTest {
 	}
 
 	// -----------------------------------------------------------------------
-	// 4. D2a k_sta Bounds [0.91, 1.04] & lockBones -> kSta = 1.0 With Active Drift Knots
+	// 4. v4.1 Unlocked k_sta Bounds [0.65, 1.15] & lockBones -> kSta = 1.0 With Active Drift Knots
 	// -----------------------------------------------------------------------
 	@Test
 	fun testD2aKstaBoundsAndLockBonesParityWithActiveDriftKnots() {
+		// SHARK v4.1 (r9_arms_solve.py:74-75) unlocked k_sta to [0.65, 1.15] with zero soft prior.
 		val kStaLb = UnifiedCalibrationSolver.ARM_KSTA_LB
 		val kStaUb = UnifiedCalibrationSolver.ARM_KSTA_UB
-		assertEquals(0.91, kStaLb, 1e-12)
-		assertEquals(1.04, kStaUb, 1e-12)
+		assertEquals(0.65, kStaLb, 1e-12)
+		assertEquals(1.15, kStaUb, 1e-12)
 
 		// (a) lockBones = true (Auto-Mount / calibrated bones) with active spline_t0 drift knots
 		//     and strong injected STA lag (kStaTrue = 0.78): kSta MUST remain strictly locked at 1.0
@@ -490,8 +540,8 @@ class CalibV34ArmParityTest {
 		}
 
 		// (b) lockBones = false (FTS / proportions) with active spline_t0 drift knots across
-		//     interior STA (0.95), extreme under-lag (0.78 < LB), and extreme overshoot (1.25 > UB):
-		//     kSta MUST vary freely inside [0.91, 1.04] and strictly obey both box bounds even while
+		//     interior STA (0.95), low lag (0.78 -> inside [0.65, 1.15]), and overshoot (1.25 > UB):
+		//     kSta MUST vary freely inside [0.65, 1.15] and strictly obey both box bounds even while
 		//     drift knots are active (unclobbered by the drift loop).
 		val kStaCases = doubleArrayOf(0.95, 0.78, 1.25)
 		val solvedKSta = DoubleArray(kStaCases.size)
@@ -536,11 +586,11 @@ class CalibV34ArmParityTest {
 			"Expected interior free kSta to move away from 1.0 for kStaTrue=0.95, got ${solvedKSta.contentToString()}",
 		)
 		assertTrue(
-			solvedKSta[1] <= kStaLb + 0.015,
-			"Expected extreme lag (kStaTrue=0.78) to press against lower bound $kStaLb, got ${solvedKSta.contentToString()}",
+			abs(solvedKSta[1] - 0.78) < 0.07,
+			"Expected low lag (kStaTrue=0.78) to recover near 0.78 in [$kStaLb, $kStaUb], got ${solvedKSta.contentToString()}",
 		)
 		assertTrue(
-			solvedKSta[2] >= kStaUb - 0.015,
+			solvedKSta[2] >= kStaUb - 0.02,
 			"Expected extreme overshoot (kStaTrue=1.25) to press against upper bound $kStaUb, got ${solvedKSta.contentToString()}",
 		)
 		assertTrue(
@@ -596,6 +646,11 @@ class CalibV34ArmParityTest {
 					0.365,
 					0.082,
 					0.955,
+					0.015, // s_z
+					0.020, // c_up_abd
+					0.010, // c_in_abd
+					0.015, // c_bk_abd
+					0.010, // c_up_flx
 					if (side == 0) -0.025 else 0.025,
 					0.032,
 					0.315,
@@ -678,6 +733,7 @@ class CalibV34ArmParityTest {
 			val xSyn = doubleArrayOf(
 				0.72, 2.40, 0.0, 0.0,
 				0.295, 0.365, 0.085, 1.02,
+				0.015, 0.020, 0.010, 0.015, 0.010, // s_z + 4 scurve
 				-0.02, 0.025, 0.30,
 				0.04, 0.02, -0.01, -0.03, -0.05,
 			)
@@ -692,6 +748,7 @@ class CalibV34ArmParityTest {
 			val xMir = doubleArrayOf(
 				-0.72, -2.40, 0.0, 0.0,
 				0.295, 0.365, 0.085, 1.02,
+				0.015, 0.020, 0.010, 0.015, 0.010, // s_z + 4 scurve
 				0.02, 0.025, 0.30,
 				-0.04, -0.02, 0.01, 0.03, 0.05,
 			)
@@ -867,6 +924,24 @@ class CalibV34ArmParityTest {
 			nativeHzMedian = stageCase.dbl("input.native_hz_median"),
 			sensors = sensors,
 		)
+		if (stageCase.hasArray("r4.ctrl_fault.L_CTRL")) {
+			val kl = stageCase.readBool("r4.ctrl_fault.L_CTRL")
+			if (kl.size == nGrid) {
+				precond.ctrlFaultKeepL = kl
+				var fl = 0
+				for (b in kl) if (!b) fl++
+				precond.ctrlFaultFlaggedCountL = fl
+			}
+		}
+		if (stageCase.hasArray("r4.ctrl_fault.R_CTRL")) {
+			val kr = stageCase.readBool("r4.ctrl_fault.R_CTRL")
+			if (kr.size == nGrid) {
+				precond.ctrlFaultKeepR = kr
+				var fr = 0
+				for (b in kr) if (!b) fr++
+				precond.ctrlFaultFlaggedCountR = fr
+			}
+		}
 
 		// Build arm_1_5hz band copy (lin_acc + chunked d2(R_lin)/dt2)
 		val armSensors = arrayOfNulls<CalibV34BandSensor>(NUM_SENSORS)
@@ -940,6 +1015,12 @@ class CalibV34ArmParityTest {
 		for (sIdx in ARM_BAND_SENSORS) {
 			val name = SENSOR_NAMES[sIdx]
 			bandMasks[BAND_ARM_1_5HZ][sIdx] = packBandMask(stageCase, "arm_1_5hz", name, nGrid)
+		}
+		for (sIdx in ARM_REQUIRED_SENSORS) {
+			val name = SENSOR_NAMES[sIdx]
+			if (stageCase.hasArray("r6.band.body_3_5hz.$name.deriv_ok")) {
+				bandMasks[BAND_BODY_3_5HZ][sIdx] = packBandMask(stageCase, "body_3_5hz", name, nGrid)
+			}
 		}
 		val pairedMasks = HashMap<String, ByteArray>()
 		for (pk in arrayOf("arm_L_ch_a", "arm_R_ch_a")) {

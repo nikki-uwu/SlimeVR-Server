@@ -10,7 +10,7 @@ import kotlin.math.max
 
 /**
  * Isolated golden parity tests for Brick 3A ([CalibV34LegP8]):
- * loads frozen Python v3.4 `r1_r4.geom.*`, `r5.*`, `r6.*`, `r8_final.*`, and `r10.segment_mask.*`
+ * loads frozen Python v4.1 `r1_r4.geom.*`, `r5.*`, `r6.*`, `r8_final.*`, and `r10.segment_mask.*`
  * directly from `CalibV34GoldenCase` without depending on Bricks 1, 2, or 3B.
  *
  * Execution tier: Tier 1 (pure unit/golden-parity suite, parallel-safe, zero shared mutable state).
@@ -97,7 +97,8 @@ class CalibV34LegP8ParityTest {
 				bqFlags = null,
 			)
 			bandGeomMasks[sIdx] = flags
-			val rsKey = "r5.R_stand.$name"
+			val rsFinalKey = "r8_final.R_stand.$name"
+			val rsKey = if (g.strOrNull(rsFinalKey) != null) rsFinalKey else "r5.R_stand.$name"
 			if (g.strOrNull(rsKey) != null) {
 				rStand[imu] = g.dblList(rsKey)
 			}
@@ -433,7 +434,7 @@ class CalibV34LegP8ParityTest {
 	}
 
 	@Test
-	fun test005400ShortAmZeroObsHold() {
+	fun test005400ShortAmGoldenParity() {
 		val loaded = loadGoldenP8("005400_0_32s_am", leftRotYRad = 0.0, loadSegMask = false)
 		val g = loaded.golden
 		val r8 = loaded.r8
@@ -453,18 +454,24 @@ class CalibV34LegP8ParityTest {
 			driftEval = { sl, t -> CalibV34LegP8.evalDriftOnR8(r8, sl, t, t0S) },
 		)
 
-		assertEquals(0.0, res.leftObsDyn, 1e-12, "leftObsDyn must be 0")
-		assertEquals(0.0, res.rightObsDyn, 1e-12, "rightObsDyn must be 0")
+		// v4.1 staticFit uses cosPower=0.0, giving weak non-zero obs_dyn while evalDynamicPair (COS_POWER=2.0) stays 0
+		assertEquals(g.dbl("r8_final.p8.stand_s_bi"), res.standSBi, 0.05, "stand_s_bi")
+		assertEquals(g.dbl("r8_final.p8.slot.L_TH.obs_dyn"), res.leftObsDyn, 1e-4, "leftObsDyn")
+		assertEquals(g.dbl("r8_final.p8.slot.R_TH.obs_dyn"), res.rightObsDyn, 1e-4, "rightObsDyn")
 		for (sl in intArrayOf(
 			CalibV34Contracts.IMU_L_TH,
 			CalibV34Contracts.IMU_R_TH,
 			CalibV34Contracts.IMU_L_SH,
 			CalibV34Contracts.IMU_R_SH,
 		)) {
+			val name = CalibV34Contracts.IMU_NAMES[sl]
 			val m = res.slots[sl]!!
-			assertEquals(0.0, m.alphaRad, 1e-12, "unobserved slot $sl alpha")
-			assertEquals(0.0, m.dxRad, 1e-12, "unobserved slot $sl dx")
-			assertEquals(0.0, m.dzRad, 1e-12, "unobserved slot $sl dz")
+			val alphaErrDeg = abs(m.alphaRad - g.dbl("r8_final.p8.slot.$name.alpha_rad")) * RAD_TO_DEG
+			val dxErrDeg = abs(m.dxRad - g.dbl("r8_final.p8.slot.$name.dx_rad")) * RAD_TO_DEG
+			val dzErrDeg = abs(m.dzRad - g.dbl("r8_final.p8.slot.$name.dz_rad")) * RAD_TO_DEG
+			assertTrue(alphaErrDeg < 0.05, "$name alpha err=$alphaErrDeg deg")
+			assertTrue(dxErrDeg < 0.05, "$name dx err=$dxErrDeg deg")
+			assertTrue(dzErrDeg < 0.05, "$name dz err=$dzErrDeg deg")
 		}
 
 		for (side in 0..1) {
@@ -480,12 +487,151 @@ class CalibV34LegP8ParityTest {
 			)
 			assertTrue(ev.available, "$sk available")
 			assertTrue(ev.obsDyn < 1e-3, "$sk obsDyn must be < 1e-3 (was ${ev.obsDyn})")
-			assertEquals(0.0, ev.obsDyn, 1e-12, "$sk obsDyn == 0")
+			assertEquals(g.dbl("r8_final.p8.$sk.obs_dyn"), ev.obsDyn, 1e-12, "$sk obs_dyn")
 			assertEquals(g.dbl("r8_final.p8.$sk.vel_eff"), ev.velEff, 1e-2, "$sk vel_eff")
 			assertEquals(g.dbl("r8_final.p8.$sk.plane_eff"), ev.planeEff, 1e-2, "$sk plane_eff")
+			assertEquals(g.dbl("r8_final.p8.$sk.dev_r11_c25"), ev.devR11C25, 0.05, "$sk dev_r11_c25")
 			val hGolden = g.readF64("r12.p8.$sk.H_dyn")
 			assertMatrixClose("005400_0_32s_am.$sk.H_dyn", hGolden, ev.hDyn6x6!!, 1e-3)
 		}
+	}
+
+	@Test
+	fun test042358FtsGoldenParity() {
+		val loaded = loadGoldenP8("042358_fts", leftRotYRad = 0.0, loadSegMask = false)
+		val g = loaded.golden
+		val r8 = loaded.r8
+		val t0S = loaded.regimes.standAnchorIdx * loaded.balance.dtS
+
+		val res = CalibV34LegP8.solveLegMounts(
+			precond = loaded.precond,
+			regimes = loaded.regimes,
+			balance = loaded.balance,
+			segmentMask = loaded.segmentMask,
+			rStand = r8.rStand,
+			phiRad = r8.phiRad,
+			psi0Rad = r8.psiBody0Rad,
+			torsoDyRad = r8.dyRad,
+			torsoDxRad = r8.dxRad,
+			torsoDzRad = r8.dzRad,
+			driftEval = { sl, t -> CalibV34LegP8.evalDriftOnR8(r8, sl, t, t0S) },
+		)
+
+		assertEquals(g.dbl("r8_final.p8.stand_s_bi"), res.standSBi, 0.05, "stand_s_bi")
+		assertEquals(g.dbl("r8_final.p8.slot.L_TH.obs_dyn"), res.leftObsDyn, 1e-4, "leftObsDyn")
+		assertEquals(g.dbl("r8_final.p8.slot.R_TH.obs_dyn"), res.rightObsDyn, 1e-4, "rightObsDyn")
+
+		val legSlots = intArrayOf(
+			CalibV34Contracts.IMU_L_TH,
+			CalibV34Contracts.IMU_R_TH,
+			CalibV34Contracts.IMU_L_SH,
+			CalibV34Contracts.IMU_R_SH,
+		)
+		for (sl in legSlots) {
+			val name = CalibV34Contracts.IMU_NAMES[sl]
+			val m = res.slots[sl]
+			assertNotNull(m, "Missing solved mount for $name")
+			m!!
+			val alphaErrDeg = abs(m.alphaRad - g.dbl("r8_final.p8.slot.$name.alpha_rad")) * RAD_TO_DEG
+			val dxErrDeg = abs(m.dxRad - g.dbl("r8_final.p8.slot.$name.dx_rad")) * RAD_TO_DEG
+			val dzErrDeg = abs(m.dzRad - g.dbl("r8_final.p8.slot.$name.dz_rad")) * RAD_TO_DEG
+			assertTrue(alphaErrDeg < 0.05, "$name alpha err=$alphaErrDeg deg")
+			assertTrue(dxErrDeg < 0.05, "$name dx err=$dxErrDeg deg")
+			assertTrue(dzErrDeg < 0.05, "$name dz err=$dzErrDeg deg")
+		}
+
+		val fastCache = CalibV34LegP8.buildFastScanCache(
+			loaded.precond,
+			loaded.regimes,
+			loaded.balance,
+			loaded.segmentMask,
+			r8.rStand,
+		)
+		assertNotNull(fastCache, "FastScanCache must be non-null")
+		for (side in 0..1) {
+			val sk = if (side == 0) "left" else "right"
+			val ev = CalibV34LegP8.evalDynamicPair(
+				loaded.precond,
+				loaded.regimes,
+				loaded.balance,
+				loaded.segmentMask,
+				r8,
+				side,
+				computeHessian = true,
+			)
+			assertTrue(ev.available, "$sk available")
+			assertEquals(g.dbl("r8_final.p8.$sk.obs_dyn"), ev.obsDyn, 1e-4, "$sk obs_dyn")
+			assertEquals(g.dbl("r8_final.p8.$sk.vel_eff"), ev.velEff, 1e-2, "$sk vel_eff")
+			assertEquals(g.dbl("r8_final.p8.$sk.plane_eff"), ev.planeEff, 1e-2, "$sk plane_eff")
+			assertEquals(g.dbl("r8_final.p8.$sk.dev_r11_c25"), ev.devR11C25, 0.05, "$sk dev_r11_c25")
+			val hGolden = g.readF64("r12.p8.$sk.H_dyn")
+			assertNotNull(ev.hDyn6x6, "$sk hDyn6x6")
+			assertMatrixClose("042358_fts.$sk.H_dyn", hGolden, ev.hDyn6x6!!, 1e-3)
+
+			val evFast = CalibV34LegP8.evalDynamicPairFast(
+				fastCache!!, r8.psiBody0Rad, r8.phiRad, r8.dyRad, r8.dxRad, r8.dzRad,
+				{ sl, t -> CalibV34LegP8.evalDriftOnR8(r8, sl, t, t0S) }, side, computeHessian = true,
+			)
+			assertEquals(ev.devR11C25, evFast.devR11C25, 1e-6, "$sk fast dev parity")
+			assertMatrixClose("042358_fts.$sk.H_dyn_fast", ev.hDyn6x6, evFast.hDyn6x6!!, 1e-6)
+		}
+	}
+
+	@Test
+	fun testMotionGuardsAndStrength() {
+		assertEquals(2.0, CalibV34LegP8.COS_POWER, 0.0)
+		assertEquals(0.15, CalibV34LegP8.BACK_HEMISPHERE_MAX_R21, 0.0)
+		assertEquals(0.50, CalibV34LegP8.NON_SEATED_MIN, 0.0)
+
+		val n = 3
+		val t = doubleArrayOf(0.0, 0.02, 0.04)
+		val dt = doubleArrayOf(0.02, 0.02, 0.02)
+		val hip11 = doubleArrayOf(1.0, 1.0, 1.0)
+		val th11 = doubleArrayOf(1.0, 1.0, 1.0)
+		val cosRaw = doubleArrayOf(0.8660254037844386, 0.8660254037844386, 0.8660254037844386) // 30 deg
+		val legFin = booleanArrayOf(true, true, true)
+		val rateX = doubleArrayOf(1.0, 1.0, 1.0)
+		val rateY = doubleArrayOf(0.0, 0.0, 0.0)
+		val rateZ = doubleArrayOf(0.0, 0.0, 0.0)
+		val valid = booleanArrayOf(true, true, true)
+		val ivOk = booleanArrayOf(true, true)
+
+		// Guard 1: non_seated <= 0.50 must zero all evidence
+		val evSeated = CalibV34LegP8.motion(
+			t, dt, hip11, th11, cosRaw, legFin, rateX, rateY, rateZ, valid,
+			doubleArrayOf(0.50, 0.50, 0.50), ivOk,
+		)
+		assertEquals(0.0, evSeated.wPlane[1], 0.0)
+		assertEquals(0.0, evSeated.wVel[1], 0.0)
+
+		// Guard 2: hip_11 <= 0.55 or th_11 <= 0.25 must zero evidence
+		val evLowHip = CalibV34LegP8.motion(
+			t, dt, doubleArrayOf(0.55, 0.55, 0.55), th11, cosRaw, legFin, rateX, rateY, rateZ, valid,
+			doubleArrayOf(1.0, 1.0, 1.0), ivOk,
+		)
+		assertEquals(0.0, evLowHip.wPlane[1], 0.0)
+		val evLowTh = CalibV34LegP8.motion(
+			t, dt, hip11, doubleArrayOf(0.25, 0.25, 0.25), cosRaw, legFin, rateX, rateY, rateZ, valid,
+			doubleArrayOf(1.0, 1.0, 1.0), ivOk,
+		)
+		assertEquals(0.0, evLowTh.wPlane[1], 0.0)
+
+		// Guard 4: cosPower=2.0 vs 0.0 scales wPlane by cos(30 deg)^2 = 0.75
+		val evP2 = CalibV34LegP8.motion(
+			t, dt, hip11, th11, cosRaw, legFin, rateX, rateY, rateZ, valid,
+			doubleArrayOf(1.0, 1.0, 1.0), ivOk, cosPower = 2.0,
+		)
+		val evP0 = CalibV34LegP8.motion(
+			t, dt, hip11, th11, cosRaw, legFin, rateX, rateY, rateZ, valid,
+			doubleArrayOf(1.0, 1.0, 1.0), ivOk, cosPower = 0.0,
+		)
+		assertTrue(evP0.wPlane[1] > 0.0)
+		assertEquals(0.75 * evP0.wPlane[1], evP2.wPlane[1], 1e-12)
+
+		// Strength formula saturates at 1.0 for vel >= 10, plane >= 13 and is 0 below (2, 3)
+		assertEquals(0.0, CalibV34LegP8.strength(doubleArrayOf(2.0), doubleArrayOf(13.0)).obsDyn, 0.0)
+		assertEquals(0.0, CalibV34LegP8.strength(doubleArrayOf(10.0), doubleArrayOf(3.0)).obsDyn, 0.0)
+		assertEquals(1.0, CalibV34LegP8.strength(doubleArrayOf(10.0), doubleArrayOf(13.0)).obsDyn, 0.0)
 	}
 
 	@Test

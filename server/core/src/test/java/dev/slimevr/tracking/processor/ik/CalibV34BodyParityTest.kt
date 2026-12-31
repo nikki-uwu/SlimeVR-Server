@@ -147,7 +147,8 @@ class CalibV34BodyParityTest {
 	fun testGolden005400Fts() {
 		val res = runGoldenCaseAndAssert("005400_fts", exportChannels = true, checkHessian = true)
 		assertEquals("FLOOR_OK", res.floorStatus)
-		assertEquals(0.0, res.yFloorM, 1e-12)
+		// v4.1 keeps y_floor strictly free (never pinned to 0.0).
+		assertEquals(res.rawYFloorM, res.yFloorM, 1e-12)
 		assertTrue(res.channelResiduals.containsKey("R1_HEAD"))
 		assertTrue(res.channelResiduals.containsKey("R2_LEG_L"))
 		assertTrue(res.channelResiduals.containsKey("R3_FLOOR_L"))
@@ -173,7 +174,119 @@ class CalibV34BodyParityTest {
 	@Test
 	fun testGoldenUser1134508Fts() {
 		val res = runGoldenCaseAndAssert("user1_134508_fts", exportChannels = false, checkHessian = false)
-		assertEquals("FLOOR_HEIGHT_SUSPECT", res.floorStatus)
+		// golden_v41/user1_134508_fts: r8_pre.floor_status=FLOOR_OK (raw_y_floor_m=0.0501 m);
+		// FLOOR_HEIGHT_SUSPECT fires post-R10 in r8_final (0.0800 m).
+		assertEquals("FLOOR_OK", res.floorStatus)
+	}
+
+	@Test
+	fun testGolden042358Fts() {
+		val res = runGoldenCaseAndAssert("042358_fts", exportChannels = true, checkHessian = false)
+		val knee = res.kneeResult
+		assertTrue(knee != null, "042358_fts kneeResult must be populated")
+		val lb = res.lowerBodyLocks
+		assertTrue(lb != null && lb.available, "042358_fts lowerBodyLocks must be populated")
+		if (lb != null && lb.hipsWidthLocked && lb.hipsWidthM.isFinite()) {
+			assertTrue(abs(res.bonesM[BONE_HIPS_WIDTH] - lb.hipsWidthM) * 1000.0 <= 1e-12, "hipsWidth lock drift > 1e-12 mm")
+		}
+		if (lb != null && lb.upperLegLocked && lb.upperLegM.isFinite()) {
+			assertTrue(abs(res.bonesM[BONE_UPPER_LEG] - lb.upperLegM) * 1000.0 <= 1e-12, "upperLeg lock drift > 1e-12 mm")
+		}
+		if (lb != null && lb.lowerLegLocked && lb.lowerLegRotM.isFinite()) {
+			val lTiGot = res.bonesM[BONE_LOWER_LEG] - res.hAnkM
+			assertTrue(abs(lTiGot - lb.lowerLegRotM) * 1000.0 <= 1e-12, "lowerLegRot lock drift > 1e-12 mm")
+		}
+		val svfKeys = res.channelResiduals.keys.filter { it.startsWith("SVF_") }
+		assertTrue(svfKeys.isNotEmpty(), "042358_fts must export SVF_* residuals")
+		val gc = CalibV34GoldenCase.open("042358_fts")
+		for (k in svfKeys) {
+			val ch = res.channelResiduals[k]!!
+			val drv = ch.driveMps2
+			assertTrue(drv != null && drv.size == ch.nSamples, "$k must export driveMps2 matching nSamples")
+			val expSum = gc.strOrNull("r8_pre.drive_mps2.$k.sum")?.toDoubleOrNull()
+			if (expSum != null && drv != null) {
+				var gotSum = 0.0
+				for (v in drv) gotSum += v.toDouble()
+				assertEquals(expSum, gotSum, max(1.0, 0.05 * expSum), "042358_fts $k driveMps2 sum")
+			}
+		}
+		val expDeep = gc.strOrNull("r8_pre.deep_25p_sole_y_cm")?.toDoubleOrNull()
+		if (expDeep != null && expDeep.isFinite()) {
+			assertTrue(res.deep25pSoleYCm.isFinite(), "042358_fts deep25pSoleYCm must be finite")
+			assertEquals(expDeep, res.deep25pSoleYCm, 0.25, "042358_fts deep25pSoleYCm")
+		}
+	}
+
+	@Test
+	fun testOriginInvariance042358Fts() {
+		val caseId = "042358_fts"
+		val caseDir = File(CalibV34GoldenCase.GOLDEN_ROOT, caseId)
+		assumeTrue(caseDir.isDirectory, "Golden fixture missing: $caseId")
+		val inpBase = loadGoldenR8Inputs(caseId)
+		val baseRes = CalibV34BodySolver.runBodyLegsSolve(
+			precond = inpBase.precond,
+			polarity = inpBase.polarity,
+			regimes = inpBase.regimes,
+			balance = inpBase.balance,
+			coarse = inpBase.coarse,
+			bodyBand = inpBase.bodyBand,
+			config = inpBase.config,
+			segmentMask = CalibV34SegmentMask(),
+			initState = null,
+			exportChannelResiduals = false,
+		)
+		val shiftM = 0.045
+		val inpShift = loadGoldenR8Inputs(caseId)
+		val head = inpShift.precond.sensors[S_HEAD]!!
+		for (i in 0 until head.nGrid) {
+			if (head.vy[i].isFinite()) head.vy[i] = (head.vy[i].toDouble() + shiftM).toFloat()
+		}
+		val regShift = CalibV34RegimesResult(
+			nGrid = inpShift.regimes.nGrid,
+			standAnchorIdx = inpShift.regimes.standAnchorIdx,
+			hmdYawStandRad = inpShift.regimes.hmdYawStandRad,
+			yStandM = inpShift.regimes.yStandM + shiftM,
+			heightScaleM = inpShift.regimes.heightScaleM,
+			standMask = inpShift.regimes.standMask,
+			rStand = inpShift.regimes.rStand,
+			bodyStillW = inpShift.regimes.bodyStillW,
+			nonSeatedW = inpShift.regimes.nonSeatedW,
+			plantedLW = inpShift.regimes.plantedLW,
+			plantedRW = inpShift.regimes.plantedRW,
+			walkSwingW = inpShift.regimes.walkSwingW,
+			bendExcW = inpShift.regimes.bendExcW,
+			dropFrac = inpShift.regimes.dropFrac,
+			vXzMps = inpShift.regimes.vXzMps,
+			thighLCos = inpShift.regimes.thighLCos,
+			thighRCos = inpShift.regimes.thighRCos,
+			standAnchorCleanIdx = inpShift.regimes.standAnchorCleanIdx,
+			hmdYawStandCleanRad = inpShift.regimes.hmdYawStandCleanRad,
+			yStandCleanM = inpShift.regimes.yStandCleanM + shiftM,
+			standMaskClean = inpShift.regimes.standMaskClean,
+			nonSeatedCleanW = inpShift.regimes.nonSeatedCleanW,
+			bodyStillCleanW = inpShift.regimes.bodyStillCleanW,
+			quietStandCleanW = inpShift.regimes.quietStandCleanW,
+			bendExcCleanW = inpShift.regimes.bendExcCleanW,
+			chestSagGuardCleanW = inpShift.regimes.chestSagGuardCleanW,
+		)
+		val shiftRes = CalibV34BodySolver.runBodyLegsSolve(
+			precond = inpShift.precond,
+			polarity = inpShift.polarity,
+			regimes = regShift,
+			balance = inpShift.balance,
+			coarse = inpShift.coarse,
+			bodyBand = inpShift.bodyBand,
+			config = inpShift.config,
+			segmentMask = CalibV34SegmentMask(),
+			initState = null,
+			exportChannelResiduals = false,
+		)
+		val dFloorMm = abs((shiftRes.rawYFloorM - baseRes.rawYFloorM) - shiftM) * 1000.0
+		assertTrue(dFloorMm < 0.05, "Origin invariance violated: delta_y_floor - shift = $dFloorMm mm")
+		for (b in intArrayOf(BONE_HEAD, BONE_NECK, BONE_UPPER_CHEST, BONE_CHEST, BONE_WAIST, BONE_HIPS_WIDTH, BONE_UPPER_LEG, BONE_LOWER_LEG)) {
+			val dMm = abs(shiftRes.bonesM[b] - baseRes.bonesM[b]) * 1000.0
+			assertTrue(dMm < 0.05, "Origin invariance violated on bone[$b]: $dMm mm")
+		}
 	}
 
 	@Test
@@ -291,6 +404,24 @@ class CalibV34BodyParityTest {
 		assertEquals(gc.str("$prefix.drift_model_effective"), res.driftMode, "$caseId driftMode")
 		assertEquals(gc.dbl("$prefix.raw_y_floor_m"), res.rawYFloorM, 1e-3, "$caseId raw_y_floor_m")
 		assertEquals(gc.dbl("$prefix.y_floor_m"), res.yFloorM, 1e-3, "$caseId y_floor_m")
+		val lbLocks = res.lowerBodyLocks
+		if (lbLocks != null && lbLocks.hipsWidthLocked && lbLocks.hipsWidthM.isFinite() && inp.config.calibratedBonesM == null) {
+			assertTrue(abs(res.bonesM[BONE_HIPS_WIDTH] - lbLocks.hipsWidthM) * 1000.0 <= 1e-12, "$caseId hipsWidth lock preservation")
+		}
+		if (lbLocks != null && lbLocks.upperLegLocked && lbLocks.upperLegM.isFinite() && inp.config.calibratedBonesM == null) {
+			assertTrue(abs(res.bonesM[BONE_UPPER_LEG] - lbLocks.upperLegM) * 1000.0 <= 1e-12, "$caseId upperLeg lock preservation")
+		}
+		if (lbLocks != null && lbLocks.lowerLegLocked && lbLocks.lowerLegRotM.isFinite() && inp.config.calibratedBonesM == null) {
+			val lTiGot = res.bonesM[BONE_LOWER_LEG] - res.hAnkM
+			assertTrue(abs(lTiGot - lbLocks.lowerLegRotM) * 1000.0 <= 1e-12, "$caseId lowerLegRot lock preservation")
+		}
+		if (exportChannels) {
+			for ((nm, ch) in res.channelResiduals) {
+				if (nm.startsWith("SVF_")) {
+					assertTrue(ch.driveMps2 != null && ch.driveMps2!!.size == ch.nSamples, "$caseId $nm missing driveMps2")
+				}
+			}
+		}
 
 		for (s in res.activeImus) {
 			val nm = IMU_NAMES[s]
@@ -415,6 +546,10 @@ class CalibV34BodyParityTest {
 				bqFlags = null,
 			)
 		}
+		val optTau = DoubleArray(CalibV34Contracts.NUM_OPT)
+		gc.strOrNull("input.openvr_tau.HEAD")?.toDoubleOrNull()?.let { optTau[CalibV34Contracts.OPT_HEAD] = it }
+		gc.strOrNull("input.openvr_tau.L_CTRL")?.toDoubleOrNull()?.let { optTau[CalibV34Contracts.OPT_L_CTRL] = it }
+		gc.strOrNull("input.openvr_tau.R_CTRL")?.toDoubleOrNull()?.let { optTau[CalibV34Contracts.OPT_R_CTRL] = it }
 		val precond = CalibV34PrecondResult(
 			recordingId = caseId,
 			isSlimeHr2 = isHr2,
@@ -423,6 +558,7 @@ class CalibV34BodyParityTest {
 			durationS = durS,
 			nativeHzMedian = gc.dbl("input.native_hz_median"),
 			sensors = preSensors,
+			opticalTauBySlotS = optTau,
 		)
 
 		// 2. Body 3.5 Hz band (lin_acc + K = d2(R_lin)/dt2)
@@ -487,6 +623,19 @@ class CalibV34BodyParityTest {
 			if (gc.strOrNull("r5.R_stand.$nm") != null) gc.dblList("r5.R_stand.$nm") else IkMath.identityMat3()
 		}
 		val vXz = computeHeadVxzMps(precond.sensors[S_HEAD]!!, dtS)
+		val useCleanAnchor = gc.strOrNull("r5.stand_anchor_clean.i0") != null &&
+			!(gc.strOrNull("r5.stand_anchor_clean.used_fallback")?.toBoolean() ?: false)
+		val i0Clean = if (useCleanAnchor) gc.int("r5.stand_anchor_clean.i0") else gc.int("r5.stand_anchor.i0")
+		val yawClean = if (useCleanAnchor) {
+			gc.strOrNull("r5.stand_anchor_clean.hmd_yaw_stand_rad")?.toDoubleOrNull() ?: gc.dbl("r5.stand_anchor.hmd_yaw_stand_rad")
+		} else {
+			gc.dbl("r5.stand_anchor.hmd_yaw_stand_rad")
+		}
+		val yStandClean = if (useCleanAnchor) {
+			gc.strOrNull("r5.stand_anchor_clean.y_stand_hmd_m")?.toDoubleOrNull() ?: gc.dbl("r5.stand_anchor.y_stand_hmd_m")
+		} else {
+			gc.dbl("r5.stand_anchor.y_stand_hmd_m")
+		}
 		val regimes = CalibV34RegimesResult(
 			nGrid = nGrid,
 			standAnchorIdx = gc.int("r5.stand_anchor.i0"),
@@ -505,6 +654,18 @@ class CalibV34BodyParityTest {
 			vXzMps = vXz,
 			thighLCos = FloatArray(nGrid) { 1f },
 			thighRCos = FloatArray(nGrid) { 1f },
+			standAnchorCleanIdx = i0Clean,
+			hmdYawStandCleanRad = yawClean,
+			yStandCleanM = yStandClean,
+			nonSeatedCleanW = if (gc.hasArray("r5.clean.non_seated_clean_w")) toFloatArray(gc.readF64("r5.clean.non_seated_clean_w")) else null,
+			bodyStillCleanW = if (gc.hasArray("r5.clean.body_still_clean_w")) toFloatArray(gc.readF64("r5.clean.body_still_clean_w")) else null,
+			quietStandCleanW = if (gc.hasArray("r5.clean.quiet_stand_clean_w")) toFloatArray(gc.readF64("r5.clean.quiet_stand_clean_w")) else null,
+			bendExcCleanW = if (gc.hasArray("r5.clean.bend_exc_clean_w")) toFloatArray(gc.readF64("r5.clean.bend_exc_clean_w")) else null,
+			chestSagGuardCleanW = if (gc.hasArray("r5.clean.chest_sag_guard_clean_w")) toFloatArray(gc.readF64("r5.clean.chest_sag_guard_clean_w")) else null,
+			walkMotionW = if (gc.hasArray("r5.clean.walk_motion_w")) toFloatArray(gc.readF64("r5.clean.walk_motion_w")) else null,
+			walkMotionValid = if (gc.hasArray("r5.clean.walk_motion_valid")) gc.readBool("r5.clean.walk_motion_valid") else null,
+			pivotValidL = if (gc.hasArray("r5.clean.pivot_valid_L")) gc.readBool("r5.clean.pivot_valid_L") else null,
+			pivotValidR = if (gc.hasArray("r5.clean.pivot_valid_R")) gc.readBool("r5.clean.pivot_valid_R") else null,
 		)
 
 		// 5. Balance (R6)

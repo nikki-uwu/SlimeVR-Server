@@ -272,12 +272,24 @@ class OvernightUnifiedIntegrationTest {
 				}
 				val stepL = if (isTurnWalk) 30.0 * max(-0.3, sin(stepPh)) else 0.0
 				val stepR = if (isTurnWalk) 30.0 * max(-0.3, -sin(stepPh)) else 0.0
-				val qThL = eulerYzxDeg(bodyYaw, 55.0 * sq + stepL + swayThL, 0.5 * swayThL)
-				val qThR = eulerYzxDeg(bodyYaw, 55.0 * sq + stepR + swayThR, -0.5 * swayThR)
+				// v4.1 oracle: add smooth 3D hip/knee yaw and abduction/roll motion during turn/walk so legs
+				// are not degenerate near-1-DOF X-hinges (0.015 deg sway) under Rao strap/knee observability gates.
+				val legRamp = (walkT / 0.6).coerceIn(0.0, 1.0)
+				val legEnv = if (isTurnWalk) legRamp * legRamp * (3.0 - 2.0 * legRamp) else 0.0
+				val thYawL = 14.0 * legEnv * sin(2.8 * walkT + 0.4)
+				val thYawR = -14.0 * legEnv * sin(2.8 * walkT + 1.5)
+				val thRollL = -12.0 * legEnv * (0.5 + 0.5 * sin(2.5 * walkT + 0.2))
+				val thRollR = 12.0 * legEnv * (0.5 + 0.5 * sin(2.5 * walkT + 1.3))
+				val shYawL = 16.0 * legEnv * cos(3.2 * walkT + 0.6)
+				val shYawR = -16.0 * legEnv * cos(3.2 * walkT + 1.7)
+				val shRollL = -10.0 * legEnv * sin(2.9 * walkT + 1.0)
+				val shRollR = 10.0 * legEnv * sin(2.9 * walkT + 2.1)
+				val qThL = eulerYzxDeg(bodyYaw + thYawL, 55.0 * sq + stepL + swayThL, thRollL + 0.5 * swayThL)
+				val qThR = eulerYzxDeg(bodyYaw + thYawR, 55.0 * sq + stepR + swayThR, thRollR - 0.5 * swayThR)
 				val shStepL = if (isTurnWalk) 34.0 * max(0.0, sin(stepPh + 0.5)) else 0.0
 				val shStepR = if (isTurnWalk) 34.0 * max(0.0, -sin(stepPh + 0.5)) else 0.0
-				val qShL = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepL + swayShL, 0.5 * swayShL)
-				val qShR = eulerYzxDeg(bodyYaw, -30.0 * sq - shStepR + swayShR, -0.5 * swayShR)
+				val qShL = eulerYzxDeg(bodyYaw + shYawL, -30.0 * sq - shStepL + swayShL, shRollL + 0.5 * swayShL)
+				val qShR = eulerYzxDeg(bodyYaw + shYawR, -30.0 * sq - shStepR + swayShR, shRollR - 0.5 * swayShR)
 
 				val luaP = (if (t >= 6.0) 45.0 * sin(2.1 * activeT) else 0.0) + swayUaL
 				val luaR = (if (t >= 6.0) -35.0 * (0.5 + 0.5 * sin(1.5 * activeT)) else -6.0) + 0.5 * swayUaL

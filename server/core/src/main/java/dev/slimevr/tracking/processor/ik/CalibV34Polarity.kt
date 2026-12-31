@@ -464,6 +464,7 @@ internal object CalibV34Polarity {
 			azCorr[r] = aOut[2].toFloat()
 		}
 
+		val clockLoss = CalibV34Precond.computeClockLoss(raw)
 		CalibV34Precond.updateImuLinAcc100Hz(
 			ps,
 			raw.tSampleAccS,
@@ -472,6 +473,7 @@ internal object CalibV34Polarity {
 			azCorr,
 			hyg.valid,
 			hyg.artifactBad,
+			clockLoss,
 		)
 		val prevBs = bodyBand.sensors[s]
 		val wantQuat = prevBs?.qx != null

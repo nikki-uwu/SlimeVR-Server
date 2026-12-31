@@ -6,6 +6,7 @@ import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator
 import dev.slimevr.tracking.processor.ik.FrontEndSignalBus
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard
 import dev.slimevr.tracking.processor.ik.IkDefaults
+import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
@@ -340,81 +341,177 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 		val lHi = STD_OFFSETS[SkeletonConfigOffsets.HIP]!!.toDouble()
 		val lTh = STD_OFFSETS[SkeletonConfigOffsets.UPPER_LEG]!!.toDouble()
 		val lSn = STD_OFFSETS[SkeletonConfigOffsets.LOWER_LEG]!!.toDouble()
+		// v4.1 oracle: full pelvis width and anatomical ankle height for 3D hip-socket FK.
+		val wHip = STD_OFFSETS[SkeletonConfigOffsets.HIPS_WIDTH]!!.toDouble()
+		val eyeH = neckLen + lCh + lWa + lHi + lTh + lSn
+		val hAnk = (0.025 * eyeH).coerceIn(0.032, 0.048)
+		val id3 = rotXMat(0.0)
 
-		val n = 600 // 12.0 s @ 50 Hz
+		// v4.1 oracle: 13.2 s @ 50 Hz = stand -> C^2 squat (yaw) -> stand -> C^2 bend (yaw) ->
+		// stand -> L-planted/R-swing (3D hip + 1-DOF knee hinge) -> R-planted/L-swing -> stand.
+		val n = 660
 		val dt = 0.02
 		val dtNs = 20_000_000L
 
 		fun boneStateAt(t: Double): Pair<Array<Quaternion>, Array<Vector3>> {
-			val torsoPitch: Double
-			val thPitch: Double
-			val shPitch: Double
+			val rTor: DoubleArray
+			val rThL: DoubleArray
+			val rThR: DoubleArray
+			val rShL: DoubleArray
+			val rShR: DoubleArray
+			val rH: DoubleArray
+			val pHipX: Double
+			val pHipY: Double
+			val pHipZ: Double
 			when {
-				t < 2.0 -> {
-					torsoPitch = 0.0
-					thPitch = 0.0
-					shPitch = 0.0
+				t in 2.0..4.5 -> {
+					val tl = t - 2.0
+					val env = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.5))
+					val s = env * env
+					val tp = 38.0 * s * DEG_TO_RAD
+					val th = 60.0 * s * DEG_TO_RAD
+					val kneeFlex = 88.0 * s * DEG_TO_RAD
+					val torYaw = 18.0 * sin(2.0 * PI * tl / 2.5) * env * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, rotXMat(-tp))
+					rThL = mul3(ryTor, rotXMat(th))
+					rThR = rThL
+					// v4.1 oracle: true 1-DOF knee hinge on both legs.
+					rShL = mul3(rThL, rotXMat(-kneeFlex))
+					rShR = rShL
+					rH = rotYMat(0.6 * torYaw)
+					pHipX = lSn * rShL[1] + lTh * rThL[1]
+					pHipY = hAnk + lSn * rShL[4] + lTh * rThL[4]
+					pHipZ = lSn * rShL[7] + lTh * rThL[7]
 				}
 
-				t < 5.0 -> {
-					val s = 0.5 * (1.0 - cos(2.0 * PI * (t - 2.0) / 3.0))
-					torsoPitch = -35.0 * s
-					thPitch = 60.0 * s
-					shPitch = -25.0 * s
+				t in 5.0..7.5 -> {
+					val tl = t - 5.0
+					val env = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.5))
+					val s = env * env
+					val tp = 55.0 * s * DEG_TO_RAD
+					val th = 10.0 * s * DEG_TO_RAD
+					val kneeFlex = 18.0 * s * DEG_TO_RAD
+					val torYaw = -18.0 * sin(2.0 * PI * tl / 2.5) * env * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, rotXMat(-tp))
+					rThL = mul3(ryTor, rotXMat(th))
+					rThR = rThL
+					// v4.1 oracle: true 1-DOF knee hinge on both legs.
+					rShL = mul3(rThL, rotXMat(-kneeFlex))
+					rShR = rShL
+					rH = rotYMat(0.6 * torYaw)
+					pHipX = lSn * rShL[1] + lTh * rThL[1]
+					pHipY = hAnk + lSn * rShL[4] + lTh * rThL[4]
+					pHipZ = lSn * rShL[7] + lTh * rThL[7]
 				}
 
-				t < 5.5 -> {
-					torsoPitch = 0.0
-					thPitch = 0.0
-					shPitch = 0.0
+				t in 8.0..10.2 -> {
+					val env = 0.5 * (1.0 - cos(2.0 * PI * (t - 8.0) / 2.2))
+					val s = env * env
+					val torYaw = 22.0 * s * DEG_TO_RAD
+					val torRoll = 6.0 * s * DEG_TO_RAD
+					val tp = 12.0 * s * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, mul3(rotZMat(torRoll), rotXMat(-tp)))
+					// v4.1 oracle: L-planted / R-swing with 3D hip socket (rotY * rotZ * rotX) + 1-DOF knee hinge.
+					rThL = mul3(rotYMat(0.7 * torYaw), rotXMat(18.0 * s * DEG_TO_RAD))
+					rShL = mul3(rThL, rotXMat(-30.0 * s * DEG_TO_RAD))
+					rThR = mul3(rotYMat(torYaw + 20.0 * s * DEG_TO_RAD), mul3(rotZMat(18.0 * s * DEG_TO_RAD), rotXMat(55.0 * s * DEG_TO_RAD)))
+					rShR = mul3(rThR, rotXMat(-110.0 * s * DEG_TO_RAD))
+					rH = rotYMat(0.6 * torYaw)
+					val pKnLx = -0.5 * wHip + lSn * rShL[1]
+					val pKnLy = hAnk + lSn * rShL[4]
+					val pKnLz = lSn * rShL[7]
+					val pHsLx = pKnLx + lTh * rThL[1]
+					val pHsLy = pKnLy + lTh * rThL[4]
+					val pHsLz = pKnLz + lTh * rThL[7]
+					pHipX = pHsLx + 0.5 * wHip * rTor[0]
+					pHipY = pHsLy + 0.5 * wHip * rTor[3]
+					pHipZ = pHsLz + 0.5 * wHip * rTor[6]
 				}
 
-				t < 8.0 -> {
-					val s = 0.5 * (1.0 - cos(2.0 * PI * (t - 5.5) / 2.5))
-					torsoPitch = -55.0 * s
-					thPitch = 8.0 * s
-					shPitch = -5.0 * s
-				}
-
-				t < 8.5 -> {
-					torsoPitch = 0.0
-					thPitch = 0.0
-					shPitch = 0.0
-				}
-
-				t < 11.0 -> {
-					val s = 0.5 * (1.0 - cos(2.0 * PI * (t - 8.5) / 2.5))
-					torsoPitch = -35.0 * s
-					thPitch = 60.0 * s
-					shPitch = -25.0 * s
+				t in 10.2..12.4 -> {
+					val env = 0.5 * (1.0 - cos(2.0 * PI * (t - 10.2) / 2.2))
+					val s = env * env
+					val torYaw = -22.0 * s * DEG_TO_RAD
+					val torRoll = -6.0 * s * DEG_TO_RAD
+					val tp = 12.0 * s * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, mul3(rotZMat(torRoll), rotXMat(-tp)))
+					// v4.1 oracle: R-planted / L-swing with 3D hip socket (rotY * rotZ * rotX) + 1-DOF knee hinge.
+					rThR = mul3(rotYMat(0.7 * torYaw), rotXMat(18.0 * s * DEG_TO_RAD))
+					rShR = mul3(rThR, rotXMat(-30.0 * s * DEG_TO_RAD))
+					rThL = mul3(rotYMat(torYaw - 20.0 * s * DEG_TO_RAD), mul3(rotZMat(-18.0 * s * DEG_TO_RAD), rotXMat(55.0 * s * DEG_TO_RAD)))
+					rShL = mul3(rThL, rotXMat(-110.0 * s * DEG_TO_RAD))
+					rH = rotYMat(0.6 * torYaw)
+					val pKnRx = 0.5 * wHip + lSn * rShR[1]
+					val pKnRy = hAnk + lSn * rShR[4]
+					val pKnRz = lSn * rShR[7]
+					val pHsRx = pKnRx + lTh * rThR[1]
+					val pHsRy = pKnRy + lTh * rThR[4]
+					val pHsRz = pKnRz + lTh * rThR[7]
+					pHipX = pHsRx - 0.5 * wHip * rTor[0]
+					pHipY = pHsRy - 0.5 * wHip * rTor[3]
+					pHipZ = pHsRz - 0.5 * wHip * rTor[6]
 				}
 
 				else -> {
-					torsoPitch = 0.0
-					thPitch = 0.0
-					shPitch = 0.0
+					rTor = id3
+					rThL = id3
+					rThR = id3
+					rShL = id3
+					rShR = id3
+					rH = id3
+					pHipX = 0.0
+					pHipY = hAnk + lSn + lTh
+					pHipZ = 0.0
 				}
 			}
-			val qTorso = eulerYzxDeg(pitchDeg = torsoPitch, yawDeg = 0.0, rollDeg = 0.0)
-			val qTh = eulerYzxDeg(pitchDeg = thPitch, yawDeg = 0.0, rollDeg = 0.0)
-			val qSh = eulerYzxDeg(pitchDeg = shPitch, yawDeg = 0.0, rollDeg = 0.0)
 
-			val uSh = qSh.sandwich(Vector3.POS_Y)
-			val uTh = qTh.sandwich(Vector3.POS_Y)
-			val uTo = qTorso.sandwich(Vector3.POS_Y)
+			val qTorso = IkMath.mat3ToQuat(rTor)
+			val qThL = IkMath.mat3ToQuat(rThL)
+			val qThR = IkMath.mat3ToQuat(rThR)
+			val qShL = IkMath.mat3ToQuat(rShL)
+			val qShR = IkMath.mat3ToQuat(rShR)
+			val qHead = IkMath.mat3ToQuat(rH)
 
-			val pKnee = uSh * lSn.toFloat()
-			val pHip = pKnee + uTh * lTh.toFloat()
+			val pHsL = Vector3(
+				(pHipX - 0.5 * wHip * rTor[0]).toFloat(),
+				(pHipY - 0.5 * wHip * rTor[3]).toFloat(),
+				(pHipZ - 0.5 * wHip * rTor[6]).toFloat(),
+			)
+			val pHsR = Vector3(
+				(pHipX + 0.5 * wHip * rTor[0]).toFloat(),
+				(pHipY + 0.5 * wHip * rTor[3]).toFloat(),
+				(pHipZ + 0.5 * wHip * rTor[6]).toFloat(),
+			)
+			val uThL = Vector3(rThL[1].toFloat(), rThL[4].toFloat(), rThL[7].toFloat())
+			val uThR = Vector3(rThR[1].toFloat(), rThR[4].toFloat(), rThR[7].toFloat())
+			val uShL = Vector3(rShL[1].toFloat(), rShL[4].toFloat(), rShL[7].toFloat())
+			val uShR = Vector3(rShR[1].toFloat(), rShR[4].toFloat(), rShR[7].toFloat())
+			val uTo = Vector3(rTor[1].toFloat(), rTor[4].toFloat(), rTor[7].toFloat())
+
+			val pHip = Vector3(pHipX.toFloat(), pHipY.toFloat(), pHipZ.toFloat())
+			val pKnL = pHsL - uThL * lTh.toFloat()
+			val pKnR = pHsR - uThR * lTh.toFloat()
 			val pChestBase = pHip + uTo * (lHi + lWa).toFloat()
 			val pNeck = pChestBase + uTo * lCh.toFloat()
-			val pHmd = pNeck + Vector3(0f, neckLen.toFloat(), (-headShift).toFloat())
+			val pHmd = pNeck +
+				Vector3(
+					(neckLen * rH[1] - headShift * rH[2]).toFloat(),
+					(neckLen * rH[4] - headShift * rH[5]).toFloat(),
+					(neckLen * rH[7] - headShift * rH[8]).toFloat(),
+				)
 
-			val pMidSh = uSh * (0.5 * lSn).toFloat()
-			val pMidTh = pKnee + uTh * (0.5 * lTh).toFloat()
 			val pMidCh = pChestBase + uTo * (0.5 * lCh).toFloat()
+			val pMidThL = pKnL + uThL * (0.5 * lTh).toFloat()
+			val pMidThR = pKnR + uThR * (0.5 * lTh).toFloat()
+			val pMidShL = pKnL - uShL * (0.5 * lSn).toFloat()
+			val pMidShR = pKnR - uShR * (0.5 * lSn).toFloat()
 
-			val quats = arrayOf(qTorso, qTorso, qTh, qTh, qSh, qSh)
-			val positions = arrayOf(pHmd, pMidCh, pMidTh, pMidTh, pMidSh, pMidSh)
+			val quats = arrayOf(qTorso, qTorso, qThL, qThR, qShL, qShR, qHead)
+			val positions = arrayOf(pHmd, pMidCh, pMidThL, pMidThR, pMidShL, pMidShR)
 			return Pair(quats, positions)
 		}
 
@@ -429,7 +526,7 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 			val invDt2 = (1.0 / (dt * dt)).toFloat()
 
 			head.position = posCur[0]
-			head.setRotation(Quaternion.IDENTITY)
+			head.setRotation(quats[6])
 			setLastDataTickNs(head, nowNs)
 
 			for (b in bodyTrackers.indices) {
@@ -531,6 +628,52 @@ class Wave2Optical6DofIsolationTest : Wave2ProtocolTestBase() {
 			steamCtrlRight,
 			HighRateRecorder.resolveControllerTracker(skel, wantLeft = false, allTrackersOverride = withControllers),
 			"resolveControllerTracker must resolve steam_ctrl_right while ignoring Vive/Tundra pucks",
+		)
+	}
+
+	// v4.1 oracle: 3x3 rotation helpers for 3D hip-socket + 1-DOF knee-hinge synthetic FK.
+	private fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+		val out = DoubleArray(9)
+		for (r in 0 until 3) {
+			for (c in 0 until 3) {
+				out[r * 3 + c] = a[r * 3 + 0] *
+					b[0 * 3 + c] +
+					a[r * 3 + 1] *
+					b[1 * 3 + c] +
+					a[r * 3 + 2] *
+					b[2 * 3 + c]
+			}
+		}
+		return out
+	}
+
+	private fun rotXMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			1.0, 0.0, 0.0,
+			0.0, c, -s,
+			0.0, s, c,
+		)
+	}
+
+	private fun rotYMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, 0.0, s,
+			0.0, 1.0, 0.0,
+			-s, 0.0, c,
+		)
+	}
+
+	private fun rotZMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, -s, 0.0,
+			s, c, 0.0,
+			0.0, 0.0, 1.0,
 		)
 	}
 }

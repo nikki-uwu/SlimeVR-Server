@@ -93,6 +93,10 @@ internal object CalibV34FlipObs {
 	private const val GAMMA_LOCAL_MIN = 0.35
 	private const val RAO_Z_THRESH = 3.5
 	private const val REF_MOUNT_SIGMA_RAD = 35.0 * DEG2RAD
+	private const val REF_DROP_HEIGHT_M = 1.60
+	private const val HIP_SOCKET_SYM_SIGMA_M = 0.015
+	private const val HIP_SOCKET_MAX_Z_SIGMA_M = 0.080
+	private const val HIP_SOCKET_MIN_DIAG_INFO = 100.0
 
 	// Rao prior diagonal precision: (0.07 m, 0.20 m, 0.09 m) per node
 	private val RAO_LAMBDA_PRIOR_DIAG = doubleArrayOf(
@@ -398,7 +402,7 @@ internal object CalibV34FlipObs {
 			}
 		}
 
-		val flexOk = computeFlexionPolarityOk(precond, regimes, balance, curR8, curR9)
+		val flexOk = computeFlexionPolarityOk(precond, regimes, balance, curR8, curR9, segmentMask)
 
 		val ambList = ArrayList<Int>(NUM_IMU)
 		for (s in curR8.activeImus) {
@@ -448,6 +452,7 @@ internal object CalibV34FlipObs {
 		r11: CalibV34FlipResult?,
 		config: CalibV34Config,
 		segmentMask: CalibV34SegmentMask = CalibV34SegmentMask(),
+		r10: CalibV34RejectResult? = null,
 	): CalibV34ObsResult {
 		// 1. Compute body Hessian first (using passed bodyBand, or a temporary one released before 4.2 Hz streaming)
 		val bh = computeBodyHessianSafe(
@@ -455,6 +460,7 @@ internal object CalibV34FlipObs {
 		)
 
 		// 2. Inject exact P8 6x6 dynamic Fisher matrix embedded via right-tangent Jacobian
+		// Scale by obsDyn^2 so under-excited captures smoothly attenuate toward zero.
 		val nP = bh.nParams
 		val hDataWork = bh.hData.copyOf()
 		val hDynWork = bh.hDynOnly.copyOf()
@@ -470,7 +476,9 @@ internal object CalibV34FlipObs {
 				computeHessian = true,
 			)
 			val hDyn = pr.hDyn6x6
-			if (pr.available && pr.obsDyn > 1e-6 && hDyn != null && hDyn.size == 36) {
+			val obsDyn = pr.obsDyn.coerceIn(0.0, 1.0)
+			if (pr.available && obsDyn > 1e-6 && hDyn != null && hDyn.size == 36) {
+				val obsScale = computeP8ObsScale(obsDyn)
 				val th = if (side == 0) IMU_L_TH else IMU_R_TH
 				val sh = if (side == 0) IMU_L_SH else IMU_R_SH
 				embedP8HessianInPlace(
@@ -478,7 +486,7 @@ internal object CalibV34FlipObs {
 					hTargetA = hDataWork,
 					hTargetB = hDynWork,
 					hDyn6x6 = hDyn,
-					scale = scaleTau,
+					scale = scaleTau * obsScale,
 					psi0Idx = bh.psi0Idx,
 					thPhiCol = bh.phiColByImu[th],
 					thDyCol = bh.dyColByImu[th],
@@ -494,15 +502,30 @@ internal object CalibV34FlipObs {
 			}
 		}
 
-		// 3. Build Z2 ambiguity lookup from R11
+		// 3. Build Z2 ambiguity and end-of-capture staleness lookups from R11/R10
 		val z2Ambig = BooleanArray(NUM_IMU)
 		if (r11 != null) {
 			for (s in r11.z2AmbiguousSlots) {
 				if (s in 0 until NUM_IMU) z2Ambig[s] = true
 			}
 		}
+		val staleMap = BooleanArray(NUM_IMU)
+		if (r10 != null) {
+			val src = r10.attachmentStaleAtEnd
+			val lim = min(NUM_IMU, src.size)
+			for (s in 0 until lim) staleMap[s] = src[s]
+		}
+		val slipWarnings = r10?.slipWarnings?.toList() ?: emptyList()
 
 		// 4. Local S2S observability per body IMU + symmetric arms
+		// Consume per-side CHEST yaw Fisher from R9 (when populated by ArmSolver) and
+		// conditional bilateral hip-socket yaw Fisher from R8 (when uHipLThCol/uHipRThCol
+		// are populated by BodySolver).
+		val r9ChestYawInfoTotal =
+			(if (!polarity.quarantined[IMU_L_UA] && r9.left.solved && r9.left.r9ChestYawInfo.isFinite() && r9.left.r9ChestYawInfo > 0.0) r9.left.r9ChestYawInfo else 0.0) +
+				(if (!polarity.quarantined[IMU_R_UA] && r9.right.solved && r9.right.r9ChestYawInfo.isFinite() && r9.right.r9ChestYawInfo > 0.0) r9.right.r9ChestYawInfo else 0.0)
+		val hipSocketYawInfo = computeHipSocketLocalYawInfo(bh, r8, bh.uHipLThCol, bh.uHipRThCol)
+
 		val localSigmaDeg = DoubleArray(NUM_IMU) { 999.0 }
 		val localGamma = DoubleArray(NUM_IMU) { 0.0 }
 		val localObs = BooleanArray(NUM_IMU) { false }
@@ -520,7 +543,14 @@ internal object CalibV34FlipObs {
 			qL[bh.psi0Idx] = -1.0
 			qL[dyCol] = -1.0
 			val res = schurQueryVariance(nP, hDataWork, qL, bh.pinnedMask, ridge = 1e-7)
-			val varL = res.value
+			var varL = res.value
+			if (s == IMU_CHEST && r9ChestYawInfoTotal > 1e-12) {
+				val infoR8 = if (varL.isFinite() && varL > 1e-18) 1.0 / varL else 0.0
+				varL = 1.0 / (infoR8 + r9ChestYawInfoTotal)
+			} else if (s == IMU_HIP && hipSocketYawInfo > 1e-12) {
+				val infoR8 = if (varL.isFinite() && varL > 1e-18) 1.0 / varL else 0.0
+				varL = 1.0 / (infoR8 + hipSocketYawInfo)
+			}
 			val sigDeg = if (varL.isFinite()) sqrt(max(0.0, varL)) * RAD2DEG else 999.0
 			val gamma = if (varL.isFinite()) (1.0 - min(varL, varRef) / varRef).coerceIn(0.0, 1.0) else 0.0
 			localSigmaDeg[s] = sigDeg
@@ -528,6 +558,7 @@ internal object CalibV34FlipObs {
 			localObs[s] = (sigDeg <= SIGMA_LOCAL_THRESH_DEG) &&
 				(gamma >= GAMMA_LOCAL_MIN) &&
 				!z2Ambig[s] &&
+				!staleMap[s] &&
 				hasLowerObs
 		}
 
@@ -535,6 +566,7 @@ internal object CalibV34FlipObs {
 			val arm = r9.bySide(side)
 			if (!arm.solved) continue
 			val s = arm.imuSlot
+			if (polarity.quarantined[s]) continue
 			var sigDeg = 999.0
 			var gamma = 0.0
 			val hPose = arm.hPoseFlat
@@ -556,7 +588,8 @@ internal object CalibV34FlipObs {
 			localGamma[s] = gamma
 			localObs[s] = (sigDeg <= SIGMA_LOCAL_THRESH_DEG) &&
 				(gamma >= GAMMA_LOCAL_MIN) &&
-				!z2Ambig[s]
+				!z2Ambig[s] &&
+				!staleMap[s]
 		}
 
 		var localObsCount = 0
@@ -596,15 +629,17 @@ internal object CalibV34FlipObs {
 
 		// 6. Band-2 4.2 Hz strap polish (STRICTLY 1 edge = 2 sensors at a time!)
 		val uBPolished = Array(NUM_IMU) { s -> r8.uB[s].copyOf() }
-		if (r9.left.solved) {
+		if (r9.left.solved && !polarity.quarantined[IMU_L_UA]) {
 			uBPolished[IMU_L_UA] = r9.left.uB.copyOf()
 		}
-		if (r9.right.solved) {
+		if (r9.right.solved && !polarity.quarantined[IMU_R_UA]) {
 			uBPolished[IMU_R_UA] = r9.right.uB.copyOf()
 		}
 		val raoZ = DoubleArray(NUM_IMU) { Double.NaN }
 		val strapWarmStart = LinkedHashMap<String, DoubleArray>()
 		val edgeEqs = LinkedHashMap<String, CalibV34StrapEdgeEq>()
+		val lockedLowerBodyEdges = LinkedHashSet<String>()
+		val strapStatusByEdge = LinkedHashMap<String, String>()
 
 		runBand2StrapPolishStreaming(
 			precond = precond,
@@ -619,6 +654,8 @@ internal object CalibV34FlipObs {
 			outRaoZ = raoZ,
 			outWarmStart = strapWarmStart,
 			outEdgeEqs = edgeEqs,
+			outLockedLowerBodyEdges = lockedLowerBodyEdges,
+			outStrapStatusByEdge = strapStatusByEdge,
 		)
 
 		// 7. Per-bone, eye-height, and floor read-only marginal Laplace uncertainty + gamma
@@ -645,6 +682,14 @@ internal object CalibV34FlipObs {
 			eyeHeightGamma = bfStats.eyeHeightGamma,
 			yFloorSigmaM = bfStats.yFloorSigmaM,
 			zFloor = bfStats.zFloor,
+			lockedLowerBodyEdges = lockedLowerBodyEdges,
+			hipSocketYawInfo = hipSocketYawInfo,
+			r9ChestYawInfoTotal = r9ChestYawInfoTotal,
+			attachmentStaleAtEnd = staleMap,
+			slipWarnings = slipWarnings,
+			floorSensitivity = r8.floorSensitivity,
+			deep25pSoleYCm = r8.deep25pSoleYCm,
+			strapStatusByEdge = strapStatusByEdge,
 		)
 	}
 
@@ -1511,7 +1556,7 @@ internal object CalibV34FlipObs {
 	)
 
 	/**
-	 * Anatomical flexion-polarity invariant across torso, thighs, shins, and arms.
+	 * Anatomical flexion-polarity invariant across torso, thighs, ankles, and arms.
 	 * Uses streaming mat3 evaluation and scalar `FloatArray` median buffers (zero `DoubleArray(nGrid)`).
 	 */
 	private fun computeFlexionPolarityOk(
@@ -1520,6 +1565,7 @@ internal object CalibV34FlipObs {
 		balance: CalibV34BalanceResult,
 		r8: CalibV34BodyResult,
 		r9: CalibV34ArmsResult,
+		segmentMask: CalibV34SegmentMask = CalibV34SegmentMask(),
 	): BooleanArray {
 		val okOut = BooleanArray(NUM_IMU) { true }
 		val n = precond.nGrid
@@ -1528,10 +1574,9 @@ internal object CalibV34FlipObs {
 
 		val headMask = balance.bandMasks[BAND_GEOM][S_HEAD]
 		val yStandRef = if (regimes.yStandM.isFinite()) regimes.yStandM else 1.6
-		val yScale = if (regimes.heightScaleM > 0.5) regimes.heightScaleM else 1.6
-		val sin12 = sin(12.0 * DEG2RAD)
-		val cos18 = cos(18.0 * DEG2RAD)
-		val cos35 = cos(35.0 * DEG2RAD)
+		val nonSeated = regimes.nonSeatedCleanW ?: regimes.nonSeatedW
+		val tauHLoc = r8.r8R1TauS
+		val applyTauShift = abs(tauHLoc) >= 1e-12 && !precond.openvrPipeShifted && n >= 4
 		val t0S = regimes.standAnchorIdx * DT_GRID
 
 		val activeBody = BooleanArray(NUM_IMU)
@@ -1544,11 +1589,225 @@ internal object CalibV34FlipObs {
 		// Reusable scratch for medians (FloatArray <= 317 KiB even at 79,200 frames)
 		val bufA = FloatArray(n)
 		val bufB = FloatArray(n)
+		val headWork = HeadPoseShiftScratch()
+		if (applyTauShift) initHeadPoseShiftBounds(head, n, headWork)
+
+		evalTorsoFlexionPolarity(
+			precond, balance, head, headMask, nonSeated, activeBody, transforms,
+			yStandRef, t0S, applyTauShift, tauHLoc, headWork, bufA, bufB, okOut,
+		)
+		evalThighFlexionPolarity(
+			precond, balance, head, headMask, nonSeated, activeBody, transforms,
+			yStandRef, t0S, applyTauShift, tauHLoc, headWork, bufA, bufB, okOut,
+		)
+		evalAnkleFlexionPolarity(
+			precond, balance, head, headMask, nonSeated, activeBody, transforms,
+			yStandRef, t0S, applyTauShift, tauHLoc, headWork, bufA, bufB, okOut,
+		)
+		evalArmFlexionPolarity(
+			precond, balance, head, headMask, r8, r9, segmentMask, transforms,
+			t0S, applyTauShift, tauHLoc, headWork, bufA, okOut,
+		)
+		return okOut
+	}
+
+	private class HeadPoseShiftScratch {
+		var firstFinX: Int = -1
+		var lastFinX: Int = -1
+		var firstFinY: Int = -1
+		var lastFinY: Int = -1
+		var firstFinZ: Int = -1
+		var lastFinZ: Int = -1
+		var firstFinR: Int = -1
+		var lastFinR: Int = -1
+		var xOut: Double = Double.NaN
+		var yOut: Double = Double.NaN
+		var zOut: Double = Double.NaN
+		val r0 = DoubleArray(9)
+		val r1 = DoubleArray(9)
+		val work9 = DoubleArray(9)
+		val work3 = DoubleArray(3)
+	}
+
+	private fun initHeadPoseShiftBounds(head: CalibV34PrecondSensor, n: Int, ws: HeadPoseShiftScratch) {
+		for (t in 0 until n) {
+			if (head.vx[t].isFinite()) {
+				if (ws.firstFinX < 0) ws.firstFinX = t
+				ws.lastFinX = t
+			}
+			if (head.vy[t].isFinite()) {
+				if (ws.firstFinY < 0) ws.firstFinY = t
+				ws.lastFinY = t
+			}
+			if (head.vz[t].isFinite()) {
+				if (ws.firstFinZ < 0) ws.firstFinZ = t
+				ws.lastFinZ = t
+			}
+			val rqFin = head.qx[t].isFinite() &&
+				head.qy[t].isFinite() &&
+				head.qz[t].isFinite() &&
+				head.qw[t].isFinite()
+			if (rqFin) {
+				if (ws.firstFinR < 0) ws.firstFinR = t
+				ws.lastFinR = t
+			}
+		}
+	}
+
+	private fun interpFiniteScalarAt(
+		arr: FloatArray,
+		firstFin: Int,
+		lastFin: Int,
+		fQ: Double,
+		tQ: Double,
+	): Double {
+		if (firstFin < 0 || lastFin <= firstFin) return Double.NaN
+		val iLo = (fQ.toInt()).coerceIn(firstFin, lastFin)
+		var lIdx = iLo
+		while (lIdx > firstFin && !arr[lIdx].isFinite()) lIdx--
+		var rIdx = if (iLo < lastFin) iLo + 1 else lastFin
+		while (rIdx < lastFin && !arr[rIdx].isFinite()) rIdx++
+		return if (rIdx <= lIdx) {
+			arr[lIdx].toDouble()
+		} else {
+			val a = ((tQ - lIdx * DT_GRID) / ((rIdx - lIdx) * DT_GRID)).coerceIn(0.0, 1.0)
+			arr[lIdx].toDouble() * (1.0 - a) + arr[rIdx].toDouble() * a
+		}
+	}
+
+	private fun sampleShiftedHeadPoseAt(
+		head: CalibV34PrecondSensor,
+		headMask: ByteArray?,
+		t: Int,
+		n: Int,
+		applyTauShift: Boolean,
+		tauHLoc: Double,
+		ws: HeadPoseShiftScratch,
+		outR: DoubleArray,
+	): Boolean {
+		if (!isObsOk(headMask, head.flags, t)) return false
+		if (!applyTauShift) {
+			val y = head.vy[t].toDouble()
+			if (!y.isFinite()) return false
+			IkMath.quatToMat3(
+				head.qx[t].toDouble(),
+				head.qy[t].toDouble(),
+				head.qz[t].toDouble(),
+				head.qw[t].toDouble(),
+				outR,
+				0,
+			)
+			if (!outR[0].isFinite() || !outR[2].isFinite() || !outR[8].isFinite()) return false
+			ws.xOut = head.vx[t].toDouble()
+			ws.yOut = y
+			ws.zOut = head.vz[t].toDouble()
+			return true
+		}
+		val tQRaw = t * DT_GRID + tauHLoc
+		val tMax = (n - 1) * DT_GRID
+		if (tQRaw < -1e-9 || tQRaw > tMax + 1e-9) return false
+		if (ws.firstFinY < 0 || ws.lastFinY <= ws.firstFinY) return false
+		if (ws.firstFinR < 0 || ws.lastFinR <= ws.firstFinR) return false
+
+		val tQ = tQRaw.coerceIn(0.0, tMax)
+		val fQ = (tQ / DT_GRID).coerceIn(0.0, (n - 1).toDouble())
+
+		// Linear interp head position (vx, vy, vz) across finite samples
+		val yVal = interpFiniteScalarAt(head.vy, ws.firstFinY, ws.lastFinY, fQ, tQ)
+		if (!yVal.isFinite()) return false
+		val xVal = interpFiniteScalarAt(head.vx, ws.firstFinX, ws.lastFinX, fQ, tQ)
+		val zVal = interpFiniteScalarAt(head.vz, ws.firstFinZ, ws.lastFinZ, fQ, tQ)
+
+		// SO(3) slerp R_hmd across finite samples
+		val iRLo = (fQ.toInt()).coerceIn(ws.firstFinR, ws.lastFinR)
+		var lR = iRLo
+		while (lR > ws.firstFinR &&
+			!(head.qx[lR].isFinite() && head.qy[lR].isFinite() && head.qz[lR].isFinite() && head.qw[lR].isFinite())
+		) {
+			lR--
+		}
+		var rR = if (iRLo < ws.lastFinR) iRLo + 1 else ws.lastFinR
+		while (rR < ws.lastFinR &&
+			!(head.qx[rR].isFinite() && head.qy[rR].isFinite() && head.qz[rR].isFinite() && head.qw[rR].isFinite())
+		) {
+			rR++
+		}
+		IkMath.quatToMat3(
+			head.qx[lR].toDouble(),
+			head.qy[lR].toDouble(),
+			head.qz[lR].toDouble(),
+			head.qw[lR].toDouble(),
+			ws.r0,
+			0,
+		)
+		if (rR <= lR) {
+			System.arraycopy(ws.r0, 0, outR, 0, 9)
+		} else {
+			IkMath.quatToMat3(
+				head.qx[rR].toDouble(),
+				head.qy[rR].toDouble(),
+				head.qz[rR].toDouble(),
+				head.qw[rR].toDouble(),
+				ws.r1,
+				0,
+			)
+			val a = ((tQ - lR * DT_GRID) / ((rR - lR) * DT_GRID)).coerceIn(0.0, 1.0)
+			IkMath.slerpMat3(ws.r0, 0, ws.r1, 0, a, outR, 0, ws.work9, ws.work3)
+		}
+		if (!outR[0].isFinite() || !outR[2].isFinite() || !outR[8].isFinite()) return false
+		ws.xOut = xVal
+		ws.yOut = yVal
+		ws.zOut = zVal
+		return true
+	}
+
+	private fun evalTorsoFlexionPolarity(
+		precond: CalibV34PrecondResult,
+		balance: CalibV34BalanceResult,
+		head: CalibV34PrecondSensor,
+		headMask: ByteArray?,
+		nonSeated: FloatArray,
+		activeBody: BooleanArray,
+		transforms: Array<SlotTransform?>,
+		yStandRef: Double,
+		t0S: Double,
+		applyTauShift: Boolean,
+		tauHLoc: Double,
+		headWork: HeadPoseShiftScratch,
+		bufA: FloatArray,
+		bufB: FloatArray,
+		okOut: BooleanArray,
+	) {
+		val n = precond.nGrid
+		val sin12 = sin(12.0 * DEG2RAD)
 		val rHmd = DoubleArray(9)
 		val rA = DoubleArray(9)
-		val rB = DoubleArray(9)
+		val rCh = DoubleArray(9)
+		val rLTh = DoubleArray(9)
+		val rRTh = DoubleArray(9)
 
-		// 1. Torso flexion polarity relative to HMD forward axis (-Z)
+		val chTr = transforms[IMU_CHEST]
+		val chSens = precond.sensors[imuToSensor(IMU_CHEST)]
+		val chMask = balance.bandMasks[BAND_GEOM][imuToSensor(IMU_CHEST)]
+		val lThTr = transforms[IMU_L_TH]
+		val lThSens = precond.sensors[imuToSensor(IMU_L_TH)]
+		val lThMask = balance.bandMasks[BAND_GEOM][imuToSensor(IMU_L_TH)]
+		val rThTr = transforms[IMU_R_TH]
+		val rThSens = precond.sensors[imuToSensor(IMU_R_TH)]
+		val rThMask = balance.bandMasks[BAND_GEOM][imuToSensor(IMU_R_TH)]
+		val hasHipCorrob = activeBody[IMU_CHEST] &&
+			activeBody[IMU_L_TH] &&
+			activeBody[IMU_R_TH] &&
+			chTr != null &&
+			chSens != null &&
+			chSens.present &&
+			lThTr != null &&
+			lThSens != null &&
+			lThSens.present &&
+			rThTr != null &&
+			rThSens != null &&
+			rThSens.present
+
 		for (s in TORSO_IMU_ORDER) {
 			if (!activeBody[s]) continue
 			val tr = transforms[s] ?: continue
@@ -1558,16 +1817,9 @@ internal object CalibV34FlipObs {
 			var nExc = 0
 			var nAl = 0
 			for (t in 0 until n) {
-				if (!isObsOk(headMask, head.flags, t) || !isObsOk(sMask, sens.flags, t)) continue
-				if (regimes.nonSeatedW[t] <= 0.3f) continue
-				IkMath.quatToMat3(
-					head.qx[t].toDouble(),
-					head.qy[t].toDouble(),
-					head.qz[t].toDouble(),
-					head.qw[t].toDouble(),
-					rHmd,
-					0,
-				)
+				if (!isObsOk(sMask, sens.flags, t)) continue
+				if (nonSeated[t] <= 0.3f) continue
+				if (!sampleShiftedHeadPoseAt(head, headMask, t, n, applyTauShift, tauHLoc, headWork, rHmd)) continue
 				val hfx = -rHmd[2]
 				val hfz = -rHmd[8]
 				val hfn = hypot(hfx, hfz)
@@ -1576,10 +1828,47 @@ internal object CalibV34FlipObs {
 				val uhz = hfz / hfn
 
 				evalWorldRotAt(sens, tr, t, t0S, rA)
-				val fwdProj = rA[1] * uhx + rA[7] * uhz
-				val dropF = (yStandRef - head.vy[t].toDouble()) / yScale
-				if (dropF > 0.12 && abs(fwdProj) > sin12) {
-					bufA[nExc++] = fwdProj.toFloat()
+				val dropF = (yStandRef - headWork.yOut) / REF_DROP_HEIGHT_M
+				if (dropF > 0.12) {
+					if (s == IMU_HIP) {
+						if (hasHipCorrob &&
+							isObsOk(chMask, chSens!!.flags, t) &&
+							isObsOk(lThMask, lThSens!!.flags, t) &&
+							isObsOk(rThMask, rThSens!!.flags, t)
+						) {
+							evalWorldRotAt(chSens, chTr!!, t, t0S, rCh)
+							// Alternative front from world vertical x chest-local right so HIP pitch stays invariant to HMD gaze
+							val ax = rCh[6]
+							val az = -rCh[0]
+							val fn = hypot(ax, az)
+							if (fn.isFinite() && fn > 0.25) {
+								val fx = ax / fn
+								val fz = az / fn
+								val fwdProj = rA[1] * fx + rA[7] * fz
+								if (fwdProj.isFinite() && abs(fwdProj) > sin12) {
+									evalWorldRotAt(lThSens, lThTr!!, t, t0S, rLTh)
+									evalWorldRotAt(rThSens, rThTr!!, t, t0S, rRTh)
+									val pCh = rCh[1] * fx + rCh[7] * fz
+									val pL = rLTh[1] * fx + rLTh[7] * fz
+									val pR = rRTh[1] * fx + rRTh[7] * fz
+									if (pCh.isFinite() &&
+										pL.isFinite() &&
+										pR.isFinite() &&
+										pCh > sin12 &&
+										(-pL) > sin12 &&
+										(-pR) > sin12
+									) {
+										bufA[nExc++] = fwdProj.toFloat()
+									}
+								}
+							}
+						}
+					} else {
+						val fwdProj = rA[1] * uhx + rA[7] * uhz
+						if (fwdProj.isFinite() && abs(fwdProj) > sin12) {
+							bufA[nExc++] = fwdProj.toFloat()
+						}
+					}
 				}
 				val sfx = -rA[2]
 				val sfz = -rA[8]
@@ -1592,8 +1881,30 @@ internal object CalibV34FlipObs {
 			val alignBad = nAl >= 30 && medianFloatInPlace(bufB, nAl) < -0.45
 			okOut[s] = !(pitchBad || alignBad)
 		}
+	}
 
-		// 2. Thigh flexion polarity (hip-relative & HMD-relative)
+	private fun evalThighFlexionPolarity(
+		precond: CalibV34PrecondResult,
+		balance: CalibV34BalanceResult,
+		head: CalibV34PrecondSensor,
+		headMask: ByteArray?,
+		nonSeated: FloatArray,
+		activeBody: BooleanArray,
+		transforms: Array<SlotTransform?>,
+		yStandRef: Double,
+		t0S: Double,
+		applyTauShift: Boolean,
+		tauHLoc: Double,
+		headWork: HeadPoseShiftScratch,
+		bufA: FloatArray,
+		bufB: FloatArray,
+		okOut: BooleanArray,
+	) {
+		val n = precond.nGrid
+		val sin12 = sin(12.0 * DEG2RAD)
+		val rHmd = DoubleArray(9)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
 		val hipTr = transforms[IMU_HIP]
 		val hipSens = precond.sensors[imuToSensor(IMU_HIP)]
 		val hipMask = balance.bandMasks[BAND_GEOM][imuToSensor(IMU_HIP)]
@@ -1607,21 +1918,14 @@ internal object CalibV34FlipObs {
 			var nHpBend = 0
 			var nHmd = 0
 			for (t in 0 until n) {
-				if (!isObsOk(headMask, head.flags, t) || !isObsOk(sMask, sens.flags, t)) continue
-				if (regimes.nonSeatedW[t] <= 0.3f) continue
-				IkMath.quatToMat3(
-					head.qx[t].toDouble(),
-					head.qy[t].toDouble(),
-					head.qz[t].toDouble(),
-					head.qw[t].toDouble(),
-					rHmd,
-					0,
-				)
+				if (!isObsOk(sMask, sens.flags, t)) continue
+				if (nonSeated[t] <= 0.3f) continue
+				if (!sampleShiftedHeadPoseAt(head, headMask, t, n, applyTauShift, tauHLoc, headWork, rHmd)) continue
 				val hfx = -rHmd[2]
 				val hfz = -rHmd[8]
 				val hfn = hypot(hfx, hfz)
 				if (hfn <= 0.25) continue
-				val dropF = (yStandRef - head.vy[t].toDouble()) / yScale
+				val dropF = (yStandRef - headWork.yOut) / REF_DROP_HEIGHT_M
 				evalWorldRotAt(sens, tr, t, t0S, rA)
 
 				if (hipTr != null && hipSens != null && hipSens.present && isObsOk(hipMask, hipSens.flags, t)) {
@@ -1636,22 +1940,45 @@ internal object CalibV34FlipObs {
 					bufB[nHmd++] = thHmd.toFloat()
 				}
 			}
-			val nHp = nHpBend
-			val scHp = if (nHp >= 15) medianFloatInPlace(bufA, nHp) else Double.NaN
+			val scHp = if (nHpBend >= 15) medianFloatInPlace(bufA, nHpBend) else Double.NaN
 			val scHmd = if (nHmd >= 15) medianFloatInPlace(bufB, nHmd) else Double.NaN
-			val badHp = nHp >= 15 && scHp < -0.15
+			val badHp = nHpBend >= 15 && scHp < -0.15
 			val badHmd = nHmd >= 15 && scHmd < -0.15
 			okOut[s] = when {
-				nHp >= 15 && nHmd >= 15 -> !(badHp || (badHmd && scHp < 0.15))
-				nHp >= 15 -> !badHp
+				nHpBend >= 15 && nHmd >= 15 -> !(badHp || (badHmd && scHp < 0.15))
+				nHpBend >= 15 -> !badHp
 				nHmd >= 15 -> !badHmd
 				else -> true
 			}
 		}
+	}
 
-		// 3. Shin / knee posterior flexion polarity (thigh-relative)
-		val shinPairs = arrayOf(intArrayOf(IMU_L_SH, IMU_L_TH), intArrayOf(IMU_R_SH, IMU_R_TH))
-		for (pair in shinPairs) {
+	private fun evalAnkleFlexionPolarity(
+		precond: CalibV34PrecondResult,
+		balance: CalibV34BalanceResult,
+		head: CalibV34PrecondSensor,
+		headMask: ByteArray?,
+		nonSeated: FloatArray,
+		activeBody: BooleanArray,
+		transforms: Array<SlotTransform?>,
+		yStandRef: Double,
+		t0S: Double,
+		applyTauShift: Boolean,
+		tauHLoc: Double,
+		headWork: HeadPoseShiftScratch,
+		bufA: FloatArray,
+		bufB: FloatArray,
+		okOut: BooleanArray,
+	) {
+		val n = precond.nGrid
+		val sin12 = sin(12.0 * DEG2RAD)
+		val cos18 = cos(18.0 * DEG2RAD)
+		val cos35 = cos(35.0 * DEG2RAD)
+		val rHmd = DoubleArray(9)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
+		val anklePairs = arrayOf(intArrayOf(IMU_L_SH, IMU_L_TH), intArrayOf(IMU_R_SH, IMU_R_TH))
+		for (pair in anklePairs) {
 			val sh = pair[0]
 			val th = pair[1]
 			if (!activeBody[sh] || !activeBody[th]) continue
@@ -1667,13 +1994,13 @@ internal object CalibV34FlipObs {
 			var nAny = 0
 			for (t in 0 until n) {
 				if (!isObsOk(shMask, shSens.flags, t) || !isObsOk(thMask, thSens.flags, t)) continue
-				if (regimes.nonSeatedW[t] <= 0.3f) continue
+				if (nonSeated[t] <= 0.3f) continue
 				evalWorldRotAt(shSens, shTr, t, t0S, rA)
 				evalWorldRotAt(thSens, thTr, t, t0S, rB)
 				val knPost = -(rA[1] * rB[2] + rA[4] * rB[5] + rA[7] * rB[8])
 				val cosKn = (rB[1] * rA[1] + rB[4] * rA[4] + rB[7] * rA[7]).coerceIn(-1.0, 1.0)
-				val inSquat = isObsOk(headMask, head.flags, t) &&
-					((yStandRef - head.vy[t].toDouble()) / yScale) > 0.08
+				val inSquat = sampleShiftedHeadPoseAt(head, headMask, t, n, applyTauShift, tauHLoc, headWork, rHmd) &&
+					((yStandRef - headWork.yOut) / REF_DROP_HEIGHT_M) > 0.08
 				val flexThresh = if (inSquat) cos18 else cos35
 				if (cosKn < flexThresh) bufA[nFlex++] = knPost.toFloat()
 				if (inSquat && abs(knPost) > sin12) bufB[nAny++] = knPost.toFloat()
@@ -1685,81 +2012,273 @@ internal object CalibV34FlipObs {
 			}
 			if (med.isFinite() && med < -0.15) okOut[sh] = false
 		}
+	}
 
-		// 4. Arm anterior elbow flexion polarity (when solved in R9)
-		val chTr = transforms[IMU_CHEST]
-		val chSens = precond.sensors[imuToSensor(IMU_CHEST)]
+	private fun evalArmFlexionPolarity(
+		precond: CalibV34PrecondResult,
+		balance: CalibV34BalanceResult,
+		head: CalibV34PrecondSensor,
+		headMask: ByteArray?,
+		r8: CalibV34BodyResult,
+		r9: CalibV34ArmsResult,
+		segmentMask: CalibV34SegmentMask,
+		transforms: Array<SlotTransform?>,
+		t0S: Double,
+		applyTauShift: Boolean,
+		tauHLoc: Double,
+		headWork: HeadPoseShiftScratch,
+		bufA: FloatArray,
+		okOut: BooleanArray,
+	) {
+		val n = precond.nGrid
+		val chTr = transforms[IMU_CHEST] ?: return
+		val chSens = precond.sensors[imuToSensor(IMU_CHEST)] ?: return
+		if (!chSens.present) return
 		val chMask = balance.bandMasks[BAND_GEOM][imuToSensor(IMU_CHEST)]
-		if (chTr != null && chSens != null && chSens.present) {
-			val lHead = r8.bonesM[BONE_HEAD]
-			val lNeck = r8.bonesM[BONE_NECK]
-			val wSh = r8.bonesM[BONE_SHOULDERS_WIDTH]
-			val dSh = r8.bonesM[BONE_SHOULDERS_DISTANCE]
-			for (side in 0..1) {
-				val arm = r9.bySide(side)
-				if (!arm.solved) continue
-				val uaSlot = arm.imuSlot
-				val uaTr = transforms[uaSlot] ?: continue
-				val uaSens = precond.sensors[imuToSensor(uaSlot)] ?: continue
-				val ctrlIdx = if (side == 0) S_L_CTRL else S_R_CTRL
-				val ctrlSens = precond.sensors[ctrlIdx] ?: continue
-				if (!uaSens.present || !ctrlSens.present) continue
-				val uaMask = balance.bandMasks[BAND_GEOM][imuToSensor(uaSlot)]
-				val ctrlMask = balance.bandMasks[BAND_GEOM][ctrlIdx]
-				val sign = if (side == 0) -1.0 else 1.0
-				val lUa = arm.lUaM
-				var nBent = 0
-				for (t in 0 until n) {
-					if (!isObsOk(headMask, head.flags, t) ||
-						!isObsOk(chMask, chSens.flags, t) ||
-						!isObsOk(uaMask, uaSens.flags, t) ||
-						!isObsOk(ctrlMask, ctrlSens.flags, t)
-					) {
-						continue
-					}
-					IkMath.quatToMat3(
-						head.qx[t].toDouble(),
-						head.qy[t].toDouble(),
-						head.qz[t].toDouble(),
-						head.qw[t].toDouble(),
-						rHmd,
-						0,
-					)
-					evalWorldRotAt(chSens, chTr, t, t0S, rB)
-					evalWorldRotAt(uaSens, uaTr, t, t0S, rA)
-					val pNeckX = head.vx[t] + lHead * rHmd[2] - lNeck * rHmd[1]
-					val pNeckY = head.vy[t] + lHead * rHmd[5] - lNeck * rHmd[4]
-					val pNeckZ = head.vz[t] + lHead * rHmd[8] - lNeck * rHmd[7]
-					val pElX = pNeckX + 0.5 * sign * wSh * rB[0] - dSh * rB[1] - lUa * rA[1]
-					val pElY = pNeckY + 0.5 * sign * wSh * rB[3] - dSh * rB[4] - lUa * rA[4]
-					val pElZ = pNeckZ + 0.5 * sign * wSh * rB[6] - dSh * rB[7] - lUa * rA[7]
-					val fx = ctrlSens.vx[t] - pElX
-					val fy = ctrlSens.vy[t] - pElY
-					val fz = ctrlSens.vz[t] - pElZ
-					val fn = sqrt(fx * fx + fy * fy + fz * fz)
-					if (fn < 1e-6) continue
-					val fhx = fx / fn
-					val fhy = fy / fn
-					val fhz = fz / fn
-					val cosEl = (-(rA[1] * fhx + rA[4] * fhy + rA[7] * fhz)).coerceIn(-1.0, 1.0)
-					val flexDeg = acos(cosEl) * RAD2DEG
-					if (flexDeg in 40.0..140.0) {
-						val fwdDot = -(rA[2] * fhx + rA[5] * fhy + rA[8] * fhz)
-						bufA[nBent++] = fwdDot.toFloat()
-					}
+		val rHmd = DoubleArray(9)
+		val rA = DoubleArray(9)
+		val rB = DoubleArray(9)
+
+		val lHead = r8.bonesM[BONE_HEAD]
+		val lNeck = r8.bonesM[BONE_NECK]
+		val wSh = r8.bonesM[BONE_SHOULDERS_WIDTH]
+		val dSh = r8.bonesM[BONE_SHOULDERS_DISTANCE]
+		for (side in 0..1) {
+			val arm = r9.bySide(side)
+			if (!arm.solved) continue
+			val uaSlot = arm.imuSlot
+			val uaTr = transforms[uaSlot] ?: continue
+			val uaSens = precond.sensors[imuToSensor(uaSlot)] ?: continue
+			val ctrlIdx = if (side == 0) S_L_CTRL else S_R_CTRL
+			val ctrlSens = precond.sensors[ctrlIdx] ?: continue
+			if (!uaSens.present || !ctrlSens.present) continue
+			val uaMask = balance.bandMasks[BAND_GEOM][imuToSensor(uaSlot)]
+			val ctrlMask = balance.bandMasks[BAND_GEOM][ctrlIdx]
+			val segArm = segmentMask.get(if (side == 0) "ARM_L" else "ARM_R")
+			val ctrlKeep = if (side == 0) precond.ctrlFaultKeepL else precond.ctrlFaultKeepR
+			val sign = if (side == 0) -1.0 else 1.0
+			val lUa = arm.lUaM
+			var nBent = 0
+			for (t in 0 until n) {
+				if (!isObsOk(chMask, chSens.flags, t) ||
+					!isObsOk(uaMask, uaSens.flags, t) ||
+					!isObsOk(ctrlMask, ctrlSens.flags, t)
+				) {
+					continue
 				}
-				if (nBent >= 15 && medianFloatInPlace(bufA, nBent) < -0.15) {
-					okOut[uaSlot] = false
+				if (segArm != null && segArm.size == n && !segArm[t]) continue
+				if (ctrlKeep != null && ctrlKeep.size == n && !ctrlKeep[t]) continue
+				if (!sampleShiftedHeadPoseAt(head, headMask, t, n, applyTauShift, tauHLoc, headWork, rHmd)) continue
+				evalWorldRotAt(chSens, chTr, t, t0S, rB)
+				evalWorldRotAt(uaSens, uaTr, t, t0S, rA)
+				if (!rA[1].isFinite() ||
+					!rA[2].isFinite() ||
+					!rA[4].isFinite() ||
+					!rA[5].isFinite() ||
+					!rA[7].isFinite() ||
+					!rA[8].isFinite()
+				) {
+					continue
+				}
+				if (!headWork.xOut.isFinite() || !headWork.zOut.isFinite()) continue
+				val pNeckX = headWork.xOut + lHead * rHmd[2] - lNeck * rHmd[1]
+				val pNeckY = headWork.yOut + lHead * rHmd[5] - lNeck * rHmd[4]
+				val pNeckZ = headWork.zOut + lHead * rHmd[8] - lNeck * rHmd[7]
+				val pElX = pNeckX + 0.5 * sign * wSh * rB[0] - dSh * rB[1] - lUa * rA[1]
+				val pElY = pNeckY + 0.5 * sign * wSh * rB[3] - dSh * rB[4] - lUa * rA[4]
+				val pElZ = pNeckZ + 0.5 * sign * wSh * rB[6] - dSh * rB[7] - lUa * rA[7]
+				val fx = ctrlSens.vx[t] - pElX
+				val fy = ctrlSens.vy[t] - pElY
+				val fz = ctrlSens.vz[t] - pElZ
+				if (!fx.isFinite() || !fy.isFinite() || !fz.isFinite()) continue
+				val fn = sqrt(fx * fx + fy * fy + fz * fz)
+				if (!fn.isFinite() || fn <= 1e-6) continue
+				val fhx = fx / fn
+				val fhy = fy / fn
+				val fhz = fz / fn
+				val cosEl = (-(rA[1] * fhx + rA[4] * fhy + rA[7] * fhz)).coerceIn(-1.0, 1.0)
+				val flexDeg = acos(cosEl) * RAD2DEG
+				val fwdDot = -(rA[2] * fhx + rA[5] * fhy + rA[8] * fhz)
+				if (flexDeg.isFinite() && fwdDot.isFinite() && flexDeg in 40.0..140.0) {
+					bufA[nBent++] = fwdDot.toFloat()
 				}
 			}
+			if (nBent >= 15 && medianFloatInPlace(bufA, nBent) < -0.15) {
+				okOut[uaSlot] = false
+			}
 		}
-
-		return okOut
 	}
 
 	// =========================================================================
 	// R12 Part 1: Streaming 1-Edge-at-a-Time Band-2 4.2 Hz Strap Polish
 	// =========================================================================
+
+	/**
+	 * Match Python `leg_mount_p8_adapter` / `r12_strap_offsets_obs.py`:
+	 * `obs_dyn` is a 1-sigma observability amplitude in `[0, 1]`, so effective Fisher info
+	 * scales as `obs_dyn^2`.
+	 */
+	internal fun computeP8ObsScale(obsDyn: Double): Double {
+		val clipped = obsDyn.coerceIn(0.0, 1.0)
+		return clipped * clipped
+	}
+
+	/**
+	 * Mirror `calibration_bones.py:merged_bones` for Band-2 strap polish: keep calibrated
+	 * Auto-Mount dimensions locked; in FTS aggregate solved arm bones (preferring good fits).
+	 */
+	internal fun mergeBonesForStrapPolish(
+		r8: CalibV34BodyResult,
+		r9: CalibV34ArmsResult,
+		config: CalibV34Config,
+		polarity: CalibV34PolarityResult? = null,
+	): DoubleArray {
+		val bones = r8.bonesM.copyOf()
+		val cal = config.calibratedBonesM
+		if (cal != null && cal.size == bones.size) {
+			for (i in bones.indices) {
+				if (cal[i].isFinite()) bones[i] = cal[i]
+			}
+			return bones
+		}
+		val solved = ArrayList<CalibV34ArmSingleResult>(2)
+		val leftQuar = polarity != null && polarity.quarantined[IMU_L_UA]
+		val rightQuar = polarity != null && polarity.quarantined[IMU_R_UA]
+		if (r9.left.solved && !leftQuar) solved.add(r9.left)
+		if (r9.right.solved && !rightQuar) solved.add(r9.right)
+		val good = ArrayList<CalibV34ArmSingleResult>(2)
+		for (a in solved) {
+			if (a.bentElbowOk && a.armRmsM.isFinite() && (a.armRmsM * 100.0) <= 5.0) {
+				good.add(a)
+			}
+		}
+		val use = if (good.isNotEmpty()) good else solved
+		if (use.isEmpty()) return bones
+
+		var sumUa = 0.0
+		var okUa = true
+		var sumSw = 0.0
+		var okSw = true
+		var sumSd = 0.0
+		var okSd = true
+		for (a in use) {
+			if (a.lUaM.isFinite() && a.lUaM > 0.0) sumUa += a.lUaM else okUa = false
+			if (a.shouldersWidthM.isFinite() && a.shouldersWidthM > 0.0) sumSw += a.shouldersWidthM else okSw = false
+			if (a.shouldersDistanceM.isFinite() && a.shouldersDistanceM > 0.0) sumSd += a.shouldersDistanceM else okSd = false
+		}
+		val cnt = use.size.toDouble()
+		if (okUa) bones[BONE_UPPER_ARM] = sumUa / cnt
+		if (okSw) bones[BONE_SHOULDERS_WIDTH] = sumSw / cnt
+		if (okSd) bones[BONE_SHOULDERS_DISTANCE] = sumSd / cnt
+
+		val hy = config.handOffsetY
+		val hz = config.handOffsetZ
+		var sumLa = 0.0
+		var nLa = 0
+		for (a in use) {
+			if (!a.usedVarproGrip || a.dCtrlElbow.size < 3) continue
+			val gx = a.dCtrlElbow[0]
+			val gy = a.dCtrlElbow[1]
+			val gz = a.dCtrlElbow[2]
+			val gn = sqrt(gx * gx + gy * gy + gz * gz)
+			if (!gn.isFinite() || gn < 0.18 || gn > 0.55) continue
+			val zOff = if (abs(gz) > 1e-6) (if (gz >= 0.0) hz else -hz) else 0.0
+			val dy = gy - hy
+			val dz = gz - zOff
+			val len = sqrt(gx * gx + dy * dy + dz * dz).coerceIn(0.18, 0.40)
+			sumLa += len
+			nLa++
+		}
+		if (nLa > 0) bones[BONE_LOWER_ARM] = sumLa / nLa
+		return bones
+	}
+
+	/**
+	 * Conditional pinned bilateral hip-socket yaw Fisher info for HIP `local_s2s_obs` ONLY.
+	 * Zero bleed into `hDynOnly` or `sigmaGlobalDeg`.
+	 * Returns `0.0` when `(HIP, L_TH)` / `(HIP, R_TH)` u-column indices are not yet exposed
+	 * on [CalibV34BodyHessian] (Track B dependency).
+	 */
+	internal fun computeHipSocketLocalYawInfo(
+		bh: CalibV34BodyHessian,
+		r8: CalibV34BodyResult,
+		uHipLThCol: Int = -1,
+		uHipRThCol: Int = -1,
+		sigmaHipSymM: Double = HIP_SOCKET_SYM_SIGMA_M,
+	): Double {
+		if (uHipLThCol < 0 || uHipRThCol < 0) return 0.0
+		val nP = bh.nParams
+		val zL = uHipLThCol + 2
+		val zR = uHipRThCol + 2
+		if (zL >= nP || zR >= nP) return 0.0
+		if (bh.activeImus.none { it == IMU_HIP }) return 0.0
+		val hwM = r8.bonesM[BONE_HIPS_WIDTH]
+		if (!hwM.isFinite() || hwM <= 0.05) return 0.0
+
+		val pPhi = bh.pinnedMask.copyOf()
+		for (s in bh.activeImus) {
+			val phiCol = bh.phiColByImu[s]
+			val dyCol = bh.dyColByImu[s]
+			val dxzCol = bh.dxzColByImu[s]
+			if (phiCol in 0 until nP) pPhi[phiCol] = true
+			if (dyCol in 0 until nP) pPhi[dyCol] = true
+			if (dxzCol in 0 until nP) pPhi[dxzCol] = true
+			if (dxzCol + 1 in 0 until nP) pPhi[dxzCol + 1] = true
+		}
+		if (bh.psi0Idx in 0 until nP) pPhi[bh.psi0Idx] = true
+		if (pPhi[zL] || pPhi[zR]) return 0.0
+
+		val diagZL = bh.hDynOnly[zL * nP + zL]
+		val diagZR = bh.hDynOnly[zR * nP + zR]
+		if (diagZL < HIP_SOCKET_MIN_DIAG_INFO || diagZR < HIP_SOCKET_MIN_DIAG_INFO) return 0.0
+
+		val q = DoubleArray(nP)
+		q[zL] = 1.0
+		val vZL = schurQueryVariance(nP, bh.hDynOnly, q, pPhi, ridge = 1e-7)
+		if (vZL.singular || !vZL.value.isFinite()) return 0.0
+		val sigZL = sqrt(max(0.0, vZL.value))
+		if (sigZL > HIP_SOCKET_MAX_Z_SIGMA_M) return 0.0
+
+		q[zL] = 0.0
+		q[zR] = 1.0
+		val vZR = schurQueryVariance(nP, bh.hDynOnly, q, pPhi, ridge = 1e-7)
+		if (vZR.singular || !vZR.value.isFinite()) return 0.0
+		val sigZR = sqrt(max(0.0, vZR.value))
+		if (sigZR > HIP_SOCKET_MAX_Z_SIGMA_M) return 0.0
+
+		q[zL] = -1.0
+		q[zR] = 1.0
+		val vDz = schurQueryVariance(nP, bh.hDynOnly, q, pPhi, ridge = 1e-7)
+		if (vDz.singular || !vDz.value.isFinite() || vDz.value < 0.0) return 0.0
+
+		val denom = vDz.value + sigmaHipSymM * sigmaHipSymM
+		return (hwM * hwM) / max(denom, 1e-12)
+	}
+
+	/**
+	 * Verbatim `0.000 mm` passthrough for a single locked lower-body edge (`LOCKED_LOWER_BODY`).
+	 * Never runs BCLS, Rao, or radial/axial clamping on locked lower-body offsets.
+	 */
+	internal fun applyLockedLowerBodyEdge(
+		pSlot: Int,
+		cSlot: Int,
+		r8: CalibV34BodyResult,
+		outUBPolished: Array<DoubleArray>,
+		outRaoZ: DoubleArray,
+		outWarmStart: MutableMap<String, DoubleArray>,
+		outLockedLowerBodyEdges: MutableSet<String>,
+		outStrapStatusByEdge: MutableMap<String, String>,
+	) {
+		val eName = "${IMU_NAMES[pSlot]}_${IMU_NAMES[cSlot]}"
+		val pair = r8.lowerBodyLocks?.uEdgesBoard?.get(pSlot to cSlot)
+		val uP = if (pair != null && pair.first.size >= 3) pair.first else r8.uB[pSlot]
+		val uC = if (pair != null && pair.second.size >= 3) pair.second else r8.uB[cSlot]
+		outUBPolished[cSlot] = doubleArrayOf(uC[0], uC[1], uC[2])
+		outRaoZ[cSlot] = Double.NaN
+		outWarmStart[eName] = doubleArrayOf(uP[0], uP[1], uP[2], uC[0], uC[1], uC[2])
+		outLockedLowerBodyEdges.add(eName)
+		outStrapStatusByEdge[eName] = "LOCKED_LOWER_BODY"
+	}
 
 	private fun runBand2StrapPolishStreaming(
 		precond: CalibV34PrecondResult,
@@ -1774,27 +2293,21 @@ internal object CalibV34FlipObs {
 		outRaoZ: DoubleArray,
 		outWarmStart: MutableMap<String, DoubleArray>,
 		outEdgeEqs: MutableMap<String, CalibV34StrapEdgeEq>,
+		outLockedLowerBodyEdges: MutableSet<String>,
+		outStrapStatusByEdge: MutableMap<String, String>,
 	) {
 		val n = precond.nGrid
 		val dtS = balance.dtS
 		val subStrap = balance.subsystems[SUBSYS_STRAP]
-		if (!subStrap.available || n < 20) return
 
-		val bones = r8.bonesM.copyOf()
-		if (config.calibratedBonesM != null && config.calibratedBonesM.size == bones.size) {
-			for (i in bones.indices) {
-				if (config.calibratedBonesM[i].isFinite()) bones[i] = config.calibratedBonesM[i]
-			}
-		}
-		if (config.calibratedBonesM == null) {
-			if (r9.left.solved) {
-				bones[BONE_UPPER_ARM] = r9.left.lUaM
-			} else if (r9.right.solved) {
-				bones[BONE_UPPER_ARM] = r9.right.lUaM
+		val lockedEdges = r8.lowerBodyLocks?.lockedEdges
+		val lockedEdgeKeys = HashSet<Int>()
+		if (lockedEdges != null) {
+			for (e in lockedEdges) {
+				lockedEdgeKeys.add((e.first shl 8) or e.second)
 			}
 		}
 
-		val quietBase = buildQuietStandBaseMask(precond, regimes, dtS)
 		val hasWaist = r8.activeImus.any { it == IMU_WAIST } &&
 			!polarity.quarantined[IMU_WAIST] &&
 			precond.sensors[imuToSensor(IMU_WAIST)]?.hasAcceleration == true
@@ -1818,12 +2331,48 @@ internal object CalibV34FlipObs {
 		if (hasLUa) candEdges.add(ARM_STRAP_EDGES[0])
 		if (hasRUa) candEdges.add(ARM_STRAP_EDGES[1])
 
+		if (!subStrap.available || n < 20) {
+			for (edge in candEdges) {
+				val pSlot = edge[0]
+				val cSlot = edge[1]
+				if (lockedEdgeKeys.contains((pSlot shl 8) or cSlot)) {
+					applyLockedLowerBodyEdge(
+						pSlot,
+						cSlot,
+						r8,
+						outUBPolished,
+						outRaoZ,
+						outWarmStart,
+						outLockedLowerBodyEdges,
+						outStrapStatusByEdge,
+					)
+				}
+			}
+			return
+		}
+
+		val bones = mergeBonesForStrapPolish(r8, r9, config, polarity)
+		val quietBase = buildQuietStandBaseMask(precond, regimes, dtS)
 		val wFull = FloatArray(n)
 		val t0S = regimes.standAnchorIdx * DT_GRID
 
 		for (edge in candEdges) {
 			val pSlot = edge[0]
 			val cSlot = edge[1]
+			// Verbatim 0.000 mm passthrough for locked lower-body edges from lower_body_solver
+			if (lockedEdgeKeys.contains((pSlot shl 8) or cSlot)) {
+				applyLockedLowerBodyEdge(
+					pSlot,
+					cSlot,
+					r8,
+					outUBPolished,
+					outRaoZ,
+					outWarmStart,
+					outLockedLowerBodyEdges,
+					outStrapStatusByEdge,
+				)
+				continue
+			}
 			if (polarity.quarantined[pSlot] || polarity.quarantined[cSlot]) continue
 			val preP = precond.sensors[imuToSensor(pSlot)] ?: continue
 			val preC = precond.sensors[imuToSensor(cSlot)] ?: continue
@@ -1865,6 +2414,7 @@ internal object CalibV34FlipObs {
 					outRaoZ = outRaoZ,
 					outWarmStart = outWarmStart,
 					outEdgeEqs = outEdgeEqs,
+					outStrapStatusByEdge = outStrapStatusByEdge,
 				)
 			} finally {
 				sP.release()
@@ -2136,6 +2686,7 @@ internal object CalibV34FlipObs {
 		outRaoZ: DoubleArray,
 		outWarmStart: MutableMap<String, DoubleArray>,
 		outEdgeEqs: MutableMap<String, CalibV34StrapEdgeEq>,
+		outStrapStatusByEdge: MutableMap<String, String>,
 	) {
 		val kP = sP.k ?: return
 		val kC = sC.k ?: return
@@ -2280,6 +2831,15 @@ internal object CalibV34FlipObs {
 		outWarmStart[eName] = u.copyOf()
 		outUBPolished[cSlot] = doubleArrayOf(u[3], u[4], u[5])
 		outRaoZ[cSlot] = edgeRaoZ
+		val strapGamma = gamma2[0]
+		val minCompGamma = gamma2[1]
+		outStrapStatusByEdge[eName] = when {
+			strapGamma >= 0.45 && minCompGamma >= 0.25 -> "CONVERGED_SOLVE"
+			hasUserPrior && edgeRaoZ.isFinite() && edgeRaoZ <= RAO_Z_THRESH && strapGamma >= 0.15 -> "VERIFIED_PRIOR"
+			hasUserPrior && edgeRaoZ.isFinite() && edgeRaoZ > RAO_Z_THRESH -> "PRIOR_MISMATCH_SHIFTED"
+			hasUserPrior -> "REUSED_UNVERIFIED"
+			else -> "COLD_UNOBSERVED"
+		}
 		if (pSlot == IMU_CHEST && (cSlot == IMU_WAIST || cSlot == IMU_HIP)) {
 			outUBPolished[IMU_CHEST] = doubleArrayOf(u[0], u[1], u[2])
 			outRaoZ[IMU_CHEST] = edgeRaoZ
@@ -3213,7 +3773,20 @@ internal object CalibV34FlipObs {
 			else -> return null
 		}
 		val arm = r9.bySide(side)
-		val rStandCand = regimes.rStand[slot]
+		val armRs = arm.rStandUa
+		val rStandCand = if (
+			arm.solved &&
+			armRs != null &&
+			armRs.size >= 9 &&
+			armRs[0].isFinite() &&
+			armRs[3].isFinite() &&
+			armRs[6].isFinite() &&
+			armRs[0] * armRs[0] + armRs[3] * armRs[3] + armRs[6] * armRs[6] > 0.5
+		) {
+			armRs
+		} else {
+			regimes.rStand[slot]
+		}
 		val rStand = if (
 			rStandCand[0] * rStandCand[0] + rStandCand[3] * rStandCand[3] + rStandCand[6] * rStandCand[6] > 0.5
 		) {

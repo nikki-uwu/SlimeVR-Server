@@ -147,6 +147,7 @@ internal object CalibV34Bridge {
 		val strapGamma: DoubleArray,
 		val minCompGamma: DoubleArray,
 		val strapWarmStart: LinkedHashMap<String, DoubleArray>,
+		val lockedLowerBodyMask: Int,
 	)
 
 	private class RaoStatsOut(
@@ -160,6 +161,7 @@ internal object CalibV34Bridge {
 		val bonesOut: DoubleArray,
 		val uAnatAll: Array<DoubleArray>,
 		val strapWarmStart: Map<String, DoubleArray>?,
+		val lockedLowerBodyMask: Int,
 		val priorRoles: IntArray,
 		val quarantinedMask: Int,
 		val mountConfident: BooleanArray,
@@ -471,6 +473,14 @@ internal object CalibV34Bridge {
 			priorPolarityQuarantinedMask = priorPol.quarMask,
 			handOffsetY = config.handOffsetY,
 			handOffsetZ = config.handOffsetZ,
+			headOpticalLeadMode = "head_r8",
+			useShoulderInertia = true,
+			c1bExcludeCtrlGlides = true,
+			c1cCalmHangRStandUa = true,
+			c1cSharedYaw = true,
+			enableLowerBodySolver = true,
+			enableVerticalAccelBias = true,
+			enableFloorSensitivity = true,
 		)
 		return V34ConfigBundle(v34Config, useCalibratedFixedRatios, priorStrapsPair.second)
 	}
@@ -749,7 +759,18 @@ internal object CalibV34Bridge {
 				driftK = r8.endDriftRad[k]
 			} else {
 				val arm = r9.bySide(k - SLOT_L_UA)
-				rStandK = regimes.rStand[k]
+				val armRs = arm.rStandUa
+				rStandK = if (
+					arm.solved &&
+					(pol.quarantinedMask and (1 shl k)) == 0 &&
+					armRs != null &&
+					armRs.size >= 9 &&
+					isValidRotMat3(armRs)
+				) {
+					armRs
+				} else {
+					regimes.rStand[k]
+				}
 				dyK = if (arm.solved) arm.dyRad else 0.0
 				dxK = if (arm.solved) arm.dxRad else 0.0
 				dzK = if (arm.solved) arm.dzRad else 0.0
@@ -1190,8 +1211,16 @@ internal object CalibV34Bridge {
 	): BonesArmsExport {
 		val left = r9.left
 		val right = r9.right
-		val leftValid = left.solved && left.bentElbowOk && left.armRmsM.isFinite() && left.armRmsM * 100.0 <= 5.0
-		val rightValid = right.solved && right.bentElbowOk && right.armRmsM.isFinite() && right.armRmsM * 100.0 <= 5.0
+		val leftValid = (quarantinedMask and (1 shl SLOT_L_UA)) == 0 &&
+			left.solved &&
+			left.bentElbowOk &&
+			left.armRmsM.isFinite() &&
+			left.armRmsM * 100.0 <= 5.0
+		val rightValid = (quarantinedMask and (1 shl SLOT_R_UA)) == 0 &&
+			right.solved &&
+			right.bentElbowOk &&
+			right.armRmsM.isFinite() &&
+			right.armRmsM * 100.0 <= 5.0
 
 		var rmsSqSum = 0.0
 		var rmsWtSum = 0.0
@@ -1201,7 +1230,7 @@ internal object CalibV34Bridge {
 			val include = if (useValidOnly) {
 				if (side == 0) leftValid else rightValid
 			} else {
-				arm.solved
+				arm.solved && (quarantinedMask and (1 shl (SLOT_L_UA + side))) == 0
 			}
 			if (!include) continue
 			val rmsM = if (arm.armRmsM.isFinite()) arm.armRmsM else arm.el3dRmsM
@@ -1416,7 +1445,9 @@ internal object CalibV34Bridge {
 		connected: BooleanArray,
 		rawSlotForCanonical: IntArray,
 		r8: CalibV34BodyResult,
+		r9: CalibV34ArmsResult,
 		regimes: CalibV34RegimesResult,
+		quarantinedMask: Int = 0,
 	): DoubleArray {
 		val planarity = DoubleArray(MAX_BODY_SLOTS)
 		val nT = min(input.nFrames, input.tSec.size)
@@ -1445,7 +1476,23 @@ internal object CalibV34Bridge {
 			val bi = rawSlotForCanonical[k]
 			if (bi < 0 || bi >= kSlots || bi >= 31) continue
 			val bit = 1 shl bi
-			val r0 = if (k < SLOT_L_UA) r8.rStand[k] else regimes.rStand[k]
+			val r0 = if (k < SLOT_L_UA) {
+				r8.rStand[k]
+			} else {
+				val arm = r9.bySide(k - SLOT_L_UA)
+				val armRs = arm.rStandUa
+				if (
+					arm.solved &&
+					(quarantinedMask and (1 shl k)) == 0 &&
+					armRs != null &&
+					armRs.size >= 9 &&
+					isValidRotMat3(armRs)
+				) {
+					armRs
+				} else {
+					regimes.rStand[k]
+				}
+			}
 
 			var sxxAct = 0.0
 			var sxzAct = 0.0
@@ -1572,6 +1619,8 @@ internal object CalibV34Bridge {
 		perm: IntArray,
 		passedPriorMask: Int,
 		quarantinedMask: Int,
+		rSensorToBone: Array<DoubleArray>,
+		lowerBodyBoardEdges: Map<Pair<Int, Int>, Pair<DoubleArray, DoubleArray>>?,
 	): StrapConversionExport {
 		val eqs = arrayOfNulls<RaoEdgeNormalEq>(IkDefaults.TOTAL_EDGE_SLOTS)
 		val strapGamma = DoubleArray(IkDefaults.TOTAL_EDGE_SLOTS)
@@ -1583,11 +1632,74 @@ internal object CalibV34Bridge {
 		val rhs = DoubleArray(6)
 		val uCold = DoubleArray(6)
 
+		var lockedLowerBodyMask = 0
+
 		for (ed in OnlineTrackerPositionEstimator.ALL_EDGES) {
 			val eIdx = ed.index
 			if ((quarantinedMask and ((1 shl ed.parent) or (1 shl ed.child))) != 0) continue
-			val eq = r12.edgeEqs[V34_KEY_BY_OTPE_EDGE[eIdx]] ?: continue
+			val v34Key = V34_KEY_BY_OTPE_EDGE[eIdx]
+			val eq = r12.edgeEqs[v34Key]
 			val swapPc = OTPE_SWAP_PC[eIdx]
+			if (eq == null) {
+				if (v34Key in r12.lockedLowerBodyEdges) {
+					val rawLocked = r12.strapWarmStart[v34Key]
+					if (rawLocked != null && rawLocked.size >= 6) {
+						val pV34 = if (swapPc) ed.child else ed.parent
+						val cV34 = if (swapPc) ed.parent else ed.child
+						val boardPair = lowerBodyBoardEdges?.get(pV34 to cV34)
+						val hasBoardP = boardPair != null && boardPair.first.size >= 3
+						val hasBoardC = boardPair != null && boardPair.second.size >= 3
+						val uLocked = DoubleArray(6)
+						var ok = true
+						for (a in 0 until 6) {
+							val pa = if (swapPc) RAO_PERM_SWAP[a] else a
+							uLocked[a] = rawLocked[pa]
+						}
+						// FlipObs keeps locked lower-body uEdgesBoard vectors in raw board frame for
+						// parity. Rotate each board-frame side into bone/anatomical frame via
+						// rSensorToBone[s]^T (= M_s); absent pairs already fell back to anatomical r8.uB.
+						if (hasBoardP) {
+							val dstOff = if (swapPc) 3 else 0
+							if (pV34 in rSensorToBone.indices && isValidRotMat3(rSensorToBone[pV34])) {
+								IkMath.mat3MulTransVec(
+									rSensorToBone[pV34],
+									0,
+									rawLocked[0],
+									rawLocked[1],
+									rawLocked[2],
+									uLocked,
+									dstOff,
+								)
+							} else {
+								ok = false
+							}
+						}
+						if (ok && hasBoardC) {
+							val dstOff = if (swapPc) 0 else 3
+							if (cV34 in rSensorToBone.indices && isValidRotMat3(rSensorToBone[cV34])) {
+								IkMath.mat3MulTransVec(
+									rSensorToBone[cV34],
+									0,
+									rawLocked[3],
+									rawLocked[4],
+									rawLocked[5],
+									uLocked,
+									dstOff,
+								)
+							} else {
+								ok = false
+							}
+						}
+						if (ok && isAllFinite6(uLocked)) {
+							strapGamma[eIdx] = 1.0
+							minCompGamma[eIdx] = 1.0
+							warmStart[ed.name] = uLocked
+							lockedLowerBodyMask = lockedLowerBodyMask or (1 shl eIdx)
+						}
+					}
+				}
+				continue
+			}
 
 			val gMat = DoubleArray(36)
 			val bVec = DoubleArray(6)
@@ -1631,7 +1743,7 @@ internal object CalibV34Bridge {
 			warmStart[ed.name] = UnifiedCalibrationSolver.projectStrapEdgeWarmStart(eIdx, uOptOtpe, bonesM)
 		}
 
-		return StrapConversionExport(eqs, strapGamma, minCompGamma, warmStart)
+		return StrapConversionExport(eqs, strapGamma, minCompGamma, warmStart, lockedLowerBodyMask)
 	}
 
 	private fun buildAnatColdPriorsFromBones(bonesM: DoubleArray): Array<DoubleArray> = OnlineTrackerPositionEstimator.buildAnatColdPriors(
@@ -1695,6 +1807,7 @@ internal object CalibV34Bridge {
 			bonesOut = bonesM,
 			uAnatAll = uAnatAll,
 			strapWarmStart = if (straps.strapWarmStart.isNotEmpty()) straps.strapWarmStart else null,
+			lockedLowerBodyMask = straps.lockedLowerBodyMask,
 			priorRoles = priorRoles,
 			quarantinedMask = quarantinedMask,
 			mountConfident = mountConfident,
@@ -1945,6 +2058,31 @@ internal object CalibV34Bridge {
 		val hasValidPrior = uPriorE != null
 
 		if (rec == null) {
+			if ((sf.lockedLowerBodyMask and (1 shl eIdx)) != 0) {
+				val uLocked = sf.strapWarmStart?.get(edgeName)
+				val validULocked = uLocked != null &&
+					isAllFinite6(uLocked) &&
+					OnlineTrackerPositionEstimator.isValidSingleEdgeGeometry(
+						eIdx,
+						uLocked[0],
+						uLocked[1],
+						uLocked[2],
+						uLocked[3],
+						uLocked[4],
+						uLocked[5],
+					)
+				if (validULocked) {
+					val mountOkLocked = (ps >= sf.mountConfident.size || sf.mountConfident[ps]) &&
+						(cs >= sf.mountConfident.size || sf.mountConfident[cs])
+					sf.uResolved[edgeName] = uLocked!!.copyOf()
+					if (mountOkLocked) {
+						sf.statusCode[eIdx] = StrapFitCode.CONVERGED_SOLVE.code
+						return 1
+					}
+					sf.statusCode[eIdx] = StrapFitCode.REUSED_UNVERIFIED.code
+					return 0
+				}
+			}
 			if (uPriorE != null) {
 				sf.statusCode[eIdx] = StrapFitCode.REUSED_UNVERIFIED.code
 				sf.uResolved[edgeName] = uPriorE
@@ -2052,7 +2190,15 @@ internal object CalibV34Bridge {
 		val slots = resolveSlotMappingsAndFeet(input, source, perm, outcome.connectedMask9)
 		val pol = extractPolarityExport(pipeRes.polarity, outcome.connectedMask9)
 		val swaps = buildSwapCandidates(perm, outcome.connectedMask9, regimes.autoidSwapped, regimes.autoidMargin)
-		val planarity = computeSlotPlanarity(input, slots.connected, slots.rawSlotForCanonical, r8, regimes)
+		val planarity = computeSlotPlanarity(
+			input,
+			slots.connected,
+			slots.rawSlotForCanonical,
+			r8,
+			r9,
+			regimes,
+			pol.quarantinedMask,
+		)
 		val mount = buildMountExport(
 			input = input,
 			standAnchor = config.standAnchor,
@@ -2083,7 +2229,16 @@ internal object CalibV34Bridge {
 		}
 
 		val uAnatAll = buildAnatColdPriorsFromBones(ba.bonesM)
-		val straps = convertV34EdgeEqsToOtpe(r12, ba.bonesM, uAnatAll, perm, cfgBundle.passedPriorMask, pol.quarantinedMask)
+		val straps = convertV34EdgeEqsToOtpe(
+			r12 = r12,
+			bonesM = ba.bonesM,
+			uAnatAll = uAnatAll,
+			perm = perm,
+			passedPriorMask = cfgBundle.passedPriorMask,
+			quarantinedMask = pol.quarantinedMask,
+			rSensorToBone = mount.rSensorToBone,
+			lowerBodyBoardEdges = r8.lowerBodyLocks?.uEdgesBoard,
+		)
 		val fitReport = if (computeFitReport) {
 			evaluateStrapPriorFitReport(
 				config = config,
@@ -2104,7 +2259,10 @@ internal object CalibV34Bridge {
 		}
 
 		val rawFloorOffsetM = r8.rawYFloorM - config.yFloorHintM
-		val floorMismatch = r8.floorStatus == "FLOOR_HEIGHT_SUSPECT"
+		val floorMismatch = r8.floorHeightWarning ||
+			r8.floorStatus == "FLOOR_HEIGHT_SUSPECT" ||
+			r8.floorStatus == "FLOOR_UNCERTAIN" ||
+			r8.floorStatus == "FLOOR_MOVEMENT_DISAGREEMENT"
 		val lmIters = r8.nfev + r9.left.nfev + r9.right.nfev
 		val warmStartMap: Map<String, DoubleArray>? = if (straps.strapWarmStart.isNotEmpty()) straps.strapWarmStart else null
 

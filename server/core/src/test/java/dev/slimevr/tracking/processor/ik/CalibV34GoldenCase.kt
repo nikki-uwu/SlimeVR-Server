@@ -6,8 +6,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Zero-dependency reader for frozen Python v3.4 golden fixtures dumped under
- * `to_delete/kotlin_v34_port/golden/<case_id>/` (`manifest.txt`, `arrays.idx`, `arrays.bin`).
+ * Zero-dependency reader for frozen Python v4.1 golden fixtures (`manifest.txt`,
+ * `arrays.idx`, `arrays.bin`). Configure the root via `-Dcalib.v41.golden.root`,
+ * `-Dcalib.v34.golden.root`, or env `CALIB_V41_GOLDEN_ROOT`.
  */
 internal class CalibV34GoldenCase(val caseDir: File) {
 
@@ -131,7 +132,8 @@ internal class CalibV34GoldenCase(val caseDir: File) {
 		val candidates = listOfNotNull(
 			sharkRoot?.let { File(it, rel) },
 			portDir?.let { File(it, "shark_view/$rel") },
-			portDir?.let { File(it, rel.removePrefix("to_delete/kotlin_v34_port/")) },
+			portDir?.let { File(it, rel.substringAfter("kotlin_v41_port/", rel)) },
+			portDir?.let { File(it, rel.substringAfter("kotlin_v34_port/", rel)) },
 		)
 		for (c in candidates) {
 			if (c.isFile) return c
@@ -143,22 +145,25 @@ internal class CalibV34GoldenCase(val caseDir: File) {
 		val GOLDEN_ROOT: File = resolveGoldenRoot()
 
 		private fun resolveGoldenRoot(): File {
-			val prop = System.getProperty("calib.v34.golden.root")
-			if (!prop.isNullOrBlank()) {
-				val f = File(prop.trim())
+			for (key in arrayOf("calib.v41.golden.root", "calib.v34.golden.root")) {
+				val prop = System.getProperty(key)
+				if (!prop.isNullOrBlank()) {
+					val f = File(prop.trim())
+					if (f.isDirectory) return f
+				}
+			}
+			val env = System.getenv("CALIB_V41_GOLDEN_ROOT")
+			if (!env.isNullOrBlank()) {
+				val f = File(env.trim())
 				if (f.isDirectory) return f
 			}
 			var cur: File? = File(System.getProperty("user.dir", ".")).canonicalFile
 			while (cur != null) {
-				val g1 = File(cur, "golden")
+				val g1 = File(cur, "golden_v41")
 				if (g1.isDirectory) return g1
-				val g2 = File(cur, "to_delete/kotlin_v34_port/golden")
-				if (g2.isDirectory) return g2
 				cur = cur.parentFile
 			}
-			val linuxFallback = File("/home/nikki/Inverse Kinematic Heading Recovery/to_delete/kotlin_v34_port/golden")
-			if (linuxFallback.isDirectory) return linuxFallback
-			return File("e:/Development/SlimeVR/Inverse Kinematic Heading Recovery/to_delete/kotlin_v34_port/golden")
+			return File("golden_v41")
 		}
 
 		fun open(caseId: String): CalibV34GoldenCase = CalibV34GoldenCase(File(GOLDEN_ROOT, caseId))

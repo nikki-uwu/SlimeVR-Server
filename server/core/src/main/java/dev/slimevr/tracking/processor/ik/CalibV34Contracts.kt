@@ -282,6 +282,15 @@ internal class CalibV34PrecondResult(
 	val nativeHzMedian: Double,
 	val sensors: Array<CalibV34PrecondSensor?>,
 	val opticalTauBySlotS: DoubleArray = DoubleArray(CalibV34Contracts.NUM_OPT),
+	var openvrPipeShifted: Boolean = false,
+	var accelBiasAppliedYMps2: DoubleArray = DoubleArray(CalibV34Contracts.NUM_IMU),
+	var accelBiasReason: Array<String> = Array(CalibV34Contracts.NUM_IMU) { "missing_data" },
+	var accelBiasNQuiet: IntArray = IntArray(CalibV34Contracts.NUM_IMU),
+	var accelBiasNInliersY: IntArray = IntArray(CalibV34Contracts.NUM_IMU),
+	var ctrlFaultKeepL: BooleanArray? = null,
+	var ctrlFaultKeepR: BooleanArray? = null,
+	var ctrlFaultFlaggedCountL: Int = 0,
+	var ctrlFaultFlaggedCountR: Int = 0,
 ) {
 	fun tGridS(i: Int): Double = i * CalibV34Contracts.DT_GRID
 
@@ -303,6 +312,8 @@ internal class CalibV34PrecondResult(
 			sensors[i]?.release()
 			sensors[i] = null
 		}
+		ctrlFaultKeepL = null
+		ctrlFaultKeepR = null
 	}
 }
 
@@ -406,6 +417,43 @@ internal class CalibV34RegimesResult(
 	val headTurnFrames: Int = 0,
 	val walkFwdSamples: Int = 0,
 	val peakTiltDeg: DoubleArray = DoubleArray(CalibV34Contracts.NUM_IMU),
+	val standAnchorCleanIdx: Int = standAnchorIdx,
+	val hmdYawStandCleanRad: Double = hmdYawStandRad,
+	val yStandCleanM: Double = yStandM,
+	val standMaskClean: BooleanArray? = null,
+	val footContactLW: FloatArray? = null,
+	val footContactRW: FloatArray? = null,
+	val ankleStillLW: FloatArray? = null,
+	val ankleStillRW: FloatArray? = null,
+	val supportWithMotionLW: FloatArray? = null,
+	val supportWithMotionRW: FloatArray? = null,
+	val stancePostureW: FloatArray? = null,
+	val supportLW: FloatArray? = null,
+	val supportRW: FloatArray? = null,
+	val pivotFixedLW: FloatArray? = null,
+	val pivotFixedRW: FloatArray? = null,
+	val rollingLW: FloatArray? = null,
+	val rollingRW: FloatArray? = null,
+	val shankStillLW: FloatArray? = null,
+	val shankStillRW: FloatArray? = null,
+	val swingLW: FloatArray? = null,
+	val swingRW: FloatArray? = null,
+	val walkMotionW: FloatArray? = null,
+	val nonSeatedCleanW: FloatArray? = null,
+	val nonSeatedCleanLW: FloatArray? = null,
+	val nonSeatedCleanRW: FloatArray? = null,
+	val bodyStillCleanW: FloatArray? = null,
+	val quietStandCleanW: FloatArray? = null,
+	val bendExcCleanW: FloatArray? = null,
+	val chestSagGuardCleanW: FloatArray? = null,
+	val walkMotionValid: BooleanArray? = null,
+	val pivotValidL: BooleanArray? = null,
+	val pivotValidR: BooleanArray? = null,
+	val nonSeatedLW: FloatArray? = null,
+	val nonSeatedRW: FloatArray? = null,
+	val chestSagGuardW: FloatArray? = null,
+	val lyingOnlyClip: Boolean = false,
+	val anchorScoreTs: FloatArray? = null,
 )
 
 /** Stage R6 per-subsystem DenseWeight pose-space balancing output. */
@@ -477,6 +525,69 @@ internal class CalibV34P8Result(
 	val n50Hz: Int,
 )
 
+/** Stage R8 Pass-1 10 Hz knee hinge offset result per side (`knee_solver.py`). */
+internal class CalibV34KneeSide(
+	val available: Boolean,
+	val uThBoard: DoubleArray,
+	val uAnBoard: DoubleArray,
+	val dphiRad: Double,
+	val nUsed: Int,
+	val rmsMps2: Double,
+)
+
+/** Combined left/right knee hinge offset result (`knee_solver.py`). */
+internal class CalibV34KneeResult(
+	val left: CalibV34KneeSide,
+	val right: CalibV34KneeSide,
+)
+
+/** Lower-body stages 0-5 lock state and solved parameters handed to R8 and R12. */
+internal class CalibV34LowerBodyLocks(
+	val available: Boolean = false,
+	val mountLocked: Boolean = false,
+	val hipsWidthLocked: Boolean = false,
+	val upperLegLocked: Boolean = false,
+	val lowerLegLocked: Boolean = false,
+	val stage0L: Boolean = false,
+	val stage0R: Boolean = false,
+	val stage1L: Boolean = false,
+	val stage1R: Boolean = false,
+	val stage2L: Boolean = false,
+	val stage2R: Boolean = false,
+	val stage3: Boolean = false,
+	val stage4: Boolean = false,
+	val stage5: Boolean = false,
+	val lockedSlots: IntArray = IntArray(0),
+	val lockedYawSlots: IntArray = IntArray(0),
+	val lockedEdges: List<Pair<Int, Int>> = emptyList(),
+	val hipsWidthM: Double = Double.NaN,
+	val upperLegM: Double = Double.NaN,
+	val lowerLegRotM: Double = Double.NaN,
+	val uMidPelvM: DoubleArray? = null,
+	val uMidBoardM: DoubleArray? = null,
+	val mHip: DoubleArray? = null,
+	val dphiRelRad: DoubleArray? = null,
+	val uEdgesBoard: Map<Pair<Int, Int>, Pair<DoubleArray, DoubleArray>> = emptyMap(),
+	val obsReasons: Map<String, String> = emptyMap(),
+	val turnThrDps: Double = Double.NaN,
+)
+
+/** Post-R11 floor sensitivity and leave-one-out bout check result (`floor_sensitivity.py`). */
+internal class CalibV34FloorSensitivity(
+	val checked: Boolean = false,
+	val rawYFloorCm: Double = Double.NaN,
+	val sigmaFloorCm: Double = Double.NaN,
+	val drSpreadCm: Double = Double.NaN,
+	val looMaxAbsFloorCm: Double = Double.NaN,
+	val looTriggered: Boolean = false,
+	val uncertainTriggered: Boolean = false,
+	val floorStatus: String = "",
+	val floorHeightWarning: Boolean = false,
+	val suggestedFloorOffsetM: Double? = null,
+	val part2Checked: Boolean = false,
+	val part3Checked: Boolean = false,
+)
+
 /** Compact per-channel residual series exported by R8 for R10 bout scoring & SVF yaw-slip. */
 internal class CalibV34ChannelResidual(
 	val name: String,
@@ -485,6 +596,8 @@ internal class CalibV34ChannelResidual(
 	val timeIdx: IntArray, // grid indices into 100 Hz grid
 	val res: FloatArray, // nSamples * dim
 	val weight: FloatArray, // nSamples
+	val driveMps2: FloatArray? = null, // length nSamples, non-null on SVF_* channels
+	val sigma: FloatArray? = null, // optional per-sample sigma
 )
 
 /** R8 body Hessian & index map exported to R12 for decoupled Fisher observability. */
@@ -503,6 +616,8 @@ internal class CalibV34BodyHessian(
 	val bonesStart: Int = -1,
 	val yFloorIdx: Int = -1,
 	val lockCalBones: Boolean = false,
+	val uHipLThCol: Int = -1,
+	val uHipRThCol: Int = -1,
 )
 
 /** Stage R8 decoupled body+legs NLLS solve output. */
@@ -543,6 +658,45 @@ internal class CalibV34BodyResult(
 	val footSlideOldCm: Double = 0.0,
 	val footSlideNewCm: Double = 0.0,
 	val chi2PerDof: Double = 1.0,
+	val r8HeadTauMode: String = "head_r8",
+	val r8HcTauS: Double = 0.0,
+	val r8R1TauS: Double = 0.0,
+	val kneeResult: CalibV34KneeResult? = null,
+	val lowerBodyLocks: CalibV34LowerBodyLocks? = null,
+	val deep25pSoleYCm: Double = Double.NaN,
+	var floorSensitivity: CalibV34FloorSensitivity? = null,
+	val suggestedFloorOffsetM: Double? = null,
+	val floorHeightWarning: Boolean = false,
+	val lyingOnlyClip: Boolean = false,
+	val imuYBiasMps2: DoubleArray = DoubleArray(CalibV34Contracts.NUM_IMU),
+)
+
+/** Shoulder inertia bilateral width observation (`shoulder_inertia.py`). */
+internal class CalibV34ShoulderWidthObs(
+	val widthM: Double,
+	val sigmaM: Double,
+	val snr: Double,
+	val nBlocks: Int,
+	val source: String,
+)
+
+/** Shoulder inertia per-side upper-arm length observation (`shoulder_inertia.py`). */
+internal class CalibV34ShoulderLuaObs(
+	val lUaM: Double,
+	val lUaStdM: Double,
+	val lUaRawStdM: Double,
+	val lAxialM: Double,
+)
+
+/** Shoulder inertia observation summary handed from `shoulder_inertia.py` port to R9. */
+internal class CalibV34ShoulderEvidence(
+	val available: Boolean = false,
+	val bilateralWidth: CalibV34ShoulderWidthObs? = null,
+	val lUaObsL: CalibV34ShoulderLuaObs? = null,
+	val lUaObsR: CalibV34ShoulderLuaObs? = null,
+	val scurveObsValid: Boolean = false,
+	val scurveParams: DoubleArray? = null,
+	val scurveCovFlat: DoubleArray? = null,
 )
 
 /** Stage R9 single-arm solve output (`side`: 0=L, 1=R). */
@@ -584,12 +738,21 @@ internal class CalibV34ArmSingleResult(
 	val bentElbowOk: Boolean = false,
 	val nCleanGeom: Int = 0,
 	val armRmsM: Double = Double.NaN,
+	val shouldersWidthSource: String = "",
+	val shouldersWidthStatus: String = "",
+	val c1cCalmHangUsed: Boolean = false,
+	val ctrlFaultFlagged: Int = 0,
+	val r9ChestYawInfo: Double = 0.0,
+	val rStandUa: DoubleArray? = null,
 )
 
 /** Stage R9 decoupled L/R arms output. */
 internal class CalibV34ArmsResult(
 	val left: CalibV34ArmSingleResult,
 	val right: CalibV34ArmSingleResult,
+	val shoulderEvidence: CalibV34ShoulderEvidence? = null,
+	val shouldersWidthSource: String = "",
+	val shouldersWidthStatus: String = "",
 ) {
 	fun bySide(side: Int): CalibV34ArmSingleResult = if (side == 0) left else right
 }
@@ -602,6 +765,8 @@ internal data class CalibV34SlipEvent(
 	val stepDeg: Double,
 	val snrOrGlr: Double,
 	val maskSide: String, // "pre" or "post"
+	val maskKeys: Array<String> = emptyArray(),
+	val endTimeS: Double = Double.NaN,
 )
 
 /** Stage R10 bad-segment & physical slip rejection output. */
@@ -614,6 +779,11 @@ internal class CalibV34RejectResult(
 	val resolvedR9: Boolean,
 	val r8Out: CalibV34BodyResult,
 	val r9Out: CalibV34ArmsResult,
+	val gpcbBursts: List<CalibV34SlipEvent> = emptyList(),
+	val magSteps: List<CalibV34SlipEvent> = emptyList(),
+	val verticalHmdWarps: List<CalibV34SlipEvent> = emptyList(),
+	val attachmentStaleAtEnd: BooleanArray = BooleanArray(CalibV34Contracts.NUM_IMU),
+	val slipWarnings: List<String> = emptyList(),
 )
 
 /** Stage R11 180-deg flip basin check & escape output. */
@@ -666,6 +836,14 @@ internal class CalibV34ObsResult(
 	val eyeHeightGamma: Double = 0.0,
 	val yFloorSigmaM: Double = 0.0,
 	val zFloor: Double = 0.0,
+	val lockedLowerBodyEdges: Set<String> = emptySet(),
+	val hipSocketYawInfo: Double = 0.0,
+	val r9ChestYawInfoTotal: Double = 0.0,
+	val attachmentStaleAtEnd: BooleanArray = BooleanArray(CalibV34Contracts.NUM_IMU),
+	val slipWarnings: List<String> = emptyList(),
+	val floorSensitivity: CalibV34FloorSensitivity? = null,
+	val deep25pSoleYCm: Double = Double.NaN,
+	val strapStatusByEdge: Map<String, String> = emptyMap(),
 )
 
 /** End-to-end R1..R12 pipeline configuration. */
@@ -692,6 +870,14 @@ internal data class CalibV34Config(
 	val priorPolarityQuarantinedMask: Int = 0,
 	val handOffsetY: Double = 0.035,
 	val handOffsetZ: Double = 0.13,
+	val headOpticalLeadMode: String = "head_r8",
+	val useShoulderInertia: Boolean = true,
+	val c1bExcludeCtrlGlides: Boolean = true,
+	val c1cCalmHangRStandUa: Boolean = true,
+	val c1cSharedYaw: Boolean = true,
+	val enableLowerBodySolver: Boolean = true,
+	val enableVerticalAccelBias: Boolean = true,
+	val enableFloorSensitivity: Boolean = true,
 )
 
 /** End-to-end R1..R12 pipeline output. */

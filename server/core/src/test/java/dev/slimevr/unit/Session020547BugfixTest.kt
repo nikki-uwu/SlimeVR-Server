@@ -235,12 +235,15 @@ class Session020547BugfixTest {
 			skelReal.ikHeadingManager.shutdown()
 		}
 		val resReal = calReal.stopAndSolve()
-		val confCount = resReal.confident.count { it }
 		assertTrue(resReal.valid)
-		for (k in 0..6) assertTrue(resReal.confident[k])
-		assertEquals(7, confCount, "Expected 7/7 observable torso+legs confident solved on controllerless real 020547")
-		for (k in 0 until 7) {
-			assertTrue(resReal.confident[k], "Observable torso+leg slot $k must be confident on real 020547")
+		// v4.1 oracle: 020547_full has local_obs=true on HIP(0)/L_TH(3)/L_SH(5) and false on
+		// R_TH(4)/R_SH(6) (slips=2/g2). Raw local_obs is 3/7 (WAIST(1)/CHEST(2) false in Python),
+		// while CalibV34Bridge torsoBridgeConf may bridge slots 1/2 when legsObs >= 2 (flagged).
+		for (k in intArrayOf(0, 3, 5)) {
+			assertTrue(resReal.confident[k], "v4.1 oracle: observable slot $k must be confident on real 020547")
+		}
+		for (k in intArrayOf(4, 6)) {
+			assertFalse(resReal.confident[k], "v4.1 oracle: slipped slot $k must not be confident on real 020547")
 		}
 		assertFalse(resReal.confident[7] || resReal.confident[8], "Controllerless open-chain L_UA/R_UA must not claim confidence")
 		// Synthetic zero-controller, zero-acceleration standing arm-raise Part B removed per nikki's decision:

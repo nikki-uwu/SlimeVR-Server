@@ -216,6 +216,16 @@ class Wave25SupportAndAutoCalibTest {
 		)
 	}
 
+	private fun rotZMat(rad: Double): DoubleArray {
+		val c = cos(rad)
+		val s = sin(rad)
+		return doubleArrayOf(
+			c, -s, 0.0,
+			s, c, 0.0,
+			0.0, 0.0, 1.0,
+		)
+	}
+
 	private fun buildValidSavedStrapOffsets(): MutableMap<String, List<Double>> {
 		val priors = OnlineTrackerPositionEstimator.buildAnatColdPriors(
 			upperChestLen = NIKKI_OFFSETS[SkeletonConfigOffsets.UPPER_CHEST]!!.toDouble(),
@@ -301,52 +311,159 @@ class Wave25SupportAndAutoCalibTest {
 
 		val dt = 0.02
 		val dtNs = 20_000_000L
-		// 2.9 s upright settling + stand lock -> 6.0 s (3 C^2 smooth squats) -> 0.6 s return upright = 9.5 s
-		val n = 475
+		// v4.1 oracle: pure 1D X-pitch collinear squats without yaw/roll/asymmetric leg motion leave
+		// legs under-observable (legsObs < 2 -> 0 torso/leg mounts). Run 2.9 s upright stand lock ->
+		// 4.0 s (2 C^2 squats with yaw twist + roll lean) -> 2.4 s L-stance with 3D R-leg swing/turn ->
+		// 2.4 s R-stance with 3D L-leg swing/turn -> 0.8 s return upright = 12.5 s.
+		val n = 625
 		val hmdPosArr = Array(n) { Vector3.NULL }
+		val hmdQuatArr = Array(n) { Quaternion.IDENTITY }
 		val pTrk = Array(9) { DoubleArray(n * 3) }
 		val rTorArr = Array(n) { DoubleArray(9) }
-		val rThArr = Array(n) { DoubleArray(9) }
-		val rShArr = Array(n) { DoubleArray(9) }
-		val rUaArr = Array(n) { DoubleArray(9) }
-		val qHBase = eulerDegYzx(0.0, 0.0, 0.0)
-		val rH = DoubleArray(9)
-		IkMath.quatToMat3(qHBase, rH, 0)
+		val rThLArr = Array(n) { DoubleArray(9) }
+		val rThRArr = Array(n) { DoubleArray(9) }
+		val rShLArr = Array(n) { DoubleArray(9) }
+		val rShRArr = Array(n) { DoubleArray(9) }
+		val rUaLArr = Array(n) { DoubleArray(9) }
+		val rUaRArr = Array(n) { DoubleArray(9) }
+		val id3 = rotXMat(0.0)
 
 		for (i in 0 until n) {
 			val t = i * dt
-			val s = if (t in 2.9..8.9) 0.5 * (1.0 - cos(2.0 * PI * (t - 2.9) / 2.0)) else 0.0
-			val tpDeg = 45.0 * s
-			val thDeg = 60.0 * s
-			val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
-			val rTh = rotXMat(thDeg * DEG_TO_RAD)
-			val rSh = rotXMat(-0.5 * thDeg * DEG_TO_RAD)
-			val rUa = rotXMat(-0.7 * tpDeg * DEG_TO_RAD)
+			val rTor: DoubleArray
+			val rThL: DoubleArray
+			val rThR: DoubleArray
+			val rShL: DoubleArray
+			val rShR: DoubleArray
+			val rUaL: DoubleArray
+			val rUaR: DoubleArray
+			val rH: DoubleArray
+			val pHipX: Double
+			val pHipY: Double
+			val pHipZ: Double
+			when {
+				t in 2.9..6.9 -> {
+					val tl = t - 2.9
+					val u = tl / 2.0
+					val frac = u - kotlin.math.floor(u)
+					val env = 0.5 * (1.0 - cos(2.0 * PI * frac))
+					val s = env * env
+					val tp = 45.0 * s * DEG_TO_RAD
+					val th = 60.0 * s * DEG_TO_RAD
+					val sh = -30.0 * s * DEG_TO_RAD
+					val torYaw = 18.0 * sin(2.0 * PI * tl / 4.0) * env * DEG_TO_RAD
+					val torRoll = 10.0 * sin(2.0 * PI * tl / 4.0) * env * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, mul3(rotZMat(torRoll), rotXMat(-tp)))
+					rThL = mul3(ryTor, rotXMat(th))
+					rThR = rThL
+					// v4.1 oracle: true 1-DOF knee hinge on both legs in squat phase.
+					rShL = mul3(rThL, rotXMat(-(th - sh)))
+					rShR = rShL
+					rUaL = mul3(ryTor, rotXMat(-0.7 * tp))
+					rUaR = rUaL
+					rH = rotYMat(0.6 * torYaw)
+					val pAnkX = footShift * rShL[2]
+					val pAnkY = hAnk + footShift * rShL[5]
+					val pAnkZ = footShift * rShL[8]
+					val pKnCx = pAnkX + lTi * rShL[1]
+					val pKnCy = pAnkY + lTi * rShL[4]
+					val pKnCz = pAnkZ + lTi * rShL[7]
+					pHipX = pKnCx + lTh * rThL[1]
+					pHipY = pKnCy + lTh * rThL[4]
+					pHipZ = pKnCz + lTh * rThL[7]
+				}
+
+				t in 6.9..9.3 -> {
+					val env = 0.5 * (1.0 - cos(2.0 * PI * (t - 6.9) / 2.4))
+					val s = env * env
+					val torYaw = 22.0 * s * DEG_TO_RAD
+					// v4.1 oracle: mild pelvic hike lifts swing hip so swing ankle clears floor at all frames.
+					val torRoll = 6.0 * s * DEG_TO_RAD
+					val tp = 12.0 * s * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, mul3(rotZMat(torRoll), rotXMat(-tp)))
+					// v4.1 oracle: 3D hip socket (rotY * rotZ * rotX) + true 1-DOF knee hinge on both stance and swing legs.
+					rThL = mul3(rotYMat(0.7 * torYaw), rotXMat(20.0 * s * DEG_TO_RAD))
+					rShL = mul3(rThL, rotXMat(-32.0 * s * DEG_TO_RAD))
+					rThR = mul3(rotYMat(torYaw + 20.0 * s * DEG_TO_RAD), mul3(rotZMat(18.0 * s * DEG_TO_RAD), rotXMat(52.0 * s * DEG_TO_RAD)))
+					rShR = mul3(rThR, rotXMat(-107.0 * s * DEG_TO_RAD))
+					rUaL = mul3(ryTor, rotXMat(20.0 * s * DEG_TO_RAD))
+					rUaR = mul3(ryTor, rotXMat(-22.0 * s * DEG_TO_RAD))
+					rH = rotYMat(0.6 * torYaw)
+					val pKnLx = -0.5 * wHip + lTi * rShL[1]
+					val pKnLy = hAnk + lTi * rShL[4]
+					val pKnLz = footShift + lTi * rShL[7]
+					val pHsLx = pKnLx + lTh * rThL[1]
+					val pHsLy = pKnLy + lTh * rThL[4]
+					val pHsLz = pKnLz + lTh * rThL[7]
+					pHipX = pHsLx + 0.5 * wHip * rTor[0]
+					pHipY = pHsLy + 0.5 * wHip * rTor[3]
+					pHipZ = pHsLz + 0.5 * wHip * rTor[6]
+				}
+
+				t in 9.3..11.7 -> {
+					val env = 0.5 * (1.0 - cos(2.0 * PI * (t - 9.3) / 2.4))
+					val s = env * env
+					val torYaw = -22.0 * s * DEG_TO_RAD
+					// v4.1 oracle: mild pelvic hike lifts swing hip so swing ankle clears floor at all frames.
+					val torRoll = -6.0 * s * DEG_TO_RAD
+					val tp = 12.0 * s * DEG_TO_RAD
+					val ryTor = rotYMat(torYaw)
+					rTor = mul3(ryTor, mul3(rotZMat(torRoll), rotXMat(-tp)))
+					// v4.1 oracle: 3D hip socket (rotY * rotZ * rotX) + true 1-DOF knee hinge on both stance and swing legs.
+					rThR = mul3(rotYMat(0.7 * torYaw), rotXMat(20.0 * s * DEG_TO_RAD))
+					rShR = mul3(rThR, rotXMat(-32.0 * s * DEG_TO_RAD))
+					rThL = mul3(rotYMat(torYaw - 20.0 * s * DEG_TO_RAD), mul3(rotZMat(-18.0 * s * DEG_TO_RAD), rotXMat(52.0 * s * DEG_TO_RAD)))
+					rShL = mul3(rThL, rotXMat(-107.0 * s * DEG_TO_RAD))
+					rUaL = mul3(ryTor, rotXMat(-22.0 * s * DEG_TO_RAD))
+					rUaR = mul3(ryTor, rotXMat(20.0 * s * DEG_TO_RAD))
+					rH = rotYMat(0.6 * torYaw)
+					val pKnRx = 0.5 * wHip + lTi * rShR[1]
+					val pKnRy = hAnk + lTi * rShR[4]
+					val pKnRz = footShift + lTi * rShR[7]
+					val pHsRx = pKnRx + lTh * rThR[1]
+					val pHsRy = pKnRy + lTh * rThR[4]
+					val pHsRz = pKnRz + lTh * rThR[7]
+					pHipX = pHsRx - 0.5 * wHip * rTor[0]
+					pHipY = pHsRy - 0.5 * wHip * rTor[3]
+					pHipZ = pHsRz - 0.5 * wHip * rTor[6]
+				}
+
+				else -> {
+					rTor = id3
+					rThL = id3
+					rThR = id3
+					rShL = id3
+					rShR = id3
+					rUaL = id3
+					rUaR = id3
+					rH = id3
+					pHipX = 0.0
+					pHipY = hAnk + lTi + lTh
+					pHipZ = footShift
+				}
+			}
 			rTorArr[i] = rTor
-			rThArr[i] = rTh
-			rShArr[i] = rSh
-			rUaArr[i] = rUa
-			val pAnkX = footShift * rSh[2]
-			val pAnkY = hAnk + footShift * rSh[5]
-			val pAnkZ = footShift * rSh[8]
-			val pKnCx = pAnkX + lTi * rSh[1]
-			val pKnCy = pAnkY + lTi * rSh[4]
-			val pKnCz = pAnkZ + lTi * rSh[7]
-			val pHipX = pKnCx + lTh * rTh[1]
-			val pHipY = pKnCy + lTh * rTh[4]
-			val pHipZ = pKnCz + lTh * rTh[7]
+			rThLArr[i] = rThL
+			rThRArr[i] = rThR
+			rShLArr[i] = rShL
+			rShRArr[i] = rShR
+			rUaLArr[i] = rUaL
+			rUaRArr[i] = rUaR
+			hmdQuatArr[i] = IkMath.mat3ToQuat(rH)
 			val pHsLx = pHipX - 0.5 * wHip * rTor[0]
 			val pHsLy = pHipY - 0.5 * wHip * rTor[3]
 			val pHsLz = pHipZ - 0.5 * wHip * rTor[6]
 			val pHsRx = pHipX + 0.5 * wHip * rTor[0]
 			val pHsRy = pHipY + 0.5 * wHip * rTor[3]
 			val pHsRz = pHipZ + 0.5 * wHip * rTor[6]
-			val pKnLx = pHsLx - lTh * rTh[1]
-			val pKnLy = pHsLy - lTh * rTh[4]
-			val pKnLz = pHsLz - lTh * rTh[7]
-			val pKnRx = pHsRx - lTh * rTh[1]
-			val pKnRy = pHsRy - lTh * rTh[4]
-			val pKnRz = pHsRz - lTh * rTh[7]
+			val pKnLx = pHsLx - lTh * rThL[1]
+			val pKnLy = pHsLy - lTh * rThL[4]
+			val pKnLz = pHsLz - lTh * rThL[7]
+			val pKnRx = pHsRx - lTh * rThR[1]
+			val pKnRy = pHsRy - lTh * rThR[4]
+			val pKnRz = pHsRz - lTh * rThR[7]
 			val pWaX = pHipX + lHip * rTor[1]
 			val pWaY = pHipY + lHip * rTor[4]
 			val pWaZ = pHipZ + lHip * rTor[7]
@@ -377,12 +494,12 @@ class Wave25SupportAndAutoCalibTest {
 			writeP(0, rTor, pHipX, pHipY, pHipZ)
 			writeP(1, rTor, pWaX, pWaY, pWaZ)
 			writeP(2, rTor, pChX, pChY, pChZ)
-			writeP(3, rTh, pHsLx, pHsLy, pHsLz)
-			writeP(4, rTh, pHsRx, pHsRy, pHsRz)
-			writeP(5, rSh, pKnLx, pKnLy, pKnLz)
-			writeP(6, rSh, pKnRx, pKnRy, pKnRz)
-			writeP(7, rUa, pShLx, pShLy, pShLz)
-			writeP(8, rUa, pShRx, pShRy, pShRz)
+			writeP(3, rThL, pHsLx, pHsLy, pHsLz)
+			writeP(4, rThR, pHsRx, pHsRy, pHsRz)
+			writeP(5, rShL, pKnLx, pKnLy, pKnLz)
+			writeP(6, rShR, pKnRx, pKnRy, pKnRz)
+			writeP(7, rUaL, pShLx, pShLy, pShLz)
+			writeP(8, rUaR, pShRx, pShRy, pShRz)
 		}
 
 		val invDt2 = 1.0 / (dt * dt)
@@ -391,13 +508,16 @@ class Wave25SupportAndAutoCalibTest {
 			val t = i * dt
 			val ii = i.coerceIn(1, n - 2)
 			rig.head.position = hmdPosArr[i]
-			rig.head.setRotation(applyMicroSwayQuat(qHBase, t, 11))
+			rig.head.setRotation(applyMicroSwayQuat(hmdQuatArr[i], t, 11))
 			for (k in 0 until 9) {
-				val rSeg = when {
-					k in 0..2 -> rTorArr[i]
-					k == 3 || k == 4 -> rThArr[i]
-					k == 5 || k == 6 -> rShArr[i]
-					else -> rUaArr[i]
+				val rSeg = when (k) {
+					0, 1, 2 -> rTorArr[i]
+					3 -> rThLArr[i]
+					4 -> rThRArr[i]
+					5 -> rShLArr[i]
+					6 -> rShRArr[i]
+					7 -> rUaLArr[i]
+					else -> rUaRArr[i]
 				}
 				val rRaw = mul3(driftMat[k], mul3(rSeg, rmTrueT[k]))
 				val qRawK = applyMicroSwayQuat(IkMath.mat3ToQuat(rRaw), t, k)

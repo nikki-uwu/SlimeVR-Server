@@ -21,12 +21,14 @@ import java.util.Arrays
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
+import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
@@ -46,6 +48,7 @@ internal object CalibV34Precond {
 
 	const val MAX_AGE_MS: Double = 50.0
 	const val MAX_BRIDGE_S: Double = 0.15
+	const val MAX_REPAIR_S: Double = 0.35
 	const val FREEZE_MIN_S: Double = 0.15
 	const val MIN_DT_S: Double = 5e-4
 	const val QUAT_NORM_TOL: Double = 0.05
@@ -58,6 +61,10 @@ internal object CalibV34Precond {
 	const val OPT_JUMP_OM_HEAD_DPS: Double = 550.0
 	const val OPT_JUMP_V_HAND: Double = 10.0
 	const val OPT_JUMP_OM_HAND_DPS: Double = 2000.0
+	const val ACCEL_BIAS_DA_THRESH_MPS2: Double = 0.12
+	const val ACCEL_BIAS_OMEGA_THRESH_DPS: Double = 5.0
+	const val ACCEL_BIAS_MIN_INLIERS_Y: Int = 150
+	const val ACCEL_BIAS_MAX_ABS_Y_MPS2: Double = 0.50
 
 	private const val TILE_OUT_SAMPLES: Int = 400
 	private const val FTZ_EPS: Double = 1e-20
@@ -247,6 +254,7 @@ internal object CalibV34Precond {
 		val isHand = raw.sensorIdx == S_L_CTRL || raw.sensorIdx == S_R_CTRL
 		val hyg = detectRawValidMask(raw, isHead = isHead)
 		if (hyg.validRawCount == 0) return null
+		val clockLoss = computeClockLoss(raw)
 		val skipHandRot = raw.isOptical && isHand && (!raw.hasRotation || hyg.dropHandRot)
 
 		val rqQx: FloatArray
@@ -272,6 +280,8 @@ internal object CalibV34Precond {
 				hyg.valid,
 				hyg.artifactBad,
 				sw,
+				isPosition = true,
+				clockLoss = clockLoss,
 			)
 			vx = rv.out[0]
 			vy = rv.out[1]
@@ -289,6 +299,7 @@ internal object CalibV34Precond {
 				hyg.valid,
 				hyg.artifactBad,
 				sw,
+				clockLoss = clockLoss,
 			)
 			rqQx = rq.qx
 			rqQy = rq.qy
@@ -304,6 +315,8 @@ internal object CalibV34Precond {
 					hyg.valid,
 					hyg.artifactBad,
 					sw,
+					isPosition = true,
+					clockLoss = clockLoss,
 				)
 				vx = rv.out[0]
 				vy = rv.out[1]
@@ -322,6 +335,8 @@ internal object CalibV34Precond {
 						hyg.valid,
 						hyg.artifactBad,
 						sw,
+						isPosition = false,
+						clockLoss = clockLoss,
 					)
 					vx = rv.out[0]
 					vy = rv.out[1]
@@ -374,6 +389,7 @@ internal object CalibV34Precond {
 		azCorr: FloatArray,
 		validMask: BooleanArray,
 		artifactBad: BooleanArray,
+		clockLoss: BooleanArray,
 	) {
 		val nGrid = sensor.nGrid
 		val rv = precondResampleVec3100Hz(
@@ -384,6 +400,8 @@ internal object CalibV34Precond {
 			nGrid,
 			validMask,
 			artifactBad,
+			isPosition = false,
+			clockLoss = clockLoss,
 		)
 		val bqf = sensor.bqFlags
 		val ckq = BooleanArray(nGrid)
@@ -410,6 +428,426 @@ internal object CalibV34Precond {
 		sensor.flags = mergeChannelFlags(ckq, bq, dq, rv.chunkOk, rv.bridged, rv.discarded)
 		if (sensor.omegaMagDps.size == nGrid) {
 			computeOmegaMagDpsFromQuat(sensor.qx, sensor.qy, sensor.qz, sensor.qw, sensor.flags, sensor.omegaMagDps)
+		}
+	}
+
+	/**
+	 * Estimate 100 Hz pose-free vertical (+Y) accel DC bias via differential gate + 1.5*IQR fence
+	 * and subtract [0, appliedY, 0] in-place on polarity-corrected precond streams (`pipeline_r1_r4.py`).
+	 * Horizontal X and Z components are never subtracted.
+	 */
+	internal fun estimateAndApplyVerticalAccelBias(
+		precond: CalibV34PrecondResult,
+		polarity: CalibV34PolarityResult,
+		daThresh: Double = ACCEL_BIAS_DA_THRESH_MPS2,
+		omegaThresh: Double = ACCEL_BIAS_OMEGA_THRESH_DPS,
+		minInliersY: Int = ACCEL_BIAS_MIN_INLIERS_Y,
+		maxAbsY: Double = ACCEL_BIAS_MAX_ABS_Y_MPS2,
+	) {
+		val n = precond.nGrid
+		val numImu = CalibV34Contracts.NUM_IMU
+		for (imuSlot in 0 until numImu) {
+			precond.accelBiasAppliedYMps2[imuSlot] = 0.0
+			precond.accelBiasReason[imuSlot] = "missing_data"
+			precond.accelBiasNQuiet[imuSlot] = 0
+			precond.accelBiasNInliersY[imuSlot] = 0
+			val ps = precond.sensors[3 + imuSlot] ?: continue
+			if (!ps.present || ps.isOptical || !ps.hasAcceleration) continue
+			if (polarity.quarantined[imuSlot]) {
+				precond.accelBiasReason[imuSlot] = "r4_quarantined"
+				continue
+			}
+			if (n < 2 || ps.vy.size < n || ps.flags.size < n) continue
+
+			val ax = ps.vx
+			val ay = ps.vy
+			val az = ps.vz
+			val qx = ps.qx
+			val qy = ps.qy
+			val qz = ps.qz
+			val qw = ps.qw
+			val fl = ps.flags
+			val tickOk = BooleanArray(n)
+			for (i in 0 until n) {
+				val f = fl[i].toInt()
+				tickOk[i] = (f and FLAG_OBSERVED) != 0 &&
+					(f and FLAG_DERIV_OBS) != 0 &&
+					ax[i].isFinite() &&
+					ay[i].isFinite() &&
+					az[i].isFinite() &&
+					qx[i].isFinite() &&
+					qy[i].isFinite() &&
+					qz[i].isFinite() &&
+					qw[i].isFinite()
+			}
+
+			var nQuiet = 0
+			for (i in 0 until n - 1) {
+				if (!tickOk[i] || !tickOk[i + 1]) continue
+				val dx = ax[i + 1].toDouble() - ax[i].toDouble()
+				val dy = ay[i + 1].toDouble() - ay[i].toDouble()
+				val dz = az[i + 1].toDouble() - az[i].toDouble()
+				val da = sqrt(dx * dx + dy * dy + dz * dz)
+				val om = quatAngleDegAtan2(
+					qx[i].toDouble(),
+					qy[i].toDouble(),
+					qz[i].toDouble(),
+					qw[i].toDouble(),
+					qx[i + 1].toDouble(),
+					qy[i + 1].toDouble(),
+					qz[i + 1].toDouble(),
+					qw[i + 1].toDouble(),
+				) /
+					DT_GRID
+				if (da <= daThresh && om <= omegaThresh) nQuiet++
+			}
+			precond.accelBiasNQuiet[imuSlot] = nQuiet
+			if (nQuiet < minInliersY) {
+				precond.accelBiasReason[imuSlot] = "few_quiet"
+				continue
+			}
+
+			val quietY = FloatArray(nQuiet)
+			var w = 0
+			for (i in 0 until n - 1) {
+				if (!tickOk[i] || !tickOk[i + 1]) continue
+				val dx = ax[i + 1].toDouble() - ax[i].toDouble()
+				val dy = ay[i + 1].toDouble() - ay[i].toDouble()
+				val dz = az[i + 1].toDouble() - az[i].toDouble()
+				val da = sqrt(dx * dx + dy * dy + dz * dz)
+				val om = quatAngleDegAtan2(
+					qx[i].toDouble(),
+					qy[i].toDouble(),
+					qz[i].toDouble(),
+					qw[i].toDouble(),
+					qx[i + 1].toDouble(),
+					qy[i + 1].toDouble(),
+					qz[i + 1].toDouble(),
+					qw[i + 1].toDouble(),
+				) /
+					DT_GRID
+				if (da <= daThresh && om <= omegaThresh) {
+					quietY[w++] = ay[i + 1]
+				}
+			}
+			Arrays.sort(quietY, 0, w)
+			val q1 = percentileSortedFloat(quietY, w, 25.0)
+			val q3 = percentileSortedFloat(quietY, w, 75.0)
+			val iqr = q3 - q1
+			val lo = q1 - 1.5 * iqr
+			val hi = q3 + 1.5 * iqr
+			var sumInl = 0.0
+			var nInl = 0
+			for (k in 0 until w) {
+				val v = quietY[k].toDouble()
+				if (v in lo..hi) {
+					sumInl += v
+					nInl++
+				}
+			}
+			precond.accelBiasNInliersY[imuSlot] = nInl
+			if (nInl < minInliersY) {
+				precond.accelBiasReason[imuSlot] = "few_inliers_y"
+				continue
+			}
+			val bY = sumInl / nInl.toDouble()
+			if (!bY.isFinite() || abs(bY) > maxAbsY) {
+				precond.accelBiasReason[imuSlot] = "abs_y_exceeds_limit"
+				continue
+			}
+			precond.accelBiasAppliedYMps2[imuSlot] = bY
+			precond.accelBiasReason[imuSlot] = "ok"
+			for (i in 0 until n) {
+				if ((fl[i].toInt() and FLAG_CHUNK_OK) != 0 && ay[i].isFinite()) {
+					ay[i] = (ay[i].toDouble() - bY).toFloat()
+				}
+			}
+		}
+	}
+
+	private fun percentileSortedFloat(sorted: FloatArray, count: Int, pct: Double): Double {
+		if (count <= 0) return 0.0
+		if (count == 1) return sorted[0].toDouble()
+		val pos = (pct / 100.0) * (count - 1).toDouble()
+		val lo = floor(pos).toInt().coerceIn(0, count - 1)
+		val hi = min(count - 1, lo + 1)
+		val frac = pos - lo.toDouble()
+		return sorted[lo].toDouble() + frac * (sorted[hi].toDouble() - sorted[lo].toDouble())
+	}
+
+	/**
+	 * Precompute controller 3DoF/glide-back tracking loss as a boolean hygiene mask
+	 * (`pipeline_r1_r4._detect_ctrl_glide_mask_r4`). Returns Pair(keep, nFlagged) where
+	 * `true` = clean, `false` = glide fault. Native lin_vel_mps never enters solver kinematics.
+	 */
+	internal fun detectCtrlGlideMaskR4(
+		precond: CalibV34PrecondResult,
+		sensorIdx: Int,
+		raw: CalibV34RawSingleSensor,
+		dvThreshMps: Double = 0.35,
+		ratioThresh: Double = 1.5,
+		minDispM: Double = 0.06,
+		reacqWindowS: Double = 2.0,
+		padS: Double = 0.35,
+	): Pair<BooleanArray, Int> {
+		val n = precond.nGrid
+		val keep = BooleanArray(n) { true }
+		val lvxRaw = raw.linVelX ?: return Pair(keep, 0)
+		val lvyRaw = raw.linVelY ?: return Pair(keep, 0)
+		val lvzRaw = raw.linVelZ ?: return Pair(keep, 0)
+		val tsRaw = raw.tSampleS
+		val upd = raw.updated
+		val geom = precond.sensors[sensorIdx] ?: return Pair(keep, 0)
+		if (n < 2 || geom.vx.size < n || geom.flags.size < n) return Pair(keep, 0)
+
+		var nUpd = 0
+		for (i in 0 until raw.nRaw) {
+			if (upd[i] && tsRaw[i].isFinite() && lvxRaw[i].isFinite() && lvyRaw[i].isFinite() && lvzRaw[i].isFinite()) {
+				nUpd++
+			}
+		}
+		if (nUpd < 20) return Pair(keep, 0)
+
+		val tIdx = IntArray(nUpd)
+		var w = 0
+		for (i in 0 until raw.nRaw) {
+			if (upd[i] && tsRaw[i].isFinite() && lvxRaw[i].isFinite() && lvyRaw[i].isFinite() && lvzRaw[i].isFinite()) {
+				tIdx[w++] = i
+			}
+		}
+		sortRawIdxByTime(tIdx, w, tsRaw)
+		var uCnt = 1
+		for (k in 1 until w) {
+			if (tsRaw[tIdx[k]] - tsRaw[tIdx[uCnt - 1]] > 1e-6) {
+				tIdx[uCnt++] = tIdx[k]
+			}
+		}
+		val tU = DoubleArray(uCnt)
+		val lvUx = FloatArray(uCnt)
+		val lvUy = FloatArray(uCnt)
+		val lvUz = FloatArray(uCnt)
+		for (k in 0 until uCnt) {
+			val r = tIdx[k]
+			tU[k] = tsRaw[r]
+			lvUx[k] = lvxRaw[r]
+			lvUy[k] = lvyRaw[r]
+			lvUz[k] = lvzRaw[r]
+		}
+
+		val win = max(5, round(0.11 / DT_GRID).toInt())
+		val lvSmX = interpAndBoxSmoothNearest(n, tU, lvUx, uCnt, win)
+		val lvSmY = interpAndBoxSmoothNearest(n, tU, lvUy, uCnt, win)
+		val lvSmZ = interpAndBoxSmoothNearest(n, tU, lvUz, uCnt, win)
+
+		val px = geom.vx
+		val py = geom.vy
+		val pz = geom.vz
+		val fl = geom.flags
+		val ck = BooleanArray(n) { i ->
+			(fl[i].toInt() and FLAG_CHUNK_OK) != 0 && px[i].isFinite() && py[i].isFinite() && pz[i].isFinite()
+		}
+		val half = max(2, round(0.05 / DT_GRID).toInt())
+		val inv2h = 1.0 / (2.0 * half * DT_GRID)
+		val dv = FloatArray(n)
+		val rawBad = BooleanArray(n)
+		val inReacq = BooleanArray(n)
+		if (reacqWindowS > 0.0 && n > 1) {
+			val reacqTicks = floor(reacqWindowS / DT_GRID + 1e-9).toInt()
+			for (i in 1 until n) {
+				if (!ck[i - 1] && ck[i] && i * DT_GRID > 0.5) {
+					val hi = min(n - 1, i + reacqTicks)
+					for (g in i..hi) inReacq[g] = true
+				}
+			}
+		}
+		val rawReacqBad = BooleanArray(n)
+		if (n > 2 * half) {
+			for (i in half until n - half) {
+				if (!(ck[i - half] && ck[i + half] && ck[i])) continue
+				val dpx = (px[i + half].toDouble() - px[i - half].toDouble()) * inv2h
+				val dpy = (py[i + half].toDouble() - py[i - half].toDouble()) * inv2h
+				val dpz = (pz[i + half].toDouble() - pz[i - half].toDouble()) * inv2h
+				val lx = lvSmX[i].toDouble()
+				val ly = lvSmY[i].toDouble()
+				val lz = lvSmZ[i].toDouble()
+				val ex = dpx - lx
+				val ey = dpy - ly
+				val ez = dpz - lz
+				val dvi = sqrt(ex * ex + ey * ey + ez * ez)
+				val dpn = sqrt(dpx * dpx + dpy * dpy + dpz * dpz)
+				val lvn = sqrt(lx * lx + ly * ly + lz * lz)
+				dv[i] = dvi.toFloat()
+				if (dvi > dvThreshMps && dpn > ratioThresh * lvn + 0.15) rawBad[i] = true
+				if (inReacq[i] && dvi > dvThreshMps) rawReacqBad[i] = true
+			}
+		}
+
+		val runOk = BooleanArray(n)
+		markRunsAboveMinDisp(rawBad, dv, DT_GRID, minDispM, runOk)
+		markRunsAboveMinDisp(rawReacqBad, dv, DT_GRID, minDispM, runOk)
+		var anyRun = false
+		for (v in runOk) {
+			if (v) {
+				anyRun = true
+				break
+			}
+		}
+		if (!anyRun) return Pair(keep, 0)
+		val padN = max(1, round(padS / DT_GRID).toInt())
+		var flagged = 0
+		for (i in 0 until n) {
+			val lo = max(0, i - padN)
+			val hi = min(n - 1, i + padN)
+			var bad = false
+			for (g in lo..hi) {
+				if (runOk[g]) {
+					bad = true
+					break
+				}
+			}
+			if (bad) {
+				keep[i] = false
+				flagged++
+			}
+		}
+		return Pair(keep, flagged)
+	}
+
+	/** Load L/R controller raw streams briefly to populate `ctrlFaultKeepL/R` on [precond]. */
+	internal fun populateCtrlGlideMasksR4(
+		precond: CalibV34PrecondResult,
+		source: CalibV34RawSensorSource,
+	) {
+		val n = precond.nGrid
+		val rawL = source.loadSensor(S_L_CTRL)
+		if (rawL != null) {
+			val (kl, fl) = detectCtrlGlideMaskR4(precond, S_L_CTRL, rawL)
+			precond.ctrlFaultKeepL = kl
+			precond.ctrlFaultFlaggedCountL = fl
+		} else {
+			precond.ctrlFaultKeepL = BooleanArray(n) { true }
+			precond.ctrlFaultFlaggedCountL = 0
+		}
+		val rawR = source.loadSensor(S_R_CTRL)
+		if (rawR != null) {
+			val (kr, fr) = detectCtrlGlideMaskR4(precond, S_R_CTRL, rawR)
+			precond.ctrlFaultKeepR = kr
+			precond.ctrlFaultFlaggedCountR = fr
+		} else {
+			precond.ctrlFaultKeepR = BooleanArray(n) { true }
+			precond.ctrlFaultFlaggedCountR = 0
+		}
+	}
+
+	private fun sortRawIdxByTime(idx: IntArray, count: Int, ts: DoubleArray) {
+		// In-place iterative quicksort on indices to avoid boxing Comparator allocations
+		if (count <= 1) return
+		val stackLo = IntArray(64)
+		val stackHi = IntArray(64)
+		var sp = 0
+		stackLo[sp] = 0
+		stackHi[sp] = count - 1
+		sp++
+		while (sp > 0) {
+			sp--
+			var lo = stackLo[sp]
+			var hi = stackHi[sp]
+			while (lo < hi) {
+				val pivot = ts[idx[(lo + hi) ushr 1]]
+				var i = lo
+				var j = hi
+				while (i <= j) {
+					while (ts[idx[i]] < pivot) i++
+					while (ts[idx[j]] > pivot) j--
+					if (i <= j) {
+						val tmp = idx[i]
+						idx[i] = idx[j]
+						idx[j] = tmp
+						i++
+						j--
+					}
+				}
+				if (j - lo < hi - i) {
+					if (i < hi) {
+						stackLo[sp] = i
+						stackHi[sp] = hi
+						sp++
+					}
+					hi = j
+				} else {
+					if (lo < j) {
+						stackLo[sp] = lo
+						stackHi[sp] = j
+						sp++
+					}
+					lo = i
+				}
+			}
+		}
+	}
+
+	private fun interpAndBoxSmoothNearest(
+		n: Int,
+		tU: DoubleArray,
+		vU: FloatArray,
+		uCnt: Int,
+		win: Int,
+	): FloatArray {
+		val g = FloatArray(n)
+		var k = 0
+		val tFirst = tU[0]
+		val tLast = tU[uCnt - 1]
+		for (i in 0 until n) {
+			val ti = i * DT_GRID
+			if (ti <= tFirst) {
+				g[i] = vU[0]
+			} else if (ti >= tLast) {
+				g[i] = vU[uCnt - 1]
+			} else {
+				while (k + 1 < uCnt - 1 && tU[k + 1] <= ti) k++
+				val dt = tU[k + 1] - tU[k]
+				val a = if (dt > 0.0) (ti - tU[k]) / dt else 0.0
+				g[i] = (vU[k].toDouble() + a * (vU[k + 1].toDouble() - vU[k].toDouble())).toFloat()
+			}
+		}
+		// Match scipy.ndimage.uniform_filter1d(size=win, mode="nearest")
+		val origin = -(win / 2)
+		val out = FloatArray(n)
+		val invW = 1.0 / win.toDouble()
+		for (i in 0 until n) {
+			var s = 0.0
+			for (off in 0 until win) {
+				val j = (i + origin + off).coerceIn(0, n - 1)
+				s += g[j].toDouble()
+			}
+			out[i] = (s * invW).toFloat()
+		}
+		return out
+	}
+
+	private fun markRunsAboveMinDisp(
+		mask: BooleanArray,
+		dv: FloatArray,
+		dtS: Double,
+		minDispM: Double,
+		out: BooleanArray,
+	) {
+		val n = mask.size
+		var i = 0
+		while (i < n) {
+			if (!mask[i]) {
+				i++
+				continue
+			}
+			val s = i
+			var sumDv = 0.0
+			while (i < n && mask[i]) {
+				sumDv += dv[i].toDouble()
+				i++
+			}
+			if (sumDv * dtS >= minDispM) {
+				for (g in s until i) out[g] = true
+			}
 		}
 	}
 
@@ -520,23 +958,14 @@ internal object CalibV34Precond {
 				cand[i] = baseOk[i] && !freeze[i] && raw.updated[i] && velOk
 			}
 		} else {
-			for (i in 0 until n) {
-				val samePrev = i > 0 &&
-					baseOk[i] &&
-					baseOk[i - 1] &&
-					!freeze[i] &&
-					!freeze[i - 1] &&
-					px[i] == px[i - 1] &&
-					py[i] == py[i - 1] &&
-					pz[i] == pz[i - 1] &&
-					sameQuatSignInvariant(qx[i], qy[i], qz[i], qw[i], qx[i - 1], qy[i - 1], qz[i - 1], qw[i - 1])
-				cand[i] = baseOk[i] && !freeze[i] && !samePrev
-			}
+			val eligible = BooleanArray(n) { baseOk[it] && !freeze[it] }
+			val fresh = dedupStrictTimeIndices(tS, eligible)
+			for (k in 0 until fresh.count) cand[fresh.idx[k]] = true
 		}
 
 		var jump = BooleanArray(n)
 		var dropHandRot = false
-		val ded = dedupStrictTimeOptical(tS, px, py, pz, qx, qy, qz, qw, cand, dedup = !isV2)
+		val ded = dedupStrictTimeIndices(tS, cand)
 		if (ded.count >= 2) {
 			val isHand = raw.sensorIdx == S_L_CTRL || raw.sensorIdx == S_R_CTRL
 			if (isHand) {
@@ -725,7 +1154,7 @@ internal object CalibV34Precond {
 					}
 				}
 			}
-			val dedA = dedupStrictTimeVec3(tSa, ax, ay, az, baseOk, dedup = true)
+			val dedA = dedupStrictTimeIndices(tSa, baseOk)
 			if (dedA.count >= 3) {
 				for (k in 1 until dedA.count - 1) {
 					val i0 = dedA.idx[k - 1]
@@ -850,55 +1279,64 @@ internal object CalibV34Precond {
 		return out
 	}
 
-	private fun dedupStrictTimeOptical(
-		tS: DoubleArray,
-		px: FloatArray,
-		py: FloatArray,
-		pz: FloatArray,
-		qx: FloatArray,
-		qy: FloatArray,
-		qz: FloatArray,
-		qw: FloatArray,
-		validMask: BooleanArray,
-		dedup: Boolean,
-	): DedupResult {
-		val n = tS.size
-		var cnt = 0
-		for (i in 0 until n) {
-			if (validMask[i] && tS[i].isFinite()) cnt++
-		}
-		if (cnt == 0) return DedupResult(IntArray(0), DoubleArray(0), 0)
-		val idx = IntArray(cnt)
-		var w = 0
-		for (i in 0 until n) {
-			if (validMask[i] && tS[i].isFinite()) idx[w++] = i
-		}
-		if (dedup && w > 1) {
-			var kw = 1
-			for (k in 1 until w) {
-				val cur = idx[k]
-				val prev = idx[k - 1]
-				val changed = px[cur] != px[prev] ||
-					py[cur] != py[prev] ||
-					pz[cur] != pz[prev] ||
-					!sameQuatSignInvariant(qx[cur], qy[cur], qz[cur], qw[cur], qx[prev], qy[prev], qz[prev], qw[prev])
-				if (changed) {
-					idx[kw++] = cur
+	/**
+	 * Packets whose only defect is a missing sample clock (`r2_precond._missing_timestamp_only`).
+	 * Clock loss alone splits native filter support without acting as a hard fault.
+	 */
+	internal fun computeClockLoss(raw: CalibV34RawSingleSensor): BooleanArray {
+		val n = raw.nRaw
+		val out = BooleanArray(n)
+		val tS = raw.tSampleS
+		val qx = raw.qx
+		val qy = raw.qy
+		val qz = raw.qz
+		val qw = raw.qw
+		val isOpt = raw.isOptical
+		val hasAcc = !isOpt && raw.hasAcceleration
+		val impPad = if (hasAcc) {
+			val seed = BooleanArray(n)
+			var anyImp = false
+			for (i in 0 until n) {
+				val ax = raw.vx[i].toDouble()
+				val ay = raw.vy[i].toDouble()
+				val az = raw.vz[i].toDouble()
+				if (ax.isFinite() && ay.isFinite() && az.isFinite() && sqrt(ax * ax + ay * ay + az * az) > IMU_IMPACT_MPS2) {
+					seed[i] = true
+					anyImp = true
 				}
 			}
-			w = kw
+			if (anyImp) padMaskTime(raw.tSampleAccS, seed, IMPACT_PAD_S) else seed
+		} else {
+			null
 		}
-		return enforceMinDt(idx, w, tS)
+		for (i in 0 until n) {
+			if (!raw.connected[i] || raw.pauseTracking[i]) continue
+			val x = qx[i].toDouble()
+			val y = qy[i].toDouble()
+			val z = qz[i].toDouble()
+			val w = qw[i].toDouble()
+			if (!x.isFinite() || !y.isFinite() || !z.isFinite() || !w.isFinite()) continue
+			if (abs(sqrt(x * x + y * y + z * z + w * w) - 1.0) > QUAT_NORM_TOL) continue
+			var missing = !tS[i].isFinite()
+			val sound: Boolean
+			if (isOpt) {
+				sound = raw.vx[i].isFinite() && raw.vy[i].isFinite() && raw.vz[i].isFinite()
+			} else if (hasAcc) {
+				missing = missing || !raw.tSampleAccS[i].isFinite()
+				val ax = raw.vx[i].toDouble()
+				val ay = raw.vy[i].toDouble()
+				val az = raw.vz[i].toDouble()
+				val am = if (ax.isFinite() && ay.isFinite() && az.isFinite()) sqrt(ax * ax + ay * ay + az * az) else Double.NaN
+				sound = am.isFinite() && am <= IMU_IMPACT_MPS2 && !impPad!![i]
+			} else {
+				sound = true
+			}
+			if (sound && missing) out[i] = true
+		}
+		return out
 	}
 
-	private fun dedupStrictTimeQuat(
-		tS: DoubleArray,
-		qx: FloatArray,
-		qy: FloatArray,
-		qz: FloatArray,
-		qw: FloatArray,
-		validMask: BooleanArray,
-	): DedupResult {
+	private fun dedupStrictTimeIndices(tS: DoubleArray, validMask: BooleanArray): DedupResult {
 		val n = tS.size
 		var cnt = 0
 		for (i in 0 until n) {
@@ -909,52 +1347,6 @@ internal object CalibV34Precond {
 		var w = 0
 		for (i in 0 until n) {
 			if (validMask[i] && tS[i].isFinite()) idx[w++] = i
-		}
-		if (w > 1) {
-			var kw = 1
-			for (k in 1 until w) {
-				val cur = idx[k]
-				val prev = idx[k - 1]
-				val changed = !sameQuatSignInvariant(qx[cur], qy[cur], qz[cur], qw[cur], qx[prev], qy[prev], qz[prev], qw[prev])
-				if (changed) {
-					idx[kw++] = cur
-				}
-			}
-			w = kw
-		}
-		return enforceMinDt(idx, w, tS)
-	}
-
-	private fun dedupStrictTimeVec3(
-		tS: DoubleArray,
-		vx: FloatArray,
-		vy: FloatArray,
-		vz: FloatArray,
-		validMask: BooleanArray,
-		dedup: Boolean,
-	): DedupResult {
-		val n = tS.size
-		var cnt = 0
-		for (i in 0 until n) {
-			if (validMask[i] && tS[i].isFinite()) cnt++
-		}
-		if (cnt == 0) return DedupResult(IntArray(0), DoubleArray(0), 0)
-		val idx = IntArray(cnt)
-		var w = 0
-		for (i in 0 until n) {
-			if (validMask[i] && tS[i].isFinite()) idx[w++] = i
-		}
-		if (dedup && w > 1) {
-			var kw = 1
-			for (k in 1 until w) {
-				val cur = idx[k]
-				val prev = idx[k - 1]
-				val changed = vx[cur] != vx[prev] || vy[cur] != vy[prev] || vz[cur] != vz[prev]
-				if (changed) {
-					idx[kw++] = cur
-				}
-			}
-			w = kw
 		}
 		return enforceMinDt(idx, w, tS)
 	}
@@ -985,6 +1377,520 @@ internal object CalibV34Precond {
 		return DedupResult(idx, tU, w)
 	}
 
+	private fun buildHardFaultMask(artifactBad: BooleanArray, clockLoss: BooleanArray?): BooleanArray {
+		if (clockLoss == null) return artifactBad
+		val n = artifactBad.size
+		return BooleanArray(n) { artifactBad[it] && !clockLoss[it] }
+	}
+
+	private fun blockHardFaultTicks(
+		tRaw: DoubleArray,
+		hardFault: BooleanArray,
+		observed: BooleanArray,
+		repairable: BooleanArray,
+	) {
+		val nGrid = observed.size
+		var nBad = 0
+		for (r in hardFault.indices) {
+			if (hardFault[r] && tRaw[r].isFinite()) nBad++
+		}
+		if (nBad == 0) return
+		val tBad = DoubleArray(nBad)
+		var w = 0
+		for (r in hardFault.indices) {
+			if (hardFault[r] && tRaw[r].isFinite()) tBad[w++] = tRaw[r]
+		}
+		IkMath.sortInPlace(tBad, nBad)
+		val thresh = 0.75 * DT_GRID
+		var k = 0
+		for (g in 0 until nGrid) {
+			val tg = g * DT_GRID
+			while (k < nBad - 1 && tBad[k] < tg) k++
+			val d0 = abs(tBad[k] - tg)
+			val d1 = if (k > 0) abs(tBad[k - 1] - tg) else d0
+			if (min(d0, d1) <= thresh) {
+				observed[g] = false
+				repairable[g] = false
+			}
+		}
+	}
+
+	private fun pickNearestIslandTick(tU: DoubleArray, s: Int, e: Int): Pair<Int, Int> {
+		var bestJ = s
+		var bestErr = Double.POSITIVE_INFINITY
+		for (k in s until e) {
+			val gp = tU[k] * GRID_HZ
+			val err = abs(gp - Math.rint(gp))
+			if (err < bestErr) {
+				bestErr = err
+				bestJ = k
+			}
+		}
+		val i0 = round(tU[bestJ] * GRID_HZ).toInt()
+		return Pair(bestJ, i0)
+	}
+
+	private fun findSplitFlags(
+		ded: DedupResult,
+		medDt: Double,
+		hardFault: BooleanArray,
+		clockLoss: BooleanArray?,
+		maxGapS: Double,
+		hardOut: BooleanArray,
+		splitOut: BooleanArray,
+	) {
+		val nRaw = hardFault.size
+		val badCs = IntArray(nRaw + 1)
+		for (r in 0 until nRaw) badCs[r + 1] = badCs[r] + (if (hardFault[r]) 1 else 0)
+		var anyLost = false
+		var lostCs: IntArray? = null
+		if (clockLoss != null) {
+			for (v in clockLoss) {
+				if (v) {
+					anyLost = true
+					break
+				}
+			}
+			if (anyLost) {
+				val lcs = IntArray(nRaw + 1)
+				for (r in 0 until nRaw) lcs[r + 1] = lcs[r] + (if (clockLoss[r]) 1 else 0)
+				lostCs = lcs
+			}
+		}
+		val gapTh = min(0.95 * MAX_BRIDGE_S, max(2.5 * medDt, 0.045))
+		for (k in 0 until ded.count - 1) {
+			val dt = ded.tU[k + 1] - ded.tU[k]
+			val r0 = ded.idx[k]
+			val r1 = ded.idx[k + 1]
+			val fault = (badCs[r1 + 1] - badCs[r0]) > 0
+			val hard = fault || dt > maxGapS + 1e-9
+			val lost = lostCs != null && (lostCs[r1 + 1] - lostCs[r0]) > 0
+			hardOut[k] = hard
+			splitOut[k] = hard || dt > gapTh || lost
+		}
+	}
+
+	private fun computePchipSlopes(
+		tU: DoubleArray,
+		s: Int,
+		mKnots: Int,
+		y: DoubleArray,
+		dOut: DoubleArray,
+	) {
+		if (mKnots <= 1) {
+			if (mKnots == 1) dOut[0] = 0.0
+			return
+		}
+		if (mKnots == 2) {
+			val slope = (y[1] - y[0]) / max(tU[s + 1] - tU[s], 1e-12)
+			dOut[0] = slope
+			dOut[1] = slope
+			return
+		}
+		var hPrev = max(tU[s + 1] - tU[s], 1e-12)
+		var mkPrev = (y[1] - y[0]) / hPrev
+		val h0 = hPrev
+		val mk0 = mkPrev
+		val h1Init = max(tU[s + 2] - tU[s + 1], 1e-12)
+		val mk1Init = (y[2] - y[1]) / h1Init
+		dOut[0] = pchipEdgeSlope(h0, h1Init, mk0, mk1Init)
+
+		var hCur = h1Init
+		var mkCur = mk1Init
+		for (k in 1 until mKnots - 1) {
+			if (k > 1) {
+				hPrev = hCur
+				mkPrev = mkCur
+				hCur = max(tU[s + k + 1] - tU[s + k], 1e-12)
+				mkCur = (y[k + 1] - y[k]) / hCur
+			}
+			if (mkPrev == 0.0 || mkCur == 0.0 || sign(mkPrev) != sign(mkCur)) {
+				dOut[k] = 0.0
+			} else {
+				val w1 = 2.0 * hCur + hPrev
+				val w2 = hCur + 2.0 * hPrev
+				dOut[k] = (w1 + w2) / (w1 / mkPrev + w2 / mkCur)
+			}
+		}
+		dOut[mKnots - 1] = pchipEdgeSlope(hCur, hPrev, mkCur, mkPrev)
+	}
+
+	private fun pchipEdgeSlope(h0: Double, h1: Double, mk0: Double, mk1: Double): Double {
+		var d = ((2.0 * h0 + h1) * mk0 - h0 * mk1) / (h0 + h1)
+		if (sign(d) != sign(mk0)) {
+			d = 0.0
+		} else if (sign(mk0) != sign(mk1) && abs(d) > abs(3.0 * mk0)) {
+			d = 3.0 * mk0
+		}
+		return d
+	}
+
+	private fun evalPchipAtKnot(
+		tU: DoubleArray,
+		s: Int,
+		y: DoubleArray,
+		d: DoubleArray,
+		tj: Double,
+		k: Int,
+	): Double {
+		val tk = tU[s + k]
+		val h = tU[s + k + 1] - tk
+		if (h <= 0.0) return y[k]
+		val u = ((tj - tk) / h).coerceIn(0.0, 1.0)
+		val om = 1.0 - u
+		val om2 = om * om
+		val u2 = u * u
+		val h00 = (1.0 + 2.0 * u) * om2
+		val h10 = u * om2
+		val h01 = u2 * (3.0 - 2.0 * u)
+		val h11 = u2 * (u - 1.0)
+		return h00 * y[k] + h10 * h * d[k] + h01 * y[k + 1] + h11 * h * d[k + 1]
+	}
+
+	private fun resampleChunkChannelPchipTiled(
+		tU: DoubleArray,
+		s: Int,
+		mKnots: Int,
+		yChunk: DoubleArray,
+		i0: Int,
+		i1: Int,
+		mFactor: Int,
+		hFir: DoubleArray,
+		tileBuf: DoubleArray,
+		sw: SplineWorkspace,
+		dst: FloatArray,
+		dstOff: Int,
+	) {
+		val nOut = i1 - i0
+		sw.ensure(mKnots)
+		val slopes = sw.m2
+		computePchipSlopes(tU, s, mKnots, yChunk, slopes)
+		val tMin = tU[s]
+		val tMax = tU[s + mKnots - 1]
+		if (nOut == 1) {
+			val tq = (i0 * DT_GRID).coerceIn(tMin, tMax)
+			var k = 0
+			while (k + 1 < mKnots - 1 && tU[s + k + 1] <= tq) k++
+			dst[dstOff] = evalPchipAtKnot(tU, s, yChunk, slopes, tq, k).toFloat()
+			return
+		}
+		val fsM = mFactor * GRID_HZ
+		val invFsM = 1.0 / fsM
+		val tStart = i0 * DT_GRID
+		val nIn = (nOut - 1) * mFactor + 1
+		val halfL = (hFir.size - 1) / 2
+		val taps = hFir.size
+
+		val t0Clamped = tStart.coerceIn(tMin, tMax)
+		var k0 = 0
+		while (k0 + 1 < mKnots - 1 && tU[s + k0 + 1] <= t0Clamped) k0++
+		val x0 = evalPchipAtKnot(tU, s, yChunk, slopes, t0Clamped, k0)
+		val tLClamped = (tStart + (nIn - 1) * invFsM).coerceIn(tMin, tMax)
+		var kL = mKnots - 2
+		while (kL > 0 && tU[s + kL] > tLClamped) kL--
+		val xLast = evalPchipAtKnot(tU, s, yChunk, slopes, tLClamped, kL)
+		val slopeEnd = if (nIn > 1) (xLast - x0) / (nIn - 1).toDouble() else 0.0
+
+		var kStart = 0
+		var knotHint = 0
+		while (kStart < nOut) {
+			val kEnd = min(nOut, kStart + TILE_OUT_SAMPLES)
+			val jLo = max(0, kStart * mFactor - halfL)
+			val jHi = min(nIn - 1, (kEnd - 1) * mFactor + halfL)
+			var kHint = knotHint
+			for (j in jLo..jHi) {
+				val tj = (tStart + j * invFsM).coerceIn(tMin, tMax)
+				while (kHint + 1 < mKnots - 1 && tU[s + kHint + 1] <= tj) kHint++
+				while (kHint > 0 && tU[s + kHint] > tj) kHint--
+				tileBuf[j - jLo] = evalPchipAtKnot(tU, s, yChunk, slopes, tj, kHint)
+			}
+			knotHint = max(0, kHint - 2)
+
+			for (k in kStart until kEnd) {
+				val center = k * mFactor
+				var acc = 0.0
+				if (center - halfL >= 0 && center + halfL < nIn) {
+					val base = center - halfL - jLo
+					for (t in 0 until taps) acc += hFir[t] * tileBuf[base + t]
+				} else {
+					for (t in 0 until taps) {
+						val j = center + (t - halfL)
+						val v = when {
+							j < 0 -> x0 + j * slopeEnd
+							j >= nIn -> xLast + (j - (nIn - 1)) * slopeEnd
+							else -> tileBuf[j - jLo]
+						}
+						acc += hFir[t] * v
+					}
+				}
+				dst[dstOff + k] = acc.toFloat()
+			}
+			kStart = kEnd
+		}
+	}
+
+	private fun slerpQuatAtKnot(
+		tU: DoubleArray,
+		s: Int,
+		qx: DoubleArray,
+		qy: DoubleArray,
+		qz: DoubleArray,
+		qw: DoubleArray,
+		tj: Double,
+		k: Int,
+		outQ: DoubleArray,
+	) {
+		val tk = tU[s + k]
+		val h = tU[s + k + 1] - tk
+		val alpha = if (h > 0.0) ((tj - tk) / h).coerceIn(0.0, 1.0) else 0.0
+		val x0 = qx[k]
+		val y0 = qy[k]
+		val z0 = qz[k]
+		val w0 = qw[k]
+		var x1 = qx[k + 1]
+		var y1 = qy[k + 1]
+		var z1 = qz[k + 1]
+		var w1 = qw[k + 1]
+		var dot = (x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1).coerceIn(-1.0, 1.0)
+		if (dot < 0.0) {
+			x1 = -x1
+			y1 = -y1
+			z1 = -z1
+			w1 = -w1
+			dot = -dot
+		}
+		val c0: Double
+		val c1: Double
+		if (dot > 1.0 - 1e-8) {
+			c0 = 1.0 - alpha
+			c1 = alpha
+		} else {
+			val theta = acos(dot)
+			val sinT = sin(theta)
+			if (sinT < 1e-12) {
+				c0 = 1.0 - alpha
+				c1 = alpha
+			} else {
+				val invSin = 1.0 / sinT
+				c0 = sin((1.0 - alpha) * theta) * invSin
+				c1 = sin(alpha * theta) * invSin
+			}
+		}
+		val rx = c0 * x0 + c1 * x1
+		val ry = c0 * y0 + c1 * y1
+		val rz = c0 * z0 + c1 * z1
+		val rw = c0 * w0 + c1 * w1
+		val invN = 1.0 / max(sqrt(rx * rx + ry * ry + rz * rz + rw * rw), 1e-12)
+		outQ[0] = rx * invN
+		outQ[1] = ry * invN
+		outQ[2] = rz * invN
+		outQ[3] = rw * invN
+	}
+
+	private fun resampleChunkQuatSlerpTiled(
+		tU: DoubleArray,
+		s: Int,
+		mKnots: Int,
+		qx: DoubleArray,
+		qy: DoubleArray,
+		qz: DoubleArray,
+		qw: DoubleArray,
+		i0: Int,
+		i1: Int,
+		mFactor: Int,
+		hFir: DoubleArray,
+		tileBufs: Array<DoubleArray>,
+		rLinChunk: Array<FloatArray>,
+	) {
+		val nOut = i1 - i0
+		val tMin = tU[s]
+		val tMax = tU[s + mKnots - 1]
+		val qTmp = DoubleArray(4)
+		if (nOut == 1) {
+			val tq = (i0 * DT_GRID).coerceIn(tMin, tMax)
+			var k = 0
+			while (k + 1 < mKnots - 1 && tU[s + k + 1] <= tq) k++
+			slerpQuatAtKnot(tU, s, qx, qy, qz, qw, tq, k, qTmp)
+			for (c in 0 until 9) {
+				rLinChunk[c][0] = quatMat3Elem(qTmp[0], qTmp[1], qTmp[2], qTmp[3], c).toFloat()
+			}
+			return
+		}
+		val fsM = mFactor * GRID_HZ
+		val invFsM = 1.0 / fsM
+		val tStart = i0 * DT_GRID
+		val nIn = (nOut - 1) * mFactor + 1
+		val halfL = (hFir.size - 1) / 2
+		val taps = hFir.size
+
+		val x0 = DoubleArray(9)
+		val xLast = DoubleArray(9)
+		val slope = DoubleArray(9)
+		val t0Clamped = tStart.coerceIn(tMin, tMax)
+		var k0 = 0
+		while (k0 + 1 < mKnots - 1 && tU[s + k0 + 1] <= t0Clamped) k0++
+		slerpQuatAtKnot(tU, s, qx, qy, qz, qw, t0Clamped, k0, qTmp)
+		for (c in 0 until 9) x0[c] = quatMat3Elem(qTmp[0], qTmp[1], qTmp[2], qTmp[3], c)
+		val tLClamped = (tStart + (nIn - 1) * invFsM).coerceIn(tMin, tMax)
+		var kL = mKnots - 2
+		while (kL > 0 && tU[s + kL] > tLClamped) kL--
+		slerpQuatAtKnot(tU, s, qx, qy, qz, qw, tLClamped, kL, qTmp)
+		for (c in 0 until 9) {
+			xLast[c] = quatMat3Elem(qTmp[0], qTmp[1], qTmp[2], qTmp[3], c)
+			slope[c] = if (nIn > 1) (xLast[c] - x0[c]) / (nIn - 1).toDouble() else 0.0
+		}
+
+		var kStart = 0
+		var knotHint = 0
+		while (kStart < nOut) {
+			val kEnd = min(nOut, kStart + TILE_OUT_SAMPLES)
+			val jLo = max(0, kStart * mFactor - halfL)
+			val jHi = min(nIn - 1, (kEnd - 1) * mFactor + halfL)
+			var kHint = knotHint
+			for (j in jLo..jHi) {
+				val tj = (tStart + j * invFsM).coerceIn(tMin, tMax)
+				while (kHint + 1 < mKnots - 1 && tU[s + kHint + 1] <= tj) kHint++
+				while (kHint > 0 && tU[s + kHint] > tj) kHint--
+				slerpQuatAtKnot(tU, s, qx, qy, qz, qw, tj, kHint, qTmp)
+				val o = j - jLo
+				val ux = qTmp[0]
+				val uy = qTmp[1]
+				val uz = qTmp[2]
+				val uw = qTmp[3]
+				tileBufs[0][o] = 1.0 - 2.0 * (uy * uy + uz * uz)
+				tileBufs[1][o] = 2.0 * (ux * uy - uz * uw)
+				tileBufs[2][o] = 2.0 * (ux * uz + uy * uw)
+				tileBufs[3][o] = 2.0 * (ux * uy + uz * uw)
+				tileBufs[4][o] = 1.0 - 2.0 * (ux * ux + uz * uz)
+				tileBufs[5][o] = 2.0 * (uy * uz - ux * uw)
+				tileBufs[6][o] = 2.0 * (ux * uz - uy * uw)
+				tileBufs[7][o] = 2.0 * (uy * uz + ux * uw)
+				tileBufs[8][o] = 1.0 - 2.0 * (ux * ux + uy * uy)
+			}
+			knotHint = max(0, kHint - 2)
+
+			for (k in kStart until kEnd) {
+				val center = k * mFactor
+				if (center - halfL >= 0 && center + halfL < nIn) {
+					val base = center - halfL - jLo
+					for (c in 0 until 9) {
+						val tb = tileBufs[c]
+						var acc = 0.0
+						for (t in 0 until taps) acc += hFir[t] * tb[base + t]
+						rLinChunk[c][k] = acc.toFloat()
+					}
+				} else {
+					for (c in 0 until 9) {
+						val tb = tileBufs[c]
+						val x0c = x0[c]
+						val xLc = xLast[c]
+						val slc = slope[c]
+						var acc = 0.0
+						for (t in 0 until taps) {
+							val j = center + (t - halfL)
+							val v = when {
+								j < 0 -> x0c + j * slc
+								j >= nIn -> xLc + (j - (nIn - 1)) * slc
+								else -> tb[j - jLo]
+							}
+							acc += hFir[t] * v
+						}
+						rLinChunk[c][k] = acc.toFloat()
+					}
+				}
+			}
+			kStart = kEnd
+		}
+	}
+
+	private fun applyRepairableGapsVec3(
+		out: Array<FloatArray>,
+		observed: BooleanArray,
+		repairable: BooleanArray,
+		isPosition: Boolean,
+		bridged: BooleanArray,
+	) {
+		val nGrid = observed.size
+		var i = 0
+		while (i < nGrid) {
+			if (!(observed[i] || repairable[i])) {
+				i++
+				continue
+			}
+			val a = i
+			var anyRep = false
+			while (i < nGrid && (observed[i] || repairable[i])) {
+				if (repairable[i]) anyRep = true
+				i++
+			}
+			val b = i
+			if (!anyRep) continue
+			val len = b - a
+			val sx = out[0].copyOfRange(a, b)
+			val sy = out[1].copyOfRange(a, b)
+			val sz = out[2].copyOfRange(a, b)
+			val miss = BooleanArray(len) { !observed[a + it] }
+			val est = if (isPosition) {
+				CalibV34GapFiller.fillVec3GapWhittakerInPlace(sx, sy, sz, miss)
+			} else {
+				CalibV34GapFiller.fillVec3GapLinearInPlace(sx, sy, sz, miss)
+			}
+			for (k in 0 until len) {
+				if (est[k]) {
+					val g = a + k
+					out[0][g] = sx[k]
+					out[1][g] = sy[k]
+					out[2][g] = sz[k]
+					bridged[g] = true
+				}
+			}
+		}
+	}
+
+	private fun applyRepairableGapsQuat(
+		outQx: FloatArray,
+		outQy: FloatArray,
+		outQz: FloatArray,
+		outQw: FloatArray,
+		observed: BooleanArray,
+		repairable: BooleanArray,
+		bridged: BooleanArray,
+	) {
+		val nGrid = observed.size
+		var i = 0
+		while (i < nGrid) {
+			if (!(observed[i] || repairable[i])) {
+				i++
+				continue
+			}
+			val a = i
+			var anyRep = false
+			while (i < nGrid && (observed[i] || repairable[i])) {
+				if (repairable[i]) anyRep = true
+				i++
+			}
+			val b = i
+			if (!anyRep) continue
+			val len = b - a
+			val sx = outQx.copyOfRange(a, b)
+			val sy = outQy.copyOfRange(a, b)
+			val sz = outQz.copyOfRange(a, b)
+			val sw = outQw.copyOfRange(a, b)
+			val miss = BooleanArray(len) { !observed[a + it] }
+			val est = CalibV34GapFiller.fillQuatGapInPlace(sx, sy, sz, sw, miss)
+			for (k in 0 until len) {
+				if (est[k]) {
+					val g = a + k
+					outQx[g] = sx[k]
+					outQy[g] = sy[k]
+					outQz[g] = sz[k]
+					outQw[g] = sw[k]
+					bridged[g] = true
+				}
+			}
+		}
+	}
+
 	private fun precondResampleVec3100Hz(
 		tRaw: DoubleArray,
 		vx: FloatArray,
@@ -994,69 +1900,98 @@ internal object CalibV34Precond {
 		validMask: BooleanArray,
 		artifactBad: BooleanArray,
 		sw: SplineWorkspace = SplineWorkspace(),
+		isPosition: Boolean = false,
+		clockLoss: BooleanArray? = null,
+		maxGapS: Double = MAX_REPAIR_S,
 	): ResampleVecResult {
-		val ded = dedupStrictTimeVec3(tRaw, vx, vy, vz, validMask, dedup = true)
+		val ded = dedupStrictTimeIndices(tRaw, validMask)
+		val hardFault = buildHardFaultMask(artifactBad, clockLoss)
 		val out = Array(3) { FloatArray(nGrid) }
-		val chunkOk = BooleanArray(nGrid)
-		var medDt = DT_GRID
+		val observed = BooleanArray(nGrid)
+		val repairable = BooleanArray(nGrid)
+		val hardBreakTicks = BooleanArray(nGrid)
 
 		if (ded.count >= 2) {
 			val mInfo = computePolyphaseParams(ded.tU, ded.count)
-			medDt = mInfo.medDt
 			val mFactor = mInfo.mFactor
 			val hFir = mInfo.hFir
 			val halfL = (hFir.size - 1) / 2
 			val tileBuf = DoubleArray(TILE_OUT_SAMPLES * mFactor + 2 * halfL + 4)
 			val srcArrs = arrayOf(vx, vy, vz)
+			val hard = BooleanArray(ded.count - 1)
+			val split = BooleanArray(ded.count - 1)
+			findSplitFlags(ded, mInfo.medDt, hardFault, clockLoss, maxGapS, hard, split)
 
+			var prevEnd = -1
+			var lastObsEnd = -1
+			var pendingHardBreak = false
 			var s = 0
 			while (s < ded.count) {
-				var e = s + 1
-				while (e < ded.count) {
-					val dt = ded.tU[e] - ded.tU[e - 1]
-					if (dt > MAX_BRIDGE_S || dt <= 0.0) break
-					e++
+				if (s > 0 && hard[s - 1]) {
+					prevEnd = -1
+					pendingHardBreak = true
 				}
+				var e = s + 1
+				while (e < ded.count && !split[e - 1]) e++
 				val mKnots = e - s
-				if (mKnots >= 2) {
-					val i0 = lowerBoundGrid(nGrid, ded.tU[s])
-					val i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
-					if (i1 > i0) {
-						if (fused3Enabled && mKnots <= FUSED3_MAX_KNOTS) {
-							sw.ensureY3(mKnots)
-							val y0 = sw.yChunk
-							val y1 = sw.yChunkB
-							val y2 = sw.yChunkC
-							for (k in 0 until mKnots) {
-								val r = ded.idx[s + k]
-								y0[k] = vx[r].toDouble()
-								y1[k] = vy[r].toDouble()
-								y2[k] = vz[r].toDouble()
-							}
-							resampleChunk3ChannelsTiled(
-								ded.tU, s, mKnots, y0, y1, y2, i0, i1, mFactor, hFir, tileBuf, sw,
-								out[0], out[1], out[2], i0,
-							)
+				var i0 = lowerBoundGrid(nGrid, ded.tU[s])
+				var i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
+				var validSpan = true
+				if (mKnots == 1 || i1 <= i0) {
+					if (s == 0 || e == ded.count || ((s > 0 && hard[s - 1]) && (e < ded.count && hard[e - 1]))) {
+						validSpan = false
+					} else {
+						val (bestJ, tick) = pickNearestIslandTick(ded.tU, s, e)
+						if (tick !in 0 until nGrid || observed[tick] || (lastObsEnd >= 0 && tick < lastObsEnd)) {
+							validSpan = false
 						} else {
-							val yChunk = sw.ensureY(mKnots)
-							for (c in 0 until 3) {
-								val src = srcArrs[c]
-								for (k in 0 until mKnots) yChunk[k] = src[ded.idx[s + k]].toDouble()
-								resampleChunkChannelTiled(
-									ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, out[c], i0,
-								)
-							}
+							i0 = tick
+							i1 = tick + 1
+							val r = ded.idx[bestJ]
+							out[0][tick] = vx[r]
+							out[1][tick] = vy[r]
+							out[2][tick] = vz[r]
 						}
-						for (g in i0 until i1) chunkOk[g] = true
 					}
+				} else {
+					val yChunk = sw.ensureY(mKnots)
+					for (c in 0 until 3) {
+						val src = srcArrs[c]
+						for (k in 0 until mKnots) yChunk[k] = src[ded.idx[s + k]].toDouble()
+						resampleChunkChannelPchipTiled(
+							ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, out[c], i0,
+						)
+					}
+				}
+				if (validSpan) {
+					if (pendingHardBreak) {
+						if (lastObsEnd >= 0 && i0 <= lastObsEnd) {
+							for (g in max(0, lastObsEnd - 1) until min(nGrid, i0 + 1)) hardBreakTicks[g] = true
+						}
+						pendingHardBreak = false
+					}
+					if (prevEnd >= 0) {
+						for (g in prevEnd until i0) repairable[g] = true
+					}
+					for (g in i0 until i1) observed[g] = true
+					prevEnd = i1
+					lastObsEnd = i1
 				}
 				s = e
 			}
 		}
 
+		blockHardFaultTicks(tRaw, hardFault, observed, repairable)
+		for (g in 0 until nGrid) {
+			if (hardBreakTicks[g]) {
+				observed[g] = false
+				repairable[g] = false
+			}
+		}
 		val bridged = BooleanArray(nGrid)
-		val discarded = BooleanArray(nGrid)
-		computeResampleMasks(tRaw, ded, medDt, artifactBad, chunkOk, bridged, discarded)
+		applyRepairableGapsVec3(out, observed, repairable, isPosition, bridged)
+		val chunkOk = BooleanArray(nGrid) { observed[it] || bridged[it] }
+		val discarded = BooleanArray(nGrid) { !chunkOk[it] }
 		return ResampleVecResult(out, chunkOk, bridged, discarded)
 	}
 
@@ -1070,24 +2005,30 @@ internal object CalibV34Precond {
 		validMask: BooleanArray,
 		artifactBad: BooleanArray,
 		sw: SplineWorkspace = SplineWorkspace(),
+		clockLoss: BooleanArray? = null,
+		maxGapS: Double = MAX_REPAIR_S,
 	): ResampleQuatResult {
-		val ded = dedupStrictTimeQuat(tRaw, qxIn, qyIn, qzIn, qwIn, validMask)
+		val ded = dedupStrictTimeIndices(tRaw, validMask)
+		val hardFault = buildHardFaultMask(artifactBad, clockLoss)
 		val outQx = FloatArray(nGrid)
 		val outQy = FloatArray(nGrid)
 		val outQz = FloatArray(nGrid)
 		val outQw = FloatArray(nGrid) { 1f }
-		val chunkOk = BooleanArray(nGrid)
-		var medDt = DT_GRID
+		val observed = BooleanArray(nGrid)
+		val repairable = BooleanArray(nGrid)
+		val hardBreakTicks = BooleanArray(nGrid)
 
 		if (ded.count >= 2) {
 			val mInfo = computePolyphaseParams(ded.tU, ded.count)
-			medDt = mInfo.medDt
 			val mFactor = mInfo.mFactor
 			val hFir = mInfo.hFir
 			val halfL = (hFir.size - 1) / 2
-			val tileBuf = DoubleArray(TILE_OUT_SAMPLES * mFactor + 2 * halfL + 4)
+			val tileLen = TILE_OUT_SAMPLES * mFactor + 2 * halfL + 4
+			val tileBufs = Array(9) { DoubleArray(tileLen) }
+			val hard = BooleanArray(ded.count - 1)
+			val split = BooleanArray(ded.count - 1)
+			findSplitFlags(ded, mInfo.medDt, hardFault, clockLoss, maxGapS, hard, split)
 
-			// Project chunk-by-chunk using only 9 FloatArray(chunkLen) scratch, never allocating nGrid*9!
 			val m9 = DoubleArray(9)
 			val proj9 = DoubleArray(9)
 			val wMtM = DoubleArray(9)
@@ -1096,120 +2037,177 @@ internal object CalibV34Precond {
 			val wEigs = DoubleArray(3)
 			val q4 = DoubleArray(4)
 			val rLinChunk = Array(9) { FloatArray(0) }
+			var qxBuf = DoubleArray(0)
+			var qyBuf = DoubleArray(0)
+			var qzBuf = DoubleArray(0)
+			var qwBuf = DoubleArray(0)
+			var hasPrevQ = false
+			var pqx = 0.0
+			var pqy = 0.0
+			var pqz = 0.0
+			var pqw = 1.0
 
+			var prevEnd = -1
+			var lastObsEnd = -1
+			var pendingHardBreak = false
 			var s = 0
 			while (s < ded.count) {
-				var e = s + 1
-				while (e < ded.count) {
-					val dt = ded.tU[e] - ded.tU[e - 1]
-					if (dt > MAX_BRIDGE_S || dt <= 0.0) break
-					e++
+				if (s > 0 && hard[s - 1]) {
+					prevEnd = -1
+					pendingHardBreak = true
 				}
+				var e = s + 1
+				while (e < ded.count && !split[e - 1]) e++
 				val mKnots = e - s
-				if (mKnots >= 2) {
-					val i0 = lowerBoundGrid(nGrid, ded.tU[s])
-					val i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
-					val cLen = i1 - i0
-					if (cLen > 0) {
-						if (rLinChunk[0].size < cLen) {
-							for (c in 0 until 9) rLinChunk[c] = FloatArray(cLen)
-						}
-						if (fused3Enabled && mKnots <= FUSED3_MAX_KNOTS) {
-							sw.ensureY3(mKnots)
-							val y0 = sw.yChunk
-							val y1 = sw.yChunkB
-							val y2 = sw.yChunkC
-							var c0 = 0
-							while (c0 < 9) {
-								val c1 = c0 + 1
-								val c2 = c0 + 2
-								for (k in 0 until mKnots) {
-									val r = ded.idx[s + k]
-									val qxr = qxIn[r].toDouble()
-									val qyr = qyIn[r].toDouble()
-									val qzr = qzIn[r].toDouble()
-									val qwr = qwIn[r].toDouble()
-									y0[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c0)
-									y1[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c1)
-									y2[k] = quatMat3Elem(qxr, qyr, qzr, qwr, c2)
-								}
-								resampleChunk3ChannelsTiled(
-									ded.tU, s, mKnots, y0, y1, y2, i0, i1, mFactor, hFir, tileBuf, sw,
-									rLinChunk[c0], rLinChunk[c1], rLinChunk[c2], 0,
-								)
-								c0 += 3
-							}
+				var i0 = lowerBoundGrid(nGrid, ded.tU[s])
+				var i1 = upperBoundGrid(nGrid, ded.tU[e - 1])
+				var validSpan = true
+				if (mKnots == 1 || i1 <= i0) {
+					if (s == 0 || e == ded.count || ((s > 0 && hard[s - 1]) && (e < ded.count && hard[e - 1]))) {
+						validSpan = false
+					} else {
+						val (bestJ, tick) = pickNearestIslandTick(ded.tU, s, e)
+						if (tick !in 0 until nGrid || observed[tick] || (lastObsEnd >= 0 && tick < lastObsEnd)) {
+							validSpan = false
 						} else {
-							val yChunk = sw.ensureY(mKnots)
-							for (c in 0 until 9) {
-								for (k in 0 until mKnots) {
-									val r = ded.idx[s + k]
-									yChunk[k] = quatMat3Elem(
-										qxIn[r].toDouble(),
-										qyIn[r].toDouble(),
-										qzIn[r].toDouble(),
-										qwIn[r].toDouble(),
-										c,
-									)
-								}
-								resampleChunkChannelTiled(
-									ded.tU, s, mKnots, yChunk, i0, i1, mFactor, hFir, tileBuf, sw, rLinChunk[c], 0,
-								)
+							i0 = tick
+							i1 = tick + 1
+							val r = ded.idx[bestJ]
+							var qxr = qxIn[r].toDouble()
+							var qyr = qyIn[r].toDouble()
+							var qzr = qzIn[r].toDouble()
+							var qwr = qwIn[r].toDouble()
+							val inv = 1.0 / max(sqrt(qxr * qxr + qyr * qyr + qzr * qzr + qwr * qwr), 1e-12)
+							qxr *= inv
+							qyr *= inv
+							qzr *= inv
+							qwr *= inv
+							if (hasPrevQ && qxr * pqx + qyr * pqy + qzr * pqz + qwr * pqw < 0.0) {
+								qxr = -qxr
+								qyr = -qyr
+								qzr = -qzr
+								qwr = -qwr
+							} else if (!hasPrevQ && qwr < 0.0) {
+								qxr = -qxr
+								qyr = -qyr
+								qzr = -qzr
+								qwr = -qwr
 							}
+							pqx = qxr
+							pqy = qyr
+							pqz = qzr
+							pqw = qwr
+							hasPrevQ = true
+							outQx[tick] = pqx.toFloat()
+							outQy[tick] = pqy.toFloat()
+							outQz[tick] = pqz.toFloat()
+							outQw[tick] = pqw.toFloat()
 						}
-						var hasPrevQ = false
-						var pqx = 0.0
-						var pqy = 0.0
-						var pqz = 0.0
-						var pqw = 1.0
-						for (j in 0 until cLen) {
-							for (c in 0 until 9) m9[c] = rLinChunk[c][j].toDouble()
-							val det = mat3Det(m9)
-							val ok = det.isFinite() &&
-								det > 1e-6 &&
-								IkMath.projectToSo3InPlace(m9, 0, proj9, 0, wMtM, wA, wV, wEigs)
-							if (ok) {
-								IkMath.mat3ToQuatInto(proj9, 0, q4, 0)
-							} else {
-								q4[0] = 0.0
-								q4[1] = 0.0
-								q4[2] = 0.0
-								q4[3] = 1.0
-							}
-							if (hasPrevQ) {
-								if (q4[0] * pqx + q4[1] * pqy + q4[2] * pqz + q4[3] * pqw < 0.0) {
-									q4[0] = -q4[0]
-									q4[1] = -q4[1]
-									q4[2] = -q4[2]
-									q4[3] = -q4[3]
-								}
-							} else if (q4[3] < 0.0) {
+					}
+				} else {
+					val cLen = i1 - i0
+					if (rLinChunk[0].size < cLen) {
+						for (c in 0 until 9) rLinChunk[c] = FloatArray(cLen)
+					}
+					if (qxBuf.size < mKnots) {
+						qxBuf = DoubleArray(mKnots)
+						qyBuf = DoubleArray(mKnots)
+						qzBuf = DoubleArray(mKnots)
+						qwBuf = DoubleArray(mKnots)
+					}
+					for (k in 0 until mKnots) {
+						val r = ded.idx[s + k]
+						var qxr = qxIn[r].toDouble()
+						var qyr = qyIn[r].toDouble()
+						var qzr = qzIn[r].toDouble()
+						var qwr = qwIn[r].toDouble()
+						val inv = 1.0 / max(sqrt(qxr * qxr + qyr * qyr + qzr * qzr + qwr * qwr), 1e-12)
+						qxr *= inv
+						qyr *= inv
+						qzr *= inv
+						qwr *= inv
+						if (k > 0 && qxr * qxBuf[k - 1] + qyr * qyBuf[k - 1] + qzr * qzBuf[k - 1] + qwr * qwBuf[k - 1] < 0.0) {
+							qxr = -qxr
+							qyr = -qyr
+							qzr = -qzr
+							qwr = -qwr
+						}
+						qxBuf[k] = qxr
+						qyBuf[k] = qyr
+						qzBuf[k] = qzr
+						qwBuf[k] = qwr
+					}
+					resampleChunkQuatSlerpTiled(
+						ded.tU, s, mKnots, qxBuf, qyBuf, qzBuf, qwBuf, i0, i1, mFactor, hFir, tileBufs, rLinChunk,
+					)
+					for (j in 0 until cLen) {
+						for (c in 0 until 9) m9[c] = rLinChunk[c][j].toDouble()
+						val det = mat3Det(m9)
+						val ok = det.isFinite() &&
+							det > 1e-6 &&
+							IkMath.projectToSo3InPlace(m9, 0, proj9, 0, wMtM, wA, wV, wEigs)
+						if (ok) {
+							IkMath.mat3ToQuatInto(proj9, 0, q4, 0)
+						} else {
+							q4[0] = 0.0
+							q4[1] = 0.0
+							q4[2] = 0.0
+							q4[3] = 1.0
+						}
+						if (hasPrevQ) {
+							if (q4[0] * pqx + q4[1] * pqy + q4[2] * pqz + q4[3] * pqw < 0.0) {
 								q4[0] = -q4[0]
 								q4[1] = -q4[1]
 								q4[2] = -q4[2]
 								q4[3] = -q4[3]
 							}
-							pqx = q4[0]
-							pqy = q4[1]
-							pqz = q4[2]
-							pqw = q4[3]
-							hasPrevQ = true
-							val g = i0 + j
-							outQx[g] = pqx.toFloat()
-							outQy[g] = pqy.toFloat()
-							outQz[g] = pqz.toFloat()
-							outQw[g] = pqw.toFloat()
-							chunkOk[g] = true
+						} else if (q4[3] < 0.0) {
+							q4[0] = -q4[0]
+							q4[1] = -q4[1]
+							q4[2] = -q4[2]
+							q4[3] = -q4[3]
 						}
+						pqx = q4[0]
+						pqy = q4[1]
+						pqz = q4[2]
+						pqw = q4[3]
+						hasPrevQ = true
+						val g = i0 + j
+						outQx[g] = pqx.toFloat()
+						outQy[g] = pqy.toFloat()
+						outQz[g] = pqz.toFloat()
+						outQw[g] = pqw.toFloat()
 					}
+				}
+				if (validSpan) {
+					if (pendingHardBreak) {
+						if (lastObsEnd >= 0 && i0 <= lastObsEnd) {
+							for (g in max(0, lastObsEnd - 1) until min(nGrid, i0 + 1)) hardBreakTicks[g] = true
+						}
+						pendingHardBreak = false
+					}
+					if (prevEnd >= 0) {
+						for (g in prevEnd until i0) repairable[g] = true
+					}
+					for (g in i0 until i1) observed[g] = true
+					prevEnd = i1
+					lastObsEnd = i1
 				}
 				s = e
 			}
 		}
 
+		blockHardFaultTicks(tRaw, hardFault, observed, repairable)
+		for (g in 0 until nGrid) {
+			if (hardBreakTicks[g]) {
+				observed[g] = false
+				repairable[g] = false
+			}
+		}
 		val bridged = BooleanArray(nGrid)
-		val discarded = BooleanArray(nGrid)
-		computeResampleMasks(tRaw, ded, medDt, artifactBad, chunkOk, bridged, discarded)
+		applyRepairableGapsQuat(outQx, outQy, outQz, outQw, observed, repairable, bridged)
+		val chunkOk = BooleanArray(nGrid) { observed[it] || bridged[it] }
+		val discarded = BooleanArray(nGrid) { !chunkOk[it] }
 		return ResampleQuatResult(outQx, outQy, outQz, outQw, chunkOk, bridged, discarded)
 	}
 
@@ -2333,10 +3331,16 @@ internal object CalibV34Precond {
 			if (raw.vx[cur] != raw.vx[prev] ||
 				raw.vy[cur] != raw.vy[prev] ||
 				raw.vz[cur] != raw.vz[prev] ||
-				raw.qx[cur] != raw.qx[prev] ||
-				raw.qy[cur] != raw.qy[prev] ||
-				raw.qz[cur] != raw.qz[prev] ||
-				raw.qw[cur] != raw.qw[prev]
+				!sameQuatSignInvariant(
+					raw.qx[cur],
+					raw.qy[cur],
+					raw.qz[cur],
+					raw.qw[cur],
+					raw.qx[prev],
+					raw.qy[prev],
+					raw.qz[prev],
+					raw.qw[prev],
+				)
 			) {
 				iu[nU++] = cur
 			}
@@ -2655,7 +3659,7 @@ internal object CalibV34Precond {
 		return if (nUsed > 0) sqrt(sumSq / nUsed.toDouble()) else Double.POSITIVE_INFINITY
 	}
 
-	private fun shiftPrecondOpticalInPlace(ps: CalibV34PrecondSensor, tauS: Double) {
+	internal fun shiftPrecondOpticalInPlace(ps: CalibV34PrecondSensor, tauS: Double) {
 		val n = ps.nGrid
 		if (n < 2) return
 		val tMax = (n - 1) * DT_GRID

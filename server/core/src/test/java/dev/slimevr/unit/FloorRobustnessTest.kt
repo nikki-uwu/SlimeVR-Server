@@ -948,6 +948,17 @@ class FloorRobustnessTest {
 			val lTiB = (lLlegB - hAnkB).coerceAtLeast(0.20)
 			val yFloorB = standY - (hAnkB + lTiB + lThB + lSpineB + lNeckB)
 
+			// v4.1 oracle: Z-axis rotation helper for 3D hip socket (rotY * rotZ * rotX)
+			fun rotZMat(rad: Double): DoubleArray {
+				val c = cos(rad)
+				val s = sin(rad)
+				return doubleArrayOf(
+					c, -s, 0.0,
+					s, c, 0.0,
+					0.0, 0.0, 1.0,
+				)
+			}
+
 			fun writeBatchFrame(
 				hyDeg: Double,
 				tpDeg: Double,
@@ -957,15 +968,22 @@ class FloorRobustnessTest {
 				shRDeg: Double,
 				zWalk: Double,
 				kickLeft: Boolean? = null,
+				hipYawLDeg: Double = 0.0,
+				hipRollLDeg: Double = 0.0,
+				hipYawRDeg: Double = 0.0,
+				hipRollRDeg: Double = 0.0,
 			) {
 				val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
 				val rH = DoubleArray(9)
 				IkMath.quatToMat3(qH, rH, 0)
 				val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
-				val rThL = rotXMat(thLDeg * DEG_TO_RAD)
-				val rThR = rotXMat(thRDeg * DEG_TO_RAD)
-				val rShL = rotXMat(shLDeg * DEG_TO_RAD)
-				val rShR = rotXMat(shRDeg * DEG_TO_RAD)
+				// v4.1 oracle: 3D hip socket (rotY * rotZ * rotX) + true anatomical 1-DOF knee hinge
+				val rThL = mul3(rotYMat(hipYawLDeg * DEG_TO_RAD), mul3(rotZMat(hipRollLDeg * DEG_TO_RAD), rotXMat(thLDeg * DEG_TO_RAD)))
+				val rThR = mul3(rotYMat(hipYawRDeg * DEG_TO_RAD), mul3(rotZMat(hipRollRDeg * DEG_TO_RAD), rotXMat(thRDeg * DEG_TO_RAD)))
+				val kneeFlexLRad = (thLDeg - shLDeg).coerceAtLeast(0.0) * DEG_TO_RAD
+				val kneeFlexRRad = (thRDeg - shRDeg).coerceAtLeast(0.0) * DEG_TO_RAD
+				val rShL = mul3(rThL, rotXMat(-kneeFlexLRad))
+				val rShR = mul3(rThR, rotXMat(-kneeFlexRRad))
 				val armPitchDeg = -0.7 * max(tpDeg, max(abs(thLDeg), abs(thRDeg)))
 				val rArm = rotXMat(armPitchDeg * DEG_TO_RAD)
 
@@ -1003,9 +1021,14 @@ class FloorRobustnessTest {
 					pKnRy = pHsRy - lThB * rThR[4]
 					pKnRz = pHsRz - lThB * rThR[7]
 				} else {
-					pHipX = lTiB * rShL[1] + lThB * rThL[1]
-					pHipY = yFloorB + hAnkB + lTiB * rShL[4] + lThB * rThL[4]
-					pHipZ = zWalk + lTiB * rShL[7] + lThB * rThL[7]
+					// v4.1 oracle: anchor pelvis height on the lower (stance) ankle so neither ankle penetrates the floor
+					val dropL = lTiB * rShL[4] + lThB * rThL[4]
+					val dropR = lTiB * rShR[4] + lThB * rThR[4]
+					val rThAnchor = if (dropR > dropL) rThR else rThL
+					val rShAnchor = if (dropR > dropL) rShR else rShL
+					pHipX = 0.0
+					pHipY = yFloorB + hAnkB + max(dropL, dropR)
+					pHipZ = zWalk + lTiB * rShAnchor[7] + lThB * rThAnchor[7]
 					pHsLx = pHipX - 0.5 * wHipB * rTor[0]
 					pHsLy = pHipY - 0.5 * wHipB * rTor[3]
 					pHsLz = pHipZ - 0.5 * wHipB * rTor[6]
@@ -1078,12 +1101,32 @@ class FloorRobustnessTest {
 				writeBatchFrame(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 			}
 			val nWalk = (6.0 / dt).toInt()
+			// v4.1 oracle: asymmetric alternating L/R gait with 3D hip socket and 1-DOF knee flexion
+			// (walkAlt > 0, peak ankle rate > 0.90 rad/s, stance ankle planted at floor height).
+			val tHalfStride = 1.0
 			for (i in 0 until nWalk) {
 				val tl = i * dt
 				val env = smoothEnv(tl, 6.0, 0.4)
 				val zWalk = -0.35 * env * sin(1.6 * tl)
-				val stride = 12.0 * env * sin(5.0 * tl)
-				writeBatchFrame(0.0, 0.0, stride, stride, -0.5 * stride, -0.5 * stride, zWalk)
+				val cyc = (tl / tHalfStride).toInt()
+				val tau = (tl - cyc * tHalfStride) / tHalfStride
+				val swing = env * 0.5 * (1.0 - cos(2.0 * PI * tau))
+				val isLeftSwing = (cyc % 2) == 0
+				val envL = if (isLeftSwing) swing else 0.0
+				val envR = if (isLeftSwing) 0.0 else swing
+				writeBatchFrame(
+					hyDeg = 0.0,
+					tpDeg = 0.0,
+					thLDeg = 26.0 * envL,
+					thRDeg = 26.0 * envR,
+					shLDeg = -32.0 * envL,
+					shRDeg = -32.0 * envR,
+					zWalk = zWalk,
+					hipYawLDeg = 8.0 * envL,
+					hipRollLDeg = -6.0 * envL,
+					hipYawRDeg = -8.0 * envR,
+					hipRollRDeg = 6.0 * envR,
+				)
 			}
 			if (includeOpposingKickForBoutFallback) {
 				// L5.7 [PhysicsFirst]: physically consistent alternating single-leg standing backward kicks
@@ -1094,9 +1137,21 @@ class FloorRobustnessTest {
 					for (i in 0 until nSteps) {
 						val s = 0.5 * (1.0 - cos(2.0 * PI * (i * dt) / durS))
 						if (kickLeft) {
-							writeBatchFrame(0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0, 0.0, kickLeft = true)
+							// v4.1 oracle: add mild 3D hip yaw/abduction during single-leg kick
+							writeBatchFrame(
+								0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0, 0.0,
+								kickLeft = true,
+								hipYawLDeg = 6.0 * s,
+								hipRollLDeg = -5.0 * s,
+							)
 						} else {
-							writeBatchFrame(0.0, 0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0, kickLeft = false)
+							// v4.1 oracle: add mild 3D hip yaw/abduction during single-leg kick
+							writeBatchFrame(
+								0.0, 0.0, 0.0, -48.0 * s, 0.0, -68.0 * s, 0.0,
+								kickLeft = false,
+								hipYawRDeg = -6.0 * s,
+								hipRollRDeg = 5.0 * s,
+							)
 						}
 					}
 				}
@@ -1111,7 +1166,14 @@ class FloorRobustnessTest {
 				val tp = 35.0 * s
 				val th = 55.0 * s
 				val sh = -0.5 * th
-				writeBatchFrame(0.0, tp, th, th, sh, sh, 0.0)
+				// v4.1 oracle: symmetric outward 3D hip yaw/abduction with 1-DOF knee flexion in squat
+				writeBatchFrame(
+					0.0, tp, th, th, sh, sh, 0.0,
+					hipYawLDeg = 10.0 * s,
+					hipRollLDeg = -7.0 * s,
+					hipYawRDeg = -10.0 * s,
+					hipRollRDeg = 7.0 * s,
+				)
 			}
 			for (i in 0 until (4.0 / dt).toInt()) {
 				val s = 0.5 * (1.0 - cos(2.0 * PI * (i * dt) / 2.0))
@@ -1199,6 +1261,17 @@ class FloorRobustnessTest {
 		val hAnkLive = 0.125 * lLlegLive
 		val lTiLive = (lLlegLive - hAnkLive).coerceAtLeast(0.20)
 		val hStandLive = hAnkLive + lTiLive + lThLive + lSpineLive + lNeckLive
+
+		// v4.1 oracle: Z-axis rotation helper for live 3D hip socket (rotY * rotZ * rotX)
+		fun rotZMatLive(rad: Double): DoubleArray {
+			val c = cos(rad)
+			val s = sin(rad)
+			return doubleArrayOf(
+				c, -s, 0.0,
+				s, c, 0.0,
+				0.0, 0.0, 1.0,
+			)
+		}
 		for (floorOffsetM in doubleArrayOf(-0.50, 0.0, 0.50)) {
 			val standY = 1.60 - floorOffsetM
 			val yFloorLive = standY - hStandLive
@@ -1210,8 +1283,9 @@ class FloorRobustnessTest {
 				val nSettle = (1.0 / dt).toInt()
 				val nStand = (2.5 / dt).toInt()
 				val nSquats = (6.0 / dt).toInt()
+				val nMarch = (7.0 / dt).toInt()
 				val nEnd = (1.0 / dt).toInt()
-				val nLive = nSettle + nStand + nSquats + nEnd
+				val nLive = nSettle + nStand + nSquats + nMarch + nEnd
 				val tLive = DoubleArray(nLive) { it * dt }
 				val hmdPosLive = Array(nLive) { Vector3.NULL }
 				val qHLiveArr = Array(nLive) { Quaternion.IDENTITY }
@@ -1222,50 +1296,122 @@ class FloorRobustnessTest {
 				for (i in 0 until nLive) {
 					val hyDeg: Double
 					val tpDeg: Double
-					val thDeg: Double
+					val rThL: DoubleArray
+					val rThR: DoubleArray
+					val rShL: DoubleArray
+					val rShR: DoubleArray
 					if (i < nSettle) {
+						val rIdent = rotXMat(0.0)
 						hyDeg = 20.0
 						tpDeg = 0.0
-						thDeg = 0.0
+						rThL = rIdent
+						rThR = rIdent
+						rShL = rIdent
+						rShR = rIdent
 					} else if (i < nSettle + nStand) {
 						val tl = (i - nSettle) * dt
+						val rIdent = rotXMat(0.0)
 						hyDeg = 20.0 * (1.0 - smoothRamp(tl, 0.25))
 						tpDeg = 0.0
-						thDeg = 0.0
+						rThL = rIdent
+						rThR = rIdent
+						rShL = rIdent
+						rShR = rIdent
 					} else if (i < nSettle + nStand + nSquats) {
 						val tl = (i - nSettle - nStand) * dt
 						val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 						hyDeg = -25.0 * smoothRamp(tl, 0.25)
 						tpDeg = 45.0 * s
-						thDeg = 55.0 * s
-					} else {
+						// v4.1 oracle: 3D hip socket (rotY * rotZ * rotX) + true 1-DOF knee hinge during squats.
+						val thRad = 55.0 * s * DEG_TO_RAD
+						val kneeFlexRad = 82.5 * s * DEG_TO_RAD
+						val hipYawRad = 10.0 * s * DEG_TO_RAD
+						val hipRollRad = 7.0 * s * DEG_TO_RAD
+						rThL = mul3(rotYMat(hipYawRad), mul3(rotZMatLive(-hipRollRad), rotXMat(thRad)))
+						rThR = mul3(rotYMat(-hipYawRad), mul3(rotZMatLive(hipRollRad), rotXMat(thRad)))
+						rShL = mul3(rThL, rotXMat(-kneeFlexRad))
+						rShR = mul3(rThR, rotXMat(-kneeFlexRad))
+					} else if (i < nSettle + nStand + nSquats + nMarch) {
+						// v4.1 oracle: asymmetric alternating L/R 3D hip socket march with true 1-DOF knee hinge
+						// so legs clear P8 obs_dyn + R12 local_obs at every floor offset.
 						val tl = (i - nSettle - nStand - nSquats) * dt
+						val durMarch = nMarch * dt
+						val rampS = 0.4
+						val xIn = (tl / rampS).coerceIn(0.0, 1.0)
+						val xOut = ((durMarch - tl) / rampS).coerceIn(0.0, 1.0)
+						val torsoEnv = (0.5 * (1.0 - cos(PI * xIn))) * (0.5 * (1.0 - cos(PI * xOut)))
+						val nHalfSteps = 4
+						val stepDur = durMarch / nHalfSteps
+						val edgeFrac = 0.20
+						val stepIdx = (tl / stepDur).toInt().coerceIn(0, nHalfSteps - 1)
+						val u = ((tl - stepIdx * stepDur) / stepDur).coerceIn(0.0, 1.0)
+						val env = when {
+							u < edgeFrac -> 0.5 * (1.0 - cos(PI * u / edgeFrac))
+							u > 1.0 - edgeFrac -> 0.5 * (1.0 - cos(PI * (1.0 - u) / edgeFrac))
+							else -> 1.0
+						}
+						val isRightSwing = (stepIdx % 2 == 0)
+						val sgnYaw = if ((stepIdx / 2) % 2 == 0) 1.0 else -1.0
+						val oscK = sin(2.0 * PI * 1.5 * u)
+						val oscA = cos(2.0 * PI * 1.5 * u)
+						val thPitchRad = env * (22.0 + 10.0 * oscK) * DEG_TO_RAD
+						val kneeFlexRad = env * (43.0 + 17.0 * oscK) * DEG_TO_RAD
+						val abdRad = env * (12.0 + 7.0 * oscA) * DEG_TO_RAD
+						val yawRad = env * (sgnYaw * 15.0 * sin(PI * u)) * DEG_TO_RAD
+						hyDeg = -25.0
+						tpDeg = 6.0 * torsoEnv
+						val rIdent = rotXMat(0.0)
+						if (isRightSwing) {
+							rThL = rIdent
+							rShL = rIdent
+							rThR = mul3(rotYMat(yawRad), mul3(rotZMatLive(abdRad), rotXMat(thPitchRad)))
+							rShR = mul3(rThR, rotXMat(-kneeFlexRad))
+						} else {
+							rThR = rIdent
+							rShR = rIdent
+							rThL = mul3(rotYMat(-yawRad), mul3(rotZMatLive(-abdRad), rotXMat(thPitchRad)))
+							rShL = mul3(rThL, rotXMat(-kneeFlexRad))
+						}
+					} else {
+						val tl = (i - nSettle - nStand - nSquats - nMarch) * dt
+						val rIdent = rotXMat(0.0)
 						hyDeg = -25.0 * (1.0 - smoothRamp(tl, 0.25))
 						tpDeg = 0.0
-						thDeg = 0.0
+						rThL = rIdent
+						rThR = rIdent
+						rShL = rIdent
+						rShR = rIdent
 					}
 					val qH = eulerDegYzx(hyDeg, 0.0, 0.0)
 					qHLiveArr[i] = qH
 					IkMath.quatToMat3(qH, rH, 0)
 					val rTor = rotXMat(-tpDeg * DEG_TO_RAD)
-					val rTh = rotXMat(thDeg * DEG_TO_RAD)
-					val rSh = rotXMat(-0.5 * thDeg * DEG_TO_RAD)
 					val rArm = rotXMat(-0.7 * tpDeg * DEG_TO_RAD)
-					val pHipX = lTiLive * rSh[1] + lThLive * rTh[1]
-					val pHipY = yFloorLive + hAnkLive + lTiLive * rSh[4] + lThLive * rTh[4]
-					val pHipZ = lTiLive * rSh[7] + lThLive * rTh[7]
+					// v4.1 oracle: anchor pelvis height on the lower (stance) ankle for asymmetric L/R motion.
+					val dropL = lTiLive * rShL[4] + lThLive * rThL[4]
+					val dropR = lTiLive * rShR[4] + lThLive * rThR[4]
+					val rThAnchor = if (dropR > dropL) rThR else rThL
+					val rShAnchor = if (dropR > dropL) rShR else rShL
+					val stanceTie = abs(dropR - dropL) < 1e-12
+					val pHipX = if (stanceTie) 0.0 else lTiLive * rShAnchor[1] + lThLive * rThAnchor[1]
+					val pHipY = yFloorLive + hAnkLive + max(dropL, dropR)
+					val pHipZ = if (stanceTie) {
+						0.5 * (lTiLive * (rShL[7] + rShR[7]) + lThLive * (rThL[7] + rThR[7]))
+					} else {
+						lTiLive * rShAnchor[7] + lThLive * rThAnchor[7]
+					}
 					val pHsLx = pHipX - 0.5 * wHipLive * rTor[0]
 					val pHsLy = pHipY - 0.5 * wHipLive * rTor[3]
 					val pHsLz = pHipZ - 0.5 * wHipLive * rTor[6]
 					val pHsRx = pHipX + 0.5 * wHipLive * rTor[0]
 					val pHsRy = pHipY + 0.5 * wHipLive * rTor[3]
 					val pHsRz = pHipZ + 0.5 * wHipLive * rTor[6]
-					val pKnLx = pHsLx - lThLive * rTh[1]
-					val pKnLy = pHsLy - lThLive * rTh[4]
-					val pKnLz = pHsLz - lThLive * rTh[7]
-					val pKnRx = pHsRx - lThLive * rTh[1]
-					val pKnRy = pHsRy - lThLive * rTh[4]
-					val pKnRz = pHsRz - lThLive * rTh[7]
+					val pKnLx = pHsLx - lThLive * rThL[1]
+					val pKnLy = pHsLy - lThLive * rThL[4]
+					val pKnLz = pHsLz - lThLive * rThL[7]
+					val pKnRx = pHsRx - lThLive * rThR[1]
+					val pKnRy = pHsRy - lThLive * rThR[4]
+					val pKnRz = pHsRz - lThLive * rThR[7]
 					val pWaBotX = pHipX + lHipLive * rTor[1]
 					val pWaBotY = pHipY + lHipLive * rTor[4]
 					val pWaBotZ = pHipZ + lHipLive * rTor[7]
@@ -1288,7 +1434,7 @@ class FloorRobustnessTest {
 						(pNeckY + lNeckLive * rH[4] - lHeadLive * rH[5]).toFloat(),
 						(pNeckZ + lNeckLive * rH[7] - lHeadLive * rH[8] + 5.0e-5 * sin(phH)).toFloat(),
 					)
-					val segs = arrayOf(rTor, rTor, rTor, rTh, rTh, rSh, rSh, rArm, rArm)
+					val segs = arrayOf(rTor, rTor, rTor, rThL, rThR, rShL, rShR, rArm, rArm)
 					val axL = doubleArrayOf(pHipX, pWaBotX, pChBotX, pHsLx, pHsRx, pKnLx, pKnRx, pShLx, pShRx)
 					val ayL = doubleArrayOf(pHipY, pWaBotY, pChBotY, pHsLy, pHsRy, pKnLy, pKnRy, pShLy, pShRy)
 					val azL = doubleArrayOf(pHipZ, pWaBotZ, pChBotZ, pHsLz, pHsRz, pKnLz, pKnRz, pShLz, pShRz)

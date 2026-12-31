@@ -630,6 +630,47 @@ class MountingResetFixesTest {
 			doubleArrayOf(byDeg, hyDeg, tpDeg, thDeg, shDeg, thDeg, shDeg, hipBaseX, hipBaseZ, 0.0, waRollDeg, chRollDeg)
 		}
 
+		// v4.1 oracle: upright 3D leg excitation (knee flexion 28..53 deg, hip abd/yaw, equal ankle Y)
+		// so thigh and ankle IMUs sweep non-planar cones and satisfy P8 obs_dyn + R12 local_obs.
+		fun appendLegExcite3d(
+			out: ArrayList<BipedalFrameSpec>,
+			tStart: Double,
+			byDeg: Double,
+			hyDeg: Double,
+			hipBaseX: Double = 0.0,
+			hipBaseZ: Double = 0.0,
+			dur: Double = 7.0,
+		): Double {
+			var t = tStart
+			val nSteps = (dur / dt).toInt()
+			val rampS = 0.4
+			val bodyRot = rotYMat(byDeg * DEG_TO_RAD)
+			val qH = EulerAngles(EulerOrder.YZX, 0f, (hyDeg * DEG_TO_RAD).toFloat(), 0f).toQuaternion().unit()
+			val rUa = mul3(bodyRot, rotXMat(0.0))
+			for (i in 0 until nSteps) {
+				val tl = i * dt
+				val eIn = (tl / rampS).coerceIn(0.0, 1.0).let { 0.5 * (1.0 - cos(PI * it)) }
+				val eOut = ((dur - tl) / rampS).coerceIn(0.0, 1.0).let { 0.5 * (1.0 - cos(PI * it)) }
+				val env = eIn * eOut
+				val tpDeg = 6.0 * env
+				val thDeg = env * (20.0 + 9.0 * sin(2.0 * PI * 1.25 * tl))
+				val shDeg = -env * (14.0 + 6.0 * sin(2.0 * PI * 1.25 * tl))
+				val abdDeg = env * 11.0 * sin(2.0 * PI * 0.65 * tl)
+				val yawDeg = env * 14.0 * cos(2.0 * PI * 0.45 * tl)
+				val rTor = mul3(bodyRot, rotXMat(-tpDeg * DEG_TO_RAD))
+				val rThL = mul3(bodyRot, mul3(rotYMat(+yawDeg * DEG_TO_RAD), mul3(rotXMat(thDeg * DEG_TO_RAD), rotZMat(-abdDeg * DEG_TO_RAD))))
+				val rThR = mul3(bodyRot, mul3(rotYMat(-yawDeg * DEG_TO_RAD), mul3(rotXMat(thDeg * DEG_TO_RAD), rotZMat(+abdDeg * DEG_TO_RAD))))
+				val rShL = mul3(bodyRot, mul3(rotYMat(+yawDeg * DEG_TO_RAD), mul3(rotXMat(shDeg * DEG_TO_RAD), rotZMat(+0.9 * abdDeg * DEG_TO_RAD))))
+				val rShR = mul3(bodyRot, mul3(rotYMat(-yawDeg * DEG_TO_RAD), mul3(rotXMat(shDeg * DEG_TO_RAD), rotZMat(-0.9 * abdDeg * DEG_TO_RAD))))
+				val pHipX = hipBaseX + lTi * rShL[1] + lTh * rThL[1]
+				val pHipY = yFloor + hAnk + lTi * rShL[4] + lTh * rThL[4]
+				val pHipZ = hipBaseZ + lTi * rShL[7] + lTh * rThL[7]
+				out.add(BipedalFrameSpec(t, rTor, rTor, rTor, rThL, rShL, rThR, rShR, rUa, qH, pHipX, pHipY, pHipZ))
+				t += dt
+			}
+			return t
+		}
+
 		fun replaySynthBipedal(
 			skel: HumanSkeleton,
 			head: Tracker,
@@ -761,6 +802,8 @@ class MountingResetFixesTest {
 					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(0.0, -4.0 * s, (45.0 * s) to (60.0 * s))
 				}
+				// v4.1 oracle: upright 3D leg excitation before post-squat UI glances.
+				t = appendLegExcite3d(frames, t, 0.0, 0.0)
 				// Post-squat stationary -5.3 deg right glance (4.0 s) + -12.0 deg UI turn (3.0 s, longer than 2.2 s trim!)
 				t = appendSynth(frames, t, 4.0) { tl ->
 					Triple(0.0, -5.3 * smoothCosRamp(tl), 0.0 to 0.0)
@@ -813,6 +856,8 @@ class MountingResetFixesTest {
 					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(0.0, 0.0, (45.0 * s) to (60.0 * s))
 				}
+				// v4.1 oracle: upright 3D leg excitation before -18/-25 deg UI head turns.
+				t = appendLegExcite3d(frames, t, 0.0, 0.0)
 				// 5.0 s coherent stationary UI head turn at -18.0 deg (body torso stays straight at 0 deg!)
 				t = appendSynth(frames, t, 5.0) { tl ->
 					Triple(0.0, -18.0 * smoothCosRamp(tl), 0.0 to 0.0)
@@ -893,6 +938,8 @@ class MountingResetFixesTest {
 					val s = 0.5 * (1.0 - cos(2.0 * PI * tl / 2.0))
 					Triple(30.0, 30.0, (45.0 * s) to (60.0 * s))
 				}
+				// v4.1 oracle: upright 3D leg excitation at +30 deg body yaw before -15 deg head glance.
+				t = appendLegExcite3d(frames, t, 30.0, 30.0, hip30X, hip30Z)
 				// Post-squat stationary at +30 deg body yaw while glancing -15 deg right relative to body (hy = +15 deg)
 				t = appendSynth(frames, t, 4.5, hip30X, hip30Z) { tl ->
 					Triple(30.0, 30.0 + (15.0 - 30.0) * smoothCosRamp(tl), 0.0 to 0.0)

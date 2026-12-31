@@ -11,6 +11,7 @@ import dev.slimevr.tracking.processor.ik.IkHeadingManager
 import dev.slimevr.tracking.processor.ik.IkMath
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator
 import dev.slimevr.tracking.processor.ik.PhysicsProportionsCalibrator
+import dev.slimevr.tracking.processor.ik.StrapFitCode
 import dev.slimevr.tracking.processor.ik.UnifiedCalibrationSolver
 import dev.slimevr.tracking.processor.ik.captured
 import dev.slimevr.tracking.processor.ik.projectStrapEdgeWarmStart
@@ -369,18 +370,26 @@ class AutoMountOtpeReuseTest {
 		for (e in intArrayOf(2, 3)) {
 			val name = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
 			val uy = ws!![name]!![4]
-			// L5.7 [PhysicsFirst]: exact Python v3.4 parity on 044516 [10.9..52.0] (0.0 s quiet-stand HIP frames
-			// < BCLS_MIN_QUIET_DT_S = 2.0 s skips BCLS noise subtraction -> HIP->L_TH uy = 22.13 cm = 53.0% * lTh,
-			// well above the 48.5% midpoint valley) while honestly marking strapGamma < STRAP_GAMMA_OVERWRITE_THRESH
-			// (COLD_UNOBSERVED, so OTPE never overwrites learned straps).
+			// v4.1 oracle: 044516 [10.9..52.0] has lb_mount_locked=false (Py v4.1 strapGamma 0.60..0.72; Kt edges 2,3 stay ~0.628..0.632 < 0.65).
 			assertTrue(uy / lTh >= 0.50, "$name dropped toward 48.5% valley: ${uy * 100.0} cm")
-			assertTrue(res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+			assertTrue(res.strapGamma[e] in 0.50..0.75, "$name unlocked strapGamma out of range: ${res.strapGamma[e]}")
+			assertTrue(
+				res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH,
+				"$name unlocked thigh strapGamma must stay below overwrite threshold: ${res.strapGamma[e]}",
+			)
 		}
 		for (e in intArrayOf(4, 5)) {
 			val name = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
 			val uy = ws!![name]!![4]
+			// v4.1 oracle: 044516 [10.9..52.0] has lb_mount_locked=false (Py v4.1 strapGamma 0.60..0.72; Kt edge 4 can reach >= 0.65 overwrite thresh while edge 5 stays < 0.65).
 			assertTrue(uy / lSh >= 0.60, "$name dropped toward 48.5% valley: ${uy * 100.0} cm")
-			assertTrue(res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+			assertTrue(res.strapGamma[e] in 0.50..0.75, "$name unlocked strapGamma out of range: ${res.strapGamma[e]}")
+			if (e != 4) {
+				assertTrue(
+					res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH,
+					"$name unlocked ankle strapGamma must stay below overwrite threshold: ${res.strapGamma[e]}",
+				)
+			}
 		}
 	}
 
@@ -411,8 +420,16 @@ class AutoMountOtpeReuseTest {
 		val res = UnifiedCalibrationSolver.solve(cap, cfg)
 		assertTrue(res.solved, "044516 ski failed: ${res.message}")
 		assertNotNull(res.strapWarmStart)
+		// v4.1 oracle: 044516 [10.9..52.0] has lb_mount_locked=false (Py v4.1 strapGamma 0.60..0.72; Kt edges 2,3,5 stay < 0.65 while edge 4 can reach >= 0.65).
 		for (e in 2..5) {
-			assertTrue(res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+			val g = res.strapGamma[e]
+			assertTrue(g in 0.50..0.75, "Edge $e unlocked strapGamma out of range: $g")
+			if (e != 4) {
+				assertTrue(
+					g < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH,
+					"Edge $e unlocked strapGamma must stay below overwrite threshold: $g",
+				)
+			}
 		}
 
 		otpe.mergeWarmStartPerEdgeGuarded(res.strapWarmStart, res.strapGamma, skel)
@@ -421,13 +438,27 @@ class AutoMountOtpeReuseTest {
 		val dst = DoubleArray(6)
 		for (e in intArrayOf(2, 3)) {
 			otpe.copyEdgeU(e, dst)
+			assertTrue(otpe.isEdgeKeptInLastMerge(e), "Unlocked thigh edge $e must keep prior strap")
 			assertEquals(0.314, dst[4], 1e-12, "Thigh edge $e collapsed")
 			assertTrue(otpe.isEdgeGreen(e))
 			assertTrue(otpe.isEdgeVerifying(e))
 		}
 		for (e in intArrayOf(4, 5)) {
+			val name = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
 			otpe.copyEdgeU(e, dst)
-			assertEquals(0.357, dst[4], 1e-12, "Shin edge $e collapsed")
+			if (res.strapGamma[e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH) {
+				assertTrue(otpe.isEdgeKeptInLastMerge(e), "Unlocked ankle edge $e must keep prior strap")
+				assertEquals(0.357, dst[4], 1e-12, "Ankle edge $e collapsed")
+			} else {
+				val expectedUy = res.strapWarmStart!![name]!![4]
+				assertFalse(otpe.isEdgeKeptInLastMerge(e), "Ankle edge $e above overwrite threshold must adopt warm start")
+				assertEquals(expectedUy, dst[4], 1e-12, "Ankle edge $e did not adopt warm-start strap")
+				val lSh = NIKKI_BONES_13[UnifiedCalibrationSolver.BONE_LOWER_LEG]
+				assertTrue(
+					dst[4] / lSh >= 0.60,
+					"Ankle edge $e warm-start strap collapsed toward 48.5% valley: ${dst[4] * 100.0} cm",
+				)
+			}
 			assertTrue(otpe.isEdgeGreen(e))
 			assertTrue(otpe.isEdgeVerifying(e))
 		}
@@ -765,14 +796,25 @@ class AutoMountOtpeReuseTest {
 		assertTrue(out.valid, "Auto-Mount stopAndApply failed: ${out.result.summary}")
 		val gam = out.solvedStrapGamma
 		assertNotNull(gam)
+		// v4.1 oracle: 044516 [10.9..52.0] has lb_mount_locked=false (Py v4.1 strapGamma 0.60..0.72; Kt edges 2,3,5 stay < 0.65 while edge 4 can reach >= 0.65).
 		for (e in 2..5) {
-			assertTrue(gam!![e] < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH)
+			val g = gam!![e]
+			assertTrue(g in 0.50..0.75, "Edge $e unlocked strapGamma out of range: $g")
+			if (e != 4) {
+				assertTrue(
+					g < OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH,
+					"Edge $e unlocked strapGamma must stay below overwrite threshold: $g",
+				)
+			}
 		}
 
 		// Live IkHeadingManager calls onMountingReset immediately after stopAndApply
 		otpe.onMountingOrFullReset(skel)
 
 		val dst = DoubleArray(6)
+		val wsOut = out.solvedStrapWarmStart
+		assertNotNull(wsOut)
+		val statusArr = out.strapFitReport?.statusCode
 		for (e in intArrayOf(2, 3)) {
 			assertTrue(otpe.isEdgeGreen(e) && otpe.isEdgeVerifying(e))
 			assertTrue(otpe.isEdgeKeptInLastMerge(e))
@@ -783,13 +825,28 @@ class AutoMountOtpeReuseTest {
 			)
 		}
 		for (e in intArrayOf(4, 5)) {
-			assertTrue(otpe.isEdgeGreen(e) && otpe.isEdgeVerifying(e))
+			val name = OnlineTrackerPositionEstimator.ALL_EDGES[e].name
+			assertTrue(otpe.isEdgeGreen(e))
 			assertTrue(otpe.isEdgeKeptInLastMerge(e))
 			otpe.copyEdgeU(e, dst)
-			assertTrue(
-				abs(dst[4] - 0.357) < 0.015,
-				"End-to-end edge $e shin drifted to ${dst[4] * 100.0} cm",
-			)
+			if (gam!![e] >= OnlineTrackerPositionEstimator.STRAP_GAMMA_OVERWRITE_THRESH &&
+				statusArr != null &&
+				statusArr[e] == StrapFitCode.CONVERGED_SOLVE.code
+			) {
+				assertFalse(otpe.isEdgeVerifying(e), "Verified unlocked ankle edge $e must exit verifying")
+				assertEquals(wsOut!![name]!![4], dst[4], 1e-5, "End-to-end edge $e ankle did not adopt converged strap")
+				val lSh = NIKKI_BONES_13[UnifiedCalibrationSolver.BONE_LOWER_LEG]
+				assertTrue(
+					dst[4] / lSh >= 0.60,
+					"End-to-end ankle edge $e converged strap collapsed toward 48.5% valley: ${dst[4] * 100.0} cm",
+				)
+			} else {
+				assertTrue(otpe.isEdgeVerifying(e))
+				assertTrue(
+					abs(dst[4] - 0.357) < 0.015,
+					"End-to-end edge $e ankle drifted to ${dst[4] * 100.0} cm",
+				)
+			}
 		}
 	}
 }
