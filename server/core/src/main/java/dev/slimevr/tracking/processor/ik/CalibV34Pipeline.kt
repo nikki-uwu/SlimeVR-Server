@@ -698,6 +698,7 @@ internal object CalibV34Pipeline {
 			evaluated = BooleanArray(NUM_IMU) { c -> polarity.evaluated[perm[c]] },
 			votes = IntArray(NUM_IMU) { c -> polarity.votes[perm[c]] },
 			vertCorr = DoubleArray(NUM_IMU) { c -> polarity.vertCorr[perm[c]] },
+			decision = Array(NUM_IMU) { c -> polarity.decision[perm[c]] },
 		)
 
 		// 4. Re-run R5 regimes on canonical permuted sensors (runAutoid=false) so
@@ -798,6 +799,10 @@ internal object CalibV34Pipeline {
 			chestSagGuardW = reReg.chestSagGuardW,
 			lyingOnlyClip = reReg.lyingOnlyClip,
 			anchorScoreTs = reReg.anchorScoreTs,
+			standAnchorCleanUsedFallback = reReg.standAnchorCleanUsedFallback,
+			autoidReason = regimes.autoidReason,
+			autoidWithheldSamples = regimes.autoidWithheldSamples,
+			autoidConfirmationMargin = regimes.autoidConfirmationMargin,
 		)
 		return Pair(newPol, mergedReg)
 	}
@@ -1642,6 +1647,9 @@ internal object CalibV34Pipeline {
 			floorHeightWarning = fs.floorHeightWarning,
 			lyingOnlyClip = r8Cur.lyingOnlyClip,
 			imuYBiasMps2 = r8Cur.imuYBiasMps2,
+			rStandI0 = r8Cur.rStandI0,
+			rStandAnchorSource = r8Cur.rStandAnchorSource,
+			rStandChestYawIdx = r8Cur.rStandChestYawIdx,
 		)
 		CalibV34BodySolver.aliasSolvedSnapshot(r8Cur, updated)
 		return updated

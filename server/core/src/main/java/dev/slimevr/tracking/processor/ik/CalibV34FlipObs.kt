@@ -620,9 +620,15 @@ internal object CalibV34FlipObs {
 			sigmaGlobalDeg <= SIGMA_GLOBAL_THRESH_DEG &&
 			!gRes.singular
 
+		val anchorSource = r8.rStandAnchorSource
+		val hmdYawStandRad = if (anchorSource == "stand_anchor_clean") {
+			regimes.hmdYawStandCleanRad
+		} else {
+			regimes.hmdYawStandRad
+		}
 		val holdExport = applyProvisionalHoldExport(
 			globalRoomYawObs = globalRoomYawObs,
-			hmdYawStandRad = regimes.hmdYawStandRad,
+			hmdYawStandRad = hmdYawStandRad,
 			r8 = r8,
 			r9 = r9,
 		)
@@ -1507,6 +1513,9 @@ internal object CalibV34FlipObs {
 		channelResiduals = base.channelResiduals,
 		nfev = base.nfev,
 		wallS = base.wallS,
+		rStandI0 = base.rStandI0,
+		rStandAnchorSource = base.rStandAnchorSource,
+		rStandChestYawIdx = base.rStandChestYawIdx,
 	)
 
 	private fun buildPerturbedArmResult(
@@ -1553,6 +1562,9 @@ internal object CalibV34FlipObs {
 		bentElbowOk = base.bentElbowOk,
 		nCleanGeom = base.nCleanGeom,
 		armRmsM = base.armRmsM,
+		available = base.available,
+		forearmEvidence = base.forearmEvidence,
+		rStandUaYawReferenceIdx = base.rStandUaYawReferenceIdx,
 	)
 
 	/**

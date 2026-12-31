@@ -555,7 +555,7 @@ class CalibV34FlipObsParityTest {
 		assertEquals(golden.bool("r12.tau_locked_zero"), r12.tauLockedZero)
 
 		val psi0RDeg = -IkMath.wrapDeg(r12.psiBody0ExportRad * RAD2DEG)
-		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
+		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - resolvedHmdYawStandRad(res)) * RAD2DEG)
 		assertEquals(-golden.dbl("r12.psi_body0_export_deg"), psi0RDeg, 0.50)
 		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.50)
 		assertEquals(golden.dbl("r12.sigma_global_deg"), r12.sigmaGlobalDeg, 0.60)
@@ -578,7 +578,7 @@ class CalibV34FlipObsParityTest {
 		assertEquals("PROVISIONAL_HOLD", r12.globalHeadingStatus)
 		assertTrue(r12.sigmaGlobalDeg > 1000.0, "Expected unobservable sigG > 1000 deg, got ${r12.sigmaGlobalDeg}")
 		assertFalse(r12.localObs[IMU_L_TH] || r12.localObs[IMU_R_TH] || r12.localObs[IMU_L_SH] || r12.localObs[IMU_R_SH])
-		assertEquals(res.regimes.hmdYawStandRad, r12.psiBody0ExportRad, 1e-12)
+		assertEquals(resolvedHmdYawStandRad(res), r12.psiBody0ExportRad, 1e-12)
 
 		// Verify dPsiHold preserves r_right identically
 		val rY = DoubleArray(9)
@@ -604,8 +604,9 @@ class CalibV34FlipObsParityTest {
 		assertEquals(3, res.polarity.opIdx[IMU_HIP], "Expected Rz180 opIdx=3 on HIP")
 		assertTrue(r10.gpcbSlips.any { it.imuSlot == IMU_R_TH && abs(it.splitTimeS - 32.5) < 2.0 })
 
-		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
-		val u1Diag = "hmdYaw=${res.regimes.hmdYawStandRad} cPsi0=${res.coarse.psiBody0Rad} cGlob=${res.coarse.globalRoomYawObs} " +
+		val hmdYawResolved = resolvedHmdYawStandRad(res)
+		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - hmdYawResolved) * RAD2DEG)
+		val u1Diag = "hmdYaw=$hmdYawResolved src=${res.r8Final.rStandAnchorSource} cPsi0=${res.coarse.psiBody0Rad} cGlob=${res.coarse.globalRoomYawObs} " +
 			"r8InitPsi0=${res.r8Initial.psiBody0Rad} r8FinPsi0=${res.r8Final.psiBody0Rad} hcObs=${res.r8Final.hcYawObs} " +
 			"r12Psi0=${r12.psiBody0ExportRad} status=${r12.globalHeadingStatus} sigG=${r12.sigmaGlobalDeg}"
 		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.60, "user1_134508_fts ancR mismatch [$u1Diag]")
@@ -623,7 +624,7 @@ class CalibV34FlipObsParityTest {
 		val expHipDrift = golden.bool("r8_final.imu.HIP.drift_active")
 		assertEquals(expHipDrift, res.r8Final.driftActive[IMU_HIP], "user2_235908_fts HIP drift_active mismatch")
 		assertEquals(golden.dbl("r8_final.imu.HIP.drift_max_span_deg"), res.r8Final.driftMaxSpanDeg[IMU_HIP], 0.50)
-		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - res.regimes.hmdYawStandRad) * RAD2DEG)
+		val ancRDeg = -IkMath.wrapDeg((r12.psiBody0ExportRad - resolvedHmdYawStandRad(res)) * RAD2DEG)
 		assertEquals(golden.dbl("r12.ancR_export_deg"), ancRDeg, 0.60)
 		assertEquals("OBSERVED", r12.globalHeadingStatus)
 		assertEquals(golden.int("r12.local_obs_count"), r12.localObsCount)
@@ -815,6 +816,12 @@ class CalibV34FlipObsParityTest {
 				1000.0
 			assertEquals(0.0, driftMm, 0.0, "Non-zero R12 lock drift on $eName: $driftMm mm")
 		}
+	}
+
+	private fun resolvedHmdYawStandRad(res: CalibV34PipelineResult): Double = if (res.r8Final.rStandAnchorSource == "stand_anchor_clean") {
+		res.regimes.hmdYawStandCleanRad
+	} else {
+		res.regimes.hmdYawStandRad
 	}
 
 	private fun runGoldenCase(caseId: String): Pair<CalibV34GoldenCase, CalibV34PipelineResult> {

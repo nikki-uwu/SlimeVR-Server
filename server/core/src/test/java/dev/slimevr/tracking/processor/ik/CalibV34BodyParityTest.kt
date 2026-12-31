@@ -260,6 +260,7 @@ class CalibV34BodyParityTest {
 			thighLCos = inpShift.regimes.thighLCos,
 			thighRCos = inpShift.regimes.thighRCos,
 			standAnchorCleanIdx = inpShift.regimes.standAnchorCleanIdx,
+			standAnchorCleanUsedFallback = inpShift.regimes.standAnchorCleanUsedFallback,
 			hmdYawStandCleanRad = inpShift.regimes.hmdYawStandCleanRad,
 			yStandCleanM = inpShift.regimes.yStandCleanM + shiftM,
 			standMaskClean = inpShift.regimes.standMaskClean,
@@ -623,8 +624,8 @@ class CalibV34BodyParityTest {
 			if (gc.strOrNull("r5.R_stand.$nm") != null) gc.dblList("r5.R_stand.$nm") else IkMath.identityMat3()
 		}
 		val vXz = computeHeadVxzMps(precond.sensors[S_HEAD]!!, dtS)
-		val useCleanAnchor = gc.strOrNull("r5.stand_anchor_clean.i0") != null &&
-			!(gc.strOrNull("r5.stand_anchor_clean.used_fallback")?.toBoolean() ?: false)
+		val usedFallbackClean = gc.strOrNull("r5.stand_anchor_clean.used_fallback")?.toBoolean() ?: false
+		val useCleanAnchor = gc.strOrNull("r5.stand_anchor_clean.i0") != null && !usedFallbackClean
 		val i0Clean = if (useCleanAnchor) gc.int("r5.stand_anchor_clean.i0") else gc.int("r5.stand_anchor.i0")
 		val yawClean = if (useCleanAnchor) {
 			gc.strOrNull("r5.stand_anchor_clean.hmd_yaw_stand_rad")?.toDoubleOrNull() ?: gc.dbl("r5.stand_anchor.hmd_yaw_stand_rad")
@@ -655,6 +656,7 @@ class CalibV34BodyParityTest {
 			thighLCos = FloatArray(nGrid) { 1f },
 			thighRCos = FloatArray(nGrid) { 1f },
 			standAnchorCleanIdx = i0Clean,
+			standAnchorCleanUsedFallback = usedFallbackClean,
 			hmdYawStandCleanRad = yawClean,
 			yStandCleanM = yStandClean,
 			nonSeatedCleanW = if (gc.hasArray("r5.clean.non_seated_clean_w")) toFloatArray(gc.readF64("r5.clean.non_seated_clean_w")) else null,

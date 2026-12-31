@@ -471,6 +471,10 @@ internal object CalibV34Regimes {
 			chestSagGuardW = reg.chestSagGuardW,
 			lyingOnlyClip = cleanReg.lyingOnlyClip,
 			anchorScoreTs = effAnchor.anchorScoreTs,
+			standAnchorCleanUsedFallback = anchorClean.usedFallback,
+			autoidReason = autoid.reason,
+			autoidWithheldSamples = autoid.withheldSamples,
+			autoidConfirmationMargin = autoid.confirmationMargin,
 		)
 	}
 
@@ -1988,6 +1992,7 @@ internal object CalibV34Regimes {
 		val hmdYawStandRad: Double,
 		val yStandM: Double,
 		val bodyOmega035Dps: FloatArray,
+		val usedFallback: Boolean = false,
 	)
 
 	private fun selectStandAnchorClean(
@@ -2005,7 +2010,7 @@ internal object CalibV34Regimes {
 		sosScratch: SosFilterScratch,
 		n: Int,
 	): StandAnchorCleanResult {
-		if (n == 0) return StandAnchorCleanResult(0, 0.0, 0.0, hmd.yHighM, FloatArray(0))
+		if (n == 0) return StandAnchorCleanResult(0, 0.0, 0.0, hmd.yHighM, FloatArray(0), usedFallback = true)
 		val headOk = BooleanArray(n) { hmd.obs[it] && hmd.headOmegaCleanOk[it] }
 		val bothOk = BooleanArray(n) { headOk[it] && imuOmOkClean[it] }
 
@@ -2141,6 +2146,7 @@ internal object CalibV34Regimes {
 			}
 		}
 
+		val usedFallback = bestPrimIdx < 0
 		val i0 = when {
 			bestPrimIdx >= 0 -> bestPrimIdx
 			bestFbIntIdx >= 0 -> bestFbIntIdx
@@ -2163,7 +2169,7 @@ internal object CalibV34Regimes {
 		}
 		val hmdYawStand = if (cnt > 0) atan2(sinS / cnt, cosS / cnt) else hmd.hmdYawRad[i0].toDouble()
 		val yStand = if (hmd.headYM[i0].isFinite()) hmd.headYM[i0].toDouble() else hmd.yHighM
-		return StandAnchorCleanResult(i0, i0 * DT_GRID, hmdYawStand, yStand, bodyOm035)
+		return StandAnchorCleanResult(i0, i0 * DT_GRID, hmdYawStand, yStand, bodyOm035, usedFallback = usedFallback)
 	}
 
 	private fun getStrapQuats(
@@ -3509,6 +3515,17 @@ internal object CalibV34Regimes {
 		val lrSnr: Double,
 		val margin: Double = 0.0,
 		val armSidesKnown: Boolean = false,
+		val reason: String = "",
+		val withheldSamples: Int = 0,
+		val confirmationMargin: Double = Double.NaN,
+		val activeMask: Int = 0,
+		val movableMask: Int = 0,
+		val optMask: Int = 0,
+	)
+
+	private class AutoIdInternalResult(
+		val outcome: AutoIdOutcome,
+		val isolated: BooleanArray?,
 	)
 
 	private class JointPairFit(
@@ -3524,6 +3541,125 @@ internal object CalibV34Regimes {
 		val snr: Double,
 	)
 
+	private fun countDerivObsWithMask(flags: ByteArray, winMask: BooleanArray?): Int {
+		var c = 0
+		if (winMask == null) {
+			for (i in flags.indices) {
+				if ((flags[i].toInt() and FLAG_DERIV_OBS) != 0) c++
+			}
+		} else {
+			for (i in flags.indices) {
+				if ((flags[i].toInt() and FLAG_DERIV_OBS) != 0 && winMask[i]) c++
+			}
+		}
+		return c
+	}
+
+	private fun permMatchesOnMask(a: IntArray, b: IntArray, mask: Int): Boolean {
+		for (imu in 0 until NUM_IMU) {
+			if ((mask and (1 shl imu)) != 0 && a[imu] != b[imu]) return false
+		}
+		return true
+	}
+
+	/** Find unsupported motion before choosing which joints form the tree. */
+	private fun isolatedAcceleration(
+		allNodes: IntArray,
+		nNodes: Int,
+		movableMask: Int,
+		pairFit: Array<Array<JointPairFit?>>,
+		bsMap: Array<CalibV34BandSensor?>,
+		kMap: Array<Array<FloatArray>?>,
+		n: Int,
+	): BooleanArray {
+		val isolated = BooleanArray(n)
+		if (nNodes == 0 || n == 0) return isolated
+		val isMovableNode = BooleanArray(nNodes)
+		for (i in 0 until nNodes) {
+			val sIdx = allNodes[i]
+			if (sIdx >= NUM_OPT) {
+				val imu = sIdx - NUM_OPT
+				if ((movableMask and (1 shl imu)) != 0) isMovableNode[i] = true
+			}
+		}
+		val chunkSize = 4096
+		val closest = Array(nNodes) { DoubleArray(chunkSize) }
+		var t0 = 0
+		while (t0 < n) {
+			val len = min(chunkSize, n - t0)
+			for (k in 0 until nNodes) {
+				val arr = closest[k]
+				for (t in 0 until len) arr[t] = Double.POSITIVE_INFINITY
+			}
+			for (i in 0 until nNodes) {
+				val na = allNodes[i]
+				val bsA = bsMap[na] ?: continue
+				val kA = kMap[na] ?: continue
+				val flA = bsA.flags
+				for (j in i + 1 until nNodes) {
+					val nb = allNodes[j]
+					val pf = pairFit[na][nb] ?: continue
+					val bsB = bsMap[nb] ?: continue
+					val kB = kMap[nb] ?: continue
+					val flB = bsB.flags
+					val cp = cos(pf.psiRToC)
+					val sp = sin(pf.psiRToC)
+					val ur0 = pf.uR[0]
+					val ur1 = pf.uR[1]
+					val ur2 = pf.uR[2]
+					val uc0 = pf.uC[0]
+					val uc1 = pf.uC[1]
+					val uc2 = pf.uC[2]
+					val ci = closest[i]
+					val cj = closest[j]
+					for (t in 0 until len) {
+						val idx = t0 + t
+						if (!hasFlag(flA, idx, FLAG_DERIV_OBS) || !hasFlag(flB, idx, FLAG_DERIV_OBS)) {
+							continue
+						}
+						val pa0 = bsA.ax[idx].toDouble() + kA[0][idx].toDouble() * ur0 + kA[1][idx].toDouble() * ur1 + kA[2][idx].toDouble() * ur2
+						val pa1 = bsA.ay[idx].toDouble() + kA[3][idx].toDouble() * ur0 + kA[4][idx].toDouble() * ur1 + kA[5][idx].toDouble() * ur2
+						val pa2 = bsA.az[idx].toDouble() + kA[6][idx].toDouble() * ur0 + kA[7][idx].toDouble() * ur1 + kA[8][idx].toDouble() * ur2
+						val pb0 = bsB.ax[idx].toDouble() + kB[0][idx].toDouble() * uc0 + kB[1][idx].toDouble() * uc1 + kB[2][idx].toDouble() * uc2
+						val pb1 = bsB.ay[idx].toDouble() + kB[3][idx].toDouble() * uc0 + kB[4][idx].toDouble() * uc1 + kB[5][idx].toDouble() * uc2
+						val pb2 = bsB.az[idx].toDouble() + kB[6][idx].toDouble() * uc0 + kB[7][idx].toDouble() * uc1 + kB[8][idx].toDouble() * uc2
+						val d0 = (cp * pa0 + sp * pa2) - pb0
+						val d1 = pa1 - pb1
+						val d2 = (-sp * pa0 + cp * pa2) - pb2
+						val err = d0 * d0 + d1 * d1 + d2 * d2
+						if (err < ci[t]) ci[t] = err
+						if (err < cj[t]) cj[t] = err
+					}
+				}
+			}
+			for (t in 0 until len) {
+				var totalError = 0.0
+				for (k in 0 until nNodes) {
+					val v = closest[k][t]
+					// A missing partner is no evidence for or against any assignment.
+					val clean = if (v == Double.POSITIVE_INFINITY) 0.0 else v
+					closest[k][t] = clean
+					totalError += clean
+				}
+				// Challenge times when one IMU disagrees at even its best joint more
+				// than all peers combined. Coherent motion elsewhere can be arbitrarily
+				// energetic without providing evidence for that IMU's assignment.
+				var anySuspect = false
+				for (k in 0 until nNodes) {
+					if (!isMovableNode[k]) continue
+					val ck = closest[k][t]
+					if (ck > totalError - ck) {
+						anySuspect = true
+						break
+					}
+				}
+				if (anySuspect) isolated[t0 + t] = true
+			}
+			t0 += len
+		}
+		return isolated
+	}
+
 	private fun runBlindAutoId(
 		precond: CalibV34PrecondResult,
 		bodyBand: CalibV34BandCopy,
@@ -3531,9 +3667,51 @@ internal object CalibV34Regimes {
 		anchorI0: Int,
 	): AutoIdOutcome {
 		val n = precond.nGrid
+		val first = identifyAutoId(precond, bodyBand, polarity, anchorI0, winMask = null, confirm = false)
+		val isolated = first.isolated ?: return first.outcome
+		var withheld = 0
+		for (b in isolated) {
+			if (b) withheld++
+		}
+		if (withheld == 0) return first.outcome
+
+		// Repeat the complete search with identical withheld times for every
+		// competitor. Never promote a runner-up or break a tie by deleting data.
+		val confirmMask = BooleanArray(n) { !isolated[it] }
+		val check = identifyAutoId(precond, bodyBand, polarity, anchorI0, winMask = confirmMask, confirm = true).outcome
+		val sameMovable = first.outcome.movableMask == check.movableMask
+		val sameOpt = first.outcome.optMask == check.optMask
+		val samePerm = sameMovable && permMatchesOnMask(first.outcome.permToCanonical, check.permToCanonical, first.outcome.activeMask)
+		val confirmed = check.identified && sameMovable && sameOpt && samePerm
+		return AutoIdOutcome(
+			permToCanonical = first.outcome.permToCanonical,
+			identified = if (confirmed) first.outcome.identified else false,
+			swapped = first.outcome.swapped,
+			lrConfident = first.outcome.lrConfident,
+			lrSnr = first.outcome.lrSnr,
+			margin = first.outcome.margin,
+			armSidesKnown = first.outcome.armSidesKnown,
+			reason = if (confirmed) "" else "assignment_depends_on_isolated_motion",
+			withheldSamples = withheld,
+			confirmationMargin = check.margin,
+			activeMask = first.outcome.activeMask,
+			movableMask = first.outcome.movableMask,
+			optMask = first.outcome.optMask,
+		)
+	}
+
+	private fun identifyAutoId(
+		precond: CalibV34PrecondResult,
+		bodyBand: CalibV34BandCopy,
+		polarity: CalibV34PolarityResult,
+		anchorI0: Int,
+		winMask: BooleanArray?,
+		confirm: Boolean,
+	): AutoIdInternalResult {
+		val n = precond.nGrid
 		val identity = IntArray(NUM_IMU) { it }
 		if (n < AUTOID_MIN_EXC) {
-			return AutoIdOutcome(identity, false, false, false, 0.0)
+			return AutoIdInternalResult(AutoIdOutcome(identity, false, false, false, 0.0), null)
 		}
 
 		// Classify IMU slots in canonical Python ALL_IMU_ORDER
@@ -3543,35 +3721,47 @@ internal object CalibV34Regimes {
 		val isPinned = BooleanArray(NUM_IMU)
 		val movableSlots = IntArray(NUM_IMU)
 		var nMovable = 0
+		var activeMask = 0
+		var movableMask = 0
 
 		for (imu in ALL_IMU_ORDER) {
 			val sIdx = imuToSensor(imu)
 			val ps = precond.sensors[sIdx]
 			val bs = bodyBand.sensors[sIdx]
-			if (ps == null || bs == null || countFlag(bs.flags, FLAG_DERIV_OBS) < AUTOID_MIN_EXC) {
+			if (ps == null || bs == null || countDerivObsWithMask(bs.flags, winMask) < AUTOID_MIN_EXC) {
 				continue
 			}
 			activeImus[nActive++] = imu
 			isActive[imu] = true
+			activeMask = activeMask or (1 shl imu)
 			if (!ps.hasAcceleration || polarity.quarantined[imu]) {
 				isPinned[imu] = true
 			} else {
 				movableSlots[nMovable++] = imu
+				movableMask = movableMask or (1 shl imu)
 			}
 		}
 
 		val optPresent = IntArray(NUM_OPT)
 		var nOpt = 0
+		var optMask = 0
 		for (o in 0 until NUM_OPT) {
 			val bs = bodyBand.sensors[o]
-			if (bs != null && countFlag(bs.flags, FLAG_DERIV_OBS) >= AUTOID_MIN_EXC) {
+			if (bs != null && countDerivObsWithMask(bs.flags, winMask) >= AUTOID_MIN_EXC) {
 				optPresent[nOpt++] = o
+				optMask = optMask or (1 shl o)
 			}
 		}
 
 		if (nMovable < 2) {
 			val noArms = !isActive[IMU_L_UA] && !isActive[IMU_R_UA]
-			return AutoIdOutcome(identity, false, false, false, 0.0, 0.0, noArms)
+			return AutoIdInternalResult(
+				AutoIdOutcome(
+					identity, false, false, false, 0.0, 0.0, noArms,
+					activeMask = activeMask, movableMask = movableMask, optMask = optMask,
+				),
+				null,
+			)
 		}
 
 		// Gather per-sensor K (using precomputed bodyBand.k or fallback)
@@ -3602,7 +3792,7 @@ internal object CalibV34Regimes {
 			for (j in i + 1 until nNodes) {
 				val nb = allNodes[j]
 				if (na < NUM_OPT && nb < NUM_OPT) continue
-				val fit = scoreJointPair(bsMap[nb]!!, kMap[nb]!!, bsMap[na]!!, kMap[na]!!, n)
+				val fit = scoreJointPair(bsMap[nb]!!, kMap[nb]!!, bsMap[na]!!, kMap[na]!!, winMask, n)
 				if (fit != null) {
 					pairFit[na][nb] = fit
 					pairFit[nb][na] = JointPairFit(
@@ -3627,7 +3817,7 @@ internal object CalibV34Regimes {
 		val candCost = candPair.second
 		val bestTreeAssign = candList[0].copyOf()
 
-		return scoreAutoIdWithLr(
+		val scored = scoreAutoIdWithLr(
 			precond = precond,
 			bodyBand = bodyBand,
 			isActive = isActive,
@@ -3642,8 +3832,18 @@ internal object CalibV34Regimes {
 			bsMap = bsMap,
 			kMap = kMap,
 			anchorI0 = anchorI0,
+			winMask = winMask,
+			activeMask = activeMask,
+			movableMask = movableMask,
+			optMask = optMask,
 			n = n,
 		)
+		val isolated = if (scored.identified && !confirm) {
+			isolatedAcceleration(allNodes, nNodes, movableMask, pairFit, bsMap, kMap, n)
+		} else {
+			null
+		}
+		return AutoIdInternalResult(scored, isolated)
 	}
 
 	private class AutoIdTreeEdges(
@@ -3977,6 +4177,10 @@ internal object CalibV34Regimes {
 		bsMap: Array<CalibV34BandSensor?>,
 		kMap: Array<Array<FloatArray>?>,
 		anchorI0: Int,
+		winMask: BooleanArray?,
+		activeMask: Int,
+		movableMask: Int,
+		optMask: Int,
 		n: Int,
 	): AutoIdOutcome {
 		var hasHead = false
@@ -3984,18 +4188,13 @@ internal object CalibV34Regimes {
 			if (optPresent[k] == S_HEAD) hasHead = true
 		}
 		var lrTh = LrWidthResult(false, 0.0, 0.0)
-		var lrSh = LrWidthResult(false, 0.0, 0.0)
-		val refSlot = when {
-			isActive[IMU_HIP] && !isPinned[IMU_HIP] -> IMU_HIP
-			isActive[IMU_WAIST] && !isPinned[IMU_WAIST] -> IMU_WAIST
-			isActive[IMU_CHEST] && !isPinned[IMU_CHEST] -> IMU_CHEST
-			else -> -1
-		}
+		// Only direct hip joints measure hip width. Knee edges pair the ankles.
+		val refSlot = if (isActive[IMU_HIP] && !isPinned[IMU_HIP]) IMU_HIP else -1
 		if (refSlot >= 0 && hasHead) {
 			val refTid = bestTreeAssign[refSlot]
 			val psiHToRef = estimateHeadToRefPsi(refSlot, bestTreeAssign, isActive, isPinned, pairFit)
-			val eRightLoc = computeRefRightLocal(precond, bodyBand, imuToSensor(refTid), psiHToRef, anchorI0, n)
-			if (isActive[IMU_L_TH] && isActive[IMU_R_TH] && !isPinned[IMU_L_TH] && !isPinned[IMU_R_TH]) {
+			val eRightLoc = computeRefRightLocal(precond, bodyBand, imuToSensor(refTid), psiHToRef, anchorI0, winMask, n)
+			if (eRightLoc != null && isActive[IMU_L_TH] && isActive[IMU_R_TH] && !isPinned[IMU_L_TH] && !isPinned[IMU_R_TH]) {
 				lrTh = estimateLrWidthIrls(
 					imuToSensor(refTid),
 					imuToSensor(bestTreeAssign[IMU_L_TH]),
@@ -4004,51 +4203,28 @@ internal object CalibV34Regimes {
 					bsMap,
 					kMap,
 					eRightLoc,
-					n,
-				)
-			}
-			if (isActive[IMU_L_SH] && isActive[IMU_R_SH] && !isPinned[IMU_L_SH] && !isPinned[IMU_R_SH]) {
-				lrSh = estimateLrWidthIrls(
-					imuToSensor(refTid),
-					imuToSensor(bestTreeAssign[IMU_L_SH]),
-					imuToSensor(bestTreeAssign[IMU_R_SH]),
-					pairFit,
-					bsMap,
-					kMap,
-					eRightLoc,
+					winMask,
 					n,
 				)
 			}
 		}
 
-		val lrObservable = lrTh.observable || lrSh.observable
-		val lrSnr = max(lrTh.snr, lrSh.snr)
+		val lrObservable = lrTh.observable
+		val lrSnr = lrTh.snr
 
 		val nCand = candList.size
 		val totCosts = DoubleArray(nCand)
 		for (k in 0 until nCand) {
 			val a = candList[k]
 			var pen = 0.0
-			if (lrObservable) {
-				if (isActive[IMU_L_TH] && isActive[IMU_R_TH] && lrTh.observable) {
-					val okTh = if (lrTh.widthM > 0.0) {
-						a[IMU_L_TH] == bestTreeAssign[IMU_L_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_R_TH]
-					} else {
-						a[IMU_L_TH] == bestTreeAssign[IMU_R_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_L_TH]
-					}
-					if (!okTh) {
-						pen += 0.35
-					}
+			if (lrObservable && isActive[IMU_L_TH] && isActive[IMU_R_TH]) {
+				val okTh = if (lrTh.widthM > 0.0) {
+					a[IMU_L_TH] == bestTreeAssign[IMU_L_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_R_TH]
+				} else {
+					a[IMU_L_TH] == bestTreeAssign[IMU_R_TH] && a[IMU_R_TH] == bestTreeAssign[IMU_L_TH]
 				}
-				if (isActive[IMU_L_SH] && isActive[IMU_R_SH] && lrSh.observable) {
-					val okSh = if (lrSh.widthM > 0.0) {
-						a[IMU_L_SH] == bestTreeAssign[IMU_L_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_R_SH]
-					} else {
-						a[IMU_L_SH] == bestTreeAssign[IMU_R_SH] && a[IMU_R_SH] == bestTreeAssign[IMU_L_SH]
-					}
-					if (!okSh) {
-						pen += 0.35
-					}
+				if (!okTh) {
+					pen += 0.35
 				}
 			}
 			totCosts[k] = candCost[k] + pen
@@ -4084,6 +4260,9 @@ internal object CalibV34Regimes {
 			lrSnr = lrSnr,
 			margin = margin,
 			armSidesKnown = armSidesKnown,
+			activeMask = activeMask,
+			movableMask = movableMask,
+			optMask = optMask,
 		)
 	}
 
@@ -4128,12 +4307,18 @@ internal object CalibV34Regimes {
 		kC: Array<FloatArray>,
 		bsR: CalibV34BandSensor,
 		kR: Array<FloatArray>,
+		winMask: BooleanArray?,
 		n: Int,
 	): JointPairFit? {
 		// Find indices where both deriv_obs are true
 		var okCnt = 0
 		for (i in 0 until n) {
-			if (hasFlag(bsC.flags, i, FLAG_DERIV_OBS) && hasFlag(bsR.flags, i, FLAG_DERIV_OBS)) okCnt++
+			if (hasFlag(bsC.flags, i, FLAG_DERIV_OBS) &&
+				hasFlag(bsR.flags, i, FLAG_DERIV_OBS) &&
+				(winMask == null || winMask[i])
+			) {
+				okCnt++
+			}
 		}
 		if (okCnt < AUTOID_MIN_EXC) return null
 
@@ -4142,7 +4327,12 @@ internal object CalibV34Regimes {
 		var p = 0
 		var highCnt = 0
 		for (i in 0 until n) {
-			if (!hasFlag(bsC.flags, i, FLAG_DERIV_OBS) || !hasFlag(bsR.flags, i, FLAG_DERIV_OBS)) continue
+			if (!hasFlag(bsC.flags, i, FLAG_DERIV_OBS) ||
+				!hasFlag(bsR.flags, i, FLAG_DERIV_OBS) ||
+				(winMask != null && !winMask[i])
+			) {
+				continue
+			}
 			val nc = sqrt(sq(bsC.ax[i].toDouble()) + sq(bsC.ay[i].toDouble()) + sq(bsC.az[i].toDouble()))
 			val nr = sqrt(sq(bsR.ax[i].toDouble()) + sq(bsR.ay[i].toDouble()) + sq(bsR.az[i].toDouble()))
 			val e = max(nc, nr)
@@ -4491,59 +4681,42 @@ internal object CalibV34Regimes {
 		isActive: BooleanArray,
 		isPinned: BooleanArray,
 		pairFit: Array<Array<JointPairFit?>>,
-	): Double {
+	): Double? {
+		// A missing path cannot establish which way is right in the HIP frame.
 		val usableCh = isActive[IMU_CHEST] && !isPinned[IMU_CHEST]
-		val usableWa = isActive[IMU_WAIST] && !isPinned[IMU_WAIST]
-		if (usableCh) {
-			val tCh = imuToSensor(assign[IMU_CHEST])
-			val pfHc = pairFit[S_HEAD][tCh] ?: return 0.0
-			val psiHC = pfHc.psiRToC
-			if (refSlot == IMU_CHEST) return psiHC
-			if (refSlot == IMU_WAIST) {
-				val pfCw = pairFit[tCh][imuToSensor(assign[IMU_WAIST])]
-				return if (pfCw != null) psiHC + pfCw.psiRToC else psiHC
+		if (!usableCh) return null
+		val tCh = imuToSensor(assign[IMU_CHEST])
+		val pfHc = pairFit[S_HEAD][tCh] ?: return null
+		val psiHC = pfHc.psiRToC
+		if (refSlot == IMU_CHEST) return psiHC
+		if (refSlot == IMU_HIP) {
+			if (isActive[IMU_WAIST] && !isPinned[IMU_WAIST]) {
+				val tWa = imuToSensor(assign[IMU_WAIST])
+				val tHp = imuToSensor(assign[IMU_HIP])
+				val pfCw = pairFit[tCh][tWa]
+				val pfWh = pairFit[tWa][tHp]
+				if (pfCw != null && pfWh != null) return psiHC + pfCw.psiRToC + pfWh.psiRToC
 			}
-			if (refSlot == IMU_HIP) {
-				if (usableWa) {
-					val tWa = imuToSensor(assign[IMU_WAIST])
-					val tHp = imuToSensor(assign[IMU_HIP])
-					val pfCw = pairFit[tCh][tWa]
-					val pfWh = pairFit[tWa][tHp]
-					if (pfCw != null && pfWh != null) return psiHC + pfCw.psiRToC + pfWh.psiRToC
-				}
-				val pfCh = pairFit[tCh][imuToSensor(assign[IMU_HIP])]
-				if (pfCh != null) return psiHC + pfCh.psiRToC
-			}
-			return psiHC
+			val pfCh = pairFit[tCh][imuToSensor(assign[IMU_HIP])]
+			if (pfCh != null) return psiHC + pfCh.psiRToC
 		}
-		if (usableWa) {
-			val tWa = imuToSensor(assign[IMU_WAIST])
-			val pfHw = pairFit[S_HEAD][tWa] ?: return 0.0
-			val psiHW = pfHw.psiRToC
-			if (refSlot == IMU_WAIST) return psiHW
-			if (refSlot == IMU_HIP) {
-				val pfWh = pairFit[tWa][imuToSensor(assign[IMU_HIP])]
-				if (pfWh != null) return psiHW + pfWh.psiRToC
-			}
-			return psiHW
-		}
-		val pfDirect = pairFit[S_HEAD][imuToSensor(assign[refSlot])]
-		return pfDirect?.psiRToC ?: 0.0
+		return null
 	}
 
 	private fun computeRefRightLocal(
 		precond: CalibV34PrecondResult,
 		bodyBand: CalibV34BandCopy,
 		refSensorIdx: Int,
-		psiHeadToRef: Double,
+		psiHeadToRef: Double?,
 		anchorI0: Int,
+		winMask: BooleanArray?,
 		n: Int,
-	): DoubleArray {
-		val def = doubleArrayOf(1.0, 0.0, 0.0)
-		val headBs = bodyBand.sensors[S_HEAD] ?: return def
-		val refBs = bodyBand.sensors[refSensorIdx] ?: return def
-		val headPs = precond.sensors[S_HEAD] ?: return def
-		val refPs = precond.sensors[refSensorIdx] ?: return def
+	): DoubleArray? {
+		if (psiHeadToRef == null) return null
+		val headBs = bodyBand.sensors[S_HEAD] ?: return null
+		val refBs = bodyBand.sensors[refSensorIdx] ?: return null
+		val headPs = precond.sensors[S_HEAD] ?: return null
+		val refPs = precond.sensors[refSensorIdx] ?: return null
 
 		val hw = max(5, winN(0.35, GRID_HZ))
 		val lo = max(0, anchorI0 - hw)
@@ -4552,12 +4725,15 @@ internal object CalibV34Regimes {
 		var winCnt = 0
 		var allCnt = 0
 		for (i in 0 until n) {
-			if (hasFlag(headBs.flags, i, FLAG_OBSERVED) && hasFlag(refBs.flags, i, FLAG_OBSERVED)) {
+			if (hasFlag(headBs.flags, i, FLAG_OBSERVED) &&
+				hasFlag(refBs.flags, i, FLAG_OBSERVED) &&
+				(winMask == null || winMask[i])
+			) {
 				allCnt++
 				if (i in lo until hi) winCnt++
 			}
 		}
-		if (allCnt == 0) return def
+		if (allCnt == 0) return null
 		val useWin = winCnt >= 10
 		val iStart = if (useWin) lo else 0
 		val iEnd = if (useWin) hi else n
@@ -4581,7 +4757,12 @@ internal object CalibV34Regimes {
 		val rH = DoubleArray(9)
 		val rR = DoubleArray(9)
 		for (i in iStart until iEnd) {
-			if (!hasFlag(headBs.flags, i, FLAG_OBSERVED) || !hasFlag(refBs.flags, i, FLAG_OBSERVED)) continue
+			if (!hasFlag(headBs.flags, i, FLAG_OBSERVED) ||
+				!hasFlag(refBs.flags, i, FLAG_OBSERVED) ||
+				(winMask != null && !winMask[i])
+			) {
+				continue
+			}
 			IkMath.quatToMat3(hQx[i].toDouble(), hQy[i].toDouble(), hQz[i].toDouble(), hQw[i].toDouble(), rH, 0)
 			val fx = -rH[2]
 			val fz = -rH[8]
@@ -4598,12 +4779,12 @@ internal object CalibV34Regimes {
 			lz[fCnt] = rR[2] * ewX + rR[8] * ewZ
 			fCnt++
 		}
-		if (fCnt == 0) return def
+		if (fCnt == 0) return null
 		val vx = IkMath.medianInPlace(lx, fCnt)
 		val vy = IkMath.medianInPlace(ly, fCnt)
 		val vz = IkMath.medianInPlace(lz, fCnt)
 		val vn = sqrt(vx * vx + vy * vy + vz * vz)
-		return if (vn < 1e-6) def else doubleArrayOf(vx / vn, vy / vn, vz / vn)
+		return if (vn < 1e-6) null else doubleArrayOf(vx / vn, vy / vn, vz / vn)
 	}
 
 	private fun estimateLrWidthIrls(
@@ -4614,6 +4795,7 @@ internal object CalibV34Regimes {
 		bsMap: Array<CalibV34BandSensor?>,
 		kMap: Array<Array<FloatArray>?>,
 		eRightLoc: DoubleArray,
+		winMask: BooleanArray?,
 		n: Int,
 	): LrWidthResult {
 		val pfL = pairFit[refS][leftS] ?: return LrWidthResult(false, 0.0, 0.0)
@@ -4629,7 +4811,8 @@ internal object CalibV34Regimes {
 		for (i in 0 until n) {
 			if (!hasFlag(bsRef.flags, i, FLAG_DERIV_OBS) ||
 				!hasFlag(bsL.flags, i, FLAG_DERIV_OBS) ||
-				!hasFlag(bsR.flags, i, FLAG_DERIV_OBS)
+				!hasFlag(bsR.flags, i, FLAG_DERIV_OBS) ||
+				(winMask != null && !winMask[i])
 			) {
 				continue
 			}
@@ -4663,7 +4846,8 @@ internal object CalibV34Regimes {
 		for (i in 0 until n) {
 			if (!hasFlag(bsRef.flags, i, FLAG_DERIV_OBS) ||
 				!hasFlag(bsL.flags, i, FLAG_DERIV_OBS) ||
-				!hasFlag(bsR.flags, i, FLAG_DERIV_OBS)
+				!hasFlag(bsR.flags, i, FLAG_DERIV_OBS) ||
+				(winMask != null && !winMask[i])
 			) {
 				continue
 			}

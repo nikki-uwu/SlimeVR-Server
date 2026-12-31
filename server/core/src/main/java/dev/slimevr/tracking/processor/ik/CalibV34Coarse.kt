@@ -57,6 +57,42 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** Selected yaw reference epoch for R_stand across R7, R8, R10, and R12. */
+internal data class RStandAnchorSelection(
+	val i0: Int,
+	val source: String,
+	val hmdYawStandRad: Double,
+)
+
+/** Returns true when R5 flagged the capture as lying-only. */
+internal fun isLyingOnlyClip(regimes: CalibV34RegimesResult): Boolean = regimes.lyingOnlyClip
+
+/** Select the R_stand yaw epoch only; drift time, height, and slip retention stay separate. */
+internal fun resolveRStandAnchor(
+	regimes: CalibV34RegimesResult,
+	nGrid: Int,
+	fallbackI0: Int,
+): RStandAnchorSelection {
+	val lyingOnly = isLyingOnlyClip(regimes)
+	if (!lyingOnly &&
+		!regimes.standAnchorCleanUsedFallback &&
+		regimes.standAnchorCleanIdx in 0 until nGrid &&
+		regimes.hmdYawStandCleanRad.isFinite()
+	) {
+		return RStandAnchorSelection(
+			i0 = regimes.standAnchorCleanIdx,
+			source = "stand_anchor_clean",
+			hmdYawStandRad = regimes.hmdYawStandCleanRad,
+		)
+	}
+	val i0Fb = fallbackI0.coerceIn(0, max(0, nGrid - 1))
+	return RStandAnchorSelection(
+		i0 = i0Fb,
+		source = "stand_anchor",
+		hmdYawStandRad = regimes.hmdYawStandRad,
+	)
+}
+
 /**
  * Brick 2 (Stage R7): Scale-free 72-bin full-circle S^1 coarse heading search,
  * Hermitian synchronization (via 2N x 2N real symmetric Jacobi), and decoupled
@@ -1289,8 +1325,9 @@ internal object CalibV34Coarse {
 		bendGraph: String = "unchecked_graph",
 	): YawTravelStats {
 		val n = precond.nGrid
-		val i0 = regimes.standAnchorIdx.coerceIn(0, max(0, n - 1))
-		val hmdYawStandRad = regimes.hmdYawStandRad
+		val anchorSel = resolveRStandAnchor(regimes, n, regimes.standAnchorIdx)
+		val i0 = anchorSel.i0
+		val hmdYawStandRad = anchorSel.hmdYawStandRad
 
 		val primaryImu = when {
 			isActive[IMU_HIP] -> IMU_HIP

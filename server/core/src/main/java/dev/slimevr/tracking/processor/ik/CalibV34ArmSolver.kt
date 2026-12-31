@@ -166,6 +166,103 @@ internal object CalibV34ArmSolver {
 		val shouldersWidthSource: String,
 		val shouldersWidthStatus: String,
 		val shoulderEvidence: CalibV34ShoulderInertia.FullEvidence?,
+		val r10RawResult: CalibV34ArmSingleResult? = null,
+	)
+
+	private class ArmCtxSnapshot(
+		val posScale: Double,
+		val lb: DoubleArray,
+		val ub: DoubleArray,
+		val wElevG: DoubleArray,
+		val wBendG: DoubleArray,
+		val wCarryG: DoubleArray,
+		val invSigCarryG: DoubleArray,
+	)
+
+	private fun snapshotArmCtx(ctx: ArmCtx): ArmCtxSnapshot = ArmCtxSnapshot(
+		posScale = ctx.posScale,
+		lb = ctx.lb.copyOf(),
+		ub = ctx.ub.copyOf(),
+		wElevG = ctx.wElevG.copyOf(),
+		wBendG = ctx.wBendG.copyOf(),
+		wCarryG = ctx.wCarryG.copyOf(),
+		invSigCarryG = ctx.invSigCarryG.copyOf(),
+	)
+
+	private fun restoreArmCtx(ctx: ArmCtx, snap: ArmCtxSnapshot) {
+		ctx.posScale = snap.posScale
+		System.arraycopy(snap.lb, 0, ctx.lb, 0, ctx.nParams)
+		System.arraycopy(snap.ub, 0, ctx.ub, 0, ctx.nParams)
+		System.arraycopy(snap.wElevG, 0, ctx.wElevG, 0, ctx.mG)
+		System.arraycopy(snap.wBendG, 0, ctx.wBendG, 0, ctx.mG)
+		System.arraycopy(snap.wCarryG, 0, ctx.wCarryG, 0, ctx.mG)
+		System.arraycopy(snap.invSigCarryG, 0, ctx.invSigCarryG, 0, ctx.mG)
+	}
+
+	private fun refineSingleArmFisherFallback(bundle: SolvedArmBundle): CalibV34ArmSingleResult {
+		val r = bundle.result
+		val ctx = bundle.ctx ?: return r
+		val xOpt = bundle.xOpt ?: return r
+		if (!r.solved) return r
+		ctx.posScale = 1.0
+		updateArmFrozenWeights(ctx, xOpt)
+		val f3 = computeArm3dBoneFisher(ctx, xOpt)
+		val out = CalibV34ArmSingleResult(
+			side = r.side,
+			imuSlot = r.imuSlot,
+			solved = r.solved,
+			mode = r.mode,
+			reason = r.reason,
+			phiRad = r.phiRad,
+			dyRad = r.dyRad,
+			dxRad = r.dxRad,
+			dzRad = r.dzRad,
+			uB = r.uB,
+			uRt = r.uRt,
+			lUaM = r.lUaM,
+			kSta = r.kSta,
+			dCtrlElbow = r.dCtrlElbow,
+			driftMode = r.driftMode,
+			knotT = r.knotT,
+			driftCoeffs = r.driftCoeffs,
+			driftActive = r.driftActive,
+			driftMaxSpanDeg = r.driftMaxSpanDeg,
+			chaFisherRatio = r.chaFisherRatio,
+			chaDc = r.chaDc,
+			el3dRmsM = r.el3dRmsM,
+			condNumber = f3.cond3d,
+			svMin = f3.svMin3d,
+			ridgeGated = r.ridgeGated,
+			localSigmaDeg = r.localSigmaDeg,
+			localGamma = r.localGamma,
+			hPoseFlat = r.hPoseFlat,
+			nfev = r.nfev,
+			wallS = r.wallS,
+			shouldersWidthM = r.shouldersWidthM,
+			shouldersDistanceM = r.shouldersDistanceM,
+			endDriftRad = r.endDriftRad,
+			usedVarproGrip = r.usedVarproGrip,
+			bentElbowOk = r.bentElbowOk,
+			nCleanGeom = r.nCleanGeom,
+			armRmsM = r.armRmsM,
+			shouldersWidthSource = r.shouldersWidthSource,
+			shouldersWidthStatus = r.shouldersWidthStatus,
+			c1cCalmHangUsed = r.c1cCalmHangUsed,
+			ctrlFaultFlagged = r.ctrlFaultFlagged,
+			r9ChestYawInfo = r.r9ChestYawInfo,
+			rStandUa = r.rStandUa,
+			available = r.available,
+			forearmEvidence = r.forearmEvidence,
+			rStandUaYawReferenceIdx = r.rStandUaYawReferenceIdx,
+		)
+		val ex = extrasCache[r]
+		if (ex != null) extrasCache[out] = ex
+		return out
+	}
+
+	private class ArmCtxBuildResult(
+		val ctx: ArmCtx?,
+		val reason: String,
 	)
 
 	private class SolvedArmBundle(
@@ -339,6 +436,8 @@ internal object CalibV34ArmSolver {
 		var mountTwistSource: String,
 		var m2DyRad: Double?,
 		var x0: DoubleArray,
+		val uaG: CalibV34PrecondSensor,
+		val yawReferenceIdx: Int = -1,
 	)
 
 	private class ArmFrameParams {
@@ -511,16 +610,41 @@ internal object CalibV34ArmSolver {
 				bLeft.xOpt != null &&
 				bRight.xOpt != null
 			) {
-				val (bilatL, bilatR) = runBilateralPass2AndPolish(
-					bLeft,
-					bRight,
-					maxPolishIter = maxPol,
-					bilateralWidthObs = fullEvidence?.bilateralWidth,
-				)
-				outL = bilatL
-				outR = bilatR
+				val snapL = snapshotArmCtx(bLeft.ctx)
+				val snapR = snapshotArmCtx(bRight.ctx)
+				var bilatAccepted = false
+				try {
+					val (bilatL, bilatR) = runBilateralPass2AndPolish(
+						bLeft,
+						bRight,
+						maxPolishIter = maxPol,
+						bilateralWidthObs = fullEvidence?.bilateralWidth,
+					)
+					// A failed joint polish cannot contaminate the independent side.
+					// Falling back matches Python _run_single_arm_w_fisher_refine early return.
+					if (bilatL.solved && bilatR.solved) {
+						outL = bilatL
+						outR = bilatR
+						bilatAccepted = true
+					}
+				} finally {
+					if (!bilatAccepted) {
+						restoreArmCtx(bLeft.ctx, snapL)
+						restoreArmCtx(bRight.ctx, snapR)
+					}
+				}
+				if (!bilatAccepted) {
+					outL = refineSingleArmFisherFallback(bLeft)
+					outR = refineSingleArmFisherFallback(bRight)
+				}
 			}
 		}
+
+		// R10 may still isolate a local failure and re-run R9. Keep provisional residual
+		// state via extrasCache, but never export a failed wrist fit as a bone or mounting.
+		val mode = if (lockBones) "auto_mount" else "fts"
+		outL = maskFailedArm(outL, mode)
+		outR = maskFailedArm(outR, mode)
 
 		val topWSrc: String
 		val topWStatus: String
@@ -584,7 +708,7 @@ internal object CalibV34ArmSolver {
 			side = side, initSingle = armBase, gateShouldersDistance = armBase.ridgeGated,
 			shoulderEvidence = ex?.shoulderEvidence,
 			ctrlFaultKeep = ctrlKeep, ctrlFaultFlagged = ctrlFlag,
-		) ?: return doubleArrayOf(0.0, 0.0, 0.0)
+		).ctx ?: return doubleArrayOf(0.0, 0.0, 0.0)
 
 		val x = reconstructStateVector(ctx, armBase)
 		x[ctx.idxPhi] = perturbedPhiRad
@@ -642,9 +766,11 @@ internal object CalibV34ArmSolver {
 		config: CalibV34Config,
 		armBase: CalibV34ArmSingleResult,
 	): Map<String, CalibV34ChannelResidual> {
-		if (!armBase.solved) return emptyMap()
+		if (!armBase.available) return emptyMap()
 		val fk = computeBodyFkForArms(precond, regimes, r8)
 		val ex = extrasCache[armBase]
+		val stateBase = ex?.r10RawResult ?: armBase
+		val stateEx = extrasCache[stateBase] ?: ex
 		val ctrlKeep = if (config.c1bExcludeCtrlGlides) {
 			if (armBase.side == 0) precond.ctrlFaultKeepL else precond.ctrlFaultKeepR
 		} else {
@@ -657,11 +783,11 @@ internal object CalibV34ArmSolver {
 		}
 		val ctx = buildArmContext(
 			precond, polarity, regimes, balance, r8, armBand, fk, config, CalibV34SegmentMask(),
-			side = armBase.side, initSingle = armBase, gateShouldersDistance = armBase.ridgeGated,
-			shoulderEvidence = ex?.shoulderEvidence,
+			side = armBase.side, initSingle = stateBase, gateShouldersDistance = stateBase.ridgeGated,
+			shoulderEvidence = stateEx?.shoulderEvidence,
 			ctrlFaultKeep = ctrlKeep, ctrlFaultFlagged = ctrlFlag,
-		) ?: return emptyMap()
-		val x = reconstructStateVector(ctx, armBase)
+		).ctx ?: return emptyMap()
+		val x = reconstructStateVector(ctx, stateBase)
 		updateArmFrozenWeights(ctx, x)
 
 		val mG = ctx.mG
@@ -915,7 +1041,7 @@ internal object CalibV34ArmSolver {
 		shoulderEvidence: CalibV34ShoulderInertia.FullEvidence? = null,
 		ctrlFaultKeep: BooleanArray? = null,
 		ctrlFaultFlagged: Int = 0,
-	): ArmCtx? {
+	): ArmCtxBuildResult {
 		val uaImu = if (side == 0) IMU_L_UA else IMU_R_UA
 		val uaSensor = if (side == 0) S_L_UA else S_R_UA
 		val ctrlSensor = if (side == 0) S_L_CTRL else S_R_CTRL
@@ -923,21 +1049,21 @@ internal object CalibV34ArmSolver {
 		val sign = if (side == 0) -1.0 else 1.0
 		val sideTag = if (side == 0) "L" else "R"
 
-		if (!fk.valid) return null
-		val uaG = precond.sensors[uaSensor] ?: return null
-		val ctrlG = precond.sensors[ctrlSensor] ?: return null
-		if (!uaG.present || !ctrlG.present) return null
-		if (polarity.quarantined[uaImu]) return null
+		if (!fk.valid) return ArmCtxBuildResult(null, "unavailable")
+		val uaG = precond.sensors[uaSensor] ?: return ArmCtxBuildResult(null, "unavailable")
+		val ctrlG = precond.sensors[ctrlSensor] ?: return ArmCtxBuildResult(null, "unavailable")
+		if (!uaG.present || !ctrlG.present) return ArmCtxBuildResult(null, "unavailable")
+		if (polarity.quarantined[uaImu]) return ArmCtxBuildResult(null, "unavailable")
 		val useUaAccel = uaG.hasAcceleration
 		val subArm = balance.subsystems[subIdx]
-		if (!subArm.available) return null
+		if (!subArm.available) return ArmCtxBuildResult(null, "unavailable")
 
 		val nGrid = precond.nGrid
 		val dtS = balance.dtS
-		val mGeomHead = balance.bandMasks[BAND_GEOM][S_HEAD] ?: return null
-		val mGeomCh = balance.bandMasks[BAND_GEOM][S_CHEST] ?: return null
-		val mGeomUa = balance.bandMasks[BAND_GEOM][uaSensor] ?: return null
-		val mGeomCtrl = balance.bandMasks[BAND_GEOM][ctrlSensor] ?: return null
+		val mGeomHead = balance.bandMasks[BAND_GEOM][S_HEAD] ?: return ArmCtxBuildResult(null, "unavailable")
+		val mGeomCh = balance.bandMasks[BAND_GEOM][S_CHEST] ?: return ArmCtxBuildResult(null, "unavailable")
+		val mGeomUa = balance.bandMasks[BAND_GEOM][uaSensor] ?: return ArmCtxBuildResult(null, "unavailable")
+		val mGeomCtrl = balance.bandMasks[BAND_GEOM][ctrlSensor] ?: return ArmCtxBuildResult(null, "unavailable")
 
 		val segHead = segmentMask.get("HEAD")
 		val segCh = segmentMask.get("CHEST")
@@ -945,8 +1071,8 @@ internal object CalibV34ArmSolver {
 		val segCtrl = segmentMask.get(if (side == 0) "L_CTRL" else "R_CTRL")
 		val segArm = segmentMask.get("ARM_$sideTag")
 		val freeGeometry = config.calibratedBonesM == null
-		val headG = precond.sensors[S_HEAD] ?: return null
-		val chG = precond.sensors[S_CHEST] ?: return null
+		val headG = precond.sensors[S_HEAD] ?: return ArmCtxBuildResult(null, "unavailable")
+		val chG = precond.sensors[S_CHEST] ?: return ArmCtxBuildResult(null, "unavailable")
 
 		// Keep direct positions separate from the slow acceleration filter in FTS (r9_arms_solve.py:1078-1088).
 		val gs = buildArmGeomSelection(
@@ -954,7 +1080,7 @@ internal object CalibV34ArmSolver {
 			mGeomHead, mGeomCh, mGeomUa, mGeomCtrl,
 			segHead, segCh, segUa, segCtrl, segArm,
 			ctrlFaultKeep, freeGeometry, nGrid, dtS,
-		) ?: return null
+		) ?: return ArmCtxBuildResult(null, "unavailable")
 		val mG = gs.mG
 		val idxG = gs.idxG
 		val tG = gs.tG
@@ -1041,10 +1167,43 @@ internal object CalibV34ArmSolver {
 		val ancLUa = if (calBones != null && calBones[BONE_UPPER_ARM] > 0.0) calBones[BONE_UPPER_ARM] else RATIO_UPPER_ARM * hRef
 		val ancLLa = if (calBones != null && calBones[BONE_LOWER_ARM] > 0.0) calBones[BONE_LOWER_ARM] else RATIO_LOWER_ARM * hRef
 
-		// R_stand for UA & CHEST (C1c calm-hang S^2 mean shift when enabled in config)
-		val i0 = regimes.standAnchorIdx
-		val t0S = precond.tGridS(i0)
-		val rStandUa: DoubleArray
+		// R8 can move the chest reference when the nominal stand was masked.
+		// The arm shares its physical yaw epoch, independently of the drift origin.
+		val t0S = precond.tGridS(regimes.standAnchorIdx)
+		if (nGrid <= 0) return ArmCtxBuildResult(null, "no_shared_arm_yaw_reference")
+		var i0 = when {
+			r8.rStandChestYawIdx >= 0 -> r8.rStandChestYawIdx
+			r8.rStandI0 >= 0 -> r8.rStandI0
+			else -> regimes.standAnchorIdx
+		}.coerceIn(0, nGrid - 1)
+		val segRefUa = segmentMask.get(if (side == 0) "REFERENCE_L_UA" else "REFERENCE_R_UA")
+		val segRefCh = segmentMask.get("REFERENCE_CHEST")
+		val okYaw = BooleanArray(nGrid)
+		for (t in 0 until nGrid) {
+			if (!hasFlag(mGeomUa, t, FLAG_OBSERVED)) continue
+			if (!hasFlag(mGeomCh, t, FLAG_OBSERVED)) continue
+			if (segUa != null && t < segUa.size && !segUa[t]) continue
+			if (segRefUa != null && t < segRefUa.size && !segRefUa[t]) continue
+			if (segRefCh != null && t < segRefCh.size && !segRefCh[t]) continue
+			if (!uaG.qx[t].isFinite() || !uaG.qy[t].isFinite() || !uaG.qz[t].isFinite() || !uaG.qw[t].isFinite()) continue
+			okYaw[t] = true
+		}
+		val yawRef = i0
+		if (i0 !in 0 until nGrid || !okYaw[i0]) {
+			var bestIdx = -1
+			var bestDist = Int.MAX_VALUE
+			for (t in 0 until nGrid) {
+				if (!okYaw[t]) continue
+				val d = abs(t - i0)
+				if (d < bestDist) {
+					bestDist = d
+					bestIdx = t
+				}
+			}
+			if (bestIdx < 0) return ArmCtxBuildResult(null, "no_shared_arm_yaw_reference")
+			i0 = bestIdx
+		}
+		var rStandUa: DoubleArray
 		val rStandUaTier: String
 		val c1cCalmHangUsed: Boolean
 		if (config.standAnchorOverride != null &&
@@ -1067,14 +1226,57 @@ internal object CalibV34ArmSolver {
 				i0 = i0,
 				dtS = dtS,
 				sharedYaw = config.c1cSharedYaw,
+				okI0 = okYaw,
 			)
 			rStandUa = chRes.first
 			rStandUaTier = chRes.second
 			c1cCalmHangUsed = rStandUaTier != "fallback_i0"
 		} else {
-			rStandUa = getRStandSingle(uaG, mGeomUa, i0)
+			rStandUa = getRStandSingle(uaG, mGeomUa, i0, okYaw)
 			rStandUaTier = "legacy_i0"
 			c1cCalmHangUsed = false
+		}
+		// A missing arm sample can put the nearest valid tick across a turn.
+		// Transport its heading back with the measured chest rotation, retaining tilt.
+		if (config.standAnchorOverride == null &&
+			yawRef != i0 &&
+			(config.c1cSharedYaw || !config.c1cCalmHangRStandUa)
+		) {
+			if (yawRef !in 0 until nGrid ||
+				!hasFlag(mGeomCh, yawRef, FLAG_OBSERVED) ||
+				(segRefCh != null && yawRef < segRefCh.size && !segRefCh[yawRef]) ||
+				!chG.qx[i0].isFinite() ||
+				!chG.qy[i0].isFinite() ||
+				!chG.qz[i0].isFinite() ||
+				!chG.qw[i0].isFinite() ||
+				!chG.qx[yawRef].isFinite() ||
+				!chG.qy[yawRef].isFinite() ||
+				!chG.qz[yawRef].isFinite() ||
+				!chG.qw[yawRef].isFinite()
+			) {
+				return ArmCtxBuildResult(null, "undefined_arm_yaw_transport")
+			}
+			val chI = DoubleArray(9)
+			val chR = DoubleArray(9)
+			for (c in 0 until 9) {
+				val vi = fk.rCh[c][i0].toDouble()
+				val vr = fk.rCh[c][yawRef].toDouble()
+				if (!vi.isFinite() || !vr.isFinite()) {
+					return ArmCtxBuildResult(null, "undefined_arm_yaw_transport")
+				}
+				chI[c] = vi
+				chR[c] = vr
+			}
+			val turn = DoubleArray(9)
+			IkMath.mat3MulTransB(chI, 0, chR, 0, turn, 0)
+			val a = turn[2] - turn[6]
+			val b = turn[0] + turn[8]
+			if (!(a + b).isFinite() || hypot(a, b) <= Math.ulp(1.0)) {
+				return ArmCtxBuildResult(null, "undefined_arm_yaw_transport")
+			}
+			val transported = DoubleArray(9)
+			applyRotYLeft(-atan2(a, b), rStandUa, transported, 0)
+			rStandUa = transported
 		}
 		val rStandCh = r8.rStand[IMU_CHEST]
 
@@ -1342,9 +1544,11 @@ internal object CalibV34ArmSolver {
 			},
 			m2DyRad = null,
 			x0 = DoubleArray(nParams),
+			uaG = uaG,
+			yawReferenceIdx = yawRef,
 		)
 		ctx.x0 = initializeArmState(ctx, initSingle)
-		return ctx
+		return ArmCtxBuildResult(ctx, "ok")
 	}
 
 	private fun isCloudCompOk(
@@ -1678,15 +1882,21 @@ internal object CalibV34ArmSolver {
 		return det > 0.5
 	}
 
-	private fun getRStandSingle(sensor: CalibV34PrecondSensor, obsMask: ByteArray, i0: Int): DoubleArray {
+	private fun getRStandSingle(
+		sensor: CalibV34PrecondSensor,
+		obsMask: ByteArray,
+		i0: Int,
+		okI0: BooleanArray? = null,
+	): DoubleArray {
 		val n = sensor.nGrid
+		val okMask = if (okI0 != null && okI0.size == n) okI0 else null
 		var pick = -1
-		if (i0 in 0 until n && hasFlag(obsMask, i0, FLAG_OBSERVED)) {
+		if (i0 in 0 until n && (if (okMask != null) okMask[i0] else hasFlag(obsMask, i0, FLAG_OBSERVED))) {
 			pick = i0
 		} else {
 			var bestDist = Int.MAX_VALUE
 			for (t in 0 until n) {
-				if (hasFlag(obsMask, t, FLAG_OBSERVED)) {
+				if (if (okMask != null) okMask[t] else hasFlag(obsMask, t, FLAG_OBSERVED)) {
 					val d = abs(t - i0)
 					if (d < bestDist) {
 						bestDist = d
@@ -3979,7 +4189,7 @@ internal object CalibV34ArmSolver {
 		val baseCtx = buildArmContext(
 			precond, polarity, regimes, balance, r8, armBand, fk, config, CalibV34SegmentMask(),
 			side = side, initSingle = null, gateShouldersDistance = false,
-		) ?: return doubleArrayOf(Double.NaN, Double.NaN, Double.NaN)
+		).ctx ?: return doubleArrayOf(Double.NaN, Double.NaN, Double.NaN)
 		val ctx = if (forceNoVarproGrip && baseCtx.useVarproGrip) {
 			ArmCtx(
 				side = baseCtx.side, imuSlot = baseCtx.imuSlot, uaSensor = baseCtx.uaSensor,
@@ -4013,6 +4223,7 @@ internal object CalibV34ArmSolver {
 				rStandUaTier = baseCtx.rStandUaTier, c1cCalmHangUsed = baseCtx.c1cCalmHangUsed,
 				ctrlFaultFlagged = baseCtx.ctrlFaultFlagged, mountTwistSource = baseCtx.mountTwistSource,
 				m2DyRad = baseCtx.m2DyRad, x0 = baseCtx.x0.copyOf(),
+				uaG = baseCtx.uaG, yawReferenceIdx = baseCtx.yawReferenceIdx,
 			)
 		} else {
 			baseCtx
@@ -5007,13 +5218,14 @@ internal object CalibV34ArmSolver {
 		checkCalculation()
 		val tStartNs = System.nanoTime()
 		val mode = if (config.calibratedBonesM != null) "auto_mount" else "fts"
-		val ctx = buildArmContext(
+		val ctxRes = buildArmContext(
 			precond, polarity, regimes, balance, r8, armBand, fk, config, segmentMask,
 			side = side, initSingle = initSingle, gateShouldersDistance = false,
 			shoulderEvidence = shoulderEvidence,
 			ctrlFaultKeep = ctrlFaultKeep, ctrlFaultFlagged = ctrlFaultFlagged,
-		) ?: return SolvedArmBundle(
-			result = emptyArmResult(side, mode, "unavailable", (System.nanoTime() - tStartNs) * 1e-9),
+		)
+		val ctx = ctxRes.ctx ?: return SolvedArmBundle(
+			result = emptyArmResult(side, mode, ctxRes.reason, (System.nanoTime() - tStartNs) * 1e-9),
 			ctx = null,
 			xOpt = null,
 			driftAccepted = false,
@@ -5283,6 +5495,334 @@ internal object CalibV34ArmSolver {
 		}
 	}
 
+	private class ForearmFrameWork {
+		val rUa = DoubleArray(9)
+		val uUa = DoubleArray(3)
+		val rRaw = DoubleArray(9)
+		val board = DoubleArray(9)
+		val scDelta = DoubleArray(3)
+
+		// [0]=rad, [1]=shRad, [2..4]=obs, [5..7]=mod, [8..10]=localGrip
+		val out = DoubleArray(11)
+	}
+
+	private fun evalForearmFrame(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		p: ArmFrameParams,
+		k: Int,
+		useVarpro: Boolean,
+		fw: ForearmFrameWork,
+	): Boolean {
+		val dpsi = evalDriftAtFrame(ctx, x, k)
+		val ang = p.phi - dpsi
+		if (!ang.isFinite()) return false
+		computeRUaAndLag(ctx, k, p, ang, fw.rUa, fw.uUa)
+		fw.scDelta[0] = 0.0
+		fw.scDelta[1] = 0.0
+		fw.scDelta[2] = 0.0
+		evalScurveDeltaAt(
+			ctx, k, fw.uUa[0], fw.uUa[1], fw.uUa[2],
+			p.cUpAbd, p.cInAbd, p.cBkAbd, p.cUpFlx, fw.scDelta,
+		)
+		val t = ctx.idxG[k]
+		val pShX = ctx.fk.pNeckX[t] + p.shVecX * ctx.fk.rCh[0][t] + p.shVecY * ctx.fk.uChYX[t] + p.shVecZ * ctx.fk.uChZX[t]
+		val pShY = ctx.fk.pNeckY[t] + p.shVecX * ctx.fk.rCh[3][t] + p.shVecY * ctx.fk.uChYY[t] + p.shVecZ * ctx.fk.uChZY[t]
+		val pShZ = ctx.fk.pNeckZ[t] + p.shVecX * ctx.fk.rCh[6][t] + p.shVecY * ctx.fk.uChYZ[t] + p.shVecZ * ctx.fk.uChZZ[t]
+		val pElX = pShX + fw.scDelta[0] - p.lUa * fw.uUa[0]
+		val pElY = pShY + fw.scDelta[1] - p.lUa * fw.uUa[1]
+		val pElZ = pShZ + fw.scDelta[2] - p.lUa * fw.uUa[2]
+		val wx = ctx.pCtrlX[k].toDouble()
+		val wy = ctx.pCtrlY[k].toDouble()
+		val wz = ctx.pCtrlZ[k].toDouble()
+		if (!pShX.isFinite() ||
+			!pShY.isFinite() ||
+			!pShZ.isFinite() ||
+			!pElX.isFinite() ||
+			!pElY.isFinite() ||
+			!pElZ.isFinite() ||
+			!wx.isFinite() ||
+			!wy.isFinite() ||
+			!wz.isFinite()
+		) {
+			return false
+		}
+		val rayX = wx - pElX
+		val rayY = wy - pElY
+		val rayZ = wz - pElZ
+		val rad = sqrt(rayX * rayX + rayY * rayY + rayZ * rayZ)
+		val sx = wx - pShX
+		val sy = wy - pShY
+		val sz = wz - pShZ
+		val shRad = sqrt(sx * sx + sy * sy + sz * sz)
+		if (!rad.isFinite() || !shRad.isFinite()) return false
+		fw.out[0] = rad
+		fw.out[1] = shRad
+
+		if (useVarpro) {
+			val uaG = ctx.uaG
+			val qx = uaG.qx[t].toDouble()
+			val qy = uaG.qy[t].toDouble()
+			val qz = uaG.qz[t].toDouble()
+			val qw = uaG.qw[t].toDouble()
+			if (!qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()) return false
+			IkMath.quatToMat3(qx, qy, qz, qw, fw.rRaw, 0)
+			applyRotYLeft(ang, fw.rRaw, fw.board, 0)
+			val b = fw.board
+			for (i in 0 until 9) {
+				if (!b[i].isFinite()) return false
+			}
+			val c0 = ctx.rCtrl[0][k].toDouble()
+			val c1 = ctx.rCtrl[1][k].toDouble()
+			val c2 = ctx.rCtrl[2][k].toDouble()
+			val c3 = ctx.rCtrl[3][k].toDouble()
+			val c4 = ctx.rCtrl[4][k].toDouble()
+			val c5 = ctx.rCtrl[5][k].toDouble()
+			val c6 = ctx.rCtrl[6][k].toDouble()
+			val c7 = ctx.rCtrl[7][k].toDouble()
+			val c8 = ctx.rCtrl[8][k].toDouble()
+			if (!c0.isFinite() ||
+				!c1.isFinite() ||
+				!c2.isFinite() ||
+				!c3.isFinite() ||
+				!c4.isFinite() ||
+				!c5.isFinite() ||
+				!c6.isFinite() ||
+				!c7.isFinite() ||
+				!c8.isFinite()
+			) {
+				return false
+			}
+			val mx = -(c0 * p.gx + c1 * p.gy + c2 * p.gz)
+			val my = -(c3 * p.gx + c4 * p.gy + c5 * p.gz)
+			val mz = -(c6 * p.gx + c7 * p.gy + c8 * p.gz)
+			// observed = board^T @ ray, modeled = board^T @ -(ctrl @ grip)
+			fw.out[2] = b[0] * rayX + b[3] * rayY + b[6] * rayZ
+			fw.out[3] = b[1] * rayX + b[4] * rayY + b[7] * rayZ
+			fw.out[4] = b[2] * rayX + b[5] * rayY + b[8] * rayZ
+			fw.out[5] = b[0] * mx + b[3] * my + b[6] * mz
+			fw.out[6] = b[1] * mx + b[4] * my + b[7] * mz
+			fw.out[7] = b[2] * mx + b[5] * my + b[8] * mz
+			// local_grip = -(ctrl^T @ ray)
+			fw.out[8] = -(c0 * rayX + c3 * rayY + c6 * rayZ)
+			fw.out[9] = -(c1 * rayX + c4 * rayY + c7 * rayZ)
+			fw.out[10] = -(c2 * rayX + c5 * rayY + c8 * rayZ)
+			for (i in 2 until 11) {
+				if (!fw.out[i].isFinite()) return false
+			}
+		}
+		return true
+	}
+
+	private fun computeForearmEvidence(
+		ctx: ArmCtx,
+		x: DoubleArray,
+		p: ArmFrameParams,
+	): CalibV34ForearmEvidence {
+		val mG = ctx.mG
+		// Pass 0: count active weights, validate finiteness, and determine half-split index.
+		var nUsed = 0
+		var wSum = 0.0
+		var nonFiniteW = false
+		for (k in 0 until mG) {
+			val wk = ctx.wG[k]
+			if (!wk.isFinite()) {
+				nonFiniteW = true
+			} else if (wk > 0.0) {
+				nUsed++
+				wSum += wk
+			}
+		}
+		if (nUsed < 2) {
+			return CalibV34ForearmEvidence(ok = false, reason = "no_wrist_motion")
+		}
+		val useVarpro = ctx.useVarproGrip
+		if (nonFiniteW ||
+			!wSum.isFinite() ||
+			wSum <= 0.0 ||
+			!p.phi.isFinite() ||
+			(useVarpro && (!p.gx.isFinite() || !p.gy.isFinite() || !p.gz.isFinite()))
+		) {
+			return CalibV34ForearmEvidence(ok = false, reason = "nonfinite_forearm_evidence")
+		}
+		val invWSum = 1.0 / wSum
+		val split = (nUsed + 1) / 2
+		val fw = ForearmFrameWork()
+
+		// Pass 1: streaming weighted means and half-split local grip averages (O(1) heap).
+		var meanR = 0.0
+		var meanSr = 0.0
+		var muOX = 0.0
+		var muOY = 0.0
+		var muOZ = 0.0
+		var muMX = 0.0
+		var muMY = 0.0
+		var muMZ = 0.0
+		var wBef = 0.0
+		var gxBef = 0.0
+		var gyBef = 0.0
+		var gzBef = 0.0
+		var wAft = 0.0
+		var gxAft = 0.0
+		var gyAft = 0.0
+		var gzAft = 0.0
+		var u = 0
+		for (k in 0 until mG) {
+			val wk = ctx.wG[k]
+			if (wk <= 0.0) continue
+			val wi = wk * invWSum
+			if (!evalForearmFrame(ctx, x, p, k, useVarpro, fw)) {
+				return CalibV34ForearmEvidence(ok = false, reason = "nonfinite_forearm_evidence")
+			}
+			meanR += wi * fw.out[0]
+			meanSr += wi * fw.out[1]
+			if (useVarpro) {
+				muOX += wi * fw.out[2]
+				muOY += wi * fw.out[3]
+				muOZ += wi * fw.out[4]
+				muMX += wi * fw.out[5]
+				muMY += wi * fw.out[6]
+				muMZ += wi * fw.out[7]
+				if (u < split) {
+					wBef += wi
+					gxBef += wi * fw.out[8]
+					gyBef += wi * fw.out[9]
+					gzBef += wi * fw.out[10]
+				} else {
+					wAft += wi
+					gxAft += wi * fw.out[8]
+					gyAft += wi * fw.out[9]
+					gzAft += wi * fw.out[10]
+				}
+			}
+			u++
+		}
+		if (useVarpro) {
+			if (!wBef.isFinite() || !wAft.isFinite() || wBef <= 0.0 || wAft <= 0.0) {
+				return CalibV34ForearmEvidence(ok = false, reason = "nonfinite_forearm_evidence")
+			}
+			gxBef /= wBef
+			gyBef /= wBef
+			gzBef /= wBef
+			gxAft /= wAft
+			gyAft /= wAft
+			gzAft /= wAft
+		}
+
+		// Pass 2: streaming weighted spreads, closure residual, and cross-half transfer.
+		var radiusSpreadM2 = 0.0
+		var shoulderSpreadM2 = 0.0
+		var measured = 0.0
+		var predicted = 0.0
+		var residual = 0.0
+		var transfer = 0.0
+		u = 0
+		for (k in 0 until mG) {
+			val wk = ctx.wG[k]
+			if (wk <= 0.0) continue
+			val wi = wk * invWSum
+			if (!evalForearmFrame(ctx, x, p, k, useVarpro, fw)) {
+				return CalibV34ForearmEvidence(ok = false, reason = "nonfinite_forearm_evidence")
+			}
+			val dr = fw.out[0] - meanR
+			val ds = fw.out[1] - meanSr
+			radiusSpreadM2 += wi * dr * dr
+			shoulderSpreadM2 += wi * ds * ds
+			if (useVarpro) {
+				val dOX = fw.out[2] - muOX
+				val dOY = fw.out[3] - muOY
+				val dOZ = fw.out[4] - muOZ
+				measured += wi * (dOX * dOX + dOY * dOY + dOZ * dOZ)
+				val dMX = fw.out[5] - muMX
+				val dMY = fw.out[6] - muMY
+				val dMZ = fw.out[7] - muMZ
+				predicted += wi * (dMX * dMX + dMY * dMY + dMZ * dMZ)
+				val rX = fw.out[2] - fw.out[5]
+				val rY = fw.out[3] - fw.out[6]
+				val rZ = fw.out[4] - fw.out[7]
+				residual += wi * (rX * rX + rY * rY + rZ * rZ)
+				val tX = if (u < split) fw.out[8] - gxAft else fw.out[8] - gxBef
+				val tY = if (u < split) fw.out[9] - gyAft else fw.out[9] - gyBef
+				val tZ = if (u < split) fw.out[10] - gzAft else fw.out[10] - gzBef
+				transfer += wi * (tX * tX + tY * tY + tZ * tZ)
+			}
+			u++
+		}
+
+		// Keep position-only evidence separate. A smaller spread alone does not prove a joint.
+		if (!radiusSpreadM2.isFinite() || !shoulderSpreadM2.isFinite()) {
+			return CalibV34ForearmEvidence(
+				ok = false,
+				reason = "nonfinite_forearm_evidence",
+				radiusSpreadM2 = radiusSpreadM2,
+				shoulderSpreadM2 = shoulderSpreadM2,
+			)
+		}
+		if (!useVarpro) {
+			return CalibV34ForearmEvidence(
+				ok = false,
+				reason = "unobserved_wrist_rotation",
+				radiusSpreadM2 = radiusSpreadM2,
+				shoulderSpreadM2 = shoulderSpreadM2,
+			)
+		}
+		if (!measured.isFinite() || !predicted.isFinite() || !residual.isFinite() || !transfer.isFinite()) {
+			return CalibV34ForearmEvidence(
+				ok = false,
+				reason = "nonfinite_forearm_evidence",
+				radiusSpreadM2 = radiusSpreadM2,
+				shoulderSpreadM2 = shoulderSpreadM2,
+				measuredM2 = measured,
+				predictedM2 = predicted,
+				closureM2 = residual,
+				transferM2 = transfer,
+			)
+		}
+		val supported = max(residual, transfer) < min(measured, predicted)
+		return CalibV34ForearmEvidence(
+			ok = supported,
+			reason = if (supported) "ok" else "unresolved_forearm_motion",
+			radiusSpreadM2 = radiusSpreadM2,
+			shoulderSpreadM2 = shoulderSpreadM2,
+			measuredM2 = measured,
+			predictedM2 = predicted,
+			closureM2 = residual,
+			transferM2 = transfer,
+		)
+	}
+
+	private fun maskFailedArm(arm: CalibV34ArmSingleResult, mode: String): CalibV34ArmSingleResult {
+		if (!arm.available || arm.solved) return arm
+		val masked = emptyArmResult(
+			side = arm.side,
+			mode = mode,
+			reason = arm.reason,
+			wallS = arm.wallS,
+			available = true,
+			forearmEvidence = arm.forearmEvidence,
+			armRmsM = arm.armRmsM,
+			el3dRmsM = arm.el3dRmsM,
+			rStandUaYawReferenceIdx = arm.rStandUaYawReferenceIdx,
+		)
+		val oldEx = extrasCache[arm]
+		if (oldEx != null) {
+			extrasCache[masked] = ArmExtras(
+				wShM = oldEx.wShM,
+				dShM = oldEx.dShM,
+				sZM = oldEx.sZM,
+				scurveM = oldEx.scurveM,
+				segLowInfo = oldEx.segLowInfo,
+				mountTwistSource = oldEx.mountTwistSource,
+				m2DyRad = oldEx.m2DyRad,
+				shouldersWidthSource = oldEx.shouldersWidthSource,
+				shouldersWidthStatus = oldEx.shouldersWidthStatus,
+				shoulderEvidence = oldEx.shoulderEvidence,
+				r10RawResult = arm,
+			)
+		}
+		return masked
+	}
+
 	private fun summarizeArmResult(
 		ctx: ArmCtx,
 		x: DoubleArray,
@@ -5323,6 +5863,7 @@ internal object CalibV34ArmSolver {
 			(hi - lo) * RAD_TO_DEG
 		}
 		val endDriftRad = computeArmEndDriftRad(ctx, driftCoeffs, driftAccepted)
+		val forearm = computeForearmEvidence(ctx, x, p)
 		val metrics = computeArmSummaryMetrics(ctx, x, p)
 
 		val uRt = doubleArrayOf(-p.lUa * p.uaRtX, -p.lUa * p.uaRtY, -p.lUa * p.uaRtZ)
@@ -5337,9 +5878,9 @@ internal object CalibV34ArmSolver {
 		val res = CalibV34ArmSingleResult(
 			side = ctx.side,
 			imuSlot = ctx.imuSlot,
-			solved = true,
+			solved = forearm.ok,
 			mode = ctx.mode,
-			reason = "ok",
+			reason = forearm.reason,
 			phiRad = IkMath.wrapRad(p.phi),
 			dyRad = IkMath.wrapRad(p.dy),
 			dxRad = p.dx,
@@ -5378,6 +5919,9 @@ internal object CalibV34ArmSolver {
 			ctrlFaultFlagged = ctx.ctrlFaultFlagged,
 			r9ChestYawInfo = r9ChestYawInfo,
 			rStandUa = if (ctx.c1cCalmHangUsed) ctx.rStandUa.copyOf() else null,
+			available = true,
+			forearmEvidence = forearm,
+			rStandUaYawReferenceIdx = ctx.yawReferenceIdx,
 		)
 		val scOut = doubleArrayOf(p.cUpAbd, p.cInAbd, p.cBkAbd, p.cUpFlx)
 		extrasCache[res] = ArmExtras(
@@ -5500,7 +6044,17 @@ internal object CalibV34ArmSolver {
 		return ArmSummaryMetrics(el3dRmsM, armRmsM, bentElbowOk)
 	}
 
-	private fun emptyArmResult(side: Int, mode: String, reason: String, wallS: Double): CalibV34ArmSingleResult = CalibV34ArmSingleResult(
+	private fun emptyArmResult(
+		side: Int,
+		mode: String,
+		reason: String,
+		wallS: Double,
+		available: Boolean = false,
+		forearmEvidence: CalibV34ForearmEvidence? = null,
+		armRmsM: Double = Double.NaN,
+		el3dRmsM: Double = Double.NaN,
+		rStandUaYawReferenceIdx: Int = -1,
+	): CalibV34ArmSingleResult = CalibV34ArmSingleResult(
 		side = side,
 		imuSlot = if (side == 0) IMU_L_UA else IMU_R_UA,
 		solved = false,
@@ -5522,7 +6076,7 @@ internal object CalibV34ArmSolver {
 		driftMaxSpanDeg = 0.0,
 		chaFisherRatio = 0.0,
 		chaDc = 0.0,
-		el3dRmsM = Double.NaN,
+		el3dRmsM = el3dRmsM,
 		condNumber = Double.NaN,
 		svMin = Double.NaN,
 		ridgeGated = false,
@@ -5531,6 +6085,10 @@ internal object CalibV34ArmSolver {
 		hPoseFlat = null,
 		nfev = 0,
 		wallS = wallS,
+		armRmsM = armRmsM,
+		available = available,
+		forearmEvidence = forearmEvidence,
+		rStandUaYawReferenceIdx = rStandUaYawReferenceIdx,
 	)
 
 	// -----------------------------------------------------------------------
@@ -5969,8 +6527,9 @@ internal object CalibV34ArmSolver {
 		sharedYaw: Boolean,
 		minTicks: Int = 50,
 		sigmaDeg: Double = 2.0,
+		okI0: BooleanArray? = null,
 	): Pair<DoubleArray, String> {
-		val rI0 = getRStandSingle(uaG, mGeomUa, i0)
+		val rI0 = getRStandSingle(uaG, mGeomUa, i0, okI0)
 		val n = uaG.nGrid
 		val cand55 = IntArray(n)
 		val cand45 = IntArray(n)

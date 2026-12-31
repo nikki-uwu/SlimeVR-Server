@@ -385,6 +385,7 @@ internal class CalibV34PolarityResult(
 	val evaluated: BooleanArray = BooleanArray(CalibV34Contracts.NUM_IMU),
 	val votes: IntArray = IntArray(CalibV34Contracts.NUM_IMU),
 	val vertCorr: DoubleArray = DoubleArray(CalibV34Contracts.NUM_IMU),
+	val decision: Array<String> = Array(CalibV34Contracts.NUM_IMU) { "insufficient_support" },
 )
 
 /** Stage R5 continuous motion regimes, glance-safe StandAnchor, and blind Auto-ID output. */
@@ -454,6 +455,10 @@ internal class CalibV34RegimesResult(
 	val chestSagGuardW: FloatArray? = null,
 	val lyingOnlyClip: Boolean = false,
 	val anchorScoreTs: FloatArray? = null,
+	val standAnchorCleanUsedFallback: Boolean = false,
+	val autoidReason: String = "",
+	val autoidWithheldSamples: Int = 0,
+	val autoidConfirmationMargin: Double = Double.NaN,
 )
 
 /** Stage R6 per-subsystem DenseWeight pose-space balancing output. */
@@ -669,6 +674,9 @@ internal class CalibV34BodyResult(
 	val floorHeightWarning: Boolean = false,
 	val lyingOnlyClip: Boolean = false,
 	val imuYBiasMps2: DoubleArray = DoubleArray(CalibV34Contracts.NUM_IMU),
+	val rStandI0: Int = -1,
+	val rStandAnchorSource: String = "stand_anchor",
+	val rStandChestYawIdx: Int = -1,
 )
 
 /** Shoulder inertia bilateral width observation (`shoulder_inertia.py`). */
@@ -697,6 +705,18 @@ internal class CalibV34ShoulderEvidence(
 	val scurveObsValid: Boolean = false,
 	val scurveParams: DoubleArray? = null,
 	val scurveCovFlat: DoubleArray? = null,
+)
+
+/** Forearm articulation evidence gate from Stage R9. */
+internal data class CalibV34ForearmEvidence(
+	val ok: Boolean,
+	val reason: String,
+	val radiusSpreadM2: Double = Double.NaN,
+	val shoulderSpreadM2: Double = Double.NaN,
+	val measuredM2: Double = Double.NaN,
+	val predictedM2: Double = Double.NaN,
+	val closureM2: Double = Double.NaN,
+	val transferM2: Double = Double.NaN,
 )
 
 /** Stage R9 single-arm solve output (`side`: 0=L, 1=R). */
@@ -744,6 +764,9 @@ internal class CalibV34ArmSingleResult(
 	val ctrlFaultFlagged: Int = 0,
 	val r9ChestYawInfo: Double = 0.0,
 	val rStandUa: DoubleArray? = null,
+	val available: Boolean = solved,
+	val forearmEvidence: CalibV34ForearmEvidence? = null,
+	val rStandUaYawReferenceIdx: Int = -1,
 )
 
 /** Stage R9 decoupled L/R arms output. */

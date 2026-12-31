@@ -474,7 +474,9 @@ internal object CalibV34SlipReject {
 				allChannels[name] = ch
 			}
 		} else if (armBand != null) {
-			if (r9.left.solved) {
+			// Provisional residuals can expose a local bad bout even when
+			// the full-clip wrist failed and no arm dimensions were exported.
+			if (r9.left.available) {
 				val armL = CalibV34ArmSolver.evalArmChannelResidualsForR10(
 					precond,
 					polarity,
@@ -487,7 +489,7 @@ internal object CalibV34SlipReject {
 				)
 				for ((name, ch) in armL) allChannels[name] = ch
 			}
-			if (r9.right.solved) {
+			if (r9.right.available) {
 				val armR = CalibV34ArmSolver.evalArmChannelResidualsForR10(
 					precond,
 					polarity,
@@ -599,6 +601,7 @@ internal object CalibV34SlipReject {
 		val triggers = applyR10Masks(
 			precond,
 			regimes,
+			r8,
 			allChannels,
 			scores,
 			decision,
@@ -636,7 +639,7 @@ internal object CalibV34SlipReject {
 				)
 				resolvedR8 = true
 			}
-			if (armBand != null && (r9MaskTriggered || resolvedR8) && (r9.left.solved || r9.right.solved)) {
+			if (armBand != null && (r9MaskTriggered || resolvedR8) && (r9.left.available || r9.right.available)) {
 				r9Final = CalibV34ArmSolver.runArmsSolve(
 					precond,
 					polarity,
@@ -4510,6 +4513,7 @@ internal object CalibV34SlipReject {
 	private fun applyR10Masks(
 		precond: CalibV34PrecondResult,
 		regimes: CalibV34RegimesResult,
+		r8: CalibV34BodyResult,
 		allChannels: Map<String, CalibV34ChannelResidual>,
 		scores: List<ChannelScore>,
 		decision: BoutDecision,
@@ -4615,7 +4619,8 @@ internal object CalibV34SlipReject {
 			if (anyTrueIn(badVw)) r8Trig = true
 		}
 
-		val i0 = regimes.standAnchorIdx
+		// Test the reference used by the solve. Slip survivor selection stays independent.
+		val i0 = if (r8.rStandI0 >= 0) r8.rStandI0 else regimes.standAnchorIdx
 		if (i0 in 0 until nGrid) {
 			for (s in GPCB_BODY_SLOTS) {
 				val refKey = "REFERENCE_${IMU_NAMES[s]}"

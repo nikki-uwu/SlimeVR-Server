@@ -986,12 +986,28 @@ class CalibV34ArmParityTest {
 				rStand[imu] = stageCase.dblList(rsKey)
 			}
 		}
+		val i0Legacy = stageCase.int("r5.stand_anchor.i0")
+		val yawLegacy = stageCase.dbl("r5.stand_anchor.hmd_yaw_stand_rad")
+		val yStandLegacy = stageCase.dbl("r5.stand_anchor.y_stand_hmd_m")
+		val usedFallbackClean = stageCase.strOrNull("r5.stand_anchor_clean.used_fallback")?.toBoolean() ?: false
+		val useCleanAnchor = stageCase.strOrNull("r5.stand_anchor_clean.i0") != null && !usedFallbackClean
+		val i0Clean = if (useCleanAnchor) stageCase.int("r5.stand_anchor_clean.i0") else i0Legacy
+		val yawClean = if (useCleanAnchor) {
+			stageCase.strOrNull("r5.stand_anchor_clean.hmd_yaw_stand_rad")?.toDoubleOrNull() ?: yawLegacy
+		} else {
+			yawLegacy
+		}
+		val yStandClean = if (useCleanAnchor) {
+			stageCase.strOrNull("r5.stand_anchor_clean.y_stand_hmd_m")?.toDoubleOrNull() ?: yStandLegacy
+		} else {
+			yStandLegacy
+		}
 		val regimes = CalibV34RegimesResult(
 			nGrid = nGrid,
-			standAnchorIdx = stageCase.int("r5.stand_anchor.i0"),
-			hmdYawStandRad = stageCase.dbl("r5.stand_anchor.hmd_yaw_stand_rad"),
-			yStandM = stageCase.dbl("r5.stand_anchor.y_stand_hmd_m"),
-			heightScaleM = stageCase.dbl("r5.stand_anchor.y_stand_hmd_m"),
+			standAnchorIdx = i0Legacy,
+			hmdYawStandRad = yawLegacy,
+			yStandM = yStandLegacy,
+			heightScaleM = yStandLegacy,
 			standMask = BooleanArray(0),
 			rStand = rStand,
 			bodyStillW = FloatArray(0),
@@ -1004,6 +1020,10 @@ class CalibV34ArmParityTest {
 			vXzMps = FloatArray(0),
 			thighLCos = FloatArray(0),
 			thighRCos = FloatArray(0),
+			standAnchorCleanIdx = i0Clean,
+			standAnchorCleanUsedFallback = usedFallbackClean,
+			hmdYawStandCleanRad = yawClean,
+			yStandCleanM = yStandClean,
 		)
 
 		// Balance (R6)
@@ -1069,6 +1089,10 @@ class CalibV34ArmParityTest {
 		} else {
 			DoubleArray(0)
 		}
+		val rStandSel = resolveRStandAnchor(regimes, nGrid, i0Legacy)
+		val rStandI0 = stageCase.strOrNull("r8_pre.r_stand_meta.i0")?.toIntOrNull() ?: rStandSel.i0
+		val rStandAnchorSource = stageCase.strOrNull("r8_pre.r_stand_meta.anchor_source") ?: rStandSel.source
+		val rStandChestYawIdx = stageCase.strOrNull("r8_pre.r_stand_meta.per_slot.CHEST.yaw_idx")?.toIntOrNull() ?: -1
 		val r8 = CalibV34BodyResult(
 			mode = stageCase.str("r8_pre.mode"),
 			activeImus = BODY_ACTIVE_IMUS.copyOf(),
@@ -1098,6 +1122,9 @@ class CalibV34ArmParityTest {
 			driftGateEstSpanDeg = DoubleArray(NUM_IMU),
 			rStand = rStand,
 			p8Result = null,
+			rStandI0 = rStandI0,
+			rStandAnchorSource = rStandAnchorSource,
+			rStandChestYawIdx = rStandChestYawIdx,
 		)
 
 		val calBones = if (loadCalibratedBones) {

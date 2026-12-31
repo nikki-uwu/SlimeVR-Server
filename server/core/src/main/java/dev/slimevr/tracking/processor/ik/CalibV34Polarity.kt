@@ -4,8 +4,10 @@ import dev.slimevr.tracking.processor.ik.CalibV34Contracts.ALL_IMU_ORDER
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.BAND_BODY_3_5HZ
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.FLAG_DERIV_OBS
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.NUM_IMU
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.NUM_OPT
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.NUM_SENSORS
 import dev.slimevr.tracking.processor.ik.CalibV34Contracts.S_HEAD
+import dev.slimevr.tracking.processor.ik.CalibV34Contracts.imuToSensor
 import kotlin.math.PI
 import kotlin.math.floor
 import kotlin.math.max
@@ -14,48 +16,36 @@ import kotlin.math.sqrt
 
 /**
  * Brick 1 (Stage R4): Vectorized 48-op `O_24` / `-O_24` accelerometer polarity
- * verification using unprojected `d2(R_lin)/dt2`, with pre-filter raw correction
+ * verification using unprojected `d2(R_lin)/dt2`, cohort-matched common support,
+ * private pre-filter trial confirmation, witness/persistence/conflict checks,
  * and single-sensor R2B + R3 re-filtering on confirmed proper flips.
  */
 internal object CalibV34Polarity {
 
 	private const val N_YAW = 12
 	private const val N_FINE = 15
+	private const val N_YAW_GRID = N_YAW * (N_FINE - 1)
 	private const val RIDGE = 0.05
 	private const val U_CAP = 0.45
 	private const val EXC_THRESH = 0.35
 	private const val MIN_EXC = 30
 	private const val MAX_EXC = 220
-	private const val FALLBACK_TOP = 120
 	private const val N_OPS_PROPER = 24
 	private const val N_OPS_ALL = 48
 
-	private val COARSE_YAWS: DoubleArray = DoubleArray(N_YAW) { j ->
-		-PI + j.toDouble() * (2.0 * PI / N_YAW.toDouble())
+	// The original 15-point refinement has 14 intervals per coarse bin (168 yaws).
+	private val YAW_GRID: DoubleArray = DoubleArray(N_YAW_GRID) { j ->
+		-PI + j.toDouble() * (2.0 * PI / N_YAW_GRID.toDouble())
 	}
-	private val COARSE_RY: DoubleArray = DoubleArray(N_YAW * 9).also { arr ->
-		for (j in 0 until N_YAW) {
-			IkMath.rotYMat3(COARSE_YAWS[j], arr, j * 9)
+	private val RY_GRID: DoubleArray = DoubleArray(N_YAW_GRID * 9).also { arr ->
+		for (j in 0 until N_YAW_GRID) {
+			IkMath.rotYMat3(YAW_GRID[j], arr, j * 9)
 		}
 	}
 
-	private class PairScore(
-		val eId: Double,
-		val r2Id: Double,
-		val bpIdx: Int,
-		val eProp: Double,
-		val r2Prop: Double,
-		val biIdx: Int,
-		val eImp: Double,
-		val r2Imp: Double,
-		val candAccRms: Double,
-		val ePriorProp: Double,
-	)
-
 	private class PairPrecomp(
 		val m: Int,
-		val ssTot: Double,
-		val ak48: DoubleArray, // 48 * m * 3
+		val nOps: Int,
 		val kk: DoubleArray, // m * 9
 		val ar: DoubleArray, // m * 3
 		val kr: DoubleArray, // m * 9
@@ -65,10 +55,10 @@ internal object CalibV34Polarity {
 		val sKAr93: DoubleArray, // 27: (i*3+j)*3 + p
 		val vrR: DoubleArray, // 3
 		val sumAr2: Double,
-		val vkOp24: DoubleArray, // 24 * 3
-		val sOpKr24: DoubleArray, // 24 * 27: op*27 + (a*3+b)*3 + c
-		val sOpAr24: DoubleArray, // 24 * 9: op*9 + (a*3+b)
-		val sumAk2_24: DoubleArray, // 24
+		val vkOp: DoubleArray, // nBaseOps * 3
+		val sOpKr: DoubleArray, // nBaseOps * 27: op*27 + (a*3+b)*3 + c
+		val sOpAr: DoubleArray, // nBaseOps * 9: op*9 + (a*3+b)
+		val sumAk2: DoubleArray, // nBaseOps
 	)
 
 	private class EvalWork {
@@ -76,11 +66,32 @@ internal object CalibV34Polarity {
 		val l6: DoubleArray = DoubleArray(36)
 		val g6: DoubleArray = DoubleArray(6)
 		val u6: DoubleArray = DoubleArray(6)
-		val ry9: DoubleArray = DoubleArray(9)
 		val ktkr9: DoubleArray = DoubleArray(9)
 		val vkR: DoubleArray = DoubleArray(3)
-		val vrOp: DoubleArray = DoubleArray(3)
 	}
+
+	private class TrialResult(
+		val ps: CalibV34PrecondSensor,
+		val bs: CalibV34BandSensor,
+	)
+
+	private class AcceptedProposal(
+		val op: Int,
+		val ref: Int,
+		val loss: Double,
+		val base: Double,
+		val power: Double,
+		val trialPs: CalibV34PrecondSensor,
+		val trialBs: CalibV34BandSensor,
+		val sel: IntArray,
+		val witnessMask: Int, // -1 = None; otherwise 12-bit sensor mask
+	)
+
+	private class CohortEntry(
+		val sensorMask: Int,
+		val targets: IntArray,
+		val nTargets: Int,
+	)
 
 	fun verifyAndFixPolarity(
 		source: CalibV34RawSensorSource,
@@ -97,13 +108,13 @@ internal object CalibV34Polarity {
 		val connectedImus = IntArray(NUM_IMU)
 		var nConn = 0
 
-		// Check HEAD first, then IMUs in canonical ALL_IMU_ORDER matching r4_polarity.py
+		// Check HEAD first, then IMUs in canonical ALL_IMU_ORDER.
 		val headBs = resolveBandSensorWithK(precond, bodyBand, S_HEAD)
 		if (headBs != null && countDerivObs(headBs.flags) >= MIN_EXC) {
 			sensorMap[S_HEAD] = headBs
 		}
 		for (imu in ALL_IMU_ORDER) {
-			val s = CalibV34Contracts.imuToSensor(imu)
+			val s = imuToSensor(imu)
 			val ps = precond.sensors[s] ?: continue
 			if (!ps.hasAcceleration) continue
 			val bs = resolveBandSensorWithK(precond, bodyBand, s) ?: continue
@@ -121,13 +132,11 @@ internal object CalibV34Polarity {
 				connectedImus,
 				nConn,
 				polarityMode,
-				priorPolarityO24Idx,
-				priorPolarityQuarantinedMask,
 				out,
 			)
 		}
 
-		// WP1 repeat-cal survival for present, unevaluated slots when prior polarity state exists
+		// WP1 repeat-cal survival for present, unevaluated slots when prior polarity state exists.
 		if (priorPolarityO24Idx != null || priorPolarityQuarantinedMask != 0) {
 			applySurvivingPriors(
 				source,
@@ -152,7 +161,7 @@ internal object CalibV34Polarity {
 		out: CalibV34PolarityResult,
 	) {
 		for (imu in ALL_IMU_ORDER) {
-			val s = CalibV34Contracts.imuToSensor(imu)
+			val s = imuToSensor(imu)
 			val ps = precond.sensors[s] ?: continue
 			if (!ps.present || !ps.hasAcceleration) continue
 			if (out.evaluated[imu]) continue
@@ -161,6 +170,7 @@ internal object CalibV34Polarity {
 				out.flipped[imu] = false
 				out.opDet[imu] = -1
 				out.opIdx[imu] = N_OPS_PROPER
+				out.decision[imu] = "quarantine"
 			} else if (priorPolarityO24Idx != null &&
 				imu < priorPolarityO24Idx.size &&
 				priorPolarityO24Idx[imu] in 1 until N_OPS_PROPER
@@ -171,10 +181,16 @@ internal object CalibV34Polarity {
 				if (polarityMode == "quarantine") {
 					out.quarantined[imu] = true
 					out.flipped[imu] = false
+					out.decision[imu] = "quarantine"
 				} else {
-					applyProperFlipToRawAndRefilter(source, precond, bodyBand, imu, pOp)
+					val trial = trialRawTransform(source, ps, bodyBand.sensors[s], imu, pOp)
+					if (trial != null) {
+						precond.sensors[s] = trial.ps
+						bodyBand.sensors[s] = trial.bs
+					}
 					out.flipped[imu] = true
 					out.quarantined[imu] = false
+					out.decision[imu] = "correct"
 				}
 			}
 		}
@@ -200,6 +216,70 @@ internal object CalibV34Polarity {
 		return c
 	}
 
+	private fun buildComparisonCohorts(
+		sensorMap: Array<CalibV34BandSensor?>,
+		connectedImus: IntArray,
+		nConn: Int,
+		okBySensor: Array<BooleanArray?>,
+		activeBySensor: Array<BooleanArray?>,
+	): Array<CohortEntry> {
+		val groupKeys = IntArray(nConn)
+		val groupTargets = Array(nConn) { IntArray(nConn) }
+		val groupCounts = IntArray(nConn)
+		var nGroups = 0
+
+		for (ci in 0 until nConn) {
+			val imu = connectedImus[ci]
+			val sImu = imuToSensor(imu)
+			val okI = okBySensor[sImu]!!
+			val actI = activeBySensor[sImu]!!
+			var mask = 1 shl sImu
+			for (s in 0 until NUM_SENSORS) {
+				if (s == sImu || sensorMap[s] == null) continue
+				val okS = okBySensor[s]!!
+				val actS = activeBySensor[s]!!
+				var cnt = 0
+				for (i in okI.indices) {
+					if (okI[i] && okS[i] && (actI[i] || actS[i])) {
+						cnt++
+						if (cnt >= MIN_EXC) break
+					}
+				}
+				if (cnt >= MIN_EXC) mask = mask or (1 shl s)
+			}
+			if (Integer.bitCount(mask) <= 1) continue
+			var gIdx = -1
+			for (g in 0 until nGroups) {
+				if (groupKeys[g] == mask) {
+					gIdx = g
+					break
+				}
+			}
+			if (gIdx < 0) {
+				gIdx = nGroups++
+				groupKeys[gIdx] = mask
+			}
+			val pos = groupCounts[gIdx]++
+			groupTargets[gIdx][pos] = imu
+		}
+
+		return Array(nGroups) { g ->
+			CohortEntry(groupKeys[g], groupTargets[g], groupCounts[g])
+		}
+	}
+
+	private fun collectSensorsFromMask(sensorMask: Int): IntArray {
+		val cnt = Integer.bitCount(sensorMask)
+		val arr = IntArray(cnt)
+		var w = 0
+		if ((sensorMask and (1 shl S_HEAD)) != 0) arr[w++] = S_HEAD
+		for (imu in ALL_IMU_ORDER) {
+			val s = imuToSensor(imu)
+			if ((sensorMask and (1 shl s)) != 0) arr[w++] = s
+		}
+		return arr
+	}
+
 	private fun scoreAndDecidePolarity(
 		source: CalibV34RawSensorSource,
 		precond: CalibV34PrecondResult,
@@ -208,222 +288,533 @@ internal object CalibV34Polarity {
 		connectedImus: IntArray,
 		nConn: Int,
 		polarityMode: String,
-		priorPolarityO24Idx: IntArray?,
-		priorPolarityQuarantinedMask: Int,
 		out: CalibV34PolarityResult,
 	) {
-		val refList = IntArray(1 + nConn)
-		var nRef = 0
-		if (sensorMap[S_HEAD] != null) refList[nRef++] = S_HEAD
-		for (k in 0 until nConn) {
-			refList[nRef++] = CalibV34Contracts.imuToSensor(connectedImus[k])
+		val n = precond.nGrid
+		val okBySensor = arrayOfNulls<BooleanArray>(NUM_SENSORS)
+		val activeBySensor = arrayOfNulls<BooleanArray>(NUM_SENSORS)
+		val excSqThresh = EXC_THRESH * EXC_THRESH
+		for (s in 0 until NUM_SENSORS) {
+			val bs = sensorMap[s] ?: continue
+			val fl = bs.flags
+			val ok = BooleanArray(n)
+			val act = BooleanArray(n)
+			for (i in 0 until n) {
+				ok[i] = (fl[i].toInt() and FLAG_DERIV_OBS) != 0
+				val ax = bs.ax[i].toDouble()
+				val ay = bs.ay[i].toDouble()
+				val az = bs.az[i].toDouble()
+				act[i] = (ax * ax + ay * ay + az * az) > excSqThresh
+			}
+			okBySensor[s] = ok
+			activeBySensor[s] = act
 		}
 
-		// Pair scoring across all connected (imu, ref) pairs matching r4_polarity.py
-		val pairScores = arrayOfNulls<PairScore>(NUM_IMU * NUM_SENSORS)
+		// R4 runs before tracker assignment. Infer the closest moving joint from
+		// the data instead of treating opposite limbs as independent witnesses.
+		// All alternatives for one sensor use the same times and signal energy.
+		val cohorts = buildComparisonCohorts(sensorMap, connectedImus, nConn, okBySensor, activeBySensor)
+		val accepted = arrayOfNulls<AcceptedProposal>(NUM_IMU)
+		var acceptedSensorMask = 0
+		var refutedIdentityMask = 0
+		val refutedContext = arrayOfNulls<RefutedContext>(NUM_IMU)
 		val work = EvalWork()
-		for (ci in 0 until nConn) {
-			val imu = connectedImus[ci]
-			val sCand = CalibV34Contracts.imuToSensor(imu)
-			val candBs = sensorMap[sCand]!!
-			val candPs = precond.sensors[sCand]!!
-			val hasPriorQuar = (priorPolarityQuarantinedMask and (1 shl imu)) != 0
-			val priorOp = if (!hasPriorQuar &&
-				priorPolarityO24Idx != null &&
-				imu < priorPolarityO24Idx.size &&
-				priorPolarityO24Idx[imu] in 1 until N_OPS_PROPER
-			) {
-				priorPolarityO24Idx[imu]
-			} else {
-				0
+
+		for (cohort in cohorts) {
+			val sensors = collectSensorsFromMask(cohort.sensorMask)
+			val valid = BooleanArray(n) { true }
+			for (s in sensors) {
+				val okS = okBySensor[s]!!
+				for (i in 0 until n) {
+					if (valid[i] && !okS[i]) valid[i] = false
+				}
 			}
-			for (ri in 0 until nRef) {
-				val sRef = refList[ri]
-				if (sRef == sCand) continue
-				val refBs = sensorMap[sRef] ?: continue
-				val sc = scorePair(candBs, candPs, refBs, priorOp, work)
-				if (sc != null) {
-					pairScores[imu * NUM_SENSORS + sRef] = sc
+
+			val comparable = IntArray(cohort.nTargets)
+			var nComp = 0
+			for (ti in 0 until cohort.nTargets) {
+				val imu = cohort.targets[ti]
+				val sImu = imuToSensor(imu)
+				val actI = activeBySensor[sImu]!!
+				var okAllPartners = true
+				for (t in sensors) {
+					if (t == sImu) continue
+					val actT = activeBySensor[t]!!
+					var cnt = 0
+					for (i in 0 until n) {
+						if (valid[i] && (actI[i] || actT[i])) {
+							cnt++
+							if (cnt >= MIN_EXC) break
+						}
+					}
+					if (cnt < MIN_EXC) {
+						okAllPartners = false
+						break
+					}
+				}
+				if (okAllPartners) comparable[nComp++] = imu
+			}
+			if (nComp == 0) continue
+
+			val sel = selectCohortSamples(valid, sensors, activeBySensor, n)
+			val pairs = arrayOfNulls<DoubleArray>(NUM_SENSORS * NUM_SENSORS)
+			for (s in sensors) {
+				if (s == S_HEAD) continue
+				val bsS = sensorMap[s]!!
+				val psS = precond.sensors[s]!!
+				for (t in sensors) {
+					if (t == s) continue
+					val bsT = sensorMap[t]!!
+					pairs[s * NUM_SENSORS + t] = pairErrors(bsS, bsS.k!!, bsT, bsT.k!!, psS, sel, false, work)
+				}
+			}
+
+			val energy = DoubleArray(NUM_SENSORS)
+			for (s in sensors) {
+				val bsS = sensorMap[s]!!
+				var eSum = 0.0
+				for (idx in sel) {
+					val ax = bsS.ax[idx].toDouble()
+					val ay = bsS.ay[idx].toDouble()
+					val az = bsS.az[idx].toDouble()
+					eSum += ax * ax + ay * ay + az * az
+				}
+				energy[s] = eSum
+			}
+
+			for (ci in 0 until nComp) {
+				val imu = comparable[ci]
+				val res = evaluateCohortTarget(
+					source, precond, bodyBand, sensorMap,
+					imu, sensors, sel, pairs, energy, work, out,
+				)
+				if (res.refuted) {
+					refutedIdentityMask = refutedIdentityMask or (1 shl imu)
+					refutedContext[imu] = res.refutedContext
+				}
+				if (res.proposal != null) {
+					accepted[imu] = res.proposal
+					acceptedSensorMask = acceptedSensorMask or (1 shl imuToSensor(imu))
 				}
 			}
 		}
 
-		val propCnt = IntArray(N_OPS_PROPER)
-		val propMaxR2 = DoubleArray(N_OPS_PROPER)
-		val propMinRatio = DoubleArray(N_OPS_PROPER)
-		val impCnt = IntArray(N_OPS_PROPER)
-		val impMaxR2 = DoubleArray(N_OPS_PROPER)
-		val impMinRatio = DoubleArray(N_OPS_PROPER)
-
-		for (ci in 0 until nConn) {
-			val imu = connectedImus[ci]
-			for (k in 0 until N_OPS_PROPER) {
-				propCnt[k] = 0
-				propMaxR2[k] = Double.NEGATIVE_INFINITY
-				propMinRatio[k] = Double.POSITIVE_INFINITY
-				impCnt[k] = 0
-				impMaxR2[k] = Double.NEGATIVE_INFINITY
-				impMinRatio[k] = Double.POSITIVE_INFINITY
+		// If changing A restores its link to B, but changing B fits another
+		// partner, these are rival explanations for B. Compare the native
+		// trials on identical ticks. No support or no separation rules out both.
+		var conflictMask = 0
+		val pairErr2 = DoubleArray(2)
+		for (imu in 0 until NUM_IMU) {
+			val prop = accepted[imu] ?: continue
+			if (prop.ref < NUM_OPT) continue
+			val refImu = prop.ref - NUM_OPT
+			val rival = accepted[refImu] ?: continue
+			val matched = prop.sel.contentEquals(rival.sel)
+			if (!matched || prop.power <= 0.0 || rival.power <= 0.0) {
+				conflictMask = conflictMask or (1 shl imu)
+				conflictMask = conflictMask or (1 shl refImu)
+				continue
 			}
+			// Compare each trial residual normalized by its own sensor energy.
+			pairErr2[0] = prop.loss / prop.power
+			pairErr2[1] = rival.loss / rival.power
+			if (!separated(pairErr2, 0, 1.0)) {
+				conflictMask = conflictMask or (1 shl imu)
+			}
+			if (!separated(pairErr2, 1, 1.0)) {
+				conflictMask = conflictMask or (1 shl refImu)
+			}
+		}
 
-			var strongId = 0
-			var strongIdAffirm = 0
-			var totalFaultVotes = 0
-			var refAffirmCount = 0
-			var bestR2Id = -1e9
-			var bestR2Any = -1e9
-			val hasPriorQuar = (priorPolarityQuarantinedMask and (1 shl imu)) != 0
-			val priorOp = if (!hasPriorQuar &&
-				priorPolarityO24Idx != null &&
-				imu < priorPolarityO24Idx.size &&
-				priorPolarityO24Idx[imu] in 1 until N_OPS_PROPER
-			) {
-				priorPolarityO24Idx[imu]
+		var appliedMask = 0
+		var appliedSensorMask = 0
+		for (imu in 0 until NUM_IMU) {
+			val prop = accepted[imu] ?: continue
+			if ((conflictMask and (1 shl imu)) != 0) continue
+			if (prop.witnessMask >= 0 && (prop.witnessMask and acceptedSensorMask.inv()) == 0) continue
+			appliedMask = appliedMask or (1 shl imu)
+			val s = imuToSensor(imu)
+			appliedSensorMask = appliedSensorMask or (1 shl s)
+			val op = prop.op
+			val det = if (op < N_OPS_PROPER) 1 else -1
+			out.opIdx[imu] = op
+			out.opDet[imu] = det
+			out.r2Best[imu] = 1.0 - prop.loss / prop.power
+			out.margin[imu] = (prop.base - prop.loss) / prop.power
+			out.evaluated[imu] = true
+			out.votes[imu] = 1
+			if (det > 0 && polarityMode != "quarantine") {
+				out.flipped[imu] = true
+				out.quarantined[imu] = false
+				out.decision[imu] = "correct"
+				precond.sensors[s] = prop.trialPs
+				bodyBand.sensors[s] = prop.trialBs
 			} else {
-				0
+				out.flipped[imu] = false
+				out.quarantined[imu] = true
+				out.decision[imu] = "quarantine"
 			}
+		}
 
-			for (ri in 0 until nRef) {
-				val sRef = refList[ri]
-				val sc = pairScores[imu * NUM_SENSORS + sRef] ?: continue
-				val r2Id = sc.r2Id
-				if (r2Id > bestR2Id) bestR2Id = r2Id
-				val ratioP = sc.eProp / max(sc.eId, 1e-9)
-				val ratioI = sc.eImp / max(sc.eId, 1e-9)
-				if (sc.r2Prop > bestR2Any) bestR2Any = sc.r2Prop
-				if (sc.r2Imp > bestR2Any && sc.r2Imp > sc.r2Prop + 0.10) bestR2Any = sc.r2Imp
-
-				if (r2Id > 0.65 && ratioP >= 0.80 && ratioI >= 0.80) {
-					strongId++
-				}
-				if (sc.candAccRms >= 0.16) {
-					refAffirmCount++
-					val beatsPrior = when {
-						hasPriorQuar -> sc.eId < 0.70 * sc.eImp
-						priorOp in 1 until N_OPS_PROPER -> sc.ePriorProp.isFinite() && sc.eId < 0.55 * sc.ePriorProp
-						else -> true
+		// Identity is decisively refuted relative to best[op], yet no single
+		// non-identity map could be safely applied (tie, missing witness,
+		// non-persistence, or conflict); quarantine instead of flowing on.
+		// Do not let an applied (flipped or quarantined) partner contaminate
+		// healthy peers with stale pre-flip pair errors.
+		val refutedNotApplied = refutedIdentityMask and appliedMask.inv()
+		for (imu in 0 until NUM_IMU) {
+			if ((refutedNotApplied and (1 shl imu)) == 0) continue
+			val ctx = refutedContext[imu]
+			if (ctx != null && (appliedSensorMask and (1 shl ctx.ref)) != 0) {
+				val sImu = imuToSensor(imu)
+				val remBest = DoubleArray(N_OPS_ALL) { Double.POSITIVE_INFINITY }
+				val remRefByOp = IntArray(N_OPS_ALL) { -1 }
+				var hasRemaining = false
+				for (t in ctx.sensors) {
+					if (t == sImu || (appliedSensorMask and (1 shl t)) != 0) continue
+					val errs = ctx.pairs[sImu * NUM_SENSORS + t] ?: continue
+					hasRemaining = true
+					for (k in 0 until N_OPS_ALL) {
+						if (errs[k] < remBest[k]) {
+							remBest[k] = errs[k]
+							remRefByOp[k] = t
+						}
 					}
-					if (r2Id > 0.65 && ratioP >= 0.80 && ratioI >= 0.80 && beatsPrior) {
-						strongIdAffirm++
-					}
 				}
-				if (sc.r2Imp >= 0.35 &&
-					ratioI < 0.55 &&
-					sc.eImp < sc.eProp &&
-					sc.r2Imp > sc.r2Prop + 0.10
-				) {
-					val k = sc.biIdx - N_OPS_PROPER
-					impCnt[k]++
-					totalFaultVotes++
-					if (sc.r2Imp > impMaxR2[k]) impMaxR2[k] = sc.r2Imp
-					if (ratioI < impMinRatio[k]) impMinRatio[k] = ratioI
-				} else if (sc.bpIdx != 0 && ratioP < 0.55 && sc.r2Prop > 0.25) {
-					val k = sc.bpIdx
-					propCnt[k]++
-					totalFaultVotes++
-					if (sc.r2Prop > propMaxR2[k]) propMaxR2[k] = sc.r2Prop
-					if (ratioP < propMinRatio[k]) propMinRatio[k] = ratioP
+				if (!hasRemaining) continue
+				var remOp = 0
+				for (k in 1 until N_OPS_ALL) {
+					if (remBest[k] < remBest[remOp]) remOp = k
 				}
-			}
-
-			if (bestR2Id < -1e8) continue
-
-			// Check improper (-O_24, det = -1) winner first
-			var topI = -1
-			for (k in 0 until N_OPS_PROPER) {
-				if (impCnt[k] == 0) continue
-				if (topI < 0 || impCnt[k] > impCnt[topI] || (impCnt[k] == impCnt[topI] && impMaxR2[k] > impMaxR2[topI])) {
-					topI = k
-				}
-			}
-			if (topI >= 0) {
-				val cnt = impCnt[topI]
-				val maxR2 = impMaxR2[topI]
-				val minRat = impMinRatio[topI]
-				if ((cnt >= 2 && cnt > strongId) ||
-					(cnt == 1 && strongId == 0 && minRat < 0.32 && maxR2 > 0.55)
-				) {
-					out.opIdx[imu] = topI + N_OPS_PROPER
-					out.opDet[imu] = -1
-					out.flipped[imu] = false
-					out.quarantined[imu] = true
-					out.r2Best[imu] = maxR2
-					out.r2Identity[imu] = bestR2Id
-					out.margin[imu] = maxR2 - bestR2Id
-					out.evaluated[imu] = true
-					out.votes[imu] = cnt
-					continue
-				}
-			}
-
-			// Check proper (O_24, det = +1) winner
-			var topP = -1
-			for (k in 1 until N_OPS_PROPER) {
-				if (propCnt[k] == 0) continue
-				if (topP < 0 || propCnt[k] > propCnt[topP] || (propCnt[k] == propCnt[topP] && propMaxR2[k] > propMaxR2[topP])) {
-					topP = k
-				}
-			}
-			if (topP >= 0) {
-				val cnt = propCnt[topP]
-				val maxR2 = propMaxR2[topP]
-				val minRat = propMinRatio[topP]
-				val confirmed = (cnt >= 2 && cnt > strongId) ||
-					(cnt == 1 && strongId == 0 && minRat < 0.32 && maxR2 > 0.55)
-				if (confirmed && maxR2 >= 0.42) {
-					out.opIdx[imu] = topP
-					out.opDet[imu] = 1
-					out.r2Best[imu] = maxR2
-					out.r2Identity[imu] = bestR2Id
-					out.margin[imu] = maxR2 - bestR2Id
-					out.evaluated[imu] = true
-					out.votes[imu] = cnt
-					if (polarityMode == "quarantine") {
-						out.flipped[imu] = false
-						out.quarantined[imu] = true
-					} else {
-						applyProperFlipToRawAndRefilter(source, precond, bodyBand, imu, topP)
-						out.flipped[imu] = true
-						out.quarantined[imu] = false
+				val remRef = remRefByOp[remOp]
+				if (remRef < 0) continue
+				val remBase = ctx.pairs[sImu * NUM_SENSORS + remRef]!![0]
+				val r2Rem = 1.0 - remBase / ctx.power
+				out.r2Identity[imu] = r2Rem
+				out.r2Best[imu] = r2Rem
+				val remJp = min(ctx.power, ctx.energy[remRef])
+				if (remOp == 0) {
+					if (separated(remBest, 0, remJp)) {
+						out.decision[imu] = "identity"
+						out.evaluated[imu] = true
 					}
 					continue
-				} else if (cnt >= 2 && strongId == 0) {
-					out.opIdx[imu] = topP
-					out.opDet[imu] = 1
-					out.flipped[imu] = false
-					out.quarantined[imu] = true
-					out.r2Best[imu] = maxR2
-					out.r2Identity[imu] = bestR2Id
-					out.margin[imu] = maxR2 - bestR2Id
-					out.evaluated[imu] = true
-					out.votes[imu] = cnt
+				}
+				if (!isIdentityRefutedArray(remBest, remOp, remJp)) {
 					continue
 				}
+				out.r2Best[imu] = 1.0 - remBest[remOp] / ctx.power
 			}
-
-			out.opIdx[imu] = 0
-			out.opDet[imu] = 1
-			out.flipped[imu] = false
-			out.quarantined[imu] = false
-			out.r2Best[imu] = bestR2Id
-			out.r2Identity[imu] = bestR2Id
-			out.margin[imu] = max(0.0, bestR2Any - bestR2Id)
-			out.evaluated[imu] = (strongIdAffirm >= 2 && strongIdAffirm > totalFaultVotes) ||
-				(refAffirmCount == 1 && strongIdAffirm == 1 && totalFaultVotes == 0 && bestR2Id >= 0.75)
-			out.votes[imu] = strongId
+			out.quarantined[imu] = true
+			out.decision[imu] = "quarantine"
+			out.evaluated[imu] = true
 		}
 	}
 
-	private fun applyProperFlipToRawAndRefilter(
+	private class RefutedContext(
+		val ref: Int,
+		val sensors: IntArray,
+		val pairs: Array<DoubleArray?>,
+		val energy: DoubleArray,
+		val power: Double,
+	)
+
+	private class TargetEvalResult(
+		val proposal: AcceptedProposal?,
+		val refuted: Boolean,
+		val refutedContext: RefutedContext? = null,
+	)
+
+	private fun evaluateCohortTarget(
 		source: CalibV34RawSensorSource,
 		precond: CalibV34PrecondResult,
 		bodyBand: CalibV34BandCopy,
+		sensorMap: Array<CalibV34BandSensor?>,
+		imu: Int,
+		sensors: IntArray,
+		sel: IntArray,
+		pairs: Array<DoubleArray?>,
+		energy: DoubleArray,
+		work: EvalWork,
+		out: CalibV34PolarityResult,
+	): TargetEvalResult {
+		val sImu = imuToSensor(imu)
+		out.decision[imu] = "ambiguous"
+
+		val best = DoubleArray(N_OPS_ALL) { Double.POSITIVE_INFINITY }
+		val bestRefByOp = IntArray(N_OPS_ALL) { -1 }
+		for (t in sensors) {
+			if (t == sImu) continue
+			val errs = pairs[sImu * NUM_SENSORS + t]!!
+			for (k in 0 until N_OPS_ALL) {
+				if (errs[k] < best[k]) {
+					best[k] = errs[k]
+					bestRefByOp[k] = t
+				}
+			}
+		}
+
+		var op = 0
+		for (k in 1 until N_OPS_ALL) {
+			if (best[k] < best[op]) op = k
+		}
+		val ref = bestRefByOp[op]
+		val power = energy[sImu]
+		if (power == 0.0 || ref < 0) {
+			return TargetEvalResult(null, false)
+		}
+
+		val base = pairs[sImu * NUM_SENSORS + ref]!![0]
+		val r2Id = 1.0 - base / power
+		out.r2Identity[imu] = r2Id
+		out.r2Best[imu] = r2Id
+		val jointPower = min(power, energy[ref])
+		if (op == 0) {
+			if (separated(best, 0, jointPower)) {
+				out.decision[imu] = "identity"
+				out.evaluated[imu] = true
+			}
+			return TargetEvalResult(null, false)
+		}
+
+		// The filter and a rotating PCB-frame map do not commute. Confirm
+		// the proposal on a private pre-filter trial, including reflections.
+		val origPs = precond.sensors[sImu]!!
+		val origBs = sensorMap[sImu]!!
+		val ctx = RefutedContext(ref, sensors, pairs, energy, power)
+		val trial = trialRawTransform(source, origPs, bodyBand.sensors[sImu], imu, op)
+			?: return TargetEvalResult(
+				null,
+				isIdentityRefuted(best[0], best[op], jointPower, N_OPS_ALL),
+				ctx,
+			)
+
+		val trialBs = trial.bs
+		for (idx in sel) {
+			if ((trialBs.flags[idx].toInt() and FLAG_DERIV_OBS) == 0) {
+				return TargetEvalResult(
+					null,
+					isIdentityRefuted(best[0], best[op], jointPower, N_OPS_ALL),
+					ctx,
+				)
+			}
+		}
+
+		val refBs = sensorMap[ref]!!
+		val origK = origBs.k!!
+		val refK = refBs.k!!
+		val trialErrors = pairErrors(trialBs, origK, refBs, refK, trial.ps, sel, false, work)
+		val loss = trialErrors[0]
+		best[op] = loss
+		if (!separated(best, op, jointPower) || !separated(trialErrors, 0, jointPower)) {
+			return TargetEvalResult(
+				null,
+				isIdentityRefuted(best[0], loss, jointPower, N_OPS_ALL),
+				ctx,
+			)
+		}
+
+		// The other endpoint may explain the very same mismatch. For -I
+		// the two fits are exactly equivalent. Resolve it only with a third
+		// independently moving link that anchors the reference at identity.
+		var witnessMask = -1
+		if (ref != S_HEAD) {
+			val revErrors = pairs[ref * NUM_SENSORS + sImu]!!
+			var revMinNonId = Double.POSITIVE_INFINITY
+			for (k in 1 until N_OPS_ALL) {
+				if (revErrors[k] < revMinNonId) revMinNonId = revErrors[k]
+			}
+			if (revMinNonId - loss <= loss) {
+				witnessMask = computeIdentityWitnessMask(pairs, sImu, ref, sensors, energy)
+				if (witnessMask == 0) {
+					return TargetEvalResult(
+						null,
+						isIdentityRefuted(best[0], loss, jointPower, N_OPS_ALL),
+						ctx,
+					)
+				}
+			}
+		}
+
+		if (!isPersistent(origBs, trialBs, origK, refBs, refK, origPs, trial.ps, sel, work)) {
+			return TargetEvalResult(
+				null,
+				isIdentityRefuted(best[0], loss, jointPower, N_OPS_ALL),
+				ctx,
+			)
+		}
+
+		val refuted = isIdentityRefuted(best[0], loss, jointPower, N_OPS_ALL)
+		return TargetEvalResult(
+			AcceptedProposal(
+				op = op,
+				ref = ref,
+				loss = loss,
+				base = base,
+				power = power,
+				trialPs = trial.ps,
+				trialBs = trialBs,
+				sel = sel,
+				witnessMask = witnessMask,
+			),
+			refuted,
+			if (refuted) ctx else null,
+		)
+	}
+
+	private fun selectCohortSamples(
+		valid: BooleanArray,
+		sensors: IntArray,
+		activeBySensor: Array<BooleanArray?>,
+		n: Int,
+	): IntArray {
+		var nHigh = 0
+		for (i in 0 until n) {
+			if (!valid[i]) continue
+			var anyAct = false
+			for (s in sensors) {
+				if (activeBySensor[s]!![i]) {
+					anyAct = true
+					break
+				}
+			}
+			if (anyAct) nHigh++
+		}
+		val high = IntArray(nHigh)
+		var w = 0
+		for (i in 0 until n) {
+			if (!valid[i]) continue
+			var anyAct = false
+			for (s in sensors) {
+				if (activeBySensor[s]!![i]) {
+					anyAct = true
+					break
+				}
+			}
+			if (anyAct) high[w++] = i
+		}
+		if (nHigh <= MAX_EXC) return high
+		return IntArray(MAX_EXC) { k ->
+			val pos = floor(k.toDouble() * (nHigh - 1).toDouble() / (MAX_EXC - 1).toDouble()).toInt()
+			high[pos.coerceIn(0, nHigh - 1)]
+		}
+	}
+
+	private fun separated(errors: DoubleArray, index: Int, power: Double): Boolean {
+		if (!power.isFinite() || power <= 0.0) return false
+		val loss = errors[index]
+		if (!loss.isFinite()) return false
+		var rival = Double.POSITIVE_INFINITY
+		for (i in errors.indices) {
+			val v = errors[i]
+			if (!v.isFinite()) return false
+			if (i != index && v < rival) rival = v
+		}
+		return loss < power && (rival - loss) > loss + Math.ulp(power) * errors.size.toDouble()
+	}
+
+	private fun isIdentityRefuted(best0: Double, lossOp: Double, jointPower: Double, nOps: Int): Boolean {
+		if (!best0.isFinite() || !lossOp.isFinite() || !jointPower.isFinite() || jointPower <= 0.0) return false
+		return lossOp < jointPower && (best0 - lossOp) > lossOp + Math.ulp(jointPower) * nOps.toDouble()
+	}
+
+	private fun isIdentityRefutedArray(errors: DoubleArray, op: Int, jointPower: Double): Boolean {
+		if (!jointPower.isFinite() || jointPower <= 0.0) return false
+		for (v in errors) {
+			if (!v.isFinite()) return false
+		}
+		val lossOp = errors[op]
+		return lossOp < jointPower && (errors[0] - lossOp) > lossOp + Math.ulp(jointPower) * errors.size.toDouble()
+	}
+
+	private fun computeIdentityWitnessMask(
+		pairs: Array<DoubleArray?>,
+		sourceSensor: Int,
+		refSensor: Int,
+		sensors: IntArray,
+		energy: DoubleArray,
+	): Int {
+		var mask = 0
+		for (u in sensors) {
+			if (u == refSensor || u == sourceSensor) continue
+			val errs = pairs[refSensor * NUM_SENSORS + u] ?: continue
+			if (separated(errs, 0, min(energy[refSensor], energy[u]))) {
+				mask = mask or (1 shl u)
+			}
+		}
+		return mask
+	}
+
+	private fun isPersistent(
+		origBs: CalibV34BandSensor,
+		trialBs: CalibV34BandSensor,
+		kk: Array<FloatArray>,
+		refBs: CalibV34BandSensor,
+		kr: Array<FloatArray>,
+		origPs: CalibV34PrecondSensor,
+		trialPs: CalibV34PrecondSensor,
+		sel: IntArray,
+		work: EvalWork,
+	): Boolean {
+		val m = sel.size
+		if (m < 4) return false
+		val cum = DoubleArray(m)
+		var sum = 0.0
+		for (t in 0 until m) {
+			val idx = sel[t]
+			val dx = trialBs.ax[idx].toDouble() - origBs.ax[idx].toDouble()
+			val dy = trialBs.ay[idx].toDouble() - origBs.ay[idx].toDouble()
+			val dz = trialBs.az[idx].toDouble() - origBs.az[idx].toDouble()
+			if (!dx.isFinite() || !dy.isFinite() || !dz.isFinite()) return false
+			sum += dx * dx + dy * dy + dz * dz
+			cum[t] = sum
+		}
+		if (!sum.isFinite() || sum <= 0.0) return false
+		val half = sum * 0.5
+		var k = 0
+		while (k < m && cum[k] < half) k++
+		val split = k + 1
+		if (split < 2 || m - split < 2) return false
+		val part1 = sel.copyOfRange(0, split)
+		val part2 = sel.copyOfRange(split, m)
+		val old1 = pairErrors(origBs, kk, refBs, kr, origPs, part1, true, work)[0]
+		val new1 = pairErrors(trialBs, kk, refBs, kr, trialPs, part1, true, work)[0]
+		if (!(old1.isFinite() && new1.isFinite() && new1 < old1)) return false
+		val old2 = pairErrors(origBs, kk, refBs, kr, origPs, part2, true, work)[0]
+		val new2 = pairErrors(trialBs, kk, refBs, kr, trialPs, part2, true, work)[0]
+		return old2.isFinite() && new2.isFinite() && new2 < old2
+	}
+
+	private fun copyPrecondSensorForTrial(ps: CalibV34PrecondSensor): CalibV34PrecondSensor = CalibV34PrecondSensor(
+		sensorIdx = ps.sensorIdx,
+		isOptical = ps.isOptical,
+		hasAcceleration = ps.hasAcceleration,
+		present = ps.present,
+		nGrid = ps.nGrid,
+		qx = ps.qx,
+		qy = ps.qy,
+		qz = ps.qz,
+		qw = ps.qw,
+		vx = ps.vx.copyOf(),
+		vy = ps.vy.copyOf(),
+		vz = ps.vz.copyOf(),
+		omegaMagDps = ps.omegaMagDps.copyOf(),
+		flags = ps.flags.copyOf(),
+		bqFlags = ps.bqFlags?.copyOf(),
+		droppedBaseBad = ps.droppedBaseBad,
+		droppedArtifactFault = ps.droppedArtifactFault,
+		validRawCount = ps.validRawCount,
+	)
+
+	private fun trialRawTransform(
+		source: CalibV34RawSensorSource,
+		ps: CalibV34PrecondSensor,
+		prevBs: CalibV34BandSensor?,
 		imu: Int,
 		opIdx: Int,
-	) {
-		val s = CalibV34Contracts.imuToSensor(imu)
-		val raw = source.loadSensor(s) ?: return
-		val ps = precond.sensors[s] ?: return
+	): TrialResult? {
+		val s = imuToSensor(imu)
+		val raw = source.loadSensor(s) ?: return null
 		val hyg = CalibV34Precond.detectRawValidMask(raw, isHead = false)
 
 		val n = raw.nRaw
@@ -434,7 +825,9 @@ internal object CalibV34Polarity {
 		val aLoc = DoubleArray(3)
 		val aRot = DoubleArray(3)
 		val aOut = DoubleArray(3)
-		val oOff = opIdx * 9
+		val baseOp = if (opIdx < N_OPS_PROPER) opIdx else opIdx - N_OPS_PROPER
+		val sign = if (opIdx < N_OPS_PROPER) 1.0 else -1.0
+		val oOff = baseOp * 9
 		for (r in 0 until n) {
 			val qx = raw.qx[r].toDouble()
 			val qy = raw.qy[r].toDouble()
@@ -458,15 +851,16 @@ internal object CalibV34Polarity {
 			IkMath.quatToMat3(qx, qy, qz, qw, r9, 0)
 			IkMath.mat3MulTransVec(r9, 0, ax, ay, az, aLoc, 0)
 			IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, oOff, aLoc[0], aLoc[1], aLoc[2], aRot, 0)
-			IkMath.mat3MulVec(r9, 0, aRot[0], aRot[1], aRot[2], aOut, 0)
+			IkMath.mat3MulVec(r9, 0, sign * aRot[0], sign * aRot[1], sign * aRot[2], aOut, 0)
 			axCorr[r] = aOut[0].toFloat()
 			ayCorr[r] = aOut[1].toFloat()
 			azCorr[r] = aOut[2].toFloat()
 		}
 
+		val trialPs = copyPrecondSensorForTrial(ps)
 		val clockLoss = CalibV34Precond.computeClockLoss(raw)
 		CalibV34Precond.updateImuLinAcc100Hz(
-			ps,
+			trialPs,
 			raw.tSampleAccS,
 			axCorr,
 			ayCorr,
@@ -475,130 +869,58 @@ internal object CalibV34Polarity {
 			hyg.artifactBad,
 			clockLoss,
 		)
-		val prevBs = bodyBand.sensors[s]
 		val wantQuat = prevBs?.qx != null
 		val wantK = prevBs?.k != null
-		bodyBand.sensors[s] = CalibV34Precond.filterSingleSensorBand(
-			ps,
+		val trialBs = CalibV34Precond.filterSingleSensorBand(
+			trialPs,
 			BAND_BODY_3_5HZ,
 			includeQuat = wantQuat,
 			includeK = wantK,
 		)
+		return TrialResult(trialPs, trialBs)
 	}
 
-	private fun scorePair(
+	private fun pairErrors(
 		candBs: CalibV34BandSensor,
-		candPs: CalibV34PrecondSensor,
+		candK: Array<FloatArray>,
 		refBs: CalibV34BandSensor,
-		priorOp: Int,
+		refK: Array<FloatArray>,
+		candPs: CalibV34PrecondSensor,
+		sel: IntArray,
+		identityOnly: Boolean,
 		work: EvalWork,
-	): PairScore? {
-		val sel = selectPairSamples(candBs, refBs) ?: return null
-		val pc = buildPairPrecomp(sel, candBs, candPs, refBs) ?: return null
-
-		// Coarse scan across all 48 ops x 12 yaws
-		val bestEByOp = DoubleArray(N_OPS_ALL) { Double.POSITIVE_INFINITY }
-		val bestYawIdxByOp = IntArray(N_OPS_ALL)
-		evalAllOpsOnCoarseYaws(pc, work, bestEByOp, bestYawIdxByOp)
-
-		val idY = COARSE_YAWS[bestYawIdxByOp[0]]
-		var bpIdx = 0
-		for (op in 1 until N_OPS_PROPER) {
-			if (bestEByOp[op] < bestEByOp[bpIdx]) bpIdx = op
-		}
-		val bpY = COARSE_YAWS[bestYawIdxByOp[bpIdx]]
-		var biIdx = N_OPS_PROPER
-		for (op in N_OPS_PROPER + 1 until N_OPS_ALL) {
-			if (bestEByOp[op] < bestEByOp[biIdx]) biIdx = op
-		}
-		val biY = COARSE_YAWS[bestYawIdxByOp[biIdx]]
-
-		val eId = refineOpYaw(pc, 0, idY, work)
-		val eProp = refineOpYaw(pc, bpIdx, bpY, work)
-		val eImp = refineOpYaw(pc, biIdx, biY, work)
-		val candAccRms = sqrt(pc.sumAk2_24[0] / max(1, pc.m).toDouble())
-		val ePriorProp = if (priorOp in 1 until N_OPS_PROPER) {
-			refineOpYaw(pc, priorOp, COARSE_YAWS[bestYawIdxByOp[priorOp]], work)
-		} else {
-			Double.NaN
-		}
-		return PairScore(
-			eId = eId,
-			r2Id = 1.0 - eId / pc.ssTot,
-			bpIdx = bpIdx,
-			eProp = eProp,
-			r2Prop = 1.0 - eProp / pc.ssTot,
-			biIdx = biIdx,
-			eImp = eImp,
-			r2Imp = 1.0 - eImp / pc.ssTot,
-			candAccRms = candAccRms,
-			ePriorProp = ePriorProp,
-		)
-	}
-
-	private fun selectPairSamples(candBs: CalibV34BandSensor, refBs: CalibV34BandSensor): IntArray? {
-		val n = candBs.nGrid
-		val cFlags = candBs.flags
-		val rFlags = refBs.flags
-		var nOk = 0
-		for (i in 0 until n) {
-			if ((cFlags[i].toInt() and FLAG_DERIV_OBS) != 0 && (rFlags[i].toInt() and FLAG_DERIV_OBS) != 0) {
-				nOk++
+	): DoubleArray {
+		val nOps = if (identityOnly) 1 else N_OPS_ALL
+		val pc = buildPairPrecomp(sel, candBs, candK, candPs, refBs, refK, identityOnly)
+		val bestEByOp = DoubleArray(nOps) { Double.POSITIVE_INFINITY }
+		val rDiag = RIDGE * pc.m.toDouble()
+		for (yi in 0 until N_YAW_GRID) {
+			val ryOff = yi * 9
+			if (!factorYawSystem(pc, RY_GRID, ryOff, rDiag, work)) continue
+			for (op in 0 until nOps) {
+				val eVal = solveSingleOpAtFactoredYaw(pc, RY_GRID, ryOff, op, rDiag, work)
+				if (eVal < bestEByOp[op]) bestEByOp[op] = eVal
 			}
 		}
-		if (nOk < MIN_EXC) return null
-
-		val idxAll = IntArray(nOk)
-		val exc = DoubleArray(nOk)
-		var w = 0
-		var nHigh = 0
-		for (i in 0 until n) {
-			if ((cFlags[i].toInt() and FLAG_DERIV_OBS) != 0 && (rFlags[i].toInt() and FLAG_DERIV_OBS) != 0) {
-				idxAll[w] = i
-				val crx = candBs.ax[i].toDouble()
-				val cry = candBs.ay[i].toDouble()
-				val crz = candBs.az[i].toDouble()
-				val rrx = refBs.ax[i].toDouble()
-				val rry = refBs.ay[i].toDouble()
-				val rrz = refBs.az[i].toDouble()
-				val eVal = max(
-					sqrt(rrx * rrx + rry * rry + rrz * rrz),
-					sqrt(crx * crx + cry * cry + crz * crz),
-				)
-				exc[w] = eVal
-				if (eVal > EXC_THRESH) nHigh++
-				w++
-			}
-		}
-
-		if (nHigh < MIN_EXC) {
-			val kTake = min(FALLBACK_TOP, nOk)
-			val ord = IntArray(nOk) { it }
-			sortIdxAscByKey(ord, exc, nOk)
-			return IntArray(kTake) { idxAll[ord[nOk - kTake + it]] }
-		}
-
-		val high = IntArray(nHigh)
-		var hw = 0
-		for (k in 0 until nOk) {
-			if (exc[k] > EXC_THRESH) high[hw++] = idxAll[k]
-		}
-		if (nHigh <= MAX_EXC) return high
-		return IntArray(MAX_EXC) { k ->
-			val pos = floor(k.toDouble() * (nHigh - 1).toDouble() / (MAX_EXC - 1).toDouble()).toInt()
-			high[pos.coerceIn(0, nHigh - 1)]
-		}
+		return bestEByOp
 	}
 
 	private fun buildPairPrecomp(
 		sel: IntArray,
 		candBs: CalibV34BandSensor,
+		candK: Array<FloatArray>,
 		candPs: CalibV34PrecondSensor,
 		refBs: CalibV34BandSensor,
-	): PairPrecomp? {
+		refK: Array<FloatArray>,
+		identityOnly: Boolean,
+	): PairPrecomp {
 		val m = sel.size
+		val nOps = if (identityOnly) 1 else N_OPS_ALL
+		val nBaseOps = if (identityOnly) 1 else N_OPS_PROPER
 		val ar = DoubleArray(m * 3)
-		var ssTot = 0.0
+		var sumAr2 = 0.0
+		val kk = DoubleArray(m * 9)
+		val kr = DoubleArray(m * 9)
 		for (t in 0 until m) {
 			val idx = sel[t]
 			val x = refBs.ax[idx].toDouble()
@@ -607,16 +929,7 @@ internal object CalibV34Polarity {
 			ar[t * 3 + 0] = x
 			ar[t * 3 + 1] = y
 			ar[t * 3 + 2] = z
-			ssTot += x * x + y * y + z * z
-		}
-		if (ssTot < 1e-6) return null
-
-		val candK = candBs.k!!
-		val refK = refBs.k!!
-		val kk = DoubleArray(m * 9)
-		val kr = DoubleArray(m * 9)
-		for (t in 0 until m) {
-			val idx = sel[t]
+			sumAr2 += x * x + y * y + z * z
 			val base = t * 9
 			for (c in 0 until 9) {
 				kk[base + c] = candK[c][idx].toDouble()
@@ -624,48 +937,51 @@ internal object CalibV34Polarity {
 			}
 		}
 
-		val qxArr = candBs.qx ?: candPs.qx
-		val qyArr = candBs.qy ?: candPs.qy
-		val qzArr = candBs.qz ?: candPs.qz
-		val qwArr = candBs.qw ?: candPs.qw
-
-		val ak48 = DoubleArray(N_OPS_ALL * m * 3)
-		val rc = DoubleArray(9)
-		val acLoc = DoubleArray(3)
-		val vLoc = DoubleArray(3)
-		val vWorld = DoubleArray(3)
 		val opStride = m * 3
-		for (t in 0 until m) {
-			val idx = sel[t]
-			IkMath.quatToMat3(
-				qxArr[idx].toDouble(),
-				qyArr[idx].toDouble(),
-				qzArr[idx].toDouble(),
-				qwArr[idx].toDouble(),
-				rc,
-				0,
-			)
-			IkMath.mat3MulTransVec(
-				rc,
-				0,
-				candBs.ax[idx].toDouble(),
-				candBs.ay[idx].toDouble(),
-				candBs.az[idx].toDouble(),
-				acLoc,
-				0,
-			)
-			val t3 = t * 3
-			for (op in 0 until N_OPS_PROPER) {
-				IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, op * 9, acLoc[0], acLoc[1], acLoc[2], vLoc, 0)
-				IkMath.mat3MulVec(rc, 0, vLoc[0], vLoc[1], vLoc[2], vWorld, 0)
-				val pOff = op * opStride + t3
-				val nOff = (op + N_OPS_PROPER) * opStride + t3
-				ak48[pOff + 0] = vWorld[0]
-				ak48[pOff + 1] = vWorld[1]
-				ak48[pOff + 2] = vWorld[2]
-				ak48[nOff + 0] = -vWorld[0]
-				ak48[nOff + 1] = -vWorld[1]
-				ak48[nOff + 2] = -vWorld[2]
+		val akBase = DoubleArray(nBaseOps * opStride)
+		if (identityOnly) {
+			for (t in 0 until m) {
+				val idx = sel[t]
+				val t3 = t * 3
+				akBase[t3 + 0] = candBs.ax[idx].toDouble()
+				akBase[t3 + 1] = candBs.ay[idx].toDouble()
+				akBase[t3 + 2] = candBs.az[idx].toDouble()
+			}
+		} else {
+			val qxArr = candBs.qx ?: candPs.qx
+			val qyArr = candBs.qy ?: candPs.qy
+			val qzArr = candBs.qz ?: candPs.qz
+			val qwArr = candBs.qw ?: candPs.qw
+			val rc = DoubleArray(9)
+			val acLoc = DoubleArray(3)
+			val vLoc = DoubleArray(3)
+			val vWorld = DoubleArray(3)
+			for (t in 0 until m) {
+				val idx = sel[t]
+				val ax = candBs.ax[idx].toDouble()
+				val ay = candBs.ay[idx].toDouble()
+				val az = candBs.az[idx].toDouble()
+				val t3 = t * 3
+				akBase[t3 + 0] = ax
+				akBase[t3 + 1] = ay
+				akBase[t3 + 2] = az
+				IkMath.quatToMat3(
+					qxArr[idx].toDouble(),
+					qyArr[idx].toDouble(),
+					qzArr[idx].toDouble(),
+					qwArr[idx].toDouble(),
+					rc,
+					0,
+				)
+				IkMath.mat3MulTransVec(rc, 0, ax, ay, az, acLoc, 0)
+				for (op in 1 until N_OPS_PROPER) {
+					IkMath.mat3MulVec(IkMath.OCTAHEDRAL_O24_MATS, op * 9, acLoc[0], acLoc[1], acLoc[2], vLoc, 0)
+					IkMath.mat3MulVec(rc, 0, vLoc[0], vLoc[1], vLoc[2], vWorld, 0)
+					val pOff = op * opStride + t3
+					akBase[pOff + 0] = vWorld[0]
+					akBase[pOff + 1] = vWorld[1]
+					akBase[pOff + 2] = vWorld[2]
+				}
 			}
 		}
 
@@ -674,6 +990,44 @@ internal object CalibV34Polarity {
 		val sKr99 = DoubleArray(81)
 		val sKAr93 = DoubleArray(27)
 		val vrR = DoubleArray(3)
+		accumulateSharedMoments(m, kk, kr, ar, ktkK, ktkR, sKr99, sKAr93, vrR)
+
+		val vkOp = DoubleArray(nBaseOps * 3)
+		val sOpKr = DoubleArray(nBaseOps * 27)
+		val sOpAr = DoubleArray(nBaseOps * 9)
+		val sumAk2 = DoubleArray(nBaseOps)
+		accumulateOpMoments(m, nBaseOps, opStride, akBase, kk, kr, ar, vkOp, sOpKr, sOpAr, sumAk2)
+
+		return PairPrecomp(
+			m = m,
+			nOps = nOps,
+			kk = kk,
+			ar = ar,
+			kr = kr,
+			ktkK = ktkK,
+			ktkR = ktkR,
+			sKr99 = sKr99,
+			sKAr93 = sKAr93,
+			vrR = vrR,
+			sumAr2 = sumAr2,
+			vkOp = vkOp,
+			sOpKr = sOpKr,
+			sOpAr = sOpAr,
+			sumAk2 = sumAk2,
+		)
+	}
+
+	private fun accumulateSharedMoments(
+		m: Int,
+		kk: DoubleArray,
+		kr: DoubleArray,
+		ar: DoubleArray,
+		ktkK: DoubleArray,
+		ktkR: DoubleArray,
+		sKr99: DoubleArray,
+		sKAr93: DoubleArray,
+		vrR: DoubleArray,
+	) {
 		for (t in 0 until m) {
 			val kBase = t * 9
 			val aBase = t * 3
@@ -728,12 +1082,22 @@ internal object CalibV34Polarity {
 		ktkR[3] = ktkR[1]
 		ktkR[6] = ktkR[2]
 		ktkR[7] = ktkR[5]
+	}
 
-		val vkOp24 = DoubleArray(N_OPS_PROPER * 3)
-		val sOpKr24 = DoubleArray(N_OPS_PROPER * 27)
-		val sOpAr24 = DoubleArray(N_OPS_PROPER * 9)
-		val sumAk2_24 = DoubleArray(N_OPS_PROPER)
-		for (op in 0 until N_OPS_PROPER) {
+	private fun accumulateOpMoments(
+		m: Int,
+		nBaseOps: Int,
+		opStride: Int,
+		akBase: DoubleArray,
+		kk: DoubleArray,
+		kr: DoubleArray,
+		ar: DoubleArray,
+		vkOp: DoubleArray,
+		sOpKr: DoubleArray,
+		sOpAr: DoubleArray,
+		sumAk2: DoubleArray,
+	) {
+		for (op in 0 until nBaseOps) {
 			val pBase = op * opStride
 			val vkOff = op * 3
 			val skrOff = op * 27
@@ -743,133 +1107,38 @@ internal object CalibV34Polarity {
 				val t3 = pBase + t * 3
 				val kBase = t * 9
 				val aBase = t * 3
-				val ak0 = ak48[t3 + 0]
-				val ak1 = ak48[t3 + 1]
-				val ak2 = ak48[t3 + 2]
+				val ak0 = akBase[t3 + 0]
+				val ak1 = akBase[t3 + 1]
+				val ak2 = akBase[t3 + 2]
 				sAk2 += ak0 * ak0 + ak1 * ak1 + ak2 * ak2
-				vkOp24[vkOff + 0] += ak0 * kk[kBase + 0] + ak1 * kk[kBase + 3] + ak2 * kk[kBase + 6]
-				vkOp24[vkOff + 1] += ak0 * kk[kBase + 1] + ak1 * kk[kBase + 4] + ak2 * kk[kBase + 7]
-				vkOp24[vkOff + 2] += ak0 * kk[kBase + 2] + ak1 * kk[kBase + 5] + ak2 * kk[kBase + 8]
+				vkOp[vkOff + 0] += ak0 * kk[kBase + 0] + ak1 * kk[kBase + 3] + ak2 * kk[kBase + 6]
+				vkOp[vkOff + 1] += ak0 * kk[kBase + 1] + ak1 * kk[kBase + 4] + ak2 * kk[kBase + 7]
+				vkOp[vkOff + 2] += ak0 * kk[kBase + 2] + ak1 * kk[kBase + 5] + ak2 * kk[kBase + 8]
 				val ar0 = ar[aBase + 0]
 				val ar1 = ar[aBase + 1]
 				val ar2 = ar[aBase + 2]
-				sOpAr24[sarOff + 0] += ak0 * ar0
-				sOpAr24[sarOff + 1] += ak0 * ar1
-				sOpAr24[sarOff + 2] += ak0 * ar2
-				sOpAr24[sarOff + 3] += ak1 * ar0
-				sOpAr24[sarOff + 4] += ak1 * ar1
-				sOpAr24[sarOff + 5] += ak1 * ar2
-				sOpAr24[sarOff + 6] += ak2 * ar0
-				sOpAr24[sarOff + 7] += ak2 * ar1
-				sOpAr24[sarOff + 8] += ak2 * ar2
+				sOpAr[sarOff + 0] += ak0 * ar0
+				sOpAr[sarOff + 1] += ak0 * ar1
+				sOpAr[sarOff + 2] += ak0 * ar2
+				sOpAr[sarOff + 3] += ak1 * ar0
+				sOpAr[sarOff + 4] += ak1 * ar1
+				sOpAr[sarOff + 5] += ak1 * ar2
+				sOpAr[sarOff + 6] += ak2 * ar0
+				sOpAr[sarOff + 7] += ak2 * ar1
+				sOpAr[sarOff + 8] += ak2 * ar2
 				for (a in 0 until 3) {
-					val aka = ak48[t3 + a]
+					val aka = akBase[t3 + a]
 					for (b in 0 until 3) {
 						val dst = skrOff + (a * 3 + b) * 3
 						val kb = kBase + b * 3
-						sOpKr24[dst + 0] += aka * kr[kb + 0]
-						sOpKr24[dst + 1] += aka * kr[kb + 1]
-						sOpKr24[dst + 2] += aka * kr[kb + 2]
+						sOpKr[dst + 0] += aka * kr[kb + 0]
+						sOpKr[dst + 1] += aka * kr[kb + 1]
+						sOpKr[dst + 2] += aka * kr[kb + 2]
 					}
 				}
 			}
-			sumAk2_24[op] = sAk2
+			sumAk2[op] = sAk2
 		}
-
-		return PairPrecomp(
-			m = m,
-			ssTot = ssTot,
-			ak48 = ak48,
-			kk = kk,
-			ar = ar,
-			kr = kr,
-			ktkK = ktkK,
-			ktkR = ktkR,
-			sKr99 = sKr99,
-			sKAr93 = sKAr93,
-			vrR = vrR,
-			sumAr2 = ssTot,
-			vkOp24 = vkOp24,
-			sOpKr24 = sOpKr24,
-			sOpAr24 = sOpAr24,
-			sumAk2_24 = sumAk2_24,
-		)
-	}
-
-	private fun evalAllOpsOnCoarseYaws(
-		pc: PairPrecomp,
-		w: EvalWork,
-		bestEByOp: DoubleArray,
-		bestYawIdxByOp: IntArray,
-	) {
-		val rDiag = RIDGE * pc.m.toDouble()
-		for (yi in 0 until N_YAW) {
-			val ryOff = yi * 9
-			if (!factorYawSystem(pc, COARSE_RY, ryOff, rDiag, w)) continue
-			for (op in 0 until N_OPS_ALL) {
-				val eVal = solveSingleOpAtFactoredYaw(pc, COARSE_RY, ryOff, op, rDiag, w)
-				if (eVal < bestEByOp[op]) {
-					bestEByOp[op] = eVal
-					bestYawIdxByOp[op] = yi
-				}
-			}
-		}
-	}
-
-	private fun refineOpYaw(pc: PairPrecomp, opIdx: Int, y0: Double, w: EvalWork): Double {
-		val rDiag = RIDGE * pc.m.toDouble()
-		var bestE = Double.POSITIVE_INFINITY
-		var bestYaw = y0
-		val bestU = DoubleArray(6)
-		val spanRad = 30.0 * IkDefaults.DEG_TO_RAD
-		val startRad = y0 - 15.0 * IkDefaults.DEG_TO_RAD
-		val stepRad = spanRad / (N_FINE - 1).toDouble()
-		for (j in 0 until N_FINE) {
-			val yaw = startRad + j.toDouble() * stepRad
-			IkMath.rotYMat3(yaw, w.ry9, 0)
-			if (!factorYawSystem(pc, w.ry9, 0, rDiag, w)) continue
-			val eVal = solveSingleOpAtFactoredYaw(pc, w.ry9, 0, opIdx, rDiag, w)
-			if (eVal < bestE) {
-				bestE = eVal
-				bestYaw = yaw
-				System.arraycopy(w.u6, 0, bestU, 0, 6)
-			}
-		}
-		val nc = sqrt(bestU[0] * bestU[0] + bestU[1] * bestU[1] + bestU[2] * bestU[2])
-		val nr = sqrt(bestU[3] * bestU[3] + bestU[4] * bestU[4] + bestU[5] * bestU[5])
-		if (nc > U_CAP || nr > U_CAP) {
-			val sc = min(1.0, U_CAP / max(nc, 1e-12))
-			val sr = min(1.0, U_CAP / max(nr, 1e-12))
-			val uc0 = bestU[0] * sc
-			val uc1 = bestU[1] * sc
-			val uc2 = bestU[2] * sc
-			val ur0 = bestU[3] * sr
-			val ur1 = bestU[4] * sr
-			val ur2 = bestU[5] * sr
-			IkMath.rotYMat3(bestYaw, w.ry9, 0)
-			val ry = w.ry9
-			val opBase = opIdx * pc.m * 3
-			var eCap = 0.0
-			for (t in 0 until pc.m) {
-				val t3 = t * 3
-				val kBase = t * 9
-				val pc0 = pc.ak48[opBase + t3 + 0] + pc.kk[kBase + 0] * uc0 + pc.kk[kBase + 1] * uc1 + pc.kk[kBase + 2] * uc2
-				val pc1 = pc.ak48[opBase + t3 + 1] + pc.kk[kBase + 3] * uc0 + pc.kk[kBase + 4] * uc1 + pc.kk[kBase + 5] * uc2
-				val pc2 = pc.ak48[opBase + t3 + 2] + pc.kk[kBase + 6] * uc0 + pc.kk[kBase + 7] * uc1 + pc.kk[kBase + 8] * uc2
-				val rr0 = pc.ar[t3 + 0] + pc.kr[kBase + 0] * ur0 + pc.kr[kBase + 1] * ur1 + pc.kr[kBase + 2] * ur2
-				val rr1 = pc.ar[t3 + 1] + pc.kr[kBase + 3] * ur0 + pc.kr[kBase + 4] * ur1 + pc.kr[kBase + 5] * ur2
-				val rr2 = pc.ar[t3 + 2] + pc.kr[kBase + 6] * ur0 + pc.kr[kBase + 7] * ur1 + pc.kr[kBase + 8] * ur2
-				val pr0 = ry[0] * rr0 + ry[1] * rr1 + ry[2] * rr2
-				val pr1 = ry[3] * rr0 + ry[4] * rr1 + ry[5] * rr2
-				val pr2 = ry[6] * rr0 + ry[7] * rr1 + ry[8] * rr2
-				val d0 = pc0 - pr0
-				val d1 = pc1 - pr1
-				val d2 = pc2 - pr2
-				eCap += d0 * d0 + d1 * d1 + d2 * d2
-			}
-			return eCap
-		}
-		return bestE
 	}
 
 	private fun factorYawSystem(
@@ -909,6 +1178,12 @@ internal object CalibV34Polarity {
 			w.vkR[1] += rv * pc.sKAr93[sOff + 1]
 			w.vkR[2] += rv * pc.sKAr93[sOff + 2]
 		}
+		for (idx in 0 until 36) {
+			if (!h[idx].isFinite()) return false
+		}
+		for (idx in 0 until 3) {
+			if (!w.vkR[idx].isFinite()) return false
+		}
 		return IkMath.choleskyFactorSpdInPlace(6, h, w.l6, 1e-12, false)
 	}
 
@@ -934,10 +1209,10 @@ internal object CalibV34Polarity {
 			val rv = ryArr[ryOff + k]
 			if (rv == 0.0) continue
 			val sOff = skrOff + k * 3
-			vr0 += rv * pc.sOpKr24[sOff + 0]
-			vr1 += rv * pc.sOpKr24[sOff + 1]
-			vr2 += rv * pc.sOpKr24[sOff + 2]
-			dotArAk += rv * pc.sOpAr24[sarOff + k]
+			vr0 += rv * pc.sOpKr[sOff + 0]
+			vr1 += rv * pc.sOpKr[sOff + 1]
+			vr2 += rv * pc.sOpKr[sOff + 2]
+			dotArAk += rv * pc.sOpAr[sarOff + k]
 		}
 		vr0 *= sign
 		vr1 *= sign
@@ -945,9 +1220,9 @@ internal object CalibV34Polarity {
 		dotArAk *= sign
 
 		val g = w.g6
-		g[0] = w.vkR[0] - sign * pc.vkOp24[vkOff + 0]
-		g[1] = w.vkR[1] - sign * pc.vkOp24[vkOff + 1]
-		g[2] = w.vkR[2] - sign * pc.vkOp24[vkOff + 2]
+		g[0] = w.vkR[0] - sign * pc.vkOp[vkOff + 0]
+		g[1] = w.vkR[1] - sign * pc.vkOp[vkOff + 1]
+		g[2] = w.vkR[2] - sign * pc.vkOp[vkOff + 2]
 		g[3] = vr0 - pc.vrR[0]
 		g[4] = vr1 - pc.vrR[1]
 		g[5] = vr2 - pc.vrR[2]
@@ -956,43 +1231,37 @@ internal object CalibV34Polarity {
 			return Double.POSITIVE_INFINITY
 		}
 		val u = w.u6
-		val ug = u[0] * g[0] + u[1] * g[1] + u[2] * g[2] + u[3] * g[3] + u[4] * g[4] + u[5] * g[5]
-		val u2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2] + u[3] * u[3] + u[4] * u[4] + u[5] * u[5]
-		val b2 = pc.sumAr2 + pc.sumAk2_24[baseOp] - 2.0 * dotArAk
-		return max(0.0, b2 - ug - u2 * rDiag)
-	}
-
-	private fun sortIdxAscByKey(ord: IntArray, key: DoubleArray, n: Int) {
-		val tmp = IntArray(n)
-		mergeSortAsc(ord, tmp, key, 0, n)
-	}
-
-	private fun mergeSortAsc(ord: IntArray, tmp: IntArray, key: DoubleArray, lo: Int, hi: Int) {
-		val len = hi - lo
-		if (len <= 16) {
-			for (i in lo + 1 until hi) {
-				val v = ord[i]
-				val kv = key[v]
-				var j = i - 1
-				while (j >= lo && key[ord[j]] > kv) {
-					ord[j + 1] = ord[j]
-					j--
-				}
-				ord[j + 1] = v
+		// Score the actual bounded levers at every yaw, including both parities.
+		val n0 = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+		if (n0 > U_CAP) {
+			val s0 = U_CAP / n0
+			u[0] *= s0
+			u[1] *= s0
+			u[2] *= s0
+		}
+		val n1 = sqrt(u[3] * u[3] + u[4] * u[4] + u[5] * u[5])
+		if (n1 > U_CAP) {
+			val s1 = U_CAP / n1
+			u[3] *= s1
+			u[4] *= s1
+			u[5] *= s1
+		}
+		val h = w.h6
+		var ug = 0.0
+		var u2 = 0.0
+		var uHu = 0.0
+		for (r in 0 until 6) {
+			val ur = u[r]
+			ug += ur * g[r]
+			u2 += ur * ur
+			var rowSum = 0.0
+			val rOff = r * 6
+			for (c in 0 until 6) {
+				rowSum += h[rOff + c] * u[c]
 			}
-			return
+			uHu += ur * rowSum
 		}
-		val mid = (lo + hi) ushr 1
-		mergeSortAsc(ord, tmp, key, lo, mid)
-		mergeSortAsc(ord, tmp, key, mid, hi)
-		var i = lo
-		var j = mid
-		var k = lo
-		while (i < mid && j < hi) {
-			if (key[ord[i]] <= key[ord[j]]) tmp[k++] = ord[i++] else tmp[k++] = ord[j++]
-		}
-		while (i < mid) tmp[k++] = ord[i++]
-		while (j < hi) tmp[k++] = ord[j++]
-		System.arraycopy(tmp, lo, ord, lo, len)
+		val b2 = pc.sumAr2 + pc.sumAk2[baseOp] - 2.0 * dotArAk
+		return max(0.0, b2 - 2.0 * ug + uHu - u2 * rDiag)
 	}
 }

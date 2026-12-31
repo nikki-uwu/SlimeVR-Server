@@ -355,6 +355,9 @@ internal object CalibV34BodySolver {
 		var kHeadS: Array<FloatArray>? = null, // 9 scalar FloatArray(mS)
 		var effChRotScale: Boolean = true,
 		var chSqrtRotScaleS: FloatArray? = null,
+		val rStandI0: Int = -1,
+		val rStandAnchorSource: String = "stand_anchor",
+		val rStandChestYawIdx: Int = -1,
 	) {
 		fun releaseSvfScratch() {
 			ktRot = null
@@ -1790,7 +1793,12 @@ internal object CalibV34BodySolver {
 		IkMath.mat3Mul(rt, 0, rRaw0, 0, out9, 0)
 	}
 
-	private fun isLyingOnlyClip(regimes: CalibV34RegimesResult): Boolean = regimes.lyingOnlyClip
+	private class RStandBuildResult(
+		val rStand: Array<DoubleArray>,
+		val i0: Int,
+		val anchorSource: String,
+		val chestYawIdx: Int,
+	)
 
 	private fun buildCalmUprightMask(
 		regimes: CalibV34RegimesResult,
@@ -1828,16 +1836,15 @@ internal object CalibV34BodySolver {
 		useStandAnchorOverride: Boolean,
 		segmentMask: CalibV34SegmentMask = CalibV34SegmentMask(),
 		dtS: Double = CalibV34Contracts.DT_GRID,
-	): Array<DoubleArray> {
+	): RStandBuildResult {
 		val rStand = Array(NUM_IMU) { IkMath.identityMat3() }
 		val geomMasks = balance.bandMasks[BAND_GEOM]
 		val nGrid = precond.nGrid
 		val lyingOnly = isLyingOnlyClip(regimes)
-		val i0Eff = if (!lyingOnly && regimes.standAnchorCleanIdx in 0 until nGrid) {
-			regimes.standAnchorCleanIdx
-		} else {
-			i0.coerceIn(0, max(0, nGrid - 1))
-		}
+		val anchorSel = resolveRStandAnchor(regimes, nGrid, i0)
+		val i0Eff = anchorSel.i0
+		val anchorSource = anchorSel.source
+		var chestYawIdx = -1
 		val nMinCalm = max(1, (R_STAND_MIN_CALM_S / max(dtS, 1e-6)).roundToInt())
 		val calmBase = buildCalmUprightMask(regimes, balance, nGrid, lyingOnly)
 		val rRaw0 = DoubleArray(9)
@@ -1887,6 +1894,7 @@ internal object CalibV34BodySolver {
 					if (fbJ >= 0) jYaw = fbJ
 				}
 			}
+			if (s == IMU_CHEST) chestYawIdx = jYaw
 			if (jYaw in 0 until ps.nGrid && hasFlag(gm, jYaw, FLAG_OBSERVED)) {
 				quatAtToMat3(ps, jYaw, rRaw0)
 			} else if (s < regimes.rStand.size && isValidRotMat3(regimes.rStand[s])) {
@@ -1935,7 +1943,12 @@ internal object CalibV34BodySolver {
 				alignUpMinimalWorld(rRaw0, mu, rStand[s])
 			}
 		}
-		return rStand
+		return RStandBuildResult(
+			rStand = rStand,
+			i0 = i0Eff,
+			anchorSource = anchorSource,
+			chestYawIdx = chestYawIdx,
+		)
 	}
 
 	private fun buildKtRotCache(
@@ -2300,7 +2313,7 @@ internal object CalibV34BodySolver {
 		val hasHip = slotIdx[IMU_HIP] >= 0
 		val hasLegL = hasChest && hasHip && slotIdx[IMU_L_TH] >= 0 && slotIdx[IMU_L_SH] >= 0
 		val hasLegR = hasChest && hasHip && slotIdx[IMU_R_TH] >= 0 && slotIdx[IMU_R_SH] >= 0
-		val rStand = buildRStand(
+		val rStandRes = buildRStand(
 			precond,
 			balance,
 			regimes,
@@ -2310,6 +2323,7 @@ internal object CalibV34BodySolver {
 			segmentMask = segmentMask,
 			dtS = dtS,
 		)
+		val rStand = rStandRes.rStand
 		val corrN = max(1.0, EFF_CORR_TIME_S / max(dtS, 1e-6))
 
 		// Lower-body, head, and SVF sample indices (+ HEAD-only optical lead shift bracket masks)
@@ -2778,6 +2792,9 @@ internal object CalibV34BodySolver {
 			aHeadSY = headShiftPack?.aSY,
 			aHeadSZ = headShiftPack?.aSZ,
 			kHeadS = headShiftPack?.kS,
+			rStandI0 = rStandRes.i0,
+			rStandAnchorSource = rStandRes.anchorSource,
+			rStandChestYawIdx = rStandRes.chestYawIdx,
 		)
 	}
 
@@ -9547,6 +9564,9 @@ internal object CalibV34BodySolver {
 			floorHeightWarning = outcome.floorHeightWarning,
 			lyingOnlyClip = ctx.lyingOnlyClip,
 			imuYBiasMps2 = ctx.imuYBiasMps2.copyOf(),
+			rStandI0 = ctx.rStandI0,
+			rStandAnchorSource = ctx.rStandAnchorSource,
+			rStandChestYawIdx = ctx.rStandChestYawIdx,
 		)
 		solvedSnapshots[res] = SolvedSnapshot(
 			xOpt = x.copyOf(),
